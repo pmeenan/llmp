@@ -169,13 +169,13 @@ void Server::Drop(Connection& c) {
   if (c.dead) {
     return;
   }
+  c.head_reading.Reset();
+  c.speech_inflight.Reset();
   {
     const std::scoped_lock lock(mutex_);
     if (c.channel) {
       c.channel->gone = true;
-      if (c.channel->paused) {
-        drained_.notify_all();  // its request no longer waits for it
-      }
+      drained_.notify_all();  // a paused stream or coalescing speech batch no longer waits for it
       if (c.channel->queued) {
         c.channel->queued = false;
         std::erase_if(queue_, [&](const Pending& p) { return p.channel == c.channel; });
@@ -216,6 +216,8 @@ void Server::Linger(Connection& c) {
 }
 
 void Server::Refuse(Connection& c, const Error& error, std::vector<std::string> extra, bool log) {
+  c.head_reading.Reset();
+  c.speech_inflight.Reset();
   if (log) {
     Log(std::format("refused a request: {}", error.status));
   }
@@ -411,6 +413,7 @@ void Server::OnReadable(Connection& c) {
     c.last_active = ++activity_;
     if (c.state == State::kIdle) {
       c.state = State::kHead;
+      c.head_reading = HeadReadingGuard(this);
     }
     // An inactivity timeout (D-102): a request that keeps sending, however
     // slowly, is never cut off; one that sends nothing for this long is.
@@ -438,6 +441,7 @@ void Server::OnReadable(Connection& c) {
       // body still to come it closes the connection (where the next request
       // would begin is unknown); one whole already is refused as usual.
       if (std::optional<HeadRefusal> refused = Screen(c, c.request)) {
+        c.head_reading.Reset();
         if (c.in.size() < c.head_end + c.request.body_bytes) {
           Refuse(c, refused->error, std::move(refused->extra));
         } else {
@@ -445,6 +449,10 @@ void Server::OnReadable(Connection& c) {
         }
         return;
       }
+      if (server_detail::ClassifyPostRoute(c.request.path) == Route::kAudioSpeech) {
+        c.speech_inflight = SpeechInflightGuard(this);
+      }
+      c.head_reading.Reset();
       // The body is charged to the request memory as it arrives, not as
       // declared (D-102): a client that declares a large body and sends
       // little holds little. What arrived with the head is charged now; a
@@ -611,6 +619,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   // The body's charge is the request's now: handed to its parse, or
   // released with the body when another route answers or refuses it.
   MemoryCharge body_charge = std::move(c.body);
+  SpeechInflightGuard speech_inflight = std::move(c.speech_inflight);
   auto channel = std::make_shared<Channel>();
   channel->connection = c.id;
   channel->id = RequestId();
@@ -772,6 +781,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   parse->body = std::move(request.body);
   parse->body_charge = std::move(body_charge);
+  parse->speech_inflight = std::move(speech_inflight);
   parse->cancelled = [this, channel] {
     std::unique_lock lock(mutex_, std::try_to_lock);
     return lock.owns_lock() && channel->gone;
@@ -1344,7 +1354,10 @@ void Server::OnParsed(Connection& c, Parse& parse) {
         pending.charge = std::move(parse.request_charge);
         queue_.push_back(std::move(pending));
         ++enqueued_;
-        drained_.notify_all();  // a cohort waiting for its readers may admit it
+        // Release the in-flight speech count under the same lock that made the
+        // queued request visible, so a coalescing driver sees no gap.
+        parse.speech_inflight.ReleaseLocked();
+        drained_.notify_all();  // a cohort waiting for its readers or speech coalesce may admit it
         ready_.Signal();
         return;
       }

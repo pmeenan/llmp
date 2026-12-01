@@ -618,6 +618,11 @@ struct ServerOptions {
   // Directory and byte budget for spilling completed MP4 results to disk (P8).
   std::filesystem::path video_job_spill_dir;
   std::uint64_t video_job_spill_budget_bytes = 0;
+  // Maximum time the driver waits to coalesce concurrent /v1/audio/speech
+  // requests that are actively reading their HTTP head/body or parsing
+  // (e.g. large base64 reference_audio payloads) when SpeechBatchCapacity > 1.
+  // Never waits when no other speech request or HTTP head is in flight (zero C1 penalty).
+  std::chrono::milliseconds speech_coalesce_window{50};
 };
 
 // The hang's default ([client] hang_seconds absent): ten minutes, or this
@@ -727,8 +732,14 @@ class Server {
     std::shared_ptr<Channel> channel;
   };
   struct Parse;
+  struct SpeechInflightGuard;
+  struct HeadReadingGuard;
   class Stream;
   struct Active;
+
+  void AdjustSpeechInflight(int delta);
+  void ReleaseSpeechInflightLocked();
+  void AdjustHeadReading(int delta);
 
   // I/O thread.
   void Loop();
@@ -878,6 +889,8 @@ class Server {
   std::uint64_t enqueued_ = 0;          // requests ever queued (a waiting cohort's wake)
   std::size_t suspended_requests_ = 0;  // waiting for a substitute, driver-owned under mutex_
   std::size_t dispatching_ = 0;         // popped from queue_ and transitioning into running_
+  std::size_t speech_inflight_ = 0;     // /v1/audio/speech reading body or parsing (under mutex_)
+  std::size_t reading_head_ = 0;        // connections currently reading HTTP head (under mutex_)
   std::vector<std::uint64_t> dirty_;    // connections whose channels have new output
   bool stopping_ = false;
   // Requests ahead of the queue that the active ones keep waiting: a

@@ -48,6 +48,13 @@ NumericalResult VerifyCase2a(int rows, cudaStream_t stream);
 NumericalResult VerifyCase2b(int rows, cudaStream_t stream);
 NumericalResult VerifyCase3(int rows, cudaStream_t stream);
 
+// Native GGML MXFP4 grouped expert baseline (Cases 2a W4A8 / 2b W4A4),
+// compiled in C++23 host code (humming_screen.cc) and called from
+// BenchmarkCase2a / BenchmarkCase2b. Returns average latency in microseconds
+// over `bench_iters` iterations (0.0 on failure).
+double MeasureGgmlMxfp4BaselineUs(int rows, int k, int n, int experts, int top_k, bool w4a4,
+                                  int warmup_iters, int bench_iters);
+
 // Benchmark runs with cold-L2 working set rotation (>= 64 MiB, 128 MiB for Case 1)
 BenchmarkResult BenchmarkCase1(int batch_tokens, int warmup_iters, int bench_iters,
                                cudaStream_t stream);

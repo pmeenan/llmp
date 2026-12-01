@@ -183,6 +183,12 @@ Server::~Server() {
     parser_.request_stop();
     parser_.join();
   }
+  // Destroy connections and pending parses while mutex_ and drained_ are still
+  // alive, since Connection/Parse guards (HeadReadingGuard, SpeechInflightGuard)
+  // lock mutex_ in their destructors (connections_ is declared before mutex_).
+  parse_in_.clear();
+  parse_out_.clear();
+  connections_.clear();
 }
 
 std::expected<std::vector<std::uint16_t>, std::string> Server::Listen() {

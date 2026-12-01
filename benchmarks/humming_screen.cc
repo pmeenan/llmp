@@ -5,14 +5,235 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "base/bytes.h"
+#include "ggml.h"
+#include "kernels/ggml/launch.h"
+#include "kernels/ggml/ops_ext.h"
+#include "kernels/ggml/tensors.h"
+#include "kernels/ggml/validate_ext.h"
+#include "providers/cuda/cuda_device_execution.h"
+#include "providers/device_execution.h"
+
+namespace llmp::bench::humming {
+
+double MeasureGgmlMxfp4BaselineUs(int rows, int k, int n, int experts, int top_k, bool w4a4,
+                                  int warmup_iters, int bench_iters) {
+  namespace kg = llmp::kernels::ggml;
+  using llmp::base::Bytes;
+
+  auto exec_res = llmp::providers::cuda::OpenDeviceExecution(0);
+  if (!exec_res) {
+    std::cerr << "GGML MXFP4 baseline: OpenDeviceExecution failed\n";
+    return 0.0;
+  }
+  auto execution = std::move(*exec_res);
+  auto stream_res = execution->CreateStream();
+  if (!stream_res) {
+    std::cerr << "GGML MXFP4 baseline: CreateStream failed\n";
+    return 0.0;
+  }
+  const auto stream_id = *stream_res;
+  auto sub_res = execution->Submission(stream_id);
+  if (!sub_res) {
+    std::cerr << "GGML MXFP4 baseline: Submission failed\n";
+    (void)execution->DestroyStream(stream_id);
+    return 0.0;
+  }
+  auto* native_stream = static_cast<cudaStream_t>(sub_res->handle);
+
+  constexpr std::size_t kScratchBytes = std::size_t{256} << 20U;
+  void* d_scratch = nullptr;
+  if (cudaMalloc(&d_scratch, kScratchBytes) != cudaSuccess) {
+    std::cerr << "GGML MXFP4 baseline: scratch allocation failed\n";
+    (void)execution->DestroyStream(stream_id);
+    return 0.0;
+  }
+
+  auto launch_res = kg::LaunchContext::Create(
+      0, *execution, stream_id,
+      {.base = reinterpret_cast<std::uintptr_t>(d_scratch), .size = Bytes(kScratchBytes)});
+  if (!launch_res) {
+    std::cerr << "GGML MXFP4 baseline: LaunchContext::Create failed: " << launch_res.error().detail
+              << "\n";
+    cudaFree(d_scratch);
+    (void)execution->DestroyStream(stream_id);
+    return 0.0;
+  }
+  auto launch = std::move(*launch_res);
+
+  // Build finite MXFP4 weights [k, n, experts] with 1 MiB tail padding for tile loads.
+  const std::size_t row_bytes = ggml_row_size(GGML_TYPE_MXFP4, k);
+  const std::size_t total_rows = static_cast<std::size_t>(n) * static_cast<std::size_t>(experts);
+  std::vector<float> f32_row(static_cast<std::size_t>(k), 1.0f);
+  std::vector<std::uint8_t> one_qrow(row_bytes, 0);
+  if (ggml_quantize_chunk(GGML_TYPE_MXFP4, f32_row.data(), one_qrow.data(), 0, 1, k, nullptr) !=
+      row_bytes) {
+    std::cerr << "GGML MXFP4 baseline: ggml_quantize_chunk failed\n";
+    launch.reset();
+    cudaFree(d_scratch);
+    (void)execution->DestroyStream(stream_id);
+    return 0.0;
+  }
+  std::vector<std::uint8_t> h_weights(row_bytes * total_rows);
+  for (std::size_t r = 0; r < total_rows; ++r) {
+    std::memcpy(h_weights.data() + r * row_bytes, one_qrow.data(), row_bytes);
+  }
+
+  const std::size_t w_alloc = h_weights.size() + (std::size_t{1} << 20U);
+  void* d_w = nullptr;
+  cudaMalloc(&d_w, w_alloc);
+  cudaMemsetAsync(d_w, 0, w_alloc, native_stream);
+  cudaMemcpyAsync(d_w, h_weights.data(), h_weights.size(), cudaMemcpyHostToDevice, native_stream);
+
+  // Cold-L2 working-set rotation pool (>= 64 MiB) for inputs and outputs.
+  const std::size_t x_elems =
+      static_cast<std::size_t>(k) * static_cast<std::size_t>(top_k) * static_cast<std::size_t>(rows);
+  const std::size_t dst_elems =
+      static_cast<std::size_t>(n) * static_cast<std::size_t>(top_k) * static_cast<std::size_t>(rows);
+  const std::size_t x_bytes = ((x_elems * sizeof(float)) + 255U) & ~std::size_t{255U};
+  const std::size_t dst_bytes = ((dst_elems * sizeof(float)) + 255U) & ~std::size_t{255U};
+  const std::size_t set_bytes = x_bytes + dst_bytes;
+  constexpr std::size_t kPoolTargetBytes = 64ULL * 1024ULL * 1024ULL;
+  const int num_slots =
+      std::max(2, static_cast<int>(kPoolTargetBytes / std::max<std::size_t>(set_bytes, 1024U)));
+
+  void* d_x_pool = nullptr;
+  void* d_dst_pool = nullptr;
+  cudaMalloc(&d_x_pool, static_cast<std::size_t>(num_slots) * x_bytes);
+  cudaMalloc(&d_dst_pool, static_cast<std::size_t>(num_slots) * dst_bytes);
+  std::vector<float> h_x(x_elems, 1.0f);
+  for (int s = 0; s < num_slots; ++s) {
+    cudaMemcpyAsync(static_cast<char*>(d_x_pool) + static_cast<std::size_t>(s) * x_bytes,
+                    h_x.data(), x_elems * sizeof(float), cudaMemcpyHostToDevice, native_stream);
+  }
+  cudaMemsetAsync(d_dst_pool, 0, static_cast<std::size_t>(num_slots) * dst_bytes, native_stream);
+
+  // Expert IDs [top_k, rows]: distinct experts per token, spread across [0, experts).
+  std::vector<std::int32_t> h_ids(static_cast<std::size_t>(top_k) * static_cast<std::size_t>(rows));
+  for (int t = 0; t < rows; ++t) {
+    for (int s = 0; s < top_k; ++s) {
+      h_ids[static_cast<std::size_t>(t) * static_cast<std::size_t>(top_k) +
+            static_cast<std::size_t>(s)] = (t * top_k + s) % experts;
+    }
+  }
+  std::int32_t* d_ids = nullptr;
+  cudaMalloc(&d_ids, h_ids.size() * sizeof(std::int32_t));
+  cudaMemcpyAsync(d_ids, h_ids.data(), h_ids.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice,
+                  native_stream);
+
+  auto arena_res = kg::TensorArena::Create(64);
+  if (!arena_res) {
+    std::cerr << "GGML MXFP4 baseline: TensorArena::Create failed\n";
+    cudaFree(d_ids);
+    cudaFree(d_dst_pool);
+    cudaFree(d_x_pool);
+    cudaFree(d_w);
+    launch.reset();
+    cudaFree(d_scratch);
+    (void)execution->DestroyStream(stream_id);
+    return 0.0;
+  }
+  auto arena = std::move(*arena_res);
+  ggml_context* c = arena.context();
+  ggml_tensor* wt = ggml_new_tensor_3d(c, GGML_TYPE_MXFP4, k, n, experts);
+  kg::TensorArena::Bind(wt, reinterpret_cast<std::uintptr_t>(d_w));
+  kg::MarkRowPaddingReadable(wt);
+  ggml_tensor* xt = ggml_new_tensor_3d(c, GGML_TYPE_F32, k, top_k, rows);
+  ggml_tensor* idt = ggml_new_tensor_2d(c, GGML_TYPE_I32, top_k, rows);
+  kg::TensorArena::Bind(xt, reinterpret_cast<std::uintptr_t>(d_x_pool));
+  kg::TensorArena::Bind(idt, reinterpret_cast<std::uintptr_t>(d_ids));
+  ggml_tensor* node = ggml_mul_mat_id(c, wt, xt, idt);
+  kg::TensorArena::Bind(node, reinterpret_cast<std::uintptr_t>(d_dst_pool));
+  const ggml_prec prec = w4a4 ? GGML_PREC_Q4 : GGML_PREC_F8;
+  if (!ggml_prec_set_src(node, prec, 1)) {
+    std::cerr << "GGML MXFP4 baseline: ggml_prec_set_src failed\n";
+    cudaFree(d_ids);
+    cudaFree(d_dst_pool);
+    cudaFree(d_x_pool);
+    cudaFree(d_w);
+    launch.reset();
+    cudaFree(d_scratch);
+    (void)execution->DestroyStream(stream_id);
+    return 0.0;
+  }
+
+  auto path = kg::SelectMulMatQ(*launch, node);
+  if (!path) {
+    std::cerr << "GGML MXFP4 baseline: SelectMulMatQ failed: " << path.error().detail << "\n";
+    cudaFree(d_ids);
+    cudaFree(d_dst_pool);
+    cudaFree(d_x_pool);
+    cudaFree(d_w);
+    launch.reset();
+    cudaFree(d_scratch);
+    (void)execution->DestroyStream(stream_id);
+    return 0.0;
+  }
+  const bool use_vec = (*path == kg::QuantMulMatPath::kVector);
+
+  auto run_once = [&](std::size_t slot) -> bool {
+    kg::TensorArena::Bind(xt, reinterpret_cast<std::uintptr_t>(static_cast<char*>(d_x_pool) +
+                                                               slot * x_bytes));
+    kg::TensorArena::Bind(node, reinterpret_cast<std::uintptr_t>(static_cast<char*>(d_dst_pool) +
+                                                                 slot * dst_bytes));
+    auto st = use_vec ? kg::MulMatVecQ(*launch, node) : kg::MulMatQ(*launch, node);
+    if (!st) {
+      std::cerr << "GGML MXFP4 baseline: launch failed: " << st.error().detail << "\n";
+      return false;
+    }
+    return true;
+  };
+
+  bool ok = true;
+  for (int i = 0; i < warmup_iters && ok; ++i) {
+    ok = run_once(static_cast<std::size_t>(i % num_slots));
+  }
+  cudaStreamSynchronize(native_stream);
+
+  cudaEvent_t start = nullptr;
+  cudaEvent_t stop = nullptr;
+  cudaEventCreate(&start);
+  cudaEventCreate(&stop);
+
+  float total_ms = 0.0f;
+  for (int i = 0; i < bench_iters && ok; ++i) {
+    const std::size_t slot = static_cast<std::size_t>(i % num_slots);
+    cudaEventRecord(start, native_stream);
+    ok = run_once(slot);
+    cudaEventRecord(stop, native_stream);
+    cudaEventSynchronize(stop);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, start, stop);
+    total_ms += ms;
+  }
+
+  cudaEventDestroy(start);
+  cudaEventDestroy(stop);
+  cudaStreamSynchronize(native_stream);
+  launch.reset();
+  cudaFree(d_ids);
+  cudaFree(d_dst_pool);
+  cudaFree(d_x_pool);
+  cudaFree(d_w);
+  cudaFree(d_scratch);
+  (void)execution->DestroyStream(stream_id);
+
+  return ok ? (static_cast<double>(total_ms) / static_cast<double>(bench_iters)) * 1000.0 : 0.0;
+}
+
+}  // namespace llmp::bench::humming
 
 namespace {
 

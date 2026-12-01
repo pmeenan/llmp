@@ -3492,6 +3492,25 @@ class FakeBackend final : public api::Backend {
     return res;
   }
 
+  std::size_t SpeechBatchCapacity(std::string_view /*model*/) override {
+    return speech_batch_capacity;
+  }
+
+  std::vector<std::expected<std::vector<std::uint8_t>, api::Error>> SynthesizeSpeechBatch(
+      std::span<const api::AudioSpeechRequest* const> requests,
+      std::span<api::Exchange* const> exchanges) override {
+    {
+      const std::scoped_lock lock(speech_batches_mutex);
+      speech_batch_sizes.push_back(requests.size());
+    }
+    std::vector<std::expected<std::vector<std::uint8_t>, api::Error>> out;
+    out.reserve(requests.size());
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      out.push_back(SynthesizeSpeech(*requests[i], *exchanges[i]));
+    }
+    return out;
+  }
+
   std::expected<std::vector<std::uint8_t>, api::Error> SynthesizeSpeech(
       const api::AudioSpeechRequest& request, api::Exchange& exchange) override {
     (void)exchange;
@@ -3506,6 +3525,10 @@ class FakeBackend final : public api::Backend {
     std::vector<std::uint8_t> dummy(64, 0x42);
     return dummy;
   }
+
+  std::size_t speech_batch_capacity = 1;
+  std::mutex speech_batches_mutex;
+  std::vector<std::size_t> speech_batch_sizes;
 
   std::expected<std::vector<std::byte>, api::Error> GenerateVideo(
       const api::VideoJobRequest& request, api::Exchange& exchange) override {
@@ -7197,6 +7220,116 @@ TEST_F(ServerTest, ServesAudioSpeechSynthesis) {
   EXPECT_THAT(raw, HasSubstr("Content-Type: audio/wav\r\n"));
   EXPECT_EQ(BodyOf(raw).size(), 64U);
   EXPECT_EQ(backend_.synthesize_speech_calls.load(), 1U);
+}
+
+TEST_F(ServerTest, SpeechCoalescesConcurrentLargePayloadRequests) {
+  Stop();
+  backend_.speech_batch_capacity = 4;
+  api::ServerOptions options;
+  options.speech_coalesce_window = std::chrono::milliseconds(100);
+  Start(options);
+
+  // Build a >64 KiB /v1/audio/speech payload with base64 reference_audio so it
+  // takes the off-thread ParseLoop path, matching qwen3-tts-12hz-1.7b-base.
+  std::vector<float> ref_samples(48000, 0.05f);  // 2s @ 24kHz -> ~96 KiB WAV -> ~128 KiB base64
+  auto wav = llmp::base::EncodeWavPcm16(ref_samples, 24000, 1);
+  ASSERT_TRUE(wav.has_value());
+  const std::string b64_ref = api::Base64Encode(*wav);
+  const std::string speech_body = std::format(
+      R"({{"model":"alpha","input":"Good morning","voice":"alloy","response_format":"wav","reference_audio":"{}"}})",
+      b64_ref);
+  ASSERT_GT(speech_body.size(), api::kParseOffThreadBytes);
+  const std::string req = PostPath("/v1/audio/speech", speech_body);
+
+  // Open two connections and deliver their headers + first half of bodies
+  // concurrently, then finish request 1 slightly before request 2.
+  const std::size_t split = req.find("\r\n\r\n") + 4 + 256;
+  const int fd1 = Connect(std::string_view(req).substr(0, split));
+  const int fd2 = Connect(std::string_view(req).substr(0, split));
+  ASSERT_GE(fd1, 0);
+  ASSERT_GE(fd2, 0);
+  // Give the I/O thread a moment to read both heads and enter kBody.
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  EXPECT_TRUE(llmp::runtime::http::WriteAll(fd1, std::string_view(req).substr(split)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  EXPECT_TRUE(llmp::runtime::http::WriteAll(fd2, std::string_view(req).substr(split)));
+
+  std::string pending1, pending2;
+  const std::string raw1 = ReadResponse(fd1, pending1);
+  const std::string raw2 = ReadResponse(fd2, pending2);
+  (void)::close(fd1);
+  (void)::close(fd2);
+
+  EXPECT_THAT(raw1, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(raw2, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(backend_.synthesize_speech_calls.load(), 2U);
+  {
+    const std::scoped_lock lock(backend_.speech_batches_mutex);
+    ASSERT_EQ(backend_.speech_batch_sizes.size(), 1U);
+    EXPECT_EQ(backend_.speech_batch_sizes[0], 2U);
+  }
+}
+
+TEST_F(ServerTest, SpeechSingleRequestDoesNotWaitForCoalesceWindow) {
+  Stop();
+  backend_.speech_batch_capacity = 4;
+  api::ServerOptions options;
+  options.speech_coalesce_window = std::chrono::milliseconds(500);
+  Start(options);
+
+  std::vector<float> ref_samples(48000, 0.05f);
+  auto wav = llmp::base::EncodeWavPcm16(ref_samples, 24000, 1);
+  ASSERT_TRUE(wav.has_value());
+  const std::string speech_body = std::format(
+      R"({{"model":"alpha","input":"Single request","voice":"alloy","response_format":"wav","reference_audio":"{}"}})",
+      api::Base64Encode(*wav));
+  const std::string req = PostPath("/v1/audio/speech", speech_body);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string raw = Exchange(req);
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0);
+
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_LT(elapsed.count(), 250) << "C1 request should not wait for speech_coalesce_window";
+  {
+    const std::scoped_lock lock(backend_.speech_batches_mutex);
+    ASSERT_EQ(backend_.speech_batch_sizes.size(), 1U);
+    EXPECT_EQ(backend_.speech_batch_sizes[0], 1U);
+  }
+}
+
+TEST_F(ServerTest, SpeechCoalesceCapsWaitOnSlowPeer) {
+  Stop();
+  backend_.speech_batch_capacity = 4;
+  api::ServerOptions options;
+  options.speech_coalesce_window = std::chrono::milliseconds(40);
+  Start(options);
+
+  const std::string speech_body =
+      R"({"model":"alpha","input":"Fast request","voice":"alloy","response_format":"wav"})";
+  const std::string req = PostPath("/v1/audio/speech", speech_body);
+  const std::size_t split = req.find("\r\n\r\n") + 4 + 10;
+
+  // Open a stalled peer that sends headers + partial body and stops.
+  const int stalled_fd = Connect(std::string_view(req).substr(0, split));
+  ASSERT_GE(stalled_fd, 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string raw = Exchange(req);
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0);
+  (void)::close(stalled_fd);
+
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_LT(elapsed.count(), 300) << "stalled peer must not block past speech_coalesce_window";
+  {
+    const std::scoped_lock lock(backend_.speech_batches_mutex);
+    ASSERT_EQ(backend_.speech_batch_sizes.size(), 1U);
+    EXPECT_EQ(backend_.speech_batch_sizes[0], 1U);
+  }
 }
 
 // The pipeline routes refuse a model that is not that pipeline in OnParsed,

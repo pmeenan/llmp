@@ -37,6 +37,34 @@ using server_detail::Refusal;
 using server_detail::Seconds;
 // ---------------------------------------------------------------- driver
 
+void Server::AdjustSpeechInflight(int delta) {
+  const std::scoped_lock lock(mutex_);
+  if (delta > 0) {
+    speech_inflight_ += static_cast<std::size_t>(delta);
+  } else {
+    const auto dec = static_cast<std::size_t>(-delta);
+    speech_inflight_ = speech_inflight_ > dec ? speech_inflight_ - dec : 0;
+    drained_.notify_all();
+  }
+}
+
+void Server::ReleaseSpeechInflightLocked() {
+  if (speech_inflight_ > 0) {
+    --speech_inflight_;
+  }
+}
+
+void Server::AdjustHeadReading(int delta) {
+  const std::scoped_lock lock(mutex_);
+  if (delta > 0) {
+    reading_head_ += static_cast<std::size_t>(delta);
+  } else {
+    const auto dec = static_cast<std::size_t>(-delta);
+    reading_head_ = reading_head_ > dec ? reading_head_ - dec : 0;
+    drained_.notify_all();
+  }
+}
+
 void Server::ProcessPendingRelease() {
   std::vector<PendingRelease> releases;
   bool idle = false;
@@ -364,22 +392,43 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
   if (pending.audio_speech) {
     // Speech to one model batches (rule 11), as decisions do: the queued
     // requests to this request's model join it, up to what one batch takes.
+    // When concurrent /v1/audio/speech requests are still reading their HTTP
+    // head/body or parsing off-thread (e.g. large base64 reference_audio
+    // payloads), wait up to speech_coalesce_window for them to land in queue_
+    // so they coalesce into one SynthesizeSpeechBatch. When no other speech
+    // request or HTTP head is in flight, this does not wait (zero C1 penalty).
     std::deque<Pending> peers;
     const auto capacity = backend_.SpeechBatchCapacity(pending.audio_speech->model);
     std::vector<std::optional<std::string>> peer_recovered;
     {
-      const std::scoped_lock lock(mutex_);
-      for (auto at = queue_.begin(); at != queue_.end() && 1 + peers.size() < capacity;) {
-        if (at->audio_speech && at->audio_speech->model == pending.audio_speech->model &&
-            !at->channel->gone) {
-          at->channel->queued = false;
-          running_.push_back(at->channel);
-          at->started = Clock::now();
-          peer_recovered.push_back(BeatLocked(Phase::kStarting, 0));
-          peers.push_back(std::move(*at));
-          at = queue_.erase(at);
-        } else {
-          ++at;
+      std::unique_lock lock(mutex_);
+      const auto collect_peers = [&] {
+        for (auto at = queue_.begin(); at != queue_.end() && 1 + peers.size() < capacity;) {
+          if (at->audio_speech && at->audio_speech->model == pending.audio_speech->model &&
+              !at->channel->gone) {
+            at->channel->queued = false;
+            running_.push_back(at->channel);
+            at->started = Clock::now();
+            peer_recovered.push_back(BeatLocked(Phase::kStarting, 0));
+            peers.push_back(std::move(*at));
+            at = queue_.erase(at);
+          } else {
+            ++at;
+          }
+        }
+      };
+      collect_peers();
+      if (capacity > 1 && 1 + peers.size() < capacity &&
+          options_.speech_coalesce_window > std::chrono::milliseconds::zero() &&
+          (speech_inflight_ > 0 || reading_head_ > 0)) {
+        const auto deadline = Clock::now() + options_.speech_coalesce_window;
+        while (!stopping_ && !pending.channel->gone && 1 + peers.size() < capacity &&
+               (speech_inflight_ > 0 || reading_head_ > 0)) {
+          if (Clock::now() >= deadline) {
+            break;
+          }
+          drained_.wait_until(lock, deadline);
+          collect_peers();
         }
       }
     }

@@ -371,6 +371,73 @@ struct Server::Channel {
   }
 };
 
+// ---------------------------------------------------------------- Inflight guards
+
+struct Server::SpeechInflightGuard {
+  Server* server = nullptr;
+  SpeechInflightGuard() = default;
+  explicit SpeechInflightGuard(Server* s) : server(s) {
+    if (server != nullptr) {
+      server->AdjustSpeechInflight(1);
+    }
+  }
+  SpeechInflightGuard(const SpeechInflightGuard&) = delete;
+  SpeechInflightGuard& operator=(const SpeechInflightGuard&) = delete;
+  SpeechInflightGuard(SpeechInflightGuard&& other) noexcept
+      : server(std::exchange(other.server, nullptr)) {}
+  SpeechInflightGuard& operator=(SpeechInflightGuard&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      server = std::exchange(other.server, nullptr);
+    }
+    return *this;
+  }
+  ~SpeechInflightGuard() { Reset(); }
+  void Reset() {
+    if (server != nullptr) {
+      server->AdjustSpeechInflight(-1);
+      server = nullptr;
+    }
+  }
+  // Caller holds Server::mutex_.
+  void ReleaseLocked() {
+    if (server != nullptr) {
+      server->ReleaseSpeechInflightLocked();
+      server = nullptr;
+    }
+  }
+  explicit operator bool() const { return server != nullptr; }
+};
+
+struct Server::HeadReadingGuard {
+  Server* server = nullptr;
+  HeadReadingGuard() = default;
+  explicit HeadReadingGuard(Server* s) : server(s) {
+    if (server != nullptr) {
+      server->AdjustHeadReading(1);
+    }
+  }
+  HeadReadingGuard(const HeadReadingGuard&) = delete;
+  HeadReadingGuard& operator=(const HeadReadingGuard&) = delete;
+  HeadReadingGuard(HeadReadingGuard&& other) noexcept
+      : server(std::exchange(other.server, nullptr)) {}
+  HeadReadingGuard& operator=(HeadReadingGuard&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      server = std::exchange(other.server, nullptr);
+    }
+    return *this;
+  }
+  ~HeadReadingGuard() { Reset(); }
+  void Reset() {
+    if (server != nullptr) {
+      server->AdjustHeadReading(-1);
+      server = nullptr;
+    }
+  }
+  explicit operator bool() const { return server != nullptr; }
+};
+
 // ---------------------------------------------------------------- Connection
 
 // A client connection: the I/O thread's alone.
@@ -412,6 +479,8 @@ struct Server::Connection {
   std::uint64_t last_active = 0;
   std::size_t lingered = 0;
   bool dead = false;
+  HeadReadingGuard head_reading;
+  SpeechInflightGuard speech_inflight;
 
   std::size_t wbuf_size() const {
     if (!wbuf.empty()) return wbuf.size();
@@ -449,6 +518,7 @@ struct Server::Parse {
   std::optional<std::expected<std::uint32_t, Error>> count_tokens_result;
   Clock::time_point count_tokens_started;
   MemoryCharge request_charge;  // the parsed request's bytes
+  SpeechInflightGuard speech_inflight;
   std::uint64_t denials = 0;    // the request memory's when it began to wait
   bool large = false;           // its body was large (the heap is trimmed after it)
   // Whether the client left (a PDF's extractor process is killed then); unset

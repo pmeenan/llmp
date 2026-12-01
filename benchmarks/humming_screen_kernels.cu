@@ -1287,6 +1287,15 @@ BenchmarkResult BenchmarkCase2a(int rows, int warmup_iters, int bench_iters, cud
   cudaMalloc(&d_layout, h_layout.size() * sizeof(std::uint32_t));
   cudaMemcpyAsync(d_layout, h_layout.data(), h_layout.size() * sizeof(std::uint32_t),
                   cudaMemcpyHostToDevice, stream);
+  cudaMemsetAsync(d_a_pool, 0x38, static_cast<std::size_t>(num_slots) * a_size, stream);
+  cudaMemsetAsync(d_as_pool, 127, static_cast<std::size_t>(num_slots) * as_size, stream);
+  cudaMemsetAsync(d_c_pool, 0, static_cast<std::size_t>(num_slots) * c_size, stream);
+  cudaMemsetAsync(d_weights, 0x22,
+                  static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U),
+                  stream);
+  cudaMemsetAsync(d_bs, 127,
+                  static_cast<std::size_t>(kExperts) * (kK / 32U) * static_cast<std::size_t>(kN),
+                  stream);
 
   const int sms = GetSmCount();
   cudaEvent_t start, stop;
@@ -1322,17 +1331,6 @@ BenchmarkResult BenchmarkCase2a(int rows, int warmup_iters, int bench_iters, cud
     humming_total_ms += ms;
   }
 
-  // Native GGML / decode::RunGrouped MXFP4 W4A8 baseline is not wired into this
-  // harness yet; record Humming latency only and leave the baseline unmeasured
-  // (AGENTS.md Rule 3 & Rule 11: never substitute a formula for a measurement).
-  res.humming_us =
-      (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
-  res.baseline_us = 0.0;
-  res.baseline_measured = false;
-  res.ratio = 0.0;
-  res.speedup_pct = 0.0;
-  res.win_10_pct = false;
-
   cudaEventDestroy(start);
   cudaEventDestroy(stop);
   cudaFree(d_a_pool);
@@ -1341,6 +1339,26 @@ BenchmarkResult BenchmarkCase2a(int rows, int warmup_iters, int bench_iters, cud
   cudaFree(d_weights);
   cudaFree(d_bs);
   cudaFree(d_layout);
+
+  // Measure native GGML MXFP4 W4A8 baseline (GGML_PREC_F8 / MMVQ on GB10).
+  const double baseline_us =
+      MeasureGgmlMxfp4BaselineUs(rows, kK, kN, kExperts, 8, /*w4a4=*/false, warmup_iters,
+                                 bench_iters);
+  res.humming_us =
+      (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
+  if (baseline_us > 0.0) {
+    res.baseline_us = baseline_us;
+    res.baseline_measured = true;
+    res.ratio = res.humming_us / res.baseline_us;
+    res.speedup_pct = ((res.baseline_us - res.humming_us) / res.baseline_us) * 100.0;
+    res.win_10_pct = (res.humming_us <= 0.90 * res.baseline_us);
+  } else {
+    res.baseline_us = 0.0;
+    res.baseline_measured = false;
+    res.ratio = 0.0;
+    res.speedup_pct = 0.0;
+    res.win_10_pct = false;
+  }
 
   return res;
 }
@@ -1391,6 +1409,15 @@ BenchmarkResult BenchmarkCase2b(int rows, int warmup_iters, int bench_iters, cud
   cudaMalloc(&d_layout, h_layout.size() * sizeof(std::uint32_t));
   cudaMemcpyAsync(d_layout, h_layout.data(), h_layout.size() * sizeof(std::uint32_t),
                   cudaMemcpyHostToDevice, stream);
+  cudaMemsetAsync(d_a_pool, 0x22, static_cast<std::size_t>(num_slots) * a_size, stream);
+  cudaMemsetAsync(d_as_pool, 127, static_cast<std::size_t>(num_slots) * as_size, stream);
+  cudaMemsetAsync(d_c_pool, 0, static_cast<std::size_t>(num_slots) * c_size, stream);
+  cudaMemsetAsync(d_weights, 0x22,
+                  static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U),
+                  stream);
+  cudaMemsetAsync(d_bs, 127,
+                  static_cast<std::size_t>(kExperts) * (kK / 32U) * static_cast<std::size_t>(kN),
+                  stream);
 
   const int sms = GetSmCount();
   cudaEvent_t start, stop;
@@ -1426,16 +1453,6 @@ BenchmarkResult BenchmarkCase2b(int rows, int warmup_iters, int bench_iters, cud
     humming_total_ms += ms;
   }
 
-  // Native MXFP4 W4A4 baseline is not wired into this harness yet; record
-  // Humming latency only and leave the baseline unmeasured (Rule 3 & Rule 11).
-  res.humming_us =
-      (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
-  res.baseline_us = 0.0;
-  res.baseline_measured = false;
-  res.ratio = 0.0;
-  res.speedup_pct = 0.0;
-  res.win_10_pct = false;
-
   cudaEventDestroy(start);
   cudaEventDestroy(stop);
   cudaFree(d_a_pool);
@@ -1444,6 +1461,26 @@ BenchmarkResult BenchmarkCase2b(int rows, int warmup_iters, int bench_iters, cud
   cudaFree(d_weights);
   cudaFree(d_bs);
   cudaFree(d_layout);
+
+  // Measure native GGML MXFP4 W4A4 baseline (GGML_PREC_Q4 / MMVQ on GB10).
+  const double baseline_us =
+      MeasureGgmlMxfp4BaselineUs(rows, kK, kN, kExperts, 8, /*w4a4=*/true, warmup_iters,
+                                 bench_iters);
+  res.humming_us =
+      (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
+  if (baseline_us > 0.0) {
+    res.baseline_us = baseline_us;
+    res.baseline_measured = true;
+    res.ratio = res.humming_us / res.baseline_us;
+    res.speedup_pct = ((res.baseline_us - res.humming_us) / res.baseline_us) * 100.0;
+    res.win_10_pct = (res.humming_us <= 0.90 * res.baseline_us);
+  } else {
+    res.baseline_us = 0.0;
+    res.baseline_measured = false;
+    res.ratio = 0.0;
+    res.speedup_pct = 0.0;
+    res.win_10_pct = false;
+  }
 
   return res;
 }
@@ -1474,24 +1511,116 @@ BenchmarkResult BenchmarkCase3(int rows, int warmup_iters, int bench_iters, cuda
   cudaMalloc(&d_a_pool, static_cast<std::size_t>(num_slots) * a_size);
   cudaMalloc(&d_c_pool, static_cast<std::size_t>(num_slots) * c_size);
 
+  const std::size_t expert_codes_bytes = static_cast<std::size_t>(kN) * (kK / 2U);
+  const std::size_t expert_scales_bytes = (kK / 16U) * static_cast<std::size_t>(kN);
   void *d_weights = nullptr, *d_bs = nullptr;
-  cudaMalloc(&d_weights,
-             static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U));
-  cudaMalloc(&d_bs, static_cast<std::size_t>(kExperts) * (kK / 16U) * static_cast<std::size_t>(kN));
+  cudaMalloc(&d_weights, static_cast<std::size_t>(kExperts) * expert_codes_bytes);
+  cudaMalloc(&d_bs, static_cast<std::size_t>(kExperts) * expert_scales_bytes);
 
   std::vector<std::uint32_t> h_layout(kExperts + 1, 0);
+  std::vector<std::int32_t> h_offsets(kExperts + 1, 0);
   for (std::size_t e = 0; e < static_cast<std::size_t>(kExperts); ++e) {
     h_layout[e + 1U] = std::min(
         static_cast<std::uint32_t>(total_m),
         static_cast<std::uint32_t>(
             h_layout[e] + std::max<std::size_t>(1U, total_m / static_cast<std::size_t>(kExperts))));
+    h_offsets[e + 1U] = static_cast<std::int32_t>(h_layout[e + 1U]);
   }
   h_layout[kExperts] = static_cast<std::uint32_t>(total_m);
+  h_offsets[kExperts] = static_cast<std::int32_t>(total_m);
+
+  std::vector<std::int32_t> h_pair_idx(total_m);
+  std::iota(h_pair_idx.begin(), h_pair_idx.end(), 0);
+
+  std::vector<std::uint16_t> h_a_ones(total_m * static_cast<std::size_t>(kK), 0x3F80);
+  for (int s = 0; s < num_slots; ++s) {
+    cudaMemcpyAsync(static_cast<char*>(d_a_pool) + static_cast<std::size_t>(s) * a_size,
+                    h_a_ones.data(), a_size, cudaMemcpyHostToDevice, stream);
+  }
+  cudaMemsetAsync(d_c_pool, 0, static_cast<std::size_t>(num_slots) * c_size, stream);
+  cudaMemsetAsync(d_weights, 0x22, static_cast<std::size_t>(kExperts) * expert_codes_bytes, stream);
+  cudaMemsetAsync(d_bs, 0x38, static_cast<std::size_t>(kExperts) * expert_scales_bytes, stream);
 
   std::uint32_t* d_layout = nullptr;
+  std::int32_t* d_offsets = nullptr;
+  std::int32_t* d_pair_idx = nullptr;
   cudaMalloc(&d_layout, h_layout.size() * sizeof(std::uint32_t));
+  cudaMalloc(&d_offsets, h_offsets.size() * sizeof(std::int32_t));
+  cudaMalloc(&d_pair_idx, h_pair_idx.size() * sizeof(std::int32_t));
   cudaMemcpyAsync(d_layout, h_layout.data(), h_layout.size() * sizeof(std::uint32_t),
                   cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_offsets, h_offsets.data(), h_offsets.size() * sizeof(std::int32_t),
+                  cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_pair_idx, h_pair_idx.data(), h_pair_idx.size() * sizeof(std::int32_t),
+                  cudaMemcpyHostToDevice, stream);
+
+  // Build native llmp.decode.grouped.nvfp4.scale_atoms operands.
+  format::TensorFormat nvfp4_format{};
+  nvfp4_format.encoding = format::Encoding::kNvfp4;
+  nvfp4_format.layout = format::Layout::kScaleAtoms;
+  nvfp4_format.shape =
+      format::ShapeOf(std::array{static_cast<std::uint64_t>(kK), static_cast<std::uint64_t>(kN)})
+          .value();
+  nvfp4_format.stacked = 1;
+
+  std::vector<kernels::decode::Operand> h_operands;
+  h_operands.reserve(static_cast<std::size_t>(kExperts));
+  bool operands_ok = true;
+  for (std::size_t e = 0; e < static_cast<std::size_t>(kExperts); ++e) {
+    const std::array<kernels::decode::DevicePart, 2> parts = {
+        {{format::PartRole::kCodes,
+          static_cast<const char*>(d_weights) + e * expert_codes_bytes, expert_codes_bytes},
+         {format::PartRole::kBlockScales,
+          static_cast<const char*>(d_bs) + e * expert_scales_bytes, expert_scales_bytes}}};
+    auto op = kernels::decode::OperandOf({.format = nvfp4_format, .parts = parts});
+    if (!op) {
+      std::cerr << "Case 3 baseline: OperandOf failed: " << op.error() << "\n";
+      operands_ok = false;
+      break;
+    }
+    h_operands.push_back(*op);
+  }
+
+  kernels::decode::Operand* d_operands = nullptr;
+  if (operands_ok) {
+    cudaMalloc(&d_operands, h_operands.size() * sizeof(kernels::decode::Operand));
+    cudaMemcpyAsync(d_operands, h_operands.data(),
+                    h_operands.size() * sizeof(kernels::decode::Operand), cudaMemcpyHostToDevice,
+                    stream);
+  }
+
+  // Native llmp.decode.grouped.nvfp4.scale_atoms decode path takes F32 inputs/outputs.
+  const std::size_t x_f32_size = total_m * static_cast<std::size_t>(kK) * sizeof(float);
+  const std::size_t y_f32_size = total_m * static_cast<std::size_t>(kN) * sizeof(float);
+  const int f32_slots = std::max(
+      2, static_cast<int>(kPoolTargetBytes / std::max<std::size_t>(x_f32_size + y_f32_size, 1024U)));
+  float* d_x_f32_pool = nullptr;
+  float* d_y_f32_pool = nullptr;
+  cudaMalloc(&d_x_f32_pool, static_cast<std::size_t>(f32_slots) * x_f32_size);
+  cudaMalloc(&d_y_f32_pool, static_cast<std::size_t>(f32_slots) * y_f32_size);
+  std::vector<float> h_x_f32_ones(total_m * static_cast<std::size_t>(kK), 1.0f);
+  for (int s = 0; s < f32_slots; ++s) {
+    cudaMemcpyAsync(reinterpret_cast<char*>(d_x_f32_pool) + static_cast<std::size_t>(s) * x_f32_size,
+                    h_x_f32_ones.data(), x_f32_size, cudaMemcpyHostToDevice, stream);
+  }
+  cudaMemsetAsync(d_y_f32_pool, 0, static_cast<std::size_t>(f32_slots) * y_f32_size, stream);
+
+  kernels::decode::GroupedProduct gp{};
+  gp.format = nvfp4_format;
+  gp.experts = d_operands;
+  gp.experts_count = static_cast<std::uint64_t>(kExperts);
+  gp.first = 0;
+  gp.outputs = static_cast<std::uint64_t>(kN);
+  gp.offsets = d_offsets;
+  gp.pair_rows = d_pair_idx;
+  gp.pair_out = d_pair_idx;
+  gp.pairs = total_m;
+  gp.x_rows = total_m;
+  gp.x_stride = static_cast<std::uint64_t>(kK);
+  gp.y_rows = total_m;
+  gp.y_stride = static_cast<std::uint64_t>(kN);
+  gp.rows_hint = std::max<std::uint64_t>(1U, total_m / static_cast<std::uint64_t>(kExperts));
+  gp.by_rows = true;
 
   const int sms = GetSmCount();
   cudaEvent_t start, stop;
@@ -1499,12 +1628,23 @@ BenchmarkResult BenchmarkCase3(int rows, int warmup_iters, int bench_iters, cuda
   cudaEventCreate(&stop);
 
   // Warmup
+  bool baseline_ok = operands_ok;
   for (int i = 0; i < warmup_iters; ++i) {
     const std::size_t slot = static_cast<std::size_t>(i % num_slots);
     void* a_ptr = static_cast<char*>(d_a_pool) + slot * a_size;
     void* c_ptr = static_cast<char*>(d_c_pool) + slot * c_size;
     LaunchHummingCase3(a_ptr, d_weights, c_ptr, d_bs, d_layout, static_cast<std::uint32_t>(total_m),
                        sms, stream);
+    if (baseline_ok) {
+      const std::size_t fslot = static_cast<std::size_t>(i % f32_slots);
+      gp.x = reinterpret_cast<const float*>(reinterpret_cast<const char*>(d_x_f32_pool) +
+                                            fslot * x_f32_size);
+      gp.y = reinterpret_cast<float*>(reinterpret_cast<char*>(d_y_f32_pool) + fslot * y_f32_size);
+      if (auto st = kernels::decode::RunGrouped(gp, stream); !st) {
+        std::cerr << "Case 3 baseline: RunGrouped failed: " << st.error() << "\n";
+        baseline_ok = false;
+      }
+    }
   }
   cudaStreamSynchronize(stream);
 
@@ -1525,19 +1665,54 @@ BenchmarkResult BenchmarkCase3(int rows, int warmup_iters, int bench_iters, cuda
     humming_total_ms += ms;
   }
 
-  // Native scale_atoms grouped decode baseline is not wired into this harness
-  // yet; record Humming latency only and leave the baseline unmeasured
-  // (Rule 3 & Rule 11).
+  float baseline_total_ms = 0.0f;
+  if (baseline_ok) {
+    for (int i = 0; i < bench_iters; ++i) {
+      const std::size_t fslot = static_cast<std::size_t>(i % f32_slots);
+      gp.x = reinterpret_cast<const float*>(reinterpret_cast<const char*>(d_x_f32_pool) +
+                                            fslot * x_f32_size);
+      gp.y = reinterpret_cast<float*>(reinterpret_cast<char*>(d_y_f32_pool) + fslot * y_f32_size);
+
+      cudaEventRecord(start, stream);
+      auto st = kernels::decode::RunGrouped(gp, stream);
+      cudaEventRecord(stop, stream);
+      cudaEventSynchronize(stop);
+      if (!st) {
+        std::cerr << "Case 3 baseline: RunGrouped failed: " << st.error() << "\n";
+        baseline_ok = false;
+        break;
+      }
+
+      float ms = 0.0f;
+      cudaEventElapsedTime(&ms, start, stop);
+      baseline_total_ms += ms;
+    }
+  }
+
   res.humming_us =
       (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
-  res.baseline_us = 0.0;
-  res.baseline_measured = false;
-  res.ratio = 0.0;
-  res.speedup_pct = 0.0;
-  res.win_10_pct = false;
+  if (baseline_ok) {
+    res.baseline_us =
+        (static_cast<double>(baseline_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
+    res.baseline_measured = true;
+    res.ratio = res.humming_us / res.baseline_us;
+    res.speedup_pct = ((res.baseline_us - res.humming_us) / res.baseline_us) * 100.0;
+    res.win_10_pct = (res.humming_us <= 0.90 * res.baseline_us);
+  } else {
+    res.baseline_us = 0.0;
+    res.baseline_measured = false;
+    res.ratio = 0.0;
+    res.speedup_pct = 0.0;
+    res.win_10_pct = false;
+  }
 
   cudaEventDestroy(start);
   cudaEventDestroy(stop);
+  cudaFree(d_x_f32_pool);
+  cudaFree(d_y_f32_pool);
+  if (d_operands != nullptr) cudaFree(d_operands);
+  cudaFree(d_pair_idx);
+  cudaFree(d_offsets);
   cudaFree(d_a_pool);
   cudaFree(d_c_pool);
   cudaFree(d_weights);
