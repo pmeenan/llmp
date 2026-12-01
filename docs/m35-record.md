@@ -913,7 +913,7 @@ Implemented cross-conversation shared-prefix capture, lookup, and restoration in
 
 ## Mixed prefill and generation waves for speculative models (2026-10-31, Spike 26)
 
-Implemented M3.5 plan item "Mixed prefill and generation waves for every model" (`docs/plan.md` lines 1942–1948; Spike 26; `docs/decisions.md` D-102 2026-10-20 amendment; [Flare](docs/flare-assessment.md#owner-decision-aggregate-completion-over-cadence)) ([details](experiments/m35-mixed-speculative-waves/README.md)):
+Implemented M3.5 plan item "Mixed prefill and generation waves for every model" (`docs/plan.md` lines 1942–1948; Spike 26; `docs/decisions.md` D-102 2026-10-20 amendment; [Flare](flare-assessment.md#owner-decision-aggregate-completion-over-cadence)) ([details](experiments/m35-mixed-speculative-waves/README.md)):
 - **Admit `origin_phase == Phase::kVerify` on mixed causal `kPrefill` steps:**
   Admitted multi-row verify segments ($1 + D$ rows, `outputs == rows`, `want_head == true`) on stage 0 prefill in `step.{h,cc}`, `model_runner.cc`, and `execution_contract.cc`. In GDN and PLE blocks (`gdn.cc`, `ple.cc`), emitted `f.step.Save(...)` snapshots rather than `b.CacheStore(...)` cache commits for verify segments. In `StepTransaction::Publish`, advanced positions only for non-verify segments, deferring verify position advancements and commits to `SlotLifecycle::Accept` / `DiscardVerify`.
 - **Extend `WaveComposer` to join `kPrefill`, `kDecode`, and `kVerify`:**
@@ -926,7 +926,7 @@ Implemented M3.5 plan item "Mixed prefill and generation waves for every model" 
 
 ## DSpark confidence calibration screen and confidence-budgeted verification (2026-10-31, Spike 28)
 
-Implemented M3.5 plan item "DSpark `conf_proj` calibration screen and confidence-budgeted verification width" (`docs/plan.md` lines 1954–1956; Spike 28; `docs/decisions.md` D-102 2026-10-20 amendment; [Flare](docs/flare-assessment.md#owner-decision-aggregate-completion-over-cadence)) ([details](experiments/m35-dspark-confidence-budget/README.md)):
+Implemented M3.5 plan item "DSpark `conf_proj` calibration screen and confidence-budgeted verification width" (`docs/plan.md` lines 1954–1956; Spike 28; `docs/decisions.md` D-102 2026-10-20 amendment; [Flare](flare-assessment.md#owner-decision-aggregate-completion-over-cadence)) ([details](experiments/m35-dspark-confidence-budget/README.md)):
 - **Sinkhorn Pre-Norm Hidden State Carry (`src/components/hc.{h,cc}`, `src/components/step.{h,cc}`):**
   Emitted pre-norm hidden stream sum `carry = sum` in `hc.mix` at `Site::kFinalNorm` when `f.carry_needed` is asserted; wired carry activation in `step.cc` when the output stage is `head.linear` with `confidence = true`. Admitted 1-column shapes across rank 1 and rank 2 in `CheckRole`.
 - **Markov Confidence Head (`src/components/blocks.cc`):**

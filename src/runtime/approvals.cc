@@ -2544,7 +2544,8 @@ constexpr std::array kApprovals{
     // decode_8k 0.9929x, c1_decode 0.9926x, c2_decode 0.9870x unresolved; c4_decode 0.9526x
     // Post-67c38871 (Tracks 2BZ + 2CL + 2CT) D-142 swap ABBA vs vLLM v0.33.0
     // (spark-b, 67c38871-q38nv-abba4, n=4, --equiv-bound 0.01, greedy_ok=true,
-    // cache_n_violations=0): QUALIFIED (6 faster, 2 parity, 0 slower, 0 unresolved:
+    // cache_n_violations=0, docs/experiments/m35-perf-audit/qwen38-27b-nvfp4-abba-qualify.md):
+    // QUALIFIED (6 faster, 2 parity, 0 slower, 0 unresolved:
     // prefill_8k 1.1527x [1.0914, 1.2176], decode_8k 1.0095x [1.0067, 1.0122],
     // c1 1.0098x [1.0048, 1.0148], c2 1.0285x [1.0259, 1.0311], c4 1.0103x [0.9995, 1.0211],
     // walls 1.0055x/1.0190x/1.0019x); envelope C4 at 8,192 context as measured.
@@ -2570,7 +2571,8 @@ constexpr std::array kApprovals{
     // context, 4 slots. D-142 interleaved ABBA vs TensorFold
     // (llmp-tensorfold:cb2ebf0-m35-reference, spark, 22187d14-q27b-mlx-abba4-r4
     // @ 22187d14, n=4 dual, --equiv-bound 0.01, greedy_ok=true,
-    // cache_n_violations=0): QUALIFIED (8/8 faster: prefill_8k 1.0095x
+    // cache_n_violations=0, docs/experiments/m35-perf-audit/qwen38-27b-mlx-abba-qualify.md):
+    // QUALIFIED (8/8 faster: prefill_8k 1.0095x
     // [1.0046, 1.0144] 1447.04 vs 1433.44, decode_8k 1.0200x 14.42 vs 14.14,
     // c1 1.0207x 14.81 vs 14.51, c2 1.0183x 28.28 vs 27.78, c4 1.0540x 54.48
     // vs 51.69, walls 1.0206x/1.0217x/1.0535x).
@@ -3068,7 +3070,8 @@ constexpr std::array kApprovals{
     // and at 262,144 against its F32-K/V, non-flash-attention truth (v4);
     // greedy equality at twelve owners. D-142 ABBA n=4 vs llama.cpp v1.0.0
     // (spark 56f9b8ef-dflash2-abba4-r2, greedy_ok=true, cache_n_violations=0,
-    // --equiv-bound 0.01): 6/6 faster (c1 1.0118x [1.0055, 1.0181] / wall
+    // --equiv-bound 0.01, docs/experiments/m35-perf-audit/dflash2-qwen38-27b-abba-qualify.md):
+    // 6/6 faster (c1 1.0118x [1.0055, 1.0181] / wall
     // 1.0816x, c2 1.2220x / wall 1.2601x, c4 1.4881x / wall 1.4196x).
     Approval{.name = "dflash2-qwen3.8-27b-q4_0",
              .label = "Qwen3.8 27B DFlash2",
@@ -3243,7 +3246,8 @@ constexpr std::array kApprovals{
     // peak 24.73 GiB vs 107.05 GiB); envelope C4 at 8,192 context.
     // Post-992159a7 (Tracks 2BX + 2BY + 2BZ + 2CM + 2CV) D-142 swap ABBA vs vLLM v0.33.0
     // (spark-b, 992159a7-bolt74b-abba5, n=5, --equiv-bound 0.01, greedy_ok=true,
-    // cache_n_violations=0): QUALIFIED (prefill_8k 1.0900x [1.0799, 1.1002],
+    // cache_n_violations=0, docs/experiments/m35-perf-audit/nemotron-bolt-74b-abba-qualify.md):
+    // QUALIFIED (prefill_8k 1.0900x [1.0799, 1.1002],
     // decode_8k 1.2023x [1.1702, 1.2353], c1 1.1948x [1.1840, 1.2057],
     // c2 1.1314x [1.1084, 1.1548], c4 1.0057x [0.9854, 1.0263] LB 0.9901x parity,
     // walls 1.1206x/1.0596x/1.0031x); envelope C4 at 8,192 context.
@@ -3297,7 +3301,8 @@ constexpr std::array kApprovals{
     // INK-10 short 7/7 PASS vs PyTorch PR BF16 truth; envelope C4 at 10,240
     // context. D-142 interleaved ABBA vs vllm-ink
     // (llmp-vllm-ink-reference:20261120, spark-b, 33d7ea1a-ink-abba4 @ 33d7ea1a,
-    // n=4 dual, --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0):
+    // n=4 dual, --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0,
+    // docs/experiments/m35-perf-audit/inkling-2-mini-abba-qualify.md):
     // QUALIFIED (prefill_8k 1.0981x faster 3104.96 vs 2827.74, decode_8k
     // 1.0091x parity 1sLB 0.9906x 35.70 vs 35.38, c1 1.0068x faster 36.67 vs
     // 36.43, c2 1.0434x faster 57.36 vs 54.98, c4 1.0167x faster 83.21 vs
@@ -3652,7 +3657,8 @@ constexpr std::array kApprovals{
     // passage/reference evidence; it does not qualify a multirow recipe.
     // No drafter approval names this target. D-142 ABBA n=4 vs llama.cpp v1.0.0
     // (spark 46d1fdac-ds4-iq2xxs-abba4-r2, mode=swap, --equiv-bound 0.01,
-    // greedy_ok=true, cache_n_violations=0): QUALIFIED (7 faster, 1 parity:
+    // greedy_ok=true, cache_n_violations=0,
+    // docs/experiments/m35-perf-audit/dsv4-iq2xxs-abba-qualify.md): QUALIFIED (7 faster, 1 parity:
     // pf8k 2.1409x, dec8k 1.1211x, c1 1.0949x, c2 1.0375x, c4 1.0172x [1-sided
     // 95% LB 0.9910x], walls 1.1491x-1.1721x).
     Approval{.name = "deepseek-v4-flash-iq2xxs-w2q2k-chat-v2-imatrix-0731",
@@ -3670,7 +3676,8 @@ constexpr std::array kApprovals{
              .performance = PerformanceStatus::kQualified},
     // D-142 qualified (aba96c61-dspark-q8-abba4-r2 on spark, n=4 swap ABBA vs
     // llama.cpp v1.0.0 --spec-type draft-dspark --spec-draft-n-max 3,
-    // --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0): 6/6 faster
+    // --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0,
+    // docs/experiments/m35-perf-audit/dspark-dsv4-q8-abba-qualify.md): 6/6 faster
     // (c1 1.1321x, c2 1.1810x, c4 1.1139x; walls 1.2050x/1.2452x/1.2190x).
     Approval{.name = "dspark-deepseek-v4-flash-0731-q8_0",
              .label = "DSpark",
@@ -3891,8 +3898,7 @@ constexpr std::array kMingImageTransformerSources{
                   "73c70763356a57d5d3cd04e91e714cb0b86081a3e922b594659b58f2ab49bc90",
                   2973221616ULL},
     SourceReceipt{"diffusion_pytorch_model-00005-of-00005.safetensors",
-                  "0c178789512c7f5d45a7b0c1c561f868704cd0fa77d4cb32f8d7ea06b2707781",
-                  448391960ULL},
+                  "0c178789512c7f5d45a7b0c1c561f868704cd0fa77d4cb32f8d7ea06b2707781", 448391960ULL},
     SourceReceipt{"diffusion_pytorch_model.safetensors.index.json",
                   "21f362456d5f8394b516215521d7de8d44f8353e170043f82d902913eef5a2cc", 48821ULL},
 };
@@ -3960,12 +3966,15 @@ constexpr std::array kImageApprovals{
                   .spec = "ef266ac1b35803f731982a027d31e3656eb31ddd7fde94f4d549bc70ef70a88a",
                   .components = kQwenImageComponents,
                   .performance = PerformanceStatus::kQualified},
-    // Track C (C8 Image): Ming-Image-0.1-Design RGBA diffusion pipeline
-    // (spark c8c-ming-qgate1 & c8c-ming-speed-512, spark-b c8c-ming-review-fix):
-    // 1024x1024 RGBA PSNR 30.13 dB / cos 0.9993 vs PyTorch/diffusers, solo warm
-    // 1.121x faster at 512x512 (4.489s vs 5.033s) and 1.155x faster at 1024x1024
-    // (17.137s vs 19.799s), true same-prompt (n=2/4, 42.98 dB) and cross-bucket
-    // mixed-prompt (n=2, 42.76 dB) batching 1.092x-1.116x faster/img.
+    // Track C (C8 Image) + D-142 interleaved ABBA: Ming-Image-0.1-Design RGBA
+    // diffusion pipeline (spark c8c-ming-qgate1, spark-b c8c-ming-review-fix &
+    // review-ming-abba-r2, docs/experiments/m35-perf-audit/ming-image-abba-qualify.md):
+    // 1024x1024 RGBA PSNR 30.13 dB / cos 0.9993 vs PyTorch/diffusers, same-prompt
+    // (n=2/4, 42.98 dB) and cross-bucket mixed-prompt (n=2, 42.76 dB) batching;
+    // D-142 dual n=4 ABBA vs llmp-hf-reference:20261103 (Ming-Image@3515cd7b BF16,
+    // --equiv-bound 0.01): QUALIFIED 3/3 faster — c1_512 1.1112x [1.0786, 1.1447],
+    // c1_1024 1.1151x [1.0795, 1.1518], c4_512 1.1597x [1.1542, 1.1652] (and
+    // 1.0939x/1.1015x/1.1422x faster even vs ref pure GPU gen_s excl. PNG encode).
     ImageApproval{.name = "ming-image-0.1-design",
                   .label = "MingImage",
                   .architecture = "MingImagePipeline",
@@ -4986,7 +4995,8 @@ constexpr std::array kKokoro82mComponents{
 
 constexpr std::array kSpeechApprovals{
     // D-142 n=4 interleaved ABBA (spark-b, breeze-9159009e-abba @ 9159009e, 8 distinct prompts
-    // at checkpoint-default sampling T=0.9 top_k=50 rep_pen=1.1, 0 runaways across 192 utterances)
+    // at checkpoint-default sampling T=0.9 top_k=50 rep_pen=1.1, 0 runaways across 192 utterances,
+    // docs/experiments/m35-perf-audit/breeze-tts2-abba-qualify.md)
     // vs llmp-tts-reference:20261103: QUALIFIED (6/6 faster: c1/c2/c4 inv_rtf 1.6030x/1.7927x/
     // 2.7722x, c1/c2/c4 wall_s 1.5283x/1.7060x/2.6209x).
     SpeechApproval{.name = "breeze-tts-2",
@@ -5004,8 +5014,10 @@ constexpr std::array kSpeechApprovals{
                    .components = kQwen3Tts06bCustomVoiceComponents,
                    .performance = PerformanceStatus::kQualified},
     // Track A D-142 exclusive --gpu ABBA vs llmp-tts-reference:20261103 (spark-b,
-    // trackA-qwen3tts-abba3, n=3): QUALIFIED (6/6 faster: c1/c2/c4 inv_rtf
-    // 2.0577x/1.2786x/1.6100x, walls 2.0000x/1.1134x/1.5027x).
+    // trackA-qwen3tts-abba3, n=3,
+    // docs/experiments/m35-perf-audit/qwen3-tts-variants-abba-qualify.md):
+    // QUALIFIED (6/6 faster: c1/c2/c4 inv_rtf 2.0578x/1.2786x/1.6100x,
+    // walls 1.9999x/1.1134x/1.5024x).
     SpeechApproval{.name = "qwen3-tts-12hz-0.6b-base",
                    .label = "Qwen3TTS06BBase",
                    .architecture = "Qwen3TTSSpeechPipeline",
@@ -5014,9 +5026,11 @@ constexpr std::array kSpeechApprovals{
                    .components = kQwen3Tts06bBaseComponents,
                    .performance = PerformanceStatus::kQualified},
     // Track A D-142 exclusive --gpu ABBA vs llmp-tts-reference:20261103 (spark-b,
-    // trackA-qwen3tts-abba17b, n=3): all 3 inv_rtf faster (1.8795x/1.0392x/1.4212x)
-    // and c1/c4 wall faster (1.7833x/1.3423x); c2_wall_s 0.9425x due to missing
-    // HTTP micro-batch coalesce window for large base64 reference_audio.
+    // trackA-qwen3tts-abba17b, n=3,
+    // docs/experiments/m35-perf-audit/qwen3-tts-variants-abba-qualify.md):
+    // all 3 inv_rtf faster (1.8795x/1.0392x/1.4212x) and c1/c4 wall faster
+    // (1.7833x/1.3423x); c2_wall_s 0.9425x due to missing HTTP micro-batch
+    // coalesce window for large base64 reference_audio.
     SpeechApproval{.name = "qwen3-tts-12hz-1.7b-base",
                    .label = "Qwen3TTS17BBase",
                    .architecture = "Qwen3TTSSpeechPipeline",
@@ -5025,9 +5039,10 @@ constexpr std::array kSpeechApprovals{
                    .components = kQwen3Tts17bBaseComponents,
                    .performance = PerformanceStatus::kSlower},
     // Track A D-142 exclusive --gpu ABBA vs llmp-tts-reference:20261103 (spark-b,
-    // trackA-qwen3tts-abba17b + trackA-qwen3tts-abba4-cv-vd, n=7): QUALIFIED
-    // (c1/c2 inv_rtf 1.8817x/1.3585x faster, c4 inv_rtf 1.1398x 1sLB 0.9988x parity,
-    // c1/c2 wall 2.0729x/1.2806x faster, c4 wall 0.9707x unresolved).
+    // trackA-qwen3tts-abba17b + trackA-qwen3tts-abba4-cv-vd, n=7,
+    // docs/experiments/m35-perf-audit/qwen3-tts-variants-abba-qualify.md): QUALIFIED
+    // (c1/c2 inv_rtf 1.8817x/1.3585x faster, c4 inv_rtf 1.1398x parity,
+    // c1/c2 wall 2.0729x/1.2806x faster, c4 wall 0.9706x unresolved).
     SpeechApproval{.name = "qwen3-tts-12hz-1.7b-customvoice",
                    .label = "Qwen3TTS17BCustomVoice",
                    .architecture = "Qwen3TTSSpeechPipeline",
@@ -5036,8 +5051,9 @@ constexpr std::array kSpeechApprovals{
                    .components = kQwen3Tts17bCustomVoiceComponents,
                    .performance = PerformanceStatus::kQualified},
     // Track A D-142 exclusive --gpu ABBA vs llmp-tts-reference:20261103 (spark-b,
-    // trackA-qwen3tts-abba17b + trackA-qwen3tts-abba4-cv-vd, n=7): QUALIFIED
-    // (6/6 faster: c1/c2/c4 inv_rtf 1.8521x/1.2888x/1.3332x, walls
+    // trackA-qwen3tts-abba17b + trackA-qwen3tts-abba4-cv-vd, n=7,
+    // docs/experiments/m35-perf-audit/qwen3-tts-variants-abba-qualify.md): QUALIFIED
+    // (6/6 faster: c1/c2/c4 inv_rtf 1.8521x/1.2888x/1.3331x, walls
     // 2.1770x/1.3402x/1.4469x).
     SpeechApproval{.name = "qwen3-tts-12hz-1.7b-voicedesign",
                    .label = "Qwen3TTS17BVoiceDesign",

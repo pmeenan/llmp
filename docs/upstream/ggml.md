@@ -17,7 +17,9 @@
   only GGML's tensor code and the CUDA kernels it launches, with its own
   dispatch (D-053, D-077). Its changes are in
   [third_party/patches/ggml/](../../third_party/patches/ggml/): 0001-0003,
-  0006-0019 rebased onto b12318, 0004 dropped, 0020 and 0021 added (D3b,
+  0006-0019 rebased onto b12318 (including `0015-llmp-mxfp8-activations.patch`:
+  `GGML_PREC_F8` and Blackwell `mma_block_scaled_e2m1_e4m3` MXFP4×MXFP8 `m16n8k32`
+  MMQ path with UE8M0 per-32 scales, guarded under `GGML_LLMP`), 0004 dropped, 0020 and 0021 added (D3b,
   [report](../experiments/m35-d3b-ggml-mmq/README.md)), 0022 added (G4: F32 P·V
   accumulators, RE-068), 0023 (GGML_MAX_SRC), 0024 (Q4_0 key dot, KVQ4), 0025 (vector attention skips
   hidden cells, D2f-1d), 0026 (whole tiles for causal prompt chunks of MLA's one-stage

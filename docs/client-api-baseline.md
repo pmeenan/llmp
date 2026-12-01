@@ -402,15 +402,46 @@ streamed finish chunk and `message_delta`. OpenAI's `image_url.detail`
   lists them, never mapped to a speaker), `instructions`,
   `response_format` (`wav` or `pcm`, 24 kHz 16-bit mono), `speed` (1 only)
   and `stream` (`false` only; other values a 400, `unsupported_parameter`).
-  Extensions: `language`, `seed`, `temperature`, `top_k`, `top_p` and
+  Extensions: `language`, `seed`, `temperature`, `top_k`, `top_p`,
   `repetition_penalty` (absent: the model's generation defaults; one
-  setting applies to the talker and the code predictor alike).
+  setting applies to the talker and the code predictor alike), and voice
+  cloning via `reference_audio` (base64 or `data:` URI WAV clip) with
+  optional `reference_text` (transcript of the reference clip; passing
+  `reference_text` without `reference_audio` is a 400, and passing
+  `reference_audio` to a model without bound cloning encoders is a 400
+  `unsupported_parameter`).
   `instructions` to a checkpoint that takes none (Qwen3-TTS 0.6B, whose
   upstream drops it silently) is a 400, never ignored.
   Behaviour and limits: [runtime-serving.md](runtime-serving.md#speech).
 - **Discovery.** A served speech model's `/v1/models` entry carries
   `architecture` `{"input_modalities":["text"],"output_modalities":["audio"]}`
   and `llmp.speech`.
+
+**Video generation (`/v1/videos`, M3.5 P8 / C8).**
+
+- **`POST /v1/videos`.** Asynchronous video generation job submission for
+  served video diffusion pipelines (`LTX-2.5`, `MiniMax-H3`), supporting
+  text-to-video (T2V) and raw-image image-to-video (I2V). Returns a job
+  record with its `id` and lifecycle status (`queued`, `running`,
+  `completed`, `failed`, `cancelled`; client disconnect / cancel maps to
+  `499 → kCancelled`). Models that do not generate video refuse with `400`
+  (`invalid_model_type`).
+- **`GET /v1/videos/{id}`.** Returns current JSON job status and metadata
+  (`404` `job_not_found` when unknown or expired).
+- **`GET /v1/videos/{id}/content`.** Downloads the generated MP4 bytes
+  (loaded on a background worker thread off the HTTP event loop so large
+  spilled MP4 reads never stall other requests).
+- **`DELETE /v1/videos/{id}`.** Cancels a queued or running video job and
+  deletes its job record (`{"id":...,"deleted":true}`; `404` `job_not_found`
+  when absent).
+
+**Structured schema decisions (`/v1/systemone`, M3.5 P1c).**
+
+- **`POST /v1/systemone`.** Native structured-decision endpoint for
+  schema-decision compositions (`SystemOne-2.0-Mini-0413`). Takes `model`,
+  schema/decision fields, text inputs, and optional inline base64 / data-URI
+  `images`. Refuses `videos` (`400` `unsupported_media`), `stream=true`
+  (`400`), and non-decision models (`400` `invalid_model_type`).
 
 ## Shared correctness and limits
 

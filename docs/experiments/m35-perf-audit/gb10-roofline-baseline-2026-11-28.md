@@ -280,7 +280,7 @@ Drafters run paired with their target model (multi-token draft + verify) and are
 ## 6. Methodology & Notes
 
 ### GB10 Hardware Ceilings (`docs/environment.md`, M0, M3.5)
-- **LPDDR5X Memory Bandwidth:** **273 GB/s** theoretical peak; **245 GB/s** measured sustained streaming (`~242 GB/s` device-VMM scan in M0/D-034; `231–236 GB/s` measured `fp8_scaled.split` GEMV in U7d; `245 GB/s` benchmark floor in `final-gaps-audit-2026-11-28.md`).
+- **LPDDR5X Memory Bandwidth:** **273 GB/s** theoretical peak; **245 GB/s** sustained streaming ceiling (`~242 GB/s` device-VMM scan in M0/D-034, `docs/environment.md`; `231–236 GB/s` measured `fp8_scaled.split` GEMV in U7d).
 - **Tensor-Core Dense Compute Tiers:**
   - **BF16 / FP16 / W4A16 (EXL3, AWQ, GPTQ, MLX, Q1_0, PQ2_0):** **100 TFLOPS** nominal dense baseline (GB10 boost reaches ~110–118 TFLOPS on optimal large shapes, explaining `gemma-4-e4b-it-bf16` hitting `108.5 TFLOPS`).
   - **FP8 / W8A8 / INT8-MMQ (FineGrained FP8, GGUF Q8/Q4/Q2/MXFP4/NVFP4):** **200 TFLOPS** dense theoretical peak (measured CUTLASS block-FP8 GEMM on GB10: `138–145 TFLOPS` at `M=4096` in M3.5 FP8P/XM5).
@@ -301,4 +301,4 @@ Drafters run paired with their target model (multi-token draft + verify) and are
 ### Special Model Notes
 - **`inkling-2-mini`:** Loops layers `6..17` `3×` per forward pass (48 layer visits over 24 physical layers). Roofline uses exact visited weight bytes (`3.74 GB` shared + `29.43 GB` experts across 48 visits) rather than `1×` storage bytes (`2.32 GB` + `15.67 GB`).
 - **Ratio-Derived Latest Qualifications:** For `gpt-oss-120b-exl3` (`track2s-gptoss-exl3-qualify.md`) and `gemma-4-26b-a4b-it-exl3-4.10bpw` (`track2lmo-muse-g426-410-qualify.md`), the final qualification reports recorded exact `llmp/ref` ratios without raw `tok/s` columns; `llmp` throughput is derived as `ref_tok_s × latest_ratio` from the immediately preceding ExLlamaV3 v1.6.6 ABBA run (`track2o-mimo-exl3-qualify.md` and `track1-gemma4-exl3-muse-sweep.md`). Similarly, `bonsai-27b-q1_0` ref `tok/s` is derived from `track2-bonsai-q1-decode-qualify.md` `llmp / ratio`.
-- **`qwen3.8-flash-next-modelopt` & `qwen3.8-27b-mlx`:** Latest post-2026-10-28 numbers come from `docs/experiments/m35-perf-audit/final-gaps-audit-2026-11-28.md` (`C4` for `flash-next-modelopt`; `C1`/`C2` for `qwen3.8-27b-mlx`); cells not reported with raw `tok/s` there are marked `—`.
+- **`qwen3.8-flash-next-modelopt` & `qwen3.8-27b-mlx`:** Snapshot numbers above reflect the 2026-11-28 pre-closeout sweeps (`track1-flash-inkling-sweep.md` and `track2-mlx-parity.md`); cells without raw `tok/s` in that snapshot are marked `—`. For the subsequent `qwen3.8-27b-mlx` D-142 `QUALIFIED` `n=4` ABBA (`8/8` `faster`, `1.0095×–1.0540×` vs TensorFold), see [qwen38-27b-mlx-abba-qualify.md](qwen38-27b-mlx-abba-qualify.md).

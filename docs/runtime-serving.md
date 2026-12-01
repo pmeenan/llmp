@@ -1438,26 +1438,32 @@ with `llmp import`"), and a configuration names the v1 import's ID; nothing
 is synthesized from a compiled profile or bound by a per-family binder.
 The v0 IDs in older reports are history. All LLM models (Gemma 2, Gemma 3,
 Gemma 4 26B-A4B and 31B, Qwen3.8 native ModelOpt with MTP and GGUF, DeepSeek V4
-with DSpark) and their drafters, as well as image compositions (Qwen-Image-2.1),
+with DSpark) and their drafters, as well as image compositions (`Qwen-Image-2.1`,
+`Ming-Image-0.1-Design`),
 are served on the shared engine through `Llm` (`runtime/serving.h`) and
 `EngineImage` (`runtime/engine_image.h`). All legacy per-family serving classes,
 runners, plans and graph builders have been deleted.
 `src/runtime/serving.cc` (`Server::Make`) builds all LLM and drafter sessions
 through `ComponentLlmBuild` (`src/runtime/component_build.h`) onto `Llm`,
 image compositions onto `EngineImage`, and composite pipelines (decision,
-embedding, speech, video) through `ComponentPipelineBuild`
+embedding, speech, transcription, video) through `ComponentPipelineBuild`
 (`src/runtime/component_build_pipeline.h`: `ReadPipelineAdmission`, the token
 stage as the `Llm` its component artifact serves, the typed stages over the
-device backend) onto their `EnginePipeline` adapter, whose routes still
-refuse (`400`) until a composition of the kind is qualified (C7: the
-speech backend refuses a request's `reference_audio` as
-`unsupported_parameter` until the model binds the encoders its
-`CloningNeeds` name on `EngineSpeech::voices()`, `runtime/voice.h`, and
-`reference_text` without `reference_audio` gets the parser's `400`). A
-speech composition of a talker, its code predictor and its codec (`llmp
-import CHECKPOINT --speech-codec CHECKPOINT/speech_tokenizer`, P6a-2g)
-serves `/v1/audio/speech` ("Speech" below); any other speech composition
-answers `invalid_model_type`. All are gated by `src/runtime/component_admission.h`
+device backend) onto their `EnginePipeline` adapters:
+`/v1/systemone` serves structured schema decision pipelines (`SystemOne-2.0-Mini-0413`),
+`/v1/embeddings` serves dense embedding encoders (`EmbeddingGemma-2`, `Qwen3-Embedding-8B`,
+`Embedding-M-Large`, `BGE-M3`, `nomic-embed-text-v1.5`),
+`/v1/audio/transcriptions` serves ASR models (`Whisper-large-v3-turbo`),
+`/v1/audio/speech` serves speech compositions — autoregressive talker + code predictor +
+codec pipelines (`Qwen3-TTS` 12 Hz 0.6B/1.7B variants, `Breeze-TTS-2`) and non-autoregressive
+acoustic/vocoder pipelines (`Kokoro-82M`), with voice cloning (`reference_audio` and optional
+`reference_text`) active on models that bind the encoders named by `CloningNeeds` on
+`EngineSpeech::voices()` (`runtime/voice.h`, e.g., `Qwen3-TTS` Base variants; models without
+cloning encoders refuse `reference_audio` as `unsupported_parameter`, and `reference_text`
+without `reference_audio` gets the parser's `400`) — and `/v1/videos` serves T2V and
+raw-image I2V video diffusion pipelines (`LTX-2.5`, `MiniMax-H3`). Any unserved or
+mismatched composition answers `invalid_model_type` (`400`). All are gated by
+`src/runtime/component_admission.h`
 (validating every stored v1 `spec.json`, tensor formats, component catalog,
 fold receipts and mapping recipes directly under D-119). Historical LLM
 approvals are retained only when their complete source and execution contracts
@@ -1744,20 +1750,20 @@ keeps a spill file per pipeline stage (D-112): `slot-N.state` for the
 target, `slot-N.stage-S.state` for drafter stage S. A model's directory is
 named by its artifact's ID.
 
-**The record** (`runtime/kept_record.h`, format version 2, D-112) is
+**The record** (`runtime/kept_record.h`, format version 3, D-112) is
 strict JSON, written whole (a temporary file synced and renamed over it,
 only if it is still the file written, the directory synced) and ending
 with the XXH3-128 of everything before it. It names a file a stage
 (`stages`), and its extents' and checkpoint ranges' `region` is the stage;
 its layout is `model::KeptLayoutId` (the spec bound to its artifacts and
 every stage's layout). Version 1 (the retired M3 runners' one spill file a
-slot) is no longer read: a record of it is refused like any record that
-does not validate and its files discarded; nothing is migrated. Its
-fields:
+slot) and version 2 (SHA-256 digests) are no longer read: a record of either
+is refused like any record that does not validate and its files discarded;
+nothing is migrated. Its fields:
 
 | Field | What it holds | Refused when |
 | --- | --- | --- |
-| `format`, `version` | `llmp-kept-conversation`, 2 | another format or version |
+| `format`, `version` | `llmp-kept-conversation`, 3 | another format or version |
 | `build` | the version, commit, SDK, target and the executable file's device, inode, inode generation, size and modification time, the execution seal, and the artifact's content digest (D-138: a re-import keeps the ID, not the content) | not this build's (another build, or this one rebuilt or reinstalled) or not this content's |
 | `artifact`, `drafter`, `layout` | the model's artifact and drafter IDs; `model::KeptLayoutId` | not this model's or layout's (a changed context is another layout) |
 | `slot`, `stages` (each `file`, `device`, `inode`, `generation`, `file_bytes`) | the slot, and each stage's spill file's name, identity and size (its region's bytes) | another slot's or stage's, or not the file it names, or another size |

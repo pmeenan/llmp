@@ -69,6 +69,14 @@
   (`src/kernels/exl3/heavy_moe.cu`) takes the experts above it, as upstream's
   `block_sparse_mlp.py` hands experts above `fused_rows` to
   `moe_batch_recon.py`. Nothing to send upstream.
+  Patch `0013-llmp-moe-oai-bias-pad.patch` extends upstream's fused decode
+  (`exl3_moe_coop`) and fused prefill (`exl3_moe`) MoE kernels with clamped
+  OpenAI SwiGLU (`MOE_ACT_SILU_OAI = 3` + `act_limit`), optional per-expert
+  `F16`/`F32` biases (`gate_bias`, `up_bias`, `down_bias`, `bias_is_f32`)
+  bounded to logical hidden/intermediate dimensions, and 128-padded trellis
+  widths (`H <= Hi`, `I_logical <= I`, `H_out <= Ho`) needed by `gpt-oss` EXL3
+  MoE models; unpadded, unbiased calls retain the original fast paths. Candidate
+  upstream extension for EXL3 `gpt-oss` MoE support.
   Patch `0014-llmp-decode-l2-stream-and-barrier.patch` adds a caller-hoisted
   `cp.async.cg.shared.global.L2::cache_hint` helper (`cp_async_policy`) in
   `ptx.cuh`, hoists `createpolicy.fractional.L2::evict_first.b64` once before
