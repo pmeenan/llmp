@@ -1770,6 +1770,12 @@ LLMP_GGML_RECIPE(kQ16_0StoreName, llmp::ir::Primitive(llmp::ir::Op::kCacheStore)
                  1, ([](ConstNodes n) { return CheckQ16_0Store(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunQ16_0Store(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kMlaKvPrepName, llmp::ir::Fused(llmp::ir::FusedKind::kMlaKvPrep),
+                 "MlaKvPrepKernel: fused MLA latent RMSNorm * gamma + optional RoPE written "
+                 "directly into 1..4 owners' F16 latent KV caches with PDL ordering",
+                 1, ([](ConstNodes n) { return CheckMlaKvPrep(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunMlaKvPrep(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.ssm.scan", llmp::ir::Fused(llmp::ir::FusedKind::kSsmScan),
                  "SsmScan recurrence over [sk, sv] state per head", 1,
                  ([](ConstNodes n) { return CheckSsmScan(n[0]); }),

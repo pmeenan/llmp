@@ -812,28 +812,87 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId kva = b.MatMul(w(kKvA), in_stream);
     const std::uint64_t el = 4;
     const std::uint64_t kva_stride = d.kv_a_width * el;
-    const ir::TensorId c_kv =
-        b.Cont(b.View(kva, Shape({d.kv_lora_rank, rows}), {el, kva_stride}, 0));
-    const ir::TensorId c_norm = b.Mul(b.RmsNorm(c_kv, d.eps), parameters.Norm(kKvANorm));
+    const std::uint64_t kd = d.kv_lora_rank + d.qk_rope_dim;
+    const std::uint64_t vd = d.kv_lora_rank;
 
-    ir::TensorId k_rows{};
-    if (d.qk_rope_dim > 0) {
-      const ir::TensorId k_r = b.Cont(
-          b.View(kva, Shape({d.qk_rope_dim, 1, rows, 1}),
-                 {el, d.qk_rope_dim * el, kva_stride, kva_stride * rows}, d.kv_lora_rank * el));
-      ir::TensorId k_r_rot = k_r;
-      if (!d.nope) {
-        k_r_rot = b.Rope(k_r, f.step.Positions(), {}, MakeRopeParams(d));
+    bool contiguous_segments = !f.step.segments().empty();
+    std::uint64_t seg_row_cursor = 0;
+    for (const SegmentRows& seg : f.step.segments()) {
+      if (seg.rows == 0 || seg.first_row != seg_row_cursor) {
+        contiguous_segments = false;
+        break;
       }
-      const ir::TensorId k_r_2d = b.Reshape(k_r_rot, Shape({d.qk_rope_dim, rows}));
-      k_rows = b.Concat(c_norm, k_r_2d, 0);
+      seg_row_cursor += seg.rows;
+    }
+    if (seg_row_cursor != rows) contiguous_segments = false;
+
+    const bool fused_kv_prep = kv_enc == format::Encoding::kF16 && contiguous_segments;
+    ir::TensorId k_rows{};
+    if (fused_kv_prep) {
+      const ir::RopeParams rp = MakeRopeParams(d);
+      const ir::MlaKvPrepParams prep_params{
+          .kv_lora_rank = static_cast<std::uint32_t>(d.kv_lora_rank),
+          .qk_rope_dim = static_cast<std::uint32_t>(d.qk_rope_dim),
+          .original_context = rp.original_context,
+          .eps = d.eps,
+          .rope_base = rp.base,
+          .rope_scale = rp.scale,
+          .ext_factor = rp.ext_factor,
+          .attn_factor = rp.attn_factor,
+          .beta_fast = rp.beta_fast,
+          .beta_slow = rp.beta_slow,
+          .rope_mode = rp.mode,
+          .nope = d.nope,
+      };
+      const ir::TensorId norm_w = parameters.Norm(kKvANorm);
+      const ir::TensorId all_pos = f.step.Positions();
+      const auto& segs = f.step.segments();
+      for (std::size_t s0 = 0; s0 < segs.size(); s0 += ir::kMlaKvPrepOwnersMax) {
+        const std::size_t s1 = std::min(segs.size(), s0 + std::size_t{ir::kMlaKvPrepOwnersMax});
+        const std::uint64_t first_row = segs[s0].first_row;
+        std::uint64_t chunk_rows = 0;
+        for (std::size_t s = s0; s < s1; ++s) chunk_rows += segs[s].rows;
+        ir::TensorId chunk_kva = kva;
+        ir::TensorId chunk_pos = all_pos;
+        if (s0 != 0 || s1 != segs.size()) {
+          chunk_kva = b.View(kva, Shape({d.kv_a_width, chunk_rows}),
+                             ViewStrides(el, kva_stride, 0, Shape({d.kv_a_width, chunk_rows})),
+                             first_row * kva_stride);
+          chunk_pos = b.View(all_pos, Shape({chunk_rows}),
+                             ViewStrides(4, 0, 0, Shape({chunk_rows})), first_row * 4);
+        }
+        std::array<ir::TensorId, 3 + (2 * ir::kMlaKvPrepOwnersMax)> srcs{};
+        std::size_t nsrc = 0;
+        srcs[nsrc++] = chunk_kva;
+        srcs[nsrc++] = norm_w;
+        srcs[nsrc++] = chunk_pos;
+        for (std::size_t s = s0; s < s1; ++s) {
+          srcs[nsrc++] = f.State(s, 0);
+          srcs[nsrc++] = f.step.StoreCells(s, cells);
+        }
+        b.Fused(ir::FusedKind::kMlaKvPrep, std::span(srcs).first(nsrc), prep_params);
+      }
     } else {
-      k_rows = c_norm;
+      const ir::TensorId c_kv =
+          b.Cont(b.View(kva, Shape({d.kv_lora_rank, rows}), {el, kva_stride}, 0));
+      const ir::TensorId c_norm = b.Mul(b.RmsNorm(c_kv, d.eps), parameters.Norm(kKvANorm));
+
+      if (d.qk_rope_dim > 0) {
+        const ir::TensorId k_r = b.Cont(
+            b.View(kva, Shape({d.qk_rope_dim, 1, rows, 1}),
+                   {el, d.qk_rope_dim * el, kva_stride, kva_stride * rows}, d.kv_lora_rank * el));
+        ir::TensorId k_r_rot = k_r;
+        if (!d.nope) {
+          k_r_rot = b.Rope(k_r, f.step.Positions(), {}, MakeRopeParams(d));
+        }
+        const ir::TensorId k_r_2d = b.Reshape(k_r_rot, Shape({d.qk_rope_dim, rows}));
+        k_rows = b.Concat(c_norm, k_r_2d, 0);
+      } else {
+        k_rows = c_norm;
+      }
     }
 
     // 3. KV Cache Store and Attention per segment
-    const std::uint64_t kd = d.kv_lora_rank + d.qk_rope_dim;
-    const std::uint64_t vd = d.kv_lora_rank;
 
     // The expanded form's kv_b operands, once a step: merged kv_b's rows
     // (a head's qk_nope K columns then its v_dim V columns); split, k_b
@@ -936,8 +995,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         return b.View(t, shape, ViewStrides(nb[0], nb[1], 0, shape),
                       std::uint64_t{seg.first_row} * nb[1]);
       };
-      const ir::TensorId store = f.step.StoreCells(s, cells);
-      EmitKvCacheStore(b, f.State(s, 0), slice(k_rows, kd), store, kv_enc);
+      if (!fused_kv_prep) {
+        const ir::TensorId store = f.step.StoreCells(s, cells);
+        EmitKvCacheStore(b, f.State(s, 0), slice(k_rows, kd), store, kv_enc);
+      }
       if (!f.stream_needed) continue;
 
       const float scale = AttentionScale(d) * SegmentTemperature(d, seg);

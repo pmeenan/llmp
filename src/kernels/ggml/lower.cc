@@ -7756,6 +7756,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kGdnStep:
     case FusedKind::kGdnOwnersConv:
     case FusedKind::kGdnOwnersStep:
+    case FusedKind::kMlaKvPrep:
     case FusedKind::kGdnChunk:
     case FusedKind::kGdnGates:
     case FusedKind::kGdnGateProducts:
@@ -8868,6 +8869,39 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       Node(t, id);
       set(0, t);
       for (std::size_t o = 0; o < owners; ++o) stores_[histories[o]] = t;
+      return {};
+    }
+    case FusedKind::kMlaKvPrep: {
+      const auto p = n.Params<ir::MlaKvPrepParams>();
+      if (n.nsrc < 5 || (n.nsrc - 3) % 2 != 0) {
+        return Refused("mla_kv_prep requires 1 to 4 owner (cache, store) pairs");
+      }
+      const std::size_t owners = (n.nsrc - 3) / 2;
+      if (owners == 0 || owners > ir::kMlaKvPrepOwnersMax) {
+        return Refused("mla_kv_prep supports 1 to 4 owners");
+      }
+      std::array<ggml_tensor*, 2 * ir::kMlaKvPrepOwnersMax> pairs{};
+      for (std::size_t i = 0; i < 2 * owners; ++i) pairs[i] = src(3 + i);
+      float corr_lo = 0.0f;
+      float corr_hi = 0.0f;
+      if (p.ext_factor > 0.0f && p.qk_rope_dim > 0 && p.original_context > 0) {
+        const auto corr_dim = [&](float n_rot) {
+          return (static_cast<float>(p.qk_rope_dim) *
+                  std::log(static_cast<float>(p.original_context) /
+                           (n_rot * 2.0f * 3.14159265358979323846f))) /
+                 (2.0f * std::log(p.rope_base));
+        };
+        corr_lo = std::max(0.0f, std::floor(corr_dim(p.beta_fast)));
+        corr_hi =
+            std::min(static_cast<float>(p.qk_rope_dim - 1), std::ceil(corr_dim(p.beta_slow)));
+      }
+      ggml_tensor* t = MlaKvPrep(c_, src(0), src(1), src(2), std::span(pairs).first(2 * owners),
+                                 p.eps, p.rope_base, p.rope_scale, p.ext_factor, p.attn_factor,
+                                 corr_lo, corr_hi, p.rope_mode == ir::RopeMode::kNeox, p.nope);
+      if (!t) return Refused("mla_kv_prep node creation failed");
+      Node(t, id);
+      set(0, t);
+      for (std::size_t o = 0; o < owners; ++o) stores_[pairs[2 * o]] = t;
       return {};
     }
     case FusedKind::kGdnOwnersStep: {
@@ -10561,6 +10595,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
             break;
           case LlmpOp::kQ16_0Store:
             valid = CheckQ16_0Store(node);
+            break;
+          case LlmpOp::kMlaKvPrep:
+            valid = CheckMlaKvPrep(node);
             break;
           case LlmpOp::kGdnChunk:
             valid = CheckGdnChunk(node);

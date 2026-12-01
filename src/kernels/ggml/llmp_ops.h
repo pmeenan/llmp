@@ -216,6 +216,7 @@ enum class LlmpOp : std::uint8_t {
   kSsmOwnersScan,
   kQ16_0Decode,
   kQ16_0Store,
+  kMlaKvPrep,
 };
 
 class LaunchContext;
@@ -955,6 +956,19 @@ ggml_tensor* Q16_0Store(ggml_context* context, ggml_tensor* cache, ggml_tensor* 
                         ggml_tensor* idx);
 std::expected<void, KernelFailure> CheckQ16_0Store(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunQ16_0Store(LaunchContext& launch, ggml_tensor* node);
+
+// Fused MLA latent KV cache preparation (ir kMlaKvPrep):
+// kva F32 [kv_a_width, rows], kv_a_norm F32 [kv_lora_rank], positions I32 [rows],
+// followed by 1..4 (cache F16 [kd, cells], store_ids I64/I32 [seg_rows]) pairs.
+// Computes RMSNorm(kva[:kv_lora_rank]) * kv_a_norm and optional RoPE(kva[kv_lora_rank:kd])
+// and writes F16 cells directly into each owner's cache. Aliases cache_0.
+inline constexpr int kMlaKvPrepOwnersMax = 4;
+ggml_tensor* MlaKvPrep(ggml_context* context, ggml_tensor* kva, ggml_tensor* kv_a_norm,
+                       ggml_tensor* positions, std::span<ggml_tensor* const> owner_pairs, float eps,
+                       float rope_base, float freq_scale, float ext_factor, float attn_factor,
+                       float corr_lo, float corr_hi, bool neox, bool nope);
+std::expected<void, KernelFailure> CheckMlaKvPrep(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunMlaKvPrep(LaunchContext& launch, ggml_tensor* node);
 
 // Mamba2 SSM fusions (ir kSsmGateNorm, kSsmChunk, kSsmOwnersConv, kSsmOwnersScan).
 inline constexpr int kSsmOwnersMax = 5;

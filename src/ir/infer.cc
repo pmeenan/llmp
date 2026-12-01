@@ -1844,6 +1844,32 @@ Checked ValidateGdnOwnersConv(const Ctx& c) {
   }
   return {};
 }
+Checked ValidateMlaKvPrep(const Ctx& c) {
+  LLMP_TRY(Bool(c, 41));
+  LLMP_TRY(Zero(c, 42, 2));
+  const auto p = c.params<MlaKvPrepParams>();
+  if (p.kv_lora_rank == 0 || (p.qk_rope_dim % 2 != 0)) {
+    return Fail(GraphError::kParams, c, "positive kv_lora_rank and even qk_rope_dim");
+  }
+  if (!(p.eps > 0.0f) || !Finite(p.eps) || !(p.rope_base > 0.0f) || !Finite(p.rope_base) ||
+      !(p.rope_scale > 0.0f) || !Finite(p.rope_scale) || !Finite(p.ext_factor) ||
+      p.ext_factor < 0.0f || !(p.attn_factor > 0.0f) || !Finite(p.attn_factor) ||
+      !Finite(p.beta_fast) || !Finite(p.beta_slow)) {
+    return Fail(GraphError::kParams, c, "valid MLA KV prep norm and RoPE parameters");
+  }
+  if (p.rope_mode != RopeMode::kNormal && p.rope_mode != RopeMode::kNeox) {
+    return Fail(GraphError::kParams, c, "normal or NeoX RoPE mode");
+  }
+  if (c.count() < 5 || (c.count() - 3) % 2 != 0 || (c.count() - 3) / 2 > kMlaKvPrepOwnersMax) {
+    return Fail(GraphError::kArity, c, "cache and store indices for 1 to 4 owners");
+  }
+  for (std::size_t i = 0; i < c.count(); ++i) {
+    if (c.src(i) == nullptr) {
+      return Fail(GraphError::kArity, c, "every MLA KV prep operand must be present");
+    }
+  }
+  return {};
+}
 Checked ValidateGdnOwnersStep(const Ctx& c) {
   LLMP_TRY(Bool(c, 12));
   LLMP_TRY(Zero(c, 13, 3));

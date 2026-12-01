@@ -37,6 +37,7 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#include "kernels/ggml/fattn_mla_decode.h"
 #include "kernels/ggml/fattn_mma.h"
 #include "kernels/ggml/fattn_mma_shape.cuh"
 #include "kernels/ggml/launch.h"
@@ -211,10 +212,13 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaMla(const LaunchC
   if (auto checked = CheckFlashAttnMmaMla(node); !checked) {
     return std::unexpected(checked.error());
   }
-  const ggml_tensor* q = node->src[0];
-  const ggml_tensor* k = node->src[1];
   const auto& device = ggml_cuda_info().devices[launch.device()];
   const int cc = device.cc;
+  if (SupportsMlaSplitKvDecode(node) && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE) {
+    return PlanFlashAttnMlaDecode(launch, node);
+  }
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
   if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc)) {
     return detail::Rejected("the MMA flash-attention kernels need Turing or later");
   }
@@ -282,6 +286,13 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaMla(const LaunchC
 }
 
 std::expected<void, KernelFailure> FlashAttnMmaMla(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckFlashAttnMmaMla(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const int cc = ggml_cuda_info().devices[launch.device()].cc;
+  if (SupportsMlaSplitKvDecode(node) && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE) {
+    return FlashAttnMlaDecode(launch, node);
+  }
   auto plan = PlanFlashAttnMmaMla(launch, node);
   if (!plan) return std::unexpected(plan.error());
   const auto run = detail::FlashAttnMmaCaseMla(plan->head, plan->columns, plan->group);

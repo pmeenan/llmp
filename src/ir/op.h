@@ -931,6 +931,28 @@ struct GdnChunkParams {
 // four) and a state each within kMaxSources (graph.h).
 inline constexpr std::uint32_t kGdnOwnersMax = 7;
 
+// Fused MLA latent KV cache preparation (kMlaKvPrep): up to 4 owners in one
+// launch (3 fixed sources + 2 sources per owner = 11 <= GGML_MAX_SRC = 12).
+// Computes RMSNorm(kva[0:kv_lora_rank]) * kv_a_norm and optional RoPE(kva[kv_lora_rank:])
+// and stores directly into each owner's F16 latent KV cache at its store indices.
+inline constexpr std::uint32_t kMlaKvPrepOwnersMax = 4;
+
+struct MlaKvPrepParams {
+  std::uint32_t kv_lora_rank = 0;
+  std::uint32_t qk_rope_dim = 0;
+  std::uint32_t original_context = 0;
+  float eps = 1e-6f;
+  float rope_base = 10000.0f;
+  float rope_scale = 1.0f;
+  float ext_factor = 0.0f;
+  float attn_factor = 1.0f;
+  float beta_fast = 32.0f;
+  float beta_slow = 1.0f;
+  RopeMode rope_mode = RopeMode::kNormal;
+  bool nope = false;
+  std::array<std::uint8_t, 2> reserved{};
+};
+
 // Mamba2 SSM fusions: grouped gated RMSNorm, fused prefill chunk, and
 // multi-owner decode conv/scan cohorts (up to 5 owners within kMaxSources = 11
 // when kSsmOwnersScan carries its optional fused-dt A parameter at slot 5).

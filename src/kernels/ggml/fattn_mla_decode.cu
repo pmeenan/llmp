@@ -1,0 +1,676 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Tensor-Core warp-grouped split-KV absorbed MLA decode kernel for D=576/512 and D=320/256.
+//
+// Each CTA processes one (row r, head_group g, kv_split s) over a chunk of KV cells:
+//   - Double-buffered 16-cell F16 KV tiles loaded into shared memory via 16-byte
+//     cp.async.cg.shared.global (36.5 KiB SMEM for D=576, 20.5 KiB for D=320).
+//   - Masked-out cells (mask == -inf) are zero-filled in SMEM via cp.async src-size=0
+//     (zero global memory traffic), and all-masked 16-cell tiles are skipped entirely.
+//   - Each 16-head group uses 4 warps (128 threads):
+//       * Q·K^T splits D_k evenly across the 4 warps (144 dims/warp for D=576, 80 for D=320)
+//         using mma.sync.aligned.m16n8k16 (FP16 inputs, FP32 accumulate), then sums the 4
+//         partial [16, 16] score tiles in SMEM.
+//       * Online softmax runs purely in registers with 2 warp shuffles per head.
+//       * P·V runs directly from register P fragments against the same SMEM KV tile using
+//         mma.sync.aligned.m16n8k16, with each warp owning 1/4 of D_v (128 cols for D=512,
+//         64 for D=256).
+//   - For H=20 (GLM-4.7-Flash) and H=32 (Mistral Small 4), kGroups=2 (8 warps = 256 threads)
+//     processes ALL active heads in ONE CTA from ONE shared SMEM KV tile (1x KV reads vs
+//     upstream fattn_mma_mla's 2x KV reads for H=20, and 2x fewer KV reads for DeepSeek H=128).
+//   - Clean PDL ordering (ggml_cuda_pdl_sync at entry, ggml_cuda_pdl_lc at exit, 0 pdl_audit
+//     findings).
+
+#include "kernels/ggml/fattn_mla_decode.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <expected>
+#include <string>
+
+#include "base/bytes.h"
+#include "common.cuh"
+#include "kernels/ggml/validate_ext.h"
+#include "kernels/ggml/validate_util.h"
+
+namespace llmp::kernels::ggml {
+namespace {
+
+constexpr int kTileKv = 16;
+constexpr int kMinCellsPerSplit = 32;
+constexpr int kMaxSplits = 48;
+constexpr std::uint64_t kAlign = 256;
+
+std::uint64_t RoundUp(std::uint64_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
+
+__device__ __forceinline__ void CpAsync16Pred(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
+  const std::uint32_t smem_addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr), "l"(gmem_ptr),
+               "r"(src_bytes));
+}
+
+__device__ __forceinline__ void CpAsyncCommit() { asm volatile("cp.async.commit_group;\n" ::); }
+
+template <int kPending>
+__device__ __forceinline__ void CpAsyncWait() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(kPending));
+}
+
+__device__ __forceinline__ void MmaM16N8K16(float& d0, float& d1, float& d2, float& d3,
+                                            std::uint32_t a0, std::uint32_t a1, std::uint32_t a2,
+                                            std::uint32_t a3, std::uint32_t b0, std::uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ std::uint32_t PackHalf2(half2 h) {
+  std::uint32_t bits;
+  std::memcpy(&bits, &h, sizeof(bits));
+  return bits;
+}
+
+struct MlaSplitArgs {
+  const char* q;
+  const char* k;
+  const char* mask;
+  float* dst;
+  half* partial_o;
+  float2* partial_ml;
+  std::size_t q_nb1;     // row stride (bytes)
+  std::size_t q_nb2;     // head stride (bytes)
+  std::size_t k_nb1;     // cell stride (bytes)
+  std::size_t mask_nb1;  // row stride (bytes)
+  int n_heads;
+  int n_rows;
+  int n_kv;
+  int splits;
+  int cells_per_split;
+  float scale;
+};
+
+struct MlaCombineArgs {
+  const half* partial_o;
+  const float2* partial_ml;
+  float* dst;
+  int n_heads;
+  int n_rows;
+  int splits;
+};
+
+template <int kDk, int kDv, int kGroups>
+__global__ void __launch_bounds__(kGroups * 128, 2)
+    MlaMmaSplitKernel(const __grid_constant__ MlaSplitArgs args) {
+  ggml_cuda_pdl_sync();
+
+  constexpr int kWarpsPerGroup = 4;
+  constexpr int kThreads = kGroups * kWarpsPerGroup * 32;
+  constexpr int kHeadsPerCta = kGroups * 16;
+  constexpr int kDkPad = kDk + 8;  // 16-byte aligned, avoids 8-way SMEM bank conflicts on V
+  constexpr int kDkPerWarp = kDk / kWarpsPerGroup;         // 144 for 576, 80 for 320
+  constexpr int kKSteps = kDkPerWarp / 16;                 // 9 for 576, 5 for 320
+  constexpr int kDvPerWarp = kDv / kWarpsPerGroup;         // 128 for 512, 64 for 256
+  constexpr int kDvTiles = kDvPerWarp / 8;                 // 16 for 512, 8 for 256
+  constexpr int kChunksPerCell = kDk / 8;                  // 72 for 576, 40 for 320
+  constexpr int kTileChunks = kTileKv * kChunksPerCell;
+
+  const int split_id = static_cast<int>(blockIdx.x);
+  const int cta_group = static_cast<int>(blockIdx.y);
+  const int row = static_cast<int>(blockIdx.z);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int grp = warp_id >> 2;            // 0 .. kGroups - 1
+  const int w_in_grp = warp_id & 3;        // 0 .. 3
+  const int gid = lane >> 2;               // 0 .. 7 (MMA row group)
+  const int tig = lane & 3;                // 0 .. 3 (MMA lane in group)
+
+  const int kv_start = split_id * args.cells_per_split;
+  const int kv_end = min(kv_start + args.cells_per_split, args.n_kv);
+
+  const int h_base = cta_group * kHeadsPerCta + grp * 16;
+  const int h0 = h_base + gid;
+  const int h1 = h_base + gid + 8;
+  const int k_warp_base = w_in_grp * kDkPerWarp;
+  const int dv_warp_base = w_in_grp * kDvPerWarp;
+
+  // Load this warp's Q slice [16 heads, kDkPerWarp] into MMA A-fragments (F16, pre-scaled).
+  std::uint32_t q_frag[kKSteps][4];
+  const char* q_row_base = args.q + static_cast<std::size_t>(row) * args.q_nb1;
+  const float* q0_ptr =
+      h0 < args.n_heads ? reinterpret_cast<const float*>(q_row_base + h0 * args.q_nb2) : nullptr;
+  const float* q1_ptr =
+      h1 < args.n_heads ? reinterpret_cast<const float*>(q_row_base + h1 * args.q_nb2) : nullptr;
+
+#pragma unroll
+  for (int ks = 0; ks < kKSteps; ++ks) {
+    const int k0 = k_warp_base + ks * 16 + 2 * tig;
+    const int k1 = k0 + 8;
+    if (q0_ptr != nullptr) {
+      q_frag[ks][0] = PackHalf2(__floats2half2_rn(q0_ptr[k0] * args.scale, q0_ptr[k0 + 1] * args.scale));
+      q_frag[ks][2] = PackHalf2(__floats2half2_rn(q0_ptr[k1] * args.scale, q0_ptr[k1 + 1] * args.scale));
+    } else {
+      q_frag[ks][0] = 0U;
+      q_frag[ks][2] = 0U;
+    }
+    if (q1_ptr != nullptr) {
+      q_frag[ks][1] = PackHalf2(__floats2half2_rn(q1_ptr[k0] * args.scale, q1_ptr[k0 + 1] * args.scale));
+      q_frag[ks][3] = PackHalf2(__floats2half2_rn(q1_ptr[k1] * args.scale, q1_ptr[k1 + 1] * args.scale));
+    } else {
+      q_frag[ks][1] = 0U;
+      q_frag[ks][3] = 0U;
+    }
+  }
+
+  float o_acc[kDvTiles][4];
+#pragma unroll
+  for (int dt = 0; dt < kDvTiles; ++dt) {
+    o_acc[dt][0] = 0.0f;
+    o_acc[dt][1] = 0.0f;
+    o_acc[dt][2] = 0.0f;
+    o_acc[dt][3] = 0.0f;
+  }
+  float m0 = -INFINITY;
+  float m1 = -INFINITY;
+  float l0 = 0.0f;
+  float l1 = 0.0f;
+
+  __shared__ alignas(16) half s_kv[2][kTileKv][kDkPad];
+  __shared__ float s_scores[kGroups][kWarpsPerGroup][16][16];
+  __shared__ float s_mask[2][kTileKv];
+  __shared__ int s_valid[2];
+
+  const auto* mask_row =
+      reinterpret_cast<const half*>(args.mask + static_cast<std::size_t>(row) * args.mask_nb1);
+
+  const auto issue_tile = [&](int stage, int tile_kv) {
+    if (tid < 32) {
+      const int idx = tile_kv + tid;
+      const float m = (tid < kTileKv && idx < kv_end) ? __half2float(mask_row[idx]) : -INFINITY;
+      if (tid < kTileKv) s_mask[stage][tid] = m;
+      const unsigned valid_mask = __ballot_sync(0xffffffffu, !(isinf(m) && m < 0.0f));
+      if (tid == 0) s_valid[stage] = valid_mask != 0u ? 1 : 0;
+    }
+#pragma unroll
+    for (int chunk = tid; chunk < kTileChunks; chunk += kThreads) {
+      const int j = chunk / kChunksPerCell;
+      const int c = chunk % kChunksPerCell;
+      const int kv_idx = tile_kv + j;
+      int src_bytes = 0;
+      const char* src = args.k;
+      if (kv_idx < kv_end) {
+        const float m = __half2float(mask_row[kv_idx]);
+        if (!(isinf(m) && m < 0.0f)) {
+          src_bytes = 16;
+          src = args.k + static_cast<std::size_t>(kv_idx) * args.k_nb1 +
+                static_cast<std::size_t>(c) * 16U;
+        }
+      }
+      CpAsync16Pred(&s_kv[stage][j][c * 8], src, src_bytes);
+    }
+    CpAsyncCommit();
+  };
+
+  if (kv_start < kv_end) {
+    int stage = 0;
+    issue_tile(stage, kv_start);
+
+    for (int tile_kv = kv_start; tile_kv < kv_end; tile_kv += kTileKv) {
+      const int next_kv = tile_kv + kTileKv;
+      if (next_kv < kv_end) {
+        issue_tile(stage ^ 1, next_kv);
+        CpAsyncWait<1>();
+      } else {
+        CpAsyncWait<0>();
+      }
+      __syncthreads();
+
+      if (s_valid[stage] != 0) {
+        // 1. Q·K^T partial dot product over this warp's kDkPerWarp slice.
+        float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;  // kv 0..7
+        float s02 = 0.0f, s03 = 0.0f, s12 = 0.0f, s13 = 0.0f;  // kv 8..15
+#pragma unroll
+        for (int ks = 0; ks < kKSteps; ++ks) {
+          const int k0 = k_warp_base + ks * 16 + 2 * tig;
+          const int k1 = k0 + 8;
+          const std::uint32_t b0_lo =
+              PackHalf2(*reinterpret_cast<const half2*>(&s_kv[stage][gid][k0]));
+          const std::uint32_t b1_lo =
+              PackHalf2(*reinterpret_cast<const half2*>(&s_kv[stage][gid][k1]));
+          MmaM16N8K16(s00, s01, s10, s11, q_frag[ks][0], q_frag[ks][1], q_frag[ks][2],
+                      q_frag[ks][3], b0_lo, b1_lo);
+          const std::uint32_t b0_hi =
+              PackHalf2(*reinterpret_cast<const half2*>(&s_kv[stage][gid + 8][k0]));
+          const std::uint32_t b1_hi =
+              PackHalf2(*reinterpret_cast<const half2*>(&s_kv[stage][gid + 8][k1]));
+          MmaM16N8K16(s02, s03, s12, s13, q_frag[ks][0], q_frag[ks][1], q_frag[ks][2],
+                      q_frag[ks][3], b0_hi, b1_hi);
+        }
+
+        // Write partial scores to SMEM and reduce across the 4 warps in this head group.
+        s_scores[grp][w_in_grp][gid][2 * tig] = s00;
+        s_scores[grp][w_in_grp][gid][2 * tig + 1] = s01;
+        s_scores[grp][w_in_grp][gid + 8][2 * tig] = s10;
+        s_scores[grp][w_in_grp][gid + 8][2 * tig + 1] = s11;
+        s_scores[grp][w_in_grp][gid][8 + 2 * tig] = s02;
+        s_scores[grp][w_in_grp][gid][8 + 2 * tig + 1] = s03;
+        s_scores[grp][w_in_grp][gid + 8][8 + 2 * tig] = s12;
+        s_scores[grp][w_in_grp][gid + 8][8 + 2 * tig + 1] = s13;
+        __syncthreads();
+
+        const int c0 = 2 * tig;
+        const int c1 = 2 * tig + 1;
+        const int c2 = 8 + 2 * tig;
+        const int c3 = 8 + 2 * tig + 1;
+        const float b0 = s_mask[stage][c0];
+        const float b1 = s_mask[stage][c1];
+        const float b2 = s_mask[stage][c2];
+        const float b3 = s_mask[stage][c3];
+
+        float qk00 = s_scores[grp][0][gid][c0] + s_scores[grp][1][gid][c0] +
+                     s_scores[grp][2][gid][c0] + s_scores[grp][3][gid][c0] + b0;
+        float qk01 = s_scores[grp][0][gid][c1] + s_scores[grp][1][gid][c1] +
+                     s_scores[grp][2][gid][c1] + s_scores[grp][3][gid][c1] + b1;
+        float qk02 = s_scores[grp][0][gid][c2] + s_scores[grp][1][gid][c2] +
+                     s_scores[grp][2][gid][c2] + s_scores[grp][3][gid][c2] + b2;
+        float qk03 = s_scores[grp][0][gid][c3] + s_scores[grp][1][gid][c3] +
+                     s_scores[grp][2][gid][c3] + s_scores[grp][3][gid][c3] + b3;
+
+        float qk10 = s_scores[grp][0][gid + 8][c0] + s_scores[grp][1][gid + 8][c0] +
+                     s_scores[grp][2][gid + 8][c0] + s_scores[grp][3][gid + 8][c0] + b0;
+        float qk11 = s_scores[grp][0][gid + 8][c1] + s_scores[grp][1][gid + 8][c1] +
+                     s_scores[grp][2][gid + 8][c1] + s_scores[grp][3][gid + 8][c1] + b1;
+        float qk12 = s_scores[grp][0][gid + 8][c2] + s_scores[grp][1][gid + 8][c2] +
+                     s_scores[grp][2][gid + 8][c2] + s_scores[grp][3][gid + 8][c2] + b2;
+        float qk13 = s_scores[grp][0][gid + 8][c3] + s_scores[grp][1][gid + 8][c3] +
+                     s_scores[grp][2][gid + 8][c3] + s_scores[grp][3][gid + 8][c3] + b3;
+
+        // 2. Online softmax over the 16 KV cells (2 butterfly shuffles within each 4-lane group).
+        float tm0 = fmaxf(fmaxf(qk00, qk01), fmaxf(qk02, qk03));
+        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 1));
+        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 2));
+
+        float tm1 = fmaxf(fmaxf(qk10, qk11), fmaxf(qk12, qk13));
+        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 1));
+        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 2));
+
+        const float m0_new = fmaxf(m0, tm0);
+        const float m1_new = fmaxf(m1, tm1);
+        const float alpha0 = (m0_new > -INFINITY) ? expf(m0 - m0_new) : 0.0f;
+        const float alpha1 = (m1_new > -INFINITY) ? expf(m1 - m1_new) : 0.0f;
+
+        const float p00 = (m0_new > -INFINITY) ? expf(qk00 - m0_new) : 0.0f;
+        const float p01 = (m0_new > -INFINITY) ? expf(qk01 - m0_new) : 0.0f;
+        const float p02 = (m0_new > -INFINITY) ? expf(qk02 - m0_new) : 0.0f;
+        const float p03 = (m0_new > -INFINITY) ? expf(qk03 - m0_new) : 0.0f;
+
+        const float p10 = (m1_new > -INFINITY) ? expf(qk10 - m1_new) : 0.0f;
+        const float p11 = (m1_new > -INFINITY) ? expf(qk11 - m1_new) : 0.0f;
+        const float p12 = (m1_new > -INFINITY) ? expf(qk12 - m1_new) : 0.0f;
+        const float p13 = (m1_new > -INFINITY) ? expf(qk13 - m1_new) : 0.0f;
+
+        float ps0 = (p00 + p01) + (p02 + p03);
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
+
+        float ps1 = (p10 + p11) + (p12 + p13);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
+
+        l0 = l0 * alpha0 + ps0;
+        l1 = l1 * alpha1 + ps1;
+        m0 = m0_new;
+        m1 = m1_new;
+
+        // Rescale running O accumulators and run P·V via mma.sync.aligned.m16n8k16.
+        const std::uint32_t pa0 = PackHalf2(__floats2half2_rn(p00, p01));
+        const std::uint32_t pa1 = PackHalf2(__floats2half2_rn(p10, p11));
+        const std::uint32_t pa2 = PackHalf2(__floats2half2_rn(p02, p03));
+        const std::uint32_t pa3 = PackHalf2(__floats2half2_rn(p12, p13));
+
+#pragma unroll
+        for (int dt = 0; dt < kDvTiles; ++dt) {
+          o_acc[dt][0] *= alpha0;
+          o_acc[dt][1] *= alpha0;
+          o_acc[dt][2] *= alpha1;
+          o_acc[dt][3] *= alpha1;
+          const int d = dv_warp_base + dt * 8 + gid;
+          const std::uint32_t vb0 =
+              PackHalf2(__halves2half2(s_kv[stage][c0][d], s_kv[stage][c1][d]));
+          const std::uint32_t vb1 =
+              PackHalf2(__halves2half2(s_kv[stage][c2][d], s_kv[stage][c3][d]));
+          MmaM16N8K16(o_acc[dt][0], o_acc[dt][1], o_acc[dt][2], o_acc[dt][3], pa0, pa1, pa2, pa3,
+                      vb0, vb1);
+        }
+      }
+
+      if (next_kv < kv_end) {
+        __syncthreads();
+        stage ^= 1;
+      }
+    }
+  }
+
+  // Write final output directly when splits == 1, else write normalized F16 partial O + (m, l).
+  const float inv_l0 = l0 > 0.0f ? (1.0f / l0) : 0.0f;
+  const float inv_l1 = l1 > 0.0f ? (1.0f / l1) : 0.0f;
+
+  if (args.splits == 1) {
+    if (h0 < args.n_heads) {
+      float* out0 = args.dst +
+                    (static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
+                     static_cast<std::size_t>(h0)) *
+                        static_cast<std::size_t>(kDv);
+#pragma unroll
+      for (int dt = 0; dt < kDvTiles; ++dt) {
+        const int d = dv_warp_base + dt * 8 + 2 * tig;
+        *reinterpret_cast<float2*>(out0 + d) =
+            make_float2(o_acc[dt][0] * inv_l0, o_acc[dt][1] * inv_l0);
+      }
+    }
+    if (h1 < args.n_heads) {
+      float* out1 = args.dst +
+                    (static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
+                     static_cast<std::size_t>(h1)) *
+                        static_cast<std::size_t>(kDv);
+#pragma unroll
+      for (int dt = 0; dt < kDvTiles; ++dt) {
+        const int d = dv_warp_base + dt * 8 + 2 * tig;
+        *reinterpret_cast<float2*>(out1 + d) =
+            make_float2(o_acc[dt][2] * inv_l1, o_acc[dt][3] * inv_l1);
+      }
+    }
+  } else {
+    if (h0 < args.n_heads) {
+      const std::size_t slot0 =
+          ((static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
+            static_cast<std::size_t>(h0)) *
+               static_cast<std::size_t>(args.splits) +
+           static_cast<std::size_t>(split_id));
+      half* po0 = args.partial_o + slot0 * static_cast<std::size_t>(kDv);
+#pragma unroll
+      for (int dt = 0; dt < kDvTiles; ++dt) {
+        const int d = dv_warp_base + dt * 8 + 2 * tig;
+        *reinterpret_cast<half2*>(po0 + d) =
+            __floats2half2_rn(o_acc[dt][0] * inv_l0, o_acc[dt][1] * inv_l0);
+      }
+      if (w_in_grp == 0 && tig == 0) {
+        args.partial_ml[slot0] = make_float2(m0, l0);
+      }
+    }
+    if (h1 < args.n_heads) {
+      const std::size_t slot1 =
+          ((static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
+            static_cast<std::size_t>(h1)) *
+               static_cast<std::size_t>(args.splits) +
+           static_cast<std::size_t>(split_id));
+      half* po1 = args.partial_o + slot1 * static_cast<std::size_t>(kDv);
+#pragma unroll
+      for (int dt = 0; dt < kDvTiles; ++dt) {
+        const int d = dv_warp_base + dt * 8 + 2 * tig;
+        *reinterpret_cast<half2*>(po1 + d) =
+            __floats2half2_rn(o_acc[dt][2] * inv_l1, o_acc[dt][3] * inv_l1);
+      }
+      if (w_in_grp == 0 && tig == 0) {
+        args.partial_ml[slot1] = make_float2(m1, l1);
+      }
+    }
+  }
+
+  ggml_cuda_pdl_lc();
+}
+
+template <int kDv>
+__global__ void __launch_bounds__(256)
+    MlaDecodeCombineKernel(const __grid_constant__ MlaCombineArgs args) {
+  ggml_cuda_pdl_sync();
+
+  const int head = static_cast<int>(blockIdx.x);
+  const int row = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+
+  const std::size_t base_slot =
+      (static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
+       static_cast<std::size_t>(head)) *
+      static_cast<std::size_t>(args.splits);
+
+  __shared__ float s_weights[kMaxSplits];
+
+  if (tid == 0) {
+    float m_max = -INFINITY;
+    for (int s = 0; s < args.splits; ++s) {
+      const float2 ml = args.partial_ml[base_slot + s];
+      if (ml.y > 0.0f) m_max = fmaxf(m_max, ml.x);
+    }
+    float l_sum = 0.0f;
+    for (int s = 0; s < args.splits; ++s) {
+      const float2 ml = args.partial_ml[base_slot + s];
+      if (ml.y > 0.0f) {
+        const float w = ml.y * expf(ml.x - m_max);
+        s_weights[s] = w;
+        l_sum += w;
+      } else {
+        s_weights[s] = 0.0f;
+      }
+    }
+    const float inv_l = l_sum > 0.0f ? (1.0f / l_sum) : 0.0f;
+    for (int s = 0; s < args.splits; ++s) {
+      s_weights[s] *= inv_l;
+    }
+  }
+  __syncthreads();
+
+  auto* out_f2 = reinterpret_cast<float2*>(
+      args.dst +
+      (static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
+       static_cast<std::size_t>(head)) *
+          static_cast<std::size_t>(kDv));
+
+  constexpr int kDvH2Total = kDv / 2;
+  for (int d = tid; d < kDvH2Total; d += 256) {
+    float2 acc = make_float2(0.0f, 0.0f);
+    for (int s = 0; s < args.splits; ++s) {
+      const float w = s_weights[s];
+      if (w > 0.0f) {
+        const auto* po_h2 = reinterpret_cast<const half2*>(
+            args.partial_o + (base_slot + s) * static_cast<std::size_t>(kDv));
+        const float2 v = __half22float2(po_h2[d]);
+        acc.x = fmaf(w, v.x, acc.x);
+        acc.y = fmaf(w, v.y, acc.y);
+      }
+    }
+    out_f2[d] = acc;
+  }
+
+  ggml_cuda_pdl_lc();
+}
+
+struct MlaSplitConfig {
+  int groups = 2;       // 16-head groups per CTA (1 or 2)
+  int head_groups = 1;  // CTA grid.y
+  int splits = 1;       // CTA grid.x
+  int cells_per_split = 256;
+  std::uint64_t scratch_o_bytes = 0;
+  std::uint64_t scratch_total = 0;
+};
+
+MlaSplitConfig ChooseMlaSplitConfig(int nsm, int head_k, int head_v, int n_heads, int n_rows,
+                                    int n_kv) {
+  MlaSplitConfig cfg{};
+  cfg.groups = n_heads <= 16 ? 1 : 2;
+  (void)head_k;
+  const int heads_per_cta = cfg.groups * 16;
+  cfg.head_groups = (n_heads + heads_per_cta - 1) / heads_per_cta;
+  const int base_ctas = n_rows * cfg.head_groups;
+  const int target_ctas = nsm;
+  const int max_splits =
+      std::clamp((n_kv + kMinCellsPerSplit - 1) / kMinCellsPerSplit, 1, kMaxSplits);
+  int splits = std::clamp((target_ctas + base_ctas - 1) / base_ctas, 1, max_splits);
+  int cells_per_split = ((n_kv + splits - 1) / splits + kTileKv - 1) / kTileKv * kTileKv;
+  if (cells_per_split < kTileKv) cells_per_split = kTileKv;
+  splits = (n_kv + cells_per_split - 1) / cells_per_split;
+  cfg.splits = splits;
+  cfg.cells_per_split = cells_per_split;
+  if (splits > 1) {
+    const std::uint64_t slots = static_cast<std::uint64_t>(n_rows) *
+                                static_cast<std::uint64_t>(n_heads) *
+                                static_cast<std::uint64_t>(splits);
+    cfg.scratch_o_bytes = RoundUp(slots * static_cast<std::uint64_t>(head_v) * sizeof(half));
+    cfg.scratch_total = cfg.scratch_o_bytes + RoundUp(slots * sizeof(float2));
+  }
+  return cfg;
+}
+
+}  // namespace
+
+bool SupportsMlaSplitKvDecode(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT) return false;
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* mask = node->src[3];
+  if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || node->src[4] != nullptr) {
+    return false;
+  }
+  if (q->ne[1] < 1 || q->ne[1] > 4 || k->ne[2] != 1 || q->ne[3] != 1 || k->ne[3] != 1) {
+    return false;
+  }
+  const bool shape_576 = q->ne[0] == 576 && k->ne[0] == 576 && v->ne[0] == 512;
+  const bool shape_320 = q->ne[0] == 320 && k->ne[0] == 320 && v->ne[0] == 256;
+  if (!shape_576 && !shape_320) return false;
+  if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+      mask->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32) {
+    return false;
+  }
+  if (v->data != k->data || v->nb[0] != k->nb[0] || v->nb[1] != k->nb[1]) {
+    return false;
+  }
+  if (mask->nb[0] != sizeof(ggml_fp16_t)) return false;
+  return true;
+}
+
+std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMlaDecode(const LaunchContext& launch,
+                                                                      const ggml_tensor* node) {
+  if (auto checked = CheckFlashAttnMmaMla(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (!SupportsMlaSplitKvDecode(node)) {
+    return detail::Rejected("node is not eligible for warp-grouped split-KV MLA decode");
+  }
+  const auto& device = ggml_cuda_info().devices[launch.device()];
+  if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || device.cc < GGML_CUDA_CC_AMPERE) {
+    return detail::Rejected("split-KV MLA decode requires Ampere or later (cp.async + mma.m16n8k16)");
+  }
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const MlaSplitConfig cfg =
+      ChooseMlaSplitConfig(device.nsm, static_cast<int>(q->ne[0]), static_cast<int>(v->ne[0]),
+                           static_cast<int>(q->ne[2]), static_cast<int>(q->ne[1]),
+                           static_cast<int>(k->ne[1]));
+  FlashAttnMmaPlan plan{};
+  plan.head = static_cast<int>(q->ne[0]);
+  plan.group = cfg.groups * 16;
+  plan.columns = static_cast<int>(q->ne[1]);
+  plan.blocks = cfg.splits * cfg.head_groups * static_cast<int>(q->ne[1]);
+  plan.scratch = cfg.scratch_total;
+  return plan;
+}
+
+std::expected<void, KernelFailure> FlashAttnMlaDecode(LaunchContext& launch, ggml_tensor* node) {
+  auto plan = PlanFlashAttnMlaDecode(launch, node);
+  if (!plan) return std::unexpected(plan.error());
+  const auto& device = ggml_cuda_info().devices[launch.device()];
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* mask = node->src[3];
+  const int head_k = static_cast<int>(q->ne[0]);
+  const int head_v = static_cast<int>(v->ne[0]);
+  const int n_heads = static_cast<int>(q->ne[2]);
+  const int n_rows = static_cast<int>(q->ne[1]);
+  const int n_kv = static_cast<int>(k->ne[1]);
+  float scale = 1.0f;
+  std::memcpy(&scale, node->op_params, sizeof(scale));
+
+  const MlaSplitConfig cfg = ChooseMlaSplitConfig(device.nsm, head_k, head_v, n_heads, n_rows, n_kv);
+
+  return launch.Run(base::Bytes(cfg.scratch_total), [&](ggml_backend_cuda_context& context) {
+    std::size_t alloc_size = 0;
+    void* scratch =
+        cfg.scratch_total > 0 ? context.pool().alloc(cfg.scratch_total, &alloc_size) : nullptr;
+    half* partial_o = static_cast<half*>(scratch);
+    float2* partial_ml =
+        scratch != nullptr
+            ? reinterpret_cast<float2*>(static_cast<char*>(scratch) + cfg.scratch_o_bytes)
+            : nullptr;
+
+    MlaSplitArgs args{};
+    args.q = static_cast<const char*>(q->data);
+    args.k = static_cast<const char*>(k->data);
+    args.mask = static_cast<const char*>(mask->data);
+    args.dst = static_cast<float*>(node->data);
+    args.partial_o = partial_o;
+    args.partial_ml = partial_ml;
+    args.q_nb1 = q->nb[1];
+    args.q_nb2 = q->nb[2];
+    args.k_nb1 = k->nb[1];
+    args.mask_nb1 = mask->nb[1];
+    args.n_heads = n_heads;
+    args.n_rows = n_rows;
+    args.n_kv = n_kv;
+    args.splits = cfg.splits;
+    args.cells_per_split = cfg.cells_per_split;
+    args.scale = scale;
+
+    const dim3 grid(static_cast<unsigned>(cfg.splits), static_cast<unsigned>(cfg.head_groups),
+                    static_cast<unsigned>(n_rows));
+    const dim3 block(static_cast<unsigned>(cfg.groups * 128));
+    const ggml_cuda_kernel_launch_params lp(grid, block, 0, context.stream());
+
+    if (head_k == 576) {
+      if (cfg.groups == 1) {
+        ggml_cuda_kernel_launch(MlaMmaSplitKernel<576, 512, 1>, lp, args);
+      } else {
+        ggml_cuda_kernel_launch(MlaMmaSplitKernel<576, 512, 2>, lp, args);
+      }
+    } else {
+      if (cfg.groups == 1) {
+        ggml_cuda_kernel_launch(MlaMmaSplitKernel<320, 256, 1>, lp, args);
+      } else {
+        ggml_cuda_kernel_launch(MlaMmaSplitKernel<320, 256, 2>, lp, args);
+      }
+    }
+
+    if (cfg.splits > 1) {
+      MlaCombineArgs cargs{};
+      cargs.partial_o = partial_o;
+      cargs.partial_ml = partial_ml;
+      cargs.dst = static_cast<float*>(node->data);
+      cargs.n_heads = n_heads;
+      cargs.n_rows = n_rows;
+      cargs.splits = cfg.splits;
+      const ggml_cuda_kernel_launch_params cp(
+          dim3(static_cast<unsigned>(n_heads), static_cast<unsigned>(n_rows)), dim3(256), 0,
+          context.stream());
+      if (head_v == 512) {
+        ggml_cuda_kernel_launch(MlaDecodeCombineKernel<512>, cp, cargs);
+      } else {
+        ggml_cuda_kernel_launch(MlaDecodeCombineKernel<256>, cp, cargs);
+      }
+      context.pool().free(scratch, alloc_size);
+    }
+  });
+}
+
+}  // namespace llmp::kernels::ggml

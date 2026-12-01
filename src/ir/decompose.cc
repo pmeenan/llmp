@@ -3620,6 +3620,109 @@ Outputs DecomposePrimitivePad(D& d, const ParamBytes& params) {
   return Pad(d, Get<PadParams>(params));
 }
 
+Outputs DecomposeMlaKvPrep(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(5, 3 + (2 * kMlaKvPrepOwnersMax))) {
+    return {};
+  }
+  const auto p = Get<MlaKvPrepParams>(params);
+  if (!d.check((d.count() - 3) % 2 == 0, GraphError::kArity,
+               "cache and store indices for each owner")) {
+    return {};
+  }
+  const std::size_t owners = (d.count() - 3) / 2;
+  const TensorId kva = d.s(0);
+  const TensorId kv_a_norm = d.s(1);
+  const TensorId positions = d.s(2);
+  const TensorDesc kva_t = d.t(kva);
+  const TensorDesc norm_t = d.t(kv_a_norm);
+  const TensorDesc pos_t = d.t(positions);
+  const std::uint64_t kd = std::uint64_t{p.kv_lora_rank} + std::uint64_t{p.qk_rope_dim};
+  const std::uint64_t rows = kva_t.ne(1);
+  if (!d.check(kva_t.format.encoding == format::Encoding::kF32 && kva_t.ne(0) >= kd && rows > 0 &&
+                   kva_t.ne(2) == 1 && kva_t.ne(3) == 1,
+               GraphError::kShape, "F32 kva [kv_a_width >= kd, rows]") ||
+      !d.check(norm_t.format.encoding == format::Encoding::kF32 && norm_t.ne(0) == p.kv_lora_rank &&
+                   norm_t.ne(1) == 1 && norm_t.ne(2) == 1 && norm_t.ne(3) == 1,
+               GraphError::kShape, "F32 kv_a_norm [kv_lora_rank]") ||
+      !d.check(pos_t.format.encoding == format::Encoding::kI32 && pos_t.ne(0) == rows &&
+                   pos_t.ne(1) == 1 && pos_t.ne(2) == 1 && pos_t.ne(3) == 1,
+               GraphError::kShape, "I32 positions [rows]")) {
+    return {};
+  }
+  std::uint64_t total_owner_rows = 0;
+  for (std::size_t o = 0; o < owners; ++o) {
+    const TensorDesc cache_t = d.t(d.s(3 + (2 * o)));
+    const TensorDesc store_t = d.t(d.s(4 + (2 * o)));
+    if (!d.check(cache_t.format.encoding == format::Encoding::kF16 && cache_t.ne(0) == kd &&
+                     cache_t.ne(2) == 1 && cache_t.ne(3) == 1,
+                 GraphError::kShape, "F16 latent KV cache [kd, cells]") ||
+        !d.check((store_t.format.encoding == format::Encoding::kI64 ||
+                  store_t.format.encoding == format::Encoding::kI32) &&
+                     store_t.ne(0) > 0 && store_t.ne(1) == 1 && store_t.ne(2) == 1 &&
+                     store_t.ne(3) == 1,
+                 GraphError::kShape, "I64/I32 store indices [seg_rows]")) {
+      return {};
+    }
+    total_owner_rows += store_t.ne(0);
+  }
+  if (!d.check(total_owner_rows == rows, GraphError::kShape,
+               "owner store rows must sum to kva rows")) {
+    return {};
+  }
+
+  const TensorId kva_packed = d.Packed(kva);
+  if (!b.ok()) return {};
+  const std::uint64_t el = 4;
+  const std::uint64_t kva_stride = kva_t.ne(0) * el;
+  const TensorId c_kv = b.Cont(b.View(
+      kva_packed, S(p.kv_lora_rank, rows),
+      Nb{el, kva_stride, kva_stride * rows, kva_stride * rows}, 0));
+  const TensorId c_norm = b.Mul(b.RmsNorm(c_kv, p.eps), kv_a_norm);
+  TensorId k_rows{};
+  if (p.qk_rope_dim > 0) {
+    const TensorId k_r =
+        b.Cont(b.View(kva_packed, S(p.qk_rope_dim, 1, rows, 1),
+                      Nb{el, std::uint64_t{p.qk_rope_dim} * el, kva_stride, kva_stride * rows},
+                      std::uint64_t{p.kv_lora_rank} * el));
+    TensorId k_r_rot = k_r;
+    if (!p.nope) {
+      const RopeParams rp{
+          .mode = p.rope_mode,
+          .dims = p.qk_rope_dim,
+          .offset = 0,
+          .original_context = p.original_context,
+          .base = p.rope_base,
+          .scale = p.rope_scale,
+          .ext_factor = p.ext_factor,
+          .attn_factor = p.attn_factor,
+          .beta_fast = p.beta_fast,
+          .beta_slow = p.beta_slow,
+      };
+      k_r_rot = b.Rope(k_r, positions, {}, rp);
+    }
+    const TensorId k_r_2d = b.Reshape(k_r_rot, S(p.qk_rope_dim, rows));
+    k_rows = b.Concat(c_norm, k_r_2d, 0);
+  } else {
+    k_rows = c_norm;
+  }
+
+  const TensorDesc k_desc = d.t(k_rows);
+  std::uint64_t row_offset = 0;
+  for (std::size_t o = 0; o < owners; ++o) {
+    const TensorId cache = d.s(3 + (2 * o));
+    const TensorId store = d.s(4 + (2 * o));
+    const std::uint64_t seg_rows = d.t(store).ne(0);
+    const TensorId slice =
+        b.View(k_rows, S(kd, seg_rows),
+               Nb{k_desc.nb[0], k_desc.nb[1], k_desc.nb[1] * seg_rows, k_desc.nb[1] * seg_rows},
+               row_offset * k_desc.nb[1]);
+    b.CacheStore(cache, slice, store);
+    row_offset += seg_rows;
+  }
+  return One(b.View(kv_a_norm, S(1), Nb{4, 4, 4, 4}, 0));
+}
+
 using DecomposeHandler = Outputs (*)(D&, const ParamBytes&);
 constexpr DecomposeHandler NoDecomposition = nullptr;
 #define LLMP_DISPATCH(op, name, params, required, max, infer, validate, layout, partition, \

@@ -802,3 +802,11 @@ LLMP_FUSED(kRmsNormPrepareFp4, "rms_norm_prepare_fp4", sizeof(NormPrepareParams)
 LLMP_FUSED(kStatelessAttention, "stateless_attention", sizeof(StatelessAttnParams), 4, 4,
            InferStatelessAttention, ValidateStatelessAttention, kFixed, kWhole, false,
            NoDecomposition, kDirect, 0, -1, -1)
+// (kva F32 [kv_a_width, R], kv_a_norm F32 [kv_lora_rank], positions I32 [R],
+// cache_0 F16 [kd, C0], store_0 I64/I32 [R0], ..., cache_{O-1}, store_{O-1}):
+// MlaKvPrepParams: fused MLA latent RMSNorm * gamma + optional RoPE written
+// directly into 1..4 owners' F16 latent KV caches. Writes caches at slots
+// 3, 5, 7, 9 (mask 0x2A8); returns a 1-element F32 dummy joined output.
+LLMP_FUSED(kMlaKvPrep, "mla_kv_prep", sizeof(MlaKvPrepParams), 5, 11, InferFused,
+           ValidateMlaKvPrep, kFixed, kWhole, true, DecomposeMlaKvPrep, kDecomposition, 0x2A8, -1,
+           -1)

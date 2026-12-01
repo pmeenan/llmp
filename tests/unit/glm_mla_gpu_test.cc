@@ -178,17 +178,62 @@ std::expected<Ran, std::string> RunOnGpu(const ir::Graph& graph, const Bindings&
   kn::Addresses addresses;
   addresses.weight = [](const ir::WeightRef&, format::PartRole) -> std::uint64_t { return 0; };
   addresses.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256ULL; };
+  std::vector<std::pair<ir::StateRef, std::uint64_t>> state_addrs;
+  for (std::uint32_t i = 0; i < graph.tensor_count(); ++i) {
+    const ir::TensorId st{i};
+    const auto* sref = std::get_if<ir::StateRef>(&graph.tensor(st).binding);
+    if (sref == nullptr) continue;
+    const auto staged_bytes = exec->Bytes(st);
+    const std::uint64_t addr = mem.Allocate(std::max<std::size_t>(staged_bytes.size(), 256));
+    if (!staged_bytes.empty()) {
+      EXPECT_EQ(cudaMemcpy(reinterpret_cast<void*>(addr), staged_bytes.data(), staged_bytes.size(),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
+    state_addrs.emplace_back(*sref, addr);
+  }
+  addresses.state = [&](const ir::StateRef& ref) -> std::uint64_t {
+    for (const auto& [r, a] : state_addrs) {
+      if (r == ref) return a;
+    }
+    return 0;
+  };
   addresses.activations = 0;
   addresses.activation_bytes = 0;
   addresses.activation_alignment = 256;
   const auto choices = kg::DeviceChoicesOf(gpu.launch());
-  auto measured = kg::LowerStep({*plan, io, addresses}, gpu.registry(), choices);
+  auto cloned_step = graph.Clone();
+  if (!cloned_step) return std::unexpected("clone: " + cloned_step.error().detail);
+  components::StepGraph step_graph{std::move(*cloned_step), {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                                   {}};
+  for (const ir::TensorId in_id : graph.inputs()) {
+    components::StepInput si{};
+    si.tensor = in_id;
+    step_graph.inputs.push_back(si);
+  }
+  for (std::uint32_t i = 0; i < graph.tensor_count(); ++i) {
+    const ir::TensorId st{i};
+    const auto* sref = std::get_if<ir::StateRef>(&graph.tensor(st).binding);
+    if (sref == nullptr) continue;
+    components::StepState ss{};
+    ss.tensor = st;
+    ss.ref = *sref;
+    step_graph.state.push_back(ss);
+  }
+  planner::StepShape step_shape{};
+  const auto do_lower = [&]() {
+    if (!state_addrs.empty()) {
+      return kg::LowerStep({*plan, step_graph, step_shape, addresses, 16}, gpu.registry(), choices);
+    }
+    return kg::LowerStep({*plan, io, addresses}, gpu.registry(), choices);
+  };
+  auto measured = do_lower();
   if (!measured) return std::unexpected("measure: " + measured.error().detail);
   const std::uint64_t bytes =
       std::max<std::uint64_t>(std::max(plan->placement.extent, measured->extent), 256);
   addresses.activations = mem.Allocate(bytes);
   addresses.activation_bytes = bytes;
-  auto lowered = kg::LowerStep({*plan, io, addresses}, gpu.registry(), choices);
+  auto lowered = do_lower();
   if (!lowered) return std::unexpected("lower: " + lowered.error().detail);
   for (const kn::InputSlot& slot : lowered->inputs) {
     const auto staged_bytes = exec->Bytes(slot.tensor);
@@ -514,6 +559,191 @@ TEST(GlmMlaAttentionGpuTest, MlaAttention576Group16MatchesTheReferenceOnTheDevic
                 static_cast<unsigned long long>(rows), static_cast<unsigned long long>(cells),
                 static_cast<unsigned long long>(s.heads), WorstGap(planned->values, want),
                 Nmse(planned->values, want));
+  }
+}
+
+TEST(GlmMlaAttentionGpuTest, MlaSplitKvDecodeCoversPartialMasksAndR1To4) {
+  constexpr double kMaxNmse = 5e-4;
+  std::mt19937 random(5764);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  const auto values = [&](std::size_t count, float scale) {
+    std::vector<float> out(count);
+    for (float& v : out) v = normal(random) * scale;
+    return out;
+  };
+  struct Case {
+    std::uint64_t dk;
+    std::uint64_t dv;
+    std::uint64_t heads;
+    std::uint64_t rows;
+    std::uint64_t cells;
+    std::uint64_t valid_cells;
+  };
+  for (const Case c : {Case{576, 512, 20, 1, 256, 73}, Case{576, 512, 20, 4, 256, 128},
+                       Case{576, 512, 20, 1, 8192, 4100}, Case{576, 512, 128, 1, 512, 300},
+                       Case{320, 256, 32, 1, 256, 95}, Case{320, 256, 32, 3, 512, 400}}) {
+    SCOPED_TRACE("dk=" + std::to_string(c.dk) + " h=" + std::to_string(c.heads) +
+                 " r=" + std::to_string(c.rows) + " cells=" + std::to_string(c.cells));
+    std::vector<float> mask(c.cells * c.rows, -std::numeric_limits<float>::infinity());
+    for (std::uint64_t r = 0; r < c.rows; ++r) {
+      const std::uint64_t lim = std::min(c.cells, c.valid_cells + r);
+      for (std::uint64_t k = 0; k < lim; ++k) mask[(r * c.cells) + k] = 0.0F;
+    }
+    Bindings bind;
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto q =
+        b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({c.dk, c.rows, c.heads})), "q");
+    const auto cache =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({c.dk, c.cells, 1})), "k");
+    const std::uint64_t cell_bytes = c.dk * 2;
+    const auto k = b.View(cache, ir::ShapeOf({c.dk, c.cells, 1, 1}),
+                          {2, cell_bytes, cell_bytes * c.cells, cell_bytes * c.cells}, 0);
+    const auto v = b.Permute(b.View(cache, ir::ShapeOf({c.dv, 1, c.cells, 1}),
+                                    {2, c.dv * 2, cell_bytes, cell_bytes * c.cells}, 0),
+                             {0, 2, 1, 3});
+    const auto m = b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({c.cells, c.rows})), "m");
+    b.Output(b.Attention(q, k, v, m, {},
+                         {.scale = 1.0F / std::sqrt(static_cast<float>(c.dk)),
+                          .accumulate = ir::Accumulate::kF32}));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    random.seed(57640 + c.dk + c.heads + c.rows + c.cells);
+    bind.values.emplace_back(q, values(c.dk * c.rows * c.heads, 1.0F));
+    bind.values.emplace_back(cache, values(c.dk * c.cells, 1.0F));
+    bind.values.emplace_back(m, mask);
+
+    auto exec = kn::reference::Executor::Create(*graph);
+    ASSERT_TRUE(exec);
+    for (const auto& [id, vals] : bind.values) ASSERT_TRUE(exec->BindValues(id, vals));
+    ASSERT_TRUE(exec->Run());
+    const auto want_f = exec->Values(graph->outputs()[0]);
+    ASSERT_TRUE(want_f);
+    const std::vector<double> want(want_f->begin(), want_f->end());
+
+    const auto planned = RunOnGpu(*graph, bind);
+    ASSERT_TRUE(planned) << planned.error();
+    EXPECT_TRUE(planned->implementations.contains("ggml.flash_attn_ext.mma_mla"));
+    EXPECT_LE(Nmse(planned->values, want), kMaxNmse);
+    std::printf("SplitKV D%llu/%llu H%llu R%llu C%llu(v%llu): worst %.2e nmse %.2e\n",
+                static_cast<unsigned long long>(c.dk), static_cast<unsigned long long>(c.dv),
+                static_cast<unsigned long long>(c.heads), static_cast<unsigned long long>(c.rows),
+                static_cast<unsigned long long>(c.cells),
+                static_cast<unsigned long long>(c.valid_cells), WorstGap(planned->values, want),
+                Nmse(planned->values, want));
+  }
+}
+
+TEST(GlmMlaAttentionGpuTest, MlaKvPrepMatchesDecomposedReferenceOnGpu) {
+  std::mt19937 random(9001);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  const auto values = [&](std::size_t count) {
+    std::vector<float> out(count);
+    for (float& v : out) v = normal(random);
+    return out;
+  };
+  struct Case {
+    std::uint32_t kv_lora;
+    std::uint32_t rope_dim;
+    std::uint32_t kv_a_width;
+    std::uint32_t owners;
+    std::uint32_t rows_per_owner;
+    ir::RopeMode mode;
+    bool nope;
+    bool yarn;
+    std::int32_t base_pos;
+  };
+  for (const Case c : {
+           Case{512, 64, 576, 1, 1, ir::RopeMode::kNormal, false, true, 8192},
+           Case{512, 64, 576, 4, 1, ir::RopeMode::kNormal, false, true, 1234},
+           Case{512, 64, 640, 2, 4, ir::RopeMode::kNormal, false, false, 64},
+           Case{256, 64, 320, 2, 2, ir::RopeMode::kNeox, false, true, 4096},
+           Case{512, 64, 576, 1, 2, ir::RopeMode::kNormal, true, false, 10},
+           Case{512, 0, 512, 1, 2, ir::RopeMode::kNormal, false, false, 10},
+       }) {
+    const std::uint64_t kd = std::uint64_t{c.kv_lora} + c.rope_dim;
+    const std::uint64_t total_rows = std::uint64_t{c.owners} * c.rows_per_owner;
+    const std::uint64_t cache_cells = 16;
+    SCOPED_TRACE("lora=" + std::to_string(c.kv_lora) + " rope=" + std::to_string(c.rope_dim) +
+                 " owners=" + std::to_string(c.owners));
+
+    ir::Builder b;
+    const auto kva =
+        b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({c.kv_a_width, total_rows})), "kva");
+    const auto norm = b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({c.kv_lora})), "norm");
+    const auto pos = b.Input(ir::Dense(format::Encoding::kI32, ir::ShapeOf({total_rows})), "pos");
+
+    std::vector<ir::TensorId> caches;
+    std::vector<ir::TensorId> stores;
+    std::vector<ir::TensorId> srcs{kva, norm, pos};
+    for (std::uint32_t o = 0; o < c.owners; ++o) {
+      const auto cache = b.State(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kd, cache_cells})),
+                                 {.segment = static_cast<std::uint8_t>(o)},
+                                 "cache_" + std::to_string(o));
+      const auto st = b.Input(ir::Dense(format::Encoding::kI64, ir::ShapeOf({c.rows_per_owner})),
+                              "store_" + std::to_string(o));
+      caches.push_back(cache);
+      stores.push_back(st);
+      srcs.push_back(cache);
+      srcs.push_back(st);
+    }
+    const ir::MlaKvPrepParams params{
+        .kv_lora_rank = c.kv_lora,
+        .qk_rope_dim = c.rope_dim,
+        .original_context = c.yarn ? 4096U : 0U,
+        .eps = 1e-6F,
+        .rope_base = 1000000.0F,
+        .rope_scale = c.yarn ? 0.025F : 1.0F,
+        .ext_factor = c.yarn ? 1.0F : 0.0F,
+        .attn_factor = 1.0F,
+        .beta_fast = 32.0F,
+        .beta_slow = 1.0F,
+        .rope_mode = c.mode,
+        .nope = c.nope,
+    };
+    b.Fused(ir::FusedKind::kMlaKvPrep, srcs, params);
+    // Read back all owners' caches as F32 concatenated along axis 1 so we verify every owner.
+    ir::TensorId joined = b.Convert(caches[0], format::Encoding::kF32);
+    for (std::uint32_t o = 1; o < c.owners; ++o) {
+      joined = b.Concat(joined, b.Convert(caches[o], format::Encoding::kF32), 1);
+    }
+    b.Output(joined);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    Bindings bind;
+    bind.values.emplace_back(kva, values(c.kv_a_width * total_rows));
+    bind.values.emplace_back(norm, values(c.kv_lora));
+    std::vector<std::int64_t> pos_vals(total_rows);
+    for (std::uint64_t r = 0; r < total_rows; ++r) pos_vals[r] = c.base_pos + static_cast<int>(r);
+    bind.ints.emplace_back(pos, pos_vals);
+    for (std::uint32_t o = 0; o < c.owners; ++o) {
+      bind.values.emplace_back(caches[o], std::vector<float>(kd * cache_cells, 0.0F));
+      std::vector<std::int64_t> ids(c.rows_per_owner);
+      for (std::uint32_t r = 0; r < c.rows_per_owner; ++r) {
+        ids[r] = static_cast<std::int64_t>((o * 3U) + (r * 2U) + 1U);
+      }
+      bind.ints.emplace_back(stores[o], ids);
+    }
+
+    auto expanded = ir::Expand(*graph, false);
+    ASSERT_TRUE(expanded) << expanded.error().detail;
+    auto exec = kn::reference::Executor::Create(*expanded);
+    ASSERT_TRUE(exec);
+    for (const auto& [id, vals] : bind.values) ASSERT_TRUE(exec->BindValues(id, vals));
+    for (const auto& [id, vals] : bind.ints) ASSERT_TRUE(exec->BindInts(id, vals));
+    ASSERT_TRUE(exec->Run());
+    const auto want_f = exec->Values(expanded->outputs()[0]);
+    ASSERT_TRUE(want_f);
+    const std::vector<double> want(want_f->begin(), want_f->end());
+
+    const auto planned = RunOnGpu(*graph, bind);
+    ASSERT_TRUE(planned) << planned.error();
+    EXPECT_TRUE(planned->implementations.contains("llmp.mla.kv_prep"));
+    EXPECT_LE(WorstGap(planned->values, want), 5e-3);
+    EXPECT_LE(Nmse(planned->values, want), 1e-5);
+    std::printf("MlaKvPrep lora=%u rope=%u owners=%u: worst %.2e nmse %.2e\n", c.kv_lora, c.rope_dim,
+                c.owners, WorstGap(planned->values, want), Nmse(planned->values, want));
   }
 }
 

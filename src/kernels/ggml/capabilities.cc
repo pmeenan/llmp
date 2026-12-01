@@ -542,6 +542,10 @@ constexpr std::array<Rule, 3> kGdnOwnersConvRules = {
     {{.operand = 0, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kMlaKvPrepRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kI32, .layouts = kDense}}};
 constexpr std::array<Rule, 4> kGdnOwnersStepRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -4195,6 +4199,46 @@ bool AcceptsGdnOwnersConv(const ex::CapabilityQuery& q) {
   return OwnerStates(q, 3, p->owners, 3 * channels);
 }
 
+bool AcceptsMlaKvPrep(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::MlaKvPrepParams>(q);
+  const auto* kva = Operand(q, 0);
+  const auto* norm = Operand(q, 1);
+  const auto* pos = Operand(q, 2);
+  if (!p || !kva || !norm || !pos || Has(q, kOut + 1)) return false;
+  if (p->kv_lora_rank == 0 || (p->qk_rope_dim % 2) != 0 || !(p->eps > 0.0F) ||
+      !std::isfinite(p->eps) || !(p->rope_base > 0.0F) || !std::isfinite(p->rope_base) ||
+      !(p->rope_scale > 0.0F) || !std::isfinite(p->rope_scale) || !std::isfinite(p->ext_factor) ||
+      p->ext_factor < 0.0F || !(p->attn_factor > 0.0F) || !std::isfinite(p->attn_factor))
+    return false;
+  if (p->rope_mode != ir::RopeMode::kNormal && p->rope_mode != ir::RopeMode::kNeox) return false;
+  const std::uint64_t kd = std::uint64_t{p->kv_lora_rank} + std::uint64_t{p->qk_rope_dim};
+  const std::uint64_t rows = kva->ne[1];
+  if (kva->ne[0] < kd || rows == 0 || rows > static_cast<std::uint64_t>(INT32_MAX) ||
+      kva->ne[2] != 1 || kva->ne[3] != 1 || !ShapedOperand(q, 1, {p->kv_lora_rank, 1, 1, 1}) ||
+      !ShapedOperand(q, 2, {rows, 1, 1, 1}))
+    return false;
+  std::uint64_t total_owner_rows = 0;
+  std::uint8_t owners = 0;
+  for (std::uint8_t o = 0; o < ir::kMlaKvPrepOwnersMax; ++o) {
+    const auto* cache = Operand(q, static_cast<std::uint8_t>(3U + (2U * o)));
+    const auto* ids = Operand(q, static_cast<std::uint8_t>(4U + (2U * o)));
+    if (cache == nullptr && ids == nullptr) break;
+    if (cache == nullptr || ids == nullptr) return false;
+    if (cache->encoding != Encoding::kF16 || cache->layout != Layout::kDense || cache->ne[0] != kd ||
+        cache->ne[1] == 0 || cache->ne[2] != 1 || cache->ne[3] != 1)
+      return false;
+    if ((ids->encoding != Encoding::kI64 && ids->encoding != Encoding::kI32) ||
+        ids->layout != Layout::kDense || ids->ne[0] == 0 || ids->ne[1] != 1 || ids->ne[2] != 1 ||
+        ids->ne[3] != 1)
+      return false;
+    total_owner_rows += ids->ne[0];
+    ++owners;
+  }
+  return owners >= 1 && !Has(q, static_cast<std::uint8_t>(3U + (2U * owners))) &&
+         total_owner_rows == rows;
+}
+
 // llmp.gdn.owners_step: llmp.gdn.step's shapes (heads of 128, at most
 // kGatedDeltaNetLanesTokens tokens an owner) over the joined convolution,
 // 1 to kGdnOwnersMax owners, each state written in place.
@@ -7375,6 +7419,9 @@ const std::array kEntries = {
           Cap(F(FusedKind::kGdnOwnersConv), kGdnOwnersConvRules, &AcceptsGdnOwnersConv, true),
           "; selectable for the build's SASS architectures: heads of 128, a kernel of 4, 1 to 7 "
           "owners of equal rows"},
+    Entry{kMlaKvPrepName,
+          Cap(F(FusedKind::kMlaKvPrep), kMlaKvPrepRules, &AcceptsMlaKvPrep, true),
+          "; fused MLA latent RMSNorm * gamma + RoPE directly into 1 to 4 owners' F16 caches"},
     Entry{kGdnOwnersStepName,
           Cap(F(FusedKind::kGdnOwnersStep), kGdnOwnersStepRules, &AcceptsGdnOwnersStep, false),
           "; selectable for the build's SASS architectures: heads of 128, 1 to 7 owners of up to "
