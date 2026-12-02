@@ -150,7 +150,7 @@ constexpr bool RowTableFitsResident(std::uint64_t owner_bytes, std::uint64_t nod
 // artifacts and configured KV/SSM state when deciding whether row-addressable
 // tables stay VMM-resident rather than row-paged on demand (~2.7 GiB fixed
 // catalog/plans + up to ~6.8 GiB prefill workspace at 8192-row chunks).
-inline constexpr std::uint64_t kRowTableWorkspaceHeadroom = std::uint64_t{10} << 30U;  // 10 GiB
+inline constexpr std::uint64_t kRowTableWorkspaceHeadroom = std::uint64_t{8} << 30U;  // 8 GiB
 
 // State-aware residency check: keeps row tables resident in cataloged,
 // evictable VMM (D-006/D-008) whenever all artifacts' weights plus all

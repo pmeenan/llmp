@@ -4209,7 +4209,7 @@ TEST_F(Qwen38FastTest, ImportedMxfp8AtomsRemoveBulkSwizzleSteps) {
   EXPECT_GT(count(*baseline, kg::kMxfp8SwizzleName), count(*imported, kg::kMxfp8SwizzleName));
   EXPECT_GT(count(*imported, kg::kMxfp8SwizzleName), 0);  // The 48-row tails remain split.
   EXPECT_EQ(count(*baseline, kg::kMxfp8GemmName), count(*imported, kg::kMxfp8GemmName));
-  const auto vectors = LowerModelStep(8, 7000, FastPolicy(), true);
+  const auto vectors = LowerModelStep(4, 7000, FastPolicy(), true);
   ASSERT_TRUE(vectors);
   EXPECT_GT(count(*vectors, kg::kMxfp8MulMatVecName), 0);
   EXPECT_EQ(count(*vectors, kg::kMxfp8SwizzleName), 0);
@@ -4241,13 +4241,18 @@ TEST_F(Qwen38FastTest, ThePlanTakesTheFastOpsOnlyWhenItsOptionsSayTo) {
   EXPECT_TRUE(has_impl(*prefill, kg::kQsaAttnName));
   EXPECT_TRUE(has_impl(*prefill, kg::kGatedDeltaNetLanesName));
 
-  auto short_step = LowerModelStep(8, 7000, fast);
+  auto short_step = LowerModelStep(4, 7000, fast);
   ASSERT_TRUE(short_step.has_value());
   EXPECT_TRUE(has_impl(*short_step, kg::kGdnGatesName));
   EXPECT_TRUE(has_impl(*short_step, kg::kGdnStepName));
   EXPECT_TRUE(has_impl(*short_step, kg::kMxfp8MulMatVecName));
   EXPECT_FALSE(has_impl(*short_step, kg::kMxfp8QuantizeName));
   EXPECT_FALSE(has_impl(*short_step, kg::kMxfp8GemmName));
+
+  auto verify_step = LowerModelStep(8, 7000, fast);
+  ASSERT_TRUE(verify_step.has_value());
+  EXPECT_TRUE(has_impl(*verify_step, kg::kMxfp8QuantizeName));
+  EXPECT_TRUE(has_impl(*verify_step, kg::kMxfp8GemmName));
 
   auto without_pattern = [&](std::string_view pat, std::uint32_t rows) {
     pl::Policy p = fast;

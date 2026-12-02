@@ -330,20 +330,20 @@ TEST(PleRowsTest, RowTableFitsResidentStateAwareOverload) {
   using llmp::engine::RowTableFitsResident;
   constexpr std::uint64_t kGiB = 1ULL << 30U;
   constexpr std::uint64_t kSparkBudget = 114ULL * kGiB;
-  EXPECT_EQ(kRowTableWorkspaceHeadroom, 10ULL * kGiB);
+  EXPECT_EQ(kRowTableWorkspaceHeadroom, 8ULL * kGiB);
   // Zero budget always falls back to row-paging.
   EXPECT_FALSE(RowTableFitsResident(1ULL * kGiB, 1ULL * kGiB, 0));
-  // 85 GiB model + 5 GiB state + 10 GiB headroom = 100 GiB <= 114 GiB -> VMM-resident.
+  // 85 GiB model + 5 GiB state + 8 GiB headroom = 98 GiB <= 114 GiB -> VMM-resident.
   EXPECT_TRUE(RowTableFitsResident(85ULL * kGiB, 5ULL * kGiB, kSparkBudget));
   // Exact boundary fits; +1 byte row-pages.
-  EXPECT_TRUE(RowTableFitsResident(98ULL * kGiB, 6ULL * kGiB, kSparkBudget));
-  EXPECT_FALSE(RowTableFitsResident(98ULL * kGiB, (6ULL * kGiB) + 1, kSparkBudget));
-  // 103 GiB model + 5 GiB state + 10 GiB headroom = 118 GiB > 114 GiB -> row-pages so
+  EXPECT_TRUE(RowTableFitsResident(100ULL * kGiB, 6ULL * kGiB, kSparkBudget));
+  EXPECT_FALSE(RowTableFitsResident(100ULL * kGiB, (6ULL * kGiB) + 1, kSparkBudget));
+  // 103 GiB model + 5 GiB state + 8 GiB headroom = 116 GiB > 114 GiB -> row-pages so
   // conversation state and 8K prefill workspace still fit.
   EXPECT_FALSE(RowTableFitsResident(103ULL * kGiB, 5ULL * kGiB, kSparkBudget));
   // Overflow-safe near UINT64_MAX.
   EXPECT_FALSE(RowTableFitsResident(UINT64_MAX, 1ULL, UINT64_MAX));
-  EXPECT_FALSE(RowTableFitsResident(UINT64_MAX - (9ULL * kGiB), 0, UINT64_MAX));
+  EXPECT_FALSE(RowTableFitsResident(UINT64_MAX - (7ULL * kGiB), 0, UINT64_MAX));
 }
 
 // The reads' outcomes, on the storage fake, under the storage lane's rules:

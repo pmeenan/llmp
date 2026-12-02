@@ -1184,8 +1184,8 @@ bool AcceptsBf16Siblings(const ex::CapabilityQuery& q) {
 
 bool AcceptsMxfp8Siblings(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
-  if (!Built(q) || !p || q.row_invariant || q.rows < 1 ||
-      std::cmp_greater(q.rows, kMxfp8VecColumns) || q.k == 0 || (q.k % 32) != 0 ||
+  if (!Built(q) || !p || q.row_invariant || q.rows < 1 || q.rows > 4 || q.k == 0 ||
+      (q.k % 32) != 0 ||
       q.k > INT32_MAX || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
       !std::ranges::all_of(q.params.subspan(sizeof(*p)),
                            [](std::byte value) { return value == std::byte{0}; }) ||
@@ -3602,11 +3602,11 @@ bool Mxfp8GemmExtentsOk(std::uint64_t k, std::uint64_t rows) {
   const std::uint64_t padded = mxfp8::PaddedRows(rows);
   return padded <= kInt32 && padded * (k / 32) <= kInt32;
 }
-// llmp.mxfp8.gemm.cutlass: past the vector product's columns, built for sm_121a.
+// llmp.mxfp8.gemm.cutlass: past 4 columns (non-row-invariant), built for sm_121a.
 bool AcceptsMxfp8Gemm(const ex::CapabilityQuery& q) {
   if (!Built(q) || q.arch != kCutlassArch ||
       (q.features & (ex::kFp8Mma | ex::kBlockScaledMma)) != (ex::kFp8Mma | ex::kBlockScaledMma) ||
-      q.rows <= static_cast<std::uint64_t>(kMxfp8VecWaveColumns) ||
+      q.rows <= 4 ||
       !Mxfp8GemmExtentsOk(q.k, q.rows) || !Mxfp8GemmExtentsOk(q.k, q.n)) {
     return false;
   }
@@ -3830,10 +3830,9 @@ bool AcceptsHcFold(const ex::CapabilityQuery& q) {
   if (!HcFoldExtents(static_cast<std::int64_t>(width), p->streams, static_cast<std::int64_t>(rows),
                      p->prepared))
     return false;
-  // Prepared MXFP8 and rounded BF16 rows are only used past the vector
-  // product's columns; prepared MXFP8 additionally requires whole 128-value
-  // rows (HcMixLayout).
-  if ((p->prepared || p->rounded) && rows <= static_cast<std::uint64_t>(kMxfp8VecWaveColumns))
+  // Prepared MXFP8 and rounded BF16 rows are only used past 4 columns;
+  // prepared MXFP8 additionally requires whole 128-value rows (HcMixLayout).
+  if ((p->prepared || p->rounded) && rows <= 4)
     return false;
   if (p->prepared && width % 128 != 0) return false;
   return true;
@@ -7065,7 +7064,7 @@ constexpr std::array<Rule, 4> kMxfp8SiblingsRules = {
 constexpr ex::Capability Mxfp8SiblingsProduct() {
   auto cap = Cap(ir::Fused(FusedKind::kMxfp8SiblingProducts), kMxfp8SiblingsRules,
                  &AcceptsMxfp8Siblings, false, {}, 4,
-                 {.min_rows = 1, .max_rows = kMxfp8VecColumns, .k_multiple = 32, .n_multiple = 1});
+                 {.min_rows = 1, .max_rows = 4, .k_multiple = 32, .n_multiple = 1});
   cap.needs_tuning = false;
   return cap;
 }
@@ -7576,7 +7575,7 @@ const std::array kEntries = {
         kMxfp8MulMatVecName, Cap(P(Op::kMatMul), kMxfp8Vec, &AcceptsMxfp8Vec<>, false, {}, 4),
         "; selectable for the build's SASS architectures: up to 16 columns; concrete grid padding"},
     Entry{kMxfp8SiblingsName, Mxfp8SiblingsProduct(),
-          "; horizontal sibling MXFP8 multi-projection GEMV with PDL, 2..5 siblings, 1..8 rows"},
+          "; horizontal sibling MXFP8 multi-projection GEMV with PDL, 2..5 siblings, 1..4 rows"},
     Entry{kMxfp8VecR1W4Name, Mxfp8ScheduleCapability<Mxfp8VecSchedule::kRows1Warps4>(),
           "; narrow products within concrete grid padding; preference from GB10 CTA occupancy"},
     Entry{kMxfp8VecR2W4Name, Mxfp8ScheduleCapability<Mxfp8VecSchedule::kRows2Warps4>(),
@@ -7589,12 +7588,12 @@ const std::array kEntries = {
           NativeBlockScaled(Cap(P(Op::kMatMul), kMxfp8Gemm, &AcceptsMxfp8Gemm, false, {}, 4, {}, 0,
                                 kMxfp8GemmSteps),
                             ex::kFp8Mma | ex::kBlockScaledMma),
-          "; selectable on sm_121 past 16 columns, K of whole 128-value rows"},
+          "; selectable on sm_121 past 4 columns, K of whole 128-value rows"},
     Entry{kMxfp8GemmAddName,
           NativeBlockScaled(Cap(F(FusedKind::kMatMulAdd), kMxfp8GemmAdd, &AcceptsMxfp8GemmAdd,
                                 false, {}, 4, {}, 0, kMxfp8GemmAddSteps),
                             ex::kFp8Mma | ex::kBlockScaledMma),
-          "; selectable on sm_121 past 16 columns, K of whole 128-value rows, N % 4 == 0, "
+          "; selectable on sm_121 past 4 columns, K of whole 128-value rows, N % 4 == 0, "
           "fused F32 residual epilogue"},
     Entry{
         kMxfp8ExpertsName,
@@ -7653,7 +7652,7 @@ const std::array kEntries = {
           "; selectable for the build's SASS architectures: SiLU with the original finite scale"},
     Entry{kHcMixBf16Name, Cap(F(FusedKind::kHcFold), kHcFoldRules, &AcceptsHcFold, true),
           "; selectable for the build's SASS architectures: positive I32 streams within signed "
-          "storage; prepared past 16 "
+          "storage; prepared past 4 "
           "rows of whole 128-value rows"},
     Entry{kHcCombineName, Cap(F(FusedKind::kHcCombine), kHcCombineRules, &AcceptsHcCombine, true),
           kBuilt},

@@ -1418,7 +1418,7 @@ __global__ void __launch_bounds__(256, kMaxMatched <= 2 ? 3 : 2) GemvExperts(Gem
             out_ss |= static_cast<std::uint32_t>(s_byte) << (8U * static_cast<std::uint32_t>(r));
           }
         };
-        if constexpr (kTiles == 1) {
+        if constexpr (kTiles <= 2) {
           if (lane < blocks) {
             uint2 qs[kRows];
             std::uint32_t ss_packed = 0;
@@ -2777,7 +2777,8 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
       const int slots = static_cast<int>(ids->ne[0] * ids->ne[1]);
       const int x_rows = static_cast<int>(x->ne[1] == 1 ? ids->ne[1] : slots);
       const bool pair_tokens = ids->ne[1] <= 2;
-      const bool small_match = ids->ne[1] <= 4;
+      const bool small_match =
+          ids->ne[1] <= 4 || (static_cast<std::int64_t>(slots) * 2) <= w->ne[1];
       const int group_cap = pair_tokens ? 2 : (small_match ? 4 : kMatched);
       ggml_cuda_pool_alloc<std::uint8_t> pool(context.pool());
       if (prequant_in) {

@@ -71,9 +71,18 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
                          (injected_prompts ? 4U : 0U) +
                          (hidden_prompts && injected_prompts ? 2U : 0U) +
                          (device_sampling ? 4U : 0U) + (side_steps ? 4U : 0U);
-  for (const auto& draft : mode.drafters)
-    if (__builtin_add_overflow(capacity, std::size_t{4} + (draft.catch_up ? 8U : 0U), &capacity))
+  for (const auto& draft : mode.drafters) {
+    std::size_t extra = std::size_t{4} + (draft.catch_up ? 8U : 0U);
+    if (draft.catch_up && verify > 1) {
+      const auto v = static_cast<std::size_t>(verify);
+      std::size_t pairs = 0;
+      if (__builtin_mul_overflow(v, v, &pairs) || __builtin_add_overflow(extra, v, &extra) ||
+          __builtin_add_overflow(extra, pairs, &extra))
+        return Error("setup shape capacity overflows");
+    }
+    if (__builtin_add_overflow(capacity, extra, &capacity))
       return Error("setup shape capacity overflows");
+  }
   if (__builtin_add_overflow(capacity, diagnostic_shapes.size(), &capacity))
     return Error("diagnostic setup shape capacity overflows");
   std::vector<planner::StepShape> shapes;
@@ -221,6 +230,71 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
                                     head ? 1U : 0U, head && draft.device_tokens);
                   !result)
                 return Error(result.error());
+          }
+        }
+      }
+    }
+  }
+  // Pre-build catch-up draft shapes across all accepted-row counts (1..verify)
+  // for width 1 and heterogeneous width-2 pairs (r0, r1) so live MTP catch-up
+  // waves never incur CPU plan-compilation misses.
+  if (verify > 1) {
+    const auto max_r = static_cast<std::uint32_t>(verify);
+    for (const auto& draft : mode.drafters) {
+      if (!draft.catch_up) continue;
+      for (std::uint32_t r0 = 1; r0 <= max_r; ++r0) {
+        if (auto result =
+                add(draft.stage, planner::Phase::kDraft, 1U, r0, 1U, draft.device_tokens);
+            !result)
+          return Error(result.error());
+      }
+      const auto& state = layouts[draft.stage];
+      const auto& caps = batching[draft.stage];
+      if (std::min(owners, caps.max_segments) >= 2) {
+        std::vector<engine::StageReads> reads;
+        reads.reserve(layouts.size());
+        for (const auto& layout : layouts)
+          reads.push_back({.context = layout.context,
+                           .read_align = read_align,
+                           .frozen = model::ReadsFrozen(layout)});
+        auto composer = engine::WaveComposer::Make(caps, std::move(reads));
+        if (!composer) return Error(composer.error());
+        for (std::uint32_t r0 = 1; r0 <= max_r; ++r0) {
+          for (std::uint32_t r1 = 1; r1 <= max_r; ++r1) {
+            if (r0 > state.max_rows || r1 > state.max_rows ||
+                (caps.max_segment_rows != 0 &&
+                 (r0 > caps.max_segment_rows || r1 > caps.max_segment_rows)) ||
+                (caps.max_step_rows != 0 && std::uint64_t{r0} + r1 > caps.max_step_rows))
+              continue;
+            const std::array<engine::PendingWork, 2> work{{
+                {.slot = 0,
+                 .stage = draft.stage,
+                 .phase = planner::Phase::kDraft,
+                 .past = state.context - r0,
+                 .rows = r0,
+                 .outputs = 1U,
+                 .want_head = true,
+                 .greedy = draft.device_tokens,
+                 .row_invariant = false},
+                {.slot = 1,
+                 .stage = draft.stage,
+                 .phase = planner::Phase::kDraft,
+                 .past = state.context - r1,
+                 .rows = r1,
+                 .outputs = 1U,
+                 .want_head = true,
+                 .greedy = draft.device_tokens,
+                 .row_invariant = false},
+            }};
+            auto composed = composer->Compose(work);
+            if (!composed.refused.empty()) return Error(composed.refused.front().second);
+            for (auto& step : composed.steps) {
+              if (explicit_domain)
+                if (auto checked = explicit_domain->CheckShape(step.shape); !checked)
+                  return Error(checked.error());
+              if (std::ranges::find(shapes, step.shape) == shapes.end())
+                shapes.push_back(std::move(step.shape));
+            }
           }
         }
       }
