@@ -4094,14 +4094,15 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // - 7 mixed GLUs + 3 Q8_0 I16 templates (= 10)
   // - 7 dequant GEMMs + 1 affine dequant GEMM GLU
   // - 8 Q1_0/PQ2_0 Q8 dp4a templates (vector_q8, vector_glu_q8, prepare_q8_rows, prepared_q8)
-  // - 12 NVFP4 W4A8/W4A4 forms (split/atoms x vector/vector_add/vector_glu x int8/fp4)
+  // - 16 NVFP4 W4A8/W4A4 forms (split/atoms x vector/vector_add/vector_relu2/vector_glu x int8/fp4)
   // - 6 vector_add forms (affine.split.rows + fp8/mxfp8/nvfp4)
+  // - 5 vector_relu2 forms (fp8/mxfp8/nvfp4)
   // - 2 vector_multi forms (affine.split.rows, affine.permuted.rows)
   // - 4 affine .rows forms (split/permuted x vector/vector_glu)
   // - 5 grouped_glu + grouped_rows + grouped_glu_rows
   // - 6 FP8 GEMM forms (when available) + 6 FP4 GEMM forms (when available)
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) - no_mma + 10 + 7 + 1 + 8 + 12 + 6 + 2 + 4 +
-                                 kGroupedGluDecoders.size() + grouped_rows + grouped_glu_rows +
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) - no_mma + 10 + 7 + 1 + 8 + 16 + 6 + 5 + 2 +
+                                 4 + kGroupedGluDecoders.size() + grouped_rows + grouped_glu_rows +
                                  (decode::fp8::Available() ? 6 : 0) +
                                  (decode::fp4::Available() ? 6 : 0));
   const auto registry = execution::Registry::Create(declared);
@@ -7453,7 +7454,8 @@ TEST_F(DecodeGpuTest, Nvfp4DensePipeMatchesDequantCublas) {
           ASSERT_TRUE(decode::LaunchNvfp4DensePipe(pipe_a, nullptr).has_value());
         }
 
-        // Verify RunDequantGemm arch gating: BF16 output accepted on sm_121, refused elsewhere.
+        // Verify RunDequantGemm arch gating: BF16 output accepted on sm_80+ via
+        // DequantKernel + cublasGemmEx, refused on older archs.
         const std::uint64_t scratch_bytes =
             decode::DequantGemmScratch(kK, kOut, m, /*bf16_input=*/false);
         const Buffer scratch(scratch_bytes);
@@ -7469,7 +7471,7 @@ TEST_F(DecodeGpuTest, Nvfp4DensePipeMatchesDequantCublas) {
                                                         .x_bf16 = x_bf16.as<void>(),
                                                         .y_bf16 = y_dq_bf16.as<void>()},
                                                        blas, nullptr);
-        if (decode::AffineDeviceArch() == 121U) {
+        if (decode::AffineDeviceArch() >= 80U) {
           ASSERT_TRUE(dq_bf16_st.has_value()) << dq_bf16_st.error();
         } else {
           EXPECT_FALSE(dq_bf16_st.has_value());
@@ -7479,6 +7481,8 @@ TEST_F(DecodeGpuTest, Nvfp4DensePipeMatchesDequantCublas) {
         const auto ref = y_ref.Get<float>();
         const auto got_f32 = y_f32.Get<float>();
         const auto got_bf16 = y_bf16.Get<std::uint16_t>();
+        const auto got_dq_bf16 =
+            dq_bf16_st.has_value() ? y_dq_bf16.Get<std::uint16_t>() : std::vector<std::uint16_t>{};
         // Both accumulate BF16xBF16 -> F32 on the exact same BF16 A and B operands;
         // only K-reduction order can differ (1e-5 relative F32 tolerance).
         for (std::size_t i = 0; i < ref.size(); ++i) {
@@ -7489,6 +7493,21 @@ TEST_F(DecodeGpuTest, Nvfp4DensePipeMatchesDequantCublas) {
           const float bf_val = std::bit_cast<float>(bf_bits);
           const float bf_tol = 1e-2F * std::max(1.0F, std::abs(ref[i]));
           ASSERT_NEAR(bf_val, ref[i], bf_tol) << "BF16 mismatch at " << i;
+          if (!got_dq_bf16.empty()) {
+            const std::uint32_t dq_bits = static_cast<std::uint32_t>(got_dq_bf16[i]) << 16U;
+            const float dq_val = std::bit_cast<float>(dq_bits);
+            // cuBLAS BF16-output split-K (REDUCTION_SCHEME_OUTPUT_TYPE) rounds each
+            // partial K-slice to BF16 before summing, so cancellation can scale the
+            // rounding error with the dot product's L1 magnitude rather than |ref[i]|.
+            float dq_tol = bf_tol;
+            if (std::abs(dq_val - ref[i]) > dq_tol) {
+              const std::uint64_t row = i / kOut;
+              const std::uint64_t col = i % kOut;
+              const Dot d = DotOf(w->row(0, kFirstRow + col), x.row(row), kK);
+              dq_tol = std::max(bf_tol, static_cast<float>((1e-2 * d.abs) + 1e-2));
+            }
+            ASSERT_NEAR(dq_val, ref[i], dq_tol) << "RunDequantGemm BF16 mismatch at " << i;
+          }
         }
       }
     }

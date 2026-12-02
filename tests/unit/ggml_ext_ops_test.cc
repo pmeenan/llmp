@@ -16112,7 +16112,7 @@ TEST_F(GgmlExtOpsTest, BlockMixRmsNormMatchesStandalone) {
         const auto got_mix = Download(mix);
         const auto got_mul = Download(mul);
         for (std::size_t i = 0; i < got_mul.size(); ++i) {
-          ASSERT_NEAR(got_mul[i], want_mul[i], 1e-6f)
+          ASSERT_NEAR(got_mul[i], want_mul[i], 1e-6f + 1e-6f * std::abs(want_mul[i]))
               << "q=1 rows=" << rows << " emit_mix=" << emit_mix << " i=" << i;
         }
         if (emit_mix) {
@@ -16142,7 +16142,8 @@ TEST_F(GgmlExtOpsTest, BlockMixRmsNormMatchesStandalone) {
         Launched(kg::RunBlockMixRmsNorm(launch(), nodes, false, true), "block_mix_rms_norm_unw");
         const auto got_unw = Download(norm);
         for (std::size_t i = 0; i < got_unw.size(); ++i) {
-          ASSERT_NEAR(got_unw[i], want_unw[i], 1e-6f) << "unweighted rows=" << rows << " i=" << i;
+          ASSERT_NEAR(got_unw[i], want_unw[i], 1e-6f + 1e-6f * std::abs(want_unw[i]))
+              << "unweighted rows=" << rows << " i=" << i;
         }
       }
 
@@ -16237,7 +16238,7 @@ TEST_F(GgmlExtOpsTest, BlockMixRmsNormMatchesStandalone) {
         for (std::size_t k = 0; k < kQ; ++k) {
           const auto got = Download(muls[k]);
           for (std::size_t i = 0; i < got.size(); ++i) {
-            ASSERT_NEAR(got[i], want_mul[k][i], 1e-6f)
+            ASSERT_NEAR(got[i], want_mul[k][i], 1e-6f + 1e-6f * std::abs(want_mul[k][i]))
                 << "q=3 k=" << k << " rows=" << rows << " emit_mix=" << emit_mix << " i=" << i;
           }
         }

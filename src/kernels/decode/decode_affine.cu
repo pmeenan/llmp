@@ -8284,16 +8284,14 @@ Status LaunchAffineGrouped(const Args& a, Stream stream) {
   }
   if ((a.w.scale_type & kAffineF16Tiles) != 0) return LaunchGrouped<AffineSplitF16>(a, stream);
   if (a.rows >= 1 && a.rows <= 4 && !a.grouped_vector &&
-      a.rows <= GroupedVectorRowsOf<AffineSplit>(a.w.k) && VectorOutsDevice() &&
-      AffineGroupedVectorFits(a.w)) {
+      a.rows <= GroupedVectorRowsOf<AffineSplit>(a.w.k) && AffineGroupedVectorFits(a.w)) {
     if (LaunchAffineGroupedVector<false>(a, static_cast<cudaStream_t>(stream))) {
       return Launched("llmp.decode.grouped");
     }
   }
   if (a.tile_rows == 64 &&
       !(a.rows >= 1 && a.rows <= 4 &&
-        (a.grouped_vector ||
-         (a.rows <= GroupedVectorRowsOf<AffineSplit>(a.w.k) && VectorOutsDevice()))) &&
+        (a.grouped_vector || a.rows <= GroupedVectorRowsOf<AffineSplit>(a.w.k))) &&
       PipeTaken(a.tile_form, true, VectorOutsDevice()) && AffineGroupedPipeFits(a.w)) {
     if (LaunchAffineGroupedPipeInst<false, false, false>(a, static_cast<cudaStream_t>(stream))) {
       return Launched("llmp.decode.grouped");
@@ -8328,15 +8326,14 @@ Status LaunchAffineGroupedGlu(const Args& a, Stream stream) {
   }
   if ((a.w.scale_type & kAffineF16Tiles) != 0) return LaunchGroupedGlu<AffineSplitF16>(a, stream);
   if (a.rows >= 1 && a.rows <= 4 && a.experts2 != nullptr && a.glu == 0 && !a.grouped_vector &&
-      a.rows <= GroupedVectorRowsOf<AffineSplit>(a.w.k) && VectorOutsDevice() &&
-      AffineGroupedVectorFits(a.w) && AffineGroupedVectorFits(a.w2)) {
+      a.rows <= GroupedVectorRowsOf<AffineSplit>(a.w.k) && AffineGroupedVectorFits(a.w) &&
+      AffineGroupedVectorFits(a.w2)) {
     if (LaunchAffineGroupedVector<true>(a, static_cast<cudaStream_t>(stream))) {
       return Launched("llmp.decode.grouped_glu");
     }
   }
   if (a.rows >= 1 && a.rows <= 4 && a.experts2 != nullptr && a.glu == 0 &&
-      (a.grouped_vector ||
-       (a.rows <= GroupedVectorRowsOf<AffineSplit>(a.w.k) && VectorOutsDevice()))) {
+      (a.grouped_vector || a.rows <= GroupedVectorRowsOf<AffineSplit>(a.w.k))) {
     return LaunchGroupedGlu<AffineSplit>(a, stream);
   }
   if (a.tile_rows == 64 && a.experts2 != nullptr && a.glu == 0 && AffineGroupedPipeFits(a.w) &&

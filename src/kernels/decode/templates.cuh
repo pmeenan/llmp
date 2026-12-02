@@ -3124,7 +3124,7 @@ Status LaunchGrouped(const Args& a, Stream stream) {
 template <class D>
 Status LaunchGroupedGlu(const Args& a, Stream stream) {
   if (a.rows >= 1 && a.rows <= 4 && a.experts2 != nullptr && SupportedGroupedGlu(a.glu) &&
-      (a.grouped_vector || (a.rows <= GroupedVectorRowsOf<D>(a.w.k) && VectorOutsDevice()))) {
+      (a.grouped_vector || a.rows <= GroupedVectorRowsOf<D>(a.w.k))) {
     if (a.rows == 1) return LaunchGroupedVectorGluForm<D, 1>(a, stream);
     if (a.rows == 2) return LaunchGroupedVectorGluForm<D, 2>(a, stream);
     if (a.rows <= 4) return LaunchGroupedVectorGluForm<D, 4>(a, stream);
