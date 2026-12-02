@@ -272,14 +272,20 @@ std::uint32_t DecodingOrchestrator::CatchUpPrompt(std::span<const PromptCatchUp>
       cursor = past;
     }
     if (pending.empty()) continue;
-    if (spec.draft_wave_max > 0 && pending.size() > spec.draft_wave_max) {
-      for (PendingWork& p : pending) p.alone = true;
-    }
-    const WaveReport wave = RunWave(*runner_, *composer_, pending, segments, /*advance=*/false);
-    steps += wave.steps;
-    for (std::size_t j = 0; j < pending.size(); ++j) {
-      if (!wave.outcomes[j].refusal) {
-        cursor_.at(At(of[j], d)) = ends[j];
+    const std::size_t chunk_max =
+        (spec.draft_wave_max > 0 && pending.size() > spec.draft_wave_max)
+            ? static_cast<std::size_t>(spec.draft_wave_max)
+            : pending.size();
+    for (std::size_t start = 0; start < pending.size(); start += chunk_max) {
+      const std::size_t count = std::min(chunk_max, pending.size() - start);
+      const WaveReport wave =
+          RunWave(*runner_, *composer_, std::span(pending).subspan(start, count),
+                  std::span(segments).subspan(start, count), /*advance=*/false);
+      steps += wave.steps;
+      for (std::size_t j = 0; j < count; ++j) {
+        if (!wave.outcomes[j].refusal) {
+          cursor_.at(At(of[start + j], d)) = ends[start + j];
+        }
       }
     }
   }
@@ -831,7 +837,6 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       drafting[i] = true;
       passes = std::max(passes, block ? 1U : u.depth[d]);
     }
-    bool chained_done = false;
     bool can_chain = !block && passes >= 2 && spec.device_tokens && !spec.features_dynamic &&
                      !policy_.confidence_early_stop && !DraftLogitsReadbackEnabled(*runner_) &&
                      !runner_->ReadsHistory(spec.stage);
@@ -875,186 +880,192 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         }
         active.push_back(i);
       }
-      if (active.empty() || (spec.draft_wave_max > 0 && active.size() > spec.draft_wave_max)) {
+      if (active.empty()) {
         can_chain = false;
       }
     }
     if (can_chain) {
-      std::vector<std::vector<std::int32_t>> pass0_tokens(active.size());
-      std::vector<std::uint32_t> base_last(active.size(), 0);
-      std::vector<std::vector<SegmentWork>> pass_segments(passes);
-      std::vector<std::vector<StepAuthorization>> pass_auth(passes);
-      std::vector<pl::StepShape> pass_shapes(passes);
-      std::vector<std::size_t> composed_order;
-      for (std::uint32_t p = 0; p < passes && can_chain; ++p) {
-        std::vector<PendingWork> pending;
-        std::vector<SegmentWork> raw_work;
-        pending.reserve(active.size());
-        raw_work.reserve(active.size());
-        for (std::size_t j = 0; j < active.size(); ++j) {
-          const std::size_t i = active[j];
-          const Unit& u = units[i];
-          const DecodeWork& w = work[i];
-          const auto last_0 = static_cast<std::uint32_t>(u.positions + u.proposed.size());
-          base_last[j] = last_0;
-          std::uint32_t past = spec.anchored ? u.positions : last_0 + p;
-          std::uint32_t rows = 1;
-          std::uint32_t feature_first = past == 0 ? 0 : past - 1;
+      const std::size_t chunk_max =
+          (spec.draft_wave_max > 0 && active.size() > spec.draft_wave_max)
+              ? static_cast<std::size_t>(spec.draft_wave_max)
+              : active.size();
+      for (std::size_t start = 0; start < active.size(); start += chunk_max) {
+        const std::span<const std::size_t> chunk_active =
+            std::span(active).subspan(start, std::min(chunk_max, active.size() - start));
+        bool chunk_can_chain = true;
+        std::vector<std::vector<std::int32_t>> pass0_tokens(chunk_active.size());
+        std::vector<std::vector<SegmentWork>> pass_segments(passes);
+        std::vector<std::vector<StepAuthorization>> pass_auth(passes);
+        std::vector<pl::StepShape> pass_shapes(passes);
+        std::vector<std::size_t> composed_order;
+        for (std::uint32_t p = 0; p < passes && chunk_can_chain; ++p) {
+          std::vector<PendingWork> pending;
+          std::vector<SegmentWork> raw_work;
+          pending.reserve(chunk_active.size());
+          raw_work.reserve(chunk_active.size());
+          for (std::size_t j = 0; j < chunk_active.size(); ++j) {
+            const std::size_t i = chunk_active[j];
+            const Unit& u = units[i];
+            const DecodeWork& w = work[i];
+            const auto last_0 = static_cast<std::uint32_t>(u.positions + u.proposed.size());
+            std::uint32_t past = spec.anchored ? u.positions : last_0 + p;
+            std::uint32_t rows = 1;
+            std::uint32_t feature_first = past == 0 ? 0 : past - 1;
+            if (p == 0) {
+              const auto token = [&](std::uint32_t q) {
+                return q <= u.positions ? w.history[q] : u.proposed[q - u.positions - 1];
+              };
+              if (!spec.anchored && spec.catch_up) {
+                past = std::min(cursor_.at(At(w.slot, d)), last_0);
+                if (spec.features) {
+                  if (const auto oldest = runner_->OldestTapFeature(w.slot, spec.stage);
+                      oldest && past < *oldest + 1)
+                    past = std::min(*oldest + 1, last_0);
+                }
+                if (last_0 - past + 1 > chunk) past = last_0 + 1 - chunk;
+                rows = last_0 - past + 1;
+                feature_first = past == 0 ? 0 : past - 1;
+              }
+              pass0_tokens[j].clear();
+              pass0_tokens[j].reserve(rows);
+              if (spec.anchored) {
+                pass0_tokens[j].push_back(token(last_0));
+              } else {
+                for (std::uint32_t r = 0; r < rows; ++r) pass0_tokens[j].push_back(token(past + r));
+              }
+            }
+            const FeatureFrom feat =
+                spec.features
+                    ? (p == 0 ? FeatureFrom{.kind = FeatureFrom::Kind::kTap,
+                                            .position = feature_first}
+                              : FeatureFrom{.kind = FeatureFrom::Kind::kCarry})
+                    : FeatureFrom{};
+            raw_work.push_back(
+                {.tokens = p == 0 ? std::span<const std::int32_t>(pass0_tokens[j])
+                                  : std::span<const std::int32_t>{},
+                 .bytes = {},
+                 .feature = feat,
+                 .history = {}});
+            pending.push_back({.slot = w.slot,
+                               .stage = spec.stage,
+                               .phase = pl::Phase::kDraft,
+                               .past = past,
+                               .rows = rows,
+                               .outputs = 1U,
+                               .want_head = true,
+                               .greedy = true,
+                               .row_invariant = false,
+                               .alone = false});
+          }
+          const Composition composition = composer_->Compose(pending);
+          if (!composition.refused.empty() || composition.steps.size() != 1 ||
+              composition.steps[0].work.size() != chunk_active.size()) {
+            chunk_can_chain = false;
+            break;
+          }
+          const ComposedStep& step = composition.steps[0];
+          pass_shapes[p] = step.shape;
+          pass_segments[p].reserve(step.work.size());
+          if (spec.borrows_target) pass_auth[p].resize(step.work.size());
           if (p == 0) {
-            const auto token = [&](std::uint32_t q) {
-              return q <= u.positions ? w.history[q] : u.proposed[q - u.positions - 1];
-            };
-            if (!spec.anchored && spec.catch_up) {
-              past = std::min(cursor_.at(At(w.slot, d)), last_0);
-              if (spec.features) {
-                if (const auto oldest = runner_->OldestTapFeature(w.slot, spec.stage);
-                    oldest && past < *oldest + 1)
-                  past = std::min(*oldest + 1, last_0);
-              }
-              if (last_0 - past + 1 > chunk) past = last_0 + 1 - chunk;
-              rows = last_0 - past + 1;
-              feature_first = past == 0 ? 0 : past - 1;
-            }
-            pass0_tokens[j].clear();
-            pass0_tokens[j].reserve(rows);
-            if (spec.anchored) {
-              pass0_tokens[j].push_back(token(last_0));
-            } else {
-              for (std::uint32_t r = 0; r < rows; ++r) pass0_tokens[j].push_back(token(past + r));
-            }
-          }
-          const FeatureFrom feat =
-              spec.features
-                  ? (p == 0 ? FeatureFrom{.kind = FeatureFrom::Kind::kTap,
-                                          .position = feature_first}
-                            : FeatureFrom{.kind = FeatureFrom::Kind::kCarry})
-                  : FeatureFrom{};
-          raw_work.push_back(
-              {.tokens = p == 0 ? std::span<const std::int32_t>(pass0_tokens[j])
-                                : std::span<const std::int32_t>{},
-               .bytes = {},
-               .feature = feat,
-               .history = {}});
-          pending.push_back({.slot = w.slot,
-                             .stage = spec.stage,
-                             .phase = pl::Phase::kDraft,
-                             .past = past,
-                             .rows = rows,
-                             .outputs = 1U,
-                             .want_head = true,
-                             .greedy = true,
-                             .row_invariant = false,
-                             .alone = false});
-        }
-        const Composition composition = composer_->Compose(pending);
-        if (!composition.refused.empty() || composition.steps.size() != 1 ||
-            composition.steps[0].work.size() != active.size()) {
-          can_chain = false;
-          break;
-        }
-        const ComposedStep& step = composition.steps[0];
-        pass_shapes[p] = step.shape;
-        pass_segments[p].reserve(step.work.size());
-        if (spec.borrows_target) pass_auth[p].resize(step.work.size());
-        if (p == 0) {
-          composed_order.reserve(step.work.size());
-          for (std::size_t s = 0; s < step.work.size(); ++s) {
-            const std::size_t idx = step.work[s];
-            composed_order.push_back(active[idx]);
-            pass_segments[p].push_back(raw_work[idx]);
-            if (spec.borrows_target) {
-              if (const auto borrowed = borrows[active[idx]].permit(); borrowed) {
-                auto& permit = pass_auth[p][s];
-                permit.runner_ = runner_;
-                permit.slot_ = pending[idx].slot;
-                permit.stage_ = pending[idx].stage;
-                permit.phase_ = pending[idx].phase;
-                permit.past_ = pending[idx].past;
-                permit.rows_ = pending[idx].rows;
-                permit.outputs_ = pending[idx].outputs;
-                permit.want_head_ = pending[idx].want_head;
-                permit.greedy_ = pending[idx].greedy;
-                permit.feature_ = raw_work[idx].feature;
-                permit.borrowed_ = borrowed;
+            composed_order.reserve(step.work.size());
+            for (std::size_t s = 0; s < step.work.size(); ++s) {
+              const std::size_t idx = step.work[s];
+              composed_order.push_back(chunk_active[idx]);
+              pass_segments[p].push_back(raw_work[idx]);
+              if (spec.borrows_target) {
+                if (const auto borrowed = borrows[chunk_active[idx]].permit(); borrowed) {
+                  auto& permit = pass_auth[p][s];
+                  permit.runner_ = runner_;
+                  permit.slot_ = pending[idx].slot;
+                  permit.stage_ = pending[idx].stage;
+                  permit.phase_ = pending[idx].phase;
+                  permit.past_ = pending[idx].past;
+                  permit.rows_ = pending[idx].rows;
+                  permit.outputs_ = pending[idx].outputs;
+                  permit.want_head_ = pending[idx].want_head;
+                  permit.greedy_ = pending[idx].greedy;
+                  permit.feature_ = raw_work[idx].feature;
+                  permit.borrowed_ = borrowed;
+                }
               }
             }
-          }
-        } else {
-          for (std::size_t s = 0; s < step.work.size(); ++s) {
-            const std::size_t idx = step.work[s];
-            if (active[idx] != composed_order[s]) {
-              can_chain = false;
-              break;
-            }
-            pass_segments[p].push_back(raw_work[idx]);
-            if (spec.borrows_target) {
-              if (const auto borrowed = borrows[active[idx]].permit(); borrowed) {
-                auto& permit = pass_auth[p][s];
-                permit.runner_ = runner_;
-                permit.slot_ = pending[idx].slot;
-                permit.stage_ = pending[idx].stage;
-                permit.phase_ = pending[idx].phase;
-                permit.past_ = pending[idx].past;
-                permit.rows_ = pending[idx].rows;
-                permit.outputs_ = pending[idx].outputs;
-                permit.want_head_ = pending[idx].want_head;
-                permit.greedy_ = pending[idx].greedy;
-                permit.feature_ = raw_work[idx].feature;
-                permit.borrowed_ = borrowed;
+          } else {
+            for (std::size_t s = 0; s < step.work.size(); ++s) {
+              const std::size_t idx = step.work[s];
+              if (chunk_active[idx] != composed_order[s]) {
+                chunk_can_chain = false;
+                break;
+              }
+              pass_segments[p].push_back(raw_work[idx]);
+              if (spec.borrows_target) {
+                if (const auto borrowed = borrows[chunk_active[idx]].permit(); borrowed) {
+                  auto& permit = pass_auth[p][s];
+                  permit.runner_ = runner_;
+                  permit.slot_ = pending[idx].slot;
+                  permit.stage_ = pending[idx].stage;
+                  permit.phase_ = pending[idx].phase;
+                  permit.past_ = pending[idx].past;
+                  permit.rows_ = pending[idx].rows;
+                  permit.outputs_ = pending[idx].outputs;
+                  permit.want_head_ = pending[idx].want_head;
+                  permit.greedy_ = pending[idx].greedy;
+                  permit.feature_ = raw_work[idx].feature;
+                  permit.borrowed_ = borrowed;
+                }
               }
             }
           }
         }
-      }
-      if (can_chain) {
-        std::vector<ChainedDraftPass> chain_passes;
-        chain_passes.reserve(passes);
-        for (std::uint32_t p = 0; p < passes; ++p) {
-          chain_passes.push_back({.shape = std::move(pass_shapes[p]),
-                                  .work = pass_segments[p],
-                                  .authorization = pass_auth[p]});
-        }
-        auto chained = runner_->RunChainedDraft(chain_passes);
-        if (chained) {
-          chained_done = true;
-          report.steps += chained->steps;
-          const std::size_t seg_count = composed_order.size();
+        if (chunk_can_chain) {
+          std::vector<ChainedDraftPass> chain_passes;
+          chain_passes.reserve(passes);
           for (std::uint32_t p = 0; p < passes; ++p) {
-            for (std::size_t s = 0; s < seg_count; ++s) {
-              const std::size_t i = composed_order[s];
-              if (!drafting[i]) continue;
-              Unit& u = units[i];
-              DraftRun& run = report.outcomes[i].drafts[u.run[d]];
-              ++run.steps;
-              if (p == 0 && spec.catch_up) u.caught_up[d] = true;
-              const std::int32_t tok = chained->tokens[(std::size_t{p} * seg_count) + s];
-              auto proposed = policy_.propose(work[i].slot, d, std::as_bytes(std::span(&tok, 1)),
-                                              1U, {});
-              if (!proposed) {
-                run.refusal = Refusal(proposed.error(), work[i].slot);
-                drafting[i] = false;
-                continue;
-              }
-              const auto take =
-                  static_cast<std::uint32_t>(std::min<std::size_t>(proposed->size(), 1U));
-              u.proposed.insert(u.proposed.end(), proposed->begin(), proposed->begin() + take);
-              if (any_history)
-                u.history.insert(u.history.end(), proposed->begin(), proposed->begin() + take);
-              run.proposed += take;
-              if (take < 1U) drafting[i] = false;
-            }
+            chain_passes.push_back({.shape = std::move(pass_shapes[p]),
+                                    .work = pass_segments[p],
+                                    .authorization = pass_auth[p]});
           }
-        } else if (!chained.error().fallback) {
-          chained_done = true;
-          for (const std::size_t i : composed_order) {
-            Unit& u = units[i];
-            report.outcomes[i].drafts[u.run[d]].refusal = chained.error().refusal;
-            drafting[i] = false;
+          auto chained = runner_->RunChainedDraft(chain_passes);
+          if (chained) {
+            report.steps += chained->steps;
+            const std::size_t seg_count = composed_order.size();
+            for (std::uint32_t p = 0; p < passes; ++p) {
+              for (std::size_t s = 0; s < seg_count; ++s) {
+                const std::size_t i = composed_order[s];
+                if (!drafting[i]) continue;
+                Unit& u = units[i];
+                DraftRun& run = report.outcomes[i].drafts[u.run[d]];
+                ++run.steps;
+                if (p == 0 && spec.catch_up) u.caught_up[d] = true;
+                const std::int32_t tok = chained->tokens[(std::size_t{p} * seg_count) + s];
+                auto proposed = policy_.propose(work[i].slot, d, std::as_bytes(std::span(&tok, 1)),
+                                                1U, {});
+                if (!proposed) {
+                  run.refusal = Refusal(proposed.error(), work[i].slot);
+                  drafting[i] = false;
+                  continue;
+                }
+                const auto take =
+                    static_cast<std::uint32_t>(std::min<std::size_t>(proposed->size(), 1U));
+                u.proposed.insert(u.proposed.end(), proposed->begin(), proposed->begin() + take);
+                if (any_history)
+                  u.history.insert(u.history.end(), proposed->begin(), proposed->begin() + take);
+                run.proposed += take;
+                if (take < 1U) drafting[i] = false;
+              }
+            }
+            for (const std::size_t i : composed_order) drafting[i] = false;
+          } else if (!chained.error().fallback) {
+            for (const std::size_t i : composed_order) {
+              Unit& u = units[i];
+              report.outcomes[i].drafts[u.run[d]].refusal = chained.error().refusal;
+              drafting[i] = false;
+            }
           }
         }
       }
     }
-    for (std::uint32_t pass = 0; !chained_done && pass < passes; ++pass) {
+    for (std::uint32_t pass = 0; pass < passes; ++pass) {
       std::vector<PendingWork> pending;
       std::vector<std::vector<std::int32_t>> tokens;
       std::vector<std::span<const std::int32_t>> histories;
@@ -1143,9 +1154,6 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         of.push_back(i);
       }
       if (pending.empty()) break;
-      if (spec.draft_wave_max > 0 && pending.size() > spec.draft_wave_max) {
-        for (PendingWork& w : pending) w.alone = true;
-      }
       std::vector<SegmentWork> segments;
       segments.reserve(tokens.size());
       for (std::size_t j = 0; j < tokens.size(); ++j) {
@@ -1170,48 +1178,59 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           permit.borrowed_ = borrowed;
         }
       }
-      WaveReport wave =
-          RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, authorization);
-      report.steps += wave.steps;
-      for (std::size_t j = 0; j < pending.size(); ++j) {
-        const std::size_t i = of[j];
-        Unit& u = units[i];
-        DraftRun& run = report.outcomes[i].drafts[u.run[d]];
-        WaveOutcome& ran = wave.outcomes[j];
-        if (ran.refusal) {
-          run.refusal = std::move(ran.refusal);
-          drafting[i] = false;
-          continue;
-        }
-        ++run.steps;
-        if (pass == 0 && !block && spec.catch_up) {
-          u.caught_up[d] = true;
-        }
-        const std::uint32_t want = block ? u.depth[d] : 1;
-        // The step's confidence rows, typed (never found by the outputs' size).
-        std::span<const float> confidences;
-        if (!ran.confidence.empty()) {
-          if (ran.confidence.size() % sizeof(float) != 0 ||
-              reinterpret_cast<std::uintptr_t>(ran.confidence.data()) % alignof(float) != 0) {
-            run.refusal = Refusal("a draft's confidence rows are not F32 rows", work[i].slot);
+      const std::size_t chunk_max =
+          (spec.draft_wave_max > 0 && pending.size() > spec.draft_wave_max)
+              ? static_cast<std::size_t>(spec.draft_wave_max)
+              : pending.size();
+      for (std::size_t start = 0; start < pending.size(); start += chunk_max) {
+        const std::size_t count = std::min(chunk_max, pending.size() - start);
+        WaveReport wave =
+            RunWave(*runner_, *composer_, std::span(pending).subspan(start, count),
+                    std::span(segments).subspan(start, count), /*advance=*/false, {},
+                    std::span(authorization).subspan(start, count));
+        report.steps += wave.steps;
+        for (std::size_t c = 0; c < count; ++c) {
+          const std::size_t j = start + c;
+          const std::size_t i = of[j];
+          Unit& u = units[i];
+          DraftRun& run = report.outcomes[i].drafts[u.run[d]];
+          WaveOutcome& ran = wave.outcomes[c];
+          if (ran.refusal) {
+            run.refusal = std::move(ran.refusal);
             drafting[i] = false;
             continue;
           }
-          confidences = std::span(reinterpret_cast<const float*>(ran.confidence.data()),
-                                  ran.confidence.size() / sizeof(float));
+          ++run.steps;
+          if (pass == 0 && !block && spec.catch_up) {
+            u.caught_up[d] = true;
+          }
+          const std::uint32_t want = block ? u.depth[d] : 1;
+          // The step's confidence rows, typed (never found by the outputs' size).
+          std::span<const float> confidences;
+          if (!ran.confidence.empty()) {
+            if (ran.confidence.size() % sizeof(float) != 0 ||
+                reinterpret_cast<std::uintptr_t>(ran.confidence.data()) % alignof(float) != 0) {
+              run.refusal = Refusal("a draft's confidence rows are not F32 rows", work[i].slot);
+              drafting[i] = false;
+              continue;
+            }
+            confidences = std::span(reinterpret_cast<const float*>(ran.confidence.data()),
+                                    ran.confidence.size() / sizeof(float));
+          }
+          auto proposed = policy_.propose(work[i].slot, d, ran.outputs, want, confidences);
+          if (!proposed) {
+            run.refusal = Refusal(proposed.error(), work[i].slot);
+            drafting[i] = false;
+            continue;
+          }
+          const auto take =
+              static_cast<std::uint32_t>(std::min<std::size_t>(proposed->size(), want));
+          u.proposed.insert(u.proposed.end(), proposed->begin(), proposed->begin() + take);
+          if (any_history)
+            u.history.insert(u.history.end(), proposed->begin(), proposed->begin() + take);
+          run.proposed += take;
+          if (take < want || block) drafting[i] = false;
         }
-        auto proposed = policy_.propose(work[i].slot, d, ran.outputs, want, confidences);
-        if (!proposed) {
-          run.refusal = Refusal(proposed.error(), work[i].slot);
-          drafting[i] = false;
-          continue;
-        }
-        const auto take = static_cast<std::uint32_t>(std::min<std::size_t>(proposed->size(), want));
-        u.proposed.insert(u.proposed.end(), proposed->begin(), proposed->begin() + take);
-        if (any_history)
-          u.history.insert(u.history.end(), proposed->begin(), proposed->begin() + take);
-        run.proposed += take;
-        if (take < want || block) drafting[i] = false;
       }
     }
   }

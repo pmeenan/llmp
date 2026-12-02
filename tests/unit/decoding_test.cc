@@ -2262,7 +2262,7 @@ class FourSlotDecodingTest : public DecodingTest {
   std::uint32_t Slots() const override { return 4; }
 };
 
-TEST_F(FourSlotDecodingTest, DraftWaveMaxExecutesAloneDraftsWhileVerifyJoins) {
+TEST_F(FourSlotDecodingTest, DraftWaveMaxChunksDraftsWhileVerifyJoins) {
   auto spec = Mtp(2);
   spec.draft_wave_max = 2;
   spec.catch_up = true;
@@ -2271,12 +2271,12 @@ TEST_F(FourSlotDecodingTest, DraftWaveMaxExecutesAloneDraftsWhileVerifyJoins) {
   Prefill(prompts, &decoding);
 
   // Unit 1: First speculative unit across all 4 slots.
-  // 4 active slots > draft_wave_max (2), so every draft step runs alone (1 segment).
+  // 4 active slots > draft_wave_max (2), so drafts partition into two width-2 joined sub-waves.
   // Target verify runs with all 4 slots joined into 1 step (4 segments).
-  // 4 alone pass 0 drafts + 4 alone pass 1 drafts + 1 joined verify = 9 steps total.
+  // 2 width-2 pass 0 drafts + 2 width-2 pass 1 drafts + 1 joined verify = 5 steps total.
   const std::size_t from_first = source_->built().size();
   const auto unit1 = Unit(decoding, {0, 1, 2, 3});
-  EXPECT_EQ(unit1.steps, 9U);
+  EXPECT_EQ(unit1.steps, 5U);
   for (std::uint32_t slot = 0; slot < 4; ++slot) {
     ASSERT_FALSE(unit1.outcomes[slot].refusal);
     EXPECT_EQ(unit1.outcomes[slot].kept, 3U);
@@ -2290,7 +2290,7 @@ TEST_F(FourSlotDecodingTest, DraftWaveMaxExecutesAloneDraftsWhileVerifyJoins) {
     const auto& b = source_->built()[i];
     if (b.measuring) continue;
     if (b.shape.phase == pl::Phase::kDraft && b.shape.stage == kMtp) {
-      EXPECT_EQ(b.shape.segments.size(), 1U);
+      EXPECT_EQ(b.shape.segments.size(), 2U);
       ++first_draft_steps;
     } else if (b.shape.phase == pl::Phase::kVerify && b.shape.stage == 0) {
       EXPECT_EQ(b.shape.segments.size(), 4U);
@@ -2303,11 +2303,12 @@ TEST_F(FourSlotDecodingTest, DraftWaveMaxExecutesAloneDraftsWhileVerifyJoins) {
   // Unit 2: The next speculative unit across all 4 slots.
   // The first pass of MTP is a catch-up step that catches up the kept tokens from unit 1
   // (rows = 4) and proposes the first draft token.
-  // Because 4 active slots > draft_wave_max (2), catch-up draft steps also run alone (1 segment).
-  // 4 alone pass 0 catch-up drafts + 4 alone pass 1 drafts + 1 joined verify = 9 steps total.
+  // Because 4 active slots > draft_wave_max (2), catch-up draft steps also partition into
+  // width-2 joined sub-waves.
+  // 2 width-2 pass 0 catch-up drafts + 2 width-2 pass 1 drafts + 1 joined verify = 5 steps total.
   const std::size_t from_second = source_->built().size();
   const auto unit2 = Unit(decoding, {0, 1, 2, 3});
-  EXPECT_EQ(unit2.steps, 9U);
+  EXPECT_EQ(unit2.steps, 5U);
   for (std::uint32_t slot = 0; slot < 4; ++slot) {
     ASSERT_FALSE(unit2.outcomes[slot].refusal);
     EXPECT_EQ(unit2.outcomes[slot].kept, 3U);
@@ -2320,12 +2321,36 @@ TEST_F(FourSlotDecodingTest, DraftWaveMaxExecutesAloneDraftsWhileVerifyJoins) {
     const auto& b = source_->built()[i];
     if (b.measuring) continue;
     if (b.shape.phase == pl::Phase::kDraft && b.shape.stage == kMtp) {
-      EXPECT_EQ(b.shape.segments.size(), 1U);
+      EXPECT_EQ(b.shape.segments.size(), 2U);
       EXPECT_EQ(b.shape.segments.front().rows, 4U);
+      EXPECT_EQ(b.shape.segments.back().rows, 4U);
       ++second_catchup_steps;
     }
   }
   EXPECT_GT(second_catchup_steps, 0U);
+}
+
+TEST_F(FourSlotDecodingTest, DraftWaveMaxOneExecutesAloneDraftsWhileVerifyJoins) {
+  auto spec = Mtp(2);
+  spec.draft_wave_max = 1;
+  spec.catch_up = true;
+  auto decoding = Make({.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {spec}});
+  const std::array<std::uint32_t, 4> prompts{40, 41, 42, 43};
+  Prefill(prompts, &decoding);
+
+  const std::size_t from_first = source_->built().size();
+  const auto unit1 = Unit(decoding, {0, 1, 2, 3});
+  // 4 solo pass 0 drafts + 4 solo pass 1 drafts + 1 joined verify = 9 steps total.
+  EXPECT_EQ(unit1.steps, 9U);
+  for (std::size_t i = from_first; i < source_->built().size(); ++i) {
+    const auto& b = source_->built()[i];
+    if (b.measuring) continue;
+    if (b.shape.phase == pl::Phase::kDraft && b.shape.stage == kMtp) {
+      EXPECT_EQ(b.shape.segments.size(), 1U);
+    } else if (b.shape.phase == pl::Phase::kVerify && b.shape.stage == 0) {
+      EXPECT_EQ(b.shape.segments.size(), 4U);
+    }
+  }
 }
 
 TEST_F(DecodingTest, DuplicateSlotsRefusedInSingleCertainAndMixedWaves) {
@@ -2851,6 +2876,118 @@ TEST(ChainedGreedyDraftTest, BitIdenticalWithUnchainedAcrossC1C2C4AndRollback) {
       // Steady-state rounds must have captured and replayed body-only draft graphs (D-090).
       EXPECT_GT(chained.runner->graph_stats().replayed, 0U);
     }
+  }
+}
+
+TEST(ChainedGreedyDraftTest, DraftWaveMaxChunksJoinedChainedSubWaves) {
+  for (const std::uint32_t width : {4U, 3U}) {
+    ChainedHarness chunked;
+    ChainedHarness solo;
+    chunked.Init(width, /*joined_inputs=*/true);
+    solo.Init(width, /*joined_inputs=*/true);
+
+    en::DrafterSpec chunked_spec = Mtp(3);
+    chunked_spec.features = true;
+    chunked_spec.device_tokens = true;
+    chunked_spec.draft_wave_max = 2;
+
+    en::DrafterSpec solo_spec = chunked_spec;
+    solo_spec.draft_wave_max = 1;
+
+    auto dec_chunked = en::DecodingOrchestrator::Make(
+        *chunked.runner, *chunked.composer,
+        {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {chunked_spec}},
+        chunked.Policy());
+    auto dec_solo = en::DecodingOrchestrator::Make(
+        *solo.runner, *solo.composer,
+        {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {solo_spec}}, solo.Policy());
+    ASSERT_TRUE(dec_chunked.has_value()) << dec_chunked.error();
+    ASSERT_TRUE(dec_solo.has_value()) << dec_solo.error();
+
+    std::vector<std::uint32_t> prompt_lens;
+    for (std::uint32_t s = 0; s < width; ++s) prompt_lens.push_back(20 + (s * 5));
+    chunked.Prefill(prompt_lens, *dec_chunked);
+    solo.Prefill(prompt_lens, *dec_solo);
+
+    const std::array<std::array<std::uint32_t, 4>, 4> accept_schedule{{
+        {3, 3, 3, 3},
+        {1, 2, 0, 3},
+        {0, 0, 0, 0},
+        {3, 1, 2, 0},
+    }};
+    const std::size_t from_built = chunked.source->built().size();
+    for (std::size_t round = 0; round < accept_schedule.size(); ++round) {
+      for (std::uint32_t s = 0; s < width; ++s) {
+        chunked.accept[s] = accept_schedule[round][s];
+        solo.accept[s] = accept_schedule[round][s];
+      }
+      (void)chunked.node.TakeTimes(0);
+      (void)solo.node.TakeTimes(0);
+
+      std::vector<en::DecodeWork> work_chunked, work_solo;
+      for (std::uint32_t s = 0; s < width; ++s) {
+        chunked.proposal_meta[s].clear();
+        solo.proposal_meta[s].clear();
+        work_chunked.push_back(
+            {.slot = s, .history = chunked.history[s], .left = kAll, .greedy = true});
+        work_solo.push_back({.slot = s, .history = solo.history[s], .left = kAll, .greedy = true});
+      }
+      const auto rep_chunked = dec_chunked->Step(work_chunked);
+      const auto rep_solo = dec_solo->Step(work_solo);
+
+      // Both width=4 ([0,1]+[2,3]) and width=3 ([0,1]+[2]) execute 2 chained draft sub-waves
+      // + 1 joined verify = 3 device jobs per wave.
+      // Solo (draft_wave_max=1) executes `width` chained 1-owner drafts + 1 joined verify.
+      EXPECT_EQ(chunked.node.TakeTimes(0).steps, 3U) << "width=" << width << " round=" << round;
+      EXPECT_EQ(solo.node.TakeTimes(0).steps, width + 1U)
+          << "width=" << width << " round=" << round;
+      EXPECT_EQ(chunked.runner->chained_drafts(), (round + 1) * 2U);
+      EXPECT_EQ(solo.runner->chained_drafts(), (round + 1) * std::uint64_t{width});
+
+      for (std::uint32_t s = 0; s < width; ++s) {
+        ASSERT_FALSE(rep_chunked.outcomes[s].refusal) << rep_chunked.outcomes[s].refusal->what;
+        ASSERT_FALSE(rep_solo.outcomes[s].refusal) << rep_solo.outcomes[s].refusal->what;
+        EXPECT_EQ(rep_chunked.outcomes[s].proposed, rep_solo.outcomes[s].proposed)
+            << "width=" << width << " round=" << round << " slot=" << s;
+        EXPECT_EQ(rep_chunked.outcomes[s].tokens, rep_solo.outcomes[s].tokens)
+            << "width=" << width << " round=" << round << " slot=" << s;
+        EXPECT_EQ(rep_chunked.outcomes[s].kept, rep_solo.outcomes[s].kept)
+            << "width=" << width << " round=" << round << " slot=" << s;
+        EXPECT_EQ(chunked.runner->slots().positions(s), solo.runner->slots().positions(s))
+            << "width=" << width << " round=" << round << " slot=" << s;
+        EXPECT_EQ(chunked.proposal_meta[s], solo.proposal_meta[s])
+            << "width=" << width << " round=" << round << " slot=" << s;
+        chunked.history[s].insert(chunked.history[s].end(), rep_chunked.outcomes[s].tokens.begin(),
+                                  rep_chunked.outcomes[s].tokens.end());
+        solo.history[s].insert(solo.history[s].end(), rep_solo.outcomes[s].tokens.begin(),
+                               rep_solo.outcomes[s].tokens.end());
+      }
+    }
+
+    // Verify every built draft plan in chunked mode had width <= 2, with width=2 present
+    // (and width=1 present only for width=3).
+    std::uint32_t draft_w1 = 0;
+    std::uint32_t draft_w2 = 0;
+    std::uint32_t verify_full = 0;
+    for (std::size_t i = from_built; i < chunked.source->built().size(); ++i) {
+      const auto& b = chunked.source->built()[i];
+      if (b.measuring) continue;
+      if (b.shape.phase == pl::Phase::kDraft && b.shape.stage == kMtp) {
+        EXPECT_LE(b.shape.segments.size(), 2U);
+        if (b.shape.segments.size() == 1U) ++draft_w1;
+        if (b.shape.segments.size() == 2U) ++draft_w2;
+      } else if (b.shape.phase == pl::Phase::kVerify && b.shape.stage == 0) {
+        EXPECT_EQ(b.shape.segments.size(), width);
+        ++verify_full;
+      }
+    }
+    EXPECT_GT(draft_w2, 0U) << "width=" << width;
+    if (width == 4U) {
+      EXPECT_EQ(draft_w1, 0U);
+    } else {
+      EXPECT_GT(draft_w1, 0U);
+    }
+    EXPECT_GT(verify_full, 0U);
   }
 }
 
