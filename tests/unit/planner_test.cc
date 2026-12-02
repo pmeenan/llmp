@@ -9196,6 +9196,39 @@ TEST(PlannerPatternCoverageTest, Bf16MoeActOutFusesGluIntoBf16DownAndRefusesObse
             0);
 }
 
+TEST(PlannerPatternCoverageTest,
+     MatMulRelu2FusesProductAndSquaredReluAndRefusesObservedOrNonDefault) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.matmul_relu2", Any(ir::Fused(FusedKind::kMatMulRelu2))));
+  const auto registry = Registry(std::move(implementations));
+  for (unsigned mutation = 0; mutation != 6; ++mutation) {
+    ir::Builder b;
+    const auto w = b.Weight(F32({16, 8}), W(0));
+    const auto x = b.Input(F32({16, 4}));
+    ir::ProductParams params{};
+    if (mutation == 5) params.accumulate = ir::Accumulate::kF32;
+    const auto u = b.MatMul(w, x, params);
+    const auto r = b.Unary(u, mutation == 1 ? ir::UnaryFn::kSilu : ir::UnaryFn::kRelu);
+    b.Output(b.Mul(r, mutation == 4 ? u : r));
+    if (mutation == 2) b.Output(u);
+    if (mutation == 3) b.Output(r);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("matmul_relu2", graph, registry, mutation == 0);
+    if (mutation == 0) CheckMatcherRewrites("matmul_relu2", graph, registry);
+  }
+  // Without a registered kMatMulRelu2 implementation, the matcher must refuse.
+  {
+    const auto no_fused = Registry(Everything());
+    ir::Builder b;
+    const auto w = b.Weight(F32({16, 8}), W(0));
+    const auto x = b.Input(F32({16, 4}));
+    const auto r = b.Unary(b.MatMul(w, x), ir::UnaryFn::kRelu);
+    b.Output(b.Mul(r, r));
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("matmul_relu2", graph, no_fused, false);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu) {
   auto implementations = Everything();
   implementations.push_back(Fake("test.relu2", Any(ir::Fused(FusedKind::kRelu2))));
@@ -10242,6 +10275,11 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.SsmChunkFoldsMamba2PrefillAndRefusesObservedConv"},
       {"ssm_owners", "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains",
        "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains"},
+      {"matmul_relu2",
+       "PlannerPatternCoverageTest."
+       "MatMulRelu2FusesProductAndSquaredReluAndRefusesObservedOrNonDefault",
+       "PlannerPatternCoverageTest."
+       "MatMulRelu2FusesProductAndSquaredReluAndRefusesObservedOrNonDefault"},
       {"relu2", "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu",
        "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu"},
       {"cancel_transpose",
@@ -10348,6 +10386,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"ssm_gate_norm", "PlannerPatternCoverageTest.SsmGateNormPreservesSiluGateAndNormReaders"},
       {"ssm_chunk", "PlannerPatternCoverageTest.SsmChunkFoldsMamba2PrefillAndRefusesObservedConv"},
       {"ssm_owners", "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains"},
+      {"matmul_relu2",
+       "PlannerPatternCoverageTest."
+       "MatMulRelu2FusesProductAndSquaredReluAndRefusesObservedOrNonDefault"},
       {"relu2", "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu"},
       {"ple_mix", "PlannerPatternTest.PleMixFusionMatchesSingleAndMultiOwner"},
       {"owner_biased_attention", "PlannerTest.OwnerBiasedAttentionMatchesTwoAndFourOwners"},
