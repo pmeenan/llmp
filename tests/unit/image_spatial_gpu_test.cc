@@ -376,7 +376,7 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path, bool 
   std::vector<llmp::execution::TunedShape> tuning;
   if (life.tiled)
     tuning.push_back({.implementation = kg::kConv2dTiledF32,
-                      .rows = tile_width * tile_height,
+                      .rows = static_cast<std::uint32_t>(tile_width * tile_height),
                       .k = 576,
                       .n = 1152,
                       .output_encoding = fm::Encoding::kF32});

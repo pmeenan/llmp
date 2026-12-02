@@ -1241,8 +1241,8 @@ class GgmlDeviceBackend final : public DeviceBackend {
     std::vector<execution::TunedShape> declared(tuning.begin(), tuning.end());
     declared.push_back({.implementation = kAttentionF32,
                         .rows = 1,
-                        .k = defaults.image_attention_head_dim,
-                        .n = defaults.image_attention_head_dim,
+                        .k = static_cast<std::uint32_t>(defaults.image_attention_head_dim),
+                        .n = static_cast<std::uint32_t>(defaults.image_attention_head_dim),
                         .output_encoding = format::Encoding::kF32,
                         .all_rows = true});
     return backend_->Declare(declared, library_workspace_bytes_, charge, release);

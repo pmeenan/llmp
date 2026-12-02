@@ -314,8 +314,8 @@ class ImageFusionGpu : public ::testing::Test {
     for (const auto& step : mo::VaeDecoderPlan(SmallVae(), kDecoderGrid, kDecoderGrid)) {
       if (step.kind != mo::VaeStep::Kind::kConv3x3) continue;
       const llmp::execution::TunedShape key{.implementation = kg::kConv2dTiledF32,
-                                            .rows = std::uint64_t{step.width} * step.height,
-                                            .k = 9ULL * step.in_channels,
+                                            .rows = std::uint32_t{step.width} * step.height,
+                                            .k = 9U * step.in_channels,
                                             .n = step.out_channels,
                                             .output_encoding = fm::Encoding::kF32};
       if (std::ranges::none_of(tuning, [&](const auto& old) {

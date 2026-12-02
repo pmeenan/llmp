@@ -997,7 +997,7 @@ void PlanVector(Fixture& f, const ex::Registry& registry, bool tuned, bool align
   pl::DeviceFacts device{.device_class = "sm_121", .arch = 121};
   if (tuned)
     device.tuned.push_back({.implementation = kg::kMulMatVecFRows,
-                            .rows = rows,
+                            .rows = static_cast<std::uint32_t>(rows),
                             .k = 32,
                             .n = 16,
                             .output_encoding = Encoding::kF32});

@@ -287,9 +287,9 @@ std::expected<AutotuneResult, std::string> RunStartupAutotune(
       const double speedup = *default_ms / best_ms;
       if (best_name != default_name && speedup >= options.min_speedup) {
         execution::TunedShape win{};
-        win.rows = rows;
-        win.k = shape.k;
-        win.n = shape.n;
+        win.rows = static_cast<std::uint32_t>(rows);
+        win.k = static_cast<std::uint32_t>(shape.k);
+        win.n = static_cast<std::uint32_t>(shape.n);
         win.output_encoding = shape.output_encoding;
         win.weight_bits = shape.weight_params.k_bits;
         win.all_rows = false;
@@ -599,9 +599,9 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     planner::DeviceFacts tuned_facts = probe_device;
     execution::TunedShape pin{};
     pin.implementation = impl_name;
-    pin.rows = rows;
-    pin.k = shape.k;
-    pin.n = shape.n;
+    pin.rows = static_cast<std::uint32_t>(rows);
+    pin.k = static_cast<std::uint32_t>(shape.k);
+    pin.n = static_cast<std::uint32_t>(shape.n);
     pin.output_encoding = shape.output_encoding;
     pin.weight_bits = shape.weight_params.k_bits;
     pin.all_rows = false;

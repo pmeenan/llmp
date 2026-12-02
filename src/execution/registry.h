@@ -318,9 +318,9 @@ struct MeasuredRank {
 // record, which outlives the query.
 struct TunedShape {
   std::string_view implementation{};
-  std::uint64_t rows = 0;
-  std::uint64_t k = 0;
-  std::uint64_t n = 0;
+  std::uint32_t rows = 0;
+  std::uint32_t k = 0;
+  std::uint32_t n = 0;
   // Some algorithms are pinned separately for F16 and F32 output (EXL3
   // reconstruction). When present, a query must name that exact first
   // output operand; an omitted output is not evidence for the pin.

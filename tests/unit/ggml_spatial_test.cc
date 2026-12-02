@@ -1175,8 +1175,8 @@ TEST(GgmlSpatialTest, Actual1024FlowAndDecoderHaveMeasuredTypedStageEnvelopes) {
       for (const auto& step : mo::VaeDecoderPlan(profile.vae, 64, 64)) {
         if (step.kind != mo::VaeStep::Kind::kConv3x3) continue;
         ex::TunedShape key{.implementation = kg::kConv2dTiledF32,
-                           .rows = std::uint64_t{step.width} * step.height,
-                           .k = 9ULL * step.in_channels,
+                           .rows = std::uint32_t{step.width} * step.height,
+                           .k = 9U * step.in_channels,
                            .n = step.out_channels,
                            .output_encoding = fm::Encoding::kF32};
         if (std::ranges::none_of(backend.device.tuned, [&](const auto& old) {

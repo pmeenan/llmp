@@ -209,7 +209,7 @@ en::Status SetupFixture(Lifetime& life, bool small) {
   if (life.kernels->library_workspace_bytes() > 64 * kMiB) return Error("handle workspace");
   const std::array<llmp::execution::TunedShape, 1> tuning{
       {{.implementation = kg::kAttentionF32,
-        .rows = life.rows,
+        .rows = static_cast<std::uint32_t>(life.rows),
         .k = 128,
         .n = 128,
         .output_encoding = fm::Encoding::kF32}}};

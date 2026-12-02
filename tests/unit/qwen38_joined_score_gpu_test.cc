@@ -520,7 +520,7 @@ std::expected<rt::ComponentBuildOptions, std::string> Options(Lifetime& life) {
     // still derives its own actual immutable backend facts; this owns tunes.
     const auto arch = device->architecture / 10;
     pl::DeviceFacts tuning{.device_class = std::format("sm_{}", arch), .arch = arch};
-    for (std::uint64_t n : {512U, 10240U, 2560U})
+    for (std::uint32_t n : {512U, 10240U, 2560U})
       tuning.tuned.push_back({.implementation = "llmp.mul_mat.mmvf_rows",
                               .rows = 8,
                               .k = 2560,

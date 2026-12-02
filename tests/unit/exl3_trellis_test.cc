@@ -128,9 +128,9 @@ std::vector<ex::TunedShape> TunedFor(std::span<const std::array<std::uint64_t, 3
   for (const auto& [rows, k, n] : shapes) {
     for (const std::string_view name : kReconstructions) {
       out.push_back({.implementation = name,
-                     .rows = rows,
-                     .k = k,
-                     .n = n,
+                     .rows = static_cast<std::uint32_t>(rows),
+                     .k = static_cast<std::uint32_t>(k),
+                     .n = static_cast<std::uint32_t>(n),
                      .weight_codebook = Codebook::kMcg});
     }
   }
@@ -635,9 +635,9 @@ class Exl3TrellisTest : public ::testing::Test {
     for (const Pin& p : kPins) {
       for (const std::string_view name : kReconstructions) {
         tuned.push_back({.implementation = name,
-                         .rows = static_cast<std::uint64_t>(p.m),
-                         .k = static_cast<std::uint64_t>(p.k),
-                         .n = static_cast<std::uint64_t>(p.n),
+                         .rows = static_cast<std::uint32_t>(p.m),
+                         .k = static_cast<std::uint32_t>(p.k),
+                         .n = static_cast<std::uint32_t>(p.n),
                          .weight_codebook = Codebook::kMcg});
       }
     }

@@ -174,9 +174,9 @@ std::vector<execution::TunedShape> ReconstructionTuning(std::uint32_t arch) {
       continue;
     const execution::TunedShape shape{
         .implementation = p.m >= 1024 ? "exl3.linear.reconstruct_fused" : "exl3.linear.reconstruct",
-        .rows = static_cast<std::uint64_t>(p.m),
-        .k = static_cast<std::uint64_t>(p.k),
-        .n = static_cast<std::uint64_t>(p.ldc),
+        .rows = static_cast<std::uint32_t>(p.m),
+        .k = static_cast<std::uint32_t>(p.k),
+        .n = static_cast<std::uint32_t>(p.ldc),
         .output_encoding =
             p.output == Output::kF32 ? format::Encoding::kF32 : format::Encoding::kF16,
         .weight_codebook = format::Codebook::kMcg};
