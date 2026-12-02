@@ -199,6 +199,13 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         0x0F0F0F0F: "MXFP4 packed 4-byte low-nibble E2M1 bitmask for mxf8f6f4 block-scaled MMA",
         0x3C3C3C3C: "MXFP4 packed 4-byte high-nibble E2M1 container bitmask (bits [5:2]) for mxf8f6f4 MMA",
     },
+    "src/kernels/ggml/q4k_q80_int8_mma.cu": {
+        0x0F0F0F0F: "GGML Q4_K packed 4-byte low-nibble bitmask for m16n8k32 INT8 MMA",
+        0x30303030: "GGML Q4_K packed 4-byte upper-2-bit scale/min bitmask (unpack_scales_q45_K)",
+        0x3F3F3F3F: "GGML Q4_K packed 4-byte 6-bit scale/min bitmask (unpack_scales_q45_K)",
+        176: "Q8_0 SMEM row stride (11 x 16 B = 44 uint32s): 0 bank conflicts for 4 x 34 B + alignment shift",
+        3072: "Measured GB10 Q8_0 dense MMA crossover (wins +18..25% at M>=3072 without regressing M<=2048)",
+    },
     "src/kernels/ggml/vecq.cu": {
         0x3F3F: "GGML Q4_K/Q5_K packed low-6-bit scale/min bitmask (vecdotq.cuh)",
         0x0F0F: "GGML Q4_K/Q5_K packed high-nibble scale/min bitmask (vecdotq.cuh)",

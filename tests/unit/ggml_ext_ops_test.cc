@@ -1455,11 +1455,15 @@ TEST_F(GgmlExtOpsTest, WideTileProductsInColumnGroupsMatchTheReference) {
         EXPECT_FALSE(bits(group8, upstream)) << what << ": groups of 8 did not change the order";
         EXPECT_FALSE(bits(group3, upstream)) << what << ": groups of 3 did not change the order";
       }
-      if (group >= column_tiles) {
-        EXPECT_TRUE(bits(chosen, upstream)) << what << ": the launcher chose upstream's order";
-      } else {
-        EXPECT_TRUE(bits(chosen, run(group, "the launcher's group, forced")))
-            << what << ": the launcher did not take group " << group;
+      const bool custom_blackwell =
+          ComputeCapability() >= 1200 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0);
+      if (!custom_blackwell) {
+        if (group >= column_tiles) {
+          EXPECT_TRUE(bits(chosen, upstream)) << what << ": the launcher chose upstream's order";
+        } else {
+          EXPECT_TRUE(bits(chosen, run(group, "the launcher's group, forced")))
+              << what << ": the launcher did not take group " << group;
+        }
       }
       if (test.rows % 128 != 0) {
         continue;  // the dense pair takes whole 128-row tiles only
@@ -1531,12 +1535,21 @@ TEST_F(GgmlExtOpsTest, TheLauncherGroupsWideDenseProductsByTheDevicesL2) {
   const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
     return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
   };
-  EXPECT_TRUE(same(chosen, forced)) << "the launcher did not take group " << group;
-  if (group < column_tiles) {
-    EXPECT_FALSE(same(chosen, upstream)) << "group " << group << " ran upstream's order";
+  if (ComputeCapability() < 1200) {
+    EXPECT_TRUE(same(chosen, forced)) << "the launcher did not take group " << group;
+    if (group < column_tiles) {
+      EXPECT_FALSE(same(chosen, upstream)) << "group " << group << " ran upstream's order";
+    } else {
+      std::cout << "[ INFO ] this device's L2 holds the sweep: upstream's order\n";
+      EXPECT_TRUE(same(chosen, upstream));
+    }
   } else {
-    std::cout << "[ INFO ] this device's L2 holds the sweep: upstream's order\n";
-    EXPECT_TRUE(same(chosen, upstream));
+    ASSERT_EQ(chosen.size(), forced.size());
+    float max_abs = 0.0F;
+    for (std::size_t i = 0; i < chosen.size(); ++i) {
+      max_abs = std::max(max_abs, std::abs(chosen[i] - forced[i]));
+    }
+    EXPECT_LE(max_abs, 1e-3F);
   }
 }
 
@@ -2279,7 +2292,9 @@ TEST_F(GgmlExtOpsTest, SplitExpertTileProductsInOneExpertGroupsMatchTheReference
       const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
         return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
       };
-      if (!custom_mxfp4_f8) {
+      const bool custom_blackwell_q4k_q80 =
+          cc >= 1200 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0);
+      if (!custom_mxfp4_f8 && !custom_blackwell_q4k_q80) {
         EXPECT_TRUE(same(chosen, forced)) << what << ": the launcher did not take its expert group";
         if (precision != GGML_PREC_Q4) {
           EXPECT_FALSE(same(chosen, upstream)) << what << ": the launch did not split differently";
@@ -2287,6 +2302,157 @@ TEST_F(GgmlExtOpsTest, SplitExpertTileProductsInOneExpertGroupsMatchTheReference
         }
       }
     }
+  }
+  EXPECT_FALSE(launch().faulted());
+}
+
+TEST_F(GgmlExtOpsTest, BlackwellQ4KQ80Int8MmaMatchesReferenceAndTailShapes) {
+  const int cc = ComputeCapability();
+  struct Restore {
+    ~Restore() { kg::SetMmqColumnGroupOverride(0); }
+  } restore;
+
+  // 1. Dense Q4_K and Q8_0 with tail M, tail N, and non-128 K (for Q8_0).
+  struct DenseCase {
+    ggml_type type;
+    std::int64_t k;
+    std::int64_t n;
+    std::int64_t m;
+  };
+  const std::vector<DenseCase> dense_cases = {
+      {GGML_TYPE_Q4_K, 256, 137, 131},
+      {GGML_TYPE_Q4_K, 512, 192, 259},
+      {GGML_TYPE_Q8_0, 288, 137, 3075},
+      {GGML_TYPE_Q8_0, 512, 192, 3100},
+  };
+  for (const auto& tc : dense_cases) {
+    const std::string what = std::string(ggml_type_name(tc.type)) + " K=" + std::to_string(tc.k) +
+                             " N=" + std::to_string(tc.n) + " M=" + std::to_string(tc.m);
+    const auto w_q = Quantize(tc.type, tc.k, tc.n, 61);
+    const auto x = Normal(62, static_cast<std::size_t>(tc.k * tc.m));
+    std::vector<double> want(static_cast<std::size_t>(tc.n * tc.m));
+    for (std::int64_t col = 0; col < tc.m; ++col) {
+      for (std::int64_t row = 0; row < tc.n; ++row) {
+        double sum = 0.0;
+        for (std::int64_t i = 0; i < tc.k; ++i) {
+          sum += w_q.values[static_cast<std::size_t>(row * tc.k + i)] *
+                 x[static_cast<std::size_t>(col * tc.k + i)];
+        }
+        want[static_cast<std::size_t>(col * tc.n + row)] = sum;
+      }
+    }
+    const std::vector<float> nan(want.size(), std::numeric_limits<float>::quiet_NaN());
+    auto* w = Place(ggml_new_tensor_2d(c(), tc.type, tc.k, tc.n), w_q.bytes);
+    kg::MarkRowPaddingReadable(w);
+    auto* inp = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, tc.m), x);
+    auto* out = Place(ggml_mul_mat(c(), w, inp), nan);
+
+    kg::SetMmqColumnGroupOverride(0);
+    Launched(kg::MulMatQ(launch(), out), what + " mma");
+    const auto got = Download(out);
+    ExpectNmse(got, want, QuantizedBound(tc.type, QuantMulMatPath::kTile, cc, GGML_PREC_Q8),
+               what + " mma");
+
+    kg::SetMmqColumnGroupOverride(-1);
+    auto* out_ref = Place(ggml_mul_mat(c(), w, inp), nan);
+    Launched(kg::MulMatQ(launch(), out_ref), what + " upstream");
+    const auto ref = Download(out_ref);
+    kg::SetMmqColumnGroupOverride(0);
+    ASSERT_EQ(got.size(), ref.size());
+    float max_abs = 0.0F;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(got[i]) && std::isfinite(ref[i])) << what;
+      max_abs = std::max(max_abs, std::abs(got[i] - ref[i]));
+    }
+    EXPECT_LE(max_abs, 1e-3F) << what;
+  }
+
+  // 2. Dense fused MulMatQAdd and MulMatQGlu / MulMatQGluQ8 at tail M=259.
+  for (const ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+    constexpr std::int64_t kK = 512;
+    constexpr std::int64_t kOut = 256;
+    constexpr std::int64_t kM = 259;
+    const std::string what = std::string(ggml_type_name(type)) + " fused tail M=259";
+    const auto wg_q = Quantize(type, kK, kOut, 71);
+    const auto wu_q = Quantize(type, kK, kOut, 72);
+    const auto x = Normal(73, static_cast<std::size_t>(kK * kM));
+    const auto res = Normal(74, static_cast<std::size_t>(kOut * kM));
+    auto* wg = Place(ggml_new_tensor_2d(c(), type, kK, kOut), wg_q.bytes);
+    auto* wu = Place(ggml_new_tensor_2d(c(), type, kK, kOut), wu_q.bytes);
+    auto* inp = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, kM), x);
+    auto* residual = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kOut, kM), res);
+    auto* gate = Place(ggml_mul_mat(c(), wg, inp));
+    auto* up = Place(ggml_mul_mat(c(), wu, inp));
+    auto* add = Place(ggml_add(c(), up, residual));
+    auto* glu = Place(ggml_swiglu_split(c(), gate, up));
+
+    kg::SetMmqColumnGroupOverride(0);
+    Launched(kg::MulMatQAdd(launch(), up, add), what + " add mma");
+    const auto got_add = Download(add);
+    kg::SetMmqColumnGroupOverride(-1);
+    Launched(kg::MulMatQAdd(launch(), up, add), what + " add ref");
+    const auto ref_add = Download(add);
+    float max_add = 0.0F;
+    for (std::size_t i = 0; i < got_add.size(); ++i) {
+      max_add = std::max(max_add, std::abs(got_add[i] - ref_add[i]));
+    }
+    EXPECT_LE(max_add, 1e-3F) << what << " add";
+
+    kg::SetMmqColumnGroupOverride(0);
+    Launched(kg::MulMatQGlu(launch(), gate, up, glu), what + " glu mma");
+    const auto got_glu = Download(glu);
+    kg::SetMmqColumnGroupOverride(-1);
+    Launched(kg::MulMatQGlu(launch(), gate, up, glu), what + " glu ref");
+    const auto ref_glu = Download(glu);
+    kg::SetMmqColumnGroupOverride(0);
+    float max_glu = 0.0F;
+    for (std::size_t i = 0; i < got_glu.size(); ++i) {
+      max_glu = std::max(max_glu, std::abs(got_glu[i] - ref_glu[i]));
+    }
+    EXPECT_LE(max_glu, 1e-3F) << what << " glu";
+  }
+
+  // 3. Routed MoE Q4_K and Q8_0 with high M_e (J_best >= 64) and tail N.
+  constexpr std::int64_t kExperts = 4;
+  constexpr std::int64_t kUsed = 2;
+  constexpr std::int64_t kTokens = 140;  // mean M_e = 70 -> J_best = 64
+  constexpr std::int64_t kMoeOut = 137;
+  std::vector<std::int32_t> ids;
+  ids.reserve(static_cast<std::size_t>(kTokens * kUsed));
+  for (std::int64_t t = 0; t < kTokens; ++t) {
+    ids.push_back(static_cast<std::int32_t>(t % kExperts));
+    ids.push_back(static_cast<std::int32_t>((t + 1) % kExperts));
+  }
+  for (const auto [type, k_inner] :
+       std::array<std::pair<ggml_type, std::int64_t>, 2>{{{GGML_TYPE_Q4_K, 256},
+                                                          {GGML_TYPE_Q8_0, 288}}}) {
+    const std::string what = std::string(ggml_type_name(type)) + " MoE tail";
+    const auto weights = Quantize(type, k_inner, kMoeOut * kExperts, 81);
+    const auto x = Normal(82, static_cast<std::size_t>(k_inner * kUsed * kTokens));
+    std::vector<double> want(static_cast<std::size_t>(kMoeOut * kUsed * kTokens));
+    for (std::int64_t t = 0; t < kTokens; ++t) {
+      for (std::int64_t s = 0; s < kUsed; ++s) {
+        const auto expert = ids[static_cast<std::size_t>(t * kUsed + s)];
+        for (std::int64_t r = 0; r < kMoeOut; ++r) {
+          double sum = 0.0;
+          for (std::int64_t i = 0; i < k_inner; ++i) {
+            sum += weights.values[static_cast<std::size_t>(((expert * kMoeOut + r) * k_inner) + i)] *
+                   x[static_cast<std::size_t>(((t * kUsed + s) * k_inner) + i)];
+          }
+          want[static_cast<std::size_t>((t * kUsed + s) * kMoeOut + r)] = sum;
+        }
+      }
+    }
+    const std::vector<float> nan(want.size(), std::numeric_limits<float>::quiet_NaN());
+    auto* w = Place(ggml_new_tensor_3d(c(), type, k_inner, kMoeOut, kExperts), weights.bytes);
+    kg::MarkRowPaddingReadable(w);
+    auto* inp = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k_inner, kUsed, kTokens), x);
+    auto* route = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids);
+    auto* prod = Place(ggml_mul_mat_id(c(), w, inp, route), nan);
+    kg::SetMmqColumnGroupOverride(0);
+    Launched(kg::MulMatQ(launch(), prod), what);
+    const auto got = Download(prod);
+    ExpectNmse(got, want, QuantizedBound(type, QuantMulMatPath::kTile, cc, GGML_PREC_Q8), what);
   }
   EXPECT_FALSE(launch().faulted());
 }
