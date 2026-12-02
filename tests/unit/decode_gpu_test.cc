@@ -1496,6 +1496,77 @@ TEST_F(DecodeGpuTest, AffineDensePipeWideMTileMatchesTileAndLargeShape) {
   }
 }
 
+TEST_F(DecodeGpuTest, AffineDensePipeZeroPointAndLargeMatrixMatchReference) {
+  if (arch_ < 80) GTEST_SKIP() << "AffineDensePipeKernel requires sm_80+";
+  for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{128}}) {
+    constexpr std::uint64_t kK = 256;
+    constexpr std::uint64_t kOut = 197;
+    constexpr std::uint64_t kTestRows = 135;
+    const auto w = Upload(MakeWeight(DecoderId::kAffineSplit, kK, kOut, 1, rng_, false, 2, 128, 128,
+                                     /*zero_point=*/true, group));
+    const Inputs x = MakeInputs(kTestRows, kK, rng_);
+    const Buffer y_fma(kTestRows * kOut * sizeof(float));
+    const Buffer y_mma(kTestRows * kOut * sizeof(float));
+    const Buffer y_bf16_in(kTestRows * kOut * sizeof(float));
+    const Buffer x_bf16(kTestRows * kK * sizeof(std::uint16_t));
+    ASSERT_TRUE(decode::RunMatrix({.weight = w->weight(),
+                                   .first = 0,
+                                   .outputs = kOut,
+                                   .x = x.device->as<float>(),
+                                   .rows = kTestRows,
+                                   .x_stride = x.stride,
+                                   .y = y_fma.as<float>(),
+                                   .y_stride = kOut},
+                                  decode::MatrixPath::kFma, nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunMatrix({.weight = w->weight(),
+                                   .first = 0,
+                                   .outputs = kOut,
+                                   .x = x.device->as<float>(),
+                                   .rows = kTestRows,
+                                   .x_stride = x.stride,
+                                   .y = y_mma.as<float>(),
+                                   .y_stride = kOut},
+                                  decode::MatrixPath::kMma, nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::LaunchConvertInput({.x = x.device->as<float>(),
+                                            .rows = static_cast<std::uint32_t>(kTestRows),
+                                            .x_stride = x.stride,
+                                            .k = static_cast<std::uint32_t>(kK),
+                                            .out = x_bf16.as<void>(),
+                                            .f16 = false},
+                                           nullptr)
+                    .has_value());
+    const auto op = decode::OperandOf(w->weight());
+    ASSERT_TRUE(op.has_value()) << op.error();
+    decode::Args a;
+    a.w = *op;
+    a.first = 0;
+    a.outputs = static_cast<std::uint32_t>(kOut);
+    a.rows = static_cast<std::uint32_t>(kTestRows);
+    a.x = nullptr;
+    a.x_bf16 = x_bf16.as<void>();
+    a.x_stride = kK;
+    a.y = y_bf16_in.as<float>();
+    a.y_stride = kOut;
+    ASSERT_TRUE(decode::LaunchAffineDensePipe(a, nullptr).has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto ref = y_fma.Get<float>();
+    const auto got_mma = y_mma.Get<float>();
+    const auto got_bf16 = y_bf16_in.Get<float>();
+    double max_abs = 0.0;
+    double max_ref = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(got_bf16[i]), std::bit_cast<std::uint32_t>(got_mma[i]))
+          << "zero-point BF16 vs F32 input mismatch (group=" << group << ") at " << i;
+      max_abs = std::max(max_abs, static_cast<double>(std::fabs(got_mma[i] - ref[i])));
+      max_ref = std::max(max_ref, static_cast<double>(std::fabs(ref[i])));
+    }
+    EXPECT_LT(max_abs, 0.02 * std::max(max_ref, 1.0)) << "group=" << group;
+  }
+}
+
 TEST_F(DecodeGpuTest, AffineDensePipeGluMatchesTileSwiGlu) {
   if (arch_ < 80) GTEST_SKIP() << "AffineDensePipeKernel<kGlu> requires sm_80+";
   // Exercises BM=256 kGlu=true (rows >= 512, grid_m * grid_n >= 48) with unaligned

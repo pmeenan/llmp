@@ -927,50 +927,97 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     a.tile_form = (id == DecoderId::kNvfp4Atoms) ? 1U : 0U;
     return LaunchNvfp4DensePipe(a, stream);
   }
-  // F12-MLX-SPEED: AffineDensePipeKernel (128x128x64 and 256x128x64 for large M)
-  // runs for all 4-bit bias-mode BF16 affine dense prefill shapes on sm_121
-  // (83.5 TFLOPS vs ~71 TFLOPS for DequantAffine4Rows + cuBLAS on group=64).
-  // When the caller passes F32 input and scratch, convert x once to BF16 so
-  // every CTA streams BF16 via cp.async.cg instead of re-reading F32.
-  if (id == DecoderId::kAffineSplit && !f16 && AffineDensePipeFits(*op) &&
-      AffineDeviceArch() == 121) {
-    const void* pipe_x_bf16 = bf16_input ? p.x_bf16 : nullptr;
+  // F12-MLX-SPEED / W10E: AffineDensePipeKernel (128x128x64 2-CTA/SM and
+  // 256x128x64 for large M) runs for 4-bit BF16 affine dense prefill shapes on
+  // sm_121 — both bias-mode (MLX) and zero-point (W4A16/GPTQ, including
+  // act-order kAffinePermuted after permuting x into scratch). When the caller
+  // passes F32 input and scratch, convert (and permute if act-order) x once to
+  // BF16 so every CTA streams BF16 via cp.async.cg instead of re-reading F32.
+  const bool affine_dense_bf16 =
+      (id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted) && !f16 &&
+      op->bits == 4U && (op->scale_type & kAffineF16Tiles) == 0U &&
+      ((op->scale_type & kAffineZeroPoint) == 0U || p.rows >= 64U) &&
+      (op->group == 32U || (op->group >= 64U && (op->group % 64U) == 0U)) && (op->k % 64U) == 0U &&
+      AffineDeviceArch() == 121U;
+  if (affine_dense_bf16) {
+    const bool is_permuted = (id == DecoderId::kAffinePermuted);
+    const void* pipe_x_bf16 = (!is_permuted && bf16_input) ? p.x_bf16 : nullptr;
     std::uint64_t pipe_x_stride = p.x_stride;
-    if (!bf16_input && p.rows >= 512U && p.outputs >= 512U) {
-      const std::uint64_t x_bf16_bytes = p.rows * static_cast<std::uint64_t>(op->k) * 2U;
-      const std::uint64_t y_bytes =
-          RowSpanBytes(p.rows, p.y_stride, p.outputs, bf16_output ? 2U : 4U);
-      const void* y_span = bf16_output ? p.y_bf16 : static_cast<const void*>(p.y);
-      if (p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes && Aligned(p.scratch, 16) &&
-          Apart(p.scratch, x_bf16_bytes, p.x, RowSpanBytes(p.rows, p.x_stride, op->k, 4U)) &&
-          Apart(p.scratch, x_bf16_bytes, y_span, y_bytes)) {
-        if (auto ok = LaunchConvertInput({.x = p.x,
-                                          .rows = static_cast<std::uint32_t>(p.rows),
-                                          .x_stride = p.x_stride,
-                                          .k = op->k,
-                                          .order = nullptr,
-                                          .out = p.scratch,
-                                          .f16 = false},
-                                         stream);
-            !ok) {
-          return ok;
+    const std::uint64_t x_bf16_bytes = p.rows * static_cast<std::uint64_t>(op->k) * 2U;
+    const std::uint64_t y_bytes =
+        RowSpanBytes(p.rows, p.y_stride, p.outputs, bf16_output ? 2U : 4U);
+    const void* y_span = bf16_output ? p.y_bf16 : static_cast<const void*>(p.y);
+    const void* x_span_check = bf16_input ? p.x_bf16 : static_cast<const void*>(p.x);
+    const std::uint64_t x_span_check_bytes =
+        bf16_input ? x_bf16_bytes : RowSpanBytes(p.rows, p.x_stride, op->k, 4U);
+    const bool scratch_ok =
+        p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes && Aligned(p.scratch, 16) &&
+        Apart(p.scratch, x_bf16_bytes, x_span_check, x_span_check_bytes) &&
+        Apart(p.scratch, x_bf16_bytes, y_span, y_bytes);
+    bool pipe_ready = !is_permuted;
+    if (is_permuted) {
+      if (scratch_ok) {
+        if (bf16_input) {
+          if (auto ok = LaunchPermuteBf16Input({.x = p.x_bf16,
+                                                .rows = static_cast<std::uint32_t>(p.rows),
+                                                .k = op->k,
+                                                .order = op->input_order,
+                                                .out = p.scratch},
+                                               stream);
+              !ok) {
+            return ok;
+          }
+        } else {
+          if (auto ok = LaunchConvertInput({.x = p.x,
+                                            .rows = static_cast<std::uint32_t>(p.rows),
+                                            .x_stride = p.x_stride,
+                                            .k = op->k,
+                                            .order = op->input_order,
+                                            .out = p.scratch,
+                                            .f16 = false},
+                                           stream);
+              !ok) {
+            return ok;
+          }
         }
         pipe_x_bf16 = p.scratch;
         pipe_x_stride = op->k;
+        pipe_ready = true;
       }
+    } else if (!bf16_input &&
+               ((p.rows >= 512U && p.outputs >= 512U) ||
+                (bf16_output && (op->scale_type & kAffineZeroPoint) != 0U)) &&
+               scratch_ok) {
+      if (auto ok = LaunchConvertInput({.x = p.x,
+                                        .rows = static_cast<std::uint32_t>(p.rows),
+                                        .x_stride = p.x_stride,
+                                        .k = op->k,
+                                        .order = nullptr,
+                                        .out = p.scratch,
+                                        .f16 = false},
+                                       stream);
+          !ok) {
+        return ok;
+      }
+      pipe_x_bf16 = p.scratch;
+      pipe_x_stride = op->k;
+    } else if (!bf16_input && bf16_output && (op->scale_type & kAffineZeroPoint) != 0U) {
+      pipe_ready = false;
     }
-    Args a;
-    a.w = *op;
-    a.first = static_cast<std::uint32_t>(p.first);
-    a.outputs = static_cast<std::uint32_t>(p.outputs);
-    a.rows = static_cast<std::uint32_t>(p.rows);
-    a.x = pipe_x_bf16 != nullptr ? nullptr : p.x;
-    a.x_bf16 = pipe_x_bf16;
-    a.x_stride = pipe_x_stride;
-    a.y = bf16_output ? nullptr : p.y;
-    a.y_bf16 = bf16_output ? p.y_bf16 : nullptr;
-    a.y_stride = p.y_stride;
-    return LaunchAffineDensePipe(a, stream);
+    if (pipe_ready) {
+      Args a;
+      a.w = *op;
+      a.first = static_cast<std::uint32_t>(p.first);
+      a.outputs = static_cast<std::uint32_t>(p.outputs);
+      a.rows = static_cast<std::uint32_t>(p.rows);
+      a.x = pipe_x_bf16 != nullptr ? nullptr : p.x;
+      a.x_bf16 = pipe_x_bf16;
+      a.x_stride = pipe_x_stride;
+      a.y = bf16_output ? nullptr : p.y;
+      a.y_bf16 = bf16_output ? p.y_bf16 : nullptr;
+      a.y_stride = p.y_stride;
+      return LaunchAffineDensePipe(a, stream);
+    }
   }
   // Fused 4-bit zero-point F16 affine dense prefill MMA kernel (AWQ/GPTQ) for
   // medium-M prefill (64..1024 rows) on sm_121: avoids writing/reading 4x
