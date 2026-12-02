@@ -813,3 +813,18 @@ LLMP_FUSED(kStatelessAttention, "stateless_attention", sizeof(StatelessAttnParam
 LLMP_FUSED(kMlaKvPrep, "mla_kv_prep", sizeof(MlaKvPrepParams), 5, 11, InferFused,
            ValidateMlaKvPrep, kFixed, kWhole, true, DecomposeMlaKvPrep, kDecomposition, 0x2A8, -1,
            -1)
+// (positions I32 [R], history_0 [taps * C], qkv_0 [C, max_rows], ...,
+// history_{O-1}, qkv_{O-1}): GdnOwnersCommitHistParams: multi-owner GDN commit
+// history update with runtime per-owner keep count. Writes histories at slots
+// 1, 3, 5, 7, 9 (mask 0x2AA); returns a 1-element F32 dummy joined output.
+LLMP_FUSED(kGdnOwnersCommitHist, "gdn_owners_commit_hist", sizeof(GdnOwnersCommitHistParams), 3, 11,
+           InferGdnOwnersCommitHist, ValidateGdnOwnersCommitHist, kFixed, kWhole, false,
+           NoDecomposition, kNone, 0x2AA, -1, -1)
+// (positions I32 [R], state_0 [S], conv_0 [C, max_rows], gate_0 [H, max_rows],
+// beta_0 [H, max_rows], ..., state_{O-1}, conv_{O-1}, gate_{O-1}, beta_{O-1}):
+// GdnOwnersCommitStepParams: multi-owner GDN commit recurrent state update with
+// runtime per-owner keep count. Writes states at slots 1, 5 (mask 0x22);
+// returns a 1-element F32 dummy joined output.
+LLMP_FUSED(kGdnOwnersCommitStep, "gdn_owners_commit_step", sizeof(GdnOwnersCommitStepParams), 5, 9,
+           InferGdnOwnersCommitStep, ValidateGdnOwnersCommitStep, kFixed, kWhole, false,
+           NoDecomposition, kNone, 0x22, -1, -1)

@@ -1835,6 +1835,8 @@ Checked ValidatePleMix(const Ctx& c) {
 // The owner cohorts: an owner's history or state a source, within
 // kGdnOwnersMax, the convolution's parameters kGdnConv's.
 Checked ValidateGdnOwnersConv(const Ctx& c) {
+  LLMP_TRY(Bool(c, 20));
+  LLMP_TRY(Zero(c, 21, 3));
   const auto p = c.params<GdnOwnersConvParams>();
   if (!(p.conv.eps > 0.0f) || !Finite(p.conv.eps) || !Finite(p.conv.scale)) {
     return Fail(GraphError::kParams, c, "positive finite eps and finite scale");
@@ -1872,7 +1874,8 @@ Checked ValidateMlaKvPrep(const Ctx& c) {
 }
 Checked ValidateGdnOwnersStep(const Ctx& c) {
   LLMP_TRY(Bool(c, 12));
-  LLMP_TRY(Zero(c, 13, 3));
+  LLMP_TRY(Bool(c, 13));
+  LLMP_TRY(Zero(c, 14, 2));
   const auto p = c.params<GdnOwnersStepParams>();
   if (p.k_heads == 0 || p.head == 0) {
     return Fail(GraphError::kParams, c, "positive key heads and head size");
@@ -1881,6 +1884,91 @@ Checked ValidateGdnOwnersStep(const Ctx& c) {
     return Fail(GraphError::kArity, c, "a state for each of its owners");
   }
   return {};
+}
+Checked ValidateGdnOwnersCommitHist(const Ctx& c) {
+  const auto p = c.params<GdnOwnersCommitHistParams>();
+  if (p.owners == 0 || p.owners > kGdnOwnersCommitHistMax || p.max_rows == 0 || p.taps == 0) {
+    return Fail(GraphError::kParams, c, "positive owners, max_rows and taps");
+  }
+  if (c.count() != 1 + (2 * std::size_t{p.owners})) {
+    return Fail(GraphError::kArity, c, "positions and (history, qkv) for each owner");
+  }
+  for (std::size_t i = 0; i < c.count(); ++i) {
+    if (c.src(i) == nullptr) {
+      return Fail(GraphError::kArity, c, "every GDN commit history operand must be present");
+    }
+  }
+  return {};
+}
+Out InferGdnOwnersCommitHist(const Ctx& c) {
+  const auto p = c.params<GdnOwnersCommitHistParams>();
+  const TensorDesc& pos = *c.src(0);
+  if (pos.format.encoding != format::Encoding::kI32 || pos.ne(1) != 1 || pos.ne(2) != 1 ||
+      pos.ne(3) != 1) {
+    return Fail(GraphError::kShape, c, "I32 1-D positions tensor");
+  }
+  const std::uint64_t need_pos = (std::uint64_t{p.first_owner} + p.owners) * p.max_rows;
+  if (pos.ne(0) < need_pos) {
+    return Fail(GraphError::kShape, c, "positions shorter than owners * max_rows");
+  }
+  for (std::uint32_t o = 0; o < p.owners; ++o) {
+    LLMP_TRY(Writable(c, 1 + (2 * o)));
+    const TensorDesc& h = *c.src(1 + (2 * o));
+    const TensorDesc& qkv = *c.src(2 + (2 * o));
+    if (h.format.encoding != format::Encoding::kF32 ||
+        qkv.format.encoding != format::Encoding::kF32 || qkv.ne(1) != p.max_rows ||
+        qkv.ne(2) != 1 || qkv.ne(3) != 1 || h.ne(0) != qkv.ne(0) * p.taps) {
+      return Fail(GraphError::kShape, c, "matching F32 history and qkv rows");
+    }
+  }
+  return One(Fresh(S(1), Encoding::kF32), true);
+}
+Checked ValidateGdnOwnersCommitStep(const Ctx& c) {
+  LLMP_TRY(Bool(c, 20));
+  LLMP_TRY(Zero(c, 21, 3));
+  const auto p = c.params<GdnOwnersCommitStepParams>();
+  if (p.owners == 0 || p.owners > kGdnOwnersCommitStepMax || p.k_heads == 0 || p.head == 0 ||
+      p.max_rows == 0) {
+    return Fail(GraphError::kParams, c, "positive owners, k_heads, head and max_rows");
+  }
+  if (c.count() != 1 + (4 * std::size_t{p.owners})) {
+    return Fail(GraphError::kArity, c, "positions and (state, conv, gate, beta) for each owner");
+  }
+  for (std::size_t i = 0; i < c.count(); ++i) {
+    if (c.src(i) == nullptr) {
+      return Fail(GraphError::kArity, c, "every GDN commit step operand must be present");
+    }
+  }
+  return {};
+}
+Out InferGdnOwnersCommitStep(const Ctx& c) {
+  const auto p = c.params<GdnOwnersCommitStepParams>();
+  const TensorDesc& pos = *c.src(0);
+  if (pos.format.encoding != format::Encoding::kI32 || pos.ne(1) != 1 || pos.ne(2) != 1 ||
+      pos.ne(3) != 1) {
+    return Fail(GraphError::kShape, c, "I32 1-D positions tensor");
+  }
+  const std::uint64_t need_pos = (std::uint64_t{p.first_owner} + p.owners) * p.max_rows;
+  if (pos.ne(0) < need_pos) {
+    return Fail(GraphError::kShape, c, "positions shorter than owners * max_rows");
+  }
+  for (std::uint32_t o = 0; o < p.owners; ++o) {
+    LLMP_TRY(Writable(c, 1 + (4 * o)));
+    const TensorDesc& conv = *c.src(2 + (4 * o));
+    const TensorDesc& gate = *c.src(3 + (4 * o));
+    const TensorDesc& beta = *c.src(4 + (4 * o));
+    const std::uint64_t hv = gate.ne(0);
+    if (conv.format.encoding != format::Encoding::kF32 ||
+        gate.format.encoding != format::Encoding::kF32 ||
+        beta.format.encoding != format::Encoding::kF32 || hv == 0 || hv % p.k_heads != 0 ||
+        conv.ne(0) != ((2 * std::uint64_t{p.k_heads}) + hv) * p.head ||
+        conv.ne(1) != p.max_rows || conv.ne(2) != 1 || conv.ne(3) != 1 ||
+        gate.ne(1) != p.max_rows || gate.ne(2) != 1 || gate.ne(3) != 1 ||
+        beta.shape().ne != gate.shape().ne) {
+      return Fail(GraphError::kShape, c, "matching F32 conv, gate and beta commit rows");
+    }
+  }
+  return One(Fresh(S(1), Encoding::kF32), true);
 }
 Checked ValidateScaledUnary(const Ctx& c) { return Zero(c, 5, 3); }
 Checked ValidateProduct(const Ctx& c) { return CheckProduct(c, *c.src(0)); }
@@ -2563,7 +2651,9 @@ Out InferFused(const Ctx& c) {
                  FusedKind::kind == FusedKind::kPrepareQ8Rows ||                          \
                  FusedKind::kind == FusedKind::kPreparedQ8Product ||                      \
                  FusedKind::kind == FusedKind::kRmsNormPrepareFp8 ||                      \
-                 FusedKind::kind == FusedKind::kRmsNormPrepareFp4));
+                 FusedKind::kind == FusedKind::kRmsNormPrepareFp4 ||                      \
+                 FusedKind::kind == FusedKind::kGdnOwnersCommitHist ||                    \
+                 FusedKind::kind == FusedKind::kGdnOwnersCommitStep));
 #include "ir/op_traits.inc"
 #undef LLMP_PRIMITIVE
 #undef LLMP_FUSED

@@ -551,6 +551,10 @@ constexpr std::array<Rule, 4> kGdnOwnersStepRules = {
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 1> kGdnOwnersCommitHistRules = {
+    {{.operand = 0, .encodings = kI32, .layouts = kDense}}};
+constexpr std::array<Rule, 1> kGdnOwnersCommitStepRules = {
+    {{.operand = 0, .encodings = kI32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kSsmConvRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense}}};
@@ -4189,7 +4193,7 @@ bool AcceptsGdnOwnersConv(const ex::CapabilityQuery& q) {
   const auto* weight = Operand(q, 1);
   const auto* idx = Operand(q, 2);
   const auto* out = Operand(q, kOut);
-  if (!p || !x || !weight || !idx || !out || Has(q, kOut + 1)) return false;
+  if (!p || !x || !weight || (!p->read_only && !idx) || !out || Has(q, kOut + 1)) return false;
   const auto& c = p->conv;
   if (c.head != 128 || c.eps < 0.0F || !std::isfinite(c.eps) || !std::isfinite(c.scale) ||
       p->owners == 0)
@@ -4202,7 +4206,7 @@ bool AcceptsGdnOwnersConv(const ex::CapabilityQuery& q) {
       x->ne[3] != 1 || __builtin_mul_overflow(channels, total, &items) ||
       items > static_cast<std::uint64_t>(INT32_MAX))
     return false;
-  if ((idx->encoding != Encoding::kI32 && idx->encoding != Encoding::kI64) ||
+  if ((idx && idx->encoding != Encoding::kI32 && idx->encoding != Encoding::kI64) ||
       !ShapedOperand(q, 1, {4, channels, 1, 1}) || !ShapedOperand(q, kOut, {channels, total, 1, 1}))
     return false;
   for (const auto* op : {x, weight, out}) {
@@ -4274,8 +4278,8 @@ bool AcceptsGdnOwnersStep(const ex::CapabilityQuery& q) {
   const auto* beta = Operand(q, 2);
   const auto* idx = Operand(q, 3);
   const auto* out = Operand(q, kOut);
-  if (!p || !conv || !g || !beta || !idx || !out || Has(q, kOut + 1) || p->head != 128 ||
-      p->k_heads == 0 || p->owners == 0)
+  if (!p || !conv || !g || !beta || (!p->read_only && !idx) || !out || Has(q, kOut + 1) ||
+      p->head != 128 || p->k_heads == 0 || p->owners == 0)
     return false;
   const std::uint64_t heads = g->ne[1];
   const std::uint64_t total = conv->ne[1];
@@ -4286,12 +4290,97 @@ bool AcceptsGdnOwnersStep(const ex::CapabilityQuery& q) {
       !ShapedOperand(q, 1, {1, heads, total, 1}) || !ShapedOperand(q, 2, {1, heads, total, 1}) ||
       !ShapedOperand(q, kOut, {128, heads, total, 1}) ||
       conv->ne[0] * total > static_cast<std::uint64_t>(INT32_MAX) ||
-      (idx->encoding != Encoding::kI32 && idx->encoding != Encoding::kI64))
+      (idx && idx->encoding != Encoding::kI32 && idx->encoding != Encoding::kI64))
     return false;
   for (const auto* op : {conv, g, beta, out}) {
     if (op->memory && !PackedOf(op, 4)) return false;
   }
   return OwnerStates(q, 4, p->owners, 128ULL * 128ULL * heads, true);
+}
+
+bool AcceptsGdnOwnersCommitHist(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::GdnOwnersCommitHistParams>(q);
+  const auto* pos = Operand(q, 0);
+  if (!p || !pos || p->owners == 0 || p->owners > ir::kGdnOwnersCommitHistMax ||
+      p->max_rows == 0 || p->taps == 0 || p->taps > 16 ||
+      Has(q, static_cast<std::uint8_t>(1 + (2 * p->owners))))
+    return false;
+  if (pos->encoding != Encoding::kI32 || pos->layout != Layout::kDense ||
+      pos->ne[0] < (std::uint64_t{p->first_owner} + p->owners) * p->max_rows)
+    return false;
+  std::uint64_t channels = 0;
+  for (std::uint32_t o = 0; o < p->owners; ++o) {
+    const auto* h = Operand(q, static_cast<std::uint8_t>(1 + (2 * o)));
+    const auto* qkv = Operand(q, static_cast<std::uint8_t>(2 + (2 * o)));
+    if (!h || !qkv || h->encoding != Encoding::kF32 || h->layout != Layout::kDense ||
+        qkv->encoding != Encoding::kF32 || qkv->layout != Layout::kDense ||
+        qkv->ne[1] != p->max_rows || qkv->ne[2] != 1 || qkv->ne[3] != 1)
+      return false;
+    if (o == 0) {
+      channels = qkv->ne[0];
+      if (channels == 0 || channels % 128 != 0) return false;
+    } else if (qkv->ne[0] != channels) {
+      return false;
+    }
+    if (h->ne[0] != channels * p->taps || h->ne[1] != 1 || h->ne[2] != 1 || h->ne[3] != 1)
+      return false;
+  }
+  return true;
+}
+
+bool AcceptsGdnOwnersCommitStep(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::GdnOwnersCommitStepParams>(q);
+  const auto* pos = Operand(q, 0);
+  if (!p || !pos || p->owners == 0 || p->owners > ir::kGdnOwnersCommitStepMax ||
+      p->k_heads == 0 || p->head != 128 || p->max_rows == 0 ||
+      p->max_rows > static_cast<std::uint32_t>(kGatedDeltaNetLanesTokens) ||
+      Has(q, static_cast<std::uint8_t>(1 + (4 * p->owners))))
+    return false;
+  if (pos->encoding != Encoding::kI32 || pos->layout != Layout::kDense ||
+      pos->ne[0] < (std::uint64_t{p->first_owner} + p->owners) * p->max_rows)
+    return false;
+  const auto* lead_st = Operand(q, 1);
+  if (!lead_st) return false;
+  const Encoding st_enc = lead_st->encoding;
+  if (st_enc != Encoding::kF32 && st_enc != Encoding::kF16 && st_enc != Encoding::kQ16_0)
+    return false;
+  const Layout st_layout = st_enc == Encoding::kQ16_0 ? Layout::kGgmlBlocks : Layout::kDense;
+  std::uint64_t heads = 0;
+  for (std::uint32_t o = 0; o < p->owners; ++o) {
+    const auto* st = Operand(q, static_cast<std::uint8_t>(1 + (4 * o)));
+    const auto* conv = Operand(q, static_cast<std::uint8_t>(2 + (4 * o)));
+    const auto* g = Operand(q, static_cast<std::uint8_t>(3 + (4 * o)));
+    const auto* b = Operand(q, static_cast<std::uint8_t>(4 + (4 * o)));
+    if (!st || !conv || !g || !b || st->encoding != st_enc || st->layout != st_layout ||
+        conv->encoding != Encoding::kF32 || conv->layout != Layout::kDense ||
+        g->encoding != Encoding::kF32 || g->layout != Layout::kDense ||
+        b->encoding != Encoding::kF32 || b->layout != Layout::kDense)
+      return false;
+    if (o == 0) {
+      heads = g->ne[0];
+      if (heads == 0 || heads > 65535 || heads % p->k_heads != 0) return false;
+    } else if (g->ne[0] != heads) {
+      return false;
+    }
+    const std::uint64_t ch = ((2 * std::uint64_t{p->k_heads}) + heads) * 128;
+    if (conv->ne[0] != ch || conv->ne[1] != p->max_rows || conv->ne[2] != 1 || conv->ne[3] != 1 ||
+        g->ne[1] != p->max_rows || g->ne[2] != 1 || g->ne[3] != 1 || b->ne[0] != heads ||
+        b->ne[1] != p->max_rows || b->ne[2] != 1 || b->ne[3] != 1)
+      return false;
+    std::uint64_t st_count = 1;
+    for (const auto dim : st->ne) {
+      if (dim == 0 || __builtin_mul_overflow(st_count, dim, &st_count)) return false;
+    }
+    if (st_count != 128ULL * 128ULL * heads) return false;
+    if (st_enc == Encoding::kQ16_0) {
+      if (!PackedQ16_0(st)) return false;
+    } else if (st->memory && !PackedOf(st, st_enc == Encoding::kF16 ? 2U : 4U)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool AcceptsGdnHistory(const ex::CapabilityQuery& q) {
@@ -7698,9 +7787,17 @@ const std::array kEntries = {
           Cap(F(FusedKind::kMlaKvPrep), kMlaKvPrepRules, &AcceptsMlaKvPrep, true),
           "; fused MLA latent RMSNorm * gamma + RoPE directly into 1 to 4 owners' F16 caches"},
     Entry{kGdnOwnersStepName,
-          Cap(F(FusedKind::kGdnOwnersStep), kGdnOwnersStepRules, &AcceptsGdnOwnersStep, false),
+          Cap(F(FusedKind::kGdnOwnersStep), kGdnOwnersStepRules, &AcceptsGdnOwnersStep, true),
           "; selectable for the build's SASS architectures: heads of 128, 1 to 7 owners of up to "
           "16 tokens"},
+    Entry{kGdnOwnersCommitHistName,
+          Cap(F(FusedKind::kGdnOwnersCommitHist), kGdnOwnersCommitHistRules,
+              &AcceptsGdnOwnersCommitHist, true),
+          "; multi-owner GDN commit history update with runtime per-owner keep"},
+    Entry{kGdnOwnersCommitStepName,
+          Cap(F(FusedKind::kGdnOwnersCommitStep), kGdnOwnersCommitStepRules,
+              &AcceptsGdnOwnersCommitStep, true),
+          "; multi-owner GDN commit recurrent state update with runtime per-owner keep"},
     Entry{kGdnChunkName, Cap(F(FusedKind::kGdnChunk), kGdnChunkRules, &AcceptsGdnChunk, false),
           "; selectable on sm_121 (heads of 128, a kernel of 4, from 64 tokens in the chunked "
           "recurrence's 64-token chunks; the gated norm from 1,024) and on sm_86 (F32 rows, "

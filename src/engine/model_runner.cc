@@ -729,11 +729,17 @@ Status ModelRunner::Setup() {
   std::uint64_t commit_inputs = 0;
   for (std::size_t stage = 0; stage < commit_places_.size(); ++stage) {
     if (commit_places_[stage].empty()) continue;
-    for (std::uint32_t keep = 1; keep <= config_.max_verify_rows; ++keep) {
+    const bool runtime_keep = CanBatchCommit(static_cast<std::uint16_t>(stage));
+    const std::uint32_t first_keep = runtime_keep ? config_.max_verify_rows : 1;
+    for (std::uint32_t keep = first_keep; keep <= config_.max_verify_rows; ++keep) {
       pl::StepShape shape{
           .stage = static_cast<std::uint16_t>(stage),
           .phase = pl::Phase::kCommit,
-          .segments = {{.rows = keep, .read_cells = slots_.context(stage), .want_head = false}}};
+          .segments = {{.rows = keep,
+                        .past = runtime_keep ? 1U : 0U,
+                        .read_cells = slots_.context(stage),
+                        .want_head = false}},
+          .row_invariant = runtime_keep};
       auto p = source_->Build(shape, AddressesFor(shape, true, activations));
       if (!p) return Error(std::format("measuring a commit: {}", p.error()));
       ObservePlanCoverage(**p);
@@ -753,8 +759,11 @@ Status ModelRunner::Setup() {
   plan_floor_bytes_ = working_set_plan_bytes_;
   if (auto routed = FinishRoutingSetup(); !routed) return routed;
   if (commit_inputs != 0) {
-    commit_staging_stride_ = Round(commit_inputs, 256);
-    auto staging = memory_.Pinned(commit_staging_stride_ * slots_.slots() * slots_.stages());
+    const std::uint64_t batched_pos_bytes =
+        std::uint64_t{slots_.slots()} * config_.max_verify_rows * sizeof(std::int32_t);
+    commit_staging_stride_ = Round(std::max(commit_inputs, batched_pos_bytes + 256), 256);
+    auto staging =
+        memory_.Pinned(commit_staging_stride_ * (std::size_t{slots_.slots()} + 1) * slots_.stages());
     if (!staging) return Error(staging.error());
     commit_staging_ = *staging;
   }
@@ -1187,6 +1196,7 @@ Status ModelRunner::SetupSnapshots() {
 Status ModelRunner::SetupCommits() {
   commit_places_.resize(slots_.stages());
   prepared_commits_.resize(std::size_t{slots_.slots()} * slots_.stages());
+  prepared_batched_commits_.resize(slots_.stages());
   if (config_.max_verify_rows == 0) return {};
   std::uint64_t bytes = 0;
   for (std::size_t stage = 0; stage < slots_.stages(); ++stage) {
@@ -1475,12 +1485,15 @@ Status ModelRunner::SetupRowTables() {
 
 Status ModelRunner::PrepareCommit(std::uint32_t slot, std::uint16_t stage, std::uint32_t keep) {
   if (keep == 0 || keep > config_.max_verify_rows) return Error("a commit's kept rows");
+  const bool runtime_keep = CanBatchCommit(stage);
   pl::StepShape shape{.stage = stage,
                       .phase = pl::Phase::kCommit,
                       .segments = {{.slot = static_cast<std::uint8_t>(slot),
-                                    .rows = keep,
+                                    .rows = runtime_keep ? config_.max_verify_rows : keep,
+                                    .past = runtime_keep ? keep : 0U,
                                     .read_cells = slots_.context(stage),
-                                    .want_head = false}}};
+                                    .want_head = false}},
+                      .row_invariant = runtime_keep};
   auto entry = Planned(shape);
   if (!entry) return Error(entry.error());
   const std::size_t at = (std::size_t{slot} * slots_.stages()) + stage;
@@ -1490,7 +1503,20 @@ Status ModelRunner::PrepareCommit(std::uint32_t slot, std::uint16_t stage, std::
   const auto& program = *(*entry)->planned->program;
   auto copies = staging.Stage(
       program.inputs(),
-      [&](std::size_t i, std::span<std::byte> out) {
+      [&](std::size_t i, std::span<std::byte> out) -> Status {
+        if (program.inputs()[i].kind == kn::InputKind::kPositions) {
+          const std::size_t need = shape.rows() * sizeof(std::int32_t);
+          if (out.size() != need) return Error("commit positions buffer size mismatch");
+          std::size_t off = 0;
+          for (const pl::Segment& seg : shape.segments) {
+            for (std::uint32_t r = 0; r < seg.rows; ++r) {
+              const auto v = static_cast<std::int32_t>(seg.past + r);
+              std::memcpy(out.data() + off, &v, sizeof(v));
+              off += sizeof(v);
+            }
+          }
+          return {};
+        }
         return step_inputs::WriteComputed(program.inputs()[i], shape, out);
       },
       0);
@@ -1514,6 +1540,83 @@ LiveState::Queued ModelRunner::QueueCommit(std::uint32_t slot, std::uint16_t sta
   StepRuns commits(programs_.runs().graphs());
   commits.SetRecordingObserver(programs_.runs().recording_observer());
   const std::size_t at = (std::size_t{slot} * slots_.stages()) + stage;
+  commits.SetStaging(static_cast<std::byte*>(commit_staging_) + (at * commit_staging_stride_),
+                     commit_staging_stride_);
+  commits.SetLaunch(programs_.launch());
+  const GraphStats commit_before = graph_stats_;
+  const StepQueued queued = commits.Queue(run, prepared.copies, {}, *entry.planned->program, {},
+                                          prepared.capture, graph_stats_, stream);
+  AttributeGraphs(commit_before, PhaseKey(entry.key.shape));
+  prepared.plan = nullptr;
+  if (!queued.result) {
+    return std::unexpected(LiveState::QueueFailure{
+        .unknown = queued.before || queued.result.error().error == kn::StepError::kUnknown,
+        .detail = queued.result.error().detail});
+  }
+  return {};
+}
+
+Status ModelRunner::PrepareBatchedCommit(std::uint16_t stage, std::span<const CommitItem> items) {
+  if (!CanBatchCommit(stage) || items.empty()) return Error("invalid batched commit");
+  pl::StepShape shape{
+      .stage = stage, .phase = pl::Phase::kCommit, .segments = {}, .row_invariant = true};
+  shape.segments.reserve(items.size());
+  for (const CommitItem& item : items) {
+    if (item.keep == 0 || item.keep > config_.max_verify_rows) return Error("a commit's kept rows");
+    shape.segments.push_back({.slot = static_cast<std::uint8_t>(item.slot),
+                              .rows = config_.max_verify_rows,
+                              .past = item.keep,
+                              .read_cells = slots_.context(stage),
+                              .want_head = false});
+  }
+  std::ranges::sort(shape.segments, {}, &pl::Segment::slot);
+  auto entry = Planned(shape);
+  if (!entry) return Error(entry.error());
+  const std::size_t at = (std::size_t{slots_.slots()} * slots_.stages()) + stage;
+  StepRuns staging(false);
+  staging.SetStaging(static_cast<std::byte*>(commit_staging_) + (at * commit_staging_stride_),
+                     commit_staging_stride_);
+  const auto& program = *(*entry)->planned->program;
+  auto copies = staging.Stage(
+      program.inputs(),
+      [&](std::size_t i, std::span<std::byte> out) -> Status {
+        if (program.inputs()[i].kind == kn::InputKind::kPositions) {
+          const std::size_t need = shape.rows() * sizeof(std::int32_t);
+          if (out.size() != need) return Error("batched commit positions buffer size mismatch");
+          std::size_t off = 0;
+          for (const pl::Segment& seg : shape.segments) {
+            for (std::uint32_t r = 0; r < seg.rows; ++r) {
+              const auto v = static_cast<std::int32_t>(seg.past + r);
+              std::memcpy(out.data() + off, &v, sizeof(v));
+              off += sizeof(v);
+            }
+          }
+          return {};
+        }
+        return step_inputs::WriteComputed(program.inputs()[i], shape, out);
+      },
+      0);
+  if (!copies) return Error(copies.error());
+  const std::uint32_t commit_bit = 1U << static_cast<unsigned>(pl::Phase::kCommit);
+  const bool capture =
+      (config_.capture_phases & config_.automatic_capture_phases & commit_bit) != 0 &&
+      (*entry)->runs[0].CaptureDue(programs_.runs().graphs()) && plans_.ChargeGraph(**entry);
+  prepared_batched_commits_.at(stage) = {
+      .plan = *entry, .copies = std::move(*copies), .capture = capture};
+  return {};
+}
+
+LiveState::Queued ModelRunner::QueueBatchedCommit(std::uint16_t stage,
+                                                  providers::NativeStream stream) {
+  PreparedCommit& prepared = prepared_batched_commits_.at(stage);
+  if (prepared.plan == nullptr) {
+    return std::unexpected(LiveState::QueueFailure{.detail = "a batched commit was not prepared"});
+  }
+  Plans::Entry& entry = *prepared.plan;
+  auto& run = entry.runs[0];
+  StepRuns commits(programs_.runs().graphs());
+  commits.SetRecordingObserver(programs_.runs().recording_observer());
+  const std::size_t at = (std::size_t{slots_.slots()} * slots_.stages()) + stage;
   commits.SetStaging(static_cast<std::byte*>(commit_staging_) + (at * commit_staging_stride_),
                      commit_staging_stride_);
   commits.SetLaunch(programs_.launch());

@@ -499,7 +499,8 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
            .max_owners = owners,
            .max_owner_rows = rows,
            .max_total_rows = total,
-           .row_invariant = phase == planner::Phase::kVerify && mode.row_invariant});
+           .row_invariant = (phase == planner::Phase::kVerify && mode.row_invariant) ||
+                            phase == planner::Phase::kCommit});
     };
     if (i == 0) {
       add(planner::Phase::kPrefill, layouts[i].max_rows);

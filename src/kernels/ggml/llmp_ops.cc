@@ -169,6 +169,8 @@ constinit std::array kTagGdnOwnersConv = std::to_array("llmp.gdn.owners_conv");
 constinit std::array kTagQ16_0Decode = std::to_array("llmp.q16_0.decode");
 constinit std::array kTagQ16_0Store = std::to_array("llmp.q16_0.store");
 constinit std::array kTagGdnOwnersStep = std::to_array("llmp.gdn.owners_step");
+constinit std::array kTagGdnOwnersCommitHist = std::to_array("llmp.gdn.owners_commit_hist");
+constinit std::array kTagGdnOwnersCommitStep = std::to_array("llmp.gdn.owners_commit_step");
 constinit std::array kTagVisibleTopK = std::to_array("llmp.visible_top_k");
 constinit std::array kTagSelectedMask = std::to_array("llmp.selected_mask");
 constinit std::array kTagSelect = std::to_array("llmp.select");
@@ -348,6 +350,8 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagGdnGates.data(), LlmpOp::kGdnGates},
       {kTagGdnOwnersConv.data(), LlmpOp::kGdnOwnersConv},
       {kTagGdnOwnersStep.data(), LlmpOp::kGdnOwnersStep},
+      {kTagGdnOwnersCommitHist.data(), LlmpOp::kGdnOwnersCommitHist},
+      {kTagGdnOwnersCommitStep.data(), LlmpOp::kGdnOwnersCommitStep},
       {kTagQ16_0Decode.data(), LlmpOp::kQ16_0Decode},
       {kTagQ16_0Store.data(), LlmpOp::kQ16_0Store},
       {kTagMlaKvPrep.data(), LlmpOp::kMlaKvPrep},
@@ -1003,14 +1007,15 @@ static_assert(4 + kGdnOwnersMax <= GGML_MAX_SRC);
 
 ggml_tensor* GdnOwnersConv(ggml_context* context, ggml_tensor* x, ggml_tensor* weight,
                            std::span<ggml_tensor* const> histories, std::int64_t qk_channels,
-                           std::int64_t head, float eps, float scale) {
+                           std::int64_t head, float eps, float scale, bool write) {
   if (histories.empty() || histories.size() > static_cast<std::size_t>(kGdnOwnersMax)) {
     return nullptr;
   }
   ggml_tensor* node =
       WithInts(CustomWith(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], 1, 1}, {x, weight},
                           histories, kTagGdnOwnersConv.data()),
-               {qk_channels, head, 0, 0, static_cast<std::int64_t>(histories.size())});
+               {qk_channels, head, 0, 0, static_cast<std::int64_t>(histories.size()),
+                write ? 1 : 0});
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 8, &eps, sizeof(eps));
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 12, &scale, sizeof(scale));
   return node;
@@ -1018,13 +1023,40 @@ ggml_tensor* GdnOwnersConv(ggml_context* context, ggml_tensor* x, ggml_tensor* w
 
 ggml_tensor* GdnOwnersStep(ggml_context* context, ggml_tensor* conv, ggml_tensor* g,
                            ggml_tensor* beta, std::span<ggml_tensor* const> states,
-                           std::int64_t k_heads, bool grouped) {
+                           std::int64_t k_heads, bool grouped, bool write) {
   if (states.empty() || states.size() > static_cast<std::size_t>(kGdnOwnersMax)) {
     return nullptr;
   }
   return WithInts(CustomWith(context, GGML_TYPE_F32, {128, g->ne[1], conv->ne[1], 1},
                              {conv, g, beta}, states, kTagGdnOwnersStep.data()),
-                  {static_cast<std::int64_t>(states.size()), k_heads, grouped ? 1 : 0});
+                  {static_cast<std::int64_t>(states.size()), k_heads, grouped ? 1 : 0,
+                   write ? 1 : 0});
+}
+
+ggml_tensor* GdnOwnersCommitHist(ggml_context* context, ggml_tensor* positions,
+                                 std::span<ggml_tensor* const> pairs, std::int64_t max_rows,
+                                 std::int64_t first_owner, std::int64_t taps) {
+  if (pairs.empty() || pairs.size() % 2 != 0 ||
+      pairs.size() / 2 > static_cast<std::size_t>(kGdnOwnersCommitHistMax)) {
+    return nullptr;
+  }
+  const auto owners = static_cast<std::int64_t>(pairs.size() / 2);
+  return WithInts(CustomWith(context, GGML_TYPE_F32, {1, 1, 1, 1}, {positions}, pairs,
+                             kTagGdnOwnersCommitHist.data()),
+                  {owners, max_rows, first_owner, taps});
+}
+
+ggml_tensor* GdnOwnersCommitStep(ggml_context* context, ggml_tensor* positions,
+                                 std::span<ggml_tensor* const> quads, std::int64_t k_heads,
+                                 std::int64_t max_rows, std::int64_t first_owner, bool grouped) {
+  if (quads.empty() || quads.size() % 4 != 0 ||
+      quads.size() / 4 > static_cast<std::size_t>(kGdnOwnersCommitStepMax)) {
+    return nullptr;
+  }
+  const auto owners = static_cast<std::int64_t>(quads.size() / 4);
+  return WithInts(CustomWith(context, GGML_TYPE_F32, {1, 1, 1, 1}, {positions}, quads,
+                             kTagGdnOwnersCommitStep.data()),
+                  {owners, k_heads, max_rows, first_owner, grouped ? 1 : 0});
 }
 
 ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
@@ -3839,9 +3871,10 @@ std::expected<void, KernelFailure> CheckGdnOwnersConv(const ggml_tensor* node) {
   const std::int64_t head = LlmpOpInt(node, 1);
   const float eps = LlmpOpFloat(node, 2);
   const float scale = LlmpOpFloat(node, 3);
-  if ((!IsF32(x) && x->type != GGML_TYPE_BF16) || !Shaped(x, channels, total, 1) ||
-      total % *owners != 0 || !IsF32(weight) || !Shaped(weight, 4, channels, 1) || !IsF32(node) ||
-      !Shaped(node, channels, total, 1)) {
+  const std::int32_t write = LlmpOpInt(node, 5);
+  if ((write != 0 && write != 1) || (!IsF32(x) && x->type != GGML_TYPE_BF16) ||
+      !Shaped(x, channels, total, 1) || total % *owners != 0 || !IsF32(weight) ||
+      !Shaped(weight, 4, channels, 1) || !IsF32(node) || !Shaped(node, channels, total, 1)) {
     return Rejected("F32 or BF16 rows [channels, owners · n] and a 4-tap weight [4, channels]");
   }
   if (head != 128 || qk < 0 || qk % head != 0 || qk > channels || channels % head != 0 ||
@@ -3865,9 +3898,11 @@ std::expected<void, KernelFailure> CheckGdnOwnersStep(const ggml_tensor* node) {
   const ggml_tensor* beta = node->src[2];
   const std::int64_t k_heads = LlmpOpInt(node, 1);
   const std::int64_t grouped = LlmpOpInt(node, 2);
+  const std::int32_t write = LlmpOpInt(node, 3);
   const std::int64_t heads = g->ne[1];
   const std::int64_t total = conv->ne[1];
-  if (!IsF32(conv) || !IsF32(g) || !IsF32(beta) || !IsF32(node) || k_heads <= 0 ||
+  if ((write != 0 && write != 1) || !IsF32(conv) || !IsF32(g) || !IsF32(beta) || !IsF32(node) ||
+      k_heads <= 0 ||
       (grouped != 0 && grouped != 1) || heads <= 0 || heads > 65535 || heads % k_heads != 0 ||
       !Shaped(conv, ((2 * k_heads) + heads) * kS, total, 1) || total % *owners != 0 ||
       total / *owners > kGatedDeltaNetLanesTokens || !Shaped(g, 1, heads, total) ||
@@ -3883,6 +3918,86 @@ std::expected<void, KernelFailure> CheckGdnOwnersStep(const ggml_tensor* node) {
   if (auto dense = CheckDense(node, {conv, g, beta}); !dense) return dense;
   return CheckOwnerStates(node, 3, static_cast<std::size_t>(*owners), {conv, g, beta},
                           kS * kS * heads, true);
+}
+
+std::expected<void, KernelFailure> CheckGdnOwnersCommitHist(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kGdnOwnersCommitHist) {
+    return Rejected("llmp.gdn.owners_commit_hist: wrong op");
+  }
+  const int owners = LlmpOpInt(node, 0);
+  const int max_rows = LlmpOpInt(node, 1);
+  const int first_owner = LlmpOpInt(node, 2);
+  const int taps = LlmpOpInt(node, 3);
+  if (owners < 1 || owners > kGdnOwnersCommitHistMax || max_rows < 1 || first_owner < 0 ||
+      taps < 1 || taps > 16 || !CheckCustom(node, LlmpOp::kGdnOwnersCommitHist, 1 + (2 * owners))) {
+    return Rejected("llmp.gdn.owners_commit_hist: 1 to 5 owners with 1 to 16 taps");
+  }
+  const ggml_tensor* pos = node->src[0];
+  if (pos->type != GGML_TYPE_I32 || pos->ne[0] < std::int64_t{first_owner + owners} * max_rows ||
+      pos->ne[1] != 1 || pos->ne[2] != 1 || pos->ne[3] != 1 || !ggml_is_contiguous(pos)) {
+    return Rejected("llmp.gdn.owners_commit_hist: contiguous I32 positions");
+  }
+  const std::int64_t channels = node->src[2]->ne[0];
+  if (channels <= 0 || channels % 128 != 0) {
+    return Rejected("llmp.gdn.owners_commit_hist: channels divisible by 128");
+  }
+  for (int o = 0; o < owners; ++o) {
+    const ggml_tensor* h = node->src[1 + (2 * o)];
+    const ggml_tensor* qkv = node->src[2 + (2 * o)];
+    if (!IsF32(h) || !IsF32(qkv) || !ggml_is_contiguous(h) || !ggml_is_contiguous(qkv) ||
+        ggml_nelements(h) != channels * taps || !Shaped(qkv, channels, max_rows, 1) ||
+        !Aligned(h, sizeof(float)) || !Aligned(qkv, sizeof(float))) {
+      return Rejected("llmp.gdn.owners_commit_hist: aligned F32 history and qkv");
+    }
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckGdnOwnersCommitStep(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kGdnOwnersCommitStep) {
+    return Rejected("llmp.gdn.owners_commit_step: wrong op");
+  }
+  constexpr std::int64_t kS = 128;
+  const int owners = LlmpOpInt(node, 0);
+  const int k_heads = LlmpOpInt(node, 1);
+  const int max_rows = LlmpOpInt(node, 2);
+  const int first_owner = LlmpOpInt(node, 3);
+  const int grouped = LlmpOpInt(node, 4);
+  if (owners < 1 || owners > kGdnOwnersCommitStepMax || k_heads <= 0 || max_rows < 1 ||
+      max_rows > kGatedDeltaNetLanesTokens || first_owner < 0 || (grouped != 0 && grouped != 1) ||
+      !CheckCustom(node, LlmpOp::kGdnOwnersCommitStep, 1 + (4 * owners))) {
+    return Rejected("llmp.gdn.owners_commit_step: 1 to 2 owners with 1..16 max_rows");
+  }
+  const ggml_tensor* pos = node->src[0];
+  if (pos->type != GGML_TYPE_I32 || pos->ne[0] < std::int64_t{first_owner + owners} * max_rows ||
+      pos->ne[1] != 1 || pos->ne[2] != 1 || pos->ne[3] != 1 || !ggml_is_contiguous(pos)) {
+    return Rejected("llmp.gdn.owners_commit_step: contiguous I32 positions");
+  }
+  const ggml_tensor* lead_state = node->src[1];
+  const ggml_type st_type = lead_state->type;
+  if (st_type != GGML_TYPE_F32 && st_type != GGML_TYPE_F16 && st_type != GGML_TYPE_I16) {
+    return Rejected("llmp.gdn.owners_commit_step: F32, F16 or Q16_0 state");
+  }
+  const std::int64_t heads = node->src[3]->ne[0];
+  if (heads <= 0 || heads > 65535 || heads % k_heads != 0) {
+    return Rejected("llmp.gdn.owners_commit_step: valid head counts");
+  }
+  const std::int64_t channels = ((2 * k_heads) + heads) * kS;
+  const std::int64_t want_state_elems =
+      st_type == GGML_TYPE_I16 ? (kS * heads * kQ16_0BlockI16) : (kS * kS * heads);
+  for (int o = 0; o < owners; ++o) {
+    const ggml_tensor* st = node->src[1 + (4 * o)];
+    const ggml_tensor* conv = node->src[2 + (4 * o)];
+    const ggml_tensor* g = node->src[3 + (4 * o)];
+    const ggml_tensor* b = node->src[4 + (4 * o)];
+    if (st->type != st_type || !ggml_is_contiguous(st) || ggml_nelements(st) != want_state_elems ||
+        !IsF32(conv) || !IsF32(g) || !IsF32(b) || !ggml_is_contiguous(conv) ||
+        !ggml_is_contiguous(g) || !ggml_is_contiguous(b) || !Shaped(conv, channels, max_rows, 1) ||
+        !Shaped(g, heads, max_rows, 1) || !Shaped(b, heads, max_rows, 1)) {
+      return Rejected("llmp.gdn.owners_commit_step: matching state, conv, gate and beta");
+    }
+  }
+  return {};
 }
 
 bool GdnOwnersStepNormGatePairs(const ggml_tensor* step, const ggml_tensor* norm_gate) {

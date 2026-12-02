@@ -210,6 +210,8 @@ enum class LlmpOp : std::uint8_t {
   kNvfp4Gemm,
   kGdnOwnersConv,
   kGdnOwnersStep,
+  kGdnOwnersCommitHist,
+  kGdnOwnersCommitStep,
   kGdnChunk,
   kGdnGateProducts,
   kSsmGateNorm,
@@ -923,7 +925,7 @@ inline constexpr int kGdnOwnersMax = 7;
 // GdnConv. Null past kGdnOwnersMax owners.
 ggml_tensor* GdnOwnersConv(ggml_context* context, ggml_tensor* x, ggml_tensor* weight,
                            std::span<ggml_tensor* const> histories, std::int64_t qk_channels,
-                           std::int64_t head, float eps, float scale);
+                           std::int64_t head, float eps, float scale, bool write = true);
 std::expected<void, KernelFailure> CheckGdnOwnersConv(const ggml_tensor* node);
 // An owner cohort's recurrences (ir kGdnOwnersStep): `conv` F32 [channels,
 // owners · n] (GdnOwnersConv's), `g` and `beta` F32 [1, heads, owners · n],
@@ -932,11 +934,23 @@ std::expected<void, KernelFailure> CheckGdnOwnersConv(const ggml_tensor* node);
 // GdnStep. Null past kGdnOwnersMax owners.
 ggml_tensor* GdnOwnersStep(ggml_context* context, ggml_tensor* conv, ggml_tensor* g,
                            ggml_tensor* beta, std::span<ggml_tensor* const> states,
-                           std::int64_t k_heads, bool grouped);
+                           std::int64_t k_heads, bool grouped, bool write = true);
 std::expected<void, KernelFailure> CheckGdnOwnersStep(const ggml_tensor* node);
 class LaunchContext;
 std::expected<void, KernelFailure> RunGdnOwnersConv(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnOwnersStep(LaunchContext& launch, ggml_tensor* node);
+inline constexpr int kGdnOwnersCommitHistMax = 5;
+inline constexpr int kGdnOwnersCommitStepMax = 2;
+ggml_tensor* GdnOwnersCommitHist(ggml_context* context, ggml_tensor* positions,
+                                 std::span<ggml_tensor* const> pairs, std::int64_t max_rows,
+                                 std::int64_t first_owner, std::int64_t taps);
+std::expected<void, KernelFailure> CheckGdnOwnersCommitHist(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunGdnOwnersCommitHist(LaunchContext& launch, ggml_tensor* node);
+ggml_tensor* GdnOwnersCommitStep(ggml_context* context, ggml_tensor* positions,
+                                 std::span<ggml_tensor* const> quads, std::int64_t k_heads,
+                                 std::int64_t max_rows, std::int64_t first_owner, bool grouped);
+std::expected<void, KernelFailure> CheckGdnOwnersCommitStep(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunGdnOwnersCommitStep(LaunchContext& launch, ggml_tensor* node);
 // Fused multi-owner GDN recurrence + gated output RMSNorm (F32, BF16,
 // or MXFP8), paired by lowering when llmp.gdn.owners_step feeds llmp.gdn.norm_gate
 // exclusively with 1..16 rows per owner.

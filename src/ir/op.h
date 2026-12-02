@@ -898,18 +898,22 @@ struct GdnStepParams {
 struct GdnOwnersConvParams {
   GdnConvParams conv{};
   std::uint32_t owners = 0;
+  bool read_only = false;
+  std::array<std::uint8_t, 3> reserved{};
 };
 
 // The owner cohort's recurrence (kGdnOwnersStep): `owners` owners, the
 // convolution's `k_heads` key heads of `head` channels; with `grouped`
 // value head h reads key head h / (v_heads / k_heads) (the checkpoint's
-// key-grouped order), else h % k_heads (tiled).
+// key-grouped order), else h % k_heads (tiled). With `read_only`, each
+// owner's recurrent state is read without updating it in place (MTP verify).
 struct GdnOwnersStepParams {
   std::uint32_t owners = 0;
   std::uint32_t k_heads = 0;
   std::uint32_t head = 0;
   bool grouped = false;
-  std::array<std::uint8_t, 3> reserved{};
+  bool read_only = false;
+  std::array<std::uint8_t, 2> reserved{};
 };
 
 // A Gated DeltaNet prefill's convolution and recurrence (kGdnChunk): the
@@ -927,9 +931,36 @@ struct GdnChunkParams {
   float norm_eps = 0.0f;
 };
 
+// Multi-owner GDN commit history update (kGdnOwnersCommitHist): `owners`
+// (1..kGdnOwnersCommitHistMax) owners, each with `max_rows` saved qkv rows and
+// runtime `keep = positions[(first_owner + o) * max_rows]`. Sources: positions,
+// then interleaved (history_o, qkv_o).
+struct GdnOwnersCommitHistParams {
+  std::uint32_t owners = 0;
+  std::uint32_t max_rows = 0;
+  std::uint32_t first_owner = 0;
+  std::uint32_t taps = 0;
+};
+
+// Multi-owner GDN commit recurrent state update (kGdnOwnersCommitStep):
+// `owners` (1..kGdnOwnersCommitStepMax) owners, each with `max_rows` saved
+// conv/gate/beta rows and runtime `keep = positions[(first_owner + o) * max_rows]`.
+// Sources: positions, then interleaved (state_o, conv_o, gate_o, beta_o).
+struct GdnOwnersCommitStepParams {
+  std::uint32_t owners = 0;
+  std::uint32_t k_heads = 0;
+  std::uint32_t head = 0;
+  std::uint32_t max_rows = 0;
+  std::uint32_t first_owner = 0;
+  bool grouped = false;
+  std::array<std::uint8_t, 3> reserved{};
+};
+
 // The most owners one cohort node takes: its fixed sources (kGdnOwnersStep's
 // four) and a state each within kMaxSources (graph.h).
 inline constexpr std::uint32_t kGdnOwnersMax = 7;
+inline constexpr std::uint32_t kGdnOwnersCommitHistMax = 5;
+inline constexpr std::uint32_t kGdnOwnersCommitStepMax = 2;
 
 // Fused MLA latent KV cache preparation (kMlaKvPrep): up to 4 owners in one
 // launch (3 fixed sources + 2 sources per owner = 11 <= GGML_MAX_SRC = 12).
@@ -1149,7 +1180,9 @@ static_assert(
     kIsParams<HcNormPostParams> && kIsParams<DupUpParams> && kIsParams<RelativeWindowAttnParams> &&
     kIsParams<ScaledUnaryParams> && kIsParams<HcFoldParams> && kIsParams<PleMixParams> &&
     kIsParams<GdnConvParams> && kIsParams<GdnHistoryParams> && kIsParams<GdnStepParams> &&
-    kIsParams<GdnOwnersConvParams> && kIsParams<GdnOwnersStepParams> && kIsParams<GdnChunkParams> &&
+    kIsParams<GdnOwnersConvParams> && kIsParams<GdnOwnersStepParams> &&
+    kIsParams<GdnOwnersCommitHistParams> && kIsParams<GdnOwnersCommitStepParams> &&
+    kIsParams<GdnChunkParams> &&
     kIsParams<HeadGateParams> && kIsParams<BlockPoolParams> && kIsParams<BlockSparseAttnParams> &&
     kIsParams<MoeExpertsParams> && kIsParams<CompressorParams> && kIsParams<SinkhornPreParams> &&
     kIsParams<SpatialNormParams> && kIsParams<GroupNormParams> && kIsParams<RopeSectionsParams> &&
@@ -1164,7 +1197,8 @@ static_assert(sizeof(DynamicConvParams) == 16);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(PleMixParams) == 16 &&
               sizeof(GdnConvParams) == 16 && sizeof(GdnStepParams) == 4 &&
-              sizeof(GdnOwnersConvParams) == 20 && sizeof(GdnOwnersStepParams) == 16 &&
+              sizeof(GdnOwnersConvParams) == 24 && sizeof(GdnOwnersStepParams) == 16 &&
+              sizeof(GdnOwnersCommitHistParams) == 16 && sizeof(GdnOwnersCommitStepParams) == 24 &&
               sizeof(GdnChunkParams) == 24 && sizeof(SsmGateNormParams) == 8 &&
               sizeof(SsmChunkParams) == 32 && sizeof(SsmOwnersConvParams) == 8 &&
               sizeof(SsmOwnersScanParams) == 32 &&

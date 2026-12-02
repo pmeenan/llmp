@@ -1856,20 +1856,37 @@ Status SlotLifecycle::FlushOwed(std::span<const std::uint32_t> indices, std::str
   return {};
 }
 
+std::uint32_t SlotLifecycle::OwedCommitKeep(std::uint32_t index, std::uint16_t stage) const {
+  if (index >= slots_.size() || stage >= slots_[index].stages.size()) return 0;
+  return slots_[index].stages[stage].live->commit_keep();
+}
+
 Status SlotLifecycle::PrepareOwed(std::uint32_t index) {
+  return PrepareOwedExcluding(index, std::numeric_limits<std::uint16_t>::max());
+}
+
+Status SlotLifecycle::PrepareOwedExcluding(std::uint32_t index, std::uint16_t skip_stage) {
   if (auto active = CheckActive(index); !active) {
     CheckFailedJob();
     return active;
   }
   Slot& slot = slots_[index];
-  for (Stage& stage : slot.stages) {
-    if (auto prepared = stage.live->PrepareOwed(); !prepared) return prepared;
+  for (std::size_t st = 0; st < slot.stages.size(); ++st) {
+    if (st == skip_stage) continue;
+    if (auto prepared = slot.stages[st].live->PrepareOwed(); !prepared) return prepared;
   }
   return {};
 }
 
 SlotLifecycle::OwedQueued SlotLifecycle::QueueOwed(std::uint32_t index,
                                                    providers::NativeStream stream) {
+  return QueueOwedExcluding(index, std::numeric_limits<std::uint16_t>::max(), stream, true);
+}
+
+SlotLifecycle::OwedQueued SlotLifecycle::QueueOwedExcluding(std::uint32_t index,
+                                                            std::uint16_t skip_stage,
+                                                            providers::NativeStream stream,
+                                                            bool mark_borrowed) {
   Slot& slot = slots_.at(index);
   OwedQueued out;
   const auto refuse = [&](std::string what, bool unknown = false) {
@@ -1885,18 +1902,40 @@ SlotLifecycle::OwedQueued SlotLifecycle::QueueOwed(std::uint32_t index,
         return refuse("ordered target borrow lost its exact accepted prefix");
     }
   }
-  for (Stage& stage : slot.stages) {
+  for (std::size_t st = 0; st < slot.stages.size(); ++st) {
+    Stage& stage = slot.stages[st];
     if (!stage.live->owed()) continue;
+    if (st == skip_stage) {
+      if (!stage.live->has_restore()) continue;
+      if (auto queued = stage.live->QueueRestoreOnly(stream); !queued) {
+        out.result = std::move(queued);
+        return out;
+      }
+      out.wrote = true;
+      continue;
+    }
     if (auto queued = stage.live->QueueOwed(stream); !queued) {
       out.result = std::move(queued);
       return out;
     }
     out.wrote = true;
   }
-  for (auto& stage : slot.stages)
-    if (stage.ordered_borrow && !stage.ordered_borrow->active)
-      stage.ordered_borrow->prefix_queued = true;
+  if (mark_borrowed) {
+    for (auto& stage : slot.stages)
+      if (stage.ordered_borrow && !stage.ordered_borrow->active)
+        stage.ordered_borrow->prefix_queued = true;
+  }
   return out;
+}
+
+void SlotLifecycle::FinishBatchedCommit(std::uint32_t index, std::uint16_t stage) {
+  Slot& slot = slots_.at(index);
+  if (stage < slot.stages.size()) {
+    slot.stages[stage].live->ClearCommitKeep();
+  }
+  for (auto& st : slot.stages) {
+    if (st.ordered_borrow && !st.ordered_borrow->active) st.ordered_borrow->prefix_queued = true;
+  }
 }
 
 Status SlotLifecycle::CompleteOwed(std::uint32_t index, bool success, CopyRetirement retirement) {

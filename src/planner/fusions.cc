@@ -2119,12 +2119,9 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   const std::uint64_t owners = xd.ne(1) / n;
   if (owners > 255 || (lone && owners != 1)) return std::nullopt;
-  // Decode rows only (Q35-C5): the cohort convolution walks an owner's rows
-  // serially where llmp.gdn.conv runs a block a row, so several rows an owner
-  // stay per owner until a measurement shows the cohort wins there.
-  // Several owners only: alone, an owner's chain measured no faster joined
-  // (C1 NVFP4/FP8/EXL3 within or below main's range) and keeps its own kernels.
-  if (n != 1 || owners < 2) return std::nullopt;
+  // Decode rows (n == 1, write) or verify rows (1 <= n <= 16, read-only) with
+  // several owners: alone, an owner's chain keeps its own kernels.
+  if (owners < 2 || n > 16) return std::nullopt;
   Building b(c);
   std::vector<NodeId> views(owners);
   if (lone) {
@@ -2136,6 +2133,20 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
       if (vd.shape().ne != rd.shape().ne || vd.nb[0] != xd.nb[0] || vd.nb[1] != xd.nb[1] ||
           vd.view_offset % (n * xd.nb[1]) != 0)
         return std::nullopt;
+      // In a verify wave, qkv also has per-owner save views (View -> Reshape
+      // -> external save, no kGdnConv reader): leave those views untouched.
+      const auto r_readers = c.readers(c.node(r).out[0]);
+      const NodeId rs = r_readers.size() == 1 ? r_readers.front() : NodeId{};
+      bool feeds_conv = false;
+      if (Is(c, rs, Op::kReshape)) {
+        for (const NodeId rr : c.readers(c.node(rs).out[0])) {
+          if (fused(rr, FusedKind::kGdnConv) && c.node(rr).src[0] == c.node(rs).out[0]) {
+            feeds_conv = true;
+            break;
+          }
+        }
+      }
+      if (!feeds_conv) continue;
       const std::uint64_t o = vd.view_offset / (n * xd.nb[1]);
       if (o >= owners || views[o].valid()) return std::nullopt;
       views[o] = r;
@@ -2146,7 +2157,8 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
   }
   // Each owner's chain.
   struct Owner {
-    TensorId history, state, attn;
+    TensorId history, state, attn, conv_out;
+    bool save_conv = false;
   };
   std::vector<Owner> chain(owners);
   TensorId w{};
@@ -2158,6 +2170,7 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
   std::uint64_t hk = 0;
   std::uint64_t hv = 0;
   int grouped = -1;
+  bool cohort_write = true;
   const auto only = [&](TensorId t) -> NodeId {
     const auto r = Only(c, t);
     return r ? *r : NodeId{};
@@ -2203,10 +2216,19 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
         return std::nullopt;
       }
     }
-    if (!conv.valid() || !hist.valid() || (o == 0 && conv != anchor) || !b.Add({conv, hist}))
+    if (!conv.valid() || (o == 0 && conv != anchor)) return std::nullopt;
+    if (o == 0) {
+      cohort_write = hist.valid();
+      if (cohort_write && n != 1) return std::nullopt;
+    } else if (hist.valid() != cohort_write) {
       return std::nullopt;
+    }
+    if (!b.Add(conv) || (cohort_write && !b.Add(hist))) return std::nullopt;
     const ir::Node& cv = c.node(conv);
     own.history = cv.src[1];
+    own.conv_out = cv.out[0];
+    own.save_conv = c.external(cv.out[0]) || c.kept(cv.out[0]);
+    if (own.save_conv && cohort_write) return std::nullopt;
     if (!own.history.valid() || c.producer(own.history).key != Prim(Op::kState)) {
       return std::nullopt;
     }
@@ -2218,18 +2240,20 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
                cp.qk_channels != params.qk_channels || cp.head != params.head) {
       return std::nullopt;
     }
-    // The history: its next value stored over it (the decode's).
-    const ir::Node& hn = c.node(hist);
-    const std::uint32_t taps = hn.Params<ir::GdnHistoryParams>().taps;
-    if (c.tensor(w).ne(0) != std::uint64_t{taps} + 1 ||
-        hn.src[1] != (n < taps ? own.history : TensorId{}))
-      return std::nullopt;
-    const NodeId store = only(hn.out[0]);
-    if (!Is(c, store, Op::kCacheStore) || c.node(store).src[0] != own.history ||
-        c.node(store).src[1] != hn.out[0] || !b.Add(store))
-      return std::nullopt;
-    if (o == 0) idx = c.node(store).src[2];
-    if (c.node(store).src[2] != idx || !idx.valid()) return std::nullopt;
+    if (cohort_write) {
+      // The history: its next value stored over it (the decode's).
+      const ir::Node& hn = c.node(hist);
+      const std::uint32_t taps = hn.Params<ir::GdnHistoryParams>().taps;
+      if (c.tensor(w).ne(0) != std::uint64_t{taps} + 1 ||
+          hn.src[1] != (n < taps ? own.history : TensorId{}))
+        return std::nullopt;
+      const NodeId store = only(hn.out[0]);
+      if (!Is(c, store, Op::kCacheStore) || c.node(store).src[0] != own.history ||
+          c.node(store).src[1] != hn.out[0] || !b.Add(store))
+        return std::nullopt;
+      if (o == 0) idx = c.node(store).src[2];
+      if (c.node(store).src[2] != idx || !idx.valid()) return std::nullopt;
+    }
     // q, k and v: views of the convolution.
     std::array<NodeId, 3> qkv{};
     for (const NodeId r : c.readers(cv.out[0])) {
@@ -2264,10 +2288,14 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
     const NodeId step = only(c.node(qkv[2]).out[0]);
     if (!fused(step, FusedKind::kGdnStep) || !b.Add(step)) return std::nullopt;
     const ir::Node& st = c.node(step);
-    if (!st.Params<ir::GdnStepParams>().write || st.nsrc != 7 ||
-        st.src[2] != c.node(qkv[2]).out[0] || st.src[6] != idx)
-      return std::nullopt;
-    const bool step_grouped = st.Params<ir::GdnStepParams>().grouped;
+    const auto sp_in = st.Params<ir::GdnStepParams>();
+    if (sp_in.write != cohort_write || st.src[2] != c.node(qkv[2]).out[0]) return std::nullopt;
+    if (cohort_write) {
+      if (st.nsrc != 7 || st.src[6] != idx) return std::nullopt;
+    } else {
+      if (st.nsrc != 6) return std::nullopt;
+    }
+    const bool step_grouped = sp_in.grouped;
     for (std::size_t i = 0; i < 2; ++i) {
       const TensorId view = c.node(qkv[i]).out[0];
       if (st.src[i] == view) {
@@ -2295,7 +2323,11 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
     if (!own.state.valid() || c.producer(own.state).key != Prim(Op::kState) ||
         !gate_rows(st.src[3], o, gate, step) || !gate_rows(st.src[4], o, beta, step))
       return std::nullopt;
-    if (st.nout != 2 || !c.readers(st.out[1]).empty() || c.external(st.out[1])) {
+    if (cohort_write) {
+      if (st.nout != 2 || !c.readers(st.out[1]).empty() || c.external(st.out[1])) {
+        return std::nullopt;
+      }
+    } else if (st.nout != 1) {
       return std::nullopt;
     }
     own.attn = st.out[0];
@@ -2327,14 +2359,20 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
     }
     joined = TensorId{};
   }
-  const std::array<TensorId, 1> outs{joined};
-  if (!b.Closed(std::span(outs).first(joined.valid() ? 1 : 0))) return std::nullopt;
+  std::vector<TensorId> outs;
+  outs.reserve(1 + owners);
+  if (joined.valid()) outs.push_back(joined);
+  for (const Owner& own : chain) {
+    if (own.save_conv) outs.push_back(own.conv_out);
+  }
+  if (!b.Closed(outs)) return std::nullopt;
   // The owner groups' nodes, each queried.
   const std::uint32_t group = ir::kGdnOwnersMax;
   const ir::GdnOwnersStepParams step_params{.owners = 0,
                                             .k_heads = static_cast<std::uint32_t>(hk),
                                             .head = static_cast<std::uint32_t>(head),
-                                            .grouped = grouped == 1};
+                                            .grouped = grouped == 1,
+                                            .read_only = !cohort_write};
   const auto query = [&](std::uint32_t count) {
     const ir::TensorDesc rows_d = DenseDesc(xd.format.encoding, {ch, count * n});
     const ir::TensorDesc conv_d = DenseDesc(Encoding::kF32, {ch, count * n});
@@ -2344,18 +2382,19 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
     s.size = 3 + count;
     s[0] = &rows_d;
     s[1] = &c.tensor(w);
-    s[2] = &c.tensor(idx);
+    s[2] = cohort_write ? &c.tensor(idx) : nullptr;
     for (std::uint32_t o = 0; o < count; ++o) s[3 + o] = &c.tensor(chain[o].history);
     const std::array<const ir::TensorDesc*, 1> o1 = {&conv_d};
     if (!Has(c, ir::Fused(FusedKind::kGdnOwnersConv), s, o1,
-             ir::ToBytes(ir::GdnOwnersConvParams{.conv = params, .owners = count})))
+             ir::ToBytes(ir::GdnOwnersConvParams{
+                 .conv = params, .owners = count, .read_only = !cohort_write})))
       return false;
     DescPointers t;
     t.size = 4 + count;
     t[0] = &conv_d;
     t[1] = &gate_d;
     t[2] = &gate_d;
-    t[3] = &c.tensor(idx);
+    t[3] = cohort_write ? &c.tensor(idx) : nullptr;
     for (std::uint32_t o = 0; o < count; ++o) t[4 + o] = &c.tensor(chain[o].state);
     const std::array<const ir::TensorDesc*, 1> o2 = {&attn_d};
     ir::GdnOwnersStepParams sp = step_params;
@@ -2399,15 +2438,26 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
       std::array<TensorId, ir::kMaxSources> s{};
       s[0] = cols(rows_all, 1);
       s[1] = r.Map(w);
-      s[2] = r.Map(idx);
+      s[2] = cohort_write ? r.Map(idx) : TensorId{};
       for (std::uint32_t o = 0; o < count; ++o) s[3 + o] = r.Map(chain[first + o].history);
-      const TensorId conv = bb.Fused(FusedKind::kGdnOwnersConv, std::span(s).first(3 + count),
-                                     ir::GdnOwnersConvParams{.conv = params, .owners = count})[0];
+      const TensorId conv =
+          bb.Fused(FusedKind::kGdnOwnersConv, std::span(s).first(3 + count),
+                   ir::GdnOwnersConvParams{
+                       .conv = params, .owners = count, .read_only = !cohort_write})[0];
+      for (std::uint32_t o = 0; o < count; ++o) {
+        if (!chain[first + o].save_conv) continue;
+        const TensorId slice =
+            count == 1
+                ? conv
+                : bb.View(conv, ir::ShapeOf({ch, n}),
+                          {4, ch * 4, ch * n * 4, ch * n * 4}, o * n * ch * 4);
+        r.Set(chain[first + o].conv_out, slice);
+      }
       std::array<TensorId, ir::kMaxSources> t{};
       t[0] = conv;
       t[1] = cols(gate_all, 2);
       t[2] = cols(beta_all, 2);
-      t[3] = r.Map(idx);
+      t[3] = cohort_write ? r.Map(idx) : TensorId{};
       for (std::uint32_t o = 0; o < count; ++o) t[4 + o] = r.Map(chain[first + o].state);
       ir::GdnOwnersStepParams sp = step_params;
       sp.owners = count;

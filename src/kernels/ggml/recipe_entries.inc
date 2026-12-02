@@ -1811,6 +1811,24 @@ LLMP_GGML_RECIPE("llmp.gdn.owners_step", llmp::ir::Fused(llmp::ir::FusedKind::kG
                  1, ([](ConstNodes n) { return CheckGdnOwnersStep(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGdnOwnersStep(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.gdn.owners_commit_hist",
+                 llmp::ir::Fused(llmp::ir::FusedKind::kGdnOwnersCommitHist),
+                 "GdnOwnersCommitHistKernel: multi-owner GDN commit history update with runtime "
+                 "per-owner keep count",
+                 1, ([](ConstNodes n) { return CheckGdnOwnersCommitHist(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunGdnOwnersCommitHist(launch, n[0]);
+                 }))
+
+LLMP_GGML_RECIPE("llmp.gdn.owners_commit_step",
+                 llmp::ir::Fused(llmp::ir::FusedKind::kGdnOwnersCommitStep),
+                 "GdnOwnersCommitStepKernel<4>: multi-owner GDN commit state-only recurrence with "
+                 "runtime per-owner keep count",
+                 1, ([](ConstNodes n) { return CheckGdnOwnersCommitStep(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunGdnOwnersCommitStep(launch, n[0]);
+                 }))
+
 LLMP_GGML_RECIPE(kGdnOwnersStepNormGateName, llmp::ir::Fused(llmp::ir::FusedKind::kNormGate),
                  "GdnOwnersStepNormGateKernel: fused multi-owner 1..16-token GDN recurrence + "
                  "gated output RMSNorm (F32, BF16, or MXFP8), 1 CTA per (head, owner); paired by "

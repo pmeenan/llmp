@@ -63,6 +63,14 @@ template <typename F>
 void ForEachWrittenSource(const Node& node, F&& f) {
   const OpTraits* traits = Traits(node.key);
   if (!traits) return;
+  if (node.key == Fused(FusedKind::kGdnOwnersConv) &&
+      node.Params<GdnOwnersConvParams>().read_only) {
+    return;
+  }
+  if (node.key == Fused(FusedKind::kGdnOwnersStep) &&
+      node.Params<GdnOwnersStepParams>().read_only) {
+    return;
+  }
   for (std::size_t i = 0; i < node.nsrc; ++i) {
     if ((traits->written_sources & (std::uint16_t{1} << i)) != 0 && node.src.at(i).valid()) f(i);
   }

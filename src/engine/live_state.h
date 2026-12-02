@@ -335,6 +335,16 @@ class LiveState {
   Status Accept(std::uint32_t keep);
   // Restores and commits owed, queued at the start of the next job.
   bool owed() const { return restore_count_ != 0 || commit_keep_ != 0; }
+  std::uint32_t commit_keep() const { return commit_keep_; }
+  bool has_restore() const { return restore_count_ != 0; }
+  // Queues only owed restores (leaving commit_keep_ for a batched commit).
+  Queued QueueRestoreOnly(providers::NativeStream stream);
+  void ClearCommitKeep() {
+    if (commit_keep_ != 0) {
+      InvalidatePlaces();
+      commit_keep_ = 0;
+    }
+  }
   // Queues what is owed on the job's stream; each part stays owed unless
   // queued. A commit refused after the restore was queued fails as
   // `unknown`: the job has queued work.

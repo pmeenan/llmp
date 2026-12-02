@@ -406,8 +406,16 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   // and gdn_chunk_bf16_out fire per owner, then join the 2-D [d*hv, n] outputs
   // along dim 1 (fusable into one llmp.concat_rows pass). All-1-row decode
   // waves keep the dim-2 concat before the norm so gdn_owners fuses the cohort.
+  // All-1-row decode waves and equal-small-row verify waves keep the dim-2
+  // concat before the norm so gdn_owners fuses the cohort into one launch.
+  const bool all_verify_equal_small =
+      !one && segments.front().rows >= 1 && segments.front().rows <= 16 &&
+      std::ranges::all_of(segments, [&](const SegmentRows& seg) {
+        return (verify || seg.origin_phase == planner::Phase::kVerify) &&
+               seg.rows == segments.front().rows;
+      });
   const bool per_owner_gate =
-      f.stream_needed && !one &&
+      f.stream_needed && !one && !all_verify_equal_small &&
       std::ranges::any_of(segments, [](const SegmentRows& seg) { return seg.rows > 1; });
   const ir::UnaryFn gate_fn =
       in.params.Name("output_gate") == "silu" ? ir::UnaryFn::kSilu : ir::UnaryFn::kSigmoid;
@@ -520,6 +528,57 @@ std::expected<void, std::string> Commit(Fragment& f) {
   const std::uint64_t ch = d.channels();
   const std::uint64_t hist = d.conv - 1;
   const auto segments = f.step.segments();
+  const bool runtime_keep =
+      f.step.row_invariant() && !segments.empty() && d.d == 128 && hist == 3 &&
+      std::ranges::all_of(segments, [&](const SegmentRows& seg) {
+        return seg.rows == segments.front().rows && seg.rows > 0 && seg.rows <= 16;
+      });
+  if (runtime_keep) {
+    const auto max_rows = static_cast<std::uint32_t>(segments.front().rows);
+    const ir::TensorId pos = f.step.Positions();
+    const bool grouped = Grouped(in, d);
+    const std::size_t total = segments.size();
+    b.SetJoined();
+    for (std::size_t first = 0; first < total; first += ir::kGdnOwnersCommitHistMax) {
+      const auto count =
+          static_cast<std::uint32_t>(std::min<std::size_t>(ir::kGdnOwnersCommitHistMax, total - first));
+      std::array<ir::TensorId, 1 + (2 * ir::kGdnOwnersCommitHistMax)> srcs{};
+      srcs[0] = pos;
+      for (std::uint32_t o = 0; o < count; ++o) {
+        const std::size_t s = first + o;
+        srcs[1 + (2 * o)] = f.State(s, 0);
+        srcs[2 + (2 * o)] = f.step.Saved(in, "qkv", s, ch);
+      }
+      b.Fused(ir::FusedKind::kGdnOwnersCommitHist,
+              std::span(srcs).first(1 + (2 * std::size_t{count})),
+              ir::GdnOwnersCommitHistParams{.owners = count,
+                                            .max_rows = max_rows,
+                                            .first_owner = static_cast<std::uint32_t>(first),
+                                            .taps = static_cast<std::uint32_t>(hist)});
+    }
+    for (std::size_t first = 0; first < total; first += ir::kGdnOwnersCommitStepMax) {
+      const auto count =
+          static_cast<std::uint32_t>(std::min<std::size_t>(ir::kGdnOwnersCommitStepMax, total - first));
+      std::array<ir::TensorId, 1 + (4 * ir::kGdnOwnersCommitStepMax)> srcs{};
+      srcs[0] = pos;
+      for (std::uint32_t o = 0; o < count; ++o) {
+        const std::size_t s = first + o;
+        srcs[1 + (4 * o)] = f.State(s, 1);
+        srcs[2 + (4 * o)] = f.step.Saved(in, "conv", s, ch);
+        srcs[3 + (4 * o)] = f.step.Saved(in, "gate", s, d.hv);
+        srcs[4 + (4 * o)] = f.step.Saved(in, "beta", s, d.hv);
+      }
+      b.Fused(ir::FusedKind::kGdnOwnersCommitStep,
+              std::span(srcs).first(1 + (4 * std::size_t{count})),
+              ir::GdnOwnersCommitStepParams{.owners = count,
+                                            .k_heads = static_cast<std::uint32_t>(d.hk),
+                                            .head = static_cast<std::uint32_t>(d.d),
+                                            .max_rows = max_rows,
+                                            .first_owner = static_cast<std::uint32_t>(first),
+                                            .grouped = grouped});
+    }
+    return {};
+  }
   for (std::size_t s = 0; s < segments.size(); ++s) {
     const std::uint64_t n = segments[s].rows;
     b.SetOwner(static_cast<std::uint8_t>(s));

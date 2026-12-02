@@ -2474,6 +2474,122 @@ TEST_F(Qwen38FusedTest, GdnStepAndOwnersMultiTokenNormGateMatchUnfused) {
     }
   }
 
+  // 1b. Read-only (verify) GdnOwnersConv + GdnOwnersStepNormGateMulti (owners=2, n=3)
+  // leaves history and recurrent state untouched, and GdnOwnersCommitHist + GdnOwnersCommitStep
+  // with differing per-owner keeps (keep = {1, 3}) matches solo GdnHistory + GdnStep bit-for-bit.
+  {
+    constexpr std::int64_t kOwners = 2;
+    constexpr std::int64_t kN = 3;
+    constexpr std::int64_t kTotal = kOwners * kN;
+    const auto x_h = Normal(1250U, static_cast<std::size_t>(kCh * kTotal), 0.4f);
+    const auto cw_h = Normal(1251U, static_cast<std::size_t>(4 * kCh), 0.3f);
+    const auto g_h = Normal(1252U, static_cast<std::size_t>(kHeads * kTotal), 0.2f, -0.5f);
+    const auto beta_h = Normal(1253U, static_cast<std::size_t>(kHeads * kTotal), 0.1f, 0.5f);
+    const auto nw_h = Normal(1254U, static_cast<std::size_t>(kS), 0.2f, 1.0f);
+    const auto z_h = Normal(1255U, static_cast<std::size_t>(kS * kHeads * kTotal), 0.5f);
+    std::array<std::vector<float>, kOwners> hist_init;
+    std::array<std::vector<float>, kOwners> st_init;
+    std::array<ggml_tensor*, kOwners> hist_ro{};
+    std::array<ggml_tensor*, kOwners> st_ro{};
+    for (std::size_t o = 0; o < kOwners; ++o) {
+      hist_init[o] = Normal(1260U + o, static_cast<std::size_t>(3 * kCh), 0.3f);
+      st_init[o] = Normal(1270U + o, static_cast<std::size_t>(kS * kS * kHeads), 0.3f);
+      hist_ro[o] = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3 * kCh), hist_init[o]);
+      st_ro[o] = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kS, kS, kHeads), st_init[o]);
+    }
+    ggml_tensor* x = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kCh, kTotal), x_h);
+    ggml_tensor* cw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, kCh), cw_h);
+    ggml_tensor* g = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kHeads, kTotal), g_h);
+    ggml_tensor* beta = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kHeads, kTotal), beta_h);
+    ggml_tensor* nw = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kS), nw_h);
+    ggml_tensor* z = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kS * kHeads, kTotal), z_h);
+
+    ggml_tensor* conv_ro =
+        kg::GdnOwnersConv(c(), x, cw, hist_ro, 2 * kKHeads * kS, kS, kEps, 1.0f, /*write=*/false);
+    ggml_tensor* step_ro =
+        kg::GdnOwnersStep(c(), conv_ro, g, beta, st_ro, kKHeads, true, /*write=*/false);
+    ggml_tensor* ng_ro = kg::GdnNormGate(c(), step_ro, nw, z, kEps, GGML_TYPE_F32, 1);
+    ASSERT_TRUE(kg::GdnOwnersStepNormGatePairs(step_ro, ng_ro));
+    for (ggml_tensor* t : {conv_ro, step_ro, ng_ro}) {
+      kg::TensorArena::Bind(t, Allocate(ggml_nbytes(t)));
+    }
+    ASSERT_TRUE(kg::RunGdnOwnersConv(*launch_, conv_ro).has_value());
+    ASSERT_TRUE(kg::RunGdnOwnersStepNormGate(*launch_, step_ro, ng_ro).has_value());
+    Finish();
+    // Read-only verify must not modify history or recurrent state.
+    for (std::size_t o = 0; o < kOwners; ++o) {
+      ExpectSame(Download<float>(hist_ro[o]), hist_init[o], "GdnOwnersConv read_only history");
+      ExpectSame(Download<float>(st_ro[o]), st_init[o], "GdnOwnersStepNormGate read_only state");
+    }
+
+    // Batched commit with differing keeps: owner 0 keeps 1, owner 1 keeps 3.
+    const std::array<std::int32_t, kOwners> keeps{1, 3};
+    std::vector<std::int32_t> pos_h(static_cast<std::size_t>(kTotal), 0);
+    for (std::size_t o = 0; o < kOwners; ++o) {
+      for (std::int64_t r = 0; r < kN; ++r) {
+        pos_h[(o * static_cast<std::size_t>(kN)) + static_cast<std::size_t>(r)] =
+            keeps[o] + static_cast<std::int32_t>(r);
+      }
+    }
+    ggml_tensor* pos = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, kTotal), pos_h);
+    const auto conv_out_h = Download<float>(conv_ro);
+    std::array<ggml_tensor*, 2 * kOwners> hist_pairs{};
+    std::array<ggml_tensor*, 4 * kOwners> step_quads{};
+    std::array<ggml_tensor*, kOwners> ref_hist{};
+    std::array<ggml_tensor*, kOwners> ref_st{};
+    for (std::size_t o = 0; o < kOwners; ++o) {
+      const std::size_t row0 = o * static_cast<std::size_t>(kN);
+      std::vector<float> qkv_o(x_h.begin() + static_cast<std::ptrdiff_t>(row0 * kCh),
+                               x_h.begin() + static_cast<std::ptrdiff_t>((row0 + kN) * kCh));
+      std::vector<float> conv_o(conv_out_h.begin() + static_cast<std::ptrdiff_t>(row0 * kCh),
+                                conv_out_h.begin() + static_cast<std::ptrdiff_t>((row0 + kN) * kCh));
+      std::vector<float> g_o(g_h.begin() + static_cast<std::ptrdiff_t>(row0 * kHeads),
+                             g_h.begin() + static_cast<std::ptrdiff_t>((row0 + kN) * kHeads));
+      std::vector<float> b_o(beta_h.begin() + static_cast<std::ptrdiff_t>(row0 * kHeads),
+                             beta_h.begin() + static_cast<std::ptrdiff_t>((row0 + kN) * kHeads));
+      hist_pairs[2 * o] = hist_ro[o];
+      hist_pairs[(2 * o) + 1] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kCh, kN), qkv_o);
+      step_quads[4 * o] = st_ro[o];
+      step_quads[(4 * o) + 1] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kCh, kN), conv_o);
+      step_quads[(4 * o) + 2] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kHeads, kN), g_o);
+      step_quads[(4 * o) + 3] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kHeads, kN), b_o);
+
+      // Reference solo commit for owner o with `keeps[o]` rows.
+      const std::int64_t k = keeps[o];
+      std::vector<float> qkv_k(qkv_o.begin(), qkv_o.begin() + static_cast<std::ptrdiff_t>(k * kCh));
+      std::vector<float> conv_k(conv_o.begin(),
+                                conv_o.begin() + static_cast<std::ptrdiff_t>(k * kCh));
+      std::vector<float> g_k(g_o.begin(), g_o.begin() + static_cast<std::ptrdiff_t>(k * kHeads));
+      std::vector<float> b_k(b_o.begin(), b_o.begin() + static_cast<std::ptrdiff_t>(k * kHeads));
+      ggml_tensor* h_in = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3 * kCh), hist_init[o]);
+      ggml_tensor* qkv_kt = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kCh, k), qkv_k);
+      ref_hist[o] = kg::GdnHistory(c(), qkv_kt, 3, k < 3 ? h_in : nullptr);
+      kg::TensorArena::Bind(ref_hist[o], Allocate(ggml_nbytes(ref_hist[o])));
+      ASSERT_TRUE(kg::RunGdnHistory(*launch_, ref_hist[o]).has_value());
+
+      ref_st[o] = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kS, kS, kHeads), st_init[o]);
+      ggml_tensor* conv_kt = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kCh, k), conv_k);
+      ggml_tensor* g_kt = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kHeads, k), g_k);
+      ggml_tensor* b_kt = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kHeads, k), b_k);
+      ggml_tensor* ref_step =
+          kg::GdnOwnersStep(c(), conv_kt, g_kt, b_kt, std::span(&ref_st[o], 1), kKHeads, true);
+      kg::TensorArena::Bind(ref_step, Allocate(ggml_nbytes(ref_step)));
+      ASSERT_TRUE(kg::RunGdnOwnersStep(*launch_, ref_step).has_value());
+    }
+    ggml_tensor* chist = kg::GdnOwnersCommitHist(c(), pos, hist_pairs, kN, 0, 3);
+    ggml_tensor* cstep = kg::GdnOwnersCommitStep(c(), pos, step_quads, kKHeads, kN, 0, true);
+    kg::TensorArena::Bind(chist, Allocate(ggml_nbytes(chist)));
+    kg::TensorArena::Bind(cstep, Allocate(ggml_nbytes(cstep)));
+    ASSERT_TRUE(kg::RunGdnOwnersCommitHist(*launch_, chist).has_value());
+    ASSERT_TRUE(kg::RunGdnOwnersCommitStep(*launch_, cstep).has_value());
+    Finish();
+    for (std::size_t o = 0; o < kOwners; ++o) {
+      ExpectSame(Download<float>(hist_ro[o]), Download<float>(ref_hist[o]),
+                 "GdnOwnersCommitHist");
+      ExpectSame(Download<float>(st_ro[o]), Download<float>(ref_st[o]), "GdnOwnersCommitStep");
+    }
+  }
+
   // 2. Single-owner GdnStepNormGate (write=true and write=false verify, tokens=4).
   for (const bool write : {true, false}) {
     constexpr std::int64_t kT = 4;

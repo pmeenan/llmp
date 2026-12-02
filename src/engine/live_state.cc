@@ -1402,6 +1402,16 @@ LiveState::Status LiveState::Accept(std::uint32_t keep) {
   return {};
 }
 
+LiveState::Queued LiveState::QueueRestoreOnly(providers::NativeStream stream) {
+  if (restore_count_ == 0) return {};
+  InvalidatePlaces();
+  if (auto r = CopyRanges(restore_, restore_count_, stream); !r) {
+    return r;
+  }
+  restore_count_ = 0;
+  return {};
+}
+
 LiveState::Queued LiveState::QueueOwed(providers::NativeStream stream) {
   if (owed()) InvalidatePlaces();
   bool restored = false;

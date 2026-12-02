@@ -390,7 +390,47 @@ ComponentStepSource::ExecutionIdentity() const {
 }
 
 StageExecutionFacts ComponentStepSource::StageFacts(std::uint16_t stage) const {
+  bool runtime_keep_commit = false;
+  const auto& backend = Backend();
+  if (stage == o_.stage && o_.spec != nullptr && backend.registry != nullptr &&
+      backend.device.arch != 0) {
+    const bool has_hist = backend.registry->Find("llmp.gdn.owners_commit_hist").has_value();
+    const bool has_step = backend.registry->Find("llmp.gdn.owners_commit_step").has_value();
+    if (has_hist && has_step) {
+      if (auto instances = components::InstancesOf(*o_.spec, stage); instances) {
+        bool any_commit = false;
+        bool all_gdn_ok = true;
+        for (const auto& layer : instances->layers) {
+          for (const components::Instance& in : layer) {
+            if (in.def->state == nullptr || in.def->commit == nullptr) continue;
+            const model::StateContract contract = in.def->state(in);
+            const bool commits = std::ranges::any_of(
+                contract.tensors, [](const model::StateTensorContract& t) {
+                  return t.rollback == model::Rollback::kCommit;
+                });
+            if (!commits) continue;
+            any_commit = true;
+            const bool gdn_ok = in.def->kind == "attention.gdn" &&
+                                in.params.Int("head_dim") == 128 && in.params.Int("conv") == 4;
+            const std::int64_t ple_hist =
+                in.def->kind == "residual.ple"
+                    ? (in.params.Int("conv") - 1) * in.params.Int("dilation")
+                    : 0;
+            const bool ple_ok = in.def->kind == "residual.ple" && ple_hist >= 1 && ple_hist <= 16 &&
+                                ((in.stage.width * in.stage.streams) % 128 == 0);
+            if (!gdn_ok && !ple_ok) {
+              all_gdn_ok = false;
+              break;
+            }
+          }
+          if (!all_gdn_ok) break;
+        }
+        runtime_keep_commit = any_commit && all_gdn_ok;
+      }
+    }
+  }
   return {.uses_side_rows = UsesSideRows(stage),
+          .runtime_keep_commit = runtime_keep_commit,
           .commit_buffers = [this, stage](std::uint32_t max_rows) {
             return CommitBuffers(stage, max_rows);
           }};

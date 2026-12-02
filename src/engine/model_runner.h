@@ -762,9 +762,20 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   Status SetupSnapshots();
   Status SetupCommits();
   Status SetupRowTables();
+  struct CommitItem {
+    std::uint32_t slot = 0;
+    std::uint32_t keep = 0;
+  };
+  bool CanBatchCommit(std::uint16_t stage) const {
+    return stage < stage_facts_.size() && stage < commit_places_.size() &&
+           stage_facts_[stage].runtime_keep_commit && !commit_places_[stage].empty() &&
+           config_.max_verify_rows != 0 && config_.max_verify_rows <= 16;
+  }
   Status PrepareCommit(std::uint32_t slot, std::uint16_t stage, std::uint32_t keep);
   LiveState::Queued QueueCommit(std::uint32_t slot, std::uint16_t stage,
                                 providers::NativeStream stream);
+  Status PrepareBatchedCommit(std::uint16_t stage, std::span<const CommitItem> items);
+  LiveState::Queued QueueBatchedCommit(std::uint16_t stage, providers::NativeStream stream);
   // Each slot's carried features on each stage whose steps return them
   // (`carry_bytes` by stage, from the setup shapes' programs).
   Status SetupCarry(std::span<const std::uint64_t> carry_bytes);
@@ -985,7 +996,8 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     Copies copies;
     bool capture = false;
   };
-  std::vector<PreparedCommit> prepared_commits_;  // by slot, then stage
+  std::vector<PreparedCommit> prepared_commits_;          // by slot, then stage
+  std::vector<PreparedCommit> prepared_batched_commits_;  // by stage
   struct RowTableState {
     RunnerConfig::RowTable config;
     PleTable table;

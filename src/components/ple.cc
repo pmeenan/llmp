@@ -378,6 +378,35 @@ std::expected<void, std::string> PleCommit(Fragment& f) {
   }
   const std::uint64_t hist = d.history();
   const auto segments = f.step.segments();
+  const bool runtime_keep =
+      f.step.row_invariant() && !segments.empty() && hist >= 1 && hist <= 16 && (hw % 128 == 0) &&
+      std::ranges::all_of(segments, [&](const SegmentRows& seg) {
+        return seg.rows == segments.front().rows && seg.rows > 0 && seg.rows <= 16;
+      });
+  if (runtime_keep) {
+    const auto max_rows = static_cast<std::uint32_t>(segments.front().rows);
+    const ir::TensorId pos = f.step.Positions();
+    const std::size_t total = segments.size();
+    b.SetJoined();
+    for (std::size_t first = 0; first < total; first += ir::kGdnOwnersCommitHistMax) {
+      const auto count = static_cast<std::uint32_t>(
+          std::min<std::size_t>(ir::kGdnOwnersCommitHistMax, total - first));
+      std::array<ir::TensorId, 1 + (2 * ir::kGdnOwnersCommitHistMax)> srcs{};
+      srcs[0] = pos;
+      for (std::uint32_t o = 0; o < count; ++o) {
+        const std::size_t s = first + o;
+        srcs[1 + (2 * o)] = f.State(s, 0);
+        srcs[2 + (2 * o)] = f.step.Saved(in, "ple", s, hw);
+      }
+      b.Fused(ir::FusedKind::kGdnOwnersCommitHist,
+              std::span(srcs).first(1 + (2 * std::size_t{count})),
+              ir::GdnOwnersCommitHistParams{.owners = count,
+                                            .max_rows = max_rows,
+                                            .first_owner = static_cast<std::uint32_t>(first),
+                                            .taps = static_cast<std::uint32_t>(hist)});
+    }
+    return {};
+  }
   for (std::size_t s = 0; s < segments.size(); ++s) {
     b.SetOwner(static_cast<std::uint8_t>(s));
     const ir::TensorId history = b.Reshape(f.State(s, 0), Shape({hist, hw, 1}));

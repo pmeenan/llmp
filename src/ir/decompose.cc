@@ -3318,14 +3318,18 @@ Outputs DecomposeGdnOwnersConv(D& d, const ParamBytes& params) {
                              o * n * packed.nb[1]);
     const TensorId history = d.s(3 + o);
     const TensorId out = b.Fused(FusedKind::kGdnConv, std::array{mine, history, d.s(1)}, p.conv)[0];
-    const TensorId next =
-        b.Fused(FusedKind::kGdnHistory, std::array{mine, n < taps ? history : TensorId{}},
-                GdnHistoryParams{.taps = taps})[0];
-    if (!b.ok()) {
+    if (!p.read_only) {
+      const TensorId next =
+          b.Fused(FusedKind::kGdnHistory, std::array{mine, n < taps ? history : TensorId{}},
+                  GdnHistoryParams{.taps = taps})[0];
+      if (!b.ok()) {
+        return {};
+      }
+      const TensorDesc ht = d.t(history);
+      b.CacheStore(history, b.Reshape(next, S(ht.ne(0), ht.ne(1), ht.ne(2), ht.ne(3))), d.s(2));
+    } else if (!b.ok()) {
       return {};
     }
-    const TensorDesc ht = d.t(history);
-    b.CacheStore(history, b.Reshape(next, S(ht.ne(0), ht.ne(1), ht.ne(2), ht.ne(3))), d.s(2));
     joined = joined.valid() ? b.Concat(joined, out, 1) : out;
   }
   return One(joined);
@@ -3390,8 +3394,12 @@ Outputs DecomposeGdnOwnersStep(D& d, const ParamBytes& params) {
                     o * n * td.nb[2]);
     };
     const TensorId attn =
-        b.Fused(FusedKind::kGdnStep, std::array{q, k, v, rows(g), rows(beta), d.s(4 + o), d.s(3)},
-                GdnStepParams{.write = true})[0];
+        p.read_only
+            ? b.Fused(FusedKind::kGdnStep, std::array{q, k, v, rows(g), rows(beta), d.s(4 + o)},
+                      GdnStepParams{.write = false})[0]
+            : b.Fused(FusedKind::kGdnStep,
+                      std::array{q, k, v, rows(g), rows(beta), d.s(4 + o), d.s(3)},
+                      GdnStepParams{.write = true})[0];
     if (!b.ok()) {
       return {};
     }

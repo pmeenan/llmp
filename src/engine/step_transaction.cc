@@ -390,6 +390,9 @@ struct StepTransaction::Frame {
   static constexpr auto kOwners = std::numeric_limits<SlotMask>::digits;
   std::array<std::uint32_t, kOwners> prefix_complete{}, prefix_partial{};
   std::size_t prefix_complete_count = 0, prefix_partial_count = 0;
+  std::uint16_t batched_commit_stage = std::numeric_limits<std::uint16_t>::max();
+  std::array<std::uint32_t, kOwners> batched_commit_slots{};
+  std::size_t batched_commit_count = 0;
   Status posted, preparation;
   explicit Frame(const StepRequest& input) : request(&input) {}
 };
@@ -2265,8 +2268,36 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
   // failure after it alone leaves their states as consistent as before.
   // A verify's saves queued: work on the stream (the job never "not
   // started"), though they write no state.
+  // Batch multi-owner commits on a runtime-keep-capable stage into one
+  // multi-owner Phase::kCommit step instead of C separate solo graph replays.
+  frame.batched_commit_stage = std::numeric_limits<std::uint16_t>::max();
+  frame.batched_commit_count = 0;
+  if (shape.segments.size() >= 2) {
+    for (std::uint16_t st = 0; st < static_cast<std::uint16_t>(runner_.slots_.stages()); ++st) {
+      if (!runner_.CanBatchCommit(st)) continue;
+      std::array<ModelRunner::CommitItem, Frame::kOwners> items{};
+      std::size_t count = 0;
+      for (const pl::Segment& s : shape.segments) {
+        const std::uint32_t keep = runner_.slots_.OwedCommitKeep(s.slot, st);
+        if (keep != 0) items[count++] = {.slot = s.slot, .keep = keep};
+      }
+      if (count >= 2) {
+        if (auto prepared = runner_.PrepareBatchedCommit(st, std::span(items).first(count));
+            !prepared) {
+          const bool reads_ok = drain_read_aheads();
+          const bool drained = transaction.FinishPreparations().has_value();
+          return Refused(prepared.error(), drained && reads_ok && !runner_.slots_.faulted());
+        }
+        frame.batched_commit_stage = st;
+        frame.batched_commit_count = count;
+        for (std::size_t i = 0; i < count; ++i) frame.batched_commit_slots[i] = items[i].slot;
+        break;
+      }
+    }
+  }
   for (const pl::Segment& s : shape.segments) {
-    if (auto prepared = runner_.slots_.PrepareOwed(s.slot); !prepared) {
+    if (auto prepared = runner_.slots_.PrepareOwedExcluding(s.slot, frame.batched_commit_stage);
+        !prepared) {
       const bool reads_ok = drain_read_aheads();
       const bool drained = transaction.FinishPreparations().has_value();
       return Refused(prepared.error(), drained && reads_ok && !runner_.slots_.faulted() &&
@@ -2365,6 +2396,73 @@ void StepTransaction::Queue(Frame& frame) {
       saving.empty() && taps->empty() && features->empty() && carries->empty() &&
       upcoming == nullptr &&
       runner_.node_.CanSubmitDirect(runner_.stream_, runner_.slots_.execution());
+  const auto queue_all_owed = [&](providers::NativeStream native) -> std::optional<sc::JobResult> {
+    if (frame.batched_commit_count == 0) {
+      for (const pl::Segment& s : shape.segments) {
+        auto owed = runner_.slots_.QueueOwed(s.slot, native);
+        wrote = wrote || owed.wrote;
+        if (!owed.result) {
+          if (owed.wrote || owed.result.error().unknown)
+            frame.prefix_partial[frame.prefix_partial_count++] = s.slot;
+          failure = owed.result.error().detail;
+          unknown = owed.result.error().unknown;
+          if (unknown) return sc::JobResult::kUnknown;
+          return wrote ? sc::JobResult::kFailed : sc::JobResult::kNotStarted;
+        }
+        frame.prefix_complete[frame.prefix_complete_count++] = s.slot;
+      }
+      return std::nullopt;
+    }
+    const auto is_batched = [&](std::uint32_t slot) {
+      for (std::size_t i = 0; i < frame.batched_commit_count; ++i) {
+        if (frame.batched_commit_slots[i] == slot) return true;
+      }
+      return false;
+    };
+    std::array<std::uint32_t, Frame::kOwners> batched_started{};
+    std::size_t batched_started_count = 0;
+    for (const pl::Segment& s : shape.segments) {
+      const bool batched = is_batched(s.slot);
+      auto owed = runner_.slots_.QueueOwedExcluding(s.slot, frame.batched_commit_stage, native,
+                                                    /*mark_borrowed=*/!batched);
+      wrote = wrote || owed.wrote;
+      if (!owed.result) {
+        for (std::size_t i = 0; i < batched_started_count; ++i) {
+          frame.prefix_partial[frame.prefix_partial_count++] = batched_started[i];
+        }
+        if (owed.wrote || owed.result.error().unknown)
+          frame.prefix_partial[frame.prefix_partial_count++] = s.slot;
+        failure = owed.result.error().detail;
+        unknown = owed.result.error().unknown;
+        if (unknown) return sc::JobResult::kUnknown;
+        return wrote ? sc::JobResult::kFailed : sc::JobResult::kNotStarted;
+      }
+      if (batched) {
+        if (owed.wrote) batched_started[batched_started_count++] = s.slot;
+      } else {
+        frame.prefix_complete[frame.prefix_complete_count++] = s.slot;
+      }
+    }
+    auto committed = runner_.QueueBatchedCommit(frame.batched_commit_stage, native);
+    if (!committed) {
+      for (std::size_t i = 0; i < frame.batched_commit_count; ++i) {
+        if (wrote || committed.error().unknown) {
+          frame.prefix_partial[frame.prefix_partial_count++] = frame.batched_commit_slots[i];
+        }
+      }
+      failure = committed.error().detail;
+      unknown = committed.error().unknown;
+      if (unknown) return sc::JobResult::kUnknown;
+      return wrote ? sc::JobResult::kFailed : sc::JobResult::kNotStarted;
+    }
+    wrote = true;
+    for (std::size_t i = 0; i < frame.batched_commit_count; ++i) {
+      const std::uint32_t slot = frame.batched_commit_slots[i];
+      runner_.slots_.FinishBatchedCommit(slot, frame.batched_commit_stage);
+      frame.prefix_complete[frame.prefix_complete_count++] = slot;
+    }
+    return std::nullopt;
+  };
   if (can_bootstrap_pipeline) {
     auto& params0 = runner_.pipe_host_ctrl_->params[0];
     params0 = providers::ConditionalRelayParams{};
@@ -2375,21 +2473,7 @@ void StepTransaction::Queue(Frame& frame) {
         runner_.slots_.execution(),
         [&](providers::NativeStream native) {
           const providers::ScopedSubmitRegion submit_guard;
-          for (const pl::Segment& s : shape.segments) {
-            auto owed = runner_.slots_.QueueOwed(s.slot, native);
-            wrote = wrote || owed.wrote;
-            if (!owed.result) {
-              if (owed.wrote || owed.result.error().unknown)
-                frame.prefix_partial[frame.prefix_partial_count++] = s.slot;
-              failure = owed.result.error().detail;
-              unknown = owed.result.error().unknown;
-              return [&]() {
-                if (unknown) return sc::JobResult::kUnknown;
-                return wrote ? sc::JobResult::kFailed : sc::JobResult::kNotStarted;
-              }();
-            }
-            frame.prefix_complete[frame.prefix_complete_count++] = s.slot;
-          }
+          if (const auto failed = queue_all_owed(native)) return *failed;
           const StepQueued q = frame.execution.QueueConditional(
               runs, frame.input_copies(), frame.execution.staging(), &params0,
               runner_.pipe_dev_ctrl_.base, *outputs, runner_.pipe_dev_ctrl_.base + 512,
@@ -2437,21 +2521,7 @@ void StepTransaction::Queue(Frame& frame) {
         }
         // What the owners' states owe (a verify's restore and commit)
         // before this step's own work.
-        for (const pl::Segment& s : shape.segments) {
-          auto owed = runner_.slots_.QueueOwed(s.slot, native);
-          wrote = wrote || owed.wrote;
-          if (!owed.result) {
-            if (owed.wrote || owed.result.error().unknown)
-              frame.prefix_partial[frame.prefix_partial_count++] = s.slot;
-            failure = owed.result.error().detail;
-            unknown = owed.result.error().unknown;
-            return [&]() {
-              if (unknown) return sc::JobResult::kUnknown;
-              return wrote ? sc::JobResult::kFailed : sc::JobResult::kNotStarted;
-            }();
-          }
-          frame.prefix_complete[frame.prefix_complete_count++] = s.slot;
-        }
+        if (const auto failed = queue_all_owed(native)) return *failed;
         for (Saving& sv : saving) {
           // Nothing to save (what it writes truncates, or a commit rebuilds
           // it): undone whole by nothing.
@@ -3378,9 +3448,37 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
           .fallback = false, .refusal = {.what = recorded.error(), .slot = slot}});
     }
   }
+  std::uint16_t batched_commit_stage = std::numeric_limits<std::uint16_t>::max();
+  std::array<std::uint32_t, Frame::kOwners> batched_commit_slots{};
+  std::size_t batched_commit_count = 0;
+  if (seg_count >= 2) {
+    for (std::uint16_t st = 0; st < static_cast<std::uint16_t>(runner.slots_.stages()); ++st) {
+      if (!runner.CanBatchCommit(st)) continue;
+      std::array<ModelRunner::CommitItem, Frame::kOwners> items{};
+      std::size_t count = 0;
+      for (std::size_t s = 0; s < seg_count; ++s) {
+        const std::uint32_t slot = passes[0].shape.segments[s].slot;
+        const std::uint32_t keep = runner.slots_.OwedCommitKeep(slot, st);
+        if (keep != 0) items[count++] = {.slot = slot, .keep = keep};
+      }
+      if (count >= 2) {
+        if (auto prepared = runner.PrepareBatchedCommit(st, std::span(items).first(count));
+            !prepared) {
+          return std::unexpected(ChainedDraftError{
+              .fallback = false,
+              .refusal = {.what = prepared.error(), .clean = !runner.slots_.faulted()}});
+        }
+        batched_commit_stage = st;
+        batched_commit_count = count;
+        for (std::size_t i = 0; i < count; ++i) batched_commit_slots[i] = items[i].slot;
+        break;
+      }
+    }
+  }
   for (std::size_t s = 0; s < seg_count; ++s) {
     const std::uint32_t slot = passes[0].shape.segments[s].slot;
-    if (auto prepared = runner.slots_.PrepareOwed(slot); !prepared) {
+    if (auto prepared = runner.slots_.PrepareOwedExcluding(slot, batched_commit_stage);
+        !prepared) {
       return std::unexpected(ChainedDraftError{
           .fallback = false,
           .refusal = {.what = prepared.error(),
@@ -3411,20 +3509,75 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
         std::optional<providers::ScopedSubmitRegion> submit_guard;
         if (!any_capture) submit_guard.emplace();
 
-        for (const pl::Segment& s : passes[0].shape.segments) {
-          auto owed = runner.slots_.QueueOwed(s.slot, native);
-          wrote = wrote || owed.wrote;
-          if (!owed.result) {
-            if (owed.wrote || owed.result.error().unknown)
-              prefix_partial[prefix_partial_count++] = s.slot;
-            failure = owed.result.error().detail;
-            unknown = owed.result.error().unknown;
+        if (batched_commit_count == 0) {
+          for (const pl::Segment& s : passes[0].shape.segments) {
+            auto owed = runner.slots_.QueueOwed(s.slot, native);
+            wrote = wrote || owed.wrote;
+            if (!owed.result) {
+              if (owed.wrote || owed.result.error().unknown)
+                prefix_partial[prefix_partial_count++] = s.slot;
+              failure = owed.result.error().detail;
+              unknown = owed.result.error().unknown;
+              return [&]() {
+                if (unknown) return sc::JobResult::kUnknown;
+                return wrote ? sc::JobResult::kFailed : sc::JobResult::kNotStarted;
+              }();
+            }
+            prefix_complete[prefix_complete_count++] = s.slot;
+          }
+        } else {
+          const auto is_batched = [&](std::uint32_t slot) {
+            for (std::size_t i = 0; i < batched_commit_count; ++i) {
+              if (batched_commit_slots[i] == slot) return true;
+            }
+            return false;
+          };
+          std::array<std::uint32_t, Frame::kOwners> batched_started{};
+          std::size_t batched_started_count = 0;
+          for (const pl::Segment& s : passes[0].shape.segments) {
+            const bool batched = is_batched(s.slot);
+            auto owed = runner.slots_.QueueOwedExcluding(s.slot, batched_commit_stage, native,
+                                                         /*mark_borrowed=*/!batched);
+            wrote = wrote || owed.wrote;
+            if (!owed.result) {
+              for (std::size_t i = 0; i < batched_started_count; ++i) {
+                prefix_partial[prefix_partial_count++] = batched_started[i];
+              }
+              if (owed.wrote || owed.result.error().unknown)
+                prefix_partial[prefix_partial_count++] = s.slot;
+              failure = owed.result.error().detail;
+              unknown = owed.result.error().unknown;
+              return [&]() {
+                if (unknown) return sc::JobResult::kUnknown;
+                return wrote ? sc::JobResult::kFailed : sc::JobResult::kNotStarted;
+              }();
+            }
+            if (batched) {
+              if (owed.wrote) batched_started[batched_started_count++] = s.slot;
+            } else {
+              prefix_complete[prefix_complete_count++] = s.slot;
+            }
+          }
+          auto committed = runner.QueueBatchedCommit(batched_commit_stage, native);
+          if (!committed) {
+            for (std::size_t i = 0; i < batched_commit_count; ++i) {
+              if (wrote || committed.error().unknown) {
+                prefix_partial[prefix_partial_count++] = batched_commit_slots[i];
+              }
+            }
+            failure = committed.error().detail;
+            unknown = committed.error().unknown;
             return [&]() {
               if (unknown) return sc::JobResult::kUnknown;
               return wrote ? sc::JobResult::kFailed : sc::JobResult::kNotStarted;
             }();
           }
-          prefix_complete[prefix_complete_count++] = s.slot;
+          wrote = true;
+          for (std::size_t i = 0; i < batched_commit_count; ++i) {
+            const std::uint32_t slot = batched_commit_slots[i];
+            runner.slots_.FinishBatchedCommit(slot, batched_commit_stage);
+            prefix_complete[prefix_complete_count++] = slot;
+          }
         }
 
         const Copies empty_inputs;

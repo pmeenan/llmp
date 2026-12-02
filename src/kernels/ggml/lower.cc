@@ -7940,6 +7940,8 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kGdnStep:
     case FusedKind::kGdnOwnersConv:
     case FusedKind::kGdnOwnersStep:
+    case FusedKind::kGdnOwnersCommitHist:
+    case FusedKind::kGdnOwnersCommitStep:
     case FusedKind::kMlaKvPrep:
     case FusedKind::kGdnChunk:
     case FusedKind::kGdnGates:
@@ -9066,12 +9068,15 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       std::array<ggml_tensor*, ir::kGdnOwnersMax> histories{};
       if (owners == 0 || owners > histories.size()) return Refused("an owner cohort of 1 to 7");
       for (std::size_t o = 0; o < owners; ++o) histories[o] = src(3 + o);
-      ggml_tensor* t = GdnOwnersConv(c_, src(0), src(1), std::span(histories).first(owners),
-                                     p.conv.qk_channels, p.conv.head, p.conv.eps, p.conv.scale);
+      ggml_tensor* t =
+          GdnOwnersConv(c_, src(0), src(1), std::span(histories).first(owners), p.conv.qk_channels,
+                        p.conv.head, p.conv.eps, p.conv.scale, !p.read_only);
       if (!t) return Refused("an owner cohort's convolution beyond its node");
       Node(t, id);
       set(0, t);
-      for (std::size_t o = 0; o < owners; ++o) stores_[histories[o]] = t;
+      if (!p.read_only) {
+        for (std::size_t o = 0; o < owners; ++o) stores_[histories[o]] = t;
+      }
       return {};
     }
     case FusedKind::kMlaKvPrep: {
@@ -9115,11 +9120,47 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       if (owners == 0 || owners > states.size()) return Refused("an owner cohort of 1 to 7");
       for (std::size_t o = 0; o < owners; ++o) states[o] = src(4 + o);
       ggml_tensor* t = GdnOwnersStep(c_, src(0), src(1), src(2), std::span(states).first(owners),
-                                     p.k_heads, p.grouped);
+                                     p.k_heads, p.grouped, !p.read_only);
       if (!t) return Refused("an owner cohort's recurrence beyond its node");
       Node(t, id);
       set(0, t);
-      for (std::size_t o = 0; o < owners; ++o) stores_[states[o]] = t;
+      if (!p.read_only) {
+        for (std::size_t o = 0; o < owners; ++o) stores_[states[o]] = t;
+      }
+      return {};
+    }
+    case FusedKind::kGdnOwnersCommitHist: {
+      const auto p = n.Params<ir::GdnOwnersCommitHistParams>();
+      const std::size_t owners = p.owners;
+      if (owners == 0 || owners > ir::kGdnOwnersCommitHistMax || n.nsrc != 1 + (2 * owners)) {
+        return Refused("gdn_owners_commit_hist expects 1 to 5 owners");
+      }
+      std::array<ggml_tensor*, 2 * ir::kGdnOwnersCommitHistMax> pairs{};
+      for (std::size_t i = 0; i < 2 * owners; ++i) pairs[i] = src(1 + i);
+      ggml_tensor* t =
+          GdnOwnersCommitHist(c_, src(0), std::span(pairs).first(2 * owners), p.max_rows,
+                              p.first_owner, p.taps);
+      if (!t) return Refused("gdn_owners_commit_hist node creation failed");
+      Node(t, id);
+      set(0, t);
+      for (std::size_t o = 0; o < owners; ++o) stores_[pairs[2 * o]] = t;
+      return {};
+    }
+    case FusedKind::kGdnOwnersCommitStep: {
+      const auto p = n.Params<ir::GdnOwnersCommitStepParams>();
+      const std::size_t owners = p.owners;
+      if (owners == 0 || owners > ir::kGdnOwnersCommitStepMax || n.nsrc != 1 + (4 * owners)) {
+        return Refused("gdn_owners_commit_step expects 1 to 2 owners");
+      }
+      std::array<ggml_tensor*, 4 * ir::kGdnOwnersCommitStepMax> quads{};
+      for (std::size_t i = 0; i < 4 * owners; ++i) quads[i] = src(1 + i);
+      ggml_tensor* t =
+          GdnOwnersCommitStep(c_, src(0), std::span(quads).first(4 * owners), p.k_heads,
+                              p.max_rows, p.first_owner, p.grouped);
+      if (!t) return Refused("gdn_owners_commit_step node creation failed");
+      Node(t, id);
+      set(0, t);
+      for (std::size_t o = 0; o < owners; ++o) stores_[quads[4 * o]] = t;
       return {};
     }
     case FusedKind::kGdnGates:
@@ -10870,6 +10911,12 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
             break;
           case LlmpOp::kGdnOwnersStep:
             valid = CheckGdnOwnersStep(node);
+            break;
+          case LlmpOp::kGdnOwnersCommitHist:
+            valid = CheckGdnOwnersCommitHist(node);
+            break;
+          case LlmpOp::kGdnOwnersCommitStep:
+            valid = CheckGdnOwnersCommitStep(node);
             break;
           case LlmpOp::kQ16_0Decode:
             valid = CheckQ16_0Decode(node);

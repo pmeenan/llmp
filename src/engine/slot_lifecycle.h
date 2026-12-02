@@ -439,11 +439,16 @@ class SlotLifecycle {
   // alive across prepare/queue/retirement; private control staging cannot
   // be reused until CompleteOwed. All stages' numeric work precedes controls.
   Status PrepareOwed(std::uint32_t index);
+  std::uint32_t OwedCommitKeep(std::uint32_t index, std::uint16_t stage) const;
+  Status PrepareOwedExcluding(std::uint32_t index, std::uint16_t skip_stage);
   struct OwedQueued {
     LiveState::Queued result;
     bool wrote = false;
   };
   OwedQueued QueueOwed(std::uint32_t index, providers::NativeStream stream);
+  OwedQueued QueueOwedExcluding(std::uint32_t index, std::uint16_t skip_stage,
+                                providers::NativeStream stream, bool mark_borrowed = true);
+  void FinishBatchedCommit(std::uint32_t index, std::uint16_t stage);
   Status CompleteOwed(std::uint32_t index, bool success,
                       CopyRetirement retirement = CopyRetirement::kProven);
   // Prevalidate every completed consumer/owner before publishing any mirror.
