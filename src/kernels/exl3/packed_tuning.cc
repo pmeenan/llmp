@@ -231,11 +231,18 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
     if (tile16 != 0 && kTileM[at] == 16 && shape != tile16) continue;
     // The 32/48/64-row tiles only where the caller accepts a row-dependent
     // plan (row_tiles), and only once a tile replaces at least two 16-row
-    // passes (upstream's exl3_gemm_shape_compat).
+    // passes (upstream's exl3_gemm_shape_compat). Shapes 8 and 9 (K=16,
+    // 2 CTAs/SM, 1-bar mainloop) are enabled on Blackwell (arch >= 120).
     if (kTileM[at] > 16 && (!row_tiles || rows <= kTileM[at] / 2)) continue;
+    if (shape >= 8 && (capacity.arch < 120 || counts[at - 1] < 2 * capacity.sms)) continue;
     const int slices = (k / kTileK[at]) * (n / kTileN[at]);
-    const int concurrency = (multi && counts[at - 1] >= 2 && slices >= counts[at - 1] / 2) ? 2 : 1;
-    const int blocks = std::min({counts[at - 1] / concurrency, slices, INT32_MAX / slices});
+    // Cap 16-row decode tiles at 1 CTA/SM so exact SMEM does not double split-K
+    // lock/partial-reduction traffic on bandwidth-bound decode; multi-row prefill
+    // tiles (Shapes 8/9) use full 2-CTA/SM occupancy with parallel M-slabs.
+    const int max_resident =
+        kTileM[at] == 16 ? std::min(counts[at - 1], capacity.sms) : counts[at - 1];
+    const int concurrency = (multi && max_resident >= 2 && slices >= max_resident / 2) ? 2 : 1;
+    const int blocks = std::min({max_resident / concurrency, slices, INT32_MAX / slices});
     if (blocks <= 0) continue;
     // Every pass over the rows reads and decodes the whole weight matrix
     // again. A pass of a 32/48/64-row tile measured no slower than a 16-row
@@ -272,7 +279,9 @@ std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(format::Codebook 
   const auto& counts =
       capacity
           .multi[output == Output::kF32 ? 1 : 0][static_cast<std::size_t>(rate - rates.begin())];
-  const int concurrency = (counts[at - 1] >= 2 && slices >= counts[at - 1] / 2) ? 2 : 1;
+  const int max_resident =
+      kTileM[at] == 16 ? std::min(counts[at - 1], capacity.sms) : counts[at - 1];
+  const int concurrency = (max_resident >= 2 && slices >= max_resident / 2) ? 2 : 1;
   return MultiGemmPlan{r->shape, r->blocks, concurrency};
 }
 
@@ -334,7 +343,7 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
       }
     }
     if (!all_div) continue;
-    const int resident = counts[at - 1];
+    const int resident = std::min(counts[at - 1], capacity.sms);
     const int area = kTileK[at] * kTileN[at];
 
     for (const int target_w : candidates) {

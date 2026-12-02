@@ -60,7 +60,7 @@ constexpr std::array<RecordedKernel, 14> kRecorded{{
 }};
 
 // The threads per block each shape launches with (EXL3_GEMM_BLOCKDIM).
-constexpr std::array<int, 8> kBlockDim{EXL3_GEMM_BLOCKDIM};
+constexpr std::array<int, 10> kBlockDim{EXL3_GEMM_BLOCKDIM};
 
 bool HaveDevice() {
   int count = 0;

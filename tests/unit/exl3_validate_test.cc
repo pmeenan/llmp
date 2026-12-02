@@ -223,6 +223,42 @@ TEST(Exl3ValidateTest, DefaultPlansTakeRowTilesOnlyWhenAsked) {
   EXPECT_EQ(multi_c4->shape, 3);
   EXPECT_EQ(multi_c4->blocks, 24);
   EXPECT_EQ(multi_c4->concurrency, 2);
+
+  // On Blackwell (arch >= 120), Shapes 8 (32x16x128) and 9 (64x16x128) win
+  // prefill (row_tiles=true) when they achieve 2 CTAs/SM (96 co-resident
+  // blocks), while row_tiles=false and arch < 120 keep Shapes 1..7.
+  exl3::PackedCapacity cap2 = capacity;
+  for (auto& output : cap2.gemm) {
+    for (auto& rate : output) {
+      rate[7] = 96;
+      rate[8] = 96;
+    }
+  }
+  const auto p32 = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, cap2, 32, 5376, 5376, 2,
+                                         exl3::Output::kF16, false, true, true);
+  ASSERT_TRUE(p32.has_value());
+  EXPECT_EQ(p32->shape, 8);
+  EXPECT_EQ(p32->blocks, 96);
+  const auto p64 = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, cap2, 64, 5376, 5376, 2,
+                                         exl3::Output::kF16, false, true, true);
+  ASSERT_TRUE(p64.has_value());
+  EXPECT_EQ(p64->shape, 9);
+  EXPECT_EQ(p64->blocks, 96);
+  const auto p512 = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, cap2, 512, 5376, 5376, 2,
+                                          exl3::Output::kF16, false, true, true);
+  ASSERT_TRUE(p512.has_value());
+  EXPECT_EQ(p512->shape, 9);
+  EXPECT_EQ(p512->blocks, 96);
+  const auto p16 = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, cap2, 16, 5376, 5376, 2,
+                                         exl3::Output::kF16, false, true, true);
+  ASSERT_TRUE(p16.has_value());
+  EXPECT_LE(exl3::kTileM.at(static_cast<std::size_t>(p16->shape)), 16);
+  exl3::PackedCapacity cap2_sm86 = cap2;
+  cap2_sm86.arch = 86;
+  const auto p512_sm86 = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, cap2_sm86, 512, 5376,
+                                               5376, 2, exl3::Output::kF16, false, true, true);
+  ASSERT_TRUE(p512_sm86.has_value());
+  EXPECT_EQ(p512_sm86->shape, 7);
 }
 
 // The 16-row tile of a single product (D2f-1c, X3K2): the largest tile with
@@ -1148,5 +1184,22 @@ TEST(Exl3ValidateTest, CheckSiblingGemmValidatesOperandsAndRejectsInvalid) {
   auto bad_tables = o;
   bad_tables.tables += 4;
   EXPECT_FALSE(exl3::CheckSiblingGemm(bad_tables, *plan, kCoresident, kLocks).has_value());
+}
+
+TEST(Exl3ValidateTest, DefaultMultiGemmPlanMatchesCappedTile16Concurrency) {
+  exl3::PackedCapacity capacity{.arch = 121, .sms = 48};
+  for (auto& output : capacity.gemm)
+    for (auto& rate : output) rate.fill(96);
+  capacity.multi = capacity.gemm;
+  // With k=1024, n=128 on shape 2 (tile 16x32x128): slices = 32, which lies in
+  // [sms / 2, counts / 2) = [24, 48). DefaultGemmPlan caps 16-row decode tiles
+  // at 1 CTA/SM (max_resident = 48) and picks concurrency = 2, blocks = 24;
+  // DefaultMultiGemmPlan must agree on concurrency = 2.
+  const auto p = exl3::DefaultMultiGemmPlan(llmp::format::Codebook::kMcg, capacity, 1, 1024, 128, 4,
+                                            exl3::Output::kF16, false, false);
+  ASSERT_TRUE(p.has_value()) << p.error();
+  EXPECT_EQ(exl3::kTileM.at(static_cast<std::size_t>(p->shape)), 16);
+  EXPECT_EQ(p->concurrency, 2);
+  EXPECT_EQ(p->blocks, 24);
 }
 }  // namespace

@@ -32,7 +32,7 @@ using llmp::tests::exl3::kShapes;
 using llmp::tests::exl3::RateTables;
 
 TEST(Exl3KernelTablesTest, EveryRateHasAKernelPerShape) {
-  static_assert(kShapes == 7);
+  static_assert(kShapes == 9);
   for (const RateTables& rate : kRates) {
     SCOPED_TRACE("K=" + std::to_string(rate.bits));
     EXPECT_EQ(rate.gemm_fp16[0], nullptr);
@@ -47,8 +47,8 @@ TEST(Exl3KernelTablesTest, EveryRateHasAKernelPerShape) {
       EXPECT_NE(rate.mgemm_fp32[shape], nullptr);
     }
   }
-  // Compiled rates x 7 shapes x {GEMM, multi-GEMM} x {FP16, FP32}, all distinct.
-  EXPECT_EQ(AllKernels().size(), kRates.size() * 28U);
+  // Compiled rates x 9 shapes x {GEMM, multi-GEMM} x {FP16, FP32}, all distinct.
+  EXPECT_EQ(AllKernels().size(), kRates.size() * 36U);
 }
 
 TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
@@ -145,15 +145,27 @@ TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
 TEST(Exl3KernelTablesTest, TheHostChecksUseTheHeadersConstants) {
   namespace e = llmp::kernels::exl3;
   EXPECT_EQ(e::kShapes, EXL3_GEMM_NUM_SHAPES);
-  constexpr std::array<int, 8> kTileM{EXL3_GEMM_TILESIZE_M};
-  constexpr std::array<int, 8> kTileK{EXL3_GEMM_TILESIZE_K};
-  constexpr std::array<int, 8> kTileN{EXL3_GEMM_TILESIZE_N};
-  constexpr std::array<int, 8> kBlockDim{EXL3_GEMM_BLOCKDIM};
+  constexpr std::array<int, 10> kTileM{EXL3_GEMM_TILESIZE_M};
+  constexpr std::array<int, 10> kTileK{EXL3_GEMM_TILESIZE_K};
+  constexpr std::array<int, 10> kTileN{EXL3_GEMM_TILESIZE_N};
+  constexpr std::array<int, 10> kBlockDim{EXL3_GEMM_BLOCKDIM};
   EXPECT_EQ(e::kTileM, kTileM);
   EXPECT_EQ(e::kTileK, kTileK);
   EXPECT_EQ(e::kTileN, kTileN);
   EXPECT_EQ(e::kBlockDim, kBlockDim);
   EXPECT_EQ(e::kGemmSharedMemory, llmp_exl3::GemmSharedMemory());
+  for (int shape = 1; shape <= kShapes; ++shape) {
+    for (int bits = 1; bits <= 8; ++bits) {
+      const int gemm_smem = llmp_exl3::GemmShapeSharedMemory(shape, bits, false, true);
+      const int mgemm_smem = llmp_exl3::GemmShapeSharedMemory(shape, bits, false, false);
+      EXPECT_GT(gemm_smem, 0);
+      EXPECT_LE(gemm_smem, e::kGemmSharedMemory);
+      EXPECT_GT(mgemm_smem, 0);
+      EXPECT_LE(mgemm_smem, gemm_smem);
+    }
+  }
+  EXPECT_EQ(llmp_exl3::GemmShapeSharedMemory(0, 4, false, true), 0);
+  EXPECT_EQ(llmp_exl3::GemmShapeSharedMemory(kShapes + 1, 4, false, true), 0);
   EXPECT_EQ(e::kGemvMaxRows, llmp_exl3::GemvMaxRows());
   EXPECT_EQ(e::kLockBytes, (MAX_TILES_C + (MAX_BARRIERS * 2) + MOE_SCHED_INTS) * sizeof(int));
 }

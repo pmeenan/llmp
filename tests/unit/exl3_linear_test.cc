@@ -1146,14 +1146,10 @@ TEST_F(Exl3LinearTest, SiblingGemmMatchesSeparateGemmsForTwoAndThreeSiblings) {
     sib.m = rows;
     std::vector<std::uint64_t> ref_ys(count);
     const int elem_bytes = output == Output::kF32 ? 4 : 2;
-    const int sms =
-        launch->MultiGemmCoresident(llmp::format::Codebook::kMcg, kBits, 1, output).value();
-    exl3::PackedCapacity capacity{.arch = 121, .sms = sms};
-    for (auto& out_cap : capacity.gemm)
-      for (auto& rate_cap : out_cap) rate_cap.fill(sms);
-    capacity.multi = capacity.gemm;
-    const auto plan = exl3::DefaultSiblingPlan(llmp::format::Codebook::kMcg, capacity, rows, kK, ns,
-                                               kBits, output);
+    const auto capacity = exl3::QueryPackedCapacity(0);
+    ASSERT_TRUE(capacity.has_value()) << capacity.error();
+    const auto plan = exl3::DefaultSiblingPlan(llmp::format::Codebook::kMcg, *capacity, rows, kK,
+                                               ns, kBits, output);
     ASSERT_TRUE(plan.has_value()) << plan.error();
     for (std::size_t i = 0; i < count; ++i) {
       sib.weights[i] = Linear(Placement::kCudaMalloc, 400 + i, kK, ns[i]);

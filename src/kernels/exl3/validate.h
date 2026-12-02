@@ -49,16 +49,19 @@ struct KernelFailure {
 // exl3_gemm_inner.cuh, exl3_gemv_kernel.cuh, exl3_devctx.cuh), for the
 // checks in every profile; a CUDA-profile test holds them to the headers
 // (unit.Exl3KernelTablesTest).
-inline constexpr int kShapes = 7;  // EXL3_GEMM_NUM_SHAPES
+inline constexpr int kShapes = 9;  // EXL3_GEMM_NUM_SHAPES
 // Indexed by tile shape; index 0 is upstream's unused slot. Shapes 1 to 4
-// take 16 rows per pass of the weights; 5 to 7 take 32, 48 and 64 rows, every
-// row of a tile sharing each decoded weight fragment (upstream 3bbc777).
-inline constexpr std::array<int, 8> kTileM{0, 16, 16, 16, 16, 32, 48, 64};  // EXL3_GEMM_TILESIZE_M
-inline constexpr std::array<int, 8> kTileK{0, 16, 32, 32, 16, 32, 32, 32};  // EXL3_GEMM_TILESIZE_K
-inline constexpr std::array<int, 8> kTileN{0,   128, 128, 256,
-                                           512, 128, 128, 128};  // EXL3_GEMM_TILESIZE_N
-inline constexpr std::array<int, 8> kBlockDim{0,   256, 512, 512,
-                                              256, 512, 512, 512};  // EXL3_GEMM_BLOCKDIM
+// take 16 rows per pass of the weights; 5 to 7 take 32, 48 and 64 rows at
+// K=32 (upstream 3bbc777); 8 and 9 take 32 and 64 rows at K=16 (256 threads,
+// 2 CTAs/SM, 1-barrier mainloop; Wave 9).
+inline constexpr std::array<int, 10> kTileM{0,  16, 16, 16, 16,
+                                            32, 48, 64, 32, 64};  // EXL3_GEMM_TILESIZE_M
+inline constexpr std::array<int, 10> kTileK{0,  16, 32, 32, 16,
+                                            32, 32, 32, 16, 16};  // EXL3_GEMM_TILESIZE_K
+inline constexpr std::array<int, 10> kTileN{0,   128, 128, 256, 512,
+                                            128, 128, 128, 128, 128};  // EXL3_GEMM_TILESIZE_N
+inline constexpr std::array<int, 10> kBlockDim{0,   256, 512, 512, 256,
+                                               512, 512, 512, 256, 256};  // EXL3_GEMM_BLOCKDIM
 inline constexpr int kGemmSharedMemory = 90 * 1024;                 // SMEM_MAX
 inline constexpr int kGemvMaxRows = 8;                              // EXL3_GEMV_MAX_M
 // The device context's lock slots: MAX_TILES_C split-K locks, then

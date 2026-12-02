@@ -1,0 +1,378 @@
+M3.7 Wave 9 Slice 4 dense EXL3 prefill optimization (D-107, shared across all EXL3 models):
+
+1. Unlock FSTAGE_1BAR single-barrier mainloop for shmem_out_had == true on multi-row
+   prefill tiles (TILEBLOCKS_M > 1; sh_c is allocated strictly after sh_a + sh_b) and skip
+   barrier_acquire/barrier_release when ksplit == 1 (first && last, zero lock atomics) on
+   TILEBLOCKS_M > 1, preserving TILEBLOCKS_M == 1 codegen and register counts bit-for-bit.
+2. Append TILESIZE_K=16, SH_STAGES=4, FRAG_STAGES=3 (256 threads, TILEBLOCKS_K=1,
+   __launch_bounds__(256, 2) via exl3_{gemm,mgemm}_kernel_2cta) prefill Shapes 8
+   (32x16x128) and 9 (64x16x128) in exl3_kernel_map.cuh while keeping Shapes 1..7 untouched.
+3. Add parallel M-slabs (m_par = min(gridDim.x / tiles_n, m_slabs) >= 2, ksplit = 1) for
+   TILESIZE_M > 16 in exl3_gemm_kernel, eliminating split-K locks and inter-slab grid.sync()
+   drains while keeping TILESIZE_M == 16 row-invariant (D-092).
+4. Expose exact per-shape dynamic SMEM via llmp_exl3::GemmShapeSharedMemory().
+
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
+index f02ccf2..6c4105f 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
+@@ -34,7 +34,9 @@ void exl3_gemm_kernel_inner
+     const int size_n,
+     int* __restrict__ locks,
+     const half* post_scale,
+-    int size_n_stride = 0     // full width of B and C when computing a column slice (0: = size_n)
++    int size_n_stride = 0,    // full width of B and C when computing a column slice (0: = size_n)
++    int slice_id = -1,        // override blockIdx.x for slice partitioning (-1: use blockIdx.x)
++    int slice_count = 0       // override gridDim.x for slice partitioning (0: use gridDim.x)
+ )
+ {
+     const int TILEBLOCKS_M = TILESIZE_M / 16;
+@@ -104,9 +106,31 @@ void exl3_gemm_kernel_inner
+     int blocks_n = tiles_n * TILEBLOCKS_N;
+ 
+     // Start and end index of current slice, must span at least one tile
+-    int num_slices = gridDim.x;
+-    int slice_beg = tiles_k * tiles_n * blockIdx.x / num_slices;
+-    int slice_end = tiles_k * tiles_n * (blockIdx.x + 1) / num_slices;
++    int slice_beg;
++    int slice_end;
++    if constexpr (TILEBLOCKS_M > 1)
++    {
++        int num_slices = slice_count > 0 ? slice_count : (int) gridDim.x;
++        int my_slice = slice_id >= 0 ? slice_id : (int) blockIdx.x;
++        if (num_slices == tiles_n)
++        {
++            slice_beg = tiles_k * my_slice;
++            slice_end = tiles_k * (my_slice + 1);
++        }
++        else
++        {
++            slice_beg = tiles_k * tiles_n * my_slice / num_slices;
++            slice_end = tiles_k * tiles_n * (my_slice + 1) / num_slices;
++        }
++    }
++    else
++    {
++        (void) slice_id;
++        (void) slice_count;
++        int num_slices = gridDim.x;
++        slice_beg = tiles_k * tiles_n * blockIdx.x / num_slices;
++        slice_end = tiles_k * tiles_n * (blockIdx.x + 1) / num_slices;
++    }
+     int slice_len = slice_end - slice_beg;
+     if (slice_len < 1) return;
+ 
+@@ -868,12 +892,19 @@ void exl3_gemm_kernel_inner
+         // free to proceed to the next column right away
+         int lock_i = tiles_k - slice2_k - 1;
+         int lock_d = slice2_k - slice2_k0 + 1;
+-        int* lock = &locks[slice_m * blocks_n + slice2_n];
+-
+-        barrier_acquire(lock, lock_i);
+-
+         bool first = lock_i == 0;
+         bool last = lock_i + lock_d == tiles_k;
++        const bool need_lock = (TILEBLOCKS_M == 1) || !(first && last);
++        int* lock = &locks[slice_m * blocks_n + slice2_n];
++
++        if (need_lock)
++        {
++            barrier_acquire(lock, lock_i);
++        }
++        else if constexpr (TILEBLOCKS_K > 1)
++        {
++            __syncthreads();
++        }
+ 
+         // Second and subsequent threadblocks in column read back the intermediate sum from global memory
+         if (!sub_k && !first)
+@@ -903,7 +934,14 @@ void exl3_gemm_kernel_inner
+                 output_had_sh_gl();
+         }
+ 
+-        barrier_release(lock, lock_d, last);
++        if (need_lock)
++        {
++            barrier_release(lock, lock_d, last);
++        }
++        else if constexpr (shmem_out_had || TILEBLOCKS_K > 1)
++        {
++            if (slice2_iters > 1) __syncthreads();
++        }
+ 
+         clear_frag_c();
+     };
+@@ -946,11 +984,12 @@ void exl3_gemm_kernel_inner
+         }
+     };
+ 
+-    // Single-barrier mainloop when TILEBLOCKS_K == 1, SH_STAGES >= 4, FRAG_STAGES == 2 and !shmem_out_had:
+-    // with 4 SMEM stages and 2 cp.async loads in flight, async_load_gl writes stage (rd + 2) mod 4,
+-    // so the single __syncthreads() after cp_async_wait<1>() both makes the next stage visible and
+-    // ensures all threads finished reading the stage that will be overwritten 2 iterations later.
+-    if constexpr (TILEBLOCKS_K == 1 && SH_STAGES >= 4 && (FRAG_STAGES == 2 || FRAG_STAGES == 3) && !shmem_out_had)
++    // Single-barrier mainloop when TILEBLOCKS_K == 1, SH_STAGES >= 4, FRAG_STAGES in {2, 3},
++    // for !shmem_out_had (MoE) or TILEBLOCKS_M > 1 (dense prefill Shapes 8/9; TILEBLOCKS_M == 1
++    // keeps the original mainloop so Shape 4 register counts stay unchanged).
++    // sh_c is allocated strictly after sh_a + sh_b (disjoint memory) and only touched in reduce().
++    if constexpr (TILEBLOCKS_K == 1 && SH_STAGES >= 4 && (FRAG_STAGES == 2 || FRAG_STAGES == 3) &&
++                  (!shmem_out_had || TILEBLOCKS_M > 1))
+     {
+         async_load_gl();
+         async_load_gl();
+@@ -986,6 +1025,7 @@ void exl3_gemm_kernel_inner
+                 FSTAGE_1BAR(0, 2);
+             }
+         }
++        cp_async_wait<0>();
+         #undef FSTAGE_1BAR
+     }
+     else
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh
+index aab9043..d12db23 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh
+@@ -21,8 +21,8 @@
+ #endif
+ 
+ template<EXL3_GEMM_T_ARGS>
+-__global__ __launch_bounds__(EXL3_GEMM_BASE_THREADS * TILESIZE_K / 16)
+-void exl3_gemm_kernel(EXL3_GEMM_ARGS)
++__device__ __forceinline__
++void exl3_gemm_kernel_body(EXL3_GEMM_ARGS)
+ {
+     auto grid = cg::this_grid();
+ 
+@@ -45,6 +45,40 @@ void exl3_gemm_kernel(EXL3_GEMM_ARGS)
+         A = A_had;
+     }
+ 
++    // Multi-row prefill tiles (TILESIZE_M > 16): when co-resident blocks cover >= 2 full
++    // N-tile sweeps across M-slabs, run m_par M-slabs in parallel with ksplit = 1 (zero
++    // split-K locks, zero inter-slab grid.sync() drains, and per-CTA B-column L2 reuse).
++    // TILESIZE_M == 16 stays on the original loop to preserve D-092 row-invariance.
++    if constexpr (TILESIZE_M > 16)
++    {
++        const int tiles_n = size_n / TILESIZE_N;
++        const int m_slabs = (size_m + TILESIZE_M - 1) / TILESIZE_M;
++        const int m_par_max = tiles_n > 0 ? ((int) gridDim.x / tiles_n) : 0;
++        const int m_par = m_par_max < m_slabs ? m_par_max : m_slabs;
++        if (m_par >= 2 && m_par * tiles_n * 2 >= (int) gridDim.x)
++        {
++            const int m_group = (int) blockIdx.x / tiles_n;
++            const int n_tile = (int) blockIdx.x - m_group * tiles_n;
++            if (m_group < m_par)
++            {
++                for (int m_slab = m_group; m_slab < m_slabs; m_slab += m_par)
++                {
++                    const int row0 = m_slab * TILESIZE_M;
++                    const int rows_this = MIN(size_m - row0, TILESIZE_M);
++                    const half* A_slab = A + (size_t) row0 * size_k;
++                    void* C_slab = c_fp32
++                        ? (void*) (((float*) C) + (size_t) row0 * size_n)
++                        : (void*) (((half*) C) + (size_t) row0 * size_n);
++                    exl3_gemm_kernel_inner
++                    <bits, half_k, c_fp32, cb, TILESIZE_M, TILESIZE_K, TILESIZE_N, SH_STAGES, FRAG_STAGES, true>
++                    (A_slab, B, C_slab, rows_this, size_k, size_n, locks, svh, 0, n_tile, tiles_n);
++                    if (m_slab + m_par < m_slabs) __syncthreads();
++                }
++            }
++            return;
++        }
++    }
++
+     int size_m_ = size_m;
+     const half* A_ = A;
+     void* C_ = C;
+@@ -63,35 +97,22 @@ void exl3_gemm_kernel(EXL3_GEMM_ARGS)
+         if (size_m_ > 0)
+             EXL3_GRID_SYNC();
+     }
++}
+ 
+-    // if (svh)
+-    /*
+-    {
+-        int total_warps = size_m * size_n / 128;
+-        int warps_grid = gridDim.x * blockDim.x / 32;
+-        int this_warp = threadIdx.x / 32 + blockDim.x / 32 * blockIdx.x;
++template<EXL3_GEMM_T_ARGS>
++__global__ __launch_bounds__(EXL3_GEMM_BASE_THREADS * TILESIZE_K / 16)
++void exl3_gemm_kernel(EXL3_GEMM_ARGS)
++{
++    exl3_gemm_kernel_body<bits, half_k, c_fp32, cb, TILESIZE_M, TILESIZE_K, TILESIZE_N, SH_STAGES, FRAG_STAGES>(
++        A, B, C, size_m, size_k, size_n, locks, suh, A_had, svh);
++}
+ 
+-        for(; this_warp < total_warps; this_warp += warps_grid)
+-        {
+-            if constexpr (c_fp32)
+-                had_ff_r_128_inner<false, true>
+-                (
+-                    ((const float*) C) + this_warp * 128,
+-                    ((float*) C) + this_warp * 128,
+-                    svh + (this_warp * 128) % size_n,
+-                    0.088388347648f  // 1/sqrt(128)
+-                );
+-            else
+-                had_hf_r_128_inner<false, true>
+-                (
+-                    ((const half*) C) + this_warp * 128,
+-                    ((half*) C) + this_warp * 128,
+-                    svh + (this_warp * 128) % size_n,
+-                    0.088388347648f  // 1/sqrt(128)
+-                );
+-        }
+-    }
+-     */
++template<EXL3_GEMM_T_ARGS>
++__global__ __launch_bounds__(EXL3_GEMM_BASE_THREADS * TILESIZE_K / 16, 2)
++void exl3_gemm_kernel_2cta(EXL3_GEMM_ARGS)
++{
++    exl3_gemm_kernel_body<bits, half_k, c_fp32, cb, TILESIZE_M, TILESIZE_K, TILESIZE_N, SH_STAGES, FRAG_STAGES>(
++        A, B, C, size_m, size_k, size_n, locks, suh, A_had, svh);
+ }
+ 
+ #define MAX_INDICES 128
+@@ -101,8 +122,8 @@ __device__ half v_weights[128];
+ __device__ int bszm_sync;
+ 
+ template<EXL3_GEMM_T_ARGS>
+-__global__ __launch_bounds__(EXL3_GEMM_BASE_THREADS * TILESIZE_K / 16)
+-void exl3_mgemm_kernel(EXL3_MGEMM_ARGS)
++__device__ __forceinline__
++void exl3_mgemm_kernel_body(EXL3_MGEMM_ARGS)
+ {
+     int bszm = MAX(bszm_in, bszm_out);
+     auto grid = cg::this_grid();
+@@ -360,3 +381,23 @@ void exl3_mgemm_kernel(EXL3_MGEMM_ARGS)
+         }
+     }
+ }
++
++template<EXL3_GEMM_T_ARGS>
++__global__ __launch_bounds__(EXL3_GEMM_BASE_THREADS * TILESIZE_K / 16)
++void exl3_mgemm_kernel(EXL3_MGEMM_ARGS)
++{
++    exl3_mgemm_kernel_body<bits, half_k, c_fp32, cb, TILESIZE_M, TILESIZE_K, TILESIZE_N, SH_STAGES, FRAG_STAGES>(
++        A, B_list, C, size_m, size_k, size_n, locks, suh_list, A_had, svh_list,
++        B_indices, B_weights, bszm_in, bszm_out, min_index, max_index, num_tokens,
++        size_n_list, C_list, n_stride_list, had_src_list, num_had_src);
++}
++
++template<EXL3_GEMM_T_ARGS>
++__global__ __launch_bounds__(EXL3_GEMM_BASE_THREADS * TILESIZE_K / 16, 2)
++void exl3_mgemm_kernel_2cta(EXL3_MGEMM_ARGS)
++{
++    exl3_mgemm_kernel_body<bits, half_k, c_fp32, cb, TILESIZE_M, TILESIZE_K, TILESIZE_N, SH_STAGES, FRAG_STAGES>(
++        A, B_list, C, size_m, size_k, size_n, locks, suh_list, A_had, svh_list,
++        B_indices, B_weights, bszm_in, bszm_out, min_index, max_index, num_tokens,
++        size_n_list, C_list, n_stride_list, had_src_list, num_had_src);
++}
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh b/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
+index d50622e..8f99917 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
+@@ -118,22 +118,48 @@ typedef void (*fp_exl3_mgemm_kernel) (EXL3_MGEMM_ARGS);
+ #define EXL3_GEMM_SHAPE_5     32,     32,    128,     3,     3
+ #define EXL3_GEMM_SHAPE_6     48,     32,    128,     3,     3
+ #define EXL3_GEMM_SHAPE_7     64,     32,    128,     3,     3
+-
+-#define EXL3_GEMM_TILESIZE_M  0, 16, 16, 16, 16, 32, 48, 64
+-#define EXL3_GEMM_TILESIZE_K  0, 16, 32, 32, 16, 32, 32, 32
+-#define EXL3_GEMM_TILESIZE_N  0, 128, 128, 256, 512, 128, 128, 128
+-#define EXL3_GEMM_BLOCKDIM    0, 256, 512, 512, 256, 512, 512, 512
+-
+-#define EXL3_GEMM_NUM_SHAPES 7
++// 2-CTA/SM prefill tiles (llmp Wave 9): TILESIZE_K=16 (256 threads, TILEBLOCKS_K=1,
++// zero sh_c_reduce, 1-barrier SH_STAGES=4 mainloop) fitting 2 CTAs/SM in SMEM & regs.
++// Shapes 1..7 remain untouched to preserve authenticated P0/P3 decode records.
++#define EXL3_GEMM_SHAPE_8     32,     16,    128,     4,     3
++#define EXL3_GEMM_SHAPE_9     64,     16,    128,     4,     3
++
++#define EXL3_GEMM_TILESIZE_M  0, 16, 16, 16, 16, 32, 48, 64, 32, 64
++#define EXL3_GEMM_TILESIZE_K  0, 16, 32, 32, 16, 32, 32, 32, 16, 16
++#define EXL3_GEMM_TILESIZE_N  0, 128, 128, 256, 512, 128, 128, 128, 128, 128
++#define EXL3_GEMM_BLOCKDIM    0, 256, 512, 512, 256, 512, 512, 512, 256, 256
++
++#define EXL3_GEMM_NUM_SHAPES 9
+ #define EXL3_GEMM_FOREACH_SHAPE(X, ...) \
+     X(1, __VA_ARGS__) X(2, __VA_ARGS__) X(3, __VA_ARGS__) X(4, __VA_ARGS__) \
+-    X(5, __VA_ARGS__) X(6, __VA_ARGS__) X(7, __VA_ARGS__)
++    X(5, __VA_ARGS__) X(6, __VA_ARGS__) X(7, __VA_ARGS__) X(8, __VA_ARGS__) \
++    X(9, __VA_ARGS__)
+ 
+ #endif
+ 
+-// Instance lists, indexed by shape (slot 0 unused). Shape 1 is not currently selected anywhere
+-#define EXL3_GEMM_INST(S, _bits, _half, _c_fp32, cb)  exl3_gemm_kernel<_bits, _half, _c_fp32, cb, EXL3_GEMM_SHAPE_##S>,
+-#define EXL3_MGEMM_INST(S, _bits, _half, _c_fp32, cb) exl3_mgemm_kernel<_bits, _half, _c_fp32, cb, EXL3_GEMM_SHAPE_##S>,
++// Instance lists, indexed by shape (slot 0 unused). Shape 1 is not currently selected anywhere.
++// Shapes 8 and 9 instantiate exl3_{gemm,mgemm}_kernel_2cta (__launch_bounds__(256, 2)) while
++// Shapes 1..7 keep the original 1-argument __launch_bounds__ entry point unchanged.
++#define EXL3_GEMM_KERNEL_NAME_1 exl3_gemm_kernel
++#define EXL3_GEMM_KERNEL_NAME_2 exl3_gemm_kernel
++#define EXL3_GEMM_KERNEL_NAME_3 exl3_gemm_kernel
++#define EXL3_GEMM_KERNEL_NAME_4 exl3_gemm_kernel
++#define EXL3_GEMM_KERNEL_NAME_5 exl3_gemm_kernel
++#define EXL3_GEMM_KERNEL_NAME_6 exl3_gemm_kernel
++#define EXL3_GEMM_KERNEL_NAME_7 exl3_gemm_kernel
++#define EXL3_GEMM_KERNEL_NAME_8 exl3_gemm_kernel_2cta
++#define EXL3_GEMM_KERNEL_NAME_9 exl3_gemm_kernel_2cta
++#define EXL3_MGEMM_KERNEL_NAME_1 exl3_mgemm_kernel
++#define EXL3_MGEMM_KERNEL_NAME_2 exl3_mgemm_kernel
++#define EXL3_MGEMM_KERNEL_NAME_3 exl3_mgemm_kernel
++#define EXL3_MGEMM_KERNEL_NAME_4 exl3_mgemm_kernel
++#define EXL3_MGEMM_KERNEL_NAME_5 exl3_mgemm_kernel
++#define EXL3_MGEMM_KERNEL_NAME_6 exl3_mgemm_kernel
++#define EXL3_MGEMM_KERNEL_NAME_7 exl3_mgemm_kernel
++#define EXL3_MGEMM_KERNEL_NAME_8 exl3_mgemm_kernel_2cta
++#define EXL3_MGEMM_KERNEL_NAME_9 exl3_mgemm_kernel_2cta
++#define EXL3_GEMM_INST(S, _bits, _half, _c_fp32, cb)  EXL3_GEMM_KERNEL_NAME_##S<_bits, _half, _c_fp32, cb, EXL3_GEMM_SHAPE_##S>,
++#define EXL3_MGEMM_INST(S, _bits, _half, _c_fp32, cb) EXL3_MGEMM_KERNEL_NAME_##S<_bits, _half, _c_fp32, cb, EXL3_GEMM_SHAPE_##S>,
+ 
+ #define EXL3_GEMM_KERNEL_INSTANCES(_bits, _c_fp32, cb) \
+     nullptr, EXL3_GEMM_FOREACH_SHAPE(EXL3_GEMM_INST, _bits, false, _c_fp32, cb)
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+index 0dfa953..74a1442 100644
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -186,6 +186,10 @@ const void* AddKernelHhh() { return (const void*) add_kernel_hhh; }
+ 
+ int GemmSharedMemory() { return SMEM_MAX; }
+ 
++int GemmShapeSharedMemory(int shape, int bits, bool half_bit, bool shmem_out_had) {
++    return exl3_gemm_smem_bytes_for_shape(shape, bits, half_bit, shmem_out_had);
++}
++
+ int GemvMaxRows() { return EXL3_GEMV_MAX_M; }
+ 
+ }  // namespace llmp_exl3
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index 5552b94..53d6748 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -23,8 +23,8 @@ namespace llmp_exl3 {
+ 
+ // exl3_gemm_kernel<bits, false, fp32, codebook, SHAPE_shape>, from the tables of
+ // upstream's compilation units (comp_units/exl3_comp_unit_<bits>_cb<codebook>.cu);
+-// shape 1 to 7 (EXL3_GEMM_NUM_SHAPES; shapes 5 to 7 are the 32-, 48- and
+-// 64-row tiles).
++// shape 1 to 9 (EXL3_GEMM_NUM_SHAPES; shapes 5 to 7 are the 32-, 48- and
++// 64-row K=32 tiles; shapes 8 and 9 are the 32- and 64-row K=16 2-CTA/SM tiles).
+ const void* GemmKernel(int codebook, int bits, int shape, bool fp32, bool half_bit = false);
+ // exl3_mgemm_kernel<bits, false, fp32, codebook, SHAPE_shape>, from the same tables.
+ const void* MultiGemmKernel(int codebook, int bits, int shape, bool fp32, bool half_bit = false);
+@@ -57,8 +57,11 @@ const void* HadamardKernel(bool fp32, bool pre_scale, bool post_scale);
+ // add_kernel_hhh (add.cu): FP16 plus FP16 into FP16.
+ const void* AddKernelHhh();
+ 
+-// The GEMM kernels' dynamic shared memory, SMEM_MAX (quant/exl3_kernel_map.cuh).
++// The GEMM kernels' dynamic shared memory ceiling, SMEM_MAX (quant/exl3_kernel_map.cuh).
+ int GemmSharedMemory();
++// Exact dynamic shared memory (bytes) for a (shape, bits, half_bit, shmem_out_had)
++// GEMM (shmem_out_had=true) or MultiGEMM (shmem_out_had=false) instantiation.
++int GemmShapeSharedMemory(int shape, int bits, bool half_bit = false, bool shmem_out_had = true);
+ // The rows the GEMV kernel takes at most, EXL3_GEMV_MAX_M
+ // (quant/exl3_gemv_kernel.cuh).
+ int GemvMaxRows();
