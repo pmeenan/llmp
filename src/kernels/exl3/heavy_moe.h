@@ -80,8 +80,9 @@ constexpr int Batches(int experts, std::uint64_t assignments, int rows, int batc
 }
 
 struct Layout {
-  std::uint64_t list = 0, live = 0, tables = 0, problems_gu = 0, ptrs_gu = 0, lds_gu = 0,
-                problems_d = 0, ptrs_d = 0, lds_d = 0, g = 0, u = 0, w = 0, total = 0;
+  std::uint64_t list = 0, live = 0, live2 = 0, tables = 0, gu_packed = 0, problems_gu = 0,
+                ptrs_gu = 0, lds_gu = 0, problems_d = 0, ptrs_d = 0, lds_d = 0, g = 0, u = 0, w = 0,
+                total = 0;
 };
 constexpr Layout ScratchLayout(int experts, std::uint64_t assignments, int width, int hidden,
                                int batch) {
@@ -98,7 +99,9 @@ constexpr Layout ScratchLayout(int experts, std::uint64_t assignments, int width
   };
   l.list = take(e * 4U);
   l.live = take(4U);
+  l.live2 = take(4U);
   l.tables = take(9U * e * 8U);                      // g, u, d x trellis, suh, svh, by list entry
+  l.gu_packed = take(2U * e * 8U);                   // interleaved [gate, up] trellis ptrs
   l.problems_gu = take(2U * b * 12U);                // GemmCoord (m, n, k): gate's, then up's
   l.ptrs_gu = take(std::uint64_t{3} * 2U * b * 8U);  // A, B, D pointers
   l.lds_gu = take(std::uint64_t{3} * 2U * b * 8U);   // lda, ldb, ldd
@@ -134,16 +137,23 @@ struct Operands {
   const void* reconstruct_d = nullptr;
 };
 
+// Co-resident blocks per SM for the 128x128x32 and 64x128x32 gate/up and down GEMMs.
+struct GemmBlocks {
+  int gu_128 = 0;
+  int d_128 = 0;
+  int gu_64 = 0;
+  int d_64 = 0;
+};
+
 // Host checks of the operands (bounds, alignment, scratch coverage).
 std::string Check(const Operands& operands);
-// Opts the GEMM kernels into their shared memory and returns the co-resident
+// Opts the GEMM kernels into their shared memory and writes the co-resident
 // blocks a multiprocessor of the F16-output (gate/up) and F32-output (down)
-// GEMMs, or false. Call before any capture.
-bool Prepare(int* blocks_gu, int* blocks_d);
+// GEMMs (128x128x32 and 64x128x32), or returns false. Call before any capture.
+bool Prepare(GemmBlocks* blocks);
 // Queues the tier on `stream` (a cudaStream_t). Returns "" or the failure;
 // `queued` tells whether any work was queued before it.
-std::string Run(const Operands& operands, int sms, int blocks_gu, int blocks_d, void* stream,
-                bool* queued);
+std::string Run(const Operands& operands, int sms, GemmBlocks blocks, void* stream, bool* queued);
 
 }  // namespace llmp::kernels::exl3::heavy
 

@@ -107,14 +107,20 @@ struct Operands {
   const void* reconstruct = nullptr;  // reconstruct_had_batch_kernel for the weights' rate
 };
 
+// Co-resident blocks per SM for the 128x128x32 and 64x128x32 grouped GEMMs.
+struct GemmBlocks {
+  int m128 = 0;
+  int m64 = 0;
+};
+
 // Host checks of the operands (bounds, alignment, scratch coverage).
 std::string Check(const Operands& operands);
-// Opts the GEMM kernel into its shared memory and returns its co-resident
-// blocks a multiprocessor (0 on failure). Call before any capture.
-int Prepare();
+// Opts the GEMM kernels into their shared memory and writes their co-resident
+// blocks a multiprocessor, or returns false on failure. Call before any capture.
+bool Prepare(GemmBlocks* blocks);
 // Queues the product on `stream` (a cudaStream_t). Returns "" or the
 // failure; `queued` tells whether any work was queued before it.
-std::string Run(const Operands& operands, int sms, int blocks_per_sm, void* stream, bool* queued);
+std::string Run(const Operands& operands, int sms, GemmBlocks blocks, void* stream, bool* queued);
 
 }  // namespace llmp::kernels::exl3::grouped
 

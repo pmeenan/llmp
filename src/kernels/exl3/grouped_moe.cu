@@ -9,9 +9,11 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <format>
 #include <string>
+#include <utility>
 
 #include "cutlass/cutlass.h"
 #include "cutlass/epilogue/thread/linear_combination.h"
@@ -22,20 +24,72 @@
 namespace llmp::kernels::exl3::grouped {
 namespace {
 
-// Three stages (MmaMultistage cp.async) at 128x128x32 keep shared memory
-// <= 50 KiB (2 CTAs/SM on GB10's 101 KiB SMEM, 2x M reuse); Prepare() opts into
-// >48 KiB before capture.
-using Gemm = cutlass::gemm::device::GemmGrouped<typename cutlass::gemm::kernel::DefaultGemmGrouped<
-    cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8,
-    cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8, float,
-    cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
-    cutlass::gemm::GemmShape<128, 128, 32>, cutlass::gemm::GemmShape<64, 64, 32>,
-    cutlass::gemm::GemmShape<16, 8, 16>,
-    cutlass::epilogue::thread::LinearCombination<float, 4, float, float>,
-    cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle, 3,
-    cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly>::GemmKernel>;
+// Three stages (MmaMultistage cp.async) keep shared memory <= 50 KiB (2 CTAs/SM
+// on GB10's 101 KiB SMEM). 64x128x32 (WarpShape 32x64x32) avoids wasting 50-75%
+// of M rows when avg_m_e <= 64; 128x128x32 (WarpShape 64x64x32) gives 2x M
+// reuse for larger per-expert row counts. Prepare() opts into >48 KiB before
+// capture.
+template <int kTileM, int kWarpM>
+using GroupedGemm =
+    cutlass::gemm::device::GemmGrouped<typename cutlass::gemm::kernel::DefaultGemmGrouped<
+        cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8,
+        cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8, float,
+        cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
+        cutlass::gemm::GemmShape<kTileM, 128, 32>, cutlass::gemm::GemmShape<kWarpM, 64, 32>,
+        cutlass::gemm::GemmShape<16, 8, 16>,
+        cutlass::epilogue::thread::LinearCombination<float, 4, float, float>,
+        cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle, 3,
+        cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly>::GemmKernel>;
+using Gemm128 = GroupedGemm<128, 64>;
+using Gemm64 = GroupedGemm<64, 32>;
 
 constexpr unsigned kRouteThreads = 1024;
+
+// Helper to launch a kernel with Programmatic Dependent Launch (PDL) on SM 9.0+.
+template <typename Kernel, typename... Args>
+cudaError_t LaunchWithPdl(Kernel kernel, dim3 grid, dim3 block, std::size_t smem,
+                          cudaStream_t stream, Args&&... args) {
+  static std::atomic<int> pdl_by_device[16]{};
+  bool use_pdl = false;
+  int dev = -1;
+  if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
+    int state = pdl_by_device[dev].load(std::memory_order_relaxed);
+    if (state == 0) {
+      int major = 0;
+      cudaFuncAttributes attrs{};
+      const bool ok =
+          cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+          major >= 9 && cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess &&
+          attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90;
+      state = ok ? 2 : 1;
+      pdl_by_device[dev].store(state, std::memory_order_relaxed);
+    }
+    use_pdl = state == 2;
+  } else {
+    int major = 0;
+    cudaFuncAttributes attrs{};
+    use_pdl = dev >= 0 &&
+              cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) ==
+                  cudaSuccess &&
+              major >= 9 && cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess &&
+              attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90;
+  }
+  if (use_pdl) {
+    cudaLaunchConfig_t config{};
+    config.gridDim = grid;
+    config.blockDim = block;
+    config.dynamicSmemBytes = smem;
+    config.stream = stream;
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    return cudaLaunchKernelEx(&config, kernel, std::forward<Args>(args)...);
+  }
+  kernel<<<grid, block, smem, stream>>>(std::forward<Args>(args)...);
+  return cudaGetLastError();
+}
 
 template <class T>
 T* At(std::uint64_t base, std::uint64_t offset) {
@@ -47,6 +101,9 @@ __global__ void __launch_bounds__(kRouteThreads)
     RouteKernel(const std::int32_t* ids, std::uint64_t ids_stride, int used, int tokens,
                 int experts, bool per_pair_input, std::int32_t* offsets, std::int32_t* slot_of,
                 std::int32_t* pair_rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
   __shared__ std::int32_t count[kMaxExperts];
   __shared__ std::int32_t runs[kRouteThreads];
   const std::uint32_t pairs = static_cast<std::uint32_t>(used) * static_cast<std::uint32_t>(tokens);
@@ -94,6 +151,9 @@ __global__ void __launch_bounds__(kRouteThreads)
     slot_of[p] = s;
     pair_rows[s] = static_cast<std::int32_t>(per_pair_input ? p : t);
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // a[s, :] = RN F16 of input row pair_rows[s], 8 values a thread; and the
@@ -104,6 +164,9 @@ __global__ void GatherKernel(const void* x, const std::int32_t* offsets,
                              std::uint64_t trellis, std::uint64_t suh, std::uint64_t svh,
                              std::uint64_t trellis_pitch, std::uint64_t suh_pitch,
                              std::uint64_t svh_pitch, std::uint64_t* tables) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
   if (blockIdx.y == 0) {
     for (int e = static_cast<int>(threadIdx.x + (blockIdx.x * blockDim.x)); e < experts;
          e += static_cast<int>(blockDim.x * gridDim.x)) {
@@ -143,6 +206,9 @@ __global__ void GatherKernel(const void* x, const std::int32_t* offsets,
                              (static_cast<std::uint64_t>(s) * static_cast<std::uint64_t>(k)))[v] =
         *reinterpret_cast<const uint4*>(out);
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // Group g of the batch [first, first + count): expert first + g's rows.
@@ -150,6 +216,9 @@ __global__ void ArgsKernel(const std::int32_t* offsets, int first, int count, in
                            const __half* a, const __half* w, float* ys,
                            cutlass::gemm::GemmCoord* problems, std::uint64_t* ptrs,
                            std::int64_t* lds) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
   for (int g = static_cast<int>(threadIdx.x); g < count; g += static_cast<int>(blockDim.x)) {
     const std::int32_t lo = offsets[first + g], hi = offsets[first + g + 1];
     problems[g] = cutlass::gemm::GemmCoord(hi - lo, n, k);
@@ -162,12 +231,18 @@ __global__ void ArgsKernel(const std::int32_t* offsets, int first, int count, in
     lds[count + g] = n;
     lds[(2 * count) + g] = n;
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // y[p, :] = ys[slot_of[p], :] in the output's type, zeros for a dropped pair; 4 values a thread.
 template <bool kF32>
 __global__ void ScatterKernel(const float* ys, const std::int32_t* slot_of, std::uint32_t pairs,
                               int n, void* y) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
   const std::uint32_t vectors = static_cast<std::uint32_t>(n) / 4U;
   const std::uint64_t total = static_cast<std::uint64_t>(pairs) * vectors;
   for (std::uint64_t i = threadIdx.x + (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x);
@@ -188,6 +263,37 @@ __global__ void ScatterKernel(const float* ys, const std::int32_t* slot_of, std:
           *reinterpret_cast<const uint2*>(h);
     }
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+template <class Gemm>
+int Blocks() {
+  const int smem = static_cast<int>(sizeof(typename Gemm::GemmKernel::SharedStorage));
+  if (smem >= (48 << 10) &&
+      cudaFuncSetAttribute(cutlass::Kernel<typename Gemm::GemmKernel>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
+    return 0;
+  return Gemm::maximum_active_blocks();
+}
+
+template <class Gemm>
+std::string RunGemm(cutlass::gemm::GemmCoord* problems, int count, std::uint64_t* ptrs,
+                    std::int64_t* lds, int sms, int blocks_per_sm, cudaStream_t stream) {
+  typename Gemm::EpilogueOutputOp::Params epilogue(1.0F, 0.0F);
+  auto* pa = reinterpret_cast<cutlass::half_t**>(ptrs);
+  auto* pb = reinterpret_cast<cutlass::half_t**>(ptrs + count);
+  auto* pd = reinterpret_cast<float**>(ptrs + (2 * count));
+  typename Gemm::Arguments arguments(problems, count, sms * blocks_per_sm, epilogue, pa, pb, pd, pd,
+                                     lds, lds + count, lds + (2 * count), lds + (2 * count));
+  Gemm gemm;
+  if (gemm.initialize(arguments, nullptr, stream) != cutlass::Status::kSuccess)
+    return "grouped EXL3 MoE: CUTLASS refused the grouped GEMM";
+  // run() reads and clears the launch error itself: report its status.
+  if (const auto status = gemm.run(stream); status != cutlass::Status::kSuccess)
+    return std::format("grouped EXL3 MoE: grouped GEMM: {}", cutlassGetStatusString(status));
+  return {};
 }
 
 std::string Error(const char* what, cudaError_t error) {
@@ -220,26 +326,27 @@ std::string Check(const Operands& o) {
   return {};
 }
 
-int Prepare() {
-  const int smem = static_cast<int>(sizeof(typename Gemm::GemmKernel::SharedStorage));
-  if (smem >= (48 << 10) &&
-      cudaFuncSetAttribute(cutlass::Kernel<typename Gemm::GemmKernel>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
-    return 0;
-  return Gemm::maximum_active_blocks();
+bool Prepare(GemmBlocks* blocks) {
+  blocks->m128 = Blocks<Gemm128>();
+  blocks->m64 = Blocks<Gemm64>();
+  return blocks->m128 > 0 && blocks->m64 > 0;
 }
 
-static_assert(sizeof(typename Gemm::GemmKernel::SharedStorage) <= (50U << 10U));
+static_assert(sizeof(typename Gemm128::GemmKernel::SharedStorage) <= (50U << 10U));
+static_assert(sizeof(typename Gemm64::GemmKernel::SharedStorage) <= (50U << 10U));
 
-std::string Run(const Operands& o, int sms, int blocks_per_sm, void* stream_handle, bool* queued) {
+std::string Run(const Operands& o, int sms, GemmBlocks blocks, void* stream_handle, bool* queued) {
   *queued = false;
   if (auto checked = Check(o); !checked.empty()) return checked;
-  if (sms < 1 || blocks_per_sm < 1) return "grouped EXL3 MoE: no co-resident GEMM blocks";
+  if (sms < 1 || blocks.m128 < 1 || blocks.m64 < 1)
+    return "grouped EXL3 MoE: no co-resident GEMM blocks";
   auto stream = static_cast<cudaStream_t>(stream_handle);
   const auto l = ScratchLayout(o.experts, o.used, o.tokens, o.k, o.n, o.batch);
   const std::uint64_t s = o.scratch;
   const std::uint32_t pairs =
       static_cast<std::uint32_t>(o.used) * static_cast<std::uint32_t>(o.tokens);
+  const bool use_m64 =
+      static_cast<std::uint64_t>(pairs) <= 64ULL * static_cast<std::uint64_t>(o.experts);
   auto* offsets = At<std::int32_t>(s, l.offsets);
   auto* slot_of = At<std::int32_t>(s, l.slot_of);
   auto* pair_rows = At<std::int32_t>(s, l.pair_rows);
@@ -251,29 +358,30 @@ std::string Run(const Operands& o, int sms, int blocks_per_sm, void* stream_hand
   auto* ptrs = At<std::uint64_t>(s, l.ptrs);
   auto* lds = At<std::int64_t>(s, l.lds);
 
-  RouteKernel<<<1, kRouteThreads, 0, stream>>>(reinterpret_cast<const std::int32_t*>(o.ids),
-                                               o.ids_stride, o.used, o.tokens, o.experts,
-                                               o.x_lanes != 1, offsets, slot_of, pair_rows);
-  if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("route", e);
+  if (cudaError_t e = LaunchWithPdl(RouteKernel, dim3(1), dim3(kRouteThreads), 0, stream,
+                                    reinterpret_cast<const std::int32_t*>(o.ids), o.ids_stride,
+                                    o.used, o.tokens, o.experts, o.x_lanes != 1, offsets, slot_of,
+                                    pair_rows);
+      e != cudaSuccess)
+    return Error("route", e);
   *queued = true;
   {
     const std::uint64_t work =
         static_cast<std::uint64_t>(pairs) * (static_cast<unsigned>(o.k) / 8U);
-    const unsigned blocks =
+    const unsigned grid_blocks =
         static_cast<unsigned>(std::min<std::uint64_t>((work + 255) / 256, 65535));
-    const dim3 grid(std::max(blocks, 1U), 1);
+    const dim3 grid(std::max(grid_blocks, 1U), 1);
     const void* x = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(o.x));
-    if (o.x_f32)
-      GatherKernel<true><<<grid, 256, 0, stream>>>(x, offsets, pair_rows, o.experts, o.k, a,
-                                                   o.trellis, o.suh, o.svh, o.trellis_pitch,
-                                                   o.suh_pitch, o.svh_pitch, tables);
-    else
-      GatherKernel<false><<<grid, 256, 0, stream>>>(x, offsets, pair_rows, o.experts, o.k, a,
-                                                    o.trellis, o.suh, o.svh, o.trellis_pitch,
-                                                    o.suh_pitch, o.svh_pitch, tables);
-    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("gather", e);
+    const cudaError_t e =
+        o.x_f32
+            ? LaunchWithPdl(GatherKernel<true>, grid, dim3(256), 0, stream, x, offsets, pair_rows,
+                            o.experts, o.k, a, o.trellis, o.suh, o.svh, o.trellis_pitch,
+                            o.suh_pitch, o.svh_pitch, tables)
+            : LaunchWithPdl(GatherKernel<false>, grid, dim3(256), 0, stream, x, offsets, pair_rows,
+                            o.experts, o.k, a, o.trellis, o.suh, o.svh, o.trellis_pitch,
+                            o.suh_pitch, o.svh_pitch, tables);
+    if (e != cudaSuccess) return Error("gather", e);
   }
-  typename Gemm::EpilogueOutputOp::Params epilogue(1.0F, 0.0F);
   for (int first = 0; first < o.experts; first += o.batch) {
     const int count = std::min(o.batch, o.experts - first);
     {
@@ -291,32 +399,26 @@ std::string Run(const Operands& o, int sms, int blocks_per_sm, void* stream_hand
                            dim3(256), args, 0, stream);
       if (e != cudaSuccess) return Error("reconstruct", e);
     }
-    ArgsKernel<<<1, 256, 0, stream>>>(offsets, first, count, o.k, o.n, a, w, ys, problems, ptrs,
-                                      lds);
-    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("arguments", e);
-    auto* pa = reinterpret_cast<cutlass::half_t**>(ptrs);
-    auto* pb = reinterpret_cast<cutlass::half_t**>(ptrs + count);
-    auto* pd = reinterpret_cast<float**>(ptrs + (2 * count));
-    typename Gemm::Arguments arguments(problems, count, sms * blocks_per_sm, epilogue, pa, pb, pd,
-                                       pd, lds, lds + count, lds + (2 * count), lds + (2 * count));
-    Gemm gemm;
-    if (gemm.initialize(arguments, nullptr, stream) != cutlass::Status::kSuccess)
-      return "grouped EXL3 MoE: CUTLASS refused the grouped GEMM";
-    // run() reads and clears the launch error itself: report its status.
-    if (const auto status = gemm.run(stream); status != cutlass::Status::kSuccess)
-      return std::format("grouped EXL3 MoE: grouped GEMM: {}", cutlassGetStatusString(status));
+    if (cudaError_t e = LaunchWithPdl(ArgsKernel, dim3(1), dim3(256), 0, stream, offsets, first,
+                                      count, o.k, o.n, a, w, ys, problems, ptrs, lds);
+        e != cudaSuccess)
+      return Error("arguments", e);
+    auto failed = use_m64 ? RunGemm<Gemm64>(problems, count, ptrs, lds, sms, blocks.m64, stream)
+                          : RunGemm<Gemm128>(problems, count, ptrs, lds, sms, blocks.m128, stream);
+    if (!failed.empty()) return failed;
   }
   {
     const std::uint64_t work =
         static_cast<std::uint64_t>(pairs) * (static_cast<unsigned>(o.n) / 4U);
-    const unsigned blocks =
+    const unsigned grid_blocks =
         static_cast<unsigned>(std::min<std::uint64_t>((work + 255) / 256, 65535));
     void* y = reinterpret_cast<void*>(static_cast<std::uintptr_t>(o.y));
-    if (o.y_f32)
-      ScatterKernel<true><<<std::max(blocks, 1U), 256, 0, stream>>>(ys, slot_of, pairs, o.n, y);
-    else
-      ScatterKernel<false><<<std::max(blocks, 1U), 256, 0, stream>>>(ys, slot_of, pairs, o.n, y);
-    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("scatter", e);
+    const cudaError_t e =
+        o.y_f32 ? LaunchWithPdl(ScatterKernel<true>, dim3(std::max(grid_blocks, 1U)), dim3(256), 0,
+                                stream, ys, slot_of, pairs, o.n, y)
+                : LaunchWithPdl(ScatterKernel<false>, dim3(std::max(grid_blocks, 1U)), dim3(256), 0,
+                                stream, ys, slot_of, pairs, o.n, y);
+    if (e != cudaSuccess) return Error("scatter", e);
   }
   return {};
 }

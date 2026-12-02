@@ -251,9 +251,11 @@ class Runtime final : public SelectedLaunch {
   }
   std::unique_ptr<LaunchContext> launch;
   std::unique_ptr<ReconGemm> gemm;
-  int grouped_blocks = -1;
+  grouped::GemmBlocks grouped_blocks{};
+  bool grouped_prepared = false;
   // The heavy-expert tier's GEMMs' co-resident blocks (heavy::Prepare), once.
-  int heavy_blocks_gu = -1, heavy_blocks_d = -1;
+  heavy::GemmBlocks heavy_blocks{};
+  bool heavy_prepared = false;
 
  private:
   struct SiblingTableKey {
@@ -387,8 +389,8 @@ class Bound final : public BoundSelectedCall {
   // The heavy-expert tier (heavy_moe.h), inside the fused prefill MoE's launches.
   static std::string RunHeavy(const void* context, void* stream, bool* queued) {
     const auto& self = *static_cast<const Bound*>(context);
-    return heavy::Run(self.heavy_moe, self.runtime_.launch->sm_count(), self.heavy_blocks_gu,
-                      self.heavy_blocks_d, stream, queued);
+    return heavy::Run(self.heavy_moe, self.runtime_.launch->sm_count(), self.heavy_blocks, stream,
+                      queued);
   }
   std::uint64_t convert_x = 0, convert_y = 0, convert_elements = 0;
   std::uint64_t persistent_table_ = 0;
@@ -398,9 +400,9 @@ class Bound final : public BoundSelectedCall {
   MoeCoopOperands coop{};
   MoeFusedOperands moe_fused{};
   heavy::Operands heavy_moe{};
-  int heavy_blocks_gu = 0, heavy_blocks_d = 0;
+  heavy::GemmBlocks heavy_blocks{};
   grouped::Operands grouped_moe{};
-  int grouped_blocks = 0;
+  grouped::GemmBlocks grouped_blocks{};
   MultiGemmPlan multi_plan{};
   SiblingPlan sibling_plan{};
   GemvPlan gemv{};
@@ -592,11 +594,11 @@ class Call final : public SelectedCall {
     if (kind == Kind::kCoop) return 5;  // lazy zero, prepare, rotation, gate/up, down
     if (kind == Kind::kMoeFused) {
       // lazy zero, prepare, up to 3 row tiers, gather; the heavy tier's plan,
-      // then 10 a batch (gather, reconstruct gate and up, arguments, GEMM, GLU,
+      // then 9 a batch (gather, fused reconstruct gate/up, arguments, GEMM, GLU,
       // reconstruct down, arguments, GEMM, output rotation).
       const std::uint64_t a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
-      return 6U + (heavy_rows > 0 ? 1U + (10U * static_cast<unsigned>(heavy::Batches(
-                                                    experts, a, heavy_rows, HeavyBatch())))
+      return 6U + (heavy_rows > 0 ? 1U + (9U * static_cast<unsigned>(heavy::Batches(
+                                                   experts, a, heavy_rows, HeavyBatch())))
                                   : 0U);
     }
     if (kind == Kind::kGrouped) {
@@ -751,9 +753,11 @@ class Call final : public SelectedCall {
         if (heavy_rows > 0) {
           // The GEMMs' shared-memory opt-in and occupancy, once a device runtime,
           // before any capture.
-          if (runtime.heavy_blocks_gu < 0 &&
-              !heavy::Prepare(&runtime.heavy_blocks_gu, &runtime.heavy_blocks_d))
-            return Reject("the heavy-expert tier's GEMMs refused their shared memory");
+          if (!runtime.heavy_prepared) {
+            if (!heavy::Prepare(&runtime.heavy_blocks))
+              return Reject("the heavy-expert tier's GEMMs refused their shared memory");
+            runtime.heavy_prepared = true;
+          }
           auto& h = bound->heavy_moe;
           h = {.experts = experts,
                .width = k,
@@ -785,8 +789,7 @@ class Call final : public SelectedCall {
                                                                  bits_down, half_down)};
           if (auto failed = heavy::Check(h); !failed.empty()) return Reject(failed);
           o.heavy_rows = heavy_rows;
-          bound->heavy_blocks_gu = runtime.heavy_blocks_gu;
-          bound->heavy_blocks_d = runtime.heavy_blocks_d;
+          bound->heavy_blocks = runtime.heavy_blocks;
         }
         return bound;
       }
@@ -841,8 +844,12 @@ class Call final : public SelectedCall {
             llmp_exl3::ReconstructHadBatchKernel(UpstreamCodebook(codebook), bits, half_bit);
         // The GEMM's shared-memory opt-in and occupancy, once a device runtime, before
         // any capture.
-        if (runtime.grouped_blocks < 0) runtime.grouped_blocks = grouped::Prepare();
-        const int blocks = runtime.grouped_blocks;
+        if (!runtime.grouped_prepared) {
+          if (!grouped::Prepare(&runtime.grouped_blocks))
+            return Reject("the grouped EXL3 GEMM has no co-resident blocks");
+          runtime.grouped_prepared = true;
+        }
+        const grouped::GemmBlocks blocks = runtime.grouped_blocks;
         auto& o = bound->grouped_moe;
         o = {.trellis = Address(parts[0]),
              .suh = Address(parts[1]),
@@ -867,7 +874,8 @@ class Call final : public SelectedCall {
              .scratch_bytes = scratch.bytes,
              .reconstruct = reconstruct};
         bound->grouped_blocks = blocks;
-        if (blocks < 1) return Reject("the grouped EXL3 GEMM has no co-resident blocks");
+        if (blocks.m128 < 1 || blocks.m64 < 1)
+          return Reject("the grouped EXL3 GEMM has no co-resident blocks");
         if (auto failed = grouped::Check(o); !failed.empty()) return Reject(failed);
         return bound;
       }
@@ -2108,7 +2116,7 @@ class Source final : public kernels::SelectedSource {
           grouped_decl.name = "exl3.device.moe.matmul_id.grouped";
           grouped_decl.variant += std::format(
               "; grouped by expert on the device, reconstruct_had_batch_kernel to F16, CUTLASS "
-              "{} GemmGrouped 64x128x32x3 sm80 F16/F32, from {} tokens and {} pairs an expert",
+              "{} GemmGrouped 64/128x128x32x3 sm80 F16/F32, from {} tokens and {} pairs an expert",
               LLMP_EXL3_CUTLASS_TREE, kGroupedMinRows, kGroupedPairsPerExpert);
           grouped_decl.capability->shape.min_rows = kGroupedMinRows;
           grouped_decl.capability->row_invariant = false;
@@ -2139,7 +2147,7 @@ class Source final : public kernels::SelectedSource {
               std::format(
                   "; heavy-expert tier above {} rows (MCG) or {} (mul1; 0 none): "
                   "llmp_reconstruct_live_kernel to F16 (rotated basis) and CUTLASS {} GemmGrouped "
-                  "64x128x32x3 sm80 (gate/up F16 out, down F32 into the slots)",
+                  "64/128x128x32x3 sm80 (gate/up F16 out, down F32 into the slots)",
                   kMoeHeavyRowsMcg, kMoeHeavyRowsMul1, LLMP_EXL3_CUTLASS_TREE);
           fused_decl.capability->shape.min_rows =
               static_cast<std::uint64_t>(kMoeCoopMaxTokens) + 1U;

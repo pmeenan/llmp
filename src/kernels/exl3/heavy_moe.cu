@@ -7,9 +7,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <format>
 #include <string>
+#include <utility>
 
 #include "cutlass/cutlass.h"
 #include "cutlass/epilogue/thread/linear_combination.h"
@@ -20,38 +22,95 @@
 namespace llmp::kernels::exl3::heavy {
 namespace {
 
-// D2f-2b's grouped GEMM (grouped_moe.cu), tuned for GB10 (128x128x32, 3 stages
-// MmaMultistage cp.async = ~48 KiB SMEM -> 2 CTAs/SM on GB10's 101 KiB SMEM
-// with 2x M reuse): F16 row-major A and B, F32 accumulation; F16 out for
-// gate/up, F32 out for down.
-template <class Out, int kOutAlign>
+// D2f-2b's grouped GEMM (grouped_moe.cu), tuned for GB10 (3 stages
+// MmaMultistage cp.async <= 50 KiB SMEM -> 2 CTAs/SM on GB10's 101 KiB SMEM):
+// F16 row-major A and B, F32 accumulation; F16 out for gate/up, F32 out for
+// down. 64x128x32 (WarpShape 32x64x32) serves avg_m_e <= 64 when heavy_rows < 64;
+// 128x128x32 (WarpShape 64x64x32) serves larger per-expert row counts.
+template <class Out, int kOutAlign, int kTileM, int kWarpM>
 using GroupedGemm =
     cutlass::gemm::device::GemmGrouped<typename cutlass::gemm::kernel::DefaultGemmGrouped<
         cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8,
         cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8, Out,
         cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
-        cutlass::gemm::GemmShape<128, 128, 32>, cutlass::gemm::GemmShape<64, 64, 32>,
+        cutlass::gemm::GemmShape<kTileM, 128, 32>, cutlass::gemm::GemmShape<kWarpM, 64, 32>,
         cutlass::gemm::GemmShape<16, 8, 16>,
         cutlass::epilogue::thread::LinearCombination<Out, kOutAlign, float, float>,
         cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle, 3,
         cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly>::GemmKernel>;
-using GemmF16 = GroupedGemm<cutlass::half_t, 8>;
-using GemmF32 = GroupedGemm<float, 4>;
-static_assert(sizeof(typename GemmF16::GemmKernel::SharedStorage) <= (50U << 10U));
-static_assert(sizeof(typename GemmF32::GemmKernel::SharedStorage) <= (50U << 10U));
+using GemmF16_128 = GroupedGemm<cutlass::half_t, 8, 128, 64>;
+using GemmF32_128 = GroupedGemm<float, 4, 128, 64>;
+using GemmF16_64 = GroupedGemm<cutlass::half_t, 8, 64, 32>;
+using GemmF32_64 = GroupedGemm<float, 4, 64, 32>;
+static_assert(sizeof(typename GemmF16_128::GemmKernel::SharedStorage) <= (50U << 10U));
+static_assert(sizeof(typename GemmF32_128::GemmKernel::SharedStorage) <= (50U << 10U));
+static_assert(sizeof(typename GemmF16_64::GemmKernel::SharedStorage) <= (50U << 10U));
+static_assert(sizeof(typename GemmF32_64::GemmKernel::SharedStorage) <= (50U << 10U));
 
 constexpr unsigned kPlanThreads = 1024;
+
+// Helper to launch a kernel with Programmatic Dependent Launch (PDL) on SM 9.0+.
+template <typename Kernel, typename... Args>
+cudaError_t LaunchWithPdl(Kernel kernel, dim3 grid, dim3 block, std::size_t smem,
+                          cudaStream_t stream, Args&&... args) {
+  static std::atomic<int> pdl_by_device[16]{};
+  bool use_pdl = false;
+  int dev = -1;
+  if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
+    int state = pdl_by_device[dev].load(std::memory_order_relaxed);
+    if (state == 0) {
+      int major = 0;
+      cudaFuncAttributes attrs{};
+      const bool ok =
+          cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+          major >= 9 && cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess &&
+          attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90;
+      state = ok ? 2 : 1;
+      pdl_by_device[dev].store(state, std::memory_order_relaxed);
+    }
+    use_pdl = state == 2;
+  } else {
+    int major = 0;
+    cudaFuncAttributes attrs{};
+    use_pdl = dev >= 0 &&
+              cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) ==
+                  cudaSuccess &&
+              major >= 9 && cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess &&
+              attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90;
+  }
+  if (use_pdl) {
+    cudaLaunchConfig_t config{};
+    config.gridDim = grid;
+    config.blockDim = block;
+    config.dynamicSmemBytes = smem;
+    config.stream = stream;
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    return cudaLaunchKernelEx(&config, kernel, std::forward<Args>(args)...);
+  }
+  kernel<<<grid, block, smem, stream>>>(std::forward<Args>(args)...);
+  return cudaGetLastError();
+}
 
 template <class T>
 T* At(std::uint64_t base, std::uint64_t offset) {
   return reinterpret_cast<T*>(static_cast<std::uintptr_t>(base + offset));
 }
 
-// Lists the experts above `rows` rows in expert order, their number and their
-// pointer tables (the fused preparation's, by list entry).
+// Lists the experts above `rows` rows in expert order, their number, their
+// pointer tables (the fused preparation's, by list entry), and an interleaved
+// [gate, up] trellis pointer table (`gu_packed`, length `2 * live`) so a single
+// reconstruction kernel launch decodes both gate and up slabs.
 __global__ void __launch_bounds__(kPlanThreads)
     PlanKernel(const std::int64_t* count, int experts, int rows, const std::uint64_t* tables,
-               std::int32_t* list, std::int32_t* live, std::uint64_t* heavy_tables) {
+               std::int32_t* list, std::int32_t* live, std::int32_t* live2,
+               std::uint64_t* heavy_tables, std::uint64_t* gu_packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
   __shared__ std::int32_t warp_sums[kPlanThreads / 32];
   __shared__ std::int32_t base;
   if (threadIdx.x == 0) base = 0;
@@ -72,14 +131,22 @@ __global__ void __launch_bounds__(kPlanThreads)
     __syncthreads();
   }
   const std::int32_t n = base;
-  if (threadIdx.x == 0) *live = n;
+  if (threadIdx.x == 0) {
+    *live = n;
+    *live2 = 2 * n;
+  }
   const auto e_count = static_cast<std::uint32_t>(experts);
   for (std::uint32_t i = threadIdx.x; i < 9U * static_cast<std::uint32_t>(n); i += blockDim.x) {
     const std::uint32_t table = i / static_cast<std::uint32_t>(n),
                         h = i % static_cast<std::uint32_t>(n);
-    heavy_tables[(table * e_count) + h] =
-        tables[(table * e_count) + static_cast<std::uint32_t>(list[h])];
+    const std::uint64_t ptr = tables[(table * e_count) + static_cast<std::uint32_t>(list[h])];
+    heavy_tables[(table * e_count) + h] = ptr;
+    if (table == 0U) gu_packed[2U * h] = ptr;
+    if (table == 3U) gu_packed[(2U * h) + 1U] = ptr;
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 constexpr float kHadScale = 0.088388347648318447F;  // 1 / sqrt(128)
@@ -133,55 +200,66 @@ __global__ void __launch_bounds__(kWarps * 32)
                  const std::int64_t* token_sorted, const std::int32_t* list,
                  const std::int32_t* live, const std::uint64_t* tables, int experts, int first,
                  int batch, int width, float* slots) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
   const int n = min(first + batch, *live);
-  if (first >= n) return;
-  for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
-    const std::int32_t e = list[h];
-    const std::int64_t rows = count[e], base = slot_base[e];
-    const auto e_count = static_cast<std::uint64_t>(experts);
-    const auto* suh_g = reinterpret_cast<const __half*>(tables[(1U * e_count) + h]);
-    const auto* suh_u = reinterpret_cast<const __half*>(tables[(4U * e_count) + h]);
-    auto* a_g = reinterpret_cast<__half*>(slots + (base * width));
-    auto* a_u = a_g + (rows * width);
-    const unsigned lane = threadIdx.x % 32U;
-    const std::uint64_t chunks = static_cast<std::uint64_t>(width) / 128U;
-    const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
-    for (std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
-         i < total; i += static_cast<std::uint64_t>(gridDim.x) * kWarps) {
-      const std::uint64_t r = i / chunks, c = i % chunks;
-      const auto t = static_cast<std::uint64_t>(token_sorted[base + static_cast<std::int64_t>(r)]);
-      const std::uint64_t col = (c * 128U) + (4U * lane);
-      float xv[4], sg[4], su[4], g[4], u[4];
-      Load4(x + (t * static_cast<std::uint64_t>(width)) + col, xv);
-      Load4(suh_g + col, sg);
-      Load4(suh_u + col, su);
+  if (first < n) {
+    for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
+      const std::int32_t e = list[h];
+      const std::int64_t rows = count[e], base = slot_base[e];
+      const auto e_count = static_cast<std::uint64_t>(experts);
+      const auto* suh_g = reinterpret_cast<const __half*>(tables[(1U * e_count) + h]);
+      const auto* suh_u = reinterpret_cast<const __half*>(tables[(4U * e_count) + h]);
+      auto* a_g = reinterpret_cast<__half*>(slots + (base * width));
+      auto* a_u = a_g + (rows * width);
+      const unsigned lane = threadIdx.x % 32U;
+      const std::uint64_t chunks = static_cast<std::uint64_t>(width) / 128U;
+      const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
+      for (std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
+           i < total; i += static_cast<std::uint64_t>(gridDim.x) * kWarps) {
+        const std::uint64_t r = i / chunks, c = i % chunks;
+        const auto t = static_cast<std::uint64_t>(token_sorted[base + static_cast<std::int64_t>(r)]);
+        const std::uint64_t col = (c * 128U) + (4U * lane);
+        float xv[4], sg[4], su[4], g[4], u[4];
+        Load4(x + (t * static_cast<std::uint64_t>(width)) + col, xv);
+        Load4(suh_g + col, sg);
+        Load4(suh_u + col, su);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        g[j] = xv[j] * sg[j];
-        u[j] = xv[j] * su[j];
-      }
-      Hadamard128(g, lane);
-      Hadamard128(u, lane);
+        for (int j = 0; j < 4; ++j) {
+          g[j] = xv[j] * sg[j];
+          u[j] = xv[j] * su[j];
+        }
+        Hadamard128(g, lane);
+        Hadamard128(u, lane);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        g[j] *= kHadScale;
-        u[j] *= kHadScale;
+        for (int j = 0; j < 4; ++j) {
+          g[j] *= kHadScale;
+          u[j] *= kHadScale;
+        }
+        const std::uint64_t at = (r * static_cast<std::uint64_t>(width)) + col;
+        Store4(a_g + at, g);
+        Store4(a_u + at, u);
       }
-      const std::uint64_t at = (r * static_cast<std::uint64_t>(width)) + col;
-      Store4(a_g + at, g);
-      Store4(a_u + at, u);
     }
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // Gate/up's GEMM problems of list entries [first, first + batch): gate's
-// entry g, up's batch + g; past `live` an empty problem.
+// entry g, up's batch + g; past `live` an empty problem. `w` holds interleaved
+// [gate_0, up_0, gate_1, up_1, ...] slabs written by one fused reconstruct launch.
 __global__ void ArgsGateUpKernel(const std::int64_t* count, const std::int64_t* slot_base,
                                  const std::int32_t* list, const std::int32_t* live, int first,
                                  int batch, int width, int hidden, const float* slots,
                                  const __half* w, __half* g_out, __half* u_out,
                                  cutlass::gemm::GemmCoord* problems, std::uint64_t* ptrs,
                                  std::int64_t* lds) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
   const int n = *live;
   const auto wf = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hidden);
   for (int g = static_cast<int>(threadIdx.x); g < batch; g += static_cast<int>(blockDim.x)) {
@@ -197,7 +275,7 @@ __global__ void ArgsGateUpKernel(const std::int64_t* count, const std::int64_t* 
       problems[j] = cutlass::gemm::GemmCoord(static_cast<int>(m), hidden, width);
       ptrs[j] = reinterpret_cast<std::uint64_t>(a_g + (p == 0 ? 0 : m * width));
       ptrs[(2 * batch) + j] = reinterpret_cast<std::uint64_t>(
-          w + ((static_cast<std::uint64_t>(p * batch) + static_cast<std::uint64_t>(g)) * wf));
+          w + (((2ULL * static_cast<std::uint64_t>(g)) + static_cast<std::uint64_t>(p)) * wf));
       ptrs[(4 * batch) + j] = reinterpret_cast<std::uint64_t>(
           (p == 0 ? g_out : u_out) + (static_cast<std::uint64_t>(s) * hidden));
       lds[j] = width;
@@ -205,6 +283,9 @@ __global__ void ArgsGateUpKernel(const std::int64_t* count, const std::int64_t* 
       lds[(4 * batch) + j] = hidden;
     }
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // Down's GEMM problems: the GLU rows times expert g's [hidden, width] slab,
@@ -214,6 +295,9 @@ __global__ void ArgsDownKernel(const std::int64_t* count, const std::int64_t* sl
                                int batch, int width, int hidden, const __half* w, const __half* act,
                                float* slots, cutlass::gemm::GemmCoord* problems,
                                std::uint64_t* ptrs, std::int64_t* lds) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
   const int n = *live;
   const auto wf = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hidden);
   for (int g = static_cast<int>(threadIdx.x); g < batch; g += static_cast<int>(blockDim.x)) {
@@ -231,6 +315,9 @@ __global__ void ArgsDownKernel(const std::int64_t* count, const std::int64_t* sl
     lds[batch + g] = width;
     lds[(2 * batch) + g] = width;
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 __device__ __forceinline__ float ActGlu(float g, float u, int act, float limit) {
@@ -260,52 +347,59 @@ __global__ void __launch_bounds__(kWarps * 32)
               const std::int32_t* live, const std::uint64_t* tables, int experts, int first,
               int batch, int hidden, int logical_hidden, int act, float act_limit,
               const void* g_bias, const void* u_bias, bool bias_f32, __half* g, const __half* u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
   const int n = min(first + batch, *live);
-  if (first >= n) return;
-  const auto lf = static_cast<std::uint64_t>(logical_hidden > 0 ? logical_hidden : hidden);
-  for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
-    const std::int32_t e = list[h];
-    const std::int64_t rows = count[e], s = slot_base[e];
-    const auto e_count = static_cast<std::uint64_t>(experts);
-    const auto* svh_g = reinterpret_cast<const __half*>(tables[(2U * e_count) + h]);
-    const auto* svh_u = reinterpret_cast<const __half*>(tables[(5U * e_count) + h]);
-    const auto* suh_d = reinterpret_cast<const __half*>(tables[(7U * e_count) + h]);
-    const std::uint64_t bias_row = static_cast<std::uint64_t>(e) * lf;
-    const unsigned lane = threadIdx.x % 32U;
-    const std::uint64_t chunks = static_cast<std::uint64_t>(hidden) / 128U;
-    const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
-    for (std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
-         i < total; i += static_cast<std::uint64_t>(gridDim.x) * kWarps) {
-      const std::uint64_t r = i / chunks, c = i % chunks;
-      const std::uint64_t col = (c * 128U) + (4U * lane);
-      const std::uint64_t at = ((static_cast<std::uint64_t>(s) + r) * hidden) + col;
-      float gv[4], uv[4], sg[4], su[4], sd[4];
-      Load4(g + at, gv);
-      Load4(u + at, uv);
-      Load4(svh_g + col, sg);
-      Load4(svh_u + col, su);
-      Load4(suh_d + col, sd);
-      Hadamard128(gv, lane);
-      Hadamard128(uv, lane);
+  if (first < n) {
+    const auto lf = static_cast<std::uint64_t>(logical_hidden > 0 ? logical_hidden : hidden);
+    for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
+      const std::int32_t e = list[h];
+      const std::int64_t rows = count[e], s = slot_base[e];
+      const auto e_count = static_cast<std::uint64_t>(experts);
+      const auto* svh_g = reinterpret_cast<const __half*>(tables[(2U * e_count) + h]);
+      const auto* svh_u = reinterpret_cast<const __half*>(tables[(5U * e_count) + h]);
+      const auto* suh_d = reinterpret_cast<const __half*>(tables[(7U * e_count) + h]);
+      const std::uint64_t bias_row = static_cast<std::uint64_t>(e) * lf;
+      const unsigned lane = threadIdx.x % 32U;
+      const std::uint64_t chunks = static_cast<std::uint64_t>(hidden) / 128U;
+      const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
+      for (std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
+           i < total; i += static_cast<std::uint64_t>(gridDim.x) * kWarps) {
+        const std::uint64_t r = i / chunks, c = i % chunks;
+        const std::uint64_t col = (c * 128U) + (4U * lane);
+        const std::uint64_t at = ((static_cast<std::uint64_t>(s) + r) * hidden) + col;
+        float gv[4], uv[4], sg[4], su[4], sd[4];
+        Load4(g + at, gv);
+        Load4(u + at, uv);
+        Load4(svh_g + col, sg);
+        Load4(svh_u + col, su);
+        Load4(suh_d + col, sd);
+        Hadamard128(gv, lane);
+        Hadamard128(uv, lane);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const std::uint64_t cj = col + static_cast<std::uint64_t>(j);
-        if (cj < lf) {
-          float gval = gv[j] * kHadScale * sg[j];
-          float uval = uv[j] * kHadScale * su[j];
-          if (g_bias != nullptr) gval += LoadBiasElem(g_bias, bias_f32, bias_row + cj);
-          if (u_bias != nullptr) uval += LoadBiasElem(u_bias, bias_f32, bias_row + cj);
-          gv[j] = ActGlu(gval, uval, act, act_limit) * sd[j];
-        } else {
-          gv[j] = 0.0F;
+        for (int j = 0; j < 4; ++j) {
+          const std::uint64_t cj = col + static_cast<std::uint64_t>(j);
+          if (cj < lf) {
+            float gval = gv[j] * kHadScale * sg[j];
+            float uval = uv[j] * kHadScale * su[j];
+            if (g_bias != nullptr) gval += LoadBiasElem(g_bias, bias_f32, bias_row + cj);
+            if (u_bias != nullptr) uval += LoadBiasElem(u_bias, bias_f32, bias_row + cj);
+            gv[j] = ActGlu(gval, uval, act, act_limit) * sd[j];
+          } else {
+            gv[j] = 0.0F;
+          }
         }
-      }
-      Hadamard128(gv, lane);
+        Hadamard128(gv, lane);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) gv[j] *= kHadScale;
-      Store4(g + at, gv);
+        for (int j = 0; j < 4; ++j) gv[j] *= kHadScale;
+        Store4(g + at, gv);
+      }
     }
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // Down's output rotation per 128 columns of each slot row (H128, svh,
@@ -315,69 +409,75 @@ __global__ void __launch_bounds__(kWarps * 32)
               const std::int32_t* live, const std::uint64_t* tables, int experts, int first,
               int batch, int width, int logical_width, const void* d_bias, bool bias_f32,
               const __half* weight_sorted, float* slots) {
-  const int n = min(first + batch, *live);
-  if (first >= n) return;
-  const auto lw = static_cast<std::uint64_t>(logical_width > 0 ? logical_width : width);
-  for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
-    const std::int32_t e = list[h];
-    const std::int64_t rows = count[e], s = slot_base[e];
-    const auto* svh_d =
-        reinterpret_cast<const __half*>(tables[(8U * static_cast<std::uint64_t>(experts)) + h]);
-    const std::uint64_t bias_row = static_cast<std::uint64_t>(e) * lw;
-    const unsigned lane = threadIdx.x % 32U;
-    const std::uint64_t chunks = static_cast<std::uint64_t>(width) / 128U;
-    const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
-    for (std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
-         i < total; i += static_cast<std::uint64_t>(gridDim.x) * kWarps) {
-      const std::uint64_t r = i / chunks, c = i % chunks;
-      const std::uint64_t col = (c * 128U) + (4U * lane);
-      float* row = slots + ((static_cast<std::uint64_t>(s) + r) * width) + col;
-      const float4 z = *reinterpret_cast<const float4*>(row);
-      float v[4] = {z.x, z.y, z.z, z.w}, sv[4];
-      Load4(svh_d + col, sv);
-      Hadamard128(v, lane);
-      const float wt = __half2float(weight_sorted[s + static_cast<std::int64_t>(r)]);
-      float out[4];
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const std::uint64_t cj = col + static_cast<std::uint64_t>(j);
-        float val = v[j] * sv[j] * kHadScale;
-        if (d_bias != nullptr && cj < lw) val += LoadBiasElem(d_bias, bias_f32, bias_row + cj);
-        out[j] = val * wt;
-      }
-      // Streaming store to slots so final F32 writes do not evict the next batch's L2 working set.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-      asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};\n"
-                   :: "l"(row), "f"(out[0]), "f"(out[1]), "f"(out[2]), "f"(out[3])
-                   : "memory");
-#else
-      *reinterpret_cast<float4*>(row) = make_float4(out[0], out[1], out[2], out[3]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
 #endif
+  const int n = min(first + batch, *live);
+  if (first < n) {
+    const auto lw = static_cast<std::uint64_t>(logical_width > 0 ? logical_width : width);
+    for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
+      const std::int32_t e = list[h];
+      const std::int64_t rows = count[e], s = slot_base[e];
+      const auto* svh_d =
+          reinterpret_cast<const __half*>(tables[(8U * static_cast<std::uint64_t>(experts)) + h]);
+      const std::uint64_t bias_row = static_cast<std::uint64_t>(e) * lw;
+      const unsigned lane = threadIdx.x % 32U;
+      const std::uint64_t chunks = static_cast<std::uint64_t>(width) / 128U;
+      const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
+      for (std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
+           i < total; i += static_cast<std::uint64_t>(gridDim.x) * kWarps) {
+        const std::uint64_t r = i / chunks, c = i % chunks;
+        const std::uint64_t col = (c * 128U) + (4U * lane);
+        float* row = slots + ((static_cast<std::uint64_t>(s) + r) * width) + col;
+        const float4 z = *reinterpret_cast<const float4*>(row);
+        float v[4] = {z.x, z.y, z.z, z.w}, sv[4];
+        Load4(svh_d + col, sv);
+        Hadamard128(v, lane);
+        const float wt = __half2float(weight_sorted[s + static_cast<std::int64_t>(r)]);
+        float out[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const std::uint64_t cj = col + static_cast<std::uint64_t>(j);
+          float val = v[j] * sv[j] * kHadScale;
+          if (d_bias != nullptr && cj < lw) val += LoadBiasElem(d_bias, bias_f32, bias_row + cj);
+          out[j] = val * wt;
+        }
+        // Streaming store to slots so final F32 writes do not evict the next batch's L2 working set.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};\n"
+                     :: "l"(row), "f"(out[0]), "f"(out[1]), "f"(out[2]), "f"(out[3])
+                     : "memory");
+#else
+        *reinterpret_cast<float4*>(row) = make_float4(out[0], out[1], out[2], out[3]);
+#endif
+      }
     }
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 std::string Error(const char* what, cudaError_t error) {
   return std::format("heavy EXL3 MoE tier: {}: {}", what, cudaGetErrorString(error));
 }
 
-// Reconstructs list entries [first, first + batch) of projection `j` (0 gate,
-// 1 up, 2 down) in the rotated basis into consecutive [k, n] slabs at w.
-cudaError_t Reconstruct(const void* kernel, __half* w, const std::uint64_t* tables, int experts,
-                        int j, int first, int batch, int k, int n, const std::int32_t* live,
-                        cudaStream_t stream) {
+// Reconstructs `matrices` entries starting at `first` from `packed_base + first`
+// in the rotated basis into consecutive [k, n] slabs at w.
+cudaError_t ReconstructPtrs(const void* kernel, __half* w, const std::uint64_t* packed_base,
+                            int first, int matrices, int k, int n, const std::int32_t* live,
+                            int spread, cudaStream_t stream) {
   half* unpacked = reinterpret_cast<half*>(w);
-  const std::uint64_t* packed =
-      tables + ((3U * static_cast<std::uint64_t>(j)) * static_cast<std::uint64_t>(experts)) + first;
+  const std::uint64_t* packed = packed_base + first;
   int blocks_n = n / 16;
   std::size_t stride = static_cast<std::size_t>(k) * static_cast<std::size_t>(n);
   const std::int32_t* live_count = live;
   int first_entry = first;
-  int matrices = batch;
-  void* args[] = {&unpacked, &packed, &blocks_n, &stride, &live_count, &first_entry, &matrices};
+  int count = matrices;
+  void* args[] = {&unpacked, &packed, &blocks_n, &stride, &live_count, &first_entry, &count};
   return cudaLaunchKernel(kernel,
                           dim3(static_cast<unsigned>(n / 128), static_cast<unsigned>(k / 16),
-                               static_cast<unsigned>(std::min(batch, kSpread))),
+                               static_cast<unsigned>(std::min(matrices, spread))),
                           dim3(256), args, 0, stream);
 }
 
@@ -436,26 +536,31 @@ std::string Check(const Operands& o) {
   return {};
 }
 
-bool Prepare(int* blocks_gu, int* blocks_d) {
-  *blocks_gu = Blocks<GemmF16>();
-  *blocks_d = Blocks<GemmF32>();
-  return *blocks_gu > 0 && *blocks_d > 0;
+bool Prepare(GemmBlocks* blocks) {
+  blocks->gu_128 = Blocks<GemmF16_128>();
+  blocks->d_128 = Blocks<GemmF32_128>();
+  blocks->gu_64 = Blocks<GemmF16_64>();
+  blocks->d_64 = Blocks<GemmF32_64>();
+  return blocks->gu_128 > 0 && blocks->d_128 > 0 && blocks->gu_64 > 0 && blocks->d_64 > 0;
 }
 
-std::string Run(const Operands& o, int sms, int blocks_gu, int blocks_d, void* stream_handle,
-                bool* queued) {
+std::string Run(const Operands& o, int sms, GemmBlocks blocks, void* stream_handle, bool* queued) {
   *queued = false;
   if (auto checked = Check(o); !checked.empty()) return checked;
-  if (sms < 1 || blocks_gu < 1 || blocks_d < 1)
+  if (sms < 1 || blocks.gu_128 < 1 || blocks.d_128 < 1 || blocks.gu_64 < 1 || blocks.d_64 < 1)
     return "heavy EXL3 MoE tier: no co-resident GEMM blocks";
   auto stream = static_cast<cudaStream_t>(stream_handle);
   const std::uint64_t assignments =
       static_cast<std::uint64_t>(o.used) * static_cast<std::uint64_t>(o.tokens);
+  const bool use_m64 =
+      o.rows < 64 && assignments <= 64ULL * static_cast<std::uint64_t>(o.experts);
   const auto l = ScratchLayout(o.experts, assignments, o.width, o.hidden, o.batch);
   const std::uint64_t s = o.scratch;
   auto* list = At<std::int32_t>(s, l.list);
   auto* live = At<std::int32_t>(s, l.live);
+  auto* live2 = At<std::int32_t>(s, l.live2);
   auto* tables = At<std::uint64_t>(s, l.tables);
+  auto* gu_packed = At<std::uint64_t>(s, l.gu_packed);
   auto* g = At<__half>(s, l.g);
   auto* u = At<__half>(s, l.u);
   auto* w = At<__half>(s, l.w);
@@ -472,9 +577,11 @@ std::string Run(const Operands& o, int sms, int blocks_gu, int blocks_d, void* s
   auto* slots = At<float>(o.slots, 0);
   const int most = MaxHeavy(o.experts, assignments, o.rows);
 
-  PlanKernel<<<1, kPlanThreads, 0, stream>>>(
-      count, o.experts, o.rows, At<const std::uint64_t>(o.tables, 0), list, live, tables);
-  if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("plan", e);
+  if (cudaError_t e = LaunchWithPdl(PlanKernel, dim3(1), dim3(kPlanThreads), 0, stream, count,
+                                    o.experts, o.rows, At<const std::uint64_t>(o.tables, 0), list,
+                                    live, live2, tables, gu_packed);
+      e != cudaSuccess)
+    return Error("plan", e);
   *queued = true;
   // Blocks an expert of the row kernels (a warp a row's 128 columns): sized
   // for the fewest rows a heavy expert has (rows + 1); each loops over the rest.
@@ -484,51 +591,63 @@ std::string Run(const Operands& o, int sms, int blocks_gu, int blocks_d, void* s
     return static_cast<unsigned>(std::clamp<std::uint64_t>((warps + kWarps - 1) / kWarps, 1, 1024));
   };
   const unsigned batch_y = static_cast<unsigned>(std::min(o.batch, kSpread));
-  const std::uint64_t wf =
-      static_cast<std::uint64_t>(o.width) * static_cast<std::uint64_t>(o.hidden);
+  const std::uint64_t* down_packed = tables + (6U * static_cast<std::uint64_t>(o.experts));
   for (int first = 0; first < most; first += o.batch) {
-    GatherKernel<<<dim3(row_blocks(o.width), batch_y), kWarps * 32, 0, stream>>>(
-        At<const __half>(o.x_half, 0), count, slot_base, token_sorted, list, live, tables,
-        o.experts, first, o.batch, o.width, slots);
-    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("gather", e);
-    if (cudaError_t e = Reconstruct(o.reconstruct_gu, w, tables, o.experts, 0, first, o.batch,
-                                    o.width, o.hidden, live, stream);
+    if (cudaError_t e = LaunchWithPdl(GatherKernel, dim3(row_blocks(o.width), batch_y),
+                                      dim3(kWarps * 32), 0, stream, At<const __half>(o.x_half, 0),
+                                      count, slot_base, token_sorted, list, live, tables, o.experts,
+                                      first, o.batch, o.width, slots);
         e != cudaSuccess)
-      return Error("reconstruct gate", e);
+      return Error("gather", e);
+    if (cudaError_t e = ReconstructPtrs(o.reconstruct_gu, w, gu_packed, 2 * first, 2 * o.batch,
+                                        o.width, o.hidden, live2, 2 * kSpread, stream);
+        e != cudaSuccess)
+      return Error("reconstruct gate/up", e);
     if (cudaError_t e =
-            Reconstruct(o.reconstruct_gu, w + (static_cast<std::uint64_t>(o.batch) * wf), tables,
-                        o.experts, 1, first, o.batch, o.width, o.hidden, live, stream);
+            LaunchWithPdl(ArgsGateUpKernel, dim3(1), dim3(64), 0, stream, count, slot_base, list,
+                          live, first, o.batch, o.width, o.hidden, slots, w, g, u, problems_gu,
+                          ptrs_gu, lds_gu);
         e != cudaSuccess)
-      return Error("reconstruct up", e);
-    ArgsGateUpKernel<<<1, 64, 0, stream>>>(count, slot_base, list, live, first, o.batch, o.width,
-                                           o.hidden, slots, w, g, u, problems_gu, ptrs_gu, lds_gu);
-    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("gate/up arguments", e);
-    if (auto failed = RunGemm<GemmF16, cutlass::half_t>(problems_gu, 2 * o.batch, ptrs_gu, lds_gu,
-                                                        sms, blocks_gu, stream);
+      return Error("gate/up arguments", e);
+    if (auto failed =
+            use_m64 ? RunGemm<GemmF16_64, cutlass::half_t>(problems_gu, 2 * o.batch, ptrs_gu,
+                                                           lds_gu, sms, blocks.gu_64, stream)
+                    : RunGemm<GemmF16_128, cutlass::half_t>(problems_gu, 2 * o.batch, ptrs_gu,
+                                                            lds_gu, sms, blocks.gu_128, stream);
         !failed.empty())
       return failed;
-    GluKernel<<<dim3(row_blocks(o.hidden), batch_y), kWarps * 32, 0, stream>>>(
-        count, slot_base, list, live, tables, o.experts, first, o.batch, o.hidden,
-        o.logical_hidden > 0 ? o.logical_hidden : o.hidden, o.act, o.act_limit,
-        o.g_bias != 0 ? At<const void>(o.g_bias, 0) : nullptr,
-        o.u_bias != 0 ? At<const void>(o.u_bias, 0) : nullptr, o.bias_f32, g, u);
-    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("GLU", e);
-    if (cudaError_t e = Reconstruct(o.reconstruct_d, w, tables, o.experts, 2, first, o.batch,
-                                    o.hidden, o.width, live, stream);
+    if (cudaError_t e = LaunchWithPdl(
+            GluKernel, dim3(row_blocks(o.hidden), batch_y), dim3(kWarps * 32), 0, stream, count,
+            slot_base, list, live, tables, o.experts, first, o.batch, o.hidden,
+            o.logical_hidden > 0 ? o.logical_hidden : o.hidden, o.act, o.act_limit,
+            o.g_bias != 0 ? At<const void>(o.g_bias, 0) : nullptr,
+            o.u_bias != 0 ? At<const void>(o.u_bias, 0) : nullptr, o.bias_f32, g, u);
+        e != cudaSuccess)
+      return Error("GLU", e);
+    if (cudaError_t e = ReconstructPtrs(o.reconstruct_d, w, down_packed, first, o.batch, o.hidden,
+                                        o.width, live, kSpread, stream);
         e != cudaSuccess)
       return Error("reconstruct down", e);
-    ArgsDownKernel<<<1, 64, 0, stream>>>(count, slot_base, list, live, first, o.batch, o.width,
-                                         o.hidden, w, g, slots, problems_d, ptrs_d, lds_d);
-    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("down arguments", e);
+    if (cudaError_t e = LaunchWithPdl(ArgsDownKernel, dim3(1), dim3(64), 0, stream, count,
+                                      slot_base, list, live, first, o.batch, o.width, o.hidden, w,
+                                      g, slots, problems_d, ptrs_d, lds_d);
+        e != cudaSuccess)
+      return Error("down arguments", e);
     if (auto failed =
-            RunGemm<GemmF32, float>(problems_d, o.batch, ptrs_d, lds_d, sms, blocks_d, stream);
+            use_m64 ? RunGemm<GemmF32_64, float>(problems_d, o.batch, ptrs_d, lds_d, sms,
+                                                 blocks.d_64, stream)
+                    : RunGemm<GemmF32_128, float>(problems_d, o.batch, ptrs_d, lds_d, sms,
+                                                  blocks.d_128, stream);
         !failed.empty())
       return failed;
-    OutKernel<<<dim3(row_blocks(o.width), batch_y), kWarps * 32, 0, stream>>>(
-        count, slot_base, list, live, tables, o.experts, first, o.batch, o.width,
-        o.logical_width > 0 ? o.logical_width : o.width,
-        o.d_bias != 0 ? At<const void>(o.d_bias, 0) : nullptr, o.bias_f32, weight_sorted, slots);
-    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("output rotation", e);
+    if (cudaError_t e = LaunchWithPdl(
+            OutKernel, dim3(row_blocks(o.width), batch_y), dim3(kWarps * 32), 0, stream, count,
+            slot_base, list, live, tables, o.experts, first, o.batch, o.width,
+            o.logical_width > 0 ? o.logical_width : o.width,
+            o.d_bias != 0 ? At<const void>(o.d_bias, 0) : nullptr, o.bias_f32, weight_sorted,
+            slots);
+        e != cudaSuccess)
+      return Error("output rotation", e);
   }
   return {};
 }
