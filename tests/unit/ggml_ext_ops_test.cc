@@ -2243,6 +2243,8 @@ TEST_F(GgmlExtOpsTest, SplitExpertTileProductsInOneExpertGroupsMatchTheReference
     for (const ggml_prec precision : SourcePrecisions(type)) {
       const std::string what =
           std::string(ggml_type_name(type)) + std::string(PrecisionLabel(precision));
+      const bool custom_mxfp4_f8 =
+          type == GGML_TYPE_MXFP4 && precision == GGML_PREC_F8 && cc >= 1200;
       const auto run = [&](int group, const std::string& arm) {
         kg::SetMmqColumnGroupOverride(group);
         auto* w = Place(ggml_new_tensor_3d(c(), type, kInner, kOut, kExperts), weights.bytes);
@@ -2254,7 +2256,12 @@ TEST_F(GgmlExtOpsTest, SplitExpertTileProductsInOneExpertGroupsMatchTheReference
         auto path = kg::SelectMulMatQ(launch(), product);
         EXPECT_TRUE(path.has_value() && *path == QuantMulMatPath::kTile) << what << " " << arm;
         const auto fixup = kg::MulMatQStreamKFixupBytes(launch(), product);
-        EXPECT_TRUE(fixup.has_value() && *fixup > 0) << what << " " << arm << ": no stream-k split";
+        if (custom_mxfp4_f8 && group == 0) {
+          EXPECT_TRUE(fixup.has_value() && *fixup == 0)
+              << what << " " << arm << ": custom MXFP4xMXFP8 kernel needs no stream-k fixup";
+        } else {
+          EXPECT_TRUE(fixup.has_value() && *fixup > 0) << what << " " << arm << ": no stream-k split";
+        }
         Launched(kg::MulMatQ(launch(), product), what + " " + arm);
         std::vector<float> got = Download(product);
         ExpectNmse(got, want, QuantizedBound(type, QuantMulMatPath::kTile, cc, precision),
@@ -2270,10 +2277,12 @@ TEST_F(GgmlExtOpsTest, SplitExpertTileProductsInOneExpertGroupsMatchTheReference
       const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
         return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
       };
-      EXPECT_TRUE(same(chosen, forced)) << what << ": the launcher did not take its expert group";
-      if (precision != GGML_PREC_Q4) {
-        EXPECT_FALSE(same(chosen, upstream)) << what << ": the launch did not split differently";
-        EXPECT_FALSE(same(chosen, one)) << what << ": the launch did not split differently";
+      if (!custom_mxfp4_f8) {
+        EXPECT_TRUE(same(chosen, forced)) << what << ": the launcher did not take its expert group";
+        if (precision != GGML_PREC_Q4) {
+          EXPECT_FALSE(same(chosen, upstream)) << what << ": the launch did not split differently";
+          EXPECT_FALSE(same(chosen, one)) << what << ": the launch did not split differently";
+        }
       }
     }
   }

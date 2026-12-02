@@ -126,7 +126,7 @@ if(LLMP_CUDA)
   target_sources(llmp_ggml_objects PRIVATE qhead.cu)
   target_sources(llmp_ggml_objects PRIVATE media_ops.cu)
   target_sources(llmp_ggml_objects PRIVATE hc_norm.cu sinkhorn.cu)
-  target_sources(llmp_ggml_objects PRIVATE mul_mat_q_glu.cu)
+  target_sources(llmp_ggml_objects PRIVATE mul_mat_q_glu.cu mxfp4_mxfp8_mma.cu)
   target_sources(llmp_ggml_objects PRIVATE outa.cu)
   target_sources(llmp_ggml_objects PRIVATE norm_fused.cu fattn_owner.cu fattn_owner_common.cu set_rows_group.cu)
   # XM2's FA2-class prefill attention: the glue here, its kernels (a port of
@@ -218,7 +218,7 @@ if(LLMP_CUDA)
                    qhead.h qhead.cc qhead.cu
                    media_ops.cu
                    hc_norm.h hc_norm.cc hc_norm.cu sinkhorn.h sinkhorn.cu
-                   mul_mat_q_glu.cuh mul_mat_q_glu.cu
+                   mul_mat_q_glu.cuh mul_mat_q_glu.cu mxfp4_mxfp8_mma.cuh mxfp4_mxfp8_mma.cu
                    outa.h outa.cc outa.cu
                    norm_fused.h norm_fused.cc norm_fused.cu
                    set_rows_group.h set_rows_group.cc set_rows_group.cu
@@ -301,7 +301,7 @@ if(LLMP_CUDA)
   # (llmp_fused.cu) build with the same flags, so that their arithmetic
   # compiles as the nodes' does.
   set_source_files_properties(fattn_owner.cu fattn_owner_common.cu fattn_mma.cu fattn_mma_common.cu fattn_mma_d128.cu fattn_mma_d192.cu fattn_mma_d256_gqa2.cu fattn_mma_d256.cu fattn_mma_d512.cu fattn_mma_d512_q16.cu fattn_mma_group4.cu fattn_mma_mla.cu fattn_mla_decode.cu
-                              mul_mat_q.cu mul_mat_q_glu.cu mul_mat_q2_d2r.cu mmvq_rows.cu ops_ext.cu llmp_fused.cu gdn_chunked.cu ssm_chunked.cu llmp_moe.cu
+                              mul_mat_q.cu mul_mat_q_glu.cu mxfp4_mxfp8_mma.cu mul_mat_q2_d2r.cu mmvq_rows.cu ops_ext.cu llmp_fused.cu gdn_chunked.cu ssm_chunked.cu llmp_moe.cu
                               vecq.cu mqa_fast.cu mqa_sparse.cu weighted_reduce.cu topk_moe.cu qhead.cu outa.cu hc_norm.cu sinkhorn.cu PROPERTIES COMPILE_OPTIONS
                               "-use_fast_math;-extended-lambda")
 

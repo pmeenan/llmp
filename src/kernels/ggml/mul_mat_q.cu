@@ -32,6 +32,7 @@
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/mul_mat_q_glu.cuh"
+#include "kernels/ggml/mxfp4_mxfp8_mma.cuh"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/ggml/validate_util.h"
@@ -136,7 +137,12 @@ void MmqCase(ggml_type type, ggml_prec precision, ggml_backend_cuda_context& con
       if (precision == GGML_PREC_Q4) {
         mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q4>(context, args, stream);
       } else if (precision == GGML_PREC_F8) {
-        mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_F8>(context, args, stream);
+        const int cc = ggml_cuda_info().devices[context.device].cc;
+        if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseMxfp4Mxfp8Mma(cc, args)) {
+          CUDA_CHECK(LaunchMxfp4Mxfp8Mma(args, stream));
+        } else {
+          mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_F8>(context, args, stream);
+        }
       } else {
         mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q8>(context, args, stream);
       }
@@ -164,20 +170,6 @@ bool GluPair(const LaunchContext& launch, const ggml_tensor* first, const ggml_t
              bool compact_experts) {
   return compact_experts && Device(launch).cc == GGML_CUDA_CC_DGX_SPARK &&
          IsMulMatIdQPairGluPair(first, second);
-}
-
-// The tile width a pair's tile list is built for and its products launch
-// at, with or without the activation write-back (one plan serves both): a
-// write-back pair's (mul_mat_q_glu.cu: IQ2_XXS 64, IQ2_XS 128), the
-// occupancy-two IQ2_XXS product's 64, else upstream's choice (0).
-int PairListJ(const LaunchContext& launch, const ggml_tensor* first, const ggml_tensor* second) {
-  if (second == nullptr) {
-    return 0;
-  }
-  if (GluPair(launch, first, second, true)) {
-    return 64;
-  }
-  return Iq2Occ2Pair(launch, first, second, true) ? 64 : 0;
 }
 
 constexpr std::uint64_t kBlock = 256;  // the pool's block boundary (launch.h)
@@ -262,9 +254,50 @@ std::uint64_t Src1Padding(const ggml_cuda_mmq_config& config) {
 
 // mmq.cu's ncols_opt for an expert product, the columns its tile width is
 // chosen for: one expert's average share of the routed rows (69ee2ecc0
-// applies this on every device).
-std::int64_t ExpertColumnsOpt(std::int64_t rows, std::int64_t experts) {
-  return (rows + experts - 1) / experts;
+// applies this on every device). For Blackwell MXFP4 + GGML_PREC_F8, size
+// the tile width to absorb per-expert routing skew (mean + max(8, mean/2))
+// so ~95%+ of experts fit in a single column tile instead of re-reading
+// expert weights from DRAM twice.
+std::int64_t ExpertColumnsOpt(std::int64_t rows, std::int64_t experts,
+                              ggml_type type = GGML_TYPE_COUNT,
+                              ggml_prec precision = GGML_PREC_UNDEFINED) {
+  const std::int64_t mean = (rows + experts - 1) / experts;
+  if (ggml_cuda_mmq_llmp_column_group_override == 0 && type == GGML_TYPE_MXFP4 &&
+      precision == GGML_PREC_F8) {
+    return mean + std::max<std::int64_t>(8, mean / 2);
+  }
+  return mean;
+}
+
+// The tile width a pair's tile list is built for and its products launch
+// at, with or without the activation write-back (one plan serves both): a
+// write-back pair's (mul_mat_q_glu.cu: IQ2_XXS 64, IQ2_XS 128; MXFP4 F8
+// 64 or 128 via mxfp4_mxfp8_mma.cu), the occupancy-two IQ2_XXS product's
+// 64, else upstream's choice (0).
+int PairListJ(const LaunchContext& launch, const ggml_tensor* first, const ggml_tensor* second) {
+  if (second == nullptr) {
+    return 0;
+  }
+  if (GluPair(launch, first, second, true)) {
+    if (first->src[0]->type == GGML_TYPE_MXFP4 &&
+        PackingPrecision(first, Device(launch).cc) == GGML_PREC_F8) {
+      const std::int64_t rows = first->src[1]->ne[2] * first->src[2]->ne[0];
+      const std::int64_t experts = first->src[0]->ne[2];
+      const std::int64_t cols_opt =
+          ExpertColumnsOpt(rows, experts, GGML_TYPE_MXFP4, GGML_PREC_F8);
+      const std::int64_t ntj128 = ((rows + 127) / 128) + experts;
+      const bool aligned_w =
+          (first->src[0]->data == nullptr ||
+           (reinterpret_cast<std::uintptr_t>(first->src[0]->data) & 15U) == 0) &&
+          (second->src[0]->data == nullptr ||
+           (reinterpret_cast<std::uintptr_t>(second->src[0]->data) & 15U) == 0);
+      if (cols_opt > 64 && ntj128 <= 65535 && first->src[0]->ne[1] % 128 == 0 && aligned_w) {
+        return 128;
+      }
+    }
+    return 64;
+  }
+  return Iq2Occ2Pair(launch, first, second, true) ? 64 : 0;
 }
 
 // The entries of upstream's expert tile list for `rows` routed rows in tiles
@@ -430,7 +463,8 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(
   // for experts against the tokens (ncols_opt), not the slot axis.
   const std::int64_t columns_opt =
       node->op == GGML_OP_MUL_MAT_ID
-          ? ExpertColumnsOpt(input->ne[2] * node->src[2]->ne[0], weights->ne[2])
+          ? ExpertColumnsOpt(input->ne[2] * node->src[2]->ne[0], weights->ne[2], weights->type,
+                             precision)
           : node->ne[1];
   const auto chosen =
       list_j != 0 && node->op == GGML_OP_MUL_MAT_ID
@@ -479,13 +513,22 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(
   if (row_scales) {
     draws.Add((rows + j_best) * sizeof(float));  // patch 0020's J guard
   }
+  const bool custom_mxfp4_f8 =
+      ggml_cuda_mmq_llmp_column_group_override == 0 && weights->type == GGML_TYPE_MXFP4 &&
+      precision == GGML_PREC_F8 && blackwell_mma_available(cc) && ntj > 0 && ntj <= 65535 &&
+      weights->ne[3] == 1 && input->ne[3] == 1 &&
+      (weights->data == nullptr || (reinterpret_cast<std::uintptr_t>(weights->data) & 15U) == 0);
   // The tile grid spans upstream's tile list, one plane.
-  auto fixup = TileFixup(launch, *chosen, weights->type, weights->ne[1], weights->ne[0], ntj, 1);
-  if (!fixup) {
-    return std::unexpected(fixup.error());
+  std::uint64_t fixup_val = 0;
+  if (!custom_mxfp4_f8) {
+    auto fixup = TileFixup(launch, *chosen, weights->type, weights->ne[1], weights->ne[0], ntj, 1);
+    if (!fixup) {
+      return std::unexpected(fixup.error());
+    }
+    fixup_val = *fixup;
   }
-  draws.Add(*fixup);
-  if (fixup_bytes != nullptr) *fixup_bytes = *fixup;
+  draws.Add(fixup_val);
+  if (fixup_bytes != nullptr) *fixup_bytes = fixup_val;
   return draws.total();
 }
 
@@ -719,6 +762,137 @@ std::expected<void, KernelFailure> MulMatQ(LaunchContext& launch, ggml_tensor* n
   auto scratch = PlanMulMatQ(launch, node);
   if (!scratch) {
     return std::unexpected(scratch.error());
+  }
+  const int cc = Device(launch).cc;
+  if (ggml_cuda_mmq_llmp_column_group_override == 0 && node->src[0]->type == GGML_TYPE_MXFP4 &&
+      PackingPrecision(node, cc) == GGML_PREC_F8) {
+    const ggml_tensor* weights = node->src[0];
+    const ggml_tensor* input = node->src[1];
+    const std::int64_t columns_opt =
+        node->op == GGML_OP_MUL_MAT_ID
+            ? ExpertColumnsOpt(input->ne[2] * node->src[2]->ne[0], weights->ne[2], GGML_TYPE_MXFP4,
+                               GGML_PREC_F8)
+            : node->ne[1];
+    const auto chosen = ChosenTile(launch, GGML_TYPE_MXFP4, GGML_PREC_F8, weights->ne[1], columns_opt);
+    if (!chosen) return std::unexpected(chosen.error());
+    const int j_best = chosen->J;
+    const auto src1_padding = static_cast<std::size_t>(Src1Padding(*chosen));
+    return launch.Run(base::Bytes(*scratch), [node, j_best,
+                                              src1_padding](ggml_backend_cuda_context& context) {
+      const ggml_tensor* src0 = node->src[0];
+      const ggml_tensor* src1 = node->src[1];
+      const ggml_tensor* ids = node->op == GGML_OP_MUL_MAT_ID ? node->src[2] : nullptr;
+      cudaStream_t stream = context.stream();
+      const auto ts0 = static_cast<std::int64_t>(ggml_type_size(GGML_TYPE_MXFP4));
+      const std::int64_t padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+      const auto* x = static_cast<const float*>(src1->data);
+      const auto s11 = static_cast<std::int64_t>(src1->nb[1] / sizeof(float));
+      const auto s12 = static_cast<std::int64_t>(src1->nb[2] / sizeof(float));
+      const auto s13 = static_cast<std::int64_t>(src1->nb[3] / sizeof(float));
+      if (ids == nullptr) {
+        const std::int64_t ne11 = src1->ne[1];
+        const std::int64_t ne12 = src1->ne[2];
+        const std::int64_t ne13 = src1->ne[3];
+        const auto columns = static_cast<std::size_t>(ne11 * ne12 * ne13);
+        const auto nbytes =
+            (columns * static_cast<std::size_t>(padded) * sizeof(block_q8_1_mmq) / QK8_1_MMQ) +
+            src1_padding;
+        ggml_cuda_pool_alloc<char> quantized(context.pool(), nbytes);
+        quantize_mmq_mxfp8_cuda(x, nullptr, quantized.get(), src1->ne[0], s11, s12, s13, padded,
+                                ne11, ne12, ne13, stream);
+        CUDA_CHECK(cudaGetLastError());
+        const std::int64_t sy2 = ne11 * padded * static_cast<std::int64_t>(sizeof(block_q8_1)) /
+                                 (QK8_1 * static_cast<std::int64_t>(sizeof(int)));
+        const std::int64_t sy3 = ne12 * sy2;
+        const mmq_args args = {static_cast<const char*>(src0->data),
+                               GGML_TYPE_MXFP4,
+                               reinterpret_cast<const int*>(quantized.get()),
+                               nullptr,
+                               nullptr,
+                               static_cast<float*>(node->data),
+                               nullptr,
+                               src0->ne[0],
+                               src0->ne[1],
+                               node->ne[1],
+                               static_cast<std::int64_t>(src0->nb[1]) / ts0,
+                               ne11,
+                               static_cast<std::int64_t>(node->nb[1] / sizeof(float)),
+                               src0->ne[2],
+                               ne12,
+                               static_cast<std::int64_t>(src0->nb[2]) / ts0,
+                               sy2,
+                               static_cast<std::int64_t>(node->nb[2] / sizeof(float)),
+                               src0->ne[3],
+                               ne13,
+                               static_cast<std::int64_t>(src0->nb[3]) / ts0,
+                               sy3,
+                               static_cast<std::int64_t>(node->nb[3] / sizeof(float)),
+                               (node->ne[1] + j_best - 1) / j_best,
+                               j_best,
+                               {}};
+        MmqCase(GGML_TYPE_MXFP4, GGML_PREC_F8, context, args, stream);
+      } else {
+        const std::int64_t used = ids->ne[0];
+        const std::int64_t tokens = src1->ne[2];
+        const std::int64_t rows = tokens * used;
+        ggml_cuda_pool_alloc<std::int32_t> ids_src(context.pool(), static_cast<std::size_t>(rows));
+        ggml_cuda_pool_alloc<std::int32_t> ids_dst(context.pool(),
+                                                   static_cast<std::size_t>(rows + j_best - 1));
+        const std::int64_t ntj = ExpertTileEntries(rows, src0->ne[2], j_best);
+        ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(context.pool(),
+                                                                  static_cast<std::size_t>(ntj));
+        const bool broadcast = src1->ne[1] == 1 && used > 1;
+        ggml_cuda_launch_mm_ids_helper(
+            static_cast<const std::int32_t*>(ids->data), ids_src.get(), ids_dst.get(),
+            tile_spec.get(), static_cast<int>(src0->ne[2]), static_cast<int>(tokens),
+            static_cast<int>(used), static_cast<int>(src1->ne[1]), j_best,
+            static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
+            static_cast<int>(src1->nb[2] / src1->nb[1]), broadcast, stream);
+        CUDA_CHECK(cudaGetLastError());
+        const auto nbytes =
+            (static_cast<std::size_t>(rows * padded) * sizeof(block_q8_1_mmq) / QK8_1_MMQ) +
+            src1_padding;
+        ggml_cuda_pool_alloc<char> quantized(context.pool(), nbytes);
+        if (broadcast) {
+          quantize_scatter_mmq_mxfp8_cuda(x, ids_src.get(), quantized.get(), src1->ne[0], s12,
+                                          padded, tokens, rows, static_cast<int>(used), stream);
+        } else {
+          quantize_mmq_mxfp8_cuda(x, ids_src.get(), quantized.get(), src1->ne[0], s11, s12, s13,
+                                  padded, rows, 1, 1, stream);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        const std::int64_t sy2 = src1->ne[1] * padded * static_cast<std::int64_t>(sizeof(block_q8_1)) /
+                                 (QK8_1 * static_cast<std::int64_t>(sizeof(int)));
+        const std::int64_t sy3 = tokens * sy2;
+        const mmq_args args = {static_cast<const char*>(src0->data),
+                               GGML_TYPE_MXFP4,
+                               reinterpret_cast<const int*>(quantized.get()),
+                               ids_dst.get(),
+                               tile_spec.get(),
+                               static_cast<float*>(node->data),
+                               nullptr,
+                               src0->ne[0],
+                               src0->ne[1],
+                               rows,
+                               static_cast<std::int64_t>(src0->nb[1]) / ts0,
+                               rows,
+                               static_cast<std::int64_t>(node->nb[1] / sizeof(float)),
+                               src0->ne[2],
+                               1,
+                               static_cast<std::int64_t>(src0->nb[2]) / ts0,
+                               sy2,
+                               static_cast<std::int64_t>(node->nb[2] / sizeof(float)),
+                               src0->ne[3],
+                               src1->ne[3],
+                               static_cast<std::int64_t>(src0->nb[3]) / ts0,
+                               sy3,
+                               static_cast<std::int64_t>(node->nb[3] / sizeof(float)),
+                               ntj,
+                               j_best,
+                               {}};
+        MmqCase(GGML_TYPE_MXFP4, GGML_PREC_F8, context, args, stream);
+      }
+    });
   }
   return launch.Run(base::Bytes(*scratch), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* ids = node->op == GGML_OP_MUL_MAT_ID ? node->src[2] : nullptr;
@@ -1314,7 +1488,7 @@ std::expected<void, KernelFailure> RunExpertProducts(
           ? FixedTile(launch, first->src[0]->type, precision, first->src[0]->ne[1], list_j)
           : ChosenTile(launch, first->src[0]->type, precision, first->src[0]->ne[1],
                        ExpertColumnsOpt(first->src[1]->ne[2] * first->src[2]->ne[0],
-                                        first->src[0]->ne[2]));
+                                        first->src[0]->ne[2], first->src[0]->type, precision));
   if (!chosen) return std::unexpected(chosen.error());
   const int j_best = chosen->J;
   const auto src1_padding = static_cast<std::size_t>(Src1Padding(*chosen));
@@ -1450,9 +1624,16 @@ std::expected<void, KernelFailure> RunExpertProducts(
                                       glu_q8 ? glu->data : nullptr,
                                       static_cast<int>(glu_q8_layout), stream));
       } else if (type == GGML_TYPE_MXFP4 && precision == GGML_PREC_F8 && activation) {
-        CUDA_CHECK(LaunchMxfp4PairGluUp(context, args, static_cast<const float*>(second->data),
-                                        ggml_get_glu_op(glu), MulMatIdQPairGluLimit(glu),
-                                        glu_q8 ? glu->data : nullptr, stream));
+        const int cc = ggml_cuda_info().devices[context.device].cc;
+        if (CanUseMxfp4Mxfp8Mma(cc, args) && (!glu_q8 || args.nrows_x % 128 == 0)) {
+          CUDA_CHECK(LaunchMxfp4Mxfp8MmaGlu(args, static_cast<const float*>(second->data),
+                                            ggml_get_glu_op(glu), MulMatIdQPairGluLimit(glu),
+                                            glu_q8 ? glu->data : nullptr, stream));
+        } else {
+          CUDA_CHECK(LaunchMxfp4PairGluUp(context, args, static_cast<const float*>(second->data),
+                                          ggml_get_glu_op(glu), MulMatIdQPairGluLimit(glu),
+                                          glu_q8 ? glu->data : nullptr, stream));
+        }
       } else if (type == GGML_TYPE_IQ2_XXS && iq2_occ2) {
         CUDA_CHECK(ggml_cuda_mul_mat_iq2_occ2_pair_product(context, args, stream));
       } else {

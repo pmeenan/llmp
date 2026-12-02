@@ -195,6 +195,10 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     # FA2's retained traits header its upstream __CUDA_ARCH__ >= 750 guard.
     "src/kernels/ggml/fa2_prefill.h": {86: "CUDA compute capability 8.6 (sm_86), a measured band's device"},
     "src/kernels/ggml/fa2_kernel_traits.h": {750: "upstream FA2's __CUDA_ARCH__ >= 750 ldmatrix guard"},
+    "src/kernels/ggml/mxfp4_mxfp8_mma.cu": {
+        0x0F0F0F0F: "MXFP4 packed 4-byte low-nibble E2M1 bitmask for mxf8f6f4 block-scaled MMA",
+        0x3C3C3C3C: "MXFP4 packed 4-byte high-nibble E2M1 container bitmask (bits [5:2]) for mxf8f6f4 MMA",
+    },
     "src/kernels/ggml/vecq.cu": {
         0x3F3F: "GGML Q4_K/Q5_K packed low-6-bit scale/min bitmask (vecdotq.cuh)",
         0x0F0F: "GGML Q4_K/Q5_K packed high-nibble scale/min bitmask (vecdotq.cuh)",
