@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -29,6 +30,7 @@
 #include "base/report.h"
 #include "chat/chat.h"
 #include "components/state_encoding.h"
+#include "components/step.h"
 #include "engine/request_cohort.h"
 #include "format/encoding.h"
 #include "format/tensor_format.h"
@@ -47,6 +49,113 @@ namespace {
 namespace fs = std::filesystem;
 namespace ja = llmp::artifact;
 namespace json = llmp::base::json;
+
+std::uint64_t AddSat(std::uint64_t a, std::uint64_t b) {
+  std::uint64_t out = 0;
+  return __builtin_add_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
+}
+
+std::uint64_t MulSat(std::uint64_t a, std::uint64_t b) {
+  std::uint64_t out = 0;
+  return __builtin_mul_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
+}
+
+std::uint64_t SpecParamInt(const spec::ComponentRef& comp, std::string_view name,
+                           std::uint64_t fallback = 0) {
+  if (const spec::Param* p = comp.Find(name); p != nullptr) {
+    if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr && *v > 0) {
+      return static_cast<std::uint64_t>(*v);
+    }
+  }
+  return fallback;
+}
+
+ArtifactFacts::PrefillGeometry ExtractPrefillGeometry(const spec::ModelSpec& spec) {
+  ArtifactFacts::PrefillGeometry g{};
+  if (spec.stages.empty()) return g;
+  const spec::Stage& stage = spec.stages.front();
+  g.valid = true;
+  g.hidden = stage.stream.width;
+  g.streams = std::max<std::uint64_t>(1U, stage.stream.streams);
+  for (const spec::Layer& layer : stage.layers) {
+    for (const spec::ComponentRef& comp : layer.components) {
+      const std::uint64_t experts = SpecParamInt(comp, "experts");
+      const std::uint64_t used = SpecParamInt(comp, "used", SpecParamInt(comp, "experts_used"));
+      const std::uint64_t expert_inter =
+          SpecParamInt(comp, "expert_hidden", SpecParamInt(comp, "expert_intermediate"));
+      const std::uint64_t dense_w =
+          SpecParamInt(comp, "hidden", SpecParamInt(comp, "intermediate", SpecParamInt(comp, "ffn_width")));
+      if (experts > 1 && used > 0) {
+        if (g.experts == 0 || (experts * g.experts_used > g.experts * used)) {
+          g.experts = experts;
+          g.experts_used = used;
+        }
+        if (expert_inter > 0) {
+          g.moe_hidden_x_used = std::max(g.moe_hidden_x_used, MulSat(used, expert_inter));
+        }
+      }
+      if (dense_w > 0) {
+        g.dense_hidden = std::max(g.dense_hidden, dense_w);
+      }
+      const std::uint64_t heads = SpecParamInt(comp, "heads");
+      const std::uint64_t key_dim = SpecParamInt(
+          comp, "key_dim", SpecParamInt(comp, "head_dim", SpecParamInt(comp, "qk_nope_head_dim")));
+      const std::uint64_t val_dim = SpecParamInt(comp, "value_dim", key_dim);
+      const std::uint64_t kv_heads = SpecParamInt(comp, "kv_heads", heads);
+      if (heads > 0 && key_dim > 0) {
+        const std::uint64_t qkv =
+            AddSat(MulSat(heads, key_dim), MulSat(kv_heads, AddSat(key_dim, val_dim)));
+        g.attn_width = std::max(g.attn_width, qkv);
+      }
+    }
+  }
+  return g;
+}
+
+std::uint64_t PrefillScratchBoundFromGeometry(const ArtifactFacts::PrefillGeometry& g,
+                                              std::uint32_t context, std::uint32_t chunk_rows) {
+  constexpr std::uint64_t kKernelWorkspace = std::uint64_t{64} << 20U;  // 64 MiB
+  if (chunk_rows == 0) return 0;
+  const std::uint64_t rows = chunk_rows;
+  const std::uint64_t stream_bytes =
+      MulSat(rows, MulSat(g.hidden, AddSat(MulSat(MulSat(2U, g.streams), 4U), 8U)));
+  const std::uint64_t dense_bytes = MulSat(MulSat(3U, rows), MulSat(g.dense_hidden, 2U));
+  const std::uint64_t moe_bytes = MulSat(MulSat(4U, rows), MulSat(g.moe_hidden_x_used, 2U));
+  const std::uint64_t attn_bytes = MulSat(rows, MulSat(g.attn_width, 2U));
+  const std::uint64_t mask_bytes = std::min<std::uint64_t>(
+      MulSat(rows, MulSat(std::uint64_t{context}, std::max<std::uint64_t>(1U, g.max_mask_plane_bytes))),
+      static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()));
+  const std::uint64_t op_peak = std::max({dense_bytes, moe_bytes, attn_bytes});
+  const std::uint64_t raw = AddSat(AddSat(stream_bytes, op_peak), mask_bytes);
+  return AddSat(AddSat(raw, raw / 4U), kKernelWorkspace);
+}
+
+std::uint32_t ChunkSaturationTarget(const ArtifactFacts::PrefillGeometry& g) {
+  if (g.experts > 1 && g.experts_used > 0 && (g.experts / g.experts_used) > 16U) {
+    const std::uint64_t scaled = (128ULL * g.experts) / g.experts_used;
+    const std::uint32_t clamped =
+        static_cast<std::uint32_t>(std::clamp<std::uint64_t>(scaled, 2048U, 8192U));
+    return std::bit_ceil(clamped);
+  }
+  return 4096U;
+}
+
+std::uint32_t DerivePrefillChunkFromGeometry(const ArtifactFacts::PrefillGeometry& g,
+                                             std::uint32_t context, std::uint32_t chunk_plane,
+                                             std::uint64_t free_workspace_budget) {
+  if (context == 0) return 0;
+  const std::uint32_t chunk_sat = ChunkSaturationTarget(g);
+  const std::uint32_t plane_cap = chunk_plane != 0 ? chunk_plane : chunk_sat;
+  const std::uint32_t ceiling = std::min({chunk_sat, plane_cap, context});
+  if (ceiling == 0) return 1U;
+  std::uint32_t chunk = std::bit_floor(ceiling);
+  if (free_workspace_budget > 0) {
+    while (chunk > 256U && PrefillScratchBoundFromGeometry(g, context, chunk) > free_workspace_budget) {
+      chunk /= 2U;
+    }
+  }
+  return chunk;
+}
 
 std::unexpected<std::string> Error(std::string what) { return std::unexpected(std::move(what)); }
 
@@ -412,6 +521,26 @@ std::expected<std::string, std::string> ReadRegularFile(const fs::path& path, st
   return bytes;
 }
 
+std::uint64_t PrefillScratchBound(const spec::ModelSpec& spec, std::uint32_t context,
+                                  std::uint32_t chunk_rows) {
+  return PrefillScratchBoundFromGeometry(ExtractPrefillGeometry(spec), context, chunk_rows);
+}
+
+std::uint32_t DerivePrefillChunk(const spec::ModelSpec& spec, std::uint32_t context,
+                                 std::uint64_t free_workspace_budget) {
+  if (spec.stages.empty() || context == 0) return 0;
+  const auto g = ExtractPrefillGeometry(spec);
+  const std::uint32_t chunk_sat = ChunkSaturationTarget(g);
+  const std::uint32_t stage_ctx =
+      spec.stages.front().context != 0 ? std::min(context, spec.stages.front().context) : context;
+  std::uint32_t chunk_plane = chunk_sat;
+  if (auto bound = components::StagePrefillRows(spec, 0, stage_ctx, chunk_sat, false);
+      bound && *bound > 0) {
+    chunk_plane = *bound;
+  }
+  return DerivePrefillChunkFromGeometry(g, context, chunk_plane, free_workspace_budget);
+}
+
 std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
     const ja::Artifact& target, const ja::Artifact* drafter, std::string_view kv_cache_encoding,
     std::optional<std::uint32_t> draft_vocab, OpenedModelArtifacts* opened_out,
@@ -514,6 +643,7 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
       return std::ranges::any_of(layer.components,
                                  [](const spec::ComponentRef& c) { return c.kind == "ffn.moe"; });
     });
+    facts.prefill_geometry = ExtractPrefillGeometry(model);
     if (!facts.has_moe) {
       std::uint64_t t_bytes = 0;
       for (const ja::Resource& r : target.resources()) t_bytes += r.bytes.value();
@@ -1016,12 +1146,19 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   // state layout's real bounds cap any chunk at Setup.
   const bool deep = recipe.deep_context != 0 && context > recipe.deep_context;
   const bool own_rows = recipe.prefill_rows != 0;
+  const bool dynamic_chunk = facts.prefill_geometry.valid && !bounded;
   const std::uint32_t rows = [&] {
+    if (dynamic_chunk) {
+      return DerivePrefillChunkFromGeometry(facts.prefill_geometry, context, 0, 0);
+    }
     if (deep) return recipe.deep_prefill_rows;
     if (own_rows) return recipe.prefill_rows;
     return spec::kDefaultServingRecipe.prefill_rows;
   }();
   const std::string prefill_reason = [&] {
+    if (dynamic_chunk) {
+      return std::string("derived from model geometry (MoE saturation, mask plane, workspace)");
+    }
     if (own_rows && bounded) {
       return std::format("bounded {} runner envelope; uncalibrated", recipe.family);
     }

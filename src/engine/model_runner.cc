@@ -638,6 +638,24 @@ Status ModelRunner::Setup() {
   std::uint64_t head_row = 0;
   bool greedy_heads = false;
   bool heads_retained = true;
+  const auto add_sat = [](std::uint64_t a, std::uint64_t b) {
+    std::uint64_t out = 0;
+    return __builtin_add_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
+  };
+  const auto expected_graph_bytes = [&](const pl::StepShape& shape, const kn::StepProgram& p,
+                                        std::uint64_t launches) -> std::uint64_t {
+    if (!config_.graphs || !p.capturable() || launches == 0) return 0;
+    const std::uint32_t bit = 1U << static_cast<unsigned>(shape.phase);
+    if ((config_.capture_phases & bit) == 0) return 0;
+    if (shape.phase == pl::Phase::kPrefill && config_.max_prefill_capture_rows != 0 &&
+        shape.rows() > config_.max_prefill_capture_rows) {
+      return 0;
+    }
+    std::uint64_t bytes = 0;
+    return __builtin_mul_overflow(launches, kGraphNodeHostBytes, &bytes)
+               ? std::numeric_limits<std::uint64_t>::max()
+               : bytes;
+  };
   std::vector<std::uint64_t> carry(slots_.stages(), 0);
   for (const pl::StepShape& shape : config_.setup_shapes) {
     if (auto checked = CheckShape(shape); !checked) {
@@ -700,7 +718,10 @@ Status ModelRunner::Setup() {
     }
     inputs = std::max(inputs, measured->inputs);
     outputs = std::max(outputs, measured->outputs);
-    plan_floor_bytes_ = std::max(plan_floor_bytes_, measured->host);
+    single_plan_floor_bytes_ = std::max(single_plan_floor_bytes_, measured->host);
+    working_set_plan_bytes_ =
+        add_sat(working_set_plan_bytes_,
+                add_sat(measured->host, expected_graph_bytes(shape, p, measured->launches)));
   }
   // A readback lands in the output staging: one row of it at least.
   retains_head_rows_ = greedy_heads && heads_retained;
@@ -723,9 +744,13 @@ Status ModelRunner::Setup() {
       pool = std::max(pool, measured->pool);
       lanes = std::max(lanes, measured->lanes);
       commit_inputs = std::max(commit_inputs, measured->inputs);
-      plan_floor_bytes_ = std::max(plan_floor_bytes_, measured->host);
+      single_plan_floor_bytes_ = std::max(single_plan_floor_bytes_, measured->host);
+      working_set_plan_bytes_ =
+          add_sat(working_set_plan_bytes_,
+                  add_sat(measured->host, expected_graph_bytes(shape, **p, measured->launches)));
     }
   }
+  plan_floor_bytes_ = working_set_plan_bytes_;
   if (auto routed = FinishRoutingSetup(); !routed) return routed;
   if (commit_inputs != 0) {
     commit_staging_stride_ = Round(commit_inputs, 256);
@@ -1262,7 +1287,84 @@ Status ModelRunner::SetupRowTables() {
                                    {}, PleLandingBound(capacity, *row_bytes), capacity);
     if (!valid) return Error(valid.error());
   }
+  const auto add_sat = [](std::uint64_t a, std::uint64_t b) {
+    std::uint64_t out = 0;
+    return __builtin_add_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
+  };
+  const auto mul_sat = [](std::uint64_t a, std::uint64_t b) {
+    std::uint64_t out = 0;
+    return __builtin_mul_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
+  };
+  struct RowTableSizing {
+    std::uint64_t max_prefill_lookups = 0;
+    std::uint64_t max_decode_verify_lookups = 0;
+    std::uint64_t table_bytes = 0;
+    std::uint64_t slot_bytes = 0;
+    std::uint64_t landing_bytes = 0;
+    std::uint64_t prefetch_landing_bytes = 0;
+  };
+  std::vector<RowTableSizing> sizings;
+  sizings.reserve(config_.row_tables.size());
+  std::uint64_t sum_table_bytes = 0;
+  std::uint64_t row_tables_fixed_bytes = 0;
   for (const auto& config : config_.row_tables) {
+    const auto row_bytes = *format::RowBytes(config.format, config.part);
+    std::uint64_t max_prefill = 0;
+    std::uint64_t max_decode_verify = 0;
+    for (const auto& shape : config_.setup_shapes) {
+      if (shape.stage != config.weight.stage) continue;
+      const std::uint64_t lookups = std::uint64_t{shape.rows()} * config.rows_per_token;
+      max_prefill = std::max(max_prefill, lookups);
+      if (shape.phase != pl::Phase::kPrefill) {
+        max_decode_verify = std::max(max_decode_verify, lookups);
+      }
+    }
+    if (max_decode_verify == 0) {
+      max_decode_verify = std::min<std::uint64_t>(max_prefill, 256U);
+    }
+    const std::uint64_t table_bytes = mul_sat(config.format.shape.ne[1], row_bytes);
+    const std::uint64_t slot_bytes = mul_sat(max_prefill, row_bytes);
+    const std::uint64_t landing_bytes =
+        PlePrefillLandingBytes(max_prefill, row_bytes, table_bytes);
+    const std::uint64_t prefetch_landing_bytes =
+        std::min(PleLandingBound(max_decode_verify, row_bytes), landing_bytes);
+    sum_table_bytes = add_sat(sum_table_bytes, table_bytes);
+    row_tables_fixed_bytes = add_sat(
+        row_tables_fixed_bytes,
+        add_sat(slot_bytes, add_sat(landing_bytes, mul_sat(prefetch_landing_bytes, 2U))));
+    sizings.push_back({.max_prefill_lookups = max_prefill,
+                       .max_decode_verify_lookups = max_decode_verify,
+                       .table_bytes = table_bytes,
+                       .slot_bytes = slot_bytes,
+                       .landing_bytes = landing_bytes,
+                       .prefetch_landing_bytes = prefetch_landing_bytes});
+  }
+  const std::uint64_t effective_budget =
+      config_.row_table_budget != 0 ? config_.row_table_budget : node_.budget().value();
+  std::uint64_t cache_pool = 0;
+  if (effective_budget > 0) {
+    std::uint64_t non_paged_footprint = row_tables_fixed_bytes;
+    for (const auto& stage_weights : config_.weights) {
+      if (!stage_weights.weights) continue;
+      const auto& groups = stage_weights.weights->artifact().groups();
+      for (std::size_t g = 0; g < groups.size(); ++g) {
+        if (g < stage_weights.places.size() && stage_weights.places[g] == GroupPlace::kNone) {
+          continue;
+        }
+        non_paged_footprint = add_sat(non_paged_footprint, groups[g].stored.value());
+      }
+    }
+    for (const auto& stage : config_.slots.stages) {
+      non_paged_footprint =
+          add_sat(non_paged_footprint, mul_sat(config_.slots.slots, stage.layout.bytes));
+    }
+    cache_pool = PleBlockCachePoolBytes(effective_budget, non_paged_footprint);
+  } else {
+    cache_pool = mul_sat(kPleDefaultCacheBytes, config_.row_tables.size());
+  }
+  for (std::size_t idx = 0; idx < config_.row_tables.size(); ++idx) {
+    const auto& config = config_.row_tables[idx];
+    const auto& sizing = sizings[idx];
     auto& weights = config_.weights[config.weight.stage];
     const auto& artifact = weights.weights->artifact();
     const auto& resource = artifact.resources()[config.resource];
@@ -1278,17 +1380,12 @@ Status ModelRunner::SetupRowTables() {
                     .row_bytes = row_bytes,
                     .chunk_file_offset = first.file_offset.value(),
                     .file_bytes = first.file_offset.value() + group.stored.value()};
-    for (const auto& shape : config_.setup_shapes) {
-      if (shape.stage != config.weight.stage) continue;
-      table->capacity =
-          std::max(table->capacity, std::uint64_t{shape.rows()} * config.rows_per_token);
-    }
+    table->capacity = sizing.max_prefill_lookups;
     // A plan reads each distinct row at most once and has at most `capacity`
     // of them: its reads always fit the read-aheads' own copies.
     table->read_ahead.Reserve(table->capacity);
-    table->prefetch_ahead.Reserve(table->capacity);
-    const std::size_t ring_depth =
-        std::clamp<std::size_t>(static_cast<std::size_t>(table->capacity), 64, 256);
+    table->prefetch_ahead.Reserve(sizing.max_decode_verify_lookups);
+    const std::size_t ring_depth = PleRingDepth(sizing.max_decode_verify_lookups);
     if (config_.row_storage) {
       auto ring = config_.row_storage(ring_depth);
       if (!ring || *ring == nullptr)
@@ -1312,23 +1409,26 @@ Status ModelRunner::SetupRowTables() {
             memory_.Map(held.slots, "row-table slots", slot_bytes, catalog::MemoryClass::kWeights);
         !mapped)
       return mapped;
-    const std::uint64_t landing_bytes = PleLandingBound(held.capacity, held.table.row_bytes);
-    const std::uint64_t table_bytes = held.table.rows * held.table.row_bytes;
+    const std::uint64_t landing_bytes = sizing.landing_bytes;
+    const std::uint64_t prefetch_landing_bytes = sizing.prefetch_landing_bytes;
     std::uint64_t cache_bytes =
-        PleBlockCacheBytes(table_bytes, node_.budget().value(), config_.row_tables.size());
-    std::uint64_t two_landings = 0;
-    if (__builtin_mul_overflow(landing_bytes, std::uint64_t{2}, &two_landings))
+        PleProportionalBlockCacheBytes(sizing.table_bytes, sum_table_bytes, cache_pool);
+    std::uint64_t two_prefetch = 0;
+    std::uint64_t total_landings = 0;
+    if (__builtin_mul_overflow(prefetch_landing_bytes, std::uint64_t{2}, &two_prefetch) ||
+        __builtin_add_overflow(landing_bytes, two_prefetch, &total_landings))
       return Error("a row table's landing size overflows");
-    std::uint64_t total_buffer_bytes = two_landings;
-    if (cache_bytes > 0 && __builtin_add_overflow(two_landings, cache_bytes, &total_buffer_bytes)) {
+    std::uint64_t total_buffer_bytes = total_landings;
+    if (cache_bytes > 0 &&
+        __builtin_add_overflow(total_landings, cache_bytes, &total_buffer_bytes)) {
       cache_bytes = 0;
-      total_buffer_bytes = two_landings;
+      total_buffer_bytes = total_landings;
     }
     auto buffer = memory_.PinnedAligned(total_buffer_bytes, kPleBlock);
     if (!buffer && cache_bytes > 0) {
       // Fall back without the block cache when a tight node budget cannot fit it.
       cache_bytes = 0;
-      total_buffer_bytes = two_landings;
+      total_buffer_bytes = total_landings;
       buffer = memory_.PinnedAligned(total_buffer_bytes, kPleBlock);
     }
     if (!buffer) return Error(buffer.error());
@@ -1337,21 +1437,28 @@ Status ModelRunner::SetupRowTables() {
     if (Address(held.buffer_base) % kPleBlock != 0)
       return Error("a row table's landing is not aligned");
     held.landing_bytes = landing_bytes;
+    held.prefetch_landing_bytes = prefetch_landing_bytes;
     held.landing_offset = 0;
     held.prefetch_landing_offset = landing_bytes;
-    held.cache_offset = two_landings;
+    held.alt_prefetch_landing_offset = landing_bytes + prefetch_landing_bytes;
+    held.active_landing_offset = 0;
+    held.cache_offset = total_landings;
     if (cache_bytes > 0) {
       held.block_cache.Init(held.buffer_base + held.cache_offset, held.cache_offset, cache_bytes);
     }
     if (held.storage) {
       constexpr std::uint64_t kMaxRegSegment = std::uint64_t{1} << 30U;
       std::vector<providers::IoSegment> segments;
-      segments.reserve(2);
+      segments.reserve(3);
       if (landing_bytes > 0 && landing_bytes <= kMaxRegSegment) {
         segments.push_back({.memory = held.buffer_base + held.landing_offset,
                             .length = static_cast<std::uint32_t>(landing_bytes)});
+      }
+      if (prefetch_landing_bytes > 0 && prefetch_landing_bytes <= kMaxRegSegment) {
         segments.push_back({.memory = held.buffer_base + held.prefetch_landing_offset,
-                            .length = static_cast<std::uint32_t>(landing_bytes)});
+                            .length = static_cast<std::uint32_t>(prefetch_landing_bytes)});
+        segments.push_back({.memory = held.buffer_base + held.alt_prefetch_landing_offset,
+                            .length = static_cast<std::uint32_t>(prefetch_landing_bytes)});
       }
       if (!segments.empty()) {
         [[maybe_unused]] const auto registered = held.storage->RegisterBuffers(segments);
@@ -1693,8 +1800,11 @@ Status ModelRunner::Release() {
     table->buffer_allocation = nullptr;
     table->buffer_base = nullptr;
     table->landing_bytes = 0;
+    table->prefetch_landing_bytes = 0;
     table->landing_offset = 0;
     table->prefetch_landing_offset = 0;
+    table->alt_prefetch_landing_offset = 0;
+    table->active_landing_offset = 0;
     table->cache_offset = 0;
   }
   memory_.ReleaseMappings(problems);

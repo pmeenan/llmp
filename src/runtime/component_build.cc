@@ -217,11 +217,118 @@ struct PreparedPlacement {
   std::uint32_t logit_width = 0;
 };
 
+std::uint64_t AddSat(std::uint64_t a, std::uint64_t b) {
+  std::uint64_t out = 0;
+  return __builtin_add_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
+}
+
+std::uint64_t MulSat(std::uint64_t a, std::uint64_t b) {
+  std::uint64_t out = 0;
+  return __builtin_mul_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
+}
+
+std::uint64_t ParamIntOr(const spec::ComponentRef& comp, std::string_view name,
+                         std::uint64_t fallback = 0) {
+  if (const spec::Param* p = comp.Find(name); p != nullptr) {
+    if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr && *v > 0) {
+      return static_cast<std::uint64_t>(*v);
+    }
+  }
+  return fallback;
+}
+
+// Analytical upper bound on the peak activation/scratch workspace required by
+// `setup` shapes on `spec`, including the 25% margin applied by ModelRunner::Setup
+// and cuBLAS/kernel scratch. Overflow-safe (saturates to UINT64_MAX).
+std::uint64_t AnalyticalSetupWorkspaceBound(const spec::ModelSpec& spec,
+                                            std::span<const planner::StepShape> setup) {
+  constexpr std::uint64_t kKernelWorkspace = std::uint64_t{64} << 20U;  // 64 MiB
+  std::uint64_t peak = 0;
+  for (std::size_t s = 0; s < spec.stages.size(); ++s) {
+    const spec::Stage& stage = spec.stages[s];
+    std::uint64_t max_rows = 0;
+    std::uint64_t max_read_cells = 0;
+    for (const planner::StepShape& shape : setup) {
+      if (shape.stage != s) continue;
+      max_rows = std::max<std::uint64_t>(max_rows, shape.rows());
+      for (const planner::Segment& seg : shape.segments) {
+        max_read_cells = std::max<std::uint64_t>(max_read_cells, seg.read_cells);
+      }
+    }
+    if (max_rows == 0) continue;
+    const std::uint64_t hidden = stage.stream.width;
+    const std::uint64_t streams = std::max<std::uint64_t>(1, stage.stream.streams);
+    std::uint64_t dense_inter = 0;
+    std::uint64_t moe_inter_x_used = 0;
+    std::uint64_t attn_width = 0;
+    for (const spec::Layer& layer : stage.layers) {
+      for (const spec::ComponentRef& comp : layer.components) {
+        const std::uint64_t experts = ParamIntOr(comp, "experts");
+        const std::uint64_t used = ParamIntOr(comp, "used", ParamIntOr(comp, "experts_used"));
+        const std::uint64_t expert_inter =
+            ParamIntOr(comp, "expert_hidden", ParamIntOr(comp, "expert_intermediate"));
+        const std::uint64_t dense_w =
+            ParamIntOr(comp, "hidden", ParamIntOr(comp, "intermediate", ParamIntOr(comp, "ffn_width")));
+        if (experts > 1 && used > 0 && expert_inter > 0) {
+          moe_inter_x_used = std::max(moe_inter_x_used, MulSat(used, expert_inter));
+        }
+        if (dense_w > 0) {
+          dense_inter = std::max(dense_inter, dense_w);
+        }
+        const std::uint64_t heads = ParamIntOr(comp, "heads");
+        const std::uint64_t key_dim =
+            ParamIntOr(comp, "key_dim", ParamIntOr(comp, "head_dim", ParamIntOr(comp, "qk_nope_head_dim")));
+        const std::uint64_t val_dim = ParamIntOr(comp, "value_dim", key_dim);
+        const std::uint64_t kv_heads = ParamIntOr(comp, "kv_heads", heads);
+        if (heads > 0 && key_dim > 0) {
+          const std::uint64_t qkv =
+              AddSat(MulSat(heads, key_dim), MulSat(kv_heads, AddSat(key_dim, val_dim)));
+          attn_width = std::max(attn_width, qkv);
+        }
+      }
+    }
+    // Multi-stream residual (2x streams in F32) + single-stream working buffers
+    // (4x BF16) + widest op scratch (BF16) + mask plane.
+    const std::uint64_t stream_bytes =
+        MulSat(max_rows, MulSat(hidden, AddSat(MulSat(MulSat(2U, streams), 4U), 8U)));
+    const std::uint64_t dense_bytes = MulSat(MulSat(3U, max_rows), MulSat(dense_inter, 2U));
+    const std::uint64_t moe_bytes = MulSat(MulSat(4U, max_rows), MulSat(moe_inter_x_used, 2U));
+    const std::uint64_t attn_bytes = MulSat(max_rows, MulSat(attn_width, 2U));
+    const std::uint64_t mask_bytes =
+        std::min<std::uint64_t>(MulSat(max_rows, MulSat(max_read_cells, 2U)),
+                                static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()));
+    const std::uint64_t op_peak = std::max({dense_bytes, moe_bytes, attn_bytes});
+    const std::uint64_t stage_raw = AddSat(AddSat(stream_bytes, op_peak), mask_bytes);
+    const std::uint64_t with_margin = AddSat(stage_raw, stage_raw / 4U);
+    peak = std::max(peak, AddSat(with_margin, kKernelWorkspace));
+  }
+  return peak;
+}
+
+// Analytical estimate of working-set plan + expected graph bytes before
+// ModelRunner::Setup lowers the setup shapes.
+std::uint64_t AnalyticalWorkingSetPlanBytes(const spec::ModelSpec& spec,
+                                            std::span<const planner::StepShape> setup) {
+  constexpr std::uint64_t kPlanBytesPerShape = std::uint64_t{2} << 20U;  // 2 MiB
+  constexpr std::uint64_t kLaunchesPerLayer = 24U;
+  std::uint64_t total = 0;
+  for (const planner::StepShape& shape : setup) {
+    total = AddSat(total, kPlanBytesPerShape);
+    if (shape.phase != planner::Phase::kPrefill && shape.stage < spec.stages.size()) {
+      const std::uint64_t layers = std::max<std::uint64_t>(1U, spec.stages[shape.stage].layers.size());
+      const std::uint64_t graph_est =
+          MulSat(MulSat(layers, kLaunchesPerLayer), engine::kGraphNodeHostBytes);
+      total = AddSat(total, graph_est);
+    }
+  }
+  return total;
+}
+
 std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
     ComponentHold& hold, const ja::Artifact& artifact, const ja::Artifact* draft_artifact,
     StoredComponentBindings& bindings, std::span<const planner::StepShape> setup,
     [[maybe_unused]] bool indexed_masks, std::uint64_t total_state_bytes,
-    std::uint64_t node_budget) {
+    std::uint64_t fixed_catalog_bytes, std::uint64_t node_budget) {
   // Each weight's place, by what the steps bind (the head's included;
   // a state-only prompt chunk binds a subset), and a head row's width:
   // its logits' (the head's vocabulary).
@@ -234,57 +341,104 @@ std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
     if (!slabs) return Error(slabs.error());
     placements.push_back(std::move(*slabs));
   }
-  // A table read by rows only where that holds less than the table (its
-  // landing and slots for the most lookups a setup shape makes,
-  // engine::RowPagingPays) AND keeping all artifacts plus configured state and
-  // workspace headroom resident would not fit in the node's memory budget;
-  // otherwise it stays resident in its normal evictable VMM weight group
-  // (D-006/D-008), so no step waits on O_DIRECT reads.
+  // Greedy per-logical-table VMM residency: group `bindings.rows` by logical
+  // `row.weight` (keeping multi-part MLX codes+scales+biases atomic while
+  // treating distinct Engram/PLE tables separately). Tables where paging does
+  // not save memory (`!RowPagingPays`) stay resident first; remaining tables
+  // are sorted by `lookups_per_step / table_bytes` descending and admitted into
+  // evictable VMM residency while `base_weights + kept_tables + total_state_bytes
+  // + required_headroom <= node_budget`.
   {
     const auto artifact_bytes = [](const ja::Artifact& art) -> std::uint64_t {
       std::uint64_t bytes = 0;
       for (const auto& res : art.resources()) {
-        if (__builtin_add_overflow(bytes, res.bytes.value(), &bytes)) {
-          return std::numeric_limits<std::uint64_t>::max();
-        }
+        bytes = AddSat(bytes, res.bytes.value());
       }
       for (const auto& arr : art.expert_arrays()) {
-        std::uint64_t arr_bytes = 0;
-        if (__builtin_mul_overflow(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value(),
-                                   &arr_bytes) ||
-            __builtin_add_overflow(bytes, arr_bytes, &bytes)) {
-          return std::numeric_limits<std::uint64_t>::max();
-        }
+        bytes = AddSat(bytes, MulSat(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value()));
       }
       return bytes;
     };
     std::uint64_t total_artifact_bytes = artifact_bytes(artifact);
     if (draft_artifact != nullptr) {
-      if (__builtin_add_overflow(total_artifact_bytes, artifact_bytes(*draft_artifact),
-                                 &total_artifact_bytes)) {
-        total_artifact_bytes = std::numeric_limits<std::uint64_t>::max();
-      }
+      total_artifact_bytes = AddSat(total_artifact_bytes, artifact_bytes(*draft_artifact));
     }
-    const auto& rows = bindings.rows;
-    std::vector<engine::RunnerConfig::RowTable> paged;
-    for (const auto& row : rows) {
+    const std::uint64_t setup_workspace_bound = AnalyticalSetupWorkspaceBound(hold.spec, setup);
+    const std::uint64_t working_set_plan_bytes = AnalyticalWorkingSetPlanBytes(hold.spec, setup);
+    // `resident_budget` already excludes `kUncountedMargin` (when estimated
+    // from AvailableMemoryBytes) or is the net catalog budget (when supplied
+    // by the node/startup cap); never double-count `kDeviceUncountedMargin` on
+    // top of `kUncountedMargin`.
+    const std::uint64_t required_headroom = engine::RowTableRequiredHeadroom(
+        fixed_catalog_bytes, setup_workspace_bound, working_set_plan_bytes, 0);
+
+    struct LogicalRowGroup {
+      ir::WeightRef weight;
+      std::uint64_t table_bytes = 0;
+      std::uint64_t slot_row_bytes = 0;
+      std::uint64_t max_lookups = 0;
+      std::uint64_t lookups_per_step = 0;
+      std::vector<std::size_t> part_indices;
+    };
+    std::map<ir::WeightRef, LogicalRowGroup> by_weight;
+    for (std::size_t i = 0; i < bindings.rows.size(); ++i) {
+      const auto& row = bindings.rows[i];
       const ja::Artifact& owner =
           hold.spec.stages.at(row.weight.stage).artifact == 0 ? artifact : *draft_artifact;
-      if (engine::RowTableFitsResident(total_artifact_bytes, total_state_bytes, node_budget)) {
-        continue;
+      auto& group = by_weight[row.weight];
+      if (group.part_indices.empty()) {
+        group.weight = row.weight;
+        group.lookups_per_step = std::max<std::uint64_t>(1U, row.rows_per_token);
+        for (const planner::StepShape& s : setup) {
+          if (s.stage == row.weight.stage) {
+            group.max_lookups =
+                std::max(group.max_lookups, MulSat(std::uint64_t{s.rows()}, row.rows_per_token));
+          }
+        }
       }
-      std::uint64_t lookups = 0;
-      std::uint64_t table = 0;
-      std::uint64_t row_bytes = 0;
-      for (const planner::StepShape& s : setup)
-        if (s.stage == row.weight.stage)
-          lookups = std::max(lookups, std::uint64_t{s.rows()} * row.rows_per_token);
-      for (const auto& part : rows) {
-        if (part.weight != row.weight) continue;
-        table += owner.resources()[part.resource].bytes.value();
-        row_bytes += format::RowBytes(part.format, part.part).value_or(0);
+      group.table_bytes = AddSat(group.table_bytes, owner.resources()[row.resource].bytes.value());
+      group.slot_row_bytes =
+          AddSat(group.slot_row_bytes, format::RowBytes(row.format, row.part).value_or(0));
+      group.part_indices.push_back(i);
+    }
+
+    std::uint64_t all_row_tables_bytes = 0;
+    std::uint64_t kept_tables = 0;
+    std::vector<LogicalRowGroup*> pageable;
+    pageable.reserve(by_weight.size());
+    for (auto& [weight, group] : by_weight) {
+      all_row_tables_bytes = AddSat(all_row_tables_bytes, group.table_bytes);
+      if (!engine::RowPagingPays(group.table_bytes, group.max_lookups, group.slot_row_bytes)) {
+        kept_tables = AddSat(kept_tables, group.table_bytes);
+      } else {
+        pageable.push_back(&group);
       }
-      if (engine::RowPagingPays(table, lookups, row_bytes)) paged.push_back(row);
+    }
+    const std::uint64_t base_weights =
+        total_artifact_bytes >= all_row_tables_bytes ? total_artifact_bytes - all_row_tables_bytes : 0;
+
+    // Sort pageable logical tables by `lookups_per_step / table_bytes` descending.
+    std::ranges::sort(pageable, [](const LogicalRowGroup* a, const LogicalRowGroup* b) {
+      const auto lhs =
+          static_cast<unsigned __int128>(a->lookups_per_step) * static_cast<unsigned __int128>(b->table_bytes);
+      const auto rhs =
+          static_cast<unsigned __int128>(b->lookups_per_step) * static_cast<unsigned __int128>(a->table_bytes);
+      if (lhs != rhs) return lhs > rhs;
+      return a->weight < b->weight;
+    });
+
+    std::vector<engine::RunnerConfig::RowTable> paged;
+    for (const LogicalRowGroup* group : pageable) {
+      const std::uint64_t candidate_weights =
+          AddSat(base_weights, AddSat(kept_tables, group->table_bytes));
+      if (engine::RowTableFitsResident(candidate_weights, total_state_bytes, node_budget,
+                                       required_headroom)) {
+        kept_tables = AddSat(kept_tables, group->table_bytes);
+      } else {
+        for (const std::size_t idx : group->part_indices) {
+          paged.push_back(bindings.rows[idx]);
+        }
+      }
     }
     bindings.rows = std::move(paged);
   }
@@ -540,6 +694,7 @@ struct PreparedServing {
   LlmServingPolicy policy;
   base::Sha256Digest bound;
   std::uint32_t logit_width = 0, verify_rows = 0, branch_depth = 0;
+  std::uint64_t row_table_budget = 0;
   std::shared_ptr<const ja::Artifact> target_artifact;
 };
 
@@ -586,6 +741,7 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
   // rather than a model-table scan, decide which representation they read.
   parts.config.split_expert_parts = true;
   parts.config.row_tables = std::move(built.rows);
+  parts.config.row_table_budget = built.row_table_budget;
   if (options.capture_first_verify)
     parts.config.capture_first_phases = 1U << static_cast<unsigned>(planner::Phase::kVerify);
   parts.config.automatic_capture_phases &= ~(1U << static_cast<unsigned>(planner::Phase::kPrefill));
@@ -1259,11 +1415,20 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         options.bidirectional_spans);
     if (!measured) return Error(measured.error());
     auto setup = std::move(*measured);
+    const std::uint64_t fixed_catalog_bytes =
+        node.catalog().OccupancyOf(node.domain()).Total().value();
     std::uint64_t resident_budget = node.budget().value();
     if (resident_budget == 0) {
-      resident_budget = options.automatic_startup_cap != 0
-                            ? options.automatic_startup_cap
-                            : platform::AvailableMemoryBytes().value_or(0);
+      if (options.automatic_startup_cap != 0) {
+        resident_budget = options.automatic_startup_cap;
+      } else if (const auto avail = platform::AvailableMemoryBytes(); avail && *avail > 0) {
+        // AvailableMemoryBytes() is measured AFTER fixed_catalog_bytes is
+        // already allocated; Server::Start computes budget_ = fixed_ +
+        // (available - kUncountedMargin - ...), so add fixed_catalog_bytes
+        // back before subtracting kUncountedMargin to avoid double-counting.
+        const std::uint64_t gross = AddSat(fixed_catalog_bytes, *avail);
+        resident_budget = gross > kUncountedMargin ? gross - kUncountedMargin : 0;
+      }
     }
     std::uint64_t total_state_bytes = 0;
     for (const auto& layout : hold->layouts) {
@@ -1277,7 +1442,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     auto placed = PrepareComponentPlacement(*hold, *artifact, drafter ? &*drafter : nullptr,
                                             *stored_bindings, setup,
                                             serving_policy->indexed_masks(), total_state_bytes,
-                                            resident_budget);
+                                            fixed_catalog_bytes, resident_budget);
     if (!placed) return Error(placed.error());
     auto placements = std::move(placed->slabs);
     const auto logit_width = placed->logit_width;
@@ -1357,6 +1522,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                                          .logit_width = logit_width,
                                          .verify_rows = verify_rows,
                                          .branch_depth = mtp ? depth : 0,
+                                         .row_table_budget = resident_budget,
                                          .target_artifact = artifact});
     if (!parts) return parts;
     parts->chat_reader = std::move(chat_reader);

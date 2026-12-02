@@ -188,6 +188,20 @@ struct ArtifactFacts {
   // Whether the target stage contains any routed MoE layer (gates bounded
   // policy rules when unpinned).
   bool has_moe = false;
+  // Compact target stage geometry extracted at admission for dynamic
+  // DerivePrefillChunk (retains no parsed ModelSpec).
+  struct PrefillGeometry {
+    bool valid = false;
+    std::uint64_t experts = 0;
+    std::uint64_t experts_used = 0;
+    std::uint64_t hidden = 0;
+    std::uint64_t streams = 1;
+    std::uint64_t dense_hidden = 0;
+    std::uint64_t moe_hidden_x_used = 0;
+    std::uint64_t attn_width = 0;
+    std::uint64_t max_mask_plane_bytes = 2;
+  };
+  PrefillGeometry prefill_geometry{};
   // Whether the target's or the drafter's artifact holds FP4 (MXFP4 or
   // NVFP4) weights (HoldsFp4Weights): fp4_activation_encoding's reach.
   // Whether the target's artifact holds block-FP8 weights whose checkpoint
@@ -276,6 +290,21 @@ struct OpenedModelArtifacts {
 using StartupArtifactFunder =
     std::function<std::expected<std::unique_ptr<StartupArtifactPayment>, std::string>(
         const artifact::Artifact&, const artifact::Artifact*)>;
+
+// Analytical prefill workspace/scratch bound for `chunk_rows` at `context` on
+// `spec`'s target stage (overflow-safe, saturates to UINT64_MAX).
+std::uint64_t PrefillScratchBound(const spec::ModelSpec& spec, std::uint32_t context,
+                                  std::uint32_t chunk_rows);
+
+// Dynamically derives the prompt prefill chunk size from `spec`, `context`, and
+// `free_workspace_budget` (0 = unbounded), combining:
+//   (a) MoE saturation target: bit_ceil(clamp(128 * E / U, 2048, 8192)) for MoE
+//       with E/U > 16, else 4096;
+//   (b) 32-bit mask/score plane cap (StagePrefillRows / INT32_MAX, RE-037);
+//   (c) largest power-of-2 <= min(chunk_sat, chunk_plane, context) whose
+//       PrefillScratchBound <= free_workspace_budget.
+std::uint32_t DerivePrefillChunk(const spec::ModelSpec& spec, std::uint32_t context,
+                                 std::uint64_t free_workspace_budget = 0);
 
 // The facts of a configured model's artifact and drafter: both opened as
 // OpenInstalled does, their stored specs and admissions read once.

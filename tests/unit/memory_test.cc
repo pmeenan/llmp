@@ -749,6 +749,67 @@ TEST(ReclaimOrder, TheRunningModelsInUseFloorIsNeverTaken) {
   EXPECT_EQ(SelectReclaim(c, kGiB).bytes, 100U + 100U + 1000U);
 }
 
+// Active resident model plans and graphs up to working_set_plan_bytes are
+// protected from self-cannibalization, and unleased idle weights from another
+// model are reclaimed first when KindCosts ranks weight restore cheaper per GiB.
+TEST(ReclaimOrder, WorkingSetFloorProtectsActivePlansAndReclaimsCheaperIdleWeights) {
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+  constexpr std::uint64_t kPlanHost = 4U * kMiB;
+  constexpr std::uint64_t kGraphBytes = 40U * kMiB;
+  constexpr std::uint64_t kWorkingSetFloor = 6U * (kPlanHost + kGraphBytes);
+  std::vector<ReclaimCandidate> c;
+  // 6 active shapes (decode/verify/draft/commit) of the running resident model.
+  for (std::uint64_t id = 1; id <= 6; ++id) {
+    c.push_back({.kind = ReclaimKind::kPlan,
+                 .owner = 0,
+                 .id = id,
+                 .bytes = kPlanHost + kGraphBytes,
+                 .last_use = id,
+                 .restore_seconds = 0.20,
+                 .running = true});
+    c.push_back({.kind = ReclaimKind::kGraph,
+                 .owner = 0,
+                 .id = id,
+                 .bytes = kGraphBytes,
+                 .last_use = id,
+                 .restore_seconds = 0.15,
+                 .running = true});
+  }
+  // Without idle weights, protecting the working-set floor leaves zero victims:
+  // the active resident model never cannibalizes its own working set.
+  std::vector<ReclaimCandidate> active_only = c;
+  ProtectFloor(active_only, kWorkingSetFloor);
+  EXPECT_TRUE(active_only.empty());
+  const llmp::memory::ReclaimPlan none = SelectReclaim(active_only, 40U * kMiB);
+  EXPECT_FALSE(none.sufficient);
+  EXPECT_TRUE(none.victims.empty());
+
+  // With unleased idle weights from an idle model (owner 1) whose restore cost
+  // per GiB (~0.5 s/GiB) is much cheaper than a graph (~3.75 s/GiB), a graph
+  // charge reclaims the idle weights instead of touching active plans/graphs.
+  for (std::uint64_t id = 100; id < 104; ++id) {
+    c.push_back({.kind = ReclaimKind::kIdleWeights,
+                 .owner = 1,
+                 .id = id,
+                 .bytes = 16U * kMiB,
+                 .last_use = id,
+                 .restore_seconds = 0.008,  // ~0.5 s/GiB
+                 .running = false});
+  }
+  const auto costs = KindCosts(c);
+  const double graph_below =
+      llmp::memory::ReclaimInflation() + costs[static_cast<std::size_t>(ReclaimKind::kGraph)];
+  ProtectFloor(c, kWorkingSetFloor);
+  ASSERT_EQ(c.size(), 4U);
+  const llmp::memory::ReclaimPlan plan = SelectReclaim(c, 40U * kMiB, graph_below);
+  EXPECT_TRUE(plan.sufficient);
+  ASSERT_FALSE(plan.victims.empty());
+  for (const std::size_t idx : plan.victims) {
+    EXPECT_EQ(c[idx].kind, ReclaimKind::kIdleWeights);
+    EXPECT_EQ(c[idx].owner, 1U);
+  }
+}
+
 // One reclaim's rounds: all of what is needed or nothing. A selection that
 // cannot cover it takes nothing (with `partial`, what there is). A victim
 // that gives back nothing is never offered again: the next round selects

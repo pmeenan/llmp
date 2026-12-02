@@ -1103,22 +1103,24 @@ Status Server::Start(bool snapshot) {
   node_.SetHostFloor(plans);
   node_.SetReclaimer([this](std::uint64_t needed, engine::PagedNode::ReclaimFor what,
                             std::span<const catalog::ExtentId> protect) {
-    // Cache charges displace only other plans and graphs, never
+    // Cache charges displace other plans, graphs, or unleased idle weights
+    // when KindCosts (D-055) ranks weight restore cheaper per GiB, never
     // conversation state (a graph's only what costs less to restore than a
     // graph); pinned staging (a checkpoint's, a snapshot's) is a state need
-    // and may spill idle conversations.
+    // and may spill idle conversations. Pass `resident_` as `running` so
+    // ProtectFloor protects the active model's working-set plans and graphs.
     using For = engine::PagedNode::ReclaimFor;
     switch (what) {
       case For::kPlan:
-        return Reclaim(needed, false, "a plan past the free budget", nullptr, std::nullopt, false,
-                       nullptr, 0, {}, nullptr, false);
+        return Reclaim(needed, false, "a plan past the free budget", resident_, std::nullopt, false,
+                       nullptr, 0, {}, nullptr, true);
       case For::kGraph:
-        return Reclaim(needed, false, "a graph past the free budget", nullptr,
-                       memory::ReclaimKind::kGraph, false, nullptr, 0, {}, nullptr, false);
+        return Reclaim(needed, false, "a graph past the free budget", resident_,
+                       memory::ReclaimKind::kGraph, false, nullptr, 0, {}, nullptr, true);
       case For::kStaging:
         break;
       case For::kMaterialize:
-        return Reclaim(needed, false, "state materialization past the free budget", nullptr,
+        return Reclaim(needed, false, "state materialization past the free budget", resident_,
                        std::nullopt, false, nullptr, 0, protect);
     }
     return Reclaim(needed, true, "pinned staging past the free budget");

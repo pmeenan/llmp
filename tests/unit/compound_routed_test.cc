@@ -819,7 +819,8 @@ TEST_F(LookaheadRoutedTest, PaidFutureBuildInstallsAfterFinalRetirementAndRecord
   EXPECT_EQ(life.facts->builds, 2U);
   EXPECT_GT(life.facts->future_host, 0U);
   EXPECT_LE(life.facts->future_host, life.facts->measured_host);
-  EXPECT_EQ(life.facts->measured_host, life.runner->plan_floor_bytes());
+  EXPECT_EQ(life.facts->measured_host, life.runner->single_plan_floor_bytes());
+  EXPECT_GE(life.runner->plan_floor_bytes(), life.facts->measured_host);
   EXPECT_EQ(life.facts->recordings, 0U);  // No predicted route token or selected lease exists.
   EXPECT_EQ(RecordingIntents(), 1U);
   const auto second = Prompt(1, true, Future(2, false, 0));

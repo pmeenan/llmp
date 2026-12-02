@@ -1407,8 +1407,7 @@ std::expected<void, StepRefusal> StepTransaction::PlanRows(Frame& frame) {
       if (!ModelRunner::SettleRowReads(*table))
         return Refused("row-table reads have unproven completion", false);
       auto plan =
-          PlanPleRows(table->table, ids, PleLandingBound(table->capacity, table->table.row_bytes),
-                      table->capacity);
+          PlanPleRows(table->table, ids, table->landing_bytes, table->capacity);
       if (!plan) return Refused(plan.error());
       // One side-row input is staged from its first part's remap. Every
       // other part must agree in lookup order, not just in its unique IDs.
@@ -1942,13 +1941,16 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
       if (!slot.distinct || slot.cached || !candidate_shape) continue;
       ++requested;
       ++runner_.lookahead_.attempted;
-      std::uint64_t padded = runner_.plan_floor_bytes_;
+      const std::uint64_t step_plan_bytes = runner_.single_plan_floor_bytes_ != 0
+                                                ? runner_.single_plan_floor_bytes_
+                                                : runner_.plan_floor_bytes_;
+      std::uint64_t padded = step_plan_bytes;
       const std::uint64_t scale = std::max<std::uint64_t>(2, candidate_shape->segments.size() + 1);
-      if (__builtin_mul_overflow(runner_.plan_floor_bytes_, scale, &padded))
+      if (__builtin_mul_overflow(step_plan_bytes, scale, &padded))
         padded = std::numeric_limits<std::uint64_t>::max();
       slot.future.emplace(runner_.node_, padded);
       if (!slot.future->Fund()) {
-        slot.future.emplace(runner_.node_, runner_.plan_floor_bytes_);
+        slot.future.emplace(runner_.node_, step_plan_bytes);
         if (!slot.future->Fund()) {
           ++runner_.lookahead_.refused;
           continue;
@@ -2161,9 +2163,11 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
     }
     table.step_used_cache = false;
     table.step_from_prefetch = false;
+    table.active_landing_offset = table.landing_offset;
     if (table.prefetch_ready && table.prefetch_ahead.succeeded() &&
         table.prefetch_landing() != nullptr && table.prefetched_plan.reads == read.plan.reads) {
-      std::swap(table.landing_offset, table.prefetch_landing_offset);
+      table.active_landing_offset = table.prefetch_landing_offset;
+      std::swap(table.prefetch_landing_offset, table.alt_prefetch_landing_offset);
       table.prefetch_ready = false;
       table.prefetch_age = 0;
       table.step_from_prefetch = true;
@@ -2285,10 +2289,11 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
       *table.count = static_cast<std::uint32_t>(table.resolved_step.sources.size());
     } else {
       if (table.step_from_prefetch && table.block_cache.enabled()) {
-        table.block_cache.WarmFromLanding(table.prefetched_plan.reads, table.landing());
+        table.block_cache.WarmFromLanding(table.prefetched_plan.reads,
+                                          table.buffer_base + table.active_landing_offset);
       }
       for (std::size_t i = 0; i < read.plan.sources.size(); ++i) {
-        table.sources[i] = table.landing_offset + read.plan.sources[i];
+        table.sources[i] = table.active_landing_offset + read.plan.sources[i];
       }
       *table.count = static_cast<std::uint32_t>(read.plan.sources.size());
     }
@@ -3035,10 +3040,9 @@ void StepTransaction::PrefetchUpcomingPleRows(ModelRunner& runner, std::uint16_t
       continue;
     }
     auto plan =
-        PlanPleRows(table->table, ids, PleLandingBound(table->capacity, table->table.row_bytes),
-                    table->capacity);
+        PlanPleRows(table->table, ids, table->prefetch_landing_bytes, table->capacity);
     if (!plan || plan->reads.empty() || table->prefetch_landing() == nullptr ||
-        plan->landing_bytes > PleLandingBound(table->capacity, table->table.row_bytes)) {
+        plan->landing_bytes > table->prefetch_landing_bytes) {
       continue;
     }
     // Queue the upcoming chunk's plan as pending so the current step's

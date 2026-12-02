@@ -88,6 +88,8 @@ struct PleRowPlan {
 inline constexpr std::uint64_t kPleBlock = 4096;
 inline constexpr std::uint64_t kPleMaxRead = std::uint64_t{64} << 10U;
 inline constexpr std::uint64_t kPleDefaultCacheBytes = std::uint64_t{512} << 20U;  // 512 MiB
+inline constexpr std::uint64_t kPleMinCachePoolBytes = std::uint64_t{64} << 20U;   // 64 MiB
+inline constexpr std::uint64_t kPleMaxCachePoolBytes = std::uint64_t{4} << 30U;    // 4 GiB
 
 // Plans a chunk's rows. Refused if a row is outside the table, the table's
 // placement is not 4 KiB-aligned where it must be, or the reads need more
@@ -146,15 +148,29 @@ constexpr bool RowTableFitsResident(std::uint64_t owner_bytes, std::uint64_t nod
   return owner_bytes <= cap;
 }
 
-// Default activation/workspace + fixed-catalog headroom reserved alongside
-// artifacts and configured KV/SSM state when deciding whether row-addressable
-// tables stay VMM-resident rather than row-paged on demand (~2.7 GiB fixed
-// catalog/plans + up to ~6.8 GiB prefill workspace at 8192-row chunks).
+// Default activation/workspace + fixed-catalog headroom fallback when an exact
+// analytical headroom is not supplied.
 inline constexpr std::uint64_t kRowTableWorkspaceHeadroom = std::uint64_t{8} << 30U;  // 8 GiB
 
+// Overflow-safe analytical headroom for row-table VMM residency decisions:
+// `fixed_catalog_bytes + setup_workspace_bound + working_set_plan_bytes +
+// device_uncounted_margin`, saturating to UINT64_MAX on overflow.
+constexpr std::uint64_t RowTableRequiredHeadroom(std::uint64_t fixed_catalog_bytes,
+                                                 std::uint64_t setup_workspace_bound,
+                                                 std::uint64_t working_set_plan_bytes,
+                                                 std::uint64_t device_uncounted_margin) {
+  std::uint64_t total = fixed_catalog_bytes;
+  if (__builtin_add_overflow(total, setup_workspace_bound, &total) ||
+      __builtin_add_overflow(total, working_set_plan_bytes, &total) ||
+      __builtin_add_overflow(total, device_uncounted_margin, &total)) {
+    return std::numeric_limits<std::uint64_t>::max();
+  }
+  return total;
+}
+
 // State-aware residency check: keeps row tables resident in cataloged,
-// evictable VMM (D-006/D-008) whenever all artifacts' weights plus all
-// configured conversation slots' state plus workspace headroom fit within
+// evictable VMM (D-006/D-008) whenever weights plus configured conversation
+// slots' state plus required workspace/catalog/plan headroom fit within
 // `node_budget`.
 constexpr bool RowTableFitsResident(std::uint64_t total_artifact_bytes,
                                     std::uint64_t total_state_bytes, std::uint64_t node_budget,
@@ -189,6 +205,79 @@ constexpr std::uint64_t PleBlockCacheBytes(std::uint64_t table_bytes, std::uint6
   if (limit < kMinSetBytes) return 0;
   const std::uint64_t sets = limit / kMinSetBytes;
   return std::bit_floor(sets) * kMinSetBytes;
+}
+
+// Total block-cache pool across all paged row-table parts:
+// `clamp((node_budget - non_paged_footprint) / 4, 64 MiB, 4 GiB)`, capped to
+// the free headroom so it never exceeds available budget.
+constexpr std::uint64_t PleBlockCachePoolBytes(std::uint64_t node_budget,
+                                               std::uint64_t non_paged_footprint) {
+  if (node_budget <= non_paged_footprint) return 0;
+  const std::uint64_t free_headroom = node_budget - non_paged_footprint;
+  const std::uint64_t quarter = free_headroom / 4U;
+  const std::uint64_t clamped =
+      quarter < kPleMinCachePoolBytes
+          ? kPleMinCachePoolBytes
+          : (quarter > kPleMaxCachePoolBytes ? kPleMaxCachePoolBytes : quarter);
+  return clamped < free_headroom ? clamped : free_headroom;
+}
+
+// Proportional block-cache share for one paged row-table part out of
+// `cache_pool_bytes`: `floor(cache_pool_bytes * part_table_bytes / sum_table_bytes)`,
+// capped at the table's own rounded size and floored to a power-of-2 number of
+// 4-way 4-KiB sets (so multi-part tables like MLX codes+scales+biases cover the
+// same row-ID working set across all parts).
+constexpr std::uint64_t PleProportionalBlockCacheBytes(std::uint64_t part_table_bytes,
+                                                       std::uint64_t sum_table_bytes,
+                                                       std::uint64_t cache_pool_bytes) {
+  constexpr std::uint64_t kMinSetBytes = 4 * kPleBlock;  // 16 KiB (1 set x 4 ways)
+  if (part_table_bytes == 0 || sum_table_bytes == 0 || cache_pool_bytes < kMinSetBytes) return 0;
+  const auto scaled = (static_cast<unsigned __int128>(cache_pool_bytes) * part_table_bytes) /
+                      static_cast<unsigned __int128>(sum_table_bytes);
+  std::uint64_t limit = scaled > std::numeric_limits<std::uint64_t>::max()
+                            ? std::numeric_limits<std::uint64_t>::max()
+                            : static_cast<std::uint64_t>(scaled);
+  const std::uint64_t table_rounded =
+      part_table_bytes > std::numeric_limits<std::uint64_t>::max() - (kMinSetBytes - 1)
+          ? std::numeric_limits<std::uint64_t>::max()
+          : ((part_table_bytes + kMinSetBytes - 1) / kMinSetBytes) * kMinSetBytes;
+  if (table_rounded < limit) limit = table_rounded;
+  if (limit < kMinSetBytes) return 0;
+  const std::uint64_t sets = limit / kMinSetBytes;
+  return std::bit_floor(sets) * kMinSetBytes;
+}
+
+// Prefill landing capacity: bounded by the worst-case distinct-row read span
+// AND by `Align4K(table_bytes) + kPleMaxRead` (reading the whole table at most
+// once plus one split-read overlap).
+constexpr std::uint64_t PlePrefillLandingBytes(std::uint64_t max_prefill_lookups,
+                                               std::uint64_t row_bytes,
+                                               std::uint64_t table_bytes) {
+  const std::uint64_t blocks = PleRowBlocks(row_bytes);
+  std::uint64_t bound = 0;
+  if (__builtin_mul_overflow(max_prefill_lookups, blocks * kPleBlock, &bound)) {
+    bound = std::numeric_limits<std::uint64_t>::max();
+  }
+  const std::uint64_t aligned_table =
+      table_bytes > std::numeric_limits<std::uint64_t>::max() - (kPleBlock - 1)
+          ? std::numeric_limits<std::uint64_t>::max()
+          : ((table_bytes + kPleBlock - 1) / kPleBlock) * kPleBlock;
+  std::uint64_t table_cap = aligned_table;
+  if (__builtin_add_overflow(aligned_table, kPleMaxRead, &table_cap)) {
+    table_cap = std::numeric_limits<std::uint64_t>::max();
+  }
+  return bound < table_cap ? bound : table_cap;
+}
+
+// Dynamic io_uring ring depth sized for decode/verify concurrency:
+// `bit_ceil(clamp(max_decode_verify_lookups * 2, 128, 1024))`.
+constexpr std::size_t PleRingDepth(std::uint64_t max_decode_verify_lookups) {
+  const std::uint64_t doubled =
+      max_decode_verify_lookups > (std::numeric_limits<std::uint64_t>::max() / 2U)
+          ? std::numeric_limits<std::uint64_t>::max()
+          : max_decode_verify_lookups * 2U;
+  const std::size_t clamped = doubled < 128U ? 128U : (doubled > 1024U ? 1024U : static_cast<std::size_t>(doubled));
+  return std::bit_ceil(clamped);
 }
 
 // Catalog-paid, 4-way set-associative 4-KiB block cache over caller-owned

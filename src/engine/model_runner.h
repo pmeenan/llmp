@@ -260,6 +260,9 @@ struct RunnerConfig {
     std::vector<std::pair<format::PartRole, std::uint32_t>> source_parts{};
   };
   std::vector<RowTable> row_tables;
+  // Node memory budget available for proportional paged row-table block-cache
+  // sizing when ModelRunner::Setup runs before node_.Start() (0: use node_.budget()).
+  std::uint64_t row_table_budget = 0;
   // Test hooks only: each row table's own ring (unset: providers::
   // OpenStorage), and how long its reads may make no progress before a step
   // gives up on them (ReadPleRows).
@@ -598,6 +601,8 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     return source_->ExecutionIdentity();
   }
   std::uint64_t plan_floor_bytes() const { return plan_floor_bytes_; }
+  std::uint64_t single_plan_floor_bytes() const { return single_plan_floor_bytes_; }
+  std::uint64_t working_set_plan_bytes() const { return working_set_plan_bytes_; }
   std::expected<HostPayment, std::string> PayHostMetadata(std::uint64_t bytes) {
     return node_.PrepayHost(bytes);
   }
@@ -910,6 +915,8 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // and their reserve at the pool's end.
   std::uint64_t lane_scratch_ = 0, launch_pool_reserve_ = 0;
   std::uint64_t host_input_bytes_ = 0;
+  std::uint64_t single_plan_floor_bytes_ = 0;
+  std::uint64_t working_set_plan_bytes_ = 0;
   std::uint64_t plan_floor_bytes_ = 0;
   void* inputs_staging_ = nullptr;
   std::uint64_t inputs_staging_bytes_ = 0;
@@ -986,16 +993,20 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     std::uint64_t capacity = 0;
     Mapped slots;
     // Single contiguous pinned allocation holding:
-    //   [0, landing_bytes)                      : landing buffer A
-    //   [landing_bytes, 2 * landing_bytes)      : landing buffer B (prefetch)
-    //   [2 * landing_bytes, 2 * landing_bytes + cache_bytes) : 4-KiB block cache
+    //   [0, landing_bytes) : primary/prefill landing buffer
+    //   [landing_bytes, landing_bytes + prefetch_landing_bytes) : decode/verify prefetch A
+    //   [landing_bytes + prefetch_landing_bytes, landing_bytes + 2*prefetch_landing_bytes) : B
+    //   [cache_offset, cache_offset + cache_bytes) : 4-KiB block cache
     // All offsets written into `sources` are relative to `buffer_base` so
     // GatherPleRows reads directly from either the active landing or the cache.
     void* buffer_allocation = nullptr;  // raw owner retained if a read stalls
     std::byte* buffer_base = nullptr;
     std::uint64_t landing_bytes = 0;
+    std::uint64_t prefetch_landing_bytes = 0;
     std::uint64_t landing_offset = 0;
     std::uint64_t prefetch_landing_offset = 0;
+    std::uint64_t alt_prefetch_landing_offset = 0;
+    std::uint64_t active_landing_offset = 0;
     std::uint64_t cache_offset = 0;
     PleBlockCache block_cache;
     PleBlockCache::StepPlan resolved_step;

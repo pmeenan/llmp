@@ -906,7 +906,7 @@ TEST_F(CompilerTransferTest, TwoPaidFuturesReleaseCompilerBeforeTheNextBuild) {
   EXPECT_FALSE(source_->built()[before + 1].measuring);
   EXPECT_FALSE(source_->built()[before + 2].measuring);
   EXPECT_EQ(runner_->plans().size(), 3U);
-  EXPECT_GE(runner_->plans().host_bytes(), 3 * runner_->plan_floor_bytes());
+  EXPECT_GE(runner_->plans().host_bytes(), 3 * runner_->single_plan_floor_bytes());
   std::vector<const kn::StepProgram*> programs;
   runner_->plans().ForEach([&](const auto& entry) {
     EXPECT_GT(entry.host_bytes, 0U);
@@ -923,13 +923,17 @@ TEST_F(CompilerTransferTest, TwoPaidFuturesReleaseCompilerBeforeTheNextBuild) {
 
 TEST_F(ModelRunnerTest, MeasuresTheWidestShapesAtSetup) {
   // The widest shape's inputs and outputs, a quarter's margin, and the
-  // plan floor one program's host bytes.
+  // working-set plan floor summing setup shapes' host bytes + expected graph bytes.
   EXPECT_GE(runner_->activations_needed(), kExtent);
-  EXPECT_EQ(runner_->plan_floor_bytes(), 4096U);
+  EXPECT_EQ(runner_->single_plan_floor_bytes(), 4096U);
+  EXPECT_EQ(runner_->plan_floor_bytes(), runner_->working_set_plan_bytes());
+  EXPECT_GE(runner_->working_set_plan_bytes(), 3U * 4096U);
   EXPECT_GT(runner_->host_input_bytes(), 0U);
   ASSERT_EQ(source_->built().size(), 3U);
   for (const auto& built : source_->built()) EXPECT_TRUE(built.measuring);
-  EXPECT_NE(runner_->report_json().find(R"("plan_floor":4096)"), std::string::npos);
+  EXPECT_NE(runner_->report_json().find(
+                std::format(R"("plan_floor":{})", runner_->working_set_plan_bytes())),
+            std::string::npos);
 }
 
 TEST_F(ModelRunnerTest, MeasuresWithRunningActivationFloorAndRefusesToBindMeasurement) {

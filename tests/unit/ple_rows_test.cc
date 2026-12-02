@@ -1044,6 +1044,57 @@ TEST(PleRowsTest, BlockCacheSizingScalesWithBudgetAndTable) {
   EXPECT_EQ(PleBlockCacheBytes(0, 111ULL * kGiB, 1), 0U);
 }
 
+TEST(PleRowsTest, AnalyticalHeadroomAndProportionalBlockCacheAndLandingSizing) {
+  using llmp::engine::kPleMaxCachePoolBytes;
+  using llmp::engine::kPleMinCachePoolBytes;
+  using llmp::engine::PleBlockCachePoolBytes;
+  using llmp::engine::PlePrefillLandingBytes;
+  using llmp::engine::PleProportionalBlockCacheBytes;
+  using llmp::engine::PleRingDepth;
+  using llmp::engine::RowTableFitsResident;
+  using llmp::engine::RowTableRequiredHeadroom;
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+
+  // Overflow-safe analytical headroom.
+  const std::uint64_t headroom =
+      RowTableRequiredHeadroom(2ULL * kGiB, 3ULL * kGiB, 256ULL * kMiB, 1ULL * kGiB);
+  EXPECT_EQ(headroom, (6ULL * kGiB) + (256ULL * kMiB));
+  EXPECT_EQ(RowTableRequiredHeadroom(UINT64_MAX, 1U, 0U, 0U), UINT64_MAX);
+  EXPECT_FALSE(RowTableFitsResident(1ULL * kGiB, 1ULL * kGiB, 100ULL * kGiB, UINT64_MAX));
+
+  // Proportional block-cache pool: clamp((budget - footprint)/4, 64 MiB, 4 GiB).
+  EXPECT_EQ(PleBlockCachePoolBytes(100ULL * kGiB, 100ULL * kGiB), 0U);
+  EXPECT_EQ(PleBlockCachePoolBytes(100ULL * kGiB, 80ULL * kGiB), kPleMaxCachePoolBytes);
+  EXPECT_EQ(PleBlockCachePoolBytes(100ULL * kGiB, 96ULL * kGiB), 1ULL * kGiB);
+  EXPECT_EQ(PleBlockCachePoolBytes(100ULL * kGiB, 99ULL * kGiB + (900ULL * kMiB)),
+            kPleMinCachePoolBytes);
+  EXPECT_EQ(PleBlockCachePoolBytes(100ULL * kGiB, 99ULL * kGiB + (992ULL * kMiB)), 32ULL * kMiB);
+
+  // 3-part MLX (25.6 GiB codes, 3.2 GiB scales, 3.2 GiB biases = 32 GiB total)
+  // over a 4 GiB pool -> 2 GiB codes, 256 MiB scales, 256 MiB biases (identical
+  // 7.8% row-ID working-set coverage across all 3 parts!).
+  const std::uint64_t codes = (256ULL * kGiB) / 10U;
+  const std::uint64_t scales = (32ULL * kGiB) / 10U;
+  const std::uint64_t biases = scales;
+  const std::uint64_t sum = codes + scales + biases;
+  EXPECT_EQ(PleProportionalBlockCacheBytes(codes, sum, kPleMaxCachePoolBytes), 2ULL * kGiB);
+  EXPECT_EQ(PleProportionalBlockCacheBytes(scales, sum, kPleMaxCachePoolBytes), 256ULL * kMiB);
+  EXPECT_EQ(PleProportionalBlockCacheBytes(biases, sum, kPleMaxCachePoolBytes), 256ULL * kMiB);
+
+  // Prefill landing capped by Align4K(table_bytes) + kPleMaxRead for smaller tables.
+  EXPECT_EQ(PlePrefillLandingBytes(131072U, 90U, 28ULL * kGiB), PleLandingBound(131072U, 90U));
+  EXPECT_EQ(PlePrefillLandingBytes(131072U, 90U, 1ULL * kMiB), (1ULL * kMiB) + kPleMaxRead);
+
+  // Dynamic io_uring ring depth: bit_ceil(clamp(max_decode_verify_lookups * 2, 128, 1024)).
+  EXPECT_EQ(PleRingDepth(16U), 128U);
+  EXPECT_EQ(PleRingDepth(64U), 128U);
+  EXPECT_EQ(PleRingDepth(100U), 256U);
+  EXPECT_EQ(PleRingDepth(256U), 512U);
+  EXPECT_EQ(PleRingDepth(600U), 1024U);
+  EXPECT_EQ(PleRingDepth(UINT64_MAX), 1024U);
+}
+
 TEST(PleRowsTest, BlockCacheHitEliminatesReadsAndMatchesUncachedBytes) {
   const PleTable table = Table();
   const auto file = Pattern(table.file_bytes);

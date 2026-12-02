@@ -2055,4 +2055,117 @@ TEST(ModelSettings, ArtifactFactsMarkKvSharedAndPerLayerSpecsUnqualifiedForVerif
   EXPECT_EQ(facts_of(Shape::kPerLayer), std::optional(true));
 }
 
+TEST(ModelSettings, DerivePrefillChunkCombinesMoeSaturationPlaneAndBudget) {
+  namespace sp = llmp::spec;
+  const auto make_spec = [](std::uint64_t experts, std::uint64_t used, std::uint64_t hidden,
+                            std::uint64_t expert_hidden, std::uint32_t max_ctx) {
+    sp::Stage stage{};
+    stage.name = "target";
+    stage.context = max_ctx;
+    stage.stream.width = hidden;
+    stage.stream.streams = 1;
+    sp::Layer layer{};
+    if (experts > 1) {
+      sp::ComponentRef moe{.kind = "ffn.moe", .version = 1};
+      moe.params.push_back({"experts", static_cast<std::int64_t>(experts)});
+      moe.params.push_back({"used", static_cast<std::int64_t>(used)});
+      moe.params.push_back({"expert_hidden", static_cast<std::int64_t>(expert_hidden)});
+      layer.components.push_back(std::move(moe));
+    } else {
+      sp::ComponentRef ffn{.kind = "ffn.glu", .version = 1};
+      ffn.params.push_back({"hidden", static_cast<std::int64_t>(expert_hidden)});
+      layer.components.push_back(std::move(ffn));
+    }
+    stage.layers.push_back(std::move(layer));
+    return sp::ModelSpec{.pipeline = sp::PipelineKind::kLlm, .stages = {std::move(stage)}};
+  };
+
+  // (a) MoE saturation target:
+  // Qwen3.8-like (E=512, U=8 -> E/U=64 -> 128*64 = 8192).
+  const auto qwen_moe = make_spec(512, 8, 4096, 1024, 262144);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(qwen_moe, 40960, 0), 8192U);
+  // DeepSeek-like (E=256, U=8 -> E/U=32 -> 128*32 = 4096).
+  const auto ds_moe = make_spec(256, 8, 7168, 2048, 1048576);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(ds_moe, 65536, 0), 4096U);
+  // Gemma4-like MoE (E=128, U=8 -> E/U=16 <= 16 -> 4096).
+  const auto small_moe = make_spec(128, 8, 2048, 1024, 131072);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(small_moe, 32768, 0), 4096U);
+  // Dense model -> 4096.
+  const auto dense = make_spec(0, 0, 4096, 14336, 131072);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(dense, 32768, 0), 4096U);
+
+  // (b) 32-bit mask plane cap (RE-037) via StagePrefillRows: at ctx=1,048,576
+  // with an attention.dense f16 mask plane, 1024 * 1048576 * 2 = 2^31 > INT32_MAX,
+  // so StagePrefillRows caps the chunk to 512; at ctx=524,288 it allows 1024.
+  sp::Stage attn_stage{};
+  attn_stage.name = "target";
+  attn_stage.context = 1048576;
+  attn_stage.stream.width = 4096;
+  attn_stage.stream.streams = 1;
+  attn_stage.embedding = sp::ComponentRef{.kind = "embedding.token",
+                                          .version = 1,
+                                          .params = {{"scale", 1.0}},
+                                          .weights = {{.role = "table", .tensor = "emb.weight"}}};
+  attn_stage.heads.output = sp::ComponentRef{.kind = "head.linear",
+                                             .version = 1,
+                                             .params = {{"rows", std::int64_t{64}}},
+                                             .weights = {{.role = "weight", .tensor = "out.weight"}}};
+  {
+    sp::ComponentRef attn{.kind = "attention.dense", .version = 1};
+    attn.params.push_back({"placement", std::string("pre")});
+    attn.params.push_back({"eps", 1e-6});
+    attn.params.push_back({"heads", std::int64_t{32}});
+    attn.params.push_back({"kv_heads", std::int64_t{8}});
+    attn.params.push_back({"key_dim", std::int64_t{128}});
+    attn.params.push_back({"value_dim", std::int64_t{128}});
+    attn.params.push_back({"scale", 0.08838834764831845});
+    attn.params.push_back({"window", std::int64_t{0}});
+    attn.params.push_back({"rotation", std::string("neox")});
+    attn.params.push_back({"rope_dims", std::int64_t{128}});
+    attn.params.push_back({"rope_base", 1000000.0});
+    attn.params.push_back({"rope_scale", 1.0});
+    attn.params.push_back({"rope_freqs", false});
+    attn.params.push_back({"qk_norm", false});
+    attn.params.push_back({"kv_tie", false});
+    attn.params.push_back({"v_norm", false});
+    attn.weights.push_back({.role = "norm", .tensor = "blk.0.attn_norm.weight"});
+    attn.weights.push_back({.role = "q", .tensor = "blk.0.attn_q.weight"});
+    attn.weights.push_back({.role = "k", .tensor = "blk.0.attn_k.weight"});
+    attn.weights.push_back({.role = "v", .tensor = "blk.0.attn_v.weight"});
+    attn.weights.push_back({.role = "output", .tensor = "blk.0.attn_output.weight"});
+    sp::Layer layer{};
+    layer.components.push_back(std::move(attn));
+    attn_stage.layers.push_back(std::move(layer));
+  }
+  sp::ModelSpec ds_attn{.pipeline = sp::PipelineKind::kLlm, .stages = {std::move(attn_stage)}};
+  sp::Canonicalize(ds_attn);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(ds_attn, 1048576, 0), 512U);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(ds_attn, 524288, 0), 1024U);
+
+  // Context smaller than chunk_sat -> floored to power-of-2 <= context.
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(qwen_moe, 3000, 0), 2048U);
+
+  // (c) Memory budget cap: tight free_workspace_budget halves chunk down to fit.
+  const std::uint64_t scratch_4096 = llmp::runtime::PrefillScratchBound(qwen_moe, 40960, 4096);
+  const std::uint64_t scratch_8192 = llmp::runtime::PrefillScratchBound(qwen_moe, 40960, 8192);
+  ASSERT_GT(scratch_8192, scratch_4096);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(qwen_moe, 40960, scratch_4096), 4096U);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(qwen_moe, 40960, scratch_8192), 8192U);
+
+  // Explicit user/config prefill_chunk override is preserved even with PrefillGeometry.
+  ArtifactFacts geo_facts = Facts("qwen4exp");
+  geo_facts.prefill_geometry = {.valid = true,
+                                .experts = 512,
+                                .experts_used = 8,
+                                .hidden = 4096,
+                                .streams = 1,
+                                .moe_hidden_x_used = 8192};
+  EXPECT_EQ(Resolved(Model("q"), geo_facts).prefill_chunk.value, 8192U);
+  ModelEntry custom = Model("q");
+  custom.overrides["prefill_chunk"] = std::int64_t{1024};
+  const ModelSettings overridden = Resolved(custom, geo_facts);
+  EXPECT_EQ(overridden.prefill_chunk.value, 1024U);
+  EXPECT_EQ(overridden.prefill_chunk.source, SettingSource::kOverride);
+}
+
 }  // namespace
