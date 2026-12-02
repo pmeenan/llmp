@@ -18,7 +18,9 @@
 //         64 for D=256).
 //   - For H=20 (GLM-4.7-Flash) and H=32 (Mistral Small 4), kGroups=2 (8 warps = 256 threads)
 //     processes ALL active heads in ONE CTA from ONE shared SMEM KV tile (1x KV reads vs
-//     upstream fattn_mma_mla's 2x KV reads for H=20, and 2x fewer KV reads for DeepSeek H=128).
+//     upstream fattn_mma_mla's 2x KV reads for H=20). For H>=48 (DeepSeek-V4 H=128),
+//     kGroups=4 (16 warps = 512 threads, 64 heads/CTA) cuts KV DRAM reads by 2x (2 CTAs/split
+//     instead of 4) while keeping the same 36.5 KiB F16 / 21.0 KiB FP8 KV tile in SMEM.
 //   - Clean PDL ordering (ggml_cuda_pdl_sync at entry, ggml_cuda_pdl_lc at exit, 0 pdl_audit
 //     findings).
 
@@ -40,6 +42,7 @@
 #include "base/bytes.h"
 #include "common.cuh"
 #include "kernels/ggml/kv_fp8.h"
+#include "kernels/ggml/launch.h"
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/ggml/validate_util.h"
 
@@ -110,8 +113,22 @@ struct MlaCombineArgs {
   int splits;
 };
 
+template <int kDk, int kDv, bool kFp8>
+__host__ __device__ constexpr int MlaDkPad() {
+  constexpr int kRope = kDk - kDv;
+  constexpr int kFp8CellBytes = ((kDv + (2 * kRope) + (4 * (kDv / 128)) + 15) / 16) * 16;
+  return kFp8 ? (kFp8CellBytes + 16) : (kDk + 8);
+}
+
 template <int kDk, int kDv, int kGroups, bool kFp8>
-__global__ void __launch_bounds__(kGroups * 128, 2)
+struct MlaSplitSmem {
+  using KvElem = std::conditional_t<kFp8, std::uint8_t, half>;
+  alignas(16) KvElem kv[2][kTileKv][MlaDkPad<kDk, kDv, kFp8>()];
+  float scores[kGroups][4][16][16];
+};
+
+template <int kDk, int kDv, int kGroups, bool kFp8>
+__global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
     MlaMmaSplitKernel(const __grid_constant__ MlaSplitArgs args) {
   ggml_cuda_pdl_sync();
 
@@ -122,7 +139,7 @@ __global__ void __launch_bounds__(kGroups * 128, 2)
   constexpr int kRope = kDk - kDv;
   constexpr int kFp8CellBytes = ((kDv + (2 * kRope) + (4 * (kDv / 128)) + 15) / 16) * 16;
   // 16-byte aligned row stride that avoids 8-way SMEM bank conflicts on V.
-  constexpr int kDkPad = kFp8 ? (kFp8CellBytes + 16) : (kDk + 8);
+  constexpr int kDkPad = MlaDkPad<kDk, kDv, kFp8>();
   constexpr int kDkPerWarp = kDk / kWarpsPerGroup;         // 144 for 576, 80 for 320
   constexpr int kKSteps = kDkPerWarp / 16;                 // 9 for 576, 5 for 320
   constexpr int kDvPerWarp = kDv / kWarpsPerGroup;         // 128 for 512, 64 for 256
@@ -194,8 +211,10 @@ __global__ void __launch_bounds__(kGroups * 128, 2)
   float l0 = 0.0f;
   float l1 = 0.0f;
 
-  __shared__ alignas(16) KvElem s_kv[2][kTileKv][kDkPad];
-  __shared__ float s_scores[kGroups][kWarpsPerGroup][16][16];
+  extern __shared__ float4 dyn_smem[];
+  auto& smem = *reinterpret_cast<MlaSplitSmem<kDk, kDv, kGroups, kFp8>*>(dyn_smem);
+  auto& s_kv = smem.kv;
+  auto& s_scores = smem.scores;
   __shared__ float s_mask[2][kTileKv];
   __shared__ int s_valid[2];
 
@@ -539,7 +558,7 @@ __global__ void __launch_bounds__(256)
 }
 
 struct MlaSplitConfig {
-  int groups = 2;       // 16-head groups per CTA (1 or 2)
+  int groups = 2;       // 16-head groups per CTA (1, 2, or 4)
   int head_groups = 1;  // CTA grid.y
   int splits = 1;       // CTA grid.x
   int cells_per_split = 256;
@@ -550,7 +569,7 @@ struct MlaSplitConfig {
 MlaSplitConfig ChooseMlaSplitConfig(int nsm, int head_k, int head_v, int n_heads, int n_rows,
                                     int n_kv) {
   MlaSplitConfig cfg{};
-  cfg.groups = n_heads <= 16 ? 1 : 2;
+  cfg.groups = n_heads <= 16 ? 1 : (n_heads >= 48 ? 4 : 2);
   (void)head_k;
   const int heads_per_cta = cfg.groups * 16;
   cfg.head_groups = (n_heads + heads_per_cta - 1) / heads_per_cta;
@@ -621,19 +640,39 @@ std::expected<void, KernelFailure> LaunchFlashAttnMlaDecode(LaunchContext& launc
     const dim3 grid(static_cast<unsigned>(cfg.splits), static_cast<unsigned>(cfg.head_groups),
                     static_cast<unsigned>(n_rows));
     const dim3 block(static_cast<unsigned>(cfg.groups * 128));
-    const ggml_cuda_kernel_launch_params lp(grid, block, 0, context.stream());
+    const auto launch_split = [&]<int kDk, int kDv, int kGroups>() {
+      constexpr std::size_t kSmem = sizeof(MlaSplitSmem<kDk, kDv, kGroups, kFp8>);
+      if constexpr (kSmem > 48U * 1024U) {
+        static PerDeviceOnce raised;
+        (void)raised.Ensure(launch.device(), [] {
+          if (cudaFuncSetAttribute(MlaMmaSplitKernel<kDk, kDv, kGroups, kFp8>,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(kSmem)) == cudaSuccess) {
+            return true;
+          }
+          (void)cudaGetLastError();
+          return false;
+        });
+      }
+      const ggml_cuda_kernel_launch_params lp(grid, block, kSmem, context.stream());
+      ggml_cuda_kernel_launch(MlaMmaSplitKernel<kDk, kDv, kGroups, kFp8>, lp, args);
+    };
 
     if (head_k == 576) {
       if (cfg.groups == 1) {
-        ggml_cuda_kernel_launch(MlaMmaSplitKernel<576, 512, 1, kFp8>, lp, args);
+        launch_split.template operator()<576, 512, 1>();
+      } else if (cfg.groups == 2) {
+        launch_split.template operator()<576, 512, 2>();
       } else {
-        ggml_cuda_kernel_launch(MlaMmaSplitKernel<576, 512, 2, kFp8>, lp, args);
+        launch_split.template operator()<576, 512, 4>();
       }
     } else {
       if (cfg.groups == 1) {
-        ggml_cuda_kernel_launch(MlaMmaSplitKernel<320, 256, 1, kFp8>, lp, args);
+        launch_split.template operator()<320, 256, 1>();
+      } else if (cfg.groups == 2) {
+        launch_split.template operator()<320, 256, 2>();
       } else {
-        ggml_cuda_kernel_launch(MlaMmaSplitKernel<320, 256, 2, kFp8>, lp, args);
+        launch_split.template operator()<320, 256, 4>();
       }
     }
 

@@ -225,6 +225,275 @@ struct PleHistPtrs {
   float* p[kPleOwnersMax];
 };
 
+__device__ __forceinline__ float* PickPleOwner(const PleHistPtrs& hists, int owner) {
+  static_assert(kPleOwnersMax == 4);
+  switch (owner) {
+    case 0:
+      return hists.p[0];
+    case 1:
+      return hists.p[1];
+    case 2:
+      return hists.p[2];
+    default:
+      return hists.p[3];
+  }
+}
+
+template <int kRows, int kMaxE>
+__device__ __forceinline__ float PickPleNorm(const float (&norm_reg)[kRows][kMaxE], int r, int e) {
+  if constexpr (kRows == 1) {
+    (void)r;
+    return norm_reg[0][e];
+  } else if constexpr (kRows == 2) {
+    return r == 0 ? norm_reg[0][e] : norm_reg[1][e];
+  } else if constexpr (kRows == 3) {
+    return r == 0 ? norm_reg[0][e] : (r == 1 ? norm_reg[1][e] : norm_reg[2][e]);
+  } else {
+    return r == 0 ? norm_reg[0][e]
+                  : (r == 1 ? norm_reg[1][e] : (r == 2 ? norm_reg[2][e] : norm_reg[3][e]));
+  }
+}
+
+// Single-kernel register-resident PLE mix for decode / MTP (n_per_owner <= 4, width <= 4096):
+// 1 CTA of kNormThreads (1024) per (owner, stream h). Keeps gated and normalized activations
+// in registers across all r = 0..kRows-1, computes causal depthwise conv + SiLU + residual add
+// and shifts history in place without touching DRAM for normalized or gate_buf.
+// Bit-for-bit identical to PleNormGateKernel + PleConvResidualKernel + PleHistoryUpdateKernel.
+template <int kRows, int kMaxE>
+__global__ void __launch_bounds__(kNormThreads)
+    PleMixFusedDecodeKernel(const float* residual, const float* key_raw, const float* value,
+                            const float* norm_key, const float* norm_query, const float* norm_conv,
+                            const float* conv_w, PleHistPtrs hists,
+                            float* __restrict__ out_residual, int width, int hc, int conv, int dil,
+                            float eps, float inv_sqrt_w, RmsNormOrder key_order,
+                            RmsNormOrder query_order, RmsNormOrder conv_order, int sum_block) {
+  static_assert(kRows >= 1 && kRows <= 4);
+  static_assert(kMaxE >= 1 && kMaxE <= 4);
+  ggml_cuda_pdl_sync();
+
+  __shared__ float shared[32];
+  __shared__ float s_gate;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int owner = static_cast<int>(blockIdx.x);
+  const int h = static_cast<int>(blockIdx.y);
+  const std::int64_t hw = static_cast<std::int64_t>(width) * hc;
+  const std::int64_t first_row = static_cast<std::int64_t>(owner) * kRows;
+  const float* nk = norm_key + (static_cast<std::int64_t>(h) * width);
+  const float* nq = norm_query + (static_cast<std::int64_t>(h) * width);
+  const float* nc = norm_conv + (static_cast<std::int64_t>(h) * width);
+
+  float gated_reg[kRows][kMaxE];
+  float norm_reg[kRows][kMaxE];
+
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    const std::int64_t t = first_row + r;
+    const std::int64_t row = (t * hc) + h;
+    const float* kr = key_raw + (row * width);
+    const float* qr = residual + (row * width);
+    const float* vr = value + (t * width);
+
+    const float sk = RowScale(kr, width, eps, shared, key_order);
+    const float sq = RowScale(qr, width, eps, shared, query_order);
+
+    // Exact GGML reduce_row_f32 8-way unrolled accumulation with sum_block threads.
+    float dot = 0.0f;
+    if (tid < sum_block) {
+      constexpr int kUnroll = 8;
+      float temp[kUnroll];
+      float sum_temp[kUnroll] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      for (int i = tid; i < width;) {
+#pragma unroll
+        for (int j = 0; j < kUnroll; ++j) {
+          if (i < width) {
+            const float kv = __fmul_rn(__fmul_rn(sk, kr[i]), nk[i]);
+            const float qv = __fmul_rn(__fmul_rn(sq, qr[i]), nq[i]);
+            temp[j] = __fmul_rn(kv, qv);
+          } else {
+            temp[j] = 0.0f;
+          }
+          i += sum_block;
+        }
+#pragma unroll
+        for (int j = 0; j < kUnroll; ++j) {
+          sum_temp[j] += temp[j];
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < kUnroll; ++j) {
+        dot += sum_temp[j];
+      }
+    }
+    dot = WarpSum(dot);
+    if (tid % 32 == 0) {
+      shared[tid / 32] = dot;
+    }
+    __syncthreads();
+    const int sum_warps = sum_block / 32;
+    dot = WarpSum((tid % 32) < sum_warps ? shared[tid % 32] : 0.0f);
+    if (tid == 0) {
+      const float s = Scale(dot, inv_sqrt_w, 0.0f);
+      const float sign = PleSgn(s);
+      const float a = fabsf(s);
+      const float mag = sqrtf(a < 1e-6f ? 1e-6f : a);
+      s_gate = Sigmoid(__fmul_rn(sign, mag));
+    }
+    __syncthreads();
+    const float gate = s_gate;
+
+    // Exact RMSNorm of gated = value * gate using conv_order.
+    float gsum = 0.0f;
+    if (tid < conv_order.block) {
+      if (conv_order.vec) {
+        const auto* v4 = reinterpret_cast<const float4*>(vr);
+        const int n4 = width / 4;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int i = tid + (k * conv_order.block);
+          if (k < conv_order.vpt && i < n4) {
+            const float4 vv = v4[i];
+            const float4 gv = make_float4(__fmul_rn(vv.x, gate), __fmul_rn(vv.y, gate),
+                                          __fmul_rn(vv.z, gate), __fmul_rn(vv.w, gate));
+            gsum = RmsNormAdd4(gsum, gv);
+          }
+        }
+      } else {
+        for (int c = tid; c < width; c += conv_order.block) {
+          const float gv = __fmul_rn(vr[c], gate);
+          gsum += gv * gv;
+        }
+      }
+    }
+    gsum = WarpSum(gsum);
+    if (tid % 32 == 0) {
+      shared[tid / 32] = gsum;
+    }
+    __syncthreads();
+    gsum = WarpSum(shared[tid % 32]);
+    __syncthreads();
+    const float sc = RmsNormScale(gsum, width, eps, conv_order);
+
+#pragma unroll
+    for (int e = 0; e < kMaxE; ++e) {
+      const int c = tid + (e * kNormThreads);
+      if (c < width) {
+        const float gv = __fmul_rn(vr[c], gate);
+        gated_reg[r][e] = gv;
+        norm_reg[r][e] = __fmul_rn(__fmul_rn(sc, gv), nc[c]);
+      }
+    }
+  }
+
+  ggml_cuda_pdl_lc();
+
+  const int hist = (conv - 1) * dil;
+  float* hist_base = PickPleOwner(hists, owner);
+
+#pragma unroll
+  for (int e = 0; e < kMaxE; ++e) {
+    const int c = tid + (e * kNormThreads);
+    if (c >= width) continue;
+    const std::int64_t ch = (static_cast<std::int64_t>(h) * width) + c;
+    float* hp = hist > 0 ? (hist_base + (ch * hist)) : nullptr;
+    const float* cw = conv_w + (ch * conv);
+
+    if (conv == 4 && dil == 1) {
+      const float h0 = hp[0];
+      const float h1 = hp[1];
+      const float h2 = hp[2];
+      const float w0 = cw[0];
+      const float w1 = cw[1];
+      const float w2 = cw[2];
+      const float w3 = cw[3];
+
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        float v0 = h0;
+        if constexpr (kRows > 3) {
+          if (r == 3) v0 = norm_reg[0][e];
+        }
+        if (r == 1) v0 = h1;
+        if (r == 2) v0 = h2;
+
+        float v1 = h1;
+        if (r == 1) v1 = h2;
+        if constexpr (kRows > 2) {
+          if (r == 2) v1 = norm_reg[0][e];
+        }
+        if constexpr (kRows > 3) {
+          if (r == 3) v1 = norm_reg[1][e];
+        }
+
+        float v2 = h2;
+        if constexpr (kRows > 1) {
+          if (r == 1) v2 = norm_reg[0][e];
+        }
+        if constexpr (kRows > 2) {
+          if (r == 2) v2 = norm_reg[1][e];
+        }
+        if constexpr (kRows > 3) {
+          if (r == 3) v2 = norm_reg[2][e];
+        }
+
+        const float v3 = norm_reg[r][e];
+        float sum = __fmul_rn(v0, w0);
+        sum = sum + __fmul_rn(v1, w1);
+        sum = sum + __fmul_rn(v2, w2);
+        sum = sum + __fmul_rn(v3, w3);
+        const float conv_silu = Silu(sum);
+        const std::int64_t out_idx = ((first_row + r) * hw) + ch;
+        out_residual[out_idx] = __fadd_rn(residual[out_idx], __fadd_rn(gated_reg[r][e], conv_silu));
+      }
+
+      if constexpr (kRows >= 3) {
+        hp[0] = norm_reg[kRows - 3][e];
+        hp[1] = norm_reg[kRows - 2][e];
+        hp[2] = norm_reg[kRows - 1][e];
+      } else if constexpr (kRows == 2) {
+        hp[0] = h2;
+        hp[1] = norm_reg[0][e];
+        hp[2] = norm_reg[1][e];
+      } else {
+        hp[0] = h1;
+        hp[1] = h2;
+        hp[2] = norm_reg[0][e];
+      }
+    } else {
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        float sum = 0.0f;
+        for (int k = 0; k < conv; ++k) {
+          const int start = hist - ((conv - 1 - k) * dil);
+          const int pos = start + r;
+          const float val = pos < hist ? hp[pos] : PickPleNorm(norm_reg, pos - hist, e);
+          const float term = __fmul_rn(val, cw[k]);
+          sum = (k == 0) ? term : (sum + term);
+        }
+        const float conv_silu = Silu(sum);
+        const std::int64_t out_idx = ((first_row + r) * hw) + ch;
+        out_residual[out_idx] = __fadd_rn(residual[out_idx], __fadd_rn(gated_reg[r][e], conv_silu));
+      }
+
+      if (hist > 0) {
+        if (kRows >= hist) {
+          for (int j = 0; j < hist; ++j) {
+            hp[j] = PickPleNorm(norm_reg, (kRows - hist) + j, e);
+          }
+        } else {
+          const int keep = hist - kRows;
+          for (int j = 0; j < keep; ++j) {
+            hp[j] = hp[j + kRows];
+          }
+#pragma unroll
+          for (int j = 0; j < kRows; ++j) {
+            hp[keep + j] = norm_reg[j][e];
+          }
+        }
+      }
+    }
+  }
+}
+
 __global__ void __launch_bounds__(kThreads)
     PleConvResidualKernel(const float* __restrict__ residual, const float* __restrict__ value,
                           const float* __restrict__ normalized, const float* __restrict__ gate_in,
@@ -1504,6 +1773,458 @@ __global__ void __launch_bounds__(256)
         const int d = (32 * k) + lane;
         const float zv = load_z(row_base + d);
         dst[d] = Store<TOut>(s * v[k] * norm_w[d] * (silu ? zv * Sigmoid(zv) : Sigmoid(zv)));
+      }
+    }
+  }
+}
+
+// Shared single-warp RMSNorm + gate + F32/BF16/MXFP8 store epilogue for a single
+// 128-wide head row `sh_o_row[128]` at token index `row_idx` and head `h`.
+template <typename TOut, bool kMxfp8>
+__device__ __forceinline__ void GdnNormGateWarpEpilogue(const float* sh_o_row, const float* norm_w,
+                                                        const void* z, bool z_bf16,
+                                                        TOut* __restrict__ out,
+                                                        std::uint8_t* __restrict__ scales,
+                                                        int heads, int h, int row_idx,
+                                                        float norm_eps, bool silu, bool vec,
+                                                        int lane) {
+  constexpr int kS = 128;
+  const auto load_z = [&](std::int64_t idx) -> float {
+    if (z_bf16) {
+      return __bfloat162float(static_cast<const nv_bfloat16*>(z)[idx]);
+    }
+    return static_cast<const float*>(z)[idx];
+  };
+  const std::int64_t row_base =
+      ((static_cast<std::int64_t>(row_idx) * heads) + h) * static_cast<std::int64_t>(kS);
+  if constexpr (kMxfp8) {
+    float v[4];
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      v[k] = sh_o_row[(32 * k) + lane];
+      sum = fmaf(v[k], v[k], sum);
+    }
+    const float s = rsqrtf(fmaf(WarpSum(sum), 1.0f / 128.0f, norm_eps));
+    const auto blocks = static_cast<std::uint64_t>(heads) * 4;
+    auto* codes = reinterpret_cast<std::uint8_t*>(out);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int d = (32 * k) + lane;
+      const float zv = load_z(row_base + d);
+      const float y = s * v[k] * norm_w[d] * (silu ? zv * Sigmoid(zv) : Sigmoid(zv));
+      float amax = fabsf(y);
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, 32));
+      }
+      const std::uint32_t e = mxfp8::ScaleCode(amax);
+      codes[row_base + d] = static_cast<std::uint8_t>(
+          __nv_cvt_float_to_fp8(y * mxfp8::InverseScale(e), __NV_SATFINITE, __NV_E4M3));
+      if (lane == 0) {
+        scales[moe::SfOffset(static_cast<std::uint64_t>(row_idx),
+                             (static_cast<std::uint64_t>(h) * 4) + static_cast<std::uint64_t>(k),
+                             blocks)] = static_cast<std::uint8_t>(e);
+      }
+    }
+  } else {
+    float v[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      v[k] = sh_o_row[(32 * k) + lane];
+    }
+    float tmp = 0.0f;
+    if (vec) {
+      tmp = WarpSum(RmsNormAdd4(0.0f, reinterpret_cast<const float4*>(sh_o_row)[lane]));
+    } else {
+      float quarter[4];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        quarter[k] = WarpSum(fmaf(v[k], v[k], 0.0f));
+      }
+      const float mine = lane == 0   ? quarter[0]
+                         : lane == 1 ? quarter[1]
+                         : lane == 2 ? quarter[2]
+                         : lane == 3 ? quarter[3]
+                                     : 0.0f;
+      tmp = WarpSum(mine);
+    }
+    const float s = RmsNormScale(tmp, kS, norm_eps,
+                                 vec ? RmsNormOrderOf(kS, true) : RmsNormOrder{256, 1, false});
+    TOut* dst = out + row_base;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int d = (32 * k) + lane;
+      const float zv = load_z(row_base + d);
+      dst[d] = Store<TOut>(s * v[k] * norm_w[d] * (silu ? zv * Sigmoid(zv) : Sigmoid(zv)));
+    }
+  }
+}
+
+// Fused multi-owner multi-token (2..16 tokens/owner) GDN recurrence + gated output RMSNorm
+// (F32, BF16, or MXFP8): 1 CTA per (head, owner), 8 warps (256 threads). Keeps state in
+// registers across all n_per_owner tokens, stages q/k/o in SMEM (<= 32 KiB), and runs up to
+// 8 warps in parallel for the norm+gate epilogue.
+template <typename TState, typename TOut, bool kMxfp8>
+__global__ void __launch_bounds__(256)
+    GdnOwnersStepNormGateMultiKernel(const float* conv, const float* g, const float* beta,
+                                     GdnOwnerPointers<TState> states, const float* norm_w,
+                                     const void* z, bool z_bf16, TOut* __restrict__ out,
+                                     std::uint8_t* __restrict__ scales, int heads, int k_heads,
+                                     int owners, int n, int total_rows, int padded_rows,
+                                     bool grouped, int channels, std::int64_t sb1, std::int64_t sb2,
+                                     float scale, float norm_eps, bool silu, bool vec) {
+  constexpr int kS = 128;
+  constexpr int kColumns = kGdnColumns;
+  constexpr int kLanes = 32 / kColumns;
+  constexpr int kRows = kS / kLanes;
+  constexpr int kMaxT = kGatedDeltaNetLanesTokens;
+  static_assert(kColumns == 4 && kLanes == 8 && kRows == 16 && kMaxT == 16);
+
+  const int lane = static_cast<int>(threadIdx.x);
+  const int warp = static_cast<int>(threadIdx.y);
+  const int tid = (warp * 32) + lane;
+  const int lane_in_col = lane & 7;
+  const int col_in_warp = lane >> 3;
+  const int h = static_cast<int>(blockIdx.x);
+  const int o = static_cast<int>(blockIdx.z);
+  const int hq = grouped ? h / (heads / k_heads) : h % k_heads;
+
+  __shared__ __align__(16) float sh_q[kMaxT][kS];
+  __shared__ __align__(16) float sh_k[kMaxT][kS];
+  __shared__ __align__(16) float sh_o[kMaxT][kS];
+  struct alignas(4) Q16Stage8 {
+    short qs[8][kColumns][kS];
+  };
+  struct EmptyStage {
+    std::uint8_t unused;
+  };
+  __shared__ std::conditional_t<std::is_same_v<TState, GdnBlockQ16_0>, Q16Stage8, EmptyStage>
+      sh_stage;
+
+  ggml_cuda_pdl_sync();
+
+  const std::int64_t owner_row0 = static_cast<std::int64_t>(o) * n;
+  const int total_qk = n * kS;
+  for (int idx = tid; idx < total_qk; idx += 256) {
+    const int t = idx >> 7;
+    const int d = idx & 127;
+    const float* base_conv = conv + ((owner_row0 + t) * channels);
+    sh_q[t][d] = base_conv[(static_cast<std::int64_t>(hq) * kS) + d];
+    sh_k[t][d] = base_conv[(static_cast<std::int64_t>(k_heads + hq) * kS) + d];
+  }
+  __syncthreads();
+
+  TState* state = PickOwner(states, o);
+
+#pragma unroll 1
+  for (int iter = 0; iter < 4; ++iter) {
+    const int warp_col0 = (warp * 16) + (iter * kColumns);
+    const int col = warp_col0 + col_in_warp;
+    float s[kRows];
+    if constexpr (std::is_same_v<TState, GdnBlockQ16_0>) {
+      auto& sh_qs = sh_stage.qs;
+      const GdnBlockQ16_0* head_blks = state + (static_cast<std::int64_t>(h) * kS);
+      const float sc = __ldcs(&head_blks[col].scale);
+#pragma unroll
+      for (int c = 0; c < kColumns; ++c) {
+        const auto* qs32 = reinterpret_cast<const std::uint32_t*>(head_blks[warp_col0 + c].qs);
+        auto* dst32 = reinterpret_cast<std::uint32_t*>(sh_qs[warp][c]);
+        dst32[lane] = __ldcs(qs32 + lane);
+        dst32[32 + lane] = __ldcs(qs32 + 32 + lane);
+      }
+      __syncwarp();
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        s[r] = static_cast<float>(sh_qs[warp][col_in_warp][(r * kLanes) + lane_in_col]) * sc;
+      }
+    } else {
+      const TState* s0 = state + (static_cast<std::int64_t>(h) * kS * kS);
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        s[r] =
+            GdnStateLoad(s0 + (static_cast<std::int64_t>(col) * kS) + (r * kLanes) + lane_in_col);
+      }
+    }
+
+    for (int t = 0; t < n; ++t) {
+      const std::int64_t row_t = owner_row0 + t;
+      const float* vt = conv + (row_t * channels) + (static_cast<std::int64_t>((2 * k_heads) + h) * kS);
+      const std::int64_t gb = (row_t * sb2) + (static_cast<std::int64_t>(h) * sb1);
+      const float beta_t = beta[gb];
+      const float g_t = expf(g[gb]);
+      const float vr = vt[col];
+      float kv = fmaf(sh_k[t][lane_in_col], s[0], 0.0f);
+#pragma unroll
+      for (int r = 1; r < kRows; ++r) {
+        kv = fmaf(sh_k[t][(r * kLanes) + lane_in_col], s[r], kv);
+      }
+#pragma unroll
+      for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
+        kv = __fadd_rn(kv, __shfl_xor_sync(0xffffffffu, kv, offset, kLanes));
+      }
+      const float delta = __fmul_rn(beta_t, fmaf(-g_t, kv, vr));
+      s[0] = fmaf(g_t, s[0], __fmul_rn(sh_k[t][lane_in_col], delta));
+      float at = fmaf(sh_q[t][lane_in_col], s[0], 0.0f);
+#pragma unroll
+      for (int r = 1; r < kRows; ++r) {
+        const int idx = (r * kLanes) + lane_in_col;
+        s[r] = fmaf(g_t, s[r], __fmul_rn(sh_k[t][idx], delta));
+        at = fmaf(sh_q[t][idx], s[r], at);
+      }
+#pragma unroll
+      for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
+        at = __fadd_rn(at, __shfl_xor_sync(0xffffffffu, at, offset, kLanes));
+      }
+      if (lane_in_col == 0) {
+        sh_o[t][col] = __fmul_rn(at, scale);
+      }
+    }
+
+    if constexpr (std::is_same_v<TState, GdnBlockQ16_0>) {
+      auto& sh_qs = sh_stage.qs;
+      __syncwarp();
+      float amax = 0.0f;
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        amax = fmaxf(amax, fabsf(s[r]));
+      }
+#pragma unroll
+      for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, kLanes));
+      }
+      GdnBlockQ16_0* head_blks = state + (static_cast<std::int64_t>(h) * kS);
+      const bool valid = amax > 1e-30f && isfinite(amax);
+      const float sc = valid ? (amax * (1.0f / 32767.0f)) : 0.0f;
+      const float inv = valid ? __fdiv_rn(32767.0f, amax) : 0.0f;
+      if (lane_in_col == 0) {
+        __stcs(&head_blks[col].scale, sc);
+      }
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        const short qv =
+            (valid && isfinite(s[r]))
+                ? static_cast<short>(__float2int_rn(fminf(fmaxf(s[r] * inv, -32767.0f), 32767.0f)))
+                : static_cast<short>(0);
+        sh_qs[warp][col_in_warp][(r * kLanes) + lane_in_col] = qv;
+      }
+      __syncwarp();
+#pragma unroll
+      for (int c = 0; c < kColumns; ++c) {
+        auto* qs32 = reinterpret_cast<std::uint32_t*>(head_blks[warp_col0 + c].qs);
+        const auto* src32 = reinterpret_cast<const std::uint32_t*>(sh_qs[warp][c]);
+        __stcs(qs32 + lane, src32[lane]);
+        __stcs(qs32 + 32 + lane, src32[32 + lane]);
+      }
+    } else {
+      TState* s1 = state + (static_cast<std::int64_t>(h) * kS * kS);
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        GdnStateStore(s1 + (static_cast<std::int64_t>(col) * kS) + (r * kLanes) + lane_in_col,
+                      s[r]);
+      }
+    }
+  }
+
+  __syncthreads();
+  ggml_cuda_pdl_lc();
+
+  for (int t = warp; t < n; t += 8) {
+    GdnNormGateWarpEpilogue<TOut, kMxfp8>(sh_o[t], norm_w, z, z_bf16, out, scales, heads, h,
+                                          static_cast<int>(owner_row0 + t), norm_eps, silu, vec,
+                                          lane);
+  }
+  if constexpr (kMxfp8) {
+    if (o == 0 && padded_rows > total_rows) {
+      const std::uint64_t pad_count = static_cast<std::uint64_t>(padded_rows - total_rows);
+      const std::uint64_t blocks = static_cast<std::uint64_t>(heads) * 4;
+      const std::uint64_t total_pad = pad_count * 4;
+      for (std::uint64_t idx = static_cast<std::uint64_t>(tid); idx < total_pad; idx += 256) {
+        const std::uint64_t pr = static_cast<std::uint64_t>(total_rows) + (idx >> 2);
+        const std::uint64_t bk = (static_cast<std::uint64_t>(h) * 4) + (idx & 3);
+        scales[moe::SfOffset(pr, bk, blocks)] = 0;
+      }
+    }
+  }
+}
+
+// Fused single-owner 1..16-token GDN recurrence + gated output RMSNorm (F32, BF16,
+// or MXFP8), supporting both write (decode) and read-only (MTP verify) modes.
+template <typename TState, typename TOut, bool kMxfp8, bool kWrite>
+__global__ void __launch_bounds__(256)
+    GdnStepNormGateKernel(const float* q, const float* k, const float* v, const float* g,
+                          const float* beta, TState* state, const float* norm_w, const void* z,
+                          bool z_bf16, TOut* __restrict__ out, std::uint8_t* __restrict__ scales,
+                          int heads, int k_heads, int tokens, int padded_tokens, bool grouped,
+                          std::int64_t qb1, std::int64_t qb2, std::int64_t vb1, std::int64_t vb2,
+                          std::int64_t sb1, std::int64_t sb2, float scale, float norm_eps,
+                          bool silu, bool vec) {
+  constexpr int kS = 128;
+  constexpr int kColumns = kGdnColumns;
+  constexpr int kLanes = 32 / kColumns;
+  constexpr int kRows = kS / kLanes;
+  constexpr int kMaxT = kGatedDeltaNetLanesTokens;
+  static_assert(kColumns == 4 && kLanes == 8 && kRows == 16 && kMaxT == 16);
+
+  const int lane = static_cast<int>(threadIdx.x);
+  const int warp = static_cast<int>(threadIdx.y);
+  const int tid = (warp * 32) + lane;
+  const int lane_in_col = lane & 7;
+  const int col_in_warp = lane >> 3;
+  const int h = static_cast<int>(blockIdx.x);
+  const int hq = grouped ? h / (heads / k_heads) : h % k_heads;
+
+  __shared__ __align__(16) float sh_q[kMaxT][kS];
+  __shared__ __align__(16) float sh_k[kMaxT][kS];
+  __shared__ __align__(16) float sh_o[kMaxT][kS];
+  struct alignas(4) Q16Stage8 {
+    short qs[8][kColumns][kS];
+  };
+  struct EmptyStage {
+    std::uint8_t unused;
+  };
+  __shared__ std::conditional_t<std::is_same_v<TState, GdnBlockQ16_0>, Q16Stage8, EmptyStage>
+      sh_stage;
+
+  ggml_cuda_pdl_sync();
+
+  const int total_qk = tokens * kS;
+  for (int idx = tid; idx < total_qk; idx += 256) {
+    const int t = idx >> 7;
+    const int d = idx & 127;
+    const std::int64_t qk_off = (static_cast<std::int64_t>(t) * qb2) + (hq * qb1) + d;
+    sh_q[t][d] = q[qk_off];
+    sh_k[t][d] = k[qk_off];
+  }
+  __syncthreads();
+
+#pragma unroll 1
+  for (int iter = 0; iter < 4; ++iter) {
+    const int warp_col0 = (warp * 16) + (iter * kColumns);
+    const int col = warp_col0 + col_in_warp;
+    float s[kRows];
+    if constexpr (std::is_same_v<TState, GdnBlockQ16_0>) {
+      auto& sh_qs = sh_stage.qs;
+      const GdnBlockQ16_0* head_blks = state + (static_cast<std::int64_t>(h) * kS);
+      const float sc = __ldcs(&head_blks[col].scale);
+#pragma unroll
+      for (int c = 0; c < kColumns; ++c) {
+        const auto* qs32 = reinterpret_cast<const std::uint32_t*>(head_blks[warp_col0 + c].qs);
+        auto* dst32 = reinterpret_cast<std::uint32_t*>(sh_qs[warp][c]);
+        dst32[lane] = __ldcs(qs32 + lane);
+        dst32[32 + lane] = __ldcs(qs32 + 32 + lane);
+      }
+      __syncwarp();
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        s[r] = static_cast<float>(sh_qs[warp][col_in_warp][(r * kLanes) + lane_in_col]) * sc;
+      }
+    } else {
+      const TState* s0 = state + (static_cast<std::int64_t>(h) * kS * kS);
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        s[r] =
+            GdnStateLoad(s0 + (static_cast<std::int64_t>(col) * kS) + (r * kLanes) + lane_in_col);
+      }
+    }
+
+    for (int t = 0; t < tokens; ++t) {
+      const float* vt = v + (static_cast<std::int64_t>(t) * vb2) + (h * vb1);
+      const std::int64_t gb =
+          (static_cast<std::int64_t>(t) * sb2) + (static_cast<std::int64_t>(h) * sb1);
+      const float beta_t = beta[gb];
+      const float g_t = expf(g[gb]);
+      const float vr = vt[col];
+      float kv = fmaf(sh_k[t][lane_in_col], s[0], 0.0f);
+#pragma unroll
+      for (int r = 1; r < kRows; ++r) {
+        kv = fmaf(sh_k[t][(r * kLanes) + lane_in_col], s[r], kv);
+      }
+#pragma unroll
+      for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
+        kv = __fadd_rn(kv, __shfl_xor_sync(0xffffffffu, kv, offset, kLanes));
+      }
+      const float delta = __fmul_rn(beta_t, fmaf(-g_t, kv, vr));
+      s[0] = fmaf(g_t, s[0], __fmul_rn(sh_k[t][lane_in_col], delta));
+      float at = fmaf(sh_q[t][lane_in_col], s[0], 0.0f);
+#pragma unroll
+      for (int r = 1; r < kRows; ++r) {
+        const int idx = (r * kLanes) + lane_in_col;
+        s[r] = fmaf(g_t, s[r], __fmul_rn(sh_k[t][idx], delta));
+        at = fmaf(sh_q[t][idx], s[r], at);
+      }
+#pragma unroll
+      for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
+        at = __fadd_rn(at, __shfl_xor_sync(0xffffffffu, at, offset, kLanes));
+      }
+      if (lane_in_col == 0) {
+        sh_o[t][col] = __fmul_rn(at, scale);
+      }
+    }
+
+    if constexpr (kWrite) {
+      if constexpr (std::is_same_v<TState, GdnBlockQ16_0>) {
+        auto& sh_qs = sh_stage.qs;
+        __syncwarp();
+        float amax = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          amax = fmaxf(amax, fabsf(s[r]));
+        }
+#pragma unroll
+        for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
+          amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, kLanes));
+        }
+        GdnBlockQ16_0* head_blks = state + (static_cast<std::int64_t>(h) * kS);
+        const bool valid = amax > 1e-30f && isfinite(amax);
+        const float sc = valid ? (amax * (1.0f / 32767.0f)) : 0.0f;
+        const float inv = valid ? __fdiv_rn(32767.0f, amax) : 0.0f;
+        if (lane_in_col == 0) {
+          __stcs(&head_blks[col].scale, sc);
+        }
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          const short qv =
+              (valid && isfinite(s[r]))
+                  ? static_cast<short>(__float2int_rn(fminf(fmaxf(s[r] * inv, -32767.0f), 32767.0f)))
+                  : static_cast<short>(0);
+          sh_qs[warp][col_in_warp][(r * kLanes) + lane_in_col] = qv;
+        }
+        __syncwarp();
+#pragma unroll
+        for (int c = 0; c < kColumns; ++c) {
+          auto* qs32 = reinterpret_cast<std::uint32_t*>(head_blks[warp_col0 + c].qs);
+          const auto* src32 = reinterpret_cast<const std::uint32_t*>(sh_qs[warp][c]);
+          __stcs(qs32 + lane, src32[lane]);
+          __stcs(qs32 + 32 + lane, src32[32 + lane]);
+        }
+      } else {
+        TState* s1 = state + (static_cast<std::int64_t>(h) * kS * kS);
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          GdnStateStore(s1 + (static_cast<std::int64_t>(col) * kS) + (r * kLanes) + lane_in_col,
+                        s[r]);
+        }
+      }
+    }
+  }
+
+  __syncthreads();
+  ggml_cuda_pdl_lc();
+
+  for (int t = warp; t < tokens; t += 8) {
+    GdnNormGateWarpEpilogue<TOut, kMxfp8>(sh_o[t], norm_w, z, z_bf16, out, scales, heads, h, t,
+                                          norm_eps, silu, vec, lane);
+  }
+  if constexpr (kMxfp8) {
+    if (padded_tokens > tokens) {
+      const std::uint64_t pad_count = static_cast<std::uint64_t>(padded_tokens - tokens);
+      const std::uint64_t blocks = static_cast<std::uint64_t>(heads) * 4;
+      const std::uint64_t total_pad = pad_count * 4;
+      for (std::uint64_t idx = static_cast<std::uint64_t>(tid); idx < total_pad; idx += 256) {
+        const std::uint64_t pr = static_cast<std::uint64_t>(tokens) + (idx >> 2);
+        const std::uint64_t bk = (static_cast<std::uint64_t>(h) * 4) + (idx & 3);
+        scales[moe::SfOffset(pr, bk, blocks)] = 0;
       }
     }
   }
@@ -3488,6 +4209,37 @@ std::expected<void, KernelFailure> RunPleMix(LaunchContext& launch, ggml_tensor*
     const int sum_block = (nrows / nsm) < 2 ? 512 : (width < 1024 ? 32 : 128);
     const float inv_sqrt_w = 1.0f / std::sqrt(static_cast<float>(width));
     cudaStream_t s = context.stream();
+    if (n_per_owner >= 1 && n_per_owner <= 4 && width <= 4 * kNormThreads) {
+      const ggml_cuda_kernel_launch_params params(
+          dim3(static_cast<unsigned>(owners), static_cast<unsigned>(hc)), dim3(kNormThreads), 0, s);
+      const auto launch_fused = [&]<int kRows, int kMaxE>() {
+        ggml_cuda_kernel_launch(PleMixFusedDecodeKernel<kRows, kMaxE>, params, residual, key_raw,
+                                value, norm_key, norm_query, norm_conv, conv_w, hists, out_residual,
+                                width, hc, conv, dil, eps, inv_sqrt_w, key_order, query_order,
+                                conv_order, sum_block);
+      };
+      const auto dispatch_e = [&]<int kRows>() {
+        if (width <= kNormThreads) {
+          launch_fused.template operator()<kRows, 1>();
+        } else if (width <= 2 * kNormThreads) {
+          launch_fused.template operator()<kRows, 2>();
+        } else if (width <= 3 * kNormThreads) {
+          launch_fused.template operator()<kRows, 3>();
+        } else {
+          launch_fused.template operator()<kRows, 4>();
+        }
+      };
+      if (n_per_owner == 1) {
+        dispatch_e.template operator()<1>();
+      } else if (n_per_owner == 2) {
+        dispatch_e.template operator()<2>();
+      } else if (n_per_owner == 3) {
+        dispatch_e.template operator()<3>();
+      } else {
+        dispatch_e.template operator()<4>();
+      }
+      return;
+    }
     PleNormGateKernel<<<static_cast<unsigned>(nrows), kNormThreads, 0, s>>>(
         residual, key_raw, value, norm_key, norm_query, norm_conv, normalized, gate_buf, width, hc,
         eps, inv_sqrt_w, key_order, query_order, conv_order, sum_block);
@@ -5616,6 +6368,8 @@ std::expected<void, KernelFailure> RunGdnOwnersStepNormGate(LaunchContext& launc
     const ggml_tensor* z_tensor = norm_gate->src[2];
     constexpr int kS = 128;
     const int owners = LlmpOpInt(step, 0);
+    const int total_rows = static_cast<int>(conv->ne[1]);
+    const int n_per_owner = total_rows / owners;
     const int heads = static_cast<int>(step->src[1]->ne[1]);
     const int k_heads = LlmpOpInt(step, 1);
     const bool grouped = LlmpOpInt(step, 2) == 1;
@@ -5642,28 +6396,56 @@ std::expected<void, KernelFailure> RunGdnOwnersStepNormGate(LaunchContext& launc
       const std::int64_t sb1 = f(beta->nb[1]);
       const std::int64_t sb2 = f(beta->nb[2]);
       const float scale = 1.0f / sqrtf(static_cast<float>(kS));
-      if (norm_gate->type == GGML_TYPE_I8) {
-        const mxfp8::RowsLayout layout{.k = static_cast<std::uint64_t>(kS * heads),
-                                       .rows = static_cast<std::uint64_t>(owners)};
-        auto* base = static_cast<std::uint8_t*>(norm_gate->data);
-        const int padded_owners = static_cast<int>(mxfp8::PaddedRows(layout.rows));
-        ggml_cuda_kernel_launch(GdnOwnersStepNormGateKernel<TState, std::uint8_t, true>, params,
-                                conv_ptr, g_ptr, beta_ptr, states, w_ptr, z_ptr, z_bf16,
-                                base + layout.codes(), base + layout.scales(), heads, k_heads,
-                                owners, padded_owners, grouped, channels, sb1, sb2, scale, norm_eps,
-                                silu, vec);
-      } else if (norm_gate->type == GGML_TYPE_BF16) {
-        ggml_cuda_kernel_launch(GdnOwnersStepNormGateKernel<TState, nv_bfloat16, false>, params,
-                                conv_ptr, g_ptr, beta_ptr, states, w_ptr, z_ptr, z_bf16,
-                                static_cast<nv_bfloat16*>(norm_gate->data),
-                                static_cast<std::uint8_t*>(nullptr), heads, k_heads, owners, owners,
-                                grouped, channels, sb1, sb2, scale, norm_eps, silu, vec);
+      if (n_per_owner == 1) {
+        if (norm_gate->type == GGML_TYPE_I8) {
+          const mxfp8::RowsLayout layout{.k = static_cast<std::uint64_t>(kS * heads),
+                                         .rows = static_cast<std::uint64_t>(owners)};
+          auto* base = static_cast<std::uint8_t*>(norm_gate->data);
+          const int padded_owners = static_cast<int>(mxfp8::PaddedRows(layout.rows));
+          ggml_cuda_kernel_launch(GdnOwnersStepNormGateKernel<TState, std::uint8_t, true>, params,
+                                  conv_ptr, g_ptr, beta_ptr, states, w_ptr, z_ptr, z_bf16,
+                                  base + layout.codes(), base + layout.scales(), heads, k_heads,
+                                  owners, padded_owners, grouped, channels, sb1, sb2, scale,
+                                  norm_eps, silu, vec);
+        } else if (norm_gate->type == GGML_TYPE_BF16) {
+          ggml_cuda_kernel_launch(GdnOwnersStepNormGateKernel<TState, nv_bfloat16, false>, params,
+                                  conv_ptr, g_ptr, beta_ptr, states, w_ptr, z_ptr, z_bf16,
+                                  static_cast<nv_bfloat16*>(norm_gate->data),
+                                  static_cast<std::uint8_t*>(nullptr), heads, k_heads, owners,
+                                  owners, grouped, channels, sb1, sb2, scale, norm_eps, silu, vec);
+        } else {
+          ggml_cuda_kernel_launch(GdnOwnersStepNormGateKernel<TState, float, false>, params,
+                                  conv_ptr, g_ptr, beta_ptr, states, w_ptr, z_ptr, z_bf16,
+                                  static_cast<float*>(norm_gate->data),
+                                  static_cast<std::uint8_t*>(nullptr), heads, k_heads, owners,
+                                  owners, grouped, channels, sb1, sb2, scale, norm_eps, silu, vec);
+        }
       } else {
-        ggml_cuda_kernel_launch(GdnOwnersStepNormGateKernel<TState, float, false>, params, conv_ptr,
-                                g_ptr, beta_ptr, states, w_ptr, z_ptr, z_bf16,
-                                static_cast<float*>(norm_gate->data),
-                                static_cast<std::uint8_t*>(nullptr), heads, k_heads, owners, owners,
-                                grouped, channels, sb1, sb2, scale, norm_eps, silu, vec);
+        if (norm_gate->type == GGML_TYPE_I8) {
+          const mxfp8::RowsLayout layout{.k = static_cast<std::uint64_t>(kS * heads),
+                                         .rows = static_cast<std::uint64_t>(total_rows)};
+          auto* base = static_cast<std::uint8_t*>(norm_gate->data);
+          const int padded_rows = static_cast<int>(mxfp8::PaddedRows(layout.rows));
+          ggml_cuda_kernel_launch(GdnOwnersStepNormGateMultiKernel<TState, std::uint8_t, true>,
+                                  params, conv_ptr, g_ptr, beta_ptr, states, w_ptr, z_ptr, z_bf16,
+                                  base + layout.codes(), base + layout.scales(), heads, k_heads,
+                                  owners, n_per_owner, total_rows, padded_rows, grouped, channels,
+                                  sb1, sb2, scale, norm_eps, silu, vec);
+        } else if (norm_gate->type == GGML_TYPE_BF16) {
+          ggml_cuda_kernel_launch(GdnOwnersStepNormGateMultiKernel<TState, nv_bfloat16, false>,
+                                  params, conv_ptr, g_ptr, beta_ptr, states, w_ptr, z_ptr, z_bf16,
+                                  static_cast<nv_bfloat16*>(norm_gate->data),
+                                  static_cast<std::uint8_t*>(nullptr), heads, k_heads, owners,
+                                  n_per_owner, total_rows, total_rows, grouped, channels, sb1, sb2,
+                                  scale, norm_eps, silu, vec);
+        } else {
+          ggml_cuda_kernel_launch(GdnOwnersStepNormGateMultiKernel<TState, float, false>, params,
+                                  conv_ptr, g_ptr, beta_ptr, states, w_ptr, z_ptr, z_bf16,
+                                  static_cast<float*>(norm_gate->data),
+                                  static_cast<std::uint8_t*>(nullptr), heads, k_heads, owners,
+                                  n_per_owner, total_rows, total_rows, grouped, channels, sb1, sb2,
+                                  scale, norm_eps, silu, vec);
+        }
       }
     };
     if (step->src[3]->type == GGML_TYPE_F16) {
@@ -5672,6 +6454,91 @@ std::expected<void, KernelFailure> RunGdnOwnersStepNormGate(LaunchContext& launc
       dispatch_out(static_cast<GdnBlockQ16_0*>(nullptr));
     } else {
       dispatch_out(static_cast<float*>(nullptr));
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunGdnStepNormGate(LaunchContext& launch, ggml_tensor* step,
+                                                      ggml_tensor* norm_gate) {
+  if (auto checked = CheckGdnStepNormGate(step, norm_gate); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [step, norm_gate](ggml_backend_cuda_context& context) {
+    const ggml_tensor* q = step->src[0];
+    const ggml_tensor* k = step->src[1];
+    const ggml_tensor* v = step->src[2];
+    const ggml_tensor* g = step->src[3];
+    const ggml_tensor* beta = step->src[4];
+    const ggml_tensor* w = norm_gate->src[1];
+    const ggml_tensor* z_tensor = norm_gate->src[2];
+    constexpr int kS = 128;
+    const int heads = static_cast<int>(v->ne[1]);
+    const int k_heads = static_cast<int>(q->ne[1]);
+    const int tokens = static_cast<int>(v->ne[2]);
+    const bool write = LlmpOpInt(step, 0) != 1;
+    const bool grouped = LlmpOpInt(step, 2) == 1;
+    const float norm_eps = LlmpOpEps(norm_gate);
+    const bool silu = LlmpOpInt(norm_gate, 1) == 1;
+    const bool vec = NormOrder(step, w).vec;
+    const auto f = [](std::size_t bytes) {
+      return static_cast<std::int64_t>(bytes / sizeof(float));
+    };
+    const ggml_cuda_kernel_launch_params params(dim3(static_cast<unsigned>(heads)), dim3(32, 8), 0,
+                                                context.stream());
+    const bool z_bf16 = z_tensor->type == GGML_TYPE_BF16;
+    const auto* q_ptr = static_cast<const float*>(q->data);
+    const auto* k_ptr = static_cast<const float*>(k->data);
+    const auto* v_ptr = static_cast<const float*>(v->data);
+    const auto* g_ptr = static_cast<const float*>(g->data);
+    const auto* beta_ptr = static_cast<const float*>(beta->data);
+    const auto* w_ptr = static_cast<const float*>(w->data);
+    const void* z_ptr = z_tensor->data;
+    const std::int64_t qb1 = f(q->nb[1]);
+    const std::int64_t qb2 = f(q->nb[2]);
+    const std::int64_t vb1 = f(v->nb[1]);
+    const std::int64_t vb2 = f(v->nb[2]);
+    const std::int64_t sb1 = f(beta->nb[1]);
+    const std::int64_t sb2 = f(beta->nb[2]);
+    const float scale = 1.0f / sqrtf(static_cast<float>(kS));
+    const auto dispatch_write = [&]<typename TState, bool kWrite>(TState* state_ptr) {
+      if (norm_gate->type == GGML_TYPE_I8) {
+        const mxfp8::RowsLayout layout{.k = static_cast<std::uint64_t>(kS * heads),
+                                       .rows = static_cast<std::uint64_t>(tokens)};
+        auto* base = static_cast<std::uint8_t*>(norm_gate->data);
+        const int padded_tokens = static_cast<int>(mxfp8::PaddedRows(layout.rows));
+        ggml_cuda_kernel_launch(GdnStepNormGateKernel<TState, std::uint8_t, true, kWrite>, params,
+                                q_ptr, k_ptr, v_ptr, g_ptr, beta_ptr, state_ptr, w_ptr, z_ptr,
+                                z_bf16, base + layout.codes(), base + layout.scales(), heads,
+                                k_heads, tokens, padded_tokens, grouped, qb1, qb2, vb1, vb2, sb1,
+                                sb2, scale, norm_eps, silu, vec);
+      } else if (norm_gate->type == GGML_TYPE_BF16) {
+        ggml_cuda_kernel_launch(GdnStepNormGateKernel<TState, nv_bfloat16, false, kWrite>, params,
+                                q_ptr, k_ptr, v_ptr, g_ptr, beta_ptr, state_ptr, w_ptr, z_ptr,
+                                z_bf16, static_cast<nv_bfloat16*>(norm_gate->data),
+                                static_cast<std::uint8_t*>(nullptr), heads, k_heads, tokens, tokens,
+                                grouped, qb1, qb2, vb1, vb2, sb1, sb2, scale, norm_eps, silu, vec);
+      } else {
+        ggml_cuda_kernel_launch(GdnStepNormGateKernel<TState, float, false, kWrite>, params, q_ptr,
+                                k_ptr, v_ptr, g_ptr, beta_ptr, state_ptr, w_ptr, z_ptr, z_bf16,
+                                static_cast<float*>(norm_gate->data),
+                                static_cast<std::uint8_t*>(nullptr), heads, k_heads, tokens, tokens,
+                                grouped, qb1, qb2, vb1, vb2, sb1, sb2, scale, norm_eps, silu, vec);
+      }
+    };
+    const auto dispatch_state = [&](auto* state_ptr) {
+      using TState = std::remove_pointer_t<decltype(state_ptr)>;
+      if (write) {
+        dispatch_write.template operator()<TState, true>(state_ptr);
+      } else {
+        dispatch_write.template operator()<TState, false>(state_ptr);
+      }
+    };
+    if (step->src[5]->type == GGML_TYPE_F16) {
+      dispatch_state(static_cast<__half*>(step->src[5]->data));
+    } else if (step->src[5]->type == GGML_TYPE_I16) {
+      dispatch_state(static_cast<GdnBlockQ16_0*>(step->src[5]->data));
+    } else {
+      dispatch_state(static_cast<float*>(step->src[5]->data));
     }
   });
 }

@@ -3798,7 +3798,10 @@ bool GdnOwnersStepNormGatePairs(const ggml_tensor* step, const ggml_tensor* norm
   const std::int32_t owners = LlmpOpInt(step, 0);
   if (owners <= 0 || owners > kGdnOwnersMax) return false;
   const ggml_tensor* conv = step->src[0];
-  if (conv == nullptr || conv->ne[1] != owners) return false;
+  if (conv == nullptr || conv->ne[1] <= 0 || conv->ne[1] % owners != 0 ||
+      conv->ne[1] / owners > kGatedDeltaNetLanesTokens) {
+    return false;
+  }
   return true;
 }
 
@@ -3808,7 +3811,7 @@ std::expected<void, KernelFailure> CheckGdnOwnersStepNormGate(const ggml_tensor*
   if (auto checked = CheckGdnNormGate(norm_gate); !checked) return checked;
   if (!GdnOwnersStepNormGatePairs(step, norm_gate)) {
     return Rejected(
-        "llmp.gdn.owners_step_norm_gate requires paired 1-row/owner owners_step and norm_gate");
+        "llmp.gdn.owners_step_norm_gate requires paired 1..16-row/owner owners_step and norm_gate");
   }
   const int owners = static_cast<int>(LlmpOpInt(step, 0));
   const ggml_tensor* conv = step->src[0];
@@ -3826,6 +3829,46 @@ std::expected<void, KernelFailure> CheckGdnOwnersStepNormGate(const ggml_tensor*
         !Disjoint(st, z, false)) {
       return Rejected("llmp.gdn.owners_step_norm_gate state overlaps norm_gate operand");
     }
+  }
+  return {};
+}
+
+bool GdnStepNormGatePairs(const ggml_tensor* step, const ggml_tensor* norm_gate) {
+  if (step == nullptr || norm_gate == nullptr || LlmpOpOf(step) != LlmpOp::kGdnStep ||
+      LlmpOpOf(norm_gate) != LlmpOp::kGdnNormGate || norm_gate->src[0] != step) {
+    return false;
+  }
+  const bool write = LlmpOpInt(step, 0) != 1;
+  const bool state_only = write && LlmpOpInt(step, 1) == 1;
+  if (state_only) return false;
+  const ggml_tensor* v = step->src[2];
+  if (v == nullptr || v->ne[2] < 1 || v->ne[2] > kGatedDeltaNetLanesTokens) return false;
+  return true;
+}
+
+std::expected<void, KernelFailure> CheckGdnStepNormGate(const ggml_tensor* step,
+                                                        const ggml_tensor* norm_gate) {
+  if (auto checked = CheckGdnStep(step); !checked) return checked;
+  if (auto checked = CheckGdnNormGate(norm_gate); !checked) return checked;
+  if (!GdnStepNormGatePairs(step, norm_gate)) {
+    return Rejected(
+        "llmp.gdn.step_norm_gate requires paired non-state-only gdn.step and norm_gate");
+  }
+  const ggml_tensor* q = step->src[0];
+  const ggml_tensor* k = step->src[1];
+  const ggml_tensor* v = step->src[2];
+  const ggml_tensor* g = step->src[3];
+  const ggml_tensor* beta = step->src[4];
+  const ggml_tensor* st = step->src[5];
+  const ggml_tensor* weight = norm_gate->src[1];
+  const ggml_tensor* z = norm_gate->src[2];
+  for (const ggml_tensor* t : {q, k, v, g, beta, st}) {
+    if (!Disjoint(norm_gate, t, false)) {
+      return Rejected("llmp.gdn.step_norm_gate output overlaps step operand");
+    }
+  }
+  if (!Disjoint(st, weight, false) || !Disjoint(st, z, false)) {
+    return Rejected("llmp.gdn.step_norm_gate state overlaps norm_gate operand");
   }
   return {};
 }

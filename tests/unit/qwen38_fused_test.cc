@@ -2271,4 +2271,235 @@ TEST_F(Qwen38FusedTest, PleMixMatchesUnfusedBitForBit) {
   }
 }
 
+TEST_F(Qwen38FusedTest, PleMixFusedDecodeGridMatchesUnfusedBitForBit) {
+  struct Case {
+    std::int64_t width;
+    std::int64_t hc;
+    std::int64_t owners;
+    std::int64_t n_per_owner;
+    std::int64_t conv;
+    std::int64_t dil;
+  };
+  const std::array<Case, 9> cases = {{
+      // Sweep n_per_owner = 1..4, hc = 2..4, hist = (conv-1)*dil = 1..4, widths up to 4096.
+      {.width = 256, .hc = 2, .owners = 1, .n_per_owner = 1, .conv = 2, .dil = 1},  // hist=1
+      {.width = 256, .hc = 2, .owners = 2, .n_per_owner = 2, .conv = 3, .dil = 1},  // hist=2
+      {.width = 256, .hc = 3, .owners = 1, .n_per_owner = 3, .conv = 4, .dil = 1},  // hist=3
+      {.width = 256, .hc = 4, .owners = 2, .n_per_owner = 4, .conv = 5, .dil = 1},  // hist=4
+      {.width = 256, .hc = 2, .owners = 3, .n_per_owner = 3, .conv = 3, .dil = 2},  // hist=4, dil=2
+      {.width = 2560, .hc = 4, .owners = 1, .n_per_owner = 1, .conv = 4, .dil = 1},
+      {.width = 2560, .hc = 4, .owners = 2, .n_per_owner = 3, .conv = 4, .dil = 1},
+      {.width = 2560, .hc = 4, .owners = 4, .n_per_owner = 4, .conv = 4, .dil = 1},
+      {.width = 4096, .hc = 2, .owners = 1, .n_per_owner = 2, .conv = 4, .dil = 1},
+  }};
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(1024).value());
+    const auto& tc = cases[ci];
+    const std::int64_t rows = tc.owners * tc.n_per_owner;
+    const std::int64_t hw = tc.width * tc.hc;
+    const std::int64_t hist = (tc.conv - 1) * tc.dil;
+    SCOPED_TRACE("case=" + std::to_string(ci) + " w=" + std::to_string(tc.width) +
+                 " hc=" + std::to_string(tc.hc) + " o=" + std::to_string(tc.owners) +
+                 " n=" + std::to_string(tc.n_per_owner) + " hist=" + std::to_string(hist));
+    const auto seed = static_cast<std::uint64_t>(900 + (ci * 31));
+    const auto res_host = Normal(seed + 1U, static_cast<std::size_t>(hw * rows));
+    const auto key_host = Normal(seed + 2U, static_cast<std::size_t>(hw * rows));
+    const auto val_host = Normal(seed + 3U, static_cast<std::size_t>(tc.width * rows));
+    const auto nk_host = Normal(seed + 4U, static_cast<std::size_t>(hw), 0.2f, 1.0f);
+    const auto nq_host = Normal(seed + 5U, static_cast<std::size_t>(hw), 0.2f, 1.0f);
+    const auto nc_host = Normal(seed + 6U, static_cast<std::size_t>(hw), 0.2f, 1.0f);
+    const auto cw_host = Normal(seed + 7U, static_cast<std::size_t>(tc.conv * hw), 0.3f, 0.0f);
+
+    ggml_tensor* res = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.width, tc.hc, rows), res_host);
+    ggml_tensor* key_raw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hw, rows), key_host);
+    ggml_tensor* val = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.width, rows), val_host);
+    ggml_tensor* nk = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, hw), nk_host);
+    ggml_tensor* nq = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, hw), nq_host);
+    ggml_tensor* nc = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, hw), nc_host);
+    ggml_tensor* cw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.conv, hw), cw_host);
+    std::vector<ggml_tensor*> h_ref(static_cast<std::size_t>(tc.owners));
+    std::vector<ggml_tensor*> h_fused(static_cast<std::size_t>(tc.owners));
+    for (std::int64_t o = 0; o < tc.owners; ++o) {
+      const auto h_host =
+          Normal(seed + 8U + static_cast<std::uint64_t>(o), static_cast<std::size_t>(hist * hw));
+      h_ref[static_cast<std::size_t>(o)] =
+          Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), h_host);
+      h_fused[static_cast<std::size_t>(o)] =
+          Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), h_host);
+    }
+
+    const auto grouped = [&](ggml_tensor* x, ggml_tensor* w) {
+      ggml_tensor* t = ggml_rms_norm(c(), ggml_reshape_3d(c(), x, tc.width, tc.hc, rows), kEps);
+      t = ggml_mul(c(), ggml_reshape_2d(c(), t, hw, rows), w);
+      return ggml_reshape_3d(c(), t, tc.width, tc.hc, rows);
+    };
+    ggml_tensor* v3 =
+        ggml_repeat(c(), ggml_reshape_3d(c(), val, tc.width, 1, rows),
+                    ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.width, tc.hc, rows));
+    ggml_tensor* key = grouped(key_raw, nk);
+    ggml_tensor* query = grouped(res, nq);
+    ggml_tensor* s = ggml_scale(c(), ggml_sum_rows(c(), ggml_mul(c(), key, query)),
+                                1.0f / std::sqrt(static_cast<float>(tc.width)));
+    ggml_tensor* gate = ggml_sigmoid(
+        c(), ggml_mul(c(), ggml_sgn(c(), s),
+                      ggml_sqrt(c(), ggml_clamp(c(), ggml_abs(c(), s), 1e-6f,
+                                                std::numeric_limits<float>::infinity()))));
+    ggml_tensor* gated = ggml_mul(c(), v3, gate);
+    ggml_tensor* norm_g =
+        ggml_reshape_3d(c(), grouped(ggml_reshape_2d(c(), gated, hw, rows), nc), hw, rows, 1);
+    ggml_tensor* joined = nullptr;
+    std::vector<ggml_tensor*> ref_hist_next(static_cast<std::size_t>(tc.owners));
+    for (std::int64_t o = 0; o < tc.owners; ++o) {
+      ggml_tensor* mine =
+          ggml_view_3d(c(), norm_g, hw, tc.n_per_owner, 1, norm_g->nb[1],
+                       norm_g->nb[1] * static_cast<std::size_t>(tc.n_per_owner),
+                       static_cast<std::size_t>(o * tc.n_per_owner) * norm_g->nb[1]);
+      ggml_tensor* padded =
+          ggml_concat(c(), ggml_reshape_3d(c(), h_ref[static_cast<std::size_t>(o)], hist, hw, 1),
+                      ggml_cont(c(), ggml_transpose(c(), mine)), 0);
+      ggml_tensor* tail = ggml_cont(
+          c(), ggml_view_3d(c(), padded, hist, hw, 1, padded->nb[1], padded->nb[2],
+                            static_cast<std::size_t>(padded->ne[0] - hist) * padded->nb[0]));
+      ref_hist_next[static_cast<std::size_t>(o)] = ggml_reshape_2d(c(), tail, hist * hw, 1);
+      ggml_tensor* sum = nullptr;
+      for (std::int64_t k = 0; k < tc.conv; ++k) {
+        const std::int64_t start = hist - ((tc.conv - 1 - k) * tc.dil);
+        ggml_tensor* shifted = ggml_cont(
+            c(), ggml_transpose(c(), ggml_view_3d(c(), padded, tc.n_per_owner, hw, 1,
+                                                  padded->nb[1], padded->nb[2],
+                                                  static_cast<std::size_t>(start) *
+                                                      padded->nb[0])));
+        ggml_tensor* wk = ggml_reshape_1d(
+            c(), ggml_cont(c(), ggml_view_2d(c(), cw, 1, hw, cw->nb[1],
+                                             static_cast<std::size_t>(k) * cw->nb[0])),
+            hw);
+        ggml_tensor* term = ggml_mul(c(), shifted, wk);
+        sum = sum ? ggml_add(c(), sum, term) : term;
+      }
+      joined = joined ? ggml_concat(c(), joined, sum, 1) : sum;
+    }
+    ggml_tensor* conv_out =
+        ggml_reshape_3d(c(), ggml_cont(c(), ggml_silu(c(), joined)), tc.width, tc.hc, rows);
+    ggml_tensor* ref_out = ggml_add(c(), res, ggml_add(c(), gated, conv_out));
+    ggml_tensor* fused_blob =
+        kg::PleMix(c(), res, key_raw, val, nk, nq, nc, cw, h_fused, tc.conv, tc.dil, kEps);
+    ASSERT_NE(fused_blob, nullptr);
+    std::vector<ggml_tensor*> targets = {ref_out, fused_blob};
+    targets.insert(targets.end(), ref_hist_next.begin(), ref_hist_next.end());
+    Run(targets);
+
+    const auto want_out = Download<float>(ref_out);
+    const auto fused_bytes = Download<std::uint8_t>(fused_blob);
+    std::vector<float> got_out(static_cast<std::size_t>(hw * rows));
+    std::memcpy(got_out.data(), fused_bytes.data(), got_out.size() * sizeof(float));
+    ExpectSame(got_out, want_out, "PleMixFusedDecode residual output");
+    for (std::size_t o = 0; o < static_cast<std::size_t>(tc.owners); ++o) {
+      ExpectSame(Download<float>(h_fused[o]), Download<float>(ref_hist_next[o]),
+                 "PleMixFusedDecode updated history");
+    }
+  }
+}
+
+TEST_F(Qwen38FusedTest, GdnStepAndOwnersMultiTokenNormGateMatchUnfused) {
+  constexpr std::int64_t kS = 128;
+  constexpr std::int64_t kHeads = 8;
+  constexpr std::int64_t kKHeads = 4;
+  constexpr std::int64_t kCh = ((2 * kKHeads) + kHeads) * kS;
+
+  // 1. Multi-token GdnOwnersStepNormGate (owners=2, n_per_owner=3, F32 & BF16 outputs).
+  for (const ggml_type out_type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+    constexpr std::int64_t kOwners = 2;
+    constexpr std::int64_t kN = 3;
+    constexpr std::int64_t kTotal = kOwners * kN;
+    const auto conv_h = Normal(1201U, static_cast<std::size_t>(kCh * kTotal), 0.5f);
+    const auto g_h = Normal(1202U, static_cast<std::size_t>(kHeads * kTotal), 0.2f, -0.5f);
+    const auto beta_h = Normal(1203U, static_cast<std::size_t>(kHeads * kTotal), 0.1f, 0.5f);
+    const auto w_h = Normal(1204U, static_cast<std::size_t>(kS), 0.2f, 1.0f);
+    const auto z_h = Normal(1205U, static_cast<std::size_t>(kS * kHeads * kTotal), 0.5f);
+
+    ggml_tensor* conv = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kCh, kTotal), conv_h);
+    ggml_tensor* g = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kHeads, kTotal), g_h);
+    ggml_tensor* beta = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kHeads, kTotal), beta_h);
+    ggml_tensor* w = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kS), w_h);
+    ggml_tensor* z = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kS * kHeads, kTotal), z_h);
+
+    std::array<ggml_tensor*, kOwners> st_ref{};
+    std::array<ggml_tensor*, kOwners> st_fused{};
+    for (std::size_t o = 0; o < kOwners; ++o) {
+      const auto st_h = Normal(1210U + o, static_cast<std::size_t>(kS * kS * kHeads), 0.3f);
+      st_ref[o] = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kS, kS, kHeads), st_h);
+      st_fused[o] = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kS, kS, kHeads), st_h);
+    }
+
+    ggml_tensor* step_ref = kg::GdnOwnersStep(c(), conv, g, beta, st_ref, kKHeads, true);
+    ggml_tensor* ng_ref = kg::GdnNormGate(c(), step_ref, w, z, kEps, out_type, 1);
+    ggml_tensor* step_fused = kg::GdnOwnersStep(c(), conv, g, beta, st_fused, kKHeads, true);
+    ggml_tensor* ng_fused = kg::GdnNormGate(c(), step_fused, w, z, kEps, out_type, 1);
+    ASSERT_TRUE(kg::GdnOwnersStepNormGatePairs(step_fused, ng_fused));
+
+    // Bind device buffers and run reference unfused vs fused directly.
+    for (ggml_tensor* t : {step_ref, ng_ref, step_fused, ng_fused}) {
+      kg::TensorArena::Bind(t, Allocate(ggml_nbytes(t)));
+    }
+    ASSERT_TRUE(kg::RunGdnOwnersStep(*launch_, step_ref).has_value());
+    ASSERT_TRUE(kg::RunGdnNormGate(*launch_, ng_ref).has_value());
+    ASSERT_TRUE(kg::RunGdnOwnersStepNormGate(*launch_, step_fused, ng_fused).has_value());
+    Finish();
+
+    if (out_type == GGML_TYPE_F32) {
+      ExpectSame(Download<float>(ng_fused), Download<float>(ng_ref),
+                 "GdnOwnersStepNormGateMulti F32");
+    } else {
+      EXPECT_EQ(Download<std::uint16_t>(ng_fused), Download<std::uint16_t>(ng_ref));
+    }
+    for (std::size_t o = 0; o < kOwners; ++o) {
+      ExpectSame(Download<float>(st_fused[o]), Download<float>(st_ref[o]),
+                 "GdnOwnersStepNormGateMulti state");
+    }
+  }
+
+  // 2. Single-owner GdnStepNormGate (write=true and write=false verify, tokens=4).
+  for (const bool write : {true, false}) {
+    constexpr std::int64_t kT = 4;
+    const auto q_h = Normal(1301U, static_cast<std::size_t>(kS * kKHeads * kT), 0.5f);
+    const auto k_h = Normal(1302U, static_cast<std::size_t>(kS * kKHeads * kT), 0.5f);
+    const auto v_h = Normal(1303U, static_cast<std::size_t>(kS * kHeads * kT), 0.5f);
+    const auto g_h = Normal(1304U, static_cast<std::size_t>(kHeads * kT), 0.2f, -0.5f);
+    const auto beta_h = Normal(1305U, static_cast<std::size_t>(kHeads * kT), 0.1f, 0.5f);
+    const auto w_h = Normal(1306U, static_cast<std::size_t>(kS), 0.2f, 1.0f);
+    const auto z_h = Normal(1307U, static_cast<std::size_t>(kS * kHeads * kT), 0.5f);
+    const auto st_h = Normal(1308U, static_cast<std::size_t>(kS * kS * kHeads), 0.3f);
+
+    ggml_tensor* q = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kS, kKHeads, kT), q_h);
+    ggml_tensor* k = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kS, kKHeads, kT), k_h);
+    ggml_tensor* v = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kS, kHeads, kT), v_h);
+    ggml_tensor* g = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kHeads, kT), g_h);
+    ggml_tensor* beta = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kHeads, kT), beta_h);
+    ggml_tensor* w = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kS), w_h);
+    ggml_tensor* z = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kS * kHeads, kT), z_h);
+    ggml_tensor* st_ref = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kS, kS, kHeads), st_h);
+    ggml_tensor* st_fused = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kS, kS, kHeads), st_h);
+
+    ggml_tensor* step_ref = kg::GdnStep(c(), q, k, v, g, beta, st_ref, write, false, true);
+    ggml_tensor* ng_ref = kg::GdnNormGate(c(), step_ref, w, z, kEps, GGML_TYPE_F32, 1);
+    ggml_tensor* step_fused = kg::GdnStep(c(), q, k, v, g, beta, st_fused, write, false, true);
+    ggml_tensor* ng_fused = kg::GdnNormGate(c(), step_fused, w, z, kEps, GGML_TYPE_F32, 1);
+    ASSERT_TRUE(kg::GdnStepNormGatePairs(step_fused, ng_fused));
+
+    for (ggml_tensor* t : {step_ref, ng_ref, step_fused, ng_fused}) {
+      kg::TensorArena::Bind(t, Allocate(ggml_nbytes(t)));
+    }
+    ASSERT_TRUE(kg::RunGdnStep(*launch_, step_ref).has_value());
+    ASSERT_TRUE(kg::RunGdnNormGate(*launch_, ng_ref).has_value());
+    ASSERT_TRUE(kg::RunGdnStepNormGate(*launch_, step_fused, ng_fused).has_value());
+    Finish();
+
+    ExpectSame(Download<float>(ng_fused), Download<float>(ng_ref), "GdnStepNormGate output");
+    ExpectSame(Download<float>(st_fused), Download<float>(st_ref), "GdnStepNormGate state");
+    if (!write) {
+      ExpectSame(Download<float>(st_fused), st_h, "GdnStepNormGate verify preserves state");
+    }
+  }
+}
+
 }  // namespace

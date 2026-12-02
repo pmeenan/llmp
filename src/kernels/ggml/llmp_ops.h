@@ -929,9 +929,9 @@ std::expected<void, KernelFailure> CheckGdnOwnersStep(const ggml_tensor* node);
 class LaunchContext;
 std::expected<void, KernelFailure> RunGdnOwnersConv(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnOwnersStep(LaunchContext& launch, ggml_tensor* node);
-// Fused multi-owner 1-token GDN recurrence + gated output RMSNorm (F32, BF16,
+// Fused multi-owner GDN recurrence + gated output RMSNorm (F32, BF16,
 // or MXFP8), paired by lowering when llmp.gdn.owners_step feeds llmp.gdn.norm_gate
-// exclusively with 1 row per owner.
+// exclusively with 1..16 rows per owner.
 inline constexpr std::string_view kGdnOwnersStepNormGateName = "llmp.gdn.owners_step_norm_gate";
 bool GdnOwnersStepNormGatePairs(const ggml_tensor* step, const ggml_tensor* norm_gate);
 std::expected<void, KernelFailure> CheckGdnOwnersStepNormGate(const ggml_tensor* step,
@@ -939,6 +939,15 @@ std::expected<void, KernelFailure> CheckGdnOwnersStepNormGate(const ggml_tensor*
 std::expected<void, KernelFailure> RunGdnOwnersStepNormGate(LaunchContext& launch,
                                                             ggml_tensor* step,
                                                             ggml_tensor* norm_gate);
+// Fused single-owner GDN recurrence + gated output RMSNorm (F32, BF16,
+// or MXFP8), paired by lowering when llmp.gdn.step (!state_only) feeds
+// llmp.gdn.norm_gate exclusively with 1..16 tokens (e.g. MTP verify or C1 decode).
+inline constexpr std::string_view kGdnStepNormGateName = "llmp.gdn.step_norm_gate";
+bool GdnStepNormGatePairs(const ggml_tensor* step, const ggml_tensor* norm_gate);
+std::expected<void, KernelFailure> CheckGdnStepNormGate(const ggml_tensor* step,
+                                                        const ggml_tensor* norm_gate);
+std::expected<void, KernelFailure> RunGdnStepNormGate(LaunchContext& launch, ggml_tensor* step,
+                                                      ggml_tensor* norm_gate);
 std::expected<void, KernelFailure> RunGdnGates(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor* node);
 

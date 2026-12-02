@@ -62,6 +62,7 @@
 #include "ir/builder.h"
 #include "ir/graph.h"
 #include "ir/op.h"
+#include "kernels/ggml/fattn_mla_decode.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/kv_fp8.h"
 #include "kernels/ggml/kv_quant.h"
@@ -2042,6 +2043,149 @@ TEST_F(KvQuantTest, FlashAttnMlaFp8MatchesReference) {
           }
           const double ref_v = denom > 0.0 ? acc / denom : 0.0;
           // Output layout of ggml_flash_attn_ext is [dv, heads, rows].
+          const double got_v = got[N(((r * tc.heads + h) * tc.dv) + d)];
+          const double diff = got_v - ref_v;
+          max_err = std::max(max_err, std::abs(diff));
+          sq_err += diff * diff;
+          sq_ref += ref_v * ref_v;
+        }
+      }
+    }
+    const double nmse = sq_ref > 0.0 ? (sq_err / sq_ref) : sq_err;
+    EXPECT_LT(nmse, 1e-4);
+    EXPECT_LT(max_err, 5e-3);
+  }
+}
+
+TEST_F(KvQuantTest, FlashAttnMlaDecodeKGroups4MatchesReference) {
+  struct Case {
+    std::int64_t dk;
+    std::int64_t dv;
+    std::int64_t heads;
+    std::int64_t rows;
+    std::int64_t cells;
+    std::int64_t visible;
+    bool fp8;
+  };
+  const std::array<Case, 6> cases = {{
+      // H=64 and H=128 (kGroups=4 -> 64 heads/CTA), F16 & FP8, R=1..4, D=576/512 & D=320/256.
+      {.dk = 576, .dv = 512, .heads = 64, .rows = 1, .cells = 512, .visible = 413, .fp8 = false},
+      {.dk = 576, .dv = 512, .heads = 128, .rows = 1, .cells = 1024, .visible = 877, .fp8 = false},
+      {.dk = 576, .dv = 512, .heads = 128, .rows = 4, .cells = 512, .visible = 389, .fp8 = false},
+      {.dk = 576, .dv = 512, .heads = 64, .rows = 2, .cells = 512, .visible = 401, .fp8 = true},
+      {.dk = 576, .dv = 512, .heads = 128, .rows = 3, .cells = 1024, .visible = 911, .fp8 = true},
+      {.dk = 320, .dv = 256, .heads = 128, .rows = 2, .cells = 512, .visible = 433, .fp8 = false},
+  }};
+
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto& tc = cases[ci];
+    SCOPED_TRACE(std::format("case={} dk={} dv={} heads={} rows={} cells={} fp8={}", ci, tc.dk,
+                             tc.dv, tc.heads, tc.rows, tc.cells, tc.fp8));
+    const auto q_vals = Normal(4100 + ci * 10, N(tc.dk * tc.rows * tc.heads), 1.0F);
+    auto* q = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.dk, tc.rows, tc.heads), q_vals);
+
+    std::vector<ggml_fp16_t> mask_vals(N(tc.cells * tc.rows),
+                                       ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity()));
+    for (std::int64_t r = 0; r < tc.rows; ++r) {
+      const std::int64_t vis = std::min(tc.cells, tc.visible + r);
+      for (std::int64_t j = 0; j < vis; ++j) {
+        mask_vals[N(r * tc.cells + j)] = ggml_fp32_to_fp16(0.0F);
+      }
+    }
+    auto* mask = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, tc.cells, tc.rows), mask_vals);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(tc.dk));
+
+    std::vector<ggml_fp16_t> k_f16;
+    std::vector<float> got;
+    if (!tc.fp8) {
+      const auto k_f32 = Normal(4101 + ci * 10, N(tc.dk * tc.cells), 1.0F);
+      k_f16.resize(k_f32.size());
+      for (std::size_t i = 0; i < k_f32.size(); ++i) k_f16[i] = ggml_fp32_to_fp16(k_f32[i]);
+      auto* k_3d = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, tc.dk, tc.cells, 1), k_f16);
+      auto* v_3d = ggml_view_3d(c(), k_3d, tc.dv, tc.cells, 1, k_3d->nb[1], k_3d->nb[2], 0);
+      TensorArena::Bind(v_3d, reinterpret_cast<std::uintptr_t>(k_3d->data));
+      auto* out = ggml_flash_attn_ext(c(), q, k_3d, v_3d, mask, scale, 0.0F, 0.0F);
+      ggml_prec_set_acc(out, GGML_PREC_F32);
+      Place(out);
+      auto plan = kg::PlanFlashAttnMlaDecode(launch(), out);
+      ASSERT_TRUE(plan.has_value());
+      EXPECT_EQ(plan->group, 64);
+      Launched(kg::FlashAttnMlaDecode(launch(), out), "FlashAttnMlaDecode kGroups=4");
+      got = Download<float>(out);
+    } else {
+      const std::int64_t rope = tc.dk - tc.dv;
+      const std::int64_t cell_bytes = static_cast<std::int64_t>(
+          kg::MlaFp8CellBytes(static_cast<std::uint64_t>(tc.dv), static_cast<std::uint64_t>(rope)));
+      const auto kva_vals = Normal(4101 + ci * 10, N(tc.dk * tc.cells), 2.5F);
+      const auto norm_vals = Normal(4102 + ci * 10, N(tc.dv), 1.5F);
+      std::vector<std::int32_t> pos_vals(N(tc.cells));
+      std::vector<std::int64_t> ids64(N(tc.cells));
+      for (std::int64_t i = 0; i < tc.cells; ++i) {
+        pos_vals[N(i)] = static_cast<std::int32_t>(i);
+        ids64[N(i)] = i;
+      }
+      auto* kva = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.dk, tc.cells), kva_vals);
+      auto* norm = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, tc.dv), norm_vals);
+      auto* pos = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, tc.cells), pos_vals);
+      auto* id_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I64, tc.cells), ids64);
+      auto* k_cache = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, cell_bytes, tc.cells),
+                            std::vector<std::byte>(N(cell_bytes * tc.cells), std::byte{0}));
+      std::array<ggml_tensor*, 2> pairs{k_cache, id_t};
+      auto* prep = Place(kg::MlaKvPrep(c(), kva, norm, pos, pairs, 1e-6F, 1000000.0F, 1.0F, 0.0F,
+                                       1.0F, 0.0F, 0.0F, false, false,
+                                       static_cast<std::int32_t>(rope)));
+      ASSERT_TRUE(kg::CheckMlaKvPrep(prep).has_value());
+      Launched(kg::RunMlaKvPrep(launch(), prep), "RunMlaKvPrep FP8 kGroups=4");
+      auto* k_view_2d = ggml_view_2d(c(), k_cache, tc.dk, tc.cells, k_cache->nb[1], 0);
+      TensorArena::Bind(k_view_2d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+      auto* k_f16_dst = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, tc.dk, tc.cells),
+                              std::vector<ggml_fp16_t>(N(tc.dk * tc.cells), ggml_fp32_to_fp16(0)));
+      auto* k_dec = ggml_cpy(c(), k_view_2d, k_f16_dst);
+      TensorArena::Bind(k_dec, reinterpret_cast<std::uintptr_t>(k_f16_dst->data));
+      Launched(kg::MlaKvDecodeFp8F16(launch(), k_dec), "MlaKvDecodeFp8F16 kGroups=4");
+      k_f16 = Download<ggml_fp16_t>(k_f16_dst);
+      auto* k_3d = ggml_view_3d(c(), k_cache, tc.dk, tc.cells, 1, k_cache->nb[1],
+                                k_cache->nb[1] * N(tc.cells), 0);
+      auto* v_3d = ggml_view_3d(c(), k_cache, tc.dv, tc.cells, 1, k_cache->nb[1],
+                                k_cache->nb[1] * N(tc.cells), 0);
+      TensorArena::Bind(k_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+      TensorArena::Bind(v_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+      auto* out = ggml_flash_attn_ext(c(), q, k_3d, v_3d, mask, scale, 0.0F, 0.0F);
+      ggml_prec_set_acc(out, GGML_PREC_F32);
+      Place(out);
+      ASSERT_TRUE(kg::PlanFlashAttnMlaFp8(launch(), out).has_value());
+      Launched(kg::FlashAttnMlaFp8(launch(), out), "FlashAttnMlaFp8 kGroups=4");
+      got = Download<float>(out);
+    }
+
+    double max_err = 0.0;
+    double sq_err = 0.0;
+    double sq_ref = 0.0;
+    for (std::int64_t r = 0; r < tc.rows; ++r) {
+      const std::int64_t vis = std::min(tc.cells, tc.visible + r);
+      for (std::int64_t h = 0; h < tc.heads; ++h) {
+        const float* qr = q_vals.data() + ((h * tc.rows + r) * tc.dk);
+        std::vector<double> scores(N(vis));
+        double m = -std::numeric_limits<double>::infinity();
+        for (std::int64_t j = 0; j < vis; ++j) {
+          double dot = 0.0;
+          for (std::int64_t d = 0; d < tc.dk; ++d) {
+            dot += static_cast<double>(qr[d]) * ggml_fp16_to_fp32(k_f16[N(j * tc.dk + d)]);
+          }
+          scores[N(j)] = dot * static_cast<double>(scale);
+          m = std::max(m, scores[N(j)]);
+        }
+        double denom = 0.0;
+        for (std::int64_t j = 0; j < vis; ++j) {
+          scores[N(j)] = std::exp(scores[N(j)] - m);
+          denom += scores[N(j)];
+        }
+        for (std::int64_t d = 0; d < tc.dv; ++d) {
+          double acc = 0.0;
+          for (std::int64_t j = 0; j < vis; ++j) {
+            acc += scores[N(j)] * ggml_fp16_to_fp32(k_f16[N(j * tc.dk + d)]);
+          }
+          const double ref_v = denom > 0.0 ? acc / denom : 0.0;
           const double got_v = got[N(((r * tc.heads + h) * tc.dv) + d)];
           const double diff = got_v - ref_v;
           max_err = std::max(max_err, std::abs(diff));
