@@ -5194,8 +5194,162 @@ bool TryLaunchAffineBf16OffsetM1Multi(const MultiArgs& a, cudaStream_t s) {
   return launch.template operator()<4U>();
 }
 
+// Direct-register BF16-input 4-bit bias-mode BF16 affine vector kernel for
+// decode rows (1..4) with optional BF16 output (used by HcPrepMatch's hc_down
+// and hc_up projections on MLX decode). Each lane processes 32 weights (16B
+// uint4 codes = 1 group=32 or 1/2 group=64 block) per K-step; kSub16 uses
+// 16-lane half-warps (16 rows/CTA) for short K <= 512 (e.g. hc_up K=320 in
+// 1 pass), and 32-lane warps (4 warps/CTA = 128 threads) for long K so small-N
+// projections (e.g. hc_down N=320 -> 80 CTAs) saturate all 48 SMs.
+// Bit-exact row-invariant across kMaxRows; zero SMEM, zero cluster barriers.
+template <bool kGrp32, bool kBf16Out, bool kSub16, int kMaxRows>
+__global__ void __launch_bounds__(kSub16 ? 256 : 128, 2) AffineBf16IoVecKernel(const Args a) {
+  constexpr std::uint32_t kLanes = kSub16 ? 16U : 32U;
+  constexpr std::uint32_t kRowsPerCta = kSub16 ? 16U : 4U;
+  constexpr std::uint32_t kStep = kLanes * 32U;  // 512 (kSub16) or 1024
+  const std::uint32_t group_id = threadIdx.x / kLanes;
+  const std::uint32_t lane = threadIdx.x & (kLanes - 1U);
+  const std::uint32_t out = (blockIdx.x * kRowsPerCta) + group_id;
+  if (out >= a.outputs) return;
+
+  const std::uint32_t row = a.first + out;
+  const std::uint8_t* const w_row = a.w.data + (static_cast<std::uint64_t>(row) * a.w.row_bytes);
+  const std::uint8_t* const s_row =
+      a.w.scales + (static_cast<std::uint64_t>(row) * a.w.scale_row_bytes);
+  const std::uint8_t* const b_row =
+      a.w.biases != nullptr ? a.w.biases + (static_cast<std::uint64_t>(row) * a.w.scale_row_bytes)
+                            : nullptr;
+  const auto* const x_base = static_cast<const __nv_bfloat16*>(a.x_bf16);
+
+  float acc[kMaxRows];
+#pragma unroll
+  for (int r = 0; r < kMaxRows; ++r) acc[r] = 0.0f;
+
+  auto dot8 = [](std::uint32_t packed, float sc, float bi, uint4 xv, float sum) -> float {
+    const float w0 = fmaf(sc, static_cast<float>(packed & 15U), bi);
+    const float w1 = fmaf(sc, static_cast<float>((packed >> 4U) & 15U), bi);
+    const float w2 = fmaf(sc, static_cast<float>((packed >> 8U) & 15U), bi);
+    const float w3 = fmaf(sc, static_cast<float>((packed >> 12U) & 15U), bi);
+    const float w4 = fmaf(sc, static_cast<float>((packed >> 16U) & 15U), bi);
+    const float w5 = fmaf(sc, static_cast<float>((packed >> 20U) & 15U), bi);
+    const float w6 = fmaf(sc, static_cast<float>((packed >> 24U) & 15U), bi);
+    const float w7 = fmaf(sc, static_cast<float>((packed >> 28U) & 15U), bi);
+    return fmaf(
+        __uint_as_float(xv.x << 16U), w0,
+        fmaf(__uint_as_float(xv.x & ~0xFFFFU), w1,
+             fmaf(__uint_as_float(xv.y << 16U), w2,
+                  fmaf(__uint_as_float(xv.y & ~0xFFFFU), w3,
+                       fmaf(__uint_as_float(xv.z << 16U), w4,
+                            fmaf(__uint_as_float(xv.z & ~0xFFFFU), w5,
+                                 fmaf(__uint_as_float(xv.w << 16U), w6,
+                                      fmaf(__uint_as_float(xv.w & ~0xFFFFU), w7, sum))))))));
+  };
+
+  for (std::uint32_t k0 = 0U; k0 < a.w.k; k0 += kStep) {
+    const std::uint32_t k = k0 + (lane * 32U);
+    if (k < a.w.k) {
+      const std::uint32_t g = k >> (kGrp32 ? 5U : 6U);
+      const float sc = __uint_as_float(
+          static_cast<std::uint32_t>(__ldg(reinterpret_cast<const std::uint16_t*>(s_row) + g))
+          << 16U);
+      const float bi =
+          a.w.biases != nullptr
+              ? __uint_as_float(static_cast<std::uint32_t>(
+                                    __ldg(reinterpret_cast<const std::uint16_t*>(b_row) + g))
+                                << 16U)
+              : 0.0f;
+      const uint4 codes = __ldg(reinterpret_cast<const uint4*>(w_row + (k >> 1U)));
+#pragma unroll
+      for (int r = 0; r < kMaxRows; ++r) {
+        if (static_cast<std::uint32_t>(r) < a.rows) {
+          const auto* const xr = x_base + (static_cast<std::uint64_t>(r) * a.x_stride) + k;
+          const uint4 x0 = __ldg(reinterpret_cast<const uint4*>(xr));
+          const uint4 x1 = __ldg(reinterpret_cast<const uint4*>(xr + 8U));
+          const uint4 x2 = __ldg(reinterpret_cast<const uint4*>(xr + 16U));
+          const uint4 x3 = __ldg(reinterpret_cast<const uint4*>(xr + 24U));
+          float s = acc[r];
+          s = dot8(codes.x, sc, bi, x0, s);
+          s = dot8(codes.y, sc, bi, x1, s);
+          s = dot8(codes.z, sc, bi, x2, s);
+          s = dot8(codes.w, sc, bi, x3, s);
+          acc[r] = s;
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int r = 0; r < kMaxRows; ++r) {
+    if (static_cast<std::uint32_t>(r) < a.rows) {
+      float sum = acc[r];
+      const unsigned sync_mask =
+          kSub16 ? ((threadIdx.x & 16U) != 0U ? ~0xFFFFU : 0xFFFFU) : 0xFFFFFFFFU;
+#pragma unroll
+      for (int mask = static_cast<int>(kLanes / 2U); mask > 0; mask >>= 1) {
+        sum += __shfl_xor_sync(sync_mask, sum, mask);
+      }
+      if (lane == 0U) {
+        if constexpr (kBf16Out) {
+          static_cast<__nv_bfloat16*>(a.y_bf16)[(static_cast<std::uint64_t>(r) * a.y_stride) + out] =
+              __float2bfloat16(sum);
+        } else {
+          a.y[(static_cast<std::uint64_t>(r) * a.y_stride) + out] = sum;
+        }
+      }
+    }
+  }
+}
+
+template <bool kGrp32, bool kBf16Out>
+Status LaunchAffineBf16IoVec(const Args& a, cudaStream_t s) {
+  const bool sub16 = (a.w.k <= 512U);
+  const dim3 grid(Blocks(a.outputs, sub16 ? 16U : 4U));
+  const unsigned threads = sub16 ? 256U : 128U;
+  if (sub16) {
+    if (a.rows == 1U) {
+      AffineBf16IoVecKernel<kGrp32, kBf16Out, true, 1><<<grid, threads, 0, s>>>(a);
+    } else if (a.rows == 2U) {
+      AffineBf16IoVecKernel<kGrp32, kBf16Out, true, 2><<<grid, threads, 0, s>>>(a);
+    } else {
+      AffineBf16IoVecKernel<kGrp32, kBf16Out, true, 4><<<grid, threads, 0, s>>>(a);
+    }
+  } else {
+    if (a.rows == 1U) {
+      AffineBf16IoVecKernel<kGrp32, kBf16Out, false, 1><<<grid, threads, 0, s>>>(a);
+    } else if (a.rows == 2U) {
+      AffineBf16IoVecKernel<kGrp32, kBf16Out, false, 2><<<grid, threads, 0, s>>>(a);
+    } else {
+      AffineBf16IoVecKernel<kGrp32, kBf16Out, false, 4><<<grid, threads, 0, s>>>(a);
+    }
+  }
+  return Launched("llmp.decode.affine_bf16_io_vec");
+}
+
 template <bool kGlu>
 Status LaunchAffineVector(const Args& a, Stream stream) {
+  if constexpr (!kGlu) {
+    if (a.x_bf16 != nullptr || a.y_bf16 != nullptr) {
+      if (a.x_bf16 == nullptr || !AffineDensePipeFits(a.w) ||
+          (a.w.scale_type & kAffineScaleElement) != 2U || a.rows < 1U || a.rows > 4U ||
+          (a.w.group != 32U && a.w.group != 64U) ||
+          ((reinterpret_cast<std::uintptr_t>(a.w.data) & 15U) != 0U) ||
+          ((a.w.row_bytes & 15U) != 0U) ||
+          ((reinterpret_cast<std::uintptr_t>(a.x_bf16) & 15U) != 0U) ||
+          ((a.x_stride & 7U) != 0U)) {
+        return std::unexpected(
+            "vector: BF16 I/O requires 16B-aligned 4-bit bias-mode BF16 affine (g=32/64, rows "
+            "1..4)");
+      }
+      auto* const s = static_cast<cudaStream_t>(stream);
+      const bool grp32 = (a.w.group == 32U);
+      if (a.y_bf16 != nullptr) {
+        return grp32 ? LaunchAffineBf16IoVec<true, true>(a, s)
+                     : LaunchAffineBf16IoVec<false, true>(a, s);
+      }
+      return grp32 ? LaunchAffineBf16IoVec<true, false>(a, s)
+                   : LaunchAffineBf16IoVec<false, false>(a, s);
+    }
+  }
   if (TryLaunchAffineBf16OffsetM1<kGlu>(a, stream) ||
       TryLaunchAffineBf16OffsetM2<kGlu>(a, stream)) {
     return Launched(kGlu ? "llmp.decode.vector_glu" : "llmp.decode.vector");
@@ -9490,6 +9644,18 @@ Status LaunchAffineDensePipe(const Args& a, Stream stream) {
   const bool bf16_in = a.x_bf16 != nullptr;
   const bool bf16_scale = (a.w.scale_type & kAffineScaleElement) == 2U;
   const bool bf16_out = a.y_bf16 != nullptr;
+  if (bf16_in && bf16_scale && a.rows <= 4U && (a.w.group == 32U || a.w.group == 64U) &&
+      ((reinterpret_cast<std::uintptr_t>(a.w.data) & 15U) == 0U) &&
+      ((a.w.row_bytes & 15U) == 0U) &&
+      ((reinterpret_cast<std::uintptr_t>(a.x_bf16) & 15U) == 0U) && ((a.x_stride & 7U) == 0U)) {
+    const bool grp32 = (a.w.group == 32U);
+    if (bf16_out) {
+      return grp32 ? LaunchAffineBf16IoVec<true, true>(a, s)
+                   : LaunchAffineBf16IoVec<false, true>(a, s);
+    }
+    return grp32 ? LaunchAffineBf16IoVec<true, false>(a, s)
+                 : LaunchAffineBf16IoVec<false, false>(a, s);
+  }
   const bool wide_m =
       (a.rows >= 512U) &&
       (static_cast<std::uint64_t>(Blocks(a.rows, kAfDenseBMWide)) * Blocks(a.outputs, kAfDenseBN) >=

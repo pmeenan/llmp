@@ -102,6 +102,7 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
     slot[e] = static_cast<std::int16_t>(c);
     cursor[e] = at;
     r.offsets[c] = at;
+    if (r.active_experts != nullptr) r.active_experts[c] = e;
     r.descriptors[c] = MovedOperand(r.first, r.data_pitch, r.scales_pitch, r.tensor_scale_pitch,
                                     r.biases_pitch, r.input_order_pitch, e);
     if (r.second_descriptors != nullptr)
@@ -126,6 +127,7 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
   }
   for (std::uint32_t g = used_groups + threadIdx.x; g < r.groups; g += blockDim.x) {
     r.offsets[g] = total;
+    if (r.active_experts != nullptr) r.active_experts[g] = UINT32_MAX;
     r.descriptors[g] = Operand{};
     if (r.second_descriptors != nullptr) r.second_descriptors[g] = Operand{};
     if (r.second_scales_out != nullptr) r.second_scales_out[g] = 0.0F;
@@ -214,6 +216,7 @@ __global__ void __launch_bounds__(kThreads) RouteCompactAndTilesKernel(const Res
     if (cnt == 0 || c >= r.groups) continue;
     cursor[e] = at;
     r.offsets[c] = at;
+    if (r.active_experts != nullptr) r.active_experts[c] = e;
     r.descriptors[c] = MovedOperand(r.first, r.data_pitch, r.scales_pitch, r.tensor_scale_pitch,
                                     r.biases_pitch, r.input_order_pitch, e);
     if (r.second_descriptors != nullptr) {
@@ -239,6 +242,7 @@ __global__ void __launch_bounds__(kThreads) RouteCompactAndTilesKernel(const Res
   }
   for (std::uint32_t g = used_groups + threadIdx.x; g < r.groups; g += blockDim.x) {
     r.offsets[g] = total;
+    if (r.active_experts != nullptr) r.active_experts[g] = UINT32_MAX;
     r.descriptors[g] = Operand{};
     if (r.second_descriptors != nullptr) r.second_descriptors[g] = Operand{};
     if (r.second_scales_out != nullptr) r.second_scales_out[g] = 0.0F;
@@ -263,6 +267,29 @@ __global__ void __launch_bounds__(kMultiThreads) RouteScatterKernel(const Reside
     const std::int32_t at_pair = atomicAdd(&cursor[e], 1);
     r.pair_rows[at_pair] = static_cast<std::int32_t>(r.per_slot_input ? p : t);
     r.pair_out[at_pair] = static_cast<std::int32_t>(p);
+  }
+}
+
+__global__ void __launch_bounds__(kThreads) RouteDescriptorsOnlyKernel(const ResidentRoute r) {
+  for (std::uint32_t c = threadIdx.x; c < r.groups; c += blockDim.x) {
+    const std::uint32_t e = r.active_experts[c];
+    if (e < r.experts) {
+      r.descriptors[c] = MovedOperand(r.first, r.data_pitch, r.scales_pitch, r.tensor_scale_pitch,
+                                      r.biases_pitch, r.input_order_pitch, e);
+    } else {
+      r.descriptors[c] = Operand{};
+    }
+  }
+  const std::uint32_t pairs = r.used * r.tokens;
+  if (static_cast<std::uint32_t>(r.offsets[r.groups]) < pairs &&
+      (r.y != nullptr || r.y_bf16 != nullptr)) {
+    for (std::uint32_t p = threadIdx.x; p < pairs; p += blockDim.x) {
+      const std::uint32_t t = p / r.used, j = p % r.used;
+      const std::int32_t e = r.ids[(static_cast<std::uint64_t>(t) * r.ids_stride) + j];
+      if (e < 0 || static_cast<std::uint32_t>(e) >= r.experts) {
+        ZeroDroppedRow(r, p);
+      }
+    }
   }
 }
 
@@ -300,6 +327,25 @@ Status PrepareResidentRoute(const ResidentRoute& r, Stream stream) {
   const cudaError_t error = cudaGetLastError();
   if (error != cudaSuccess)
     return std::unexpected(std::string("grouped route: ") + cudaGetErrorString(error));
+  return {};
+}
+
+Status PrepareResidentDescriptorsOnly(const ResidentRoute& r, Stream stream) {
+  const std::uint64_t pairs = static_cast<std::uint64_t>(r.used) * r.tokens;
+  if (r.experts == 0 || r.experts > kMaxResidentExperts || r.used == 0 || r.tokens == 0 ||
+      pairs > static_cast<std::uint64_t>(INT32_MAX) || r.groups == 0 ||
+      r.groups > (pairs < r.experts ? pairs : r.experts) || r.ids == nullptr ||
+      r.ids_stride < r.used || r.descriptors == nullptr || r.offsets == nullptr ||
+      r.active_experts == nullptr ||
+      ((r.y != nullptr || r.y_bf16 != nullptr) && r.y_stride < r.y_outputs))
+    return std::unexpected(
+        std::format("grouped route descriptors: {} experts, {} used of {} tokens, {} groups",
+                    r.experts, r.used, r.tokens, r.groups));
+  auto* const s = static_cast<cudaStream_t>(stream);
+  RouteDescriptorsOnlyKernel<<<1, kThreads, 0, s>>>(r);
+  const cudaError_t error = cudaGetLastError();
+  if (error != cudaSuccess)
+    return std::unexpected(std::string("grouped route descriptors: ") + cudaGetErrorString(error));
   return {};
 }
 

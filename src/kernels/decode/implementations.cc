@@ -759,6 +759,34 @@ bool AcceptsPreparedFp4(const execution::CapabilityQuery& q) {
   return AcceptsPreparedRows<&AcceptsFp4Plain, &Fp4Payload>(q);
 }
 bool AcceptsVector(const execution::CapabilityQuery& q) {
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* y = Operand(q, execution::kOutputOperand);
+  const bool bf16_x = x != nullptr && x->encoding == Encoding::kBF16;
+  const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
+  if (bf16_x || bf16_y) {
+    if (!bf16_x || q.op != ir::Primitive(ir::Op::kMatMul) || !w ||
+        !AffineGroupedPipeArch(*w, q.arch) || (w->params.group != 32 && w->params.group != 64) ||
+        w->params.scale != format::AffineScale::kBF16 || q.rows < 1 || q.rows > 4 ||
+        (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows)) {
+      return false;
+    }
+    if (!Accepts(q, /*allow_bf16_out=*/bf16_y)) return false;
+    if (!x || x->ne[0] == 0 || w->ne[0] == 0) return true;
+    if (bf16_x ? !Packed(*x, 2) : !ProductRows(*x)) return false;
+    if (x->ne[0] != w->ne[0] || x->ne[2] % w->ne[2] || x->ne[3] % w->ne[3]) return false;
+    if (y && y->ne[0] && (y->ne != std::array{w->ne[1], x->ne[1], x->ne[2], x->ne[3]}))
+      return false;
+    if (q.params.size() >= sizeof(ir::ProductParams)) {
+      ir::ProductParams p{};
+      std::memcpy(&p, q.params.data(), sizeof(p));
+      if (p.hint != ir::ProductHint::kNone) return false;
+      if (p.arithmetic != ir::ProductArithmetic::kImplementation &&
+          p.arithmetic != ir::ProductArithmetic::kBf16F32)
+        return false;
+    }
+    return true;
+  }
   if (!AcceptsProduct(q) || (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows))
     return false;
   // An NVFP4 weight's vector kernels give way to the tiles past the
@@ -769,7 +797,6 @@ bool AcceptsVector(const execution::CapabilityQuery& q) {
   // (kernels/common/nvfp4_gemm_band.h) wherever the plan need not be
   // row-invariant: the GEMM is not, so a D-092 verify keeps the vector
   // kernels (each row the one-row step's arithmetic).
-  const auto* w = Operand(q, 0);
   if (!q.row_invariant && w != nullptr && Nvfp4DeclaredGemmTakes(q, *w)) return false;
   if (!q.row_invariant && w != nullptr && w->encoding == Encoding::kQ8_0 && q.rows > 4) {
     return false;
@@ -1451,6 +1478,13 @@ Declared Declare(const Bound& b) {
   }
   switch (b.tmpl) {
     case Template::kVector:
+      d.rules = {WeightRule(0, b.gate),
+                 DenseRule(1, b.gate == DecoderId::kAffineSplit
+                                  ? std::span<const Encoding>(kF32OrBf16)
+                                  : std::span<const Encoding>(kF32)),
+                 {}};
+      d.rule_count = 2;
+      break;
     case Template::kVectorQ8:
     case Template::kVectorI16:
     case Template::kMatrix:

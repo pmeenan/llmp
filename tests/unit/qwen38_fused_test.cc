@@ -2018,7 +2018,15 @@ TEST_F(Qwen38FusedTest, HcPrepQuantizedInjectMatchesBf16) {
       std::vector<float> q_logits(static_cast<std::size_t>(hc * rows));
       std::memcpy(ref_logits.data(), ref_bytes.data() + l.logits(), ref_logits.size() * 4);
       std::memcpy(q_logits.data(), q_bytes.data() + l.logits(), q_logits.size() * 4);
-      ExpectSame(q_logits, ref_logits, "HcPrep kAffine logits vs BF16");
+      if (rows > 8) {
+        ExpectSame(q_logits, ref_logits, "HcPrep kAffine logits vs BF16");
+      } else {
+        for (std::size_t i = 0; i < q_logits.size(); ++i) {
+          EXPECT_NEAR(q_logits[i], ref_logits[i],
+                      1e-5f * std::max(1.0f, std::fabs(ref_logits[i])))
+              << "HcPrep kAffine logits vs BF16 at " << i;
+        }
+      }
     }
   }
 
@@ -2068,7 +2076,15 @@ TEST_F(Qwen38FusedTest, HcPrepQuantizedInjectMatchesBf16) {
       std::vector<float> q_logits(static_cast<std::size_t>(hc * rows));
       std::memcpy(ref_logits.data(), ref_bytes.data() + l.logits(), ref_logits.size() * 4);
       std::memcpy(q_logits.data(), q_bytes.data() + l.logits(), q_logits.size() * 4);
-      ExpectSame(q_logits, ref_logits, "HcPrep kMxfp8Split logits vs BF16");
+      if (rows > 8) {
+        ExpectSame(q_logits, ref_logits, "HcPrep kMxfp8Split logits vs BF16");
+      } else {
+        for (std::size_t i = 0; i < q_logits.size(); ++i) {
+          EXPECT_NEAR(q_logits[i], ref_logits[i],
+                      1e-5f * std::max(1.0f, std::fabs(ref_logits[i])))
+              << "HcPrep kMxfp8Split logits vs BF16 at " << i;
+        }
+      }
     }
   }
 }

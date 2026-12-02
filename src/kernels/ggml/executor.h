@@ -172,6 +172,7 @@ class BoundGraph {
   execution::BoundPlan bound_;
   std::vector<Step> steps_;
   std::vector<GraphPlan::Region> regions_;
+  SelectedLaunch* native_launch_ = nullptr;
   std::uint8_t max_lane_ = 0;
   std::uint64_t scoped_floor_ = LaunchContext::kNoScopedFloor;
 };

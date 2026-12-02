@@ -700,6 +700,7 @@ std::expected<BoundGraph, KernelFailure> BoundGraph::BindImpl(
   }
   BoundGraph result(std::move(*bound), std::move(steps), plan.regions);
   result.routed_ = routed;
+  result.native_launch_ = native;
 
   return result;
 }
@@ -724,14 +725,20 @@ std::expected<void, KernelFailure> BoundGraph::RunStep(LaunchContext& launch, st
   std::expected<void, KernelFailure> ran;
   launch.SetScopedFloor(scoped_floor_);
   if (const auto* rms = std::get_if<RmsNormMulKernel>(&step.kernel)) {
+    if (native_launch_ != nullptr) native_launch_->InvalidateScratchCache();
     ran = rms->Run(launch, step.nodes[0], step.nodes[1]);
   } else if (const auto* native = std::get_if<std::unique_ptr<BoundSelectedCall>>(&step.kernel)) {
+    if (native_launch_ != nullptr && !(*native)->PreservesScratchCache()) {
+      native_launch_->InvalidateScratchCache();
+    }
     ran = (*native)->Run(launch.active_stream());
   } else if (step.scoped.bytes != 0) {
+    if (native_launch_ != nullptr) native_launch_->InvalidateScratchCache();
     launch.SetScoped(step.scoped);
     ran = std::get<Kernel>(step.kernel).Run(launch, step.nodes);
     launch.SetScoped({});
   } else {
+    if (native_launch_ != nullptr) native_launch_->InvalidateScratchCache();
     ran = std::get<Kernel>(step.kernel).Run(launch, step.nodes);
   }
   launch.SetScopedFloor(LaunchContext::kNoScopedFloor);
@@ -745,6 +752,18 @@ std::expected<void, KernelFailure> BoundGraph::RunStep(LaunchContext& launch, st
   return {};
 }
 
+namespace {
+struct ScratchCacheBoundaryGuard {
+  SelectedLaunch* launch;
+  explicit ScratchCacheBoundaryGuard(SelectedLaunch* l) : launch(l) {
+    if (launch != nullptr) launch->InvalidateScratchCache();
+  }
+  ~ScratchCacheBoundaryGuard() {
+    if (launch != nullptr) launch->InvalidateScratchCache();
+  }
+};
+}  // namespace
+
 std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const {
   if (routed_) return Rejected("routed graph cannot run through the whole-step entry");
   if (auto* observer = first_attention_observer.load(); observer && observer->active()) {
@@ -756,6 +775,7 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
   if (!regions_.empty() && max_lane_ > 0 && launch.lanes() >= max_lane_) {
     return RunLanes(launch);
   }
+  const ScratchCacheBoundaryGuard guard(native_launch_);
   for (std::size_t i = 0; i < steps_.size(); ++i) {
     if (auto r = RunStep(launch, i); !r) return r;
   }
@@ -767,6 +787,7 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
   if (routed_) return Rejected("routed graph cannot run through the whole-step entry");
   if (!regions_.empty() && max_lane_ > 0 && launch.lanes() >= max_lane_)
     return Rejected("a graph with lanes runs whole");
+  const ScratchCacheBoundaryGuard guard(native_launch_);
   std::size_t at = 0;
   for (std::size_t i = 0; i < steps_.size(); ++i) {
     if (at < skip.size() && skip[at] == i) {
@@ -785,6 +806,7 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
   if (!regions_.empty() && max_lane_ > 0 && launch.lanes() >= max_lane_) {
     return RunLanesRange(launch, first, end);
   }
+  const ScratchCacheBoundaryGuard guard(native_launch_);
   for (auto i = first; i != end; ++i)
     if (auto r = RunStep(launch, i); !r) return r;
   return {};
@@ -802,6 +824,7 @@ std::expected<void, KernelFailure> BoundGraph::RunLanes(LaunchContext& launch) c
 std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& launch,
                                                              std::size_t first,
                                                              std::size_t end) const {
+  const ScratchCacheBoundaryGuard guard(native_launch_);
   const std::uint8_t lane_limit =
       std::min<std::uint8_t>(max_lane_, static_cast<std::uint8_t>(LaneOrder::kLanes - 1));
   LaneOrder order;

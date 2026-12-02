@@ -439,7 +439,8 @@ std::uint64_t Align256(std::uint64_t n) { return (n + 255) / 256 * 256; }
 // AffineGroupedPipeKernel, and optional multi-CTA histogram/cursor scratch,
 // each 256-byte aligned.
 struct ResidentScratch {
-  std::uint64_t groups = 0, descriptors = 0, offsets = 0, rows = 0, out = 0, bytes = 0;
+  std::uint64_t groups = 0, descriptors = 0, offsets = 0, rows = 0, out = 0, active_experts = 0,
+                bytes = 0;
   std::uint64_t tile_descs = 0, tile_count = 0;
   std::uint32_t tile_m = 0;
   std::uint64_t work_counts = 0;
@@ -455,7 +456,8 @@ ResidentScratch ScratchOf(const Geometry& g, bool allow_x_bf16 = true) {
   s.offsets = Align256(s.groups * sizeof(Operand));
   s.rows = s.offsets + Align256((s.groups + 1) * sizeof(std::int32_t));
   s.out = s.rows + Align256(pairs * sizeof(std::int32_t));
-  s.bytes = s.out + Align256(pairs * sizeof(std::int32_t));
+  s.active_experts = s.out + Align256(pairs * sizeof(std::int32_t));
+  s.bytes = s.active_experts + Align256(s.groups * sizeof(std::uint32_t));
   if (DecoderOf(g.format) == DecoderId::kAffineSplit && g.tokens > 16) {
     s.tile_m = AffineGroupedPipeTileM(pairs, s.groups);
     const std::uint64_t max_tiles = MaxGroupedTiles(pairs, s.groups, s.tile_m);
@@ -535,17 +537,38 @@ std::expected<ExpertTable, Failure> TableOf(const Geometry& g) {
 }
 class ResidentRuntime final : public SelectedLaunch {
  public:
+  // Single-use route handoff across back-to-back (gate_up, down) calls sharing
+  // the same router `ids` and workspace base (zero extra persistent memory).
+  struct CachedRoute {
+    bool valid = false;
+    void* stream = nullptr;
+    const std::int32_t* ids = nullptr;
+    std::uint64_t ids_stride = 0;
+    std::uint32_t used = 0;
+    std::uint32_t tokens = 0;
+    std::uint32_t experts = 0;
+    std::uint32_t groups = 0;
+    std::uint32_t tile_m = 0;
+    std::int32_t* offsets = nullptr;
+    std::uint32_t* active_experts = nullptr;
+    std::int32_t* pair_out = nullptr;
+    GroupedTileDesc* tile_descs = nullptr;
+    std::uint32_t* tile_count = nullptr;
+  };
   ResidentRuntime(const SelectedSource* owner, providers::NativeStream stream)
       : SelectedLaunch(owner, stream) {}
   bool faulted() const override { return failed; }
   bool capturable() const override { return !failed; }
+  void InvalidateScratchCache() override { cached_route.valid = false; }
   bool failed = false;
+  mutable CachedRoute cached_route{};
 };
 class ResidentBoundCall final : public BoundSelectedCall {
  public:
   ResidentBoundCall(ResidentRuntime& r, Geometry g, ResidentRoute route, void* gather,
                     std::uint64_t gather_bytes)
       : runtime_(r), geometry_(g), route_(route), gather_(gather), gather_bytes_(gather_bytes) {}
+  bool PreservesScratchCache() const override { return true; }
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     const auto& g = geometry_;
     if (runtime_.failed || !runtime_.OwnsStream(stream))
@@ -555,23 +578,42 @@ class ResidentBoundCall final : public BoundSelectedCall {
       runtime_.failed = true;
       return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = std::move(detail)});
     };
-    if (auto prepared = PrepareResidentRoute(route_, stream.handle); !prepared)
-      return fail(prepared.error());
+    ResidentRoute run_route = route_;
+    const auto& cached = runtime_.cached_route;
+    const bool reuse_route =
+        run_route.per_slot_input && cached.valid && cached.stream == stream.handle &&
+        cached.ids == run_route.ids && cached.ids_stride == run_route.ids_stride &&
+        cached.used == run_route.used && cached.tokens == run_route.tokens &&
+        cached.experts == run_route.experts && cached.groups == run_route.groups &&
+        cached.tile_m == run_route.tile_m && cached.offsets == run_route.offsets &&
+        cached.active_experts == run_route.active_experts &&
+        cached.pair_out == run_route.pair_out && cached.tile_descs == run_route.tile_descs &&
+        cached.tile_count == run_route.tile_count;
+    // Single-use handoff from gate_up -> down within one MoE layer.
+    runtime_.cached_route.valid = false;
+    if (reuse_route) {
+      run_route.pair_rows = run_route.pair_out;
+      if (auto prepared = PrepareResidentDescriptorsOnly(run_route, stream.handle); !prepared)
+        return fail(prepared.error());
+    } else {
+      if (auto prepared = PrepareResidentRoute(run_route, stream.handle); !prepared)
+        return fail(prepared.error());
+    }
     auto one = g.format;
     one.shape.rank = 2;
     one.shape.ne[2] = 1;
     const auto result =
         RunGrouped({.format = one,
-                    .experts = route_.descriptors,
-                    .experts_count = route_.groups,
+                    .experts = run_route.descriptors,
+                    .experts_count = run_route.groups,
                     .first = 0,
                     .outputs = g.format.shape.ne[1],
-                    .offsets = route_.offsets,
-                    .pair_rows = route_.pair_rows,
-                    .pair_out = route_.pair_out,
-                    .tile_descs = route_.tile_descs,
-                    .tile_count = route_.tile_count,
-                    .tile_m = route_.tile_m,
+                    .offsets = run_route.offsets,
+                    .pair_rows = run_route.pair_rows,
+                    .pair_out = run_route.pair_out,
+                    .tile_descs = run_route.tile_descs,
+                    .tile_count = run_route.tile_count,
+                    .tile_m = run_route.tile_m,
                     .pairs = g.tokens * g.used,
                     .x = g.x_bf16 ? nullptr : static_cast<const float*>(DataOf(g.x)),
                     .x_bf16 = g.x_bf16 ? DataOf(g.x) : nullptr,
@@ -669,7 +711,9 @@ class ResidentCall final : public SelectedCall {
             scratch.work_counts != 0
                 // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
                 ? reinterpret_cast<std::int32_t*>(workspace.base + scratch.work_counts)
-                : nullptr};
+                : nullptr,
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+        .active_experts = reinterpret_cast<std::uint32_t*>(workspace.base + scratch.active_experts)};
     if (g.lanes != 1 && g.lanes != g.used)
       return Reject("resident grouped input is neither a row a token nor a row a slot");
     Geometry bound = g;
@@ -734,6 +778,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
         up_(up_descriptors),
         x_bf16_scratch_(x_bf16_scratch),
         x_bf16_bytes_(x_bf16_bytes) {}
+  bool PreservesScratchCache() const override { return true; }
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     const auto& g = geometry_.gate;
     if (runtime_.failed || !runtime_.OwnsStream(stream))
@@ -745,6 +790,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
       runtime_.failed = true;
       return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = std::move(detail)});
     };
+    runtime_.cached_route.valid = false;
     if (auto prepared = PrepareResidentRoute(route_, stream.handle); !prepared)
       return fail(prepared.error());
     auto one = g.format;
@@ -783,6 +829,20 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
                        .up_scale = route_.second_scales_out},
                       stream.handle);
     if (!result) return fail(result.error());
+    runtime_.cached_route = {.valid = true,
+                             .stream = stream.handle,
+                             .ids = route_.ids,
+                             .ids_stride = route_.ids_stride,
+                             .used = route_.used,
+                             .tokens = route_.tokens,
+                             .experts = route_.experts,
+                             .groups = route_.groups,
+                             .tile_m = route_.tile_m,
+                             .offsets = route_.offsets,
+                             .active_experts = route_.active_experts,
+                             .pair_out = route_.pair_out,
+                             .tile_descs = route_.tile_descs,
+                             .tile_count = route_.tile_count};
     return {};
   }
 
@@ -893,7 +953,9 @@ class ResidentGluCall final : public SelectedCall {
             scratch.work_counts != 0
                 // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
                 ? reinterpret_cast<std::int32_t*>(workspace.base + scratch.work_counts)
-                : nullptr};
+                : nullptr,
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+        .active_experts = reinterpret_cast<std::uint32_t*>(workspace.base + scratch.active_experts)};
     if (g.lanes != 1) return Reject("resident grouped GLU input is not a row a token");
     GluGeometry bound_geometry = geometry_;
     bound_geometry.gate.by_rows = native->by_rows;
@@ -970,7 +1032,7 @@ class ResidentSource final : public SelectedSource {
     hash.Update(
         "direct-weight-parts;device-route-worklist;compact-active-experts;"
         "pitched-stacked-experts;token-or-original-slot;affine-and-nvfp4;fused-swiglu-pair;"
-        "nvfp4-relu2-up-scale;mxfp8-glu-softcap");
+        "nvfp4-relu2-up-scale;mxfp8-glu-softcap;shared-persistent-route");
     for (const auto& impl : implementations_) {
       const auto implementation = execution::IdentityOf(impl);
       hash.Update(std::as_bytes(std::span(implementation)));

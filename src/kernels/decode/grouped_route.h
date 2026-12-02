@@ -81,11 +81,21 @@ struct ResidentRoute {
   // Optional device scratch of 2 * experts I32 entries used by the multi-CTA
   // histogram + scatter path when used * tokens > kMultiCtaRouteMinPairs.
   std::int32_t* work_counts = nullptr;
+  // Optional active-expert index table ([groups] U32): slot c holds the
+  // expert index e assigned to slot c, or UINT32_MAX for unused slots.
+  // When populated by PrepareResidentRoute, PrepareResidentDescriptorsOnly
+  // can rebuild another weight's descriptors over the same route in 1 launch.
+  std::uint32_t* active_experts = nullptr;
 };
 
 // Queues the preparation on `stream`; refuses, with nothing queued, sizes the
 // kernel cannot index or null buffers.
 Status PrepareResidentRoute(const ResidentRoute& route, Stream stream);
+
+// Rebuilds `route.descriptors` from `route.active_experts` (and zeroes dropped
+// output rows if `route.offsets[route.groups] < used * tokens`), reusing the
+// offsets, pair_out, and tile table already prepared for the same `ids`.
+Status PrepareResidentDescriptorsOnly(const ResidentRoute& route, Stream stream);
 
 }  // namespace llmp::kernels::decode
 

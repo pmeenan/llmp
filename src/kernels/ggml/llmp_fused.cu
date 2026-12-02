@@ -3473,6 +3473,162 @@ __global__ void __launch_bounds__(256)
 #endif
 }
 
+// Fast 1-CTA-per-token HcPrep kernel for quant_inject == true, hc == 4, and
+// width <= 4096 (multiple of 4, <= 1024 threads/CTA): 0 cluster barriers,
+// 0 DSMEM reads, v[4]/sums[4]/dots[4], branchless uint16_t 4-bit MLX BF16
+// loads (kMlx4Bf16), and L2 prefetch on norm + inject_q.codes/scales/aux at
+// entry for small token counts (kPrefetch, where weights are L2-cold).
+template <bool kCombine, bool kMlx4Bf16, bool kPrefetch>
+__global__ void __launch_bounds__(1024, 1)
+    HcPrepFastKernel(const float4* __restrict__ x, const float4* __restrict__ norm,
+                     HcInjectDevice inject_q, const float4* __restrict__ out,
+                     const float* __restrict__ logits_in, float4* __restrict__ streams,
+                     uint2* __restrict__ normed, float* __restrict__ logits, int width, float eps) {
+  constexpr int kHc = 4;
+  constexpr float kInvHc = 0.25f;
+  __shared__ float shared[32 * kHc];
+  __shared__ float gains[kHc];
+  const std::int64_t t = blockIdx.x;
+  const int c4 = static_cast<int>(threadIdx.x);
+  const int w4 = width / 4;
+  const bool live = c4 < w4;
+  const std::int64_t row = t * kHc * w4;
+  // Prefetch norm and quantized inject weights into L2 before reading x when
+  // token count is small (decode, L2-cold). Skip for large prefill grids where
+  // the ~60 KiB weights are already L2-resident across thousands of CTAs.
+  if constexpr (kPrefetch) {
+    if (live) {
+      const int col_base = c4 * 4;
+#pragma unroll
+      for (int k = 0; k < kHc; ++k) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + (static_cast<std::int64_t>(k) * w4) +
+                                                      c4));
+      }
+      if constexpr (kMlx4Bf16) {
+        const bool group_head = (col_base & (inject_q.group - 1)) == 0;
+#pragma unroll
+        for (int m = 0; m < kHc; ++m) {
+          const std::int64_t crow = static_cast<std::int64_t>(m) * inject_q.code_row_bytes;
+          const std::int64_t srow = static_cast<std::int64_t>(m) * inject_q.scale_row_bytes;
+#pragma unroll
+          for (int k = 0; k < kHc; ++k) {
+            const int col = (k * width) + col_base;
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.codes + crow + (col >> 1)));
+            if (group_head) {
+              const std::int64_t goff =
+                  srow + (static_cast<std::int64_t>(col >> inject_q.group_shift) * 2);
+              asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.scales + goff));
+              asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.aux + goff));
+            }
+          }
+        }
+      } else {
+        const bool is_affine = (inject_q.kind == HcInjectKind::kAffine);
+        const std::int64_t c_stride = is_affine ? inject_q.code_row_bytes : inject_q.wide;
+        const int c_off_base = (is_affine && inject_q.bits == 4) ? (col_base >> 1) : col_base;
+        const int c_stream_step = (is_affine && inject_q.bits == 4) ? (width >> 1) : width;
+#pragma unroll
+        for (int m = 0; m < kHc; ++m) {
+          const std::int64_t crow = static_cast<std::int64_t>(m) * c_stride;
+#pragma unroll
+          for (int k = 0; k < kHc; ++k) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.codes + crow +
+                                                          (static_cast<std::int64_t>(k) *
+                                                           c_stream_step) +
+                                                          c_off_base));
+          }
+        }
+      }
+    }
+  }
+  if constexpr (kCombine) {
+    if (threadIdx.x < kHc) {
+      gains[threadIdx.x] = 2.0f * Sigmoid(logits_in[(t * kHc) + threadIdx.x] * kInvHc);
+    }
+    __syncthreads();
+  }
+  float4 v[kHc];
+  float sums[kHc];
+  float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  if constexpr (kCombine) {
+    if (live) {
+      o = out[(t * w4) + c4];
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < kHc; ++k) {
+    sums[k] = 0.0f;
+    v[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (live) {
+      float4 r = x[row + (static_cast<std::int64_t>(k) * w4) + c4];
+      if constexpr (kCombine) {
+        const float g = gains[k];
+        r = make_float4(fmaf(o.x, g, r.x), fmaf(o.y, g, r.y), fmaf(o.z, g, r.z), fmaf(o.w, g, r.w));
+        if constexpr (!kPrefetch) {
+          __stcs(&streams[row + (static_cast<std::int64_t>(k) * w4) + c4], r);
+        } else {
+          streams[row + (static_cast<std::int64_t>(k) * w4) + c4] = r;
+        }
+      }
+      v[k] = r;
+      sums[k] = Dot4(r, r);
+    }
+  }
+  BlockSums<kHc>(sums, kHc, shared);
+  float dots[kHc] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const float inverse = 1.0f / static_cast<float>(width);
+  if (live) {
+    const int col_base = c4 * 4;
+#pragma unroll
+    for (int k = 0; k < kHc; ++k) {
+      const float s = rsqrtf(fmaf(sums[k], inverse, eps));
+      const float4 w = norm[(static_cast<std::int64_t>(k) * w4) + c4];
+      const float4 xn =
+          make_float4(s * v[k].x * w.x, s * v[k].y * w.y, s * v[k].z * w.z, s * v[k].w * w.w);
+      normed[row + (static_cast<std::int64_t>(k) * w4) + c4] = ToBf16x4(xn);
+      const int col = (k * width) + col_base;
+      if constexpr (kMlx4Bf16) {
+        const int g = col >> inject_q.group_shift;
+        const std::int64_t g2 = static_cast<std::int64_t>(g) * 2;
+        const int c_off = col >> 1;
+#pragma unroll
+        for (int m = 0; m < kHc; ++m) {
+          const std::int64_t goff = (static_cast<std::int64_t>(m) * inject_q.scale_row_bytes) + g2;
+          const float sc = __uint_as_float(
+              static_cast<std::uint32_t>(
+                  __ldg(reinterpret_cast<const std::uint16_t*>(inject_q.scales + goff)))
+              << 16U);
+          const float bi = __uint_as_float(
+              static_cast<std::uint32_t>(
+                  __ldg(reinterpret_cast<const std::uint16_t*>(inject_q.aux + goff)))
+              << 16U);
+          const auto* p =
+              inject_q.codes + (static_cast<std::int64_t>(m) * inject_q.code_row_bytes) + c_off;
+          const std::uint32_t packed = __ldg(reinterpret_cast<const std::uint16_t*>(p));
+          const float4 iw = make_float4(fmaf(sc, static_cast<float>(packed & 15U), bi),
+                                        fmaf(sc, static_cast<float>((packed >> 4U) & 15U), bi),
+                                        fmaf(sc, static_cast<float>((packed >> 8U) & 15U), bi),
+                                        fmaf(sc, static_cast<float>((packed >> 12U) & 15U), bi));
+          dots[m] += Dot4(xn, iw);
+        }
+      } else {
+#pragma unroll
+        for (int m = 0; m < kHc; ++m) {
+          dots[m] += Dot4(xn, HcLoadInject4(inject_q, m, col));
+        }
+      }
+    }
+  }
+  BlockSums<kHc>(dots, kHc, shared);
+  if (threadIdx.x < kHc) {
+    const float val = threadIdx.x == 0   ? dots[0]
+                      : threadIdx.x == 1 ? dots[1]
+                      : threadIdx.x == 2 ? dots[2]
+                                         : dots[3];
+    logits[(t * kHc) + threadIdx.x] = val;
+  }
+}
+
 // Scalar preparation uses one CTA per logical stream row. The physical
 // grid is bounded; no per-thread array depends on width or stream count.
 __global__ void __launch_bounds__(256)
@@ -7152,6 +7308,36 @@ std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor*
     const float eps = LlmpOpFloat(node, 5);
     const float inv_hc = 1.0f / static_cast<float>(hc);
     cudaStream_t s = context.stream();
+    if (quant_inject && l.inject && hc == 4 && width <= 4096 && (width % 4) == 0) {
+      const auto threads = static_cast<unsigned>(((width / 4) + 31) / 32 * 32);
+      const auto grid = static_cast<unsigned>(l.t);
+      const bool mlx4_bf16 = inject_q.kind == HcInjectKind::kAffine && inject_q.bits == 4 &&
+                             !inject_q.zero_point && inject_q.aux != nullptr &&
+                             inject_q.scale_elem == 2 && inject_q.group_shift >= 0;
+      const bool prefetch = (l.t <= kHcPrepClusterTokens);
+      const auto launch_fast = [&](auto kernel) {
+        kernel<<<grid, threads, 0, s>>>(x, norm, inject_q, out, logits_in, streams, normed, logits,
+                                        width, eps);
+      };
+      if (l.combine) {
+        if (mlx4_bf16) {
+          prefetch ? launch_fast(HcPrepFastKernel<true, true, true>)
+                   : launch_fast(HcPrepFastKernel<true, true, false>);
+        } else {
+          prefetch ? launch_fast(HcPrepFastKernel<true, false, true>)
+                   : launch_fast(HcPrepFastKernel<true, false, false>);
+        }
+      } else {
+        if (mlx4_bf16) {
+          prefetch ? launch_fast(HcPrepFastKernel<false, true, true>)
+                   : launch_fast(HcPrepFastKernel<false, true, false>);
+        } else {
+          prefetch ? launch_fast(HcPrepFastKernel<false, false, true>)
+                   : launch_fast(HcPrepFastKernel<false, false, false>);
+        }
+      }
+      return;
+    }
     if (l.t <= kHcPrepClusterTokens && clusters) {
       const int per = ((width / 4) + kHcPrepCluster - 1) / kHcPrepCluster;
       cudaLaunchConfig_t config{};

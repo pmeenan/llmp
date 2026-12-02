@@ -9276,4 +9276,197 @@ TEST_F(DecodeGpuTest, AffineGroupedPipePartialMtTilesMatchReference) {
   }
 }
 
+// Regression test for AffineBf16IoVecKernel: odd output count under kSub16
+// (sync_mask = 0xFFFF / 0xFFFF0000), both group=32/64, F32 and BF16 outputs,
+// row-invariance across rows 1..4, and refusal of F32-in / BF16-out.
+TEST_F(DecodeGpuTest, AffineBf16IoVecOddOutputsSub16AndRefusals) {
+  constexpr std::uint64_t kOddOut = 17;
+  auto to_bf16 = [](float v) -> std::uint16_t {
+    std::uint32_t u = std::bit_cast<std::uint32_t>(v);
+    u += 0x7FFFU + ((u >> 16U) & 1U);
+    return static_cast<std::uint16_t>(u >> 16U);
+  };
+  auto from_bf16 = [](std::uint16_t h) -> float {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16U);
+  };
+  for (const std::uint16_t grp : {std::uint16_t{32}, std::uint16_t{64}}) {
+    for (const std::uint64_t k : {std::uint64_t{256}, std::uint64_t{1024}}) {
+      SCOPED_TRACE(std::format("group={} k={}", grp, k));
+      auto w = Upload(
+          MakeWeight(DecoderId::kAffineSplit, k, kOddOut, 1, rng_, false, 1, 128, 128, false, grp));
+      const Inputs x = MakeInputs(4, k, rng_);
+      std::vector<std::uint16_t> x_bf16(4 * k);
+      std::vector<float> x_rounded(4 * k);
+      for (std::uint64_t r = 0; r < 4; ++r) {
+        for (std::uint64_t c = 0; c < k; ++c) {
+          x_bf16[r * k + c] = to_bf16(x.row(r)[c]);
+          x_rounded[r * k + c] = from_bf16(x_bf16[r * k + c]);
+        }
+      }
+      Buffer d_x_bf16(x_bf16);
+      Buffer d_y_f32(4 * kOddOut * sizeof(float));
+      Buffer d_y_bf16(4 * kOddOut * sizeof(std::uint16_t));
+
+      // Refusal: F32 input + BF16 output must be refused by RunVector.
+      decode::Product bad{.weight = w->weight(),
+                          .outputs = kOddOut,
+                          .x = x.device->as<float>(),
+                          .rows = 1,
+                          .x_stride = x.stride,
+                          .y = nullptr,
+                          .y_stride = kOddOut,
+                          .y_bf16 = d_y_bf16.as<void>()};
+      EXPECT_FALSE(decode::RunVector(bad, nullptr).has_value());
+
+      std::vector<float> row0_ref_m1;
+      for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}}) {
+        decode::Product pf{.weight = w->weight(),
+                           .outputs = kOddOut,
+                           .x = nullptr,
+                           .rows = rows,
+                           .x_stride = k,
+                           .y = d_y_f32.as<float>(),
+                           .y_stride = kOddOut,
+                           .x_bf16 = d_x_bf16.as<void>()};
+        ASSERT_TRUE(decode::RunVector(pf, nullptr).has_value());
+        decode::Product pb = pf;
+        pb.y = nullptr;
+        pb.y_bf16 = d_y_bf16.as<void>();
+        ASSERT_TRUE(decode::RunVector(pb, nullptr).has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto got_f32 = d_y_f32.Get<float>();
+        const auto got_bf16 = d_y_bf16.Get<std::uint16_t>();
+        if (rows == 1) {
+          row0_ref_m1.assign(got_f32.begin(), got_f32.begin() + kOddOut);
+        } else {
+          // Bit-exact row-invariance for row 0 across rows 1, 2, 4.
+          EXPECT_EQ(std::memcmp(got_f32.data(), row0_ref_m1.data(), kOddOut * sizeof(float)), 0);
+        }
+        for (std::uint64_t r = 0; r < rows; ++r) {
+          for (std::uint64_t j = 0; j < kOddOut; ++j) {
+            const auto dot = DotOf(w->row(0, j), x_rounded.data() + (r * k), k);
+            const float fval = got_f32[r * kOddOut + j];
+            EXPECT_LE(std::abs(fval - dot.sum), 1e-4 * std::max(1.0, std::abs(dot.sum)))
+                << r << " " << j;
+            EXPECT_EQ(got_bf16[r * kOddOut + j], to_bf16(fval)) << r << " " << j;
+          }
+        }
+      }
+    }
+  }
+}
+
+// Regression test for ResidentRuntime::InvalidateScratchCache(): if an
+// intervening step clobbers the shared workspace after gate_up, calling
+// InvalidateScratchCache() forces down to recompute its route instead of
+// reading corrupted workspace buffers.
+TEST_F(DecodeGpuTest, ResidentRouteScratchCacheInvalidatesOnInterveningStep) {
+  namespace kg = llmp::kernels::ggml;
+  constexpr std::uint64_t kW = 128, kF = 64, kE = 4, kUsed = 2, kTokens = 20;
+  const auto gate = Upload(
+      MakeWeight(DecoderId::kAffineSplit, kW, kF, kE, rng_, false, 1, 128, 128, false, 32));
+  const auto up = Upload(
+      MakeWeight(DecoderId::kAffineSplit, kW, kF, kE, rng_, false, 1, 128, 128, false, 32));
+  const auto down = Upload(
+      MakeWeight(DecoderId::kAffineSplit, kF, kW, kE, rng_, false, 1, 128, 128, false, 32));
+  const Inputs x = MakeInputs(kTokens, kW, rng_);
+  std::vector<float> xs(kTokens * kW);
+  for (std::uint64_t t = 0; t < kTokens; ++t)
+    std::copy_n(x.row(t), kW, xs.begin() + static_cast<std::ptrdiff_t>(t * kW));
+  const Buffer d_x(xs);
+  std::vector<std::int32_t> ids(kTokens * kUsed);
+  for (std::uint64_t t = 0; t < kTokens; ++t)
+    for (std::uint64_t s = 0; s < kUsed; ++s)
+      ids[t * kUsed + s] = static_cast<std::int32_t>((t + s) % kE);
+  const Buffer d_ids(ids);
+  Buffer d_glu(kTokens * kUsed * kF * sizeof(float));
+  Buffer d_out_clean(kTokens * kUsed * kW * sizeof(float));
+  Buffer d_out_after_clobber(kTokens * kUsed * kW * sizeof(float));
+
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  const auto native = execution->Submission(stream).value();
+  auto source = decode::DecodeResidentSelectedSource().value();
+  auto launch = source->Launch(0, *execution, stream, {}).value();
+  const auto impls = source->Implementations();
+  const auto glu_it = std::ranges::find(impls, "llmp.decode.grouped_glu.affine.split",
+                                        &execution::Implementation::name);
+  const auto down_it = std::ranges::find(impls, "llmp.decode.grouped.affine.split",
+                                         &execution::Implementation::name);
+  ASSERT_NE(glu_it, impls.end());
+  ASSERT_NE(down_it, impls.end());
+
+  auto arena = kg::TensorArena::Create(32).value();
+  auto make_w = [&](const auto& uw, std::uint16_t role) {
+    kg::SelectedOperand op{};
+    op.desc.format = uw.format;
+    op.desc.nb = ir::NaturalStrides(uw.format);
+    op.expert_weight = ir::WeightRef{.stage = 0, .component = 2, .role = role, .expert_array = true};
+    for (const auto& part : uw.parts) {
+      const auto pitch = static_cast<std::int64_t>(part.bytes / kE);
+      auto* t = ggml_new_tensor_2d(arena.context(), GGML_TYPE_I8, pitch, kE);
+      kg::TensorArena::Bind(t, reinterpret_cast<std::uintptr_t>(part.address));
+      op.parts.push_back({part.role, kg::Ref(t)});
+    }
+    op.tensor = op.parts.front().tensor;
+    return op;
+  };
+  const auto op_x = SelectedActivation(arena, ir::ShapeOf({kW, kTokens}), Encoding::kF32,
+                                       GGML_TYPE_F32, d_x.as<void>());
+  const auto op_ids = SelectedActivation(arena, ir::ShapeOf({kUsed, kTokens}), Encoding::kI32,
+                                         GGML_TYPE_I32, d_ids.as<void>());
+  const auto op_glu = SelectedActivation(arena, ir::ShapeOf({kF, kUsed, kTokens}), Encoding::kF32,
+                                         GGML_TYPE_F32, d_glu.as<void>());
+  const auto op_out1 = SelectedActivation(arena, ir::ShapeOf({kW, kUsed, kTokens}), Encoding::kF32,
+                                          GGML_TYPE_F32, d_out_clean.as<void>());
+  const auto op_out2 = SelectedActivation(arena, ir::ShapeOf({kW, kUsed, kTokens}), Encoding::kF32,
+                                          GGML_TYPE_F32, d_out_after_clobber.as<void>());
+
+  ir::Node glu_node;
+  glu_node.key = ir::Fused(ir::FusedKind::kMatMulIdGlu);
+  glu_node.nsrc = 4;
+  glu_node.nout = 1;
+  const ir::MoeExpertsParams glu_p{.glu = {.kind = ir::GluKind::kSwiGlu},
+                                   .hidden = static_cast<std::uint32_t>(kF)};
+  glu_node.params = ir::ToBytes(glu_p);
+  const std::array glu_in{make_w(*gate, 8), make_w(*up, 9), op_x, op_ids};
+  const std::array glu_out{op_glu};
+  auto glu_call = source->Lower(*glu_it, glu_node, glu_in, glu_out).value();
+
+  ir::Node down_node;
+  down_node.key = ir::Primitive(ir::Op::kMatMulId);
+  down_node.nsrc = 3;
+  down_node.nout = 1;
+  const std::array down_in{make_w(*down, 10), op_glu, op_ids};
+  auto down_call1 = source->Lower(*down_it, down_node, down_in, std::array{op_out1}).value();
+  auto down_call2 = source->Lower(*down_it, down_node, down_in, std::array{op_out2}).value();
+
+  const std::uint64_t scratch = std::max(glu_call->scratch_bytes(), down_call1->scratch_bytes());
+  Buffer workspace(scratch + 256);
+  const std::uintptr_t base =
+      (reinterpret_cast<std::uintptr_t>(workspace.as<void>()) + 255U) & ~std::uintptr_t{255U};
+  const llmp::kernels::SelectedWorkspace ws{.base = base, .bytes = scratch};
+
+  auto bound_glu = glu_call->Bind(*glu_it, *launch, ws).value();
+  auto bound_down1 = down_call1->Bind(*down_it, *launch, ws).value();
+  auto bound_down2 = down_call2->Bind(*down_it, *launch, ws).value();
+
+  // 1) Adjacent gate_up -> down (uses cached route).
+  ASSERT_TRUE(bound_glu->Run(native).has_value());
+  ASSERT_TRUE(bound_down1->Run(native).has_value());
+  // 2) gate_up -> intervening workspace clobber + InvalidateScratchCache -> down.
+  ASSERT_TRUE(bound_glu->Run(native).has_value());
+  launch->InvalidateScratchCache();
+  ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(base), 0xFF, scratch,
+                            static_cast<cudaStream_t>(native.handle)),
+            cudaSuccess);
+  ASSERT_TRUE(bound_down2->Run(native).has_value());
+  ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+
+  const auto y1 = d_out_clean.Get<float>();
+  const auto y2 = d_out_after_clobber.Get<float>();
+  EXPECT_EQ(std::memcmp(y1.data(), y2.data(), y1.size() * sizeof(float)), 0);
+}
+
 }  // namespace

@@ -421,6 +421,39 @@ Status RunVector(const Product& p, Stream stream) {
   if (p.vector_mtile != 0 && p.vector_mtile != 16 && p.vector_mtile != 32) {
     return Refused(std::format("vector: vector_mtile {} (0, 16 or 32)", p.vector_mtile));
   }
+  const bool bf16_in = p.x_bf16 != nullptr;
+  const bool bf16_out = p.y_bf16 != nullptr;
+  if (bf16_in || bf16_out) {
+    const auto decoded = DecoderOf(p.weight.format);
+    if (!decoded || *decoded != DecoderId::kAffineSplit || p.rows > 4 || p.c != nullptr ||
+        !AffineDensePipeFits(*op) || (op->scale_type & kAffineScaleElement) != 2U ||
+        (op->group != 32U && op->group != 64U) || !Aligned(op->data, 16) ||
+        (op->row_bytes % 16U) != 0U) {
+      return Refused("vector: BF16 I/O requires 4-bit bias-mode BF16 affine (g=32/64, rows 1..4)");
+    }
+    if (!bf16_in || !Aligned(p.x_bf16, 16) || p.x_stride < op->k || (p.x_stride % 8U) != 0U) {
+      return Refused("vector: BF16 input is null, misaligned or strided");
+    }
+    if (bf16_out) {
+      if (!Aligned(p.y_bf16, 2) || (p.rows > 1 && p.y_stride < p.outputs)) {
+        return Refused("vector: BF16 output is misaligned or short");
+      }
+    } else if (p.y == nullptr || !Aligned(p.y, 4) || (p.rows > 1 && p.y_stride < p.outputs)) {
+      return Refused("vector: F32 output is null, misaligned or short");
+    }
+    Args a;
+    a.w = *op;
+    a.first = static_cast<std::uint32_t>(p.first);
+    a.outputs = static_cast<std::uint32_t>(p.outputs);
+    a.rows = static_cast<std::uint32_t>(p.rows);
+    a.x = nullptr;
+    a.x_bf16 = p.x_bf16;
+    a.x_stride = p.x_stride;
+    a.y = bf16_out ? nullptr : p.y;
+    a.y_bf16 = bf16_out ? p.y_bf16 : nullptr;
+    a.y_stride = p.y_stride;
+    return LauncherFor(DecoderId::kAffineSplit, Template::kVector)(a, stream);
+  }
   if (auto ok = CheckRows(p.x, p.rows, p.x_stride, op->k, p.y, p.y_stride, p.outputs); !ok) {
     return ok;
   }

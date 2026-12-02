@@ -63,6 +63,9 @@ class CompositeLaunch final : public SelectedLaunch {
       if (auto ready = child->BeforeReplay(); !ready) return ready;
     return {};
   }
+  void InvalidateScratchCache() override {
+    for (const auto& child : launches_) child->InvalidateScratchCache();
+  }
 
   SelectedLaunch& Child(std::size_t index) { return *launches_.at(index); }
   const SelectedLaunch& Child(std::size_t index) const { return *launches_.at(index); }

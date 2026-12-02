@@ -239,9 +239,16 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   g.k = g.weight.format.shape.ne[0];
   g.outputs = g.weight.format.shape.ne[1];
 
+  const bool affine_bf16_vec =
+      tmpl == Template::kVector && DecoderOf(g.weight.format) == DecoderId::kAffineSplit &&
+      !g.weight.format.params.f16_activations && !g.weight.format.params.zero_point &&
+      g.weight.format.params.bits == 4 &&
+      g.weight.format.params.scale == format::AffineScale::kBF16 &&
+      (g.weight.format.params.group == 32 || g.weight.format.params.group == 64) &&
+      (g.k % 64) == 0;
   const bool bf16_x =
       ((tmpl == Template::kDequantGemm && !g.weight.format.params.f16_activations) ||
-       tmpl == Template::kFp4GluGemm || tmpl == Template::kFp8GluGemm ||
+       affine_bf16_vec || tmpl == Template::kFp4GluGemm || tmpl == Template::kFp8GluGemm ||
        tmpl == Template::kFp8Gemm || tmpl == Template::kFp8GemmAdd) &&
       x.desc.format.encoding == format::Encoding::kBF16;
   const bool strided_head_x =
@@ -298,7 +305,13 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
                                ((DecoderOf(g.weight.format) == DecoderId::kNvfp4Split ||
                                  DecoderOf(g.weight.format) == DecoderId::kNvfp4Atoms) &&
                                 (g.k % 64) == 0));
-  const bool bf16_y = bf16_y_cutlass || bf16_y_dequant;
+  const bool bf16_y_vector =
+      affine_bf16_vec && bf16_x && y.desc.format.encoding == format::Encoding::kBF16 &&
+      g.rows >= 1 && g.rows <= 4;
+  if (affine_bf16_vec && bf16_x && (g.rows < 1 || g.rows > 4)) {
+    return Reject("affine BF16 vector product requires 1 to 4 rows");
+  }
+  const bool bf16_y = bf16_y_cutlass || bf16_y_dequant || bf16_y_vector;
   if ((!bf16_y && y.desc.format.encoding != format::Encoding::kF32) ||
       (bf16_y_cutlass && g.outputs % 8 != 0) || y.desc.format.layout != format::Layout::kDense ||
       !ir::IsContiguous(y.desc) || !y.parts.empty() ||

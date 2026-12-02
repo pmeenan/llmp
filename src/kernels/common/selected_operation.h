@@ -112,6 +112,9 @@ class SelectedLaunch {
   // capture records none, so capturability never waits for an eager run).
   // A failure that may have queued work faults the launch (kUnknown).
   virtual std::expected<void, KernelFailure> BeforeReplay() { return {}; }
+  // Invalidates transient scratch-resident state cached across adjacent calls
+  // (called on intervening non-preserving steps and at graph boundaries).
+  virtual void InvalidateScratchCache() {}
 
  private:
   const SelectedSource* owner_;
@@ -129,6 +132,10 @@ class BoundSelectedCall {
   BoundSelectedCall& operator=(BoundSelectedCall&&) = delete;
   virtual ~BoundSelectedCall() = default;
   virtual std::expected<void, KernelFailure> Run(providers::NativeStream stream) const = 0;
+  // Returns true only for calls that participate in the launch's scratch-cache
+  // protocol and manage invalidation themselves; all other steps trigger
+  // InvalidateScratchCache() before running.
+  virtual bool PreservesScratchCache() const { return false; }
 
  protected:
   BoundSelectedCall() = default;
