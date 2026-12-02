@@ -66,6 +66,7 @@
 #include "kernels/ggml/kv_fp8.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/tensors.h"
@@ -1589,6 +1590,123 @@ TEST_F(KvQuantTest, Fp8KvStoreDecodeAndFlashAttnMatchesReference) {
           for (std::int64_t cell = 0; cell < visible; ++cell) {
             const double vv = ggml_fp16_to_fp32(v_f16[N((cell * tc.kv_heads + kvh) * tc.d + j)]);
             acc += scores[N(cell)] * vv;
+          }
+          const double ref_out = denom > 0.0 ? acc / denom : 0.0;
+          const double got_out = got[N(((r * tc.heads + h) * tc.d) + j)];
+          max_attn_err = std::max(max_attn_err, std::abs(got_out - ref_out));
+        }
+      }
+    }
+    EXPECT_LT(max_attn_err, 1e-3);
+  }
+}
+
+TEST_F(KvQuantTest, QsaAttnFp8MatchesReference) {
+  struct Case {
+    std::int64_t d;
+    std::int64_t heads;
+    std::int64_t kv_heads;
+    std::int64_t cells;
+    std::int64_t rows;
+    std::int64_t kept;  // finite selected cells per row (<= row_stride)
+    std::int64_t row_stride;
+  };
+  const std::array<Case, 3> cases = {{
+      // Legacy MMA path (d == 256, heads/kv_heads <= 16), decode t=1 with split-K shares > 1.
+      {.d = 256, .heads = 16, .kv_heads = 2, .cells = 1024, .rows = 1, .kept = 240, .row_stride = 256},
+      // Legacy MMA path, multi-row t=4 with partial gather and -1 sentinels.
+      {.d = 256, .heads = 8, .kv_heads = 2, .cells = 512, .rows = 4, .kept = 73, .row_stride = 96},
+      // Generic path (d == 128).
+      {.d = 128, .heads = 8, .kv_heads = 2, .cells = 512, .rows = 2, .kept = 55, .row_stride = 64},
+  }};
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto& tc = cases[ci];
+    SCOPED_TRACE(std::format("case={} d={} heads={} kv_heads={} rows={} kept={}", ci, tc.d,
+                             tc.heads, tc.kv_heads, tc.rows, tc.kept));
+    const std::int64_t kv_width = tc.kv_heads * tc.d;
+    const auto k_src_vals = Normal(2100 + ci * 10, N(kv_width * tc.cells));
+    const auto v_src_vals = Normal(2101 + ci * 10, N(kv_width * tc.cells));
+    auto* k_src = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kv_width, tc.cells), k_src_vals);
+    auto* v_src = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kv_width, tc.cells), v_src_vals);
+    std::vector<std::int64_t> ids64(N(tc.cells));
+    for (std::int64_t i = 0; i < tc.cells; ++i) ids64[N(i)] = i;
+    auto* id_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I64, tc.cells), ids64);
+
+    const std::vector<std::byte> zeros(N(kv_width * tc.cells), std::byte{0});
+    auto* k_cache = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, kv_width, tc.cells), zeros);
+    auto* v_cache = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, kv_width, tc.cells), zeros);
+    auto* k_store = ggml_set_rows(c(), k_cache, k_src, id_t);
+    auto* v_store = ggml_set_rows(c(), v_cache, v_src, id_t);
+    TensorArena::Bind(k_store, reinterpret_cast<std::uintptr_t>(k_cache->data));
+    TensorArena::Bind(v_store, reinterpret_cast<std::uintptr_t>(v_cache->data));
+    Launched(kg::SetRowsFp8(launch(), k_store), "SetRowsFp8 K");
+    Launched(kg::SetRowsFp8(launch(), v_store), "SetRowsFp8 V");
+
+    // Decode FP8 K and V caches to F16 on GPU as exact reference values.
+    auto* k_f16_dst = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kv_width, tc.cells),
+                            std::vector<ggml_fp16_t>(N(kv_width * tc.cells), ggml_fp32_to_fp16(0)));
+    auto* v_f16_dst = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kv_width, tc.cells),
+                            std::vector<ggml_fp16_t>(N(kv_width * tc.cells), ggml_fp32_to_fp16(0)));
+    auto* k_dec = ggml_cpy(c(), k_cache, k_f16_dst);
+    auto* v_dec = ggml_cpy(c(), v_cache, v_f16_dst);
+    TensorArena::Bind(k_dec, reinterpret_cast<std::uintptr_t>(k_f16_dst->data));
+    TensorArena::Bind(v_dec, reinterpret_cast<std::uintptr_t>(v_f16_dst->data));
+    Launched(kg::KvDecodeFp8F16(launch(), k_dec), "KvDecodeFp8F16 K");
+    Launched(kg::KvDecodeFp8F16(launch(), v_dec), "KvDecodeFp8F16 V");
+    const auto k_f16 = Download<ggml_fp16_t>(k_f16_dst);
+    const auto v_f16 = Download<ggml_fp16_t>(v_f16_dst);
+
+    // Selected cell indices [row_stride, rows], -1 padded after kept.
+    std::vector<std::int32_t> idx_vals(N(tc.row_stride * tc.rows), -1);
+    std::mt19937_64 rng(2200 + ci);
+    for (std::int64_t r = 0; r < tc.rows; ++r) {
+      std::vector<std::int32_t> perm(N(tc.cells));
+      for (std::int64_t i = 0; i < tc.cells; ++i) perm[N(i)] = static_cast<std::int32_t>(i);
+      std::shuffle(perm.begin(), perm.end(), rng);
+      for (std::int64_t i = 0; i < tc.kept; ++i) {
+        idx_vals[N(r * tc.row_stride + i)] = perm[N(i)];
+      }
+    }
+    auto* idx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, tc.row_stride, tc.rows), idx_vals);
+    const auto q_vals = Normal(2102 + ci * 10, N(tc.d * tc.heads * tc.rows));
+    auto* q = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.d, tc.heads, tc.rows), q_vals);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(tc.d));
+    auto* out = Place(kg::QsaAttn(c(), q, k_cache, v_cache, idx, scale),
+                      std::vector<float>(N(tc.d * tc.heads * tc.rows), 0.0F));
+    ASSERT_TRUE(kg::CheckQsaAttn(out).has_value());
+    Launched(kg::RunQsaAttn(launch(), out), "RunQsaAttn FP8");
+    const auto got = Download<float>(out);
+
+    const std::int64_t gqa = tc.heads / tc.kv_heads;
+    double max_attn_err = 0.0;
+    for (std::int64_t r = 0; r < tc.rows; ++r) {
+      for (std::int64_t h = 0; h < tc.heads; ++h) {
+        const std::int64_t kvh = h / gqa;
+        const float* qr = q_vals.data() + ((r * tc.heads + h) * tc.d);
+        std::vector<double> scores(N(tc.kept), -std::numeric_limits<double>::infinity());
+        double m = -std::numeric_limits<double>::infinity();
+        for (std::int64_t i = 0; i < tc.kept; ++i) {
+          const std::int32_t cell = idx_vals[N(r * tc.row_stride + i)];
+          double dot = 0.0;
+          for (std::int64_t j = 0; j < tc.d; ++j) {
+            const double kv = ggml_fp16_to_fp32(k_f16[N((cell * tc.kv_heads + kvh) * tc.d + j)]);
+            dot += static_cast<double>(qr[j]) * kv;
+          }
+          const double sc = dot * static_cast<double>(scale);
+          scores[N(i)] = sc;
+          m = std::max(m, sc);
+        }
+        double denom = 0.0;
+        for (std::int64_t i = 0; i < tc.kept; ++i) {
+          scores[N(i)] = std::exp(scores[N(i)] - m);
+          denom += scores[N(i)];
+        }
+        for (std::int64_t j = 0; j < tc.d; ++j) {
+          double acc = 0.0;
+          for (std::int64_t i = 0; i < tc.kept; ++i) {
+            const std::int32_t cell = idx_vals[N(r * tc.row_stride + i)];
+            const double vv = ggml_fp16_to_fp32(v_f16[N((cell * tc.kv_heads + kvh) * tc.d + j)]);
+            acc += scores[N(i)] * vv;
           }
           const double ref_out = denom > 0.0 ? acc / denom : 0.0;
           const double got_out = got[N(((r * tc.heads + h) * tc.d) + j)];

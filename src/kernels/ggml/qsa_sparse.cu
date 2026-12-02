@@ -21,6 +21,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1030,7 +1031,13 @@ constexpr std::size_t kAttnShared =
 // warp occupancy and cp.async/MMA issue bandwidth per shared-memory tile.
 // Both warps sum the partial QK^T scores in fixed warp order (warp 0 + warp 1)
 // so online softmax and PV remain deterministic bit for bit.
-template <bool kQuantized>
+enum class QsaKvMode { kF16, kQ8_0, kFp8 };
+
+__device__ __forceinline__ std::uint32_t PackHalf2Raw(__half2_raw h) {
+  return static_cast<std::uint32_t>(h.x) | (static_cast<std::uint32_t>(h.y) << 16);
+}
+
+template <QsaKvMode kMode>
 __global__ void __launch_bounds__(64)
     QsaAttnKernel(const float* __restrict__ q, const char* __restrict__ k,
                   const char* __restrict__ v, std::int64_t kv_row_bytes, int cells,
@@ -1091,6 +1098,7 @@ __global__ void __launch_bounds__(64)
   float m1 = -INFINITY;
   float l0 = 0.0f;
   float l1 = 0.0f;
+  constexpr bool kAsyncF16 = (kMode == QsaKvMode::kF16);
   const std::int64_t head_offset = static_cast<std::int64_t>(kh) * kHead;
   // Two warps cooperatively gather 16 rows (warp 0: even rows, warp 1: odd rows).
   const auto gather = [&](int c, __half* buf, const char* base) {
@@ -1099,7 +1107,7 @@ __global__ void __launch_bounds__(64)
     for (int i = warp; i < kGather; i += kAttnWarps) {
       const int cell = __shfl_sync(kFull, mine, i);
       const bool valid = cell >= 0 && cell < cells;
-      if constexpr (kQuantized) {
+      if constexpr (kMode == QsaKvMode::kQ8_0) {
         uint4 packed{0, 0, 0, 0};
         if (valid) {
           const auto* b = reinterpret_cast<const block_q8_0*>(
@@ -1113,6 +1121,21 @@ __global__ void __launch_bounds__(64)
           packed.w = PackHalf2(static_cast<float>(qs[6]) * d, static_cast<float>(qs[7]) * d);
         }
         *reinterpret_cast<uint4*>(buf + (i * kAttnStride) + (lane * 8)) = packed;
+      } else if constexpr (kMode == QsaKvMode::kFp8) {
+        uint4 packed{0, 0, 0, 0};
+        if (valid) {
+          const uint2 raw = *reinterpret_cast<const uint2*>(
+              base + (static_cast<std::int64_t>(cell) * kv_row_bytes) + head_offset + (lane * 8));
+          packed.x = PackHalf2Raw(
+              __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(raw.x), __NV_E4M3));
+          packed.y = PackHalf2Raw(
+              __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(raw.x >> 16), __NV_E4M3));
+          packed.z = PackHalf2Raw(
+              __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(raw.y), __NV_E4M3));
+          packed.w = PackHalf2Raw(
+              __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(raw.y >> 16), __NV_E4M3));
+        }
+        *reinterpret_cast<uint4*>(buf + (i * kAttnStride) + (lane * 8)) = packed;
       } else {
         const auto* base_f16 = reinterpret_cast<const __half*>(base);
         CopyAsync16(buf + (i * kAttnStride) + (lane * 8),
@@ -1123,7 +1146,7 @@ __global__ void __launch_bounds__(64)
                     valid);
       }
     }
-    if constexpr (!kQuantized) {
+    if constexpr (kAsyncF16) {
       CopyCommit();
     }
   };
@@ -1139,7 +1162,7 @@ __global__ void __launch_bounds__(64)
       break;
     }
     const bool more = c + 1 < c1 && list[(c + 1) * kGather] >= 0;
-    if constexpr (!kQuantized) {
+    if constexpr (kAsyncF16) {
       CopyWait<1>();  // this gather's K (its V may still be in flight)
     }
     __syncthreads();
@@ -1232,7 +1255,7 @@ __global__ void __launch_bounds__(64)
     }
     const std::uint32_t pa[4] = {PackHalf2(p[0][0], p[0][1]), PackHalf2(p[0][2], p[0][3]),
                                  PackHalf2(p[1][0], p[1][1]), PackHalf2(p[1][2], p[1][3])};
-    if constexpr (!kQuantized) {
+    if constexpr (kAsyncF16) {
       if (more) {
         CopyWait<1>();  // this gather's V (the next K may still be in flight)
       } else {
@@ -1253,7 +1276,7 @@ __global__ void __launch_bounds__(64)
       gather(c + 1, vbuf, v);
     }
   }
-  if constexpr (!kQuantized) {
+  if constexpr (kAsyncF16) {
     CopyWait<0>();
   }
   ggml_cuda_pdl_lc();
@@ -1339,7 +1362,7 @@ __global__ void __launch_bounds__(kHead)
   out[(((static_cast<std::int64_t>(r) * heads) + q) * kHead) + col] = l > 0.0f ? acc / l : 0.0f;
 }
 
-template <bool kQuantized>
+template <QsaKvMode kMode>
 __global__ void __launch_bounds__(32)
     QsaAttnGenericKernel(const float* __restrict__ q, const char* __restrict__ k,
                          const char* __restrict__ v, std::int64_t kv_row_bytes, int cells,
@@ -1393,11 +1416,17 @@ __global__ void __launch_bounds__(32)
       for (int col = lane; col < d; col += 32) {
         const float qv = __half2float(__float2half(qrow[col] * scale));
         float k_val = 0.0f;
-        if constexpr (kQuantized) {
+        if constexpr (kMode == QsaKvMode::kQ8_0) {
           const auto* b = reinterpret_cast<const block_q8_0*>(
                               k + (static_cast<std::int64_t>(cell) * kv_row_bytes)) +
                           (static_cast<std::int64_t>(kh) * (d / 32)) + (col / 32);
           k_val = static_cast<float>(b->qs[col % 32]) * __half2float(b->d);
+        } else if constexpr (kMode == QsaKvMode::kFp8) {
+          const auto raw = static_cast<std::uint8_t>(
+              k[(static_cast<std::int64_t>(cell) * kv_row_bytes) +
+                (static_cast<std::int64_t>(kh) * d) + col]);
+          const __half_raw hr = __nv_cvt_fp8_to_halfraw(raw, __NV_E4M3);
+          k_val = __half2float(*reinterpret_cast<const __half*>(&hr));
         } else {
           const auto* k_row =
               reinterpret_cast<const __half*>(k + (static_cast<std::int64_t>(cell) * kv_row_bytes));
@@ -1417,11 +1446,17 @@ __global__ void __launch_bounds__(32)
       m = n_m;
       for (int col = lane; col < d; col += 32) {
         float v_val = 0.0f;
-        if constexpr (kQuantized) {
+        if constexpr (kMode == QsaKvMode::kQ8_0) {
           const auto* b = reinterpret_cast<const block_q8_0*>(
                               v + (static_cast<std::int64_t>(cell) * kv_row_bytes)) +
                           (static_cast<std::int64_t>(kh) * (d / 32)) + (col / 32);
           v_val = static_cast<float>(b->qs[col % 32]) * __half2float(b->d);
+        } else if constexpr (kMode == QsaKvMode::kFp8) {
+          const auto raw = static_cast<std::uint8_t>(
+              v[(static_cast<std::int64_t>(cell) * kv_row_bytes) +
+                (static_cast<std::int64_t>(kh) * d) + col]);
+          const __half_raw hr = __nv_cvt_fp8_to_halfraw(raw, __NV_E4M3);
+          v_val = __half2float(*reinterpret_cast<const __half*>(&hr));
         } else {
           const auto* v_row =
               reinterpret_cast<const __half*>(v + (static_cast<std::int64_t>(cell) * kv_row_bytes));
@@ -1714,14 +1749,21 @@ std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor
           dim3(static_cast<unsigned>(items)), dim3(kAttnWarps * 32), kAttnShared, context.stream());
       if (k->type == GGML_TYPE_Q8_0) {
         ggml_cuda_kernel_launch(
-            QsaAttnKernel<true>, attn_params, static_cast<const float*>(node->src[0]->data),
+            QsaAttnKernel<QsaKvMode::kQ8_0>, attn_params, static_cast<const float*>(node->src[0]->data),
+            static_cast<const char*>(k->data), static_cast<const char*>(node->src[2]->data),
+            static_cast<std::int64_t>(k->nb[1]), static_cast<int>(k->ne[1]),
+            static_cast<const std::int32_t*>(node->src[3]->data), row, out, partial, heads,
+            kv_heads, shares, LlmpOpFloat(node, 4));
+      } else if (k->type == GGML_TYPE_I8) {
+        ggml_cuda_kernel_launch(
+            QsaAttnKernel<QsaKvMode::kFp8>, attn_params, static_cast<const float*>(node->src[0]->data),
             static_cast<const char*>(k->data), static_cast<const char*>(node->src[2]->data),
             static_cast<std::int64_t>(k->nb[1]), static_cast<int>(k->ne[1]),
             static_cast<const std::int32_t*>(node->src[3]->data), row, out, partial, heads,
             kv_heads, shares, LlmpOpFloat(node, 4));
       } else {
         ggml_cuda_kernel_launch(
-            QsaAttnKernel<false>, attn_params, static_cast<const float*>(node->src[0]->data),
+            QsaAttnKernel<QsaKvMode::kF16>, attn_params, static_cast<const float*>(node->src[0]->data),
             static_cast<const char*>(k->data), static_cast<const char*>(node->src[2]->data),
             static_cast<std::int64_t>(k->nb[1]), static_cast<int>(k->ne[1]),
             static_cast<const std::int32_t*>(node->src[3]->data), row, out, partial, heads,
@@ -1736,14 +1778,21 @@ std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor
     } else {
       const std::int64_t generic_items = static_cast<std::int64_t>(t) * heads * shares;
       if (k->type == GGML_TYPE_Q8_0) {
-        QsaAttnGenericKernel<true>
+        QsaAttnGenericKernel<QsaKvMode::kQ8_0>
+            <<<static_cast<unsigned>(generic_items), 32, 0, context.stream()>>>(
+                static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
+                static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
+                static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data),
+                row, out, partial, heads, kv_heads, shares, d, LlmpOpFloat(node, 4));
+      } else if (k->type == GGML_TYPE_I8) {
+        QsaAttnGenericKernel<QsaKvMode::kFp8>
             <<<static_cast<unsigned>(generic_items), 32, 0, context.stream()>>>(
                 static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
                 static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
                 static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data),
                 row, out, partial, heads, kv_heads, shares, d, LlmpOpFloat(node, 4));
       } else {
-        QsaAttnGenericKernel<false>
+        QsaAttnGenericKernel<QsaKvMode::kF16>
             <<<static_cast<unsigned>(generic_items), 32, 0, context.stream()>>>(
                 static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
                 static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),

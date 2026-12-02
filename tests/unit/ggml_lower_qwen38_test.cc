@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "compiler_inventory.h"
+#include "components/state_encoding.h"
 #include "components/step.h"
 #include "engine/component_source.h"
 #include "execution/registry.h"
@@ -4842,4 +4843,103 @@ TEST(GgmlLowerQwen38Test, AssignLanesSupportsDualStreamRegionWhenExplicitlyTagge
     if (has0 && has1) saw_dual = true;
   }
   EXPECT_TRUE(saw_dual);
+}
+
+TEST(GgmlLowerQwen38Test, QsaFp8KvLowersDenseAndSparseSteps) {
+  const ex::Registry registry = PlanningRegistry();
+  const Import& im = ImportOf(fx::Form::kGguf);
+  sp::ModelSpec fp8_spec = *im.spec;
+  const auto budget = co::KvCacheEncodingBytes(fp8_spec, llmp::format::Encoding::kF8E4M3);
+  ASSERT_TRUE(budget.has_value()) << budget.error();
+  const auto applied =
+      co::ApplyKvCacheEncoding(fp8_spec, llmp::format::Encoding::kF8E4M3, *budget);
+  ASSERT_TRUE(applied.has_value()) << applied.error();
+
+  // Verify -50% KV cache cell footprint on QSA layers compared to F16 default.
+  const auto f16_layout = co::StageLayoutUniform(*im.spec, 0, kContext, kMaxRows, kExtent);
+  const auto fp8_layout = co::StageLayoutUniform(fp8_spec, 0, kContext, kMaxRows, kExtent);
+  ASSERT_TRUE(f16_layout.has_value()) << f16_layout.error();
+  ASSERT_TRUE(fp8_layout.has_value()) << fp8_layout.error();
+  ASSERT_EQ(f16_layout->items.size(), fp8_layout->items.size());
+  bool saw_kv = false;
+  for (std::size_t i = 0; i < f16_layout->items.size(); ++i) {
+    const auto& f16_c = f16_layout->items[i].contract;
+    const auto& fp8_c = fp8_layout->items[i].contract;
+    if (f16_c.kind == md::StateKind::kKv) {
+      saw_kv = true;
+      EXPECT_EQ(fp8_c.encoding, llmp::format::Encoding::kF8E4M3);
+      EXPECT_EQ(fp8_c.cell_bytes * 2, f16_c.cell_bytes);
+    }
+  }
+  ASSERT_TRUE(saw_kv);
+
+  const std::vector<std::span<const co::BoundTensor>> tables{im.source.tensors};
+  const std::vector<const md::StateLayoutDerived*> stages{&*fp8_layout};
+  const auto plan_and_check = [&](const pl::StepShape& shape, bool want_vec_fp8,
+                                  bool want_kv_decode, bool want_qsa_attn) {
+    auto step = co::BuildStep(fp8_spec, 0, shape,
+                              {.tensors = tables.at(0),
+                               .state = &*fp8_layout,
+                               .stages = stages,
+                               .artifacts = tables},
+                              {.narrow = !pl::Disabled(im.policy, "narrow_final")});
+    ASSERT_TRUE(step.has_value()) << step.error();
+    std::vector<ir::TensorId> staged;
+    for (const co::StepInput& in : step->inputs) {
+      if (in.kind != co::InputKind::kCellPositions) staged.push_back(in.tensor);
+    }
+    pl::PlanOptions opts{.capturable = true,
+                         .staged = staged,
+                         .written = &kg::WrittenBytes,
+                         .within = &kg::WithinRoot,
+                         .shape = &shape};
+    auto plan = pl::Plan(step->graph.Clone(), registry, Gb10(), im.policy, std::move(opts));
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    bool has_set_fp8 = false;
+    bool has_vec_fp8 = false;
+    bool has_kv_decode = false;
+    bool has_qsa_attn = false;
+    for (const auto& s : plan->steps) {
+      const std::string_view name = registry.at(s.implementation).name;
+      if (name == "llmp.set_rows.fp8") has_set_fp8 = true;
+      if (name == "llmp.flash_attn_ext.vec_fp8") has_vec_fp8 = true;
+      if (name == "llmp.kv_decode.fp8_f16") has_kv_decode = true;
+      if (name == "llmp.qsa.topk_attn") has_qsa_attn = true;
+    }
+    EXPECT_TRUE(has_set_fp8);
+    EXPECT_EQ(has_vec_fp8, want_vec_fp8);
+    EXPECT_EQ(has_kv_decode, want_kv_decode);
+    EXPECT_EQ(has_qsa_attn, want_qsa_attn);
+  };
+
+  // Non-selecting decode (read_cells <= budget + ratio - 1): direct FP8 vector attention.
+  plan_and_check({.stage = 0,
+                  .phase = pl::Phase::kDecode,
+                  .segments = {{.slot = 0,
+                                .rows = 1,
+                                .past = 16,
+                                .read_cells = 256,
+                                .outputs = 1,
+                                .want_head = true}}},
+                 /*want_vec_fp8=*/true, /*want_kv_decode=*/false, /*want_qsa_attn=*/false);
+  // Non-selecting prefill (rows > 1): transient FP8 -> F16 decode for Tensor-Core FA2.
+  plan_and_check({.stage = 0,
+                  .phase = pl::Phase::kPrefill,
+                  .segments = {{.slot = 0,
+                                .rows = 32,
+                                .past = 0,
+                                .read_cells = 256,
+                                .outputs = 1,
+                                .want_head = true}}},
+                 /*want_vec_fp8=*/false, /*want_kv_decode=*/true, /*want_qsa_attn=*/false);
+  // Selecting decode (read_cells > budget + ratio - 1): direct FP8 llmp.qsa.attn.
+  plan_and_check({.stage = 0,
+                  .phase = pl::Phase::kDecode,
+                  .segments = {{.slot = 0,
+                                .rows = 1,
+                                .past = 4095,
+                                .read_cells = 4096,
+                                .outputs = 1,
+                                .want_head = true}}},
+                 /*want_vec_fp8=*/false, /*want_kv_decode=*/false, /*want_qsa_attn=*/true);
 }

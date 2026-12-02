@@ -5335,16 +5335,19 @@ std::expected<void, KernelFailure> CheckQsaAttn(const ggml_tensor* node) {
     return Rejected("F32 queries [d, heads, t], packed and aligned");
   }
   const bool q8 = k->type == GGML_TYPE_Q8_0;
+  const bool fp8 = k->type == GGML_TYPE_I8;
   const std::size_t unit = ggml_type_size(k->type);
   const std::size_t row_bytes = ggml_row_size(k->type, d * kv_heads);
-  const std::size_t align = !q8 && legacy_mma ? 16 : 2;
+  const std::size_t align = fp8 ? (legacy_mma ? 8 : 1) : (!q8 && legacy_mma ? 16 : 2);
   for (const ggml_tensor* cache : {k, v}) {
-    if (cache->type != k->type || (cache->type != GGML_TYPE_F16 && cache->type != GGML_TYPE_Q8_0) ||
+    if (cache->type != k->type ||
+        (cache->type != GGML_TYPE_F16 && cache->type != GGML_TYPE_Q8_0 &&
+         cache->type != GGML_TYPE_I8) ||
         cache->ne[0] != d * kv_heads || cache->ne[1] < 1 || cache->ne[2] != 1 ||
         cache->ne[3] != 1 || cache->nb[0] != unit || cache->nb[1] < row_bytes ||
         cache->nb[1] % align != 0 || !Aligned(cache, align) ||
         std::cmp_greater(cache->ne[1], kInt32Max)) {
-      return Rejected("F16 or Q8_0 caches [d · kv heads, cells], rows aligned");
+      return Rejected("F16, Q8_0 or E4M3 (I8) caches [d · kv heads, cells], rows aligned");
     }
   }
   if (k->nb[1] != v->nb[1]) {

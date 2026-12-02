@@ -961,9 +961,12 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
       const ir::TensorDesc& root = p_.tensor(p_.root(t));
       const bool q8 =
           td.format.encoding == Encoding::kQ8_0 && root.format.encoding == Encoding::kQ8_0;
-      const std::uint64_t head_bytes = q8 ? (td.ne(0) / 32) * 34 : td.ne(0) * 2;
+      const bool fp8 =
+          td.format.encoding == Encoding::kF8E4M3 && root.format.encoding == Encoding::kF8E4M3;
+      const std::uint64_t unit = q8 ? 34 : (fp8 ? 1 : 2);
+      const std::uint64_t head_bytes = q8 ? (td.ne(0) / 32) * 34 : (fp8 ? td.ne(0) : td.ne(0) * 2);
       return stored(t, segment, id) && td.view_offset == 0 && td.ne(3) == 1 &&
-             root.ne(0) == td.ne(0) * td.ne(2) && std::cmp_equal(td.nb[0], q8 ? 34 : 2) &&
+             root.ne(0) == td.ne(0) * td.ne(2) && std::cmp_equal(td.nb[0], unit) &&
              td.nb[1] == root.nb[1] && td.nb[2] == head_bytes;
     };
     // Selection consumes the current block state, regardless of how its values

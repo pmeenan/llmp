@@ -80,7 +80,7 @@ using format::Encoding;
 constexpr std::array<std::string_view, 3> kPlacements{"none", "pre", "sandwich"};
 constexpr std::array<std::string_view, 2> kIndexers{"fused", "split"};
 constexpr std::array<std::string_view, 2> kRollbacks{"snapshot", "truncate"};
-constexpr std::array<std::string_view, 2> kKvEncodings{"f16", "q8_0"};
+constexpr std::array<std::string_view, 3> kKvEncodings{"f16", "q8_0", "fp8"};
 
 constexpr std::array kParams{
     kNormZeroCentered,
@@ -179,6 +179,13 @@ struct Dims {
 };
 Dims DimsOf(const Instance& in) {
   const Params& p = in.params;
+  const std::string_view kv_enc_name = p.Name("kv_encoding");
+  Encoding kv_enc = Encoding::kF16;
+  if (kv_enc_name == "q8_0") {
+    kv_enc = Encoding::kQ8_0;
+  } else if (kv_enc_name == "fp8") {
+    kv_enc = Encoding::kF8E4M3;
+  }
   Dims d{.width = in.stage.width,
          .heads = static_cast<std::uint64_t>(p.Int("heads")),
          .kvh = static_cast<std::uint64_t>(p.Int("kv_heads")),
@@ -195,7 +202,7 @@ Dims DimsOf(const Instance& in) {
          .eps = F32(p.Real("eps")),
          .base = F32(p.Real("rope_base")),
          .context = in.stage.context,
-         .kv_encoding = p.Name("kv_encoding") == "q8_0" ? Encoding::kQ8_0 : Encoding::kF16,
+         .kv_encoding = kv_enc,
          .placement = p.Name("placement")};
   const auto s = p.Ints("rope_sections");
   for (std::size_t i = 0; i < s.size() && i < 4; ++i)
@@ -209,6 +216,10 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const Dims d = DimsOf(in);
   if (d.kv_encoding == Encoding::kQ8_0 && (d.d != 64 && d.d != 256 && d.d != 512)) {
     return std::unexpected("quantized KV requires head_dim 64, 256, or 512");
+  }
+  if (d.kv_encoding == Encoding::kF8E4M3 &&
+      (d.d != 64 && d.d != 128 && d.d != 256 && d.d != 512)) {
+    return std::unexpected("FP8 KV requires head_dim 64, 128, 256, or 512");
   }
   if (d.heads % d.kvh != 0) return std::unexpected("heads are not a multiple of kv_heads");
   if (in.params.Ints("rope_sections").size() != 4) return std::unexpected("four rope sections");
@@ -506,10 +517,15 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     }
     b.SetOwner(static_cast<std::uint8_t>(s));
     const ir::TensorId queries = EmitSegmentQueries(b, q, d.d, d.heads, seg, /*elide_single=*/one);
-    const ir::TensorId keys_view =
-        EmitKvCacheView(b, f.State(s, kCacheK), d.d, d.kvh, read, /*direct_3d_f16=*/true);
-    const ir::TensorId values_view =
-        EmitKvCacheView(b, f.State(s, kCacheV), d.d, d.kvh, read, /*direct_3d_f16=*/true);
+    // When not selecting, multi-row attention decodes FP8 KV to F16 for
+    // Tensor-Core FA2; single-row decode reads FP8 directly via
+    // llmp.flash_attn_ext.vec_fp8. When selecting, llmp.qsa.attn reads FP8
+    // directly for both single-row and multi-row steps.
+    const bool decode_f16 = d.kv_encoding == Encoding::kF8E4M3 && !Selects(d, read) && seg.rows > 1;
+    const ir::TensorId keys_view = EmitKvCacheView(b, f.State(s, kCacheK), d.d, d.kvh, read,
+                                                   /*direct_3d_f16=*/true, 0, decode_f16);
+    const ir::TensorId values_view = EmitKvCacheView(b, f.State(s, kCacheV), d.d, d.kvh, read,
+                                                     /*direct_3d_f16=*/true, 0, decode_f16);
     outputs.push_back(EmitSegmentAttention(b, queries, keys_view, values_view, attn_mask, {},
                                            params, d.d, d.heads, seg.rows));
     b.SetJoined();

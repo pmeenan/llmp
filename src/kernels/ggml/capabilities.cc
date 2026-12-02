@@ -567,12 +567,12 @@ constexpr std::array<Rule, 3> kHeadGateRules = {
 constexpr std::array<Rule, 2> kQsaPoolRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kBf16, .layouts = kDense}}};
-constexpr std::array kF16Q8 = {Encoding::kF16, Encoding::kQ8_0};
+constexpr std::array kF16Q8Fp8 = {Encoding::kF16, Encoding::kQ8_0, Encoding::kF8E4M3};
 constexpr std::array kDenseGgml = {Layout::kDense, Layout::kGgmlBlocks};
 constexpr std::array<Rule, 5> kQsaAttnRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
-     {.operand = 1, .encodings = kF16Q8, .layouts = kDenseGgml},
-     {.operand = 2, .encodings = kF16Q8, .layouts = kDenseGgml},
+     {.operand = 1, .encodings = kF16Q8Fp8, .layouts = kDenseGgml},
+     {.operand = 2, .encodings = kF16Q8Fp8, .layouts = kDenseGgml},
      {.operand = 3, .encodings = kF32, .layouts = kDense},
      {.operand = 4, .encodings = kBf16, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kSelectedRouteRules = {
@@ -5192,7 +5192,8 @@ bool AcceptsQsaAttention(const ex::CapabilityQuery& q) {
   if (!Built(q) || !p || !Has(q, 8) || !std::isfinite(p->attn.scale) || p->attn.softcap != 0.0F ||
       p->attn.max_bias != 0.0F || p->attn.window != 0 || p->attn.sinks || !k_op || !v_op ||
       k_op->encoding != v_op->encoding || k_op->layout != v_op->layout ||
-      (k_op->encoding == Encoding::kF16 && k_op->layout != Layout::kDense) ||
+      ((k_op->encoding == Encoding::kF16 || k_op->encoding == Encoding::kF8E4M3) &&
+       k_op->layout != Layout::kDense) ||
       (k_op->encoding == Encoding::kQ8_0 && k_op->layout != Layout::kGgmlBlocks))
     return false;
   const std::uint64_t d = Ne(q, 0, 0);
@@ -5241,10 +5242,17 @@ bool AcceptsQsaAttention(const ex::CapabilityQuery& q) {
       cells != Ne(q, 4, 1) * p->ratio || cells > static_cast<std::uint64_t>(INT32_MAX) ||
       Ne(q, 1, 2) != kv || Ne(q, 2, 2) != kv || Ne(q, 1, 3) != 1 || Ne(q, 2, 3) != 1)
     return false;
-  const std::uint64_t cache_align = (legacy_mma && k_op->encoding == Encoding::kF16) ? 16 : 2;
+  const std::uint64_t cache_align =
+      (k_op->encoding == Encoding::kF8E4M3)
+          ? (legacy_mma ? 8 : 1)
+          : ((legacy_mma && k_op->encoding == Encoding::kF16) ? 16 : 2);
   if (!KnownAligned(*k_op, cache_align) || !KnownAligned(*v_op, cache_align)) return false;
-  const std::uint64_t unit = k_op->encoding == Encoding::kQ8_0 ? 34 : 2;
-  const std::uint64_t head_bytes = k_op->encoding == Encoding::kQ8_0 ? (d / 32) * 34 : d * 2;
+  const std::uint64_t unit =
+      k_op->encoding == Encoding::kQ8_0 ? 34 : (k_op->encoding == Encoding::kF8E4M3 ? 1 : 2);
+  const std::uint64_t head_bytes =
+      k_op->encoding == Encoding::kQ8_0
+          ? (d / 32) * 34
+          : (k_op->encoding == Encoding::kF8E4M3 ? d : d * 2);
   for (const ex::OperandFormat* cache : {k_op, v_op}) {
     if (!cache->memory) continue;
     if (cache->memory->view_offset != 0 || cache->memory->nb[0] != unit ||
