@@ -217,6 +217,14 @@ approaches where models are already bandwidth-saturated. Every optimization
 lands in shared components, patterns, or kernels (D-107) and defaults to
 enabled across its valid architectural domain (Rule 11).
 
+**Exit criterion (owner direction, 2026-12-01 & 2026-12-02):** **Optimize until
+genuine diminishing returns — never stop early at bare `1.000×` parity.**
+Continue pushing GPU utilization, LPDDR5X bandwidth saturation, cross-op
+register/SMEM value reuse, and generalizing static limits into explicit
+device/shape/budget-derived calculations (plus bounded in-memory startup
+micro-tuning) across all major shared formats (GGUF, NVFP4, MXFP8, EXL3, MLX)
+until remaining hardware-roofline headroom is genuinely marginal.
+
 **Status (2026-12-02):** **99 / 101** approved entries D-142 `kQualified`, **2** `kSlower`,
 **0** `kUnmeasured` across all four tables in `src/runtime/approvals.cc` (LLMs &
 embeddings 73/75 [2 `kSlower`: `qwen3.8-flash-next-mlx`,
@@ -225,8 +233,8 @@ up from M3.5 exit's 87/101 (`9` `kSlower`, `5` `kUnmeasured`) after qualifying 1
 M3.7 (`nemotron-3-super-120b-a12b-nvfp4`, `nemotron-3.5-lightning-30b-a3b-nvfp4`,
 `qwen3.8-flash-next-modelopt`, `qwen2.5-0.5b-instruct-exl3-4.0bpw`, `mtp-gemma-4-26b-a4b-it`,
 `mtp-gemma-4-31b-it`, `qwen3-tts-12hz-1.7b-base`, all 4 Gemma-4 QAT vision encoders, and
-`inkling2-mini-vision-bf16`; [m37-roofline](experiments/m37-roofline/)). 31+ implementation
-commits (`d2a3e3c2`–`d05af4b7`) have landed across W1–W7 (summary in
+`inkling2-mini-vision-bf16`; [m37-roofline](experiments/m37-roofline/)). **53** implementation
+commits (`d2a3e3c2`–`0429ac4a`) have landed across W1–W8 (summary in
 [optimization-inventory.md](optimization-inventory.md#m37-hardware-roofline-optimizations-2026-12-01--2026-12-02)):
 - **W1 progress:** GGUF `MXFP4`/`NVFP4` MoE compact/pair/`GluPair` + F8 `occ=2` (`3f2b6d74`, `glm-4.7-flash-mxfp4_moe` `pf8k +8.99%`), low-bit MoE `GluPair`/`Prequant` up to `E=1024` (`c026befd`, `glm-4.7-flash-q4_k_m` `pf8k +6.50%`) and all 9 remaining MMQ types (`0abdf4af`, `glm-4.7-flash-q8_0` `+3.89%`, `kimi-linear-48b-q8_0` `+2.04%`), custom Blackwell `sm_121a` `cp.async` INT8 MMA for `Q4_K`/`Q8_0` (`b30c60c0`, `qwen3.8-27b-q4_k_m` `+8.8%`, `glm-4.7-flash-q4_k_m` `+4.4%`, `gemma-4-12b-q8_0` `+1.9%`), EXL3 MoE MCG `M32/64` & `128×128×32` 3-stage GEMM (`acbc8c8b`, Gemma-4 26B EXL3 `pf +8.4%–10.8%`) + 2-CTA/SM `FSTAGE_1BAR` prefill (`a8e24ad3`, `mistral-small-4-119b-exl3-2.03bpw` `4k_c1_prefill +6.08%`), fused MXFP8 MoE + `kGateUp` scale-atoms relayout (`3f65dfa5`, `inkling-2-mini` `pf8k +2.51%`), NVFP4 MoE `QuantizeRows`/`GluQuantizeRows` vectorization (`c30ad441`), uniform W8A8 FP8 `ScaleGranularityN=16` (`27d32518`, `nemotron-3.5-lightning-30b` `pf8k +48.85%`), Gemma-4 `prefill_chunk` cap lift (`31d30871`, 31B `+37.1%`, 26B `+9.2%`), Inkling-2-Mini 8K chunk + tiled `DualGate` (`e4bad1ec`, `pf8k +9.36%`), MLX `kStages=2` (`a38d7df8`), `GdnChunkedKernel` `-9.1%` (`7fc8fe00`), `qwen4exp` 8K prefill chunk + rounded-only `HcMixBf16` + state-aware PLE residency (`d05af4b7`, `qwen3.8-flash-next-mlx` `pf8k +17.5%` to `2364 tok/s`), and `max_prefill_capture_rows=512` (`569a9b8a`, `-2.435 s` / `-181 MiB`). Open: close `qwen3.8-flash-next-mlx` ABBA vs TensorFold.
 - **W2 progress:** EXL3 PDL decode chain + Blackwell 0-SMEM 2/3-bit wide-GEMV fallback (`acbc8c8b`, `mistral-small-4-119b-exl3-2.03bpw` dec `+1.69%`), plus fused gate+up coop decode and `HALF=true` wide GEMV (`a8e24ad3`, `mistral-small-4-119b-exl3-2.03bpw` `1k_c4_decode +8.35%`).
