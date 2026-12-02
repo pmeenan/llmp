@@ -373,11 +373,11 @@ struct CapabilityQuery {
   std::uint32_t multiprocessors = 0;
   std::uint32_t max_blocks_per_sm = 0;
   std::uint64_t l2_cache_bytes = 0;
-  double peak_bw_gbps = 0.0;
-  double peak_bf16_tops = 0.0;
-  double peak_fp8_tops = 0.0;
-  double peak_int8_tops = 0.0;
-  double peak_fp4_tops = 0.0;
+  float peak_bw_gbps = 0.0f;
+  float peak_bf16_tops = 0.0f;
+  float peak_fp8_tops = 0.0f;
+  float peak_int8_tops = 0.0f;
+  float peak_fp4_tops = 0.0f;
   bool automatic_fusion = false;
   std::span<const std::string> preferred{};
 };

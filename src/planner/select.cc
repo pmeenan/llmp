@@ -749,11 +749,11 @@ std::vector<std::size_t> SelectionView::ForOperands(
       .multiprocessors = device_.multiprocessors,
       .max_blocks_per_sm = device_.max_blocks_per_sm,
       .l2_cache_bytes = device_.l2_cache_bytes,
-      .peak_bw_gbps = device_.peak_bw_gbps,
-      .peak_bf16_tops = device_.peak_bf16_tops,
-      .peak_fp8_tops = device_.peak_fp8_tops,
-      .peak_int8_tops = device_.peak_int8_tops,
-      .peak_fp4_tops = device_.peak_fp4_tops,
+      .peak_bw_gbps = static_cast<float>(device_.peak_bw_gbps),
+      .peak_bf16_tops = static_cast<float>(device_.peak_bf16_tops),
+      .peak_fp8_tops = static_cast<float>(device_.peak_fp8_tops),
+      .peak_int8_tops = static_cast<float>(device_.peak_int8_tops),
+      .peak_fp4_tops = static_cast<float>(device_.peak_fp4_tops),
       .automatic_fusion = automatic_fusion,
       .preferred = device_.preferred};
   if (inspect) {
