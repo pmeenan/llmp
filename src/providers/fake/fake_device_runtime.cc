@@ -140,7 +140,30 @@ std::expected<DeviceFacts, DeviceStatus> QueryDeviceFacts(int ordinal) {
   if (ordinal != 0) {
     return Failed(RuntimeError::kNoDevice);
   }
-  return DeviceFacts{.architecture = 0, .unified = Settings().unified};
+  DeviceFacts facts{.architecture = 0, .unified = Settings().unified};
+  constexpr std::string_view kFakeUuid = "00000000000000000000000000000000";
+  std::copy_n(kFakeUuid.data(), kFakeUuid.size(), facts.uuid.begin());
+  facts.uuid[kFakeUuid.size()] = '\0';
+  return facts;
+}
+
+std::expected<KernelResourceFacts, DeviceStatus> QueryKernelResourceFacts(
+    const void* func, int block_size, std::size_t /*dynamic_smem_bytes*/, int device_ordinal) {
+  if (func == nullptr || block_size <= 0 || device_ordinal != 0) {
+    return Failed(RuntimeError::kInvalidValue);
+  }
+  return KernelResourceFacts{
+      .num_regs = 32,
+      .static_smem = 0,
+      .local_spill_bytes = 0,
+      .active_blocks_per_sm = 2,
+      .wave_blocks = 2,
+  };
+}
+
+const void* BuiltinProbeKernelSymbol() {
+  static constexpr int kDummy = 0;
+  return &kDummy;
 }
 
 std::expected<DeviceMemoryInfo, DeviceStatus> QueryDeviceMemory() {

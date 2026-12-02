@@ -334,6 +334,11 @@ struct TunedShape {
   // Codebook-based weights require an exact codebook qualification; absence
   // qualifies only weights whose format uses no codebook.
   std::optional<format::Codebook> weight_codebook{};
+  // Optional weight encoding match (e.g. quantized block formats sharing K/N).
+  std::optional<format::Encoding> weight_encoding{};
+  // True when a live device micro-benchmark proved this implementation beats
+  // the analytical default for this shape; promotes it above static heuristics.
+  bool measured_winner = false;
   bool operator==(const TunedShape&) const = default;
 };
 
@@ -366,9 +371,22 @@ struct CapabilityQuery {
   std::string_view device_class{};
   std::string_view device_model{};
   std::uint32_t multiprocessors = 0;
+  std::uint32_t max_blocks_per_sm = 0;
+  std::uint64_t l2_cache_bytes = 0;
+  double peak_bw_gbps = 0.0;
+  double peak_bf16_tops = 0.0;
+  double peak_fp8_tops = 0.0;
+  double peak_int8_tops = 0.0;
+  double peak_fp4_tops = 0.0;
   bool automatic_fusion = false;
   std::span<const std::string> preferred{};
 };
+
+// Whether a TunedShape entry matches `implementation` and `query`.
+bool MatchesTunedShape(const TunedShape& t, std::string_view implementation,
+                       const CapabilityQuery& query);
+// Whether `query.tuned` contains a live-measured winner for `implementation`.
+bool HasMeasuredWinner(const CapabilityQuery& query, std::string_view implementation);
 
 // One compiled implementation of an operation, as its module declares it.
 // Its identity is every field (D-053: source, revision, build flags,

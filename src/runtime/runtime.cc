@@ -108,6 +108,9 @@ std::expected<Options, std::string> ParseArguments(std::span<const std::string_v
         return std::unexpected(command.error());
       }
       command->serving.debug_plans |= options.command.serving.debug_plans;
+      if (!options.command.serving.autotune) {
+        command->serving.autotune = false;
+      }
       options.command = std::move(*command);
       break;
     }
@@ -115,6 +118,10 @@ std::expected<Options, std::string> ParseArguments(std::span<const std::string_v
       options.help = true;
     } else if (arg == "--debug-plans") {
       options.command.serving.debug_plans = true;
+    } else if (arg == "--autotune") {
+      options.command.serving.autotune = true;
+    } else if (arg == "--no-autotune") {
+      options.command.serving.autotune = false;
     } else if (arg == "--config" || arg == "--anchor") {
       if (i + 1 >= args.size() || args[i + 1].empty()) {
         return std::unexpected(std::format("{} needs a path", arg));

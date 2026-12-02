@@ -269,6 +269,28 @@ class StagedStepSource final : public StepSource {
   planner::PlanKey key_;
 };
 
+// Estimated CTA and L2 working-set metrics for a concurrent branch region.
+struct BranchOverlapMetrics {
+  std::uint64_t cta_a = 0;
+  std::uint64_t cta_b = 0;
+  std::uint64_t working_set_bytes = 0;
+};
+
+// Decides whether two concurrent branches should overlap on separate lanes
+// given the device's SM count, per-SM occupancy ceiling, and L2 cache size:
+// overlap when both fit in one wave (cta_a + cta_b <= wave_blocks), or at
+// least one branch under-fills the device (min(cta_a, cta_b) < sm_count) while
+// the larger branch fits within one wave (max(cta_a, cta_b) <= wave_blocks),
+// and the combined activation working set fits in L2 (when L2 size is known).
+bool ShouldOverlapBranchRegion(const planner::DeviceFacts& device,
+                               const BranchOverlapMetrics& metrics);
+
+// Estimates BranchOverlapMetrics for a contiguous span of nodes in `graph`
+// belonging to one branch region at the given `rows`.
+BranchOverlapMetrics EstimateBranchRegionMetrics(const ir::Graph& graph,
+                                                 std::span<const std::uint32_t> node_indices,
+                                                 std::uint32_t rows);
+
 }  // namespace llmp::engine
 
 #endif  // LLMP_ENGINE_COMPONENT_SOURCE_H_

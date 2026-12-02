@@ -416,6 +416,9 @@ std::expected<ExecutionContract, std::string> ExecutionContract::Create(
           !stage.registry->Find(tune.implementation) ||
           (tune.output_encoding &&
            std::ranges::find(format::Encodings(), *tune.output_encoding,
+                             &format::EncodingInfo::id) == format::Encodings().end()) ||
+          (tune.weight_encoding &&
+           std::ranges::find(format::Encodings(), *tune.weight_encoding,
                              &format::EncodingInfo::id) == format::Encodings().end())) {
         return std::unexpected("execution compatibility has an invalid immutable tuning key");
       }
@@ -429,6 +432,9 @@ std::expected<ExecutionContract, std::string> ExecutionContract::Create(
       if (tune.weight_codebook) hash.Number(static_cast<std::uint8_t>(*tune.weight_codebook));
       hash.Number(tune.output_encoding.has_value());
       if (tune.output_encoding) hash.Number(static_cast<std::uint16_t>(*tune.output_encoding));
+      hash.Number(tune.weight_encoding.has_value());
+      if (tune.weight_encoding) hash.Number(static_cast<std::uint16_t>(*tune.weight_encoding));
+      hash.Number(tune.measured_winner);
     }
     hash.Digest(stage.backend.recipe);
     hash.Digest(stage.backend.build);

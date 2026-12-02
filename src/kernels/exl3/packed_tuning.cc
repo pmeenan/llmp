@@ -427,16 +427,32 @@ bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int rows, int k, int n,
 
 std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook codebook, int rows,
                                        int k, int n, int bits, int narrow_coresident,
-                                       int wide_coresident, bool half_bit) {
+                                       int wide_coresident, bool half_bit,
+                                       std::optional<bool> tuned_prefer_gemv) {
   if (!GemvRateCompiled(codebook, bits, half_bit) || rows < 1 || rows > kGemvMaxRows ||
       k < kHadamardBlock || n < kHadamardBlock || (k % kHadamardBlock) != 0 ||
       (n % kHadamardBlock) != 0) {
     return std::nullopt;
   }
+  if (tuned_prefer_gemv.has_value() && !*tuned_prefer_gemv) {
+    return std::nullopt;
+  }
   const auto cc = UpstreamCcClass(static_cast<int>(arch / 10), static_cast<int>(arch % 10));
-  if (const auto upstream = UpstreamGemvPlan(cc, rows, k, n, bits, UpstreamCodebook(codebook),
-                                             narrow_coresident, wide_coresident, half_bit);
-      upstream && !DeviceDeclinesGemv(arch, bits, rows, k, n, *upstream)) {
+  const auto upstream = UpstreamGemvPlan(cc, rows, k, n, bits, UpstreamCodebook(codebook),
+                                         narrow_coresident, wide_coresident, half_bit);
+  if (tuned_prefer_gemv.has_value() && *tuned_prefer_gemv) {
+    if (upstream) return upstream;
+    if (wide_coresident > 0 && n >= GemvColumns(1)) {
+      const int groups = n / GemvColumns(1);
+      return GemvPlan{.config = 1, .blocks = std::min(groups, wide_coresident)};
+    }
+    if (narrow_coresident > 0 && n >= GemvColumns(0)) {
+      const int groups = n / GemvColumns(0);
+      return GemvPlan{.config = 0, .blocks = std::min(groups, narrow_coresident)};
+    }
+    return std::nullopt;
+  }
+  if (upstream && !DeviceDeclinesGemv(arch, bits, rows, k, n, *upstream)) {
     return upstream;
   }
   if (arch >= 120 && !half_bit && (bits == 2 || bits == 4) && k >= 8192 && (n % 512) != 0 &&

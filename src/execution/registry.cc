@@ -237,30 +237,40 @@ bool Tuned(const Implementation& implementation, const CapabilityQuery& q) {
   if (!implementation.capability) return false;
   return !implementation.capability->needs_tuning ||
          std::ranges::any_of(q.tuned, [&](const TunedShape& t) {
-           return t.implementation == implementation.name &&
-                  (t.all_rows ? t.rows == 1 && q.rows > 0 : t.rows == q.rows) && t.k == q.k &&
-                  t.n == q.n &&
-                  (!t.weight_codebook || format::IsValidCodebook(*t.weight_codebook)) &&
-                  std::ranges::all_of(
-                      q.operands,
-                      [&](const auto& o) {
-                        return o.operand != 0 ||
-                               (format::CodebookOf(o.encoding, o.params) ==
-                                    t.weight_codebook.value_or(format::Codebook::kNone) &&
-                                (t.weight_bits == 0 || o.params.k_bits == t.weight_bits));
-                      }) &&
-                  ((!t.weight_codebook && t.weight_bits == 0) ||
-                   std::ranges::any_of(q.operands, [](const auto& o) { return o.operand == 0; })) &&
-                  (!t.output_encoding ||
-                   (std::ranges::any_of(
-                        q.operands, [](const auto& o) { return o.operand == kOutputOperand; }) &&
-                    std::ranges::all_of(q.operands, [&](const auto& o) {
-                      return o.operand != kOutputOperand || o.encoding == *t.output_encoding;
-                    })));
+           return MatchesTunedShape(t, implementation.name, q);
          });
 }
 
 }  // namespace
+
+bool MatchesTunedShape(const TunedShape& t, std::string_view implementation,
+                       const CapabilityQuery& q) {
+  return t.implementation == implementation &&
+         (t.all_rows ? t.rows == 1 && q.rows > 0 : t.rows == q.rows) && t.k == q.k &&
+         t.n == q.n && (!t.weight_codebook || format::IsValidCodebook(*t.weight_codebook)) &&
+         std::ranges::all_of(
+             q.operands,
+             [&](const auto& o) {
+               return o.operand != 0 ||
+                      (format::CodebookOf(o.encoding, o.params) ==
+                           t.weight_codebook.value_or(format::Codebook::kNone) &&
+                       (t.weight_bits == 0 || o.params.k_bits == t.weight_bits) &&
+                       (!t.weight_encoding || o.encoding == *t.weight_encoding));
+             }) &&
+         ((!t.weight_codebook && t.weight_bits == 0 && !t.weight_encoding) ||
+          std::ranges::any_of(q.operands, [](const auto& o) { return o.operand == 0; })) &&
+         (!t.output_encoding ||
+          (std::ranges::any_of(q.operands, [](const auto& o) { return o.operand == kOutputOperand; }) &&
+           std::ranges::all_of(q.operands, [&](const auto& o) {
+             return o.operand != kOutputOperand || o.encoding == *t.output_encoding;
+           })));
+}
+
+bool HasMeasuredWinner(const CapabilityQuery& query, std::string_view implementation) {
+  return std::ranges::any_of(query.tuned, [&](const TunedShape& t) {
+    return t.measured_winner && MatchesTunedShape(t, implementation, query);
+  });
+}
 
 bool Expands(const Capability& c, const CapabilityQuery& q) {
   bool expands = c.expansion == Expansion::kTransientWorkspace;
@@ -586,6 +596,9 @@ RankedCandidate RankCandidate(const Registry& registry, const CapabilityQuery& q
   std::uint64_t measured_rank = ~std::uint64_t{0};
   if (rank != query.measured.end()) {
     measured_rank = std::uint64_t{rank->rank};
+  } else if (HasMeasuredWinner(query, implementation.name)) {
+    // Live device-measured winner overrides static DeviceRank and analytical heuristics.
+    measured_rank = std::uint64_t{1} << 31U;
   } else if (device_rank) {
     measured_rank = (std::uint64_t{1} << 32U) + *device_rank;
   }

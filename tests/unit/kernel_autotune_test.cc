@@ -1,0 +1,308 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "runtime/kernel_autotune.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "base/sha256.h"
+#include "engine/component_source.h"
+#include "execution/registry.h"
+#include "format/encoding.h"
+#include "format/layout.h"
+#include "ir/graph.h"
+#include "ir/op.h"
+#include "planner/plan.h"
+#include "planner/policy.h"
+#include "planner/select.h"
+#include "providers/device_runtime.h"
+#include "providers/fake/fake_device_runtime.h"
+#include "runtime/runtime.h"
+
+namespace llmp::runtime {
+namespace {
+
+base::Sha256Digest DigestOf(std::string_view text) {
+  base::Sha256 h;
+  h.Update(text);
+  return h.Finish();
+}
+
+execution::Registry MakeTestMatMulRegistry() {
+  static constexpr std::array<format::Encoding, 1> kF16 = {format::Encoding::kF16};
+  static constexpr std::array<format::Encoding, 1> kF32 = {format::Encoding::kF32};
+  static constexpr std::array<format::Layout, 1> kDense = {format::Layout::kDense};
+  static constexpr std::array<execution::OperandRule, 3> kRules = {{
+      {.operand = 0, .encodings = kF16, .layouts = kDense},
+      {.operand = 1, .encodings = kF32, .layouts = kDense},
+      {.operand = execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
+  }};
+
+  std::vector<execution::Implementation> impls;
+  impls.push_back(execution::Implementation{
+      .name = "test.matmul.default",
+      .operation = ir::Primitive(ir::Op::kMatMul),
+      .source = "test",
+      .revision = "rev1",
+      .build = "build1",
+      .variant = "default",
+      .version = 1,
+      .capability = execution::Capability{
+          .op = ir::Primitive(ir::Op::kMatMul),
+          .operands = kRules,
+          .rung = execution::Rung::kNative,
+          .priority = 10,
+      },
+  });
+  impls.push_back(execution::Implementation{
+      .name = "test.matmul.fast_alt",
+      .operation = ir::Primitive(ir::Op::kMatMul),
+      .source = "test",
+      .revision = "rev1",
+      .build = "build1",
+      .variant = "alt",
+      .version = 1,
+      .capability = execution::Capability{
+          .op = ir::Primitive(ir::Op::kMatMul),
+          .operands = kRules,
+          .rung = execution::Rung::kNative,
+          .priority = 5,
+      },
+  });
+  auto reg = execution::Registry::Create(std::move(impls));
+  EXPECT_TRUE(reg.has_value());
+  return std::move(*reg);
+}
+
+TEST(KernelAutotuneTest, ThresholdAndSelectionOverride) {
+  const auto registry = MakeTestMatMulRegistry();
+  planner::DeviceFacts device{.device_class = "sm_121", .arch = 121, .multiprocessors = 48};
+  const planner::Policy policy{};
+  const planner::SelectionView selection(registry, device, policy, false, false);
+
+  std::vector<AutotuneShapeCandidate> shapes = {
+      AutotuneShapeCandidate{
+          .op = ir::Primitive(ir::Op::kMatMul),
+          .weight_encoding = format::Encoding::kF16,
+          .weight_layout = format::Layout::kDense,
+          .input_encoding = format::Encoding::kF32,
+          .input_layout = format::Layout::kDense,
+          .output_encoding = format::Encoding::kF32,
+          .output_layout = format::Layout::kDense,
+          .k = 4096,
+          .n = 4096,
+      },
+  };
+
+  int timer_calls = 0;
+  const CandidateTimer timer = [&](std::string_view impl, const AutotuneShapeCandidate&,
+                                   std::uint64_t rows) -> std::expected<double, std::string> {
+    ++timer_calls;
+    if (impl == "test.matmul.default") return 1.000;
+    if (rows == 1) return 0.980;  // 1.020x (< 1.03x threshold -> rejected)
+    if (rows == 4) return 0.900;  // 1.111x (>= 1.03x threshold -> accepted)
+    return 1.100;                 // slower -> rejected
+  };
+
+  AutotuneOptions opts;
+  opts.rows_to_tune = {1, 4, 8};
+  opts.min_speedup = 1.03;
+
+  auto run1 = RunStartupAutotune(selection, shapes, timer, opts);
+  ASSERT_TRUE(run1.has_value());
+  EXPECT_EQ(run1->shapes_tested, 3U);
+  EXPECT_EQ(run1->winners_found, 1U);
+  ASSERT_EQ(run1->tuned.size(), 1U);
+  EXPECT_EQ(run1->tuned.shapes()[0].implementation, "test.matmul.fast_alt");
+  EXPECT_EQ(run1->tuned.shapes()[0].rows, 4U);
+  EXPECT_TRUE(run1->tuned.shapes()[0].measured_winner);
+  EXPECT_GT(timer_calls, 0);
+
+  // Repeated in-memory run is deterministic and requires no disk state.
+  auto run2 = RunStartupAutotune(selection, shapes, timer, opts);
+  ASSERT_TRUE(run2.has_value());
+  ASSERT_EQ(run2->tuned.size(), 1U);
+  EXPECT_EQ(run2->tuned.shapes()[0], run1->tuned.shapes()[0]);
+
+  // Feeding tuned winners into DeviceFacts promotes fast_alt above default at M=4,
+  // while M=1 keeps the analytical default.
+  device.tuned.assign(run1->tuned.shapes().begin(), run1->tuned.shapes().end());
+  const planner::SelectionView tuned_selection(registry, device, policy, false, false);
+
+  auto query_first = [&](std::uint64_t rows) {
+    ir::TensorDesc w{};
+    w.format = {.encoding = format::Encoding::kF16,
+                .layout = format::Layout::kDense,
+                .shape = format::Shape{.ne = {4096, 4096, 1, 1}, .rank = 2}};
+    ir::TensorDesc x{};
+    x.format = {.encoding = format::Encoding::kF32,
+                .layout = format::Layout::kDense,
+                .shape = format::Shape{.ne = {4096, rows, 1, 1}, .rank = 2}};
+    ir::TensorDesc y{};
+    y.format = {.encoding = format::Encoding::kF32,
+                .layout = format::Layout::kDense,
+                .shape = format::Shape{.ne = {4096, rows, 1, 1}, .rank = 2}};
+    const std::array<const ir::TensorDesc*, 2> srcs = {&w, &x};
+    const std::array<const ir::TensorDesc*, 1> outs = {&y};
+    const auto cands = tuned_selection.Candidates(ir::Primitive(ir::Op::kMatMul), srcs, outs);
+    EXPECT_FALSE(cands.empty());
+    return registry.at(cands.front()).name;
+  };
+  EXPECT_EQ(query_first(1), "test.matmul.default");
+  EXPECT_EQ(query_first(4), "test.matmul.fast_alt");
+}
+
+TEST(KernelAutotuneTest, OwnedDeviceFactsAndPlanKeyDeterminism) {
+  planner::DeviceFacts facts{
+      .device_class = "sm_121",
+      .arch = 121,
+      .multiprocessors = 48,
+      .regs_per_sm = 65536,
+      .shared_mem_per_sm = 102400,
+      .shared_mem_per_block_optin = 101376,
+      .max_threads_per_sm = 1536,
+      .max_blocks_per_sm = 24,
+      .l2_cache_bytes = std::uint64_t{24} << 20U,
+      .peak_bw_gbps = 273.0,
+      .peak_bf16_tops = 118.0,
+      .peak_fp8_tops = 236.0,
+      .peak_int8_tops = 236.0,
+      .peak_fp4_tops = 472.0,
+  };
+  execution::TunedShape win{};
+  win.implementation = "test.matmul.fast_alt";
+  win.rows = 4;
+  win.k = 4096;
+  win.n = 4096;
+  win.weight_encoding = format::Encoding::kF16;
+  win.measured_winner = true;
+  facts.tuned.push_back(win);
+
+  auto bound = planner::OwnedDeviceFacts::Bound(facts);
+  ASSERT_TRUE(bound.has_value());
+  auto owned_a = planner::OwnedDeviceFacts::Create(facts, *bound);
+  auto owned_b = planner::OwnedDeviceFacts::Create(facts, *bound);
+  ASSERT_TRUE(owned_a.has_value());
+  ASSERT_TRUE(owned_b.has_value());
+  EXPECT_EQ(owned_a->facts().l2_cache_bytes, facts.l2_cache_bytes);
+  EXPECT_EQ(owned_a->facts().regs_per_sm, 65536U);
+  EXPECT_DOUBLE_EQ(owned_a->facts().peak_bw_gbps, 273.0);
+  EXPECT_EQ(owned_a->facts().tuned, owned_b->facts().tuned);
+
+  // PlanKey is deterministic for identical inputs.
+  const auto key1 = planner::KeyOf(DigestOf("spec"), planner::StepShape{}, planner::Policy{});
+  const auto key2 = planner::KeyOf(DigestOf("spec"), planner::StepShape{}, planner::Policy{});
+  EXPECT_EQ(key1, key2);
+  EXPECT_EQ(execution::HashOf(key1), execution::HashOf(key2));
+}
+
+TEST(KernelAutotuneTest, BranchOverlapSaturationGb10VsRtx3080Ti) {
+  const planner::DeviceFacts gb10{
+      .device_class = "sm_121",
+      .arch = 121,
+      .multiprocessors = 48,
+      .max_blocks_per_sm = 24,
+      .l2_cache_bytes = std::uint64_t{24} << 20U,
+  };
+  const planner::DeviceFacts rtx3080ti{
+      .device_class = "sm_86",
+      .arch = 86,
+      .multiprocessors = 80,
+      .max_blocks_per_sm = 16,
+      .l2_cache_bytes = std::uint64_t{6} << 20U,
+  };
+
+  // Small decode branches under-fill both GPUs -> overlap on both.
+  const engine::BranchOverlapMetrics small{.cta_a = 32, .cta_b = 32, .working_set_bytes = 256 << 10};
+  EXPECT_TRUE(engine::ShouldOverlapBranchRegion(gb10, small));
+  EXPECT_TRUE(engine::ShouldOverlapBranchRegion(rtx3080ti, small));
+
+  // Medium branches (64 CTAs each):
+  // - GB10 (48 SMs, wave 96): min(64,64) >= 48 and 128 > 96 -> saturated, no overlap.
+  // - RTX 3080 Ti (80 SMs, wave 160): min(64,64) < 80 and 128 <= 160 -> overlaps.
+  const engine::BranchOverlapMetrics medium{
+      .cta_a = 64, .cta_b = 64, .working_set_bytes = 1U << 20U};
+  EXPECT_FALSE(engine::ShouldOverlapBranchRegion(gb10, medium));
+  EXPECT_TRUE(engine::ShouldOverlapBranchRegion(rtx3080ti, medium));
+
+  // Asymmetric MoE at rows=4 (88 CTAs routed + 44 CTAs dense FFN, e.g. Gemma-4 26B):
+  // min(88,44) < 48 and max(88,44) <= 96 -> overlaps on both GB10 and RTX 3080 Ti.
+  const engine::BranchOverlapMetrics moe_rows4{
+      .cta_a = 88, .cta_b = 44, .working_set_bytes = 1U << 20U};
+  EXPECT_TRUE(engine::ShouldOverlapBranchRegion(gb10, moe_rows4));
+  EXPECT_TRUE(engine::ShouldOverlapBranchRegion(rtx3080ti, moe_rows4));
+
+  // Saturated MoE at rows=8/16 (176..352 CTAs routed + 44 CTAs dense FFN):
+  // routed branch already spans multiple waves on GB10 (wave 96) -> no overlap on GB10.
+  const engine::BranchOverlapMetrics moe_c2{
+      .cta_a = 176, .cta_b = 44, .working_set_bytes = 2U << 20U};
+  EXPECT_FALSE(engine::ShouldOverlapBranchRegion(gb10, moe_c2));
+  const engine::BranchOverlapMetrics moe_c4{
+      .cta_a = 352, .cta_b = 44, .working_set_bytes = 4U << 20U};
+  EXPECT_FALSE(engine::ShouldOverlapBranchRegion(gb10, moe_c4));
+
+  // Asymmetric MoE (128 CTAs routed + 16 CTAs shared expert):
+  // - GB10 (wave 96): routed branch exceeds 1 wave -> no overlap.
+  // - RTX 3080 Ti (wave 160): 128 + 16 = 144 <= 160 -> overlaps.
+  const engine::BranchOverlapMetrics moe_small_shared{
+      .cta_a = 128, .cta_b = 16, .working_set_bytes = 2U << 20U};
+  EXPECT_FALSE(engine::ShouldOverlapBranchRegion(gb10, moe_small_shared));
+  EXPECT_TRUE(engine::ShouldOverlapBranchRegion(rtx3080ti, moe_small_shared));
+
+  // Large working set (8 MiB): exceeds RTX 3080 Ti 6 MiB L2, fits GB10 24 MiB L2.
+  const engine::BranchOverlapMetrics large_ws{
+      .cta_a = 32, .cta_b = 32, .working_set_bytes = 8U << 20U};
+  EXPECT_TRUE(engine::ShouldOverlapBranchRegion(gb10, large_ws));
+  EXPECT_FALSE(engine::ShouldOverlapBranchRegion(rtx3080ti, large_ws));
+}
+
+TEST(KernelAutotuneTest, PeakRooflineEstimationAndFakeDeviceTiming) {
+  const double gb10_bw = providers::EstimatePeakBandwidthGbps(12, 1, 0, 0, true);
+  EXPECT_NEAR(gb10_bw, 273.0, 1.0);
+  const auto gb10_tops = providers::EstimatePeakTops(12, 1, 48, 2400000);
+  EXPECT_GT(gb10_tops.bf16, 100.0);
+  EXPECT_GT(gb10_tops.fp8, gb10_tops.bf16);
+  EXPECT_GT(gb10_tops.fp4, gb10_tops.fp8);
+
+  const double rtx_bw = providers::EstimatePeakBandwidthGbps(8, 6, 9501000, 384, false);
+  EXPECT_GT(rtx_bw, 900.0);
+  const auto rtx_tops = providers::EstimatePeakTops(8, 6, 80, 1665000);
+  EXPECT_GT(rtx_tops.bf16, 60.0);
+  EXPECT_DOUBLE_EQ(rtx_tops.fp4, 0.0);
+
+  auto dev = providers::OpenDevice(0);
+  ASSERT_TRUE(dev.has_value());
+  auto stream = dev->execution->CreateStream();
+  ASSERT_TRUE(stream.has_value());
+  int launches = 0;
+  auto elapsed = TimeOnDeviceStream(*dev->execution, *stream, 1, 4,
+                                    [&](providers::NativeStream) -> std::expected<void, std::string> {
+                                      ++launches;
+                                      return {};
+                                    });
+  ASSERT_TRUE(elapsed.has_value());
+  EXPECT_EQ(launches, 5);
+  EXPECT_GE(*elapsed, 0.0);
+  EXPECT_TRUE(dev->execution->DestroyStream(*stream).has_value());
+}
+
+TEST(KernelAutotuneTest, CliToggleParsing) {
+  const std::array<std::string_view, 1> off = {"--no-autotune"};
+  auto parsed_off = ParseArguments(off);
+  ASSERT_TRUE(parsed_off.has_value());
+  EXPECT_FALSE(parsed_off->command.serving.autotune);
+
+  const std::array<std::string_view, 1> on = {"--autotune"};
+  auto parsed_on = ParseArguments(on);
+  ASSERT_TRUE(parsed_on.has_value());
+  EXPECT_TRUE(parsed_on->command.serving.autotune);
+}
+
+}  // namespace
+}  // namespace llmp::runtime

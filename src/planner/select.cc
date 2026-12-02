@@ -56,6 +56,9 @@ std::expected<std::uint64_t, std::string> OwnedDeviceFacts::Bound(const DeviceFa
         (tune.weight_codebook && !format::IsValidCodebook(*tune.weight_codebook)) ||
         (tune.output_encoding &&
          std::ranges::find(format::Encodings(), *tune.output_encoding, &format::EncodingInfo::id) ==
+             format::Encodings().end()) ||
+        (tune.weight_encoding &&
+         std::ranges::find(format::Encodings(), *tune.weight_encoding, &format::EncodingInfo::id) ==
              format::Encodings().end()))
       return std::unexpected("owned device facts have an invalid tuning key");
     for (std::size_t j = 0; j < i; ++j) {
@@ -64,7 +67,9 @@ std::expected<std::uint64_t, std::string> OwnedDeviceFacts::Bound(const DeviceFa
           before.k == tune.k && before.n == tune.n &&
           before.output_encoding == tune.output_encoding &&
           before.weight_bits == tune.weight_bits && before.all_rows == tune.all_rows &&
-          before.weight_codebook == tune.weight_codebook)
+          before.weight_codebook == tune.weight_codebook &&
+          before.weight_encoding == tune.weight_encoding &&
+          before.measured_winner == tune.measured_winner)
         return std::unexpected("owned device facts repeat a tuning key");
     }
     if (!add(tune.implementation.size()) || !add(1))
@@ -92,6 +97,17 @@ std::expected<OwnedDeviceFacts, std::string> OwnedDeviceFacts::Create(const Devi
                     .features = facts.features,
                     .device_model = facts.device_model,
                     .multiprocessors = facts.multiprocessors,
+                    .regs_per_sm = facts.regs_per_sm,
+                    .shared_mem_per_sm = facts.shared_mem_per_sm,
+                    .shared_mem_per_block_optin = facts.shared_mem_per_block_optin,
+                    .max_threads_per_sm = facts.max_threads_per_sm,
+                    .max_blocks_per_sm = facts.max_blocks_per_sm,
+                    .l2_cache_bytes = facts.l2_cache_bytes,
+                    .peak_bw_gbps = facts.peak_bw_gbps,
+                    .peak_bf16_tops = facts.peak_bf16_tops,
+                    .peak_fp8_tops = facts.peak_fp8_tops,
+                    .peak_int8_tops = facts.peak_int8_tops,
+                    .peak_fp4_tops = facts.peak_fp4_tops,
                     .preferred = facts.preferred};
   storage->facts.tuned.reserve(facts.tuned.size());
   for (std::size_t i = 0; i < facts.tuned.size(); ++i) {
@@ -731,6 +747,13 @@ std::vector<std::size_t> SelectionView::ForOperands(
       .device_class = device_.device_class,
       .device_model = device_.device_model,
       .multiprocessors = device_.multiprocessors,
+      .max_blocks_per_sm = device_.max_blocks_per_sm,
+      .l2_cache_bytes = device_.l2_cache_bytes,
+      .peak_bw_gbps = device_.peak_bw_gbps,
+      .peak_bf16_tops = device_.peak_bf16_tops,
+      .peak_fp8_tops = device_.peak_fp8_tops,
+      .peak_int8_tops = device_.peak_int8_tops,
+      .peak_fp4_tops = device_.peak_fp4_tops,
       .automatic_fusion = automatic_fusion,
       .preferred = device_.preferred};
   if (inspect) {

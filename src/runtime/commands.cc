@@ -201,6 +201,14 @@ std::expected<CommandOptions, std::string> ParseCommand(std::string_view name,
       o.serving.debug_plans = true;
       continue;
     }
+    if (a == "--autotune") {
+      o.serving.autotune = true;
+      continue;
+    }
+    if (a == "--no-autotune") {
+      o.serving.autotune = false;
+      continue;
+    }
     if (a == "--plain") {
       o.serving.plain = true;
       continue;

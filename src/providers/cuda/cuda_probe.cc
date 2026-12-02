@@ -20,6 +20,7 @@
 #include "platform/host_probe.h"
 #include "providers/cuda/cuda_facts.h"
 #include "providers/device_probe.h"
+#include "providers/device_runtime.h"
 
 #ifndef LLMP_CUDA_ARCHITECTURES
 #error "the build defines LLMP_CUDA_ARCHITECTURES (src/providers/cuda/CMakeLists.txt)"
@@ -124,6 +125,37 @@ CudaDeviceFacts ProbeDevice(int ordinal) {
   std::size_t bytes = 0;
   if (cuDeviceTotalMem(&bytes, device) == CUDA_SUCCESS) {
     facts.memory_bytes = bytes;
+  }
+  facts.multiprocessors = Attribute(device, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT);
+  facts.regs_per_sm = Attribute(device, CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR);
+  facts.shared_mem_per_sm =
+      Attribute(device, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR);
+  facts.shared_mem_per_block_optin =
+      Attribute(device, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN);
+  facts.max_threads_per_sm = Attribute(device, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR);
+  facts.max_blocks_per_sm = Attribute(device, CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR);
+  if (const auto l2 = Attribute(device, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE); l2 && *l2 > 0) {
+    facts.l2_cache_bytes = static_cast<std::uint64_t>(*l2);
+  }
+  const auto clock_khz = Attribute(device, CU_DEVICE_ATTRIBUTE_CLOCK_RATE);
+  const auto mem_clock_khz = Attribute(device, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE);
+  const auto bus_width = Attribute(device, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH);
+  facts.peak_bw_gbps = EstimatePeakBandwidthGbps(
+      facts.major, facts.minor, mem_clock_khz.value_or(0), bus_width.value_or(0),
+      facts.integrated.value_or(false));
+  const PeakTops tops =
+      EstimatePeakTops(facts.major, facts.minor, facts.multiprocessors.value_or(0),
+                       clock_khz.value_or(0));
+  facts.peak_bf16_tops = tops.bf16;
+  facts.peak_fp8_tops = tops.fp8;
+  facts.peak_int8_tops = tops.int8;
+  facts.peak_fp4_tops = tops.fp4;
+  CUuuid uuid{};
+  if (cuDeviceGetUuid(&uuid, device) == CUDA_SUCCESS) {
+    facts.uuid.reserve(32);
+    for (const char byte : uuid.bytes) {
+      facts.uuid += std::format("{:02x}", static_cast<unsigned char>(byte));
+    }
   }
   if (facts.vmm == true) {
     facts.device_local = Granularity(CU_MEM_LOCATION_TYPE_DEVICE, device);

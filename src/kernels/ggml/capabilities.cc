@@ -1017,7 +1017,9 @@ bool UsesWideQ6KMma(const ex::CapabilityQuery& q) {
          (q.n % 16) == 0 && q.k <= 8192;
 }
 
-bool AcceptsMmvq(const ex::CapabilityQuery& q) { return Built(q) && Routed(q); }
+bool AcceptsMmvq(const ex::CapabilityQuery& q) {
+  return Built(q) && (Routed(q) || (ex::HasMeasuredWinner(q, "ggml.mul_mat.mmvq") && q.rows <= 8));
+}
 // A D-092 exact verify's products (lower.cc lowers them through
 // llmp.mul_mat*.mmvq_rows and llmp.mul_mat.mmvf_rows, each column with the
 // one-column launch's arithmetic): requested only by a row-invariant plan,
@@ -1026,7 +1028,9 @@ bool AcceptsQuantRows(const ex::CapabilityQuery& q) {
   return q.row_invariant && Built(q) && q.rows >= 1 &&
          q.rows <= static_cast<std::uint64_t>(kRowInvariantColumns);
 }
-bool AcceptsMmq(const ex::CapabilityQuery& q) { return Built(q) && !Routed(q); }
+bool AcceptsMmq(const ex::CapabilityQuery& q) {
+  return Built(q) && (!Routed(q) || ex::HasMeasuredWinner(q, "ggml.mul_mat.mmq"));
+}
 bool AcceptsFloatProduct(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
   return Built(q) && (!p || p->hint == ir::ProductHint::kNone);
@@ -5715,7 +5719,9 @@ bool VecQGluFormula(const ex::CapabilityQuery& q) {
 // ggml.mul_mat.mmq outside the MMVQ row band (Routed(q), up to 8 rows on GB10;
 // routed experts in AcceptsVecQRouted use up to kVecQMaxRoutedTokens = 32).
 bool AcceptsVecQ(const ex::CapabilityQuery& q) {
-  return VecQ(q) && VecQGluFormula(q) && Routed(q) && q.rows >= 1 && q.rows <= MaxVecQRows(q);
+  return VecQ(q) && VecQGluFormula(q) &&
+         (Routed(q) || ex::HasMeasuredWinner(q, "llmp.vecq.dense")) && q.rows >= 1 &&
+         q.rows <= MaxVecQRows(q);
 }
 // Routed: its (token, slot) pairs within the kernel's 256 (up to 32 tokens for
 // C4 speculative verify parity with C1/C2).

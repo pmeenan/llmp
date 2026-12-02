@@ -96,6 +96,10 @@ __global__ void GuardAndRelayKernel(const ConditionalRelayParams* __restrict__ p
 
 bool SupportsConditionalReplay() { return true; }
 
+const void* BuiltinProbeKernelSymbol() {
+  return reinterpret_cast<const void*>(&GuardAndRelayKernel);
+}
+
 std::expected<RecordedWork, DeviceStatus> EndRecordingConditional(
     NativeStream stream, const ConditionalRelayParams* params_dev, std::size_t* nodes_out) {
   cudaGraph_t body_graph = nullptr;

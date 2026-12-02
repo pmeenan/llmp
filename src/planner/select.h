@@ -55,6 +55,18 @@ struct DeviceFacts {
   std::vector<execution::TunedShape> tuned{};
   std::string device_model{};
   std::uint32_t multiprocessors = 0;
+  // Hardware resource limits and analytical roofline ceilings (0 when unknown).
+  std::uint32_t regs_per_sm = 0;
+  std::uint32_t shared_mem_per_sm = 0;
+  std::uint32_t shared_mem_per_block_optin = 0;
+  std::uint32_t max_threads_per_sm = 0;
+  std::uint32_t max_blocks_per_sm = 0;
+  std::uint64_t l2_cache_bytes = 0;
+  double peak_bw_gbps = 0.0;
+  double peak_bf16_tops = 0.0;
+  double peak_fp8_tops = 0.0;
+  double peak_int8_tops = 0.0;
+  double peak_fp4_tops = 0.0;
   // Explicitly supplied source implementations retain compatibility preference
   // after measured ranks. Names are exact owned declarations, not prefixes.
   std::vector<std::string> preferred{};

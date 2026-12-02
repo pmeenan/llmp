@@ -52,6 +52,22 @@ struct CudaDeviceFacts {
   std::optional<int> host_numa_id;
   std::optional<CudaComputeMode> compute_mode;
   std::optional<std::uint64_t> memory_bytes;
+  // Per-SM and cache attributes queried once from cuDeviceGetAttribute.
+  std::optional<int> multiprocessors;
+  std::optional<int> regs_per_sm;
+  std::optional<int> shared_mem_per_sm;
+  std::optional<int> shared_mem_per_block_optin;
+  std::optional<int> max_threads_per_sm;
+  std::optional<int> max_blocks_per_sm;
+  std::optional<std::uint64_t> l2_cache_bytes;
+  // Derived analytical roofline ceilings (0 when unknown).
+  double peak_bw_gbps = 0.0;
+  double peak_bf16_tops = 0.0;
+  double peak_fp8_tops = 0.0;
+  double peak_int8_tops = 0.0;
+  double peak_fp4_tops = 0.0;
+  // Lowercase hex device UUID when queried; empty otherwise.
+  std::string uuid;
   // Device-local backing, queried when the device has VMM.
   std::optional<CudaGranularity> device_local;
   // Backing on the device's host NUMA node (D-034), queried when the device

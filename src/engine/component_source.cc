@@ -228,10 +228,12 @@ std::expected<std::unique_ptr<ComponentStepSource>, std::string> ComponentStepSo
   for (const auto& tune : source_backend.device.tuned) {
     facts.Update(std::format("{}:", tune.implementation.size()));
     facts.Update(tune.implementation);
-    facts.Update(std::format(":{}:{}:{}:{}:{}:{}:{};", tune.rows, tune.k, tune.n,
+    facts.Update(std::format(":{}:{}:{}:{}:{}:{}:{}:{}:{};", tune.rows, tune.k, tune.n,
                              tune.output_encoding ? static_cast<int>(*tune.output_encoding) : -1,
                              tune.weight_bits, tune.all_rows,
-                             tune.weight_codebook ? static_cast<int>(*tune.weight_codebook) : -1));
+                             tune.weight_codebook ? static_cast<int>(*tune.weight_codebook) : -1,
+                             tune.weight_encoding ? static_cast<int>(*tune.weight_encoding) : -1,
+                             tune.measured_winner ? 1 : 0));
   }
   key.backend = facts.Finish();
   source->key_base_ = std::move(key);
@@ -659,32 +661,37 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
     std::uint16_t last_component = components::kFrameworkComponent;
     bool in_branch_region = false;
     std::uint16_t last_branch_component = components::kFrameworkComponent;
-    bool has_moe = false;
-    if (o_.spec != nullptr && o_.stage < o_.spec->stages.size()) {
-      for (const auto& layer : o_.spec->stages[o_.stage].layers) {
-        if (std::ranges::any_of(layer.components, [](const spec::ComponentRef& c) {
-              return c.kind == "ffn.moe";
-            })) {
-          has_moe = true;
-          break;
+    std::vector<std::uint32_t> pending_branch_nodes;
+    const auto flush_branch_region = [&] {
+      if (pending_branch_nodes.empty()) return;
+      const BranchOverlapMetrics metrics =
+          EstimateBranchRegionMetrics(step->graph, pending_branch_nodes, shape.rows());
+      if (ShouldOverlapBranchRegion(Backend().device, metrics)) {
+        ++region;
+        for (const std::uint32_t idx : pending_branch_nodes) {
+          const auto& bnode = step->graph.nodes()[idx];
+          const std::uint8_t lane =
+              bnode.branch == 1
+                  ? std::uint8_t{0}
+                  : static_cast<std::uint8_t>(((bnode.branch - 2) % Backend().lanes.count) + 1);
+          lane_tags.emplace_back(ir::NodeId{idx},
+                                 planner::LaneTag{.lane = lane, .region = region});
         }
       }
-    }
-    constexpr std::uint32_t kMaxBranchOverlapRows = 16;
-    constexpr std::uint32_t kMaxMoeBranchOverlapRows = 4;
-    const bool allow_branch_lanes =
-        shape.rows() <= (has_moe ? kMaxMoeBranchOverlapRows : kMaxBranchOverlapRows);
+      pending_branch_nodes.clear();
+      in_branch_region = false;
+    };
     for (std::uint32_t i = 0; i < step->graph.nodes().size(); ++i) {
       const auto& node = step->graph.nodes()[i];
       if (node.component == components::kFrameworkComponent) continue;
       if (shape.segments.size() > 1 && node.batch == ir::Batch::kPerOwner && node.nout > 0) {
         const auto segment = step->graph.tensor(node.out[0]).segment;
         if (segment != ir::kJoinedSegment) {
+          flush_branch_region();
           if (node.component != last_component) {
             ++region;
             last_component = node.component;
           }
-          in_branch_region = false;
           lane_tags.emplace_back(
               ir::NodeId{i},
               planner::LaneTag{
@@ -696,22 +703,19 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
       }
       const bool branch_eligible =
           node.batch == ir::Batch::kJoined || shape.segments.size() == 1;
-      if (allow_branch_lanes && branch_eligible && node.branch != 0) {
+      if (branch_eligible && node.branch != 0) {
         if (!in_branch_region || node.component != last_branch_component) {
-          ++region;
+          flush_branch_region();
           in_branch_region = true;
           last_branch_component = node.component;
           last_component = components::kFrameworkComponent;
         }
-        const std::uint8_t lane =
-            node.branch == 1
-                ? std::uint8_t{0}
-                : static_cast<std::uint8_t>(((node.branch - 2) % Backend().lanes.count) + 1);
-        lane_tags.emplace_back(ir::NodeId{i}, planner::LaneTag{.lane = lane, .region = region});
+        pending_branch_nodes.push_back(i);
       } else if (!ir::IsLeaf(node.key.op) && branch_eligible && node.branch == 0) {
-        in_branch_region = false;
+        flush_branch_region();
       }
     }
+    flush_branch_region();
   }
   const auto state_spans = StateSpans(shape, addresses);
   // The policy's own step rules (its mapping's data: a fast form taken
@@ -892,6 +896,124 @@ std::expected<std::vector<CommitBuffer>, std::string> StagedStepSource::CommitBu
     std::uint16_t stage, std::uint32_t rows) const {
   if (stage >= stages_.size()) return std::unexpected("a commit names no stage");
   return stages_[stage]->CommitBuffers(stage, rows);
+}
+
+namespace {
+
+std::uint64_t CeilDiv(std::uint64_t a, std::uint64_t b) {
+  return b == 0 ? 0 : (a + b - 1) / b;
+}
+
+std::uint64_t EstimateNodeCtas(const ir::Graph& graph, const ir::Node& node, std::uint32_t rows) {
+  const std::uint64_t r = std::max<std::uint64_t>(rows, 1U);
+  const auto shape = planner::SelectionView::Shape(graph, node, node.key);
+  if (shape.n > 0 && shape.k > 0) {
+    // Product/projection op: ~64 output columns per CTA, 16-row tiles.
+    std::uint64_t eff_rows = r;
+    const bool routed = node.key == ir::Primitive(ir::Op::kMatMulId) ||
+                        node.key == ir::Fused(ir::FusedKind::kMatMulIdGlu) ||
+                        node.key == ir::Fused(ir::FusedKind::kMatMulIdAdd) ||
+                        node.key == ir::Fused(ir::FusedKind::kMoeExperts) ||
+                        node.key == ir::Fused(ir::FusedKind::kRoutedExperts);
+    if (routed) {
+      std::uint64_t slots = 8;
+      const std::uint8_t ids_src =
+          (node.key == ir::Primitive(ir::Op::kMatMulId) ||
+           node.key == ir::Fused(ir::FusedKind::kMatMulIdAdd))
+              ? std::uint8_t{2}
+              : std::uint8_t{3};
+      if (node.nsrc > ids_src && node.src[ids_src].valid()) {
+        const auto& ids = graph.tensor(node.src[ids_src]);
+        if (ids.ne(0) > 0) slots = ids.ne(0);
+      } else if (node.key == ir::Primitive(ir::Op::kMatMulId) && node.nsrc >= 2 &&
+                 node.src[1].valid()) {
+        const auto& b = graph.tensor(node.src[1]);
+        if (b.ne(1) > 1) slots = b.ne(1);
+      }
+      eff_rows = r * slots;
+    }
+    const std::uint64_t col_tiles = std::max<std::uint64_t>(CeilDiv(shape.n, 64U), 1U);
+    const std::uint64_t row_tiles = std::max<std::uint64_t>(CeilDiv(eff_rows, 16U), 1U);
+    return col_tiles * row_tiles;
+  }
+  return r;
+}
+
+std::uint64_t EstimateNodeActivationBytes(const ir::Graph& graph, const ir::Node& node) {
+  std::uint64_t bytes = 0;
+  for (std::uint8_t s = 0; s < node.nsrc; ++s) {
+    if (!node.src[s].valid()) continue;
+    const auto& t = graph.tensor(node.src[s]);
+    if (t.role == ir::Role::kWeight) continue;
+    const std::uint64_t elems = ir::Elements(t.shape());
+    const std::uint64_t elem_bytes =
+        t.format.encoding == format::Encoding::kF32 ? 4U : 2U;
+    bytes += elems * elem_bytes;
+  }
+  for (std::uint8_t o = 0; o < node.nout; ++o) {
+    if (!node.out[o].valid()) continue;
+    const auto& t = graph.tensor(node.out[o]);
+    const std::uint64_t elems = ir::Elements(t.shape());
+    const std::uint64_t elem_bytes =
+        t.format.encoding == format::Encoding::kF32 ? 4U : 2U;
+    bytes += elems * elem_bytes;
+  }
+  return bytes;
+}
+
+}  // namespace
+
+bool ShouldOverlapBranchRegion(const planner::DeviceFacts& device,
+                               const BranchOverlapMetrics& metrics) {
+  const std::uint64_t sm_count = device.multiprocessors > 0 ? device.multiprocessors : 48U;
+  // Realistic co-resident compute CTAs per SM is capped at 2 for heavy branch kernels.
+  const std::uint64_t blocks_per_sm =
+      device.max_blocks_per_sm > 0
+          ? std::min<std::uint64_t>(device.max_blocks_per_sm, 2U)
+          : 2U;
+  const std::uint64_t wave_blocks = sm_count * blocks_per_sm;
+  const std::uint64_t min_cta = std::min(metrics.cta_a, metrics.cta_b);
+  const std::uint64_t max_cta = std::max(metrics.cta_a, metrics.cta_b);
+  const std::uint64_t sum_cta = metrics.cta_a + metrics.cta_b;
+  // Overlap only when both branches fit in one wave, or the smaller branch
+  // under-fills the device while the larger branch does not already spill
+  // past one full wave (preventing L2 thrashing when MoE at C2/C4 already
+  // saturates all SMs across multiple waves).
+  const bool sm_has_headroom =
+      (sum_cta <= wave_blocks) || (min_cta < sm_count && max_cta <= wave_blocks);
+  if (!sm_has_headroom) {
+    return false;
+  }
+  if (device.l2_cache_bytes > 0 && metrics.working_set_bytes > device.l2_cache_bytes) {
+    return false;
+  }
+  return true;
+}
+
+BranchOverlapMetrics EstimateBranchRegionMetrics(const ir::Graph& graph,
+                                                 std::span<const std::uint32_t> node_indices,
+                                                 std::uint32_t rows) {
+  BranchOverlapMetrics m{};
+  std::uint64_t ws_a = 0;
+  std::uint64_t ws_b = 0;
+  for (const std::uint32_t idx : node_indices) {
+    if (idx >= graph.nodes().size()) continue;
+    const auto& node = graph.nodes()[idx];
+    if (ir::IsLeaf(node.key.op) || node.branch == 0) continue;
+    const std::uint64_t ctas = EstimateNodeCtas(graph, node, rows);
+    const std::uint64_t ws = EstimateNodeActivationBytes(graph, node);
+    if (node.branch == 1) {
+      m.cta_a = std::max(m.cta_a, ctas);
+      ws_a = std::max(ws_a, ws);
+    } else {
+      m.cta_b = std::max(m.cta_b, ctas);
+      ws_b = std::max(ws_b, ws);
+    }
+  }
+  if (m.cta_a == 0) m.cta_a = std::max<std::uint64_t>(rows, 1U);
+  if (m.cta_b == 0) m.cta_b = std::max<std::uint64_t>(rows, 1U);
+  m.working_set_bytes = ws_a + ws_b;
+  return m;
 }
 
 }  // namespace llmp::engine

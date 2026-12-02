@@ -1,0 +1,124 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Bounded, in-memory startup kernel micro-tuner (Wave 8 Slice 2):
+// runs on model load with zero disk cache and zero stale-cache risk.
+// Races ONLY candidates already numerically qualified by planner::SelectionView
+// (never bypassing NumericalEvidence, D-126/D-130), borrows existing activation
+// scratch and layer-0 weights (zero extra allocations), runs 1 warmup + 4
+// device-event replays per candidate within a bounded wall-time budget (< 50 ms),
+// and requires >= 1.03x speedup over the analytical default before populating
+// DeviceFacts::tuned (TunedShape::measured_winner = true).
+//
+// Vendor-free: uses providers/device_runtime.h timing marks and names no GPU
+// vendor or kernel library.
+
+#ifndef LLMP_RUNTIME_KERNEL_AUTOTUNE_H_
+#define LLMP_RUNTIME_KERNEL_AUTOTUNE_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "execution/registry.h"
+#include "format/encoding.h"
+#include "format/layout.h"
+#include "ir/graph.h"
+#include "ir/op.h"
+#include "planner/select.h"
+#include "providers/device_execution.h"
+
+namespace llmp::runtime {
+
+// Heap-stable owner of TunedShape entries and their implementation name strings
+// (TunedShape::implementation is a non-owning string_view).
+class OwnedTunedShapes {
+ public:
+  OwnedTunedShapes();
+  OwnedTunedShapes(OwnedTunedShapes&&) noexcept;
+  OwnedTunedShapes& operator=(OwnedTunedShapes&&) noexcept;
+  OwnedTunedShapes(const OwnedTunedShapes&) = delete;
+  OwnedTunedShapes& operator=(const OwnedTunedShapes&) = delete;
+  ~OwnedTunedShapes();
+
+  // Appends one tuned shape, copying `impl_name` into owned storage.
+  void Add(std::string_view impl_name, execution::TunedShape shape, float speedup = 1.0F);
+
+  std::span<const execution::TunedShape> shapes() const;
+  std::span<const float> speedups() const;
+  std::size_t size() const;
+  bool empty() const { return size() == 0; }
+
+ private:
+  struct Storage;
+  std::unique_ptr<Storage> storage_;
+};
+
+// One unique product shape extracted from layer 0 for micro-tuning.
+// NOLINTBEGIN(readability-redundant-member-init)
+struct AutotuneShapeCandidate {
+  ir::OpKey op = ir::Primitive(ir::Op::kMatMul);
+  format::Encoding weight_encoding = format::Encoding::kF16;
+  format::Layout weight_layout = format::Layout::kDense;
+  format::EncodingParams weight_params{};
+  format::Encoding input_encoding = format::Encoding::kF32;
+  format::Layout input_layout = format::Layout::kDense;
+  format::Encoding output_encoding = format::Encoding::kF32;
+  format::Layout output_layout = format::Layout::kDense;
+  std::uint64_t k = 0;
+  std::uint64_t n = 0;
+  std::optional<ir::WeightRef> weight_ref{};
+};
+
+struct AutotuneOptions {
+  std::uint32_t warmup_runs = 1;
+  std::uint32_t timed_runs = 4;
+  double min_speedup = 1.03;
+  double max_total_ms = 50.0;
+  std::vector<std::uint64_t> rows_to_tune{1, 2, 4, 8, 16};
+};
+
+struct AutotuneResult {
+  OwnedTunedShapes tuned{};
+  std::size_t shapes_tested = 0;
+  std::size_t candidates_timed = 0;
+  std::size_t winners_found = 0;
+  double elapsed_ms = 0.0;
+};
+// NOLINTEND(readability-redundant-member-init)
+
+// Times a single candidate on `stream` using providers::TimingMark (warmup_runs +
+// timed_runs replays), returning the median replay duration in milliseconds.
+std::expected<double, std::string> TimeOnDeviceStream(
+    providers::DeviceExecution& execution, providers::StreamId stream, std::uint32_t warmup_runs,
+    std::uint32_t timed_runs,
+    const std::function<std::expected<void, std::string>(providers::NativeStream)>& launch);
+
+// Callback that measures one numerically qualified candidate implementation
+// for `(shape, rows)` and returns its median execution time in milliseconds.
+using CandidateTimer = std::function<std::expected<double, std::string>(
+    std::string_view implementation, const AutotuneShapeCandidate& shape, std::uint64_t rows)>;
+
+// Extracts unique MatMul shapes from layer 0 of `graph` for micro-tuning.
+std::vector<AutotuneShapeCandidate> ExtractLayer0MatMulShapes(const ir::Graph& graph);
+
+// Runs the bounded, in-memory startup micro-tuner on model load.
+// Queries `selection.Candidates(...)` for each `(shape, M)` so ONLY numerically
+// qualified candidates are raced, calls `timer` for candidate 0 (analytical
+// default) and each challenger, keeps challengers with
+// `default_ms / best_ms >= options.min_speedup` (default 1.03x), and stops if
+// wall time exceeds `options.max_total_ms` (default 50 ms).
+std::expected<AutotuneResult, std::string> RunStartupAutotune(
+    const planner::SelectionView& selection, std::span<const AutotuneShapeCandidate> shapes,
+    const CandidateTimer& timer, const AutotuneOptions& options = {});
+
+}  // namespace llmp::runtime
+
+#endif  // LLMP_RUNTIME_KERNEL_AUTOTUNE_H_

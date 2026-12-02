@@ -822,6 +822,17 @@ std::expected<void, std::string> GgmlBackend::Declare(
                                  .features = facts_.features,
                                  .device_model = facts_.device_model,
                                  .multiprocessors = facts_.multiprocessors,
+                                 .regs_per_sm = facts_.regs_per_sm,
+                                 .shared_mem_per_sm = facts_.shared_mem_per_sm,
+                                 .shared_mem_per_block_optin = facts_.shared_mem_per_block_optin,
+                                 .max_threads_per_sm = facts_.max_threads_per_sm,
+                                 .max_blocks_per_sm = facts_.max_blocks_per_sm,
+                                 .l2_cache_bytes = facts_.l2_cache_bytes,
+                                 .peak_bw_gbps = facts_.peak_bw_gbps,
+                                 .peak_bf16_tops = facts_.peak_bf16_tops,
+                                 .peak_fp8_tops = facts_.peak_fp8_tops,
+                                 .peak_int8_tops = facts_.peak_int8_tops,
+                                 .peak_fp4_tops = facts_.peak_fp4_tops,
                                  .preferred = facts_.preferred};
   requested.tuned = facts_.tuned;
   for (const auto& fact : tuning)
@@ -907,9 +918,11 @@ std::expected<void, std::string> GgmlBackend::PrepareDeclaration() {
     selection.Update(std::format("tune:{}:", tune.implementation.size()));
     selection.Update(tune.implementation);
     selection.Update(std::format(
-        ":{}:{}:{}:{}:{}:{}:{};", tune.rows, tune.k, tune.n,
+        ":{}:{}:{}:{}:{}:{}:{}:{}:{};", tune.rows, tune.k, tune.n,
         tune.output_encoding ? static_cast<int>(*tune.output_encoding) : -1, tune.weight_bits,
-        tune.all_rows, tune.weight_codebook ? static_cast<int>(*tune.weight_codebook) : -1));
+        tune.all_rows, tune.weight_codebook ? static_cast<int>(*tune.weight_codebook) : -1,
+        tune.weight_encoding ? static_cast<int>(*tune.weight_encoding) : -1,
+        tune.measured_winner ? 1 : 0));
   }
   selection.Update(std::as_bytes(std::span(*actual)));
   selection.Update(std::format("{}:{}:{}:{}:{}:{}", facts_.arch, facts_.features,
@@ -978,11 +991,31 @@ std::expected<std::unique_ptr<GgmlBackend>, std::string> GgmlBackend::Create(
   if (facts->fp8_mma) features |= execution::kFp8Mma;
   if (facts->fp4_mma) features |= execution::kFp4Mma;
   if (facts->block_scaled_mma) features |= execution::kBlockScaledMma;
-  backend->facts_ = {.device_class = std::format("sm_{}", arch),
-                     .arch = arch,
-                     .features = features,
-                     .device_model = facts->name.data(),
-                     .multiprocessors = static_cast<std::uint32_t>(facts->multiprocessors)};
+  backend->facts_ = {
+      .device_class = std::format("sm_{}", arch),
+      .arch = arch,
+      .features = features,
+      .device_model = facts->name.data(),
+      .multiprocessors = static_cast<std::uint32_t>(facts->multiprocessors),
+      .regs_per_sm = facts->regs_per_sm > 0 ? static_cast<std::uint32_t>(facts->regs_per_sm) : 0U,
+      .shared_mem_per_sm =
+          facts->shared_mem_per_sm > 0 ? static_cast<std::uint32_t>(facts->shared_mem_per_sm) : 0U,
+      .shared_mem_per_block_optin =
+          facts->shared_mem_per_block_optin > 0
+              ? static_cast<std::uint32_t>(facts->shared_mem_per_block_optin)
+              : 0U,
+      .max_threads_per_sm = facts->max_threads_per_sm > 0
+                                ? static_cast<std::uint32_t>(facts->max_threads_per_sm)
+                                : 0U,
+      .max_blocks_per_sm =
+          facts->max_blocks_per_sm > 0 ? static_cast<std::uint32_t>(facts->max_blocks_per_sm) : 0U,
+      .l2_cache_bytes = facts->l2_cache_bytes,
+      .peak_bw_gbps = facts->peak_bw_gbps,
+      .peak_bf16_tops = facts->peak_tops.bf16,
+      .peak_fp8_tops = facts->peak_tops.fp8,
+      .peak_int8_tops = facts->peak_tops.int8,
+      .peak_fp4_tops = facts->peak_tops.fp4,
+  };
   if (options.selected) backend->facts_.tuned = options.selected->Tuning(arch);
   backend->facts_.preferred = std::move(preferred);
   return backend;

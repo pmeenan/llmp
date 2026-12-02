@@ -78,16 +78,110 @@ struct Device {
 // opens the device-memory and device-execution providers on it.
 std::expected<Device, Failure> OpenDevice(int ordinal, DeviceSettings settings = {});
 
+struct PeakTops {
+  double bf16 = 0.0;
+  double fp8 = 0.0;
+  double int8 = 0.0;
+  double fp4 = 0.0;
+  bool operator==(const PeakTops&) const = default;
+};
+
+// Analytical peak bandwidth (GB/s) from memory clock (kHz) and bus width (bits),
+// with fallback for unified architectures where the driver reports 0 clock.
+inline double EstimatePeakBandwidthGbps(int major, int minor, int mem_clock_khz,
+                                        int bus_width_bits, bool unified) {
+  if (mem_clock_khz > 0 && bus_width_bits > 0) {
+    // DDR/GDDR/LPDDR transfers 2x per clock cycle.
+    return (2.0 * static_cast<double>(mem_clock_khz) * 1.0e3 *
+            (static_cast<double>(bus_width_bits) / 8.0)) /
+           1.0e9;
+  }
+  // Unified integrated Blackwell (12.1, 256-bit LPDDR5X-8533): ~273 GB/s.
+  if (unified && major == 12 && minor == 1) {
+    return 273.0;
+  }
+  return 0.0;
+}
+
+// Analytical dense tensor-core peak throughput (TOPS) from compute capability,
+// multiprocessor count, and core clock (kHz).
+inline PeakTops EstimatePeakTops(int major, int minor, int multiprocessors, int clock_khz) {
+  PeakTops tops;
+  if (multiprocessors <= 0 || major <= 0) {
+    return tops;
+  }
+  double clock_ghz = clock_khz > 0 ? static_cast<double>(clock_khz) * 1.0e-6 : 0.0;
+  if (clock_ghz <= 0.0) {
+    // Conservative default boost clocks when clock attribute is unavailable.
+    if (major >= 12) {
+      clock_ghz = 2.4;
+    } else if (major >= 9) {
+      clock_ghz = 1.8;
+    } else {
+      clock_ghz = 1.7;
+    }
+  }
+  const int arch = (major * 10) + minor;
+  double bf16_ops = 0.0;
+  double fp8_ops = 0.0;
+  double int8_ops = 0.0;
+  double fp4_ops = 0.0;
+  if (major == 10) {
+    bf16_ops = 4096.0;
+    fp8_ops = 8192.0;
+    int8_ops = 8192.0;
+    fp4_ops = 16384.0;
+  } else if (major >= 12) {
+    bf16_ops = 1024.0;
+    fp8_ops = 2048.0;
+    int8_ops = 2048.0;
+    fp4_ops = 4096.0;
+  } else if (arch == 90) {
+    bf16_ops = 2048.0;
+    fp8_ops = 4096.0;
+    int8_ops = 4096.0;
+  } else if (arch == 89) {
+    bf16_ops = 512.0;
+    fp8_ops = 1024.0;
+    int8_ops = 1024.0;
+  } else if (arch == 80) {
+    bf16_ops = 1024.0;
+    int8_ops = 2048.0;
+  } else if (arch >= 86) {
+    bf16_ops = 512.0;
+    int8_ops = 1024.0;
+  } else if (arch >= 75) {
+    int8_ops = 1024.0;
+  }
+  const double scale = (static_cast<double>(multiprocessors) * clock_ghz) / 1000.0;
+  tops.bf16 = bf16_ops * scale;
+  tops.fp8 = fp8_ops * scale;
+  tops.int8 = int8_ops * scale;
+  tops.fp4 = fp4_ops * scale;
+  return tops;
+}
+
 struct DeviceFacts {
   // The architecture number kernels are chosen by: in a CUDA build
   // 100 × major + 10 × minor of the compute capability (GGML's convention;
   // 1210 on the GB10).
   std::uint32_t architecture = 0;
   int multiprocessors = 0;
+  // Per-SM hardware resource limits queried once from the device.
+  int regs_per_sm = 0;
+  int shared_mem_per_sm = 0;
+  int shared_mem_per_block_optin = 0;
+  int max_threads_per_sm = 0;
+  int max_blocks_per_sm = 0;
   // The L2 cache's size in bytes (0: unknown), which tiling choices are
   // derived from (GGML's MMQ column groups, third_party/patches/ggml/0014).
   std::uint64_t l2_cache_bytes = 0;
+  // Derived analytical roofline ceilings (0 when unknown).
+  double peak_bw_gbps = 0.0;
+  PeakTops peak_tops{};
   std::array<char, 256> name{};
+  // Lowercase hex device UUID (null-terminated; empty when unavailable).
+  std::array<char, 40> uuid{};
   bool bf16_mma = false;
   bool int8_mma = false;
   bool fp8_mma = false;
@@ -98,6 +192,25 @@ struct DeviceFacts {
   bool unified = false;
 };
 std::expected<DeviceFacts, DeviceStatus> QueryDeviceFacts(int ordinal);
+
+// Cached occupancy and register/shared-memory facts for a device kernel.
+struct KernelResourceFacts {
+  int num_regs = 0;
+  std::size_t static_smem = 0;
+  std::size_t local_spill_bytes = 0;
+  int active_blocks_per_sm = 0;
+  int wave_blocks = 0;  // active_blocks_per_sm * sm_count
+  bool operator==(const KernelResourceFacts&) const = default;
+};
+
+// Queries and caches kernel resource and occupancy facts for `func` at the
+// given block size and dynamic shared memory size on `device_ordinal`.
+std::expected<KernelResourceFacts, DeviceStatus> QueryKernelResourceFacts(
+    const void* func, int block_size, std::size_t dynamic_smem_bytes = 0, int device_ordinal = 0);
+
+// Returns an opaque symbol for a built-in device kernel (for occupancy probes
+// and tests; never nullptr on a supported backend).
+const void* BuiltinProbeKernelSymbol();
 
 // The calling thread's device's free and total memory, as the backend
 // counts them.

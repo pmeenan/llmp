@@ -2528,3 +2528,19 @@ gtest_discover_tests(m35_qualification_test DISCOVERY_MODE PRE_TEST TEST_PREFIX 
 add_executable(inkling_mapping_test inkling_mapping_test.cc)
 target_link_libraries(inkling_mapping_test PRIVATE llmp_import llmp_spec llmp_components llmp_model llmp_artifact llmp_json)
 llmp_gtest(inkling_mapping_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
+# Wave 8 Slice 2: extended DeviceFacts, SM-saturation branch overlap, and
+# bounded in-memory startup micro-tuner.
+add_executable(kernel_autotune_test kernel_autotune_test.cc)
+target_link_libraries(kernel_autotune_test PRIVATE llmp_runtime_llm llmp_engine_core
+                                                   llmp_planner llmp_fake_device_backend)
+llmp_gtest(kernel_autotune_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
+if(LLMP_CUDA)
+  add_executable(kernel_autotune_gpu_test kernel_autotune_gpu_test.cc)
+  target_include_directories(kernel_autotune_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(kernel_autotune_gpu_test PRIVATE llmp_runtime_llm llmp_cuda_probe
+                                                         llmp_device_runtime llmp_exl3_kernels)
+  llmp_gpu_gtest(kernel_autotune_gpu_test DISCRETE ALL)
+endif()

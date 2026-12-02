@@ -141,11 +141,39 @@ std::expected<DeviceFacts, DeviceStatus> QueryDeviceFacts(int ordinal) {
   DeviceFacts facts;
   facts.architecture = static_cast<std::uint32_t>((100 * major) + (10 * minor));
   facts.multiprocessors = properties.multiProcessorCount;
+  facts.regs_per_sm = properties.regsPerMultiprocessor;
+  facts.shared_mem_per_sm = static_cast<int>(properties.sharedMemPerMultiprocessor);
+  facts.shared_mem_per_block_optin = static_cast<int>(properties.sharedMemPerBlockOptin);
+  facts.max_threads_per_sm = properties.maxThreadsPerMultiProcessor;
+  facts.max_blocks_per_sm = properties.maxBlocksPerMultiProcessor;
   facts.l2_cache_bytes =
       properties.l2CacheSize > 0 ? static_cast<std::uint64_t>(properties.l2CacheSize) : 0;
   facts.unified = properties.integrated != 0;
+  int clock_khz = 0;
+  if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, ordinal) != cudaSuccess) {
+    clock_khz = 0;
+    (void)cudaGetLastError();
+  }
+  int mem_clock_khz = 0;
+  if (cudaDeviceGetAttribute(&mem_clock_khz, cudaDevAttrMemoryClockRate, ordinal) != cudaSuccess) {
+    mem_clock_khz = 0;
+    (void)cudaGetLastError();
+  }
+  facts.peak_bw_gbps = EstimatePeakBandwidthGbps(major, minor, mem_clock_khz,
+                                                 properties.memoryBusWidth, facts.unified);
+  facts.peak_tops = EstimatePeakTops(major, minor, facts.multiprocessors, clock_khz);
   std::copy_n(properties.name, facts.name.size(), facts.name.begin());
   facts.name.back() = '\0';
+  {
+    std::string hex;
+    hex.reserve(32);
+    for (const char byte : properties.uuid.bytes) {
+      hex += std::format("{:02x}", static_cast<unsigned char>(byte));
+    }
+    const std::size_t n = std::min(hex.size(), facts.uuid.size() - 1);
+    std::copy_n(hex.data(), n, facts.uuid.begin());
+    facts.uuid[n] = '\0';
+  }
   // Instruction families of the queried compute capability. Physical support
   // is independent of whether this build contains SASS for that device.
   const int arch = (major * 10) + minor;
@@ -154,6 +182,100 @@ std::expected<DeviceFacts, DeviceStatus> QueryDeviceFacts(int ordinal) {
   facts.fp8_mma = arch == 89 || arch == 90 || major == 10 || major == 12;
   facts.fp4_mma = major == 10 || major == 12;
   facts.block_scaled_mma = facts.fp4_mma;
+  return facts;
+}
+
+namespace {
+
+struct KernelFactsKey {
+  int device = 0;
+  const void* func = nullptr;
+  int block_size = 0;
+  std::size_t dynamic_smem = 0;
+  bool operator==(const KernelFactsKey&) const = default;
+};
+
+struct KernelFactsCache {
+  std::mutex mutex;
+  std::vector<std::pair<KernelFactsKey, KernelResourceFacts>> entries;
+};
+
+KernelFactsCache& ResourceFactsCache() {
+  static auto* cache = new KernelFactsCache();
+  return *cache;
+}
+
+}  // namespace
+
+std::expected<KernelResourceFacts, DeviceStatus> QueryKernelResourceFacts(
+    const void* func, int block_size, std::size_t dynamic_smem_bytes, int device_ordinal) {
+  if (func == nullptr || block_size <= 0 || device_ordinal < 0) {
+    return Failed(cudaErrorInvalidValue);
+  }
+  const KernelFactsKey key{
+      .device = device_ordinal,
+      .func = func,
+      .block_size = block_size,
+      .dynamic_smem = dynamic_smem_bytes,
+  };
+  auto& cache = ResourceFactsCache();
+  {
+    const std::scoped_lock lock(cache.mutex);
+    for (const auto& [k, v] : cache.entries) {
+      if (k == key) return v;
+    }
+  }
+  int prev_device = -1;
+  bool switched_device = false;
+  if (cudaGetDevice(&prev_device) != cudaSuccess) {
+    prev_device = -1;
+    (void)cudaGetLastError();
+  }
+  if (prev_device != device_ordinal) {
+    if (const cudaError_t r = cudaSetDevice(device_ordinal); r != cudaSuccess) {
+      return Failed(r);
+    }
+    switched_device = true;
+  }
+  struct DeviceRestoreGuard {
+    int prev = -1;
+    bool active = false;
+    ~DeviceRestoreGuard() {
+      if (active && prev >= 0) {
+        (void)cudaSetDevice(prev);
+      }
+    }
+  } device_guard{prev_device, switched_device};
+  cudaFuncAttributes attr{};
+  if (const cudaError_t r = cudaFuncGetAttributes(&attr, func); r != cudaSuccess) {
+    return Failed(r);
+  }
+  int active_blocks = 0;
+  if (const cudaError_t r = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+          &active_blocks, func, block_size, dynamic_smem_bytes);
+      r != cudaSuccess) {
+    return Failed(r);
+  }
+  int sm_count = 0;
+  if (const cudaError_t r =
+          cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device_ordinal);
+      r != cudaSuccess) {
+    return Failed(r);
+  }
+  const KernelResourceFacts facts{
+      .num_regs = attr.numRegs,
+      .static_smem = attr.sharedSizeBytes,
+      .local_spill_bytes = attr.localSizeBytes,
+      .active_blocks_per_sm = active_blocks,
+      .wave_blocks = active_blocks * sm_count,
+  };
+  {
+    const std::scoped_lock lock(cache.mutex);
+    for (const auto& [k, v] : cache.entries) {
+      if (k == key) return v;
+    }
+    cache.entries.emplace_back(key, facts);
+  }
   return facts;
 }
 

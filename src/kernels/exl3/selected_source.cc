@@ -1038,8 +1038,9 @@ class Call final : public SelectedCall {
           if (!narrow) return std::unexpected(Convert(narrow.error()));
           auto wide = runtime.launch->GemvCoresident(codebook, bits, output, rows, 1);
           if (!wide) return std::unexpected(Convert(wide.error()));
-          const auto actual = DeviceGemvPlan(gemv_device_arch, codebook, rows, k, n, bits, *narrow,
-                                             *wide, half_bit);
+          const auto actual = DeviceGemvPlan(
+              gemv_device_arch, codebook, rows, k, n, bits, *narrow, *wide, half_bit,
+              gemv_tuned ? std::optional<bool>(true) : std::nullopt);
           if (!actual || actual->config != gemv.config || actual->blocks != gemv.blocks)
             return Reject("EXL3 GEMV selection differs from the queried occupancy facts");
         } else {
@@ -1119,6 +1120,7 @@ class Call final : public SelectedCall {
   SiblingPlan sibling_plan{};
   GemvPlan gemv{};
   std::uint32_t gemv_device_arch = 0;
+  bool gemv_tuned = false;
   int rows = 0, k = 0, n = 0, logical_k = 0, logical_n = 0, bits = 0;
   int experts = 0, used = 0, tokens = 0, x_lanes = 0;
   std::uint64_t ids_stride = 0;
@@ -1619,9 +1621,20 @@ std::optional<GemvPlan> GemvPlanAt(const GemvCapacity& capacity, format::Codeboo
 // predicate is a plain function, so the counts of each generic source's device are registered
 // here (one per architecture) and the broad predicate is the one the registry's declaration
 // carried.
+struct TunedGemvKey {
+  std::uint32_t arch = 0;
+  format::Codebook codebook = format::Codebook::kNone;
+  int rows = 0;
+  int k = 0;
+  int n = 0;
+  int bits = 0;
+  bool half_bit = false;
+  bool operator==(const TunedGemvKey&) const = default;
+};
 struct GenericGemvDevices {
   std::mutex mutex;
   std::vector<GemvCapacity> capacities;
+  std::vector<TunedGemvKey> tuned_admitted;
   bool (*broad)(const execution::CapabilityQuery&) = nullptr;
 };
 GenericGemvDevices& GenericGemv() {
@@ -1775,14 +1788,35 @@ bool AcceptsGemvAtDeviceOccupancy(const execution::CapabilityQuery& q) {
       rate == kGemvVariants.end()) {
     return false;
   }
+  std::optional<bool> tuned_prefer_gemv;
+  if (execution::HasMeasuredWinner(q, "exl3.device.linear.gemv") ||
+      execution::HasMeasuredWinner(q, "exl3.linear.gemv")) {
+    tuned_prefer_gemv = true;
+  } else if (execution::HasMeasuredWinner(q, "exl3.device.linear.gemm") ||
+             execution::HasMeasuredWinner(q, "exl3.linear.gemm")) {
+    tuned_prefer_gemv = false;
+  }
   for (const auto& capacity : devices.capacities) {
     if (capacity.arch != q.arch) continue;
     const auto& counts = capacity.blocks[static_cast<std::size_t>(rate - kGemvVariants.begin())]
                                         [out == Output::kF32 ? 1 : 0][q.rows == 1 ? 0 : 1];
-    return DeviceGemvPlan(q.arch, weight->params.codebook, static_cast<int>(q.rows),
-                          static_cast<int>(q.k), static_cast<int>(q.n), weight->params.k_bits,
-                          counts[0], counts[1], weight->params.half_bit)
-        .has_value();
+    const auto plan = DeviceGemvPlan(q.arch, weight->params.codebook, static_cast<int>(q.rows),
+                                     static_cast<int>(q.k), static_cast<int>(q.n),
+                                     weight->params.k_bits, counts[0], counts[1],
+                                     weight->params.half_bit, tuned_prefer_gemv);
+    if (plan && tuned_prefer_gemv.value_or(false)) {
+      const TunedGemvKey key{.arch = q.arch,
+                             .codebook = weight->params.codebook,
+                             .rows = static_cast<int>(q.rows),
+                             .k = static_cast<int>(q.k),
+                             .n = static_cast<int>(q.n),
+                             .bits = weight->params.k_bits,
+                             .half_bit = weight->params.half_bit};
+      if (!std::ranges::contains(devices.tuned_admitted, key)) {
+        devices.tuned_admitted.push_back(key);
+      }
+    }
+    return plan.has_value();
   }
   return false;
 }
@@ -2432,6 +2466,22 @@ class Source final : public kernels::SelectedSource {
                                [call->output == Output::kF32 ? 1 : 0][call->rows == 1 ? 0 : 1];
           plan = DeviceGemvPlan(capacity_->arch, call->codebook, call->rows, call->k, call->n,
                                 call->bits, counts[0], counts[1], call->half_bit);
+          if (!plan) {
+            const TunedGemvKey key{.arch = capacity_->arch,
+                                   .codebook = call->codebook,
+                                   .rows = call->rows,
+                                   .k = call->k,
+                                   .n = call->n,
+                                   .bits = call->bits,
+                                   .half_bit = call->half_bit};
+            auto& devices = GenericGemv();
+            const std::scoped_lock lock(devices.mutex);
+            if (std::ranges::contains(devices.tuned_admitted, key)) {
+              plan = DeviceGemvPlan(capacity_->arch, call->codebook, call->rows, call->k, call->n,
+                                    call->bits, counts[0], counts[1], call->half_bit, true);
+              call->gemv_tuned = plan.has_value();
+            }
+          }
           call->gemv_device_arch = capacity_->arch;
         }
       } else {
