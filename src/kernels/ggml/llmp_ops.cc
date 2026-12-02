@@ -4293,8 +4293,8 @@ std::expected<void, KernelFailure> CheckGdnChunk(const ggml_tensor* node) {
     if ((gate != 1 && gate != 2) || (!IsF32(z) && z->type != GGML_TYPE_BF16) || !IsF32(w) ||
         AnyEmpty({z, w}) || !AllSane({z, w}) || ggml_nelements(z) != kS * hv * t ||
         z->ne[0] != kS || ggml_nelements(w) != kS || !ggml_is_contiguous(z) ||
-        !ggml_is_contiguous(w) || !Aligned(z, ggml_type_size(z->type)) ||
-        !Aligned(w, sizeof(float)) || !std::isfinite(norm_eps) || norm_eps < 0.0f) {
+        !ggml_is_contiguous(w) || !Aligned(z, z->type == GGML_TYPE_BF16 ? 8 : 16) ||
+        !Aligned(w, 16) || !std::isfinite(norm_eps) || norm_eps < 0.0f) {
       return Rejected(
           "llmp.gdn.chunk's gated norm takes packed F32 or BF16 gates of the attention's shape, "
           "an F32 weight of a head and a finite eps");

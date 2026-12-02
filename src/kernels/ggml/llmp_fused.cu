@@ -2310,6 +2310,7 @@ struct HcInjectDevice {
   std::int64_t wide = 0;
   int bits = 0;
   int group = 0;
+  int group_shift = -1;  // log2(group) when group is a power of two, else -1
   int scale_elem = 0;
   bool zero_point = false;
 };
@@ -2328,8 +2329,25 @@ __device__ __forceinline__ float HcDecodeAffineElem(const std::uint8_t* base, st
 
 __device__ __forceinline__ float4 HcLoadInject4(const HcInjectDevice& w, int m, int col) {
   if (w.kind == HcInjectKind::kAffine) {
-    const int g = col / w.group;
+    const int g = w.group_shift >= 0 ? (col >> w.group_shift) : (col / w.group);
     const std::int64_t sr = static_cast<std::int64_t>(m) * w.scale_row_bytes;
+    // Fast path for 4-bit bias-mode BF16 affine (MLX 4-bit): single 16-bit code load,
+    // single 16-bit scale/bias loads, no inner branches.
+    if (w.bits == 4 && !w.zero_point && w.aux != nullptr && w.scale_elem == 2) {
+      const std::int64_t goff = sr + (static_cast<std::int64_t>(g) * 2);
+      const float s = __uint_as_float(
+          static_cast<std::uint32_t>(__ldg(reinterpret_cast<const std::uint16_t*>(w.scales + goff)))
+          << 16U);
+      const float b = __uint_as_float(
+          static_cast<std::uint32_t>(__ldg(reinterpret_cast<const std::uint16_t*>(w.aux + goff)))
+          << 16U);
+      const auto* p = w.codes + (static_cast<std::int64_t>(m) * w.code_row_bytes) + (col >> 1);
+      const std::uint32_t packed = __ldg(reinterpret_cast<const std::uint16_t*>(p));
+      return make_float4(fmaf(s, static_cast<float>(packed & 15U), b),
+                         fmaf(s, static_cast<float>((packed >> 4U) & 15U), b),
+                         fmaf(s, static_cast<float>((packed >> 8U) & 15U), b),
+                         fmaf(s, static_cast<float>((packed >> 12U) & 15U), b));
+    }
     const std::int64_t eb = w.scale_elem == 3 ? 4 : 2;
     const float s =
         HcDecodeAffineElem(w.scales, sr + (static_cast<std::int64_t>(g) * eb), w.scale_elem);
@@ -2351,13 +2369,12 @@ __device__ __forceinline__ float4 HcLoadInject4(const HcInjectDevice& w, int m, 
       b = HcDecodeAffineElem(w.aux, sr + (static_cast<std::int64_t>(g) * eb), w.scale_elem);
     }
     if (w.bits == 4) {
-      const auto* p = w.codes + (static_cast<std::int64_t>(m) * w.code_row_bytes) + (col / 2);
-      const std::uint32_t b0 = __ldg(p);
-      const std::uint32_t b1 = __ldg(p + 1);
-      const std::uint32_t q0 = b0 & 15U;
-      const std::uint32_t q1 = b0 >> 4U;
-      const std::uint32_t q2 = b1 & 15U;
-      const std::uint32_t q3 = b1 >> 4U;
+      const auto* p = w.codes + (static_cast<std::int64_t>(m) * w.code_row_bytes) + (col >> 1);
+      const std::uint32_t packed = __ldg(reinterpret_cast<const std::uint16_t*>(p));
+      const std::uint32_t q0 = packed & 15U;
+      const std::uint32_t q1 = (packed >> 4U) & 15U;
+      const std::uint32_t q2 = (packed >> 8U) & 15U;
+      const std::uint32_t q3 = (packed >> 12U) & 15U;
       if (w.zero_point) {
         return make_float4(s * static_cast<float>(static_cast<std::int32_t>(q0) - z),
                            s * static_cast<float>(static_cast<std::int32_t>(q1) - z),
@@ -2368,10 +2385,11 @@ __device__ __forceinline__ float4 HcLoadInject4(const HcInjectDevice& w, int m, 
                          fmaf(s, static_cast<float>(q2), b), fmaf(s, static_cast<float>(q3), b));
     }
     const auto* p = w.codes + (static_cast<std::int64_t>(m) * w.code_row_bytes) + col;
-    const std::uint32_t q0 = __ldg(p);
-    const std::uint32_t q1 = __ldg(p + 1);
-    const std::uint32_t q2 = __ldg(p + 2);
-    const std::uint32_t q3 = __ldg(p + 3);
+    const std::uint32_t packed = __ldg(reinterpret_cast<const std::uint32_t*>(p));
+    const std::uint32_t q0 = packed & 255U;
+    const std::uint32_t q1 = (packed >> 8U) & 255U;
+    const std::uint32_t q2 = (packed >> 16U) & 255U;
+    const std::uint32_t q3 = (packed >> 24U) & 255U;
     if (w.zero_point) {
       return make_float4(s * static_cast<float>(static_cast<std::int32_t>(q0) - z),
                          s * static_cast<float>(static_cast<std::int32_t>(q1) - z),
@@ -2381,8 +2399,8 @@ __device__ __forceinline__ float4 HcLoadInject4(const HcInjectDevice& w, int m, 
     return make_float4(fmaf(s, static_cast<float>(q0), b), fmaf(s, static_cast<float>(q1), b),
                        fmaf(s, static_cast<float>(q2), b), fmaf(s, static_cast<float>(q3), b));
   }
-  const int g = col / 32;
-  const std::uint64_t blocks = static_cast<std::uint64_t>(w.wide / 32);
+  const int g = col >> 5;
+  const std::uint64_t blocks = static_cast<std::uint64_t>(w.wide >> 5);
   const std::uint8_t sb =
       w.kind == HcInjectKind::kMxfp8Atoms
           ? __ldg(w.scales + moe::SfOffset(static_cast<std::uint64_t>(m),
@@ -2391,12 +2409,9 @@ __device__ __forceinline__ float4 HcLoadInject4(const HcInjectDevice& w, int m, 
                   g);
   const float s = precision::E8m0(sb);
   const auto* p = w.codes + (static_cast<std::int64_t>(m) * w.wide) + col;
-  const std::uint16_t lo_pair =
-      static_cast<std::uint16_t>(__ldg(p)) | (static_cast<std::uint16_t>(__ldg(p + 1)) << 8U);
-  const std::uint16_t hi_pair =
-      static_cast<std::uint16_t>(__ldg(p + 2)) | (static_cast<std::uint16_t>(__ldg(p + 3)) << 8U);
-  const float2 lo = precision::E4m3x2(lo_pair);
-  const float2 hi = precision::E4m3x2(hi_pair);
+  const std::uint32_t packed = __ldg(reinterpret_cast<const std::uint32_t*>(p));
+  const float2 lo = precision::E4m3x2(static_cast<std::uint16_t>(packed & 0xFFFFU));
+  const float2 hi = precision::E4m3x2(static_cast<std::uint16_t>(packed >> 16U));
   return make_float4(lo.x * s, lo.y * s, hi.x * s, hi.y * s);
 }
 
@@ -2986,59 +3001,91 @@ __global__ void HcLoKernel(const float* __restrict__ lo, nv_bfloat16* __restrict
 // Eight columns of a token a thread: (1 / hc) Σ_k xn_k · sigmoid(g_k); with
 // kQuantize also its MXFP8 codes (four threads a 32-value block, whose
 // scale their shuffled max gives) and, with kRound, its BF16.
-template <bool kQuantize, bool kRound>
-__global__ void HcMixBf16Kernel(const uint4* __restrict__ normed, const uint4* __restrict__ gate,
-                                float4* __restrict__ dst, std::uint8_t* __restrict__ codes,
-                                std::uint8_t* __restrict__ scales, uint4* __restrict__ rounded,
-                                int width8, int hc, std::int64_t items, float inv_hc) {
+// 2D grid (Blocks(width8, 256), t) eliminates 64-bit integer div/mod per thread;
+// kFixedHc == 4 unrolls the 4-stream loop and issues all loads before Sigmoid.
+template <bool kQuantize, bool kRound, int kFixedHc = 0>
+__global__ void __launch_bounds__(256)
+    HcMixBf16Kernel(const uint4* __restrict__ normed, const uint4* __restrict__ gate,
+                    float4* __restrict__ dst, std::uint8_t* __restrict__ codes,
+                    std::uint8_t* __restrict__ scales, uint4* __restrict__ rounded, int width8,
+                    int hc, std::int64_t tokens, float inv_hc) {
   ggml_cuda_pdl_lc();  // the products after it fetch their weights meanwhile
-  const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-  if (i >= items) {
+  const std::int64_t c8 = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  if (c8 >= width8) {
     return;
   }
-  const std::int64_t t = i / width8;
-  const std::int64_t c8 = i % width8;
-  float4 lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  float4 hi = lo;
-  for (int k = 0; k < hc; ++k) {
-    const std::int64_t at = (((t * hc) + k) * width8) + c8;
-    const uint4 n = normed[at];
-    const uint4 g = gate[at];
-    const float4 n0 = Bf16x4(make_uint2(n.x, n.y));
-    const float4 n1 = Bf16x4(make_uint2(n.z, n.w));
-    const float4 g0 = Bf16x4(make_uint2(g.x, g.y));
-    const float4 g1 = Bf16x4(make_uint2(g.z, g.w));
-    lo = make_float4(fmaf(n0.x, Sigmoid(g0.x), lo.x), fmaf(n0.y, Sigmoid(g0.y), lo.y),
-                     fmaf(n0.z, Sigmoid(g0.z), lo.z), fmaf(n0.w, Sigmoid(g0.w), lo.w));
-    hi = make_float4(fmaf(n1.x, Sigmoid(g1.x), hi.x), fmaf(n1.y, Sigmoid(g1.y), hi.y),
-                     fmaf(n1.z, Sigmoid(g1.z), hi.z), fmaf(n1.w, Sigmoid(g1.w), hi.w));
-  }
-  lo = make_float4(lo.x * inv_hc, lo.y * inv_hc, lo.z * inv_hc, lo.w * inv_hc);
-  hi = make_float4(hi.x * inv_hc, hi.y * inv_hc, hi.z * inv_hc, hi.w * inv_hc);
-  dst[2 * i] = lo;
-  dst[(2 * i) + 1] = hi;
-  if constexpr (kQuantize) {
-    // Rows are whole blocks of four threads, and a block's threads share a
-    // warp, so the four are all here.
-    const unsigned lane = threadIdx.x % 32U;
-    const unsigned group = 0xfU << (lane & ~3U);
-    float amax = fmaxf(fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(lo.z), fabsf(lo.w))),
-                       fmaxf(fmaxf(fabsf(hi.x), fabsf(hi.y)), fmaxf(fabsf(hi.z), fabsf(hi.w))));
-    amax = fmaxf(amax, __shfl_xor_sync(group, amax, 1, 32));
-    amax = fmaxf(amax, __shfl_xor_sync(group, amax, 2, 32));
-    const std::uint32_t e = mxfp8::ScaleCode(amax);
-    const float inverse = mxfp8::InverseScale(e);
-    *reinterpret_cast<uint2*>(codes + (i * 8)) =
-        make_uint2(mxfp8::Pack4(lo.x, lo.y, lo.z, lo.w, inverse),
-                   mxfp8::Pack4(hi.x, hi.y, hi.z, hi.w, inverse));
-    if (c8 % 4 == 0) {
-      scales[moe::SfOffset(static_cast<std::uint64_t>(t), static_cast<std::uint64_t>(c8 / 4),
-                           static_cast<std::uint64_t>(width8 / 4))] = static_cast<std::uint8_t>(e);
+  for (std::int64_t t = blockIdx.y; t < tokens; t += gridDim.y) {
+    const std::int64_t i = (t * width8) + c8;
+    float4 lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 hi = lo;
+    if constexpr (kFixedHc == 4) {
+      const std::int64_t base = (t * 4 * width8) + c8;
+      const uint4 n_raw0 = __ldg(normed + base);
+      const uint4 g_raw0 = __ldg(gate + base);
+      const uint4 n_raw1 = __ldg(normed + base + width8);
+      const uint4 g_raw1 = __ldg(gate + base + width8);
+      const uint4 n_raw2 = __ldg(normed + base + (2 * width8));
+      const uint4 g_raw2 = __ldg(gate + base + (2 * width8));
+      const uint4 n_raw3 = __ldg(normed + base + (3 * width8));
+      const uint4 g_raw3 = __ldg(gate + base + (3 * width8));
+      const auto accum = [&](uint4 n, uint4 g) {
+        const float4 n0 = Bf16x4(make_uint2(n.x, n.y));
+        const float4 n1 = Bf16x4(make_uint2(n.z, n.w));
+        const float4 g0 = Bf16x4(make_uint2(g.x, g.y));
+        const float4 g1 = Bf16x4(make_uint2(g.z, g.w));
+        lo = make_float4(fmaf(n0.x, Sigmoid(g0.x), lo.x), fmaf(n0.y, Sigmoid(g0.y), lo.y),
+                         fmaf(n0.z, Sigmoid(g0.z), lo.z), fmaf(n0.w, Sigmoid(g0.w), lo.w));
+        hi = make_float4(fmaf(n1.x, Sigmoid(g1.x), hi.x), fmaf(n1.y, Sigmoid(g1.y), hi.y),
+                         fmaf(n1.z, Sigmoid(g1.z), hi.z), fmaf(n1.w, Sigmoid(g1.w), hi.w));
+      };
+      accum(n_raw0, g_raw0);
+      accum(n_raw1, g_raw1);
+      accum(n_raw2, g_raw2);
+      accum(n_raw3, g_raw3);
+    } else {
+      for (int k = 0; k < hc; ++k) {
+        const std::int64_t at = (((t * hc) + k) * width8) + c8;
+        const uint4 n = __ldg(normed + at);
+        const uint4 g = __ldg(gate + at);
+        const float4 n0 = Bf16x4(make_uint2(n.x, n.y));
+        const float4 n1 = Bf16x4(make_uint2(n.z, n.w));
+        const float4 g0 = Bf16x4(make_uint2(g.x, g.y));
+        const float4 g1 = Bf16x4(make_uint2(g.z, g.w));
+        lo = make_float4(fmaf(n0.x, Sigmoid(g0.x), lo.x), fmaf(n0.y, Sigmoid(g0.y), lo.y),
+                         fmaf(n0.z, Sigmoid(g0.z), lo.z), fmaf(n0.w, Sigmoid(g0.w), lo.w));
+        hi = make_float4(fmaf(n1.x, Sigmoid(g1.x), hi.x), fmaf(n1.y, Sigmoid(g1.y), hi.y),
+                         fmaf(n1.z, Sigmoid(g1.z), hi.z), fmaf(n1.w, Sigmoid(g1.w), hi.w));
+      }
     }
-    if constexpr (kRound) {
-      const uint2 a = ToBf16x4(lo);
-      const uint2 b = ToBf16x4(hi);
-      rounded[i] = make_uint4(a.x, a.y, b.x, b.y);
+    lo = make_float4(lo.x * inv_hc, lo.y * inv_hc, lo.z * inv_hc, lo.w * inv_hc);
+    hi = make_float4(hi.x * inv_hc, hi.y * inv_hc, hi.z * inv_hc, hi.w * inv_hc);
+    dst[2 * i] = lo;
+    dst[(2 * i) + 1] = hi;
+    if constexpr (kQuantize) {
+      // Rows are whole blocks of four threads, and a block's threads share a
+      // warp, so the four are all here.
+      const unsigned lane = threadIdx.x % 32U;
+      const unsigned group = 0xfU << (lane & ~3U);
+      float amax =
+          fmaxf(fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(lo.z), fabsf(lo.w))),
+                fmaxf(fmaxf(fabsf(hi.x), fabsf(hi.y)), fmaxf(fabsf(hi.z), fabsf(hi.w))));
+      amax = fmaxf(amax, __shfl_xor_sync(group, amax, 1, 32));
+      amax = fmaxf(amax, __shfl_xor_sync(group, amax, 2, 32));
+      const std::uint32_t e = mxfp8::ScaleCode(amax);
+      const float inverse = mxfp8::InverseScale(e);
+      *reinterpret_cast<uint2*>(codes + (i * 8)) =
+          make_uint2(mxfp8::Pack4(lo.x, lo.y, lo.z, lo.w, inverse),
+                     mxfp8::Pack4(hi.x, hi.y, hi.z, hi.w, inverse));
+      if (c8 % 4 == 0) {
+        scales[moe::SfOffset(static_cast<std::uint64_t>(t), static_cast<std::uint64_t>(c8 / 4),
+                             static_cast<std::uint64_t>(width8 / 4))] =
+            static_cast<std::uint8_t>(e);
+      }
+      if constexpr (kRound) {
+        const uint2 a = ToBf16x4(lo);
+        const uint2 b = ToBf16x4(hi);
+        rounded[i] = make_uint4(a.x, a.y, b.x, b.y);
+      }
     }
   }
 }
@@ -6005,6 +6052,9 @@ std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor*
     inject_q.aux_row_bytes = affine_has_aux ? node->src[4]->ne[0] : 0;
     inject_q.bits = affine_flags & 0xFF;
     inject_q.group = (affine_flags >> 8) & 0xFF;
+    inject_q.group_shift = (inject_q.group > 0 && (inject_q.group & (inject_q.group - 1)) == 0)
+                               ? __builtin_ctz(static_cast<unsigned>(inject_q.group))
+                               : -1;
     inject_q.scale_elem = (affine_flags >> 20) & 3;
     inject_q.zero_point = (affine_flags & (1 << 22)) != 0;
   } else if (inject_kind == HcInjectKind::kMxfp8Split || inject_kind == HcInjectKind::kMxfp8Atoms) {
@@ -6154,7 +6204,6 @@ std::expected<void, KernelFailure> RunHcMixBf16(LaunchContext& launch, ggml_tens
     const HcMixLayout layout{
         .width = LlmpOpInt(node, 1), .t = LlmpOpInt(node, 2), .bf16 = LlmpOpInt(node, 4) == 1};
     const bool quantize = LlmpOpInt(node, 3) == 1;
-    const std::int64_t items = layout.width * layout.t / 8;
     auto* blob = static_cast<std::uint8_t*>(node->data);
     const mxfp8::RowsLayout rows{.k = static_cast<std::uint64_t>(layout.width),
                                  .rows = static_cast<std::uint64_t>(layout.t)};
@@ -6171,15 +6220,28 @@ std::expected<void, KernelFailure> RunHcMixBf16(LaunchContext& launch, ggml_tens
       // The padding rows' scales are zero, never stale bytes.
       (void)cudaMemsetAsync(scales, 0, rows.bytes() - rows.scales(), s);
     }
-    if (quantize && layout.bf16) {
-      HcMixBf16Kernel<true, true><<<Blocks(items, kThreads), kThreads, 0, s>>>(
-          normed, gate, dst, codes, scales, rounded, width8, hc, items, inv_hc);
+    const dim3 grid(Blocks(width8, kThreads),
+                    static_cast<unsigned>(std::min<std::int64_t>(layout.t, 65535)));
+    if (hc == 4) {
+      if (quantize && layout.bf16) {
+        HcMixBf16Kernel<true, true, 4><<<grid, kThreads, 0, s>>>(
+            normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
+      } else if (quantize) {
+        HcMixBf16Kernel<true, false, 4><<<grid, kThreads, 0, s>>>(
+            normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
+      } else {
+        HcMixBf16Kernel<false, false, 4><<<grid, kThreads, 0, s>>>(
+            normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
+      }
+    } else if (quantize && layout.bf16) {
+      HcMixBf16Kernel<true, true, 0><<<grid, kThreads, 0, s>>>(
+          normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
     } else if (quantize) {
-      HcMixBf16Kernel<true, false><<<Blocks(items, kThreads), kThreads, 0, s>>>(
-          normed, gate, dst, codes, scales, rounded, width8, hc, items, inv_hc);
+      HcMixBf16Kernel<true, false, 0><<<grid, kThreads, 0, s>>>(
+          normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
     } else {
-      HcMixBf16Kernel<false, false><<<Blocks(items, kThreads), kThreads, 0, s>>>(
-          normed, gate, dst, codes, scales, rounded, width8, hc, items, inv_hc);
+      HcMixBf16Kernel<false, false, 0><<<grid, kThreads, 0, s>>>(
+          normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
     }
   });
 }
