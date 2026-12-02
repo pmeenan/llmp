@@ -308,11 +308,22 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // SwiGLU (kDequantGemmGlu, F12-MLX-SPEED); + 2 the affine split and
   // permuted_split merged sibling projections (kVectorMulti); + 2 Q1_0 and
   // PQ2_0 prepared Q8 products (kPreparedQ8Product); + 1 affine split
-  // fused residual (kVectorAdd.rows, 1..kMaxVectorRows).
+  // fused residual (kVectorAdd.rows, 1..kMaxVectorRows); + 9 fused ReLU^2
+  // forms (kVectorRelu2: 5 fp8/mxfp8/nvfp4 + 4 NVFP4 W4A8/W4A4).
   ASSERT_EQ(implementations.size(),
             static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 +
-                2 + 1 - no_mma + (de::fp8::Available() ? 4 : 0) + (de::fp4::Available() ? 4 : 0));
+                2 + 1 + 9 - no_mma + (de::fp8::Available() ? 4 : 0) +
+                (de::fp4::Available() ? 4 : 0));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_add.affine.split.rows"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.fp8_scaled.split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.mxfp8.split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.mxfp8.scale_atoms"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.nvfp4.split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.nvfp4.scale_atoms"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.nvfp4.split.w4a8"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.nvfp4.split.w4a4"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.nvfp4.scale_atoms.w4a8"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.prepared_q8_product.q1_0.ggml_blocks"));
   EXPECT_FALSE((*source)->Owns("llmp.decode.prepare_q8_rows.q1_0.ggml_blocks"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.prepared_q8_product.pq2_0.ggml_blocks"));
@@ -365,17 +376,20 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // the GGML-blocks, split, and scale-atoms NVFP4 dequant GEMMs (Q35PF,
   // NB-Bolt-74B-SPEED, NB-Lightning-SPEED),
   // the integer forms (XM8c: split and atoms, product and GLU, int8 and FP4
-  // input), and the declared-W4A4 GEMM's plain, residual, prepared and GLU
-  // forms over scale atoms (NV4P, nv4bias), where the build has it.
+  // input), the 6 fused residual forms (split/atoms + w4a8/w4a4), the 6 fused
+  // ReLU^2 forms (split/atoms + w4a8/w4a4), and the declared-W4A4 GEMM's
+  // plain, residual, prepared and GLU forms over scale atoms (NV4P, nv4bias),
+  // where the build has it.
   EXPECT_EQ((*nvfp4_source)->Implementations().size(),
-            4U * 4U + 2U + 3U + 8U + 6U + (de::fp4::Available() ? 4U : 0U));
+            4U * 4U + 2U + 3U + 8U + 6U + 6U + (de::fp4::Available() ? 4U : 0U));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_add.nvfp4.scale_atoms.w4a4"));
+  EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_relu2.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_glu.nvfp4.split.w4a8"));
 
   auto fp8_source = de::ProductsSelectedSource(fmt::Encoding::kFp8Scaled);
   ASSERT_TRUE(fp8_source);
-  EXPECT_EQ((*fp8_source)->Implementations().size(), 5U + (de::fp8::Available() ? 4U : 0U));
+  EXPECT_EQ((*fp8_source)->Implementations().size(), 6U + (de::fp8::Available() ? 4U : 0U));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.fp8_scaled.split"));

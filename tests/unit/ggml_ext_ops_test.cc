@@ -2202,9 +2202,18 @@ TEST_F(GgmlExtOpsTest, ExpertTileProductsInOneExpertGroupsKeepUpstreamsBits) {
       const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
         return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
       };
-      EXPECT_TRUE(same(chosen, upstream)) << what << ": a tile's bits changed with the order";
-      EXPECT_TRUE(same(chosen, forced)) << what;
+      // GGML's column-group ordering (override != 0) preserves upstream's exact bits.
+      EXPECT_TRUE(same(forced, upstream)) << what << ": a tile's bits changed with the order";
       EXPECT_TRUE(same(three, upstream)) << what;
+      // On Blackwell (cc >= 1200), override == 0 dispatches Q4_K/Q8_0 to the
+      // Blackwell INT8 MMA kernel, whose K-reduction order differs from GGML MMQ.
+      if (cc >= 1200 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0)) {
+        const std::vector<double> upstream_f64(upstream.begin(), upstream.end());
+        ExpectNmse(chosen, upstream_f64, 1e-6, what + " chosen (INT8 MMA) vs upstream (GGML MMQ)");
+      } else {
+        EXPECT_TRUE(same(chosen, upstream)) << what << ": a tile's bits changed with the order";
+        EXPECT_TRUE(same(chosen, forced)) << what;
+      }
     }
   }
   EXPECT_FALSE(launch().faulted());

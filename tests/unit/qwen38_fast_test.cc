@@ -2382,7 +2382,7 @@ TEST_F(Qwen38FastTest, GdnStepIsTheColumnsRecurrenceInPlace) {
     EXPECT_EQ(Download(state_read), state_h) << what;
     EXPECT_EQ(Download(state_commit), Download(state)) << what;
     EXPECT_EQ(PlannedFor(ref), kg::kGatedDeltaNetColumnsName) << what;
-    EXPECT_EQ(PlannedFor(step), kg::kGdnStepName) << what;
+    EXPECT_EQ(PlannedFor(step), kg::kGdnStepNormGateName) << what;
     const auto ref_h = Download(ref);
     const auto attn = Download(step);
     const auto state_after = Download(state);
@@ -2457,7 +2457,7 @@ TEST_F(Qwen38FastTest, GdnStepF16StateIsTheF32RecurrenceRoundedOnce) {
     ggml_tensor* step = kg::GdnStep(c(), q, k, v, g, beta, state);
     ggml_tensor* read = kg::GdnStep(c(), q, k, v, g, beta, state_read, false);
     Run({wide_step, step, read});
-    EXPECT_EQ(PlannedFor(step), kg::kGdnStepName) << what;
+    EXPECT_EQ(PlannedFor(step), kg::kGdnStepNormGateName) << what;
     EXPECT_EQ(Download(step), Download(wide_step)) << what;
     EXPECT_EQ(Download(read), Download(wide_step)) << what;
     EXPECT_EQ(Download<std::uint16_t>(state_read), half) << what;
@@ -4244,7 +4244,7 @@ TEST_F(Qwen38FastTest, ThePlanTakesTheFastOpsOnlyWhenItsOptionsSayTo) {
   auto short_step = LowerModelStep(4, 7000, fast);
   ASSERT_TRUE(short_step.has_value());
   EXPECT_TRUE(has_impl(*short_step, kg::kGdnGatesName));
-  EXPECT_TRUE(has_impl(*short_step, kg::kGdnStepName));
+  EXPECT_TRUE(has_impl(*short_step, kg::kGdnStepNormGateName));
   EXPECT_TRUE(has_impl(*short_step, kg::kMxfp8MulMatVecName));
   EXPECT_FALSE(has_impl(*short_step, kg::kMxfp8QuantizeName));
   EXPECT_FALSE(has_impl(*short_step, kg::kMxfp8GemmName));
@@ -4284,6 +4284,7 @@ TEST_F(Qwen38FastTest, ThePlanTakesTheFastOpsOnlyWhenItsOptionsSayTo) {
   auto no_gdn_step = without_pattern("gdn_step", 8);
   ASSERT_TRUE(no_gdn_step.has_value());
   EXPECT_FALSE(has_impl(*no_gdn_step, kg::kGdnStepName));
+  EXPECT_FALSE(has_impl(*no_gdn_step, kg::kGdnStepNormGateName));
   EXPECT_FALSE(has_impl(*no_gdn_step, kg::kGdnHistoryName));
 
   auto no_gdn_gates = without_pattern("gdn_gates", 8);

@@ -149,6 +149,21 @@ void ExpectSameBytes(const std::vector<T>& got, const std::vector<T>& want,
                 << " values differ, the first at " << first;
 }
 
+void ExpectNmse(const std::vector<float>& got, const std::vector<float>& want, double bound,
+                const std::string& what) {
+  ASSERT_EQ(got.size(), want.size()) << what;
+  double num = 0.0;
+  double den = 0.0;
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(got[i])) << what << " non-finite at " << i;
+    const double d = static_cast<double>(got[i]) - static_cast<double>(want[i]);
+    num += d * d;
+    den += static_cast<double>(want[i]) * static_cast<double>(want[i]);
+  }
+  ASSERT_GT(den, 0.0) << what;
+  EXPECT_LE(num / den, bound) << what << ": NMSE=" << (num / den);
+}
+
 std::vector<std::uint8_t> QuantizeWeights(ggml_type type, std::int64_t k, std::int64_t rows,
                                           std::uint64_t seed) {
   const std::size_t total = static_cast<std::size_t>(k * rows);
@@ -1465,14 +1480,27 @@ TEST_F(Dsv4StagesTest, ExtendedGluPairAndPrequantMatchSeparateProducts) {
     Poison(gate);
     Poison(glu);
     Launched(kg::MulMatIdQPairGlu(launch(), up, gate, glu), "fused pair glu");
+    // On GB10, MulMatIdQPair dispatches Q4_K/Q8_0 to Blackwell INT8 MMA while
+    // MulMatIdQPairGlu's fused up+SwiGLU uses GGML's MMQ epilogue kernel
+    // (different K-reduction order); gate uses the same kernel in both paths.
+    const bool up_uses_int8_mma =
+        tc.up_type == GGML_TYPE_Q4_K || tc.up_type == GGML_TYPE_Q8_0;
     ExpectSameBytes(Download(gate), want_gate, "fused gate");
-    ExpectSameBytes(Download(glu), want_glu, "fused swiglu");
+    if (up_uses_int8_mma) {
+      ExpectNmse(Download(glu), want_glu, 1e-6, "fused swiglu");
+    } else {
+      ExpectSameBytes(Download(glu), want_glu, "fused swiglu");
+    }
 
     Poison(glu);
     Poison(down);
     Launched(kg::MulMatIdQPairGluQ8(launch(), up, gate, glu, tc.layout), "fused pair glu q8");
     Launched(kg::MulMatIdQCompactPrequant(launch(), down), "prequantized down");
-    ExpectSameBytes(Download(down), want_down, "prequantized down bytes");
+    if (up_uses_int8_mma) {
+      ExpectNmse(Download(down), want_down, 1e-4, "prequantized down");
+    } else {
+      ExpectSameBytes(Download(down), want_down, "prequantized down bytes");
+    }
   }
 }
 

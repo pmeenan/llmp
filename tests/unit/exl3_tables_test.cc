@@ -87,15 +87,33 @@ TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
     EXPECT_EQ(k::ReconstructKernel(1, bits), nullptr);
     EXPECT_EQ(k::ReconstructHadKernel(1, bits), nullptr);
   }
-  // The GEMV: K = 2, 3 and 4, both outputs, both row modes, both configurations.
+  // The GEMV: every compiled (codebook, bits, half_bit) variant across both
+  // outputs, both row modes, and both configurations is non-null and distinct;
+  // every uncompiled (codebook, bits, half_bit) returns nullptr.
   std::set<const void*> gemv;
-  for (const auto [bits, codebook, half_bit] : llmp::kernels::exl3::kGemvVariants) {
-    for (const bool fp32 : {false, true}) {
-      for (int mmode = 0; mmode < 2; ++mmode) {
-        for (int cfg = 0; cfg < 2; ++cfg) {
-          gemv.insert(k::GemvKernel(llmp::kernels::exl3::UpstreamCodebook(codebook), bits, fp32,
-                                    mmode, cfg));
-          EXPECT_EQ(k::GemvKernel(1, 5, fp32, mmode, cfg), nullptr);
+  for (const auto codebook :
+       {llmp::format::Codebook::kMcg, llmp::format::Codebook::k3Inst,
+        llmp::format::Codebook::kMul1}) {
+    const int upstream_cb = llmp::kernels::exl3::UpstreamCodebook(codebook);
+    for (int bits = 1; bits <= 8; ++bits) {
+      for (const bool half_bit : {false, true}) {
+        const bool compiled = llmp::kernels::exl3::GemvRateCompiled(codebook, bits, half_bit);
+        for (const bool fp32 : {false, true}) {
+          for (int mmode = 0; mmode < 2; ++mmode) {
+            for (int cfg = 0; cfg < 2; ++cfg) {
+              const void* kernel = k::GemvKernel(upstream_cb, bits, fp32, mmode, cfg, half_bit);
+              if (compiled) {
+                EXPECT_NE(kernel, nullptr)
+                    << "cb=" << upstream_cb << " bits=" << bits << " half_bit=" << half_bit;
+                EXPECT_TRUE(gemv.insert(kernel).second)
+                    << "duplicate GEMV kernel for cb=" << upstream_cb << " bits=" << bits
+                    << " half_bit=" << half_bit;
+              } else {
+                EXPECT_EQ(kernel, nullptr)
+                    << "cb=" << upstream_cb << " bits=" << bits << " half_bit=" << half_bit;
+              }
+            }
+          }
         }
       }
     }
