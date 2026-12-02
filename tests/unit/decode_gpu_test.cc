@@ -6476,7 +6476,9 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
       {.k = 5120, .n = 160, .first = 8, .outputs = 140, .rows_list = {1, 2, 4, 8}},
       {.k = 256, .n = 2100, .first = 16, .outputs = 2060, .rows_list = {1, 2, 3, 4, 5, 8, 9}},
       // Exercise wide outputs with non-multiple-of-32 outputs and K=5120.
-      {.k = 5120, .n = 4112, .first = 8, .outputs = 4097, .rows_list = {1, 2, 4, 8}},
+      {.k = 5120, .n = 4112, .first = 8, .outputs = 4097, .rows_list = {1, 2, 3, 4, 8}},
+      // Exercise 128/64-chunk burst + 32-chunk remainder + scalar tail at rows=3,4.
+      {.k = 5376, .n = 260, .first = 4, .outputs = 250, .rows_list = {1, 2, 3, 4, 5, 8}},
   };
   for (const DecoderId id : {DecoderId::kQ1_0Blocks, DecoderId::kPq2_0Blocks}) {
     for (const auto& sc : cases) {

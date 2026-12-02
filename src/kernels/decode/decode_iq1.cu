@@ -2046,9 +2046,10 @@ __global__ void __launch_bounds__(128)
 }
 
 // Zero-__syncthreads() multi-output-per-warp coalesced uint4 Q1_0 vector product for small
-// batches (rows = 2..4, outputs > 128): 4 warps/CTA x Outs outputs/warp, 32 chunks/step
-// (144 B/row = 9 uint4s, zero scalar tail for all K % 1024 == 0). Shares each loaded Q8_1
-// activation across `Outs` outputs and each unpacked 1-bit mask across `Cols` batch rows.
+// batches (rows = 3..4, outputs > 128): 4 warps/CTA x Outs outputs/warp, 128-chunk full-warp
+// burst (576 B/row = 36 uint4s) + 32-chunk coalesced remainder (zero scalar tail for all
+// K % 1024 == 0). Shares each loaded Q8_1 activation across `Outs` outputs and each unpacked
+// 1-bit mask across `Cols` batch rows.
 template <int Cols, int Outs>
 __global__ void __launch_bounds__(128)
     Q1_0VectorQ8WarpMultiKernel(const Args a, int4* qs, uint2* d8_sum_in) {
@@ -2066,7 +2067,8 @@ __global__ void __launch_bounds__(128)
     row_ptr[o] = a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.row_bytes);
   }
   constexpr std::uint32_t kWarpBytes = 8U * kQ1_0BlockBytes;  // 144 B = 9 uint4s
-  __shared__ alignas(16) std::uint8_t smem[4][Outs][kWarpBytes];
+  constexpr std::uint32_t kTileBytes = 4U * kWarpBytes;       // 576 B = 36 uint4s
+  __shared__ alignas(16) std::uint8_t smem[4][Outs][kTileBytes];
   const bool aligned16 =
       ((reinterpret_cast<std::uintptr_t>(a.w.data) & 15U) == 0U) && ((a.w.row_bytes & 15U) == 0U);
   float acc[Outs][Cols];
@@ -2079,6 +2081,65 @@ __global__ void __launch_bounds__(128)
   const std::uint32_t q_off = b_off + 2U + ((lane & 3U) * 4U);
   std::uint32_t c_base = 0U;
   if (aligned16) {
+    for (; c_base + 128U <= chunks; c_base += 128U) {
+      const std::uint64_t off = static_cast<std::uint64_t>(c_base >> 5U) * kWarpBytes;
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) {
+        const auto* p128 = reinterpret_cast<const uint4*>(row_ptr[o] + off);
+        auto* s128 = reinterpret_cast<uint4*>(smem[wid][o]);
+        const uint4 v0 = __ldg(p128 + lane);
+        uint4 v1{};
+        if (lane < 4U) v1 = __ldg(p128 + 32U + lane);
+        s128[lane] = v0;
+        if (lane < 4U) s128[32U + lane] = v1;
+      }
+      __syncwarp();
+#pragma unroll 1
+      for (int u = 0; u < 4; ++u) {
+        const std::uint32_t c = c_base + (static_cast<std::uint32_t>(u) * 32U) + lane;
+        int4 a0[Cols];
+        int4 a1[Cols];
+        float d8[Cols];
+        int sum_q[Cols];
+#pragma unroll
+        for (int t = 0; t < Cols; ++t) {
+          if (static_cast<std::uint32_t>(t) < a.rows) {
+            const std::uint64_t tc = (static_cast<std::uint64_t>(t) * chunks) + c;
+            a0[t] = qs[tc * 2U];
+            a1[t] = qs[(tc * 2U) + 1U];
+            const uint2 meta = d8_sum_in[tc];
+            d8[t] = __uint_as_float(meta.x);
+            sum_q[t] = static_cast<int>(meta.y);
+          }
+        }
+#pragma unroll
+        for (int o = 0; o < Outs; ++o) {
+          const std::uint8_t* sb = smem[wid][o] + (static_cast<std::uint32_t>(u) * kWarpBytes);
+          const float d1 =
+              __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sb + b_off)));
+          const auto* qs16 = reinterpret_cast<const unsigned short*>(sb + q_off);
+          const std::uint32_t q =
+              static_cast<std::uint32_t>(qs16[0]) | (static_cast<std::uint32_t>(qs16[1]) << 16U);
+          const int m0 = static_cast<int>((q >> 0U) & kByteOnes);
+          const int m1 = static_cast<int>((q >> 1U) & kByteOnes);
+          const int m2 = static_cast<int>((q >> 2U) & kByteOnes);
+          const int m3 = static_cast<int>((q >> 3U) & kByteOnes);
+          const int m4 = static_cast<int>((q >> 4U) & kByteOnes);
+          const int m5 = static_cast<int>((q >> 5U) & kByteOnes);
+          const int m6 = static_cast<int>((q >> 6U) & kByteOnes);
+          const int m7 = static_cast<int>((q >> 7U) & kByteOnes);
+#pragma unroll
+          for (int t = 0; t < Cols; ++t) {
+            if (static_cast<std::uint32_t>(t) < a.rows) {
+              const int dot =
+                  Q1Dot32Unpacked(m0, m1, m2, m3, m4, m5, m6, m7, a0[t], a1[t], sum_q[t]);
+              acc[o][t] = fmaf(d1 * d8[t], static_cast<float>(dot), acc[o][t]);
+            }
+          }
+        }
+      }
+      __syncwarp();
+    }
     for (; c_base + 32U <= chunks; c_base += 32U) {
       const std::uint64_t off = static_cast<std::uint64_t>(c_base >> 5U) * kWarpBytes;
       uint4 v[Outs];
@@ -2505,8 +2566,9 @@ __global__ void __launch_bounds__(128)
 }
 
 // Zero-__syncthreads() multi-output-per-warp coalesced uint4 PQ2_0 vector product for small
-// batches (rows = 2..4, outputs > 128): 4 warps/CTA x Outs outputs/warp, 32 chunks/step
-// (272 B/row = 17 uint4s, zero scalar tail for all K % 1024 == 0).
+// batches (rows = 3..4, outputs > 128): 4 warps/CTA x Outs outputs/warp, 64-chunk full-warp
+// burst (544 B/row = 34 uint4s) + 32-chunk coalesced remainder (zero scalar tail for all
+// K % 1024 == 0).
 template <int Cols, int Outs>
 __global__ void __launch_bounds__(128)
     Pq2_0VectorQ8WarpMultiKernel(const Args a, int4* qs, uint2* d8_sum_in) {
@@ -2524,7 +2586,8 @@ __global__ void __launch_bounds__(128)
     row_ptr[o] = a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.row_bytes);
   }
   constexpr std::uint32_t kWarpBytes = 8U * kPq2_0BlockBytes;  // 272 B = 17 uint4s
-  __shared__ alignas(16) std::uint8_t smem[4][Outs][kWarpBytes];
+  constexpr std::uint32_t kTileBytes = 2U * kWarpBytes;        // 544 B = 34 uint4s
+  __shared__ alignas(16) std::uint8_t smem[4][Outs][kTileBytes];
   const bool aligned16 =
       ((reinterpret_cast<std::uintptr_t>(a.w.data) & 15U) == 0U) && ((a.w.row_bytes & 15U) == 0U);
   float acc[Outs][Cols];
@@ -2537,7 +2600,66 @@ __global__ void __launch_bounds__(128)
   const std::uint32_t q_off = b_off + 2U + ((lane & 3U) * 8U);
   std::uint32_t c_base = 0U;
   if (aligned16) {
-    for (; c_base + 32U <= chunks; c_base += 32U) {
+    for (; c_base + 64U <= chunks; c_base += 64U) {
+      const std::uint64_t off = static_cast<std::uint64_t>(c_base >> 5U) * kWarpBytes;
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) {
+        const auto* p128 = reinterpret_cast<const uint4*>(row_ptr[o] + off);
+        auto* s128 = reinterpret_cast<uint4*>(smem[wid][o]);
+        const uint4 v0 = __ldg(p128 + lane);
+        uint4 v1{};
+        if (lane < 2U) v1 = __ldg(p128 + 32U + lane);
+        s128[lane] = v0;
+        if (lane < 2U) s128[32U + lane] = v1;
+      }
+      __syncwarp();
+#pragma unroll 1
+      for (int u = 0; u < 2; ++u) {
+        const std::uint32_t c = c_base + (static_cast<std::uint32_t>(u) * 32U) + lane;
+        int4 a0[Cols];
+        int4 a1[Cols];
+        float d8[Cols];
+        int sum_q[Cols];
+#pragma unroll
+        for (int t = 0; t < Cols; ++t) {
+          if (static_cast<std::uint32_t>(t) < a.rows) {
+            const std::uint64_t tc = (static_cast<std::uint64_t>(t) * chunks) + c;
+            a0[t] = qs[tc * 2U];
+            a1[t] = qs[(tc * 2U) + 1U];
+            const uint2 meta = d8_sum_in[tc];
+            d8[t] = __uint_as_float(meta.x);
+            sum_q[t] = static_cast<int>(meta.y);
+          }
+        }
+#pragma unroll
+        for (int o = 0; o < Outs; ++o) {
+          const std::uint8_t* sb = smem[wid][o] + (static_cast<std::uint32_t>(u) * kWarpBytes);
+          const float d2 =
+              __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sb + b_off)));
+          std::uint32_t wlo = 0U;
+          std::uint32_t whi = 0U;
+          LoadPq2CodesSmem(sb, q_off, wlo, whi);
+          const int tw0 = static_cast<int>(wlo & kPq2Mask);
+          const int tw1 = static_cast<int>((wlo >> 2U) & kPq2Mask);
+          const int tw2 = static_cast<int>((wlo >> 4U) & kPq2Mask);
+          const int tw3 = static_cast<int>((wlo >> 6U) & kPq2Mask);
+          const int tw4 = static_cast<int>(whi & kPq2Mask);
+          const int tw5 = static_cast<int>((whi >> 2U) & kPq2Mask);
+          const int tw6 = static_cast<int>((whi >> 4U) & kPq2Mask);
+          const int tw7 = static_cast<int>((whi >> 6U) & kPq2Mask);
+#pragma unroll
+          for (int t = 0; t < Cols; ++t) {
+            if (static_cast<std::uint32_t>(t) < a.rows) {
+              const int dot = Pq2Dot32Unpacked(tw0, tw1, tw2, tw3, tw4, tw5, tw6, tw7, a0[t], a1[t],
+                                               sum_q[t]);
+              acc[o][t] = fmaf(d2 * d8[t], static_cast<float>(dot), acc[o][t]);
+            }
+          }
+        }
+      }
+      __syncwarp();
+    }
+    if (c_base + 32U <= chunks) {
       const std::uint64_t off = static_cast<std::uint64_t>(c_base >> 5U) * kWarpBytes;
       uint4 v[Outs];
       if (lane < 17U) {
@@ -2592,6 +2714,7 @@ __global__ void __launch_bounds__(128)
           }
         }
       }
+      c_base += 32U;
       __syncwarp();
     }
   }
