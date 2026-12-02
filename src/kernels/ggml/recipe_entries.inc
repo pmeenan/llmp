@@ -1351,6 +1351,18 @@ LLMP_GGML_RECIPE("llmp.moe.combine", llmp::ir::Fused(llmp::ir::FusedKind::kMoeCo
                  ([](ConstNodes n) { return CheckMoeCombine(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMoeCombine(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(
+    kMoeCombineAddName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
+    "MoeCombineKernel<true>: register-fused MoE combine + residual add in one DRAM write", 2,
+    ([](ConstNodes n) { return CheckMoeCombineAdd(n[0], n[1]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunMoeCombineAdd(launch, n[0], n[1]); }))
+
+LLMP_GGML_RECIPE(
+    kMoeCombineHcName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
+    "MoeCombineHcKernel: register-fused MoE combine + HC combine in one launch", 2,
+    ([](ConstNodes n) { return CheckMoeCombineHc(n[0], n[1]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunMoeCombineHc(launch, n[0], n[1]); }))
+
 LLMP_GGML_RECIPE("llmp.bf16", llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "Bf16Kernel: __float2bfloat16, an element a thread", 1,
                  ([](ConstNodes n) { return CheckBf16(n[0]); }),
@@ -1903,6 +1915,12 @@ LLMP_GGML_RECIPE("llmp.q8_1", llmp::ir::Primitive(llmp::ir::Op::kPrepare),
                  "quantize_row_q8_1_cuda: rows padded to 512 values, once for every product", 1,
                  ([](ConstNodes n) { return CheckQuantizeQ8(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunQuantizeQ8(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(
+    kVecQGluQ8Name, llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
+    "VecQGluQ8Kernel: direct Q8_1 register/SMEM GLU epilogue eliminating F32 round-trip", 2,
+    ([](ConstNodes n) { return CheckVecQGluQ8(n[0], n[1]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunVecQGluQ8(launch, n[0], n[1]); }))
 
 LLMP_GGML_RECIPE("llmp.mmvq.prepared", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  "original ggml_cuda_op_mul_mat_vec_q over a shared padded Q8_1 input; "

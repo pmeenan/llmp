@@ -42,6 +42,10 @@ struct VecQDesc {
   const float* w_bias = nullptr;  // optional per-expert F32 [nrows, experts] bias for w
   const float* g_bias = nullptr;  // optional per-expert F32 [nrows, experts] bias for g
   int bias_expert = 0;            // floats between experts in w_bias / g_bias
+  void* q8_dst = nullptr;         // direct block_q8_1 output (VecQGluQ8), or null
+  int q8_token = 0;               // Q8_1 blocks between tokens in q8_dst
+  int q8_slot = 0;                // Q8_1 blocks between slots in q8_dst (0 when dense)
+  int q8_row_blocks = 0;          // padded Q8_1 blocks per output row
 };
 
 // The launch configurations built (for measurement): -1 is the default
@@ -49,6 +53,7 @@ struct VecQDesc {
 int VecQVariants();
 std::string VecQVariantName(int variant);
 bool LaunchVecQ(ggml_type type, const VecQDesc& d, int variant, cudaStream_t stream);
+bool LaunchVecQGluQ8(ggml_type type, const VecQDesc& d, cudaStream_t stream);
 
 }  // namespace llmp::kernels::ggml
 

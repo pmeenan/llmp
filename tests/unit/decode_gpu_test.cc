@@ -9017,6 +9017,76 @@ TEST_F(DecodeGpuTest, AffineClusterMultiGroup32K2560MatchesSeparate) {
   }
 }
 
+TEST_F(DecodeGpuTest, AffineVectorMultiSubsetGroupingMatchesSeparate) {
+  // W8: verifies LaunchAffineVectorMulti partitions mixed (group=64 + group=32)
+  // sibling projections into matching subsets instead of falling back to all
+  // separate launches, and matches separate RunVector products across M=1,2,4.
+  constexpr std::uint64_t kK = 1024;
+  constexpr std::uint32_t kNumProjs = 4;
+  constexpr std::uint64_t kOuts[kNumProjs] = {512, 256, 384, 128};
+  constexpr std::uint16_t kGroups[kNumProjs] = {64, 32, 64, 32};
+  std::vector<std::unique_ptr<DeviceWeight>> weights;
+  for (std::uint32_t i = 0; i < kNumProjs; ++i) {
+    weights.push_back(Upload(MakeWeight(DecoderId::kAffineSplit, kK, kOuts[i] + 4, 1, rng_, false,
+                                        2, 128, 128, false, kGroups[i])));
+  }
+  for (const std::uint32_t num_projs : {std::uint32_t{3}, std::uint32_t{4}}) {
+    for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}}) {
+      SCOPED_TRACE(std::format("num_projs={} rows={}", num_projs, rows));
+      const Inputs x = MakeInputs(rows, kK, rng_);
+      const std::uint64_t scratch_bytes = decode::AffinePreparedBytes(kK, rows, 1);
+      const Buffer scratch(scratch_bytes);
+      std::vector<std::unique_ptr<Buffer>> y_multi;
+      std::vector<std::unique_ptr<Buffer>> y_ref;
+      decode::MultiProduct mp{};
+      mp.num_projs = num_projs;
+      mp.x = x.device->as<float>();
+      mp.rows = rows;
+      mp.x_stride = x.stride;
+      mp.scratch = scratch.as<void>();
+      mp.scratch_bytes = scratch_bytes;
+      mp.bf16_input_truncation = true;
+      for (std::uint32_t i = 0; i < num_projs; ++i) {
+        y_multi.push_back(std::make_unique<Buffer>(rows * kOuts[i] * sizeof(float)));
+        y_ref.push_back(std::make_unique<Buffer>(rows * kOuts[i] * sizeof(float)));
+        mp.weights[i] = weights[i]->weight();
+        mp.first[i] = 2;
+        mp.outputs[i] = kOuts[i];
+        mp.y[i] = y_multi[i]->as<float>();
+        mp.y_stride[i] = kOuts[i];
+        ASSERT_TRUE(decode::RunVector({.weight = weights[i]->weight(),
+                                       .first = 2,
+                                       .outputs = kOuts[i],
+                                       .x = x.device->as<float>(),
+                                       .rows = rows,
+                                       .x_stride = x.stride,
+                                       .y = y_ref[i]->as<float>(),
+                                       .y_stride = kOuts[i],
+                                       .scratch = scratch.as<void>(),
+                                       .scratch_bytes = scratch_bytes,
+                                       .vector_path =
+                                           ((arch_ == 121 && rows >= 2 &&
+                                             !(num_projs == 3 && i == 1))
+                                                ? decode::VectorPath::kTiles
+                                                : decode::VectorPath::kAutoRows),
+                                       .bf16_input_truncation = true},
+                                      nullptr)
+                        .has_value());
+      }
+      ASSERT_TRUE(decode::RunVectorMulti(mp, nullptr).has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      for (std::uint32_t i = 0; i < num_projs; ++i) {
+        const auto gm = y_multi[i]->Get<float>();
+        const auto gr = y_ref[i]->Get<float>();
+        for (std::size_t idx = 0; idx < gm.size(); ++idx) {
+          EXPECT_NEAR(gm[idx], gr[idx], 1e-3f + (1e-3f * std::abs(gr[idx])))
+              << "proj=" << i << " idx=" << idx;
+        }
+      }
+    }
+  }
+}
+
 TEST_F(DecodeGpuTest, AffineGroupedVectorActiveCols1VsMultiMatchesFp64) {
   // W7B Fix 2D: exercises AffineGroupedVector256Kernel with kMaxCols=4 where some
   // experts have active_cols==1 (fast path) and others have 2, 3, 4 active cols.

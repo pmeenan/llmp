@@ -2886,6 +2886,101 @@ std::expected<void, KernelFailure> CheckMoeCombine(const ggml_tensor* node) {
   return {};
 }
 
+namespace {
+
+const ggml_tensor* RootStorage(const ggml_tensor* t) {
+  while (t != nullptr && t->view_src != nullptr) t = t->view_src;
+  return t;
+}
+
+std::expected<void, KernelFailure> CheckMoeCombineProducer(const ggml_tensor* combine) {
+  if (combine == nullptr) return Rejected("missing MoE combine producer");
+  const auto op = LlmpOpOf(combine);
+  if (op == LlmpOp::kMoeCombine) return CheckMoeCombine(combine);
+  if (op == LlmpOp::kDsv4Combine && LlmpOpInt(combine, 0) == 1) {
+    if (auto checked = CheckDsv4Combine(combine); !checked) return checked;
+    if (std::cmp_greater(ggml_nelements(combine) / 4, kInt32Max)) {
+      return Rejected("MoE combine fusion requires combine output within 1D float4 grid");
+    }
+    return {};
+  }
+  if (op == LlmpOp::kDsv4WeightedReduce) {
+    if (auto checked = CheckDsv4OrderedReduce(combine); !checked) return checked;
+    const ggml_tensor* down = combine->src[0];
+    if (down == nullptr || down->ne[0] % 4 != 0 || !Aligned(down, 16) || !Aligned(combine, 16) ||
+        std::cmp_greater(down->ne[1], kInt32Max) ||
+        std::cmp_greater(ggml_nelements(combine) / 4, kInt32Max)) {
+      return Rejected("MoE combine fusion requires float4-aligned weighted reduce");
+    }
+    return {};
+  }
+  return Rejected("MoE combine fusion requires kMoeCombine, CombineSelectedWeights, or "
+                  "Dsv4OrderedReduce");
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> CheckMoeCombineAdd(const ggml_tensor* combine,
+                                                      const ggml_tensor* add) {
+  if (auto checked = CheckMoeCombineProducer(combine); !checked) return checked;
+  if (add == nullptr || add->op != GGML_OP_ADD || add->src[0] == nullptr ||
+      add->src[1] == nullptr) {
+    return Rejected("llmp.moe.combine_add requires a GGML_OP_ADD consumer");
+  }
+  const auto is_combine_input = [&](const ggml_tensor* s) {
+    return RootStorage(s) == combine && s->view_offs == 0 && ggml_are_same_shape(s, combine) &&
+           IsF32(s) && Packed(s);
+  };
+  const bool s0_is_combine = is_combine_input(add->src[0]);
+  const bool s1_is_combine = is_combine_input(add->src[1]);
+  if (s0_is_combine == s1_is_combine) {
+    return Rejected("llmp.moe.combine_add requires exactly one operand from combine");
+  }
+  const ggml_tensor* residual = s0_is_combine ? add->src[1] : add->src[0];
+  if (!IsF32(add) || !Packed(add) || !Aligned(add, 16) || !ggml_are_same_shape(add, combine) ||
+      !IsF32(residual) || !Packed(residual) || !Aligned(residual, 16) ||
+      !ggml_are_same_shape(residual, combine)) {
+    return Rejected("llmp.moe.combine_add requires packed 16-byte aligned F32 residual and output");
+  }
+  if (!Bound(add) || !Bound(residual) || !AllCurrent({add, residual}) || !AllSane({add, residual}) ||
+      !Disjoint(add, residual, true)) {
+    return Rejected("llmp.moe.combine_add requires bound, current, non-partially-overlapping F32 "
+                    "residual and output");
+  }
+  for (const ggml_tensor* src : combine->src) {
+    if (src != nullptr && !Disjoint(add, src, false)) {
+      return Rejected("llmp.moe.combine_add output overlaps a combine input");
+    }
+  }
+  return {};
+}
+
+bool MoeCombineAddPairs(const ggml_tensor* combine, const ggml_tensor* add) {
+  return CheckMoeCombineAdd(combine, add).has_value();
+}
+
+std::expected<void, KernelFailure> CheckMoeCombineHc(const ggml_tensor* combine,
+                                                     const ggml_tensor* hc) {
+  if (auto checked = CheckMoeCombineProducer(combine); !checked) return checked;
+  if (auto checked = CheckHcCombine(hc); !checked) return checked;
+  const ggml_tensor* hc_out = hc->src[1];
+  if (hc_out == nullptr || RootStorage(hc_out) != combine || hc_out->view_offs != 0 ||
+      !IsF32(hc_out) || !Packed(hc_out) || ggml_nelements(hc_out) != ggml_nelements(combine) ||
+      hc->ne[0] != combine->ne[0] || hc->ne[2] != combine->ne[1]) {
+    return Rejected("llmp.moe.combine_hc requires HcCombine reading combine output");
+  }
+  for (const ggml_tensor* src : combine->src) {
+    if (src != nullptr && !Disjoint(hc, src, false)) {
+      return Rejected("llmp.moe.combine_hc output overlaps a combine input");
+    }
+  }
+  return {};
+}
+
+bool MoeCombineHcPairs(const ggml_tensor* combine, const ggml_tensor* hc) {
+  return CheckMoeCombineHc(combine, hc).has_value();
+}
+
 std::expected<void, KernelFailure> CheckBf16(const ggml_tensor* node) {
   if (auto checked = CheckCustom(node, LlmpOp::kBf16, 1); !checked) {
     return checked;
@@ -6382,6 +6477,43 @@ std::expected<void, KernelFailure> CheckVecQ(const ggml_tensor* node) {
     return Rejected("a packed output disjoint from its operands, within the kernel's grid");
   }
   return {};
+}
+
+std::expected<void, KernelFailure> CheckVecQGluQ8(const ggml_tensor* vecq, const ggml_tensor* q8) {
+  if (auto checked = CheckVecQ(vecq); !checked) return checked;
+  if (auto checked = CheckQuantizeQ8(q8); !checked) return checked;
+  if (q8->src[0] != vecq) {
+    return Rejected("llmp.vecq.glu_q8 requires llmp.q8_1 reading the vecq GLU output");
+  }
+  if (LlmpOpInt(vecq, 2) == 0) {
+    return Rejected("llmp.vecq.glu_q8 requires a vecq GLU node");
+  }
+  const ggml_tensor* w = vecq->src[0];
+  if (w == nullptr || w->ne[1] <= 0 || w->ne[1] % 32 != 0) {
+    return Rejected("llmp.vecq.glu_q8 requires output rows a positive multiple of 32");
+  }
+  // Keep dense GB10 Tensor-Core MMA (VecQMmaKernel) for wide Q4_K/Q5_K/Q6_K at T >= 2,
+  // and keep high-CTA dense VecQKernel when nrows < 4096 (at 32 rows/CTA, < 128 CTAs
+  // under-populates GB10's 48 SMs).
+  const bool routed = vecq->src[2] != nullptr && vecq->src[2]->type == GGML_TYPE_I32;
+  const int tokens = LlmpOpInt(vecq, 0);
+  if (!routed && w->ne[2] == 1 && w->ne[1] < 4096) {
+    return Rejected("narrow dense GLU keeps high-CTA VecQKernel");
+  }
+  if (!routed && w->ne[2] == 1 && tokens >= 2 && w->ne[1] >= 4096 &&
+      (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K)) {
+    return Rejected("wide multi-token dense K-quant GLU keeps VecQMmaKernel");
+  }
+  for (const ggml_tensor* src : vecq->src) {
+    if (src != nullptr && !Disjoint(q8, src, false)) {
+      return Rejected("llmp.vecq.glu_q8 Q8_1 output overlaps a vecq input");
+    }
+  }
+  return {};
+}
+
+bool VecQGluQ8Pairs(const ggml_tensor* vecq, const ggml_tensor* q8) {
+  return CheckVecQGluQ8(vecq, q8).has_value();
 }
 
 std::expected<void, KernelFailure> CheckDsv4Route(const ggml_tensor* node) {

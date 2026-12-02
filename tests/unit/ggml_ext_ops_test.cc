@@ -16588,4 +16588,157 @@ TEST_F(GgmlExtOpsTest, RmsNormVec256MatchesReferenceAndIsRowInvariant) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, MoeCombineAddAndHcMatchUnfused) {
+  constexpr std::int64_t kWidth = 256;
+  constexpr std::int64_t kUsed = 4;
+  constexpr std::int64_t kExperts = 8;
+  constexpr std::int64_t kTokens = 3;
+  constexpr std::int64_t kHc = 4;
+
+  const auto down_v = Normal(2501, static_cast<std::size_t>(kWidth * kUsed * kTokens), 1.0f);
+  const auto scale_v = Normal(2502, static_cast<std::size_t>(kExperts), 0.5f);
+  const auto weights_v = Normal(2503, static_cast<std::size_t>(kUsed * kTokens), 0.5f);
+  const auto shared_v = Normal(2504, static_cast<std::size_t>(kWidth * kTokens), 1.0f);
+  const auto gate_v = Normal(2505, static_cast<std::size_t>(kTokens), 1.0f);
+  const auto residual_v = Normal(2506, static_cast<std::size_t>(kWidth * kTokens), 1.0f);
+  const auto hc_res_v = Normal(2507, static_cast<std::size_t>(kWidth * kHc * kTokens), 1.0f);
+  const auto hc_inj_v = Normal(2508, static_cast<std::size_t>(kHc * kTokens), 1.0f);
+  std::vector<std::int32_t> ids_v(static_cast<std::size_t>(kUsed * kTokens));
+  for (std::size_t i = 0; i < ids_v.size(); ++i) {
+    ids_v[i] = static_cast<std::int32_t>((i * 3U + 1U) % static_cast<std::size_t>(kExperts));
+  }
+
+  ggml_tensor* down = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, kUsed, kTokens), down_v);
+  ggml_tensor* ids = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids_v);
+  ggml_tensor* scale = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts), scale_v);
+  ggml_tensor* weights = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kUsed, kTokens), weights_v);
+  ggml_tensor* shared = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, kTokens), shared_v);
+  ggml_tensor* gate = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 1, kTokens), gate_v);
+  ggml_tensor* residual =
+      Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, kTokens), residual_v);
+
+  // 1. Standard MoeCombine (scaled + weighted + gated shared) + ResidualAdd
+  ggml_tensor* ref_comb = Place(kg::MoeCombine(c(), down, ids, scale, weights, shared, gate));
+  Launched(kg::RunMoeCombine(launch(), ref_comb), "ref_moe_combine");
+  const auto comb_out = Download(ref_comb);
+  std::vector<float> want_add(comb_out.size());
+  for (std::size_t i = 0; i < comb_out.size(); ++i) want_add[i] = residual_v[i] + comb_out[i];
+
+  ggml_tensor* fused_comb = Place(kg::MoeCombine(c(), down, ids, scale, weights, shared, gate));
+  ggml_tensor* fused_add = Place(ggml_add(c(), residual, fused_comb));
+  ASSERT_TRUE(kg::CheckMoeCombineAdd(fused_comb, fused_add));
+  Launched(kg::RunMoeCombineAdd(launch(), fused_comb, fused_add), "moe_combine_add");
+  const auto got_add = Download(fused_add);
+  for (std::size_t i = 0; i < want_add.size(); ++i) {
+    ASSERT_EQ(std::bit_cast<std::uint32_t>(got_add[i]), std::bit_cast<std::uint32_t>(want_add[i]))
+        << "moe_combine_add mismatch at i=" << i;
+  }
+
+  // 2. In-place residual (add->data == residual->data)
+  ggml_tensor* ip_res = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, kTokens), residual_v);
+  ggml_tensor* ip_add = ggml_add(c(), fused_comb, ip_res);
+  ip_add->data = ip_res->data;
+  ASSERT_TRUE(kg::CheckMoeCombineAdd(fused_comb, ip_add));
+  Launched(kg::RunMoeCombineAdd(launch(), fused_comb, ip_add), "moe_combine_add_inplace");
+  const auto got_ip = Download(ip_add);
+  for (std::size_t i = 0; i < want_add.size(); ++i) {
+    ASSERT_EQ(std::bit_cast<std::uint32_t>(got_ip[i]), std::bit_cast<std::uint32_t>(want_add[i]))
+        << "moe_combine_add in-place mismatch at i=" << i;
+  }
+
+  // 3. CombineSelectedWeights + ResidualAdd
+  ggml_tensor* w2d = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kUsed, kTokens), weights_v);
+  ggml_tensor* sel_ref = Place(kg::CombineSelectedWeights(c(), down, w2d, shared));
+  Launched(kg::RunDsv4Combine(launch(), sel_ref), "ref_sel_combine");
+  const auto sel_out = Download(sel_ref);
+  ggml_tensor* sel_add = Place(ggml_add(c(), residual, sel_ref));
+  ASSERT_TRUE(kg::CheckMoeCombineAdd(sel_ref, sel_add));
+  Launched(kg::RunMoeCombineAdd(launch(), sel_ref, sel_add), "sel_combine_add");
+  const auto got_sel = Download(sel_add);
+  for (std::size_t i = 0; i < sel_out.size(); ++i) {
+    EXPECT_NEAR(got_sel[i], residual_v[i] + sel_out[i], 1e-6f) << "sel_combine_add i=" << i;
+  }
+
+  // 4. MoeCombine + HcCombine matches unfused bit-for-bit
+  ggml_tensor* hc_res =
+      Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, kHc, kTokens), hc_res_v);
+  ggml_tensor* hc_inj = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kHc, kTokens), hc_inj_v);
+  ggml_tensor* hc_ref = Place(kg::HcCombine(c(), hc_res, ref_comb, hc_inj));
+  Launched(kg::RunHcCombine(launch(), hc_ref), "ref_hc_combine");
+  const auto want_hc = Download(hc_ref);
+
+  ggml_tensor* hc_fused = Place(kg::HcCombine(c(), hc_res, fused_comb, hc_inj));
+  ASSERT_TRUE(kg::CheckMoeCombineHc(fused_comb, hc_fused));
+  Launched(kg::RunMoeCombineHc(launch(), fused_comb, hc_fused), "moe_combine_hc");
+  const auto got_hc = Download(hc_fused);
+  for (std::size_t i = 0; i < want_hc.size(); ++i) {
+    ASSERT_EQ(std::bit_cast<std::uint32_t>(got_hc[i]), std::bit_cast<std::uint32_t>(want_hc[i]))
+        << "moe_combine_hc mismatch at i=" << i;
+  }
+}
+
+TEST_F(GgmlExtOpsTest, VecQGluQ8MatchesSeparateGluAndQuantize) {
+  constexpr std::int64_t kInner = 512;
+  constexpr std::int64_t kExperts = 6;
+  constexpr std::int64_t kUsed = 2;
+  for (const ggml_type type :
+       {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ3_XXS, GGML_TYPE_MXFP4}) {
+    for (const std::int64_t nrows : {std::int64_t{160}, std::int64_t{512}}) {
+      for (const std::int64_t tokens : {std::int64_t{1}, std::int64_t{2}, std::int64_t{4}}) {
+        SCOPED_TRACE(std::format("type={} nrows={} tokens={}", ggml_type_name(type), nrows, tokens));
+        const Quantized w_up = Quantize(type, kInner, nrows * kExperts, 2601);
+        const Quantized w_gate = Quantize(type, kInner, nrows * kExperts, 2602);
+        const auto x_v = Normal(2603, static_cast<std::size_t>(kInner * tokens), 0.7f);
+        std::vector<std::int32_t> ids_v(static_cast<std::size_t>(kUsed * tokens));
+        for (std::size_t i = 0; i < ids_v.size(); ++i) {
+          ids_v[i] = static_cast<std::int32_t>((i * 2U + 1U) % static_cast<std::size_t>(kExperts));
+        }
+
+        // Routed experts GLU + Q8_1 (matches separate routed VecQ + QuantizeQ8 bit-for-bit!)
+        ggml_tensor* wu =
+            Place(ggml_new_tensor_3d(c(), type, kInner, nrows, kExperts), w_up.bytes);
+        ggml_tensor* wg =
+            Place(ggml_new_tensor_3d(c(), type, kInner, nrows, kExperts), w_gate.bytes);
+        ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kInner, tokens), x_v);
+        ggml_tensor* tids = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, tokens), ids_v);
+        ggml_tensor* q8_in = Place(kg::QuantizeQ8(c(), tx));
+        Launched(kg::RunQuantizeQ8(launch(), q8_in), "q8_in");
+
+        ggml_tensor* ref_glu =
+            Place(kg::VecQ(c(), wu, q8_in, tids, tokens, false, wg, kg::VecQGlu::kSwiglu));
+        ggml_tensor* ref_q8 = Place(kg::QuantizeQ8(c(), ref_glu));
+        Launched(kg::RunVecQ(launch(), ref_glu), "ref_vecq_routed_glu");
+        Launched(kg::RunQuantizeQ8(launch(), ref_q8), "ref_q8_out");
+
+        ggml_tensor* fused_glu =
+            Place(kg::VecQ(c(), wu, q8_in, tids, tokens, false, wg, kg::VecQGlu::kSwiglu));
+        ggml_tensor* fused_q8 = Place(kg::QuantizeQ8(c(), fused_glu));
+        ASSERT_TRUE(kg::CheckVecQGluQ8(fused_glu, fused_q8));
+        Launched(kg::RunVecQGluQ8(launch(), fused_glu, fused_q8), "fused_vecq_routed_glu_q8");
+
+        const auto want_bytes = Download<std::uint8_t>(ref_q8);
+        const auto got_bytes = Download<std::uint8_t>(fused_q8);
+        ASSERT_EQ(got_bytes.size(), want_bytes.size());
+        if (tokens >= 2 || type != GGML_TYPE_Q8_0) {
+          // Routed kWarpRows=true uses the exact same 32-lane warp reduction tree.
+          EXPECT_EQ(got_bytes, want_bytes);
+        }
+        // Narrow dense GLU (< 4096 rows) is rejected to keep high-CTA VecQKernel.
+        const std::size_t dense_bytes =
+            ggml_row_size(type, kInner) * static_cast<std::size_t>(nrows);
+        const std::vector<std::uint8_t> dwu_bytes(
+            w_up.bytes.begin(), w_up.bytes.begin() + static_cast<std::ptrdiff_t>(dense_bytes));
+        const std::vector<std::uint8_t> dwg_bytes(
+            w_gate.bytes.begin(), w_gate.bytes.begin() + static_cast<std::ptrdiff_t>(dense_bytes));
+        ggml_tensor* dwu = Place(ggml_new_tensor_2d(c(), type, kInner, nrows), dwu_bytes);
+        ggml_tensor* dwg = Place(ggml_new_tensor_2d(c(), type, kInner, nrows), dwg_bytes);
+        ggml_tensor* d_fused_glu =
+            Place(kg::VecQ(c(), dwu, q8_in, nullptr, tokens, false, dwg, kg::VecQGlu::kSwiglu));
+        ggml_tensor* d_fused_q8 = Place(kg::QuantizeQ8(c(), d_fused_glu));
+        EXPECT_FALSE(kg::CheckVecQGluQ8(d_fused_glu, d_fused_q8).has_value());
+      }
+    }
+  }
+}
+
 }  // namespace

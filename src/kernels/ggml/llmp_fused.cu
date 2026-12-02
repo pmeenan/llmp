@@ -1146,20 +1146,15 @@ __global__ void MoeRelu2Kernel(const float4* __restrict__ up, const std::int32_t
 // a shared gate (null: input-scaled routing, an ungated shared expert)
 // each is 1, an exact product.
 template <bool kBf16Down>
-__global__ void MoeCombineKernel(const void* __restrict__ down_raw,
-                                 const std::int32_t* __restrict__ ids,
-                                 const float* __restrict__ down_scale,
-                                 const float* __restrict__ weights,
-                                 const float4* __restrict__ shared,
-                                 const float* __restrict__ shared_gate, float4* __restrict__ dst,
-                                 int width4, int used, int ids_stride, int experts,
-                                 std::int64_t total4) {
-  const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-  if (i >= total4) {
-    return;
-  }
-  const std::int64_t t = i / width4;
-  const std::int64_t c4 = i % width4;
+__device__ __forceinline__ float4 MoeCombineAccum(const void* __restrict__ down_raw,
+                                                  const std::int32_t* __restrict__ ids,
+                                                  const float* __restrict__ down_scale,
+                                                  const float* __restrict__ weights,
+                                                  const float4* __restrict__ shared,
+                                                  const float* __restrict__ shared_gate,
+                                                  std::int64_t i, std::int64_t t, std::int64_t c4,
+                                                  int width4, int used, int ids_stride,
+                                                  int experts) {
   float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   for (int j = 0; j < used; ++j) {
     const float w = weights != nullptr ? weights[(t * used) + j] : 1.0f;
@@ -1197,7 +1192,62 @@ __global__ void MoeCombineKernel(const void* __restrict__ down_raw,
     acc = make_float4(acc.x + __fmul_rn(s.x, g), acc.y + __fmul_rn(s.y, g),
                       acc.z + __fmul_rn(s.z, g), acc.w + __fmul_rn(s.w, g));
   }
+  return acc;
+}
+
+template <bool kBf16Down, bool kHasResidual = false>
+__global__ void MoeCombineKernel(const void* __restrict__ down_raw,
+                                 const std::int32_t* __restrict__ ids,
+                                 const float* __restrict__ down_scale,
+                                 const float* __restrict__ weights,
+                                 const float4* __restrict__ shared,
+                                 const float* __restrict__ shared_gate,
+                                 const float4* residual, float4* dst,
+                                 int width4, int used, int ids_stride, int experts,
+                                 std::int64_t total4) {
+  const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  if (i >= total4) {
+    return;
+  }
+  const std::int64_t t = i / width4;
+  const std::int64_t c4 = i % width4;
+  float4 acc = MoeCombineAccum<kBf16Down>(down_raw, ids, down_scale, weights, shared, shared_gate,
+                                          i, t, c4, width4, used, ids_stride, experts);
+  if constexpr (kHasResidual) {
+    const float4 r = residual[i];
+    acc = make_float4(r.x + acc.x, r.y + acc.y, r.z + acc.z, r.w + acc.w);
+  }
   dst[i] = acc;
+}
+
+template <bool kBf16Down>
+__global__ void MoeCombineHcKernel(const void* __restrict__ down_raw,
+                                   const std::int32_t* __restrict__ ids,
+                                   const float* __restrict__ down_scale,
+                                   const float* __restrict__ weights,
+                                   const float4* __restrict__ shared,
+                                   const float* __restrict__ shared_gate,
+                                   const float4* __restrict__ res,
+                                   const float* __restrict__ inject, float4* __restrict__ dst,
+                                   int width4, int used, int ids_stride, int experts, int hc,
+                                   float inv_hc, float bias, std::int64_t total4) {
+  const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  if (i >= total4) {
+    return;
+  }
+  const std::int64_t t = i / width4;
+  const std::int64_t c4 = i % width4;
+  const float4 acc = MoeCombineAccum<kBf16Down>(down_raw, ids, down_scale, weights, shared,
+                                                shared_gate, i, t, c4, width4, used, ids_stride,
+                                                experts);
+  for (int k = 0; k < hc; ++k) {
+    const std::int64_t row = (t * hc) + k;
+    const float w = Scale(Sigmoid(Scale(inject[row], inv_hc, bias)), 2.0f, bias);
+    const std::int64_t idx = (row * width4) + c4;
+    const float4 r = res[idx];
+    dst[idx] = make_float4(r.x + __fmul_rn(acc.x, w), r.y + __fmul_rn(acc.y, w),
+                           r.z + __fmul_rn(acc.z, w), r.w + __fmul_rn(acc.w, w));
+  }
 }
 
 // gated_delta_net_cuda<128, false, false>'s recurrence at llama.cpp v0.9.0,
@@ -6035,41 +6085,157 @@ std::expected<void, KernelFailure> RunMoeGlu(LaunchContext& launch, ggml_tensor*
   });
 }
 
+namespace {
+
+struct MoeCombineInputs {
+  const ggml_tensor* down = nullptr;
+  const ggml_tensor* ids = nullptr;
+  const ggml_tensor* scale = nullptr;
+  const ggml_tensor* weights = nullptr;
+  const ggml_tensor* shared = nullptr;
+  const ggml_tensor* gate = nullptr;
+};
+
+MoeCombineInputs ExtractMoeCombineInputs(const ggml_tensor* node) {
+  MoeCombineInputs in;
+  const auto op = LlmpOpOf(node);
+  if (op == LlmpOp::kDsv4Combine) {
+    in.down = node->src[0];
+    in.weights = node->src[1];
+    in.shared = node->src[2];
+    return in;
+  }
+  if (op == LlmpOp::kDsv4WeightedReduce) {
+    in.down = node->src[0];
+    in.weights = node->src[1];
+    return in;
+  }
+  in.down = node->src[0];
+  in.ids = node->src[1];
+  int at = 2;
+  in.scale = LlmpOpInt(node, 0) == 1 ? nullptr : node->src[at++];
+  in.weights = LlmpOpInt(node, 1) == 1 ? nullptr : node->src[at++];
+  in.shared = LlmpOpInt(node, 3) == 1 ? nullptr : node->src[at++];
+  in.gate = LlmpOpInt(node, 2) == 1 ? nullptr : node->src[at];
+  return in;
+}
+
+const ggml_tensor* RootStorageOf(const ggml_tensor* t) {
+  while (t != nullptr && t->view_src != nullptr) t = t->view_src;
+  return t;
+}
+
+}  // namespace
+
 std::expected<void, KernelFailure> RunMoeCombine(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckMoeCombine(node); !checked) {
     return checked;
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
-    const ggml_tensor* down = node->src[0];
-    const ggml_tensor* ids = node->src[1];
-    // Unscaled, unweighted, ungated or shared-less (LlmpOpInt 0, 1, 2, 3):
-    // those slots left out.
-    int at = 2;
-    const ggml_tensor* scale = LlmpOpInt(node, 0) == 1 ? nullptr : node->src[at++];
-    const ggml_tensor* weights = LlmpOpInt(node, 1) == 1 ? nullptr : node->src[at++];
-    const ggml_tensor* shared = LlmpOpInt(node, 3) == 1 ? nullptr : node->src[at++];
-    const ggml_tensor* gate = LlmpOpInt(node, 2) == 1 ? nullptr : node->src[at];
+    const MoeCombineInputs in = ExtractMoeCombineInputs(node);
     const std::int64_t total4 = ggml_nelements(node) / 4;
     const float4* shared_ptr =
-        shared != nullptr ? static_cast<const float4*>(shared->data) : nullptr;
-    if (down->type == GGML_TYPE_BF16) {
-      MoeCombineKernel<true><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
-          down->data, static_cast<const std::int32_t*>(ids->data),
-          scale != nullptr ? static_cast<const float*>(scale->data) : nullptr,
-          weights != nullptr ? static_cast<const float*>(weights->data) : nullptr, shared_ptr,
-          gate != nullptr ? static_cast<const float*>(gate->data) : nullptr,
-          static_cast<float4*>(node->data), static_cast<int>(down->ne[0] / 4),
-          static_cast<int>(down->ne[1]), static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
-          scale != nullptr ? static_cast<int>(scale->ne[0]) : 0, total4);
+        in.shared != nullptr ? static_cast<const float4*>(in.shared->data) : nullptr;
+    if (in.down->type == GGML_TYPE_BF16) {
+      MoeCombineKernel<true, false><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
+          in.down->data, static_cast<const std::int32_t*>(in.ids->data),
+          in.scale != nullptr ? static_cast<const float*>(in.scale->data) : nullptr,
+          in.weights != nullptr ? static_cast<const float*>(in.weights->data) : nullptr, shared_ptr,
+          in.gate != nullptr ? static_cast<const float*>(in.gate->data) : nullptr, nullptr,
+          static_cast<float4*>(node->data), static_cast<int>(in.down->ne[0] / 4),
+          static_cast<int>(in.down->ne[1]),
+          static_cast<int>(in.ids->nb[1] / sizeof(std::int32_t)),
+          in.scale != nullptr ? static_cast<int>(in.scale->ne[0]) : 0, total4);
     } else {
-      MoeCombineKernel<false><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
-          down->data, static_cast<const std::int32_t*>(ids->data),
-          scale != nullptr ? static_cast<const float*>(scale->data) : nullptr,
-          weights != nullptr ? static_cast<const float*>(weights->data) : nullptr, shared_ptr,
-          gate != nullptr ? static_cast<const float*>(gate->data) : nullptr,
-          static_cast<float4*>(node->data), static_cast<int>(down->ne[0] / 4),
-          static_cast<int>(down->ne[1]), static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
-          scale != nullptr ? static_cast<int>(scale->ne[0]) : 0, total4);
+      MoeCombineKernel<false, false><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
+          in.down->data, static_cast<const std::int32_t*>(in.ids->data),
+          in.scale != nullptr ? static_cast<const float*>(in.scale->data) : nullptr,
+          in.weights != nullptr ? static_cast<const float*>(in.weights->data) : nullptr, shared_ptr,
+          in.gate != nullptr ? static_cast<const float*>(in.gate->data) : nullptr, nullptr,
+          static_cast<float4*>(node->data), static_cast<int>(in.down->ne[0] / 4),
+          static_cast<int>(in.down->ne[1]),
+          static_cast<int>(in.ids->nb[1] / sizeof(std::int32_t)),
+          in.scale != nullptr ? static_cast<int>(in.scale->ne[0]) : 0, total4);
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunMoeCombineAdd(LaunchContext& launch, ggml_tensor* combine,
+                                                    ggml_tensor* add) {
+  if (auto checked = CheckMoeCombineAdd(combine, add); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [combine, add](ggml_backend_cuda_context& context) {
+    const MoeCombineInputs in = ExtractMoeCombineInputs(combine);
+    const ggml_tensor* residual =
+        RootStorageOf(add->src[0]) == combine ? add->src[1] : add->src[0];
+    const std::int64_t total4 = ggml_nelements(add) / 4;
+    const float4* shared_ptr =
+        in.shared != nullptr ? static_cast<const float4*>(in.shared->data) : nullptr;
+    const std::int32_t* ids_ptr =
+        in.ids != nullptr ? static_cast<const std::int32_t*>(in.ids->data) : nullptr;
+    const int ids_stride =
+        in.ids != nullptr ? static_cast<int>(in.ids->nb[1] / sizeof(std::int32_t)) : 0;
+    if (in.down->type == GGML_TYPE_BF16) {
+      MoeCombineKernel<true, true><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
+          in.down->data, ids_ptr,
+          in.scale != nullptr ? static_cast<const float*>(in.scale->data) : nullptr,
+          in.weights != nullptr ? static_cast<const float*>(in.weights->data) : nullptr, shared_ptr,
+          in.gate != nullptr ? static_cast<const float*>(in.gate->data) : nullptr,
+          static_cast<const float4*>(residual->data), static_cast<float4*>(add->data),
+          static_cast<int>(in.down->ne[0] / 4), static_cast<int>(in.down->ne[1]), ids_stride,
+          in.scale != nullptr ? static_cast<int>(in.scale->ne[0]) : 0, total4);
+    } else {
+      MoeCombineKernel<false, true><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
+          in.down->data, ids_ptr,
+          in.scale != nullptr ? static_cast<const float*>(in.scale->data) : nullptr,
+          in.weights != nullptr ? static_cast<const float*>(in.weights->data) : nullptr, shared_ptr,
+          in.gate != nullptr ? static_cast<const float*>(in.gate->data) : nullptr,
+          static_cast<const float4*>(residual->data), static_cast<float4*>(add->data),
+          static_cast<int>(in.down->ne[0] / 4), static_cast<int>(in.down->ne[1]), ids_stride,
+          in.scale != nullptr ? static_cast<int>(in.scale->ne[0]) : 0, total4);
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunMoeCombineHc(LaunchContext& launch, ggml_tensor* combine,
+                                                   ggml_tensor* hc) {
+  if (auto checked = CheckMoeCombineHc(combine, hc); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [combine, hc](ggml_backend_cuda_context& context) {
+    const MoeCombineInputs in = ExtractMoeCombineInputs(combine);
+    const ggml_tensor* res = hc->src[0];
+    const int hc_streams = static_cast<int>(res->ne[1]);
+    const std::int64_t total4 = ggml_nelements(combine) / 4;
+    const float4* shared_ptr =
+        in.shared != nullptr ? static_cast<const float4*>(in.shared->data) : nullptr;
+    const std::int32_t* ids_ptr =
+        in.ids != nullptr ? static_cast<const std::int32_t*>(in.ids->data) : nullptr;
+    const int ids_stride =
+        in.ids != nullptr ? static_cast<int>(in.ids->nb[1] / sizeof(std::int32_t)) : 0;
+    if (in.down->type == GGML_TYPE_BF16) {
+      MoeCombineHcKernel<true><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
+          in.down->data, ids_ptr,
+          in.scale != nullptr ? static_cast<const float*>(in.scale->data) : nullptr,
+          in.weights != nullptr ? static_cast<const float*>(in.weights->data) : nullptr, shared_ptr,
+          in.gate != nullptr ? static_cast<const float*>(in.gate->data) : nullptr,
+          static_cast<const float4*>(res->data), static_cast<const float*>(hc->src[2]->data),
+          static_cast<float4*>(hc->data), static_cast<int>(in.down->ne[0] / 4),
+          static_cast<int>(in.down->ne[1]), ids_stride,
+          in.scale != nullptr ? static_cast<int>(in.scale->ne[0]) : 0, hc_streams,
+          1.0f / static_cast<float>(hc_streams), 0.0f, total4);
+    } else {
+      MoeCombineHcKernel<false><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
+          in.down->data, ids_ptr,
+          in.scale != nullptr ? static_cast<const float*>(in.scale->data) : nullptr,
+          in.weights != nullptr ? static_cast<const float*>(in.weights->data) : nullptr, shared_ptr,
+          in.gate != nullptr ? static_cast<const float*>(in.gate->data) : nullptr,
+          static_cast<const float4*>(res->data), static_cast<const float*>(hc->src[2]->data),
+          static_cast<float4*>(hc->data), static_cast<int>(in.down->ne[0] / 4),
+          static_cast<int>(in.down->ne[1]), ids_stride,
+          in.scale != nullptr ? static_cast<int>(in.scale->ne[0]) : 0, hc_streams,
+          1.0f / static_cast<float>(hc_streams), 0.0f, total4);
     }
   });
 }

@@ -720,6 +720,14 @@ std::expected<void, KernelFailure> CheckHcNorm(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcMix(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMoeGlu(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMoeCombine(const ggml_tensor* node);
+inline constexpr std::string_view kMoeCombineAddName = "llmp.moe.combine_add";
+inline constexpr std::string_view kMoeCombineHcName = "llmp.moe.combine_hc";
+bool MoeCombineAddPairs(const ggml_tensor* combine, const ggml_tensor* add);
+std::expected<void, KernelFailure> CheckMoeCombineAdd(const ggml_tensor* combine,
+                                                      const ggml_tensor* add);
+bool MoeCombineHcPairs(const ggml_tensor* combine, const ggml_tensor* hc);
+std::expected<void, KernelFailure> CheckMoeCombineHc(const ggml_tensor* combine,
+                                                     const ggml_tensor* hc);
 std::expected<void, KernelFailure> CheckBf16(const ggml_tensor* node);
 // And the product's: cuBLAS's int extents, and both operands' rows k
 // elements apart (packed).
@@ -1414,6 +1422,10 @@ std::expected<void, KernelFailure> RunHcNorm(LaunchContext& launch, ggml_tensor*
 std::expected<void, KernelFailure> RunHcMix(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMoeGlu(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMoeCombine(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunMoeCombineAdd(LaunchContext& launch, ggml_tensor* combine,
+                                                    ggml_tensor* add);
+std::expected<void, KernelFailure> RunMoeCombineHc(LaunchContext& launch, ggml_tensor* combine,
+                                                   ggml_tensor* hc);
 std::expected<void, KernelFailure> RunBf16(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGatedDeltaNetColumns(LaunchContext& launch,
@@ -2335,6 +2347,9 @@ std::expected<void, KernelFailure> RunMmvqMoe(LaunchContext& launch, ggml_tensor
 
 std::expected<void, KernelFailure> CheckQuantizeQ8(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckVecQ(const ggml_tensor* node);
+inline constexpr std::string_view kVecQGluQ8Name = "llmp.vecq.glu_q8";
+bool VecQGluQ8Pairs(const ggml_tensor* vecq, const ggml_tensor* q8);
+std::expected<void, KernelFailure> CheckVecQGluQ8(const ggml_tensor* vecq, const ggml_tensor* q8);
 std::expected<void, KernelFailure> CheckDsv4Route(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckVideoRope(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckDsv4Combine(const ggml_tensor* node);
@@ -2418,6 +2433,8 @@ std::expected<void, KernelFailure> RunDsv4SparseMask(LaunchContext& launch, ggml
 
 std::expected<void, KernelFailure> RunQuantizeQ8(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunVecQGluQ8(LaunchContext& launch, ggml_tensor* vecq,
+                                               ggml_tensor* q8);
 std::expected<void, KernelFailure> RunDsv4Route(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunVideoRope(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunDsv4Combine(LaunchContext& launch, ggml_tensor* node);

@@ -9240,14 +9240,12 @@ const DecoderKernels* AffineKernels(DecoderId id) {
                                             : nullptr;
 }
 
-Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
-  if (a.num_projs < 2U || a.num_projs > kMaxMultiProjs) {
-    return std::unexpected("vector_multi: requires 2 to 4 projections");
-  }
+namespace {
+
+bool TryLaunchAffineMultiGroup(const MultiArgs& a, const AffineDevice& device, cudaStream_t s) {
+  if (a.num_projs < 2U || a.num_projs > kMaxMultiProjs) return false;
   const std::uint32_t groups = AffineGroupsPerChunk(a.w[0]);
   const bool offset = AffineOffset(a.w[0]);
-  const AffineDevice device = AffineDeviceOf();
-  auto* const s = static_cast<cudaStream_t>(stream);
   MultiArgs ma = a;
   const std::uint32_t* orders[kMaxMultiProjs] = {};
   std::uint32_t num_orders = 1U;
@@ -9277,75 +9275,131 @@ Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
   const bool x_ok =
       ma.permuted ? orders_ok
                   : (reinterpret_cast<std::uintptr_t>(ma.x) % 16U == 0 && (ma.x_stride % 4U) == 0U);
-  bool ok = false;
   if (TryLaunchAffineBf16OffsetM1Multi(ma, s)) {
-    return Launched("llmp.decode.vector_multi");
+    return true;
   }
   if (device.arch == 121 && groups != 0U && device.mma && ma.rows >= 1U && x_ok) {
-    bool all_match = true;
     const bool f16_tiles = (ma.w[0].scale_type & kAffineF16Tiles) != 0U;
     for (std::uint32_t i = 1U; i < ma.num_projs; ++i) {
       if (AffineGroupsPerChunk(ma.w[i]) != groups || AffineOffset(ma.w[i]) != offset ||
           ma.w[i].k != ma.w[0].k || ((ma.w[i].scale_type & kAffineF16Tiles) != 0U) != f16_tiles) {
-        all_match = false;
+        return false;
       }
     }
-    if (all_match) {
-      const bool use_bf16 =
-          ma.bf16_input_truncation && offset && (ma.w[0].scale_type & kAffineF16Tiles) == 0;
-      if (use_bf16 && groups == 2U) {
-        // Group=64 BF16 MLX: lightweight non-persistent DSMEM cluster multi
-        // (never persistent Stream-K, which spills registers at kP == 2).
-        ok = TryLaunchAffineClusterMulti<__nv_bfloat16, 2, true>(ma, device.sms, s, orders,
+    const bool use_bf16 =
+        ma.bf16_input_truncation && offset && (ma.w[0].scale_type & kAffineF16Tiles) == 0;
+    if (use_bf16 && groups == 2U) {
+      // Group=64 BF16 MLX: lightweight non-persistent DSMEM cluster multi
+      // (never persistent Stream-K, which spills registers at kP == 2).
+      return TryLaunchAffineClusterMulti<__nv_bfloat16, 2, true>(ma, device.sms, s, orders,
                                                                  num_orders);
-      } else if (use_bf16 && groups == 1U) {
-        ok = TryLaunchAffineClusterMulti<__nv_bfloat16, 1, true>(ma, device.sms, s, orders,
+    }
+    if (use_bf16 && groups == 1U) {
+      return TryLaunchAffineClusterMulti<__nv_bfloat16, 1, true>(ma, device.sms, s, orders,
                                                                  num_orders);
-      } else if (use_bf16 && groups == 4U) {
-        ok = TryLaunchAffineClusterMulti<__nv_bfloat16, 4, true>(ma, device.sms, s, orders,
+    }
+    if (use_bf16 && groups == 4U) {
+      return TryLaunchAffineClusterMulti<__nv_bfloat16, 4, true>(ma, device.sms, s, orders,
                                                                  num_orders);
-      } else if (offset && shared_order && groups != 2U) {
-        ok = groups == 1U
+    }
+    if (offset && shared_order && groups != 2U) {
+      return groups == 1U
                  ? TryLaunchAffinePersistentMulti<__half, 1, true>(ma, device.sms, s, order0)
                  : TryLaunchAffinePersistentMulti<__half, 4, true>(ma, device.sms, s, order0);
-      } else if (!offset && (ma.w[0].scale_type & kAffineF16Tiles) != 0 && groups == 1U) {
-        ok = TryLaunchAffineClusterMulti<Half1, 1, false>(ma, device.sms, s, orders, num_orders);
-      } else if (!offset && groups == 1U) {
-        std::uint64_t total_codes = 0U;
-        for (std::uint32_t i = 0U; i < ma.num_projs; ++i)
-          total_codes += (static_cast<std::uint64_t>(ma.outputs[i]) * ma.w[0].k) / 2U;
-        if (total_codes >= (2ULL << 20U)) {
-          ok = TryLaunchAffineClusterMulti<__nv_bfloat16, 1, false>(ma, device.sms, s, orders,
+    }
+    if (!offset && (ma.w[0].scale_type & kAffineF16Tiles) != 0 && groups == 1U) {
+      return TryLaunchAffineClusterMulti<Half1, 1, false>(ma, device.sms, s, orders, num_orders);
+    }
+    if (!offset && groups == 1U) {
+      std::uint64_t total_codes = 0U;
+      for (std::uint32_t i = 0U; i < ma.num_projs; ++i)
+        total_codes += (static_cast<std::uint64_t>(ma.outputs[i]) * ma.w[0].k) / 2U;
+      if (total_codes >= (2ULL << 20U)) {
+        return TryLaunchAffineClusterMulti<__nv_bfloat16, 1, false>(ma, device.sms, s, orders,
                                                                     num_orders);
-        } else if (shared_order) {
-          ok = TryLaunchAffinePersistentMulti<__half, 1, false>(ma, device.sms, s, order0);
-        }
-      } else if (!offset && shared_order && groups == 4U) {
-        ok = TryLaunchAffinePersistentMulti<__half, 4, false>(ma, device.sms, s, order0);
       }
+      if (shared_order) {
+        return TryLaunchAffinePersistentMulti<__half, 1, false>(ma, device.sms, s, order0);
+      }
+    } else if (!offset && shared_order && groups == 4U) {
+      return TryLaunchAffinePersistentMulti<__half, 4, false>(ma, device.sms, s, order0);
     }
   }
-  if (ok) return Launched("llmp.decode.vector_multi");
+  return false;
+}
+
+Status LaunchSingleFromMulti(const MultiArgs& a, std::uint32_t i, Stream stream) {
+  Args single;
+  single.w = a.w[i];
+  single.first = a.first[i];
+  single.outputs = a.outputs[i];
+  single.rows = a.rows;
+  single.x = a.x;
+  single.x_stride = a.x_stride;
+  single.y = a.y[i];
+  single.y_stride = a.y_stride[i];
+  single.prepared = a.prepared;
+  single.prepared_bytes = a.prepared_bytes;
+  single.vector_path = VectorPath::kAutoRows;
+  single.bf16_input_truncation = a.bf16_input_truncation;
+  if (a.permuted) {
+    single.order = a.w[i].input_order;
+    single.gather_scratch = a.gather_scratch;
+  }
+  return LaunchAffineVector<false>(single, stream);
+}
+
+}  // namespace
+
+Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
+  if (a.num_projs < 2U || a.num_projs > kMaxMultiProjs) {
+    return std::unexpected("vector_multi: requires 2 to 4 projections");
+  }
+  const AffineDevice device = AffineDeviceOf();
+  auto* const s = static_cast<cudaStream_t>(stream);
+  if (TryLaunchAffineMultiGroup(a, device, s)) {
+    return Launched("llmp.decode.vector_multi");
+  }
+  // When 1+ sibling projections differ in (groups, offset, k, f16_tiles, bits,
+  // group), partition into matching subsets and launch each >=2 subset fused
+  // instead of falling back to num_projs separate single launches.
+  if (a.num_projs >= 3U) {
+    bool handled[kMaxMultiProjs] = {};
+    for (std::uint32_t i = 0U; i < a.num_projs; ++i) {
+      if (handled[i]) continue;
+      const std::uint32_t gi = AffineGroupsPerChunk(a.w[i]);
+      const bool oi = AffineOffset(a.w[i]);
+      const bool fi = (a.w[i].scale_type & kAffineF16Tiles) != 0U;
+      MultiArgs sub = a;
+      sub.num_projs = 0U;
+      std::uint32_t members[kMaxMultiProjs] = {};
+      for (std::uint32_t j = i; j < a.num_projs; ++j) {
+        if (handled[j]) continue;
+        if (AffineGroupsPerChunk(a.w[j]) == gi && AffineOffset(a.w[j]) == oi &&
+            a.w[j].k == a.w[i].k && ((a.w[j].scale_type & kAffineF16Tiles) != 0U) == fi &&
+            a.w[j].bits == a.w[i].bits && a.w[j].group == a.w[i].group) {
+          const std::uint32_t slot = sub.num_projs++;
+          sub.w[slot] = a.w[j];
+          sub.first[slot] = a.first[j];
+          sub.outputs[slot] = a.outputs[j];
+          sub.y[slot] = a.y[j];
+          sub.y_stride[slot] = a.y_stride[j];
+          members[slot] = j;
+          handled[j] = true;
+        }
+      }
+      if (sub.num_projs >= 2U && TryLaunchAffineMultiGroup(sub, device, s)) {
+        continue;
+      }
+      for (std::uint32_t m = 0U; m < sub.num_projs; ++m) {
+        if (auto st = LaunchSingleFromMulti(a, members[m], stream); !st) return st;
+      }
+    }
+    return Launched("llmp.decode.vector_multi");
+  }
   // Fallback: run each projection via LaunchAffineVector.
   for (std::uint32_t i = 0U; i < a.num_projs; ++i) {
-    Args single;
-    single.w = a.w[i];
-    single.first = a.first[i];
-    single.outputs = a.outputs[i];
-    single.rows = a.rows;
-    single.x = a.x;
-    single.x_stride = a.x_stride;
-    single.y = a.y[i];
-    single.y_stride = a.y_stride[i];
-    single.prepared = a.prepared;
-    single.prepared_bytes = a.prepared_bytes;
-    single.vector_path = VectorPath::kAutoRows;
-    single.bf16_input_truncation = a.bf16_input_truncation;
-    if (a.permuted) {
-      single.order = a.w[i].input_order;
-      single.gather_scratch = a.gather_scratch;
-    }
-    if (auto st = LaunchAffineVector<false>(single, stream); !st) return st;
+    if (auto st = LaunchSingleFromMulti(a, i, stream); !st) return st;
   }
   return Launched("llmp.decode.vector_multi");
 }

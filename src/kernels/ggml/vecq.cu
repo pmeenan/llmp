@@ -1322,6 +1322,298 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
   }
 }
 
+// Direct Q8_1 GLU epilogue kernel: each CTA computes 32 contiguous output rows
+// across 4 warps (8 rows per warp, R=1 per K-pass for low register pressure
+// and high SM occupancy), reduces each GLU output in registers into 32-element
+// SMEM slots, and packs block_q8_1 directly via warp_reduce_max / warp_reduce_sum
+// (bit-exact with quantize_q8_1), eliminating both the F32 intermediate DRAM
+// round-trip and standalone QuantizeQ8_1 launch.
+template <ggml_type type>
+__launch_bounds__(128, 2) __global__ void VecQGluQ8Kernel(const VecQDesc a) {
+  constexpr int P = 4;
+  constexpr int qk = ggml_cuda_type_traits<type>::qk;
+  constexpr int qi = ggml_cuda_type_traits<type>::qi;
+  constexpr int vdr = VdrOf(type);
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+
+  __shared__ int pairs[kMaxPairs];  // token << 8 | slot
+  __shared__ int count;
+  __shared__ int shared_expert;
+  __shared__ float glu_vals[P][QK8_1];
+
+  const int warp = static_cast<int>(threadIdx.y);
+  const int lane = static_cast<int>(threadIdx.x);
+  const int tid = (32 * warp) + lane;
+  const int row_block = static_cast<int>(blockIdx.x);
+  const int row0_cta = row_block * QK8_1;
+  const int warp_row0 = row0_cta + (warp * 8);
+  const auto* wbase = static_cast<const char*>(a.w);
+  const auto* gbase = static_cast<const char*>(a.g);
+  const auto* ybase = static_cast<const block_q8_1*>(a.y);
+  auto* q8_dst = static_cast<block_q8_1*>(a.q8_dst);
+
+  const int dense_expert = static_cast<int>(blockIdx.y);
+  if (PrefetchesBeforeWait() && a.ids == nullptr) {
+    const int kbx0 = lane / (qi / vdr);
+    if (kbx0 < a.ncols_x / qk) {
+      const int base = (dense_expert * a.stride_expert) + (warp_row0 * a.stride_row);
+      const std::size_t at =
+          static_cast<std::size_t>(base + kbx0) * ggml_cuda_type_traits<type>::bs;
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(wbase + at));
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(gbase + at));
+    }
+  }
+  ggml_cuda_pdl_sync();
+  int expert = 0;
+  if (a.ids == nullptr) {
+    expert = dense_expert;
+    if (tid < a.tokens) {
+      pairs[tid] = (tid << 8) | expert;
+    }
+    if (tid == 0) {
+      count = a.tokens;
+    }
+  } else {
+    const int s = static_cast<int>(blockIdx.y);
+    expert = a.ids[((s / a.used) * a.ids_stride) + (s % a.used)];
+    const bool valid_expert = expert >= 0 && (a.n_experts <= 0 || expert < a.n_experts);
+    if constexpr (PrefetchesOnDevice(type)) {
+      const int kbx0 = lane / (qi / vdr);
+      if (valid_expert && kbx0 < a.ncols_x / qk) {
+        const int kqs0 = vdr * (lane % (qi / vdr));
+        const std::size_t lane_off =
+            ShortWarpPrefetch(type) ? static_cast<std::size_t>(kqs0) * 4U : 0U;
+        const int base = (expert * a.stride_expert) + (warp_row0 * a.stride_row);
+        const std::size_t at =
+            (static_cast<std::size_t>(base + kbx0) * ggml_cuda_type_traits<type>::bs) + lane_off;
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(wbase + at));
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(gbase + at));
+      }
+    }
+    if (warp == 0) {
+      const int total = a.tokens * a.used;
+      int n = 0;
+      bool owner = true;
+      for (int base = 0; base < total && owner; base += 32) {
+        const int s2 = base + lane;
+        const int t = s2 / a.used;
+        const int k = s2 % a.used;
+        const bool match = s2 < total && a.ids[(t * a.ids_stride) + k] == expert;
+        const unsigned ballot = __ballot_sync(0xffffffffU, match);
+        if (n == 0 && ballot != 0) {
+          owner = base + __ffs(static_cast<int>(ballot)) - 1 == s;
+        }
+        if (owner && match) {
+          pairs[n + __popc(ballot & ((1U << lane) - 1U))] = (t << 8) | k;
+        }
+        n += __popc(ballot);
+      }
+      if (lane == 0) {
+        count = owner ? n : 0;
+      }
+    }
+  }
+  if (tid == 0) {
+    shared_expert = expert;
+  }
+  __syncthreads();
+  const int n = count;
+  if (n == 0) {
+    ggml_cuda_pdl_lc();
+    return;
+  }
+  const auto emit_q8_row = [&](int j, int pr) {
+    const float xi = glu_vals[j][lane];
+    float amax = fabsf(xi);
+    amax = warp_reduce_max<QK8_1>(amax);
+    const float d = amax / 127.0f;
+    const std::int8_t q = d == 0.0f ? 0 : static_cast<std::int8_t>(roundf(xi / d));
+    const int sum = warp_reduce_sum<QK8_1>(static_cast<int>(q));
+    block_q8_1* dst_row = q8_dst + ((pr >> 8) * a.q8_token) + ((pr & 0xff) * a.q8_slot);
+    dst_row[row_block].qs[lane] = q;
+    if (lane == 0) {
+      dst_row[row_block].ds = make_half2(d, d * static_cast<float>(sum));
+    }
+    if (row_block + 1 == static_cast<int>(gridDim.x) &&
+        a.q8_row_blocks > static_cast<int>(gridDim.x)) {
+      for (int tb = static_cast<int>(gridDim.x); tb < a.q8_row_blocks; ++tb) {
+        dst_row[tb].qs[lane] = 0;
+        if (lane == 0) {
+          dst_row[tb].ds = make_half2(0.0f, 0.0f);
+        }
+      }
+    }
+  };
+  if (expert < 0 || (a.n_experts > 0 && expert >= a.n_experts)) {
+    ggml_cuda_pdl_lc();
+    if (warp == 0) {
+      const float qnan = nanf("");
+      for (int idx = 0; idx < n; ++idx) {
+        const int pr = pairs[idx];
+        block_q8_1* dst_row = q8_dst + ((pr >> 8) * a.q8_token) + ((pr & 0xff) * a.q8_slot);
+        dst_row[row_block].qs[lane] = 0;
+        if (lane == 0) {
+          dst_row[row_block].ds = make_half2(qnan, qnan);
+        }
+        if (row_block + 1 == static_cast<int>(gridDim.x) &&
+            a.q8_row_blocks > static_cast<int>(gridDim.x)) {
+          for (int tb = static_cast<int>(gridDim.x); tb < a.q8_row_blocks; ++tb) {
+            dst_row[tb].qs[lane] = 0;
+            if (lane == 0) {
+              dst_row[tb].ds = make_half2(0.0f, 0.0f);
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  const int blocks_per_row = a.ncols_x / qk;
+  const int expert_offset = expert * a.stride_expert;
+
+  if (n == 1) {
+    const int pr0 = pairs[0];
+    const block_q8_1* y1[1] = {ybase + ((pr0 >> 8) * a.y_token) + ((pr0 & 0xff) * a.y_slot)};
+    for (int rc = 0; rc < 4; ++rc) {
+      const int row0 = warp_row0 + (rc * 2);
+      const int kbx_offset = expert_offset + (row0 * a.stride_row);
+      float tmp1[1][2] = {};
+      float tmpg1[1][2] = {};
+      for (int kbx = lane / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (lane % (qi / vdr));
+        if constexpr (PrefetchesOnDevice(type)) {
+          constexpr int kAheadIters = ShortWarpPrefetch(type) ? 1 : 2;
+          const int ahead = kbx + (kAheadIters * blocks_per_iter);
+          if (ahead < blocks_per_row) {
+            const std::size_t lane_off =
+                ShortWarpPrefetch(type) ? static_cast<std::size_t>(kqs) * 4U : 0U;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+              const std::size_t at =
+                  (static_cast<std::size_t>(kbx_offset + (i * a.stride_row) + ahead) *
+                   ggml_cuda_type_traits<type>::bs) +
+                  lane_off;
+              asm volatile("prefetch.global.L2 [%0];" ::"l"(wbase + at));
+              asm volatile("prefetch.global.L2 [%0];" ::"l"(gbase + at));
+            }
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          DotMulti<type, 1, 2, false>(wbase, y1, kby, kbx_offset + (i * a.stride_row) + kbx, kqs, 1,
+                                      tmp1, i, 0ULL);
+          DotMulti<type, 1, 2, false>(gbase, y1, kby, kbx_offset + (i * a.stride_row) + kbx, kqs, 1,
+                                      tmpg1, i, 0ULL);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        float up = warp_reduce_sum<32>(tmp1[0][i]);
+        float gate = warp_reduce_sum<32>(tmpg1[0][i]);
+        if (lane == i) {
+          if (a.w_bias != nullptr) {
+            up += a.w_bias[(shared_expert * a.bias_expert) + row0 + i];
+          }
+          if (a.g_bias != nullptr) {
+            gate += a.g_bias[(shared_expert * a.bias_expert) + row0 + i];
+          }
+          glu_vals[0][(warp * 8) + (rc * 2) + i] = Glu(a.glu, gate, up, a.limit);
+        }
+      }
+    }
+    __syncthreads();
+    ggml_cuda_pdl_lc();
+    if (warp == 0) {
+      emit_q8_row(0, pr0);
+    }
+    return;
+  }
+
+  for (int p = 0; p < n; p += P) {
+    const int m = min(P, n - p);
+    const block_q8_1* y[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+      const int pr = pairs[p + (j < m ? j : 0)];
+      y[j] = ybase + ((pr >> 8) * a.y_token) + ((pr & 0xff) * a.y_slot);
+    }
+    for (int rc = 0; rc < 4; ++rc) {
+      const int row0 = warp_row0 + (rc * 2);
+      const int kbx_offset = expert_offset + (row0 * a.stride_row);
+      float tmp[P][2] = {};
+      float tmpg[P][2] = {};
+      for (int kbx = lane / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (lane % (qi / vdr));
+        if constexpr (PrefetchesOnDevice(type)) {
+          constexpr int kAheadIters = ShortWarpPrefetch(type) ? 1 : 2;
+          const int ahead = kbx + (kAheadIters * blocks_per_iter);
+          if (ahead < blocks_per_row) {
+            const std::size_t lane_off =
+                ShortWarpPrefetch(type) ? static_cast<std::size_t>(kqs) * 4U : 0U;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+              const std::size_t at =
+                  (static_cast<std::size_t>(kbx_offset + (i * a.stride_row) + ahead) *
+                   ggml_cuda_type_traits<type>::bs) +
+                  lane_off;
+              asm volatile("prefetch.global.L2 [%0];" ::"l"(wbase + at));
+              asm volatile("prefetch.global.L2 [%0];" ::"l"(gbase + at));
+            }
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          DotMulti<type, P, 2, false>(wbase, y, kby, kbx_offset + (i * a.stride_row) + kbx, kqs, m,
+                                      tmp, i, 0ULL);
+          DotMulti<type, P, 2, false>(gbase, y, kby, kbx_offset + (i * a.stride_row) + kbx, kqs, m,
+                                      tmpg, i, 0ULL);
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < P; ++j) {
+        if (j >= m) continue;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          float up = warp_reduce_sum<32>(tmp[j][i]);
+          float gate = warp_reduce_sum<32>(tmpg[j][i]);
+          if (lane == i) {
+            if (a.w_bias != nullptr) {
+              up += a.w_bias[(shared_expert * a.bias_expert) + row0 + i];
+            }
+            if (a.g_bias != nullptr) {
+              gate += a.g_bias[(shared_expert * a.bias_expert) + row0 + i];
+            }
+            glu_vals[j][(warp * 8) + (rc * 2) + i] = Glu(a.glu, gate, up, a.limit);
+          }
+        }
+      }
+    }
+    __syncthreads();
+    if (p + P >= n) {
+      ggml_cuda_pdl_lc();
+    }
+    if (warp < m) {
+      emit_q8_row(warp, pairs[p + warp]);
+    }
+    if (p + P < n) {
+      __syncthreads();
+    }
+  }
+}
+
+template <ggml_type type>
+void LaunchGluQ8Typed(const VecQDesc& d, cudaStream_t stream) {
+  const unsigned y_grid =
+      d.ids != nullptr ? static_cast<unsigned>(d.tokens * d.used) : static_cast<unsigned>(d.used);
+  const dim3 grid(static_cast<unsigned>(d.nrows / QK8_1), y_grid);
+  const dim3 block(32U, 4U);
+  const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
+  ggml_cuda_kernel_launch(VecQGluQ8Kernel<type>, params, d);
+}
+
 // M=16, N=8/16, K=32 INT8 Tensor-Core (mma.sync.aligned.m16n8k32) kernel for
 // dense Q4_K and Q5_K products at 1..16 tokens (with optional fused GLU).
 // Each of 4 warps independently double-buffers 16 rows x 2 contiguous
@@ -2665,6 +2957,139 @@ bool LaunchVecQ(ggml_type type, const VecQDesc& d, int variant, cudaStream_t str
   }
   return true;
 }
+bool LaunchVecQGluQ8(ggml_type type, const VecQDesc& d, cudaStream_t stream) {
+  if (d.g == nullptr || d.q8_dst == nullptr || d.nrows <= 0 || d.nrows % QK8_1 != 0) {
+    return false;
+  }
+  switch (type) {
+    case GGML_TYPE_Q4_0:
+      LaunchGluQ8Typed<GGML_TYPE_Q4_0>(d, stream);
+      break;
+    case GGML_TYPE_Q4_1:
+      LaunchGluQ8Typed<GGML_TYPE_Q4_1>(d, stream);
+      break;
+    case GGML_TYPE_Q5_0:
+      LaunchGluQ8Typed<GGML_TYPE_Q5_0>(d, stream);
+      break;
+    case GGML_TYPE_Q5_1:
+      LaunchGluQ8Typed<GGML_TYPE_Q5_1>(d, stream);
+      break;
+    case GGML_TYPE_Q8_0:
+      LaunchGluQ8Typed<GGML_TYPE_Q8_0>(d, stream);
+      break;
+    case GGML_TYPE_Q2_K:
+      LaunchGluQ8Typed<GGML_TYPE_Q2_K>(d, stream);
+      break;
+    case GGML_TYPE_IQ2_XXS:
+      LaunchGluQ8Typed<GGML_TYPE_IQ2_XXS>(d, stream);
+      break;
+    case GGML_TYPE_MXFP4:
+      LaunchGluQ8Typed<GGML_TYPE_MXFP4>(d, stream);
+      break;
+    case GGML_TYPE_Q4_K:
+      LaunchGluQ8Typed<GGML_TYPE_Q4_K>(d, stream);
+      break;
+    case GGML_TYPE_Q5_K:
+      LaunchGluQ8Typed<GGML_TYPE_Q5_K>(d, stream);
+      break;
+    case GGML_TYPE_Q6_K:
+      LaunchGluQ8Typed<GGML_TYPE_Q6_K>(d, stream);
+      break;
+    case GGML_TYPE_IQ2_XS:
+      LaunchGluQ8Typed<GGML_TYPE_IQ2_XS>(d, stream);
+      break;
+    case GGML_TYPE_IQ3_XXS:
+      LaunchGluQ8Typed<GGML_TYPE_IQ3_XXS>(d, stream);
+      break;
+    case GGML_TYPE_Q3_K:
+      LaunchGluQ8Typed<GGML_TYPE_Q3_K>(d, stream);
+      break;
+    case GGML_TYPE_IQ2_S:
+      LaunchGluQ8Typed<GGML_TYPE_IQ2_S>(d, stream);
+      break;
+    case GGML_TYPE_IQ3_S:
+      LaunchGluQ8Typed<GGML_TYPE_IQ3_S>(d, stream);
+      break;
+    case GGML_TYPE_IQ4_NL:
+      LaunchGluQ8Typed<GGML_TYPE_IQ4_NL>(d, stream);
+      break;
+    case GGML_TYPE_IQ4_XS:
+      LaunchGluQ8Typed<GGML_TYPE_IQ4_XS>(d, stream);
+      break;
+    default:
+      return false;
+  }
+  return true;
+}
+
+std::expected<void, KernelFailure> RunVecQGluQ8(LaunchContext& launch, ggml_tensor* vecq,
+                                               ggml_tensor* q8_out) {
+  if (auto checked = CheckVecQGluQ8(vecq, q8_out); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [vecq, q8_out](ggml_backend_cuda_context& context) {
+    const ggml_tensor* w = vecq->src[0];
+    const ggml_tensor* q8_in = vecq->src[1];
+    const bool routed = vecq->src[2] != nullptr && vecq->src[2]->type == GGML_TYPE_I32;
+    const ggml_tensor* ids = routed ? vecq->src[2] : nullptr;
+    const int tokens = LlmpOpInt(vecq, 0);
+    const bool per_slot = LlmpOpInt(vecq, 1) != 0;
+    const int glu = LlmpOpInt(vecq, 2);
+    const int bias_flags = LlmpOpInt(vecq, 5);
+    const ggml_tensor* gate = nullptr;
+    const ggml_tensor* w_bias = nullptr;
+    const ggml_tensor* g_bias = nullptr;
+    if (routed) {
+      int next_src = 3;
+      if (glu != 0) gate = vecq->src[next_src++];
+      if ((bias_flags & 1) != 0) w_bias = vecq->src[next_src++];
+      if ((bias_flags & 2) != 0) g_bias = vecq->src[next_src++];
+    } else {
+      gate = vecq->src[2];
+    }
+    const auto type_size = static_cast<std::size_t>(ggml_type_size(w->type));
+    const std::int64_t k = w->ne[0];
+    const std::int64_t n = w->ne[1];
+    const std::int64_t y_row = (k + MATRIX_ROW_PADDING - 1) / MATRIX_ROW_PADDING *
+                               MATRIX_ROW_PADDING / QK8_1;
+    const std::int64_t q8_row = (n + MATRIX_ROW_PADDING - 1) / MATRIX_ROW_PADDING *
+                                MATRIX_ROW_PADDING / QK8_1;
+    const bool grouped = !routed && w->ne[2] > 1;
+    const int used = routed ? static_cast<int>(ids->ne[0]) : static_cast<int>(w->ne[2]);
+    const bool slotted = routed || grouped;
+    VecQDesc a;
+    a.w = w->data;
+    a.g = gate != nullptr ? gate->data : nullptr;
+    a.y = q8_in->data;
+    a.ids = routed ? static_cast<const std::int32_t*>(ids->data) : nullptr;
+    a.dst = nullptr;
+    a.ncols_x = static_cast<int>(k);
+    a.nrows = static_cast<int>(n);
+    a.stride_row = static_cast<int>(w->nb[1] / type_size);
+    a.stride_expert = static_cast<int>(w->nb[2] / type_size);
+    a.y_token = static_cast<int>(per_slot ? y_row * used : y_row);
+    a.y_slot = static_cast<int>(per_slot ? y_row : 0);
+    a.ids_stride = routed ? static_cast<int>(ids->nb[1] / sizeof(std::int32_t)) : 0;
+    a.used = used;
+    a.tokens = tokens;
+    a.n_experts = static_cast<int>(w->ne[2]);
+    a.glu = glu;
+    a.limit = LlmpOpFloat(vecq, 3);
+    a.w_bias = w_bias != nullptr ? static_cast<const float*>(w_bias->data) : nullptr;
+    a.g_bias = g_bias != nullptr ? static_cast<const float*>(g_bias->data) : nullptr;
+    const ggml_tensor* any_bias = w_bias != nullptr ? w_bias : g_bias;
+    a.bias_expert = any_bias != nullptr ? static_cast<int>(any_bias->nb[1] / sizeof(float)) : 0;
+    a.q8_dst = q8_out->data;
+    a.q8_row_blocks = static_cast<int>(q8_row);
+    a.q8_token = static_cast<int>(slotted ? q8_row * used : q8_row);
+    a.q8_slot = static_cast<int>(slotted ? q8_row : 0);
+    if (!LaunchVecQGluQ8(w->type, a, context.stream())) {
+      ggml_cuda_error("LaunchVecQGluQ8", __func__, __FILE__, __LINE__,
+                      "llmp.vecq.glu_q8 refused a node its check admitted");
+    }
+  });
+}
+
 std::expected<void, KernelFailure> RunQuantizeQ8(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckQuantizeQ8(node); !checked) {
     return checked;

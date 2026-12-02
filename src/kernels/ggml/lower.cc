@@ -7229,13 +7229,99 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (auto e = emit(kRmsNormVec256Name, std::move(want), one); !e) return e;
       continue;
     }
+    const auto combine_inputs_disjoint = [&](const ggml_tensor* combine,
+                                             const ggml_tensor* dst) -> bool {
+      for (const ggml_tensor* s_node : combine->src) {
+        if (s_node != nullptr && overlaps(dst, s_node, false)) return false;
+      }
+      return true;
+    };
+    const auto try_combine_epilogue = [&](ggml_tensor* combine,
+                                          std::size_t combine_step) -> std::optional<std::pair<std::string_view, std::size_t>> {
+      const auto next = next_real(combine_step);
+      if (!next || wanted[*next].size() != 1) return std::nullopt;
+      const std::string_view next_name = registry_.at(plan_.steps[*next].implementation).name;
+      ggml_tensor* consumer = wanted[*next][0];
+      if (next_name == kAddName && dead_tensor(combine, consumer) &&
+          MoeCombineAddPairs(combine, consumer)) {
+        // If Add is immediately followed by RmsNormMul (which fuses Add+RmsNormMul
+        // into one AddRmsNormMulVec256 launch with L2-resident combine output),
+        // let AddRmsNormMul take Add so launch count is unchanged and Vec256 stays intact.
+        const auto after_add = next_real(*next);
+        const bool taken_by_add_norm =
+            after_add &&
+            registry_.at(plan_.steps[*after_add].implementation).name == kRmsNormMulFused;
+        const ggml_tensor* residual =
+            storage(consumer->src[0]) == combine ? consumer->src[1] : consumer->src[0];
+        if (!taken_by_add_norm && combine_inputs_disjoint(combine, consumer) &&
+            !overlaps(consumer, residual, true)) {
+          return std::pair{kMoeCombineAddName, *next};
+        }
+      }
+      if (next_name == kHcCombineName && dead_tensor(combine, consumer) &&
+          MoeCombineHcPairs(combine, consumer)) {
+        if (combine_inputs_disjoint(combine, consumer) &&
+            !overlaps(consumer, consumer->src[0], true) &&
+            !overlaps(consumer, consumer->src[2], false)) {
+          return std::pair{kMoeCombineHcName, *next};
+        }
+      }
+      return std::nullopt;
+    };
+    // Direct Q8_1 GLU epilogue requires 32 rows/CTA (4x fewer CTAs than VecQKernel's
+    // 8 rows/CTA). On GB10, routed nrows < 4096 (e.g. GLM-4.7-Flash ffn=1536) loses
+    // ~3% at C2/C4 from reduced CTA parallelism, so only auto-fuse when nrows >= 4096.
+    if ((impl.name == "llmp.vecq.glu" || impl.name == "llmp.vecq.experts_glu") &&
+        want.size() == 1 && want[0]->ne[0] >= 4096) {
+      if (const auto next = next_real(i);
+          next && registry_.at(plan_.steps[*next].implementation).name == kQuantizeQ8Name &&
+          wanted[*next].size() == 1 && dead_tensor(want[0], wanted[*next][0]) &&
+          VecQGluQ8Pairs(want[0], wanted[*next][0])) {
+        ggml_tensor* q8 = wanted[*next][0];
+        bool disjoint = true;
+        for (const ggml_tensor* s_node : want[0]->src) {
+          if (s_node != nullptr && overlaps(q8, s_node, false)) disjoint = false;
+        }
+        if (disjoint) {
+          const std::array origins{i, *next};
+          want.push_back(q8);
+          if (auto e = emit(kVecQGluQ8Name, std::move(want), origins); !e) return e;
+          continue;
+        }
+      }
+    }
+    if (((impl.name == kMoeCombineName && want.size() == 1) ||
+         (impl.name == kDsv4CombineName && want.size() == 1 && LlmpOpInt(want[0], 0) == 1) ||
+         (impl.name == kDsv4WeightedReduceName && want.size() == 1))) {
+      if (const auto fused = try_combine_epilogue(want[0], i)) {
+        const std::array origins{i, fused->second};
+        want.push_back(wanted[fused->second][0]);
+        if (auto e = emit(fused->first, std::move(want), origins); !e) return e;
+        continue;
+      }
+    }
     if (impl.capability && !impl.capability->launches.empty()) {
-      for (auto* node : want) {
+      std::optional<std::pair<std::string_view, std::size_t>> trailing_combine;
+      if (!want.empty() && LlmpOpOf(want.back()) == LlmpOp::kMoeCombine &&
+          std::ranges::contains(impl.capability->launches, kMoeCombineName)) {
+        trailing_combine = try_combine_epilogue(want.back(), i);
+      }
+      const std::size_t plain_count = trailing_combine ? want.size() - 1 : want.size();
+      for (std::size_t k = 0; k < plain_count; ++k) {
+        auto* node = want[k];
         auto name = auxiliary(node);
         if (!name) return std::unexpected(name.error());
         if (!std::ranges::contains(impl.capability->launches, *name))
           return Refused(std::format("{} does not declare auxiliary {}", impl.name, *name));
         if (auto e = emit(*name, {node}, one); !e) return e;
+      }
+      if (trailing_combine) {
+        const std::array origins{i, trailing_combine->second};
+        if (auto e = emit(trailing_combine->first,
+                          {want.back(), wanted[trailing_combine->second][0]}, origins);
+            !e) {
+          return e;
+        }
       }
       continue;
     }
@@ -10646,6 +10732,18 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 2)
         return Refused("a GDN step/norm_gate pair without its two nodes");
       if (!measuring) valid = CheckGdnStepNormGate(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kMoeCombineAddName) {
+      if (step.nodes.size() != 2)
+        return Refused("a MoE combine/add pair without its two nodes");
+      if (!measuring) valid = CheckMoeCombineAdd(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kMoeCombineHcName) {
+      if (step.nodes.size() != 2)
+        return Refused("a MoE combine/hc pair without its two nodes");
+      if (!measuring) valid = CheckMoeCombineHc(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kVecQGluQ8Name) {
+      if (step.nodes.size() != 2)
+        return Refused("a vecq GLU/Q8_1 pair without its two nodes");
+      if (!measuring) valid = CheckVecQGluQ8(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kBlockMixRmsNormName ||
                step.implementation == kBlockMixRmsNormElideName ||
                step.implementation == kBlockMixRmsNormBf16ElideName) {
