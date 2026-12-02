@@ -3,12 +3,35 @@
 
 # M3.7 Re-Qualification: Nemotron NVFP4 (`Super-120B` & `Lightning-30B`)
 
-- **Date:** 2026-12-01
+- **Date:** 2026-12-01 (Super-120B), 2026-12-02 (Lightning-30B)
 - **Reference:** `vLLM v0.33.0` (`llmp-vllm-reference:20261103`)
 - **Protocol:** `tools/fast_abba.py`, `n=3` interleaved blocks (`repeats=1`, `gen=128`, `gen_long=256`), `tools/parity_gate.py --equiv-bound 0.01`, `greedy_ok=true`, `cache_n_violations=0`
-- **Latest Status (post-`d26015f3`):**
-  - `nemotron-3-super-120b-a12b-nvfp4`: **`QUALIFIED`** (`PerformanceStatus::kQualified` in `src/runtime/approvals.cc`; `6 faster`, `2 parity`, `0 failing`)
-  - `nemotron-3.5-lightning-30b-a3b-nvfp4`: **`NOT_QUALIFIED`** (`PerformanceStatus::kSlower` retained; all 5 prefill/decode phase cells pass, only `c2_wall_tok_s` and `c4_wall_tok_s` cross-checks remain `slower`)
+- **Latest Status:**
+  - `nemotron-3-super-120b-a12b-nvfp4` (post-`d26015f3`): **`QUALIFIED`** (`PerformanceStatus::kQualified` in `src/runtime/approvals.cc`; `6 faster`, `2 parity`, `0 failing`)
+  - `nemotron-3.5-lightning-30b-a3b-nvfp4` (post-`5d7df2d1`): **`QUALIFIED`** (`PerformanceStatus::kQualified` in `src/runtime/approvals.cc`; `7 faster`, `1 parity`, `0 failing`)
+
+---
+
+## Post-`5d7df2d1` Re-Qualification: `nemotron-3.5-lightning-30b-a3b-nvfp4` — **`QUALIFIED`**
+
+- **Date:** 2026-12-02
+- **Commit:** `5d7df2d1` (cooperative HTTP micro-batch coalescing, balanced binary-tree Mamba-2 joined-prefill `Concat` + zero-copy `dt`/`gate` slices, fused NVFP4 MoE GEMV `prequant_out`/`prequant_in`)
+- **Provenance:** `runtime_sha256: 7a5d0c2b34308984c1de3392c990ffd2b3a836066bbbc44f47bbe2b154e07482`, `artifact: e8ffa1da18c45cec1c2a995b5a0c46961d6301a34d2be8e2205c85e866995244` (`seal: b9516a48c789f32bceb5210ea3345f48ff734dd1aeb8cac999571000089971ec`), `ids_sha256: 114c68df9204c2dd8c223abf69c0c1b7becc6392efe07a8cf2e1e07515ddc7c2`, `mode: dual` (`20.10 GiB`), `n=3`, `greedy_ok=true`, `cache_n_violations=0`
+
+With `5d7df2d1`, `c2_wall_tok_s` flips from `0.9823×` (`slower`) to **`1.0124×`** (`parity`, 1sLB `0.9933× >= 0.9900×`), `c4_wall_tok_s` flips from `0.9924×` (`slower`) to **`1.0186×`** (`faster`), and `c4_decode` climbs from `178.66` (`1.0016×`) to **`184.71 tok/s`** (**`1.0282×`** `faster`, `211.3 GB/s` / `87.3%` sustained LPDDR5X). All 8 cells pass (`7 faster`, `1 parity`, `0 failing`).
+
+| Cell | Phase | `llmp` mean ± std | `vLLM v0.33.0` mean ± std | Ratio (`llmp/ref`) | 95% CI | 1sLB | Spread | Eff. BW / Compute (`llmp`) | Status |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |
+| `prefill_8k` | prefill | 7227.34 ± 23.55 | 6773.51 ± 22.80 | **1.0670×** | [1.0598, 1.0743] | 1.0621× | 0.0051 | 49.6 TFLOPS (49.6% BF16) | `faster` |
+| `decode_8k` | decode | 86.92 ± 0.62 | 77.96 ± 0.29 | **1.1148×** | [1.1050, 1.1247] | 1.1082× | 0.0072 | 216.1 GB/s (89.3% sust) | `faster` |
+| `c1_decode` | decode | 87.91 ± 0.59 | 77.95 ± 0.03 | **1.1277×** | [1.1132, 1.1424] | 1.1179× | 0.0106 | 214.7 GB/s (88.7% sust) | `faster` |
+| `c2_decode` | decode | 130.46 ± 0.33 | 125.17 ± 2.10 | **1.0424×** | [1.0322, 1.0527] | 1.0354× | 0.0073 | 207.9 GB/s (85.9% sust) | `faster` |
+| `c4_decode` | decode | 184.71 ± 0.27 | 179.65 ± 1.35 | **1.0282×** | [1.0091, 1.0477] | 1.0152× | 0.0144 | 211.3 GB/s (87.3% sust) | `faster` |
+| `c1_wall_tok_s` | wall | 75.94 ± 0.51 | 70.75 ± 0.07 | **1.0733×** | [1.0572, 1.0896] | 1.0624× | 0.0116 | — | `faster` |
+| `c2_wall_tok_s` | wall | 110.98 ± 0.57 | 109.62 ± 1.14 | **1.0124×** | [0.9844, 1.0412] | 0.9933× | 0.0229 | — | `parity` |
+| `c4_wall_tok_s` | wall | 152.36 ± 0.55 | 149.58 ± 0.53 | **1.0186×** | [1.0095, 1.0278] | 1.0124× | 0.0072 | — | `faster` |
+
+`nemotron-3.5-lightning-30b-a3b-nvfp4` flips from `PerformanceStatus::kSlower` to `PerformanceStatus::kQualified` in `src/runtime/approvals.cc`.
 
 ---
 

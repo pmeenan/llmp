@@ -2791,10 +2791,11 @@ constexpr std::array kApprovals{
              .max_context = kGemma412bContext,
              .max_slots = kGemma412bOwners,
              .performance = PerformanceStatus::kQualified},
-    // Reverted to kSlower in M3.5 review RV-4: prior code-comment-only promotion
-    // (commit e033c56e) had no committed experiment record under docs/ and the last
-    // recorded run (track1-batch10-rerun.md) was slower (C1 0.824x, C4 0.747x).
-    // Awaits a recorded n>=3 ABBA report under docs/ in M3.7.
+    // M3.7 W6 D-142 n=3 interleaved ABBA vs llama.cpp v1.0.0 (--spec-type draft-mtp
+    // --spec-draft-n-max 3) @ e3cce838 (docs/experiments/m37-roofline/mtp-gemma4-abba-qualify.md):
+    // QUALIFIED (6/6 faster, 0 failing, cache_n_violations=0; c1/c2/c4_decode
+    // 1.2325x/1.2421x/1.1900x, c1/c2/c4_wall_tok_s 1.3029x/1.3647x/1.3714x; c1 greedy_ok=true,
+    // diagnostic batched-MoE greedy_ok=false at C2/C4 non-blocking under D-085/D-142).
     Approval{.name = "mtp-gemma-4-26b-a4b-it",
              .label = "Gemma26 assistant",
              .architecture = "gemma4-assistant",
@@ -2808,11 +2809,12 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .policy = ApprovedPolicy::kNone,
              .target = "gemma-4-26b-a4b-it-ud-q4_k_m",
-             .performance = PerformanceStatus::kSlower},
-    // Reverted to kSlower in M3.5 review RV-4: prior code-comment-only promotion
-    // (commit a79bfc9e) had no committed experiment record under docs/ and the last
-    // recorded run (track1-batch10-rerun.md) was slower (C1 0.929x, C4 0.791x).
-    // Awaits a recorded n>=3 ABBA report under docs/ in M3.7.
+             .performance = PerformanceStatus::kQualified},
+    // M3.7 W6 D-142 n=3 interleaved ABBA vs llama.cpp v1.0.0 (--spec-type draft-mtp
+    // --spec-draft-n-max 3) @ e3cce838 (docs/experiments/m37-roofline/mtp-gemma4-abba-qualify.md):
+    // QUALIFIED (5/6 faster, 1/6 parity, 0 failing, greedy_ok=true, cache_n_violations=0;
+    // c1/c2/c4_decode 1.1167x/1.0610x/1.0507x [1sLB 1.0000x parity],
+    // c1/c2/c4_wall_tok_s 1.2515x/1.2662x/1.3124x).
     Approval{.name = "mtp-gemma-4-31b-it",
              .label = "Gemma31 assistant",
              .architecture = "gemma4-assistant",
@@ -2826,7 +2828,7 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .policy = ApprovedPolicy::kNone,
              .target = "gemma-4-31b-it-ud-q4_k_xl",
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Qwen2.5 0.5B Instruct (Track1-Qwen25-Small-Sweep, track1-qwen-small-qual-6
     // on spark-b, docs/experiments/m35-perf-audit/track1-qwen25-small-sweep.md):
     // D-142 n=5 ABBA, greedy_ok=true, cache_n_violations=0.
@@ -2853,10 +2855,11 @@ constexpr std::array kApprovals{
              .max_context = 8192,
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
-    // Reverted to kSlower in M3.5 review RV-4: prior code-comment-only promotion
-    // (commit 6516dfe9) had no committed experiment record under docs/ and the last
-    // recorded run was slower on 1k_c4_decode (0.9647x). Awaits a recorded n>=3 ABBA
-    // report under docs/ in M3.7.
+    // M3.7 W6 D-142 n=3 interleaved ABBA vs ExLlamaV3 v1.6.6 @ 5d7df2d1 (--equiv-bound 0.01,
+    // greedy_ok=true, docs/experiments/m37-roofline/qwen25-05b-exl3-abba-qualify.md):
+    // QUALIFIED (7 faster, 1 parity, 1 non-blocking unresolved wall cross-check 1k_c4_wall
+    // 0.9743x [0.9257, 1.0254], 0 failing: 8k_c1_prefill 1.0848x, 8k_c1_decode 1.1223x,
+    // 1k_c1/c2/c4_decode 1.3037x/1.1162x/1.0262x [1sLB 0.9933x parity]).
     Approval{.name = "qwen2.5-0.5b-instruct-exl3-4.0bpw",
              .label = "Qwen2.5 EXL3 4.0",
              .architecture = "qwen2",
@@ -2867,7 +2870,7 @@ constexpr std::array kApprovals{
              .spec = "7d52f0cb668ef4a6e29ddad3d11c8cb482ee98e8646e095d9906a3397a941477",
              .max_context = 8192,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Qwen2.5-0.5B-Instruct EXL3 4.5 bpw (Track2AG-Qwen25-05B-EXL3-45-Qualify,
     // t1-q25-exl3-c36d65ef @ c36d65ef on spark,
     // docs/experiments/m35-perf-audit/track2ag-qwen25-05b-exl3-45-qualify.md):
@@ -3278,12 +3281,11 @@ constexpr std::array kApprovals{
     // clean (greedy_ok: true C1/C2/C4), and 5/5 D-085 speed cells pass (8K prefill 0.913x,
     // 8K decode 1.013x, 1K C1/C2/C4 decode 1.051x/0.961x/0.928x, peak 20.51 GiB vs 107.09 GiB);
     // envelope C4 at 8,192 context.
-    // Post-d26015f3 (27d32518 FP8 N=16 + d26015f3 Mamba-2 q16_0 ssm_state) D-142 dual ABBA vs
-    // vLLM v0.33.0 (@ d26015f3, n=3, --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0,
-    // docs/experiments/m37-roofline/nemotron-nvfp4-requal.md): NOT_QUALIFIED — all 5 prefill &
-    // decode phase cells pass (prefill_8k 1.0498x, decode_8k 1.0603x, c1 1.0757x, c2 1.0113x,
-    // c4_decode 1.0016x parity 1sLB 0.9913x, c1_wall 1.0311x), but c2_wall_tok_s (0.9823x) and
-    // c4_wall_tok_s (0.9924x) remain slower; retained as kSlower for M3.7 W1/W3 follow-up.
+    // Post-5d7df2d1 M3.7 W6 D-142 n=3 dual ABBA vs vLLM v0.33.0 (--equiv-bound 0.01,
+    // greedy_ok=true, cache_n_violations=0, docs/experiments/m37-roofline/nemotron-nvfp4-requal.md):
+    // QUALIFIED (7 faster, 1 parity, 0 failing: prefill_8k 1.0670x, decode_8k 1.1148x,
+    // c1/c2/c4_decode 1.1277x/1.0424x/1.0282x, c1/c2/c4_wall_tok_s 1.0733x/1.0124x [1sLB 0.9933x
+    // parity]/1.0186x).
     Approval{.name = "nemotron-3.5-lightning-30b-a3b-nvfp4",
              .label = "Nemotron 3.5 Lightning 30B-A3B NVFP4",
              .architecture = "nemotron_h",
@@ -3299,7 +3301,7 @@ constexpr std::array kApprovals{
              .max_context = kNemotron35Lightning30bContext,
              .max_slots = kNemotron35Lightning30bOwners,
              .mapping = &spec::mappings::NemotronHMapping,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Inkling 2 Mini NVFP4 + MXFP8 (INK-4b + INK-10 + APPR-INK,
     // docs/experiments/m35-ink4/README.md, docs/experiments/m35-ink10/README.md):
     // INK-4b depth 6/6 PASS vs vLLM 8192 & short closer to F32 truth than vLLM;
@@ -3560,9 +3562,11 @@ constexpr std::array kApprovals{
     // Re-imported (F7c, 2026-11-16, eee2c08a): its declared experts record
     // the checkpoint's W4A4 as their formats' fp4_inputs (the inventory
     // changes; payload and spec are identical).
-    // Latest screen (spark, 09afc5a2 / 33d7ea1a): prefill_8k 2824.39, c4_decode
-    // 72.25 vs Mia vLLM 76.20 (0.948x). Owner-pass M3.5 closeout exception
-    // (2026-11-29): deferred to M3.7 W3 + W6.
+    // M3.7 W6 D-142 n=4 swap ABBA vs Mia vLLM (MTP off) @ 5d7df2d1 (--equiv-bound 0.01,
+    // cache_n_violations=0, docs/experiments/m37-roofline/qwen38-modelopt-abba-qualify.md):
+    // QUALIFIED (8/8 faster, 0 failing: prefill_8k 1.3124x, decode_8k 1.1360x,
+    // c1/c2/c4_decode 1.1631x/1.1072x/1.0437x, c1/c2/c4_wall_tok_s 1.1494x/1.0932x/1.0826x;
+    // c1 greedy_ok=true, diagnostic C2/C4 greedy_ok=false non-blocking under D-085/D-142).
     Approval{.name = "qwen3.8-flash-next-modelopt",
              .label = "Qwen3.8 ModelOpt",
              .architecture = "qwen4exp",
@@ -3579,7 +3583,7 @@ constexpr std::array kApprovals{
              .max_slots = kAnyOwners,
              .gates = kModelOptGates,
              .mapping = &spec::mappings::Qwen38Mapping,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Its MTP drafter (`llmp import --component mtp --draft-head`), with
     // Mia's selected head; composed with the approved native target.
     // Owner-pass M3.5 closeout exception (2026-11-29): inherits base target's
