@@ -105,6 +105,39 @@ LLMP_GGML_RECIPE(kRmsNormMulBf16ElideName, llmp::ir::Primitive(llmp::ir::Op::kCo
                    return RunRmsNormMulBf16(launch, n[0], n[1], n[2], false);
                  }))
 
+LLMP_GGML_RECIPE(kRmsNormMulQ8Name, llmp::ir::Primitive(llmp::ir::Op::kMul),
+                 "RmsNormMulQ8Kernel<true>: ggml.rms_norm_mul.fused + llmp.q8_1 in one "
+                 "register-fused launch, writing F32 mul and block_q8_1; paired by lowering only",
+                 3, ([](ConstNodes n) { return CheckRmsNormMulQ8(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunRmsNormMulQ8(launch, n[0], n[1], n[2], true);
+                 }))
+
+LLMP_GGML_RECIPE(kRmsNormMulQ8ElideName, llmp::ir::Primitive(llmp::ir::Op::kMul),
+                 "RmsNormMulQ8Kernel<false>: ggml.rms_norm_mul.fused + llmp.q8_1 in one "
+                 "register-fused launch, eliding dead F32 mul output; paired by lowering only",
+                 3, ([](ConstNodes n) { return CheckRmsNormMulQ8(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunRmsNormMulQ8(launch, n[0], n[1], n[2], false);
+                 }))
+
+LLMP_GGML_RECIPE(kAddRmsNormMulQ8Name, llmp::ir::Primitive(llmp::ir::Op::kMul),
+                 "AddRmsNormMulQ8Kernel<true>: ggml.add + ggml.rms_norm_mul.fused + llmp.q8_1 in "
+                 "one register-fused launch, writing F32 sum, F32 mul, and block_q8_1; paired by "
+                 "lowering only",
+                 4, ([](ConstNodes n) { return CheckAddRmsNormMulQ8(n[0], n[1], n[2], n[3]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunAddRmsNormMulQ8(launch, n[0], n[1], n[2], n[3], true);
+                 }))
+
+LLMP_GGML_RECIPE(kAddRmsNormMulQ8ElideName, llmp::ir::Primitive(llmp::ir::Op::kMul),
+                 "AddRmsNormMulQ8Kernel<false>: ggml.add + ggml.rms_norm_mul.fused + llmp.q8_1 in "
+                 "one register-fused launch, eliding dead F32 mul output; paired by lowering only",
+                 4, ([](ConstNodes n) { return CheckAddRmsNormMulQ8(n[0], n[1], n[2], n[3]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunAddRmsNormMulQ8(launch, n[0], n[1], n[2], n[3], false);
+                 }))
+
 LLMP_GGML_RECIPE(kAddRmsNormMulName, llmp::ir::Primitive(llmp::ir::Op::kMul),
                  "AddRmsNormMulBf16Kernel<true, false>: ggml.add + ggml.rms_norm_mul.fused "
                  "in one launch, writing F32 sum and F32 mul; paired by lowering only",

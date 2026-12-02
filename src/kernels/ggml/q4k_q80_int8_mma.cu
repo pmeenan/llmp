@@ -1,350 +1,18 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Blackwell sm_121a 2-CTA/SM cp.async-pipelined INT8 (m16n8k32.s8.s8.s32) MMA
-// GEMM for GGUF Q4_K and Q8_0 (q4k_q80_int8_mma.cuh).
-//
-// Reads GGML's raw on-disk block_q4_K (144 B = 9 x 16 B, naturally 16 B
-// aligned) and block_q8_0 (34 B, staged via 16 B aligned cp.async.cg chunks)
-// weights alongside GGML's 144 B (9 x 16 B) block_q8_1_mmq activations,
-// keeping SMEM <= 48 KiB and registers <= 128/thread for 2 CTAs/SM (16
-// warps/SM) on GB10.
+// Blackwell sm_121a cp.async-pipelined INT8 MMA GEMM for GGUF Q4_K, Q8_0, and
+// dispatch across Q5_K, Q6_K, IQ4_NL, and IQ4_XS (q4k_q80_int8_mma.cuh).
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-
-#include <cstddef>
-#include <cstdint>
-
-#include "common.cuh"
-#include "kernels/ggml/q4k_q80_int8_mma.cuh"
-#include "unary.cuh"
+#include "kernels/ggml/q4k_q80_int8_mma_common.cuh"
 
 namespace llmp::kernels::ggml {
 namespace {
 
-constexpr int kQ4KBlockBytes = sizeof(block_q4_K);    // 144 B = 9 x 16 B
-constexpr int kQ80BlockBytes = sizeof(block_q8_0);    // 34 B
-constexpr int kColYBytes = sizeof(block_q8_1_mmq);    // 144 B = 9 x 16 B
-
-static_assert(kQ4KBlockBytes == 144);
-static_assert(kQ80BlockBytes == 34);
-static_assert(kColYBytes == 144);
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-
-constexpr int kColYU4 = kColYBytes / 16;   // 9
-constexpr int kColYU32 = kColYBytes / 4;   // 36
-constexpr int kQ4KU4 = kQ4KBlockBytes / 16;  // 9
-constexpr int kQ4KU32 = kQ4KBlockBytes / 4;  // 36
-
-__device__ __forceinline__ void CpAsyncCg16(void* smem_ptr, const void* gmem_ptr) {
-  const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(gmem_ptr)
-               : "memory");
-}
-
-__device__ __forceinline__ void CpAsyncCg16Partial(void* smem_ptr, const void* gmem_ptr,
-                                                   int src_bytes) {
-  const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr), "l"(gmem_ptr),
-               "r"(src_bytes)
-               : "memory");
-}
-
-__device__ __forceinline__ void CpAsyncCommit() {
-  asm volatile("cp.async.commit_group;\n" ::: "memory");
-}
-
-template <int kPending>
-__device__ __forceinline__ void CpAsyncWait() {
-  asm volatile("cp.async.wait_group %0;\n" ::"n"(kPending) : "memory");
-}
-
-__device__ __forceinline__ void MmaS8S8S32Zero(int32_t d[4], uint32_t a0, uint32_t a1, uint32_t a2,
-                                               uint32_t a3, uint32_t b0, uint32_t b1) {
-  const int32_t zero = 0;
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %10, %10, %10};\n"
-      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(zero));
-}
-
-__device__ __forceinline__ uint32_t LoadUnalignedU32(const uint32_t* row_u32, uint32_t byte_off) {
-  const uint32_t w = byte_off >> 2;
-  const uint32_t bit_shift = (byte_off & 3U) << 3;
-  const uint32_t lo = row_u32[w];
-  const uint32_t hi = row_u32[w + 1];
-  return __funnelshift_r(lo, hi, bit_shift);
-}
-
-// Unpacks 4 6-bit scales (ksc=0,1) or 4 6-bit mins (ksc=2,3) from block_q4_K::scales[12].
-__device__ __forceinline__ uint32_t UnpackQ4KScales(uint32_t s0, uint32_t s1, uint32_t s2,
-                                                    int ksc) {
-  if (ksc == 0) {
-    return s0 & 0x3F3F3F3FU;
-  }
-  if (ksc == 1) {
-    return (s2 & 0x0F0F0F0FU) | ((s0 >> 2) & 0x30303030U);
-  }
-  if (ksc == 2) {
-    return s1 & 0x3F3F3F3FU;
-  }
-  return ((s2 >> 4) & 0x0F0F0F0FU) | ((s1 >> 2) & 0x30303030U);
-}
-
-// Shared epilogue for dense / batched-head / MoE, supporting optional residual
-// add, fused gate+up GLU, and fused GLU -> block_q8_1_mmq write-back.
-template <int kBM, int kBN, int kNumThreads, int kWarpsM, int kWarpsN, int kMTiles, int kNTiles,
-          bool kIds, bool kGlu>
-__device__ __forceinline__ void WriteEpilogue(
-    const float acc[kMTiles][kNTiles][4], uint8_t* smem_raw, const int32_t* ids_dst_s,
-    float* __restrict__ dst_plane, const float* __restrict__ add_plane, void* __restrict__ q8_dst,
-    int q8_dst_layout, ggml_glu_op glu_op, float glu_limit, int row_base_global, int valid_rows,
-    int col_low, int col_diff, int64_t ncols_dst, int64_t stride_col_dst, int64_t stride_col_add,
-    int tid, int warp_id, int lane, int warp_m, int warp_n) {
-  constexpr int kWarpM = kBM / kWarpsM;
-  constexpr int kWarpN = kBN / kWarpsN;
-  const int g = lane >> 2;
-  const int l = lane & 3;
-  const int warp_row0 = warp_m * kWarpM;
-  const int warp_col0 = warp_n * kWarpN;
-
-  if constexpr (!kGlu) {
-#pragma unroll
-    for (int n = 0; n < kNTiles; ++n) {
-      const int j0 = warp_col0 + n * 8 + l * 2;
-      const int j1 = j0 + 1;
-      const int64_t out_col0 = kIds ? (j0 < col_diff ? ids_dst_s[j0] : 0) : (col_low + j0);
-      const int64_t out_col1 = kIds ? (j1 < col_diff ? ids_dst_s[j1] : 0) : (col_low + j1);
-#pragma unroll
-      for (int m = 0; m < kMTiles; ++m) {
-        const int r0 = warp_row0 + m * 16 + g;
-        const int r8 = r0 + 8;
-        const int gr0 = row_base_global + r0;
-        const int gr8 = row_base_global + r8;
-        if (j0 < col_diff) {
-          if (r0 < valid_rows) {
-            float v = acc[m][n][0];
-            if (add_plane != nullptr) v += add_plane[out_col0 * stride_col_add + gr0];
-            dst_plane[out_col0 * stride_col_dst + gr0] = v;
-          }
-          if (r8 < valid_rows) {
-            float v = acc[m][n][2];
-            if (add_plane != nullptr) v += add_plane[out_col0 * stride_col_add + gr8];
-            dst_plane[out_col0 * stride_col_dst + gr8] = v;
-          }
-        }
-        if (j1 < col_diff) {
-          if (r0 < valid_rows) {
-            float v = acc[m][n][1];
-            if (add_plane != nullptr) v += add_plane[out_col1 * stride_col_add + gr0];
-            dst_plane[out_col1 * stride_col_dst + gr0] = v;
-          }
-          if (r8 < valid_rows) {
-            float v = acc[m][n][3];
-            if (add_plane != nullptr) v += add_plane[out_col1 * stride_col_add + gr8];
-            dst_plane[out_col1 * stride_col_dst + gr8] = v;
-          }
-        }
-      }
-    }
-  } else {
-    // kGlu == true: rows 0..kOutRows-1 are `up`, rows kOutRows..kBM-1 are `gate`.
-    constexpr int kOutRows = kBM / 2;
-    constexpr int kStageLd = kOutRows + 4;  // bank-conflict-free
-    float* const stage_up = reinterpret_cast<float*>(smem_raw);
-    float* const stage_gate = stage_up + static_cast<size_t>(kBN) * kStageLd;
-
-    __syncthreads();
-#pragma unroll
-    for (int n = 0; n < kNTiles; ++n) {
-      const int j0 = warp_col0 + n * 8 + l * 2;
-      const int j1 = j0 + 1;
-#pragma unroll
-      for (int m = 0; m < kMTiles; ++m) {
-        const int r0 = warp_row0 + m * 16 + g;
-        const int r8 = r0 + 8;
-        float* const dst_buf0 = (r0 < kOutRows) ? stage_up : stage_gate;
-        const int lr0 = r0 & (kOutRows - 1);
-        float* const dst_buf8 = (r8 < kOutRows) ? stage_up : stage_gate;
-        const int lr8 = r8 & (kOutRows - 1);
-        if (j0 < col_diff) {
-          dst_buf0[j0 * kStageLd + lr0] = acc[m][n][0];
-          dst_buf8[j0 * kStageLd + lr8] = acc[m][n][2];
-        }
-        if (j1 < col_diff) {
-          dst_buf0[j1 * kStageLd + lr0] = acc[m][n][1];
-          dst_buf8[j1 * kStageLd + lr8] = acc[m][n][3];
-        }
-      }
-    }
-    __syncthreads();
-
-    if (q8_dst != nullptr) {
-      // Quantize each column's kOutRows features into block_q8_1_mmq (D4, DS4, or D2S6).
-      block_q8_1_mmq* const q8_blocks = static_cast<block_q8_1_mmq*>(q8_dst);
-      if constexpr (kOutRows == 64) {
-        // Each 16-lane half-warp quantizes one column's 64 features (4 floats/lane),
-        // matching mmq.cuh's exact D4 / DS4 / D2S6 layout.
-        const int half = lane >> 4;         // 0..1
-        const int lane_in_half = lane & 15;  // 0..15
-        const int hw_id = warp_id * 2 + half;
-        constexpr int kHalfWarps = (kNumThreads / 32) * 2;
-        const int i = lane_in_half * 4;
-        const int feature = row_base_global + i;
-        const int k_block = feature / QK8_1_MMQ;
-        const int iqs = feature % QK8_1_MMQ;
-        for (int j0 = 0; j0 < kBN; j0 += kHalfWarps) {
-          const int j = j0 + hw_id;
-          const bool active = j < col_diff;
-          float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-          if (active) {
-            const float4 up4 = *reinterpret_cast<const float4*>(stage_up + j * kStageLd + i);
-            const float4 gt4 = *reinterpret_cast<const float4*>(stage_gate + j * kStageLd + i);
-            xi.x = ggml_cuda_op_glu_single(glu_op, gt4.x, up4.x, glu_limit);
-            xi.y = ggml_cuda_op_glu_single(glu_op, gt4.y, up4.y, glu_limit);
-            xi.z = ggml_cuda_op_glu_single(glu_op, gt4.z, up4.z, glu_limit);
-            xi.w = ggml_cuda_op_glu_single(glu_op, gt4.w, up4.w, glu_limit);
-          }
-          float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
-          if (q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-#pragma unroll
-            for (int offset = 8; offset > 0; offset >>= 1) {
-              amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, offset, 32));
-            }
-          } else {
-#pragma unroll
-            for (int offset = 4; offset > 0; offset >>= 1) {
-              amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, offset, 32));
-            }
-          }
-          const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
-          char4 q;
-          q.x = static_cast<signed char>(roundf(xi.x * d_inv));
-          q.y = static_cast<signed char>(roundf(xi.y * d_inv));
-          q.z = static_cast<signed char>(roundf(xi.z * d_inv));
-          q.w = static_cast<signed char>(roundf(xi.w * d_inv));
-          const float d = amax > 0.0f ? (1.0f / d_inv) : 0.0f;
-          float s = 0.0f;
-          if (q8_dst_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-            int sum_q = static_cast<int>(q.x) + static_cast<int>(q.y) + static_cast<int>(q.z) +
-                        static_cast<int>(q.w);
-            if (q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-#pragma unroll
-              for (int offset = 2; offset > 0; offset >>= 1) {
-                sum_q += __shfl_xor_sync(0xFFFFFFFFU, sum_q, offset, 32);
-              }
-            } else {
-#pragma unroll
-              for (int offset = 4; offset > 0; offset >>= 1) {
-                sum_q += __shfl_xor_sync(0xFFFFFFFFU, sum_q, offset, 32);
-              }
-            }
-            s = d * static_cast<float>(sum_q);
-          }
-          if (active) {
-            const int64_t ib = static_cast<int64_t>(k_block) * ncols_dst + col_low + j;
-            reinterpret_cast<char4*>(q8_blocks[ib].qs)[iqs / 4] = q;
-            if (q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-              if (iqs % 16 == 0 && iqs < 96) {
-                q8_blocks[ib].d2s6[2 + iqs / 16] = __float2half(s);
-                if (iqs % 64 == 0) {
-                  q8_blocks[ib].d2s6[iqs / 64] = __float2half(d);
-                }
-              }
-            } else if (iqs % 32 == 0) {
-              if (q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-                q8_blocks[ib].ds4[iqs / 32] = make_half2(d, s);
-              } else {
-                q8_blocks[ib].d4[iqs / 32] = d;
-              }
-            }
-          }
-        }
-      } else {
-        // kOutRows == 32: each 8-lane quarter-warp quantizes 32 features (D4 or DS4).
-        const int quarter = lane >> 3;
-        const int lane_in_q = lane & 7;
-        const int q_id = warp_id * 4 + quarter;
-        constexpr int kQuartersPerBlock = (kNumThreads / 32) * 4;
-        const int i = lane_in_q * 4;
-        const int feature = row_base_global + i;
-        const int k_block = feature / QK8_1_MMQ;
-        const int iqs = feature % QK8_1_MMQ;
-        for (int j0 = 0; j0 < kBN; j0 += kQuartersPerBlock) {
-          const int j = j0 + q_id;
-          const bool active = j < col_diff;
-          float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-          if (active) {
-            const float4 up4 = *reinterpret_cast<const float4*>(stage_up + j * kStageLd + i);
-            const float4 gt4 = *reinterpret_cast<const float4*>(stage_gate + j * kStageLd + i);
-            xi.x = ggml_cuda_op_glu_single(glu_op, gt4.x, up4.x, glu_limit);
-            xi.y = ggml_cuda_op_glu_single(glu_op, gt4.y, up4.y, glu_limit);
-            xi.z = ggml_cuda_op_glu_single(glu_op, gt4.z, up4.z, glu_limit);
-            xi.w = ggml_cuda_op_glu_single(glu_op, gt4.w, up4.w, glu_limit);
-          }
-          float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
-#pragma unroll
-          for (int offset = 4; offset > 0; offset >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, offset, 32));
-          }
-          const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
-          char4 q;
-          q.x = static_cast<signed char>(roundf(xi.x * d_inv));
-          q.y = static_cast<signed char>(roundf(xi.y * d_inv));
-          q.z = static_cast<signed char>(roundf(xi.z * d_inv));
-          q.w = static_cast<signed char>(roundf(xi.w * d_inv));
-          const float d = amax > 0.0f ? (1.0f / d_inv) : 0.0f;
-          float s = 0.0f;
-          if (q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-            int sum_q = static_cast<int>(q.x) + static_cast<int>(q.y) + static_cast<int>(q.z) +
-                        static_cast<int>(q.w);
-#pragma unroll
-            for (int offset = 4; offset > 0; offset >>= 1) {
-              sum_q += __shfl_xor_sync(0xFFFFFFFFU, sum_q, offset, 32);
-            }
-            s = d * static_cast<float>(sum_q);
-          }
-          if (active) {
-            const int64_t ib = static_cast<int64_t>(k_block) * ncols_dst + col_low + j;
-            reinterpret_cast<char4*>(q8_blocks[ib].qs)[iqs / 4] = q;
-            if (lane_in_q == 0) {
-              if (q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-                q8_blocks[ib].ds4[iqs / 32] = make_half2(d, s);
-              } else {
-                q8_blocks[ib].d4[iqs / 32] = d;
-              }
-            }
-          }
-        }
-      }
-    } else {
-      constexpr int kTotalOut = kBN * kOutRows;
-#pragma unroll
-      for (int idx = tid; idx < kTotalOut; idx += kNumThreads) {
-        const int j = idx / kOutRows;
-        const int r = idx % kOutRows;
-        if (j < col_diff && r < valid_rows) {
-          const float up_v = stage_up[j * kStageLd + r];
-          const float gt_v = stage_gate[j * kStageLd + r];
-          const float act = ggml_cuda_op_glu_single(glu_op, gt_v, up_v, glu_limit);
-          const int64_t out_col = kIds ? ids_dst_s[j] : (col_low + j);
-          dst_plane[out_col * stride_col_dst + row_base_global + r] = act;
-        }
-      }
-    }
-  }
-}
-
-#endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+using namespace int8_mma_detail;
 
 // ---------------------------------------------------------------------------
 // Q4_K kernel: BK_X=256 (1 block_q4_K = 144 B/row), BK_Y=128 (144 B/col).
-// 2 stages of X + 3 stages of Y (1 __syncthreads() per 128 K-elements):
-//   - BM=64, BN<=64, 256 thr: <= 45 KiB SMEM -> 2 CTAs/SM (16 warps/SM)
-//   - BM=128, BN=128, 512 thr: 90 KiB SMEM -> 1 CTA/SM (16 warps/SM), 2x AI
 // ---------------------------------------------------------------------------
 template <int kBM, int kBN, int kNumThreads, int kWarpsM, int kWarpsN, int kStagesY,
           int kMinBlocks, bool kIds, bool kGlu>
@@ -353,14 +21,15 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
                           const int* __restrict__ y, const int32_t* __restrict__ ids_dst,
                           const ggml_cuda_mm_id_tile_spec* __restrict__ tile_spec,
                           float* __restrict__ dst, const float* __restrict__ add,
-                          void* __restrict__ q8_dst, int q8_dst_layout, ggml_glu_op glu_op,
-                          float glu_limit, int nrows_x, int ncols_dst, int blocks_per_row,
-                          int64_t stride_row_x, int64_t stride_channel_x, int64_t stride_sample_x,
-                          int64_t ncols_y, int64_t stride_channel_y, int64_t stride_sample_y,
-                          int64_t stride_col_dst, int64_t stride_channel_dst,
-                          int64_t stride_sample_dst, int64_t stride_col_add,
-                          int64_t stride_channel_add, int64_t stride_sample_add, int nchannels_y,
-                          int channel_ratio, int sample_ratio, int m_tiles, int n_tiles) {
+                          const float* __restrict__ gate_f32, void* __restrict__ q8_dst,
+                          int q8_dst_layout, ggml_glu_op glu_op, float glu_limit, int nrows_x,
+                          int ncols_dst, int blocks_per_row, int64_t stride_row_x,
+                          int64_t stride_channel_x, int64_t stride_sample_x, int64_t ncols_y,
+                          int64_t stride_channel_y, int64_t stride_sample_y, int64_t stride_col_dst,
+                          int64_t stride_channel_dst, int64_t stride_sample_dst,
+                          int64_t stride_col_add, int64_t stride_channel_add,
+                          int64_t stride_sample_add, int nchannels_y, int channel_ratio,
+                          int sample_ratio, int m_tiles, int n_tiles) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
   constexpr int kStagesX = 2;
@@ -371,12 +40,13 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
   constexpr int kNTiles = kWarpN / 8;
 
   extern __shared__ uint8_t smem_raw[];
-  constexpr size_t kStageXBytes = static_cast<size_t>(kBM) * kQ4KBlockBytes;  // 9 KiB
-  constexpr size_t kStageYBytes = static_cast<size_t>(kBN) * kColYBytes;      // 2.25..18 KiB
+  constexpr size_t kStageXBytes = static_cast<size_t>(kBM) * kQ4KBlockBytes;
+  constexpr size_t kStageYBytes = static_cast<size_t>(kBN) * kColYBytes;
+  constexpr size_t kIdsOff =
+      IdsOffsetOf<kBM, kBN, kIds, kGlu>(kStagesX * kStageXBytes + kStagesY * kStageYBytes);
   uint8_t* const smem_x_base = smem_raw;
   uint8_t* const smem_y_base = smem_x_base + kStagesX * kStageXBytes;
-  int32_t* const ids_dst_s =
-      kIds ? reinterpret_cast<int32_t*>(smem_y_base + kStagesY * kStageYBytes) : nullptr;
+  int32_t* const ids_dst_s = kIds ? reinterpret_cast<int32_t*>(smem_raw + kIdsOff) : nullptr;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp_id = tid >> 5;
@@ -396,9 +66,7 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
     const ggml_cuda_mm_id_tile_spec tile = tile_spec[blockIdx.y];
     col_low = tile.col_low;
     col_diff = tile.col_high - tile.col_low;
-    if (col_diff <= 0) {
-      return;
-    }
+    if (col_diff <= 0) return;
     if (tid < kBN) {
       ids_dst_s[tid] = tid < col_diff ? ids_dst[col_low + tid] : 0;
     }
@@ -418,9 +86,7 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
 
     col_low = nt * kBN;
     col_diff = min(kBN, ncols_dst - col_low);
-    if (col_diff <= 0) {
-      return;
-    }
+    if (col_diff <= 0) return;
     const int plane = static_cast<int>(blockIdx.y);
     const int ch_y = plane % nchannels_y;
     const int sp_y = plane / nchannels_y;
@@ -495,8 +161,6 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
   const int warp_col0 = warp_n * kWarpN;
 
   auto compute_half = [&](const uint32_t* sx_u32, const uint32_t* sy_u32, int half) {
-    // Load scales/mins for this half (4 sub-blocks) for each m-tile.
-    // Match GGML's half2 scale*dm arithmetic (ggml_cuda_mmq_load_tiles_q4_K).
     half2 dm0_h[kMTiles], dm8_h[kMTiles];
     uint32_t sc0[kMTiles], mn0[kMTiles], sc8[kMTiles], mn8[kMTiles];
 #pragma unroll
@@ -513,7 +177,6 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
       mn8[m] = UnpackQ4KScales(row8[1], row8[2], row8[3], half + 2);
     }
 
-    // Two pairs of 32-element sub-blocks per 128-element half.
 #pragma unroll
     for (int p_local = 0; p_local < 2; ++p_local) {
       const int p = half * 2 + p_local;
@@ -531,7 +194,6 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
         q8_hi[m] = row8[qs_off + 4U];
       }
 
-      // Sub-block 0 (low nibbles) and Sub-block 1 (high nibbles) of the pair.
 #pragma unroll
       for (int nib = 0; nib < 2; ++nib) {
         const int kb = p_local * 2 + nib;
@@ -595,7 +257,6 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
   };
 
   if constexpr (kStagesY == 3) {
-    // 2 stages of X + 3 stages of Y: 1 __syncthreads() per 128 K-elements!
     issue_x(0, 0);
     issue_y(0, 0);
     CpAsyncCommit();
@@ -637,14 +298,12 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
         CpAsyncCommit();
       }
 
-      // Rotate Y buffers: next iter uses (y_buf2, y_buf0, y_buf1).
       const int old0 = y_buf0;
       y_buf0 = y_buf2;
       y_buf2 = y_buf1;
       y_buf1 = old0;
     }
   } else {
-    // 2 stages of X + 2 stages of Y (for kBN == 128).
     issue_x(0, 0);
     issue_y(0, 0);
     CpAsyncCommit();
@@ -682,22 +341,22 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
   }
 
   WriteEpilogue<kBM, kBN, kNumThreads, kWarpsM, kWarpsN, kMTiles, kNTiles, kIds, kGlu>(
-      acc, smem_raw, ids_dst_s, dst_plane, add_plane, q8_dst, q8_dst_layout, glu_op, glu_limit,
-      row_base_global, valid_rows, col_low, col_diff, ncols_dst, stride_col_dst, stride_col_add,
-      tid, warp_id, lane, warp_m, warp_n);
+      acc, smem_raw, ids_dst_s, dst_plane, add_plane, gate_f32, q8_dst, q8_dst_layout, glu_op,
+      glu_limit, row_base_global, valid_rows, col_low, col_diff, ncols_dst, stride_col_dst,
+      stride_col_add, tid, warp_id, lane, warp_m, warp_n);
 #else
-  GGML_UNUSED_VARS(x, x_gate, y, ids_dst, tile_spec, dst, add, q8_dst, q8_dst_layout, glu_op,
-                   glu_limit, nrows_x, ncols_dst, blocks_per_row, stride_row_x, stride_channel_x,
-                   stride_sample_x, ncols_y, stride_channel_y, stride_sample_y, stride_col_dst,
-                   stride_channel_dst, stride_sample_dst, stride_col_add, stride_channel_add,
-                   stride_sample_add, nchannels_y, channel_ratio, sample_ratio, m_tiles, n_tiles);
-#endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  GGML_UNUSED_VARS(x, x_gate, y, ids_dst, tile_spec, dst, add, gate_f32, q8_dst, q8_dst_layout,
+                   glu_op, glu_limit, nrows_x, ncols_dst, blocks_per_row, stride_row_x,
+                   stride_channel_x, stride_sample_x, ncols_y, stride_channel_y, stride_sample_y,
+                   stride_col_dst, stride_channel_dst, stride_sample_dst, stride_col_add,
+                   stride_channel_add, stride_sample_add, nchannels_y, channel_ratio, sample_ratio,
+                   m_tiles, n_tiles);
+#endif
 }
 
+
 // ---------------------------------------------------------------------------
-// Q8_0 kernel: BK=128 (4 blocks = 136 B/row in 176 B bank-conflict-free SMEM):
-//   - BM=64, BN<=64, 256 thr: <= 40 KiB SMEM -> 2 CTAs/SM (16 warps/SM)
-//   - BM=128, BN=128, 512 thr: 80 KiB SMEM -> 1 CTA/SM (16 warps/SM), 2x AI
+// Q8_0 kernel: BK=128 (4 blocks = 136 B/row in 176 B bank-conflict-free SMEM).
 // ---------------------------------------------------------------------------
 template <int kBM, int kBN, int kNumThreads, int kWarpsM, int kWarpsN, int kStages, int kMinBlocks,
           bool kIds, bool kGlu>
@@ -706,15 +365,15 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
                           const int* __restrict__ y, const int32_t* __restrict__ ids_dst,
                           const ggml_cuda_mm_id_tile_spec* __restrict__ tile_spec,
                           float* __restrict__ dst, const float* __restrict__ add,
-                          void* __restrict__ q8_dst, int q8_dst_layout, ggml_glu_op glu_op,
-                          float glu_limit, int nrows_x, int ncols_dst, int blocks_per_row,
-                          int64_t stride_row_x, int64_t stride_channel_x, int64_t stride_sample_x,
-                          int64_t total_x_bytes, int64_t ncols_y, int64_t stride_channel_y,
-                          int64_t stride_sample_y, int64_t stride_col_dst,
-                          int64_t stride_channel_dst, int64_t stride_sample_dst,
-                          int64_t stride_col_add, int64_t stride_channel_add,
-                          int64_t stride_sample_add, int nchannels_y, int channel_ratio,
-                          int sample_ratio, int m_tiles, int n_tiles) {
+                          const float* __restrict__ gate_f32, void* __restrict__ q8_dst,
+                          int q8_dst_layout, ggml_glu_op glu_op, float glu_limit, int nrows_x,
+                          int ncols_dst, int blocks_per_row, int64_t stride_row_x,
+                          int64_t stride_channel_x, int64_t stride_sample_x, int64_t total_x_bytes,
+                          int64_t ncols_y, int64_t stride_channel_y, int64_t stride_sample_y,
+                          int64_t stride_col_dst, int64_t stride_channel_dst,
+                          int64_t stride_sample_dst, int64_t stride_col_add,
+                          int64_t stride_channel_add, int64_t stride_sample_add, int nchannels_y,
+                          int channel_ratio, int sample_ratio, int m_tiles, int n_tiles) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
   constexpr int kBlocksPerBK = 4;  // 128 K-elements
@@ -726,12 +385,13 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
   constexpr int kNTiles = kWarpN / 8;
 
   extern __shared__ uint8_t smem_raw[];
-  constexpr size_t kStageXBytes = static_cast<size_t>(kBM) * kRowXBytes;  // 10 KiB
-  constexpr size_t kStageYBytes = static_cast<size_t>(kBN) * kColYBytes;  // 2.25..18 KiB
+  constexpr size_t kStageXBytes = static_cast<size_t>(kBM) * kRowXBytes;
+  constexpr size_t kStageYBytes = static_cast<size_t>(kBN) * kColYBytes;
+  constexpr size_t kIdsOff =
+      IdsOffsetOf<kBM, kBN, kIds, kGlu>(kStages * (kStageXBytes + kStageYBytes));
   uint8_t* const smem_x_base = smem_raw;
   uint8_t* const smem_y_base = smem_x_base + kStages * kStageXBytes;
-  int32_t* const ids_dst_s =
-      kIds ? reinterpret_cast<int32_t*>(smem_y_base + kStages * kStageYBytes) : nullptr;
+  int32_t* const ids_dst_s = kIds ? reinterpret_cast<int32_t*>(smem_raw + kIdsOff) : nullptr;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp_id = tid >> 5;
@@ -751,9 +411,7 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
     const ggml_cuda_mm_id_tile_spec tile = tile_spec[blockIdx.y];
     col_low = tile.col_low;
     col_diff = tile.col_high - tile.col_low;
-    if (col_diff <= 0) {
-      return;
-    }
+    if (col_diff <= 0) return;
     if (tid < kBN) {
       ids_dst_s[tid] = tid < col_diff ? ids_dst[col_low + tid] : 0;
     }
@@ -773,9 +431,7 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
 
     col_low = nt * kBN;
     col_diff = min(kBN, ncols_dst - col_low);
-    if (col_diff <= 0) {
-      return;
-    }
+    if (col_diff <= 0) return;
     const int plane = static_cast<int>(blockIdx.y);
     const int ch_y = plane % nchannels_y;
     const int sp_y = plane / nchannels_y;
@@ -797,7 +453,6 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
   const int valid_rows = min(kOutRows, nrows_x - row_base_global);
   const int num_k_stages = (blocks_per_row + kBlocksPerBK - 1) / kBlocksPerBK;
 
-  // kBM rows x 10 active uint4s (11th uint4 is bank-conflict padding).
   constexpr int kActiveXU4 = 10;
   constexpr int kTotalXU4 = kBM * kActiveXU4;
   auto issue_stage = [&](int k_stage, int buf_idx) {
@@ -965,30 +620,28 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
   }
 
   WriteEpilogue<kBM, kBN, kNumThreads, kWarpsM, kWarpsN, kMTiles, kNTiles, kIds, kGlu>(
-      acc, smem_raw, ids_dst_s, dst_plane, add_plane, q8_dst, q8_dst_layout, glu_op, glu_limit,
-      row_base_global, valid_rows, col_low, col_diff, ncols_dst, stride_col_dst, stride_col_add,
-      tid, warp_id, lane, warp_m, warp_n);
+      acc, smem_raw, ids_dst_s, dst_plane, add_plane, gate_f32, q8_dst, q8_dst_layout, glu_op,
+      glu_limit, row_base_global, valid_rows, col_low, col_diff, ncols_dst, stride_col_dst,
+      stride_col_add, tid, warp_id, lane, warp_m, warp_n);
 #else
-  GGML_UNUSED_VARS(x, x_gate, y, ids_dst, tile_spec, dst, add, q8_dst, q8_dst_layout, glu_op,
-                   glu_limit, nrows_x, ncols_dst, blocks_per_row, stride_row_x, stride_channel_x,
-                   stride_sample_x, total_x_bytes, ncols_y, stride_channel_y, stride_sample_y,
-                   stride_col_dst, stride_channel_dst, stride_sample_dst, stride_col_add,
-                   stride_channel_add, stride_sample_add, nchannels_y, channel_ratio, sample_ratio,
-                   m_tiles, n_tiles);
-#endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  GGML_UNUSED_VARS(x, x_gate, y, ids_dst, tile_spec, dst, add, gate_f32, q8_dst, q8_dst_layout,
+                   glu_op, glu_limit, nrows_x, ncols_dst, blocks_per_row, stride_row_x,
+                   stride_channel_x, stride_sample_x, total_x_bytes, ncols_y, stride_channel_y,
+                   stride_sample_y, stride_col_dst, stride_channel_dst, stride_sample_dst,
+                   stride_col_add, stride_channel_add, stride_sample_add, nchannels_y,
+                   channel_ratio, sample_ratio, m_tiles, n_tiles);
+#endif
 }
+
 
 template <int kBM, int kBN, int kNumThreads, int kWarpsM, int kWarpsN, int kStagesY,
           int kMinBlocks, bool kIds, bool kGlu>
-cudaError_t DispatchQ4K(const mmq_args& args, cudaStream_t stream) {
+cudaError_t DispatchQ4K(const mmq_args& args, const float* gate_f32, ggml_glu_op glu_op,
+                        float glu_limit, void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
-  constexpr int kStagesX = 2;
-  constexpr size_t kMainSmem = kStagesX * static_cast<size_t>(kBM) * kQ4KBlockBytes +
-                               kStagesY * static_cast<size_t>(kBN) * kColYBytes +
-                               (kIds ? static_cast<size_t>(kBN) * sizeof(int32_t) : 0);
-  constexpr size_t kGluSmem =
-      kGlu ? (2 * static_cast<size_t>(kBN) * (kOutRows + 4) * sizeof(float)) : 0;
-  constexpr size_t kSmemBytes = kMainSmem > kGluSmem ? kMainSmem : kGluSmem;
+  constexpr size_t kMainNoIds = 2 * static_cast<size_t>(kBM) * kQ4KBlockBytes +
+                                kStagesY * static_cast<size_t>(kBN) * kColYBytes;
+  constexpr size_t kSmemBytes = TotalSmemOf<kBM, kBN, kIds, kGlu>(kMainNoIds);
 
   auto kernel = Q4KInt8MmaKernel<kBM, kBN, kNumThreads, kWarpsM, kWarpsN, kStagesY, kMinBlocks,
                                  kIds, kGlu>;
@@ -1010,9 +663,9 @@ cudaError_t DispatchQ4K(const mmq_args& args, cudaStream_t stream) {
 
   kernel<<<grid, kNumThreads, kSmemBytes, stream>>>(
       args.x, static_cast<const char*>(args.fusion.gate), args.y, args.ids_dst, args.tile_spec,
-      args.dst, args.add, args.q8_dst, args.q8_dst_layout, args.fusion.glu_op,
-      args.fusion.glu_limit, static_cast<int>(args.nrows_x), static_cast<int>(args.ncols_dst),
-      blocks_per_row, args.stride_row_x, args.stride_channel_x, args.stride_sample_x, args.ncols_y,
+      args.dst, args.add, gate_f32, q8_dst, q8_dst_layout, glu_op, glu_limit,
+      static_cast<int>(args.nrows_x), static_cast<int>(args.ncols_dst), blocks_per_row,
+      args.stride_row_x, args.stride_channel_x, args.stride_sample_x, args.ncols_y,
       args.stride_channel_y, args.stride_sample_y, args.nrows_dst, args.stride_channel_dst,
       args.stride_sample_dst, args.stride_col_add, args.stride_channel_add, args.stride_sample_add,
       static_cast<int>(args.nchannels_y), channel_ratio, sample_ratio, m_tiles, n_tiles);
@@ -1021,14 +674,12 @@ cudaError_t DispatchQ4K(const mmq_args& args, cudaStream_t stream) {
 
 template <int kBM, int kBN, int kNumThreads, int kWarpsM, int kWarpsN, int kStages, int kMinBlocks,
           bool kIds, bool kGlu>
-cudaError_t DispatchQ80(const mmq_args& args, cudaStream_t stream) {
+cudaError_t DispatchQ80(const mmq_args& args, const float* gate_f32, ggml_glu_op glu_op,
+                        float glu_limit, void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
-  constexpr size_t kMainSmem = kStages * (static_cast<size_t>(kBM) * 176 +
-                                          static_cast<size_t>(kBN) * kColYBytes) +
-                               (kIds ? static_cast<size_t>(kBN) * sizeof(int32_t) : 0);
-  constexpr size_t kGluSmem =
-      kGlu ? (2 * static_cast<size_t>(kBN) * (kOutRows + 4) * sizeof(float)) : 0;
-  constexpr size_t kSmemBytes = kMainSmem > kGluSmem ? kMainSmem : kGluSmem;
+  constexpr size_t kMainNoIds =
+      kStages * (static_cast<size_t>(kBM) * 176 + static_cast<size_t>(kBN) * kColYBytes);
+  constexpr size_t kSmemBytes = TotalSmemOf<kBM, kBN, kIds, kGlu>(kMainNoIds);
 
   auto kernel = Q80Int8MmaKernel<kBM, kBN, kNumThreads, kWarpsM, kWarpsN, kStages, kMinBlocks,
                                  kIds, kGlu>;
@@ -1043,11 +694,7 @@ cudaError_t DispatchQ80(const mmq_args& args, cudaStream_t stream) {
   const int n_tiles = static_cast<int>((args.ncols_dst + kBN - 1) / kBN);
   const int channel_ratio = static_cast<int>(args.nchannels_y / args.nchannels_x);
   const int sample_ratio = static_cast<int>(args.nsamples_y / args.nsamples_x);
-  const int64_t row_span = (args.nrows_x - 1) * args.stride_row_x + blocks_per_row;
-  const int64_t chan_span = args.nchannels_x > 1 ? (args.nchannels_x - 1) * args.stride_channel_x : 0;
-  const int64_t samp_span = args.nsamples_x > 1 ? (args.nsamples_x - 1) * args.stride_sample_x : 0;
-  const int64_t total_x_bytes = (samp_span + chan_span + row_span) * kQ80BlockBytes;
-
+  const int64_t total_x_bytes = TotalXBytes(args, blocks_per_row, kQ80BlockBytes);
   const dim3 grid =
       kIds ? dim3(static_cast<unsigned>(m_tiles), static_cast<unsigned>(args.ntj), 1)
            : dim3(static_cast<unsigned>(m_tiles * n_tiles),
@@ -1055,36 +702,97 @@ cudaError_t DispatchQ80(const mmq_args& args, cudaStream_t stream) {
 
   kernel<<<grid, kNumThreads, kSmemBytes, stream>>>(
       args.x, static_cast<const char*>(args.fusion.gate), args.y, args.ids_dst, args.tile_spec,
-      args.dst, args.add, args.q8_dst, args.q8_dst_layout, args.fusion.glu_op,
-      args.fusion.glu_limit, static_cast<int>(args.nrows_x), static_cast<int>(args.ncols_dst),
-      blocks_per_row, args.stride_row_x, args.stride_channel_x, args.stride_sample_x, total_x_bytes,
-      args.ncols_y, args.stride_channel_y, args.stride_sample_y, args.nrows_dst,
-      args.stride_channel_dst, args.stride_sample_dst, args.stride_col_add, args.stride_channel_add,
-      args.stride_sample_add, static_cast<int>(args.nchannels_y), channel_ratio, sample_ratio,
-      m_tiles, n_tiles);
+      args.dst, args.add, gate_f32, q8_dst, q8_dst_layout, glu_op, glu_limit,
+      static_cast<int>(args.nrows_x), static_cast<int>(args.ncols_dst), blocks_per_row,
+      args.stride_row_x, args.stride_channel_x, args.stride_sample_x, total_x_bytes, args.ncols_y,
+      args.stride_channel_y, args.stride_sample_y, args.nrows_dst, args.stride_channel_dst,
+      args.stride_sample_dst, args.stride_col_add, args.stride_channel_add, args.stride_sample_add,
+      static_cast<int>(args.nchannels_y), channel_ratio, sample_ratio, m_tiles, n_tiles);
   return cudaGetLastError();
 }
 
 template <bool kIds, bool kGlu>
-cudaError_t LaunchQ4KMode(const mmq_args& args, cudaStream_t stream) {
-  const int64_t cols = kIds ? static_cast<int64_t>(args.J_best) : args.ncols_dst;
-  if (cols >= 128 || (kIds && cols > 64)) {
-    return DispatchQ4K<128, 128, 256, 2, 4, 3, 1, kIds, kGlu>(args, stream);
+cudaError_t LaunchQ4KMode(const mmq_args& args, const float* gate_f32, ggml_glu_op glu_op,
+                          float glu_limit, void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
+  if constexpr (!kIds) {
+    return DispatchQ4K<128, 128, 256, 2, 4, 3, 1, false, kGlu>(args, gate_f32, glu_op, glu_limit,
+                                                               q8_dst, q8_dst_layout, stream);
+  } else {
+    const int64_t cols = static_cast<int64_t>(args.J_best);
+    if (cols > 64) {
+      return DispatchQ4K<128, 128, 256, 2, 4, 3, 1, true, kGlu>(args, gate_f32, glu_op, glu_limit,
+                                                                q8_dst, q8_dst_layout, stream);
+    }
+    if constexpr (kGlu) {
+      if (q8_dst != nullptr && q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+        return DispatchQ4K<128, 64, 256, 4, 2, 2, 1, true, true>(args, gate_f32, glu_op, glu_limit,
+                                                                 q8_dst, q8_dst_layout, stream);
+      }
+    }
+    if (cols <= 32) {
+      return DispatchQ4K<64, 32, 256, 4, 2, 3, 2, true, kGlu>(args, gate_f32, glu_op, glu_limit,
+                                                              q8_dst, q8_dst_layout, stream);
+    }
+    return DispatchQ4K<64, 64, 256, 4, 2, 3, 2, true, kGlu>(args, gate_f32, glu_op, glu_limit,
+                                                            q8_dst, q8_dst_layout, stream);
   }
-  if (cols <= 16) return DispatchQ4K<64, 16, 256, 4, 2, 3, 2, kIds, kGlu>(args, stream);
-  if (cols <= 32) return DispatchQ4K<64, 32, 256, 4, 2, 3, 2, kIds, kGlu>(args, stream);
-  return DispatchQ4K<64, 64, 256, 4, 2, 3, 2, kIds, kGlu>(args, stream);
 }
 
+
 template <bool kIds, bool kGlu>
-cudaError_t LaunchQ80Mode(const mmq_args& args, cudaStream_t stream) {
-  const int64_t cols = kIds ? static_cast<int64_t>(args.J_best) : args.ncols_dst;
-  if (cols >= 128 || (kIds && cols > 64)) {
-    return DispatchQ80<128, 128, 512, 4, 4, 2, 1, kIds, kGlu>(args, stream);
+cudaError_t LaunchQ80Mode(const mmq_args& args, const float* gate_f32, ggml_glu_op glu_op,
+                          float glu_limit, void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
+  if constexpr (!kIds) {
+    return DispatchQ80<128, 128, 512, 4, 4, 2, 1, false, kGlu>(args, gate_f32, glu_op, glu_limit,
+                                                               q8_dst, q8_dst_layout, stream);
+  } else {
+    const int64_t cols = static_cast<int64_t>(args.J_best);
+    if (cols > 64) {
+      return DispatchQ80<128, 128, 512, 4, 4, 2, 1, true, kGlu>(args, gate_f32, glu_op, glu_limit,
+                                                                q8_dst, q8_dst_layout, stream);
+    }
+    if constexpr (kGlu) {
+      if (q8_dst != nullptr && q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+        return DispatchQ80<128, 64, 256, 4, 2, 2, 1, true, true>(args, gate_f32, glu_op, glu_limit,
+                                                                 q8_dst, q8_dst_layout, stream);
+      }
+    }
+    if (cols <= 32) {
+      return DispatchQ80<64, 32, 256, 4, 2, 3, 2, true, kGlu>(args, gate_f32, glu_op, glu_limit,
+                                                              q8_dst, q8_dst_layout, stream);
+    }
+    return DispatchQ80<64, 64, 256, 4, 2, 2, 2, true, kGlu>(args, gate_f32, glu_op, glu_limit,
+                                                            q8_dst, q8_dst_layout, stream);
   }
-  if (cols <= 16) return DispatchQ80<64, 16, 256, 4, 2, 3, 2, kIds, kGlu>(args, stream);
-  if (cols <= 32) return DispatchQ80<64, 32, 256, 4, 2, 3, 2, kIds, kGlu>(args, stream);
-  return DispatchQ80<64, 64, 256, 4, 2, 2, 2, kIds, kGlu>(args, stream);
+}
+
+
+
+template <bool kIds, bool kGlu>
+cudaError_t LaunchByType(const mmq_args& args, const float* gate_f32, ggml_glu_op glu_op,
+                         float glu_limit, void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
+  switch (args.type_x) {
+    case GGML_TYPE_Q4_K:
+      return LaunchQ4KMode<kIds, kGlu>(args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout,
+                                       stream);
+    case GGML_TYPE_Q5_K:
+      return LaunchQ5KInt8Mma(args, kIds, kGlu, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout,
+                              stream);
+    case GGML_TYPE_Q6_K:
+      return LaunchQ6KInt8Mma(args, kIds, kGlu, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout,
+                              stream);
+    case GGML_TYPE_IQ4_XS:
+      return LaunchIq4XsInt8Mma(args, kIds, kGlu, gate_f32, glu_op, glu_limit, q8_dst,
+                                q8_dst_layout, stream);
+    case GGML_TYPE_IQ4_NL:
+      return LaunchIq4NlInt8Mma(args, kIds, kGlu, gate_f32, glu_op, glu_limit, q8_dst,
+                                q8_dst_layout, stream);
+    case GGML_TYPE_Q8_0:
+      return LaunchQ80Mode<kIds, kGlu>(args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout,
+                                       stream);
+    default:
+      return cudaErrorInvalidValue;
+  }
 }
 
 }  // namespace
@@ -1093,10 +801,10 @@ bool CanUseQ4KQ80Int8Mma(int device_cc, const mmq_args& args) {
   if (!blackwell_mma_available(device_cc)) {
     return false;
   }
-  if (args.type_x != GGML_TYPE_Q4_K && args.type_x != GGML_TYPE_Q8_0) {
+  if (!IsSupportedInt8MmaType(args.type_x)) {
     return false;
   }
-  const int blck = (args.type_x == GGML_TYPE_Q4_K) ? QK_K : QK8_0;
+  const int blck = BlockElementsOf(args.type_x);
   if (args.ncols_x <= 0 || args.ncols_x % blck != 0 || args.nrows_x <= 0 || args.ncols_dst <= 0 ||
       args.y_scale != nullptr || args.fusion.x_bias != nullptr ||
       args.fusion.gate_bias != nullptr || args.fusion.x_scale != nullptr ||
@@ -1107,40 +815,41 @@ bool CanUseQ4KQ80Int8Mma(int device_cc, const mmq_args& args) {
       (args.stride_sample_y & 3) != 0) {
     return false;
   }
-  const bool has_gate = args.fusion.gate != nullptr;
-  if (has_gate) {
-    if (args.type_x == GGML_TYPE_Q8_0 || args.add != nullptr ||
-        (reinterpret_cast<uintptr_t>(args.fusion.gate) & 15U) != 0) {
-      return false;
-    }
-  }
-  if (args.q8_dst != nullptr) {
-    if (!has_gate || args.ids_dst != nullptr || args.add != nullptr ||
-        args.nchannels_x != 1 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
-        args.nsamples_y != 1 || (args.nrows_x % QK8_1_MMQ) != 0 ||
-        (args.q8_dst_layout != MMQ_Q8_1_DS_LAYOUT_D4 &&
-         args.q8_dst_layout != MMQ_Q8_1_DS_LAYOUT_DS4 &&
-         args.q8_dst_layout != MMQ_Q8_1_DS_LAYOUT_D2S6) ||
-        (args.q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 && args.ncols_dst < 128)) {
-      return false;
-    }
-  }
   const bool has_ids = args.ids_dst != nullptr;
   if (has_ids != (args.tile_spec != nullptr)) {
     return false;
   }
+  const bool has_gate = args.fusion.gate != nullptr;
+  if (has_gate) {
+    if (args.add != nullptr || (reinterpret_cast<uintptr_t>(args.fusion.gate) & 15U) != 0 ||
+        (!has_ids && args.type_x == GGML_TYPE_Q8_0)) {
+      return false;
+    }
+  }
+  if (args.q8_dst != nullptr) {
+    if (!has_gate || args.add != nullptr || args.nchannels_y != 1 || args.nsamples_x != 1 ||
+        args.nsamples_y != 1 || (!has_ids && args.nchannels_x != 1) ||
+        (args.nrows_x % QK8_1_MMQ) != 0 ||
+        (args.q8_dst_layout != MMQ_Q8_1_DS_LAYOUT_D4 &&
+         args.q8_dst_layout != MMQ_Q8_1_DS_LAYOUT_DS4 &&
+         args.q8_dst_layout != MMQ_Q8_1_DS_LAYOUT_D2S6)) {
+      return false;
+    }
+  }
   if (has_ids) {
     // Routed MoE: gate on measured profitable tile widths (J_best in [32, 128]).
-    if (has_gate || args.ntj <= 0 || args.ntj > 65535 || args.J_best < 32 || args.J_best > 128 ||
+    if (args.ntj <= 0 || args.ntj > 65535 || args.J_best < 32 || args.J_best > 128 ||
         args.nchannels_x <= 0 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
         args.nsamples_y != 1) {
       return false;
     }
   } else {
     // Dense / batched-head: gate strictly on measured GB10 winning regimes
-    // (Q4_K >= 128 wins +6%..+46%; Q8_0 >= 3072 wins +18%..+25% without
-    // regressing M=512..2048).
-    const int64_t min_cols = (args.type_x == GGML_TYPE_Q4_K) ? 128 : 3072;
+    // (Q4_K/Q5_K/Q6_K >= 128; Q8_0 >= 3072; IQ4_XS >= 4096; IQ4_NL >= 6144).
+    const int64_t min_cols = (args.type_x == GGML_TYPE_Q8_0)     ? 3072
+                             : (args.type_x == GGML_TYPE_IQ4_XS) ? 4096
+                             : (args.type_x == GGML_TYPE_IQ4_NL) ? 6144
+                                                                 : 128;
     if (args.ncols_dst < min_cols) {
       return false;
     }
@@ -1156,18 +865,36 @@ bool CanUseQ4KQ80Int8Mma(int device_cc, const mmq_args& args) {
 cudaError_t LaunchQ4KQ80Int8Mma(const mmq_args& args, cudaStream_t stream) {
   const bool has_ids = args.ids_dst != nullptr;
   const bool has_gate = args.fusion.gate != nullptr;
-  if (args.type_x == GGML_TYPE_Q4_K) {
-    if (has_ids) {
-      return LaunchQ4KMode<true, false>(args, stream);
-    }
-    return has_gate ? LaunchQ4KMode<false, true>(args, stream)
-                    : LaunchQ4KMode<false, false>(args, stream);
-  }
   if (has_ids) {
-    return LaunchQ80Mode<true, false>(args, stream);
+    return has_gate ? LaunchByType<true, true>(args, nullptr, args.fusion.glu_op,
+                                               args.fusion.glu_limit, args.q8_dst,
+                                               args.q8_dst_layout, stream)
+                    : LaunchByType<true, false>(args, nullptr, args.fusion.glu_op,
+                                                args.fusion.glu_limit, args.q8_dst,
+                                                args.q8_dst_layout, stream);
   }
-  return has_gate ? LaunchQ80Mode<false, true>(args, stream)
-                  : LaunchQ80Mode<false, false>(args, stream);
+  return has_gate ? LaunchByType<false, true>(args, nullptr, args.fusion.glu_op,
+                                              args.fusion.glu_limit, args.q8_dst,
+                                              args.q8_dst_layout, stream)
+                  : LaunchByType<false, false>(args, nullptr, args.fusion.glu_op,
+                                               args.fusion.glu_limit, args.q8_dst,
+                                               args.q8_dst_layout, stream);
+}
+
+cudaError_t LaunchQ4KQ80Int8MmaPairGluUp(const mmq_args& args, const float* gate,
+                                         ggml_glu_op glu_op, float limit, void* q8_dst,
+                                         int q8_dst_layout, cudaStream_t stream) {
+  if (args.ids_dst == nullptr || gate == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  if (q8_dst != nullptr && ((args.nrows_x % QK8_1_MMQ) != 0 ||
+                            (q8_dst_layout != MMQ_Q8_1_DS_LAYOUT_D4 &&
+                             q8_dst_layout != MMQ_Q8_1_DS_LAYOUT_DS4 &&
+                             q8_dst_layout != MMQ_Q8_1_DS_LAYOUT_D2S6))) {
+    return cudaErrorInvalidValue;
+  }
+  return LaunchByType<true, false>(args, gate, glu_op, limit, q8_dst, q8_dst_layout, stream);
 }
 
 }  // namespace llmp::kernels::ggml
+

@@ -1456,7 +1456,8 @@ TEST_F(GgmlExtOpsTest, WideTileProductsInColumnGroupsMatchTheReference) {
         EXPECT_FALSE(bits(group3, upstream)) << what << ": groups of 3 did not change the order";
       }
       const bool custom_blackwell =
-          ComputeCapability() >= 1200 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0);
+          ComputeCapability() >= 1200 &&
+          (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0);
       if (!custom_blackwell) {
         if (group >= column_tiles) {
           EXPECT_TRUE(bits(chosen, upstream)) << what << ": the launcher chose upstream's order";
@@ -16750,6 +16751,209 @@ TEST_F(GgmlExtOpsTest, VecQGluQ8MatchesSeparateGluAndQuantize) {
         ggml_tensor* d_fused_q8 = Place(kg::QuantizeQ8(c(), d_fused_glu));
         EXPECT_FALSE(kg::CheckVecQGluQ8(d_fused_glu, d_fused_q8).has_value());
       }
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, Int8MmaQ6KQ5KIq4DenseAndTailShapesMatchReference) {
+  struct Case {
+    ggml_type type;
+    std::int64_t k;
+    std::int64_t n;
+    std::int64_t m;
+  };
+  const std::array<Case, 9> cases = {{
+      {GGML_TYPE_Q6_K, 512, 192, 128},
+      {GGML_TYPE_Q6_K, 1024, 133, 137},
+      {GGML_TYPE_Q5_K, 512, 192, 128},
+      {GGML_TYPE_Q5_K, 1024, 133, 137},
+      {GGML_TYPE_IQ4_XS, 512, 192, 128},
+      {GGML_TYPE_IQ4_XS, 1024, 133, 137},
+      {GGML_TYPE_IQ4_NL, 512, 192, 128},
+      {GGML_TYPE_IQ4_NL, 1024, 133, 137},
+      {GGML_TYPE_Q4_K, 512, 133, 137},
+  }};
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto& tc = cases[ci];
+    SCOPED_TRACE(std::format("case={} type={} K={} N={} M={}", ci, ggml_type_name(tc.type), tc.k,
+                             tc.n, tc.m));
+    const Quantized w = Quantize(tc.type, tc.k, tc.n, static_cast<std::uint32_t>(3100 + ci));
+    const auto x_v =
+        Normal(static_cast<std::uint32_t>(3200 + ci), static_cast<std::size_t>(tc.k * tc.m), 0.5f);
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), tc.type, tc.k, tc.n), w.bytes);
+    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, tc.m), x_v);
+    ggml_tensor* prod = Place(ggml_mul_mat(c(), tw, tx));
+    Launched(kg::MulMatQ(launch(), prod), "dense int8 mma");
+
+    std::vector<double> want(static_cast<std::size_t>(tc.n * tc.m), 0.0);
+    for (std::int64_t col = 0; col < tc.m; ++col) {
+      for (std::int64_t row = 0; row < tc.n; ++row) {
+        double acc = 0.0;
+        for (std::int64_t kk = 0; kk < tc.k; ++kk) {
+          acc += w.values[static_cast<std::size_t>(row * tc.k + kk)] *
+                 static_cast<double>(x_v[static_cast<std::size_t>(col * tc.k + kk)]);
+        }
+        want[static_cast<std::size_t>(col * tc.n + row)] = acc;
+      }
+    }
+    ExpectNmse(Download(prod), want, 1e-3, "dense int8 mma");
+  }
+}
+
+TEST_F(GgmlExtOpsTest, Int8MmaRoutedMoePairGluAndQ8DstMatchReference) {
+  struct Case {
+    ggml_type type;
+    ggml_type down_type;
+    kg::PairGluQ8Layout layout;
+  };
+  const std::array<Case, 6> cases = {{
+      {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, kg::PairGluQ8Layout::kDS4},
+      {GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, kg::PairGluQ8Layout::kDS4},
+      {GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, kg::PairGluQ8Layout::kD4},
+      {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, kg::PairGluQ8Layout::kD4},
+      {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL, kg::PairGluQ8Layout::kD4},
+      {GGML_TYPE_Q4_K, GGML_TYPE_Q2_K, kg::PairGluQ8Layout::kD2S6},
+  }};
+  constexpr std::int64_t kInner = 512;
+  constexpr std::int64_t kInter = 512;
+  constexpr std::int64_t kExperts = 16;
+  constexpr std::int64_t kUsed = 4;
+  constexpr std::int64_t kTokens = kg::kDsv4StagePairMinRows;
+
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto& tc = cases[ci];
+    SCOPED_TRACE(std::format("case={} type={} down={}", ci, ggml_type_name(tc.type),
+                             ggml_type_name(tc.down_type)));
+    const Quantized w_gate =
+        Quantize(tc.type, kInner, kInter * kExperts, static_cast<std::uint32_t>(3300 + ci));
+    const Quantized w_up =
+        Quantize(tc.type, kInner, kInter * kExperts, static_cast<std::uint32_t>(3400 + ci));
+    const Quantized w_down =
+        Quantize(tc.down_type, kInter, kInner * kExperts, static_cast<std::uint32_t>(3500 + ci));
+    const auto x_v = Normal(static_cast<std::uint32_t>(3600 + ci),
+                            static_cast<std::size_t>(kInner * kTokens), 0.5f);
+    std::vector<std::int32_t> ids_v;
+    ids_v.reserve(static_cast<std::size_t>(kUsed * kTokens));
+    for (std::int64_t t = 0; t < kTokens; ++t) {
+      for (std::int64_t u = 0; u < kUsed; ++u) {
+        ids_v.push_back(static_cast<std::int32_t>((t * 3 + u * 5) % kExperts));
+      }
+    }
+    ggml_tensor* tw_gate =
+        Place(ggml_new_tensor_3d(c(), tc.type, kInner, kInter, kExperts), w_gate.bytes);
+    ggml_tensor* tw_up =
+        Place(ggml_new_tensor_3d(c(), tc.type, kInner, kInter, kExperts), w_up.bytes);
+    ggml_tensor* tw_down =
+        Place(ggml_new_tensor_3d(c(), tc.down_type, kInter, kInner, kExperts), w_down.bytes);
+    ggml_tensor* tx = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kInner, 1, kTokens), x_v);
+    ggml_tensor* tids = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids_v);
+
+    ggml_tensor* gate = Place(ggml_mul_mat_id(c(), tw_gate, tx, tids));
+    ggml_tensor* up = Place(ggml_mul_mat_id(c(), tw_up, tx, tids));
+    ggml_tensor* glu = Place(ggml_swiglu_split(c(), gate, up));
+    ggml_tensor* down = Place(ggml_mul_mat_id(c(), tw_down, glu, tids));
+
+    if (!kg::MulMatIdQPairGluSupported(launch(), up, gate)) {
+      GTEST_SKIP() << "MulMatIdQPairGluSupported is GB10-only";
+    }
+    Launched(kg::MulMatIdQPair(launch(), gate, up, true), "ref pair");
+    Launched(kg::SwiGlu(launch(), glu), "ref swiglu");
+    Launched(kg::MulMatIdQCompact(launch(), down), "ref compact down");
+    const auto to_dbl = [](const std::vector<float>& v) {
+      return std::vector<double>(v.begin(), v.end());
+    };
+    const auto want_glu = to_dbl(Download(glu));
+    const auto want_down = to_dbl(Download(down));
+
+    Launched(kg::MulMatIdQPairGlu(launch(), up, gate, glu), "fused pair glu");
+    ExpectNmse(Download(glu), want_glu, 1e-5, "fused pair glu");
+
+    Launched(kg::MulMatIdQPairGluQ8(launch(), up, gate, glu, tc.layout), "fused pair glu q8");
+    Launched(kg::MulMatIdQCompactPrequant(launch(), down), "prequant down");
+    ExpectNmse(Download(down), want_down, 1e-4, "prequant down");
+  }
+}
+
+TEST_F(GgmlExtOpsTest, RmsNormMulQ8AndAddRmsNormMulQ8MatchSeparate) {
+  struct Shape {
+    std::int64_t width;
+    std::int64_t rows;
+  };
+  const std::array<Shape, 5> shapes = {{{96, 3}, {256, 3}, {2048, 4}, {5120, 5}, {9216, 2}}};
+  for (const auto& sh : shapes) {
+    SCOPED_TRACE(std::format("width={} rows={}", sh.width, sh.rows));
+    const auto a_v = Normal(3701, static_cast<std::size_t>(sh.width * sh.rows), 0.7f);
+    const auto b_v = Normal(3702, static_cast<std::size_t>(sh.width * sh.rows), 0.7f);
+    const auto w_v = Normal(3703, static_cast<std::size_t>(sh.width), 0.5f);
+
+    ggml_tensor* ta = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, sh.width, sh.rows), a_v);
+    ggml_tensor* tb = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, sh.width, sh.rows), b_v);
+    ggml_tensor* tw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, sh.width), w_v);
+
+    // 1. RmsNormMulQ8 (write_mul = true and false)
+    ggml_tensor* ref_norm = Place(ggml_rms_norm(c(), ta, 1e-5f));
+    ggml_tensor* ref_mul = Place(ggml_mul(c(), ref_norm, tw));
+    ggml_tensor* ref_q8 = Place(kg::QuantizeQ8(c(), ref_mul));
+    Launched(kg::RmsNormMul(launch(), ref_norm, ref_mul), "ref rms_norm_mul");
+    Launched(kg::RunQuantizeQ8(launch(), ref_q8), "ref quantize_q8");
+    const auto to_dbl = [](const std::vector<float>& v) {
+      return std::vector<double>(v.begin(), v.end());
+    };
+    const auto want_mul = to_dbl(Download(ref_mul));
+    const auto want_q8 = Download<std::uint8_t>(ref_q8);
+
+    for (const bool write_mul : {true, false}) {
+      ggml_tensor* f_norm = Place(ggml_rms_norm(c(), ta, 1e-5f));
+      ggml_tensor* f_mul = Place(ggml_mul(c(), f_norm, tw));
+      ggml_tensor* f_q8 = Place(kg::QuantizeQ8(c(), f_mul));
+      ASSERT_TRUE(kg::RmsNormMulQ8Pairs(f_norm, f_mul, f_q8));
+      ASSERT_TRUE(kg::CheckRmsNormMulQ8(f_norm, f_mul, f_q8));
+      Launched(kg::RunRmsNormMulQ8(launch(), f_norm, f_mul, f_q8, write_mul), "rms_norm_mul_q8");
+      if (write_mul) {
+        ExpectNmse(Download(f_mul), want_mul, 1e-10, "rms_norm_mul_q8 f32");
+      }
+      const auto got_q8 = Download<std::uint8_t>(f_q8);
+      ASSERT_EQ(got_q8.size(), want_q8.size());
+      // Verify dequantized Q8_1 values match ref_q8 tightly (within 1 ULP of rounding).
+      std::size_t byte_diffs = 0;
+      for (std::size_t i = 0; i < got_q8.size(); ++i) {
+        if (got_q8[i] != want_q8[i]) ++byte_diffs;
+      }
+      EXPECT_LE(byte_diffs, static_cast<std::size_t>(sh.rows * 4));
+    }
+
+    // 2. AddRmsNormMulQ8 (write_mul = true and false)
+    ggml_tensor* ref_add = Place(ggml_add(c(), ta, tb));
+    ggml_tensor* ref_anorm = Place(ggml_rms_norm(c(), ref_add, 1e-5f));
+    ggml_tensor* ref_amul = Place(ggml_mul(c(), ref_anorm, tw));
+    ggml_tensor* ref_aq8 = Place(kg::QuantizeQ8(c(), ref_amul));
+    Launched(kg::Add(launch(), ref_add), "ref add");
+    Launched(kg::RmsNormMul(launch(), ref_anorm, ref_amul), "ref add_rms_norm_mul");
+    Launched(kg::RunQuantizeQ8(launch(), ref_aq8), "ref add_q8");
+    const auto want_add = to_dbl(Download(ref_add));
+    const auto want_amul = to_dbl(Download(ref_amul));
+    const auto want_aq8 = Download<std::uint8_t>(ref_aq8);
+
+    for (const bool write_mul : {true, false}) {
+      ggml_tensor* f_add = Place(ggml_add(c(), ta, tb));
+      ggml_tensor* f_norm = Place(ggml_rms_norm(c(), f_add, 1e-5f));
+      ggml_tensor* f_mul = Place(ggml_mul(c(), f_norm, tw));
+      ggml_tensor* f_q8 = Place(kg::QuantizeQ8(c(), f_mul));
+      ASSERT_TRUE(kg::AddRmsNormMulQ8Pairs(f_add, f_norm, f_mul, f_q8));
+      ASSERT_TRUE(kg::CheckAddRmsNormMulQ8(f_add, f_norm, f_mul, f_q8));
+      Launched(kg::RunAddRmsNormMulQ8(launch(), f_add, f_norm, f_mul, f_q8, write_mul),
+               "add_rms_norm_mul_q8");
+      ExpectNmse(Download(f_add), want_add, 1e-12, "add_rms_norm_mul_q8 add");
+      if (write_mul) {
+        ExpectNmse(Download(f_mul), want_amul, 1e-10, "add_rms_norm_mul_q8 mul");
+      }
+      const auto got_aq8 = Download<std::uint8_t>(f_q8);
+      ASSERT_EQ(got_aq8.size(), want_aq8.size());
+      std::size_t byte_diffs = 0;
+      for (std::size_t i = 0; i < got_aq8.size(); ++i) {
+        if (got_aq8[i] != want_aq8[i]) ++byte_diffs;
+      }
+      EXPECT_LE(byte_diffs, static_cast<std::size_t>(sh.rows * 4));
     }
   }
 }

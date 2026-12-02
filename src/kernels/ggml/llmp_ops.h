@@ -1082,13 +1082,32 @@ std::expected<void, KernelFailure> CheckAddRmsNormMulF16(const ggml_tensor* add,
 std::expected<void, KernelFailure> RunAddRmsNormMulF16(LaunchContext& launch, ggml_tensor* add,
                                                        ggml_tensor* norm, ggml_tensor* mul,
                                                        ggml_tensor* copy, bool write_mul);
+bool RmsNormMulQ8Pairs(const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* q8);
+std::expected<void, KernelFailure> CheckRmsNormMulQ8(const ggml_tensor* norm,
+                                                     const ggml_tensor* mul, const ggml_tensor* q8);
+std::expected<void, KernelFailure> RunRmsNormMulQ8(LaunchContext& launch, ggml_tensor* norm,
+                                                   ggml_tensor* mul, ggml_tensor* q8,
+                                                   bool write_mul = true);
+bool AddRmsNormMulQ8Pairs(const ggml_tensor* add, const ggml_tensor* norm, const ggml_tensor* mul,
+                          const ggml_tensor* q8);
+std::expected<void, KernelFailure> CheckAddRmsNormMulQ8(const ggml_tensor* add,
+                                                        const ggml_tensor* norm,
+                                                        const ggml_tensor* mul,
+                                                        const ggml_tensor* q8);
+std::expected<void, KernelFailure> RunAddRmsNormMulQ8(LaunchContext& launch, ggml_tensor* add,
+                                                      ggml_tensor* norm, ggml_tensor* mul,
+                                                      ggml_tensor* q8, bool write_mul = true);
 inline constexpr std::string_view kRmsNormMulBf16Name = "llmp.rms_norm_mul_bf16";
 inline constexpr std::string_view kRmsNormMulBf16ElideName = "llmp.rms_norm_mul_bf16.elide";
+inline constexpr std::string_view kRmsNormMulQ8Name = "llmp.rms_norm_mul_q8";
+inline constexpr std::string_view kRmsNormMulQ8ElideName = "llmp.rms_norm_mul_q8.elide";
 inline constexpr std::string_view kAddRmsNormMulName = "llmp.add_rms_norm_mul";
 inline constexpr std::string_view kAddRmsNormMulBf16Name = "llmp.add_rms_norm_mul_bf16";
 inline constexpr std::string_view kAddRmsNormMulBf16ElideName = "llmp.add_rms_norm_mul_bf16.elide";
 inline constexpr std::string_view kAddRmsNormMulF16Name = "llmp.add_rms_norm_mul_f16";
 inline constexpr std::string_view kAddRmsNormMulF16ElideName = "llmp.add_rms_norm_mul_f16.elide";
+inline constexpr std::string_view kAddRmsNormMulQ8Name = "llmp.add_rms_norm_mul_q8";
+inline constexpr std::string_view kAddRmsNormMulQ8ElideName = "llmp.add_rms_norm_mul_q8.elide";
 
 // llmp.rms_norm_mul_vec256 / llmp.rms_norm_vec256: 256-thread single-pass
 // register-cached PDL RMSNorm (+ optional weight mul) for 16-byte-aligned 2-D

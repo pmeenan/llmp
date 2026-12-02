@@ -6765,6 +6765,31 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         if (auto e = emit(name, std::move(want), origins); !e) return e;
         continue;
       }
+      if (n1 && n2 && registry_.at(plan_.steps[*n1].implementation).name == kRmsNormMulFused &&
+          registry_.at(plan_.steps[*n2].implementation).name == kQuantizeQ8Name &&
+          wanted[*n1].size() == 2 && wanted[*n2].size() == 1 &&
+          AddRmsNormMulQ8Pairs(want[0], wanted[*n1][0], wanted[*n1][1], wanted[*n2][0])) {
+        const ggml_tensor* add = want[0];
+        ggml_tensor* norm = wanted[*n1][0];
+        ggml_tensor* mul = wanted[*n1][1];
+        ggml_tensor* q8 = wanted[*n2][0];
+        const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+        if (!overlaps(add, add->src[0], true) && !overlaps(add, add->src[1], true) &&
+            !overlaps(add, weight, false) && !overlaps(add, mul, false) &&
+            !overlaps(add, q8, false) && !overlaps(mul, weight, false) &&
+            !overlaps(mul, add->src[0], true) && !overlaps(mul, add->src[1], true) &&
+            !overlaps(q8, add->src[0], false) && !overlaps(q8, add->src[1], false) &&
+            !overlaps(q8, weight, false) && !overlaps(q8, mul, false)) {
+          const std::array origins{i, *n1, *n2};
+          want.push_back(norm);
+          want.push_back(mul);
+          want.push_back(q8);
+          const std::string_view name =
+              mul_dead(*n1, mul, q8) ? kAddRmsNormMulQ8ElideName : kAddRmsNormMulQ8Name;
+          if (auto e = emit(name, std::move(want), origins); !e) return e;
+          continue;
+        }
+      }
     }
     if (impl.name == kAddName && want.size() == 1 && i + 1 < plan_.steps.size() &&
         !consumed[i + 1] &&
@@ -6878,6 +6903,32 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         const std::string_view name = mul_dead(i, want[1], wanted[bf16_idx][0])
                                           ? kRmsNormMulBf16ElideName
                                           : kRmsNormMulBf16Name;
+        if (auto e = emit(name, std::move(want), origins); !e) return e;
+        continue;
+      }
+      std::size_t q8_idx = plan_.steps.size();
+      for (std::size_t j = i + 1; j < plan_.steps.size(); ++j) {
+        if (consumed[j]) continue;
+        if (registry_.at(plan_.steps[j].implementation).name == kQuantizeQ8Name &&
+            same_context(i, j) && wanted[j].size() == 1 &&
+            RmsNormMulQ8Pairs(want[0], want[1], wanted[j][0]) && can_hoist(j, wanted[j][0])) {
+          ggml_tensor* q8 = wanted[j][0];
+          const ggml_tensor* weight =
+              want[1]->src[0] == want[0] ? want[1]->src[1] : want[1]->src[0];
+          if (!overlaps(q8, want[0]->src[0], false) && !overlaps(q8, weight, false) &&
+              !overlaps(q8, want[1], false) && !overlaps(want[1], weight, false) &&
+              !overlaps(want[1], want[0]->src[0], true)) {
+            q8_idx = j;
+            break;
+          }
+        }
+      }
+      if (q8_idx < plan_.steps.size()) {
+        const std::array origins{i, q8_idx};
+        want.push_back(wanted[q8_idx][0]);
+        const std::string_view name = mul_dead(i, want[1], wanted[q8_idx][0])
+                                          ? kRmsNormMulQ8ElideName
+                                          : kRmsNormMulQ8Name;
         if (auto e = emit(name, std::move(want), origins); !e) return e;
         continue;
       }
@@ -10460,6 +10511,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
                step.implementation == kRmsNormMulBf16ElideName) {
       if (step.nodes.size() != 3) return Refused("a norm/BF16 conversion without its three nodes");
       if (!measuring) valid = CheckRmsNormMulBf16(step.nodes[0], step.nodes[1], step.nodes[2]);
+    } else if (step.implementation == kRmsNormMulQ8Name ||
+               step.implementation == kRmsNormMulQ8ElideName) {
+      if (step.nodes.size() != 3) return Refused("a norm/Q8_1 fusion without its three nodes");
+      if (!measuring) valid = CheckRmsNormMulQ8(step.nodes[0], step.nodes[1], step.nodes[2]);
     } else if (step.implementation == kRmsNormScaleMulBf16Name) {
       if (step.nodes.size() != 4)
         return Refused("a scaled norm/BF16 conversion without its four nodes");
@@ -10705,6 +10760,12 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         return Refused("an add/norm/F16 conversion without its four nodes");
       if (!measuring)
         valid = CheckAddRmsNormMulF16(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3]);
+    } else if (step.implementation == kAddRmsNormMulQ8Name ||
+               step.implementation == kAddRmsNormMulQ8ElideName) {
+      if (step.nodes.size() != 4)
+        return Refused("an add/norm/Q8_1 fusion without its four nodes");
+      if (!measuring)
+        valid = CheckAddRmsNormMulQ8(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3]);
     } else if (step.implementation == kAddSoftplusMulName) {
       if (step.nodes.size() != 3)
         return Refused("an add/softplus/mul triple without its three nodes");

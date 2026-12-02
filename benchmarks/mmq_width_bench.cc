@@ -93,6 +93,9 @@ constexpr std::array kShapes = {
     Shape{GGML_TYPE_Q6_K, 6144, 5120, "attn_out"},  Shape{GGML_TYPE_Q4_K, 5120, 17408, "ffn_up"},
     Shape{GGML_TYPE_Q4_K, 17408, 5120, "ffn_down"}, Shape{GGML_TYPE_Q6_K, 17408, 5120, "ffn_down"},
     Shape{GGML_TYPE_Q6_K, 5120, 17408, "ffn_up"},   Shape{GGML_TYPE_Q8_0, 5120, 17408, "ffn_up"},
+    Shape{GGML_TYPE_Q5_K, 5120, 17408, "q5k_up"},   Shape{GGML_TYPE_Q5_K, 17408, 5120, "q5k_down"},
+    Shape{GGML_TYPE_IQ4_NL, 5120, 17408, "iq4nl_up"}, Shape{GGML_TYPE_IQ4_NL, 17408, 5120, "iq4nl_down"},
+    Shape{GGML_TYPE_IQ4_XS, 5120, 17408, "iq4xs_up"}, Shape{GGML_TYPE_IQ4_XS, 17408, 5120, "iq4xs_down"},
 };
 
 class Bench {

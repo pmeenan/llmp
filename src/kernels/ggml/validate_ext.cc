@@ -2286,6 +2286,79 @@ std::expected<void, KernelFailure> CheckRmsNormMulBf16(const ggml_tensor* norm,
   return {};
 }
 
+bool RmsNormMulQ8Pairs(const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* q8) {
+  if (norm == nullptr || mul == nullptr || q8 == nullptr || norm->op != GGML_OP_RMS_NORM ||
+      mul->op != GGML_OP_MUL || LlmpOpOf(q8) != LlmpOp::kQuantizeQ8 || q8->src[0] != mul ||
+      (mul->src[0] == norm) == (mul->src[1] == norm))
+    return false;
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  return x != nullptr && weight != nullptr && x->type == GGML_TYPE_F32 &&
+         weight->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 &&
+         mul->type == GGML_TYPE_F32 && ggml_is_contiguous(mul) && ggml_are_same_shape(mul, norm) &&
+         x->nb[0] == sizeof(float) && x->nb[1] % sizeof(float) == 0 && x->ne[2] == 1 &&
+         x->ne[3] == 1 && x->ne[1] >= 1 && x->ne[1] <= 65535 && x->ne[0] >= 32 &&
+         x->ne[0] % 32 == 0 && x->ne[0] <= INT32_MAX - 1024 && weight->ne[0] == x->ne[0] &&
+         ggml_nelements(weight) == weight->ne[0] && weight->nb[0] == sizeof(float);
+}
+
+std::expected<void, KernelFailure> CheckRmsNormMulQ8(const ggml_tensor* norm,
+                                                     const ggml_tensor* mul,
+                                                     const ggml_tensor* q8) {
+  if (auto checked = CheckRmsNormMul(norm, mul); !checked) return checked;
+  if (auto checked = CheckQuantizeQ8(q8); !checked) return checked;
+  if (!RmsNormMulQ8Pairs(norm, mul, q8))
+    return Rejected("llmp.rms_norm_mul_q8 quantizes packed 2-D F32 norm rows (width % 32 == 0)");
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  if (detail::Overlap(q8, x) || detail::Overlap(q8, weight) || detail::Overlap(q8, mul) ||
+      detail::Overlap(mul, weight) ||
+      (detail::Overlap(mul, x) && (mul->data != x->data || mul->nb[1] != x->nb[1])))
+    return Rejected("llmp.rms_norm_mul_q8 outputs overlap an operand");
+  return {};
+}
+
+bool AddRmsNormMulQ8Pairs(const ggml_tensor* add, const ggml_tensor* norm, const ggml_tensor* mul,
+                          const ggml_tensor* q8) {
+  if (add == nullptr || norm == nullptr || add->op != GGML_OP_ADD ||
+      !RmsNormMulQ8Pairs(norm, mul, q8))
+    return false;
+  const ggml_tensor* x = norm->src[0];
+  while (x != nullptr && x->op == GGML_OP_RESHAPE && x->view_offs == 0 && x->view_src != nullptr)
+    x = x->view_src;
+  if (x != add) return false;
+  const ggml_tensor* a = add->src[0];
+  const ggml_tensor* b = add->src[1];
+  return a != nullptr && b != nullptr && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+         add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_are_same_shape(a, add) &&
+         ggml_are_same_shape(b, add) && add->ne[0] == norm->ne[0] &&
+         ggml_nelements(add) == ggml_nelements(norm) && add->ne[2] == 1 && add->ne[3] == 1 &&
+         a->nb[0] == sizeof(float) && a->nb[1] % sizeof(float) == 0 && b->nb[0] == sizeof(float) &&
+         b->nb[1] % sizeof(float) == 0;
+}
+
+std::expected<void, KernelFailure> CheckAddRmsNormMulQ8(const ggml_tensor* add,
+                                                        const ggml_tensor* norm,
+                                                        const ggml_tensor* mul,
+                                                        const ggml_tensor* q8) {
+  if (auto checked = CheckBinary(add, GGML_OP_ADD); !checked) return checked;
+  if (auto checked = CheckRmsNormMulQ8(norm, mul, q8); !checked) return checked;
+  if (!AddRmsNormMulQ8Pairs(add, norm, mul, q8))
+    return Rejected("llmp.add_rms_norm_mul_q8 requires packed 2-D F32 add into norm+q8");
+  const ggml_tensor* a = add->src[0];
+  const ggml_tensor* b = add->src[1];
+  const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  const auto bad_overlap = [](const ggml_tensor* dst, const ggml_tensor* src) {
+    if (!detail::Overlap(dst, src)) return false;
+    return dst->data != src->data || dst->nb[1] != src->nb[1];
+  };
+  if (bad_overlap(add, a) || bad_overlap(add, b) || detail::Overlap(add, weight) ||
+      detail::Overlap(add, mul) || detail::Overlap(add, q8) || detail::Overlap(q8, a) ||
+      detail::Overlap(q8, b) || bad_overlap(mul, a) || bad_overlap(mul, b))
+    return Rejected("llmp.add_rms_norm_mul_q8 outputs overlap an operand");
+  return {};
+}
+
 bool AddRmsNormMulPairs(const ggml_tensor* add, const ggml_tensor* norm, const ggml_tensor* mul) {
   if (add == nullptr || norm == nullptr || mul == nullptr || add->op != GGML_OP_ADD ||
       norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || norm->src[0] != add ||

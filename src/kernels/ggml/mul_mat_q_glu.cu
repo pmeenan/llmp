@@ -18,6 +18,7 @@
 #include "common.cuh"
 #include "kernels/ggml/mul_mat_q_glu.cuh"
 #include "kernels/ggml/mxfp8_quant.cuh"
+#include "kernels/ggml/q4k_q80_int8_mma.cuh"
 #include "kernels/ggml/validate_ext.h"
 #include "mmq.cuh"
 #include "unary.cuh"
@@ -751,6 +752,17 @@ cudaError_t LaunchMxfp4Glu(ggml_backend_cuda_context& ctx, const mmq_args& args,
 cudaError_t LaunchIq2PairGluUp(ggml_backend_cuda_context& ctx, const mmq_args& args,
                                const float* gate, ggml_glu_op glu_op, float limit, void* q8,
                                int q8_layout, cudaStream_t stream) {
+  const int cc = ggml_cuda_info().devices[ctx.device].cc;
+  if (gate != nullptr &&
+      (glu_op == GGML_GLU_OP_SWIGLU || glu_op == GGML_GLU_OP_SWIGLU_CLAMP) &&
+      (q8 == nullptr || (q8_layout >= 0 && q8_layout <= 2 && (args.nrows_x % QK8_1_MMQ) == 0)) &&
+      CanUseQ4KQ80Int8Mma(cc, args)) {
+    // Translate PairGluQ8Layout (0=D2S6, 1=D4, 2=DS4) to mmq_q8_1_ds_layout.
+    const int mmq_layout = (q8_layout == 0)   ? MMQ_Q8_1_DS_LAYOUT_D2S6
+                           : (q8_layout == 1) ? MMQ_Q8_1_DS_LAYOUT_D4
+                                              : MMQ_Q8_1_DS_LAYOUT_DS4;
+    return LaunchQ4KQ80Int8MmaPairGluUp(args, gate, glu_op, limit, q8, mmq_layout, stream);
+  }
   auto launch = [&]<ggml_type kType>() {
     return q8 != nullptr
                ? Launch<kType, true, 64>(ctx, args, gate, glu_op, limit, q8, q8_layout, stream)
