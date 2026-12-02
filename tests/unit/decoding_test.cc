@@ -2104,6 +2104,7 @@ TEST_F(DecodingTest, CompletePassScheduleTruncatesOnlyTheVerifyAndDoesNotTeachTa
   ASSERT_EQ(tail.outcomes[0].drafts.size(), 1U);
   EXPECT_EQ(tail.outcomes[0].drafts[0].steps, 3U);
   EXPECT_EQ(tail.outcomes[0].drafts[0].proposed, 3U);
+  EXPECT_EQ(tail.outcomes[0].proposed.size(), 3U);
   EXPECT_EQ(verified_[0].size(), 2U);
   ASSERT_EQ(observations.size(), 1U);
   EXPECT_EQ(observations[0], (std::tuple{3U, 2U, false}));
@@ -2182,6 +2183,37 @@ TEST_F(DecodingTest, AFullBlockVerifyJudgesOnlyTheRowsTheReplyMayEmit) {
   EXPECT_EQ(verified_[0].size(), 2U);               // only `left` rows judged
   EXPECT_LE(tail.outcomes[0].kept, 2U);
   EXPECT_LE(tail.outcomes[0].tokens.size(), 2U);
+}
+
+TEST_F(DecodingTest, AdaptiveSharedWaveCapsThreeOrMoreLiveSlotsToShorterDepth) {
+  auto spec = Mtp(3);
+  spec.draft_before_limit = true;
+  spec.adaptive = true;
+  auto decoding =
+      Make({.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {spec}}, Policy());
+  const std::array<std::uint32_t, 3> prompts{40, 41, 42};
+  Prefill(prompts, &decoding);
+
+  const auto c1 = Unit(decoding, {0});
+  ASSERT_FALSE(c1.outcomes[0].refusal);
+  ASSERT_EQ(c1.outcomes[0].drafts.size(), 1U);
+  EXPECT_EQ(c1.outcomes[0].drafts[0].depth, 3U);
+
+  const auto c2 = Unit(decoding, {0, 1});
+  for (std::uint32_t slot = 0; slot < 2; ++slot) {
+    ASSERT_FALSE(c2.outcomes[slot].refusal);
+    ASSERT_EQ(c2.outcomes[slot].drafts.size(), 1U);
+    EXPECT_EQ(c2.outcomes[slot].drafts[0].depth, 3U);
+  }
+
+  const auto c3 = Unit(decoding, {0, 1, 2});
+  for (std::uint32_t slot = 0; slot < 3; ++slot) {
+    ASSERT_FALSE(c3.outcomes[slot].refusal);
+    ASSERT_EQ(c3.outcomes[slot].drafts.size(), 1U);
+    EXPECT_EQ(c3.outcomes[slot].drafts[0].depth, 2U);
+    EXPECT_EQ(c3.outcomes[slot].drafts[0].steps, 2U);
+    EXPECT_EQ(verified_[slot].size(), 3U);
+  }
 }
 
 TEST_F(DecodingTest, CompletePassScheduleRefusesMultiDrafterDeclaration) {

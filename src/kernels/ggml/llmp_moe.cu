@@ -781,62 +781,91 @@ __global__ void __launch_bounds__(128)
     for (int s = tid; s < slots; s += 128) {
       sh_ids[s] = ids[(static_cast<std::int64_t>(s / used) * ids_stride) + (s % used)];
     }
-    if (slots <= 128) {
-      __shared__ int sh_warp_leaders[4];
-      __shared__ int sh_group_of[128];
-      __shared__ int sh_count[128];
+    if (slots <= 256) {
+      __shared__ int sh_warp_leaders[8];
+      __shared__ int sh_group_of[256];
+      __shared__ int sh_count[256];
       __syncthreads();
       const int lane = tid & 31;
       const int warp = tid >> 5;
-      const bool active = tid < slots;
-      const int e = active ? sh_ids[tid] : -1;
-      int rank = 0;
-      int leader_tid = tid;
-      if (active && e >= 0 && e < experts) {
-        for (int j = 0; j < tid; ++j) {
-          if (sh_ids[j] == e) {
-            if ((rank % max_matched) == 0) {
-              leader_tid = j;
+      int e_arr[2];
+      int sub_rank_arr[2];
+      int leader_arr[2];
+      bool active_arr[2];
+      bool is_leader_arr[2];
+      std::uint32_t lead_mask_arr[2];
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        const int s = tid + (p * 128);
+        const bool active = s < slots;
+        const int e = active ? sh_ids[s] : -1;
+        int rank = 0;
+        int leader_s = s;
+        if (active && e >= 0 && e < experts) {
+          for (int j = 0; j < s; ++j) {
+            if (sh_ids[j] == e) {
+              if ((rank % max_matched) == 0) {
+                leader_s = j;
+              }
+              ++rank;
             }
-            ++rank;
           }
         }
-      }
-      const int sub_rank = (active && e >= 0 && e < experts) ? (rank % max_matched) : 0;
-      const bool is_leader = active && (sub_rank == 0);
-      const std::uint32_t lead_mask = __ballot_sync(0xffffffffu, is_leader);
-      if (lane == 0) {
-        sh_warp_leaders[warp] = __popc(lead_mask);
+        const int sub_rank = (active && e >= 0 && e < experts) ? (rank % max_matched) : 0;
+        const bool is_leader = active && (sub_rank == 0);
+        const std::uint32_t lead_mask = __ballot_sync(0xffffffffu, is_leader);
+        if (lane == 0) {
+          sh_warp_leaders[(p * 4) + warp] = __popc(lead_mask);
+        }
+        e_arr[p] = e;
+        sub_rank_arr[p] = sub_rank;
+        leader_arr[p] = leader_s;
+        active_arr[p] = active;
+        is_leader_arr[p] = is_leader;
+        lead_mask_arr[p] = lead_mask;
       }
       __syncthreads();
       if (tid == 0) {
-        const int w0 = sh_warp_leaders[0];
-        const int w1 = sh_warp_leaders[1];
-        const int w2 = sh_warp_leaders[2];
-        const int w3 = sh_warp_leaders[3];
-        sh_warp_leaders[0] = 0;
-        sh_warp_leaders[1] = w0;
-        sh_warp_leaders[2] = w0 + w1;
-        sh_warp_leaders[3] = w0 + w1 + w2;
-        *out_num_groups = w0 + w1 + w2 + w3;
+        int sum = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+          const int c = sh_warp_leaders[w];
+          sh_warp_leaders[w] = sum;
+          sum += c;
+        }
+        *out_num_groups = sum;
       }
       __syncthreads();
-      const int my_group =
-          sh_warp_leaders[warp] + __popc(lead_mask & ((1u << static_cast<unsigned>(lane)) - 1u));
-      if (is_leader) {
-        sh_group_of[tid] = my_group;
-        sh_count[my_group] = 0;
-        out_groups[my_group].expert = e;
+      int my_group_arr[2];
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        const int s = tid + (p * 128);
+        const int my_group =
+            sh_warp_leaders[(p * 4) + warp] +
+            __popc(lead_mask_arr[p] & ((1u << static_cast<unsigned>(lane)) - 1u));
+        my_group_arr[p] = my_group;
+        if (is_leader_arr[p]) {
+          sh_group_of[s] = my_group;
+          sh_count[my_group] = 0;
+          out_groups[my_group].expert = e_arr[p];
+        }
       }
       __syncthreads();
-      if (active) {
-        const int g = is_leader ? my_group : sh_group_of[leader_tid];
-        out_groups[g].slots[sub_rank] = static_cast<std::uint16_t>(tid);
-        atomicAdd(&sh_count[g], 1);
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        const int s = tid + (p * 128);
+        if (active_arr[p]) {
+          const int g = is_leader_arr[p] ? my_group_arr[p] : sh_group_of[leader_arr[p]];
+          out_groups[g].slots[sub_rank_arr[p]] = static_cast<std::uint16_t>(s);
+          atomicAdd(&sh_count[g], 1);
+        }
       }
       __syncthreads();
-      if (is_leader) {
-        out_groups[my_group].count = sh_count[my_group];
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        if (is_leader_arr[p]) {
+          out_groups[my_group_arr[p]].count = sh_count[my_group_arr[p]];
+        }
       }
       return;
     }
@@ -2828,9 +2857,10 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
       // For short K (k <= 512, blocks <= 32), group 2 tiles per CTA to double
       // work per block; wider multi-token verify waves group 2/4 tiles.
       const bool short_k = !glu && blocks <= 32;
+      const bool multi_tile_small = short_k || (!pair_tokens && slots >= 40);
       unsigned tiles = 1U;
       if (small_match || expert_grid.x <= 64) {
-        tiles = short_k ? 2U : 1U;
+        tiles = multi_tile_small ? 2U : 1U;
       } else {
         tiles = glu ? 2U : 4U;
       }
@@ -2877,7 +2907,7 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
           launch_experts(glu_tag, std::integral_constant<int, 1>{},
                          std::integral_constant<int, 2>{}, vec4_tag);
         } else if (small_match) {
-          if constexpr (!kG && !kV4) {
+          if constexpr (!kV4) {
             if (tiles == 2U) {
               launch_experts(glu_tag, std::integral_constant<int, 2>{},
                              std::integral_constant<int, 4>{}, vec4_tag);

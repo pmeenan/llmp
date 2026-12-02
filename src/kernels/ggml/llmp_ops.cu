@@ -2088,13 +2088,12 @@ __global__ void __launch_bounds__(kWarps * 32)
 // indexer, the router-sized products): no staging, x read through L1, each
 // warp several rows. Each output's arithmetic is Mxfp8Gemv's.
 template <int kColumns, int kRows, int kWarps>
-__global__ void __launch_bounds__(kWarps * 32)
-    Mxfp8GemvWideRows(const std::uint8_t* __restrict__ codes,
-                      const std::uint8_t* __restrict__ scales, const float* x, float* y, int n,
-                      int k, int x_stride, int columns, bool atoms) {
+__device__ __forceinline__ void Mxfp8GemvWideRowsBody(const std::uint8_t* __restrict__ codes,
+                                                      const std::uint8_t* __restrict__ scales,
+                                                      const float* x, float* y, int n, int k,
+                                                      int x_stride, int columns, bool atoms,
+                                                      int row0) {
   const int lane = static_cast<int>(threadIdx.x) % 32;
-  const int row0 =
-      ((static_cast<int>(blockIdx.x) * kWarps) + (static_cast<int>(threadIdx.x) / 32)) * kRows;
   if (row0 >= n) {
     return;
   }
@@ -2165,6 +2164,34 @@ __global__ void __launch_bounds__(kWarps * 32)
       }
     }
   }
+}
+
+template <int kColumns, int kRows, int kWarps>
+__global__ void __launch_bounds__(kWarps * 32)
+    Mxfp8GemvWideRows(const std::uint8_t* __restrict__ codes,
+                      const std::uint8_t* __restrict__ scales, const float* x, float* y, int n,
+                      int k, int x_stride, int columns, bool atoms) {
+  const int row0 =
+      ((static_cast<int>(blockIdx.x) * kWarps) + (static_cast<int>(threadIdx.x) / 32)) * kRows;
+  Mxfp8GemvWideRowsBody<kColumns, kRows, kWarps>(codes, scales, x, y, n, k, x_stride, columns,
+                                                 atoms, row0);
+}
+
+template <int kColumns, int kRows, int kWarps>
+__global__ void __launch_bounds__(kWarps * 32)
+    Mxfp8GemvSiblingsWide(__grid_constant__ const Mxfp8SiblingsKernelParams params, const float* x,
+                          int k, int x_stride, int columns) {
+  const int bid = static_cast<int>(blockIdx.x);
+  int sib = 0;
+#pragma unroll
+  for (int i = 1; i < kMxfp8SiblingsMax; ++i) {
+    if (i < params.count && bid >= params.items[i].block_start) sib = i;
+  }
+  const Mxfp8SiblingDesc& d = params.items[sib];
+  const int local_bid = bid - d.block_start;
+  const int row0 = ((local_bid * kWarps) + (static_cast<int>(threadIdx.x) / 32)) * kRows;
+  Mxfp8GemvWideRowsBody<kColumns, kRows, kWarps>(d.codes, d.scales, x, d.dst, d.n, k, x_stride,
+                                                 columns, d.atoms != 0, row0);
 }
 
 // One block per id, one thread per value.
@@ -2655,6 +2682,43 @@ void LaunchMxfp8SiblingsForCols(const ggml_tensor* node, cudaStream_t stream, st
   }
 }
 
+template <int kColumns, int kRows, int kWarps>
+void LaunchMxfp8SiblingsWideSchedule(const ggml_tensor* node, cudaStream_t stream) {
+  const int count = static_cast<int>(LlmpOpInt(node, 0));
+  const auto atoms_mask = static_cast<std::uint32_t>(LlmpOpInt(node, 1));
+  const ggml_tensor* x = node->src[2 * count];
+  const int k = static_cast<int>(x->ne[0]);
+  const int columns = static_cast<int>(x->ne[1]);
+  const int x_stride = static_cast<int>(x->nb[1] / sizeof(float));
+  const int per_block = kWarps * kRows;
+  Mxfp8SiblingsLayout layout{};
+  layout.rows = x->ne[1];
+  layout.count = count;
+  Mxfp8SiblingsKernelParams params{};
+  params.count = count;
+  auto* base = static_cast<std::uint8_t*>(node->data);
+  int block_cursor = 0;
+  for (int i = 0; i < count; ++i) {
+    const ggml_tensor* codes = node->src[i];
+    const ggml_tensor* scales = node->src[count + i];
+    const int n = static_cast<int>(codes->ne[1]);
+    layout.n[static_cast<std::size_t>(i)] = n;
+    params.items[i] = Mxfp8SiblingDesc{
+        .codes = static_cast<const std::uint8_t*>(codes->data),
+        .scales = static_cast<const std::uint8_t*>(scales->data),
+        .dst = reinterpret_cast<float*>(base + layout.offset(i)),
+        .n = n,
+        .block_start = block_cursor,
+        .atoms = (((atoms_mask >> i) & 1U) != 0U) ? 1 : 0,
+    };
+    block_cursor += (n + per_block - 1) / per_block;
+  }
+  const dim3 grid(static_cast<unsigned>(block_cursor));
+  ggml_cuda_kernel_launch(Mxfp8GemvSiblingsWide<kColumns, kRows, kWarps>,
+                          ggml_cuda_kernel_launch_params(grid, dim3(kWarps * 32), 0, stream),
+                          params, static_cast<const float*>(x->data), k, x_stride, columns);
+}
+
 }  // namespace
 
 std::expected<void, KernelFailure> RunMxfp8Siblings(LaunchContext& launch, ggml_tensor* node) {
@@ -2692,8 +2756,15 @@ std::expected<void, KernelFailure> RunMxfp8Siblings(LaunchContext& launch, ggml_
       case 7:
         LaunchMxfp8SiblingsForCols<7>(node, stream, total_n, sms);
         break;
-      default:
+      case 8:
         LaunchMxfp8SiblingsForCols<8>(node, stream, total_n, sms);
+        break;
+      default:
+        if (x->ne[1] <= 12) {
+          LaunchMxfp8SiblingsWideSchedule<12, 2, 4>(node, stream);
+        } else {
+          LaunchMxfp8SiblingsWideSchedule<16, 2, 4>(node, stream);
+        }
         break;
     }
   });

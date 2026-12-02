@@ -8498,7 +8498,7 @@ ggml_tensor* Mxfp8Siblings(ggml_context* context, std::span<ggml_tensor* const> 
   }
   const int count = static_cast<int>(codes.size());
   if (input->type != GGML_TYPE_F32 || input->ne[0] <= 0 || (input->ne[0] % 32) != 0 ||
-      input->ne[1] < 1 || input->ne[1] > kMxfp8VecColumns || input->ne[2] != 1 ||
+      input->ne[1] < 1 || input->ne[1] > kMxfp8VecWaveColumns || input->ne[2] != 1 ||
       input->ne[3] != 1) {
     return nullptr;
   }
@@ -8548,9 +8548,9 @@ std::expected<void, KernelFailure> CheckMxfp8Siblings(const ggml_tensor* node) {
     return Rejected("unbound, empty, or stale mxfp8_siblings operands");
   }
   if (!IsF32(x) || !Matrix2d(x) || x->ne[0] <= 0 || (x->ne[0] % 32) != 0 || x->ne[1] < 1 ||
-      x->ne[1] > kMxfp8VecColumns || x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 ||
+      x->ne[1] > kMxfp8VecWaveColumns || x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 ||
       !Aligned(x, 16) || std::cmp_greater(x->nb[1] / sizeof(float), kInt32Max)) {
-    return Rejected("llmp.mxfp8.mul_mat_vec_siblings requires 16B-aligned F32 [K, 1..8]");
+    return Rejected("llmp.mxfp8.mul_mat_vec_siblings requires 16B-aligned F32 [K, 1..16]");
   }
   Mxfp8SiblingsLayout layout{};
   layout.rows = x->ne[1];

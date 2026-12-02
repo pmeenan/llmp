@@ -1188,8 +1188,8 @@ bool AcceptsBf16Siblings(const ex::CapabilityQuery& q) {
 
 bool AcceptsMxfp8Siblings(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
-  if (!Built(q) || !p || q.row_invariant || q.rows < 1 || q.rows > 4 || q.k == 0 ||
-      (q.k % 32) != 0 ||
+  if (!Built(q) || !p || q.row_invariant || q.rows < 1 ||
+      std::cmp_greater(q.rows, kMxfp8VecWaveColumns) || q.k == 0 || (q.k % 32) != 0 ||
       q.k > INT32_MAX || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
       !std::ranges::all_of(q.params.subspan(sizeof(*p)),
                            [](std::byte value) { return value == std::byte{0}; }) ||
@@ -1226,6 +1226,7 @@ bool AcceptsMxfp8Siblings(const ex::CapabilityQuery& q) {
   layout.rows = static_cast<std::int64_t>(q.rows);
   layout.count = static_cast<int>(n_outputs);
   std::uint64_t total_blocks = 0;
+  std::uint64_t total_n = 0;
   for (std::size_t i = 0; i < n_outputs; ++i) {
     const auto* wi = Operand(q, static_cast<std::uint8_t>(i));
     const auto* oi = Operand(q, static_cast<std::uint8_t>(ex::kOutputOperand + i));
@@ -1248,7 +1249,12 @@ bool AcceptsMxfp8Siblings(const ex::CapabilityQuery& q) {
       return false;
     }
     layout.n[i] = static_cast<std::int64_t>(ni);
+    total_n += ni;
     total_blocks += (ni + 3U) / 4U;
+  }
+  if (std::cmp_greater(q.rows, kMxfp8VecColumns) && q.multiprocessors > 0 &&
+      ((total_n + 127U) / 128U) >= static_cast<std::uint64_t>(q.multiprocessors)) {
+    return false;
   }
   if (total_blocks > static_cast<std::uint64_t>(INT32_MAX)) return false;
   const std::uint64_t total_bytes = layout.bytes();
@@ -3607,12 +3613,18 @@ bool Mxfp8GemmExtentsOk(std::uint64_t k, std::uint64_t rows) {
   return padded <= kInt32 && padded * (k / 32) <= kInt32;
 }
 // llmp.mxfp8.gemm.cutlass: past 4 columns (non-row-invariant), built for sm_121a.
+// At rows <= 16, require enough 128x128 tiles to saturate the device's SMs so
+// narrow projections stay on Mxfp8MulMatVec / Mxfp8Siblings.
 bool AcceptsMxfp8Gemm(const ex::CapabilityQuery& q) {
   if (!Built(q) || q.arch != kCutlassArch ||
       (q.features & (ex::kFp8Mma | ex::kBlockScaledMma)) != (ex::kFp8Mma | ex::kBlockScaledMma) ||
       q.rows <= 4 ||
       !Mxfp8GemmExtentsOk(q.k, q.rows) || !Mxfp8GemmExtentsOk(q.k, q.n)) {
     return false;
+  }
+  if (q.rows <= 16 && q.multiprocessors > 0) {
+    const std::uint64_t cta_tiles = (mxfp8::PaddedRows(q.rows) / 128U) * ((q.n + 127U) / 128U);
+    if (cta_tiles < static_cast<std::uint64_t>(q.multiprocessors)) return false;
   }
   const auto* out = Operand(q, kOut);
   const std::uint64_t elem_bytes =
@@ -7070,7 +7082,7 @@ constexpr std::array<Rule, 4> kMxfp8SiblingsRules = {
 constexpr ex::Capability Mxfp8SiblingsProduct() {
   auto cap = Cap(ir::Fused(FusedKind::kMxfp8SiblingProducts), kMxfp8SiblingsRules,
                  &AcceptsMxfp8Siblings, false, {}, 4,
-                 {.min_rows = 1, .max_rows = 4, .k_multiple = 32, .n_multiple = 1});
+                 {.min_rows = 1, .max_rows = kMxfp8VecWaveColumns, .k_multiple = 32, .n_multiple = 1});
   cap.needs_tuning = false;
   return cap;
 }

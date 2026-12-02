@@ -16054,8 +16054,8 @@ TEST_F(GgmlExtOpsTest, Mxfp8SiblingsBitExactVsStandalone) {
       }
     }
     const std::vector<float> x_all =
-        Normal(34000U + ci * 100U, static_cast<std::size_t>(sc.k * 8), 0.5f);
-    for (const std::int64_t rows : {1, 2, 3, 4, 8}) {
+        Normal(34000U + ci * 100U, static_cast<std::size_t>(sc.k * 16), 0.5f);
+    for (const std::int64_t rows : {1, 2, 3, 4, 6, 8, 12, 16}) {
       std::vector<float> xr(x_all.begin(), x_all.begin() + (sc.k * rows));
       ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, sc.k, rows), xr);
       ggml_tensor* blob = Place(kg::Mxfp8Siblings(c(), codes_list, scales_list, tx, sc.atoms_mask));

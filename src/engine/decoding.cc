@@ -743,23 +743,30 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   }
 
   // In a joined multi-slot wave with a single adaptive autoregressive drafter,
-  // harmonize per-slot depths to the wave's maximum requested depth (bounded by
-  // each slot's context/reply room). Mixed depths within one joined wave save
-  // neither target weight bandwidth nor draft passes while multiplying unique
-  // verify/draft plan and CUDA graph shapes by 2^C.
+  // harmonize per-slot depths to one wave depth (bounded by each slot's
+  // context/reply room). Mixed depths within one joined wave save neither
+  // target weight bandwidth nor draft passes while multiplying unique
+  // verify/draft plan and CUDA graph shapes by 2^C. At 3+ live slots, cap the
+  // shared wave at max_depth - 1 so an extra draft pass does not push MoE
+  // unique-expert DRAM traffic past the marginal token gain.
   if (work.size() > 1 && drafters == 1 && !policy_.depth &&
       mode_.drafters[0].shape == DrafterSpec::Shape::kAutoregressive &&
       mode_.drafters[0].adaptive && mode_.drafters[0].shared_wave_depth == 0) {
     const DrafterSpec& spec = mode_.drafters[0];
+    const auto live_count = static_cast<std::size_t>(
+        std::ranges::count_if(units, [](const Unit& u) { return u.live && u.depth[0] > 0; }));
+    const std::uint32_t batch_cap =
+        live_count >= 3 ? std::max(1U, spec.max_depth - 1U) : spec.max_depth;
     std::uint32_t wave_depth = 0;
     for (const Unit& u : units) {
       if (u.live && u.depth[0] > wave_depth) wave_depth = u.depth[0];
     }
+    wave_depth = std::min(wave_depth, batch_cap);
     if (wave_depth > 0) {
       const std::uint32_t context = slots.context(spec.stage);
       for (std::size_t i = 0; i < work.size(); ++i) {
         Unit& u = units[i];
-        if (!u.live || u.depth[0] == 0 || u.depth[0] >= wave_depth) continue;
+        if (!u.live || u.depth[0] == 0 || u.depth[0] == wave_depth) continue;
         const std::uint32_t room =
             u.positions < context ? std::min(target_context, context) - u.positions : 0;
         const std::uint32_t budget =
@@ -769,7 +776,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         const std::uint32_t harmonized = spec.draft_before_limit
                                              ? std::min(wave_depth, room)
                                              : std::min({wave_depth, budget, room});
-        if (harmonized > u.depth[0]) {
+        if (harmonized != u.depth[0]) {
           u.depth[0] = harmonized;
           if (spec.draft_before_limit) {
             u.full_cut = wave_depth > room;
@@ -778,7 +785,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           } else {
             u.full[0] = harmonized == wave_depth && !u.full_cut;
           }
-          if (any_history) u.history.reserve(work[i].history.size() + harmonized);
+          if (any_history && harmonized > 0) u.history.reserve(work[i].history.size() + harmonized);
         }
       }
     }
@@ -1270,9 +1277,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   std::vector<std::size_t> of;
   verified.reserve(work.size());
   sample_rows.reserve(work.size());
-  const bool full_block_verify = drafters == 1 &&
-                                 mode_.drafters[0].shape == DrafterSpec::Shape::kBlock &&
-                                 mode_.drafters[0].draft_before_limit;
+  const bool full_block_verify = drafters == 1 && mode_.drafters[0].draft_before_limit;
   for (std::size_t i = 0; i < work.size(); ++i) {
     Unit& u = units[i];
     if (!u.live) continue;
@@ -1428,7 +1433,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     }
     out.kept = verdict->keep;
     out.tokens = std::move(verdict->tokens);
-    out.full = !u.full_cut && rows >= u.proposed.size() + 1;
+    out.full = !u.full_cut && judged_rows.size() >= u.proposed.size() + 1;
     for (std::size_t d = 0; d < drafters; ++d)
       if (u.depth[d] != 0 && (!u.full[d] || out.drafts[u.run[d]].refusal ||
                               out.drafts[u.run[d]].proposed != u.depth[d]))
@@ -1443,7 +1448,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       const bool judged = accepted >= u.first[d];
       const std::uint32_t own = judged ? std::min(accepted - u.first[d], run.proposed) : 0;
       const bool complete = u.full[d] && judged && !run.refusal && run.proposed == u.depth[d] &&
-                            rows == u.proposed.size() + 1;
+                            judged_rows.size() == u.proposed.size() + 1;
       if (policy_.kept_probe) policy_.kept_probe(slot, d, u.depth[d], own + 1, complete);
       if (policy_.observe)
         policy_.observe(slot, d, u.depth[d], own + 1, complete);

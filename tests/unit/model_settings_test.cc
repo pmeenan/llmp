@@ -479,7 +479,7 @@ TEST(ModelSettings, FallbacksWhenTheArtifactSaysNothing) {
   EXPECT_EQ(q.draft_vocab.value, 65536U);
   EXPECT_EQ(q.depth_cost_ratio.value, 1.16);
   EXPECT_EQ(q.shared_wave_depth.value, 0U);
-  EXPECT_EQ(q.draft_wave_max.value, 2U);
+  EXPECT_EQ(q.draft_wave_max.value, 4U);
   EXPECT_EQ(q.wave_read_align.value, 2048U);
   EXPECT_FALSE(q.wave_lanes.value);
   // Qwen3.8 buckets decode attention reads to curb PlanKey proliferation.
