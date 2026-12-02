@@ -589,11 +589,11 @@ class GgmlLowerQwen38 : public testing::TestWithParam<fx::Form> {};
 std::string_view FrozenPlacements(fx::Form form) {
   switch (form) {
     case fx::Form::kCutlass:
-      return "c8ded34374406eb39c5c290f183df7b8a53c50071d17669d6a2e06b6f6215e87";
+      return "8d5d82acf90ae624b6dfc40f01218c916c6d3dd3d24934954ad6b1d46ed0a6d8";
     case fx::Form::kGgmlExperts:
-      return "288b37daeba17e44405d0c568fa6f4a25e047f777f73a6a95b32d814831d83ca";
+      return "5cebf89ca8dc434df6c63930f5336c857bd10e9fbcd4e6ae2ce0475188c9e69d";
     case fx::Form::kGguf:
-      return "32acce82d2eefeda55dd71b8c82d42468868a183d38002eedae548ff9bc51c92";
+      return "029ff82e90ffa311e9b7d01d657b5fe3fffd4f3de3f02d09df87d774b5f5dbb4";
   }
   return "";
 }

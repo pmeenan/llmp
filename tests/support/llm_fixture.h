@@ -353,6 +353,9 @@ class LlmFixture : public ::testing::Test {
         return std::make_unique<kn::RecordingLaunch>();
       };
       parts.config.max_verify_rows = drafters ? kVerifyRows : 0;
+      if (max_prefill_capture_rows_) {
+        parts.config.max_prefill_capture_rows = *max_prefill_capture_rows_;
+      }
       parts.source = std::move(source);
       parts.caps.max_segments = wave_capacity_.value_or(slot_count_);
       parts.caps.join_prefill = true;
@@ -677,6 +680,7 @@ class LlmFixture : public ::testing::Test {
   // retained), measured by greedy decode (and verify) setup shapes.
   bool retained_rows_ = false;
   std::uint32_t prefill_lookahead_ = 2;
+  std::optional<std::uint32_t> max_prefill_capture_rows_;
   std::optional<std::uint32_t> wave_capacity_;
   bool private_score_ = false, score_workspace_ = false, mixed_outputs_ = false;
   std::uint32_t score_width_ = kWidth;

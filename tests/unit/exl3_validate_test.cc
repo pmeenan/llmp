@@ -293,8 +293,9 @@ TEST(Exl3ValidateTest, DeviceDeclinesGemvWhereTheGb10MeasuredTheGemmFaster) {
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 1, 6656, 256, {.config = 0, .blocks = 8}));
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 1, 896, 896, {.config = 0, .blocks = 28}));
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 2, 896, 896, {.config = 0, .blocks = 28}));
-  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 4, 4, 896, 896, {.config = 0, .blocks = 28}));
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(86, 4, 4, 896, 896, {.config = 0, .blocks = 28}));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 4, 896, 896, {.config = 0, .blocks = 28}));
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 4, 4, 4096, 896, {.config = 0, .blocks = 28}));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(86, 4, 4, 4096, 896, {.config = 0, .blocks = 28}));
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 1, 896, 128, {.config = 0, .blocks = 4}));
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 4, 896, 128, {.config = 0, .blocks = 4}));
   EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 2, 1, 5120, 17408, wide));

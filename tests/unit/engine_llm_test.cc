@@ -1981,10 +1981,12 @@ TEST_F(EngineLlmTest, RecoveryKeepsTheSpilledConversationAndForgetsTheRest) {
 
 // F15a: a chunk bound that is not a whole number of row tiles cuts tiled
 // chunks (PrefillRows: 1024 of 1030), which are still full chunks, so the
-// next one is recorded beside the current run and replays.
+// next one is recorded beside the current run and replays when prefill graph
+// capture allows chunks that wide (default max_prefill_capture_rows is 512).
 TEST_F(EngineLlmTest, ATiledFullChunkIsRecordedAheadOfItsUse) {
   context_rows_ = 4096;
   chunk_rows_ = 1030;
+  max_prefill_capture_rows_ = 0;
   Start(false, false);
   const auto prompt = Prompt(3 * 1024 + 100, 7);
   const Turned turn = Turn(0, prompt, 2);
