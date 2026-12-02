@@ -34,7 +34,7 @@ namespace {
 
 constexpr std::array<std::string_view, 3> kPlacements{"none", "pre", "sandwich"};
 constexpr std::array<std::string_view, 2> kRopeStyles{"norm", "neox"};
-constexpr std::array<std::string_view, 2> kKvEncodings{"f16", "q8_0"};
+constexpr std::array<std::string_view, 3> kKvEncodings{"f16", "q8_0", "fp8"};
 constexpr std::array<std::string_view, 2> kRollbacks{"truncate", "snapshot"};
 constexpr std::array<std::string_view, 3> kCacheStrategies{"auto", "latent", "expanded"};
 
@@ -266,6 +266,24 @@ bool IsLatentCache(const Dims& d) {
   return d.split_kv_b;
 }
 
+format::Encoding KvEncodingOf(std::string_view name) {
+  if (name == "q8_0") return format::Encoding::kQ8_0;
+  if (name == "fp8") return format::Encoding::kF8E4M3;
+  return format::Encoding::kF16;
+}
+
+// 16B-aligned split-precision FP8 latent MLA cell:
+//   [0, kv_lora_rank):                 c_kv as OCP E4M3 (per-128-ch F32 scale)
+//   [kv_lora_rank, +2*qk_rope_dim):    k_rope as exact IEEE F16
+//   [+2*qk_rope_dim, +4*(kv_lora/128)): per-128-ch F32 scales for c_kv
+// Padded up to a multiple of 16 bytes for cp.async.cg alignment
+// (656 B for D=576/512 vs 1,152 B = -43.1%; 400 B for D=320/256 vs 640 B = -37.5%).
+constexpr std::uint64_t MlaFp8CellBytes(std::uint64_t kv_lora_rank, std::uint64_t qk_rope_dim) {
+  const std::uint64_t blocks = kv_lora_rank / 128;
+  const std::uint64_t raw = kv_lora_rank + (2 * qk_rope_dim) + (4 * blocks);
+  return (raw + 15) / 16 * 16;
+}
+
 float AttentionScale(const Dims& d) {
   float scale = 1.0F / std::sqrt(static_cast<float>(d.qk_dim()));
   if (!d.plain_softmax && d.yarn_log_multiplier > 0.0F && d.rope_factor > 1.0F) {
@@ -372,14 +390,29 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     return std::unexpected(
         "attention.mla kv_a_width is neither kv_lora_rank + qk_rope_dim nor that padded to 128");
   }
-  const auto enc = d.kv_encoding == "q8_0" ? format::Encoding::kQ8_0 : format::Encoding::kF16;
+  const auto enc = KvEncodingOf(d.kv_encoding);
   if (IsLatentCache(d)) {
-    const auto k_cells = model::CellBytes(enc, d.kv_lora_rank + d.qk_rope_dim);
-    const auto v_cells = model::CellBytes(enc, d.kv_lora_rank);
-    if (!k_cells || !v_cells) {
-      return std::unexpected("attention.mla: invalid KV cache geometry for latent cache");
+    if (enc == format::Encoding::kF8E4M3) {
+      if (d.kv_lora_rank % 128 != 0 || d.qk_rope_dim % 8 != 0) {
+        return std::unexpected(
+            "attention.mla: FP8 latent KV cache requires kv_lora_rank % 128 == 0 and qk_rope_dim "
+            "% 8 == 0");
+      }
+      const auto k_cells = model::CellBytes(enc, MlaFp8CellBytes(d.kv_lora_rank, d.qk_rope_dim));
+      if (!k_cells) {
+        return std::unexpected("attention.mla: invalid FP8 KV cache geometry for latent cache");
+      }
+    } else {
+      const auto k_cells = model::CellBytes(enc, d.kv_lora_rank + d.qk_rope_dim);
+      const auto v_cells = model::CellBytes(enc, d.kv_lora_rank);
+      if (!k_cells || !v_cells) {
+        return std::unexpected("attention.mla: invalid KV cache geometry for latent cache");
+      }
     }
   } else {
+    if (enc == format::Encoding::kF8E4M3 && (d.qk_dim() % 2 != 0 || d.v_dim % 2 != 0)) {
+      return std::unexpected("attention.mla: FP8 expanded KV cache requires even head dimensions");
+    }
     const auto k_head_cells = model::CellBytes(enc, d.qk_dim());
     const auto v_head_cells = model::CellBytes(enc, d.v_dim);
     const auto k_cells = model::CellBytes(enc, d.heads * d.qk_dim());
@@ -418,11 +451,14 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
 
 model::StateContract State(const Instance& in) {
   const Dims d = DimsOf(in);
-  const auto enc = d.kv_encoding == "q8_0" ? format::Encoding::kQ8_0 : format::Encoding::kF16;
+  const auto enc = KvEncodingOf(d.kv_encoding);
   const auto rollback =
       d.rollback == "snapshot" ? model::Rollback::kSnapshot : model::Rollback::kTruncate;
   if (IsLatentCache(d)) {
-    const auto k_cells = model::CellBytes(enc, d.kv_lora_rank + d.qk_rope_dim);
+    const std::uint64_t row_elems = enc == format::Encoding::kF8E4M3
+                                        ? MlaFp8CellBytes(d.kv_lora_rank, d.qk_rope_dim)
+                                        : (d.kv_lora_rank + d.qk_rope_dim);
+    const auto k_cells = model::CellBytes(enc, row_elems);
     base::Check(k_cells.has_value(), "validated mla latent cell geometry");
     return {
         .tensors =
@@ -739,12 +775,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     // Each segment's form (ExpandedGroup): 0 the absorbed form, else the
     // expanded form's head group.
     const CellKey cells = CellsOf(f, 0);
-    const auto kv_enc = d.kv_encoding == "q8_0" ? format::Encoding::kQ8_0 : format::Encoding::kF16;
+    const auto kv_enc = KvEncodingOf(d.kv_encoding);
     std::vector<std::uint64_t> groups(f.step.segments().size(), 0);
     bool any_expanded = false;
     bool any_absorbed = false;
     if (f.stream_needed) {
-      const bool expandable = kv_enc == format::Encoding::kF16 && Expandable(b, d, w_kb, w_vb);
+      const bool expandable =
+          (kv_enc == format::Encoding::kF16 || kv_enc == format::Encoding::kF8E4M3) &&
+          Expandable(b, d, w_kb, w_vb);
       if (expandable) {
         const std::uint64_t step_bytes = ExpandedStepBytes(b, d, w_kb, w_vb);
         for (std::size_t s = 0; s < groups.size(); ++s) {
@@ -826,7 +864,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     }
     if (seg_row_cursor != rows) contiguous_segments = false;
 
-    const bool fused_kv_prep = kv_enc == format::Encoding::kF16 && contiguous_segments;
+    const bool fused_kv_prep =
+        (kv_enc == format::Encoding::kF16 || kv_enc == format::Encoding::kF8E4M3) &&
+        contiguous_segments;
+    if (kv_enc == format::Encoding::kF8E4M3 && !fused_kv_prep) {
+      return std::unexpected("attention.mla: FP8 latent KV cache requires contiguous segments");
+    }
     ir::TensorId k_rows{};
     if (fused_kv_prep) {
       const ir::RopeParams rp = MakeRopeParams(d);
@@ -927,18 +970,27 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                                         const ir::AttnParams& attn_params) -> ir::TensorId {
       const SegmentRows& seg = f.step.segments()[s];
       const ir::TensorId cache = f.State(s, 0);
-      const auto cell_bytes_opt = model::CellBytes(kv_enc, kd);
-      base::Check(cell_bytes_opt.has_value(), "cell bytes validated in Shapes");
-      const std::uint64_t cell = *cell_bytes_opt;
       const std::uint64_t h16 = 2;
+      ir::TensorId cache_f16 = cache;
+      std::uint64_t cell = 0;
+      if (kv_enc == format::Encoding::kF8E4M3) {
+        const std::uint64_t fp8_cell = MlaFp8CellBytes(d.kv_lora_rank, d.qk_rope_dim);
+        cache_f16 = b.Convert(
+            b.View(cache, Shape({kd, read}), {1, fp8_cell, fp8_cell * read, fp8_cell * read}, 0),
+            format::Encoding::kF16);
+        cell = kd * h16;
+      } else {
+        const auto cell_bytes_opt = model::CellBytes(kv_enc, kd);
+        base::Check(cell_bytes_opt.has_value(), "cell bytes validated in Shapes");
+        cell = *cell_bytes_opt;
+      }
       const ir::TensorId latent = b.Convert(
-          b.View(cache, Shape({d.kv_lora_rank, read}), {h16, cell}, 0), format::Encoding::kF32);
+          b.View(cache_f16, Shape({d.kv_lora_rank, read}), {h16, cell}, 0), format::Encoding::kF32);
       ir::TensorId rope{};
       if (d.qk_rope_dim > 0) {
-        rope =
-            b.Convert(b.View(cache, Shape({d.qk_rope_dim, 1, read, 1}),
-                             {h16, d.qk_rope_dim * h16, cell, cell * read}, d.kv_lora_rank * h16),
-                      format::Encoding::kF32);
+        rope = b.Convert(b.View(cache_f16, Shape({d.qk_rope_dim, 1, read, 1}),
+                                {h16, d.qk_rope_dim * h16, cell, cell * read}, d.kv_lora_rank * h16),
+                         format::Encoding::kF32);
       }
       const ir::TensorDesc qd = Desc(b, q_full);
       std::vector<ir::TensorId> parts;
@@ -1014,25 +1066,51 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         continue;
       }
       const ir::TensorId queries = EmitSegmentQueries(b, q_lat, kd, d.heads, seg, false, true);
-      // Q8_0 cells decode into a transient F16 tensor first (D-108; upstream's
-      // need_f16_K conversion for its tensor-core MLA kernel, no kernel reads
-      // Q8_0 latents at D576/512); the values are the first vd of each cell.
-      const bool quantized = kv_enc == format::Encoding::kQ8_0;
+      // Q8_0 cells always decode into a transient F16 tensor first (D-108; no
+      // kernel reads Q8_0 latents at D576/512). Split-precision FP8 cells
+      // (656 B for D576/512, 400 B for D320/256) use the direct absorbed-MLA
+      // Tensor-Core split-KV kernel (llmp.flash_attn_ext.mla_fp8) for 1..4
+      // decode rows on Ampere+, and otherwise unpack into a transient F16
+      // tensor via llmp.mla.kv_decode_fp8_f16.
+      const bool direct_fp8_mla =
+          kv_enc == format::Encoding::kF8E4M3 && seg.rows <= 4 && f.step.device_arch() >= 80 &&
+          ((kd == 576 && vd == 512) || (kd == 320 && vd == 256));
+      const bool decode_to_f16 = kv_enc == format::Encoding::kQ8_0 ||
+                                 (kv_enc == format::Encoding::kF8E4M3 && !direct_fp8_mla);
       ir::TensorId latents = f.State(s, 0);
-      if (quantized) {
+      if (decode_to_f16) {
         format::TensorFormat cell_format = b.tensor(latents).format;
         cell_format.shape = Shape({kd, 1, read});
-        latents = b.Convert(b.View(latents, cell_format.shape, ir::NaturalStrides(cell_format), 0),
-                            format::Encoding::kF16);
+        const std::uint64_t fp8_cell =
+            kv_enc == format::Encoding::kF8E4M3 ? MlaFp8CellBytes(d.kv_lora_rank, d.qk_rope_dim)
+                                                : 0;
+        const std::array<std::uint64_t, format::kMaxDims> view_nb =
+            kv_enc == format::Encoding::kF8E4M3
+                ? std::array<std::uint64_t, format::kMaxDims>{1, fp8_cell, fp8_cell,
+                                                              fp8_cell * read}
+                : ir::NaturalStrides(cell_format);
+        latents = b.Convert(b.View(latents, cell_format.shape, view_nb, 0), format::Encoding::kF16);
       }
-      const ir::TensorId keys =
-          quantized ? b.Permute(latents, {0, 2, 1, 3}) : EmitKvCacheView(b, latents, kd, 1, read);
       const std::uint64_t h16 = 2;
-      const std::uint64_t unit = quantized ? h16 : ir::UnitBytes(b.tensor(latents).format);
-      const std::uint64_t per = quantized ? 1 : ir::UnitElements(b.tensor(latents).format);
       const std::uint64_t cell_stride =
-          quantized ? kd * h16 : model::CellBytes(kv_enc, kd).value_or(0);
+          decode_to_f16
+              ? kd * h16
+              : (kv_enc == format::Encoding::kF8E4M3
+                     ? MlaFp8CellBytes(d.kv_lora_rank, d.qk_rope_dim)
+                     : model::CellBytes(kv_enc, kd).value_or(0));
       base::Check(cell_stride != 0, "cell bytes validated in Shapes");
+      ir::TensorId keys{};
+      if (decode_to_f16) {
+        keys = b.Permute(latents, {0, 2, 1, 3});
+      } else if (kv_enc == format::Encoding::kF8E4M3) {
+        keys = b.Permute(
+            b.View(latents, Shape({kd, 1, read, 1}), {1, kd, cell_stride, cell_stride * read}, 0),
+            {0, 2, 1, 3});
+      } else {
+        keys = EmitKvCacheView(b, latents, kd, 1, read);
+      }
+      const std::uint64_t unit = decode_to_f16 ? h16 : ir::UnitBytes(b.tensor(latents).format);
+      const std::uint64_t per = decode_to_f16 ? 1 : ir::UnitElements(b.tensor(latents).format);
       const std::uint64_t head_stride = unit * (vd / per);
       const std::array<std::uint64_t, format::kMaxDims> v_nb{
           unit,
@@ -1154,7 +1232,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const ir::TensorId k_rows = b.Reshape(k, Shape({k_width, rows}));
   const ir::TensorId v_rows = b.Reshape(v, Shape({v_width, rows}));
   const CellKey cells = CellsOf(f, 0);
-  const auto kv_enc = d.kv_encoding == "q8_0" ? format::Encoding::kQ8_0 : format::Encoding::kF16;
+  const auto kv_enc = KvEncodingOf(d.kv_encoding);
 
   std::vector<ir::TensorId> outputs;
   for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
@@ -1178,8 +1256,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
 
     b.SetOwner(static_cast<std::uint8_t>(s));
     const ir::TensorId queries = EmitSegmentQueries(b, q, qk_dim, d.heads, seg, false, true);
-    const ir::TensorId keys = EmitKvCacheView(b, f.State(s, 0), qk_dim, d.heads, read);
-    const ir::TensorId values = EmitKvCacheView(b, f.State(s, 1), d.v_dim, d.heads, read);
+    const bool direct_fp8_vec =
+        kv_enc == format::Encoding::kF8E4M3 && seg.rows == 1 && qk_dim == d.v_dim &&
+        (qk_dim == 64 || qk_dim == 128 || qk_dim == 256 || qk_dim == 512);
+    const bool decode_f16 = kv_enc == format::Encoding::kF8E4M3 && !direct_fp8_vec;
+    const ir::TensorId keys =
+        EmitKvCacheView(b, f.State(s, 0), qk_dim, d.heads, read, false, 0, decode_f16);
+    const ir::TensorId values =
+        EmitKvCacheView(b, f.State(s, 1), d.v_dim, d.heads, read, false, 0, decode_f16);
     outputs.push_back(EmitSegmentAttention(b, queries, keys, values, *mask, {}, attn_params,
                                            d.v_dim, d.heads, seg.rows));
     b.SetJoined();
@@ -1327,7 +1411,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
       cur_row += seg.rows;
     }
 
-    const auto kv_enc = d.kv_encoding == "q8_0" ? format::Encoding::kQ8_0 : format::Encoding::kF16;
+    const auto kv_enc = KvEncodingOf(d.kv_encoding);
     std::vector<double> attended(rows * d.heads * vd, 0.0);
     cur_row = 0;
     for (std::size_t si = 0; si < io.segments.size(); ++si) {
@@ -1336,8 +1420,28 @@ std::expected<void, std::string> Reference(RefIO& io) {
       for (std::uint64_t t = 0; t < seg.rows; ++t) {
         const std::uint64_t r = cur_row + t;
         const std::uint64_t cell = seg.past + t;
-        auto sk = StoreKvCacheRow(k_cache, cell, k_lat, r, 1, kd, kv_enc, io.store_row);
-        if (!sk) return std::unexpected(sk.error());
+        if (kv_enc == format::Encoding::kF8E4M3) {
+          // Split-precision FP8 latent cell: per-128-ch scaled E4M3 c_kv + exact F16 k_rope.
+          for (std::uint64_t blk = 0; blk < d.kv_lora_rank / 128; ++blk) {
+            double amax = 0.0;
+            for (std::uint64_t i = 0; i < 128; ++i) {
+              amax = std::max(amax, std::abs(k_lat[(r * kd) + (blk * 128) + i]));
+            }
+            const double scale = amax / 448.0;
+            const double inv_scale = amax > 0.0 ? (448.0 / amax) : 0.0;
+            for (std::uint64_t i = 0; i < 128; ++i) {
+              const double v = k_lat[(r * kd) + (blk * 128) + i];
+              k_cache[(cell * kd) + (blk * 128) + i] = RoundF8E4M3(v * inv_scale) * scale;
+            }
+          }
+          for (std::uint64_t i = 0; i < d.qk_rope_dim; ++i) {
+            k_cache[(cell * kd) + d.kv_lora_rank + i] =
+                Stored(format::Encoding::kF16, k_lat[(r * kd) + d.kv_lora_rank + i]);
+          }
+        } else {
+          auto sk = StoreKvCacheRow(k_cache, cell, k_lat, r, 1, kd, kv_enc, io.store_row);
+          if (!sk) return std::unexpected(sk.error());
+        }
       }
 
       const double score_scale = AttentionScoreScale(d);
@@ -1455,7 +1559,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
     cur_row += seg.rows;
   }
 
-  const auto kv_enc = d.kv_encoding == "q8_0" ? format::Encoding::kQ8_0 : format::Encoding::kF16;
+  const auto kv_enc = KvEncodingOf(d.kv_encoding);
   std::vector<double> attended(rows * d.heads * d.v_dim, 0.0);
   cur_row = 0;
   for (std::size_t si = 0; si < io.segments.size(); ++si) {

@@ -938,7 +938,8 @@ ggml_tensor* Q16_0Store(ggml_context* context, ggml_tensor* cache, ggml_tensor* 
 ggml_tensor* MlaKvPrep(ggml_context* context, ggml_tensor* kva, ggml_tensor* kv_a_norm,
                        ggml_tensor* positions, std::span<ggml_tensor* const> owner_pairs, float eps,
                        float rope_base, float freq_scale, float ext_factor, float attn_factor,
-                       float corr_lo, float corr_hi, bool neox, bool nope) {
+                       float corr_lo, float corr_hi, bool neox, bool nope,
+                       std::int32_t qk_rope_dim) {
   if (kva == nullptr || kv_a_norm == nullptr || positions == nullptr || owner_pairs.size() < 2 ||
       owner_pairs.size() % 2 != 0 || owner_pairs.size() / 2 > kMlaKvPrepOwnersMax) {
     return nullptr;
@@ -946,6 +947,9 @@ ggml_tensor* MlaKvPrep(ggml_context* context, ggml_tensor* kva, ggml_tensor* kv_
   for (ggml_tensor* p : owner_pairs) {
     if (p == nullptr) return nullptr;
   }
+  const std::int32_t rope_bits =
+      qk_rope_dim >= 0 ? qk_rope_dim : static_cast<std::int32_t>(owner_pairs[0]->ne[0] - kv_a_norm->ne[0]);
+  if (rope_bits < 0 || rope_bits > 0xFFFF) return nullptr;
   std::array<ggml_tensor*, GGML_MAX_SRC> list{};
   std::size_t n = 0;
   list[n++] = kva;
@@ -966,7 +970,7 @@ ggml_tensor* MlaKvPrep(ggml_context* context, ggml_tensor* kva, ggml_tensor* kv_
                 &v, sizeof(v));
   };
   const int owners = static_cast<int>(owner_pairs.size() / 2);
-  const std::int32_t flags = (neox ? 1 : 0) | (nope ? 2 : 0) | (owners << 8);
+  const std::int32_t flags = (neox ? 1 : 0) | (nope ? 2 : 0) | (owners << 8) | (rope_bits << 16);
   put_f32(0, eps);
   put_f32(1, rope_base);
   put_f32(2, freq_scale);
@@ -3681,7 +3685,9 @@ std::expected<void, KernelFailure> CheckMlaKvPrep(const ggml_tensor* node) {
   const std::int32_t flags = LlmpOpInt(node, 7);
   const int owners = (flags >> 8) & 0xFF;
   const int mode_bits = flags & 3;
-  if (owners < 1 || owners > kMlaKvPrepOwnersMax || flags != ((owners << 8) | mode_bits)) {
+  const int qk_rope_flag = (flags >> 16) & 0xFFFF;
+  if (owners < 1 || owners > kMlaKvPrepOwnersMax ||
+      flags != ((owners << 8) | mode_bits | (qk_rope_flag << 16))) {
     return Rejected("llmp.mla.kv_prep: invalid flags or owner count");
   }
   if (auto checked = CheckCustom(node, LlmpOp::kMlaKvPrep, 3 + (2 * owners)); !checked) {
@@ -3711,9 +3717,23 @@ std::expected<void, KernelFailure> CheckMlaKvPrep(const ggml_tensor* node) {
   const std::int64_t kv_lora = norm->ne[0];
   const std::int64_t rows = kva->ne[1];
   const ggml_tensor* cache0 = node->src[3];
-  const std::int64_t kd = cache0->ne[0];
-  const std::int64_t qk_rope = kd - kv_lora;
-  if (kv_lora <= 0 || qk_rope < 0 || (qk_rope % 2) != 0 || kva->ne[0] < kd || rows <= 0 ||
+  const ggml_type cache_type = cache0->type;
+  if (cache_type != GGML_TYPE_F16 && cache_type != GGML_TYPE_I8) {
+    return Rejected("llmp.mla.kv_prep: F16 or split-precision E4M3 (I8) cache required");
+  }
+  const bool is_fp8 = cache_type == GGML_TYPE_I8;
+  const std::int64_t qk_rope = static_cast<std::int64_t>(qk_rope_flag);
+  const std::int64_t kd = kv_lora + qk_rope;
+  const std::int64_t expected_cache_ne0 =
+      is_fp8 ? static_cast<std::int64_t>(
+                   ((static_cast<std::uint64_t>(kv_lora) +
+                     (2 * static_cast<std::uint64_t>(qk_rope)) +
+                     (4 * (static_cast<std::uint64_t>(kv_lora) / 128)) + 15) /
+                    16) *
+                   16)
+             : kd;
+  if (kv_lora <= 0 || qk_rope < 0 || (qk_rope % 2) != 0 ||
+      (is_fp8 && (kv_lora % 128 != 0 || qk_rope % 8 != 0)) || kva->ne[0] < kd || rows <= 0 ||
       std::cmp_greater(rows, kInt32Max) || kva->ne[2] != 1 || kva->ne[3] != 1 || norm->ne[1] != 1 ||
       norm->ne[2] != 1 || norm->ne[3] != 1 || pos->ne[0] != rows || pos->ne[1] != 1 ||
       pos->ne[2] != 1 || pos->ne[3] != 1) {
@@ -3725,23 +3745,25 @@ std::expected<void, KernelFailure> CheckMlaKvPrep(const ggml_tensor* node) {
       !Aligned(pos, sizeof(std::int32_t))) {
     return Rejected("llmp.mla.kv_prep: unaligned or non-contiguous kva/norm/pos");
   }
+  const std::size_t elem_bytes = ggml_type_size(cache_type);
+  const std::size_t row_align = is_fp8 ? 16 : elem_bytes;
   std::int64_t total_owner_rows = 0;
   for (int o = 0; o < owners; ++o) {
     const ggml_tensor* cache = node->src[3 + (2 * o)];
     const ggml_tensor* ids = node->src[4 + (2 * o)];
-    if (cache->type != GGML_TYPE_F16 ||
+    if (cache->type != cache_type ||
         (ids->type != GGML_TYPE_I64 && ids->type != GGML_TYPE_I32) || AnyEmpty({cache, ids}) ||
         !AllSane({cache, ids}) || !AllCurrent({cache, ids})) {
-      return Rejected("llmp.mla.kv_prep: F16 cache and I64/I32 store indices required");
+      return Rejected("llmp.mla.kv_prep: matching F16/E4M3 cache and I64/I32 store indices required");
     }
-    if (cache->ne[0] != kd || cache->ne[2] != 1 || cache->ne[3] != 1 || ids->ne[0] <= 0 ||
-        ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) {
+    if (cache->ne[0] != expected_cache_ne0 || cache->ne[2] != 1 || cache->ne[3] != 1 ||
+        ids->ne[0] <= 0 || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) {
       return Rejected("llmp.mla.kv_prep: invalid owner cache or store index shape");
     }
-    if (cache->nb[0] != sizeof(ggml_fp16_t) ||
-        cache->nb[1] < static_cast<std::size_t>(kd) * sizeof(ggml_fp16_t) ||
-        cache->nb[1] % sizeof(ggml_fp16_t) != 0 || !Aligned(cache, sizeof(ggml_fp16_t)) ||
-        !Packed(ids) || !Aligned(ids, ggml_type_size(ids->type))) {
+    if (cache->nb[0] != elem_bytes ||
+        cache->nb[1] < static_cast<std::size_t>(expected_cache_ne0) * elem_bytes ||
+        cache->nb[1] % row_align != 0 || !Aligned(cache, row_align) || !Packed(ids) ||
+        !Aligned(ids, ggml_type_size(ids->type))) {
       return Rejected("llmp.mla.kv_prep: unaligned owner cache or store indices");
     }
     if (!Disjoint(cache, kva, false) || !Disjoint(cache, norm, false) ||

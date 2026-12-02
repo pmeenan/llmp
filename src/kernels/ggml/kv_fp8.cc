@@ -103,6 +103,68 @@ std::expected<void, KernelFailure> CheckFlashAttnVecFp8(const ggml_tensor* node)
   return {};
 }
 
+std::expected<void, KernelFailure> CheckFlashAttnMlaFp8(const ggml_tensor* node) {
+  if (node != nullptr && node->src[5] != nullptr) {
+    return Rejected("indexed KV rows are unsupported by FP8 MLA flash attention");
+  }
+  if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node)) {
+    return Rejected("not a bound flash_attn_ext node");
+  }
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* mask = node->src[3];
+  if (!Bound(q) || !Bound(k) || !Bound(v) || !Bound(mask) || node->src[4] != nullptr) {
+    return Rejected("FP8 MLA attention requires bound Q, K, V, mask and no sinks");
+  }
+  if (!IsF32(q) || !IsF32(node) || k->type != GGML_TYPE_I8 || v->type != GGML_TYPE_I8 ||
+      mask->type != GGML_TYPE_F16) {
+    return Rejected("FP8 MLA attention takes F32 Q, E4M3 (I8) K/V, F16 mask, and writes F32");
+  }
+  if (AnyEmpty({node, q, k, v, mask}) || !AllSane({node, q, k, v, mask})) {
+    return Rejected("FP8 MLA attention over an empty or unmeasurable tensor");
+  }
+  const bool shape_576 = q->ne[0] == 576 && k->ne[0] == 576 && v->ne[0] == 512;
+  const bool shape_320 = q->ne[0] == 320 && k->ne[0] == 320 && v->ne[0] == 256;
+  if (!shape_576 && !shape_320) {
+    return Rejected("FP8 MLA attention supports D576/512 and D320/256");
+  }
+  if (q->ne[1] < 1 || q->ne[1] > 4 || k->ne[2] != 1 || v->ne[2] != 1 || q->ne[3] != 1 ||
+      k->ne[3] != 1 || v->ne[3] != 1 || v->ne[1] != k->ne[1] || q->ne[2] <= 0 ||
+      q->ne[2] > 65535 || k->ne[1] <= 0 || static_cast<std::uint64_t>(k->ne[1]) > kInt32Max ||
+      node->ne[0] != v->ne[0] || node->ne[1] != q->ne[2] || node->ne[2] != q->ne[1] ||
+      node->ne[3] != 1) {
+    return Rejected("FP8 MLA attention shapes unsupported");
+  }
+  if (v->data != k->data || v->nb[0] != k->nb[0] || v->nb[1] != k->nb[1]) {
+    return Rejected("FP8 MLA attention requires V to be a prefix view of K");
+  }
+  if (mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+      mask->nb[0] != sizeof(ggml_fp16_t) || !Aligned(mask, sizeof(ggml_fp16_t)) ||
+      mask->nb[1] % sizeof(ggml_fp16_t) != 0) {
+    return Rejected("FP8 MLA attention requires F16 mask covering KV cells and query rows");
+  }
+  const float scale = ParamF32(node, 0);
+  if (!(scale > 0.0F) || !std::isfinite(scale) || ParamF32(node, 1) != 0.0F ||
+      ParamF32(node, 2) != 0.0F || node->op_params[3] != GGML_PREC_F32 ||
+      node->op_params[4] != 0) {
+    return Rejected("FP8 MLA attention requires positive finite scale, no ALiBi/softcap/sparse");
+  }
+  const std::uint64_t expected_cell_bytes =
+      MlaFp8CellBytes(static_cast<std::uint64_t>(v->ne[0]),
+                      static_cast<std::uint64_t>(q->ne[0] - v->ne[0]));
+  if (q->nb[0] != sizeof(float) || !Aligned(q, sizeof(float)) || q->nb[1] % sizeof(float) != 0 ||
+      q->nb[2] % sizeof(float) != 0 || k->nb[0] != 1 || !Aligned(k, 16) ||
+      k->nb[1] != expected_cell_bytes || !Packed(node) || !Aligned(node, 8)) {
+    return Rejected("FP8 MLA attention operand alignment or split-precision stride unsupported");
+  }
+  if (!AllCurrent({node, q, k, v, mask}) || Overlap(node, q) || Overlap(node, k) ||
+      Overlap(node, mask)) {
+    return Rejected("FP8 MLA attention operand stale or overlapping");
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckSetRowsFp8(const ggml_tensor* node) {
   if (node == nullptr || node->op != GGML_OP_SET_ROWS || !Bound(node)) {
     return Rejected("not a bound set_rows node");
@@ -123,7 +185,8 @@ std::expected<void, KernelFailure> CheckSetRowsFp8(const ggml_tensor* node) {
   }
   if (values->nb[0] != sizeof(float) || !ElementStrides(values) || !ElementStrides(ids) ||
       !Aligned(values, sizeof(float)) || !Aligned(ids, ggml_type_size(ids->type)) ||
-      node->nb[0] != 1 || !AllCurrent({node, values, ids})) {
+      node->nb[0] != 1 || node->nb[1] != static_cast<std::size_t>(node->ne[0]) ||
+      !AllCurrent({node, values, ids})) {
     return Rejected("FP8 set_rows strides, alignment or currency invalid");
   }
   if (Overlap(node, values) || Overlap(node, ids)) {
@@ -147,7 +210,10 @@ std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) 
     return Rejected("FP8 KV decode expects E4M3 (I8) source into F16 destination");
   }
   if (AnyEmpty({src, dst, node}) || !AllSane({src, dst, node}) ||
-      !ggml_are_same_shape(src, dst) || !ggml_is_contiguous(src) || !Packed(dst)) {
+      !ggml_are_same_shape(src, dst) || !ggml_is_contiguous(src) || src->nb[0] != 1 ||
+      src->nb[1] != static_cast<std::size_t>(src->ne[0]) ||
+      src->nb[2] != static_cast<std::size_t>(src->ne[0]) * static_cast<std::size_t>(src->ne[1]) ||
+      !Packed(dst)) {
     return Rejected("FP8 KV decode requires contiguous matching source and packed F16 destination");
   }
   if (!AllCurrent({src, dst, node}) || Overlap(dst, src)) {
@@ -159,6 +225,44 @@ std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) 
   }
   if (!Aligned(src, 2) || !Aligned(dst, 4)) {
     return Rejected("FP8 KV decode requires 2-byte aligned source and 4-byte aligned F16 output");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckMlaKvDecodeFp8F16(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_CPY || !Bound(node)) {
+    return Rejected("not a bound cpy node");
+  }
+  const ggml_tensor* src = node->src[0];
+  const ggml_tensor* dst = node->src[1];
+  if (!Bound(src) || !Bound(dst) || src->type != GGML_TYPE_I8 || dst->type != GGML_TYPE_F16 ||
+      node->type != GGML_TYPE_F16 || node->view_src != dst || node->view_offs != 0) {
+    return Rejected("MLA FP8 KV decode expects split-precision E4M3 (I8) source into F16 dst");
+  }
+  if (AnyEmpty({src, dst, node}) || !AllSane({src, dst, node}) ||
+      !ggml_are_same_shape(src, dst) || !Packed(dst) || src->ne[3] != 1) {
+    return Rejected("MLA FP8 KV decode requires matching shapes and packed F16 destination");
+  }
+  const std::uint64_t kd = static_cast<std::uint64_t>(src->ne[0]);
+  const bool single_3d =
+      src->ne[1] == 1 && src->ne[2] == 1 && src->nb[1] == kd && src->nb[2] > kd;
+  const bool is_2d = src->ne[2] == 1 && !single_3d;
+  const bool is_3d = src->ne[1] == 1 && src->ne[2] >= 1;
+  if (!is_2d && !is_3d) {
+    return Rejected("MLA FP8 KV decode expects [kd, cells] or [kd, 1, cells] layout");
+  }
+  const std::uint64_t cell_stride = is_2d ? src->nb[1] : src->nb[2];
+  const std::uint64_t cells = static_cast<std::uint64_t>(is_2d ? src->ne[1] : src->ne[2]);
+  const bool valid_geom =
+      (kd == 576 && cell_stride == MlaFp8CellBytes(512, 64)) ||
+      (kd == 320 && cell_stride == MlaFp8CellBytes(256, 64)) ||
+      (kd == 512 && cell_stride == MlaFp8CellBytes(512, 0)) ||
+      (kd == 256 && cell_stride == MlaFp8CellBytes(256, 0));
+  if (!valid_geom || src->nb[0] != 1 || cells == 0 || cells > static_cast<std::uint64_t>(kInt32Max)) {
+    return Rejected("MLA FP8 KV decode unsupported cell geometry or stride");
+  }
+  if (!Aligned(src, 16) || !Aligned(dst, 4) || !AllCurrent({src, dst, node}) || Overlap(dst, src)) {
+    return Rejected("MLA FP8 KV decode alignment, currency, or overlap check failed");
   }
   return {};
 }

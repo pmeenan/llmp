@@ -371,6 +371,7 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {kFlashAttnVecQ8Name, &Attention<&PlanFlashAttnVecQuant>},
     {kFlashAttnVecQ4Name, &Attention<&PlanFlashAttnVecQuant>},
     {kFlashAttnVecFp8Name, &Attention<&PlanFlashAttnVecFp8>},
+    {kFlashAttnMlaFp8Name, &Attention<&PlanFlashAttnMlaFp8>},
     {kAttentionF32, &First<&PlanAttentionF32>},
     {kAttentionF32D64, &First<&PlanAttentionF32D64>},
     {kAttentionF16KvD64, &First<&PlanAttentionF16KvD64>},

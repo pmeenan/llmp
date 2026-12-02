@@ -966,7 +966,8 @@ inline constexpr int kMlaKvPrepOwnersMax = 4;
 ggml_tensor* MlaKvPrep(ggml_context* context, ggml_tensor* kva, ggml_tensor* kv_a_norm,
                        ggml_tensor* positions, std::span<ggml_tensor* const> owner_pairs, float eps,
                        float rope_base, float freq_scale, float ext_factor, float attn_factor,
-                       float corr_lo, float corr_hi, bool neox, bool nope);
+                       float corr_lo, float corr_hi, bool neox, bool nope,
+                       std::int32_t qk_rope_dim = -1);
 std::expected<void, KernelFailure> CheckMlaKvPrep(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunMlaKvPrep(LaunchContext& launch, ggml_tensor* node);
 

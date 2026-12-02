@@ -2189,6 +2189,12 @@ LLMP_GGML_RECIPE(kFlashAttnVecFp8Name, llmp::ir::Primitive(llmp::ir::Op::kAttent
                  1, ([](ConstNodes n) { return CheckFlashAttnVecFp8(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return FlashAttnVecFp8(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kFlashAttnMlaFp8Name, llmp::ir::Primitive(llmp::ir::Op::kAttention),
+                 "MlaMmaSplitKernel<kFp8=true>: direct OCP E4M3 absorbed-MLA split-KV Tensor-Core "
+                 "decode attention for D 576/512 and D 320/256 (1..4 rows, V a prefix view of K)",
+                 1, ([](ConstNodes n) { return CheckFlashAttnMlaFp8(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return FlashAttnMlaFp8(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kSetRowsFp8Name, llmp::ir::Primitive(llmp::ir::Op::kCacheStore),
                  "SetRowsFp8Kernel: F32 rows quantized to OCP E4M3 (__NV_SATFINITE) and stored at "
                  "I32 or I64 row indices; 256 threads a block, no scratch",
@@ -2200,6 +2206,12 @@ LLMP_GGML_RECIPE(kKvDecodeFp8F16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert
                  "fp8x2-to-half2 conversion; 256 threads a block, no scratch",
                  1, ([](ConstNodes n) { return CheckKvDecodeFp8F16(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return KvDecodeFp8F16(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kMlaKvDecodeFp8F16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "MlaKvDecodeFp8F16Kernel: split-precision FP8 MLA latent cell (per-128-ch scaled "
+                 "E4M3 c_kv + exact F16 k_rope) unpacked to packed F16; no scratch",
+                 1, ([](ConstNodes n) { return CheckMlaKvDecodeFp8F16(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return MlaKvDecodeFp8F16(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(
     kRmsNormMulRopeScaledName, llmp::ir::Fused(llmp::ir::FusedKind::kRmsNormMulRope),

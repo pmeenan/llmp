@@ -28,8 +28,22 @@ namespace llmp::kernels::ggml {
 class LaunchContext;
 
 inline constexpr std::string_view kFlashAttnVecFp8Name = "llmp.flash_attn_ext.vec_fp8";
+inline constexpr std::string_view kFlashAttnMlaFp8Name = "llmp.flash_attn_ext.mla_fp8";
 inline constexpr std::string_view kSetRowsFp8Name = "llmp.set_rows.fp8";
 inline constexpr std::string_view kKvDecodeFp8F16Name = "llmp.kv_decode.fp8_f16";
+inline constexpr std::string_view kMlaKvDecodeFp8F16Name = "llmp.mla.kv_decode_fp8_f16";
+
+// 16B-aligned split-precision FP8 latent MLA cell stride:
+//   [0, kv_lora):                    c_kv as OCP E4M3 (per-128-ch F32 scale)
+//   [kv_lora, kv_lora + 2*rope):     k_rope as exact IEEE F16
+//   [+2*rope, +4*(kv_lora/128)):     per-128-ch F32 scales for c_kv
+// Rounded up to a multiple of 16 bytes for cp.async.cg alignment
+// (656 B for D=576/512; 400 B for D=320/256; 528 B for NoPE 512; 272 B for NoPE 256).
+constexpr std::uint64_t MlaFp8CellBytes(std::uint64_t kv_lora, std::uint64_t rope) {
+  const std::uint64_t blocks = kv_lora / 128;
+  const std::uint64_t raw = kv_lora + (2 * rope) + (4 * blocks);
+  return (raw + 15) / 16 * 16;
+}
 
 struct FlashAttnFp8Plan {
   std::uint32_t splits = 1;
@@ -43,11 +57,19 @@ std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnVecFp8(const LaunchCont
                                                                 const ggml_tensor* node);
 std::expected<void, KernelFailure> FlashAttnVecFp8(LaunchContext& launch, ggml_tensor* node);
 
+std::expected<void, KernelFailure> CheckFlashAttnMlaFp8(const ggml_tensor* node);
+std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnMlaFp8(const LaunchContext& launch,
+                                                                const ggml_tensor* node);
+std::expected<void, KernelFailure> FlashAttnMlaFp8(LaunchContext& launch, ggml_tensor* node);
+
 std::expected<void, KernelFailure> CheckSetRowsFp8(const ggml_tensor* node);
 std::expected<void, KernelFailure> SetRowsFp8(LaunchContext& launch, ggml_tensor* node);
 
 std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node);
 std::expected<void, KernelFailure> KvDecodeFp8F16(LaunchContext& launch, ggml_tensor* node);
+
+std::expected<void, KernelFailure> CheckMlaKvDecodeFp8F16(const ggml_tensor* node);
+std::expected<void, KernelFailure> MlaKvDecodeFp8F16(LaunchContext& launch, ggml_tensor* node);
 
 }  // namespace llmp::kernels::ggml
 

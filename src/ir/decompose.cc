@@ -3671,12 +3671,28 @@ Outputs DecomposeMlaKvPrep(D& d, const ParamBytes& params) {
     return {};
   }
   std::uint64_t total_owner_rows = 0;
+  const format::Encoding cache_enc = d.t(d.s(3)).format.encoding;
+  if (!d.check(cache_enc == format::Encoding::kF16 || cache_enc == format::Encoding::kF8E4M3,
+               GraphError::kShape, "F16 or FP8 latent KV cache")) {
+    return {};
+  }
+  const bool is_fp8 = cache_enc == format::Encoding::kF8E4M3;
+  if (is_fp8 && !d.check(p.kv_lora_rank % 128 == 0 && p.qk_rope_dim % 8 == 0, GraphError::kShape,
+                         "FP8 latent KV cache requires kv_lora_rank % 128 == 0 and qk_rope_dim % 8 == 0")) {
+    return {};
+  }
+  const std::uint64_t expected_ne0 =
+      is_fp8 ? (((std::uint64_t{p.kv_lora_rank} + (2 * std::uint64_t{p.qk_rope_dim}) +
+                  (4 * (std::uint64_t{p.kv_lora_rank} / 128)) + 15) /
+                 16) *
+                16)
+             : kd;
   for (std::size_t o = 0; o < owners; ++o) {
     const TensorDesc cache_t = d.t(d.s(3 + (2 * o)));
     const TensorDesc store_t = d.t(d.s(4 + (2 * o)));
-    if (!d.check(cache_t.format.encoding == format::Encoding::kF16 && cache_t.ne(0) == kd &&
+    if (!d.check(cache_t.format.encoding == cache_enc && cache_t.ne(0) == expected_ne0 &&
                      cache_t.ne(2) == 1 && cache_t.ne(3) == 1,
-                 GraphError::kShape, "F16 latent KV cache [kd, cells]") ||
+                 GraphError::kShape, "F16/FP8 latent KV cache [cell_elems, cells]") ||
         !d.check((store_t.format.encoding == format::Encoding::kI64 ||
                   store_t.format.encoding == format::Encoding::kI32) &&
                      store_t.ne(0) > 0 && store_t.ne(1) == 1 && store_t.ne(2) == 1 &&
@@ -3737,7 +3753,15 @@ Outputs DecomposeMlaKvPrep(D& d, const ParamBytes& params) {
         b.View(k_rows, S(kd, seg_rows),
                Nb{k_desc.nb[0], k_desc.nb[1], k_desc.nb[1] * seg_rows, k_desc.nb[1] * seg_rows},
                row_offset * k_desc.nb[1]);
-    b.CacheStore(cache, slice, store);
+    if (is_fp8) {
+      const TensorDesc cache_t = d.t(cache);
+      const TensorId cache_view =
+          b.View(cache, S(kd, cache_t.ne(1)),
+                 Nb{1, expected_ne0, expected_ne0 * cache_t.ne(1), expected_ne0 * cache_t.ne(1)}, 0);
+      b.CacheStore(cache_view, slice, store);
+    } else {
+      b.CacheStore(cache, slice, store);
+    }
     row_offset += seg_rows;
   }
   return One(b.View(kv_a_norm, S(1), Nb{4, 4, 4, 4}, 0));

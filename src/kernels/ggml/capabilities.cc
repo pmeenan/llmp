@@ -4220,12 +4220,24 @@ bool AcceptsMlaKvPrep(const ex::CapabilityQuery& q) {
     return false;
   std::uint64_t total_owner_rows = 0;
   std::uint8_t owners = 0;
+  Encoding cache_enc = Encoding::kF16;
+  std::uint64_t expected_cache_ne0 = kd;
   for (std::uint8_t o = 0; o < ir::kMlaKvPrepOwnersMax; ++o) {
     const auto* cache = Operand(q, static_cast<std::uint8_t>(3U + (2U * o)));
     const auto* ids = Operand(q, static_cast<std::uint8_t>(4U + (2U * o)));
     if (cache == nullptr && ids == nullptr) break;
     if (cache == nullptr || ids == nullptr) return false;
-    if (cache->encoding != Encoding::kF16 || cache->layout != Layout::kDense || cache->ne[0] != kd ||
+    if (o == 0) {
+      if (cache->encoding != Encoding::kF16 && cache->encoding != Encoding::kF8E4M3) return false;
+      cache_enc = cache->encoding;
+      if (cache_enc == Encoding::kF8E4M3) {
+        if (p->kv_lora_rank % 128 != 0 || p->qk_rope_dim % 8 != 0) return false;
+        expected_cache_ne0 = MlaFp8CellBytes(p->kv_lora_rank, p->qk_rope_dim);
+      }
+    } else if (cache->encoding != cache_enc) {
+      return false;
+    }
+    if (cache->layout != Layout::kDense || cache->ne[0] != expected_cache_ne0 ||
         cache->ne[1] == 0 || cache->ne[2] != 1 || cache->ne[3] != 1)
       return false;
     if ((ids->encoding != Encoding::kI64 && ids->encoding != Encoding::kI32) ||
@@ -6452,13 +6464,74 @@ bool AcceptsFp8Attention(const ex::CapabilityQuery& q) {
   }
   return !sinks || sinks->ne == std::array<std::uint64_t, 4>{qo->ne[2], 1, 1, 1};
 }
-bool AcceptsFp8Store(const ex::CapabilityQuery& q) { return Built(q) && q.k > 0; }
+bool AcceptsFp8Store(const ex::CapabilityQuery& q) {
+  if (!Built(q) || q.k == 0) return false;
+  const auto* dst = Operand(q, 0);
+  if (dst && dst->memory && (dst->memory->nb[0] != 1 || dst->memory->nb[1] != dst->ne[0])) {
+    return false;
+  }
+  return true;
+}
+bool AcceptsMlaFp8Attention(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::AttnParams>(q);
+  const auto* query = Operand(q, 0);
+  const auto* key = Operand(q, 1);
+  const auto* value = Operand(q, 2);
+  const auto* mask = Operand(q, 3);
+  const bool wide = q.k == 576 && q.n == 512;
+  const bool narrow = q.k == 320 && q.n == 256;
+  if (!Built(q) || q.arch < 80 || !(wide || narrow) || !p || !query || !key || !value || !mask ||
+      Operand(q, 4) != nullptr || p->sparse_any || p->n_kv_max != 0 || p->softcap != 0 ||
+      p->max_bias != 0 || p->accumulate != ir::Accumulate::kF32 || !std::isfinite(p->scale) ||
+      p->scale <= 0)
+    return false;
+  if (query->ne[1] < 1 || query->ne[1] > 4 || key->ne[2] != 1 || value->ne[2] != 1 ||
+      query->ne[3] != 1 || key->ne[3] != 1 || value->ne[3] != 1)
+    return false;
+  const std::uint64_t head = wide ? 576 : 320;
+  const std::uint64_t width = wide ? 512 : 256;
+  const std::uint64_t cell_bytes = MlaFp8CellBytes(width, head - width);
+  if (!key->memory || !value->memory || !key->memory->is_view || !value->memory->is_view ||
+      key->memory->nb[1] != value->memory->nb[1] ||
+      key->memory->view_offset != value->memory->view_offset || key->memory->nb[1] != cell_bytes)
+    return false;
+  return query->ne[0] == head && key->ne[0] == head && value->ne[0] == width &&
+         value->ne[1] == key->ne[1] && query->ne[2] > 0 && query->ne[2] <= 65535 &&
+         key->ne[1] > 0 && key->ne[1] <= INT32_MAX && mask->ne[0] >= key->ne[1] &&
+         mask->ne[1] >= query->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1;
+}
 bool AcceptsFp8KvDecode(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
   const auto* src = Operand(q, 0);
   if (!src || src->ne[0] == 0) return true;
+  if (src->memory) {
+    // Reject non-contiguous split-precision MLA views (including single-cell views where
+    // ne[1] == 1 && ne[2] == 1; handled by llmp.mla.kv_decode_fp8_f16).
+    const std::uint64_t s1 = src->ne[0];
+    const std::uint64_t s2 = s1 * src->ne[1];
+    if (src->memory->nb[0] != 1 || src->memory->nb[1] != s1 || src->memory->nb[2] != s2)
+      return false;
+  }
   const std::uint64_t n = src->ne[0] * src->ne[1] * src->ne[2] * src->ne[3];
   return n > 0 && n % 2 == 0 && n <= INT32_MAX;
+}
+bool AcceptsMlaFp8KvDecode(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto* src = Operand(q, 0);
+  if (!src || !src->memory || src->memory->nb[0] != 1 || src->ne[3] != 1) return false;
+  const std::uint64_t kd = src->ne[0];
+  const bool single_3d =
+      src->ne[1] == 1 && src->ne[2] == 1 && src->memory->nb[1] == kd && src->memory->nb[2] > kd;
+  const bool is_2d = src->ne[2] == 1 && !single_3d;
+  const bool is_3d = src->ne[1] == 1 && src->ne[2] >= 1;
+  if (!is_2d && !is_3d) return false;
+  const std::uint64_t cell_stride = is_2d ? src->memory->nb[1] : src->memory->nb[2];
+  const std::uint64_t cells = is_2d ? src->ne[1] : src->ne[2];
+  if (cells == 0 || cells > INT32_MAX) return false;
+  return (kd == 576 && cell_stride == MlaFp8CellBytes(512, 64)) ||
+         (kd == 320 && cell_stride == MlaFp8CellBytes(256, 64)) ||
+         (kd == 512 && cell_stride == MlaFp8CellBytes(512, 0)) ||
+         (kd == 256 && cell_stride == MlaFp8CellBytes(256, 0));
 }
 bool AcceptsQuantStore(const ex::CapabilityQuery& q) { return Built(q) && q.k >= 32; }
 bool AcceptsQuantRopeStore(const ex::CapabilityQuery& q) {
@@ -7687,10 +7760,17 @@ const std::array kEntries = {
           Cap(P(Op::kAttention), kFp8Attention, &AcceptsFp8Attention, false),
           "; selectable for the build's SASS architectures at head size 64, 128, 256 or 512, "
           "with optional softcap and F32 sinks"},
+    Entry{kFlashAttnMlaFp8Name,
+          Cap(P(Op::kAttention), kFp8Attention, &AcceptsMlaFp8Attention, false),
+          "; selectable on Ampere+ for absorbed-MLA D576/512 and D320/256 E4M3 KV decode "
+          "(1..4 rows, V a prefix view of K)"},
     Entry{kSetRowsFp8Name, Cap(P(Op::kCacheStore), kFp8Store, &AcceptsFp8Store, true),
           "; selectable for the build's SASS architectures, F32 rows into E4M3 KV cache"},
     Entry{kKvDecodeFp8F16Name, Cap(P(Op::kConvert), kFp8KvDecode, &AcceptsFp8KvDecode, true),
           "; selectable for the build's SASS architectures, contiguous E4M3 KV cache to F16"},
+    Entry{kMlaKvDecodeFp8F16Name, Cap(P(Op::kConvert), kFp8KvDecode, &AcceptsMlaFp8KvDecode, true),
+          "; selectable for the build's SASS architectures, split-precision FP8 MLA latent cell "
+          "(per-128-ch scaled E4M3 c_kv + exact F16 k_rope) unpacked to F16"},
 };
 
 const std::array<CapabilityDeclaration, kEntries.size()> kDeclarations = [] {
