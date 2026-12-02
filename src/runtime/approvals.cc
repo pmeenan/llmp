@@ -3603,7 +3603,7 @@ constexpr std::array kApprovals{
              .spec = "0c9c8d335b089672189092d6ce3e336b058c23cb96a7c1be01e0852d965add04",
              .max_context = 262144,
              .max_slots = kAnyOwners,
-             .policy = ApprovedPolicy::kNone,
+             .policy = ApprovedPolicy::kMappingOrNone,
              .target = "qwen3.8-flash-next-modelopt",
              .mapping = &spec::mappings::Qwen38MtpMapping,
              .performance = PerformanceStatus::kSlower},

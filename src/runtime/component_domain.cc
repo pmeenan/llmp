@@ -63,21 +63,41 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
       verify = std::max(verify, std::uint64_t{draft.max_depth} + 1);
     if (verify > UINT32_MAX) return Error("setup verify rows overflow");
   }
+  const auto has_indexed_attention = [](const model::StateLayoutDerived& state) {
+    return std::ranges::any_of(state.items, [](const auto& item) {
+      return item.contract.kind == model::StateKind::kIndex ||
+             item.contract.kind == model::StateKind::kBlockKeys;
+    });
+  };
+  const auto wants_dense_qsa = [&](std::size_t stage) {
+    return has_indexed_attention(layouts[stage]) &&
+           layouts[stage].context > std::max<std::uint32_t>(read_align, 2048U);
+  };
   // Reserve the actual representation bound before filling: two owner
   // frontiers, prompt/decode in both output modes, then complete draft frontiers.
   // The ordinary construction payment owns this schedule inventory. Explicit
   // diagnostic entries add exactly their separately prepaid vector capacity.
+  const bool target_dense = wants_dense_qsa(0);
   std::size_t capacity = 8 + ((mode.drafters.empty() && mode.history_depth == 0) ? 0U : 4U) +
                          (injected_prompts ? 4U : 0U) +
                          (hidden_prompts && injected_prompts ? 2U : 0U) +
-                         (device_sampling ? 4U : 0U) + (side_steps ? 4U : 0U);
+                         (device_sampling ? 4U : 0U) + (side_steps ? 4U : 0U) +
+                         (target_dense
+                              ? (4U + ((mode.drafters.empty() && mode.history_depth == 0) ? 0U : 4U) +
+                                 (device_sampling ? 4U : 0U))
+                              : 0U);
   for (const auto& draft : mode.drafters) {
-    std::size_t extra = std::size_t{4} + (draft.catch_up ? 8U : 0U);
+    const bool draft_dense = wants_dense_qsa(draft.stage);
+    std::size_t extra =
+        std::size_t{4} + (draft_dense ? 4U : 0U) + (draft.catch_up ? 8U : 0U);
     if (draft.catch_up && verify > 1) {
       const auto v = static_cast<std::size_t>(verify);
       std::size_t pairs = 0;
-      if (__builtin_mul_overflow(v, v, &pairs) || __builtin_add_overflow(extra, v, &extra) ||
-          __builtin_add_overflow(extra, pairs, &extra))
+      std::size_t catchup_shapes = 0;
+      if (__builtin_mul_overflow(v, v, &pairs) ||
+          __builtin_add_overflow(v, pairs, &catchup_shapes) ||
+          (draft_dense && __builtin_mul_overflow(catchup_shapes, std::size_t{2}, &catchup_shapes)) ||
+          __builtin_add_overflow(extra, catchup_shapes, &extra))
         return Error("setup shape capacity overflows");
     }
     if (__builtin_add_overflow(capacity, extra, &capacity))
@@ -90,7 +110,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   const auto add = [&](std::uint16_t stage, planner::Phase phase, std::uint32_t wanted_owners,
                        std::uint32_t rows, std::uint32_t outputs, bool greedy, bool hidden = false,
                        bool injected = false, bool sampled = false, bool hidden_logits = false,
-                       bool packed = false) -> std::expected<void, std::string> {
+                       bool packed = false, bool dense_past = false) -> std::expected<void, std::string> {
     const auto& state = layouts[stage];
     const auto& caps = batching[stage];
     if (rows == 0 || rows > state.max_rows ||
@@ -118,7 +138,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
       work.push_back({.slot = i,
                       .stage = stage,
                       .phase = phase,
-                      .past = packed ? 0U : state.context - rows,
+                      .past = (packed || dense_past) ? 0U : state.context - rows,
                       .rows = rows,
                       .outputs = outputs,
                       .want_head = outputs != 0,
@@ -199,21 +219,43 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
           return Error(result.error());
       if (auto result = add(0, planner::Phase::kDecode, width, 1, 1, greedy); !result)
         return Error(result.error());
+      if (target_dense)
+        if (auto result = add(0, planner::Phase::kDecode, width, 1, 1, greedy, false, false, false,
+                              false, false, true);
+            !result)
+          return Error(result.error());
       // The device sampler's plain decode (T6a-2).
-      if (greedy && device_sampling)
+      if (greedy && device_sampling) {
         if (auto result = add(0, planner::Phase::kDecode, width, 1, 1, true, false, false, true);
             !result)
           return Error(result.error());
+        if (target_dense)
+          if (auto result = add(0, planner::Phase::kDecode, width, 1, 1, true, false, false, true,
+                                false, false, true);
+              !result)
+            return Error(result.error());
+      }
       if (verify != 0) {
         const auto rows = static_cast<std::uint32_t>(verify);
         if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, greedy); !result)
           return Error(result.error());
+        if (target_dense)
+          if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, greedy, false, false,
+                                false, false, false, true);
+              !result)
+            return Error(result.error());
         // A sampled verify's draws (SampSpec).
-        if (greedy && device_sampling)
+        if (greedy && device_sampling) {
           if (auto result =
                   add(0, planner::Phase::kVerify, width, rows, rows, true, false, false, true);
               !result)
             return Error(result.error());
+          if (target_dense)
+            if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, true, false, false,
+                                  true, false, false, true);
+                !result)
+              return Error(result.error());
+        }
       }
       for (const auto& draft : mode.drafters) {
         const bool block = draft.shape == engine::DrafterSpec::Shape::kBlock;
@@ -222,6 +264,12 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
                               block ? draft.max_depth : 1U, draft.device_tokens && greedy);
             !result)
           return Error(result.error());
+        if (wants_dense_qsa(draft.stage))
+          if (auto result = add(draft.stage, planner::Phase::kDraft, width, rows,
+                                block ? draft.max_depth : 1U, draft.device_tokens && greedy, false,
+                                false, false, false, false, true);
+              !result)
+            return Error(result.error());
         if (draft.catch_up) {
           for (const auto caught :
                {static_cast<std::uint32_t>(verify), layouts[draft.stage].max_rows}) {
@@ -237,16 +285,24 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   }
   // Pre-build catch-up draft shapes across all accepted-row counts (1..verify)
   // for width 1 and heterogeneous width-2 pairs (r0, r1) so live MTP catch-up
-  // waves never incur CPU plan-compilation misses.
+  // waves never incur CPU plan-compilation misses. For indexed-attention
+  // drafters (QSA) with context > 2048, emit both sparse (context - rows) and
+  // dense (past = 0, read_cells = read_align) shapes.
   if (verify > 1) {
     const auto max_r = static_cast<std::uint32_t>(verify);
     for (const auto& draft : mode.drafters) {
       if (!draft.catch_up) continue;
+      const bool draft_dense = wants_dense_qsa(draft.stage);
       for (std::uint32_t r0 = 1; r0 <= max_r; ++r0) {
         if (auto result =
                 add(draft.stage, planner::Phase::kDraft, 1U, r0, 1U, draft.device_tokens);
             !result)
           return Error(result.error());
+        if (draft_dense)
+          if (auto result = add(draft.stage, planner::Phase::kDraft, 1U, r0, 1U,
+                                draft.device_tokens, false, false, false, false, false, true);
+              !result)
+            return Error(result.error());
       }
       const auto& state = layouts[draft.stage];
       const auto& caps = batching[draft.stage];
@@ -266,34 +322,37 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
                  (r0 > caps.max_segment_rows || r1 > caps.max_segment_rows)) ||
                 (caps.max_step_rows != 0 && std::uint64_t{r0} + r1 > caps.max_step_rows))
               continue;
-            const std::array<engine::PendingWork, 2> work{{
-                {.slot = 0,
-                 .stage = draft.stage,
-                 .phase = planner::Phase::kDraft,
-                 .past = state.context - r0,
-                 .rows = r0,
-                 .outputs = 1U,
-                 .want_head = true,
-                 .greedy = draft.device_tokens,
-                 .row_invariant = false},
-                {.slot = 1,
-                 .stage = draft.stage,
-                 .phase = planner::Phase::kDraft,
-                 .past = state.context - r1,
-                 .rows = r1,
-                 .outputs = 1U,
-                 .want_head = true,
-                 .greedy = draft.device_tokens,
-                 .row_invariant = false},
-            }};
-            auto composed = composer->Compose(work);
-            if (!composed.refused.empty()) return Error(composed.refused.front().second);
-            for (auto& step : composed.steps) {
-              if (explicit_domain)
-                if (auto checked = explicit_domain->CheckShape(step.shape); !checked)
-                  return Error(checked.error());
-              if (std::ranges::find(shapes, step.shape) == shapes.end())
-                shapes.push_back(std::move(step.shape));
+            for (const bool dense_past : {false, true}) {
+              if (dense_past && !draft_dense) continue;
+              const std::array<engine::PendingWork, 2> work{{
+                  {.slot = 0,
+                   .stage = draft.stage,
+                   .phase = planner::Phase::kDraft,
+                   .past = dense_past ? 0U : state.context - r0,
+                   .rows = r0,
+                   .outputs = 1U,
+                   .want_head = true,
+                   .greedy = draft.device_tokens,
+                   .row_invariant = false},
+                  {.slot = 1,
+                   .stage = draft.stage,
+                   .phase = planner::Phase::kDraft,
+                   .past = dense_past ? 0U : state.context - r1,
+                   .rows = r1,
+                   .outputs = 1U,
+                   .want_head = true,
+                   .greedy = draft.device_tokens,
+                   .row_invariant = false},
+              }};
+              auto composed = composer->Compose(work);
+              if (!composed.refused.empty()) return Error(composed.refused.front().second);
+              for (auto& step : composed.steps) {
+                if (explicit_domain)
+                  if (auto checked = explicit_domain->CheckShape(step.shape); !checked)
+                    return Error(checked.error());
+                if (std::ranges::find(shapes, step.shape) == shapes.end())
+                  shapes.push_back(std::move(step.shape));
+              }
             }
           }
         }

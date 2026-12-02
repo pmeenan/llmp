@@ -378,6 +378,7 @@ constexpr ServingRecipe kServing{.family = "Qwen3.8",
                                  .default_shared_wave_depth = 0,
                                  .default_draft_wave_max = 2,
                                  .default_wave_read_align = 2048,
+                                 .default_wave_read_buckets = 4,
 
                                  .frozen_host_masks = false};
 
@@ -882,7 +883,8 @@ constexpr auto kMtpParams = Concat(
 // QSA layer's and MoE's fast forms (its experts in the scale-atom layout).
 constexpr std::array kMtpPolicies = {
     PolicyRule{.text = "max_decode_rows 16\n"
-                       "enable owner_row_invariant\n"},
+                       "enable owner_row_invariant\n",
+               .common_read = true},
 };
 
 constexpr std::array kMtpReads = {

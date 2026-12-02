@@ -1495,7 +1495,9 @@ Status ModelRunner::PrepareCommit(std::uint32_t slot, std::uint16_t stage, std::
       },
       0);
   if (!copies) return Error(copies.error());
+  const std::uint32_t commit_bit = 1U << static_cast<unsigned>(pl::Phase::kCommit);
   const bool capture =
+      (config_.capture_phases & config_.automatic_capture_phases & commit_bit) != 0 &&
       (*entry)->runs[0].CaptureDue(programs_.runs().graphs()) && plans_.ChargeGraph(**entry);
   prepared_commits_[at] = {.plan = *entry, .copies = std::move(*copies), .capture = capture};
   return {};
@@ -1844,17 +1846,27 @@ std::vector<std::uint64_t> ModelRunner::Residues(const pl::StepShape& shape) con
   const auto residue = [alignment](std::uint64_t address) {
     return alignment != 0 ? address % alignment : address;
   };
+  const bool has_commits =
+      shape.stage < commit_places_.size() && !commit_places_[shape.stage].empty();
+  const std::uint64_t commit_align = alignment != 0 ? std::min<std::uint64_t>(alignment, 256) : 0;
   std::vector<std::uint64_t> out;
   for (const pl::Segment& s : shape.segments) {
     if (s.slot >= slots_.slots()) return {};
     for (std::size_t stage = 0; stage < slots_.stages(); ++stage)
       out.push_back(residue(slots_.live(s.slot, stage).base(0)));
-    // An owner's rows of each commit buffer (AddressesFor's save).
-    for (const auto& places : commit_places_)
-      for (const CommitPlace& place : places)
-        out.push_back(
-            residue(commit_saves_.base + place.offset +
-                    (std::uint64_t{s.slot} * config_.max_verify_rows * place.buffer.row_bytes)));
+    // An owner's rows of each commit buffer (AddressesFor's save): only
+    // verify/commit phases and verify-origin segments in mixed waves touch
+    // commit_saves_, and commit rows require 256-byte alignment rather than
+    // full VMM extent alignment.
+    if (has_commits && (shape.phase == pl::Phase::kVerify || shape.phase == pl::Phase::kCommit ||
+                        s.origin_phase == pl::Phase::kVerify)) {
+      for (const CommitPlace& place : commit_places_[shape.stage]) {
+        const std::uint64_t addr =
+            commit_saves_.base + place.offset +
+            (std::uint64_t{s.slot} * config_.max_verify_rows * place.buffer.row_bytes);
+        out.push_back(commit_align != 0 ? addr % commit_align : addr);
+      }
+    }
   }
   return out;
 }

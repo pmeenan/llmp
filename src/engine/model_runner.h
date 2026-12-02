@@ -198,11 +198,11 @@ struct RunnerConfig {
   // Graphs on (D-090). capture_phases permits recording in each phase
   // (bit 1 << Phase), including an explicit hint or first-use experiment.
   bool graphs = true;
-  std::uint32_t capture_phases = 0x1F;
+  std::uint32_t capture_phases = 0x3F;
   // Within permitted phases, capture automatically on a shape's second use.
   // Turning this off leaves explicit repeat/future hints eligible. Production
   // prefill uses hints so arbitrary recurring chunks need not create graphs.
-  std::uint32_t automatic_capture_phases = 0x1F;
+  std::uint32_t automatic_capture_phases = 0x3F;
   // Internal experiment: eligible phases may record beside their first eager
   // run. Still subject to capture_phases, graph payment and program capability;
   // zero preserves D-090. This never records before the warm eager execution.
