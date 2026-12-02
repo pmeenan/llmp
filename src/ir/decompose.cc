@@ -1347,6 +1347,16 @@ Outputs DecomposeRelu2(D& d, const ParamBytes& /*params*/) {
   return One(b.Mul(r, r));
 }
 
+Outputs DecomposeMatMulRelu2(D& d, const ParamBytes& /*params*/) {
+  if (!d.need(2, 2)) {
+    return {};
+  }
+  Builder& b = d.b();
+  const TensorId u = b.MatMul(d.s(0), d.s(1));
+  const TensorId r = b.Unary(u, UnaryFn::kRelu);
+  return One(b.Mul(r, r));
+}
+
 Outputs DecomposeL2Clip(D& d, const ParamBytes& params) {
   if (!d.need(1, 1)) {
     return {};

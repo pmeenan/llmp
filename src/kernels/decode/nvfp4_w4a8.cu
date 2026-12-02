@@ -132,6 +132,7 @@ struct KernelArgs {
   std::uint64_t y_stride = 0;
   const float* c = nullptr;
   std::uint64_t c_stride = 0;
+  bool relu2 = false;
   std::uint8_t glu = 0;
   float limit = 0.0f;
 };
@@ -389,6 +390,9 @@ __global__ void __launch_bounds__(kWarps * 32) W4A8Kernel(const KernelArgs a) {
           if (a.c != nullptr) {
             out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]]);
           }
+          if (a.relu2) {
+            out = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
+          }
         }
         a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;
       }
@@ -553,6 +557,7 @@ Status RunNvfp4W4A8(const Product& p, W4A8Input input, Stream stream, bool quant
   a.y_stride = p.y_stride;
   a.c = p.c;
   a.c_stride = p.c_stride;
+  a.relu2 = p.relu2;
   return LaunchAll<1>(a, layout == format::Layout::kScaleAtoms, op->k, s);
 }
 

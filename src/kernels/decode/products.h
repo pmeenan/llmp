@@ -160,6 +160,8 @@ struct Product {
   void* y_bf16 = nullptr;
   // F12-MLX-SPEED: D-126 gated single-part BF16 input rounding in RunVector.
   bool bf16_input_truncation = false;
+  // kVectorRelu2: bit-exact max(out, 0)^2 epilogue in registers before storing y.
+  bool relu2 = false;
 };
 
 // The scratch an act-order product takes: rows · K F32 (a GLU's twice; a

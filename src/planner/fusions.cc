@@ -5926,7 +5926,8 @@ std::optional<GroupedProduct> GroupedProductOf(const ir::Graph& g, NodeId produc
   // asks of every product, most of which are no grouped product (F16).
   const auto input_id = made(product.src[1]);
   const auto weight_id = made(product.src[0]);
-  if (!is(input_id, Op::kPermute) || !is(weight_id, Op::kReshape) ||
+  const bool direct_3d = is(weight_id, Op::kWeight);
+  if (!is(input_id, Op::kPermute) || (!direct_3d && !is(weight_id, Op::kReshape)) ||
       g.node(input_id).Params<ir::PermuteParams>().axes != swap)
     return std::nullopt;
   const auto output_id = only(product.out[0]);
@@ -5934,50 +5935,62 @@ std::optional<GroupedProduct> GroupedProductOf(const ir::Graph& g, NodeId produc
   const auto& output = g.node(*output_id);
   if (output.Params<ir::PermuteParams>().axes != swap || only(product.src[1]) != product_id)
     return std::nullopt;
-  const auto assembly = only(output.out[0]);
-  if (!assembly || !is(*assembly, Op::kCont)) return std::nullopt;
+  const auto consumer = only(output.out[0]);
+  if (!consumer || (!is(*consumer, Op::kCont) && !is(*consumer, Op::kConcat))) return std::nullopt;
+  const bool has_cont = is(*consumer, Op::kCont);
   const auto x = g.node(input_id).src[0];
   const auto w = product.src[0];
-  const auto leaf = g.node(weight_id).src[0];
+  const auto leaf = direct_3d ? w : g.node(weight_id).src[0];
   const auto& original = g.tensor(leaf);
   const auto& grouped = g.tensor(w);
   const auto& input = g.tensor(x);
-  const auto& packed = g.tensor(g.node(*assembly).out[0]);
   const auto* reference = std::get_if<ir::WeightRef>(&original.binding);
   if (!reference || reference->expert_array ||
       g.tensor(product.out[0]).format.encoding != Encoding::kF32 ||
-      g.tensor(output.out[0]).format.encoding != Encoding::kF32 ||
-      packed.format.encoding != Encoding::kF32 || !is(made(leaf), Op::kWeight) ||
-      original.is_view() || original.format.shape.rank != 2 || original.format.stacked != 1 ||
+      g.tensor(output.out[0]).format.encoding != Encoding::kF32 || !is(made(leaf), Op::kWeight) ||
+      original.is_view() || original.format.stacked != 1 ||
       original.format.layout != format::Layout::kGgmlBlocks || grouped.view_offset != 0 ||
       grouped.format.shape.rank != 3 || grouped.ne(3) != 1 || grouped.ne(0) != original.ne(0) ||
-      grouped.ne(2) < 2 || original.ne(1) / grouped.ne(2) != grouped.ne(1) ||
-      original.ne(1) % grouped.ne(2) != 0 || !ir::IsContiguous(grouped) ||
-      input.format.encoding != Encoding::kF32 || !ir::IsContiguous(input) ||
+      grouped.ne(2) < 2 || !ir::IsContiguous(grouped) ||
+      (direct_3d ? (original.format.shape.rank != 3 || original.ne(1) != grouped.ne(1) ||
+                    original.ne(2) != grouped.ne(2))
+                 : (original.format.shape.rank != 2 ||
+                    original.ne(1) / grouped.ne(2) != grouped.ne(1) ||
+                    original.ne(1) % grouped.ne(2) != 0)) ||
+      input.format.encoding != Encoding::kF32 || input.format.layout != format::Layout::kDense ||
+      input.nb[0] != sizeof(float) || input.nb[1] % sizeof(float) != 0 ||
+      input.nb[2] % sizeof(float) != 0 || input.nb[1] < sizeof(float) * grouped.ne(0) ||
       input.ne(0) != grouped.ne(0) || input.ne(1) != grouped.ne(2) || input.ne(3) != 1 ||
-      packed.ne(3) != 1 ||
-      ((packed.ne(0) != original.ne(1) || packed.ne(1) != input.ne(2) || packed.ne(2) != 1) &&
-       (packed.ne(0) != grouped.ne(1) || packed.ne(1) != grouped.ne(2) ||
-        packed.ne(2) != input.ne(2))) ||
       product.component != g.node(weight_id).component ||
       product.component != g.node(made(leaf)).component ||
       product.component != g.node(input_id).component || product.component != output.component ||
-      product.component != g.node(*assembly).component || !Unwritten(g, input_id, *output_id, x))
+      !Unwritten(g, input_id, *output_id, x))
     return std::nullopt;
+  if (has_cont) {
+    const auto& packed = g.tensor(g.node(*consumer).out[0]);
+    const std::uint64_t flat_n = grouped.ne(1) * grouped.ne(2);
+    if (packed.format.encoding != Encoding::kF32 || packed.ne(3) != 1 ||
+        ((packed.ne(0) != flat_n || packed.ne(1) != input.ne(2) || packed.ne(2) != 1) &&
+         (packed.ne(0) != grouped.ne(1) || packed.ne(1) != grouped.ne(2) ||
+          packed.ne(2) != input.ne(2))) ||
+        product.component != g.node(*consumer).component)
+      return std::nullopt;
+  }
   const auto parts = format::PartsOf(original.format);
   if (!parts || parts->size() != 1 || (*parts)[0].role != format::PartRole::kData)
     return std::nullopt;
   return GroupedProduct{.product = product_id,
                         .input_permute = input_id,
                         .output_permute = *output_id,
-                        .assembly = *assembly,
+                        .assembly = has_cont ? *consumer : NodeId{},
                         .leaf = leaf,
                         .weight = w,
                         .input = x};
 }
 
 // A grouped product's actual layout chain, over an immutable 2D weight
-// resource reshaped into its complete groups. No equal-shape authority.
+// resource reshaped into its complete groups or a direct 3D weight resource.
+// No equal-shape authority.
 std::optional<Match> GroupedVecQMatch(const MatchContext& c, NodeId anchor) {
   if (!Is(c, anchor, Op::kPermute) || c.taken(anchor)) return std::nullopt;
   const auto& output = c.node(anchor);
@@ -5992,37 +6005,48 @@ std::optional<Match> GroupedVecQMatch(const MatchContext& c, NodeId anchor) {
   const auto w = grouped_product->weight;
   const auto& grouped = c.tensor(w);
   const auto& input = c.tensor(x);
-  const auto params = product.Params<ir::ProductParams>();
-  // The final packed assembly remains an ordinary Cont when it is a graph
-  // output; otherwise its contiguous grouped result reshapes in place.
-  const auto consumer = Only(c, output.out[0]);
-  if (!consumer || *consumer != grouped_product->assembly) return std::nullopt;
+  auto params = product.Params<ir::ProductParams>();
+  const bool has_cont = grouped_product->assembly.valid();
   const auto result = DenseDesc(Encoding::kF32, {grouped.ne(1), grouped.ne(2), input.ne(2)});
   const std::array<const ir::TensorDesc*, 2> query_sources{&grouped, &input};
   const std::array<const ir::TensorDesc*, 1> outputs{&result};
   // The fused node reads the same weight and input as the product.
   const std::array bindings{BindingOf(c.graph(), w), BindingOf(c.graph(), x)};
-  bool available = false;
-  std::optional<std::size_t> after;
-  while (const auto candidate =
-             c.view().NextCandidate(ir::Fused(FusedKind::kGroupedMatMul), query_sources, outputs,
-                                    product.params, after, false, true, bindings)) {
-    after = candidate;
-    const auto& capability = c.view().registry().at(*candidate).capability;
-    if (capability && std::ranges::all_of(capability->launches, [&](std::string_view name) {
-          return c.view().registry().Find(name).has_value();
-        })) {
-      available = true;
-      break;
+  const auto find_candidate = [&](const ir::ParamBytes& query_params) {
+    std::optional<std::size_t> after;
+    while (const auto candidate =
+               c.view().NextCandidate(ir::Fused(FusedKind::kGroupedMatMul), query_sources, outputs,
+                                      query_params, after, false, true, bindings)) {
+      after = candidate;
+      const auto& capability = c.view().registry().at(*candidate).capability;
+      if (capability && std::ranges::all_of(capability->launches, [&](std::string_view name) {
+            return c.view().registry().Find(name).has_value();
+          })) {
+        return true;
+      }
+    }
+    return false;
+  };
+  bool equivalent_arithmetic = false;
+  if (c.view().IncumbentArithmetic(c.graph(), product) == ir::ProductArithmetic::kBlock32Q8SumF32) {
+    auto eq_params = params;
+    eq_params.arithmetic = ir::ProductArithmetic::kBlock32Q8SumF32;
+    if (find_candidate(ir::ToBytes(eq_params))) {
+      params = eq_params;
+      equivalent_arithmetic = true;
     }
   }
-  if (!available) return std::nullopt;
-  const ir::Node& cont_node = c.node(*consumer);
-  const TensorId cont_out = cont_node.out[0];
-  const bool fold_cont = !c.external(cont_out);
+  if (!equivalent_arithmetic && !find_candidate(product.params)) return std::nullopt;
+  // The final packed assembly remains an ordinary Cont when it is a graph
+  // output; otherwise its contiguous grouped result reshapes in place. When
+  // there is no Cont (e.g. w_kb feeding Concat), replace up to output_permute.
+  const bool fold_cont =
+      has_cont && !c.external(c.node(grouped_product->assembly).out[0]);
   Building b(c);
   if (fold_cont) {
-    if (!b.Add({input_id, product_id, anchor, *consumer}) || !b.Closed(std::array{cont_out}))
+    const NodeId cont_id = grouped_product->assembly;
+    const TensorId cont_out = c.node(cont_id).out[0];
+    if (!b.Add({input_id, product_id, anchor, cont_id}) || !b.Closed(std::array{cont_out}))
       return std::nullopt;
     const auto shape = c.tensor(cont_out).shape();
     auto emit = [=](RewriteContext& r, int) {
@@ -6031,8 +6055,8 @@ std::optional<Match> GroupedVecQMatch(const MatchContext& c, NodeId anchor) {
       const TensorId grouped_out = r.builder().Fused(FusedKind::kGroupedMatMul, src, params)[0];
       r.Set(cont_out, r.builder().Reshape(grouped_out, shape));
     };
-    auto match = b.Finish({{*consumer, 0}}, std::move(emit), {w, x});
-    if (match) {
+    auto match = b.Finish({{cont_id, 0}}, std::move(emit), {w, x});
+    if (match && !equivalent_arithmetic) {
       match->numerical_change = NumericalChange::kQ8VectorReduction;
       const std::array sites{product_id};
       match->numerical_sites.assign(sites.begin(), sites.end());
@@ -6047,7 +6071,7 @@ std::optional<Match> GroupedVecQMatch(const MatchContext& c, NodeId anchor) {
     r.Set(output.out[0], r.builder().Fused(FusedKind::kGroupedMatMul, src, params)[0]);
   };
   auto match = b.Finish({{anchor, 0}}, std::move(emit), {w, x});
-  if (match) {
+  if (match && !equivalent_arithmetic) {
     match->numerical_change = NumericalChange::kQ8VectorReduction;
     const std::array sites{product_id};
     match->numerical_sites.assign(sites.begin(), sites.end());
@@ -6298,6 +6322,54 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
 }
 
 // ---------------------------------------------------------------- Mamba2 SSM
+
+std::optional<Match> MatMulRelu2Match(const MatchContext& c, NodeId anchor) {
+  if (!Is(c, anchor, Op::kMul) || c.taken(anchor)) return std::nullopt;
+  const ir::Node& mul = c.node(anchor);
+  if (mul.src[0] != mul.src[1]) return std::nullopt;
+  const NodeId relu = Made(c, mul.src[0]);
+  if (!Is(c, relu, Op::kUnary) || c.node(relu).Params<ir::UnaryParams>().fn != ir::UnaryFn::kRelu) {
+    return std::nullopt;
+  }
+  const TensorId u = c.node(relu).src[0];
+  const NodeId mm = Made(c, u);
+  if (!Is(c, mm, Op::kMatMul)) return std::nullopt;
+  const ir::Node& prod = c.node(mm);
+  const auto pp = prod.Params<ir::ProductParams>();
+  if (pp.accumulate != ir::Accumulate::kDefault || pp.hint != ir::ProductHint::kNone ||
+      pp.arithmetic != ir::ProductArithmetic::kImplementation) {
+    return std::nullopt;
+  }
+  Building b(c);
+  if (!b.Add({mm, relu, anchor})) return std::nullopt;
+  const TensorId w = prod.src[0];
+  const TensorId x = prod.src[1];
+  const ir::TensorDesc& wd = c.tensor(w);
+  const ir::TensorDesc& xd = c.tensor(x);
+  const ir::TensorDesc& ud = c.tensor(u);
+  const ir::TensorDesc& od = c.tensor(mul.out[0]);
+  if (xd.format.encoding != Encoding::kF32 || ud.format.encoding != Encoding::kF32 ||
+      od.format.encoding != Encoding::kF32 || !ir::IsContiguous(xd) || !ir::IsContiguous(ud) ||
+      !ir::IsContiguous(od) || ud.shape().ne != od.shape().ne) {
+    return std::nullopt;
+  }
+  if (!Unwritten(c, mm, anchor, w) || !Unwritten(c, mm, anchor, x)) return std::nullopt;
+  const std::array<TensorId, 1> outs{mul.out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+
+  const std::array<const ir::TensorDesc*, 2> s = {&wd, &xd};
+  const std::array<const ir::TensorDesc*, 1> o = {&od};
+  if (!Has(c, ir::Fused(FusedKind::kMatMulRelu2), s, o, {})) return std::nullopt;
+
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    ContextOf(r, gr.node(mm));
+    const TensorId out =
+        r.builder().Fused(FusedKind::kMatMulRelu2, std::array{r.Map(w), r.Map(x)})[0];
+    r.Set(gr.node(anchor).out[0], out);
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit), {w, x});
+}
 
 std::optional<Match> Relu2Match(const MatchContext& c, NodeId anchor) {
   if (!Is(c, anchor, Op::kMul) || c.taken(anchor)) return std::nullopt;

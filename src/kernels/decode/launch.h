@@ -57,6 +57,7 @@ enum class Template : std::uint8_t {
   kPreparedQ8Product,  // kVectorQ8's Q1_0 / PQ2_0 product over prepared Q8_1 rows
   kVectorMulti,  // decode-shaped: 2-3 sibling 4-bit affine projections sharing one input (e.g. QKV)
   kVectorAdd,    // decode-shaped (rows <= 16): kVector with register + c residual epilogue
+  kVectorRelu2,  // decode-shaped (rows <= 16): kVector with register max(out, 0)^2 epilogue
   kCount
 };
 
@@ -198,6 +199,7 @@ struct Args {
   std::uint64_t y_stride = 0;  // elements (floats, or BF16s when y_bf16 != nullptr)
   const float* c = nullptr;    // kVectorAdd: optional F32 residual added in registers (c_stride)
   std::uint64_t c_stride = 0;
+  bool relu2 = false;          // kVectorRelu2: apply max(out, 0)^2 in registers before store
   // kGrouped: expert e's pairs [offsets[e], offsets[e + 1]), each reading
   // row pair_rows[p] of x into row pair_out[p] (or p) of y; pairs at or
   // past `pairs`, and rows of x or y at or past x_rows or y_rows, are

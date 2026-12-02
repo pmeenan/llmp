@@ -5477,7 +5477,7 @@ bool AcceptsMxfp8ExpertsGemv(const ex::CapabilityQuery& q) {
       n > static_cast<std::uint64_t>(INT32_MAX) || experts == 0 ||
       experts > static_cast<std::uint64_t>(INT32_MAX) || w->ne[3] != 1 || used == 0 ||
       tokens == 0 || tokens > static_cast<std::uint64_t>(kMxfp8MoeGemvMaxTokens) ||
-      used > 65535ULL / tokens || ids->ne[2] != 1 || ids->ne[3] != 1 || x->ne[0] != k ||
+      used > (tokens > 1 ? 1024ULL : 65535ULL) / tokens || ids->ne[2] != 1 || ids->ne[3] != 1 || x->ne[0] != k ||
       (x->ne[1] != 1 && x->ne[1] != used) || x->ne[2] != tokens || x->ne[3] != 1 ||
       out->ne != std::array<std::uint64_t, 4>{n, used, tokens, 1})
     return false;
@@ -5568,22 +5568,24 @@ bool AcceptsGroupedVecQ(const ex::CapabilityQuery& q) {
       out->ne != std::array<std::uint64_t, 4>{n, groups, tokens, 1} ||
       n > limit / (k / block) / groups || !w->memory || !x->memory || !out->memory)
     return false;
-  // The lowering reads the weight's own bytes: a whole stored 2D table of
-  // one data part, reshaped into the groups (its N · G rows of K: the same
-  // bytes, whatever the table's own extents). Known for a graph's node; a
-  // descriptor-only query (a matcher's) is decided again when its node is
-  // selected.
+  // The lowering reads the weight's own bytes: either a whole stored 2D table
+  // of one data part reshaped into the groups, or a whole stored 3D tensor
+  // [K, N, G] of one data part (e.g. absorbed MLA w_kb / w_vb). Known for a
+  // graph's node; a descriptor-only query (a matcher's) is decided again when
+  // its node is selected.
   if (w->binding.source == ex::OperandSource::kOther ||
       w->binding.source == ex::OperandSource::kState)
     return false;
   if (w->binding.source == ex::OperandSource::kWholeWeight) {
     const auto& stored = w->binding.stored;
-    if (stored.expert_array || stored.rank != 2 || stored.stacked != 1) return false;
+    if (stored.expert_array || (stored.rank != 2 && stored.rank != 3) || stored.stacked != 1)
+      return false;
     format::TensorFormat table{};
     table.encoding = w->encoding;
     table.params = w->params;
     table.layout = w->layout;
-    table.shape = {.ne = {k, n * groups, 1, 1}, .rank = 2};
+    table.shape = stored.rank == 3 ? format::Shape{.ne = {k, n, groups, 1}, .rank = 3}
+                                   : format::Shape{.ne = {k, n * groups, 1, 1}, .rank = 2};
     const auto parts = format::PartsOf(table);
     if (!parts || parts->size() != 1 || (*parts)[0].role != format::PartRole::kData) return false;
   }
@@ -5598,8 +5600,13 @@ bool AcceptsGroupedVecQ(const ex::CapabilityQuery& q) {
     }
     return true;
   };
-  return packed(*w, bytes, k / block) && packed(*x, sizeof(float), k) &&
-         packed(*out, sizeof(float), n);
+  const auto strided_f32 = [](const ex::OperandFormat& operand, std::uint64_t inner) {
+    return operand.memory->view_offset == 0 && operand.memory->nb[0] == sizeof(float) &&
+           operand.memory->nb[1] % sizeof(float) == 0 &&
+           operand.memory->nb[2] % sizeof(float) == 0 &&
+           operand.memory->nb[1] >= sizeof(float) * inner && KnownAligned(operand, sizeof(float));
+  };
+  return packed(*w, bytes, k / block) && strided_f32(*x, k) && packed(*out, sizeof(float), n);
 }
 
 bool VecQGluFormula(const ex::CapabilityQuery& q) {
@@ -6572,6 +6579,82 @@ bool PackedGgmlOperand(const ex::OperandFormat& operand, std::uint64_t bytes, st
   return true;
 }
 
+// On GB10 (arch == 121), 3D grouped products whose K fits in a single 32-lane
+// warp (lanes = k / (4 * QR * VDR_MMVQ) <= 32: K <= 256 for Q8_0, K <= 512 for
+// Q4_0/Q4_1/Q5_0/Q5_1/MXFP4/IQ4_NL/Q4_K/Q5_K/Q6_K, K <= 1024 for
+// Q2_K/Q3_K/IQ2_*/IQ3_*/IQ4_XS) execute all K-blocks in warp 0's single trip in
+// both ggml.mul_mat.mmvq (nwarps=4 at rows 1..4, nwarps=2 at rows 5..8, with
+// warps 1..nwarps-1 contributing 0.0f) and llmp.vecq.grouped (SchedForm::kGrouped
+// kWarpRows=true variants 4/3 at 1 row, 8/9 at 2..8 rows), over the exact same
+// quantize_row_q8_1_cuda blocks and vec_dot_*_q8_1 sums.
+bool IsGroupedVecQSingleWarpK(ggml_type type, std::uint64_t k) {
+  switch (type) {
+    case GGML_TYPE_Q8_0:
+      return k <= 256;
+    case GGML_TYPE_Q4_0:
+    case GGML_TYPE_Q4_1:
+    case GGML_TYPE_Q5_0:
+    case GGML_TYPE_Q5_1:
+    case GGML_TYPE_MXFP4:
+    case GGML_TYPE_IQ4_NL:
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_K:
+    case GGML_TYPE_Q6_K:
+      return k <= 512;
+    case GGML_TYPE_Q2_K:
+    case GGML_TYPE_Q3_K:
+    case GGML_TYPE_IQ2_XXS:
+    case GGML_TYPE_IQ2_XS:
+    case GGML_TYPE_IQ2_S:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_IQ4_XS:
+      return k <= 1024;
+    default:
+      return false;
+  }
+}
+
+ir::ProductArithmetic Q8GroupedProductArithmetic(const ex::CapabilityQuery& q) {
+  constexpr auto unknown = ir::ProductArithmetic::kImplementation;
+  if (!Built(q) || q.arch != 121 || q.rows == 0 || q.rows > 8) return unknown;
+  const auto* weight = Operand(q, 0);
+  const auto* input = Operand(q, 1);
+  const auto* output = Operand(q, ex::kOutputOperand);
+  const auto params = ParamsOf<ir::ProductParams>(q);
+  if (!weight || !input || !output || !params || params->hint != ir::ProductHint::kNone ||
+      params->accumulate != ir::Accumulate::kDefault || weight->layout != Layout::kGgmlBlocks ||
+      !weight->memory || !input->memory || !output->memory)
+    return unknown;
+  const auto& info = format::Info(weight->encoding);
+  if (!info.ggml || !VecQType(static_cast<ggml_type>(info.ggml->type)) ||
+      !IsGroupedVecQSingleWarpK(static_cast<ggml_type>(info.ggml->type), q.k) || q.k == 0 ||
+      q.k > INT32_MAX - 511 || q.k % 32 != 0 || q.k % info.ggml->block_elements != 0)
+    return unknown;
+  const std::uint64_t groups = weight->ne[2];
+  if (groups < 2 || groups > 256 || weight->ne[0] != q.k || weight->ne[1] != q.n ||
+      weight->ne[3] != 1 || weight->memory->view_offset != 0 ||
+      !PackedGgmlOperand(*weight, info.ggml->block_bytes, q.k / info.ggml->block_elements))
+    return unknown;
+  if (input->encoding != Encoding::kF32 || input->layout != Layout::kDense ||
+      output->encoding != Encoding::kF32 || output->layout != Layout::kDense ||
+      input->memory->nb[0] != sizeof(float) || input->memory->nb[1] % sizeof(float) != 0 ||
+      input->memory->nb[2] % sizeof(float) != 0 || !KnownAligned(*input, sizeof(float)))
+    return unknown;
+  if (q.op == ir::Primitive(Op::kMatMul)) {
+    if (!Routed(q) || input->ne != std::array<std::uint64_t, 4>{q.k, q.rows, groups, 1} ||
+        output->ne != std::array<std::uint64_t, 4>{q.n, q.rows, groups, 1} ||
+        !PackedOf(output, sizeof(float)))
+      return unknown;
+    return ir::ProductArithmetic::kBlock32Q8SumF32;
+  }
+  if (q.op == ir::Fused(FusedKind::kGroupedMatMul)) {
+    if (!AcceptsGroupedVecQ(q)) return unknown;
+    return ir::ProductArithmetic::kBlock32Q8SumF32;
+  }
+  return unknown;
+}
+
 // 32-value max-abs blocks, FP16 scale/sum, signed int8 rounded values and
 // zero-filled padding to 512 values. The prepared product calls the original
 // ggml_cuda_op_mul_mat_vec_q with that exact padded stride (or, for IQ2_XXS and
@@ -6580,6 +6663,9 @@ bool PackedGgmlOperand(const ex::OperandFormat& operand, std::uint64_t bytes, st
 // different packing/reduction recipes and deliberately do not claim it.
 ir::ProductArithmetic Q8ProductArithmetic(const ex::CapabilityQuery& q) {
   const auto* weight = Operand(q, 0);
+  if (weight != nullptr && weight->ne[2] >= 2) {
+    return Q8GroupedProductArithmetic(q);
+  }
   const auto* input = Operand(q, 1);
   const auto* output = Operand(q, ex::kOutputOperand);
   const auto params = ParamsOf<ir::ProductParams>(q);
@@ -6767,6 +6853,9 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
         ((accepts == &AcceptsAny && priority == 1) || accepts == &AcceptsQuantRows)) ||
        accepts == &AcceptsVecQRouted)) {
     result.product_arithmetic = &Q8RoutedProductArithmetic;
+  }
+  if (op == ir::Fused(FusedKind::kGroupedMatMul) && accepts == &AcceptsGroupedVecQ) {
+    result.product_arithmetic = &Q8GroupedProductArithmetic;
   }
   if (op == ir::Fused(FusedKind::kMatMulIdGlu) &&
       (accepts == &AcceptsMulMatIdVecQGlu || accepts == &AcceptsVecQRouted)) {

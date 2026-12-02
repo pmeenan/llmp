@@ -5241,6 +5241,15 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &fusions::Rewrite,
             .round = 1},
+    // Fused MatMul + squared ReLU (decode vector epilogue, bit-exact with
+    // VectorKernel / VectorOutsKernel / StagedAtomsKernel + Relu2Kernel).
+    Pattern{.name = "matmul_relu2",
+            .result = ir::Fused(FusedKind::kMatMulRelu2),
+            .anchors = kMulAnchors,
+            .match = &fusions::MatMulRelu2Match,
+            .own_checks = true,
+            .rewrite = &fusions::Rewrite,
+            .round = 1},
     // Squared ReLU: Unary(kRelu) -> Mul(r, r) in round 1 (after moe_experts).
     Pattern{.name = "relu2",
             .result = ir::Fused(FusedKind::kRelu2),

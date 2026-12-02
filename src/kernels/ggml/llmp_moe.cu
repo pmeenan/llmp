@@ -3109,6 +3109,8 @@ struct Mxfp8MoeGemvArgs {
   // Plain coherent pointers (not __restrict__): PDL-read after ggml_cuda_pdl_sync().
   const float* x;
   const std::int32_t* ids;
+  const int* num_groups;
+  const MoeExpertGroup* groups;
   float* y;
   int n;
   int k;
@@ -3118,76 +3120,172 @@ struct Mxfp8MoeGemvArgs {
   bool x_per_slot;
 };
 
-// Expert-major slot-deduplicated MXFP8 decode GEMV for tokens <= 4 (0 B dynamic SMEM).
+// Single-CTA wave-0 expert-group builder for MXFP8 MoE decode GEMV (tokens >= 2):
+// mirrors QuantizeMoeGemvInputsKernel's 128-thread parallel SMEM grouping for
+// slots <= 128 and warp-0 bitmap fallback for 128 < slots <= kMaxGemvSlots.
+// Plain coherent ids pointer keeps RE-069 clean across PDL.
+__global__ void __launch_bounds__(128)
+    Mxfp8MoeBuildGroupsKernel(const std::int32_t* ids, int ids_stride, int used, int slots,
+                              int experts, int max_matched, int* __restrict__ out_num_groups,
+                              MoeExpertGroup* __restrict__ out_groups) {
+  const int tid = static_cast<int>(threadIdx.x);
+  ggml_cuda_pdl_sync();
+  ggml_cuda_pdl_lc();
+  __shared__ int sh_ids[kMaxGemvSlots];
+  for (int s = tid; s < slots; s += 128) {
+    sh_ids[s] = ids[(static_cast<std::int64_t>(s / used) * ids_stride) + (s % used)];
+  }
+  if (slots <= 128) {
+    __shared__ int sh_warp_leaders[4];
+    __shared__ int sh_group_of[128];
+    __shared__ int sh_count[128];
+    __syncthreads();
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const bool active = tid < slots;
+    const int e = active ? sh_ids[tid] : -1;
+    int rank = 0;
+    int leader_tid = tid;
+    if (active && e >= 0 && e < experts) {
+      for (int j = 0; j < tid; ++j) {
+        if (sh_ids[j] == e) {
+          if ((rank % max_matched) == 0) {
+            leader_tid = j;
+          }
+          ++rank;
+        }
+      }
+    }
+    const int sub_rank = (active && e >= 0 && e < experts) ? (rank % max_matched) : 0;
+    const bool is_leader = active && (sub_rank == 0);
+    const std::uint32_t lead_mask = __ballot_sync(0xffffffffu, is_leader);
+    if (lane == 0) {
+      sh_warp_leaders[warp] = __popc(lead_mask);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      const int w0 = sh_warp_leaders[0];
+      const int w1 = sh_warp_leaders[1];
+      const int w2 = sh_warp_leaders[2];
+      const int w3 = sh_warp_leaders[3];
+      sh_warp_leaders[0] = 0;
+      sh_warp_leaders[1] = w0;
+      sh_warp_leaders[2] = w0 + w1;
+      sh_warp_leaders[3] = w0 + w1 + w2;
+      *out_num_groups = w0 + w1 + w2 + w3;
+    }
+    __syncthreads();
+    const int my_group =
+        sh_warp_leaders[warp] + __popc(lead_mask & ((1u << static_cast<unsigned>(lane)) - 1u));
+    if (is_leader) {
+      sh_group_of[tid] = my_group;
+      sh_count[my_group] = 0;
+      out_groups[my_group].expert = e;
+    }
+    __syncthreads();
+    if (active) {
+      const int g = is_leader ? my_group : sh_group_of[leader_tid];
+      out_groups[g].slots[sub_rank] = static_cast<std::uint16_t>(tid);
+      atomicAdd(&sh_count[g], 1);
+    }
+    __syncthreads();
+    if (is_leader) {
+      out_groups[my_group].count = sh_count[my_group];
+    }
+    return;
+  }
+  __shared__ std::uint32_t sh_done[kMaxGemvSlots / 32];
+  if (tid < kMaxGemvSlots / 32) {
+    sh_done[tid] = 0u;
+  }
+  __syncthreads();
+  if (tid < 32) {
+    int ng = 0;
+    for (int s = 0; s < slots; ++s) {
+      const int w_idx = s >> 5;
+      const std::uint32_t bit = 1u << (s & 31);
+      if ((sh_done[w_idx] & bit) != 0u) {
+        continue;
+      }
+      const int e = sh_ids[s];
+      if (e < 0 || e >= experts) {
+        if (tid == 0) {
+          out_groups[ng].expert = e;
+          out_groups[ng].count = 1;
+          out_groups[ng].slots[0] = static_cast<std::uint16_t>(s);
+          sh_done[w_idx] |= bit;
+        }
+        __syncwarp();
+        ++ng;
+        continue;
+      }
+      int found = 0;
+      for (int base = s & ~31; base < slots && found < max_matched; base += 32) {
+        const int idx = base + tid;
+        const std::uint32_t done_mask = sh_done[base >> 5];
+        const bool match = (idx >= s) && (idx < slots) && ((done_mask & (1u << tid)) == 0u) &&
+                           (sh_ids[idx] == e);
+        const std::uint32_t m_ballot = __ballot_sync(0xffffffffu, match);
+        if (m_ballot == 0u) {
+          continue;
+        }
+        const int rank = found + __popc(m_ballot & ((1u << tid) - 1u));
+        const bool take = match && (rank < max_matched);
+        if (take) {
+          out_groups[ng].slots[rank] = static_cast<std::uint16_t>(idx);
+        }
+        const std::uint32_t taken_ballot = __ballot_sync(0xffffffffu, take);
+        if (tid == 0) {
+          sh_done[base >> 5] = done_mask | taken_ballot;
+        }
+        __syncwarp();
+        found += __popc(taken_ballot);
+      }
+      if (tid == 0) {
+        out_groups[ng].expert = e;
+        out_groups[ng].count = found;
+      }
+      ++ng;
+    }
+    if (tid == 0) {
+      *out_num_groups = ng;
+    }
+  }
+}
+
+// Expert-major slot-deduplicated MXFP8 decode GEMV for tokens <= 16 (0 B SMEM).
 // Each warp computes 4 output rows (32 rows per 256-thread CTA = one CUTLASS scale-atom
-// group) over split or scale-atom expert scales directly in place. Each slot's arithmetic
-// is identical across kMaxMatched and m_count (row-invariant across C1..C4).
+// group) over split or scale-atom expert scales directly in place, with 2-stage v_next
+// software prefetch across all m_count = 1..4 paths. Each slot's arithmetic is identical
+// across kMaxMatched and m_count (row-invariant across C1..C16).
 template <int kMaxMatched, bool kAtoms>
-__global__ void __launch_bounds__(256, kMaxMatched == 1 ? 4 : 3)
+__global__ void __launch_bounds__(256, kMaxMatched == 1 ? 4 : (kMaxMatched == 2 ? 3 : 2))
     Mxfp8MoeGemvExperts(Mxfp8MoeGemvArgs a) {
   constexpr int kRows = 4;
   const int lane = static_cast<int>(threadIdx.x) % 32;
   const int warp = static_cast<int>(threadIdx.x) / 32;
   const int n0 = ((static_cast<int>(blockIdx.x) * 8) + warp) * kRows;
-  const int slot = static_cast<int>(blockIdx.y);
-  const int slots = static_cast<int>(gridDim.y);
+  const int g = static_cast<int>(blockIdx.y);
 
   ggml_cuda_pdl_sync();
 
-  const auto expert_of = [&](int s) {
-    return a.ids[(static_cast<std::int64_t>(s / a.used) * a.ids_stride) + (s % a.used)];
-  };
-  const int e = expert_of(slot);
-
-  __shared__ int matched[kMaxMatched];
-  __shared__ int count;
-  __shared__ int lead;
+  int e = -1;
   int m_count = 1;
-  if constexpr (kMaxMatched > 1) {
-    if (warp == 0) {
-      if (e < 0 || e >= a.experts) {
-        if (lane == 0) {
-          lead = 1;
-          count = 1;
-          matched[0] = slot;
-        }
-      } else {
-        int before = 0;
-        int listed = 0;
-        for (int base = 0; base < slots; base += 32) {
-          const int i = base + lane;
-          const bool same = i < slots && expert_of(i) == e;
-          const unsigned ballot = __ballot_sync(0xffffffffu, same);
-          const int k = slot - base;
-          const unsigned earlier = k <= 0 ? 0u : (k >= 32 ? 0xffffffffu : ((1u << k) - 1u));
-          before += __popc(ballot & earlier);
-          if ((before > 0 && (before + max(0, slot - (base + 32))) < kMaxMatched) ||
-              (base + 32 >= slot && (before % kMaxMatched) != 0)) {
-            break;
-          }
-          const unsigned after = ballot & ~earlier;
-          if (same && i >= slot) {
-            const int at = listed + __popc(after & ((1u << lane) - 1u));
-            if (at < kMaxMatched) {
-              matched[at] = i;
-            }
-          }
-          listed += __popc(after);
-          if (listed >= kMaxMatched) {
-            break;
-          }
-        }
-        if (lane == 0) {
-          lead = (before % kMaxMatched == 0);
-          count = min(listed, kMaxMatched);
-        }
-      }
-    }
-    __syncthreads();
-    if (!lead) {
+  int grp_slots[kMaxMatched];
+  if constexpr (kMaxMatched == 1) {
+    e = a.ids[(static_cast<std::int64_t>(g / a.used) * a.ids_stride) + (g % a.used)];
+    grp_slots[0] = g;
+  } else {
+    if (g >= *a.num_groups) {
       return;
     }
-    m_count = count;
+    const MoeExpertGroup grp = a.groups[g];
+    e = grp.expert;
+    m_count = grp.count;
+#pragma unroll
+    for (int m = 0; m < kMaxMatched; ++m) {
+      grp_slots[m] = static_cast<int>(grp.slots[m]);
+    }
   }
 
   if (n0 >= a.n) {
@@ -3196,7 +3294,7 @@ __global__ void __launch_bounds__(256, kMaxMatched == 1 ? 4 : 3)
   const int rows = min(kRows, a.n - n0);
   if (e < 0 || e >= a.experts) {
     if (lane < rows) {
-      a.y[(static_cast<std::int64_t>(slot) * a.n) + n0 + lane] = __uint_as_float(0x7fc00000u);
+      a.y[(static_cast<std::int64_t>(grp_slots[0]) * a.n) + n0 + lane] = __uint_as_float(0x7fc00000u);
     }
     return;
   }
@@ -3219,21 +3317,44 @@ __global__ void __launch_bounds__(256, kMaxMatched == 1 ? 4 : 3)
                    static_cast<std::uint64_t>(b));
     }
   };
+  const auto load_vec = [&](int v, uint4 (&qs)[kRows], float (&scs)[kRows]) {
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      const int rr = min(r, rows - 1);
+      qs[r] = LoadMxfp8CodesEvictFirst(e_codes + (static_cast<std::int64_t>(rr) * a.k) +
+                                       (static_cast<std::int64_t>(v) * 16));
+      scs[r] = precision::E8m0(load_scale(rr, v / 2));
+    }
+  };
 
   if (m_count == 1) {
-    const int s0 = kMaxMatched == 1 ? slot : matched[0];
+    const int s0 = grp_slots[0];
     const float* x0_row = x_row_of(s0);
     float sum[kRows] = {};
-    for (int v = lane; v < vectors; v += 32) {
-      const auto* xv =
-          reinterpret_cast<const float4*>(x0_row + (static_cast<std::int64_t>(v) * 16));
+    if (lane < vectors) {
+      uint4 qs[kRows];
+      float scs[kRows];
+      load_vec(lane, qs, scs);
+      for (int v = lane; v < vectors; v += 32) {
+        const int v_next = v + 32;
+        uint4 nxt_qs[kRows];
+        float nxt_scs[kRows];
+        if (v_next < vectors) {
+          load_vec(v_next, nxt_qs, nxt_scs);
+        }
+        const auto* xv =
+            reinterpret_cast<const float4*>(x0_row + (static_cast<std::int64_t>(v) * 16));
 #pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-        const int rr = min(r, rows - 1);
-        const uint4 q = LoadMxfp8CodesEvictFirst(e_codes + (static_cast<std::int64_t>(rr) * a.k) +
-                                                 (static_cast<std::int64_t>(v) * 16));
-        const float sc = precision::E8m0(load_scale(rr, v / 2));
-        sum[r] = fmaf(Mxfp8Dot16(q, xv), sc, sum[r]);
+        for (int r = 0; r < kRows; ++r) {
+          sum[r] = fmaf(Mxfp8Dot16(qs[r], xv), scs[r], sum[r]);
+        }
+        if (v_next < vectors) {
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) {
+            qs[r] = nxt_qs[r];
+            scs[r] = nxt_scs[r];
+          }
+        }
       }
     }
     ggml_cuda_pdl_lc();
@@ -3258,37 +3379,59 @@ __global__ void __launch_bounds__(256, kMaxMatched == 1 ? 4 : 3)
 
   if constexpr (kMaxMatched >= 2) {
     if (m_count == 2) {
-      const int s0 = matched[0];
-      const int s1 = matched[1];
+      const int s0 = grp_slots[0];
+      const int s1 = grp_slots[1];
       const float* x0_row = x_row_of(s0);
       const float* x1_row = x_row_of(s1);
-#pragma unroll 1
-      for (int r = 0; r < rows; ++r) {
-        float sum0 = 0.0f;
-        float sum1 = 0.0f;
-        const std::uint8_t* row_codes = e_codes + (static_cast<std::int64_t>(r) * a.k);
-#pragma unroll 1
+      float sum0[kRows] = {};
+      float sum1[kRows] = {};
+      if (lane < vectors) {
+        uint4 qs[kRows];
+        float scs[kRows];
+        load_vec(lane, qs, scs);
         for (int v = lane; v < vectors; v += 32) {
-          const uint4 q = LoadMxfp8CodesEvictFirst(row_codes + (static_cast<std::int64_t>(v) * 16));
-          const float sc = precision::E8m0(load_scale(r, v / 2));
+          const int v_next = v + 32;
+          uint4 nxt_qs[kRows];
+          float nxt_scs[kRows];
+          if (v_next < vectors) {
+            load_vec(v_next, nxt_qs, nxt_scs);
+          }
           const auto* xv0 =
               reinterpret_cast<const float4*>(x0_row + (static_cast<std::int64_t>(v) * 16));
           const auto* xv1 =
               reinterpret_cast<const float4*>(x1_row + (static_cast<std::int64_t>(v) * 16));
-          sum0 = fmaf(Mxfp8Dot16(q, xv0), sc, sum0);
-          sum1 = fmaf(Mxfp8Dot16(q, xv1), sc, sum1);
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) {
+            sum0[r] = fmaf(Mxfp8Dot16(qs[r], xv0), scs[r], sum0[r]);
+            sum1[r] = fmaf(Mxfp8Dot16(qs[r], xv1), scs[r], sum1[r]);
+          }
+          if (v_next < vectors) {
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+              qs[r] = nxt_qs[r];
+              scs[r] = nxt_scs[r];
+            }
+          }
         }
-        if (r == rows - 1) {
-          ggml_cuda_pdl_lc();
-        }
+      }
+      ggml_cuda_pdl_lc();
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
-          sum0 += __shfl_xor_sync(0xffffffffu, sum0, offset, 32);
-          sum1 += __shfl_xor_sync(0xffffffffu, sum1, offset, 32);
+          sum0[r] += __shfl_xor_sync(0xffffffffu, sum0[r], offset, 32);
+          sum1[r] += __shfl_xor_sync(0xffffffffu, sum1[r], offset, 32);
         }
-        if (lane == 0) {
-          a.y[(static_cast<std::int64_t>(s0) * a.n) + n0 + r] = sum0;
-          a.y[(static_cast<std::int64_t>(s1) * a.n) + n0 + r] = sum1;
+      }
+      if (lane == 0) {
+        float* out0 = a.y + (static_cast<std::int64_t>(s0) * a.n) + n0;
+        float* out1 = a.y + (static_cast<std::int64_t>(s1) * a.n) + n0;
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          if (r < rows) {
+            out0[r] = sum0[r];
+            out1[r] = sum1[r];
+          }
         }
       }
       return;
@@ -3296,41 +3439,68 @@ __global__ void __launch_bounds__(256, kMaxMatched == 1 ? 4 : 3)
   }
 
   if constexpr (kMaxMatched == 4) {
-    // For m_count == 3..4, process one weight row per pass (sum[4] = 4 regs)
-    // so each weight row is still read once across all matched slots at STACK:0.
-#pragma unroll 1
-    for (int r = 0; r < rows; ++r) {
-      float sum[kMaxMatched];
+    const float* x_rows[kMaxMatched];
 #pragma unroll
-      for (int m = 0; m < kMaxMatched; ++m) {
-        sum[m] = 0.0f;
+    for (int m = 0; m < kMaxMatched; ++m) {
+      x_rows[m] = (m < m_count) ? x_row_of(grp_slots[m]) : a.x;
+    }
+    float sum[kMaxMatched][kRows];
+#pragma unroll
+    for (int m = 0; m < kMaxMatched; ++m) {
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        sum[m][r] = 0.0f;
       }
-      const std::uint8_t* row_codes = e_codes + (static_cast<std::int64_t>(r) * a.k);
-#pragma unroll 1
+    }
+    if (lane < vectors) {
+      uint4 qs[kRows];
+      float scs[kRows];
+      load_vec(lane, qs, scs);
       for (int v = lane; v < vectors; v += 32) {
-        const uint4 q = LoadMxfp8CodesEvictFirst(row_codes + (static_cast<std::int64_t>(v) * 16));
-        const float sc = precision::E8m0(load_scale(r, v / 2));
+        const int v_next = v + 32;
+        uint4 nxt_qs[kRows];
+        float nxt_scs[kRows];
+        if (v_next < vectors) {
+          load_vec(v_next, nxt_qs, nxt_scs);
+        }
 #pragma unroll
-        for (int m = 0; m < kMaxMatched; ++m) {
-          if (m < m_count) {
-            const auto* xv = reinterpret_cast<const float4*>(x_row_of(matched[m]) +
-                                                             (static_cast<std::int64_t>(v) * 16));
-            sum[m] = fmaf(Mxfp8Dot16(q, xv), sc, sum[m]);
+        for (int r = 0; r < kRows; ++r) {
+#pragma unroll
+          for (int m = 0; m < kMaxMatched; ++m) {
+            if (m < m_count) {
+              const auto* xv =
+                  reinterpret_cast<const float4*>(x_rows[m] + (static_cast<std::int64_t>(v) * 16));
+              sum[m][r] = fmaf(Mxfp8Dot16(qs[r], xv), scs[r], sum[m][r]);
+            }
+          }
+        }
+        if (v_next < vectors) {
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) {
+            qs[r] = nxt_qs[r];
+            scs[r] = nxt_scs[r];
           }
         }
       }
-      if (r == rows - 1) {
-        ggml_cuda_pdl_lc();
-      }
+    }
+    ggml_cuda_pdl_lc();
 #pragma unroll
-      for (int m = 0; m < kMaxMatched; ++m) {
-        if (m < m_count) {
+    for (int m = 0; m < kMaxMatched; ++m) {
+      if (m < m_count) {
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
 #pragma unroll
           for (int offset = 16; offset > 0; offset >>= 1) {
-            sum[m] += __shfl_xor_sync(0xffffffffu, sum[m], offset, 32);
+            sum[m][r] += __shfl_xor_sync(0xffffffffu, sum[m][r], offset, 32);
           }
-          if (lane == 0) {
-            a.y[(static_cast<std::int64_t>(matched[m]) * a.n) + n0 + r] = sum[m];
+        }
+        if (lane == 0) {
+          float* out = a.y + (static_cast<std::int64_t>(grp_slots[m]) * a.n) + n0;
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) {
+            if (r < rows) {
+              out[r] = sum[m][r];
+            }
           }
         }
       }
@@ -3338,53 +3508,102 @@ __global__ void __launch_bounds__(256, kMaxMatched == 1 ? 4 : 3)
   }
 }
 
+struct Mxfp8MoeGemvScratchLayout {
+  std::uint64_t groups_offset = 0;
+  std::uint64_t total_bytes = 0;
+};
+
+Mxfp8MoeGemvScratchLayout Mxfp8MoeGemvScratchOf(const ggml_tensor* ids) {
+  if (ids->ne[1] <= 1) {
+    return {};
+  }
+  const auto align256 = [](std::uint64_t bytes) { return ((bytes + 255ULL) / 256ULL) * 256ULL; };
+  const auto slots = static_cast<std::uint64_t>(ids->ne[0] * ids->ne[1]);
+  const std::uint64_t groups_off = align256(sizeof(int));
+  const std::uint64_t total = groups_off + align256(slots * sizeof(MoeExpertGroup));
+  return {.groups_offset = groups_off, .total_bytes = total};
+}
+
 }  // namespace
+
+std::expected<std::uint64_t, KernelFailure> PlanMxfp8MoeGemv(const LaunchContext&,
+                                                             const ggml_tensor* node) {
+  if (auto checked = CheckMxfp8MoeGemv(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  return Mxfp8MoeGemvScratchOf(node->src[3]).total_bytes;
+}
 
 std::expected<void, KernelFailure> RunMxfp8MoeGemv(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckMxfp8MoeGemv(node); !checked) return checked;
-  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
-    const ggml_tensor* codes = node->src[0];
-    const ggml_tensor* scales = node->src[1];
-    const ggml_tensor* x = node->src[2];
-    const ggml_tensor* ids = node->src[3];
-    const bool atoms = LlmpOpInt(node, 0) == 1;
-    const int n = static_cast<int>(node->ne[0]);
-    const int k = static_cast<int>(x->ne[0]);
-    const int experts = static_cast<int>(codes->ne[1]);
-    const int used = static_cast<int>(ids->ne[0]);
-    const int tokens = static_cast<int>(ids->ne[1]);
-    const Mxfp8MoeGemvArgs args{.codes = static_cast<const std::uint8_t*>(codes->data),
-                                .scales = static_cast<const std::uint8_t*>(scales->data),
-                                .codes_stride = codes->nb[1],
-                                .scales_stride = scales->nb[1],
-                                .x = static_cast<const float*>(x->data),
-                                .ids = static_cast<const std::int32_t*>(ids->data),
-                                .y = static_cast<float*>(node->data),
-                                .n = n,
-                                .k = k,
-                                .experts = experts,
-                                .used = used,
-                                .ids_stride = static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
-                                .x_per_slot = x->ne[1] != 1};
-    const dim3 grid(static_cast<unsigned>((static_cast<std::uint64_t>(n) + 31ULL) / 32ULL),
-                    static_cast<unsigned>(used * tokens));
-    const ggml_cuda_kernel_launch_params p(grid, dim3(256), 0, context.stream());
-    auto launch_matched = [&](auto atoms_tag) {
-      constexpr bool kA = decltype(atoms_tag)::value;
-      if (tokens == 1) {
-        ggml_cuda_kernel_launch(Mxfp8MoeGemvExperts<1, kA>, p, args);
-      } else if (tokens <= 2) {
-        ggml_cuda_kernel_launch(Mxfp8MoeGemvExperts<2, kA>, p, args);
-      } else {
-        ggml_cuda_kernel_launch(Mxfp8MoeGemvExperts<4, kA>, p, args);
-      }
-    };
-    if (atoms) {
-      launch_matched(std::true_type{});
-    } else {
-      launch_matched(std::false_type{});
-    }
-  });
+  const Mxfp8MoeGemvScratchLayout layout = Mxfp8MoeGemvScratchOf(node->src[3]);
+  return launch.Run(base::Bytes(layout.total_bytes),
+                    [node, layout](ggml_backend_cuda_context& context) {
+                      const ggml_tensor* codes = node->src[0];
+                      const ggml_tensor* scales = node->src[1];
+                      const ggml_tensor* x = node->src[2];
+                      const ggml_tensor* ids = node->src[3];
+                      const bool atoms = LlmpOpInt(node, 0) == 1;
+                      const int n = static_cast<int>(node->ne[0]);
+                      const int k = static_cast<int>(x->ne[0]);
+                      const int experts = static_cast<int>(codes->ne[1]);
+                      const int used = static_cast<int>(ids->ne[0]);
+                      const int tokens = static_cast<int>(ids->ne[1]);
+                      const int slots = used * tokens;
+                      const int ids_stride = static_cast<int>(ids->nb[1] / sizeof(std::int32_t));
+                      Mxfp8MoeGemvArgs args{.codes = static_cast<const std::uint8_t*>(codes->data),
+                                            .scales = static_cast<const std::uint8_t*>(scales->data),
+                                            .codes_stride = codes->nb[1],
+                                            .scales_stride = scales->nb[1],
+                                            .x = static_cast<const float*>(x->data),
+                                            .ids = static_cast<const std::int32_t*>(ids->data),
+                                            .num_groups = nullptr,
+                                            .groups = nullptr,
+                                            .y = static_cast<float*>(node->data),
+                                            .n = n,
+                                            .k = k,
+                                            .experts = experts,
+                                            .used = used,
+                                            .ids_stride = ids_stride,
+                                            .x_per_slot = x->ne[1] != 1};
+                      const dim3 grid(
+                          static_cast<unsigned>((static_cast<std::uint64_t>(n) + 31ULL) / 32ULL),
+                          static_cast<unsigned>(slots));
+                      const ggml_cuda_kernel_launch_params p(grid, dim3(256), 0, context.stream());
+                      if (tokens == 1) {
+                        if (atoms) {
+                          ggml_cuda_kernel_launch(Mxfp8MoeGemvExperts<1, true>, p, args);
+                        } else {
+                          ggml_cuda_kernel_launch(Mxfp8MoeGemvExperts<1, false>, p, args);
+                        }
+                        return;
+                      }
+                      ggml_cuda_pool_alloc<std::uint8_t> pool(context.pool(), layout.total_bytes);
+                      auto* num_groups = reinterpret_cast<int*>(pool.get());
+                      auto* groups =
+                          reinterpret_cast<MoeExpertGroup*>(pool.get() + layout.groups_offset);
+                      const int max_matched = tokens <= 2 ? 2 : 4;
+                      const ggml_cuda_kernel_launch_params gp(dim3(1), dim3(128), 0,
+                                                              context.stream());
+                      ggml_cuda_kernel_launch(Mxfp8MoeBuildGroupsKernel, gp, args.ids,
+                                              args.ids_stride, used, slots, experts, max_matched,
+                                              num_groups, groups);
+                      args.num_groups = num_groups;
+                      args.groups = groups;
+                      auto launch_matched = [&](auto atoms_tag) {
+                        constexpr bool kA = decltype(atoms_tag)::value;
+                        if (tokens <= 2) {
+                          ggml_cuda_kernel_launch(Mxfp8MoeGemvExperts<2, kA>, p, args);
+                        } else {
+                          ggml_cuda_kernel_launch(Mxfp8MoeGemvExperts<4, kA>, p, args);
+                        }
+                      };
+                      if (atoms) {
+                        launch_matched(std::true_type{});
+                      } else {
+                        launch_matched(std::false_type{});
+                      }
+                    });
 }
 
 }  // namespace llmp::kernels::ggml

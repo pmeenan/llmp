@@ -8458,22 +8458,37 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
   }
   switch (n.key.fused) {
     case FusedKind::kGroupedMatMul: {
-      const auto& reshape = p_.node(p_.producer(n.src[0]));
+      const auto& w_prod = p_.node(p_.producer(n.src[0]));
+      const bool direct_3d = w_prod.key == ir::Primitive(Op::kWeight);
       if (p_.tensor(n.out[0]).format.encoding != Encoding::kF32 ||
-          Selected(id) != "llmp.vecq.grouped" || reshape.key != ir::Primitive(Op::kReshape) ||
-          reshape.nsrc != 1 || p_.tensor(n.src[0]).view_offset != 0)
-        return Refused("a grouped product requires its complete weight reshape");
-      const auto& leaf = p_.node(p_.producer(reshape.src[0]));
-      const auto& original = p_.tensor(reshape.src[0]);
+          Selected(id) != "llmp.vecq.grouped" ||
+          (!direct_3d && (w_prod.key != ir::Primitive(Op::kReshape) || w_prod.nsrc != 1)) ||
+          p_.tensor(n.src[0]).view_offset != 0)
+        return Refused("a grouped product requires its complete weight or weight reshape");
+      const ir::TensorId leaf_id = direct_3d ? n.src[0] : w_prod.src[0];
+      const auto& leaf = p_.node(p_.producer(leaf_id));
+      const auto& original = p_.tensor(leaf_id);
       const auto& w = desc(0);
+      const auto& x_desc = desc(1);
       const auto parts = format::PartsOf(original.format);
       const auto* reference = std::get_if<ir::WeightRef>(&original.binding);
+      const bool shape_ok = direct_3d
+                                ? (original.format.shape.rank == 3 && original.ne(1) == w.ne(1) &&
+                                   original.ne(2) == w.ne(2))
+                                : (original.format.shape.rank == 2 &&
+                                   original.ne(1) % w.ne(2) == 0 &&
+                                   original.ne(1) / w.ne(2) == w.ne(1));
+      const bool x_strided_ok = x_desc.format.encoding == Encoding::kF32 &&
+                                x_desc.format.layout == format::Layout::kDense &&
+                                x_desc.nb[0] == sizeof(float) &&
+                                x_desc.nb[1] % sizeof(float) == 0 &&
+                                x_desc.nb[2] % sizeof(float) == 0 &&
+                                x_desc.nb[1] >= sizeof(float) * w.ne(0);
       if (!reference || reference->expert_array || leaf.key != ir::Primitive(Op::kWeight) ||
-          original.is_view() || original.format.shape.rank != 2 || original.format.stacked != 1 ||
+          original.is_view() || original.format.stacked != 1 ||
           original.format.layout != format::Layout::kGgmlBlocks || original.ne(0) != w.ne(0) ||
-          w.ne(2) < 2 || original.ne(1) % w.ne(2) != 0 || original.ne(1) / w.ne(2) != w.ne(1) ||
-          !parts || parts->size() != 1 || (*parts)[0].role != format::PartRole::kData ||
-          !ir::IsContiguous(desc(1)))
+          w.ne(2) < 2 || !shape_ok || !parts || parts->size() != 1 ||
+          (*parts)[0].role != format::PartRole::kData || !x_strided_ok)
         return Refused("a grouped product lost its immutable complete source binding");
       ggml_tensor* prepared = QuantizeQ8(c_, src(1));
       ggml_tensor* result =

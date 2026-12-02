@@ -1819,6 +1819,55 @@ TEST_F(DecodeGpuTest, AffineVectorAddMatchesSeparateAcrossRows) {
   }
 }
 
+TEST_F(DecodeGpuTest, VectorRelu2MatchesSeparateBitExact) {
+  // Verify fused Relu2 epilogue across StagedAtomsKernel, VectorKernel, and
+  // VectorOutsKernel for NVFP4 (atoms + split) and MXFP8 (atoms) at rows 1, 2, 4.
+  constexpr std::uint64_t kCols = 512;
+  constexpr std::uint64_t kOut = 256;
+  for (const DecoderId id :
+       {DecoderId::kNvfp4Atoms, DecoderId::kNvfp4Split, DecoderId::kMxfp8Atoms}) {
+    const auto wg = Upload(MakeWeight(id, kCols, kOut, 1, rng_));
+    for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}}) {
+      SCOPED_TRACE(std::format("decoder={} rows={}", decode::DecoderName(id), rows));
+      const Inputs x = MakeInputs(rows, kCols, rng_);
+      const Buffer y_plain(rows * kOut * sizeof(float));
+      const Buffer y_relu2(rows * kOut * sizeof(float));
+
+      ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                     .first = 0,
+                                     .outputs = kOut,
+                                     .x = x.device->as<float>(),
+                                     .rows = rows,
+                                     .x_stride = x.stride,
+                                     .y = y_plain.as<float>(),
+                                     .y_stride = kOut},
+                                    nullptr)
+                      .has_value());
+      ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                     .first = 0,
+                                     .outputs = kOut,
+                                     .x = x.device->as<float>(),
+                                     .rows = rows,
+                                     .x_stride = x.stride,
+                                     .y = y_relu2.as<float>(),
+                                     .y_stride = kOut,
+                                     .relu2 = true},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto plain = y_plain.Get<float>();
+      const auto got = y_relu2.Get<float>();
+      for (std::size_t i = 0; i < plain.size(); ++i) {
+        const float r = plain[i] > 0.0F ? plain[i] : 0.0F;
+        const float want = r * r;
+        ASSERT_EQ(std::bit_cast<std::uint32_t>(got[i]), std::bit_cast<std::uint32_t>(want))
+            << "mismatch at i=" << i;
+      }
+    }
+  }
+}
+
 TEST_F(DecodeGpuTest, AffineBf16OffsetM1MatchesF32AndAffineVector) {
   // Track 2AU (Rank 7): direct-register M=1 AffineBf16OffsetM1Kernel &
   // AffineBf16OffsetM1MultiKernel covering kPlain, kGlu, kResidual (out-of-place

@@ -473,6 +473,7 @@ Status RunVector(const Product& p, Stream stream) {
   a.y_stride = p.y_stride;
   a.c = p.c;
   a.c_stride = p.c_stride;
+  a.relu2 = p.relu2;
   a.vector_path = p.vector_path;
   a.vector_split = p.vector_split;
   a.vector_cluster = p.vector_cluster;

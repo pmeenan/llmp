@@ -4397,13 +4397,13 @@ TEST(GgmlLowerQwen38Test, Mxfp8ExpertsRequireMxfp8F32AndDeclaredFp8InputsAndExac
                                        .policy = ex::SelectionPolicy{.options = declared_fp8},
                                        .params = mxfp8_params}));
 
-  // llmp.mxfp8.moe.gemv: admitted for tokens <= 4 on both kSplit and kScaleAtoms,
+  // llmp.mxfp8.moe.gemv: admitted for tokens <= 16 on both kSplit and kScaleAtoms,
   // exact F32 (kImplementation, no declared_fp8_inputs needed), on both sm_86 and sm_121.
   const auto* gemv_cap = kg::CapabilityOf("llmp.mxfp8.moe.gemv");
   ASSERT_NE(gemv_cap, nullptr);
   EXPECT_TRUE(gemv_cap->row_invariant);
   for (const auto layout : {Layout::kSplit, Layout::kScaleAtoms}) {
-    for (const std::uint64_t tokens : {1ULL, 2ULL, 4ULL}) {
+    for (const std::uint64_t tokens : {1ULL, 2ULL, 4ULL, 8ULL, 16ULL}) {
       auto gemv_ops = ops;
       gemv_ops[0].layout = layout;
       gemv_ops[1].ne = {kK, 1, tokens, 1};
@@ -4426,15 +4426,15 @@ TEST(GgmlLowerQwen38Test, Mxfp8ExpertsRequireMxfp8F32AndDeclaredFp8InputsAndExac
                               .policy = ex::SelectionPolicy{.options = declared_fp8},
                               .params = mxfp8_params}));
     }
-    // Refused past 4 tokens.
-    auto gemv_ops5 = ops;
-    gemv_ops5[0].layout = layout;
-    gemv_ops5[1].ne = {kK, 1, 5, 1};
-    gemv_ops5[2].ne = {kUsed, 5, 1, 1};
-    gemv_ops5[3].ne = {kN, kUsed, 5, 1};
+    // Refused past 16 tokens.
+    auto gemv_ops17 = ops;
+    gemv_ops17[0].layout = layout;
+    gemv_ops17[1].ne = {kK, 1, 17, 1};
+    gemv_ops17[2].ne = {kUsed, 17, 1, 1};
+    gemv_ops17[3].ne = {kN, kUsed, 17, 1};
     EXPECT_FALSE(
         gemv_cap->accepts(ex::CapabilityQuery{.op = ir::Primitive(ir::Op::kMatMulId),
-                                              .operands = gemv_ops5,
+                                              .operands = gemv_ops17,
                                               .arch = kGb10,
                                               .policy = ex::SelectionPolicy{.options = no_options},
                                               .params = default_params}));

@@ -715,6 +715,9 @@ LLMP_FUSED(kL2Clip, "l2_clip", sizeof(L2ClipParams), 1, 1, InferFused, ValidateL
 // (x): squared ReLU, max(x, 0)^2: same shape F32.
 LLMP_FUSED(kRelu2, "relu2", 0, 1, 1, InferFused, ValidateNone, kFixed, kWhole, true, DecomposeRelu2,
            kDecomposition, 0, -1, -1)
+// (w [K, N], x [K, R]): MatMul(w, x) followed by squared ReLU, max(y, 0)^2: F32 [N, R].
+LLMP_FUSED(kMatMulRelu2, "mul_mat_relu2", 0, 2, 2, InferFused, ValidateNone, kFixed, kWhole, true,
+           DecomposeMatMulRelu2, kDecomposition, 0, -1, -1)
 // (x [C, O * n], taps [K, C], idx [1], coeffs? [K, H, O * n], addend? [C, O * n], hist_0 ..
 // hist_{O-1} [(K - 1) * C, 1]): ShortConvParams: causal depthwise convolution with optional
 // dynamic per-head taps, residual add, scale, optional post-scale addend, and in-place history

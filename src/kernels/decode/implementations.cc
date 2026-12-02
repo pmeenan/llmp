@@ -123,7 +123,8 @@ constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount
      "prepare_q8_rows",
      "prepared_q8_product",
      "vector_multi",
-     "vector_add"};
+     "vector_add",
+     "vector_relu2"};
 
 bool Dense(DecoderId id) { return id == DecoderId::kBf16Dense || id == DecoderId::kF16Dense; }
 
@@ -886,6 +887,17 @@ bool AcceptsVectorAdd(const execution::CapabilityQuery& q) {
   product.operands = std::span(operands).first(count);
   return Base(product);
 }
+template <bool (*Base)(const execution::CapabilityQuery&)>
+bool AcceptsVectorRelu2(const execution::CapabilityQuery& q) {
+  if (q.op != ir::Fused(ir::FusedKind::kMatMulRelu2) || q.rows == 0 || q.rows > kMaxVectorRows) {
+    return false;
+  }
+  const auto* x = Operand(q, 1);
+  if (x != nullptr && x->ne[0] != 0 && (x->ne[2] != 1 || x->ne[3] != 1)) return false;
+  auto product = q;
+  product.op = ir::Primitive(ir::Op::kMatMul);
+  return Base(product);
+}
 // For kAffineSplit kVectorAdd: 4-bit bias-mode BF16 affine weights use
 // Round 1's bf16_vector_product (kBf16F32 -> 1-part BF16 MMA) at rows = 2..16;
 // because kMatMulAdd carries no ProductParams (param_bytes == 0), stealing
@@ -1251,6 +1263,9 @@ std::string TemplateText(Template t, std::string_view mma) {
     case Template::kVectorAdd:
       return "VectorKernel / VectorOutsKernel / StagedAtomsKernel with register + c residual "
              "epilogue (fused.mul_mat_add: zero extra SMEM, exact F32 add)";
+    case Template::kVectorRelu2:
+      return "VectorKernel / VectorOutsKernel / StagedAtomsKernel with register max(out, 0)^2 "
+             "epilogue (fused.mul_mat_relu2: zero extra SMEM, bit-exact with Relu2Kernel)";
     case Template::kMatrix:
       return std::format(
           "TileKernel<D, 16|64 rows, mma>: 64 outputs by 16 or 64 rows a block of 128 threads, "
@@ -1469,6 +1484,10 @@ Declared Declare(const Bound& b) {
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), DenseRule(2, kF32)};
       d.rule_count = 3;
       break;
+    case Template::kVectorRelu2:
+      d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), {}};
+      d.rule_count = 2;
+      break;
     case Template::kFp8GluGemm:
     case Template::kFp4GluGemm:
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32OrBf16), DenseRule(2, kF32OrBf16)};
@@ -1604,6 +1623,12 @@ const std::vector<Declared>& Table() {
               id != DecoderId::kNvfp4Atoms)
             continue;
         }
+        if (static_cast<Template>(j) == Template::kVectorRelu2) {
+          if (id != DecoderId::kFp8ScaledSplit && id != DecoderId::kMxfp8Split &&
+              id != DecoderId::kMxfp8Atoms && id != DecoderId::kNvfp4Split &&
+              id != DecoderId::kNvfp4Atoms)
+            continue;
+        }
         if (static_cast<Template>(j) == Template::kVectorMulti) {
           if (id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted) {
             t.push_back(
@@ -1629,7 +1654,8 @@ const std::vector<Declared>& Table() {
     }
     // The NVFP4 integer forms (XM8c, AcceptsW4A8).
     for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms})
-      for (const Template tmpl : {Template::kVector, Template::kVectorAdd, Template::kVectorGlu})
+      for (const Template tmpl :
+           {Template::kVector, Template::kVectorAdd, Template::kVectorRelu2, Template::kVectorGlu})
         for (const W4A8Input input : {W4A8Input::kInt8, W4A8Input::kFp4})
           t.push_back(Declare({.tmpl = tmpl, .gate = id, .up = id, .w4a8 = input}));
     return t;
@@ -1698,6 +1724,12 @@ Implementation Declaration(const Declared& d) {
       c.shape.max_rows = kMaxVectorRows;
       c.accepts = d.bound.gate == DecoderId::kAffineSplit ? &AcceptsAffineVectorAdd
                                                           : &AcceptsVectorAdd<&AcceptsVector>;
+      c.priority = 3;
+      break;
+    case Template::kVectorRelu2:
+      c.op = operation = ir::Fused(ir::FusedKind::kMatMulRelu2);
+      c.shape.max_rows = kMaxVectorRows;
+      c.accepts = &AcceptsVectorRelu2<&AcceptsVector>;
       c.priority = 3;
       break;
     case Template::kVectorI16:
@@ -1963,6 +1995,10 @@ Implementation Declaration(const Declared& d) {
       c.accepts = *d.bound.w4a8 == W4A8Input::kInt8
                       ? &AcceptsVectorAdd<&AcceptsW4A8<W4A8Input::kInt8>>
                       : &AcceptsVectorAdd<&AcceptsW4A8<W4A8Input::kFp4>>;
+    } else if (d.bound.tmpl == Template::kVectorRelu2) {
+      c.accepts = *d.bound.w4a8 == W4A8Input::kInt8
+                      ? &AcceptsVectorRelu2<&AcceptsW4A8<W4A8Input::kInt8>>
+                      : &AcceptsVectorRelu2<&AcceptsW4A8<W4A8Input::kFp4>>;
     } else {
       c.accepts = *d.bound.w4a8 == W4A8Input::kInt8 ? &AcceptsW4A8<W4A8Input::kInt8>
                                                     : &AcceptsW4A8<W4A8Input::kFp4>;

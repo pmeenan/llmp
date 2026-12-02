@@ -2294,6 +2294,7 @@ enum class SchedDevice : std::uint8_t { kAny, kGb10 };
 enum class SchedForm : std::uint8_t {
   kDense,    // no ids (one matrix, or grouped matrices)
   kOneSlot,  // dense with one matrix
+  kGrouped,  // dense with 2..256 grouped matrices
   kRouted,   // ids
 };
 enum class SchedGlu : std::uint8_t { kAny, kWith, kWithout };
@@ -2367,6 +2368,30 @@ constexpr Schedule kSchedules[] = {
      .rows_multiple = 4,
      .rows_min = 65536,
      .variant = 13},
+    // Grouped GB10 products (e.g. absorbed MLA w_kb / w_vb): warp-rows (8 rows
+    // per CTA, 0 SMEM reduction, all 4 warps active on short K=192..512) with
+    // P=1 at 1 token (v4/v3) and P=4 at 2..8 tokens (v8/v9). FourTokenSibling(4)
+    // == 8 preserves bit-identical C1/C2/C4 reduction order.
+    {.device = SchedDevice::kGb10,
+     .form = SchedForm::kGrouped,
+     .tokens_max = 1,
+     .rows_multiple = 2,
+     .variant = 4},
+    {.device = SchedDevice::kGb10,
+     .form = SchedForm::kGrouped,
+     .tokens_max = 1,
+     .variant = 3},
+    {.device = SchedDevice::kGb10,
+     .form = SchedForm::kGrouped,
+     .tokens_min = 2,
+     .tokens_max = 8,
+     .rows_multiple = 2,
+     .variant = 8},
+    {.device = SchedDevice::kGb10,
+     .form = SchedForm::kGrouped,
+     .tokens_min = 2,
+     .tokens_max = 8,
+     .variant = 9},
     // The GB10's one-column dense products: four warps a row (variant 0), matching
     // the 4-warp reduction order of multi-column VecQ (variant 7) and MMVQ at
     // 2..4 columns so C1/C2/C4 stay bit-exact through downstream Q8_1 quantizations.
@@ -2501,6 +2526,7 @@ int DefaultVariant(ggml_type type, const VecQDesc& d) {
   for (const Schedule& r : kSchedules) {
     const bool form = r.form == SchedForm::kRouted    ? routed
                       : r.form == SchedForm::kOneSlot ? !routed && d.used == 1
+                      : r.form == SchedForm::kGrouped ? !routed && d.used > 1
                                                       : !routed;
     if (!form || d.tokens < r.tokens_min || d.tokens > r.tokens_max || (r.types & bit) == 0 ||
         (r.glu == SchedGlu::kWith && d.g == nullptr) ||

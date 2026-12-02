@@ -3168,7 +3168,7 @@ std::expected<void, KernelFailure> CheckMxfp8MoeGemv(const ggml_tensor* node) {
       n <= 0 || std::cmp_greater(n, kInt32Max) || experts <= 0 ||
       std::cmp_greater(experts, kInt32Max) || used <= 0 || tokens <= 0 ||
       tokens > kMxfp8MoeGemvMaxTokens ||
-      std::cmp_greater(used, 65535ULL / static_cast<std::uint64_t>(tokens))) {
+      std::cmp_greater(used, (tokens > 1 ? 1024ULL : 65535ULL) / static_cast<std::uint64_t>(tokens))) {
     return Rejected("MXFP8 expert GEMV extents out of range");
   }
   const std::int64_t req_codes = n * k;

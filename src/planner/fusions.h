@@ -59,6 +59,7 @@ std::optional<Match> GdnChunkMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> SsmGateNormMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> SsmGateNormBf16OutMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> Relu2Match(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> MatMulRelu2Match(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> DualGateProjTanhMixMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> ShortConvAddMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> SsmChunkMatch(const MatchContext& c, ir::NodeId anchor);

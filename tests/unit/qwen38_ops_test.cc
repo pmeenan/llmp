@@ -917,10 +917,34 @@ TEST_F(Qwen38OpsTest, Mxfp8MoeGemvMatchesReferenceAndIsRowInvariant) {
               << tag << " t=4 vs t=1 memcmp";
           ExpectNmse(got4, ref4, kDefaultNmse, tag + " t=4");
         }
+        // tokens = 12 (exercises multi-token MTP verify wave + parallel SMEM group builder)
+        {
+          constexpr std::int64_t kT12 = 12;
+          std::vector<float> x12(static_cast<std::size_t>(kT12 * x_slots * k));
+          std::vector<std::int32_t> ids12(static_cast<std::size_t>(kT12 * kUsed));
+          for (std::int64_t t = 0; t < kT12; ++t) {
+            const std::int64_t src_t = t % 4;
+            std::copy_n(x4.data() + (src_t * x_slots * k), x_slots * k,
+                        x12.data() + (t * x_slots * k));
+            std::copy_n(ids4.data() + (src_t * kUsed), kUsed, ids12.data() + (t * kUsed));
+          }
+          ggml_tensor* x_dev = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k, x_slots, kT12), x12);
+          ggml_tensor* ids_dev = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kT12), ids12);
+          ggml_tensor* y = Place(kg::Mxfp8MoeGemv(c(), wc, ws, x_dev, ids_dev, n, atoms));
+          ASSERT_TRUE(kg::RunMxfp8MoeGemv(launch(), y).has_value()) << tag << " t=12";
+          const std::vector<float> got12 = Download(y);
+          for (std::int64_t rep = 0; rep < 3; ++rep) {
+            const std::size_t off = static_cast<std::size_t>(rep) * solo_split.size();
+            EXPECT_EQ(std::memcmp(got12.data() + off, solo_split.data(),
+                                  solo_split.size() * sizeof(float)),
+                      0)
+                << tag << " t=12 rep=" << rep << " vs t=1 memcmp";
+          }
+        }
       }
     }
 
-    // Out-of-bounds expert id writes quiet NaN; tokens > 4 is rejected.
+    // Out-of-bounds expert id writes quiet NaN; tokens > 16 is rejected.
     {
       ggml_tensor* wc = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, n * k, kExperts), codes);
       ggml_tensor* ws =
@@ -937,11 +961,11 @@ TEST_F(Qwen38OpsTest, Mxfp8MoeGemvMatchesReferenceAndIsRowInvariant) {
         EXPECT_TRUE(std::isnan(got[static_cast<std::size_t>(n + r)]));
         EXPECT_TRUE(std::isfinite(got[static_cast<std::size_t>((2 * n) + r)]));
       }
-      // tokens = 5 must be rejected by CheckMxfp8MoeGemv.
-      ggml_tensor* x5 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k, 1, 5));
-      ggml_tensor* ids5 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 5));
-      ggml_tensor* y5 = Place(kg::Mxfp8MoeGemv(c(), wc, ws, x5, ids5, n, false));
-      EXPECT_FALSE(kg::CheckMxfp8MoeGemv(y5).has_value());
+      // tokens = 17 must be rejected by CheckMxfp8MoeGemv.
+      ggml_tensor* x17 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k, 1, 17));
+      ggml_tensor* ids17 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 17));
+      ggml_tensor* y17 = Place(kg::Mxfp8MoeGemv(c(), wc, ws, x17, ids17, n, false));
+      EXPECT_FALSE(kg::CheckMxfp8MoeGemv(y17).has_value());
     }
   }
 }

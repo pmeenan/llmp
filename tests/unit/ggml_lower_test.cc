@@ -1711,12 +1711,13 @@ TEST(GgmlLowerTest, DirectGroupedVecQRequiresPolicySourceAuthorityAndBothLaunche
     auto plan = pl::Plan(std::move(*graph), registry, Gb10(), policy,
                          {.staged = staged, .written = kg::WrittenBytes});
     ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+    const bool admitted = scenario == 0 || scenario == 3;
     EXPECT_EQ(std::ranges::count_if(plan->graph.nodes(),
                                     [](const auto& node) {
                                       return node.key == ir::Fused(ir::FusedKind::kGroupedMatMul);
                                     }),
-              scenario == 0 ? 1 : 0);
-    if (scenario != 0) {
+              admitted ? 1 : 0);
+    if (!admitted) {
       EXPECT_GT(std::ranges::count_if(
                     plan->graph.nodes(),
                     [](const auto& node) { return node.key == ir::Primitive(ir::Op::kMatMul); }),

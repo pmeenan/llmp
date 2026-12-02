@@ -739,6 +739,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
             if (a.c != nullptr) {
               out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]]);
             }
+            if (a.relu2) {
+              out = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
+            }
           }
           a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;
         }
@@ -847,6 +850,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
         float out = __fmul_rn(s, scale);
         if (a.c != nullptr) {
           out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n]);
+        }
+        if (a.relu2) {
+          out = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
         }
         a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = out;
       }
@@ -1740,6 +1746,9 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
           float out = __fmul_rn(s, scale);
           if (a.c != nullptr) {
             out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n]);
+          }
+          if (a.relu2) {
+            out = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
           }
           a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = out;
         }
