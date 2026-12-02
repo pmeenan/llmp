@@ -30,6 +30,7 @@ constexpr ggml_prec kPrec = GGML_PREC_Q8;  // the pair quantizes its activations
 
 // All Q8_1-activation GLU pair products use occupancy-two J64 on GB10:
 // <= 48 KiB SMEM (including staged Q8_1 prequant write-back) and <= 128 regs.
+// Measured faster than J128 at occupancy 1 on GB10 across Q4_K, IQ3_XXS, and Q8_0.
 template <ggml_type kType>
 constexpr int kJOf = 64;
 template <ggml_type kType>
@@ -281,10 +282,9 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
 #endif  // defined(TURING_MMA_AVAILABLE)
 }
 
-template <ggml_type kType, bool kQ8>
+template <ggml_type kType, bool kQ8, int kJ = kJOf<kType>>
 cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const float* gate,
                    ggml_glu_op glu_op, float limit, void* q8, int q8_layout, cudaStream_t stream) {
-  constexpr int kJ = kJOf<kType>;
   static_cast<void>(ctx);  // the caller's pool holds the tile list
   const int device = ggml_cuda_get_device();
   const int cc = ggml_cuda_info().devices[device].cc;
@@ -295,7 +295,7 @@ cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const f
       args.ncols_x % 256 != 0 || args.nrows_x <= 0 || args.nrows_x % 128 != 0 ||
       args.ncols_dst < kDsv4StagePairMinRows ||
       args.ncols_dst > static_cast<int64_t>(kDsv4StageMaxRows) * args.nchannels_x ||
-      args.ncols_y != args.ncols_dst || args.nrows_dst != args.nrows_x || args.nchannels_x < 64 ||
+      args.ncols_y != args.ncols_dst || args.nrows_dst != args.nrows_x || args.nchannels_x < 16 ||
       args.nchannels_x > 1024 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
       args.nsamples_y != 1 || args.ids_dst == nullptr || args.tile_spec == nullptr ||
       args.J_best != kJ || args.ntj != ((args.ncols_dst + kJ - 1) / kJ) + args.nchannels_x ||
@@ -304,20 +304,25 @@ cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const f
     return cudaErrorInvalidValue;
   }
   const int warp_size = ggml_cuda_info().devices[device].warp_size;
+  const size_t smpbo = ggml_cuda_info().devices[device].smpbo;
   const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(kType, kJ, kFallback, cc, kPrec);
   const int nwarps = config.nthreads / warp_size;
   const size_t mmq_shared = mmq_get_nbytes_shared(config, cc);
   const dim3 block_dims(static_cast<unsigned>(warp_size), static_cast<unsigned>(nwarps), 1);
   // The quantizing write-back stages kJ columns of I + 4 floats over the
   // tiles, after the column ids: size dynamic SMEM to the max of the MMA tiles
-  // and the staged write-back (both <= 48 KiB at kJ = 64 for 2 CTAs/SM).
+  // and the staged write-back.
   const size_t staged =
       static_cast<size_t>(kJ) * (sizeof(int) + (static_cast<size_t>(config.I + 4) * sizeof(float)));
   if (kQ8 != (q8 != nullptr)) {
     return cudaErrorInvalidValue;
   }
   const size_t nbytes_shared = kQ8 && staged > mmq_shared ? staged : mmq_shared;
-  CUDA_SET_SHARED_MEMORY_LIMIT((Iq2PairGluUpKernel<kType, kQ8>), static_cast<int>(nbytes_shared));
+  if (nbytes_shared > smpbo) {
+    return cudaErrorInvalidValue;
+  }
+  CUDA_SET_SHARED_MEMORY_LIMIT((Iq2PairGluUpKernel<kType, kQ8, kJ>),
+                               static_cast<int>(nbytes_shared));
   const auto nty = static_cast<unsigned>((args.nrows_x + config.I - 1) / config.I);
   const uint3 blocks_per_ne00_fd =
       init_fastdiv_values(static_cast<uint64_t>(args.ncols_x / ggml_cuda_type_traits<kType>::qk));
@@ -326,7 +331,7 @@ cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const f
   // Row tiles innermost: a list entry's activation tile stays in L2 while
   // its expert's row tiles read it.
   const dim3 grid(nty, static_cast<unsigned>(args.ntj), 1);
-  Iq2PairGluUpKernel<kType, kQ8><<<grid, block_dims, nbytes_shared, stream>>>(
+  Iq2PairGluUpKernel<kType, kQ8, kJ><<<grid, block_dims, nbytes_shared, stream>>>(
       args.x, args.y, args.ids_dst, args.tile_spec, args.dst, gate, glu_op, limit,
       blocks_per_ne00_fd, static_cast<int>(args.nrows_x), static_cast<int>(args.stride_row_x),
       static_cast<int>(args.ncols_y), static_cast<int>(args.nrows_dst), channel_ratio_fd,
@@ -710,7 +715,7 @@ cudaError_t LaunchMxfp4Glu(ggml_backend_cuda_context& ctx, const mmq_args& args,
       args.ncols_x % 256 != 0 || args.nrows_x <= 0 || args.nrows_x % 128 != 0 ||
       args.ncols_dst < kDsv4StagePairMinRows ||
       args.ncols_dst > static_cast<int64_t>(kDsv4StageMaxRows) * args.nchannels_x ||
-      args.ncols_y != args.ncols_dst || args.nrows_dst != args.nrows_x || args.nchannels_x < 32 ||
+      args.ncols_y != args.ncols_dst || args.nrows_dst != args.nrows_x || args.nchannels_x < 16 ||
       args.nchannels_x > 1024 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
       args.nsamples_y != 1 || args.ids_dst == nullptr || args.tile_spec == nullptr ||
       args.J_best != kJ || args.ntj != ((args.ncols_dst + kJ - 1) / kJ) + args.nchannels_x ||
@@ -747,10 +752,9 @@ cudaError_t LaunchIq2PairGluUp(ggml_backend_cuda_context& ctx, const mmq_args& a
                                const float* gate, ggml_glu_op glu_op, float limit, void* q8,
                                int q8_layout, cudaStream_t stream) {
   auto launch = [&]<ggml_type kType>() {
-    return q8 != nullptr ? Launch<kType, true>(ctx, args, gate, glu_op, limit, q8, q8_layout,
-                                               stream)
-                         : Launch<kType, false>(ctx, args, gate, glu_op, limit, q8, q8_layout,
-                                                stream);
+    return q8 != nullptr
+               ? Launch<kType, true, 64>(ctx, args, gate, glu_op, limit, q8, q8_layout, stream)
+               : Launch<kType, false, 64>(ctx, args, gate, glu_op, limit, q8, q8_layout, stream);
   };
   switch (args.type_x) {
     case GGML_TYPE_IQ2_XXS:
@@ -763,12 +767,30 @@ cudaError_t LaunchIq2PairGluUp(ggml_backend_cuda_context& ctx, const mmq_args& a
       return launch.template operator()<GGML_TYPE_IQ3_XXS>();
     case GGML_TYPE_IQ3_S:
       return launch.template operator()<GGML_TYPE_IQ3_S>();
+    case GGML_TYPE_IQ4_XS:
+      return launch.template operator()<GGML_TYPE_IQ4_XS>();
+    case GGML_TYPE_IQ4_NL:
+      return launch.template operator()<GGML_TYPE_IQ4_NL>();
     case GGML_TYPE_Q2_K:
       return launch.template operator()<GGML_TYPE_Q2_K>();
     case GGML_TYPE_Q3_K:
       return launch.template operator()<GGML_TYPE_Q3_K>();
+    case GGML_TYPE_Q4_0:
+      return launch.template operator()<GGML_TYPE_Q4_0>();
+    case GGML_TYPE_Q4_1:
+      return launch.template operator()<GGML_TYPE_Q4_1>();
     case GGML_TYPE_Q4_K:
       return launch.template operator()<GGML_TYPE_Q4_K>();
+    case GGML_TYPE_Q5_0:
+      return launch.template operator()<GGML_TYPE_Q5_0>();
+    case GGML_TYPE_Q5_1:
+      return launch.template operator()<GGML_TYPE_Q5_1>();
+    case GGML_TYPE_Q5_K:
+      return launch.template operator()<GGML_TYPE_Q5_K>();
+    case GGML_TYPE_Q6_K:
+      return launch.template operator()<GGML_TYPE_Q6_K>();
+    case GGML_TYPE_Q8_0:
+      return launch.template operator()<GGML_TYPE_Q8_0>();
     default:
       return cudaErrorInvalidValue;
   }

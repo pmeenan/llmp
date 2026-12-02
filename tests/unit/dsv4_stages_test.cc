@@ -1370,6 +1370,7 @@ TEST_F(Dsv4StagesTest, ExtendedGluPairAndPrequantMatchSeparateProducts) {
     ggml_type up_type;
     ggml_type down_type;
     std::int64_t experts;
+    std::int64_t used;
     std::int64_t k_in;
     std::int64_t n_mid;
     kg::PairGluQ8Layout layout;
@@ -1380,19 +1381,37 @@ TEST_F(Dsv4StagesTest, ExtendedGluPairAndPrequantMatchSeparateProducts) {
   };
   constexpr std::size_t kNoSecond = ~std::size_t{0};
   const std::vector<Case> cases = {
-      {GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, 512, 512, 512, kg::PairGluQ8Layout::kD4, 0, kNoSecond, 0,
-       kNoSecond},
-      {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, 512, 512, 512, kg::PairGluQ8Layout::kD4, 0, kNoSecond,
+      {GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, 512, 6, 512, 512, kg::PairGluQ8Layout::kD4, 0, kNoSecond,
        0, kNoSecond},
-      {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, 64, 512, 512, kg::PairGluQ8Layout::kD4, 0, kNoSecond, 0,
+      {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, 512, 6, 512, 512, kg::PairGluQ8Layout::kD4, 0,
+       kNoSecond, 0, kNoSecond},
+      {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, 64, 6, 512, 512, kg::PairGluQ8Layout::kD4, 0, kNoSecond, 0,
        kNoSecond},
-      {GGML_TYPE_Q3_K, GGML_TYPE_Q3_K, 64, 512, 512, kg::PairGluQ8Layout::kD4, 108, kNoSecond, 108,
+      {GGML_TYPE_Q3_K, GGML_TYPE_Q3_K, 64, 6, 512, 512, kg::PairGluQ8Layout::kD4, 108, kNoSecond,
+       108, kNoSecond},
+      {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, 64, 6, 512, 512, kg::PairGluQ8Layout::kDS4, 0, 2, 0, 2},
+      {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 64, 6, 512, 512, kg::PairGluQ8Layout::kD4, 0, 2, 208,
        kNoSecond},
-      {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, 64, 512, 512, kg::PairGluQ8Layout::kDS4, 0, 2, 0, 2},
-      {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 64, 512, 512, kg::PairGluQ8Layout::kD4, 0, 2, 208,
+      // Newly unlocked GGUF types + E=16 + skew-headroom down_proj (J=128):
+      // n_mid is a multiple of 512 and chosen so ntj * (n_mid / 128) is a
+      // multiple of 48 SMs (non-split reference MMQ for ExpectSameBytes).
+      {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 16, 6, 512, 1536, kg::PairGluQ8Layout::kD4, 0, kNoSecond, 0,
        kNoSecond},
+      {GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 16, 6, 512, 1536, kg::PairGluQ8Layout::kD4, 208, kNoSecond,
+       208, kNoSecond},
+      {GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 16, 6, 512, 1536, kg::PairGluQ8Layout::kDS4, 0, 2, 0, 2},
+      {GGML_TYPE_Q4_K, GGML_TYPE_Q2_K, 16, 6, 512, 1536, kg::PairGluQ8Layout::kD2S6, 0, 2, 80, 82},
+      {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, 32, 4, 512, 512, kg::PairGluQ8Layout::kD4, 0, kNoSecond,
+       0, kNoSecond},
+      {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL, 32, 4, 512, 512, kg::PairGluQ8Layout::kD4, 0, kNoSecond,
+       0, kNoSecond},
+      {GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 16, 1, 512, 1536, kg::PairGluQ8Layout::kDS4, 0, kNoSecond, 0,
+       kNoSecond},
+      {GGML_TYPE_Q4_1, GGML_TYPE_Q4_1, 32, 2, 512, 1536, kg::PairGluQ8Layout::kDS4, 0, 2, 0, 2},
+      {GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, 32, 2, 512, 1536, kg::PairGluQ8Layout::kD4, 0, kNoSecond, 0,
+       kNoSecond},
+      {GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, 32, 2, 512, 1536, kg::PairGluQ8Layout::kDS4, 0, 2, 0, 2},
   };
-  constexpr std::int64_t kUsed = 6;
   constexpr std::int64_t kTokens = kg::kDsv4StagePairMinRows;
   auto make_blocks = [](ggml_type type, std::int64_t k, std::int64_t rows, std::uint64_t seed,
                         std::size_t sa, std::size_t sb, float scale) {
@@ -1422,9 +1441,9 @@ TEST_F(Dsv4StagesTest, ExtendedGluPairAndPrequantMatchSeparateProducts) {
     std::ranges::iota(experts, 0);
     for (std::int64_t t = 0; t < kTokens; ++t) {
       std::shuffle(experts.begin(), experts.end(), random);
-      ids.insert(ids.end(), experts.begin(), experts.begin() + kUsed);
+      ids.insert(ids.end(), experts.begin(), experts.begin() + tc.used);
     }
-    auto* routes = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids);
+    auto* routes = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, tc.used, kTokens), ids);
     auto* gate = Place(ggml_mul_mat_id(c(), gate_w, x, routes));
     auto* up = Place(ggml_mul_mat_id(c(), up_w, x, routes));
     auto* glu = Place(ggml_swiglu_split(c(), gate, up));

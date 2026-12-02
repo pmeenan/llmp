@@ -253,17 +253,16 @@ std::uint64_t Src1Padding(const ggml_cuda_mmq_config& config) {
 }
 
 // mmq.cu's ncols_opt for an expert product, the columns its tile width is
-// chosen for: one expert's average share of the routed rows (69ee2ecc0
-// applies this on every device). For Blackwell MXFP4 + GGML_PREC_F8, size
-// the tile width to absorb per-expert routing skew (mean + max(8, mean/2))
-// so ~95%+ of experts fit in a single column tile instead of re-reading
-// expert weights from DRAM twice.
+// chosen for: size the tile width to absorb per-expert routing skew
+// (mean + max(8, mean/2)) so ~95%+ of experts fit in a single column tile
+// instead of re-reading expert weights from DRAM twice.
 std::int64_t ExpertColumnsOpt(std::int64_t rows, std::int64_t experts,
                               ggml_type type = GGML_TYPE_COUNT,
                               ggml_prec precision = GGML_PREC_UNDEFINED) {
+  static_cast<void>(type);
+  static_cast<void>(precision);
   const std::int64_t mean = (rows + experts - 1) / experts;
-  if (ggml_cuda_mmq_llmp_column_group_override == 0 && type == GGML_TYPE_MXFP4 &&
-      precision == GGML_PREC_F8) {
+  if (ggml_cuda_mmq_llmp_column_group_override == 0) {
     return mean + std::max<std::int64_t>(8, mean / 2);
   }
   return mean;
@@ -271,20 +270,21 @@ std::int64_t ExpertColumnsOpt(std::int64_t rows, std::int64_t experts,
 
 // The tile width a pair's tile list is built for and its products launch
 // at, with or without the activation write-back (one plan serves both): a
-// write-back pair's (mul_mat_q_glu.cu: IQ2_XXS 64, IQ2_XS 128; MXFP4 F8
-// 64 or 128 via mxfp4_mxfp8_mma.cu), the occupancy-two IQ2_XXS product's
-// 64, else upstream's choice (0).
+// write-back pair's (mul_mat_q_glu.cu: occupancy-two J64 for Q8_1 pairs on
+// GB10; MXFP4 F8 64 or 128 via mxfp4_mxfp8_mma.cu), the occupancy-two
+// IQ2_XXS product's 64, else upstream's choice (0).
 int PairListJ(const LaunchContext& launch, const ggml_tensor* first, const ggml_tensor* second) {
   if (second == nullptr) {
     return 0;
   }
   if (GluPair(launch, first, second, true)) {
-    if (first->src[0]->type == GGML_TYPE_MXFP4 &&
-        PackingPrecision(first, Device(launch).cc) == GGML_PREC_F8) {
+    const auto& device = Device(launch);
+    const ggml_type type = first->src[0]->type;
+    if (type == GGML_TYPE_MXFP4 && PackingPrecision(first, device.cc) == GGML_PREC_F8) {
       const std::int64_t rows = first->src[1]->ne[2] * first->src[2]->ne[0];
       const std::int64_t experts = first->src[0]->ne[2];
       const std::int64_t cols_opt =
-          ExpertColumnsOpt(rows, experts, GGML_TYPE_MXFP4, GGML_PREC_F8);
+          ExpertColumnsOpt(rows, experts, type, GGML_PREC_F8);
       const std::int64_t ntj128 = ((rows + 127) / 128) + experts;
       const bool aligned_w =
           (first->src[0]->data == nullptr ||
@@ -759,6 +759,10 @@ void ApplyMmqDiagnosticEnvironment() {
 }
 
 std::expected<void, KernelFailure> MulMatQ(LaunchContext& launch, ggml_tensor* node) {
+  if (node != nullptr && node->op == GGML_OP_MUL_MAT_ID &&
+      ggml_cuda_mmq_llmp_column_group_override == 0) {
+    return MulMatIdQCompact(launch, node);
+  }
   auto scratch = PlanMulMatQ(launch, node);
   if (!scratch) {
     return std::unexpected(scratch.error());
@@ -1634,7 +1638,7 @@ std::expected<void, KernelFailure> RunExpertProducts(
                                           ggml_get_glu_op(glu), MulMatIdQPairGluLimit(glu),
                                           glu_q8 ? glu->data : nullptr, stream));
         }
-      } else if (type == GGML_TYPE_IQ2_XXS && iq2_occ2) {
+      } else if (type == GGML_TYPE_IQ2_XXS && iq2_occ2 && j_best == 64) {
         CUDA_CHECK(ggml_cuda_mul_mat_iq2_occ2_pair_product(context, args, stream));
       } else {
         MmqCase(type, precision, context, args, stream);

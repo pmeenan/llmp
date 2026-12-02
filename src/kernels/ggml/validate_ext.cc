@@ -356,9 +356,18 @@ bool IsMulMatIdQPairGluQ8Type(ggml_type type) {
     case GGML_TYPE_IQ2_S:
     case GGML_TYPE_IQ3_XXS:
     case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_IQ4_NL:
     case GGML_TYPE_Q2_K:
     case GGML_TYPE_Q3_K:
+    case GGML_TYPE_Q4_0:
+    case GGML_TYPE_Q4_1:
     case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_0:
+    case GGML_TYPE_Q5_1:
+    case GGML_TYPE_Q5_K:
+    case GGML_TYPE_Q6_K:
+    case GGML_TYPE_Q8_0:
       return true;
     default:
       return false;
@@ -404,7 +413,7 @@ bool IsMulMatIdQPairGluPair(const ggml_tensor* first, const ggml_tensor* second)
   const bool is_q8_pair = IsMulMatIdQPairGluQ8Type(weights->type) && first->op_params[3] == 0;
   const bool is_mxfp4_f8 =
       weights->type == GGML_TYPE_MXFP4 && first->op_params[3] == GGML_PREC_F8;
-  const std::int64_t min_experts = is_mxfp4_f8 ? 32 : 64;
+  const std::int64_t min_experts = 16;
   return (is_q8_pair || is_mxfp4_f8) && weights->ne[0] >= 256 && weights->ne[0] % 256 == 0 &&
          weights->ne[1] >= 128 && weights->ne[1] % 128 == 0 && weights->ne[2] >= min_experts &&
          weights->ne[2] <= 1024 && weights->ne[3] == 1 && source->ne[0] == weights->ne[0] &&
