@@ -461,7 +461,7 @@ __device__ __forceinline__ float GeluTanh(float x) {
   return 0.5f * x * (1.0f + tanhf(kAlpha * x * (1.0f + (kBeta * x * x))));
 }
 
-__device__ __forceinline__ float4 LoadBf16x4(const __nv_bfloat16* p) {
+[[maybe_unused]] __device__ __forceinline__ float4 LoadBf16x4(const __nv_bfloat16* p) {
   const uint2 raw = *reinterpret_cast<const uint2*>(p);
   const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
   const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);

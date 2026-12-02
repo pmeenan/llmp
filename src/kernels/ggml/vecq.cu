@@ -168,7 +168,7 @@ constexpr int kMaxPairs = 256;  // CheckVecQ: used · tokens <= 256
       return false;
   }
 }
-constexpr __device__ bool ShortWarpPrefetch(ggml_type type) {
+[[maybe_unused]] constexpr __device__ bool ShortWarpPrefetch(ggml_type type) {
   return type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
          type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
 }
