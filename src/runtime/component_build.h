@@ -89,6 +89,10 @@ struct ComponentBuildOptions {
   // transformations; actual policy evidence and source sealing still apply.
   std::shared_ptr<const planner::OwnedDeviceFacts>
       tuning{};  // NOLINT(readability-redundant-member-init)
+  // Run the bounded, in-memory startup kernel micro-tuner (< 50 ms, no disk
+  // cache) before backend declaration when no explicit `tuning` is supplied.
+  // Wired from ServingOptions::autotune by Server::Make.
+  bool autotune = false;
   // Optional cap on this source's one growing metadata payment, including
   // accounting overhead. Zero uses the node's startup/running budget and
   // physical headroom. Admission pays actual live demand, never this cap.

@@ -304,5 +304,92 @@ TEST(KernelAutotuneTest, CliToggleParsing) {
   EXPECT_TRUE(parsed_on->command.serving.autotune);
 }
 
+TEST(KernelAutotuneTest, ServingOptionsAutotuneWiresAndSkipsStartupAutotune) {
+  const auto registry = MakeTestMatMulRegistry();
+  planner::DeviceFacts device{.device_class = "sm_121", .arch = 121, .multiprocessors = 48};
+  const planner::Policy policy{};
+  const planner::SelectionView selection(registry, device, policy, false, false);
+
+  const std::vector<AutotuneShapeCandidate> shapes = {
+      AutotuneShapeCandidate{
+          .op = ir::Primitive(ir::Op::kMatMul),
+          .weight_encoding = format::Encoding::kF16,
+          .weight_layout = format::Layout::kDense,
+          .input_encoding = format::Encoding::kF32,
+          .input_layout = format::Layout::kDense,
+          .output_encoding = format::Encoding::kF32,
+          .output_layout = format::Layout::kDense,
+          .k = 4096,
+          .n = 4096,
+      },
+  };
+
+  int timer_calls = 0;
+  const CandidateTimer timer = [&](std::string_view impl, const AutotuneShapeCandidate&,
+                                   std::uint64_t) -> std::expected<double, std::string> {
+    ++timer_calls;
+    return (impl == "test.matmul.fast_alt") ? 0.40 : 1.00;
+  };
+
+  // --no-autotune -> ServingOptions::autotune = false -> skips RunStartupAutotune.
+  const std::array<std::string_view, 1> off_args = {"--no-autotune"};
+  auto parsed_off = ParseArguments(off_args);
+  ASSERT_TRUE(parsed_off.has_value());
+  ASSERT_FALSE(parsed_off->command.serving.autotune);
+
+  StartupAutotuneConfig cfg_off{
+      .enabled = parsed_off->command.serving.autotune,
+      .options = {.rows_to_tune = {1, 4}},
+  };
+  auto skipped = MaybeRunStartupAutotune(cfg_off, selection, shapes, timer);
+  ASSERT_TRUE(skipped.has_value());
+  EXPECT_EQ(timer_calls, 0);
+  EXPECT_EQ(skipped->shapes_tested, 0U);
+  EXPECT_EQ(skipped->candidates_timed, 0U);
+  EXPECT_EQ(skipped->winners_found, 0U);
+  EXPECT_TRUE(skipped->tuned.empty());
+
+  // --autotune (and default) -> ServingOptions::autotune = true -> wires RunStartupAutotune
+  // and populates DeviceFacts::tuned.
+  const std::array<std::string_view, 1> on_args = {"--autotune"};
+  auto parsed_on = ParseArguments(on_args);
+  ASSERT_TRUE(parsed_on.has_value());
+  ASSERT_TRUE(parsed_on->command.serving.autotune);
+
+  StartupAutotuneConfig cfg_on{
+      .enabled = parsed_on->command.serving.autotune,
+      .options = {.rows_to_tune = {1, 4}},
+  };
+  auto wired = MaybeRunStartupAutotune(cfg_on, selection, shapes, timer);
+  ASSERT_TRUE(wired.has_value());
+  EXPECT_EQ(timer_calls, 4);
+  EXPECT_EQ(wired->shapes_tested, 2U);
+  EXPECT_EQ(wired->winners_found, 2U);
+  ASSERT_EQ(wired->tuned.size(), 2U);
+  EXPECT_EQ(wired->tuned.shapes()[0].implementation, "test.matmul.fast_alt");
+  EXPECT_TRUE(wired->tuned.shapes()[0].measured_winner);
+
+  // RunBackendStartupAutotune with enabled = false performs zero probe backend
+  // creation and zero VMM allocations.
+  auto dev = providers::OpenDevice(0);
+  ASSERT_TRUE(dev.has_value());
+  auto stream = dev->execution->CreateStream();
+  ASSERT_TRUE(stream.has_value());
+  bool probe_called = false;
+  auto backend_skipped = RunBackendStartupAutotune(
+      cfg_off, device, registry, policy, shapes, *dev->memory, 0, *dev->execution, *stream,
+      [&]() -> std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string> {
+        probe_called = true;
+        return std::unexpected("should not be called");
+      },
+      [](std::uint64_t) { return true; }, [](std::uint64_t) {});
+  ASSERT_TRUE(backend_skipped.has_value());
+  EXPECT_FALSE(probe_called);
+  EXPECT_TRUE(backend_skipped->tuned.empty());
+  EXPECT_EQ(dev->memory->reservations(), 0U);
+  EXPECT_EQ(dev->memory->backings(), 0U);
+  EXPECT_TRUE(dev->execution->DestroyStream(*stream).has_value());
+}
+
 }  // namespace
 }  // namespace llmp::runtime

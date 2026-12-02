@@ -40,6 +40,7 @@
 #include "providers/device_runtime.h"
 #include "runtime/component_admission.h"
 #include "runtime/component_bindings.h"
+#include "runtime/kernel_autotune.h"
 #include "runtime/llm_policy.h"
 #include "runtime/memory_guard.h"
 #include "runtime/model_settings.h"
@@ -1489,9 +1490,116 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         if (!admitted) return Error(admitted.error());
         metadata = std::move(*admitted);
       }
+      OwnedTunedShapes autotuned;
+      if (options.autotune && !options.tuning && hold->backend->registry().size() != 0 &&
+          !hold->spec.stages.empty() && !hold->layouts.empty()) {
+        // Resolve stage-0 policy with full NumericalEvidence so autotuning races
+        // ONLY numerically qualified candidates (D-126/D-130).
+        planner::Policy stage0_policy;
+        bool policy_ok = true;
+        if (!composition.text.empty() || options.target_policy || forced) {
+          auto parsed = planner::ParsePolicy(
+              options.target_policy ? *options.target_policy : composition.text);
+          if (parsed) {
+            stage0_policy = std::move(*parsed);
+          } else {
+            policy_ok = false;
+          }
+        }
+        if (policy_ok && options.mla_prefill) {
+          const auto add = [](std::vector<std::string>& names, std::string_view name) {
+            if (!std::ranges::contains(names, name)) names.emplace_back(name);
+          };
+          if (*options.mla_prefill == "absorbed") {
+            add(stage0_policy.disabled, "mla_expanded_prefill");
+          } else if (*options.mla_prefill == "expanded") {
+            std::erase(stage0_policy.disabled, "mla_expanded_prefill");
+            add(stage0_policy.enabled, "mla_expanded_always");
+          }
+          planner::Canonicalize(stage0_policy);
+        }
+        const auto& dev_facts = hold->backend->device();
+        const bool fp4_device = (dev_facts.features & execution::kFp4Mma) != 0;
+        const bool fp8_device =
+            (dev_facts.features & execution::kFp8Mma) != 0 && dev_facts.arch == 121;
+        if (policy_ok) {
+          auto numerical = AdmittedNumerics(
+              hold->spec, hold->sources.at(0), artifact->sources(), hold->numerical_semantics[0],
+              {.context = context, .slots = slots}, /*active_stage=*/0, dev_facts,
+              hold->backend->Backend().ConstructionFunding());
+          if (numerical) {
+            if (Fp4Activations(settings.fp4_activation_encoding,
+                               hold->spec.stages[0].role == spec::StageRole::kDrafter,
+                               HoldsFp4Weights(*artifact), fp4_device)) {
+              stage0_policy.products.fp4_activations = true;
+            } else if (Mxfp8Activations(settings.fp4_activation_encoding,
+                                        hold->spec.stages[0].role == spec::StageRole::kDrafter,
+                                        HoldsMxfp4Weights(*artifact), fp4_device)) {
+              stage0_policy.products.mxfp8_activations = true;
+            }
+            if (fp4_device && HoldsDeclaredFp4Matrices(*artifact)) {
+              stage0_policy.products.declared_fp4_inputs = true;
+            }
+            if (DeclaredFp8Inputs(settings.fp8_activation_encoding,
+                                  HoldsDeclaredFp8Matrices(*artifact), fp8_device)) {
+              stage0_policy.products.declared_fp8_inputs = true;
+            }
+            stage0_policy.numerical = std::move(*numerical);
+
+            const planner::StepShape probe_shape{
+                .stage = 0,
+                .phase = planner::Phase::kDecode,
+                .segments = {{.rows = 1, .read_cells = 1, .outputs = 1}},
+            };
+            const components::Bindings probe_bindings{
+                .tensors = hold->tables.at(hold->spec.stages.at(0).artifact),
+                .state = &hold->layouts.at(0),
+                .stages = hold->stages,
+                .artifacts = hold->tables,
+            };
+            auto step_graph = components::BuildStep(
+                hold->spec, /*stage=*/0, probe_shape, probe_bindings,
+                {.vocabulary = hold->choice_vocabulary,
+                 .windowed_spans = options.injected_prompts && options.windowed_spans});
+            if (step_graph) {
+              const auto shapes = ExtractLayer0MatMulShapes(step_graph->graph);
+              if (!shapes.empty()) {
+                const StartupAutotuneConfig autotune_cfg{.enabled = options.autotune};
+                auto tuned = RunBackendStartupAutotune(
+                    autotune_cfg, dev_facts, hold->backend->registry(), stage0_policy, shapes,
+                    node.memory(), node.device_class(), node.execution(),
+                    node.stream(static_cast<std::uint32_t>(index)),
+                    [&node, index, frozen = recipe.frozen_host_masks, held]() {
+                      // Single-op autotune probes run sequentially on one stream with
+                      // allow_lanes=false, so the probe backend must have 0 concurrent lanes.
+                      kernels::DeviceBackendOptions probe_opts{
+                          .lower = {.device_masks = true,
+                                    .frozen_host_masks = frozen,
+                                    .index_scratch_limit = kServingReaderScratchBytes,
+                                    .expert_stride = [held](const ir::WeightRef& ref)
+                                        -> std::uint64_t {
+                                      const auto at = held->pitch.find(ref);
+                                      return at == held->pitch.end() ? 0 : at->second;
+                                    }},
+                          .lanes = {}};
+                      return engine::CreateDeviceBackend(node, static_cast<std::uint32_t>(index),
+                                                         std::move(probe_opts));
+                    },
+                    [metadata, charge_metadata](std::uint64_t bytes) {
+                      return charge_metadata(metadata, bytes);
+                    },
+                    [metadata](std::uint64_t bytes) { metadata->Release(bytes); });
+                if (tuned && !tuned->tuned.empty()) {
+                  autotuned = std::move(tuned->tuned);
+                }
+              }
+            }
+          }
+        }
+      }
       const auto tuning =
           options.tuning ? std::span<const execution::TunedShape>(options.tuning->facts().tuned)
-                         : std::span<const execution::TunedShape>{};
+                         : autotuned.shapes();
       if (auto declared = hold->backend->Declare(
               tuning,
               [metadata, charge_metadata](std::uint64_t bytes) {

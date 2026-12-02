@@ -32,8 +32,11 @@
 #include "format/layout.h"
 #include "ir/graph.h"
 #include "ir/op.h"
+#include "kernels/common/device_backend.h"
+#include "planner/policy.h"
 #include "planner/select.h"
 #include "providers/device_execution.h"
+#include "providers/device_memory.h"
 
 namespace llmp::runtime {
 
@@ -92,6 +95,11 @@ struct AutotuneResult {
   std::size_t winners_found = 0;
   double elapsed_ms = 0.0;
 };
+
+struct StartupAutotuneConfig {
+  bool enabled = true;
+  AutotuneOptions options{};
+};
 // NOLINTEND(readability-redundant-member-init)
 
 // Times a single candidate on `stream` using providers::TimingMark (warmup_runs +
@@ -118,6 +126,32 @@ std::vector<AutotuneShapeCandidate> ExtractLayer0MatMulShapes(const ir::Graph& g
 std::expected<AutotuneResult, std::string> RunStartupAutotune(
     const planner::SelectionView& selection, std::span<const AutotuneShapeCandidate> shapes,
     const CandidateTimer& timer, const AutotuneOptions& options = {});
+
+// Runs `RunStartupAutotune` when `config.enabled` is true; otherwise returns
+// an empty `AutotuneResult` without invoking `timer`.
+std::expected<AutotuneResult, std::string> MaybeRunStartupAutotune(
+    const StartupAutotuneConfig& config, const planner::SelectionView& selection,
+    std::span<const AutotuneShapeCandidate> shapes, const CandidateTimer& timer);
+
+// Full model-load startup micro-tuner over a device backend:
+// - Returns an empty `AutotuneResult` immediately when `!config.enabled`,
+//   `shapes.empty()`, `registry.size() == 0`, or no `(shape, M)` has >= 2
+//   numerically qualified candidates in `planner::SelectionView` (zero device
+//   allocations, zero probe backend creation).
+// - Otherwise creates a temporary probe backend via `make_probe_backend`,
+//   allocates one bounded temporary VMM buffer in `memory` (`device_class`),
+//   zero-fills the weight/activation regions, races only `SelectionView::Candidates()`
+//   using real lowered `StepProgram::Run` timed with `TimeOnDeviceStream`, and
+//   releases all temporary backend and VMM resources before returning.
+std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
+    const StartupAutotuneConfig& config, const planner::DeviceFacts& device,
+    const execution::Registry& registry, const planner::Policy& policy,
+    std::span<const AutotuneShapeCandidate> shapes, providers::VmmProvider& memory,
+    std::size_t device_class, providers::DeviceExecution& execution, providers::StreamId stream,
+    const std::function<std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string>()>&
+        make_probe_backend,
+    const std::function<bool(std::uint64_t)>& charge,
+    const std::function<void(std::uint64_t)>& release);
 
 }  // namespace llmp::runtime
 

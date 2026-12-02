@@ -2132,16 +2132,20 @@ TEST_F(GgmlExtOpsTest, ExpertProductsCoverSkewedRoutingAndEmptyExperts) {
 // and MXFP4 under each activation packing it takes.
 TEST_F(GgmlExtOpsTest, ExpertTileProductsInOneExpertGroupsKeepUpstreamsBits) {
   const int cc = ComputeCapability();
-  constexpr std::int64_t kExperts = 24;
+  constexpr std::int64_t kExperts = 16;
   constexpr std::int64_t kUsed = 2;
   constexpr std::int64_t kOut = 640;
   constexpr std::int64_t kInner = 256;
-  constexpr std::int64_t kTokens = 1536;
-  // Both upstream's mean share (128) and ExpertColumnsOpt's skew-headroom
-  // share (192) pick J = 128, giving 24 seam entries + 24 experts = 48 column
-  // tiles (kExpertTiles = 1) and 5 x 48 = 240 tiles (100% wave efficiency on
-  // both 48-SM GB10 and 80-SM RTX 3080 Ti, so every arm is non-split).
-  constexpr int kExpertTiles = 1;
+  constexpr std::int64_t kTokens = 2048;
+  // 4,096 routed rows across 16 experts: upstream's mean share (256 -> 2 tiles
+  // at J=128 vs 3 at J=112) and ExpertColumnsOpt's skew-headroom share
+  // (256 + 128 = 384 -> 3 tiles at J=128 vs 4 at J=112) both pick J = 128 on
+  // Ampere and Blackwell, giving 32 seam entries + 16 experts = 48 column
+  // tiles (kExpertTiles = MmqExpertTiles(48, 16) = 2) and 5 x 48 = 240 tiles
+  // (100% wave efficiency on both 48-SM GB10 and 80-SM RTX 3080 Ti, so every
+  // arm is non-split and shares the exact same J = 128 tile geometry).
+  constexpr int kExpertTiles = 2;
+  ASSERT_EQ(kg::MmqExpertTiles(48, kExperts), kExpertTiles);
   struct Restore {
     ~Restore() { kg::SetMmqColumnGroupOverride(0); }
   } restore;
