@@ -3830,11 +3830,13 @@ bool AcceptsHcFold(const ex::CapabilityQuery& q) {
   if (!HcFoldExtents(static_cast<std::int64_t>(width), p->streams, static_cast<std::int64_t>(rows),
                      p->prepared))
     return false;
-  // The prepared and rounded rows past the vector product's columns, of
-  // whole 128-value MXFP8 rows (HcMixLayout), rounded only beside prepared.
-  if (p->prepared && (rows <= static_cast<std::uint64_t>(kMxfp8VecWaveColumns) || width % 128 != 0))
+  // Prepared MXFP8 and rounded BF16 rows are only used past the vector
+  // product's columns; prepared MXFP8 additionally requires whole 128-value
+  // rows (HcMixLayout).
+  if ((p->prepared || p->rounded) && rows <= static_cast<std::uint64_t>(kMxfp8VecWaveColumns))
     return false;
-  return !p->rounded || p->prepared;
+  if (p->prepared && width % 128 != 0) return false;
+  return true;
 }
 bool AcceptsHcCombine(const ex::CapabilityQuery& q) {
   const auto* res = Operand(q, 0);

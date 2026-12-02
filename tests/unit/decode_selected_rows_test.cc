@@ -947,7 +947,7 @@ TEST(DecodeSelectedRows, LoweringRequiresTheDirectSideInputAndPagedComponent) {
           .save = {}};
       auto lowered = kg::LowerStep({*plan, step, shape, addresses, kContext}, *registry, {},
                                    {.selected_source = source->get()});
-      if (bad == 0) {
+      if (bad == 0 || bad == 3) {
         ASSERT_TRUE(lowered) << lowered.error().detail;
         ASSERT_EQ(lowered->selected.size(), 1U);
         ASSERT_EQ(lowered->inputs.size(), 1U);
@@ -955,11 +955,8 @@ TEST(DecodeSelectedRows, LoweringRequiresTheDirectSideInputAndPagedComponent) {
         EXPECT_EQ(lowered->inputs[0].component, kWeight.component);
       } else {
         ASSERT_FALSE(lowered);
-        EXPECT_TRUE(
-            lowered.error().detail ==
-                "selected rows require a complete split table and its checked side-row input" ||
-            lowered.error().detail ==
-                "resident rows require matching batched I32 IDs and F32 output");
+        EXPECT_EQ(lowered.error().detail,
+                  "selected rows require a complete split table and its checked side-row input");
       }
     }
   }

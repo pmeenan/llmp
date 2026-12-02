@@ -3076,8 +3076,10 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
   const std::size_t k = passes.size();
   if (k < 2) return fallback();
   const auto stage = passes[0].shape.stage;
+  const bool stage_has_row_tables = std::ranges::any_of(
+      runner.row_tables_, [stage](const auto& t) { return t && t->config.weight.stage == stage; });
   if (stage == 0 || stage >= runner.slots_.stages() || runner.ReadsHistory(stage) ||
-      !runner.row_tables_.empty()) {
+      stage_has_row_tables) {
     return fallback();
   }
   const std::size_t seg_count = passes[0].shape.segments.size();

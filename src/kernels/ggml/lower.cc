@@ -8724,30 +8724,33 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const ir::TensorDesc& od = p_.tensor(n.out[0]);
       const auto width = static_cast<std::int64_t>(od.ne(0));
       const auto nt = static_cast<std::int64_t>(od.ne(1));
-      if (!p.prepared) {
+      if (!p.prepared && !p.rounded) {
         ggml_tensor* t = HcMixBf16(c_, src(0), src(1), hc);
         if (!t) return Refused("HC fold exceeds native parameter or storage bounds");
         Node(t, id);
         set(0, t);
         return {};
       }
-      ggml_tensor* both = HcMixBf16(c_, src(0), src(1), hc, true, p.rounded);
+      ggml_tensor* both = HcMixBf16(c_, src(0), src(1), hc, p.prepared, p.rounded);
       if (!both) return Refused("prepared HC fold exceeds native storage bounds");
       Node(both, id);
-      const HcMixLayout mix{.width = width, .t = nt, .bf16 = p.rounded};
+      const HcMixLayout mix{.width = width, .t = nt, .mxfp8 = p.prepared, .bf16 = p.rounded};
       ggml_tensor* mixed = TypedView(c_, both, GGML_TYPE_F32, width, nt, HcMixLayout::mixed());
-      ggml_tensor* rows =
-          TypedView(c_, both, GGML_TYPE_I8, static_cast<std::int64_t>(mix.quantized_bytes()), 1,
-                    mix.quantized());
       Node(mixed, id);
-      Node(rows, id);
       set(0, mixed);
-      set(1, rows);
       placed_root_[n.out[0].v] = both;
+      std::size_t out_idx = 1;
+      if (p.prepared) {
+        ggml_tensor* rows =
+            TypedView(c_, both, GGML_TYPE_I8, static_cast<std::int64_t>(mix.quantized_bytes()), 1,
+                      mix.quantized());
+        Node(rows, id);
+        set(out_idx++, rows);
+      }
       if (p.rounded) {
         ggml_tensor* rounded = TypedView(c_, both, GGML_TYPE_BF16, width, nt, mix.rounded());
         Node(rounded, id);
-        set(2, rounded);
+        set(out_idx++, rounded);
       }
       return {};
     }
@@ -11892,9 +11895,10 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
     }
     if (made.key == ir::Fused(FusedKind::kHcFold)) {
       const auto p = made.Params<ir::HcFoldParams>();
-      if (!p.prepared) return 0;
+      if (!p.prepared && !p.rounded) return 0;
       return HcMixLayout{.width = static_cast<std::int64_t>(t.ne(0)),
                          .t = static_cast<std::int64_t>(t.ne(1)),
+                         .mxfp8 = p.prepared,
                          .bf16 = p.rounded}
           .bytes();
     }

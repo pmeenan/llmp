@@ -74,7 +74,7 @@ std::expected<Geometry, Failure> Shape(const ir::Node& node,
   if (!w.paged_weight) {
     auto weight = detail::WeightOf(w);
     if (!weight) return std::unexpected(weight.error());
-    if (ids.side_rows_component || ids.desc.format.encoding != format::Encoding::kI32 ||
+    if (ids.desc.format.encoding != format::Encoding::kI32 ||
         ids.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(ids.desc) ||
         ids.desc.ne(1) != f.shape.ne[2] || ids.desc.ne(2) != f.shape.ne[3] || ids.desc.ne(3) != 1 ||
         ids.desc.ne(0) >= (1ULL << 31) || out.desc.format.encoding != format::Encoding::kF32 ||

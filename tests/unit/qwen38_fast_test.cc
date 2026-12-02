@@ -1467,7 +1467,8 @@ TEST_F(Qwen38FastTest, HcLoAndMixAreTheirFormulas) {
     ggml_tensor* act = kg::HcLo(c(), lo, hc);
     ggml_tensor* mixed = kg::HcMixBf16(c(), xn, gate, hc);
     ggml_tensor* blob = kg::HcMixBf16(c(), xn, gate, hc, true, true);
-    Run({act, mixed, blob});
+    ggml_tensor* rounded_only = kg::HcMixBf16(c(), xn, gate, hc, false, true);
+    Run({act, mixed, blob, rounded_only});
     EXPECT_EQ(PlannedFor(act), kg::kHcLoName);
     EXPECT_EQ(PlannedFor(mixed), kg::kHcMixBf16Name);
     std::vector<double> want_lo(lo_h.size());
@@ -1506,6 +1507,16 @@ TEST_F(Qwen38FastTest, HcLoAndMixAreTheirFormulas) {
     std::vector<std::uint16_t> rounded(want.size());
     std::memcpy(rounded.data(), bytes.data() + ml.rounded(), rounded.size() * 2);
     EXPECT_EQ(rounded, ToBf16(got));
+    // Rounded-only blob: F32 mixed + BF16 rounded without MXFP8 quantization.
+    const kg::HcMixLayout rl{.width = width, .t = t, .mxfp8 = false, .bf16 = true};
+    const auto rbytes = Download<std::uint8_t>(rounded_only);
+    ASSERT_EQ(rbytes.size(), rl.bytes());
+    std::vector<float> r_mixed(want.size());
+    std::memcpy(r_mixed.data(), rbytes.data() + kg::HcMixLayout::mixed(), r_mixed.size() * 4);
+    EXPECT_EQ(r_mixed, got);
+    std::vector<std::uint16_t> r_rounded(want.size());
+    std::memcpy(r_rounded.data(), rbytes.data() + rl.rounded(), r_rounded.size() * 2);
+    EXPECT_EQ(r_rounded, ToBf16(got));
   }
 }
 

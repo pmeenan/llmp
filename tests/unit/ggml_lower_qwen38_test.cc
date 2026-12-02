@@ -589,9 +589,9 @@ class GgmlLowerQwen38 : public testing::TestWithParam<fx::Form> {};
 std::string_view FrozenPlacements(fx::Form form) {
   switch (form) {
     case fx::Form::kCutlass:
-      return "8f7112c2c7d4d2709b2265ec54a2defcb55ce3329d2df232e293c20069daab66";
+      return "bfafefe878582a2dd1b71ba1c8e44e2134da632d4f387395f698d2019e08efb9";
     case fx::Form::kGgmlExperts:
-      return "fa7fecb6ae1b514bfeb3709f82ee3f785288de20bf7a118e9491566f6f5f7993";
+      return "ee2f6649d3cc88eb7fa9cee6ba9a8f703ffdf438065787670b8f42c52564a735";
     case fx::Form::kGguf:
       return "32acce82d2eefeda55dd71b8c82d42468868a183d38002eedae548ff9bc51c92";
   }
@@ -1951,10 +1951,17 @@ TEST(GgmlLowerQwen38Test, HcFoldCapabilitiesUseVectorAndStorageBounds) {
   p.prepared = true;
   p.rounded = true;
   EXPECT_TRUE(fold->accepts(q));
+  p.prepared = false;
+  p.rounded = true;
+  EXPECT_TRUE(fold->accepts(q));
+  p.prepared = true;
+  p.rounded = true;
   inputs[0].ne[0] = inputs[1].ne[0] = ((1U << 20) + 128U) * 9ULL;
   EXPECT_FALSE(fold->accepts(q));
   p.prepared = false;
   p.rounded = false;
+  EXPECT_TRUE(fold->accepts(q));
+  p.rounded = true;
   EXPECT_TRUE(fold->accepts(q));
   p.prepared = true;
   p.rounded = true;

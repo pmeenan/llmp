@@ -1638,12 +1638,13 @@ ggml_tensor* ScaledSiluBf16(ggml_context* context, ggml_tensor* lo, float scale)
 // Native scalar parameters, vector width, output grid and input byte bounds.
 bool HcFoldExtents(std::int64_t width, std::int64_t hc, std::int64_t rows, bool prepared = false);
 // `normed` and `gate` BF16 [width · hc, t] (packed rows): F32 [width, t];
-// or, with `mxfp8`, a blob of that F32 output, its MXFP8 quantization (as
-// llmp.mxfp8.quantize's, for the products that read it) and, with
-// `bf16`, it rounded to BF16 (HcMixLayout).
+// or, with `mxfp8` and/or `bf16`, a blob of that F32 output, optionally its
+// MXFP8 quantization (as llmp.mxfp8.quantize's, for the products that read it)
+// and/or it rounded to BF16 (HcMixLayout).
 struct HcMixLayout {
   std::int64_t width = 0;
   std::int64_t t = 0;
+  bool mxfp8 = true;
   bool bf16 = false;
   static constexpr std::uint64_t Align(std::uint64_t b) { return (b + 255) / 256 * 256; }
   static constexpr std::uint64_t mixed() { return 0; }
@@ -1651,7 +1652,7 @@ struct HcMixLayout {
     return Align(static_cast<std::uint64_t>(width * t) * sizeof(float));
   }
   std::uint64_t quantized_bytes() const;
-  std::uint64_t rounded() const { return Align(quantized() + quantized_bytes()); }
+  std::uint64_t rounded() const { return Align(quantized() + (mxfp8 ? quantized_bytes() : 0)); }
   std::uint64_t bytes() const {
     return rounded() + (bf16 ? static_cast<std::uint64_t>(width * t) * 2 : 0);
   }

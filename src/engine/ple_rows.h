@@ -87,7 +87,7 @@ struct PleRowPlan {
 
 inline constexpr std::uint64_t kPleBlock = 4096;
 inline constexpr std::uint64_t kPleMaxRead = std::uint64_t{64} << 10U;
-inline constexpr std::uint64_t kPleDefaultCacheBytes = std::uint64_t{128} << 20U;  // 128 MiB
+inline constexpr std::uint64_t kPleDefaultCacheBytes = std::uint64_t{512} << 20U;  // 512 MiB
 
 // Plans a chunk's rows. Refused if a row is outside the table, the table's
 // placement is not 4 KiB-aligned where it must be, or the reads need more
@@ -144,6 +144,28 @@ constexpr bool RowTableFitsResident(std::uint64_t owner_bytes, std::uint64_t nod
   if (node_budget == 0) return false;
   const std::uint64_t cap = ((node_budget / 3U) * 2U) + (((node_budget % 3U) * 2U) / 3U);
   return owner_bytes <= cap;
+}
+
+// Default activation/workspace + fixed-catalog headroom reserved alongside
+// artifacts and configured KV/SSM state when deciding whether row-addressable
+// tables stay VMM-resident rather than row-paged on demand (~2.7 GiB fixed
+// catalog/plans + up to ~6.8 GiB prefill workspace at 8192-row chunks).
+inline constexpr std::uint64_t kRowTableWorkspaceHeadroom = std::uint64_t{10} << 30U;  // 10 GiB
+
+// State-aware residency check: keeps row tables resident in cataloged,
+// evictable VMM (D-006/D-008) whenever all artifacts' weights plus all
+// configured conversation slots' state plus workspace headroom fit within
+// `node_budget`.
+constexpr bool RowTableFitsResident(std::uint64_t total_artifact_bytes,
+                                    std::uint64_t total_state_bytes, std::uint64_t node_budget,
+                                    std::uint64_t headroom = kRowTableWorkspaceHeadroom) {
+  if (node_budget == 0) return false;
+  std::uint64_t needed = 0;
+  if (__builtin_add_overflow(total_artifact_bytes, total_state_bytes, &needed) ||
+      __builtin_add_overflow(needed, headroom, &needed)) {
+    return false;
+  }
+  return needed <= node_budget;
 }
 
 // Computes a catalog-paid 4-KiB block cache size (power-of-2 number of 4-way

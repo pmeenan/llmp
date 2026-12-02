@@ -634,6 +634,31 @@ bool FeedsRouter(const MatchContext& c, TensorId mixed) {
   return false;
 }
 
+// Whether any reader of `mixed` consumes MXFP8-prepared rows (either an
+// explicit Prepare to MXFP8, or a product whose weight is MXFP8, which
+// mxfp8_inputs / routed MXFP8 rewrites will prepare in round 1).
+bool NeedsPreparedFold(const MatchContext& c, TensorId mixed) {
+  for (const NodeId r : c.readers(mixed)) {
+    const ir::Node& q = c.node(r);
+    if (q.key == Prim(Op::kPrepare) && q.src[0] == mixed &&
+        ir::PreparedRows(c.tensor(q.out[0]).format)) {
+      return true;
+    }
+    if ((q.key == Prim(Op::kMatMul) || q.key == Prim(Op::kMatMulId)) && q.src[1] == mixed &&
+        c.tensor(q.src[0]).format.encoding == Encoding::kMxfp8) {
+      return true;
+    }
+    if ((q.key == ir::Fused(FusedKind::kMatMulGlu) ||
+         q.key == ir::Fused(FusedKind::kMatMulIdGlu)) &&
+        q.src[2] == mixed &&
+        (c.tensor(q.src[0]).format.encoding == Encoding::kMxfp8 ||
+         c.tensor(q.src[1]).format.encoding == Encoding::kMxfp8)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Whether the mixed stream feeds a router or any downstream product whose
 // authenticated incumbent arithmetic is BF16-input F32-accumulate.
 bool NeedsRoundedFold(const MatchContext& c, TensorId mixed) {
@@ -796,9 +821,9 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
       Is(c, Made(c, m.x), Op::kReshape) ? Made(c, c.node(Made(c, m.x)).src[0]) : NodeId{};
   if (!Is(c, gathered, Op::kGetRows)) {
     ir::HcFoldParams wide = fold;
-    wide.prepared = true;
+    wide.prepared = NeedsPreparedFold(c, mixed);
     wide.rounded = NeedsRoundedFold(c, mixed);
-    if (fold_ok(wide)) {
+    if ((wide.prepared || wide.rounded) && fold_ok(wide)) {
       fold = wide;
     }
   }

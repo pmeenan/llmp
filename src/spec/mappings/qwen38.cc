@@ -369,7 +369,7 @@ constexpr std::array kPolicies = {
 // across depths); a conversation-owned adaptive depth of three.
 constexpr ServingRecipe kServing{.family = "Qwen3.8",
                                  .name = "Qwen3.8",
-                                 .prefill_rows = 4096,
+                                 .prefill_rows = 8192,
                                  .draft_rows = true,
                                  .mtp_waves = true,
                                  .default_draft_rows = 3,

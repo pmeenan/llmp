@@ -11555,11 +11555,13 @@ TEST(PlannerPatternTest, HyperConnectionPrepAndFoldInputsFireOnAffineRank16) {
   ASSERT_GE(std::ranges::count(planned.applied, "hc_fold_inputs", &Applied::pattern), 2);
   EXPECT_TRUE(ir::Verify(planned.graph).has_value());
 
+  bool saw_prepared_fold = false;
   bool saw_rounded_fold = false;
   bool q_reads_bf16 = false;
   bool glu_reads_bf16 = false;
   for (const ir::Node& n : planned.graph.nodes()) {
     if (n.key == ir::Fused(FusedKind::kHcFold)) {
+      saw_prepared_fold = n.Params<ir::HcFoldParams>().prepared;
       saw_rounded_fold = n.Params<ir::HcFoldParams>().rounded;
     } else if (n.key == ir::Primitive(Op::kMatMul) &&
                planned.graph.tensor(n.src[0]).ne(0) == width &&
@@ -11569,6 +11571,7 @@ TEST(PlannerPatternTest, HyperConnectionPrepAndFoldInputsFireOnAffineRank16) {
       glu_reads_bf16 = planned.graph.tensor(n.src[2]).format.encoding == Encoding::kBF16;
     }
   }
+  EXPECT_FALSE(saw_prepared_fold);
   EXPECT_TRUE(saw_rounded_fold);
   EXPECT_TRUE(q_reads_bf16);
   EXPECT_TRUE(glu_reads_bf16);

@@ -325,6 +325,27 @@ TEST(PleRowsTest, RowTableFitsResidentUsesTwoThirdsBudget) {
   EXPECT_FALSE(RowTableFitsResident(UINT64_MAX, UINT64_MAX));
 }
 
+TEST(PleRowsTest, RowTableFitsResidentStateAwareOverload) {
+  using llmp::engine::kRowTableWorkspaceHeadroom;
+  using llmp::engine::RowTableFitsResident;
+  constexpr std::uint64_t kGiB = 1ULL << 30U;
+  constexpr std::uint64_t kSparkBudget = 114ULL * kGiB;
+  EXPECT_EQ(kRowTableWorkspaceHeadroom, 10ULL * kGiB);
+  // Zero budget always falls back to row-paging.
+  EXPECT_FALSE(RowTableFitsResident(1ULL * kGiB, 1ULL * kGiB, 0));
+  // 85 GiB model + 5 GiB state + 10 GiB headroom = 100 GiB <= 114 GiB -> VMM-resident.
+  EXPECT_TRUE(RowTableFitsResident(85ULL * kGiB, 5ULL * kGiB, kSparkBudget));
+  // Exact boundary fits; +1 byte row-pages.
+  EXPECT_TRUE(RowTableFitsResident(98ULL * kGiB, 6ULL * kGiB, kSparkBudget));
+  EXPECT_FALSE(RowTableFitsResident(98ULL * kGiB, (6ULL * kGiB) + 1, kSparkBudget));
+  // 103 GiB model + 5 GiB state + 10 GiB headroom = 118 GiB > 114 GiB -> row-pages so
+  // conversation state and 8K prefill workspace still fit.
+  EXPECT_FALSE(RowTableFitsResident(103ULL * kGiB, 5ULL * kGiB, kSparkBudget));
+  // Overflow-safe near UINT64_MAX.
+  EXPECT_FALSE(RowTableFitsResident(UINT64_MAX, 1ULL, UINT64_MAX));
+  EXPECT_FALSE(RowTableFitsResident(UINT64_MAX - (9ULL * kGiB), 0, UINT64_MAX));
+}
+
 // The reads' outcomes, on the storage fake, under the storage lane's rules:
 // an unknown submission is in flight and waited for (its row counts once
 // its completion proves it); a short read or an error refuses the chunk's
@@ -1009,7 +1030,7 @@ PleBlockCache::StepPlan RunCachedStepAndVerify(PleBlockCache& cache, const PleTa
 TEST(PleRowsTest, BlockCacheSizingScalesWithBudgetAndTable) {
   constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
   constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
-  // Spark budget (111 GiB), 28.8 GB PLE table -> full 128 MiB default cache.
+  // Spark budget (111 GiB), 28.8 GB PLE table -> full 512 MiB default cache.
   EXPECT_EQ(PleBlockCacheBytes(28ULL * kGiB, 111ULL * kGiB, 1), kPleDefaultCacheBytes);
   // Small test budget (128 MiB) -> 1/64 = 2 MiB.
   EXPECT_EQ(PleBlockCacheBytes(28ULL * kGiB, 128ULL * kMiB, 1), 2ULL * kMiB);

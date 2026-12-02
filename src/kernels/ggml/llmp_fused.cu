@@ -3081,11 +3081,11 @@ __global__ void __launch_bounds__(256)
                              static_cast<std::uint64_t>(width8 / 4))] =
             static_cast<std::uint8_t>(e);
       }
-      if constexpr (kRound) {
-        const uint2 a = ToBf16x4(lo);
-        const uint2 b = ToBf16x4(hi);
-        rounded[i] = make_uint4(a.x, a.y, b.x, b.y);
-      }
+    }
+    if constexpr (kRound) {
+      const uint2 a = ToBf16x4(lo);
+      const uint2 b = ToBf16x4(hi);
+      rounded[i] = make_uint4(a.x, a.y, b.x, b.y);
     }
   }
 }
@@ -6201,25 +6201,29 @@ std::expected<void, KernelFailure> RunHcMixBf16(LaunchContext& launch, ggml_tens
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const int hc = LlmpOpInt(node, 0);
-    const HcMixLayout layout{
-        .width = LlmpOpInt(node, 1), .t = LlmpOpInt(node, 2), .bf16 = LlmpOpInt(node, 4) == 1};
     const bool quantize = LlmpOpInt(node, 3) == 1;
+    const HcMixLayout layout{.width = LlmpOpInt(node, 1),
+                             .t = LlmpOpInt(node, 2),
+                             .mxfp8 = quantize,
+                             .bf16 = LlmpOpInt(node, 4) == 1};
     auto* blob = static_cast<std::uint8_t*>(node->data);
-    const mxfp8::RowsLayout rows{.k = static_cast<std::uint64_t>(layout.width),
-                                 .rows = static_cast<std::uint64_t>(layout.t)};
-    std::uint8_t* codes = blob + layout.quantized() + rows.codes();
-    std::uint8_t* scales = blob + layout.quantized() + rows.scales();
-    auto* rounded = reinterpret_cast<uint4*>(blob + layout.rounded());
+    std::uint8_t* codes = nullptr;
+    std::uint8_t* scales = nullptr;
+    cudaStream_t s = context.stream();
+    if (quantize) {
+      const mxfp8::RowsLayout rows{.k = static_cast<std::uint64_t>(layout.width),
+                                   .rows = static_cast<std::uint64_t>(layout.t)};
+      codes = blob + layout.quantized() + rows.codes();
+      scales = blob + layout.quantized() + rows.scales();
+      // The padding rows' scales are zero, never stale bytes.
+      (void)cudaMemsetAsync(scales, 0, rows.bytes() - rows.scales(), s);
+    }
+    auto* rounded = layout.bf16 ? reinterpret_cast<uint4*>(blob + layout.rounded()) : nullptr;
     const auto* normed = static_cast<const uint4*>(node->src[0]->data);
     const auto* gate = static_cast<const uint4*>(node->src[1]->data);
     auto* dst = reinterpret_cast<float4*>(blob + HcMixLayout::mixed());
     const auto width8 = static_cast<int>(layout.width / 8);
     const float inv_hc = 1.0f / static_cast<float>(hc);
-    cudaStream_t s = context.stream();
-    if (quantize) {
-      // The padding rows' scales are zero, never stale bytes.
-      (void)cudaMemsetAsync(scales, 0, rows.bytes() - rows.scales(), s);
-    }
     const dim3 grid(Blocks(width8, kThreads),
                     static_cast<unsigned>(std::min<std::int64_t>(layout.t, 65535)));
     if (hc == 4) {
@@ -6228,6 +6232,9 @@ std::expected<void, KernelFailure> RunHcMixBf16(LaunchContext& launch, ggml_tens
             normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
       } else if (quantize) {
         HcMixBf16Kernel<true, false, 4><<<grid, kThreads, 0, s>>>(
+            normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
+      } else if (layout.bf16) {
+        HcMixBf16Kernel<false, true, 4><<<grid, kThreads, 0, s>>>(
             normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
       } else {
         HcMixBf16Kernel<false, false, 4><<<grid, kThreads, 0, s>>>(
@@ -6238,6 +6245,9 @@ std::expected<void, KernelFailure> RunHcMixBf16(LaunchContext& launch, ggml_tens
           normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
     } else if (quantize) {
       HcMixBf16Kernel<true, false, 0><<<grid, kThreads, 0, s>>>(
+          normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
+    } else if (layout.bf16) {
+      HcMixBf16Kernel<false, true, 0><<<grid, kThreads, 0, s>>>(
           normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
     } else {
       HcMixBf16Kernel<false, false, 0><<<grid, kThreads, 0, s>>>(

@@ -220,7 +220,8 @@ struct PreparedPlacement {
 std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
     ComponentHold& hold, const ja::Artifact& artifact, const ja::Artifact* draft_artifact,
     StoredComponentBindings& bindings, std::span<const planner::StepShape> setup,
-    [[maybe_unused]] bool indexed_masks, std::uint64_t node_budget) {
+    [[maybe_unused]] bool indexed_masks, std::uint64_t total_state_bytes,
+    std::uint64_t node_budget) {
   // Each weight's place, by what the steps bind (the head's included;
   // a state-only prompt chunk binds a subset), and a head row's width:
   // its logits' (the head's vocabulary).
@@ -235,32 +236,43 @@ std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
   }
   // A table read by rows only where that holds less than the table (its
   // landing and slots for the most lookups a setup shape makes,
-  // engine::RowPagingPays) AND keeping the artifact resident would not fit
-  // comfortably in the node's memory budget; otherwise it stays resident in
-  // its normal evictable VMM weight group, so no step waits on O_DIRECT reads.
+  // engine::RowPagingPays) AND keeping all artifacts plus configured state and
+  // workspace headroom resident would not fit in the node's memory budget;
+  // otherwise it stays resident in its normal evictable VMM weight group
+  // (D-006/D-008), so no step waits on O_DIRECT reads.
   {
+    const auto artifact_bytes = [](const ja::Artifact& art) -> std::uint64_t {
+      std::uint64_t bytes = 0;
+      for (const auto& res : art.resources()) {
+        if (__builtin_add_overflow(bytes, res.bytes.value(), &bytes)) {
+          return std::numeric_limits<std::uint64_t>::max();
+        }
+      }
+      for (const auto& arr : art.expert_arrays()) {
+        std::uint64_t arr_bytes = 0;
+        if (__builtin_mul_overflow(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value(),
+                                   &arr_bytes) ||
+            __builtin_add_overflow(bytes, arr_bytes, &bytes)) {
+          return std::numeric_limits<std::uint64_t>::max();
+        }
+      }
+      return bytes;
+    };
+    std::uint64_t total_artifact_bytes = artifact_bytes(artifact);
+    if (draft_artifact != nullptr) {
+      if (__builtin_add_overflow(total_artifact_bytes, artifact_bytes(*draft_artifact),
+                                 &total_artifact_bytes)) {
+        total_artifact_bytes = std::numeric_limits<std::uint64_t>::max();
+      }
+    }
     const auto& rows = bindings.rows;
     std::vector<engine::RunnerConfig::RowTable> paged;
     for (const auto& row : rows) {
       const ja::Artifact& owner =
           hold.spec.stages.at(row.weight.stage).artifact == 0 ? artifact : *draft_artifact;
-      std::uint64_t owner_bytes = 0;
-      for (const auto& res : owner.resources()) {
-        if (__builtin_add_overflow(owner_bytes, res.bytes.value(), &owner_bytes)) {
-          owner_bytes = std::numeric_limits<std::uint64_t>::max();
-          break;
-        }
+      if (engine::RowTableFitsResident(total_artifact_bytes, total_state_bytes, node_budget)) {
+        continue;
       }
-      for (const auto& arr : owner.expert_arrays()) {
-        std::uint64_t arr_bytes = 0;
-        if (__builtin_mul_overflow(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value(),
-                                   &arr_bytes) ||
-            __builtin_add_overflow(owner_bytes, arr_bytes, &owner_bytes)) {
-          owner_bytes = std::numeric_limits<std::uint64_t>::max();
-          break;
-        }
-      }
-      if (engine::RowTableFitsResident(owner_bytes, node_budget)) continue;
       std::uint64_t lookups = 0;
       std::uint64_t table = 0;
       std::uint64_t row_bytes = 0;
@@ -1253,9 +1265,19 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                             ? options.automatic_startup_cap
                             : platform::AvailableMemoryBytes().value_or(0);
     }
-    auto placed =
-        PrepareComponentPlacement(*hold, *artifact, drafter ? &*drafter : nullptr, *stored_bindings,
-                                  setup, serving_policy->indexed_masks(), resident_budget);
+    std::uint64_t total_state_bytes = 0;
+    for (const auto& layout : hold->layouts) {
+      std::uint64_t stage_bytes = 0;
+      if (__builtin_mul_overflow(static_cast<std::uint64_t>(slots), layout.bytes, &stage_bytes) ||
+          __builtin_add_overflow(total_state_bytes, stage_bytes, &total_state_bytes)) {
+        total_state_bytes = std::numeric_limits<std::uint64_t>::max();
+        break;
+      }
+    }
+    auto placed = PrepareComponentPlacement(*hold, *artifact, drafter ? &*drafter : nullptr,
+                                            *stored_bindings, setup,
+                                            serving_policy->indexed_masks(), total_state_bytes,
+                                            resident_budget);
     if (!placed) return Error(placed.error());
     auto placements = std::move(placed->slabs);
     const auto logit_width = placed->logit_width;
