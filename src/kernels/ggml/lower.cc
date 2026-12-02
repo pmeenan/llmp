@@ -1524,6 +1524,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
 }
 
 bool Lowering::BlockScaledGemm(TensorId weight) const {
+  if (p_.tensor(weight).format.encoding != Encoding::kNvfp4) return false;
   return std::ranges::any_of(p_.nodes(), [&](const ir::Node& n) {
     return n.key == ir::Fused(FusedKind::kMoeExperts) && std::ranges::contains(n.sources(), weight);
   });
@@ -4239,6 +4240,10 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         return kMxfp8MoeGemmName;
       case LlmpOp::kMxfp8MoeUnsort:
         return kMxfp8MoeUnsortName;
+      case LlmpOp::kMxfp8MoeGluQuantize:
+        return kMxfp8MoeGluQuantizeName;
+      case LlmpOp::kMxfp8MoeCombineSorted:
+        return kMxfp8MoeCombineSortedName;
       case LlmpOp::kMxfp8MoeGemv:
         return kMxfp8MoeGemvName;
       case LlmpOp::kNvfp4Gemm:
@@ -9702,7 +9707,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto nt = static_cast<std::int64_t>(xd.ne(1));
       const auto used = static_cast<std::int64_t>(ids.ne(0));
       const auto f = static_cast<std::int64_t>(p.hidden);
-      const auto e = static_cast<std::int64_t>(p_.tensor(n.src[8]).ne(0));
+      const auto e = static_cast<std::int64_t>(n.source(8).valid() ? p_.tensor(n.src[8]).ne(0)
+                                                                   : desc(0).ne(2));
       ggml_tensor* weights = ggml_reshape_3d(c_, src(4), 1, used, nt);
       Node(weights, id);
       // scale_input: the weights scale each slot's gate and up products
@@ -9719,7 +9725,54 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       }
       std::vector<ggml_tensor*> inner;
       ggml_tensor* t = nullptr;
-      if (p.ungated_relu2) {
+      if (desc(0).format.encoding == Encoding::kMxfp8) {
+        ggml_tensor* w13_codes = Part(n.src[0], format::PartRole::kCodes);
+        ggml_tensor* w13_scales = Part(n.src[0], format::PartRole::kBlockScales);
+        ggml_tensor* w2_codes = Part(n.src[1], format::PartRole::kCodes);
+        ggml_tensor* w2_scales = Part(n.src[1], format::PartRole::kBlockScales);
+        if (w13_codes == nullptr || w13_scales == nullptr || w2_codes == nullptr ||
+            w2_scales == nullptr) {
+          return Refused("MXFP8 experts require codes and block-scale expert parts");
+        }
+        const bool w13_atoms = desc(0).format.layout == format::Layout::kScaleAtoms;
+        const bool w2_atoms = desc(1).format.layout == format::Layout::kScaleAtoms;
+        const float gate_cap =
+            (!p.ungated_relu2 && p.glu.kind == ir::GluKind::kSwiGluSoftcap) ? p.glu.limit : 0.0f;
+        const float up_cap =
+            (!p.ungated_relu2 && p.glu.kind == ir::GluKind::kSwiGluSoftcap) ? p.glu.up_limit : 0.0f;
+        const MoeGluKind glu_kind =
+            p.ungated_relu2
+                ? MoeGluKind::kRelu2
+                : (p.glu.kind == ir::GluKind::kGeGluTanh ? MoeGluKind::kGeGluTanh
+                                                         : MoeGluKind::kSwiGlu);
+        ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
+        Node(x, id);
+        if (nt <= kMxfp8MoeGemvMaxTokens) {
+          ggml_tensor* act = Mxfp8MoeGemvGlu(c_, w13_codes, w13_scales, x, src(3), f, w13_atoms,
+                                             slot_weights, gate_cap, up_cap, glu_kind);
+          ggml_tensor* down = Mxfp8MoeGemv(c_, w2_codes, w2_scales, act, src(3), width, w2_atoms);
+          t = MoeCombine(c_, down, src(3), nullptr, sum_weights, shared, shared_gate);
+          inner = {act, down};
+        } else {
+          const std::int64_t w13_rows = p.ungated_relu2 ? f : 2 * f;
+          ggml_tensor* route = MoeRoute(c_, src(3), e);
+          ggml_tensor* a1 = Mxfp8MoeQuantize(c_, x, route);
+          ggml_tensor* w13_sw =
+              w13_atoms ? w13_scales : Mxfp8MoeSwizzle(c_, w13_scales, w13_rows, width);
+          ggml_tensor* d1 = Mxfp8MoeGemm(c_, a1, route, w13_codes, w13_sw, w13_rows);
+          ggml_tensor* a2 =
+              Mxfp8MoeGluQuantize(c_, d1, route, slot_weights, gate_cap, up_cap, glu_kind);
+          ggml_tensor* w2_sw = w2_atoms ? w2_scales : Mxfp8MoeSwizzle(c_, w2_scales, width, f);
+          ggml_tensor* d2 = Mxfp8MoeGemm(c_, a2, route, w2_codes, w2_sw, width);
+          t = Mxfp8MoeCombineSorted(c_, d2, route, sum_weights, shared, shared_gate);
+          inner = {route, a1};
+          if (!w13_atoms) inner.push_back(w13_sw);
+          inner.push_back(d1);
+          inner.push_back(a2);
+          if (!w2_atoms) inner.push_back(w2_sw);
+          inner.push_back(d2);
+        }
+      } else if (p.ungated_relu2) {
         ggml_tensor* up_codes = Part(n.src[0], format::PartRole::kCodes);
         ggml_tensor* up_scales = Part(n.src[0], format::PartRole::kBlockScales);
         ggml_tensor* down_codes = Part(n.src[1], format::PartRole::kCodes);
@@ -11472,13 +11525,53 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
   const auto add = [&](const ggml_tensor* t) { total += Round(ggml_nbytes(t), 256); };
   if (n.key == ir::Fused(FusedKind::kMoeExperts)) {
     const auto p = n.Params<ir::MoeExpertsParams>();
+    const ir::TensorDesc& w0 = graph.tensor(n.src[0]);
+    const ir::TensorDesc& w1 = graph.tensor(n.src[1]);
     const ir::TensorDesc& xd = graph.tensor(n.src[2]);
     const ir::TensorDesc& idd = graph.tensor(n.src[3]);
     const auto width = static_cast<std::int64_t>(xd.ne(0));
     const auto nt = static_cast<std::int64_t>(xd.ne(1));
     const auto used = static_cast<std::int64_t>(idd.ne(0));
     const auto f = static_cast<std::int64_t>(p.hidden);
-    const auto e = static_cast<std::int64_t>(graph.tensor(n.src[8]).ne(0));
+    const auto e =
+        static_cast<std::int64_t>(n.source(8).valid() ? graph.tensor(n.src[8]).ne(0) : w0.ne(2));
+    if (w0.format.encoding == Encoding::kMxfp8) {
+      add(ggml_new_tensor_2d(c, GGML_TYPE_F32, width, nt));
+      if (nt <= kMxfp8MoeGemvMaxTokens) {
+        add(ggml_new_tensor_3d(c, GGML_TYPE_F32, f, used, nt));
+        add(ggml_new_tensor_3d(c, GGML_TYPE_F32, width, used, nt));
+      } else {
+        const std::int64_t w13_rows = p.ungated_relu2 ? f : 2 * f;
+        const std::int64_t slots = used * nt;
+        ggml_tensor* ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, used, nt);
+        ggml_tensor* x3 = ggml_new_tensor_3d(c, GGML_TYPE_F32, width, 1, nt);
+        ggml_tensor* route = MoeRoute(c, ids, e);
+        ggml_tensor* a1 = Mxfp8MoeQuantize(c, x3, route);
+        ggml_tensor* d1 = ggml_new_tensor_2d(c, GGML_TYPE_F32, w13_rows, slots);
+        ggml_tensor* a2 = Mxfp8MoeGluQuantize(
+            c, d1, route, nullptr, 0.0f, 0.0f,
+            p.ungated_relu2 ? MoeGluKind::kRelu2 : MoeGluKind::kSwiGlu);
+        ggml_tensor* d2 = ggml_new_tensor_2d(c, GGML_TYPE_F32, width, slots);
+        add(route);
+        add(a1);
+        if (w0.format.layout != format::Layout::kScaleAtoms) {
+          total += Round(mxfp8::SwizzledScaleBytes(static_cast<std::uint64_t>(w13_rows),
+                                                   static_cast<std::uint64_t>(width)) *
+                             static_cast<std::uint64_t>(e),
+                         256);
+        }
+        add(d1);
+        add(a2);
+        if (w1.format.layout != format::Layout::kScaleAtoms) {
+          total += Round(mxfp8::SwizzledScaleBytes(static_cast<std::uint64_t>(width),
+                                                   static_cast<std::uint64_t>(f)) *
+                             static_cast<std::uint64_t>(e),
+                         256);
+        }
+        add(d2);
+      }
+      return total;
+    }
     const moe::ExpertLayout layout{.ffn = static_cast<std::uint64_t>(f),
                                    .width = static_cast<std::uint64_t>(width)};
     ggml_tensor* experts = ggml_new_tensor_2d(c, GGML_TYPE_I8, 16, e);

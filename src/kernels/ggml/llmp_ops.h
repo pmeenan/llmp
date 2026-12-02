@@ -115,6 +115,8 @@ enum class LlmpOp : std::uint8_t {
   kMxfp8MoeSwizzle,
   kMxfp8MoeGemm,
   kMxfp8MoeUnsort,
+  kMxfp8MoeGluQuantize,
+  kMxfp8MoeCombineSorted,
   kMxfp8MoeGemv,
   kMoeCombineSorted,
   kMoeGemv,
@@ -1435,16 +1437,27 @@ ggml_tensor* Mxfp8MoeSwizzle(ggml_context* context, ggml_tensor* scales, std::in
 ggml_tensor* Mxfp8MoeGemm(ggml_context* context, ggml_tensor* a, ggml_tensor* route,
                           ggml_tensor* codes, ggml_tensor* scales, std::int64_t n);
 ggml_tensor* Mxfp8MoeUnsort(ggml_context* context, ggml_tensor* d, ggml_tensor* route);
+ggml_tensor* Mxfp8MoeGluQuantize(ggml_context* context, ggml_tensor* d, ggml_tensor* route,
+                                 ggml_tensor* slot_weights = nullptr, float gate_cap = 0.0f,
+                                 float up_cap = 0.0f, MoeGluKind glu_kind = MoeGluKind::kSwiGlu);
+ggml_tensor* Mxfp8MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor* route,
+                                   ggml_tensor* weights = nullptr, ggml_tensor* shared = nullptr,
+                                   ggml_tensor* shared_gate = nullptr);
 std::expected<void, KernelFailure> CheckMxfp8MoeQuantize(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMxfp8MoeSwizzle(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMxfp8MoeGemm(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMxfp8MoeUnsort(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckMxfp8MoeGluQuantize(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckMxfp8MoeCombineSorted(const ggml_tensor* node);
 std::expected<std::uint64_t, KernelFailure> PlanMxfp8MoeGemm(const LaunchContext& launch,
                                                              const ggml_tensor* node);
 std::expected<void, KernelFailure> RunMxfp8MoeQuantize(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMxfp8MoeSwizzle(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMxfp8MoeGemm(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMxfp8MoeUnsort(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunMxfp8MoeGluQuantize(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunMxfp8MoeCombineSorted(LaunchContext& launch,
+                                                            ggml_tensor* node);
 
 // MXFP8 routed-expert decode GEMV (Op::kMatMulId, tokens <= 16, exact F32):
 // expert-major slot deduplication reading split or scale-atom expert scales
@@ -1452,6 +1465,10 @@ std::expected<void, KernelFailure> RunMxfp8MoeUnsort(LaunchContext& launch, ggml
 inline constexpr std::int64_t kMxfp8MoeGemvMaxTokens = 16;
 ggml_tensor* Mxfp8MoeGemv(ggml_context* context, ggml_tensor* codes, ggml_tensor* scales,
                           ggml_tensor* x, ggml_tensor* ids, std::int64_t n, bool atoms);
+ggml_tensor* Mxfp8MoeGemvGlu(ggml_context* context, ggml_tensor* codes, ggml_tensor* scales,
+                             ggml_tensor* x, ggml_tensor* ids, std::int64_t f, bool atoms,
+                             ggml_tensor* slot_weights = nullptr, float gate_cap = 0.0f,
+                             float up_cap = 0.0f, MoeGluKind glu_kind = MoeGluKind::kSwiGlu);
 std::expected<void, KernelFailure> CheckMxfp8MoeGemv(const ggml_tensor* node);
 std::expected<std::uint64_t, KernelFailure> PlanMxfp8MoeGemv(const LaunchContext& launch,
                                                              const ggml_tensor* node);

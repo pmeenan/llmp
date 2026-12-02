@@ -3984,7 +3984,8 @@ std::optional<Match> MoeRouterMatch(const MatchContext& c, NodeId anchor) {
 }
 
 // moe_experts: the routed experts of a stacked gate and up (the CUTLASS
-// layout's) with the shared expert's gated sum as one node (llmp.moe.gemv
+// layout's, NVFP4 with per-expert tensor scales or MXFP8 without them) with
+// the shared expert's gated sum as one node (llmp.moe.gemv / llmp.mxfp8.moe.gemv
 // or the grouped GEMMs, and the combine), at the sum's place.
 std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
   if (!Is(c, anchor, Op::kExpertReduce) || c.taken(anchor)) {
@@ -3993,15 +3994,19 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
   const ir::Node& er = c.node(anchor);
   const TensorId ids = er.src[2];
   const NodeId mi2 = Made(c, er.src[0]);
-  if (!Is(c, mi2, Op::kMatMulId) || !er.source(3).valid()) {
+  if (!Is(c, mi2, Op::kMatMulId)) {
     return std::nullopt;
   }
-  const auto gd = GatheredAt(c, er.src[3], ids);
-  if (!gd) {
-    return std::nullopt;
+  const bool scaled = er.source(3).valid();
+  std::optional<Gathered> gd;
+  if (scaled) {
+    gd = GatheredAt(c, er.src[3], ids);
+    if (!gd) {
+      return std::nullopt;
+    }
   }
   const NodeId act_node = Made(c, c.node(mi2).src[1]);
-  // Ungated squared-ReLU: MatMulId(up) -> Mul(up_scale) -> Unary(kRelu) -> Mul(r, r).
+  // Ungated squared-ReLU: MatMulId(up) [-> Mul(up_scale)] -> Unary(kRelu) -> Mul(r, r).
   bool ungated_relu2 = false;
   NodeId mi1{};
   NodeId v1{};
@@ -4014,16 +4019,24 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
   std::optional<Gathered> gu;
   if (Is(c, act_node, Op::kGlu)) {
     gl = act_node;
-    mg = Made(c, c.node(gl).src[0]);
-    mu = Made(c, c.node(gl).src[1]);
-    if (!Is(c, mg, Op::kMul) || !Is(c, mu, Op::kMul)) {
-      return std::nullopt;
+    if (scaled) {
+      mg = Made(c, c.node(gl).src[0]);
+      mu = Made(c, c.node(gl).src[1]);
+      if (!Is(c, mg, Op::kMul) || !Is(c, mu, Op::kMul)) {
+        return std::nullopt;
+      }
+      gg = GatheredAt(c, c.node(mg).src[1], ids);
+      gu = GatheredAt(c, c.node(mu).src[1], ids);
+      v1 = Made(c, c.node(mg).src[0]);
+      v2 = Made(c, c.node(mu).src[0]);
+      if (!gg || !gu) {
+        return std::nullopt;
+      }
+    } else {
+      v1 = Made(c, c.node(gl).src[0]);
+      v2 = Made(c, c.node(gl).src[1]);
     }
-    gg = GatheredAt(c, c.node(mg).src[1], ids);
-    gu = GatheredAt(c, c.node(mu).src[1], ids);
-    v1 = Made(c, c.node(mg).src[0]);
-    v2 = Made(c, c.node(mu).src[0]);
-    if (!gg || !gu || !Is(c, v1, Op::kView) || !Is(c, v2, Op::kView) ||
+    if (!Is(c, v1, Op::kView) || !Is(c, v2, Op::kView) ||
         c.node(v1).src[0] != c.node(v2).src[0]) {
       return std::nullopt;
     }
@@ -4048,17 +4061,33 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
         c.node(relu_node).Params<ir::UnaryParams>().fn != ir::UnaryFn::kRelu) {
       return std::nullopt;
     }
-    mu = Made(c, c.node(relu_node).src[0]);
-    if (!Is(c, mu, Op::kMul)) {
-      return std::nullopt;
+    if (scaled) {
+      mu = Made(c, c.node(relu_node).src[0]);
+      if (!Is(c, mu, Op::kMul)) {
+        return std::nullopt;
+      }
+      gu = GatheredAt(c, c.node(mu).src[1], ids);
+      mi1 = Made(c, c.node(mu).src[0]);
+      if (!gu) {
+        return std::nullopt;
+      }
+    } else {
+      mi1 = Made(c, c.node(relu_node).src[0]);
     }
-    gu = GatheredAt(c, c.node(mu).src[1], ids);
-    mi1 = Made(c, c.node(mu).src[0]);
-    if (!gu || !Is(c, mi1, Op::kMatMulId) || c.node(mi1).src[2] != ids) {
+    if (!Is(c, mi1, Op::kMatMulId) || c.node(mi1).src[2] != ids) {
       return std::nullopt;
     }
     ungated_relu2 = true;
   } else {
+    return std::nullopt;
+  }
+  const auto p1 = c.node(mi1).Params<ir::ProductParams>();
+  const auto p2 = c.node(mi2).Params<ir::ProductParams>();
+  if (p1.hint != ir::ProductHint::kNone || p2.hint != ir::ProductHint::kNone ||
+      (p1.arithmetic != ir::ProductArithmetic::kImplementation &&
+       p1.arithmetic != ir::ProductArithmetic::kMxfp8F32) ||
+      (p2.arithmetic != ir::ProductArithmetic::kImplementation &&
+       p2.arithmetic != ir::ProductArithmetic::kMxfp8F32)) {
     return std::nullopt;
   }
   // The products' input: x a slot [W, 1, T]; or (EmitExperts'
@@ -4102,11 +4131,17 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
   Building b(c);
   // A scale tied to both gate and up may share one gathered chain (Add
   // takes a node once).
-  const bool added = ungated_relu2
-                         ? b.Add({ri, mi1, gu->rs, gu->rp, gu->gr, mu, relu_node, act_node, mi2,
-                                  gd->rs, gd->rp, gd->gr, anchor})
-                         : b.Add({ri, mi1, v1, v2, gg->rs, gg->rp, gg->gr, mg, gu->rs, gu->rp,
-                                  gu->gr, mu, gl, mi2, gd->rs, gd->rp, gd->gr, anchor});
+  bool added = false;
+  if (scaled) {
+    added = ungated_relu2
+                ? b.Add({ri, mi1, gu->rs, gu->rp, gu->gr, mu, relu_node, act_node, mi2, gd->rs,
+                         gd->rp, gd->gr, anchor})
+                : b.Add({ri, mi1, v1, v2, gg->rs, gg->rp, gg->gr, mg, gu->rs, gu->rp, gu->gr, mu,
+                         gl, mi2, gd->rs, gd->rp, gd->gr, anchor});
+  } else {
+    added = ungated_relu2 ? b.Add({ri, mi1, relu_node, act_node, mi2, anchor})
+                          : b.Add({ri, mi1, v1, v2, gl, mi2, anchor});
+  }
   if (!added || (scale_input && !b.Add({rp, rw, in, fill})) || (sum && !b.Add(sum->add)) ||
       (sum && sum->ms.valid() && !b.Add({sum->sg, sum->ms}))) {
     return std::nullopt;
@@ -4130,9 +4165,9 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
                                       weights,
                                       sum ? sum->shared : TensorId{},
                                       sum ? sum->logit : TensorId{},
-                                      ungated_relu2 ? TensorId{} : gg->scale,
-                                      gu->scale,
-                                      gd->scale};
+                                      (!ungated_relu2 && gg) ? gg->scale : TensorId{},
+                                      gu ? gu->scale : TensorId{},
+                                      gd ? gd->scale : TensorId{}};
   const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
   if (!Has(c, ir::Fused(FusedKind::kMoeExperts), Descs(c, s), o, ir::ToBytes(params))) {
     return std::nullopt;
@@ -4146,7 +4181,13 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
     }
     r.Set(g.node(out_node).out[0], r.builder().Fused(FusedKind::kMoeExperts, src, params)[0]);
   };
-  return b.Finish({{out_node, 0}}, std::move(emit));
+  auto match = b.Finish({{out_node, 0}}, std::move(emit));
+  if (match && c.tensor(s[0]).format.encoding == Encoding::kMxfp8) {
+    match->numerical_change = NumericalChange::kMxfp8ProductInput;
+    const std::array sites{mi1, mi2};
+    match->numerical_sites.assign(sites.begin(), sites.end());
+  }
+  return match;
 }
 
 // routed_experts: separate gate and up products of the routed experts, their

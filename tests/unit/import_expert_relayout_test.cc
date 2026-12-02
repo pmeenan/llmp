@@ -1149,4 +1149,43 @@ TEST(ImportExpertRelayoutTest, DeclaredFp4WeightsArePerLinearInputScales) {
   EXPECT_TRUE(DeclaredFp4Weights(c).empty());
 }
 
+TEST(ImportExpertRelayoutTest, Mxfp8PreStackedGateUpRelaysOutToScaleAtoms) {
+  format::TensorFormat f{};
+  f.encoding = Encoding::kMxfp8;
+  f.layout = Layout::kSplit;
+  f.shape = {.ne = {2304, 2304, 8, 1}, .rank = 3};
+  f.stacked = 1;
+  TensorAssembly w13{.name = "layers.20.mlp.experts.w13.weight", .format = f};
+  w13.parts = {{.part = PartRole::kCodes, .kind = PartAssemblyKind::kCopy, .sources = {0}},
+               {.part = PartRole::kBlockScales, .kind = PartAssemblyKind::kCopy, .sources = {1}}};
+  format::TensorFormat f_down = f;
+  f_down.shape = {.ne = {1152, 2304, 8, 1}, .rank = 3};
+  TensorAssembly w2{.name = "layers.20.mlp.experts.w2.weight", .format = f_down};
+  w2.parts = {{.part = PartRole::kCodes, .kind = PartAssemblyKind::kCopy, .sources = {2}},
+              {.part = PartRole::kBlockScales, .kind = PartAssemblyKind::kCopy, .sources = {3}}};
+  std::vector<TensorAssembly> outputs{std::move(w13), std::move(w2)};
+  const std::array<ExpertTable, 2> listed{{
+      {.output = 0,
+       .projection = ExpertProjection::kGateUp,
+       .moe = 20,
+       .name = "layers.20.mlp.experts.w13.weight",
+       .scales = "layers.20.mlp.experts.w13.weight_scale_2"},
+      {.output = 1,
+       .projection = ExpertProjection::kDown,
+       .moe = 20,
+       .name = "layers.20.mlp.experts.w2.weight",
+       .scales = "layers.20.mlp.experts.w2.weight_scale_2"},
+  }};
+  auto summary = RelayoutExpertTables(outputs, listed);
+  ASSERT_TRUE(summary) << summary.error().reason;
+  EXPECT_EQ(summary->tables, 2U);
+  EXPECT_EQ(summary->stacked, 1U);
+  EXPECT_EQ(summary->scale_vectors, 0U);
+  ASSERT_EQ(outputs.size(), 2U);
+  EXPECT_EQ(outputs[0].format.layout, Layout::kScaleAtoms);
+  EXPECT_EQ(outputs[0].format.stacked, 2U);
+  EXPECT_EQ(outputs[1].format.layout, Layout::kScaleAtoms);
+  EXPECT_EQ(outputs[1].format.stacked, 1U);
+}
+
 }  // namespace llmp::import

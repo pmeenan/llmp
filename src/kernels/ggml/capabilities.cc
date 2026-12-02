@@ -592,6 +592,10 @@ constexpr std::array<Rule, 3> kCutlassExperts = {
     {{.operand = 0, .encodings = kNvfp4, .layouts = kMxfp8WeightLayouts},
      {.operand = 1, .encodings = kNvfp4, .layouts = kMxfp8WeightLayouts},
      {.operand = 2, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kMxfp8MoeExpertsRules = {
+    {{.operand = 0, .encodings = kMxfp8, .layouts = kMxfp8WeightLayouts},
+     {.operand = 1, .encodings = kMxfp8, .layouts = kMxfp8WeightLayouts},
+     {.operand = 2, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kGroupedVecQRules = {
     {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -5440,6 +5444,74 @@ bool AcceptsMoeExperts(const ex::CapabilityQuery& q) {
   return q.policy.options && std::ranges::contains(*q.policy.options, ex::kDeclaredFp4Inputs) &&
          gate_up->params.fp4_inputs && down->params.fp4_inputs;
 }
+bool AcceptsMxfp8MoeExperts(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::MoeExpertsParams>(q);
+  if (!Built(q) || !p || Has(q, 7) || Has(q, 8) || Has(q, 9)) return false;
+  if (!p->ungated_relu2) {
+    if ((p->glu.kind != ir::GluKind::kSwiGlu && p->glu.kind != ir::GluKind::kSwiGluSoftcap &&
+         p->glu.kind != ir::GluKind::kGeGluTanh) ||
+        p->glu.swapped)
+      return false;
+    if (p->glu.kind == ir::GluKind::kSwiGluSoftcap &&
+        (!std::isfinite(p->glu.limit) || !(p->glu.limit > 0.0F) ||
+         !std::isfinite(p->glu.up_limit) || !(p->glu.up_limit > 0.0F)))
+      return false;
+  }
+  if (!Has(q, 5) && Has(q, 6)) return false;
+  const auto* gate_up = Operand(q, 0);
+  const auto* down = Operand(q, 1);
+  const auto* x = Operand(q, 2);
+  const auto* ids = Operand(q, 3);
+  const auto* weights = Operand(q, 4);
+  const auto* shared = Operand(q, 5);
+  const auto* shared_gate = Operand(q, 6);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!gate_up || !down || !x || !ids || !weights || !out) return false;
+  if (gate_up->binding.source == ex::OperandSource::kState ||
+      (gate_up->binding.source == ex::OperandSource::kWholeWeight &&
+       !gate_up->binding.stored.expert_array) ||
+      down->binding.source == ex::OperandSource::kState ||
+      (down->binding.source == ex::OperandSource::kWholeWeight &&
+       !down->binding.stored.expert_array))
+    return false;
+  const std::uint64_t k = gate_up->ne[0];
+  const std::uint64_t f = p->hidden;
+  const std::uint64_t gate_up_rows = p->ungated_relu2 ? f : 2 * f;
+  const std::uint64_t experts = gate_up->ne[2];
+  const std::uint64_t used = ids->ne[0];
+  const std::uint64_t tokens = ids->ne[1];
+  if (k == 0 || k % 32 != 0 || k > static_cast<std::uint64_t>(INT32_MAX) || f == 0 || f % 32 != 0 ||
+      gate_up_rows > static_cast<std::uint64_t>(INT32_MAX) || gate_up->ne[1] != gate_up_rows ||
+      gate_up->ne[3] != 1 || down->ne != std::array<std::uint64_t, 4>{f, k, experts, 1} ||
+      experts == 0 || experts > static_cast<std::uint64_t>(INT32_MAX) || used == 0 ||
+      tokens == 0 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+      x->ne != std::array<std::uint64_t, 4>{k, tokens, 1, 1} ||
+      weights->ne != std::array<std::uint64_t, 4>{used, tokens, 1, 1} ||
+      out->ne != std::array<std::uint64_t, 4>{k, tokens, 1, 1})
+    return false;
+  if (shared != nullptr &&
+      (shared->encoding != Encoding::kF32 || shared->layout != Layout::kDense ||
+       shared->ne != std::array<std::uint64_t, 4>{k, tokens, 1, 1}))
+    return false;
+  if (shared_gate != nullptr &&
+      (shared_gate->encoding != Encoding::kF32 || shared_gate->layout != Layout::kDense ||
+       shared_gate->ne != std::array<std::uint64_t, 4>{1, tokens, 1, 1}))
+    return false;
+  if ((gate_up->layout == Layout::kScaleAtoms && k % 128 != 0) ||
+      (down->layout == Layout::kScaleAtoms && f % 128 != 0))
+    return false;
+  if ((x->memory && (!PackedOf(x, 4) || !KnownAligned(*x, 16))) ||
+      (out->memory && (!PackedOf(out, 4) || !KnownAligned(*out, 16))) ||
+      !ExpertIdsReadable(*ids, used, tokens))
+    return false;
+  if (tokens <= static_cast<std::uint64_t>(kMxfp8MoeGemvMaxTokens)) {
+    return used <= (tokens > 1 ? 1024ULL : 65535ULL) / tokens;
+  }
+  return q.arch == kCutlassArch &&
+         (q.features & (ex::kFp8Mma | ex::kBlockScaledMma)) == (ex::kFp8Mma | ex::kBlockScaledMma) &&
+         q.policy.options && std::ranges::contains(*q.policy.options, ex::kDeclaredFp8Inputs) &&
+         k % 128 == 0 && f % 128 == 0;
+}
 bool AcceptsMxfp8Experts(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
   const auto* w = Operand(q, 0);
@@ -7016,6 +7088,7 @@ constexpr std::string_view kMulMatGroup = "ggml.mul_mat";
 // or a step named otherwise (Capability::launches).
 constexpr std::string_view kQsaAttentionName = "llmp.qsa.topk_attn";
 constexpr std::string_view kMoeExpertsName = "llmp.moe.experts.cutlass";
+constexpr std::string_view kMxfp8MoeExpertsName = "llmp.mxfp8.moe.experts";
 constexpr std::string_view kMxfp8ExpertsName = "llmp.mxfp8.matmul_id.cutlass";
 constexpr std::string_view kVecQDenseName = "llmp.vecq.dense";
 constexpr std::string_view kVecQGluName = "llmp.vecq.glu";
@@ -7065,6 +7138,10 @@ constexpr std::array<std::string_view, 3> kSsmConvSteps = {kContName, kConcatNam
 constexpr std::array<std::string_view, 7> kMoeExpertsSteps = {
     kMoeGemvName, kMoeCombineName,     kMoeRouteName,        kMoeQuantizeName,
     kMoeGemmName, kMoeGluQuantizeName, kMoeCombineSortedName};
+constexpr std::array<std::string_view, 8> kMxfp8MoeExpertsSteps = {
+    kMxfp8MoeGemvName,       kMoeCombineName,        kMoeRouteName,
+    kMxfp8MoeQuantizeName,   kMxfp8MoeSwizzleName,   kMxfp8MoeGemmName,
+    kMxfp8MoeGluQuantizeName, kMxfp8MoeCombineSortedName};
 constexpr std::array<std::string_view, 1> kVecQSteps = {kVecQName};
 constexpr std::array<std::string_view, 2> kGroupedVecQSteps = {kQuantizeQ8Name, kVecQName};
 // GGML's expert products over NVFP4 blocks: upstream's routing picks MMVQ
@@ -7703,6 +7780,12 @@ const std::array kEntries = {
                                 false, {}, 0, {}, 0, kMoeExpertsSteps),
                             ex::kFp4Mma | ex::kBlockScaledMma),
           "; selectable on sm_121: the CUTLASS layout's experts with their scales, SwiGLU"},
+    Entry{kMxfp8MoeExpertsName,
+          Cap(F(FusedKind::kMoeExperts), kMxfp8MoeExpertsRules, &AcceptsMxfp8MoeExperts, false, {},
+              4, {}, 0, kMxfp8MoeExpertsSteps),
+          "; fused MXFP8 routed experts (split or scale atoms): fused GLU decode GEMV + combine "
+          "(<= 16 tokens) and CUTLASS grouped GEMM + sorted GLU-quantize + sorted combine on "
+          "sm_121 (> 16 tokens)"},
     Entry{kMoeGluName, Cap(F(FusedKind::kMoeGlu), kF32Binary, &AcceptsMoeGlu, true), kBuilt},
     Entry{kDsv4CombineName,
           Cap(F(FusedKind::kMoeCombine), kSelectedCombineRules, &AcceptsSelectedCombine, true),

@@ -970,4 +970,311 @@ TEST_F(Qwen38OpsTest, Mxfp8MoeGemvMatchesReferenceAndIsRowInvariant) {
   }
 }
 
+TEST_F(Qwen38OpsTest, Mxfp8MoeGemvGluMatchesReference) {
+  constexpr std::int64_t kExperts = 8;
+  constexpr std::int64_t kUsed = 4;
+  constexpr std::int64_t kWidth = 256;
+  constexpr std::int64_t kHidden = 128;
+  const std::int64_t blocks = kWidth / 32;
+
+  const auto apply_glu = [](double g, double u, kg::MoeGluKind kind, double gc, double uc) {
+    if (kind == kg::MoeGluKind::kRelu2) {
+      const double rv = std::max(u, 0.0);
+      return rv * rv;
+    }
+    if (kind == kg::MoeGluKind::kGeGluTanh) {
+      constexpr double kSqrt2OverPi = 0.7978845608028654;
+      const double gelu = 0.5 * g * (1.0 + std::tanh(kSqrt2OverPi * (g + (0.044715 * g * g * g))));
+      return gelu * u;
+    }
+    const double sig = 1.0 / (1.0 + std::exp(-g));
+    if (gc > 0.0) {
+      return (gc * std::tanh(g / gc) * sig) * (uc * std::tanh(u / uc));
+    }
+    return (g * sig) * u;
+  };
+
+  struct Case {
+    kg::MoeGluKind kind;
+    float gate_cap;
+    float up_cap;
+    bool weighted;
+    const char* name;
+  };
+  const std::array<Case, 5> cases{{
+      {kg::MoeGluKind::kSwiGlu, 0.0f, 0.0f, false, "swiglu"},
+      {kg::MoeGluKind::kSwiGlu, 7.0f, 7.0f, false, "swiglu_softcap"},
+      {kg::MoeGluKind::kGeGluTanh, 0.0f, 0.0f, false, "geglu_tanh"},
+      {kg::MoeGluKind::kRelu2, 0.0f, 0.0f, false, "relu2"},
+      {kg::MoeGluKind::kSwiGlu, 7.0f, 7.0f, true, "swiglu_softcap_weighted"},
+  }};
+
+  const std::array<std::int32_t, 16> ids4 = {
+      0, 1, 2, 3,  // t = 0
+      0, 1, 2, 4,  // t = 1
+      0, 1, 5, 6,  // t = 2
+      0, 7, 3, 4,  // t = 3
+  };
+  std::mt19937 rng(4242);
+  std::normal_distribution<float> normal(0.0f, 0.5f);
+  std::vector<float> x4(static_cast<std::size_t>(kWidth * 4));
+  for (float& v : x4) v = normal(rng);
+  std::vector<float> sw4(static_cast<std::size_t>(kUsed * 4));
+  for (float& v : sw4) v = 0.25f + (0.5f * (static_cast<float>(rng() % 100) / 100.0f));
+
+  for (const Case& tc : cases) {
+    const std::int64_t w_rows = tc.kind == kg::MoeGluKind::kRelu2 ? kHidden : 2 * kHidden;
+    const auto atom_bytes = static_cast<std::int64_t>(kg::mxfp8::SwizzledScaleBytes(
+        static_cast<std::uint64_t>(w_rows), static_cast<std::uint64_t>(kWidth)));
+    const std::vector<std::uint8_t> codes =
+        E4m3Codes(static_cast<std::uint64_t>(101 + static_cast<int>(tc.kind)),
+                  static_cast<std::size_t>(kExperts * w_rows * kWidth));
+    std::vector<std::uint8_t> split_scales(static_cast<std::size_t>(kExperts * w_rows * blocks));
+    std::vector<std::uint8_t> atom_scales(static_cast<std::size_t>(kExperts * atom_bytes), 0);
+    for (std::int64_t e = 0; e < kExperts; ++e) {
+      for (std::int64_t r = 0; r < w_rows; ++r) {
+        for (std::int64_t b = 0; b < blocks; ++b) {
+          const auto sc = static_cast<std::uint8_t>(120 + (rng() % 8));
+          split_scales[static_cast<std::size_t>((e * w_rows * blocks) + (r * blocks) + b)] = sc;
+          const auto off = llmp::format::ScaleAtomOffset(static_cast<std::uint64_t>(r),
+                                                         static_cast<std::uint64_t>(b),
+                                                         static_cast<std::uint64_t>(blocks));
+          atom_scales[static_cast<std::size_t>((e * atom_bytes) + static_cast<std::int64_t>(off))] =
+              sc;
+        }
+      }
+    }
+
+    std::vector<double> ref4(static_cast<std::size_t>(kHidden * kUsed * 4), 0.0);
+    for (std::int64_t t = 0; t < 4; ++t) {
+      for (std::int64_t j = 0; j < kUsed; ++j) {
+        const std::int64_t slot = (t * kUsed) + j;
+        const std::int32_t e = ids4[static_cast<std::size_t>(slot)];
+        const double sw = tc.weighted ? static_cast<double>(sw4[static_cast<std::size_t>(slot)]) : 1.0;
+        const auto dot_row = [&](std::int64_t r) {
+          double sum = 0.0;
+          for (std::int64_t i = 0; i < kWidth; ++i) {
+            const auto code = codes[static_cast<std::size_t>((e * w_rows * kWidth) + (r * kWidth) + i)];
+            const auto sc = split_scales[static_cast<std::size_t>((e * w_rows * blocks) +
+                                                                  (r * blocks) + (i / 32))];
+            const double scale = std::ldexp(1.0, static_cast<int>(sc) - 127);
+            sum += E4m3(code) * scale * x4[static_cast<std::size_t>((t * kWidth) + i)];
+          }
+          return sum * sw;
+        };
+        for (std::int64_t r = 0; r < kHidden; ++r) {
+          const double g = tc.kind == kg::MoeGluKind::kRelu2 ? 0.0 : dot_row(r);
+          const double u = tc.kind == kg::MoeGluKind::kRelu2 ? dot_row(r) : dot_row(kHidden + r);
+          ref4[static_cast<std::size_t>((slot * kHidden) + r)] =
+              apply_glu(g, u, tc.kind, tc.gate_cap, tc.up_cap);
+        }
+      }
+    }
+
+    std::vector<float> solo_split(static_cast<std::size_t>(kHidden * kUsed * 4));
+    for (const bool atoms : {false, true}) {
+      const std::string tag = std::format("{} atoms={}", tc.name, atoms);
+      ggml_tensor* wc = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, w_rows * kWidth, kExperts), codes);
+      ggml_tensor* ws =
+          atoms ? Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, atom_bytes, kExperts), atom_scales)
+                : Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, w_rows * blocks, kExperts), split_scales);
+
+      // tokens = 1 per token
+      std::vector<float> out_t1_all(static_cast<std::size_t>(kHidden * kUsed * 4));
+      for (std::int64_t t = 0; t < 4; ++t) {
+        std::vector<float> xt(x4.begin() + (t * kWidth), x4.begin() + ((t + 1) * kWidth));
+        std::vector<std::int32_t> idst(ids4.begin() + (t * kUsed), ids4.begin() + ((t + 1) * kUsed));
+        std::vector<float> swt(sw4.begin() + (t * kUsed), sw4.begin() + ((t + 1) * kUsed));
+        ggml_tensor* x_dev = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, 1, 1), xt);
+        ggml_tensor* ids_dev = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 1), idst);
+        ggml_tensor* sw_dev =
+            tc.weighted ? Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kUsed, 1), swt) : nullptr;
+        ggml_tensor* y = Place(kg::Mxfp8MoeGemvGlu(c(), wc, ws, x_dev, ids_dev, kHidden, atoms,
+                                                   sw_dev, tc.gate_cap, tc.up_cap, tc.kind));
+        ASSERT_TRUE(kg::RunMxfp8MoeGemv(launch(), y).has_value()) << tag << " t=1";
+        const std::vector<float> got = Download(y);
+        std::copy(got.begin(), got.end(), out_t1_all.begin() + (t * kUsed * kHidden));
+      }
+      if (!atoms) {
+        solo_split = out_t1_all;
+      } else {
+        EXPECT_EQ(std::memcmp(out_t1_all.data(), solo_split.data(), solo_split.size() * sizeof(float)),
+                  0)
+            << tag << " atoms vs split";
+      }
+      ExpectNmse(out_t1_all, ref4, kDefaultNmse, tag + " t=1");
+
+      // tokens = 4 batched: must be bit-exact with solo t=1
+      ggml_tensor* x_dev4 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, 1, 4), x4);
+      ggml_tensor* ids_dev4 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 4),
+                                    std::vector<std::int32_t>(ids4.begin(), ids4.end()));
+      ggml_tensor* sw_dev4 =
+          tc.weighted ? Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kUsed, 4), sw4) : nullptr;
+      ggml_tensor* y4 = Place(kg::Mxfp8MoeGemvGlu(c(), wc, ws, x_dev4, ids_dev4, kHidden, atoms,
+                                                  sw_dev4, tc.gate_cap, tc.up_cap, tc.kind));
+      ASSERT_TRUE(kg::RunMxfp8MoeGemv(launch(), y4).has_value()) << tag << " t=4";
+      const std::vector<float> got4 = Download(y4);
+      EXPECT_EQ(std::memcmp(got4.data(), out_t1_all.data(), got4.size() * sizeof(float)), 0)
+          << tag << " t=4 row invariance";
+    }
+  }
+}
+
+TEST_F(Qwen38OpsTest, Mxfp8MoePrefillFusedMatchesReference) {
+  cudaDeviceProp prop{};
+  ASSERT_EQ(cudaGetDeviceProperties(&prop, launch().device()), cudaSuccess);
+  if (!kg::mxfp8::GroupedGemmAvailable() || (prop.major * 10) + prop.minor != 121) {
+    GTEST_SKIP() << "MXFP8 grouped GEMM requires SM121";
+  }
+  constexpr std::int64_t kExperts = 8;
+  constexpr std::int64_t kUsed = 4;
+  constexpr std::int64_t kTokens = 24;
+  constexpr std::int64_t kWidth = 256;
+  constexpr std::int64_t kHidden = 128;
+
+  const auto make_mxfp8_table = [&](std::int64_t k, std::int64_t n, std::uint64_t seed) {
+    const std::int64_t blocks = k / 32;
+    const auto atom_bytes = static_cast<std::int64_t>(kg::mxfp8::SwizzledScaleBytes(
+        static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(k)));
+    std::vector<std::uint8_t> codes =
+        E4m3Codes(seed, static_cast<std::size_t>(kExperts * n * k));
+    std::vector<std::uint8_t> split_scales(static_cast<std::size_t>(kExperts * n * blocks));
+    std::vector<std::uint8_t> atom_scales(static_cast<std::size_t>(kExperts * atom_bytes), 0);
+    std::mt19937 rng(static_cast<unsigned>(seed * 13 + 7));
+    for (std::int64_t e = 0; e < kExperts; ++e) {
+      for (std::int64_t r = 0; r < n; ++r) {
+        for (std::int64_t b = 0; b < blocks; ++b) {
+          const auto sc = static_cast<std::uint8_t>(120 + (rng() % 8));
+          split_scales[static_cast<std::size_t>((e * n * blocks) + (r * blocks) + b)] = sc;
+          const auto off = llmp::format::ScaleAtomOffset(static_cast<std::uint64_t>(r),
+                                                         static_cast<std::uint64_t>(b),
+                                                         static_cast<std::uint64_t>(blocks));
+          atom_scales[static_cast<std::size_t>((e * atom_bytes) + static_cast<std::int64_t>(off))] =
+              sc;
+        }
+      }
+    }
+    return std::tuple{std::move(codes), std::move(split_scales), std::move(atom_scales), atom_bytes};
+  };
+
+  std::mt19937 rng(9001);
+  std::normal_distribution<float> normal(0.0f, 0.5f);
+  std::vector<float> x_host(static_cast<std::size_t>(kWidth * kTokens));
+  for (float& v : x_host) v = normal(rng);
+  std::vector<std::int32_t> ids_host(static_cast<std::size_t>(kUsed * kTokens));
+  std::vector<float> w_host(static_cast<std::size_t>(kUsed * kTokens));
+  for (std::int64_t t = 0; t < kTokens; ++t) {
+    for (std::int64_t j = 0; j < kUsed; ++j) {
+      ids_host[static_cast<std::size_t>((t * kUsed) + j)] =
+          static_cast<std::int32_t>((t + (j * 2)) % kExperts);
+      w_host[static_cast<std::size_t>((t * kUsed) + j)] = 0.25f;
+    }
+  }
+  std::vector<float> shared_host(static_cast<std::size_t>(kWidth * kTokens));
+  for (float& v : shared_host) v = normal(rng);
+  std::vector<float> sgate_host(static_cast<std::size_t>(kTokens));
+  for (float& v : sgate_host) v = normal(rng);
+
+  const auto [w13_codes, w13_split, w13_atoms, w13_atom_bytes] =
+      make_mxfp8_table(kWidth, 2 * kHidden, 501);
+  const auto [w2_codes, w2_split, w2_atoms, w2_atom_bytes] =
+      make_mxfp8_table(kHidden, kWidth, 502);
+
+  // Reference via unfused MXFP8 decode path (Mxfp8MoeGemvGlu + Mxfp8MoeGemv + MoeCombine)
+  // over chunks of 4 tokens, and compare against fused prefill (Mxfp8MoeQuantize ->
+  // Mxfp8MoeGemm -> Mxfp8MoeGluQuantize -> Mxfp8MoeGemm -> Mxfp8MoeCombineSorted).
+  for (const bool with_softcap : {false, true}) {
+    const float gc = with_softcap ? 7.0f : 0.0f;
+    const float uc = with_softcap ? 7.0f : 0.0f;
+    std::vector<double> ref_out(static_cast<std::size_t>(kWidth * kTokens), 0.0);
+    {
+      ggml_tensor* w13c =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, 2 * kHidden * kWidth, kExperts), w13_codes);
+      ggml_tensor* w13s =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, w13_atom_bytes, kExperts), w13_atoms);
+      ggml_tensor* w2c =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, kWidth * kHidden, kExperts), w2_codes);
+      ggml_tensor* w2s =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, w2_atom_bytes, kExperts), w2_atoms);
+      for (std::int64_t t0 = 0; t0 < kTokens; t0 += 4) {
+        std::vector<float> xc(x_host.begin() + (t0 * kWidth), x_host.begin() + ((t0 + 4) * kWidth));
+        std::vector<std::int32_t> idsc(ids_host.begin() + (t0 * kUsed),
+                                       ids_host.begin() + ((t0 + 4) * kUsed));
+        std::vector<float> wc(w_host.begin() + (t0 * kUsed), w_host.begin() + ((t0 + 4) * kUsed));
+        std::vector<float> shc(shared_host.begin() + (t0 * kWidth),
+                               shared_host.begin() + ((t0 + 4) * kWidth));
+        std::vector<float> sgc(sgate_host.begin() + t0, sgate_host.begin() + t0 + 4);
+        ggml_tensor* xd = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, 1, 4), xc);
+        ggml_tensor* idsd = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 4), idsc);
+        ggml_tensor* wd = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kUsed, 4), wc);
+        ggml_tensor* shd = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, 4), shc);
+        ggml_tensor* sgd = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 1, 4), sgc);
+        ggml_tensor* act = Place(kg::Mxfp8MoeGemvGlu(c(), w13c, w13s, xd, idsd, kHidden, true,
+                                                     nullptr, gc, uc, kg::MoeGluKind::kSwiGlu));
+        ggml_tensor* down = Place(kg::Mxfp8MoeGemv(c(), w2c, w2s, act, idsd, kWidth, true));
+        ggml_tensor* comb = Place(kg::MoeCombine(c(), down, idsd, nullptr, wd, shd, sgd));
+        ASSERT_TRUE(kg::RunMxfp8MoeGemv(launch(), act).has_value());
+        ASSERT_TRUE(kg::RunMxfp8MoeGemv(launch(), down).has_value());
+        ASSERT_TRUE(kg::RunMoeCombine(launch(), comb).has_value());
+        const std::vector<float> got = Download(comb);
+        for (std::size_t i = 0; i < got.size(); ++i) {
+          ref_out[static_cast<std::size_t>(t0 * kWidth) + i] = static_cast<double>(got[i]);
+        }
+      }
+    }
+
+    std::vector<float> out_split;
+    for (const bool atoms : {false, true}) {
+      ggml_tensor* w13c =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, 2 * kHidden * kWidth, kExperts), w13_codes);
+      ggml_tensor* w13s =
+          atoms ? Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, w13_atom_bytes, kExperts), w13_atoms)
+                : Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, 2 * kHidden * (kWidth / 32), kExperts),
+                        w13_split);
+      ggml_tensor* w2c =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, kWidth * kHidden, kExperts), w2_codes);
+      ggml_tensor* w2s =
+          atoms ? Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, w2_atom_bytes, kExperts), w2_atoms)
+                : Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, kWidth * (kHidden / 32), kExperts),
+                        w2_split);
+      ggml_tensor* xd = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, 1, kTokens), x_host);
+      ggml_tensor* idsd = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids_host);
+      ggml_tensor* wd = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kUsed, kTokens), w_host);
+      ggml_tensor* shd = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, kTokens), shared_host);
+      ggml_tensor* sgd = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 1, kTokens), sgate_host);
+
+      ggml_tensor* route = Place(kg::MoeRoute(c(), idsd, kExperts));
+      ggml_tensor* a1 = Place(kg::Mxfp8MoeQuantize(c(), xd, route));
+      ggml_tensor* w13_sw =
+          atoms ? w13s : Place(kg::Mxfp8MoeSwizzle(c(), w13s, 2 * kHidden, kWidth));
+      ggml_tensor* d1 = Place(kg::Mxfp8MoeGemm(c(), a1, route, w13c, w13_sw, 2 * kHidden));
+      ggml_tensor* a2 = Place(kg::Mxfp8MoeGluQuantize(c(), d1, route, nullptr, gc, uc,
+                                                      kg::MoeGluKind::kSwiGlu));
+      ggml_tensor* w2_sw = atoms ? w2s : Place(kg::Mxfp8MoeSwizzle(c(), w2s, kWidth, kHidden));
+      ggml_tensor* d2 = Place(kg::Mxfp8MoeGemm(c(), a2, route, w2c, w2_sw, kWidth));
+      ggml_tensor* out = Place(kg::Mxfp8MoeCombineSorted(c(), d2, route, wd, shd, sgd));
+
+      ASSERT_TRUE(kg::RunMoeRoute(launch(), route).has_value());
+      ASSERT_TRUE(kg::RunMxfp8MoeQuantize(launch(), a1).has_value());
+      if (!atoms) ASSERT_TRUE(kg::RunMxfp8MoeSwizzle(launch(), w13_sw).has_value());
+      ASSERT_TRUE(kg::RunMxfp8MoeGemm(launch(), d1).has_value());
+      ASSERT_TRUE(kg::RunMxfp8MoeGluQuantize(launch(), a2).has_value());
+      if (!atoms) ASSERT_TRUE(kg::RunMxfp8MoeSwizzle(launch(), w2_sw).has_value());
+      ASSERT_TRUE(kg::RunMxfp8MoeGemm(launch(), d2).has_value());
+      ASSERT_TRUE(kg::RunMxfp8MoeCombineSorted(launch(), out).has_value());
+
+      const std::vector<float> got = Download(out);
+      const std::string tag = std::format("softcap={} atoms={}", with_softcap, atoms);
+      // MXFP8 E4M3 activation quantization introduces ~0.5% NMSE relative to F32 activations.
+      ExpectNmse(got, ref_out, 5e-3, tag);
+      if (!atoms) {
+        out_split = got;
+      } else {
+        EXPECT_EQ(std::memcmp(got.data(), out_split.data(), got.size() * sizeof(float)), 0)
+            << tag << " atoms vs split must be bit-exact";
+      }
+    }
+  }
+}
+
 }  // namespace

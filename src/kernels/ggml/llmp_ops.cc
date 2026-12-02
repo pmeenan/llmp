@@ -93,6 +93,8 @@ constinit std::array kTagMxfp8MoeQuantize = std::to_array("llmp.mxfp8.moe.quanti
 constinit std::array kTagMxfp8MoeSwizzle = std::to_array("llmp.mxfp8.moe.swizzle");
 constinit std::array kTagMxfp8MoeGemm = std::to_array("llmp.mxfp8.moe.gemm");
 constinit std::array kTagMxfp8MoeUnsort = std::to_array("llmp.mxfp8.moe.unsort");
+constinit std::array kTagMxfp8MoeGluQuantize = std::to_array("llmp.mxfp8.moe.glu_quantize");
+constinit std::array kTagMxfp8MoeCombineSorted = std::to_array("llmp.mxfp8.moe.combine_sorted");
 constinit std::array kTagMxfp8MoeGemv = std::to_array("llmp.mxfp8.moe.gemv");
 constinit std::array kTagMoeCombineSorted = std::to_array("llmp.moe.combine_sorted");
 constinit std::array kTagMoeGemv = std::to_array("llmp.moe.gemv");
@@ -420,6 +422,8 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagMxfp8MoeSwizzle.data(), LlmpOp::kMxfp8MoeSwizzle},
       {kTagMxfp8MoeGemm.data(), LlmpOp::kMxfp8MoeGemm},
       {kTagMxfp8MoeUnsort.data(), LlmpOp::kMxfp8MoeUnsort},
+      {kTagMxfp8MoeGluQuantize.data(), LlmpOp::kMxfp8MoeGluQuantize},
+      {kTagMxfp8MoeCombineSorted.data(), LlmpOp::kMxfp8MoeCombineSorted},
       {kTagMxfp8MoeGemv.data(), LlmpOp::kMxfp8MoeGemv},
       {kTagMoeCombineSorted.data(), LlmpOp::kMoeCombineSorted},
       {kTagMoeGemv.data(), LlmpOp::kMoeGemv},
@@ -1244,11 +1248,66 @@ ggml_tensor* Mxfp8MoeUnsort(ggml_context* context, ggml_tensor* d, ggml_tensor* 
                   {r.experts, r.used, r.tokens});
 }
 
+ggml_tensor* Mxfp8MoeGluQuantize(ggml_context* context, ggml_tensor* d, ggml_tensor* route,
+                                 ggml_tensor* slot_weights, float gate_cap, float up_cap,
+                                 MoeGluKind glu_kind) {
+  const RouteExtents r = ExtentsOf(route);
+  const std::int64_t f = glu_kind == MoeGluKind::kRelu2 ? d->ne[0] : d->ne[0] / 2;
+  const mxfp8::GroupedRowsLayout q{.k = static_cast<std::uint64_t>(f),
+                                   .slots = static_cast<std::uint64_t>(r.slots()),
+                                   .experts = static_cast<std::uint64_t>(r.experts)};
+  ggml_tensor* node = WithInts(
+      CustomPresent(context, GGML_TYPE_I8, {static_cast<std::int64_t>(q.bytes()), 1, 1, 1},
+                    {d, route, slot_weights}, kTagMxfp8MoeGluQuantize.data()),
+      {r.experts, r.used, r.tokens, f});
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (4 * sizeof(float)),
+              &gate_cap, sizeof(gate_cap));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (5 * sizeof(float)), &up_cap,
+              sizeof(up_cap));
+  const auto kind = static_cast<std::int32_t>(glu_kind);
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (6 * sizeof(std::int32_t)),
+              &kind, sizeof(kind));
+  const std::int32_t weighted = slot_weights != nullptr ? 1 : 0;
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (7 * sizeof(std::int32_t)),
+              &weighted, sizeof(weighted));
+  return node;
+}
+
+ggml_tensor* Mxfp8MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor* route,
+                                   ggml_tensor* weights, ggml_tensor* shared,
+                                   ggml_tensor* shared_gate) {
+  const RouteExtents r = ExtentsOf(route);
+  return WithInts(CustomPresent(context, GGML_TYPE_F32, {d->ne[0], r.tokens, 1, 1},
+                                {d, route, weights, shared, shared_gate},
+                                kTagMxfp8MoeCombineSorted.data()),
+                  {r.experts, r.used, r.tokens, weights == nullptr ? 1 : 0,
+                   shared_gate == nullptr ? 1 : 0, shared == nullptr ? 1 : 0});
+}
+
 ggml_tensor* Mxfp8MoeGemv(ggml_context* context, ggml_tensor* codes, ggml_tensor* scales,
                           ggml_tensor* x, ggml_tensor* ids, std::int64_t n, bool atoms) {
   return WithInts(Custom(context, GGML_TYPE_F32, {n, ids->ne[0], ids->ne[1], 1},
                          {codes, scales, x, ids}, kTagMxfp8MoeGemv.data()),
                   {atoms ? 1 : 0});
+}
+
+ggml_tensor* Mxfp8MoeGemvGlu(ggml_context* context, ggml_tensor* codes, ggml_tensor* scales,
+                             ggml_tensor* x, ggml_tensor* ids, std::int64_t f, bool atoms,
+                             ggml_tensor* slot_weights, float gate_cap, float up_cap,
+                             MoeGluKind glu_kind) {
+  const std::int64_t glu_mode = 1 + static_cast<std::int64_t>(glu_kind);
+  ggml_tensor* node = WithInts(
+      CustomPresent(context, GGML_TYPE_F32, {f, ids->ne[0], ids->ne[1], 1},
+                    {codes, scales, x, ids, slot_weights}, kTagMxfp8MoeGemv.data()),
+      {atoms ? 1 : 0, glu_mode});
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (2 * sizeof(float)),
+              &gate_cap, sizeof(gate_cap));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (3 * sizeof(float)), &up_cap,
+              sizeof(up_cap));
+  const std::int32_t weighted = slot_weights != nullptr ? 1 : 0;
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (4 * sizeof(std::int32_t)),
+              &weighted, sizeof(weighted));
+  return node;
 }
 
 ggml_tensor* MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor* a,
@@ -3129,7 +3188,8 @@ std::expected<void, KernelFailure> CheckMxfp8MoeGemm(const ggml_tensor* node) {
   const auto swizzled_bytes = static_cast<std::int64_t>(
       mxfp8::SwizzledScaleBytes(static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(k)));
   if (!SaneExtents(r) || !IsRoute(route, r) || k <= 0 || k % 128 != 0 || n <= 0 || n % 4 != 0 ||
-      LlmpOpOf(a) != LlmpOp::kMxfp8MoeQuantize || a->src[1] != route || !IsBytes(a) || !Packed(a) ||
+      (LlmpOpOf(a) != LlmpOp::kMxfp8MoeQuantize && LlmpOpOf(a) != LlmpOp::kMxfp8MoeGluQuantize) ||
+      a->src[1] != route || !IsBytes(a) || !Packed(a) ||
       !Aligned(a, 16) || !Shaped(a, static_cast<std::int64_t>(q.bytes()), 1, 1) ||
       !IsBytes(codes) || codes->ne[0] < n * k || codes->ne[1] != r.experts || codes->ne[2] != 1 ||
       codes->ne[3] != 1 || codes->nb[0] != 1 || codes->nb[1] % 16 != 0 ||
@@ -3163,34 +3223,136 @@ std::expected<void, KernelFailure> CheckMxfp8MoeUnsort(const ggml_tensor* node) 
   return CheckDense(node, {d, route});
 }
 
+std::expected<void, KernelFailure> CheckMxfp8MoeGluQuantize(const ggml_tensor* node) {
+  const bool weighted = node != nullptr && LlmpOpInt(node, 7) != 0;
+  if (auto checked = CheckCustom(node, LlmpOp::kMxfp8MoeGluQuantize, weighted ? 3 : 2); !checked) {
+    return checked;
+  }
+  const RouteExtents r = ExtentsOf(node);
+  const std::int64_t f = LlmpOpInt(node, 3);
+  const float gate_cap = LlmpOpFloat(node, 4);
+  const float up_cap = LlmpOpFloat(node, 5);
+  const int glu_kind = LlmpOpInt(node, 6);
+  const bool relu2 = glu_kind == static_cast<int>(MoeGluKind::kRelu2);
+  const bool geglu = glu_kind == static_cast<int>(MoeGluKind::kGeGluTanh);
+  const bool swiglu = glu_kind == static_cast<int>(MoeGluKind::kSwiGlu);
+  if (!swiglu && !geglu && !relu2) {
+    return Rejected("unknown MXFP8 GLU kind");
+  }
+  if ((gate_cap != 0.0f || up_cap != 0.0f) &&
+      (!swiglu || !std::isfinite(gate_cap) || !(gate_cap > 0.0f) || !std::isfinite(up_cap) ||
+       !(up_cap > 0.0f))) {
+    return Rejected("MXFP8 GLU softcap requires SwiGLU with finite positive gate and up caps");
+  }
+  const ggml_tensor* d = node->src[0];
+  const ggml_tensor* route = node->src[1];
+  const ggml_tensor* slot_weights = weighted ? node->src[2] : nullptr;
+  const std::int64_t in_rows = relu2 ? f : 2 * f;
+  const mxfp8::GroupedRowsLayout q{.k = static_cast<std::uint64_t>(f),
+                                   .slots = static_cast<std::uint64_t>(r.slots()),
+                                   .experts = static_cast<std::uint64_t>(r.experts)};
+  if (!SaneExtents(r) || !IsRoute(route, r) || f <= 0 || f % 128 != 0 || !IsF32(d) || !Packed(d) ||
+      !Aligned(d, 16) || !Shaped(d, in_rows, r.slots(), 1) || node->type != GGML_TYPE_I8 ||
+      !Packed(node) || !Aligned(node, 16) ||
+      !Shaped(node, static_cast<std::int64_t>(q.bytes()), 1, 1) ||
+      (slot_weights != nullptr &&
+       (!IsF32(slot_weights) || !Packed(slot_weights) || !Aligned(slot_weights, sizeof(float)) ||
+        !Shaped(slot_weights, 1, r.used, r.tokens)))) {
+    return Rejected("F32 sorted [2f|f, slots] and route into MXFP8 quantized sorted rows");
+  }
+  if (slot_weights != nullptr) {
+    return CheckDense(node, {d, route, slot_weights});
+  }
+  return CheckDense(node, {d, route});
+}
+
+std::expected<void, KernelFailure> CheckMxfp8MoeCombineSorted(const ggml_tensor* node) {
+  const bool unweighted = node != nullptr && LlmpOpInt(node, 3) == 1;
+  const bool ungated = node != nullptr && LlmpOpInt(node, 4) == 1;
+  const bool noshared = node != nullptr && LlmpOpInt(node, 5) == 1;
+  if (noshared && !ungated) {
+    return Rejected("a shared expert gate requires a shared expert");
+  }
+  const int count = 5 - (unweighted ? 1 : 0) - (ungated ? 1 : 0) - (noshared ? 1 : 0);
+  if (auto checked = CheckCustom(node, LlmpOp::kMxfp8MoeCombineSorted, count); !checked) {
+    return checked;
+  }
+  const RouteExtents r = ExtentsOf(node);
+  const ggml_tensor* d = node->src[0];
+  const ggml_tensor* route = node->src[1];
+  int at = 2;
+  const ggml_tensor* weights = unweighted ? nullptr : node->src[at++];
+  const ggml_tensor* shared = noshared ? nullptr : node->src[at++];
+  const ggml_tensor* shared_gate = ungated ? nullptr : node->src[at];
+  const std::int64_t width = d->ne[0];
+  if (!SaneExtents(r) || !IsRoute(route, r) || !IsF32(d) || !Packed(d) || !Aligned(d, 16) ||
+      width <= 0 || width % 4 != 0 || !Shaped(d, width, r.slots(), 1) || !IsF32(node) ||
+      !Packed(node) || !Aligned(node, 16) || !Shaped(node, width, r.tokens, 1) ||
+      std::cmp_greater(ggml_nelements(node) / 4, kInt32Max) ||
+      (weights != nullptr && (!IsF32(weights) || !Shaped(weights, 1, r.used, r.tokens) ||
+                              !Aligned(weights, sizeof(float)))) ||
+      (shared != nullptr &&
+       (!IsF32(shared) || !Shaped(shared, width, r.tokens, 1) || !Aligned(shared, 16))) ||
+      (shared_gate != nullptr &&
+       (!IsF32(shared_gate) || !Shaped(shared_gate, 1, r.tokens, 1) ||
+        !Aligned(shared_gate, sizeof(float))))) {
+    return Rejected(
+        "F32 sorted [width, slots], route, optional weights, shared and shared gate into F32 "
+        "[width, tokens]");
+  }
+  if (auto dense = CheckDense(node, {d, route}); !dense) return dense;
+  for (const ggml_tensor* optional : {weights, shared, shared_gate}) {
+    if (optional == nullptr) continue;
+    if (auto dense = CheckDense(node, {optional}); !dense) return dense;
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckMxfp8MoeGemv(const ggml_tensor* node) {
-  if (auto checked = CheckCustom(node, LlmpOp::kMxfp8MoeGemv, 4); !checked) return checked;
-  const int atoms_flag = LlmpOpInt(node, 0);
+  const int atoms_flag = node != nullptr ? LlmpOpInt(node, 0) : -1;
+  const int glu_mode = node != nullptr ? LlmpOpInt(node, 1) : -1;
+  const bool weighted = node != nullptr && LlmpOpInt(node, 4) != 0;
+  if (auto checked = CheckCustom(node, LlmpOp::kMxfp8MoeGemv, weighted ? 5 : 4); !checked) {
+    return checked;
+  }
   if (atoms_flag != 0 && atoms_flag != 1) {
     return Rejected("MXFP8 expert GEMV expects an atoms flag of 0 or 1");
   }
+  if (glu_mode < 0 || glu_mode > 3 || (glu_mode == 0 && weighted)) {
+    return Rejected("MXFP8 expert GEMV expects a valid GLU mode");
+  }
+  const float gate_cap = LlmpOpFloat(node, 2);
+  const float up_cap = LlmpOpFloat(node, 3);
+  if ((gate_cap != 0.0f || up_cap != 0.0f) &&
+      (glu_mode != 1 || !std::isfinite(gate_cap) || !(gate_cap > 0.0f) || !std::isfinite(up_cap) ||
+       !(up_cap > 0.0f))) {
+    return Rejected("MXFP8 expert GEMV softcap requires SwiGLU with finite positive caps");
+  }
   const bool atoms = atoms_flag == 1;
+  const bool gated_glu = glu_mode == 1 || glu_mode == 2;
   const ggml_tensor* codes = node->src[0];
   const ggml_tensor* scales = node->src[1];
   const ggml_tensor* x = node->src[2];
   const ggml_tensor* ids = node->src[3];
+  const ggml_tensor* slot_weights = weighted ? node->src[4] : nullptr;
   const std::int64_t k = x->ne[0];
   const std::int64_t n = node->ne[0];
+  const std::int64_t weight_rows = gated_glu ? 2 * n : n;
   const std::int64_t experts = codes->ne[1];
   const std::int64_t used = ids->ne[0];
   const std::int64_t tokens = ids->ne[1];
   if (k <= 0 || k % 32 != 0 || (atoms && k % 128 != 0) || std::cmp_greater(k, kInt32Max) ||
-      n <= 0 || std::cmp_greater(n, kInt32Max) || experts <= 0 ||
+      n <= 0 || std::cmp_greater(weight_rows, kInt32Max) || experts <= 0 ||
       std::cmp_greater(experts, kInt32Max) || used <= 0 || tokens <= 0 ||
       tokens > kMxfp8MoeGemvMaxTokens ||
       std::cmp_greater(used, (tokens > 1 ? 1024ULL : 65535ULL) / static_cast<std::uint64_t>(tokens))) {
     return Rejected("MXFP8 expert GEMV extents out of range");
   }
-  const std::int64_t req_codes = n * k;
+  const std::int64_t req_codes = weight_rows * k;
   const std::int64_t req_scales =
-      atoms ? static_cast<std::int64_t>(mxfp8::SwizzledScaleBytes(static_cast<std::uint64_t>(n),
-                                                                  static_cast<std::uint64_t>(k)))
-            : n * (k / 32);
+      atoms ? static_cast<std::int64_t>(mxfp8::SwizzledScaleBytes(
+                  static_cast<std::uint64_t>(weight_rows), static_cast<std::uint64_t>(k)))
+            : weight_rows * (k / 32);
   if (!IsBytes(codes) || codes->ne[0] < req_codes || codes->ne[2] != 1 || codes->ne[3] != 1 ||
       codes->nb[0] != 1 || codes->nb[1] % 16 != 0 || std::cmp_less(codes->nb[1], req_codes) ||
       !Aligned(codes, 16) || !IsBytes(scales) || scales->ne[0] < req_scales ||
@@ -3200,13 +3362,19 @@ std::expected<void, KernelFailure> CheckMxfp8MoeGemv(const ggml_tensor* node) {
       !Aligned(x, 16) || ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
       ids->nb[0] != 4 || ids->nb[1] % 4 != 0 || std::cmp_less(ids->nb[1] / 4, used) ||
       std::cmp_greater(ids->nb[1] / 4, kInt32Max) || !Aligned(ids, 4) || !IsF32(node) ||
-      !Packed(node) || !Aligned(node, 4) || !Shaped(node, n, used, tokens)) {
+      !Packed(node) || !Aligned(node, 4) || !Shaped(node, n, used, tokens) ||
+      (slot_weights != nullptr &&
+       (!IsF32(slot_weights) || !Packed(slot_weights) || !Aligned(slot_weights, sizeof(float)) ||
+        !Shaped(slot_weights, 1, used, tokens)))) {
     return Rejected(
         "MXFP8 expert GEMV requires I8 expert codes/scales, packed F32 x, I32 ids, and F32 output");
   }
   if (AnyEmpty({node, codes, scales, x, ids}) || !AllSane({node, codes, scales, x, ids}) ||
       !AllCurrent({node, codes, scales, x, ids}) || !Disjoint(node, codes, false) ||
-      !Disjoint(node, scales, false) || !Disjoint(node, x, false) || !Disjoint(node, ids, false)) {
+      !Disjoint(node, scales, false) || !Disjoint(node, x, false) || !Disjoint(node, ids, false) ||
+      (slot_weights != nullptr &&
+       (AnyEmpty({slot_weights}) || !AllSane({slot_weights}) || !AllCurrent({slot_weights}) ||
+        !Disjoint(node, slot_weights, false)))) {
     return Rejected("empty, stale, or overlapping MXFP8 expert GEMV");
   }
   return {};

@@ -1645,9 +1645,26 @@ LLMP_GGML_RECIPE(kMxfp8MoeUnsortName, llmp::ir::Primitive(llmp::ir::Op::kPermute
                  ([](ConstNodes n) { return CheckMxfp8MoeUnsort(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMxfp8MoeUnsort(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kMxfp8MoeGluQuantizeName, llmp::ir::Primitive(llmp::ir::Op::kGlu),
+                 "Mxfp8MoeGluQuantizeKernel: fused sorted GLU (SwiGLU / SwiGluSoftcap / GeGluTanh "
+                 "/ Relu2) and MXFP8 row quantization into sorted codes and swizzled E8M0 scales",
+                 1, ([](ConstNodes n) { return CheckMxfp8MoeGluQuantize(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunMxfp8MoeGluQuantize(launch, n[0]);
+                 }))
+
+LLMP_GGML_RECIPE(kMxfp8MoeCombineSortedName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
+                 "Mxfp8MoeCombineSortedKernel: weighted expert combine from sorted F32 rows plus "
+                 "optional gated shared expert",
+                 1, ([](ConstNodes n) { return CheckMxfp8MoeCombineSorted(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunMxfp8MoeCombineSorted(launch, n[0]);
+                 }))
+
 LLMP_GGML_RECIPE(kMxfp8MoeGemvName, llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
-                 "Mxfp8MoeGemvExperts: expert-major slot-deduplicated MXFP8 decode GEMV over "
-                 "split or scale-atom expert weights, F32 activation and accumulation, 0 B SMEM",
+                 "Mxfp8MoeGemvExperts: expert-major slot-deduplicated MXFP8 decode GEMV (plain "
+                 "or fused GLU) over split or scale-atom expert weights, F32 activation and "
+                 "accumulation, 0 B SMEM",
                  1, ([](ConstNodes n) { return CheckMxfp8MoeGemv(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMxfp8MoeGemv(launch, n[0]); }))
 

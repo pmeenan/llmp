@@ -7447,6 +7447,56 @@ TEST(PlannerPatternCoverageTest, MoeExpertsTakeUngatedRelu2) {
   EXPECT_TRUE(fused->source(9).valid());
 }
 
+TEST(PlannerPatternCoverageTest, MoeExpertsTakeUnscaledMxfp8Experts) {
+  const auto registry = Registry({Fake("test.mxfp8_moe", Any(ir::Fused(FusedKind::kMoeExperts)))});
+  ir::Builder b;
+  b.SetComponent(1);
+  const auto x = b.Input(F32({128, 24}));
+  const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({4, 24})));
+  const auto weights = b.Input(F32({4, 24}));
+  auto w13_fmt = ir::Dense(Encoding::kMxfp8, ir::ShapeOf({128, 256, 8}));
+  w13_fmt.layout = format::Layout::kScaleAtoms;
+  auto w2_fmt = ir::Dense(Encoding::kMxfp8, ir::ShapeOf({128, 128, 8}));
+  w2_fmt.layout = format::Layout::kScaleAtoms;
+  auto w13_ref = W(1);
+  w13_ref.expert_array = true;
+  auto w2_ref = W(2);
+  w2_ref.expert_array = true;
+  const auto input = b.Reshape(x, ir::ShapeOf({128, 1, 24}));
+  const auto pair = b.MatMulId(b.Weight(w13_fmt, w13_ref), input, ids);
+  const auto nb = b.tensor(pair).nb;
+  const auto half = ir::ShapeOf({128, 4, 24});
+  const std::array<std::uint64_t, 4> strides{nb[0], nb[1], nb[2], nb[2] * 24};
+  const auto gate = b.View(pair, half, strides, 0);
+  const auto up = b.View(pair, half, strides, 128 * nb[0]);
+  const auto act =
+      b.Glu(gate, up, {.kind = ir::GluKind::kSwiGluSoftcap, .limit = 7.0F, .up_limit = 7.0F});
+  const auto down = b.MatMulId(b.Weight(w2_fmt, w2_ref), act, ids);
+  const auto reduce = b.ExpertReduce(down, weights, ids, {});
+  b.Output(reduce);
+  auto graph = Finish(b);
+  const std::array changes{NumericalChange::kMxfp8ProductInput};
+  Policy policy = FixtureNumericalPolicy(graph, {}, changes);
+  policy.enabled.emplace_back("moe_experts");
+  const SelectionView view(registry, kDevice, policy, false, false);
+  const auto rewritten =
+      ApplyPatternTable(std::span(FindPattern("moe_experts"), 1), graph, view, nullptr);
+  ASSERT_TRUE(rewritten) << rewritten.error().detail;
+  const auto fused = std::ranges::find(rewritten->graph.nodes(), ir::Fused(FusedKind::kMoeExperts),
+                                       &ir::Node::key);
+  ASSERT_NE(fused, rewritten->graph.nodes().end());
+  const auto params = fused->Params<ir::MoeExpertsParams>();
+  EXPECT_EQ(params.glu.kind, ir::GluKind::kSwiGluSoftcap);
+  EXPECT_EQ(params.hidden, 128U);
+  EXPECT_FALSE(params.scale_input);
+  EXPECT_FALSE(params.ungated_relu2);
+  EXPECT_FALSE(fused->source(5).valid());
+  EXPECT_FALSE(fused->source(6).valid());
+  EXPECT_FALSE(fused->source(7).valid());
+  EXPECT_FALSE(fused->source(8).valid());
+  EXPECT_FALSE(fused->source(9).valid());
+}
+
 // routed_experts takes components/moe.cc EmitExperts' gated, separate form
 // whose only scale is the reduce's (with or without that scale, and with or
 // without expert biases and 128-padded trellis pad/slice pairs), and nothing

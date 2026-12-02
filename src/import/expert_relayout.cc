@@ -214,15 +214,16 @@ bool RelaysOut(const format::TensorFormat& t) {
 
 namespace {
 
-// Whether a listed table relays out: a table stacked at its source only
-// in NVFP4 (the grouped W4A4 GEMM's and the scale-atom GEMV's operand; an
-// MXFP8 or MXFP4 one keeps its layout, as before the role was listed) and
+// Whether a listed table relays out: a table stacked at its source in
+// NVFP4 or MXFP8 (the grouped GEMM's and the scale-atom GEMV's operand; an
+// MXFP4 one keeps its layout, as before the role was listed) and
 // where each of its gate and up takes whole atoms (so its atoms are the
 // two matrices' own, as a gate stacked with its up gives).
 bool RelaysOutAs(const format::TensorFormat& t, ExpertProjection projection) {
   return RelaysOut(t) &&
          (projection != ExpertProjection::kGateUp ||
-          (t.encoding == Encoding::kNvfp4 && t.shape.ne[1] % (2 * format::kScaleAtomRows) == 0));
+          ((t.encoding == Encoding::kNvfp4 || t.encoding == Encoding::kMxfp8) &&
+           t.shape.ne[1] % (2 * format::kScaleAtomRows) == 0));
 }
 
 // Whether a gate/up half can relay out once stacked with its partner: its

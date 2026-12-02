@@ -2199,8 +2199,8 @@ constexpr std::array kInkling2MiniNvfp4Sources{
                   "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636", 13235ULL},
 };
 constexpr std::array kInkling2MiniRelayouts{
-    ApprovedTransform{"split", 88,
-                      "91081f12d31d377c2a46e29a141646cfd6463935d9b3bbdf0db097fc6d6d60f1"},
+    ApprovedTransform{"split", 96,
+                      "88345ffa483e0ce0c5938c4ce8794f49b72795eac7e17d40096f96f3b9c494b8"},
 };
 constexpr std::uint32_t kInkling2MiniContext = 10240;
 constexpr std::uint32_t kInkling2MiniOwners = 4;
@@ -3320,7 +3320,7 @@ constexpr std::array kApprovals{
              .relayouts = kInkling2MiniRelayouts,
              .tensors = 782,
              .arrays = 96,
-             .inventory = "a941d9d86be2ff8571ed0e8fd86c90bf68a33e01188edc72ebf6ff8bdb1d29c4",
+             .inventory = "fbd1cd3cf210bc521bb3720010d727792d4df933a96a0140671d490f49f37124",
              .spec = "0e3890e02ba48a5443bf2eaae54a7c978369748ebe121f3da457a75538456292",
              .max_context = kInkling2MiniContext,
              .max_slots = kInkling2MiniOwners,
