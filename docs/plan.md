@@ -540,6 +540,13 @@ quantized drafters matched to EXL3 targets (M3.5's EXL3 work).
    checkpoint is `mxfp4` (~550–600 GB, too large for two Sparks); watch for
    ~1.5–2 bpw community quants (EXL3 / GGUF IQ2 / GSQ-RCO) that fit two Sparks
    (~200–220 GB) and audit its `license: other` terms at M4 entry (D-002).
+4. **Inkling 2 Small** (`thinkingmachines/Inkling-2-Small@885d78bf`,
+   `apache-2.0`, *owner addition 2026-12-02*): a ~594B-total / ~17–18B-active
+   multimodal MoE in the same Thinking Machines Inkling-2 family as
+   `Inkling-2-Mini` (`hidden_size: 4608`, `num_hidden_layers: 48`,
+   `num_experts_per_tok: 8`, `vocab_size: 201024`, text + image). Evaluate
+   Spark-fitting quants (e.g., `unsloth/Inkling-2-Small-GGUF@42593c63` IQ2/Q2
+   and any 2-Spark EXL3/NVFP4 releases) at M4 entry.
 
 *Owner addition, 2026-10-16:* a second GLM-5.3 Flash quant,
 [`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local)
