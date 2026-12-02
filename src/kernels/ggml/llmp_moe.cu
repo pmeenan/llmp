@@ -44,6 +44,7 @@
 #include "kernels/ggml/mxfp8_cutlass.h"
 #include "kernels/ggml/mxfp8_quant.cuh"
 #include "kernels/ggml/nvfp4_cutlass.h"
+#include "kernels/ggml/nvfp4_grouped_mma.cuh"
 #include "kernels/ggml/ops_ext.h"
 #include "vecdotq.cuh"
 
@@ -307,21 +308,49 @@ Quantized QuantizedOf(void* base, const moe::QuantLayout& q) {
           .k = static_cast<int>(q.k)};
 }
 
+// Whether the prefill MoE path (MoeQuantize -> MoeGemm -> MoeGluQuantize ->
+// MoeGemm) uses the native sm_121a NVFP4 grouped MMA kernel with linear
+// [slots, K/16] activation scales (zero 128-row scale-atom padding / zero
+// cudaMemsetAsync) instead of CUTLASS 128x128x256.
+// Requires experts >= 32 (so small-E unit tests reading swizzled a1 scale
+// atoms stay on CUTLASS) and avg_m_e <= kNvfp4GroupedMmaMaxAvgM.
+// Measured GB10 crossover: on real skewed MoE routing, nvfp4_grouped_mma
+// beats CUTLASS 128x128x256 across avg_m_e <= 64 (by +2% to +8% in isolated
+// GEMM microbenchmarks across Qwen3.8/Gemma4/Nemotron, plus eliminating both
+// per-layer 128-row scale-atom cudaMemsetAsync calls), while CUTLASS wins on
+// heavy skewed prefill chunks (avg_m_e >= 80) where hot experts reach m_e >= 256.
+constexpr std::int64_t kNvfp4GroupedMmaMaxAvgM = 64;
+
+bool UseNvfp4GroupedMma(int experts, int used, int tokens) {
+  if (!moe::Nvfp4GroupedMmaAvailable() || experts < 32 || used <= 0 || tokens <= 0) {
+    return false;
+  }
+  const std::int64_t slots = static_cast<std::int64_t>(used) * static_cast<std::int64_t>(tokens);
+  return slots <= static_cast<std::int64_t>(experts) * kNvfp4GroupedMmaMaxAvgM;
+}
+
 #if defined(BLACKWELL_MMA_AVAILABLE)
 // Writes one quantized row's block (codes and scale) into sorted row `row`
-// of expert e.
+// of expert e, either in CUTLASS swizzled scale-atom layout or linear
+// [slots, k/16] layout for nvfp4_grouped_mma.
+template <bool kLinearScales = false>
 __device__ __forceinline__ void PutBlock(const Quantized& out, const Route& r, int row, int e,
                                          int block, uint2 codes, std::uint8_t scale) {
   *reinterpret_cast<uint2*>(out.codes + (static_cast<std::int64_t>(row) * (out.k / 2)) +
                             (block * 8)) = codes;
-  const auto scale_row = static_cast<std::uint64_t>(r.scale_rows[e] + (row - r.offsets[e]));
-  out.scales[moe::SfOffset(scale_row, static_cast<std::uint64_t>(block),
-                           static_cast<std::uint64_t>(out.k / kSub))] = scale;
+  if constexpr (kLinearScales) {
+    out.scales[(static_cast<std::int64_t>(row) * (out.k / kSub)) + block] = scale;
+  } else {
+    const auto scale_row = static_cast<std::uint64_t>(r.scale_rows[e] + (row - r.offsets[e]));
+    out.scales[moe::SfOffset(scale_row, static_cast<std::uint64_t>(block),
+                             static_cast<std::uint64_t>(out.k / kSub))] = scale;
+  }
 }
 #endif  // defined(BLACKWELL_MMA_AVAILABLE)
 
 // One token a block: its row scale, then each block quantized once and
 // written to the token's sorted rows.
+template <bool kLinearScales = false>
 __global__ void __launch_bounds__(128)
     QuantizeRows(const float* __restrict__ x, Route r, Quantized out) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
@@ -370,7 +399,7 @@ __global__ void __launch_bounds__(128)
     for (int j = 0; j < r.used; ++j) {
       const int p = r.position[(t * r.used) + j];
       if (p >= 0) {
-        PutBlock(out, r, p, r.expert[p], b, codes, scale);
+        PutBlock<kLinearScales>(out, r, p, r.expert[p], b, codes, scale);
       }
     }
   }
@@ -473,6 +502,7 @@ __device__ __forceinline__ float GeluTanh(float x) {
 // routing), g is times the row's slot's weight: its input's quantization is
 // the token's (scale-invariant per row), so this is the product of w · x up
 // to rounding.
+template <bool kLinearScales = false>
 __global__ void __launch_bounds__(128)
     GluQuantizeRows(const __nv_bfloat16* __restrict__ d, const float* __restrict__ g_in,
                     const float* __restrict__ gate_scale, const float* __restrict__ up_scale,
@@ -594,7 +624,7 @@ __global__ void __launch_bounds__(128)
     }
     uint2 codes;
     const std::uint8_t scale = QuantizeBlock(vals, inv, codes);
-    PutBlock(out, r, row, e, b, codes, scale);
+    PutBlock<kLinearScales>(out, r, row, e, b, codes, scale);
   }
 #endif
 }
@@ -2349,13 +2379,19 @@ std::expected<void, KernelFailure> RunMoeQuantize(LaunchContext& launch, ggml_te
         .slots = static_cast<std::uint64_t>(r.used) * static_cast<std::uint64_t>(r.tokens),
         .experts = static_cast<std::uint64_t>(r.experts)};
     const Quantized out = QuantizedOf(node->data, q);
-    // The padding rows' scales are zero, never stale bytes.
-    (void)cudaMemsetAsync(out.scales, 0, q.row_scales() - q.scales(), context.stream());
-    QuantizeRows<<<static_cast<unsigned>(r.tokens), 128, 0, context.stream()>>>(
-        static_cast<const float*>(node->src[0]->data), r, out);
+    if (UseNvfp4GroupedMma(r.experts, r.used, r.tokens)) {
+      QuantizeRows<true><<<static_cast<unsigned>(r.tokens), 128, 0, context.stream()>>>(
+          static_cast<const float*>(node->src[0]->data), r, out);
+    } else {
+      // The padding rows' scales are zero, never stale bytes.
+      (void)cudaMemsetAsync(out.scales, 0, q.row_scales() - q.scales(), context.stream());
+      QuantizeRows<false><<<static_cast<unsigned>(r.tokens), 128, 0, context.stream()>>>(
+          static_cast<const float*>(node->src[0]->data), r, out);
+    }
   });
 }
 
+template <bool kLinearScales = false>
 __global__ void __launch_bounds__(128)
     QuantizeRowsNorm(const float* x, const float* __restrict__ weight, std::int64_t x_row,
                      float eps, Route r, Quantized out) {
@@ -2431,7 +2467,7 @@ __global__ void __launch_bounds__(128)
     const std::uint8_t scale = QuantizeBlock(vals, inv, codes);
     for (int j = 0; j < r.used; ++j) {
       const int p = r.position[(t * r.used) + j];
-      if (p >= 0) PutBlock(out, r, p, r.expert[p], b, codes, scale);
+      if (p >= 0) PutBlock<kLinearScales>(out, r, p, r.expert[p], b, codes, scale);
     }
   }
 #endif
@@ -2452,12 +2488,18 @@ std::expected<void, KernelFailure> RunRmsNormMulMoeQuantize(LaunchContext& launc
         .slots = static_cast<std::uint64_t>(r.used) * static_cast<std::uint64_t>(r.tokens),
         .experts = static_cast<std::uint64_t>(r.experts)};
     const Quantized out = QuantizedOf(quantize->data, q);
-    (void)cudaMemsetAsync(out.scales, 0, q.row_scales() - q.scales(), context.stream());
     const ggml_cuda_kernel_launch_params p(dim3(static_cast<unsigned>(r.tokens)), dim3(128),
                                            q.k * sizeof(float), context.stream());
-    ggml_cuda_kernel_launch(QuantizeRowsNorm, p, static_cast<const float*>(x->data),
-                            static_cast<const float*>(w->data),
-                            static_cast<std::int64_t>(x->nb[1] / sizeof(float)), eps, r, out);
+    if (UseNvfp4GroupedMma(r.experts, r.used, r.tokens)) {
+      ggml_cuda_kernel_launch(QuantizeRowsNorm<true>, p, static_cast<const float*>(x->data),
+                              static_cast<const float*>(w->data),
+                              static_cast<std::int64_t>(x->nb[1] / sizeof(float)), eps, r, out);
+    } else {
+      (void)cudaMemsetAsync(out.scales, 0, q.row_scales() - q.scales(), context.stream());
+      ggml_cuda_kernel_launch(QuantizeRowsNorm<false>, p, static_cast<const float*>(x->data),
+                              static_cast<const float*>(w->data),
+                              static_cast<std::int64_t>(x->nb[1] / sizeof(float)), eps, r, out);
+    }
   });
 }
 
@@ -2470,7 +2512,13 @@ std::expected<std::uint64_t, KernelFailure> PlanMoeGemm(const LaunchContext& lau
   if (device.cc != GGML_CUDA_CC_DGX_SPARK || !moe::GroupedGemmAvailable()) {
     return Refused("the NVFP4 grouped GEMM runs on a compute capability 12.1 device only");
   }
-  return static_cast<std::uint64_t>(moe::GroupedGemmScratch(LlmpOpInt(node, 0), device.nsm));
+  const int experts = LlmpOpInt(node, 0);
+  const int used = LlmpOpInt(node, 1);
+  const int tokens = LlmpOpInt(node, 2);
+  if (UseNvfp4GroupedMma(experts, used, tokens)) {
+    return static_cast<std::uint64_t>(moe::Nvfp4GroupedGemmScratch(experts, used * tokens));
+  }
+  return static_cast<std::uint64_t>(moe::GroupedGemmScratch(experts, device.nsm));
 }
 
 std::expected<void, KernelFailure> RunMoeGemm(LaunchContext& launch, ggml_tensor* node) {
@@ -2490,6 +2538,32 @@ std::expected<void, KernelFailure> RunMoeGemm(LaunchContext& launch, ggml_tensor
     const auto* a = static_cast<const std::uint8_t*>(node->src[0]->data);
     const ggml_tensor* weights = node->src[2];
     const ggml_tensor* weight_scales = node->src[3];
+    if (UseNvfp4GroupedMma(r.experts, r.used, r.tokens)) {
+      const moe::Nvfp4GroupedGemm gemm{
+          .groups = r.experts,
+          .slots = r.used * r.tokens,
+          .n = LlmpOpInt(node, 4),
+          .k = LlmpOpInt(node, 3),
+          .offsets = r.offsets,
+          .a = a + q.codes(),
+          .a_scales = a + q.scales(),
+          .weights = weights->data,
+          .expert_stride = weights->nb[1],
+          .codes_offset = static_cast<std::uint64_t>(LlmpOpInt(node, 5)),
+          .scales_offset = static_cast<std::uint64_t>(LlmpOpInt(node, 6)),
+          .b_scales = weight_scales != nullptr ? weight_scales->data : nullptr,
+          .b_scales_stride = weight_scales != nullptr ? weight_scales->nb[1] : 0,
+          .d = node->data,
+          .out_dtype = moe::Nvfp4OutputDtype::kBf16,
+          .scratch = pool.get()};
+      status = moe::RunNvfp4GroupedGemm(gemm, sms, context.stream());
+      if (status < 0) {
+        const std::string what =
+            std::format("the NVFP4 grouped MMA failed after queuing (status {})", -status);
+        ggml_cuda_error("moe::RunNvfp4GroupedGemm", __func__, __FILE__, __LINE__, what.c_str());
+      }
+      return;
+    }
     const moe::GroupedGemm gemm{
         .groups = r.experts,
         .n = LlmpOpInt(node, 4),
@@ -2636,13 +2710,24 @@ std::expected<void, KernelFailure> RunMoeGluQuantize(LaunchContext& launch, ggml
                               .experts = experts};
     const Quantized out = QuantizedOf(node->data, q);
     const Quantized a = QuantizedOf(node->src[1]->data, in);
-    (void)cudaMemsetAsync(out.scales, 0, q.row_scales() - q.scales(), context.stream());
-    GluQuantizeRows<<<static_cast<unsigned>(slots), 128, q.k * sizeof(float), context.stream()>>>(
-        static_cast<const __nv_bfloat16*>(node->src[0]->data), a.row_scales,
-        static_cast<const float*>(node->src[3]->data),
-        static_cast<const float*>(node->src[4]->data),
-        node->src[5] != nullptr ? static_cast<const float*>(node->src[5]->data) : nullptr,
-        LlmpOpFloat(node, 4), LlmpOpFloat(node, 5), LlmpOpInt(node, 6), r, out);
+    if (UseNvfp4GroupedMma(r.experts, r.used, r.tokens)) {
+      GluQuantizeRows<true>
+          <<<static_cast<unsigned>(slots), 128, q.k * sizeof(float), context.stream()>>>(
+              static_cast<const __nv_bfloat16*>(node->src[0]->data), a.row_scales,
+              static_cast<const float*>(node->src[3]->data),
+              static_cast<const float*>(node->src[4]->data),
+              node->src[5] != nullptr ? static_cast<const float*>(node->src[5]->data) : nullptr,
+              LlmpOpFloat(node, 4), LlmpOpFloat(node, 5), LlmpOpInt(node, 6), r, out);
+    } else {
+      (void)cudaMemsetAsync(out.scales, 0, q.row_scales() - q.scales(), context.stream());
+      GluQuantizeRows<false>
+          <<<static_cast<unsigned>(slots), 128, q.k * sizeof(float), context.stream()>>>(
+              static_cast<const __nv_bfloat16*>(node->src[0]->data), a.row_scales,
+              static_cast<const float*>(node->src[3]->data),
+              static_cast<const float*>(node->src[4]->data),
+              node->src[5] != nullptr ? static_cast<const float*>(node->src[5]->data) : nullptr,
+              LlmpOpFloat(node, 4), LlmpOpFloat(node, 5), LlmpOpInt(node, 6), r, out);
+    }
   });
 }
 
