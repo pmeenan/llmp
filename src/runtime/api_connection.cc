@@ -171,6 +171,7 @@ void Server::Drop(Connection& c) {
   }
   c.head_reading.Reset();
   c.speech_inflight.Reset();
+  c.coop_inflight.Reset();
   {
     const std::scoped_lock lock(mutex_);
     if (c.channel) {
@@ -218,6 +219,7 @@ void Server::Linger(Connection& c) {
 void Server::Refuse(Connection& c, const Error& error, std::vector<std::string> extra, bool log) {
   c.head_reading.Reset();
   c.speech_inflight.Reset();
+  c.coop_inflight.Reset();
   if (log) {
     Log(std::format("refused a request: {}", error.status));
   }
@@ -449,8 +451,12 @@ void Server::OnReadable(Connection& c) {
         }
         return;
       }
-      if (server_detail::ClassifyPostRoute(c.request.path) == Route::kAudioSpeech) {
-        c.speech_inflight = SpeechInflightGuard(this);
+      if (const auto route = server_detail::ClassifyPostRoute(c.request.path)) {
+        if (*route == Route::kAudioSpeech) {
+          c.speech_inflight = SpeechInflightGuard(this);
+        } else if (server_detail::DescribeRoute(*route).cooperative) {
+          c.coop_inflight = CoopInflightGuard(this);
+        }
       }
       c.head_reading.Reset();
       // The body is charged to the request memory as it arrives, not as
@@ -620,6 +626,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   // released with the body when another route answers or refuses it.
   MemoryCharge body_charge = std::move(c.body);
   SpeechInflightGuard speech_inflight = std::move(c.speech_inflight);
+  CoopInflightGuard coop_inflight = std::move(c.coop_inflight);
   auto channel = std::make_shared<Channel>();
   channel->connection = c.id;
   channel->id = RequestId();
@@ -782,6 +789,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   parse->body = std::move(request.body);
   parse->body_charge = std::move(body_charge);
   parse->speech_inflight = std::move(speech_inflight);
+  parse->coop_inflight = std::move(coop_inflight);
   parse->cancelled = [this, channel] {
     std::unique_lock lock(mutex_, std::try_to_lock);
     return lock.owns_lock() && channel->gone;
@@ -1354,10 +1362,11 @@ void Server::OnParsed(Connection& c, Parse& parse) {
         pending.charge = std::move(parse.request_charge);
         queue_.push_back(std::move(pending));
         ++enqueued_;
-        // Release the in-flight speech count under the same lock that made the
-        // queued request visible, so a coalescing driver sees no gap.
+        // Release the in-flight speech/coop count under the same lock that made
+        // the queued request visible, so a coalescing driver sees no gap.
         parse.speech_inflight.ReleaseLocked();
-        drained_.notify_all();  // a cohort waiting for its readers or speech coalesce may admit it
+        parse.coop_inflight.ReleaseLocked();
+        drained_.notify_all();  // a cohort waiting for its readers or coalesce may admit it
         ready_.Signal();
         return;
       }

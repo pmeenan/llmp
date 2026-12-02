@@ -1345,7 +1345,8 @@ ggml_tensor* MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor
 ggml_tensor* MoeGemv(ggml_context* context, ggml_tensor* weights, ggml_tensor* x, ggml_tensor* ids,
                      std::int64_t n, std::int64_t row0, std::int64_t rows,
                      std::uint64_t codes_offset, std::uint64_t scales_offset,
-                     ggml_tensor* weight_scales = nullptr, bool split_scales = false);
+                     ggml_tensor* weight_scales = nullptr, bool split_scales = false,
+                     bool prequant_in = false);
 // llmp.moe.gemv's GLU form over a block of 2 · f rows (gate rows,
 // then up rows): silu(gate · gate_scale[e]) · (up · up_scale[e]) (or
 // softcapped SwiGLU when gate_cap > 0, or GELU-tanh GLU when kGeGluTanh),
@@ -1356,17 +1357,22 @@ ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_ten
                            ggml_tensor* up_scale, std::uint64_t codes_offset,
                            std::uint64_t scales_offset, ggml_tensor* slot_weights = nullptr,
                            float gate_cap = 0.0f, float up_cap = 0.0f,
-                           MoeGluKind glu_kind = MoeGluKind::kSwiGlu);
+                           MoeGluKind glu_kind = MoeGluKind::kSwiGlu, bool prequant_out = false);
 // llmp.moe.gemv's ungated squared-ReLU form over f rows with separate codes
 // and scale-atom expert arrays: relu(up · up_scale[e])^2, F32 [f, used, t].
 ggml_tensor* MoeGemvRelu2(ggml_context* context, ggml_tensor* codes, ggml_tensor* weight_scales,
                           ggml_tensor* x, ggml_tensor* ids, std::int64_t f, ggml_tensor* up_scale,
-                          ggml_tensor* slot_weights = nullptr, bool split_scales = false);
-// Whether a llmp.moe.gemv node is the SwiGLU, separate-scales, Relu2, or split-scales form.
+                          ggml_tensor* slot_weights = nullptr, bool split_scales = false,
+                          bool prequant_out = false);
+// Whether a llmp.moe.gemv node is the SwiGLU, separate-scales, Relu2, split-scales,
+// prequant-out (writes quantized down-proj inputs + expert groups into output),
+// or prequant-in (consumes pre-quantized inputs + expert groups directly) form.
 bool IsMoeGemvSwiglu(const ggml_tensor* node);
 bool IsMoeGemvSeparateScales(const ggml_tensor* node);
 bool IsMoeGemvRelu2(const ggml_tensor* node);
 bool IsMoeGemvSplitScales(const ggml_tensor* node);
+bool IsMoeGemvPreQuantOut(const ggml_tensor* node);
+bool IsMoeGemvPreQuantIn(const ggml_tensor* node);
 // The most tokens a graph's own llmp.moe.gemv takes (past them, the
 // grouped GEMM), and the most the kernel takes: a wave's shared products.
 inline constexpr std::int64_t kMoeGemvTokens = 8;

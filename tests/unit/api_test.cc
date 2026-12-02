@@ -3768,6 +3768,8 @@ class FakeCooperative final : public api::CooperativeBackend {
     return std::unique_ptr<Work>(std::move(work));
   }
   std::expected<Unit, std::string> NextUnit(std::span<Work* const> work) override {
+    unsigned expected_first = 0;
+    first_wave_size.compare_exchange_strong(expected_first, static_cast<unsigned>(work.size()));
     if (work.size() > peak.load()) {
       peak.store(static_cast<unsigned>(work.size()));
     }
@@ -3863,6 +3865,7 @@ class FakeCooperative final : public api::CooperativeBackend {
   std::atomic<unsigned> paused_units{0}, paused_skips{0}, yielded{0}, resumed{0};
   std::atomic<unsigned> first_resume_serial_calls{0};
   std::atomic<unsigned> started_at_first_resume{0};
+  std::atomic<unsigned> first_wave_size{0};
   std::atomic<unsigned> tiny_peak{0}, tiny_switch_attempts{0}, tiny_started{0};
   std::atomic<unsigned> tiny_started_at_first_resume{0};
   std::atomic<unsigned> tiny_retired_ticks{0}, tiny_ticks_at_first_resume{0};
@@ -7330,6 +7333,88 @@ TEST_F(ServerTest, SpeechCoalesceCapsWaitOnSlowPeer) {
     ASSERT_EQ(backend_.speech_batch_sizes.size(), 1U);
     EXPECT_EQ(backend_.speech_batch_sizes[0], 1U);
   }
+}
+
+TEST_F(ServerTest, CooperativeSingleRequestDoesNotWaitForCoalesceWindow) {
+  api::ServerOptions options;
+  options.coop_coalesce_window = std::chrono::milliseconds(500);
+  StartCooperative(options);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string raw = Exchange(Post(Chat("hello", R"(,"max_tokens":4)")));
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0);
+
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 "));
+  EXPECT_LT(elapsed.count(), 250) << "C1 request must not wait for coop_coalesce_window";
+  EXPECT_EQ(cooperative_->first_wave_size.load(), 1U);
+}
+
+TEST_F(ServerTest, CooperativeCoalescesConcurrentRequestsIntoOnePrefillWave) {
+  api::ServerOptions options;
+  options.coop_coalesce_window = std::chrono::milliseconds(100);
+  StartCooperative(options);
+  cooperative_->capacity.store(4);
+
+  // Mix /v1/chat/completions and /v1/completions so both cooperative routes
+  // are covered. Deliver headers + partial bodies concurrently, then finish
+  // request 0 slightly ahead of requests 1..3 so request 0 enters
+  // ServeCooperative while peers are still in-flight.
+  const std::array<std::string, 4> reqs = {
+      Post(Chat("alpha-0", R"(,"max_tokens":4)")),
+      Post(Chat("alpha-1", R"(,"max_tokens":4)")),
+      Literal(R"({"model":"alpha","prompt":"alpha-2","max_tokens":4})"),
+      Literal(R"({"model":"alpha","prompt":"alpha-3","max_tokens":4})"),
+  };
+  std::array<int, 4> fds{};
+  std::array<std::size_t, 4> splits{};
+  for (std::size_t i = 0; i < reqs.size(); ++i) {
+    splits[i] = reqs[i].find("\r\n\r\n") + 4 + 16;
+    fds[i] = Connect(std::string_view(reqs[i]).substr(0, splits[i]));
+    ASSERT_GE(fds[i], 0);
+  }
+  // Let the I/O thread read all 4 heads and enter kBody (coop_inflight_ == 4).
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  EXPECT_TRUE(llmp::runtime::http::WriteAll(fds[0], std::string_view(reqs[0]).substr(splits[0])));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  for (std::size_t i = 1; i < reqs.size(); ++i) {
+    EXPECT_TRUE(llmp::runtime::http::WriteAll(fds[i], std::string_view(reqs[i]).substr(splits[i])));
+  }
+
+  for (const int fd : fds) {
+    std::string pending;
+    EXPECT_THAT(ReadResponse(fd, pending), StartsWith("HTTP/1.1 200 "));
+    (void)::close(fd);
+  }
+  EXPECT_EQ(cooperative_->first_wave_size.load(), 4U);
+  EXPECT_EQ(cooperative_->peak.load(), 4U);
+}
+
+TEST_F(ServerTest, CooperativeCoalesceReleasesOnErrorAndDisconnect) {
+  api::ServerOptions options;
+  options.coop_coalesce_window = std::chrono::milliseconds(500);
+  StartCooperative(options);
+
+  // 1) Disconnected peer mid-body must decrement coop_inflight_ via Drop().
+  const std::string req = Post(Chat("hello", R"(,"max_tokens":4)"));
+  const std::size_t split = req.find("\r\n\r\n") + 4 + 16;
+  const int dropped_fd = Connect(std::string_view(req).substr(0, split));
+  ASSERT_GE(dropped_fd, 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  (void)::close(dropped_fd);
+
+  // 2) Malformed JSON peer must decrement coop_inflight_ via Refuse()/Parse dtor.
+  const std::string bad_raw = Exchange(PostPath("/v1/chat/completions", "{not-json"));
+  EXPECT_THAT(bad_raw, StartsWith("HTTP/1.1 400 "));
+
+  // 3) Subsequent C1 request must not wedge waiting on a leaked counter.
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string ok_raw = Exchange(req);
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0);
+  EXPECT_THAT(ok_raw, StartsWith("HTTP/1.1 200 "));
+  EXPECT_LT(elapsed.count(), 250) << "leaked coop_inflight_ must not delay C1";
 }
 
 // The pipeline routes refuse a model that is not that pipeline in OnParsed,

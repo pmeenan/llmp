@@ -312,19 +312,37 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       b.View(proj, Shape({d.heads, rows, 1}), {el, tot * el, tot * rows * el, tot * rows * el},
              (d_inner + conv_ch) * el);
 
-  ir::TensorId dt = b.Unary(b.Add(dt_raw, w(kDtBias)), ir::UnaryFn::kSoftplus);
   float eff_dt_max = 0.0F;
   if (d.dt_max > 0.0F) {
     eff_dt_max = d.dt_max;
   } else if (d.dt_min > 0.0F) {
     eff_dt_max = 1.0e30F;
   }
-  if (eff_dt_max > d.dt_min && eff_dt_max > 0.0F) {
-    dt = b.Clamp(dt, d.dt_min, eff_dt_max);
+  const bool has_dt_clamp = eff_dt_max > d.dt_min && eff_dt_max > 0.0F;
+  const auto emit_dt_gate = [&](ir::TensorId raw, std::uint64_t n_rows) {
+    ir::TensorId dt_t = b.Unary(b.Add(raw, w(kDtBias)), ir::UnaryFn::kSoftplus);
+    if (has_dt_clamp) {
+      dt_t = b.Clamp(dt_t, d.dt_min, eff_dt_max);
+    }
+    const ir::TensorId dt_h = b.Reshape(dt_t, Shape({1, d.heads, n_rows, 1}));
+    const ir::TensorId a_h = b.Reshape(w(kA), Shape({1, d.heads, 1, 1}));
+    const ir::TensorId g = b.Mul(dt_h, a_h);
+    return std::tuple{dt_t, dt_h, g};
+  };
+
+  // Single-segment graphs and all-single-row decode cohorts (matched by
+  // SsmOwnersMatch) compute dt/gate once across all rows. Multi-segment
+  // joined_prefill computes dt/gate per segment from zero-copy dt_raw slices
+  // so SsmChunkMatch fuses dt+gate (fused_dt=true) on every prefill segment.
+  const bool all_single_row =
+      std::ranges::all_of(segments, [](const auto& seg) { return seg.rows == 1; });
+  const bool shared_dt_gate = one || all_single_row;
+  ir::TensorId dt{};
+  ir::TensorId dt_heads{};
+  ir::TensorId gate{};
+  if (shared_dt_gate) {
+    std::tie(dt, dt_heads, gate) = emit_dt_gate(dt_raw, rows);
   }
-  const ir::TensorId dt_heads = b.Reshape(dt, Shape({1, d.heads, rows, 1}));
-  const ir::TensorId a_head = b.Reshape(w(kA), Shape({1, d.heads, 1, 1}));
-  const ir::TensorId gate = b.Mul(dt_heads, a_head);
 
   std::vector<ir::TensorId> inputs(segments.size());
   for (std::size_t s = 0; s < segments.size(); ++s) {
@@ -367,18 +385,29 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                                       {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
                                       (d_inner + (d.groups * d.state_size)) * el);
 
+    ir::TensorId seg_dt{};
+    ir::TensorId seg_dt_heads{};
+    ir::TensorId seg_gate{};
+    if (shared_dt_gate) {
+      seg_dt = rows_of(dt, s, 1);
+      seg_dt_heads = rows_of(dt_heads, s, 2);
+      seg_gate = rows_of(gate, s, 2);
+    } else {
+      std::tie(seg_dt, seg_dt_heads, seg_gate) = emit_dt_gate(rows_of(dt_raw, s, 1), n);
+    }
+
     const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
     if (seg_verify) {
       f.step.Save(in, "conv", b.Reshape(b.Cont(conv), Shape({conv_ch, n})),
                   static_cast<std::uint8_t>(s));
-      f.step.Save(in, "dt", b.Reshape(rows_of(dt, s, 1), Shape({d.heads, n})),
-                  static_cast<std::uint8_t>(s));
+      f.step.Save(in, "dt", b.Reshape(seg_dt, Shape({d.heads, n})), static_cast<std::uint8_t>(s));
     }
 
     const ir::TensorId state = Widened(b, f.State(s, 1), d);
-    const ir::Outputs ran = b.Fused(
-        ir::FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm),
-                                            rows_of(gate, s, 2), rows_of(dt_heads, s, 2), state});
+    const ir::Outputs ran =
+        b.Fused(ir::FusedKind::kSsmScan,
+                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), seg_gate, seg_dt_heads,
+                           state});
     const bool tag_post_scan = one && f.stream_needed && !seg_verify;
     const std::uint8_t prev_branch = b.branch();
     if (!seg_verify) {
@@ -399,8 +428,22 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
 
   if (!f.stream_needed) return FragmentOut{.stream = x};
   const bool tagged_out = one && !verify && segments[0].origin_phase != planner::Phase::kVerify;
-  ir::TensorId out = outputs.front();
-  for (std::size_t s = 1; s < outputs.size(); ++s) out = b.Concat(out, outputs[s], 2);
+  // Balanced binary-tree Concat avoids quadratic O(C^2) copies across C
+  // segments during multi-request joined_prefill.
+  std::vector<ir::TensorId> level = std::move(outputs);
+  while (level.size() > 1) {
+    std::vector<ir::TensorId> next;
+    next.reserve((level.size() + 1) / 2);
+    for (std::size_t i = 0; i < level.size(); i += 2) {
+      if (i + 1 < level.size()) {
+        next.push_back(b.Concat(level[i], level[i + 1], 2));
+      } else {
+        next.push_back(level[i]);
+      }
+    }
+    level = std::move(next);
+  }
+  const ir::TensorId out = level.front();
 
   const ir::TensorId out_flat = b.Reshape(out, Shape({d_inner, rows}));
   const ir::TensorId gate_z = b.Unary(b.Cont(z), ir::UnaryFn::kSilu);

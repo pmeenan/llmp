@@ -1267,31 +1267,33 @@ ggml_tensor* MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor
 ggml_tensor* MoeGemv(ggml_context* context, ggml_tensor* weights, ggml_tensor* x, ggml_tensor* ids,
                      std::int64_t n, std::int64_t row0, std::int64_t rows,
                      std::uint64_t codes_offset, std::uint64_t scales_offset,
-                     ggml_tensor* weight_scales, bool split_scales) {
+                     ggml_tensor* weight_scales, bool split_scales, bool prequant_in) {
   if (weight_scales != nullptr) {
-    const std::int64_t flags = 1 | (split_scales ? 8 : 0);
+    const std::int64_t flags = 1 | (split_scales ? 8 : 0) | (prequant_in ? 32 : 0);
     ggml_tensor* node = WithInts(Custom(context, GGML_TYPE_F32, {n, ids->ne[0], ids->ne[1], 1},
                                         {weights, weight_scales, x, ids}, kTagMoeGemv.data()),
                                  {row0, rows, static_cast<std::int64_t>(codes_offset),
                                   static_cast<std::int64_t>(scales_offset), 0, 0, 0, flags});
     return node;
   }
+  const std::int64_t flags = prequant_in ? 32 : 0;
   return WithInts(Custom(context, GGML_TYPE_F32, {n, ids->ne[0], ids->ne[1], 1}, {weights, x, ids},
                          kTagMoeGemv.data()),
                   {row0, rows, static_cast<std::int64_t>(codes_offset),
-                   static_cast<std::int64_t>(scales_offset)});
+                   static_cast<std::int64_t>(scales_offset), 0, 0, 0, flags});
 }
 
 ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_tensor* x,
                            ggml_tensor* ids, std::int64_t f, ggml_tensor* gate_scale,
                            ggml_tensor* up_scale, std::uint64_t codes_offset,
                            std::uint64_t scales_offset, ggml_tensor* slot_weights, float gate_cap,
-                           float up_cap, MoeGluKind glu_kind) {
+                           float up_cap, MoeGluKind glu_kind, bool prequant_out) {
+  const std::int64_t flags = prequant_out ? 16 : 0;
   ggml_tensor* node = WithInts(
       CustomPresent(context, GGML_TYPE_F32, {f, ids->ne[0], ids->ne[1], 1},
                     {weights, x, ids, gate_scale, up_scale, slot_weights}, kTagMoeGemv.data()),
       {0, 2 * f, static_cast<std::int64_t>(codes_offset),
-       static_cast<std::int64_t>(scales_offset)});
+       static_cast<std::int64_t>(scales_offset), 0, 0, 0, flags});
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (4 * sizeof(float)),
               &gate_cap, sizeof(gate_cap));
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (5 * sizeof(float)), &up_cap,
@@ -1304,8 +1306,9 @@ ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_ten
 
 ggml_tensor* MoeGemvRelu2(ggml_context* context, ggml_tensor* codes, ggml_tensor* weight_scales,
                           ggml_tensor* x, ggml_tensor* ids, std::int64_t f, ggml_tensor* up_scale,
-                          ggml_tensor* slot_weights, bool split_scales) {
-  const std::int64_t flags = 3 | (slot_weights != nullptr ? 4 : 0) | (split_scales ? 8 : 0);
+                          ggml_tensor* slot_weights, bool split_scales, bool prequant_out) {
+  const std::int64_t flags =
+      3 | (slot_weights != nullptr ? 4 : 0) | (split_scales ? 8 : 0) | (prequant_out ? 16 : 0);
   return WithInts(
       CustomPresent(context, GGML_TYPE_F32, {f, ids->ne[0], ids->ne[1], 1},
                     {codes, weight_scales, x, ids, up_scale, slot_weights}, kTagMoeGemv.data()),
@@ -1322,6 +1325,14 @@ bool IsMoeGemvRelu2(const ggml_tensor* node) {
 
 bool IsMoeGemvSplitScales(const ggml_tensor* node) {
   return node != nullptr && (LlmpOpInt(node, 7) & 8) != 0;
+}
+
+bool IsMoeGemvPreQuantOut(const ggml_tensor* node) {
+  return node != nullptr && (LlmpOpInt(node, 7) & 16) != 0;
+}
+
+bool IsMoeGemvPreQuantIn(const ggml_tensor* node) {
+  return node != nullptr && (LlmpOpInt(node, 7) & 32) != 0;
 }
 
 bool IsMoeGemvSwiglu(const ggml_tensor* node) {
@@ -3239,7 +3250,15 @@ std::expected<void, KernelFailure> CheckMoeGemv(const ggml_tensor* node) {
       return Rejected("output overlaps expert codes or scales");
     }
     if (!relu2) {
+      if (IsMoeGemvPreQuantOut(node) ||
+          (IsMoeGemvPreQuantIn(node) && (x->ne[1] != used || k < 32 || (k % 16) != 0))) {
+        return Rejected("invalid prequant flags on separate-scales MoeGemv");
+      }
       return CheckDense(node, {x}, ids);
+    }
+    if (IsMoeGemvPreQuantIn(node) ||
+        (IsMoeGemvPreQuantOut(node) && (n < 32 || (n % 16) != 0 || !Aligned(node, 16)))) {
+      return Rejected("invalid prequant flags on Relu2 MoeGemv");
     }
     const ggml_tensor* up_scale = node->src[4];
     if (LlmpOpInt(node, 6) != static_cast<std::int32_t>(MoeGluKind::kRelu2) || row0 != 0 ||
@@ -3286,7 +3305,15 @@ std::expected<void, KernelFailure> CheckMoeGemv(const ggml_tensor* node) {
         "tokens and their ids, into F32 [n, used, t]");
   }
   if (!swiglu) {
+    if (IsMoeGemvPreQuantOut(node) ||
+        (IsMoeGemvPreQuantIn(node) && (x->ne[1] != used || k < 32 || (k % 16) != 0))) {
+      return Rejected("invalid prequant flags on MoeGemv");
+    }
     return CheckDense(node, {w, x}, ids);
+  }
+  if (IsMoeGemvPreQuantIn(node) ||
+      (IsMoeGemvPreQuantOut(node) && (n < 32 || (n % 16) != 0 || !Aligned(node, 16)))) {
+    return Rejected("invalid prequant flags on SwiGLU MoeGemv");
   }
   const ggml_tensor* gate_scale = node->src[3];
   const ggml_tensor* up_scale = node->src[4];

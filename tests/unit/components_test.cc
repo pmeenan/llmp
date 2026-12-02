@@ -4660,6 +4660,34 @@ TEST(ComponentsTest, Mamba2PrefillDecodeMultiSegmentAndVerifyCommitMatchReferenc
   ASSERT_TRUE(g.has_value()) << g.error();
   EXPECT_EQ(g->step.saves.size(), 3U);
   EXPECT_NE(in->def->commit, nullptr);
+
+  // 4-segment joined_prefill: balanced binary-tree Concat (64+64, 64+64, 128+128
+  // instead of a quadratic 64+64, 128+64, 192+64 chain) and per-segment dt/gate
+  // so SsmChunkMatch fuses dt+gate on every prefill segment.
+  const planner::StepShape joined_prefill{
+      .segments = {Seg(0, 64, 0, 0, 64), Seg(1, 64, 0, 0, 64), Seg(2, 64, 0, 0, 64),
+                   Seg(3, 64, 0, 0, 64)},
+  };
+  auto jp = BuildComponent(*in, joined_prefill, formats, fixed_cells);
+  ASSERT_TRUE(jp.has_value()) << jp.error();
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> dim2_concats;
+  int softplus_nodes = 0;
+  for (const auto& node : jp->step.graph.nodes()) {
+    if (node.key == ir::Primitive(ir::Op::kConcat) &&
+        node.Params<ir::ConcatParams>().dim == 2) {
+      dim2_concats.emplace_back(jp->step.graph.tensor(node.src[0]).ne(2),
+                                jp->step.graph.tensor(node.src[1]).ne(2));
+    }
+    if (node.key == ir::Primitive(ir::Op::kUnary) &&
+        node.Params<ir::UnaryParams>().fn == ir::UnaryFn::kSoftplus) {
+      ++softplus_nodes;
+    }
+  }
+  ASSERT_EQ(dim2_concats.size(), 3U);
+  EXPECT_EQ(dim2_concats[0], (std::pair<std::uint64_t, std::uint64_t>{64, 64}));
+  EXPECT_EQ(dim2_concats[1], (std::pair<std::uint64_t, std::uint64_t>{64, 64}));
+  EXPECT_EQ(dim2_concats[2], (std::pair<std::uint64_t, std::uint64_t>{128, 128}));
+  EXPECT_EQ(softplus_nodes, 4);
 }
 
 TEST(ComponentsTest, Mamba2SSDRectangularMatchesReference) {

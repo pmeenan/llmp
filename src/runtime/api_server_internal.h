@@ -409,6 +409,42 @@ struct Server::SpeechInflightGuard {
   explicit operator bool() const { return server != nullptr; }
 };
 
+struct Server::CoopInflightGuard {
+  Server* server = nullptr;
+  CoopInflightGuard() = default;
+  explicit CoopInflightGuard(Server* s) : server(s) {
+    if (server != nullptr) {
+      server->AdjustCoopInflight(1);
+    }
+  }
+  CoopInflightGuard(const CoopInflightGuard&) = delete;
+  CoopInflightGuard& operator=(const CoopInflightGuard&) = delete;
+  CoopInflightGuard(CoopInflightGuard&& other) noexcept
+      : server(std::exchange(other.server, nullptr)) {}
+  CoopInflightGuard& operator=(CoopInflightGuard&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      server = std::exchange(other.server, nullptr);
+    }
+    return *this;
+  }
+  ~CoopInflightGuard() { Reset(); }
+  void Reset() {
+    if (server != nullptr) {
+      server->AdjustCoopInflight(-1);
+      server = nullptr;
+    }
+  }
+  // Caller holds Server::mutex_.
+  void ReleaseLocked() {
+    if (server != nullptr) {
+      server->ReleaseCoopInflightLocked();
+      server = nullptr;
+    }
+  }
+  explicit operator bool() const { return server != nullptr; }
+};
+
 struct Server::HeadReadingGuard {
   Server* server = nullptr;
   HeadReadingGuard() = default;
@@ -481,6 +517,7 @@ struct Server::Connection {
   bool dead = false;
   HeadReadingGuard head_reading;
   SpeechInflightGuard speech_inflight;
+  CoopInflightGuard coop_inflight;
 
   std::size_t wbuf_size() const {
     if (!wbuf.empty()) return wbuf.size();
@@ -519,6 +556,7 @@ struct Server::Parse {
   Clock::time_point count_tokens_started;
   MemoryCharge request_charge;  // the parsed request's bytes
   SpeechInflightGuard speech_inflight;
+  CoopInflightGuard coop_inflight;
   std::uint64_t denials = 0;    // the request memory's when it began to wait
   bool large = false;           // its body was large (the heap is trimmed after it)
   // Whether the client left (a PDF's extractor process is killed then); unset

@@ -9383,6 +9383,95 @@ TEST(PlannerPatternCoverageTest, SsmChunkAbsorbsFusedDtGateAndRefusesObservedDt)
   }
 }
 
+TEST(PlannerPatternCoverageTest, SsmChunkAbsorbsFusedDtGateMultiSegmentJoinedPrefill) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.ssm_scan", Any(ir::Fused(FusedKind::kSsmScan))));
+  implementations.push_back(Fake("test.ssm_chunk", Any(ir::Fused(FusedKind::kSsmChunk))));
+  const auto registry = Registry(std::move(implementations));
+  constexpr std::uint64_t kHeads = 2, kHd = 64, kSk = 128, kGroups = 1, kSegRows = 64;
+  constexpr std::uint64_t kSegs = 4, kTotalRows = kSegs * kSegRows;
+  constexpr std::uint64_t kInner = kHeads * kHd;
+  constexpr std::uint64_t kCh = kInner + (2 * kGroups * kSk);
+  constexpr std::uint64_t kEl = 4;
+
+  ir::Builder b;
+  const auto xbc_all = b.Input(F32({kCh, kTotalRows, 1}));
+  const auto dt_raw_all = b.Input(F32({kHeads, kTotalRows, 1}));
+  const auto idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+  const auto cw = b.Weight(F32({4, kCh}), W(0));
+  const auto cb = b.Weight(F32({kCh}), W(1));
+  const auto dw = b.Weight(F32({kHeads}), W(2));
+  const auto dt_bias = b.Weight(F32({kHeads}), W(3));
+  const auto a_w = b.Weight(F32({kHeads}), W(4));
+
+  std::vector<ir::TensorId> outputs;
+  for (std::uint64_t s = 0; s < kSegs; ++s) {
+    const auto hist_s =
+        b.State(F32({3 * kCh, 1}), ir::StateRef{.tensor = static_cast<std::uint16_t>(2 * s)});
+    const auto rec_s = b.State(F32({kSk * kHd * kHeads, 1}),
+                               ir::StateRef{.tensor = static_cast<std::uint16_t>((2 * s) + 1)});
+    const auto xbc = b.View(xbc_all, ir::ShapeOf({kCh, kSegRows, 1}),
+                            {kEl, kCh * kEl, kCh * kSegRows * kEl, kCh * kSegRows * kEl},
+                            s * kSegRows * kCh * kEl);
+    const auto dt_raw = b.View(dt_raw_all, ir::ShapeOf({kHeads, kSegRows, 1}),
+                               {kEl, kHeads * kEl, kHeads * kSegRows * kEl,
+                                kHeads * kSegRows * kEl},
+                               s * kSegRows * kHeads * kEl);
+
+    ir::TensorId dt = b.Clamp(b.Unary(b.Add(dt_raw, dt_bias), ir::UnaryFn::kSoftplus), 0.001F, 0.1F);
+    const auto dt_heads = b.Reshape(dt, ir::ShapeOf({1, kHeads, kSegRows, 1}));
+    const auto a_head = b.Reshape(a_w, ir::ShapeOf({1, kHeads, 1, 1}));
+    const auto gate = b.Mul(dt_heads, a_head);
+
+    const auto h3 = b.Reshape(hist_s, ir::ShapeOf({3, kCh, 1}));
+    const auto inp = b.Concat(h3, b.Cont(b.Transpose(xbc)), 0);
+    const auto tail = b.View(
+        inp, ir::ShapeOf({3, kCh, 1}),
+        {kEl, (3 + kSegRows) * kEl, (3 + kSegRows) * kCh * kEl, (3 + kSegRows) * kCh * kEl},
+        kSegRows * kEl);
+    b.CacheStore(hist_s, b.Reshape(b.Cont(tail), ir::ShapeOf({3 * kCh, 1})), idx);
+    const auto raw = b.Add(b.SsmConv(inp, cw), b.Reshape(cb, ir::ShapeOf({kCh, 1, 1})));
+    const auto conv = b.Unary(raw, ir::UnaryFn::kSilu);
+    const auto x_ssm = b.View(conv, ir::ShapeOf({kHd, kHeads, kSegRows, 1}),
+                              {kEl, kHd * kEl, kCh * kEl, kCh * kSegRows * kEl}, 0);
+    const auto b_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, kSegRows, 1}),
+                              {kEl, kSk * kEl, kCh * kEl, kCh * kSegRows * kEl}, kInner * kEl);
+    const auto c_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, kSegRows, 1}),
+                              {kEl, kSk * kEl, kCh * kEl, kCh * kSegRows * kEl},
+                              (kInner + (kGroups * kSk)) * kEl);
+    const auto state = b.Reshape(rec_s, ir::ShapeOf({kSk, kHd, kHeads, 1}));
+    const auto ran = b.Fused(FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm),
+                                                             b.Cont(x_ssm), gate, dt_heads, state});
+    b.CacheStore(rec_s, b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
+    outputs.push_back(b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1})))));
+  }
+  const auto c01 = b.Concat(outputs[0], outputs[1], 2);
+  const auto c23 = b.Concat(outputs[2], outputs[3], 2);
+  b.Output(b.Concat(c01, c23, 2));
+  auto graph = Finish(b);
+
+  const Policy default_policy{};
+  const SelectionView view(registry, kDevice, default_policy, false, false);
+  auto planned = ApplyPatternTable(std::span(FindPattern("ssm_chunk"), 1), graph, view, nullptr);
+  ASSERT_TRUE(planned) << planned.error().detail;
+  int chunk_nodes = 0;
+  int fused_dt_nodes = 0;
+  int softplus_nodes = 0;
+  for (const auto& node : planned->graph.nodes()) {
+    if (node.key == ir::Fused(FusedKind::kSsmChunk)) {
+      ++chunk_nodes;
+      if (node.Params<ir::SsmChunkParams>().fused_dt) ++fused_dt_nodes;
+    }
+    if (node.key == ir::Primitive(ir::Op::kUnary) &&
+        node.Params<ir::UnaryParams>().fn == ir::UnaryFn::kSoftplus) {
+      ++softplus_nodes;
+    }
+  }
+  EXPECT_EQ(chunk_nodes, 4);
+  EXPECT_EQ(fused_dt_nodes, 4);
+  EXPECT_EQ(softplus_nodes, 0);
+}
+
 TEST(PlannerPatternCoverageTest, SsmOwnersAbsorbsFusedDtGateMultiOwner) {
   auto implementations = Everything();
   implementations.push_back(Fake("test.ssm_scan", Any(ir::Fused(FusedKind::kSsmScan))));

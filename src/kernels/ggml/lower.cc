@@ -9731,12 +9731,13 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         if (nt <= kMoeGemvWaveTokens) {
           const bool up_split = desc(0).format.layout == format::Layout::kSplit;
           const bool down_split = desc(1).format.layout == format::Layout::kSplit;
+          const bool prequant = nt >= 2 && f >= 32 && (f % 16) == 0;
           ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
           Node(x, id);
-          ggml_tensor* act =
-              MoeGemvRelu2(c_, up_codes, up_scales, x, src(3), f, src(8), slot_weights, up_split);
-          ggml_tensor* down =
-              MoeGemv(c_, down_codes, act, src(3), width, 0, width, 0, 0, down_scales, down_split);
+          ggml_tensor* act = MoeGemvRelu2(c_, up_codes, up_scales, x, src(3), f, src(8),
+                                          slot_weights, up_split, prequant);
+          ggml_tensor* down = MoeGemv(c_, down_codes, act, src(3), width, 0, width, 0, 0,
+                                      down_scales, down_split, prequant);
           t = MoeCombine(c_, down, src(3), src(9), sum_weights, shared, shared_gate);
           inner = {act, down};
         } else {
@@ -9759,13 +9760,15 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         const MoeGluKind glu_kind =
             p.glu.kind == ir::GluKind::kGeGluTanh ? MoeGluKind::kGeGluTanh : MoeGluKind::kSwiGlu;
         if (nt <= kMoeGemvWaveTokens) {
+          const bool prequant = nt >= 2 && f >= 32 && (f % 16) == 0;
           ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
           Node(x, id);
           ggml_tensor* act = MoeGemvSwiglu(
               c_, experts, x, src(3), f, src(7), src(8), moe::ExpertLayout::gate_up_codes(),
-              layout.gate_up_scales(), slot_weights, gate_cap, up_cap, glu_kind);
-          ggml_tensor* down = MoeGemv(c_, experts, act, src(3), width, 0, width,
-                                      layout.down_codes(), layout.down_scales());
+              layout.gate_up_scales(), slot_weights, gate_cap, up_cap, glu_kind, prequant);
+          ggml_tensor* down =
+              MoeGemv(c_, experts, act, src(3), width, 0, width, layout.down_codes(),
+                      layout.down_scales(), nullptr, false, prequant);
           t = MoeCombine(c_, down, src(3), src(9), sum_weights, shared, shared_gate);
           inner = {act, down};
         } else {

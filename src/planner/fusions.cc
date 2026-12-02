@@ -7358,19 +7358,38 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
     }
   }
 
-  // Collect the trailing Concat chain across owners (if owners > 1).
+  // Collect the trailing Concat tree (linear or balanced binary) across owners
+  // (if owners > 1).
   NodeId final_node = segs[0].add_skip;
   if (owners > 1) {
-    TensorId acc = c.node(segs[0].add_skip).out[0];
-    for (std::uint64_t o = 1; o < owners; ++o) {
-      const auto cat = Only(c, acc);
-      if (!cat || !Is(c, *cat, Op::kConcat) || c.node(*cat).Params<ir::ConcatParams>().dim != 2 ||
-          c.node(*cat).src[0] != acc || c.node(*cat).src[1] != c.node(segs[o].add_skip).out[0] ||
-          !b.Add(*cat)) {
-        return std::nullopt;
+    std::vector<TensorId> level;
+    level.reserve(owners);
+    for (std::uint64_t o = 0; o < owners; ++o) {
+      level.push_back(c.node(segs[o].add_skip).out[0]);
+    }
+    while (level.size() > 1) {
+      std::vector<TensorId> next_level;
+      next_level.reserve((level.size() + 1) / 2);
+      bool progressed = false;
+      for (std::size_t i = 0; i < level.size();) {
+        if (i + 1 < level.size()) {
+          const auto cat = Only(c, level[i]);
+          if (cat && Is(c, *cat, Op::kConcat) &&
+              c.node(*cat).Params<ir::ConcatParams>().dim == 2 &&
+              c.node(*cat).src[0] == level[i] && c.node(*cat).src[1] == level[i + 1]) {
+            if (!b.Add(*cat)) return std::nullopt;
+            final_node = *cat;
+            next_level.push_back(c.node(*cat).out[0]);
+            i += 2;
+            progressed = true;
+            continue;
+          }
+        }
+        next_level.push_back(level[i]);
+        ++i;
       }
-      acc = c.node(*cat).out[0];
-      final_node = *cat;
+      if (!progressed) return std::nullopt;
+      level = std::move(next_level);
     }
   }
 

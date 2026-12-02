@@ -1324,8 +1324,8 @@ TEST_F(Qwen38MoeTest, UngatedRelu2GemvAndGroupedGemmMatchFp64) {
     return ref;
   };
 
-  // 1. Decode GEMV path (t = 1 and t = 4).
-  for (const std::int64_t t : {std::int64_t{1}, std::int64_t{4}}) {
+  // 1. Decode GEMV path (t = 1, 2, 4, 8 covering T=1, pair_tokens, small_match, kMaxMatched).
+  for (const std::int64_t t : {std::int64_t{1}, std::int64_t{2}, std::int64_t{4}, std::int64_t{8}}) {
     SCOPED_TRACE(std::format("relu2_gemv t={}", t));
     const std::vector<float> x_h = Normal(100 + t, static_cast<std::size_t>(t * kWidth), 0.25f);
     const std::vector<std::int32_t> routes = Routes(t, 200 + t);
@@ -1341,6 +1341,18 @@ TEST_F(Qwen38MoeTest, UngatedRelu2GemvAndGroupedGemmMatchFp64) {
     const std::vector<float> got = Download(out);
     const std::vector<double> want = fp64_ref(x_h, routes, w_h, t);
     EXPECT_LE(Nmse(got, want), 1e-3) << "Relu2 GEMV diverged from FP64";
+    if (t >= 2) {
+      ggml_tensor* act_pq =
+          kg::MoeGemvRelu2(c(), up_codes, up_scales, x, ids, kFfn, us, nullptr, false, true);
+      ggml_tensor* down_pq = kg::MoeGemv(c(), down_codes, act_pq, ids, kWidth, 0, kWidth, 0, 0,
+                                         down_scales, false, true);
+      ggml_tensor* out_pq = kg::MoeCombine(c(), down_pq, ids, ds, weights, nullptr, nullptr);
+      Run({out_pq});
+      const std::vector<float> got_pq = Download(out_pq);
+      ASSERT_EQ(got_pq.size(), got.size());
+      EXPECT_EQ(std::memcmp(got_pq.data(), got.data(), got.size() * sizeof(float)), 0)
+          << "prequant Relu2+Down GEMV must be bit-exact with F32 round-trip";
+    }
   }
 
   // 2. Prefill CUTLASS grouped GEMM path (sm_121 only).

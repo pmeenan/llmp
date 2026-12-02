@@ -623,6 +623,12 @@ struct ServerOptions {
   // (e.g. large base64 reference_audio payloads) when SpeechBatchCapacity > 1.
   // Never waits when no other speech request or HTTP head is in flight (zero C1 penalty).
   std::chrono::milliseconds speech_coalesce_window{50};
+  // Maximum time the cooperative driver waits to coalesce concurrent
+  // /v1/chat/completions, /v1/completions, /v1/messages, or
+  // /v1/audio/transcriptions requests that are actively reading their HTTP
+  // head/body or parsing, so concurrent arrivals join one joined_prefill wave.
+  // Never waits when no peer is in flight (zero C1 penalty).
+  std::chrono::milliseconds coop_coalesce_window{5};
 };
 
 // The hang's default ([client] hang_seconds absent): ten minutes, or this
@@ -733,12 +739,15 @@ class Server {
   };
   struct Parse;
   struct SpeechInflightGuard;
+  struct CoopInflightGuard;
   struct HeadReadingGuard;
   class Stream;
   struct Active;
 
   void AdjustSpeechInflight(int delta);
   void ReleaseSpeechInflightLocked();
+  void AdjustCoopInflight(int delta);
+  void ReleaseCoopInflightLocked();
   void AdjustHeadReading(int delta);
 
   // I/O thread.
@@ -890,6 +899,7 @@ class Server {
   std::size_t suspended_requests_ = 0;  // waiting for a substitute, driver-owned under mutex_
   std::size_t dispatching_ = 0;         // popped from queue_ and transitioning into running_
   std::size_t speech_inflight_ = 0;     // /v1/audio/speech reading body or parsing (under mutex_)
+  std::size_t coop_inflight_ = 0;       // cooperative routes reading body or parsing (under mutex_)
   std::size_t reading_head_ = 0;        // connections currently reading HTTP head (under mutex_)
   std::vector<std::uint64_t> dirty_;    // connections whose channels have new output
   bool stopping_ = false;

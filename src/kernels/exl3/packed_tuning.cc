@@ -412,16 +412,15 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
 
 bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int rows, int k, int n,
                         const GemvPlan& plan) {
+  (void)rows;
   if (arch < 120) return false;
   if (plan.config == 0) {
     // Decline narrow GEMV when it spills across multiple waves (blocks < n/32),
     // or on 4-bit mid-narrow outputs (512 <= n < 1024, e.g. 28 blocks on 48 SMs)
-    // when k >= 4096 (e.g. 4864x896 across rows 1..4) or at rows >= 4 with
-    // k >= 896 (e.g. 896x896 O-proj at C4, leaving 20/48 SMs idle in narrow
-    // GEMV while 48-block shape-2 Tensor Core GEMM fills all 48 SMs; rows < 4
-    // and n <= 256 keep GEMV to avoid split-K reduction overhead).
+    // when k >= 4096 (e.g. 4864x896 across rows 1..4). Smaller k (e.g. 896x896
+    // O-proj at C4) stays on GEMV to avoid split-K reduction overhead.
     return plan.blocks < n / GemvColumns(0) ||
-           (bits == 4 && n >= 512 && n < 1024 && (k >= 4096 || (rows >= 4 && k >= 896)));
+           (bits == 4 && n >= 512 && n < 1024 && k >= 4096);
   }
   return (bits == 2 && k >= 5120) || (bits == 4 && k >= 4096 && n >= 12288);
 }

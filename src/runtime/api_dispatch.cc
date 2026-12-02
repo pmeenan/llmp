@@ -54,6 +54,23 @@ void Server::ReleaseSpeechInflightLocked() {
   }
 }
 
+void Server::AdjustCoopInflight(int delta) {
+  const std::scoped_lock lock(mutex_);
+  if (delta > 0) {
+    coop_inflight_ += static_cast<std::size_t>(delta);
+  } else {
+    const auto dec = static_cast<std::size_t>(-delta);
+    coop_inflight_ = coop_inflight_ > dec ? coop_inflight_ - dec : 0;
+    drained_.notify_all();
+  }
+}
+
+void Server::ReleaseCoopInflightLocked() {
+  if (coop_inflight_ > 0) {
+    --coop_inflight_;
+  }
+}
+
 void Server::AdjustHeadReading(int delta) {
   const std::scoped_lock lock(mutex_);
   if (delta > 0) {
@@ -1130,10 +1147,33 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
         break;
       }
     }
+    std::optional<Clock::time_point> coalesce_deadline;
     for (;;) {
       std::optional<Pending> pending;
       {
-        const std::scoped_lock lock(mutex_);
+        std::unique_lock lock(mutex_);
+        if (stopping_) {
+          break;
+        }
+        // Coalesce concurrent cooperative arrivals (e.g. C2/C4 bursts still
+        // reading their HTTP head/body or parsing) into one joined_prefill
+        // wave instead of back-to-back weight-DRAM passes. When no peer is in
+        // flight (C1), coop_inflight_ == 0 && reading_head_ == 0 -> 0 ms wait.
+        if (queue_.empty() && active.size() < kMaxActiveRequests &&
+            attempts < kMaxActiveRequests &&
+            options_.coop_coalesce_window > std::chrono::milliseconds::zero() &&
+            !ReleaseWaitingLocked() && (coop_inflight_ > 0 || reading_head_ > 0)) {
+          if (!coalesce_deadline) {
+            coalesce_deadline = Clock::now() + options_.coop_coalesce_window;
+          }
+          while (!stopping_ && queue_.empty() && !ReleaseWaitingLocked() &&
+                 (coop_inflight_ > 0 || reading_head_ > 0)) {
+            if (Clock::now() >= *coalesce_deadline) {
+              break;
+            }
+            drained_.wait_until(lock, *coalesce_deadline);
+          }
+        }
         if (stopping_) {
           break;
         }
