@@ -331,6 +331,23 @@ TEST(Exl3ValidateTest, DeviceDeclinesGemvWhereTheGb10MeasuredTheGemmFaster) {
                    .has_value());
   EXPECT_FALSE(exl3::DeviceGemvPlan(86, llmp::format::Codebook::kMul1, 4, 21504, 5376, 4, 48, 96)
                    .has_value());
+
+  // Half-bit mul1 (1.5/2.5/3.5 bpw) on GB10 uses 0-SMEM wide GEMV for large widths (n >= 4096),
+  // leaving smaller attention widths (n < 4096) for fused SiblingGemm.
+  EXPECT_FALSE(exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 1, 2816, 2816, 2, 96, 144,
+                                    /*half_bit=*/true)
+                   .has_value());
+  const auto half_wide = exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 1, 5376, 21504,
+                                              2, 96, 144, /*half_bit=*/true);
+  ASSERT_TRUE(half_wide.has_value());
+  EXPECT_EQ(half_wide->config, 1);
+  EXPECT_EQ(half_wide->blocks, 144);
+  // 2/3 bpw M=1..2 decode with k in (4096, 16384] routes to wide GEMV on GB10.
+  const auto low_k8k =
+      exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 1, 5120, 10240, 3, 48, 96);
+  ASSERT_TRUE(low_k8k.has_value());
+  EXPECT_EQ(low_k8k->config, 1);
+  EXPECT_EQ(low_k8k->blocks, 96);
 }
 
 TEST(Exl3ValidateTest, GemmOperandsMustBeAlignedAndDisjoint) {
@@ -772,18 +789,19 @@ TEST(Exl3ValidateTest, HalfBitWeightsAreRejectedFromIntegerRatePackedKernels) {
   EXPECT_NE(v_false, v_true);
   EXPECT_EQ(v_true, v_true);
 
-  // 2. RateCompiled admits fractional reconstruction rates {1.5, 2.5, 3.5} for Codebook::kMul1
-  // (bits in {1, 2, 3} with half_bit == true) and rejects all other half_bit combinations;
-  // GemvRateCompiled is always false for half_bit == true.
+  // 2. RateCompiled and GemvRateCompiled admit fractional rates {1.5, 2.5, 3.5} for
+  // Codebook::kMul1 (bits in {1, 2, 3} with half_bit == true) and reject all other
+  // half_bit combinations.
   for (const auto cb : {llmp::format::Codebook::kMcg, llmp::format::Codebook::k3Inst,
                         llmp::format::Codebook::kMul1}) {
     for (const int bits : exl3::kCompiledRates) {
       if (cb == llmp::format::Codebook::kMul1 && bits >= 1 && bits <= 3) {
         EXPECT_TRUE(exl3::RateCompiled(cb, bits, true));
+        EXPECT_TRUE(exl3::GemvRateCompiled(cb, bits, true));
       } else {
         EXPECT_FALSE(exl3::RateCompiled(cb, bits, true));
+        EXPECT_FALSE(exl3::GemvRateCompiled(cb, bits, true));
       }
-      EXPECT_FALSE(exl3::GemvRateCompiled(cb, bits, true));
     }
   }
 
@@ -808,12 +826,17 @@ TEST(Exl3ValidateTest, HalfBitWeightsAreRejectedFromIntegerRatePackedKernels) {
     EXPECT_TRUE(exl3::CheckWeights(wf).has_value());
   }
 
-  // 5. Gemv rejects half_bit weights (even for valid fractional rate 2.5 kMul1)
+  // 5. Gemv accepts compiled fractional rate 2.5 kMul1 and rejects uncompiled fractional rates
   exl3::LinearOperands o_gemv = Packed(1);
   o_gemv.weights.codebook = llmp::format::Codebook::kMul1;
   o_gemv.weights.bits = 2;
   o_gemv.weights.half_bit = true;
   const exl3::GemvPlan gemv_plan{.config = 0, .blocks = 28};
+  EXPECT_TRUE(exl3::CheckGemv(o_gemv, gemv_plan, 96, kLocks).has_value());
+  o_gemv.weights.bits = 4;
+  EXPECT_FALSE(exl3::CheckGemv(o_gemv, gemv_plan, 96, kLocks).has_value());
+  o_gemv.weights.bits = 2;
+  o_gemv.weights.codebook = llmp::format::Codebook::kMcg;
   EXPECT_FALSE(exl3::CheckGemv(o_gemv, gemv_plan, 96, kLocks).has_value());
 
   // 6. Gemm accepts compiled fractional rate 2.5 kMul1 and rejects uncompiled fractional rates

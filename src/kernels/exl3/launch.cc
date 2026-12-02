@@ -306,9 +306,10 @@ std::expected<int, KernelFailure> LaunchContext::MultiGemmCoresident(format::Cod
 }
 
 std::expected<int, KernelFailure> LaunchContext::GemvCoresident(format::Codebook codebook, int bits,
-                                                                Output output, int m, int config) {
+                                                                Output output, int m, int config,
+                                                                bool half_bit) {
   return Coresident(llmp_exl3::GemvKernel(UpstreamCodebook(codebook), bits, output == Output::kF32,
-                                          m == 1 ? 0 : 1, config),
+                                          m == 1 ? 0 : 1, config, half_bit),
                     GemvThreads(config), 0);
 }
 
@@ -318,11 +319,11 @@ std::expected<std::optional<GemvPlan>, KernelFailure> LaunchContext::UpstreamGem
       m > kGemvMaxRows) {
     return std::optional<GemvPlan>();  // no GEMV instance: upstream keeps the GEMM
   }
-  auto narrow = GemvCoresident(weights.codebook, weights.bits, output, m, 0);
+  auto narrow = GemvCoresident(weights.codebook, weights.bits, output, m, 0, weights.half_bit);
   if (!narrow) {
     return std::unexpected(narrow.error());
   }
-  auto wide = GemvCoresident(weights.codebook, weights.bits, output, m, 1);
+  auto wide = GemvCoresident(weights.codebook, weights.bits, output, m, 1, weights.half_bit);
   if (!wide) {
     return std::unexpected(wide.error());
   }
@@ -373,7 +374,8 @@ std::expected<void, KernelFailure> LaunchContext::Gemv(const LinearOperands& o,
   if (o.m < 1) {
     return Rejected(std::format("{} rows", o.m));
   }
-  auto coresident = GemvCoresident(o.weights.codebook, o.weights.bits, o.output, o.m, plan.config);
+  auto coresident = GemvCoresident(o.weights.codebook, o.weights.bits, o.output, o.m, plan.config,
+                                   o.weights.half_bit);
   if (!coresident) {
     return std::unexpected(coresident.error());
   }
@@ -382,7 +384,8 @@ std::expected<void, KernelFailure> LaunchContext::Gemv(const LinearOperands& o,
   }
   const void* kernel =
       llmp_exl3::GemvKernel(UpstreamCodebook(o.weights.codebook), o.weights.bits,
-                            o.output == Output::kF32, o.m == 1 ? 0 : 1, plan.config);
+                            o.output == Output::kF32, o.m == 1 ? 0 : 1, plan.config,
+                            o.weights.half_bit);
   auto stream = Begin();
   if (!stream) {
     return std::unexpected(stream.error());

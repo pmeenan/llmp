@@ -447,16 +447,35 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
       return GemvPlan{.config = 1, .blocks = groups};
     }
   }
+  // On Blackwell (sm_120+), half-integer mul1 rates (1.5/2.5/3.5 bpw) use the
+  // 0-SMEM, 0-barrier wide GEMV path for large matrices (n >= 4096, e.g.
+  // gemma-4-31b 5376/21504) when it fills at least half the device (single wave
+  // for all decode rows, or multi-wave for M=1..2). Smaller attention widths
+  // (n < 4096, e.g. gemma-4-26b Q/K/V) stay on fused SiblingGemm/GEMM because
+  // 2.5 bpw narrow GEMV leaves 12/32 lanes idle per load (LSTRIDE=20) and
+  // splits fused Q/K/V launches.
+  if (arch >= 120 && half_bit && codebook == format::Codebook::kMul1 && bits >= 1 && bits <= 3 &&
+      n >= 4096 && wide_coresident > 0) {
+    const int groups = n / GemvColumns(1);
+    if (groups >= wide_coresident / 2 && (groups <= wide_coresident || rows <= 2)) {
+      return GemvPlan{.config = 1, .blocks = std::min(groups, wide_coresident)};
+    }
+  }
   // On Blackwell (sm_120+), 2-bit and 3-bit decode products with k <= 4096
   // (e.g. 4096x4096) that miss narrow GEMV (n/32 > narrow_coresident) or
   // upstream's Ada-only 3-bit rule otherwise fall back to 93 KiB SMEM
   // exl3_gemm_kernel with 30-43% barrier stalls (ncu GB10). Route them to wide
   // GEMV (64 cols/CTA, 0 SMEM, 0 mainloop barriers) whenever the wide grid fits
-  // in one wave and fills at least half the device.
-  if (arch >= 120 && !half_bit && (bits == 2 || bits == 3) && k <= 4096 && wide_coresident > 0) {
+  // in one wave and fills at least half the device. For M=1..2 decode with
+  // k in (4096, 16384] (e.g. mistral-small-4, gemma-4-31b, qwen3.8-27b), also
+  // route to wide GEMV to avoid exl3_gemm_kernel's 1-CTA/SM barrier stalls.
+  if (arch >= 120 && !half_bit && (bits == 2 || bits == 3) && wide_coresident > 0) {
     const int groups = n / GemvColumns(1);
-    if (groups >= wide_coresident / 2 && groups <= wide_coresident) {
+    if (k <= 4096 && groups >= wide_coresident / 2 && groups <= wide_coresident) {
       return GemvPlan{.config = 1, .blocks = groups};
+    }
+    if (k > 4096 && k <= 16384 && rows <= 2 && groups >= wide_coresident / 2) {
+      return GemvPlan{.config = 1, .blocks = std::min(groups, wide_coresident)};
     }
   }
   // On Blackwell (sm_120+), 4-bit mul1 large decode products with n in [5120, 10240] and

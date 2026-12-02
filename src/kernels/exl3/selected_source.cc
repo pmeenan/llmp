@@ -2952,7 +2952,7 @@ std::expected<GemvCapacity, std::string> QueryGemvCapacity(int device) {
         for (std::size_t config = 0; config < 2; ++config) {
           const void* kernel = llmp_exl3::GemvKernel(
               UpstreamCodebook(kGemvVariants[rate].codebook), kGemvVariants[rate].bits, output != 0,
-              static_cast<int>(rows), static_cast<int>(config));
+              static_cast<int>(rows), static_cast<int>(config), kGemvVariants[rate].half_bit);
           int per_sm = 0;
           if (kernel == nullptr ||
               cudaOccupancyMaxActiveBlocksPerMultiprocessor(

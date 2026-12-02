@@ -646,7 +646,11 @@ TEST(Exl3SelectedTest, Mul1UsesExactPartsCapacityAndSourceIdentityWithoutFrozenP
     const auto call = source->Lower(gemm, product.node, product.inputs, product.output);
     ASSERT_TRUE(call)
         << llmp::test_support::Failed(call).value_or(llmp::kernels::KernelFailure{}).detail;
+    // Small widths (n < 4096) keep GEMM/SiblingGemm; wide widths (n >= 4096) lower to wide GEMV.
     EXPECT_FALSE(source->Lower(vector, product.node, product.inputs, product.output));
+    auto wide_product =
+        Make(arena.context(), 1, 5120, 5376, Encoding::kF32, bits, fmt::Codebook::kMul1, true);
+    EXPECT_TRUE(source->Lower(vector, wide_product.node, wide_product.inputs, wide_product.output));
   }
   for (const auto& fact : source->Tuning(121)) {
     EXPECT_NE(fact.weight_codebook, fmt::Codebook::kMul1);

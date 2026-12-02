@@ -481,9 +481,13 @@
         {
           "path": "patches/exllamav3/0016-llmp-m37-exl3-moe-prefill-decode.patch",
           "sha256": "4e5098516610bf0fa5ea2c2d9e5f6751faca0ed7dc253d9b68b8fbc692026f6b"
+        },
+        {
+          "path": "patches/exllamav3/0017-llmp-m37-exl3-wave5.patch",
+          "sha256": "22230196628ab65f4444d3c23707452f47e0b89f1ff23de70e1a89d343e53c25"
         }
       ],
-      "tree_sha256": "2b26bd1815f0df841fecc0d075708a1e3b55b677eecf186b7d638c63af5add97",
+      "tree_sha256": "6efc63590ba24b74e9351cbfe90627f56832c1e2b57b4de8bf92e3df2082bca0",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

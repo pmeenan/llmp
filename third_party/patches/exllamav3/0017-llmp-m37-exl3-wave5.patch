@@ -1,0 +1,555 @@
+M3.7 Wave 5 EXL3 roofline optimizations (D-107, shared across all EXL3 models):
+
+1. Instantiate HALF=true (1.5/2.5/3.5 bpw mul1) exl3_gemv_kernel variants in
+   llmp_exl3_kernels.{h,cu} for 0-SMEM, 0-barrier half-bit wide GEMV decode.
+2. Add fused gate+up Kernel A (zero gu_g/gu_u DRAM traffic, zero ctr_a atomics
+   and fences, parallel warp epilogue across nrows) in exl3_moe_coop_kernel.cuh
+   and llmp_exl3_moe.cu when WIDE && gated && base_a_fused > sms, keeping
+   HALF=true on the coalesced 32-lane staged path, with PDL completion on all
+   early return paths.
+3. Optimize exl3_moe_kernel prefill for 2 CTAs/SM occupancy and halved barriers:
+   MOE_TILESIZE_K=16 (256 threads/CTA, __launch_bounds__(256, 2), zero sh_c),
+   MOE_SH_STAGES=4 with a single-barrier-per-K-slice pipelined mainloop, exact
+   per-tier dynamic SMEM (~10-16 KiB instead of 90 KiB), and occupancy-checked
+   2 CTAs/SM launch in llmp_exl3_moe_fused.cu.
+
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
+index bc49621..f02ccf2 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
+@@ -52,7 +52,7 @@ void exl3_gemm_kernel_inner
+     const int sh_b_stage_size = TILEBLOCKS_K * TILEBLOCKS_N * TILE_U16;   // in uint16s
+     const int sh_c_size = MAX  // in floats
+     (
+-        4 * EXL3_GEMM_BASE_THREADS * FRAGS_N_PER_WARP * TILEBLOCKS_M,
++        TILEBLOCKS_K > 1 ? 4 * EXL3_GEMM_BASE_THREADS * FRAGS_N_PER_WARP * TILEBLOCKS_M : 0,
+         shmem_out_had ? TILESIZE_N * TILESIZE_M : 0
+     );
+ 
+@@ -309,7 +309,7 @@ void exl3_gemm_kernel_inner
+     // Load fragments
+     // Ref. for fragment layout:
+     // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#matrix-fragments-for-mma-m16n8k16-with-floating-point-type
+-    auto load_frags = [&] (int buf)
++    auto load_frags_nobar = [&] (int buf)
+     {
+         if (!slice1_iters) return;
+ 
+@@ -336,10 +336,16 @@ void exl3_gemm_kernel_inner
+             dq_dispatch<bits, cb, half_k>(shb, lane_id << 3, frag_b[buf][n2], frag_b[buf][n2 + 1]);
+         }
+ 
+-        __syncthreads();
+         advance1();
+     };
+ 
++    auto load_frags = [&] (int buf)
++    {
++        if (!slice1_iters) return;
++        load_frags_nobar(buf);
++        __syncthreads();
++    };
++
+     // Clear C fragments
+     auto clear_frag_c = [&] ()
+     {
+@@ -940,6 +946,50 @@ void exl3_gemm_kernel_inner
+         }
+     };
+ 
++    // Single-barrier mainloop when TILEBLOCKS_K == 1, SH_STAGES >= 4, FRAG_STAGES == 2 and !shmem_out_had:
++    // with 4 SMEM stages and 2 cp.async loads in flight, async_load_gl writes stage (rd + 2) mod 4,
++    // so the single __syncthreads() after cp_async_wait<1>() both makes the next stage visible and
++    // ensures all threads finished reading the stage that will be overwritten 2 iterations later.
++    if constexpr (TILEBLOCKS_K == 1 && SH_STAGES >= 4 && (FRAG_STAGES == 2 || FRAG_STAGES == 3) && !shmem_out_had)
++    {
++        async_load_gl();
++        async_load_gl();
++        cp_async_wait<1>();
++        __syncthreads();
++        clear_frag_c();
++        load_frags_nobar(0);
++
++        #define FSTAGE_1BAR(_load, _mul) \
++            async_load_gl(); \
++            matmul(_mul); \
++            if (slice2_k == tiles_k - 1 || slice2_iters == 1) { reduce(); slice2_k0 = slice2_k + 1; } \
++            advance2(); \
++            if (!slice2_iters) break; \
++            cp_async_wait<1>(); \
++            __syncthreads(); \
++            load_frags_nobar(_load);
++
++        if constexpr (FRAG_STAGES == 2)
++        {
++            while (true)
++            {
++                FSTAGE_1BAR(1, 0);
++                FSTAGE_1BAR(0, 1);
++            }
++        }
++        else
++        {
++            while (true)
++            {
++                FSTAGE_1BAR(1, 0);
++                FSTAGE_1BAR(2, 1);
++                FSTAGE_1BAR(0, 2);
++            }
++        }
++        #undef FSTAGE_1BAR
++    }
++    else
++    {
+     // Start global to shared pipeline
+     #pragma unroll
+     for (int i = 0; i < SH_STAGES - 1; ++i)
+@@ -1022,4 +1072,5 @@ void exl3_gemm_kernel_inner
+             FSTAGE(0, 4);
+         }
+     }
++    }
+ }
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh b/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
+index e6d03d2..d50622e 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
+@@ -193,8 +193,8 @@ __host__ __device__ constexpr int exl3_gemm_smem_bytes(
+ #else
+     int frags_n_per_warp = 2 * tileblocks_n / num_warps;
+     int sh_a_stage_size = tilesize_m * tilesize_k;                             // halfs
+-    int sh_c_size = 4 * EXL3_GEMM_BASE_THREADS * frags_n_per_warp * tileblocks_m;   // floats
+-    if (sh_c_had > sh_c_size) sh_c_size = sh_c_had;
++    int sh_c_reduce = tileblocks_k > 1 ? 4 * EXL3_GEMM_BASE_THREADS * frags_n_per_warp * tileblocks_m : 0;  // floats
++    int sh_c_size = sh_c_reduce > sh_c_had ? sh_c_reduce : sh_c_had;
+     return sh_stages * (2 * sh_a_stage_size + 2 * sh_b_stage_size) + 4 * sh_c_size;
+ #endif
+ }
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
+index e8de44b..d2265de 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
+@@ -11,9 +11,17 @@
+ 
+ #define MOE_SMS_PER_EXPERT 8       // default/minimum group width, also sets max concurrency (buffer count)
+ #define MOE_MAX_SMS_PER_EXPERT 32  // widest expert group when few experts are active
++#if defined(USE_ROCM)
+ #define MOE_TILESIZE_K 32
+-#define MOE_TILESIZE_M 16          // default row tile; the 32 / 64 row tiles are separate kernel instances
+ #define MOE_SH_STAGES 3
++#else
++// CUDA (llmp Wave 5): 256 threads/CTA (TILEBLOCKS_K = 1) eliminates threadblock_reduce & sh_c,
++// fits 2 CTAs/SM in <= 16 KiB SMEM and <= 128 regs/thread, and enables a 1-barrier/K-slice
++// SH_STAGES=4 pipeline (halving __syncthreads() in the mainloop).
++#define MOE_TILESIZE_K 16
++#define MOE_SH_STAGES 4
++#endif
++#define MOE_TILESIZE_M 16          // default row tile; the 32 / 64 row tiles are separate kernel instances
+ #define MOE_FRAG_STAGES 3
+ 
+ #define EXL3_MOE_KERNEL_ARGS                    \
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
+index 429930c..bd3c130 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
+@@ -46,6 +46,7 @@ struct MoeCoopParams
+     int act;                    // MOE_COOP_ACT_*
+     float act_limit;
+     bool gated;                 // false: no gate projection, activation is relu(u) * u
++    bool fused_gu;              // true: WIDE + ksplit_a == 1 + gated: one block computes gate+up+act in SMEM
+ 
+     // Scratch (leading dim >= bsz * topk)
+     half* had_g;                // (slots, Hi) rotated gate input (bsz > 1, written by the rot kernel)
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+index 03cee86..b1591d7 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -59,8 +59,9 @@ template <int bits>
+ constexpr bool tile_reg() { return bits == 2 || bits == 3 || bits == 4; }
+ #endif
+ // Shared-memory layout is sized on the host, which doesn't know the device arch: reserve the
+-// staging area for every width some arch stages (unused on the others)
+-// HALF: half-integer rate bits + 0.5 (mul1 only), always through the staged generic path
++// staging area for every width some arch stages (unused on the others).
++// HALF: half-integer rate bits + 0.5 (mul1 only), kept on the coalesced 32-lane staged path
++// (LSTRIDE=32 instead of unaligned 20/28-lane loads).
+ template <int bits, bool HALF = false>
+ constexpr bool tile_may_stage() { return HALF || !(bits == 2 || bits == 4); }
+ 
+@@ -68,9 +69,10 @@ constexpr bool tile_may_stage() { return HALF || !(bits == 2 || bits == 4); }
+ template <int bits, bool HALF = false>
+ __host__ __device__ constexpr int smem_stage_bytes() { return tile_may_stage<bits, HALF>() ? WK * STAGE_WORDS * 4 : 0; }
+ constexpr int smem_red_bytes() { return WK * ROWS * COLS * 4; }   // same for both geometries: wk x ROWS x cols
++constexpr int smem_fused_gate_bytes() { return ROWS * 128 * 4; }  // fused gate+up SMEM buffer (4 KiB)
+ constexpr int smem_part_bytes() { return WK * 128 * 4; }
+ template <int bits, bool HALF = false>
+-__host__ __device__ constexpr int smem_a_bytes(int Hi) { return Hi * 2 + smem_red_bytes() + smem_stage_bytes<bits, HALF>(); }
++__host__ __device__ constexpr int smem_a_bytes(int Hi) { return Hi * 2 + smem_red_bytes() + smem_stage_bytes<bits, HALF>() + smem_fused_gate_bytes(); }
+ template <int bits, bool HALF = false>
+ __host__ __device__ constexpr int smem_b_bytes() { return smem_red_bytes() + smem_stage_bytes<bits, HALF>() + smem_part_bytes(); }
+ 
+@@ -362,7 +364,7 @@ __device__ __forceinline__ bool read_run(const MoeCoopParams& p, int run_idx, in
+ // 2/3/4 bpw; other widths stage each k-slice's tile words in shared memory and decode with
+ // dq_dispatch
+ 
+-template <int bits, int cb, bool WIDE, bool HALF = false>
++template <int bits, int cb, bool WIDE, bool HALF = false, bool TO_SMEM = false>
+ __device__ __forceinline__ void gemv_tile
+ (
+     const uint32_t* __restrict__ B32,
+@@ -576,9 +578,16 @@ __device__ __forceinline__ void gemv_tile
+         #pragma unroll
+         for (int j = 0; j < WKK; ++j)
+             sum += sh_red[(j * ROWS + r) * TCOLS + c];
+-        const size_t idx = (size_t) rows[r] * c_stride + group * TCOLS + c;
+-        if (c_f32) ((float*) C)[idx] = sum;
+-        else       ((half*) C)[idx] = __float2half_rn(sum);
++        if constexpr (TO_SMEM)
++        {
++            ((float*) C)[r * TCOLS + c] = sum;
++        }
++        else
++        {
++            const size_t idx = (size_t) rows[r] * c_stride + group * TCOLS + c;
++            if (c_f32) ((float*) C)[idx] = sum;
++            else       ((half*) C)[idx] = __float2half_rn(sum);
++        }
+     }
+ }
+ 
+@@ -707,6 +716,9 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+         if (rem % nproj == 0 && s % p.topk == 0 && token_active_slots(p, si.row) == 0)
+             for (int oc = c; oc < p.Ho / 128; oc += chunks)
+                 write_empty_row_chunk(p, si.row, oc, lane);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++        cudaTriggerProgrammaticLaunchCompletion();
++#endif
+         return;
+     }
+     const half* suh = (const half*) (is_gate ? p.g_suh : p.u_suh)[si.local];
+@@ -735,6 +747,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+     half* sh_A = (half*) smem_dyn;
+     float* sh_red = (float*) (smem_dyn + p.Hi / 2);
+     uint32_t* sh_stage = smem_dyn + p.Hi / 2 + WK * ROWS * COLS;
++    float* sh_gate = (float*) (sh_stage + (tile_may_stage<bits, HALF>() ? WK * STAGE_WORDS : 0));
+     __shared__ int sh_flag;
+     __shared__ int sh_res[4];
+     __shared__ int sh_rows[ROWS];
+@@ -751,6 +764,122 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+     for (int i = blockIdx.x * THREADS + threadIdx.x; i < p.ctr_b_len; i += gridDim.x * THREADS)
+         p.ctr_b[i] = 0;
+ 
++    if constexpr (WIDE)
++    {
++        if (p.fused_gu)
++        {
++            const int item = blockIdx.x;
++            const int run_idx = item / ng;
++            const int group = item % ng;
++            int nrows = 0;
++            if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
++            {
++                if (!p.a_global && run_idx < p.bsz * p.topk && run_idx % p.topk == 0)
++                {
++                    const int row = run_idx / p.topk;
++                    if (token_active_slots(p, row) == 0)
++                        for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * WK)
++                            write_empty_row_chunk(p, row, oc, lane);
++                }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++                cudaTriggerProgrammaticLaunchCompletion();
++#endif
++                return;
++            }
++            const int local = slot_info(p, sh_rows[0]).local;
++            const int kslices_all = p.Hi / 16;
++
++            // Pass 1: gate -> sh_gate[ROWS][128]
++            {
++                const half2* A2;
++                size_t a_stride2;
++                if (p.a_global)
++                {
++                    A2 = (const half2*) p.had_g;
++                    a_stride2 = (size_t) p.Hi / 2;
++                }
++                else
++                {
++                    const SlotInfo si = slot_info(p, sh_rows[0]);
++                    const half* suh = (const half*) p.g_suh[local];
++                    for (int c = warp; c < p.Hi / 128; c += WK)
++                        rotate_chunk(p, si.row, suh, c, sh_A, lane);
++                    __syncthreads();
++                    A2 = (const half2*) sh_A;
++                    a_stride2 = 0;
++                }
++                const uint32_t* B32 = (const uint32_t*) p.g_trellis[local];
++                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, sh_gate, 128, true,
++                                                      0, kslices_all, p.I / 16, group, sh_red, sh_stage);
++                __syncthreads();
++            }
++
++            // Pass 2: up -> sh_red[0 .. nrows * 128 - 1]
++            {
++                const half2* A2;
++                size_t a_stride2;
++                if (p.a_global)
++                {
++                    A2 = (const half2*) p.had_u;
++                    a_stride2 = (size_t) p.Hi / 2;
++                }
++                else
++                {
++                    const SlotInfo si = slot_info(p, sh_rows[0]);
++                    const half* suh = (const half*) p.u_suh[local];
++                    for (int c = warp; c < p.Hi / 128; c += WK)
++                        rotate_chunk(p, si.row, suh, c, sh_A, lane);
++                    __syncthreads();
++                    A2 = (const half2*) sh_A;
++                    a_stride2 = 0;
++                }
++                const uint32_t* B32 = (const uint32_t*) p.u_trellis[local];
++                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, sh_red, 128, true,
++                                                      0, kslices_all, p.I / 16, group, sh_red, sh_stage);
++                __syncthreads();
++            }
++
++            // Parallel warp epilogue: one warp per row (nrows <= ROWS = 8 <= WK = 16), zero DRAM gu_g/gu_u, zero atomics
++            if (!(p.dbg & 1) && warp < nrows)
++            {
++                const int s = sh_rows[warp];
++                const int col = group * 128 + lane * 4;
++                const size_t off = (size_t) s * p.I + col;
++                const int I_lim = p.I_logical > 0 ? p.I_logical : p.I;
++                const float* ug = sh_red + warp * 128 + lane * 4;
++                const float* gg = sh_gate + warp * 128 + lane * 4;
++                float u0 = ug[0], u1 = ug[1], u2 = ug[2], u3 = ug[3];
++                had128(u0, u1, u2, u3, lane);
++                scale_h4(((const half*) p.u_svh[local]) + col, u0, u1, u2, u3);
++                if (p.u_bias) add_bias4_bounded((const void*) p.u_bias[local], p.bias_f32, col, I_lim, u0, u1, u2, u3);
++
++                float g0 = gg[0], g1 = gg[1], g2 = gg[2], g3 = gg[3];
++                had128(g0, g1, g2, g3, lane);
++                scale_h4(((const half*) p.g_svh[local]) + col, g0, g1, g2, g3);
++                if (p.g_bias) add_bias4_bounded((const void*) p.g_bias[local], p.bias_f32, col, I_lim, g0, g1, g2, g3);
++
++                float a0 = act_gate(p.act, true, g0, u0, p.act_limit);
++                float a1 = act_gate(p.act, true, g1, u1, p.act_limit);
++                float a2 = act_gate(p.act, true, g2, u2, p.act_limit);
++                float a3 = act_gate(p.act, true, g3, u3, p.act_limit);
++                if (col + 3 >= I_lim)
++                {
++                    if (col + 0 >= I_lim) a0 = 0.0f;
++                    if (col + 1 >= I_lim) a1 = 0.0f;
++                    if (col + 2 >= I_lim) a2 = 0.0f;
++                    if (col + 3 >= I_lim) a3 = 0.0f;
++                }
++                scale_h4(((const half*) p.d_suh[local]) + col, a0, a1, a2, a3);
++                had128(a0, a1, a2, a3, lane);
++                store_h4(p.act_out + off, a0, a1, a2, a3);
++            }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++            cudaTriggerProgrammaticLaunchCompletion();
++#endif
++            return;
++        }
++    }
++
+     const int item = blockIdx.x;
+     const bool is_gate = p.gated && (item % nproj) == 0;
+     const int rem = item / nproj;
+@@ -770,6 +899,9 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+                 for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * WK)
+                     write_empty_row_chunk(p, row, oc, lane);
+         }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++        cudaTriggerProgrammaticLaunchCompletion();
++#endif
+         return;
+     }
+     const int local = slot_info(p, sh_rows[0]).local;
+@@ -898,9 +1030,12 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
+     cudaGridDependencySynchronize();
+ #endif
+-    // Reset the gate/up stage's counters for the next call
+-    for (int i = blockIdx.x * THREADS + threadIdx.x; i < p.ctr_a_len; i += gridDim.x * THREADS)
+-        p.ctr_a[i] = 0;
++    // Reset the gate/up stage's counters for the next call (skipped when fused_gu used no ctr_a)
++    if (!p.fused_gu)
++    {
++        for (int i = blockIdx.x * THREADS + threadIdx.x; i < p.ctr_a_len; i += gridDim.x * THREADS)
++            p.ctr_a[i] = 0;
++    }
+ 
+     const int item = blockIdx.x;
+     const int ks = item % p.ksplit_b;
+@@ -908,7 +1043,13 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+     const int run_idx = rem / ng;
+     const int group = rem % ng;
+     int nrows = 0;
+-    if (!read_run(p, run_idx, sh_rows, nrows, sh_res)) return;
++    if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
++    {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++        cudaTriggerProgrammaticLaunchCompletion();
++#endif
++        return;
++    }
+     const int local = slot_info(p, sh_rows[0]).local;
+     const int kslices_all = p.I / 16;
+     const int k_begin = kslices_all * ks / p.ksplit_b;
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
+index 5a64ebe..13167a7 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
+@@ -137,7 +137,11 @@ void moe_gemm_rows_pipe
+ // PIPE (RDNA only): true = the g/u/d GEMMs run the pipelined mainloop (EXL3_ROCM_MOE_PIPE=1, default),
+ // false = the shared inner through moe_gemm_tile (the CUDA path, EXL3_ROCM_MOE_PIPE=0 on RDNA)
+ template<int t_bits, int MOE_TILESIZE_N, int cb, int M_TILE = MOE_TILESIZE_M, bool t_half = false, bool PIPE = false>
++#if defined(USE_ROCM)
+ __global__ __launch_bounds__(EXL3_GEMM_BASE_THREADS * MOE_TILESIZE_K / 16)
++#else
++__global__ __launch_bounds__(EXL3_GEMM_BASE_THREADS * MOE_TILESIZE_K / 16, 2)
++#endif
+ EXL3_MOE_KERNEL_ATTR
+ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+ {
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+index 079d59b..0dfa953 100644
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -106,13 +106,20 @@ fp_exl3_gemm_kernel* const kGemmFp32[] = {tfp_exl3_gemm_kernel_fp32_b1_cb1, tfp_
+ fp_exl3_mgemm_kernel* const kMgemmFp16[] = {tfp_exl3_mgemm_kernel_fp16_b1_cb1, tfp_exl3_mgemm_kernel_fp16_b2_cb1, tfp_exl3_mgemm_kernel_fp16_b3_cb1, tfp_exl3_mgemm_kernel_fp16_b4_cb1, tfp_exl3_mgemm_kernel_fp16_b5_cb1, tfp_exl3_mgemm_kernel_fp16_b6_cb1, tfp_exl3_mgemm_kernel_fp16_b7_cb1, tfp_exl3_mgemm_kernel_fp16_b8_cb1, tfp_exl3_mgemm_kernel_fp16_b1_cb0, tfp_exl3_mgemm_kernel_fp16_b2_cb0, tfp_exl3_mgemm_kernel_fp16_b3_cb0, tfp_exl3_mgemm_kernel_fp16_b4_cb0, tfp_exl3_mgemm_kernel_fp16_b5_cb0, tfp_exl3_mgemm_kernel_fp16_b6_cb0, tfp_exl3_mgemm_kernel_fp16_b7_cb0, tfp_exl3_mgemm_kernel_fp16_b8_cb0, tfp_exl3_mgemm_kernel_fp16_b1_cb2, tfp_exl3_mgemm_kernel_fp16_b2_cb2, tfp_exl3_mgemm_kernel_fp16_b3_cb2, tfp_exl3_mgemm_kernel_fp16_b4_cb2, tfp_exl3_mgemm_kernel_fp16_b5_cb2, tfp_exl3_mgemm_kernel_fp16_b6_cb2, tfp_exl3_mgemm_kernel_fp16_b7_cb2, tfp_exl3_mgemm_kernel_fp16_b8_cb2, tfp_exl3_mgemm_kernel_fp16_h1, tfp_exl3_mgemm_kernel_fp16_h2, tfp_exl3_mgemm_kernel_fp16_h3};
+ fp_exl3_mgemm_kernel* const kMgemmFp32[] = {tfp_exl3_mgemm_kernel_fp32_b1_cb1, tfp_exl3_mgemm_kernel_fp32_b2_cb1, tfp_exl3_mgemm_kernel_fp32_b3_cb1, tfp_exl3_mgemm_kernel_fp32_b4_cb1, tfp_exl3_mgemm_kernel_fp32_b5_cb1, tfp_exl3_mgemm_kernel_fp32_b6_cb1, tfp_exl3_mgemm_kernel_fp32_b7_cb1, tfp_exl3_mgemm_kernel_fp32_b8_cb1, tfp_exl3_mgemm_kernel_fp32_b1_cb0, tfp_exl3_mgemm_kernel_fp32_b2_cb0, tfp_exl3_mgemm_kernel_fp32_b3_cb0, tfp_exl3_mgemm_kernel_fp32_b4_cb0, tfp_exl3_mgemm_kernel_fp32_b5_cb0, tfp_exl3_mgemm_kernel_fp32_b6_cb0, tfp_exl3_mgemm_kernel_fp32_b7_cb0, tfp_exl3_mgemm_kernel_fp32_b8_cb0, tfp_exl3_mgemm_kernel_fp32_b1_cb2, tfp_exl3_mgemm_kernel_fp32_b2_cb2, tfp_exl3_mgemm_kernel_fp32_b3_cb2, tfp_exl3_mgemm_kernel_fp32_b4_cb2, tfp_exl3_mgemm_kernel_fp32_b5_cb2, tfp_exl3_mgemm_kernel_fp32_b6_cb2, tfp_exl3_mgemm_kernel_fp32_b7_cb2, tfp_exl3_mgemm_kernel_fp32_b8_cb2, tfp_exl3_mgemm_kernel_fp32_h1, tfp_exl3_mgemm_kernel_fp32_h2, tfp_exl3_mgemm_kernel_fp32_h3};
+ 
+-// Upstream shuffle-extraction instances: MCG K2/3/4, 3inst K4, mul1 K2/3/4; [variant][fp32][mmode][cfg].
++// Upstream shuffle-extraction instances: MCG K2/3/4, 3inst K4, mul1 K2/3/4, mul1 K1.5/2.5/3.5;
++// [variant][fp32][mmode][cfg].
+ #define LLMP_GEMV_RATE(K, CB) \
+     {{{(const void*) exl3_gemv_kernel<K, false, CB, 0, 0, false>, (const void*) exl3_gemv_kernel<K, false, CB, 0, 1, false>}, \
+       {(const void*) exl3_gemv_kernel<K, false, CB, 1, 0, false>, (const void*) exl3_gemv_kernel<K, false, CB, 1, 1, false>}}, \
+      {{(const void*) exl3_gemv_kernel<K, true, CB, 0, 0, false>, (const void*) exl3_gemv_kernel<K, true, CB, 0, 1, false>}, \
+       {(const void*) exl3_gemv_kernel<K, true, CB, 1, 0, false>, (const void*) exl3_gemv_kernel<K, true, CB, 1, 1, false>}}}
+-const void* const kGemv[][2][2][2] = {LLMP_GEMV_RATE(2, 1), LLMP_GEMV_RATE(3, 1), LLMP_GEMV_RATE(4, 1), LLMP_GEMV_RATE(4, 0), LLMP_GEMV_RATE(2, 2), LLMP_GEMV_RATE(3, 2), LLMP_GEMV_RATE(4, 2)};
++#define LLMP_GEMV_RATE_H(K) \
++    {{{(const void*) exl3_gemv_kernel<K, false, 2, 0, 0, false, true>, (const void*) exl3_gemv_kernel<K, false, 2, 0, 1, false, true>}, \
++      {(const void*) exl3_gemv_kernel<K, false, 2, 1, 0, false, true>, (const void*) exl3_gemv_kernel<K, false, 2, 1, 1, false, true>}}, \
++     {{(const void*) exl3_gemv_kernel<K, true, 2, 0, 0, false, true>, (const void*) exl3_gemv_kernel<K, true, 2, 0, 1, false, true>}, \
++      {(const void*) exl3_gemv_kernel<K, true, 2, 1, 0, false, true>, (const void*) exl3_gemv_kernel<K, true, 2, 1, 1, false, true>}}}
++const void* const kGemv[][2][2][2] = {LLMP_GEMV_RATE(2, 1), LLMP_GEMV_RATE(3, 1), LLMP_GEMV_RATE(4, 1), LLMP_GEMV_RATE(4, 0), LLMP_GEMV_RATE(2, 2), LLMP_GEMV_RATE(3, 2), LLMP_GEMV_RATE(4, 2), LLMP_GEMV_RATE_H(1), LLMP_GEMV_RATE_H(2), LLMP_GEMV_RATE_H(3)};
++#undef LLMP_GEMV_RATE_H
+ #undef LLMP_GEMV_RATE
+ 
+ const void* const kReconstruct[] = {(const void*) reconstruct_kernel<1, 1>, (const void*) reconstruct_kernel<2, 1>, (const void*) reconstruct_kernel<3, 1>, (const void*) reconstruct_kernel<4, 1>, (const void*) reconstruct_kernel<5, 1>, (const void*) reconstruct_kernel<6, 1>, (const void*) reconstruct_kernel<7, 1>, (const void*) reconstruct_kernel<8, 1>, (const void*) reconstruct_kernel<1, 0>, (const void*) reconstruct_kernel<2, 0>, (const void*) reconstruct_kernel<3, 0>, (const void*) reconstruct_kernel<4, 0>, (const void*) reconstruct_kernel<5, 0>, (const void*) reconstruct_kernel<6, 0>, (const void*) reconstruct_kernel<7, 0>, (const void*) reconstruct_kernel<8, 0>, (const void*) reconstruct_kernel<1, 2>, (const void*) reconstruct_kernel<2, 2>, (const void*) reconstruct_kernel<3, 2>, (const void*) reconstruct_kernel<4, 2>, (const void*) reconstruct_kernel<5, 2>, (const void*) reconstruct_kernel<6, 2>, (const void*) reconstruct_kernel<7, 2>, (const void*) reconstruct_kernel<8, 2>, (const void*) reconstruct_kernel<1, 2, true>, (const void*) reconstruct_kernel<2, 2, true>, (const void*) reconstruct_kernel<3, 2, true>};
+@@ -135,10 +142,15 @@ const void* MultiGemmKernel(int codebook, int bits, int shape, bool fp32, bool h
+     return (const void*) (fp32 ? kMgemmFp32 : kMgemmFp16)[rate][shape];
+ }
+ 
+-const void* GemvKernel(int codebook, int bits, bool fp32, int mmode, int cfg) {
+-    const int index = codebook == 1 && bits >= 2 && bits <= 4 ? bits - 2 :
+-                      codebook == 0 && bits == 4 ? 3 :
+-                      codebook == 2 && bits >= 2 && bits <= 4 ? bits + 2 : -1;
++const void* GemvKernel(int codebook, int bits, bool fp32, int mmode, int cfg, bool half_bit) {
++    int index = -1;
++    if (half_bit) {
++        index = (codebook == 2 && bits >= 1 && bits <= 3) ? (6 + bits) : -1;
++    } else {
++        index = codebook == 1 && bits >= 2 && bits <= 4 ? bits - 2 :
++                codebook == 0 && bits == 4 ? 3 :
++                codebook == 2 && bits >= 2 && bits <= 4 ? bits + 2 : -1;
++    }
+     if (index < 0 || mmode < 0 || mmode > 1 || cfg < 0 || cfg > 1) return nullptr;
+     return kGemv[index][fp32 ? 1 : 0][mmode][cfg];
+ }
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index d7e651f..5552b94 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -28,11 +28,11 @@ namespace llmp_exl3 {
+ const void* GemmKernel(int codebook, int bits, int shape, bool fp32, bool half_bit = false);
+ // exl3_mgemm_kernel<bits, false, fp32, codebook, SHAPE_shape>, from the same tables.
+ const void* MultiGemmKernel(int codebook, int bits, int shape, bool fp32, bool half_bit = false);
+-// exl3_gemv_kernel<bits, fp32, codebook, mmode, cfg, false>: what upstream's
+-// exl3_gemv_select_kernel (exl3_gemv.cu) returns for MCG/mul1 K2/3/4 and
+-// 3inst K4 with shuffle extraction. mmode 0 is one row, 1 up to eight; cfg 0
+-// is the narrow configuration (512 threads), 1 the wide one (256).
+-const void* GemvKernel(int codebook, int bits, bool fp32, int mmode, int cfg);
++// exl3_gemv_kernel<bits, fp32, codebook, mmode, cfg, false, half_bit>: what upstream's
++// exl3_gemv_select_kernel (exl3_gemv.cu) returns for MCG/mul1 K2/3/4,
++// 3inst K4, and mul1 half-integer K1.5/2.5/3.5 with shuffle extraction. mmode 0 is one row,
++// 1 up to eight; cfg 0 is the narrow configuration (512 threads), 1 the wide one (256).
++const void* GemvKernel(int codebook, int bits, bool fp32, int mmode, int cfg, bool half_bit = false);
+ // reconstruct_kernel<bits, codebook, false> (quant/reconstruct.cu).
+ const void* ReconstructKernel(int codebook, int bits, bool half_bit = false);
+ // reconstruct_had_kernel<bits, codebook, false> (quant/reconstruct.cu).
+diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+index 8f5ca15..fc1152a 100644
+--- a/llmp/llmp_exl3_moe.cu
++++ b/llmp/llmp_exl3_moe.cu
+@@ -182,10 +182,13 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
+   const MoeCoopKernel kb = KernelB(k_d, codebook, wide_b);
+   if (ka.kernel == nullptr || kb.kernel == nullptr) return 1;
+ 
+-  const int base_a = slots * nproj * (p.I / (wide_a ? 128 : MOE_COOP_COLS));
++  const int base_a_fused = slots * (p.I / 128);
++  p.fused_gu = wide_a && p.gated && (base_a_fused > sms);
++  const int base_a = p.fused_gu ? base_a_fused : (slots * nproj * (p.I / (wide_a ? 128 : MOE_COOP_COLS)));
+   const int base_b = slots * (p.Ho / (wide_b ? 128 : MOE_COOP_COLS));
+   const int max_split = std::max(1, p.slots_max / slots);
+   p.ksplit_a = PickKsplit(base_a, p.Hi / 16, max_split, sms);
++  if (p.ksplit_a != 1) p.fused_gu = false;
+   p.ksplit_b = PickKsplit(base_b, p.I / 16, max_split, sms);
+   const int grid_a = base_a * p.ksplit_a;
+   const int grid_b = base_b * p.ksplit_b;
+diff --git a/llmp/llmp_exl3_moe_fused.cu b/llmp/llmp_exl3_moe_fused.cu
+index 4a6f79a..b32c43c 100644
+--- a/llmp/llmp_exl3_moe_fused.cu
++++ b/llmp/llmp_exl3_moe_fused.cu
+@@ -185,14 +185,25 @@ bool MoeFusedSupported(int k2_g, int k2_u, int k2_d, int codebook, int H, int I)
+   return true;
+ }
+ 
++int TierSmemBytes(int k2_g, int k2_u, int k2_d, int H, int I, int m_tile) {
++  const int max_k2 = std::max({k2_g, k2_u, k2_d});
++  const int bits = max_k2 / 2;
++  const bool half_k = (max_k2 % 2) != 0;
++  const int n_tile = (m_tile <= 16 && H % 256 == 0 && I % 256 == 0) ? 256 : 128;
++  const int fs = (m_tile >= 64) ? 2 : MOE_FRAG_STAGES;
++  return exl3_gemm_smem_bytes(m_tile, MOE_TILESIZE_K, n_tile, MOE_SH_STAGES, fs, bits, half_k, false);
++}
++
+ int MoeFusedPrepare(int k2_g, int k2_u, int k2_d, int codebook, int H, int I) {
+   if (!MoeFusedSupported(k2_g, k2_u, k2_d, codebook, H, I)) return 1;
+   Tier tiers[3];
+   const int n = Tiers(codebook, tiers);
+   for (int t = 0; t < n; ++t) {
+     const auto kernel = Pick(k2_g, k2_u, k2_d, codebook, H, I, tiers[t].m_tile);
+-    if (cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+-                             cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) != cudaSuccess)
++    const int smem = TierSmemBytes(k2_g, k2_u, k2_d, H, I, tiers[t].m_tile);
++    if (smem > 48 * 1024 &&
++        cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
++                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
+       return 2;
+   }
+   return 0;
+@@ -270,8 +281,17 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
+                     &count_hi,         &gate_bias,        &up_bias,
+                     &down_bias,        &bias_is_f32,      &logical_intermediate_dim,
+                     &logical_hidden_dim};
++    const int smem = TierSmemBytes(k2_g, k2_u, k2_d, a.H, a.I, tiers[t].m_tile);
++    int per_sm = 1;
++    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
++            &per_sm, reinterpret_cast<const void*>(kernel), kThreads, smem) != cudaSuccess ||
++        per_sm < 1) {
++      per_sm = 1;
++    }
++    const int blocks_per_group =
++        std::min(MOE_SMS_PER_EXPERT * std::min(per_sm, 2), MOE_MAX_SMS_PER_EXPERT);
+     if (cudaLaunchKernel(reinterpret_cast<const void*>(kernel),
+-                         dim3(MOE_SMS_PER_EXPERT, 1, num_groups), dim3(kThreads), args, SMEM_MAX,
++                         dim3(blocks_per_group, 1, num_groups), dim3(kThreads), args, smem,
+                          stream) != cudaSuccess)
+       return 2;
+   }

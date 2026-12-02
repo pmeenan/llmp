@@ -109,10 +109,11 @@ inline constexpr std::array kCompiledVariants{
     Variant{1, format::Codebook::kMul1, true}, Variant{2, format::Codebook::kMul1, true},
     Variant{3, format::Codebook::kMul1, true}};
 inline constexpr std::array kGemvVariants{
-    Variant{2, format::Codebook::kMcg},  Variant{3, format::Codebook::kMcg},
-    Variant{4, format::Codebook::kMcg},  Variant{4, format::Codebook::k3Inst},
-    Variant{2, format::Codebook::kMul1}, Variant{3, format::Codebook::kMul1},
-    Variant{4, format::Codebook::kMul1}};
+    Variant{2, format::Codebook::kMcg},        Variant{3, format::Codebook::kMcg},
+    Variant{4, format::Codebook::kMcg},        Variant{4, format::Codebook::k3Inst},
+    Variant{2, format::Codebook::kMul1},       Variant{3, format::Codebook::kMul1},
+    Variant{4, format::Codebook::kMul1},       Variant{1, format::Codebook::kMul1, true},
+    Variant{2, format::Codebook::kMul1, true}, Variant{3, format::Codebook::kMul1, true}};
 bool RateCompiled(format::Codebook codebook, int bits, bool half_bit = false);
 bool GemvRateCompiled(format::Codebook codebook, int bits, bool half_bit = false);
 // The format enum deliberately has no numeric relationship to upstream's cb.

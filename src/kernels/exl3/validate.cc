@@ -204,10 +204,10 @@ bool RateCompiled(format::Codebook codebook, int bits, bool half_bit) {
   return std::ranges::contains(kCompiledVariants, Variant{bits, codebook, half_bit});
 }
 bool GemvRateCompiled(format::Codebook codebook, int bits, bool half_bit) {
-  if (half_bit || bits < 1 || bits > 8) {
+  if (bits < 1 || bits > 8 || (half_bit && bits > 7)) {
     return false;
   }
-  return std::ranges::contains(kGemvVariants, Variant{bits, codebook, false});
+  return std::ranges::contains(kGemvVariants, Variant{bits, codebook, half_bit});
 }
 int UpstreamCodebook(format::Codebook codebook) {
   switch (codebook) {

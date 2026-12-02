@@ -167,7 +167,8 @@ class LaunchContext {
                                                         int shape, Output output,
                                                         bool half_bit = false);
   std::expected<int, KernelFailure> GemvCoresident(format::Codebook codebook, int bits,
-                                                   Output output, int m, int config);
+                                                   Output output, int m, int config,
+                                                   bool half_bit = false);
   // Where upstream's EXL3-O profile would launch the GEMV (upstream_gemv.h),
   // with this device's class and co-resident limits.
   std::expected<std::optional<GemvPlan>, KernelFailure> UpstreamGemv(const Weights& weights,
