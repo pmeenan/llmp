@@ -1287,22 +1287,13 @@ bool AcceptsQuantSwiGlu(const ex::CapabilityQuery& q) { return QuantGlu(q, ir::G
 // MulMatQGluFusible (mul_mat_q.cu): Turing+ MMA, whole-tile output rows
 // (n % 128 == 0), MMQ selected (!Routed), gate and up weights of one
 // MMQ-fusion-supported type, and the GLU it fuses.
-// Keep C2 (16) and C4 (32) speculative verify of K-quants on sm_121 on
-// 8-row-chunked dp4a prepared MMVQ, matching C1 (1, 8) and C2/C4 plain (2, 4)
-// so batched verify never diverges from solo through downstream Q8_1 rounding.
-bool MmvqPreparedExtended(const ex::CapabilityQuery& q) {
-  const auto* w = Operand(q, 0);
-  return q.arch >= 80 && q.rows > 8 && q.rows <= 32 && w != nullptr &&
-         (w->encoding == Encoding::kQ4_K || w->encoding == Encoding::kQ5_K ||
-          w->encoding == Encoding::kQ6_K);
-}
 bool QuantMmqGlu(const ex::CapabilityQuery& q, ir::GluKind kind) {
   const auto g = ParamsOf<ir::GluParams>(q);
   const ex::OperandFormat* gate = Operand(q, 0);
   const ex::OperandFormat* up = Operand(q, 1);
-  return Built(q) && !q.row_invariant && !MmvqPreparedExtended(q) && g && g->kind == kind &&
-         !g->swapped && q.rows > 1 && q.n > 0 && q.n % 128 == 0 && q.arch >= 75 &&
-         gate != nullptr && up != nullptr && gate->encoding == up->encoding && !Routed(q);
+  return Built(q) && !q.row_invariant && g && g->kind == kind && !g->swapped && q.rows > 1 &&
+         q.n > 0 && q.n % 128 == 0 && q.arch >= 75 && gate != nullptr && up != nullptr &&
+         gate->encoding == up->encoding && !Routed(q);
 }
 bool AcceptsQuantMmqGeGlu(const ex::CapabilityQuery& q) {
   return QuantMmqGlu(q, ir::GluKind::kGeGluTanh);
@@ -1311,14 +1302,14 @@ bool AcceptsQuantMmqSwiGlu(const ex::CapabilityQuery& q) {
   return QuantMmqGlu(q, ir::GluKind::kSwiGlu);
 }
 bool AcceptsMmqAdd(const ex::CapabilityQuery& q) {
-  return Built(q) && !q.row_invariant && !MmvqPreparedExtended(q) && q.rows > 1 && !Routed(q);
+  return Built(q) && !q.row_invariant && q.rows > 1 && !Routed(q);
 }
 bool MmqGluProduct(const ex::CapabilityQuery& q, bool with_add) {
   const auto g = ParamsOf<ir::GluParams>(q);
   const auto* w = Operand(q, 0);
-  if (!Built(q) || q.row_invariant || MmvqPreparedExtended(q) || q.rows <= 1 || Routed(q) || !g ||
-      g->swapped || q.operands.size() != (with_add ? 4U : 3U) || q.k == 0 || q.k % 4 != 0 ||
-      w == nullptr || w->encoding == Encoding::kMxfp4 || w->encoding == Encoding::kNvfp4) {
+  if (!Built(q) || q.row_invariant || q.rows <= 1 || Routed(q) || !g || g->swapped ||
+      q.operands.size() != (with_add ? 4U : 3U) || q.k == 0 || q.k % 4 != 0 || w == nullptr ||
+      w->encoding == Encoding::kMxfp4 || w->encoding == Encoding::kNvfp4) {
     return false;
   }
   switch (g->kind) {
@@ -5721,12 +5712,9 @@ bool VecQGluFormula(const ex::CapabilityQuery& q) {
 // What the kernel computes; which of it and GGML's MMVQ runs a shape is
 // measured rank data (measured_ranks.h). Dense products hand off to tensor-core
 // ggml.mul_mat.mmq outside the MMVQ row band (Routed(q), up to 8 rows on GB10;
-// GB10 K-quants stay on single-pass llmp.vecq through 16 rows via
-// MmvqPreparedExtended(q) & MaxVecQRows(q)=16; routed experts in
-// AcceptsVecQRouted use up to kVecQMaxRoutedTokens = 32).
+// routed experts in AcceptsVecQRouted use up to kVecQMaxRoutedTokens = 32).
 bool AcceptsVecQ(const ex::CapabilityQuery& q) {
-  return VecQ(q) && VecQGluFormula(q) && (Routed(q) || MmvqPreparedExtended(q)) && q.rows >= 1 &&
-         q.rows <= MaxVecQRows(q);
+  return VecQ(q) && VecQGluFormula(q) && Routed(q) && q.rows >= 1 && q.rows <= MaxVecQRows(q);
 }
 // Routed: its (token, slot) pairs within the kernel's 256 (up to 32 tokens for
 // C4 speculative verify parity with C1/C2).
@@ -6421,7 +6409,7 @@ bool AcceptsGatedCombine(const ex::CapabilityQuery& q) {
 }
 bool AcceptsAny(const ex::CapabilityQuery& q) { return Built(q); }
 bool AcceptsPrepared(const ex::CapabilityQuery& q) {
-  if (!Built(q) || !(Routed(q) || MmvqPreparedExtended(q))) return false;
+  if (!Built(q) || !Routed(q)) return false;
   if (UsesWideQ6KMma(q)) return false;
   return true;
 }

@@ -314,9 +314,9 @@ TEST(GgmlMeasuredRanksTest, RoutedMmvqCellsMatchOnlyTheirShapeRowsAndDevice) {
         .multiprocessors = arch == 121 ? 48U : 80U};
     return ex::DeviceRank(query, "ggml.mul_mat_id.mmvq", ranks);
   };
-  for (const std::uint64_t rows : {1U, 2U, 5U, 8U, 9U}) {
+  for (const std::uint64_t rows : {1U, 2U, 4U, 5U, 8U, 9U}) {
     SCOPED_TRACE(rows);
-    EXPECT_EQ(rank(2816, 1408, rows, 121).has_value(), rows >= 2 && rows <= 8);
+    EXPECT_EQ(rank(2816, 1408, rows, 121).has_value(), rows >= 2 && rows <= 4);
     EXPECT_FALSE(rank(4096, 4096, rows, 121).has_value());  // Mistral Small 4's gate_up
     EXPECT_FALSE(rank(2048, 512, rows, 121).has_value());   // Ornith's gate, up
     EXPECT_FALSE(rank(2816, 1408, rows, 86).has_value());

@@ -478,8 +478,8 @@ TEST(ModelSettings, FallbacksWhenTheArtifactSaysNothing) {
   EXPECT_EQ(q.prefill_chunk.value, llmp::runtime::RecipeOf("qwen4exp")->prefill_rows);
   EXPECT_EQ(q.draft_vocab.value, 65536U);
   EXPECT_EQ(q.depth_cost_ratio.value, 1.16);
-  EXPECT_EQ(q.shared_wave_depth.value, 2U);
-  EXPECT_EQ(q.draft_wave_max.value, 2U);
+  EXPECT_EQ(q.shared_wave_depth.value, 0U);
+  EXPECT_EQ(q.draft_wave_max.value, 0U);
   EXPECT_EQ(q.wave_read_align.value, 2048U);
   EXPECT_FALSE(q.wave_lanes.value);
   // Reads round to their alignment unless asked to bucket (no decode

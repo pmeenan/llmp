@@ -1379,12 +1379,14 @@ std::optional<Match> I16ProductMatch(const MatchContext& c, NodeId anchor) {
   const auto& w = c.tensor(p.src[0]);
   const auto& x = c.tensor(p.src[1]);
   const auto& y = c.tensor(p.out[0]);
-  // Keep I16 activations for 1..8 rows of Q8_0 products (the v0.9.0 Q8_1
-  // activation-requantized dense path fails Gemma 4 26B likelihood scoring at
-  // 6 rows, while past 8 rows tensor-core ggml.mul_mat.mmq is 2.98x faster on
-  // GB10). Row-invariant plans (D-092 exact verify) must match the one-row
-  // decode's arithmetic through 16 rows.
-  const std::uint64_t max_rows = c.view().row_invariant() ? 16U : 8U;
+  // Keep I16 activations for 1..4 rows of Q8_0 products (and 1..8 rows in
+  // Phase::kScore: the v0.9.0 Q8_1 activation-requantized dense path fails
+  // Gemma 4 26B likelihood scoring at 6 rows, while for decode/verify past
+  // 4 rows tensor-core ggml.mul_mat.mmq is 2.98x faster on GB10).
+  // Row-invariant plans (D-092 exact verify) must match the one-row decode's
+  // arithmetic through 16 rows.
+  const bool score = c.shape() != nullptr && c.shape()->phase == Phase::kScore;
+  const std::uint64_t max_rows = c.view().row_invariant() ? 16U : (score ? 8U : 4U);
   if (w.format.encoding != format::Encoding::kQ8_0 ||
       w.format.layout != format::Layout::kGgmlBlocks ||
       x.format.encoding != format::Encoding::kF32 || y.format.encoding != format::Encoding::kF32 ||
@@ -2276,7 +2278,8 @@ std::optional<Match> SharedI16Match(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   const auto x = first.src[1];
   const auto& xd = c.tensor(x);
-  const std::uint64_t max_rows = c.view().row_invariant() ? 16U : 8U;
+  const bool score = c.shape() != nullptr && c.shape()->phase == Phase::kScore;
+  const std::uint64_t max_rows = c.view().row_invariant() ? 16U : (score ? 8U : 4U);
   if (xd.ne(0) == 0 || xd.ne(0) % 32 || xd.ne(1) == 0 || xd.ne(1) > max_rows || xd.ne(2) != 1 ||
       xd.ne(3) != 1)
     return std::nullopt;

@@ -375,8 +375,8 @@ constexpr ServingRecipe kServing{.family = "Qwen3.8",
                                  .default_draft_rows = 3,
                                  .default_draft_vocab = 65536,
                                  .default_depth_cost_ratio = 1.16,
-                                 .default_shared_wave_depth = 2,
-                                 .default_draft_wave_max = 2,
+                                 .default_shared_wave_depth = 0,
+                                 .default_draft_wave_max = 0,
                                  .default_wave_read_align = 2048,
 
                                  .frozen_host_masks = false};

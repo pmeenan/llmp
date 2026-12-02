@@ -659,8 +659,21 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
     std::uint16_t last_component = components::kFrameworkComponent;
     bool in_branch_region = false;
     std::uint16_t last_branch_component = components::kFrameworkComponent;
+    bool has_moe = false;
+    if (o_.spec != nullptr && o_.stage < o_.spec->stages.size()) {
+      for (const auto& layer : o_.spec->stages[o_.stage].layers) {
+        if (std::ranges::any_of(layer.components, [](const spec::ComponentRef& c) {
+              return c.kind == "ffn.moe";
+            })) {
+          has_moe = true;
+          break;
+        }
+      }
+    }
     constexpr std::uint32_t kMaxBranchOverlapRows = 16;
-    const bool allow_branch_lanes = shape.rows() <= kMaxBranchOverlapRows;
+    constexpr std::uint32_t kMaxMoeBranchOverlapRows = 4;
+    const bool allow_branch_lanes =
+        shape.rows() <= (has_moe ? kMaxMoeBranchOverlapRows : kMaxBranchOverlapRows);
     for (std::uint32_t i = 0; i < step->graph.nodes().size(); ++i) {
       const auto& node = step->graph.nodes()[i];
       if (node.component == components::kFrameworkComponent) continue;

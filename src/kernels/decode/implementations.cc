@@ -144,15 +144,15 @@ const execution::OperandFormat* Operand(const execution::CapabilityQuery& q, std
   return at == q.operands.end() ? nullptr : &*at;
 }
 // Preference only: ordinary capability checks still decide admission.
-// Keep F32/I16 activations for 1..8 rows of Q8_0 products on sm_80+ (the
-// v0.9.0 Q8_1 activation-requantized dense path fails Gemma 4 26B likelihood
-// scoring at 6 rows; past 8 rows, tensor-core ggml.mul_mat.mmq is 2.98x faster
-// than 4-row-tiled VectorKernel<Q8_0Blocks>). Row-invariant plans (D-092 exact
-// verify) keep it through 16 rows.
+// Keep F32 vector activations for 1..4 rows of Q8_0 products on sm_80+ (past
+// 4 rows, tensor-core ggml.mul_mat.mmq is 2.98x faster than 4-row-tiled
+// VectorKernel<Q8_0Blocks>; Phase::kScore 5..8-row likelihood scoring uses
+// explicitly sealed kBlock32I16F32 via AcceptsI16). Row-invariant plans
+// (D-092 exact verify) keep it through 16 rows.
 std::uint16_t Q8VectorPriority(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
-  return q.arch >= 80 && (q.rows <= 8 || q.row_invariant) && w && x && w->ne[2] == 1 &&
+  return q.arch >= 80 && (q.rows <= 4 || q.row_invariant) && w && x && w->ne[2] == 1 &&
                  w->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1
              ? 16
              : 3;
@@ -771,7 +771,7 @@ bool AcceptsVector(const execution::CapabilityQuery& q) {
   // kernels (each row the one-row step's arithmetic).
   const auto* w = Operand(q, 0);
   if (!q.row_invariant && w != nullptr && Nvfp4DeclaredGemmTakes(q, *w)) return false;
-  if (!q.row_invariant && w != nullptr && w->encoding == Encoding::kQ8_0 && q.rows > 8) {
+  if (!q.row_invariant && w != nullptr && w->encoding == Encoding::kQ8_0 && q.rows > 4) {
     return false;
   }
   return q.row_invariant || w == nullptr || w->encoding != Encoding::kNvfp4 ||
@@ -928,7 +928,11 @@ bool AcceptsI16(const execution::CapabilityQuery& q) {
   p.arithmetic = ir::ProductArithmetic::kImplementation;
   auto base = q;
   base.params = std::as_bytes(std::span(&p, 1));
-  if (!AcceptsVector(base)) return false;
+  // Explicitly sealed kBlock32I16F32 (gated to 1..4 rows in decode/verify,
+  // 1..8 rows in Phase::kScore, 1..16 rows in row-invariant plans by
+  // I16ProductMatch/SharedI16Match) bypasses AcceptsVector's Q8_0 4-row cap.
+  if (!AcceptsProduct(base) || (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows))
+    return false;
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
   const auto* y = Operand(q, execution::kOutputOperand);

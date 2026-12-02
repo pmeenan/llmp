@@ -1814,11 +1814,10 @@ TEST(DecodeSelectedRows, DenseQ8F32VectorPreferenceUsesRealBackendAndMeasuredRan
       operands[1].ne[1] = operands[2].ne[1] = rows;
       const auto candidates = ex::Candidates(registry, query);
       ASSERT_FALSE(candidates.empty());
-      const bool expected = encoding == fmt::Encoding::kQ8_0 && rows <= 8;
+      const bool expected = encoding == fmt::Encoding::kQ8_0 && rows <= 4;
       EXPECT_EQ(candidates.front() == vector, expected);
       EXPECT_EQ(std::ranges::contains(candidates, vector), expected);
-      if (encoding != fmt::Encoding::kQ8_0 && rows == 8)
-        EXPECT_EQ(registry.at(candidates.front()).name, "ggml.mul_mat.mmvq");
+      if (rows == 8) EXPECT_EQ(registry.at(candidates.front()).name, "ggml.mul_mat.mmvq");
     }
   }
   operands[0].encoding = fmt::Encoding::kQ8_0;
@@ -1918,10 +1917,31 @@ TEST(DecodeSelectedRows, AdmittedDenseQ8UsesI16WithoutRestoringVecQ) {
       const auto plan = pl::Plan(graph->Clone(), registry, device, policy);
       ASSERT_TRUE(plan) << plan.error().detail;
       if (encoding == fmt::Encoding::kQ8_0) {
-        if (rows <= 8) {
+        if (rows <= 4) {
           ASSERT_EQ(plan->steps.size(), 1U);
           EXPECT_EQ(registry.at(plan->steps.front().implementation).name,
                     "llmp.decode.vector_i16.q8_0.ggml_blocks");
+        } else {
+          EXPECT_FALSE(std::ranges::any_of(plan->steps, [&](const auto& step) {
+            return registry.at(step.implementation).name ==
+                   "llmp.decode.vector_i16.q8_0.ggml_blocks";
+          }));
+        }
+        pl::StepShape score_shape{.stage = 0,
+                                  .phase = pl::Phase::kScore,
+                                  .segments = {{.slot = 0, .rows = static_cast<std::uint32_t>(rows)}}};
+        const auto score_plan =
+            pl::Plan(graph->Clone(), registry, device, policy, {.shape = &score_shape});
+        ASSERT_TRUE(score_plan) << score_plan.error().detail;
+        if (rows <= 8) {
+          ASSERT_EQ(score_plan->steps.size(), 1U);
+          EXPECT_EQ(registry.at(score_plan->steps.front().implementation).name,
+                    "llmp.decode.vector_i16.q8_0.ggml_blocks");
+        } else {
+          EXPECT_FALSE(std::ranges::any_of(score_plan->steps, [&](const auto& step) {
+            return registry.at(step.implementation).name ==
+                   "llmp.decode.vector_i16.q8_0.ggml_blocks";
+          }));
         }
         EXPECT_TRUE(policy.numerical_candidates.empty());
         EXPECT_FALSE(std::ranges::any_of(plan->steps, [&](const auto& step) {
@@ -2057,7 +2077,7 @@ TEST(DecodeSelectedRows, I16RealRegistryRequiresSealedArithmeticAndExplicitCandi
       pl::ParsePolicy("max_decode_rows 16\ncandidate_numerics block32_i16_product_input\n");
   ASSERT_TRUE(parsed) << parsed.error();
   EXPECT_EQ(ir::ProductArithmeticName(ir::ProductArithmetic::kBlock32I16F32), "block32_i16_f32");
-  for (const auto rows : {1U, 2U, 8U, 16U, 17U}) {
+  for (const auto rows : {1U, 2U, 4U, 6U, 8U, 16U, 17U}) {
     for (const auto encoding : {fmt::Encoding::kQ8_0, fmt::Encoding::kQ4_K}) {
       for (const auto batches : {1U, 2U}) {
         ir::Builder builder;
@@ -2076,43 +2096,51 @@ TEST(DecodeSelectedRows, I16RealRegistryRequiresSealedArithmeticAndExplicitCandi
         for (const bool diagnostic : {false, true}) {
           pl::Policy policy = diagnostic ? *parsed : pl::Policy{};
           policy.active_stage = 0;
-          const auto plan = pl::Plan(graph->Clone(), registry, device, policy);
-          ASSERT_TRUE(plan) << plan.error().detail;
-          const bool expected =
-              diagnostic && rows <= 8 && encoding == fmt::Encoding::kQ8_0 && batches == 1;
-          const auto found =
-              std::ranges::find(plan->applied, "block32_i16_product", &pl::Applied::pattern);
-          EXPECT_EQ(found != plan->applied.end(), expected);
-          EXPECT_EQ(std::ranges::any_of(
-                        plan->steps, [&](const auto& step) { return step.implementation == i16; }),
-                    expected);
-          if (expected) {
-            ASSERT_NE(found, plan->applied.end());
-            EXPECT_TRUE(found->numerical_candidate);
-            ASSERT_EQ(found->numerical_proofs.size(), 1U);
-            EXPECT_TRUE(found->numerical_proofs[0].candidate);
-            EXPECT_FALSE(plan->missing_numerical.empty());
-            const std::array weights{
-                co::StepWeight{.tensor = w, .ref = kWeight, .parts = {{"data", Role::kData}}}};
-            const kn::Addresses addresses{};
-            const auto lowered = kg::LowerStep(
-                {*plan, co::GraphBuildIO{*graph, graph->inputs(), graph->outputs(), weights},
-                 addresses},
-                registry, {}, {.selected_source = source.get()});
-            ASSERT_TRUE(lowered) << lowered.error().detail;
-            ASSERT_EQ(lowered->selected.size(), 1U);
-            EXPECT_EQ(lowered->selected[0].call->launches(), 2U);
-            EXPECT_EQ(lowered->selected[0].call->scratch_bytes(), 72U * 8 * rows);
-            if (rows == 2) {
-              for (const auto limit : {1U, 2U}) {
-                auto limited = policy;
-                limited.vector_rows = limit;
-                const auto limited_plan = pl::Plan(graph->Clone(), registry, device, limited);
-                ASSERT_TRUE(limited_plan) << limited_plan.error().detail;
-                EXPECT_EQ(std::ranges::any_of(
-                              limited_plan->steps,
-                              [&](const auto& step) { return step.implementation == i16; }),
-                          limit == 2);
+          for (const bool score : {false, true}) {
+            pl::StepShape score_shape{
+                .stage = 0,
+                .phase = pl::Phase::kScore,
+                .segments = {{.slot = 0, .rows = static_cast<std::uint32_t>(rows)}}};
+            pl::PlanOptions opts{};
+            if (score) opts.shape = &score_shape;
+            const auto plan = pl::Plan(graph->Clone(), registry, device, policy, std::move(opts));
+            ASSERT_TRUE(plan) << plan.error().detail;
+            const bool expected = diagnostic && rows <= (score ? 8U : 4U) &&
+                                  encoding == fmt::Encoding::kQ8_0 && batches == 1;
+            const auto found =
+                std::ranges::find(plan->applied, "block32_i16_product", &pl::Applied::pattern);
+            EXPECT_EQ(found != plan->applied.end(), expected);
+            EXPECT_EQ(std::ranges::any_of(
+                          plan->steps, [&](const auto& step) { return step.implementation == i16; }),
+                      expected);
+            if (expected && !score) {
+              ASSERT_NE(found, plan->applied.end());
+              EXPECT_TRUE(found->numerical_candidate);
+              ASSERT_EQ(found->numerical_proofs.size(), 1U);
+              EXPECT_TRUE(found->numerical_proofs[0].candidate);
+              EXPECT_FALSE(plan->missing_numerical.empty());
+              const std::array weights{
+                  co::StepWeight{.tensor = w, .ref = kWeight, .parts = {{"data", Role::kData}}}};
+              const kn::Addresses addresses{};
+              const auto lowered = kg::LowerStep(
+                  {*plan, co::GraphBuildIO{*graph, graph->inputs(), graph->outputs(), weights},
+                   addresses},
+                  registry, {}, {.selected_source = source.get()});
+              ASSERT_TRUE(lowered) << lowered.error().detail;
+              ASSERT_EQ(lowered->selected.size(), 1U);
+              EXPECT_EQ(lowered->selected[0].call->launches(), 2U);
+              EXPECT_EQ(lowered->selected[0].call->scratch_bytes(), 72U * 8 * rows);
+              if (rows == 2) {
+                for (const auto limit : {1U, 2U}) {
+                  auto limited = policy;
+                  limited.vector_rows = limit;
+                  const auto limited_plan = pl::Plan(graph->Clone(), registry, device, limited);
+                  ASSERT_TRUE(limited_plan) << limited_plan.error().detail;
+                  EXPECT_EQ(std::ranges::any_of(
+                                limited_plan->steps,
+                                [&](const auto& step) { return step.implementation == i16; }),
+                            limit == 2);
+                }
               }
             }
           }

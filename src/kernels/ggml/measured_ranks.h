@@ -265,20 +265,18 @@ inline std::vector<execution::DeviceMeasuredRank> MeasuredMmvqRanks() {
 // and row counts, end to end: no Q8_1 preparation takes them there
 // (planner/fusions.cc RoutedMeasuredIncumbent). Every other routed product
 // that numerical evidence grants the preparation keeps llmp.vecq.experts.
-// XM7 (docs/experiments/m35-xm7/README.md, prereg-speed-landing.json):
-//  - Q4_K 2816 x 1408 (Gemma 4 26B-A4B's gate_up), rows 2-8: in the three
-//    timed configurations (4 slots with history-copy drafts, 4 with the
-//    assistant drafter, 8 with history-copy drafts) no cell reached 1.05x
-//    outside the step times' run-to-run bimodality (the assistant's C2 read
-//    0.85x main's median with the preparation and 0.84x again with this cell
-//    and main's own plans), so the product keeps MMVQ (a speed-only feature
-//    runs only where it wins).
+// XM7 (docs/experiments/m35-xm7/README.md, prereg-speed-landing.json) + M3.7 W6:
+//  - Q4_K 2816 x 1408 (Gemma 4 26B-A4B's gate_up), rows 2-4: at 2..4 rows
+//    GGML's MMVQ stays incumbent; at 5..8 rows (C=2 verify, rows=8),
+//    llmp.vecq.experts measured +11.38% faster end-to-end on GB10
+//    (103.35 -> 115.11 tok/s, w6-mtp-rmax4-ab2) once Q8_0 dense products
+//    stopped taking the 2-pass I16/vector path at rows=8.
 struct RoutedMmvqCell {
   format::Encoding encoding;
   std::uint64_t k, n, rows_min, rows_max;
 };
 inline constexpr std::array kRoutedMmvqGb10{
-    RoutedMmvqCell{format::Encoding::kQ4_K, 2816, 1408, 2, 8},
+    RoutedMmvqCell{format::Encoding::kQ4_K, 2816, 1408, 2, 4},
 };
 inline std::vector<execution::DeviceMeasuredRank> MeasuredRoutedMmvqRanks() {
   std::vector<execution::DeviceMeasuredRank> out;
