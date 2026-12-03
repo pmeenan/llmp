@@ -1070,7 +1070,9 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
   }
   activation.AccountTransfer();
   if (auto valid = activation.ValidateIncoming(); !valid) return valid;
-  return activation.Commit();
+  auto committed = activation.Commit();
+  if (committed) m.Prewarm();
+  return committed;
 }
 
 }  // namespace llmp::runtime

@@ -2202,6 +2202,141 @@ Status ModelRunner::PrepareStep(const pl::StepShape& shape) {
   return {};
 }
 
+ModelRunner::PrewarmReport ModelRunner::PrewarmHotPlans(std::span<const PrewarmItem> items) {
+  PrewarmReport report;
+  if (!bound_ || released_ || closing_ || slots_.faulted() || batch_active_ || flights_unproven() ||
+      pipelined_ || items.empty()) {
+    return report;
+  }
+  const auto started = std::chrono::steady_clock::now();
+  const auto headroom = [&]() -> std::uint64_t {
+    const std::uint64_t used = plans_.host_bytes() + plans_.graph_bytes();
+    const std::uint64_t own = plan_floor_bytes_ > used ? plan_floor_bytes_ - used : 0;
+    return std::min(own, node_.host_floor_headroom());
+  };
+  const bool graphs_on = programs_.runs().graphs() && programs_.launch() != nullptr;
+  std::optional<providers::NativeStream> native;
+  bool native_queried = false;
+  bool capture_faulted = false;
+  const Copies empty_inputs;
+
+  const auto note_skip = [&](std::string reason) {
+    ++report.skipped;
+    if (report.first_skip.empty()) report.first_skip = std::move(reason);
+  };
+
+  for (const PrewarmItem& item : items) {
+    const pl::StepShape& shape = item.shape;
+    if (shape.phase == pl::Phase::kCommit) {
+      if (shape.stage >= commit_places_.size() || commit_places_[shape.stage].empty() ||
+          shape.segments.empty() || (shape.segments.size() > 1 && !CanBatchCommit(shape.stage)) ||
+          commit_staging_ == nullptr || commit_staging_stride_ == 0) {
+        note_skip("invalid commit shape");
+        continue;
+      }
+      bool slots_ok = true;
+      for (std::size_t i = 0; i < shape.segments.size(); ++i) {
+        if (shape.segments[i].slot >= slots_.slots() ||
+            (i > 0 && shape.segments[i].slot <= shape.segments[i - 1].slot)) {
+          slots_ok = false;
+          break;
+        }
+      }
+      if (!slots_ok) {
+        note_skip("invalid commit slots");
+        continue;
+      }
+    } else if (auto checked = CheckShape(shape); !checked) {
+      note_skip("CheckShape: " + checked.error());
+      continue;
+    }
+
+    if (auto filled = FillKey(shape, lookup_key_); !filled) {
+      note_skip("FillKey: " + filled.error());
+      continue;
+    }
+    Plans::Entry* entry = plans_.Find(lookup_key_);
+    if (entry == nullptr) {
+      const std::uint64_t plan_need =
+          single_plan_floor_bytes_ != 0 ? single_plan_floor_bytes_ : 0;
+      if (plan_need > headroom()) {
+        note_skip(std::format("plan headroom ({} > {})", plan_need, headroom()));
+        continue;
+      }
+      auto planned = Planned(shape);
+      if (!planned) {
+        note_skip("Planned: " + planned.error());
+        continue;
+      }
+      entry = *planned;
+      ++report.planned;
+    }
+
+    if (item.capture == PrewarmItem::Capture::kNone || !graphs_on || capture_faulted) continue;
+    const kn::StepProgram& program = *entry->planned->program;
+    const std::uint32_t phase_bit = 1U << static_cast<unsigned>(shape.phase);
+    if (!program.capturable() || program.routed() || (config_.capture_phases & phase_bit) == 0) {
+      continue;
+    }
+    const std::size_t variant = item.capture == PrewarmItem::Capture::kBody ? 1U : 0U;
+    StepPlanRuns& runs = entry->runs[variant];
+    if (runs.has_graph() || runs.uncapturable || runs.ahead_refused) continue;
+    const std::uint64_t graph_need = entry->nodes * kGraphNodeHostBytes;
+    if (graph_need > headroom()) {
+      note_skip(std::format("graph headroom ({} > {})", graph_need, headroom()));
+      continue;
+    }
+    if (!native_queried) {
+      native_queried = true;
+      if (auto sub = node_.StreamSubmission(stream_); sub) native = *sub;
+    }
+    if (!native) continue;
+
+    if (!plans_.ChargeGraph(*entry, variant)) {
+      note_skip("ChargeGraph refused");
+      continue;
+    }
+
+    const GraphStats before = graph_stats_;
+    std::expected<bool, kn::StepFailure> captured = false;
+    if (variant == 1U) {
+      captured = programs_.runs().CaptureAhead(runs, empty_inputs, program, {}, graph_stats_,
+                                               *native);
+    } else if (shape.phase == pl::Phase::kCommit) {
+      const std::size_t slot_idx =
+          shape.segments.size() >= 2 ? std::size_t{slots_.slots()} : shape.segments[0].slot;
+      const std::size_t at = (slot_idx * slots_.stages()) + shape.stage;
+      StepRuns commits(true);
+      commits.SetRecordingObserver(programs_.runs().recording_observer());
+      commits.SetStaging(static_cast<std::byte*>(commit_staging_) + (at * commit_staging_stride_),
+                         commit_staging_stride_);
+      commits.SetLaunch(programs_.launch());
+      auto layout = commits.Layout(program.inputs(), 0);
+      if (layout) {
+        captured = commits.CaptureAhead(runs, *layout, program, {}, graph_stats_, *native);
+      }
+    } else {
+      auto layout = programs_.runs().Layout(program.inputs(), 0);
+      auto outputs = OutputCopies(program);
+      if (layout && outputs) {
+        captured = programs_.runs().CaptureAhead(runs, *layout, program, *outputs, graph_stats_,
+                                                 *native);
+      }
+    }
+    AttributeGraphs(before, PhaseKey(entry->key.shape));
+    if (!captured) {
+      capture_faulted = true;
+      ++report.skipped;
+      continue;
+    }
+    if (*captured) {
+      ++report.captured;
+    }
+  }
+  report.seconds = support::Seconds(std::chrono::steady_clock::now() - started);
+  return report;
+}
+
 std::expected<void, StepRefusal> ModelRunner::CheckAdmission(
     const pl::Segment& segment, std::uint16_t stage, bool advance,
     const StepAuthorization* authorization) {

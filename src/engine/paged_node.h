@@ -758,6 +758,11 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // Unset (a harness), nothing is charged: plans and graphs are only
   // counted, as before the runtime set its floor.
   void SetHostFloor(std::uint64_t floor) { host_floor_ = floor; }
+  std::uint64_t host_floor() const { return host_floor_; }
+  std::uint64_t host_floor_headroom() const {
+    const std::uint64_t used = host_counted();
+    return host_floor_ > used ? host_floor_ - used : 0;
+  }
   // What a charge or a pinned allocation that does not fit asks first: free
   // at least `needed` bytes through the node's one reclaim order (the
   // runtime's), between completed jobs, sparing what the step under way
@@ -1073,6 +1078,12 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // True when `stream` has an open healthy request covering `closure` and
   // direct steps are enabled.
   bool CanSubmitDirect(std::uint32_t stream, const catalog::Closure& closure) const;
+
+  // Native submission handle for `stream` when the node is running and not
+  // torn down (for stream-only work such as startup CUDA graph capture that
+  // executes no GPU memory accesses).
+  std::expected<providers::NativeStream, std::string> StreamSubmission(
+      std::uint32_t stream = 0) const;
 
   // Submits `job` directly on `stream`'s open request and records its fence
   // without waiting. The caller must pass the returned PendingJob to

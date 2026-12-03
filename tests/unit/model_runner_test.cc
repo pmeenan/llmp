@@ -3630,6 +3630,56 @@ TEST_F(ComponentCommitFirstCaptureTest, FirstCommitCapturesOnFirstExecution) {
   EXPECT_EQ(runner_->plans().graphs(), 2U);
 }
 
+TEST_F(ComponentCommitTest, PrewarmHotPlansLowersAndCapturesBeforeFirstRun) {
+  const pl::StepShape verify_shape =
+      Shape(pl::Phase::kVerify, {Seg(0, 0, 3, 3), Seg(1, 0, 3, 3)});
+  const pl::StepShape commit_shape{.stage = 0,
+                                   .phase = pl::Phase::kCommit,
+                                   .segments = {{.slot = 0,
+                                                 .rows = 3,
+                                                 .past = 0,
+                                                 .read_cells = kContext,
+                                                 .want_head = false}},
+                                   .row_invariant = false};
+  const pl::StepShape decode_shape = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)});
+  const std::array<en::ModelRunner::PrewarmItem, 3> items{{
+      {.shape = verify_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kFull},
+      {.shape = commit_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kFull},
+      {.shape = decode_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kBody},
+  }};
+  const auto report = runner_->PrewarmHotPlans(items);
+  EXPECT_EQ(report.planned, 3U);
+  EXPECT_EQ(report.captured, 3U);
+  EXPECT_EQ(report.skipped, 0U);
+  EXPECT_EQ(runner_->plans().graphs(), 3U);
+  EXPECT_EQ(runner_->share_stats().refused, 0U);
+  EXPECT_TRUE(runner_->coverage().first_violation.empty());
+
+  // Idempotent on repeat.
+  const auto again = runner_->PrewarmHotPlans(items);
+  EXPECT_EQ(again.planned, 0U);
+  EXPECT_EQ(again.captured, 0U);
+
+  // First Verify() immediately replays the pre-captured graph.
+  auto v1 = Verify();
+  ASSERT_TRUE(v1) << v1.error().what;
+  EXPECT_EQ(v1->path, en::RunPath::kReplayed);
+  EXPECT_EQ(runner_->graph_stats().replayed, 1U);
+  EXPECT_EQ(runner_->graph_stats().captured, 0U);
+}
+
+TEST_F(ComponentCommitTest, PrewarmHotPlansRespectsHostFloorHeadroom) {
+  node_.SetHostFloor(0);
+  const pl::StepShape verify_shape =
+      Shape(pl::Phase::kVerify, {Seg(0, 0, 3, 3), Seg(1, 0, 3, 3)});
+  const std::array<en::ModelRunner::PrewarmItem, 1> items{{
+      {.shape = verify_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kFull},
+  }};
+  const auto report = runner_->PrewarmHotPlans(items);
+  EXPECT_EQ(report.captured, 0U);
+  EXPECT_GE(report.skipped, 1U);
+}
+
 // A runner with one paged row table (a PLE-style gathered weight) over a
 // published v1 artifact.
 class RowTableRunnerTest : public ModelRunnerTest {

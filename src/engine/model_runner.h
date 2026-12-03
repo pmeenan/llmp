@@ -689,6 +689,34 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // Plans across slots on or off for plans made from now on (plans already
   // made are kept; DropPlans drops them), between jobs.
   void set_share_plans(bool on);
+  bool has_commit_places(std::uint16_t stage) const {
+    return stage < commit_places_.size() && !commit_places_[stage].empty();
+  }
+  bool can_batch_commit(std::uint16_t stage) const { return CanBatchCommit(stage); }
+
+  struct PrewarmItem {
+    planner::StepShape shape;
+    // Which graph variant to pre-capture (when graphs are enabled and the
+    // program is capturable and non-routed):
+    //   kNone: lower/bind plan only (populates plans_ and shared_)
+    //   kFull: capture entry->runs[0] with staged input copies + output copies
+    //          (or commit staging for Phase::kCommit)
+    //   kBody: capture entry->runs[1] with empty inputs/outputs (used by
+    //          RunChainedDraft)
+    enum class Capture : std::uint8_t { kNone, kFull, kBody };
+    Capture capture = Capture::kNone;
+  };
+  struct PrewarmReport {
+    std::uint32_t planned = 0;
+    std::uint32_t captured = 0;
+    std::uint32_t skipped = 0;
+    double seconds = 0;
+    std::string first_skip;
+  };
+  // Post-bind startup prewarm: lowers and optionally pre-captures a small set
+  // of canonical hot shapes within plan_floor_bytes_ and the node's host floor
+  // headroom (never triggering reclaims or touching device memory).
+  PrewarmReport PrewarmHotPlans(std::span<const PrewarmItem> items);
   // After Setup: every greedy target step it measured keeps the head logits
   // its device choices came from, so a step's HeadRowReadback can read any
   // of its greedy owners' rows (into staging that holds one).

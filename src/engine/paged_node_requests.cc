@@ -1196,6 +1196,21 @@ bool PagedNode::CanSubmitDirect(std::uint32_t stream, const catalog::Closure& cl
   });
 }
 
+std::expected<providers::NativeStream, std::string> PagedNode::StreamSubmission(
+    std::uint32_t stream) const {
+  if (execution_ == nullptr || torn_down_) {
+    return Error("node execution provider is not active");
+  }
+  if (stream >= streams_.size()) {
+    return Error(std::format("stream {} does not exist", stream));
+  }
+  const auto native = execution_->Submission(streams_[stream]);
+  if (!native) {
+    return Error(native.error().detail);
+  }
+  return *native;
+}
+
 std::expected<PagedNode::PendingJob, std::string> PagedNode::SubmitDirectJob(
     const catalog::Closure& closure, sc::DeviceJob job, std::string_view what,
     std::uint32_t stream) {
