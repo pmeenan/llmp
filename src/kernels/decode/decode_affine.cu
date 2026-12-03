@@ -8208,7 +8208,11 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
     } else {
       float* const dst = a.y + (static_cast<std::uint64_t>(row) * a.y_stride) + col;
       if ((col + 1U < a.outputs) && ((reinterpret_cast<std::uintptr_t>(dst) & 7U) == 0U)) {
-        *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+        if (a.rows >= 512U) {
+          __stcs(reinterpret_cast<float2*>(dst), make_float2(v0, v1));
+        } else {
+          *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+        }
       } else {
         dst[0] = v0;
         if (col + 1U < a.outputs) dst[1] = v1;
@@ -8316,7 +8320,7 @@ template <int kTileM, int kNWarps, int kKWarps, bool kGrp32, bool kBf16In, bool 
 __global__ void __launch_bounds__(128, 4) AffineQmmVec256Kernel(const Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   DecodePdlSync();
-  constexpr int kMt = kTileM / 8;
+  constexpr int kMt = (kTileM + 7) / 8;
   constexpr int kBN = kNWarps * 16;
   constexpr int kWSlots = kGlu ? 32 : 16;
   constexpr int kSubG = kGrp32 ? 4 : 2;
@@ -8632,15 +8636,21 @@ __global__ void __launch_bounds__(128, 4) AffineQmmVec256Kernel(const Args a) {
 #pragma unroll
     for (int mt = 0; mt < kMt; ++mt) {
       const std::uint32_t t0 = (static_cast<std::uint32_t>(mt) * 8U) + (2U * q);
-      sm.red[wk][t0][g] = acc0[mt][0];
-      sm.red[wk][t0 + 1U][g] = acc0[mt][1];
-      sm.red[wk][t0][g + 8U] = acc0[mt][2];
-      sm.red[wk][t0 + 1U][g + 8U] = acc0[mt][3];
-      if constexpr (kGlu) {
-        sm.red[wk][t0][16U + g] = acc1[mt][0];
-        sm.red[wk][t0 + 1U][16U + g] = acc1[mt][1];
-        sm.red[wk][t0][24U + g] = acc1[mt][2];
-        sm.red[wk][t0 + 1U][24U + g] = acc1[mt][3];
+      if (t0 < static_cast<std::uint32_t>(kTileM)) {
+        sm.red[wk][t0][g] = acc0[mt][0];
+        sm.red[wk][t0][g + 8U] = acc0[mt][2];
+        if constexpr (kGlu) {
+          sm.red[wk][t0][16U + g] = acc1[mt][0];
+          sm.red[wk][t0][24U + g] = acc1[mt][2];
+        }
+      }
+      if (t0 + 1U < static_cast<std::uint32_t>(kTileM)) {
+        sm.red[wk][t0 + 1U][g] = acc0[mt][1];
+        sm.red[wk][t0 + 1U][g + 8U] = acc0[mt][3];
+        if constexpr (kGlu) {
+          sm.red[wk][t0 + 1U][16U + g] = acc1[mt][1];
+          sm.red[wk][t0 + 1U][24U + g] = acc1[mt][3];
+        }
       }
     }
     __syncthreads();
@@ -8697,7 +8707,7 @@ template <int kTileM, bool kGrp32>
 __global__ void __launch_bounds__(128, 4) AffineQmmVec256MultiKernel(const MultiArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   DecodePdlSync();
-  constexpr int kMt = kTileM / 8;
+  constexpr int kMt = (kTileM + 7) / 8;
   constexpr int kSubG = kGrp32 ? 4 : 2;
   __shared__ __align__(16) std::uint32_t x_smem[2][kTileM][kQmmVec256XStride];
   __shared__ __align__(16) float x_sum[2][kSubG][kTileM];
@@ -8928,6 +8938,10 @@ bool TryLaunchAffineQmmSmallMBf16Io(const Args& a, cudaStream_t s) {
     const std::uint32_t n_tiles = Blocks(a.outputs, 16U);
     const std::uint32_t cluster = AffineQmmSplitKCluster(n_tiles, total_steps, device);
     const dim3 grid(n_tiles, cluster);
+    if (a.rows <= 4U) {
+      return AffineLaunch<128U>(AffineQmmVec256Kernel<4, 1, 4, kGrp32, true, kBf16Out, false>, grid,
+                                0U, s, cluster, a);
+    }
     if (a.rows <= 8U) {
       return AffineLaunch<128U>(AffineQmmVec256Kernel<8, 1, 4, kGrp32, true, kBf16Out, false>, grid,
                                 0U, s, cluster, a);
@@ -8936,6 +8950,10 @@ bool TryLaunchAffineQmmSmallMBf16Io(const Args& a, cudaStream_t s) {
                               0U, s, cluster, a);
   }
   const dim3 grid(Blocks(a.outputs, 64U));
+  if (a.rows <= 4U) {
+    return AffineLaunch<128U>(AffineQmmVec256Kernel<4, 4, 1, kGrp32, true, kBf16Out, false>, grid,
+                              0U, s, 1U, a);
+  }
   if (a.rows <= 8U) {
     return AffineLaunch<128U>(AffineQmmVec256Kernel<8, 4, 1, kGrp32, true, kBf16Out, false>, grid,
                               0U, s, 1U, a);
@@ -8966,13 +8984,20 @@ bool TryLaunchAffineQmmSmallM(const Args& a, Stream stream) {
   }
   auto* const s = static_cast<cudaStream_t>(stream);
   const std::uint32_t total_steps = ((a.w.k >> 6U) + 1U) >> 1U;
+  const std::uint32_t n64 = Blocks(a.outputs, 64U);
   const bool use_splitk =
-      kGlu || (device.sms > 0 && Blocks(a.outputs, 64U) < static_cast<std::uint32_t>(device.sms) &&
-               a.w.k >= 4096U);
+      kGlu || (device.sms > 0 && n64 < static_cast<std::uint32_t>(device.sms) &&
+               (a.w.k >= 4096U || (n64 <= 16U && a.w.k >= 2048U)));
   if (use_splitk) {
     const std::uint32_t n_tiles = Blocks(a.outputs, 16U);
     const std::uint32_t cluster = AffineQmmSplitKCluster(n_tiles, total_steps, device);
     const dim3 grid(n_tiles, cluster);
+    if (a.rows <= 4U) {
+      return grp32 ? AffineLaunch<128U>(AffineQmmVec256Kernel<4, 1, 4, true, false, false, kGlu>,
+                                        grid, 0U, s, cluster, a)
+                   : AffineLaunch<128U>(AffineQmmVec256Kernel<4, 1, 4, false, false, false, kGlu>,
+                                        grid, 0U, s, cluster, a);
+    }
     if (a.rows <= 8U) {
       return grp32 ? AffineLaunch<128U>(AffineQmmVec256Kernel<8, 1, 4, true, false, false, kGlu>,
                                         grid, 0U, s, cluster, a)
@@ -8984,7 +9009,13 @@ bool TryLaunchAffineQmmSmallM(const Args& a, Stream stream) {
                  : AffineLaunch<128U>(AffineQmmVec256Kernel<16, 1, 4, false, false, false, kGlu>,
                                       grid, 0U, s, cluster, a);
   }
-  const dim3 grid(Blocks(a.outputs, 64U));
+  const dim3 grid(n64);
+  if (a.rows <= 4U) {
+    return grp32 ? AffineLaunch<128U>(AffineQmmVec256Kernel<4, 4, 1, true, false, false, false>,
+                                      grid, 0U, s, 1U, a)
+                 : AffineLaunch<128U>(AffineQmmVec256Kernel<4, 4, 1, false, false, false, false>,
+                                      grid, 0U, s, 1U, a);
+  }
   if (a.rows <= 8U) {
     return grp32 ? AffineLaunch<128U>(AffineQmmVec256Kernel<8, 4, 1, true, false, false, false>,
                                       grid, 0U, s, 1U, a)
@@ -9017,6 +9048,12 @@ bool TryLaunchAffineQmmSmallMMulti(const MultiArgs& a, const AffineDevice& devic
   }
   if (total_tiles == 0U) return false;
   if (a.rows > 4U && total_codes < AffineL2WorkingSetBytes(device)) return false;
+  if (a.rows <= 4U) {
+    return grp32 ? AffineLaunch<128U>(AffineQmmVec256MultiKernel<4, true>, dim3(total_tiles), 0U, s,
+                                      1U, a)
+                 : AffineLaunch<128U>(AffineQmmVec256MultiKernel<4, false>, dim3(total_tiles), 0U,
+                                      s, 1U, a);
+  }
   if (a.rows <= 8U) {
     return grp32 ? AffineLaunch<128U>(AffineQmmVec256MultiKernel<8, true>, dim3(total_tiles), 0U, s,
                                       1U, a)
@@ -9334,48 +9371,131 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
   __syncthreads();
 
   // Epilogue: 100% bit-identical to AffineDensePipeKernel(kBf16Out=true) + HcMixBf16Kernel.
-  const std::uint32_t col = c0 + (wn * 8U) + (q * 2U);
+  // Stage BF16 gate pairs through dense_smem (kBM * 4 * 16 * 4 = 32768 B <= 43008 B) so
+  // each warp reads xn_bf16 and writes y_bf16 in contiguous 64-byte row bursts (8 threads x 8B)
+  // instead of 16-byte strided fragments (2x DRAM sector efficiency on 168 MB xn_bf16 + 42 MB y).
+  auto* const gate_smem = reinterpret_cast<std::uint32_t*>(dense_smem);
+  const std::uint32_t col_pair = (wn * 4U) + q;  // 0..15 (each holds 2 BF16 cols)
+#pragma unroll
+  for (int mt = 0; mt < kMt; ++mt) {
+    const std::uint32_t lr0 = (wm * static_cast<std::uint32_t>(kBM / 2)) +
+                              (static_cast<std::uint32_t>(mt) * 16U) + g;
+    const std::uint32_t lr1 = lr0 + 8U;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      gate_smem[((lr0 * 4U) + static_cast<std::uint32_t>(k)) * 16U + col_pair] =
+          PackBf16PairF32(c[mt][k][0], c[mt][k][1]);
+      gate_smem[((lr1 * 4U) + static_cast<std::uint32_t>(k)) * 16U + col_pair] =
+          PackBf16PairF32(c[mt][k][2], c[mt][k][3]);
+    }
+  }
+  __syncthreads();
+
+  const std::uint32_t col_chunk = tid & 7U;      // 0..7 (4 cols/thread -> 32 cols = 64B/row)
+  const std::uint32_t row_in_pass = tid >> 3U;   // 0..31
+  const std::uint32_t col = c0 + (col_chunk * 4U);
   if (col < width) {
     const auto* const xn_bf16 = static_cast<const __nv_bfloat16*>(a.hc_normed);
-    auto emit_row = [&](std::uint32_t row, int mt, int lo_idx, int hi_idx) {
-      if (row >= a.rows) return;
+    const bool full4 = (col + 3U < width) &&
+                       ((reinterpret_cast<std::uintptr_t>(xn_bf16) & 7U) == 0U) &&
+                       ((width & 3U) == 0U);
+    const bool y_aligned =
+        kBf16Out ? (((reinterpret_cast<std::uintptr_t>(a.y_bf16) & 7U) == 0U) &&
+                    ((a.y_stride & 3U) == 0U))
+                 : (((reinterpret_cast<std::uintptr_t>(a.y) & 15U) == 0U) &&
+                    ((a.y_stride & 3U) == 0U));
+#pragma unroll
+    for (int pass = 0; pass < kBM / 32; ++pass) {
+      const std::uint32_t lr = (static_cast<std::uint32_t>(pass) * 32U) + row_in_pass;
+      const std::uint32_t row = m0 + lr;
+      if (row >= a.rows) continue;
       const std::uint64_t xn_base = (static_cast<std::uint64_t>(row) * 4ULL * width) + col;
-      std::uint32_t xn_raw[4];
+      if (full4) {
+        uint2 xn_raw[4];
 #pragma unroll
-      for (int k = 0; k < 4; ++k) {
-        xn_raw[k] = __ldg(reinterpret_cast<const std::uint32_t*>(
-            xn_bf16 + xn_base + (static_cast<std::uint64_t>(k) * width)));
-      }
-      float acc0 = 0.0f;
-      float acc1 = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+          xn_raw[k] = __ldcs(reinterpret_cast<const uint2*>(
+              xn_bf16 + xn_base + (static_cast<std::uint64_t>(k) * width)));
+        }
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
 #pragma unroll
-      for (int k = 0; k < 4; ++k) {
-        const __nv_bfloat162 g_b2 =
-            __float22bfloat162_rn(make_float2(c[mt][k][lo_idx], c[mt][k][hi_idx]));
-        const float2 g_f2 = __bfloat1622float2(g_b2);
-        __nv_bfloat162 n_b2;
-        std::memcpy(&n_b2, &xn_raw[k], sizeof(n_b2));
-        const float2 n_f2 = __bfloat1622float2(n_b2);
-        acc0 = fmaf(n_f2.x, GgmlFastSigmoid(g_f2.x), acc0);
-        acc1 = fmaf(n_f2.y, GgmlFastSigmoid(g_f2.y), acc1);
-      }
-      acc0 *= 0.25f;
-      acc1 *= 0.25f;
-      if constexpr (kBf16Out) {
-        auto* const dst = static_cast<__nv_bfloat16*>(a.y_bf16) +
-                          (static_cast<std::uint64_t>(row) * a.y_stride) + col;
-        *reinterpret_cast<std::uint32_t*>(dst) = PackBf16PairF32(acc0, acc1);
+        for (int k = 0; k < 4; ++k) {
+          const std::uint32_t g_off = ((lr * 4U) + static_cast<std::uint32_t>(k)) * 16U +
+                                      (col_chunk * 2U);
+          const std::uint32_t g01 = gate_smem[g_off];
+          const std::uint32_t g23 = gate_smem[g_off + 1U];
+          __nv_bfloat162 gb01, gb23, nb01, nb23;
+          std::memcpy(&gb01, &g01, sizeof(gb01));
+          std::memcpy(&gb23, &g23, sizeof(gb23));
+          std::memcpy(&nb01, &xn_raw[k].x, sizeof(nb01));
+          std::memcpy(&nb23, &xn_raw[k].y, sizeof(nb23));
+          const float2 gf01 = __bfloat1622float2(gb01);
+          const float2 gf23 = __bfloat1622float2(gb23);
+          const float2 nf01 = __bfloat1622float2(nb01);
+          const float2 nf23 = __bfloat1622float2(nb23);
+          acc0 = fmaf(nf01.x, GgmlFastSigmoid(gf01.x), acc0);
+          acc1 = fmaf(nf01.y, GgmlFastSigmoid(gf01.y), acc1);
+          acc2 = fmaf(nf23.x, GgmlFastSigmoid(gf23.x), acc2);
+          acc3 = fmaf(nf23.y, GgmlFastSigmoid(gf23.y), acc3);
+        }
+        acc0 *= 0.25f;
+        acc1 *= 0.25f;
+        acc2 *= 0.25f;
+        acc3 *= 0.25f;
+        if constexpr (kBf16Out) {
+          auto* const dst = static_cast<__nv_bfloat16*>(a.y_bf16) +
+                            (static_cast<std::uint64_t>(row) * a.y_stride) + col;
+          if (y_aligned) {
+            const uint2 out_v =
+                make_uint2(PackBf16PairF32(acc0, acc1), PackBf16PairF32(acc2, acc3));
+            __stcs(reinterpret_cast<uint2*>(dst), out_v);
+          } else {
+            dst[0] = FromFloat<__nv_bfloat16>(acc0);
+            dst[1] = FromFloat<__nv_bfloat16>(acc1);
+            dst[2] = FromFloat<__nv_bfloat16>(acc2);
+            dst[3] = FromFloat<__nv_bfloat16>(acc3);
+          }
+        } else {
+          float* const dst = a.y + (static_cast<std::uint64_t>(row) * a.y_stride) + col;
+          const float4 out_v = make_float4(acc0, acc1, acc2, acc3);
+          if (y_aligned) {
+            __stcs(reinterpret_cast<float4*>(dst), out_v);
+          } else {
+            dst[0] = acc0;
+            dst[1] = acc1;
+            dst[2] = acc2;
+            dst[3] = acc3;
+          }
+        }
       } else {
-        float* const dst = a.y + (static_cast<std::uint64_t>(row) * a.y_stride) + col;
-        *reinterpret_cast<float2*>(dst) = make_float2(acc0, acc1);
-      }
-    };
+        for (std::uint32_t j = 0U; j < 4U && (col + j) < width; ++j) {
+          float acc = 0.0f;
 #pragma unroll
-    for (int mt = 0; mt < kMt; ++mt) {
-      const std::uint32_t r0 = m0 + (wm * static_cast<std::uint32_t>(kBM / 2)) +
-                               (static_cast<std::uint32_t>(mt) * 16U) + g;
-      emit_row(r0, mt, 0, 1);
-      emit_row(r0 + 8U, mt, 2, 3);
+          for (int k = 0; k < 4; ++k) {
+            const std::uint32_t g_pair =
+                gate_smem[((lr * 4U) + static_cast<std::uint32_t>(k)) * 16U +
+                          (col_chunk * 2U) + (j >> 1U)];
+            const std::uint16_t g16 =
+                static_cast<std::uint16_t>((j & 1U) != 0U ? (g_pair >> 16U) : (g_pair & 0xFFFFU));
+            __nv_bfloat16 gb;
+            std::memcpy(&gb, &g16, sizeof(gb));
+            const float gf = __bfloat162float(gb);
+            const float nf = __bfloat162float(
+                __ldg(xn_bf16 + xn_base + (static_cast<std::uint64_t>(k) * width) + j));
+            acc = fmaf(nf, GgmlFastSigmoid(gf), acc);
+          }
+          acc *= 0.25f;
+          if constexpr (kBf16Out) {
+            static_cast<__nv_bfloat16*>(a.y_bf16)[(static_cast<std::uint64_t>(row) * a.y_stride) +
+                                                  col + j] = FromFloat<__nv_bfloat16>(acc);
+          } else {
+            a.y[(static_cast<std::uint64_t>(row) * a.y_stride) + col + j] = acc;
+          }
+        }
+      }
     }
   }
 #else

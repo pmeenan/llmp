@@ -3680,7 +3680,11 @@ __global__ void __launch_bounds__(1024, 1)
   float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   if constexpr (kCombine) {
     if (live) {
-      o = out[(t * w4) + c4];
+      if constexpr (!kPrefetch) {
+        o = __ldcs(&out[(t * w4) + c4]);
+      } else {
+        o = out[(t * w4) + c4];
+      }
     }
   }
 #pragma unroll
@@ -3693,7 +3697,11 @@ __global__ void __launch_bounds__(1024, 1)
     // LPDDR5X read/write bus-turnaround bubbles on long-prompt prefill.
 #pragma unroll
     for (int k = 0; k < kHc; ++k) {
-      v[k] = x[row + (static_cast<std::int64_t>(k) * w4) + c4];
+      if constexpr (!kPrefetch) {
+        v[k] = __ldcs(&x[row + (static_cast<std::int64_t>(k) * w4) + c4]);
+      } else {
+        v[k] = x[row + (static_cast<std::int64_t>(k) * w4) + c4];
+      }
     }
     if constexpr (kCombine) {
 #pragma unroll
@@ -3727,7 +3735,12 @@ __global__ void __launch_bounds__(1024, 1)
       const float4 w = norm[(static_cast<std::int64_t>(k) * w4) + c4];
       const float4 xn =
           make_float4(s * v[k].x * w.x, s * v[k].y * w.y, s * v[k].z * w.z, s * v[k].w * w.w);
-      normed[row + (static_cast<std::int64_t>(k) * w4) + c4] = ToBf16x4(xn);
+      const uint2 xn_bf16 = ToBf16x4(xn);
+      if constexpr (!kPrefetch) {
+        __stcs(&normed[row + (static_cast<std::int64_t>(k) * w4) + c4], xn_bf16);
+      } else {
+        normed[row + (static_cast<std::int64_t>(k) * w4) + c4] = xn_bf16;
+      }
       const int col = (k * width) + col_base;
       if constexpr (kInjectMode == HcFastInject::kBf16) {
         const auto* bf = reinterpret_cast<const uint2*>(inject_q.codes);
@@ -3738,12 +3751,13 @@ __global__ void __launch_bounds__(1024, 1)
           dots[m] += Dot4(xn, Bf16x4(__ldg(bf + at)));
         }
       } else if constexpr (kInjectMode == HcFastInject::kMlx4Bf16) {
-        const int g = col >> inject_q.group_shift;
-        const std::int64_t g2 = static_cast<std::int64_t>(g) * 2;
-        const int c_off = col >> 1;
+        const std::uint32_t g2 = static_cast<std::uint32_t>(col >> inject_q.group_shift) * 2U;
+        const std::uint32_t c_off = static_cast<std::uint32_t>(col) >> 1U;
+        const std::uint32_t s_stride = static_cast<std::uint32_t>(inject_q.scale_row_bytes);
+        const std::uint32_t c_stride = static_cast<std::uint32_t>(inject_q.code_row_bytes);
 #pragma unroll
         for (int m = 0; m < kHc; ++m) {
-          const std::int64_t goff = (static_cast<std::int64_t>(m) * inject_q.scale_row_bytes) + g2;
+          const std::uint32_t goff = (static_cast<std::uint32_t>(m) * s_stride) + g2;
           const float sc = __uint_as_float(
               static_cast<std::uint32_t>(
                   __ldg(reinterpret_cast<const std::uint16_t*>(inject_q.scales + goff)))
@@ -3752,8 +3766,7 @@ __global__ void __launch_bounds__(1024, 1)
               static_cast<std::uint32_t>(
                   __ldg(reinterpret_cast<const std::uint16_t*>(inject_q.aux + goff)))
               << 16U);
-          const auto* p =
-              inject_q.codes + (static_cast<std::int64_t>(m) * inject_q.code_row_bytes) + c_off;
+          const auto* p = inject_q.codes + (static_cast<std::uint32_t>(m) * c_stride) + c_off;
           const std::uint32_t packed = __ldg(reinterpret_cast<const std::uint16_t*>(p));
           const float4 iw = make_float4(fmaf(sc, static_cast<float>(packed & 15U), bi),
                                         fmaf(sc, static_cast<float>((packed >> 4U) & 15U), bi),
