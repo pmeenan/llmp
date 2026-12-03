@@ -279,7 +279,8 @@ int Run(std::span<const std::string_view> args, std::FILE* log, ServeFunction se
     if (loaded->models.empty()) {
       Log(log, "the configuration names no models ([models.<name>], D-096)");
     }
-    return PrintSettings(*loaded, options->command.json, stdout, log);
+    return PrintSettings(*loaded, options->command.json, stdout, log,
+                         providers::DeviceL2CacheBytes("/"));
   }
   auto started = Start(*options, log);
   if (!started) {

@@ -296,15 +296,23 @@ using StartupArtifactFunder =
 std::uint64_t PrefillScratchBound(const spec::ModelSpec& spec, std::uint32_t context,
                                   std::uint32_t chunk_rows);
 
-// Dynamically derives the prompt prefill chunk size from `spec`, `context`, and
-// `free_workspace_budget` (0 = unbounded), combining:
+// Dynamically derives the prompt prefill chunk size from `spec`, `context`,
+// `free_workspace_budget` (0 = unbounded), and `l2_cache_bytes` (0 = unknown),
+// combining:
 //   (a) MoE saturation target: bit_ceil(clamp(128 * E / U, 2048, 8192)) for MoE
 //       with E/U > 16, else 4096;
-//   (b) 32-bit mask/score plane cap (StagePrefillRows / INT32_MAX, RE-037);
-//   (c) largest power-of-2 <= min(chunk_sat, chunk_plane, context) whose
+//   (b) MoE L2 combine-buffer cap (when experts > 1, l2_cache_bytes > 0, and
+//       hidden > 0): keeps the hot [chunk, hidden] BF16 combine buffer within
+//       <= 2 * l2_cache_bytes (<= 2 L2 passes in LaunchAffineGroupedCombine),
+//       floored to a power of 2 and clamped to a compute-saturation floor >= 1024.
+//       Dense models (experts <= 1) have no MoE atomic combine buffer and are
+//       not clamped by this bound;
+//   (c) 32-bit mask/score plane cap (StagePrefillRows / INT32_MAX, RE-037);
+//   (d) largest power-of-2 <= min(chunk_sat, l2_cap, chunk_plane, context) whose
 //       PrefillScratchBound <= free_workspace_budget.
 std::uint32_t DerivePrefillChunk(const spec::ModelSpec& spec, std::uint32_t context,
-                                 std::uint64_t free_workspace_budget = 0);
+                                 std::uint64_t free_workspace_budget = 0,
+                                 std::uint64_t l2_cache_bytes = 0);
 
 // The facts of a configured model's artifact and drafter: both opened as
 // OpenInstalled does, their stored specs and admissions read once.
@@ -530,7 +538,8 @@ bool Mxfp8Activations(const Setting<std::string>& choice, bool drafter_stage, bo
 std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEntry& entry,
                                                           const ArtifactFacts& facts,
                                                           const Calibration* calibration,
-                                                          bool plain, bool trained_max = false);
+                                                          bool plain, bool trained_max = false,
+                                                          std::uint64_t l2_cache_bytes = 0);
 
 // An architecture's serving recipe (its mapping's; spec/mapping.h); null:
 // none is served.
@@ -557,7 +566,8 @@ std::expected<void, std::string> ResolveReasoning(ModelSettings& settings,
 // running service's settings can be listed beside it) and creates no
 // device context. Returns the process's exit status: 1 if any model's
 // could not be.
-int PrintSettings(const config::NodeConfig& config, bool json, std::FILE* out, std::FILE* log);
+int PrintSettings(const config::NodeConfig& config, bool json, std::FILE* out, std::FILE* log,
+                  std::uint64_t l2_cache_bytes = 0);
 
 }  // namespace llmp::runtime
 

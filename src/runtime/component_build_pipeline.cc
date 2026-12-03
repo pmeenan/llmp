@@ -22,6 +22,7 @@
 #include "engine/paged_weights.h"
 #include "ir/op.h"
 #include "planner/policy.h"
+#include "providers/device_runtime.h"
 #include "runtime/audio_input.h"
 #include "runtime/component_admission.h"
 #include "runtime/component_build_vision.h"
@@ -223,8 +224,10 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
           ctx = std::min<std::int64_t>(ctx, static_cast<std::int64_t>(*facts->trained_context));
         token.overrides["context"] = ctx;
       }
-      auto settings =
-          ResolveSettings(token, *facts, nullptr, options.plain, options.trained_max_context);
+      const auto dev_facts = providers::QueryDeviceFacts(node.device_ordinal());
+      const std::uint64_t dev_l2_bytes = dev_facts ? dev_facts->l2_cache_bytes : 0U;
+      auto settings = ResolveSettings(token, *facts, nullptr, options.plain,
+                                      options.trained_max_context, dev_l2_bytes);
       if (!settings) return Error(std::format("the token stage: {}", settings.error()));
       // A tap edge reads the token stage's hidden rows: its hidden prompt
       // chunks are measured at setup.

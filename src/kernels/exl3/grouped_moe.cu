@@ -309,7 +309,7 @@ std::string Check(const Operands& o) {
       o.experts > kMaxExperts || o.used < 1 || o.tokens < 1 || pairs > INT32_MAX ||
       (o.x_lanes != 1 && o.x_lanes != o.used) ||
       o.ids_stride < static_cast<std::uint64_t>(o.used) || o.batch < 1 || o.batch > o.experts ||
-      o.batch != BatchExperts(o.experts, o.k, o.n) || o.reconstruct == nullptr)
+      o.batch != BatchExperts(o.experts, o.k, o.n, o.l2_bytes) || o.reconstruct == nullptr)
     return std::format("grouped EXL3 MoE: k {} n {} experts {} used {} tokens {} lanes {} batch {}",
                        o.k, o.n, o.experts, o.used, o.tokens, o.x_lanes, o.batch);
   // CUTLASS's GemmCoord and the kernels index rows by int: a sorted row's elements must fit.

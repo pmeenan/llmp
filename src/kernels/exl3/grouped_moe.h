@@ -39,20 +39,22 @@
 namespace llmp::kernels::exl3::grouped {
 
 inline constexpr std::uint64_t kAlign = 256;
-// The reconstructed weights of one batch are bounded by this many bytes
-// (L2-resident on GB10's 24 MiB L2; unless one expert alone is larger: then
-// one expert a batch).
+// Fallback bound for the reconstructed weights of one batch when device L2
+// size is unknown (2/3 of 24 MiB = 16 MiB on GB10; at runtime BatchExperts
+// scales this to 2/3 of the queried device L2 cache size).
 inline constexpr std::uint64_t kWeightBatchBytes = 16ULL << 20;
 inline constexpr int kMaxExperts = 4096;
 
 constexpr std::uint64_t AlignUp(std::uint64_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 
-// Experts a reconstruction batch: as few equal batches as kWeightBatchBytes allows.
-constexpr int BatchExperts(int experts, int k, int n) {
+// Experts a reconstruction batch: as few equal batches as the L2 weight budget
+// allows (2/3 of l2_bytes when known, else kWeightBatchBytes; at least 1).
+constexpr int BatchExperts(int experts, int k, int n, std::uint64_t l2_bytes = 0) {
+  const std::uint64_t budget = l2_bytes > 0U ? (l2_bytes * 2U) / 3U : kWeightBatchBytes;
   const std::uint64_t one = static_cast<std::uint64_t>(k) * static_cast<std::uint64_t>(n) * 2U;
   std::uint64_t fit = 1;
-  if (one != 0 && kWeightBatchBytes / one >= 1) {
-    fit = kWeightBatchBytes / one;
+  if (one != 0 && budget / one >= 1) {
+    fit = budget / one;
   }
   const auto e = static_cast<std::uint64_t>(experts < 1 ? 1 : experts);
   const std::uint64_t batches = (e + fit - 1) / fit;
@@ -101,7 +103,8 @@ struct Operands {
   bool x_f32 = true;
   std::uint64_t y = 0;  // [n, used, tokens], F32 or F16, packed
   bool y_f32 = true;
-  int batch = 0;              // BatchExperts(experts, k, n)
+  int batch = 0;  // BatchExperts(experts, k, n, l2_bytes)
+  std::uint64_t l2_bytes = 0;
   std::uint64_t scratch = 0;  // ScratchLayout(...).total bytes, 256-byte aligned
   std::uint64_t scratch_bytes = 0;
   const void* reconstruct = nullptr;  // reconstruct_had_batch_kernel for the weights' rate

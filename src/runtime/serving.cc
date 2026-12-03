@@ -614,6 +614,8 @@ Status Server::Start(bool snapshot) {
   // resolved before opening the device node or constructing runners. An
   // invalid model later in the list must not cause any earlier model's
   // resources to be allocated either.
+  const auto device_facts = providers::QueryDeviceFacts(node_.device_ordinal());
+  const std::uint64_t device_l2_bytes = device_facts ? device_facts->l2_cache_bytes : 0U;
   std::vector<ModelSettings> settings;
   std::vector<Llm::CalibrationRecord> calibrations;
   std::vector<std::shared_ptr<OpenedModelArtifacts>> opened_artifacts;
@@ -644,8 +646,8 @@ Status Server::Start(bool snapshot) {
     if (!entry.composition) {
       // Keyed by the settings its measurements depend on, as they resolve
       // without calibration.
-      auto uncalibrated =
-          ResolveSettings(entry, *facts, nullptr, options_.plain, options_.trained_max_context);
+      auto uncalibrated = ResolveSettings(entry, *facts, nullptr, options_.plain,
+                                          options_.trained_max_context, device_l2_bytes);
       if (!uncalibrated) {
         return Error(std::format("model {}: {}", entry.name, uncalibrated.error()));
       }
@@ -657,7 +659,7 @@ Status Server::Start(bool snapshot) {
       }
     }
     auto resolved = ResolveSettings(entry, *facts, record.known.empty() ? nullptr : &record.known,
-                                    options_.plain, options_.trained_max_context);
+                                    options_.plain, options_.trained_max_context, device_l2_bytes);
     if (!resolved) {
       return Error(std::format("model {}: {}", entry.name, resolved.error()));
     }

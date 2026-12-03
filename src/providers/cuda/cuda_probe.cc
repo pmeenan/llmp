@@ -233,4 +233,14 @@ std::string DeviceIdentity(const std::filesystem::path& root) {
                                               : std::string("unknown"));
 }
 
+std::uint64_t DeviceL2CacheBytes(const std::filesystem::path& root) {
+  const cuda::CudaFacts facts = cuda::ProbeCuda(root);
+  for (const cuda::CudaDeviceFacts& d : facts.devices) {
+    if (d.ordinal == cuda::kUsedDevice && d.error.empty() && d.l2_cache_bytes) {
+      return *d.l2_cache_bytes;
+    }
+  }
+  return 0U;
+}
+
 }  // namespace llmp::providers

@@ -142,11 +142,26 @@ std::uint32_t ChunkSaturationTarget(const ArtifactFacts::PrefillGeometry& g) {
 
 std::uint32_t DerivePrefillChunkFromGeometry(const ArtifactFacts::PrefillGeometry& g,
                                              std::uint32_t context, std::uint32_t chunk_plane,
-                                             std::uint64_t free_workspace_budget) {
+                                             std::uint64_t free_workspace_budget,
+                                             std::uint64_t l2_cache_bytes = 0) {
   if (context == 0) return 0;
   const std::uint32_t chunk_sat = ChunkSaturationTarget(g);
   const std::uint32_t plane_cap = chunk_plane != 0 ? chunk_plane : chunk_sat;
-  const std::uint32_t ceiling = std::min({chunk_sat, plane_cap, context});
+  std::uint32_t l2_cap = chunk_sat;
+  if (g.experts > 1U && l2_cache_bytes > 0U && g.hidden > 0U) {
+    // Keep the MoE hot [chunk, hidden] BF16 atomic combine buffer within
+    // <= 2 * l2_cache_bytes (<= 2 L2 passes in LaunchAffineGroupedCombine),
+    // clamped to a compute-saturation floor of 1024 rows. Dense models
+    // (experts <= 1) have no MoE atomic combine buffer and keep chunk_sat.
+    constexpr std::uint32_t kMinL2ComputeRows = 1024U;
+    const std::uint64_t l2_budget = MulSat(l2_cache_bytes, 2U);
+    const std::uint64_t row_bytes = MulSat(g.hidden, 2U);
+    const std::uint64_t fit_rows = row_bytes > 0U ? (l2_budget / row_bytes) : chunk_sat;
+    const std::uint32_t clamped_fit =
+        static_cast<std::uint32_t>(std::min<std::uint64_t>(fit_rows, UINT32_MAX));
+    l2_cap = std::max(kMinL2ComputeRows, std::bit_floor(clamped_fit));
+  }
+  const std::uint32_t ceiling = std::min({chunk_sat, plane_cap, l2_cap, context});
   if (ceiling == 0) return 1U;
   std::uint32_t chunk = std::bit_floor(ceiling);
   if (free_workspace_budget > 0) {
@@ -527,7 +542,8 @@ std::uint64_t PrefillScratchBound(const spec::ModelSpec& spec, std::uint32_t con
 }
 
 std::uint32_t DerivePrefillChunk(const spec::ModelSpec& spec, std::uint32_t context,
-                                 std::uint64_t free_workspace_budget) {
+                                 std::uint64_t free_workspace_budget,
+                                 std::uint64_t l2_cache_bytes) {
   if (spec.stages.empty() || context == 0) return 0;
   const auto g = ExtractPrefillGeometry(spec);
   const std::uint32_t chunk_sat = ChunkSaturationTarget(g);
@@ -538,7 +554,8 @@ std::uint32_t DerivePrefillChunk(const spec::ModelSpec& spec, std::uint32_t cont
       bound && *bound > 0) {
     chunk_plane = *bound;
   }
-  return DerivePrefillChunkFromGeometry(g, context, chunk_plane, free_workspace_budget);
+  return DerivePrefillChunkFromGeometry(g, context, chunk_plane, free_workspace_budget,
+                                        l2_cache_bytes);
 }
 
 std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
@@ -911,7 +928,8 @@ std::expected<ChatAssets, std::string> ReadChatAssets(const ja::Artifact& target
 std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEntry& entry,
                                                           const ArtifactFacts& facts,
                                                           const Calibration* calibration,
-                                                          bool plain, bool trained_max) {
+                                                          bool plain, bool trained_max,
+                                                          std::uint64_t l2_cache_bytes) {
   ModelSettings s;
   s.name = entry.name;
   s.architecture = facts.architecture;
@@ -1149,7 +1167,7 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   const bool dynamic_chunk = facts.prefill_geometry.valid && !bounded;
   const std::uint32_t rows = [&] {
     if (dynamic_chunk) {
-      return DerivePrefillChunkFromGeometry(facts.prefill_geometry, context, 0, 0);
+      return DerivePrefillChunkFromGeometry(facts.prefill_geometry, context, 0, 0, l2_cache_bytes);
     }
     if (deep) return recipe.deep_prefill_rows;
     if (own_rows) return recipe.prefill_rows;
@@ -1157,7 +1175,10 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   }();
   const std::string prefill_reason = [&] {
     if (dynamic_chunk) {
-      return std::string("derived from model geometry (MoE saturation, mask plane, workspace)");
+      return l2_cache_bytes > 0U
+                 ? std::string("derived from model geometry and device L2 cache (MoE saturation, "
+                               "L2 working set, mask plane, workspace)")
+                 : std::string("derived from model geometry (MoE saturation, mask plane, workspace)");
     }
     if (own_rows && bounded) {
       return std::format("bounded {} runner envelope; uncalibrated", recipe.family);
@@ -1689,7 +1710,7 @@ std::string ModelSettings::Summary() const {
 }
 
 int PrintSettings(const config::NodeConfig& config, bool json_output, std::FILE* out,
-                  std::FILE* log) {
+                  std::FILE* log, std::uint64_t l2_cache_bytes) {
   const auto say = [log](std::string_view text) {
     const std::string line = std::format("llmp-runtime: {}\n", base::Printable(text));
     (void)std::fwrite(line.data(), 1, line.size(), log);
@@ -1709,13 +1730,14 @@ int PrintSettings(const config::NodeConfig& config, bool json_output, std::FILE*
     // Its calibration as registration would read it (calibration.h).
     CalibrationRead calibration{.calibration = std::nullopt, .note = "none", .refused = false};
     if (!entry.composition) {
-      if (auto uncalibrated = ResolveSettings(entry, *facts, nullptr, /*plain=*/false)) {
+      if (auto uncalibrated = ResolveSettings(entry, *facts, nullptr, /*plain=*/false,
+                                              /*trained_max=*/false, l2_cache_bytes)) {
         calibration = ReadCalibration(config.storage.state, CalibrationKeyOf(entry, *uncalibrated));
       }
     }
     auto settings = ResolveSettings(entry, *facts,
                                     calibration.calibration ? &*calibration.calibration : nullptr,
-                                    /*plain=*/false);
+                                    /*plain=*/false, /*trained_max=*/false, l2_cache_bytes);
     if (!settings) {
       say(std::format("model {}: {}", entry.name, settings.error()));
       failed = true;

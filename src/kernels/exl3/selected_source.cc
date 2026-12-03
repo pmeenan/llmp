@@ -558,7 +558,7 @@ class Call final : public SelectedCall {
     }
     if (kind == Kind::kGrouped)
       return grouped::ScratchLayout(experts, used, tokens, k, n,
-                                    grouped::BatchExperts(experts, k, n))
+                                    grouped::BatchExperts(experts, k, n, l2_cache_bytes))
           .total;
     if (kind == Kind::kRouted) {
       const auto pairs = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
@@ -604,7 +604,7 @@ class Call final : public SelectedCall {
     if (kind == Kind::kGrouped) {
       // lazy zero, route, gather, then per batch reconstruct, arguments and the
       // GEMM, then the scatter.
-      const int batch = grouped::BatchExperts(experts, k, n);
+      const int batch = grouped::BatchExperts(experts, k, n, l2_cache_bytes);
       return 4U + (3U * static_cast<unsigned>((experts + batch - 1) / batch));
     }
     if (kind == Kind::kMulti || kind == Kind::kSibling || kind == Kind::kRouted)
@@ -869,7 +869,8 @@ class Call final : public SelectedCall {
              .x_f32 = convert_input,
              .y = Address(y),
              .y_f32 = output == Output::kF32,
-             .batch = grouped::BatchExperts(experts, k, n),
+             .batch = grouped::BatchExperts(experts, k, n, l2_cache_bytes),
+             .l2_bytes = l2_cache_bytes,
              .scratch = scratch.base,
              .scratch_bytes = scratch.bytes,
              .reconstruct = reconstruct};
@@ -1138,6 +1139,7 @@ class Call final : public SelectedCall {
   // and its heavy-expert bound (0: no heavy tier; HeavyExpertRows).
   int groups = 0;
   int heavy_rows = 0;
+  std::uint64_t l2_cache_bytes = 0;
   std::array<std::array<std::uint64_t, 3>, 3> coop_pitches{};
   TensorRef routing;
   TensorRef scale;
@@ -1833,10 +1835,11 @@ class Source final : public kernels::SelectedSource {
  public:
   Source(FrozenCache cache, std::optional<GemvCapacity> capacity,
          std::optional<PackedCapacity> defaults, bool generic = false,
-         bool device_gemv_declines = false)
+         bool device_gemv_declines = false, std::uint64_t l2_cache_bytes = 0)
       : cache_(cache),
         generic_(generic),
         device_gemv_declines_(device_gemv_declines),
+        l2_cache_bytes_(l2_cache_bytes),
         capacity_(capacity),
         defaults_(defaults),
         canonical_(exl3::Implementations()),
@@ -2377,8 +2380,10 @@ class Source final : public kernels::SelectedSource {
     const auto index = static_cast<std::size_t>(selected - declarations_.begin());
     const auto& name = canonical_[index].name;
     const auto make = [&](Kind kind) {
-      return std::make_unique<Call>(this, kind, &canonical_[index],
-                                    execution::IdentityOf(implementation));
+      auto call = std::make_unique<Call>(this, kind, &canonical_[index],
+                                         execution::IdentityOf(implementation));
+      call->l2_cache_bytes = l2_cache_bytes_;
+      return call;
     };
     if (selected->operation == ir::Primitive(ir::Op::kMatMulId)) {
       const bool grouped = implementation.name.contains(".grouped");
@@ -2980,6 +2985,7 @@ class Source final : public kernels::SelectedSource {
   FrozenCache cache_;
   bool generic_ = false;
   bool device_gemv_declines_ = false;
+  std::uint64_t l2_cache_bytes_ = 0;
   std::optional<GemvCapacity> capacity_;
   std::optional<PackedCapacity> defaults_;
   std::vector<execution::Implementation> canonical_;
@@ -3079,9 +3085,11 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Devic
     // still identify their actual device and prevent borrowing 48-SM pins.
     // O profiles respect DeviceDeclinesGemv so GB10-declined shapes (e.g.
     // 896x4864, 4864x896) route to GEMM rather than slower narrow GEMV.
-    sources.push_back(std::make_shared<Source>(cache, *gemv, std::nullopt, false, true));
+    sources.push_back(
+        std::make_shared<Source>(cache, *gemv, std::nullopt, false, true, facts->l2_cache_bytes));
   }
-  sources.push_back(std::make_shared<Source>(FrozenCache::k45O, *gemv, *packed, true));
+  sources.push_back(
+      std::make_shared<Source>(FrozenCache::k45O, *gemv, *packed, true, false, facts->l2_cache_bytes));
   return kernels::CompositeSelectedSource(std::move(sources));
 }
 

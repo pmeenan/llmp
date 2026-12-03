@@ -2156,15 +2156,57 @@ TEST(ModelSettings, DerivePrefillChunkCombinesMoeSaturationPlaneAndBudget) {
   geo_facts.prefill_geometry = {.valid = true,
                                 .experts = 512,
                                 .experts_used = 8,
-                                .hidden = 4096,
+                                .hidden = 2560,
                                 .streams = 1,
                                 .moe_hidden_x_used = 8192};
   EXPECT_EQ(Resolved(Model("q"), geo_facts).prefill_chunk.value, 8192U);
+  // (d) MoE L2 combine-buffer sizing: keeps [chunk, hidden] BF16 combine buffer
+  // within <= 2 * l2_cache_bytes (<= 2 L2 passes), floored to a power-of-2 >= 1024.
+  // Dense models (experts <= 1) have no MoE atomic combine buffer and are NOT clamped.
+  constexpr std::uint64_t kL2_6MiB = 6ULL << 20U;
+  constexpr std::uint64_t kL2_24MiB = 24ULL << 20U;
+  constexpr std::uint64_t kL2_72MiB = 72ULL << 20U;
+  // Qwen3.8-like MoE (E=512, U=8, hidden=2560): 24 MiB -> 8192 (<= 2 passes),
+  // 6 MiB -> 2048 (<= 2 passes), 72 MiB -> 8192.
+  const auto qwen_2560 = make_spec(512, 8, 2560, 1024, 262144);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(qwen_2560, 40960, 0, kL2_24MiB), 8192U);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(qwen_2560, 40960, 0, kL2_6MiB), 2048U);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(qwen_2560, 40960, 0, kL2_72MiB), 8192U);
+  // Wide-hidden MoE (DeepSeek-like, hidden=7168) on 6 MiB L2 clamps to 1024 floor.
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(ds_moe, 65536, 0, kL2_6MiB), 1024U);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(ds_moe, 65536, 0, kL2_24MiB), 2048U);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(ds_moe, 65536, 0, kL2_72MiB), 4096U);
+  // Dense models (experts == 0 or 1, including wide hidden=8192) are NOT clamped by L2.
+  const auto dense_8192 = make_spec(0, 0, 8192, 28672, 131072);
+  const auto dense_one = make_spec(1, 1, 8192, 28672, 131072);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(dense, 32768, 0, kL2_6MiB), 4096U);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(dense, 32768, 0, kL2_24MiB), 4096U);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(dense_8192, 32768, 0, kL2_6MiB), 4096U);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(dense_8192, 32768, 0, kL2_24MiB), 4096U);
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(dense_one, 32768, 0, kL2_6MiB), 4096U);
+  // Context smaller than floor still caps the chunk.
+  EXPECT_EQ(llmp::runtime::DerivePrefillChunk(qwen_2560, 512, 0, kL2_6MiB), 512U);
+  // ResolveSettings forwards device L2 cache size, while explicit overrides and
+  // calibration always take precedence.
+  const auto l2_24 = ResolveSettings(Model("q"), geo_facts, nullptr, false, false, kL2_24MiB);
+  ASSERT_TRUE(l2_24.has_value());
+  EXPECT_EQ(l2_24->prefill_chunk.value, 8192U);
+  const auto l2_6 = ResolveSettings(Model("q"), geo_facts, nullptr, false, false, kL2_6MiB);
+  ASSERT_TRUE(l2_6.has_value());
+  EXPECT_EQ(l2_6->prefill_chunk.value, 2048U);
   ModelEntry custom = Model("q");
-  custom.overrides["prefill_chunk"] = std::int64_t{1024};
-  const ModelSettings overridden = Resolved(custom, geo_facts);
-  EXPECT_EQ(overridden.prefill_chunk.value, 1024U);
-  EXPECT_EQ(overridden.prefill_chunk.source, SettingSource::kOverride);
+  custom.overrides["prefill_chunk"] = std::int64_t{8192};
+  const auto overridden_l2 = ResolveSettings(custom, geo_facts, nullptr, false, false, kL2_6MiB);
+  ASSERT_TRUE(overridden_l2.has_value());
+  EXPECT_EQ(overridden_l2->prefill_chunk.value, 8192U);
+  EXPECT_EQ(overridden_l2->prefill_chunk.source, SettingSource::kOverride);
+  Calibration cal{};
+  cal.prefill_chunk = 4096U;
+  cal.basis = "calibrated";
+  const auto calibrated_l2 = ResolveSettings(Model("q"), geo_facts, &cal, false, false, kL2_6MiB);
+  ASSERT_TRUE(calibrated_l2.has_value());
+  EXPECT_EQ(calibrated_l2->prefill_chunk.value, 4096U);
+  EXPECT_EQ(calibrated_l2->prefill_chunk.source, SettingSource::kCalibrated);
 }
 
 }  // namespace

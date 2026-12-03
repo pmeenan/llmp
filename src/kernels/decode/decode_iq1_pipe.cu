@@ -10,6 +10,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <string>
@@ -57,8 +59,35 @@ constexpr std::uint32_t Iq1DensePipeSharedBytes() {
                                     (kStages * kBN * sizeof(std::uint16_t)));
 }
 
+std::uint32_t Iq1DensePipeL2Group(std::uint32_t grid_m, std::uint32_t bm, std::uint32_t k) {
+  static std::atomic<std::uint64_t> l2_cache[16] = {};
+  std::uint64_t l2_bytes = 0;
+  int device = 0;
+  if (cudaGetDevice(&device) == cudaSuccess && device >= 0) {
+    std::uint64_t cached = device < 16 ? l2_cache[device].load(std::memory_order_relaxed) : 0U;
+    if (cached == 0U) {
+      int l2 = 0;
+      if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) != cudaSuccess || l2 < 0) {
+        l2 = 0;
+        (void)cudaGetLastError();
+      }
+      cached = static_cast<std::uint64_t>(l2) + 1U;
+      if (device < 16) l2_cache[device].store(cached, std::memory_order_relaxed);
+    }
+    l2_bytes = cached - 1U;
+  }
+  const std::uint64_t budget = l2_bytes > 0U ? (l2_bytes * 2U) / 3U : (16ULL << 20U);
+  const std::uint64_t tile_bytes = static_cast<std::uint64_t>(bm) * k * 2U;
+  const std::uint32_t from_l2 =
+      tile_bytes > 0U
+          ? static_cast<std::uint32_t>(std::min<std::uint64_t>(grid_m, budget / tile_bytes))
+          : grid_m;
+  return std::max(std::min(grid_m, 4U), from_l2);
+}
+
 template <int kBM, int kBN, int kStages, bool kBf16In>
-__global__ void __launch_bounds__(kIq1PipeThreads, 1) Iq1DensePipeKernel(const Args a) {
+__global__ void __launch_bounds__(kIq1PipeThreads, 1)
+    Iq1DensePipeKernel(const Args a, const std::uint32_t l2_group) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kMt = (kBM / 2) / 16;  // 8 (128 rows/warp) or 4 (64 rows/warp)
   constexpr int kNt = (kBN / 4) / 8;   // 4 (32 cols/warp)
@@ -79,10 +108,6 @@ __global__ void __launch_bounds__(kIq1PipeThreads, 1) Iq1DensePipeKernel(const A
   const Operand& w = a.w;
   const std::uint32_t grid_n = gridDim.x;
   const std::uint32_t grid_m = gridDim.y;
-  const std::uint32_t l2_group =
-      max(min(grid_m, 4U),
-          min(grid_m, static_cast<std::uint32_t>((16ULL << 20U) /
-                                                 (static_cast<std::uint64_t>(kBM) * w.k * 2U))));
   const std::uint32_t linear = (blockIdx.y * grid_n) + blockIdx.x;
   const std::uint32_t tiles_per_group = l2_group * grid_n;
   const std::uint32_t group_id = linear / tiles_per_group;
@@ -304,6 +329,7 @@ __global__ void __launch_bounds__(kIq1PipeThreads, 1) Iq1DensePipeKernel(const A
   }
 #else
   (void)a;
+  (void)l2_group;
 #endif
 }
 
@@ -321,7 +347,8 @@ bool LaunchIq1DensePipeInst(const Args& a, cudaStream_t s) {
   }
   const dim3 grid(Blocks(a.outputs, static_cast<std::uint32_t>(kBN)),
                   Blocks(a.rows, static_cast<std::uint32_t>(kBM)));
-  Iq1DensePipeKernel<kBM, kBN, kStages, kBf16In><<<grid, kIq1PipeThreads, smem, s>>>(a);
+  const std::uint32_t l2_group = Iq1DensePipeL2Group(grid.y, kBM, a.w.k);
+  Iq1DensePipeKernel<kBM, kBN, kStages, kBf16In><<<grid, kIq1PipeThreads, smem, s>>>(a, l2_group);
   return true;
 }
 

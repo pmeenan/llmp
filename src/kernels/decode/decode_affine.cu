@@ -3188,17 +3188,24 @@ struct AffineDevice {
   int sms = 0;
   int arch = 0;  // major * 10 + minor
   bool mma = false;
+  std::uint64_t l2_bytes = 0;
 };
 AffineDevice AffineDeviceOf() {
   // (arch << 16 | sms) + 1, negated without mma; 0 unknown
   static std::atomic<int> cache[16] = {};
+  // l2_cache_bytes + 1 (0 = uncached, 1 = unavailable/zero)
+  static std::atomic<std::uint64_t> l2_cache[16] = {};
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0) return {};
   if (device < 16) {
-    const int v = cache[device].load(std::memory_order_relaxed);
+    const int v = cache[device].load(std::memory_order_acquire);
     if (v != 0) {
       const int packed = (v > 0 ? v : -v) - 1;
-      return {.sms = packed & 0xFFFF, .arch = packed >> 16, .mma = v > 0};
+      const std::uint64_t cached_l2 = l2_cache[device].load(std::memory_order_relaxed);
+      return {.sms = packed & 0xFFFF,
+              .arch = packed >> 16,
+              .mma = v > 0,
+              .l2_bytes = cached_l2 > 0U ? cached_l2 - 1U : 0U};
     }
   }
   int sms = 0;
@@ -3209,10 +3216,45 @@ AffineDevice AffineDeviceOf() {
       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
       sms < 0 || sms > 0xFFFF)
     return {};
-  const AffineDevice d{.sms = sms, .arch = (major * 10) + minor, .mma = major >= 8};
+  int l2 = 0;
+  if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) != cudaSuccess || l2 < 0) {
+    l2 = 0;
+    (void)cudaGetLastError();
+  }
+  const AffineDevice d{.sms = sms,
+                       .arch = (major * 10) + minor,
+                       .mma = major >= 8,
+                       .l2_bytes = static_cast<std::uint64_t>(l2)};
   const int packed = ((d.arch << 16) | sms) + 1;
-  if (device < 16) cache[device].store(d.mma ? packed : -packed, std::memory_order_relaxed);
+  if (device < 16) {
+    l2_cache[device].store(d.l2_bytes + 1U, std::memory_order_relaxed);
+    cache[device].store(d.mma ? packed : -packed, std::memory_order_release);
+  }
   return d;
+}
+
+// Runtime L2-derived working-set budgets (2/3 of L2 for weight/activation swizzle
+// groups and small-M vector residency; 5/6 of L2 for atomic combine output slices).
+// On GB10 (24 MiB L2) these yield 16 MiB and 20 MiB; on RTX 3080 Ti (6 MiB L2)
+// they scale down to 4 MiB and 5 MiB.
+inline std::uint64_t AffineL2WorkingSetBytes(const AffineDevice& d) {
+  return d.l2_bytes > 0U ? (d.l2_bytes * 2U) / 3U : (16ULL << 20U);
+}
+inline std::uint64_t AffineL2AtomicSliceBytes(const AffineDevice& d) {
+  return d.l2_bytes > 0U ? (d.l2_bytes * 5U) / 6U : (20ULL << 20U);
+}
+inline std::uint64_t AffineMinWideCtas(const AffineDevice& d) {
+  return d.sms > 0 ? static_cast<std::uint64_t>(d.sms) : 48U;
+}
+inline std::uint32_t AffineDensePipeL2Group(std::uint32_t grid_m, std::uint32_t bm,
+                                            std::uint32_t k, const AffineDevice& d) {
+  const std::uint64_t tile_bytes = static_cast<std::uint64_t>(bm) * k * 2U;
+  const std::uint64_t budget = AffineL2WorkingSetBytes(d);
+  const std::uint32_t from_l2 =
+      tile_bytes > 0U
+          ? static_cast<std::uint32_t>(std::min<std::uint64_t>(grid_m, budget / tile_bytes))
+          : grid_m;
+  return std::max(std::min(grid_m, 4U), from_l2);
 }
 
 // Groups a chunk of kAffineChunk values (1, 2 or 4), or 0 (VectorKernel's).
@@ -4731,8 +4773,6 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 2)
   }
 }
 
-inline constexpr std::uint64_t kAffineBf16OffsetMnMaxCodes = 16ULL << 20U;
-
 template <bool kGlu>
 bool TryLaunchAffineBf16OffsetMn(const Args& a, Stream stream) {
   if (a.rows < 2U || a.rows > 4U || a.outputs == 0U || a.vector_path != VectorPath::kAutoRows ||
@@ -4741,7 +4781,7 @@ bool TryLaunchAffineBf16OffsetMn(const Args& a, Stream stream) {
       (reinterpret_cast<std::uintptr_t>(a.x) & 15U) != 0U || (a.x_stride & 3U) != 0U) {
     return false;
   }
-  if (AffineCodes<kGlu>(a) >= kAffineBf16OffsetMnMaxCodes) return false;
+  if (AffineCodes<kGlu>(a) >= AffineL2WorkingSetBytes(AffineDeviceOf())) return false;
   if (!AffineBf16OffsetM1WeightFits(a.w)) return false;
   if constexpr (kGlu) {
     if (!AffineBf16OffsetM1WeightFits(a.w2) || a.w2.k != a.w.k || a.w2.group != a.w.group ||
@@ -5422,7 +5462,8 @@ bool TryLaunchAffineBf16OffsetMnMulti(const MultiArgs& a, cudaStream_t s) {
     total_outputs += a.outputs[i];
     total_codes += (static_cast<std::uint64_t>(a.outputs[i]) * a.w[0].k) / 2U;
   }
-  if (total_outputs == 0U || total_codes >= kAffineBf16OffsetMnMaxCodes || (!all_g64 && !all_g32)) {
+  if (total_outputs == 0U || total_codes >= AffineL2WorkingSetBytes(AffineDeviceOf()) ||
+      (!all_g64 && !all_g32)) {
     return false;
   }
   constexpr std::uint32_t kOuts = 2U;
@@ -7739,7 +7780,7 @@ constexpr std::uint32_t AffineDensePipeSharedBytes() {
 template <int kBM, int kBN, int kStages, bool kBf16In, bool kBf16Scale, bool kBf16Out,
           bool kGlu = false, bool kZeroPoint = false>
 __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) ? 2 : 1)
-    AffineDensePipeKernel(const Args a) {
+    AffineDensePipeKernel(const Args a, const std::uint32_t l2_group) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kMt = (kBM / 2) / 16;  // 8 (128 rows/warp) or 4 (64 rows/warp)
   constexpr int kNt = (kBN / 4) / 8;   // 4 (32 cols/warp)
@@ -7763,10 +7804,6 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
   const Operand& w = a.w;
   const std::uint32_t grid_n = gridDim.x;
   const std::uint32_t grid_m = gridDim.y;
-  const std::uint32_t l2_group =
-      max(min(grid_m, 4U),
-          min(grid_m, static_cast<std::uint32_t>((16ULL << 20U) /
-                                                 (static_cast<std::uint64_t>(kBM) * w.k * 2U))));
   const std::uint32_t linear = (blockIdx.y * grid_n) + blockIdx.x;
   const std::uint32_t tiles_per_group = l2_group * grid_n;
   const std::uint32_t group_id = linear / tiles_per_group;
@@ -8216,6 +8253,7 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
   }
 #else
   (void)a;
+  (void)l2_group;
 #endif
 }
 
@@ -8978,7 +9016,7 @@ bool TryLaunchAffineQmmSmallMMulti(const MultiArgs& a, const AffineDevice& devic
     total_codes += (static_cast<std::uint64_t>(a.outputs[i]) * a.w[0].k) / 2U;
   }
   if (total_tiles == 0U) return false;
-  if (a.rows > 4U && total_codes < kAffineBf16OffsetMnMaxCodes) return false;
+  if (a.rows > 4U && total_codes < AffineL2WorkingSetBytes(device)) return false;
   if (a.rows <= 8U) {
     return grp32 ? AffineLaunch<128U>(AffineQmmVec256MultiKernel<8, true>, dim3(total_tiles), 0U, s,
                                       1U, a)
@@ -9011,7 +9049,7 @@ __device__ __forceinline__ float GgmlFastSigmoid(float g) {
 // zero gate DRAM traffic.
 template <int kBM, int kBN, int kStages, bool kBf16Out>
 __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) ? 2 : 1)
-    AffineDensePipeHcMixKernel(const Args a) {
+    AffineDensePipeHcMixKernel(const Args a, const std::uint32_t l2_group) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kMt = (kBM / 2) / 16;  // 4 (64 rows/warp)
   constexpr int kNt = (kBN / 4) / 8;   // 4 (one 8-col tile per HC stream k = 0..3)
@@ -9034,10 +9072,6 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
   const std::uint32_t width = a.outputs;
   const std::uint32_t grid_n = gridDim.x;
   const std::uint32_t grid_m = gridDim.y;
-  const std::uint32_t l2_group =
-      max(min(grid_m, 4U),
-          min(grid_m, static_cast<std::uint32_t>((16ULL << 20U) /
-                                                 (static_cast<std::uint64_t>(kBM) * w.k * 2U))));
   const std::uint32_t linear = (blockIdx.y * grid_n) + blockIdx.x;
   const std::uint32_t tiles_per_group = l2_group * grid_n;
   const std::uint32_t group_id = linear / tiles_per_group;
@@ -9346,6 +9380,7 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
   }
 #else
   (void)a;
+  (void)l2_group;
 #endif
 }
 
@@ -9374,7 +9409,7 @@ constexpr std::uint32_t AffineDensePipeF16ZpSharedBytes() {
 template <int kBM, int kBN, int kStages, bool kGlu = false>
 __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) ? 2 : 1)
     AffineDensePipeF16ZpKernel(const Args a, const std::uint32_t group_shift,
-                               const std::uint64_t zero_row) {
+                               const std::uint64_t zero_row, const std::uint32_t l2_group) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kMt = (kBM / 2) / 16;
   constexpr int kNt = (kBN / 4) / 8;
@@ -9392,10 +9427,6 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
   const Operand& w = a.w;
   const std::uint32_t grid_n = gridDim.x;
   const std::uint32_t grid_m = gridDim.y;
-  const std::uint32_t l2_group =
-      max(min(grid_m, 4U),
-          min(grid_m, static_cast<std::uint32_t>((16ULL << 20U) /
-                                                 (static_cast<std::uint64_t>(kBM) * w.k * 2U))));
   const std::uint32_t linear = (blockIdx.y * grid_n) + blockIdx.x;
   const std::uint32_t tiles_per_group = l2_group * grid_n;
   const std::uint32_t group_id = linear / tiles_per_group;
@@ -9630,6 +9661,7 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
   (void)a;
   (void)group_shift;
   (void)zero_row;
+  (void)l2_group;
 #endif
 }
 
@@ -9659,8 +9691,9 @@ bool LaunchAffineDensePipeF16ZpInst(const Args& a, std::uint32_t group_shift,
   }
   if (!ok) return false;
   const dim3 grid(Blocks(a.outputs, kGlu ? (kBN / 2) : kBN), Blocks(a.rows, kBM));
+  const std::uint32_t l2_group = AffineDensePipeL2Group(grid.y, kBM, a.w.k, AffineDeviceOf());
   AffineDensePipeF16ZpKernel<kBM, kBN, kStages, kGlu>
-      <<<grid, kAfDenseThreads, kSmem, s>>>(a, group_shift, zero_row);
+      <<<grid, kAfDenseThreads, kSmem, s>>>(a, group_shift, zero_row, l2_group);
   return true;
 }
 
@@ -10106,8 +10139,9 @@ bool LaunchAffineDensePipeInst(const Args& a, cudaStream_t s) {
   }
   if (!ok) return false;
   const dim3 grid(Blocks(a.outputs, kGlu ? (kBN / 2) : kBN), Blocks(a.rows, kBM));
+  const std::uint32_t l2_group = AffineDensePipeL2Group(grid.y, kBM, a.w.k, AffineDeviceOf());
   AffineDensePipeKernel<kBM, kBN, kStages, kBf16In, kBf16Scale, kBf16Out, kGlu, kZeroPoint>
-      <<<grid, kAfDenseThreads, kSmem, s>>>(a);
+      <<<grid, kAfDenseThreads, kSmem, s>>>(a, l2_group);
   return true;
 }
 
@@ -10151,7 +10185,9 @@ bool LaunchAffineDensePipeHcMixInst(const Args& a, cudaStream_t s) {
   }
   if (!ok) return false;
   const dim3 grid(Blocks(a.outputs, 32U), Blocks(a.rows, kBM));
-  AffineDensePipeHcMixKernel<kBM, kBN, kStages, kBf16Out><<<grid, kAfDenseThreads, kSmem, s>>>(a);
+  const std::uint32_t l2_group = AffineDensePipeL2Group(grid.y, kBM, a.w.k, AffineDeviceOf());
+  AffineDensePipeHcMixKernel<kBM, kBN, kStages, kBf16Out>
+      <<<grid, kAfDenseThreads, kSmem, s>>>(a, l2_group);
   return true;
 }
 
@@ -10198,14 +10234,16 @@ bool LaunchAffineGroupedPipeInst(const Args& a, cudaStream_t s) {
                           (!kGlu || (a.w2.scale_type & kAffineScaleElement) == 2U);
   auto make_tile_grid = [&](std::uint32_t max_tiles) -> dim3 {
     if constexpr (kCombine) {
-      // Keep the active BF16 atomic output slice <= ~20 MiB (fits in GB10's 24 MiB L2;
-      // 2 exact groups of 10 N-tiles at T=8192, W=2560; 1 group at T<=4096).
+      // Keep the active BF16 atomic output slice within ~5/6 of device L2 cache
+      // (20 MiB on 24 MiB GB10 -> 2 groups of 10 N-tiles at T=8192, W=2560;
+      // 5 MiB on 6 MiB RTX 3080 Ti).
+      const std::uint64_t l2_slice_bytes = AffineL2AtomicSliceBytes(AffineDeviceOf());
       const std::uint64_t tile_bytes =
           static_cast<std::uint64_t>(kAfPipeBN) * a.y_rows * sizeof(std::uint16_t);
       const std::uint32_t n_group =
           tile_bytes > 0U
               ? static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
-                    (20ULL << 20U) / tile_bytes, 1ULL, static_cast<std::uint64_t>(n_blocks)))
+                    l2_slice_bytes / tile_bytes, 1ULL, static_cast<std::uint64_t>(n_blocks)))
               : n_blocks;
       const std::uint32_t gz = (n_blocks + n_group - 1U) / n_group;
       return dim3(n_group, max_tiles, gz);
@@ -11655,7 +11693,7 @@ Status LaunchAffineDensePipeF16Zp(const Args& a, Stream stream) {
   const bool wide_m =
       (a.rows >= 512U) && (a.w.k >= 8192U) &&
       (static_cast<std::uint64_t>(Blocks(a.rows, kAfDenseBMWide)) * Blocks(a.outputs, kAfDenseBN) >=
-       48U);
+       AffineMinWideCtas(AffineDeviceOf()));
   if (wide_m &&
       LaunchAffineDensePipeF16ZpInst<kAfDenseBMWide, kAfDenseBN, 2>(a, group_shift, zero_row, s)) {
     return Launched("llmp.decode.affine_dense_pipe_f16_zp");
@@ -11685,7 +11723,7 @@ Status LaunchAffineDensePipeF16ZpGlu(const Args& a, Stream stream) {
       (a.rows >= 512U) && (a.w.k >= 8192U) &&
       (static_cast<std::uint64_t>(Blocks(a.rows, kAfDenseBMWide)) *
            Blocks(a.outputs, kAfDenseBN / 2) >=
-       48U);
+       AffineMinWideCtas(AffineDeviceOf()));
   if (wide_m && LaunchAffineDensePipeF16ZpInst<kAfDenseBMWide, kAfDenseBN, 2, true>(a, group_shift,
                                                                                     zero_row, s)) {
     return Launched("llmp.decode.affine_dense_pipe_f16_zp_glu");
@@ -11726,7 +11764,7 @@ Status LaunchAffineDensePipe(const Args& a, Stream stream) {
   const bool wide_m =
       (a.rows >= 512U) && (a.w.k >= 8192U) &&
       (static_cast<std::uint64_t>(Blocks(a.rows, kAfDenseBMWide)) * Blocks(a.outputs, kAfDenseBN) >=
-       48U);
+       AffineMinWideCtas(AffineDeviceOf()));
   if (zp) {
     if (bf16_out) {
       if (bf16_in) {
@@ -11773,7 +11811,7 @@ Status LaunchAffineDensePipeGlu(const Args& a, Stream stream) {
       (a.rows >= 512U) && (a.w.k >= 8192U) &&
       (static_cast<std::uint64_t>(Blocks(a.rows, kAfDenseBMWide)) *
            Blocks(a.outputs, kAfDenseBN / 2) >=
-       48U);
+       AffineMinWideCtas(AffineDeviceOf()));
   if (bf16_out) {
     if (bf16_in) {
       return bf16_scale ? LaunchAffineDensePipeKind<true, true, true, true>(a, wide_m, s)

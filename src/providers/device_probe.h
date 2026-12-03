@@ -15,6 +15,7 @@
 #ifndef LLMP_PROVIDERS_DEVICE_PROBE_H_
 #define LLMP_PROVIDERS_DEVICE_PROBE_H_
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 
@@ -28,6 +29,9 @@ void DescribeDevices(const std::filesystem::path& root, base::Report& report);
 // either does (D-103's calibration key): "NVIDIA GB10 sm_121, driver
 // 580.95.05, CUDA 13.0". "none" in a build without a device provider.
 std::string DeviceIdentity(const std::filesystem::path& root);
+
+// The used device's L2 cache size in bytes, or 0 when unavailable / CPU-only.
+std::uint64_t DeviceL2CacheBytes(const std::filesystem::path& root);
 
 }  // namespace llmp::providers
 

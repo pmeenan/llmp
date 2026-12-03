@@ -17,4 +17,6 @@ void DescribeDevices(const std::filesystem::path& /*root*/, base::Report& report
 
 std::string DeviceIdentity(const std::filesystem::path& /*root*/) { return "none"; }
 
+std::uint64_t DeviceL2CacheBytes(const std::filesystem::path& /*root*/) { return 0U; }
+
 }  // namespace llmp::providers
