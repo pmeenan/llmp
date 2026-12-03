@@ -3204,6 +3204,11 @@ __device__ __forceinline__ float HcDecodeAffineElem(const std::uint8_t* base, st
 }
 
 __device__ __forceinline__ float4 HcLoadInject4(const HcInjectDevice& w, int m, int col) {
+  if (w.kind == HcInjectKind::kBf16) {
+    const auto* bf = reinterpret_cast<const uint2*>(w.codes);
+    const std::int64_t at = (static_cast<std::int64_t>(m) * (w.wide >> 2)) + (col >> 2);
+    return Bf16x4(__ldg(bf + at));
+  }
   if (w.kind == HcInjectKind::kAffine) {
     const int g = w.group_shift >= 0 ? (col >> w.group_shift) : (col / w.group);
     const std::int64_t sr = static_cast<std::int64_t>(m) * w.scale_row_bytes;
@@ -3585,9 +3590,8 @@ __global__ void __launch_bounds__(256)
 // entry for small token counts (kPrefetch, where weights are L2-cold).
 template <bool kCombine, bool kMlx4Bf16, bool kPrefetch>
 __global__ void __launch_bounds__(1024, 1)
-    HcPrepFastKernel(const float4* __restrict__ x, const float4* __restrict__ norm,
-                     HcInjectDevice inject_q, const float4* __restrict__ out,
-                     const float* __restrict__ logits_in, float4* __restrict__ streams,
+    HcPrepFastKernel(const float4* x, const float4* __restrict__ norm, HcInjectDevice inject_q,
+                     const float4* out, const float* logits_in, float4* __restrict__ streams,
                      uint2* __restrict__ normed, float* __restrict__ logits, int width, float eps) {
   constexpr int kHc = 4;
   constexpr float kInvHc = 0.25f;
@@ -3646,6 +3650,8 @@ __global__ void __launch_bounds__(1024, 1)
       }
     }
   }
+  ggml_cuda_pdl_sync();
+  ggml_cuda_pdl_lc();
   if constexpr (kCombine) {
     if (threadIdx.x < kHc) {
       gains[threadIdx.x] = 2.0f * Sigmoid(logits_in[(t * kHc) + threadIdx.x] * kInvHc);
@@ -4035,12 +4041,13 @@ __global__ void HcLoKernel(const float* __restrict__ lo, nv_bfloat16* __restrict
 // scale their shuffled max gives) and, with kRound, its BF16.
 // 2D grid (Blocks(width8, 256), t) eliminates 64-bit integer div/mod per thread;
 // kFixedHc == 4 unrolls the 4-stream loop and issues all loads before Sigmoid.
-template <bool kQuantize, bool kRound, int kFixedHc = 0>
+template <bool kQuantize, bool kRound, bool kWriteF32, int kFixedHc = 0>
 __global__ void __launch_bounds__(256)
-    HcMixBf16Kernel(const uint4* __restrict__ normed, const uint4* __restrict__ gate,
-                    float4* __restrict__ dst, std::uint8_t* __restrict__ codes,
-                    std::uint8_t* __restrict__ scales, uint4* __restrict__ rounded, int width8,
-                    int hc, std::int64_t tokens, float inv_hc) {
+    HcMixBf16Kernel(const uint4* normed, const uint4* gate, float4* __restrict__ dst,
+                    std::uint8_t* __restrict__ codes, std::uint8_t* __restrict__ scales,
+                    uint4* __restrict__ rounded, int width8, int hc, std::int64_t tokens,
+                    float inv_hc) {
+  ggml_cuda_pdl_sync();
   ggml_cuda_pdl_lc();  // the products after it fetch their weights meanwhile
   const std::int64_t c8 = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
   if (c8 >= width8) {
@@ -4052,14 +4059,14 @@ __global__ void __launch_bounds__(256)
     float4 hi = lo;
     if constexpr (kFixedHc == 4) {
       const std::int64_t base = (t * 4 * width8) + c8;
-      const uint4 n_raw0 = __ldg(normed + base);
-      const uint4 g_raw0 = __ldg(gate + base);
-      const uint4 n_raw1 = __ldg(normed + base + width8);
-      const uint4 g_raw1 = __ldg(gate + base + width8);
-      const uint4 n_raw2 = __ldg(normed + base + (2 * width8));
-      const uint4 g_raw2 = __ldg(gate + base + (2 * width8));
-      const uint4 n_raw3 = __ldg(normed + base + (3 * width8));
-      const uint4 g_raw3 = __ldg(gate + base + (3 * width8));
+      const uint4 n_raw0 = normed[base];
+      const uint4 g_raw0 = gate[base];
+      const uint4 n_raw1 = normed[base + width8];
+      const uint4 g_raw1 = gate[base + width8];
+      const uint4 n_raw2 = normed[base + (2 * width8)];
+      const uint4 g_raw2 = gate[base + (2 * width8)];
+      const uint4 n_raw3 = normed[base + (3 * width8)];
+      const uint4 g_raw3 = gate[base + (3 * width8)];
       const auto accum = [&](uint4 n, uint4 g) {
         const float4 n0 = Bf16x4(make_uint2(n.x, n.y));
         const float4 n1 = Bf16x4(make_uint2(n.z, n.w));
@@ -4077,8 +4084,8 @@ __global__ void __launch_bounds__(256)
     } else {
       for (int k = 0; k < hc; ++k) {
         const std::int64_t at = (((t * hc) + k) * width8) + c8;
-        const uint4 n = __ldg(normed + at);
-        const uint4 g = __ldg(gate + at);
+        const uint4 n = normed[at];
+        const uint4 g = gate[at];
         const float4 n0 = Bf16x4(make_uint2(n.x, n.y));
         const float4 n1 = Bf16x4(make_uint2(n.z, n.w));
         const float4 g0 = Bf16x4(make_uint2(g.x, g.y));
@@ -4091,8 +4098,10 @@ __global__ void __launch_bounds__(256)
     }
     lo = make_float4(lo.x * inv_hc, lo.y * inv_hc, lo.z * inv_hc, lo.w * inv_hc);
     hi = make_float4(hi.x * inv_hc, hi.y * inv_hc, hi.z * inv_hc, hi.w * inv_hc);
-    dst[2 * i] = lo;
-    dst[(2 * i) + 1] = hi;
+    if constexpr (kWriteF32) {
+      dst[2 * i] = lo;
+      dst[(2 * i) + 1] = hi;
+    }
     if constexpr (kQuantize) {
       // Rows are whole blocks of four threads, and a block's threads share a
       // warp, so the four are all here.
@@ -7522,8 +7531,9 @@ std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor*
                              inject_q.scale_elem == 2 && inject_q.group_shift >= 0;
       const bool prefetch = (l.t <= kHcPrepClusterTokens);
       const auto launch_fast = [&](auto kernel) {
-        kernel<<<grid, threads, 0, s>>>(x, norm, inject_q, out, logits_in, streams, normed, logits,
-                                        width, eps);
+        const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(threads), 0, s);
+        ggml_cuda_kernel_launch(kernel, params, x, norm, inject_q, out, logits_in, streams, normed,
+                                logits, width, eps);
       };
       if (l.combine) {
         if (mlx4_bf16) {
@@ -7651,32 +7661,36 @@ std::expected<void, KernelFailure> RunHcMixBf16(LaunchContext& launch, ggml_tens
     const float inv_hc = 1.0f / static_cast<float>(hc);
     const dim3 grid(Blocks(width8, kThreads),
                     static_cast<unsigned>(std::min<std::int64_t>(layout.t, 65535)));
+    const bool write_f32 = LlmpOpInt(node, 5) == 0;
+    const ggml_cuda_kernel_launch_params params(grid, dim3(kThreads), 0, s);
+    const auto launch_mix = [&](auto kernel) {
+      ggml_cuda_kernel_launch(kernel, params, normed, gate, dst, codes, scales, rounded, width8, hc,
+                              layout.t, inv_hc);
+    };
     if (hc == 4) {
       if (quantize && layout.bf16) {
-        HcMixBf16Kernel<true, true, 4><<<grid, kThreads, 0, s>>>(
-            normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
+        write_f32 ? launch_mix(HcMixBf16Kernel<true, true, true, 4>)
+                  : launch_mix(HcMixBf16Kernel<true, true, false, 4>);
       } else if (quantize) {
-        HcMixBf16Kernel<true, false, 4><<<grid, kThreads, 0, s>>>(
-            normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
+        write_f32 ? launch_mix(HcMixBf16Kernel<true, false, true, 4>)
+                  : launch_mix(HcMixBf16Kernel<true, false, false, 4>);
       } else if (layout.bf16) {
-        HcMixBf16Kernel<false, true, 4><<<grid, kThreads, 0, s>>>(
-            normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
+        write_f32 ? launch_mix(HcMixBf16Kernel<false, true, true, 4>)
+                  : launch_mix(HcMixBf16Kernel<false, true, false, 4>);
       } else {
-        HcMixBf16Kernel<false, false, 4><<<grid, kThreads, 0, s>>>(
-            normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
+        launch_mix(HcMixBf16Kernel<false, false, true, 4>);
       }
     } else if (quantize && layout.bf16) {
-      HcMixBf16Kernel<true, true, 0><<<grid, kThreads, 0, s>>>(
-          normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
+      write_f32 ? launch_mix(HcMixBf16Kernel<true, true, true, 0>)
+                : launch_mix(HcMixBf16Kernel<true, true, false, 0>);
     } else if (quantize) {
-      HcMixBf16Kernel<true, false, 0><<<grid, kThreads, 0, s>>>(
-          normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
+      write_f32 ? launch_mix(HcMixBf16Kernel<true, false, true, 0>)
+                : launch_mix(HcMixBf16Kernel<true, false, false, 0>);
     } else if (layout.bf16) {
-      HcMixBf16Kernel<false, true, 0><<<grid, kThreads, 0, s>>>(
-          normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
+      write_f32 ? launch_mix(HcMixBf16Kernel<false, true, true, 0>)
+                : launch_mix(HcMixBf16Kernel<false, true, false, 0>);
     } else {
-      HcMixBf16Kernel<false, false, 0><<<grid, kThreads, 0, s>>>(
-          normed, gate, dst, codes, scales, rounded, width8, hc, layout.t, inv_hc);
+      launch_mix(HcMixBf16Kernel<false, false, true, 0>);
     }
   });
 }

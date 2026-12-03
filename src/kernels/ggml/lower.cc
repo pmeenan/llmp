@@ -8909,7 +8909,12 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         set(0, t);
         return {};
       }
-      ggml_tensor* both = HcMixBf16(c_, src(0), src(1), hc, p.prepared, p.rounded);
+      const bool write_f32 =
+          std::ranges::contains(p_.outputs(), n.out[0]) ||
+          std::ranges::contains(p_.keep(), n.out[0]) ||
+          std::ranges::any_of(readers_.at(n.out[0].v),
+                              [&](NodeId r) { return needed_.at(r.v); });
+      ggml_tensor* both = HcMixBf16(c_, src(0), src(1), hc, p.prepared, p.rounded, write_f32);
       if (!both) return Refused("prepared HC fold exceeds native storage bounds");
       Node(both, id);
       const HcMixLayout mix{.width = width, .t = nt, .mxfp8 = p.prepared, .bf16 = p.rounded};

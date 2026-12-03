@@ -5162,22 +5162,23 @@ bool HcFoldExtents(std::int64_t width, std::int64_t hc, std::int64_t rows, bool 
 }
 
 ggml_tensor* HcMixBf16(ggml_context* context, ggml_tensor* normed, ggml_tensor* gate,
-                       std::int64_t hc, bool mxfp8, bool bf16) {
+                       std::int64_t hc, bool mxfp8, bool bf16, bool write_f32) {
   if (!normed || !gate || hc <= 0 || normed->ne[0] % hc != 0 ||
       !HcFoldExtents(normed->ne[0] / hc, hc, normed->ne[1], mxfp8))
     return nullptr;
   const std::int64_t width = normed->ne[0] / hc;
   const std::int64_t t = normed->ne[1];
   if (!mxfp8 && !bf16) {
+    if (!write_f32) return nullptr;
     return WithInts(
         Custom(context, GGML_TYPE_F32, {width, t, 1, 1}, {normed, gate}, kTagHcMixBf16.data()),
-        {hc, width, t, 0, 0});
+        {hc, width, t, 0, 0, 0});
   }
   const HcMixLayout layout{.width = width, .t = t, .mxfp8 = mxfp8, .bf16 = bf16};
   return WithInts(
       Custom(context, GGML_TYPE_I8, {static_cast<std::int64_t>(layout.bytes()), 1, 1, 1},
              {normed, gate}, kTagHcMixBf16.data()),
-      {hc, width, t, mxfp8 ? 1 : 0, bf16 ? 1 : 0});
+      {hc, width, t, mxfp8 ? 1 : 0, bf16 ? 1 : 0, write_f32 ? 0 : 1});
 }
 
 namespace {
@@ -5335,12 +5336,15 @@ std::expected<void, KernelFailure> CheckHcMixBf16(const ggml_tensor* node) {
   const std::int64_t t = LlmpOpInt(node, 2);
   const std::int64_t raw_mxfp8 = LlmpOpInt(node, 3);
   const std::int64_t raw_bf16 = LlmpOpInt(node, 4);
+  const std::int64_t raw_skip_f32 = LlmpOpInt(node, 5);
   const bool mxfp8 = raw_mxfp8 == 1;
   const bool bf16 = raw_bf16 == 1;
+  const bool skip_f32 = raw_skip_f32 == 1;
   const bool blob = mxfp8 || bf16;
   const HcMixLayout layout{.width = width, .t = t, .mxfp8 = mxfp8, .bf16 = bf16};
   if (!HcFoldExtents(width, hc, t, mxfp8) || (raw_mxfp8 != 0 && !mxfp8) ||
-      (raw_bf16 != 0 && !bf16) || !Rows(normed, GGML_TYPE_BF16, width * hc, t) ||
+      (raw_bf16 != 0 && !bf16) || (raw_skip_f32 != 0 && !skip_f32) || (!blob && skip_f32) ||
+      !Rows(normed, GGML_TYPE_BF16, width * hc, t) ||
       !Rows(gate, GGML_TYPE_BF16, width * hc, t) || !Aligned(node, blob ? 256 : 16) ||
       std::cmp_greater(width * t / 8, kInt32Max)) {
     return Rejected(

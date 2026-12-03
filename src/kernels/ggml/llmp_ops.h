@@ -1712,7 +1712,8 @@ struct HcMixLayout {
   }
 };
 ggml_tensor* HcMixBf16(ggml_context* context, ggml_tensor* normed, ggml_tensor* gate,
-                       std::int64_t hc, bool mxfp8 = false, bool bf16 = false);
+                       std::int64_t hc, bool mxfp8 = false, bool bf16 = false,
+                       bool write_f32 = true);
 std::expected<void, KernelFailure> CheckHcPrep(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcPrepSchedule(const ggml_tensor* node, bool vector);
 std::expected<void, KernelFailure> CheckHcLo(const ggml_tensor* node);

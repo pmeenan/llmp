@@ -1015,14 +1015,19 @@ __global__ void __launch_bounds__(kSelectThreads)
 
 constexpr int kGather = 16;
 constexpr int kHead = static_cast<int>(kQsaAttnHead);
-constexpr int kAttnStride = kHead + 8;  // halves a shared row: 528 bytes
+constexpr int kAttnStride = kHead;  // halves a shared row: 512 bytes (XOR-swizzled)
 constexpr int kHeadSteps = kHead / 16;
 constexpr int kAttnWarps = 2;
 constexpr int kHalfSteps = kHeadSteps / kAttnWarps;  // 8
 constexpr std::size_t kAttnScoreBytes =
     static_cast<std::size_t>(kAttnWarps) * 32 * 8 * sizeof(float);  // 2048 B
+// XOR-swizzled kbuf/vbuf (stride = 256 halves = 512 B, 0 padding, 0 bank
+// conflicts) plus separate sbuf (2 KiB) so no extra barriers are needed inside
+// the gather loop: 2 * 16 * 256 * 2 + 2048 = 18,432 B (5 CTAs/SM on GB10).
 constexpr std::size_t kAttnShared =
-    (static_cast<std::size_t>(2) * kGather * kAttnStride * 2) + kAttnScoreBytes;
+    (static_cast<std::size_t>(2) * kGather * kAttnStride * sizeof(__half)) + kAttnScoreBytes;
+
+__device__ __forceinline__ int SwizzleCol8(int row, int col8) { return col8 ^ (row & 7); }
 
 // Two cooperating warps (64 threads) per work item: token r's KV head kh
 // (its query heads the rows of one 16-row tile) over one share of its cells.
@@ -1120,7 +1125,7 @@ __global__ void __launch_bounds__(64)
           packed.z = PackHalf2(static_cast<float>(qs[4]) * d, static_cast<float>(qs[5]) * d);
           packed.w = PackHalf2(static_cast<float>(qs[6]) * d, static_cast<float>(qs[7]) * d);
         }
-        *reinterpret_cast<uint4*>(buf + (i * kAttnStride) + (lane * 8)) = packed;
+        *reinterpret_cast<uint4*>(buf + (i * kAttnStride) + (SwizzleCol8(i, lane) * 8)) = packed;
       } else if constexpr (kMode == QsaKvMode::kFp8) {
         uint4 packed{0, 0, 0, 0};
         if (valid) {
@@ -1135,10 +1140,10 @@ __global__ void __launch_bounds__(64)
           packed.w = PackHalf2Raw(
               __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(raw.y >> 16), __NV_E4M3));
         }
-        *reinterpret_cast<uint4*>(buf + (i * kAttnStride) + (lane * 8)) = packed;
+        *reinterpret_cast<uint4*>(buf + (i * kAttnStride) + (SwizzleCol8(i, lane) * 8)) = packed;
       } else {
         const auto* base_f16 = reinterpret_cast<const __half*>(base);
-        CopyAsync16(buf + (i * kAttnStride) + (lane * 8),
+        CopyAsync16(buf + (i * kAttnStride) + (SwizzleCol8(i, lane) * 8),
                     valid ? reinterpret_cast<const __half*>(
                                 base + (static_cast<std::int64_t>(cell) * kv_row_bytes)) +
                                 head_offset + (lane * 8)
@@ -1177,8 +1182,9 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
     for (int kk = 0; kk < kHalfSteps; ++kk) {
       std::uint32_t b[4];
-      Ldmatrix4(b, kbuf + (((lane % 8) + ((lane / 16) * 8)) * kAttnStride) + col_base + (kk * 16) +
-                       (((lane / 8) % 2) * 8));
+      const int row_k = (lane % 8) + ((lane / 16) * 8);
+      const int col8_k = (col_base / 8) + (kk * 2) + ((lane / 8) % 2);
+      Ldmatrix4(b, kbuf + (row_k * kAttnStride) + (SwizzleCol8(row_k, col8_k) * 8));
       MmaF16(sc[0], qa[kk], b[0], b[1]);
       MmaF16(sc[1], qa[kk], b[2], b[3]);
     }
@@ -1266,8 +1272,9 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
     for (int np = 0; np < kHalfSteps; ++np) {
       std::uint32_t b[4];
-      Ldmatrix4Trans(b, vbuf + (((lane % 8) + (((lane / 8) % 2) * 8)) * kAttnStride) + col_base +
-                            (np * 16) + ((lane / 16) * 8));
+      const int row_v = (lane % 8) + (((lane / 8) % 2) * 8);
+      const int col8_v = (col_base / 8) + (np * 2) + (lane / 16);
+      Ldmatrix4Trans(b, vbuf + (row_v * kAttnStride) + (SwizzleCol8(row_v, col8_v) * 8));
       MmaF16(o[2 * np], pa, b[0], b[1]);
       MmaF16(o[(2 * np) + 1], pa, b[2], b[3]);
     }

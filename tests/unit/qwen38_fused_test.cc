@@ -232,6 +232,8 @@ class Qwen38FusedTest : public ::testing::Test {
           return kg::kHcNormName;
         case kg::LlmpOp::kHcMix:
           return kg::kHcMixName;
+        case kg::LlmpOp::kHcMixBf16:
+          return kg::kHcMixBf16Name;
         case kg::LlmpOp::kMoeGlu:
           return kg::kMoeGluName;
         case kg::LlmpOp::kMoeCombine:
@@ -2086,6 +2088,133 @@ TEST_F(Qwen38FusedTest, HcPrepQuantizedInjectMatchesBf16) {
         }
       }
     }
+  }
+}
+
+TEST_F(Qwen38FusedTest, HcPrepPrefillWideMatchesBf16) {
+  // Exercises HcPrepPrefillKernel's multi-step c4 loop (width/4 = 512 > 256)
+  // and tail token handling (rows = 65 = 16 * 4 + 1).
+  constexpr std::int64_t width = 2048;
+  constexpr std::int64_t hc = 4;
+  constexpr std::int64_t wide = width * hc;
+  constexpr std::int64_t rows = 65;
+  constexpr int group = 64;
+  const auto to_bf16 = [](float v) -> std::uint16_t {
+    std::uint32_t u = std::bit_cast<std::uint32_t>(v);
+    const std::uint32_t lsb = (u >> 16U) & 1U;
+    u += 0x7FFFU + lsb;
+    return static_cast<std::uint16_t>(u >> 16U);
+  };
+  const auto from_bf16 = [](std::uint16_t h) -> float {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16U);
+  };
+  const auto x_host = Normal(1101U, static_cast<std::size_t>(wide * rows));
+  const auto norm_host = Normal(1202U, static_cast<std::size_t>(wide), 0.2f, 1.0f);
+  const auto out_host = Normal(1303U, static_cast<std::size_t>(width * rows));
+  const auto lin_host = Normal(1404U, static_cast<std::size_t>(hc * rows));
+  const std::int64_t groups = wide / group;
+  std::vector<std::uint8_t> codes(static_cast<std::size_t>((wide / 2) * hc));
+  std::vector<std::uint16_t> scales(static_cast<std::size_t>(groups * hc));
+  std::vector<std::uint16_t> biases(static_cast<std::size_t>(groups * hc));
+  std::vector<std::uint16_t> bf16_ref(static_cast<std::size_t>(wide * hc));
+  std::mt19937 rng(1505U);
+  for (std::int64_t m = 0; m < hc; ++m) {
+    for (std::int64_t g = 0; g < groups; ++g) {
+      const std::uint16_t sb = to_bf16(0.0625f * static_cast<float>(1 + (rng() % 4)));
+      const std::uint16_t bb = to_bf16(-0.5f + 0.125f * static_cast<float>(rng() % 8));
+      scales[static_cast<std::size_t>(m * groups + g)] = sb;
+      biases[static_cast<std::size_t>(m * groups + g)] = bb;
+      const float sf = from_bf16(sb);
+      const float bf = from_bf16(bb);
+      for (int i = 0; i < group; i += 2) {
+        const std::uint8_t q0 = static_cast<std::uint8_t>(rng() & 15U);
+        const std::uint8_t q1 = static_cast<std::uint8_t>(rng() & 15U);
+        codes[static_cast<std::size_t>((m * (wide / 2)) + ((g * group + i) / 2))] =
+            static_cast<std::uint8_t>(q0 | (q1 << 4U));
+        bf16_ref[static_cast<std::size_t>(m * wide + g * group + i)] =
+            to_bf16(std::fmaf(sf, static_cast<float>(q0), bf));
+        bf16_ref[static_cast<std::size_t>(m * wide + g * group + i + 1)] =
+            to_bf16(std::fmaf(sf, static_cast<float>(q1), bf));
+      }
+    }
+  }
+  ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, hc, rows), x_host);
+  ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, wide), norm_host);
+  ggml_tensor* out = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), out_host);
+  ggml_tensor* lin = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hc, rows), lin_host);
+  ggml_tensor* w_bf16 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, wide, hc), bf16_ref);
+  ggml_tensor* c_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, wide / 2, hc), codes);
+  ggml_tensor* s_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, groups * 2, hc), scales);
+  ggml_tensor* b_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, groups * 2, hc), biases);
+
+  ggml_tensor* ref_blob = kg::HcPrep(c(), x, norm, w_bf16, out, lin, kEps);
+  kg::HcInjectSpec spec{.kind = kg::HcInjectKind::kAffine,
+                        .codes = c_t,
+                        .scales = s_t,
+                        .aux = b_t,
+                        .bits = 4,
+                        .group = group,
+                        .scale_elem = 2,
+                        .zero_point = false};
+  ggml_tensor* q_blob = kg::HcPrepQuantized(c(), x, norm, spec, out, lin, kEps);
+  ASSERT_NE(ref_blob, nullptr);
+  ASSERT_NE(q_blob, nullptr);
+  Run({ref_blob, q_blob});
+  const kg::HcPrepLayout l{.width = width, .hc = hc, .t = rows, .combine = true, .inject = true};
+  const auto ref_bytes = Download<std::uint8_t>(ref_blob);
+  const auto q_bytes = Download<std::uint8_t>(q_blob);
+  ASSERT_EQ(ref_bytes.size(), q_bytes.size());
+  EXPECT_EQ(std::memcmp(q_bytes.data() + kg::HcPrepLayout::streams(),
+                        ref_bytes.data() + kg::HcPrepLayout::streams(), l.streams_bytes()),
+            0);
+  EXPECT_EQ(std::memcmp(q_bytes.data() + l.normed(), ref_bytes.data() + l.normed(),
+                        static_cast<std::size_t>(wide * rows * 2)),
+            0);
+  std::vector<float> ref_logits(static_cast<std::size_t>(hc * rows));
+  std::vector<float> q_logits(static_cast<std::size_t>(hc * rows));
+  std::memcpy(ref_logits.data(), ref_bytes.data() + l.logits(), ref_logits.size() * 4);
+  std::memcpy(q_logits.data(), q_bytes.data() + l.logits(), q_logits.size() * 4);
+  ExpectSame(q_logits, ref_logits, "HcPrepPrefill wide kAffine logits vs BF16");
+}
+
+TEST_F(Qwen38FusedTest, HcMixBf16SkipF32MatchesFullAndSkipsMixedWrites) {
+  constexpr std::int64_t width = 256;
+  constexpr std::int64_t rows = 37;
+  const auto to_bf16 = [](float v) -> std::uint16_t {
+    std::uint32_t u = std::bit_cast<std::uint32_t>(v);
+    const std::uint32_t lsb = (u >> 16U) & 1U;
+    u += 0x7FFFU + lsb;
+    return static_cast<std::uint16_t>(u >> 16U);
+  };
+  for (const std::int64_t hc : {std::int64_t{4}, std::int64_t{2}}) {
+    const std::int64_t wide = width * hc;
+    const auto xn_f = Normal(2100U + static_cast<std::uint64_t>(hc),
+                             static_cast<std::size_t>(wide * rows));
+    const auto gate_f = Normal(2200U + static_cast<std::uint64_t>(hc),
+                               static_cast<std::size_t>(wide * rows));
+    std::vector<std::uint16_t> xn_b(xn_f.size());
+    std::vector<std::uint16_t> gate_b(gate_f.size());
+    std::ranges::transform(xn_f, xn_b.begin(), to_bf16);
+    std::ranges::transform(gate_f, gate_b.begin(), to_bf16);
+    ggml_tensor* xn = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, wide, rows), xn_b);
+    ggml_tensor* gate = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, wide, rows), gate_b);
+    EXPECT_EQ(kg::HcMixBf16(c(), xn, gate, hc, false, false, false), nullptr);
+    ggml_tensor* full = kg::HcMixBf16(c(), xn, gate, hc, true, true, true);
+    ggml_tensor* skip = kg::HcMixBf16(c(), xn, gate, hc, true, true, false);
+    ASSERT_NE(full, nullptr);
+    ASSERT_NE(skip, nullptr);
+    Run({full, skip});
+    const kg::HcMixLayout layout{.width = width, .t = rows, .mxfp8 = true, .bf16 = true};
+    const auto full_bytes = Download<std::uint8_t>(full);
+    const auto skip_bytes = Download<std::uint8_t>(skip);
+    ASSERT_EQ(full_bytes.size(), skip_bytes.size());
+    EXPECT_EQ(std::memcmp(skip_bytes.data() + layout.quantized(),
+                          full_bytes.data() + layout.quantized(), layout.quantized_bytes()),
+              0);
+    EXPECT_EQ(std::memcmp(skip_bytes.data() + layout.rounded(),
+                          full_bytes.data() + layout.rounded(),
+                          static_cast<std::size_t>(width * rows * 2)),
+              0);
   }
 }
 
