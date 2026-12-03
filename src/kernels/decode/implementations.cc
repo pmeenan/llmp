@@ -105,6 +105,7 @@ constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount
      "prepared_i16_product",
      "dequant_gemm",
      "dequant_gemm_glu",
+     "dequant_gemm_hc_mix",
      "fp8_gemm",
      "fp8_glu_gemm",
      "fp8_gemm_add",
@@ -334,6 +335,45 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
   if (x->ne[0] != gate->ne[0] || x->ne[2] % gate->ne[2] || x->ne[3] % gate->ne[3]) return false;
   if (y && y->ne[0] && (y->ne != std::array{gate->ne[1], x->ne[1], x->ne[2], x->ne[3]}))
     return false;
+  return true;
+}
+bool AcceptsDequantGemmHcMix(const execution::CapabilityQuery& q) {
+  if (q.op != ir::Fused(ir::FusedKind::kMatMulHcFold) || q.arch < 80 || q.rows < 128) {
+    return false;
+  }
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* xn = Operand(q, 2);
+  const auto* y = Operand(q, execution::kOutputOperand);
+  if (!w || w->encoding != Encoding::kAffine || w->layout != Layout::kSplit ||
+      w->params.bits != 4 || w->params.f16_activations || w->params.zero_point ||
+      w->params.scale != format::AffineScale::kBF16 || w->params.tensor_scale ||
+      !(w->params.group == 32 || (w->params.group >= 64 && (w->params.group % 64) == 0)) ||
+      (w->ne[0] != 0 && (w->ne[0] % 64) != 0) || (w->ne[1] != 0 && (w->ne[1] % 128) != 0)) {
+    return false;
+  }
+  if (q.params.size() < sizeof(ir::HcFoldParams)) return false;
+  ir::HcFoldParams p{};
+  std::memcpy(&p, q.params.data(), sizeof(p));
+  if (p.streams != 4 || p.prepared) return false;
+  if (!x || x->ne[0] == 0 || w->ne[0] == 0) return true;
+  if (x->encoding != Encoding::kBF16 || x->layout != Layout::kDense || !Packed(*x, 2) ||
+      x->ne[0] != w->ne[0] || x->ne[2] != 1 || x->ne[3] != 1) {
+    return false;
+  }
+  if (!xn || xn->ne[0] == 0) return false;
+  if (xn->encoding != Encoding::kBF16 || xn->layout != Layout::kDense || !Packed(*xn, 2) ||
+      xn->ne[0] != w->ne[1] || xn->ne[1] != x->ne[1] || xn->ne[2] != 1 || xn->ne[3] != 1) {
+    return false;
+  }
+  if (y && y->ne[0] != 0) {
+    const Encoding want_enc = p.rounded ? Encoding::kBF16 : Encoding::kF32;
+    if (y->encoding != want_enc || y->layout != Layout::kDense ||
+        !Packed(*y, p.rounded ? 2 : 4) ||
+        y->ne != std::array{w->ne[1] / 4, x->ne[1], std::uint64_t{1}, std::uint64_t{1}}) {
+      return false;
+    }
+  }
   return true;
 }
 bool AcceptsProductImpl(const execution::CapabilityQuery& q, bool allow_bf16_out) {
@@ -1336,6 +1376,9 @@ std::string TemplateText(Template t, std::string_view mma) {
     case Template::kDequantGemmGlu:
       return "AffineDensePipeKernel<kGlu=true>: 256x128x64 fused gate+up+SwiGLU dense MMA pipe "
              "(BF16 or F32 input and output, F32 accumulation, GgmlFastSwiGlu epilogue)";
+    case Template::kDequantGemmHcMix:
+      return "AffineDensePipeHcMixKernel: 128x128x64 (2 CTAs/SM) fused 4-bit MLX BF16 hc_up + "
+             "4-stream HcMixBf16 epilogue (zero gate DRAM traffic, bit-identical to unfused)";
     case Template::kFp8Gemm:
       return "QuantizeKernel (the input per row and 128-value group to E4M3 with an F32 scale "
              "max(max |x|, 1e-10) / 448, satfinite round to nearest) into the call's scratch, "
@@ -1500,6 +1543,10 @@ Declared Declare(const Bound& b) {
       d.rules = {WeightRule(0, b.gate), WeightRule(1, b.up), DenseRule(2, kF32OrBf16)};
       d.rule_count = 3;
       break;
+    case Template::kDequantGemmHcMix:
+      d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32OrBf16), DenseRule(2, kF32OrBf16)};
+      d.rule_count = 3;
+      break;
     case Template::kFp8Gemm:
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32OrBf16), {}};
       d.rule_count = 2;
@@ -1613,6 +1660,8 @@ const std::vector<Declared>& Table() {
             id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
           continue;
         if (static_cast<Template>(j) == Template::kDequantGemmGlu && id != DecoderId::kAffineSplit)
+          continue;
+        if (static_cast<Template>(j) == Template::kDequantGemmHcMix && id != DecoderId::kAffineSplit)
           continue;
         if ((static_cast<Template>(j) == Template::kFp8Gemm ||
              static_cast<Template>(j) == Template::kFp8GluGemm ||
@@ -1835,6 +1884,19 @@ Implementation Declaration(const Declared& d) {
       c.row_invariant = false;
       c.priority = 5;
       operation = llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu);
+      break;
+    case Template::kDequantGemmHcMix:
+      c.op = operation = ir::Fused(ir::FusedKind::kMatMulHcFold);
+      c.fusion_needs_measurement = false;
+      c.shape.min_rows = 128;
+      c.shape.max_rows = kMaxMatrixRows;
+      c.shape.k_multiple = 64;
+      c.shape.n_multiple = 128;
+      c.accepts = &AcceptsDequantGemmHcMix;
+      c.device.min_arch = 80;
+      c.device.needs = execution::kBf16Mma;
+      c.row_invariant = false;
+      c.priority = 5;
       break;
     case Template::kFp8Gemm:
       // A checkpoint-declared W8A8 weight's own arithmetic (its input

@@ -158,6 +158,8 @@ struct Product {
   // RunDequantGemm (Q35-MLX-PF4, 4-byte aligned) / RunFp4Gemm / RunFp8Gemm
   // (Q27-NV4-BF16, 16-byte aligned): BF16 output rows.
   void* y_bf16 = nullptr;
+  // RunDequantGemmHcMix: BF16 normed streams xn [4 * outputs, rows] (contiguous, 4-byte aligned).
+  const void* hc_normed = nullptr;
   // F12-MLX-SPEED: D-126 gated single-part BF16 input rounding in RunVector.
   bool bf16_input_truncation = false;
   // kVectorRelu2: bit-exact max(out, 0)^2 epilogue in registers before storing y.
@@ -236,6 +238,9 @@ std::uint64_t DequantGemmSlice(std::uint64_t k, std::uint64_t outputs);
 std::uint64_t DequantGemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
                                  bool bf16_input = false, bool permuted = false);
 Status RunDequantGemm(const Product& product, void* blas, Stream stream);
+// Prefill: fused 4-bit MLX BF16 hc_up + 4-stream HcMixBf16 epilogue (W13B).
+// `product.outputs` is width W (weight has 4 * W rows; hc_normed is BF16 [4 * W, rows]).
+Status RunDequantGemmHcMix(const Product& product, Stream stream);
 
 // Prefill-sized block-FP8 products of a weight whose checkpoint declares FP8
 // activations (format::EncodingParams::fp8_inputs; slice FP8P,

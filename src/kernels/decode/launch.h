@@ -36,7 +36,8 @@ enum class Template : std::uint8_t {
   kPreparedI16Product,  // explicit sealed product reading raw X and prepared payload
   kDequantGemm,      // prefill: weight slices decoded to F16/BF16, then cuBLAS (F11-2a; GGML NVFP4,
                      // Q35PF)
-  kDequantGemmGlu,   // prefill: fused affine gate+up+SwiGLU dense MMA pipe (F12-MLX-SPEED)
+  kDequantGemmGlu,    // prefill: fused affine gate+up+SwiGLU dense MMA pipe (F12-MLX-SPEED)
+  kDequantGemmHcMix,  // prefill: fused affine hc_up + 4-stream HcMixBf16 epilogue (W13B)
   kFp8Gemm,          // declared-W8A8 block FP8 prefill: FP8 input, CUTLASS FP8 MMA (FP8P)
   kFp8GluGemm,       // the same over a GLU's output, quantized as computed (XM4)
   kFp8GemmAdd,       // the same plus a residual in the epilogue (XM4)
@@ -199,6 +200,7 @@ struct Args {
   std::uint64_t y_stride = 0;  // elements (floats, or BF16s when y_bf16 != nullptr)
   const float* c = nullptr;    // kVectorAdd: optional F32 residual added in registers (c_stride)
   std::uint64_t c_stride = 0;
+  const void* hc_normed = nullptr;  // kDequantGemmHcMix: BF16 xn [4 * outputs, rows]
   bool relu2 = false;          // kVectorRelu2: apply max(out, 0)^2 in registers before store
   // kGrouped: expert e's pairs [offsets[e], offsets[e + 1]), each reading
   // row pair_rows[p] of x into row pair_out[p] (or p) of y; pairs at or
@@ -436,6 +438,7 @@ Status LaunchAffineDensePipe(const Args& args, Stream stream);
 Status LaunchAffineDensePipeF16Zp(const Args& args, Stream stream);
 Status LaunchAffineDensePipeF16ZpGlu(const Args& args, Stream stream);
 Status LaunchAffineDensePipeGlu(const Args& args, Stream stream);
+Status LaunchAffineDensePipeHcMix(const Args& args, Stream stream);
 Status LaunchAffineGroupedVector(const Args& args, bool glu, Stream stream);
 bool Nvfp4DensePipeFits(const Operand& w);
 Status LaunchNvfp4DensePipe(const Args& args, Stream stream);

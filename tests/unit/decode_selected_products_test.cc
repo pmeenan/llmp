@@ -309,11 +309,13 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // permuted_split merged sibling projections (kVectorMulti); + 2 Q1_0 and
   // PQ2_0 prepared Q8 products (kPreparedQ8Product); + 1 affine split
   // fused residual (kVectorAdd.rows, 1..kMaxVectorRows); + 9 fused ReLU^2
-  // forms (kVectorRelu2: 5 fp8/mxfp8/nvfp4 + 4 NVFP4 W4A8/W4A4).
+  // forms (kVectorRelu2: 5 fp8/mxfp8/nvfp4 + 4 NVFP4 W4A8/W4A4); + 1 affine
+  // split fused hc_up + HcMixBf16 (kDequantGemmHcMix, W13B).
   ASSERT_EQ(implementations.size(),
             static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 +
-                2 + 1 + 9 - no_mma + (de::fp8::Available() ? 4 : 0) +
+                2 + 1 + 9 + 1 - no_mma + (de::fp8::Available() ? 4 : 0) +
                 (de::fp4::Available() ? 4 : 0));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_hc_mix.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_add.affine.split.rows"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.mxfp8.split"));
@@ -364,7 +366,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // affine.permuted_split's five (D-133), and each one's vector and vector_glu tiles by rows
   // (DevThresh), plus affine.split's merged sibling projections (kVectorMulti)
   // and fused residual (kVectorAdd.rows, 1..kMaxVectorRows).
-  EXPECT_EQ((*affine_source)->Implementations().size(), 19U);
+  EXPECT_EQ((*affine_source)->Implementations().size(), 20U);
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.affine.permuted_split"));
@@ -2155,5 +2157,49 @@ TEST(DecodeSelectedProducts, PermutedSplitBf16IoAndBalancedSlice) {
   EXPECT_EQ((*call)->scratch_bytes(),
             de::DequantGemmScratch(2048, 1024, de::kDequantGemmMinRows, true, true));
   EXPECT_EQ((*call)->launches(), 3U);  // 1 permute + 1 slice * (dequant + gemm)
+}
+
+TEST(SelectedProducts, LowersDequantGemmHcMix) {
+  auto source = de::ProductsSelectedSource();
+  ASSERT_TRUE(source);
+  const auto prod_impls = (*source)->Implementations();
+  const auto it = std::ranges::find(prod_impls, "llmp.decode.dequant_gemm_hc_mix.affine.split",
+                                    &ex::Implementation::name);
+  ASSERT_NE(it, prod_impls.end());
+
+  fmt::TensorFormat w;
+  w.encoding = fmt::Encoding::kAffine;
+  w.layout = fmt::Layout::kSplit;
+  w.shape = ir::ShapeOf({320, 10240});
+  w.params.bits = 4;
+  w.params.group = 32;
+  w.params.scale = fmt::AffineScale::kBF16;
+  w.params.zero_point = false;
+  w.params.f16_activations = false;
+
+  for (const bool rounded : {true, false}) {
+    auto arena = kg::TensorArena::Create(16);
+    ASSERT_TRUE(arena);
+    auto* c = arena->context();
+    auto rw = RawWeight(c, w, 0x100000);
+    auto lob = Activation(c, ir::ShapeOf({320, 128}), fmt::Encoding::kBF16, GGML_TYPE_BF16,
+                          0x2000000);
+    auto xn = Activation(c, ir::ShapeOf({10240, 128}), fmt::Encoding::kBF16, GGML_TYPE_BF16,
+                         0x3000000);
+    auto out = Activation(c, ir::ShapeOf({2560, 128}),
+                          rounded ? fmt::Encoding::kBF16 : fmt::Encoding::kF32,
+                          rounded ? GGML_TYPE_BF16 : GGML_TYPE_F32, 0x4000000);
+    ir::Node node;
+    node.key = ir::Fused(ir::FusedKind::kMatMulHcFold);
+    node.nsrc = 3;
+    node.nout = 1;
+    node.SetParams(ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = rounded});
+    std::array inputs{rw, lob, xn};
+    std::array outputs{out};
+    auto call = (*source)->Lower(*it, node, inputs, outputs);
+    ASSERT_TRUE(call) << "rounded=" << rounded << ": " << call.error().detail;
+    EXPECT_EQ((*call)->scratch_bytes(), 0U);
+    EXPECT_EQ((*call)->launches(), 1U);
+  }
 }
 }  // namespace

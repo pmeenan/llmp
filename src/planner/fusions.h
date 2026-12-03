@@ -43,6 +43,7 @@ std::optional<Match> SinkhornHcPreMatch(const MatchContext& c, ir::NodeId anchor
 std::optional<Match> HcPostFlatNormMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> HcPrepMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> HcMixMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> HcUpFoldMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> HcCombineMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> PleMixMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> GdnConvMatch(const MatchContext& c, ir::NodeId anchor);

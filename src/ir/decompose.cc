@@ -3072,6 +3072,23 @@ Outputs DecomposeHcFold(D& d, const ParamBytes& params) {
   return o;
 }
 
+Outputs DecomposeMatMulHcFold(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(3, 3)) {
+    return {};
+  }
+  const auto p = Get<HcFoldParams>(params);
+  if (!d.check(p.streams != 0 && !p.prepared, GraphError::kParams,
+               "nonzero streams without MXFP8 preparation")) {
+    return {};
+  }
+  const TensorId gate = b.MatMul(d.s(0), d.s(1));
+  if (!b.ok()) return {};
+  const TensorId mixed = HcFoldOf(d, d.s(2), gate, p.streams);
+  if (!b.ok()) return {};
+  return One(p.rounded ? b.Convert(mixed, format::Encoding::kBF16) : mixed);
+}
+
 Outputs DecomposeHcCombine(D& d, const ParamBytes& params) {
   if (!d.need(3, 3)) {
     return {};

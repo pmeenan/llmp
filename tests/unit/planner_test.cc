@@ -10304,6 +10304,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternTest.Track2CCDualGateProjTanhMixAndShortConvAddFusions"},
       {"short_conv_add", "PlannerPatternTest.Track2CCDualGateProjTanhMixAndShortConvAddFusions",
        "PlannerPatternTest.Track2CCDualGateProjTanhMixAndShortConvAddFusions"},
+      {"hc_up_fold", "PlannerPatternTest.HcUpFoldFusesInRound2",
+       "PlannerPatternTest.HcUpFoldFusesInRound2"},
   };
   // M4: each registered rewrite's positive control also runs the mutation
   // harness (CheckMutationsRefuse, through CheckRegisteredRewrite or
@@ -10395,6 +10397,7 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"dual_gate_proj_tanh_mix",
        "PlannerPatternTest.Track2CCDualGateProjTanhMixAndShortConvAddFusions"},
       {"short_conv_add", "PlannerPatternTest.Track2CCDualGateProjTanhMixAndShortConvAddFusions"},
+      {"hc_up_fold", "PlannerPatternTest.HcUpFoldFusesInRound2"},
   };
   std::vector<std::string> tests;
   const auto* unit = ::testing::UnitTest::GetInstance();
@@ -11911,6 +11914,107 @@ TEST(PlannerPatternTest, Track2CCDualGateProjTanhMixAndShortConvAddFusions) {
     b.Output(b.Add(addend, conv));
     b.Output(conv);
     CheckRegisteredRewrite("short_conv_add", Finish(b), registry, false);
+  }
+}
+
+TEST(PlannerPatternTest, HcUpFoldFusesInRound2) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.matmul", Any(ir::Primitive(Op::kMatMul))));
+  implementations.push_back(Fake("t.hc_fold", Any(ir::Fused(FusedKind::kHcFold))));
+  implementations.push_back(Fake("t.hc_up_fold", Any(ir::Fused(FusedKind::kMatMulHcFold))));
+  implementations.push_back(Fake("t.convert", Any(ir::Primitive(Op::kConvert))));
+  const auto registry = Registry(std::move(implementations));
+
+  const auto bf16 = [](std::initializer_list<std::uint64_t> ne) {
+    return ir::Dense(Encoding::kBF16, ir::ShapeOf(ne));
+  };
+  constexpr std::uint64_t kK = 320;
+  constexpr std::uint64_t kW = 256;
+  constexpr std::uint64_t kHw = kW * 4;
+  constexpr std::uint64_t kRows = 128;
+
+  // 1) Rounded-only live output (typical prefill after hc_fold_inputs rewires readers):
+  //    fuses kMatMul + kHcFold into single-output kMatMulHcFold(rounded=true).
+  {
+    ir::Builder b;
+    const auto w_up = b.Weight(bf16({kK, kHw}), ir::WeightRef{.role = 1});
+    const auto lob = b.Input(bf16({kK, kRows}));
+    const auto xn = b.Input(bf16({kHw, kRows}));
+    ir::TensorDesc gate_req;
+    gate_req.format.encoding = Encoding::kBF16;
+    gate_req.format.layout = format::Layout::kDense;
+    const auto gate = b.Emit(ir::Primitive(Op::kMatMul), ir::ToBytes(ir::ProductParams{}),
+                             std::array{w_up, lob}, std::span(&gate_req, 1))[0];
+    const auto folded =
+        b.Fused(FusedKind::kHcFold, std::array{xn, gate},
+                ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = true});
+    b.Output(folded[1]);  // only rounded BF16 output is live
+    const auto g = Finish(b);
+    const auto planned = PlanOf(g.Clone(), registry);
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_up_fold", &Applied::pattern), 1);
+    EXPECT_EQ(
+        std::ranges::count(planned.graph.nodes(), ir::Fused(FusedKind::kMatMulHcFold),
+                           &ir::Node::key),
+        1);
+    EXPECT_EQ(
+        std::ranges::count(planned.graph.nodes(), ir::Fused(FusedKind::kHcFold), &ir::Node::key),
+        0);
+    EXPECT_EQ(
+        std::ranges::count(planned.graph.nodes(), ir::Primitive(Op::kMatMul), &ir::Node::key), 0);
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+    CheckRegisteredRewrite("hc_up_fold", g, registry, true);
+  }
+
+  // 2) Both F32 mixed and BF16 rounded live: fuses into kMatMulHcFold(F32) + kConvert(BF16).
+  {
+    ir::Builder b;
+    const auto w_up = b.Weight(bf16({kK, kHw}), ir::WeightRef{.role = 1});
+    const auto lob = b.Input(bf16({kK, kRows}));
+    const auto xn = b.Input(bf16({kHw, kRows}));
+    ir::TensorDesc gate_req;
+    gate_req.format.encoding = Encoding::kBF16;
+    gate_req.format.layout = format::Layout::kDense;
+    const auto gate = b.Emit(ir::Primitive(Op::kMatMul), ir::ToBytes(ir::ProductParams{}),
+                             std::array{w_up, lob}, std::span(&gate_req, 1))[0];
+    const auto folded =
+        b.Fused(FusedKind::kHcFold, std::array{xn, gate},
+                ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = true});
+    b.Output(folded[0]);
+    b.Output(folded[1]);
+    const auto g = Finish(b);
+    const auto planned = PlanOf(g.Clone(), registry);
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_up_fold", &Applied::pattern), 1);
+    EXPECT_EQ(
+        std::ranges::count(planned.graph.nodes(), ir::Fused(FusedKind::kMatMulHcFold),
+                           &ir::Node::key),
+        1);
+    EXPECT_EQ(
+        std::ranges::count(planned.graph.nodes(), ir::Primitive(Op::kConvert), &ir::Node::key), 1);
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+  }
+
+  // 3) Refusal controls: rows < 128 and live gate reader must not fuse.
+  for (const bool small_rows : {true, false}) {
+    const std::uint64_t r = small_rows ? 64 : kRows;
+    ir::Builder b;
+    const auto w_up = b.Weight(bf16({kK, kHw}), ir::WeightRef{.role = 1});
+    const auto lob = b.Input(bf16({kK, r}));
+    const auto xn = b.Input(bf16({kHw, r}));
+    ir::TensorDesc gate_req;
+    gate_req.format.encoding = Encoding::kBF16;
+    gate_req.format.layout = format::Layout::kDense;
+    const auto gate = b.Emit(ir::Primitive(Op::kMatMul), ir::ToBytes(ir::ProductParams{}),
+                             std::array{w_up, lob}, std::span(&gate_req, 1))[0];
+    const auto folded =
+        b.Fused(FusedKind::kHcFold, std::array{xn, gate},
+                ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = true});
+    b.Output(folded[1]);
+    if (!small_rows) b.Output(gate);  // second reader on gate
+    const auto g = Finish(b);
+    const auto planned = PlanOf(g.Clone(), registry);
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_up_fold", &Applied::pattern), 0)
+        << "small_rows=" << small_rows;
+    CheckRegisteredRewrite("hc_up_fold", g, registry, false);
   }
 }
 

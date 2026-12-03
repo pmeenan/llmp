@@ -379,6 +379,11 @@ LLMP_FUSED(kScaledUnary, "scaled_unary", sizeof(ScaledUnaryParams), 1, 1, InferF
 // BF16, in that order after it.
 LLMP_FUSED(kHcFold, "hc_fold", sizeof(HcFoldParams), 2, 3, InferFused, ValidateHcFold, kFixed,
            kWhole, true, DecomposeHcFold, kDecomposition, 0, -1, -1)
+// (w_up [K, W · hc], lob [K, T], xn [W · hc, T]): HcFoldParams (prepared == false):
+// MatMul(w_up, lob) fused into 4-stream HcFold(xn, gate), returning F32 [W, T]
+// or BF16 [W, T] when `rounded` is true (W13B).
+LLMP_FUSED(kMatMulHcFold, "mul_mat_hc_fold", sizeof(HcFoldParams), 3, 3, InferFused,
+           ValidateHcFold, kFixed, kWhole, true, DecomposeMatMulHcFold, kDecomposition, 0, -1, -1)
 // (x [W, hc, T], out [W, T], logits [hc, T]): HcParams: x + out ·
 // 2 · sigmoid(logits / hc) on each stream (hc.combine's).
 LLMP_FUSED(kHcCombine, "hc_combine", sizeof(HcParams), 3, 3, InferFused, ValidateHcCombine, kFixed,

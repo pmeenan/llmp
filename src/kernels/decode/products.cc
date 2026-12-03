@@ -1263,6 +1263,53 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
   return f16_zp ? LaunchAffineDensePipeF16ZpGlu(a, stream) : LaunchAffineDensePipeGlu(a, stream);
 }
 
+Status RunDequantGemmHcMix(const Product& p, Stream stream) {
+  const auto op = OperandOf(p.weight);
+  if (!op) return std::unexpected(op.error());
+  const auto id = DecoderOf(p.weight.format);
+  if (!id || *id != DecoderId::kAffineSplit)
+    return Refused("dequant gemm hc_mix: split affine weight only");
+  if (op->tensor_scale != nullptr)
+    return Refused("dequant gemm hc_mix: tensor-scaled weight unsupported");
+  if (p.weight.format.params.f16_activations || !AffineDensePipeFits(*op) ||
+      (op->scale_type & kAffineScaleElement) != 2U || AffineDeviceArch() < 80U)
+    return Refused("dequant gemm hc_mix: requires 4-bit bias-mode BF16-scale affine on sm_80+");
+  if (p.rows == 0 || p.rows > kMaxMatrixRows || p.outputs == 0 || (p.outputs % 32U) != 0U ||
+      p.first > op->rows || p.outputs > (op->rows - p.first) / 4U)
+    return Refused("dequant gemm hc_mix: rows or width out of range");
+  if (p.x_bf16 == nullptr || !Aligned(p.x_bf16, 16) || p.x_stride < op->k ||
+      (p.x_stride % 8U) != 0U)
+    return Refused("dequant gemm hc_mix: invalid or misaligned BF16 input");
+  if (p.hc_normed == nullptr || !Aligned(p.hc_normed, 4))
+    return Refused("dequant gemm hc_mix: invalid or misaligned BF16 hc_normed input");
+  const bool bf16_out = p.y_bf16 != nullptr;
+  if (bf16_out) {
+    if (!Aligned(p.y_bf16, 4) || p.y_stride < p.outputs || (p.y_stride % 2U) != 0U)
+      return Refused("dequant gemm hc_mix: invalid or misaligned BF16 output");
+  } else {
+    if (p.y == nullptr || !Aligned(p.y, 8) || p.y_stride < p.outputs || (p.y_stride % 2U) != 0U)
+      return Refused("dequant gemm hc_mix: invalid or misaligned F32 output");
+  }
+  const std::uint64_t x_bytes = RowSpanBytes(p.rows, p.x_stride, op->k, 2U);
+  const std::uint64_t xn_bytes = p.rows * p.outputs * 4U * 2U;
+  const std::uint64_t y_bytes = RowSpanBytes(p.rows, p.y_stride, p.outputs, bf16_out ? 2U : 4U);
+  const void* const y_span = bf16_out ? p.y_bf16 : static_cast<const void*>(p.y);
+  if (!Apart(y_span, y_bytes, p.x_bf16, x_bytes) || !Apart(y_span, y_bytes, p.hc_normed, xn_bytes))
+    return Refused("dequant gemm hc_mix: output overlaps input");
+  Args a;
+  a.w = *op;
+  a.first = static_cast<std::uint32_t>(p.first);
+  a.outputs = static_cast<std::uint32_t>(p.outputs);
+  a.rows = static_cast<std::uint32_t>(p.rows);
+  a.x_bf16 = p.x_bf16;
+  a.x_stride = p.x_stride;
+  a.hc_normed = p.hc_normed;
+  a.y = bf16_out ? nullptr : p.y;
+  a.y_bf16 = p.y_bf16;
+  a.y_stride = p.y_stride;
+  return LaunchAffineDensePipeHcMix(a, stream);
+}
+
 namespace {
 constexpr std::uint64_t Round256(std::uint64_t b) { return (b + 255) / 256 * 256; }
 }  // namespace

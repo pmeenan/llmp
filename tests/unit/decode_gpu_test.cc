@@ -9543,4 +9543,106 @@ TEST_F(DecodeGpuTest, ResidentRouteScratchCacheInvalidatesOnInterveningStep) {
   const auto y2 = d_out_after_clobber.Get<float>();
   EXPECT_EQ(std::memcmp(y1.data(), y2.data(), y1.size() * sizeof(float)), 0);
 }
+
+TEST_F(DecodeGpuTest, AffineDensePipeHcMixMatchesUnfusedReference) {
+  if (decode::AffineDeviceArch() < 80U) GTEST_SKIP() << "requires sm_80+";
+  constexpr std::uint64_t kK = 320;
+  constexpr std::uint64_t kWidth = 128;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kOutN = kWidth * kHc;
+  constexpr std::uint64_t kTestRows = 130;  // non-multiple of 128 to exercise tail rows
+
+  auto raw = MakeWeight(DecoderId::kAffineSplit, kK, kOutN, 1, rng_, false, 2, 32, 4, false);
+  const auto w = Upload(raw);
+
+  // Build BF16 inputs: lob [kK, kTestRows] and xn [kOutN, kTestRows].
+  std::vector<std::uint16_t> lob_bf16(kTestRows * kK);
+  std::vector<std::uint16_t> xn_bf16(kTestRows * kOutN);
+  std::uniform_real_distribution<float> dist(-1.5F, 1.5F);
+  auto to_bf16 = [](float v) -> std::uint16_t {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    const std::uint32_t lsb = (bits >> 16U) & 1U;
+    bits += 0x7FFFU + lsb;
+    return static_cast<std::uint16_t>(bits >> 16U);
+  };
+  auto from_bf16 = [](std::uint16_t b) -> float {
+    const std::uint32_t bits = static_cast<std::uint32_t>(b) << 16U;
+    float f = 0.0F;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  };
+  for (auto& v : lob_bf16) v = to_bf16(dist(rng_));
+  for (auto& v : xn_bf16) v = to_bf16(dist(rng_));
+
+  const Buffer d_lob(lob_bf16);
+  const Buffer d_xn(xn_bf16);
+  const Buffer d_gate(kTestRows * kOutN * sizeof(std::uint16_t));
+  const Buffer d_out_bf16(kTestRows * kWidth * sizeof(std::uint16_t));
+  const Buffer d_out_f32(kTestRows * kWidth * sizeof(float));
+
+  // Unfused reference: AffineDensePipeKernel (BF16 gate) + exact HcMixBf16 formula.
+  const auto op = decode::OperandOf(w->weight(0));
+  ASSERT_TRUE(op.has_value()) << op.error();
+  decode::Args gate_args;
+  gate_args.w = *op;
+  gate_args.first = 0;
+  gate_args.outputs = static_cast<std::uint32_t>(kOutN);
+  gate_args.rows = static_cast<std::uint32_t>(kTestRows);
+  gate_args.x_bf16 = d_lob.as<void>();
+  gate_args.x_stride = kK;
+  gate_args.y_bf16 = d_gate.as<void>();
+  gate_args.y_stride = kOutN;
+  const auto gate_ok = decode::LaunchAffineDensePipe(gate_args, nullptr);
+  ASSERT_TRUE(gate_ok.has_value()) << gate_ok.error();
+
+  // Fused BF16 output.
+  decode::Product prod_bf16;
+  prod_bf16.weight = w->weight(0);
+  prod_bf16.outputs = kWidth;
+  prod_bf16.rows = kTestRows;
+  prod_bf16.x_bf16 = d_lob.as<void>();
+  prod_bf16.x_stride = kK;
+  prod_bf16.hc_normed = d_xn.as<void>();
+  prod_bf16.y_bf16 = d_out_bf16.as<void>();
+  prod_bf16.y_stride = kWidth;
+  const auto fused_bf16_ok = decode::RunDequantGemmHcMix(prod_bf16, nullptr);
+  ASSERT_TRUE(fused_bf16_ok.has_value()) << fused_bf16_ok.error();
+
+  // Fused F32 output.
+  decode::Product prod_f32 = prod_bf16;
+  prod_f32.y_bf16 = nullptr;
+  prod_f32.y = d_out_f32.as<float>();
+  const auto fused_f32_ok = decode::RunDequantGemmHcMix(prod_f32, nullptr);
+  ASSERT_TRUE(fused_f32_ok.has_value()) << fused_f32_ok.error();
+
+  const auto gate_host = d_gate.Get<std::uint16_t>();
+  const auto got_bf16 = d_out_bf16.Get<std::uint16_t>();
+  const auto got_f32 = d_out_f32.Get<float>();
+
+  double err_sq = 0.0;
+  double ref_sq = 0.0;
+  std::uint64_t bf16_exact_mismatches = 0;
+  for (std::uint64_t t = 0; t < kTestRows; ++t) {
+    for (std::uint64_t c = 0; c < kWidth; ++c) {
+      float acc = 0.0F;
+      for (std::uint64_t k = 0; k < kHc; ++k) {
+        const std::uint64_t idx = (((t * kHc) + k) * kWidth) + c;
+        const float xn_v = from_bf16(xn_bf16[idx]);
+        const float g_v = from_bf16(gate_host[idx]);
+        acc = std::fmaf(xn_v, 1.0F / (1.0F + std::expf(-g_v)), acc);
+      }
+      const float ref_f32 = acc * 0.25F;
+      const std::uint16_t ref_bf16 = to_bf16(ref_f32);
+      const std::uint64_t out_idx = (t * kWidth) + c;
+      const double diff = static_cast<double>(got_f32[out_idx]) - static_cast<double>(ref_f32);
+      err_sq += diff * diff;
+      ref_sq += static_cast<double>(ref_f32) * static_cast<double>(ref_f32);
+      if (got_bf16[out_idx] != ref_bf16) ++bf16_exact_mismatches;
+    }
+  }
+  const double nmse = ref_sq > 0.0 ? (err_sq / ref_sq) : err_sq;
+  EXPECT_LT(nmse, 1e-6);
+  EXPECT_LE(bf16_exact_mismatches, (kTestRows * kWidth) / 1000U);
+}
 }  // namespace

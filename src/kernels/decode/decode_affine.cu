@@ -8072,6 +8072,364 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
 #endif
 }
 
+// GGML's CUDA Sigmoid(g) = 1 / (1 + expf(-g)) as llmp_fused.cu compiles it
+// under -use_fast_math (mul.ftz by -log2(e), ex2.approx.ftz, add.ftz,
+// rcp.approx.ftz), matching HcMixBf16Kernel bit-for-bit at 4 instructions.
+__device__ __forceinline__ float GgmlFastSigmoid(float g) {
+  float t, e, d, s;
+  asm("mul.ftz.f32 %0, %1, 0fBFB8AA3B;" : "=f"(t) : "f"(g));
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(t));
+  asm("add.ftz.f32 %0, %1, 0f3F800000;" : "=f"(d) : "f"(e));
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(s) : "f"(d));
+  return s;
+}
+
+// W13B: Fused 4-bit bias-mode BF16-scale affine hc_up + 4-stream HcMixBf16 epilogue.
+// Each 128x128x64 (2-stage, 2 CTAs/SM) CTA tiles 32 output columns c0..c0+31 across
+// all 4 HC streams simultaneously (128 weight rows = kBN). Within each warp wn (0..3),
+// nt = 0..3 holds the exact same 8 columns c0 + wn*8 + 0..7 for streams k = 0..3, so
+// every thread has all 4 stream gate accumulators in registers with zero shuffles and
+// zero gate DRAM traffic.
+template <int kBM, int kBN, int kStages, bool kBf16Out>
+__global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) ? 2 : 1)
+    AffineDensePipeHcMixKernel(const Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int kMt = (kBM / 2) / 16;  // 4 (64 rows/warp)
+  constexpr int kNt = (kBN / 4) / 8;   // 4 (one 8-col tile per HC stream k = 0..3)
+  static_assert(kNt == 4, "AffineDensePipeHcMixKernel requires 4 HC streams");
+  extern __shared__ __align__(16) std::uint8_t dense_smem[];
+  auto* const as_base = reinterpret_cast<__nv_bfloat16*>(dense_smem);
+  std::uint8_t* const b_codes_base =
+      dense_smem + (kStages * kBM * kAfDenseBK * sizeof(__nv_bfloat16));
+  auto* const b_sb_base =
+      reinterpret_cast<uint2*>(b_codes_base + (kStages * kBN * kAfDenseCodeStride));
+  const auto as_stage = [&](int stage) -> __nv_bfloat16* {
+    return as_base + (stage * kBM * kAfDenseBK);
+  };
+  const auto bc_stage = [&](int stage) -> std::uint8_t* {
+    return b_codes_base + (stage * kBN * kAfDenseCodeStride);
+  };
+  const auto sb_stage = [&](int stage) -> uint2* { return b_sb_base + (stage * kBN); };
+
+  const Operand& w = a.w;
+  const std::uint32_t width = a.outputs;
+  const std::uint32_t grid_n = gridDim.x;
+  const std::uint32_t grid_m = gridDim.y;
+  const std::uint32_t l2_group =
+      max(min(grid_m, 4U),
+          min(grid_m, static_cast<std::uint32_t>((16ULL << 20U) /
+                                                 (static_cast<std::uint64_t>(kBM) * w.k * 2U))));
+  const std::uint32_t linear = (blockIdx.y * grid_n) + blockIdx.x;
+  const std::uint32_t tiles_per_group = l2_group * grid_n;
+  const std::uint32_t group_id = linear / tiles_per_group;
+  const std::uint32_t first_m = group_id * l2_group;
+  const std::uint32_t group_m = min(grid_m - first_m, l2_group);
+  const std::uint32_t in_group = linear % tiles_per_group;
+  const std::uint32_t tile_m = first_m + (in_group % group_m);
+  const std::uint32_t tile_n = in_group / group_m;
+
+  const std::uint32_t m0 = tile_m * static_cast<std::uint32_t>(kBM);
+  const std::uint32_t c0 = tile_n * 32U;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t warp_id = tid >> 5U;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wm = warp_id >> 2U;  // 0..1
+  const std::uint32_t wn = warp_id & 3U;   // 0..3
+  const std::uint32_t g = lane >> 2U;      // 0..7
+  const std::uint32_t q = lane & 3U;       // 0..3
+
+  const std::uint32_t steps = w.k / kAfDenseBK;
+  const bool grp32 = (w.group == 32U);
+  const bool grp128 = (w.group == 128U);
+
+  // B loader: 2 threads/row (br = tid >> 1, half = tid & 1).
+  // br layout within the CTA: warp_n = br >> 5 (0..3), stream_k = (br >> 3) & 3 (0..3),
+  // sub_c = br & 7 (0..7). Thus warp wn's nt = 0..3 hold streams k = 0..3 for the same 8 cols.
+  const std::uint32_t br = tid >> 1U;
+  const std::uint32_t half = tid & 1U;
+  const std::uint32_t wn_br = br >> 5U;
+  const std::uint32_t stream_k = (br >> 3U) & 3U;
+  const std::uint32_t c_col_b = c0 + (wn_br * 8U) + (br & 7U);
+  const bool b_live = c_col_b < width;
+  const std::uint32_t b_row = a.first + (b_live ? ((stream_k * width) + c_col_b) : 0U);
+  const bool b_aligned16 =
+      ((reinterpret_cast<std::uintptr_t>(w.data) & 15U) == 0U) && ((w.row_bytes & 15U) == 0U);
+  const std::uint8_t* const b_row_data =
+      w.data + (static_cast<std::uint64_t>(b_row) * w.row_bytes);
+  const std::uint64_t b_scale_row =
+      static_cast<std::uint64_t>(b_row) * static_cast<std::uint64_t>(w.scale_row_bytes);
+
+  const std::uint32_t arow0 = tid >> 3U;
+  const std::uint32_t acol8 = tid & 7U;
+  const auto* const x_bf16 = static_cast<const __nv_bfloat16*>(a.x_bf16);
+  const bool a_full = (m0 + static_cast<std::uint32_t>(kBM)) <= a.rows;
+  const __nv_bfloat16* const a_bf16_base =
+      x_bf16 + (static_cast<std::uint64_t>(m0 + arow0) * a.x_stride) + (acol8 * 8U);
+  const std::uint64_t a_stride32 = static_cast<std::uint64_t>(32U) * a.x_stride;
+
+  const std::uint8_t* const sb_ptr = (half == 0U) ? w.scales : w.biases;
+  const bool sb_vec8 = (w.group == 128U || w.group == 64U || w.group == 32U) &&
+                       ((w.scale_row_bytes & 15U) == 0U) &&
+                       ((reinterpret_cast<std::uintptr_t>(w.scales) & 15U) == 0U) &&
+                       (w.biases == nullptr ||
+                        ((reinterpret_cast<std::uintptr_t>(w.biases) & 15U) == 0U));
+  uint4 sb_cache = make_uint4(0U, 0U, 0U, 0U);
+
+  auto issue_async = [&](std::uint32_t st, int stage) {
+    const std::uint32_t k0 = st * kAfDenseBK;
+    const std::uint32_t swz_half = half ^ ((br >> 2U) & 1U);
+    std::uint8_t* const b_dst = bc_stage(stage) + (br * kAfDenseCodeStride) + (swz_half * 16U);
+    if (b_live) {
+      const std::uint8_t* const b_src = b_row_data + (st * 32U) + (half * 16U);
+      if (b_aligned16) {
+        CpAsync16(b_dst, b_src);
+      } else {
+        const uint2 lo = __ldg(reinterpret_cast<const uint2*>(b_src));
+        const uint2 hi = __ldg(reinterpret_cast<const uint2*>(b_src + 8U));
+        *reinterpret_cast<uint2*>(b_dst) = lo;
+        *reinterpret_cast<uint2*>(b_dst + 8U) = hi;
+      }
+    } else {
+      *reinterpret_cast<uint4*>(b_dst) = make_uint4(0U, 0U, 0U, 0U);
+    }
+    __nv_bfloat16* const a_stage = as_stage(stage);
+    constexpr int kARows = kBM / 32;
+    const __nv_bfloat16* a_src = a_bf16_base + k0;
+    if (a_full) {
+#pragma unroll
+      for (int i = 0; i < kARows; ++i) {
+        const std::uint32_t r = arow0 + (static_cast<std::uint32_t>(i) * 32U);
+        const std::uint32_t s_c8 = acol8 ^ (r & 7U);
+        CpAsync16(a_stage + (r * kAfDenseBK) + (s_c8 * 8U), a_src);
+        a_src += a_stride32;
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < kARows; ++i) {
+        const std::uint32_t r = arow0 + (static_cast<std::uint32_t>(i) * 32U);
+        const std::uint32_t s_c8 = acol8 ^ (r & 7U);
+        __nv_bfloat16* const a_dst = a_stage + (r * kAfDenseBK) + (s_c8 * 8U);
+        if (m0 + r < a.rows) {
+          CpAsync16(a_dst, a_src);
+        } else {
+          *reinterpret_cast<uint4*>(a_dst) = make_uint4(0U, 0U, 0U, 0U);
+        }
+        a_src += a_stride32;
+      }
+    }
+    CpAsyncCommit();
+    if (b_live && sb_ptr != nullptr) {
+      const bool vec8_ok =
+          sb_vec8 && (grp32    ? (((st & ~3U) + 4U) <= steps)
+                      : grp128 ? ((((st >> 1U) & ~7U) + 8U) <= (steps >> 1U))
+                               : (((st & ~7U) + 8U) <= steps));
+      if (vec8_ok) {
+        const std::uint32_t reload = grp32 ? (st & 3U) : (grp128 ? (st & 15U) : (st & 7U));
+        if (reload == 0U) {
+          const std::uint64_t at =
+              b_scale_row +
+              (static_cast<std::uint64_t>(grp32 ? (st * 2U) : (grp128 ? (st >> 1U) : st)) * 2U);
+          sb_cache = __ldg(reinterpret_cast<const uint4*>(sb_ptr + at));
+        }
+      }
+    }
+  };
+
+  auto commit_sb = [&](std::uint32_t st, int stage) {
+    const std::uint32_t k0 = st * kAfDenseBK;
+    uint2* const sb_dst = sb_stage(stage);
+    std::uint32_t packed = 0U;
+    if (b_live && sb_ptr != nullptr) {
+      const bool vec8_ok =
+          sb_vec8 && (grp32    ? (((st & ~3U) + 4U) <= steps)
+                      : grp128 ? ((((st >> 1U) & ~7U) + 8U) <= (steps >> 1U))
+                               : (((st & ~7U) + 8U) <= steps));
+      if (vec8_ok) {
+        if (grp32) {
+          const std::uint32_t widx = st & 3U;
+          packed = (widx == 0U)   ? sb_cache.x
+                   : (widx == 1U) ? sb_cache.y
+                   : (widx == 2U) ? sb_cache.z
+                                  : sb_cache.w;
+        } else {
+          const std::uint32_t idx = grp128 ? ((st >> 1U) & 7U) : (st & 7U);
+          const std::uint32_t widx = idx >> 1U;
+          const std::uint32_t sw = (widx == 0U)   ? sb_cache.x
+                                   : (widx == 1U) ? sb_cache.y
+                                   : (widx == 2U) ? sb_cache.z
+                                                  : sb_cache.w;
+          packed = SplatBf16Half(sw, (idx & 1U) != 0U);
+        }
+      } else if (grp32) {
+        const std::uint32_t g0 = k0 / 32U;
+        const std::uint64_t at0 = b_scale_row + (static_cast<std::uint64_t>(g0) * 2U);
+        const std::uint32_t v0 = AffineScalarBits(sb_ptr + at0, 2U);
+        const std::uint32_t v1 = AffineScalarBits(sb_ptr + at0 + 2U, 2U);
+        packed = v0 | (v1 << 16U);
+      } else {
+        const std::uint32_t grp = k0 / w.group;
+        const std::uint64_t at = b_scale_row + (static_cast<std::uint64_t>(grp) * 2U);
+        const std::uint32_t v0 = AffineScalarBits(sb_ptr + at, 2U);
+        packed = v0 | (v0 << 16U);
+      }
+    }
+    reinterpret_cast<std::uint32_t*>(sb_dst)[(br * 2U) + half] = packed;
+  };
+
+  float c[kMt][kNt][4];
+#pragma unroll
+  for (int mt = 0; mt < kMt; ++mt)
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt)
+#pragma unroll
+      for (int l = 0; l < 4; ++l) c[mt][nt][l] = 0.0f;
+
+#pragma unroll
+  for (int s = 0; s < kStages - 1; ++s) {
+    if (static_cast<std::uint32_t>(s) < steps) {
+      issue_async(static_cast<std::uint32_t>(s), s);
+      commit_sb(static_cast<std::uint32_t>(s), s);
+    } else {
+      CpAsyncCommit();
+    }
+  }
+
+  const std::uint32_t row_b_base = (wn * static_cast<std::uint32_t>(kBN / 4)) + g;
+  const std::uint32_t b_swz = (g & 4U) << 2U;
+  const std::uint32_t a_row_base = (wm * static_cast<std::uint32_t>(kBM / 2)) + (lane & 15U);
+  const std::uint32_t lane_r7 = lane & 7U;
+  const std::uint32_t lane_c8 = lane >> 4U;
+
+  for (std::uint32_t st = 0; st < steps; ++st) {
+    CpAsyncWait<kStages - 2>();
+    __syncthreads();
+    const std::uint32_t nxt_st = st + static_cast<std::uint32_t>(kStages - 1);
+    const int nxt_stage = static_cast<int>(nxt_st % static_cast<std::uint32_t>(kStages));
+    if (nxt_st < steps) {
+      issue_async(nxt_st, nxt_stage);
+    } else {
+      CpAsyncCommit();
+    }
+
+    const int cur = static_cast<int>(st % static_cast<std::uint32_t>(kStages));
+    const __nv_bfloat16* const a_cur = as_stage(cur);
+    const std::uint8_t* const bc_cur = bc_stage(cur);
+    const uint2* const sb_cur = sb_stage(cur);
+
+    uint2 sb_raw[kNt];
+    uint2 sb[kNt];
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
+      sb_raw[nt] = sb_cur[row_b_base + (static_cast<std::uint32_t>(nt) * 8U)];
+      sb[nt] = grp32 ? make_uint2(SplatBf16Half(sb_raw[nt].x, false),
+                                  SplatBf16Half(sb_raw[nt].y, false))
+                     : sb_raw[nt];
+    }
+
+    std::uint32_t af[2][4];
+    {
+      const std::uint32_t s_c8_0 = lane_c8 ^ lane_r7;
+      LdMatrix4(af[0], a_cur + (a_row_base * kAfDenseBK) + (s_c8_0 * 8U));
+    }
+
+#pragma unroll
+    for (int kk = 0; kk < kAfDenseBK; kk += 16) {
+      if (grp32 && kk == 32) {
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          sb[nt] =
+              make_uint2(SplatBf16Half(sb_raw[nt].x, true), SplatBf16Half(sb_raw[nt].y, true));
+        }
+      }
+      const std::uint32_t s_c8 = ((static_cast<std::uint32_t>(kk) >> 3U) + lane_c8) ^ lane_r7;
+      const std::uint32_t s_c8_nxt =
+          ((static_cast<std::uint32_t>(kk + 16) >> 3U) + lane_c8) ^ lane_r7;
+      const std::uint32_t boff = ((static_cast<std::uint32_t>(kk) >> 1U) + q) ^ b_swz;
+      std::uint32_t b0[kNt];
+      std::uint32_t b1[kNt];
+#pragma unroll
+      for (int nt = 0; nt < kNt; ++nt) {
+        const std::uint32_t bidx =
+            ((row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * kAfDenseCodeStride) + boff;
+        const std::uint32_t p0 = bc_cur[bidx];
+        const std::uint32_t p1 = bc_cur[bidx + 4U];
+        b0[nt] = AffineDecodePairBf16(p0, sb[nt].x, sb[nt].y);
+        b1[nt] = AffineDecodePairBf16(p1, sb[nt].x, sb[nt].y);
+      }
+#pragma unroll
+      for (int mt = 0; mt < kMt; ++mt) {
+        if (mt + 1 < kMt) {
+          LdMatrix4(af[(mt + 1) & 1],
+                    a_cur +
+                        ((a_row_base + (static_cast<std::uint32_t>(mt + 1) * 16U)) * kAfDenseBK) +
+                        (s_c8 * 8U));
+        } else if (kk + 16 < kAfDenseBK) {
+          LdMatrix4(af[(mt + 1) & 1], a_cur + (a_row_base * kAfDenseBK) + (s_c8_nxt * 8U));
+        }
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          Mma<__nv_bfloat16>(c[mt][nt], af[mt & 1], b0[nt], b1[nt]);
+        }
+      }
+    }
+
+    if (nxt_st < steps) {
+      commit_sb(nxt_st, nxt_stage);
+    }
+  }
+  CpAsyncWait<0>();
+  __syncthreads();
+
+  // Epilogue: 100% bit-identical to AffineDensePipeKernel(kBf16Out=true) + HcMixBf16Kernel.
+  const std::uint32_t col = c0 + (wn * 8U) + (q * 2U);
+  if (col < width) {
+    const auto* const xn_bf16 = static_cast<const __nv_bfloat16*>(a.hc_normed);
+    auto emit_row = [&](std::uint32_t row, int mt, int lo_idx, int hi_idx) {
+      if (row >= a.rows) return;
+      const std::uint64_t xn_base = (static_cast<std::uint64_t>(row) * 4ULL * width) + col;
+      std::uint32_t xn_raw[4];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        xn_raw[k] = __ldg(reinterpret_cast<const std::uint32_t*>(
+            xn_bf16 + xn_base + (static_cast<std::uint64_t>(k) * width)));
+      }
+      float acc0 = 0.0f;
+      float acc1 = 0.0f;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const __nv_bfloat162 g_b2 =
+            __float22bfloat162_rn(make_float2(c[mt][k][lo_idx], c[mt][k][hi_idx]));
+        const float2 g_f2 = __bfloat1622float2(g_b2);
+        __nv_bfloat162 n_b2;
+        std::memcpy(&n_b2, &xn_raw[k], sizeof(n_b2));
+        const float2 n_f2 = __bfloat1622float2(n_b2);
+        acc0 = fmaf(n_f2.x, GgmlFastSigmoid(g_f2.x), acc0);
+        acc1 = fmaf(n_f2.y, GgmlFastSigmoid(g_f2.y), acc1);
+      }
+      acc0 *= 0.25f;
+      acc1 *= 0.25f;
+      if constexpr (kBf16Out) {
+        auto* const dst = static_cast<__nv_bfloat16*>(a.y_bf16) +
+                          (static_cast<std::uint64_t>(row) * a.y_stride) + col;
+        *reinterpret_cast<std::uint32_t*>(dst) = PackBf16PairF32(acc0, acc1);
+      } else {
+        float* const dst = a.y + (static_cast<std::uint64_t>(row) * a.y_stride) + col;
+        *reinterpret_cast<float2*>(dst) = make_float2(acc0, acc1);
+      }
+    };
+#pragma unroll
+    for (int mt = 0; mt < kMt; ++mt) {
+      const std::uint32_t r0 = m0 + (wm * static_cast<std::uint32_t>(kBM / 2)) +
+                               (static_cast<std::uint32_t>(mt) * 16U) + g;
+      emit_row(r0, mt, 0, 1);
+      emit_row(r0 + 8U, mt, 2, 3);
+    }
+  }
+#else
+  (void)a;
+#endif
+}
+
 __device__ __forceinline__ std::uint32_t AffineDecodePairF16Zp(std::uint32_t byte_val,
                                                                std::uint32_t s2_bits,
                                                                std::uint32_t ctr2_bits) {
@@ -8847,6 +9205,35 @@ Status LaunchAffineDensePipeKind(const Args& a, bool wide_m, cudaStream_t s) {
     return Launched(name);
   }
   return std::unexpected("dense pipe: device lacks required shared memory");
+}
+
+template <int kBM, int kBN, int kStages, bool kBf16Out>
+bool LaunchAffineDensePipeHcMixInst(const Args& a, cudaStream_t s) {
+  static std::atomic<int> cache[16] = {};
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0) return false;
+  bool ok = false;
+  if (device < 16) {
+    const int v = cache[device].load(std::memory_order_relaxed);
+    if (v < 0) return false;
+    if (v > 0) ok = true;
+  }
+  constexpr std::uint32_t kSmem = AffineDensePipeSharedBytes<kBM, kBN, kStages, true>();
+  if (!ok) {
+    int optin = 0;
+    ok = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) ==
+             cudaSuccess &&
+         static_cast<std::uint32_t>(optin) >= kSmem &&
+         cudaFuncSetAttribute(AffineDensePipeHcMixKernel<kBM, kBN, kStages, kBf16Out>,
+                              cudaFuncAttributeMaxDynamicSharedMemorySize,
+                              static_cast<int>(kSmem)) == cudaSuccess;
+    if (device < 16) cache[device].store(ok ? 1 : -1, std::memory_order_relaxed);
+    if (!ok) (void)cudaGetLastError();
+  }
+  if (!ok) return false;
+  const dim3 grid(Blocks(a.outputs, 32U), Blocks(a.rows, kBM));
+  AffineDensePipeHcMixKernel<kBM, kBN, kStages, kBf16Out><<<grid, kAfDenseThreads, kSmem, s>>>(a);
+  return true;
 }
 
 template <int kBM, int kStages, bool kGlu, bool kBf16In, bool kBf16Scale, bool kBf16Out>
@@ -10433,6 +10820,20 @@ Status LaunchAffineDensePipeGlu(const Args& a, Stream stream) {
   }
   return bf16_scale ? LaunchAffineDensePipeKind<false, true, false, true>(a, wide_m, s)
                     : LaunchAffineDensePipeKind<false, false, false, true>(a, wide_m, s);
+}
+
+Status LaunchAffineDensePipeHcMix(const Args& a, Stream stream) {
+  if (!AffineDensePipeFits(a.w) || (a.w.scale_type & kAffineScaleElement) != 2U) {
+    return std::unexpected("dense pipe hc_mix: requires 4-bit bias-mode BF16-scale affine weight");
+  }
+  if (a.rows == 0 || a.outputs == 0) return {};
+  auto* const s = static_cast<cudaStream_t>(stream);
+  const bool bf16_out = a.y_bf16 != nullptr;
+  const bool ok =
+      bf16_out ? LaunchAffineDensePipeHcMixInst<kAfDenseBM, kAfDenseBN, 2, true>(a, s)
+               : LaunchAffineDensePipeHcMixInst<kAfDenseBM, kAfDenseBN, 2, false>(a, s);
+  if (!ok) return std::unexpected("dense pipe hc_mix: device lacks required shared memory");
+  return Launched("llmp.decode.affine_dense_pipe_hc_mix");
 }
 
 Status LaunchAffineGroupedVector(const Args& a, bool glu, Stream stream) {

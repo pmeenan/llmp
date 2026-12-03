@@ -926,6 +926,103 @@ std::optional<Match> HcMixMatch(const MatchContext& c, NodeId anchor) {
   return b.Finish({{m1, 0}, {s2, 1}}, std::move(emit));
 }
 
+// hc_up_fold (round 2): fuse BF16 hc_up kMatMul(w_up, lob) into its sole
+// 4-stream kHcFold(xn, gate) consumer after hc_fold_inputs has rewired readers
+// to rounded BF16, eliminating gate DRAM traffic and HcMixBf16Kernel launches.
+std::optional<Match> HcUpFoldMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& fold = c.node(anchor);
+  if (c.taken(anchor) || fold.key != ir::Fused(FusedKind::kHcFold) || fold.nsrc != 2 ||
+      fold.nout == 0) {
+    return std::nullopt;
+  }
+  const auto fp = fold.Params<ir::HcFoldParams>();
+  if (fp.streams != 4 || fp.prepared) {
+    return std::nullopt;
+  }
+  const TensorId xn = fold.src[0];
+  const TensorId gate = fold.src[1];
+  if (!xn.valid() || !gate.valid() || c.tensor(xn).format.encoding != Encoding::kBF16 ||
+      c.tensor(gate).format.encoding != Encoding::kBF16) {
+    return std::nullopt;
+  }
+  const NodeId mm_id = Made(c, gate);
+  if (!Is(c, mm_id, Op::kMatMul) || c.taken(mm_id) || c.node(mm_id).nsrc != 2) {
+    return std::nullopt;
+  }
+  const auto gate_readers = c.readers(gate);
+  if (gate_readers.size() != 1 || gate_readers[0] != anchor || c.kept(gate) || c.external(gate)) {
+    return std::nullopt;
+  }
+  const TensorId w_up = c.node(mm_id).src[0];
+  const TensorId lob = c.node(mm_id).src[1];
+  if (!Weight(c, w_up) || !lob.valid() || c.tensor(lob).format.encoding != Encoding::kBF16) {
+    return std::nullopt;
+  }
+  const std::uint64_t rows = c.tensor(lob).ne(1);
+  const std::uint64_t width = c.tensor(fold.out[0]).ne(0);
+  if (rows < 128 || width == 0 || (width % 32U) != 0 ||
+      c.tensor(w_up).ne(1) != width * 4U || c.tensor(xn).ne(0) != width * 4U ||
+      c.tensor(xn).ne(1) != rows) {
+    return std::nullopt;
+  }
+  const TensorId out0 = fold.out[0];
+  const TensorId out1 = (fp.rounded && fold.nout == 2) ? fold.out[1] : TensorId{};
+  const auto is_live = [&](TensorId t) {
+    return t.valid() && (!c.readers(t).empty() || c.kept(t) || c.external(t));
+  };
+  const bool out0_live = is_live(out0);
+  const bool out1_live = is_live(out1);
+  if (!out0_live && !out1_live) {
+    return std::nullopt;
+  }
+  Building b(c);
+  if (!b.Add({mm_id, anchor})) {
+    return std::nullopt;
+  }
+  std::array<TensorId, 2> outs{};
+  std::size_t out_count = 0;
+  if (out0_live) outs[out_count++] = out0;
+  if (out1_live) outs[out_count++] = out1;
+  if (!b.Closed(std::span(outs).first(out_count))) {
+    return std::nullopt;
+  }
+  const bool emit_rounded_only = !out0_live && out1_live;
+  const ir::HcFoldParams fused_params{
+      .streams = 4, .prepared = false, .rounded = emit_rounded_only, .eps = 0.0f};
+  const std::array<const ir::TensorDesc*, 3> src_descs = {&c.tensor(w_up), &c.tensor(lob),
+                                                          &c.tensor(xn)};
+  const std::array<const ir::TensorDesc*, 1> out_descs = {
+      emit_rounded_only ? &c.tensor(out1) : &c.tensor(out0)};
+  if (!Has(c, ir::Fused(FusedKind::kMatMulHcFold), src_descs, out_descs,
+           ir::ToBytes(fused_params))) {
+    return std::nullopt;
+  }
+  if (out0_live && out1_live) {
+    const std::array<const ir::TensorDesc*, 1> cvt_s = {&c.tensor(out0)};
+    const std::array<const ir::TensorDesc*, 1> cvt_o = {&c.tensor(out1)};
+    if (!Has(c, Prim(Op::kConvert), cvt_s, cvt_o, {})) {
+      return std::nullopt;
+    }
+  }
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& g = r.original();
+    ContextOf(r, g.node(anchor));
+    ir::Builder& rb = r.builder();
+    const TensorId fused =
+        rb.Fused(FusedKind::kMatMulHcFold, std::array{r.Map(w_up), r.Map(lob), r.Map(xn)},
+                 fused_params)[0];
+    if (emit_rounded_only) {
+      r.Set(out1, fused);
+    } else if (!out1_live) {
+      r.Set(out0, fused);
+    } else {
+      r.Set(out0, fused);
+      r.Set(out1, rb.Convert(fused, Encoding::kBF16));
+    }
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit));
+}
+
 // hc_combine: a combine no mix took (before a block that reads the streams
 // itself, or the head's gather) as llmp.hc.combine.
 std::optional<Match> HcCombineMatch(const MatchContext& c, NodeId anchor) {
