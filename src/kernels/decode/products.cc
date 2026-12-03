@@ -938,7 +938,10 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       op->bits == 4U && (op->scale_type & kAffineF16Tiles) == 0U &&
       ((op->scale_type & kAffineZeroPoint) == 0U || p.rows >= 64U) &&
       (op->group == 32U || (op->group >= 64U && (op->group % 64U) == 0U)) && (op->k % 64U) == 0U &&
-      AffineDeviceArch() == 121U;
+      (AffineDeviceArch() == 121U ||
+       (AffineDeviceArch() >= 80U && p.rows >= 128U &&
+        ((p.rows + 127U) / 128U) * ((p.outputs + 127U) / 128U) >=
+            static_cast<std::uint64_t>(AffineDeviceSms())));
   if (affine_dense_bf16) {
     const bool is_permuted = (id == DecoderId::kAffinePermuted);
     const void* pipe_x_bf16 = (!is_permuted && bf16_input) ? p.x_bf16 : nullptr;
@@ -1023,8 +1026,12 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   // medium-M prefill (64..1024 rows) on sm_121: avoids writing/reading 4x
   // dequantized F16 weights through DRAM when memory-bandwidth bound.
   if (id == DecoderId::kAffineSplit && f16 && !bf16_input && !bf16_output &&
-      AffineDensePipeF16ZpFits(*op) && AffineDeviceArch() == 121 && p.rows >= 64U &&
-      p.rows <= 1024U) {
+      AffineDensePipeF16ZpFits(*op) &&
+      (AffineDeviceArch() == 121U ||
+       (AffineDeviceArch() >= 80U && p.rows >= 128U &&
+        ((p.rows + 127U) / 128U) * ((p.outputs + 127U) / 128U) >=
+            static_cast<std::uint64_t>(AffineDeviceSms()))) &&
+      p.rows >= 64U && p.rows <= 1024U) {
     const std::uint64_t x_f16_bytes = p.rows * static_cast<std::uint64_t>(op->k) * 2U;
     if (p.scratch != nullptr && p.scratch_bytes >= x_f16_bytes && Aligned(p.scratch, 16) &&
         Apart(p.scratch, x_f16_bytes, p.x, RowSpanBytes(p.rows, p.x_stride, op->k, 4U)) &&

@@ -446,6 +446,7 @@ Status LaunchAffineVectorMulti(const MultiArgs& args, Stream stream);
 bool AffineDensePipeFits(const Operand& w);
 bool AffineDensePipeF16ZpFits(const Operand& w);
 std::uint32_t AffineDeviceArch();
+std::uint32_t AffineDeviceSms();
 Status LaunchAffineDensePipe(const Args& args, Stream stream);
 Status LaunchAffineDensePipeF16Zp(const Args& args, Stream stream);
 Status LaunchAffineDensePipeF16ZpGlu(const Args& args, Stream stream);
