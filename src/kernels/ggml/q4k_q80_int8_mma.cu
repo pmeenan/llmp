@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Blackwell sm_121a cp.async-pipelined INT8 MMA GEMM for GGUF Q4_K, Q8_0, and
-// dispatch across Q5_K, Q6_K, IQ4_NL, and IQ4_XS (q4k_q80_int8_mma.cuh).
+// dispatch across Q2_K, Q3_K, Q5_K, Q6_K, IQ4_NL, and IQ4_XS (q4k_q80_int8_mma.cuh).
 
 #include "kernels/ggml/q4k_q80_int8_mma_common.cuh"
 
@@ -772,6 +772,12 @@ template <bool kIds, bool kGlu>
 cudaError_t LaunchByType(const mmq_args& args, const float* gate_f32, ggml_glu_op glu_op,
                          float glu_limit, void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
   switch (args.type_x) {
+    case GGML_TYPE_Q2_K:
+      return LaunchQ2KInt8Mma(args, kIds, kGlu, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout,
+                              stream);
+    case GGML_TYPE_Q3_K:
+      return LaunchQ3KInt8Mma(args, kIds, kGlu, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout,
+                              stream);
     case GGML_TYPE_Q4_K:
       return LaunchQ4KMode<kIds, kGlu>(args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout,
                                        stream);
@@ -845,11 +851,14 @@ bool CanUseQ4KQ80Int8Mma(int device_cc, const mmq_args& args) {
     }
   } else {
     // Dense / batched-head: gate strictly on measured GB10 winning regimes
-    // (Q4_K/Q5_K/Q6_K >= 128; Q8_0 >= 3072; IQ4_XS >= 4096; IQ4_NL >= 6144).
-    const int64_t min_cols = (args.type_x == GGML_TYPE_Q8_0)     ? 3072
-                             : (args.type_x == GGML_TYPE_IQ4_XS) ? 4096
-                             : (args.type_x == GGML_TYPE_IQ4_NL) ? 6144
-                                                                 : 128;
+    // (Q2_K >= 64; Q4_K/Q5_K/Q6_K >= 128; Q8_0 >= 3072; Q3_K/IQ4_XS >= 4096;
+    // IQ4_NL >= 6144).
+    const int64_t min_cols =
+        (args.type_x == GGML_TYPE_Q2_K)                                     ? 64
+        : (args.type_x == GGML_TYPE_Q8_0)                                   ? 3072
+        : (args.type_x == GGML_TYPE_Q3_K || args.type_x == GGML_TYPE_IQ4_XS) ? 4096
+        : (args.type_x == GGML_TYPE_IQ4_NL)                                 ? 6144
+                                                                            : 128;
     if (args.ncols_dst < min_cols) {
       return false;
     }

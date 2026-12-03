@@ -86,12 +86,24 @@ void MmqCase(ggml_type type, ggml_prec precision, ggml_backend_cuda_context& con
       }
       break;
     }
-    case GGML_TYPE_Q2_K:
-      mul_mat_q_case<GGML_TYPE_Q2_K, GGML_PREC_Q8>(context, args, stream);
+    case GGML_TYPE_Q2_K: {
+      const int cc = ggml_cuda_info().devices[context.device].cc;
+      if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream));
+      } else {
+        mul_mat_q_case<GGML_TYPE_Q2_K, GGML_PREC_Q8>(context, args, stream);
+      }
       break;
-    case GGML_TYPE_Q3_K:
-      mul_mat_q_case<GGML_TYPE_Q3_K, GGML_PREC_Q8>(context, args, stream);
+    }
+    case GGML_TYPE_Q3_K: {
+      const int cc = ggml_cuda_info().devices[context.device].cc;
+      if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream));
+      } else {
+        mul_mat_q_case<GGML_TYPE_Q3_K, GGML_PREC_Q8>(context, args, stream);
+      }
       break;
+    }
     case GGML_TYPE_Q4_K: {
       const int cc = ggml_cuda_info().devices[context.device].cc;
       if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
@@ -810,8 +822,9 @@ std::expected<void, KernelFailure> MulMatQ(LaunchContext& launch, ggml_tensor* n
   const bool use_mxfp4_f8 = w_type == GGML_TYPE_MXFP4 && w_prec == GGML_PREC_F8;
   const bool use_q4k_q80_mma =
       blackwell_mma_available(cc) &&
-      (w_type == GGML_TYPE_Q4_K || w_type == GGML_TYPE_Q5_K || w_type == GGML_TYPE_Q6_K ||
-       w_type == GGML_TYPE_Q8_0 || w_type == GGML_TYPE_IQ4_NL || w_type == GGML_TYPE_IQ4_XS);
+      (w_type == GGML_TYPE_Q2_K || w_type == GGML_TYPE_Q3_K || w_type == GGML_TYPE_Q4_K ||
+       w_type == GGML_TYPE_Q5_K || w_type == GGML_TYPE_Q6_K || w_type == GGML_TYPE_Q8_0 ||
+       w_type == GGML_TYPE_IQ4_NL || w_type == GGML_TYPE_IQ4_XS);
   if (ggml_cuda_mmq_llmp_column_group_override == 0 && (use_mxfp4_f8 || use_q4k_q80_mma)) {
     const ggml_tensor* weights = node->src[0];
     const ggml_tensor* input = node->src[1];
@@ -1124,8 +1137,9 @@ std::expected<void, KernelFailure> MulMatQGlu(LaunchContext& launch, ggml_tensor
   const ggml_prec prec_src1 = PackingPrecision(up, cc);
   const ggml_type type = up->src[0]->type;
   if (ggml_cuda_mmq_llmp_column_group_override == 0 && blackwell_mma_available(cc) &&
-      (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
-       type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS)) {
+      (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ||
+       type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+       type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS)) {
     const auto chosen = ChosenTile(launch, type, prec_src1, up->src[0]->ne[1], up->ne[1]);
     if (!chosen) return std::unexpected(chosen.error());
     const int j_best = chosen->J;

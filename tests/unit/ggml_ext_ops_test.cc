@@ -16765,7 +16765,11 @@ TEST_F(GgmlExtOpsTest, Int8MmaQ6KQ5KIq4DenseAndTailShapesMatchReference) {
     std::int64_t n;
     std::int64_t m;
   };
-  const std::array<Case, 9> cases = {{
+  const std::array<Case, 13> cases = {{
+      {GGML_TYPE_Q2_K, 512, 192, 64},
+      {GGML_TYPE_Q2_K, 1024, 133, 137},
+      {GGML_TYPE_Q3_K, 512, 192, 4096},
+      {GGML_TYPE_Q3_K, 512, 133, 4101},
       {GGML_TYPE_Q6_K, 512, 192, 128},
       {GGML_TYPE_Q6_K, 1024, 133, 137},
       {GGML_TYPE_Q5_K, 512, 192, 128},
@@ -16809,7 +16813,10 @@ TEST_F(GgmlExtOpsTest, Int8MmaRoutedMoePairGluAndQ8DstMatchReference) {
     ggml_type down_type;
     kg::PairGluQ8Layout layout;
   };
-  const std::array<Case, 6> cases = {{
+  const std::array<Case, 9> cases = {{
+      {GGML_TYPE_Q2_K, GGML_TYPE_Q2_K, kg::PairGluQ8Layout::kD2S6},
+      {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, kg::PairGluQ8Layout::kD4},
+      {GGML_TYPE_Q3_K, GGML_TYPE_Q3_K, kg::PairGluQ8Layout::kD4},
       {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, kg::PairGluQ8Layout::kDS4},
       {GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, kg::PairGluQ8Layout::kDS4},
       {GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, kg::PairGluQ8Layout::kD4},

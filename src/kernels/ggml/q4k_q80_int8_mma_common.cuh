@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Shared device helpers and epilogue for Blackwell sm_121a INT8 MMA GGUF
-// kernels (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS).
+// kernels (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS).
 
 #ifndef LLMP_KERNELS_GGML_Q4K_Q80_INT8_MMA_COMMON_CUH_
 #define LLMP_KERNELS_GGML_Q4K_Q80_INT8_MMA_COMMON_CUH_
@@ -19,6 +19,8 @@
 
 namespace llmp::kernels::ggml::int8_mma_detail {
 
+constexpr int kQ2KBlockBytes = sizeof(block_q2_K);    // 84 B
+constexpr int kQ3KBlockBytes = sizeof(block_q3_K);    // 110 B
 constexpr int kQ4KBlockBytes = sizeof(block_q4_K);    // 144 B = 9 x 16 B
 constexpr int kQ5KBlockBytes = sizeof(block_q5_K);    // 176 B = 11 x 16 B
 constexpr int kQ6KBlockBytes = sizeof(block_q6_K);    // 210 B
@@ -27,6 +29,8 @@ constexpr int kIq4NlBlockBytes = sizeof(block_iq4_nl);  // 18 B
 constexpr int kIq4XsBlockBytes = sizeof(block_iq4_xs);  // 136 B
 constexpr int kColYBytes = sizeof(block_q8_1_mmq);    // 144 B = 9 x 16 B
 
+static_assert(kQ2KBlockBytes == 84);
+static_assert(kQ3KBlockBytes == 110);
 static_assert(kQ4KBlockBytes == 144);
 static_assert(kQ5KBlockBytes == 176);
 static_assert(kQ6KBlockBytes == 210);
@@ -36,8 +40,9 @@ static_assert(kIq4XsBlockBytes == 136);
 static_assert(kColYBytes == 144);
 
 constexpr bool IsSupportedInt8MmaType(ggml_type t) {
-  return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
-         t == GGML_TYPE_Q8_0 || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS;
+  return t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K || t == GGML_TYPE_Q4_K ||
+         t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q8_0 ||
+         t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS;
 }
 
 constexpr int BlockElementsOf(ggml_type t) {
@@ -507,6 +512,12 @@ inline int64_t TotalXBytes(const mmq_args& args, int blocks_per_row, int block_b
   return (samp_span + chan_span + row_span) * block_bytes;
 }
 
+cudaError_t LaunchQ2KInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
+                             const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
+                             void* q8_dst, int q8_dst_layout, cudaStream_t stream);
+cudaError_t LaunchQ3KInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
+                             const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
+                             void* q8_dst, int q8_dst_layout, cudaStream_t stream);
 cudaError_t LaunchQ5KInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                              const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
                              void* q8_dst, int q8_dst_layout, cudaStream_t stream);
