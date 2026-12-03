@@ -955,6 +955,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::uint64_t lane_scratch_ = 0, launch_pool_reserve_ = 0;
   std::uint64_t host_input_bytes_ = 0;
   std::uint64_t single_plan_floor_bytes_ = 0;
+  std::vector<std::uint64_t> single_stage_plan_floor_bytes_;
   std::uint64_t working_set_plan_bytes_ = 0;
   std::uint64_t plan_floor_bytes_ = 0;
   void* inputs_staging_ = nullptr;

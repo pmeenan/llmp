@@ -408,7 +408,7 @@ void Llm::Prewarm() {
   constexpr std::array<std::uint32_t, 3> kWidths{1U, 2U, 4U};
   const std::uint32_t hi = verify_rows_;
   const std::uint32_t lo = verify_rows_ >= 3 ? verify_rows_ - 1 : verify_rows_;
-  const auto add_verify_family = [&](bool sampled, bool include_mixed) {
+  const auto add_verify_uniform = [&](bool sampled) {
     for (const std::uint32_t w : kWidths) {
       for (const std::uint32_t rows : {hi, lo}) {
         const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
@@ -416,7 +416,9 @@ void Llm::Prewarm() {
                      en::ModelRunner::PrewarmItem::Capture::kFull);
       }
     }
-    if (!include_mixed || lo == hi) return;
+  };
+  const auto add_verify_mixed = [&](bool sampled) {
+    if (lo == hi) return;
     // C=2 mixed {hi, lo} pairs: [hi, lo] and [lo, hi].
     const bool inv2 = mode.row_invariant;
     const std::array<std::uint32_t, 2> p_hl{hi, lo};
@@ -438,16 +440,10 @@ void Llm::Prewarm() {
       }
     }
   };
-  // 1. Canonical kVerify shapes for C=1, 2, 4. When device sampling is active,
-  // prewarm sampled=true (used by default sampling and logprobs/scored requests)
-  // including {hi, lo} depth mixtures, plus uniform sampled=false.
-  if (device_sampling_) {
-    add_verify_family(/*sampled=*/true, /*include_mixed=*/true);
-    add_verify_family(/*sampled=*/false, /*include_mixed=*/false);
-  } else {
-    add_verify_family(/*sampled=*/false, /*include_mixed=*/true);
-  }
-  // 2. Canonical kCommit shapes (single-slot and batched) for C=1, 2, 4.
+  // Order prewarm by hit probability and bytes-per-plan so small high-hit
+  // kCommit and kDraft plans fit alongside greedy & sampled kVerify plans
+  // within plan_floor_bytes headroom:
+  // 1. Canonical kCommit shapes (single-slot and batched) for C=1, 2, 4.
   if (runner_->has_commit_places(0)) {
     const std::uint32_t ctx = runner_->slots().context(0);
     if (runner_->can_batch_commit(0)) {
@@ -479,7 +475,57 @@ void Llm::Prewarm() {
       }
     }
   }
-  // 3. Canonical uniform kDraft shapes (1-row and uniform catch-up) for C=1, 2, 4.
+  // 2. Canonical uniform and high-frequency mixed kDraft shapes (Tiers A-C).
+  const auto add_draft_tail = [&]() {
+    for (const auto& draft : mode.drafters) {
+      const bool block = draft.shape == en::DrafterSpec::Shape::kBlock;
+      const bool greedy = draft.device_tokens && device_greedy_;
+      const auto capture = (!block && draft.max_depth >= 2 && greedy)
+                               ? en::ModelRunner::PrewarmItem::Capture::kBody
+                               : en::ModelRunner::PrewarmItem::Capture::kFull;
+      if (!draft.catch_up || block || !greedy) continue;
+      const std::uint32_t max_r = std::min<std::uint32_t>(verify_rows_, 4U);
+      const std::uint32_t top_lo = max_r >= 3 ? max_r - 2U : 1U;
+      const std::uint32_t mid = max_r - 1U;
+      if (slots_ >= 4 && top_lo > 1U) {
+        // Tier D: single-slot 1-row catch-up with remaining 3 slots in {top_lo, mid, max_r}.
+        for (std::size_t pos = 0; pos < 4; ++pos) {
+          for (std::uint32_t x = max_r; x >= top_lo; --x) {
+            for (std::uint32_t y = max_r; y >= top_lo; --y) {
+              for (std::uint32_t z = max_r; z >= top_lo; --z) {
+                if (x >= mid && y >= mid && z >= mid) continue;
+                std::array<std::uint32_t, 4> quad{};
+                std::array<std::uint32_t, 3> others{x, y, z};
+                std::size_t oi = 0;
+                for (std::size_t k = 0; k < 4; ++k) {
+                  quad[k] = (k == pos) ? 1U : others[oi++];
+                }
+                add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy,
+                                  false, false, capture);
+              }
+            }
+          }
+        }
+        // Tier E: two-slot 1-row catch-up with the other two slots in {mid, max_r}.
+        for (std::size_t p0 = 0; p0 < 4; ++p0) {
+          for (std::size_t p1 = p0 + 1; p1 < 4; ++p1) {
+            for (std::uint32_t x : {max_r, mid}) {
+              for (std::uint32_t y : {max_r, mid}) {
+                std::array<std::uint32_t, 4> quad{};
+                std::array<std::uint32_t, 2> others{x, y};
+                std::size_t oi = 0;
+                for (std::size_t k = 0; k < 4; ++k) {
+                  quad[k] = (k == p0 || k == p1) ? 1U : others[oi++];
+                }
+                add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy,
+                                  false, false, capture);
+              }
+            }
+          }
+        }
+      }
+    }
+  };
   for (const auto& draft : mode.drafters) {
     const bool block = draft.shape == en::DrafterSpec::Shape::kBlock;
     const bool greedy = draft.device_tokens && device_greedy_;
@@ -498,35 +544,87 @@ void Llm::Prewarm() {
         }
       }
     }
-    // Mixed per-slot catch-up kDraft compositions for C=2 and C=4 (ordered by
-    // frequency around kept ~ 2: 1-off from [2,2,2,2] for C=4 and {2,3}/{2,1}
-    // pairs for C=2). PrewarmHotPlans bounds these cleanly by plan_floor_bytes
-    // headroom, eliminating mid-wave CPU plan-lowering stalls and eager passes.
     if (draft.catch_up && !block && greedy) {
-      const std::uint32_t max_r = std::min<std::uint32_t>(verify_rows_, 3U);
-      if (slots_ >= 4 && max_r >= 2) {
-        const std::array<std::uint32_t, 2> deltas =
-            max_r >= 3 ? std::array<std::uint32_t, 2>{3U, 1U}
-                       : std::array<std::uint32_t, 2>{1U, 1U};
-        for (std::size_t di = 0; di < (max_r >= 3 ? 2U : 1U); ++di) {
-          for (std::size_t pos = 0; pos < 4; ++pos) {
-            std::array<std::uint32_t, 4> quad{2U, 2U, 2U, 2U};
-            quad[pos] = deltas[di];
-            add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy, false,
+      const std::uint32_t max_r = std::min<std::uint32_t>(verify_rows_, 4U);
+      if (slots_ >= 2 && max_r >= 2) {
+        for (std::uint32_t r0 = max_r; r0 >= 1; --r0) {
+          for (std::uint32_t r1 = max_r; r1 >= 1; --r1) {
+            if (r0 == r1) continue;
+            const std::array<std::uint32_t, 2> pair{r0, r1};
+            add_composed_rows(draft.stage, planner::Phase::kDraft, pair, false, 1U, greedy, false,
                               false, capture);
           }
         }
       }
-      if (slots_ >= 2 && max_r >= 2) {
-        for (const std::pair<std::uint32_t, std::uint32_t> pr :
-             {std::pair{2U, 3U}, std::pair{3U, 2U}, std::pair{2U, 1U}, std::pair{1U, 2U}}) {
-          if (pr.first > max_r || pr.second > max_r) continue;
-          const std::array<std::uint32_t, 2> pair{pr.first, pr.second};
-          add_composed_rows(draft.stage, planner::Phase::kDraft, pair, false, 1U, greedy, false,
-                            false, capture);
+      if (slots_ >= 4 && max_r >= 2) {
+        const std::uint32_t top_lo = max_r >= 3 ? max_r - 2U : 1U;
+        const std::uint32_t mid = max_r - 1U;
+        // Tier A: {mid, max_r}^4 (highest probability around kept ~ max_r - 1).
+        for (std::uint32_t a : {max_r, mid}) {
+          for (std::uint32_t b : {max_r, mid}) {
+            for (std::uint32_t c : {max_r, mid}) {
+              for (std::uint32_t d : {max_r, mid}) {
+                if (a == b && b == c && c == d) continue;
+                const std::array<std::uint32_t, 4> quad{a, b, c, d};
+                add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy,
+                                  false, false, capture);
+              }
+            }
+          }
+        }
+        // Tier B: remaining {top_lo, mid, max_r}^4 quads.
+        if (top_lo < mid) {
+          for (std::uint32_t a = max_r; a >= top_lo; --a) {
+            for (std::uint32_t b = max_r; b >= top_lo; --b) {
+              for (std::uint32_t c = max_r; c >= top_lo; --c) {
+                for (std::uint32_t d = max_r; d >= top_lo; --d) {
+                  if (a >= mid && b >= mid && c >= mid && d >= mid) continue;
+                  if (a == b && b == c && c == d) continue;
+                  const std::array<std::uint32_t, 4> quad{a, b, c, d};
+                  add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy,
+                                    false, false, capture);
+                }
+              }
+            }
+          }
+        }
+        // Tier C: single-slot 1-row catch-up with the other 3 slots in {mid, max_r}.
+        if (top_lo > 1U) {
+          for (std::size_t pos = 0; pos < 4; ++pos) {
+            for (std::uint32_t x : {max_r, mid}) {
+              for (std::uint32_t y : {max_r, mid}) {
+                for (std::uint32_t z : {max_r, mid}) {
+                  std::array<std::uint32_t, 4> quad{};
+                  std::array<std::uint32_t, 3> others{x, y, z};
+                  std::size_t oi = 0;
+                  for (std::size_t k = 0; k < 4; ++k) {
+                    quad[k] = (k == pos) ? 1U : others[oi++];
+                  }
+                  add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy,
+                                    false, false, capture);
+                }
+              }
+            }
+          }
         }
       }
     }
+  }
+  // 3. Canonical uniform kVerify (greedy all + sampled hi), then greedy mixed
+  // {hi, lo} kVerify, then kDraft Tiers D-E, then sampled lo/mixed kVerify.
+  add_verify_uniform(/*sampled=*/false);
+  if (device_sampling_) {
+    for (const std::uint32_t w : kWidths) {
+      const bool invariant = mode.row_invariant && (hi > 1 || w > 1);
+      add_composed(0, planner::Phase::kVerify, w, hi, hi, device_greedy_, true, invariant,
+                   en::ModelRunner::PrewarmItem::Capture::kFull);
+    }
+  }
+  add_verify_mixed(/*sampled=*/false);
+  add_draft_tail();
+  if (device_sampling_) {
+    add_verify_uniform(/*sampled=*/true);
+    add_verify_mixed(/*sampled=*/true);
   }
   if (items.empty()) return;
   const auto report = runner_->PrewarmHotPlans(items);

@@ -657,6 +657,9 @@ Status ModelRunner::Setup() {
                : bytes;
   };
   std::vector<std::uint64_t> carry(slots_.stages(), 0);
+  single_stage_plan_floor_bytes_.assign(slots_.stages(), 0);
+  std::uint64_t c4_verify_plan_bytes = 0;
+  std::uint64_t c4_draft_plan_bytes = 0;
   for (const pl::StepShape& shape : config_.setup_shapes) {
     if (auto checked = CheckShape(shape); !checked) {
       return Error(std::format("a setup shape: {}", checked.error()));
@@ -719,9 +722,22 @@ Status ModelRunner::Setup() {
     inputs = std::max(inputs, measured->inputs);
     outputs = std::max(outputs, measured->outputs);
     single_plan_floor_bytes_ = std::max(single_plan_floor_bytes_, measured->host);
-    working_set_plan_bytes_ =
-        add_sat(working_set_plan_bytes_,
-                add_sat(measured->host, expected_graph_bytes(shape, p, measured->launches)));
+    if (shape.stage < single_stage_plan_floor_bytes_.size()) {
+      single_stage_plan_floor_bytes_[shape.stage] =
+          std::max(single_stage_plan_floor_bytes_[shape.stage], measured->host);
+    }
+    const std::uint64_t shape_plan_bytes =
+        add_sat(measured->host, expected_graph_bytes(shape, p, measured->launches));
+    working_set_plan_bytes_ = add_sat(working_set_plan_bytes_, shape_plan_bytes);
+    if (shape.segments.size() >= 4) {
+      if (shape.stage == 0 && shape.phase == pl::Phase::kVerify) {
+        c4_verify_plan_bytes = std::max(c4_verify_plan_bytes, shape_plan_bytes);
+      } else if (shape.stage > 0 && shape.phase == pl::Phase::kDraft &&
+                 shape.segments[0].rows > 1 && shape.segments[0].rows <= config_.max_verify_rows &&
+                 shape.segments[0].outputs <= 1) {
+        c4_draft_plan_bytes = std::max(c4_draft_plan_bytes, shape_plan_bytes);
+      }
+    }
   }
   // A readback lands in the output staging: one row of it at least.
   retains_head_rows_ = greedy_heads && heads_retained;
@@ -751,9 +767,33 @@ Status ModelRunner::Setup() {
       lanes = std::max(lanes, measured->lanes);
       commit_inputs = std::max(commit_inputs, measured->inputs);
       single_plan_floor_bytes_ = std::max(single_plan_floor_bytes_, measured->host);
+      if (shape.stage < single_stage_plan_floor_bytes_.size()) {
+        single_stage_plan_floor_bytes_[shape.stage] =
+            std::max(single_stage_plan_floor_bytes_[shape.stage], measured->host);
+      }
       working_set_plan_bytes_ =
           add_sat(working_set_plan_bytes_,
                   add_sat(measured->host, expected_graph_bytes(shape, **p, measured->launches)));
+    }
+  }
+  // Account for C=4 speculative mixed verify (1-off depth transitions) and
+  // mixed per-slot catch-up draft plans in the working-set floor so prewarm
+  // and reclaim protection cover the actual C=4 hot set without re-measuring
+  // every tuple during Setup.
+  if (slots_.slots() >= 4 && config_.max_verify_rows >= 3) {
+    constexpr std::uint64_t kC4VerifyMixedFloor = 10;
+    const std::uint64_t c4_draft_mixed_floor = config_.max_verify_rows >= 4 ? 200U : 80U;
+    const auto mul_sat = [](std::uint64_t a, std::uint64_t b) {
+      std::uint64_t out = 0;
+      return __builtin_mul_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
+    };
+    if (c4_verify_plan_bytes != 0) {
+      working_set_plan_bytes_ =
+          add_sat(working_set_plan_bytes_, mul_sat(kC4VerifyMixedFloor, c4_verify_plan_bytes));
+    }
+    if (c4_draft_plan_bytes != 0) {
+      working_set_plan_bytes_ =
+          add_sat(working_set_plan_bytes_, mul_sat(c4_draft_mixed_floor, c4_draft_plan_bytes));
     }
   }
   plan_floor_bytes_ = working_set_plan_bytes_;
@@ -2258,7 +2298,10 @@ ModelRunner::PrewarmReport ModelRunner::PrewarmHotPlans(std::span<const PrewarmI
     Plans::Entry* entry = plans_.Find(lookup_key_);
     if (entry == nullptr) {
       const std::uint64_t plan_need =
-          single_plan_floor_bytes_ != 0 ? single_plan_floor_bytes_ : 0;
+          shape.stage < single_stage_plan_floor_bytes_.size() &&
+                  single_stage_plan_floor_bytes_[shape.stage] != 0
+              ? single_stage_plan_floor_bytes_[shape.stage]
+              : single_plan_floor_bytes_;
       if (plan_need > headroom()) {
         note_skip(std::format("plan headroom ({} > {})", plan_need, headroom()));
         continue;
