@@ -5,16 +5,34 @@
 
 #include "kernels/decode/decoders.cuh"
 #include "kernels/decode/launch.h"
+#include "kernels/decode/sm86_kernels.h"
 #include "kernels/decode/templates.cuh"
 
 namespace llmp::kernels::decode {
 namespace {
 
+Status LaunchFp8ScaledVector(const Args& a, Stream stream) {
+  if (auto r = TryLaunchFp8Sm86Vector(a, stream)) return *r;
+  return LaunchVector<Fp8ScaledSplit>(a, stream);
+}
+
+Status LaunchFp8ScaledMatrix(const Args& a, Stream stream) {
+  if (auto r = TryLaunchFp8Sm86Matrix(a, stream)) return *r;
+  return LaunchMatrix<Fp8ScaledSplit, true>(a, stream);
+}
+
+constexpr DecoderKernels Fp8ScaledSplitKernels() {
+  DecoderKernels k = KernelsOf<Fp8ScaledSplit>();
+  k.by_template[static_cast<int>(Template::kVector)] = &LaunchFp8ScaledVector;
+  k.by_template[static_cast<int>(Template::kMatrix)] = &LaunchFp8ScaledMatrix;
+  return k;
+}
+
 constexpr DecoderKernels kSplit = KernelsOf<Mxfp8Split>();
 constexpr DecoderKernels kAtoms = KernelsOf<Mxfp8Atoms>();
 constexpr DecoderKernels kFp4Split = KernelsOf<Mxfp4Split>();
 constexpr DecoderKernels kFp4Atoms = KernelsOf<Mxfp4Atoms>();
-constexpr DecoderKernels kFp8ScaledSplit = KernelsOf<Fp8ScaledSplit>();
+constexpr DecoderKernels kFp8ScaledSplit = Fp8ScaledSplitKernels();
 
 }  // namespace
 

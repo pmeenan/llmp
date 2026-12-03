@@ -1,0 +1,30 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Pre-Blackwell (sm_80..89) high-bandwidth software NVFP4 and pre-Ada
+// (sm_80..88) software E4M3 FP8 decode and Tensor-Core prefill kernels.
+
+#ifndef LLMP_KERNELS_DECODE_SM86_KERNELS_H_
+#define LLMP_KERNELS_DECODE_SM86_KERNELS_H_
+
+#include <optional>
+
+#include "kernels/decode/launch.h"
+
+namespace llmp::kernels::decode {
+
+// Returns a Status if the sm_80..89 software NVFP4 GEMV handled the launch,
+// or std::nullopt to fall through to the generic template launcher.
+std::optional<Status> TryLaunchNvfp4Sm86Vector(const Args& a, bool atoms, Stream stream);
+
+// Returns a Status if the sm_80..88 software E4M3 GEMV handled the launch,
+// or std::nullopt to fall through to the generic template launcher.
+std::optional<Status> TryLaunchFp8Sm86Vector(const Args& a, Stream stream);
+
+// Returns a Status if the sm_80..88 software E4M3 128x128x64 cp.async
+// Tensor-Core DensePipe handled the launch, or std::nullopt to fall through.
+std::optional<Status> TryLaunchFp8Sm86Matrix(const Args& a, Stream stream);
+
+}  // namespace llmp::kernels::decode
+
+#endif  // LLMP_KERNELS_DECODE_SM86_KERNELS_H_

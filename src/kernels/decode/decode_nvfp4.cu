@@ -12,6 +12,7 @@
 
 #include "kernels/decode/decoders.cuh"
 #include "kernels/decode/launch.h"
+#include "kernels/decode/sm86_kernels.h"
 #include "kernels/decode/templates.cuh"
 
 namespace llmp::kernels::decode {
@@ -99,13 +100,26 @@ __device__ __forceinline__ void UnpackUe4m3x4Half2(std::uint32_t sc, __half2 out
   }
 }
 #else
+__device__ __forceinline__ float2 E2m1ByteToFloat2Unscaled(std::uint32_t byte_val) {
+  // Every E2M1 nibble n is bit-exactly 2^14 * f16(((n & 8) << 12) | ((n & 7) << 9)),
+  // including +/-0.0 and subnormal +/-0.5.
+  const std::uint32_t h2_bits =
+      (((byte_val & 0x08U) << 12U) | ((byte_val & 0x07U) << 9U)) |
+      (((byte_val & 0x80U) << 24U) | ((byte_val & 0x70U) << 21U));
+  __half2 h2;
+  std::memcpy(&h2, &h2_bits, sizeof(h2));
+  return __half22float2(h2);
+}
 __device__ __forceinline__ std::uint32_t Nvfp4DecodePairBf16(std::uint32_t byte_val, float s) {
-  return PackBf16x2(E2m1(byte_val & 15U) * s, E2m1(byte_val >> 4U) * s);
+  const float2 f = E2m1ByteToFloat2Unscaled(byte_val);
+  const float s14 = s * 16384.0f;
+  return PackBf16x2(f.x * s14, f.y * s14);
 }
 __device__ __forceinline__ std::uint32_t Nvfp4DecodePairBf16Scaled(std::uint32_t byte_val, float s,
                                                                    float ts) {
-  const float st = s * ts;
-  return PackBf16x2(E2m1(byte_val & 15U) * st, E2m1(byte_val >> 4U) * st);
+  const float2 f = E2m1ByteToFloat2Unscaled(byte_val);
+  const float st14 = (s * ts) * 16384.0f;
+  return PackBf16x2(f.x * st14, f.y * st14);
 }
 #endif
 
@@ -1035,8 +1049,15 @@ Status LaunchNvfp4GroupedGlu(const Args& a, Stream stream) {
   return LaunchGroupedGlu<D>(a, stream);
 }
 
+template <class D>
+Status LaunchNvfp4Vector(const Args& a, Stream stream) {
+  if (auto r = TryLaunchNvfp4Sm86Vector(a, std::is_same_v<D, Nvfp4Atoms>, stream)) return *r;
+  return LaunchVector<D>(a, stream);
+}
+
 constexpr DecoderKernels Nvfp4SplitKernels() {
   DecoderKernels k = KernelsOf<Nvfp4Split>();
+  k.by_template[static_cast<int>(Template::kVector)] = &LaunchNvfp4Vector<Nvfp4Split>;
   k.by_template[static_cast<int>(Template::kGrouped)] = &LaunchNvfp4Grouped<Nvfp4Split>;
   k.by_template[static_cast<int>(Template::kGroupedGlu)] = &LaunchNvfp4GroupedGlu<Nvfp4Split>;
   return k;
@@ -1044,6 +1065,7 @@ constexpr DecoderKernels Nvfp4SplitKernels() {
 
 constexpr DecoderKernels Nvfp4AtomsKernels() {
   DecoderKernels k = KernelsOf<Nvfp4Atoms>();
+  k.by_template[static_cast<int>(Template::kVector)] = &LaunchNvfp4Vector<Nvfp4Atoms>;
   k.by_template[static_cast<int>(Template::kGrouped)] = &LaunchNvfp4Grouped<Nvfp4Atoms>;
   k.by_template[static_cast<int>(Template::kGroupedGlu)] = &LaunchNvfp4GroupedGlu<Nvfp4Atoms>;
   return k;
