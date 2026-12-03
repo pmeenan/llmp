@@ -530,14 +530,20 @@ TEST(MappingTest, Gemma4AndQwen38UseOneCanonicalMappingWithMoveStableDialects) {
 
   const auto gguf = PolicyRules(qwen, {"qwen4exp", "gguf"});
   const auto native = PolicyRules(qwen, {"qwen3_8_flash_next", "safetensors"});
+  const auto mlx = PolicyRules(qwen, {"qwen4exp", "mlx"});
   ASSERT_TRUE(gguf);
   ASSERT_TRUE(native);
+  ASSERT_TRUE(mlx);
   ASSERT_FALSE(gguf->empty());
   ASSERT_FALSE(native->empty());
+  ASSERT_EQ(mlx->size(), 2U);
   EXPECT_NE(gguf->front().gate, native->front().gate);
   EXPECT_EQ(native->front().text, qwen.policies.front().text);
   EXPECT_TRUE(std::ranges::all_of(*gguf, &PolicyRule::common_read));
-  EXPECT_TRUE(std::ranges::none_of(*native, &PolicyRule::common_read));
+  EXPECT_TRUE(std::ranges::all_of(*native, &PolicyRule::common_read));
+  EXPECT_TRUE(std::ranges::all_of(*mlx, &PolicyRule::common_read));
+  EXPECT_EQ((*mlx)[1].text, "max_decode_rows 16\n");
+  EXPECT_FALSE((*mlx)[1].text.contains("owner_row_invariant"));
   EXPECT_TRUE(PolicyRules(qwen, {{}, "safetensors"}));
   EXPECT_FALSE(PolicyRules(qwen, {"qwen4exp", {}}));
 

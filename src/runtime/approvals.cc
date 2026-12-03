@@ -3628,7 +3628,7 @@ constexpr std::array kApprovals{
              .spec = "f184c790c9dd92cdee3b849805a5221b53e00ac12c746444768c34a3950ced87",
              .max_context = 262144,
              .max_slots = kAnyOwners,
-             .policy = ApprovedPolicy::kNone,
+             .policy = ApprovedPolicy::kMappingOrNone,
              .mapping = &spec::mappings::Qwen38Mapping,
              .performance = PerformanceStatus::kSlower},
     // Its mapping deliberately has no policy rules: the engine's default

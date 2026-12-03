@@ -635,9 +635,17 @@ static_assert(kNativeParams.size() == kParams.size() + 23);
 // products decode the experts; zero-centered norms and A that an import
 // did not fold reach the fused patterns as derived parameters.
 constexpr std::array kNativePolicies = {
-    PolicyRule{.gate = kActivationScales, .text = kPolicies[0].text},
+    PolicyRule{.gate = kActivationScales, .text = kPolicies[0].text, .common_read = true},
     PolicyRule{.text = "max_decode_rows 16\n"
-                       "enable owner_row_invariant\n"},
+                       "enable owner_row_invariant\n",
+               .common_read = true},
+};
+// MLX checkpoints keep by_rows enabled (no owner_row_invariant) so decode
+// uses compact grouped-vector and M=1..4 direct-register affine kernels,
+// while sharing common_read across concurrent owners.
+constexpr std::array kNativeMlxPolicies = {
+    PolicyRule{.gate = kActivationScales, .text = kPolicies[0].text, .common_read = true},
+    PolicyRule{.text = "max_decode_rows 16\n", .common_read = true},
 };
 constexpr std::array<std::string_view, 2> kNativeSourceArchitectures = {
     "qwen3_8_flash_next",
@@ -1343,7 +1351,8 @@ constexpr SourceDialect NativeTargetDialect(std::string_view architecture,
           .semantic = kQwen38NativeSemantic,
           .ignored_tensors = kNativeIgnoredTensors,
           .ignored_tensor_prefixes = kNativeIgnoredPrefixes,
-          .policies = kNativePolicies,
+          .policies = (container == "mlx") ? std::span<const PolicyRule>(kNativeMlxPolicies)
+                                           : std::span<const PolicyRule>(kNativePolicies),
           .gates = kNativeGates,
           .lists = kQwen38NativeLists,
           .extended_components = true,

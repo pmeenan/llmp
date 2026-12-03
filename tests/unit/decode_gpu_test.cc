@@ -6940,10 +6940,13 @@ TEST_F(DecodeGpuTest, AffineClusterMultiGroup64Bf16MatchesSeparate) {
         sp.y_stride = outs[i];
         sp.scratch = scratch.as<void>();
         sp.scratch_bytes = scratch_bytes;
-        const bool m1_direct = (rows == 1 && decoder == DecoderId::kAffineSplit);
-        sp.vector_path = (arch_ == 121 && !m1_direct) ? decode::VectorPath::kTiles
-                                                      : decode::VectorPath::kAutoRows;
-        if (require_bit_exact && arch_ == 121 && !m1_direct) {
+        std::uint64_t total_codes = 0;
+        for (std::uint32_t p = 0; p < num_projs; ++p) total_codes += (outs[p] * k) / 2U;
+        const bool direct = (decoder == DecoderId::kAffineSplit) &&
+                            (rows == 1 || (rows <= 4 && total_codes < (16ULL << 20U)));
+        sp.vector_path = (arch_ == 121 && !direct) ? decode::VectorPath::kTiles
+                                                   : decode::VectorPath::kAutoRows;
+        if (require_bit_exact && arch_ == 121 && !direct) {
           sp.vector_split = 1;
           sp.vector_cluster = 1;
         }
@@ -7092,10 +7095,10 @@ TEST_F(DecodeGpuTest, AffineClusterMultiGroup32Bf16MatchesSeparate) {
         sp.y_stride = outs[i];
         sp.scratch = scratch.as<void>();
         sp.scratch_bytes = scratch_bytes;
-        const bool m1_direct = (rows == 1);
-        sp.vector_path = (arch_ == 121 && !m1_direct) ? decode::VectorPath::kTiles
-                                                      : decode::VectorPath::kAutoRows;
-        if (arch_ == 121 && !m1_direct) {
+        const bool direct = (rows <= 4);
+        sp.vector_path = (arch_ == 121 && !direct) ? decode::VectorPath::kTiles
+                                                   : decode::VectorPath::kAutoRows;
+        if (arch_ == 121 && !direct) {
           sp.vector_split = 1;
           sp.vector_cluster = 1;
         }
@@ -9039,7 +9042,7 @@ TEST_F(DecodeGpuTest, AffineClusterMultiGroup32K2560MatchesSeparate) {
     weights.push_back(Upload(MakeWeight(DecoderId::kAffineSplit, kK, kOuts[i] + 4, 1, rng_, false,
                                         2, 128, 128, false, 32)));
   }
-  for (const std::uint64_t rows : {std::uint64_t{2}, std::uint64_t{4}}) {
+  for (const std::uint64_t rows : {std::uint64_t{2}, std::uint64_t{4}, std::uint64_t{6}}) {
     SCOPED_TRACE(std::format("rows={}", rows));
     const Inputs x = MakeInputs(rows, kK, rng_);
     const std::uint64_t scratch_bytes = decode::AffinePreparedBytes(kK, rows, 1);
@@ -9062,17 +9065,19 @@ TEST_F(DecodeGpuTest, AffineClusterMultiGroup32K2560MatchesSeparate) {
       mp.outputs[i] = kOuts[i];
       mp.y[i] = y_multi[i]->as<float>();
       mp.y_stride[i] = kOuts[i];
-      ASSERT_TRUE(decode::RunVector({.weight = weights[i]->weight(),
-                                     .first = 2,
-                                     .outputs = kOuts[i],
-                                     .x = x.device->as<float>(),
-                                     .rows = rows,
-                                     .x_stride = x.stride,
-                                     .y = y_ref[i]->as<float>(),
-                                     .y_stride = kOuts[i],
-                                     .scratch = scratch.as<void>(),
-                                     .scratch_bytes = scratch_bytes,
-                                     .vector_path = decode::VectorPath::kTiles,
+      ASSERT_TRUE(decode::RunVector(
+                      {.weight = weights[i]->weight(),
+                       .first = 2,
+                       .outputs = kOuts[i],
+                       .x = x.device->as<float>(),
+                       .rows = rows,
+                       .x_stride = x.stride,
+                       .y = y_ref[i]->as<float>(),
+                       .y_stride = kOuts[i],
+                       .scratch = scratch.as<void>(),
+                       .scratch_bytes = scratch_bytes,
+                       .vector_path = (rows <= 4 ? decode::VectorPath::kAutoRows
+                                                 : decode::VectorPath::kTiles),
                                      .bf16_input_truncation = true},
                                     nullptr)
                       .has_value());
@@ -9137,11 +9142,7 @@ TEST_F(DecodeGpuTest, AffineVectorMultiSubsetGroupingMatchesSeparate) {
                                        .y_stride = kOuts[i],
                                        .scratch = scratch.as<void>(),
                                        .scratch_bytes = scratch_bytes,
-                                       .vector_path =
-                                           ((arch_ == 121 && rows >= 2 &&
-                                             !(num_projs == 3 && i == 1))
-                                                ? decode::VectorPath::kTiles
-                                                : decode::VectorPath::kAutoRows),
+                                       .vector_path = decode::VectorPath::kAutoRows,
                                        .bf16_input_truncation = true},
                                       nullptr)
                         .has_value());
@@ -9166,7 +9167,8 @@ TEST_F(DecodeGpuTest, AffineGroupedVectorActiveCols1VsMultiMatchesFp64) {
   constexpr std::uint32_t kExperts = 5;
   constexpr std::uint64_t kOut = 67;
   for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}}) {
-    for (const std::uint64_t kK : {std::uint64_t{512}, std::uint64_t{1024}}) {
+    for (const std::uint64_t kK :
+         {std::uint64_t{512}, std::uint64_t{640}, std::uint64_t{1024}, std::uint64_t{2560}}) {
       SCOPED_TRACE(std::format("group={} k={}", group, kK));
       std::vector<std::unique_ptr<DeviceWeight>> gate_w;
       std::vector<std::unique_ptr<DeviceWeight>> up_w;
@@ -9541,5 +9543,4 @@ TEST_F(DecodeGpuTest, ResidentRouteScratchCacheInvalidatesOnInterveningStep) {
   const auto y2 = d_out_after_clobber.Get<float>();
   EXPECT_EQ(std::memcmp(y1.data(), y2.data(), y1.size() * sizeof(float)), 0);
 }
-
 }  // namespace
