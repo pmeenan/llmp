@@ -2662,9 +2662,18 @@ std::optional<Match> Mxfp8SiblingProductsMatch(const MatchContext& c, NodeId anc
   const auto& xd = c.tensor(x);
   if (xd.format.encoding != format::Encoding::kF32 || xd.format.layout != format::Layout::kDense ||
       !ir::IsContiguous(xd) || xd.ne(0) == 0 || (xd.ne(0) % 32U) != 0U || xd.ne(1) < 1 ||
-      xd.ne(1) > 8 || xd.ne(2) != 1 || xd.ne(3) != 1) {
+      xd.ne(1) > 16 || xd.ne(2) != 1 || xd.ne(3) != 1) {
     return std::nullopt;
   }
+  const auto prefers_native_gemm = [&](const ir::Node& prod) {
+    if (xd.ne(1) <= 4) return false;
+    const auto incumbent = c.view().NextCandidate(c.graph(), prod, prod.key, std::nullopt);
+    if (!incumbent) return false;
+    const auto& impl = c.view().registry().at(*incumbent);
+    constexpr std::uint32_t kMxfp8MmaNeeds = execution::kFp8Mma | execution::kBlockScaledMma;
+    return impl.capability && impl.capability->rung == execution::Rung::kNative &&
+           (impl.capability->device.needs & kMxfp8MmaNeeds) == kMxfp8MmaNeeds;
+  };
   const auto valid_mxfp8_weight = [&](const ir::TensorDesc& w) {
     if (w.format.encoding != format::Encoding::kMxfp8 || w.is_view() || w.ne(0) != xd.ne(0) ||
         w.ne(1) == 0 || w.ne(2) != 1 || w.ne(3) != 1) {
@@ -2676,7 +2685,7 @@ std::optional<Match> Mxfp8SiblingProductsMatch(const MatchContext& c, NodeId anc
     return w.format.layout == format::Layout::kSplit;
   };
   const auto& w0 = c.tensor(first.src[0]);
-  if (!valid_mxfp8_weight(w0)) return std::nullopt;
+  if (!valid_mxfp8_weight(w0) || prefers_native_gemm(first)) return std::nullopt;
   const auto& out0 = c.tensor(first.out[0]);
   if (out0.format.encoding != format::Encoding::kF32 ||
       out0.format.layout != format::Layout::kDense || !ir::IsContiguous(out0)) {
@@ -2703,7 +2712,7 @@ std::optional<Match> Mxfp8SiblingProductsMatch(const MatchContext& c, NodeId anc
       continue;
     }
     const auto& wi = c.tensor(prod.src[0]);
-    if (!valid_mxfp8_weight(wi)) continue;
+    if (!valid_mxfp8_weight(wi) || prefers_native_gemm(prod)) continue;
     bool unwritten = true;
     const TensorId x_root = c.graph().root(x);
     const TensorId w_root = c.graph().root(prod.src[0]);

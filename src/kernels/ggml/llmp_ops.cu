@@ -1955,13 +1955,12 @@ __global__ void __launch_bounds__(kWarps * 32, (kWarps == 4 && kColumns <= 4 && 
 constexpr int kWideLaneStride = 20;  // floats a lane's 16 values take
 
 template <int kColumns, int kRows, int kWarps>
-__global__ void __launch_bounds__(kWarps * 32)
-    Mxfp8GemvWide(const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
-                  const float* x, float* y, int n, int k, int x_stride, int columns, bool atoms) {
+__device__ __forceinline__ void Mxfp8GemvWideBody(const std::uint8_t* __restrict__ codes,
+                                                  const std::uint8_t* __restrict__ scales,
+                                                  const float* x, float* y, int n, int k,
+                                                  int x_stride, int columns, bool atoms, int row0) {
   __shared__ __align__(16) float xs[kColumns][32 * kWideLaneStride];
   const int lane = static_cast<int>(threadIdx.x) % 32;
-  const int row0 =
-      ((static_cast<int>(blockIdx.x) * kWarps) + (static_cast<int>(threadIdx.x) / 32)) * kRows;
   // A warp past the last row still stages x with the block.
   const bool active = row0 < n;
   const int rows = active ? min(kRows, n - row0) : 1;
@@ -2084,6 +2083,16 @@ __global__ void __launch_bounds__(kWarps * 32)
   }
 }
 
+template <int kColumns, int kRows, int kWarps>
+__global__ void __launch_bounds__(kWarps * 32)
+    Mxfp8GemvWide(const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
+                  const float* x, float* y, int n, int k, int x_stride, int columns, bool atoms) {
+  const int row0 =
+      ((static_cast<int>(blockIdx.x) * kWarps) + (static_cast<int>(threadIdx.x) / 32)) * kRows;
+  Mxfp8GemvWideBody<kColumns, kRows, kWarps>(codes, scales, x, y, n, k, x_stride, columns, atoms,
+                                             row0);
+}
+
 // The wide form for small outputs (beta/alpha, the shared expert, the
 // indexer, the router-sized products): no staging, x read through L1, each
 // warp several rows. Each output's arithmetic is Mxfp8Gemv's.
@@ -2190,8 +2199,8 @@ __global__ void __launch_bounds__(kWarps * 32)
   const Mxfp8SiblingDesc& d = params.items[sib];
   const int local_bid = bid - d.block_start;
   const int row0 = ((local_bid * kWarps) + (static_cast<int>(threadIdx.x) / 32)) * kRows;
-  Mxfp8GemvWideRowsBody<kColumns, kRows, kWarps>(d.codes, d.scales, x, d.dst, d.n, k, x_stride,
-                                                 columns, d.atoms != 0, row0);
+  Mxfp8GemvWideBody<kColumns, kRows, kWarps>(d.codes, d.scales, x, d.dst, d.n, k, x_stride, columns,
+                                             d.atoms != 0, row0);
 }
 
 // One block per id, one thread per value.
@@ -2761,9 +2770,17 @@ std::expected<void, KernelFailure> RunMxfp8Siblings(LaunchContext& launch, ggml_
         break;
       default:
         if (x->ne[1] <= 12) {
-          LaunchMxfp8SiblingsWideSchedule<12, 2, 4>(node, stream);
+          if (total_n >= 256) {
+            LaunchMxfp8SiblingsWideSchedule<12, 2, 8>(node, stream);
+          } else {
+            LaunchMxfp8SiblingsWideSchedule<12, 1, 8>(node, stream);
+          }
         } else {
-          LaunchMxfp8SiblingsWideSchedule<16, 2, 4>(node, stream);
+          if (total_n >= 256) {
+            LaunchMxfp8SiblingsWideSchedule<16, 2, 8>(node, stream);
+          } else {
+            LaunchMxfp8SiblingsWideSchedule<16, 1, 8>(node, stream);
+          }
         }
         break;
     }

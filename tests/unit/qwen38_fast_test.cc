@@ -4123,6 +4123,91 @@ TEST_F(Qwen38FastTest, QsaAttnGenericAcceptsDiverseHeadSizesAndGqa) {
   }
 }
 
+TEST_F(Qwen38FastTest, QsaAttnVerifyMultiRowReusesKvAndMatchesReference) {
+  constexpr std::int64_t d = 256;
+  constexpr std::int64_t heads = 24;
+  constexpr std::int64_t kv_heads = 2;
+  constexpr std::int64_t cells = 8192;
+  constexpr std::int64_t width = 2051;
+  constexpr std::int64_t row = kg::QsaTopKRow(width);
+  const float scale = 1.0f / std::sqrt(static_cast<float>(d));
+
+  std::vector<uint16_t> k_f16(static_cast<std::size_t>(d * kv_heads * cells));
+  std::vector<uint16_t> v_f16(static_cast<std::size_t>(d * kv_heads * cells));
+  for (std::size_t i = 0; i < k_f16.size(); ++i) {
+    k_f16[i] = ggml_fp32_to_fp16(std::cos(static_cast<float>(i + 1) * 0.013f) * 0.4f);
+    v_f16[i] = ggml_fp32_to_fp16(0.25f + (std::sin(static_cast<float>(i + 2) * 0.017f) * 0.4f));
+  }
+  ggml_tensor* k = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F16, d * kv_heads, cells), k_f16);
+  ggml_tensor* v = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F16, d * kv_heads, cells), v_f16);
+
+  for (const std::int64_t t : {2, 3, 4}) {
+    std::vector<float> q_h(static_cast<std::size_t>(d * heads * t));
+    for (std::size_t i = 0; i < q_h.size(); ++i) {
+      q_h[i] = std::sin(static_cast<float>(i + 1) * 0.031f) * 0.5f;
+    }
+    // Overlapping sorted unique cell subsets across verify rows (like real QSA).
+    std::vector<std::int32_t> idx(static_cast<std::size_t>(row * t), -1);
+    for (std::int64_t r = 0; r < t; ++r) {
+      for (std::int64_t i = 0; i < width; ++i) {
+        const std::int32_t cell =
+            i < 2040 ? static_cast<std::int32_t>((i * 4) + (i > 1900 ? r : 0))
+                     : static_cast<std::int32_t>(8160 + (i - 2040) + r);
+        idx[static_cast<std::size_t>((r * row) + i)] = cell;
+      }
+    }
+    ggml_tensor* q = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, heads, t), q_h);
+    ggml_tensor* cells_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, row, t), idx);
+    ggml_tensor* attn = kg::QsaAttn(c(), q, k, v, cells_t, scale);
+    ggml_tensor* attn_again = kg::QsaAttn(c(), q, k, v, cells_t, scale);
+    Run({attn, attn_again});
+    const auto got = Download(attn);
+    const auto got_again = Download(attn_again);
+    EXPECT_EQ(std::memcmp(got.data(), got_again.data(), got.size() * sizeof(float)), 0);
+
+    std::vector<double> want(static_cast<std::size_t>(d * heads * t));
+    for (std::int64_t r = 0; r < t; ++r) {
+      for (std::int64_t h = 0; h < heads; ++h) {
+        const std::int64_t kh = h / (heads / kv_heads);
+        std::vector<double> qd(static_cast<std::size_t>(d));
+        for (std::int64_t j = 0; j < d; ++j) {
+          qd[static_cast<std::size_t>(j)] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(
+              q_h[static_cast<std::size_t>((((r * heads) + h) * d) + j)] * scale));
+        }
+        std::vector<double> logits;
+        std::vector<std::int64_t> kept;
+        for (std::int64_t i = 0; i < width; ++i) {
+          const std::int32_t cell = idx[static_cast<std::size_t>((r * row) + i)];
+          double s = 0.0;
+          for (std::int64_t j = 0; j < d; ++j) {
+            s += qd[static_cast<std::size_t>(j)] *
+                 ggml_fp16_to_fp32(k_f16[static_cast<std::size_t>((cell * d * kv_heads) +
+                                                                  (kh * d) + j)]);
+          }
+          logits.push_back(s);
+          kept.push_back(cell);
+        }
+        const double m = *std::ranges::max_element(logits);
+        double l = 0.0;
+        for (double& s : logits) {
+          s = std::exp(s - m);
+          l += s;
+        }
+        for (std::int64_t j = 0; j < d; ++j) {
+          double o = 0.0;
+          for (std::size_t i = 0; i < kept.size(); ++i) {
+            o += logits[i] *
+                 ggml_fp16_to_fp32(v_f16[static_cast<std::size_t>((kept[i] * d * kv_heads) +
+                                                                  (kh * d) + j)]);
+          }
+          want[static_cast<std::size_t>((((r * heads) + h) * d) + j)] = l > 0.0 ? (o / l) : 0.0;
+        }
+      }
+    }
+    ExpectNear(got, want, 1e-4, std::format("qsa attn verify t={}", t));
+  }
+}
+
 TEST_F(Qwen38FastTest, TheChecksRefuseWhatTheKernelsCannotRun) {
   auto reason = [](const auto& checked) {
     return checked.has_value() ? std::string("accepted") : checked.error().detail;

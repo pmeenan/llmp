@@ -11371,7 +11371,7 @@ TEST(PlannerPatternCoverageTest, Mxfp8SiblingProductsMergesTwoToFiveDecodeProjs)
     for (const std::vector<std::uint64_t>& ns :
          {std::vector<std::uint64_t>{6144, 4096}, std::vector<std::uint64_t>{4096, 1024, 1024},
           std::vector<std::uint64_t>{512, 512, 256, 256, 128}}) {
-      for (const std::uint64_t rows : {1ULL, 4ULL, 8ULL}) {
+      for (const std::uint64_t rows : {1ULL, 4ULL, 8ULL, 12ULL, 16ULL}) {
         const auto planned = PlanOf(make_siblings(ns, rows, 2048, layout), registry);
         ASSERT_EQ(std::ranges::count(planned.applied, "mxfp8_sibling_products", &Applied::pattern),
                   1);
@@ -11389,7 +11389,7 @@ TEST(PlannerPatternCoverageTest, Mxfp8SiblingProductsMergesTwoToFiveDecodeProjs)
     }
   }
 
-  // Refusals: rows > 8, non-MXFP8 weights, and row_invariant.
+  // Refusals: rows > 16, non-MXFP8 weights, and row_invariant.
   const auto pat = FindPattern("mxfp8_sibling_products");
   ASSERT_NE(pat, nullptr);
   const std::array<std::uint64_t, 2> pair{512, 256};
@@ -11404,7 +11404,7 @@ TEST(PlannerPatternCoverageTest, Mxfp8SiblingProductsMergesTwoToFiveDecodeProjs)
     b.Output(b.MatMul(w1, x));
     return Finish(b);
   };
-  for (const auto& bad : std::array{make_siblings(pair, 9), make_bf16_pair()}) {
+  for (const auto& bad : std::array{make_siblings(pair, 17), make_bf16_pair()}) {
     const MatchContext ctx(bad, view);
     for (std::uint32_t i = 0; i < bad.nodes().size(); ++i) {
       if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul)) {
