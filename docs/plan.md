@@ -217,13 +217,21 @@ approaches where models are already bandwidth-saturated. Every optimization
 lands in shared components, patterns, or kernels (D-107) and defaults to
 enabled across its valid architectural domain (Rule 11).
 
-**Exit criterion (owner direction, 2026-12-01 & 2026-12-02):** **Optimize until
+**Exit criterion (owner direction, 2026-12-01, 2026-12-02 & 2026-12-03):** **Optimize until
 genuine diminishing returns — never stop early at bare `1.000×` parity.**
-Continue pushing GPU utilization, LPDDR5X bandwidth saturation, cross-op
-register/SMEM value reuse, and generalizing static limits into explicit
-device/shape/budget-derived calculations (plus bounded in-memory startup
-micro-tuning) across all major shared formats (GGUF, NVFP4, MXFP8, EXL3, MLX)
-until remaining hardware-roofline headroom is genuinely marginal.
+Continue pushing GPU utilization, **true** memory bandwidth limits (never
+declare a kernel memory-bound just because DRAM utilization approaches
+`245 GB/s` on GB10 or `~800+ GB/s` on RTX 3080 Ti — verify that transferred
+bytes themselves are minimized so it is not a *false* memory limit caused by
+avoidable intermediate activation round-trips, L2-overflow corridor passes,
+redundant expert weight reads, or unnecessary state re-reads/writes),
+cross-op register/SMEM value reuse, and generalizing static limits into
+explicit device/shape/budget-derived calculations (plus bounded in-memory
+startup micro-tuning) across all major shared formats (GGUF, NVFP4, MXFP8,
+EXL3, MLX) on **both GB10 (`sm_121a`) and RTX 3080 Ti (`sm_86`, fitting
+`<12 GB` models under `hostlock shared`, unlocking Ampere-compatible
+optimizations like `cp.async` INT8 MMA and 80-SM saturation)** until
+remaining hardware-roofline headroom is genuinely marginal.
 
 **Status (2026-12-02):** **99 / 101** approved entries D-142 `kQualified`, **2** `kSlower`,
 **0** `kUnmeasured` across all four tables in `src/runtime/approvals.cc` (LLMs &
