@@ -498,6 +498,35 @@ void Llm::Prewarm() {
         }
       }
     }
+    // Mixed per-slot catch-up kDraft compositions for C=2 and C=4 (ordered by
+    // frequency around kept ~ 2: 1-off from [2,2,2,2] for C=4 and {2,3}/{2,1}
+    // pairs for C=2). PrewarmHotPlans bounds these cleanly by plan_floor_bytes
+    // headroom, eliminating mid-wave CPU plan-lowering stalls and eager passes.
+    if (draft.catch_up && !block && greedy) {
+      const std::uint32_t max_r = std::min<std::uint32_t>(verify_rows_, 3U);
+      if (slots_ >= 4 && max_r >= 2) {
+        const std::array<std::uint32_t, 2> deltas =
+            max_r >= 3 ? std::array<std::uint32_t, 2>{3U, 1U}
+                       : std::array<std::uint32_t, 2>{1U, 1U};
+        for (std::size_t di = 0; di < (max_r >= 3 ? 2U : 1U); ++di) {
+          for (std::size_t pos = 0; pos < 4; ++pos) {
+            std::array<std::uint32_t, 4> quad{2U, 2U, 2U, 2U};
+            quad[pos] = deltas[di];
+            add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy, false,
+                              false, capture);
+          }
+        }
+      }
+      if (slots_ >= 2 && max_r >= 2) {
+        for (const std::pair<std::uint32_t, std::uint32_t> pr :
+             {std::pair{2U, 3U}, std::pair{3U, 2U}, std::pair{2U, 1U}, std::pair{1U, 2U}}) {
+          if (pr.first > max_r || pr.second > max_r) continue;
+          const std::array<std::uint32_t, 2> pair{pr.first, pr.second};
+          add_composed_rows(draft.stage, planner::Phase::kDraft, pair, false, 1U, greedy, false,
+                            false, capture);
+        }
+      }
+    }
   }
   if (items.empty()) return;
   const auto report = runner_->PrewarmHotPlans(items);

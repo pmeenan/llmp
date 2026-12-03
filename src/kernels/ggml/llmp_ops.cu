@@ -2544,21 +2544,21 @@ void LaunchGemvWideKernel(K kernel, const ggml_tensor* node, cudaStream_t stream
       static_cast<int>(x->ne[1]), LlmpOpInt(node, 0) == 1);
 }
 
-// 9 to 16 columns: a wave's shared products. Measured on GB10 (16 columns,
-// a microbenchmark of every shape): wide outputs stage x a block, 2 rows a
-// warp (n of 4096 or more 16 warps); small ones read x through L1, 4 rows
-// a warp, and the 48-row beta/alpha one row a warp for enough CTAs.
+// 9 to 16 columns: a wave's shared products. Measured on GB10 (M=12/16):
+// SMEM-staged Mxfp8GemvWide avoids Mxfp8GemvWideRows's local-memory spills and
+// 12-16x redundant E4M3 decodes while preserving exact deterministic reduction
+// order (2.1-2.9x faster on n=640 shared expert, 1.44x faster on n=48 GDN
+// alpha/beta, +7% on n=2560 k=6144 GDN o_proj).
 template <int kColumns>
 void LaunchGemvWideColumns(const ggml_tensor* node, cudaStream_t stream) {
   const auto n = node->src[0]->ne[1];
-  if (n >= 4096) {
+  const auto k = node->src[0]->ne[0];
+  if (n >= 4096 || (n >= 2048 && k >= 4096)) {
     LaunchGemvWideKernel<kColumns, 2, 16>(Mxfp8GemvWide<kColumns, 2, 16>, node, stream);
-  } else if (n >= 2048) {
-    LaunchGemvWideKernel<kColumns, 2, 8>(Mxfp8GemvWide<kColumns, 2, 8>, node, stream);
   } else if (n >= 256) {
-    LaunchGemvWideKernel<kColumns, 4, 4>(Mxfp8GemvWideRows<kColumns, 4, 4>, node, stream);
+    LaunchGemvWideKernel<kColumns, 2, 8>(Mxfp8GemvWide<kColumns, 2, 8>, node, stream);
   } else {
-    LaunchGemvWideKernel<kColumns, 1, 4>(Mxfp8GemvWideRows<kColumns, 1, 4>, node, stream);
+    LaunchGemvWideKernel<kColumns, 1, 8>(Mxfp8GemvWide<kColumns, 1, 8>, node, stream);
   }
 }
 
