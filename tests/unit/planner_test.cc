@@ -6021,6 +6021,137 @@ TEST(PlannerPlacementTest, SkipIfDisjointAtMostAssignsDisjointOffsetsWhenWithinF
   EXPECT_EQ(fitted->offsets, base->offsets);
 }
 
+TEST(PlannerPlacementTest, PostPlanFusionWindowsPreserveInputNonAliasing) {
+  const auto offset_of = [](const Placement& p, ir::TensorId t) -> std::uint64_t {
+    const auto it = std::ranges::find_if(p.offsets, [t](const auto& kv) { return kv.first == t; });
+    EXPECT_NE(it, p.offsets.end());
+    return it == p.offsets.end() ? ~std::uint64_t{0} : it->second;
+  };
+  const auto range_of = [&](const ir::Graph& g, const Placement& p,
+                            ir::TensorId t) -> std::pair<std::uint64_t, std::uint64_t> {
+    const std::uint64_t off = offset_of(p, t);
+    const auto bytes = RootBytes(g.tensor(t));
+    EXPECT_TRUE(bytes.has_value());
+    return {off, off + (bytes ? *bytes : 0U)};
+  };
+  const auto disjoint = [](std::pair<std::uint64_t, std::uint64_t> a,
+                           std::pair<std::uint64_t, std::uint64_t> b) {
+    return a.second <= b.first || b.second <= a.first;
+  };
+  const auto f32_desc = [](std::initializer_list<std::uint64_t> dims) {
+    ir::TensorDesc d{.role = ir::Role::kActivation, .format = F32(dims)};
+    d.nb = ir::NaturalStrides(d.format);
+    return d;
+  };
+  const auto place_all = [](const ir::Graph& g, std::span<const ir::TensorId> staged) {
+    std::vector<Selected> steps;
+    for (std::uint32_t i = 0; i < g.nodes().size(); ++i) {
+      if (!LaunchesNothing(g.nodes()[i].key)) steps.push_back({.nodes = {ir::NodeId{i}}});
+    }
+    return PlaceActivations(g, steps, {}, staged);
+  };
+
+  // 1. Add -> RmsNormMul -> Convert(F16): add inputs must not alias convert or norm-mul outputs.
+  {
+    ir::Builder b;
+    const auto a = b.Input(F32({64, 4}));
+    const auto c = b.Input(F32({64, 4}));
+    const auto w = b.Weight(F32({64}), W(0));
+    const auto add_out = b.Add(a, c);
+    const std::array norm_srcs{add_out, w};
+    const std::array norm_outs{f32_desc({64, 4})};
+    const auto norm_mul = b.Emit(ir::Fused(FusedKind::kRmsNormMul),
+                                 ir::ToBytes(ir::NormParams{.eps = 1e-5F}), norm_srcs, norm_outs)[0];
+    const auto f16_out = b.Convert(norm_mul, Encoding::kF16);
+    b.Output(f16_out);
+    const auto g = Finish(b);
+    const std::array staged{a, c};
+    const auto p = place_all(g, staged);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, f16_out), range_of(g, *p, a)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, f16_out), range_of(g, *p, c)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, f16_out), range_of(g, *p, add_out)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, norm_mul), range_of(g, *p, a)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, norm_mul), range_of(g, *p, c)));
+  }
+
+  // 2. RmsNormMul -> Prepare(Q8_1): norm input must not alias q8 output.
+  {
+    ir::Builder b;
+    const auto x = b.Input(F32({64, 4}));
+    const auto w = b.Weight(F32({64}), W(0));
+    const std::array norm_srcs{x, w};
+    const std::array norm_outs{f32_desc({64, 4})};
+    const auto norm_mul = b.Emit(ir::Fused(FusedKind::kRmsNormMul),
+                                 ir::ToBytes(ir::NormParams{.eps = 1e-5F}), norm_srcs, norm_outs)[0];
+    const auto q8 = b.Prepare(norm_mul, Encoding::kQ8_1, Layout::kGgmlBlocks);
+    b.Output(q8);
+    const auto g = Finish(b);
+    const std::array staged{x};
+    const auto p = place_all(g, staged);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, q8), range_of(g, *p, x)));
+  }
+
+  // 3. Cont -> RmsNormMul: cont source must not alias norm-mul output.
+  {
+    ir::Builder b;
+    const auto src = b.Input(F32({64, 4}));
+    const auto w = b.Weight(F32({64}), W(0));
+    const auto cont = b.Cont(src);
+    const std::array norm_srcs{cont, w};
+    const std::array norm_outs{f32_desc({64, 4})};
+    const auto norm_mul = b.Emit(ir::Fused(FusedKind::kRmsNormMul),
+                                 ir::ToBytes(ir::NormParams{.eps = 1e-5F}), norm_srcs, norm_outs)[0];
+    b.Output(norm_mul);
+    const auto g = Finish(b);
+    const std::array staged{src};
+    const auto p = place_all(g, staged);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, norm_mul), range_of(g, *p, src)));
+  }
+
+  // 4. Add -> Unary(softplus) -> Mul: add inputs must not alias mul output.
+  {
+    ir::Builder b;
+    const auto a = b.Input(F32({64, 4}));
+    const auto c = b.Input(F32({64, 4}));
+    const auto s = b.Input(F32({64, 4}));
+    const auto added = b.Add(a, c);
+    const auto sp = b.Unary(added, ir::UnaryFn::kSoftplus);
+    const auto mul = b.Mul(sp, s);
+    b.Output(mul);
+    const auto g = Finish(b);
+    const std::array staged{a, c, s};
+    const auto p = place_all(g, staged);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, mul), range_of(g, *p, a)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, mul), range_of(g, *p, c)));
+  }
+
+  // 5. MoeCombine -> Add: combine inputs must not alias add output.
+  {
+    ir::Builder b;
+    const auto expert_out = b.Input(F32({64, 2, 4}));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, 4})));
+    const auto weights = b.Input(F32({2, 4}));
+    const auto shared = b.Input(F32({64, 4}));
+    const auto res = b.Input(F32({64, 4}));
+    const std::array comb_srcs{expert_out, ids, weights, shared};
+    const std::array comb_outs{f32_desc({64, 4})};
+    const auto comb = b.Emit(ir::Fused(FusedKind::kMoeCombine), {}, comb_srcs, comb_outs)[0];
+    const auto added = b.Add(comb, res);
+    b.Output(added);
+    const auto g = Finish(b);
+    const std::array staged{expert_out, ids, weights, shared, res};
+    const auto p = place_all(g, staged);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, added), range_of(g, *p, expert_out)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, added), range_of(g, *p, weights)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, added), range_of(g, *p, shared)));
+  }
+}
+
 TEST(PlannerPatternCoverageTest, SplitGatedResidualRequiresTanhAndPrivateIntermediates) {
   const auto registry =
       Registry({Fake("test.split", Any(ir::Fused(FusedKind::kGatedResidualSplit)))});
@@ -9081,6 +9212,104 @@ TEST(PlannerPatternCoverageTest, SharedFp4RequiresMultipleUnwrittenPreparedCandi
   }
 }
 
+TEST(PlannerPatternCoverageTest, GroupedDownCombineFusesRoutedDownAndRefusesIncompatible) {
+  static constexpr std::array kAffineEnc = {Encoding::kAffine};
+  static constexpr std::array kI32Enc = {Encoding::kI32};
+  static constexpr std::array kF32OrBf16 = {Encoding::kF32, Encoding::kBF16};
+  static constexpr std::array kF32Enc = {Encoding::kF32};
+  static constexpr std::array kIdRules = {
+      ex::OperandRule{.operand = 0, .encodings = kAffineEnc},
+      ex::OperandRule{.operand = 1, .encodings = kF32OrBf16},
+      ex::OperandRule{.operand = 2, .encodings = kI32Enc},
+  };
+  static constexpr std::array kDownCombineRules = {
+      ex::OperandRule{.operand = 0, .encodings = kAffineEnc},
+      ex::OperandRule{.operand = 1, .encodings = kF32OrBf16},
+      ex::OperandRule{.operand = 2, .encodings = kI32Enc},
+      ex::OperandRule{.operand = 3, .encodings = kF32Enc},
+  };
+  ex::Capability down_combine_cap{.op = ir::Fused(FusedKind::kMatMulIdCombine),
+                                  .operands = kDownCombineRules};
+  ex::Capability id_cap{.op = ir::Primitive(Op::kMatMulId), .operands = kIdRules};
+  ex::Capability id_tf32_cap{.op = ir::Primitive(Op::kMatMulId), .operands = kIdRules};
+  id_tf32_cap.product_arithmetic = +[](const ex::CapabilityQuery&) {
+    return ir::ProductArithmetic::kTf32F32;
+  };
+  const auto registry = Registry({Fake("t.down_combine", down_combine_cap), Fake("t.id", id_cap),
+                                  Fake("t.id.tf32", id_tf32_cap),
+                                  Fake("t.combine", Any(ir::Fused(FusedKind::kMoeCombine))),
+                                  Fake("t.reduce", Any(ir::Primitive(Op::kExpertReduce))),
+                                  Fake("t.add", Any(ir::Primitive(Op::kAdd)))});
+  struct Shape {
+    bool with_shared = true;
+    bool with_down_scale = false;
+    bool down_read_elsewhere = false;
+    ir::ProductParams params{};
+  };
+  const auto graph = [](Shape s) {
+    ir::Builder b;
+    b.SetOwner(0);
+    format::TensorFormat w_fmt{
+        .encoding = Encoding::kAffine,
+        .params = {.bits = 4, .group = 64, .scale = format::AffineScale::kBF16},
+        .layout = Layout::kSplit,
+        .stacked = 1,
+        .shape = ir::ShapeOf({64, 64, 4})};
+    const auto x = b.Input(ir::Dense(Encoding::kBF16, ir::ShapeOf({64, 2, 64})));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, 64})));
+    const auto weights = b.Input(F32({2, 64}));
+    const auto down = b.MatMulId(b.Weight(w_fmt, W(0)), x, ids, s.params);
+    const auto down_scale = s.with_down_scale ? b.Weight(F32({4}), W(1)) : ir::TensorId{};
+    const auto reduce = b.ExpertReduce(down, weights, ids, down_scale);
+    if (s.with_shared) {
+      const auto shared = b.Input(F32({64, 64}));
+      b.Output(b.Add(reduce, shared));
+    } else {
+      b.Output(reduce);
+    }
+    if (s.down_read_elsewhere) b.Output(down);
+    return Finish(b);
+  };
+
+  // Positive controls: both kMoeCombine (with shared) and standalone kExpertReduce fuse.
+  EXPECT_EQ(std::ranges::count(Patterns(PlanOf(graph({.with_shared = true}), registry, Policy{})),
+                               "grouped_down_combine"),
+            1);
+  EXPECT_EQ(std::ranges::count(Patterns(PlanOf(graph({.with_shared = false}), registry, Policy{})),
+                               "grouped_down_combine"),
+            1);
+  // Refusal: per-expert down_scale is unsupported.
+  EXPECT_EQ(std::ranges::count(
+                Patterns(PlanOf(graph({.with_shared = true, .with_down_scale = true}), registry,
+                                Policy{})),
+                "grouped_down_combine"),
+            0);
+  EXPECT_EQ(std::ranges::count(
+                Patterns(PlanOf(graph({.with_shared = false, .with_down_scale = true}), registry,
+                                Policy{})),
+                "grouped_down_combine"),
+            0);
+  // Refusal: non-default ProductParams (accumulate, disallowed arithmetic).
+  EXPECT_EQ(
+      std::ranges::count(
+          Patterns(PlanOf(graph({.params = {.accumulate = ir::Accumulate::kF32}}), registry,
+                          Policy{})),
+          "grouped_down_combine"),
+      0);
+  EXPECT_EQ(
+      std::ranges::count(
+          Patterns(PlanOf(graph({.params = {.arithmetic = ir::ProductArithmetic::kTf32F32}}),
+                          registry, Policy{})),
+          "grouped_down_combine"),
+      0);
+  // Refusal: multi-consumer (down output is observed elsewhere).
+  EXPECT_EQ(
+      std::ranges::count(
+          Patterns(PlanOf(graph({.down_read_elsewhere = true}), registry, Policy{})),
+          "grouped_down_combine"),
+      0);
+}
+
 TEST(PlannerPatternCoverageTest, Bf16MoeDownRequiresQualifiedAuthorityAndCombineOnly) {
   static constexpr std::array kAffineEnc = {Encoding::kAffine};
   static constexpr std::array kI32Enc = {Encoding::kI32};
@@ -10210,6 +10439,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternTest.DefaultPreparationRequiresIncumbentFactsAndConstrainsFinalCompetitors"},
       {"bf16_rows", "PlannerPatternCoverageTest.Bf16RowsRequireOnlyPermittedConsumers",
        "PlannerPatternCoverageTest.Bf16RowsRequireOnlyPermittedConsumers"},
+      {"grouped_down_combine",
+       "PlannerPatternCoverageTest.GroupedDownCombineFusesRoutedDownAndRefusesIncompatible",
+       "PlannerPatternCoverageTest.GroupedDownCombineFusesRoutedDownAndRefusesIncompatible"},
       {"bf16_moe_down",
        "PlannerPatternCoverageTest.Bf16MoeDownRequiresQualifiedAuthorityAndCombineOnly",
        "PlannerPatternCoverageTest.Bf16MoeDownRequiresQualifiedAuthorityAndCombineOnly"},
@@ -10398,6 +10630,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternTest.Track2CCDualGateProjTanhMixAndShortConvAddFusions"},
       {"short_conv_add", "PlannerPatternTest.Track2CCDualGateProjTanhMixAndShortConvAddFusions"},
       {"hc_up_fold", "PlannerPatternTest.HcUpFoldFusesInRound2"},
+      {"grouped_down_combine",
+       "PlannerPatternCoverageTest.GroupedDownCombineFusesRoutedDownAndRefusesIncompatible"},
   };
   std::vector<std::string> tests;
   const auto* unit = ::testing::UnitTest::GetInstance();

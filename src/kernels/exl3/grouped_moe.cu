@@ -254,8 +254,18 @@ __global__ void ScatterKernel(const float* ys, const std::int32_t* slot_of, std:
     if (s >= 0)
       value = reinterpret_cast<const float4*>(ys + (static_cast<std::uint64_t>(s) * n))[v];
     if constexpr (kF32) {
-      reinterpret_cast<float4*>(static_cast<float*>(y) + (static_cast<std::uint64_t>(p) * n))[v] =
-          value;
+      float4* const dst =
+          reinterpret_cast<float4*>(static_cast<float*>(y) + (static_cast<std::uint64_t>(p) * n)) +
+          v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      if (pairs >= 512U) {
+        __stcs(dst, value);
+      } else {
+        *dst = value;
+      }
+#else
+      *dst = value;
+#endif
     } else {
       __align__(8) __half h[4] = {__float2half_rn(value.x), __float2half_rn(value.y),
                                   __float2half_rn(value.z), __float2half_rn(value.w)};

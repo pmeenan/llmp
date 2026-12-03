@@ -289,35 +289,249 @@ std::expected<Placement, std::string> PlaceActivations(
   }
   // Keep operands live across adjacent post-plan fusion windows so the
   // activation allocator does not alias a later step's output onto an earlier
-  // step's input and block lowering fusions (llmp.qkv_bias_rope,
-  // llmp.add_rms_norm_mul_q8).
+  // step's input and silently block lowering fusions via overlaps() checks in
+  // kernels/ggml/lower.cc.
+  const auto single_same_lane = [&](std::size_t idx, std::uint32_t lane) -> const ir::Node* {
+    if (idx >= steps.size() || steps[idx].lane != lane || steps[idx].nodes.size() != 1) {
+      return nullptr;
+    }
+    return &graph.node(steps[idx].nodes[0]);
+  };
+  const auto read_all_sources = [&](ir::NodeId id, std::int64_t until) {
+    for (const ir::TensorId src : sources(id)) {
+      if (src.valid()) read(src, until);
+    }
+  };
+  const auto reads_output_at = [&](const ir::Node& consumer, const ir::Node& producer,
+                                   std::size_t src_idx) -> bool {
+    return producer.nout >= 1 && producer.out[0].valid() && src_idx < consumer.nsrc &&
+           consumer.src[src_idx].valid() &&
+           root_of[consumer.src[src_idx].v] == root_of[producer.out[0].v];
+  };
+  const auto reads_output_any = [&](const ir::Node& consumer, const ir::Node& producer) -> bool {
+    if (producer.nout == 0 || !producer.out[0].valid()) return false;
+    const ir::TensorId prod_root = root_of[producer.out[0].v];
+    for (std::size_t j = 0; j < consumer.nsrc; ++j) {
+      if (consumer.src[j].valid() && root_of[consumer.src[j].v] == prod_root) return true;
+    }
+    return false;
+  };
+  const auto is_bf16_to_f32 = [&](const ir::Node& n) -> bool {
+    return n.key == ir::Primitive(ir::Op::kConvert) && n.nsrc >= 1 && n.src[0].valid() &&
+           n.nout >= 1 && n.out[0].valid() &&
+           graph.tensor(n.src[0]).format.encoding == format::Encoding::kBF16 &&
+           graph.tensor(n.out[0]).format.encoding == format::Encoding::kF32;
+  };
   for (std::size_t s = 0; s < steps.size(); ++s) {
     if (steps[s].nodes.size() != 1) continue;
-    const ir::Node& n0 = graph.node(steps[s].nodes[0]);
+    const std::uint32_t lane = steps[s].lane;
+    const ir::NodeId id0 = steps[s].nodes[0];
+    const ir::Node& n0 = graph.node(id0);
     const auto step = static_cast<std::int64_t>(s);
-    // 1. Consecutive Q+K RoPE sharing positions -> llmp.qkv_bias_rope.
-    if (n0.key == ir::Primitive(ir::Op::kRope) && s + 1 < steps.size() &&
-        steps[s + 1].lane == steps[s].lane && steps[s + 1].nodes.size() == 1) {
-      const ir::Node& n1 = graph.node(steps[s + 1].nodes[0]);
-      if (n1.key == ir::Primitive(ir::Op::kRope) && n0.src.size() >= 2 && n1.src.size() >= 2 &&
-          n0.src[1] == n1.src[1] && n0.src[0].valid()) {
-        read(n0.src[0], step + 1);
+    // 1. Q+K RoPE sharing positions -> llmp.qkv_bias_rope (adjacent or short lookahead).
+    if (n0.key == ir::Primitive(ir::Op::kRope) && n0.nsrc >= 2 && n0.src[0].valid()) {
+      for (std::size_t k = s + 1, lim = std::min(steps.size(), s + 5); k < lim; ++k) {
+        const ir::Node* nk = single_same_lane(k, lane);
+        if (nk == nullptr) continue;
+        if (nk->key == ir::Primitive(ir::Op::kRope) && nk->nsrc >= 2 && nk->src[1] == n0.src[1]) {
+          read(n0.src[0], static_cast<std::int64_t>(k));
+          break;
+        }
       }
     }
-    // 2. Add -> RmsNormMul -> Prepare -> llmp.add_rms_norm_mul_q8.
-    if (n0.key == ir::Primitive(ir::Op::kAdd) && s + 2 < steps.size() &&
-        steps[s + 1].lane == steps[s].lane && steps[s + 2].lane == steps[s].lane &&
-        steps[s + 1].nodes.size() == 1 && steps[s + 2].nodes.size() == 1) {
-      const ir::Node& n1 = graph.node(steps[s + 1].nodes[0]);
-      const ir::Node& n2 = graph.node(steps[s + 2].nodes[0]);
-      if (n1.key == ir::Fused(ir::FusedKind::kRmsNormMul) &&
-          n2.key == ir::Primitive(ir::Op::kPrepare) && !n0.out.empty() && !n1.src.empty() &&
-          !n1.out.empty() && !n2.src.empty() && root_of[n1.src[0].v] == root_of[n0.out[0].v] &&
-          root_of[n2.src[0].v] == root_of[n1.out[0].v]) {
-        if (n0.src.size() >= 2) {
-          if (n0.src[0].valid()) read(n0.src[0], step + 2);
-          if (n0.src[1].valid()) read(n0.src[1], step + 2);
+    // 2. Add -> RmsNormMul [-> Prepare | Convert] -> llmp.add_rms_norm_mul[_f16|_q8].
+    if (n0.key == ir::Primitive(ir::Op::kAdd)) {
+      if (const ir::Node* n1 = single_same_lane(s + 1, lane);
+          n1 != nullptr && n1->key == ir::Fused(ir::FusedKind::kRmsNormMul) &&
+          reads_output_at(*n1, n0, 0)) {
+        std::int64_t until = step + 1;
+        if (const ir::Node* n2 = single_same_lane(s + 2, lane);
+            n2 != nullptr &&
+            (n2->key == ir::Primitive(ir::Op::kPrepare) ||
+             n2->key == ir::Primitive(ir::Op::kConvert)) &&
+            reads_output_at(*n2, *n1, 0)) {
+          until = step + 2;
+          if (n0.nout >= 1 && n0.out[0].valid()) read(n0.out[0], until);
         }
+        read_all_sources(id0, until);
+      }
+      // 3. Add -> Unary(softplus) -> Mul -> llmp.add_softplus_mul.
+      if (const ir::Node* n1 = single_same_lane(s + 1, lane);
+          n1 != nullptr && n1->key == ir::Primitive(ir::Op::kUnary) &&
+          reads_output_at(*n1, n0, 0)) {
+        if (const ir::Node* n2 = single_same_lane(s + 2, lane);
+            n2 != nullptr && n2->key == ir::Primitive(ir::Op::kMul) && reads_output_any(*n2, *n1)) {
+          read_all_sources(id0, step + 2);
+        }
+      }
+    }
+    // 4. RmsNormMul -> Prepare -> llmp.rms_norm_mul_q8.
+    if (n0.key == ir::Fused(ir::FusedKind::kRmsNormMul)) {
+      if (const ir::Node* n1 = single_same_lane(s + 1, lane);
+          n1 != nullptr && n1->key == ir::Primitive(ir::Op::kPrepare) &&
+          reads_output_at(*n1, n0, 0)) {
+        read_all_sources(id0, step + 1);
+      }
+    }
+    // 5. Cont -> RmsNorm | RmsNormMul [-> Rope] -> Cont elision / llmp.rms_norm_mul_rope_scaled.
+    if (n0.key == ir::Primitive(ir::Op::kCont)) {
+      if (const ir::Node* n1 = single_same_lane(s + 1, lane);
+          n1 != nullptr &&
+          (n1->key == ir::Primitive(ir::Op::kRmsNorm) ||
+           n1->key == ir::Fused(ir::FusedKind::kRmsNormMul)) &&
+          reads_output_at(*n1, n0, 0)) {
+        std::int64_t until = step + 1;
+        if (n1->key == ir::Fused(ir::FusedKind::kRmsNormMul)) {
+          if (const ir::Node* n2 = single_same_lane(s + 2, lane);
+              n2 != nullptr && n2->key == ir::Primitive(ir::Op::kRope) &&
+              reads_output_at(*n2, *n1, 0)) {
+            until = step + 2;
+          }
+        }
+        read_all_sources(id0, until);
+      }
+    }
+    // 6. DualRmsNormConcat -> Convert -> llmp.dual_rms_norm_concat_bf16.
+    if (n0.key == ir::Fused(ir::FusedKind::kDualRmsNormConcat)) {
+      if (const ir::Node* n1 = single_same_lane(s + 1, lane);
+          n1 != nullptr && n1->key == ir::Primitive(ir::Op::kConvert) &&
+          reads_output_at(*n1, n0, 0)) {
+        read_all_sources(id0, step + 1);
+      }
+    }
+    // 7. RmsNormMulAdd -> [Mul] -> RmsNormMul -> Convert -> llmp.norm_add_norm_f32 (F16 epilogue).
+    if (n0.key == ir::Fused(ir::FusedKind::kRmsNormMulAdd)) {
+      if (const ir::Node* n1 = single_same_lane(s + 1, lane); n1 != nullptr) {
+        if (n1->key == ir::Fused(ir::FusedKind::kRmsNormMul) && reads_output_at(*n1, n0, 0)) {
+          if (const ir::Node* n2 = single_same_lane(s + 2, lane);
+              n2 != nullptr && n2->key == ir::Primitive(ir::Op::kConvert) &&
+              reads_output_at(*n2, *n1, 0)) {
+            read_all_sources(id0, step + 2);
+          }
+        } else if (n1->key == ir::Primitive(ir::Op::kMul) && reads_output_any(*n1, n0)) {
+          if (const ir::Node* n2 = single_same_lane(s + 2, lane);
+              n2 != nullptr && n2->key == ir::Fused(ir::FusedKind::kRmsNormMul) &&
+              reads_output_at(*n2, *n1, 0)) {
+            if (const ir::Node* n3 = single_same_lane(s + 3, lane);
+                n3 != nullptr && n3->key == ir::Primitive(ir::Op::kConvert) &&
+                reads_output_at(*n3, *n2, 0)) {
+              read_all_sources(id0, step + 3);
+            }
+          }
+        }
+      }
+    }
+    // 8. MoeCombine -> Add | HcCombine -> llmp.moe_combine_add / llmp.moe_combine_hc.
+    if (n0.key == ir::Fused(ir::FusedKind::kMoeCombine)) {
+      if (const ir::Node* n1 = single_same_lane(s + 1, lane);
+          n1 != nullptr && reads_output_any(*n1, n0)) {
+        const bool taken_by_add_norm =
+            n1->key == ir::Primitive(ir::Op::kAdd) &&
+            [&]() {
+              const ir::Node* n2 = single_same_lane(s + 2, lane);
+              return n2 != nullptr && n2->key == ir::Fused(ir::FusedKind::kRmsNormMul) &&
+                     reads_output_at(*n2, *n1, 0);
+            }();
+        if ((n1->key == ir::Primitive(ir::Op::kAdd) && !taken_by_add_norm) ||
+            n1->key == ir::Fused(ir::FusedKind::kHcCombine)) {
+          read_all_sources(id0, step + 1);
+        }
+      }
+    }
+    // 9. MatMulGlu | MatMulIdGlu -> Prepare -> llmp.vecq.glu_q8.
+    if (n0.key == ir::Fused(ir::FusedKind::kMatMulGlu) ||
+        n0.key == ir::Fused(ir::FusedKind::kMatMulIdGlu)) {
+      if (const ir::Node* n1 = single_same_lane(s + 1, lane);
+          n1 != nullptr && n1->key == ir::Primitive(ir::Op::kPrepare) &&
+          reads_output_at(*n1, n0, 0)) {
+        read_all_sources(id0, step + 1);
+      }
+    }
+    // 10. [RmsNorm] -> [Mul] -> L2Clip -> [Scale] -> [Mul] -> llmp.l2_clip.fused.
+    if (n0.key == ir::Primitive(ir::Op::kRmsNorm) || n0.key == ir::Primitive(ir::Op::kMul) ||
+        n0.key == ir::Fused(ir::FusedKind::kL2Clip)) {
+      std::size_t cur = s;
+      const ir::Node* cur_n = &n0;
+      bool seen_clip = (n0.key == ir::Fused(ir::FusedKind::kL2Clip));
+      if (!seen_clip) {
+        if (const ir::Node* nxt = single_same_lane(cur + 1, lane);
+            nxt != nullptr && reads_output_any(*nxt, *cur_n)) {
+          if (n0.key == ir::Primitive(ir::Op::kRmsNorm) &&
+              nxt->key == ir::Primitive(ir::Op::kMul)) {
+            cur += 1;
+            cur_n = nxt;
+            if (const ir::Node* nxt2 = single_same_lane(cur + 1, lane);
+                nxt2 != nullptr && nxt2->key == ir::Fused(ir::FusedKind::kL2Clip) &&
+                reads_output_at(*nxt2, *cur_n, 0)) {
+              cur += 1;
+              cur_n = nxt2;
+              seen_clip = true;
+            }
+          } else if (nxt->key == ir::Fused(ir::FusedKind::kL2Clip)) {
+            cur += 1;
+            cur_n = nxt;
+            seen_clip = true;
+          }
+        }
+      }
+      if (seen_clip) {
+        if (const ir::Node* nxt = single_same_lane(cur + 1, lane);
+            nxt != nullptr && nxt->key == ir::Primitive(ir::Op::kScale) &&
+            reads_output_at(*nxt, *cur_n, 0)) {
+          cur += 1;
+          cur_n = nxt;
+        }
+        if (const ir::Node* nxt = single_same_lane(cur + 1, lane);
+            nxt != nullptr && nxt->key == ir::Primitive(ir::Op::kMul) &&
+            reads_output_any(*nxt, *cur_n)) {
+          cur += 1;
+        }
+        if (cur > s && n0.nsrc >= 1 && n0.src[0].valid()) {
+          read(n0.src[0], static_cast<std::int64_t>(cur));
+        }
+      }
+    }
+    // 11. BlockMix -> ([Cont] -> RmsNorm | RmsNormMul -> [Convert]){1..4} -> llmp.block_mix_rms_norm*.
+    if (n0.key == ir::Fused(ir::FusedKind::kBlockMix)) {
+      std::size_t cur = s + 1;
+      std::size_t last = s;
+      int norms = 0;
+      while (norms < 4) {
+        const ir::Node* nxt = single_same_lane(cur, lane);
+        if (nxt == nullptr) break;
+        if (nxt->key == ir::Primitive(ir::Op::kCont)) {
+          cur += 1;
+          continue;
+        }
+        if (nxt->key == ir::Primitive(ir::Op::kRmsNorm) ||
+            nxt->key == ir::Fused(ir::FusedKind::kRmsNormMul)) {
+          last = cur;
+          cur += 1;
+          ++norms;
+          if (const ir::Node* cv = single_same_lane(cur, lane);
+              cv != nullptr && cv->key == ir::Primitive(ir::Op::kConvert) &&
+              reads_output_at(*cv, *nxt, 0)) {
+            last = cur;
+            cur += 1;
+          }
+          continue;
+        }
+        break;
+      }
+      if (norms > 0 && last > s) {
+        read_all_sources(id0, static_cast<std::int64_t>(last));
+      }
+    }
+    // 12. Consecutive BF16->F32 Convert steps -> llmp.batch_bf16_to_f32.
+    if (is_bf16_to_f32(n0)) {
+      std::size_t end_conv = s;
+      while (end_conv + 1 < steps.size() && end_conv - s < 15) {
+        const ir::Node* nxt = single_same_lane(end_conv + 1, lane);
+        if (nxt == nullptr || !is_bf16_to_f32(*nxt)) break;
+        ++end_conv;
+      }
+      if (end_conv > s) {
+        read(n0.src[0], static_cast<std::int64_t>(end_conv));
       }
     }
   }

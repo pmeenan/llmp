@@ -8447,7 +8447,15 @@ __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128 && kStages > 2) ? 
       } else {
         float* const dst = a.y + (static_cast<std::uint64_t>(out) * a.y_stride) + n;
         if ((n + 1U < a.outputs) && ((reinterpret_cast<std::uintptr_t>(dst) & 7U) == 0U)) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+          if (a.y_rows >= 512U) {
+            __stcs(reinterpret_cast<float2*>(dst), make_float2(v0, v1));
+          } else {
+            *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+          }
+#else
           *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+#endif
         } else {
           dst[0] = v0;
           if (n + 1U < a.outputs) dst[1] = v1;
@@ -10758,7 +10766,11 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
     if (row >= a.rows || col >= a.outputs) return;
     float* const dst = a.y + (static_cast<std::uint64_t>(row) * a.y_stride) + col;
     if ((col + 1U < a.outputs) && ((reinterpret_cast<std::uintptr_t>(dst) & 7U) == 0U)) {
-      *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+      if (a.rows >= 512U) {
+        __stcs(reinterpret_cast<float2*>(dst), make_float2(v0, v1));
+      } else {
+        *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+      }
     } else {
       dst[0] = v0;
       if (col + 1U < a.outputs) dst[1] = v1;

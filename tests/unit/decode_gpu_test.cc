@@ -4172,11 +4172,11 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // - 5 vector_relu2 forms (fp8/mxfp8/nvfp4)
   // - 2 vector_multi forms (affine.split.rows, affine.permuted.rows)
   // - 4 affine .rows forms (split/permuted x vector/vector_glu)
-  // - 5 grouped_glu + grouped_rows + grouped_glu_rows
+  // - 5 grouped_glu + 1 grouped_combine (affine.split) + grouped_rows + grouped_glu_rows
   // - 6 FP8 GEMM forms (when available) + 6 FP4 GEMM forms (when available)
   EXPECT_EQ(declared.size(), (kDecoders.size() * 6) - no_mma + 10 + 7 + 1 + 1 + 8 + 16 + 6 + 5 + 2 +
-                                 4 + kGroupedGluDecoders.size() + grouped_rows + grouped_glu_rows +
-                                 (decode::fp8::Available() ? 6 : 0) +
+                                 4 + kGroupedGluDecoders.size() + 1 + grouped_rows +
+                                 grouped_glu_rows + (decode::fp8::Available() ? 6 : 0) +
                                  (decode::fp4::Available() ? 6 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
