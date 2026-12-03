@@ -2009,45 +2009,55 @@ __device__ __forceinline__ void Mxfp8GemvWideBody(const std::uint8_t* __restrict
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
       // Stage half-block `half` (16 floats per block) for every column.
-      for (int i = static_cast<int>(threadIdx.x); i < kColumns * chunk_blocks * 4;
-           i += kWarps * 32) {
-        const int c = i / (chunk_blocks * 4);
-        const int j = i % (chunk_blocks * 4);
-        const int blk_idx = j / 4;
-        const int q4 = j % 4;
-        const int col = min(c, columns - 1);
-        const float4 a = *reinterpret_cast<const float4*>(
-            x + (static_cast<std::int64_t>(col) * x_stride) +
-            (static_cast<std::int64_t>(base + blk_idx) * 32) + (half * 16) + (q4 * 4));
-        *reinterpret_cast<float4*>(&xs[c][(blk_idx * kWideLaneStride) + (q4 * 4)]) = a;
+      if (chunk_blocks == 32) {
+        constexpr int kStageTotal = kColumns * 128;
+#pragma unroll 1
+        for (int i = static_cast<int>(threadIdx.x); i < kStageTotal; i += kWarps * 32) {
+          const int c = i >> 7;
+          const int j = i & 127;
+          const int blk_idx = j >> 2;
+          const int q4 = j & 3;
+          const int col = min(c, columns - 1);
+          const float4 a = *reinterpret_cast<const float4*>(
+              x + (static_cast<std::int64_t>(col) * x_stride) +
+              (static_cast<std::int64_t>(base + blk_idx) * 32) + (half * 16) + (q4 * 4));
+          *reinterpret_cast<float4*>(&xs[c][(blk_idx * kWideLaneStride) + (q4 * 4)]) = a;
+        }
+      } else {
+        for (int i = static_cast<int>(threadIdx.x); i < kColumns * chunk_blocks * 4;
+             i += kWarps * 32) {
+          const int c = i / (chunk_blocks * 4);
+          const int j = i % (chunk_blocks * 4);
+          const int blk_idx = j / 4;
+          const int q4 = j % 4;
+          const int col = min(c, columns - 1);
+          const float4 a = *reinterpret_cast<const float4*>(
+              x + (static_cast<std::int64_t>(col) * x_stride) +
+              (static_cast<std::int64_t>(base + blk_idx) * 32) + (half * 16) + (q4 * 4));
+          *reinterpret_cast<float4*>(&xs[c][(blk_idx * kWideLaneStride) + (q4 * 4)]) = a;
+        }
       }
       __syncthreads();
       if (active && b < blocks) {
-        float wf[kRows][16];
 #pragma unroll
         for (int r = 0; r < kRows; ++r) {
+          float wf[16];
           const uint4 hw = make_uint4(blk[r].w[half * 4 + 0], blk[r].w[half * 4 + 1],
                                       blk[r].w[half * 4 + 2], blk[r].w[half * 4 + 3]);
-          Decode16(hw, wf[r]);
-        }
+          Decode16(hw, wf);
 #pragma unroll
-        for (int c = 0; c < kColumns; ++c) {
-          const float4* xv = reinterpret_cast<const float4*>(&xs[c][lane * kWideLaneStride]);
-          float xc[16];
+          for (int c = 0; c < kColumns; ++c) {
+            const float4* xv = reinterpret_cast<const float4*>(&xs[c][lane * kWideLaneStride]);
+            float d = dot[r][c];
 #pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            const float4 a = xv[i];
-            xc[4 * i + 0] = a.x;
-            xc[4 * i + 1] = a.y;
-            xc[4 * i + 2] = a.z;
-            xc[4 * i + 3] = a.w;
-          }
-#pragma unroll
-          for (int r = 0; r < kRows; ++r) {
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-              dot[r][c] = fmaf(wf[r][i], xc[i], dot[r][c]);
+            for (int i = 0; i < 4; ++i) {
+              const float4 a = xv[i];
+              d = fmaf(wf[4 * i + 0], a.x, d);
+              d = fmaf(wf[4 * i + 1], a.y, d);
+              d = fmaf(wf[4 * i + 2], a.z, d);
+              d = fmaf(wf[4 * i + 3], a.w, d);
             }
+            dot[r][c] = d;
           }
         }
       }
@@ -2084,7 +2094,7 @@ __device__ __forceinline__ void Mxfp8GemvWideBody(const std::uint8_t* __restrict
 }
 
 template <int kColumns, int kRows, int kWarps>
-__global__ void __launch_bounds__(kWarps * 32)
+__global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
     Mxfp8GemvWide(const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
                   const float* x, float* y, int n, int k, int x_stride, int columns, bool atoms) {
   const int row0 =
@@ -2187,7 +2197,7 @@ __global__ void __launch_bounds__(kWarps * 32)
 }
 
 template <int kColumns, int kRows, int kWarps>
-__global__ void __launch_bounds__(kWarps * 32)
+__global__ void __launch_bounds__(kWarps * 32, (kWarps == 8 && kColumns <= 14) ? 2 : 1)
     Mxfp8GemvSiblingsWide(__grid_constant__ const Mxfp8SiblingsKernelParams params, const float* x,
                           int k, int x_stride, int columns) {
   const int bid = static_cast<int>(blockIdx.x);
@@ -2561,10 +2571,7 @@ void LaunchGemvWideKernel(K kernel, const ggml_tensor* node, cudaStream_t stream
 template <int kColumns>
 void LaunchGemvWideColumns(const ggml_tensor* node, cudaStream_t stream) {
   const auto n = node->src[0]->ne[1];
-  const auto k = node->src[0]->ne[0];
-  if (n >= 4096 || (n >= 2048 && k >= 4096)) {
-    LaunchGemvWideKernel<kColumns, 2, 16>(Mxfp8GemvWide<kColumns, 2, 16>, node, stream);
-  } else if (n >= 256) {
+  if (n >= 256) {
     LaunchGemvWideKernel<kColumns, 2, 8>(Mxfp8GemvWide<kColumns, 2, 8>, node, stream);
   } else {
     LaunchGemvWideKernel<kColumns, 1, 8>(Mxfp8GemvWide<kColumns, 1, 8>, node, stream);
@@ -2625,8 +2632,12 @@ std::expected<void, KernelFailure> RunMxfp8MulMatVec(LaunchContext& launch, ggml
         LaunchGemv<8>(node, stream, schedule);
         break;
       default:
-        if (node->src[2]->ne[1] <= 12) {
+        if (node->src[2]->ne[1] <= 10) {
+          LaunchGemvWideColumns<10>(node, stream);
+        } else if (node->src[2]->ne[1] <= 12) {
           LaunchGemvWideColumns<12>(node, stream);
+        } else if (node->src[2]->ne[1] <= 14) {
+          LaunchGemvWideColumns<14>(node, stream);
         } else {
           LaunchGemvWideColumns<16>(node, stream);
         }
@@ -2769,11 +2780,23 @@ std::expected<void, KernelFailure> RunMxfp8Siblings(LaunchContext& launch, ggml_
         LaunchMxfp8SiblingsForCols<8>(node, stream, total_n, sms);
         break;
       default:
-        if (x->ne[1] <= 12) {
+        if (x->ne[1] <= 10) {
+          if (total_n >= 256) {
+            LaunchMxfp8SiblingsWideSchedule<10, 2, 8>(node, stream);
+          } else {
+            LaunchMxfp8SiblingsWideSchedule<10, 1, 8>(node, stream);
+          }
+        } else if (x->ne[1] <= 12) {
           if (total_n >= 256) {
             LaunchMxfp8SiblingsWideSchedule<12, 2, 8>(node, stream);
           } else {
             LaunchMxfp8SiblingsWideSchedule<12, 1, 8>(node, stream);
+          }
+        } else if (x->ne[1] <= 14) {
+          if (total_n >= 256) {
+            LaunchMxfp8SiblingsWideSchedule<14, 2, 8>(node, stream);
+          } else {
+            LaunchMxfp8SiblingsWideSchedule<14, 1, 8>(node, stream);
           }
         } else {
           if (total_n >= 256) {
@@ -4072,7 +4095,7 @@ __device__ __forceinline__ void Mxfp8MmaE4m3(float d[4], std::uint32_t a0, std::
 // SMs. BM=16, BK=128 (4 x 32-element MXFP8 blocks), XOR-swizzled SMEM for zero
 // bank conflicts, 3-stage cp.async.cg pipeline, safe PDL.
 template <int kBN, int kStages, bool kBf16, bool kAdd>
-__global__ void __launch_bounds__(kBN == 16 ? 64 : 128, kBN == 64 ? 3 : 4)
+__global__ void __launch_bounds__(kBN == 16 ? 64 : 128, (kBN == 64 && kStages >= 3) ? 3 : 4)
     Mxfp8CompactMmaKernel(const std::uint8_t* a, const std::uint8_t* a_scales,
                           const std::uint8_t* b, const std::uint8_t* b_scales, const float* c,
                           void* d, int m, int n, int k) {
@@ -4099,6 +4122,9 @@ __global__ void __launch_bounds__(kBN == 16 ? 64 : 128, kBN == 64 ? 3 : 4)
   ggml_cuda_pdl_sync();
 
   const int num_k_stages = k >> 7;  // k % 128 == 0
+  if (num_k_stages <= 0) {
+    return;
+  }
   const std::uint64_t blocks = static_cast<std::uint64_t>(k >> 5);
   constexpr int kRowsPerStep = kThreads / 8;  // 8 for 64T, 16 for 128T
   const int ar0 = tid >> 3;
@@ -4155,6 +4181,15 @@ __global__ void __launch_bounds__(kBN == 16 ? 64 : 128, kBN == 64 ? 3 : 4)
     b_sf_ptr[nt] = b_scales + moe::SfOffset(static_cast<std::uint64_t>(col), 0U, blocks);
   }
 
+  std::uint32_t cur_sc_a = *reinterpret_cast<const std::uint32_t*>(a_sf_ptr);
+  a_sf_ptr += 512;
+  std::uint32_t cur_sc_b[kNTiles];
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+    cur_sc_b[nt] = *reinterpret_cast<const std::uint32_t*>(b_sf_ptr[nt]);
+    b_sf_ptr[nt] += 512;
+  }
+
   for (int ks = 0; ks < num_k_stages; ++ks) {
     const int next_ks = ks + (kStages - 1);
     if (next_ks < num_k_stages) {
@@ -4163,16 +4198,25 @@ __global__ void __launch_bounds__(kBN == 16 ? 64 : 128, kBN == 64 ? 3 : 4)
     } else {
       Mxfp8CpAsyncWait<0>();
     }
+    std::uint32_t next_sc_a = 0;
+    std::uint32_t next_sc_b[kNTiles];
+    if (ks + 1 < num_k_stages) {
+      next_sc_a = *reinterpret_cast<const std::uint32_t*>(a_sf_ptr);
+      a_sf_ptr += 512;
+#pragma unroll
+      for (int nt = 0; nt < kNTiles; ++nt) {
+        next_sc_b[nt] = *reinterpret_cast<const std::uint32_t*>(b_sf_ptr[nt]);
+        b_sf_ptr[nt] += 512;
+      }
+    }
     __syncthreads();
 
     const int buf = ks % kStages;
-    const std::uint32_t sc_a = *reinterpret_cast<const std::uint32_t*>(a_sf_ptr);
-    a_sf_ptr += 512;
+    const std::uint32_t sc_a = cur_sc_a;
     std::uint32_t sc_b[kNTiles];
 #pragma unroll
     for (int nt = 0; nt < kNTiles; ++nt) {
-      sc_b[nt] = *reinterpret_cast<const std::uint32_t*>(b_sf_ptr[nt]);
-      b_sf_ptr[nt] += 512;
+      sc_b[nt] = cur_sc_b[nt];
     }
 
     auto run_kb = [&](auto kb_tag) {
@@ -4195,6 +4239,12 @@ __global__ void __launch_bounds__(kBN == 16 ? 64 : 128, kBN == 64 ? 3 : 4)
     run_kb(std::integral_constant<int, 1>{});
     run_kb(std::integral_constant<int, 2>{});
     run_kb(std::integral_constant<int, 3>{});
+
+    cur_sc_a = next_sc_a;
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+      cur_sc_b[nt] = next_sc_b[nt];
+    }
 
     __syncthreads();
   }
@@ -4283,13 +4333,13 @@ void LaunchMxfp8CompactMma(const mxfp8::Gemm& gemm, int sms, cudaStream_t stream
   const auto* c = static_cast<const float*>(gemm.c);
   if (use_bn64) {
     if (gemm.c != nullptr) {
-      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<64, 3, false, true>, params, a, a_scales, b,
+      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<64, 2, false, true>, params, a, a_scales, b,
                               b_scales, c, gemm.d, gemm.m, gemm.n, gemm.k);
     } else if (gemm.bf16) {
-      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<64, 3, true, false>, params, a, a_scales, b,
+      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<64, 2, true, false>, params, a, a_scales, b,
                               b_scales, c, gemm.d, gemm.m, gemm.n, gemm.k);
     } else {
-      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<64, 3, false, false>, params, a, a_scales, b,
+      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<64, 2, false, false>, params, a, a_scales, b,
                               b_scales, c, gemm.d, gemm.m, gemm.n, gemm.k);
     }
   } else if (use_bn16) {
@@ -4422,7 +4472,7 @@ namespace {
 // [320, 10240]), beating legacy sm_80 WMMA cuBLASLt with zero memsets, zero
 // atomics, STACK:0, 0 PDL hazards, and bit-deterministic accumulation.
 template <int kBN, int kStages, bool kBf16Out>
-__global__ void __launch_bounds__(kBN == 16 ? 64 : 128, kBN == 64 ? 3 : 4)
+__global__ void __launch_bounds__(kBN == 16 ? 64 : 128, (kBN == 64 && kStages >= 3) ? 3 : 4)
     Bf16CompactMmaKernel(const __nv_bfloat16* a, const __nv_bfloat16* b, void* d, int m, int n,
                          int k) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -4605,9 +4655,9 @@ std::optional<std::expected<void, KernelFailure>> TryRunBf16CompactMma(LaunchCon
     const ggml_cuda_kernel_launch_params params(grid, dim3(threads), 0, stream);
     if (use_bn64) {
       if (bf16_out) {
-        ggml_cuda_kernel_launch(Bf16CompactMmaKernel<64, 3, true>, params, a, b, d, m, n, k);
+        ggml_cuda_kernel_launch(Bf16CompactMmaKernel<64, 2, true>, params, a, b, d, m, n, k);
       } else {
-        ggml_cuda_kernel_launch(Bf16CompactMmaKernel<64, 3, false>, params, a, b, d, m, n, k);
+        ggml_cuda_kernel_launch(Bf16CompactMmaKernel<64, 2, false>, params, a, b, d, m, n, k);
       }
     } else if (use_bn16) {
       if (bf16_out) {

@@ -212,7 +212,9 @@ struct QsaOwnerPoolStoreEntry {
   float* raw_cache;
   __nv_bfloat16* blocks_cache;
   const std::int32_t* positions;
+  std::int64_t values_row;
   std::int64_t raw_row;
+  int t;
   int cells;
   int cache_rows;
   int n_blocks;
@@ -244,29 +246,36 @@ __global__ void __launch_bounds__(32)
   const int d = args.d;
   float* __restrict__ raw_cache = args.entries[owner].raw_cache;
   const std::int64_t raw_row = args.entries[owner].raw_row;
+  const int t = args.entries[owner].t;
   {
     const float* __restrict__ values = args.entries[owner].values;
     const void* __restrict__ ids = args.entries[owner].ids;
-    const std::int64_t dst_row =
-        args.entries[owner].ids_i32
-            ? static_cast<std::int64_t>(*static_cast<const std::int32_t*>(ids))
-            : *static_cast<const std::int64_t*>(ids);
-    if (dst_row >= 0 && dst_row < static_cast<std::int64_t>(args.entries[owner].cache_rows)) {
-      float* store_dst = raw_cache + (dst_row * raw_row);
-      for (int i = lane; i < d; i += 32) {
-        store_dst[i] = values[i];
+    const std::int64_t values_row = args.entries[owner].values_row;
+    const auto cache_rows = static_cast<std::int64_t>(args.entries[owner].cache_rows);
+    for (int r = 0; r < t; ++r) {
+      const std::int64_t dst_row =
+          args.entries[owner].ids_i32
+              ? static_cast<std::int64_t>(static_cast<const std::int32_t*>(ids)[r])
+              : static_cast<const std::int64_t*>(ids)[r];
+      if (dst_row >= 0 && dst_row < cache_rows) {
+        float* store_dst = raw_cache + (dst_row * raw_row);
+        const float* src_r = values + (static_cast<std::int64_t>(r) * values_row);
+        for (int i = lane; i < d; i += 32) {
+          store_dst[i] = src_r[i];
+        }
       }
     }
   }
 
   const int first = args.entries[owner].positions[0];
-  if (first < 0) {
+  const int last = args.entries[owner].positions[t - 1];
+  if (first < 0 || last < first) {
     ggml_cuda_pdl_lc();
     return;
   }
   const int ratio = args.ratio;
   const int b = first / ratio;
-  const std::int64_t end = static_cast<std::int64_t>(first) + 1;
+  const std::int64_t end = static_cast<std::int64_t>(last) + 1;
   const int cells = args.entries[owner].cells;
   const int n_blocks = args.entries[owner].n_blocks;
   if (b >= end / ratio || b >= n_blocks ||
@@ -2022,7 +2031,9 @@ std::expected<void, KernelFailure> RunQsaOwnersPoolStore(LaunchContext& launch,
     e.raw_cache = static_cast<float*>(st->data);
     e.blocks_cache = static_cast<__nv_bfloat16*>(blocks->data);
     e.positions = static_cast<const std::int32_t*>(pl->src[3]->data);
+    e.values_row = static_cast<std::int64_t>(st->src[0]->nb[1] / sizeof(float));
     e.raw_row = static_cast<std::int64_t>(raw->nb[1] / sizeof(float));
+    e.t = LlmpOpInt(pl, 2);
     e.cells = static_cast<int>(raw->ne[1]);
     e.cache_rows = static_cast<int>(st->ne[1]);
     e.n_blocks = static_cast<int>(blocks->ne[1]);

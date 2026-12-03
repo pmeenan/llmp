@@ -4633,18 +4633,26 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         for (std::size_t k = 0; k < n && ok; ++k) {
           const ggml_tensor* st = chain[k];
           const ggml_tensor* pl = chain[n + k];
+          const int t = (pl->op == GGML_OP_CUSTOM && LlmpOpOf(pl) == LlmpOp::kQsaPool)
+                            ? LlmpOpInt(pl, 2)
+                            : 0;
+          const std::size_t id_bytes =
+              (st->src[1] != nullptr && st->src[1]->type == GGML_TYPE_I32)
+                  ? sizeof(std::int32_t)
+                  : sizeof(std::int64_t);
           if (st->op != GGML_OP_SET_ROWS || st->type != GGML_TYPE_F32 || st->src[0] == nullptr ||
-              st->src[1] == nullptr || st->src[0]->type != GGML_TYPE_F32 ||
-              st->src[0]->ne[0] != d || st->src[0]->ne[1] != 1 || st->src[0]->ne[2] != 1 ||
+              st->src[1] == nullptr || st->src[0]->type != GGML_TYPE_F32 || t < 1 || t > ratio ||
+              st->src[0]->ne[0] != d || st->src[0]->ne[1] != t || st->src[0]->ne[2] != 1 ||
               st->src[0]->ne[3] != 1 || st->src[0]->nb[0] != sizeof(float) ||
-              st->src[1]->ne[0] != 1 || st->src[1]->ne[1] != 1 || st->src[1]->ne[2] != 1 ||
-              st->src[1]->ne[3] != 1 ||
+              (st->src[0]->nb[1] % sizeof(float)) != 0 || st->src[1]->ne[0] != t ||
+              st->src[1]->ne[1] != 1 || st->src[1]->ne[2] != 1 || st->src[1]->ne[3] != 1 ||
               (st->src[1]->type != GGML_TYPE_I64 && st->src[1]->type != GGML_TYPE_I32) ||
-              pl->op != GGML_OP_CUSTOM || LlmpOpOf(pl) != LlmpOp::kQsaPool ||
-              LlmpOpInt(pl, 0) != d || LlmpOpInt(pl, 1) != ratio || LlmpOpInt(pl, 2) != 1 ||
-              LlmpOpFloat(pl, 3) != eps || LlmpOpFloat(pl, 4) != theta_scale ||
-              pl->src[0] == nullptr || pl->src[1] == nullptr || pl->src[2] == nullptr ||
-              pl->src[3] == nullptr || storage(pl->src[0]) != storage(st) ||
+              st->src[1]->nb[0] != id_bytes || pl->op != GGML_OP_CUSTOM ||
+              LlmpOpOf(pl) != LlmpOp::kQsaPool || LlmpOpInt(pl, 0) != d ||
+              LlmpOpInt(pl, 1) != ratio || LlmpOpFloat(pl, 3) != eps ||
+              LlmpOpFloat(pl, 4) != theta_scale || pl->src[0] == nullptr ||
+              pl->src[1] == nullptr || pl->src[2] == nullptr || pl->src[3] == nullptr ||
+              storage(pl->src[0]) != storage(st) ||
               storage_offset(pl->src[0]) != storage_offset(st) || pl->src[0]->nb[1] != st->nb[1] ||
               storage(pl->src[2]) != weight0_root || storage_offset(pl->src[2]) != weight0_off) {
             ok = false;

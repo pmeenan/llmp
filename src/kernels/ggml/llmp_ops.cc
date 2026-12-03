@@ -5669,19 +5669,23 @@ std::expected<void, KernelFailure> CheckQsaOwnersPoolStore(
     if (i > 0) {
       if (auto checked = CheckQsaPoolSchedule(pl, false); !checked) return checked;
     }
-    if (LlmpOpInt(pl, 0) != d || LlmpOpInt(pl, 1) != ratio || LlmpOpInt(pl, 2) != 1 ||
+    const int t = LlmpOpInt(pl, 2);
+    if (LlmpOpInt(pl, 0) != d || LlmpOpInt(pl, 1) != ratio || t < 1 || t > ratio ||
         LlmpOpFloat(pl, 3) != eps || LlmpOpFloat(pl, 4) != theta_scale ||
         pl->src[2]->data != weight0->data) {
       return Rejected(
-          "llmp.qsa.owners_pool_store requires matching 1-row QsaPool parameters and weight");
+          "llmp.qsa.owners_pool_store requires matching QsaPool parameters (1 <= t <= ratio) and "
+          "weight");
     }
     const ggml_tensor* values = st->src[0];
     const ggml_tensor* ids = st->src[1];
+    const std::size_t id_bytes = ids->type == GGML_TYPE_I32 ? sizeof(std::int32_t) : sizeof(std::int64_t);
     if (st->type != GGML_TYPE_F32 || values->type != GGML_TYPE_F32 || values->ne[0] != d ||
-        values->ne[1] != 1 || values->ne[2] != 1 || values->ne[3] != 1 ||
-        values->nb[0] != sizeof(float) || ids->ne[0] != 1 || ids->ne[1] != 1 || ids->ne[2] != 1 ||
-        ids->ne[3] != 1 || (ids->type != GGML_TYPE_I64 && ids->type != GGML_TYPE_I32)) {
-      return Rejected("llmp.qsa.owners_pool_store requires 1-row F32 raw-key stores");
+        values->ne[1] != t || values->ne[2] != 1 || values->ne[3] != 1 ||
+        values->nb[0] != sizeof(float) || (values->nb[1] % sizeof(float)) != 0 ||
+        ids->ne[0] != t || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        (ids->type != GGML_TYPE_I64 && ids->type != GGML_TYPE_I32) || ids->nb[0] != id_bytes) {
+      return Rejected("llmp.qsa.owners_pool_store requires matching F32 raw-key stores");
     }
     const ggml_tensor* raw = pl->src[0];
     if (raw->data != st->data || raw->nb[1] != st->nb[1]) {
