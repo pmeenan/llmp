@@ -287,6 +287,40 @@ std::expected<Placement, std::string> PlaceActivations(
       }
     }
   }
+  // Keep operands live across adjacent post-plan fusion windows so the
+  // activation allocator does not alias a later step's output onto an earlier
+  // step's input and block lowering fusions (llmp.qkv_bias_rope,
+  // llmp.add_rms_norm_mul_q8).
+  for (std::size_t s = 0; s < steps.size(); ++s) {
+    if (steps[s].nodes.size() != 1) continue;
+    const ir::Node& n0 = graph.node(steps[s].nodes[0]);
+    const auto step = static_cast<std::int64_t>(s);
+    // 1. Consecutive Q+K RoPE sharing positions -> llmp.qkv_bias_rope.
+    if (n0.key == ir::Primitive(ir::Op::kRope) && s + 1 < steps.size() &&
+        steps[s + 1].lane == steps[s].lane && steps[s + 1].nodes.size() == 1) {
+      const ir::Node& n1 = graph.node(steps[s + 1].nodes[0]);
+      if (n1.key == ir::Primitive(ir::Op::kRope) && n0.src.size() >= 2 && n1.src.size() >= 2 &&
+          n0.src[1] == n1.src[1] && n0.src[0].valid()) {
+        read(n0.src[0], step + 1);
+      }
+    }
+    // 2. Add -> RmsNormMul -> Prepare -> llmp.add_rms_norm_mul_q8.
+    if (n0.key == ir::Primitive(ir::Op::kAdd) && s + 2 < steps.size() &&
+        steps[s + 1].lane == steps[s].lane && steps[s + 2].lane == steps[s].lane &&
+        steps[s + 1].nodes.size() == 1 && steps[s + 2].nodes.size() == 1) {
+      const ir::Node& n1 = graph.node(steps[s + 1].nodes[0]);
+      const ir::Node& n2 = graph.node(steps[s + 2].nodes[0]);
+      if (n1.key == ir::Fused(ir::FusedKind::kRmsNormMul) &&
+          n2.key == ir::Primitive(ir::Op::kPrepare) && !n0.out.empty() && !n1.src.empty() &&
+          !n1.out.empty() && !n2.src.empty() && root_of[n1.src[0].v] == root_of[n0.out[0].v] &&
+          root_of[n2.src[0].v] == root_of[n1.out[0].v]) {
+        if (n0.src.size() >= 2) {
+          if (n0.src[0].valid()) read(n0.src[0], step + 2);
+          if (n0.src[1].valid()) read(n0.src[1], step + 2);
+        }
+      }
+    }
+  }
   for (const Region& region : regions) {
     const auto first = static_cast<std::int64_t>(region.first);
     const auto last = static_cast<std::int64_t>(region.last);

@@ -206,10 +206,19 @@ inline bool OwnerCommonGroupOneDecodeLoses(std::int64_t kd, std::int64_t vd, std
   const std::int64_t ratio = q_heads / kv_heads;
   return ratio >= kOwnerGroupOneLosesMinRatio && ratio <= kOwnerGroupOneLosesMaxRatio;
 }
+inline bool OwnerCommonD64SplitKDecode(std::int64_t kd, std::int64_t vd, std::int64_t rows,
+                                       std::int64_t q_heads, std::int64_t kv_heads, float softcap) {
+  if (kd != 64 || vd != 64 || rows != 1 || softcap != 0.0F || kv_heads <= 0 ||
+      q_heads % kv_heads != 0)
+    return false;
+  const std::int64_t ratio = q_heads / kv_heads;
+  return (ratio % 2) == 0;
+}
 inline constexpr std::int64_t kOwnerScaledMaxCells = 4096;
 inline bool OwnerCommonScaledPays(std::int64_t kd, std::int64_t vd, std::int64_t rows,
                                   std::int64_t q_heads, std::int64_t kv_heads, float softcap,
-                                  bool mma_compiled, std::int64_t cells, std::int64_t cohort) {
+                                  bool mma_compiled, std::int64_t cells, std::int64_t cohort,
+                                  bool has_sinks = false) {
   // OwnerAttentionMatch chunks any cohort >= 2 into groups of up to 4 owners
   // (OwnerCohortCarrierValid enforces the uint8_t cohort <= 255 parameter bound);
   // kOwnerScaledMaxCells (4,096) is the measured crossover where solo grouped
@@ -218,7 +227,8 @@ inline bool OwnerCommonScaledPays(std::int64_t kd, std::int64_t vd, std::int64_t
   return mma_compiled && rows == 1 && head && cells > 0 && cells <= kOwnerScaledMaxCells &&
          cohort >= 2 &&
          (OwnerCommonGroupedDecode(kd, vd, rows, q_heads, kv_heads, softcap) ||
-          OwnerCommonGrouped16Decode(kd, vd, rows, q_heads, kv_heads, softcap));
+          OwnerCommonGrouped16Decode(kd, vd, rows, q_heads, kv_heads, softcap) ||
+          (!has_sinks && OwnerCommonD64SplitKDecode(kd, vd, rows, q_heads, kv_heads, softcap)));
 }
 
 // Whether a 1-row decode mask may carry exact height 1 (instead of 32-row
@@ -234,6 +244,9 @@ inline bool OwnerCommonExactDecodeMaskSupported(std::int64_t kd, std::int64_t vd
   }
   if (has_sinks) return false;
   const std::int64_t ratio = q_heads / kv_heads;
+  if (kd == 64 && vd == 64 && softcap == 0.0F && (ratio % 2) == 0) {
+    return true;
+  }
   if (kd == 128 && vd == 128 && softcap == 0.0F && (ratio == 2 || ratio == 4 || ratio == 8)) {
     return true;
   }

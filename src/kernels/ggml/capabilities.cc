@@ -2299,7 +2299,7 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
   if (!shape.mma_compiled && cells > 512) return false;
   // A score scale other than 1 joins owners only where that pays (AttnSeg).
   if (a.scale != 1.0F && !OwnerCommonScaledPays(kd, vd, rows, q_heads, kv_heads, a.softcap,
-                                                shape.mma_compiled, cells, cohort))
+                                                shape.mma_compiled, cells, cohort, a.sinks))
     return false;
   // Sinks (F4a): the layer's dense F32 [heads], at one row an owner (decode),
   // on the MMA kernel only (the

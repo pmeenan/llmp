@@ -11927,7 +11927,11 @@ TEST(GgmlOwnerCapabilityTest, ScaledOwnersRefuseSoftcaps) {
   EXPECT_FALSE(kg::OwnerCommonGroupedWhole(14, 2));                                // partial group
   EXPECT_FALSE(
       kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, false, 1280, 4));        // runtime kernel
-  EXPECT_FALSE(kg::OwnerCommonScaledPays(64, 64, 1, 32, 8, 0.0F, true, 1280, 4));  // GQA 4
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(64, 64, 1, 32, 8, 0.0F, true, 1280, 4));  // D64 GQA 4
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(64, 64, 1, 16, 8, 0.0F, true, 1280, 4));  // D64 GQA 2
+  EXPECT_FALSE(
+      kg::OwnerCommonScaledPays(64, 64, 1, 32, 8, 0.0F, true, 1280, 4, true));    // D64 GQA 4 sinks
+  EXPECT_FALSE(kg::OwnerCommonScaledPays(64, 64, 1, 24, 8, 0.0F, true, 1280, 4));  // D64 GQA 3
   EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 1, 28, 4, 0.0F, true, 1280, 4));  // GQA 7
   EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 2, 64, 8, 0.0F, true, 1280, 4));  // two rows
   EXPECT_FALSE(kg::OwnerCommonScaledPays(256, 256, 1, 64, 8, 0.0F, true, 1280, 4));  // D256
@@ -14005,6 +14009,118 @@ TEST_F(GgmlExtOpsTest, OwnerCommonD128SplitKDecodeMatchesFp64) {
       }
     }
     ExpectNmse(Download(node), want, 1e-6, "d128 splitk vs fp64");
+  }
+}
+
+TEST_F(GgmlExtOpsTest, OwnerCommonD64SplitKDecodeMatchesFp64) {
+  const auto arch = static_cast<std::uint32_t>(ComputeCapability() / 10);
+  if (arch < 80) GTEST_SKIP() << "owner common requires sm_80+";
+  struct Case {
+    std::int64_t heads;
+    std::int64_t kv_heads;
+    std::int64_t owners;
+    std::int64_t cells;
+    int expected_group;
+    bool bounded;
+  };
+  for (const Case tc : {Case{32, 8, 4, 512, 4, false}, Case{32, 8, 4, 512, 4, true},
+                        Case{32, 8, 2, 256, 4, false}, Case{64, 8, 4, 512, 8, false},
+                        Case{32, 16, 4, 512, 2, false}}) {
+    SCOPED_TRACE(std::format("D64 H{} KV{} O{} C{} G{} B{}", tc.heads, tc.kv_heads, tc.owners,
+                             tc.cells, tc.expected_group, tc.bounded ? 1 : 0));
+    constexpr std::int64_t d = 64;
+    constexpr std::int64_t mask_rows = 32;
+    const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+    const float scale = 1.0F / std::sqrt(static_cast<float>(d));
+
+    const auto q_vals = Normal(n(1600 + tc.heads), n(d * tc.heads * tc.owners));
+    ggml_tensor* tq0 =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, tc.heads, 1, tc.owners), q_vals);
+    ggml_tensor* tq = ggml_permute(c(), tq0, 0, 2, 1, 3);
+    tq->data = tq0->data;
+
+    std::vector<std::int64_t> owner_cells(n(tc.owners), tc.cells);
+    if (tc.bounded) {
+      for (std::int64_t o = 0; o < tc.owners; ++o) {
+        owner_cells[n(o)] = (o % 2 == 0) ? tc.cells : 256;
+      }
+    }
+    std::vector<float> mask_vals(n(tc.cells * mask_rows * tc.owners),
+                                 -std::numeric_limits<float>::infinity());
+    for (std::int64_t o = 0; o < tc.owners; ++o) {
+      const std::int64_t start = (o % 2 == 1) ? 40 : 0;
+      const std::int64_t end = std::min(owner_cells[n(o)], 130 + (o * 73));
+      for (std::int64_t c_idx = start; c_idx < end; ++c_idx) {
+        mask_vals[n((o * mask_rows * tc.cells) + c_idx)] = 0.0F;
+      }
+    }
+    const auto mask_h = Halves(mask_vals);
+    ggml_tensor* mask =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, tc.cells, mask_rows, 1, tc.owners), mask_h);
+
+    std::array<ggml_tensor*, 4> ks{}, vs{};
+    std::vector<std::vector<ggml_fp16_t>> k_host(n(tc.owners)), v_host(n(tc.owners));
+    for (std::int64_t o = 0; o < tc.owners; ++o) {
+      const std::int64_t oc = owner_cells[n(o)];
+      k_host[n(o)] = Halves(Normal(n(1610 + o), n(d * tc.kv_heads * oc)));
+      v_host[n(o)] = Halves(Normal(n(1620 + o), n(d * tc.kv_heads * oc)));
+      ggml_tensor* tk0 =
+          Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, tc.kv_heads, oc), k_host[n(o)]);
+      ggml_tensor* tv0 =
+          Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, tc.kv_heads, oc), v_host[n(o)]);
+      ks[n(o)] = ggml_permute(c(), tk0, 0, 2, 1, 3);
+      vs[n(o)] = ggml_permute(c(), tv0, 0, 2, 1, 3);
+      ks[n(o)]->data = tk0->data;
+      vs[n(o)]->data = tv0->data;
+    }
+    ggml_tensor* node = Place(kg::FlashAttnOwnersNode(
+        c(), tq, mask, ks, vs, static_cast<std::uint32_t>(tc.owners),
+        static_cast<std::uint32_t>(tc.owners), 0, 0.0F, tc.bounded, nullptr, scale));
+    auto in = kg::FlashAttnOwnersCommonFromNode(node);
+    ASSERT_TRUE(in.has_value()) << in.error().detail;
+    auto plan = kg::PlanFlashAttnOwnersCommon(launch(), *in);
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    EXPECT_EQ(plan->group, tc.expected_group);
+    Launched(kg::FlashAttnOwnerRootsCommon(launch(), *in), "d64 splitk");
+
+    std::vector<double> want(n(d * tc.heads * tc.owners), 0.0);
+    const std::int64_t gqa = tc.heads / tc.kv_heads;
+    for (std::int64_t o = 0; o < tc.owners; ++o) {
+      const std::int64_t oc = owner_cells[n(o)];
+      for (std::int64_t h = 0; h < tc.heads; ++h) {
+        const std::int64_t kvh = h / gqa;
+        std::vector<double> scores(n(oc), -std::numeric_limits<double>::infinity());
+        double max_s = -std::numeric_limits<double>::infinity();
+        for (std::int64_t c_idx = 0; c_idx < oc; ++c_idx) {
+          const double mv = ggml_fp16_to_fp32(mask_h[n((o * mask_rows * tc.cells) + c_idx)]);
+          if (!std::isfinite(mv)) continue;
+          double dot = 0.0;
+          for (std::int64_t i = 0; i < d; ++i) {
+            const double qv = q_vals[n(((o * tc.heads) + h) * d + i)];
+            const double kv =
+                ggml_fp16_to_fp32(k_host[n(o)][n(((c_idx * tc.kv_heads) + kvh) * d + i)]);
+            dot += qv * kv;
+          }
+          scores[n(c_idx)] = dot * static_cast<double>(scale) + mv;
+          max_s = std::max(max_s, scores[n(c_idx)]);
+        }
+        double denom = 0.0;
+        for (std::int64_t c_idx = 0; c_idx < oc; ++c_idx) {
+          if (!std::isfinite(scores[n(c_idx)])) continue;
+          const double p = std::exp(scores[n(c_idx)] - max_s);
+          denom += p;
+          for (std::int64_t i = 0; i < d; ++i) {
+            const double vv =
+                ggml_fp16_to_fp32(v_host[n(o)][n(((c_idx * tc.kv_heads) + kvh) * d + i)]);
+            want[n(((o * tc.heads) + h) * d + i)] += p * vv;
+          }
+        }
+        for (std::int64_t i = 0; i < d; ++i) {
+          want[n(((o * tc.heads) + h) * d + i)] /= denom;
+        }
+      }
+    }
+    ExpectNmse(Download(node), want, 1e-6, "d64 splitk vs fp64");
   }
 }
 
