@@ -234,16 +234,14 @@ struct Args {
   // kGroupedGlu (NVFP4 ungated kRelu2): optional per-group F32 scalar scale
   // (length `experts_count`), applied after RowScale and before ReLU^2.
   const float* up_scale = nullptr;
-  // kGroupedCombine: weighted BF16x2 scatter-add into zero-initialized
-  // combine_bf16 [outputs, y_rows] scratch (padded to even stride), then
-  // AffineMoeCombineFinalizeKernel converts to F32 y [outputs, y_rows] and
-  // adds optional combine_shared * sigmoid(combine_shared_gate).
-  // Each sorted pair m maps pair_out[m] -> slot = tok * combine_used + j,
-  // scales by combine_weights[slot], and red.add.bf16x2's into combine_bf16.
+  // kGroupedCombine: initializes F32 y [outputs, y_rows] with optional
+  // combine_shared * sigmoid(combine_shared_gate) (or zero via cudaMemsetAsync),
+  // then each sorted pair m maps pair_out[m] -> slot = tok * combine_used + j,
+  // scales by combine_weights[slot], and issues coalesced 128 B red.add.f32
+  // directly into F32 y.
   const float* combine_weights = nullptr;
   const float* combine_shared = nullptr;
   const float* combine_shared_gate = nullptr;
-  void* combine_bf16 = nullptr;
   std::uint32_t combine_used = 0;
   // kVectorGlu: the up weight's input rows (x_stride apart), or null for x.
   const float* x2 = nullptr;

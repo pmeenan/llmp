@@ -837,4 +837,70 @@ TEST(DecodeSelectedGrouped, RoutedAffinePrefillUsesBf16PipelineIntoCombine) {
     }
   }
 }
+
+TEST(DecodeSelectedGrouped, GroupedCombineAcceptsSingleExpertAndRefusesMultiExpert) {
+  // W22B regression: non-deterministic cross-CTA atomic scatter-add across U > 1
+  // experts flips discrete top-k MoE router decisions in deep sparse MoE+GDN
+  // models (0.5-0.9 logit drift even on solo C=1). Grouped combine must only
+  // activate for U == 1 and leave U > 1 on deterministic Bf16MoeDown + MoeCombine.
+  auto source = llmp::kernels::decode::ResidentGroupedSelectedSource(fmt::Encoding::kAffine);
+  ASSERT_TRUE(source) << source.error();
+  auto implementations = kg::Implementations();
+  const auto native = (*source)->Implementations();
+  implementations.insert(implementations.end(), native.begin(), native.end());
+  auto registry = ex::Registry::Create(implementations);
+  ASSERT_TRUE(registry) << registry.error().detail;
+  constexpr ir::WeightRef kUp{.stage = 0, .component = 2, .role = 9, .expert_array = true};
+  constexpr ir::WeightRef kDown{.stage = 0, .component = 2, .role = 10, .expert_array = true};
+  const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
+  for (const std::uint32_t used : {1U, 2U, 10U}) {
+    SCOPED_TRACE(std::format("used={}", used));
+    ir::Builder builder;
+    builder.SetComponent(2);
+    const fmt::TensorFormat gate_fmt{
+        .encoding = fmt::Encoding::kAffine,
+        .params = {.bits = 4, .group = 64, .scale = fmt::AffineScale::kBF16},
+        .layout = fmt::Layout::kSplit,
+        .stacked = 1,
+        .shape = ir::ShapeOf({128, 64, 16})};
+    const fmt::TensorFormat down_fmt{
+        .encoding = fmt::Encoding::kAffine,
+        .params = {.bits = 4, .group = 64, .scale = fmt::AffineScale::kBF16},
+        .layout = fmt::Layout::kSplit,
+        .stacked = 1,
+        .shape = ir::ShapeOf({64, 128, 16})};
+    const auto gate = builder.Weight(gate_fmt, kWeight);
+    const auto up = builder.Weight(gate_fmt, kUp);
+    const auto down_w = builder.Weight(down_fmt, kDown);
+    const auto x = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({128, 64})));
+    const auto logits = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({16, 64})));
+    const auto shared = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({128, 64})));
+    const auto sgate = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({1, 64})));
+    const auto route = builder.Route(
+        logits, {}, {}, {}, ir::RouteParams{.normalize = true, .experts = 16, .used = used});
+    const auto in = builder.Reshape(x, ir::ShapeOf({128, 1, 64}));
+    const auto g = builder.MatMulId(gate, in, route[0]);
+    const auto u = builder.MatMulId(up, in, route[0]);
+    const auto glu = builder.Glu(g, u, {});
+    const auto down = builder.MatMulId(down_w, glu, route[0]);
+    const auto red = builder.ExpertReduce(down, route[1], route[0], {});
+    const auto sg = builder.Unary(sgate, ir::UnaryFn::kSigmoid);
+    const auto ms = builder.Mul(shared, sg);
+    builder.Output(builder.Add(red, ms));
+    auto graph = std::move(builder).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    auto plan = pl::Plan(std::move(*graph), *registry, device, pl::Policy{},
+                         {.written = kg::WrittenBytes, .within = kg::WithinRoot});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    bool used_grouped_combine = false;
+    bool used_moe_combine = false;
+    for (const auto& step : plan->steps) {
+      const auto& name = registry->at(step.implementation).name;
+      if (name == "llmp.decode.grouped_combine.affine.split") used_grouped_combine = true;
+      if (name == "llmp.moe.combine") used_moe_combine = true;
+    }
+    EXPECT_EQ(used_grouped_combine, used == 1U);
+    EXPECT_EQ(used_moe_combine, used > 1U);
+  }
+}
 }  // namespace

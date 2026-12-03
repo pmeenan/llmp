@@ -9647,11 +9647,11 @@ TEST_F(DecodeGpuTest, AffineDensePipeHcMixMatchesUnfusedReference) {
 }
 
 TEST_F(DecodeGpuTest, AffineGroupedCombineMatchesUnfused) {
-  // M3.7 W16B: verifies RunGroupedCombine (zeroed BF16 scratch +
-  // AffineGroupedPipeKernel<kCombine=true> red.add.bf16x2 +
-  // AffineMoeCombineFinalizeKernel) matches unfused RunGrouped + FP32 weighted
-  // reduce + optional gated/ungated shared expert across group=32 and 64,
-  // BM=64 and BM=128, and BF16/F32 inputs.
+  // M3.7 W16B / W22B: verifies RunGroupedCombine (AffineMoeCombineInitKernel /
+  // zero-init + AffineGroupedPipeKernel<kCombine=true> F32 red.add.f32 directly
+  // into F32 y) matches unfused RunGrouped + FP32 weighted reduce + optional
+  // gated/ungated shared expert across group=32 and 64, BM=64 and BM=128,
+  // BF16/F32 inputs, and 10-expert high-cancellation repeatability.
   struct Case {
     std::uint32_t experts;
     std::uint32_t used;
@@ -9663,7 +9663,7 @@ TEST_F(DecodeGpuTest, AffineGroupedCombineMatchesUnfused) {
     bool has_gate;
     bool bf16_in;
   };
-  const std::array<Case, 4> cases{{
+  const std::array<Case, 5> cases{{
       // BM=64 (mean pairs/expert = 16 < 48), group=32, gated shared, BF16 in
       {8, 4, 32, 256, 256, 32, true, true, true},
       // BM=128 (mean pairs/expert = 96 >= 48), group=32, gated shared, BF16 in
@@ -9672,6 +9672,9 @@ TEST_F(DecodeGpuTest, AffineGroupedCombineMatchesUnfused) {
       {6, 3, 24, 256, 192, 64, true, false, false},
       // BM=128, group=64, no shared (zero-init), BF16 in
       {4, 4, 80, 256, 256, 64, false, false, true},
+      // W22B regression: 10-expert MoE (qwen3.8-flash-next-mlx shape) where
+      // BF16 atomicAdd rounding order drifted by ~1e-2; F32 red.add.f32 stays <1e-5.
+      {16, 10, 64, 256, 256, 64, true, true, true},
   }};
   auto to_bf16 = [](float v) -> std::uint16_t {
     const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
@@ -9756,25 +9759,31 @@ TEST_F(DecodeGpuTest, AffineGroupedCombineMatchesUnfused) {
     gp.scratch_bytes = c.bf16_in ? 0 : scratch_bytes;
     ASSERT_TRUE(decode::RunGrouped(gp, nullptr).has_value());
 
-    // Fused: RunGroupedCombine -> [out, T] F32 via BF16x2 atomic scratch.
+    // Fused: RunGroupedCombine -> [out, T] F32 via direct F32 red.add.f32.
     const Buffer d_combined(c.tokens * c.out * sizeof(float));
-    const std::uint64_t bf16_stride = (c.out + 1U) & ~std::uint64_t{1};
-    const Buffer d_combine_bf16(c.tokens * bf16_stride * sizeof(std::uint16_t));
     gp.y = d_combined.as<float>();
     gp.y_rows = c.tokens;
     gp.y_stride = c.out;
     gp.combine_weights = d_rw.as<float>();
     gp.combine_shared = c.has_shared ? d_shared.as<float>() : nullptr;
     gp.combine_shared_gate = c.has_gate ? d_gate.as<float>() : nullptr;
-    gp.combine_bf16 = d_combine_bf16.as<void>();
     gp.combine_used = c.used;
     const auto combined_ok = decode::RunGroupedCombine(gp, nullptr);
     ASSERT_TRUE(combined_ok.has_value()) << combined_ok.error();
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
+    // Repeat a second time into a separate buffer to verify run-to-run repeatability.
+    const Buffer d_combined2(c.tokens * c.out * sizeof(float));
+    gp.y = d_combined2.as<float>();
+    const auto combined_ok2 = decode::RunGroupedCombine(gp, nullptr);
+    ASSERT_TRUE(combined_ok2.has_value()) << combined_ok2.error();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
     const auto down_host = d_down.Get<float>();
     const auto got = d_combined.Get<float>();
+    const auto got2 = d_combined2.Get<float>();
     double max_abs = 0.0;
+    double max_run_diff = 0.0;
     double ref_norm = 0.0;
     double err_norm = 0.0;
     for (std::uint64_t t = 0; t < c.tokens; ++t) {
@@ -9788,14 +9797,18 @@ TEST_F(DecodeGpuTest, AffineGroupedCombineMatchesUnfused) {
           ref += static_cast<double>(down_host[(slot * c.out) + col]) *
                  static_cast<double>(router_w[slot]);
         }
-        const double diff = static_cast<double>(got[(t * c.out) + col]) - ref;
+        const double v1 = static_cast<double>(got[(t * c.out) + col]);
+        const double v2 = static_cast<double>(got2[(t * c.out) + col]);
+        const double diff = v1 - ref;
         max_abs = std::max(max_abs, std::abs(diff));
+        max_run_diff = std::max(max_run_diff, std::abs(v1 - v2));
         err_norm += diff * diff;
         ref_norm += ref * ref;
       }
     }
     const double rel_l2 = ref_norm > 0.0 ? std::sqrt(err_norm / ref_norm) : std::sqrt(err_norm);
-    EXPECT_LT(rel_l2, 2e-2) << "max_abs=" << max_abs;
+    EXPECT_LT(rel_l2, 1e-5) << "max_abs=" << max_abs;
+    EXPECT_LT(max_run_diff, 1e-4);
   }
 }
 }  // namespace

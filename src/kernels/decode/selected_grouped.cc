@@ -1077,13 +1077,12 @@ std::expected<void, Failure> CheckCombineExtras(const CombineGeometry& g) {
 class ResidentCombineBoundCall final : public BoundSelectedCall {
  public:
   ResidentCombineBoundCall(ResidentRuntime& r, CombineGeometry g, ResidentRoute route,
-                           void* x_bf16_scratch, std::uint64_t x_bf16_bytes, void* combine_bf16)
+                           void* x_bf16_scratch, std::uint64_t x_bf16_bytes)
       : runtime_(r),
         geometry_(g),
         route_(route),
         x_bf16_scratch_(x_bf16_scratch),
-        x_bf16_bytes_(x_bf16_bytes),
-        combine_bf16_(combine_bf16) {}
+        x_bf16_bytes_(x_bf16_bytes) {}
   bool PreservesScratchCache() const override { return true; }
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     const auto& g = geometry_.base;
@@ -1147,7 +1146,6 @@ class ResidentCombineBoundCall final : public BoundSelectedCall {
          .combine_shared_gate = geometry_.shared_gate
                                     ? static_cast<const float*>(DataOf(geometry_.shared_gate))
                                     : nullptr,
-         .combine_bf16 = combine_bf16_,
          .combine_used = g.used},
         stream.handle);
     if (!result) return fail(result.error());
@@ -1160,27 +1158,19 @@ class ResidentCombineBoundCall final : public BoundSelectedCall {
   ResidentRoute route_;
   void* x_bf16_scratch_ = nullptr;
   std::uint64_t x_bf16_bytes_ = 0;
-  void* combine_bf16_ = nullptr;
 };
 class ResidentCombineCall final : public SelectedCall {
  public:
   ResidentCombineCall(const SelectedSource* owner, CombineGeometry geometry,
                       base::Sha256Digest identity)
       : SelectedCall(owner), geometry_(geometry), identity_(identity) {}
-  std::uint64_t combine_bf16_offset() const { return ScratchOf(geometry_.base).bytes; }
-  std::uint64_t combine_bf16_bytes() const {
-    const std::uint64_t stride = (geometry_.base.format.shape.ne[1] + 1U) & ~std::uint64_t{1};
-    return geometry_.base.tokens * stride * sizeof(std::uint16_t);
-  }
-  std::uint64_t scratch_bytes() const override {
-    return combine_bf16_offset() + Align256(combine_bf16_bytes());
-  }
+  std::uint64_t scratch_bytes() const override { return ScratchOf(geometry_.base).bytes; }
   std::uint64_t host_bytes() const override {
     return 8192 + (geometry_.base.format.shape.ne[2] * sizeof(Operand));
   }
   std::uint64_t launches() const override {
     const auto s = ScratchOf(geometry_.base);
-    return (s.work_counts != 0 ? 3U : 1U) + (s.x_bf16_bytes != 0 ? 1U : 0U) + 3U;
+    return (s.work_counts != 0 ? 3U : 1U) + (s.x_bf16_bytes != 0 ? 1U : 0U) + 2U;
   }
   bool lane_safe() const override { return true; }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
@@ -1250,9 +1240,7 @@ class ResidentCombineCall final : public SelectedCall {
             // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
             ? reinterpret_cast<void*>(workspace.base + scratch.x_bf16)
             : nullptr,
-        scratch.x_bf16_bytes,
-        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
-        reinterpret_cast<void*>(workspace.base + combine_bf16_offset()));
+        scratch.x_bf16_bytes);
   }
 
  private:

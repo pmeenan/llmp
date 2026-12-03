@@ -462,13 +462,12 @@ struct GroupedProduct {
   float limit = 0.0f;
   float up_limit = 0.0f;
   const float* up_scale = nullptr;
-  // RunGroupedCombine: weighted BF16x2 scatter-add into zeroed combine_bf16
-  // [outputs, tokens] scratch, then AffineMoeCombineFinalizeKernel into F32 y
-  // (with optional shared [outputs, tokens] and shared_gate [tokens]).
+  // RunGroupedCombine: initializes F32 y [outputs, tokens] with optional
+  // shared * sigmoid(shared_gate) (or 0), then weighted F32 scatter-add
+  // (red.add.f32) directly into F32 y.
   const float* combine_weights = nullptr;
   const float* combine_shared = nullptr;
   const float* combine_shared_gate = nullptr;
-  void* combine_bf16 = nullptr;
   std::uint64_t combine_used = 0;
 };
 Status RunGrouped(const GroupedProduct& product, Stream stream);
@@ -485,12 +484,10 @@ inline constexpr std::uint64_t kGroupedGluMinRows = 17;  // the pipe's 64-row ti
 Status RunGroupedGlu(const GroupedProduct& product, Stream stream);
 
 // fused.mul_mat_id_combine at prefill rows (Template::kGroupedCombine, M3.7 W16B):
-// zero-initializes combine_bf16 [outputs, tokens] scratch, runs
-// AffineGroupedPipeKernel with weighted red.add.bf16x2 scatter-add into
-// combine_bf16, then runs AffineMoeCombineFinalizeKernel (BF16->F32 plus
-// optional shared * sigmoid(shared_gate)) into y [outputs, tokens] F32,
-// eliminating the [outputs, used, tokens] intermediate buffer and standalone
-// MoeCombineKernel pass.
+// initializes F32 y [outputs, tokens] with optional shared * sigmoid(shared_gate)
+// (or zero), then runs AffineGroupedPipeKernel with weighted red.add.f32
+// scatter-add directly into y [outputs, tokens] F32, eliminating the
+// [outputs, used, tokens] intermediate buffer and standalone MoeCombineKernel pass.
 Status RunGroupedCombine(const GroupedProduct& product, Stream stream);
 
 // out[i, :] = W[ids[i], :] as F32 (times its tensor scale), for i <

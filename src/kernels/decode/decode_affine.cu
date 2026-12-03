@@ -7860,70 +7860,55 @@ __device__ __forceinline__ std::uint32_t PackBf16PairF32(float lo, float hi) {
 }
 
 template <int kBM, int kStages, bool kBf16Scale>
-constexpr std::uint32_t AffineGroupedPipeSharedBytes() {
+__host__ __device__ constexpr std::uint32_t AffineGroupedPipeSharedBytes() {
   return static_cast<std::uint32_t>((kStages * kBM * kAfPipeBK * sizeof(__nv_bfloat16)) +
                                     (kStages * kAfPipeBN * kAfPipeCodeStride) +
                                     (kStages * kAfPipeBN * (kBf16Scale ? 1 : 2) * sizeof(uint2)));
 }
 
-__global__ void AffineMoeCombineFinalizeKernel(const __nv_bfloat16* __restrict__ routed_bf16,
-                                               std::uint32_t bf16_stride,
-                                               const float* __restrict__ shared,
-                                               const float* __restrict__ shared_gate,
-                                               float* __restrict__ out, std::uint32_t width,
-                                               std::uint64_t total_elems) {
+__global__ void AffineMoeCombineInitKernel(const float* __restrict__ shared,
+                                           const float* __restrict__ shared_gate,
+                                           float* __restrict__ out, std::uint32_t width,
+                                           std::uint64_t out_stride, std::uint64_t total_elems) {
   const std::uint64_t idx4 =
       (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
   const std::uint64_t elem = idx4 * 4ULL;
   if (elem >= total_elems) return;
   const bool vec4_aligned =
-      ((reinterpret_cast<std::uintptr_t>(routed_bf16) & 7U) == 0U) &&
+      (out_stride == width) && ((width & 3U) == 0U) &&
       ((reinterpret_cast<std::uintptr_t>(out) & 15U) == 0U) &&
-      (shared == nullptr || (reinterpret_cast<std::uintptr_t>(shared) & 15U) == 0U);
-  if (vec4_aligned && (width & 3U) == 0U && bf16_stride == width && (elem + 4ULL) <= total_elems) {
-    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(routed_bf16 + elem));
-    __nv_bfloat162 p0, p1;
-    memcpy(&p0, &raw.x, 4);
-    memcpy(&p1, &raw.y, 4);
-    const float2 f0 = __bfloat1622float2(p0);
-    const float2 f1 = __bfloat1622float2(p1);
-    float4 acc = make_float4(f0.x, f0.y, f1.x, f1.y);
-    if (shared != nullptr) {
+      ((reinterpret_cast<std::uintptr_t>(shared) & 15U) == 0U);
+  if (vec4_aligned && (elem + 4ULL) <= total_elems) {
+    const float4 sv = __ldg(reinterpret_cast<const float4*>(shared + elem));
+    float4 acc = sv;
+    if (shared_gate != nullptr) {
       const std::uint32_t tok = static_cast<std::uint32_t>(elem / width);
-      const float g = (shared_gate != nullptr)
-                          ? (1.0f / (1.0f + __expf(-__ldg(shared_gate + tok))))
-                          : 1.0f;
-      const float4 sv = __ldg(reinterpret_cast<const float4*>(shared + elem));
-      acc = make_float4(fmaf(sv.x, g, acc.x), fmaf(sv.y, g, acc.y), fmaf(sv.z, g, acc.z),
-                        fmaf(sv.w, g, acc.w));
+      const float g = 1.0f / (1.0f + __expf(-__ldg(shared_gate + tok)));
+      acc = make_float4(sv.x * g, sv.y * g, sv.z * g, sv.w * g);
     }
     *reinterpret_cast<float4*>(out + elem) = acc;
   } else {
     for (std::uint64_t i = elem; i < elem + 4ULL && i < total_elems; ++i) {
       const std::uint32_t tok = static_cast<std::uint32_t>(i / width);
       const std::uint32_t col = static_cast<std::uint32_t>(i % width);
-      float v = __bfloat162float(__ldg(routed_bf16 + (static_cast<std::uint64_t>(tok) * bf16_stride) + col));
-      if (shared != nullptr) {
-        const float g = (shared_gate != nullptr)
-                            ? (1.0f / (1.0f + __expf(-__ldg(shared_gate + tok))))
-                            : 1.0f;
-        v = fmaf(__ldg(shared + i), g, v);
+      float v = __ldg(shared + i);
+      if (shared_gate != nullptr) {
+        const float g = 1.0f / (1.0f + __expf(-__ldg(shared_gate + tok)));
+        v *= g;
       }
-      out[i] = v;
+      out[(static_cast<std::uint64_t>(tok) * out_stride) + col] = v;
     }
   }
 }
 
-__device__ __forceinline__ void RedAddBf16x2(void* dst, std::uint32_t packed_bf16x2) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;"
+__device__ __forceinline__ void RedAddF32(float* dst, float val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;"
                :
-               : "l"(dst), "r"(packed_bf16x2)
+               : "l"(dst), "f"(val)
                : "memory");
 #else
-  __nv_bfloat162 val;
-  memcpy(&val, &packed_bf16x2, 4);
-  atomicAdd(static_cast<__nv_bfloat162*>(dst), val);
+  atomicAdd(dst, val);
 #endif
 }
 
@@ -8344,14 +8329,17 @@ __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128 && kStages > 2) ? 
     __syncthreads();
 
     if constexpr (kCombine) {
-      // Stage all kBM rows x 64 packed BF16x2 pairs in one pass through the K-loop's
-      // SMEM (17.4 KiB for BM=64, 34.8 KiB for BM=128; fits inside every stage config)
-      // so all 32 lanes of each warp issue 100%-coalesced 128 B REDG.E.ADD.BF16x2
-      // reductions to a single token row with only one barrier pair per tile.
-      constexpr std::uint32_t kStagePairs = (kAfPipeBN / 2U) + 4U;  // 68 uint32s (bank-conflict-free)
-      auto* const smem_u32 = reinterpret_cast<std::uint32_t*>(grouped_smem);
-      const std::uint32_t bf16_stride_pairs = (a.outputs + 1U) >> 1U;
-      auto* const dst_u32 = static_cast<std::uint32_t*>(a.combine_bf16);
+      // Stage kBM/2 rows x 128 F32 outputs at a time through the K-loop's SMEM
+      // (16.5 KiB for BM=64, 33.0 KiB for BM=128; fits inside every stage config)
+      // so all 32 lanes of each warp issue 100%-coalesced 128 B REDG.E.ADD.F32
+      // reductions directly into F32 a.y (pre-initialized with shared expert or 0).
+      // Full 23-bit F32 accumulation eliminates the 7-bit BF16 atomicAdd rounding
+      // drift across 10 experts x 48 layers.
+      constexpr std::uint32_t kHalfM = static_cast<std::uint32_t>(kBM / 2);
+      constexpr std::uint32_t kStageCols = kAfPipeBN + 4U;  // 132 floats (bank-conflict-free)
+      static_assert(kHalfM * kStageCols * sizeof(float) <=
+                    AffineGroupedPipeSharedBytes<kBM, kStages, kBf16Scale>());
+      auto* const smem_f32 = reinterpret_cast<float*>(grouped_smem);
       auto row_weight = [&](std::uint32_t r) -> float {
         const std::uint32_t m = m0 + r;
         if (m >= end) return 0.0f;
@@ -8363,57 +8351,58 @@ __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128 && kStages > 2) ? 
         }
         return (a.combine_weights != nullptr) ? __ldg(a.combine_weights + slot) : 1.0f;
       };
-      if (active_wm) {
+      const std::uint32_t n_halves = ((end - m0) > kHalfM) ? 2U : 1U;
+      for (std::uint32_t half_m = 0U; half_m < n_halves; ++half_m) {
+        if (wm == half_m) {
+          const std::uint32_t r_base = half_m * kHalfM;
 #pragma unroll
-        for (int mt = 0; mt < kMt; ++mt) {
-          const std::uint32_t r = (wm * static_cast<std::uint32_t>(kBM / 2)) +
-                                  (static_cast<std::uint32_t>(mt) * 16U) + g;
-          const float w0 = row_weight(r);
-          const float w1 = row_weight(r + 8U);
-          const std::uint32_t sm_r0 = r;
-          const std::uint32_t sm_r1 = r + 8U;
+          for (int mt = 0; mt < kMt; ++mt) {
+            const std::uint32_t sm_r0 = (static_cast<std::uint32_t>(mt) * 16U) + g;
+            const std::uint32_t sm_r1 = sm_r0 + 8U;
+            const float w0 = row_weight(r_base + sm_r0);
+            const float w1 = row_weight(r_base + sm_r1);
 #pragma unroll
-          for (int nt = 0; nt < kNt; ++nt) {
-            const std::uint32_t col =
-                (wn * 32U) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
-            const std::uint32_t n = n0 + col;
-            const float s0 = (n < a.outputs) ? RowScale(w, a.first + n) : 0.0f;
-            const float s1 = (n + 1U < a.outputs) ? RowScale(w, a.first + n + 1U) : 0.0f;
-            smem_u32[(sm_r0 * kStagePairs) + (col >> 1U)] =
-                PackBf16PairF32(c[mt][nt][0] * s0 * w0, c[mt][nt][1] * s1 * w0);
-            smem_u32[(sm_r1 * kStagePairs) + (col >> 1U)] =
-                PackBf16PairF32(c[mt][nt][2] * s0 * w1, c[mt][nt][3] * s1 * w1);
+            for (int nt = 0; nt < kNt; ++nt) {
+              const std::uint32_t col =
+                  (wn * 32U) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
+              const std::uint32_t n = n0 + col;
+              const float s0 = (n < a.outputs) ? RowScale(w, a.first + n) : 0.0f;
+              const float s1 = (n + 1U < a.outputs) ? RowScale(w, a.first + n + 1U) : 0.0f;
+              smem_f32[(sm_r0 * kStageCols) + col] = c[mt][nt][0] * s0 * w0;
+              smem_f32[(sm_r0 * kStageCols) + col + 1U] = c[mt][nt][1] * s1 * w0;
+              smem_f32[(sm_r1 * kStageCols) + col] = c[mt][nt][2] * s0 * w1;
+              smem_f32[(sm_r1 * kStageCols) + col + 1U] = c[mt][nt][3] * s1 * w1;
+            }
           }
         }
-      }
-      __syncthreads();
-      // 8 warps drain all kBM staged rows (kBM / 8 rows/warp), 32 lanes x 2 BF16s = 128 B/pass.
-      constexpr std::uint32_t kRowsPerWarp = static_cast<std::uint32_t>(kBM / 8);
-      for (std::uint32_t dr = 0U; dr < kRowsPerWarp; ++dr) {
-        const std::uint32_t sm_r = (warp_id * kRowsPerWarp) + dr;
-        const std::uint32_t m = m0 + sm_r;
-        if (m >= end) continue;
-        std::uint32_t slot = m;
-        if (a.pair_out != nullptr) {
-          const std::int32_t po = __ldg(a.pair_out + m);
-          if (po < 0) continue;
-          slot = static_cast<std::uint32_t>(po);
-        }
-        const std::uint32_t tok = slot / a.combine_used;
-        if (tok >= a.y_rows) continue;
-        std::uint32_t* const row_dst =
-            dst_u32 + (static_cast<std::uint64_t>(tok) * bf16_stride_pairs) + (n0 >> 1U);
-        const std::uint32_t* const row_sm = smem_u32 + (sm_r * kStagePairs);
+        __syncthreads();
+        // 8 warps drain all kHalfM staged rows (kHalfM / 8 rows/warp), 4 passes of
+        // 32 lanes x 4 B = 128 B coalesced F32 reductions per row.
+        constexpr std::uint32_t kRowsPerWarp = kHalfM / 8U;
+        for (std::uint32_t dr = 0U; dr < kRowsPerWarp; ++dr) {
+          const std::uint32_t sm_r = (warp_id * kRowsPerWarp) + dr;
+          const std::uint32_t m = m0 + (half_m * kHalfM) + sm_r;
+          if (m >= end) continue;
+          std::uint32_t slot = m;
+          if (a.pair_out != nullptr) {
+            const std::int32_t po = __ldg(a.pair_out + m);
+            if (po < 0) continue;
+            slot = static_cast<std::uint32_t>(po);
+          }
+          const std::uint32_t tok = slot / a.combine_used;
+          if (tok >= a.y_rows) continue;
+          float* const row_dst = a.y + (static_cast<std::uint64_t>(tok) * a.y_stride) + n0;
+          const float* const row_sm = smem_f32 + (sm_r * kStageCols);
 #pragma unroll
-        for (std::uint32_t half_n = 0U; half_n < 2U; ++half_n) {
-          const std::uint32_t pair_col = (half_n * 32U) + lane;
-          const std::uint32_t n = n0 + (pair_col * 2U);
-          if (n < a.outputs) {
-            RedAddBf16x2(row_dst + pair_col, row_sm[pair_col]);
+          for (std::uint32_t qn = 0U; qn < 4U; ++qn) {
+            const std::uint32_t col = (qn * 32U) + lane;
+            if (n0 + col < a.outputs) {
+              RedAddF32(row_dst + col, row_sm[col]);
+            }
           }
         }
+        __syncthreads();
       }
-      __syncthreads();
       continue;
     }
 
@@ -11389,12 +11378,12 @@ bool LaunchAffineGroupedPipeInst(const Args& a, cudaStream_t s) {
                           (!kGlu || (a.w2.scale_type & kAffineScaleElement) == 2U);
   auto make_tile_grid = [&](std::uint32_t max_tiles) -> dim3 {
     if constexpr (kCombine) {
-      // Keep the active BF16 atomic output slice within ~5/6 of device L2 cache
-      // (20 MiB on 24 MiB GB10 -> 2 groups of 10 N-tiles at T=8192, W=2560;
+      // Keep the active F32 atomic output slice within ~5/6 of device L2 cache
+      // (20 MiB on 24 MiB GB10 -> 4 groups of 5 N-tiles at T=8192, W=2560;
       // 5 MiB on 6 MiB RTX 3080 Ti).
       const std::uint64_t l2_slice_bytes = AffineL2AtomicSliceBytes(AffineDeviceOf());
       const std::uint64_t tile_bytes =
-          static_cast<std::uint64_t>(kAfPipeBN) * a.y_rows * sizeof(std::uint16_t);
+          static_cast<std::uint64_t>(kAfPipeBN) * a.y_rows * sizeof(float);
       const std::uint32_t n_group =
           tile_bytes > 0U
               ? static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
@@ -11997,34 +11986,36 @@ Status LaunchAffineGroupedGlu(const Args& a, Stream stream) {
 
 Status LaunchAffineGroupedCombine(const Args& a, Stream stream) {
   if (a.tile_rows != 64 || !AffineGroupedPipeFits(a.w) || a.y == nullptr || a.y_bf16 != nullptr ||
-      a.combine_used == 0 || a.combine_weights == nullptr || a.combine_bf16 == nullptr) {
-    return std::unexpected(
-        "grouped combine: requires 4-bit bias-mode affine at 64-row tiles with BF16 scratch");
+      a.combine_used == 0 || a.combine_weights == nullptr) {
+    return std::unexpected("grouped combine: requires 4-bit bias-mode affine at 64-row tiles");
   }
   auto* const s = static_cast<cudaStream_t>(stream);
-  const std::uint32_t bf16_stride = (a.outputs + 1U) & ~1U;
-  const std::uint64_t bf16_bytes =
-      static_cast<std::uint64_t>(a.y_rows) * bf16_stride * sizeof(std::uint16_t);
-  const cudaError_t err = cudaMemsetAsync(a.combine_bf16, 0, bf16_bytes, s);
-  if (err != cudaSuccess) {
-    return std::unexpected(
-        std::format("grouped combine: cudaMemsetAsync failed: {}", cudaGetErrorString(err)));
+  const std::uint64_t total_elems = static_cast<std::uint64_t>(a.y_rows) * a.outputs;
+  if (a.combine_shared != nullptr) {
+    const std::uint64_t total4 = (total_elems + 3ULL) / 4ULL;
+    constexpr std::uint32_t kInitThreads = 256U;
+    const std::uint32_t blocks =
+        static_cast<std::uint32_t>((total4 + kInitThreads - 1ULL) / kInitThreads);
+    if (blocks > 0U) {
+      AffineMoeCombineInitKernel<<<blocks, kInitThreads, 0, s>>>(
+          a.combine_shared, a.combine_shared_gate, a.y, a.outputs, a.y_stride, total_elems);
+    }
+  } else {
+    const cudaError_t err =
+        (a.y_stride == a.outputs)
+            ? cudaMemsetAsync(a.y, 0, total_elems * sizeof(float), s)
+            : cudaMemset2DAsync(a.y, static_cast<std::size_t>(a.y_stride) * sizeof(float), 0,
+                                static_cast<std::size_t>(a.outputs) * sizeof(float), a.y_rows, s);
+    if (err != cudaSuccess) {
+      return std::unexpected(
+          std::format("grouped combine: cudaMemsetAsync failed: {}", cudaGetErrorString(err)));
+    }
   }
   const bool bf16_in = a.x_bf16 != nullptr;
   const bool launched = bf16_in ? LaunchAffineGroupedPipeInst<false, true, false, true>(a, s)
                                 : LaunchAffineGroupedPipeInst<false, false, false, true>(a, s);
   if (!launched) {
     return std::unexpected("grouped combine: device lacks required shared memory for affine pipe");
-  }
-  const std::uint64_t total_elems = static_cast<std::uint64_t>(a.y_rows) * a.outputs;
-  const std::uint64_t total4 = (total_elems + 3ULL) / 4ULL;
-  constexpr std::uint32_t kFinThreads = 256U;
-  const std::uint32_t blocks =
-      static_cast<std::uint32_t>((total4 + kFinThreads - 1ULL) / kFinThreads);
-  if (blocks > 0U) {
-    AffineMoeCombineFinalizeKernel<<<blocks, kFinThreads, 0, s>>>(
-        static_cast<const __nv_bfloat16*>(a.combine_bf16), bf16_stride, a.combine_shared,
-        a.combine_shared_gate, a.y, a.outputs, total_elems);
   }
   return Launched("llmp.decode.grouped_combine");
 }

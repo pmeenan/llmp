@@ -2391,7 +2391,6 @@ Status RunGroupedCombine(const GroupedProduct& p, Stream stream) {
       (p.combine_shared_gate != nullptr && p.combine_shared == nullptr) ||
       (p.combine_shared != nullptr && !Aligned(p.combine_shared, alignof(float))) ||
       (p.combine_shared_gate != nullptr && !Aligned(p.combine_shared_gate, alignof(float))) ||
-      p.combine_bf16 == nullptr || !Aligned(p.combine_bf16, 4) ||
       ((p.tile_descs != nullptr) != (p.tile_count != nullptr)) ||
       (p.tile_descs != nullptr &&
        (p.tile_m == 0 || !Aligned(p.tile_descs, alignof(GroupedTileDesc)) ||
@@ -2438,7 +2437,6 @@ Status RunGroupedCombine(const GroupedProduct& p, Stream stream) {
   a.combine_weights = p.combine_weights;
   a.combine_shared = p.combine_shared;
   a.combine_shared_gate = p.combine_shared_gate;
-  a.combine_bf16 = p.combine_bf16;
   a.combine_used = static_cast<std::uint32_t>(p.combine_used);
   if (!bf16_in && AffineDensePipeFits(a.w) && p.x_rows > 0 && p.x != nullptr &&
       Aligned(p.x, 16) && (p.x_stride % 4U) == 0U && p.x_stride >= k) {
@@ -2457,8 +2455,6 @@ Status RunGroupedCombine(const GroupedProduct& p, Stream stream) {
          Apart(p.scratch, x_bf16_bytes, p.combine_shared, y_span_bytes)) &&
         (p.combine_shared_gate == nullptr ||
          Apart(p.scratch, x_bf16_bytes, p.combine_shared_gate, p.y_rows * sizeof(float))) &&
-        Apart(p.scratch, x_bf16_bytes, p.combine_bf16,
-              p.y_rows * ((p.outputs + 1U) & ~1ULL) * sizeof(std::uint16_t)) &&
         (p.tile_descs == nullptr ||
          (Apart(p.scratch, x_bf16_bytes, p.tile_descs,
                 MaxGroupedTiles(p.pairs, p.experts_count, p.tile_m) * sizeof(GroupedTileDesc)) &&

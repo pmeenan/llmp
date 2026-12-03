@@ -1305,6 +1305,13 @@ bool AcceptsGroupedCombine(const execution::CapabilityQuery& q) {
   if (!w->ne[0] || !x->ne[0] || !ids->ne[0]) return true;
   if (w->memory && w->memory->is_view) return false;
   if (ids->ne[1] < kGroupedGluMinRows) return false;
+  // Cross-CTA floating-point atomic scatter-add across U > 1 experts is
+  // non-deterministic in CTA completion order; in deep sparse MoE + GDN models
+  // (e.g. E=512, U=10, 48 layers), even 1-ULP FP32 order differences flip
+  // discrete top-k router decisions across 1024*48 routings and cascade into
+  // ~0.5-0.9 logit drift on solo C=1. Keep U > 1 on deterministic Bf16MoeDown +
+  // MoeCombineKernel; allow fused scatter-add only when U == 1 (no atomic race).
+  if (ids->ne[0] != 1) return false;
   if (w->ne[2] > 4096 || w->ne[3] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
       x->ne[0] != w->ne[0] || x->ne[2] != ids->ne[1] ||
       (x->ne[1] != 1 && x->ne[1] != ids->ne[0]) || !Packed(*x, bf16_x ? 2 : 4))
@@ -1420,10 +1427,10 @@ std::string TemplateText(Template t, std::string_view mma) {
           mma);
     case Template::kGroupedCombine:
       return std::format(
-          "AffineGroupedPipeKernel<combine>: zero-initialized [W, T] BF16 scratch, grouped pipe "
-          "({} mma.sync, 64/128-row tiles) with single-pass BF16x2 SMEM staging and coalesced "
-          "red.add.bf16x2 scatter-add, then AffineMoeCombineFinalizeKernel (BF16->F32 plus "
-          "optional shared * sigmoid(shared_gate)) into [W, T] F32",
+          "AffineGroupedPipeKernel<combine>: AffineMoeCombineInitKernel (optional shared * "
+          "sigmoid(shared_gate), or zero-init) into [W, T] F32, then grouped pipe ({} mma.sync, "
+          "64/128-row tiles) with half-tile F32 SMEM staging and coalesced red.add.f32 "
+          "scatter-add directly into [W, T] F32",
           mma);
     case Template::kRows:
       return "RowsKernel<D>: a block of 128 threads per id, segments decoded to F32 times the "
