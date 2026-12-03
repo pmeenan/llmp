@@ -1461,6 +1461,8 @@ std::expected<void, KernelFailure> RunMoeCombineHc(LaunchContext& launch, ggml_t
                                                    ggml_tensor* hc);
 std::expected<void, KernelFailure> RunBf16(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tensor* node);
+std::optional<std::expected<void, KernelFailure>> TryRunBf16CompactMma(LaunchContext& launch,
+                                                                       ggml_tensor* node);
 std::expected<void, KernelFailure> RunGatedDeltaNetColumns(LaunchContext& launch,
                                                            ggml_tensor* node);
 std::expected<void, KernelFailure> RunGatedDeltaNetLanes(LaunchContext& launch, ggml_tensor* node);

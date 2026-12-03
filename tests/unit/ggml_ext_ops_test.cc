@@ -18099,4 +18099,88 @@ TEST_F(GgmlExtOpsTest, DISABLED_BenchMxfp8CompactMmaVsWide) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, Bf16CompactMmaMatchesReference) {
+  int major = 0;
+  int minor = 0;
+  int sms = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+  if ((major * 10 + minor) < 80) {
+    GTEST_SKIP() << "Bf16CompactMma requires sm_80+";
+  }
+
+  const std::int64_t n_bn16 = 514;  // tail-N (not a multiple of 8/16), hits BN=16 on sms > 17
+  const std::int64_t n_bn32 = std::min<std::int64_t>(16384, std::max<std::int64_t>(512, sms * 32) + 2);
+  const std::int64_t n_bn64 =
+      std::min<std::int64_t>(16384, std::max<std::int64_t>(10240, sms * 64) + 2);
+
+  struct Case {
+    std::int64_t k;
+    std::int64_t n;
+    std::int64_t t;
+    bool bf16_out;
+  };
+  const std::array<Case, 10> cases = {{
+      {64, n_bn16, 2, false},    // BN=16 F32, num_k_stages=1, tail-N
+      {128, n_bn16, 7, true},    // BN=16 BF16, num_k_stages=2, tail-N
+      {64, n_bn32, 5, false},    // BN=32 F32, num_k_stages=1, tail-N
+      {128, n_bn32, 9, true},    // BN=32 BF16, num_k_stages=2, tail-N
+      {128, n_bn64, 11, false},  // BN=64 F32, num_k_stages=2, tail-N
+      {64, n_bn64, 15, true},    // BN=64 BF16, num_k_stages=1, tail-N
+      {320, 10240, 2, true},     // hc_up BF16 BN=64
+      {320, 10240, 6, true},     // hc_up BF16 BN=64
+      {320, 10240, 12, true},    // hc_up BF16 BN=64
+      {320, 10240, 16, true},    // hc_up BF16 BN=64
+  }};
+
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto [k, n, t, bf16_out] = cases[ci];
+    const std::vector<float> w_f =
+        Normal(42000U + ci * 13U, static_cast<std::size_t>(k * n), 0.25f);
+    const std::vector<float> x_f =
+        Normal(43000U + ci * 13U, static_cast<std::size_t>(k * t), 0.5f);
+    std::vector<ggml_bf16_t> w_bf16(w_f.size());
+    std::vector<ggml_bf16_t> x_bf16(x_f.size());
+    for (std::size_t i = 0; i < w_f.size(); ++i) w_bf16[i] = ggml_fp32_to_bf16(w_f[i]);
+    for (std::size_t i = 0; i < x_f.size(); ++i) x_bf16[i] = ggml_fp32_to_bf16(x_f[i]);
+
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, k, n), w_bf16);
+    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, k, t), x_bf16);
+    const ggml_type out_type = bf16_out ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+    ggml_tensor* ty = Place(kg::GemmBf16(c(), tw, tx, out_type));
+    ASSERT_TRUE(kg::CheckGemmBf16(ty).has_value());
+    Launched(kg::RunGemmBf16(launch(), ty), "bf16_compact_mma");
+
+    std::vector<float> got(static_cast<std::size_t>(n * t));
+    if (bf16_out) {
+      ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(launch().active_stream().handle)),
+                cudaSuccess);
+      std::vector<ggml_bf16_t> raw(got.size());
+      ASSERT_EQ(cudaMemcpy(raw.data(), ty->data, raw.size() * sizeof(ggml_bf16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      for (std::size_t i = 0; i < got.size(); ++i) got[i] = ggml_bf16_to_fp32(raw[i]);
+    } else {
+      got = Download(ty);
+    }
+
+    std::vector<double> want(static_cast<std::size_t>(n * t), 0.0);
+    for (std::int64_t m = 0; m < t; ++m) {
+      for (std::int64_t col = 0; col < n; ++col) {
+        double acc = 0.0;
+        for (std::int64_t j = 0; j < k; ++j) {
+          acc += static_cast<double>(
+                     ggml_bf16_to_fp32(w_bf16[static_cast<std::size_t>(col * k + j)])) *
+                 static_cast<double>(
+                     ggml_bf16_to_fp32(x_bf16[static_cast<std::size_t>(m * k + j)]));
+        }
+        want[static_cast<std::size_t>(m * n + col)] = acc;
+      }
+    }
+    ExpectNmse(got, want, bf16_out ? 1e-4 : 1e-6,
+               std::format("Bf16CompactMma k={} n={} t={} bf16={}", k, n, t, bf16_out));
+  }
+}
+
 }  // namespace

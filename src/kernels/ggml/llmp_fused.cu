@@ -7782,6 +7782,11 @@ std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tenso
       LaunchGemvBf16(node, context.stream());
     });
   }
+  if (!GemmBf16Pinned(node)) {
+    if (auto compact_result = TryRunBf16CompactMma(launch, node); compact_result.has_value()) {
+      return *compact_result;
+    }
+  }
   if (launch.cublas() == nullptr) {
     return Refused("the launch context lends no cuBLAS handle");
   }
