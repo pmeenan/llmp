@@ -2698,7 +2698,8 @@ TEST(ComponentAdmissionMlxTest,
   auto policy =
       rt::ComponentAdmissionPolicy(model, source, origins, {.context = 262144, .slots = 8});
   ASSERT_TRUE(policy) << (policy ? "" : policy.error());
-  EXPECT_TRUE(policy->text.empty());
+  EXPECT_EQ(policy->text, "max_decode_rows 16\n");
+  EXPECT_TRUE(policy->common_read);
   EXPECT_FALSE(
       rt::ComponentAdmissionPolicy(model, source, origins, {.context = 262145, .slots = 1}));
   EXPECT_FALSE(rt::ComponentAdmissionPolicy(model, source, origins, {.context = 0, .slots = 1}));

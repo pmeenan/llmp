@@ -1643,7 +1643,9 @@ TEST(IrTest, EveryFusedKindAndCompositeDecomposes) {
                   static_cast<FusedKind>(k) != FusedKind::kPreparedQ8Product &&
                   static_cast<FusedKind>(k) != FusedKind::kRmsNormPrepareFp8 &&
                   static_cast<FusedKind>(k) != FusedKind::kRmsNormPrepareFp4 &&
-                  static_cast<FusedKind>(k) != FusedKind::kStatelessAttention)
+                  static_cast<FusedKind>(k) != FusedKind::kStatelessAttention &&
+                  static_cast<FusedKind>(k) != FusedKind::kGdnOwnersCommitHist &&
+                  static_cast<FusedKind>(k) != FusedKind::kGdnOwnersCommitStep)
         << k;
   }
   EXPECT_FALSE(HasDecomposition(Fused(FusedKind::kNone)));

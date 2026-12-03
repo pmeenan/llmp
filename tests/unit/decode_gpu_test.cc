@@ -4165,7 +4165,7 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
       kGroupedGluDecoders, [](DecoderId id) { return decode::GroupedVectorRows(id, 2048U) != 0; }));
   // Base 6 per decoder (minus no_mma), plus:
   // - 7 mixed GLUs + 3 Q8_0 I16 templates (= 10)
-  // - 7 dequant GEMMs + 1 affine dequant GEMM GLU
+  // - 7 dequant GEMMs + 1 affine dequant GEMM GLU + 1 affine dequant GEMM HC-mix
   // - 8 Q1_0/PQ2_0 Q8 dp4a templates (vector_q8, vector_glu_q8, prepare_q8_rows, prepared_q8)
   // - 16 NVFP4 W4A8/W4A4 forms (split/atoms x vector/vector_add/vector_relu2/vector_glu x int8/fp4)
   // - 6 vector_add forms (affine.split.rows + fp8/mxfp8/nvfp4)
@@ -4174,7 +4174,7 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // - 4 affine .rows forms (split/permuted x vector/vector_glu)
   // - 5 grouped_glu + grouped_rows + grouped_glu_rows
   // - 6 FP8 GEMM forms (when available) + 6 FP4 GEMM forms (when available)
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) - no_mma + 10 + 7 + 1 + 8 + 16 + 6 + 5 + 2 +
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) - no_mma + 10 + 7 + 1 + 1 + 8 + 16 + 6 + 5 + 2 +
                                  4 + kGroupedGluDecoders.size() + grouped_rows + grouped_glu_rows +
                                  (decode::fp8::Available() ? 6 : 0) +
                                  (decode::fp4::Available() ? 6 : 0));
