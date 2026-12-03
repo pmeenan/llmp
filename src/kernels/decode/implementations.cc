@@ -799,8 +799,9 @@ bool AcceptsPreparedFp4(const execution::CapabilityQuery& q) {
   return AcceptsPreparedRows<&AcceptsFp4Plain, &Fp4Payload>(q);
 }
 bool AcceptsVector(const execution::CapabilityQuery& q) {
+  const bool glu = q.op == ir::Fused(ir::FusedKind::kMatMulGlu);
   const auto* w = Operand(q, 0);
-  const auto* x = Operand(q, 1);
+  const auto* x = Operand(q, glu ? 2 : 1);
   const auto* y = Operand(q, execution::kOutputOperand);
   const bool bf16_x = x != nullptr && x->encoding == Encoding::kBF16;
   const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;

@@ -2568,8 +2568,14 @@ TEST_F(GgmlExtOpsTest, PairedExpertPreparationMatchesSeparateProductsExactly) {
       launch().ResetScratchPeak();
       Launched(kg::MulMatIdQPair(launch(), first, second, true), what);
       EXPECT_LE(launch().scratch_peak().value(), *compact_pair_scratch);
-      ExpectNmse(Download(first), compact_want_first, kCompactNmse, what);
-      ExpectNmse(Download(second), compact_want_second, kCompactNmse, what);
+      // Compact pair for Q2_K broadcast selects J=64 (GluPair), which on GB10
+      // dispatches to Q2KInt8MmaKernel (exact INT32 sub-block scales + FP32
+      // dmin*m) while the separate MulMatQ reference at J<32 uses legacy MMQ
+      // (which rounds Q2_K sub-block d*sc and dmin*m to FP16 in SMEM).
+      const double pair_compact_nmse =
+          (type == GGML_TYPE_Q2_K && broadcast) ? 2e-6 : kCompactNmse;
+      ExpectNmse(Download(first), compact_want_first, pair_compact_nmse, what);
+      ExpectNmse(Download(second), compact_want_second, pair_compact_nmse, what);
       const auto enc = format::EncodingOfGgmlType(ggml_type_name(type));
       if (!enc) continue;
       const auto w_layout =
@@ -2926,7 +2932,7 @@ TEST_F(GgmlExtOpsTest, CapturedCompactPairsRebuildTilesFromEachReplaysRouting) {
   auto graph =
       launch().Capture([&](LaunchContext& l) { return kg::MulMatIdQPair(l, first, second, true); });
   ASSERT_TRUE(graph.has_value()) << graph.error().detail;
-  EXPECT_GE(graph->nodes(), 6U);  // maps, Q8, and each product's list and inner product
+  EXPECT_GE(graph->nodes(), 4U);  // maps + tile list, Q8, and each product
   for (const bool concentrated : {true, false, true}) {
     for (std::int64_t t = 0; t < kTokens; ++t) {
       ids[static_cast<std::size_t>(2 * t)] = concentrated ? 0 : 63;

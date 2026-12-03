@@ -277,9 +277,11 @@ TEST(GroupedBindingTest, AffineImplementationsRegistered) {
                 impl.name.find("dequant_gemm") == std::string_view::npos && !by_rows)
           << impl.name;
       EXPECT_TRUE(impl.capability->capturable);
-      EXPECT_EQ(impl.capability->shape.k_multiple,
-                impl.name.find("vector_multi") != std::string_view::npos ? 512U : 16U)
-          << impl.name;
+      const std::uint32_t expected_k_multiple =
+          impl.name.find("vector_multi") != std::string_view::npos          ? 512U
+          : impl.name.find("dequant_gemm_hc_mix") != std::string_view::npos ? 64U
+                                                                            : 16U;
+      EXPECT_EQ(impl.capability->shape.k_multiple, expected_k_multiple) << impl.name;
     }
   }
 }
