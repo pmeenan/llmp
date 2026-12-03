@@ -7941,7 +7941,16 @@ std::expected<void, KernelFailure> Lowering::Slots() {
     use(n);
     // A fill's source only shapes it, and the builders' fills have none.
     for (const ggml_tensor* src : n->src) {
-      if (src != nullptr) use(src);
+      if (src == nullptr) continue;
+      // Companion bundle nodes (e.g. GdnOwnersCommitStep's gate/beta holder)
+      // carry no device buffer of their own; register their real source tensors.
+      if (src->op == GGML_OP_NONE && src->data == nullptr && src->src[0] != nullptr) {
+        for (const ggml_tensor* inner : src->src) {
+          if (inner != nullptr) use(inner);
+        }
+        continue;
+      }
+      use(src);
     }
   }
   return {};
