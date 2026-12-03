@@ -59,7 +59,6 @@ constexpr std::int32_t kRowPaddingReadable = std::int32_t{1} << 30;
 // weight row in steps of this many elements.
 constexpr std::int64_t kRowPadding = 512;
 // QK_K: a k-quant super-block, the step of get_rows' dequantizing kernels.
-constexpr std::int64_t kSuperBlock = 256;
 
 // Whole-element strides whose element counts fit an int, as launchers pass
 // them.
@@ -1393,8 +1392,12 @@ std::expected<void, KernelFailure> CheckGetRowsExt(const ggml_tensor* node) {
       node->ne[3] != ids->ne[2]) {
     return Rejected("get_rows whose shape does not follow from its operands");
   }
-  if (quantized && rows->ne[0] % kSuperBlock != 0) {
-    return Rejected("quantized rows must be whole 256-element super-blocks");
+  constexpr std::int64_t kSuperBlock = 256;
+  const std::int64_t step = (rows->type == GGML_TYPE_IQ4_NL || rows->type == GGML_TYPE_MXFP4)
+                                ? kSuperBlock
+                                : ggml_blck_size(rows->type);
+  if (quantized && (step <= 0 || rows->ne[0] % step != 0)) {
+    return Rejected("quantized rows must be whole quantization blocks");
   }
   if (rows->nb[0] != ggml_type_size(rows->type) || ids->nb[0] != sizeof(std::int32_t) ||
       node->nb[0] != ggml_type_size(node->type) || !ElementStrides(rows) || !ElementStrides(ids) ||

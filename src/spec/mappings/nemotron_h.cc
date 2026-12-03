@@ -193,7 +193,7 @@ constexpr std::array kNemotronHParams = {
     Name("mamba", "placement", "pre"),
     FromKey("mamba", "eps", "attention.layer_norm_rms_epsilon", kReal),
     FromKey("mamba", "heads", "ssm.time_step_rank", kInt),
-    FromKey("mamba", "head_dim", "ssm.head_dim", kInt),
+    FromOrRatio("mamba", "head_dim", "ssm.head_dim", "ssm.inner_size", "ssm.time_step_rank", kInt),
     FromKey("mamba", "state_size", "ssm.state_size", kInt),
     FromKey("mamba", "groups", "ssm.group_count", kInt),
     FromKey("mamba", "conv", "ssm.conv_kernel", kInt),
@@ -211,7 +211,7 @@ constexpr std::array kNemotronHParams = {
     Name("attention", "placement", "pre"),
     FromKey("attention", "eps", "attention.layer_norm_rms_epsilon", kReal),
     FromKey("attention", "heads", "attention.head_count", kInt),
-    FromKey("attention", "kv_heads", "attention.head_count_kv", kInt),
+    PerLayer("attention", "kv_heads", "attention.head_count_kv", kInt),
     FromOrRatio("attention", "key_dim", "attention.key_length", "embedding_length",
                 "attention.head_count", kInt),
     FromKey("attention", "value_dim", "attention.value_length", kInt),
@@ -264,7 +264,7 @@ constexpr std::array kNemotronHParams = {
     FromKey("ffn", "eps", "attention.layer_norm_rms_epsilon", kReal),
     Name("ffn", "activation", "relu2"),
     Flag("ffn", "ungated", true),
-    FromKey("ffn", "hidden", "feed_forward_length", kInt),
+    PerLayer("ffn", "hidden", "feed_forward_length", kInt),
 
     // final_norm
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
@@ -389,9 +389,18 @@ constexpr auto kNemotronHTensorAliases = Aliases(
     TensorAlias{"backbone.layers.{layer}.mixer.down_proj.weight", names::kFfnDown.gguf});
 
 constexpr auto kNemotronHAuxiliary = [] {
-  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 56> out{};
+  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 60> out{};
   std::ranges::copy(kNativeAuxiliary, out.begin());
   std::size_t next = kNativeAuxiliary.size();
+  out[next++] = AuxiliaryNamespace{"nemotron_h.attention.layer_norm_epsilon",
+                                   "duplicate layernorm epsilon beside rms epsilon"};
+  out[next++] = AuxiliaryNamespace{"nemotron_h.rope.dimension_count",
+                                   "rotary dimension for nope attention"};
+  out[next++] = AuxiliaryNamespace{"nemotron_h.rope.scaling.finetuned",
+                                   "rotary finetuned flag for nope attention"};
+  out[next++] = AuxiliaryNamespace{"nemotron_h.vocab_size",
+                                   "vocabulary size stated by the token embedding table",
+                                   names::kTokenEmbd.gguf, 1};
   out[next++] = AuxiliaryNamespace{"auto_map.", "transformers custom modeling class provenance"};
   out[next++] = AuxiliaryNamespace{"chunk_size", "chunked linear attention configuration"};
   out[next++] = AuxiliaryNamespace{"expand", "ssm expansion factor"};

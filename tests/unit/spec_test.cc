@@ -3027,6 +3027,59 @@ TEST(MappingTest, SynthesizeNemotronHWithMambaAttentionAndMoeLayers) {
     EXPECT_TRUE(valid_puzzle.has_value()) << (valid_puzzle ? "" : valid_puzzle.error());
   }
 
+  // GGUF per-layer head_count_kv / feed_forward_length arrays, ssm.inner_size ratio,
+  // and tensor-inferred layer_types (Nemotron-Nano-9B-v2 GGUF layout).
+  {
+    spec::Source gguf_src{.architecture = "nemotron_h", .container = "gguf"};
+    const auto add_t = [&](std::string name, std::initializer_list<std::uint64_t> ne) {
+      gguf_src.tensors.push_back(
+          {.name = std::move(name), .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf(ne))});
+    };
+    add_t("token_embd.weight", {64, 128});
+    add_t("blk.0.attn_norm.weight", {64});
+    add_t("blk.0.ssm_in.weight", {64, 164});
+    add_t("blk.0.ssm_conv1d.weight", {4, 96});
+    add_t("blk.0.ssm_dt.bias", {4});
+    add_t("blk.0.ssm_a", {4});
+    add_t("blk.0.ssm_d", {4});
+    add_t("blk.0.ssm_norm.weight", {64});
+    add_t("blk.0.ssm_out.weight", {64, 64});
+    add_t("blk.1.attn_norm.weight", {64});
+    add_t("blk.1.ffn_up.weight", {64, 128});
+    add_t("blk.1.ffn_down.weight", {128, 64});
+    add_t("blk.2.attn_norm.weight", {64});
+    add_t("blk.2.attn_q.weight", {64, 64});
+    add_t("blk.2.attn_k.weight", {64, 32});
+    add_t("blk.2.attn_v.weight", {64, 32});
+    add_t("blk.2.attn_output.weight", {64, 64});
+    add_t("output_norm.weight", {64});
+    add_t("output.weight", {64, 128});
+    const std::vector<SourceValue> gguf_vals{
+        {.key = "nemotron_h.block_count", .value = std::int64_t{3}},
+        {.key = "nemotron_h.context_length", .value = std::int64_t{8192}},
+        {.key = "nemotron_h.embedding_length", .value = std::int64_t{64}},
+        {.key = "nemotron_h.attention.layer_norm_rms_epsilon", .value = 1e-5},
+        {.key = "nemotron_h.ssm.time_step_rank", .value = std::int64_t{4}},
+        {.key = "nemotron_h.ssm.inner_size", .value = std::int64_t{64}},
+        {.key = "nemotron_h.ssm.state_size", .value = std::int64_t{16}},
+        {.key = "nemotron_h.ssm.group_count", .value = std::int64_t{1}},
+        {.key = "nemotron_h.ssm.conv_kernel", .value = std::int64_t{4}},
+        {.key = "nemotron_h.attention.head_count", .value = std::int64_t{4}},
+        {.key = "nemotron_h.attention.head_count_kv", .value = std::vector<std::int64_t>{0, 0, 2}},
+        {.key = "nemotron_h.attention.key_length", .value = std::int64_t{16}},
+        {.key = "nemotron_h.attention.value_length", .value = std::int64_t{16}},
+        {.key = "nemotron_h.feed_forward_length", .value = std::vector<std::int64_t>{0, 128, 0}},
+    };
+    const auto gguf_spec = Synthesize(mappings::NemotronHMapping(), gguf_src, gguf_vals);
+    ASSERT_TRUE(gguf_spec.has_value()) << gguf_spec.error();
+    ASSERT_EQ(gguf_spec->stages[0].layers.size(), 3U);
+    EXPECT_EQ(gguf_spec->stages[0].layers[0].components[0].kind, "attention.mamba2");
+    EXPECT_EQ(gguf_spec->stages[0].layers[1].components[0].kind, "ffn.glu");
+    EXPECT_EQ(gguf_spec->stages[0].layers[2].components[0].kind, "attention.dense");
+    const auto valid_gguf = components::ValidateSpec(*gguf_spec, gguf_src.tensors);
+    EXPECT_TRUE(valid_gguf.has_value()) << (valid_gguf ? "" : valid_gguf.error());
+  }
+
   // Negative cases for LayerTypeCode::symbol: unknown char, short/empty, non-string.
   for (const std::string bad : {"M?E", "M*", ""}) {
     pattern_values[3] = {.key = "nemotron_h.layer_types", .value = bad};

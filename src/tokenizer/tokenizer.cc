@@ -792,6 +792,9 @@ struct Tokenizer::Impl {
       unicode::ToNfc(cps);
     }
     if (pre_tokenizer == PreTokenizer::kRawBpe) {
+      if (add_space_prefix && !options.continuation && !cps.empty()) {
+        cps.insert(cps.begin(), U'▁');
+      }
       for (char32_t& cp : cps) {
         if (cp == U' ') {
           cp = U'▁';
@@ -1159,10 +1162,12 @@ std::expected<Tokenizer, Error> Tokenizer::Create(TokenizerSpec spec) {
   if (spec.decode_added_whitespace && !Raw(spec.pre_tokenizer))
     return fail(Rule::kVocabulary, "added-token whitespace decoder requires a raw model");
   const bool spm = spec.pre_tokenizer == PreTokenizer::kSentencePiece;
+  const bool raw = Raw(spec.pre_tokenizer);
   if ((spm && (spec.scores.size() != n || !spec.merges.empty() ||
                spec.normalization != Normalization::kNone || spec.ignore_merges)) ||
-      (!spm && (!spec.scores.empty() || spec.add_space_prefix || spec.remove_extra_whitespaces ||
-                !spec.rstrip.empty() || !spec.model_symbols.empty()))) {
+      (!spm && (!spec.scores.empty() || (!raw && spec.add_space_prefix) ||
+                spec.remove_extra_whitespaces || !spec.rstrip.empty() ||
+                !spec.model_symbols.empty()))) {
     return fail(Rule::kVocabulary, "incompatible SentencePiece configuration");
   }
   if ((!spec.rstrip.empty() && spec.rstrip.size() != n) ||

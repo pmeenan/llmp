@@ -2893,6 +2893,42 @@ std::string RawHfJson(bool literal_tab = false) {
   return json + "]}}";
 }
 
+TEST(HfTokenizer, RawPipelineSupportsPrependSpaceAndStripDecoder) {
+  std::string json = RawHfJson();
+  const std::string old_norm =
+      R"("normalizer":{"type":"Replace","pattern":{"String":" "},"content":"▁"})";
+  const std::string new_norm =
+      R"("normalizer":{"type":"Sequence","normalizers":[{"type":"Prepend","prepend":"▁"},)"
+      R"({"type":"Replace","pattern":{"String":" "},"content":"▁"}]})";
+  const auto npos = json.find(old_norm);
+  ASSERT_NE(npos, std::string::npos);
+  json.replace(npos, old_norm.size(), new_norm);
+  const std::string old_dec = R"({"type":"Fuse"}]})";
+  const std::string new_dec =
+      R"({"type":"Fuse"},{"type":"Strip","content":" ","start":1,"stop":0}]})";
+  const auto dpos = json.find(old_dec);
+  ASSERT_NE(dpos, std::string::npos);
+  // Mismatched 3-element decoder without Strip must be refused when Prepend is set.
+  EXPECT_FALSE(tok::ReadHfTokenizer(json).has_value());
+  json.replace(dpos, old_dec.size(), new_dec);
+  auto spec = tok::ReadHfTokenizer(json);
+  ASSERT_TRUE(spec) << Failed(spec, &tok::Error::ToString).value_or("");
+  EXPECT_TRUE(spec->add_space_prefix);
+  auto tokenizer = tok::Tokenizer::Create(std::move(*spec));
+  ASSERT_TRUE(tokenizer) << Failed(tokenizer, &tok::Error::ToString).value_or("");
+  std::vector<TokenId> fresh;
+  ASSERT_TRUE(tokenizer->Encode("a b", {.add_bos_eos = false}, fresh));
+  std::vector<TokenId> cont;
+  ASSERT_TRUE(tokenizer->Encode("a b", {.add_bos_eos = false, .continuation = true}, cont));
+  EXPECT_NE(fresh, cont);
+  std::string decoded;
+  ASSERT_TRUE(tokenizer->Decode(fresh, {.remove_space_prefix = true}, decoded));
+  EXPECT_EQ(decoded, "a b");
+  decoded.clear();
+  ASSERT_TRUE(tokenizer->Decode(fresh, {.remove_space_prefix = false}, decoded));
+  EXPECT_EQ(decoded, " a b");
+}
+
 TEST(HfTokenizer, ExtraSpecialTokensUpdateMaterializedMembershipFlags) {
   for (const std::string_view extras : {R"(["▁▁"])", R"({"named":"▁▁"})"}) {
     auto spec = tok::ReadHfTokenizer(RawHfJson());

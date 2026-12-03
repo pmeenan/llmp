@@ -5876,9 +5876,13 @@ bool AcceptsGetRowsExt(const ex::CapabilityQuery& q) {
     return false;
   const bool quantized = rows->layout == Layout::kGgmlBlocks &&
                          std::ranges::find(kQuantized, rows->encoding) != kQuantized.end();
+  const auto step = (rows->encoding == Encoding::kIQ4_NL || rows->encoding == Encoding::kMxfp4)
+                        ? std::uint64_t{256}
+                        : format::Info(rows->encoding).block_elements;
   const bool integers = rows->encoding == Encoding::kI32 && rows->layout == Layout::kDense &&
                         out->encoding == Encoding::kI32;
-  return ((quantized && out->encoding == Encoding::kF32 && rows->ne[0] % 256 == 0) || integers) &&
+  return ((quantized && out->encoding == Encoding::kF32 && step > 0 && rows->ne[0] % step == 0) ||
+          integers) &&
          rows->ne[2] == ids->ne[1] && rows->ne[3] == ids->ne[2] && ids->ne[3] == 1 &&
          out->ne[0] == rows->ne[0] && out->ne[1] == ids->ne[0] && out->ne[2] == ids->ne[1] &&
          out->ne[3] == ids->ne[2];

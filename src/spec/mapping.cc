@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -1252,10 +1253,52 @@ std::expected<std::vector<std::uint32_t>, std::string> Visits(const Mapping& m,
   return visits;
 }
 
+// Infer per-layer types from distinguishing per-layer tensors when a hybrid
+// checkpoint (e.g. llama.cpp GGUF for nemotron_h) omits layer_type_key.
+std::optional<std::string> InferLayerTypesFromTensors(const Mapping& m, const Source& source,
+                                                      std::uint64_t layers) {
+  if (m.layer_type_codes.empty() || source.tensors.empty() || layers == 0) return std::nullopt;
+  // Find non-optional layered TensorRules whose pattern belongs to exactly one layer type.
+  std::vector<std::pair<std::string_view, char>> unique_rules;
+  for (const TensorRule& r : m.tensors) {
+    if (r.optional || r.layer_types.size() != 1 || !r.pattern.contains(kLayerField)) continue;
+    const char type = r.layer_types[0];
+    const bool shared = std::ranges::any_of(m.tensors, [&](const TensorRule& other) {
+      return other.pattern == r.pattern && other.layer_types != r.layer_types;
+    });
+    if (!shared) unique_rules.emplace_back(r.pattern, type);
+  }
+  if (unique_rules.empty()) return std::nullopt;
+  std::unordered_set<std::string_view> present;
+  present.reserve(source.tensors.size());
+  for (const auto& t : source.tensors) present.insert(t.name);
+  std::string inferred;
+  inferred.reserve(static_cast<std::size_t>(layers));
+  for (std::uint64_t il = 0; il < layers; ++il) {
+    char matched = 0;
+    const std::string layer_str = std::to_string(il);
+    for (const auto& [pattern, type] : unique_rules) {
+      const std::size_t pos = pattern.find(kLayerField);
+      std::string name;
+      name.reserve(pattern.size() - kLayerField.size() + layer_str.size());
+      name.append(pattern.substr(0, pos));
+      name.append(layer_str);
+      name.append(pattern.substr(pos + kLayerField.size()));
+      if (present.contains(name)) {
+        if (matched != 0 && matched != type) return std::nullopt;
+        matched = type;
+      }
+    }
+    if (matched == 0) return std::nullopt;
+    inferred.push_back(matched);
+  }
+  return inferred;
+}
+
 // Each layer's type: by the layer type key's values (layer_type_key), or
-// the mapping's repeating pattern.
-std::expected<std::string, std::string> LayerTypes(const Mapping& m, const Values& values,
-                                                   std::uint64_t layers) {
+// inferred from distinguishing per-layer tensors, or the mapping's repeating pattern.
+std::expected<std::string, std::string> LayerTypes(const Mapping& m, const Source& source,
+                                                   const Values& values, std::uint64_t layers) {
   std::optional<std::uint64_t> interval;
   if (const auto* value = FindValue(m, values, m.layer_type_interval_key)) {
     const auto* integer = std::get_if<std::int64_t>(value);
@@ -1323,6 +1366,11 @@ std::expected<std::string, std::string> LayerTypes(const Mapping& m, const Value
     }
   }
   if (found == nullptr && (interval || (!m.layer_type_codes.empty() && m.layer_types.size() > 1))) {
+    if (!interval) {
+      if (auto inferred = InferLayerTypesFromTensors(m, source, layers); inferred) {
+        return finish(std::move(*inferred), true);
+      }
+    }
     return finish(std::string(m.layer_types), false);
   }
   const auto* list = found == nullptr ? nullptr : std::get_if<std::vector<std::int64_t>>(found);
@@ -1484,7 +1532,7 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
   if (auto ok = CheckRequirements(mapping, by_key); !ok) {
     return std::unexpected(ok.error());
   }
-  auto types = LayerTypes(mapping, by_key, *layers);
+  auto types = LayerTypes(mapping, source, by_key, *layers);
   if (!types) return std::unexpected(types.error());
   if (auto ok = CheckLayerFlags(mapping, by_key, *types, *layers); !ok) {
     return std::unexpected(ok.error());

@@ -1092,6 +1092,25 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
                           stream);
       !ok)
     return ok;
+  if (id == DecoderId::kPq2_0Blocks && !f16 && p.rows >= 256U && (op->k % 128U) == 0U &&
+      AffineDeviceArch() >= 80U) {
+    const std::uint64_t q_bytes = ((p.rows * static_cast<std::uint64_t>(op->k) + 255U) / 256U) * 256U;
+    const std::uint64_t d_bytes = p.rows * static_cast<std::uint64_t>(op->k / 32U) * sizeof(float);
+    if (q_bytes + d_bytes <= need && p.scratch_bytes >= q_bytes + d_bytes) {
+      Args a;
+      a.w = *op;
+      a.first = static_cast<std::uint32_t>(p.first);
+      a.outputs = static_cast<std::uint32_t>(p.outputs);
+      a.rows = static_cast<std::uint32_t>(p.rows);
+      a.x = bf16_input ? nullptr : p.x;
+      a.x_bf16 = bf16_input ? p.x_bf16 : nullptr;
+      a.x_stride = p.x_stride;
+      a.y = p.y;
+      a.y_stride = p.y_stride;
+      a.prepared = base;
+      return LaunchPq2_0DensePipe(a, stream);
+    }
+  }
   if (id == DecoderId::kQ1_0Blocks && !f16 && p.rows >= 512U && (op->k % 128U) == 0U &&
       AffineDeviceArch() >= 80U) {
     const void* pipe_x_bf16 = bf16_input ? p.x_bf16 : nullptr;

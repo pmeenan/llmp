@@ -325,13 +325,13 @@ TEST(Exl3ValidateTest, DefaultPlanTakesTheLargestTileWithSixteenColumnTiles) {
                                                 4096, 4, exl3::Output::kF32);
   ASSERT_TRUE(multi.has_value());
   EXPECT_EQ(multi->shape, 3);
-  // Unmeasured devices keep the smallest-work choice (the 16x16x128 tile here).
+  // Ampere (sm_86) shares the sm_80+ 16-row tile selection (measured on RTX 3080 Ti).
   exl3::PackedCapacity sm86 = capacity;
   sm86.arch = 86;
   const auto other = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, sm86, 1, 6656, 4096, 4,
                                            exl3::Output::kF32);
   ASSERT_TRUE(other.has_value());
-  EXPECT_EQ(other->shape, 1);
+  EXPECT_EQ(other->shape, 3);
 }
 
 // The GB10 declines upstream's narrow GEMV past one co-resident wave and its

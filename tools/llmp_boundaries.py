@@ -333,6 +333,11 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     "src/kernels/decode/i16_products.cu": {
         32512: "signed16 two-plane quantizer clamp 127 * 256 bounds exact DP4A integer sums",
     },
+    "src/kernels/decode/decode_pq2_pipe.cu": {
+        0x03030303: "four-byte 2-bit PQ2_0 code mask for m16n8k32 INT8 MMA",
+        0x7F7F7F7F: "four-byte +127 addend for borrow-free (c - 1) int8 mapping",
+        0x80808080: "four-byte sign-bit XOR mask completing borrow-free (c - 1) int8 mapping",
+    },
     "src/kernels/decode/decode_q8_0.cu": {
         1210: "CUDA compute capability 12.1 (__CUDA_ARCH__ == 1210, DGX Spark GB10) L2 prefetch guard",
         0x4B000000: "IEEE-754 F32 bit pattern of 2^23 (8388608.0f) for exact int8-to-float conversion",

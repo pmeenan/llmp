@@ -1662,7 +1662,7 @@ GenericPackedDevices& GenericPacked() {
 template <int Count>
 bool AcceptsSibling(const execution::CapabilityQuery& q) {
   static_assert(Count == 2 || Count == 3);
-  if (q.arch != 121 || q.op != ir::Fused(ir::FusedKind::kPreparedProducts) || q.rows < 1 ||
+  if (q.arch < 80 || q.op != ir::Fused(ir::FusedKind::kPreparedProducts) || q.rows < 1 ||
       q.rows > 16) {
     return false;
   }

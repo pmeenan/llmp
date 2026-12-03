@@ -176,10 +176,34 @@ bool Replace(json::Value value, std::string_view from, std::string_view to) {
          StringMember(value, "content") == to;
 }
 
+bool Prepend(json::Value value, std::string_view prefix) {
+  return Only(value, {"type", "prepend"}) && StringMember(value, "type") == "Prepend" &&
+         StringMember(value, "prepend") == prefix;
+}
+
+bool Strip(json::Value value, std::string_view content, std::int64_t start, std::int64_t stop) {
+  const auto s = value.find("start");
+  const auto e = value.find("stop");
+  return Only(value, {"type", "content", "start", "stop"}) &&
+         StringMember(value, "type") == "Strip" && StringMember(value, "content") == content &&
+         s && s->int64() == start && e && e->int64() == stop;
+}
+
 std::expected<void, Error> ReadRawPipeline(json::Value root, TokenizerSpec& spec) {
   const auto normalizer = root.find("normalizer");
-  if (!normalizer || !Replace(*normalizer, " ", "▁"))
+  bool add_space_prefix = false;
+  if (normalizer && Replace(*normalizer, " ", "▁")) {
+    add_space_prefix = false;
+  } else if (normalizer && Only(*normalizer, {"type", "normalizers"}) &&
+             StringMember(*normalizer, "type") == "Sequence") {
+    const auto nlist = normalizer->find("normalizers");
+    if (!nlist || !nlist->is_array() || nlist->size() != 2 || !Prepend(nlist->at(0), "▁") ||
+        !Replace(nlist->at(1), " ", "▁"))
+      return Fail(Rule::kUnsupported, "raw BPE normalizer other than space replacement");
+    add_space_prefix = true;
+  } else {
     return Fail(Rule::kUnsupported, "raw BPE normalizer other than space replacement");
+  }
   const auto pre = root.find("pre_tokenizer");
   if (pre && !pre->is_null()) {
     const auto pattern = pre->find("pattern");
@@ -193,14 +217,17 @@ std::expected<void, Error> ReadRawPipeline(json::Value root, TokenizerSpec& spec
   }
   const auto decoder = root.find("decoder");
   const auto list = decoder ? decoder->find("decoders") : std::nullopt;
+  const std::size_t expected_decoders = add_space_prefix ? 4U : 3U;
   if (!decoder || !Only(*decoder, {"type", "decoders"}) ||
       StringMember(*decoder, "type") != "Sequence" || !list || !list->is_array() ||
-      list->size() != 3 || !Replace(list->at(0), "▁", " ") || !Only(list->at(1), {"type"}) ||
-      StringMember(list->at(1), "type") != "ByteFallback" || !Only(list->at(2), {"type"}) ||
-      StringMember(list->at(2), "type") != "Fuse")
+      list->size() != expected_decoders || !Replace(list->at(0), "▁", " ") ||
+      !Only(list->at(1), {"type"}) || StringMember(list->at(1), "type") != "ByteFallback" ||
+      !Only(list->at(2), {"type"}) || StringMember(list->at(2), "type") != "Fuse" ||
+      (add_space_prefix && !Strip(list->at(3), " ", 1, 0)))
     return Fail(Rule::kUnsupported, "raw BPE decoder sequence");
   spec.pre_tokenizer = PreTokenizer::kRawBpe;
   spec.raw_bpe_split_newlines = false;
+  spec.add_space_prefix = add_space_prefix;
   spec.decode_added_whitespace = true;
   return {};
 }

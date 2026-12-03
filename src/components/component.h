@@ -192,6 +192,9 @@ struct ImportTransform {
   // the first (blocks run along it).
   std::uint8_t squeeze_rank = 0;
   std::uint8_t squeeze_axes = 0;
+  // A dense rank-2 source flattened into a 1-D vector of the same bytes
+  // (e.g. GGUF's grouped ssm_norm.weight [d_inner/groups, groups] -> [d_inner]).
+  bool flatten_1d = false;
   // A row-gathered lookup table: a block-scaled table a device kernel reads
   // row-interleaved is relaid out so (import/expert_relayout.h
   // RelayoutRowTable).

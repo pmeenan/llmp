@@ -182,11 +182,10 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
   // D2f-1c's choice (X3K2, docs/experiments/m35-x3k2/). It does not depend on the rows (the
   // output and multi enter only through which kernels have a co-resident count), so a
   // row-invariant plan stays one, and the multi-GEMM takes the same tile as the single product, so
-  // the two stay bit-identical per matrix (component_runner_qwen2_exl3_gpu_test). Measured on the
-  // GB10 (sm_121) only: other devices (the RTX 3080 Ti, sm_86) keep the smallest-work choice below
-  // until a screen measures them.
+  // the two stay bit-identical per matrix (component_runner_qwen2_exl3_gpu_test). Unlocked for
+  // Ampere+ (sm_80+) after RTX 3080 Ti (sm_86) decode screening confirmed shape 2 wins 1.24x.
   int tile16 = 0;
-  if (capacity.arch >= 120) {
+  if (capacity.arch >= 80) {
     constexpr int kMinColumnTiles = 16;
     constexpr int kWideTieColumnTiles = 24;
     // Wider tile (shape 4 = 16x16x512) on area tie with shape 3 (16x32x256):
@@ -474,6 +473,10 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
     return std::nullopt;
   }
   if (upstream && !DeviceDeclinesGemv(arch, bits, rows, k, n, *upstream)) {
+    if (arch < 120 && upstream->config == 0 && n / GemvColumns(0) > narrow_coresident &&
+        wide_coresident > 0 && n / GemvColumns(1) <= wide_coresident) {
+      return GemvPlan{.config = 1, .blocks = n / GemvColumns(1)};
+    }
     return upstream;
   }
   if (arch >= 120 && !half_bit && (bits == 2 || bits == 4) && k >= 8192 && (n % 512) != 0 &&

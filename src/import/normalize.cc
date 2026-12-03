@@ -275,6 +275,16 @@ const components::ImportTransform* RoleTransform(const spec::Mapping& mapping,
 // Applies a role's declared unit-axis squeeze to a tensor format (same bytes).
 bool ApplyRoleSqueeze(format::TensorFormat& fmt, const components::ImportTransform& transform,
                       std::size_t part_count) {
+  if (transform.flatten_1d && fmt.shape.rank == 2 && fmt.layout == format::Layout::kDense &&
+      part_count == 1) {
+    std::uint64_t flat = 0;
+    if (!__builtin_mul_overflow(fmt.shape.ne[0], fmt.shape.ne[1], &flat) && flat > 0) {
+      fmt.shape.ne[0] = flat;
+      fmt.shape.ne[1] = 1;
+      fmt.shape.rank = 1;
+      return true;
+    }
+  }
   if (transform.squeeze_rank == 0 || fmt.shape.rank != transform.squeeze_rank) return false;
   auto& shape = fmt.shape;
   std::optional<std::size_t> axis;
