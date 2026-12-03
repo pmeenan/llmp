@@ -3607,6 +3607,29 @@ class ComponentCommitTest : public ModelRunnerTest {
   }
 };
 
+class ComponentCommitFirstCaptureTest : public ComponentCommitTest {
+ protected:
+  void Configure(en::RunnerConfig& config) override {
+    ComponentCommitTest::Configure(config);
+    config.capture_first_phases = 1U << static_cast<unsigned>(pl::Phase::kCommit);
+  }
+};
+
+TEST_F(ComponentCommitFirstCaptureTest, FirstCommitCapturesOnFirstExecution) {
+  auto v1 = Verify();
+  ASSERT_TRUE(v1) << v1.error().what;
+  ASSERT_TRUE(runner_->slots().Accept(0, 1));
+  ASSERT_TRUE(runner_->slots().Accept(1, 1));
+  EXPECT_EQ(runner_->plans().graphs(), 0U);
+  auto d1 = Run(Shape(pl::Phase::kDecode, {Seg(0, 1, 1, 1)}), {{14}});
+  ASSERT_TRUE(d1) << d1.error().what;
+  // First execution of slot 0's kCommit captures its graph immediately.
+  EXPECT_EQ(runner_->plans().graphs(), 1U);
+  auto d2 = Run(Shape(pl::Phase::kDecode, {Seg(1, 1, 1, 1)}), {{24}});
+  ASSERT_TRUE(d2) << d2.error().what;
+  EXPECT_EQ(runner_->plans().graphs(), 2U);
+}
+
 // A runner with one paged row table (a PLE-style gathered weight) over a
 // published v1 artifact.
 class RowTableRunnerTest : public ModelRunnerTest {

@@ -1522,9 +1522,16 @@ Status ModelRunner::PrepareCommit(std::uint32_t slot, std::uint16_t stage, std::
       0);
   if (!copies) return Error(copies.error());
   const std::uint32_t commit_bit = 1U << static_cast<unsigned>(pl::Phase::kCommit);
+  const bool graphs_on = programs_.runs().graphs();
+  const auto& commit_run = (*entry)->runs[0];
+  const bool first_capture =
+      (config_.capture_first_phases & config_.capture_phases & commit_bit) != 0 && graphs_on &&
+      commit_run.eager_runs == 0 && !commit_run.has_graph() && !commit_run.uncapturable;
   const bool capture =
-      (config_.capture_phases & config_.automatic_capture_phases & commit_bit) != 0 &&
-      (*entry)->runs[0].CaptureDue(programs_.runs().graphs()) && plans_.ChargeGraph(**entry);
+      (first_capture ||
+       ((config_.capture_phases & config_.automatic_capture_phases & commit_bit) != 0 &&
+        commit_run.CaptureDue(graphs_on))) &&
+      plans_.ChargeGraph(**entry);
   prepared_commits_[at] = {.plan = *entry, .copies = std::move(*copies), .capture = capture};
   return {};
 }
@@ -1598,9 +1605,16 @@ Status ModelRunner::PrepareBatchedCommit(std::uint16_t stage, std::span<const Co
       0);
   if (!copies) return Error(copies.error());
   const std::uint32_t commit_bit = 1U << static_cast<unsigned>(pl::Phase::kCommit);
+  const bool graphs_on = programs_.runs().graphs();
+  const auto& commit_run = (*entry)->runs[0];
+  const bool first_capture =
+      (config_.capture_first_phases & config_.capture_phases & commit_bit) != 0 && graphs_on &&
+      commit_run.eager_runs == 0 && !commit_run.has_graph() && !commit_run.uncapturable;
   const bool capture =
-      (config_.capture_phases & config_.automatic_capture_phases & commit_bit) != 0 &&
-      (*entry)->runs[0].CaptureDue(programs_.runs().graphs()) && plans_.ChargeGraph(**entry);
+      (first_capture ||
+       ((config_.capture_phases & config_.automatic_capture_phases & commit_bit) != 0 &&
+        commit_run.CaptureDue(graphs_on))) &&
+      plans_.ChargeGraph(**entry);
   prepared_batched_commits_.at(stage) = {
       .plan = *entry, .copies = std::move(*copies), .capture = capture};
   return {};
