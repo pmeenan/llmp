@@ -17301,25 +17301,52 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
     int k;
     float gate_cap;
     float up_cap;
+    bool weighted;
   };
   const std::vector<GluCase> cases = {
-      {"swiglu_f640_k320", moe::Nvfp4GluKind::kSwiGlu, 640, 320, 0.0f, 0.0f},
-      {"geglu_f704_k256", moe::Nvfp4GluKind::kGeGluTanh, 704, 256, 0.0f, 0.0f},
-      {"softcap_f640_k256", moe::Nvfp4GluKind::kSwiGlu, 640, 256, 7.0f, 7.0f},
-      {"relu2_f704_k320", moe::Nvfp4GluKind::kRelu2, 704, 320, 0.0f, 0.0f},
+      {"swiglu_f640_k320", moe::Nvfp4GluKind::kSwiGlu, 640, 320, 0.0f, 0.0f, false},
+      {"swiglu_f640_k320_weighted", moe::Nvfp4GluKind::kSwiGlu, 640, 320, 0.0f, 0.0f, true},
+      {"geglu_f704_k256", moe::Nvfp4GluKind::kGeGluTanh, 704, 256, 0.0f, 0.0f, false},
+      {"geglu_f704_k256_weighted", moe::Nvfp4GluKind::kGeGluTanh, 704, 256, 0.0f, 0.0f, true},
+      {"softcap_f640_k256", moe::Nvfp4GluKind::kSwiGlu, 640, 256, 7.0f, 7.0f, false},
+      {"softcap_f640_k256_weighted", moe::Nvfp4GluKind::kSwiGlu, 640, 256, 7.0f, 7.0f, true},
+      {"relu2_f704_k320", moe::Nvfp4GluKind::kRelu2, 704, 320, 0.0f, 0.0f, false},
+      {"relu2_f704_k320_weighted", moe::Nvfp4GluKind::kRelu2, 704, 320, 0.0f, 0.0f, true},
   };
-  const std::vector<int> m_counts = {0, 1, 3, 7, 16, 17, 0, 33};
-  const int groups = static_cast<int>(m_counts.size());
-  std::vector<std::int32_t> offsets(static_cast<std::size_t>(groups + 1), 0);
-  for (int e = 0; e < groups; ++e) {
-    offsets[static_cast<std::size_t>(e + 1)] =
-        offsets[static_cast<std::size_t>(e)] + m_counts[static_cast<std::size_t>(e)];
-  }
-  const int slots = offsets.back();
-
+  const std::vector<int> m_counts_small = {0, 1, 3, 7, 16, 17, 0, 33};
+  const std::vector<int> m_counts_big = {0, 65, 97, 33};  // avg_m = 49 > 48 -> exercises kBM=32
   std::mt19937 rng(20261203U);
-  for (const GluCase& tc : cases) {
-    SCOPED_TRACE(tc.name);
+  for (const bool big_m : {false, true}) {
+    const std::vector<int>& m_counts = big_m ? m_counts_big : m_counts_small;
+    const int groups = static_cast<int>(m_counts.size());
+    std::vector<std::int32_t> offsets(static_cast<std::size_t>(groups + 1), 0);
+    for (int e = 0; e < groups; ++e) {
+      offsets[static_cast<std::size_t>(e + 1)] =
+          offsets[static_cast<std::size_t>(e)] + m_counts[static_cast<std::size_t>(e)];
+    }
+    const int slots = offsets.back();
+    constexpr int kUsed = 4;
+    const int tokens = (slots + kUsed - 1) / kUsed;
+    std::vector<std::int32_t> token_of_row(static_cast<std::size_t>(slots), 0);
+    std::vector<std::int32_t> position_of_slot(static_cast<std::size_t>(tokens * kUsed), -1);
+    std::vector<float> slot_weights_h(static_cast<std::size_t>(tokens * kUsed), 0.0f);
+    std::vector<float> row_slot_weight(static_cast<std::size_t>(slots), 1.0f);
+    for (int r = 0; r < slots; ++r) {
+      // Non-trivial bijection between sorted rows and (token, slot) pairs.
+      // gcd(23, 77) = 1 and gcd(23, 195) = 1, so this is a bijection for both sizes.
+      const int perm = (r * 23 + 7) % slots;
+      const int t = perm / kUsed;
+      const int j = perm % kUsed;
+      token_of_row[static_cast<std::size_t>(r)] = t;
+      position_of_slot[static_cast<std::size_t>(perm)] = r;
+      const float w = 0.35f + (0.17f * static_cast<float>((t + (3 * j)) % 7));
+      slot_weights_h[static_cast<std::size_t>(perm)] = w;
+      row_slot_weight[static_cast<std::size_t>(r)] = w;
+    }
+
+    for (const GluCase& tc : cases) {
+      if (big_m && tc.weighted) continue;  // weighted already covered across all 4 kinds in small_m
+      SCOPED_TRACE(std::string(tc.name) + (big_m ? "_bm32" : "_bm16"));
     const bool gated = tc.kind != moe::Nvfp4GluKind::kRelu2;
     const int n_rows = gated ? (2 * tc.ffn) : tc.ffn;
     const std::size_t k_blocks = static_cast<std::size_t>(tc.k / 16);
@@ -17362,6 +17389,9 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
         moe::Nvfp4GroupedGemmGluQuantScratch(groups, slots, tc.ffn, sms);
 
     std::int32_t* d_offsets = nullptr;
+    std::int32_t* d_token = nullptr;
+    std::int32_t* d_position = nullptr;
+    float* d_slot_weights = nullptr;
     std::uint8_t* d_a = nullptr;
     std::uint8_t* d_as = nullptr;
     float* d_in_rs = nullptr;
@@ -17373,6 +17403,12 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
     float* d_ors = nullptr;
     std::uint8_t* d_scratch = nullptr;
     ASSERT_EQ(cudaMalloc(&d_offsets, offsets.size() * sizeof(std::int32_t)), cudaSuccess);
+    if (tc.weighted) {
+      ASSERT_EQ(cudaMalloc(&d_token, token_of_row.size() * sizeof(std::int32_t)), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_position, position_of_slot.size() * sizeof(std::int32_t)),
+                cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_slot_weights, slot_weights_h.size() * sizeof(float)), cudaSuccess);
+    }
     ASSERT_EQ(cudaMalloc(&d_a, a_codes.size()), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_as, a_scales.size()), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&d_in_rs, in_row_scales.size() * sizeof(float)), cudaSuccess);
@@ -17386,6 +17422,17 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
     ASSERT_EQ(cudaMemcpy(d_offsets, offsets.data(), offsets.size() * sizeof(std::int32_t),
                          cudaMemcpyHostToDevice),
               cudaSuccess);
+    if (tc.weighted) {
+      ASSERT_EQ(cudaMemcpy(d_token, token_of_row.data(),
+                           token_of_row.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_position, position_of_slot.data(),
+                           position_of_slot.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_slot_weights, slot_weights_h.data(),
+                           slot_weights_h.size() * sizeof(float), cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
     ASSERT_EQ(cudaMemcpy(d_a, a_codes.data(), a_codes.size(), cudaMemcpyHostToDevice), cudaSuccess);
     ASSERT_EQ(cudaMemcpy(d_as, a_scales.data(), a_scales.size(), cudaMemcpyHostToDevice), cudaSuccess);
     ASSERT_EQ(cudaMemcpy(d_in_rs, in_row_scales.data(), in_row_scales.size() * sizeof(float),
@@ -17405,6 +17452,9 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
         .ffn = tc.ffn,
         .k = tc.k,
         .offsets = d_offsets,
+        .token = d_token,
+        .position = d_position,
+        .used = tc.weighted ? kUsed : 0,
         .a = d_a,
         .a_scales = d_as,
         .in_row_scales = d_in_rs,
@@ -17414,6 +17464,7 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
         .scales_offset = static_cast<std::uint64_t>(w_codes_per_e),
         .gate_scale = gated ? d_gs : nullptr,
         .up_scale = d_us,
+        .slot_weights = d_slot_weights,
         .gate_cap = tc.gate_cap,
         .up_cap = tc.up_cap,
         .glu_kind = tc.kind,
@@ -17454,7 +17505,9 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
               DecodeUe4m3(a_scales[(static_cast<std::size_t>(r) * k_blocks) +
                                    static_cast<std::size_t>(i / 16)]);
         }
-        const double g_in = static_cast<double>(in_row_scales[static_cast<std::size_t>(r)]);
+        const double g_in = static_cast<double>(in_row_scales[static_cast<std::size_t>(r)]) *
+                            (tc.weighted ? static_cast<double>(row_slot_weight[static_cast<std::size_t>(r)])
+                                         : 1.0);
         const double gs_e = static_cast<double>(gate_scales[static_cast<std::size_t>(e)]);
         const double us_e = static_cast<double>(up_scales[static_cast<std::size_t>(e)]);
         const double rs = static_cast<double>(ors_h[static_cast<std::size_t>(r)]);
@@ -17515,6 +17568,9 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
     EXPECT_LT(nmse, 0.02) << tc.name << " NMSE=" << nmse;
 
     cudaFree(d_offsets);
+    cudaFree(d_token);
+    cudaFree(d_position);
+    cudaFree(d_slot_weights);
     cudaFree(d_a);
     cudaFree(d_as);
     cudaFree(d_in_rs);
@@ -17525,6 +17581,7 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
     cudaFree(d_os);
     cudaFree(d_ors);
     cudaFree(d_scratch);
+    }
   }
 }
 
@@ -17551,7 +17608,7 @@ TEST_F(GgmlExtOpsTest, DISABLED_Nvfp4GroupedMmaCrossoverBench) {
       {"gemma4_dn_E128_N2816_K704", 128, 2816, 704},
       {"nemotron_up_E128_N1856_K2688", 128, 1856, 2688},
   };
-  const std::vector<int> avg_ms = {4, 8, 12, 16, 24, 32, 48, 64, 96, 128};
+  const std::vector<int> avg_ms = {16, 32, 48, 64, 96, 128, 160, 192, 256};
 
   for (const Shape& sh : shapes) {
     const std::size_t k_blocks = static_cast<std::size_t>(sh.k / 16);
@@ -17676,6 +17733,207 @@ TEST_F(GgmlExtOpsTest, DISABLED_Nvfp4GroupedMmaCrossoverBench) {
       cudaFree(d_scratch);
     }
     cudaFree(d_w);
+  }
+}
+
+TEST_F(GgmlExtOpsTest, DISABLED_Nvfp4GroupedMmaFusedGluCrossoverBench) {
+  int major = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  if (major < 12) {
+    GTEST_SKIP() << "requires Blackwell sm_120+";
+  }
+  namespace moe = llmp::kernels::ggml::moe;
+  int sms = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+
+  struct Shape {
+    const char* name;
+    int groups;
+    int ffn;
+    int k;
+    moe::Nvfp4GluKind kind;
+  };
+  const std::vector<Shape> shapes = {
+      {"qwen38_gu_E512_F640_K2560", 512, 640, 2560, moe::Nvfp4GluKind::kSwiGlu},
+      {"gemma4_gu_E128_F704_K2816", 128, 704, 2816, moe::Nvfp4GluKind::kGeGluTanh},
+      {"nemotron_up_E128_F1856_K2688", 128, 1856, 2688, moe::Nvfp4GluKind::kRelu2},
+  };
+  const std::vector<int> avg_ms = {16, 32, 48, 64, 96, 128, 160, 192, 256};
+
+  for (const Shape& sh : shapes) {
+    const bool gated = sh.kind != moe::Nvfp4GluKind::kRelu2;
+    const int n_rows = gated ? (2 * sh.ffn) : sh.ffn;
+    const std::size_t k_blocks = static_cast<std::size_t>(sh.k / 16);
+    const std::size_t f_blocks = static_cast<std::size_t>(sh.ffn / 16);
+    const std::size_t w_codes_per_e =
+        static_cast<std::size_t>(n_rows) * static_cast<std::size_t>(sh.k / 2);
+    const std::size_t w_scales_per_e = PaddedScaleRows(static_cast<std::size_t>(n_rows)) * k_blocks;
+    const std::size_t w_stride = w_codes_per_e + w_scales_per_e;
+    std::uint8_t* d_w = nullptr;
+    float* d_gs = nullptr;
+    float* d_us = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_w, static_cast<std::size_t>(sh.groups) * w_stride), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_w, 0x38, static_cast<std::size_t>(sh.groups) * w_stride), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_gs, static_cast<std::size_t>(sh.groups) * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_us, static_cast<std::size_t>(sh.groups) * sizeof(float)), cudaSuccess);
+    const std::vector<float> ones_e(static_cast<std::size_t>(sh.groups), 0.1f);
+    ASSERT_EQ(cudaMemcpy(d_gs, ones_e.data(), ones_e.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_us, ones_e.data(), ones_e.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    std::cout << "\n=== FUSED GLU+QUANT: " << sh.name << " ===\n";
+    std::cout << "avg_m | cutlass_gemm_us | mma_gemm_us | fused_glu_us | cut/fused | mma/fused\n";
+
+    for (const int avg_m : avg_ms) {
+      const int slots = sh.groups * avg_m;
+      std::vector<std::int32_t> offsets(static_cast<std::size_t>(sh.groups + 1), 0);
+      std::vector<std::int32_t> sf_rows(static_cast<std::size_t>(sh.groups + 1), 0);
+      for (int e = 0; e < sh.groups; ++e) {
+        offsets[static_cast<std::size_t>(e + 1)] = offsets[static_cast<std::size_t>(e)] + avg_m;
+        sf_rows[static_cast<std::size_t>(e + 1)] =
+            sf_rows[static_cast<std::size_t>(e)] + ((avg_m + 127) / 128 * 128);
+      }
+      const std::size_t a_code_bytes =
+          static_cast<std::size_t>(slots) * static_cast<std::size_t>(sh.k / 2);
+      const std::size_t a_sf_bytes = static_cast<std::size_t>(sf_rows.back()) * k_blocks;
+      const std::size_t d_out_bytes =
+          static_cast<std::size_t>(slots) * static_cast<std::size_t>(n_rows) * 2U;
+      const std::size_t oc_bytes =
+          static_cast<std::size_t>(slots) * static_cast<std::size_t>(sh.ffn / 2);
+      const std::size_t os_bytes = static_cast<std::size_t>(slots) * f_blocks;
+      const std::size_t cut_scratch = moe::GroupedGemmScratch(sh.groups, sms);
+      const std::size_t mma_scratch = moe::Nvfp4GroupedGemmScratch(sh.groups, slots);
+      const std::size_t fused_scratch =
+          moe::Nvfp4GroupedGemmGluQuantScratch(sh.groups, slots, sh.ffn, sms);
+
+      std::int32_t* d_offsets = nullptr;
+      std::int32_t* d_sf_rows = nullptr;
+      std::uint8_t* d_a = nullptr;
+      std::uint8_t* d_as = nullptr;
+      float* d_in_rs = nullptr;
+      std::uint8_t* d_out = nullptr;
+      std::uint8_t* d_oc = nullptr;
+      std::uint8_t* d_os = nullptr;
+      float* d_ors = nullptr;
+      std::uint8_t* d_scratch = nullptr;
+      ASSERT_EQ(cudaMalloc(&d_offsets, offsets.size() * sizeof(std::int32_t)), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_sf_rows, sf_rows.size() * sizeof(std::int32_t)), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_a, a_code_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_as, a_sf_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_in_rs, static_cast<std::size_t>(slots) * sizeof(float)), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_out, d_out_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_oc, oc_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_os, os_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_ors, static_cast<std::size_t>(slots) * sizeof(float)), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_scratch, std::max({cut_scratch, mma_scratch, fused_scratch})),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_offsets, offsets.data(), offsets.size() * sizeof(std::int32_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_sf_rows, sf_rows.data(), sf_rows.size() * sizeof(std::int32_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemset(d_a, 0x22, a_code_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMemset(d_as, 0x38, a_sf_bytes), cudaSuccess);
+      const std::vector<float> rs_h(static_cast<std::size_t>(slots), 0.05f);
+      ASSERT_EQ(cudaMemcpy(d_in_rs, rs_h.data(), rs_h.size() * sizeof(float), cudaMemcpyHostToDevice),
+                cudaSuccess);
+
+      cudaEvent_t ev0, ev1;
+      cudaEventCreate(&ev0);
+      cudaEventCreate(&ev1);
+      constexpr int kWarm = 5;
+      constexpr int kIters = 20;
+      auto bench = [&](auto&& fn) -> double {
+        for (int i = 0; i < kWarm; ++i) fn();
+        cudaEventRecord(ev0);
+        for (int i = 0; i < kIters; ++i) fn();
+        cudaEventRecord(ev1);
+        cudaEventSynchronize(ev1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, ev0, ev1);
+        return static_cast<double>(ms) * 1000.0 / static_cast<double>(kIters);
+      };
+
+      const moe::GroupedGemm cut_args{.groups = sh.groups,
+                                      .n = n_rows,
+                                      .k = sh.k,
+                                      .offsets = d_offsets,
+                                      .sf_rows = d_sf_rows,
+                                      .a = d_a,
+                                      .a_scales = d_as,
+                                      .weights = d_w,
+                                      .expert_stride = w_stride,
+                                      .codes_offset = 0,
+                                      .scales_offset = static_cast<std::uint64_t>(w_codes_per_e),
+                                      .d = d_out,
+                                      .scratch = d_scratch};
+      const double cut_us = bench([&] {
+        (void)cudaMemsetAsync(d_as, 0, a_sf_bytes, nullptr);
+        ASSERT_EQ(moe::RunGroupedGemm(cut_args, sms, nullptr), 0);
+      });
+
+      const moe::Nvfp4GroupedGemm mma_args{
+          .groups = sh.groups,
+          .slots = slots,
+          .n = n_rows,
+          .k = sh.k,
+          .offsets = d_offsets,
+          .a = d_a,
+          .a_scales = d_as,
+          .weights = d_w,
+          .expert_stride = w_stride,
+          .codes_offset = 0,
+          .scales_offset = static_cast<std::uint64_t>(w_codes_per_e),
+          .d = d_out,
+          .out_dtype = moe::Nvfp4OutputDtype::kBf16,
+          .scratch = d_scratch};
+      const double mma_us = bench([&] { ASSERT_EQ(moe::RunNvfp4GroupedGemm(mma_args, sms, nullptr), 0); });
+
+      const moe::Nvfp4GroupedGemmGluQuant fused_args{
+          .groups = sh.groups,
+          .slots = slots,
+          .ffn = sh.ffn,
+          .k = sh.k,
+          .offsets = d_offsets,
+          .a = d_a,
+          .a_scales = d_as,
+          .in_row_scales = d_in_rs,
+          .weights = d_w,
+          .expert_stride = w_stride,
+          .codes_offset = 0,
+          .scales_offset = static_cast<std::uint64_t>(w_codes_per_e),
+          .gate_scale = gated ? d_gs : nullptr,
+          .up_scale = d_us,
+          .glu_kind = sh.kind,
+          .out_codes = d_oc,
+          .out_scales = d_os,
+          .out_row_scales = d_ors,
+          .scratch = d_scratch};
+      const double fused_us =
+          bench([&] { ASSERT_EQ(moe::RunNvfp4GroupedGemmGluQuant(fused_args, sms, nullptr), 0); });
+
+      std::cout << std::format("{:5d} | {:15.1f} | {:11.1f} | {:12.1f} | {:8.3f}x | {:8.3f}x\n",
+                               avg_m, cut_us, mma_us, fused_us, cut_us / fused_us,
+                               mma_us / fused_us);
+
+      cudaEventDestroy(ev0);
+      cudaEventDestroy(ev1);
+      cudaFree(d_offsets);
+      cudaFree(d_sf_rows);
+      cudaFree(d_a);
+      cudaFree(d_as);
+      cudaFree(d_in_rs);
+      cudaFree(d_out);
+      cudaFree(d_oc);
+      cudaFree(d_os);
+      cudaFree(d_ors);
+      cudaFree(d_scratch);
+    }
+    cudaFree(d_w);
+    cudaFree(d_gs);
+    cudaFree(d_us);
   }
 }
 

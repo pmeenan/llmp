@@ -314,11 +314,14 @@ Quantized QuantizedOf(void* base, const moe::QuantLayout& q) {
 // cudaMemsetAsync) instead of CUTLASS 128x128x256.
 // Requires experts >= 32 (so small-E unit tests reading swizzled a1 scale
 // atoms stay on CUTLASS) and avg_m_e <= kNvfp4GroupedMmaMaxAvgM.
-// Measured GB10 crossover: on real skewed MoE routing, nvfp4_grouped_mma
-// beats CUTLASS 128x128x256 across avg_m_e <= 64 (by +2% to +8% in isolated
-// GEMM microbenchmarks across Qwen3.8/Gemma4/Nemotron, plus eliminating both
-// per-layer 128-row scale-atom cudaMemsetAsync calls), while CUTLASS wins on
-// heavy skewed prefill chunks (avg_m_e >= 80) where hot experts reach m_e >= 256.
+// Measured GB10 crossover: with fused RunNvfp4GroupedGemmGluQuant (BM=16 for
+// avg_m <= 48, BM=32 for avg_m > 48) eliminating the BF16 [slots, 2*ffn]
+// intermediate DRAM write+read and both per-layer scale-atom cudaMemsetAsync
+// calls, nvfp4_grouped_mma beats CUTLASS 128x128x256 + GluQuantizeRows across
+// avg_m_e <= 64 (and up to 128 on gated Qwen3.8/Gemma4), while CUTLASS wins on
+// heavy skewed prefill chunks (avg_m_e >= 160, e.g. Qwen3.8 8K chunk avg_m=160,
+// Nemotron 4K chunk avg_m=192, Gemma4 4K chunk avg_m=256) where hot experts
+// reach m_e >= 256.
 constexpr std::int64_t kNvfp4GroupedMmaMaxAvgM = 64;
 
 bool UseNvfp4GroupedMma(int experts, int used, int tokens) {
@@ -327,6 +330,14 @@ bool UseNvfp4GroupedMma(int experts, int used, int tokens) {
   }
   const std::int64_t slots = static_cast<std::int64_t>(used) * static_cast<std::int64_t>(tokens);
   return slots <= static_cast<std::int64_t>(experts) * kNvfp4GroupedMmaMaxAvgM;
+}
+
+bool IsNvfp4FusedGateUpGemm(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kMoeGemm ||
+      LlmpOpOf(node->src[0]) != LlmpOp::kMoeQuantize) {
+    return false;
+  }
+  return UseNvfp4GroupedMma(LlmpOpInt(node, 0), LlmpOpInt(node, 1), LlmpOpInt(node, 2));
 }
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
@@ -2515,16 +2526,32 @@ std::expected<std::uint64_t, KernelFailure> PlanMoeGemm(const LaunchContext& lau
   const int experts = LlmpOpInt(node, 0);
   const int used = LlmpOpInt(node, 1);
   const int tokens = LlmpOpInt(node, 2);
-  if (UseNvfp4GroupedMma(experts, used, tokens)) {
-    return static_cast<std::uint64_t>(moe::Nvfp4GroupedGemmScratch(experts, used * tokens));
+  const int slots = used * tokens;
+  std::uint64_t scratch =
+      UseNvfp4GroupedMma(experts, used, tokens)
+          ? static_cast<std::uint64_t>(moe::Nvfp4GroupedGemmScratch(experts, slots))
+          : static_cast<std::uint64_t>(moe::GroupedGemmScratch(experts, device.nsm));
+  if (moe::Nvfp4GroupedMmaAvailable() && experts >= 32 &&
+      LlmpOpOf(node->src[0]) == LlmpOp::kMoeQuantize) {
+    // Gate+up MoeGemm is fused into RunMoeGluQuantize whenever
+    // UseNvfp4GroupedMma is active; always include fused scratch here so
+    // startup pool sizing (at max prefill_chunk) covers smaller chunks too.
+    const std::uint64_t fused_scratch = static_cast<std::uint64_t>(
+        moe::Nvfp4GroupedGemmGluQuantScratch(experts, slots, LlmpOpInt(node, 4), device.nsm));
+    scratch = std::max(scratch, fused_scratch);
   }
-  return static_cast<std::uint64_t>(moe::GroupedGemmScratch(experts, device.nsm));
+  return scratch;
 }
 
 std::expected<void, KernelFailure> RunMoeGemm(LaunchContext& launch, ggml_tensor* node) {
   auto scratch = PlanMoeGemm(launch, node);
   if (!scratch) {
     return std::unexpected(scratch.error());
+  }
+  if (IsNvfp4FusedGateUpGemm(node)) {
+    // Fused into RunMoeGluQuantize (RunNvfp4GroupedGemmGluQuant), skipping the
+    // BF16 [slots, 2*ffn] intermediate DRAM write and read.
+    return {};
   }
   const int sms = ggml_cuda_info().devices[launch.device()].nsm;
   int status = 0;
@@ -2698,6 +2725,83 @@ std::expected<void, KernelFailure> RunNvfp4Gemm(LaunchContext& launch, ggml_tens
 std::expected<void, KernelFailure> RunMoeGluQuantize(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckMoeGluQuantize(node); !checked) {
     return checked;
+  }
+  const ggml_tensor* d1 = node->src[0];
+  if (IsNvfp4FusedGateUpGemm(d1) && d1->src[0] == node->src[1] && d1->src[1] == node->src[2]) {
+    if (auto d1_ok = CheckMoeGemm(d1); !d1_ok) {
+      return d1_ok;
+    }
+    const auto& device = ggml_cuda_info().devices[launch.device()];
+    if (device.cc != GGML_CUDA_CC_DGX_SPARK || !moe::GroupedGemmAvailable()) {
+      return Refused("the NVFP4 grouped GEMM runs on a compute capability 12.1 device only");
+    }
+    const int experts = LlmpOpInt(node, 0);
+    const int used = LlmpOpInt(node, 1);
+    const int tokens = LlmpOpInt(node, 2);
+    const int ffn = LlmpOpInt(node, 3);
+    const int slots = used * tokens;
+    const std::uint64_t scratch = static_cast<std::uint64_t>(
+        moe::Nvfp4GroupedGemmGluQuantScratch(experts, slots, ffn, device.nsm));
+    int status = 0;
+    auto ran = launch.Run(base::Bytes(scratch), [&](ggml_backend_cuda_context& context) {
+      ggml_cuda_pool_alloc<std::uint8_t> pool(context.pool(), scratch);
+      const Route r = RouteOf(node->src[2]);
+      const auto slots_u = static_cast<std::uint64_t>(slots);
+      const auto experts_u = static_cast<std::uint64_t>(experts);
+      const moe::QuantLayout q{
+          .k = static_cast<std::uint64_t>(ffn), .slots = slots_u, .experts = experts_u};
+      const moe::QuantLayout in{.k = static_cast<std::uint64_t>(LlmpOpInt(node->src[1], 3)),
+                                .slots = slots_u,
+                                .experts = experts_u};
+      const Quantized out = QuantizedOf(node->data, q);
+      const Quantized a = QuantizedOf(node->src[1]->data, in);
+      const ggml_tensor* weights = d1->src[2];
+      const ggml_tensor* weight_scales = d1->src[3];
+      const moe::Nvfp4GroupedGemmGluQuant gemm{
+          .groups = r.experts,
+          .slots = slots,
+          .ffn = ffn,
+          .k = LlmpOpInt(d1, 3),
+          .offsets = r.offsets,
+          .token = r.token,
+          .position = r.position,
+          .used = r.used,
+          .a = a.codes,
+          .a_scales = a.scales,
+          .in_row_scales = a.row_scales,
+          .weights = weights->data,
+          .expert_stride = weights->nb[1],
+          .codes_offset = static_cast<std::uint64_t>(LlmpOpInt(d1, 5)),
+          .scales_offset = static_cast<std::uint64_t>(LlmpOpInt(d1, 6)),
+          .b_scales = weight_scales != nullptr ? weight_scales->data : nullptr,
+          .b_scales_stride = weight_scales != nullptr ? weight_scales->nb[1] : 0,
+          .gate_scale = static_cast<const float*>(node->src[3]->data),
+          .up_scale = static_cast<const float*>(node->src[4]->data),
+          .slot_weights =
+              node->src[5] != nullptr ? static_cast<const float*>(node->src[5]->data) : nullptr,
+          .gate_cap = LlmpOpFloat(node, 4),
+          .up_cap = LlmpOpFloat(node, 5),
+          .glu_kind = static_cast<moe::Nvfp4GluKind>(LlmpOpInt(node, 6)),
+          .out_codes = out.codes,
+          .out_scales = out.scales,
+          .out_row_scales = out.row_scales,
+          .scratch = pool.get()};
+      status = moe::RunNvfp4GroupedGemmGluQuant(gemm, device.nsm, context.stream());
+      if (status < 0) {
+        const std::string what = std::format(
+            "the fused NVFP4 grouped MMA GLU+quant failed after queuing (status {})", -status);
+        ggml_cuda_error("moe::RunNvfp4GroupedGemmGluQuant", __func__, __FILE__, __LINE__,
+                        what.c_str());
+      }
+    });
+    if (!ran) {
+      return ran;
+    }
+    if (status > 0) {
+      return Refused(
+          std::format("fused NVFP4 grouped MMA GLU+quant refused (status {})", status));
+    }
+    return {};
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const Route r = RouteOf(node->src[2]);

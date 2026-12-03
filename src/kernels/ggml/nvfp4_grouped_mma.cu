@@ -605,13 +605,12 @@ __launch_bounds__(kThreads, kMinBlocks) __global__
 #endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 }
 
-// Stage SMEM layout for fused Gate+Up GLU+Quant kernel (kBM=16, kBN_half=64).
-// For kRelu2: only up (64 weight rows) + 1 scale atom (2048 B).
-// For gated GLU: gate (64 rows) + up (64 rows) + 2 scale atoms (4096 B).
-template <bool kGated>
+// Stage SMEM layout for fused Gate+Up GLU+Quant kernel.
+// For kRelu2 (!kGated): kBNHalf=128 (full 128-row tile, 1 scale atom = 2048 B).
+// For gated GLU (kGated): gate (64 rows) + up (64 rows) + 2 scale atoms (4096 B).
+template <bool kGated, int kBM>
 struct GluStageLayout {
-  static constexpr int kBM = 16;
-  static constexpr int kBNHalf = 64;
+  static constexpr int kBNHalf = kGated ? 64 : 128;
   static constexpr int kWTotalRows = kGated ? (2 * kBNHalf) : kBNHalf;
   static constexpr std::size_t kWCodeBytes = static_cast<std::size_t>(kWTotalRows) * kBKBytes;
   static constexpr std::size_t kWScaleBytes =
@@ -624,7 +623,7 @@ struct GluStageLayout {
   static constexpr std::size_t kStageBytes = kAScaleOff + kAScaleBytes;
 };
 
-template <bool kGated>
+template <bool kGated, int kBM>
 __launch_bounds__(kThreads, 2) __global__
     void Nvfp4GroupedGemmGluQuantKernel(
         const std::int32_t* __restrict__ total_m_tiles_ptr, const MTileDesc* __restrict__ worklist,
@@ -638,12 +637,12 @@ __launch_bounds__(kThreads, 2) __global__
         std::uint8_t* __restrict__ out_codes, std::uint8_t* __restrict__ out_scales,
         float* __restrict__ out_row_scales, float* __restrict__ cta_y_buf, int ffn, int k) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  using Layout = GluStageLayout<kGated>;
-  constexpr int kBM = Layout::kBM;          // 16
-  constexpr int kBNHalf = Layout::kBNHalf;  // 64
+  using Layout = GluStageLayout<kGated, kBM>;
+  constexpr int kBNHalf = Layout::kBNHalf;  // 64 (gated) or 128 (relu2)
   constexpr int kStages = 2;
-  constexpr int kWarpsN = 4;  // 16 rows per warp (1 m16 tile of gate + 1 m16 tile of up)
-  // 2 warps along M (8 slots per warp = 1 n8 tile).
+  constexpr int kWarpsN = 4;
+  constexpr int kMSub = kBM / 16;          // 1 (BM=16) or 2 (BM=32)
+  constexpr int kNSub = kGated ? 1 : 2;    // 1 m16 gate + 1 m16 up, or 2 m16 up
 
   extern __shared__ std::uint8_t smem_raw[];
   __shared__ float s_g[kBM];
@@ -661,8 +660,8 @@ __launch_bounds__(kThreads, 2) __global__
   const int l = lane & 3;
   const int warp_n = warp_id % kWarpsN;
   const int warp_m = warp_id / kWarpsN;
-  const int warp_n0 = warp_n * 16;
-  const int warp_m0 = warp_m * 8;
+  const int warp_n0 = warp_n * (16 * kNSub);
+  const int warp_m0 = warp_m * (8 * kMSub);
 
   const int k_code_bytes = k >> 1;
   const int k_atoms = k >> 6;
@@ -738,10 +737,10 @@ __launch_bounds__(kThreads, 2) __global__
         const int k_byte0 = k_stage * kBKBytes;
         const int valid_k_bytes = valid_k_steps * 32;
 
-        // First 64 rows (gate for gated, up for relu2)
-        constexpr int kHalfU4 = kBNHalf * kBKU4;  // 512
+        // First half (64 rows of gate if gated, or 128 rows of up if ungated).
+        constexpr int kFirstU4 = kBNHalf * kBKU4;  // 512 (gated) or 1024 (ungated)
 #pragma unroll
-        for (int idx = tid; idx < kHalfU4; idx += kThreads) {
+        for (int idx = tid; idx < kFirstU4; idx += kThreads) {
           const int r = idx >> 3;
           const int c = idx & 7;
           const int c_swiz = c ^ (r & 7);
@@ -760,7 +759,7 @@ __launch_bounds__(kThreads, 2) __global__
         if constexpr (kGated) {
           std::uint8_t* const smem_wc_u = smem_wc + (kBNHalf * kBKBytes);
 #pragma unroll
-          for (int idx = tid; idx < kHalfU4; idx += kThreads) {
+          for (int idx = tid; idx < kFirstU4; idx += kThreads) {
             const int r = idx >> 3;
             const int c = idx & 7;
             const int c_swiz = c ^ (r & 7);
@@ -815,7 +814,7 @@ __launch_bounds__(kThreads, 2) __global__
           }
         }
 
-        // Activation codes: 16 x 8 uint4 = 128 uint4.
+        // Activation codes: kBM x 8 uint4 (128 for BM=16, 256 for BM=32).
         if (tid < kBM * kBKU4) {
           const int r = tid >> 3;
           const int c = tid & 7;
@@ -833,7 +832,7 @@ __launch_bounds__(kThreads, 2) __global__
           }
         }
 
-        // Linear activation scales: 16 x 4 = 64 uint32_t.
+        // Linear activation scales: kBM x 4 uint32_t (64 for BM=16, 128 for BM=32).
         if (tid < kBM * kKSteps) {
           const int r = tid >> 2;
           const int s = tid & 3;
@@ -856,8 +855,8 @@ __launch_bounds__(kThreads, 2) __global__
         issue_stage(s, s);
       }
 
-      float acc_g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      float acc_u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float acc_g[kNSub][kMSub][4] = {};
+      float acc_u[kMSub][4] = {};
 
       for (int k_stage = 0; k_stage < num_k_stages; ++k_stage) {
         const int next_stage = k_stage + (kStages - 1);
@@ -887,31 +886,48 @@ __launch_bounds__(kThreads, 2) __global__
           const int c0_swiz = c0 ^ g;
           const int c1_swiz = c1 ^ g;
 
-          const int m0 = warp_m0 + g;
-          const uint32_t b0 = smem_ac[(m0 * 32) + (c0_swiz * 4) + l];
-          const uint32_t b1 = smem_ac[(m0 * 32) + (c1_swiz * 4) + l];
-          const uint32_t sfb = smem_as[(m0 * kKSteps) + ks];
+          uint32_t b0[kMSub];
+          uint32_t b1[kMSub];
+          uint32_t sfb[kMSub];
+#pragma unroll
+          for (int ms = 0; ms < kMSub; ++ms) {
+            const int m0 = warp_m0 + (ms * 8) + g;
+            b0[ms] = smem_ac[(m0 * 32) + (c0_swiz * 4) + l];
+            b1[ms] = smem_ac[(m0 * 32) + (c1_swiz * 4) + l];
+            sfb[ms] = smem_as[(m0 * kKSteps) + ks];
+          }
 
-          const int r0 = warp_n0 + g;
-          const int r8 = r0 + 8;
-          const int rsc_g = atom_off_g + warp_n0 + g + ((lane & 1) * 8);
-          const uint32_t ga0 = smem_wc[(r0 * 32) + (c0_swiz * 4) + l];
-          const uint32_t ga1 = smem_wc[(r8 * 32) + (c0_swiz * 4) + l];
-          const uint32_t ga2 = smem_wc[(r0 * 32) + (c1_swiz * 4) + l];
-          const uint32_t ga3 = smem_wc[(r8 * 32) + (c1_swiz * 4) + l];
-          const uint32_t sfa_g = smem_ws[(ks * 128) + ((rsc_g & 31) * 4) + ((rsc_g >> 5) & 3)];
-          MmaNvfp4(acc_g, ga0, ga1, ga2, ga3, b0, b1, sfa_g, sfb);
+#pragma unroll
+          for (int ns = 0; ns < kNSub; ++ns) {
+            const int r0 = warp_n0 + (ns * 16) + g;
+            const int r8 = r0 + 8;
+            const int rsc_g = atom_off_g + warp_n0 + (ns * 16) + g + ((lane & 1) * 8);
+            const uint32_t ga0 = smem_wc[(r0 * 32) + (c0_swiz * 4) + l];
+            const uint32_t ga1 = smem_wc[(r8 * 32) + (c0_swiz * 4) + l];
+            const uint32_t ga2 = smem_wc[(r0 * 32) + (c1_swiz * 4) + l];
+            const uint32_t ga3 = smem_wc[(r8 * 32) + (c1_swiz * 4) + l];
+            const uint32_t sfa_g = smem_ws[(ks * 128) + ((rsc_g & 31) * 4) + ((rsc_g >> 5) & 3)];
+#pragma unroll
+            for (int ms = 0; ms < kMSub; ++ms) {
+              MmaNvfp4(acc_g[ns][ms], ga0, ga1, ga2, ga3, b0[ms], b1[ms], sfa_g, sfb[ms]);
+            }
+          }
 
           if constexpr (kGated) {
             const auto* const smem_wc_u = smem_wc + (kBNHalf * 32);
             const auto* const smem_ws_u = smem_ws + 512;
+            const int r0 = warp_n0 + g;
+            const int r8 = r0 + 8;
             const int rsc_u = atom_off_u + warp_n0 + g + ((lane & 1) * 8);
             const uint32_t ua0 = smem_wc_u[(r0 * 32) + (c0_swiz * 4) + l];
             const uint32_t ua1 = smem_wc_u[(r8 * 32) + (c0_swiz * 4) + l];
             const uint32_t ua2 = smem_wc_u[(r0 * 32) + (c1_swiz * 4) + l];
             const uint32_t ua3 = smem_wc_u[(r8 * 32) + (c1_swiz * 4) + l];
             const uint32_t sfa_u = smem_ws_u[(ks * 128) + ((rsc_u & 31) * 4) + ((rsc_u >> 5) & 3)];
-            MmaNvfp4(acc_u, ua0, ua1, ua2, ua3, b0, b1, sfa_u, sfb);
+#pragma unroll
+            for (int ms = 0; ms < kMSub; ++ms) {
+              MmaNvfp4(acc_u[ms], ua0, ua1, ua2, ua3, b0[ms], b1[ms], sfa_u, sfb[ms]);
+            }
           }
         }
         // Ensure all warps finish reading this SMEM stage before the next
@@ -919,53 +935,74 @@ __launch_bounds__(kThreads, 2) __global__
         __syncthreads();
       }
 
-      // Compute GLU in registers and stage into SMEM [kBM, 64] -> coalesced write to y_tile.
+      // Compute GLU in registers and stage into SMEM [kBM, kBNHalf] -> coalesced write to y_tile.
+      // Round GEMM accumulators through BF16 before GLU to match the unfused
+      // BF16 intermediate path (keeping C1 fused vs C4 CUTLASS greedy-consistent).
       auto eval_act = [&](float gv, float uv, float row_g) -> float {
+        const float g_bf = __bfloat162float(__float2bfloat16(gv));
         if constexpr (!kGated) {
-          const float r = fmaxf((gv * row_g) * us, 0.0f);
+          const float r = fmaxf((g_bf * row_g) * us, 0.0f);
           return r * r;
-        } else if (glu_kind == static_cast<int>(Nvfp4GluKind::kGeGluTanh)) {
-          return GeluTanh((gv * row_g) * gs) * ((uv * row_g) * us);
-        } else if (gate_cap > 0.0f) {
-          const float gate = (gv * row_g) * gs;
-          const float up = (uv * row_g) * us;
-          return (gate_cap * tanhf(gate * inv_gc) * Sigmoid(gate)) * (up_cap * tanhf(up * inv_uc));
         } else {
-          return Silu((gv * row_g) * gs) * ((uv * row_g) * us);
+          const float u_bf = __bfloat162float(__float2bfloat16(uv));
+          if (glu_kind == static_cast<int>(Nvfp4GluKind::kGeGluTanh)) {
+            return GeluTanh((g_bf * row_g) * gs) * ((u_bf * row_g) * us);
+          } else if (gate_cap > 0.0f) {
+            const float gate = (g_bf * row_g) * gs;
+            const float up = (u_bf * row_g) * us;
+            return (gate_cap * tanhf(gate * inv_gc) * Sigmoid(gate)) *
+                   (up_cap * tanhf(up * inv_uc));
+          } else {
+            return Silu((g_bf * row_g) * gs) * ((u_bf * row_g) * us);
+          }
         }
       };
 
       __syncthreads();
       constexpr int kEpiStride = kBNHalf + 4;
       auto* const smem_y = reinterpret_cast<float*>(smem_raw);
-      const int col0 = warp_n0 + g;
-      const int col8 = col0 + 8;
-      const int r0 = warp_m0 + (2 * l);
-      const int r1 = r0 + 1;
-      smem_y[(r0 * kEpiStride) + col0] = eval_act(acc_g[0], acc_u[0], s_g[r0]);
-      smem_y[(r1 * kEpiStride) + col0] = eval_act(acc_g[1], acc_u[1], s_g[r1]);
-      smem_y[(r0 * kEpiStride) + col8] = eval_act(acc_g[2], acc_u[2], s_g[r0]);
-      smem_y[(r1 * kEpiStride) + col8] = eval_act(acc_g[3], acc_u[3], s_g[r1]);
+#pragma unroll
+      for (int ns = 0; ns < kNSub; ++ns) {
+        const int col0 = warp_n0 + (ns * 16) + g;
+        const int col8 = col0 + 8;
+#pragma unroll
+        for (int ms = 0; ms < kMSub; ++ms) {
+          const int r0 = warp_m0 + (ms * 8) + (2 * l);
+          const int r1 = r0 + 1;
+          const float u0 = kGated ? acc_u[ms][0] : 0.0f;
+          const float u1 = kGated ? acc_u[ms][1] : 0.0f;
+          const float u2 = kGated ? acc_u[ms][2] : 0.0f;
+          const float u3 = kGated ? acc_u[ms][3] : 0.0f;
+          smem_y[(r0 * kEpiStride) + col0] = eval_act(acc_g[ns][ms][0], u0, s_g[r0]);
+          smem_y[(r1 * kEpiStride) + col0] = eval_act(acc_g[ns][ms][1], u1, s_g[r1]);
+          smem_y[(r0 * kEpiStride) + col8] = eval_act(acc_g[ns][ms][2], u2, s_g[r0]);
+          smem_y[(r1 * kEpiStride) + col8] = eval_act(acc_g[ns][ms][3], u3, s_g[r1]);
+        }
+      }
       __syncthreads();
 
       // Write coalesced float4s to y_tile and update per-row amax in SMEM.
-      // 16 rows x 16 float4 = 256 float4 -> 1 thread per float4!
-      const int wr = tid >> 4;
-      const int wc4 = tid & 15;
-      float local_amax = 0.0f;
-      if (wr < row_count && (wc4 * 4) < valid_n) {
-        const float4 yv = *reinterpret_cast<const float4*>(&smem_y[(wr * kEpiStride) + (wc4 * 4)]);
-        *reinterpret_cast<float4*>(y_tile + (static_cast<std::int64_t>(wr) * ffn) + n_base +
-                                   (wc4 * 4)) = yv;
-        local_amax = fmaxf(fmaxf(fabsf(yv.x), fabsf(yv.y)), fmaxf(fabsf(yv.z), fabsf(yv.w)));
-      }
-      // Reduce amax across the 16 lanes of each row (half-warp).
+      constexpr int kF4PerRow = kBNHalf / 4;          // 16 (gated) or 32 (relu2)
+      constexpr int kRowsPerPass = kThreads / kF4PerRow;  // 16 (gated) or 8 (relu2)
+      const int wr_base = tid / kF4PerRow;
+      const int wc4 = tid & (kF4PerRow - 1);
 #pragma unroll
-      for (int off = 8; off > 0; off >>= 1) {
-        local_amax = fmaxf(local_amax, __shfl_xor_sync(0xffffffffu, local_amax, off, 16));
-      }
-      if (wc4 == 0 && wr < row_count) {
-        s_amax[wr] = fmaxf(s_amax[wr], local_amax);
+      for (int pass = 0; pass < kBM / kRowsPerPass; ++pass) {
+        const int wr = (pass * kRowsPerPass) + wr_base;
+        float local_amax = 0.0f;
+        if (wr < row_count && (wc4 * 4) < valid_n) {
+          const float4 yv = *reinterpret_cast<const float4*>(&smem_y[(wr * kEpiStride) + (wc4 * 4)]);
+          *reinterpret_cast<float4*>(y_tile + (static_cast<std::int64_t>(wr) * ffn) + n_base +
+                                     (wc4 * 4)) = yv;
+          local_amax = fmaxf(fmaxf(fabsf(yv.x), fabsf(yv.y)), fmaxf(fabsf(yv.z), fabsf(yv.w)));
+        }
+#pragma unroll
+        for (int off = kF4PerRow / 2; off > 0; off >>= 1) {
+          local_amax = fmaxf(local_amax, __shfl_xor_sync(0xffffffffu, local_amax, off, kF4PerRow));
+        }
+        if (wc4 == 0 && wr < row_count) {
+          s_amax[wr] = fmaxf(s_amax[wr], local_amax);
+        }
       }
       __syncthreads();
     }
@@ -1083,11 +1120,14 @@ std::size_t Nvfp4GroupedGemmScratch(int groups, int slots) {
 }
 
 std::size_t Nvfp4GroupedGemmGluQuantScratch(int groups, int slots, int ffn, int sms) {
-  const int max_m_tiles = MaxMTiles(groups, slots, 16);
+  const int avg_m = groups > 0 ? ((slots + groups - 1) / groups) : 16;
+  const int bm = avg_m > 48 ? 32 : 16;
+  const int max_m_tiles = MaxMTiles(groups, slots, bm);
   const std::size_t worklist_bytes =
       256U + Round256(static_cast<std::size_t>(max_m_tiles) * sizeof(MTileDesc));
   const int grid_x = std::min(max_m_tiles, std::max(1, sms * 2));
-  const std::size_t y_bytes = Round256(static_cast<std::size_t>(grid_x) * 16U *
+  const std::size_t y_bytes = Round256(static_cast<std::size_t>(grid_x) *
+                                       static_cast<std::size_t>(bm) *
                                        static_cast<std::size_t>(std::max(1, ffn)) * sizeof(float));
   return worklist_bytes + y_bytes;
 }
@@ -1177,51 +1217,52 @@ int RunNvfp4GroupedGemmGluQuant(const Nvfp4GroupedGemmGluQuant& gemm, int sms, v
   }
 
   auto* const cuda_stream = static_cast<cudaStream_t>(stream);
+  const int avg_m = (gemm.slots + gemm.groups - 1) / gemm.groups;
+  const int bm = avg_m > 48 ? 32 : 16;
   auto* const base = static_cast<std::uint8_t*>(gemm.scratch);
   auto* const total_m_tiles = reinterpret_cast<std::int32_t*>(base);
   auto* const worklist = reinterpret_cast<MTileDesc*>(base + 256);
-  const int max_m_tiles = MaxMTiles(gemm.groups, gemm.slots, 16);
+  const int max_m_tiles = MaxMTiles(gemm.groups, gemm.slots, bm);
   const std::size_t worklist_bytes =
       256U + Round256(static_cast<std::size_t>(max_m_tiles) * sizeof(MTileDesc));
   auto* const cta_y_buf = reinterpret_cast<float*>(base + worklist_bytes);
 
-  BuildMTileWorklistKernel<<<1, kThreads, 0, cuda_stream>>>(gemm.offsets, gemm.groups, 16,
+  BuildMTileWorklistKernel<<<1, kThreads, 0, cuda_stream>>>(gemm.offsets, gemm.groups, bm,
                                                             total_m_tiles, worklist);
   if (cudaGetLastError() != cudaSuccess) {
     return -1;
   }
 
   const int grid_x = std::min(max_m_tiles, std::max(1, sms * 2));
+  auto launch_glu = [&]<bool kG, int kB>() -> int {
+    constexpr std::size_t kSmem = 2U * GluStageLayout<kG, kB>::kStageBytes;
+    if constexpr (kSmem > 48U * 1024U) {
+      if (cudaFuncSetAttribute(Nvfp4GroupedGemmGluQuantKernel<kG, kB>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(kSmem)) != cudaSuccess) {
+        return -2;
+      }
+    }
+    Nvfp4GroupedGemmGluQuantKernel<kG, kB>
+        <<<static_cast<unsigned>(grid_x), kThreads, kSmem, cuda_stream>>>(
+            total_m_tiles, worklist, gemm.token, gemm.position, gemm.used,
+            static_cast<const std::uint8_t*>(gemm.a),
+            static_cast<const std::uint32_t*>(gemm.a_scales), gemm.in_row_scales,
+            static_cast<const std::uint8_t*>(gemm.weights), gemm.expert_stride, gemm.codes_offset,
+            gemm.scales_offset, static_cast<const std::uint8_t*>(gemm.b_scales),
+            gemm.b_scales_stride, gemm.gate_scale, gemm.up_scale, gemm.slot_weights, gemm.gate_cap,
+            gemm.up_cap, static_cast<int>(gemm.glu_kind),
+            static_cast<std::uint8_t*>(gemm.out_codes),
+            static_cast<std::uint8_t*>(gemm.out_scales), gemm.out_row_scales, cta_y_buf, gemm.ffn,
+            gemm.k);
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
+  };
   if (gated) {
-    constexpr std::size_t kSmem = 2U * GluStageLayout<true>::kStageBytes;
-    Nvfp4GroupedGemmGluQuantKernel<true>
-        <<<static_cast<unsigned>(grid_x), kThreads, kSmem, cuda_stream>>>(
-            total_m_tiles, worklist, gemm.token, gemm.position, gemm.used,
-            static_cast<const std::uint8_t*>(gemm.a),
-            static_cast<const std::uint32_t*>(gemm.a_scales), gemm.in_row_scales,
-            static_cast<const std::uint8_t*>(gemm.weights), gemm.expert_stride, gemm.codes_offset,
-            gemm.scales_offset, static_cast<const std::uint8_t*>(gemm.b_scales),
-            gemm.b_scales_stride, gemm.gate_scale, gemm.up_scale, gemm.slot_weights, gemm.gate_cap,
-            gemm.up_cap, static_cast<int>(gemm.glu_kind),
-            static_cast<std::uint8_t*>(gemm.out_codes),
-            static_cast<std::uint8_t*>(gemm.out_scales), gemm.out_row_scales, cta_y_buf, gemm.ffn,
-            gemm.k);
-  } else {
-    constexpr std::size_t kSmem = 2U * GluStageLayout<false>::kStageBytes;
-    Nvfp4GroupedGemmGluQuantKernel<false>
-        <<<static_cast<unsigned>(grid_x), kThreads, kSmem, cuda_stream>>>(
-            total_m_tiles, worklist, gemm.token, gemm.position, gemm.used,
-            static_cast<const std::uint8_t*>(gemm.a),
-            static_cast<const std::uint32_t*>(gemm.a_scales), gemm.in_row_scales,
-            static_cast<const std::uint8_t*>(gemm.weights), gemm.expert_stride, gemm.codes_offset,
-            gemm.scales_offset, static_cast<const std::uint8_t*>(gemm.b_scales),
-            gemm.b_scales_stride, gemm.gate_scale, gemm.up_scale, gemm.slot_weights, gemm.gate_cap,
-            gemm.up_cap, static_cast<int>(gemm.glu_kind),
-            static_cast<std::uint8_t*>(gemm.out_codes),
-            static_cast<std::uint8_t*>(gemm.out_scales), gemm.out_row_scales, cta_y_buf, gemm.ffn,
-            gemm.k);
+    return bm == 32 ? launch_glu.template operator()<true, 32>()
+                    : launch_glu.template operator()<true, 16>();
   }
-  return cudaGetLastError() == cudaSuccess ? 0 : -2;
+  return bm == 32 ? launch_glu.template operator()<false, 32>()
+                  : launch_glu.template operator()<false, 16>();
 }
 
 }  // namespace llmp::kernels::ggml::moe
