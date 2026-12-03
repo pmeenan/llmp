@@ -171,10 +171,11 @@ inline std::vector<execution::FusionRank> MeasuredFusionRanks() {
       VecQGluRowSm86(Encoding::kQ4_1, 60700, 48720),
       VecQGluRowSm86(Encoding::kQ5_0, 71900, 52910),
       VecQGluRowSm86(Encoding::kQ5_1, 72110, 56430),
-      VecQGluRowSm86(Encoding::kQ8_0, 102560, 75150),
-      VecQGluRowSm86(Encoding::kQ4_K, 51600, 46890),
-      VecQGluRowSm86(Encoding::kQ5_K, 46190, 37380),
-      VecQGluRowSm86(Encoding::kQ6_K, 47230, 42220),
+      // Q4_K, Q5_K and Q6_K dense GLU on sm_86 now use VecQMmaKernel (variant 16),
+      // beating 2x MMVQ + SwiGLU across 2..8 rows; Q8_0 uses unpredicated P=4
+      // warp-rows (variant 8), beating 2x MMVQ + SwiGLU through 4 rows.
+      VecQGluRow(Encoding::kQ8_0, 5, 8, 71650, 52740, 0, "sm_86",
+                 "docs/experiments/m35-devthresh/README.md"),
       VecQGluRowSm86(Encoding::kIQ4_NL, 42420, 31650),
   };
 }
@@ -249,13 +250,14 @@ inline std::vector<execution::DeviceMeasuredRank> MeasuredMmvqRanks() {
                    .params = {}});
   }
   AddMmvqRows(out, format::Encoding::kIQ4_NL, 4, 8);
-  // Q4_K's single column (MMVQ 0.80 of the time there too) stays with
-  // llmp.vecq, as on the GB10, where that column measured slower end to end.
+  // Q4_K, Q5_K and Q6_K on sm_86 now use VecQMmaKernel (variant 16) / unpredicated
+  // warp r2 w4 p4 (variant 8) + VecQSiblings, beating llmp.mmvq.prepared across
+  // 2..8 rows (Q8_0 beats or matches through 4 rows and hands off at 5..8).
   for (const auto encoding :
        {format::Encoding::kQ4_0, format::Encoding::kQ4_1, format::Encoding::kQ5_0,
-        format::Encoding::kQ5_1, format::Encoding::kQ8_0, format::Encoding::kQ4_K,
-        format::Encoding::kQ5_K, format::Encoding::kQ6_K, format::Encoding::kIQ4_NL})
+        format::Encoding::kQ5_1, format::Encoding::kIQ4_NL})
     AddMmvqRows(out, encoding, 2, 8, kMmvqRtx3080Ti);
+  AddMmvqRows(out, format::Encoding::kQ8_0, 5, 8, kMmvqRtx3080Ti);
   return out;
 }
 

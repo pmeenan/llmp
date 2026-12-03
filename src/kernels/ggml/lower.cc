@@ -7387,8 +7387,15 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     // Direct Q8_1 GLU epilogue requires 32 rows/CTA (4x fewer CTAs than VecQKernel's
     // 8 rows/CTA). On GB10, routed nrows < 4096 (e.g. GLM-4.7-Flash ffn=1536) loses
     // ~3% at C2/C4 from reduced CTA parallelism, so only auto-fuse when nrows >= 4096.
+    // Keep dense multi-token K-quant GLU on VecQMmaKernel (variant 16, 1.6-1.8x faster
+    // than VecQGluQ8Kernel on sm_86 and sm_121a) + standalone llmp.q8_1.
+    const bool dense_kquant_mma_glu =
+        impl.name == "llmp.vecq.glu" && want.size() == 1 && LlmpOpInt(want[0], 0) >= 2 &&
+        want[0]->src[0] != nullptr &&
+        (want[0]->src[0]->type == GGML_TYPE_Q4_K || want[0]->src[0]->type == GGML_TYPE_Q5_K ||
+         want[0]->src[0]->type == GGML_TYPE_Q6_K);
     if ((impl.name == "llmp.vecq.glu" || impl.name == "llmp.vecq.experts_glu") &&
-        want.size() == 1 && want[0]->ne[0] >= 4096) {
+        !dense_kquant_mma_glu && want.size() == 1 && want[0]->ne[0] >= 4096) {
       if (const auto next = next_real(i);
           next && registry_.at(plan_.steps[*next].implementation).name == kQuantizeQ8Name &&
           wanted[*next].size() == 1 && dead_tensor(want[0], wanted[*next][0]) &&

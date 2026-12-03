@@ -149,13 +149,10 @@ bool SplitGluBand(llmp::format::Encoding e, std::uint64_t rows, std::uint64_t ou
   }
 }
 
-// The RTX 3080 Ti's fusion rows (DevThresh, MeasuredFusionRanks'
-// VecQGluRowSm86): the decomposition won at 2 to 8 columns, any width, for
-// the encodings whose products take GGML's MMVQ there.
+// The RTX 3080 Ti's fusion rows (MeasuredFusionRanks): Q4_K and Q6_K keep
+// fused VecQMmaKernel across 2..8 rows, while Q8_0 splits at 5..8 rows.
 bool Sm86SplitGluBand(llmp::format::Encoding e, std::uint64_t rows) {
-  using llmp::format::Encoding;
-  const bool listed = e == Encoding::kQ6_K || e == Encoding::kQ8_0 || e == Encoding::kQ4_K;
-  return listed && rows >= 2 && rows <= 8;
+  return e == llmp::format::Encoding::kQ8_0 && rows >= 5 && rows <= 8;
 }
 
 std::optional<llmp::format::Encoding> EncodingOf(ggml_type type) {

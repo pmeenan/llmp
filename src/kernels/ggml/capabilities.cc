@@ -1016,9 +1016,9 @@ bool Routed(const ex::CapabilityQuery& q) {
 // single weight pass through 16 rows).
 bool UsesWideQ6KMma(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
-  return !q.row_invariant && q.device_class == "sm_121" && w != nullptr &&
-         w->encoding == Encoding::kQ6_K && q.rows >= 2 && q.rows <= 16 && q.n >= 32768 &&
-         (q.n % 16) == 0 && q.k <= 8192;
+  return !q.row_invariant && (q.device_class == "sm_121" || q.device_class == "sm_86") &&
+         w != nullptr && w->encoding == Encoding::kQ6_K && q.rows >= 2 && q.rows <= 16 &&
+         q.n >= 32768 && (q.n % 16) == 0 && q.k <= 8192;
 }
 
 bool AcceptsMmvq(const ex::CapabilityQuery& q) {

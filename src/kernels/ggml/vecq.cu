@@ -288,7 +288,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     const float dw = __half2float(bq2->d);
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         const block_q8_1* b8 = &y[j][kby] + (kqs / 2);
         int sumi0 = 0;
         int sumi1 = 0;
@@ -329,7 +329,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     const float dw = __half2float(bq3->d);
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         const block_q8_1* b8 = &y[j][kby] + (kqs / 2);
         int sumi = 0;
 #pragma unroll
@@ -369,7 +369,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     }
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         const block_q8_1* b8 = &y[j][kby] + (kqs / 2);
         int sumi0 = 0;
         int sumi1 = 0;
@@ -416,7 +416,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     }
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         const block_q8_1* b8 = &y[j][kby] + (kqs / 2);
         int sumi = 0;
 #pragma unroll
@@ -441,7 +441,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     const auto scale = b->d;
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         const auto* b8 = &y[j][kby];
         int u[2 * VDR_Q4_0_Q8_1_MMVQ];
 #pragma unroll
@@ -464,7 +464,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     const auto scale = b->dm;
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         const auto* b8 = &y[j][kby];
         int u[2 * VDR_Q4_1_Q8_1_MMVQ];
 #pragma unroll
@@ -489,7 +489,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     const auto scale = b->d;
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         const auto* b8 = &y[j][kby];
         int u[2 * VDR_Q5_0_Q8_1_MMVQ];
 #pragma unroll
@@ -531,7 +531,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     const half2 dm = b->dm;
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         const auto* b8 = &y[j][kby];
         int sumi = 0;
 #pragma unroll
@@ -562,7 +562,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     const float dw = __half2float(b->d);
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         const auto* b8 = &y[j][kby];
         const int* q8 = reinterpret_cast<const int*>(b8->qs) + kqs;
         int sumi = 0;
@@ -590,7 +590,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
         kColdWeights ? __half2float(LoadHalfCold(&bq8_0->d, l2_policy)) : float(bq8_0->d);
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         const block_q8_1* b8 = &y[j][kby];
         int sumi = 0;
 #pragma unroll
@@ -611,7 +611,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     const float e = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f;
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         const block_q8_1* b8 = &y[j][kby];
         const int* q8 = reinterpret_cast<const int*>(b8->qs) + kqs;
         int sumi = 0;
@@ -648,7 +648,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     const half2 dm = bq4_K->dm;
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         int u[2 * QR4_K];
         float d8[QR4_K];
 #pragma unroll
@@ -691,7 +691,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     const half2 dm = bq5_K->dm;
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         int u[2 * QR5_K];
         float d8[QR5_K];
 #pragma unroll
@@ -733,7 +733,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     const float d6 = __half2float(kColdWeights ? LoadHalfCold(&bq6_K->d, l2_policy) : bq6_K->d);
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         int u[VDR_Q6_K_Q8_1_MMVQ * QR6_K];
         float d8[QR6_K];
 #pragma unroll
@@ -799,7 +799,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
       }
 #pragma unroll
       for (int j = 0; j < P; ++j) {
-        if (j < m) {
+        if (P <= 4 || j < m) {
           float sumf_d = 0.0f;
           float sumf_m = 0.0f;
 #pragma unroll
@@ -875,7 +875,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
       }
 #pragma unroll
       for (int j = 0; j < P; ++j) {
-        if (j < m) {
+        if (P <= 4 || j < m) {
           float sumf = 0.0f;
 #pragma unroll
           for (int ii = 0; ii < QR3_K; ++ii) {
@@ -930,7 +930,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
       }
 #pragma unroll
       for (int j = 0; j < P; ++j) {
-        if (j < m) {
+        if (P <= 4 || j < m) {
           const block_q8_1* b8 = &y[j][kby] + (kqs / 2);
           int sumi = 0;
 #pragma unroll
@@ -948,7 +948,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     constexpr VecDot dot = DotOf(type);
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      if (j < m) {
+      if (P <= 4 || j < m) {
         acc[j][i] += dot(vx, &y[j][kby], kbx, kqs);
       }
     }
@@ -1329,9 +1329,8 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
 // SMEM slots, and packs block_q8_1 directly via warp_reduce_max / warp_reduce_sum
 // (bit-exact with quantize_q8_1), eliminating both the F32 intermediate DRAM
 // round-trip and standalone QuantizeQ8_1 launch.
-template <ggml_type type>
+template <ggml_type type, int P>
 __launch_bounds__(128, 2) __global__ void VecQGluQ8Kernel(const VecQDesc a) {
-  constexpr int P = 4;
   constexpr int qk = ggml_cuda_type_traits<type>::qk;
   constexpr int qi = ggml_cuda_type_traits<type>::qi;
   constexpr int vdr = VdrOf(type);
@@ -1473,7 +1472,7 @@ __launch_bounds__(128, 2) __global__ void VecQGluQ8Kernel(const VecQDesc a) {
   const int blocks_per_row = a.ncols_x / qk;
   const int expert_offset = expert * a.stride_expert;
 
-  if (n == 1) {
+  if constexpr (P == 1) {
     const int pr0 = pairs[0];
     const block_q8_1* y1[1] = {ybase + ((pr0 >> 8) * a.y_token) + ((pr0 & 0xff) * a.y_slot)};
     for (int rc = 0; rc < 4; ++rc) {
@@ -1530,56 +1529,47 @@ __launch_bounds__(128, 2) __global__ void VecQGluQ8Kernel(const VecQDesc a) {
       emit_q8_row(0, pr0);
     }
     return;
-  }
-
-  for (int p = 0; p < n; p += P) {
-    const int m = min(P, n - p);
-    const block_q8_1* y[P];
+  } else {
+    if (n == 1) {
+      const int pr0 = pairs[0];
+      const block_q8_1* y1[1] = {ybase + ((pr0 >> 8) * a.y_token) + ((pr0 & 0xff) * a.y_slot)};
+      for (int rc = 0; rc < 4; ++rc) {
+        const int row0 = warp_row0 + (rc * 2);
+        const int kbx_offset = expert_offset + (row0 * a.stride_row);
+        float tmp1[1][2] = {};
+        float tmpg1[1][2] = {};
+        for (int kbx = lane / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
+          const int kby = kbx * (qk / QK8_1);
+          const int kqs = vdr * (lane % (qi / vdr));
+          if constexpr (PrefetchesOnDevice(type)) {
+            constexpr int kAheadIters = ShortWarpPrefetch(type) ? 1 : 2;
+            const int ahead = kbx + (kAheadIters * blocks_per_iter);
+            if (ahead < blocks_per_row) {
+              const std::size_t lane_off =
+                  ShortWarpPrefetch(type) ? static_cast<std::size_t>(kqs) * 4U : 0U;
 #pragma unroll
-    for (int j = 0; j < P; ++j) {
-      const int pr = pairs[p + (j < m ? j : 0)];
-      y[j] = ybase + ((pr >> 8) * a.y_token) + ((pr & 0xff) * a.y_slot);
-    }
-    for (int rc = 0; rc < 4; ++rc) {
-      const int row0 = warp_row0 + (rc * 2);
-      const int kbx_offset = expert_offset + (row0 * a.stride_row);
-      float tmp[P][2] = {};
-      float tmpg[P][2] = {};
-      for (int kbx = lane / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
-        const int kby = kbx * (qk / QK8_1);
-        const int kqs = vdr * (lane % (qi / vdr));
-        if constexpr (PrefetchesOnDevice(type)) {
-          constexpr int kAheadIters = ShortWarpPrefetch(type) ? 1 : 2;
-          const int ahead = kbx + (kAheadIters * blocks_per_iter);
-          if (ahead < blocks_per_row) {
-            const std::size_t lane_off =
-                ShortWarpPrefetch(type) ? static_cast<std::size_t>(kqs) * 4U : 0U;
-#pragma unroll
-            for (int i = 0; i < 2; ++i) {
-              const std::size_t at =
-                  (static_cast<std::size_t>(kbx_offset + (i * a.stride_row) + ahead) *
-                   ggml_cuda_type_traits<type>::bs) +
-                  lane_off;
-              asm volatile("prefetch.global.L2 [%0];" ::"l"(wbase + at));
-              asm volatile("prefetch.global.L2 [%0];" ::"l"(gbase + at));
+              for (int i = 0; i < 2; ++i) {
+                const std::size_t at =
+                    (static_cast<std::size_t>(kbx_offset + (i * a.stride_row) + ahead) *
+                     ggml_cuda_type_traits<type>::bs) +
+                    lane_off;
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(wbase + at));
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(gbase + at));
+              }
             }
+          }
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            DotMulti<type, 1, 2, false>(wbase, y1, kby, kbx_offset + (i * a.stride_row) + kbx, kqs,
+                                        1, tmp1, i, 0ULL);
+            DotMulti<type, 1, 2, false>(gbase, y1, kby, kbx_offset + (i * a.stride_row) + kbx, kqs,
+                                        1, tmpg1, i, 0ULL);
           }
         }
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-          DotMulti<type, P, 2, false>(wbase, y, kby, kbx_offset + (i * a.stride_row) + kbx, kqs, m,
-                                      tmp, i, 0ULL);
-          DotMulti<type, P, 2, false>(gbase, y, kby, kbx_offset + (i * a.stride_row) + kbx, kqs, m,
-                                      tmpg, i, 0ULL);
-        }
-      }
-#pragma unroll
-      for (int j = 0; j < P; ++j) {
-        if (j >= m) continue;
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-          float up = warp_reduce_sum<32>(tmp[j][i]);
-          float gate = warp_reduce_sum<32>(tmpg[j][i]);
+          float up = warp_reduce_sum<32>(tmp1[0][i]);
+          float gate = warp_reduce_sum<32>(tmpg1[0][i]);
           if (lane == i) {
             if (a.w_bias != nullptr) {
               up += a.w_bias[(shared_expert * a.bias_expert) + row0 + i];
@@ -1587,20 +1577,88 @@ __launch_bounds__(128, 2) __global__ void VecQGluQ8Kernel(const VecQDesc a) {
             if (a.g_bias != nullptr) {
               gate += a.g_bias[(shared_expert * a.bias_expert) + row0 + i];
             }
-            glu_vals[j][(warp * 8) + (rc * 2) + i] = Glu(a.glu, gate, up, a.limit);
+            glu_vals[0][(warp * 8) + (rc * 2) + i] = Glu(a.glu, gate, up, a.limit);
           }
         }
       }
-    }
-    __syncthreads();
-    if (p + P >= n) {
-      ggml_cuda_pdl_lc();
-    }
-    if (warp < m) {
-      emit_q8_row(warp, pairs[p + warp]);
-    }
-    if (p + P < n) {
       __syncthreads();
+      ggml_cuda_pdl_lc();
+      if (warp == 0) {
+        emit_q8_row(0, pr0);
+      }
+      return;
+    }
+
+    for (int p = 0; p < n; p += P) {
+      const int m = min(P, n - p);
+      const block_q8_1* y[P];
+#pragma unroll
+      for (int j = 0; j < P; ++j) {
+        const int pr = pairs[p + (j < m ? j : 0)];
+        y[j] = ybase + ((pr >> 8) * a.y_token) + ((pr & 0xff) * a.y_slot);
+      }
+      for (int rc = 0; rc < 4; ++rc) {
+        const int row0 = warp_row0 + (rc * 2);
+        const int kbx_offset = expert_offset + (row0 * a.stride_row);
+        float tmp[P][2] = {};
+        float tmpg[P][2] = {};
+        for (int kbx = lane / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
+          const int kby = kbx * (qk / QK8_1);
+          const int kqs = vdr * (lane % (qi / vdr));
+          if constexpr (PrefetchesOnDevice(type)) {
+            constexpr int kAheadIters = ShortWarpPrefetch(type) ? 1 : 2;
+            const int ahead = kbx + (kAheadIters * blocks_per_iter);
+            if (ahead < blocks_per_row) {
+              const std::size_t lane_off =
+                  ShortWarpPrefetch(type) ? static_cast<std::size_t>(kqs) * 4U : 0U;
+#pragma unroll
+              for (int i = 0; i < 2; ++i) {
+                const std::size_t at =
+                    (static_cast<std::size_t>(kbx_offset + (i * a.stride_row) + ahead) *
+                     ggml_cuda_type_traits<type>::bs) +
+                    lane_off;
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(wbase + at));
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(gbase + at));
+              }
+            }
+          }
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            DotMulti<type, P, 2, false>(wbase, y, kby, kbx_offset + (i * a.stride_row) + kbx, kqs,
+                                        m, tmp, i, 0ULL);
+            DotMulti<type, P, 2, false>(gbase, y, kby, kbx_offset + (i * a.stride_row) + kbx, kqs,
+                                        m, tmpg, i, 0ULL);
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < P; ++j) {
+          if (j >= m) continue;
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            float up = warp_reduce_sum<32>(tmp[j][i]);
+            float gate = warp_reduce_sum<32>(tmpg[j][i]);
+            if (lane == i) {
+              if (a.w_bias != nullptr) {
+                up += a.w_bias[(shared_expert * a.bias_expert) + row0 + i];
+              }
+              if (a.g_bias != nullptr) {
+                gate += a.g_bias[(shared_expert * a.bias_expert) + row0 + i];
+              }
+              glu_vals[j][(warp * 8) + (rc * 2) + i] = Glu(a.glu, gate, up, a.limit);
+            }
+          }
+        }
+      }
+      __syncthreads();
+      if (p + P >= n) {
+        ggml_cuda_pdl_lc();
+      }
+      if (warp < m) {
+        emit_q8_row(warp, pairs[p + warp]);
+      }
+      if (p + P < n) {
+        __syncthreads();
+      }
     }
   }
 }
@@ -1612,7 +1670,11 @@ void LaunchGluQ8Typed(const VecQDesc& d, cudaStream_t stream) {
   const dim3 grid(static_cast<unsigned>(d.nrows / QK8_1), y_grid);
   const dim3 block(32U, 4U);
   const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
-  ggml_cuda_kernel_launch(VecQGluQ8Kernel<type>, params, d);
+  if (d.tokens == 1 && (d.ids == nullptr || d.used == 1)) {
+    ggml_cuda_kernel_launch(VecQGluQ8Kernel<type, 1>, params, d);
+  } else {
+    ggml_cuda_kernel_launch(VecQGluQ8Kernel<type, 4>, params, d);
+  }
 }
 
 // M=16, N=8/16, K=32 INT8 Tensor-Core (mma.sync.aligned.m16n8k32) kernel for
@@ -2583,7 +2645,7 @@ int ScalarMmvqVariant(ggml_type type, const VecQDesc& d) {
 // names: a device class, the product's form, its token count, its weight
 // encodings, whether it has a GLU, its rows' length in 128-lane passes (and
 // whether they are whole 256-value steps) and the output rows it needs.
-enum class SchedDevice : std::uint8_t { kAny, kGb10 };
+enum class SchedDevice : std::uint8_t { kAny, kGb10, kAmperePlus };
 enum class SchedForm : std::uint8_t {
   kDense,    // no ids (one matrix, or grouped matrices)
   kOneSlot,  // dense with one matrix
@@ -2619,25 +2681,45 @@ struct Schedule {
 
 // In order; the last row of each form takes the rest.
 constexpr Schedule kSchedules[] = {
-    // GB10 dense Q4_K / Q5_K / Q6_K at 2..16 tokens (multiples of 16 output rows,
-    // K <= 12288 so each 16-row slab stays <= ~110 KiB in L2): m16n8k32 / m16n8k16
-    // INT8 Tensor-Core kernel with coalesced 128-bit weight loads, prologue linear
+    // Ampere+ (sm_80+, including GB10 and RTX 3080 Ti) dense Q4_K / Q5_K / Q6_K
+    // at 2..16 tokens (multiples of 16 output rows): m16n8k32 / m16n8k16 INT8
+    // Tensor-Core kernel with coalesced 128-bit weight loads, prologue linear
     // L2 prefetch, single weight pass through 16 tokens, and fixed 4-warp
-    // K-reduction order. Small N (< 8192 unfused or < 4096 GLU) falls through to
-    // avoid 16-row CTA wave-tail overhead.
-    {.device = SchedDevice::kGb10,
+    // K-reduction order. Per-device passes/min_rows gating is applied in
+    // DefaultVariant so GB10 thresholds stay unchanged while sm_86 unlocks from
+    // N >= 2048 and K <= 12288.
+    {.device = SchedDevice::kAmperePlus,
      .form = SchedForm::kOneSlot,
      .tokens_min = 2,
      .tokens_max = 16,
      .types = Types({GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}),
-     .passes_max = 6,
+     .passes_max = 8,
      .rows_multiple = 16,
      .variant = 16},
     // Large Q8_0 / Q6_K / Q5_K / Q4_K / Q4_0 single-token dense projections
-    // (e.g. 262K-vocab lm_head): 4 rows per CTA with 4 warps (variant 10:
-    // block r4 w4 p1 + evict_first) cuts CTA count and Q8_1 activation reads
-    // by 4x while preserving the exact 4-warp K-reduction order of variant 0 /
-    // variant 7 / variant 13.
+    // (e.g. 128K-262K-vocab lm_head): on GB10, 4 rows per CTA with 4 warps
+    // (variant 10: block r4 w4 p1 + evict_first) preserves the 4-warp K-reduction
+    // tree; on non-GB10 (e.g. sm_86), warp r4 w2 p1 (variant 5) saturates 842-847
+    // GB/s at t=1 and pairs via FourTokenSibling(5)==12 (warp r4 w2 p4) to hit
+    // 818-825 GB/s at t=4 (vs 522 GB/s for block r4 w4 p4).
+    {.device = SchedDevice::kGb10,
+     .form = SchedForm::kOneSlot,
+     .tokens_max = 1,
+     .types =
+         Types({GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_0}),
+     .glu = SchedGlu::kWithout,
+     .rows_multiple = 4,
+     .rows_min = 65536,
+     .variant = 10},
+    {.device = SchedDevice::kAny,
+     .form = SchedForm::kOneSlot,
+     .tokens_max = 1,
+     .types =
+         Types({GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_0}),
+     .glu = SchedGlu::kWithout,
+     .rows_multiple = 8,
+     .rows_min = 65536,
+     .variant = 5},
     {.device = SchedDevice::kAny,
      .form = SchedForm::kOneSlot,
      .tokens_max = 1,
@@ -2782,30 +2864,36 @@ constexpr Schedule kSchedules[] = {
      .variant = 4},
     {.form = SchedForm::kRouted, .rows_multiple = 2, .variant = 4},
     {.form = SchedForm::kRouted, .variant = 0},
-    // Dense, one token: eight warps a row where four would take many passes
-    // (the K-quants' rows from two).
-    {.tokens_max = 1, .passes_min = 8, .variant = 1},
-    {.tokens_max = 1, .types = kKQuants, .passes_min = 2, .variant = 1},
+    // Dense, one token (non-GB10, e.g. sm_86): four warps/CTA beats eight
+    // warps/CTA by 22-43% on K-quants. warp r2 w4 p1 (variant 4) gives 2x
+    // activation reuse, zero SMEM reduction, and pairs via FourTokenSibling(4)==8
+    // (warp r2 w4 p4) for bit-exact multi-owner C2/C4 decode (614 GB/s on Q6_K
+    // 8192x2048, 729 GB/s on Q8_0 2048x8192 GLU); long-K non-K-quants (e.g. Q8_0
+    // K=8192) split each row across 4 warps (variant 0 -> FourTokenSibling 6).
+    {.tokens_max = 1, .types = kKQuants, .rows_multiple = 8, .variant = 4},
+    {.tokens_max = 1, .passes_max = 2, .rows_multiple = 8, .variant = 4},
+    {.tokens_max = 1, .passes_max = 2, .rows_multiple = 4, .variant = 3},
     {.tokens_max = 1, .variant = 0},
-    // Dense, several tokens: eight warps for the long rows; the Q4_K head a
-    // warp's row for all its tokens; the K-quant GLU four warps for all; the
-    // short Q8_0 rows two rows a block, the tokens in one pass.
-    {.passes_min = 8, .variant = 1},
-    {.types = Types({GGML_TYPE_Q4_K}), .variant = 9},
-    {.types = kKQuants, .glu = SchedGlu::kWith, .variant = 6},
-    {.types = Types({GGML_TYPE_Q8_0}),
-     .passes_min = 1,
-     .passes_max = 1,
-     .rows_multiple = 2,
-     .variant = 7},
-    {.rows_multiple = 2, .variant = 2},
-    {.variant = 0},
+    // Dense, several tokens (non-GB10, e.g. sm_86): always share weight reads
+    // across up to 4 tokens per pass (P=4). warp r2 w4 p4 (variant 8, zero
+    // SMEM reduction, 2x activation reuse across 2 rows/warp) saturates sm_86
+    // GDDR6X (821 GB/s on Q8_0 2048x128256, 614 GB/s on Q6_K 8192x2048);
+    // odd row counts fall back to warp r1 w4 p4 (variant 9) or block r1 w4 p4
+    // (variant 6).
+    {.rows_multiple = 8, .variant = 8},
+    {.rows_multiple = 4, .variant = 9},
+    {.variant = 6},
 };
 
 bool OnGb10() {
   const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
   return GGML_CUDA_CC_IS_NVIDIA(cc) &&
          ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_BLACKWELL;
+}
+
+bool OnAmperePlus() {
+  const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+  return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE;
 }
 
 int DefaultVariant(ggml_type type, const VecQDesc& d) {
@@ -2830,9 +2918,15 @@ int DefaultVariant(ggml_type type, const VecQDesc& d) {
       continue;
     }
     if (r.variant == 16) {
-      const int min_rows = (type == GGML_TYPE_Q6_K)
-                               ? 32768
-                               : ((d.g != nullptr || type == GGML_TYPE_Q5_K) ? 4096 : 8192);
+      if (!gb10) gb10 = OnGb10();
+      if (*gb10 && passes > 6) {
+        continue;
+      }
+      const int min_rows =
+          *gb10 ? ((type == GGML_TYPE_Q6_K)
+                       ? 32768
+                       : ((d.g != nullptr || type == GGML_TYPE_Q5_K) ? 4096 : 8192))
+                : ((type == GGML_TYPE_Q6_K && d.g == nullptr) ? 32768 : 2048);
       const bool aligned =
           (type == GGML_TYPE_Q6_K)
               ? ((reinterpret_cast<std::uintptr_t>(d.w) & 1U) == 0 &&
@@ -2846,6 +2940,8 @@ int DefaultVariant(ggml_type type, const VecQDesc& d) {
     if (r.device == SchedDevice::kGb10) {
       if (!gb10) gb10 = OnGb10();
       if (!*gb10) continue;
+    } else if (r.device == SchedDevice::kAmperePlus) {
+      if (!OnAmperePlus()) continue;
     }
     return r.variant == kScalarMmvq ? ScalarMmvqVariant(type, d) : r.variant;
   }
@@ -3186,7 +3282,7 @@ std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* n
            w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q8_0 ||
            w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q4_1 || w->type == GGML_TYPE_Q5_0 ||
            w->type == GGML_TYPE_Q5_1 || w->type == GGML_TYPE_IQ4_NL);
-      if ((!routed && gate == nullptr) || routed_p4) {
+      if ((!routed && a.w_bias == nullptr && a.g_bias == nullptr) || routed_p4) {
         if (!routed && !grouped && gate == nullptr && a.tokens >= 9 && variant == 0 &&
             (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K ||
              w->type == GGML_TYPE_Q8_0)) {
@@ -3353,6 +3449,55 @@ __launch_bounds__(128, 1) __global__ void VecQSiblingsKernel(const VecQSiblingsD
   VecQSiblingsBody<type, R, P>(wbase, static_cast<const block_q8_1*>(a.y), a.dst[s], a.ncols_x,
                                nrows, stride_row, a.y_token, a.dst_token[s], a.tokens, row0,
                                partial);
+}
+
+template <int R, int P>
+__launch_bounds__(128, 1) __global__ void VecQSiblingsKQuantKernel(const VecQSiblingsDesc a) {
+  __shared__ float partial[3][P][R][32];
+
+  const int bid = static_cast<int>(blockIdx.x);
+  int s = 0;
+  int local_bid = bid;
+  if (bid >= a.block_end[0]) {
+    if (a.n_sibs == 2 || bid < a.block_end[1]) {
+      s = 1;
+      local_bid = bid - a.block_end[0];
+    } else {
+      s = 2;
+      local_bid = bid - a.block_end[1];
+    }
+  }
+  const int row0 = R * local_bid;
+  const auto* wbase = static_cast<const char*>(a.w[s]);
+  const auto* ybase = static_cast<const block_q8_1*>(a.y);
+  float* const dst_base = a.dst[s];
+  const int nrows = a.nrows[s];
+  const int stride_row = a.stride_row[s];
+  const int dst_token = a.dst_token[s];
+  const ggml_type t = a.type[s];
+
+  ggml_cuda_pdl_sync();
+
+  switch (t) {
+    case GGML_TYPE_Q4_K:
+      VecQSiblingsBody<GGML_TYPE_Q4_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_Q5_K:
+      VecQSiblingsBody<GGML_TYPE_Q5_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_Q6_K:
+      VecQSiblingsBody<GGML_TYPE_Q6_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_Q8_0:
+      VecQSiblingsBody<GGML_TYPE_Q8_0, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    default:
+      break;
+  }
 }
 
 template <int R, int P>
@@ -3549,6 +3694,7 @@ std::expected<void, KernelFailure> RunVecQSiblings(LaunchContext& launch,
     d.y_token = static_cast<int>(y_row);
     d.tokens = LlmpOpInt(lead, 0);
     bool homogeneous = true;
+    bool all_kquant_or_q8 = true;
     const ggml_type lead_type = lead->src[0]->type;
     int total_blocks = 0;
     for (std::size_t s = 0; s < nodes.size(); ++s) {
@@ -3561,6 +3707,10 @@ std::expected<void, KernelFailure> RunVecQSiblings(LaunchContext& launch,
       d.dst_token[s] = static_cast<int>(nodes[s]->nb[1] / sizeof(float));
       d.type[s] = w->type;
       if (w->type != lead_type) homogeneous = false;
+      if (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K && w->type != GGML_TYPE_Q6_K &&
+          w->type != GGML_TYPE_Q8_0) {
+        all_kquant_or_q8 = false;
+      }
       total_blocks += (d.nrows[s] + kRowsPerBlock - 1) / kRowsPerBlock;
       d.block_end[s] = total_blocks;
     }
@@ -3574,6 +3724,12 @@ std::expected<void, KernelFailure> RunVecQSiblings(LaunchContext& launch,
       if (!ok) {
         ggml_cuda_error("LaunchVecQSiblings", __func__, __FILE__, __LINE__,
                         "llmp.vecq.siblings refused a weight type its check admitted");
+      }
+    } else if (all_kquant_or_q8) {
+      if (d.tokens == 1) {
+        ggml_cuda_kernel_launch(VecQSiblingsKQuantKernel<kRowsPerBlock, 1>, params, d);
+      } else {
+        ggml_cuda_kernel_launch(VecQSiblingsKQuantKernel<kRowsPerBlock, 4>, params, d);
       }
     } else if (d.tokens == 1) {
       ggml_cuda_kernel_launch(VecQSiblingsMixedKernel<kRowsPerBlock, 1>, params, d);
