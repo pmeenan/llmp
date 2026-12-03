@@ -449,6 +449,15 @@ per D-002/D-009).
         images + proprioception state → continuous action chunks.
       - **Scientific / molecular structure** (e.g., ESM, Boltz): sequence/SMILES
         → `.pdb`/`.cif` 3D coordinates.
+- [ ] **4. Emerging quantization formats (checkpoint audit at M3.8 entry):**
+      - **FITQ (`Morrowmake/fitq`, Fewest-Instruction Trellis Quantization):**
+        audit the open spec, license (D-003/D-017), container layout, C99
+        conformance vectors, and checkpoint ecosystem adoption (e.g.
+        `Morrowmake/...` 2–4 bpw HF checkpoints). If license and ecosystem
+        check out, add native on-chip FITQ import + branchless LUT-free decode
+        kernels (reusing shared trellis/Hadamard tile infrastructure where
+        applicable) and qualify on both GB10 and RTX 3080 Ti against the
+        hardware-roofline floor.
 
 **Exit criteria:**
 
