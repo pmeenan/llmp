@@ -1734,8 +1734,18 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
     if (wave_mode_ && !last) {
       const WaveMode selected = wave_mode_->Choose(width, sampled);
       // A wave that could not be timed (long context) does not explore,
-      // nor does one whose form is forced.
-      if (at >= CalibrationSamples::kShortContext || wave_mode_->forced(width)) {
+      // nor does one whose form is forced. Also defer forced plain-wave
+      // exploration when a shallow drafter (verify_rows_ <= 4, e.g. MTP
+      // depth <= 3) already demonstrates high acceptance (kept >= 1.8 after
+      // kFewSamples waves), avoiding unused plain decode lowering/capture and
+      // wasted plain waves on fresh starts while keeping full protection if
+      // acceptance drops.
+      const bool high_kept_shallow =
+          verify_rows_ <= 4 && selected == WaveMode::kSpeculative &&
+          wave_mode_->seen(width, sampled) >= CalibrationSamples::kFewSamples &&
+          wave_mode_->kept(width, sampled) >= 1.8;
+      if (at >= CalibrationSamples::kShortContext || wave_mode_->forced(width) ||
+          high_kept_shallow) {
         mode = selected;
       } else {
         mode = sampled

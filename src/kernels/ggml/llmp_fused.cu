@@ -3583,12 +3583,18 @@ __global__ void __launch_bounds__(256)
 #endif
 }
 
-// Fast 1-CTA-per-token HcPrep kernel for quant_inject == true, hc == 4, and
-// width <= 4096 (multiple of 4, <= 1024 threads/CTA): 0 cluster barriers,
-// 0 DSMEM reads, v[4]/sums[4]/dots[4], branchless uint16_t 4-bit MLX BF16
-// loads (kMlx4Bf16), and L2 prefetch on norm + inject_q.codes/scales/aux at
-// entry for small token counts (kPrefetch, where weights are L2-cold).
-template <bool kCombine, bool kMlx4Bf16, bool kPrefetch>
+enum class HcFastInject : int {
+  kBf16 = 0,
+  kMlx4Bf16 = 1,
+  kGeneric = 2,
+};
+
+// Fast 1-CTA-per-token HcPrep kernel for hc == 4 and width <= 4096 (multiple of
+// 4, <= 1024 threads/CTA): 0 cluster barriers, 0 DSMEM reads, v[4]/sums[4]/
+// dots[4] in registers (STACK:0), branchless BF16 (kBf16) or 4-bit MLX BF16
+// (kMlx4Bf16) loads, and L2 prefetch on norm + inject weights at entry for
+// small token counts (kPrefetch, where weights are L2-cold).
+template <bool kCombine, HcFastInject kInjectMode, bool kPrefetch>
 __global__ void __launch_bounds__(1024, 1)
     HcPrepFastKernel(const float4* x, const float4* __restrict__ norm, HcInjectDevice inject_q,
                      const float4* out, const float* logits_in, float4* __restrict__ streams,
@@ -3602,9 +3608,9 @@ __global__ void __launch_bounds__(1024, 1)
   const int w4 = width / 4;
   const bool live = c4 < w4;
   const std::int64_t row = t * kHc * w4;
-  // Prefetch norm and quantized inject weights into L2 before reading x when
-  // token count is small (decode, L2-cold). Skip for large prefill grids where
-  // the ~60 KiB weights are already L2-resident across thousands of CTAs.
+  // Prefetch norm and inject weights into L2 before reading x when token count
+  // is small (decode/verify, L2-cold). Skip for large prefill grids where the
+  // weights are already L2-resident across many CTAs.
   if constexpr (kPrefetch) {
     if (live) {
       const int col_base = c4 * 4;
@@ -3613,7 +3619,18 @@ __global__ void __launch_bounds__(1024, 1)
         asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + (static_cast<std::int64_t>(k) * w4) +
                                                       c4));
       }
-      if constexpr (kMlx4Bf16) {
+      if constexpr (kInjectMode == HcFastInject::kBf16) {
+        const auto* bf = reinterpret_cast<const uint2*>(inject_q.codes);
+#pragma unroll
+        for (int m = 0; m < kHc; ++m) {
+#pragma unroll
+          for (int k = 0; k < kHc; ++k) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(
+                bf + (static_cast<std::int64_t>(m) * kHc * w4) +
+                (static_cast<std::int64_t>(k) * w4) + c4));
+          }
+        }
+      } else if constexpr (kInjectMode == HcFastInject::kMlx4Bf16) {
         const bool group_head = (col_base & (inject_q.group - 1)) == 0;
 #pragma unroll
         for (int m = 0; m < kHc; ++m) {
@@ -3698,7 +3715,15 @@ __global__ void __launch_bounds__(1024, 1)
           make_float4(s * v[k].x * w.x, s * v[k].y * w.y, s * v[k].z * w.z, s * v[k].w * w.w);
       normed[row + (static_cast<std::int64_t>(k) * w4) + c4] = ToBf16x4(xn);
       const int col = (k * width) + col_base;
-      if constexpr (kMlx4Bf16) {
+      if constexpr (kInjectMode == HcFastInject::kBf16) {
+        const auto* bf = reinterpret_cast<const uint2*>(inject_q.codes);
+#pragma unroll
+        for (int m = 0; m < kHc; ++m) {
+          const std::int64_t at =
+              (static_cast<std::int64_t>(m) * kHc * w4) + (static_cast<std::int64_t>(k) * w4) + c4;
+          dots[m] += Dot4(xn, Bf16x4(__ldg(bf + at)));
+        }
+      } else if constexpr (kInjectMode == HcFastInject::kMlx4Bf16) {
         const int g = col >> inject_q.group_shift;
         const std::int64_t g2 = static_cast<std::int64_t>(g) * 2;
         const int c_off = col >> 1;
@@ -7524,33 +7549,43 @@ std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor*
     const float eps = LlmpOpFloat(node, 5);
     const float inv_hc = 1.0f / static_cast<float>(hc);
     cudaStream_t s = context.stream();
-    if (quant_inject && l.inject && hc == 4 && width <= 4096 && (width % 4) == 0) {
+    const bool fast_bf16 = !quant_inject && l.inject && inject_q.kind == HcInjectKind::kBf16 &&
+                           hc == 4 && width <= 4096 && (width % 4) == 0;
+    const bool fast_quant = quant_inject && l.inject && hc == 4 && width <= 4096 && (width % 4) == 0;
+    if (fast_bf16 || fast_quant) {
       const auto threads = static_cast<unsigned>(((width / 4) + 31) / 32 * 32);
       const auto grid = static_cast<unsigned>(l.t);
-      const bool mlx4_bf16 = inject_q.kind == HcInjectKind::kAffine && inject_q.bits == 4 &&
-                             !inject_q.zero_point && inject_q.aux != nullptr &&
-                             inject_q.scale_elem == 2 && inject_q.group_shift >= 0;
-      const bool prefetch = (l.t <= kHcPrepClusterTokens);
+      const bool mlx4_bf16 = fast_quant && inject_q.kind == HcInjectKind::kAffine &&
+                             inject_q.bits == 4 && !inject_q.zero_point &&
+                             inject_q.aux != nullptr && inject_q.scale_elem == 2 &&
+                             inject_q.group_shift >= 0;
+      const bool prefetch = (l.t <= 16);
       const auto launch_fast = [&](auto kernel) {
         const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(threads), 0, s);
         ggml_cuda_kernel_launch(kernel, params, x, norm, inject_q, out, logits_in, streams, normed,
                                 logits, width, eps);
       };
       if (l.combine) {
-        if (mlx4_bf16) {
-          prefetch ? launch_fast(HcPrepFastKernel<true, true, true>)
-                   : launch_fast(HcPrepFastKernel<true, true, false>);
+        if (fast_bf16) {
+          prefetch ? launch_fast(HcPrepFastKernel<true, HcFastInject::kBf16, true>)
+                   : launch_fast(HcPrepFastKernel<true, HcFastInject::kBf16, false>);
+        } else if (mlx4_bf16) {
+          prefetch ? launch_fast(HcPrepFastKernel<true, HcFastInject::kMlx4Bf16, true>)
+                   : launch_fast(HcPrepFastKernel<true, HcFastInject::kMlx4Bf16, false>);
         } else {
-          prefetch ? launch_fast(HcPrepFastKernel<true, false, true>)
-                   : launch_fast(HcPrepFastKernel<true, false, false>);
+          prefetch ? launch_fast(HcPrepFastKernel<true, HcFastInject::kGeneric, true>)
+                   : launch_fast(HcPrepFastKernel<true, HcFastInject::kGeneric, false>);
         }
       } else {
-        if (mlx4_bf16) {
-          prefetch ? launch_fast(HcPrepFastKernel<false, true, true>)
-                   : launch_fast(HcPrepFastKernel<false, true, false>);
+        if (fast_bf16) {
+          prefetch ? launch_fast(HcPrepFastKernel<false, HcFastInject::kBf16, true>)
+                   : launch_fast(HcPrepFastKernel<false, HcFastInject::kBf16, false>);
+        } else if (mlx4_bf16) {
+          prefetch ? launch_fast(HcPrepFastKernel<false, HcFastInject::kMlx4Bf16, true>)
+                   : launch_fast(HcPrepFastKernel<false, HcFastInject::kMlx4Bf16, false>);
         } else {
-          prefetch ? launch_fast(HcPrepFastKernel<false, false, true>)
-                   : launch_fast(HcPrepFastKernel<false, false, false>);
+          prefetch ? launch_fast(HcPrepFastKernel<false, HcFastInject::kGeneric, true>)
+                   : launch_fast(HcPrepFastKernel<false, HcFastInject::kGeneric, false>);
         }
       }
       return;
