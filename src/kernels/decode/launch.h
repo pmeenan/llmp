@@ -50,7 +50,8 @@ enum class Template : std::uint8_t {
   kPrepareFp4Rows,     // kFp4Gemm's input quantization alone, shared by sibling products (NV4P)
   kPreparedFp4Gemm,    // kFp4Gemm's GEMM over prepared rows (NV4P)
   kRmsNormPrepareFp4,  // rms_norm_mul + prepare_fp4_rows in one launch (Q27-NV4-BF16)
-  kGroupedGlu,   // kGrouped's pipe over a gate and an up weight, the GLU in its epilogue (Q35FUSE)
+  kGroupedGlu,      // kGrouped's pipe over a gate and an up weight, the GLU in its epilogue (Q35FUSE)
+  kGroupedCombine,  // kGrouped's pipe with weighted scatter-add combine epilogue (M3.7 W16B)
   kVectorQ8,     // decode-shaped (rows <= 16): block-32 INT8 dp4a over Q1_0 / PQ2_0 weights
                  // (F9b-SPEED)
   kVectorGluQ8,  // fused GLU form of kVectorQ8 (F9b-SPEED)
@@ -233,6 +234,17 @@ struct Args {
   // kGroupedGlu (NVFP4 ungated kRelu2): optional per-group F32 scalar scale
   // (length `experts_count`), applied after RowScale and before ReLU^2.
   const float* up_scale = nullptr;
+  // kGroupedCombine: weighted BF16x2 scatter-add into zero-initialized
+  // combine_bf16 [outputs, y_rows] scratch (padded to even stride), then
+  // AffineMoeCombineFinalizeKernel converts to F32 y [outputs, y_rows] and
+  // adds optional combine_shared * sigmoid(combine_shared_gate).
+  // Each sorted pair m maps pair_out[m] -> slot = tok * combine_used + j,
+  // scales by combine_weights[slot], and red.add.bf16x2's into combine_bf16.
+  const float* combine_weights = nullptr;
+  const float* combine_shared = nullptr;
+  const float* combine_shared_gate = nullptr;
+  void* combine_bf16 = nullptr;
+  std::uint32_t combine_used = 0;
   // kVectorGlu: the up weight's input rows (x_stride apart), or null for x.
   const float* x2 = nullptr;
   // kVector and kVectorGlu: the affine products' path, and a forced split-K

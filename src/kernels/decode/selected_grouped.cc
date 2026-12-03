@@ -56,12 +56,14 @@ struct Geometry {
   // Q35-MLX-PF3: BF16 input/output rows for AffineGroupedPipeKernel.
   bool x_bf16 = false;
   bool y_bf16 = false;
+  // M3.7 W16B: fused down + MoeCombine outputs [W, T] F32 instead of [W, U, T].
+  bool combine_y = false;
 };
 // One product's geometry: w [W, N, E], x [W, lanes, T] (flat_x: [W, T]),
-// ids [U, T], y [N, U, T].
+// ids [U, T], y [N, U, T] (combine_y: [N, T] F32).
 std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const SelectedOperand& x_in,
                                          const SelectedOperand& ids, const SelectedOperand& y,
-                                         bool flat_x) {
+                                         bool flat_x, bool combine_y = false) {
   SelectedOperand x = x_in;
   if (flat_x) {
     // Seen as [W, 1, T] (the reshape a MatMulId reads), the same bytes.
@@ -78,7 +80,13 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
   const bool bf16_pipe_dec = dec == DecoderId::kAffineSplit || dec == DecoderId::kNvfp4Split ||
                              dec == DecoderId::kNvfp4Atoms;
   const bool x_bf16 = x.desc.format.encoding == format::Encoding::kBF16 && bf16_pipe_dec;
-  const bool y_bf16 = y.desc.format.encoding == format::Encoding::kBF16 && bf16_pipe_dec;
+  const bool y_bf16 =
+      !combine_y && y.desc.format.encoding == format::Encoding::kBF16 && bf16_pipe_dec;
+  const bool y_shape_ok =
+      combine_y ? (y.desc.ne(0) == f.shape.ne[1] && y.desc.ne(1) == ids.desc.ne(1) &&
+                   y.desc.ne(2) == 1 && y.desc.ne(3) == 1)
+                : (y.desc.ne(0) == f.shape.ne[1] && y.desc.ne(1) == ids.desc.ne(0) &&
+                   y.desc.ne(2) == ids.desc.ne(1) && y.desc.ne(3) == 1);
   if (!w.expert_weight || !w.expert_weight->expert_array || !dec || !format::Validate(f) ||
       w.desc.ne(3) != 1 || x.desc.ne(0) != f.shape.ne[0] ||
       (!y_bf16 && y.desc.format.encoding != format::Encoding::kF32) ||
@@ -91,8 +99,7 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
       ids.desc.nb[1] / sizeof(std::int32_t) > static_cast<std::uint64_t>(INT32_MAX) ||
       ids.desc.ne(0) > ids.desc.nb[1] / sizeof(std::int32_t) ||
       ids.desc.view_offset % sizeof(std::int32_t) != 0 || ids.desc.ne(2) != 1 ||
-      ids.desc.ne(3) != 1 || x.desc.ne(3) != 1 || y.desc.ne(0) != f.shape.ne[1] ||
-      y.desc.ne(1) != ids.desc.ne(0) || y.desc.ne(2) != ids.desc.ne(1) || y.desc.ne(3) != 1 ||
+      ids.desc.ne(3) != 1 || x.desc.ne(3) != 1 || !y_shape_ok ||
       x.desc.ne(2) != ids.desc.ne(1) || !x.parts.empty() || !ids.parts.empty() ||
       !y.parts.empty() || w.parts.size() > format::PartList::kMax ||
       !GroupedRouteBound({f.shape.ne[2], ids.desc.ne(0), ids.desc.ne(1), x.desc.ne(1)}))
@@ -120,7 +127,8 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
              .lanes = x.desc.ne(1),
              .flat_x = flat_x,
              .x_bf16 = x_bf16,
-             .y_bf16 = y_bf16};
+             .y_bf16 = y_bf16,
+             .combine_y = combine_y};
   if (!g.ids) return Reject("missing grouped IDs descriptor");
   const auto ids_facts = g.ids.facts();
   for (std::size_t d = 0; d != g.ids_nb.size(); ++d) {
@@ -135,7 +143,7 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
   for (auto dimension : {f.shape.ne[0], g.tokens, g.lanes})
     if (__builtin_mul_overflow(g.x_bytes, dimension, &g.x_bytes))
       return Reject("grouped input extent overflow");
-  for (auto dimension : {f.shape.ne[1], g.tokens, g.used})
+  for (auto dimension : {f.shape.ne[1], g.tokens, combine_y ? std::uint64_t{1} : g.used})
     if (__builtin_mul_overflow(g.y_bytes, dimension, &g.y_bytes))
       return Reject("grouped output extent overflow");
   if (native)
@@ -206,9 +214,10 @@ std::expected<std::array<PitchedExpertPart, format::PartList::kMax>, Failure> Pa
       (g.x_bf16 && (AddressOf(x) % 16) != 0) || !std::cmp_equal(x.ne[0], g.format.shape.ne[0]) ||
       !std::cmp_equal(x.ne[1], g.flat_x ? g.tokens : g.lanes) ||
       !std::cmp_equal(x.ne[2], g.flat_x ? 1 : g.tokens) || x.ne[3] != 1 ||
-      !std::cmp_equal(y.ne[0], g.format.shape.ne[1]) || !std::cmp_equal(y.ne[1], g.used) ||
-      !std::cmp_equal(y.ne[2], g.tokens) || y.ne[3] != 1 || x.bytes != g.x_bytes ||
-      y.bytes != g.y_bytes)
+      !std::cmp_equal(y.ne[0], g.format.shape.ne[1]) ||
+      !std::cmp_equal(y.ne[1], g.combine_y ? g.tokens : g.used) ||
+      !std::cmp_equal(y.ne[2], g.combine_y ? std::uint64_t{1} : g.tokens) || y.ne[3] != 1 ||
+      x.bytes != g.x_bytes || y.bytes != g.y_bytes)
     return Reject("grouped activation extent changed");
   // No output alias with inputs or any consumed expert interval. Parts may be
   // interleaved views; their mutual validation is BindGroupedInto's exact sweep.
@@ -1023,6 +1032,276 @@ std::expected<GluGeometry, Failure> GluShape(const ir::Node& n,
                      .up_scale = up_scale,
                      .up_scale_bytes = up_scale_bytes};
 }
+// ----------------------------------- resident experts, fused down + combine
+struct CombineGeometry {
+  Geometry base;
+  TensorRef weights;
+  TensorRef shared;
+  TensorRef shared_gate;
+  std::uint64_t weights_bytes = 0;
+  std::uint64_t shared_bytes = 0;
+  std::uint64_t shared_gate_bytes = 0;
+};
+std::expected<void, Failure> CheckCombineExtras(const CombineGeometry& g) {
+  const auto y = g.base.y.facts();
+  const auto overlaps_y = [&](const TensorFacts& t) {
+    return AddressOf(y) < AddressOf(t) + t.bytes && AddressOf(t) < AddressOf(y) + y.bytes;
+  };
+  if (!g.weights) return Reject("grouped combine missing weights descriptor");
+  const auto w = g.weights.facts();
+  if (!w.current || !w.extent || !w.contiguous || !AddressOf(w) || AddressOf(w) % 4 ||
+      w.bytes > UINT64_MAX - AddressOf(w) || w.type != StorageType::kF32 ||
+      !std::cmp_equal(w.ne[0], g.base.used) || !std::cmp_equal(w.ne[1], g.base.tokens) ||
+      w.ne[2] != 1 || w.ne[3] != 1 || w.bytes != g.weights_bytes || overlaps_y(w))
+    return Reject("grouped combine weights binding changed or overlaps output");
+  if (g.shared) {
+    const auto s = g.shared.facts();
+    if (!s.current || !s.extent || !s.contiguous || !AddressOf(s) || AddressOf(s) % 4 ||
+        s.bytes > UINT64_MAX - AddressOf(s) || s.type != StorageType::kF32 ||
+        !std::cmp_equal(s.ne[0], g.base.format.shape.ne[1]) ||
+        !std::cmp_equal(s.ne[1], g.base.tokens) || s.ne[2] != 1 || s.ne[3] != 1 ||
+        s.bytes != g.shared_bytes || overlaps_y(s))
+      return Reject("grouped combine shared binding changed or overlaps output");
+  }
+  if (g.shared_gate) {
+    const auto sg = g.shared_gate.facts();
+    if (!g.shared || !sg.current || !sg.extent || !sg.contiguous || !AddressOf(sg) ||
+        AddressOf(sg) % 4 || sg.bytes > UINT64_MAX - AddressOf(sg) ||
+        sg.type != StorageType::kF32 || sg.ne[0] != 1 ||
+        !std::cmp_equal(sg.ne[1], g.base.tokens) || sg.ne[2] != 1 || sg.ne[3] != 1 ||
+        sg.bytes != g.shared_gate_bytes || overlaps_y(sg))
+      return Reject("grouped combine shared_gate binding changed or overlaps output");
+  }
+  return {};
+}
+class ResidentCombineBoundCall final : public BoundSelectedCall {
+ public:
+  ResidentCombineBoundCall(ResidentRuntime& r, CombineGeometry g, ResidentRoute route,
+                           void* x_bf16_scratch, std::uint64_t x_bf16_bytes, void* combine_bf16)
+      : runtime_(r),
+        geometry_(g),
+        route_(route),
+        x_bf16_scratch_(x_bf16_scratch),
+        x_bf16_bytes_(x_bf16_bytes),
+        combine_bf16_(combine_bf16) {}
+  bool PreservesScratchCache() const override { return true; }
+  std::expected<void, Failure> Run(providers::NativeStream stream) const override {
+    const auto& g = geometry_.base;
+    if (runtime_.failed || !runtime_.OwnsStream(stream))
+      return Reject("resident grouped combine runtime or stream differs");
+    if (auto parts = Parts(g); !parts) return std::unexpected(parts.error());
+    if (auto ok = CheckCombineExtras(geometry_); !ok) return std::unexpected(ok.error());
+    const auto fail = [&](std::string detail) -> std::expected<void, Failure> {
+      runtime_.failed = true;
+      return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = std::move(detail)});
+    };
+    ResidentRoute run_route = route_;
+    const auto& cached = runtime_.cached_route;
+    const bool reuse_route =
+        run_route.per_slot_input && cached.valid && cached.stream == stream.handle &&
+        cached.ids == run_route.ids && cached.ids_stride == run_route.ids_stride &&
+        cached.used == run_route.used && cached.tokens == run_route.tokens &&
+        cached.experts == run_route.experts && cached.groups == run_route.groups &&
+        cached.tile_m == run_route.tile_m && cached.offsets == run_route.offsets &&
+        cached.active_experts == run_route.active_experts &&
+        cached.pair_out == run_route.pair_out && cached.tile_descs == run_route.tile_descs &&
+        cached.tile_count == run_route.tile_count;
+    runtime_.cached_route.valid = false;
+    if (reuse_route) {
+      run_route.pair_rows = run_route.pair_out;
+      if (auto prepared = PrepareResidentDescriptorsOnly(run_route, stream.handle); !prepared)
+        return fail(prepared.error());
+    } else {
+      if (auto prepared = PrepareResidentRoute(run_route, stream.handle); !prepared)
+        return fail(prepared.error());
+    }
+    auto one = g.format;
+    one.shape.rank = 2;
+    one.shape.ne[2] = 1;
+    const auto result = RunGroupedCombine(
+        {.format = one,
+         .experts = run_route.descriptors,
+         .experts_count = run_route.groups,
+         .first = 0,
+         .outputs = g.format.shape.ne[1],
+         .offsets = run_route.offsets,
+         .pair_rows = run_route.pair_rows,
+         .pair_out = run_route.pair_out,
+         .tile_descs = run_route.tile_descs,
+         .tile_count = run_route.tile_count,
+         .tile_m = run_route.tile_m,
+         .pairs = g.tokens * g.used,
+         .x = g.x_bf16 ? nullptr : static_cast<const float*>(DataOf(g.x)),
+         .x_bf16 = g.x_bf16 ? DataOf(g.x) : nullptr,
+         .x_rows = g.tokens * g.lanes,
+         .x_stride = g.format.shape.ne[0],
+         .y = static_cast<float*>(DataOf(g.y)),
+         .y_rows = g.tokens,
+         .y_stride = g.format.shape.ne[1],
+         .rows_hint = g.tokens,
+         .scratch = x_bf16_scratch_,
+         .scratch_bytes = x_bf16_bytes_,
+         .combine_weights = static_cast<const float*>(DataOf(geometry_.weights)),
+         .combine_shared =
+             geometry_.shared ? static_cast<const float*>(DataOf(geometry_.shared)) : nullptr,
+         .combine_shared_gate = geometry_.shared_gate
+                                    ? static_cast<const float*>(DataOf(geometry_.shared_gate))
+                                    : nullptr,
+         .combine_bf16 = combine_bf16_,
+         .combine_used = g.used},
+        stream.handle);
+    if (!result) return fail(result.error());
+    return {};
+  }
+
+ private:
+  ResidentRuntime& runtime_;
+  CombineGeometry geometry_;
+  ResidentRoute route_;
+  void* x_bf16_scratch_ = nullptr;
+  std::uint64_t x_bf16_bytes_ = 0;
+  void* combine_bf16_ = nullptr;
+};
+class ResidentCombineCall final : public SelectedCall {
+ public:
+  ResidentCombineCall(const SelectedSource* owner, CombineGeometry geometry,
+                      base::Sha256Digest identity)
+      : SelectedCall(owner), geometry_(geometry), identity_(identity) {}
+  std::uint64_t combine_bf16_offset() const { return ScratchOf(geometry_.base).bytes; }
+  std::uint64_t combine_bf16_bytes() const {
+    const std::uint64_t stride = (geometry_.base.format.shape.ne[1] + 1U) & ~std::uint64_t{1};
+    return geometry_.base.tokens * stride * sizeof(std::uint16_t);
+  }
+  std::uint64_t scratch_bytes() const override {
+    return combine_bf16_offset() + Align256(combine_bf16_bytes());
+  }
+  std::uint64_t host_bytes() const override {
+    return 8192 + (geometry_.base.format.shape.ne[2] * sizeof(Operand));
+  }
+  std::uint64_t launches() const override {
+    const auto s = ScratchOf(geometry_.base);
+    return (s.work_counts != 0 ? 3U : 1U) + (s.x_bf16_bytes != 0 ? 1U : 0U) + 3U;
+  }
+  bool lane_safe() const override { return true; }
+  std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
+      const execution::Implementation& implementation, SelectedLaunch& launch,
+      SelectedWorkspace workspace) const override {
+    const auto native = decode::Bind(implementation);
+    const auto& g = geometry_.base;
+    const auto scratch = ScratchOf(g);
+    if (launch.owner() != owner() || execution::IdentityOf(implementation) != identity_ ||
+        !native || native->tmpl != Template::kGroupedCombine ||
+        DecoderOf(g.format) != native->gate || workspace.base == 0 || workspace.base % 256 ||
+        workspace.bytes < scratch_bytes() || scratch.gather_bytes != 0)
+      return Reject("resident grouped combine selection lacks its declaration or its scratch");
+    const auto t = TableOf(g);
+    if (!t) return std::unexpected(t.error());
+    if (auto ok = CheckCombineExtras(geometry_); !ok) return std::unexpected(ok.error());
+    const std::uint64_t experts = g.format.shape.ne[2];
+    ResidentRoute route{
+        .first = t->first,
+        .data_pitch = t->data,
+        .scales_pitch = t->scales,
+        .tensor_scale_pitch = t->tensor_scale,
+        .biases_pitch = t->biases,
+        .input_order_pitch = t->input_order,
+        .experts = static_cast<std::uint32_t>(experts),
+        .ids = static_cast<const std::int32_t*>(DataOf(g.ids)),
+        .ids_stride = g.ids_nb[1] / sizeof(std::int32_t),
+        .used = static_cast<std::uint32_t>(g.used),
+        .tokens = static_cast<std::uint32_t>(g.tokens),
+        .per_slot_input = g.lanes != 1,
+        .groups = static_cast<std::uint32_t>(scratch.groups),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+        .descriptors = reinterpret_cast<Operand*>(workspace.base),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+        .offsets = reinterpret_cast<std::int32_t*>(workspace.base + scratch.offsets),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+        .pair_rows = reinterpret_cast<std::int32_t*>(workspace.base + scratch.rows),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+        .pair_out = reinterpret_cast<std::int32_t*>(workspace.base + scratch.out),
+        .y = nullptr,
+        .y_bf16 = nullptr,
+        .y_stride = 0,
+        .y_outputs = 0,
+        .tile_descs =
+            scratch.tile_descs != 0
+                // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                ? reinterpret_cast<GroupedTileDesc*>(workspace.base + scratch.tile_descs)
+                : nullptr,
+        .tile_count =
+            scratch.tile_count != 0
+                // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                ? reinterpret_cast<std::uint32_t*>(workspace.base + scratch.tile_count)
+                : nullptr,
+        .tile_m = scratch.tile_m,
+        .work_counts =
+            scratch.work_counts != 0
+                // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                ? reinterpret_cast<std::int32_t*>(workspace.base + scratch.work_counts)
+                : nullptr,
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+        .active_experts = reinterpret_cast<std::uint32_t*>(workspace.base + scratch.active_experts)};
+    if (g.lanes != 1 && g.lanes != g.used)
+      return Reject("resident grouped combine input is neither a row a token nor a row a slot");
+    return std::make_unique<ResidentCombineBoundCall>(
+        static_cast<ResidentRuntime&>(launch), geometry_, route,
+        scratch.x_bf16_bytes
+            // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+            ? reinterpret_cast<void*>(workspace.base + scratch.x_bf16)
+            : nullptr,
+        scratch.x_bf16_bytes,
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+        reinterpret_cast<void*>(workspace.base + combine_bf16_offset()));
+  }
+
+ private:
+  CombineGeometry geometry_;
+  base::Sha256Digest identity_;
+};
+std::expected<CombineGeometry, Failure> CombineShape(const ir::Node& n,
+                                                     std::span<const SelectedOperand> inputs,
+                                                     std::span<const SelectedOperand> outputs) {
+  if (n.key != ir::Fused(ir::FusedKind::kMatMulIdCombine) || n.nsrc < 4 || n.nsrc > 6 ||
+      n.nout != 1 || inputs.size() != n.nsrc || outputs.size() != 1)
+    return Reject("grouped combine selection needs one fused mul_mat_id_combine");
+  auto base = ShapeOf(inputs[0], inputs[1], inputs[2], outputs[0], false, true);
+  if (!base) return std::unexpected(base.error());
+  if (DecoderOf(base->format) != DecoderId::kAffineSplit)
+    return Reject("grouped combine requires affine.split weights");
+  const auto& w = inputs[3];
+  if (w.desc.format.encoding != format::Encoding::kF32 ||
+      w.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(w.desc) ||
+      !w.parts.empty() || !w.tensor || w.desc.ne(0) != base->used ||
+      w.desc.ne(1) != base->tokens || w.desc.ne(2) != 1 || w.desc.ne(3) != 1)
+    return Reject("grouped combine weights must be contiguous F32 [U, T]");
+  CombineGeometry out{};
+  out.base = *base;
+  out.weights = w.tensor;
+  out.weights_bytes = base->used * base->tokens * sizeof(float);
+  if (n.nsrc >= 5 && n.src[4].valid()) {
+    const auto& s = inputs[4];
+    if (s.desc.format.encoding != format::Encoding::kF32 ||
+        s.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(s.desc) ||
+        !s.parts.empty() || !s.tensor || s.desc.ne(0) != base->format.shape.ne[1] ||
+        s.desc.ne(1) != base->tokens || s.desc.ne(2) != 1 || s.desc.ne(3) != 1)
+      return Reject("grouped combine shared must be contiguous F32 [W, T]");
+    out.shared = s.tensor;
+    out.shared_bytes = base->format.shape.ne[1] * base->tokens * sizeof(float);
+  }
+  if (n.nsrc >= 6 && n.src[5].valid()) {
+    if (!out.shared) return Reject("grouped combine shared_gate requires shared");
+    const auto& sg = inputs[5];
+    if (sg.desc.format.encoding != format::Encoding::kF32 ||
+        sg.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(sg.desc) ||
+        !sg.parts.empty() || !sg.tensor || sg.desc.ne(0) != 1 || sg.desc.ne(1) != base->tokens ||
+        sg.desc.ne(2) != 1 || sg.desc.ne(3) != 1)
+      return Reject("grouped combine shared_gate must be contiguous F32 [1, T]");
+    out.shared_gate = sg.tensor;
+    out.shared_gate_bytes = base->tokens * sizeof(float);
+  }
+  return out;
+}
 class ResidentSource final : public SelectedSource {
  public:
   explicit ResidentSource(std::vector<execution::Implementation> implementations)
@@ -1032,7 +1311,7 @@ class ResidentSource final : public SelectedSource {
     hash.Update(
         "direct-weight-parts;device-route-worklist;compact-active-experts;"
         "pitched-stacked-experts;token-or-original-slot;affine-and-nvfp4;fused-swiglu-pair;"
-        "nvfp4-relu2-up-scale;mxfp8-glu-softcap;shared-persistent-route");
+        "nvfp4-relu2-up-scale;mxfp8-glu-softcap;shared-persistent-route;fused-down-combine");
     for (const auto& impl : implementations_) {
       const auto implementation = execution::IdentityOf(impl);
       hash.Update(std::as_bytes(std::span(implementation)));
@@ -1067,6 +1346,13 @@ class ResidentSource final : public SelectedSource {
         return Reject("resident grouped GLU implementation and weight encoding differ");
       return std::make_unique<ResidentGluCall>(this, *geometry,
                                                execution::IdentityOf(implementation));
+    } else if (bound && bound->tmpl == Template::kGroupedCombine) {
+      auto geometry = CombineShape(node, inputs, outputs);
+      if (!geometry) return std::unexpected(geometry.error());
+      if (DecoderOf(geometry->base.format) != bound->gate)
+        return Reject("resident grouped combine implementation and weight encoding differ");
+      return std::make_unique<ResidentCombineCall>(this, *geometry,
+                                                   execution::IdentityOf(implementation));
     }
     auto geometry = Shape(node, inputs, outputs);
     if (!geometry) return std::unexpected(geometry.error());
@@ -1096,7 +1382,9 @@ std::vector<execution::Implementation> GroupedImplementations(
   for (const auto& impl : decode::Implementations()) {
     const auto bound = decode::Bind(impl);
     if (bound &&
-        (bound->tmpl == Template::kGrouped || (glu && bound->tmpl == Template::kGroupedGlu)) &&
+        (bound->tmpl == Template::kGrouped ||
+         (glu && (bound->tmpl == Template::kGroupedGlu ||
+                  bound->tmpl == Template::kGroupedCombine))) &&
         (!encoding || DecoderEncoding(bound->gate) == *encoding))
       matched.push_back(impl);
   }

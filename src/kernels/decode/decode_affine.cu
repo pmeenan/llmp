@@ -7074,8 +7074,69 @@ constexpr std::uint32_t AffineGroupedPipeSharedBytes() {
                                     (kStages * kAfPipeBN * (kBf16Scale ? 1 : 2) * sizeof(uint2)));
 }
 
+__global__ void AffineMoeCombineFinalizeKernel(const __nv_bfloat16* __restrict__ routed_bf16,
+                                               std::uint32_t bf16_stride,
+                                               const float* __restrict__ shared,
+                                               const float* __restrict__ shared_gate,
+                                               float* __restrict__ out, std::uint32_t width,
+                                               std::uint64_t total_elems) {
+  const std::uint64_t idx4 =
+      (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  const std::uint64_t elem = idx4 * 4ULL;
+  if (elem >= total_elems) return;
+  const bool vec4_aligned =
+      ((reinterpret_cast<std::uintptr_t>(routed_bf16) & 7U) == 0U) &&
+      ((reinterpret_cast<std::uintptr_t>(out) & 15U) == 0U) &&
+      (shared == nullptr || (reinterpret_cast<std::uintptr_t>(shared) & 15U) == 0U);
+  if (vec4_aligned && (width & 3U) == 0U && bf16_stride == width && (elem + 4ULL) <= total_elems) {
+    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(routed_bf16 + elem));
+    __nv_bfloat162 p0, p1;
+    memcpy(&p0, &raw.x, 4);
+    memcpy(&p1, &raw.y, 4);
+    const float2 f0 = __bfloat1622float2(p0);
+    const float2 f1 = __bfloat1622float2(p1);
+    float4 acc = make_float4(f0.x, f0.y, f1.x, f1.y);
+    if (shared != nullptr) {
+      const std::uint32_t tok = static_cast<std::uint32_t>(elem / width);
+      const float g = (shared_gate != nullptr)
+                          ? (1.0f / (1.0f + __expf(-__ldg(shared_gate + tok))))
+                          : 1.0f;
+      const float4 sv = __ldg(reinterpret_cast<const float4*>(shared + elem));
+      acc = make_float4(fmaf(sv.x, g, acc.x), fmaf(sv.y, g, acc.y), fmaf(sv.z, g, acc.z),
+                        fmaf(sv.w, g, acc.w));
+    }
+    *reinterpret_cast<float4*>(out + elem) = acc;
+  } else {
+    for (std::uint64_t i = elem; i < elem + 4ULL && i < total_elems; ++i) {
+      const std::uint32_t tok = static_cast<std::uint32_t>(i / width);
+      const std::uint32_t col = static_cast<std::uint32_t>(i % width);
+      float v = __bfloat162float(__ldg(routed_bf16 + (static_cast<std::uint64_t>(tok) * bf16_stride) + col));
+      if (shared != nullptr) {
+        const float g = (shared_gate != nullptr)
+                            ? (1.0f / (1.0f + __expf(-__ldg(shared_gate + tok))))
+                            : 1.0f;
+        v = fmaf(__ldg(shared + i), g, v);
+      }
+      out[i] = v;
+    }
+  }
+}
+
+__device__ __forceinline__ void RedAddBf16x2(void* dst, std::uint32_t packed_bf16x2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;"
+               :
+               : "l"(dst), "r"(packed_bf16x2)
+               : "memory");
+#else
+  __nv_bfloat162 val;
+  memcpy(&val, &packed_bf16x2, 4);
+  atomicAdd(static_cast<__nv_bfloat162*>(dst), val);
+#endif
+}
+
 template <int kBM, int kStages, bool kGlu, bool kBf16In = false, bool kBf16Scale = true,
-          bool kBf16Out = false>
+          bool kBf16Out = false, bool kCombine = false>
 __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128 && kStages > 2) ? 1 : 2)
     AffineGroupedPipeKernel(const Args a) {
   constexpr int kMt = (kBM / 2) / 16;  // 4 (64 M-rows/warp) for BM=128, 2 (32 M-rows/warp) for 64
@@ -7123,7 +7184,10 @@ __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128 && kStages > 2) ? 
   }
 
   const std::uint32_t tid = threadIdx.x;
-  const std::uint32_t n0 = blockIdx.x * (kGlu ? kAfPipeBN / 2 : kAfPipeBN);
+  const std::uint32_t n_tile =
+      (kCombine && use_tiles) ? ((blockIdx.z * gridDim.x) + blockIdx.x) : blockIdx.x;
+  const std::uint32_t n0 = n_tile * (kGlu ? kAfPipeBN / 2 : kAfPipeBN);
+  if (kCombine && use_tiles && n0 >= a.outputs) return;
   const std::uint32_t warp_id = tid >> 5U;
   const std::uint32_t lane = tid & 31U;
   const std::uint32_t wm = warp_id >> 2U;  // 0..1 (2 warps along M)
@@ -7486,6 +7550,81 @@ __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128 && kStages > 2) ? 
     CpAsyncWait<0>();
 #endif
     __syncthreads();
+
+    if constexpr (kCombine) {
+      // Stage all kBM rows x 64 packed BF16x2 pairs in one pass through the K-loop's
+      // SMEM (17.4 KiB for BM=64, 34.8 KiB for BM=128; fits inside every stage config)
+      // so all 32 lanes of each warp issue 100%-coalesced 128 B REDG.E.ADD.BF16x2
+      // reductions to a single token row with only one barrier pair per tile.
+      constexpr std::uint32_t kStagePairs = (kAfPipeBN / 2U) + 4U;  // 68 uint32s (bank-conflict-free)
+      auto* const smem_u32 = reinterpret_cast<std::uint32_t*>(grouped_smem);
+      const std::uint32_t bf16_stride_pairs = (a.outputs + 1U) >> 1U;
+      auto* const dst_u32 = static_cast<std::uint32_t*>(a.combine_bf16);
+      auto row_weight = [&](std::uint32_t r) -> float {
+        const std::uint32_t m = m0 + r;
+        if (m >= end) return 0.0f;
+        std::uint32_t slot = m;
+        if (a.pair_out != nullptr) {
+          const std::int32_t po = __ldg(a.pair_out + m);
+          if (po < 0) return 0.0f;
+          slot = static_cast<std::uint32_t>(po);
+        }
+        return (a.combine_weights != nullptr) ? __ldg(a.combine_weights + slot) : 1.0f;
+      };
+      if (active_wm) {
+#pragma unroll
+        for (int mt = 0; mt < kMt; ++mt) {
+          const std::uint32_t r = (wm * static_cast<std::uint32_t>(kBM / 2)) +
+                                  (static_cast<std::uint32_t>(mt) * 16U) + g;
+          const float w0 = row_weight(r);
+          const float w1 = row_weight(r + 8U);
+          const std::uint32_t sm_r0 = r;
+          const std::uint32_t sm_r1 = r + 8U;
+#pragma unroll
+          for (int nt = 0; nt < kNt; ++nt) {
+            const std::uint32_t col =
+                (wn * 32U) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
+            const std::uint32_t n = n0 + col;
+            const float s0 = (n < a.outputs) ? RowScale(w, a.first + n) : 0.0f;
+            const float s1 = (n + 1U < a.outputs) ? RowScale(w, a.first + n + 1U) : 0.0f;
+            smem_u32[(sm_r0 * kStagePairs) + (col >> 1U)] =
+                PackBf16PairF32(c[mt][nt][0] * s0 * w0, c[mt][nt][1] * s1 * w0);
+            smem_u32[(sm_r1 * kStagePairs) + (col >> 1U)] =
+                PackBf16PairF32(c[mt][nt][2] * s0 * w1, c[mt][nt][3] * s1 * w1);
+          }
+        }
+      }
+      __syncthreads();
+      // 8 warps drain all kBM staged rows (kBM / 8 rows/warp), 32 lanes x 2 BF16s = 128 B/pass.
+      constexpr std::uint32_t kRowsPerWarp = static_cast<std::uint32_t>(kBM / 8);
+      for (std::uint32_t dr = 0U; dr < kRowsPerWarp; ++dr) {
+        const std::uint32_t sm_r = (warp_id * kRowsPerWarp) + dr;
+        const std::uint32_t m = m0 + sm_r;
+        if (m >= end) continue;
+        std::uint32_t slot = m;
+        if (a.pair_out != nullptr) {
+          const std::int32_t po = __ldg(a.pair_out + m);
+          if (po < 0) continue;
+          slot = static_cast<std::uint32_t>(po);
+        }
+        const std::uint32_t tok = slot / a.combine_used;
+        if (tok >= a.y_rows) continue;
+        std::uint32_t* const row_dst =
+            dst_u32 + (static_cast<std::uint64_t>(tok) * bf16_stride_pairs) + (n0 >> 1U);
+        const std::uint32_t* const row_sm = smem_u32 + (sm_r * kStagePairs);
+#pragma unroll
+        for (std::uint32_t half_n = 0U; half_n < 2U; ++half_n) {
+          const std::uint32_t pair_col = (half_n * 32U) + lane;
+          const std::uint32_t n = n0 + (pair_col * 2U);
+          if (n < a.outputs) {
+            RedAddBf16x2(row_dst + pair_col, row_sm[pair_col]);
+          }
+        }
+      }
+      __syncthreads();
+      continue;
+    }
+
     if (!active_wm) continue;
 
     // Epilogue: hoist pair_out lookup per row and write packed pairs where aligned.
@@ -10016,7 +10155,8 @@ bool LaunchAffineDensePipeHcMixInst(const Args& a, cudaStream_t s) {
   return true;
 }
 
-template <int kBM, int kStages, bool kGlu, bool kBf16In, bool kBf16Scale, bool kBf16Out>
+template <int kBM, int kStages, bool kGlu, bool kBf16In, bool kBf16Scale, bool kBf16Out,
+          bool kCombine = false>
 bool LaunchAffineGroupedPipeKernelInst(const Args& a, dim3 grid, cudaStream_t s) {
   static std::atomic<int> cache[16] = {};
   int device = 0;
@@ -10034,7 +10174,7 @@ bool LaunchAffineGroupedPipeKernelInst(const Args& a, dim3 grid, cudaStream_t s)
              cudaSuccess &&
          static_cast<std::uint32_t>(optin) >= kSmem &&
          cudaFuncSetAttribute(
-             AffineGroupedPipeKernel<kBM, kStages, kGlu, kBf16In, kBf16Scale, kBf16Out>,
+             AffineGroupedPipeKernel<kBM, kStages, kGlu, kBf16In, kBf16Scale, kBf16Out, kCombine>,
              cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)) == cudaSuccess;
     if (device < 16) cache[device].store(ok ? 1 : -1, std::memory_order_relaxed);
   }
@@ -10042,12 +10182,12 @@ bool LaunchAffineGroupedPipeKernelInst(const Args& a, dim3 grid, cudaStream_t s)
     (void)cudaGetLastError();
     return false;
   }
-  AffineGroupedPipeKernel<kBM, kStages, kGlu, kBf16In, kBf16Scale, kBf16Out>
+  AffineGroupedPipeKernel<kBM, kStages, kGlu, kBf16In, kBf16Scale, kBf16Out, kCombine>
       <<<grid, kAfPipeThreads, kSmem, s>>>(a);
   return true;
 }
 
-template <bool kGlu, bool kBf16In, bool kBf16Out>
+template <bool kGlu, bool kBf16In, bool kBf16Out, bool kCombine = false>
 bool LaunchAffineGroupedPipeInst(const Args& a, cudaStream_t s) {
   constexpr std::uint32_t kOutTile = kGlu ? (kAfPipeBN / 2) : kAfPipeBN;
   const std::uint32_t tile_m = AffineGroupedPipeTileM(a.pairs, a.experts_count);
@@ -10056,45 +10196,57 @@ bool LaunchAffineGroupedPipeInst(const Args& a, cudaStream_t s) {
   const std::uint32_t n_blocks = Blocks(a.outputs, kOutTile);
   const bool bf16_scale = (a.w.scale_type & kAffineScaleElement) == 2U &&
                           (!kGlu || (a.w2.scale_type & kAffineScaleElement) == 2U);
+  auto make_tile_grid = [&](std::uint32_t max_tiles) -> dim3 {
+    if constexpr (kCombine) {
+      // Keep the active BF16 atomic output slice <= ~20 MiB (fits in GB10's 24 MiB L2;
+      // 2 exact groups of 10 N-tiles at T=8192, W=2560; 1 group at T<=4096).
+      const std::uint64_t tile_bytes =
+          static_cast<std::uint64_t>(kAfPipeBN) * a.y_rows * sizeof(std::uint16_t);
+      const std::uint32_t n_group =
+          tile_bytes > 0U
+              ? static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
+                    (20ULL << 20U) / tile_bytes, 1ULL, static_cast<std::uint64_t>(n_blocks)))
+              : n_blocks;
+      const std::uint32_t gz = (n_blocks + n_group - 1U) / n_group;
+      return dim3(n_group, max_tiles, gz);
+    }
+    return dim3(n_blocks, max_tiles, 1U);
+  };
   if (wide_m) {
     const dim3 grid =
         use_tiles
-            ? dim3(
-                  n_blocks,
-                  static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                      MaxGroupedTiles(a.pairs, a.experts_count, kAffineGroupedPipeBMWide), 65535U)),
-                  1U)
+            ? make_tile_grid(static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                  MaxGroupedTiles(a.pairs, a.experts_count, kAffineGroupedPipeBMWide), 65535U)))
             : dim3(n_blocks, GroupedPipeSplitM(a.pairs, a.experts_count, kAfPipeBMWide),
                    a.experts_count);
     if (grid.y == 0) return true;
     if (bf16_scale) {
-      return LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 2, kGlu, kBf16In, true, kBf16Out>(
-          a, grid, s);
+      return LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 2, kGlu, kBf16In, true, kBf16Out,
+                                               kCombine>(a, grid, s);
     }
-    return LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 2, kGlu, kBf16In, false, kBf16Out>(
-        a, grid, s);
+    return LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 2, kGlu, kBf16In, false, kBf16Out,
+                                             kCombine>(a, grid, s);
   }
   const dim3 grid =
       use_tiles
-          ? dim3(n_blocks,
-                 static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                     MaxGroupedTiles(a.pairs, a.experts_count, kAffineGroupedPipeBM), 65535U)),
-                 1U)
+          ? make_tile_grid(static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                MaxGroupedTiles(a.pairs, a.experts_count, kAffineGroupedPipeBM), 65535U)))
           : dim3(n_blocks, GroupedPipeSplit(a.pairs, a.experts_count), a.experts_count);
   if (grid.y == 0) return true;
   if (bf16_scale) {
-    if (LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 3, kGlu, kBf16In, true, kBf16Out>(a, grid,
-                                                                                       s)) {
+    if (LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 3, kGlu, kBf16In, true, kBf16Out, kCombine>(
+            a, grid, s)) {
       return true;
     }
-    return LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 2, kGlu, kBf16In, true, kBf16Out>(a, grid,
-                                                                                          s);
+    return LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 2, kGlu, kBf16In, true, kBf16Out, kCombine>(
+        a, grid, s);
   }
-  if (LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 3, kGlu, kBf16In, false, kBf16Out>(a, grid, s)) {
+  if (LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 3, kGlu, kBf16In, false, kBf16Out, kCombine>(
+          a, grid, s)) {
     return true;
   }
-  return LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 2, kGlu, kBf16In, false, kBf16Out>(a, grid,
-                                                                                         s);
+  return LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 2, kGlu, kBf16In, false, kBf16Out, kCombine>(
+      a, grid, s);
 }
 
 __device__ __forceinline__ AffineVec256 AffineLoad32(const std::uint8_t* ptr, bool aligned32) {
@@ -10650,6 +10802,40 @@ Status LaunchAffineGroupedGlu(const Args& a, Stream stream) {
   return LaunchGroupedGlu<AffineSplit>(a, stream);
 }
 
+Status LaunchAffineGroupedCombine(const Args& a, Stream stream) {
+  if (a.tile_rows != 64 || !AffineGroupedPipeFits(a.w) || a.y == nullptr || a.y_bf16 != nullptr ||
+      a.combine_used == 0 || a.combine_weights == nullptr || a.combine_bf16 == nullptr) {
+    return std::unexpected(
+        "grouped combine: requires 4-bit bias-mode affine at 64-row tiles with BF16 scratch");
+  }
+  auto* const s = static_cast<cudaStream_t>(stream);
+  const std::uint32_t bf16_stride = (a.outputs + 1U) & ~1U;
+  const std::uint64_t bf16_bytes =
+      static_cast<std::uint64_t>(a.y_rows) * bf16_stride * sizeof(std::uint16_t);
+  const cudaError_t err = cudaMemsetAsync(a.combine_bf16, 0, bf16_bytes, s);
+  if (err != cudaSuccess) {
+    return std::unexpected(
+        std::format("grouped combine: cudaMemsetAsync failed: {}", cudaGetErrorString(err)));
+  }
+  const bool bf16_in = a.x_bf16 != nullptr;
+  const bool launched = bf16_in ? LaunchAffineGroupedPipeInst<false, true, false, true>(a, s)
+                                : LaunchAffineGroupedPipeInst<false, false, false, true>(a, s);
+  if (!launched) {
+    return std::unexpected("grouped combine: device lacks required shared memory for affine pipe");
+  }
+  const std::uint64_t total_elems = static_cast<std::uint64_t>(a.y_rows) * a.outputs;
+  const std::uint64_t total4 = (total_elems + 3ULL) / 4ULL;
+  constexpr std::uint32_t kFinThreads = 256U;
+  const std::uint32_t blocks =
+      static_cast<std::uint32_t>((total4 + kFinThreads - 1ULL) / kFinThreads);
+  if (blocks > 0U) {
+    AffineMoeCombineFinalizeKernel<<<blocks, kFinThreads, 0, s>>>(
+        static_cast<const __nv_bfloat16*>(a.combine_bf16), bf16_stride, a.combine_shared,
+        a.combine_shared_gate, a.y, a.outputs, total_elems);
+  }
+  return Launched("llmp.decode.grouped_combine");
+}
+
 constexpr DecoderKernels AffineSplitKernels() {
   DecoderKernels k = KernelsOf<AffineSplit>();
   k.by_template[static_cast<int>(Template::kVector)] = &LaunchAffineVector<false>;
@@ -10658,6 +10844,7 @@ constexpr DecoderKernels AffineSplitKernels() {
   k.by_template[static_cast<int>(Template::kMatrixFma)] = &LaunchAffineMatrix<false>;
   k.by_template[static_cast<int>(Template::kGrouped)] = &LaunchAffineGrouped;
   k.by_template[static_cast<int>(Template::kGroupedGlu)] = &LaunchAffineGroupedGlu;
+  k.by_template[static_cast<int>(Template::kGroupedCombine)] = &LaunchAffineGroupedCombine;
   return k;
 }
 constexpr DecoderKernels kAffine = AffineSplitKernels();

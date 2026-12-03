@@ -953,13 +953,15 @@ std::uint64_t EstimateNodeCtas(const ir::Graph& graph, const ir::Node& node, std
     const bool routed = node.key == ir::Primitive(ir::Op::kMatMulId) ||
                         node.key == ir::Fused(ir::FusedKind::kMatMulIdGlu) ||
                         node.key == ir::Fused(ir::FusedKind::kMatMulIdAdd) ||
+                        node.key == ir::Fused(ir::FusedKind::kMatMulIdCombine) ||
                         node.key == ir::Fused(ir::FusedKind::kMoeExperts) ||
                         node.key == ir::Fused(ir::FusedKind::kRoutedExperts);
     if (routed) {
       std::uint64_t slots = 8;
       const std::uint8_t ids_src =
           (node.key == ir::Primitive(ir::Op::kMatMulId) ||
-           node.key == ir::Fused(ir::FusedKind::kMatMulIdAdd))
+           node.key == ir::Fused(ir::FusedKind::kMatMulIdAdd) ||
+           node.key == ir::Fused(ir::FusedKind::kMatMulIdCombine))
               ? std::uint8_t{2}
               : std::uint8_t{3};
       if (node.nsrc > ids_src && node.src[ids_src].valid()) {

@@ -2690,6 +2690,26 @@ Outputs DecomposeMatMulIdAdd(D& d, const ParamBytes& /*params*/) {
   return One(b.Fused(FusedKind::kAddId, bs)[0]);
 }
 
+Outputs DecomposeMatMulIdCombine(D& d, const ParamBytes& /*params*/) {
+  Builder& b = d.b();
+  if (!d.need(4, 6)) {
+    return {};
+  }
+  if (d.s(5).valid() &&
+      !d.check(d.s(4).valid() && d.t(d.s(5)).ne(0) == 1 && d.t(d.s(5)).ne(1) == d.t(d.s(4)).ne(1),
+               GraphError::kShape, "the shared expert's gate is [1, T]")) {
+    return {};
+  }
+  const TensorId down = b.MatMulId(d.s(0), d.s(1), d.s(2));
+  const TensorId routed = b.ExpertReduce(down, d.s(3), d.s(2), TensorId{});
+  if (!d.s(4).valid()) {
+    return One(routed);
+  }
+  const TensorId shared =
+      d.s(5).valid() ? b.Mul(d.s(4), b.Unary(d.s(5), UnaryFn::kSigmoid)) : d.s(4);
+  return One(b.Add(routed, shared));
+}
+
 Outputs DecomposeRoutedExperts(D& d, const ParamBytes& params) {
   Builder& b = d.b();
   if (!d.need(6, 10)) {

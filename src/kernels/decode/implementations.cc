@@ -119,6 +119,7 @@ constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount
      "prepared_fp4_gemm",
      "rms_norm_prepare_fp4",
      "grouped_glu",
+     "grouped_combine",
      "vector_q8",
      "vector_glu_q8",
      "prepare_q8_rows",
@@ -202,7 +203,8 @@ bool Accepts(const execution::CapabilityQuery& q, bool allow_bf16_out = false) {
   return std::ranges::all_of(q.operands, [&](const auto& o) {
     if (o.operand < (q.op == ir::Fused(ir::FusedKind::kMatMulGlu) ? 2 : 1) &&
         q.op != ir::Primitive(ir::Op::kMatMulId) &&
-        q.op != ir::Fused(ir::FusedKind::kMatMulIdGlu) && !WeightReadable(o))
+        q.op != ir::Fused(ir::FusedKind::kMatMulIdGlu) &&
+        q.op != ir::Fused(ir::FusedKind::kMatMulIdCombine) && !WeightReadable(o))
       return false;
     if (o.encoding == Encoding::kAffine && o.params.bits != 0 &&
         ((o.params.bits != 4 && o.params.bits != 8) ||
@@ -1272,6 +1274,59 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   return !out || out->ne[0] == 0 ||
          out->ne == std::array{gate->ne[1], ids->ne[0], ids->ne[1], std::uint64_t{1}};
 }
+// fused.mul_mat_id_combine (w [F, W, E], x [F, lanes, T], ids [U, T],
+// weights [U, T], shared? [W, T], shared_gate? [1, T]) -> [W, T] F32 (M3.7 W16B):
+// 4-bit bias-mode affine split weights at prefill rows (>= kGroupedGluMinRows).
+bool AcceptsGroupedCombine(const execution::CapabilityQuery& q) {
+  if (!Accepts(q)) return false;
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* ids = Operand(q, 2);
+  const auto* weights = Operand(q, 3);
+  const auto* shared = Operand(q, 4);
+  const auto* shared_gate = Operand(q, 5);
+  const auto* out = Operand(q, execution::kOutputOperand);
+  if (!w || !x || !ids || !weights) return false;
+  if (!AffineGroupedPipeArch(*w, q.arch)) return false;
+  const bool bf16_x = x->encoding == Encoding::kBF16;
+  if (!bf16_x && x->encoding != Encoding::kF32) return false;
+  if (weights->encoding != Encoding::kF32 || weights->layout != Layout::kDense ||
+      !Packed(*weights, 4))
+    return false;
+  if (shared_gate != nullptr && shared == nullptr) return false;
+  if (shared != nullptr &&
+      (shared->encoding != Encoding::kF32 || shared->layout != Layout::kDense ||
+       !Packed(*shared, 4)))
+    return false;
+  if (shared_gate != nullptr &&
+      (shared_gate->encoding != Encoding::kF32 || shared_gate->layout != Layout::kDense ||
+       !Packed(*shared_gate, 4)))
+    return false;
+  if (!w->ne[0] || !x->ne[0] || !ids->ne[0]) return true;
+  if (w->memory && w->memory->is_view) return false;
+  if (ids->ne[1] < kGroupedGluMinRows) return false;
+  if (w->ne[2] > 4096 || w->ne[3] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+      x->ne[0] != w->ne[0] || x->ne[2] != ids->ne[1] ||
+      (x->ne[1] != 1 && x->ne[1] != ids->ne[0]) || !Packed(*x, bf16_x ? 2 : 4))
+    return false;
+  if (!GroupedRouteBound({w->ne[2], ids->ne[0], ids->ne[1], x->ne[1]})) return false;
+  if (ids->memory && (ids->memory->nb[0] != 4 || ids->memory->nb[1] % 4 ||
+                      ids->memory->nb[1] / 4 < ids->ne[0] || ids->memory->nb[1] / 4 > INT32_MAX))
+    return false;
+  if (weights->ne[0] != ids->ne[0] || weights->ne[1] != ids->ne[1] || weights->ne[2] != 1 ||
+      weights->ne[3] != 1)
+    return false;
+  if (shared != nullptr && (shared->ne[0] != w->ne[1] || shared->ne[1] != ids->ne[1] ||
+                            shared->ne[2] != 1 || shared->ne[3] != 1))
+    return false;
+  if (shared_gate != nullptr &&
+      (shared_gate->ne[0] != 1 || shared_gate->ne[1] != ids->ne[1] || shared_gate->ne[2] != 1 ||
+       shared_gate->ne[3] != 1))
+    return false;
+  return !out || out->ne[0] == 0 ||
+         (out->encoding == Encoding::kF32 &&
+          out->ne == std::array{w->ne[1], ids->ne[1], std::uint64_t{1}, std::uint64_t{1}});
+}
 template <DecoderId Gate, DecoderId Up>
 bool AcceptsMixed(const execution::CapabilityQuery& q) {
   if (!AcceptsVector(q)) return false;
@@ -1362,6 +1417,13 @@ std::string TemplateText(Template t, std::string_view mma) {
           "outputs of each a block interleaved by warp column, each sum the grouped product's "
           "bit for bit, then GGML's CUDA SwiGLU under -use_fast_math of the pair (inline PTX) "
           "into the output; the resident worklist compacts both weights' experts slot for slot",
+          mma);
+    case Template::kGroupedCombine:
+      return std::format(
+          "AffineGroupedPipeKernel<combine>: zero-initialized [W, T] BF16 scratch, grouped pipe "
+          "({} mma.sync, 64/128-row tiles) with single-pass BF16x2 SMEM staging and coalesced "
+          "red.add.bf16x2 scatter-add, then AffineMoeCombineFinalizeKernel (BF16->F32 plus "
+          "optional shared * sigmoid(shared_gate)) into [W, T] F32",
           mma);
     case Template::kRows:
       return "RowsKernel<D>: a block of 128 threads per id, segments decoded to F32 times the "
@@ -1639,6 +1701,11 @@ Declared Declare(const Bound& b) {
                  DenseRule(3, kI32)};
       d.rule_count = 4;
       break;
+    case Template::kGroupedCombine:
+      d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32OrBf16), DenseRule(2, kI32),
+                 DenseRule(3, kF32)};
+      d.rule_count = 4;
+      break;
     case Template::kCount:
       break;
   }
@@ -1678,6 +1745,8 @@ const std::vector<Declared>& Table() {
         if (static_cast<Template>(j) == Template::kGroupedGlu && id != DecoderId::kAffineSplit &&
             id != DecoderId::kMxfp8Split && id != DecoderId::kMxfp8Atoms &&
             id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms)
+          continue;
+        if (static_cast<Template>(j) == Template::kGroupedCombine && id != DecoderId::kAffineSplit)
           continue;
         if ((static_cast<Template>(j) == Template::kFp4Gemm ||
              static_cast<Template>(j) == Template::kFp4GluGemm ||
@@ -2081,6 +2150,15 @@ Implementation Declaration(const Declared& d) {
       c.device.min_arch = 80;
       c.device.needs = execution::kBf16Mma;
       operation = llmp::ir::Fused(llmp::ir::FusedKind::kMatMulIdGlu);
+      break;
+    case Template::kGroupedCombine:
+      c.op = ir::Fused(ir::FusedKind::kMatMulIdCombine);
+      c.accepts = &AcceptsGroupedCombine;
+      c.product_arithmetic = &AffineGroupedArithmetic;
+      c.shape.min_rows = kGroupedGluMinRows;
+      c.device.min_arch = 80;
+      c.device.needs = execution::kBf16Mma;
+      operation = llmp::ir::Fused(llmp::ir::FusedKind::kMatMulIdCombine);
       break;
     case Template::kRows:
       c.op = ir::Primitive(ir::Op::kGetRows);

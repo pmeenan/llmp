@@ -497,6 +497,11 @@ LLMP_FUSED(kMatMulIdGlu, "mul_mat_id_glu", sizeof(MoeExpertsParams), 4, 6, Infer
 // bias[ids], [N, U, T].
 LLMP_FUSED(kMatMulIdAdd, "mul_mat_id_add", 0, 4, 4, InferFused, ValidateNone, kFixed, kWhole, true,
            DecomposeMatMulIdAdd, kDecomposition, 0, -1, -1)
+// (w [F, W, E], x [F, lanes, T], ids [U, T], weights [U, T], shared? [W, T],
+// shared_gate? [1, T]): sum_u weights · (w[ids] · x) [+ shared ·
+// sigmoid(shared_gate)], [W, T].
+LLMP_FUSED(kMatMulIdCombine, "mul_mat_id_combine", 0, 4, 6, InferFused, ValidateNone, kFixed,
+           kWhole, true, DecomposeMatMulIdCombine, kDecomposition, 0, -1, -1)
 // (gate [W_pad, F_pad, E], up [W_pad, F_pad, E], down [F_pad, W_pad, E],
 // x [W, T], ids [U, T], weights [U, T], scale? [E], gate_bias? [F, E],
 // up_bias? [F, E], down_bias? [W, E]): MoeExpertsParams: the routed experts

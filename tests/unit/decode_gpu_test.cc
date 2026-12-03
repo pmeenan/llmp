@@ -9645,4 +9645,157 @@ TEST_F(DecodeGpuTest, AffineDensePipeHcMixMatchesUnfusedReference) {
   EXPECT_LT(nmse, 1e-6);
   EXPECT_LE(bf16_exact_mismatches, (kTestRows * kWidth) / 1000U);
 }
+
+TEST_F(DecodeGpuTest, AffineGroupedCombineMatchesUnfused) {
+  // M3.7 W16B: verifies RunGroupedCombine (zeroed BF16 scratch +
+  // AffineGroupedPipeKernel<kCombine=true> red.add.bf16x2 +
+  // AffineMoeCombineFinalizeKernel) matches unfused RunGrouped + FP32 weighted
+  // reduce + optional gated/ungated shared expert across group=32 and 64,
+  // BM=64 and BM=128, and BF16/F32 inputs.
+  struct Case {
+    std::uint32_t experts;
+    std::uint32_t used;
+    std::uint64_t tokens;
+    std::uint64_t k;
+    std::uint64_t out;
+    std::uint16_t group;
+    bool has_shared;
+    bool has_gate;
+    bool bf16_in;
+  };
+  const std::array<Case, 4> cases{{
+      // BM=64 (mean pairs/expert = 16 < 48), group=32, gated shared, BF16 in
+      {8, 4, 32, 256, 256, 32, true, true, true},
+      // BM=128 (mean pairs/expert = 96 >= 48), group=32, gated shared, BF16 in
+      {4, 4, 96, 256, 130, 32, true, true, true},
+      // BM=64, group=64, ungated shared, F32 in (pre-converted via scratch)
+      {6, 3, 24, 256, 192, 64, true, false, false},
+      // BM=128, group=64, no shared (zero-init), BF16 in
+      {4, 4, 80, 256, 256, 64, false, false, true},
+  }};
+  auto to_bf16 = [](float v) -> std::uint16_t {
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+    return static_cast<std::uint16_t>((bits + 0x7FFFU + ((bits >> 16U) & 1U)) >> 16U);
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(std::format("E={} U={} T={} N={} g={} shared={} gate={} bf16={}", c.experts,
+                             c.used, c.tokens, c.out, c.group, c.has_shared, c.has_gate,
+                             c.bf16_in));
+    std::vector<std::unique_ptr<DeviceWeight>> weights;
+    std::vector<decode::Operand> ops;
+    for (std::uint32_t e = 0; e < c.experts; ++e) {
+      weights.push_back(Upload(MakeWeight(DecoderId::kAffineSplit, c.k, c.out, 1, rng_, false, 2,
+                                          128, 128, false, c.group)));
+      auto op = decode::OperandOf(weights.back()->weight());
+      ASSERT_TRUE(op.has_value());
+      ops.push_back(*op);
+    }
+    const Buffer d_experts(ops);
+    const std::uint64_t pairs = c.tokens * c.used;
+    const Inputs x = MakeInputs(pairs, c.k, rng_);
+    std::vector<std::uint16_t> x_bf16_host(pairs * c.k);
+    for (std::uint64_t i = 0; i < pairs * c.k; ++i) x_bf16_host[i] = to_bf16(x.host[i]);
+    const Buffer d_x_bf16(x_bf16_host);
+
+    // Deterministic per-token routing without duplicate experts per token.
+    std::vector<std::vector<std::int32_t>> by_expert(c.experts);
+    std::vector<float> router_w(pairs);
+    std::uniform_real_distribution<float> w_dist(0.05F, 0.45F);
+    for (std::uint64_t t = 0; t < c.tokens; ++t) {
+      for (std::uint32_t j = 0; j < c.used; ++j) {
+        const std::uint32_t e = static_cast<std::uint32_t>((t * 3U + j) % c.experts);
+        const std::int32_t slot = static_cast<std::int32_t>((t * c.used) + j);
+        by_expert[e].push_back(slot);
+        router_w[static_cast<std::size_t>(slot)] = w_dist(rng_);
+      }
+    }
+    std::vector<std::int32_t> offsets(c.experts + 1, 0);
+    std::vector<std::int32_t> pair_slots;
+    pair_slots.reserve(pairs);
+    for (std::uint32_t e = 0; e < c.experts; ++e) {
+      offsets[e] = static_cast<std::int32_t>(pair_slots.size());
+      for (std::int32_t s : by_expert[e]) pair_slots.push_back(s);
+    }
+    offsets[c.experts] = static_cast<std::int32_t>(pair_slots.size());
+
+    const Buffer d_offsets(offsets);
+    const Buffer d_slots(pair_slots);
+    const Buffer d_rw(router_w);
+
+    std::vector<float> shared_host(c.tokens * c.out, 0.0F);
+    std::vector<float> gate_host(c.tokens, 0.0F);
+    std::uniform_real_distribution<float> s_dist(-1.0F, 1.0F);
+    for (float& v : shared_host) v = s_dist(rng_);
+    for (float& v : gate_host) v = s_dist(rng_);
+    const Buffer d_shared(shared_host);
+    const Buffer d_gate(gate_host);
+
+    // Unfused reference: RunGrouped -> [out, U, T] F32.
+    const Buffer d_down(pairs * c.out * sizeof(float));
+    const std::uint64_t scratch_bytes = pairs * c.k * sizeof(std::uint16_t);
+    const Buffer d_scratch(scratch_bytes);
+    decode::GroupedProduct gp{};
+    gp.format = weights[0]->weight().format;
+    gp.experts = d_experts.as<decode::Operand>();
+    gp.experts_count = c.experts;
+    gp.outputs = c.out;
+    gp.offsets = d_offsets.as<std::int32_t>();
+    gp.pair_rows = d_slots.as<std::int32_t>();
+    gp.pair_out = d_slots.as<std::int32_t>();
+    gp.pairs = pairs;
+    gp.x = c.bf16_in ? nullptr : x.device->as<float>();
+    gp.x_bf16 = c.bf16_in ? d_x_bf16.as<void>() : nullptr;
+    gp.x_rows = pairs;
+    gp.x_stride = c.k;
+    gp.y = d_down.as<float>();
+    gp.y_rows = pairs;
+    gp.y_stride = c.out;
+    gp.rows_hint = c.tokens;
+    gp.tile_form = 2;
+    gp.scratch = c.bf16_in ? nullptr : d_scratch.as<void>();
+    gp.scratch_bytes = c.bf16_in ? 0 : scratch_bytes;
+    ASSERT_TRUE(decode::RunGrouped(gp, nullptr).has_value());
+
+    // Fused: RunGroupedCombine -> [out, T] F32 via BF16x2 atomic scratch.
+    const Buffer d_combined(c.tokens * c.out * sizeof(float));
+    const std::uint64_t bf16_stride = (c.out + 1U) & ~std::uint64_t{1};
+    const Buffer d_combine_bf16(c.tokens * bf16_stride * sizeof(std::uint16_t));
+    gp.y = d_combined.as<float>();
+    gp.y_rows = c.tokens;
+    gp.y_stride = c.out;
+    gp.combine_weights = d_rw.as<float>();
+    gp.combine_shared = c.has_shared ? d_shared.as<float>() : nullptr;
+    gp.combine_shared_gate = c.has_gate ? d_gate.as<float>() : nullptr;
+    gp.combine_bf16 = d_combine_bf16.as<void>();
+    gp.combine_used = c.used;
+    const auto combined_ok = decode::RunGroupedCombine(gp, nullptr);
+    ASSERT_TRUE(combined_ok.has_value()) << combined_ok.error();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto down_host = d_down.Get<float>();
+    const auto got = d_combined.Get<float>();
+    double max_abs = 0.0;
+    double ref_norm = 0.0;
+    double err_norm = 0.0;
+    for (std::uint64_t t = 0; t < c.tokens; ++t) {
+      const float g_val =
+          c.has_gate ? (1.0F / (1.0F + std::expf(-gate_host[t]))) : 1.0F;
+      for (std::uint64_t col = 0; col < c.out; ++col) {
+        double ref = c.has_shared ? static_cast<double>(shared_host[(t * c.out) + col]) * g_val
+                                  : 0.0;
+        for (std::uint32_t j = 0; j < c.used; ++j) {
+          const std::uint64_t slot = (t * c.used) + j;
+          ref += static_cast<double>(down_host[(slot * c.out) + col]) *
+                 static_cast<double>(router_w[slot]);
+        }
+        const double diff = static_cast<double>(got[(t * c.out) + col]) - ref;
+        max_abs = std::max(max_abs, std::abs(diff));
+        err_norm += diff * diff;
+        ref_norm += ref * ref;
+      }
+    }
+    const double rel_l2 = ref_norm > 0.0 ? std::sqrt(err_norm / ref_norm) : std::sqrt(err_norm);
+    EXPECT_LT(rel_l2, 2e-2) << "max_abs=" << max_abs;
+  }
+}
 }  // namespace

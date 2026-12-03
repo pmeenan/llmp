@@ -2755,6 +2755,7 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
     }
     if ((n.key == ir::Primitive(Op::kMatMulId) && i == 2) ||
         (n.key == ir::Fused(FusedKind::kMatMulIdAdd) && i == 2) ||
+        (n.key == ir::Fused(FusedKind::kMatMulIdCombine) && i == 2) ||
         (n.key == ir::Fused(FusedKind::kMatMulIdGlu) && i == 3) ||
         (n.key == ir::Fused(FusedKind::kRoutedExperts) && i == 4)) {
       const auto producer = p_.producer(tensor);
@@ -2805,6 +2806,7 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
     }
     if (((n.key == ir::Primitive(Op::kMatMulId) && i == 0) ||
          (n.key == ir::Fused(FusedKind::kMatMulIdAdd) && i == 0) ||
+         (n.key == ir::Fused(FusedKind::kMatMulIdCombine) && i == 0) ||
          (n.key == ir::Fused(FusedKind::kMatMulIdGlu) && i < 2) ||
          (n.key == ir::Fused(FusedKind::kRoutedExperts) && i < 3)) &&
         p_.node(p_.producer(tensor)).key == ir::Primitive(Op::kWeight) &&
@@ -8037,6 +8039,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kMoeCombine:
     case FusedKind::kMatMulIdGlu:
     case FusedKind::kMatMulIdAdd:
+    case FusedKind::kMatMulIdCombine:
     case FusedKind::kInverseRopeGroupedMatMul:
     case FusedKind::kSpatialChannelNorm:
     case FusedKind::kGroupNorm:

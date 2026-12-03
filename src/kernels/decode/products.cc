@@ -2344,6 +2344,120 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   return launch(a, stream);
 }
 
+Status RunGroupedCombine(const GroupedProduct& p, Stream stream) {
+  const auto id = DecoderOf(p.format);
+  if (!id || *id != DecoderId::kAffineSplit)
+    return Refused("grouped combine: requires affine.split weights");
+  if (auto valid = format::Validate(p.format); !valid)
+    return Refused(std::format("grouped combine: {}", format::FormatErrorName(valid.error())));
+  const std::uint64_t k = p.format.shape.ne[0];
+  const std::uint64_t n = p.format.shape.ne[1];
+  if (k % Row(*id).k_multiple != 0 || k >= kMaxK || n >= kMaxRows)
+    return Refused(std::format("grouped combine: K {} must be a multiple of {} below 2^30", k,
+                               Row(*id).k_multiple));
+  if (p.rows_hint < kGroupedGluMinRows || p.experts == nullptr ||
+      !Aligned(p.experts, alignof(Operand)) || p.offsets == nullptr || p.pair_rows == nullptr ||
+      p.experts_count == 0 || p.experts_count > kMaxGridY || p.outputs == 0 || p.first > n ||
+      p.outputs > n - p.first || p.pairs > kMaxRows || p.x_rows > kMaxRows || p.y_rows == 0 ||
+      p.y_rows > kMaxRows || p.combine_used == 0 || p.combine_used > kMaxRows ||
+      p.pairs != p.y_rows * p.combine_used || p.combine_weights == nullptr ||
+      !Aligned(p.combine_weights, alignof(float)) ||
+      (p.combine_shared_gate != nullptr && p.combine_shared == nullptr) ||
+      (p.combine_shared != nullptr && !Aligned(p.combine_shared, alignof(float))) ||
+      (p.combine_shared_gate != nullptr && !Aligned(p.combine_shared_gate, alignof(float))) ||
+      p.combine_bf16 == nullptr || !Aligned(p.combine_bf16, 4) ||
+      ((p.tile_descs != nullptr) != (p.tile_count != nullptr)) ||
+      (p.tile_descs != nullptr &&
+       (p.tile_m == 0 || !Aligned(p.tile_descs, alignof(GroupedTileDesc)) ||
+        !Aligned(p.tile_count, alignof(std::uint32_t)))))
+    return Refused("grouped combine: invalid geometry, route buffers or combine inputs");
+  const bool bf16_in = p.x_bf16 != nullptr;
+  if (bf16_in) {
+    if (p.x != nullptr || !Aligned(p.x_bf16, 16) || p.x_stride % 8 != 0 || p.x_stride < k)
+      return Refused("grouped combine: BF16 input must be 16-byte aligned with x_stride % 8 == 0");
+  } else if (p.x == nullptr || !Aligned(p.x, 16) || p.x_stride % 4 != 0 || p.x_stride < k) {
+    return Refused("grouped combine: F32 input must be 16-byte aligned with x_stride % 4 == 0");
+  }
+  if (p.y == nullptr || p.y_bf16 != nullptr || !Aligned(p.y, alignof(float)) ||
+      p.y_stride != p.outputs)
+    return Refused("grouped combine: F32 output must be packed and 4-byte aligned");
+  Args a;
+  a.w.k = static_cast<std::uint32_t>(k);
+  a.w.rows = static_cast<std::uint32_t>(n);
+  a.w.group = static_cast<std::uint16_t>(p.format.params.group);
+  a.w.bits = p.format.params.bits;
+  a.w.scale_type = static_cast<std::uint8_t>(p.format.params.scale);
+  if (p.format.params.zero_point) a.w.scale_type |= kAffineZeroPoint;
+  if (p.format.params.f16_activations) a.w.scale_type |= kAffineF16Tiles;
+  a.experts = p.experts;
+  a.first = static_cast<std::uint32_t>(p.first);
+  a.outputs = static_cast<std::uint32_t>(p.outputs);
+  a.x = p.x;
+  a.x_bf16 = p.x_bf16;
+  a.x_stride = p.x_stride;
+  a.y = p.y;
+  a.y_stride = p.y_stride;
+  a.offsets = p.offsets;
+  a.pair_rows = p.pair_rows;
+  a.pair_out = p.pair_out;
+  a.tile_descs = p.tile_descs;
+  a.tile_count = p.tile_count;
+  a.tile_m = p.tile_m;
+  a.experts_count = static_cast<std::uint32_t>(p.experts_count);
+  a.pairs = static_cast<std::uint32_t>(p.pairs);
+  a.x_rows = static_cast<std::uint32_t>(p.x_rows);
+  a.y_rows = static_cast<std::uint32_t>(p.y_rows);
+  a.tile_rows = 64;
+  a.rows = 0;
+  a.combine_weights = p.combine_weights;
+  a.combine_shared = p.combine_shared;
+  a.combine_shared_gate = p.combine_shared_gate;
+  a.combine_bf16 = p.combine_bf16;
+  a.combine_used = static_cast<std::uint32_t>(p.combine_used);
+  if (!bf16_in && AffineDensePipeFits(a.w) && p.x_rows > 0 && p.x != nullptr &&
+      Aligned(p.x, 16) && (p.x_stride % 4U) == 0U && p.x_stride >= k) {
+    const std::uint64_t x_bf16_bytes = p.x_rows * k * 2U;
+    const std::uint64_t y_span_bytes = RowSpanBytes(p.y_rows, p.y_stride, p.outputs, 4U);
+    if (p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes && Aligned(p.scratch, 16) &&
+        Apart(p.scratch, x_bf16_bytes, p.x, RowSpanBytes(p.x_rows, p.x_stride, k, 4U)) &&
+        Apart(p.scratch, x_bf16_bytes, p.y, y_span_bytes) &&
+        Apart(p.scratch, x_bf16_bytes, p.experts, p.experts_count * sizeof(Operand)) &&
+        Apart(p.scratch, x_bf16_bytes, p.offsets, (p.experts_count + 1) * sizeof(std::int32_t)) &&
+        Apart(p.scratch, x_bf16_bytes, p.pair_rows, p.pairs * sizeof(std::int32_t)) &&
+        (p.pair_out == nullptr ||
+         Apart(p.scratch, x_bf16_bytes, p.pair_out, p.pairs * sizeof(std::int32_t))) &&
+        Apart(p.scratch, x_bf16_bytes, p.combine_weights, p.pairs * sizeof(float)) &&
+        (p.combine_shared == nullptr ||
+         Apart(p.scratch, x_bf16_bytes, p.combine_shared, y_span_bytes)) &&
+        (p.combine_shared_gate == nullptr ||
+         Apart(p.scratch, x_bf16_bytes, p.combine_shared_gate, p.y_rows * sizeof(float))) &&
+        Apart(p.scratch, x_bf16_bytes, p.combine_bf16,
+              p.y_rows * ((p.outputs + 1U) & ~1ULL) * sizeof(std::uint16_t)) &&
+        (p.tile_descs == nullptr ||
+         (Apart(p.scratch, x_bf16_bytes, p.tile_descs,
+                MaxGroupedTiles(p.pairs, p.experts_count, p.tile_m) * sizeof(GroupedTileDesc)) &&
+          Apart(p.scratch, x_bf16_bytes, p.tile_count, sizeof(std::uint32_t))))) {
+      if (auto ok = LaunchConvertInput({.x = p.x,
+                                        .rows = static_cast<std::uint32_t>(p.x_rows),
+                                        .x_stride = p.x_stride,
+                                        .k = static_cast<std::uint32_t>(k),
+                                        .order = nullptr,
+                                        .out = p.scratch,
+                                        .f16 = false},
+                                       stream);
+          !ok) {
+        return ok;
+      }
+      a.x = nullptr;
+      a.x_bf16 = p.scratch;
+      a.x_stride = k;
+    }
+  }
+  const auto launch = LauncherFor(*id, Template::kGroupedCombine);
+  if (launch == nullptr) return Refused("grouped combine: the decoder has no combine pipe");
+  return launch(a, stream);
+}
+
 Status RunRows(const RowsGather& g, Stream stream) {
   const auto op = OperandOf(g.weight);
   if (!op) {

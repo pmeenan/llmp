@@ -5905,6 +5905,90 @@ std::optional<Match> Bf16RowsMatch(const MatchContext& c, NodeId anchor) {
   return match;
 }
 
+// grouped_down_combine (M3.7 W16B): fuse a routed expert down product
+// (Op::kMatMulId) with its sole reader (kMoeCombine or Op::kExpertReduce,
+// without per-expert down_scale) into kMatMulIdCombine, eliminating the
+// [W, U, T] intermediate buffer and standalone MoeCombineKernel pass.
+std::optional<Match> GroupedDownCombineMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& comb = c.node(anchor);
+  if (c.taken(anchor) || comb.nout != 1) {
+    return std::nullopt;
+  }
+  TensorId down_t{};
+  TensorId ids{};
+  TensorId weights{};
+  TensorId shared{};
+  TensorId shared_gate{};
+  if (comb.key == ir::Fused(FusedKind::kMoeCombine)) {
+    if (comb.nsrc < 4 || comb.nsrc > 6 || (comb.nsrc == 6 && comb.src[5].valid())) {
+      return std::nullopt;
+    }
+    down_t = comb.src[0];
+    ids = comb.src[1];
+    weights = comb.src[2];
+    shared = comb.src[3];
+    if (comb.nsrc >= 5) shared_gate = comb.src[4];
+  } else if (comb.key == Prim(Op::kExpertReduce)) {
+    if (comb.nsrc < 3 || comb.source(3).valid()) {
+      return std::nullopt;
+    }
+    down_t = comb.src[0];
+    weights = comb.src[1];
+    ids = comb.src[2];
+  } else {
+    return std::nullopt;
+  }
+  if (!down_t.valid() || !ids.valid() || !weights.valid() || Only(c, down_t) != anchor) {
+    return std::nullopt;
+  }
+  const NodeId down_id = Made(c, down_t);
+  if (!Is(c, down_id, Op::kMatMulId) || c.taken(down_id)) {
+    return std::nullopt;
+  }
+  const ir::Node& dn = c.node(down_id);
+  if (dn.nsrc != 3 || dn.src[2] != ids) {
+    return std::nullopt;
+  }
+  const auto dp = dn.Params<ir::ProductParams>();
+  if (dp.accumulate != ir::Accumulate::kDefault || dp.hint != ir::ProductHint::kNone ||
+      (dp.arithmetic != ir::ProductArithmetic::kImplementation &&
+       dp.arithmetic != ir::ProductArithmetic::kBf16F32)) {
+    return std::nullopt;
+  }
+  if (shared_gate.valid() && !shared.valid()) {
+    return std::nullopt;
+  }
+  std::array<TensorId, 6> src{dn.src[0], dn.src[1], dn.src[2], weights, shared, shared_gate};
+  const std::size_t nsrc = shared_gate.valid() ? 6U : (shared.valid() ? 5U : 4U);
+  std::array<const ir::TensorDesc*, 6> sd{};
+  for (std::size_t i = 0; i < nsrc; ++i) {
+    sd[i] = src[i].valid() ? &c.tensor(src[i]) : nullptr;
+  }
+  const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(comb.out[0])};
+  if (!c.view().HasCandidate(ir::Fused(FusedKind::kMatMulIdCombine), std::span(sd).first(nsrc), o,
+                             {})) {
+    return std::nullopt;
+  }
+  Building b(c);
+  const std::array<TensorId, 1> outs = {comb.out[0]};
+  if (!b.Add({down_id, anchor}) || !b.Closed(outs)) {
+    return std::nullopt;
+  }
+  auto emit = [anchor, src, nsrc](RewriteContext& r, int) {
+    const ir::Graph& g = r.original();
+    const ir::Node& q = g.node(anchor);
+    ContextOf(r, q);
+    std::array<TensorId, 6> mapped{};
+    for (std::size_t i = 0; i < nsrc; ++i) {
+      mapped[i] = src[i].valid() ? r.Map(src[i]) : TensorId{};
+    }
+    const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
+    r.Set(q.out[0], r.builder().Emit(ir::Fused(FusedKind::kMatMulIdCombine), {},
+                                     std::span(mapped).first(nsrc), req)[0]);
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit));
+}
+
 // bf16_moe_down (Q35-MLX-PF3): a routed expert down product whose only reader
 // is kMoeCombine emits BF16 directly into combine, halving the [W, U, T]
 // intermediate traffic when both sides accept BF16 (prefill rows).
@@ -5998,12 +6082,15 @@ std::optional<Match> Bf16MoeActOutMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   }
   const auto only_down = Only(c, act_t);
-  if (!only_down || !Is(c, *only_down, Op::kMatMulId) || c.taken(*only_down)) {
+  if (!only_down || c.taken(*only_down)) {
     return std::nullopt;
   }
   const NodeId down_id = *only_down;
   const ir::Node& dn = c.node(down_id);
-  if (dn.nsrc != 3 || dn.src[1] != act_t) return std::nullopt;
+  const bool is_down_combine = dn.key == ir::Fused(FusedKind::kMatMulIdCombine);
+  if ((!Is(c, down_id, Op::kMatMulId) && !is_down_combine) || dn.nsrc < 3 || dn.src[1] != act_t) {
+    return std::nullopt;
+  }
   if (c.view().IncumbentArithmetic(c.graph(), dn) != ir::ProductArithmetic::kBf16F32) {
     return std::nullopt;
   }
@@ -6020,10 +6107,12 @@ std::optional<Match> Bf16MoeActOutMatch(const MatchContext& c, NodeId anchor) {
   if (!c.view().HasCandidate(act.key, std::span(a_sd).first(act.nsrc), a_o, act.params)) {
     return std::nullopt;
   }
-  const std::array<const ir::TensorDesc*, 3> d_sd = {&c.tensor(dn.src[0]), &act_bf16,
-                                                     &c.tensor(dn.src[2])};
+  std::array<const ir::TensorDesc*, ir::kMaxSources> d_sd{};
+  for (std::size_t i = 0; i < dn.nsrc; ++i) {
+    d_sd[i] = (i == 1) ? &act_bf16 : (dn.src[i].valid() ? &c.tensor(dn.src[i]) : nullptr);
+  }
   const std::array<const ir::TensorDesc*, 1> d_o = {&c.tensor(dn.out[0])};
-  if (!Has(c, Prim(Op::kMatMulId), d_sd, d_o, dn.params)) {
+  if (!c.view().HasCandidate(dn.key, std::span(d_sd).first(dn.nsrc), d_o, dn.params)) {
     return std::nullopt;
   }
   Building b(c);
@@ -6047,9 +6136,12 @@ std::optional<Match> Bf16MoeActOutMatch(const MatchContext& c, NodeId anchor) {
     }
     const ir::Node& q = g.node(down_id);
     ContextOf(r, q);
-    const std::array<TensorId, 3> src = {r.Map(q.src[0]), r.local()[0], r.Map(q.src[2])};
+    std::array<TensorId, ir::kMaxSources> src{};
+    for (std::size_t i = 0; i < q.nsrc; ++i) {
+      src[i] = (i == 1) ? r.local()[0] : (q.src[i].valid() ? r.Map(q.src[i]) : TensorId{});
+    }
     const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
-    r.Set(q.out[0], bl.Emit(q.key, q.params, src, req)[0]);
+    r.Set(q.out[0], bl.Emit(q.key, q.params, std::span(src).first(q.nsrc), req)[0]);
   };
   return b.Finish({{anchor, 0}, {down_id, 1}}, std::move(emit));
 }

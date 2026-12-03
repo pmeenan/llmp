@@ -85,6 +85,7 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, ir::NodeId anch
 std::optional<Match> HcFoldInputsMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> Bf16InputsMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> Bf16RowsMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> GroupedDownCombineMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> Bf16MoeDownMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> Bf16MoeActOutMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> VecQInputsMatch(const MatchContext& c, ir::NodeId anchor);
