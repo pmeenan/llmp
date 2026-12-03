@@ -3687,19 +3687,33 @@ __global__ void __launch_bounds__(1024, 1)
   for (int k = 0; k < kHc; ++k) {
     sums[k] = 0.0f;
     v[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (live) {
-      float4 r = x[row + (static_cast<std::int64_t>(k) * w4) + c4];
-      if constexpr (kCombine) {
+  }
+  if (live) {
+    // Batch all 4 float4 reads before issuing any streaming stores to avoid
+    // LPDDR5X read/write bus-turnaround bubbles on long-prompt prefill.
+#pragma unroll
+    for (int k = 0; k < kHc; ++k) {
+      v[k] = x[row + (static_cast<std::int64_t>(k) * w4) + c4];
+    }
+    if constexpr (kCombine) {
+#pragma unroll
+      for (int k = 0; k < kHc; ++k) {
         const float g = gains[k];
-        r = make_float4(fmaf(o.x, g, r.x), fmaf(o.y, g, r.y), fmaf(o.z, g, r.z), fmaf(o.w, g, r.w));
+        v[k] = make_float4(fmaf(o.x, g, v[k].x), fmaf(o.y, g, v[k].y), fmaf(o.z, g, v[k].z),
+                           fmaf(o.w, g, v[k].w));
+      }
+#pragma unroll
+      for (int k = 0; k < kHc; ++k) {
         if constexpr (!kPrefetch) {
-          __stcs(&streams[row + (static_cast<std::int64_t>(k) * w4) + c4], r);
+          __stcs(&streams[row + (static_cast<std::int64_t>(k) * w4) + c4], v[k]);
         } else {
-          streams[row + (static_cast<std::int64_t>(k) * w4) + c4] = r;
+          streams[row + (static_cast<std::int64_t>(k) * w4) + c4] = v[k];
         }
       }
-      v[k] = r;
-      sums[k] = Dot4(r, r);
+    }
+#pragma unroll
+    for (int k = 0; k < kHc; ++k) {
+      sums[k] = Dot4(v[k], v[k]);
     }
   }
   BlockSums<kHc>(sums, kHc, shared);

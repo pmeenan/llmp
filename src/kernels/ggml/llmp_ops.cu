@@ -3970,6 +3970,322 @@ std::expected<void, KernelFailure> RunMxfp8Swizzle(LaunchContext& launch, ggml_t
 
 namespace {
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+
+__device__ __forceinline__ void Mxfp8CpAsyncCg16(void* smem_ptr, const void* gmem_ptr) {
+  const std::uint32_t smem_addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(gmem_ptr)
+               : "memory");
+}
+
+__device__ __forceinline__ void Mxfp8CpAsyncCg16Zero(void* smem_ptr, const void* gmem_ptr) {
+  const std::uint32_t smem_addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n" ::"r"(smem_addr), "l"(gmem_ptr)
+               : "memory");
+}
+
+__device__ __forceinline__ void Mxfp8CpAsyncCommit() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int kPending>
+__device__ __forceinline__ void Mxfp8CpAsyncWait() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(kPending) : "memory");
+}
+
+template <int kByteId>
+__device__ __forceinline__ void Mxfp8MmaE4m3(float d[4], std::uint32_t a0, std::uint32_t a1,
+                                             std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
+                                             std::uint32_t b1, std::uint32_t a_scale,
+                                             std::uint32_t b_scale) {
+  if constexpr (kByteId == 0) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3."
+        "f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+        "%10, {0, 0}, %11, {0, 0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(a_scale), "r"(b_scale));
+  } else if constexpr (kByteId == 1) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3."
+        "f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+        "%10, {1, 0}, %11, {1, 0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(a_scale), "r"(b_scale));
+  } else if constexpr (kByteId == 2) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3."
+        "f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+        "%10, {2, 0}, %11, {2, 0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(a_scale), "r"(b_scale));
+  } else {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3."
+        "f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+        "%10, {3, 0}, %11, {3, 0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(a_scale), "r"(b_scale));
+  }
+}
+
+#endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+
+// Compact 2-warp (64-thread, BN=16) or 4-warp (128-thread, BN=32/64) Blackwell
+// block-scaled MXFP8 MMA kernel for small-M (m <= 16) projections where
+// CUTLASS's 128x128 tile wastes 88%+ of compute or under-occupies the GPU's
+// SMs. BM=16, BK=128 (4 x 32-element MXFP8 blocks), XOR-swizzled SMEM for zero
+// bank conflicts, 3-stage cp.async.cg pipeline, safe PDL.
+template <int kBN, int kStages, bool kBf16, bool kAdd>
+__global__ void __launch_bounds__(kBN == 16 ? 64 : 128, kBN == 64 ? 3 : 4)
+    Mxfp8CompactMmaKernel(const std::uint8_t* a, const std::uint8_t* a_scales,
+                          const std::uint8_t* b, const std::uint8_t* b_scales, const float* c,
+                          void* d, int m, int n, int k) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  constexpr int kWarps = (kBN == 16) ? 2 : 4;
+  constexpr int kThreads = kWarps * 32;
+  constexpr int kNTiles = kBN / (kWarps * 8);  // 1 for BN=16/32, 2 for BN=64
+  static_assert(kBN == 16 || kBN == 32 || kBN == 64);
+  static_assert(kStages >= 2 && kStages <= 3);
+
+  alignas(16) __shared__ uint4 smem_a[kStages][16][8];
+  alignas(16) __shared__ uint4 smem_b[kStages][kBN][8];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int l = lane & 3;
+  const int n0 = static_cast<int>(blockIdx.x) * kBN;
+  if (n0 >= n) {
+    return;
+  }
+
+  ggml_cuda_pdl_sync();
+
+  const int num_k_stages = k >> 7;  // k % 128 == 0
+  const std::uint64_t blocks = static_cast<std::uint64_t>(k >> 5);
+  constexpr int kRowsPerStep = kThreads / 8;  // 8 for 64T, 16 for 128T
+  const int ar0 = tid >> 3;
+  const int ac = tid & 7;
+
+  auto issue_stage = [&](int ks, int buf) {
+    const std::int64_t k_off = static_cast<std::int64_t>(ks) << 7;
+#pragma unroll
+    for (int i = 0; i < (16 / kRowsPerStep); ++i) {
+      const int ar = (i * kRowsPerStep) + ar0;
+      const int ac_swz = ac ^ (ar & 7);
+      if (ar < m) {
+        Mxfp8CpAsyncCg16(&smem_a[buf][ar][ac_swz],
+                         a + (static_cast<std::int64_t>(ar) * k) + k_off + (ac << 4));
+      } else {
+        Mxfp8CpAsyncCg16Zero(&smem_a[buf][ar][ac_swz], a);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < (kBN / kRowsPerStep); ++i) {
+      const int br = (i * kRowsPerStep) + ar0;
+      const int bc_swz = ac ^ (br & 7);
+      const int gn = n0 + br;
+      if (gn < n) {
+        Mxfp8CpAsyncCg16(&smem_b[buf][br][bc_swz],
+                         b + (static_cast<std::int64_t>(gn) * k) + k_off + (ac << 4));
+      } else {
+        Mxfp8CpAsyncCg16Zero(&smem_b[buf][br][bc_swz], b);
+      }
+    }
+    Mxfp8CpAsyncCommit();
+  };
+
+  const int preload = min(kStages - 1, num_k_stages);
+  for (int s = 0; s < preload; ++s) {
+    issue_stage(s, s);
+  }
+
+  float acc[kNTiles][4];
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+    acc[nt][0] = 0.0f;
+    acc[nt][1] = 0.0f;
+    acc[nt][2] = 0.0f;
+    acc[nt][3] = 0.0f;
+  }
+
+  const int rsc = g + ((lane & 1) * 8);
+  const std::uint8_t* a_sf_ptr = a_scales + (static_cast<std::uint64_t>(rsc) * 16U);
+  const std::uint8_t* b_sf_ptr[kNTiles];
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+    const int col = n0 + (((warp * kNTiles) + nt) * 8) + g;
+    b_sf_ptr[nt] = b_scales + moe::SfOffset(static_cast<std::uint64_t>(col), 0U, blocks);
+  }
+
+  for (int ks = 0; ks < num_k_stages; ++ks) {
+    const int next_ks = ks + (kStages - 1);
+    if (next_ks < num_k_stages) {
+      issue_stage(next_ks, next_ks % kStages);
+      Mxfp8CpAsyncWait<kStages - 1>();
+    } else {
+      Mxfp8CpAsyncWait<0>();
+    }
+    __syncthreads();
+
+    const int buf = ks % kStages;
+    const std::uint32_t sc_a = *reinterpret_cast<const std::uint32_t*>(a_sf_ptr);
+    a_sf_ptr += 512;
+    std::uint32_t sc_b[kNTiles];
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+      sc_b[nt] = *reinterpret_cast<const std::uint32_t*>(b_sf_ptr[nt]);
+      b_sf_ptr[nt] += 512;
+    }
+
+    auto run_kb = [&](auto kb_tag) {
+      constexpr int kKb = decltype(kb_tag)::value;
+      const int c0 = (2 * kKb) ^ g;
+      const int c1 = ((2 * kKb) + 1) ^ g;
+      const std::uint32_t a0 = reinterpret_cast<const std::uint32_t*>(&smem_a[buf][g][c0])[l];
+      const std::uint32_t a1 = reinterpret_cast<const std::uint32_t*>(&smem_a[buf][g + 8][c0])[l];
+      const std::uint32_t a2 = reinterpret_cast<const std::uint32_t*>(&smem_a[buf][g][c1])[l];
+      const std::uint32_t a3 = reinterpret_cast<const std::uint32_t*>(&smem_a[buf][g + 8][c1])[l];
+#pragma unroll
+      for (int nt = 0; nt < kNTiles; ++nt) {
+        const int br = (((warp * kNTiles) + nt) * 8) + g;
+        const std::uint32_t b0 = reinterpret_cast<const std::uint32_t*>(&smem_b[buf][br][c0])[l];
+        const std::uint32_t b1 = reinterpret_cast<const std::uint32_t*>(&smem_b[buf][br][c1])[l];
+        Mxfp8MmaE4m3<kKb>(acc[nt], a0, a1, a2, a3, b0, b1, sc_a, sc_b[nt]);
+      }
+    };
+    run_kb(std::integral_constant<int, 0>{});
+    run_kb(std::integral_constant<int, 1>{});
+    run_kb(std::integral_constant<int, 2>{});
+    run_kb(std::integral_constant<int, 3>{});
+
+    __syncthreads();
+  }
+
+  const int r0 = g;
+  const int r8 = g + 8;
+  if constexpr (kAdd) {
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+      const int col = n0 + (((warp * kNTiles) + nt) * 8) + (l * 2);
+      if (col < n) {
+        if (r0 < m) {
+          const float2 cv = *reinterpret_cast<const float2*>(
+              c + (static_cast<std::int64_t>(r0) * n) + col);
+          acc[nt][0] += cv.x;
+          acc[nt][1] += cv.y;
+        }
+        if (r8 < m) {
+          const float2 cv = *reinterpret_cast<const float2*>(
+              c + (static_cast<std::int64_t>(r8) * n) + col);
+          acc[nt][2] += cv.x;
+          acc[nt][3] += cv.y;
+        }
+      }
+    }
+  }
+
+  ggml_cuda_pdl_lc();
+
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+    const int col = n0 + (((warp * kNTiles) + nt) * 8) + (l * 2);
+    if (col < n) {
+      if constexpr (kBf16) {
+        auto* out = static_cast<__nv_bfloat16*>(d);
+        if (r0 < m) {
+          *reinterpret_cast<__nv_bfloat162*>(out + (static_cast<std::int64_t>(r0) * n) + col) =
+              __float22bfloat162_rn(make_float2(acc[nt][0], acc[nt][1]));
+        }
+        if (r8 < m) {
+          *reinterpret_cast<__nv_bfloat162*>(out + (static_cast<std::int64_t>(r8) * n) + col) =
+              __float22bfloat162_rn(make_float2(acc[nt][2], acc[nt][3]));
+        }
+      } else {
+        auto* out = static_cast<float*>(d);
+        if (r0 < m) {
+          *reinterpret_cast<float2*>(out + (static_cast<std::int64_t>(r0) * n) + col) =
+              make_float2(acc[nt][0], acc[nt][1]);
+        }
+        if (r8 < m) {
+          *reinterpret_cast<float2*>(out + (static_cast<std::int64_t>(r8) * n) + col) =
+              make_float2(acc[nt][2], acc[nt][3]);
+        }
+      }
+    }
+  }
+#else
+  (void)a;
+  (void)a_scales;
+  (void)b;
+  (void)b_scales;
+  (void)c;
+  (void)d;
+  (void)m;
+  (void)n;
+  (void)k;
+#endif
+}
+
+bool UseCompactMxfp8Mma(const mxfp8::Gemm& gemm) {
+  return gemm.m >= 1 && gemm.m <= 16 && gemm.n >= 1 && (gemm.n % 2) == 0 && gemm.k >= 128 &&
+         (gemm.k % 128) == 0;
+}
+
+void LaunchMxfp8CompactMma(const mxfp8::Gemm& gemm, int sms, cudaStream_t stream) {
+  const bool use_bn64 = sms > 0 && ((gemm.n + 63) / 64) >= sms;
+  const bool use_bn16 = !use_bn64 && sms > 0 && ((gemm.n + 31) / 32) < sms;
+  const int bn = use_bn64 ? 64 : (use_bn16 ? 16 : 32);
+  const unsigned threads = use_bn16 ? 64U : 128U;
+  const dim3 grid(static_cast<unsigned>((gemm.n + bn - 1) / bn));
+  const ggml_cuda_kernel_launch_params params(grid, dim3(threads), 0, stream);
+  const auto* a = static_cast<const std::uint8_t*>(gemm.a);
+  const auto* a_scales = static_cast<const std::uint8_t*>(gemm.a_scales);
+  const auto* b = static_cast<const std::uint8_t*>(gemm.b);
+  const auto* b_scales = static_cast<const std::uint8_t*>(gemm.b_scales);
+  const auto* c = static_cast<const float*>(gemm.c);
+  if (use_bn64) {
+    if (gemm.c != nullptr) {
+      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<64, 3, false, true>, params, a, a_scales, b,
+                              b_scales, c, gemm.d, gemm.m, gemm.n, gemm.k);
+    } else if (gemm.bf16) {
+      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<64, 3, true, false>, params, a, a_scales, b,
+                              b_scales, c, gemm.d, gemm.m, gemm.n, gemm.k);
+    } else {
+      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<64, 3, false, false>, params, a, a_scales, b,
+                              b_scales, c, gemm.d, gemm.m, gemm.n, gemm.k);
+    }
+  } else if (use_bn16) {
+    if (gemm.c != nullptr) {
+      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<16, 3, false, true>, params, a, a_scales, b,
+                              b_scales, c, gemm.d, gemm.m, gemm.n, gemm.k);
+    } else if (gemm.bf16) {
+      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<16, 3, true, false>, params, a, a_scales, b,
+                              b_scales, c, gemm.d, gemm.m, gemm.n, gemm.k);
+    } else {
+      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<16, 3, false, false>, params, a, a_scales, b,
+                              b_scales, c, gemm.d, gemm.m, gemm.n, gemm.k);
+    }
+  } else {
+    if (gemm.c != nullptr) {
+      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<32, 3, false, true>, params, a, a_scales, b,
+                              b_scales, c, gemm.d, gemm.m, gemm.n, gemm.k);
+    } else if (gemm.bf16) {
+      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<32, 3, true, false>, params, a, a_scales, b,
+                              b_scales, c, gemm.d, gemm.m, gemm.n, gemm.k);
+    } else {
+      ggml_cuda_kernel_launch(Mxfp8CompactMmaKernel<32, 3, false, false>, params, a, a_scales, b,
+                              b_scales, c, gemm.d, gemm.m, gemm.n, gemm.k);
+    }
+  }
+}
+
 mxfp8::Gemm Mxfp8GemmOf(const ggml_tensor* node, bool with_residual = false) {
   const int k = LlmpOpInt(node, 0);
   const int t = LlmpOpInt(node, 2);
@@ -4000,8 +4316,11 @@ std::expected<std::uint64_t, KernelFailure> PlanMxfp8GemmImpl(const LaunchContex
         KernelFailure{.error = KernelError::kRejected,
                       .detail = "the MXFP8 product runs on a compute capability 12.1 device only"});
   }
-  return static_cast<std::uint64_t>(
-      mxfp8::Scratch(Mxfp8GemmOf(node, with_residual), device.nsm, launch.device()));
+  const mxfp8::Gemm gemm = Mxfp8GemmOf(node, with_residual);
+  if (UseCompactMxfp8Mma(gemm)) {
+    return 0;
+  }
+  return static_cast<std::uint64_t>(mxfp8::Scratch(gemm, device.nsm, launch.device()));
 }
 
 std::expected<void, KernelFailure> RunMxfp8GemmImpl(LaunchContext& launch, ggml_tensor* node,
@@ -4011,9 +4330,15 @@ std::expected<void, KernelFailure> RunMxfp8GemmImpl(LaunchContext& launch, ggml_
     return std::unexpected(scratch.error());
   }
   const int sms = ggml_cuda_info().devices[launch.device()].nsm;
+  const mxfp8::Gemm gemm0 = Mxfp8GemmOf(node, with_residual);
+  if (UseCompactMxfp8Mma(gemm0)) {
+    return launch.Run(base::Bytes(0), [gemm0, sms](ggml_backend_cuda_context& context) {
+      LaunchMxfp8CompactMma(gemm0, sms, context.stream());
+    });
+  }
   int status = 0;
   auto ran = launch.Run(base::Bytes(*scratch), [&](ggml_backend_cuda_context& context) {
-    mxfp8::Gemm gemm = Mxfp8GemmOf(node, with_residual);
+    mxfp8::Gemm gemm = gemm0;
     if (*scratch > 0) {
       ggml_cuda_pool_alloc<std::uint8_t> pool(context.pool(), *scratch);
       gemm.scratch = pool.get();

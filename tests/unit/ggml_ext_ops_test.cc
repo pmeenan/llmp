@@ -17673,4 +17673,166 @@ TEST_F(GgmlExtOpsTest, DISABLED_Nvfp4GroupedMmaCrossoverBench) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, Mxfp8CompactMmaMatchesReference) {
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  if ((major * 10 + minor) != 121 || !kg::mxfp8::Available()) {
+    GTEST_SKIP() << "Mxfp8CompactMma requires sm_121a";
+  }
+
+  struct Case {
+    std::int64_t k;
+    std::int64_t n;
+    std::int64_t t;
+  };
+  const std::array<Case, 6> cases = {{
+      {512, 256, 5},
+      {1024, 512, 8},
+      {2048, 1024, 12},
+      {2048, 2048, 12},
+      {2048, 3072, 12},
+      {2048, 4096, 16},
+  }};
+
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto [k, n, t] = cases[ci];
+    const std::int64_t blocks = k / 32;
+    std::vector<std::int8_t> codes(static_cast<std::size_t>(k * n));
+    for (std::size_t idx = 0; idx < codes.size(); ++idx) {
+      std::uint8_t raw = static_cast<std::uint8_t>((idx * 73U + ci * 19U + 11U) & 0xffU);
+      if ((raw & 0x7fU) == 0x7fU) raw ^= 0x01U;
+      codes[idx] = static_cast<std::int8_t>(raw);
+    }
+    std::vector<std::int8_t> scales(static_cast<std::size_t>(blocks * n));
+    for (std::size_t idx = 0; idx < scales.size(); ++idx) {
+      scales[idx] = static_cast<std::int8_t>(120 + ((idx + ci * 5U) % 13U));
+    }
+    const std::vector<float> x_h =
+        Normal(38000U + ci * 17U, static_cast<std::size_t>(k * t), 0.75f);
+    const std::vector<float> res_h =
+        Normal(39000U + ci * 17U, static_cast<std::size_t>(n * t), 0.5f);
+
+    ggml_tensor* tcodes = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, k, n), codes);
+    ggml_tensor* tscales = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, blocks, n), scales);
+    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, t), x_h);
+    ggml_tensor* tres = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, n, t), res_h);
+
+    ggml_tensor* tq = Place(kg::Mxfp8Quantize(c(), tx));
+    ggml_tensor* tsw = Place(kg::Mxfp8Swizzle(c(), tscales));
+    ggml_tensor* ty_f32 = Place(kg::Mxfp8Gemm(c(), tq, tcodes, tsw, GGML_TYPE_F32, t));
+    ggml_tensor* ty_bf16 = Place(kg::Mxfp8Gemm(c(), tq, tcodes, tsw, GGML_TYPE_BF16, t));
+    ggml_tensor* ty_add = Place(kg::Mxfp8GemmAdd(c(), tq, tcodes, tsw, tres, t));
+    ggml_tensor* tref = Place(kg::Mxfp8MulMatVec(c(), tcodes, tsw, tx, true));
+
+    ASSERT_TRUE(kg::CheckMxfp8Quantize(tq).has_value());
+    ASSERT_TRUE(kg::CheckMxfp8Swizzle(tsw).has_value());
+    ASSERT_TRUE(kg::CheckMxfp8Gemm(ty_f32).has_value());
+    ASSERT_TRUE(kg::CheckMxfp8Gemm(ty_bf16).has_value());
+    ASSERT_TRUE(kg::CheckMxfp8GemmAdd(ty_add).has_value());
+    ASSERT_TRUE(kg::CheckMxfp8MulMatVec(tref).has_value());
+
+    // Compact MMA requires 0 bytes of scratch.
+    auto scratch = kg::PlanMxfp8Gemm(launch(), ty_f32);
+    ASSERT_TRUE(scratch.has_value());
+    EXPECT_EQ(*scratch, 0U) << "k=" << k << " n=" << n << " t=" << t;
+
+    Launched(kg::RunMxfp8Quantize(launch(), tq), "mxfp8_quantize");
+    Launched(kg::RunMxfp8Swizzle(launch(), tsw), "mxfp8_swizzle");
+    Launched(kg::RunMxfp8Gemm(launch(), ty_f32), "mxfp8_compact_f32");
+    Launched(kg::RunMxfp8Gemm(launch(), ty_bf16), "mxfp8_compact_bf16");
+    Launched(kg::RunMxfp8GemmAdd(launch(), ty_add), "mxfp8_compact_add");
+    Launched(kg::RunMxfp8MulMatVec(launch(), tref), "mxfp8_vec_ref");
+
+    const auto got_f32 = Download(ty_f32);
+    const auto got_add = Download(ty_add);
+    const auto got_ref = Download(tref);
+    std::vector<ggml_bf16_t> got_bf16(static_cast<std::size_t>(n * t));
+    ASSERT_EQ(cudaMemcpy(got_bf16.data(), ty_bf16->data, got_bf16.size() * sizeof(ggml_bf16_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    const std::string tag =
+        std::format("Mxfp8CompactMma k={} n={} t={}", k, n, t);
+    const std::vector<double> ref_d(got_ref.begin(), got_ref.end());
+    ExpectNmse(got_f32, ref_d, kMxfp8ActivationNmse, tag + " f32");
+
+    std::vector<float> bf16_f32(got_bf16.size());
+    for (std::size_t i = 0; i < got_bf16.size(); ++i) {
+      bf16_f32[i] = ggml_bf16_to_fp32(got_bf16[i]);
+    }
+    const std::vector<double> f32_d(got_f32.begin(), got_f32.end());
+    ExpectNmse(bf16_f32, f32_d, 1e-4, tag + " bf16_vs_f32");
+
+    for (std::size_t i = 0; i < got_add.size(); ++i) {
+      EXPECT_NEAR(got_add[i], got_f32[i] + res_h[i], 1e-4f) << tag << " add idx=" << i;
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, DISABLED_BenchMxfp8CompactMmaVsWide) {
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  if ((major * 10 + minor) != 121 || !kg::mxfp8::Available()) {
+    GTEST_SKIP() << "requires sm_121a";
+  }
+
+  constexpr std::int64_t k = 2048;
+  constexpr std::int64_t blocks = k / 32;
+  std::cout << "\n  M |     N | Wide (us) | MMA-only (us) | Q+MMA (us) | Speedup(MMA) | Speedup(Q+MMA)\n";
+  for (const std::int64_t t : {8, 12, 16}) {
+    const std::vector<float> x_h = Normal(40000U + static_cast<std::uint64_t>(t),
+                                          static_cast<std::size_t>(k * t), 0.75f);
+    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, t), x_h);
+    ggml_tensor* tq = Place(kg::Mxfp8Quantize(c(), tx));
+    for (const std::int64_t n : {256, 512, 1024, 2048, 3072, 4096, 6144}) {
+      std::vector<std::int8_t> codes(static_cast<std::size_t>(k * n), 1);
+      std::vector<std::int8_t> scales(static_cast<std::size_t>(blocks * n), 127);
+      ggml_tensor* tcodes = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, k, n), codes);
+      ggml_tensor* tscales = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, blocks, n), scales);
+      ggml_tensor* tsw = Place(kg::Mxfp8Swizzle(c(), tscales));
+      ggml_tensor* ty_mma = Place(kg::Mxfp8Gemm(c(), tq, tcodes, tsw, GGML_TYPE_F32, t));
+      ggml_tensor* ty_wide = Place(kg::Mxfp8MulMatVec(c(), tcodes, tsw, tx, true));
+
+      Launched(kg::RunMxfp8Swizzle(launch(), tsw), "sw");
+      Launched(kg::RunMxfp8Quantize(launch(), tq), "q");
+
+      auto* stream = static_cast<cudaStream_t>(launch().active_stream().handle);
+      cudaEvent_t ev0 = nullptr;
+      cudaEvent_t ev1 = nullptr;
+      cudaEventCreate(&ev0);
+      cudaEventCreate(&ev1);
+      auto bench = [&](auto&& fn) -> double {
+        for (int i = 0; i < 10; ++i) fn();
+        cudaStreamSynchronize(stream);
+        constexpr int kIters = 100;
+        cudaEventRecord(ev0, stream);
+        for (int i = 0; i < kIters; ++i) fn();
+        cudaEventRecord(ev1, stream);
+        cudaEventSynchronize(ev1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, ev0, ev1);
+        return (static_cast<double>(ms) * 1000.0) / kIters;
+      };
+
+      const double wide_us =
+          bench([&] { ASSERT_TRUE(kg::RunMxfp8MulMatVec(launch(), ty_wide).has_value()); });
+      const double mma_us =
+          bench([&] { ASSERT_TRUE(kg::RunMxfp8Gemm(launch(), ty_mma).has_value()); });
+      const double qmma_us = bench([&] {
+        ASSERT_TRUE(kg::RunMxfp8Quantize(launch(), tq).has_value());
+        ASSERT_TRUE(kg::RunMxfp8Gemm(launch(), ty_mma).has_value());
+      });
+      std::cout << std::format("{:3d} | {:5d} | {:9.2f} | {:13.2f} | {:10.2f} | {:11.2f}x | {:13.2f}x\n",
+                               t, n, wide_us, mma_us, qmma_us, wide_us / mma_us,
+                               wide_us / qmma_us);
+      cudaEventDestroy(ev0);
+      cudaEventDestroy(ev1);
+    }
+  }
+}
+
 }  // namespace
