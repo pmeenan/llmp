@@ -258,7 +258,27 @@ TEST(Exl3ValidateTest, DefaultPlansTakeRowTilesOnlyWhenAsked) {
   const auto p512_sm86 = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, cap2_sm86, 512, 5376,
                                                5376, 2, exl3::Output::kF16, false, true, true);
   ASSERT_TRUE(p512_sm86.has_value());
-  EXPECT_EQ(p512_sm86->shape, 7);
+  EXPECT_EQ(p512_sm86->shape, 9);
+  EXPECT_EQ(p512_sm86->blocks, 96);
+  const auto p96_sm86 = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, cap2_sm86, 96, 5376,
+                                              5376, 2, exl3::Output::kF16, false, true, true);
+  ASSERT_TRUE(p96_sm86.has_value());
+  EXPECT_EQ(p96_sm86->shape, 6);
+  const auto p512_sm86_narrow = exl3::DefaultGemmPlan(
+      llmp::format::Codebook::kMul1, cap2_sm86, 512, 896, 4864, 2, exl3::Output::kF16, false, true,
+      true);
+  ASSERT_TRUE(p512_sm86_narrow.has_value());
+  EXPECT_EQ(p512_sm86_narrow->shape, 7);
+  const auto p16_sm86 = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, cap2_sm86, 16, 5376,
+                                              5376, 2, exl3::Output::kF16, false, true, true);
+  ASSERT_TRUE(p16_sm86.has_value());
+  EXPECT_LE(exl3::kTileM.at(static_cast<std::size_t>(p16_sm86->shape)), 16);
+  exl3::PackedCapacity cap2_sm80 = cap2;
+  cap2_sm80.arch = 80;
+  const auto p512_sm80 = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, cap2_sm80, 512, 5376,
+                                               5376, 2, exl3::Output::kF16, false, true, true);
+  ASSERT_TRUE(p512_sm80.has_value());
+  EXPECT_EQ(p512_sm80->shape, 7);
 }
 
 // The 16-row tile of a single product (D2f-1c, X3K2): the largest tile with

@@ -65,7 +65,7 @@ __host__ __device__ constexpr size_t TotalSmemOf(size_t main_smem_no_ids) {
          (kIds ? static_cast<size_t>(kBN) * sizeof(int32_t) : 0);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
 constexpr int kColYU4 = kColYBytes / 16;      // 9
 constexpr int kColYU32 = kColYBytes / 4;      // 36
@@ -502,7 +502,7 @@ __device__ __forceinline__ void WriteEpilogue(
   }
 }
 
-#endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
 
 inline int64_t TotalXBytes(const mmq_args& args, int blocks_per_row, int block_bytes) {

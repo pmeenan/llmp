@@ -30,7 +30,7 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
                           int64_t stride_col_add, int64_t stride_channel_add,
                           int64_t stride_sample_add, int nchannels_y, int channel_ratio,
                           int sample_ratio, int m_tiles, int n_tiles) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
   constexpr int kStagesX = 2;
   static_assert(kWarpsM * kWarpsN == kNumThreads / 32);
@@ -374,7 +374,7 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
                           int64_t stride_sample_dst, int64_t stride_col_add,
                           int64_t stride_channel_add, int64_t stride_sample_add, int nchannels_y,
                           int channel_ratio, int sample_ratio, int m_tiles, int n_tiles) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
   constexpr int kBlocksPerBK = 4;  // 128 K-elements
   constexpr int kRowXBytes = 176;  // 11 x 16 B (44 u32 -> 0 SMEM bank conflicts); shift+136 <= 150
@@ -804,7 +804,10 @@ cudaError_t LaunchByType(const mmq_args& args, const float* gate_f32, ggml_glu_o
 }  // namespace
 
 bool CanUseQ4KQ80Int8Mma(int device_cc, const mmq_args& args) {
-  if (!blackwell_mma_available(device_cc)) {
+  const bool is_blackwell = blackwell_mma_available(device_cc);
+  const bool is_ampere_ga10x =
+      !is_blackwell && ampere_mma_available(device_cc) && device_cc >= GGML_CUDA_CC_AMPERE_GA10X;
+  if (!is_blackwell && !is_ampere_ga10x) {
     return false;
   }
   if (!IsSupportedInt8MmaType(args.type_x)) {
@@ -843,24 +846,33 @@ bool CanUseQ4KQ80Int8Mma(int device_cc, const mmq_args& args) {
     }
   }
   if (has_ids) {
-    // Routed MoE: gate on measured profitable tile widths (J_best in [32, 128]).
-    if (args.ntj <= 0 || args.ntj > 65535 || args.J_best < 32 || args.J_best > 128 ||
-        args.nchannels_x <= 0 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
-        args.nsamples_y != 1) {
+    // Routed MoE: gate on measured GB10 profitable tile widths (J_best in [32, 128]).
+    if (!is_blackwell || args.ntj <= 0 || args.ntj > 65535 || args.J_best < 32 ||
+        args.J_best > 128 || args.nchannels_x <= 0 || args.nchannels_y != 1 ||
+        args.nsamples_x != 1 || args.nsamples_y != 1) {
       return false;
     }
   } else {
-    // Dense / batched-head: gate strictly on measured GB10 winning regimes
-    // (Q2_K >= 64; Q4_K/Q5_K/Q6_K >= 128; Q8_0 >= 3072; Q3_K/IQ4_XS >= 4096;
-    // IQ4_NL >= 6144).
-    const int64_t min_cols =
-        (args.type_x == GGML_TYPE_Q2_K)                                     ? 64
-        : (args.type_x == GGML_TYPE_Q8_0)                                   ? 3072
-        : (args.type_x == GGML_TYPE_Q3_K || args.type_x == GGML_TYPE_IQ4_XS) ? 4096
-        : (args.type_x == GGML_TYPE_IQ4_NL)                                 ? 6144
-                                                                            : 128;
-    if (args.ncols_dst < min_cols) {
-      return false;
+    // Dense / batched-head: gate strictly on per-arch measured winning regimes.
+    // Blackwell (sm_120+): Q2_K >= 64; Q4_K/Q5_K/Q6_K >= 128; Q8_0 >= 3072;
+    // Q3_K/IQ4_XS >= 4096; IQ4_NL >= 6144.
+    // Ampere (sm_86): measured on RTX 3080 Ti (llmp_mmq_width_bench, M=64..8192):
+    // only Q2_K at exact 64-tile widths M in {64, 128} beats upstream MMQ
+    // (+4-6% at M=64, +23-47% at M=128); all other types/widths stay on upstream MMQ.
+    if (is_blackwell) {
+      const int64_t min_cols =
+          (args.type_x == GGML_TYPE_Q2_K)                                     ? 64
+          : (args.type_x == GGML_TYPE_Q8_0)                                   ? 3072
+          : (args.type_x == GGML_TYPE_Q3_K || args.type_x == GGML_TYPE_IQ4_XS) ? 4096
+          : (args.type_x == GGML_TYPE_IQ4_NL)                                 ? 6144
+                                                                              : 128;
+      if (args.ncols_dst < min_cols) {
+        return false;
+      }
+    } else {
+      if (args.type_x != GGML_TYPE_Q2_K || (args.ncols_dst != 64 && args.ncols_dst != 128)) {
+        return false;
+      }
     }
     const int64_t planes = args.nchannels_y * args.nsamples_y;
     if (planes <= 0 || planes > 65535 || args.nchannels_x <= 0 || args.nsamples_x <= 0 ||

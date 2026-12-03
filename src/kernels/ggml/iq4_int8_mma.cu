@@ -29,7 +29,7 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
                             int64_t stride_col_add, int64_t stride_channel_add,
                             int64_t stride_sample_add, int nchannels_y, int channel_ratio,
                             int sample_ratio, int m_tiles, int n_tiles) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
   constexpr int kStagesX = 2;
   constexpr int kRowXBytes = 144;  // 9 x 16 B = 36 u32 (bank-conflict-free); shift(0|8)+136 <= 144
@@ -384,7 +384,7 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
                             int64_t stride_col_add, int64_t stride_channel_add,
                             int64_t stride_sample_add, int nchannels_y, int channel_ratio,
                             int sample_ratio, int m_tiles, int n_tiles) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
   constexpr int kBlocksPerBK = 4;  // 128 K-elements
   constexpr int kRowXBytes = 112;  // 7 x 16 B (28 u32 -> 0 SMEM bank conflicts); shift+72 <= 86

@@ -28,7 +28,7 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
                           int64_t stride_col_add, int64_t stride_channel_add,
                           int64_t stride_sample_add, int nchannels_y, int channel_ratio,
                           int sample_ratio, int m_tiles, int n_tiles) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
   constexpr int kStagesX = 2;
   static_assert(kWarpsM * kWarpsN == kNumThreads / 32);
@@ -383,7 +383,7 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
                           int64_t stride_sample_dst, int64_t stride_col_add,
                           int64_t stride_channel_add, int64_t stride_sample_add, int nchannels_y,
                           int channel_ratio, int sample_ratio, int m_tiles, int n_tiles) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
   constexpr int kStagesX = 2;
   constexpr int kActiveXU4 = 14;  // shift (0..14) + 210 <= 224 = 14 x 16 B
