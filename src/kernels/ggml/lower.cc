@@ -68,6 +68,7 @@
 namespace llmp::kernels::ggml {
 
 static_assert(kGdnOwnersMax == static_cast<int>(ir::kGdnOwnersMax));
+static_assert(kGdnOwnersCommitStepMax == static_cast<int>(ir::kGdnOwnersCommitStepMax));
 
 std::vector<execution::Choice> GraphPlan::Choices() const {
   std::vector<execution::Choice> choices;
@@ -7319,6 +7320,70 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       }
       return std::nullopt;
     };
+    // Fuse 2-3 sibling dense llmp.vecq projections sharing the same Q8_1 input
+    // (e.g. Q+K+V, ssm_in siblings, drafter projections) into one
+    // llmp.vecq.siblings launch with safe PDL.
+    if (impl.name == "llmp.vecq.dense" && want.size() == 1 && VecQSiblingsEligible(want[0]) &&
+        LlmpOpInt(want[0], 0) <= 8 && !overlaps(want[0], want[0]->src[1], false) &&
+        !overlaps(want[0], want[0]->src[0], false)) {
+      std::vector<ggml_tensor*> sib_nodes = {want[0]};
+      std::vector<std::size_t> sib_origins = {i};
+      const ggml_tensor* const q8 = want[0]->src[1];
+      constexpr std::size_t kMaxLookahead = 12;
+      std::size_t seen = 0;
+      for (std::size_t k = i + 1;
+           k < plan_.steps.size() && sib_nodes.size() < static_cast<std::size_t>(kVecQSiblingsMax);
+           ++k) {
+        if (!same_context(i, k)) break;
+        if (consumed[k] || wanted[k].empty()) continue;
+        if (++seen > kMaxLookahead) break;
+        bool writes_q8 = false;
+        for (const ggml_tensor* wt : wanted[k]) {
+          if (overlaps(wt, q8, false)) {
+            writes_q8 = true;
+            break;
+          }
+        }
+        if (writes_q8) break;
+        if (registry_.at(plan_.steps[k].implementation).name == "llmp.vecq.dense" &&
+            wanted[k].size() == 1 && VecQSiblingsCompatible(want[0], wanted[k][0])) {
+          ggml_tensor* const cand = wanted[k][0];
+          bool safe = !overlaps(cand, q8, false) && !overlaps(cand, cand->src[0], false);
+          for (std::size_t si = 0; safe && si < sib_nodes.size(); ++si) {
+            if (overlaps(cand, sib_nodes[si], false) ||
+                overlaps(cand, sib_nodes[si]->src[0], false) ||
+                overlaps(sib_nodes[si], cand->src[0], false)) {
+              safe = false;
+            }
+          }
+          for (std::size_t m = i + 1; safe && m < k; ++m) {
+            if (consumed[m] || wanted[m].empty() || std::ranges::contains(sib_origins, m))
+              continue;
+            for (const ggml_tensor* wt : wanted[m]) {
+              if (overlaps(wt, cand, false) || overlaps(wt, cand->src[0], false)) {
+                safe = false;
+                break;
+              }
+              for (int s_i = 0; s_i < GGML_MAX_SRC; ++s_i) {
+                if (wt->src[s_i] != nullptr && overlaps(wt->src[s_i], cand, false)) {
+                  safe = false;
+                  break;
+                }
+              }
+              if (!safe) break;
+            }
+          }
+          if (safe) {
+            sib_nodes.push_back(cand);
+            sib_origins.push_back(k);
+          }
+        }
+      }
+      if (sib_nodes.size() >= 2) {
+        if (auto e = emit(kVecQSiblingsName, std::move(sib_nodes), sib_origins); !e) return e;
+        continue;
+      }
+    }
     // Direct Q8_1 GLU epilogue requires 32 rows/CTA (4x fewer CTAs than VecQKernel's
     // 8 rows/CTA). On GB10, routed nrows < 4096 (e.g. GLM-4.7-Flash ffn=1536) loses
     // ~3% at C2/C4 from reduced CTA parallelism, so only auto-fuse when nrows >= 4096.
@@ -9155,7 +9220,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto p = n.Params<ir::GdnOwnersCommitStepParams>();
       const std::size_t owners = p.owners;
       if (owners == 0 || owners > ir::kGdnOwnersCommitStepMax || n.nsrc != 1 + (4 * owners)) {
-        return Refused("gdn_owners_commit_step expects 1 to 2 owners");
+        return Refused("gdn_owners_commit_step expects 1 to 4 owners");
       }
       std::array<ggml_tensor*, 4 * ir::kGdnOwnersCommitStepMax> quads{};
       for (std::size_t i = 0; i < 4 * owners; ++i) quads[i] = src(1 + i);
@@ -10851,6 +10916,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 2)
         return Refused("a vecq GLU/Q8_1 pair without its two nodes");
       if (!measuring) valid = CheckVecQGluQ8(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kVecQSiblingsName) {
+      if (step.nodes.size() < 2 || step.nodes.size() > static_cast<std::size_t>(kVecQSiblingsMax))
+        return Refused("a vecq.siblings fusion without its 2 to 3 nodes");
+      if (!measuring) valid = CheckVecQSiblings(step.nodes);
     } else if (step.implementation == kBlockMixRmsNormName ||
                step.implementation == kBlockMixRmsNormElideName ||
                step.implementation == kBlockMixRmsNormBf16ElideName) {

@@ -960,7 +960,7 @@ struct GdnOwnersCommitStepParams {
 // four) and a state each within kMaxSources (graph.h).
 inline constexpr std::uint32_t kGdnOwnersMax = 7;
 inline constexpr std::uint32_t kGdnOwnersCommitHistMax = 5;
-inline constexpr std::uint32_t kGdnOwnersCommitStepMax = 2;
+inline constexpr std::uint32_t kGdnOwnersCommitStepMax = 4;
 
 // Fused MLA latent KV cache preparation (kMlaKvPrep): up to 4 owners in one
 // launch (3 fixed sources + 2 sources per owner = 11 <= GGML_MAX_SRC = 12).

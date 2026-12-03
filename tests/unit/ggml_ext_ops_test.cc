@@ -16758,6 +16758,74 @@ TEST_F(GgmlExtOpsTest, VecQGluQ8MatchesSeparateGluAndQuantize) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, VecQSiblingsMatchesSeparateVecQ) {
+  constexpr std::int64_t kInner = 512;
+  struct GroupCase {
+    std::string_view label;
+    std::vector<ggml_type> types;
+    std::vector<std::int64_t> rows;
+  };
+  const std::vector<GroupCase> cases = {
+      {"qkv_q4k", {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K}, {512, 128, 128}},
+      {"qkv_q8_0_odd", {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, {257, 129, 63}},
+      {"mixed_unsloth_qkv", {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}, {384, 128, 128}},
+      {"two_sibs_mixed", {GGML_TYPE_Q5_K, GGML_TYPE_Q4_0}, {256, 130}},
+  };
+  for (const auto& tc : cases) {
+    for (const std::int64_t tokens : {std::int64_t{1}, std::int64_t{2}, std::int64_t{4}, std::int64_t{6}}) {
+      SCOPED_TRACE(std::format("{} tokens={}", tc.label, tokens));
+      const auto x_v = Normal(2701U + static_cast<unsigned>(tokens),
+                              static_cast<std::size_t>(kInner * tokens), 0.7f);
+      ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kInner, tokens), x_v);
+      ggml_tensor* q8_in = Place(kg::QuantizeQ8(c(), tx));
+      Launched(kg::RunQuantizeQ8(launch(), q8_in), "q8_in");
+
+      std::vector<ggml_tensor*> refs;
+      std::vector<ggml_tensor*> sibs;
+      std::vector<const ggml_tensor*> const_sibs;
+      for (std::size_t s = 0; s < tc.types.size(); ++s) {
+        const Quantized wq =
+            Quantize(tc.types[s], kInner, tc.rows[s], 2710U + static_cast<unsigned>(s));
+        ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), tc.types[s], kInner, tc.rows[s]), wq.bytes);
+        ggml_tensor* ref = Place(kg::VecQ(c(), tw, q8_in, nullptr, tokens, false));
+        kg::SetVecQOneToken(ref);
+        Launched(kg::RunVecQ(launch(), ref), "ref_vecq");
+        refs.push_back(ref);
+
+        ggml_tensor* sib = Place(kg::VecQ(c(), tw, q8_in, nullptr, tokens, false));
+        sibs.push_back(sib);
+        const_sibs.push_back(sib);
+      }
+      ASSERT_TRUE(kg::CheckVecQSiblings(const_sibs).has_value());
+      Launched(kg::RunVecQSiblings(launch(), sibs), "fused_vecq_siblings");
+      for (std::size_t s = 0; s < sibs.size(); ++s) {
+        const auto want = Download<float>(refs[s]);
+        const auto got = Download<float>(sibs[s]);
+        ASSERT_EQ(got.size(), want.size());
+        for (std::size_t i = 0; i < got.size(); ++i) {
+          EXPECT_NEAR(got[i], want[i], 1e-4f) << "sib=" << s << " idx=" << i;
+        }
+      }
+    }
+  }
+  // Rejection checks: single node or mismatched q8_1 input must be refused.
+  {
+    const auto x_v = Normal(2790U, static_cast<std::size_t>(kInner), 0.5f);
+    ggml_tensor* tx0 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kInner, 1), x_v);
+    ggml_tensor* tx1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kInner, 1), x_v);
+    ggml_tensor* q8_0 = Place(kg::QuantizeQ8(c(), tx0));
+    ggml_tensor* q8_1 = Place(kg::QuantizeQ8(c(), tx1));
+    const Quantized wq = Quantize(GGML_TYPE_Q4_K, kInner, 128, 2791U);
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_Q4_K, kInner, 128), wq.bytes);
+    ggml_tensor* n0 = Place(kg::VecQ(c(), tw, q8_0, nullptr, 1, false));
+    ggml_tensor* n1 = Place(kg::VecQ(c(), tw, q8_1, nullptr, 1, false));
+    const std::array<const ggml_tensor*, 1> solo = {n0};
+    const std::array<const ggml_tensor*, 2> diff_q8 = {n0, n1};
+    EXPECT_FALSE(kg::CheckVecQSiblings(solo).has_value());
+    EXPECT_FALSE(kg::CheckVecQSiblings(diff_q8).has_value());
+  }
+}
+
 TEST_F(GgmlExtOpsTest, Int8MmaQ6KQ5KIq4DenseAndTailShapesMatchReference) {
   struct Case {
     ggml_type type;

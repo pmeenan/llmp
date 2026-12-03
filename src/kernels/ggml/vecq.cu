@@ -31,6 +31,7 @@
 #include <expected>
 #include <initializer_list>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -3199,6 +3200,385 @@ std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* n
       // CheckVecQ admits only what the default launches.
       ggml_cuda_error("LaunchVecQ", __func__, __FILE__, __LINE__,
                       "llmp.vecq refused a node its check admitted");
+    }
+  });
+}
+
+namespace {
+
+struct VecQSiblingsDesc {
+  const void* w[kVecQSiblingsMax]{};
+  float* dst[kVecQSiblingsMax]{};
+  const void* y = nullptr;
+  int nrows[kVecQSiblingsMax]{};
+  int stride_row[kVecQSiblingsMax]{};
+  int dst_token[kVecQSiblingsMax]{};
+  int block_end[kVecQSiblingsMax]{};
+  ggml_type type[kVecQSiblingsMax]{};
+  int n_sibs = 0;
+  int ncols_x = 0;
+  int y_token = 0;
+  int tokens = 0;
+};
+
+template <ggml_type type, int R, int P>
+__device__ __forceinline__ void VecQSiblingsBody(const char* wbase, const block_q8_1* ybase,
+                                                 float* dst_base, int ncols_x, int nrows,
+                                                 int stride_row, int y_token, int dst_token,
+                                                 int tokens, int row0,
+                                                 float (&partial)[3][P][R][32]) {
+  constexpr int qk = ggml_cuda_type_traits<type>::qk;
+  constexpr int qi = ggml_cuda_type_traits<type>::qi;
+  constexpr int vdr = VdrOf(type);
+  constexpr int kWarps = 4;
+  constexpr int threads = kWarps * 32;
+  constexpr int blocks_per_iter = vdr * threads / qi;
+
+  const int tid = (32 * static_cast<int>(threadIdx.y)) + static_cast<int>(threadIdx.x);
+  const int blocks_per_row = ncols_x / qk;
+  const int kbx_offset = row0 * stride_row;
+
+  for (int p = 0; p < tokens; p += P) {
+    const int m = min(P, tokens - p);
+    const block_q8_1* yp[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+      const int tok = p + (j < m ? j : 0);
+      yp[j] = ybase + (tok * y_token);
+    }
+    float tmp[P][R] = {};
+    for (int kbx = tid / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
+      const int kby = kbx * (qk / QK8_1);
+      const int kqs = vdr * (tid % (qi / vdr));
+      if constexpr (PrefetchesOnDevice(type)) {
+        const int ahead = kbx + (2 * blocks_per_iter);
+        if (ahead < blocks_per_row) {
+#pragma unroll
+          for (int i = 0; i < R; ++i) {
+            if (row0 + i < nrows) {
+              const std::size_t at =
+                  static_cast<std::size_t>(kbx_offset + (i * stride_row) + ahead) *
+                  ggml_cuda_type_traits<type>::bs;
+              asm volatile("prefetch.global.L2 [%0];" ::"l"(wbase + at));
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < R; ++i) {
+        if (row0 + i < nrows) {
+          DotMulti<type, P, R, false>(wbase, yp, kby, kbx_offset + (i * stride_row) + kbx, kqs, m,
+                                      tmp, i, 0ULL);
+        }
+      }
+    }
+    if (p + P >= tokens) {
+      ggml_cuda_pdl_lc();
+    }
+    if (threadIdx.y > 0) {
+#pragma unroll
+      for (int j = 0; j < P; ++j) {
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+          partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+        }
+      }
+    }
+    __syncthreads();
+    if (threadIdx.y == 0) {
+#pragma unroll
+      for (int j = 0; j < P; ++j) {
+        if (j >= m) continue;
+        float* dst = dst_base + ((p + j) * dst_token) + row0;
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+#pragma unroll
+          for (int l = 0; l < kWarps - 1; ++l) {
+            tmp[j][i] += partial[l][j][i][threadIdx.x];
+          }
+          tmp[j][i] = warp_reduce_sum<32>(tmp[j][i]);
+          if (static_cast<int>(threadIdx.x) == i && row0 + i < nrows) {
+            dst[i] = tmp[j][i];
+          }
+        }
+      }
+    }
+    if (p + P < tokens) {
+      __syncthreads();
+    }
+  }
+}
+
+template <ggml_type type, int R, int P>
+__launch_bounds__(128, 1) __global__ void VecQSiblingsKernel(const VecQSiblingsDesc a) {
+  constexpr int qk = ggml_cuda_type_traits<type>::qk;
+  constexpr int qi = ggml_cuda_type_traits<type>::qi;
+  constexpr int vdr = VdrOf(type);
+  __shared__ float partial[3][P][R][32];
+
+  const int bid = static_cast<int>(blockIdx.x);
+  int s = 0;
+  int local_bid = bid;
+  if (bid >= a.block_end[0]) {
+    if (a.n_sibs == 2 || bid < a.block_end[1]) {
+      s = 1;
+      local_bid = bid - a.block_end[0];
+    } else {
+      s = 2;
+      local_bid = bid - a.block_end[1];
+    }
+  }
+  const int row0 = R * local_bid;
+  const auto* wbase = static_cast<const char*>(a.w[s]);
+  const int nrows = a.nrows[s];
+  const int stride_row = a.stride_row[s];
+
+  if constexpr (PrefetchesBeforeWait()) {
+    const int tid = (32 * static_cast<int>(threadIdx.y)) + static_cast<int>(threadIdx.x);
+    const int kbx0 = tid / (qi / vdr);
+    if (kbx0 < a.ncols_x / qk) {
+#pragma unroll
+      for (int i = 0; i < R; ++i) {
+        if (row0 + i < nrows) {
+          const std::size_t at =
+              static_cast<std::size_t>(((row0 + i) * stride_row) + kbx0) *
+              ggml_cuda_type_traits<type>::bs;
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(wbase + at));
+        }
+      }
+    }
+  }
+  ggml_cuda_pdl_sync();
+
+  VecQSiblingsBody<type, R, P>(wbase, static_cast<const block_q8_1*>(a.y), a.dst[s], a.ncols_x,
+                               nrows, stride_row, a.y_token, a.dst_token[s], a.tokens, row0,
+                               partial);
+}
+
+template <int R, int P>
+__launch_bounds__(128, 1) __global__ void VecQSiblingsMixedKernel(const VecQSiblingsDesc a) {
+  __shared__ float partial[3][P][R][32];
+
+  const int bid = static_cast<int>(blockIdx.x);
+  int s = 0;
+  int local_bid = bid;
+  if (bid >= a.block_end[0]) {
+    if (a.n_sibs == 2 || bid < a.block_end[1]) {
+      s = 1;
+      local_bid = bid - a.block_end[0];
+    } else {
+      s = 2;
+      local_bid = bid - a.block_end[1];
+    }
+  }
+  const int row0 = R * local_bid;
+  const auto* wbase = static_cast<const char*>(a.w[s]);
+  const auto* ybase = static_cast<const block_q8_1*>(a.y);
+  float* const dst_base = a.dst[s];
+  const int nrows = a.nrows[s];
+  const int stride_row = a.stride_row[s];
+  const int dst_token = a.dst_token[s];
+  const ggml_type t = a.type[s];
+
+  ggml_cuda_pdl_sync();
+
+  switch (t) {
+    case GGML_TYPE_Q4_0:
+      VecQSiblingsBody<GGML_TYPE_Q4_0, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_Q4_1:
+      VecQSiblingsBody<GGML_TYPE_Q4_1, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_Q5_0:
+      VecQSiblingsBody<GGML_TYPE_Q5_0, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_Q5_1:
+      VecQSiblingsBody<GGML_TYPE_Q5_1, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_Q8_0:
+      VecQSiblingsBody<GGML_TYPE_Q8_0, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_MXFP4:
+      VecQSiblingsBody<GGML_TYPE_MXFP4, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                              a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_Q2_K:
+      VecQSiblingsBody<GGML_TYPE_Q2_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_Q3_K:
+      VecQSiblingsBody<GGML_TYPE_Q3_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_Q4_K:
+      VecQSiblingsBody<GGML_TYPE_Q4_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_Q5_K:
+      VecQSiblingsBody<GGML_TYPE_Q5_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_Q6_K:
+      VecQSiblingsBody<GGML_TYPE_Q6_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                             a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_IQ2_XXS:
+      VecQSiblingsBody<GGML_TYPE_IQ2_XXS, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                stride_row, a.y_token, dst_token, a.tokens, row0,
+                                                partial);
+      break;
+    case GGML_TYPE_IQ2_XS:
+      VecQSiblingsBody<GGML_TYPE_IQ2_XS, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                               stride_row, a.y_token, dst_token, a.tokens, row0,
+                                               partial);
+      break;
+    case GGML_TYPE_IQ2_S:
+      VecQSiblingsBody<GGML_TYPE_IQ2_S, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                              a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_IQ3_XXS:
+      VecQSiblingsBody<GGML_TYPE_IQ3_XXS, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                stride_row, a.y_token, dst_token, a.tokens, row0,
+                                                partial);
+      break;
+    case GGML_TYPE_IQ3_S:
+      VecQSiblingsBody<GGML_TYPE_IQ3_S, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
+                                              a.y_token, dst_token, a.tokens, row0, partial);
+      break;
+    case GGML_TYPE_IQ4_NL:
+      VecQSiblingsBody<GGML_TYPE_IQ4_NL, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                               stride_row, a.y_token, dst_token, a.tokens, row0,
+                                               partial);
+      break;
+    case GGML_TYPE_IQ4_XS:
+      VecQSiblingsBody<GGML_TYPE_IQ4_XS, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                               stride_row, a.y_token, dst_token, a.tokens, row0,
+                                               partial);
+      break;
+    default:
+      break;
+  }
+}
+
+template <int R, int P>
+bool LaunchVecQSiblingsHomogeneous(ggml_type type, const VecQSiblingsDesc& d,
+                                   const ggml_cuda_kernel_launch_params& params) {
+  switch (type) {
+    case GGML_TYPE_Q4_0:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q4_0, R, P>, params, d);
+      return true;
+    case GGML_TYPE_Q4_1:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q4_1, R, P>, params, d);
+      return true;
+    case GGML_TYPE_Q5_0:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q5_0, R, P>, params, d);
+      return true;
+    case GGML_TYPE_Q5_1:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q5_1, R, P>, params, d);
+      return true;
+    case GGML_TYPE_Q8_0:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q8_0, R, P>, params, d);
+      return true;
+    case GGML_TYPE_MXFP4:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_MXFP4, R, P>, params, d);
+      return true;
+    case GGML_TYPE_Q2_K:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q2_K, R, P>, params, d);
+      return true;
+    case GGML_TYPE_Q3_K:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q3_K, R, P>, params, d);
+      return true;
+    case GGML_TYPE_Q4_K:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q4_K, R, P>, params, d);
+      return true;
+    case GGML_TYPE_Q5_K:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q5_K, R, P>, params, d);
+      return true;
+    case GGML_TYPE_Q6_K:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q6_K, R, P>, params, d);
+      return true;
+    case GGML_TYPE_IQ2_XXS:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ2_XXS, R, P>, params, d);
+      return true;
+    case GGML_TYPE_IQ2_XS:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ2_XS, R, P>, params, d);
+      return true;
+    case GGML_TYPE_IQ2_S:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ2_S, R, P>, params, d);
+      return true;
+    case GGML_TYPE_IQ3_XXS:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ3_XXS, R, P>, params, d);
+      return true;
+    case GGML_TYPE_IQ3_S:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ3_S, R, P>, params, d);
+      return true;
+    case GGML_TYPE_IQ4_NL:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ4_NL, R, P>, params, d);
+      return true;
+    case GGML_TYPE_IQ4_XS:
+      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ4_XS, R, P>, params, d);
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunVecQSiblings(LaunchContext& launch,
+                                                   std::span<ggml_tensor* const> nodes) {
+  if (auto checked = CheckVecQSiblings(nodes); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [nodes](ggml_backend_cuda_context& context) {
+    constexpr int kRowsPerBlock = 2;
+    const ggml_tensor* lead = nodes[0];
+    const ggml_tensor* q8 = lead->src[1];
+    const std::int64_t k = lead->src[0]->ne[0];
+    const std::int64_t y_row = (k + MATRIX_ROW_PADDING - 1) / MATRIX_ROW_PADDING *
+                               MATRIX_ROW_PADDING / QK8_1;
+    VecQSiblingsDesc d{};
+    d.y = q8->data;
+    d.n_sibs = static_cast<int>(nodes.size());
+    d.ncols_x = static_cast<int>(k);
+    d.y_token = static_cast<int>(y_row);
+    d.tokens = LlmpOpInt(lead, 0);
+    bool homogeneous = true;
+    const ggml_type lead_type = lead->src[0]->type;
+    int total_blocks = 0;
+    for (std::size_t s = 0; s < nodes.size(); ++s) {
+      const ggml_tensor* w = nodes[s]->src[0];
+      const auto type_size = static_cast<std::size_t>(ggml_type_size(w->type));
+      d.w[s] = w->data;
+      d.dst[s] = static_cast<float*>(nodes[s]->data);
+      d.nrows[s] = static_cast<int>(w->ne[1]);
+      d.stride_row[s] = static_cast<int>(w->nb[1] / type_size);
+      d.dst_token[s] = static_cast<int>(nodes[s]->nb[1] / sizeof(float));
+      d.type[s] = w->type;
+      if (w->type != lead_type) homogeneous = false;
+      total_blocks += (d.nrows[s] + kRowsPerBlock - 1) / kRowsPerBlock;
+      d.block_end[s] = total_blocks;
+    }
+    const ggml_cuda_kernel_launch_params params(dim3(static_cast<unsigned>(total_blocks)),
+                                                dim3(32, 4), 0, context.stream());
+    if (homogeneous) {
+      const bool ok =
+          d.tokens == 1
+              ? LaunchVecQSiblingsHomogeneous<kRowsPerBlock, 1>(lead_type, d, params)
+              : LaunchVecQSiblingsHomogeneous<kRowsPerBlock, 4>(lead_type, d, params);
+      if (!ok) {
+        ggml_cuda_error("LaunchVecQSiblings", __func__, __FILE__, __LINE__,
+                        "llmp.vecq.siblings refused a weight type its check admitted");
+      }
+    } else if (d.tokens == 1) {
+      ggml_cuda_kernel_launch(VecQSiblingsMixedKernel<kRowsPerBlock, 1>, params, d);
+    } else {
+      ggml_cuda_kernel_launch(VecQSiblingsMixedKernel<kRowsPerBlock, 4>, params, d);
     }
   });
 }

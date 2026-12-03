@@ -823,8 +823,8 @@ LLMP_FUSED(kGdnOwnersCommitHist, "gdn_owners_commit_hist", sizeof(GdnOwnersCommi
 // (positions I32 [R], state_0 [S], conv_0 [C, max_rows], gate_0 [H, max_rows],
 // beta_0 [H, max_rows], ..., state_{O-1}, conv_{O-1}, gate_{O-1}, beta_{O-1}):
 // GdnOwnersCommitStepParams: multi-owner GDN commit recurrent state update with
-// runtime per-owner keep count. Writes states at slots 1, 5 (mask 0x22);
+// runtime per-owner keep count. Writes states at slots 1, 5, 9, 13 (mask 0x2222);
 // returns a 1-element F32 dummy joined output.
-LLMP_FUSED(kGdnOwnersCommitStep, "gdn_owners_commit_step", sizeof(GdnOwnersCommitStepParams), 5, 9,
+LLMP_FUSED(kGdnOwnersCommitStep, "gdn_owners_commit_step", sizeof(GdnOwnersCommitStepParams), 5, 17,
            InferGdnOwnersCommitStep, ValidateGdnOwnersCommitStep, kFixed, kWhole, false,
-           NoDecomposition, kNone, 0x22, -1, -1)
+           NoDecomposition, kNone, 0x2222, -1, -1)

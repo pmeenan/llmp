@@ -1046,6 +1046,9 @@ ggml_tensor* GdnOwnersCommitHist(ggml_context* context, ggml_tensor* positions,
                   {owners, max_rows, first_owner, taps});
 }
 
+static_assert(2 + (2 * kGdnOwnersCommitStepMax) <= GGML_MAX_SRC);
+static_assert(2 * kGdnOwnersCommitStepMax <= GGML_MAX_SRC);
+
 ggml_tensor* GdnOwnersCommitStep(ggml_context* context, ggml_tensor* positions,
                                  std::span<ggml_tensor* const> quads, std::int64_t k_heads,
                                  std::int64_t max_rows, std::int64_t first_owner, bool grouped) {
@@ -1053,10 +1056,22 @@ ggml_tensor* GdnOwnersCommitStep(ggml_context* context, ggml_tensor* positions,
       quads.size() / 4 > static_cast<std::size_t>(kGdnOwnersCommitStepMax)) {
     return nullptr;
   }
-  const auto owners = static_cast<std::int64_t>(quads.size() / 4);
-  return WithInts(CustomWith(context, GGML_TYPE_F32, {1, 1, 1, 1}, {positions}, quads,
+  const auto owners = static_cast<std::size_t>(quads.size() / 4);
+  ggml_tensor* gb = ggml_new_tensor_1d(context, GGML_TYPE_F32, 1);
+  if (gb == nullptr) return nullptr;
+  std::array<ggml_tensor*, 1 + (2 * kGdnOwnersCommitStepMax)> tail{};
+  for (std::size_t o = 0; o < owners; ++o) {
+    tail[o] = quads[4 * o];                  // state_o
+    tail[owners + o] = quads[(4 * o) + 1];   // conv_o
+    gb->src[2 * o] = quads[(4 * o) + 2];     // gate_o
+    gb->src[(2 * o) + 1] = quads[(4 * o) + 3];  // beta_o
+  }
+  tail[2 * owners] = gb;
+  return WithInts(CustomWith(context, GGML_TYPE_F32, {1, 1, 1, 1}, {positions},
+                             std::span(tail).first((2 * owners) + 1),
                              kTagGdnOwnersCommitStep.data()),
-                  {owners, k_heads, max_rows, first_owner, grouped ? 1 : 0});
+                  {static_cast<std::int64_t>(owners), k_heads, max_rows, first_owner,
+                   grouped ? 1 : 0});
 }
 
 ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
@@ -3954,7 +3969,7 @@ std::expected<void, KernelFailure> CheckGdnOwnersCommitHist(const ggml_tensor* n
 }
 
 std::expected<void, KernelFailure> CheckGdnOwnersCommitStep(const ggml_tensor* node) {
-  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kGdnOwnersCommitStep) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kGdnOwnersCommitStep || !Bound(node)) {
     return Rejected("llmp.gdn.owners_commit_step: wrong op");
   }
   constexpr std::int64_t kS = 128;
@@ -3964,9 +3979,27 @@ std::expected<void, KernelFailure> CheckGdnOwnersCommitStep(const ggml_tensor* n
   const int first_owner = LlmpOpInt(node, 3);
   const int grouped = LlmpOpInt(node, 4);
   if (owners < 1 || owners > kGdnOwnersCommitStepMax || k_heads <= 0 || max_rows < 1 ||
-      max_rows > kGatedDeltaNetLanesTokens || first_owner < 0 || (grouped != 0 && grouped != 1) ||
-      !CheckCustom(node, LlmpOp::kGdnOwnersCommitStep, 1 + (4 * owners))) {
-    return Rejected("llmp.gdn.owners_commit_step: 1 to 2 owners with 1..16 max_rows");
+      max_rows > kGatedDeltaNetLanesTokens || first_owner < 0 || (grouped != 0 && grouped != 1)) {
+    return Rejected("llmp.gdn.owners_commit_step: 1 to 4 owners with 1..16 max_rows");
+  }
+  const int gb_slot = 1 + (2 * owners);
+  for (int i = 0; i < gb_slot; ++i) {
+    if (!Bound(node->src[i])) {
+      return Rejected("llmp.gdn.owners_commit_step: unbound operand");
+    }
+  }
+  const ggml_tensor* gb = node->src[gb_slot];
+  if (gb == nullptr || gb->op != GGML_OP_NONE ||
+      (gb_slot + 1 < GGML_MAX_SRC && node->src[gb_slot + 1] != nullptr)) {
+    return Rejected("llmp.gdn.owners_commit_step: invalid gate/beta bundle");
+  }
+  for (int i = 0; i < 2 * owners; ++i) {
+    if (!Bound(gb->src[i])) {
+      return Rejected("llmp.gdn.owners_commit_step: unbound gate/beta operand");
+    }
+  }
+  if (2 * owners < GGML_MAX_SRC && gb->src[2 * owners] != nullptr) {
+    return Rejected("llmp.gdn.owners_commit_step: extra gate/beta operands");
   }
   const ggml_tensor* pos = node->src[0];
   if (pos->type != GGML_TYPE_I32 || pos->ne[0] < std::int64_t{first_owner + owners} * max_rows ||
@@ -3978,7 +4011,7 @@ std::expected<void, KernelFailure> CheckGdnOwnersCommitStep(const ggml_tensor* n
   if (st_type != GGML_TYPE_F32 && st_type != GGML_TYPE_F16 && st_type != GGML_TYPE_I16) {
     return Rejected("llmp.gdn.owners_commit_step: F32, F16 or Q16_0 state");
   }
-  const std::int64_t heads = node->src[3]->ne[0];
+  const std::int64_t heads = gb->src[0]->ne[0];
   if (heads <= 0 || heads > 65535 || heads % k_heads != 0) {
     return Rejected("llmp.gdn.owners_commit_step: valid head counts");
   }
@@ -3986,10 +4019,10 @@ std::expected<void, KernelFailure> CheckGdnOwnersCommitStep(const ggml_tensor* n
   const std::int64_t want_state_elems =
       st_type == GGML_TYPE_I16 ? (kS * heads * kQ16_0BlockI16) : (kS * kS * heads);
   for (int o = 0; o < owners; ++o) {
-    const ggml_tensor* st = node->src[1 + (4 * o)];
-    const ggml_tensor* conv = node->src[2 + (4 * o)];
-    const ggml_tensor* g = node->src[3 + (4 * o)];
-    const ggml_tensor* b = node->src[4 + (4 * o)];
+    const ggml_tensor* st = node->src[1 + o];
+    const ggml_tensor* conv = node->src[1 + owners + o];
+    const ggml_tensor* g = gb->src[2 * o];
+    const ggml_tensor* b = gb->src[(2 * o) + 1];
     if (st->type != st_type || !ggml_is_contiguous(st) || ggml_nelements(st) != want_state_elems ||
         !IsF32(conv) || !IsF32(g) || !IsF32(b) || !ggml_is_contiguous(conv) ||
         !ggml_is_contiguous(g) || !ggml_is_contiguous(b) || !Shaped(conv, channels, max_rows, 1) ||
@@ -6633,6 +6666,67 @@ std::expected<void, KernelFailure> CheckVecQGluQ8(const ggml_tensor* vecq, const
 
 bool VecQGluQ8Pairs(const ggml_tensor* vecq, const ggml_tensor* q8) {
   return CheckVecQGluQ8(vecq, q8).has_value();
+}
+
+bool VecQSiblingsEligible(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kVecQ) return false;
+  const ggml_tensor* w = node->src[0];
+  const ggml_tensor* q8 = node->src[1];
+  if (w == nullptr || q8 == nullptr || node->src[2] != nullptr) return false;
+  if (LlmpOpInt(node, 1) != 0 || LlmpOpInt(node, 2) != 0 || LlmpOpInt(node, 5) != 0) return false;
+  const int tokens = LlmpOpInt(node, 0);
+  if (tokens < 1 || tokens > kVecQMaxTokens) return false;
+  if (!VecQType(w->type) || w->ne[2] != 1 || w->ne[3] != 1 || w->ne[1] <= 0 ||
+      w->ne[1] >= 65536) {
+    return false;
+  }
+  // Keep dense GB10 Tensor-Core MMA (VecQMmaKernel) for wide multi-token K-quants.
+  if (tokens >= 2 &&
+      ((w->type == GGML_TYPE_Q4_K && w->ne[1] >= 8192) ||
+       (w->type == GGML_TYPE_Q5_K && w->ne[1] >= 4096) ||
+       (w->type == GGML_TYPE_Q6_K && w->ne[1] >= 32768))) {
+    return false;
+  }
+  return true;
+}
+
+bool VecQSiblingsCompatible(const ggml_tensor* a, const ggml_tensor* b) {
+  if (!VecQSiblingsEligible(a) || !VecQSiblingsEligible(b)) return false;
+  if (a == b || a->src[1] != b->src[1]) return false;
+  if (LlmpOpInt(a, 0) != LlmpOpInt(b, 0)) return false;
+  if (a->src[0]->ne[0] != b->src[0]->ne[0]) return false;
+  return true;
+}
+
+std::expected<void, KernelFailure> CheckVecQSiblings(std::span<const ggml_tensor* const> nodes) {
+  if (nodes.size() < 2 || nodes.size() > static_cast<std::size_t>(kVecQSiblingsMax)) {
+    return Rejected("llmp.vecq.siblings requires 2 to 3 sibling vecq nodes");
+  }
+  const ggml_tensor* lead = nodes[0];
+  if (!VecQSiblingsEligible(lead)) {
+    return Rejected("llmp.vecq.siblings lead node is not an eligible dense vecq");
+  }
+  if (auto checked = CheckVecQ(lead); !checked) return checked;
+  std::int64_t total_blocks = (lead->src[0]->ne[1] + 1) / 2;
+  for (std::size_t s = 1; s < nodes.size(); ++s) {
+    if (!VecQSiblingsCompatible(lead, nodes[s])) {
+      return Rejected("llmp.vecq.siblings sibling is incompatible with lead");
+    }
+    if (auto checked = CheckVecQ(nodes[s]); !checked) return checked;
+    total_blocks += (nodes[s]->src[0]->ne[1] + 1) / 2;
+  }
+  if (total_blocks <= 0 || std::cmp_greater(total_blocks, kInt32Max)) {
+    return Rejected("llmp.vecq.siblings grid exceeds 32-bit block count");
+  }
+  for (std::size_t a = 0; a < nodes.size(); ++a) {
+    for (std::size_t b = a + 1; b < nodes.size(); ++b) {
+      if (!Disjoint(nodes[a], nodes[b], false) || !Disjoint(nodes[a], nodes[b]->src[0], false) ||
+          !Disjoint(nodes[b], nodes[a]->src[0], false)) {
+        return Rejected("llmp.vecq.siblings outputs overlap each other or sibling weights");
+      }
+    }
+  }
+  return {};
 }
 
 std::expected<void, KernelFailure> CheckDsv4Route(const ggml_tensor* node) {

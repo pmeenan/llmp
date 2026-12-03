@@ -1973,6 +1973,12 @@ LLMP_GGML_RECIPE(
     ([](ConstNodes n) { return CheckVecQGluQ8(n[0], n[1]); }),
     ([](LaunchContext& launch, Nodes n) { return RunVecQGluQ8(launch, n[0], n[1]); }))
 
+LLMP_GGML_RECIPE(
+    kVecQSiblingsName, llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+    "VecQSiblingsKernel: fused 2-3 sibling dense VecQ projections sharing one Q8_1 input with PDL",
+    0, ([](ConstNodes n) { return CheckVecQSiblings(n); }),
+    ([](LaunchContext& launch, Nodes n) { return RunVecQSiblings(launch, n); }))
+
 LLMP_GGML_RECIPE("llmp.mmvq.prepared", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  "original ggml_cuda_op_mul_mat_vec_q over a shared padded Q8_1 input; "
                  "original MMVQ selection, geometry and reduction, dense one-to-eight columns",

@@ -1645,7 +1645,7 @@ __global__ void __launch_bounds__(128)
 }
 
 // Multi-owner GDN commit state-only recurrence (llmp.gdn.owners_commit_step):
-// advances 1..2 owners' recurrent states in place by per-owner runtime keep
+// advances 1..4 owners' recurrent states in place by per-owner runtime keep
 // count from positions[(first_owner + o) * max_rows].
 template <int kColumns, typename TState = float>
 __global__ void __launch_bounds__(128)
@@ -6850,8 +6850,9 @@ std::expected<void, KernelFailure> RunGdnOwnersCommitStep(LaunchContext& launch,
     const int max_rows = LlmpOpInt(node, 2);
     const int first_owner = LlmpOpInt(node, 3);
     const bool grouped = LlmpOpInt(node, 4) == 1;
-    const int heads = static_cast<int>(node->src[3]->ne[0]);
-    const int channels = static_cast<int>(node->src[2]->ne[0]);
+    const ggml_tensor* gb = node->src[1 + (2 * owners)];
+    const int heads = static_cast<int>(gb->src[0]->ne[0]);
+    const int channels = static_cast<int>(node->src[1 + owners]->ne[0]);
     const ggml_cuda_kernel_launch_params params(
         dim3(static_cast<unsigned>(heads), kS / (4 * kGdnColumns), static_cast<unsigned>(owners)),
         dim3(32, 4), 0, context.stream());
@@ -6862,10 +6863,10 @@ std::expected<void, KernelFailure> RunGdnOwnersCommitStep(LaunchContext& launch,
       GdnCommitPointers<const float> gates{};
       GdnCommitPointers<const float> betas{};
       for (int o = 0; o < owners; ++o) {
-        states.p[o] = static_cast<TState*>(node->src[1 + (4 * o)]->data);
-        convs.p[o] = static_cast<const float*>(node->src[2 + (4 * o)]->data);
-        gates.p[o] = static_cast<const float*>(node->src[3 + (4 * o)]->data);
-        betas.p[o] = static_cast<const float*>(node->src[4 + (4 * o)]->data);
+        states.p[o] = static_cast<TState*>(node->src[1 + o]->data);
+        convs.p[o] = static_cast<const float*>(node->src[1 + owners + o]->data);
+        gates.p[o] = static_cast<const float*>(gb->src[2 * o]->data);
+        betas.p[o] = static_cast<const float*>(gb->src[(2 * o) + 1]->data);
       }
       ggml_cuda_kernel_launch(GdnOwnersCommitStepKernel<kGdnColumns, TState>, params,
                               static_cast<const std::int32_t*>(node->src[0]->data), states, convs,

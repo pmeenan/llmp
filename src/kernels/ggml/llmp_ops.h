@@ -940,7 +940,7 @@ class LaunchContext;
 std::expected<void, KernelFailure> RunGdnOwnersConv(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnOwnersStep(LaunchContext& launch, ggml_tensor* node);
 inline constexpr int kGdnOwnersCommitHistMax = 5;
-inline constexpr int kGdnOwnersCommitStepMax = 2;
+inline constexpr int kGdnOwnersCommitStepMax = 4;
 ggml_tensor* GdnOwnersCommitHist(ggml_context* context, ggml_tensor* positions,
                                  std::span<ggml_tensor* const> pairs, std::int64_t max_rows,
                                  std::int64_t first_owner, std::int64_t taps);
@@ -2384,6 +2384,11 @@ std::expected<void, KernelFailure> CheckVecQ(const ggml_tensor* node);
 inline constexpr std::string_view kVecQGluQ8Name = "llmp.vecq.glu_q8";
 bool VecQGluQ8Pairs(const ggml_tensor* vecq, const ggml_tensor* q8);
 std::expected<void, KernelFailure> CheckVecQGluQ8(const ggml_tensor* vecq, const ggml_tensor* q8);
+inline constexpr std::string_view kVecQSiblingsName = "llmp.vecq.siblings";
+inline constexpr int kVecQSiblingsMax = 3;
+bool VecQSiblingsEligible(const ggml_tensor* node);
+bool VecQSiblingsCompatible(const ggml_tensor* a, const ggml_tensor* b);
+std::expected<void, KernelFailure> CheckVecQSiblings(std::span<const ggml_tensor* const> nodes);
 std::expected<void, KernelFailure> CheckDsv4Route(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckVideoRope(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckDsv4Combine(const ggml_tensor* node);
@@ -2469,6 +2474,8 @@ std::expected<void, KernelFailure> RunQuantizeQ8(LaunchContext& launch, ggml_ten
 std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunVecQGluQ8(LaunchContext& launch, ggml_tensor* vecq,
                                                ggml_tensor* q8);
+std::expected<void, KernelFailure> RunVecQSiblings(LaunchContext& launch,
+                                                   std::span<ggml_tensor* const> nodes);
 std::expected<void, KernelFailure> RunDsv4Route(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunVideoRope(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunDsv4Combine(LaunchContext& launch, ggml_tensor* node);
