@@ -219,19 +219,30 @@ enabled across its valid architectural domain (Rule 11).
 
 **Exit criterion (owner direction, 2026-12-01, 2026-12-02 & 2026-12-03):** **Optimize until
 genuine diminishing returns — never stop early at bare `1.000×` parity.**
-Continue pushing GPU utilization, **true** memory bandwidth limits (never
-declare a kernel memory-bound just because DRAM utilization approaches
-`245 GB/s` on GB10 or `~800+ GB/s` on RTX 3080 Ti — verify that transferred
-bytes themselves are minimized so it is not a *false* memory limit caused by
-avoidable intermediate activation round-trips, L2-overflow corridor passes,
-redundant expert weight reads, or unnecessary state re-reads/writes),
-cross-op register/SMEM value reuse, and generalizing static limits into
-explicit device/shape/budget-derived calculations (plus bounded in-memory
-startup micro-tuning) across all major shared formats (GGUF, NVFP4, MXFP8,
-EXL3, MLX) on **both GB10 (`sm_121a`) and RTX 3080 Ti (`sm_86`, fitting
-`<12 GB` models under `hostlock shared`, unlocking Ampere-compatible
-optimizations like `cp.async` INT8 MMA and 80-SM saturation)** until
-remaining hardware-roofline headroom is genuinely marginal.
+Continue pushing GPU utilization, **true** memory bandwidth limits (`>= 90%` of
+each platform's measured streaming ceiling — `~250 GB/s` on GB10, `~855 GB/s`
+on RTX 3080 Ti — and never declare a kernel memory-bound just because DRAM
+utilization approaches the ceiling: verify that transferred bytes themselves
+are minimized so it is not a *false* memory limit caused by avoidable
+intermediate activation round-trips, L2-overflow corridor passes, redundant
+expert weight reads, or unnecessary state re-reads/writes), cross-op
+register/SMEM value reuse, and generalizing static limits into explicit
+device/shape/budget-derived calculations (plus bounded in-memory startup
+micro-tuning) across all major shared formats (GGUF, NVFP4, MXFP8, EXL3, MLX)
+on **both GB10 (`sm_121a`) and RTX 3080 Ti (`sm_86`, fitting `<12 GB` models
+under `hostlock shared`, unlocking Ampere-compatible optimizations like
+`cp.async` INT8 MMA and 80-SM saturation)** until remaining hardware-roofline
+headroom is genuinely marginal.
+
+**Edge-case retrospective & generalization rule (owner direction, 2026-12-03):**
+Whenever profiling uncovers an edge-case bottleneck or missed optimization on
+one model, shape, or GPU, perform a brief root-cause retrospective before
+closing the wave: ask *why* it was missed, whether a hardcoded/configured
+threshold should become a runtime calculation from queried hardware and tensor
+properties (`sms`, `l2_bytes`, `optin_smem`, `M/N/K/group/experts`), and
+whether the same pattern exists across sibling kernels or other
+quant/attention/planner paths — fixing the underlying calculation once so all
+models and architectures benefit automatically even when their pipelines differ.
 
 **Status (2026-12-02):** **99 / 101** approved entries D-142 `kQualified`, **2** `kSlower`,
 **0** `kUnmeasured` across all four tables in `src/runtime/approvals.cc` (LLMs &
