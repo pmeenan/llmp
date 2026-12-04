@@ -252,11 +252,13 @@ TEST(GgmlMeasuredRanksTest, ConvGemmGatesInheritCapabilityDefaultsForUnlistedCud
   EXPECT_EQ(sm89->min_group_inputs, 32U);
   EXPECT_EQ(ConvGemmGateFor(75), nullptr);
 }
-// The RTX 3080 Ti's MMVQ bands (DevThresh): 2 to 8 columns on exactly that
-// device's facts; one column, and another sm_86 model, keep llmp.vecq.
+// The RTX 3080 Ti's MMVQ bands (DevThresh, updated in M3.7): 2 to 8 columns on
+// exactly that device's facts for the encodings that still rank MMVQ (Q4_0,
+// IQ4_NL, etc.); Q4_K/Q6_K stay on llmp.vecq across 1..8 rows, and another
+// sm_86 model keeps llmp.vecq.
 TEST(GgmlMeasuredRanksTest, Rtx3080TiMmvqBandsMatchOnlyItsFacts) {
   const auto ranks = llmp::kernels::ggml::MeasuredMmvqRanks();
-  for (const auto encoding : {Encoding::kQ4_K, Encoding::kQ6_K}) {
+  for (const auto encoding : {Encoding::kQ4_0, Encoding::kIQ4_NL}) {
     for (const std::uint64_t rows : std::array<std::uint64_t, 4>{1, 2, 4, 8}) {
       const std::array operands{ex::OperandFormat{.operand = 0,
                                                   .encoding = encoding,
@@ -278,6 +280,28 @@ TEST(GgmlMeasuredRanksTest, Rtx3080TiMmvqBandsMatchOnlyItsFacts) {
       EXPECT_EQ(ex::DeviceRank(query, "ggml.mul_mat.mmvq", ranks).has_value(), rows >= 2) << rows;
       query.device_model = "NVIDIA GeForce RTX 3090";
       query.multiprocessors = 82;
+      EXPECT_FALSE(ex::DeviceRank(query, "ggml.mul_mat.mmvq", ranks).has_value()) << rows;
+    }
+  }
+  for (const auto encoding : {Encoding::kQ4_K, Encoding::kQ6_K}) {
+    for (const std::uint64_t rows : std::array<std::uint64_t, 4>{1, 2, 4, 8}) {
+      const std::array operands{ex::OperandFormat{.operand = 0,
+                                                  .encoding = encoding,
+                                                  .layout = Layout::kGgmlBlocks,
+                                                  .ne = {256, 128, 1, 1}},
+                                ex::OperandFormat{.operand = 1,
+                                                  .encoding = Encoding::kF32,
+                                                  .layout = Layout::kDense,
+                                                  .ne = {256, rows, 1, 1}}};
+      const ex::CapabilityQuery query{.op = ir::Primitive(ir::Op::kMatMul),
+                                      .operands = operands,
+                                      .rows = rows,
+                                      .k = 256,
+                                      .n = 128,
+                                      .arch = 86,
+                                      .device_class = "sm_86",
+                                      .device_model = "NVIDIA GeForce RTX 3080 Ti",
+                                      .multiprocessors = 80};
       EXPECT_FALSE(ex::DeviceRank(query, "ggml.mul_mat.mmvq", ranks).has_value()) << rows;
     }
   }

@@ -8,6 +8,8 @@
 namespace llmp::kernels::ggml::int8_mma_detail {
 namespace {
 
+static_assert(kInt8MmaMinCudaArch > 0);
+
 // ---------------------------------------------------------------------------
 // Q5_K kernel: BK_X=256 (1 block_q5_K = 176 B = 11 x 16 B, bank-conflict-free),
 // BK_Y=128 (144 B/col). DS4 layout, same UnpackQ4KScales + 5th bit from qh[32].

@@ -879,12 +879,14 @@ TEST(DecodeSelectedRows, LoweringRequiresTheDirectSideInputAndPagedComponent) {
   const pl::DeviceFacts mixed_device{.device_class = "sm_121", .arch = 121};
   const pl::Policy policy;
   const pl::SelectionView view(*registry, mixed_device, policy, false, false);
-  for (const auto encoding : {fmt::Encoding::kQ8_0, fmt::Encoding::kI32}) {
+  for (const auto encoding : {fmt::Encoding::kQ8_0, fmt::Encoding::kIQ4_NL, fmt::Encoding::kI32}) {
     for (const auto width : {32U, 256U}) {
       SCOPED_TRACE(width);
       ir::Builder builder;
       auto format = ir::Dense(encoding, ir::ShapeOf({width, kTableRows}));
-      if (encoding == fmt::Encoding::kQ8_0) format.layout = fmt::Layout::kGgmlBlocks;
+      if (encoding == fmt::Encoding::kQ8_0 || encoding == fmt::Encoding::kIQ4_NL) {
+        format.layout = fmt::Layout::kGgmlBlocks;
+      }
       const auto weight = builder.Weight(format, kWeight);
       const auto ids = builder.Input(ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({kRows})));
       const auto rows = builder.GetRows(weight, ids);
@@ -895,7 +897,7 @@ TEST(DecodeSelectedRows, LoweringRequiresTheDirectSideInputAndPagedComponent) {
       EXPECT_EQ(
           std::ranges::any_of(candidates,
                               [&](auto i) { return registry->at(i).name == "ggml.get_rows.ext"; }),
-          encoding == fmt::Encoding::kI32 || width == 256);
+          encoding != fmt::Encoding::kIQ4_NL || width == 256);
     }
   }
   for (const auto encoding :

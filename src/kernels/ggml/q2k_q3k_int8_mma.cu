@@ -8,6 +8,8 @@
 namespace llmp::kernels::ggml::int8_mma_detail {
 namespace {
 
+static_assert(kInt8MmaMinCudaArch > 0);
+
 // ---------------------------------------------------------------------------
 // Q2_K kernel: BK_X=256 (1 block_q2_K = 84 B, 4-byte aligned with shift in
 // {0, 4, 8, 12} -> 6 x 16 B cp.async into 112 B bank-conflict-free SMEM row),

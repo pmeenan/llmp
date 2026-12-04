@@ -208,7 +208,7 @@ TEST(Exl3TrellisSelectionTest, CandidatesFollowRowsRatesShapesAndDevices) {
     const std::array half_mul1 = {
         Trellis(0, static_cast<std::uint8_t>(bits), Codebook::kMul1, true),
         Dense(1, Encoding::kF16)};
-    EXPECT_EQ(Names(r, Product(half_mul1, 1)), Strings{"exl3.linear.gemm"});
+    EXPECT_EQ(Names(r, Product(half_mul1, 1)), packed);
     EXPECT_EQ(Names(r, Tuned(Product(half_mul1, 145), tuned)), Strings{"exl3.linear.gemm"});
     const std::array half_mcg = {Trellis(0, static_cast<std::uint8_t>(bits), Codebook::kMcg, true),
                                  Dense(1, Encoding::kF16)};

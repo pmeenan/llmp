@@ -154,14 +154,19 @@ __device__ __forceinline__ float2 Ue4m3x2Scaled14(std::uint32_t sc16) {
 }
 #endif
 
+enum class Nvfp4ScaleMode { kSplit, kAtomsStaged, kAtomsUnstaged };
+
 // Software NVFP4 GEMV for sm_80..89 (no hardware cvt.e2m1x2):
 // - Shares each input float4 load across Outs (2 or 4) output rows per warp,
 //   cutting L1 input traffic by 2x-4x (4-bit weights are 8x smaller than F32 x).
 // - Uses 16B coalesced uint4 weight loads (2 segments = 32 elements per lane)
 //   with 2-stage register double-buffering and 12-op E2M1->FP16x2 unpack.
-// - For scale_atoms, Warps (4 or 8) with Span = (Warps/4)*Outs stages 4*Span
+// - For kAtomsStaged, Warps (4 or 8) with Span = (Warps/4)*Outs stages 4*Span
 //   rows of scales via coalesced uint4 loads (64B-128B/atom).
-template <bool kAtoms, int Cols, int Outs, int Warps, bool CoopX>
+// - For kAtomsUnstaged (non-128-row slices or K where staged scales exceed
+//   shared memory), reads 2-byte aligned scale pairs directly via AtomOffset so
+//   staged and unstaged scale-atom runs stay bit-for-bit identical.
+template <Nvfp4ScaleMode ScaleMode, int Cols, int Outs, int Warps, bool CoopX>
 __global__ void __launch_bounds__(Warps * 32,
                                   CoopX ? (Warps == 8 ? 2 : 3)
                                         : (Warps == 8 ? 3 : ((Cols == 2 && Outs == 4) ? 4 : 6)))
@@ -169,6 +174,7 @@ __global__ void __launch_bounds__(Warps * 32,
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(LLMP_PRECISION_E2M1_CVT)
   static_assert((Warps == 4 || Warps == 8) && (Outs == 1 || Outs == 2 || Outs == 4));
   static_assert(!CoopX || Cols == 4);
+  constexpr bool kStagedAtoms = (ScaleMode == Nvfp4ScaleMode::kAtomsStaged);
   constexpr int kSpan = (Warps / 4) * Outs;
   extern __shared__ __align__(16) std::uint8_t smem_buf[];
 
@@ -179,17 +185,18 @@ __global__ void __launch_bounds__(Warps * 32,
   const std::uint32_t pairs = k_blocks >> 1U;
 
   const std::uint64_t scale_smem_bytes =
-      kAtoms ? (((static_cast<std::uint64_t>(4 * kSpan) * k_blocks) + 15U) & ~std::uint64_t{15U})
-             : 0U;
+      kStagedAtoms
+          ? (((static_cast<std::uint64_t>(4 * kSpan) * k_blocks) + 15U) & ~std::uint64_t{15U})
+          : 0U;
   float4* const smem_x =
       CoopX ? reinterpret_cast<float4*>(smem_buf + scale_smem_bytes) : nullptr;
 
-  // For kAtoms: warp maps to (group = warp & 3, sub = warp >> 2 in 0..(Warps/4 - 1)).
+  // For kAtomsStaged: warp maps to (group = warp & 3, sub = warp >> 2 in 0..(Warps/4 - 1)).
   // Each warp owns Outs consecutive base rows in its 32-row group:
   // base_off = sub * Outs + o, slot = base_off + kSpan * group.
   std::uint32_t n0 = 0U;
   std::uint32_t slot0 = 0U;
-  if constexpr (kAtoms) {
+  if constexpr (kStagedAtoms) {
     constexpr std::uint32_t kBlocksPerAtom = 32U / static_cast<std::uint32_t>(kSpan);
     const std::uint32_t group = warp & 3U;
     const std::uint32_t sub = warp >> 2U;
@@ -202,17 +209,17 @@ __global__ void __launch_bounds__(Warps * 32,
     n0 = ((blockIdx.x * static_cast<std::uint32_t>(Warps)) + warp) *
          static_cast<std::uint32_t>(Outs);
   }
-  const bool active = kAtoms ? true : (n0 < a.outputs);
+  const bool active = kStagedAtoms ? true : (n0 < a.outputs);
   const std::uint8_t* wdata[Outs];
   const std::uint8_t* const wscale0 =
-      kAtoms ? (smem_buf + (static_cast<std::uint64_t>(slot0) * k_blocks)) : nullptr;
+      kStagedAtoms ? (smem_buf + (static_cast<std::uint64_t>(slot0) * k_blocks)) : nullptr;
 #pragma unroll
   for (int o = 0; o < Outs; ++o) {
     const std::uint32_t r = a.first + min(n0 + static_cast<std::uint32_t>(o), a.outputs - 1U);
     wdata[o] = a.w.data + (static_cast<std::uint64_t>(r) * a.w.row_bytes);
   }
 
-  if constexpr (kAtoms) {
+  if constexpr (kStagedAtoms) {
     constexpr std::uint32_t kBlocksPerAtom = 32U / static_cast<std::uint32_t>(kSpan);
     const std::uint32_t atoms = a.w.k / (kNvfp4Block * kAtomBlocks);
     const std::uint32_t base = a.first + ((blockIdx.x / kBlocksPerAtom) * kStagedRows) +
@@ -265,9 +272,13 @@ __global__ void __launch_bounds__(Warps * 32,
   const auto fetch_scales = [&](std::uint32_t p, std::uint32_t (&sc16)[Outs]) {
 #pragma unroll
     for (int o = 0; o < Outs; ++o) {
-      if constexpr (kAtoms) {
+      if constexpr (ScaleMode == Nvfp4ScaleMode::kAtomsStaged) {
         sc16[o] = *reinterpret_cast<const std::uint16_t*>(
             wscale0 + (static_cast<std::uint64_t>(o) * k_blocks) + (p * 2U));
+      } else if constexpr (ScaleMode == Nvfp4ScaleMode::kAtomsUnstaged) {
+        const std::uint32_t r = a.first + min(n0 + static_cast<std::uint32_t>(o), a.outputs - 1U);
+        const std::uint8_t* sp = a.w.scales + AtomOffset(r, p * 2U, k_blocks);
+        sc16[o] = __ldg(reinterpret_cast<const std::uint16_t*>(sp));
       } else {
         const std::uint32_t r = a.first + min(n0 + static_cast<std::uint32_t>(o), a.outputs - 1U);
         const std::uint8_t* sp =
@@ -393,11 +404,11 @@ __global__ void __launch_bounds__(Warps * 32,
     std::uint32_t cur_sc[Outs];
     if (active && lane < pairs) {
       fetch_codes(lane, cur_c);
-      if constexpr (!kAtoms) {
+      if constexpr (!kStagedAtoms) {
         fetch_scales(lane, cur_sc);
       }
     }
-    if constexpr (kAtoms) {
+    if constexpr (kStagedAtoms) {
       __syncthreads();
       if (active && lane < pairs) {
         fetch_scales(lane, cur_sc);
@@ -452,17 +463,19 @@ __global__ void __launch_bounds__(Warps * 32,
 #endif
 }
 
-template <bool kAtoms, int Cols, int Outs, int Warps, bool CoopX>
+template <Nvfp4ScaleMode ScaleMode, int Cols, int Outs, int Warps, bool CoopX>
 Status LaunchNvfp4Sm86Inst(const Args& a, cudaStream_t s) {
+  constexpr bool kStagedAtoms = (ScaleMode == Nvfp4ScaleMode::kAtomsStaged);
   constexpr int kSpan = (Warps / 4) * Outs;
   const std::uint64_t scale_smem =
-      kAtoms ? (((static_cast<std::uint64_t>(4 * kSpan) * (a.w.k / kNvfp4Block)) + 15U) &
-                ~std::uint64_t{15U})
-             : 0U;
+      kStagedAtoms ? (((static_cast<std::uint64_t>(4 * kSpan) * (a.w.k / kNvfp4Block)) + 15U) &
+                      ~std::uint64_t{15U})
+                   : 0U;
   const std::size_t smem = static_cast<std::size_t>(scale_smem + (CoopX ? kCoopXBytes : 0U));
-  const dim3 grid(kAtoms ? ((a.outputs / kStagedRows) * (32U / static_cast<std::uint32_t>(kSpan)))
-                         : Blocks(a.outputs, static_cast<std::uint32_t>(Warps * Outs)));
-  Nvfp4Sm86VectorKernel<kAtoms, Cols, Outs, Warps, CoopX><<<grid, Warps * 32, smem, s>>>(a);
+  const dim3 grid(kStagedAtoms
+                      ? ((a.outputs / kStagedRows) * (32U / static_cast<std::uint32_t>(kSpan)))
+                      : Blocks(a.outputs, static_cast<std::uint32_t>(Warps * Outs)));
+  Nvfp4Sm86VectorKernel<ScaleMode, Cols, Outs, Warps, CoopX><<<grid, Warps * 32, smem, s>>>(a);
   return Launched(Outs == 1 ? "llmp.decode.vector" : "llmp.decode.vector_outs");
 }
 
@@ -1079,86 +1092,88 @@ std::optional<Status> TryLaunchNvfp4Sm86Vector(const Args& a, bool atoms, Stream
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.row_bytes) & 15U) != 0U) {
     return std::nullopt;
   }
-  if (!atoms && (reinterpret_cast<std::uintptr_t>(a.w.scales) & 1U) != 0U) {
+  if ((reinterpret_cast<std::uintptr_t>(a.w.scales) & 1U) != 0U) {
     return std::nullopt;
   }
-  if (atoms && ((a.outputs % kStagedRows) != 0U || (a.first % kStagedRows) != 0U ||
-                (a.w.k % (kNvfp4Block * kAtomBlocks)) != 0U ||
-                (reinterpret_cast<std::uintptr_t>(a.w.scales) & 15U) != 0U)) {
+  if (atoms && (a.w.k % (kNvfp4Block * kAtomBlocks)) != 0U) {
     return std::nullopt;
   }
+  const bool can_stage_atoms =
+      atoms && (a.outputs % kStagedRows) == 0U && (a.first % kStagedRows) == 0U &&
+      (reinterpret_cast<std::uintptr_t>(a.w.scales) & 15U) == 0U;
   auto* const s = static_cast<cudaStream_t>(stream);
   const std::uint64_t smem_limit = QueryBlockSharedBytes();
   const int sms = std::max(QueryDeviceSms(), 1);
-  const auto scale_bytes_for = [&](int span) -> std::uint64_t {
-    return atoms ? (((static_cast<std::uint64_t>(4 * span) * (a.w.k / kNvfp4Block)) + 15U) &
-                    ~std::uint64_t{15U})
-                 : 0U;
+  const auto scale_bytes_for = [&](int span, bool staged) -> std::uint64_t {
+    return staged ? (((static_cast<std::uint64_t>(4 * span) * (a.w.k / kNvfp4Block)) + 15U) &
+                     ~std::uint64_t{15U})
+                  : 0U;
+  };
+  const auto launch_mode = [&]<int Cols, int Outs, int Warps, bool CoopX>(
+                               const Args& args, Nvfp4ScaleMode mode) -> Status {
+    if (mode == Nvfp4ScaleMode::kAtomsStaged) {
+      return LaunchNvfp4Sm86Inst<Nvfp4ScaleMode::kAtomsStaged, Cols, Outs, Warps, CoopX>(args, s);
+    }
+    if (mode == Nvfp4ScaleMode::kAtomsUnstaged) {
+      return LaunchNvfp4Sm86Inst<Nvfp4ScaleMode::kAtomsUnstaged, Cols, Outs, Warps, CoopX>(args, s);
+    }
+    return LaunchNvfp4Sm86Inst<Nvfp4ScaleMode::kSplit, Cols, Outs, Warps, CoopX>(args, s);
   };
   // Prefer Outs=4 when grid >= 2 * sms (full SM saturation + 4x input reuse + 64B atom sectors),
   // else Outs=2 when grid >= sms, else Outs=1.
-  const auto pick_outs = [&](std::uint64_t extra_smem) -> int {
+  const auto pick_outs = [&](std::uint64_t extra_smem, bool staged) -> int {
     const std::uint32_t blocks4 = Blocks(a.outputs, 16U);
     if (blocks4 >= static_cast<std::uint32_t>(sms * 2) &&
-        (scale_bytes_for(4) + extra_smem) <= smem_limit) {
+        (scale_bytes_for(4, staged) + extra_smem) <= smem_limit) {
       return 4;
     }
     const std::uint32_t blocks2 = Blocks(a.outputs, 8U);
     if (blocks2 >= static_cast<std::uint32_t>(sms) &&
-        (scale_bytes_for(2) + extra_smem) <= smem_limit) {
+        (scale_bytes_for(2, staged) + extra_smem) <= smem_limit) {
       return 2;
     }
-    if ((scale_bytes_for(1) + extra_smem) <= smem_limit) {
+    if ((scale_bytes_for(1, staged) + extra_smem) <= smem_limit) {
       return 1;
     }
     return 0;
   };
+  const Nvfp4ScaleMode unstaged_mode =
+      atoms ? Nvfp4ScaleMode::kAtomsUnstaged : Nvfp4ScaleMode::kSplit;
 
   if (a.rows == 1U) {
     // At C1, Outs=4 shares F32 input loads 4x (critical for 4-bit weights) and
     // Warps=8 (Span=8) reads full 128B cache lines per CUTLASS scale atom.
+    const bool staged = can_stage_atoms && scale_bytes_for(1, true) <= smem_limit;
+    const Nvfp4ScaleMode mode = staged ? Nvfp4ScaleMode::kAtomsStaged : unstaged_mode;
     if (Blocks(a.outputs, 32U) >= static_cast<std::uint32_t>(sms) &&
-        scale_bytes_for(8) <= smem_limit) {
-      return atoms ? LaunchNvfp4Sm86Inst<true, 1, 4, 8, false>(a, s)
-                   : LaunchNvfp4Sm86Inst<false, 1, 4, 8, false>(a, s);
+        scale_bytes_for(8, staged) <= smem_limit) {
+      return launch_mode.template operator()<1, 4, 8, false>(a, mode);
     }
     if (Blocks(a.outputs, 16U) >= static_cast<std::uint32_t>(sms) &&
-        scale_bytes_for(4) <= smem_limit) {
-      return atoms ? LaunchNvfp4Sm86Inst<true, 1, 4, 4, false>(a, s)
-                   : LaunchNvfp4Sm86Inst<false, 1, 4, 4, false>(a, s);
+        scale_bytes_for(4, staged) <= smem_limit) {
+      return launch_mode.template operator()<1, 4, 4, false>(a, mode);
     }
     if (Blocks(a.outputs, 8U) >= static_cast<std::uint32_t>(sms) &&
-        scale_bytes_for(2) <= smem_limit) {
-      return atoms ? LaunchNvfp4Sm86Inst<true, 1, 2, 4, false>(a, s)
-                   : LaunchNvfp4Sm86Inst<false, 1, 2, 4, false>(a, s);
+        scale_bytes_for(2, staged) <= smem_limit) {
+      return launch_mode.template operator()<1, 2, 4, false>(a, mode);
     }
-    if (scale_bytes_for(1) <= smem_limit) {
-      return atoms ? LaunchNvfp4Sm86Inst<true, 1, 1, 4, false>(a, s)
-                   : LaunchNvfp4Sm86Inst<false, 1, 1, 4, false>(a, s);
-    }
-    return std::nullopt;
+    return launch_mode.template operator()<1, 1, 4, false>(a, mode);
   }
   if (a.rows == 2U) {
-    const int outs = pick_outs(0U);
-    if (outs == 4) {
-      return atoms ? LaunchNvfp4Sm86Inst<true, 2, 4, 4, false>(a, s)
-                   : LaunchNvfp4Sm86Inst<false, 2, 4, 4, false>(a, s);
-    }
-    if (outs == 2) {
-      return atoms ? LaunchNvfp4Sm86Inst<true, 2, 2, 4, false>(a, s)
-                   : LaunchNvfp4Sm86Inst<false, 2, 2, 4, false>(a, s);
-    }
-    if (outs == 1) {
-      return atoms ? LaunchNvfp4Sm86Inst<true, 2, 1, 4, false>(a, s)
-                   : LaunchNvfp4Sm86Inst<false, 2, 1, 4, false>(a, s);
-    }
-    return std::nullopt;
+    const bool staged = can_stage_atoms && scale_bytes_for(1, true) <= smem_limit;
+    const Nvfp4ScaleMode mode = staged ? Nvfp4ScaleMode::kAtomsStaged : unstaged_mode;
+    const int outs = pick_outs(0U, staged);
+    if (outs == 4) return launch_mode.template operator()<2, 4, 4, false>(a, mode);
+    if (outs == 2) return launch_mode.template operator()<2, 2, 4, false>(a, mode);
+    return launch_mode.template operator()<2, 1, 4, false>(a, mode);
   }
   // At Cols=4 (CoopX), handle rows 3..16 in 4-row chunks with identical per-row
   // K-reduction order so every row in 1..16 is bit-for-bit D-092 row-invariant.
+  const bool staged = can_stage_atoms && (scale_bytes_for(1, true) + kCoopXBytes) <= smem_limit;
+  const Nvfp4ScaleMode mode = staged ? Nvfp4ScaleMode::kAtomsStaged : unstaged_mode;
   const bool use_warps8 = Blocks(a.outputs, 32U) >= static_cast<std::uint32_t>(sms) &&
-                          (scale_bytes_for(8) + kCoopXBytes) <= smem_limit;
-  const int outs = use_warps8 ? 4 : pick_outs(kCoopXBytes);
+                          (scale_bytes_for(8, staged) + kCoopXBytes) <= smem_limit;
+  const int outs = use_warps8 ? 4 : pick_outs(kCoopXBytes, staged);
   if (!use_warps8 && outs == 0) return std::nullopt;
   for (std::uint32_t r0 = 0; r0 < a.rows; r0 += 4U) {
     Args chunk = a;
@@ -1168,14 +1183,10 @@ std::optional<Status> TryLaunchNvfp4Sm86Vector(const Args& a, bool atoms, Stream
     if (a.c != nullptr) {
       chunk.c = a.c + (static_cast<std::uint64_t>(r0) * a.c_stride);
     }
-    Status st = use_warps8 ? (atoms ? LaunchNvfp4Sm86Inst<true, 4, 4, 8, true>(chunk, s)
-                                    : LaunchNvfp4Sm86Inst<false, 4, 4, 8, true>(chunk, s))
-                : outs == 4 ? (atoms ? LaunchNvfp4Sm86Inst<true, 4, 4, 4, true>(chunk, s)
-                                     : LaunchNvfp4Sm86Inst<false, 4, 4, 4, true>(chunk, s))
-                : outs == 2 ? (atoms ? LaunchNvfp4Sm86Inst<true, 4, 2, 4, true>(chunk, s)
-                                     : LaunchNvfp4Sm86Inst<false, 4, 2, 4, true>(chunk, s))
-                            : (atoms ? LaunchNvfp4Sm86Inst<true, 4, 1, 4, true>(chunk, s)
-                                     : LaunchNvfp4Sm86Inst<false, 4, 1, 4, true>(chunk, s));
+    Status st = use_warps8 ? launch_mode.template operator()<4, 4, 8, true>(chunk, mode)
+                : outs == 4 ? launch_mode.template operator()<4, 4, 4, true>(chunk, mode)
+                : outs == 2 ? launch_mode.template operator()<4, 2, 4, true>(chunk, mode)
+                            : launch_mode.template operator()<4, 1, 4, true>(chunk, mode);
     if (!st) return st;
   }
   return Status{};

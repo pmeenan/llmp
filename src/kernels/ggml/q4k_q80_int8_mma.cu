@@ -10,6 +10,7 @@ namespace llmp::kernels::ggml {
 namespace {
 
 using namespace int8_mma_detail;
+static_assert(kInt8MmaMinCudaArch > 0);
 
 // ---------------------------------------------------------------------------
 // Q4_K kernel: BK_X=256 (1 block_q4_K = 144 B/row), BK_Y=128 (144 B/col).

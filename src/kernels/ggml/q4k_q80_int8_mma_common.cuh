@@ -19,6 +19,11 @@
 
 namespace llmp::kernels::ggml::int8_mma_detail {
 
+// Minimum CUDA architecture compiled into the INT8 MMA device kernels.
+// Kept host-visible so ccache's host preprocessor hashes architecture unlocks
+// distinctly from older sm_120-only object files.
+inline constexpr int kInt8MmaMinCudaArch = 800;
+
 constexpr int kQ2KBlockBytes = sizeof(block_q2_K);    // 84 B
 constexpr int kQ3KBlockBytes = sizeof(block_q3_K);    // 110 B
 constexpr int kQ4KBlockBytes = sizeof(block_q4_K);    // 144 B = 9 x 16 B

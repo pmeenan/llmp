@@ -950,9 +950,11 @@ TEST_F(GgmlExtValidateTest, GathersAndScattersTakeTheModelsTypes) {
       Bound(ggml_get_rows(c(), New(GGML_TYPE_Q5_K, 4096, 129280), New(GGML_TYPE_I32, 5)))));
   Accepted(kg::CheckGetRowsExt(
       Bound(ggml_get_rows(c(), New(GGML_TYPE_I32, 6, 129280), New(GGML_TYPE_I32, 5)))));
-  // Not whole super-blocks; a type not compiled for the products.
-  Refused(kg::CheckGetRowsExt(
+  // Whole 32-element blocks are accepted for Q8_0; IQ4_NL still requires 256-element super-blocks.
+  Accepted(kg::CheckGetRowsExt(
       Bound(ggml_get_rows(c(), New(GGML_TYPE_Q8_0, 96, 10), New(GGML_TYPE_I32, 5)))));
+  Refused(kg::CheckGetRowsExt(
+      Bound(ggml_get_rows(c(), New(GGML_TYPE_IQ4_NL, 96, 10), New(GGML_TYPE_I32, 5)))));
   Accepted(kg::CheckGetRowsExt(
       Bound(ggml_get_rows(c(), New(GGML_TYPE_Q4_1, 4096, 10), New(GGML_TYPE_I32, 5)))));
   // A product type GGML's get_rows has no case for (getrows.cu aborts).

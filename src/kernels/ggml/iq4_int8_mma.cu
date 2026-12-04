@@ -8,6 +8,8 @@
 namespace llmp::kernels::ggml::int8_mma_detail {
 namespace {
 
+static_assert(kInt8MmaMinCudaArch > 0);
+
 // ---------------------------------------------------------------------------
 // IQ4_XS kernel: BK_X=256 (1 block_iq4_xs = 136 B, shift in {0, 8} -> 144 B
 // bank-conflict-free SMEM row, 4-byte aligned!), BK_Y=128 (144 B/col).

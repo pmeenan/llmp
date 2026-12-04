@@ -726,9 +726,9 @@ TEST(GgmlLowerDsv4Test, ComponentSourcesForwardBankLayoutFactsAndRejectMissingBi
 // the lowering placed them before F16 made placement faster
 // (PlacementDigest).
 constexpr std::string_view kFrozenPrimitivePlacements =
-    "04bd36595959d71680630026a6271f17ed96e762ac0622767104034a7542321c";
+    "e595994f46687fcc061a46acb5243572ee4bef9f832bada0f0b537688ef97b9c";
 constexpr std::string_view kFrozenLocalFormPlacements =
-    "f194eb6afebe7847e38f34738b00e894e776430dbc97967418e01cf0c7d2ead3";
+    "cd4b016596a21a3159907acda7877fa52500430d5b187ea99e739f597817c64e";
 
 TEST(GgmlLowerDsv4Test, PrimitiveTargetAndDraftStepsLowerWithTypedInputs) {
   Fixture f;
