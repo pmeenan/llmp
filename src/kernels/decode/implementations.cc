@@ -2140,7 +2140,8 @@ Implementation Declaration(const Declared& d) {
       break;
     case Template::kVectorGlu:
       c.op = ir::Fused(ir::FusedKind::kMatMulGlu);
-      c.fusion_needs_measurement = DecoderEncoding(d.bound.gate) != Encoding::kAffine;
+      c.fusion_needs_measurement = DecoderEncoding(d.bound.gate) != Encoding::kAffine &&
+                                   DecoderEncoding(d.bound.gate) != Encoding::kFp8Scaled;
       c.shape.max_rows = kMaxVectorRows;
       c.accepts = &AcceptsVector;
       if (d.bound.gate == DecoderId::kAffineSplit && d.bound.up == DecoderId::kAffineSplit &&

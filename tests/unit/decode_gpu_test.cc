@@ -10326,4 +10326,171 @@ TEST_F(DecodeGpuTest, Fp8Sm86DequantGemmAndGluMatchExactProduct) {
   }
   ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
 }
+
+// Wave 34A: native kHwFp8 (sm_89+) non-TMA FP8 m16n8k32 DensePipe GEMM and fused
+// Gate+Up SwiGLU for checkpoint-declared W8A8 weights (fp8_inputs=true).
+TEST_F(DecodeGpuTest, Fp8MmaDequantGemmAndGluMatchDeclaredW8A8) {
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const int arch = (major * 10) + minor;
+  const std::uint32_t features = execution::FeaturesForArch(static_cast<std::uint32_t>(arch));
+  if ((features & execution::kHwFp8) == 0U) {
+    GTEST_SKIP() << "Native FP8 m16n8k32 DequantGemm path requires kHwFp8";
+  }
+
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kNTotal = 256;
+  constexpr std::uint64_t kFirstRow = 4;
+  constexpr std::uint64_t kOut = 135;
+
+  cublasHandle_t blas = nullptr;
+  ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
+  ASSERT_EQ(cublasSetStream(blas, nullptr), CUBLAS_STATUS_SUCCESS);
+
+  // Quantize a host row x[0..kK) to per-128-group E4M3FN on the CPU so the
+  // reference matches the exact declared W8A8 inputs (D-126) on any kHwFp8 GPU.
+  auto quant_e4m3 = [](float v) -> float {
+    const bool neg = std::signbit(v);
+    float a = std::abs(v);
+    if (a >= 448.0F) return neg ? -448.0F : 448.0F;
+    if (a < std::ldexp(1.0F, -10)) return neg ? -0.0F : 0.0F;
+    if (a < std::ldexp(1.0F, -6)) {
+      const float q = std::nearbyintf(std::ldexp(a, 9));
+      const float r = std::ldexp(q, -9);
+      return neg ? -r : r;
+    }
+    int exp = 0;
+    const float frac = std::frexp(a, &exp);  // a = frac * 2^exp, frac in [0.5, 1)
+    const float mant = std::nearbyintf((frac * 2.0F - 1.0F) * 8.0F);
+    float r = std::ldexp(1.0F + (mant / 8.0F), exp - 1);
+    if (r > 448.0F) r = 448.0F;
+    return neg ? -r : r;
+  };
+  auto make_w8a8_ref_x = [&](const Inputs& x, std::uint64_t m) -> std::vector<float> {
+    std::vector<float> deq(m * kK, 0.0F);
+    for (std::uint64_t r = 0; r < m; ++r) {
+      const float* row = x.row(r);
+      for (std::uint64_t g = 0; g < kK / 128U; ++g) {
+        float amax = 0.0F;
+        bool has_nan = false;
+        for (std::uint64_t i = 0; i < 128U; ++i) {
+          const float v = row[(g * 128U) + i];
+          if (std::isnan(v)) {
+            has_nan = true;
+          } else {
+            amax = std::max(amax, std::abs(v));
+          }
+        }
+        const float sc =
+            has_nan ? std::numeric_limits<float>::quiet_NaN() : (std::max(amax, 1e-10F) / 448.0F);
+        for (std::uint64_t i = 0; i < 128U; ++i) {
+          const float v = row[(g * 128U) + i];
+          deq[(r * kK) + (g * 128U) + i] = has_nan ? sc : (quant_e4m3(v / sc) * sc);
+        }
+      }
+    }
+    return deq;
+  };
+
+  for (const bool per_tensor : {false, true}) {
+    const std::uint32_t br = per_tensor ? static_cast<std::uint32_t>(kNTotal) : 128U;
+    const std::uint32_t bc = per_tensor ? static_cast<std::uint32_t>(kK) : 128U;
+    const auto gate = Upload(MakeWeight(DecoderId::kFp8ScaledSplit, kK, kNTotal, 1, rng_,
+                                        /*tensor_scale=*/false, 1, br, bc));
+    const auto up = Upload(MakeWeight(DecoderId::kFp8ScaledSplit, kK, kNTotal, 1, rng_,
+                                      /*tensor_scale=*/false, 1, br, bc));
+    auto gate_w = gate->weight();
+    auto up_w = up->weight();
+    gate_w.format.params.fp8_inputs = true;
+    up_w.format.params.fp8_inputs = true;
+    constexpr double kTol = 1e-3;
+
+    for (const std::uint64_t m : {std::uint64_t{65}, std::uint64_t{260}}) {
+      SCOPED_TRACE(std::format("Fp8Mma per_tensor={} M={}", per_tensor, m));
+      Inputs x = MakeInputs(m, kK, rng_);
+      x.host[5] = 10000.0F;
+      x.host[x.stride + 70] = -8000.0F;
+      x.host[(2 * x.stride) + 70] = std::numeric_limits<float>::quiet_NaN();
+      const Buffer x_dev(x.host);
+      const auto x_deq = make_w8a8_ref_x(x, m);
+
+      const std::uint64_t scratch_bytes =
+          decode::DequantGemmScratch(kK, kOut, m, /*bf16_input=*/false, /*permuted=*/false);
+      const Buffer scratch(scratch_bytes);
+      const Buffer y_f32(m * kOut * sizeof(float));
+
+      const auto st = decode::RunDequantGemm({.weight = gate_w,
+                                              .first = kFirstRow,
+                                              .outputs = kOut,
+                                              .x = x_dev.as<float>(),
+                                              .rows = m,
+                                              .x_stride = x.stride,
+                                              .y = y_f32.as<float>(),
+                                              .y_stride = kOut,
+                                              .scratch = scratch.as<void>(),
+                                              .scratch_bytes = scratch_bytes},
+                                             blas, nullptr);
+      ASSERT_TRUE(st.has_value()) << st.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto got = y_f32.Get<float>();
+      for (std::uint64_t r : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{3}, m - 1}) {
+        for (std::uint64_t col = 0; col < kOut; ++col) {
+          const Dot d = DotOf(gate->row(0, kFirstRow + col), x_deq.data() + (r * kK), kK);
+          ASSERT_TRUE(std::isfinite(got[(r * kOut) + col]))
+              << "non-finite at r=" << r << " col=" << col;
+          ASSERT_LE(std::abs(got[(r * kOut) + col] - d.sum), Bound(d, kTol) + 1e-3)
+              << "mismatch at r=" << r << " col=" << col;
+        }
+      }
+      for (std::uint64_t col = 0; col < kOut; ++col) {
+        ASSERT_TRUE(std::isnan(got[(2 * kOut) + col])) << "NaN dropped at col=" << col;
+      }
+
+      const std::uint64_t f16_bytes = (((m * kK * 2U) + 255U) / 256U) * 256U;
+      const std::uint64_t sc_bytes = m * (kK >> 6U) * sizeof(float);
+      const std::uint64_t glu_scratch_bytes = f16_bytes + sc_bytes;
+      const Buffer glu_scratch(glu_scratch_bytes);
+      const Buffer y_glu(m * kOut * sizeof(float));
+      const auto st_glu = decode::RunDequantGemmGlu({.gate = gate_w,
+                                                     .gate_first = kFirstRow,
+                                                     .up = up_w,
+                                                     .up_first = kFirstRow,
+                                                     .outputs = kOut,
+                                                     .glu = {.kind = ir::GluKind::kSwiGlu},
+                                                     .x = x_dev.as<float>(),
+                                                     .rows = m,
+                                                     .x_stride = x.stride,
+                                                     .y = y_glu.as<float>(),
+                                                     .y_stride = kOut,
+                                                     .scratch = glu_scratch.as<void>(),
+                                                     .scratch_bytes = glu_scratch_bytes},
+                                                    nullptr);
+      ASSERT_TRUE(st_glu.has_value()) << st_glu.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto got_glu = y_glu.Get<float>();
+      for (std::uint64_t r : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{3}, m - 1}) {
+        for (std::uint64_t col = 0; col < kOut; ++col) {
+          const Dot dg = DotOf(gate->row(0, kFirstRow + col), x_deq.data() + (r * kK), kK);
+          const Dot du = DotOf(up->row(0, kFirstRow + col), x_deq.data() + (r * kK), kK);
+          const double silu_g = dg.sum / (1.0 + std::exp(-dg.sum));
+          const double expected = silu_g * du.sum;
+          const double bound = (std::abs(du.sum) * (Bound(dg, kTol) + 1e-3) * 1.5) +
+                               (std::abs(silu_g) * (Bound(du, kTol) + 1e-3)) + 1e-2;
+          ASSERT_TRUE(std::isfinite(got_glu[(r * kOut) + col]))
+              << "glu non-finite at r=" << r << " col=" << col;
+          ASSERT_LE(std::abs(got_glu[(r * kOut) + col] - expected), bound)
+              << "glu mismatch at r=" << r << " col=" << col;
+        }
+      }
+      for (std::uint64_t col = 0; col < kOut; ++col) {
+        ASSERT_TRUE(std::isnan(got_glu[(2 * kOut) + col])) << "glu NaN dropped at col=" << col;
+      }
+    }
+  }
+  ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
+}
 }  // namespace

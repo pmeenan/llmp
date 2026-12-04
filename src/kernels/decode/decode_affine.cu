@@ -7273,7 +7273,7 @@ bool TryLaunchAffineBf16OffsetMn(const Args& a, Stream stream) {
   }
   const AffineDevice device = AffineDeviceOf();
   const bool sm8x = (device.arch >= 80 && device.arch < 90);
-  if (sm8x && TryLaunchAffineBf16OffsetSm86SmallMMma(a, kGlu, stream)) {
+  if (sm8x && a.rows >= 3U && TryLaunchAffineBf16OffsetSm86SmallMMma(a, kGlu, stream)) {
     return true;
   }
   if (a.rows > 4U) return false;
@@ -7987,7 +7987,7 @@ bool TryLaunchAffineBf16OffsetMnMulti(const MultiArgs& a, cudaStream_t s) {
   if (total_outputs == 0U) return false;
   const AffineDevice device = AffineDeviceOf();
   const bool sm8x = (device.arch >= 80 && device.arch < 90);
-  if (sm8x && TryLaunchAffineBf16OffsetSm86SmallMMmaMulti(a, s)) {
+  if (sm8x && a.rows >= 3U && TryLaunchAffineBf16OffsetSm86SmallMMmaMulti(a, s)) {
     return true;
   }
   if (a.rows > 4U || (!all_g64 && !all_g32)) {
