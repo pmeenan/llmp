@@ -19,6 +19,7 @@
 #include "execution/registry.h"
 #include "kernels/ggml/fa2_prefill.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/ggml/validate_util.h"
@@ -36,6 +37,36 @@ int Capability(int device) { return ggml_cuda_info().devices[device].cc / 10; }
 int MaskPlanes(const ggml_tensor* node) {
   return node->src[3] != nullptr && node->src[3]->ne[3] > 1 ? static_cast<int>(node->src[3]->ne[3])
                                                             : 1;
+}
+
+bool ExtractCausalRingMask(const ggml_tensor* mask, fa2::AnalyticalMask* out) {
+  if (mask == nullptr || mask->ne[3] != 1) return false;
+  const ggml_tensor* root = mask;
+  std::size_t byte_offs = 0;
+  while (root->view_src != nullptr) {
+    byte_offs += root->view_offs;
+    root = root->view_src;
+  }
+  if (LlmpOpOf(root) != LlmpOp::kCausalMask || !CausalMaskFits(root)) return false;
+  if (mask->type != root->type || mask->ne[0] != root->ne[0] || mask->nb[0] != root->nb[0] ||
+      mask->nb[1] != root->nb[1] || mask->nb[1] == 0 || (byte_offs % mask->nb[1]) != 0) {
+    return false;
+  }
+  const std::int64_t row_off = static_cast<std::int64_t>(byte_offs / mask->nb[1]);
+  if (row_off < 0 || row_off > root->ne[1]) return false;
+  if (out != nullptr) {
+    if (root->src[0] == nullptr || root->src[0]->data == nullptr) return false;
+    out->kind = fa2::AnalyticalMaskKind::kCausalRing;
+    out->q_pos = static_cast<const std::int32_t*>(root->src[0]->data);
+    out->first = LlmpOpInt(root, 0);
+    out->row_offset = static_cast<int>(row_off);
+    out->rows = LlmpOpInt(root, 1);
+    out->capacity = LlmpOpInt(root, 2);
+    out->window = LlmpOpInt(root, 3);
+    out->limit = LlmpOpInt(root, 4);
+    out->policy = LlmpOpInt(root, 6);
+  }
+  return true;
 }
 
 std::expected<fa2::Tile, KernelFailure> TileOf(int device, const ggml_tensor* node) {
@@ -148,7 +179,19 @@ std::optional<ScopedKey> FlashAttnFa2Scoped(const LaunchContext& launch, const g
       .bytes = fa2::TileClassBytes(*tile, rows, cells, planes)};
 }
 
-std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tensor* node) {
+namespace {
+
+std::expected<void, KernelFailure> FlashAttnFa2Impl(LaunchContext& launch, ggml_tensor* node,
+                                                    ggml_tensor* out_conv, bool q_f16_packed) {
+  if (out_conv != nullptr) {
+    auto checked =
+        q_f16_packed ? CheckFlashAttnFa2F16QOut(node, out_conv) : CheckFlashAttnFa2Out(node, out_conv);
+    if (!checked) return std::unexpected(checked.error());
+  } else if (q_f16_packed) {
+    if (auto checked = CheckFlashAttnFa2F16Q(node); !checked) {
+      return std::unexpected(checked.error());
+    }
+  }
   auto scratch = PlanFlashAttnFa2(launch, node);
   if (!scratch) return std::unexpected(scratch.error());
   // XM2c: the step-scoped classification the plan shares among the nodes on
@@ -162,7 +205,7 @@ std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tens
       return detail::Rejected("the step-scoped mask classification is not this node's");
   }
   const std::uint64_t pool = scoped.bytes != 0 ? 0 : *scratch;
-  return launch.Run(base::Bytes(pool), [node, bytes = pool,
+  return launch.Run(base::Bytes(pool), [node, out_conv, q_f16_packed, bytes = pool,
                                         scoped](ggml_backend_cuda_context& context) {
     const ggml_tensor* q = node->src[0];
     const ggml_tensor* k = node->src[1];
@@ -171,35 +214,70 @@ std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tens
     ggml_cuda_pool_alloc<std::uint8_t> classes(context.pool());
     if (mask != nullptr && scoped.bytes == 0) classes.alloc(bytes);
     fa2::Args args;
-    args.q = static_cast<const float*>(q->data);
+    if (q_f16_packed) {
+      const ggml_tensor* q_root = q;
+      std::size_t q_byte_offs = 0;
+      while (q_root->view_src != nullptr) {
+        q_byte_offs += q_root->view_offs;
+        q_root = q_root->view_src;
+      }
+      args.q = static_cast<const char*>(q_root->data) + (q_byte_offs / 2U);
+      args.q_is_f16 = true;
+      args.q_row = static_cast<std::int64_t>(q->nb[1] / sizeof(float));
+      args.q_head = static_cast<std::int64_t>(q->nb[2] / sizeof(float));
+      args.q_image = static_cast<std::int64_t>(q->nb[3] / sizeof(float));
+    } else {
+      const std::size_t q_elem = q->type == GGML_TYPE_F16 ? sizeof(half) : sizeof(float);
+      args.q = q->data;
+      args.q_is_f16 = (q->type == GGML_TYPE_F16);
+      args.q_row = static_cast<std::int64_t>(q->nb[1] / q_elem);
+      args.q_head = static_cast<std::int64_t>(q->nb[2] / q_elem);
+      args.q_image = static_cast<std::int64_t>(q->nb[3] / q_elem);
+    }
     args.k = k->data;
     args.v = v->data;
-    args.mask = mask != nullptr ? mask->data : nullptr;
+    const bool analytical_mask = ExtractCausalRingMask(mask, &args.analytical_mask);
+    args.mask = (mask != nullptr && !analytical_mask) ? mask->data : nullptr;
     args.sinks = node->src[4] != nullptr ? static_cast<const float*>(node->src[4]->data) : nullptr;
-    args.o = static_cast<float*>(node->data);
+    const ggml_tensor* o_dst = out_conv != nullptr ? out_conv : node;
+    args.o = o_dst->data;
+    if (o_dst->type == GGML_TYPE_BF16) {
+      args.o_type = fa2::OutputType::kBf16;
+    } else if (o_dst->type == GGML_TYPE_F16) {
+      args.o_type = fa2::OutputType::kF16;
+    } else {
+      args.o_type = fa2::OutputType::kF32;
+    }
     args.classes =
         mask == nullptr ? nullptr
         : scoped.bytes != 0
             ? reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(scoped.address))
             : reinterpret_cast<std::uint32_t*>(classes.get());
     args.classes_ready = mask != nullptr && scoped.bytes != 0 && scoped.ready;
-    args.q_row = static_cast<std::int64_t>(q->nb[1] / sizeof(float));
-    args.q_head = static_cast<std::int64_t>(q->nb[2] / sizeof(float));
     args.k_row = static_cast<std::int64_t>(k->nb[1] / sizeof(half));
     args.k_head = static_cast<std::int64_t>(k->nb[2] / sizeof(half));
     args.v_row = static_cast<std::int64_t>(v->nb[1] / sizeof(half));
     args.v_head = static_cast<std::int64_t>(v->nb[2] / sizeof(half));
-    args.mask_row = mask != nullptr ? static_cast<std::int64_t>(mask->nb[1] / sizeof(half)) : 0;
-    args.o_head = static_cast<std::int64_t>(node->nb[1] / sizeof(float));
-    args.o_row = static_cast<std::int64_t>(node->nb[2] / sizeof(float));
+    args.mask_row =
+        (mask != nullptr && !analytical_mask) ? static_cast<std::int64_t>(mask->nb[1] / sizeof(half))
+                                              : 0;
+    if (out_conv != nullptr) {
+      args.o_head = node->ne[0];
+      args.o_row = node->ne[0] * node->ne[1];
+      args.o_image = node->ne[0] * node->ne[1] * node->ne[2];
+    } else {
+      const std::size_t o_elem =
+          node->type == GGML_TYPE_F32 ? sizeof(float) : sizeof(std::uint16_t);
+      args.o_head = static_cast<std::int64_t>(node->nb[1] / o_elem);
+      args.o_row = static_cast<std::int64_t>(node->nb[2] / o_elem);
+      args.o_image = static_cast<std::int64_t>(node->nb[3] / o_elem);
+    }
     // An image batch (q ne[3]): each image its own attention; a mask of one
     // plane serves every image (classified once, stride 0).
     args.images = static_cast<int>(q->ne[3]);
-    args.q_image = static_cast<std::int64_t>(q->nb[3] / sizeof(float));
     args.k_image = static_cast<std::int64_t>(k->nb[3] / sizeof(half));
     args.v_image = static_cast<std::int64_t>(v->nb[3] / sizeof(half));
-    args.o_image = static_cast<std::int64_t>(node->nb[3] / sizeof(float));
-    args.mask_image = mask != nullptr && mask->ne[3] > 1
+    args.mask_image = (mask != nullptr && !analytical_mask && mask->ne[3] > 1)
                           ? static_cast<std::int64_t>(mask->nb[3] / sizeof(half))
                           : 0;
     args.rows = static_cast<int>(q->ne[1]);
@@ -213,6 +291,26 @@ std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tens
     GGML_ASSERT(queued);
     CUDA_CHECK(cudaGetLastError());
   });
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tensor* node) {
+  return FlashAttnFa2Impl(launch, node, nullptr, false);
+}
+
+std::expected<void, KernelFailure> FlashAttnFa2Out(LaunchContext& launch, ggml_tensor* node,
+                                                   ggml_tensor* conv) {
+  return FlashAttnFa2Impl(launch, node, conv, false);
+}
+
+std::expected<void, KernelFailure> FlashAttnFa2F16Q(LaunchContext& launch, ggml_tensor* node) {
+  return FlashAttnFa2Impl(launch, node, nullptr, true);
+}
+
+std::expected<void, KernelFailure> FlashAttnFa2F16QOut(LaunchContext& launch, ggml_tensor* node,
+                                                       ggml_tensor* conv) {
+  return FlashAttnFa2Impl(launch, node, conv, true);
 }
 
 }  // namespace llmp::kernels::ggml

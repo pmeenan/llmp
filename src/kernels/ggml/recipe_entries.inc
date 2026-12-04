@@ -1270,11 +1270,30 @@ LLMP_GGML_RECIPE(kAttentionTf32, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  }))
 
 LLMP_GGML_RECIPE(kFlashAttnFa2Name, llmp::ir::Primitive(llmp::ir::Op::kAttention),
-                 "FlashAttention-2's forward (vLLM's build) at D64/96/128/256, any GQA, F32 Q "
-                 "rounded to F16, F16 K/V, the F16 mask classified per tile pair (hidden "
-                 "tiles skipped), optional sinks, F32 accumulation and output",
+                 "FlashAttention-2's forward (vLLM's build) at D64/96/128/256/512, any GQA, F32/F16 Q, "
+                 "F16 K/V, analytical or 2D F16 mask classified per tile pair (hidden tiles skipped), "
+                 "optional sinks, F32/BF16/F16 output",
                  1, ([](ConstNodes n) { return CheckFlashAttnFa2(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return FlashAttnFa2(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kFlashAttnFa2OutName, llmp::ir::Primitive(llmp::ir::Op::kAttention),
+                 "FlashAttention-2's forward with direct BF16/F16 output epilogue fused with "
+                 "trailing conversion",
+                 2, ([](ConstNodes n) { return CheckFlashAttnFa2Out(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) { return FlashAttnFa2Out(launch, n[0], n[1]); }))
+
+LLMP_GGML_RECIPE(kFlashAttnFa2F16QName, llmp::ir::Primitive(llmp::ir::Op::kAttention),
+                 "FlashAttention-2's forward reading packed F16 Q from producer buffer", 1,
+                 ([](ConstNodes n) { return CheckFlashAttnFa2F16Q(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return FlashAttnFa2F16Q(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kFlashAttnFa2F16QOutName, llmp::ir::Primitive(llmp::ir::Op::kAttention),
+                 "FlashAttention-2's forward reading packed F16 Q with direct BF16/F16 output "
+                 "epilogue",
+                 2, ([](ConstNodes n) { return CheckFlashAttnFa2F16QOut(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return FlashAttnFa2F16QOut(launch, n[0], n[1]);
+                 }))
 
 LLMP_GGML_RECIPE(
     "ggml.flash_attn_ext.mma_common", llmp::ir::Primitive(llmp::ir::Op::kAttention),
@@ -2368,6 +2387,12 @@ LLMP_GGML_RECIPE(
     ([](ConstNodes n) { return CheckCausalMask(n[0]); }),
     ([](LaunchContext& launch, Nodes n) { return RunCausalMask(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(
+    kCausalMaskElidedName, llmp::ir::Primitive(llmp::ir::Op::kMaskBuild),
+    "elided causal/ring mask whose only consumers classify analytically from 1D positions", 1,
+    ([](ConstNodes n) { return CheckCausalMask(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunCausalMaskElided(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kDsv4SparseMaskName, llmp::ir::Primitive(llmp::ir::Op::kFill),
                  "SparseMaskKernel: a block a row, the window's mask copied, -inf, then the "
                  "selected rows 0",
@@ -2454,6 +2479,15 @@ LLMP_GGML_RECIPE(
     "RoPE in one shared-memory pass per head row",
     3, ([](ConstNodes n) { return CheckRmsNormMulRopeScaled(n[0], n[1], n[2]); }),
     ([](LaunchContext& launch, Nodes n) { return RmsNormMulRopeScaled(launch, n[0], n[1], n[2]); }))
+
+LLMP_GGML_RECIPE(
+    kRmsNormMulRopeScaledF16Name, llmp::ir::Fused(llmp::ir::FusedKind::kRmsNormMulRope),
+    "ScaledNormRopeKernel<half>: F32 RMS norm times 1-D weight fused with scaled/proportional "
+    "RoPE writing packed F16 for FA2",
+    3, ([](ConstNodes n) { return CheckRmsNormMulRopeScaledF16(n[0], n[1], n[2]); }),
+    ([](LaunchContext& launch, Nodes n) {
+      return RmsNormMulRopeScaledF16(launch, n[0], n[1], n[2]);
+    }))
 
 LLMP_GGML_RECIPE("llmp.select", llmp::ir::Primitive(llmp::ir::Op::kSelect),
                  "I32 nonzero predicate; literal byte copy from chosen dense scalar branch; "

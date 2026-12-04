@@ -318,13 +318,20 @@ std::expected<void, KernelFailure> SwiGluOai(LaunchContext& launch, ggml_tensor*
 std::expected<void, KernelFailure> AddId(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RopeExt(LaunchContext& launch, ggml_tensor* node);
 inline constexpr std::string_view kRmsNormMulRopeScaledName = "llmp.rms_norm_mul_rope_scaled";
+inline constexpr std::string_view kRmsNormMulRopeScaledF16Name =
+    "llmp.rms_norm_mul_rope_scaled.f16";
 bool RmsNormMulRopeScaledPairs(const ggml_tensor* norm, const ggml_tensor* mul,
                                const ggml_tensor* rope);
 std::expected<void, KernelFailure> CheckRmsNormMulRopeScaled(const ggml_tensor* norm,
                                                              const ggml_tensor* mul,
                                                              const ggml_tensor* rope);
+std::expected<void, KernelFailure> CheckRmsNormMulRopeScaledF16(const ggml_tensor* norm,
+                                                                const ggml_tensor* mul,
+                                                                const ggml_tensor* rope);
 std::expected<void, KernelFailure> RmsNormMulRopeScaled(LaunchContext& launch, ggml_tensor* norm,
                                                         ggml_tensor* mul, ggml_tensor* rope);
+std::expected<void, KernelFailure> RmsNormMulRopeScaledF16(LaunchContext& launch, ggml_tensor* norm,
+                                                           ggml_tensor* mul, ggml_tensor* rope);
 std::expected<void, KernelFailure> GetRowsExt(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> SetRowsExt(LaunchContext& launch, ggml_tensor* node);
 
@@ -447,6 +454,11 @@ std::expected<void, KernelFailure> FlashAttnMmaCommon(LaunchContext& launch, ggm
 std::expected<std::uint64_t, KernelFailure> PlanFlashAttnFa2(const LaunchContext& launch,
                                                              const ggml_tensor* node);
 std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> FlashAttnFa2Out(LaunchContext& launch, ggml_tensor* node,
+                                                   ggml_tensor* conv);
+std::expected<void, KernelFailure> FlashAttnFa2F16Q(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> FlashAttnFa2F16QOut(LaunchContext& launch, ggml_tensor* node,
+                                                       ggml_tensor* conv);
 // A step-scoped buffer's key (XM2c; executor.h PlanStepScoped): steps whose
 // keys are equal derive the same bytes from the same input, so a run's first
 // derives them once into the plan's step-scoped region and the later ones

@@ -8226,4 +8226,9 @@ std::expected<void, KernelFailure> RunCausalMask(LaunchContext& launch, ggml_ten
   });
 }
 
+std::expected<void, KernelFailure> RunCausalMaskElided(LaunchContext& /*launch*/,
+                                                       ggml_tensor* node) {
+  return CheckCausalMask(node);
+}
+
 }  // namespace llmp::kernels::ggml

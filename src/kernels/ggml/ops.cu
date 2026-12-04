@@ -452,7 +452,12 @@ void LaunchUnroundedYarnRope(cudaStream_t stream, const ggml_tensor* rope, ggml_
 
 void LaunchScaledNormRopeExact(cudaStream_t stream, const ggml_tensor* norm, const ggml_tensor* mul,
                                ggml_tensor* rope) {
-  LaunchScaledNormRope(stream, norm, mul, rope);
+  LaunchScaledNormRope<float>(stream, norm, mul, rope);
+}
+
+void LaunchScaledNormRopeExactF16(cudaStream_t stream, const ggml_tensor* norm,
+                                  const ggml_tensor* mul, ggml_tensor* rope) {
+  LaunchScaledNormRope<half>(stream, norm, mul, rope);
 }
 
 std::expected<void, KernelFailure> RopeSetRows(LaunchContext& launch, ggml_tensor* rope,

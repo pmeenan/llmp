@@ -24,13 +24,42 @@ typedef struct CUstream_st* cudaStream_t;
 
 namespace llmp::kernels::ggml::fa2 {
 
+enum class OutputType : std::uint8_t { kF32 = 0, kBf16 = 1, kF16 = 2 };
+
+enum class AnalyticalMaskKind : std::uint8_t { kNone = 0, kCausalRing = 1, kPositions = 2 };
+
+enum class PositionMaskMode : std::uint8_t {
+  kCausal = 0,
+  kWindow = 1,
+  kAhead = 2,
+  kBidirectional = 3,
+  kBlock = 4,
+};
+
+struct AnalyticalMask {
+  AnalyticalMaskKind kind = AnalyticalMaskKind::kNone;
+  PositionMaskMode mode = PositionMaskMode::kCausal;
+  bool chunked = false;
+  const std::int32_t* q_pos = nullptr;
+  const std::int32_t* cell_pos = nullptr;
+  const std::int32_t* q_end = nullptr;
+  int first = 0;       // kCausalRing: base index into positions
+  int row_offset = 0;  // kCausalRing: view row offset into mask
+  int rows = 0;        // valid query rows in mask
+  int capacity = 0;    // kCausalRing: ring/cache capacity
+  int window = 0;      // sliding window (0 = none)
+  int limit = 0;       // kCausalRing: context limit
+  int policy = 0;      // kCausalRing: MaskPolicy (0=causal, 1=block/ahead, 2=frozen)
+  int block = 0;       // kPositions kBlock: block size
+};
+
 struct Args {
-  const float* q = nullptr;          // [rows][heads][d] at the strides below, in floats
+  const void* q = nullptr;           // F32 or F16 [rows][heads][d] at the strides below (in elements)
   const void* k = nullptr;           // F16 [cells][kv_heads][d]
   const void* v = nullptr;           // F16 [cells][kv_heads][d]
-  const void* mask = nullptr;        // F16 [rows][cells] or null (every cell visible)
+  const void* mask = nullptr;        // F16 [rows][cells] or null (every cell visible, or analytical)
   const float* sinks = nullptr;      // [heads] or null
-  float* o = nullptr;                // [rows][heads][d]
+  void* o = nullptr;                 // F32, BF16, or F16 [rows][heads][d] (strides in elements)
   std::uint32_t* classes = nullptr;  // scratch: TileClassBytes, when there is a mask
   std::int64_t q_row = 0, q_head = 0;
   std::int64_t k_row = 0, k_head = 0, v_row = 0, v_head = 0;
@@ -50,6 +79,9 @@ struct Args {
   // `classes` already holds this mask's classification at this tile geometry
   // (an earlier launch on the same mask wrote it): the pre-pass is skipped.
   bool classes_ready = false;
+  bool q_is_f16 = false;
+  OutputType o_type = OutputType::kF32;
+  AnalyticalMask analytical_mask{};
   // Optional fused relative-position bias (either rel_table F32 [E, H, R], or
   // factored rel_states F32 [Dr, H, R] in rel_table + rel_proj F32 [Dr, E];
   // plus q_pos I32 [R], cell_pos I32 [C]) and per-row sinks (row_sinks F32

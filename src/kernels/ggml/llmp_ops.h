@@ -506,6 +506,7 @@ enum class CausalMaskRows : std::int32_t { kPad32 = 0, kExact = 1 };
 // within the window of the row's.
 enum class MaskPolicy : std::int32_t { kCausal = 0, kBlock = 1, kFrozen = 2 };
 inline constexpr const char* kCausalMaskName = "llmp.causal.mask";
+inline constexpr const char* kCausalMaskElidedName = "llmp.causal.mask.elided";
 ggml_tensor* CausalRingMask(ggml_context* context, ggml_tensor* positions, std::int64_t cells,
                             std::int32_t first_row, std::int32_t rows, std::int32_t capacity,
                             std::int32_t window, std::int32_t context_limit,
@@ -517,6 +518,7 @@ ggml_tensor* CausalMask(ggml_context* context, ggml_tensor* positions, std::int6
 bool CausalMaskFits(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckCausalMask(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunCausalMask(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunCausalMaskElided(LaunchContext& launch, ggml_tensor* node);
 
 // The operation a GGML_OP_CUSTOM node names, or kNone.
 LlmpOp LlmpOpOf(const ggml_tensor* node);

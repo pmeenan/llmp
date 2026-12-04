@@ -12985,6 +12985,338 @@ TEST_F(GgmlExtOpsTest, FlashAttnFa2SplitD512MatchesFp64) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, FlashAttnFa2AnalyticalMaskMatches2D) {
+  constexpr std::size_t d = 128;
+  constexpr std::size_t hq = 4;
+  constexpr std::size_t hkv = 2;
+  constexpr std::size_t rows = 130;
+  constexpr std::size_t cells = 256;
+  constexpr float scale = 1.0f / 11.313708f;
+
+  std::vector<float> q_host(d * rows * hq);
+  std::vector<ggml_fp16_t> k_host(d * cells * hkv);
+  std::vector<ggml_fp16_t> v_host(d * cells * hkv);
+  for (std::size_t i = 0; i < q_host.size(); ++i)
+    q_host[i] = static_cast<float>(static_cast<int>((i * 17) % 23) - 11) * 0.12f;
+  for (std::size_t i = 0; i < k_host.size(); ++i)
+    k_host[i] = ggml_fp32_to_fp16(static_cast<float>(static_cast<int>((i * 13) % 19) - 9) * 0.12f);
+  for (std::size_t i = 0; i < v_host.size(); ++i)
+    v_host[i] = ggml_fp32_to_fp16(static_cast<float>(static_cast<int>((i * 11) % 17) - 8) * 0.10f);
+
+  auto* q_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, rows, hq, 1), q_host);
+  auto* k_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, cells, hkv, 1), k_host);
+  auto* v_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, cells, hkv, 1), v_host);
+
+  // 1. CausalRingMask cases (causal, window, wrapped ring window, block/ahead, frozen).
+  struct RingCase {
+    const char* name;
+    int first;
+    int capacity;
+    int window;
+    int limit;
+    kg::MaskPolicy policy;
+    int pos_base;
+  };
+  const std::array<RingCase, 5> ring_cases{{
+      {"causal", 0, 256, 0, 512, kg::MaskPolicy::kCausal, 0},
+      {"window_unwrapped", 0, 256, 64, 512, kg::MaskPolicy::kCausal, 32},
+      {"window_wrapped", 0, 256, 96, 1024, kg::MaskPolicy::kCausal, 200},
+      {"ahead_block", 0, 256, 64, 512, kg::MaskPolicy::kBlock, 64},
+      {"frozen", 0, 256, 96, 512, kg::MaskPolicy::kFrozen, 128},
+  }};
+  for (const auto& rc : ring_cases) {
+    SCOPED_TRACE(rc.name);
+    std::vector<std::int32_t> pos_host(rows);
+    for (std::size_t r = 0; r < rows; ++r) {
+      pos_host[r] = rc.pos_base + static_cast<std::int32_t>(r);
+    }
+    auto* pos_dev = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, rows), pos_host);
+    auto* cm_node = Place(kg::CausalRingMask(c(), pos_dev, cells, rc.first, static_cast<int>(rows),
+                                             rc.capacity, rc.window, rc.limit,
+                                             kg::CausalMaskRows::kExact, GGML_TYPE_F16, rc.policy));
+    ASSERT_TRUE(kg::RunCausalMask(launch(), cm_node).has_value());
+    const auto mask_2d_host = Download<ggml_fp16_t>(cm_node);
+    // Overwrite cm_node with NaN so any read of the 2D buffer fails loudly.
+    std::vector<ggml_fp16_t> poison(mask_2d_host.size(),
+                                    ggml_fp32_to_fp16(std::numeric_limits<float>::quiet_NaN()));
+    auto* cm_poison =
+        Place(kg::CausalRingMask(c(), pos_dev, cells, rc.first, static_cast<int>(rows), rc.capacity,
+                                 rc.window, rc.limit, kg::CausalMaskRows::kExact, GGML_TYPE_F16,
+                                 rc.policy),
+              poison);
+    auto* plain_mask = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, cells, rows, 1, 1), mask_2d_host);
+    auto* out_2d = Place(ggml_flash_attn_ext(c(), q_dev, k_dev, v_dev, plain_mask, scale, 0.0f, 0.0f));
+    auto* out_ana =
+        Place(ggml_flash_attn_ext(c(), q_dev, k_dev, v_dev, cm_poison, scale, 0.0f, 0.0f));
+    ggml_prec_set_acc(out_2d, GGML_PREC_F32);
+    ggml_prec_set_acc(out_ana, GGML_PREC_F32);
+    ASSERT_TRUE(kg::FlashAttnFa2AnalyticalMaskEligible(cm_poison));
+    ASSERT_TRUE(kg::FlashAttnFa2(launch(), out_2d).has_value());
+    ASSERT_TRUE(kg::FlashAttnFa2(launch(), out_ana).has_value());
+    EXPECT_EQ(Download<float>(out_ana), Download<float>(out_2d));
+  }
+
+  // 2. General AnalyticalMaskKind::kPositions modes (kCausal, kWindow, chunked kWindow, kAhead,
+  //    kBidirectional, and q_end bidirectional spans creating kMixed tiles).
+  struct PosCase {
+    const char* name;
+    kg::fa2::PositionMaskMode mode;
+    int window;
+    bool chunked;
+    bool use_q_end;
+  };
+  const std::array<PosCase, 6> pos_cases{{
+      {"pos_causal", kg::fa2::PositionMaskMode::kCausal, 0, false, false},
+      {"pos_window", kg::fa2::PositionMaskMode::kWindow, 64, false, false},
+      {"pos_window_chunked", kg::fa2::PositionMaskMode::kWindow, 64, true, false},
+      {"pos_ahead", kg::fa2::PositionMaskMode::kAhead, 64, false, false},
+      {"pos_bidirectional", kg::fa2::PositionMaskMode::kBidirectional, 80, false, false},
+      {"pos_q_end_spans", kg::fa2::PositionMaskMode::kWindow, 96, false, true},
+  }};
+  const ggml_fp16_t zero_h = ggml_fp32_to_fp16(0.0f);
+  const ggml_fp16_t ninf_h = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+  std::vector<std::int32_t> q_pos_h(rows), q_end_h(rows), c_pos_h(cells);
+  for (std::size_t r = 0; r < rows; ++r) {
+    q_pos_h[r] = static_cast<std::int32_t>(32 + r);
+    // Inject a bidirectional span on rows [40..75].
+    q_end_h[r] = (r >= 40 && r <= 75) ? static_cast<std::int32_t>(32 + 75) : q_pos_h[r];
+  }
+  for (std::size_t col = 0; col < cells; ++col) {
+    c_pos_h[col] = col < 200 ? static_cast<std::int32_t>(col) : -1;
+  }
+  auto* qp_dev = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, rows), q_pos_h);
+  auto* qe_dev = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, rows), q_end_h);
+  auto* cp_dev = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, cells), c_pos_h);
+
+  cudaDeviceProp prop{};
+  ASSERT_EQ(cudaGetDeviceProperties(&prop, launch().device()), cudaSuccess);
+  const int cc = prop.major * 10 + prop.minor;
+  const int sms = prop.multiProcessorCount;
+  const auto native_stream =
+      static_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
+  const auto tile = kg::fa2::TileFor(d, cc, sms, rows, hq, /*masked=*/true);
+  ASSERT_GT(tile.block_m, 0);
+  const std::size_t cls_bytes = kg::fa2::TileClassBytes(tile, rows, cells, 1);
+  auto* cls_dev = Place(ggml_new_tensor_1d(
+      c(), GGML_TYPE_I32, static_cast<std::int64_t>(cls_bytes / sizeof(std::int32_t))));
+
+  for (const auto& pc : pos_cases) {
+    SCOPED_TRACE(pc.name);
+    std::vector<ggml_fp16_t> mask_host(cells * rows, ninf_h);
+    for (std::size_t r = 0; r < rows; ++r) {
+      const std::int64_t p = q_pos_h[r];
+      const std::int64_t e = pc.use_q_end ? q_end_h[r] : p;
+      for (std::size_t col = 0; col < cells; ++col) {
+        const std::int64_t cp = c_pos_h[col];
+        bool vis = false;
+        if (cp >= 0) {
+          switch (pc.mode) {
+            case kg::fa2::PositionMaskMode::kCausal:
+              vis = cp <= e;
+              break;
+            case kg::fa2::PositionMaskMode::kWindow: {
+              const auto w = static_cast<std::uint64_t>(pc.window);
+              vis = cp <= e &&
+                    (pc.chunked ? (p >= 0 && (static_cast<std::uint64_t>(p) / w) ==
+                                                 (static_cast<std::uint64_t>(cp) / w))
+                                : (p - cp < pc.window));
+              break;
+            }
+            case kg::fa2::PositionMaskMode::kAhead:
+              vis = cp > p || pc.window == 0 || (p - cp < pc.window);
+              break;
+            case kg::fa2::PositionMaskMode::kBidirectional:
+              vis = pc.window == 0 || std::abs(p - cp) < pc.window;
+              break;
+            case kg::fa2::PositionMaskMode::kBlock:
+              vis = false;
+              break;
+          }
+        }
+        if (vis) mask_host[r * cells + col] = zero_h;
+      }
+    }
+    auto* m_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, cells, rows, 1, 1), mask_host);
+    auto* out_2d = Place(ggml_flash_attn_ext(c(), q_dev, k_dev, v_dev, m_dev, scale, 0.0f, 0.0f));
+    ggml_prec_set_acc(out_2d, GGML_PREC_F32);
+    ASSERT_TRUE(kg::FlashAttnFa2(launch(), out_2d).has_value());
+
+    auto* out_ana = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, hq, rows, 1));
+    kg::fa2::Args args;
+    args.q = q_dev->data;
+    args.k = k_dev->data;
+    args.v = v_dev->data;
+    args.mask = nullptr;
+    args.o = out_ana->data;
+    args.classes = static_cast<std::uint32_t*>(cls_dev->data);
+    args.q_row = static_cast<std::int64_t>(q_dev->nb[1] / sizeof(float));
+    args.q_head = static_cast<std::int64_t>(q_dev->nb[2] / sizeof(float));
+    args.k_row = static_cast<std::int64_t>(k_dev->nb[1] / sizeof(ggml_fp16_t));
+    args.k_head = static_cast<std::int64_t>(k_dev->nb[2] / sizeof(ggml_fp16_t));
+    args.v_row = static_cast<std::int64_t>(v_dev->nb[1] / sizeof(ggml_fp16_t));
+    args.v_head = static_cast<std::int64_t>(v_dev->nb[2] / sizeof(ggml_fp16_t));
+    args.o_head = static_cast<std::int64_t>(out_ana->nb[1] / sizeof(float));
+    args.o_row = static_cast<std::int64_t>(out_ana->nb[2] / sizeof(float));
+    args.rows = static_cast<int>(rows);
+    args.cells = static_cast<int>(cells);
+    args.heads = static_cast<int>(hq);
+    args.kv_heads = static_cast<int>(hkv);
+    args.scale = scale;
+    args.analytical_mask = {
+        .kind = kg::fa2::AnalyticalMaskKind::kPositions,
+        .mode = pc.mode,
+        .chunked = pc.chunked,
+        .q_pos = static_cast<const std::int32_t*>(qp_dev->data),
+        .cell_pos = static_cast<const std::int32_t*>(cp_dev->data),
+        .q_end = pc.use_q_end ? static_cast<const std::int32_t*>(qe_dev->data) : nullptr,
+        .rows = static_cast<int>(rows),
+        .window = pc.window,
+    };
+    ASSERT_TRUE(kg::fa2::Launch(args, d, cc, sms, native_stream));
+    ASSERT_EQ(cudaStreamSynchronize(native_stream), cudaSuccess);
+    EXPECT_EQ(Download<float>(out_ana), Download<float>(out_2d));
+  }
+}
+
+TEST_F(GgmlExtOpsTest, FlashAttnFa2HalfIoBitExact) {
+  for (const std::size_t d : {std::size_t{128}, std::size_t{512}}) {
+    SCOPED_TRACE(d);
+    const auto d64 = static_cast<std::int64_t>(d);
+    constexpr std::size_t hq = 4;
+    constexpr std::size_t hkv = 2;
+    constexpr std::size_t rows = 130;
+    constexpr std::size_t cells = 256;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(d));
+
+    std::vector<float> q_f32_host(d * rows * hq);
+    std::vector<ggml_fp16_t> q_f16_host(d * rows * hq);
+    std::vector<ggml_fp16_t> k_host(d * cells * hkv);
+    std::vector<ggml_fp16_t> v_host(d * cells * hkv);
+    for (std::size_t i = 0; i < q_f32_host.size(); ++i) {
+      q_f32_host[i] = static_cast<float>(static_cast<int>((i * 19) % 29) - 14) * 0.11f;
+      q_f16_host[i] = ggml_fp32_to_fp16(q_f32_host[i]);
+    }
+    for (std::size_t i = 0; i < k_host.size(); ++i)
+      k_host[i] = ggml_fp32_to_fp16(static_cast<float>(static_cast<int>((i * 13) % 19) - 9) * 0.10f);
+    for (std::size_t i = 0; i < v_host.size(); ++i)
+      v_host[i] = ggml_fp32_to_fp16(static_cast<float>(static_cast<int>((i * 11) % 17) - 8) * 0.10f);
+
+    const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+    std::vector<ggml_fp16_t> mask_host(cells * rows, neg_inf);
+    for (std::size_t r = 0; r < rows; ++r) {
+      for (std::size_t col = 0; col <= r + 64 && col < cells; ++col) {
+        mask_host[r * cells + col] = zero;
+      }
+    }
+
+    auto* q_f32 = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d64, rows, hq, 1), q_f32_host);
+    auto* q_f16 = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d64, rows, hq, 1), q_f16_host);
+    auto* k_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d64, cells, hkv, 1), k_host);
+    auto* v_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d64, cells, hkv, 1), v_host);
+    auto* m_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, cells, rows, 1, 1), mask_host);
+
+    auto* out_ref = Place(ggml_flash_attn_ext(c(), q_f32, k_dev, v_dev, m_dev, scale, 0.0f, 0.0f));
+    ggml_prec_set_acc(out_ref, GGML_PREC_F32);
+    ASSERT_TRUE(kg::FlashAttnFa2(launch(), out_ref).has_value());
+    const auto ref_f32 = Download<float>(out_ref);
+
+    // 1. Direct F16 Q -> F32 O must be 100% bit-exact with F32 Q -> F32 O.
+    auto* out_q16 = Place(ggml_flash_attn_ext(c(), q_f16, k_dev, v_dev, m_dev, scale, 0.0f, 0.0f));
+    ggml_prec_set_acc(out_q16, GGML_PREC_F32);
+    ASSERT_TRUE(kg::CheckFlashAttnFa2(out_q16).has_value());
+    ASSERT_TRUE(kg::FlashAttnFa2(launch(), out_q16).has_value());
+    EXPECT_EQ(Download<float>(out_q16), ref_f32);
+
+    // 2. Direct BF16 O via FlashAttnFa2Out(fa2, llmp.bf16) must be 100% bit-exact with RunBf16.
+    auto* ref_2d = ggml_reshape_2d(c(), out_ref, d64 * static_cast<std::int64_t>(hq), rows);
+    auto* ref_bf16 = Place(kg::ToBf16(c(), ref_2d));
+    ASSERT_TRUE(kg::RunBf16(launch(), ref_bf16).has_value());
+    auto* fa2_for_bf16 =
+        Place(ggml_flash_attn_ext(c(), q_f32, k_dev, v_dev, m_dev, scale, 0.0f, 0.0f));
+    ggml_prec_set_acc(fa2_for_bf16, GGML_PREC_F32);
+    auto* fused_bf16_in =
+        ggml_reshape_2d(c(), fa2_for_bf16, d64 * static_cast<std::int64_t>(hq), rows);
+    auto* fused_bf16 = Place(kg::ToBf16(c(), fused_bf16_in));
+    ASSERT_TRUE(kg::CheckFlashAttnFa2Out(fa2_for_bf16, fused_bf16).has_value());
+    ASSERT_TRUE(kg::FlashAttnFa2Out(launch(), fa2_for_bf16, fused_bf16).has_value());
+    EXPECT_EQ(Download<std::uint16_t>(fused_bf16), Download<std::uint16_t>(ref_bf16));
+
+    // 3. Direct F16 O via FlashAttnFa2Out(fa2, ggml_cpy F16) must be 100% bit-exact with Convert.
+    auto* ref_f16_dst =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, d64 * static_cast<std::int64_t>(hq), rows));
+    auto* ref_f16_cpy = ggml_cpy(c(), ref_2d, ref_f16_dst);
+    ASSERT_TRUE(kg::Convert(launch(), ref_f16_cpy).has_value());
+    auto* fused_f16_dst =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, d64 * static_cast<std::int64_t>(hq), rows));
+    auto* fused_f16_cpy = ggml_cpy(c(), fused_bf16_in, fused_f16_dst);
+    ASSERT_TRUE(kg::CheckFlashAttnFa2Out(fa2_for_bf16, fused_f16_cpy).has_value());
+    ASSERT_TRUE(kg::FlashAttnFa2Out(launch(), fa2_for_bf16, fused_f16_cpy).has_value());
+    EXPECT_EQ(Download<std::uint16_t>(fused_f16_dst), Download<std::uint16_t>(ref_f16_dst));
+  }
+
+  // 4. RmsNormMulRopeScaledF16 -> FlashAttnFa2F16QOut bit-exact vs F32 RmsNormMulRopeScaled ->
+  //    FlashAttnFa2 -> RunBf16.
+  {
+    constexpr std::size_t d = 128;
+    constexpr std::size_t hq = 4;
+    constexpr std::size_t hkv = 2;
+    constexpr std::size_t rows = 130;
+    constexpr std::size_t cells = 256;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(d));
+
+    std::vector<float> x_host(d * hq * rows);
+    std::vector<float> w_host(d);
+    std::vector<std::int32_t> pos_host(rows);
+    std::vector<ggml_fp16_t> k_host(d * cells * hkv);
+    std::vector<ggml_fp16_t> v_host(d * cells * hkv);
+    for (std::size_t i = 0; i < x_host.size(); ++i)
+      x_host[i] = static_cast<float>(static_cast<int>((i * 17) % 23) - 11) * 0.15f;
+    for (std::size_t i = 0; i < d; ++i) w_host[i] = 0.75f + 0.01f * static_cast<float>(i % 13);
+    for (std::size_t r = 0; r < rows; ++r) pos_host[r] = static_cast<std::int32_t>(r);
+    for (std::size_t i = 0; i < k_host.size(); ++i)
+      k_host[i] = ggml_fp32_to_fp16(static_cast<float>(static_cast<int>((i * 13) % 19) - 9) * 0.12f);
+    for (std::size_t i = 0; i < v_host.size(); ++i)
+      v_host[i] = ggml_fp32_to_fp16(static_cast<float>(static_cast<int>((i * 11) % 17) - 8) * 0.10f);
+
+    auto* x_dev = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, hq, rows), x_host);
+    auto* w_dev = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, d), w_host);
+    auto* pos_dev = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, rows), pos_host);
+    auto* k_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, cells, hkv, 1), k_host);
+    auto* v_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, cells, hkv, 1), v_host);
+    auto* cm_node = Place(kg::CausalRingMask(c(), pos_dev, cells, 0, static_cast<int>(rows), 256, 0,
+                                             512, kg::CausalMaskRows::kExact, GGML_TYPE_F16,
+                                             kg::MaskPolicy::kCausal));
+
+    auto* norm_ref = Place(ggml_rms_norm(c(), x_dev, 1e-6f));
+    auto* mul_ref = Place(ggml_mul(c(), norm_ref, w_dev));
+    auto* rope_ref = Place(ggml_rope_ext(c(), mul_ref, pos_dev, nullptr, d, GGML_ROPE_TYPE_NEOX, 0,
+                                         1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    ASSERT_TRUE(kg::RmsNormMulRopeScaled(launch(), norm_ref, mul_ref, rope_ref).has_value());
+    auto* q_ref = ggml_permute(c(), rope_ref, 0, 2, 1, 3);
+    auto* fa2_ref = Place(ggml_flash_attn_ext(c(), q_ref, k_dev, v_dev, cm_node, scale, 0.0f, 0.0f));
+    ggml_prec_set_acc(fa2_ref, GGML_PREC_F32);
+    ASSERT_TRUE(kg::FlashAttnFa2(launch(), fa2_ref).has_value());
+    auto* bf16_ref = Place(kg::ToBf16(c(), ggml_reshape_2d(c(), fa2_ref, d * hq, rows)));
+    ASSERT_TRUE(kg::RunBf16(launch(), bf16_ref).has_value());
+
+    auto* norm_f16 = Place(ggml_rms_norm(c(), x_dev, 1e-6f));
+    auto* mul_f16 = Place(ggml_mul(c(), norm_f16, w_dev));
+    auto* rope_f16 = Place(ggml_rope_ext(c(), mul_f16, pos_dev, nullptr, d, GGML_ROPE_TYPE_NEOX, 0,
+                                         1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    ASSERT_TRUE(kg::CheckRmsNormMulRopeScaledF16(norm_f16, mul_f16, rope_f16).has_value());
+    ASSERT_TRUE(kg::RmsNormMulRopeScaledF16(launch(), norm_f16, mul_f16, rope_f16).has_value());
+    auto* q_f16p = ggml_permute(c(), rope_f16, 0, 2, 1, 3);
+    auto* fa2_f16p =
+        Place(ggml_flash_attn_ext(c(), q_f16p, k_dev, v_dev, cm_node, scale, 0.0f, 0.0f));
+    ggml_prec_set_acc(fa2_f16p, GGML_PREC_F32);
+    auto* bf16_fused = Place(kg::ToBf16(c(), ggml_reshape_2d(c(), fa2_f16p, d * hq, rows)));
+    ASSERT_TRUE(kg::CheckFlashAttnFa2F16QOut(fa2_f16p, bf16_fused).has_value());
+    ASSERT_TRUE(kg::FlashAttnFa2F16QOut(launch(), fa2_f16p, bf16_fused).has_value());
+    EXPECT_EQ(Download<std::uint16_t>(bf16_fused), Download<std::uint16_t>(bf16_ref));
+  }
+}
+
 TEST_F(GgmlExtOpsTest, ConcatRowsAndConcatBf16MatchReference) {
   constexpr std::int64_t width = 256;
   constexpr std::array<std::int64_t, 4> seg_rows{16, 24, 12, 20};

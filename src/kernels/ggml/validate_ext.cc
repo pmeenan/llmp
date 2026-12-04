@@ -2053,8 +2053,10 @@ std::expected<void, KernelFailure> CheckFlashAttnFa2(const ggml_tensor* node) {
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
   const ggml_tensor* sinks = node->src[4];
-  if (!IsF32(q) || !IsF32(node) || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
-    return Rejected("F32 Q, F16 K and V, into F32");
+  if ((q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_F16) ||
+      (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_BF16 && node->type != GGML_TYPE_F16) ||
+      k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
+    return Rejected("F32/F16 Q, F16 K and V, into F32/BF16/F16");
   }
   if (sinks != nullptr && (!Bound(sinks) || !IsF32(sinks) || sinks->ne[0] != q->ne[2] ||
                            ggml_nelements(sinks) != q->ne[2] || sinks->nb[0] != sizeof(float) ||
@@ -2094,9 +2096,10 @@ std::expected<void, KernelFailure> CheckFlashAttnFa2(const ggml_tensor* node) {
   if (q->ne[2] > 65535 || (q->ne[1] + 63) / 64 > 65535) {
     return Rejected("FA2 prefill beyond its grid's y extent");
   }
-  if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(ggml_fp16_t) ||
-      v->nb[0] != sizeof(ggml_fp16_t) || !AlignedEverywhere(q, 16) || !AlignedEverywhere(k, 16) ||
-      !AlignedEverywhere(v, 16) || !Packed(node) || !Aligned(node, 16)) {
+  const std::size_t q_elem = q->type == GGML_TYPE_F16 ? sizeof(ggml_fp16_t) : sizeof(float);
+  if (q->nb[0] != q_elem || k->nb[0] != sizeof(ggml_fp16_t) || v->nb[0] != sizeof(ggml_fp16_t) ||
+      !AlignedEverywhere(q, 16) || !AlignedEverywhere(k, 16) || !AlignedEverywhere(v, 16) ||
+      !Packed(node) || !Aligned(node, 16)) {
     return Rejected("contiguous rows at 16-byte strides, and a packed output");
   }
   for (const ggml_tensor* tensor : {q, k, v, node}) {
@@ -2123,6 +2126,87 @@ std::expected<void, KernelFailure> CheckFlashAttnFa2(const ggml_tensor* node) {
     }
   }
   return {};
+}
+
+std::expected<void, KernelFailure> CheckFlashAttnFa2Out(const ggml_tensor* fa2,
+                                                        const ggml_tensor* conv) {
+  if (auto checked = CheckFlashAttnFa2(fa2); !checked) return checked;
+  if (fa2->type != GGML_TYPE_F32 || conv == nullptr || !Bound(conv) || !AllSane({conv}) ||
+      !AllCurrent({conv})) {
+    return Rejected("FA2 half-output fusion requires F32 FA2 and a bound output conversion");
+  }
+  const bool is_bf16_op = LlmpOpOf(conv) == LlmpOp::kBf16;
+  const bool is_cpy_op =
+      conv->op == GGML_OP_CPY && (conv->type == GGML_TYPE_BF16 || conv->type == GGML_TYPE_F16);
+  if (is_bf16_op) {
+    if (auto checked = CheckBf16(conv); !checked) return checked;
+  } else if (is_cpy_op) {
+    if (auto checked = CheckConvert(conv); !checked) return checked;
+  } else {
+    return Rejected("FA2 half-output fusion requires llmp.bf16 or ggml.convert to BF16/F16");
+  }
+  const ggml_tensor* src = conv->src[0];
+  if (src == nullptr || !Packed(src) || !Packed(conv) || !Aligned(conv, 16) ||
+      ggml_nelements(src) != ggml_nelements(fa2) || ggml_nelements(conv) != ggml_nelements(fa2)) {
+    return Rejected("FA2 half-output fusion requires packed matching-count tensors");
+  }
+  const ggml_tensor* root = src;
+  std::size_t byte_offs = 0;
+  while (root->view_src != nullptr) {
+    byte_offs += root->view_offs;
+    root = root->view_src;
+  }
+  if (root != fa2 || byte_offs != 0) {
+    return Rejected("FA2 half-output conversion must read the FA2 output from offset 0");
+  }
+  for (int i = 0; i < 5; ++i) {
+    if (fa2->src[i] != nullptr && !Disjoint(conv, fa2->src[i], /*in_place=*/false)) {
+      return Rejected("FA2 half-output overlaps an FA2 input");
+    }
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckFlashAttnFa2F16Q(const ggml_tensor* node) {
+  if (auto checked = CheckFlashAttnFa2(node); !checked) return checked;
+  const ggml_tensor* q = node->src[0];
+  if (q->type != GGML_TYPE_F32 || q->nb[0] != sizeof(float) || q->nb[1] % 32 != 0 ||
+      q->nb[2] % 32 != 0 || q->nb[3] % 32 != 0) {
+    return Rejected("FA2 packed-F16 Q requires F32 Q descriptor with 32-byte strides");
+  }
+  const ggml_tensor* root = q;
+  std::size_t byte_offs = 0;
+  while (root->view_src != nullptr) {
+    byte_offs += root->view_offs;
+    root = root->view_src;
+  }
+  if ((byte_offs % 32U) != 0U || !Bound(root) || !Aligned(root, 16)) {
+    return Rejected("FA2 packed-F16 Q requires 32-byte aligned offset from bound root");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckFlashAttnFa2F16QOut(const ggml_tensor* fa2,
+                                                            const ggml_tensor* conv) {
+  if (auto checked = CheckFlashAttnFa2F16Q(fa2); !checked) return checked;
+  return CheckFlashAttnFa2Out(fa2, conv);
+}
+
+bool FlashAttnFa2AnalyticalMaskEligible(const ggml_tensor* mask) {
+  if (mask == nullptr || mask->ne[3] != 1) return false;
+  const ggml_tensor* root = mask;
+  std::size_t byte_offs = 0;
+  while (root->view_src != nullptr) {
+    byte_offs += root->view_offs;
+    root = root->view_src;
+  }
+  if (LlmpOpOf(root) != LlmpOp::kCausalMask || !CausalMaskFits(root)) return false;
+  if (mask->type != root->type || mask->ne[0] != root->ne[0] || mask->nb[0] != root->nb[0] ||
+      mask->nb[1] != root->nb[1] || mask->nb[1] == 0 || (byte_offs % mask->nb[1]) != 0) {
+    return false;
+  }
+  const std::int64_t row_off = static_cast<std::int64_t>(byte_offs / mask->nb[1]);
+  return row_off >= 0 && row_off <= root->ne[1];
 }
 
 std::expected<void, KernelFailure> CheckFlashAttnMmaMla(const ggml_tensor* node) {
@@ -3517,6 +3601,18 @@ std::expected<void, KernelFailure> CheckRmsNormMulRopeScaled(const ggml_tensor* 
                              rope->nb[2] == x->nb[2] && rope->nb[3] == x->nb[3];
   if (detail::Overlap(rope, w) || (detail::Overlap(rope, x) && !exact_inplace))
     return Rejected("llmp.rms_norm_mul_rope_scaled output overlaps an operand");
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckRmsNormMulRopeScaledF16(const ggml_tensor* norm,
+                                                                const ggml_tensor* mul,
+                                                                const ggml_tensor* rope) {
+  if (auto checked = CheckRmsNormMulRopeScaled(norm, mul, rope); !checked) return checked;
+  const ggml_tensor* x = norm->src[0];
+  if (rope->type != GGML_TYPE_F32 || rope->nb[0] != sizeof(float) || (rope->nb[1] & 3U) != 0U ||
+      (rope->nb[2] & 3U) != 0U || (rope->nb[3] & 3U) != 0U || detail::Overlap(rope, x)) {
+    return Rejected("llmp.rms_norm_mul_rope_scaled.f16 requires disjoint F32 output descriptor");
+  }
   return {};
 }
 

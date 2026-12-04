@@ -7747,6 +7747,43 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     } else if (s.group == "ggml.flash_attn_ext") {
       auto name = attention(node, s);
       if (!name) return std::unexpected(name.error());
+      if (*name == kFlashAttnFa2Name && node->type == GGML_TYPE_F32) {
+        if (const auto nxt = next_real(i); nxt && wanted[*nxt].size() == 1) {
+          const auto nxt_name = registry_.at(plan_.steps[*nxt].implementation).name;
+          ggml_tensor* conv = wanted[*nxt][0];
+          const bool half_conv =
+              (nxt_name == kBf16Name && LlmpOpOf(conv) == LlmpOp::kBf16 &&
+               conv->type == GGML_TYPE_BF16) ||
+              (nxt_name == "ggml.convert" && conv->op == GGML_OP_CPY &&
+               (conv->type == GGML_TYPE_BF16 || conv->type == GGML_TYPE_F16));
+          const auto view_offs_from_root = [](const ggml_tensor* t) {
+            std::size_t off = 0;
+            while (t != nullptr && t->view_src != nullptr) {
+              off += t->view_offs;
+              t = t->view_src;
+            }
+            return off;
+          };
+          if (half_conv && dead_tensor(node, conv) && conv->src[0] != nullptr &&
+              storage(conv->src[0]) == node && view_offs_from_root(conv->src[0]) == 0 &&
+              ggml_is_contiguous(conv->src[0]) && ggml_is_contiguous(conv) &&
+              ggml_nelements(conv->src[0]) == ggml_nelements(node) &&
+              ggml_nelements(conv) == ggml_nelements(node)) {
+            bool disjoint_inputs = true;
+            for (int si_in = 0; si_in < 5; ++si_in) {
+              if (node->src[si_in] != nullptr && overlaps(conv, node->src[si_in], false)) {
+                disjoint_inputs = false;
+                break;
+              }
+            }
+            if (disjoint_inputs) {
+              const std::array origins{i, *nxt};
+              if (auto e = emit(kFlashAttnFa2OutName, {node, conv}, origins); !e) return e;
+              continue;
+            }
+          }
+        }
+      }
       if (auto e = emit(*name, {node}, one); !e) return e;
     } else {
       return Refused(std::format("unresolved selected group {}", s.group));
@@ -7934,6 +7971,115 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           impl_name = kHcNormBf16InName;
         } else if (impl_name == "llmp.hc.mix" && compact_in[si]) {
           impl_name = kHcMixBf16InName;
+        }
+      }
+    }
+  }
+  // Wave 37B: (1) elide kCausalMaskName when every consumer is analytical FlashAttnFa2;
+  // (2) switch RmsNormMulRopeScaled -> FlashAttnFa2 Q corridors to packed F16.
+  {
+    const auto is_fa2_step = [](std::string_view name) {
+      return name == kFlashAttnFa2Name || name == kFlashAttnFa2OutName ||
+             name == kFlashAttnFa2F16QName || name == kFlashAttnFa2F16QOutName;
+    };
+    auto is_kept_root = [&](const ggml_tensor* root) {
+      for (const TensorId o : p_.outputs())
+        if (made_.at(o.v) != nullptr && storage(made_.at(o.v)) == root) return true;
+      for (const TensorId k : p_.keep())
+        if (made_.at(k.v) != nullptr && storage(made_.at(k.v)) == root) return true;
+      for (const ggml_tensor* t : out_.keep)
+        if (storage(t) == root) return true;
+      return false;
+    };
+    struct MaskEdge {
+      std::size_t producer_step = 0;
+      bool valid = true;
+      bool has_consumer = false;
+    };
+    struct QEdge {
+      std::size_t producer_step = 0;
+      bool valid = true;
+      std::vector<std::size_t> consumer_steps;
+    };
+    const auto view_offs_from_root = [](const ggml_tensor* t) {
+      std::size_t off = 0;
+      while (t != nullptr && t->view_src != nullptr) {
+        off += t->view_offs;
+        t = t->view_src;
+      }
+      return off;
+    };
+    std::map<const ggml_tensor*, MaskEdge> mask_edges;
+    std::map<const ggml_tensor*, QEdge> q_edges;
+    for (std::size_t si = 0; si < gp.steps.size(); ++si) {
+      const auto& st = gp.steps[si];
+      if (st.implementation == kCausalMaskName && st.nodes.size() == 1 && st.nodes[0] != nullptr) {
+        const ggml_tensor* root = storage(st.nodes[0]);
+        if (root == st.nodes[0] && !is_kept_root(root)) {
+          mask_edges.emplace(root, MaskEdge{.producer_step = si, .valid = true, .has_consumer = false});
+        }
+      } else if (st.implementation == kRmsNormMulRopeScaledName && st.nodes.size() == 3 &&
+                 st.nodes[0] != nullptr && st.nodes[2] != nullptr) {
+        const ggml_tensor* rope = st.nodes[2];
+        const ggml_tensor* x = st.nodes[0]->src[0];
+        if (storage(rope) == rope && rope->type == GGML_TYPE_F32 && rope->nb[0] == sizeof(float) &&
+            (rope->nb[1] & 3U) == 0U && (rope->nb[2] & 3U) == 0U && (rope->nb[3] & 3U) == 0U &&
+            x != nullptr && storage(rope) != storage(x) && !is_kept_root(rope)) {
+          q_edges.emplace(rope, QEdge{.producer_step = si, .valid = true, .consumer_steps = {}});
+        }
+      }
+    }
+    if (!mask_edges.empty() || !q_edges.empty()) {
+      for (std::size_t si = 0; si < gp.steps.size(); ++si) {
+        const auto& st = gp.steps[si];
+        for (const ggml_tensor* node : st.nodes) {
+          if (node == nullptr) continue;
+          if (node->view_src != nullptr) {
+            const ggml_tensor* vroot = storage(node->view_src);
+            if (auto mit = mask_edges.find(vroot); mit != mask_edges.end()) mit->second.valid = false;
+            if (auto qit = q_edges.find(vroot); qit != q_edges.end()) qit->second.valid = false;
+          }
+          for (std::size_t k = 0; k < GGML_MAX_SRC; ++k) {
+            const ggml_tensor* s = node->src[k];
+            if (s == nullptr) continue;
+            const ggml_tensor* root = storage(s);
+            if (auto mit = mask_edges.find(root); mit != mask_edges.end() && mit->second.valid) {
+              if (is_fa2_step(st.implementation) && node == st.nodes[0] && k == 3 &&
+                  FlashAttnFa2AnalyticalMaskEligible(s)) {
+                mit->second.has_consumer = true;
+              } else {
+                mit->second.valid = false;
+              }
+            }
+            if (auto qit = q_edges.find(root); qit != q_edges.end() && qit->second.valid) {
+              if ((st.implementation == kFlashAttnFa2Name ||
+                   st.implementation == kFlashAttnFa2OutName) &&
+                  node == st.nodes[0] && k == 0 && s->type == GGML_TYPE_F32 &&
+                  s->nb[0] == sizeof(float) && (s->nb[1] % 32U) == 0U && (s->nb[2] % 32U) == 0U &&
+                  (s->nb[3] % 32U) == 0U && (view_offs_from_root(s) % 32U) == 0U) {
+                qit->second.consumer_steps.push_back(si);
+              } else {
+                qit->second.valid = false;
+              }
+            }
+          }
+        }
+      }
+      for (const auto& [root, edge] : mask_edges) {
+        if (edge.valid && edge.has_consumer) {
+          gp.steps[edge.producer_step].implementation = kCausalMaskElidedName;
+        }
+      }
+      for (const auto& [root, edge] : q_edges) {
+        if (!edge.valid || edge.consumer_steps.empty()) continue;
+        gp.steps[edge.producer_step].implementation = kRmsNormMulRopeScaledF16Name;
+        for (const std::size_t ci : edge.consumer_steps) {
+          auto& cimpl = gp.steps[ci].implementation;
+          if (cimpl == kFlashAttnFa2Name) {
+            cimpl = kFlashAttnFa2F16QName;
+          } else if (cimpl == kFlashAttnFa2OutName) {
+            cimpl = kFlashAttnFa2F16QOutName;
+          }
         }
       }
     }
@@ -8511,6 +8657,20 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
             n.src[0] == made.out[0]) {
           for (const auto extra : made.sources())
             if (extra.valid()) reads.push_back(extra);
+        }
+        // Analytical FlashAttnFa2 reads the mask producer's 1D positions input
+        // directly; keep it live until every FA2 attention consumer finishes.
+        if (device_.flash_attn_fa2 && n.key == ir::Primitive(Op::kAttention) && j == 3 &&
+            n.source(0).valid() &&
+            p_.tensor(n.src[0]).ne(1) >= static_cast<std::uint64_t>(kFlashAttnFa2MinRows) &&
+            made.key == ir::Primitive(Op::kMaskBuild) && options_.device_masks &&
+            !made.source(2).valid()) {
+          if (const auto exact = exact_mask_positions_.find(made.out[0].v);
+              exact != exact_mask_positions_.end()) {
+            reads.push_back(exact->second);
+          } else if (made.source(0).valid()) {
+            reads.push_back(p_.root(made.src[0]));
+          }
         }
       }
     }
@@ -10943,6 +11103,22 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 3) return Refused("a norm/scaled-RoPE step without its three nodes");
       if (!measuring)
         valid = CheckRmsNormMulRopeScaled(step.nodes[0], step.nodes[1], step.nodes[2]);
+    } else if (step.implementation == kRmsNormMulRopeScaledF16Name) {
+      if (step.nodes.size() != 3)
+        return Refused("an F16 norm/scaled-RoPE step without its three nodes");
+      if (!measuring)
+        valid = CheckRmsNormMulRopeScaledF16(step.nodes[0], step.nodes[1], step.nodes[2]);
+    } else if (step.implementation == kFlashAttnFa2OutName) {
+      if (step.nodes.size() != 2)
+        return Refused("an FA2 half-output step without its two nodes");
+      if (!measuring) valid = CheckFlashAttnFa2Out(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kFlashAttnFa2F16QName) {
+      if (step.nodes.size() != 1) return Refused("an FA2 F16-Q step without its node");
+      if (!measuring) valid = CheckFlashAttnFa2F16Q(step.nodes[0]);
+    } else if (step.implementation == kFlashAttnFa2F16QOutName) {
+      if (step.nodes.size() != 2)
+        return Refused("an FA2 F16-Q half-output step without its two nodes");
+      if (!measuring) valid = CheckFlashAttnFa2F16QOut(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kLayerNormAffineName) {
       if (step.nodes.size() != 3)
         return Refused("a layer-norm-affine step without its three nodes");

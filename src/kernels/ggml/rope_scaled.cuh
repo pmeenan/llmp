@@ -128,6 +128,7 @@ __global__ void ScaledRopeKernel(const char* x_bytes, const std::int32_t* pos_da
 
 // Fused RMS-norm * weight + scaled RoPE (one block a row, 128 threads, dynamic
 // shared memory ne0 * sizeof(float) holding the normalized row).
+template <typename Out = float>
 __global__ void __launch_bounds__(128)
     ScaledNormRopeKernel(const char* x_bytes, const float* __restrict__ weight, float eps,
                          const std::int32_t* pos_data, const float* freq_factors, char* dst_bytes,
@@ -149,9 +150,9 @@ __global__ void __launch_bounds__(128)
                                                    static_cast<std::size_t>(i3) * x_nb3);
   const auto* w4 = reinterpret_cast<const float4*>(weight);
   auto* s4 = reinterpret_cast<float4*>(s_row);
-  auto* dst_row = reinterpret_cast<float*>(dst_bytes + static_cast<std::size_t>(i1) * dst_nb1 +
-                                           static_cast<std::size_t>(i2) * dst_nb2 +
-                                           static_cast<std::size_t>(i3) * dst_nb3);
+  auto* dst_row = reinterpret_cast<Out*>(dst_bytes + static_cast<std::size_t>(i1) * dst_nb1 +
+                                         static_cast<std::size_t>(i2) * dst_nb2 +
+                                         static_cast<std::size_t>(i3) * dst_nb3);
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -188,13 +189,23 @@ __global__ void __launch_bounds__(128)
 
   const int pairs = n_dims / 2;
   const int active_pairs = rotated_dims >= 0 ? rotated_dims / 2 : pairs;
-  const bool dst_vec4 = (reinterpret_cast<std::uintptr_t>(dst_row) & 15U) == 0U;
-  if (dst_vec4 && (n_offs & 3) == 0 && (n_dims & 3) == 0 && active_pairs == pairs) {
-    auto* dst4 = reinterpret_cast<float4*>(dst_row);
-    for (int i = tid; i < n4; i += 128) {
-      const int c = i << 2;
-      if (c < n_offs || c >= n_offs + n_dims) {
-        dst4[i] = s4[i];
+  if constexpr (std::is_same_v<Out, float>) {
+    const bool dst_vec4 = (reinterpret_cast<std::uintptr_t>(dst_row) & 15U) == 0U;
+    if (dst_vec4 && (n_offs & 3) == 0 && (n_dims & 3) == 0 && active_pairs == pairs) {
+      auto* dst4 = reinterpret_cast<float4*>(dst_row);
+      for (int i = tid; i < n4; i += 128) {
+        const int c = i << 2;
+        if (c < n_offs || c >= n_offs + n_dims) {
+          dst4[i] = s4[i];
+        }
+      }
+    } else {
+      for (int c = tid; c < static_cast<int>(ne0); c += 128) {
+        const int relative = c - n_offs;
+        if (relative < 0 || relative >= n_dims ||
+            (neox ? relative % pairs : relative / 2) >= active_pairs) {
+          dst_row[c] = s_row[c];
+        }
       }
     }
   } else {
@@ -202,7 +213,7 @@ __global__ void __launch_bounds__(128)
       const int relative = c - n_offs;
       if (relative < 0 || relative >= n_dims ||
           (neox ? relative % pairs : relative / 2) >= active_pairs) {
-        dst_row[c] = s_row[c];
+        dst_row[c] = __float2half_rn(s_row[c]);
       }
     }
   }
@@ -240,8 +251,15 @@ __global__ void __launch_bounds__(128)
     const float s_val = sinf(theta) * magnitude;
     const float x0 = s_row[idx0];
     const float x1 = s_row[idx1];
-    dst_row[idx0] = x0 * c_val - x1 * s_val;
-    dst_row[idx1] = x0 * s_val + x1 * c_val;
+    const float y0 = x0 * c_val - x1 * s_val;
+    const float y1 = x0 * s_val + x1 * c_val;
+    if constexpr (std::is_same_v<Out, float>) {
+      dst_row[idx0] = y0;
+      dst_row[idx1] = y1;
+    } else {
+      dst_row[idx0] = __float2half_rn(y0);
+      dst_row[idx1] = __float2half_rn(y1);
+    }
   }
 }
 
@@ -324,6 +342,7 @@ void LaunchScaledRope(cudaStream_t stream, const ggml_tensor* rope, ggml_tensor*
   }
 }
 
+template <typename Out = float>
 void LaunchScaledNormRope(cudaStream_t stream, const ggml_tensor* norm, const ggml_tensor* mul,
                           ggml_tensor* rope) {
   const ggml_tensor* x = norm->src[0];
@@ -358,11 +377,13 @@ void LaunchScaledNormRope(cudaStream_t stream, const ggml_tensor* norm, const gg
   const auto blocks = static_cast<unsigned>(x->ne[1] * x->ne[2] * x->ne[3]);
   if (blocks == 0) return;
   const std::size_t shared = static_cast<std::size_t>(x->ne[0]) * sizeof(float);
-  ScaledNormRopeKernel<<<blocks, 128, shared, stream>>>(
+  constexpr std::size_t kDiv = std::is_same_v<Out, half> ? 2U : 1U;
+  ScaledNormRopeKernel<Out><<<blocks, 128, shared, stream>>>(
       static_cast<const char*>(x->data), static_cast<const float*>(w->data), eps, pos, ff,
       static_cast<char*>(rope->data), x->ne[0], x->ne[1], x->ne[2], x->nb[1], x->nb[2], x->nb[3],
-      rope->nb[1], rope->nb[2], rope->nb[3], n_dims, n_offs, n_ctx_orig, freq_base, freq_scale,
-      attn_factor, beta_fast, beta_slow, neox, llama3, rotated_dims, ext_factor, corr[0], corr[1]);
+      rope->nb[1] / kDiv, rope->nb[2] / kDiv, rope->nb[3] / kDiv, n_dims, n_offs, n_ctx_orig,
+      freq_base, freq_scale, attn_factor, beta_fast, beta_slow, neox, llama3, rotated_dims,
+      ext_factor, corr[0], corr[1]);
 }
 
 }  // namespace

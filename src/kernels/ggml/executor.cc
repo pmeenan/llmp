@@ -377,6 +377,9 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {kAttentionF16KvD64, &First<&PlanAttentionF16KvD64>},
     {kFlashAttnMmaGqa2Name, &Attention<&PlanFlashAttnMmaGqa2>},
     {kFlashAttnFa2Name, &First<&PlanFlashAttnFa2>},
+    {kFlashAttnFa2OutName, &First<&PlanFlashAttnFa2>},
+    {kFlashAttnFa2F16QName, &First<&PlanFlashAttnFa2>},
+    {kFlashAttnFa2F16QOutName, &First<&PlanFlashAttnFa2>},
     {kBiasedAttnName, &First<&PlanBiasedAttn>},
     {kOwnerBiasedAttnName,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {
@@ -460,7 +463,9 @@ bool StepScopedEnabled() {
 using ScopedKeyOf = std::optional<ScopedKey> (*)(const LaunchContext&, const ggml_tensor*);
 // The implementations that derive a step-scoped buffer, and their keys.
 ScopedKeyOf ScopedKeyFor(std::string_view implementation) {
-  if (implementation == kFlashAttnFa2Name) return &FlashAttnFa2Scoped;
+  if (implementation == kFlashAttnFa2Name || implementation == kFlashAttnFa2OutName ||
+      implementation == kFlashAttnFa2F16QName || implementation == kFlashAttnFa2F16QOutName)
+    return &FlashAttnFa2Scoped;
   if (implementation == kBiasedAttnName) return &BiasedAttnScoped;
   if (implementation == kFlashAttnOwnersName) return &FlashAttnOwnersScoped;
   if (implementation == kFlashAttnOwnersCommonName) return &FlashAttnOwnersCommonScoped;

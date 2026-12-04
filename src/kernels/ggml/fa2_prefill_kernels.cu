@@ -22,6 +22,7 @@
 // - no dropout, ALiBi, split-KV, paging or LSE; K/V cells a whole
 //   number of key tiles (the caller checks); query tiles run heaviest first.
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -42,6 +43,109 @@ namespace llmp_fa2 {
 namespace {
 
 using Args = llmp::kernels::ggml::fa2::Args;
+using AnalyticalMask = llmp::kernels::ggml::fa2::AnalyticalMask;
+using AnalyticalMaskKind = llmp::kernels::ggml::fa2::AnalyticalMaskKind;
+using PositionMaskMode = llmp::kernels::ggml::fa2::PositionMaskMode;
+using OutputType = llmp::kernels::ggml::fa2::OutputType;
+
+__device__ __forceinline__ bool AnalyticalMaskVisibleFromVals(
+    AnalyticalMask am, int row, int cell, int q_pos_val, int q_end_val, int c_pos_val,
+    std::int64_t start_pos) {
+  if (am.kind == AnalyticalMaskKind::kCausalRing) {
+    const int orig_row = row + am.row_offset;
+    if (orig_row >= am.rows) return false;
+    if (am.policy == 1) {  // MaskPolicy::kBlock (kAhead)
+      const std::int64_t end = start_pos + am.rows;
+      if (start_pos >= 0 && end <= am.limit && q_pos_val == start_pos + orig_row && cell < end) {
+        const std::int64_t held = cell + ((end - 1 - cell) / am.capacity) * am.capacity;
+        return held > q_pos_val || am.window == 0 || std::int64_t{q_pos_val} - held < am.window;
+      }
+      return false;
+    }
+    if (am.policy == 2) {  // MaskPolicy::kFrozen
+      if (start_pos >= 0 && start_pos <= am.limit && q_pos_val >= start_pos &&
+          q_pos_val < am.limit && cell < start_pos) {
+        const std::int64_t held = cell + ((start_pos - 1 - cell) / am.capacity) * am.capacity;
+        return am.window == 0 || std::int64_t{q_pos_val} - held < am.window;
+      }
+      return false;
+    }
+    if (q_pos_val >= 0 && q_pos_val < am.limit) {
+      if (am.window == 0) return cell <= q_pos_val && cell < am.limit;
+      const std::int64_t distance =
+          (std::int64_t{q_pos_val % am.capacity} + am.capacity - cell) % am.capacity;
+      return distance < am.window && distance <= q_pos_val;
+    }
+    return false;
+  }
+  if (am.kind == AnalyticalMaskKind::kPositions) {
+    if (row >= am.rows) return false;
+    const std::int64_t pos = q_pos_val;
+    const std::int64_t end = q_end_val;
+    const std::int64_t cp = c_pos_val;
+    if (cp < 0) return false;
+    switch (am.mode) {
+      case PositionMaskMode::kCausal:
+        return cp <= end;
+      case PositionMaskMode::kWindow:
+        if (cp > end) return false;
+        if (am.chunked) {
+          return pos >= 0 &&
+                 (static_cast<std::uint64_t>(pos) / static_cast<std::uint64_t>(am.window)) ==
+                     (static_cast<std::uint64_t>(cp) / static_cast<std::uint64_t>(am.window));
+        }
+        return pos - cp < am.window;
+      case PositionMaskMode::kAhead:
+        return cp > pos || am.window == 0 || pos - cp < am.window;
+      case PositionMaskMode::kBidirectional:
+        return am.window == 0 || llabs(pos - cp) < am.window;
+      case PositionMaskMode::kBlock:
+        return pos >= 0 && cp < ((pos / am.block) + 1) * am.block;
+    }
+  }
+  return false;
+}
+
+__device__ __forceinline__ bool AnalyticalMaskVisibleInline(AnalyticalMask am, int row, int cell) {
+  int q_pos_val = -1;
+  int q_end_val = -1;
+  int c_pos_val = cell;
+  std::int64_t start_pos = -1;
+  if (am.kind == AnalyticalMaskKind::kCausalRing) {
+    const int orig_row = row + am.row_offset;
+    if (orig_row >= am.rows) return false;
+    q_pos_val = am.q_pos[am.first + orig_row];
+    if (am.policy == 1 || am.policy == 2) start_pos = am.q_pos[am.first];
+  } else if (am.kind == AnalyticalMaskKind::kPositions) {
+    if (row >= am.rows) return false;
+    q_pos_val = am.q_pos[row];
+    q_end_val = am.q_end != nullptr ? am.q_end[row] : q_pos_val;
+    c_pos_val = am.cell_pos[cell];
+  }
+  return AnalyticalMaskVisibleFromVals(am, row, cell, q_pos_val, q_end_val, c_pos_val, start_pos);
+}
+
+__device__ __forceinline__ void StoreOutputZero(void* o, OutputType o_type, std::int64_t idx) {
+  if (o_type == OutputType::kBf16) {
+    static_cast<__nv_bfloat16*>(o)[idx] = __float2bfloat16(0.0f);
+  } else if (o_type == OutputType::kF16) {
+    static_cast<half*>(o)[idx] = __float2half(0.0f);
+  } else {
+    static_cast<float*>(o)[idx] = 0.0f;
+  }
+}
+
+__device__ __forceinline__ void StoreOutputPair(void* o, OutputType o_type, std::int64_t idx,
+                                                float a, float b) {
+  if (o_type == OutputType::kBf16) {
+    *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(o) + idx) =
+        __floats2bfloat162_rn(a, b);
+  } else if (o_type == OutputType::kF16) {
+    *reinterpret_cast<half2*>(static_cast<half*>(o) + idx) = __floats2half2_rn(a, b);
+  } else {
+    *reinterpret_cast<float2*>(static_cast<float*>(o) + idx) = make_float2(a, b);
+  }
+}
 
 // A (query tile, key tile)'s class, one word a pair: the class in the low
 // byte; a band's lowest and highest visible diagonal (column - row within the
@@ -134,6 +238,108 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int j = 0; j < 8; ++j)
       hole |= static_cast<int>(f[j] != 0.0f && d + j >= lo && d + j <= hi);
+  }
+  hole = __syncthreads_or(hole);
+  if (threadIdx.x == 0) {
+    classes[static_cast<std::int64_t>(mb) * n_blocks + nb] = hole != 0 ? kMixed : BandEntry(lo, hi);
+  }
+}
+
+// Analytical tile classification directly from 1D position arrays (reading
+// tens of KB instead of a 134-1070 MB 2D F16 mask). Produces the exact same
+// kHidden / kOpen / BandEntry(lo, hi) / kMixed words as ClassifyTiles.
+template <int kBlockM, int kBlockN>
+__global__ void __launch_bounds__(256)
+    ClassifyMaskFromPositions(const __grid_constant__ AnalyticalMask am, int rows, int n_blocks,
+                              std::uint32_t* __restrict__ classes) {
+  static_assert(kBlockM <= 128 && kBlockN <= 128, "diagonals fit a signed byte");
+  const int nb = blockIdx.x;
+  const int mb = blockIdx.y;
+  const int row0 = mb * kBlockM;
+  const int col0 = nb * kBlockN;
+  const int r_end = min(kBlockM, rows - row0);
+
+  __shared__ int s_qpos[kBlockM];
+  __shared__ int s_qend[kBlockM];
+  __shared__ int s_cpos[kBlockN];
+  __shared__ std::int64_t s_start;
+  __shared__ int s_lo;
+  __shared__ int s_hi;
+
+  if (threadIdx.x == 0) {
+    s_lo = kBlockN;
+    s_hi = -kBlockM;
+    s_start = (am.kind == AnalyticalMaskKind::kCausalRing && (am.policy == 1 || am.policy == 2))
+                  ? static_cast<std::int64_t>(am.q_pos[am.first])
+                  : -1;
+  }
+  for (int r = threadIdx.x; r < r_end; r += blockDim.x) {
+    const int row = row0 + r;
+    if (am.kind == AnalyticalMaskKind::kCausalRing) {
+      const int orig_row = row + am.row_offset;
+      s_qpos[r] = orig_row < am.rows ? am.q_pos[am.first + orig_row] : -1;
+    } else {
+      const int qp = row < am.rows ? am.q_pos[row] : -1;
+      s_qpos[r] = qp;
+      s_qend[r] = (row < am.rows && am.q_end != nullptr) ? am.q_end[row] : qp;
+    }
+  }
+  if (am.kind == AnalyticalMaskKind::kPositions) {
+    for (int c = threadIdx.x; c < kBlockN; c += blockDim.x) {
+      s_cpos[c] = am.cell_pos[col0 + c];
+    }
+  }
+  __syncthreads();
+
+  const std::int64_t start_pos = s_start;
+  int finite = 0;
+  int zero = 1;
+  int lo = kBlockN;
+  int hi = -kBlockM;
+  const int total = r_end * kBlockN;
+  for (int i = threadIdx.x; i < total; i += blockDim.x) {
+    const int r = i / kBlockN;
+    const int c = i % kBlockN;
+    const int qp = s_qpos[r];
+    const int qe = am.kind == AnalyticalMaskKind::kPositions ? s_qend[r] : qp;
+    const int cp = am.kind == AnalyticalMaskKind::kPositions ? s_cpos[c] : (col0 + c);
+    const bool vis =
+        AnalyticalMaskVisibleFromVals(am, row0 + r, col0 + c, qp, qe, cp, start_pos);
+    finite |= static_cast<int>(vis);
+    zero &= static_cast<int>(vis);
+    if (vis) {
+      const int d = c - r;
+      lo = min(lo, d);
+      hi = max(hi, d);
+    }
+  }
+  finite = __syncthreads_or(finite);
+  zero = __syncthreads_and(zero);
+  if (finite == 0 || zero != 0) {
+    if (threadIdx.x == 0) {
+      classes[static_cast<std::int64_t>(mb) * n_blocks + nb] = finite == 0 ? kHidden : kOpen;
+    }
+    return;
+  }
+  atomicMin(&s_lo, lo);
+  atomicMax(&s_hi, hi);
+  __syncthreads();
+  lo = s_lo;
+  hi = s_hi;
+
+  int hole = 0;
+  for (int i = threadIdx.x; i < total; i += blockDim.x) {
+    const int r = i / kBlockN;
+    const int c = i % kBlockN;
+    const int d = c - r;
+    if (d >= lo && d <= hi) {
+      const int qp = s_qpos[r];
+      const int qe = am.kind == AnalyticalMaskKind::kPositions ? s_qend[r] : qp;
+      const int cp = am.kind == AnalyticalMaskKind::kPositions ? s_cpos[c] : (col0 + c);
+      const bool vis =
+          AnalyticalMaskVisibleFromVals(am, row0 + r, col0 + c, qp, qe, cp, start_pos);
+      hole |= static_cast<int>(!vis);
+    }
   }
   hole = __syncthreads_or(hole);
   if (threadIdx.x == 0) {
@@ -261,7 +467,7 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
     }
   }
 
-  float* o = p.o + image * p.o_image + bidh * p.o_head;
+  const std::int64_t o_base = image * p.o_image + bidh * p.o_head;
   const int row0 = m_block * kBlockM;
 
   typename KT::TiledMma tiled_mma;
@@ -278,7 +484,9 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
 #pragma unroll
     for (int i = 0; i < size(acc_o); ++i) {
       const int row = row0 + get<0>(taccOcO(i));
-      if (row < p.rows) o[row * p.o_row + get<1>(taccOcO(i))] = 0.0f;
+      if (row < p.rows) {
+        StoreOutputZero(p.o, p.o_type, o_base + row * p.o_row + get<1>(taccOcO(i)));
+      }
     }
     return;
   }
@@ -367,7 +575,7 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
   }
   const auto stage_mask = [&](int tile_n) {
     if constexpr (kMaskSmem) {
-      if (klass(tile_n) != kMixed) return;
+      if (p.mask == nullptr || klass(tile_n) != kMixed) return;
       constexpr int kChunks = kBlockN / 8;  // 16-byte copies a row
       const half* src = mask + tile_n * kBlockN;
 #pragma unroll
@@ -398,28 +606,43 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
   };
   if constexpr (!KT::Share_Q_K_smem) copy_first_k();
 
-  // Q: F32 rows rounded to F16 into the swizzled tile; rows past the end are zero.
-  // Converted while the first K tile (and its mask) copies in.
+  // Q: F16 rows copied directly or F32 rows rounded to F16 into the swizzled tile;
+  // rows past the end are zero. Loaded while the first K tile (and its mask) copies in.
   // Eight values a thread a step: FA2's swizzle keeps each aligned run of 8
   // columns contiguous (one 16-byte store), as its own 128-bit Q copies need.
   {
-    const float* q = p.q + image * p.q_image + bidh * p.q_head;
     static_assert(kHeadDim % 8 == 0);
+    if (p.q_is_f16) {
+      const half* q = static_cast<const half*>(p.q) + image * p.q_image + bidh * p.q_head;
 #pragma unroll 4
-    for (int i = tidx; i < kBlockM * (kHeadDim / 8); i += kNThreads) {
-      const int m = i / (kHeadDim / 8);
-      const int d = 8 * (i % (kHeadDim / 8));
-      const int row = row0 + m;
-      float4 lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      float4 hi = lo;
-      if (row < p.rows) {
-        const auto* src = reinterpret_cast<const float4*>(q + row * p.q_row + d);
-        lo = src[0];
-        hi = src[1];
+      for (int i = tidx; i < kBlockM * (kHeadDim / 8); i += kNThreads) {
+        const int m = i / (kHeadDim / 8);
+        const int d = 8 * (i % (kHeadDim / 8));
+        const int row = row0 + m;
+        uint4 raw = make_uint4(0U, 0U, 0U, 0U);
+        if (row < p.rows) {
+          raw = *reinterpret_cast<const uint4*>(q + row * p.q_row + d);
+        }
+        *reinterpret_cast<uint4*>(&sQ(m, d)) = raw;
       }
-      const half2 packed[4] = {__floats2half2_rn(lo.x, lo.y), __floats2half2_rn(lo.z, lo.w),
-                               __floats2half2_rn(hi.x, hi.y), __floats2half2_rn(hi.z, hi.w)};
-      *reinterpret_cast<uint4*>(&sQ(m, d)) = *reinterpret_cast<const uint4*>(packed);
+    } else {
+      const float* q = static_cast<const float*>(p.q) + image * p.q_image + bidh * p.q_head;
+#pragma unroll 4
+      for (int i = tidx; i < kBlockM * (kHeadDim / 8); i += kNThreads) {
+        const int m = i / (kHeadDim / 8);
+        const int d = 8 * (i % (kHeadDim / 8));
+        const int row = row0 + m;
+        float4 lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 hi = lo;
+        if (row < p.rows) {
+          const auto* src = reinterpret_cast<const float4*>(q + row * p.q_row + d);
+          lo = src[0];
+          hi = src[1];
+        }
+        const half2 packed[4] = {__floats2half2_rn(lo.x, lo.y), __floats2half2_rn(lo.z, lo.w),
+                                 __floats2half2_rn(hi.x, hi.y), __floats2half2_rn(hi.z, hi.w)};
+        *reinterpret_cast<uint4*>(&sQ(m, d)) = *reinterpret_cast<const uint4*>(packed);
+      }
     }
   }
   if constexpr (KT::Is_Q_in_regs) {
@@ -500,7 +723,7 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
     };
     [[maybe_unused]] half2 bias[kPrefetch ? decltype(size(acc_s))::value / 2 : 1];
     if constexpr (kPrefetch) {
-      if (mixed) {
+      if (mixed && p.mask != nullptr) {
 #pragma unroll
         for (int i = 0; i < size(acc_s); i += 2) bias[i / 2] = bias_at(i);
       }
@@ -530,18 +753,32 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
           -static_cast<int>(static_cast<std::int8_t>((entry >> 8U) & 0xFFU)),
           static_cast<int>(static_cast<std::int8_t>((entry >> 16U) & 0xFFU)));
     }
-    if (mixed) {
+    if constexpr (kMasked) {
+      if (mixed) {
+        if (p.mask != nullptr) {
 #pragma unroll
-      for (int i = 0; i < size(acc_s); i += 2) {
-        half2 b;
-        if constexpr (kPrefetch) {
-          b = bias[i / 2];
+          for (int i = 0; i < size(acc_s); i += 2) {
+            half2 b;
+            if constexpr (kPrefetch) {
+              b = bias[i / 2];
+            } else {
+              b = bias_at(i);
+            }
+            const float2 m = __half22float2(b);
+            acc_s(i) += m.x * inv_scale;
+            acc_s(i + 1) += m.y * inv_scale;
+          }
         } else {
-          b = bias_at(i);
+          const int col0 = n * kBlockN;
+#pragma unroll
+          for (int i = 0; i < size(acc_s); ++i) {
+            const int row = row0 + get<0>(taccScS(i));
+            const int col = col0 + get<1>(taccScS(i));
+            if (row < p.rows && !AnalyticalMaskVisibleInline(p.analytical_mask, row, col)) {
+              acc_s(i) = -INFINITY;
+            }
+          }
         }
-        const float2 m = __half22float2(b);
-        acc_s(i) += m.x * inv_scale;
-        acc_s(i + 1) += m.y * inv_scale;
       }
     }
     if constexpr (kBiased) {
@@ -755,8 +992,8 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
   for (int i = 0; i < size(acc_o); i += 2) {
     const int row = row0 + get<0>(taccOcO(i));
     if (row < p.rows) {
-      *reinterpret_cast<float2*>(o + row * p.o_row + get<1>(taccOcO(i))) =
-          make_float2(acc_o(i), acc_o(i + 1));
+      StoreOutputPair(p.o, p.o_type, o_base + row * p.o_row + get<1>(taccOcO(i)), acc_o(i),
+                      acc_o(i + 1));
     }
   }
 }
@@ -876,7 +1113,7 @@ __global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_c
     n_min = range.x;
   }
 
-  float* o = p.o + image * p.o_image + bidh * p.o_head;
+  const std::int64_t o_base = image * p.o_image + bidh * p.o_head;
   const int row0 = m_block * kBlockM;
   const int col_off = warp_d * kHalfDim;
 
@@ -891,7 +1128,9 @@ __global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_c
 #pragma unroll
     for (int i = 0; i < size(acc_o); ++i) {
       const int row = row0 + get<0>(taccOcO(i));
-      if (row < p.rows) o[row * p.o_row + col_off + get<1>(taccOcO(i))] = 0.0f;
+      if (row < p.rows) {
+        StoreOutputZero(p.o, p.o_type, o_base + row * p.o_row + col_off + get<1>(taccOcO(i)));
+      }
     }
     return;
   }
@@ -955,24 +1194,40 @@ __global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_c
   const half* mask =
       static_cast<const half*>(p.mask) + (p.mask != nullptr ? image * p.mask_image : 0);
 
-  // Convert F32 Q -> F16 sQ, move each D-half into registers tSrQ, then start first sK copy.
+  // Load F16 Q directly or convert F32 Q -> F16 sQ, move each D-half into registers tSrQ,
+  // then start first sK copy.
   {
-    const float* q = p.q + image * p.q_image + bidh * p.q_head;
+    if (p.q_is_f16) {
+      const half* q = static_cast<const half*>(p.q) + image * p.q_image + bidh * p.q_head;
 #pragma unroll 4
-    for (int i = tidx; i < kBlockM * (kHeadDim / 8); i += kNThreads) {
-      const int m = i / (kHeadDim / 8);
-      const int d = 8 * (i % (kHeadDim / 8));
-      const int row = row0 + m;
-      float4 lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      float4 hi = lo;
-      if (row < p.rows) {
-        const auto* src = reinterpret_cast<const float4*>(q + row * p.q_row + d);
-        lo = src[0];
-        hi = src[1];
+      for (int i = tidx; i < kBlockM * (kHeadDim / 8); i += kNThreads) {
+        const int m = i / (kHeadDim / 8);
+        const int d = 8 * (i % (kHeadDim / 8));
+        const int row = row0 + m;
+        uint4 raw = make_uint4(0U, 0U, 0U, 0U);
+        if (row < p.rows) {
+          raw = *reinterpret_cast<const uint4*>(q + row * p.q_row + d);
+        }
+        *reinterpret_cast<uint4*>(&sQ(m, d)) = raw;
       }
-      const half2 packed[4] = {__floats2half2_rn(lo.x, lo.y), __floats2half2_rn(lo.z, lo.w),
-                               __floats2half2_rn(hi.x, hi.y), __floats2half2_rn(hi.z, hi.w)};
-      *reinterpret_cast<uint4*>(&sQ(m, d)) = *reinterpret_cast<const uint4*>(packed);
+    } else {
+      const float* q = static_cast<const float*>(p.q) + image * p.q_image + bidh * p.q_head;
+#pragma unroll 4
+      for (int i = tidx; i < kBlockM * (kHeadDim / 8); i += kNThreads) {
+        const int m = i / (kHeadDim / 8);
+        const int d = 8 * (i % (kHeadDim / 8));
+        const int row = row0 + m;
+        float4 lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 hi = lo;
+        if (row < p.rows) {
+          const auto* src = reinterpret_cast<const float4*>(q + row * p.q_row + d);
+          lo = src[0];
+          hi = src[1];
+        }
+        const half2 packed[4] = {__floats2half2_rn(lo.x, lo.y), __floats2half2_rn(lo.z, lo.w),
+                                 __floats2half2_rn(hi.x, hi.y), __floats2half2_rn(hi.z, hi.w)};
+        *reinterpret_cast<uint4*>(&sQ(m, d)) = *reinterpret_cast<const uint4*>(packed);
+      }
     }
   }
   __syncthreads();
@@ -1012,7 +1267,7 @@ __global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_c
 
     half2 bias[decltype(size(acc_s))::value / 2];
     if constexpr (kEdge) {
-      if (mixed) {
+      if (mixed && p.mask != nullptr) {
         const half* tile = mask + n * kBlockN;
 #pragma unroll
         for (int i = 0; i < size(acc_s); i += 2) {
@@ -1062,13 +1317,25 @@ __global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_c
           -static_cast<int>(static_cast<std::int8_t>((entry >> 8U) & 0xFFU)),
           static_cast<int>(static_cast<std::int8_t>((entry >> 16U) & 0xFFU)));
     }
-    if constexpr (kEdge) {
+    if constexpr (kEdge && kMasked) {
       if (mixed) {
+        if (p.mask != nullptr) {
 #pragma unroll
-        for (int i = 0; i < size(acc_s); i += 2) {
-          const float2 m = __half22float2(bias[i / 2]);
-          acc_s(i) += m.x * inv_scale;
-          acc_s(i + 1) += m.y * inv_scale;
+          for (int i = 0; i < size(acc_s); i += 2) {
+            const float2 m = __half22float2(bias[i / 2]);
+            acc_s(i) += m.x * inv_scale;
+            acc_s(i + 1) += m.y * inv_scale;
+          }
+        } else {
+          const int col0 = n * kBlockN;
+#pragma unroll
+          for (int i = 0; i < size(acc_s); ++i) {
+            const int row = row0 + get<0>(taccScS(i));
+            const int col = col0 + get<1>(taccScS(i));
+            if (row < p.rows && !AnalyticalMaskVisibleInline(p.analytical_mask, row, col)) {
+              acc_s(i) = -INFINITY;
+            }
+          }
         }
       }
     }
@@ -1132,8 +1399,8 @@ __global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_c
   for (int i = 0; i < size(acc_o); i += 2) {
     const int row = row0 + get<0>(taccOcO(i));
     if (row < p.rows) {
-      *reinterpret_cast<float2*>(o + row * p.o_row + col_off + get<1>(taccOcO(i))) =
-          make_float2(acc_o(i), acc_o(i + 1));
+      StoreOutputPair(p.o, p.o_type, o_base + row * p.o_row + col_off + get<1>(taccOcO(i)),
+                      acc_o(i), acc_o(i + 1));
     }
   }
 }
@@ -1153,12 +1420,18 @@ bool RaiseSplitD512() {
 void QueueSplitD512(const Args& args, cudaStream_t stream) {
   const int m_blocks = (args.rows + SplitD512Traits::kBlockM - 1) / SplitD512Traits::kBlockM;
   if (args.classes != nullptr && !args.classes_ready) {
-    ClassifyTiles<SplitD512Traits::kBlockM, SplitD512Traits::kBlockN>
-        <<<dim3(static_cast<unsigned>(args.cells / SplitD512Traits::kBlockN),
-                static_cast<unsigned>(m_blocks),
-                static_cast<unsigned>(args.mask_image != 0 ? args.images : 1)),
-           256, 0, stream>>>(static_cast<const half*>(args.mask), args.mask_row, args.mask_image,
-                             args.rows, args.cells / SplitD512Traits::kBlockN, args.classes);
+    const int n_blocks = args.cells / SplitD512Traits::kBlockN;
+    if (args.analytical_mask.kind != AnalyticalMaskKind::kNone) {
+      ClassifyMaskFromPositions<SplitD512Traits::kBlockM, SplitD512Traits::kBlockN>
+          <<<dim3(static_cast<unsigned>(n_blocks), static_cast<unsigned>(m_blocks), 1U), 256, 0,
+             stream>>>(args.analytical_mask, args.rows, n_blocks, args.classes);
+    } else {
+      ClassifyTiles<SplitD512Traits::kBlockM, SplitD512Traits::kBlockN>
+          <<<dim3(static_cast<unsigned>(n_blocks), static_cast<unsigned>(m_blocks),
+                  static_cast<unsigned>(args.mask_image != 0 ? args.images : 1)),
+             256, 0, stream>>>(static_cast<const half*>(args.mask), args.mask_row, args.mask_image,
+                               args.rows, n_blocks, args.classes);
+    }
   }
   const dim3 grid(static_cast<unsigned>(m_blocks), static_cast<unsigned>(args.heads),
                   static_cast<unsigned>(args.images));
@@ -1214,11 +1487,18 @@ template <typename KT, bool kBiased = false>
 void Queue(const Args& args, cudaStream_t stream) {
   const int m_blocks = (args.rows + KT::kBlockM - 1) / KT::kBlockM;
   if (args.classes != nullptr && !args.classes_ready) {
-    ClassifyTiles<KT::kBlockM, KT::kBlockN>
-        <<<dim3(static_cast<unsigned>(args.cells / KT::kBlockN), static_cast<unsigned>(m_blocks),
-                static_cast<unsigned>(args.mask_image != 0 ? args.images : 1)),
-           256, 0, stream>>>(static_cast<const half*>(args.mask), args.mask_row, args.mask_image,
-                             args.rows, args.cells / KT::kBlockN, args.classes);
+    const int n_blocks = args.cells / KT::kBlockN;
+    if (args.analytical_mask.kind != AnalyticalMaskKind::kNone) {
+      ClassifyMaskFromPositions<KT::kBlockM, KT::kBlockN>
+          <<<dim3(static_cast<unsigned>(n_blocks), static_cast<unsigned>(m_blocks), 1U), 256, 0,
+             stream>>>(args.analytical_mask, args.rows, n_blocks, args.classes);
+    } else {
+      ClassifyTiles<KT::kBlockM, KT::kBlockN>
+          <<<dim3(static_cast<unsigned>(n_blocks), static_cast<unsigned>(m_blocks),
+                  static_cast<unsigned>(args.mask_image != 0 ? args.images : 1)),
+             256, 0, stream>>>(static_cast<const half*>(args.mask), args.mask_row, args.mask_image,
+                               args.rows, n_blocks, args.classes);
+    }
   }
   const dim3 grid(static_cast<unsigned>(m_blocks), static_cast<unsigned>(args.heads),
                   static_cast<unsigned>(args.images));
@@ -1352,15 +1632,17 @@ bool Launch(const Args& args, int d, int cc, int sms, cudaStream_t stream) {
     llmp_fa2::QueueSplitD512(args, stream);
     return true;
   }
-  return llmp_fa2::Dispatch(d, cc,
-                            llmp_fa2::Wide(d, sms, args.rows, args.heads, args.mask != nullptr),
+  const bool masked =
+      args.mask != nullptr || args.analytical_mask.kind != AnalyticalMaskKind::kNone;
+  return llmp_fa2::Dispatch(d, cc, llmp_fa2::Wide(d, sms, args.rows, args.heads, masked),
                             [&]<typename KT>() { llmp_fa2::Queue<KT, false>(args, stream); });
 }
 
 bool LaunchBiased(const Args& args, int d, int cc, int sms, cudaStream_t stream) {
   if (cc < 80) return false;
-  return llmp_fa2::Dispatch(d, cc,
-                            llmp_fa2::Wide(d, sms, args.rows, args.heads, args.mask != nullptr),
+  const bool masked =
+      args.mask != nullptr || args.analytical_mask.kind != AnalyticalMaskKind::kNone;
+  return llmp_fa2::Dispatch(d, cc, llmp_fa2::Wide(d, sms, args.rows, args.heads, masked),
                             [&]<typename KT>() { llmp_fa2::Queue<KT, true>(args, stream); });
 }
 
