@@ -1355,6 +1355,7 @@ def warmup_engine(
             probs=False,
             timeout_s=timeout_s,
             context_label=f"warmup_{length}",
+            check_cache=False,
         )
     batch_prompt = min(prompt_len if prompt_len > 0 else 64, 64)
     if batch_prompt > 0 and len(ids) >= batch_prompt:
@@ -1364,7 +1365,7 @@ def warmup_engine(
             with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
                 futs = []
                 for j in range(c):
-                    start = max(0, len(ids) - batch_prompt - j * 17)
+                    start = max(0, len(ids) - batch_prompt - (c * 10 + j) * 17)
                     futs.append(
                         ex.submit(
                             complete,
@@ -1376,6 +1377,7 @@ def warmup_engine(
                             probs=False,
                             timeout_s=timeout_s,
                             context_label=f"warmup_c{c}_{j}",
+                            check_cache=False,
                         )
                     )
                 for f in futs:
