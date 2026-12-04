@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Blackwell sm_121a cp.async-pipelined INT8 MMA GEMM for GGUF Q4_K, Q8_0, and
+// sm_80+ cp.async-pipelined INT8 MMA GEMM for GGUF Q4_K, Q8_0, and
 // dispatch across Q2_K, Q3_K, Q5_K, Q6_K, IQ4_NL, and IQ4_XS (q4k_q80_int8_mma.cuh).
 
 #include "kernels/ggml/q4k_q80_int8_mma_common.cuh"
@@ -198,7 +198,6 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
 #pragma unroll
       for (int nib = 0; nib < 2; ++nib) {
         const int kb = p_local * 2 + nib;
-        const int shift = kb * 8;
         uint32_t a0[kMTiles], a1[kMTiles], a2[kMTiles], a3[kMTiles];
         float2 dm0_f[kMTiles], dm8_f[kMTiles];
 #pragma unroll
@@ -214,10 +213,8 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
             a2[m] = (q0_hi[m] >> 4) & 0x0F0F0F0FU;
             a3[m] = (q8_hi[m] >> 4) & 0x0F0F0F0FU;
           }
-          const half2 sm0 = make_half2(static_cast<float>((sc0[m] >> shift) & 0xFFU),
-                                       static_cast<float>((mn0[m] >> shift) & 0xFFU));
-          const half2 sm8 = make_half2(static_cast<float>((sc8[m] >> shift) & 0xFFU),
-                                       static_cast<float>((mn8[m] >> shift) & 0xFFU));
+          const half2 sm0 = UnpackScaleMinHalf2(sc0[m], mn0[m], kb);
+          const half2 sm8 = UnpackScaleMinHalf2(sc8[m], mn8[m], kb);
           dm0_f[m] = __half22float2(__hmul2(dm0_h[m], sm0));
           dm8_f[m] = __half22float2(__hmul2(dm8_h[m], sm8));
         }
@@ -716,6 +713,12 @@ template <bool kIds, bool kGlu>
 cudaError_t LaunchQ4KMode(const mmq_args& args, const float* gate_f32, ggml_glu_op glu_op,
                           float glu_limit, void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
   if constexpr (!kIds) {
+    const bool needs_out64 =
+        kGlu && q8_dst != nullptr && q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6;
+    if (!needs_out64 && args.ncols_dst <= 128) {
+      return DispatchQ4K<64, 64, 128, 2, 2, 3, 2, false, kGlu>(args, gate_f32, glu_op, glu_limit,
+                                                               q8_dst, q8_dst_layout, stream);
+    }
     return DispatchQ4K<128, 128, 256, 2, 4, 3, 1, false, kGlu>(args, gate_f32, glu_op, glu_limit,
                                                                q8_dst, q8_dst_layout, stream);
   } else {
@@ -744,12 +747,12 @@ template <bool kIds, bool kGlu>
 cudaError_t LaunchQ80Mode(const mmq_args& args, const float* gate_f32, ggml_glu_op glu_op,
                           float glu_limit, void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
   if constexpr (!kIds) {
-    return DispatchQ80<128, 128, 512, 4, 4, 2, 1, false, kGlu>(args, gate_f32, glu_op, glu_limit,
+    return DispatchQ80<128, 128, 256, 2, 4, 2, 1, false, kGlu>(args, gate_f32, glu_op, glu_limit,
                                                                q8_dst, q8_dst_layout, stream);
   } else {
     const int64_t cols = static_cast<int64_t>(args.J_best);
     if (cols > 64) {
-      return DispatchQ80<128, 128, 512, 4, 4, 2, 1, true, kGlu>(args, gate_f32, glu_op, glu_limit,
+      return DispatchQ80<128, 128, 256, 2, 4, 2, 1, true, kGlu>(args, gate_f32, glu_op, glu_limit,
                                                                 q8_dst, q8_dst_layout, stream);
     }
     if constexpr (kGlu) {
@@ -805,10 +808,12 @@ cudaError_t LaunchByType(const mmq_args& args, const float* gate_f32, ggml_glu_o
 }  // namespace
 
 bool CanUseQ4KQ80Int8Mma(int device_cc, const mmq_args& args) {
-  const bool is_blackwell = blackwell_mma_available(device_cc);
-  const bool is_ampere_ga10x =
-      !is_blackwell && ampere_mma_available(device_cc) && device_cc >= GGML_CUDA_CC_AMPERE_GA10X;
-  if (!is_blackwell && !is_ampere_ga10x) {
+  if (!ampere_mma_available(device_cc)) {
+    return false;
+  }
+  // Largest 128x128 MoE instantiation (Q6_K) requires 98,816 B (96 KiB + 512 B).
+  const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+  if (smpbo < 96 * 1024 + 512) {
     return false;
   }
   if (!IsSupportedInt8MmaType(args.type_x)) {
@@ -831,8 +836,7 @@ bool CanUseQ4KQ80Int8Mma(int device_cc, const mmq_args& args) {
   }
   const bool has_gate = args.fusion.gate != nullptr;
   if (has_gate) {
-    if (args.add != nullptr || (reinterpret_cast<uintptr_t>(args.fusion.gate) & 15U) != 0 ||
-        (!has_ids && args.type_x == GGML_TYPE_Q8_0)) {
+    if (args.add != nullptr || (reinterpret_cast<uintptr_t>(args.fusion.gate) & 15U) != 0) {
       return false;
     }
   }
@@ -847,33 +851,23 @@ bool CanUseQ4KQ80Int8Mma(int device_cc, const mmq_args& args) {
     }
   }
   if (has_ids) {
-    // Routed MoE: gate on measured GB10 profitable tile widths (J_best in [32, 128]).
-    if (!is_blackwell || args.ntj <= 0 || args.ntj > 65535 || args.J_best < 32 ||
-        args.J_best > 128 || args.nchannels_x <= 0 || args.nchannels_y != 1 ||
-        args.nsamples_x != 1 || args.nsamples_y != 1) {
+    // Routed MoE: gate on profitable tile widths (J_best in [32, 128]).
+    if (args.ntj <= 0 || args.ntj > 65535 || args.J_best < 32 || args.J_best > 128 ||
+        args.nchannels_x <= 0 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
+        args.nsamples_y != 1) {
       return false;
     }
   } else {
-    // Dense / batched-head: gate strictly on per-arch measured winning regimes.
-    // Blackwell (sm_120+): Q2_K >= 64; Q4_K/Q5_K/Q6_K >= 128; Q8_0 >= 3072;
-    // Q3_K/IQ4_XS >= 4096; IQ4_NL >= 6144.
-    // Ampere (sm_86): measured on RTX 3080 Ti (llmp_mmq_width_bench, M=64..8192):
-    // only Q2_K at exact 64-tile widths M in {64, 128} beats upstream MMQ
-    // (+4-6% at M=64, +23-47% at M=128); all other types/widths stay on upstream MMQ.
-    if (is_blackwell) {
-      const int64_t min_cols =
-          (args.type_x == GGML_TYPE_Q2_K)                                     ? 64
-          : (args.type_x == GGML_TYPE_Q8_0)                                   ? 3072
-          : (args.type_x == GGML_TYPE_Q3_K || args.type_x == GGML_TYPE_IQ4_XS) ? 4096
-          : (args.type_x == GGML_TYPE_IQ4_NL)                                 ? 6144
-                                                                              : 128;
-      if (args.ncols_dst < min_cols) {
-        return false;
-      }
-    } else {
-      if (args.type_x != GGML_TYPE_Q2_K || (args.ncols_dst != 64 && args.ncols_dst != 128)) {
-        return false;
-      }
+    // Dense / batched-head: gate on measured profitable column thresholds.
+    // Q2_K >= 64; Q4_K/Q5_K/Q6_K >= 128; Q8_0 >= 256; Q3_K/IQ4_XS >= 4096; IQ4_NL >= 6144.
+    const int64_t min_cols =
+        (args.type_x == GGML_TYPE_Q2_K)                                     ? 64
+        : (args.type_x == GGML_TYPE_Q8_0)                                   ? 256
+        : (args.type_x == GGML_TYPE_Q3_K || args.type_x == GGML_TYPE_IQ4_XS) ? 4096
+        : (args.type_x == GGML_TYPE_IQ4_NL)                                 ? 6144
+                                                                            : 128;
+    if (args.ncols_dst < min_cols) {
+      return false;
     }
     const int64_t planes = args.nchannels_y * args.nsamples_y;
     if (planes <= 0 || planes > 65535 || args.nchannels_x <= 0 || args.nsamples_x <= 0 ||

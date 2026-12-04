@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Shared device helpers and epilogue for Blackwell sm_121a INT8 MMA GGUF
+// Shared device helpers and epilogue for sm_80+ INT8 MMA GGUF
 // kernels (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS).
 
 #ifndef LLMP_KERNELS_GGML_Q4K_Q80_INT8_MMA_COMMON_CUH_
@@ -143,6 +143,26 @@ __device__ __forceinline__ uint32_t UnpackQ4KScales(uint32_t s0, uint32_t s1, ui
     return s1 & 0x3F3F3F3FU;
   }
   return ((s2 >> 4) & 0x0F0F0F0FU) | ((s1 >> 2) & 0x30303030U);
+}
+
+// Bit-exact unsigned 8-bit integer [0, 255] -> float with zero I2F instructions.
+__device__ __forceinline__ float FastU8ToF32(uint32_t v) {
+  constexpr float kMagicFloat = 8388608.0f;  // 2^23
+  const uint32_t magic_bits = __float_as_uint(kMagicFloat);
+  return __uint_as_float(magic_bits | (v & 0xFFU)) - kMagicFloat;
+}
+
+// Extracts unsigned byte `kb` (0..3) from `sc` and `mn` (each byte in [0, 63])
+// into half2(sc_kb, mn_kb) with zero I2F / F2FP instructions via FP16 magic-OR
+// (1024.0h = 0x6400; 0x6400 | x = 1024.0 + x exact for x in [0, 1023]) + __hsub2.
+__device__ __forceinline__ half2 UnpackScaleMinHalf2(uint32_t sc, uint32_t mn, int kb) {
+  const half2 kMagic = __float2half2_rn(1024.0f);
+  const uint32_t magic_bits = *reinterpret_cast<const uint32_t*>(&kMagic);
+  const uint32_t shift = static_cast<uint32_t>(kb * 8);
+  const uint32_t lo = (sc >> shift) & 0xFFU;
+  const uint32_t hi = (mn >> shift) & 0xFFU;
+  const uint32_t packed = magic_bits | lo | (hi << 16);
+  return __hsub2(*reinterpret_cast<const half2*>(&packed), kMagic);
 }
 
 // Decodes 4 4-bit nibbles (packed in low 4 bits of each byte of `nib`) through

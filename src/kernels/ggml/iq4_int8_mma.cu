@@ -230,12 +230,12 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
         a2[m] = DecodeIq4Nl4((q0 >> 4) & 0x0F0F0F0FU);
         a3[m] = DecodeIq4Nl4((q8 >> 4) & 0x0F0F0F0FU);
 
-        const int ls0 = static_cast<int>(((sc_l0[m] >> (4 * sb)) & 0xFU) |
-                                         (((sc_h0[m] >> (2 * sb)) & 0x3U) << 4));
-        const int ls8 = static_cast<int>(((sc_l8[m] >> (4 * sb)) & 0xFU) |
-                                         (((sc_h8[m] >> (2 * sb)) & 0x3U) << 4));
-        dA0[m] = d0[m] * static_cast<float>(ls0 - 32);
-        dA8[m] = d8[m] * static_cast<float>(ls8 - 32);
+        const uint32_t ls0 = ((sc_l0[m] >> (4 * sb)) & 0xFU) |
+                             (((sc_h0[m] >> (2 * sb)) & 0x3U) << 4);
+        const uint32_t ls8 = ((sc_l8[m] >> (4 * sb)) & 0xFU) |
+                             (((sc_h8[m] >> (2 * sb)) & 0x3U) << 4);
+        dA0[m] = d0[m] * (FastU8ToF32(ls0) - 32.0f);
+        dA8[m] = d8[m] * (FastU8ToF32(ls8) - 32.0f);
       }
 
       const uint32_t y_qs_off = 4U + static_cast<uint32_t>(kb * 8 + l);

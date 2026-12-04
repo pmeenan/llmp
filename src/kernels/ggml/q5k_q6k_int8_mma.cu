@@ -202,7 +202,6 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
 #pragma unroll
       for (int nib = 0; nib < 2; ++nib) {
         const int kb = p_local * 2 + nib;
-        const int shift = kb * 8;
         const int qh_shift = p * 2 + nib;
         uint32_t a0[kMTiles], a1[kMTiles], a2[kMTiles], a3[kMTiles];
         float2 dm0_f[kMTiles], dm8_f[kMTiles];
@@ -223,10 +222,8 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
             a2[m] = ((q0_hi[m] >> 4) & 0x0F0F0F0FU) | h0_hi;
             a3[m] = ((q8_hi[m] >> 4) & 0x0F0F0F0FU) | h8_hi;
           }
-          const half2 sm0 = make_half2(static_cast<float>((sc0[m] >> shift) & 0xFFU),
-                                       static_cast<float>((mn0[m] >> shift) & 0xFFU));
-          const half2 sm8 = make_half2(static_cast<float>((sc8[m] >> shift) & 0xFFU),
-                                       static_cast<float>((mn8[m] >> shift) & 0xFFU));
+          const half2 sm0 = UnpackScaleMinHalf2(sc0[m], mn0[m], kb);
+          const half2 sm8 = UnpackScaleMinHalf2(sc8[m], mn8[m], kb);
           dm0_f[m] = __half22float2(__hmul2(dm0_h[m], sm0));
           dm8_f[m] = __half22float2(__hmul2(dm8_h[m], sm8));
         }

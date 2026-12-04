@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Blackwell sm_121a 2-CTA/SM cp.async-pipelined INT8 (m16n8k32 / m16n8k16
-// s8.s8.s32) MMA GEMM for GGUF Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL,
-// and IQ4_XS weights with GGML's block_q8_1_mmq activations. Supports dense,
-// batched-head, residual-add, fused gate+up GLU (with optional Q8_1_MMQ
-// write-back), and routed-MoE products (including pair-GLU up+SwiGLU+Q8_1_MMQ)
-// without repacking weights.
+// sm_80+ cp.async-pipelined INT8 (m16n8k32 / m16n8k16 s8.s8.s32) MMA GEMM
+// for GGUF Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, and IQ4_XS weights
+// with GGML's block_q8_1_mmq activations. Supports dense, batched-head,
+// residual-add, fused gate+up GLU (with optional Q8_1_MMQ write-back), and
+// routed-MoE products (including pair-GLU up+SwiGLU+Q8_1_MMQ) without
+// repacking weights.
 
 #ifndef LLMP_KERNELS_GGML_Q4K_Q80_INT8_MMA_CUH_
 #define LLMP_KERNELS_GGML_Q4K_Q80_INT8_MMA_CUH_

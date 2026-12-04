@@ -147,10 +147,8 @@ ARCH_GATING_ALLOWLIST: dict[str, tuple[int, str]] = {
     "src/kernels/ggml/mul_mat_cublas.cu": (
         3, "Pending: migrate cc != 1210 guards to DeviceCapabilities/Feature"),
     "src/kernels/ggml/mul_mat_q.cu": (
-        5, "Pending: migrate blackwell_mma_available checks to DeviceCapabilities/Feature"),
+        3, "Pending: migrate blackwell_mma_available checks to DeviceCapabilities/Feature"),
     "src/kernels/ggml/mxfp4_mxfp8_mma.cu": (
-        1, "Pending: migrate blackwell_mma_available check to DeviceCapabilities/Feature"),
-    "src/kernels/ggml/q4k_q80_int8_mma.cu": (
         1, "Pending: migrate blackwell_mma_available check to DeviceCapabilities/Feature"),
 }
 
@@ -311,7 +309,6 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     "src/kernels/ggml/q4k_q80_int8_mma.cu": {
         0x0F0F0F0F: "GGML Q4_K packed 4-byte low-nibble bitmask for m16n8k32 INT8 MMA",
         176: "Q8_0 SMEM row stride (11 x 16 B = 44 uint32s): 0 bank conflicts for 4 x 34 B + alignment shift",
-        3072: "Measured GB10 Q8_0 dense MMA crossover (wins +18..25% at M>=3072 without regressing M<=2048)",
         4096: "Measured GB10 Q3_K/IQ4_XS dense MMA crossover (Q3_K wins +1.4..21.9% at M>=4096; IQ4_XS wins +1..48% at M>=4096)",
         6144: "Measured GB10 IQ4_NL dense MMA crossover (wins +29..39% at M>=6144 without regressing M<=4096)",
     },

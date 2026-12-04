@@ -821,11 +821,10 @@ std::expected<void, KernelFailure> MulMatQ(LaunchContext& launch, ggml_tensor* n
   const ggml_prec w_prec = PackingPrecision(node, cc);
   const bool use_mxfp4_f8 = w_type == GGML_TYPE_MXFP4 && w_prec == GGML_PREC_F8;
   const bool use_q4k_q80_mma =
-      (blackwell_mma_available(cc) &&
-       (w_type == GGML_TYPE_Q2_K || w_type == GGML_TYPE_Q3_K || w_type == GGML_TYPE_Q4_K ||
-        w_type == GGML_TYPE_Q5_K || w_type == GGML_TYPE_Q6_K || w_type == GGML_TYPE_Q8_0 ||
-        w_type == GGML_TYPE_IQ4_NL || w_type == GGML_TYPE_IQ4_XS)) ||
-      (ampere_mma_available(cc) && cc >= GGML_CUDA_CC_AMPERE_GA10X && w_type == GGML_TYPE_Q2_K);
+      ampere_mma_available(cc) &&
+      (w_type == GGML_TYPE_Q2_K || w_type == GGML_TYPE_Q3_K || w_type == GGML_TYPE_Q4_K ||
+       w_type == GGML_TYPE_Q5_K || w_type == GGML_TYPE_Q6_K || w_type == GGML_TYPE_Q8_0 ||
+       w_type == GGML_TYPE_IQ4_NL || w_type == GGML_TYPE_IQ4_XS);
   if (ggml_cuda_mmq_llmp_column_group_override == 0 && (use_mxfp4_f8 || use_q4k_q80_mma)) {
     const ggml_tensor* weights = node->src[0];
     const ggml_tensor* input = node->src[1];
@@ -1137,12 +1136,10 @@ std::expected<void, KernelFailure> MulMatQGlu(LaunchContext& launch, ggml_tensor
   const int cc = Device(launch).cc;
   const ggml_prec prec_src1 = PackingPrecision(up, cc);
   const ggml_type type = up->src[0]->type;
-  if (ggml_cuda_mmq_llmp_column_group_override == 0 &&
-      ((blackwell_mma_available(cc) &&
-        (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ||
-         type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
-         type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS)) ||
-       (ampere_mma_available(cc) && cc >= GGML_CUDA_CC_AMPERE_GA10X && type == GGML_TYPE_Q2_K))) {
+  if (ggml_cuda_mmq_llmp_column_group_override == 0 && ampere_mma_available(cc) &&
+      (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ||
+       type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+       type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS)) {
     const auto chosen = ChosenTile(launch, type, prec_src1, up->src[0]->ne[1], up->ne[1]);
     if (!chosen) return std::unexpected(chosen.error());
     const int j_best = chosen->J;
