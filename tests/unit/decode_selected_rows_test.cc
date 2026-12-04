@@ -394,15 +394,18 @@ TEST(DecodeSelectedRows, CombinedRegistryKeepsNativeShapesAndDecodesBatchedOpera
     ASSERT_EQ(plan->steps.size(), 1U);
     const bool native = c.w2 == 1 && c.w3 == 1 && c.x2 == 1 && c.x3 == 1;
     const auto& chosen = registry.at(plan->steps[0].implementation).name;
+    // Since Wave 21B relaxed AcceptsGetRowsExt to K % block_elements == 0 for
+    // Q8_0 (k=160 % 32 == 0), batched Q8_0 GetRows is served natively by
+    // ggml.get_rows.ext rather than falling back to llmp.decode.rows.q8_0.
     EXPECT_EQ(chosen, native   ? c.rows ? "llmp.qrows.get_rows" : "llmp.mxfp8.mul_mat_vec"
-                      : c.rows ? "llmp.decode.rows.q8_0.ggml_blocks"
+                      : c.rows ? "ggml.get_rows.ext"
                                : "llmp.decode.vector.mxfp8.split");
     const kn::Addresses addresses{};
     auto lowered = kg::LowerStep(
         {*plan, co::GraphBuildIO{*graph, graph->inputs(), graph->outputs(), weights}, addresses},
         registry, {}, {.selected_source = source.get()});
     ASSERT_TRUE(lowered) << lowered.error().detail;
-    EXPECT_EQ(lowered->selected.size(), native ? 0U : 1U);
+    EXPECT_EQ(lowered->selected.size(), (native || c.rows) ? 0U : 1U);
   }
 }
 
