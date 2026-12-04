@@ -6709,9 +6709,11 @@ bool TryLaunchAffineBf16OffsetMn(const Args& a, Stream stream) {
   const auto sms = static_cast<std::uint32_t>(std::max(device.sms, 1));
   const std::uint32_t grid16 = Blocks(a.outputs, 16U);
   const std::uint32_t grid8 = Blocks(a.outputs, 8U);
-  // When N is too small to saturate all SMs with 4-warp CTAs and K is long, defer to
-  // AffineQmmVec256Kernel's cluster split-K (sm_90+) so all SMs stay busy without wave tails.
-  if (a.rows >= 3U && device.mma && device.arch >= 90 && grid16 < 2U * sms && a.w.k >= 1024U) {
+  // When N is too small to saturate all SMs with 4-warp CTAs and K is long, or for short K
+  // (512..1024, e.g. shared_expert_down K=640, N=2560) at M=3..4 where scalar FMA suffers tail
+  // lane waste, defer to AffineQmmVec256Kernel (sm_90+) MMA tensor cores.
+  if (a.rows >= 3U && device.mma && device.arch >= 90 &&
+      ((grid16 < 2U * sms && a.w.k >= 1024U) || (a.w.k >= 512U && a.w.k <= 1024U))) {
     return false;
   }
   auto* const s = static_cast<cudaStream_t>(stream);
@@ -7788,6 +7790,22 @@ __global__ void __launch_bounds__(128, 6) AffineBf16IoVec256ShortKKernel(const A
   }
   DecodePdlSync();
 
+  // Issue weight/scale/bias loads immediately after DecodePdlSync() and BEFORE x_smem staging
+  // + __syncthreads() so DRAM latency overlaps with x staging and the barrier.
+  AffineVec256 wc;
+  std::uint32_t s_bits = 0U;
+  std::uint32_t b_bits = 0U;
+  if (lane_active) {
+    wc = LoadAffine256NoAlloc(w_row + (static_cast<std::uint64_t>(sub_lane) << 5U));
+    if constexpr (kGrp32) {
+      s_bits = reinterpret_cast<const std::uint32_t*>(s_row)[sub_lane];
+      b_bits = (b_row != nullptr) ? reinterpret_cast<const std::uint32_t*>(b_row)[sub_lane] : 0U;
+    } else {
+      s_bits = reinterpret_cast<const std::uint16_t*>(s_row)[sub_lane];
+      b_bits = (b_row != nullptr) ? reinterpret_cast<const std::uint16_t*>(b_row)[sub_lane] : 0U;
+    }
+  }
+
   const auto* const x_base = static_cast<const __nv_bfloat16*>(a.x_bf16);
   const std::uint32_t r_off = tid >> 6U;
   const std::uint32_t idx = tid & 63U;
@@ -7816,16 +7834,6 @@ __global__ void __launch_bounds__(128, 6) AffineBf16IoVec256ShortKKernel(const A
   for (int r = 0; r < kMaxRows; ++r) acc[r] = 0.0f;
 
   if (lane_active) {
-    const AffineVec256 wc = LoadAffine256NoAlloc(w_row + (static_cast<std::uint64_t>(sub_lane) << 5U));
-    std::uint32_t s_bits = 0U;
-    std::uint32_t b_bits = 0U;
-    if constexpr (kGrp32) {
-      s_bits = reinterpret_cast<const std::uint32_t*>(s_row)[sub_lane];
-      b_bits = (b_row != nullptr) ? reinterpret_cast<const std::uint32_t*>(b_row)[sub_lane] : 0U;
-    } else {
-      s_bits = reinterpret_cast<const std::uint16_t*>(s_row)[sub_lane];
-      b_bits = (b_row != nullptr) ? reinterpret_cast<const std::uint16_t*>(b_row)[sub_lane] : 0U;
-    }
     auto compute_half = [&](int q_base, uint4 wv, float sc, float bi, std::uint32_t sum_idx) {
       float qd[kMaxRows];
 #pragma unroll
@@ -10539,7 +10547,6 @@ __global__ void __launch_bounds__(
         : ((kNWarps == 1 && kKWarps == 2 && kTileM <= 8 && !kGlu) ? 8 : 4))
     AffineQmmVec256Kernel(const Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  DecodePdlSync();
   constexpr int kMt = (kTileM + 7) / 8;
   constexpr int kBN = kNWarps * 16;
   constexpr int kWSlots = kGlu ? 32 : 16;
@@ -10604,6 +10611,27 @@ __global__ void __launch_bounds__(
   const std::uint32_t st_end =
       kStridedK ? total_steps : ((total_steps * (global_wk + 1U)) / total_k_warps);
   const std::uint32_t st_inc = kStridedK ? total_k_warps : 1U;
+  if (st_begin < st_end && q == 0U) {
+    const std::uint32_t g64 = st_begin * 4U;
+    if (g64 < total_g64) {
+      const std::uint64_t woff = static_cast<std::uint64_t>(g64) << 5U;
+      if (live0) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(w0_row + woff));
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(s0_row));
+        if (b0_row != nullptr) asm volatile("prefetch.global.L2 [%0];" ::"l"(b0_row));
+      }
+      if (live1) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(w0_row + w0_delta + woff));
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(s0_row + s0_delta));
+        if (b0_row != nullptr) asm volatile("prefetch.global.L2 [%0];" ::"l"(b0_row + s0_delta));
+      }
+      if constexpr (kGlu) {
+        if (live0) asm volatile("prefetch.global.L2 [%0];" ::"l"(w2_row + woff));
+        if (live1) asm volatile("prefetch.global.L2 [%0];" ::"l"(w2_row + w2_delta + woff));
+      }
+    }
+  }
+  DecodePdlSync();
   const auto* const x_bf16 = static_cast<const __nv_bfloat16*>(a.x_bf16);
 
   auto load_pair = [&](std::uint32_t st, const std::uint8_t* wr, const std::uint8_t* sr,
@@ -11477,7 +11505,7 @@ bool TryLaunchAffineQmmSmallM(const Args& a, Stream stream) {
   const bool use_splitk =
       kGlu || (a.rows <= 8U && total_steps >= 4U) ||
       (device.sms > 0 && n64 < static_cast<std::uint32_t>(device.sms) &&
-       (a.w.k >= 4096U || (n64 <= 16U && a.w.k >= 2048U)));
+       (total_steps >= 2U || a.w.k >= 4096U || (n64 <= 16U && a.w.k >= 2048U)));
   if (use_splitk) {
     const std::uint32_t n_tiles = Blocks(a.outputs, 16U);
     const std::uint32_t cluster = AffineQmmSplitKCluster(n_tiles, total_steps, device);
@@ -14691,7 +14719,7 @@ Status LaunchAffineDensePipeF16Zp(const Args& a, Stream stream) {
   const bool wide_m =
       (a.rows >= 512U) && (a.w.k >= 8192U) &&
       (static_cast<std::uint64_t>(Blocks(a.rows, kAfDenseBMWide)) * Blocks(a.outputs, kAfDenseBN) >=
-       AffineMinWideCtas(AffineDeviceOf()));
+       2ULL * AffineMinWideCtas(AffineDeviceOf()));
   if (wide_m &&
       LaunchAffineDensePipeF16ZpInst<kAfDenseBMWide, kAfDenseBN, 2>(a, group_shift, zero_row, s)) {
     return Launched("llmp.decode.affine_dense_pipe_f16_zp");
@@ -14762,7 +14790,7 @@ Status LaunchAffineDensePipe(const Args& a, Stream stream) {
   const bool wide_m =
       (a.rows >= 512U) && (a.w.k >= 8192U) &&
       (static_cast<std::uint64_t>(Blocks(a.rows, kAfDenseBMWide)) * Blocks(a.outputs, kAfDenseBN) >=
-       AffineMinWideCtas(AffineDeviceOf()));
+       2ULL * AffineMinWideCtas(AffineDeviceOf()));
   if (zp) {
     if (bf16_out) {
       if (bf16_in) {

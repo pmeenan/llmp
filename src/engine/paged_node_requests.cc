@@ -442,6 +442,16 @@ Status PagedNode::RefreshRequest(std::uint32_t stream, const catalog::Closure& c
     if (closure.revision != 0) open->second->closure.revision = closure.revision;
     return {};
   }
+  // In-place lease replacement avoids tearing down and re-acquiring the
+  // entire shared weight closure (e.g. 37,549 extents) on every slot clear.
+  OpenRequest& req = *open->second;
+  if (!job_active_ && !supplemental_ && !req.unproven && !req.cancelled && !req.extension &&
+      !req.done.gone.load() && req.channel.held.load(std::memory_order_acquire)) {
+    bool over_budget = false;
+    auto replaced = TryRefreshRequest(stream, closure, &over_budget);
+    if (replaced) return {};
+    if (req.cancelled) return replaced;
+  }
   const std::string what = open->second->what;
   if (auto ended = EndRequest(stream); !ended) {
     return ended;
@@ -762,10 +772,17 @@ Status PagedNode::TryRefreshRequest(std::uint32_t stream, const catalog::Closure
   }
   catalog::Closure next = closure;
   std::ranges::sort(next.extents);
-  AcquireReport acquired;
-  if (auto admitted = Acquire(next, acquired, "admitting a replacement request", over_budget);
-      !admitted)
-    return admitted;
+  // Extents already present in open.closure.extents at the same generation are
+  // currently leased and resident; only newly added extents need Acquire.
+  catalog::Closure delta;
+  std::ranges::set_difference(next.extents, open.closure.extents,
+                              std::back_inserter(delta.extents));
+  if (!delta.extents.empty()) {
+    AcquireReport acquired;
+    if (auto admitted = Acquire(delta, acquired, "admitting a replacement request", over_budget);
+        !admitted)
+      return admitted;
+  }
   bool applied = false;
   return ApplyRequestReplacement(open, next, nullptr, *payment, applied);
 }
