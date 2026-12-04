@@ -2102,6 +2102,13 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
   a.vector_cluster = p.vector_cluster;
   a.vector_input = p.vector_input;
   a.bf16_input_truncation = p.bf16_input_truncation;
+  if (g == u) {
+    if (g == DecoderId::kNvfp4Split || g == DecoderId::kNvfp4Atoms) {
+      if (auto r = TryLaunchNvfp4Sm86VectorGlu(a, g == DecoderId::kNvfp4Atoms, stream)) return *r;
+    } else if (g == DecoderId::kFp8ScaledSplit) {
+      if (auto r = TryLaunchFp8Sm86VectorGlu(a, stream)) return *r;
+    }
+  }
   return launch(a, stream);
 }
 
