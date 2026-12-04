@@ -526,14 +526,22 @@ std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node
   g.outputs = g.gate.format.shape.ne[1];
 
   if (g.glu.arithmetic == ir::ProductArithmetic::kBf16F32) {
+    const auto gd = DecoderOf(g.gate.format);
+    const auto ud = DecoderOf(g.up.format);
+    const bool affine_bf16 =
+        gd == DecoderId::kAffineSplit && ud == DecoderId::kAffineSplit &&
+        !g.gate.format.params.f16_activations && !g.up.format.params.f16_activations &&
+        !g.gate.format.params.zero_point && !g.up.format.params.zero_point &&
+        g.gate.format.params.bits == 4 && g.up.format.params.bits == 4;
+    const bool nvfp4_dense_glu =
+        tmpl == Template::kDequantGemmGlu && gd == ud &&
+        (gd == DecoderId::kNvfp4Split || gd == DecoderId::kNvfp4Atoms) &&
+        !g.gate.format.params.f16_activations && !g.up.format.params.f16_activations;
     if ((tmpl != Template::kVectorGlu && tmpl != Template::kDequantGemmGlu) ||
-        DecoderOf(g.gate.format) != DecoderId::kAffineSplit ||
-        DecoderOf(g.up.format) != DecoderId::kAffineSplit || g.gate.format.params.f16_activations ||
-        g.up.format.params.f16_activations || g.gate.format.params.zero_point ||
-        g.up.format.params.zero_point || g.gate.format.params.bits != 4 ||
-        g.up.format.params.bits != 4)
-      return Reject("vector_glu BF16-F32 arithmetic requires 4-bit bias-mode BF16 affine weights");
-    g.bf16_input_truncation = true;
+        (!affine_bf16 && !nvfp4_dense_glu))
+      return Reject(
+          "vector_glu BF16-F32 arithmetic requires 4-bit bias-mode BF16 affine or NVFP4 dense GLU");
+    g.bf16_input_truncation = affine_bf16;
   } else if (g.glu.arithmetic != ir::ProductArithmetic::kImplementation) {
     return Reject("selected vector_glu does not implement requested product arithmetic");
   }
@@ -987,10 +995,18 @@ class Call final : public SelectedCall {
       return VectorQ8Scratch(g->k, g->rows);
     if (const auto* g = std::get_if<GluGeometry>(&geometry_);
         g && g->tmpl == Template::kDequantGemmGlu) {
+      const auto gd = DecoderOf(g->gate.format);
+      if (gd == DecoderId::kNvfp4Split || gd == DecoderId::kNvfp4Atoms) {
+        const std::uint64_t q_bytes = (((g->rows * g->k) + 255U) / 256U) * 256U;
+        return q_bytes + (g->rows * (g->k / 64U) * sizeof(float));
+      }
       if (g->x_type == StorageType::kBF16) return 0U;
       const std::uint64_t f16_bytes = (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
-      if (DecoderOf(g->gate.format) == DecoderId::kFp8ScaledSplit) {
+      if (gd == DecoderId::kFp8ScaledSplit) {
         return f16_bytes + (g->rows * (g->k >> 6U) * sizeof(float));
+      }
+      if (gd == DecoderId::kAffinePermuted) {
+        return 2U * f16_bytes;
       }
       return f16_bytes;
     }
@@ -1070,8 +1086,16 @@ class Call final : public SelectedCall {
         g && g->tmpl == Template::kVectorQ8)
       return 2 * g->batches2 * g->batches3;
     if (const auto* g = std::get_if<GluGeometry>(&geometry_);
-        g && g->tmpl == Template::kDequantGemmGlu)
+        g && g->tmpl == Template::kDequantGemmGlu) {
+      const auto gd = DecoderOf(g->gate.format);
+      if (gd == DecoderId::kNvfp4Split || gd == DecoderId::kNvfp4Atoms) {
+        return 2U * g->batches2 * g->batches3;
+      }
+      if (gd == DecoderId::kAffinePermuted) {
+        return 3U * g->batches2 * g->batches3;
+      }
       return (g->x_type == StorageType::kBF16 ? 1U : 2U) * g->batches2 * g->batches3;
+    }
     if (const auto* g = std::get_if<GluGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorGluQ8)
       return 2 * g->batches2 * g->batches3;

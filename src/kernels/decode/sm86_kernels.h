@@ -25,6 +25,10 @@ std::optional<Status> TryLaunchNvfp4Sm86VectorGlu(const Args& a, bool atoms, Str
 // DensePipe handled the NVFP4 prefill launch, or std::nullopt to fall through.
 std::optional<Status> TryLaunchNvfp4Sm86Int8Pipe(const Args& a, bool atoms, Stream stream);
 
+// Returns a Status if the sm_80..99 packed-INT8 (2xE2M1) Tensor-Core
+// DensePipe fused Gate+Up SwiGLU handled the NVFP4 prefill launch.
+std::optional<Status> TryLaunchNvfp4Sm86Int8PipeGlu(const Args& a, bool atoms, Stream stream);
+
 // Returns a Status if the sm_80..88 software E4M3 GEMV handled the launch,
 // or std::nullopt to fall through to the generic template launcher.
 std::optional<Status> TryLaunchFp8Sm86Vector(const Args& a, Stream stream);

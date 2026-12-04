@@ -5804,7 +5804,7 @@ bool LaunchAffineZpVec128For(const Args& a, std::uint32_t sms, cudaStream_t s) {
                                               1U, a);
   } else {
     if constexpr (kM == 1U) {
-      if (Blocks(a.outputs, kAffineM1Warps * 4U) >= 3U * sms) {
+      if (Blocks(a.outputs, kAffineM1Warps * 4U) >= 6U * sms) {
         return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128Kernel<kM, false, 4U, kDistinctX>,
                                                   dim3(Blocks(a.outputs, kAffineM1Warps * 4U)), 0U,
                                                   s, 1U, a);
@@ -12650,26 +12650,33 @@ __device__ __forceinline__ std::uint32_t AffineDecodePairF16Zp(std::uint32_t byt
   return out;
 }
 
-template <int kBM, int kBN, int kStages>
+template <int kBM, int kBN, int kStages, bool kDistinctX = false>
 constexpr std::uint32_t AffineDensePipeF16ZpSharedBytes() {
-  return static_cast<std::uint32_t>((kStages * kBM * kAfDenseBK * sizeof(__half)) +
+  constexpr int kAInputs = kDistinctX ? 2 : 1;
+  return static_cast<std::uint32_t>((kStages * kAInputs * kBM * kAfDenseBK * sizeof(__half)) +
                                     (kStages * kBN * kAfDenseCodeStride) +
                                     (kStages * kBN * sizeof(uint2)));
 }
 
-template <int kBM, int kBN, int kStages, bool kGlu = false>
-__global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) ? 2 : 1)
+template <int kBM, int kBN, int kStages, bool kGlu = false, bool kDistinctX = false>
+__global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2 && !kDistinctX) ? 2
+                                                                                               : 1)
     AffineDensePipeF16ZpKernel(const Args a, const std::uint32_t group_shift,
                                const std::uint64_t zero_row, const std::uint32_t l2_group) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  static_assert(!kDistinctX || kGlu);
   constexpr int kMt = (kBM / 2) / 16;
   constexpr int kNt = (kBN / 4) / 8;
+  constexpr int kAInputs = kDistinctX ? 2 : 1;
   extern __shared__ __align__(16) std::uint8_t dense_smem[];
   auto* const as_base = reinterpret_cast<__half*>(dense_smem);
-  std::uint8_t* const b_codes_base = dense_smem + (kStages * kBM * kAfDenseBK * sizeof(__half));
+  std::uint8_t* const b_codes_base =
+      dense_smem + (kStages * kAInputs * kBM * kAfDenseBK * sizeof(__half));
   auto* const b_sb_base =
       reinterpret_cast<uint2*>(b_codes_base + (kStages * kBN * kAfDenseCodeStride));
-  const auto as_stage = [&](int stage) -> __half* { return as_base + (stage * kBM * kAfDenseBK); };
+  const auto as_stage = [&](int stage, int xin = 0) -> __half* {
+    return as_base + (((stage * kAInputs) + xin) * kBM * kAfDenseBK);
+  };
   const auto bc_stage = [&](int stage) -> std::uint8_t* {
     return b_codes_base + (stage * kBN * kAfDenseCodeStride);
   };
@@ -12718,9 +12725,14 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
   const std::uint32_t arow0 = tid >> 3U;
   const std::uint32_t acol8 = tid & 7U;
   const auto* const x_f16 = static_cast<const __half*>(a.x_bf16);
+  const auto* const x2_f16 = reinterpret_cast<const __half*>(a.x2);
   const bool a_full = (m0 + static_cast<std::uint32_t>(kBM)) <= a.rows;
   const __half* const a_f16_base =
       x_f16 + (static_cast<std::uint64_t>(m0 + arow0) * a.x_stride) + (acol8 * 8U);
+  const __half* const a2_f16_base =
+      kDistinctX
+          ? (x2_f16 + (static_cast<std::uint64_t>(m0 + arow0) * a.x_stride) + (acol8 * 8U))
+          : nullptr;
   const std::uint64_t a_stride32 = static_cast<std::uint64_t>(32U) * a.x_stride;
 
   auto issue_loads = [&](std::uint32_t st, int stage) {
@@ -12740,30 +12752,36 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
     } else {
       *reinterpret_cast<uint4*>(b_dst) = make_uint4(0U, 0U, 0U, 0U);
     }
-    __half* const a_stage = as_stage(stage);
-    constexpr int kARows = kBM / 32;
-    const __half* a_src = a_f16_base + k0;
-    if (a_full) {
+    auto load_a_tile = [&](int xin, const __half* base_ptr) {
+      __half* const a_stage = as_stage(stage, xin);
+      constexpr int kARows = kBM / 32;
+      const __half* a_src = base_ptr + k0;
+      if (a_full) {
 #pragma unroll
-      for (int i = 0; i < kARows; ++i) {
-        const std::uint32_t r = arow0 + (static_cast<std::uint32_t>(i) * 32U);
-        const std::uint32_t s_c8 = acol8 ^ (r & 7U);
-        CpAsync16(a_stage + (r * kAfDenseBK) + (s_c8 * 8U), a_src);
-        a_src += a_stride32;
-      }
-    } else {
-#pragma unroll
-      for (int i = 0; i < kARows; ++i) {
-        const std::uint32_t r = arow0 + (static_cast<std::uint32_t>(i) * 32U);
-        const std::uint32_t s_c8 = acol8 ^ (r & 7U);
-        __half* const a_dst = a_stage + (r * kAfDenseBK) + (s_c8 * 8U);
-        if (m0 + r < a.rows) {
-          CpAsync16(a_dst, a_src);
-        } else {
-          *reinterpret_cast<uint4*>(a_dst) = make_uint4(0U, 0U, 0U, 0U);
+        for (int i = 0; i < kARows; ++i) {
+          const std::uint32_t r = arow0 + (static_cast<std::uint32_t>(i) * 32U);
+          const std::uint32_t s_c8 = acol8 ^ (r & 7U);
+          CpAsync16(a_stage + (r * kAfDenseBK) + (s_c8 * 8U), a_src);
+          a_src += a_stride32;
         }
-        a_src += a_stride32;
+      } else {
+#pragma unroll
+        for (int i = 0; i < kARows; ++i) {
+          const std::uint32_t r = arow0 + (static_cast<std::uint32_t>(i) * 32U);
+          const std::uint32_t s_c8 = acol8 ^ (r & 7U);
+          __half* const a_dst = a_stage + (r * kAfDenseBK) + (s_c8 * 8U);
+          if (m0 + r < a.rows) {
+            CpAsync16(a_dst, a_src);
+          } else {
+            *reinterpret_cast<uint4*>(a_dst) = make_uint4(0U, 0U, 0U, 0U);
+          }
+          a_src += a_stride32;
+        }
       }
+    };
+    load_a_tile(0, a_f16_base);
+    if constexpr (kDistinctX) {
+      load_a_tile(1, a2_f16_base);
     }
     CpAsyncCommit();
     if (half == 0U) {
@@ -12819,7 +12837,8 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
     }
 
     const int cur = static_cast<int>(st % static_cast<std::uint32_t>(kStages));
-    const __half* const a_cur = as_stage(cur);
+    const __half* const a_cur = as_stage(cur, 0);
+    const __half* const a2_cur = kDistinctX ? as_stage(cur, 1) : nullptr;
     const std::uint8_t* const bc_cur = bc_stage(cur);
     const uint2* const sb_cur = sb_stage(cur);
 
@@ -12833,7 +12852,11 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
     for (int kk = 0; kk < kAfDenseBK; kk += 16) {
       const std::uint32_t s_c8 = ((static_cast<std::uint32_t>(kk) >> 3U) + lane_c8) ^ lane_r7;
       std::uint32_t af[2][4];
+      std::uint32_t af2[2][4];
       LdMatrix4(af[0], a_cur + (a_row_base * kAfDenseBK) + (s_c8 * 8U));
+      if constexpr (kDistinctX) {
+        LdMatrix4(af2[0], a2_cur + (a_row_base * kAfDenseBK) + (s_c8 * 8U));
+      }
       const std::uint32_t boff = ((static_cast<std::uint32_t>(kk) >> 1U) + q) ^ b_swz;
       std::uint32_t b0[kNt];
       std::uint32_t b1[kNt];
@@ -12847,14 +12870,21 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
 #pragma unroll
       for (int mt = 0; mt < kMt; ++mt) {
         if (mt + 1 < kMt) {
-          LdMatrix4(af[(mt + 1) & 1],
-                    a_cur +
-                        ((a_row_base + (static_cast<std::uint32_t>(mt + 1) * 16U)) * kAfDenseBK) +
-                        (s_c8 * 8U));
+          const std::uint32_t a_off =
+              ((a_row_base + (static_cast<std::uint32_t>(mt + 1) * 16U)) * kAfDenseBK) +
+              (s_c8 * 8U);
+          LdMatrix4(af[(mt + 1) & 1], a_cur + a_off);
+          if constexpr (kDistinctX) {
+            LdMatrix4(af2[(mt + 1) & 1], a2_cur + a_off);
+          }
         }
 #pragma unroll
         for (int nt = 0; nt < kNt; ++nt) {
-          Mma<__half>(c[mt][nt], af[mt & 1], b0[nt], b1[nt]);
+          if constexpr (kDistinctX) {
+            Mma<__half>(c[mt][nt], (nt < kNt / 2) ? af[mt & 1] : af2[mt & 1], b0[nt], b1[nt]);
+          } else {
+            Mma<__half>(c[mt][nt], af[mt & 1], b0[nt], b1[nt]);
+          }
         }
       }
     }
@@ -12920,7 +12950,7 @@ __global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) 
 #endif
 }
 
-template <int kBM, int kBN, int kStages, bool kGlu = false>
+template <int kBM, int kBN, int kStages, bool kGlu = false, bool kDistinctX = false>
 bool LaunchAffineDensePipeF16ZpInst(const Args& a, std::uint32_t group_shift,
                                     std::uint64_t zero_row, cudaStream_t s) {
   static std::atomic<int> cache[16] = {};
@@ -12932,13 +12962,14 @@ bool LaunchAffineDensePipeF16ZpInst(const Args& a, std::uint32_t group_shift,
     if (v < 0) return false;
     if (v > 0) ok = true;
   }
-  constexpr std::uint32_t kSmem = AffineDensePipeF16ZpSharedBytes<kBM, kBN, kStages>();
+  constexpr std::uint32_t kSmem =
+      AffineDensePipeF16ZpSharedBytes<kBM, kBN, kStages, kDistinctX>();
   if (!ok) {
     int optin = 0;
     ok = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) ==
              cudaSuccess &&
          static_cast<std::uint32_t>(optin) >= kSmem &&
-         cudaFuncSetAttribute(AffineDensePipeF16ZpKernel<kBM, kBN, kStages, kGlu>,
+         cudaFuncSetAttribute(AffineDensePipeF16ZpKernel<kBM, kBN, kStages, kGlu, kDistinctX>,
                               cudaFuncAttributeMaxDynamicSharedMemorySize,
                               static_cast<int>(kSmem)) == cudaSuccess;
     if (device < 16) cache[device].store(ok ? 1 : -1, std::memory_order_relaxed);
@@ -12947,7 +12978,7 @@ bool LaunchAffineDensePipeF16ZpInst(const Args& a, std::uint32_t group_shift,
   if (!ok) return false;
   const dim3 grid(Blocks(a.outputs, kGlu ? (kBN / 2) : kBN), Blocks(a.rows, kBM));
   const std::uint32_t l2_group = AffineDensePipeL2Group(grid.y, kBM, a.w.k, AffineDeviceOf());
-  AffineDensePipeF16ZpKernel<kBM, kBN, kStages, kGlu>
+  AffineDensePipeF16ZpKernel<kBM, kBN, kStages, kGlu, kDistinctX>
       <<<grid, kAfDenseThreads, kSmem, s>>>(a, group_shift, zero_row, l2_group);
   return true;
 }
@@ -15344,6 +15375,16 @@ Status LaunchAffineDensePipeF16ZpGlu(const Args& a, Stream stream) {
   auto* const s = static_cast<cudaStream_t>(stream);
   const std::uint32_t group_shift = static_cast<std::uint32_t>(std::countr_zero(a.w.group));
   const std::uint64_t zero_row = (((static_cast<std::uint64_t>(a.w.k / a.w.group) * 4U) + 7U) / 8U);
+  if (a.x2 != nullptr) {
+    if ((reinterpret_cast<std::uintptr_t>(a.x2) & 15U) != 0U) {
+      return std::unexpected("dense pipe f16 zp glu: requires 16-byte aligned second F16 input");
+    }
+    if (LaunchAffineDensePipeF16ZpInst<64, kAfDenseBN, 2, true, true>(a, group_shift, zero_row,
+                                                                      s)) {
+      return Launched("llmp.decode.affine_dense_pipe_f16_zp_glu");
+    }
+    return std::unexpected("dense pipe f16 zp glu: device lacks required shared memory");
+  }
   const bool wide_m =
       (a.rows >= 512U) && (a.w.k >= 8192U) &&
       (static_cast<std::uint64_t>(Blocks(a.rows, kAfDenseBMWide)) *

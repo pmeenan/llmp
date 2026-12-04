@@ -1171,8 +1171,10 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
                           stream);
       !ok)
     return ok;
+  const std::uint32_t nvfp4_features = execution::FeaturesForArch(AffineDeviceArch());
   if ((id == DecoderId::kNvfp4Split || id == DecoderId::kNvfp4Atoms) && !f16 && p.rows >= 64U &&
-      (op->k % 64U) == 0U && AffineDeviceArch() >= 80U && AffineDeviceArch() < 100U) {
+      (op->k % 64U) == 0U && (nvfp4_features & execution::kHwFp4) == 0U &&
+      (nvfp4_features & execution::kInt8Mma) != 0U) {
     const std::uint64_t q_bytes =
         ((p.rows * static_cast<std::uint64_t>(op->k) + 255U) / 256U) * 256U;
     const std::uint64_t d_bytes = p.rows * static_cast<std::uint64_t>(op->k / 64U) * sizeof(float);
@@ -1313,10 +1315,74 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
   if (!uop) return std::unexpected(uop.error());
   const auto gd = DecoderOf(p.gate.format);
   const auto ud = DecoderOf(p.up.format);
-  if (!gd || !ud ||
-      !((*gd == DecoderId::kAffineSplit && *ud == DecoderId::kAffineSplit) ||
-        (*gd == DecoderId::kFp8ScaledSplit && *ud == DecoderId::kFp8ScaledSplit)))
-    return Refused("dequant gemm glu: split affine or pre-Ada FP8 weights only");
+  if (!gd || !ud || *gd != *ud ||
+      (*gd != DecoderId::kAffineSplit && *gd != DecoderId::kAffinePermuted &&
+       *gd != DecoderId::kFp8ScaledSplit && *gd != DecoderId::kNvfp4Split &&
+       *gd != DecoderId::kNvfp4Atoms))
+    return Refused("dequant gemm glu: split/permuted affine, FP8, or NVFP4 weights only");
+  if (*gd == DecoderId::kNvfp4Split || *gd == DecoderId::kNvfp4Atoms) {
+    if (gop->k != uop->k || (gop->k % 64U) != 0U)
+      return Refused("dequant gemm glu: NVFP4 gate and up K must match and be a multiple of 64");
+    if (p.rows == 0 || p.rows > kMaxMatrixRows || p.outputs == 0 || p.gate_first > gop->rows ||
+        p.outputs > gop->rows - p.gate_first || p.up_first > uop->rows ||
+        p.outputs > uop->rows - p.up_first)
+      return Refused("dequant gemm glu: rows or outputs out of range");
+    const std::uint32_t features = execution::FeaturesForArch(AffineDeviceArch());
+    if ((features & execution::kHwFp4) != 0U || (features & execution::kInt8Mma) == 0U ||
+        p.gate.format.params.f16_activations || p.up.format.params.f16_activations)
+      return Refused("dequant gemm glu: NVFP4 requires kInt8Mma without kHwFp4");
+    const bool bf16_in = p.x_bf16 != nullptr;
+    const bool bf16_out = p.y_bf16 != nullptr;
+    if (bf16_in) {
+      if (!Aligned(p.x_bf16, 16) || p.x_stride < gop->k || (p.x_stride % 8U) != 0U)
+        return Refused("dequant gemm glu: invalid or misaligned BF16 input");
+    } else {
+      if (p.x == nullptr || !Aligned(p.x, 16) || p.x_stride < gop->k || (p.x_stride % 4U) != 0U)
+        return Refused("dequant gemm glu: invalid or misaligned F32 input");
+    }
+    if (bf16_out) {
+      if (!Aligned(p.y_bf16, 2) || p.y_stride < p.outputs)
+        return Refused("dequant gemm glu: invalid or misaligned BF16 output");
+    } else {
+      if (p.y == nullptr || !Aligned(p.y, 4) || p.y_stride < p.outputs)
+        return Refused("dequant gemm glu: invalid or misaligned F32 output");
+    }
+    const std::uint64_t q_bytes =
+        ((p.rows * static_cast<std::uint64_t>(gop->k) + 255U) / 256U) * 256U;
+    const std::uint64_t d_bytes =
+        p.rows * static_cast<std::uint64_t>(gop->k / 64U) * sizeof(float);
+    const std::uint64_t need = q_bytes + d_bytes;
+    const void* x_span = bf16_in ? p.x_bf16 : static_cast<const void*>(p.x);
+    const std::uint64_t x_span_bytes =
+        RowSpanBytes(p.rows, p.x_stride, gop->k, bf16_in ? 2U : 4U);
+    const void* y_span = bf16_out ? p.y_bf16 : static_cast<const void*>(p.y);
+    const std::uint64_t y_span_bytes =
+        RowSpanBytes(p.rows, p.y_stride, p.outputs, bf16_out ? 2U : 4U);
+    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, x_span, x_span_bytes, y_span,
+                               y_span_bytes);
+        !ok)
+      return ok;
+    Args a;
+    a.w = *gop;
+    a.w2 = *uop;
+    a.first = static_cast<std::uint32_t>(p.gate_first);
+    a.first2 = static_cast<std::uint32_t>(p.up_first);
+    a.outputs = static_cast<std::uint32_t>(p.outputs);
+    a.rows = static_cast<std::uint32_t>(p.rows);
+    a.x = bf16_in ? nullptr : p.x;
+    a.x_bf16 = bf16_in ? p.x_bf16 : nullptr;
+    a.x_stride = p.x_stride;
+    a.y = bf16_out ? nullptr : p.y;
+    a.y_bf16 = bf16_out ? p.y_bf16 : nullptr;
+    a.y_stride = p.y_stride;
+    a.glu = static_cast<std::uint8_t>(p.glu.kind);
+    a.limit = p.glu.limit;
+    a.prepared = p.scratch;
+    a.prepared_bytes = p.scratch_bytes;
+    const bool atoms = (*gd == DecoderId::kNvfp4Atoms);
+    if (auto r = TryLaunchNvfp4Sm86Int8PipeGlu(a, atoms, stream)) return *r;
+    return Refused("dequant gemm glu: NVFP4 DensePipe GLU unsupported for this shape");
+  }
   if (*gd == DecoderId::kFp8ScaledSplit) {
     if (gop->tensor_scale != nullptr || uop->tensor_scale != nullptr)
       return Refused("dequant gemm glu: tensor-scaled weights unsupported");
@@ -1374,15 +1440,18 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
       p.outputs > gop->rows - p.gate_first || p.up_first > uop->rows ||
       p.outputs > uop->rows - p.up_first)
     return Refused("dequant gemm glu: rows or outputs out of range");
+  const bool permuted = (*gd == DecoderId::kAffinePermuted);
+  const std::uint32_t affine_features = execution::FeaturesForArch(AffineDeviceArch());
   const bool f16_zp = p.gate.format.params.f16_activations && p.up.format.params.f16_activations &&
                       AffineDensePipeF16ZpFits(*gop) && AffineDensePipeF16ZpFits(*uop) &&
-                      AffineDeviceArch() >= 80;
-  const bool bf16_bias = !p.gate.format.params.f16_activations &&
+                      (affine_features & execution::kF16Mma) != 0U;
+  const bool bf16_bias = !permuted && !p.gate.format.params.f16_activations &&
                          !p.up.format.params.f16_activations && AffineDensePipeFits(*gop) &&
-                         AffineDensePipeFits(*uop) && AffineDeviceArch() >= 80;
+                         AffineDensePipeFits(*uop) &&
+                         (affine_features & execution::kBf16Mma) != 0U;
   if (!f16_zp && !bf16_bias)
     return Refused(
-        "dequant gemm glu: requires 4-bit bias-mode BF16 or zero-point F16 affine on sm_80+");
+        "dequant gemm glu: requires 4-bit bias-mode BF16 or zero-point F16 affine on MMA GPU");
   const bool bf16_in = p.x_bf16 != nullptr;
   const bool bf16_out = p.y_bf16 != nullptr;
   if (f16_zp && (bf16_in || bf16_out))
@@ -1402,9 +1471,13 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
       return Refused("dequant gemm glu: invalid or misaligned F32 output");
   }
   const void* pipe_x_bf16 = p.x_bf16;
+  const void* pipe_x2_f16 = nullptr;
   std::uint64_t pipe_x_stride = p.x_stride;
   if (!bf16_in) {
-    const std::uint64_t need = p.rows * static_cast<std::uint64_t>(gop->k) * 2U;
+    const bool distinct_order = permuted && gop->input_order != uop->input_order;
+    const std::uint64_t one_bytes =
+        (((p.rows * static_cast<std::uint64_t>(gop->k) * 2U) + 255U) / 256U) * 256U;
+    const std::uint64_t need = distinct_order ? (2U * one_bytes) : (p.rows * gop->k * 2U);
     const std::uint64_t x_bytes = RowSpanBytes(p.rows, p.x_stride, gop->k, 4U);
     const std::uint64_t y_bytes = RowSpanBytes(p.rows, p.y_stride, p.outputs, bf16_out ? 2U : 4U);
     const void* y_span = bf16_out ? p.y_bf16 : static_cast<const void*>(p.y);
@@ -1414,12 +1487,26 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
                                         .rows = static_cast<std::uint32_t>(p.rows),
                                         .x_stride = p.x_stride,
                                         .k = gop->k,
-                                        .order = nullptr,
+                                        .order = permuted ? gop->input_order : nullptr,
                                         .out = p.scratch,
                                         .f16 = f16_zp},
                                        stream);
           !ok)
         return ok;
+      if (distinct_order) {
+        void* const second = static_cast<std::byte*>(p.scratch) + one_bytes;
+        if (auto ok = LaunchConvertInput({.x = p.x,
+                                          .rows = static_cast<std::uint32_t>(p.rows),
+                                          .x_stride = p.x_stride,
+                                          .k = gop->k,
+                                          .order = uop->input_order,
+                                          .out = second,
+                                          .f16 = f16_zp},
+                                         stream);
+            !ok)
+          return ok;
+        pipe_x2_f16 = second;
+      }
       pipe_x_bf16 = p.scratch;
       pipe_x_stride = gop->k;
     } else if (f16_zp) {
@@ -1434,6 +1521,7 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
   a.outputs = static_cast<std::uint32_t>(p.outputs);
   a.rows = static_cast<std::uint32_t>(p.rows);
   a.x = pipe_x_bf16 != nullptr ? nullptr : p.x;
+  a.x2 = static_cast<const float*>(pipe_x2_f16);
   a.x_bf16 = pipe_x_bf16;
   a.x_stride = pipe_x_stride;
   a.y = bf16_out ? nullptr : p.y;

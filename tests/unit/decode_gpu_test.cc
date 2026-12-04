@@ -4165,16 +4165,16 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
       kGroupedGluDecoders, [](DecoderId id) { return decode::GroupedVectorRows(id, 2048U) != 0; }));
   // Base 6 per decoder (minus no_mma), plus:
   // - 7 mixed GLUs + 3 Q8_0 I16 templates (= 10)
-  // - 8 dequant GEMMs + 2 dequant GEMM GLUs (affine + pre-Ada FP8) + 1 affine dequant GEMM HC-mix
+  // - 8 dequant GEMMs + 5 dequant GEMM GLUs (affine split/permuted + pre-Ada FP8 + NVFP4 split/atoms) + 1 affine dequant GEMM HC-mix
   // - 8 Q1_0/PQ2_0 Q8 dp4a templates (vector_q8, vector_glu_q8, prepare_q8_rows, prepared_q8)
   // - 16 NVFP4 W4A8/W4A4 forms (split/atoms x vector/vector_add/vector_relu2/vector_glu x int8/fp4)
-  // - 6 vector_add forms (affine.split.rows + fp8/mxfp8/nvfp4)
+  // - 7 vector_add forms (affine.split.rows + affine.permuted_split.rows + fp8/mxfp8/nvfp4)
   // - 5 vector_relu2 forms (fp8/mxfp8/nvfp4)
   // - 2 vector_multi forms (affine.split.rows, affine.permuted.rows)
   // - 4 affine .rows forms (split/permuted x vector/vector_glu) + 8 NVFP4 .rows forms
   // - 5 grouped_glu + 1 grouped_combine (affine.split) + grouped_rows + grouped_glu_rows
   // - 6 FP8 GEMM forms (when available) + 6 FP4 GEMM forms (when available)
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) - no_mma + 10 + 8 + 2 + 1 + 8 + 16 + 6 + 5 + 2 +
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) - no_mma + 10 + 8 + 5 + 1 + 8 + 16 + 7 + 5 + 2 +
                                  4 + 8 + kGroupedGluDecoders.size() + 1 + grouped_rows +
                                  grouped_glu_rows + (decode::fp8::Available() ? 6 : 0) +
                                  (decode::fp4::Available() ? 6 : 0));
@@ -10488,6 +10488,327 @@ TEST_F(DecodeGpuTest, Fp8MmaDequantGemmAndGluMatchDeclaredW8A8) {
       }
       for (std::uint64_t col = 0; col < kOut; ++col) {
         ASSERT_TRUE(std::isnan(got_glu[(2 * kOut) + col])) << "glu NaN dropped at col=" << col;
+      }
+    }
+  }
+  ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
+}
+
+// Wave 35B: GPTQ (affine.permuted_split) fused prefill SwiGLU (both shared and
+// distinct input_order) and inline-gather decode VectorAdd at M=1, 2, 4.
+TEST_F(DecodeGpuTest, PermutedSplitF16ZpDequantGemmGluAndVectorAdd) {
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const std::uint32_t features =
+      execution::FeaturesForArch(static_cast<std::uint32_t>((major * 10) + minor));
+  if ((features & execution::kF16Mma) == 0U) {
+    GTEST_SKIP() << "Requires kF16Mma";
+  }
+
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kNTotal = 192;
+  constexpr std::uint64_t kFirstRow = 8;
+  constexpr std::uint64_t kOut = 135;
+
+  HostWeight gate_host = MakeWeight(DecoderId::kAffinePermuted, kK, kNTotal, 1, rng_,
+                                    /*tensor_scale=*/false, 1, 128, 128, /*zero_point=*/true,
+                                    /*group=*/128);
+  gate_host.format.params.scale = format::AffineScale::kF16;
+  gate_host.format.params.f16_activations = true;
+  HostWeight up_distinct_host = MakeWeight(DecoderId::kAffinePermuted, kK, kNTotal, 1, rng_,
+                                           /*tensor_scale=*/false, 1, 128, 128, /*zero_point=*/true,
+                                           /*group=*/128);
+  up_distinct_host.format.params.scale = format::AffineScale::kF16;
+  up_distinct_host.format.params.f16_activations = true;
+  const auto gate = Upload(gate_host);
+  const auto up_distinct = Upload(up_distinct_host);
+
+  // Build a shared-order up weight reusing gate's input_order device buffer.
+  HostWeight up_shared_host = up_distinct_host;
+  for (std::size_t i = 0; i < up_shared_host.roles.size(); ++i) {
+    if (up_shared_host.roles[i] == PartRole::kInputOrder) {
+      for (std::size_t j = 0; j < gate_host.roles.size(); ++j) {
+        if (gate_host.roles[j] == PartRole::kInputOrder) {
+          up_shared_host.bytes[i] = gate_host.bytes[j];
+        }
+      }
+    }
+  }
+  // Re-decode expected float rows for up_shared_host via CPU reference: use
+  // distinct up's host bytes with gate's input_order by constructing a fresh
+  // Upload of up_shared_host and pointing its kInputOrder to gate's buffer.
+  const auto up_shared_upload = Upload(up_shared_host);
+  DeviceWeight up_shared;
+  up_shared.format = up_shared_upload->format;
+  up_shared.parts = up_shared_upload->parts;
+  for (auto& part : up_shared.parts) {
+    if (part.role == PartRole::kInputOrder) {
+      for (const auto& g : gate->parts) {
+        if (g.role == PartRole::kInputOrder) part = g;
+      }
+    }
+  }
+  std::vector<std::uint32_t> gate_order(kK);
+  for (std::size_t j = 0; j < gate_host.roles.size(); ++j) {
+    if (gate_host.roles[j] == PartRole::kInputOrder) {
+      std::memcpy(gate_order.data(), gate_host.bytes[j].data(), kK * sizeof(std::uint32_t));
+    }
+  }
+  std::vector<std::uint32_t> up_dist_order(kK);
+  for (std::size_t j = 0; j < up_distinct_host.roles.size(); ++j) {
+    if (up_distinct_host.roles[j] == PartRole::kInputOrder) {
+      std::memcpy(up_dist_order.data(), up_distinct_host.bytes[j].data(),
+                  kK * sizeof(std::uint32_t));
+    }
+  }
+  // Compute unpermuted row for up_shared: up_distinct_host.row(0, r)[up_dist_order[i]] is stored
+  // at column i, which up_shared maps to logical column gate_order[i].
+  auto up_shared_row = [&](std::uint64_t r) {
+    std::vector<float> out(kK, 0.0F);
+    const float* src = up_distinct->row(0, r);
+    for (std::uint64_t i = 0; i < kK; ++i) {
+      out[gate_order[i]] = src[up_dist_order[i]];
+    }
+    return out;
+  };
+
+  // 1. Fused DequantGemmGlu with both shared and distinct input_order.
+  for (const bool shared : {true, false}) {
+    for (const std::uint64_t m : {std::uint64_t{65}, std::uint64_t{192}}) {
+      SCOPED_TRACE(std::format("PermutedSplitGlu shared={} M={}", shared, m));
+      const Inputs x = MakeInputs(m, kK, rng_);
+      const std::uint64_t one_bytes = (((m * kK * 2U) + 255U) / 256U) * 256U;
+      const std::uint64_t scratch_bytes = 2U * one_bytes;
+      const Buffer scratch(scratch_bytes);
+      const Buffer y_glu(m * kOut * sizeof(float));
+      const auto st = decode::RunDequantGemmGlu(
+          {.gate = gate->weight(),
+           .gate_first = kFirstRow,
+           .up = shared ? up_shared.weight() : up_distinct->weight(),
+           .up_first = kFirstRow,
+           .outputs = kOut,
+           .glu = {.kind = ir::GluKind::kSwiGlu},
+           .x = x.device->as<float>(),
+           .rows = m,
+           .x_stride = x.stride,
+           .y = y_glu.as<float>(),
+           .y_stride = kOut,
+           .scratch = scratch.as<void>(),
+           .scratch_bytes = scratch_bytes},
+          nullptr);
+      ASSERT_TRUE(st.has_value()) << st.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got = y_glu.Get<float>();
+      for (const std::uint64_t r : {std::uint64_t{0}, std::uint64_t{17}, m - 1}) {
+        for (std::uint64_t col = 0; col < kOut; ++col) {
+          const Dot dg = DotOf(gate->row(0, kFirstRow + col), x.row(r), kK);
+          const auto ur = shared ? up_shared_row(kFirstRow + col) : std::vector<float>{};
+          const Dot du =
+              DotOf(shared ? ur.data() : up_distinct->row(0, kFirstRow + col), x.row(r), kK);
+          const double want = GluOf(ir::GluKind::kSwiGlu, dg.sum, du.sum, 0.0);
+          const double bg = Bound(dg, 0x1p-9);
+          const double bu = Bound(du, 0x1p-9);
+          const double act = GluOf(ir::GluKind::kSwiGlu, dg.sum, 1.0, 0.0);
+          const double tol = (1.5 * bg * (std::abs(du.sum) + bu)) + (std::abs(act) * bu) + 1e-2;
+          ASSERT_LE(std::abs(got[(r * kOut) + col] - want), tol)
+              << "r=" << r << " col=" << col;
+        }
+      }
+    }
+  }
+
+  // 2. Decode VectorAdd (residual fusion + inline gather) at M=1, 2, 4.
+  for (const std::uint64_t m : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}}) {
+    SCOPED_TRACE(std::format("PermutedSplitVectorAdd M={}", m));
+    const Inputs x = MakeInputs(m, kK, rng_);
+    const auto residual_host = Normal(m * kOut, rng_);
+    const Buffer residual_dev(residual_host);
+    const std::uint64_t scratch_bytes =
+        decode::AffineVectorScratch(gate->format, kK, m, /*glu=*/false);
+    const Buffer scratch(std::max<std::uint64_t>(scratch_bytes, 256U));
+    const Buffer y(m * kOut * sizeof(float));
+    const auto st = decode::RunVector({.weight = gate->weight(),
+                                       .first = kFirstRow,
+                                       .outputs = kOut,
+                                       .x = x.device->as<float>(),
+                                       .rows = m,
+                                       .x_stride = x.stride,
+                                       .y = y.as<float>(),
+                                       .y_stride = kOut,
+                                       .scratch = scratch.as<void>(),
+                                       .scratch_bytes = scratch_bytes,
+                                       .vector_path = decode::VectorPath::kAutoRows,
+                                       .c = residual_dev.as<float>(),
+                                       .c_stride = kOut},
+                                      nullptr);
+    ASSERT_TRUE(st.has_value()) << st.error();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto got = y.Get<float>();
+    for (std::uint64_t r = 0; r < m; ++r) {
+      for (std::uint64_t col = 0; col < kOut; ++col) {
+        const Dot d = DotOf(gate->row(0, kFirstRow + col), x.row(r), kK);
+        const double want = d.sum + residual_host[(r * kOut) + col];
+        ASSERT_LE(std::abs(got[(r * kOut) + col] - want), Bound(d, 0x1p-9) + 1e-4)
+            << "r=" << r << " col=" << col;
+      }
+    }
+  }
+}
+
+// Wave 35B: NVFP4 (split and scale_atoms) prefill DequantGemm and fused
+// DequantGemmGlu on non-kHwFp4 kInt8Mma/kHwFp8 GPUs (F32 and BF16 I/O).
+TEST_F(DecodeGpuTest, Nvfp4DequantGemmAndGluMatchReference) {
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const std::uint32_t features =
+      execution::FeaturesForArch(static_cast<std::uint32_t>((major * 10) + minor));
+  if ((features & execution::kHwFp4) != 0U || (features & execution::kInt8Mma) == 0U) {
+    GTEST_SKIP() << "Requires kInt8Mma without kHwFp4";
+  }
+
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kNTotal = 256;
+  constexpr std::uint64_t kFirstRow = 0;
+  constexpr std::uint64_t kOut = 135;
+
+  cublasHandle_t blas = nullptr;
+  ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
+  ASSERT_EQ(cublasSetStream(blas, nullptr), CUBLAS_STATUS_SUCCESS);
+
+  auto float_to_bf16 = [](float v) -> std::uint16_t {
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+    const std::uint32_t lsb = (bits >> 16U) & 1U;
+    return static_cast<std::uint16_t>((bits + 0x7FFFU + lsb) >> 16U);
+  };
+  auto bf16_to_float = [](std::uint16_t b) -> float {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(b) << 16U);
+  };
+
+  for (const DecoderId dec : {DecoderId::kNvfp4Atoms, DecoderId::kNvfp4Split}) {
+    const auto gate = Upload(MakeWeight(dec, kK, kNTotal, 1, rng_, /*tensor_scale=*/true));
+    const auto up = Upload(MakeWeight(dec, kK, kNTotal, 1, rng_, /*tensor_scale=*/true));
+    for (const bool bf16_io : {false, true}) {
+      for (const std::uint64_t m : {std::uint64_t{65}, std::uint64_t{192}}) {
+        SCOPED_TRACE(std::format("Nvfp4 {} bf16_io={} M={}", decode::DecoderName(dec), bf16_io, m));
+        const Inputs x = MakeInputs(m, kK, rng_);
+        std::vector<std::uint16_t> x_bf16_host;
+        std::unique_ptr<Buffer> x_bf16_dev;
+        if (bf16_io) {
+          x_bf16_host.resize(m * kK);
+          for (std::uint64_t r = 0; r < m; ++r) {
+            for (std::uint64_t c = 0; c < kK; ++c) {
+              x_bf16_host[(r * kK) + c] = float_to_bf16(x.row(r)[c]);
+            }
+          }
+          x_bf16_dev = std::make_unique<Buffer>(x_bf16_host);
+        }
+
+        const std::uint64_t gemm_scratch_bytes =
+            decode::DequantGemmScratch(kK, kOut, m, bf16_io, /*permuted=*/false);
+        const Buffer gemm_scratch(gemm_scratch_bytes);
+        const Buffer y_gemm(m * kOut * (bf16_io ? sizeof(std::uint16_t) : sizeof(float)));
+        const auto st_gemm =
+            decode::RunDequantGemm({.weight = gate->weight(),
+                                    .first = kFirstRow,
+                                    .outputs = kOut,
+                                    .x = bf16_io ? nullptr : x.device->as<float>(),
+                                    .rows = m,
+                                    .x_stride = bf16_io ? kK : x.stride,
+                                    .y = bf16_io ? nullptr : y_gemm.as<float>(),
+                                    .y_stride = kOut,
+                                    .scratch = gemm_scratch.as<void>(),
+                                    .scratch_bytes = gemm_scratch_bytes,
+                                    .x_bf16 = bf16_io ? x_bf16_dev->as<void>() : nullptr,
+                                    .y_bf16 = bf16_io ? y_gemm.as<void>() : nullptr},
+                                   blas, nullptr);
+        ASSERT_TRUE(st_gemm.has_value()) << st_gemm.error();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        double diff_sq = 0.0;
+        double want_sq = 0.0;
+        if (bf16_io) {
+          const auto got = y_gemm.Get<std::uint16_t>();
+          for (std::uint64_t r = 0; r < m; ++r) {
+            for (std::uint64_t col = 0; col < kOut; ++col) {
+              const double want = DotOf(gate->row(0, kFirstRow + col), x.row(r), kK).sum;
+              const double g = bf16_to_float(got[(r * kOut) + col]);
+              ASSERT_TRUE(std::isfinite(g));
+              diff_sq += (g - want) * (g - want);
+              want_sq += want * want;
+            }
+          }
+        } else {
+          const auto got = y_gemm.Get<float>();
+          for (std::uint64_t r = 0; r < m; ++r) {
+            for (std::uint64_t col = 0; col < kOut; ++col) {
+              const double want = DotOf(gate->row(0, kFirstRow + col), x.row(r), kK).sum;
+              const double g = got[(r * kOut) + col];
+              ASSERT_TRUE(std::isfinite(g));
+              diff_sq += (g - want) * (g - want);
+              want_sq += want * want;
+            }
+          }
+        }
+        EXPECT_LE(std::sqrt(diff_sq / std::max(want_sq, 1e-30)), 0.04);
+
+        const std::uint64_t q_bytes = (((m * kK) + 255U) / 256U) * 256U;
+        const std::uint64_t glu_scratch_bytes = q_bytes + (m * (kK / 64U) * sizeof(float));
+        const Buffer glu_scratch(glu_scratch_bytes);
+        const Buffer y_glu(m * kOut * (bf16_io ? sizeof(std::uint16_t) : sizeof(float)));
+        const auto st_glu =
+            decode::RunDequantGemmGlu({.gate = gate->weight(),
+                                       .gate_first = kFirstRow,
+                                       .up = up->weight(),
+                                       .up_first = kFirstRow,
+                                       .outputs = kOut,
+                                       .glu = {.kind = ir::GluKind::kSwiGlu},
+                                       .x = bf16_io ? nullptr : x.device->as<float>(),
+                                       .x_bf16 = bf16_io ? x_bf16_dev->as<void>() : nullptr,
+                                       .rows = m,
+                                       .x_stride = bf16_io ? kK : x.stride,
+                                       .y = bf16_io ? nullptr : y_glu.as<float>(),
+                                       .y_bf16 = bf16_io ? y_glu.as<void>() : nullptr,
+                                       .y_stride = kOut,
+                                       .scratch = glu_scratch.as<void>(),
+                                       .scratch_bytes = glu_scratch_bytes},
+                                      nullptr);
+        ASSERT_TRUE(st_glu.has_value()) << st_glu.error();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        double glu_diff_sq = 0.0;
+        double glu_want_sq = 0.0;
+        if (bf16_io) {
+          const auto got = y_glu.Get<std::uint16_t>();
+          for (std::uint64_t r = 0; r < m; ++r) {
+            for (std::uint64_t col = 0; col < kOut; ++col) {
+              const double g = DotOf(gate->row(0, kFirstRow + col), x.row(r), kK).sum;
+              const double u = DotOf(up->row(0, kFirstRow + col), x.row(r), kK).sum;
+              const double want = GluOf(ir::GluKind::kSwiGlu, g, u, 0.0);
+              const double v = bf16_to_float(got[(r * kOut) + col]);
+              ASSERT_TRUE(std::isfinite(v));
+              glu_diff_sq += (v - want) * (v - want);
+              glu_want_sq += want * want;
+            }
+          }
+        } else {
+          const auto got = y_glu.Get<float>();
+          for (std::uint64_t r = 0; r < m; ++r) {
+            for (std::uint64_t col = 0; col < kOut; ++col) {
+              const double g = DotOf(gate->row(0, kFirstRow + col), x.row(r), kK).sum;
+              const double u = DotOf(up->row(0, kFirstRow + col), x.row(r), kK).sum;
+              const double want = GluOf(ir::GluKind::kSwiGlu, g, u, 0.0);
+              const double v = got[(r * kOut) + col];
+              ASSERT_TRUE(std::isfinite(v));
+              glu_diff_sq += (v - want) * (v - want);
+              glu_want_sq += want * want;
+            }
+          }
+        }
+        EXPECT_LE(std::sqrt(glu_diff_sq / std::max(glu_want_sq, 1e-30)), 0.05);
       }
     }
   }
