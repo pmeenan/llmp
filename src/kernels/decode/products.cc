@@ -24,6 +24,7 @@
 #include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/operand.h"
+#include "kernels/decode/sm86_kernels.h"
 
 namespace llmp::kernels::decode {
 namespace {
@@ -1092,6 +1093,31 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
                           stream);
       !ok)
     return ok;
+  if ((id == DecoderId::kNvfp4Split || id == DecoderId::kNvfp4Atoms) && !f16 && p.rows >= 64U &&
+      (op->k % 64U) == 0U && AffineDeviceArch() >= 80U && AffineDeviceArch() < 100U) {
+    const std::uint64_t q_bytes =
+        ((p.rows * static_cast<std::uint64_t>(op->k) + 255U) / 256U) * 256U;
+    const std::uint64_t d_bytes = p.rows * static_cast<std::uint64_t>(op->k / 64U) * sizeof(float);
+    const std::uint64_t int8_need = q_bytes + d_bytes;
+    if (p.scratch_bytes >= int8_need && Apart(p.scratch, int8_need, x_span, x_span_bytes) &&
+        Apart(p.scratch, int8_need, y_span, y_span_bytes)) {
+      Args a;
+      a.w = *op;
+      a.first = static_cast<std::uint32_t>(p.first);
+      a.outputs = static_cast<std::uint32_t>(p.outputs);
+      a.rows = static_cast<std::uint32_t>(p.rows);
+      a.x = bf16_input ? nullptr : p.x;
+      a.x_bf16 = bf16_input ? p.x_bf16 : nullptr;
+      a.x_stride = p.x_stride;
+      a.y = bf16_output ? nullptr : p.y;
+      a.y_bf16 = bf16_output ? p.y_bf16 : nullptr;
+      a.y_stride = p.y_stride;
+      a.prepared = base;
+      if (auto r = TryLaunchNvfp4Sm86Int8Pipe(a, id == DecoderId::kNvfp4Atoms, stream)) {
+        return *r;
+      }
+    }
+  }
   if (id == DecoderId::kPq2_0Blocks && !f16 && p.rows >= 256U && (op->k % 128U) == 0U &&
       AffineDeviceArch() >= 80U) {
     const std::uint64_t q_bytes = ((p.rows * static_cast<std::uint64_t>(op->k) + 255U) / 256U) * 256U;

@@ -1292,6 +1292,18 @@ sustained-use schedule and duration.
 - [ ] Demand-paged EXL3 MoE only if claimed, with its own routed-expert
       closure, kernel, quality and performance baselines (D-052); resident
       EXL3 MoE arrives with M4's models.
+- [ ] **Discrete-GPU host-RAM MoE overflow (secondary; reopens D-082 host-RAM
+      tier, owner 2026-12-03):** after M7's Spark demand-paged MoE lands,
+      extend the routed-expert catalog and pager on discrete NVIDIA GPUs (e.g.
+      workstation 12 GB RTX 3080 Ti with 64 GB host RAM) with a pinned
+      host-RAM overflow tier for cold routed experts. Keep dense weights,
+      attention, KV cache, shared experts, and the hot expert working set
+      resident in device VMM while paging cold experts from pinned host RAM
+      over PCIe (with async prefetch/overlap; requires `iommu=pt` on Intel
+      VT-d hosts for full Gen4 ×16 ~24–26 GB/s H2D). Measure PCIe streaming vs
+      hybrid CPU execution for cold `C=1` overflow experts (where host DDR
+      bandwidth exceeds PCIe weight streaming), and validate on a >12 GB MoE
+      (e.g. `Qwen4-35B-A3B`). Not an M7 Spark exit criterion.
 - [ ] Before the first shipment, define release artifact compatibility guarantees
       using the dense and MoE evidence, in a separate decision. Development
       artifacts require no migration or backward compatibility (D-018, D-121).

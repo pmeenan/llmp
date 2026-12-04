@@ -7599,6 +7599,94 @@ TEST_F(DecodeGpuTest, Nvfp4DensePipeMatchesDequantCublas) {
   }
 }
 
+// Wave 25A: per-BK=64 INT8 NVFP4 prefill pipe on sm_80..sm_99 isolates 100x
+// channel outliers to a single 64-element block, guards tiny/subnormal amax
+// against 127/amax -> +Inf wrap-around, and propagates NaN.
+TEST_F(DecodeGpuTest, Nvfp4Sm86Int8PipeHandlesOutliersAndNan) {
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kNTotal = 144;
+  constexpr std::uint64_t kFirstRow = 3;
+  constexpr std::uint64_t kOut = 135;
+
+  cublasHandle_t blas = nullptr;
+  ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
+  ASSERT_EQ(cublasSetStream(blas, nullptr), CUBLAS_STATUS_SUCCESS);
+
+  for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+    const auto w = Upload(MakeWeight(id, kK, kNTotal, 1, rng_, /*tensor_scale=*/true, 2));
+    for (const std::uint64_t m : {std::uint64_t{65}, std::uint64_t{129}}) {
+      SCOPED_TRACE(std::format("id={} M={}", static_cast<int>(id), m));
+      Inputs x = MakeInputs(m, kK, rng_);
+      // Row 0: 100x channel outlier in block 0 (k=5); blocks 1..3 remain normal.
+      x.host[5] = 100.0F;
+      // Row 1: tiny/subnormal inputs (< 3.73e-37) that would overflow 127/amax if unguarded.
+      for (std::uint64_t j = 0; j < kK; ++j) {
+        x.host[x.stride + j] = 1e-38F;
+      }
+      // Row 2: single NaN in block 1 must propagate rather than be dropped by fmaxf.
+      x.host[(2 * x.stride) + 70] = std::numeric_limits<float>::quiet_NaN();
+      const Buffer x_dev(x.host);
+
+      const std::uint64_t scratch_bytes =
+          decode::DequantGemmScratch(kK, kOut, m, /*bf16_input=*/false);
+      const Buffer scratch(scratch_bytes);
+      const Buffer y_f32(m * kOut * sizeof(float));
+      const auto st = decode::RunDequantGemm({.weight = w->weight(),
+                                              .first = kFirstRow,
+                                              .outputs = kOut,
+                                              .x = x_dev.as<float>(),
+                                              .rows = m,
+                                              .x_stride = x.stride,
+                                              .y = y_f32.as<float>(),
+                                              .y_stride = kOut,
+                                              .scratch = scratch.as<void>(),
+                                              .scratch_bytes = scratch_bytes},
+                                             blas, nullptr);
+      ASSERT_TRUE(st.has_value()) << st.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto got = y_f32.Get<float>();
+      const double tol = Tolerance(id, true, kK);
+      // Precompute per-BK=64 amax of row 0 so the outlier bound proves block 0's
+      // 100x spike stays isolated to block 0 (blocks 1..3 keep small amax).
+      double row0_amax[kK / 64] = {};
+      for (std::uint64_t b = 0; b < kK / 64; ++b) {
+        double am = 0.0;
+        for (std::uint64_t j = 0; j < 64; ++j) {
+          am = std::max(am, static_cast<double>(std::abs(x.row(0)[(b * 64) + j])));
+        }
+        row0_amax[b] = am;
+      }
+      for (std::uint64_t col = 0; col < kOut; ++col) {
+        // Row 0 (100x outlier in block 0): bounded by per-BK=64 quantization error.
+        const Dot d0 = DotOf(w->row(0, kFirstRow + col), x.row(0), kK);
+        double blk64_bound = Bound(d0, tol);
+        for (std::uint64_t b = 0; b < kK / 64; ++b) {
+          const Dot db = DotOf(w->row(0, kFirstRow + col) + (b * 64), x.row(0) + (b * 64), 64);
+          blk64_bound += (0.5 * row0_amax[b] / 127.0) * db.wabs;
+        }
+        ASSERT_LE(std::abs(got[col] - d0.sum), blk64_bound)
+            << "outlier row mismatch at col " << col;
+        // Row 1 (tiny subnormals): finite and ~0 (no -1 int8 wrap-around).
+        const float v1 = got[kOut + col];
+        ASSERT_TRUE(std::isfinite(v1)) << "subnormal row non-finite at col " << col;
+        ASSERT_LE(std::abs(v1), 1e-6F) << "subnormal row wrapped at col " << col;
+        // Row 2 (NaN): propagates when the weight block is non-zero.
+        const Dot d2_blk = DotOf(w->row(0, kFirstRow + col) + 64, x.row(0) + 64, 64);
+        if (d2_blk.wabs > 0.0) {
+          ASSERT_TRUE(std::isnan(got[(2 * kOut) + col]))
+              << "NaN dropped at col " << col;
+        }
+        // Row 3 (normal row): tight agreement.
+        const Dot d3 = DotOf(w->row(0, kFirstRow + col), x.row(3), kK);
+        ASSERT_LE(std::abs(got[(3 * kOut) + col] - d3.sum), Bound(d3, tol))
+            << "normal row mismatch at col " << col;
+      }
+    }
+  }
+  ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
+}
+
 // Track 2V: Nvfp4GroupedPipeKernel BM=128 (pairs >= experts * 64) vs BM=64 and
 // fused kRelu2 epilogue (both F32 and BF16 output) across kNvfp4Split / kNvfp4Atoms
 // and N % 128 != 0.
