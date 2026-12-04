@@ -70,44 +70,45 @@ struct RopeStore {
 
 template <bool kHasFf>
 __global__ void RopeQuantizedStore(const __grid_constant__ RopeStore s) {
-  const std::uint64_t flat = std::uint64_t{blockIdx.x} * blockDim.x + threadIdx.x;
-  if (flat >= s.total) {
-    return;
-  }
-  auto split = fast_div_modulo(static_cast<std::uint32_t>(flat), s.blocks_per_row);
-  const std::uint32_t block = split.y;  // within the token's row
-  const std::uint32_t token = split.x;
-  split = fast_div_modulo(block, s.blocks_per_head);
-  const std::uint32_t head = split.x;
-  const int first = static_cast<int>(split.y) * kv::kBlockValues;  // channel within the head
-  const float* x = s.x + head * s.x_head_stride + token * s.x_token_stride;
-  const int half_dims = s.n_dims / 2;
-  float values[kv::kBlockValues];
-#pragma unroll
-  for (int j = 0; j < kv::kBlockValues; ++j) {
-    const int channel = first + j;
+  ggml_cuda_pdl_sync();
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const std::uint32_t warps_per_cta = blockDim.x >> 5;
+  const std::uint64_t flat = std::uint64_t{blockIdx.x} * warps_per_cta + warp;
+  if (flat < s.total) {
+    auto split = fast_div_modulo(static_cast<std::uint32_t>(flat), s.blocks_per_row);
+    const std::uint32_t block = split.y;  // within the token's row
+    const std::uint32_t token = split.x;
+    split = fast_div_modulo(block, s.blocks_per_head);
+    const std::uint32_t head = split.x;
+    const int first = static_cast<int>(split.y) * kv::kBlockValues;  // channel within the head
+    const float* x = s.x + head * s.x_head_stride + token * s.x_token_stride;
+    const int half_dims = s.n_dims / 2;
+    const int channel = first + lane;
+    float value;
     if (channel >= s.n_dims) {
-      values[j] = x[channel];
-      continue;
+      value = x[channel];
+    } else {
+      const int pair = channel < half_dims ? channel : channel - half_dims;
+      // rope_neox's i0 (n_offs is 0): the pair's even index.
+      const int iw = 2 * pair;
+      const float freq_factor = kHasFf ? s.freq_factors[iw / 2] : 1.0f;
+      float cos_theta;
+      float sin_theta;
+      const float theta_base = s.pos[token] * powf(s.theta_scale, iw / 2.0f);
+      RopeYarn(theta_base / freq_factor, s.freq_scale, s.corr_dims, iw, s.ext_factor,
+               s.attn_factor, cos_theta, sin_theta);
+      const float x0 = x[pair];
+      const float x1 = x[pair + half_dims];
+      value =
+          channel < half_dims ? x0 * cos_theta - x1 * sin_theta : x0 * sin_theta + x1 * cos_theta;
     }
-    const int pair = channel < half_dims ? channel : channel - half_dims;
-    // rope_neox's i0 (n_offs is 0): the pair's even index.
-    const int iw = 2 * pair;
-    const float freq_factor = kHasFf ? s.freq_factors[iw / 2] : 1.0f;
-    float cos_theta;
-    float sin_theta;
-    const float theta_base = s.pos[token] * powf(s.theta_scale, iw / 2.0f);
-    RopeYarn(theta_base / freq_factor, s.freq_scale, s.corr_dims, iw, s.ext_factor, s.attn_factor,
-             cos_theta, sin_theta);
-    const float x0 = x[pair];
-    const float x1 = x[pair + half_dims];
-    values[j] =
-        channel < half_dims ? x0 * cos_theta - x1 * sin_theta : x0 * sin_theta + x1 * cos_theta;
+    const std::uint64_t block_bytes =
+        s.type == GGML_TYPE_Q8_0 ? sizeof(block_q8_0) : sizeof(block_q4_0);
+    char* destination = s.destination + s.ids[token] * s.destination_row + block * block_bytes;
+    kv::StoreBlockWarp(s.type, value, destination, lane);
   }
-  const std::uint64_t block_bytes =
-      s.type == GGML_TYPE_Q8_0 ? sizeof(block_q8_0) : sizeof(block_q4_0);
-  char* destination = s.destination + s.ids[token] * s.destination_row + block * block_bytes;
-  kv::StoreBlock(s.type, values, destination);
+  ggml_cuda_pdl_lc();
 }
 
 }  // namespace
@@ -144,10 +145,13 @@ std::expected<void, KernelFailure> RopeSetRowsQuant(LaunchContext& launch, ggml_
   const bool has_ff = described->has_frequency_factors;
   return launch.Run(base::Bytes(described->pool_bytes),
                     [s, blocks, threads, shared, has_ff](ggml_backend_cuda_context& context) {
+                      const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(threads),
+                                                              std::size_t{shared},
+                                                              context.stream());
                       if (has_ff) {
-                        RopeQuantizedStore<true><<<blocks, threads, shared, context.stream()>>>(s);
+                        ggml_cuda_kernel_launch(RopeQuantizedStore<true>, lp, s);
                       } else {
-                        RopeQuantizedStore<false><<<blocks, threads, shared, context.stream()>>>(s);
+                        ggml_cuda_kernel_launch(RopeQuantizedStore<false>, lp, s);
                       }
                     });
 }

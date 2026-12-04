@@ -919,12 +919,19 @@ struct AttentionCase {
 };
 
 TEST_F(KvQuantTest, AttentionMatchesTheReferenceExecutorAtDecodeAndPrefillShapes) {
-  const std::array<AttentionCase, 21> cases = {{
+  const std::array<AttentionCase, 27> cases = {{
       {.head = 128, .heads = 14, .kv_heads = 2, .rows = 1, .cells = 512},
       {.head = 128, .heads = 4, .kv_heads = 2, .rows = 2, .cells = 512, .softcap = 30.0f},
       {.head = 128, .heads = 14, .kv_heads = 2, .rows = 33, .cells = 768},
       {.head = 128, .heads = 2, .kv_heads = 2, .rows = 1025, .cells = 1280},
       {.head = 128, .heads = 2, .kv_heads = 2, .rows = 1, .cells = 256},
+      // Long-context GQA >= 3 decode (exercises GQA-packed split-K MMA decode + combine).
+      {.head = 128, .heads = 14, .kv_heads = 2, .rows = 1, .cells = 1024},
+      {.head = 128, .heads = 16, .kv_heads = 4, .rows = 4, .cells = 1024},
+      {.head = 128, .heads = 14, .kv_heads = 2, .rows = 2, .cells = 1024, .softcap = 30.0f},
+      {.head = 128, .heads = 8, .kv_heads = 2, .rows = 1, .cells = 1024, .outlier = 24.0f},
+      {.head = 64, .heads = 14, .kv_heads = 2, .rows = 1, .cells = 1024},
+      {.head = 64, .heads = 16, .kv_heads = 2, .rows = 2, .cells = 1024, .outlier = 24.0f},
       {.head = 64, .heads = 14, .kv_heads = 2, .rows = 1, .cells = 512},
       // No GQA; and from 1,024 odd rows, the pre-pass reading a padding row.
       {.head = 64, .heads = 2, .kv_heads = 2, .rows = 1, .cells = 256},
@@ -1169,6 +1176,20 @@ TEST_F(KvQuantTest, BlockDecodeEqualsTheReferenceDecodeExactly) {
           if (ggml_fp16_to_fp32(bits[i]) != rounded) ++differ_ggml;
         }
         EXPECT_EQ(differ_ggml, 0U);
+      }
+
+      // Also exercise the 2-byte-aligned (non-8-byte-aligned) fallback path.
+      {
+        const std::size_t bytes = ggml_nbytes(destination);
+        const std::uint64_t unaligned_addr = Allocate(bytes + 2) + 2;
+        auto* unaligned_dst =
+            ggml_new_tensor_3d(c(), GGML_TYPE_F16, dc.head, dc.kv_heads, dc.cells);
+        TensorArena::Bind(unaligned_dst, unaligned_addr);
+        auto* unaligned_node = ggml_cpy(c(), view, unaligned_dst);
+        TensorArena::Bind(unaligned_node, unaligned_addr);
+        ASSERT_TRUE(kg::CheckKvDecodeF16(unaligned_node));
+        Launched(kg::KvDecodeF16(launch(), unaligned_node), "the unaligned block decode");
+        EXPECT_EQ(Download<ggml_fp16_t>(unaligned_dst), bits);
       }
 
       // A view skipping a KV head between cells is not contiguous.

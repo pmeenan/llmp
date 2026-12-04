@@ -328,8 +328,11 @@ std::expected<QuantStoreLaunchRecipe, KernelFailure> DescribeSetRowsQuantLaunch(
     member.index_bytes = static_cast<std::uint8_t>(id_size);
     maximum = std::max(maximum, member.total_blocks);
   }
+  // One warp (32 lanes) quantizes one 32-value block; kQuantStoreThreads / 32
+  // blocks per CTA.
+  const std::uint64_t blocks_per_cta = recipe.block_x / 32;
   recipe.grid_x =
-      static_cast<std::uint32_t>((std::uint64_t{maximum} + recipe.block_x - 1) / recipe.block_x);
+      static_cast<std::uint32_t>((std::uint64_t{maximum} + blocks_per_cta - 1) / blocks_per_cta);
   return recipe;
 }
 
@@ -406,7 +409,8 @@ std::expected<RopeQuantStoreLaunchRecipe, KernelFailure> DescribeRopeSetRowsQuan
     return Rejected("quantized RoPE store geometry fits the kernel's integer descriptors");
   recipe.blocks_per_row = static_cast<std::uint32_t>(per_row);
   recipe.total_blocks = static_cast<std::uint32_t>(total);
-  recipe.grid_x = static_cast<std::uint32_t>((total + recipe.block_x - 1) / recipe.block_x);
+  const std::uint64_t blocks_per_cta = recipe.block_x / 32;
+  recipe.grid_x = static_cast<std::uint32_t>((total + blocks_per_cta - 1) / blocks_per_cta);
   recipe.n_dims = rope->op_params[1];
   const int n_ctx_orig = rope->op_params[4];
   float freq_base = 0;
