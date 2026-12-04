@@ -182,11 +182,15 @@ struct DeviceFacts {
   std::array<char, 256> name{};
   // Lowercase hex device UUID (null-terminated; empty when unavailable).
   std::array<char, 40> uuid{};
+  bool f16_mma = false;
   bool bf16_mma = false;
   bool int8_mma = false;
   bool fp8_mma = false;
   bool fp4_mma = false;
   bool block_scaled_mma = false;
+  bool clusters = false;
+  bool pdl = false;
+  bool tma = false;
   // Its memory is the host's (an integrated GPU, the GB10's: one physical
   // budget, D-004), not a separate device memory (a discrete GPU, D-082).
   bool unified = false;

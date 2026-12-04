@@ -1870,9 +1870,7 @@ TEST_F(Qwen38FusedTest, PlansPickFusedOpsOnlyWhenEnabledAndSupported) {
   }
   const pl::DeviceFacts device{.device_class = "sm_121",
                                .arch = 121,
-                               .features = llmp::execution::kBf16Mma | llmp::execution::kInt8Mma |
-                                           llmp::execution::kFp8Mma | llmp::execution::kFp4Mma |
-                                           llmp::execution::kBlockScaledMma};
+                               .features = llmp::execution::FeaturesForArch(121)};
   const auto count_in = [&](std::span<const std::string_view> disabled,
                             std::string_view implementation) -> std::size_t {
     pl::Policy policy;

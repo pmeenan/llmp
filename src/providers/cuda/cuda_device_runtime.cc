@@ -177,11 +177,15 @@ std::expected<DeviceFacts, DeviceStatus> QueryDeviceFacts(int ordinal) {
   // Instruction families of the queried compute capability. Physical support
   // is independent of whether this build contains SASS for that device.
   const int arch = (major * 10) + minor;
+  facts.f16_mma = arch >= 80;
   facts.bf16_mma = arch >= 80;
   facts.int8_mma = arch >= 75;
-  facts.fp8_mma = arch == 89 || arch == 90 || major == 10 || major == 12;
-  facts.fp4_mma = major == 10 || major == 12;
+  facts.fp8_mma = arch >= 89;
+  facts.fp4_mma = arch >= 100;
   facts.block_scaled_mma = facts.fp4_mma;
+  facts.clusters = arch >= 90;
+  facts.pdl = arch >= 90;
+  facts.tma = arch >= 90;
   return facts;
 }
 

@@ -304,15 +304,18 @@ TEST_F(Fp4GemmTest, DeclaredForSm121Only) {
     ASSERT_EQ(at != all.end(), fp4::Available());
     if (at == all.end()) continue;
     const auto& c = *at->capability;
-    EXPECT_EQ(c.device.min_arch, 121U);
-    EXPECT_EQ(c.device.max_arch, 121U);
+    EXPECT_EQ(c.device.min_arch, 0U);
+    EXPECT_EQ(c.device.max_arch, 0xFFFFFFFFU);
+    EXPECT_EQ(c.device.needs,
+              llmp::execution::kHwFp4 | llmp::execution::kBlockScaledMma | llmp::execution::kTma);
     EXPECT_FALSE(c.row_invariant);
     if (name.find("add") != std::string_view::npos)
       EXPECT_EQ(c.shape.min_rows, decode::kFp4AddMinRows);
     if (name.find("glu") != std::string_view::npos)
       EXPECT_EQ(c.shape.min_rows, decode::kFp4GluMinRows);
     const auto arch = static_cast<std::uint32_t>(Arch());
-    EXPECT_EQ(arch >= c.device.min_arch && arch <= c.device.max_arch, arch == 121U)
+    const std::uint32_t features = llmp::execution::FeaturesForArch(arch);
+    EXPECT_EQ((features & c.device.needs) == c.device.needs, arch >= 100U)
         << "admits sm_" << arch;
   }
 }
@@ -343,7 +346,7 @@ bool Accepts(std::string_view name, std::uint64_t k, std::uint64_t rows) {
       .k = k,
       .n = 5120,
       .arch = 121,
-      .features = llmp::execution::kFp4Mma | llmp::execution::kBlockScaledMma};
+      .features = llmp::execution::FeaturesForArch(121)};
   q.policy.options = std::span<const std::string_view>(named);
   return at->capability->accepts(q);
 }

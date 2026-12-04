@@ -172,7 +172,7 @@ void ExpectMatMulCandidates(const ex::Registry& registry, const TensorFormat& f,
         .k = k,
         .n = n,
         .arch = 121,  // GB10 DGX Spark (sm_121)
-        .features = ex::kBf16Mma,
+        .features = ex::FeaturesForArch(121),
     };
 #if !defined(LLMP_HAS_CUDA_KERNEL_MODULES)
     if (f.encoding == Encoding::kQ1_0 || f.encoding == Encoding::kIQ1_M) {

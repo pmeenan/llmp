@@ -98,6 +98,7 @@ std::string CapabilityText(const Capability& c) {
       static_cast<int>(c.expansion), c.lossy, c.row_invariant, c.capturable, c.group, c.priority);
   // Added only when set, so that the identities of capabilities without
   // them are unchanged.
+  if (c.device.forbids != 0U) text += std::format("; forbids {}", c.device.forbids);
   if (c.needs_state_span) text += "; needs contiguous state span";
   if (c.expands) text += "; concrete expansion predicate";
   if (c.fusion_needs_measurement) text += "; automatic fusion requires measurement";
@@ -134,7 +135,8 @@ bool ValidCapability(const Capability& c) {
                           c.rung == Rung::kBf16Decode || c.rung == Rung::kPrimitive;
   if (!known_rung || static_cast<std::uint8_t>(c.expansion) > 2 ||
       (!c.group.empty() && !ValidName(c.group)) || c.shape.min_rows > c.shape.max_rows ||
-      c.shape.k_multiple == 0 || c.shape.n_multiple == 0 || c.device.min_arch > c.device.max_arch) {
+      c.shape.k_multiple == 0 || c.shape.n_multiple == 0 || c.device.min_arch > c.device.max_arch ||
+      (c.device.needs & c.device.forbids) != 0U) {
     return false;
   }
   for (std::size_t i = 0; i < c.operands.size(); ++i) {
@@ -183,7 +185,7 @@ bool Computes(const Capability& c, const CapabilityQuery& q) {
     return false;
   }
   if (q.arch < c.device.min_arch || q.arch > c.device.max_arch ||
-      (q.features & c.device.needs) != c.device.needs) {
+      (q.features & c.device.needs) != c.device.needs || (q.features & c.device.forbids) != 0U) {
     return false;
   }
   if (q.rows < c.shape.min_rows || q.rows > c.shape.max_rows || q.k % c.shape.k_multiple != 0 ||

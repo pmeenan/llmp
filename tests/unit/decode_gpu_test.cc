@@ -4194,7 +4194,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
     if (bound->tmpl == decode::Template::kPrepareFp8Rows) {
       EXPECT_EQ(bound->gate, DecoderId::kFp8ScaledSplit);
       EXPECT_EQ(impl.capability->shape.min_rows, decode::kFp8GemmMinRows);
-      EXPECT_EQ(impl.capability->device.min_arch, 121U);
+      EXPECT_EQ(impl.capability->device.min_arch, 0U);
+      EXPECT_EQ(impl.capability->device.needs, execution::kHwFp8 | execution::kTma);
       EXPECT_FALSE(impl.capability->row_invariant);
     }
     // NV4P: the W4A4 GEMM's forms, the native rung of llmp.nvfp4.gemm.cutlass
@@ -4207,7 +4208,9 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
                           bound->tmpl == decode::Template::kRmsNormPrepareFp4;
     if (fp4_form) {
       EXPECT_EQ(bound->gate, DecoderId::kNvfp4Atoms);
-      EXPECT_EQ(impl.capability->device.min_arch, 121U);
+      EXPECT_EQ(impl.capability->device.min_arch, 0U);
+      EXPECT_EQ(impl.capability->device.needs,
+                execution::kHwFp4 | execution::kBlockScaledMma | execution::kTma);
       EXPECT_FALSE(impl.capability->row_invariant);
       if (bound->tmpl == decode::Template::kFp4GemmAdd) {
         EXPECT_EQ(impl.capability->shape.min_rows, decode::kFp4AddMinRows);
@@ -4229,7 +4232,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
                     ? decode::kFp8GemmMinRows
                     : (bound->tmpl == decode::Template::kFp8GemmAdd ? decode::kFp8AddMinRows
                                                                     : decode::kFp8FusedMinRows));
-      EXPECT_EQ(impl.capability->device.min_arch, 121U);
+      EXPECT_EQ(impl.capability->device.min_arch, 0U);
+      EXPECT_EQ(impl.capability->device.needs, execution::kHwFp8 | execution::kTma);
       EXPECT_FALSE(impl.capability->row_invariant);
     }
     // The tiles by rows (DevThresh): affine vector templates only, and the
@@ -4250,8 +4254,10 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
                     bound->tmpl == decode::Template::kVectorRelu2 ||
                     bound->tmpl == decode::Template::kVectorMulti);
         if (nvfp4_rows) {
-          EXPECT_EQ(impl.capability->device.min_arch, 80U);
-          EXPECT_EQ(impl.capability->device.max_arch, 89U);
+          EXPECT_EQ(impl.capability->device.min_arch, 0U);
+          EXPECT_EQ(impl.capability->device.max_arch, 0xFFFFFFFFU);
+          EXPECT_NE(impl.capability->device.needs & execution::kF16Mma, 0U);
+          EXPECT_NE(impl.capability->device.forbids & execution::kHwFp4, 0U);
           EXPECT_EQ(impl.capability->shape.min_rows, 2U);
         }
       }
@@ -6456,11 +6462,12 @@ TEST_F(DecodeGpuTest, Fp8GemmMatchesTheDeclaredW8A8Product) {
   });
   ASSERT_EQ(declared != all.end(), decode::fp8::Available());
   if (arch_ != 121) {
-    // Declared where the build has sm_121a SASS, but no other device takes it.
-    if (declared != all.end())
-      EXPECT_TRUE(arch_ < declared->capability->device.min_arch ||
-                  arch_ > declared->capability->device.max_arch)
+    // Declared where the build has sm_121a SASS, gated by capability flags.
+    if (declared != all.end()) {
+      const std::uint32_t needs = declared->capability->device.needs;
+      EXPECT_NE(execution::FeaturesForArch(static_cast<std::uint32_t>(arch_)) & needs, needs)
           << "fp8_gemm admits sm_" << arch_;
+    }
     GTEST_SKIP() << "the FP8 GEMM is sm_121a's";
   }
   ASSERT_TRUE(declared != all.end());

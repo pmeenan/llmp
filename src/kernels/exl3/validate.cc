@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "execution/registry.h"
+
 namespace llmp::kernels::exl3 {
 namespace {
 
@@ -846,7 +848,9 @@ namespace {
 constexpr std::uint64_t kSmallestMeasured = std::uint64_t{896} * 896;
 constexpr std::uint64_t kMiddleMeasured = std::uint64_t{4864} * 896;
 constexpr std::uint64_t kLargestMeasured = std::uint64_t{4096} * 14336;
-bool MeasuredDevice(std::uint32_t arch) { return arch == 86 || arch == 121; }
+bool HasF16MmaDevice(std::uint32_t arch) {
+  return (execution::FeaturesForArch(arch) & execution::kF16Mma) != 0U;
+}
 // Every crossover a device declares, one per size class (upstream's last).
 std::array<ReconstructCrossover, 4> DeviceCrossovers(std::uint32_t arch) {
   return {DeviceCrossover(arch, kSmallestMeasured, 1), DeviceCrossover(arch, kMiddleMeasured, 1),
@@ -855,7 +859,7 @@ std::array<ReconstructCrossover, 4> DeviceCrossovers(std::uint32_t arch) {
 }  // namespace
 
 ReconstructCrossover DeviceCrossover(std::uint32_t arch, std::uint64_t k, std::uint64_t n) {
-  if (!MeasuredDevice(arch)) return {};
+  if (!HasF16MmaDevice(arch)) return {};
   const std::uint64_t values = k * n;
   if (values < kSmallestMeasured || values > kLargestMeasured) return {};
   // Each class ends at its largest measured size, so an unmeasured size
@@ -866,8 +870,10 @@ ReconstructCrossover DeviceCrossover(std::uint32_t arch, std::uint64_t k, std::u
   } else if (values <= kMiddleMeasured) {
     rows = 192;
   }
-  // The GB10's one unfused range: the smallest class to 128 rows.
-  if (arch == 121 && rows == 64) return {.reconstruct = 64, .fused = 129};
+  // Blackwell-class (kHwFp4) unfused range: the smallest class to 128 rows.
+  if ((execution::FeaturesForArch(arch) & execution::kHwFp4) != 0U && rows == 64) {
+    return {.reconstruct = 64, .fused = 129};
+  }
   return {.reconstruct = rows, .fused = rows};
 }
 

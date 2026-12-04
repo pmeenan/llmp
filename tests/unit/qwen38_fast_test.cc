@@ -542,9 +542,7 @@ class Qwen38FastTest : public ::testing::Test {
     }
     const pl::DeviceFacts device{.device_class = "sm_121",
                                  .arch = 121,
-                                 .features = llmp::execution::kBf16Mma | llmp::execution::kInt8Mma |
-                                             llmp::execution::kFp8Mma | llmp::execution::kFp4Mma |
-                                             llmp::execution::kBlockScaledMma};
+                                 .features = llmp::execution::FeaturesForArch(121)};
     pl::Canonicalize(policy);
     auto plan = pl::Plan(step->graph.Clone(), *registry_, device, policy,
                          {.staged = staged,
@@ -659,9 +657,7 @@ class Qwen38FastTest : public ::testing::Test {
         const pl::DeviceFacts device{
             .device_class = "sm_121",
             .arch = 121,
-            .features = llmp::execution::kBf16Mma | llmp::execution::kInt8Mma |
-                        llmp::execution::kFp8Mma | llmp::execution::kFp4Mma |
-                        llmp::execution::kBlockScaledMma};
+            .features = llmp::execution::FeaturesForArch(121)};
         auto plan = pl::Plan(step.graph.Clone(), *registry_, device, policy,
                              {.staged = staged, .written = &kg::WrittenBytes});
         EXPECT_TRUE(plan) << (plan ? "" : plan.error().detail);
@@ -737,10 +733,7 @@ class Qwen38FastTest : public ::testing::Test {
       }
       const pl::DeviceFacts device{.device_class = "sm_121",
                                    .arch = 121,
-                                   .features = llmp::execution::kBf16Mma |
-                                               llmp::execution::kInt8Mma |
-                                               llmp::execution::kFp8Mma | llmp::execution::kFp4Mma |
-                                               llmp::execution::kBlockScaledMma};
+                                   .features = llmp::execution::FeaturesForArch(121)};
       pl::Policy p = policy;
       pl::Canonicalize(p);
       auto plan = pl::Plan(step.graph.Clone(), *registry_, device, p,
@@ -950,9 +943,7 @@ TEST_F(Qwen38FastTest, Mxfp8GemmAddResidualEpilogue) {
     ASSERT_TRUE(graph);
     const pl::DeviceFacts device{.device_class = "sm_121",
                                  .arch = 121,
-                                 .features = llmp::execution::kBf16Mma | llmp::execution::kInt8Mma |
-                                             llmp::execution::kFp8Mma | llmp::execution::kFp4Mma |
-                                             llmp::execution::kBlockScaledMma};
+                                 .features = llmp::execution::FeaturesForArch(121)};
     const pl::Policy policy = FastPolicy();
     const std::vector<ir::TensorId> staged{x, res};
     auto plan = pl::Plan(graph->Clone(), *registry_, device, policy,
@@ -2716,10 +2707,7 @@ TEST_F(Qwen38FastTest, LoweredConvertReadsStridedCacheViewsWithoutChangingStorag
       const std::vector staged{cache};
       const pl::DeviceFacts device{.device_class = "sm_121",
                                    .arch = 121,
-                                   .features = llmp::execution::kBf16Mma |
-                                               llmp::execution::kInt8Mma |
-                                               llmp::execution::kFp8Mma | llmp::execution::kFp4Mma |
-                                               llmp::execution::kBlockScaledMma};
+                                   .features = llmp::execution::FeaturesForArch(121)};
       auto plan =
           pl::Plan(graph->Clone(), *registry_, device, {},
                    {.staged = staged, .written = &kg::WrittenBytes, .within = &kg::WithinRoot});
@@ -3004,10 +2992,7 @@ TEST_F(Qwen38FastTest, QsaStreamingSelectedPlansPreserveMeansRotationAndReplay) 
           .segments = {{.rows = rows, .past = past, .read_cells = cells, .outputs = rows}}};
       const pl::DeviceFacts device{.device_class = "sm_121",
                                    .arch = 121,
-                                   .features = llmp::execution::kBf16Mma |
-                                               llmp::execution::kInt8Mma |
-                                               llmp::execution::kFp8Mma | llmp::execution::kFp4Mma |
-                                               llmp::execution::kBlockScaledMma};
+                                   .features = llmp::execution::FeaturesForArch(121)};
       auto plan = pl::Plan(step.graph.Clone(), *registry_, device, {},
                            {.staged = staged,
                             .written = &kg::WrittenBytes,

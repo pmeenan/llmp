@@ -266,7 +266,10 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
   if (w != nullptr) {
     if (w->encoding == Encoding::kFp8Scaled) {
-      if (q.arch < 80 || q.arch >= 89 || !Fp8Sm86DequantPipeFits(*w)) return false;
+      if ((q.features & execution::kF16Mma) == 0U || (q.features & execution::kHwFp8) != 0U ||
+          !Fp8Sm86DequantPipeFits(*w)) {
+        return false;
+      }
     }
     const bool nvfp4_split_or_atoms =
         w->encoding == Encoding::kNvfp4 &&
@@ -332,8 +335,9 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
   const bool is_f16_zp_pipe =
       q.rows >= 64 && q.rows <= 1024 && f16_zp_pipe(*gate) && f16_zp_pipe(*up);
   const bool is_fp8_sm86_pipe =
-      q.arch >= 80 && q.arch < 89 && q.rows >= kDequantGemmMinRows &&
-      Fp8Sm86DequantPipeFits(*gate) && Fp8Sm86DequantPipeFits(*up) &&
+      (q.features & execution::kF16Mma) != 0U && (q.features & execution::kHwFp8) == 0U &&
+      q.rows >= kDequantGemmMinRows && Fp8Sm86DequantPipeFits(*gate) &&
+      Fp8Sm86DequantPipeFits(*up) &&
       gate->params.block_rows == up->params.block_rows &&
       gate->params.block_cols == up->params.block_cols && gate->stacked == up->stacked;
   if (!is_bf16_pipe && !is_f16_zp_pipe && !is_fp8_sm86_pipe) return false;
@@ -2018,9 +2022,7 @@ Implementation Declaration(const Declared& d) {
       c.shape.max_rows = kMaxMatrixRows;
       c.shape.k_multiple = fp8::kGroup;
       c.shape.n_multiple = 16;
-      c.device.min_arch = 121;
-      c.device.max_arch = 121;
-      c.device.needs = execution::kFp8Mma;
+      c.device.needs = execution::kHwFp8 | execution::kTma;
       c.expansion = execution::Expansion::kTransientWorkspace;
       c.row_invariant = false;
       c.priority = 5;
@@ -2041,9 +2043,7 @@ Implementation Declaration(const Declared& d) {
       c.shape.max_rows = kMaxMatrixRows;
       c.shape.k_multiple = fp8::kGroup;
       c.shape.n_multiple = 16;
-      c.device.min_arch = 121;
-      c.device.max_arch = 121;
-      c.device.needs = execution::kFp8Mma;
+      c.device.needs = execution::kHwFp8 | execution::kTma;
       c.expansion = execution::Expansion::kTransientWorkspace;
       c.row_invariant = false;
       c.priority = 5;
@@ -2071,9 +2071,7 @@ Implementation Declaration(const Declared& d) {
       c.shape.min_rows = kFp8GemmMinRows;
       c.shape.max_rows = kMaxMatrixRows;
       c.shape.k_multiple = fp8::kGroup;
-      c.device.min_arch = 121;
-      c.device.max_arch = 121;
-      c.device.needs = execution::kFp8Mma;
+      c.device.needs = execution::kHwFp8 | execution::kTma;
       c.row_invariant = false;
       c.priority = 5;
       break;
@@ -2129,9 +2127,7 @@ Implementation Declaration(const Declared& d) {
           d.bound.tmpl != Template::kRmsNormPrepareFp4) {
         c.shape.n_multiple = 4;
       }
-      c.device.min_arch = 121;
-      c.device.max_arch = 121;
-      c.device.needs = execution::kFp4Mma | execution::kBlockScaledMma;
+      c.device.needs = execution::kHwFp4 | execution::kBlockScaledMma | execution::kTma;
       // The native rung of the GEMM it outranks (the weight's own FP4 codes
       // on FP4 tensor cores, nothing decoded), one priority above it (the
       // ggml family's 4 plus its native-product 8: capabilities.cc), so it
@@ -2230,8 +2226,8 @@ Implementation Declaration(const Declared& d) {
     if ((d.bound.gate == DecoderId::kNvfp4Split || d.bound.gate == DecoderId::kNvfp4Atoms) &&
         (d.bound.tmpl == Template::kVector || d.bound.tmpl == Template::kVectorGlu ||
          d.bound.tmpl == Template::kVectorAdd || d.bound.tmpl == Template::kVectorRelu2)) {
-      c.device.min_arch = 80;
-      c.device.max_arch = 89;
+      c.device.needs |= execution::kF16Mma;
+      c.device.forbids |= execution::kHwFp4;
       c.shape.min_rows = 2;
     }
   }

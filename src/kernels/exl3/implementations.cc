@@ -297,7 +297,7 @@ std::optional<execution::Capability> CapabilityOf(Path path) {
   execution::Capability c;
   c.op = ir::Primitive(ir::Op::kMatMul);
   c.operands = kLinearRules;
-  c.device.min_arch = 80;  // mma.sync m16n8k16 F16, cp.async, ldmatrix
+  c.device.needs = execution::kF16Mma;  // mma.sync m16n8k16 F16, cp.async, ldmatrix
   c.shape = {.min_rows = 1,
              .max_rows = static_cast<std::uint64_t>(kMaxRows),
              .k_multiple = static_cast<std::uint64_t>(kHadamardBlock),
@@ -321,8 +321,6 @@ std::optional<execution::Capability> CapabilityOf(Path path) {
       return c;
     case Path::kReconstruct:
     case Path::kReconstructFused:
-      c.device.min_arch = 121;
-      c.device.max_arch = 121;
       c.expansion = execution::Expansion::kTransientWorkspace;
       // Only for the shapes exl3-recon-pin.json pins (the GEMM refuses
       // any other): the planner drops it elsewhere.

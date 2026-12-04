@@ -1022,11 +1022,15 @@ std::expected<std::unique_ptr<GgmlBackend>, std::string> GgmlBackend::Create(
   // GB10); the planner's is CUDA's major · 10 + minor.
   const std::uint32_t arch = facts->architecture / 10;
   std::uint32_t features = 0;
+  if (facts->f16_mma) features |= execution::kF16Mma;
   if (facts->bf16_mma) features |= execution::kBf16Mma;
   if (facts->int8_mma) features |= execution::kInt8Mma;
-  if (facts->fp8_mma) features |= execution::kFp8Mma;
-  if (facts->fp4_mma) features |= execution::kFp4Mma;
+  if (facts->fp8_mma) features |= execution::kHwFp8;
+  if (facts->fp4_mma) features |= execution::kHwFp4;
   if (facts->block_scaled_mma) features |= execution::kBlockScaledMma;
+  if (facts->clusters) features |= execution::kClusters;
+  if (facts->pdl) features |= execution::kPdl;
+  if (facts->tma) features |= execution::kTma;
   backend->facts_ = {
       .device_class = std::format("sm_{}", arch),
       .arch = arch,

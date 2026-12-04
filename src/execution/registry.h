@@ -104,22 +104,42 @@ struct OperandRule {
   std::span<const format::Layout> layouts{};
 };
 
-// Device facts an implementation needs, as the device's provider reports
-// them.
+// Device facts an implementation needs or forbids, as the device's provider
+// reports them. Portable across GPU backends (CUDA, Metal, Vulkan, HIP).
 enum DeviceFeature : std::uint32_t {
   kBf16Mma = 1U << 0U,
   kInt8Mma = 1U << 1U,
   kFp8Mma = 1U << 2U,
+  kHwFp8 = kFp8Mma,
   kFp4Mma = 1U << 3U,
+  kHwFp4 = kFp4Mma,
   kBlockScaledMma = 1U << 4U,
+  kF16Mma = 1U << 5U,
+  kClusters = 1U << 6U,
+  kPdl = 1U << 7U,
+  kTma = 1U << 8U,
 };
+using Feature = DeviceFeature;
+
+// Standard portable capability flags for a CUDA compute capability
+// (major * 10 + minor; 0 for non-CUDA / unknown devices).
+constexpr std::uint32_t FeaturesForArch(std::uint32_t arch) {
+  std::uint32_t features = 0U;
+  if (arch >= 75U) features |= kInt8Mma;
+  if (arch >= 80U) features |= kF16Mma | kBf16Mma;
+  if (arch >= 89U) features |= kHwFp8;
+  if (arch >= 90U) features |= kClusters | kPdl | kTma;
+  if (arch >= 100U) features |= kHwFp4 | kBlockScaledMma;
+  return features;
+}
 
 // The device architectures (the provider's number: CUDA's major · 10 +
 // minor) and features an implementation runs on.
 struct DeviceRange {
   std::uint32_t min_arch = 0;
   std::uint32_t max_arch = 0xFFFFFFFFU;
-  std::uint32_t needs = 0;  // DeviceFeature bits, all required
+  std::uint32_t needs = 0;    // DeviceFeature bits, all required
+  std::uint32_t forbids = 0;  // DeviceFeature bits, none permitted
 };
 
 // The product shapes it takes: rows (tokens) in range, K and N multiples.

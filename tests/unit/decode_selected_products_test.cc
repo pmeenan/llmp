@@ -651,7 +651,7 @@ TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
   const pl::DeviceFacts gb10{
       .device_class = "sm_121",
       .arch = 121,
-      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+      .features = ex::FeaturesForArch(121)};
   struct Choice {
     std::string name;
     std::string refusal;
@@ -739,7 +739,7 @@ TEST(DecodeSelectedProducts, Nvfp4W4A4DownProjAndVectorAddPlannerSelection) {
   const pl::DeviceFacts gb10{
       .device_class = "sm_121",
       .arch = 121,
-      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+      .features = ex::FeaturesForArch(121)};
   const auto plan_impl = [&](const fmt::TensorFormat& w, std::uint64_t rows, bool with_add,
                              bool declared_fp4) -> std::string {
     ir::Builder b;
@@ -889,7 +889,7 @@ TEST(DecodeSelectedProducts, AffineGroup32SiblingProductsSelectedAsVectorMulti) 
   const pl::DeviceFacts gb10{
       .device_class = "sm_121",
       .arch = 121,
-      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+      .features = ex::FeaturesForArch(121)};
 
   const auto make_weight = [](std::uint64_t k, std::uint64_t n, std::uint32_t group,
                               bool zero_point) {
@@ -961,7 +961,7 @@ TEST(DecodeSelectedProducts, DeclaredFp8GemmFollowsThePolicyOption) {
   const pl::DeviceFacts gb10{
       .device_class = "sm_121",
       .arch = 121,
-      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+      .features = ex::FeaturesForArch(121)};
   const auto chosen = [&](std::uint64_t rows, bool declared_weight, bool option,
                           bool row_invariant) -> std::string {
     fmt::TensorFormat w{.encoding = fmt::Encoding::kFp8Scaled,
@@ -1025,7 +1025,7 @@ TEST(DecodeSelectedProducts, Fp8GemmTakesTheGluAndTheResidual) {
   const pl::DeviceFacts gb10{
       .device_class = "sm_121",
       .arch = 121,
-      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+      .features = ex::FeaturesForArch(121)};
   const auto weight = [](std::uint64_t k, std::uint64_t n) {
     fmt::TensorFormat w{.encoding = fmt::Encoding::kFp8Scaled,
                         .layout = fmt::Layout::kSplit,
@@ -1107,7 +1107,7 @@ TEST(DecodeSelectedProducts, Fp8SiblingProductsShareOneQuantization) {
   const pl::DeviceFacts gb10{
       .device_class = "sm_121",
       .arch = 121,
-      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+      .features = ex::FeaturesForArch(121)};
   const auto weight = [](std::uint64_t k, std::uint64_t n) {
     fmt::TensorFormat w{.encoding = fmt::Encoding::kFp8Scaled,
                         .layout = fmt::Layout::kSplit,
@@ -1191,7 +1191,7 @@ TEST(DecodeSelectedProducts, Q1SiblingProductsShareOneQuantization) {
   const pl::DeviceFacts gb10{
       .device_class = "sm_121",
       .arch = 121,
-      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+      .features = ex::FeaturesForArch(121)};
   for (const fmt::Encoding enc : {fmt::Encoding::kQ1_0, fmt::Encoding::kPq2_0}) {
     const auto weight = [enc](std::uint64_t k, std::uint64_t n) {
       return fmt::TensorFormat{.encoding = enc,
@@ -1253,7 +1253,7 @@ TEST(DecodeSelectedProducts, DeclaredNvfp4GluGivesWayToTheGemm) {
   const pl::DeviceFacts gb10{
       .device_class = "sm_121",
       .arch = 121,
-      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+      .features = ex::FeaturesForArch(121)};
   // The names of the steps that run the products, in plan order.
   const auto chosen = [&](std::uint64_t n, std::uint64_t rows,
                           bool declared) -> std::vector<std::string> {
@@ -2206,6 +2206,101 @@ TEST(SelectedProducts, LowersDequantGemmHcMix) {
     ASSERT_TRUE(call) << "rounded=" << rounded << ": " << call.error().detail;
     EXPECT_EQ((*call)->scratch_bytes(), 0U);
     EXPECT_EQ((*call)->launches(), 1U);
+  }
+}
+
+TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures) {
+  const auto impls = de::Implementations();
+  const auto find = [&](std::string_view name) -> const ex::Implementation* {
+    const auto it = std::ranges::find(impls, name, &ex::Implementation::name);
+    return it == impls.end() ? nullptr : &*it;
+  };
+
+  // NVFP4 small-M MMA (.rows) uses needs = kF16Mma, forbids = kHwFp4 instead of
+  // hardcoded min_arch = 80 / max_arch = 89, so H100 (sm_90) and RTX 4090 (sm_89)
+  // inherit it while Blackwell (sm_100/sm_120/sm_121) is excluded.
+  const auto* nvfp4_rows = find("llmp.decode.vector.nvfp4.split.rows");
+  ASSERT_NE(nvfp4_rows, nullptr);
+  ASSERT_TRUE(nvfp4_rows->capability.has_value());
+  EXPECT_EQ(nvfp4_rows->capability->device.min_arch, 0U);
+  EXPECT_EQ(nvfp4_rows->capability->device.max_arch, 0xFFFFFFFFU);
+  EXPECT_NE(nvfp4_rows->capability->device.needs & ex::kF16Mma, 0U);
+  EXPECT_NE(nvfp4_rows->capability->device.forbids & ex::kHwFp4, 0U);
+
+  auto device_matches = [](const ex::DeviceRange& d, std::uint32_t arch) {
+    const std::uint32_t f = ex::FeaturesForArch(arch);
+    return arch >= d.min_arch && arch <= d.max_arch && (f & d.needs) == d.needs &&
+           (f & d.forbids) == 0U;
+  };
+  for (const std::uint32_t arch : {86U, 89U, 90U}) {
+    EXPECT_TRUE(device_matches(nvfp4_rows->capability->device, arch)) << "sm_" << arch;
+  }
+  for (const std::uint32_t arch : {100U, 120U, 121U}) {
+    EXPECT_FALSE(device_matches(nvfp4_rows->capability->device, arch)) << "sm_" << arch;
+  }
+
+  // Hardware FP8/FP4 TMA GEMMs (when compiled into this build) gate on
+  // capability bits without max_arch = 121.
+  if (const auto* fp8_gemm = find("llmp.decode.fp8_gemm.fp8_scaled.split")) {
+    ASSERT_TRUE(fp8_gemm->capability.has_value());
+    EXPECT_EQ(fp8_gemm->capability->device.max_arch, 0xFFFFFFFFU);
+    EXPECT_EQ(fp8_gemm->capability->device.needs, ex::kHwFp8 | ex::kTma);
+    EXPECT_FALSE(device_matches(fp8_gemm->capability->device, 86));
+    EXPECT_FALSE(device_matches(fp8_gemm->capability->device, 89));
+    for (const std::uint32_t arch : {90U, 100U, 120U, 121U}) {
+      EXPECT_TRUE(device_matches(fp8_gemm->capability->device, arch)) << "sm_" << arch;
+    }
+  }
+  if (const auto* fp4_gemm = find("llmp.decode.fp4_gemm.nvfp4.scale_atoms")) {
+    ASSERT_TRUE(fp4_gemm->capability.has_value());
+    EXPECT_EQ(fp4_gemm->capability->device.max_arch, 0xFFFFFFFFU);
+    EXPECT_EQ(fp4_gemm->capability->device.needs,
+              ex::kHwFp4 | ex::kBlockScaledMma | ex::kTma);
+    for (const std::uint32_t arch : {86U, 89U, 90U}) {
+      EXPECT_FALSE(device_matches(fp4_gemm->capability->device, arch)) << "sm_" << arch;
+    }
+    for (const std::uint32_t arch : {100U, 120U, 121U}) {
+      EXPECT_TRUE(device_matches(fp4_gemm->capability->device, arch)) << "sm_" << arch;
+    }
+  }
+
+  // Software FP8 dequant prefill gates on (kF16Mma && !kHwFp8): sm_86 accepts it
+  // while sm_89 (RTX 4090, which has kHwFp8) rejects it.
+  if (de::CompiledFor(86)) {
+    auto created = ex::Registry::Create(de::Implementations());
+    ASSERT_TRUE(created);
+    const std::array operands = {
+        ex::OperandFormat{.operand = 0,
+                          .encoding = fmt::Encoding::kFp8Scaled,
+                          .layout = fmt::Layout::kSplit,
+                          .params = {.block_rows = 128, .block_cols = 128},
+                          .ne = {128, 128, 1, 1}},
+        ex::OperandFormat{.operand = 1,
+                          .encoding = fmt::Encoding::kF32,
+                          .layout = fmt::Layout::kDense,
+                          .ne = {128, 512, 1, 1}},
+        ex::OperandFormat{.operand = ex::kOutputOperand,
+                          .encoding = fmt::Encoding::kF32,
+                          .layout = fmt::Layout::kDense,
+                          .ne = {128, 512, 1, 1}},
+    };
+    ex::CapabilityQuery q{.op = ir::Primitive(ir::Op::kMatMul),
+                          .operands = operands,
+                          .rows = 512,
+                          .k = 128,
+                          .n = 128,
+                          .arch = 86,
+                          .features = ex::FeaturesForArch(86)};
+    const auto sm86_cands = ex::Candidates(*created, q);
+    EXPECT_TRUE(std::ranges::any_of(sm86_cands, [&](std::size_t i) {
+      return created->at(i).name == "llmp.decode.dequant_gemm.fp8_scaled.split";
+    }));
+    q.arch = 89;
+    q.features = ex::FeaturesForArch(89);
+    const auto sm89_cands = ex::Candidates(*created, q);
+    EXPECT_FALSE(std::ranges::any_of(sm89_cands, [&](std::size_t i) {
+      return created->at(i).name == "llmp.decode.dequant_gemm.fp8_scaled.split";
+    }));
   }
 }
 }  // namespace

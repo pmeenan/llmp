@@ -557,6 +557,9 @@ TEST(CapabilityTest, ADeclaredCapabilityIsPartOfTheIdentity) {
   other = declared;
   other.capability->batch = 16;
   EXPECT_NE(ex::IdentityOf(other), ex::IdentityOf(declared));
+  other = declared;
+  other.capability->device.forbids = ex::kHwFp4;
+  EXPECT_NE(ex::IdentityOf(other), ex::IdentityOf(declared));
 }
 
 TEST(CapabilityTest, RefusesMalformedCapabilities) {
@@ -567,6 +570,7 @@ TEST(CapabilityTest, RefusesMalformedCapabilities) {
       {.op = mm, .shape = {.min_rows = 17, .max_rows = 16}},
       {.op = mm, .shape = {.k_multiple = 0}},
       {.op = mm, .device = {.min_arch = 121, .max_arch = 86}},
+      {.op = mm, .device = {.needs = ex::kF16Mma, .forbids = ex::kF16Mma}},
       {.op = mm, .rung = static_cast<ex::Rung>(3)},
       {.op = mm, .group = "Not A Name"},
       {.op = ir::OpKey{.op = ir::Op::kFused, .fused = ir::FusedKind::kNone}},
@@ -920,6 +924,83 @@ TEST(FormatCoverageTest, EnumeratesAllAcceptedFormatsAndGeneratesMarkdownTable) 
   EXPECT_TRUE(text.contains("TQ2_0"));
   EXPECT_TRUE(text.contains("Q8_1"));
   EXPECT_TRUE(text.contains("Q8_K"));
+}
+
+TEST(CapabilityTest, CapabilityGatedDispatchCoversUntestedArchitectures) {
+  EXPECT_EQ(ex::FeaturesForArch(0), 0U);
+  EXPECT_EQ(ex::FeaturesForArch(75), ex::kInt8Mma);
+  EXPECT_EQ(ex::FeaturesForArch(86), ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma);
+  EXPECT_EQ(ex::FeaturesForArch(89), ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma | ex::kHwFp8);
+  EXPECT_EQ(ex::FeaturesForArch(90), ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma | ex::kHwFp8 |
+                                         ex::kClusters | ex::kPdl | ex::kTma);
+  for (const std::uint32_t arch : {100U, 120U, 121U, 130U}) {
+    EXPECT_EQ(ex::FeaturesForArch(arch), ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma | ex::kHwFp8 |
+                                             ex::kHwFp4 | ex::kBlockScaledMma | ex::kClusters |
+                                             ex::kPdl | ex::kTma)
+        << "sm_" << arch;
+  }
+
+  const ir::OpKey mm = ir::Primitive(ir::Op::kMatMul);
+  const auto registry =
+      Registry::Create({
+                           Capable("hw.fp4.tma",
+                                   {.op = mm,
+                                    .device = {.needs = ex::kHwFp4 | ex::kBlockScaledMma | ex::kTma},
+                                    .rung = ex::Rung::kNative,
+                                    .priority = 13}),
+                           Capable("sw.fp4.small_m",
+                                   {.op = mm,
+                                    .device = {.needs = ex::kF16Mma, .forbids = ex::kHwFp4},
+                                    .rung = ex::Rung::kOnChipDecode,
+                                    .priority = 4}),
+                           Capable("hw.fp8.tma",
+                                   {.op = mm,
+                                    .device = {.needs = ex::kHwFp8 | ex::kTma},
+                                    .rung = ex::Rung::kNative,
+                                    .priority = 5}),
+                           Capable("sw.fp8.dequant",
+                                   {.op = mm,
+                                    .device = {.needs = ex::kF16Mma, .forbids = ex::kHwFp8},
+                                    .rung = ex::Rung::kOnChipDecode,
+                                    .priority = 3}),
+                           Capable("fallback.bf16",
+                                   {.op = mm,
+                                    .device = {.needs = ex::kBf16Mma},
+                                    .rung = ex::Rung::kBf16Decode,
+                                    .priority = 2}),
+                           Capable("fallback.generic",
+                                   {.op = mm, .rung = ex::Rung::kPrimitive, .priority = 1}),
+                       })
+          .value();
+
+  auto candidates_for = [&](std::uint32_t arch, std::uint32_t features) {
+    ex::CapabilityQuery q{.op = mm, .arch = arch, .features = features};
+    return Names(registry, ex::Candidates(registry, q));
+  };
+
+  // Ampere (sm_86): software FP4 and software FP8 paths active; no HW FP8/FP4 TMA.
+  EXPECT_EQ(
+      candidates_for(86, ex::FeaturesForArch(86)),
+      (std::vector<std::string>{"sw.fp4.small_m", "sw.fp8.dequant", "fallback.bf16",
+                                "fallback.generic"}));
+  // Ada (sm_89, RTX 4090): software FP4 active; HW FP8 forbids sw.fp8.dequant, lacks TMA.
+  EXPECT_EQ(candidates_for(89, ex::FeaturesForArch(89)),
+            (std::vector<std::string>{"sw.fp4.small_m", "fallback.bf16", "fallback.generic"}));
+  // Hopper (sm_90, H100): inherits HW FP8 TMA AND software FP4 small-M MMA.
+  EXPECT_EQ(candidates_for(90, ex::FeaturesForArch(90)),
+            (std::vector<std::string>{"hw.fp8.tma", "sw.fp4.small_m", "fallback.bf16",
+                                      "fallback.generic"}));
+  // Blackwell and future GPUs (sm_100 B200, sm_120 RTX 5090, sm_121 GB10, sm_130):
+  // inherit both HW FP4 TMA and HW FP8 TMA; software fallbacks cleanly excluded.
+  for (const std::uint32_t arch : {100U, 120U, 121U, 130U}) {
+    EXPECT_EQ(candidates_for(arch, ex::FeaturesForArch(arch)),
+              (std::vector<std::string>{"hw.fp4.tma", "hw.fp8.tma", "fallback.bf16",
+                                        "fallback.generic"}))
+        << "sm_" << arch;
+  }
+  // Portable non-CUDA device (arch == 0) with capability flags selects matching paths.
+  EXPECT_EQ(candidates_for(0, ex::kF16Mma | ex::kBf16Mma | ex::kHwFp8),
+            (std::vector<std::string>{"sw.fp4.small_m", "fallback.bf16", "fallback.generic"}));
 }
 
 }  // namespace

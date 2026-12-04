@@ -201,6 +201,7 @@ TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixtee
       q.k = 896;
       q.n = 896;
       q.arch = 121;
+      q.features = llmp::execution::FeaturesForArch(121);
       q.row_invariant = invariant;
       const auto candidates = llmp::execution::Candidates(*registry, q);
       // A row-invariant packed product takes at most 128 rows (AcceptsLinear).
@@ -254,9 +255,27 @@ TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixtee
 TEST(Exl3SelectedTest, TheGenericSourceTakesTheDevicesMeasuredCrossover) {
   EXPECT_EQ(ex::DevicePath(121, 767, 4096, 4096), ex::LinearPath::kPacked);
   EXPECT_EQ(ex::DevicePath(121, 768, 4096, 4096), ex::LinearPath::kReconstructFused);
-  EXPECT_EQ(ex::DevicePath(89, 144, 896, 896), ex::LinearPath::kPacked);  // upstream's
-  EXPECT_EQ(ex::DevicePath(89, 145, 896, 896), ex::LinearPath::kReconstruct);
-  EXPECT_EQ(ex::DevicePath(89, 1024, 896, 896), ex::LinearPath::kReconstructFused);
+  // Pre-F16-MMA device (sm_75) keeps upstream's fallback crossover.
+  EXPECT_EQ(ex::DevicePath(75, 144, 896, 896), ex::LinearPath::kPacked);
+  EXPECT_EQ(ex::DevicePath(75, 145, 896, 896), ex::LinearPath::kReconstruct);
+  EXPECT_EQ(ex::DevicePath(75, 1024, 896, 896), ex::LinearPath::kReconstructFused);
+  // Untested F16-MMA devices (sm_89 RTX 4090, sm_90 H100, sm_100 B200, sm_120 RTX 5090)
+  // automatically inherit capability-gated DevThresh crossovers.
+  for (const std::uint32_t arch : {89U, 90U}) {
+    EXPECT_EQ(ex::DevicePath(arch, 63, 896, 896), ex::LinearPath::kPacked);
+    EXPECT_EQ(ex::DevicePath(arch, 64, 896, 896), ex::LinearPath::kReconstructFused);
+    EXPECT_EQ(ex::DevicePath(arch, 191, 896, 4864), ex::LinearPath::kPacked);
+    EXPECT_EQ(ex::DevicePath(arch, 192, 4864, 896), ex::LinearPath::kReconstructFused);
+    EXPECT_EQ(ex::DevicePath(arch, 767, 4096, 4096), ex::LinearPath::kPacked);
+    EXPECT_EQ(ex::DevicePath(arch, 768, 4096, 4096), ex::LinearPath::kReconstructFused);
+  }
+  for (const std::uint32_t arch : {100U, 120U}) {
+    EXPECT_EQ(ex::DevicePath(arch, 63, 896, 896), ex::LinearPath::kPacked);
+    EXPECT_EQ(ex::DevicePath(arch, 64, 896, 896), ex::LinearPath::kReconstruct);
+    EXPECT_EQ(ex::DevicePath(arch, 129, 896, 896), ex::LinearPath::kReconstructFused);
+    EXPECT_EQ(ex::DevicePath(arch, 767, 4096, 4096), ex::LinearPath::kPacked);
+    EXPECT_EQ(ex::DevicePath(arch, 768, 4096, 4096), ex::LinearPath::kReconstructFused);
+  }
   EXPECT_EQ(ex::DevicePath(86, 63, 896, 896), ex::LinearPath::kPacked);
   EXPECT_EQ(ex::DevicePath(86, 64, 896, 896), ex::LinearPath::kReconstructFused);
   EXPECT_EQ(ex::DevicePath(86, 191, 896, 4864), ex::LinearPath::kPacked);
@@ -355,6 +374,7 @@ TEST(Exl3SelectedTest, TheGenericSourceTakesTheDevicesMeasuredCrossover) {
         q.k = c.k;
         q.n = c.n;
         q.arch = arch;
+        q.features = llmp::execution::FeaturesForArch(arch);
         const auto candidates = llmp::execution::Candidates(*registry, q);
         ASSERT_FALSE(candidates.empty()) << c.k << "x" << c.n << " " << rows;
         if (rows >= c.from)
@@ -374,6 +394,7 @@ TEST(Exl3SelectedTest, TheGenericSourceTakesTheDevicesMeasuredCrossover) {
         q.k = c.k;
         q.n = c.n;
         q.arch = arch;
+        q.features = llmp::execution::FeaturesForArch(arch);
         const auto candidates = llmp::execution::Candidates(*registry, q);
         ASSERT_FALSE(candidates.empty()) << rows;
         EXPECT_EQ(registry->at(candidates.front()).name,
@@ -715,6 +736,7 @@ TEST(Exl3SelectedTest, DefaultsCoverNonfixtureWidthsAndDropMissingCapacityOrPins
                                        .k = 2048,
                                        .n = 6144,
                                        .arch = arch,
+                                       .features = execution::FeaturesForArch(arch),
                                        .params = product.node.params};
       const auto candidates = execution::Candidates(*registry, query);
       ASSERT_EQ(candidates.size(), 1U);
@@ -904,7 +926,10 @@ TEST(Exl3SelectedTest, AutomaticPairedProductsNeedQualificationAcrossTheComplete
   ASSERT_TRUE(default_backend);
   const auto ordinary_backend = (*default_backend)->Backend();
   ASSERT_TRUE(ordinary_backend.device.preferred.empty());
-  pl::DeviceFacts facts{.device_class = "sm_121", .arch = 121, .tuned = complete->Tuning(121)};
+  pl::DeviceFacts facts{.device_class = "sm_121",
+                        .arch = 121,
+                        .features = execution::FeaturesForArch(121),
+                        .tuned = complete->Tuning(121)};
   for (const auto& implementation : (*pinned)->Implementations())
     facts.preferred.push_back(implementation.name);
   const auto graph = [](std::uint32_t rows, bool direct, bool decode_glu = false,
@@ -1103,6 +1128,7 @@ TEST(Exl3SelectedTest, SharedGraphKeepsEveryWeightPartAndExactSelectedOperation)
     auto plan = pl::Plan(step->graph.Clone(), *registry,
                          {.device_class = "sm_121",
                           .arch = 121,
+                          .features = llmp::execution::FeaturesForArch(121),
                           .tuned = (*native)->Tuning(121),
                           .preferred = preferred},
                          *policy,
@@ -1369,7 +1395,10 @@ TEST(Exl3SelectedTest, BiasCandidatesRequireTheSamePackedGeometryAsLowering) {
   node.key = ir::Primitive(ir::Op::kAdd);
   node.nsrc = 2;
   node.nout = 1;
-  execution::CapabilityQuery query{.op = node.key, .operands = operands, .arch = 121};
+  execution::CapabilityQuery query{.op = node.key,
+                                   .operands = operands,
+                                   .arch = 121,
+                                   .features = execution::FeaturesForArch(121)};
   ASSERT_EQ(execution::Candidates(registry, query).size(), 1U);
   ASSERT_TRUE((*source)->Lower(*bias, node, inputs, output));
   for (std::size_t index = 0; index < descriptors.size(); ++index) {
@@ -1415,7 +1444,10 @@ TEST(Exl3SelectedTest, UncapturedComponentSelectionIsExplicitAndKeyed) {
   bool lowered = false;
   const llmp::kernels::StepBackend backend{
       .registry = &*registry,
-      .device = {.device_class = "sm_121", .arch = 121, .tuned = (*native)->Tuning(121)},
+      .device = {.device_class = "sm_121",
+                 .arch = 121,
+                 .features = llmp::execution::FeaturesForArch(121),
+                 .tuned = (*native)->Tuning(121)},
       .written = &kg::WrittenBytes,
       .within = &kg::WithinRoot,
       .lower = [&](const llmp::kernels::LowerInput&)
@@ -1638,8 +1670,13 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
                       operand(execution::kOutputOperand, product.output)};
   auto registry = execution::Registry::Create(impls);
   ASSERT_TRUE(registry.has_value());
-  execution::CapabilityQuery query{
-      .op = product.node.key, .operands = operands, .rows = 1, .k = 896, .n = 896, .arch = 121};
+  execution::CapabilityQuery query{.op = product.node.key,
+                                   .operands = operands,
+                                   .rows = 1,
+                                   .k = 896,
+                                   .n = 896,
+                                   .arch = 121,
+                                   .features = execution::FeaturesForArch(121)};
   const auto candidates = execution::Candidates(*registry, query);
   ASSERT_GE(candidates.size(), 2U);
   EXPECT_EQ(registry->at(candidates[0]).name, "exl3.device.linear.gemv");
@@ -1653,7 +1690,8 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
                                        .rows = 200,
                                        .k = 896,
                                        .n = 896,
-                                       .arch = 121};
+                                       .arch = 121,
+                                       .features = execution::FeaturesForArch(121)};
   const auto candidates_200 = execution::Candidates(*registry, query_200);
   ASSERT_GE(candidates_200.size(), 2U);
   EXPECT_EQ(registry->at(candidates_200[0]).name, "exl3.device.linear.reconstruct_fused");
@@ -1679,7 +1717,8 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
                                         .rows = static_cast<std::uint64_t>(rows),
                                         .k = 896,
                                         .n = 896,
-                                        .arch = 121};
+                                        .arch = 121,
+                                        .features = execution::FeaturesForArch(121)};
     const auto ranked = execution::Candidates(*registry, at_query);
     ASSERT_FALSE(ranked.empty());
     EXPECT_EQ(registry->at(ranked[0]).name, first);

@@ -369,7 +369,6 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         896: "smallest measured fused/reconstruct crossover size, 896 x 896 values (DevThresh)",
         4864: "middle measured crossover size, 4,864 x 896 values (DevThresh)",
         14336: "largest measured crossover size, 4,096 x 14,336 values (DevThresh)",
-        86: "CUDA compute capability 8.6 (RTX 3080 Ti), a measured device",
         768: "rows from which the fused path won in the largest size class (DevThresh)",
         129: "first row past the GB10's unfused range of 64 to 128 rows (DevThresh)",
     },

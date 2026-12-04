@@ -230,8 +230,9 @@ TEST_F(Fp8GluTest, DeclaredForSm121Only) {
     ASSERT_EQ(at != all.end(), fp8::Available());
     if (at == all.end()) continue;
     const auto& c = *at->capability;
-    EXPECT_EQ(c.device.min_arch, 121U);
-    EXPECT_EQ(c.device.max_arch, 121U);
+    EXPECT_EQ(c.device.min_arch, 0U);
+    EXPECT_EQ(c.device.max_arch, 0xFFFFFFFFU);
+    EXPECT_EQ(c.device.needs, llmp::execution::kHwFp8 | llmp::execution::kTma);
     EXPECT_EQ(c.shape.min_rows, name.find("add") != std::string_view::npos
                                     ? decode::kFp8AddMinRows
                                     : decode::kFp8FusedMinRows);
@@ -240,8 +241,8 @@ TEST_F(Fp8GluTest, DeclaredForSm121Only) {
                         ? ir::Fused(ir::FusedKind::kGluMatMul)
                         : ir::Fused(ir::FusedKind::kMatMulAdd));
     const auto arch = static_cast<std::uint32_t>(Arch());
-    EXPECT_EQ(arch >= c.device.min_arch && arch <= c.device.max_arch, arch == 121U)
-        << "admits sm_" << arch;
+    const std::uint32_t features = llmp::execution::FeaturesForArch(arch);
+    EXPECT_EQ((features & c.device.needs) == c.device.needs, arch >= 90U) << "admits sm_" << arch;
   }
 }
 
@@ -580,8 +581,9 @@ TEST_F(Fp8GluTest, PreparedRowsAreEachProductsOwnQuantization) {
     ASSERT_EQ(at != all.end(), fp8::Available());
     if (at == all.end()) continue;
     const auto& c = *at->capability;
-    EXPECT_EQ(c.device.min_arch, 121U);
-    EXPECT_EQ(c.device.max_arch, 121U);
+    EXPECT_EQ(c.device.min_arch, 0U);
+    EXPECT_EQ(c.device.max_arch, 0xFFFFFFFFU);
+    EXPECT_EQ(c.device.needs, llmp::execution::kHwFp8 | llmp::execution::kTma);
     EXPECT_EQ(c.shape.min_rows, decode::kFp8GemmMinRows);
     EXPECT_EQ(c.shape.max_rows, decode::kMaxMatrixRows);
     EXPECT_FALSE(c.row_invariant);
@@ -1072,6 +1074,7 @@ TEST_F(Fp8GluTest, Fp8GemmTensorScaledN16Acceptance) {
     llmp::execution::CapabilityQuery q{};
     q.op = ir::Primitive(ir::Op::kMatMul);
     q.arch = 121;
+    q.features = llmp::execution::FeaturesForArch(121);
     q.operands = operands;
     q.rows = 128;
     q.policy.options = policy_opts;
