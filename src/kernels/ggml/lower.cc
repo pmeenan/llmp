@@ -7781,6 +7781,21 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                                       .streams_end = hc_streams_end_offset(prep),
                                       .consumer_steps = {},
                                       .valid = true});
+      } else {
+        const ggml_tensor* hc_comb = nullptr;
+        if (st.implementation == kHcCombineName && st.nodes.size() == 1) {
+          hc_comb = st.nodes[0];
+        } else if (st.implementation == kMoeCombineHcName && st.nodes.size() == 2) {
+          hc_comb = st.nodes[1];
+        }
+        if (hc_comb != nullptr && hc_comb->src[0] != nullptr && hc_comb->src[0]->ne[1] == 4 &&
+            hc_comb->src[0]->ne[0] > 0 && hc_comb->src[0]->ne[0] <= 4096 &&
+            (hc_comb->src[0]->ne[0] % 4) == 0 && hc_comb->src[0]->ne[2] <= 65535) {
+          hc_edges.emplace(hc_comb, HcEdge{.producer_step = si,
+                                           .streams_end = ggml_nbytes(hc_comb),
+                                           .consumer_steps = {},
+                                           .valid = true});
+        }
       }
     }
     const auto disqualify_if_streams_kept = [&](const ggml_tensor* t) {
@@ -7818,7 +7833,12 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                  (st.implementation == kMoeCombineHcName && st.nodes.size() == 2 &&
                   node == st.nodes[1] && k == 0) ||
                  (st.implementation == kHcCombineName && st.nodes.size() == 1 &&
-                  node == st.nodes[0] && k == 0));
+                  node == st.nodes[0] && k == 0) ||
+                 ((st.implementation == "llmp.hc.norm" || st.implementation == "llmp.hc.mix") &&
+                  st.nodes.size() == 1 && node == st.nodes[0] && k == 0 &&
+                  node->src[0] != nullptr && node->src[0]->ne[1] == 4 &&
+                  node->src[0]->ne[0] > 0 && node->src[0]->ne[0] <= 4096 &&
+                  (node->src[0]->ne[0] % 4) == 0 && node->src[0]->ne[2] <= 65535));
             if (!ok_consumer) {
               it->second.valid = false;
             } else {
@@ -7847,10 +7867,17 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                           ? (compact_out[si] ? kMoeCombineHcPrepBf16Name
                                              : kMoeCombineHcPrepBf16InName)
                           : kMoeCombineHcPrepBf16OutName;
-        } else if (impl_name == kMoeCombineHcName && compact_in[si]) {
-          impl_name = kMoeCombineHcBf16InName;
-        } else if (impl_name == kHcCombineName && compact_in[si]) {
-          impl_name = kHcCombineBf16InName;
+        } else if (impl_name == kMoeCombineHcName) {
+          impl_name = compact_in[si]
+                          ? (compact_out[si] ? kMoeCombineHcBf16Name : kMoeCombineHcBf16InName)
+                          : kMoeCombineHcBf16OutName;
+        } else if (impl_name == kHcCombineName) {
+          impl_name = compact_in[si] ? (compact_out[si] ? kHcCombineBf16Name : kHcCombineBf16InName)
+                                     : kHcCombineBf16OutName;
+        } else if (impl_name == "llmp.hc.norm" && compact_in[si]) {
+          impl_name = kHcNormBf16InName;
+        } else if (impl_name == "llmp.hc.mix" && compact_in[si]) {
+          impl_name = kHcMixBf16InName;
         }
       }
     }
@@ -11072,6 +11099,8 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         valid = CheckHcPrepBf16(step.nodes[0], bf16_in, bf16_out);
       }
     } else if (step.implementation == kMoeCombineHcName ||
+               step.implementation == kMoeCombineHcBf16OutName ||
+               step.implementation == kMoeCombineHcBf16Name ||
                step.implementation == kMoeCombineHcBf16InName) {
       if (step.nodes.size() != 2)
         return Refused("a MoE combine/hc pair without its two nodes");

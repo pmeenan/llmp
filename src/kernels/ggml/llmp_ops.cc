@@ -1808,6 +1808,22 @@ std::expected<void, KernelFailure> CheckHcNorm(const ggml_tensor* node) {
   return CheckDense(node, {x, weight});
 }
 
+std::expected<void, KernelFailure> CheckHcNormBf16In(const ggml_tensor* node) {
+  if (auto checked = CheckHcNorm(node); !checked) {
+    return checked;
+  }
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* weight = node->src[1];
+  const std::size_t out_align = node->type == GGML_TYPE_BF16 ? 8U : 16U;
+  if ((x->ne[0] % 4) != 0 || x->ne[1] > 8 ||
+      x->ne[2] > std::numeric_limits<std::int32_t>::max() || !Aligned(x, 8U) ||
+      !Aligned(weight, 16U) || !Aligned(node, out_align)) {
+    return Rejected(
+        "bf16_in HcNorm requires width%4==0, hc<=8, t<=INT32_MAX, and 8/16-byte aligned buffers");
+  }
+  return {};
+}
+
 ggml_tensor* SpatialChannelNorm(ggml_context* context, ggml_tensor* x, ggml_tensor* gamma,
                                 float eps, float scale, bool silu) {
   ggml_tensor* node = Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]},
@@ -2841,6 +2857,21 @@ std::expected<void, KernelFailure> CheckHcMix(const ggml_tensor* node) {
     return Rejected("an F32 gate [width · hc, t] and an aligned F32 output [width, t]");
   }
   return CheckDense(node, {x, weight, gate});
+}
+
+std::expected<void, KernelFailure> CheckHcMixBf16In(const ggml_tensor* node) {
+  if (auto checked = CheckHcMix(node); !checked) {
+    return checked;
+  }
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* weight = node->src[1];
+  const ggml_tensor* gate = node->src[2];
+  if ((x->ne[0] % 4) != 0 || x->ne[1] > 8 || x->ne[2] > 65535 || !Aligned(x, 8U) ||
+      !Aligned(weight, 16U) || !Aligned(gate, 16U) || !Aligned(node, 16U)) {
+    return Rejected(
+        "bf16_in HcMix requires width%4==0, hc<=8, t<=65535, and 8/16-byte aligned buffers");
+  }
+  return {};
 }
 
 std::expected<void, KernelFailure> CheckMoeGlu(const ggml_tensor* node) {

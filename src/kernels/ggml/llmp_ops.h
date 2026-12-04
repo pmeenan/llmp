@@ -719,13 +719,21 @@ std::expected<void, KernelFailure> CheckPleMix(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunPleMix(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcCombine(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcNorm(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckHcNormBf16In(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcMix(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckHcMixBf16In(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMoeGlu(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMoeCombine(const ggml_tensor* node);
 inline constexpr std::string_view kMoeCombineAddName = "llmp.moe.combine_add";
 inline constexpr std::string_view kMoeCombineHcName = "llmp.moe.combine_hc";
+inline constexpr std::string_view kMoeCombineHcBf16OutName = "llmp.moe.combine_hc.bf16_out";
+inline constexpr std::string_view kMoeCombineHcBf16Name = "llmp.moe.combine_hc.bf16";
 inline constexpr std::string_view kMoeCombineHcBf16InName = "llmp.moe.combine_hc.bf16_in";
+inline constexpr std::string_view kHcCombineBf16OutName = "llmp.hc.combine.bf16_out";
+inline constexpr std::string_view kHcCombineBf16Name = "llmp.hc.combine.bf16";
 inline constexpr std::string_view kHcCombineBf16InName = "llmp.hc.combine.bf16_in";
+inline constexpr std::string_view kHcNormBf16InName = "llmp.hc.norm.bf16_in";
+inline constexpr std::string_view kHcMixBf16InName = "llmp.hc.mix.bf16_in";
 inline constexpr std::string_view kMoeCombineHcPrepName = "llmp.moe.combine_hc_prep";
 inline constexpr std::string_view kMoeCombineHcPrepBf16OutName =
     "llmp.moe.combine_hc_prep.bf16_out";
@@ -1469,9 +1477,13 @@ std::expected<void, KernelFailure> RunArgmax(LaunchContext& launch, ggml_tensor*
 std::expected<void, KernelFailure> RunSampleRows(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcCombine(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcCombineEx(LaunchContext& launch, ggml_tensor* node,
-                                                  bool bf16_in);
+                                                  bool bf16_in, bool bf16_out = false);
 std::expected<void, KernelFailure> RunHcNorm(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunHcNormEx(LaunchContext& launch, ggml_tensor* node,
+                                               bool bf16_in);
 std::expected<void, KernelFailure> RunHcMix(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunHcMixEx(LaunchContext& launch, ggml_tensor* node,
+                                              bool bf16_in);
 std::expected<void, KernelFailure> RunMoeGlu(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMoeCombine(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMoeCombineAdd(LaunchContext& launch, ggml_tensor* combine,
@@ -1479,7 +1491,8 @@ std::expected<void, KernelFailure> RunMoeCombineAdd(LaunchContext& launch, ggml_
 std::expected<void, KernelFailure> RunMoeCombineHc(LaunchContext& launch, ggml_tensor* combine,
                                                    ggml_tensor* hc);
 std::expected<void, KernelFailure> RunMoeCombineHcEx(LaunchContext& launch, ggml_tensor* combine,
-                                                     ggml_tensor* hc, bool bf16_in);
+                                                     ggml_tensor* hc, bool bf16_in,
+                                                     bool bf16_out = false);
 std::expected<void, KernelFailure> RunMoeCombineHcPrepEx(LaunchContext& launch,
                                                          ggml_tensor* combine, ggml_tensor* prep,
                                                          bool bf16_in, bool bf16_out);

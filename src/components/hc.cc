@@ -633,7 +633,8 @@ const ComponentDef& HcMix() {
   static constexpr std::array kSigmoidRoles{std::string_view{"down"}, std::string_view{"up"}};
   static constexpr std::array kSinkhornRoles{std::string_view{"fn"}};
   static constexpr std::array kNumericalNormRoles{std::string_view{"norm"}};
-  static constexpr std::array kHcPrepAnchors{ir::Fused(ir::FusedKind::kHcPrep)};
+  static constexpr std::array kHcPrepAnchors{ir::Fused(ir::FusedKind::kHcPrep),
+                                             ir::Fused(ir::FusedKind::kHcNorm)};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",
                     .change = ir::NumericalChange::kQ8VectorReduction,

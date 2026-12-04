@@ -1355,10 +1355,26 @@ LLMP_GGML_RECIPE("llmp.hc.combine", llmp::ir::Fused(llmp::ir::FusedKind::kHcComb
                  ([](ConstNodes n) { return CheckHcCombine(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunHcCombine(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kHcCombineBf16OutName, llmp::ir::Fused(llmp::ir::FusedKind::kHcCombine),
+                 "HcCombineKernel(bf16_out): four columns a thread, writing compact BF16 HC streams",
+                 1, ([](ConstNodes n) { return CheckHcCombine(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunHcCombineEx(launch, n[0], false, true);
+                 }))
+
+LLMP_GGML_RECIPE(kHcCombineBf16Name, llmp::ir::Fused(llmp::ir::FusedKind::kHcCombine),
+                 "HcCombineKernel(bf16): four columns a thread, reading/writing compact BF16 HC streams",
+                 1, ([](ConstNodes n) { return CheckHcCombine(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunHcCombineEx(launch, n[0], true, true);
+                 }))
+
 LLMP_GGML_RECIPE(kHcCombineBf16InName, llmp::ir::Fused(llmp::ir::FusedKind::kHcCombine),
                  "HcCombineKernel(bf16_in): four columns a thread, reading compact BF16 HC streams",
                  1, ([](ConstNodes n) { return CheckHcCombine(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) { return RunHcCombineEx(launch, n[0], true); }))
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunHcCombineEx(launch, n[0], true, false);
+                 }))
 
 LLMP_GGML_RECIPE("llmp.ple.mix", llmp::ir::Fused(llmp::ir::FusedKind::kPleMix),
                  "PleNormGateKernel + PleConvResidualKernel + PleHistoryUpdateKernel: fused PLE "
@@ -1373,11 +1389,21 @@ LLMP_GGML_RECIPE("llmp.hc.norm", llmp::ir::Fused(llmp::ir::FusedKind::kHcNorm),
                  1, ([](ConstNodes n) { return CheckHcNorm(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunHcNorm(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kHcNormBf16InName, llmp::ir::Fused(llmp::ir::FusedKind::kHcNorm),
+                 "HcNormBf16InKernel<F32 or BF16>: vectorized RMSNorm reading compact BF16 HC streams",
+                 1, ([](ConstNodes n) { return CheckHcNormBf16In(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunHcNormEx(launch, n[0], true); }))
+
 LLMP_GGML_RECIPE("llmp.hc.mix", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
                  "HcMixKernel or HcMixWideKernel: GGML 256/1024-thread RMS per stream, ordered "
                  "F32 folding, eight resident scales per chunk for general stream counts",
                  1, ([](ConstNodes n) { return CheckHcMix(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunHcMix(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kHcMixBf16InName, llmp::ir::Fused(llmp::ir::FusedKind::kHcFold),
+                 "HcMixVecKernel<true>: vectorized HC mix reading compact BF16 HC streams",
+                 1, ([](ConstNodes n) { return CheckHcMixBf16In(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunHcMixEx(launch, n[0], true); }))
 
 LLMP_GGML_RECIPE("llmp.moe.glu", llmp::ir::Fused(llmp::ir::FusedKind::kMoeGlu),
                  "MoeGluKernel: four columns a thread", 1,
@@ -1402,11 +1428,31 @@ LLMP_GGML_RECIPE(
     ([](LaunchContext& launch, Nodes n) { return RunMoeCombineHc(launch, n[0], n[1]); }))
 
 LLMP_GGML_RECIPE(
+    kMoeCombineHcBf16OutName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
+    "MoeCombineHcKernel(bf16_out): register-fused MoE combine + HC combine writing compact BF16 HC "
+    "streams",
+    2, ([](ConstNodes n) { return CheckMoeCombineHc(n[0], n[1]); }),
+    ([](LaunchContext& launch, Nodes n) {
+      return RunMoeCombineHcEx(launch, n[0], n[1], false, true);
+    }))
+
+LLMP_GGML_RECIPE(
+    kMoeCombineHcBf16Name, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
+    "MoeCombineHcKernel(bf16): register-fused MoE combine + HC combine reading/writing compact "
+    "BF16 HC streams",
+    2, ([](ConstNodes n) { return CheckMoeCombineHc(n[0], n[1]); }),
+    ([](LaunchContext& launch, Nodes n) {
+      return RunMoeCombineHcEx(launch, n[0], n[1], true, true);
+    }))
+
+LLMP_GGML_RECIPE(
     kMoeCombineHcBf16InName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
     "MoeCombineHcKernel(bf16_in): register-fused MoE combine + HC combine reading compact BF16 HC "
     "streams",
     2, ([](ConstNodes n) { return CheckMoeCombineHc(n[0], n[1]); }),
-    ([](LaunchContext& launch, Nodes n) { return RunMoeCombineHcEx(launch, n[0], n[1], true); }))
+    ([](LaunchContext& launch, Nodes n) {
+      return RunMoeCombineHcEx(launch, n[0], n[1], true, false);
+    }))
 
 LLMP_GGML_RECIPE(
     kMoeCombineHcPrepName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),

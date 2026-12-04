@@ -556,12 +556,13 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 __device__ __forceinline__ float4 Bf16x4(uint2 raw);
+__device__ __forceinline__ uint2 ToBf16x4(float4 v);
 
 // res + out · (2 · sigmoid(inject / hc)), four columns a thread.
 __global__ void HcCombineKernel(const float4* __restrict__ res, const float4* __restrict__ out,
                                 const float* __restrict__ inject, float4* __restrict__ dst,
                                 int width4, int hc, std::int64_t n4, float inv_hc, float bias,
-                                bool bf16_in = false) {
+                                bool bf16_in = false, bool bf16_out = false) {
   const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
   if (i >= n4) {
     return;
@@ -572,8 +573,13 @@ __global__ void HcCombineKernel(const float4* __restrict__ res, const float4* __
   const float w = Scale(Sigmoid(Scale(inject[row], inv_hc, bias)), 2.0f, bias);
   const float4 b = out[(t * width4) + c4];
   const float4 r = bf16_in ? Bf16x4(reinterpret_cast<const uint2*>(res)[i]) : res[i];
-  dst[i] = make_float4(r.x + __fmul_rn(b.x, w), r.y + __fmul_rn(b.y, w), r.z + __fmul_rn(b.z, w),
-                       r.w + __fmul_rn(b.w, w));
+  const float4 res_out = make_float4(r.x + __fmul_rn(b.x, w), r.y + __fmul_rn(b.y, w),
+                                     r.z + __fmul_rn(b.z, w), r.w + __fmul_rn(b.w, w));
+  if (bf16_out) {
+    reinterpret_cast<uint2*>(dst)[i] = ToBf16x4(res_out);
+  } else {
+    dst[i] = res_out;
+  }
 }
 
 template <typename T>
@@ -585,6 +591,50 @@ __device__ __forceinline__ float Store<float>(float v) {
 template <>
 __device__ __forceinline__ nv_bfloat16 Store<nv_bfloat16>(float v) {
   return __float2bfloat16(v);
+}
+
+// Vectorized BF16-input HC RMSNorm (full F32 arithmetic, float4 output).
+template <typename T>
+__global__ void __launch_bounds__(kNormThreads)
+    HcNormBf16InKernel(const uint2* __restrict__ x, const float4* __restrict__ weight,
+                       T* __restrict__ dst, int width4, int hc, float eps) {
+  __shared__ float shared[32];
+  const std::int64_t row = (static_cast<std::int64_t>(blockIdx.x) * hc) + blockIdx.y;
+  const uint2* xr = x + (row * width4);
+  const float4* wk = weight + (static_cast<std::int64_t>(blockIdx.y) * width4);
+  float sum = 0.0f;
+  for (int c4 = static_cast<int>(threadIdx.x); c4 < width4; c4 += kNormThreads) {
+    const float4 v = Bf16x4(xr[c4]);
+    sum = fmaf(v.x, v.x, sum);
+    sum = fmaf(v.y, v.y, sum);
+    sum = fmaf(v.z, v.z, sum);
+    sum = fmaf(v.w, v.w, sum);
+  }
+  sum = WarpSum(sum);
+  if ((threadIdx.x & 31U) == 0U) {
+    shared[threadIdx.x >> 5U] = sum;
+  }
+  __syncthreads();
+  sum = WarpSum(shared[threadIdx.x & 31U]);
+  __syncthreads();
+  const float scale = rsqrtf((sum / static_cast<float>(width4 * 4)) + eps);
+  if constexpr (std::is_same_v<T, float>) {
+    float4* out4 = reinterpret_cast<float4*>(dst) + (row * width4);
+    for (int c4 = static_cast<int>(threadIdx.x); c4 < width4; c4 += kNormThreads) {
+      const float4 v = Bf16x4(xr[c4]);
+      const float4 w = wk[c4];
+      out4[c4] = make_float4(scale * v.x * w.x, scale * v.y * w.y, scale * v.z * w.z,
+                             scale * v.w * w.w);
+    }
+  } else {
+    uint2* out2 = reinterpret_cast<uint2*>(dst) + (row * width4);
+    for (int c4 = static_cast<int>(threadIdx.x); c4 < width4; c4 += kNormThreads) {
+      const float4 v = Bf16x4(xr[c4]);
+      const float4 w = wk[c4];
+      out2[c4] = ToBf16x4(make_float4(scale * v.x * w.x, scale * v.y * w.y, scale * v.z * w.z,
+                                      scale * v.w * w.w));
+    }
+  }
 }
 
 // One stream of one token a block: rms_norm, then times the weight.
@@ -962,6 +1012,67 @@ __global__ void __launch_bounds__(kNormThreads)
     out[c] = __float2bfloat16(((scale * xr[c]) * extra_scale) * weight[c]);
   }
 }
+// Vectorized HC mix (float4 loads/stores, optional compact BF16 residual input).
+template <bool kBf16In>
+__global__ void __launch_bounds__(kNormThreads)
+    HcMixVecKernel(const void* __restrict__ x_raw, const float4* __restrict__ weight,
+                   const float4* __restrict__ gate, float4* __restrict__ dst, int width4, int hc,
+                   float eps, float inv_hc, float bias) {
+  __shared__ float shared[32];
+  __shared__ float scales[kMaxStreams];
+  const std::int64_t t = blockIdx.x;
+  const std::int64_t stride4 = static_cast<std::int64_t>(hc) * width4;
+  const float4* gt = gate + (t * stride4);
+  for (int k = 0; k < hc; ++k) {
+    const std::int64_t base4 = (t * stride4) + (static_cast<std::int64_t>(k) * width4);
+    float sum = 0.0f;
+    for (int c4 = static_cast<int>(threadIdx.x); c4 < width4; c4 += kNormThreads) {
+      const float4 v = kBf16In ? Bf16x4(static_cast<const uint2*>(x_raw)[base4 + c4])
+                               : static_cast<const float4*>(x_raw)[base4 + c4];
+      sum = fmaf(v.x, v.x, sum);
+      sum = fmaf(v.y, v.y, sum);
+      sum = fmaf(v.z, v.z, sum);
+      sum = fmaf(v.w, v.w, sum);
+    }
+    sum = WarpSum(sum);
+    if ((threadIdx.x & 31U) == 0U) {
+      shared[threadIdx.x >> 5U] = sum;
+    }
+    __syncthreads();
+    sum = WarpSum(shared[threadIdx.x & 31U]);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      scales[k] = rsqrtf((sum / static_cast<float>(width4 * 4)) + eps);
+    }
+  }
+  __syncthreads();
+  for (int c4 = static_cast<int>(threadIdx.x); c4 < width4; c4 += kNormThreads) {
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int k = 0; k < hc; ++k) {
+      const std::int64_t at4 = (static_cast<std::int64_t>(k) * width4) + c4;
+      const float4 xv = kBf16In ? Bf16x4(static_cast<const uint2*>(x_raw)[(t * stride4) + at4])
+                                : static_cast<const float4*>(x_raw)[(t * stride4) + at4];
+      const float4 wv = weight[at4];
+      const float4 gv = gt[at4];
+      const float s = scales[k];
+      const float gx = __fmul_rn(s * xv.x * wv.x, Sigmoid(gv.x));
+      const float gy = __fmul_rn(s * xv.y * wv.y, Sigmoid(gv.y));
+      const float gz = __fmul_rn(s * xv.z * wv.z, Sigmoid(gv.z));
+      const float gw = __fmul_rn(s * xv.w * wv.w, Sigmoid(gv.w));
+      if (k == 0) {
+        acc = make_float4(gx, gy, gz, gw);
+      } else {
+        acc.x += gx;
+        acc.y += gy;
+        acc.z += gz;
+        acc.w += gw;
+      }
+    }
+    dst[(t * width4) + c4] = make_float4(Scale(acc.x, inv_hc, bias), Scale(acc.y, inv_hc, bias),
+                                         Scale(acc.z, inv_hc, bias), Scale(acc.w, inv_hc, bias));
+  }
+}
+
 // One token a block: each stream's norm scale, then the gated streams
 // folded in order and scaled by 1 / hc.
 __global__ void __launch_bounds__(kNormThreads)
@@ -1234,7 +1345,7 @@ __global__ void MoeCombineHcKernel(const void* __restrict__ down_raw,
                                    const float* __restrict__ inject, float4* __restrict__ dst,
                                    int width4, int used, int ids_stride, int experts, int hc,
                                    float inv_hc, float bias, std::int64_t total4,
-                                   bool bf16_in = false) {
+                                   bool bf16_in = false, bool bf16_out = false) {
   const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
   if (i >= total4) {
     return;
@@ -1249,8 +1360,13 @@ __global__ void MoeCombineHcKernel(const void* __restrict__ down_raw,
     const float w = Scale(Sigmoid(Scale(inject[row], inv_hc, bias)), 2.0f, bias);
     const std::int64_t idx = (row * width4) + c4;
     const float4 r = bf16_in ? Bf16x4(reinterpret_cast<const uint2*>(res)[idx]) : res[idx];
-    dst[idx] = make_float4(r.x + __fmul_rn(acc.x, w), r.y + __fmul_rn(acc.y, w),
-                           r.z + __fmul_rn(acc.z, w), r.w + __fmul_rn(acc.w, w));
+    const float4 out_v = make_float4(r.x + __fmul_rn(acc.x, w), r.y + __fmul_rn(acc.y, w),
+                                     r.z + __fmul_rn(acc.z, w), r.w + __fmul_rn(acc.w, w));
+    if (bf16_out) {
+      reinterpret_cast<uint2*>(dst)[idx] = ToBf16x4(out_v);
+    } else {
+      dst[idx] = out_v;
+    }
   }
 }
 
@@ -4918,23 +5034,24 @@ std::expected<void, KernelFailure> RunPleMix(LaunchContext& launch, ggml_tensor*
 }
 
 std::expected<void, KernelFailure> RunHcCombineEx(LaunchContext& launch, ggml_tensor* node,
-                                                  bool bf16_in) {
+                                                  bool bf16_in, bool bf16_out) {
   if (auto checked = CheckHcCombine(node); !checked) {
     return checked;
   }
-  return launch.Run(base::Bytes(0), [node, bf16_in](ggml_backend_cuda_context& context) {
+  return launch.Run(base::Bytes(0), [node, bf16_in, bf16_out](ggml_backend_cuda_context& context) {
     const ggml_tensor* res = node->src[0];
     const std::int64_t n4 = ggml_nelements(node) / 4;
     const int hc = static_cast<int>(res->ne[1]);
     HcCombineKernel<<<Blocks(n4, kThreads), kThreads, 0, context.stream()>>>(
         static_cast<const float4*>(res->data), static_cast<const float4*>(node->src[1]->data),
         static_cast<const float*>(node->src[2]->data), static_cast<float4*>(node->data),
-        static_cast<int>(res->ne[0] / 4), hc, n4, 1.0f / static_cast<float>(hc), 0.0f, bf16_in);
+        static_cast<int>(res->ne[0] / 4), hc, n4, 1.0f / static_cast<float>(hc), 0.0f, bf16_in,
+        bf16_out);
   });
 }
 
 std::expected<void, KernelFailure> RunHcCombine(LaunchContext& launch, ggml_tensor* node) {
-  return RunHcCombineEx(launch, node, false);
+  return RunHcCombineEx(launch, node, false, false);
 }
 
 namespace {
@@ -6602,12 +6719,29 @@ std::expected<void, KernelFailure> RunNormAddDualNormBf16(LaunchContext& launch,
   });
 }
 
-std::expected<void, KernelFailure> RunHcNorm(LaunchContext& launch, ggml_tensor* node) {
-  if (auto checked = CheckHcNorm(node); !checked) {
+std::expected<void, KernelFailure> RunHcNormEx(LaunchContext& launch, ggml_tensor* node,
+                                               bool bf16_in) {
+  if (auto checked = bf16_in ? CheckHcNormBf16In(node) : CheckHcNorm(node); !checked) {
     return checked;
   }
-  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+  return launch.Run(base::Bytes(0), [node, bf16_in](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
+    if (bf16_in) {
+      const int width4 = static_cast<int>(x->ne[0] / 4);
+      const int hc = static_cast<int>(x->ne[1]);
+      const dim3 grid(static_cast<unsigned>(x->ne[2]), static_cast<unsigned>(hc));
+      const float eps = LlmpOpEps(node);
+      if (node->type == GGML_TYPE_BF16) {
+        HcNormBf16InKernel<nv_bfloat16><<<grid, kNormThreads, 0, context.stream()>>>(
+            static_cast<const uint2*>(x->data), static_cast<const float4*>(node->src[1]->data),
+            static_cast<nv_bfloat16*>(node->data), width4, hc, eps);
+      } else {
+        HcNormBf16InKernel<float><<<grid, kNormThreads, 0, context.stream()>>>(
+            static_cast<const uint2*>(x->data), static_cast<const float4*>(node->src[1]->data),
+            static_cast<float*>(node->data), width4, hc, eps);
+      }
+      return;
+    }
     if (!HcSmallSchedule(x)) {
       const auto go = [&]<typename T, int Threads>() {
         const auto stream_rows = x->ne[1] * x->ne[2];
@@ -6648,12 +6782,26 @@ std::expected<void, KernelFailure> RunHcNorm(LaunchContext& launch, ggml_tensor*
   });
 }
 
-std::expected<void, KernelFailure> RunHcMix(LaunchContext& launch, ggml_tensor* node) {
-  if (auto checked = CheckHcMix(node); !checked) {
+std::expected<void, KernelFailure> RunHcNorm(LaunchContext& launch, ggml_tensor* node) {
+  return RunHcNormEx(launch, node, false);
+}
+
+std::expected<void, KernelFailure> RunHcMixEx(LaunchContext& launch, ggml_tensor* node,
+                                              bool bf16_in) {
+  if (auto checked = bf16_in ? CheckHcMixBf16In(node) : CheckHcMix(node); !checked) {
     return checked;
   }
-  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+  return launch.Run(base::Bytes(0), [node, bf16_in](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
+    if (bf16_in) {
+      const int hc = static_cast<int>(x->ne[1]);
+      HcMixVecKernel<true><<<static_cast<unsigned>(x->ne[2]), kNormThreads, 0, context.stream()>>>(
+          x->data, static_cast<const float4*>(node->src[1]->data),
+          static_cast<const float4*>(node->src[2]->data), static_cast<float4*>(node->data),
+          static_cast<int>(x->ne[0] / 4), hc, LlmpOpEps(node), 1.0f / static_cast<float>(hc),
+          0.0f);
+      return;
+    }
     if (!HcSmallSchedule(x)) {
       const auto go = [&]<int Threads>() {
         HcMixWideKernel<Threads><<<static_cast<unsigned>(std::min<std::int64_t>(x->ne[2], 65535)),
@@ -6676,6 +6824,10 @@ std::expected<void, KernelFailure> RunHcMix(LaunchContext& launch, ggml_tensor* 
         static_cast<int>(x->ne[0]), hc, LlmpOpEps(node), 1.0f / static_cast<float>(hc), 0.0f,
         NormOrder(x, node->src[1]));
   });
+}
+
+std::expected<void, KernelFailure> RunHcMix(LaunchContext& launch, ggml_tensor* node) {
+  return RunHcMixEx(launch, node, false);
 }
 
 std::expected<void, KernelFailure> RunMoeGlu(LaunchContext& launch, ggml_tensor* node) {
@@ -6830,50 +6982,52 @@ std::expected<void, KernelFailure> RunMoeCombineAdd(LaunchContext& launch, ggml_
 }
 
 std::expected<void, KernelFailure> RunMoeCombineHcEx(LaunchContext& launch, ggml_tensor* combine,
-                                                     ggml_tensor* hc, bool bf16_in) {
+                                                     ggml_tensor* hc, bool bf16_in,
+                                                     bool bf16_out) {
   if (auto checked = CheckMoeCombineHc(combine, hc); !checked) {
     return checked;
   }
-  return launch.Run(base::Bytes(0), [combine, hc, bf16_in](ggml_backend_cuda_context& context) {
-    const MoeCombineInputs in = ExtractMoeCombineInputs(combine);
-    const ggml_tensor* res = hc->src[0];
-    const int hc_streams = static_cast<int>(res->ne[1]);
-    const std::int64_t total4 = ggml_nelements(combine) / 4;
-    const float4* shared_ptr =
-        in.shared != nullptr ? static_cast<const float4*>(in.shared->data) : nullptr;
-    const std::int32_t* ids_ptr =
-        in.ids != nullptr ? static_cast<const std::int32_t*>(in.ids->data) : nullptr;
-    const int ids_stride =
-        in.ids != nullptr ? static_cast<int>(in.ids->nb[1] / sizeof(std::int32_t)) : 0;
-    if (in.down->type == GGML_TYPE_BF16) {
-      MoeCombineHcKernel<true><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
-          in.down->data, ids_ptr,
-          in.scale != nullptr ? static_cast<const float*>(in.scale->data) : nullptr,
-          in.weights != nullptr ? static_cast<const float*>(in.weights->data) : nullptr, shared_ptr,
-          in.gate != nullptr ? static_cast<const float*>(in.gate->data) : nullptr,
-          static_cast<const float4*>(res->data), static_cast<const float*>(hc->src[2]->data),
-          static_cast<float4*>(hc->data), static_cast<int>(in.down->ne[0] / 4),
-          static_cast<int>(in.down->ne[1]), ids_stride,
-          in.scale != nullptr ? static_cast<int>(in.scale->ne[0]) : 0, hc_streams,
-          1.0f / static_cast<float>(hc_streams), 0.0f, total4, bf16_in);
-    } else {
-      MoeCombineHcKernel<false><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
-          in.down->data, ids_ptr,
-          in.scale != nullptr ? static_cast<const float*>(in.scale->data) : nullptr,
-          in.weights != nullptr ? static_cast<const float*>(in.weights->data) : nullptr, shared_ptr,
-          in.gate != nullptr ? static_cast<const float*>(in.gate->data) : nullptr,
-          static_cast<const float4*>(res->data), static_cast<const float*>(hc->src[2]->data),
-          static_cast<float4*>(hc->data), static_cast<int>(in.down->ne[0] / 4),
-          static_cast<int>(in.down->ne[1]), ids_stride,
-          in.scale != nullptr ? static_cast<int>(in.scale->ne[0]) : 0, hc_streams,
-          1.0f / static_cast<float>(hc_streams), 0.0f, total4, bf16_in);
-    }
-  });
+  return launch.Run(
+      base::Bytes(0), [combine, hc, bf16_in, bf16_out](ggml_backend_cuda_context& context) {
+        const MoeCombineInputs in = ExtractMoeCombineInputs(combine);
+        const ggml_tensor* res = hc->src[0];
+        const int hc_streams = static_cast<int>(res->ne[1]);
+        const std::int64_t total4 = ggml_nelements(combine) / 4;
+        const float4* shared_ptr =
+            in.shared != nullptr ? static_cast<const float4*>(in.shared->data) : nullptr;
+        const std::int32_t* ids_ptr =
+            in.ids != nullptr ? static_cast<const std::int32_t*>(in.ids->data) : nullptr;
+        const int ids_stride =
+            in.ids != nullptr ? static_cast<int>(in.ids->nb[1] / sizeof(std::int32_t)) : 0;
+        if (in.down->type == GGML_TYPE_BF16) {
+          MoeCombineHcKernel<true><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
+              in.down->data, ids_ptr,
+              in.scale != nullptr ? static_cast<const float*>(in.scale->data) : nullptr,
+              in.weights != nullptr ? static_cast<const float*>(in.weights->data) : nullptr,
+              shared_ptr, in.gate != nullptr ? static_cast<const float*>(in.gate->data) : nullptr,
+              static_cast<const float4*>(res->data), static_cast<const float*>(hc->src[2]->data),
+              static_cast<float4*>(hc->data), static_cast<int>(in.down->ne[0] / 4),
+              static_cast<int>(in.down->ne[1]), ids_stride,
+              in.scale != nullptr ? static_cast<int>(in.scale->ne[0]) : 0, hc_streams,
+              1.0f / static_cast<float>(hc_streams), 0.0f, total4, bf16_in, bf16_out);
+        } else {
+          MoeCombineHcKernel<false><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
+              in.down->data, ids_ptr,
+              in.scale != nullptr ? static_cast<const float*>(in.scale->data) : nullptr,
+              in.weights != nullptr ? static_cast<const float*>(in.weights->data) : nullptr,
+              shared_ptr, in.gate != nullptr ? static_cast<const float*>(in.gate->data) : nullptr,
+              static_cast<const float4*>(res->data), static_cast<const float*>(hc->src[2]->data),
+              static_cast<float4*>(hc->data), static_cast<int>(in.down->ne[0] / 4),
+              static_cast<int>(in.down->ne[1]), ids_stride,
+              in.scale != nullptr ? static_cast<int>(in.scale->ne[0]) : 0, hc_streams,
+              1.0f / static_cast<float>(hc_streams), 0.0f, total4, bf16_in, bf16_out);
+        }
+      });
 }
 
 std::expected<void, KernelFailure> RunMoeCombineHc(LaunchContext& launch, ggml_tensor* combine,
                                                    ggml_tensor* hc) {
-  return RunMoeCombineHcEx(launch, combine, hc, false);
+  return RunMoeCombineHcEx(launch, combine, hc, false, false);
 }
 
 std::expected<void, KernelFailure> RunGatedDeltaNetColumns(LaunchContext& launch,

@@ -2810,14 +2810,20 @@ constexpr Schedule kSchedules[] = {
      .tokens_max = 16,
      .types = kKQuants | Types({GGML_TYPE_Q8_0}),
      .variant = 17},
-    // Routed GGUF experts at one token: gate and up one row a block (r1
-    // w4), down two rows a warp.
+    // Routed GGUF experts at one token: short-K (<= 1 pass, e.g. IQ2_S K=2560
+    // = 80 lanes) uses warp r1 w4 p1 (v3) so all 32 lanes work with zero SMEM
+    // reduction; down uses two rows a warp (v4), longer-K gate+up keeps v0.
     {.form = SchedForm::kRouted,
      .tokens_max = 1,
      .types = kGgufExperts,
      .glu = SchedGlu::kWithout,
      .rows_multiple = 2,
      .variant = 4},
+    {.form = SchedForm::kRouted,
+     .tokens_max = 1,
+     .types = kGgufExperts,
+     .passes_max = 1,
+     .variant = 3},
     {.form = SchedForm::kRouted, .tokens_max = 1, .types = kGgufExperts, .variant = 0},
     // Dense rows shorter than one pass and not whole 256-value steps (320-
     // and 640-value rows): four rows a block.

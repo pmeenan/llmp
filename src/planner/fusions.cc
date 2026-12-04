@@ -870,61 +870,114 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
 
 // hc_bf16_residual (round 3): D-126 qualification gate for compacting internal
 // 4-stream HC residual buffers between HcPrep / MoeCombineHcPrep / MoeCombineHc
-// / HcCombine steps from F32 to BF16 during lowering.
+// / HcCombine / HcNorm / HcMix steps from F32 to BF16 during lowering.
 std::optional<Match> HcBf16ResidualMatch(const MatchContext& c, NodeId anchor) {
-  const ir::Node& prep = c.node(anchor);
-  if (c.taken(anchor) || prep.key != ir::Fused(FusedKind::kHcPrep) || prep.nsrc != 5 ||
-      prep.nout != 3 || !prep.src[0].valid() || !prep.src[2].valid() || !prep.src[3].valid() ||
-      !prep.src[4].valid()) {
+  const ir::Node& node = c.node(anchor);
+  if (c.taken(anchor)) {
     return std::nullopt;
   }
-  const ir::TensorDesc& xd = c.tensor(prep.src[0]);
-  const std::uint64_t width = xd.ne(0);
-  const std::uint64_t hc = xd.ne(1);
-  if (hc != 4 || width == 0 || width > 4096 || (width % 4U) != 0) {
-    return std::nullopt;
-  }
-  const TensorId streams = prep.out[2];
-  if (!streams.valid() || c.kept(streams) || c.external(streams)) {
-    return std::nullopt;
-  }
-  const auto readers = c.readers(streams);
-  if (readers.empty()) {
-    return std::nullopt;
-  }
-  for (const NodeId r : readers) {
-    const ir::Node& rn = c.node(r);
-    const bool ok =
-        ((rn.key == ir::Fused(FusedKind::kHcPrep) && rn.nsrc == 5 && rn.src[0] == streams) ||
-         (rn.key == ir::Fused(FusedKind::kHcCombine) && rn.nsrc == 3 && rn.src[0] == streams));
-    if (!ok) {
+  if (node.key == ir::Fused(FusedKind::kHcPrep)) {
+    if (node.nsrc != 5 || node.nout != 3 || !node.src[0].valid() || !node.src[2].valid() ||
+        !node.src[3].valid() || !node.src[4].valid()) {
       return std::nullopt;
     }
-  }
-  Building b(c);
-  if (!b.Add(anchor)) {
-    return std::nullopt;
-  }
-  const std::array<TensorId, 3> outs = {prep.out[0], prep.out[1], prep.out[2]};
-  if (!b.Closed(outs)) {
-    return std::nullopt;
-  }
-  const auto prep_params = prep.Params<ir::HcNormPostParams>();
-  auto emit = [anchor, prep_params](RewriteContext& r, int) {
-    const ir::Graph& g = r.original();
-    const ir::Node& q = g.node(anchor);
-    ContextOf(r, q);
-    const std::array<TensorId, 5> src = {r.Map(q.src[0]), r.Map(q.src[1]), r.Map(q.src[2]),
-                                         r.Map(q.src[3]), r.Map(q.src[4])};
-    const std::array<Encoding, 3> enc = {g.tensor(q.out[0]).format.encoding,
-                                         g.tensor(q.out[1]).format.encoding,
-                                         g.tensor(q.out[2]).format.encoding};
-    const ir::Outputs new_outs = r.builder().Fused(FusedKind::kHcPrep, src, prep_params, enc);
-    for (std::size_t i = 0; i < 3; ++i) {
-      r.Set(q.out[i], new_outs[i]);
+    const ir::TensorDesc& xd = c.tensor(node.src[0]);
+    const std::uint64_t width = xd.ne(0);
+    const std::uint64_t hc = xd.ne(1);
+    if (hc != 4 || width == 0 || width > 4096 || (width % 4U) != 0) {
+      return std::nullopt;
     }
-  };
-  return b.Finish({{anchor, 0}}, std::move(emit));
+    const TensorId streams = node.out[2];
+    if (!streams.valid() || c.kept(streams) || c.external(streams)) {
+      return std::nullopt;
+    }
+    const auto readers = c.readers(streams);
+    if (readers.empty()) {
+      return std::nullopt;
+    }
+    for (const NodeId r : readers) {
+      const ir::Node& rn = c.node(r);
+      const bool ok =
+          ((rn.key == ir::Fused(FusedKind::kHcPrep) && rn.nsrc == 5 && rn.src[0] == streams) ||
+           (rn.key == ir::Fused(FusedKind::kHcCombine) && rn.nsrc == 3 && rn.src[0] == streams));
+      if (!ok) {
+        return std::nullopt;
+      }
+    }
+    Building b(c);
+    if (!b.Add(anchor)) {
+      return std::nullopt;
+    }
+    const std::array<TensorId, 3> outs = {node.out[0], node.out[1], node.out[2]};
+    if (!b.Closed(outs)) {
+      return std::nullopt;
+    }
+    const auto prep_params = node.Params<ir::HcNormPostParams>();
+    auto emit = [anchor, prep_params](RewriteContext& r, int) {
+      const ir::Graph& g = r.original();
+      const ir::Node& q = g.node(anchor);
+      ContextOf(r, q);
+      const std::array<TensorId, 5> src = {r.Map(q.src[0]), r.Map(q.src[1]), r.Map(q.src[2]),
+                                           r.Map(q.src[3]), r.Map(q.src[4])};
+      const std::array<Encoding, 3> enc = {g.tensor(q.out[0]).format.encoding,
+                                           g.tensor(q.out[1]).format.encoding,
+                                           g.tensor(q.out[2]).format.encoding};
+      const ir::Outputs new_outs = r.builder().Fused(FusedKind::kHcPrep, src, prep_params, enc);
+      for (std::size_t i = 0; i < 3; ++i) {
+        r.Set(q.out[i], new_outs[i]);
+      }
+    };
+    return b.Finish({{anchor, 0}}, std::move(emit));
+  }
+  if (node.key == ir::Fused(FusedKind::kHcNorm) && node.nsrc == 2 && node.nout == 1 &&
+      node.src[0].valid() && node.src[1].valid()) {
+    const TensorId streams = node.src[0];
+    const NodeId prod = Made(c, streams);
+    if (!prod.valid() || c.node(prod).key != ir::Fused(FusedKind::kHcCombine) ||
+        c.kept(streams) || c.external(streams)) {
+      return std::nullopt;
+    }
+    const ir::TensorDesc& xd = c.tensor(streams);
+    const std::uint64_t width = xd.ne(0);
+    const std::uint64_t hc = xd.ne(1);
+    if (hc != 4 || width == 0 || width > 4096 || (width % 4U) != 0) {
+      return std::nullopt;
+    }
+    const auto readers = c.readers(streams);
+    if (readers.empty()) {
+      return std::nullopt;
+    }
+    for (const NodeId r : readers) {
+      const ir::Node& rn = c.node(r);
+      const bool ok =
+          ((rn.key == ir::Fused(FusedKind::kHcNorm) && rn.nsrc == 2 && rn.src[0] == streams) ||
+           (rn.key == ir::Fused(FusedKind::kHcFold) && rn.nsrc == 3 && rn.src[0] == streams) ||
+           (rn.key == ir::Fused(FusedKind::kHcCombine) && rn.nsrc == 3 && rn.src[0] == streams));
+      if (!ok) {
+        return std::nullopt;
+      }
+    }
+    Building b(c);
+    if (!b.Add(anchor)) {
+      return std::nullopt;
+    }
+    const std::array<TensorId, 1> outs = {node.out[0]};
+    if (!b.Closed(outs)) {
+      return std::nullopt;
+    }
+    const auto norm_params = node.Params<ir::NormParams>();
+    auto emit = [anchor, norm_params](RewriteContext& r, int) {
+      const ir::Graph& g = r.original();
+      const ir::Node& q = g.node(anchor);
+      ContextOf(r, q);
+      const std::array<TensorId, 2> src = {r.Map(q.src[0]), r.Map(q.src[1])};
+      const std::array<Encoding, 1> enc = {g.tensor(q.out[0]).format.encoding};
+      const ir::Outputs new_outs = r.builder().Fused(FusedKind::kHcNorm, src, norm_params, enc);
+      r.Set(q.out[0], new_outs[0]);
+    };
+    return b.Finish({{anchor, 0}}, std::move(emit));
+  }
+  return std::nullopt;
 }
 
 // hc_mix: a mix as GGML-form checkpoints' fused graph runs it (llmp.hc.norm

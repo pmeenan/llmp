@@ -996,7 +996,8 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                   std::uint64_t n = 0;
                   std::uint16_t role = *ordinal;
                   if (anchor == ir::Primitive(ir::Op::kRmsNorm) ||
-                      anchor == ir::Fused(ir::FusedKind::kHcPrep)) {
+                      anchor == ir::Fused(ir::FusedKind::kHcPrep) ||
+                      anchor == ir::Fused(ir::FusedKind::kHcNorm)) {
                     if (shape.rank != 1 || instance.stage.streams == 0 ||
                         (evidence.stream_rows && shape.ne[0] % instance.stage.streams != 0)) {
                       invalid = true;
