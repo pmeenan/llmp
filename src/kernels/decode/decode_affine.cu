@@ -4602,11 +4602,15 @@ __device__ __forceinline__ float AffineM1Dot8Sub(std::uint32_t word, std::uint32
   return s0 + s1;
 }
 
-template <std::uint32_t kM, bool kGlu, std::uint32_t kOuts>
-__global__ void __launch_bounds__(kAffineM1Warps * 32U, kM <= 2U ? 4 : 2)
+template <std::uint32_t kM, bool kGlu, std::uint32_t kOuts, bool kDistinctX>
+__global__ void __launch_bounds__(kAffineM1Warps * 32U,
+                                  (kM <= 2U && !(kDistinctX && kM == 2U)) ? 4 : 2)
     AffineZpVec128Kernel(const Args a) {
+  static_assert(!kDistinctX || (kGlu && kM <= 2U),
+                "distinct gate/up input is only for GLU with M <= 2");
   constexpr std::uint32_t kRows = kGlu ? (kOuts * 2U) : kOuts;
-  __shared__ float4 x_smem[2][kM][32 * 9];
+  constexpr std::uint32_t kXInputs = kDistinctX ? 2U : 1U;
+  __shared__ float4 x_smem[2][kXInputs][kM][32 * 9];
 
   const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t lane = threadIdx.x & 31U;
@@ -4704,6 +4708,7 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, kM <= 2U ? 4 : 2)
     }
   };
 
+  DecodePdlSync();
   uint4 wc_cur[kRows];
   float sv_cur[kRows];
   std::uint32_t ctr_cur[kRows];
@@ -4712,44 +4717,57 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, kM <= 2U ? 4 : 2)
   } else if (active && lane < tail) {
     load_w(lane, wc_cur, sv_cur, ctr_cur);
   }
-  DecodePdlSync();
 
   const auto load_x_stage = [&](int stage, std::uint32_t base_chunk, std::uint32_t valid_chunks) {
+    const auto load_one = [&](std::uint32_t xin, const float* x_ptr) {
 #pragma unroll
-    for (std::uint32_t m = 0U; m < kM; ++m) {
-      const auto* const x_base = reinterpret_cast<const float4*>(
-          a.x + (static_cast<std::uint64_t>(m) * a.x_stride) +
-          (static_cast<std::uint64_t>(base_chunk) << 5U));
+      for (std::uint32_t m = 0U; m < kM; ++m) {
+        const auto* const x_base = reinterpret_cast<const float4*>(
+            x_ptr + (static_cast<std::uint64_t>(m) * a.x_stride) +
+            (static_cast<std::uint64_t>(base_chunk) << 5U));
 #pragma unroll
-      for (std::uint32_t i = 0U; i < 2U; ++i) {
-        const std::uint32_t idx = threadIdx.x + (i * (kAffineM1Warps * 32U));
-        const std::uint32_t ch = idx >> 3U;
-        const std::uint32_t vec = idx & 7U;
-        if (ch < valid_chunks) {
-          x_smem[stage][m][(ch * 9U) + vec] = x_base[idx];
+        for (std::uint32_t i = 0U; i < 2U; ++i) {
+          const std::uint32_t idx = threadIdx.x + (i * (kAffineM1Warps * 32U));
+          const std::uint32_t ch = idx >> 3U;
+          const std::uint32_t vec = idx & 7U;
+          if (ch < valid_chunks) {
+            x_smem[stage][xin][m][(ch * 9U) + vec] = x_base[idx];
+          }
         }
       }
+    };
+    load_one(0U, a.x);
+    if constexpr (kDistinctX) {
+      load_one(1U, a.x2);
     }
   };
 
   const auto compute_chunk = [&](int stage, const uint4(&wc)[kRows], const float (&sv)[kRows],
                                  const std::uint32_t (&ctr)[kRows], float (&acc)[kRows][kM]) {
     if constexpr (kM == 1U) {
-      const float4* const x4 = &x_smem[stage][0][lane * 9U];
+      const float4* const x4_0 = &x_smem[stage][0][0][lane * 9U];
+      const float4* const x4_1 = kDistinctX ? &x_smem[stage][1][0][lane * 9U] : x4_0;
       float qd[kRows];
 #pragma unroll
       for (std::uint32_t r = 0U; r < kRows; ++r) qd[r] = 0.0f;
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
-        const float4 xa = x4[2 * q];
-        const float4 xb = x4[(2 * q) + 1];
+        const float4 xa0 = x4_0[2 * q];
+        const float4 xb0 = x4_0[(2 * q) + 1];
+        float4 xa1 = xa0;
+        float4 xb1 = xb0;
+        if constexpr (kDistinctX) {
+          xa1 = x4_1[2 * q];
+          xb1 = x4_1[(2 * q) + 1];
+        }
 #pragma unroll
         for (std::uint32_t r = 0U; r < kRows; ++r) {
           const std::uint32_t word = (q == 0)   ? wc[r].x
                                      : (q == 1) ? wc[r].y
                                      : (q == 2) ? wc[r].z
                                                 : wc[r].w;
-          qd[r] += AffineM1Dot8Sub(word, ctr[r], xa, xb);
+          const bool use1 = kDistinctX && ((r & 1U) != 0U);
+          qd[r] += AffineM1Dot8Sub(word, ctr[r], use1 ? xa1 : xa0, use1 ? xb1 : xb0);
         }
       }
 #pragma unroll
@@ -4775,11 +4793,13 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, kM <= 2U ? 4 : 2)
           const float2 p1 = AffineUnpack2F16Sub(word >> 4U, ctr[r]);
           const float2 p2 = AffineUnpack2F16Sub(word >> 8U, ctr[r]);
           const float2 p3 = AffineUnpack2F16Sub(word >> 12U, ctr[r]);
+          const std::uint32_t xin = kDistinctX ? (r & 1U) : 0U;
 #pragma unroll
           for (std::uint32_t m = 0U; m < kM; ++m) {
-            const float4 xa = x_smem[stage][m][(lane * 9U) + static_cast<std::uint32_t>(2 * q)];
+            const float4 xa =
+                x_smem[stage][xin][m][(lane * 9U) + static_cast<std::uint32_t>(2 * q)];
             const float4 xb =
-                x_smem[stage][m][(lane * 9U) + static_cast<std::uint32_t>((2 * q) + 1)];
+                x_smem[stage][xin][m][(lane * 9U) + static_cast<std::uint32_t>((2 * q) + 1)];
             float s0 = fmaf(p0.x, xa.x, 0.0f);
             float s1 = fmaf(p0.y, xb.x, 0.0f);
             s0 = fmaf(p1.x, xa.y, s0);
@@ -4901,7 +4921,7 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, kM <= 2U ? 4 : 2)
   }
 }
 
-template <std::uint32_t kM, std::uint32_t kOuts>
+template <std::uint32_t kM, std::uint32_t kOuts, bool kMultiX>
 __global__ void __launch_bounds__(kAffineM1Warps * 32U, kM <= 2U ? 4 : 2)
     AffineZpVec128MultiKernel(const MultiArgs a) {
   constexpr std::uint32_t kTileOut = kAffineM1Warps * kOuts;
@@ -4975,6 +4995,7 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, kM <= 2U ? 4 : 2)
     }
   };
 
+  DecodePdlSync();
   uint4 wc_cur[kOuts];
   float sv_cur[kOuts];
   std::uint32_t ctr_cur[kOuts];
@@ -4983,13 +5004,14 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, kM <= 2U ? 4 : 2)
   } else if (active && lane < tail) {
     load_w(lane, wc_cur, sv_cur, ctr_cur);
   }
-  DecodePdlSync();
 
+  const float* const x_proj =
+      kMultiX ? (a.x + (static_cast<std::uint64_t>(a.order_idx[proj]) * a.rows * p.k)) : a.x;
   const auto load_x_stage = [&](int stage, std::uint32_t base_chunk, std::uint32_t valid_chunks) {
 #pragma unroll
     for (std::uint32_t m = 0U; m < kM; ++m) {
       const auto* const x_base = reinterpret_cast<const float4*>(
-          a.x + (static_cast<std::uint64_t>(m) * a.x_stride) +
+          x_proj + (static_cast<std::uint64_t>(m) * a.x_stride) +
           (static_cast<std::uint64_t>(base_chunk) << 5U));
 #pragma unroll
       for (std::uint32_t i = 0U; i < 2U; ++i) {
@@ -5159,76 +5181,126 @@ bool AffineZpVec128WeightFits(const Operand& w) {
          (w.row_bytes & 15U) == 0U;
 }
 
+template <std::uint32_t kM, bool kGlu, bool kDistinctX>
+bool LaunchAffineZpVec128For(const Args& a, std::uint32_t sms, cudaStream_t s) {
+  if constexpr (kGlu) {
+    if constexpr (kM == 1U) {
+      if (Blocks(a.outputs, kAffineM1Warps * 2U) >= 2U * sms) {
+        return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128Kernel<kM, true, 2U, kDistinctX>,
+                                                  dim3(Blocks(a.outputs, kAffineM1Warps * 2U)), 0U,
+                                                  s, 1U, a);
+      }
+    }
+    return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128Kernel<kM, true, 1U, kDistinctX>,
+                                              dim3(Blocks(a.outputs, kAffineM1Warps * 1U)), 0U, s,
+                                              1U, a);
+  } else {
+    if constexpr (kM == 1U) {
+      if (Blocks(a.outputs, kAffineM1Warps * 4U) >= 3U * sms) {
+        return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128Kernel<kM, false, 4U, kDistinctX>,
+                                                  dim3(Blocks(a.outputs, kAffineM1Warps * 4U)), 0U,
+                                                  s, 1U, a);
+      }
+    }
+    if (Blocks(a.outputs, kAffineM1Warps * 2U) >= 2U * sms) {
+      return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128Kernel<kM, false, 2U, kDistinctX>,
+                                                dim3(Blocks(a.outputs, kAffineM1Warps * 2U)), 0U, s,
+                                                1U, a);
+    }
+    return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128Kernel<kM, false, 1U, kDistinctX>,
+                                              dim3(Blocks(a.outputs, kAffineM1Warps * 1U)), 0U, s,
+                                              1U, a);
+  }
+}
+
 template <bool kGlu>
 bool TryLaunchAffineZpVec128(const Args& a, Stream stream) {
   const AffineDevice device = AffineDeviceOf();
+  const bool permuted = (a.order != nullptr);
   if (device.arch < 80 || device.arch >= 90 || a.rows < 1U || a.rows > 4U ||
       a.vector_path != VectorPath::kAutoRows || a.outputs == 0U || a.vector_split != 0U ||
-      a.vector_cluster != 0U || a.vector_input != 0U || a.vector_mtile != 0U ||
-      a.order != nullptr || a.x == nullptr || (reinterpret_cast<std::uintptr_t>(a.x) & 15U) != 0U ||
-      (a.x_stride & 3U) != 0U || !AffineZpVec128WeightFits(a.w)) {
+      a.vector_cluster != 0U || a.vector_input != 0U || a.vector_mtile != 0U || a.x == nullptr ||
+      !AffineZpVec128WeightFits(a.w)) {
     return false;
   }
+  if (permuted) {
+    if (a.gather_scratch == nullptr || (reinterpret_cast<std::uintptr_t>(a.gather_scratch) & 15U) != 0U) {
+      return false;
+    }
+  } else {
+    if ((reinterpret_cast<std::uintptr_t>(a.x) & 15U) != 0U || (a.x_stride & 3U) != 0U) {
+      return false;
+    }
+  }
+  bool distinct_x = false;
   if constexpr (kGlu) {
     if (!AffineZpVec128WeightFits(a.w2) || a.w2.k != a.w.k || a.w2.group != a.w.group ||
         a.w2.scale_type != a.w.scale_type || (a.w2.biases != nullptr) != (a.w.biases != nullptr) ||
-        a.order2 != nullptr || (a.x2 != nullptr && a.x2 != a.x)) {
+        (a.x2 != nullptr && a.x2 != a.x)) {
       return false;
+    }
+    if (!permuted) {
+      if (a.order2 != nullptr) return false;
+    } else if (a.order2 != nullptr && a.order2 != a.order) {
+      if (a.rows > 2U) return false;
+      distinct_x = true;
     }
   }
   if (a.rows >= 2U && device.l2_bytes > 0U && AffineCodes<kGlu>(a) >= device.l2_bytes) {
     return false;
   }
+  Args mat = a;
+  if (permuted) {
+    if (auto ok = MaterializePermutedInput<kGlu>(mat, stream); !ok) return false;
+  }
   const auto sms = static_cast<std::uint32_t>(std::max(device.sms, 1));
   auto* const s = static_cast<cudaStream_t>(stream);
-  auto launch_m = [&]<std::uint32_t kM>() -> bool {
-    if constexpr (kGlu) {
-      if constexpr (kM == 1U) {
-        if (Blocks(a.outputs, kAffineM1Warps * 2U) >= 2U * sms) {
-          return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128Kernel<kM, true, 2U>,
-                                                    dim3(Blocks(a.outputs, kAffineM1Warps * 2U)),
-                                                    0U, s, 1U, a);
-        }
-      }
-      return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128Kernel<kM, true, 1U>,
-                                                dim3(Blocks(a.outputs, kAffineM1Warps * 1U)), 0U, s,
-                                                1U, a);
-    } else {
-      if constexpr (kM == 1U) {
-        if (Blocks(a.outputs, kAffineM1Warps * 4U) >= 3U * sms) {
-          return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128Kernel<kM, false, 4U>,
-                                                    dim3(Blocks(a.outputs, kAffineM1Warps * 4U)),
-                                                    0U, s, 1U, a);
-        }
-      }
-      if (Blocks(a.outputs, kAffineM1Warps * 2U) >= 2U * sms) {
-        return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128Kernel<kM, false, 2U>,
-                                                  dim3(Blocks(a.outputs, kAffineM1Warps * 2U)), 0U,
-                                                  s, 1U, a);
-      }
-      return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128Kernel<kM, false, 1U>,
-                                                dim3(Blocks(a.outputs, kAffineM1Warps * 1U)), 0U, s,
-                                                1U, a);
-    }
-  };
-  switch (a.rows) {
+  switch (mat.rows) {
     case 1U:
-      return launch_m.template operator()<1U>();
+      if constexpr (kGlu) {
+        if (distinct_x) return LaunchAffineZpVec128For<1U, kGlu, true>(mat, sms, s);
+      }
+      return LaunchAffineZpVec128For<1U, kGlu, false>(mat, sms, s);
     case 2U:
-      return launch_m.template operator()<2U>();
+      if constexpr (kGlu) {
+        if (distinct_x) return LaunchAffineZpVec128For<2U, kGlu, true>(mat, sms, s);
+      }
+      return LaunchAffineZpVec128For<2U, kGlu, false>(mat, sms, s);
     case 3U:
-      return launch_m.template operator()<3U>();
+      return LaunchAffineZpVec128For<3U, kGlu, false>(mat, sms, s);
     case 4U:
-      return launch_m.template operator()<4U>();
+      return LaunchAffineZpVec128For<4U, kGlu, false>(mat, sms, s);
     default:
       return false;
   }
 }
 
+template <std::uint32_t kM, bool kMultiX>
+bool LaunchAffineZpVec128MultiFor(const MultiArgs& a, std::uint32_t sms, cudaStream_t s) {
+  auto count_tiles = [&](std::uint32_t outs_per_warp) {
+    const std::uint32_t tile_out = kAffineM1Warps * outs_per_warp;
+    std::uint32_t total = 0U;
+    for (std::uint32_t i = 0U; i < a.num_projs; ++i) {
+      total += (a.outputs[i] + tile_out - 1U) / tile_out;
+    }
+    return total;
+  };
+  const std::uint32_t t2 = count_tiles(2U);
+  if (t2 >= 2U * sms) {
+    return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128MultiKernel<kM, 2U, kMultiX>, dim3(t2),
+                                              0U, s, 1U, a);
+  }
+  const std::uint32_t t1 = count_tiles(1U);
+  return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128MultiKernel<kM, 1U, kMultiX>, dim3(t1),
+                                            0U, s, 1U, a);
+}
+
 bool TryLaunchAffineZpVec128Multi(const MultiArgs& a, const AffineDevice& device, cudaStream_t s) {
-  if (device.arch < 80 || device.arch >= 90 || a.rows < 1U || a.rows > 4U || a.permuted ||
-      a.x == nullptr || (reinterpret_cast<std::uintptr_t>(a.x) & 15U) != 0U ||
-      (a.x_stride & 3U) != 0U) {
+  if (device.arch < 80 || device.arch >= 90 || a.rows < 1U || a.rows > 4U || a.x == nullptr) {
+    return false;
+  }
+  if (!a.permuted &&
+      ((reinterpret_cast<std::uintptr_t>(a.x) & 15U) != 0U || (a.x_stride & 3U) != 0U)) {
     return false;
   }
   std::uint64_t total_codes = 0U;
@@ -5238,39 +5310,82 @@ bool TryLaunchAffineZpVec128Multi(const MultiArgs& a, const AffineDevice& device
         (a.w[i].biases != nullptr) != (a.w[0].biases != nullptr) || a.outputs[i] == 0U) {
       return false;
     }
+    if (a.permuted && a.w[i].input_order == nullptr) return false;
     total_codes += (static_cast<std::uint64_t>(a.outputs[i]) * a.w[0].k) / 2U;
   }
   if (a.rows >= 2U && device.l2_bytes > 0U && total_codes >= device.l2_bytes) {
     return false;
   }
-  const auto sms = static_cast<std::uint32_t>(std::max(device.sms, 1));
-  auto count_tiles = [&](std::uint32_t outs_per_warp) {
-    const std::uint32_t tile_out = kAffineM1Warps * outs_per_warp;
-    std::uint32_t total = 0U;
+  MultiArgs mat = a;
+  bool multi_x = false;
+  if (a.permuted) {
+    if (a.num_orders == 0U || a.num_orders > kMaxMultiProjs) return false;
     for (std::uint32_t i = 0U; i < a.num_projs; ++i) {
-      total += (a.outputs[i] + tile_out - 1U) / tile_out;
+      if (a.w[i].input_order == nullptr || a.order_idx[i] >= a.num_orders) return false;
     }
-    return total;
-  };
-  auto launch_m = [&]<std::uint32_t kM>() -> bool {
-    const std::uint32_t t2 = count_tiles(2U);
-    if (t2 >= 2U * sms) {
-      return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128MultiKernel<kM, 2U>, dim3(t2), 0U, s,
-                                                1U, a);
+    const std::uint64_t row_elems = static_cast<std::uint64_t>(a.rows) * a.w[0].k;
+    if (a.num_orders == 1U) {
+      if (a.gather_scratch == nullptr ||
+          (reinterpret_cast<std::uintptr_t>(a.gather_scratch) & 15U) != 0U) {
+        return false;
+      }
+      if (auto ok = LaunchGatherColumns({.order = a.w[0].input_order,
+                                         .k = a.w[0].k,
+                                         .x = a.x,
+                                         .rows = a.rows,
+                                         .x_stride = a.x_stride,
+                                         .out = a.gather_scratch},
+                                        s);
+          !ok) {
+        return false;
+      }
+      mat.x = a.gather_scratch;
+      mat.x_stride = a.w[0].k;
+      mat.permuted = false;
+    } else {
+      const std::uint64_t need_bytes =
+          static_cast<std::uint64_t>(a.num_orders) * row_elems * sizeof(float);
+      if (a.prepared == nullptr || a.prepared_bytes < need_bytes ||
+          (reinterpret_cast<std::uintptr_t>(a.prepared) & 15U) != 0U) {
+        return false;
+      }
+      auto* const dst_base = static_cast<float*>(a.prepared);
+      bool done[kMaxMultiProjs] = {};
+      for (std::uint32_t i = 0U; i < a.num_projs; ++i) {
+        const std::uint32_t u = a.order_idx[i];
+        if (done[u]) continue;
+        done[u] = true;
+        if (auto ok = LaunchGatherColumns({.order = a.w[i].input_order,
+                                           .k = a.w[0].k,
+                                           .x = a.x,
+                                           .rows = a.rows,
+                                           .x_stride = a.x_stride,
+                                           .out = dst_base + (u * row_elems)},
+                                          s);
+            !ok) {
+          return false;
+        }
+      }
+      mat.x = dst_base;
+      mat.x_stride = a.w[0].k;
+      mat.permuted = false;
+      multi_x = true;
     }
-    const std::uint32_t t1 = count_tiles(1U);
-    return AffineLaunch<kAffineM1Warps * 32U>(AffineZpVec128MultiKernel<kM, 1U>, dim3(t1), 0U, s,
-                                              1U, a);
-  };
-  switch (a.rows) {
+  }
+  const auto sms = static_cast<std::uint32_t>(std::max(device.sms, 1));
+  switch (mat.rows) {
     case 1U:
-      return launch_m.template operator()<1U>();
+      return multi_x ? LaunchAffineZpVec128MultiFor<1U, true>(mat, sms, s)
+                     : LaunchAffineZpVec128MultiFor<1U, false>(mat, sms, s);
     case 2U:
-      return launch_m.template operator()<2U>();
+      return multi_x ? LaunchAffineZpVec128MultiFor<2U, true>(mat, sms, s)
+                     : LaunchAffineZpVec128MultiFor<2U, false>(mat, sms, s);
     case 3U:
-      return launch_m.template operator()<3U>();
+      return multi_x ? LaunchAffineZpVec128MultiFor<3U, true>(mat, sms, s)
+                     : LaunchAffineZpVec128MultiFor<3U, false>(mat, sms, s);
     case 4U:
-      return launch_m.template operator()<4U>();
+      return multi_x ? LaunchAffineZpVec128MultiFor<4U, true>(mat, sms, s)
+                     : LaunchAffineZpVec128MultiFor<4U, false>(mat, sms, s);
     default:
       return false;
   }
@@ -12734,9 +12849,13 @@ bool TryLaunchAffineMultiGroup(const MultiArgs& a, const AffineDevice& device, c
     num_orders = 0U;
     for (std::uint32_t i = 0U; i < ma.num_projs; ++i) {
       const std::uint32_t* const ord = ma.w[i].input_order;
-      if (ord == nullptr || reinterpret_cast<std::uintptr_t>(ord) % 16U != 0U) {
+      if (ord == nullptr) {
         orders_ok = false;
+        num_orders = 0U;
         break;
+      }
+      if (reinterpret_cast<std::uintptr_t>(ord) % 16U != 0U) {
+        orders_ok = false;
       }
       std::uint32_t found = num_orders;
       for (std::uint32_t u = 0U; u < num_orders; ++u) {
