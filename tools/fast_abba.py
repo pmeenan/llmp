@@ -153,6 +153,7 @@ class BenchConfig:
     fail_fast: float = DEFAULT_FAIL_FAST
     near_tie_margin: float = DEFAULT_NEAR_TIE_MARGIN
     no_solo: bool = False
+    unique_prompts: bool = False
     ignore_eos: bool = False
     skip_speed: bool = False
     skip_batch: bool = False
@@ -1137,6 +1138,20 @@ def verify_llama_cache_n(reply: dict[str, Any], *, context: str) -> None:
             )
 
 
+def verify_openai_cached_tokens(reply: dict[str, Any], *, context: str) -> None:
+    """Enforce usage.prompt_tokens_details.cached_tokens == 0 on OpenAI-API servers."""
+    usage = reply.get("usage")
+    if isinstance(usage, dict):
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict) and "cached_tokens" in details:
+            cached = details["cached_tokens"]
+            if cached:
+                raise CacheViolationError(
+                    f"OpenAI-API cache violation ({context}): "
+                    f"usage.prompt_tokens_details.cached_tokens={cached} (expected 0)"
+                )
+
+
 def complete(
     api: str,
     base: str,
@@ -1150,6 +1165,7 @@ def complete(
     ignore_eos: bool = False,
     timeout_s: float = 3600.0,
     context_label: str = "",
+    check_cache: bool = True,
 ) -> dict[str, Any]:
     """Send one greedy completion request and return wall time, count, tokens, margins.
 
@@ -1183,6 +1199,8 @@ def complete(
             extra_headers={"X-Request-Id": req_id},
         )
         wall = time.monotonic() - started
+        if check_cache:
+            verify_openai_cached_tokens(reply, context=context_label or f"gen={gen}")
         choice = reply["choices"][0]
         tokens: list[int] | None = None
         margins: list[float] | None = None
@@ -1412,6 +1430,7 @@ def run_arm_workload(
         need_tokens: bool = False,
         need_margins: bool = False,
         context_label: str,
+        check_cache: bool = True,
     ) -> dict[str, Any]:
         req_timeout = _budget(context_label)
         try:
@@ -1427,6 +1446,7 @@ def run_arm_workload(
                 ignore_eos=cfg.ignore_eos,
                 timeout_s=req_timeout,
                 context_label=context_label,
+                check_cache=check_cache,
             )
         except BaseException as exc:
             if block_deadline is not None and _is_timeout_error(exc):
@@ -1493,6 +1513,29 @@ def run_arm_workload(
     cell_windows: dict[str, list[tuple[float, float]]] = {}
     speed_rows: list[dict[str, Any]] = []
     batch_cells: list[dict[str, Any]] = []
+    nonce_pool: list[int] = []
+    if cfg.unique_prompts:
+        seen_ids: set[int] = set()
+        for tid in ids:
+            if tid not in seen_ids:
+                seen_ids.add(tid)
+                nonce_pool.append(tid)
+                if len(nonce_pool) >= 4096:
+                    break
+    nonce_seq = [0]
+
+    def _with_nonce(prompt: list[int], tag: str) -> list[int]:
+        if not cfg.unique_prompts or not prompt or not nonce_pool:
+            return prompt
+        h = int.from_bytes(
+            hashlib.sha256(f"{arm_label}:{tag}:{nonce_seq[0]}".encode("utf-8")).digest()[:4],
+            "little",
+        )
+        nonce_seq[0] += 1
+        tok0 = nonce_pool[h % len(nonce_pool)]
+        if tok0 == prompt[0] and len(nonce_pool) > 1:
+            tok0 = nonce_pool[(h + 1) % len(nonce_pool)]
+        return [tok0, *prompt[1:]]
 
     try:
         if run_speed:
@@ -1508,7 +1551,7 @@ def run_arm_workload(
                         )
                     t_p0 = time.monotonic()
                     one = _call_complete(
-                        prompt,
+                        _with_nonce(prompt, f"d{depth}_r{r}_1"),
                         1,
                         context_label=f"{arm_label}:speed_d{depth}_r{r}_1",
                     )
@@ -1517,7 +1560,7 @@ def run_arm_workload(
 
                     t_d0 = time.monotonic()
                     full = _call_complete(
-                        prompt,
+                        _with_nonce(prompt, f"d{depth}_r{r}_gen{cfg.gen}"),
                         cfg.gen,
                         context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen}",
                     )
@@ -1535,7 +1578,7 @@ def run_arm_workload(
                     }
                     if cfg.gen_long and cfg.gen_long > cfg.gen:
                         longer = _call_complete(
-                            prompt,
+                            _with_nonce(prompt, f"d{depth}_r{r}_gen{cfg.gen_long}"),
                             cfg.gen_long,
                             context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen_long}",
                         )
@@ -1562,7 +1605,7 @@ def run_arm_workload(
                     )
             solo = (
                 []
-                if cfg.no_solo
+                if (cfg.no_solo or cfg.unique_prompts)
                 else [
                     _call_complete(
                         p,
@@ -1575,8 +1618,14 @@ def run_arm_workload(
                 ]
             )
             for cell in cfg.cells:
+                p_one = [
+                    _with_nonce(prompts[i], f"c{cell}_1_{i}") for i in range(cell)
+                ]
+                p_gen = [
+                    _with_nonce(prompts[i], f"c{cell}_gen_{i}") for i in range(cell)
+                ]
                 wall1, _ = _call_together(
-                    prompts[:cell],
+                    p_one,
                     1,
                     need_tokens=False,
                     need_margins=False,
@@ -1584,7 +1633,7 @@ def run_arm_workload(
                 )
                 t_c0 = time.monotonic()
                 wall, results = _call_together(
-                    prompts[:cell],
+                    p_gen,
                     cfg.gen,
                     need_tokens=not cfg.no_solo,
                     need_margins=False,
@@ -1596,18 +1645,33 @@ def run_arm_workload(
                 decode_tokens = sum(max(r["count"] - 1, 0) for r in results)
                 total_tokens = sum(r["count"] for r in results)
                 batch_decode_tok_s = _safe_rate(decode_tokens, wall - wall1)
+                cell_solo = (
+                    [
+                        _call_complete(
+                            p_gen[i],
+                            cfg.gen,
+                            need_tokens=True,
+                            need_margins=True,
+                            context_label=f"{arm_label}:batch_c{cell}_solo_{i}",
+                            check_cache=False,
+                        )
+                        for i in range(cell)
+                    ]
+                    if (cfg.unique_prompts and not cfg.no_solo)
+                    else solo
+                )
                 greedy: list[dict[str, Any]] = []
-                if solo:
+                if cell_solo:
                     for i, r in enumerate(results):
                         info = _check_parting(
                             r["tokens"] or [],
-                            solo[i]["tokens"] or [],
-                            solo[i]["margins"] or [],
+                            cell_solo[i]["tokens"] or [],
+                            cell_solo[i]["margins"] or [],
                             cfg.near_tie_margin,
                         )
                         greedy.append({"request": i, **info})
                 greedy_ok: bool | None = (
-                    all(g["equal"] or g["near_tie"] for g in greedy) if solo else None
+                    all(g["equal"] or g["near_tie"] for g in greedy) if cell_solo else None
                 )
                 batch_cells.append(
                     {
@@ -3867,6 +3931,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--near-tie-margin", type=float, default=DEFAULT_NEAR_TIE_MARGIN,
                         help="Near-tie logprob margin in nats for greedy_ok (default: 0.5).")
     parser.add_argument("--no-solo", action="store_true", help="Skip solo greedy cross-check in batch.")
+    parser.add_argument(
+        "--unique-prompts",
+        action="store_true",
+        help="Assign a unique token-0 nonce to every timed request and run solo checks after each cell to prevent in-slot prefix caching.",
+    )
     parser.add_argument("--ignore-eos", action="store_true", help="Pass ignore_eos=true to engines.")
 
     # D-142 parity gate options
@@ -4138,6 +4207,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fail_fast=args.fail_fast,
         near_tie_margin=args.near_tie_margin,
         no_solo=args.no_solo,
+        unique_prompts=args.unique_prompts,
         ignore_eos=args.ignore_eos,
         skip_speed=args.skip_speed,
         skip_batch=args.skip_batch,
