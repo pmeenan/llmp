@@ -16128,9 +16128,23 @@ TEST_F(GgmlExtOpsTest, MulMatBf16SiblingsBitExactVsStandalone) {
         Launched(kg::MulMatBf16Vec(launch(), ref), "bf16_vec_ref");
         const auto want = Download(ref);
         ASSERT_EQ(got.size(), want.size());
-        EXPECT_EQ(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)), 0)
-            << "bf16_siblings bit-exact mismatch case=" << ci << " sibling=" << i
-            << " n=" << sc.ns[i] << " rows=" << rows;
+        // Standalone MulMatBf16Vec routes n >= 256, k >= 1024 to the 32-lane
+        // Float16Vec256WarpPdlKernel (Wave 26A), which has a different F32
+        // reduction tree than MulMatBf16Siblings's 128/256-thread block kernel.
+        if (sc.ns[i] >= 256 && sc.k >= 1024) {
+          for (std::size_t j = 0; j < got.size(); ++j) {
+            ASSERT_TRUE(std::isfinite(got[j]) && std::isfinite(want[j]))
+                << "non-finite case=" << ci << " sibling=" << i << " j=" << j;
+            const float tol = 1e-5f * std::max(1.0f, std::abs(want[j]));
+            EXPECT_NEAR(got[j], want[j], tol)
+                << "bf16_siblings mismatch case=" << ci << " sibling=" << i
+                << " n=" << sc.ns[i] << " rows=" << rows << " j=" << j;
+          }
+        } else {
+          EXPECT_EQ(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)), 0)
+              << "bf16_siblings bit-exact mismatch case=" << ci << " sibling=" << i
+              << " n=" << sc.ns[i] << " rows=" << rows;
+        }
       }
     }
   }
