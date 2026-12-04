@@ -421,11 +421,17 @@ constexpr std::array<Rule, 4> kOwnerAttention = {
      {.operand = 3, .encodings = kF16, .layouts = kDense}}};
 constexpr std::array<Rule, 1> kMaskPositions = {
     {{.operand = 0, .encodings = kI32, .layouts = kDense}}};
-// kMatMulId's (as, b, ids).
-constexpr std::array<Rule, 3> kQuantExperts = {
+// kMatMulId's (as, b, ids) and output.
+constexpr std::array<Rule, 4> kQuantExperts = {
     {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
-     {.operand = 2, .encodings = kI32, .layouts = kDense}}};
+     {.operand = 2, .encodings = kI32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kQuantExpertsBf16Out = {
+    {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kI32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32Bf16, .layouts = kDense}}};
 constexpr std::array<Rule, 4> kQuantExpertsGlu = {
     {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
      {.operand = 1, .encodings = kQuantized, .layouts = kGgml},
@@ -6542,6 +6548,32 @@ bool AcceptsGatedCombine(const ex::CapabilityQuery& q) {
   return true;
 }
 bool AcceptsAny(const ex::CapabilityQuery& q) { return Built(q); }
+bool AcceptsQuantExpertsOut(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (out == nullptr || out->encoding == Encoding::kF32) return true;
+  if (out->encoding != Encoding::kBF16 ||
+      (q.features & (ex::kInt8Mma | ex::kBf16Mma)) != (ex::kInt8Mma | ex::kBf16Mma) ||
+      q.rows <= 32 || q.n == 0) {
+    return false;
+  }
+  const auto* w = Operand(q, 0);
+  if (w == nullptr) return false;
+  switch (w->encoding) {
+    case Encoding::kQ8_0:
+    case Encoding::kIQ4_NL:
+      return q.k > 0 && q.k % 32 == 0;
+    case Encoding::kQ2_K:
+    case Encoding::kQ3_K:
+    case Encoding::kQ4_K:
+    case Encoding::kQ5_K:
+    case Encoding::kQ6_K:
+    case Encoding::kIQ4_XS:
+      return q.k > 0 && q.k % 256 == 0;
+    default:
+      return false;
+  }
+}
 bool AcceptsPrepared(const ex::CapabilityQuery& q) {
   if (!Built(q) || !Routed(q)) return false;
   if (UsesWideQ6KMma(q)) return false;
@@ -7460,16 +7492,22 @@ const std::array kEntries = {
           Cap(F(FusedKind::kMatMulIdAdd), kQuantExpertsAdd, &AcceptsMulMatIdVecQAdd, false, {}, 1),
           "; selectable past Pascal at 1..8 rows: routed product + per-expert bias via "
           "ggml_cuda_mul_mat_vec_q (mul_mat_vec_q_moe / mul_mat_vec_q<type, 1, true>)"},
-    Entry{kMulMatIdQ, Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsAny, false, kMulMatIdGroup),
+    Entry{kMulMatIdQ,
+          Cap(P(Op::kMatMulId), kQuantExpertsBf16Out, &AcceptsQuantExpertsOut, false,
+              kMulMatIdGroup),
           kBuilt},
     Entry{"ggml.mul_mat_id.mmvq_rows",
           Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsQuantRows, true, kMulMatIdGroup),
           "; a D-092 exact verify's expert products of 1..32 tokens, each token's the one-token "
           "launch's (llmp.mul_mat_id.mmvq_rows)"},
     Entry{kMulMatIdQCompact,
-          Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsAny, false, kMulMatIdGroup), kBuilt},
+          Cap(P(Op::kMatMulId), kQuantExpertsBf16Out, &AcceptsQuantExpertsOut, false,
+              kMulMatIdGroup),
+          kBuilt},
     Entry{kMulMatIdQCompactPrequant,
-          Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsAny, false, kMulMatIdGroup), kBuilt},
+          Cap(P(Op::kMatMulId), kQuantExpertsBf16Out, &AcceptsQuantExpertsOut, false,
+              kMulMatIdGroup),
+          kBuilt},
     Entry{kMulMatIdQ2D2r, Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsAny, false, kMulMatIdGroup),
           kBuilt},
     Entry{kDsv4RouteName, Cap(P(Op::kRoute), kSelectedRouteRules, &AcceptsSelectedRoute, true),

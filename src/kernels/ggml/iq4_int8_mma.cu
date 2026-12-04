@@ -22,8 +22,8 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
                             const ggml_cuda_mm_id_tile_spec* __restrict__ tile_spec,
                             float* __restrict__ dst, const float* __restrict__ add,
                             const float* __restrict__ gate_f32, void* __restrict__ q8_dst,
-                            int q8_dst_layout, ggml_glu_op glu_op, float glu_limit, int nrows_x,
-                            int ncols_dst, int blocks_per_row, int64_t stride_row_x,
+                            int q8_dst_layout, ggml_glu_op glu_op, float glu_limit, bool dst_bf16,
+                            int nrows_x, int ncols_dst, int blocks_per_row, int64_t stride_row_x,
                             int64_t stride_channel_x, int64_t stride_sample_x,
                             int64_t total_x_bytes, int64_t ncols_y, int64_t stride_channel_y,
                             int64_t stride_sample_y, int64_t stride_col_dst,
@@ -354,11 +354,11 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
 
   WriteEpilogue<kBM, kBN, kNumThreads, kWarpsM, kWarpsN, kMTiles, kNTiles, kIds, kGlu>(
       acc, smem_raw, ids_dst_s, dst_plane, add_plane, gate_f32, q8_dst, q8_dst_layout, glu_op,
-      glu_limit, row_base_global, valid_rows, col_low, col_diff, ncols_dst, stride_col_dst,
-      stride_col_add, tid, warp_id, lane, warp_m, warp_n);
+      glu_limit, dst_bf16, row_base_global, valid_rows, col_low, col_diff, ncols_dst,
+      stride_col_dst, stride_col_add, tid, warp_id, lane, warp_m, warp_n);
 #else
   GGML_UNUSED_VARS(x, x_gate, y, ids_dst, tile_spec, dst, add, gate_f32, q8_dst, q8_dst_layout,
-                   glu_op, glu_limit, nrows_x, ncols_dst, blocks_per_row, stride_row_x,
+                   glu_op, glu_limit, dst_bf16, nrows_x, ncols_dst, blocks_per_row, stride_row_x,
                    stride_channel_x, stride_sample_x, total_x_bytes, ncols_y, stride_channel_y,
                    stride_sample_y, stride_col_dst, stride_channel_dst, stride_sample_dst,
                    stride_col_add, stride_channel_add, stride_sample_add, nchannels_y,
@@ -377,8 +377,8 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
                             const ggml_cuda_mm_id_tile_spec* __restrict__ tile_spec,
                             float* __restrict__ dst, const float* __restrict__ add,
                             const float* __restrict__ gate_f32, void* __restrict__ q8_dst,
-                            int q8_dst_layout, ggml_glu_op glu_op, float glu_limit, int nrows_x,
-                            int ncols_dst, int blocks_per_row, int64_t stride_row_x,
+                            int q8_dst_layout, ggml_glu_op glu_op, float glu_limit, bool dst_bf16,
+                            int nrows_x, int ncols_dst, int blocks_per_row, int64_t stride_row_x,
                             int64_t stride_channel_x, int64_t stride_sample_x,
                             int64_t total_x_bytes, int64_t ncols_y, int64_t stride_channel_y,
                             int64_t stride_sample_y, int64_t stride_col_dst,
@@ -635,11 +635,11 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
 
   WriteEpilogue<kBM, kBN, kNumThreads, kWarpsM, kWarpsN, kMTiles, kNTiles, kIds, kGlu>(
       acc, smem_raw, ids_dst_s, dst_plane, add_plane, gate_f32, q8_dst, q8_dst_layout, glu_op,
-      glu_limit, row_base_global, valid_rows, col_low, col_diff, ncols_dst, stride_col_dst,
-      stride_col_add, tid, warp_id, lane, warp_m, warp_n);
+      glu_limit, dst_bf16, row_base_global, valid_rows, col_low, col_diff, ncols_dst,
+      stride_col_dst, stride_col_add, tid, warp_id, lane, warp_m, warp_n);
 #else
   GGML_UNUSED_VARS(x, x_gate, y, ids_dst, tile_spec, dst, add, gate_f32, q8_dst, q8_dst_layout,
-                   glu_op, glu_limit, nrows_x, ncols_dst, blocks_per_row, stride_row_x,
+                   glu_op, glu_limit, dst_bf16, nrows_x, ncols_dst, blocks_per_row, stride_row_x,
                    stride_channel_x, stride_sample_x, total_x_bytes, ncols_y, stride_channel_y,
                    stride_sample_y, stride_col_dst, stride_channel_dst, stride_sample_dst,
                    stride_col_add, stride_channel_add, stride_sample_add, nchannels_y,
@@ -651,7 +651,8 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
 template <int kBM, int kBN, int kNumThreads, int kWarpsM, int kWarpsN, int kStagesY,
           int kMinBlocks, bool kIds, bool kGlu>
 cudaError_t DispatchIq4Xs(const mmq_args& args, const float* gate_f32, ggml_glu_op glu_op,
-                          float glu_limit, void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
+                          float glu_limit, void* q8_dst, int q8_dst_layout, bool dst_bf16,
+                          cudaStream_t stream) {
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
   constexpr size_t kMainNoIds = 2 * static_cast<size_t>(kBM) * 144 +
                                 kStagesY * static_cast<size_t>(kBN) * kColYBytes;
@@ -678,7 +679,7 @@ cudaError_t DispatchIq4Xs(const mmq_args& args, const float* gate_f32, ggml_glu_
 
   kernel<<<grid, kNumThreads, kSmemBytes, stream>>>(
       args.x, static_cast<const char*>(args.fusion.gate), args.y, args.ids_dst, args.tile_spec,
-      args.dst, args.add, gate_f32, q8_dst, q8_dst_layout, glu_op, glu_limit,
+      args.dst, args.add, gate_f32, q8_dst, q8_dst_layout, glu_op, glu_limit, dst_bf16,
       static_cast<int>(args.nrows_x), static_cast<int>(args.ncols_dst), blocks_per_row,
       args.stride_row_x, args.stride_channel_x, args.stride_sample_x, total_x_bytes, args.ncols_y,
       args.stride_channel_y, args.stride_sample_y, args.nrows_dst, args.stride_channel_dst,
@@ -690,7 +691,8 @@ cudaError_t DispatchIq4Xs(const mmq_args& args, const float* gate_f32, ggml_glu_
 template <int kBM, int kBN, int kNumThreads, int kWarpsM, int kWarpsN, int kStages, int kMinBlocks,
           bool kIds, bool kGlu>
 cudaError_t DispatchIq4Nl(const mmq_args& args, const float* gate_f32, ggml_glu_op glu_op,
-                          float glu_limit, void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
+                          float glu_limit, void* q8_dst, int q8_dst_layout, bool dst_bf16,
+                          cudaStream_t stream) {
   constexpr int kOutRows = kGlu ? (kBM / 2) : kBM;
   constexpr size_t kMainNoIds =
       kStages * (static_cast<size_t>(kBM) * 112 + static_cast<size_t>(kBN) * kColYBytes);
@@ -717,7 +719,7 @@ cudaError_t DispatchIq4Nl(const mmq_args& args, const float* gate_f32, ggml_glu_
 
   kernel<<<grid, kNumThreads, kSmemBytes, stream>>>(
       args.x, static_cast<const char*>(args.fusion.gate), args.y, args.ids_dst, args.tile_spec,
-      args.dst, args.add, gate_f32, q8_dst, q8_dst_layout, glu_op, glu_limit,
+      args.dst, args.add, gate_f32, q8_dst, q8_dst_layout, glu_op, glu_limit, dst_bf16,
       static_cast<int>(args.nrows_x), static_cast<int>(args.ncols_dst), blocks_per_row,
       args.stride_row_x, args.stride_channel_x, args.stride_sample_x, total_x_bytes, args.ncols_y,
       args.stride_channel_y, args.stride_sample_y, args.nrows_dst, args.stride_channel_dst,
@@ -728,57 +730,57 @@ cudaError_t DispatchIq4Nl(const mmq_args& args, const float* gate_f32, ggml_glu_
 
 template <bool kIds, bool kGlu>
 cudaError_t LaunchIq4XsMode(const mmq_args& args, const float* gate_f32, ggml_glu_op glu_op,
-                            float glu_limit, void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
+                            float glu_limit, void* q8_dst, int q8_dst_layout, bool dst_bf16,
+                            cudaStream_t stream) {
   if constexpr (!kIds) {
-    return DispatchIq4Xs<128, 128, 256, 2, 4, 3, 1, false, kGlu>(args, gate_f32, glu_op, glu_limit,
-                                                                 q8_dst, q8_dst_layout, stream);
+    return DispatchIq4Xs<128, 128, 256, 2, 4, 3, 1, false, kGlu>(
+        args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, stream);
   } else {
     const int64_t cols = static_cast<int64_t>(args.J_best);
     if (cols > 64) {
-      return DispatchIq4Xs<128, 128, 256, 2, 4, 3, 1, true, kGlu>(args, gate_f32, glu_op, glu_limit,
-                                                                  q8_dst, q8_dst_layout, stream);
+      return DispatchIq4Xs<128, 128, 256, 2, 4, 3, 1, true, kGlu>(
+          args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, stream);
     }
     if constexpr (kGlu) {
       if (q8_dst != nullptr && q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-        return DispatchIq4Xs<128, 64, 256, 4, 2, 2, 1, true, true>(args, gate_f32, glu_op,
-                                                                   glu_limit, q8_dst, q8_dst_layout,
-                                                                   stream);
+        return DispatchIq4Xs<128, 64, 256, 4, 2, 2, 1, true, true>(
+            args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, stream);
       }
     }
     if (cols <= 32) {
-      return DispatchIq4Xs<64, 32, 256, 4, 2, 3, 2, true, kGlu>(args, gate_f32, glu_op, glu_limit,
-                                                                q8_dst, q8_dst_layout, stream);
+      return DispatchIq4Xs<64, 32, 256, 4, 2, 3, 2, true, kGlu>(
+          args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, stream);
     }
-    return DispatchIq4Xs<64, 64, 256, 4, 2, 3, 2, true, kGlu>(args, gate_f32, glu_op, glu_limit,
-                                                              q8_dst, q8_dst_layout, stream);
+    return DispatchIq4Xs<64, 64, 256, 4, 2, 3, 2, true, kGlu>(
+        args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, stream);
   }
 }
 
 template <bool kIds, bool kGlu>
 cudaError_t LaunchIq4NlMode(const mmq_args& args, const float* gate_f32, ggml_glu_op glu_op,
-                            float glu_limit, void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
+                            float glu_limit, void* q8_dst, int q8_dst_layout, bool dst_bf16,
+                            cudaStream_t stream) {
   if constexpr (!kIds) {
-    return DispatchIq4Nl<128, 128, 256, 2, 4, 2, 1, false, kGlu>(args, gate_f32, glu_op, glu_limit,
-                                                                 q8_dst, q8_dst_layout, stream);
+    return DispatchIq4Nl<128, 128, 256, 2, 4, 2, 1, false, kGlu>(
+        args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, stream);
   } else {
     const int64_t cols = static_cast<int64_t>(args.J_best);
     if (cols > 64) {
-      return DispatchIq4Nl<128, 128, 256, 2, 4, 2, 1, true, kGlu>(args, gate_f32, glu_op, glu_limit,
-                                                                  q8_dst, q8_dst_layout, stream);
+      return DispatchIq4Nl<128, 128, 256, 2, 4, 2, 1, true, kGlu>(
+          args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, stream);
     }
     if constexpr (kGlu) {
       if (q8_dst != nullptr && q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-        return DispatchIq4Nl<128, 64, 256, 4, 2, 2, 1, true, true>(args, gate_f32, glu_op,
-                                                                   glu_limit, q8_dst, q8_dst_layout,
-                                                                   stream);
+        return DispatchIq4Nl<128, 64, 256, 4, 2, 2, 1, true, true>(
+            args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, stream);
       }
     }
     if (cols <= 32) {
-      return DispatchIq4Nl<64, 32, 256, 4, 2, 3, 2, true, kGlu>(args, gate_f32, glu_op, glu_limit,
-                                                                q8_dst, q8_dst_layout, stream);
+      return DispatchIq4Nl<64, 32, 256, 4, 2, 3, 2, true, kGlu>(
+          args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, stream);
     }
-    return DispatchIq4Nl<64, 64, 256, 4, 2, 2, 2, true, kGlu>(args, gate_f32, glu_op, glu_limit,
-                                                              q8_dst, q8_dst_layout, stream);
+    return DispatchIq4Nl<64, 64, 256, 4, 2, 2, 2, true, kGlu>(
+        args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, stream);
   }
 }
 
@@ -787,32 +789,34 @@ cudaError_t LaunchIq4NlMode(const mmq_args& args, const float* gate_f32, ggml_gl
 
 cudaError_t LaunchIq4XsInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                                const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                               void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
+                               void* q8_dst, int q8_dst_layout, bool dst_bf16,
+                               cudaStream_t stream) {
   if (has_ids) {
     return has_gate ? LaunchIq4XsMode<true, true>(args, gate_f32, glu_op, glu_limit, q8_dst,
-                                                  q8_dst_layout, stream)
+                                                  q8_dst_layout, dst_bf16, stream)
                     : LaunchIq4XsMode<true, false>(args, gate_f32, glu_op, glu_limit, q8_dst,
-                                                   q8_dst_layout, stream);
+                                                   q8_dst_layout, dst_bf16, stream);
   }
   return has_gate ? LaunchIq4XsMode<false, true>(args, gate_f32, glu_op, glu_limit, q8_dst,
-                                                 q8_dst_layout, stream)
+                                                 q8_dst_layout, dst_bf16, stream)
                   : LaunchIq4XsMode<false, false>(args, gate_f32, glu_op, glu_limit, q8_dst,
-                                                  q8_dst_layout, stream);
+                                                  q8_dst_layout, dst_bf16, stream);
 }
 
 cudaError_t LaunchIq4NlInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                                const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                               void* q8_dst, int q8_dst_layout, cudaStream_t stream) {
+                               void* q8_dst, int q8_dst_layout, bool dst_bf16,
+                               cudaStream_t stream) {
   if (has_ids) {
     return has_gate ? LaunchIq4NlMode<true, true>(args, gate_f32, glu_op, glu_limit, q8_dst,
-                                                  q8_dst_layout, stream)
+                                                  q8_dst_layout, dst_bf16, stream)
                     : LaunchIq4NlMode<true, false>(args, gate_f32, glu_op, glu_limit, q8_dst,
-                                                   q8_dst_layout, stream);
+                                                   q8_dst_layout, dst_bf16, stream);
   }
   return has_gate ? LaunchIq4NlMode<false, true>(args, gate_f32, glu_op, glu_limit, q8_dst,
-                                                 q8_dst_layout, stream)
+                                                 q8_dst_layout, dst_bf16, stream)
                   : LaunchIq4NlMode<false, false>(args, gate_f32, glu_op, glu_limit, q8_dst,
-                                                  q8_dst_layout, stream);
+                                                  q8_dst_layout, dst_bf16, stream);
 }
 
 }  // namespace llmp::kernels::ggml::int8_mma_detail

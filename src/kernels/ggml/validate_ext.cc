@@ -84,7 +84,12 @@ std::expected<void, KernelFailure> CheckQuantizedOperands(const ggml_tensor* wei
   if (!Bound(weights) || !Bound(input) || !Bound(out)) {
     return Rejected("a quantized product over unbound operands");
   }
-  if (!IsQuantizedWeightType(weights->type) || !IsF32(input) || !IsF32(out)) {
+  const bool bf16_out = out->op == GGML_OP_MUL_MAT_ID && out->type == GGML_TYPE_BF16 &&
+                        (weights->type == GGML_TYPE_Q2_K || weights->type == GGML_TYPE_Q3_K ||
+                         weights->type == GGML_TYPE_Q4_K || weights->type == GGML_TYPE_Q5_K ||
+                         weights->type == GGML_TYPE_Q6_K || weights->type == GGML_TYPE_Q8_0 ||
+                         weights->type == GGML_TYPE_IQ4_NL || weights->type == GGML_TYPE_IQ4_XS);
+  if (!IsQuantizedWeightType(weights->type) || !IsF32(input) || (!IsF32(out) && !bf16_out)) {
     return Rejected("a quantized product needs weights of a compiled type and F32 activations");
   }
   // The owned quant packers provide Q8_1, native FP4 for FP4 weights on an
@@ -114,9 +119,10 @@ std::expected<void, KernelFailure> CheckQuantizedOperands(const ggml_tensor* wei
       !Aligned(weights, 16)) {
     return Rejected("quantized weights need rows of whole blocks at a 16-byte aligned base");
   }
-  if (input->nb[0] != sizeof(float) || out->nb[0] != sizeof(float) || !ElementStrides(input) ||
-      !ElementStrides(out) || !Aligned(input, sizeof(float)) || !Aligned(out, sizeof(float))) {
-    return Rejected("a quantized product needs contiguous, aligned F32 rows");
+  const std::size_t out_elem = bf16_out ? sizeof(ggml_bf16_t) : sizeof(float);
+  if (input->nb[0] != sizeof(float) || out->nb[0] != out_elem || !ElementStrides(input) ||
+      !ElementStrides(out) || !Aligned(input, sizeof(float)) || !Aligned(out, out_elem)) {
+    return Rejected("a quantized product needs contiguous, aligned F32/BF16 rows");
   }
   // MMQ and both MMVQ kernels combine row/channel/sample offsets in
   // signed int quant-block indices. Checking individual strides is not
@@ -284,7 +290,8 @@ std::expected<void, KernelFailure> CheckMulMatIdQ2D2r(const ggml_tensor* node) {
   // The original worklist packs an expert and a 64-column tile in uint16
   // halves, then decodes the expert with a signed shift. Keep its high bit
   // clear. All raw strides are bounded before the launcher's arithmetic.
-  if (w->type != GGML_TYPE_Q2_K || w->ne[0] % 512 != 0 || w->ne[1] % 2 != 0 || w->ne[2] > 32768 ||
+  if (!IsF32(node) || w->type != GGML_TYPE_Q2_K || w->ne[0] % 512 != 0 || w->ne[1] % 2 != 0 ||
+      w->ne[2] > 32768 ||
       x->ne[1] != ids->ne[0] || !ggml_is_contiguous(node) || !assignments ||
       *assignments > 65535ULL * 64ULL ||
       ((*assignments + 63) / 64) + static_cast<std::uint64_t>(w->ne[2]) > 65535 ||
@@ -310,7 +317,8 @@ std::expected<void, KernelFailure> CheckMulMatIdQPair(const ggml_tensor* first,
   }
   const ggml_tensor* a = first->src[0];
   const ggml_tensor* b = second->src[0];
-  if (a->type != b->type || first->op_params[3] != second->op_params[3] ||
+  if (!IsF32(first) || !IsF32(second) || a->type != b->type ||
+      first->op_params[3] != second->op_params[3] ||
       first->src[1] != second->src[1] || first->src[2] != second->src[2] ||
       !std::ranges::equal(a->ne, b->ne) || !std::ranges::equal(first->ne, second->ne)) {
     return Rejected("paired expert products need one type, precision, shapes, activation and ids");
@@ -538,7 +546,8 @@ bool MulMatIdQCompactPrequantFits(const ggml_tensor* down, const ggml_tensor* gl
   }
   const std::int64_t tokens = glu->ne[2];
   return tokens >= kDsv4StagePairMinRows && tokens <= kDsv4StageMaxRows &&
-         down->src[0]->ne[0] >= 256 && down->src[0]->ne[0] % 256 == 0 &&
+         down->src[0]->ne[0] >= 128 && down->src[0]->ne[0] % 128 == 0 &&
+         down->src[0]->ne[0] % ggml_blck_size(down->src[0]->type) == 0 &&
          down->src[0]->ne[0] == glu->ne[0] && down->src[0]->ne[1] >= 128 &&
          down->src[0]->ne[1] % 128 == 0 && down->src[0]->ne[2] == up->src[0]->ne[2] &&
          down->src[0]->ne[3] == 1 && glu->ne[1] == down->src[2]->ne[0] && glu->ne[2] == tokens &&

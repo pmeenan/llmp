@@ -2018,6 +2018,13 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
         return Refused("an expert product with an accumulation or hint");
       }
       ggml_tensor* t = ggml_mul_mat_id(c_, s[0], s[1], s[2]);
+      if (out.format.encoding == Encoding::kBF16) {
+        t->type = GGML_TYPE_BF16;
+        t->nb[0] = sizeof(ggml_bf16_t);
+        t->nb[1] = t->nb[0] * static_cast<std::size_t>(t->ne[0]);
+        t->nb[2] = t->nb[1] * static_cast<std::size_t>(t->ne[1]);
+        t->nb[3] = t->nb[2] * static_cast<std::size_t>(t->ne[2]);
+      }
       RequestFp4Activations(t);
       return t;
     }

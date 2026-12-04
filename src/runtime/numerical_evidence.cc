@@ -24,6 +24,9 @@ constexpr std::array kMxfp8{Encoding::kMxfp8};
 constexpr std::array kPrepared{Encoding::kNvfp4, Encoding::kMxfp8};
 constexpr std::array kNvfp4{Encoding::kNvfp4};
 constexpr std::array kAffine{Encoding::kAffine};
+constexpr std::array kGgufInt8Mma{Encoding::kQ2_K,  Encoding::kQ3_K,  Encoding::kQ4_K,
+                                  Encoding::kQ5_K,  Encoding::kQ6_K,  Encoding::kQ8_0,
+                                  Encoding::kIQ4_NL, Encoding::kIQ4_XS};
 constexpr std::array kFp8Scaled{Encoding::kFp8Scaled};
 // Track 2 NVFP4 8K qualification: BF16 NVFP4 GDN qkv/gate into GdnChunkedKernel
 // on sm_121 (docs/experiments/m35-perf-audit/track2-qwen35-4b-nvfp4-qualify.md).
@@ -44,6 +47,12 @@ constexpr std::string_view kM37TrellisPrefillF16GluDigest =
 constexpr std::string_view kQ35Mlx3Report = "docs/experiments/m35-q35mlx3/README.md";
 constexpr std::string_view kQ35Mlx3Digest =
     "1c0d140434877e04d5d3677f27e15e34533417e70f720286ddc3017ee9759450";
+// W37C: BF16 GGUF INT8 MMA expert down outputs into MoeCombineKernel
+// (docs/experiments/m37-roofline/gguf-moe-bf16-down-qgate.md).
+constexpr std::string_view kGgufMoeBf16DownReport =
+    "docs/experiments/m37-roofline/gguf-moe-bf16-down-qgate.md";
+constexpr std::string_view kGgufMoeBf16DownDigest =
+    "94d13e068ca42fd4bde27276c3abe4bd4e68a9c7fe98fbfde2207b81e9f42212";
 // F12-MLX-SPEED: 4-bit bias-mode BF16 MLX affine prefill BF16 intermediates
 // (GDN qkv/gate, FFN gate/up) and single-part BF16 vector decode on sm_121
 // (docs/experiments/m35-f12-mlx/README.md).
@@ -717,6 +726,19 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kAffine,
+                               .scope = kNvfp4ExpertScope,
+                               .rows_per_owner = 4096,
+                               .owners = 4,
+                               .generalize_scope = true},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
+                               .semantic = "product.selected_bf16_result",
+                               .report = kGgufMoeBf16DownReport,
+                               .digest = kGgufMoeBf16DownDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kGgufInt8Mma,
                                .scope = kNvfp4ExpertScope,
                                .rows_per_owner = 4096,
                                .owners = 4,

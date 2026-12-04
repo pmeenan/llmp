@@ -19,11 +19,12 @@ namespace llmp::kernels::ggml {
 
 // Returns true when LaunchQ4KQ80Int8Mma can run `args` on `device_cc` and
 // `args` is in a measured profitable regime.
-bool CanUseQ4KQ80Int8Mma(int device_cc, const mmq_args& args);
+bool CanUseQ4KQ80Int8Mma(int device_cc, const mmq_args& args, bool dst_bf16 = false);
 
-// Launches the pipelined Blackwell INT8 MMA kernel for Q2_K, Q3_K, Q4_K, Q5_K,
-// Q6_K, Q8_0, IQ4_NL, or IQ4_XS.
-cudaError_t LaunchQ4KQ80Int8Mma(const mmq_args& args, cudaStream_t stream);
+// Launches the pipelined INT8 MMA kernel for Q2_K, Q3_K, Q4_K, Q5_K,
+// Q6_K, Q8_0, IQ4_NL, or IQ4_XS. When `dst_bf16` is true (routed-MoE down),
+// `args.dst` points to a BF16 buffer with element strides.
+cudaError_t LaunchQ4KQ80Int8Mma(const mmq_args& args, cudaStream_t stream, bool dst_bf16 = false);
 
 // Launches the routed-MoE pair-GLU up kernel: computes `up`, reads precomputed
 // F32 `gate`, applies `glu_op(gate, up, limit)`, and writes either F32 `dst`

@@ -432,9 +432,16 @@ std::expected<QuantMulMatPath, KernelFailure> SelectMulMatQ(const LaunchContext&
         cc >= GGML_CUDA_CC_BLACKWELL && weights->ne[2] >= 32 && tokens <= 32;
     if (sparse_blackwell_verify ||
         (tokens <= MMVQ_MAX_BATCH_SIZE && tokens <= get_mmvq_mmid_max_batch(weights->type, cc))) {
+      if (node->type == GGML_TYPE_BF16) {
+        return Rejected("BF16 routed expert output is supported on the MMQ tile path only");
+      }
       return QuantMulMatPath::kVector;
     }
     if (ggml_cuda_should_use_mmq(weights->type, cc, node->src[1]->ne[2], weights->ne[2])) {
+      if (node->type == GGML_TYPE_BF16 &&
+          (!ampere_mma_available(cc) || Device(launch).smpbo < 96 * 1024 + 512)) {
+        return Rejected("BF16 routed expert output requires Ampere+ INT8 MMA with >=96 KiB SMEM");
+      }
       return QuantMulMatPath::kTile;
     }
     return Rejected("upstream takes the sorting fallback for these experts, not implemented");
@@ -515,11 +522,16 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(
           ? ExpertColumnsOpt(input->ne[2] * node->src[2]->ne[0], weights->ne[2], weights->type,
                              precision)
           : node->ne[1];
-  const auto chosen =
+  auto chosen =
       list_j != 0 && node->op == GGML_OP_MUL_MAT_ID
           ? FixedTile(launch, weights->type, precision, weights->ne[1], list_j)
           : ChosenTile(launch, weights->type, precision, weights->ne[1], columns_opt);
   if (!chosen) return std::unexpected(chosen.error());
+  if (node->op == GGML_OP_MUL_MAT_ID && node->type == GGML_TYPE_BF16 && chosen->J < 32) {
+    auto fixed = FixedTile(launch, weights->type, precision, weights->ne[1], 32);
+    if (!fixed) return std::unexpected(fixed.error());
+    chosen.emplace(*fixed);
+  }
   const auto j_best = static_cast<std::uint64_t>(chosen->J);
   const std::uint64_t src1_padding = Src1Padding(*chosen);
   Draws draws;
@@ -557,6 +569,9 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(
   draws.Add((rows + j_best - 1) * sizeof(std::int32_t));
   const std::int64_t ntj =
       ExpertTileEntries(static_cast<std::int64_t>(rows), weights->ne[2], chosen->J);
+  if (node->type == GGML_TYPE_BF16 && (ntj <= 0 || ntj > 65535 || chosen->J > 128)) {
+    return Rejected("BF16 routed expert output beyond INT8 MMA grid or tile width");
+  }
   draws.Add(static_cast<std::uint64_t>(ntj) * sizeof(ggml_cuda_mm_id_tile_spec));
   draws.Add((rows * padded * y_block / y_values) + src1_padding);
   if (row_scales) {
@@ -809,7 +824,7 @@ void ApplyMmqDiagnosticEnvironment() {
 
 std::expected<void, KernelFailure> MulMatQ(LaunchContext& launch, ggml_tensor* node) {
   if (node != nullptr && node->op == GGML_OP_MUL_MAT_ID &&
-      ggml_cuda_mmq_llmp_column_group_override == 0) {
+      (ggml_cuda_mmq_llmp_column_group_override == 0 || node->type == GGML_TYPE_BF16)) {
     return MulMatIdQCompact(launch, node);
   }
   auto scratch = PlanMulMatQ(launch, node);
@@ -1621,13 +1636,18 @@ std::expected<void, KernelFailure> RunExpertProducts(
   // pair's list width, and the padding it sizes.
   const ggml_prec precision = PackingPrecision(first, Device(launch).cc);
   const int list_j = relu2_q8 != nullptr ? 64 : (compact_experts ? PairListJ(launch, first, second) : 0);
-  const auto chosen =
+  auto chosen =
       list_j != 0
           ? FixedTile(launch, first->src[0]->type, precision, first->src[0]->ne[1], list_j)
           : ChosenTile(launch, first->src[0]->type, precision, first->src[0]->ne[1],
                        ExpertColumnsOpt(first->src[1]->ne[2] * first->src[2]->ne[0],
                                         first->src[0]->ne[2], first->src[0]->type, precision));
   if (!chosen) return std::unexpected(chosen.error());
+  if (first->type == GGML_TYPE_BF16 && chosen->J < 32) {
+    auto fixed = FixedTile(launch, first->src[0]->type, precision, first->src[0]->ne[1], 32);
+    if (!fixed) return std::unexpected(fixed.error());
+    chosen.emplace(*fixed);
+  }
   const int j_best = chosen->J;
   const auto src1_padding = static_cast<std::size_t>(Src1Padding(*chosen));
   return launch.Run(base::Bytes(*scratch), [first, second, iq2_occ2, glu, glu_q8, glu_q8_layout,
@@ -1714,6 +1734,61 @@ std::expected<void, KernelFailure> RunExpertProducts(
             : input->ne[1] * padded * static_cast<std::int64_t>(sizeof(block_q8_1)) /
                   (QK8_1 * static_cast<std::int64_t>(sizeof(int)));
     const auto sy3 = tokens * sy2;
+    // Single-launch fused gate+up+SwiGLU(+Q8_1_MMQ) on the INT8 MMA path:
+    // eliminates the intermediate F32 gate DRAM write+read and reads the
+    // quantized Q8_1 input activations once instead of twice.
+    if (glu != nullptr && second != nullptr && IsMulMatIdQPairGluQ8Type(type) &&
+        ggml_cuda_mmq_llmp_column_group_override == 0) {
+      const ggml_tensor* w_up = first->src[0];
+      const ggml_tensor* w_gate = second->src[0];
+      const ggml_glu_op glu_op = ggml_get_glu_op(glu);
+      const int cc = ggml_cuda_info().devices[context.device].cc;
+      if (w_up->nb[1] == w_gate->nb[1] && w_up->nb[2] == w_gate->nb[2] &&
+          (glu_op == GGML_GLU_OP_SWIGLU || glu_op == GGML_GLU_OP_SWIGLU_CLAMP)) {
+        const auto ts = static_cast<std::int64_t>(ggml_type_size(type));
+        mmq_args fused_args = {static_cast<const char*>(w_up->data),
+                               type,
+                               reinterpret_cast<const int*>(
+                                   prequantized != nullptr ? prequantized->data : quantized.get()),
+                               ids_dst.get(),
+                               tile_spec.get(),
+                               static_cast<float*>(glu->data),
+                               row_scales ? src1_scale.ptr : nullptr,
+                               w_up->ne[0],
+                               w_up->ne[1],
+                               rows,
+                               static_cast<std::int64_t>(w_up->nb[1]) / ts,
+                               rows,
+                               static_cast<std::int64_t>(glu->nb[1] / sizeof(float)),
+                               w_up->ne[2],
+                               1,
+                               static_cast<std::int64_t>(w_up->nb[2]) / ts,
+                               sy2,
+                               static_cast<std::int64_t>(glu->nb[2] / sizeof(float)),
+                               w_up->ne[3],
+                               input->ne[3],
+                               static_cast<std::int64_t>(w_up->nb[3]) / ts,
+                               sy3,
+                               static_cast<std::int64_t>(glu->nb[3] / sizeof(float)),
+                               ntj,
+                               j_best,
+                               {}};
+        fused_args.fusion.gate = w_gate->data;
+        fused_args.fusion.glu_op = glu_op;
+        fused_args.fusion.glu_limit = MulMatIdQPairGluLimit(glu);
+        if (glu_q8) {
+          fused_args.q8_dst = glu->data;
+          fused_args.q8_dst_layout =
+              (glu_q8_layout == PairGluQ8Layout::kD2S6) ? MMQ_Q8_1_DS_LAYOUT_D2S6
+              : (glu_q8_layout == PairGluQ8Layout::kD4) ? MMQ_Q8_1_DS_LAYOUT_D4
+                                                        : MMQ_Q8_1_DS_LAYOUT_DS4;
+        }
+        if (CanUseQ4KQ80Int8Mma(cc, fused_args)) {
+          CUDA_CHECK(LaunchQ4KQ80Int8Mma(fused_args, stream));
+          return;
+        }
+      }
+    }
     // With the activation write-back, gate (second) is written first and
     // the up product (first) stores swiglu_clamp(gate, up) into `glu`.
     const std::array<ggml_tensor*, 2> order = glu != nullptr
@@ -1724,6 +1799,8 @@ std::expected<void, KernelFailure> RunExpertProducts(
         continue;
       }
       const bool activation = glu != nullptr && output == first;
+      const bool dst_bf16 = !activation && output->type == GGML_TYPE_BF16;
+      const std::size_t dst_elem = dst_bf16 ? sizeof(ggml_bf16_t) : sizeof(float);
       float* const destination = static_cast<float*>(activation ? glu->data : output->data);
       const ggml_tensor* w = output->src[0];
       const auto ts = static_cast<std::int64_t>(ggml_type_size(type));
@@ -1740,21 +1817,23 @@ std::expected<void, KernelFailure> RunExpertProducts(
                              rows,
                              static_cast<std::int64_t>(w->nb[1]) / ts,
                              rows,
-                             static_cast<std::int64_t>(output->nb[1] / sizeof(float)),
+                             static_cast<std::int64_t>(output->nb[1] / dst_elem),
                              w->ne[2],
                              1,
                              static_cast<std::int64_t>(w->nb[2]) / ts,
                              sy2,
-                             static_cast<std::int64_t>(output->nb[2] / sizeof(float)),
+                             static_cast<std::int64_t>(output->nb[2] / dst_elem),
                              w->ne[3],
                              input->ne[3],
                              static_cast<std::int64_t>(w->nb[3]) / ts,
                              sy3,
-                             static_cast<std::int64_t>(output->nb[3] / sizeof(float)),
+                             static_cast<std::int64_t>(output->nb[3] / dst_elem),
                              ntj,
                              j_best,
                              {}};
-      if (type == GGML_TYPE_IQ2_XXS && relu2_q8 != nullptr) {
+      if (dst_bf16) {
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, /*dst_bf16=*/true));
+      } else if (type == GGML_TYPE_IQ2_XXS && relu2_q8 != nullptr) {
         CUDA_CHECK(LaunchIq2CompactRelu2Q8(context, args, relu2_q8->data, stream));
       } else if (IsMulMatIdQPairGluQ8Type(type) && activation) {
         CUDA_CHECK(LaunchIq2PairGluUp(context, args, static_cast<const float*>(second->data),

@@ -7,6 +7,7 @@
 #ifndef LLMP_KERNELS_GGML_Q4K_Q80_INT8_MMA_COMMON_CUH_
 #define LLMP_KERNELS_GGML_Q4K_Q80_INT8_MMA_COMMON_CUH_
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -324,9 +325,9 @@ __device__ __forceinline__ void WriteEpilogue(
     const float acc[kMTiles][kNTiles][4], uint8_t* smem_raw, const int32_t* ids_dst_s,
     float* __restrict__ dst_plane, const float* __restrict__ add_plane,
     const float* __restrict__ gate_f32, void* __restrict__ q8_dst, int q8_dst_layout,
-    ggml_glu_op glu_op, float glu_limit, int row_base_global, int valid_rows, int col_low,
-    int col_diff, int64_t ncols_dst, int64_t stride_col_dst, int64_t stride_col_add, int tid,
-    int warp_id, int lane, int warp_m, int warp_n) {
+    ggml_glu_op glu_op, float glu_limit, bool dst_bf16, int row_base_global, int valid_rows,
+    int col_low, int col_diff, int64_t ncols_dst, int64_t stride_col_dst, int64_t stride_col_add,
+    int tid, int warp_id, int lane, int warp_m, int warp_n) {
   constexpr int kWarpM = kBM / kWarpsM;
   constexpr int kWarpN = kBN / kWarpsN;
   const int g = lane >> 2;
@@ -419,6 +420,51 @@ __device__ __forceinline__ void WriteEpilogue(
         }
       }
       return;
+    }
+
+    if constexpr (kIds) {
+      if (dst_bf16) {
+        auto* const dst_b = reinterpret_cast<nv_bfloat16*>(dst_plane);
+#pragma unroll
+        for (int n = 0; n < kNTiles; ++n) {
+          const int j0 = warp_col0 + n * 8 + l * 2;
+          const int j1 = j0 + 1;
+          const int64_t out_col0 = j0 < col_diff ? ids_dst_s[j0] : 0;
+          const int64_t out_col1 = j1 < col_diff ? ids_dst_s[j1] : 0;
+#pragma unroll
+          for (int m = 0; m < kMTiles; ++m) {
+            const int r0 = warp_row0 + m * 16 + g;
+            const int r8 = r0 + 8;
+            const int gr0 = row_base_global + r0;
+            const int gr8 = row_base_global + r8;
+            if (j0 < col_diff) {
+              if (r0 < valid_rows) {
+                float v = acc[m][n][0];
+                if (add_plane != nullptr) v += add_plane[out_col0 * stride_col_add + gr0];
+                dst_b[out_col0 * stride_col_dst + gr0] = __float2bfloat16_rn(v);
+              }
+              if (r8 < valid_rows) {
+                float v = acc[m][n][2];
+                if (add_plane != nullptr) v += add_plane[out_col0 * stride_col_add + gr8];
+                dst_b[out_col0 * stride_col_dst + gr8] = __float2bfloat16_rn(v);
+              }
+            }
+            if (j1 < col_diff) {
+              if (r0 < valid_rows) {
+                float v = acc[m][n][1];
+                if (add_plane != nullptr) v += add_plane[out_col1 * stride_col_add + gr0];
+                dst_b[out_col1 * stride_col_dst + gr0] = __float2bfloat16_rn(v);
+              }
+              if (r8 < valid_rows) {
+                float v = acc[m][n][3];
+                if (add_plane != nullptr) v += add_plane[out_col1 * stride_col_add + gr8];
+                dst_b[out_col1 * stride_col_dst + gr8] = __float2bfloat16_rn(v);
+              }
+            }
+          }
+        }
+        return;
+      }
     }
 
 #pragma unroll
@@ -539,22 +585,22 @@ inline int64_t TotalXBytes(const mmq_args& args, int blocks_per_row, int block_b
 
 cudaError_t LaunchQ2KInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                              const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                             void* q8_dst, int q8_dst_layout, cudaStream_t stream);
+                             void* q8_dst, int q8_dst_layout, bool dst_bf16, cudaStream_t stream);
 cudaError_t LaunchQ3KInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                              const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                             void* q8_dst, int q8_dst_layout, cudaStream_t stream);
+                             void* q8_dst, int q8_dst_layout, bool dst_bf16, cudaStream_t stream);
 cudaError_t LaunchQ5KInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                              const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                             void* q8_dst, int q8_dst_layout, cudaStream_t stream);
+                             void* q8_dst, int q8_dst_layout, bool dst_bf16, cudaStream_t stream);
 cudaError_t LaunchQ6KInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                              const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                             void* q8_dst, int q8_dst_layout, cudaStream_t stream);
+                             void* q8_dst, int q8_dst_layout, bool dst_bf16, cudaStream_t stream);
 cudaError_t LaunchIq4XsInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                                const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                               void* q8_dst, int q8_dst_layout, cudaStream_t stream);
+                               void* q8_dst, int q8_dst_layout, bool dst_bf16, cudaStream_t stream);
 cudaError_t LaunchIq4NlInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                                const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                               void* q8_dst, int q8_dst_layout, cudaStream_t stream);
+                               void* q8_dst, int q8_dst_layout, bool dst_bf16, cudaStream_t stream);
 
 }  // namespace llmp::kernels::ggml::int8_mma_detail
 

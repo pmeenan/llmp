@@ -17220,6 +17220,94 @@ TEST_F(GgmlExtOpsTest, Int8MmaRoutedMoePairGluAndQ8DstMatchReference) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, MulMatIdQBf16DownAndPairGluQ8MatchReference) {
+  struct Case {
+    ggml_type type;
+    ggml_type down_type;
+    kg::PairGluQ8Layout layout;
+    std::int64_t inter;
+  };
+  const std::array<Case, 3> cases{{
+      {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, kg::PairGluQ8Layout::kD4, 256},
+      {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, kg::PairGluQ8Layout::kDS4, 256},
+      {GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, kg::PairGluQ8Layout::kD4, 384},
+  }};
+  constexpr std::int64_t kInner = 512;
+  constexpr std::int64_t kExperts = 16;
+  constexpr std::int64_t kUsed = 4;
+  constexpr std::int64_t kTokens = 256;
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto& tc = cases[ci];
+    SCOPED_TRACE(std::format("case={} type={} down={} inter={}", ci, ggml_type_name(tc.type),
+                             ggml_type_name(tc.down_type), tc.inter));
+    const Quantized w_gate =
+        Quantize(tc.type, kInner, tc.inter * kExperts, static_cast<std::uint32_t>(3800 + ci));
+    const Quantized w_up =
+        Quantize(tc.type, kInner, tc.inter * kExperts, static_cast<std::uint32_t>(3900 + ci));
+    const Quantized w_down =
+        Quantize(tc.down_type, tc.inter, kInner * kExperts, static_cast<std::uint32_t>(4000 + ci));
+    const auto x_v = Normal(static_cast<std::uint32_t>(4100 + ci),
+                            static_cast<std::size_t>(kInner * kTokens), 0.5f);
+    std::vector<std::int32_t> ids_v;
+    ids_v.reserve(static_cast<std::size_t>(kUsed * kTokens));
+    for (std::int64_t t = 0; t < kTokens; ++t) {
+      for (std::int64_t u = 0; u < kUsed; ++u) {
+        ids_v.push_back(static_cast<std::int32_t>((t * 3 + u * 5) % kExperts));
+      }
+    }
+    ggml_tensor* tw_gate =
+        Place(ggml_new_tensor_3d(c(), tc.type, kInner, tc.inter, kExperts), w_gate.bytes);
+    ggml_tensor* tw_up =
+        Place(ggml_new_tensor_3d(c(), tc.type, kInner, tc.inter, kExperts), w_up.bytes);
+    ggml_tensor* tw_down =
+        Place(ggml_new_tensor_3d(c(), tc.down_type, tc.inter, kInner, kExperts), w_down.bytes);
+    if (tc.inter % 512 != 0) {
+      kg::MarkRowPaddingReadable(tw_down);
+    }
+    ggml_tensor* tx = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kInner, 1, kTokens), x_v);
+    ggml_tensor* tids = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids_v);
+
+    ggml_tensor* gate = Place(ggml_mul_mat_id(c(), tw_gate, tx, tids));
+    ggml_tensor* up = Place(ggml_mul_mat_id(c(), tw_up, tx, tids));
+    ggml_tensor* glu = Place(ggml_swiglu_split(c(), gate, up));
+    ggml_tensor* down_f32 = Place(ggml_mul_mat_id(c(), tw_down, glu, tids));
+    ggml_tensor* down_bf16 = ggml_mul_mat_id(c(), tw_down, glu, tids);
+    down_bf16->type = GGML_TYPE_BF16;
+    down_bf16->nb[0] = sizeof(ggml_bf16_t);
+    down_bf16->nb[1] = down_bf16->nb[0] * static_cast<std::size_t>(down_bf16->ne[0]);
+    down_bf16->nb[2] = down_bf16->nb[1] * static_cast<std::size_t>(down_bf16->ne[1]);
+    down_bf16->nb[3] = down_bf16->nb[2] * static_cast<std::size_t>(down_bf16->ne[2]);
+    down_bf16 = Place(down_bf16);
+
+    if (!kg::MulMatIdQPairGluSupported(launch(), up, gate)) {
+      GTEST_SKIP() << "MulMatIdQPairGluSupported is GB10-only";
+    }
+    Launched(kg::MulMatIdQPair(launch(), gate, up, true), "ref pair");
+    Launched(kg::SwiGlu(launch(), glu), "ref swiglu");
+    Launched(kg::MulMatIdQCompact(launch(), down_f32), "ref compact f32 down");
+    const auto want_down = Download(down_f32);
+    const std::vector<double> want_down_d(want_down.begin(), want_down.end());
+
+    Launched(kg::MulMatIdQCompact(launch(), down_bf16), "compact bf16 down");
+    const auto got_bf16_compact = Download<ggml_bf16_t>(down_bf16);
+    std::vector<float> got_compact_f32(got_bf16_compact.size());
+    for (std::size_t i = 0; i < got_bf16_compact.size(); ++i) {
+      got_compact_f32[i] = ggml_bf16_to_fp32(got_bf16_compact[i]);
+    }
+    ExpectNmse(got_compact_f32, want_down_d, 1e-4, "compact bf16 down");
+
+    ASSERT_TRUE(kg::MulMatIdQCompactPrequantFits(down_bf16, glu));
+    Launched(kg::MulMatIdQPairGluQ8(launch(), up, gate, glu, tc.layout), "fused pair glu q8");
+    Launched(kg::MulMatIdQCompactPrequant(launch(), down_bf16), "prequant bf16 down");
+    const auto got_bf16_prequant = Download<ggml_bf16_t>(down_bf16);
+    std::vector<float> got_prequant_f32(got_bf16_prequant.size());
+    for (std::size_t i = 0; i < got_bf16_prequant.size(); ++i) {
+      got_prequant_f32[i] = ggml_bf16_to_fp32(got_bf16_prequant[i]);
+    }
+    ExpectNmse(got_prequant_f32, want_down_d, 1e-4, "prequant bf16 down");
+  }
+}
+
 TEST_F(GgmlExtOpsTest, RmsNormMulQ8AndAddRmsNormMulQ8MatchSeparate) {
   struct Shape {
     std::int64_t width;
