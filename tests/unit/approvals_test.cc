@@ -280,7 +280,8 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
 
   const rt::Approval* qwen_mlx = rt::FindApprovalNamed("qwen3.8-flash-next-mlx");
   ASSERT_NE(qwen_mlx, nullptr);
-  EXPECT_EQ(qwen_mlx->performance, rt::PerformanceStatus::kSlower);
+  EXPECT_EQ(qwen_mlx->performance, rt::PerformanceStatus::kQualified);
+  EXPECT_EQ(qualified, total);
 
   const rt::Approval* llama70_awq = rt::FindApprovalNamed("llama-3.3-70b-instruct-awq");
   ASSERT_NE(llama70_awq, nullptr);

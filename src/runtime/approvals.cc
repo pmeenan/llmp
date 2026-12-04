@@ -3614,11 +3614,14 @@ constexpr std::array kApprovals{
     // Re-imported self-contained (SelfArt, 2026-11-16), its model type the
     // checkpoint's own (`qwen4_exp`, a dialect of this mapping); its payload
     // byte for byte the earlier import's.
-    // First official D-142 n=3 swap ABBA vs TensorFold 0.6.6 (spark-b, 7a936484-mlx-abba3
-    // @ 7a936484, greedy_ok=true, cache_n_violations=0): NOT_QUALIFIED (pf8k 0.6899x,
-    // dec8k 0.8826x, c1 0.8526x, c2 0.9574x unresolved, c4 0.8346x). Post-2DQ screen
-    // (spark, 5a6730b0-q38fn-mlx-scr): prefill_8k 1962.38 vs TensorFold 2812 (0.698x),
-    // c4_decode 77.87. Owner-pass M3.5 closeout exception (2026-11-29): deferred to M3.7 W1.
+    // Official M3.7 D-142 n=3 swap ABBA vs TensorFold 0.6.6 (cb2ebf0) on freshly
+    // rebooted spark-b (mlx-qual-17accddb-abba3 @ 17accddb, --unique-prompts,
+    // --equiv-bound 0.01, cache_n_violations=0 on both engines, 63-78 W clean):
+    // QUALIFIED (6 faster, 2 parity, 0 slower, 0 unresolved; all 8 cells > 1.03x,
+    // 3/3 blocks > 1.00x on every cell): prefill_8k 1.0349x (2930.6 vs 2829.8,
+    // parity), decode_8k 1.1439x (43.71 vs 38.21), c1_decode 1.1306x (43.78 vs
+    // 38.72), c2_decode 1.1628x (67.16 vs 57.76), c4_decode 1.0527x (88.92 vs
+    // 84.60, parity), c1/c2/c4_wall 1.1165x/1.1226x/1.0684x (70.68 vs 66.20).
     Approval{.name = "qwen3.8-flash-next-mlx",
              .label = "Qwen3.8 MLX",
              .architecture = "qwen4exp",
@@ -3634,7 +3637,7 @@ constexpr std::array kApprovals{
              .max_slots = kAnyOwners,
              .policy = ApprovedPolicy::kMappingOrNone,
              .mapping = &spec::mappings::Qwen38Mapping,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Its mapping deliberately has no policy rules: the engine's default
     // outside the shared route's own recipe.
     // Track 2U D-142 n=4 swap ABBA vs llama.cpp v1.0.0 (spark, t1-dsv4-q2k-662bc6a5-r2 @ 662bc6a5,

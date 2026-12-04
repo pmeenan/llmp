@@ -248,12 +248,12 @@ whether the same pattern exists across sibling kernels or other
 quant/attention/planner paths — fixing the underlying calculation once so all
 models and architectures benefit automatically even when their pipelines differ.
 
-**Status (2026-12-03):** **100 / 101** approved entries D-142 `kQualified`, **1** `kSlower`,
-**0** `kUnmeasured` across all four tables in `src/runtime/approvals.cc` (LLMs &
-embeddings 74/75 [1 `kSlower`: `qwen3.8-flash-next-mlx`], image 2/2, **encoders 16/16**, **speech 8/8**),
-up from M3.5 exit's 87/101 (`9` `kSlower`, `5` `kUnmeasured`) after qualifying 13 models in
+**Status (2026-12-04):** **101 / 101** approved entries D-142 `kQualified`, **0** `kSlower`,
+**0** `kUnmeasured` across all four tables in `src/runtime/approvals.cc` (**LLMs &
+embeddings 75/75**, **image 2/2**, **encoders 16/16**, **speech 8/8**),
+up from M3.5 exit's 87/101 (`9` `kSlower`, `5` `kUnmeasured`) after qualifying all 14 remaining models in
 M3.7 (`nemotron-3-super-120b-a12b-nvfp4`, `nemotron-3.5-lightning-30b-a3b-nvfp4`,
-`qwen3.8-flash-next-modelopt`, `qwen3.8-flash-next-modelopt-mtp-mia47172`, `qwen2.5-0.5b-instruct-exl3-4.0bpw`, `mtp-gemma-4-26b-a4b-it`,
+`qwen3.8-flash-next-modelopt`, `qwen3.8-flash-next-modelopt-mtp-mia47172`, `qwen3.8-flash-next-mlx`, `qwen2.5-0.5b-instruct-exl3-4.0bpw`, `mtp-gemma-4-26b-a4b-it`,
 `mtp-gemma-4-31b-it`, `qwen3-tts-12hz-1.7b-base`, all 4 Gemma-4 QAT vision encoders, and
 `inkling2-mini-vision-bf16`; [m37-roofline](experiments/m37-roofline/)). **103+** implementation
 commits (`d2a3e3c2`–`0429ac4a`) have landed across W1–W8 (summary in
