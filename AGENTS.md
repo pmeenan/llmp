@@ -95,6 +95,15 @@ and license/provenance obligations stay binding. (D-121)
   Discrete NVIDIA: one device domain plus SSD, host RAM no tier. Later: Apple,
   Intel Arc, AMD — do nothing yet, sacrifice nothing on GB10, foreclose
   nothing; the CPU-only build and fake backend are the guardrail. (D-026, D-082, D-110)
+- **Gate kernels and dispatch on queried device capabilities, never specific
+  architectures or SKUs (owner, 2026-12-04).** Across all platforms (NVIDIA,
+  Apple, Intel, AMD), select kernels, tile sizes, and fallbacks from queried
+  hardware capabilities and budgets (`execution::Feature` / `DeviceCapabilities`:
+  e.g. `kF16Mma`, `kBf16Mma`, `kInt8Mma`, `kHwFp8`, `kHwFp4`, `kClusters`,
+  `kPdl`, `kTma`, SM/CU count, L2/shared-memory sizes) — never `arch == 121`,
+  `max_arch = 121`, or SKU/generation whitelists outside the single central
+  capability probe — so untested and future GPUs automatically inherit every
+  applicable fast path.
 - **Develop on x86-64 Linux, cross-build, test on Spark.** Workstation: native
   builds, CPU and qemu AArch64 tests, `gpu-discrete` tests on the RTX 3080 Ti
   under hostlock when a change needs them (owner, 2026-11-07). Sparks
