@@ -928,6 +928,48 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     a.tile_form = (id == DecoderId::kNvfp4Atoms) ? 1U : 0U;
     return LaunchNvfp4DensePipe(a, stream);
   }
+  // Wave 25B: pre-Hopper (sm_80..89) 4-bit affine INT8 Tensor-Core (m16n8k32,
+  // 272 TOPS on RTX 3080 Ti) DensePipe for BF16-activation 4-bit affine prefill
+  // (MLX-4bit bias and GPTQ permuted act-order). Guarded to !f16 (F16 AWQ keeps
+  // cuBLAS FP16) and sm_80..89 so sm_121a is untouched.
+  if ((id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted) && !f16 &&
+      op->bits == 4U && (op->scale_type & kAffineF16Tiles) == 0U && op->group >= 64U &&
+      (op->group % 64U) == 0U && (op->k % 64U) == 0U && p.rows >= 64U &&
+      AffineDeviceArch() >= 80U && AffineDeviceArch() < 90U) {
+    const std::uint64_t q_bytes =
+        ((p.rows * static_cast<std::uint64_t>(op->k) + 255U) / 256U) * 256U;
+    const std::uint64_t d_bytes =
+        ((p.rows * static_cast<std::uint64_t>(op->k / 64U) * sizeof(float) + 255U) / 256U) * 256U;
+    const std::uint64_t sum_bytes =
+        p.rows * static_cast<std::uint64_t>(op->k / 64U) * sizeof(float);
+    const std::uint64_t int8_need = q_bytes + d_bytes + sum_bytes;
+    const std::uint64_t x_span_bytes =
+        bf16_input ? (p.rows * static_cast<std::uint64_t>(op->k) * 2U)
+                   : RowSpanBytes(p.rows, p.x_stride, op->k, 4U);
+    const void* x_span = bf16_input ? p.x_bf16 : static_cast<const void*>(p.x);
+    const std::uint64_t y_span_bytes =
+        RowSpanBytes(p.rows, p.y_stride, p.outputs, bf16_output ? 2U : 4U);
+    const void* y_span = bf16_output ? p.y_bf16 : static_cast<const void*>(p.y);
+    if (p.scratch != nullptr && p.scratch_bytes >= int8_need && Aligned(p.scratch, 16) &&
+        Apart(p.scratch, int8_need, x_span, x_span_bytes) &&
+        Apart(p.scratch, int8_need, y_span, y_span_bytes)) {
+      Args a;
+      a.w = *op;
+      a.first = static_cast<std::uint32_t>(p.first);
+      a.outputs = static_cast<std::uint32_t>(p.outputs);
+      a.rows = static_cast<std::uint32_t>(p.rows);
+      a.x = bf16_input ? nullptr : p.x;
+      a.x_bf16 = bf16_input ? p.x_bf16 : nullptr;
+      a.x_stride = p.x_stride;
+      a.y = bf16_output ? nullptr : p.y;
+      a.y_bf16 = bf16_output ? p.y_bf16 : nullptr;
+      a.y_stride = p.y_stride;
+      a.prepared = p.scratch;
+      if (auto r = TryLaunchAffineSm86Int8Pipe(a, stream)) {
+        return *r;
+      }
+    }
+  }
   // F12-MLX-SPEED / W10E: AffineDensePipeKernel (128x128x64 2-CTA/SM and
   // 256x128x64 for large M) runs for 4-bit BF16 affine dense prefill shapes on
   // sm_121 — both bias-mode (MLX) and zero-point (W4A16/GPTQ, including

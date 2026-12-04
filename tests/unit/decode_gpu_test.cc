@@ -7687,6 +7687,137 @@ TEST_F(DecodeGpuTest, Nvfp4Sm86Int8PipeHandlesOutliersAndNan) {
   ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
 }
 
+// Wave 25B: pre-Ada (sm_80..88) FP8 DensePipe uses FP16-accum MMA with
+// overflow-free per-row-per-BK=64 scaling when |x| > 32, and preserves NaN
+// across both block128 and per-tensor scales at BM=64 and BM=128.
+TEST_F(DecodeGpuTest, Fp8Sm86DensePipeHandlesOutliersAndNan) {
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kNTotal = 256;
+  constexpr std::uint64_t kFirstRow = 4;
+  constexpr std::uint64_t kOut = 140;
+
+  for (const bool per_tensor : {false, true}) {
+    const std::uint32_t br = per_tensor ? static_cast<std::uint32_t>(kNTotal) : 128U;
+    const std::uint32_t bc = per_tensor ? static_cast<std::uint32_t>(kK) : 128U;
+    const auto w = Upload(MakeWeight(DecoderId::kFp8ScaledSplit, kK, kNTotal, 1, rng_,
+                                     /*tensor_scale=*/false, 1, br, bc));
+    for (const std::uint64_t m : {std::uint64_t{65}, std::uint64_t{260}}) {
+      SCOPED_TRACE(std::format("per_tensor={} M={}", per_tensor, m));
+      Inputs x = MakeInputs(m, kK, rng_);
+      // Row 0: 1e4 outlier in block 0 (k=5) triggers per-row FP16 scaling.
+      x.host[5] = 10000.0F;
+      // Row 1: 1e4 outlier in odd BK=64 step (k=70) tests mid-K128 flush.
+      x.host[x.stride + 70] = -8000.0F;
+      // Row 2: single NaN in block 1 must propagate.
+      x.host[(2 * x.stride) + 70] = std::numeric_limits<float>::quiet_NaN();
+      const Buffer x_dev(x.host);
+      const Buffer y_f32(m * kOut * sizeof(float));
+
+      const auto st = decode::RunMatrix({.weight = w->weight(),
+                                         .first = kFirstRow,
+                                         .outputs = kOut,
+                                         .x = x_dev.as<float>(),
+                                         .rows = m,
+                                         .x_stride = x.stride,
+                                         .y = y_f32.as<float>(),
+                                         .y_stride = kOut},
+                                        decode::MatrixPath::kMma, nullptr);
+      ASSERT_TRUE(st.has_value()) << st.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto got = y_f32.Get<float>();
+      const double tol = Tolerance(DecoderId::kFp8ScaledSplit, true, kK);
+      for (std::uint64_t col = 0; col < kOut; ++col) {
+        const Dot d0 = DotOf(w->row(0, kFirstRow + col), x.row(0), kK);
+        ASSERT_TRUE(std::isfinite(got[col])) << "row 0 non-finite at col " << col;
+        ASSERT_LE(std::abs(got[col] - d0.sum), Bound(d0, tol))
+            << "outlier row 0 mismatch at col " << col;
+
+        const Dot d1 = DotOf(w->row(0, kFirstRow + col), x.row(1), kK);
+        ASSERT_TRUE(std::isfinite(got[kOut + col])) << "row 1 non-finite at col " << col;
+        ASSERT_LE(std::abs(got[kOut + col] - d1.sum), Bound(d1, tol))
+            << "outlier row 1 mismatch at col " << col;
+
+        const Dot d2_blk = DotOf(w->row(0, kFirstRow + col) + 64, x.row(0) + 64, 64);
+        if (d2_blk.wabs > 0.0) {
+          ASSERT_TRUE(std::isnan(got[(2 * kOut) + col])) << "NaN dropped at col " << col;
+        }
+
+        const Dot d3 = DotOf(w->row(0, kFirstRow + col), x.row(3), kK);
+        ASSERT_LE(std::abs(got[(3 * kOut) + col] - d3.sum), Bound(d3, tol))
+            << "normal row mismatch at col " << col;
+      }
+    }
+  }
+}
+
+// Wave 25B: pre-Hopper (sm_80..89) 4-bit affine INT8 (m16n8k32) prefill pipe
+// handles AWQ (zero-point), GPTQ (permuted act-order), and MLX-4bit (bias)
+// with 100x channel outliers, tiny subnormals, and NaN propagation.
+TEST_F(DecodeGpuTest, AffineSm86Int8PipeHandlesOutliersAndNan) {
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kNTotal = 144;
+  constexpr std::uint64_t kFirstRow = 3;
+  constexpr std::uint64_t kOut = 135;
+
+  cublasHandle_t blas = nullptr;
+  ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
+  ASSERT_EQ(cublasSetStream(blas, nullptr), CUBLAS_STATUS_SUCCESS);
+
+  for (const DecoderId id : {DecoderId::kAffineSplit, DecoderId::kAffinePermuted}) {
+    const auto w = Upload(MakeWeight(id, kK, kNTotal, 1, rng_, /*tensor_scale=*/false, 1));
+    for (const std::uint64_t m : {std::uint64_t{65}, std::uint64_t{260}}) {
+      SCOPED_TRACE(std::format("id={} M={}", static_cast<int>(id), m));
+      Inputs x = MakeInputs(m, kK, rng_);
+      x.host[5] = 100.0F;
+      for (std::uint64_t j = 0; j < kK; ++j) {
+        x.host[x.stride + j] = 1e-38F;
+      }
+      x.host[(2 * x.stride) + 70] = std::numeric_limits<float>::quiet_NaN();
+      const Buffer x_dev(x.host);
+
+      const bool permuted = (id == DecoderId::kAffinePermuted);
+      const std::uint64_t scratch_bytes =
+          decode::DequantGemmScratch(kK, kOut, m, /*bf16_input=*/false, permuted);
+      const Buffer scratch(scratch_bytes);
+      const Buffer y_f32(m * kOut * sizeof(float));
+      const auto st = decode::RunDequantGemm({.weight = w->weight(),
+                                              .first = kFirstRow,
+                                              .outputs = kOut,
+                                              .x = x_dev.as<float>(),
+                                              .rows = m,
+                                              .x_stride = x.stride,
+                                              .y = y_f32.as<float>(),
+                                              .y_stride = kOut,
+                                              .scratch = scratch.as<void>(),
+                                              .scratch_bytes = scratch_bytes},
+                                             blas, nullptr);
+      ASSERT_TRUE(st.has_value()) << st.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto got = y_f32.Get<float>();
+      const double tol = Tolerance(id, true, kK);
+      for (std::uint64_t col = 0; col < kOut; ++col) {
+        const Dot d0 = DotOf(w->row(0, kFirstRow + col), x.row(0), kK);
+        ASSERT_TRUE(std::isfinite(got[col])) << "outlier row non-finite at col " << col;
+        ASSERT_LE(std::abs(got[col] - d0.sum), Bound(d0, tol) + (0.5 * 100.0 / 127.0) * d0.wabs)
+            << "outlier row mismatch at col " << col;
+
+        const float v1 = got[kOut + col];
+        ASSERT_TRUE(std::isfinite(v1)) << "subnormal row non-finite at col " << col;
+        ASSERT_LE(std::abs(v1), 1e-6F) << "subnormal row wrapped at col " << col;
+
+        ASSERT_TRUE(std::isnan(got[(2 * kOut) + col])) << "NaN dropped at col " << col;
+
+        const Dot d3 = DotOf(w->row(0, kFirstRow + col), x.row(3), kK);
+        ASSERT_LE(std::abs(got[(3 * kOut) + col] - d3.sum), Bound(d3, tol))
+            << "normal row mismatch at col " << col;
+      }
+    }
+  }
+  ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
+}
+
 // Track 2V: Nvfp4GroupedPipeKernel BM=128 (pairs >= experts * 64) vs BM=64 and
 // fused kRelu2 epilogue (both F32 and BF16 output) across kNvfp4Split / kNvfp4Atoms
 // and N % 128 != 0.
