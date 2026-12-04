@@ -49,19 +49,22 @@ namespace llmp::kernels::exl3::heavy {
 inline constexpr std::uint64_t kAlign = 256;
 // A batch's reconstructed gate and up weights are bounded by this many bytes
 // (half the prior 128 MiB slab: cuts scratch and L2 thrash without multiplying
-// eager host launches), unless one expert alone is larger: then one expert a
-// batch. Down reuses gate's slab.
+// eager host launches; Wave 36C measured 12 MiB and 18 MiB slabs regressing
+// Gemma-4 26B A4B PF8K by -8.3% and -5.9% due to empty-batch launch overhead
+// and reduced inter-expert GEMM occupancy), unless one expert alone is larger:
+// then one expert a batch. Down reuses gate's slab.
 inline constexpr std::uint64_t kWeightBatchBytes = 64ULL << 20;
 inline constexpr int kMaxBatch = 32;
 
 constexpr std::uint64_t AlignUp(std::uint64_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 
-// Experts a batch: as many as kWeightBatchBytes holds, at most kMaxBatch and
-// the expert count.
-constexpr int BatchExperts(int experts, int width, int hidden) {
+// Experts a batch: as many as max(kWeightBatchBytes, l2_bytes) holds, at least
+// 1, at most kMaxBatch and the expert count.
+constexpr int BatchExperts(int experts, int width, int hidden, std::uint64_t l2_bytes = 0) {
+  const std::uint64_t budget = std::max(kWeightBatchBytes, l2_bytes);
   const std::uint64_t one =
       4U * static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hidden);
-  std::uint64_t fit = one == 0 ? 1 : kWeightBatchBytes / one;
+  std::uint64_t fit = one == 0 ? 1 : budget / one;
   fit = std::max<std::uint64_t>(fit, 1);
   if (fit > static_cast<std::uint64_t>(kMaxBatch)) fit = kMaxBatch;
   const auto e = static_cast<std::uint64_t>(experts < 1 ? 1 : experts);
@@ -80,9 +83,9 @@ constexpr int Batches(int experts, std::uint64_t assignments, int rows, int batc
 }
 
 struct Layout {
-  std::uint64_t list = 0, live = 0, live2 = 0, tables = 0, gu_packed = 0, problems_gu = 0,
-                ptrs_gu = 0, lds_gu = 0, problems_d = 0, ptrs_d = 0, lds_d = 0, g = 0, u = 0, w = 0,
-                total = 0;
+  std::uint64_t list = 0, live = 0, live2 = 0, tables = 0, gu_packed = 0, batch_slot = 0,
+                problems_gu = 0, ptrs_gu = 0, lds_gu = 0, problems_d = 0, ptrs_d = 0, lds_d = 0,
+                g = 0, u = 0, w = 0, total = 0;
 };
 constexpr Layout ScratchLayout(int experts, std::uint64_t assignments, int width, int hidden,
                                int batch) {
@@ -102,6 +105,7 @@ constexpr Layout ScratchLayout(int experts, std::uint64_t assignments, int width
   l.live2 = take(4U);
   l.tables = take(9U * e * 8U);                      // g, u, d x trellis, suh, svh, by list entry
   l.gu_packed = take(2U * e * 8U);                   // interleaved [gate, up] trellis ptrs
+  l.batch_slot = take(b * 8U);                       // per-batch row offsets into g/u
   l.problems_gu = take(2U * b * 12U);                // GemmCoord (m, n, k): gate's, then up's
   l.ptrs_gu = take(std::uint64_t{3} * 2U * b * 8U);  // A, B, D pointers
   l.lds_gu = take(std::uint64_t{3} * 2U * b * 8U);   // lda, ldb, ldd
@@ -123,7 +127,8 @@ struct Operands {
   std::uint64_t g_bias = 0, u_bias = 0, d_bias = 0;  // F16/F32 [logical_dim, experts], or 0
   bool bias_f32 = false;
   int rows = 0;   // experts above this many rows are this tier's
-  int batch = 0;  // BatchExperts(experts, width, hidden)
+  int batch = 0;  // BatchExperts(experts, width, hidden, l2_bytes)
+  std::uint64_t l2_bytes = 0;
   // The fused preparation's (MoeFusedOperands): I64 counts [experts + 1],
   // I64 first slots [experts], I64 sorted tokens and F16 sorted weights
   // [used * tokens], the 9 x experts pointer tables, the F16 input

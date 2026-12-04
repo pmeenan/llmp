@@ -251,16 +251,27 @@ __global__ void __launch_bounds__(kWarps * 32)
 // Gate/up's GEMM problems of list entries [first, first + batch): gate's
 // entry g, up's batch + g; past `live` an empty problem. `w` holds interleaved
 // [gate_0, up_0, gate_1, up_1, ...] slabs written by one fused reconstruct launch.
+// `batch_slot[g]` packs each batch's g/u rows from offset 0 so every batch
+// reuses the same L2-hot prefix of g and u.
 __global__ void ArgsGateUpKernel(const std::int64_t* count, const std::int64_t* slot_base,
                                  const std::int32_t* list, const std::int32_t* live, int first,
                                  int batch, int width, int hidden, const float* slots,
                                  const __half* w, __half* g_out, __half* u_out,
-                                 cutlass::gemm::GemmCoord* problems, std::uint64_t* ptrs,
-                                 std::int64_t* lds) {
+                                 std::int64_t* batch_slot, cutlass::gemm::GemmCoord* problems,
+                                 std::uint64_t* ptrs, std::int64_t* lds) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();
 #endif
   const int n = *live;
+  if (threadIdx.x == 0) {
+    std::int64_t acc = 0;
+    for (int g = 0; g < batch; ++g) {
+      batch_slot[g] = acc;
+      const int h = first + g;
+      if (h < n) acc += count[list[h]];
+    }
+  }
+  __syncthreads();
   const auto wf = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hidden);
   for (int g = static_cast<int>(threadIdx.x); g < batch; g += static_cast<int>(blockDim.x)) {
     const int h = first + g;
@@ -269,6 +280,7 @@ __global__ void ArgsGateUpKernel(const std::int64_t* count, const std::int64_t* 
       m = count[list[h]];
       s = slot_base[list[h]];
     }
+    const std::int64_t bs = batch_slot[g];
     const auto* a_g = reinterpret_cast<const __half*>(slots + (s * width));
     for (int p = 0; p < 2; ++p) {
       const int j = (p * batch) + g;
@@ -277,7 +289,7 @@ __global__ void ArgsGateUpKernel(const std::int64_t* count, const std::int64_t* 
       ptrs[(2 * batch) + j] = reinterpret_cast<std::uint64_t>(
           w + (((2ULL * static_cast<std::uint64_t>(g)) + static_cast<std::uint64_t>(p)) * wf));
       ptrs[(4 * batch) + j] = reinterpret_cast<std::uint64_t>(
-          (p == 0 ? g_out : u_out) + (static_cast<std::uint64_t>(s) * hidden));
+          (p == 0 ? g_out : u_out) + (static_cast<std::uint64_t>(bs) * hidden));
       lds[j] = width;
       lds[(2 * batch) + j] = hidden;
       lds[(4 * batch) + j] = hidden;
@@ -291,10 +303,11 @@ __global__ void ArgsGateUpKernel(const std::int64_t* count, const std::int64_t* 
 // Down's GEMM problems: the GLU rows times expert g's [hidden, width] slab,
 // F32 into the expert's slots.
 __global__ void ArgsDownKernel(const std::int64_t* count, const std::int64_t* slot_base,
-                               const std::int32_t* list, const std::int32_t* live, int first,
-                               int batch, int width, int hidden, const __half* w, const __half* act,
-                               float* slots, cutlass::gemm::GemmCoord* problems,
-                               std::uint64_t* ptrs, std::int64_t* lds) {
+                               const std::int32_t* list, const std::int32_t* live,
+                               const std::int64_t* batch_slot, int first, int batch, int width,
+                               int hidden, const __half* w, const __half* act, float* slots,
+                               cutlass::gemm::GemmCoord* problems, std::uint64_t* ptrs,
+                               std::int64_t* lds) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();
 #endif
@@ -307,8 +320,9 @@ __global__ void ArgsDownKernel(const std::int64_t* count, const std::int64_t* sl
       m = count[list[h]];
       s = slot_base[list[h]];
     }
+    const std::int64_t bs = batch_slot[g];
     problems[g] = cutlass::gemm::GemmCoord(static_cast<int>(m), width, hidden);
-    ptrs[g] = reinterpret_cast<std::uint64_t>(act + (static_cast<std::uint64_t>(s) * hidden));
+    ptrs[g] = reinterpret_cast<std::uint64_t>(act + (static_cast<std::uint64_t>(bs) * hidden));
     ptrs[batch + g] = reinterpret_cast<std::uint64_t>(w + (static_cast<std::uint64_t>(g) * wf));
     ptrs[(2 * batch) + g] = reinterpret_cast<std::uint64_t>(slots + (s * width));
     lds[g] = hidden;
@@ -343,7 +357,7 @@ __device__ __forceinline__ float LoadBiasElem(const void* base, bool f32, std::u
 // the GLU (zeroed past logical_hidden), and down's input rotation (suh, H128,
 // 1 / sqrt(128)), F16 into gate's rows.
 __global__ void __launch_bounds__(kWarps * 32)
-    GluKernel(const std::int64_t* count, const std::int64_t* slot_base, const std::int32_t* list,
+    GluKernel(const std::int64_t* count, const std::int64_t* batch_slot, const std::int32_t* list,
               const std::int32_t* live, const std::uint64_t* tables, int experts, int first,
               int batch, int hidden, int logical_hidden, int act, float act_limit,
               const void* g_bias, const void* u_bias, bool bias_f32, __half* g, const __half* u) {
@@ -355,7 +369,7 @@ __global__ void __launch_bounds__(kWarps * 32)
     const auto lf = static_cast<std::uint64_t>(logical_hidden > 0 ? logical_hidden : hidden);
     for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
       const std::int32_t e = list[h];
-      const std::int64_t rows = count[e], s = slot_base[e];
+      const std::int64_t rows = count[e], s = batch_slot[h - first];
       const auto e_count = static_cast<std::uint64_t>(experts);
       const auto* svh_g = reinterpret_cast<const __half*>(tables[(2U * e_count) + h]);
       const auto* svh_u = reinterpret_cast<const __half*>(tables[(5U * e_count) + h]);
@@ -516,7 +530,7 @@ std::string Check(const Operands& o) {
   if (o.width < 128 || o.hidden < 128 || o.width % 128 != 0 || o.hidden % 128 != 0 ||
       o.experts < 1 || o.experts > 4096 || o.used < 1 || o.tokens < 1 || assignments > INT32_MAX ||
       o.rows < 1 || (o.act != 0 && o.act != 1 && o.act != 3) ||
-      o.batch != BatchExperts(o.experts, o.width, o.hidden) ||
+      o.batch != BatchExperts(o.experts, o.width, o.hidden, o.l2_bytes) ||
       Batches(o.experts, assignments, o.rows, o.batch) < 1 || o.reconstruct_gu == nullptr ||
       o.reconstruct_d == nullptr)
     return std::format(
@@ -561,6 +575,7 @@ std::string Run(const Operands& o, int sms, GemmBlocks blocks, void* stream_hand
   auto* live2 = At<std::int32_t>(s, l.live2);
   auto* tables = At<std::uint64_t>(s, l.tables);
   auto* gu_packed = At<std::uint64_t>(s, l.gu_packed);
+  auto* batch_slot = At<std::int64_t>(s, l.batch_slot);
   auto* g = At<__half>(s, l.g);
   auto* u = At<__half>(s, l.u);
   auto* w = At<__half>(s, l.w);
@@ -605,8 +620,8 @@ std::string Run(const Operands& o, int sms, GemmBlocks blocks, void* stream_hand
       return Error("reconstruct gate/up", e);
     if (cudaError_t e =
             LaunchWithPdl(ArgsGateUpKernel, dim3(1), dim3(64), 0, stream, count, slot_base, list,
-                          live, first, o.batch, o.width, o.hidden, slots, w, g, u, problems_gu,
-                          ptrs_gu, lds_gu);
+                          live, first, o.batch, o.width, o.hidden, slots, w, g, u, batch_slot,
+                          problems_gu, ptrs_gu, lds_gu);
         e != cudaSuccess)
       return Error("gate/up arguments", e);
     if (auto failed =
@@ -618,7 +633,7 @@ std::string Run(const Operands& o, int sms, GemmBlocks blocks, void* stream_hand
       return failed;
     if (cudaError_t e = LaunchWithPdl(
             GluKernel, dim3(row_blocks(o.hidden), batch_y), dim3(kWarps * 32), 0, stream, count,
-            slot_base, list, live, tables, o.experts, first, o.batch, o.hidden,
+            batch_slot, list, live, tables, o.experts, first, o.batch, o.hidden,
             o.logical_hidden > 0 ? o.logical_hidden : o.hidden, o.act, o.act_limit,
             o.g_bias != 0 ? At<const void>(o.g_bias, 0) : nullptr,
             o.u_bias != 0 ? At<const void>(o.u_bias, 0) : nullptr, o.bias_f32, g, u);
@@ -629,8 +644,8 @@ std::string Run(const Operands& o, int sms, GemmBlocks blocks, void* stream_hand
         e != cudaSuccess)
       return Error("reconstruct down", e);
     if (cudaError_t e = LaunchWithPdl(ArgsDownKernel, dim3(1), dim3(64), 0, stream, count,
-                                      slot_base, list, live, first, o.batch, o.width, o.hidden, w,
-                                      g, slots, problems_d, ptrs_d, lds_d);
+                                      slot_base, list, live, batch_slot, first, o.batch, o.width,
+                                      o.hidden, w, g, slots, problems_d, ptrs_d, lds_d);
         e != cudaSuccess)
       return Error("down arguments", e);
     if (auto failed =

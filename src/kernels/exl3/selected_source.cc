@@ -537,7 +537,7 @@ class Call final : public SelectedCall {
                ? kReconWorkspaceBytes
                : 0U;
   }
-  int HeavyBatch() const { return heavy::BatchExperts(experts, k, n); }
+  int HeavyBatch() const { return heavy::BatchExperts(experts, k, n, l2_cache_bytes); }
   std::uint64_t HeavyScratch() const {
     if (heavy_rows <= 0) return 0;
     const std::uint64_t a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
@@ -558,7 +558,8 @@ class Call final : public SelectedCall {
     }
     if (kind == Kind::kGrouped)
       return grouped::ScratchLayout(experts, used, tokens, k, n,
-                                    grouped::BatchExperts(experts, k, n, l2_cache_bytes))
+                                    grouped::BatchExperts(experts, k, n, l2_cache_bytes),
+                                    grouped_output)
           .total;
     if (kind == Kind::kRouted) {
       const auto pairs = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
@@ -774,6 +775,7 @@ class Call final : public SelectedCall {
                .bias_f32 = bias_f32,
                .rows = heavy_rows,
                .batch = HeavyBatch(),
+               .l2_bytes = l2_cache_bytes,
                .count = o.count,
                .slot_base = o.slot_base,
                .token_sorted = o.token_sorted,
@@ -819,14 +821,21 @@ class Call final : public SelectedCall {
       const auto xf = x ? x.facts() : TensorFacts{};
       const auto idsf = ids ? ids.facts() : TensorFacts{};
       const auto yf = y ? y.facts() : TensorFacts{};
+      const auto expected_y_type = [&]() {
+        if (kind == Kind::kGrouped) {
+          if (grouped_output == grouped::OutputType::kF32) return StorageType::kF32;
+          if (grouped_output == grouped::OutputType::kBF16) return StorageType::kBF16;
+          return StorageType::kF16;
+        }
+        return output == Output::kF32 ? StorageType::kF32 : StorageType::kF16;
+      }();
       if (!x || !ids || !y || xf.type != (convert_input ? StorageType::kF32 : StorageType::kF16) ||
           xf.ne[0] != k || xf.ne[1] != x_lanes || xf.ne[2] != tokens || xf.ne[3] != 1 ||
           !xf.contiguous || idsf.type != StorageType::kI32 || idsf.ne[0] != used ||
           idsf.ne[1] != tokens || idsf.ne[2] != 1 || idsf.ne[3] != 1 ||
           idsf.nb[0] != sizeof(std::int32_t) || (tokens > 1 && idsf.nb[1] != ids_stride) ||
-          yf.type != (output == Output::kF32 ? StorageType::kF32 : StorageType::kF16) ||
-          yf.ne[0] != n || yf.ne[1] != used || yf.ne[2] != tokens || yf.ne[3] != 1 ||
-          !yf.contiguous)
+          yf.type != expected_y_type || yf.ne[0] != n || yf.ne[1] != used || yf.ne[2] != tokens ||
+          yf.ne[3] != 1 || !yf.contiguous)
         return Reject("EXL3 routed operand descriptors changed before Bind");
       if (!disjoint(x) || !disjoint(ids) || !disjoint(y) || !std::ranges::all_of(parts, disjoint))
         return Reject("EXL3 routed scratch overlaps an actual operand");
@@ -868,14 +877,14 @@ class Call final : public SelectedCall {
              .x_lanes = x_lanes,
              .x_f32 = convert_input,
              .y = Address(y),
-             .y_f32 = output == Output::kF32,
+             .y_type = grouped_output,
              .batch = grouped::BatchExperts(experts, k, n, l2_cache_bytes),
              .l2_bytes = l2_cache_bytes,
              .scratch = scratch.base,
              .scratch_bytes = scratch.bytes,
              .reconstruct = reconstruct};
         bound->grouped_blocks = blocks;
-        if (blocks.m128 < 1 || blocks.m64 < 1)
+        if (blocks.m128 < 1 || blocks.m64 < 1 || blocks.bf16_128 < 1 || blocks.bf16_64 < 1)
           return Reject("the grouped EXL3 GEMM has no co-resident blocks");
         if (auto failed = grouped::Check(o); !failed.empty()) return Reject(failed);
         return bound;
@@ -1153,6 +1162,7 @@ class Call final : public SelectedCall {
   format::Codebook codebook = format::Codebook::kNone;
   bool half_bit = false;
   Output output = Output::kF16;
+  grouped::OutputType grouped_output = grouped::OutputType::kF32;
   std::vector<TensorRef> parts;
   TensorRef x;
   TensorRef ids;
@@ -1186,6 +1196,8 @@ bool Dense(const SelectedOperand& operand, format::Encoding encoding) {
 }
 constexpr std::array kF16 = {format::Encoding::kF16};
 constexpr std::array kOutputs = {format::Encoding::kF16, format::Encoding::kF32};
+constexpr std::array kGroupedOutputs = {format::Encoding::kF16, format::Encoding::kF32,
+                                        format::Encoding::kBF16};
 constexpr std::array kF32 = {format::Encoding::kF32};
 constexpr std::array kI32 = {format::Encoding::kI32};
 constexpr std::array kTrellis = {format::Encoding::kExl3Trellis};
@@ -1212,6 +1224,18 @@ constexpr std::array<execution::OperandRule, 4> kF32RoutedRules = {{
     {.operand = 1, .encodings = kF32, .layouts = kDense},
     {.operand = 2, .encodings = kI32, .layouts = kDense},
     {.operand = execution::kOutputOperand, .encodings = kOutputs, .layouts = kDense},
+}};
+constexpr std::array<execution::OperandRule, 4> kGroupedRules = {{
+    {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 1, .encodings = kF16, .layouts = kDense},
+    {.operand = 2, .encodings = kI32, .layouts = kDense},
+    {.operand = execution::kOutputOperand, .encodings = kGroupedOutputs, .layouts = kDense},
+}};
+constexpr std::array<execution::OperandRule, 4> kF32GroupedRules = {{
+    {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 1, .encodings = kF32, .layouts = kDense},
+    {.operand = 2, .encodings = kI32, .layouts = kDense},
+    {.operand = execution::kOutputOperand, .encodings = kGroupedOutputs, .layouts = kDense},
 }};
 constexpr std::array<execution::OperandRule, 5> kPairRules = {{
     {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
@@ -2119,8 +2143,10 @@ class Source final : public kernels::SelectedSource {
           grouped_decl.name = "exl3.device.moe.matmul_id.grouped";
           grouped_decl.variant += std::format(
               "; grouped by expert on the device, reconstruct_had_batch_kernel to F16, CUTLASS "
-              "{} GemmGrouped 64/128x128x32x3 sm80 F16/F32, from {} tokens and {} pairs an expert",
+              "{} GemmGrouped 64/128x128x32x3 sm80 F16/F32/BF16, from {} tokens and {} pairs an "
+              "expert",
               LLMP_EXL3_CUTLASS_TREE, kGroupedMinRows, kGroupedPairsPerExpert);
+          grouped_decl.capability->operands = kGroupedRules;
           grouped_decl.capability->shape.min_rows = kGroupedMinRows;
           grouped_decl.capability->row_invariant = false;
           grouped_decl.capability->capturable = false;
@@ -2267,9 +2293,11 @@ class Source final : public kernels::SelectedSource {
           "; original packed F32 input; mandatory RN F16 scratch conversion; converter {}",
           InputConversionSourceIdentity());
       if (companion.capability) {
+        const bool is_grouped = declarations_[i].name.ends_with(".moe.matmul_id.grouped");
         companion.capability->operands =
-            is_routed ? std::span<const execution::OperandRule>(kF32RoutedRules)
-                      : std::span<const execution::OperandRule>(kF32LinearRules);
+            is_grouped ? std::span<const execution::OperandRule>(kF32GroupedRules)
+            : is_routed ? std::span<const execution::OperandRule>(kF32RoutedRules)
+                        : std::span<const execution::OperandRule>(kF32LinearRules);
         // The conversion is one more kernel on the owned stream: the companion
         // captures where its product does (inherited from declarations_[i]).
       }
@@ -2635,14 +2663,17 @@ class Source final : public kernels::SelectedSource {
     const auto& ids = inputs[2];
     const auto& out = outputs[0];
     const auto x_enc = convert_input ? format::Encoding::kF32 : format::Encoding::kF16;
+    const bool is_grouped = call->kind == Kind::kGrouped;
+    const auto out_enc = out.desc.format.encoding;
+    const bool valid_out = out_enc == format::Encoding::kF16 ||
+                           out_enc == format::Encoding::kF32 ||
+                           (is_grouped && out_enc == format::Encoding::kBF16);
     if (!x.tensor || !x.parts.empty() || x.desc.format.encoding != x_enc ||
         x.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(x.desc) ||
         x.desc.ne(3) != 1 || !ids.tensor || !ids.parts.empty() ||
         ids.desc.format.encoding != format::Encoding::kI32 ||
         ids.desc.format.layout != format::Layout::kDense || ids.desc.ne(2) != 1 ||
-        ids.desc.ne(3) != 1 || !out.tensor || !out.parts.empty() ||
-        (out.desc.format.encoding != format::Encoding::kF16 &&
-         out.desc.format.encoding != format::Encoding::kF32) ||
+        ids.desc.ne(3) != 1 || !out.tensor || !out.parts.empty() || !valid_out ||
         out.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(out.desc) ||
         out.desc.ne(3) != 1 || w.desc.format.encoding != format::Encoding::kExl3Trellis ||
         w.desc.format.layout != format::Layout::kExl3Tiles || w.desc.is_view() ||
@@ -2692,12 +2723,21 @@ class Source final : public kernels::SelectedSource {
     call->bits = w.desc.format.params.k_bits;
     call->codebook = w.desc.format.params.codebook;
     call->half_bit = w.desc.format.params.half_bit;
-    call->output = out.desc.format.encoding == format::Encoding::kF32 ? Output::kF32 : Output::kF16;
-    auto plan = DefaultMultiGemmPlan(call->codebook, *defaults_, 1, call->k, call->n, call->bits,
-                                     call->output, call->half_bit);
-    if (!plan) return Reject(plan.error());
-    plan->concurrency = std::min(plan->concurrency, static_cast<int>(pairs));
-    call->multi_plan = *plan;
+    call->output = out_enc == format::Encoding::kF16 ? Output::kF16 : Output::kF32;
+    if (out_enc == format::Encoding::kBF16) {
+      call->grouped_output = grouped::OutputType::kBF16;
+    } else if (out_enc == format::Encoding::kF16) {
+      call->grouped_output = grouped::OutputType::kF16;
+    } else {
+      call->grouped_output = grouped::OutputType::kF32;
+    }
+    if (!is_grouped) {
+      auto plan = DefaultMultiGemmPlan(call->codebook, *defaults_, 1, call->k, call->n, call->bits,
+                                       call->output, call->half_bit);
+      if (!plan) return Reject(plan.error());
+      plan->concurrency = std::min(plan->concurrency, static_cast<int>(pairs));
+      call->multi_plan = *plan;
+    }
     return call;
   }
   std::expected<std::unique_ptr<SelectedCall>, Failure> Coop(

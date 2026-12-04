@@ -26,6 +26,8 @@
 #include "kernels/common/composite_source.h"
 #include "kernels/compose/kernel_set.h"
 #include "kernels/decode/selected_source.h"
+#include "kernels/exl3/grouped_moe.h"
+#include "kernels/exl3/heavy_moe.h"
 #include "kernels/exl3/implementations.h"
 #include "kernels/exl3/reconstruction_tuning.h"
 #include "kernels/exl3/selected_source.h"
@@ -2325,6 +2327,99 @@ TEST(Exl3SelectedTest, CapturedPersistentTablesSurviveBoundDestructionAndDiffere
   EXPECT_TRUE(execution->Release(fence));
   launch->reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
+}
+
+TEST(Exl3SelectedTest, HeavyL2SlabAndGroupedBf16Output) {
+  // 1. Dynamic L2-aware batch sizing in heavy_moe.h (max(64 MiB, l2_bytes)):
+  //    width=2048, hidden=768 -> one expert [gate; up] = 4 * 2048 * 768 = 6 MiB.
+  EXPECT_EQ(ex::heavy::BatchExperts(128, 2048, 768, 24ULL << 20), 10);  // 64 MiB floor -> 10
+  EXPECT_EQ(ex::heavy::BatchExperts(128, 2048, 768, 96ULL << 20), 16);  // 96 MiB L2 -> 16
+  EXPECT_EQ(ex::heavy::BatchExperts(128, 2048, 768, 0), 10);            // fallback 64 MiB -> 10
+  //    width=4096, hidden=2048 -> one expert [gate; up] = 32 MiB -> 2 at 64 MiB.
+  EXPECT_EQ(ex::heavy::BatchExperts(128, 4096, 2048, 24ULL << 20), 2);
+  EXPECT_EQ(ex::heavy::BatchExperts(128, 4096, 2048, 96ULL << 20), 3);
+  //    Smaller batch shrinks scratch weight slab proportionally.
+  const auto l_small = ex::heavy::ScratchLayout(128, 65536, 2048, 768, 2);
+  const auto l_large = ex::heavy::ScratchLayout(128, 65536, 2048, 768, 10);
+  EXPECT_LT(l_small.total, l_large.total);
+
+  // 2. Grouped MoE scratch halves ys buffer when output is BF16.
+  const auto gl_f32 =
+      ex::grouped::ScratchLayout(128, 8, 512, 768, 2816, 4, ex::grouped::OutputType::kF32);
+  const auto gl_bf16 =
+      ex::grouped::ScratchLayout(128, 8, 512, 768, 2816, 4, ex::grouped::OutputType::kBF16);
+  EXPECT_LT(gl_bf16.total, gl_f32.total);
+  EXPECT_EQ(gl_f32.total - gl_bf16.total,
+            ex::grouped::AlignUp(8ULL * 512ULL * 2816ULL * 2ULL));
+
+  // 3. Capability declaration for exl3.device.moe.matmul_id.grouped accepts BF16 output.
+  auto packed_cap = ex::QueryPackedCapacity(0);
+  auto gemv_cap = ex::QueryGemvCapacity(0);
+  if (!packed_cap || !gemv_cap) GTEST_SKIP() << "no CUDA device";
+  auto generic_source =
+      ex::SelectedSource(ex::FrozenCache::k40G, *gemv_cap, *packed_cap, /*generic=*/true);
+  ASSERT_TRUE(generic_source.has_value()) << generic_source.error();
+  bool checked_f16_in = false, checked_f32_in = false;
+  for (const auto& impl : (*generic_source)->Implementations()) {
+    if (impl.name == "exl3.device.moe.matmul_id.grouped" ||
+        impl.name == "exl3.device.moe.matmul_id.grouped.f32_input") {
+      ASSERT_TRUE(impl.capability.has_value());
+      bool has_bf16_out = false;
+      for (const auto& rule : impl.capability->operands) {
+        if (rule.operand == llmp::execution::kOutputOperand) {
+          has_bf16_out = std::ranges::find(rule.encodings, Encoding::kBF16) != rule.encodings.end();
+        }
+      }
+      EXPECT_TRUE(has_bf16_out) << impl.name;
+      if (impl.name.ends_with(".f32_input")) {
+        checked_f32_in = true;
+      } else {
+        checked_f16_in = true;
+      }
+    }
+  }
+  EXPECT_TRUE(checked_f16_in);
+  EXPECT_TRUE(checked_f32_in);
+
+  // 4. Planner registry selects exl3.device.moe.matmul_id.grouped (and .f32_input)
+  //    for Op::kMatMulId with BF16 output (enabling Bf16MoeDownMatch).
+  auto reg = llmp::execution::Registry::Create((*generic_source)->Implementations());
+  ASSERT_TRUE(reg.has_value()) << reg.error().detail;
+  for (const auto x_enc : {Encoding::kF16, Encoding::kF32}) {
+    const std::array<llmp::execution::OperandFormat, 4> ops{
+        llmp::execution::OperandFormat{.operand = 0,
+                                       .encoding = Encoding::kExl3Trellis,
+                                       .layout = fmt::Layout::kExl3Tiles,
+                                       .params = {.k_bits = 4, .codebook = fmt::Codebook::kMcg},
+                                       .ne = {768, 2816, 128, 1}},
+        llmp::execution::OperandFormat{.operand = 1,
+                                       .encoding = x_enc,
+                                       .layout = fmt::Layout::kDense,
+                                       .ne = {768, 8, 256, 1}},
+        llmp::execution::OperandFormat{.operand = 2,
+                                       .encoding = Encoding::kI32,
+                                       .layout = fmt::Layout::kDense,
+                                       .ne = {8, 256, 1, 1}},
+        llmp::execution::OperandFormat{.operand = llmp::execution::kOutputOperand,
+                                       .encoding = Encoding::kBF16,
+                                       .layout = fmt::Layout::kDense,
+                                       .ne = {2816, 8, 256, 1}},
+    };
+    llmp::execution::CapabilityQuery q;
+    q.op = ir::Primitive(ir::Op::kMatMulId);
+    q.operands = ops;
+    q.rows = 256;
+    q.k = 768;
+    q.n = 2816;
+    q.arch = static_cast<std::uint32_t>(packed_cap->arch);
+    q.features = llmp::execution::FeaturesForArch(q.arch);
+    q.row_invariant = false;
+    const auto cands = llmp::execution::Candidates(*reg, q);
+    ASSERT_FALSE(cands.empty()) << (x_enc == Encoding::kF32 ? "f32" : "f16");
+    EXPECT_EQ(reg->at(cands.front()).name,
+              x_enc == Encoding::kF32 ? "exl3.device.moe.matmul_id.grouped.f32_input"
+                                      : "exl3.device.moe.matmul_id.grouped");
+  }
 }
 
 }  // namespace

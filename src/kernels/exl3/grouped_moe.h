@@ -61,15 +61,19 @@ constexpr int BatchExperts(int experts, int k, int n, std::uint64_t l2_bytes = 0
   return static_cast<int>((e + batches - 1) / batches);
 }
 
+enum class OutputType : std::uint8_t { kF32, kF16, kBF16 };
+
 struct Layout {
   std::uint64_t offsets = 0, slot_of = 0, pair_rows = 0, tables = 0, problems = 0, ptrs = 0,
                 lds = 0, a = 0, ys = 0, w = 0, total = 0;
 };
 
-constexpr Layout ScratchLayout(int experts, int used, int tokens, int k, int n, int batch) {
+constexpr Layout ScratchLayout(int experts, int used, int tokens, int k, int n, int batch,
+                               OutputType y_type = OutputType::kF32) {
   const std::uint64_t pairs = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
   const auto e = static_cast<std::uint64_t>(experts);
   const auto b = static_cast<std::uint64_t>(batch);
+  const std::uint64_t ys_elem = y_type == OutputType::kBF16 ? 2U : 4U;
   Layout l;
   std::uint64_t at = 0;
   const auto take = [&at](std::uint64_t bytes) {
@@ -85,7 +89,7 @@ constexpr Layout ScratchLayout(int experts, int used, int tokens, int k, int n, 
   l.ptrs = take(3U * b * 8U);    // A, B, D pointers a group
   l.lds = take(3U * b * 8U);     // lda, ldb, ldd a group
   l.a = take(pairs * static_cast<std::uint64_t>(k) * 2U);
-  l.ys = take(pairs * static_cast<std::uint64_t>(n) * 4U);
+  l.ys = take(pairs * static_cast<std::uint64_t>(n) * ys_elem);
   l.w = take(b * static_cast<std::uint64_t>(k) * static_cast<std::uint64_t>(n) * 2U);
   l.total = at;
   return l;
@@ -101,8 +105,8 @@ struct Operands {
   std::uint64_t x = 0;  // [k, x_lanes, tokens], F32 or F16, packed
   int x_lanes = 1;      // 1 (a token's row for all its pairs) or used
   bool x_f32 = true;
-  std::uint64_t y = 0;  // [n, used, tokens], F32 or F16, packed
-  bool y_f32 = true;
+  std::uint64_t y = 0;  // [n, used, tokens], F32, F16 or BF16, packed
+  OutputType y_type = OutputType::kF32;
   int batch = 0;  // BatchExperts(experts, k, n, l2_bytes)
   std::uint64_t l2_bytes = 0;
   std::uint64_t scratch = 0;  // ScratchLayout(...).total bytes, 256-byte aligned
@@ -110,10 +114,13 @@ struct Operands {
   const void* reconstruct = nullptr;  // reconstruct_had_batch_kernel for the weights' rate
 };
 
-// Co-resident blocks per SM for the 128x128x32 and 64x128x32 grouped GEMMs.
+// Co-resident blocks per SM for the 128x128x32 and 64x128x32 grouped GEMMs
+// (F32 output and BF16 output).
 struct GemmBlocks {
   int m128 = 0;
   int m64 = 0;
+  int bf16_128 = 0;
+  int bf16_64 = 0;
 };
 
 // Host checks of the operands (bounds, alignment, scratch coverage).

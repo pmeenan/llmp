@@ -6,6 +6,7 @@
 // reconstruction (passed in as a kernel pointer) and CUTLASS's grouped GEMM
 // (CUTLASS 2.x GemmGrouped, device-only scheduling: no host problem sizes).
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -29,19 +30,21 @@ namespace {
 // of M rows when avg_m_e <= 64; 128x128x32 (WarpShape 64x64x32) gives 2x M
 // reuse for larger per-expert row counts. Prepare() opts into >48 KiB before
 // capture.
-template <int kTileM, int kWarpM>
+template <class Out, int kOutAlign, int kTileM, int kWarpM>
 using GroupedGemm =
     cutlass::gemm::device::GemmGrouped<typename cutlass::gemm::kernel::DefaultGemmGrouped<
         cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8,
-        cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8, float,
+        cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8, Out,
         cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
         cutlass::gemm::GemmShape<kTileM, 128, 32>, cutlass::gemm::GemmShape<kWarpM, 64, 32>,
         cutlass::gemm::GemmShape<16, 8, 16>,
-        cutlass::epilogue::thread::LinearCombination<float, 4, float, float>,
+        cutlass::epilogue::thread::LinearCombination<Out, kOutAlign, float, float>,
         cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle, 3,
         cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly>::GemmKernel>;
-using Gemm128 = GroupedGemm<128, 64>;
-using Gemm64 = GroupedGemm<64, 32>;
+using Gemm128 = GroupedGemm<float, 4, 128, 64>;
+using Gemm64 = GroupedGemm<float, 4, 64, 32>;
+using GemmBF16_128 = GroupedGemm<cutlass::bfloat16_t, 8, 128, 64>;
+using GemmBF16_64 = GroupedGemm<cutlass::bfloat16_t, 8, 64, 32>;
 
 constexpr unsigned kRouteThreads = 1024;
 
@@ -213,7 +216,7 @@ __global__ void GatherKernel(const void* x, const std::int32_t* offsets,
 
 // Group g of the batch [first, first + count): expert first + g's rows.
 __global__ void ArgsKernel(const std::int32_t* offsets, int first, int count, int k, int n,
-                           const __half* a, const __half* w, float* ys,
+                           const __half* a, const __half* w, void* ys, std::uint64_t ys_elem_bytes,
                            cutlass::gemm::GemmCoord* problems, std::uint64_t* ptrs,
                            std::int64_t* lds) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -225,8 +228,8 @@ __global__ void ArgsKernel(const std::int32_t* offsets, int first, int count, in
     ptrs[g] = reinterpret_cast<std::uint64_t>(a + (static_cast<std::uint64_t>(lo) * k));
     ptrs[count + g] = reinterpret_cast<std::uint64_t>(
         w + (static_cast<std::uint64_t>(g) * static_cast<std::uint64_t>(k) * n));
-    ptrs[(2 * count) + g] =
-        reinterpret_cast<std::uint64_t>(ys + (static_cast<std::uint64_t>(lo) * n));
+    ptrs[(2 * count) + g] = reinterpret_cast<std::uint64_t>(
+        static_cast<std::uint8_t*>(ys) + (static_cast<std::uint64_t>(lo) * n * ys_elem_bytes));
     lds[g] = k;
     lds[count + g] = n;
     lds[(2 * count) + g] = n;
@@ -237,8 +240,8 @@ __global__ void ArgsKernel(const std::int32_t* offsets, int first, int count, in
 }
 
 // y[p, :] = ys[slot_of[p], :] in the output's type, zeros for a dropped pair; 4 values a thread.
-template <bool kF32>
-__global__ void ScatterKernel(const float* ys, const std::int32_t* slot_of, std::uint32_t pairs,
+template <OutputType kOut>
+__global__ void ScatterKernel(const void* ys, const std::int32_t* slot_of, std::uint32_t pairs,
                               int n, void* y) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();
@@ -250,12 +253,15 @@ __global__ void ScatterKernel(const float* ys, const std::int32_t* slot_of, std:
     const auto p = static_cast<std::uint32_t>(i / vectors);
     const auto v = static_cast<std::uint32_t>(i % vectors);
     const std::int32_t s = slot_of[p];
-    float4 value = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-    if (s >= 0)
-      value = reinterpret_cast<const float4*>(ys + (static_cast<std::uint64_t>(s) * n))[v];
-    if constexpr (kF32) {
-      float4* const dst =
-          reinterpret_cast<float4*>(static_cast<float*>(y) + (static_cast<std::uint64_t>(p) * n)) +
+    if constexpr (kOut == OutputType::kBF16) {
+      uint2 value = make_uint2(0U, 0U);
+      if (s >= 0) {
+        value = reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(ys) +
+                                               (static_cast<std::uint64_t>(s) * n))[v];
+      }
+      uint2* const dst =
+          reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(y) +
+                                   (static_cast<std::uint64_t>(p) * n)) +
           v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
       if (pairs >= 512U) {
@@ -267,10 +273,43 @@ __global__ void ScatterKernel(const float* ys, const std::int32_t* slot_of, std:
       *dst = value;
 #endif
     } else {
-      __align__(8) __half h[4] = {__float2half_rn(value.x), __float2half_rn(value.y),
-                                  __float2half_rn(value.z), __float2half_rn(value.w)};
-      reinterpret_cast<uint2*>(static_cast<__half*>(y) + (static_cast<std::uint64_t>(p) * n))[v] =
-          *reinterpret_cast<const uint2*>(h);
+      float4 value = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      if (s >= 0) {
+        value = reinterpret_cast<const float4*>(static_cast<const float*>(ys) +
+                                                (static_cast<std::uint64_t>(s) * n))[v];
+      }
+      if constexpr (kOut == OutputType::kF32) {
+        float4* const dst =
+            reinterpret_cast<float4*>(static_cast<float*>(y) +
+                                      (static_cast<std::uint64_t>(p) * n)) +
+            v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if (pairs >= 512U) {
+          __stcs(dst, value);
+        } else {
+          *dst = value;
+        }
+#else
+        *dst = value;
+#endif
+      } else {
+        __align__(8) __half h[4] = {__float2half_rn(value.x), __float2half_rn(value.y),
+                                    __float2half_rn(value.z), __float2half_rn(value.w)};
+        uint2* const dst =
+            reinterpret_cast<uint2*>(static_cast<__half*>(y) +
+                                     (static_cast<std::uint64_t>(p) * n)) +
+            v;
+        const uint2 packed = *reinterpret_cast<const uint2*>(h);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if (pairs >= 512U) {
+          __stcs(dst, packed);
+        } else {
+          *dst = packed;
+        }
+#else
+        *dst = packed;
+#endif
+      }
     }
   }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -288,13 +327,13 @@ int Blocks() {
   return Gemm::maximum_active_blocks();
 }
 
-template <class Gemm>
+template <class Gemm, class Out>
 std::string RunGemm(cutlass::gemm::GemmCoord* problems, int count, std::uint64_t* ptrs,
                     std::int64_t* lds, int sms, int blocks_per_sm, cudaStream_t stream) {
   typename Gemm::EpilogueOutputOp::Params epilogue(1.0F, 0.0F);
   auto* pa = reinterpret_cast<cutlass::half_t**>(ptrs);
   auto* pb = reinterpret_cast<cutlass::half_t**>(ptrs + count);
-  auto* pd = reinterpret_cast<float**>(ptrs + (2 * count));
+  auto* pd = reinterpret_cast<Out**>(ptrs + (2 * count));
   typename Gemm::Arguments arguments(problems, count, sms * blocks_per_sm, epilogue, pa, pb, pd, pd,
                                      lds, lds + count, lds + (2 * count), lds + (2 * count));
   Gemm gemm;
@@ -326,7 +365,7 @@ std::string Check(const Operands& o) {
   if (pairs * static_cast<std::uint64_t>(o.k) > INT32_MAX * 8ULL ||
       static_cast<std::uint64_t>(o.k) * static_cast<std::uint64_t>(o.n) > INT32_MAX)
     return "grouped EXL3 MoE: dimensions exceed the kernels' indexing";
-  const auto l = ScratchLayout(o.experts, o.used, o.tokens, o.k, o.n, o.batch);
+  const auto l = ScratchLayout(o.experts, o.used, o.tokens, o.k, o.n, o.batch, o.y_type);
   if (o.scratch % kAlign != 0 || o.scratch_bytes < l.total)
     return std::format("grouped EXL3 MoE: scratch {} bytes, {} needed", o.scratch_bytes, l.total);
   if (o.x % 16 != 0 || o.y % 16 != 0 || o.ids % 4 != 0 || o.trellis % 16 != 0 || o.suh % 16 != 0 ||
@@ -339,30 +378,36 @@ std::string Check(const Operands& o) {
 bool Prepare(GemmBlocks* blocks) {
   blocks->m128 = Blocks<Gemm128>();
   blocks->m64 = Blocks<Gemm64>();
-  return blocks->m128 > 0 && blocks->m64 > 0;
+  blocks->bf16_128 = Blocks<GemmBF16_128>();
+  blocks->bf16_64 = Blocks<GemmBF16_64>();
+  return blocks->m128 > 0 && blocks->m64 > 0 && blocks->bf16_128 > 0 && blocks->bf16_64 > 0;
 }
 
 static_assert(sizeof(typename Gemm128::GemmKernel::SharedStorage) <= (50U << 10U));
 static_assert(sizeof(typename Gemm64::GemmKernel::SharedStorage) <= (50U << 10U));
+static_assert(sizeof(typename GemmBF16_128::GemmKernel::SharedStorage) <= (50U << 10U));
+static_assert(sizeof(typename GemmBF16_64::GemmKernel::SharedStorage) <= (50U << 10U));
 
 std::string Run(const Operands& o, int sms, GemmBlocks blocks, void* stream_handle, bool* queued) {
   *queued = false;
   if (auto checked = Check(o); !checked.empty()) return checked;
-  if (sms < 1 || blocks.m128 < 1 || blocks.m64 < 1)
+  if (sms < 1 || blocks.m128 < 1 || blocks.m64 < 1 || blocks.bf16_128 < 1 || blocks.bf16_64 < 1)
     return "grouped EXL3 MoE: no co-resident GEMM blocks";
   auto stream = static_cast<cudaStream_t>(stream_handle);
-  const auto l = ScratchLayout(o.experts, o.used, o.tokens, o.k, o.n, o.batch);
+  const auto l = ScratchLayout(o.experts, o.used, o.tokens, o.k, o.n, o.batch, o.y_type);
   const std::uint64_t s = o.scratch;
   const std::uint32_t pairs =
       static_cast<std::uint32_t>(o.used) * static_cast<std::uint32_t>(o.tokens);
   const bool use_m64 =
       static_cast<std::uint64_t>(pairs) <= 64ULL * static_cast<std::uint64_t>(o.experts);
+  const bool out_bf16 = o.y_type == OutputType::kBF16;
+  const std::uint64_t ys_elem_bytes = out_bf16 ? 2U : 4U;
   auto* offsets = At<std::int32_t>(s, l.offsets);
   auto* slot_of = At<std::int32_t>(s, l.slot_of);
   auto* pair_rows = At<std::int32_t>(s, l.pair_rows);
   auto* tables = At<std::uint64_t>(s, l.tables);
   auto* a = At<__half>(s, l.a);
-  auto* ys = At<float>(s, l.ys);
+  void* ys = At<void>(s, l.ys);
   auto* w = At<__half>(s, l.w);
   auto* problems = At<cutlass::gemm::GemmCoord>(s, l.problems);
   auto* ptrs = At<std::uint64_t>(s, l.ptrs);
@@ -410,11 +455,21 @@ std::string Run(const Operands& o, int sms, GemmBlocks blocks, void* stream_hand
       if (e != cudaSuccess) return Error("reconstruct", e);
     }
     if (cudaError_t e = LaunchWithPdl(ArgsKernel, dim3(1), dim3(256), 0, stream, offsets, first,
-                                      count, o.k, o.n, a, w, ys, problems, ptrs, lds);
+                                      count, o.k, o.n, a, w, ys, ys_elem_bytes, problems, ptrs,
+                                      lds);
         e != cudaSuccess)
       return Error("arguments", e);
-    auto failed = use_m64 ? RunGemm<Gemm64>(problems, count, ptrs, lds, sms, blocks.m64, stream)
-                          : RunGemm<Gemm128>(problems, count, ptrs, lds, sms, blocks.m128, stream);
+    std::string failed;
+    if (out_bf16) {
+      failed = use_m64 ? RunGemm<GemmBF16_64, cutlass::bfloat16_t>(problems, count, ptrs, lds, sms,
+                                                                   blocks.bf16_64, stream)
+                       : RunGemm<GemmBF16_128, cutlass::bfloat16_t>(problems, count, ptrs, lds, sms,
+                                                                    blocks.bf16_128, stream);
+    } else {
+      failed = use_m64 ? RunGemm<Gemm64, float>(problems, count, ptrs, lds, sms, blocks.m64, stream)
+                       : RunGemm<Gemm128, float>(problems, count, ptrs, lds, sms, blocks.m128,
+                                                 stream);
+    }
     if (!failed.empty()) return failed;
   }
   {
@@ -423,11 +478,17 @@ std::string Run(const Operands& o, int sms, GemmBlocks blocks, void* stream_hand
     const unsigned grid_blocks =
         static_cast<unsigned>(std::min<std::uint64_t>((work + 255) / 256, 65535));
     void* y = reinterpret_cast<void*>(static_cast<std::uintptr_t>(o.y));
-    const cudaError_t e =
-        o.y_f32 ? LaunchWithPdl(ScatterKernel<true>, dim3(std::max(grid_blocks, 1U)), dim3(256), 0,
-                                stream, ys, slot_of, pairs, o.n, y)
-                : LaunchWithPdl(ScatterKernel<false>, dim3(std::max(grid_blocks, 1U)), dim3(256), 0,
-                                stream, ys, slot_of, pairs, o.n, y);
+    cudaError_t e = cudaSuccess;
+    if (o.y_type == OutputType::kF32) {
+      e = LaunchWithPdl(ScatterKernel<OutputType::kF32>, dim3(std::max(grid_blocks, 1U)), dim3(256),
+                        0, stream, ys, slot_of, pairs, o.n, y);
+    } else if (o.y_type == OutputType::kBF16) {
+      e = LaunchWithPdl(ScatterKernel<OutputType::kBF16>, dim3(std::max(grid_blocks, 1U)),
+                        dim3(256), 0, stream, ys, slot_of, pairs, o.n, y);
+    } else {
+      e = LaunchWithPdl(ScatterKernel<OutputType::kF16>, dim3(std::max(grid_blocks, 1U)), dim3(256),
+                        0, stream, ys, slot_of, pairs, o.n, y);
+    }
     if (e != cudaSuccess) return Error("scatter", e);
   }
   return {};
