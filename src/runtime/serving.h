@@ -2220,6 +2220,7 @@ class Llm : public Served {
   config::ModelEntry entry_;
   std::filesystem::path store_;
   std::filesystem::path spill_;
+  std::filesystem::path state_dir_;
   int index_;
   LlmBuild build_;
   StageSpillPlace stage_place_;
@@ -2234,6 +2235,9 @@ class Llm : public Served {
   std::optional<engine::WaveComposer> composer_;
   std::optional<engine::DecodingOrchestrator> plain_;
   std::optional<engine::DecodingOrchestrator> speculative_;
+  std::optional<engine::AdaptiveDraftPrior> adaptive_draft_prior_;
+  std::string adaptive_drafter_kind_;
+  void PersistAdaptivePriorForSlot(std::uint32_t slot);
   std::optional<execution::AdaptiveWaveMode> wave_mode_;
   // Both forms alternate at a width with no cost known until it is measured.
   WaveCostExploration wave_exploration_;

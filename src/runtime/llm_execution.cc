@@ -20,6 +20,7 @@
 #include "execution/history_drafts.h"
 #include "execution/sampling.h"
 #include "model/state_contract.h"
+#include "runtime/adaptive_draft_prior.h"
 #include "runtime/model_settings.h"
 #include "runtime/serving.h"
 #include "runtime/serving_support.h"
@@ -45,6 +46,7 @@ Llm::Llm(en::PagedNode& node, const config::ModelEntry& entry, const ModelSettin
       entry_(entry),
       store_(roles.installed),
       spill_(roles.spill),
+      state_dir_(roles.state),
       index_(index),
       build_(std::move(build)) {
   name_ = entry.name;
@@ -59,6 +61,26 @@ Llm::Llm(en::PagedNode& node, const config::ModelEntry& entry, const ModelSettin
 }
 
 Llm::~Llm() {
+  if (speculative_ && !adaptive_drafter_kind_.empty() && !state_dir_.empty()) {
+    en::AdaptiveDraftPrior prior = adaptive_draft_prior_.value_or(en::AdaptiveDraftPrior{});
+    bool folded = false;
+    for (std::uint32_t slot = 0; slot < slots_; ++slot) {
+      const en::AdaptiveDraftController* ctrl = nullptr;
+      if (history_only_) {
+        ctrl = &speculative_->ema_history(slot);
+      } else if (!drafter_specs_.empty() && drafter_specs_.front().adaptive_ema) {
+        ctrl = &speculative_->ema_draft(slot, 0);
+      }
+      if (ctrl != nullptr && ctrl->FoldIntoPrior(prior)) folded = true;
+    }
+    if (folded) {
+      adaptive_draft_prior_ = prior;
+      (void)SaveAdaptiveDraftPrior(
+          state_dir_,
+          {.model_id = entry_.artifact.value_or(name_), .drafter_kind = adaptive_drafter_kind_},
+          prior);
+    }
+  }
   for (auto& c : shared_prefix_checkpoints_) {
     ReleaseTokens(c.tokens, c.tokens_charge);
   }
@@ -246,6 +268,19 @@ Status Llm::Setup() {
         en::DecodingOrchestrator::Make(*runner_, comp, std::move(parts->mode), Policy());
     if (!speculative) return Error(std::format("model {}: {}", name_, speculative.error()));
     speculative_.emplace(std::move(*speculative));
+    if (history_only_) {
+      adaptive_drafter_kind_ = "history";
+    } else if (!drafter_specs_.empty() && drafter_specs_.front().adaptive_ema) {
+      adaptive_drafter_kind_ = drafter_specs_.front().catch_up ? "mtp" : "drafter";
+    } else {
+      adaptive_drafter_kind_.clear();
+    }
+    if (!adaptive_drafter_kind_.empty() && !state_dir_.empty()) {
+      adaptive_draft_prior_ = LoadAdaptiveDraftPrior(
+          state_dir_,
+          {.model_id = entry_.artifact.value_or(name_), .drafter_kind = adaptive_drafter_kind_});
+      if (adaptive_draft_prior_) speculative_->SeedAdaptivePrior(*adaptive_draft_prior_);
+    }
   }
   speculate_ = speculate;
   drafted_ = drafters && settings_.speculation.value;
@@ -917,6 +952,7 @@ bool Llm::SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch, 
   // says, so it neither needs nor asks a wave to verify (the wave splits it off).
   if (branch.tool_sampling_ != nullptr && !branch.tool_sampling_->certain().empty()) return false;
   if (sampling(branch) && !DeviceSampledVerify(branch, need_logits)) return false;
+  if (speculative_ && speculative_->HistoryDraftDepth(Slot(branch)) == 0U) return false;
   // Funded here, where the token pool may grow its grant (a step's Prepare);
   // a refusal costs only this step's proposals.
   if (!FundHistoryIndex(branch, history.size(), /*granted=*/false)) {
@@ -1676,6 +1712,10 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
       unit.result = Error(out.refusal->what);
       unit.failed_prefix_valid = StateUsableFor(*unit.branch);
       continue;
+    }
+    if (history_only_ && speculative_ && !unit.step.forced &&
+        speculative_->HistoryDraftDepth(work[i].slot) == 0U) {
+      speculative_->TickHistoryPaused(work[i].slot);
     }
     if (sampled[i]) {
       // The device sampler's record (execution::SampleRecord): its token,
@@ -3386,10 +3426,30 @@ Status Llm::SettleFor(Branch& branch) {
 
 // A new conversation's draft schedule: its own acceptance profile, never the
 // slot's last conversation's (every drafter's, DSpark's included).
+void Llm::PersistAdaptivePriorForSlot(std::uint32_t slot) {
+  if (!speculative_ || adaptive_drafter_kind_.empty() || state_dir_.empty()) return;
+  const en::AdaptiveDraftController* ctrl = nullptr;
+  if (history_only_) {
+    ctrl = &speculative_->ema_history(slot);
+  } else if (!drafter_specs_.empty() && drafter_specs_.front().adaptive_ema) {
+    ctrl = &speculative_->ema_draft(slot, 0);
+  }
+  if (ctrl == nullptr) return;
+  en::AdaptiveDraftPrior prior = adaptive_draft_prior_.value_or(en::AdaptiveDraftPrior{});
+  if (!ctrl->FoldIntoPrior(prior)) return;
+  adaptive_draft_prior_ = prior;
+  (void)SaveAdaptiveDraftPrior(
+      state_dir_,
+      {.model_id = entry_.artifact.value_or(name_), .drafter_kind = adaptive_drafter_kind_}, prior);
+}
+
 void Llm::ResetDecodingFor(Branch& branch) {
   // The history index is the conversation's too (Clear's ReleaseHistory
   // has dropped it already; dropping it here keeps the boundary exact).
   DropHistoryIndex(branch);
+  const std::uint32_t slot = Slot(branch);
+  PersistAdaptivePriorForSlot(slot);
+  if (speculative_) speculative_->ResetAdaptive(slot, adaptive_draft_prior_);
   const auto& now = BranchDecoding(branch);
   BranchDecoding(branch) = branch_depth_
                                ? execution::DraftSchedule(branch_depth_, depth_cost_ratio_)

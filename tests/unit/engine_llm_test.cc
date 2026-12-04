@@ -23,6 +23,7 @@
 #include "engine/support.h"
 #include "llm_fixture.h"
 #include "providers/device_runtime.h"
+#include "runtime/adaptive_draft_prior.h"
 #include "runtime/media_key.h"
 #include "scheduler/commands.h"
 
@@ -4924,5 +4925,41 @@ TEST_F(EngineLlmTest, PipelinedDecodeSingleCancelPreservesPrefix) {
   ASSERT_TRUE(BranchAt(0).PreparePrompt(next_prompt, 0, head, reused_after));
   EXPECT_EQ(reused_after, static_cast<std::uint32_t>(prompt.size() + out.tokens.size() - 1));
   Close();
+}
+
+TEST(AdaptiveDraftPriorPersistenceTest, RoundTripSeedsNewSlotWarm) {
+  const auto dir = std::filesystem::temp_directory_path() / "llmp_adaptive_prior_roundtrip_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const rt::AdaptiveDraftPriorKey key{.model_id = "test-model-sha", .drafter_kind = "history"};
+
+  EXPECT_FALSE(rt::LoadAdaptiveDraftPrior(dir, key).has_value());
+
+  en::AdaptiveDraftController trained({.max_depth = 8, .min_depth = 0, .initial_depth = 3});
+  for (int step = 0; step < 6; ++step) {
+    const std::uint32_t g = trained.Choose();
+    trained.Observe(g, g, /*complete=*/true);
+  }
+  EXPECT_EQ(trained.current_depth(), 8U);
+
+  en::AdaptiveDraftPrior saved{};
+  ASSERT_TRUE(trained.FoldIntoPrior(saved));
+  ASSERT_TRUE(rt::SaveAdaptiveDraftPrior(dir, key, saved).has_value());
+
+  const auto loaded = rt::LoadAdaptiveDraftPrior(dir, key);
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(loaded->initial_depth, 8U);
+  EXPECT_NEAR(loaded->acceptance_ema, saved.acceptance_ema, 1e-5);
+  EXPECT_EQ(loaded->samples, saved.samples);
+
+  en::AdaptiveDraftController fresh({.max_depth = 8, .min_depth = 0, .initial_depth = 3});
+  fresh.SeedFromPrior(*loaded);
+  EXPECT_EQ(fresh.Choose(), 8U);
+
+  EXPECT_FALSE(
+      rt::LoadAdaptiveDraftPrior(dir, {.model_id = "test-model-sha", .drafter_kind = "mtp"})
+          .has_value());
+
+  std::filesystem::remove_all(dir, ec);
 }
 }  // namespace

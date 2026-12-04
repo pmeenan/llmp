@@ -2649,7 +2649,8 @@ struct ChainedHarness {
     }
   }
 
-  void Init(std::uint32_t num_slots, bool joined_inputs, std::uint64_t extra_budget_extents = 64) {
+  void Init(std::uint32_t num_slots, bool joined_inputs, std::uint64_t extra_budget_extents = 64,
+            std::uint32_t verify_rows = kVerifyRows) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
     const char* scratch = std::getenv("LLMP_TEST_SCRATCH");
     ASSERT_NE(scratch, nullptr);
@@ -2687,14 +2688,14 @@ struct ChainedHarness {
       return Shape(stage, phase, std::move(segments), align);
     };
     config.setup_shapes = {wide(0, pl::Phase::kPrefill, kChunk, 256, false),
-                           wide(0, pl::Phase::kVerify, kVerifyRows, 256, true),
+                           wide(0, pl::Phase::kVerify, verify_rows, 256, true),
                            wide(kMtp, pl::Phase::kDraft, kChunk, 512, true),
                            wide(kAssistant, pl::Phase::kDraft, kChunk, 256, true)};
     config.launch =
         [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return std::make_unique<kn::RecordingLaunch>();
     };
-    config.max_verify_rows = kVerifyRows;
+    config.max_verify_rows = verify_rows;
 
     auto created = en::ModelRunner::Create(node, std::move(config), std::move(src), 0, 0);
     ASSERT_TRUE(created.has_value()) << created.error();
@@ -3370,6 +3371,286 @@ TEST(ChainedGreedyDraftTest, AnchoredBorrowingDrafterChainsMixedOwedAndNonOwedC2
     EXPECT_EQ(r2_c.outcomes[s].proposed, r2_u.outcomes[s].proposed);
     EXPECT_EQ(r2_c.outcomes[s].proposed.size(), 3U);
     EXPECT_EQ(r2_c.outcomes[s].tokens, r2_u.outcomes[s].tokens);
+  }
+}
+
+// --------------------------------------------------- adaptive EMA & batched C×K
+
+TEST(AdaptiveDraftControllerTest, RampsUpBeyondK5OnHighAcceptance) {
+  en::AdaptiveDraftController ctrl({.max_depth = 10, .min_depth = 0, .initial_depth = 3});
+  EXPECT_EQ(ctrl.Choose(), 3U);
+  std::vector<std::uint32_t> seen;
+  for (int step = 0; step < 8; ++step) {
+    const std::uint32_t gamma = ctrl.Choose();
+    seen.push_back(gamma);
+    ctrl.Observe(gamma, gamma, /*complete=*/true);
+  }
+  EXPECT_EQ(seen.front(), 3U);
+  EXPECT_GT(seen.back(), 5U);
+  EXPECT_EQ(ctrl.Choose(), 10U);
+  EXPECT_GT(ctrl.acceptance_ema(), 0.99);
+}
+
+TEST(AdaptiveDraftControllerTest, RampsDownToZeroOnLowAcceptanceAndProbesToRecover) {
+  en::AdaptiveDraftController ctrl({.max_depth = 8,
+                                    .min_depth = 0,
+                                    .initial_depth = 3,
+                                    .probe_interval = 4,
+                                    .probe_depth = 2});
+  for (int step = 0; step < 4; ++step) {
+    const std::uint32_t gamma = ctrl.Choose();
+    if (gamma > 0) ctrl.Observe(gamma, 0, /*complete=*/true);
+  }
+  EXPECT_EQ(ctrl.current_depth(), 0U);
+  EXPECT_EQ(ctrl.Choose(), 0U);
+
+  for (std::uint32_t p = 0; p < 4; ++p) {
+    EXPECT_EQ(ctrl.Choose(), 0U);
+    EXPECT_FALSE(ctrl.probing());
+    ctrl.TickPaused();
+  }
+  EXPECT_TRUE(ctrl.probing());
+  EXPECT_EQ(ctrl.Choose(), 2U);
+
+  ctrl.Observe(2, 0, /*complete=*/true);
+  EXPECT_EQ(ctrl.current_depth(), 0U);
+  EXPECT_EQ(ctrl.Choose(), 0U);
+
+  for (std::uint32_t p = 0; p < 4; ++p) ctrl.TickPaused();
+  EXPECT_EQ(ctrl.Choose(), 2U);
+  ctrl.Observe(2, 2, /*complete=*/true);
+  EXPECT_EQ(ctrl.current_depth(), 2U);
+  for (int step = 0; step < 6; ++step) {
+    const std::uint32_t gamma = ctrl.Choose();
+    ctrl.Observe(gamma, gamma, /*complete=*/true);
+  }
+  EXPECT_GT(ctrl.Choose(), 5U);
+}
+
+TEST(AdaptiveDraftControllerTest, IgnoresIncompleteUnitsAndHoldsSteadyOnMidAcceptance) {
+  en::AdaptiveDraftController ctrl(
+      {.max_depth = 8, .min_depth = 0, .initial_depth = 4, .overshoot_interval = 24});
+  ctrl.Observe(4, 0, /*complete=*/false);
+  EXPECT_EQ(ctrl.samples(), 0U);
+  EXPECT_EQ(ctrl.Choose(), 4U);
+
+  for (int step = 0; step < 10; ++step) {
+    const std::uint32_t gamma = ctrl.Choose();
+    ctrl.Observe(gamma, gamma / 2, /*complete=*/true);
+  }
+  EXPECT_EQ(ctrl.Choose(), 4U);
+  EXPECT_NEAR(ctrl.acceptance_ema(), 0.5, 0.05);
+}
+
+TEST(AdaptiveDraftControllerTest, OvershootProbingPromotesMidDepthAndFoldsPrior) {
+  en::AdaptiveDraftController ctrl(
+      {.max_depth = 8, .min_depth = 0, .initial_depth = 3, .overshoot_interval = 4});
+  // Hold at mid acceptance (50%) for overshoot_interval steps -> triggers gamma + 1 probe.
+  for (std::uint32_t step = 0; step < 4; ++step) {
+    EXPECT_EQ(ctrl.Choose(), 3U);
+    EXPECT_FALSE(ctrl.probing());
+    ctrl.Observe(3, 2, /*complete=*/true);  // 66.7%: between shrink (0.35) and grow (0.70)
+  }
+  EXPECT_TRUE(ctrl.probing());
+  EXPECT_EQ(ctrl.Choose(), 4U);
+
+  // Failed overshoot probe keeps depth at 3 without crashing EMA.
+  ctrl.Observe(4, 1, /*complete=*/true);
+  EXPECT_EQ(ctrl.current_depth(), 3U);
+  EXPECT_FALSE(ctrl.probing());
+
+  // Next overshoot probe succeeds (all 4 accepted) -> promotes to 4 and ramps past K=5!
+  for (std::uint32_t step = 0; step < 4; ++step) ctrl.Observe(3, 2, /*complete=*/true);
+  EXPECT_TRUE(ctrl.probing());
+  EXPECT_EQ(ctrl.Choose(), 4U);
+  ctrl.Observe(4, 4, /*complete=*/true);
+  EXPECT_EQ(ctrl.current_depth(), 4U);
+  for (int step = 0; step < 6; ++step) {
+    const std::uint32_t g = ctrl.Choose();
+    ctrl.Observe(g, g, /*complete=*/true);
+  }
+  EXPECT_EQ(ctrl.current_depth(), 8U);
+
+  // Fold into a prior and seed a fresh controller warm at depth 8.
+  en::AdaptiveDraftPrior prior{};
+  EXPECT_TRUE(ctrl.FoldIntoPrior(prior));
+  EXPECT_EQ(prior.initial_depth, 8U);
+  EXPECT_GT(prior.acceptance_ema, 0.85);
+  EXPECT_GT(prior.samples, 0U);
+
+  en::AdaptiveDraftController warm({.max_depth = 8, .min_depth = 0, .initial_depth = 3});
+  warm.SeedFromPrior(prior);
+  EXPECT_EQ(warm.Choose(), 8U);
+  EXPECT_GT(warm.acceptance_ema(), 0.85);
+}
+
+TEST(ChainedGreedyDraftTest, AdaptiveEmaRampsBeyondK5AndPausesOnMismatch) {
+  ChainedHarness h;
+  h.Init(1U, /*joined_inputs=*/true, /*extra_budget_extents=*/64, /*verify_rows=*/9U);
+  h.accept[0] = 8U;
+
+  en::DrafterSpec spec{
+      .stage = kMtp,
+      .max_depth = 8,
+      .catch_up = true,
+      .features = true,
+      .adaptive_ema = true,
+      .device_tokens = true,
+  };
+  auto dec = en::DecodingOrchestrator::Make(
+      *h.runner, *h.composer, {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {spec}},
+      h.Policy());
+  ASSERT_TRUE(dec.has_value()) << dec.error();
+
+  const std::array<std::uint32_t, 1> lens{20U};
+  h.Prefill(lens, *dec, /*catch_up=*/true);
+
+  std::uint32_t max_proposed = 0;
+  for (int step = 0; step < 6; ++step) {
+    const auto rep = h.StepSlots(*dec, {0}, /*greedy=*/true);
+    ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
+    max_proposed =
+        std::max(max_proposed, static_cast<std::uint32_t>(rep.outcomes[0].proposed.size()));
+  }
+  EXPECT_EQ(max_proposed, 8U);
+  EXPECT_EQ(dec->ema_draft(0, 0).Choose(), 8U);
+
+  h.accept[0] = 0U;
+  for (int step = 0; step < 20; ++step) {
+    const auto rep = h.StepSlots(*dec, {0}, /*greedy=*/true);
+    ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
+    if (dec->ema_draft(0, 0).current_depth() == 0U) break;
+  }
+  EXPECT_EQ(dec->ema_draft(0, 0).current_depth(), 0U);
+  const auto paused = h.StepSlots(*dec, {0}, /*greedy=*/true);
+  ASSERT_FALSE(paused.outcomes[0].refusal) << paused.outcomes[0].refusal->what;
+  EXPECT_TRUE(paused.outcomes[0].drafts.empty());
+  EXPECT_TRUE(paused.outcomes[0].proposed.empty());
+  EXPECT_EQ(paused.outcomes[0].kept, 1U);
+}
+
+TEST(ChainedGreedyDraftTest, AdaptiveHistoryRowsLosslessAndGatesOnAcceptance) {
+  ChainedHarness hist_h;
+  ChainedHarness plain_h;
+  hist_h.Init(1U, /*joined_inputs=*/true, /*extra_budget_extents=*/64, /*verify_rows=*/9U);
+  plain_h.Init(1U, /*joined_inputs=*/true, /*extra_budget_extents=*/64, /*verify_rows=*/9U);
+
+  const auto target_tok = [](std::uint32_t pos) -> std::int32_t {
+    return 100 + static_cast<std::int32_t>(pos % 32);
+  };
+
+  bool match_target = true;
+  std::uint32_t propose_calls = 0;
+  std::uint32_t max_want = 0;
+  en::DecodingPolicy hist_policy;
+  hist_policy.history_propose = [&](std::uint32_t, std::span<const std::int32_t> history,
+                                    std::uint32_t want) -> std::vector<std::int32_t> {
+    ++propose_calls;
+    max_want = std::max(max_want, want);
+    std::vector<std::int32_t> out;
+    out.reserve(want);
+    const auto base = static_cast<std::uint32_t>(history.size());
+    for (std::uint32_t i = 0; i < want; ++i) {
+      out.push_back(match_target ? target_tok(base + i) : 999);
+    }
+    return out;
+  };
+  hist_policy.judge = [&](std::uint32_t slot, std::span<const std::int32_t> verified,
+                          std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    const std::uint32_t base = hist_h.runner->slots().positions(slot) + 1;
+    en::Verdict v;
+    v.keep = 1;
+    v.tokens.push_back(target_tok(base));
+    for (std::size_t r = 1; r < verified.size(); ++r) {
+      if (verified[r] != v.tokens.back()) break;
+      ++v.keep;
+      v.tokens.push_back(target_tok(base + static_cast<std::uint32_t>(r)));
+    }
+    return v;
+  };
+
+  auto dec_hist = en::DecodingOrchestrator::Make(
+      *hist_h.runner, *hist_h.composer,
+      {.kind = en::DecodingMode::Kind::kSpeculative, .history_depth = 8, .adaptive_history = true},
+      std::move(hist_policy));
+  ASSERT_TRUE(dec_hist.has_value()) << dec_hist.error();
+
+  auto dec_plain = en::DecodingOrchestrator::Make(
+      *plain_h.runner, *plain_h.composer, {.kind = en::DecodingMode::Kind::kPlain}, {});
+  ASSERT_TRUE(dec_plain.has_value()) << dec_plain.error();
+
+  const std::array<std::uint32_t, 1> lens{16U};
+  hist_h.Prefill(lens, *dec_hist, /*catch_up=*/false);
+  plain_h.Prefill(lens, *dec_plain, /*catch_up=*/false);
+
+  std::vector<std::int32_t> hist_tokens;
+  for (int step = 0; step < 5; ++step) {
+    const en::DecodeWork w{.slot = 0, .history = hist_h.history[0], .left = 100, .greedy = true};
+    const auto rep = dec_hist->Step(std::span(&w, 1));
+    ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
+    for (const std::int32_t t : rep.outcomes[0].tokens) {
+      hist_h.history[0].push_back(t);
+      hist_tokens.push_back(t);
+    }
+  }
+  EXPECT_EQ(max_want, 8U);
+  EXPECT_EQ(dec_hist->HistoryDraftDepth(0), 8U);
+
+  std::vector<std::int32_t> expected_tokens;
+  for (std::size_t i = 0; i < hist_tokens.size(); ++i) {
+    expected_tokens.push_back(target_tok(16U + 1U + static_cast<std::uint32_t>(i)));
+  }
+  EXPECT_EQ(hist_tokens, expected_tokens);
+
+  match_target = false;
+  for (int step = 0; step < 20; ++step) {
+    const en::DecodeWork w{.slot = 0, .history = hist_h.history[0], .left = 100, .greedy = true};
+    const auto rep = dec_hist->Step(std::span(&w, 1));
+    ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
+    for (const std::int32_t t : rep.outcomes[0].tokens) hist_h.history[0].push_back(t);
+    if (dec_hist->HistoryDraftDepth(0) == 0U) break;
+  }
+  EXPECT_EQ(dec_hist->HistoryDraftDepth(0), 0U);
+  const std::uint32_t calls_before = propose_calls;
+  const en::DecodeWork w{.slot = 0, .history = hist_h.history[0], .left = 100, .greedy = true};
+  const auto paused_rep = dec_hist->Step(std::span(&w, 1));
+  ASSERT_FALSE(paused_rep.outcomes[0].refusal) << paused_rep.outcomes[0].refusal->what;
+  EXPECT_EQ(propose_calls, calls_before);
+  EXPECT_TRUE(paused_rep.outcomes[0].proposed.empty());
+  EXPECT_EQ(paused_rep.outcomes[0].kept, 1U);
+}
+
+TEST(ChainedGreedyDraftTest, BatchedC4PolicyDepthHarmonizesAndChainsDrafts) {
+  ChainedHarness h;
+  h.Init(4U, /*joined_inputs=*/true);
+  for (std::uint32_t s = 0; s < 4U; ++s) h.accept[s] = 3U;
+
+  en::DrafterSpec spec{
+      .stage = kMtp,
+      .max_depth = 4,
+      .catch_up = true,
+      .features = true,
+      .adaptive = true,
+      .device_tokens = true,
+  };
+  auto policy = h.Policy();
+  const std::array<std::uint32_t, 4> per_slot_depths{4U, 3U, 2U, 4U};
+  policy.depth = [&](std::uint32_t slot, std::size_t) { return per_slot_depths.at(slot); };
+
+  auto dec = en::DecodingOrchestrator::Make(
+      *h.runner, *h.composer, {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {spec}},
+      std::move(policy));
+  ASSERT_TRUE(dec.has_value()) << dec.error();
+
+  const std::array<std::uint32_t, 4> lens{20U, 24U, 28U, 32U};
+  h.Prefill(lens, *dec, /*catch_up=*/true);
+
+  const auto rep = h.StepSlots(*dec, {0, 1, 2, 3}, /*greedy=*/true);
+  EXPECT_EQ(h.runner->chained_drafts(), 1U);
+  for (std::uint32_t s = 0; s < 4U; ++s) {
+    ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
+    EXPECT_EQ(rep.outcomes[s].proposed.size(), 3U);
+    EXPECT_EQ(rep.outcomes[s].kept, 4U);
   }
 }
 

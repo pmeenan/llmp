@@ -1347,6 +1347,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                   .anchored = !mtp && !block,
                   .features = !block,
                   .adaptive = mtp && depth >= 3 && depth <= 7,
+                  .adaptive_ema = !block && depth >= 2 && !(mtp && depth >= 3 && depth <= 7),
                   .depth_cost = mtp ? settings.depth_cost_ratio.value : non_mtp_cost,
                   .device_tokens = serving_policy->device_tokens(),
                   .draft_before_limit = true,
@@ -1359,7 +1360,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
               .drafters = {},
               .combine = engine::DecodingMode::Drafters::kCascade,
               .row_invariant = settings.exact_verify.value,
-              .history_depth = history_rows};
+              .history_depth = history_rows,
+              .adaptive_history = true};
     auto execution_domain = options.execution_domain;
     if (!execution_domain && !metadata) {
       auto admitted = admit_metadata();
@@ -1630,7 +1632,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                                          .bound = *bound,
                                          .logit_width = logit_width,
                                          .verify_rows = verify_rows,
-                                         .branch_depth = mtp ? depth : 0,
+                                         .branch_depth = (mtp && depth >= 3 && depth <= 7) ? depth : 0,
                                          .row_table_budget = resident_budget,
                                          .target_artifact = artifact});
     if (!parts) return parts;

@@ -121,7 +121,17 @@ DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveCompos
   for (std::uint32_t slot = 0; slot < slots; ++slot) {
     for (const DrafterSpec& d : mode_.drafters) {
       adaptive_.emplace_back(d.adaptive ? d.max_depth : 1, d.depth_cost);
+      ema_draft_.emplace_back(AdaptiveDraftConfig{
+          .max_depth = d.adaptive_ema ? d.max_depth : 0U,
+          .min_depth = 0U,
+          .initial_depth = d.adaptive_ema ? std::min(d.max_depth, 3U) : 0U,
+      });
     }
+    ema_history_.emplace_back(AdaptiveDraftConfig{
+        .max_depth = mode_.adaptive_history ? mode_.history_depth : 0U,
+        .min_depth = 0U,
+        .initial_depth = mode_.adaptive_history ? std::min(mode_.history_depth, 4U) : 0U,
+    });
     choice_.emplace_back(costs);
   }
 }
@@ -170,9 +180,9 @@ std::expected<DecodingOrchestrator, std::string> DecodingOrchestrator::Make(
       return Error("complete passes before verify truncation need one drafter");
     seen[d.stage] = true;
     const model::StateLayoutDerived& layout = slots.layout(d.stage);
-    if (d.max_depth == 0 || (d.adaptive && d.max_depth > 7)) {
-      return Error(
-          std::format("stage {} drafts 1 to {} rows", d.stage, d.adaptive ? 7 : 1U << 31U));
+    if (d.max_depth == 0 || (d.adaptive && !d.adaptive_ema && d.max_depth > 7)) {
+      return Error(std::format("stage {} drafts 1 to {} rows", d.stage,
+                               (d.adaptive && !d.adaptive_ema) ? 7 : 1U << 31U));
     }
     if (d.shared_wave_depth > d.max_depth ||
         (d.shared_wave_depth != 0 && d.shape != DrafterSpec::Shape::kAutoregressive)) {
@@ -304,6 +314,50 @@ const execution::DraftSchedule& DecodingOrchestrator::depth(std::uint32_t slot,
 void DecodingOrchestrator::SetDepth(std::uint32_t slot, std::size_t drafter,
                                     const execution::DraftSchedule& depth) {
   adaptive_.at(At(slot, drafter)) = depth;
+}
+
+const AdaptiveDraftController& DecodingOrchestrator::ema_draft(std::uint32_t slot,
+                                                               std::size_t drafter) const {
+  return ema_draft_.at(At(slot, drafter));
+}
+
+const AdaptiveDraftController& DecodingOrchestrator::ema_history(std::uint32_t slot) const {
+  return ema_history_.at(slot);
+}
+
+std::uint32_t DecodingOrchestrator::HistoryDraftDepth(std::uint32_t slot) const {
+  if (mode_.history_depth == 0) return 0U;
+  if (!mode_.adaptive_history) return mode_.history_depth;
+  return slot < ema_history_.size() ? ema_history_[slot].Choose() : mode_.history_depth;
+}
+
+void DecodingOrchestrator::TickHistoryPaused(std::uint32_t slot) {
+  if (mode_.history_depth != 0 && mode_.adaptive_history && slot < ema_history_.size()) {
+    ema_history_[slot].TickPaused();
+  }
+}
+
+void DecodingOrchestrator::ResetAdaptive(std::uint32_t slot,
+                                         const std::optional<AdaptiveDraftPrior>& prior) {
+  for (std::size_t d = 0; d < mode_.drafters.size(); ++d) {
+    if (prior) {
+      ema_draft_.at(At(slot, d)).SeedFromPrior(*prior);
+    } else {
+      ema_draft_.at(At(slot, d)).Reset();
+    }
+  }
+  if (slot < ema_history_.size()) {
+    if (prior) {
+      ema_history_[slot].SeedFromPrior(*prior);
+    } else {
+      ema_history_[slot].Reset();
+    }
+  }
+}
+
+void DecodingOrchestrator::SeedAdaptivePrior(const AdaptiveDraftPrior& prior) {
+  for (auto& ctrl : ema_draft_) ctrl.SeedFromPrior(prior);
+  for (auto& ctrl : ema_history_) ctrl.SeedFromPrior(prior);
 }
 
 DecodeReport DecodingOrchestrator::Step(std::span<const DecodeWork> work,
@@ -632,9 +686,11 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     std::vector<bool> full;                   // by drafter: its depth was not cut short
     std::vector<std::uint32_t> first;         // by drafter: its first proposal's index
     std::vector<bool> caught_up;              // by drafter: its catch-up pass ran
+    std::vector<bool> ema_paused;             // by drafter: adaptive_ema paused at gamma=0
     std::vector<std::size_t> run;             // by drafter: its DraftRun's index
     std::optional<std::uint32_t> full_depth;  // checked before any replay unit begins
     bool full_cut = false;                    // full_depth was cut at the context's end
+    bool history_paused = false;              // adaptive_history paused at gamma=0
     std::optional<std::size_t> alternative;   // the drafter chosen
     // The history through the proposals so far, copied once a unit, for
     // stages whose steps read it (ModelRunner::ReadsHistory); else empty.
@@ -670,15 +726,17 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       const auto& spec = mode_.drafters[0];
       auto want = [&]() {
         if (policy_.depth) return policy_.depth(w.slot, 0);
+        if (spec.adaptive_ema) return ema_draft_.at(At(w.slot, 0)).Choose();
         if (spec.adaptive) return adaptive_.at(At(w.slot, 0)).Choose();
         return spec.max_depth;
       }();
       const auto context = slots.context(spec.stage);
-      if (want == 0 || want > spec.max_depth) {
+      const bool allow_zero = spec.adaptive_ema && !policy_.depth;
+      if ((!allow_zero && want == 0) || want > spec.max_depth) {
         out.refusal = Refusal("the requested draft depth exceeds its declared bounds", w.slot);
         continue;
       }
-      if (work.size() > 1 && spec.shared_wave_depth != 0) {
+      if (want > 0 && work.size() > 1 && spec.shared_wave_depth != 0) {
         want = std::min(want, spec.shared_wave_depth);
       }
       // Near the context's end the schedule shrinks to the rows left (its
@@ -694,6 +752,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     u.full.assign(drafters, false);
     u.first.assign(drafters, 0);
     u.caught_up.assign(drafters, false);
+    u.ema_paused.assign(drafters, false);
     u.run.assign(drafters, 0);
     std::uint32_t budget = static_cast<std::uint32_t>(std::min<std::uint64_t>(
                                {w.left, target_context - u.positions, mode_.verify_rows()})) -
@@ -712,17 +771,27 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       const DrafterSpec& spec = mode_.drafters[d];
       // A first pass reads the features before its rows: none at position 0.
       if ((spec.anchored || spec.features) && u.positions == 0) continue;
-      if (u.full_depth == 0U) continue;  // no row left before the context's end
+      if (u.full_depth == 0U) {
+        if (spec.adaptive_ema && !policy_.depth && !u.full_cut) u.ema_paused[d] = true;
+        continue;  // paused at gamma=0 or no row left before the context's end
+      }
       std::uint32_t want = [&]() {
         if (u.full_depth) return *u.full_depth;
         if (policy_.depth) return policy_.depth(w.slot, d);
+        if (spec.adaptive_ema) return ema_draft_.at(At(w.slot, d)).Choose();
         if (spec.adaptive) return adaptive_.at(At(w.slot, d)).Choose();
         return spec.max_depth;
       }();
-      if (want == 0 || want > spec.max_depth) {
+      const bool allow_zero = spec.adaptive_ema && !policy_.depth;
+      if ((!allow_zero && want == 0) || want > spec.max_depth) {
         u.live = false;
         out.refusal = Refusal("the requested draft depth exceeds its declared bounds", w.slot);
         break;
+      }
+      if (want == 0) {
+        u.ema_paused[d] = true;
+        u.full[d] = true;
+        continue;
       }
       if (work.size() > 1 && spec.shared_wave_depth != 0) {
         want = std::min(want, spec.shared_wave_depth);
@@ -743,20 +812,20 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   }
 
   // In a joined multi-slot wave with a single adaptive autoregressive drafter,
-  // harmonize per-slot depths to one wave depth (bounded by each slot's
-  // context/reply room). Mixed depths within one joined wave save neither
-  // target weight bandwidth nor draft passes while multiplying unique
-  // verify/draft plan and CUDA graph shapes by 2^C. At 3+ live slots, cap the
-  // shared wave at max_depth - 1 so an extra draft pass does not push MoE
-  // unique-expert DRAM traffic past the marginal token gain.
-  if (work.size() > 1 && drafters == 1 && !policy_.depth &&
+  // harmonize active per-slot depths to one wave depth (bounded by each slot's
+  // context/reply room). Mixed depths within one joined wave break device-
+  // chained drafting (RunChainedDraft) and multiply unique verify/draft plan
+  // and CUDA graph shapes by 2^C. Apply this even when policy_.depth supplies
+  // per-branch schedules (e.g. Llm's persisted DraftSchedule).
+  if (work.size() > 1 && drafters == 1 &&
       mode_.drafters[0].shape == DrafterSpec::Shape::kAutoregressive &&
-      mode_.drafters[0].adaptive && mode_.drafters[0].shared_wave_depth == 0) {
+      (mode_.drafters[0].adaptive || mode_.drafters[0].adaptive_ema) &&
+      mode_.drafters[0].shared_wave_depth == 0) {
     const DrafterSpec& spec = mode_.drafters[0];
     const auto live_count = static_cast<std::size_t>(
         std::ranges::count_if(units, [](const Unit& u) { return u.live && u.depth[0] > 0; }));
     const std::uint32_t batch_cap =
-        live_count >= 3 ? std::max(1U, spec.max_depth - 1U) : spec.max_depth;
+        (!spec.adaptive_ema && live_count >= 3) ? std::max(1U, spec.max_depth - 1U) : spec.max_depth;
     std::uint32_t wave_depth = 0;
     for (const Unit& u : units) {
       if (u.live && u.depth[0] > wave_depth) wave_depth = u.depth[0];
@@ -807,8 +876,16 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           std::min<std::uint64_t>({w.left, target_context - u.positions, mode_.verify_rows()});
       const auto used = static_cast<std::uint32_t>(u.proposed.size());
       if (room <= 1U + used) continue;
+      std::uint32_t limit = mode_.history_depth;
+      if (mode_.adaptive_history) {
+        limit = ema_history_.at(w.slot).Choose();
+        if (limit == 0U) {
+          u.history_paused = true;
+          continue;
+        }
+      }
       const auto want =
-          static_cast<std::uint32_t>(std::min<std::uint64_t>(mode_.history_depth, room - 1 - used));
+          static_cast<std::uint32_t>(std::min<std::uint64_t>(limit, room - 1 - used));
       auto given = policy_.history_propose(w.slot, w.history, want);
       const auto take = static_cast<std::ptrdiff_t>(std::min<std::size_t>(given.size(), want));
       u.proposed.insert(u.proposed.end(), given.begin(), given.begin() + take);
@@ -1443,7 +1520,12 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     // never judged), and only a complete step teaches its depth.
     const std::uint32_t accepted = verdict->keep - 1;
     for (std::size_t d = 0; d < drafters; ++d) {
-      if (u.depth[d] == 0) continue;
+      if (u.depth[d] == 0) {
+        if (u.ema_paused[d] && mode_.drafters[d].adaptive_ema && !policy_.observe) {
+          ema_draft_.at(At(slot, d)).TickPaused();
+        }
+        continue;
+      }
       const DraftRun& run = out.drafts[u.run[d]];
       const bool judged = accepted >= u.first[d];
       const std::uint32_t own = judged ? std::min(accepted - u.first[d], run.proposed) : 0;
@@ -1452,8 +1534,21 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       if (policy_.kept_probe) policy_.kept_probe(slot, d, u.depth[d], own + 1, complete);
       if (policy_.observe)
         policy_.observe(slot, d, u.depth[d], own + 1, complete);
+      else if (mode_.drafters[d].adaptive_ema)
+        ema_draft_.at(At(slot, d)).Observe(run.proposed, own, complete);
       else if (mode_.drafters[d].adaptive)
         adaptive_.at(At(slot, d)).Observe(u.depth[d], own + 1, complete);
+    }
+    if (mode_.history_depth != 0 && mode_.adaptive_history) {
+      if (u.history_paused) {
+        ema_history_.at(slot).TickPaused();
+      } else if (!out.proposed.empty()) {
+        const auto proposed = static_cast<std::uint32_t>(out.proposed.size());
+        const auto accepted_hist = std::min<std::uint32_t>(accepted, proposed);
+        const bool hist_complete =
+            judged_rows.size() >= proposed + 1 && work[i].left > proposed;
+        ema_history_.at(slot).Observe(proposed, accepted_hist, hist_complete);
+      }
     }
     if (u.alternative) choice_.at(slot).Observe(*u.alternative, verdict->keep);
   }

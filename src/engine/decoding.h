@@ -74,6 +74,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/adaptive_draft.h"
 #include "engine/injected_rows.h"
 #include "engine/model_runner.h"
 #include "engine/run_stats.h"
@@ -127,6 +128,10 @@ struct DrafterSpec {
   // Its depth adapts between units (execution::DraftSchedule over
   // max_depth and max_depth - 1, at that cost ratio); else max_depth.
   bool adaptive = false;
+  // EMA-based adaptive draft depth controller (AdaptiveDraftController)
+  // scaling gamma dynamically across [0 .. max_depth] (including beyond K=5)
+  // based on per-slot acceptance rate.
+  bool adaptive_ema = false;
   double depth_cost = 1.16;
   // Alternatives: its unit's cost relative to the others' (the choice
   // weighs the tokens it commits by it).
@@ -181,6 +186,9 @@ struct DecodingMode {
   // at most this many a verify, which then takes this many rows and the
   // anchor. Zero is off; drafters and a history depth do not combine.
   std::uint32_t history_depth = 0;
+  // When history_depth > 0, gate history-copy draft length per slot using an
+  // AdaptiveDraftController (EMA acceptance rate over [0 .. history_depth]).
+  bool adaptive_history = true;
   // A verify's most rows: the anchor and every drafter's depth (a
   // cascade's), or the deepest's (alternatives'), then history_depth.
   std::uint32_t verify_rows() const;
@@ -427,6 +435,18 @@ class DecodingOrchestrator {
   // A slot's drafter's adaptive depth (a kept conversation's, D-105).
   const execution::DraftSchedule& depth(std::uint32_t slot, std::size_t drafter) const;
   void SetDepth(std::uint32_t slot, std::size_t drafter, const execution::DraftSchedule& depth);
+  // Per-slot EMA adaptive draft depth controllers (for DrafterSpec::adaptive_ema
+  // and DecodingMode::adaptive_history).
+  const AdaptiveDraftController& ema_draft(std::uint32_t slot, std::size_t drafter) const;
+  const AdaptiveDraftController& ema_history(std::uint32_t slot) const;
+  std::uint32_t HistoryDraftDepth(std::uint32_t slot) const;
+  void TickHistoryPaused(std::uint32_t slot);
+  // Reset a slot's adaptive controllers at a new-conversation boundary
+  // (optionally seeded from a persisted per-(model, drafter_kind) prior).
+  void ResetAdaptive(std::uint32_t slot,
+                     const std::optional<AdaptiveDraftPrior>& prior = std::nullopt);
+  // Seed every slot's adaptive controllers from a loaded prior on startup.
+  void SeedAdaptivePrior(const AdaptiveDraftPrior& prior);
   const DrafterChoice& choice(std::uint32_t slot) const { return choice_.at(slot); }
 
  private:
@@ -449,6 +469,8 @@ class DecodingOrchestrator {
   DecodingPolicy policy_;
   std::vector<std::uint32_t> cursor_;               // by slot, then drafter
   std::vector<execution::DraftSchedule> adaptive_;  // by slot, then drafter
+  std::vector<AdaptiveDraftController> ema_draft_;  // by slot, then drafter
+  std::vector<AdaptiveDraftController> ema_history_;  // by slot
   std::vector<DrafterChoice> choice_;               // by slot
 };
 
