@@ -1053,6 +1053,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     PleBlockCache::StepPlan resolved_step;
     bool step_used_cache = false;
     bool step_from_prefetch = false;
+    bool pending_cache_insert = false;
     std::uint64_t* sources = nullptr;
     std::uint32_t* count = nullptr;
     std::unique_ptr<providers::Storage> storage;

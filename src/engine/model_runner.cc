@@ -1355,7 +1355,6 @@ Status ModelRunner::SetupRowTables() {
   };
   std::vector<RowTableSizing> sizings;
   sizings.reserve(config_.row_tables.size());
-  std::uint64_t sum_table_bytes = 0;
   std::uint64_t row_tables_fixed_bytes = 0;
   for (const auto& config : config_.row_tables) {
     const auto row_bytes = *format::RowBytes(config.format, config.part);
@@ -1378,7 +1377,6 @@ Status ModelRunner::SetupRowTables() {
         PlePrefillLandingBytes(max_prefill, row_bytes, table_bytes);
     const std::uint64_t prefetch_landing_bytes =
         std::min(PleLandingBound(max_decode_verify, row_bytes), landing_bytes);
-    sum_table_bytes = add_sat(sum_table_bytes, table_bytes);
     row_tables_fixed_bytes = add_sat(
         row_tables_fixed_bytes,
         add_sat(slot_bytes, add_sat(landing_bytes, mul_sat(prefetch_landing_bytes, 2U))));
@@ -1412,6 +1410,10 @@ Status ModelRunner::SetupRowTables() {
   } else {
     cache_pool = mul_sat(kPleDefaultCacheBytes, config_.row_tables.size());
   }
+  std::vector<std::uint64_t> table_sizes;
+  table_sizes.reserve(sizings.size());
+  for (const auto& s : sizings) table_sizes.push_back(s.table_bytes);
+  const std::vector<std::uint64_t> cache_alloc = AllocatePleBlockCacheBytes(table_sizes, cache_pool);
   for (std::size_t idx = 0; idx < config_.row_tables.size(); ++idx) {
     const auto& config = config_.row_tables[idx];
     const auto& sizing = sizings[idx];
@@ -1435,7 +1437,8 @@ Status ModelRunner::SetupRowTables() {
     // of them: its reads always fit the read-aheads' own copies.
     table->read_ahead.Reserve(table->capacity);
     table->prefetch_ahead.Reserve(sizing.max_decode_verify_lookups);
-    const std::size_t ring_depth = PleRingDepth(sizing.max_decode_verify_lookups);
+    const std::size_t ring_depth =
+        PleRingDepth(std::max(sizing.max_decode_verify_lookups, sizing.max_prefill_lookups));
     if (config_.row_storage) {
       auto ring = config_.row_storage(ring_depth);
       if (!ring || *ring == nullptr)
@@ -1461,8 +1464,7 @@ Status ModelRunner::SetupRowTables() {
       return mapped;
     const std::uint64_t landing_bytes = sizing.landing_bytes;
     const std::uint64_t prefetch_landing_bytes = sizing.prefetch_landing_bytes;
-    std::uint64_t cache_bytes =
-        PleProportionalBlockCacheBytes(sizing.table_bytes, sum_table_bytes, cache_pool);
+    std::uint64_t cache_bytes = cache_alloc[idx];
     std::uint64_t two_prefetch = 0;
     std::uint64_t total_landings = 0;
     if (__builtin_mul_overflow(prefetch_landing_bytes, std::uint64_t{2}, &two_prefetch) ||

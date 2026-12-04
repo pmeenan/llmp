@@ -91,6 +91,25 @@ inline constexpr std::uint64_t kPleDefaultCacheBytes = std::uint64_t{512} << 20U
 inline constexpr std::uint64_t kPleMinCachePoolBytes = std::uint64_t{64} << 20U;   // 64 MiB
 inline constexpr std::uint64_t kPleMaxCachePoolBytes = std::uint64_t{4} << 30U;    // 4 GiB
 
+struct PleDistinctRows {
+  std::vector<std::int32_t> slots;
+  std::vector<std::int32_t> distinct_rows;
+};
+
+// Sorts and deduplicates `rows` into row-slot indices (`slots`) and sorted
+// unique row IDs (`distinct_rows`), validating every ID is in `[0, table_rows)`
+// and `distinct_rows.size() <= max_slots`. Shared across multi-part row tables
+// (e.g. MLX codes+scales+biases) so sorting runs once per component.
+std::expected<PleDistinctRows, std::string> PlanPleDistinct(std::span<const std::int32_t> rows,
+                                                            std::uint64_t table_rows,
+                                                            std::uint64_t max_slots);
+
+// Plans a chunk's reads from pre-deduplicated `distinct` rows (from
+// PlanPleDistinct) without re-sorting.
+std::expected<PleRowPlan, std::string> PlanPleRowsFromDistinct(
+    const PleTable& table, const PleDistinctRows& distinct, std::uint64_t landing_capacity,
+    std::uint64_t max_slots, std::uint64_t max_read = kPleMaxRead);
+
 // Plans a chunk's rows. Refused if a row is outside the table, the table's
 // placement is not 4 KiB-aligned where it must be, or the reads need more
 // than `landing_capacity` bytes or more than `max_slots` slots.
@@ -106,7 +125,7 @@ std::expected<PleRowPlan, std::string> PlanPleRows(const PleTable& table,
 inline constexpr std::uint64_t kPleRetainedBytesPerLookup =
     (2 * sizeof(std::int32_t)) + sizeof(std::uint64_t) + sizeof(PleRead);
 inline constexpr std::uint64_t kPleScratchBytesPerLookup =
-    sizeof(std::int32_t) + sizeof(std::size_t);
+    (2 * sizeof(std::uint64_t)) + (2 * sizeof(std::int32_t));
 
 // The 4 KiB blocks a row of `row_bytes` can touch, wherever it starts: two
 // for a row of at most one block (Qwen3.8's 90-byte rows), more for a wider
@@ -247,6 +266,16 @@ constexpr std::uint64_t PleProportionalBlockCacheBytes(std::uint64_t part_table_
   return std::bit_floor(sets) * kMinSetBytes;
 }
 
+// Distributes `cache_pool_bytes` across `table_bytes.size()` paged row-table
+// parts. Starts from proportional power-of-2 shares
+// (`PleProportionalBlockCacheBytes`), then redistributes unspent pool headroom
+// (left over from power-of-2 flooring) by doubling the smallest-capacity part
+// first while it stays <= its rounded table size and within `cache_pool_bytes`.
+// This prevents small-row-stride parts (e.g. 10-byte MLX scales/biases) from
+// thrashing a 4-KiB block cache while gigabytes of pool headroom sit unused.
+std::vector<std::uint64_t> AllocatePleBlockCacheBytes(std::span<const std::uint64_t> table_bytes,
+                                                      std::uint64_t cache_pool_bytes);
+
 // Prefill landing capacity: bounded by the worst-case distinct-row read span
 // AND by `Align4K(table_bytes) + kPleMaxRead` (reading the whole table at most
 // once plus one split-read overlap).
@@ -337,6 +366,16 @@ class PleBlockCache {
                                                std::uint64_t landing_base_offset,
                                                std::uint64_t landing_capacity, StepPlan& out,
                                                std::uint64_t max_read = kPleMaxRead);
+
+  // Phase 1 of CommitStep (must run before GatherPleRows): copies any
+  // `step.assembled_hits` from pinned cache blocks into `landing`.
+  void AssembleHits(const StepPlan& step, std::byte* landing) const;
+
+  // Phase 2 of CommitStep (may overlap GatherPleRows / GPU execution because
+  // `landing` is read-only during the step and `respect_pin=true` never evicts
+  // any cache way referenced by `step.sources`): inserts all 4-KiB blocks from
+  // `step.reads` into the cache.
+  void InsertStepReads(const StepPlan& step, const std::byte* landing);
 
   // Call after `step.reads` have landed in `landing` (before GatherPleRows):
   // 1. Copies any `step.assembled_hits` from pinned cache blocks into `landing`.
@@ -446,6 +485,13 @@ class PleRowReadAhead {
   // Polls until all reads in `plan` complete (or `stall` elapses without progress).
   // Preserves ReadPleRows's exact unproven-submission and drain invariants.
   std::expected<void, std::string> Wait(std::chrono::milliseconds stall = kPleStall);
+
+  // Interleaves non-blocking Pump() calls across all active `readers` until
+  // every reader completes (or any active reader makes no progress for `stall`).
+  // Keeps all tables' io_uring rings concurrently saturated instead of draining
+  // one table at a time.
+  static std::expected<void, std::string> WaitAll(std::span<PleRowReadAhead* const> readers,
+                                                  std::chrono::milliseconds stall = kPleStall);
 
   // Stops submitting any remaining queued reads and harvests ready completions.
   void Cancel();

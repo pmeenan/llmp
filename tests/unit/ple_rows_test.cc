@@ -1427,3 +1427,180 @@ TEST(PleRowsTest, ReadAheadPumpTracksSuccessSeparatelyFromCompletion) {
   EXPECT_FALSE(err_succ);
   EXPECT_FALSE(err_wait);
 }
+
+TEST(PleRowsTest, AllocatePleBlockCacheBytesRedistributesPowerOfTwoRemainder) {
+  using llmp::engine::AllocatePleBlockCacheBytes;
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+
+  // 3-part MLX table (80:10:10 bytes/row) under 4 GiB pool:
+  // Proportional bit_floor gives [2048, 256, 256] MiB (1536 MiB wasted);
+  // redistribution upgrades the two small-stride parts to [2048, 1024, 1024] MiB.
+  const std::array<std::uint64_t, 3> mlx_parts = {24ULL * kGiB, 3ULL * kGiB, 3ULL * kGiB};
+  const auto alloc = AllocatePleBlockCacheBytes(mlx_parts, 4ULL * kGiB);
+  ASSERT_EQ(alloc.size(), 3U);
+  EXPECT_EQ(alloc[0], 2048ULL * kMiB);
+  EXPECT_EQ(alloc[1], 1024ULL * kMiB);
+  EXPECT_EQ(alloc[2], 1024ULL * kMiB);
+
+  // Small table is never allocated more than its own floored table size.
+  const std::array<std::uint64_t, 2> small_and_big = {24ULL * kGiB, 2ULL * kMiB};
+  const auto capped = AllocatePleBlockCacheBytes(small_and_big, 4ULL * kGiB);
+  ASSERT_EQ(capped.size(), 2U);
+  EXPECT_EQ(capped[0], 2048ULL * kMiB);
+  EXPECT_EQ(capped[1], 2ULL * kMiB);
+
+  // Zero or tiny pool returns all zeros.
+  const auto empty = AllocatePleBlockCacheBytes(mlx_parts, 0);
+  EXPECT_EQ(empty, (std::vector<std::uint64_t>{0, 0, 0}));
+}
+
+TEST(PleRowsTest, PlanPleDistinctRadixSortMatchesLargeMultiPartPlan) {
+  using llmp::engine::PlanPleDistinct;
+  using llmp::engine::PlanPleRowsFromDistinct;
+  constexpr std::uint64_t kRows = 300000000ULL;
+  PleTable table_a{.fd = -1,
+                   .file_offset = kPleBlock,
+                   .rows = kRows,
+                   .row_bytes = 80,
+                   .chunk_file_offset = 0,
+                   .file_bytes = kPleBlock + (kRows * 80) + kPleBlock};
+  PleTable table_b{.fd = -1,
+                   .file_offset = kPleBlock,
+                   .rows = kRows,
+                   .row_bytes = 10,
+                   .chunk_file_offset = 0,
+                   .file_bytes = kPleBlock + (kRows * 10) + kPleBlock};
+
+  // Exercise the >= 1024 3-pass 11-bit LSD radix sort with duplicates and 29-bit IDs.
+  std::vector<std::int32_t> lookups;
+  lookups.reserve(4096);
+  std::uint32_t state = 0x12345678U;
+  for (std::size_t i = 0; i < 4096; ++i) {
+    state = (state * 1664525U) + 1013904223U;
+    const std::int32_t id = (i % 7 == 0 && !lookups.empty())
+                                ? lookups[i / 2]
+                                : static_cast<std::int32_t>(state % static_cast<std::uint32_t>(kRows));
+    lookups.push_back(id);
+  }
+
+  const auto distinct = PlanPleDistinct(lookups, kRows, lookups.size());
+  ASSERT_TRUE(distinct.has_value()) << distinct.error();
+  ASSERT_TRUE(std::ranges::is_sorted(distinct->distinct_rows));
+  for (std::size_t i = 1; i < distinct->distinct_rows.size(); ++i) {
+    EXPECT_LT(distinct->distinct_rows[i - 1], distinct->distinct_rows[i]);
+  }
+  for (std::size_t i = 0; i < lookups.size(); ++i) {
+    EXPECT_EQ(distinct->distinct_rows[static_cast<std::size_t>(distinct->slots[i])], lookups[i]);
+  }
+
+  const std::uint64_t cap_a = PleLandingBound(lookups.size(), table_a.row_bytes);
+  const std::uint64_t cap_b = PleLandingBound(lookups.size(), table_b.row_bytes);
+  const auto plan_a = PlanPleRowsFromDistinct(table_a, *distinct, cap_a, lookups.size());
+  const auto plan_b = PlanPleRowsFromDistinct(table_b, *distinct, cap_b, lookups.size());
+  ASSERT_TRUE(plan_a.has_value()) << plan_a.error();
+  ASSERT_TRUE(plan_b.has_value()) << plan_b.error();
+  EXPECT_EQ(plan_a->slots, plan_b->slots);
+  EXPECT_EQ(plan_a->distinct_rows, plan_b->distinct_rows);
+  EXPECT_EQ(*plan_a, *PlanPleRows(table_a, lookups, cap_a, lookups.size()));
+}
+
+TEST(PleRowsTest, BlockCacheSplitAssembleHitsAndDeferredInsertStepReads) {
+  PleTable table = Table();
+  const auto file = Pattern(table.file_bytes);
+  constexpr std::uint64_t kCacheBytes = 8 * PleBlockCache::kWays * kPleBlock;
+  constexpr std::uint64_t kLandingCap = 64 * kPleBlock;
+  std::vector<std::byte> buf(kLandingCap + kCacheBytes + kPleBlock);
+  const auto at = reinterpret_cast<std::uintptr_t>(buf.data());
+  std::byte* base = buf.data() + ((kPleBlock - (at % kPleBlock)) % kPleBlock);
+
+  PleBlockCache cache;
+  cache.Init(base + kLandingCap, kLandingCap, kCacheBytes);
+
+  // Step 1: cold misses, AssembleHits (no-op) then deferred InsertStepReads.
+  const std::vector<std::int32_t> step1_rows = {0, 45, 91, 136, 200};  // includes boundary-crossers
+  const auto plan1 = PlanPleRows(table, step1_rows, kLandingCap, step1_rows.size());
+  ASSERT_TRUE(plan1.has_value()) << plan1.error();
+  PleBlockCache::StepPlan resolved1;
+  ASSERT_TRUE(cache.ResolvePlan(table, *plan1, 0, kLandingCap, resolved1).has_value());
+  for (const auto& r : resolved1.reads) {
+    std::memcpy(base + r.landing, file.data() + r.file_offset, r.length);
+  }
+  cache.AssembleHits(resolved1, base);
+  // Verify sources are readable BEFORE InsertStepReads runs!
+  for (std::size_t i = 0; i < plan1->distinct_rows.size(); ++i) {
+    const std::uint64_t file_off =
+        table.file_offset + (static_cast<std::uint64_t>(plan1->distinct_rows[i]) * table.row_bytes);
+    EXPECT_EQ(std::memcmp(base + resolved1.sources[i], file.data() + file_off, table.row_bytes), 0);
+  }
+  // Now run InsertStepReads (as meanwhile would during GPU execution) and verify again.
+  cache.InsertStepReads(resolved1, base);
+  EXPECT_GT(cache.total_insertions(), 0U);
+
+  // Step 2: mix of cached hits (including assembled multi-block) and new misses.
+  const std::vector<std::int32_t> step2_rows = {0, 45, 91, 300, 400};
+  const auto plan2 = PlanPleRows(table, step2_rows, kLandingCap, step2_rows.size());
+  ASSERT_TRUE(plan2.has_value()) << plan2.error();
+  PleBlockCache::StepPlan resolved2;
+  ASSERT_TRUE(cache.ResolvePlan(table, *plan2, 0, kLandingCap, resolved2).has_value());
+  EXPECT_EQ(resolved2.cache_hits, 3U);
+  EXPECT_EQ(resolved2.cache_misses, 2U);
+  for (const auto& r : resolved2.reads) {
+    std::memcpy(base + r.landing, file.data() + r.file_offset, r.length);
+  }
+  cache.AssembleHits(resolved2, base);
+  // Every hit (including assembled multi-block hit) and miss must match BEFORE InsertStepReads.
+  for (std::size_t i = 0; i < plan2->distinct_rows.size(); ++i) {
+    const std::uint64_t file_off =
+        table.file_offset + (static_cast<std::uint64_t>(plan2->distinct_rows[i]) * table.row_bytes);
+    EXPECT_EQ(std::memcmp(base + resolved2.sources[i], file.data() + file_off, table.row_bytes), 0);
+  }
+  cache.InsertStepReads(resolved2, base);
+  // Pinned hit ways must STILL match after InsertStepReads!
+  for (std::size_t i = 0; i < plan2->distinct_rows.size(); ++i) {
+    const std::uint64_t file_off =
+        table.file_offset + (static_cast<std::uint64_t>(plan2->distinct_rows[i]) * table.row_bytes);
+    EXPECT_EQ(std::memcmp(base + resolved2.sources[i], file.data() + file_off, table.row_bytes), 0);
+  }
+}
+
+TEST(PleRowsTest, ReadAheadWaitAllDrainsMultipleTablesConcurrently) {
+  using llmp::providers::fake::FakeStorage;
+  PleTable table = Table();
+  const auto file = Pattern(table.file_bytes);
+  const std::vector<std::int32_t> lookups_a = {0, 500, 1000, 1500, 2000};
+  const std::vector<std::int32_t> lookups_b = {10, 600, 1100, 1600, 2100};
+  const auto plan_a =
+      PlanPleRows(table, lookups_a, PleLandingBound(lookups_a.size(), 90), lookups_a.size());
+  const auto plan_b =
+      PlanPleRows(table, lookups_b, PleLandingBound(lookups_b.size(), 90), lookups_b.size());
+  ASSERT_TRUE(plan_a.has_value());
+  ASSERT_TRUE(plan_b.has_value());
+
+  FakeStorage storage_a(2, static_cast<std::uint32_t>(kPleBlock));
+  FakeStorage storage_b(2, static_cast<std::uint32_t>(kPleBlock));
+  const int fd_a = storage_a.AddFile(file);
+  const int fd_b = storage_b.AddFile(file);
+
+  std::vector<std::byte> land_a(plan_a->landing_bytes + kPleBlock);
+  std::vector<std::byte> land_b(plan_b->landing_bytes + kPleBlock);
+  std::byte* aligned_a =
+      land_a.data() + ((kPleBlock - (reinterpret_cast<std::uintptr_t>(land_a.data()) % kPleBlock)) % kPleBlock);
+  std::byte* aligned_b =
+      land_b.data() + ((kPleBlock - (reinterpret_cast<std::uintptr_t>(land_b.data()) % kPleBlock)) % kPleBlock);
+
+  PleRowReadAhead ahead_a;
+  PleRowReadAhead ahead_b;
+  ahead_a.Begin(storage_a, fd_a, *plan_a, aligned_a);
+  ahead_b.Begin(storage_b, fd_b, *plan_b, aligned_b);
+
+  std::array<PleRowReadAhead*, 2> readers = {&ahead_a, &ahead_b};
+  const auto waited = PleRowReadAhead::WaitAll(readers);
+  ASSERT_TRUE(waited.has_value()) << waited.error();
+  EXPECT_FALSE(ahead_a.active());
+  EXPECT_FALSE(ahead_b.active());
+  EXPECT_TRUE(ahead_a.succeeded());
+  EXPECT_TRUE(ahead_b.succeeded());
+  EXPECT_EQ(storage_a.in_flight(), 0U);
+  EXPECT_EQ(storage_b.in_flight(), 0U);
+}

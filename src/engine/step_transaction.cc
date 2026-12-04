@@ -1401,6 +1401,11 @@ std::expected<void, StepRefusal> StepTransaction::PlanRows(Frame& frame) {
     }
     if (auto checked = runner_.source_->CheckSideRows(shape.stage, input.component, ids); !checked)
       return Refused(checked.error());
+    // Deduplicate and sort `ids` once per component and share across all parts
+    // (e.g. MLX codes+scales+biases) that agree on row count and slot capacity.
+    std::optional<PleDistinctRows> shared_distinct;
+    std::uint64_t shared_table_rows = 0;
+    std::uint64_t shared_capacity = 0;
     for (auto& table : runner_.row_tables_) {
       if (table->config.weight.stage != shape.stage ||
           table->config.weight.component != input.component)
@@ -1409,16 +1414,34 @@ std::expected<void, StepRefusal> StepTransaction::PlanRows(Frame& frame) {
       // left in flight, the ring and its landing serve again.
       if (!ModelRunner::SettleRowReads(*table))
         return Refused("row-table reads have unproven completion", false);
-      auto plan =
-          PlanPleRows(table->table, ids, table->landing_bytes, table->capacity);
+      std::expected<PleRowPlan, std::string> plan;
+      bool reused_shared = false;
+      if (!shared_distinct.has_value()) {
+        auto distinct = PlanPleDistinct(ids, table->table.rows, table->capacity);
+        if (!distinct) return Refused(distinct.error());
+        shared_distinct = std::move(*distinct);
+        shared_table_rows = table->table.rows;
+        shared_capacity = table->capacity;
+        plan = PlanPleRowsFromDistinct(table->table, *shared_distinct, table->landing_bytes,
+                                       table->capacity);
+        reused_shared = true;
+      } else if (table->table.rows == shared_table_rows && table->capacity == shared_capacity) {
+        plan = PlanPleRowsFromDistinct(table->table, *shared_distinct, table->landing_bytes,
+                                       table->capacity);
+        reused_shared = true;
+      } else {
+        plan = PlanPleRows(table->table, ids, table->landing_bytes, table->capacity);
+      }
       if (!plan) return Refused(plan.error());
       // One side-row input is staged from its first part's remap. Every
       // other part must agree in lookup order, not just in its unique IDs.
-      for (const auto& prior : planned_rows) {
-        if (prior.table->config.weight.stage == shape.stage &&
-            prior.table->config.weight.component == input.component &&
-            prior.plan.slots != plan->slots)
-          return Refused("a side table's parts disagree on row-slot mapping");
+      if (!reused_shared) {
+        for (const auto& prior : planned_rows) {
+          if (prior.table->config.weight.stage == shape.stage &&
+              prior.table->config.weight.component == input.component &&
+              prior.plan.slots != plan->slots)
+            return Refused("a side table's parts disagree on row-slot mapping");
+        }
       }
       planned_rows.push_back({.table = table.get(), .plan = std::move(*plan)});
     }
@@ -2166,6 +2189,7 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
     }
     table.step_used_cache = false;
     table.step_from_prefetch = false;
+    table.pending_cache_insert = false;
     table.active_landing_offset = table.landing_offset;
     if (table.prefetch_ready && table.prefetch_ahead.succeeded() &&
         table.prefetch_landing() != nullptr && table.prefetched_plan.reads == read.plan.reads) {
@@ -2304,20 +2328,47 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
                                            runner_.slots_.usable(s.slot));
     }
   }
+  // Drain all active row-table read-aheads concurrently so multi-part tables
+  // (e.g. MLX codes+scales+biases) saturate all io_uring rings in parallel
+  // rather than stalling one table at ring_depth while another drains.
+  if (!row_reads.empty()) {
+    std::vector<PleRowReadAhead*> active_readers;
+    active_readers.reserve(row_reads.size());
+    for (RowRead& read : row_reads) {
+      if (!read.table->step_from_prefetch) {
+        active_readers.push_back(&read.table->read_ahead);
+      }
+    }
+    if (!active_readers.empty()) {
+      if (auto loaded = PleRowReadAhead::WaitAll(active_readers, runner_.config_.row_read_stall);
+          !loaded) {
+        for (RowRead& read : row_reads) {
+          if (read.table->storage->in_flight() != 0) {
+            read.table->reads_unproven = true;
+          }
+        }
+        const bool reads_ok = drain_read_aheads();
+        const bool drained = transaction.FinishPreparations().has_value();
+        const bool any_unproven = std::ranges::any_of(
+            row_reads, [](const RowRead& r) { return r.table->reads_unproven; });
+        return Refused(loaded.error(), drained && reads_ok && !any_unproven);
+      }
+    }
+  }
+  const bool defer_cache_insert = runner_.node_.threaded();
   for (RowRead& read : row_reads) {
     ModelRunner::RowTableState& table = *read.table;
-    if (auto loaded = table.read_ahead.Wait(runner_.config_.row_read_stall); !loaded) {
-      if (table.storage->in_flight() != 0) {
-        table.reads_unproven = true;
-      }
-      const bool reads_ok = drain_read_aheads();
-      const bool drained = transaction.FinishPreparations().has_value();
-      return Refused(loaded.error(), drained && reads_ok && !table.reads_unproven);
-    }
     if (table.step_used_cache) {
-      table.block_cache.CommitStep(table.resolved_step, table.landing());
+      table.block_cache.AssembleHits(table.resolved_step, table.landing());
       std::ranges::copy(table.resolved_step.sources, table.sources);
       *table.count = static_cast<std::uint32_t>(table.resolved_step.sources.size());
+      if (!table.resolved_step.reads.empty()) {
+        if (defer_cache_insert) {
+          table.pending_cache_insert = true;
+        } else {
+          table.block_cache.InsertStepReads(table.resolved_step, table.landing());
+        }
+      }
     } else {
       if (table.step_from_prefetch && table.block_cache.enabled()) {
         table.block_cache.WarmFromLanding(table.prefetched_plan.reads,
@@ -2512,6 +2563,26 @@ void StepTransaction::Queue(Frame& frame) {
     frame.prefix_retirement = job_report.retirement;
     return;
   }
+  const bool has_pending_cache_insert = std::ranges::any_of(
+      row_reads, [](const RowRead& r) { return r.table->pending_cache_insert; });
+  const auto drain_ple_cache_inserts = [&]() {
+    for (RowRead& read : row_reads) {
+      ModelRunner::RowTableState& table = *read.table;
+      if (table.pending_cache_insert) {
+        table.pending_cache_insert = false;
+        table.block_cache.InsertStepReads(table.resolved_step, table.landing());
+      }
+    }
+  };
+  std::function<void()> job_meanwhile;
+  if (has_pending_cache_insert) {
+    job_meanwhile = [&]() {
+      drain_ple_cache_inserts();
+      if (meanwhile) meanwhile();
+    };
+  }
+  const std::function<void()>& active_meanwhile =
+      has_pending_cache_insert ? job_meanwhile : meanwhile;
   posted = runner_.node_.Job(
       runner_.slots_.execution(),
       [&](providers::NativeStream native) {
@@ -2678,7 +2749,16 @@ void StepTransaction::Queue(Frame& frame) {
         }
         return sc::JobResult::kQueued;
       },
-      "a model step", runner_.stream_, meanwhile, &job_report);
+      "a model step", runner_.stream_, active_meanwhile, &job_report);
+  if (has_pending_cache_insert) {
+    if (posted && failure.empty()) {
+      drain_ple_cache_inserts();
+    } else {
+      for (RowRead& read : row_reads) {
+        read.table->pending_cache_insert = false;
+      }
+    }
+  }
   // Later routed jobs have their own effects/retirement. Their failure cannot
   // erase positive completion of this first job's ordered prefix.
   frame.prefix_retirement = job_report.retirement;

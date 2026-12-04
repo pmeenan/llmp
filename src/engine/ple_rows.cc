@@ -42,11 +42,85 @@ inline void PauseCpu() noexcept {
 
 }  // namespace
 
-std::expected<PleRowPlan, std::string> PlanPleRows(const PleTable& table,
-                                                   std::span<const std::int32_t> rows,
-                                                   std::uint64_t landing_capacity,
-                                                   std::uint64_t max_slots,
-                                                   std::uint64_t max_read) {
+std::expected<PleDistinctRows, std::string> PlanPleDistinct(std::span<const std::int32_t> rows,
+                                                            std::uint64_t table_rows,
+                                                            std::uint64_t max_slots) {
+  if (rows.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
+    return Error("too many n-gram row lookups");
+  }
+  std::vector<std::uint64_t> order;
+  order.reserve(rows.size());
+  std::uint32_t max_row = 0;
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const std::int32_t r = rows[i];
+    if (r < 0 || std::cmp_greater_equal(r, table_rows)) {
+      return Error(std::format("n-gram row {} is outside the table's {} rows", r, table_rows));
+    }
+    const auto ur = static_cast<std::uint32_t>(r);
+    if (ur > max_row) max_row = ur;
+    order.push_back((std::uint64_t{ur} << 32U) | static_cast<std::uint32_t>(i));
+  }
+  const std::vector<std::uint64_t>* sorted = &order;
+  std::vector<std::uint64_t> scratch;
+  if (order.size() >= 1024U) {
+    // 3-pass 11-bit LSD radix sort over the 31-bit non-negative row IDs.
+    constexpr unsigned kBits = 11U;
+    constexpr std::size_t kRadix = std::size_t{1} << kBits;
+    constexpr std::uint32_t kMask = static_cast<std::uint32_t>(kRadix - 1U);
+    scratch.resize(order.size());
+    std::vector<std::uint64_t>* src = &order;
+    std::vector<std::uint64_t>* dst = &scratch;
+    std::array<std::uint32_t, kRadix> counts{};
+    for (unsigned shift = 0; shift < 32U; shift += kBits) {
+      if (shift > 0 && (max_row >> shift) == 0U) break;
+      counts.fill(0U);
+      for (const std::uint64_t key : *src) {
+        ++counts[(static_cast<std::uint32_t>(key >> 32U) >> shift) & kMask];
+      }
+      std::uint32_t offset = 0;
+      for (std::uint32_t& c : counts) {
+        const std::uint32_t n = c;
+        c = offset;
+        offset += n;
+      }
+      for (const std::uint64_t key : *src) {
+        const std::uint32_t bucket = (static_cast<std::uint32_t>(key >> 32U) >> shift) & kMask;
+        (*dst)[counts[bucket]++] = key;
+      }
+      std::swap(src, dst);
+    }
+    sorted = src;
+  } else {
+    std::ranges::sort(order);
+  }
+
+  PleDistinctRows out;
+  out.slots.resize(rows.size());
+  out.distinct_rows.reserve(rows.size());
+  std::int32_t prev = -1;
+  std::int32_t current_slot = -1;
+  for (const std::uint64_t key : *sorted) {
+    const auto r = static_cast<std::int32_t>(key >> 32U);
+    const auto orig = static_cast<std::size_t>(key & 0xffffffffULL);
+    if (r != prev) {
+      prev = r;
+      current_slot = static_cast<std::int32_t>(out.distinct_rows.size());
+      out.distinct_rows.push_back(r);
+    }
+    out.slots[orig] = current_slot;
+  }
+  if (out.distinct_rows.size() > max_slots ||
+      out.distinct_rows.size() >
+          static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+    return Error(std::format("{} distinct n-gram rows, more than the {} row slots",
+                             out.distinct_rows.size(), max_slots));
+  }
+  return out;
+}
+
+std::expected<PleRowPlan, std::string> PlanPleRowsFromDistinct(
+    const PleTable& table, const PleDistinctRows& distinct_in, std::uint64_t landing_capacity,
+    std::uint64_t max_slots, std::uint64_t max_read) {
   if (table.row_bytes == 0 || table.rows == 0 || max_read < 2 * kPleBlock ||
       max_read % kPleBlock != 0 || table.file_offset < table.chunk_file_offset ||
       table.chunk_file_offset % kPleBlock != 0 || table.file_offset > table.file_bytes ||
@@ -54,49 +128,25 @@ std::expected<PleRowPlan, std::string> PlanPleRows(const PleTable& table,
       table.rows > (table.file_bytes - table.file_offset) / table.row_bytes) {
     return Error("an n-gram table the row reads cannot address");
   }
-  if (rows.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
-    return Error("too many n-gram row lookups");
-  }
-  std::vector<std::uint64_t> order;
-  order.reserve(rows.size());
-  for (std::size_t i = 0; i < rows.size(); ++i) {
-    const std::int32_t r = rows[i];
-    if (r < 0 || std::cmp_greater_equal(r, table.rows)) {
-      return Error(std::format("n-gram row {} is outside the table's {} rows", r, table.rows));
-    }
-    order.push_back((std::uint64_t{static_cast<std::uint32_t>(r)} << 32U) |
-                    static_cast<std::uint32_t>(i));
-  }
-  std::ranges::sort(order);
-
-  PleRowPlan plan;
-  plan.slots.resize(rows.size());
-  std::vector<std::int32_t> distinct;
-  distinct.reserve(rows.size());
-  std::int32_t prev = -1;
-  std::int32_t current_slot = -1;
-  for (const std::uint64_t key : order) {
-    const auto r = static_cast<std::int32_t>(key >> 32U);
-    const auto orig = static_cast<std::size_t>(key & 0xffffffffULL);
-    if (r != prev) {
-      prev = r;
-      current_slot = static_cast<std::int32_t>(distinct.size());
-      distinct.push_back(r);
-    }
-    plan.slots[orig] = current_slot;
-  }
+  const auto& distinct = distinct_in.distinct_rows;
   if (distinct.size() > max_slots ||
       distinct.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
     return Error(std::format("{} distinct n-gram rows, more than the {} row slots", distinct.size(),
                              max_slots));
   }
+  PleRowPlan plan;
+  plan.slots = distinct_in.slots;
   plan.reads.reserve(distinct.size());
   // Reads over the rows in file order, blocks that touch or overlap merged.
   std::vector<std::size_t> read_of(distinct.size());
   std::int64_t last_chunk = -1;
   for (std::size_t i = 0; i < distinct.size(); ++i) {
+    const std::int32_t r = distinct[i];
+    if (r < 0 || std::cmp_greater_equal(r, table.rows)) {
+      return Error(std::format("n-gram row {} is outside the table's {} rows", r, table.rows));
+    }
     const std::uint64_t start =
-        table.file_offset + (static_cast<std::uint64_t>(distinct[i]) * table.row_bytes);
+        table.file_offset + (static_cast<std::uint64_t>(r) * table.row_bytes);
     const std::uint64_t a = Down(start, kPleBlock);
     std::uint64_t rounded_end = 0;
     if (__builtin_add_overflow(start + table.row_bytes, kPleBlock - 1, &rounded_end))
@@ -148,8 +198,77 @@ std::expected<PleRowPlan, std::string> PlanPleRows(const PleTable& table,
     plan.sources.push_back(read.landing + (start - read.file_offset));
   }
   plan.useful_bytes = distinct.size() * table.row_bytes;
-  plan.distinct_rows = std::move(distinct);
+  plan.distinct_rows = distinct;
   return plan;
+}
+
+std::expected<PleRowPlan, std::string> PlanPleRows(const PleTable& table,
+                                                   std::span<const std::int32_t> rows,
+                                                   std::uint64_t landing_capacity,
+                                                   std::uint64_t max_slots,
+                                                   std::uint64_t max_read) {
+  if (table.row_bytes == 0 || table.rows == 0 || max_read < 2 * kPleBlock ||
+      max_read % kPleBlock != 0 || table.file_offset < table.chunk_file_offset ||
+      table.chunk_file_offset % kPleBlock != 0 || table.file_offset > table.file_bytes ||
+      max_read > std::numeric_limits<std::uint32_t>::max() ||
+      table.rows > (table.file_bytes - table.file_offset) / table.row_bytes) {
+    return Error("an n-gram table the row reads cannot address");
+  }
+  auto distinct = PlanPleDistinct(rows, table.rows, max_slots);
+  if (!distinct) return std::unexpected(std::move(distinct.error()));
+  return PlanPleRowsFromDistinct(table, *distinct, landing_capacity, max_slots, max_read);
+}
+
+std::vector<std::uint64_t> AllocatePleBlockCacheBytes(std::span<const std::uint64_t> table_bytes,
+                                                      std::uint64_t cache_pool_bytes) {
+  constexpr std::uint64_t kMinSetBytes = PleBlockCache::kWays * kPleBlock;
+  std::vector<std::uint64_t> alloc(table_bytes.size(), 0);
+  if (table_bytes.empty() || cache_pool_bytes < kMinSetBytes) {
+    return alloc;
+  }
+  std::uint64_t sum_table_bytes = 0;
+  std::vector<std::uint64_t> caps(table_bytes.size(), 0);
+  for (std::size_t i = 0; i < table_bytes.size(); ++i) {
+    const std::uint64_t tb = table_bytes[i];
+    if (__builtin_add_overflow(sum_table_bytes, tb, &sum_table_bytes)) {
+      sum_table_bytes = std::numeric_limits<std::uint64_t>::max();
+    }
+    if (tb == 0) continue;
+    const std::uint64_t rounded =
+        tb > std::numeric_limits<std::uint64_t>::max() - (kMinSetBytes - 1)
+            ? std::numeric_limits<std::uint64_t>::max()
+            : ((tb + kMinSetBytes - 1) / kMinSetBytes) * kMinSetBytes;
+    caps[i] = std::bit_floor(rounded / kMinSetBytes) * kMinSetBytes;
+  }
+  if (sum_table_bytes == 0) return alloc;
+  std::uint64_t used = 0;
+  for (std::size_t i = 0; i < table_bytes.size(); ++i) {
+    alloc[i] = PleProportionalBlockCacheBytes(table_bytes[i], sum_table_bytes, cache_pool_bytes);
+    used += alloc[i];
+  }
+  std::uint64_t remaining = cache_pool_bytes > used ? cache_pool_bytes - used : 0;
+  // Redistribute unspent pool headroom (left over from power-of-2 flooring) by
+  // doubling the smallest-capacity part first so small-stride parts (e.g.
+  // 10-byte scales/biases) do not thrash while pool headroom sits unused.
+  while (remaining >= kMinSetBytes) {
+    std::optional<std::size_t> best;
+    for (std::size_t i = 0; i < table_bytes.size(); ++i) {
+      if (caps[i] < kMinSetBytes) continue;
+      if (alloc[i] >= caps[i]) continue;
+      const std::uint64_t next = alloc[i] == 0 ? kMinSetBytes : alloc[i] * 2U;
+      if (next > caps[i]) continue;
+      const std::uint64_t delta = next - alloc[i];
+      if (delta > remaining) continue;
+      if (!best.has_value() || alloc[i] < alloc[*best]) {
+        best = i;
+      }
+    }
+    if (!best.has_value()) break;
+    const std::uint64_t next = alloc[*best] == 0 ? kMinSetBytes : alloc[*best] * 2U;
+    remaining -= (next - alloc[*best]);
+    alloc[*best] = next;
+  }
+  return alloc;
 }
 
 namespace {
@@ -248,8 +367,21 @@ std::expected<void, std::string> PleBlockCache::ResolvePlan(const PleTable& tabl
 
   scratch_.clear();
   scratch_.resize(n);
+  if (out.reads.capacity() < n) {
+    out.reads.reserve(n);
+  }
 
+  constexpr std::size_t kPrefetchDist = 16;
   for (std::size_t i = 0; i < n; ++i) {
+    if (i + kPrefetchDist < n) {
+      const std::int32_t pf_row = plan.distinct_rows[i + kPrefetchDist];
+      if (pf_row >= 0) {
+        const std::uint64_t pf_start =
+            table.file_offset + (static_cast<std::uint64_t>(pf_row) * table.row_bytes);
+        const std::size_t pf_base = SetOf(Down(pf_start, kPleBlock)) * kWays;
+        __builtin_prefetch(&entries_[pf_base], 0, 1);
+      }
+    }
     const std::int32_t row_id = plan.distinct_rows[i];
     if (row_id < 0 || std::cmp_greater_equal(row_id, table.rows)) {
       return Error(std::format("n-gram row {} is outside the table's {} rows", row_id, table.rows));
@@ -385,7 +517,7 @@ std::expected<void, std::string> PleBlockCache::ResolvePlan(const PleTable& tabl
   return {};
 }
 
-void PleBlockCache::CommitStep(const StepPlan& step, std::byte* landing) {
+void PleBlockCache::AssembleHits(const StepPlan& step, std::byte* landing) const {
   if (!enabled() || landing == nullptr) {
     return;
   }
@@ -408,9 +540,20 @@ void PleBlockCache::CommitStep(const StepPlan& step, std::byte* landing) {
       remaining -= chunk;
     }
   }
+}
+
+void PleBlockCache::InsertStepReads(const StepPlan& step, const std::byte* landing) {
+  if (!enabled() || landing == nullptr || step.reads.empty()) {
+    return;
+  }
   // Phase 2: Insert newly read 4-KiB blocks from `landing` into the cache,
   // skipping any set whose kWays ways are all pinned by this step.
   InsertReads(step.reads, landing, /*respect_pin=*/true);
+}
+
+void PleBlockCache::CommitStep(const StepPlan& step, std::byte* landing) {
+  AssembleHits(step, landing);
+  InsertStepReads(step, landing);
 }
 
 void PleBlockCache::WarmFromLanding(std::span<const PleRead> reads, const std::byte* landing) {
@@ -712,6 +855,84 @@ std::expected<void, std::string> PleRowReadAhead::Wait(std::chrono::milliseconds
     return support::Error("n-gram row read was cancelled");
   }
   ok_ = true;
+  return {};
+}
+
+std::expected<void, std::string> PleRowReadAhead::WaitAll(
+    std::span<PleRowReadAhead* const> readers, std::chrono::milliseconds stall) {
+  if (readers.empty()) {
+    return {};
+  }
+  if (readers.size() == 1) {
+    return readers[0] != nullptr ? readers[0]->Wait(stall) : std::expected<void, std::string>{};
+  }
+  std::uint32_t idle_spins = 0;
+  for (;;) {
+    std::size_t still_active = 0;
+    bool made_progress = false;
+    for (PleRowReadAhead* reader : readers) {
+      if (reader == nullptr || !reader->active_) continue;
+      const std::size_t before_next = reader->next_;
+      const std::size_t before_in_flight = reader->in_flight_;
+      if (reader->storage_ == nullptr) {
+        reader->active_ = false;
+        reader->ok_ = false;
+        continue;
+      }
+      reader->SubmitQueued();
+      if (reader->in_flight_ == 0 && reader->next_ < reader->reads_.size() &&
+          reader->failure_.empty()) {
+        reader->failure_ = "no n-gram row read could be submitted";
+        reader->next_ = reader->reads_.size();
+        reader->active_ = false;
+        reader->ok_ = false;
+        continue;
+      }
+      const bool finished = reader->Pump();
+      if (finished || reader->next_ != before_next || reader->in_flight_ != before_in_flight) {
+        made_progress = true;
+      }
+      if (reader->active_) {
+        ++still_active;
+      }
+    }
+    if (still_active == 0) {
+      break;
+    }
+    if (made_progress) {
+      idle_spins = 0;
+      continue;
+    }
+    ++idle_spins;
+    if (idle_spins < kIdleSpinBeforeYield) {
+      PauseCpu();
+      continue;
+    }
+    if ((idle_spins & 63U) == 0U) {
+      const auto now = std::chrono::steady_clock::now();
+      for (PleRowReadAhead* reader : readers) {
+        if (reader == nullptr || !reader->active_) continue;
+        if (now - reader->progressed_ > stall) {
+          return support::Error(std::format("{} n-gram row reads made no progress in {} ms",
+                                            reader->in_flight_, stall.count()));
+        }
+      }
+      std::this_thread::yield();
+    } else {
+      PauseCpu();
+    }
+  }
+  for (PleRowReadAhead* reader : readers) {
+    if (reader == nullptr) continue;
+    if (!reader->failure_.empty()) {
+      reader->ok_ = false;
+      return support::Error(reader->failure_);
+    }
+    if (reader->cancelled_) {
+      reader->ok_ = false;
+      return support::Error("n-gram row read was cancelled");
+    }
+  }
   return {};
 }
 
