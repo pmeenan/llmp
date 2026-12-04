@@ -233,6 +233,18 @@ __device__ __forceinline__ float GateAct(float z, int silu) {
   return silu ? z / (1.0f + expf(-z)) : 1.0f / (1.0f + expf(-z));
 }
 
+// Lower 16x16 tile row/col indices for items 0..9, bit-packed to avoid local stack spills.
+__device__ __forceinline__ int TileMt(int idx) {
+  constexpr std::uint32_t kPacked = (0u << 0) | (1u << 2) | (1u << 4) | (2u << 6) | (2u << 8) |
+                                    (2u << 10) | (3u << 12) | (3u << 14) | (3u << 16) | (3u << 18);
+  return static_cast<int>((kPacked >> (2 * idx)) & 3u);
+}
+__device__ __forceinline__ int TileNp(int idx) {
+  constexpr std::uint32_t kPacked = (0u << 0) | (0u << 2) | (1u << 4) | (0u << 6) | (1u << 8) |
+                                    (2u << 10) | (0u << 12) | (1u << 14) | (2u << 16) | (3u << 18);
+  return static_cast<int>((kPacked >> (2 * idx)) & 3u);
+}
+
 // kGate: 0 the attention; 1 (F32 z) or 2 (BF16 z) the gated output norm of
 // it (llmp.gdn.norm_gate's arithmetic, its sum of squares in the
 // accumulators' order) in its place.
@@ -264,9 +276,6 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
   const int vb0 = static_cast<int>(blockIdx.y) * kBV;  // the block's first value column
   const int hq = a.grouped ? h / (heads / a.qk_heads) : h % a.qk_heads;
   const int vw = 16 * warp;  // the warp's first column within the block
-  // The lower 16 x 16 tiles of A (items 0-9) and P (10-19), row-tile major.
-  constexpr int kMt[10] = {0, 1, 1, 2, 2, 2, 3, 3, 3, 3};
-  constexpr int kNp[10] = {0, 0, 1, 0, 1, 2, 0, 1, 2, 3};
 
   // H^T rows (value columns vb0 + vw + gi (+8)), columns k = 8 nt + 2 ti (+1).
   float hs[16][4];
@@ -470,8 +479,8 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
       const int item = warp + (kNW * slot);
       if (item < 20) {
         const bool is_p = item >= 10;
-        const int mt = kMt[item % 10];
-        const int np = kNp[item % 10];
+        const int mt = TileMt(item % 10);
+        const int np = TileNp(item % 10);
         float acc[2][4] = {};
         const Pair& x = is_p ? s.w.q : s.k;
 #pragma unroll
@@ -569,8 +578,8 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
     for (int slot = 1; slot < 3; ++slot) {
       const int item = warp + (kNW * slot);
       if (item >= 10 && item < 20) {
-        const int mt = kMt[item - 10];
-        const int np = kNp[item - 10];
+        const int mt = TileMt(item - 10);
+        const int np = TileNp(item - 10);
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
