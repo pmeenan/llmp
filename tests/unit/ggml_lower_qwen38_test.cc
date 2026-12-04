@@ -97,11 +97,9 @@ ex::Registry PlanningRegistry() {
 }
 
 const pl::DeviceFacts& Gb10() {
-  static const pl::DeviceFacts facts{
-      .device_class = "sm_121",
-      .arch = kGb10,
-      .features = llmp::execution::kBf16Mma | llmp::execution::kInt8Mma | llmp::execution::kFp8Mma |
-                  llmp::execution::kFp4Mma | llmp::execution::kBlockScaledMma};
+  static const pl::DeviceFacts facts{.device_class = "sm_121",
+                                     .arch = kGb10,
+                                     .features = llmp::execution::FeaturesForArch(kGb10)};
   return facts;
 }
 
@@ -3278,12 +3276,13 @@ TEST(GgmlLowerQwen38Test, GdnGateProductsCapabilitySelectsOnlyWhereItWon) {
                               operand(4, Encoding::kF32, {heads, 1, 1, 1}),
                               operand(ex::kOutputOperand, Encoding::kF32, {1, heads, rows, 1}),
                               operand(ex::kOutputOperand + 1, Encoding::kF32, {1, heads, rows, 1})};
-    return cap->accepts(ex::CapabilityQuery{.op = cap->op, .operands = operands, .arch = arch});
+    return cap->accepts(ex::CapabilityQuery{
+        .op = cap->op, .operands = operands, .arch = arch, .features = ex::FeaturesForArch(arch)});
   };
   EXPECT_TRUE(accepts(121, Encoding::kF16, 1024));
   EXPECT_TRUE(accepts(121, Encoding::kF16, 8192));
-  // The row threshold: 1..16 take the fused decode vector path on GB10 for F16,
-  // BF16, and F32 weights; 17..1,023 lose to unfused.
+  // The row threshold: 1..16 take the fused decode vector path on kHwFp8 devices
+  // (e.g. GB10, Ada) for F16, BF16, and F32 weights; 17..1,023 lose to unfused.
   for (const Encoding w : {Encoding::kF16, Encoding::kBF16, Encoding::kF32}) {
     EXPECT_TRUE(accepts(121, w, 1));
     EXPECT_TRUE(accepts(121, w, 4));
@@ -3301,9 +3300,12 @@ TEST(GgmlLowerQwen38Test, GdnGateProductsCapabilitySelectsOnlyWhereItWon) {
   EXPECT_FALSE(accepts(86, Encoding::kBF16, 4096));
   EXPECT_FALSE(accepts(86, Encoding::kF32, 1));
   EXPECT_FALSE(accepts(86, Encoding::kF32, 4096));
-  // Other architectures were not screened.
-  EXPECT_FALSE(accepts(89, Encoding::kF16, 4096));
-  EXPECT_FALSE(accepts(80, Encoding::kF16, 4096));
+  // Ada (sm_89, kF16Mma | kHwFp8) and Ampere (sm_80, kF16Mma) inherit capability-gated
+  // fast paths whenever SASS is compiled for them; Turing (sm_75, no kF16Mma) is declined.
+  EXPECT_EQ(accepts(89, Encoding::kF16, 1024), kg::CompiledFor(89));
+  EXPECT_EQ(accepts(89, Encoding::kBF16, 1), kg::CompiledFor(89));
+  EXPECT_EQ(accepts(80, Encoding::kF16, 4096), kg::CompiledFor(80));
+  EXPECT_FALSE(accepts(75, Encoding::kF16, 4096));
   // BF16 and F32 prefill (t > 16) are declined by default.
   EXPECT_FALSE(accepts(121, Encoding::kBF16, 1024));
   EXPECT_FALSE(accepts(121, Encoding::kBF16, 4096));
@@ -3358,8 +3360,11 @@ TEST(GgmlLowerQwen38Test, GdnChunkGateCapabilityRequiresItsOperands) {
     }
     operands.push_back(operand(ex::kOutputOperand, Encoding::kF32, {128, kHeads, v.rows, 1}));
     operands.push_back(operand(ex::kOutputOperand + 1, Encoding::kF32, {128, 128, kHeads, 1}));
-    return cap->accepts(
-        ex::CapabilityQuery{.op = cap->op, .operands = operands, .arch = v.arch, .params = bytes});
+    return cap->accepts(ex::CapabilityQuery{.op = cap->op,
+                                            .operands = operands,
+                                            .arch = v.arch,
+                                            .features = ex::FeaturesForArch(v.arch),
+                                            .params = bytes});
   };
   EXPECT_TRUE(accepts({}));
   EXPECT_TRUE(accepts({.z = Encoding::kBF16}));
@@ -3397,9 +3402,11 @@ TEST(GgmlLowerQwen38Test, GdnChunkGateCapabilityRequiresItsOperands) {
   EXPECT_FALSE(accepts({.rows = 4096, .z_ne = {128, kHeads, 4096, 1}, .arch = 86}));
   EXPECT_FALSE(
       accepts({.rows = 4096, .z = Encoding::kBF16, .z_ne = {128, kHeads, 4096, 1}, .arch = 86}));
-  auto other = sm86(4096);
-  other.arch = 89;
-  EXPECT_FALSE(accepts(other));
+  auto ada = Variant{.rows = 4096, .z_ne = {128, kHeads, 4096, 1}, .arch = 89};
+  EXPECT_EQ(accepts(ada), kg::CompiledFor(89));
+  auto turing = sm86(4096);
+  turing.arch = 75;
+  EXPECT_FALSE(accepts(turing));
 }
 
 TEST(GgmlLowerQwen38Test, GdnHistoryCapabilityUsesCheckedGeometry) {

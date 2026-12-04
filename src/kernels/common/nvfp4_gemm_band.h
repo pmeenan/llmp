@@ -12,7 +12,9 @@
 #define LLMP_KERNELS_COMMON_NVFP4_GEMM_BAND_H_
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
+#include <string_view>
 
 #include "execution/registry.h"
 #include "format/encoding.h"
@@ -53,6 +55,31 @@ constexpr std::uint64_t Nvfp4GemmMinRows(std::uint64_t outputs,
   return outputs >= kNvfp4GemmWideOutputs ? 4U : 5U;
 }
 
+#ifndef LLMP_BLOCK_SCALED_MMA_ARCHITECTURES
+#define LLMP_BLOCK_SCALED_MMA_ARCHITECTURES "121a-real"
+#endif
+
+// Whether a comma-separated CUDA_ARCHITECTURES list (e.g. "121a-real") carries
+// compiled SASS for `arch`. Mirrors the compiled-SASS check in capabilities.
+inline bool CompiledForBlockScaledMma(std::uint32_t arch) {
+  const std::string_view list = LLMP_BLOCK_SCALED_MMA_ARCHITECTURES;
+  std::size_t at = 0;
+  while (at < list.size()) {
+    const std::size_t comma = std::min(list.find(',', at), list.size());
+    const std::string_view entry = list.substr(at, comma - at);
+    std::uint32_t compiled = 0;
+    const auto [end, error] = std::from_chars(entry.data(), entry.data() + entry.size(), compiled);
+    if (error == std::errc{} && compiled != 0) {
+      const bool specific = end < entry.data() + entry.size() && *end == 'a';
+      if (specific ? arch == compiled : (arch / 10 == compiled / 10 && arch >= compiled)) {
+        return true;
+      }
+    }
+    at = comma + (comma < list.size() ? 1 : 0);
+  }
+  return false;
+}
+
 // Whether a declared W4A4 product of weight `w` at the query's rows is one
 // llmp.nvfp4.gemm.cutlass takes by its device, policy, band and weight (its
 // AcceptsNvfp4Gemm's weight-side conditions; the input side is any packed
@@ -60,8 +87,10 @@ constexpr std::uint64_t Nvfp4GemmMinRows(std::uint64_t outputs,
 // not a fused vector GLU, runs it.
 inline bool Nvfp4DeclaredGemmTakes(const execution::CapabilityQuery& q,
                                    const execution::OperandFormat& w) {
-  constexpr std::uint32_t kFeatures = execution::kFp4Mma | execution::kBlockScaledMma;
-  return q.arch >= 120 && (q.features & kFeatures) == kFeatures && q.policy.options &&
+  constexpr std::uint32_t kFeatures =
+      execution::kHwFp4 | execution::kBlockScaledMma | execution::kTma;
+  return CompiledForBlockScaledMma(q.arch) && (q.features & kFeatures) == kFeatures &&
+         q.policy.options &&
          std::ranges::contains(*q.policy.options, execution::kDeclaredFp4Inputs) &&
          w.encoding == format::Encoding::kNvfp4 &&
          (w.layout == format::Layout::kSplit || w.layout == format::Layout::kScaleAtoms) &&

@@ -52,8 +52,9 @@ target_sources(llmp_ggml_tensors PRIVATE kv_quant.cc kv_fp8.cc)
 # The module's capabilities (capabilities.h) and the lowering of planned IR
 # steps onto GGML graphs (lower.h).
 target_sources(llmp_ggml_tensors PRIVATE capabilities.cc lower.cc history_bounds.cc)
+set(cutlass_architectures "121a-real")
 set_source_files_properties(capabilities.cc PROPERTIES COMPILE_DEFINITIONS
-  "LLMP_GGML_CUDA_ARCHITECTURES=\"${architecture_text}\"")
+  "LLMP_GGML_CUDA_ARCHITECTURES=\"${architecture_text}\";LLMP_BLOCK_SCALED_MMA_ARCHITECTURES=\"${cutlass_architectures}\"")
 target_link_libraries(llmp_ggml_tensors PUBLIC llmp_base llmp_ggml_base llmp_execution
                                                  llmp_model llmp_planner llmp_components
                                                  llmp_step_common
@@ -146,7 +147,7 @@ if(LLMP_CUDA)
   add_library(llmp_ggml_cutlass STATIC moe_cutlass.cu mxfp8_cutlass.cu nvfp4_cutlass.cu)
   target_include_directories(llmp_ggml_cutlass PUBLIC "${PROJECT_SOURCE_DIR}/src")
   target_link_libraries(llmp_ggml_cutlass PRIVATE llmp_cutlass_headers)
-  set_target_properties(llmp_ggml_cutlass PROPERTIES CUDA_ARCHITECTURES 121a-real)
+  set_target_properties(llmp_ggml_cutlass PROPERTIES CUDA_ARCHITECTURES "${cutlass_architectures}")
   # 20012: __host__ __device__ on a defaulted constructor, which CUTLASS's
   # SM100 tile scheduler declares.
   target_compile_options(llmp_ggml_cutlass PRIVATE --expt-relaxed-constexpr

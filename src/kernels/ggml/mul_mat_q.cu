@@ -428,9 +428,9 @@ std::expected<QuantMulMatPath, KernelFailure> SelectMulMatQ(const LaunchContext&
     // (tokens <= 32) on chunked per-warp mul_mat_vec_q_moe so C1/C2/C4 decode
     // and verify share identical 32-thread K-reduction order.
     const std::int64_t tokens = node->ne[2];
-    const bool sparse_gb10_verify =
-        cc == GGML_CUDA_CC_DGX_SPARK && weights->ne[2] >= 32 && tokens <= 32;
-    if (sparse_gb10_verify ||
+    const bool sparse_blackwell_verify =
+        cc >= GGML_CUDA_CC_BLACKWELL && weights->ne[2] >= 32 && tokens <= 32;
+    if (sparse_blackwell_verify ||
         (tokens <= MMVQ_MAX_BATCH_SIZE && tokens <= get_mmvq_mmid_max_batch(weights->type, cc))) {
       return QuantMulMatPath::kVector;
     }

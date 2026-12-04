@@ -1330,7 +1330,7 @@ bool AcceptsRouted(const execution::CapabilityQuery& query) {
 // int indexing, and GroupedRouted's pairs an expert. A query without operands
 // cannot tell the expert count: the grouped product is offered only with them.
 bool AcceptsGrouped(const execution::CapabilityQuery& query) {
-  if (query.arch != 121 || !AcceptsRouted(query)) return false;
+  if ((query.features & execution::kF16Mma) == 0U || !AcceptsRouted(query)) return false;
   const auto at = [&](std::uint8_t id) -> const execution::OperandFormat* {
     const auto it = std::ranges::find(query.operands, id, &execution::OperandFormat::operand);
     return it == query.operands.end() ? nullptr : &*it;
@@ -1375,9 +1375,7 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
     return false;
   ir::MoeExpertsParams params{};
   std::memcpy(&params, query.params.data(), sizeof(params));
-  // The fused prefill MoE is offered on the GB10 only (sm_121), where its
-  // crossover against the products it replaces was measured (slice F8b).
-  if (prefill && query.arch != 121) return false;
+  if (prefill && (query.features & execution::kF16Mma) == 0U) return false;
   const std::uint64_t min_tokens = prefill ? kMoeCoopMaxTokens + 1U : 1U;
   const std::uint64_t max_tokens = prefill ? static_cast<std::uint64_t>(kMoeFusedMaxAssignments)
                                            : static_cast<std::uint64_t>(kMoeCoopMaxTokens);
@@ -1518,7 +1516,8 @@ bool AcceptsBias(const execution::CapabilityQuery& query) {
   const auto* x = operand(0);
   const auto* b = operand(1);
   const auto* y = operand(execution::kOutputOperand);
-  return query.arch >= 80 && x && b && y && packed(*x) && packed(*b) && packed(*y) &&
+  return (query.features & execution::kF16Mma) != 0U && x && b && y && packed(*x) && packed(*b) &&
+         packed(*y) &&
          x->ne == y->ne && x->ne[0] >= 1 && x->ne[0] <= kMaxDimension && x->ne[1] >= 1 &&
          x->ne[1] <= kMaxRows && x->ne[2] == 1 && x->ne[3] == 1 && b->ne[0] == x->ne[0] &&
          b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
@@ -1662,7 +1661,8 @@ GenericPackedDevices& GenericPacked() {
 template <int Count>
 bool AcceptsSibling(const execution::CapabilityQuery& q) {
   static_assert(Count == 2 || Count == 3);
-  if (q.arch < 80 || q.op != ir::Fused(ir::FusedKind::kPreparedProducts) || q.rows < 1 ||
+  if ((q.features & execution::kF16Mma) == 0U ||
+      q.op != ir::Fused(ir::FusedKind::kPreparedProducts) || q.rows < 1 ||
       q.rows > 16) {
     return false;
   }
@@ -3048,12 +3048,14 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Selec
       for (const auto& output : rate)
         for (const auto& rows : output)
           for (const auto count : rows)
-            if (capacity->arch < 80 || capacity->sms < 1 || count < capacity->sms ||
+            if ((execution::FeaturesForArch(capacity->arch) & execution::kF16Mma) == 0U ||
+                capacity->sms < 1 || count < capacity->sms ||
                 count > 32LL * capacity->sms || count % capacity->sms != 0)
               return std::unexpected("invalid GEMV co-resident count");
   }
   if (defaults) {
-    if (defaults->arch < 80 || defaults->sms < 1 ||
+    if ((execution::FeaturesForArch(defaults->arch) & execution::kF16Mma) == 0U ||
+        defaults->sms < 1 ||
         (capacity && (capacity->arch != defaults->arch || capacity->sms != defaults->sms)))
       return std::unexpected("inconsistent EXL3 device capacities");
     // Every rate/output must have the universally divisible128-wide tile.

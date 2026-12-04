@@ -10714,13 +10714,15 @@ TEST_F(GgmlExtOpsTest, FloatExpansionPredicateMatchesPinnedPhysicalRoute) {
               o.memory = llmp::execution::OperandMemory{};
               std::ranges::copy(t->nb, o.memory->nb.begin());
             }
+            const auto arch = static_cast<std::uint32_t>(ComputeCapability() / 10);
             const llmp::execution::CapabilityQuery query{
                 .op = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                 .operands = operands,
                 .rows = static_cast<std::uint64_t>(rows),
                 .k = static_cast<std::uint64_t>(k),
                 .n = static_cast<std::uint64_t>(n),
-                .arch = static_cast<std::uint32_t>(ComputeCapability() / 10)};
+                .arch = arch,
+                .features = llmp::execution::FeaturesForArch(arch)};
             EXPECT_EQ(kg::FloatProductUsesCublas(query), *physical == kg::MulMatPath::kCublas)
                 << "type " << type << " K " << k << " N " << n << " rows " << rows << " batches "
                 << batches;

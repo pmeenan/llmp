@@ -378,7 +378,6 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         4194240: "65535 grid blocks times 64 rows per tile",
         1048560: "65535 grid blocks times 16 columns per block",
         34359738352: "32-bit problem (2^31 - 1) times 16: padded rows times K bound of the NVFP4 GEMM",
-        86: "CUDA compute capability 8.6 (sm_86, the workstation's RTX 3080 Ti): GDN86's measured selections",
     },
     "src/kernels/ggml/conv2d_tiled.cu": {
         0x7f800000: "F32 infinity bit pattern: the bound of the NaN test on the magnitude bits",

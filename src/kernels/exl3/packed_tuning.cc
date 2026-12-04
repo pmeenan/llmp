@@ -11,6 +11,7 @@
 #include <span>
 #include <vector>
 
+#include "execution/registry.h"
 #include "kernels/exl3/upstream_gemv.h"
 namespace llmp::kernels::exl3 {
 namespace {
@@ -151,7 +152,8 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
                                                      bool multi, bool half_bit, bool row_tiles) {
   constexpr auto rates = kCompiledVariants;
   const auto* const rate = std::ranges::find(rates, Variant{bits, codebook, half_bit});
-  if (capacity.arch < 80 || capacity.sms < 1 ||
+  const auto features = execution::FeaturesForArch(capacity.arch);
+  if ((features & execution::kF16Mma) == 0U || capacity.sms < 1 ||
       (output != Output::kF16 && output != Output::kF32) || rate == rates.end() || rows < 1 ||
       rows > kMaxRows || k < 128 || n < 128 || k > kMaxDimension || n > kMaxDimension || k % 128 ||
       n % 128 ||
@@ -185,7 +187,7 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
   // the two stay bit-identical per matrix (component_runner_qwen2_exl3_gpu_test). Unlocked for
   // Ampere+ (sm_80+) after RTX 3080 Ti (sm_86) decode screening confirmed shape 2 wins 1.24x.
   int tile16 = 0;
-  if (capacity.arch >= 80) {
+  if ((features & execution::kF16Mma) != 0U) {
     constexpr int kMinColumnTiles = 16;
     constexpr int kWideTieColumnTiles = 24;
     // Wider tile (shape 4 = 16x16x512) on area tie with shape 3 (16x32x256):
@@ -239,8 +241,8 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
     if (kTileM[at] > 16 && (!row_tiles || rows <= kTileM[at] / 2)) continue;
     if (shape >= 8) {
       if (counts[at - 1] < 2 * capacity.sms) continue;
-      if (capacity.arch < 120) {
-        if (capacity.arch < 86 || shape != 9 || k < 4096 || n < 4096 ||
+      if ((features & execution::kHwFp4) == 0U) {
+        if ((features & execution::kF16Mma) == 0U || shape != 9 || k < 4096 || n < 4096 ||
             ((rows + 63) / 64) >= ((rows + 47) / 48)) {
           continue;
         }
@@ -302,7 +304,7 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
                                                            Output output, bool half_bit) {
   constexpr auto rates = kCompiledVariants;
   const auto* const rate = std::ranges::find(rates, Variant{bits, codebook, half_bit});
-  if (capacity.arch < 80 || capacity.sms < 1 ||
+  if ((execution::FeaturesForArch(capacity.arch) & execution::kF16Mma) == 0U || capacity.sms < 1 ||
       (output != Output::kF16 && output != Output::kF32) || rate == rates.end() || rows < 1 ||
       rows > 16 || k < kHadamardBlock || k > kMaxDimension || (k % kHadamardBlock) != 0 ||
       (ns.size() != 2 && ns.size() != 3)) {
@@ -433,7 +435,7 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
 bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int rows, int k, int n,
                         const GemvPlan& plan) {
   (void)rows;
-  if (arch < 120) return false;
+  if ((execution::FeaturesForArch(arch) & execution::kHwFp4) == 0U) return false;
   if (plan.config == 0) {
     // Decline narrow GEMV when it spills across multiple waves (blocks < n/32),
     // or on 4-bit mid-narrow outputs (512 <= n < 1024, e.g. 28 blocks on 48 SMs)
@@ -472,14 +474,16 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
     }
     return std::nullopt;
   }
+  const auto features = execution::FeaturesForArch(arch);
+  const bool has_hw_fp4 = (features & execution::kHwFp4) != 0U;
   if (upstream && !DeviceDeclinesGemv(arch, bits, rows, k, n, *upstream)) {
-    if (arch < 120 && upstream->config == 0 && n / GemvColumns(0) > narrow_coresident &&
+    if (!has_hw_fp4 && upstream->config == 0 && n / GemvColumns(0) > narrow_coresident &&
         wide_coresident > 0 && n / GemvColumns(1) <= wide_coresident) {
       return GemvPlan{.config = 1, .blocks = n / GemvColumns(1)};
     }
     return upstream;
   }
-  if (arch >= 120 && !half_bit && (bits == 2 || bits == 4) && k >= 8192 && (n % 512) != 0 &&
+  if (has_hw_fp4 && !half_bit && (bits == 2 || bits == 4) && k >= 8192 && (n % 512) != 0 &&
       wide_coresident > 0) {
     const int groups = n / GemvColumns(1);
     if (groups >= wide_coresident / 2 && groups <= wide_coresident) {
@@ -493,7 +497,7 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
   // (n < 4096, e.g. gemma-4-26b Q/K/V) stay on fused SiblingGemm/GEMM because
   // 2.5 bpw narrow GEMV leaves 12/32 lanes idle per load (LSTRIDE=20) and
   // splits fused Q/K/V launches.
-  if (arch >= 120 && half_bit && codebook == format::Codebook::kMul1 && bits >= 1 && bits <= 3 &&
+  if (has_hw_fp4 && half_bit && codebook == format::Codebook::kMul1 && bits >= 1 && bits <= 3 &&
       n >= 4096 && wide_coresident > 0) {
     const int groups = n / GemvColumns(1);
     if (groups >= wide_coresident / 2 && (groups <= wide_coresident || rows <= 2)) {
@@ -508,7 +512,7 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
   // in one wave and fills at least half the device. For M=1..2 decode with
   // k in (4096, 16384] (e.g. mistral-small-4, gemma-4-31b, qwen3.8-27b), also
   // route to wide GEMV to avoid exl3_gemm_kernel's 1-CTA/SM barrier stalls.
-  if (arch >= 120 && !half_bit && (bits == 2 || bits == 3) && wide_coresident > 0) {
+  if (has_hw_fp4 && !half_bit && (bits == 2 || bits == 3) && wide_coresident > 0) {
     const int groups = n / GemvColumns(1);
     if (k <= 4096 && groups >= wide_coresident / 2 && groups <= wide_coresident) {
       return GemvPlan{.config = 1, .blocks = groups};
@@ -520,7 +524,7 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
   // On Blackwell (sm_120+), 4-bit mul1 large decode products with n in [5120, 10240] and
   // max(k, n) >= 10240 (e.g. 17408x5120, 5120x10240) run faster on wide GEMV
   // (80-96 co-resident blocks) than on 48-block shape-3 GEMM across rows 1..4.
-  if (arch >= 120 && codebook == format::Codebook::kMul1 && !half_bit && bits == 4 &&
+  if (has_hw_fp4 && codebook == format::Codebook::kMul1 && !half_bit && bits == 4 &&
       std::max(k, n) >= 10240 && n >= 5120 && n <= 10240 && wide_coresident > 0) {
     const int groups = n / GemvColumns(1);
     const int blocks = std::min(groups, wide_coresident);

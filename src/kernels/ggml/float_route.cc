@@ -39,10 +39,9 @@ bool Mmf(const execution::OperandFormat& w, const execution::CapabilityQuery& q)
   const std::uint64_t size = 2;
   if (w.ne[0] % (32 * (4 / size)) || !AlignedRows(w, size) || w.ne[1] % 32 || q.rows > 16)
     return false;
-  // The supported NVIDIA builds contain sm_86 and/or sm_121[a] images;
-  // both have the pinned helper's Ampere MMA branch. CompiledFor below
-  // prevents treating an image for another architecture as evidence.
-  return q.arch >= 80 && CompiledFor(q.arch);
+  // Any device with F16 tensor cores has the pinned helper's Ampere MMA branch.
+  // CompiledFor below prevents treating an image for another architecture as evidence.
+  return (q.features & execution::kF16Mma) != 0U && CompiledFor(q.arch);
 }
 bool Mmvf(const execution::OperandFormat& w, const execution::CapabilityQuery& q) {
   const std::uint64_t size = w.encoding == Encoding::kF32 ? 4 : 2;
