@@ -5416,32 +5416,43 @@ bool TryLaunchAffineZpVec128Multi(const MultiArgs& a, const AffineDevice& device
   }
 }
 
-// W7B Fix 2A / W11B / W19B: single-launch M=2..4 direct-register 4-bit BF16-offset affine kernel.
-// Stages kM BF16-rounded rows in single-buffered SMEM (9/13.5/18 KiB uint4[kM][32][9], <= 24 KiB
-// for 4 CTAs/SM), loads each 256-bit weight chunk once per warp (1024 B contiguous burst),
-// unpacks each weight nibble once across all kM rows, and accumulates in registers with STACK:0.
-template <std::uint32_t kM, bool kGlu, bool kGrp32, std::uint32_t kOuts>
-__global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
+__device__ __forceinline__ float AffineSum8Bf16(uint4 v) {
+  const float s0 = __uint_as_float(v.x << 16U) + __uint_as_float(v.x & ~0xFFFFU);
+  const float s1 = __uint_as_float(v.y << 16U) + __uint_as_float(v.y & ~0xFFFFU);
+  const float s2 = __uint_as_float(v.z << 16U) + __uint_as_float(v.z & ~0xFFFFU);
+  const float s3 = __uint_as_float(v.w << 16U) + __uint_as_float(v.w & ~0xFFFFU);
+  return (s0 + s1) + (s2 + s3);
+}
+
+// W26A: single-launch M=2..4 direct-register 4-bit BF16-offset affine kernel.
+// Uses 8-lane sub-warps (512 weights/pass = 256 B contiguous weight burst, 0 tail on
+// K multiples of 512 like 2560/6144), double-buffered XOR-swizzled SMEM (8.5 KiB for
+// M=4 with precomputed x_sum), 1 sync/iter, dynamic kWarps (1/2/4) for small-N SM
+// saturation, and kOuts=1 to halve register pressure (6-8 CTAs/SM, STACK:0).
+template <std::uint32_t kM, bool kGlu, bool kGrp32, std::uint32_t kWarps>
+__global__ void __launch_bounds__(kWarps * 32U, (kGlu ? 4 : (kWarps == 2U ? 8 : 6)))
     AffineBf16OffsetMnVec256Kernel(const Args a) {
-  constexpr std::uint32_t kRows = kGlu ? (2U * kOuts) : kOuts;
+  constexpr std::uint32_t kSubWarpsPerWarp = 4U;
+  constexpr std::uint32_t kRowsPerCta = kWarps * kSubWarpsPerWarp;
+  constexpr std::uint32_t kRows = kGlu ? 2U : 1U;
   using Sb = AffineM1Sb<kGrp32>;
-  __shared__ uint4 x_smem[kM][32][9];
+  __shared__ uint4 x_smem[2][kM][8][8];
+  __shared__ float x_sum_smem[2][kM][16];
 
-  const std::uint32_t warp = threadIdx.x >> 5U;
-  const std::uint32_t lane = threadIdx.x & 31U;
-  const std::uint32_t out0 = ((blockIdx.x * kAffineM1Warps) + warp) * kOuts;
-  const bool active = out0 < a.outputs;
-  const std::uint32_t max_o = active ? (a.outputs - 1U - out0) : 0U;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t sub_id = tid >> 3U;
+  const std::uint32_t sub_lane = tid & 7U;
+  const std::uint32_t out = (blockIdx.x * kRowsPerCta) + sub_id;
+  const bool active = out < a.outputs;
 
-  // Compact base pointers (3 for plain, 6 for GLU) to keep REG <= 128 -> 4 CTAs/SM on GB10.
-  const std::uint32_t base_r0 = active ? (a.first + out0) : 0U;
+  const std::uint32_t base_r0 = active ? (a.first + out) : 0U;
   const std::uint8_t* const w0_base =
       a.w.data + (static_cast<std::uint64_t>(base_r0) * a.w.row_bytes);
   const std::uint8_t* const s0_base =
       a.w.scales + (static_cast<std::uint64_t>(base_r0) * a.w.scale_row_bytes);
   const std::uint8_t* const b0_base =
       a.w.biases + (static_cast<std::uint64_t>(base_r0) * a.w.scale_row_bytes);
-  const std::uint32_t base_r1 = (kGlu && active) ? (a.first2 + out0) : 0U;
+  const std::uint32_t base_r1 = (kGlu && active) ? (a.first2 + out) : 0U;
   const std::uint8_t* const w1_base =
       kGlu ? (a.w2.data + (static_cast<std::uint64_t>(base_r1) * a.w2.row_bytes)) : nullptr;
   const std::uint8_t* const s1_base =
@@ -5453,98 +5464,162 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
   const auto load_w = [&](std::uint32_t g, AffineVec256(&wc)[kRows], Sb(&sb)[kRows]) {
     const std::uint64_t code_off = static_cast<std::uint64_t>(g) << 5U;
     const std::uint64_t sb_off = static_cast<std::uint64_t>(g) << (kGrp32 ? 2U : 1U);
-#pragma unroll
-    for (std::uint32_t o = 0U; o < kOuts; ++o) {
-      const std::uint32_t ro = min(o, max_o);
-      const std::uint64_t woff0 = (static_cast<std::uint64_t>(ro) * a.w.row_bytes) + code_off;
-      const std::uint64_t soff0 = (static_cast<std::uint64_t>(ro) * a.w.scale_row_bytes) + sb_off;
-      wc[o] = LoadAffine256NoAlloc(w0_base + woff0);
+    wc[0] = LoadAffine256NoAlloc(w0_base + code_off);
+    if constexpr (kGrp32) {
+      sb[0].s = *reinterpret_cast<const std::uint32_t*>(s0_base + sb_off);
+      sb[0].b = *reinterpret_cast<const std::uint32_t*>(b0_base + sb_off);
+    } else {
+      const std::uint16_t s16 = *reinterpret_cast<const std::uint16_t*>(s0_base + sb_off);
+      const std::uint16_t b16 = *reinterpret_cast<const std::uint16_t*>(b0_base + sb_off);
+      sb[0].sb = static_cast<std::uint32_t>(s16) | (static_cast<std::uint32_t>(b16) << 16U);
+    }
+    if constexpr (kGlu) {
+      wc[1] = LoadAffine256NoAlloc(w1_base + code_off);
       if constexpr (kGrp32) {
-        sb[o].s = *reinterpret_cast<const std::uint32_t*>(s0_base + soff0);
-        sb[o].b = *reinterpret_cast<const std::uint32_t*>(b0_base + soff0);
+        sb[1].s = *reinterpret_cast<const std::uint32_t*>(s1_base + sb_off);
+        sb[1].b = *reinterpret_cast<const std::uint32_t*>(b1_base + sb_off);
       } else {
-        const std::uint16_t s16 = *reinterpret_cast<const std::uint16_t*>(s0_base + soff0);
-        const std::uint16_t b16 = *reinterpret_cast<const std::uint16_t*>(b0_base + soff0);
-        sb[o].sb = static_cast<std::uint32_t>(s16) | (static_cast<std::uint32_t>(b16) << 16U);
-      }
-      if constexpr (kGlu) {
-        const std::uint64_t woff1 = (static_cast<std::uint64_t>(ro) * a.w2.row_bytes) + code_off;
-        const std::uint64_t soff1 =
-            (static_cast<std::uint64_t>(ro) * a.w2.scale_row_bytes) + sb_off;
-        wc[kOuts + o] = LoadAffine256NoAlloc(w1_base + woff1);
-        if constexpr (kGrp32) {
-          sb[kOuts + o].s = *reinterpret_cast<const std::uint32_t*>(s1_base + soff1);
-          sb[kOuts + o].b = *reinterpret_cast<const std::uint32_t*>(b1_base + soff1);
-        } else {
-          const std::uint16_t s16 = *reinterpret_cast<const std::uint16_t*>(s1_base + soff1);
-          const std::uint16_t b16 = *reinterpret_cast<const std::uint16_t*>(b1_base + soff1);
-          sb[kOuts + o].sb =
-              static_cast<std::uint32_t>(s16) | (static_cast<std::uint32_t>(b16) << 16U);
-        }
+        const std::uint16_t s16 = *reinterpret_cast<const std::uint16_t*>(s1_base + sb_off);
+        const std::uint16_t b16 = *reinterpret_cast<const std::uint16_t*>(b1_base + sb_off);
+        sb[1].sb = static_cast<std::uint32_t>(s16) | (static_cast<std::uint32_t>(b16) << 16U);
       }
     }
   };
 
   const std::uint32_t num_grps = a.w.k >> 6U;
-  const std::uint32_t full_iters = num_grps >> 5U;
-  const std::uint32_t tail = num_grps & 31U;
+  const std::uint32_t full_iters = num_grps >> 3U;
+  const std::uint32_t tail = num_grps & 7U;
 
-  if (active && (full_iters != 0U || lane < tail) && (lane & 3U) == 0U) {
-    const std::uint64_t code_off = static_cast<std::uint64_t>(lane) << 5U;
-#pragma unroll
-    for (std::uint32_t o = 0U; o < kOuts; ++o) {
-      const std::uint32_t ro = min(o, max_o);
-      asm volatile("prefetch.global.L2 [%0];" ::"l"(
-          w0_base + (static_cast<std::uint64_t>(ro) * a.w.row_bytes) + code_off));
-      if constexpr (kGlu) {
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(
-            w1_base + (static_cast<std::uint64_t>(ro) * a.w2.row_bytes) + code_off));
+  if (active && (full_iters != 0U || sub_lane < tail) && (sub_lane & 3U) == 0U) {
+    const std::uint64_t code_off = static_cast<std::uint64_t>(sub_lane) << 5U;
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(w0_base + code_off));
+    if (sub_lane == 0U) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(s0_base));
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(b0_base));
+    }
+    if constexpr (kGlu) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(w1_base + code_off));
+      if (sub_lane == 0U) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(s1_base));
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(b1_base));
       }
     }
   }
   DecodePdlSync();
   AffineVec256 wc_cur[kRows];
   Sb sb_cur[kRows];
-  if (active && (full_iters != 0U || lane < tail)) {
-    load_w(lane, wc_cur, sb_cur);
+  if (active && (full_iters != 0U || sub_lane < tail)) {
+    load_w(sub_lane, wc_cur, sb_cur);
   }
 
-  const auto load_x_stage = [&](std::uint32_t base_grp, std::uint32_t valid_grps) {
+  const auto sync_cta = [&]() {
+    if constexpr (kWarps == 1U) {
+      __syncwarp();
+    } else {
+      __syncthreads();
+    }
+  };
+
+  const auto load_x_stage = [&](std::uint32_t buf, std::uint32_t base_grp,
+                                std::uint32_t valid_grps) {
+    if constexpr (kWarps == 4U) {
+      const std::uint32_t m_off = tid >> 6U;
+      const std::uint32_t idx = tid & 63U;
+      const std::uint32_t grp = idx >> 3U;
+      const std::uint32_t vec = idx & 7U;
 #pragma unroll
-    for (std::uint32_t m = 0U; m < kM; ++m) {
-      const auto* const x_base = reinterpret_cast<const float4*>(
-          a.x + (static_cast<std::uint64_t>(m) * a.x_stride) +
-          (static_cast<std::uint64_t>(base_grp) << 6U));
-#pragma unroll
-      for (std::uint32_t i = 0U; i < 2U; ++i) {
-        const std::uint32_t idx = threadIdx.x + (i * (kAffineM1Warps * 32U));
-        const std::uint32_t grp = idx >> 3U;
-        const std::uint32_t vec = idx & 7U;
-        if (grp < valid_grps) {
+      for (std::uint32_t m0 = 0U; m0 < kM; m0 += 2U) {
+        const std::uint32_t m = m0 + m_off;
+        float s8 = 0.0f;
+        if (m < kM && grp < valid_grps) {
+          const auto* const x_base = reinterpret_cast<const float4*>(
+              a.x + (static_cast<std::uint64_t>(m) * a.x_stride) +
+              (static_cast<std::uint64_t>(base_grp) << 6U));
           const float4 va = x_base[2U * idx];
           const float4 vb = x_base[(2U * idx) + 1U];
-          x_smem[m][grp][vec] = make_uint4(
-              decode::PackPair<__nv_bfloat16>(va.x, va.y),
-              decode::PackPair<__nv_bfloat16>(va.z, va.w),
-              decode::PackPair<__nv_bfloat16>(vb.x, vb.y),
-              decode::PackPair<__nv_bfloat16>(vb.z, vb.w));
+          const uint4 xv = make_uint4(decode::PackPair<__nv_bfloat16>(va.x, va.y),
+                                      decode::PackPair<__nv_bfloat16>(va.z, va.w),
+                                      decode::PackPair<__nv_bfloat16>(vb.x, vb.y),
+                                      decode::PackPair<__nv_bfloat16>(vb.z, vb.w));
+          x_smem[buf][m][grp][vec ^ grp] = xv;
+          s8 = AffineSum8Bf16(xv);
+        }
+        s8 += __shfl_xor_sync(0xFFFFFFFFU, s8, 1);
+        s8 += __shfl_xor_sync(0xFFFFFFFFU, s8, 2);
+        if (m < kM && grp < valid_grps && (vec & 3U) == 0U) {
+          x_sum_smem[buf][m][(grp << 1U) + (vec >> 2U)] = s8;
+        }
+      }
+    } else if constexpr (kWarps == 2U) {
+      const std::uint32_t idx = tid;
+      const std::uint32_t grp = idx >> 3U;
+      const std::uint32_t vec = idx & 7U;
+#pragma unroll
+      for (std::uint32_t m = 0U; m < kM; ++m) {
+        float s8 = 0.0f;
+        if (grp < valid_grps) {
+          const auto* const x_base = reinterpret_cast<const float4*>(
+              a.x + (static_cast<std::uint64_t>(m) * a.x_stride) +
+              (static_cast<std::uint64_t>(base_grp) << 6U));
+          const float4 va = x_base[2U * idx];
+          const float4 vb = x_base[(2U * idx) + 1U];
+          const uint4 xv = make_uint4(decode::PackPair<__nv_bfloat16>(va.x, va.y),
+                                      decode::PackPair<__nv_bfloat16>(va.z, va.w),
+                                      decode::PackPair<__nv_bfloat16>(vb.x, vb.y),
+                                      decode::PackPair<__nv_bfloat16>(vb.z, vb.w));
+          x_smem[buf][m][grp][vec ^ grp] = xv;
+          s8 = AffineSum8Bf16(xv);
+        }
+        s8 += __shfl_xor_sync(0xFFFFFFFFU, s8, 1);
+        s8 += __shfl_xor_sync(0xFFFFFFFFU, s8, 2);
+        if (grp < valid_grps && (vec & 3U) == 0U) {
+          x_sum_smem[buf][m][(grp << 1U) + (vec >> 2U)] = s8;
+        }
+      }
+    } else {
+#pragma unroll
+      for (std::uint32_t m = 0U; m < kM; ++m) {
+        const auto* const x_base = reinterpret_cast<const float4*>(
+            a.x + (static_cast<std::uint64_t>(m) * a.x_stride) +
+            (static_cast<std::uint64_t>(base_grp) << 6U));
+#pragma unroll
+        for (std::uint32_t h = 0U; h < 2U; ++h) {
+          const std::uint32_t idx = (h << 5U) + tid;
+          const std::uint32_t grp = idx >> 3U;
+          const std::uint32_t vec = idx & 7U;
+          float s8 = 0.0f;
+          if (grp < valid_grps) {
+            const float4 va = x_base[2U * idx];
+            const float4 vb = x_base[(2U * idx) + 1U];
+            const uint4 xv = make_uint4(decode::PackPair<__nv_bfloat16>(va.x, va.y),
+                                        decode::PackPair<__nv_bfloat16>(va.z, va.w),
+                                        decode::PackPair<__nv_bfloat16>(vb.x, vb.y),
+                                        decode::PackPair<__nv_bfloat16>(vb.z, vb.w));
+            x_smem[buf][m][grp][vec ^ grp] = xv;
+            s8 = AffineSum8Bf16(xv);
+          }
+          s8 += __shfl_xor_sync(0xFFFFFFFFU, s8, 1);
+          s8 += __shfl_xor_sync(0xFFFFFFFFU, s8, 2);
+          if (grp < valid_grps && (vec & 3U) == 0U) {
+            x_sum_smem[buf][m][(grp << 1U) + (vec >> 2U)] = s8;
+          }
         }
       }
     }
   };
 
-  const auto compute_half = [&](int q_base, bool hi, const AffineVec256(&wc)[kRows],
-                                const Sb(&sb)[kRows], float (&acc)[kM][kRows]) {
-    float sx[kM];
+  const auto compute_half = [&](std::uint32_t buf, int q_base, bool hi,
+                                const AffineVec256(&wc)[kRows], const Sb(&sb)[kRows],
+                                float (&acc)[kM][kRows]) {
     float qd[kM][kRows];
 #pragma unroll
     for (std::uint32_t m = 0U; m < kM; ++m) {
-      sx[m] = 0.0f;
 #pragma unroll
       for (std::uint32_t r = 0U; r < kRows; ++r) qd[m][r] = 0.0f;
     }
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
+      float2 p0[kRows], p1[kRows], p2[kRows], p3[kRows];
 #pragma unroll
       for (std::uint32_t r = 0U; r < kRows; ++r) {
         const uint4 wv = hi ? wc[r].hi : wc[r].lo;
@@ -5552,34 +5627,36 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
                                    : (q == 1) ? wv.y
                                    : (q == 2) ? wv.z
                                               : wv.w;
-        const float2 p0 = AffineUnpack2F16(word);
-        const float2 p1 = AffineUnpack2F16(word >> 4U);
-        const float2 p2 = AffineUnpack2F16(word >> 8U);
-        const float2 p3 = AffineUnpack2F16(word >> 12U);
+        p0[r] = AffineUnpack2F16(word);
+        p1[r] = AffineUnpack2F16(word >> 4U);
+        p2[r] = AffineUnpack2F16(word >> 8U);
+        p3[r] = AffineUnpack2F16(word >> 12U);
+      }
+      const std::uint32_t swz = (static_cast<std::uint32_t>(q_base + q)) ^ sub_lane;
 #pragma unroll
-        for (std::uint32_t m = 0U; m < kM; ++m) {
-          const uint4 xv = x_smem[m][lane][q_base + q];
-          const float4 xa = make_float4(
-              __uint_as_float(xv.x << 16U), __uint_as_float(xv.x & ~0xFFFFU),
-              __uint_as_float(xv.y << 16U), __uint_as_float(xv.y & ~0xFFFFU));
-          const float4 xb = make_float4(
-              __uint_as_float(xv.z << 16U), __uint_as_float(xv.z & ~0xFFFFU),
-              __uint_as_float(xv.w << 16U), __uint_as_float(xv.w & ~0xFFFFU));
-          if (r == 0U) {
-            sx[m] += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
-          }
-          float s0 = fmaf(p0.x, xa.x, 0.0f);
-          float s1 = fmaf(p0.y, xb.x, 0.0f);
-          s0 = fmaf(p1.x, xa.y, s0);
-          s1 = fmaf(p1.y, xb.y, s1);
-          s0 = fmaf(p2.x, xa.z, s0);
-          s1 = fmaf(p2.y, xb.z, s1);
-          s0 = fmaf(p3.x, xa.w, s0);
-          s1 = fmaf(p3.y, xb.w, s1);
+      for (std::uint32_t m = 0U; m < kM; ++m) {
+        const uint4 xv = x_smem[buf][m][sub_lane][swz];
+        const float4 xa = make_float4(
+            __uint_as_float(xv.x << 16U), __uint_as_float(xv.x & ~0xFFFFU),
+            __uint_as_float(xv.y << 16U), __uint_as_float(xv.y & ~0xFFFFU));
+        const float4 xb = make_float4(
+            __uint_as_float(xv.z << 16U), __uint_as_float(xv.z & ~0xFFFFU),
+            __uint_as_float(xv.w << 16U), __uint_as_float(xv.w & ~0xFFFFU));
+#pragma unroll
+        for (std::uint32_t r = 0U; r < kRows; ++r) {
+          float s0 = fmaf(p0[r].x, xa.x, 0.0f);
+          float s1 = fmaf(p0[r].y, xb.x, 0.0f);
+          s0 = fmaf(p1[r].x, xa.y, s0);
+          s1 = fmaf(p1[r].y, xb.y, s1);
+          s0 = fmaf(p2[r].x, xa.z, s0);
+          s1 = fmaf(p2[r].y, xb.z, s1);
+          s0 = fmaf(p3[r].x, xa.w, s0);
+          s1 = fmaf(p3[r].y, xb.w, s1);
           qd[m][r] += s0 + s1;
         }
       }
     }
+    const std::uint32_t sum_idx = (sub_lane << 1U) + (hi ? 1U : 0U);
 #pragma unroll
     for (std::uint32_t r = 0U; r < kRows; ++r) {
       float sv;
@@ -5593,7 +5670,7 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
       }
 #pragma unroll
       for (std::uint32_t m = 0U; m < kM; ++m) {
-        acc[m][r] = fmaf(sv, qd[m][r], fmaf(bv, sx[m], acc[m][r]));
+        acc[m][r] = fmaf(sv, qd[m][r], fmaf(bv, x_sum_smem[buf][m][sum_idx], acc[m][r]));
       }
     }
   };
@@ -5604,33 +5681,35 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
 #pragma unroll
     for (std::uint32_t r = 0U; r < kRows; ++r) acc[m][r] = 0.0f;
 
+  load_x_stage(0U, 0U, (full_iters != 0U) ? 8U : tail);
+  sync_cta();
   if (full_iters == 0U) {
-    load_x_stage(0U, tail);
-    __syncthreads();
-    if (active && lane < tail) {
-      compute_half(0, false, wc_cur, sb_cur, acc);
-      compute_half(4, true, wc_cur, sb_cur, acc);
+    if (active && sub_lane < tail) {
+      compute_half(0U, 0, false, wc_cur, sb_cur, acc);
+      compute_half(0U, 4, true, wc_cur, sb_cur, acc);
     }
   } else {
-    load_x_stage(0U, 32U);
-    __syncthreads();
+    std::uint32_t buf = 0U;
     for (std::uint32_t iter = 0U; iter < full_iters; ++iter) {
+      const std::uint32_t nxt_buf = buf ^ 1U;
+      const bool has_nxt = (iter + 1U < full_iters) || (tail != 0U);
       AffineVec256 wc_nxt[kRows];
       Sb sb_nxt[kRows];
-      const bool has_nxt = (iter + 1U < full_iters) || (tail != 0U);
       if (iter + 1U < full_iters) {
-        if (active) load_w(((iter + 1U) << 5U) + lane, wc_nxt, sb_nxt);
+        if (active) load_w(((iter + 1U) << 3U) + sub_lane, wc_nxt, sb_nxt);
       } else if (tail != 0U) {
-        if (active && lane < tail) load_w((full_iters << 5U) + lane, wc_nxt, sb_nxt);
-      }
-      if (active) {
-        compute_half(0, false, wc_cur, sb_cur, acc);
-        compute_half(4, true, wc_cur, sb_cur, acc);
+        if (active && sub_lane < tail) load_w((full_iters << 3U) + sub_lane, wc_nxt, sb_nxt);
       }
       if (has_nxt) {
-        __syncthreads();
-        load_x_stage((iter + 1U) << 5U, (iter + 1U < full_iters) ? 32U : tail);
-        __syncthreads();
+        load_x_stage(nxt_buf, (iter + 1U) << 3U, (iter + 1U < full_iters) ? 8U : tail);
+      }
+      if (active) {
+        compute_half(buf, 0, false, wc_cur, sb_cur, acc);
+        compute_half(buf, 4, true, wc_cur, sb_cur, acc);
+      }
+      if (has_nxt) {
+        sync_cta();
+        buf = nxt_buf;
 #pragma unroll
         for (std::uint32_t r = 0U; r < kRows; ++r) {
           wc_cur[r] = wc_nxt[r];
@@ -5638,42 +5717,32 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
         }
       }
     }
-    if (tail != 0U && active && lane < tail) {
-      compute_half(0, false, wc_cur, sb_cur, acc);
-      compute_half(4, true, wc_cur, sb_cur, acc);
+    if (tail != 0U && active && sub_lane < tail) {
+      compute_half(buf, 0, false, wc_cur, sb_cur, acc);
+      compute_half(buf, 4, true, wc_cur, sb_cur, acc);
     }
   }
   DecodePdlLc();
 
-  if (active) {
 #pragma unroll
-    for (std::uint32_t m = 0U; m < kM; ++m) {
+  for (std::uint32_t m = 0U; m < kM; ++m) {
 #pragma unroll
-      for (std::uint32_t r = 0U; r < kRows; ++r) {
-        acc[m][r] += __shfl_down_sync(0xFFFFFFFFU, acc[m][r], 16);
-        acc[m][r] += __shfl_down_sync(0xFFFFFFFFU, acc[m][r], 8);
-        acc[m][r] += __shfl_down_sync(0xFFFFFFFFU, acc[m][r], 4);
-        acc[m][r] += __shfl_down_sync(0xFFFFFFFFU, acc[m][r], 2);
-        acc[m][r] += __shfl_down_sync(0xFFFFFFFFU, acc[m][r], 1);
-      }
-      if (lane == 0U) {
-        const std::uint64_t y_row = static_cast<std::uint64_t>(m) * a.y_stride;
-        const std::uint64_t c_row = static_cast<std::uint64_t>(m) * a.c_stride;
-#pragma unroll
-        for (std::uint32_t i = 0U; i < kOuts; ++i) {
-          const std::uint32_t out = out0 + i;
-          if (out < a.outputs) {
-            if constexpr (kGlu) {
-              const float g = acc[m][i] * RowScale(a.w, a.first + out);
-              const float u = acc[m][kOuts + i] * RowScale(a.w2, a.first2 + out);
-              a.y[y_row + out] = Glu(a.glu, g, u, a.limit, a.up_limit);
-            } else {
-              float v = acc[m][i] * RowScale(a.w, a.first + out);
-              if (a.c != nullptr) v += a.c[c_row + out];
-              a.y[y_row + out] = v;
-            }
-          }
-        }
+    for (std::uint32_t r = 0U; r < kRows; ++r) {
+      acc[m][r] += __shfl_down_sync(0xFFFFFFFFU, acc[m][r], 4, 8);
+      acc[m][r] += __shfl_down_sync(0xFFFFFFFFU, acc[m][r], 2, 8);
+      acc[m][r] += __shfl_down_sync(0xFFFFFFFFU, acc[m][r], 1, 8);
+    }
+    if (active && sub_lane == 0U) {
+      const std::uint64_t y_row = static_cast<std::uint64_t>(m) * a.y_stride;
+      const std::uint64_t c_row = static_cast<std::uint64_t>(m) * a.c_stride;
+      if constexpr (kGlu) {
+        const float g = acc[m][0] * RowScale(a.w, a.first + out);
+        const float u = acc[m][1] * RowScale(a.w2, a.first2 + out);
+        a.y[y_row + out] = Glu(a.glu, g, u, a.limit, a.up_limit);
+      } else {
+        float v = acc[m][0] * RowScale(a.w, a.first + out);
+        if (a.c != nullptr) v += a.c[c_row + out];
+        a.y[y_row + out] = v;
       }
     }
   }
@@ -5699,24 +5768,27 @@ bool TryLaunchAffineBf16OffsetMn(const Args& a, Stream stream) {
   const bool use_g32 =
       AffineBf16OffsetM1G32Aligned(a.w) && (!kGlu || AffineBf16OffsetM1G32Aligned(a.w2));
   if (!use_g64 && !use_g32) return false;
-  constexpr std::uint32_t kOuts = kGlu ? 1U : 2U;
-  const std::uint32_t grid_x = Blocks(a.outputs, kAffineM1Warps * kOuts);
   const AffineDevice device = AffineDeviceOf();
-  // When N is too small to saturate all SMs at M >= 3 and K is long, defer to
-  // AffineQmmVec256Kernel's cluster split-K so all SMs stay busy.
-  if (a.rows >= 3U && device.mma && device.sms > 0 &&
-      grid_x < static_cast<std::uint32_t>(device.sms) && a.w.k >= 2048U) {
+  const auto sms = static_cast<std::uint32_t>(std::max(device.sms, 1));
+  const std::uint32_t grid16 = Blocks(a.outputs, 16U);
+  const std::uint32_t grid8 = Blocks(a.outputs, 8U);
+  // When N is too small to saturate all SMs with 4-warp CTAs and K is long, defer to
+  // AffineQmmVec256Kernel's cluster split-K (sm_90+) so all SMs stay busy without wave tails.
+  if (a.rows >= 3U && device.mma && device.arch >= 90 && grid16 < 2U * sms && a.w.k >= 1024U) {
     return false;
   }
-  const dim3 grid(grid_x);
   auto* const s = static_cast<cudaStream_t>(stream);
-  const auto run = [&]<std::uint32_t kM>() -> bool {
+  const auto launch_w = [&]<std::uint32_t kM, std::uint32_t kWarps>(std::uint32_t gx) -> bool {
     if (use_g64) {
-      return AffineLaunch<kAffineM1Warps * 32U>(
-          AffineBf16OffsetMnVec256Kernel<kM, kGlu, false, kOuts>, grid, 0U, s, 1U, a);
+      return AffineLaunch<kWarps * 32U>(AffineBf16OffsetMnVec256Kernel<kM, kGlu, false, kWarps>,
+                                        dim3(gx), 0U, s, 1U, a);
     }
-    return AffineLaunch<kAffineM1Warps * 32U>(AffineBf16OffsetMnVec256Kernel<kM, kGlu, true, kOuts>,
-                                              grid, 0U, s, 1U, a);
+    return AffineLaunch<kWarps * 32U>(AffineBf16OffsetMnVec256Kernel<kM, kGlu, true, kWarps>,
+                                      dim3(gx), 0U, s, 1U, a);
+  };
+  const auto run = [&]<std::uint32_t kM>() -> bool {
+    if (grid16 >= 6U * sms && a.w.k >= 1024U) return launch_w.template operator()<kM, 4U>(grid16);
+    return launch_w.template operator()<kM, 2U>(grid8);
   };
   if (a.rows == 2U) return run.template operator()<2U>();
   if (a.rows == 3U) return run.template operator()<3U>();
@@ -6137,12 +6209,13 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
 // W11B / W19B: single-launch M=2..4 direct-register multi-projection 4-bit BF16-offset
 // affine kernel (single-buffered BF16-rounded x in SMEM, 9/13.5/18 KiB <= 24 KiB for 4 CTAs/SM,
 // 1x weight unpack across kM rows, STACK:0).
-template <std::uint32_t kM, bool kGrp32, std::uint32_t kOuts>
-__global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
+template <std::uint32_t kM, bool kGrp32, std::uint32_t kWarps>
+__global__ void __launch_bounds__(kWarps * 32U, 6)
     AffineBf16OffsetMnVec256MultiKernel(const MultiArgs a) {
-  constexpr std::uint32_t kTileOut = kAffineM1Warps * kOuts;
+  constexpr std::uint32_t kTileOut = kWarps * 4U;
   using Sb = AffineM1Sb<kGrp32>;
-  __shared__ uint4 x_smem[kM][32][9];
+  __shared__ uint4 x_smem[2][kM][8][8];
+  __shared__ float x_sum_smem[2][kM][16];
 
   std::uint32_t tile_off[kMaxMultiProjs + 1];
   tile_off[0] = 0U;
@@ -6166,13 +6239,13 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
   const std::uint32_t outputs = a.outputs[proj];
   float* const y_base = a.y[proj];
   const std::uint64_t y_stride = a.y_stride[proj];
-  const std::uint32_t warp = threadIdx.x >> 5U;
-  const std::uint32_t lane = threadIdx.x & 31U;
-  const std::uint32_t n0 = ((tile_n - tile_off[proj]) * kTileOut) + (warp * kOuts);
-  const bool active = (n0 < outputs);
-  const std::uint32_t max_o = active ? (outputs - 1U - n0) : 0U;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t sub_id = tid >> 3U;
+  const std::uint32_t sub_lane = tid & 7U;
+  const std::uint32_t out = ((tile_n - tile_off[proj]) * kTileOut) + sub_id;
+  const bool active = (out < outputs);
 
-  const std::uint32_t base_r = active ? (first + n0) : 0U;
+  const std::uint32_t base_r = active ? (first + out) : 0U;
   const std::uint8_t* const w_base = p.data + (static_cast<std::uint64_t>(base_r) * p.row_bytes);
   const std::uint8_t* const s_base =
       p.scales + (static_cast<std::uint64_t>(base_r) * p.scale_row_bytes);
@@ -6180,199 +6253,202 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
       p.biases + (static_cast<std::uint64_t>(base_r) * p.scale_row_bytes);
 
   const std::uint32_t num_grps = p.k >> 6U;
-  const std::uint32_t full_iters = num_grps >> 5U;
-  const std::uint32_t tail = num_grps & 31U;
+  const std::uint32_t full_iters = num_grps >> 3U;
+  const std::uint32_t tail = num_grps & 7U;
 
   // Coherent scale/bias loads (no __ldg) so NVCC cannot hoist LDG.E.CONSTANT above ACQBULK (RE-069).
-  const auto load_w = [&](std::uint32_t g, AffineVec256(&wc)[kOuts], Sb(&sb)[kOuts]) {
+  const auto load_w = [&](std::uint32_t g, AffineVec256& wc, Sb& sb) {
     const std::uint64_t w_goff = static_cast<std::uint64_t>(g) << 5U;
-#pragma unroll
-    for (std::uint32_t r = 0U; r < kOuts; ++r) {
-      const std::uint32_t ro = min(r, max_o);
-      const std::uint64_t woff = (static_cast<std::uint64_t>(ro) * p.row_bytes) + w_goff;
-      const std::uint64_t soff = static_cast<std::uint64_t>(ro) * p.scale_row_bytes;
-      wc[r] = LoadAffine256NoAlloc(w_base + woff);
-      if constexpr (kGrp32) {
-        sb[r].s = reinterpret_cast<const std::uint32_t*>(s_base + soff)[g];
-        sb[r].b = reinterpret_cast<const std::uint32_t*>(b_base + soff)[g];
-      } else {
-        const std::uint32_t sv = reinterpret_cast<const std::uint16_t*>(s_base + soff)[g];
-        const std::uint32_t bv = reinterpret_cast<const std::uint16_t*>(b_base + soff)[g];
-        sb[r].sb = sv | (bv << 16U);
-      }
+    wc = LoadAffine256NoAlloc(w_base + w_goff);
+    if constexpr (kGrp32) {
+      sb.s = reinterpret_cast<const std::uint32_t*>(s_base)[g];
+      sb.b = reinterpret_cast<const std::uint32_t*>(b_base)[g];
+    } else {
+      const std::uint32_t sv = reinterpret_cast<const std::uint16_t*>(s_base)[g];
+      const std::uint32_t bv = reinterpret_cast<const std::uint16_t*>(b_base)[g];
+      sb.sb = sv | (bv << 16U);
     }
   };
 
-  if (active && (full_iters != 0U || lane < tail) && (lane & 3U) == 0U) {
-    const std::uint64_t w_goff = static_cast<std::uint64_t>(lane) << 5U;
-#pragma unroll
-    for (std::uint32_t r = 0U; r < kOuts; ++r) {
-      const std::uint32_t ro = min(r, max_o);
-      asm volatile("prefetch.global.L2 [%0];" ::"l"(
-          w_base + (static_cast<std::uint64_t>(ro) * p.row_bytes) + w_goff));
+  if (active && (full_iters != 0U || sub_lane < tail) && (sub_lane & 3U) == 0U) {
+    const std::uint64_t w_goff = static_cast<std::uint64_t>(sub_lane) << 5U;
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(w_base + w_goff));
+    if (sub_lane == 0U) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(s_base));
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(b_base));
     }
   }
   DecodePdlSync();
-  AffineVec256 wc_cur[kOuts];
-  Sb sb_cur[kOuts];
-  if (active && (full_iters != 0U || lane < tail)) {
-    load_w(lane, wc_cur, sb_cur);
+  AffineVec256 wc_cur;
+  Sb sb_cur;
+  if (active && (full_iters != 0U || sub_lane < tail)) {
+    load_w(sub_lane, wc_cur, sb_cur);
   }
 
-  const auto load_x_stage = [&](std::uint32_t base_grp, std::uint32_t valid_grps) {
+  const auto load_x_stage = [&](std::uint32_t buf, std::uint32_t base_grp,
+                                std::uint32_t valid_grps) {
+    if constexpr (kWarps == 4U) {
+      const std::uint32_t m_off = tid >> 6U;
+      const std::uint32_t idx = tid & 63U;
+      const std::uint32_t grp = idx >> 3U;
+      const std::uint32_t vec = idx & 7U;
 #pragma unroll
-    for (std::uint32_t m = 0U; m < kM; ++m) {
-      const auto* const x_base = reinterpret_cast<const float4*>(
-          a.x + (static_cast<std::uint64_t>(m) * a.x_stride) +
-          (static_cast<std::uint64_t>(base_grp) << 6U));
-#pragma unroll
-      for (std::uint32_t i = 0U; i < 2U; ++i) {
-        const std::uint32_t idx = threadIdx.x + (i * (kAffineM1Warps * 32U));
-        const std::uint32_t grp = idx >> 3U;
-        const std::uint32_t vec = idx & 7U;
-        if (grp < valid_grps) {
+      for (std::uint32_t m0 = 0U; m0 < kM; m0 += 2U) {
+        const std::uint32_t m = m0 + m_off;
+        float s8 = 0.0f;
+        if (m < kM && grp < valid_grps) {
+          const auto* const x_base = reinterpret_cast<const float4*>(
+              a.x + (static_cast<std::uint64_t>(m) * a.x_stride) +
+              (static_cast<std::uint64_t>(base_grp) << 6U));
           const float4 va = x_base[2U * idx];
           const float4 vb = x_base[(2U * idx) + 1U];
-          x_smem[m][grp][vec] = make_uint4(
-              decode::PackPair<__nv_bfloat16>(va.x, va.y),
-              decode::PackPair<__nv_bfloat16>(va.z, va.w),
-              decode::PackPair<__nv_bfloat16>(vb.x, vb.y),
-              decode::PackPair<__nv_bfloat16>(vb.z, vb.w));
+          const uint4 xv = make_uint4(decode::PackPair<__nv_bfloat16>(va.x, va.y),
+                                      decode::PackPair<__nv_bfloat16>(va.z, va.w),
+                                      decode::PackPair<__nv_bfloat16>(vb.x, vb.y),
+                                      decode::PackPair<__nv_bfloat16>(vb.z, vb.w));
+          x_smem[buf][m][grp][vec ^ grp] = xv;
+          s8 = AffineSum8Bf16(xv);
+        }
+        s8 += __shfl_xor_sync(0xFFFFFFFFU, s8, 1);
+        s8 += __shfl_xor_sync(0xFFFFFFFFU, s8, 2);
+        if (m < kM && grp < valid_grps && (vec & 3U) == 0U) {
+          x_sum_smem[buf][m][(grp << 1U) + (vec >> 2U)] = s8;
         }
       }
-    }
-  };
-
-  const auto compute_half = [&](int q_base, bool hi, const AffineVec256(&wc)[kOuts],
-                                const Sb(&sb)[kOuts], float (&acc)[kM][kOuts]) {
-    float sx[kM];
-    float qd[kM][kOuts];
-#pragma unroll
-    for (std::uint32_t m = 0U; m < kM; ++m) {
-      sx[m] = 0.0f;
-#pragma unroll
-      for (std::uint32_t r = 0U; r < kOuts; ++r) qd[m][r] = 0.0f;
-    }
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-#pragma unroll
-      for (std::uint32_t r = 0U; r < kOuts; ++r) {
-        const uint4 wv = hi ? wc[r].hi : wc[r].lo;
-        const std::uint32_t word = (q == 0)   ? wv.x
-                                   : (q == 1) ? wv.y
-                                   : (q == 2) ? wv.z
-                                              : wv.w;
-        const float2 p0 = AffineUnpack2F16(word);
-        const float2 p1 = AffineUnpack2F16(word >> 4U);
-        const float2 p2 = AffineUnpack2F16(word >> 8U);
-        const float2 p3 = AffineUnpack2F16(word >> 12U);
-#pragma unroll
-        for (std::uint32_t m = 0U; m < kM; ++m) {
-          const uint4 xv = x_smem[m][lane][q_base + q];
-          const float4 xa = make_float4(
-              __uint_as_float(xv.x << 16U), __uint_as_float(xv.x & ~0xFFFFU),
-              __uint_as_float(xv.y << 16U), __uint_as_float(xv.y & ~0xFFFFU));
-          const float4 xb = make_float4(
-              __uint_as_float(xv.z << 16U), __uint_as_float(xv.z & ~0xFFFFU),
-              __uint_as_float(xv.w << 16U), __uint_as_float(xv.w & ~0xFFFFU));
-          if (r == 0U) {
-            sx[m] += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
-          }
-          float s0 = fmaf(p0.x, xa.x, 0.0f);
-          float s1 = fmaf(p0.y, xb.x, 0.0f);
-          s0 = fmaf(p1.x, xa.y, s0);
-          s1 = fmaf(p1.y, xb.y, s1);
-          s0 = fmaf(p2.x, xa.z, s0);
-          s1 = fmaf(p2.y, xb.z, s1);
-          s0 = fmaf(p3.x, xa.w, s0);
-          s1 = fmaf(p3.y, xb.w, s1);
-          qd[m][r] += s0 + s1;
-        }
-      }
-    }
-#pragma unroll
-    for (std::uint32_t r = 0U; r < kOuts; ++r) {
-      float sv;
-      float bv;
-      if constexpr (kGrp32) {
-        sv = hi ? __uint_as_float(sb[r].s & ~0xFFFFU) : __uint_as_float(sb[r].s << 16U);
-        bv = hi ? __uint_as_float(sb[r].b & ~0xFFFFU) : __uint_as_float(sb[r].b << 16U);
-      } else {
-        sv = __uint_as_float(sb[r].sb << 16U);
-        bv = __uint_as_float(sb[r].sb & ~0xFFFFU);
-      }
+    } else {
+      const std::uint32_t idx = tid;
+      const std::uint32_t grp = idx >> 3U;
+      const std::uint32_t vec = idx & 7U;
 #pragma unroll
       for (std::uint32_t m = 0U; m < kM; ++m) {
-        acc[m][r] = fmaf(sv, qd[m][r], fmaf(bv, sx[m], acc[m][r]));
+        float s8 = 0.0f;
+        if (grp < valid_grps) {
+          const auto* const x_base = reinterpret_cast<const float4*>(
+              a.x + (static_cast<std::uint64_t>(m) * a.x_stride) +
+              (static_cast<std::uint64_t>(base_grp) << 6U));
+          const float4 va = x_base[2U * idx];
+          const float4 vb = x_base[(2U * idx) + 1U];
+          const uint4 xv = make_uint4(decode::PackPair<__nv_bfloat16>(va.x, va.y),
+                                      decode::PackPair<__nv_bfloat16>(va.z, va.w),
+                                      decode::PackPair<__nv_bfloat16>(vb.x, vb.y),
+                                      decode::PackPair<__nv_bfloat16>(vb.z, vb.w));
+          x_smem[buf][m][grp][vec ^ grp] = xv;
+          s8 = AffineSum8Bf16(xv);
+        }
+        s8 += __shfl_xor_sync(0xFFFFFFFFU, s8, 1);
+        s8 += __shfl_xor_sync(0xFFFFFFFFU, s8, 2);
+        if (grp < valid_grps && (vec & 3U) == 0U) {
+          x_sum_smem[buf][m][(grp << 1U) + (vec >> 2U)] = s8;
+        }
       }
     }
   };
 
-  float acc[kM][kOuts];
+  const auto compute_half = [&](std::uint32_t buf, int q_base, bool hi, const AffineVec256& wc,
+                                const Sb& sb, float (&acc)[kM]) {
+    float qd[kM];
 #pragma unroll
-  for (std::uint32_t m = 0U; m < kM; ++m)
+    for (std::uint32_t m = 0U; m < kM; ++m) qd[m] = 0.0f;
+    const uint4 wv = hi ? wc.hi : wc.lo;
 #pragma unroll
-    for (std::uint32_t r = 0U; r < kOuts; ++r) acc[m][r] = 0.0f;
+    for (int q = 0; q < 4; ++q) {
+      const std::uint32_t word = (q == 0)   ? wv.x
+                                 : (q == 1) ? wv.y
+                                 : (q == 2) ? wv.z
+                                            : wv.w;
+      const float2 p0 = AffineUnpack2F16(word);
+      const float2 p1 = AffineUnpack2F16(word >> 4U);
+      const float2 p2 = AffineUnpack2F16(word >> 8U);
+      const float2 p3 = AffineUnpack2F16(word >> 12U);
+      const std::uint32_t swz = (static_cast<std::uint32_t>(q_base + q)) ^ sub_lane;
+#pragma unroll
+      for (std::uint32_t m = 0U; m < kM; ++m) {
+        const uint4 xv = x_smem[buf][m][sub_lane][swz];
+        const float4 xa = make_float4(
+            __uint_as_float(xv.x << 16U), __uint_as_float(xv.x & ~0xFFFFU),
+            __uint_as_float(xv.y << 16U), __uint_as_float(xv.y & ~0xFFFFU));
+        const float4 xb = make_float4(
+            __uint_as_float(xv.z << 16U), __uint_as_float(xv.z & ~0xFFFFU),
+            __uint_as_float(xv.w << 16U), __uint_as_float(xv.w & ~0xFFFFU));
+        float s0 = fmaf(p0.x, xa.x, 0.0f);
+        float s1 = fmaf(p0.y, xb.x, 0.0f);
+        s0 = fmaf(p1.x, xa.y, s0);
+        s1 = fmaf(p1.y, xb.y, s1);
+        s0 = fmaf(p2.x, xa.z, s0);
+        s1 = fmaf(p2.y, xb.z, s1);
+        s0 = fmaf(p3.x, xa.w, s0);
+        s1 = fmaf(p3.y, xb.w, s1);
+        qd[m] += s0 + s1;
+      }
+    }
+    const std::uint32_t sum_idx = (sub_lane << 1U) + (hi ? 1U : 0U);
+    float sv;
+    float bv;
+    if constexpr (kGrp32) {
+      sv = hi ? __uint_as_float(sb.s & ~0xFFFFU) : __uint_as_float(sb.s << 16U);
+      bv = hi ? __uint_as_float(sb.b & ~0xFFFFU) : __uint_as_float(sb.b << 16U);
+    } else {
+      sv = __uint_as_float(sb.sb << 16U);
+      bv = __uint_as_float(sb.sb & ~0xFFFFU);
+    }
+#pragma unroll
+    for (std::uint32_t m = 0U; m < kM; ++m) {
+      acc[m] = fmaf(sv, qd[m], fmaf(bv, x_sum_smem[buf][m][sum_idx], acc[m]));
+    }
+  };
 
+  float acc[kM];
+#pragma unroll
+  for (std::uint32_t m = 0U; m < kM; ++m) acc[m] = 0.0f;
+
+  load_x_stage(0U, 0U, (full_iters != 0U) ? 8U : tail);
+  __syncthreads();
   if (full_iters == 0U) {
-    load_x_stage(0U, tail);
-    __syncthreads();
-    if (active && lane < tail) {
-      compute_half(0, false, wc_cur, sb_cur, acc);
-      compute_half(4, true, wc_cur, sb_cur, acc);
+    if (active && sub_lane < tail) {
+      compute_half(0U, 0, false, wc_cur, sb_cur, acc);
+      compute_half(0U, 4, true, wc_cur, sb_cur, acc);
     }
   } else {
-    load_x_stage(0U, 32U);
-    __syncthreads();
+    std::uint32_t buf = 0U;
     for (std::uint32_t iter = 0U; iter < full_iters; ++iter) {
-      AffineVec256 wc_nxt[kOuts];
-      Sb sb_nxt[kOuts];
+      const std::uint32_t nxt_buf = buf ^ 1U;
       const bool has_nxt = (iter + 1U < full_iters) || (tail != 0U);
+      AffineVec256 wc_nxt;
+      Sb sb_nxt;
       if (iter + 1U < full_iters) {
-        if (active) load_w(((iter + 1U) << 5U) + lane, wc_nxt, sb_nxt);
+        if (active) load_w(((iter + 1U) << 3U) + sub_lane, wc_nxt, sb_nxt);
       } else if (tail != 0U) {
-        if (active && lane < tail) load_w((full_iters << 5U) + lane, wc_nxt, sb_nxt);
+        if (active && sub_lane < tail) load_w((full_iters << 3U) + sub_lane, wc_nxt, sb_nxt);
+      }
+      if (has_nxt) {
+        load_x_stage(nxt_buf, (iter + 1U) << 3U, (iter + 1U < full_iters) ? 8U : tail);
       }
       if (active) {
-        compute_half(0, false, wc_cur, sb_cur, acc);
-        compute_half(4, true, wc_cur, sb_cur, acc);
+        compute_half(buf, 0, false, wc_cur, sb_cur, acc);
+        compute_half(buf, 4, true, wc_cur, sb_cur, acc);
       }
       if (has_nxt) {
         __syncthreads();
-        load_x_stage((iter + 1U) << 5U, (iter + 1U < full_iters) ? 32U : tail);
-        __syncthreads();
-#pragma unroll
-        for (std::uint32_t r = 0U; r < kOuts; ++r) {
-          wc_cur[r] = wc_nxt[r];
-          sb_cur[r] = sb_nxt[r];
-        }
+        buf = nxt_buf;
+        wc_cur = wc_nxt;
+        sb_cur = sb_nxt;
       }
     }
-    if (tail != 0U && active && lane < tail) {
-      compute_half(0, false, wc_cur, sb_cur, acc);
-      compute_half(4, true, wc_cur, sb_cur, acc);
+    if (tail != 0U && active && sub_lane < tail) {
+      compute_half(buf, 0, false, wc_cur, sb_cur, acc);
+      compute_half(buf, 4, true, wc_cur, sb_cur, acc);
     }
   }
   DecodePdlLc();
 
-  if (!active) return;
 #pragma unroll
   for (std::uint32_t m = 0U; m < kM; ++m) {
-#pragma unroll
-    for (std::uint32_t r = 0U; r < kOuts; ++r) {
-      acc[m][r] += __shfl_down_sync(0xFFFFFFFFU, acc[m][r], 16);
-      acc[m][r] += __shfl_down_sync(0xFFFFFFFFU, acc[m][r], 8);
-      acc[m][r] += __shfl_down_sync(0xFFFFFFFFU, acc[m][r], 4);
-      acc[m][r] += __shfl_down_sync(0xFFFFFFFFU, acc[m][r], 2);
-      acc[m][r] += __shfl_down_sync(0xFFFFFFFFU, acc[m][r], 1);
-    }
-    if (lane == 0U) {
+    acc[m] += __shfl_down_sync(0xFFFFFFFFU, acc[m], 4, 8);
+    acc[m] += __shfl_down_sync(0xFFFFFFFFU, acc[m], 2, 8);
+    acc[m] += __shfl_down_sync(0xFFFFFFFFU, acc[m], 1, 8);
+    if (active && sub_lane == 0U) {
       const std::uint64_t y_row = static_cast<std::uint64_t>(m) * y_stride;
-#pragma unroll
-      for (std::uint32_t r = 0U; r < kOuts; ++r) {
-        const std::uint32_t n = n0 + r;
-        if (n < outputs) y_base[y_row + n] = acc[m][r] * RowScale(p, first + n);
-      }
+      y_base[y_row + out] = acc[m] * RowScale(p, first + out);
     }
   }
 }
@@ -6396,19 +6472,30 @@ bool TryLaunchAffineBf16OffsetMnMulti(const MultiArgs& a, cudaStream_t s) {
   if (total_outputs == 0U || (!all_g64 && !all_g32)) {
     return false;
   }
-  constexpr std::uint32_t kOuts = 2U;
-  constexpr std::uint32_t kTileOut = kAffineM1Warps * kOuts;
-  std::uint32_t total_tiles = 0U;
+  const AffineDevice device = AffineDeviceOf();
+  const auto sms = static_cast<std::uint32_t>(std::max(device.sms, 1));
+  std::uint32_t total_tiles16 = 0U;
+  std::uint32_t total_tiles8 = 0U;
   for (std::uint32_t i = 0U; i < a.num_projs; ++i) {
-    total_tiles += (a.outputs[i] + kTileOut - 1U) / kTileOut;
+    total_tiles16 += (a.outputs[i] + 15U) / 16U;
+    total_tiles8 += (a.outputs[i] + 7U) / 8U;
   }
+  const bool use_w4 = (total_tiles16 >= 6U * sms);
   const auto run = [&]<std::uint32_t kM>() -> bool {
-    if (all_g64) {
-      return AffineLaunch<kAffineM1Warps * 32U>(AffineBf16OffsetMnVec256MultiKernel<kM, false, kOuts>,
-                                                dim3(total_tiles), 0U, s, 1U, a);
+    if (use_w4) {
+      if (all_g64) {
+        return AffineLaunch<128U>(AffineBf16OffsetMnVec256MultiKernel<kM, false, 4U>,
+                                  dim3(total_tiles16), 0U, s, 1U, a);
+      }
+      return AffineLaunch<128U>(AffineBf16OffsetMnVec256MultiKernel<kM, true, 4U>,
+                                dim3(total_tiles16), 0U, s, 1U, a);
     }
-    return AffineLaunch<kAffineM1Warps * 32U>(AffineBf16OffsetMnVec256MultiKernel<kM, true, kOuts>,
-                                              dim3(total_tiles), 0U, s, 1U, a);
+    if (all_g64) {
+      return AffineLaunch<64U>(AffineBf16OffsetMnVec256MultiKernel<kM, false, 2U>,
+                               dim3(total_tiles8), 0U, s, 1U, a);
+    }
+    return AffineLaunch<64U>(AffineBf16OffsetMnVec256MultiKernel<kM, true, 2U>, dim3(total_tiles8),
+                             0U, s, 1U, a);
   };
   if (a.rows == 2U) return run.template operator()<2U>();
   if (a.rows == 3U) return run.template operator()<3U>();
@@ -6570,13 +6657,12 @@ __global__ void __launch_bounds__(kSub16 ? 256 : 128, 2) AffineBf16IoVecKernel(c
   }
 }
 
-// W12A: 32-byte L1::no_allocate.L2::256B split-K BF16-I/O vector kernel for
+// W12A / W26A: 32-byte L1::no_allocate.L2::256B split-K BF16-I/O vector kernel for
 // long-K small-N projections (e.g. hc_down K=10240, N=320 -> 320 CTAs x 4 warps
-// = 26.7 warps/SM, zero wave tail). Unpacks each 4-bit code word once and reuses
-// the unpacked values across all kMaxRows. Bit-exact row-invariant across kMaxRows.
+// = 26.7 warps/SM, zero wave tail). Uses AffineUnpack2F16 + 1-stage software
+// pipelining + coherent scale/bias loads (0 PDL hazards). Bit-exact row-invariant.
 template <bool kGrp32, bool kBf16Out, int kMaxRows>
 __global__ void __launch_bounds__(128, 4) AffineBf16IoVec256SplitKKernel(const Args a) {
-  DecodePdlSync();
   const std::uint32_t out = blockIdx.x;
   if (out >= a.outputs) {
     DecodePdlLc();
@@ -6595,136 +6681,107 @@ __global__ void __launch_bounds__(128, 4) AffineBf16IoVec256SplitKKernel(const A
   const auto* const x_base = static_cast<const __nv_bfloat16*>(a.x_bf16);
   const std::uint32_t groups64 = a.w.k >> 6U;
 
+  if (tid < groups64 && (tid & 3U) == 0U) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(w_row + (static_cast<std::uint64_t>(tid) << 5U)));
+  }
+  if (tid == 0U && groups64 != 0U) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(s_row));
+    if (b_row != nullptr) asm volatile("prefetch.global.L2 [%0];" ::"l"(b_row));
+  }
+  DecodePdlSync();
+
+  auto load_chunk = [&](std::uint32_t g, AffineVec256& wc, std::uint32_t& s_bits,
+                        std::uint32_t& b_bits) {
+    wc = LoadAffine256NoAlloc(w_row + (static_cast<std::uint64_t>(g) << 5U));
+    if constexpr (kGrp32) {
+      s_bits = reinterpret_cast<const std::uint32_t*>(s_row)[g];
+      b_bits = (b_row != nullptr) ? reinterpret_cast<const std::uint32_t*>(b_row)[g] : 0U;
+    } else {
+      s_bits = reinterpret_cast<const std::uint16_t*>(s_row)[g];
+      b_bits = (b_row != nullptr) ? reinterpret_cast<const std::uint16_t*>(b_row)[g] : 0U;
+    }
+  };
+
+  auto accum_half = [&](uint4 wv, std::uint32_t k_off, float sc, float bi,
+                        float (&acc)[kMaxRows]) {
+    float sx[kMaxRows], qd[kMaxRows];
+#pragma unroll
+    for (int r = 0; r < kMaxRows; ++r) {
+      sx[r] = 0.0f;
+      qd[r] = 0.0f;
+    }
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const std::uint32_t word = (q == 0)   ? wv.x
+                                 : (q == 1) ? wv.y
+                                 : (q == 2) ? wv.z
+                                            : wv.w;
+      const float2 p0 = AffineUnpack2F16(word);
+      const float2 p1 = AffineUnpack2F16(word >> 4U);
+      const float2 p2 = AffineUnpack2F16(word >> 8U);
+      const float2 p3 = AffineUnpack2F16(word >> 12U);
+#pragma unroll
+      for (int r = 0; r < kMaxRows; ++r) {
+        if (static_cast<std::uint32_t>(r) < a.rows) {
+          const uint4 xv = *reinterpret_cast<const uint4*>(
+              x_base + (static_cast<std::uint64_t>(r) * a.x_stride) + k_off + (q * 8U));
+          const float4 xa = make_float4(
+              __uint_as_float(xv.x << 16U), __uint_as_float(xv.x & ~0xFFFFU),
+              __uint_as_float(xv.y << 16U), __uint_as_float(xv.y & ~0xFFFFU));
+          const float4 xb = make_float4(
+              __uint_as_float(xv.z << 16U), __uint_as_float(xv.z & ~0xFFFFU),
+              __uint_as_float(xv.w << 16U), __uint_as_float(xv.w & ~0xFFFFU));
+          sx[r] += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+          float s0 = fmaf(p0.x, xa.x, 0.0f);
+          float s1 = fmaf(p0.y, xb.x, 0.0f);
+          s0 = fmaf(p1.x, xa.y, s0);
+          s1 = fmaf(p1.y, xb.y, s1);
+          s0 = fmaf(p2.x, xa.z, s0);
+          s1 = fmaf(p2.y, xb.z, s1);
+          s0 = fmaf(p3.x, xa.w, s0);
+          s1 = fmaf(p3.y, xb.w, s1);
+          qd[r] += s0 + s1;
+        }
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < kMaxRows; ++r) {
+      if (static_cast<std::uint32_t>(r) < a.rows) {
+        acc[r] = fmaf(sc, qd[r], fmaf(bi, sx[r], acc[r]));
+      }
+    }
+  };
+
   float acc[kMaxRows];
 #pragma unroll
   for (int r = 0; r < kMaxRows; ++r) acc[r] = 0.0f;
 
-  auto unpack_q8 = [](std::uint32_t word, float (&qf)[8]) {
-    qf[0] = static_cast<float>(word & 15U);
-    qf[1] = static_cast<float>((word >> 4U) & 15U);
-    qf[2] = static_cast<float>((word >> 8U) & 15U);
-    qf[3] = static_cast<float>((word >> 12U) & 15U);
-    qf[4] = static_cast<float>((word >> 16U) & 15U);
-    qf[5] = static_cast<float>((word >> 20U) & 15U);
-    qf[6] = static_cast<float>((word >> 24U) & 15U);
-    qf[7] = static_cast<float>((word >> 28U) & 15U);
-  };
-  auto dot8_qf = [](const float (&qf)[8], uint4 xv, float& qd, float& sx) {
-    const float x0 = __uint_as_float(xv.x << 16U);
-    const float x1 = __uint_as_float(xv.x & ~0xFFFFU);
-    const float x2 = __uint_as_float(xv.y << 16U);
-    const float x3 = __uint_as_float(xv.y & ~0xFFFFU);
-    const float x4 = __uint_as_float(xv.z << 16U);
-    const float x5 = __uint_as_float(xv.z & ~0xFFFFU);
-    const float x6 = __uint_as_float(xv.w << 16U);
-    const float x7 = __uint_as_float(xv.w & ~0xFFFFU);
-    sx += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
-    qd = fmaf(x0, qf[0],
-              fmaf(x1, qf[1],
-                   fmaf(x2, qf[2],
-                        fmaf(x3, qf[3],
-                             fmaf(x4, qf[4], fmaf(x5, qf[5], fmaf(x6, qf[6], fmaf(x7, qf[7], qd))))))));
-  };
+  AffineVec256 wc_cur;
+  std::uint32_t s_cur = 0U, b_cur = 0U;
+  if (tid < groups64) load_chunk(tid, wc_cur, s_cur, b_cur);
 
   for (std::uint32_t g = tid; g < groups64; g += 128U) {
-    const AffineVec256 wc = LoadAffine256NoAlloc(w_row + (static_cast<std::uint64_t>(g) << 5U));
-    std::uint32_t s_bits = 0U;
-    std::uint32_t b_bits = 0U;
-    if constexpr (kGrp32) {
-      s_bits = __ldg(reinterpret_cast<const std::uint32_t*>(s_row) + g);
-      b_bits = (b_row != nullptr) ? __ldg(reinterpret_cast<const std::uint32_t*>(b_row) + g) : 0U;
-    } else {
-      s_bits = __ldg(reinterpret_cast<const std::uint16_t*>(s_row) + g);
-      b_bits = (b_row != nullptr) ? __ldg(reinterpret_cast<const std::uint16_t*>(b_row) + g) : 0U;
-    }
+    AffineVec256 wc_nxt;
+    std::uint32_t s_nxt = 0U, b_nxt = 0U;
+    const std::uint32_t g_nxt = g + 128U;
+    if (g_nxt < groups64) load_chunk(g_nxt, wc_nxt, s_nxt, b_nxt);
+
     const std::uint32_t k_off = g << 6U;
     if constexpr (kGrp32) {
-      float sx0[kMaxRows], qd0[kMaxRows];
-#pragma unroll
-      for (int r = 0; r < kMaxRows; ++r) {
-        sx0[r] = 0.0f;
-        qd0[r] = 0.0f;
-      }
-      const std::uint32_t lo_words[4] = {wc.lo.x, wc.lo.y, wc.lo.z, wc.lo.w};
-#pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        float qf[8];
-        unpack_q8(lo_words[q], qf);
-#pragma unroll
-        for (int r = 0; r < kMaxRows; ++r) {
-          if (static_cast<std::uint32_t>(r) < a.rows) {
-            const uint4 xv = *reinterpret_cast<const uint4*>(
-                x_base + (static_cast<std::uint64_t>(r) * a.x_stride) + k_off + (q * 8U));
-            dot8_qf(qf, xv, qd0[r], sx0[r]);
-          }
-        }
-      }
-      const float sc0 = __uint_as_float(s_bits << 16U);
-      const float bi0 = __uint_as_float(b_bits << 16U);
-#pragma unroll
-      for (int r = 0; r < kMaxRows; ++r) {
-        if (static_cast<std::uint32_t>(r) < a.rows) {
-          acc[r] = fmaf(sc0, qd0[r], fmaf(bi0, sx0[r], acc[r]));
-        }
-      }
-      float sx1[kMaxRows], qd1[kMaxRows];
-#pragma unroll
-      for (int r = 0; r < kMaxRows; ++r) {
-        sx1[r] = 0.0f;
-        qd1[r] = 0.0f;
-      }
-      const std::uint32_t hi_words[4] = {wc.hi.x, wc.hi.y, wc.hi.z, wc.hi.w};
-#pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        float qf[8];
-        unpack_q8(hi_words[q], qf);
-#pragma unroll
-        for (int r = 0; r < kMaxRows; ++r) {
-          if (static_cast<std::uint32_t>(r) < a.rows) {
-            const uint4 xv = *reinterpret_cast<const uint4*>(
-                x_base + (static_cast<std::uint64_t>(r) * a.x_stride) + k_off + 32U + (q * 8U));
-            dot8_qf(qf, xv, qd1[r], sx1[r]);
-          }
-        }
-      }
-      const float sc1 = __uint_as_float(s_bits & ~0xFFFFU);
-      const float bi1 = __uint_as_float(b_bits & ~0xFFFFU);
-#pragma unroll
-      for (int r = 0; r < kMaxRows; ++r) {
-        if (static_cast<std::uint32_t>(r) < a.rows) {
-          acc[r] = fmaf(sc1, qd1[r], fmaf(bi1, sx1[r], acc[r]));
-        }
-      }
+      accum_half(wc_cur.lo, k_off, __uint_as_float(s_cur << 16U), __uint_as_float(b_cur << 16U),
+                 acc);
+      accum_half(wc_cur.hi, k_off + 32U, __uint_as_float(s_cur & ~0xFFFFU),
+                 __uint_as_float(b_cur & ~0xFFFFU), acc);
     } else {
-      float sx[kMaxRows], qd[kMaxRows];
-#pragma unroll
-      for (int r = 0; r < kMaxRows; ++r) {
-        sx[r] = 0.0f;
-        qd[r] = 0.0f;
-      }
-      const std::uint32_t words[8] = {wc.lo.x, wc.lo.y, wc.lo.z, wc.lo.w,
-                                      wc.hi.x, wc.hi.y, wc.hi.z, wc.hi.w};
-#pragma unroll
-      for (int q = 0; q < 8; ++q) {
-        float qf[8];
-        unpack_q8(words[q], qf);
-#pragma unroll
-        for (int r = 0; r < kMaxRows; ++r) {
-          if (static_cast<std::uint32_t>(r) < a.rows) {
-            const uint4 xv = *reinterpret_cast<const uint4*>(
-                x_base + (static_cast<std::uint64_t>(r) * a.x_stride) + k_off + (q * 8U));
-            dot8_qf(qf, xv, qd[r], sx[r]);
-          }
-        }
-      }
-      const float sc = __uint_as_float(s_bits << 16U);
-      const float bi = __uint_as_float(b_bits << 16U);
-#pragma unroll
-      for (int r = 0; r < kMaxRows; ++r) {
-        if (static_cast<std::uint32_t>(r) < a.rows) {
-          acc[r] = fmaf(sc, qd[r], fmaf(bi, sx[r], acc[r]));
-        }
-      }
+      const float sc = __uint_as_float(s_cur << 16U);
+      const float bi = __uint_as_float(b_cur << 16U);
+      accum_half(wc_cur.lo, k_off, sc, bi, acc);
+      accum_half(wc_cur.hi, k_off + 32U, sc, bi, acc);
+    }
+    if (g_nxt < groups64) {
+      wc_cur = wc_nxt;
+      s_cur = s_nxt;
+      b_cur = b_nxt;
     }
   }
   DecodePdlLc();
@@ -6752,6 +6809,158 @@ __global__ void __launch_bounds__(128, 4) AffineBf16IoVec256SplitKKernel(const A
               __float2bfloat16(sum);
         } else {
           a.y[(static_cast<std::uint64_t>(r) * a.y_stride) + out] = sum;
+        }
+      }
+    }
+  }
+}
+
+// W26A: Single-pass 8-lane sub-warp 256-bit streaming BF16-I/O kernel for short K <= 512
+// (e.g. hc_up K=320, N=10240 -> 640 CTAs x 16 rows/CTA, kOuts=1). Issues weight loads
+// before x SMEM staging + barrier so DRAM latency overlaps with x load, stages x_bf16
+// (<= 4 KiB) + x_sum once per CTA in XOR-swizzled SMEM, uses LoadAffine256NoAlloc +
+// AffineUnpack2F16.
+template <bool kGrp32, bool kBf16Out, int kMaxRows>
+__global__ void __launch_bounds__(128, 6) AffineBf16IoVec256ShortKKernel(const Args a) {
+  __shared__ uint4 x_smem[kMaxRows][8][8];
+  __shared__ float x_sum_smem[kMaxRows][16];
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t sub_id = tid >> 3U;
+  const std::uint32_t sub_lane = tid & 7U;
+  const std::uint32_t out = (blockIdx.x * 16U) + sub_id;
+  const std::uint32_t num_grps = a.w.k >> 6U;
+  const bool row_active = (out < a.outputs);
+  const bool lane_active = row_active && (sub_lane < num_grps);
+
+  const std::uint32_t row = row_active ? (a.first + out) : 0U;
+  const std::uint8_t* const w_row = a.w.data + (static_cast<std::uint64_t>(row) * a.w.row_bytes);
+  const std::uint8_t* const s_row =
+      a.w.scales + (static_cast<std::uint64_t>(row) * a.w.scale_row_bytes);
+  const std::uint8_t* const b_row =
+      a.w.biases != nullptr ? a.w.biases + (static_cast<std::uint64_t>(row) * a.w.scale_row_bytes)
+                            : nullptr;
+
+  if (lane_active && (sub_lane & 3U) == 0U) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(
+        w_row + (static_cast<std::uint64_t>(sub_lane) << 5U)));
+    if (sub_lane == 0U) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(s_row));
+      if (b_row != nullptr) asm volatile("prefetch.global.L2 [%0];" ::"l"(b_row));
+    }
+  }
+  DecodePdlSync();
+
+  const auto* const x_base = static_cast<const __nv_bfloat16*>(a.x_bf16);
+  const std::uint32_t r_off = tid >> 6U;
+  const std::uint32_t idx = tid & 63U;
+  const std::uint32_t grp = idx >> 3U;
+  const std::uint32_t vec = idx & 7U;
+#pragma unroll
+  for (int r0 = 0; r0 < kMaxRows; r0 += 2) {
+    const std::uint32_t r = static_cast<std::uint32_t>(r0) + r_off;
+    float s8 = 0.0f;
+    if (r < a.rows && grp < num_grps) {
+      const uint4 xv = *reinterpret_cast<const uint4*>(
+          x_base + (static_cast<std::uint64_t>(r) * a.x_stride) + (idx * 8U));
+      x_smem[r][grp][vec ^ grp] = xv;
+      s8 = AffineSum8Bf16(xv);
+    }
+    s8 += __shfl_xor_sync(0xFFFFFFFFU, s8, 1);
+    s8 += __shfl_xor_sync(0xFFFFFFFFU, s8, 2);
+    if (r < a.rows && grp < num_grps && (vec & 3U) == 0U) {
+      x_sum_smem[r][(grp << 1U) + (vec >> 2U)] = s8;
+    }
+  }
+  __syncthreads();
+
+  float acc[kMaxRows];
+#pragma unroll
+  for (int r = 0; r < kMaxRows; ++r) acc[r] = 0.0f;
+
+  if (lane_active) {
+    const AffineVec256 wc = LoadAffine256NoAlloc(w_row + (static_cast<std::uint64_t>(sub_lane) << 5U));
+    std::uint32_t s_bits = 0U;
+    std::uint32_t b_bits = 0U;
+    if constexpr (kGrp32) {
+      s_bits = reinterpret_cast<const std::uint32_t*>(s_row)[sub_lane];
+      b_bits = (b_row != nullptr) ? reinterpret_cast<const std::uint32_t*>(b_row)[sub_lane] : 0U;
+    } else {
+      s_bits = reinterpret_cast<const std::uint16_t*>(s_row)[sub_lane];
+      b_bits = (b_row != nullptr) ? reinterpret_cast<const std::uint16_t*>(b_row)[sub_lane] : 0U;
+    }
+    auto compute_half = [&](int q_base, uint4 wv, float sc, float bi, std::uint32_t sum_idx) {
+      float qd[kMaxRows];
+#pragma unroll
+      for (int r = 0; r < kMaxRows; ++r) qd[r] = 0.0f;
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const std::uint32_t word = (q == 0)   ? wv.x
+                                   : (q == 1) ? wv.y
+                                   : (q == 2) ? wv.z
+                                              : wv.w;
+        const float2 p0 = AffineUnpack2F16(word);
+        const float2 p1 = AffineUnpack2F16(word >> 4U);
+        const float2 p2 = AffineUnpack2F16(word >> 8U);
+        const float2 p3 = AffineUnpack2F16(word >> 12U);
+        const std::uint32_t swz = (static_cast<std::uint32_t>(q_base + q)) ^ sub_lane;
+#pragma unroll
+        for (int r = 0; r < kMaxRows; ++r) {
+          if (static_cast<std::uint32_t>(r) < a.rows) {
+            const uint4 xv = x_smem[r][sub_lane][swz];
+            const float4 xa = make_float4(
+                __uint_as_float(xv.x << 16U), __uint_as_float(xv.x & ~0xFFFFU),
+                __uint_as_float(xv.y << 16U), __uint_as_float(xv.y & ~0xFFFFU));
+            const float4 xb = make_float4(
+                __uint_as_float(xv.z << 16U), __uint_as_float(xv.z & ~0xFFFFU),
+                __uint_as_float(xv.w << 16U), __uint_as_float(xv.w & ~0xFFFFU));
+            float s0 = fmaf(p0.x, xa.x, 0.0f);
+            float s1 = fmaf(p0.y, xb.x, 0.0f);
+            s0 = fmaf(p1.x, xa.y, s0);
+            s1 = fmaf(p1.y, xb.y, s1);
+            s0 = fmaf(p2.x, xa.z, s0);
+            s1 = fmaf(p2.y, xb.z, s1);
+            s0 = fmaf(p3.x, xa.w, s0);
+            s1 = fmaf(p3.y, xb.w, s1);
+            qd[r] += s0 + s1;
+          }
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < kMaxRows; ++r) {
+        if (static_cast<std::uint32_t>(r) < a.rows) {
+          acc[r] = fmaf(sc, qd[r], fmaf(bi, x_sum_smem[r][sum_idx], acc[r]));
+        }
+      }
+    };
+
+    if constexpr (kGrp32) {
+      compute_half(0, wc.lo, __uint_as_float(s_bits << 16U), __uint_as_float(b_bits << 16U),
+                   sub_lane << 1U);
+      compute_half(4, wc.hi, __uint_as_float(s_bits & ~0xFFFFU), __uint_as_float(b_bits & ~0xFFFFU),
+                   (sub_lane << 1U) + 1U);
+    } else {
+      const float sc = __uint_as_float(s_bits << 16U);
+      const float bi = __uint_as_float(b_bits << 16U);
+      compute_half(0, wc.lo, sc, bi, sub_lane << 1U);
+      compute_half(4, wc.hi, sc, bi, (sub_lane << 1U) + 1U);
+    }
+  }
+  DecodePdlLc();
+
+#pragma unroll
+  for (int r = 0; r < kMaxRows; ++r) {
+    if (static_cast<std::uint32_t>(r) < a.rows) {
+      acc[r] += __shfl_down_sync(0xFFFFFFFFU, acc[r], 4, 8);
+      acc[r] += __shfl_down_sync(0xFFFFFFFFU, acc[r], 2, 8);
+      acc[r] += __shfl_down_sync(0xFFFFFFFFU, acc[r], 1, 8);
+      if (row_active && sub_lane == 0U) {
+        if constexpr (kBf16Out) {
+          static_cast<__nv_bfloat16*>(
+              a.y_bf16)[(static_cast<std::uint64_t>(r) * a.y_stride) + out] =
+              __float2bfloat16(acc[r]);
+        } else {
+          a.y[(static_cast<std::uint64_t>(r) * a.y_stride) + out] = acc[r];
         }
       }
     }
@@ -6787,6 +6996,21 @@ Status LaunchAffineBf16IoVec(const Args& a, cudaStream_t s) {
                               a);
     } else {
       ok = AffineLaunch<128U>(AffineBf16IoVec256SplitKKernel<kGrp32, kBf16Out, 4>, grid, 0U, s, 1U,
+                              a);
+    }
+    if (!ok) return std::unexpected("llmp.decode.affine_bf16_io_vec: launch failed");
+    return Launched("llmp.decode.affine_bf16_io_vec");
+  }
+  if (vec256_ok && a.w.k > 0U && a.w.k <= 512U) {
+    const dim3 grid(Blocks(a.outputs, 16U));
+    if (a.rows == 1U) {
+      ok = AffineLaunch<128U>(AffineBf16IoVec256ShortKKernel<kGrp32, kBf16Out, 1>, grid, 0U, s, 1U,
+                              a);
+    } else if (a.rows == 2U) {
+      ok = AffineLaunch<128U>(AffineBf16IoVec256ShortKKernel<kGrp32, kBf16Out, 2>, grid, 0U, s, 1U,
+                              a);
+    } else {
+      ok = AffineLaunch<128U>(AffineBf16IoVec256ShortKKernel<kGrp32, kBf16Out, 4>, grid, 0U, s, 1U,
                               a);
     }
     if (!ok) return std::unexpected("llmp.decode.affine_bf16_io_vec: launch failed");
@@ -9218,14 +9442,6 @@ __device__ __forceinline__ std::uint32_t AffineUnpackCenterBf16(std::uint32_t by
   memcpy(&out, &r, 4);
   return out;
 #endif
-}
-
-__device__ __forceinline__ float AffineSum8Bf16(uint4 v) {
-  const float s0 = __uint_as_float(v.x << 16U) + __uint_as_float(v.x & ~0xFFFFU);
-  const float s1 = __uint_as_float(v.y << 16U) + __uint_as_float(v.y & ~0xFFFFU);
-  const float s2 = __uint_as_float(v.z << 16U) + __uint_as_float(v.z & ~0xFFFFU);
-  const float s3 = __uint_as_float(v.w << 16U) + __uint_as_float(v.w & ~0xFFFFU);
-  return (s0 + s1) + (s2 + s3);
 }
 
 template <int kTileM, int kNWarps, int kKWarps, bool kGrp32, bool kBf16In, bool kBf16Out,

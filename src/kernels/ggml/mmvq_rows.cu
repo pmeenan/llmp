@@ -1848,10 +1848,19 @@ template <typename WeightT, int kRows>
 void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst, int k, int n,
                          int device, cudaStream_t stream, bool allow_pdl) {
   constexpr int kBlockSize = 256;
-  if (n >= 16384 && k >= 512 && (k & 15) == 0 &&
+  if (((n >= 16384 && k >= 512) || (n >= 256 && k >= 1024)) && (k & 15) == 0 &&
       (reinterpret_cast<std::uintptr_t>(weights) % 32U) == 0U) {
+    if (n >= 16384) {
+      constexpr int kOutRows = 2;
+      constexpr int kWarps = 4;
+      constexpr int kRowsPerBlock = kOutRows * kWarps;
+      LaunchFloat16Vec256Pdl(Float16Vec256WarpPdlKernel<WeightT, kRows, kOutRows, kWarps>,
+                             static_cast<unsigned int>((n + kRowsPerBlock - 1) / kRowsPerBlock),
+                             kWarps * 32, device, stream, allow_pdl, weights, input, dst, k, n);
+      return;
+    }
     constexpr int kOutRows = 2;
-    constexpr int kWarps = 4;
+    constexpr int kWarps = 2;
     constexpr int kRowsPerBlock = kOutRows * kWarps;
     LaunchFloat16Vec256Pdl(Float16Vec256WarpPdlKernel<WeightT, kRows, kOutRows, kWarps>,
                            static_cast<unsigned int>((n + kRowsPerBlock - 1) / kRowsPerBlock),
