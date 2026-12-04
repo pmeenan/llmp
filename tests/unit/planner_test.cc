@@ -419,6 +419,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"bf16_moe_down", kElidesNothing},
     {"bf16_moe_act_out", kElidesNothing},
     {"hc_fold_inputs", kElidesNothing},
+    {"hc_bf16_residual", kElidesNothing},
     {"mxfp8_inputs", kElidesNothing},
     {"selected_mxfp8_inputs", kElidesNothing},
     {"split_gated_residual_modulate", kElidesNothing},
@@ -10369,6 +10370,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternTest.Dsv4HcPostPreservesBothOutputsAcrossComponentBoundaries"},
       {"hc_prep", "PlannerPatternTest.HyperConnectionPrepRejectsLowRankScaleBias",
        "PlannerPatternTest.HyperConnectionPrepRejectsLowRankScaleBias"},
+      {"hc_bf16_residual",
+       "PlannerPatternCoverageTest.HcBf16ResidualQualifiesClosedHcChainsAndRefusesExposedOrIncompatible",
+       "PlannerPatternCoverageTest.HcBf16ResidualQualifiesClosedHcChainsAndRefusesExposedOrIncompatible"},
       {"hc_mix", "PlannerPatternTest.HyperConnectionMixChecksItsStreamViewsAndFinalScale",
        "PlannerPatternTest.HyperConnectionMixChecksItsStreamViewsAndFinalScale"},
       {"hc_combine", "PlannerPatternTest.HyperConnectionCombineRejectsUnrepresentedScaleParameters",
@@ -12261,6 +12265,88 @@ TEST(PlannerPatternTest, HcUpFoldFusesInRound2) {
     EXPECT_EQ(std::ranges::count(planned.applied, "hc_up_fold", &Applied::pattern), 0)
         << "small_rows=" << small_rows;
     CheckRegisteredRewrite("hc_up_fold", g, registry, false);
+  }
+}
+
+TEST(PlannerPatternCoverageTest,
+     HcBf16ResidualQualifiesClosedHcChainsAndRefusesExposedOrIncompatible) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.hc_prep", Any(ir::Fused(FusedKind::kHcPrep))));
+  implementations.push_back(Fake("t.hc_combine", Any(ir::Fused(FusedKind::kHcCombine))));
+  implementations.push_back(Fake("t.unary", Any(ir::Primitive(Op::kUnary))));
+  const auto registry = Registry(std::move(implementations));
+
+  const auto build_prep_chain = [](std::uint64_t width, std::uint32_t hc, bool expose_streams,
+                                   bool add_non_hc_reader, bool combine_consumer) {
+    constexpr std::uint64_t kRows = 8;
+    ir::Builder b;
+    const auto x0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, hc, kRows})));
+    const auto norm = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width * hc})));
+    const auto inject = b.Input(ir::Dense(Encoding::kBF16, ir::ShapeOf({width * hc, hc})));
+    const auto out0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, kRows})));
+    const auto out1 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, kRows})));
+    const auto log0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({hc, kRows})));
+    const std::array enc3{Encoding::kBF16, Encoding::kF32, Encoding::kF32};
+    const ir::HcNormPostParams hp{.eps = 1e-6F, .streams = hc};
+    const auto p0 = b.Fused(FusedKind::kHcPrep, std::array{x0, norm, inject, out0, log0}, hp, enc3);
+    if (combine_consumer) {
+      const auto combined = b.Fused(FusedKind::kHcCombine, std::array{p0[2], out1, p0[1]},
+                                    ir::HcParams{.streams = hc});
+      b.Output(combined[0]);
+    } else {
+      const auto p1 =
+          b.Fused(FusedKind::kHcPrep, std::array{p0[2], norm, inject, out1, p0[1]}, hp, enc3);
+      b.Output(p1[0]);
+      b.Output(p1[1]);
+      b.Output(p1[2]);
+    }
+    if (expose_streams) b.Output(p0[2]);
+    if (add_non_hc_reader) b.Output(b.Unary(p0[2], ir::UnaryFn::kSilu));
+    return Finish(b);
+  };
+
+  // Positive controls: closed kHcPrep -> kHcPrep and kHcPrep -> kHcCombine chains qualify
+  // when NumericalChange::kBf16ResidualCarry is granted.
+  for (const bool combine_consumer : {false, true}) {
+    auto g = build_prep_chain(/*width=*/64, /*hc=*/4, /*expose_streams=*/false,
+                              /*add_non_hc_reader=*/false, combine_consumer);
+    const auto planned =
+        NumericalPlanOf(std::move(g), registry, {}, {NumericalChange::kBf16ResidualCarry});
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_bf16_residual", &Applied::pattern), 1)
+        << "combine_consumer=" << combine_consumer;
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+  }
+
+  // Refusal 1: without NumericalChange::kBf16ResidualCarry granted, the pattern does not apply.
+  {
+    auto g = build_prep_chain(64, 4, false, false, false);
+    const auto planned = PlanOf(std::move(g), registry);
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_bf16_residual", &Applied::pattern), 0);
+  }
+
+  // Refusal 2: streams exposed as graph output (kept).
+  {
+    auto g = build_prep_chain(64, 4, /*expose_streams=*/true, false, false);
+    const auto planned =
+        NumericalPlanOf(std::move(g), registry, {}, {NumericalChange::kBf16ResidualCarry});
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_bf16_residual", &Applied::pattern), 0);
+  }
+
+  // Refusal 3: non-HC consumer reads the streams tensor.
+  {
+    auto g = build_prep_chain(64, 4, false, /*add_non_hc_reader=*/true, false);
+    const auto planned =
+        NumericalPlanOf(std::move(g), registry, {}, {NumericalChange::kBf16ResidualCarry});
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_bf16_residual", &Applied::pattern), 0);
+  }
+
+  // Refusal 4: unsupported geometry (hc != 4 or width not divisible by 4).
+  for (const auto [width, hc] : {std::pair<std::uint64_t, std::uint32_t>{64, 2}, {66, 4}}) {
+    auto g = build_prep_chain(width, hc, false, false, false);
+    const auto planned =
+        NumericalPlanOf(std::move(g), registry, {}, {NumericalChange::kBf16ResidualCarry});
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_bf16_residual", &Applied::pattern), 0)
+        << "width=" << width << " hc=" << hc;
   }
 }
 

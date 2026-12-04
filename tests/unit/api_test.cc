@@ -3533,21 +3533,24 @@ class FakeBackend final : public api::Backend {
   std::expected<std::vector<std::byte>, api::Error> GenerateVideo(
       const api::VideoJobRequest& request, api::Exchange& exchange) override {
     (void)exchange;
-    ++generate_video_calls;
-    last_video_prompt = request.prompt;
-    last_video_seed = request.seed;
-    last_video_width = request.adjusted_width;
-    last_video_height = request.adjusted_height;
-    last_video_frames = request.num_frames;
-    last_video_fps = request.fps;
-    if (video_should_cancel) {
+    {
+      const std::scoped_lock lock(video_mutex);
+      last_video_prompt = request.prompt;
+      last_video_seed = request.seed;
+      last_video_width = request.adjusted_width;
+      last_video_height = request.adjusted_height;
+      last_video_frames = request.num_frames;
+      last_video_fps = request.fps;
+    }
+    generate_video_calls.fetch_add(1, std::memory_order_release);
+    if (video_should_cancel.load(std::memory_order_acquire)) {
       return std::unexpected(api::Error{.status = 499,
                                         .type = "cancelled",
                                         .message = "video generation cancelled",
                                         .param = {},
                                         .code = "cancelled"});
     }
-    if (video_should_fail || request.model == "fail") {
+    if (video_should_fail.load(std::memory_order_acquire) || request.model == "fail") {
       return std::unexpected(api::Error{.status = 500,
                                         .type = "server_error",
                                         .message = "video generation failed",
@@ -3557,6 +3560,7 @@ class FakeBackend final : public api::Backend {
     return std::vector<std::byte>{std::byte{'M'}, std::byte{'P'}, std::byte{'4'}, std::byte{0}};
   }
 
+  std::mutex video_mutex;
   std::atomic<std::uint32_t> generate_video_calls{0};
   std::optional<std::string> last_video_prompt;
   std::optional<std::uint64_t> last_video_seed;
@@ -3564,8 +3568,8 @@ class FakeBackend final : public api::Backend {
   std::uint32_t last_video_height = 0;
   std::uint32_t last_video_frames = 0;
   std::uint32_t last_video_fps = 0;
-  bool video_should_fail = false;
-  bool video_should_cancel = false;
+  std::atomic<bool> video_should_fail{false};
+  std::atomic<bool> video_should_cancel{false};
 
   // Set before the server starts.
   api::Exchange::Admission admission{
@@ -7486,16 +7490,21 @@ TEST_F(ServerTest, VideoJobLifecycleRoutes) {
   EXPECT_EQ(In(create_doc->root(), {"content_available"}).boolean(), false);
 
   // Wait for background execution to complete GenerateVideo
-  for (int i = 0; i < 200 && backend_.generate_video_calls.load() == 0; ++i) {
+  for (int i = 0; i < 200; ++i) {
+    auto st = server_->video_jobs().GetJob(job_id, std::time(nullptr));
+    if (st && st->state == api::VideoJobState::kCompleted) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
-  EXPECT_EQ(backend_.generate_video_calls.load(), 1U);
-  EXPECT_EQ(backend_.last_video_prompt.value_or(""), "flowing river");
-  EXPECT_EQ(backend_.last_video_seed.value_or(0), 42U);
-  EXPECT_EQ(backend_.last_video_width, 832U);
-  EXPECT_EQ(backend_.last_video_height, 480U);
-  EXPECT_EQ(backend_.last_video_frames, 81U);
-  EXPECT_EQ(backend_.last_video_fps, 24U);
+  EXPECT_EQ(backend_.generate_video_calls.load(std::memory_order_acquire), 1U);
+  {
+    const std::scoped_lock lock(backend_.video_mutex);
+    EXPECT_EQ(backend_.last_video_prompt.value_or(""), "flowing river");
+    EXPECT_EQ(backend_.last_video_seed.value_or(0), 42U);
+    EXPECT_EQ(backend_.last_video_width, 832U);
+    EXPECT_EQ(backend_.last_video_height, 480U);
+    EXPECT_EQ(backend_.last_video_frames, 81U);
+    EXPECT_EQ(backend_.last_video_fps, 24U);
+  }
 
   // GET /v1/videos/{id} (completed by backend execution)
   const std::string get_completed_raw =

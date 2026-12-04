@@ -1122,6 +1122,10 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   const scheduler::DeviceService& device_lane() const { return *device_lane_; }
   // Runs `call` on the scheduler's thread.
   Status Call(std::function<Status()> call, std::string_view what);
+  // Runs scheduler-owned metadata work (SetSource, PinPlaces, etc.) on the
+  // scheduler's thread: directly before Run() or when already on it, or via
+  // CallMetadata() (without SyncWeightFiles) once Run() has started threads.
+  Status WithScheduler(std::function<Status()> call, std::string_view what);
 
   // Weight files (the header's paragraph). `open` opens the file for
   // direct reads and checks it, returning a descriptor the node then owns,

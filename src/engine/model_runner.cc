@@ -1698,8 +1698,17 @@ Status ModelRunner::Register() {
   std::vector<catalog::ExtentId> pinned = weight_extents();
   const auto reserved = slots_.reserved_extents();
   pinned.insert(pinned.end(), reserved.begin(), reserved.end());
-  if (auto r = node_.scheduler().PinPlaces(pinned); !r) {
-    return Error(std::format("pinning the runner's places: {}", sc::ToString(r.error())));
+  if (auto r = node_.WithScheduler(
+          [&]() -> Status {
+            if (auto p = node_.scheduler().PinPlaces(pinned); !p) {
+              return Error(
+                  std::format("pinning the runner's places: {}", sc::ToString(p.error())));
+            }
+            return {};
+          },
+          "pinning the runner's places");
+      !r) {
+    return r;
   }
   registered_ = true;
   return {};

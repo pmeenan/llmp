@@ -768,6 +768,23 @@ Status PagedNode::Call(std::function<Status()> call, std::string_view what) {
   return {};
 }
 
+Status PagedNode::WithScheduler(std::function<Status()> call, std::string_view what) {
+  if (threads_.empty() || std::this_thread::get_id() == threads_.front().get_id()) {
+    return call();
+  }
+  Status status;
+  if (auto r = CallMetadata(
+          [&call, &status]() -> Status {
+            status = call();
+            return status;
+          },
+          what);
+      !r) {
+    return !status ? status : r;
+  }
+  return {};
+}
+
 void PagedNode::KeepModelRoot(RetainedModelRoot& root) {
   base::Check(root.model && root.keep && !torn_down_,
               "a paid runner root attaches to its live node");

@@ -678,9 +678,18 @@ Status StagedExecution::Register() {
     if (auto r = weights.weights->Register(node_, index_); !r) return r;
   // D-090: every registered source place remains stable for this model's
   // lifetime, including source extents unused by the current geometry.
-  if (auto pinned = node_.scheduler().PinPlaces(managed_extents()); !pinned)
-    return Error(
-        std::format("pinning the image's places: {}", scheduler::ToString(pinned.error())));
+  if (auto r = node_.WithScheduler(
+          [&]() -> Status {
+            if (auto pinned = node_.scheduler().PinPlaces(managed_extents()); !pinned) {
+              return Error(std::format("pinning the image's places: {}",
+                                       scheduler::ToString(pinned.error())));
+            }
+            return {};
+          },
+          "pinning the image's places");
+      !r) {
+    return r;
+  }
   state_->registered = true;
   state_->model->registered = true;
   return {};
@@ -2062,8 +2071,16 @@ std::uint64_t StagedExecution::weight_read_bytes() const {
 Status StagedExecution::CheckPlaces() {
   if (!state_ || !state_->bound) return Error("image places before bind");
   en::PlaceCheck check;
-  for (const auto& source : state_->model->parts.weights)
-    source.weights->CheckPlaces(node_.scheduler(), check);
+  if (auto r = node_.WithScheduler(
+          [&]() -> Status {
+            for (const auto& source : state_->model->parts.weights)
+              source.weights->CheckPlaces(node_.scheduler(), check);
+            return {};
+          },
+          "checking the image's places");
+      !r) {
+    return r;
+  }
   if (check.moved) return Error("image retained weight place differs");
   return {};
 }

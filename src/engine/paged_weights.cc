@@ -393,12 +393,22 @@ PagedWeights::Status PagedWeights::Register(PagedNode& node, int owner) {
     }
     files_.push_back(*file);
   }
+  if (auto registered = node.WithScheduler(
+          [&]() -> Status {
+            for (std::size_t i = 0; i < extents_.size(); ++i) {
+              sources_[i].source.file = files_.at(sources_[i].shard);
+              auto set = node.scheduler().SetSource(extents_[i], sources_[i].source);
+              if (!set) {
+                return Error(std::format("a weight's source: {}", sc::ToString(set.error())));
+              }
+            }
+            return {};
+          },
+          "registering weight places");
+      !registered) {
+    return registered;
+  }
   for (std::size_t i = 0; i < extents_.size(); ++i) {
-    sources_[i].source.file = files_.at(sources_[i].shard);
-    auto set = node.scheduler().SetSource(extents_[i], sources_[i].source);
-    if (!set) {
-      return Error(std::format("a weight's source: {}", sc::ToString(set.error())));
-    }
     node.AddSpan({.base = sources_[i].address,
                   .size = kExtent,
                   .extent = extents_[i],

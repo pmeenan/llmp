@@ -812,28 +812,40 @@ LiveState::Status LiveState::RegisterSpill(PagedNode& node, const SpillPlace& pl
   // from what the process before wrote there, though nothing is written
   // back yet.
   const bool zero = node.zero_state() && !keep;
-  std::uint64_t slot = 0;
-  for (Region& region : regions_) {
-    Mapped& mapped = region.mapped;
-    region.sources.clear();
-    for (std::size_t i = 0; i < mapped.extents.size(); ++i, ++slot) {
-      const sc::PageSource source{
-          .read = {.fd = spill_fd_, .offset = slot * kExtent, .memory = nullptr, .length = kExtent},
-          .landed = true,
-          .destination = mapped.base + (i * kExtent),
-          .backing = sc::BackingPlace{.reservation = mapped.reservation,
-                                      .offset = Bytes(i * kExtent),
-                                      .size = Bytes(kExtent),
-                                      .allocation_class = node.device_class()},
-          .write_back = region.used[i] != 0,
-          .zero = zero};
-      auto set = node.scheduler().SetSource(mapped.extents[i], source);
-      if (!set) {
-        return Error(std::format("the state's write-back place: {}", sc::ToString(set.error())));
-      }
-      region.sources.push_back(source);
-    }
-    mapped.backings.clear();  // the VMM lane releases them on eviction (D-033)
+  if (auto registered = node.WithScheduler(
+          [&]() -> Status {
+            std::uint64_t slot = 0;
+            for (Region& region : regions_) {
+              Mapped& mapped = region.mapped;
+              region.sources.clear();
+              for (std::size_t i = 0; i < mapped.extents.size(); ++i, ++slot) {
+                const sc::PageSource source{
+                    .read = {.fd = spill_fd_,
+                             .offset = slot * kExtent,
+                             .memory = nullptr,
+                             .length = kExtent},
+                    .landed = true,
+                    .destination = mapped.base + (i * kExtent),
+                    .backing = sc::BackingPlace{.reservation = mapped.reservation,
+                                                .offset = Bytes(i * kExtent),
+                                                .size = Bytes(kExtent),
+                                                .allocation_class = node.device_class()},
+                    .write_back = region.used[i] != 0,
+                    .zero = zero};
+                auto set = node.scheduler().SetSource(mapped.extents[i], source);
+                if (!set) {
+                  return Error(
+                      std::format("the state's write-back place: {}", sc::ToString(set.error())));
+                }
+                region.sources.push_back(source);
+              }
+              mapped.backings.clear();  // the VMM lane releases them on eviction (D-033)
+            }
+            return {};
+          },
+          "registering state spill places");
+      !registered) {
+    return registered;
   }
   return {};
 }
