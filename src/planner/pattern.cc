@@ -3405,9 +3405,10 @@ std::optional<Match> GluF16OutMatch(const MatchContext& c, NodeId anchor) {
 }
 
 // f16_trellis_glu (round 3): when an F16-output split SwiGLU/GeGLU-tanh (from
-// round-2 glu_f16_out) reads F32 dense outputs of decode-shaped EXL3-trellis
-// MatMuls (rows <= 16) that only it reads, record gate and up directly in F16
-// (matching ExLlamaV3's F16 gate/up -> act_mul_kernel_h -> F16 down path).
+// round-2 glu_f16_out) reads F32 dense outputs of EXL3-trellis MatMuls (decode
+// or prefill) that only it reads, record gate and up directly in F16 (matching
+// ExLlamaV3's F16 gate/up -> act_mul_kernel_h -> F16 down path and eliminating
+// the F32 intermediate DRAM round-trip).
 std::optional<Match> F16TrellisGluMatch(const MatchContext& c, NodeId anchor) {
   const ir::Node& glu = c.node(anchor);
   if (glu.key != Prim(Op::kGlu) || c.taken(anchor) || glu.nsrc != 2 || !glu.src[1].valid())
@@ -3432,16 +3433,15 @@ std::optional<Match> F16TrellisGluMatch(const MatchContext& c, NodeId anchor) {
   const NodeId up_id = c.graph().producer(up);
   if (!gate_id.valid() || !up_id.valid() || gate_id == up_id || c.taken(gate_id) || c.taken(up_id))
     return std::nullopt;
-  const auto is_trellis_decode_prod = [&](const ir::Node& n, TensorId out) {
+  const auto is_trellis_prod = [&](const ir::Node& n, TensorId out) {
     if (n.key != Prim(Op::kMatMul) || n.nout != 1 || n.out[0] != out) return false;
     return c.tensor(n.src[0]).format.encoding == format::Encoding::kExl3Trellis &&
            c.tensor(n.src[0]).format.layout == format::Layout::kExl3Tiles &&
-           c.tensor(n.src[1]).format.encoding == format::Encoding::kF16 &&
-           c.tensor(n.src[1]).ne(1) <= 16;
+           c.tensor(n.src[1]).format.encoding == format::Encoding::kF16;
   };
   const ir::Node& gn = c.node(gate_id);
   const ir::Node& un = c.node(up_id);
-  if (!is_trellis_decode_prod(gn, gate) || !is_trellis_decode_prod(un, up)) return std::nullopt;
+  if (!is_trellis_prod(gn, gate) || !is_trellis_prod(un, up)) return std::nullopt;
   const auto as_f16 = [](const ir::TensorDesc& d) {
     ir::TensorDesc r = d;
     r.format.encoding = format::Encoding::kF16;

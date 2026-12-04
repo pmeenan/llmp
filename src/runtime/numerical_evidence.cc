@@ -31,13 +31,14 @@ constexpr std::string_view kTrack2Nvfp4QualifyReport =
     "docs/experiments/m35-perf-audit/track2-qwen35-4b-nvfp4-qualify.md";
 constexpr std::string_view kTrack2Nvfp4QualifyDigest =
     "7e5cced8943432e914b02c186026fdd26616ae2b9a7fcf70ba08fddb251e1bf8";
-// Track 2 trellis decode: decode-shaped trellis gate/up product results
-// narrowed from F32 to F16 before F16-output GLU on sm_121
-// (docs/experiments/m35-perf-audit/track2-exl3-decode.md).
-constexpr std::string_view kTrack2TrellisReport =
-    "docs/experiments/m35-perf-audit/track2-exl3-decode.md";
-constexpr std::string_view kTrack2TrellisDigest =
-    "6e61aad4081b17684e76d14e76a4428c27860625540222ba4d66c0cc05cb1025";
+// M3.7 EXL3 prefill + decode F16-intermediate GLU: trellis gate/up product
+// results narrowed from F32 to F16 before F16-output GLU on sm_121
+// (docs/experiments/m37-roofline/exl3-prefill-f16-glu-qgate.md, superseding
+// decode-only docs/experiments/m35-perf-audit/track2-exl3-decode.md).
+constexpr std::string_view kM37TrellisPrefillF16GluReport =
+    "docs/experiments/m37-roofline/exl3-prefill-f16-glu-qgate.md";
+constexpr std::string_view kM37TrellisPrefillF16GluDigest =
+    "9311b3131b78d1ad907def0cc9f03fef97fe78353c030eeae60515bc604fe022";
 // Q35-MLX-PF3: BF16 expert down outputs into MoeCombineKernel on sm_121
 // (docs/experiments/m35-q35mlx3/README.md).
 constexpr std::string_view kQ35Mlx3Report = "docs/experiments/m35-q35mlx3/README.md";
@@ -624,15 +625,15 @@ constexpr std::array kEvidence{
                                .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kF16ProductResult,
                                .semantic = "product.f16_result",
-                               .report = kTrack2TrellisReport,
-                               .digest = kTrack2TrellisDigest,
+                               .report = kM37TrellisPrefillF16GluReport,
+                               .digest = kM37TrellisPrefillF16GluDigest,
                                .device_class = "sm_121",
                                .device_model = "NVIDIA GB10",
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = components::numerics::kTrellisEncoding,
                                .scope = kGluBf16Scope,
-                               .rows_per_owner = 16,
+                               .rows_per_owner = 4096,
                                .owners = 4,
                                .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,

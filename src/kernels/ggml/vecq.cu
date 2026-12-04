@@ -2681,6 +2681,19 @@ struct Schedule {
 
 // In order; the last row of each form takes the rest.
 constexpr Schedule kSchedules[] = {
+    // GB10 single-token wide dense Q4_K / Q5_K GLU (e.g. Qwen3.8-27B 5120x17408
+    // gate+up): 128-bit cp.async.cg double-buffered SMEM + INT8 Tensor-Core MMA
+    // hits ~227.7 GB/s (440 us, 96.9% of GB10 peak) vs 205.2 GB/s (489 us) for
+    // scalar VecQGluQ8Kernel, while keeping bit-exact row-invariant 4-warp K-order.
+    {.device = SchedDevice::kGb10,
+     .form = SchedForm::kOneSlot,
+     .tokens_min = 1,
+     .tokens_max = 1,
+     .types = Types({GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}),
+     .glu = SchedGlu::kWith,
+     .passes_max = 6,
+     .rows_multiple = 16,
+     .variant = 16},
     // Ampere+ (sm_80+, including GB10 and RTX 3080 Ti) dense Q4_K / Q5_K / Q6_K
     // at 2..16 tokens (multiples of 16 output rows): m16n8k32 / m16n8k16 INT8
     // Tensor-Core kernel with coalesced 128-bit weight loads, prologue linear

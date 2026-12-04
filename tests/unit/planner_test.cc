@@ -4166,9 +4166,21 @@ TEST(PlannerPatternTest, GluF16OutAndF16TrellisGluFuseDecodeTrellisMlp) {
       EXPECT_NE(n.key, ir::Primitive(Op::kConvert));
     }
   }
-  // Refusal at prefill rows (> 16): glu_f16_out fires, f16_trellis_glu does not.
+  // Positive control at prefill rows (> 16) with D-126 candidate: both patterns fire.
   {
     const StepPlan p = PlanOf(build_graph(32), r, candidate);
+    EXPECT_EQ(std::ranges::count(Patterns(p), "glu_f16_out"), 1);
+    EXPECT_EQ(std::ranges::count(Patterns(p), "f16_trellis_glu"), 1);
+    for (const ir::Node& n : p.graph.nodes()) {
+      if (n.key == ir::Primitive(Op::kMatMul) || n.key == ir::Primitive(Op::kGlu)) {
+        EXPECT_EQ(p.graph.tensor(n.out[0]).format.encoding, Encoding::kF16);
+      }
+      EXPECT_NE(n.key, ir::Primitive(Op::kConvert));
+    }
+  }
+  // Without D-126 qualification at prefill rows (> 16): f16_trellis_glu does not fire.
+  {
+    const StepPlan p = PlanOf(build_graph(32), r);
     EXPECT_EQ(std::ranges::count(Patterns(p), "glu_f16_out"), 1);
     EXPECT_EQ(std::ranges::count(Patterns(p), "f16_trellis_glu"), 0);
   }
