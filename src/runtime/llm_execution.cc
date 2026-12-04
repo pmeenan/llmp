@@ -341,11 +341,9 @@ void Llm::DropPlans() {
 }
 
 void Llm::Prewarm() {
-  if (!runner_ || !composer_ || !speculate_ || !drafted_ || !speculative_ || verify_rows_ <= 1) {
+  if (!runner_ || !composer_) {
     return;
   }
-  const auto& mode = speculative_->mode();
-  if (mode.drafters.empty()) return;
 
   std::vector<en::ModelRunner::PrewarmItem> items;
   const auto push_unique = [&](planner::StepShape shape,
@@ -359,7 +357,8 @@ void Llm::Prewarm() {
                                      std::span<const std::uint32_t> seg_rows, bool all_outputs,
                                      std::uint32_t fixed_outputs, bool greedy, bool sampled,
                                      bool row_invariant,
-                                     en::ModelRunner::PrewarmItem::Capture capture) {
+                                     en::ModelRunner::PrewarmItem::Capture capture,
+                                     std::uint32_t past = 1U) {
     const auto width = static_cast<std::uint32_t>(seg_rows.size());
     if (width == 0 || width > slots_ || width > caps_.max_segments) return;
     if (stage >= runner_->slots().stages()) return;
@@ -382,7 +381,7 @@ void Llm::Prewarm() {
       work.push_back({.slot = i,
                       .stage = stage,
                       .phase = phase,
-                      .past = 1,
+                      .past = past,
                       .rows = seg_rows[i],
                       .outputs = outputs,
                       .want_head = outputs != 0,
@@ -397,15 +396,41 @@ void Llm::Prewarm() {
   const auto add_composed = [&](std::uint16_t stage, planner::Phase phase, std::uint32_t width,
                                 std::uint32_t rows, std::uint32_t outputs, bool greedy,
                                 bool sampled, bool row_invariant,
-                                en::ModelRunner::PrewarmItem::Capture capture) {
+                                en::ModelRunner::PrewarmItem::Capture capture,
+                                std::uint32_t past = 1U) {
     std::array<std::uint32_t, 4> seg_rows{};
     if (width == 0 || width > seg_rows.size()) return;
     for (std::uint32_t i = 0; i < width; ++i) seg_rows[i] = rows;
     add_composed_rows(stage, phase, std::span(seg_rows).first(width), false, outputs, greedy,
-                      sampled, row_invariant, capture);
+                      sampled, row_invariant, capture, past);
   };
 
   constexpr std::array<std::uint32_t, 3> kWidths{1U, 2U, 4U};
+  if (!speculate_ || !drafted_ || !speculative_ || verify_rows_ <= 1) {
+    // Non-speculative models: lower the primary full-chunk prefill plan (so the
+    // first long prefill pays no lazy lowering) and capture C=1/2/4 decode
+    // graphs (warming CUDA modules and avoiding first-step capture stalls).
+    if (max_rows_ > 0) {
+      add_composed(0, planner::Phase::kPrefill, 1U, max_rows_, 1U, device_greedy_, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/0U);
+    }
+    for (const std::uint32_t w : kWidths) {
+      if (w <= slots_) {
+        add_composed(0, planner::Phase::kDecode, w, 1U, 1U, device_greedy_, false, false,
+                     en::ModelRunner::PrewarmItem::Capture::kFull);
+      }
+    }
+    if (items.empty()) return;
+    const auto report = runner_->PrewarmHotPlans(items);
+    if (log_ && (report.planned != 0 || report.captured != 0 || report.skipped != 0)) {
+      log_(std::format("model {}: prewarmed {} hot plans and {} graphs ({} skipped{}) in {:.2f} s",
+                       name_, report.planned, report.captured, report.skipped,
+                       report.first_skip.empty() ? "" : ": " + report.first_skip, report.seconds));
+    }
+    return;
+  }
+  const auto& mode = speculative_->mode();
+  if (mode.drafters.empty()) return;
   const std::uint32_t hi = verify_rows_;
   const std::uint32_t lo = verify_rows_ >= 3 ? verify_rows_ - 1 : verify_rows_;
   const auto add_verify_uniform = [&](bool sampled) {

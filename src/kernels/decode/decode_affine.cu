@@ -11117,13 +11117,17 @@ __global__ void __launch_bounds__(kAfGVecThreads, 2) AffineGroupedVectorKernel(c
 // arithmetic, bit-exact D-092 row invariance across batch sizes.
 template <int kRows, bool kGlu, bool kHalfWarp>
 __global__ void __launch_bounds__(kAfGVecThreads) AffineBiasVectorKernel(const Args a) {
+  DecodePdlSync();
   constexpr std::uint32_t kWidth = kHalfWarp ? 16U : 32U;
   constexpr std::uint32_t kOuts = kGlu ? 1U : 2U;
   constexpr std::uint32_t kSubsPerBlock = kAfGVecThreads / kWidth;
   const std::uint32_t sub = threadIdx.x / kWidth;
   const std::uint32_t lane = threadIdx.x & (kWidth - 1U);
   const std::uint32_t n0 = ((blockIdx.x * kSubsPerBlock) + sub) * kOuts;
-  if (n0 >= a.outputs) return;
+  if (n0 >= a.outputs) {
+    DecodePdlLc();
+    return;
+  }
 
   const Operand& w = a.w;
   const std::uint32_t chunks = w.k >> 5U;
@@ -11174,8 +11178,8 @@ __global__ void __launch_bounds__(kAfGVecThreads) AffineBiasVectorKernel(const A
       float q1 = 0.0f;
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
-        const float4 xa = __ldg(x4 + (2 * q));
-        const float4 xb = __ldg(x4 + (2 * q) + 1);
+        const float4 xa = x4[2 * q];
+        const float4 xb = x4[(2 * q) + 1];
         sx += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
         q0 += AffineDot8(w0_arr[q], xa, xb);
         q1 += AffineDot8(w1_arr[q], xa, xb);
@@ -11184,6 +11188,7 @@ __global__ void __launch_bounds__(kAfGVecThreads) AffineBiasVectorKernel(const A
       acc1[r] = fmaf(s1, q1, fmaf(b1, sx, acc1[r]));
     }
   }
+  DecodePdlLc();
 
   const std::uint32_t mask = kHalfWarp ? (0x0000FFFFU << (threadIdx.x & 16U)) : 0xFFFFFFFFU;
 #pragma unroll
@@ -11213,6 +11218,83 @@ __global__ void __launch_bounds__(kAfGVecThreads) AffineBiasVectorKernel(const A
   }
 }
 
+// 8-warp split-K PDL kernel for tiny-N bias-mode affine projections (e.g.
+// shared_expert_gate N=1, K=2560): utilizes all 256 threads/CTA with zero
+// redundant second-row loads and overlaps via PDL.
+template <int kRows>
+__global__ void __launch_bounds__(kAfGVecThreads) AffineBiasVectorSmallNKernel(const Args a) {
+  DecodePdlSync();
+  const std::uint32_t out = blockIdx.x;
+  if (out >= a.outputs) {
+    DecodePdlLc();
+    return;
+  }
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t warp = tid >> 5U;
+  const std::uint32_t lane = tid & 31U;
+  const Operand& w = a.w;
+  const std::uint32_t chunks = w.k >> 5U;
+  const std::uint8_t elem_g = w.scale_type & kAffineScaleElement;
+  const std::uint32_t row0 = a.first + out;
+  const std::uint64_t srow0 =
+      static_cast<std::uint64_t>(row0) * static_cast<std::uint64_t>(w.scale_row_bytes);
+  const std::uint8_t* const data0 = w.data + (static_cast<std::uint64_t>(row0) * w.row_bytes);
+  const bool al16_0 = ((reinterpret_cast<std::uintptr_t>(data0) & 15U) == 0U);
+  const float rscale0 = RowScale(w, row0);
+
+  float acc[kRows];
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) acc[r] = 0.0f;
+
+  for (std::uint32_t c = tid; c < chunks; c += kAfGVecThreads) {
+    const std::uint32_t grp0 = (c << 5U) / w.group;
+    const uint4 c0 = AffineLoad16(data0 + (c << 4U), al16_0);
+    const float s0 = AffineLoadScalar(w.scales, srow0, grp0, elem_g);
+    const float b0 = (w.biases != nullptr) ? AffineLoadScalar(w.biases, srow0, grp0, elem_g) : 0.0f;
+    const std::uint32_t w0_arr[4] = {c0.x, c0.y, c0.z, c0.w};
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      const auto* const x4 = reinterpret_cast<const float4*>(
+          a.x + (static_cast<std::uint64_t>(r) * a.x_stride) + (c << 5U));
+      float sx = 0.0f;
+      float q0 = 0.0f;
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float4 xa = x4[2 * q];
+        const float4 xb = x4[(2 * q) + 1];
+        sx += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+        q0 += AffineDot8(w0_arr[q], xa, xb);
+      }
+      acc[r] = fmaf(s0, q0, fmaf(b0, sx, acc[r]));
+    }
+  }
+  DecodePdlLc();
+
+  __shared__ float red[kAfGVecThreads / 32U][kRows];
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    float v = acc[r];
+    v += __shfl_down_sync(0xFFFFFFFFU, v, 16);
+    v += __shfl_down_sync(0xFFFFFFFFU, v, 8);
+    v += __shfl_down_sync(0xFFFFFFFFU, v, 4);
+    v += __shfl_down_sync(0xFFFFFFFFU, v, 2);
+    v += __shfl_down_sync(0xFFFFFFFFU, v, 1);
+    if (lane == 0U) red[warp][r] = v;
+  }
+  __syncthreads();
+  if (tid == 0U) {
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      float sum = 0.0f;
+#pragma unroll
+      for (std::uint32_t wp = 0U; wp < (kAfGVecThreads / 32U); ++wp) {
+        sum += red[wp][r];
+      }
+      a.y[(static_cast<std::uint64_t>(r) * a.y_stride) + out] = sum * rscale0;
+    }
+  }
+}
+
 bool AffineGroupedVectorFits(const Operand& w);
 
 template <bool kGlu>
@@ -11227,26 +11309,27 @@ bool TryLaunchAffineBiasVector(const Args& a, Stream stream) {
       return false;
   }
   auto* const s = static_cast<cudaStream_t>(stream);
-  const auto run = [&]<int kRows>() {
+  const auto run = [&]<int kRows>() -> bool {
+    if constexpr (!kGlu) {
+      if (a.outputs <= 4U && a.w.k >= 1024U) {
+        return AffineLaunch<kAfGVecThreads>(AffineBiasVectorSmallNKernel<kRows>, dim3(a.outputs),
+                                            0U, s, 1U, a);
+      }
+    }
     constexpr std::uint32_t kOuts = kGlu ? 1U : 2U;
     if (a.w.k < 1024U) {
-      AffineBiasVectorKernel<kRows, kGlu, true>
-          <<<Blocks(a.outputs, (kAfGVecThreads / 16U) * kOuts), kAfGVecThreads, 0, s>>>(a);
-    } else {
-      AffineBiasVectorKernel<kRows, kGlu, false>
-          <<<Blocks(a.outputs, (kAfGVecThreads / 32U) * kOuts), kAfGVecThreads, 0, s>>>(a);
+      return AffineLaunch<kAfGVecThreads>(
+          AffineBiasVectorKernel<kRows, kGlu, true>,
+          dim3(Blocks(a.outputs, (kAfGVecThreads / 16U) * kOuts)), 0U, s, 1U, a);
     }
+    return AffineLaunch<kAfGVecThreads>(
+        AffineBiasVectorKernel<kRows, kGlu, false>,
+        dim3(Blocks(a.outputs, (kAfGVecThreads / 32U) * kOuts)), 0U, s, 1U, a);
   };
-  if (a.rows == 1U) {
-    run.template operator()<1>();
-  } else if (a.rows == 2U) {
-    run.template operator()<2>();
-  } else if (a.rows == 3U) {
-    run.template operator()<3>();
-  } else {
-    run.template operator()<4>();
-  }
-  return true;
+  if (a.rows == 1U) return run.template operator()<1>();
+  if (a.rows == 2U) return run.template operator()<2>();
+  if (a.rows == 3U) return run.template operator()<3>();
+  return run.template operator()<4>();
 }
 
 bool AffineGroupedVectorFits(const Operand& w) {
