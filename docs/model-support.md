@@ -46,9 +46,9 @@ with **2 `kSlower`** and **0 `kUnmeasured`** remaining (up from M3.5 closeout's
   - `qwen3-tts-12hz-1.7b-base` (`d2a3e3c2` speech HTTP micro-batch coalesce: `6/6 faster`, `c2_wall_s` `0.9425×` → `1.4624×`, [report](experiments/m37-roofline/qwen3-tts-17b-abba-qualify.md))
   - All 4 Gemma-4 QAT vision encoders (`gemma-4-26b-a4b-it-qat-{,google-}vision*`, `gemma-4-31b-it-qat-{,google-}vision*`: `1.6355×–1.6503×` faster than `llama.cpp mtmd`, `mean_cos >= 0.9988`, [report](experiments/m37-roofline/gemma4-qat-encoders-abba-qualify.md))
   - `inkling2-mini-vision-bf16` (`c6fad5d2` shared vision encoder optimizations: `0.6426×` → `1.3700×` faster vs `ink_vision_ref.py`, `1.076×` vs unspiked `15.37 ms`, `mean_cos=0.999305`, [report](experiments/m37-roofline/inkling2-mini-vision-abba-qualify.md))
-- **2 remaining `kSlower` entries (both in `kApprovals`):**
-  - `qwen3.8-flash-next-modelopt-mtp-mia47172` (base target now `QUALIFIED` 8/8 faster; `e3cce838` lifted MTP C2 `+3.21%` / C4 `+7.67%` and `d05af4b7` unblocked stage-local `RunChainedDraft` — awaits closing ABBA vs Mia vLLM MTP) → **M3.7 W7**
-  - `qwen3.8-flash-next-mlx` (`66599fd4` + `a38d7df8` + `7fc8fe00` + `d05af4b7`: decode `+18.5%–21.6%`, `prefill_8k` `+17.5%` to `2364 tok/s` mean / `2438 tok/s` peak, `569a9b8a` saves `2.435 s` instantiate & `181 MiB`; awaits closing ABBA vs TensorFold) → **M3.7 W1/W5**
+  - `qwen3.8-flash-next-modelopt-mtp-mia47172` (`2254cef1`, `n=7` swap ABBA vs `Mia vLLM (MTP 3)`: `greedy_ok=true`, `cache_n_violations=0`, `4 faster`, `1 parity`, `0 failing`: `prefill_8k 1.5155×` [`3188.3` vs `2104.8`], `decode_8k 1.2306×` [`44.12` vs `35.98`], `c1_decode 1.1299×`, `c2_decode 1.0144×` [`parity`, 1sLB `0.9913×`], `c4_decode 1.0549×` [`faster`, `88.41` vs `83.88`, 1sLB `1.0344×`, 7/7 blocks won], `c1_wall 1.1282×`, `c4_wall 1.0237×`)
+- **1 remaining `kSlower` entry (in `kApprovals`):**
+  - `qwen3.8-flash-next-mlx` (`66599fd4`..`ef1809ac`: `decode_8k 1.10×`, `c1 1.04×`, `c2 1.09×`, `prefill_8k 0.956×` / raw GPU `3098 tok/s` `+5.1%` vs TensorFold, `c4 0.924×`, 100% deterministic `greedy_ok=true`; Wave 24A optimizing `AffineGroupedVector256Kernel` from `199 GB/s` toward `240+ GB/s`) → **M3.7**
 
 Qwen3.8's v0 GGML-experts form has no v1
 import and is no longer served. Qwen-Image-2.1 is served from its v1

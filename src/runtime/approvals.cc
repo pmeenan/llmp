@@ -3586,8 +3586,12 @@ constexpr std::array kApprovals{
              .performance = PerformanceStatus::kQualified},
     // Its MTP drafter (`llmp import --component mtp --draft-head`), with
     // Mia's selected head; composed with the approved native target.
-    // Owner-pass M3.5 closeout exception (2026-11-29): inherits base target's
-    // C4 decode gap; deferred to M3.7 W3 + W6.
+    // D-142 n=7 swap ABBA vs Mia vLLM (MTP 3) on spark @ 2254cef1 (2026-12-03,
+    // greedy_ok=true, cache_n_violations=0): QUALIFIED (4 faster, 1 parity,
+    // 0 failing: prefill_8k 1.5155x [3188.3 vs 2104.8], decode_8k 1.2306x
+    // [44.12 vs 35.98], c1_decode 1.1299x [41.31 vs 36.64], c2_decode 1.0144x
+    // parity [1sLB 0.9913x], c4_decode 1.0549x faster [88.41 vs 83.88, 1sLB
+    // 1.0344x, 7/7 blocks won], c1_wall 1.1282x, c4_wall 1.0237x faster).
     Approval{.name = "qwen3.8-flash-next-modelopt-mtp-mia47172",
              .label = "Qwen3.8 ModelOpt MTP",
              .architecture = "qwen4exp-mtp",
@@ -3606,7 +3610,7 @@ constexpr std::array kApprovals{
              .policy = ApprovedPolicy::kMappingOrNone,
              .target = "qwen3.8-flash-next-modelopt",
              .mapping = &spec::mappings::Qwen38MtpMapping,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Re-imported self-contained (SelfArt, 2026-11-16), its model type the
     // checkpoint's own (`qwen4_exp`, a dialect of this mapping); its payload
     // byte for byte the earlier import's.
