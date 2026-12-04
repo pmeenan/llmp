@@ -217,22 +217,26 @@ approaches where models are already bandwidth-saturated. Every optimization
 lands in shared components, patterns, or kernels (D-107) and defaults to
 enabled across its valid architectural domain (Rule 11).
 
-**Exit criterion (owner direction, 2026-12-01, 2026-12-02 & 2026-12-03):** **Optimize until
-genuine diminishing returns — never stop early at bare `1.000×` parity.**
+**Exit criterion (owner direction, 2026-12-01, 2026-12-02, 2026-12-03 & 2026-12-04):** **Optimize until
+genuine diminishing returns — never stop early at bare `1.000×` parity or try to
+close M3.7 while waves are still delivering clear wins.**
 Continue pushing GPU utilization, **true** memory bandwidth limits (`>= 90%` of
-each platform's measured streaming ceiling — `~250 GB/s` on GB10, `~855 GB/s`
-on RTX 3080 Ti — and never declare a kernel memory-bound just because DRAM
-utilization approaches the ceiling: verify that transferred bytes themselves
-are minimized so it is not a *false* memory limit caused by avoidable
-intermediate activation round-trips, L2-overflow corridor passes, redundant
-expert weight reads, or unnecessary state re-reads/writes), cross-op
-register/SMEM value reuse, and generalizing static limits into explicit
+each platform's measured pure-DRAM streaming ceiling from `bw_ceiling.cu` —
+**`235.0 GB/s`** pure read / **`215.3 GB/s`** R+W copy on GB10 `sm_121a`,
+**`849.7 GB/s`** pure read / **`801.7 GB/s`** R+W copy on RTX 3080 Ti `sm_86` —
+and never declare a kernel memory-bound just because DRAM utilization approaches
+the ceiling: verify that transferred bytes themselves are minimized so it is not
+a *false* memory limit caused by avoidable intermediate activation round-trips,
+L2-overflow corridor passes, redundant expert weight reads, or unnecessary state
+re-reads/writes), compute-bound Tensor-Core utilization (`85.4 TFLOPS` BF16-F32
+cuBLAS on GB10; `71 / 142 / 272` BF16 / FP16 / INT8 TFLOPS on RTX 3080 Ti),
+cross-op register/SMEM value reuse, and generalizing static limits into explicit
 device/shape/budget-derived calculations (plus bounded in-memory startup
-micro-tuning) across all major shared formats (GGUF, NVFP4, MXFP8, EXL3, MLX)
-on **both GB10 (`sm_121a`) and RTX 3080 Ti (`sm_86`, fitting `<12 GB` models
-under `hostlock shared`, unlocking Ampere-compatible optimizations like
-`cp.async` INT8 MMA and 80-SM saturation)** until remaining hardware-roofline
-headroom is genuinely marginal.
+micro-tuning) across all major shared formats (GGUF, NVFP4, MXFP8, FP8, EXL3,
+MLX/AWQ/GPTQ, BF16) on **both GB10 (`sm_121a`) and RTX 3080 Ti (`sm_86`,
+fitting `<12 GB` models under `hostlock shared`, unlocking Ampere-compatible
+optimizations like `cp.async` FP16/INT8 MMA, packed ops, and 80-SM saturation)**
+until remaining hardware-roofline headroom is genuinely marginal.
 
 **Edge-case retrospective & generalization rule (owner direction, 2026-12-03):**
 Whenever profiling uncovers an edge-case bottleneck or missed optimization on
@@ -374,18 +378,34 @@ and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
     remaining quants, `F13-Nemotron-VL` VLM serving, `FLUX.2-klein-9B`
     default-store approval & `ideogram-4-fp8`, `FAM-OPT`).
 
-**Exit criteria:**
+**Exit criteria (all required — do NOT propose closeout until every gate below is met):**
 
-- Every workstream W1–W6 has recorded before/after GB10 Layer-1 roofline
-  (`eff_bw_gb_s`, `%` sustained LPDDR5X, `eff_tflops`, `%` tier peak) and
-  Layer-2 telemetry across representative models of each affected format and
-  architecture, with zero D-142 or quality regressions.
-- MoE prefill compute utilization and Band-C decode bandwidth efficiency show
-  measured, reproducible gains across multiple formats; any remaining `<65%`
-  Band-C outlier has an `ncu`-verified physical explanation recorded in
-  `docs/optimization-inventory.md`.
-- Updated `docs/optimization-inventory.md` and `docs/model-support.md` reflect
-  the new post-D-142 baselines before M4 entry.
+- **Both targets audited & ≥ 90% roofline (or verified physical floor):** Every
+  major shared format (GGUF Q4_K/Q8_0/IQ2/IQ3/PQ2_0, NVFP4, MXFP8, FP8, EXL3,
+  MLX/AWQ/GPTQ, BF16) has recorded before/after hardware-roofline numbers
+  against the measured device ceilings on **both GB10 (`sm_121a`: `235.0 GB/s`
+  pure read / `215.3 GB/s` copy, `85.4 TFLOPS` BF16) and RTX 3080 Ti (`sm_86`:
+  `849.7 GB/s` pure read / `801.7 GB/s` copy, `71/142/272` BF16/FP16/INT8
+  TFLOPS)** for both decode (C1 & C4) and prefill. Every bandwidth-bound
+  configuration reaches **`>= 90%`** of its measured streaming ceiling with
+  minimized transferred bytes (no false memory limits) and compute-bound
+  prefills saturate their Tensor-Core tier — OR any configuration remaining
+  below `90%` has an explicit profile/counter-verified physical explanation
+  (e.g. small-model launch/Amdahl floor, recurrent/attention share, or NVMe
+  IOPS floor) recorded in `docs/optimization-inventory.md` confirming genuine
+  diminishing returns.
+- **No premature closeout while big wins remain:** Recent optimization waves
+  must actually show diminishing returns (`< ~1–2%` remaining recoverable
+  headroom) rather than multi-percent/double-digit wins still being uncovered.
+- **D-142 qualification complete (`101 / 101`):** Zero `kSlower` and zero
+  `kUnmeasured` entries across all four `src/runtime/approvals.cc` tables
+  (including `qwen3.8-flash-next-mlx`), with zero quality regressions.
+- **Clean verification across all hosts & presets:** Binary-wide
+  `tools/pdl_audit.py` (`0` hazards, `0` warnings), `0` stack spills on hot
+  kernels, `100%` green tests across `native`, `native-gpu`, `cpu`,
+  `spark-native` (CPU + GPU), `cross-asan`, and `cross-tsan`, plus updated
+  `docs/optimization-inventory.md` and `docs/model-support.md` before M3.8
+  entry.
 
 ## M3.8 — Universal modalities and 3D generation  `pending`
 
