@@ -172,6 +172,18 @@ some CUDA smoke tests can run on the workstation before a Spark, but Spark
 capabilities (VMM behaviour on GB10, GDS mode, unified-memory accounting) are
 only measurable on a Spark. The Spark-side inventory follows.
 
+## Additional test hosts (2026-12-04)
+
+Recorded for multi-architecture capability-gating validation and future platform
+ports (D-110).
+
+| SSH Host | Platform / GPU | Key Specs & Status |
+| --- | --- | --- |
+| `wsl` | Windows WSL2 (`6.18.58.1-microsoft-standard-WSL2`, x86-64) + **NVIDIA GeForce RTX 4080 SUPER (`sm_89`, Ada Lovelace)** | Driver `610.88`, `16 GiB` VRAM, `80 SMs`, `64 MiB` L2, `99 KiB` opt-in SMEM, i9-14900KF (32T), `788 GiB` free, passwordless sudo, available anytime. Probed 2026-12-04: `VMM=1`, both `cuMemCreate(device, 2 MiB)` and `cuMemCreate(host_numa, 2 MiB)` succeed (`rc=0`); measured streaming ceilings (512 MiB): **Pure Read `714.29 GB/s`** peak (`698.28` mean), **Copy R+W `635.50 GB/s`** peak (`631.44` mean). Validates `kHwFp8 && !kHwFp4` capability-gated dispatch + `64 MiB` L2 + WSL2 `/dev/dxg`. |
+| `plex` | **Intel Arc Pro B50** | Reserved for future Intel/SYCL port (D-110). |
+| `max` | **Apple M5 Pro Mac** (`128 GiB` unified) | Reserved for future Apple/Metal port (D-110). |
+| `m1` | **Apple M1 Mac** (`16` or `32 GiB` unified) | Reserved for future Apple/Metal port (D-110). |
+
 ### Toolchain smoke follow-up (2026-09-21)
 
 The [M0 smoke](experiments/toolchain-smoke/README.md) passed native C++23,
