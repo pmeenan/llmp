@@ -555,10 +555,13 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+__device__ __forceinline__ float4 Bf16x4(uint2 raw);
+
 // res + out · (2 · sigmoid(inject / hc)), four columns a thread.
 __global__ void HcCombineKernel(const float4* __restrict__ res, const float4* __restrict__ out,
                                 const float* __restrict__ inject, float4* __restrict__ dst,
-                                int width4, int hc, std::int64_t n4, float inv_hc, float bias) {
+                                int width4, int hc, std::int64_t n4, float inv_hc, float bias,
+                                bool bf16_in = false) {
   const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
   if (i >= n4) {
     return;
@@ -568,7 +571,7 @@ __global__ void HcCombineKernel(const float4* __restrict__ res, const float4* __
   const std::int64_t t = row / hc;
   const float w = Scale(Sigmoid(Scale(inject[row], inv_hc, bias)), 2.0f, bias);
   const float4 b = out[(t * width4) + c4];
-  const float4 r = res[i];
+  const float4 r = bf16_in ? Bf16x4(reinterpret_cast<const uint2*>(res)[i]) : res[i];
   dst[i] = make_float4(r.x + __fmul_rn(b.x, w), r.y + __fmul_rn(b.y, w), r.z + __fmul_rn(b.z, w),
                        r.w + __fmul_rn(b.w, w));
 }
@@ -1230,7 +1233,8 @@ __global__ void MoeCombineHcKernel(const void* __restrict__ down_raw,
                                    const float4* __restrict__ res,
                                    const float* __restrict__ inject, float4* __restrict__ dst,
                                    int width4, int used, int ids_stride, int experts, int hc,
-                                   float inv_hc, float bias, std::int64_t total4) {
+                                   float inv_hc, float bias, std::int64_t total4,
+                                   bool bf16_in = false) {
   const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
   if (i >= total4) {
     return;
@@ -1244,7 +1248,7 @@ __global__ void MoeCombineHcKernel(const void* __restrict__ down_raw,
     const std::int64_t row = (t * hc) + k;
     const float w = Scale(Sigmoid(Scale(inject[row], inv_hc, bias)), 2.0f, bias);
     const std::int64_t idx = (row * width4) + c4;
-    const float4 r = res[idx];
+    const float4 r = bf16_in ? Bf16x4(reinterpret_cast<const uint2*>(res)[idx]) : res[idx];
     dst[idx] = make_float4(r.x + __fmul_rn(acc.x, w), r.y + __fmul_rn(acc.y, w),
                            r.z + __fmul_rn(acc.z, w), r.w + __fmul_rn(acc.w, w));
   }
@@ -3597,7 +3601,8 @@ template <bool kCombine, HcFastInject kInjectMode, bool kPrefetch>
 __global__ void __launch_bounds__(1024, 1)
     HcPrepFastKernel(const float4* x, const float4* __restrict__ norm, HcInjectDevice inject_q,
                      const float4* out, const float* logits_in, float4* __restrict__ streams,
-                     uint2* __restrict__ normed, float* __restrict__ logits, int width, float eps) {
+                     uint2* __restrict__ normed, float* __restrict__ logits, int width, float eps,
+                     bool bf16_in = false, bool bf16_out = false) {
   constexpr int kHc = 4;
   constexpr float kInvHc = 0.25f;
   __shared__ float shared[32 * kHc];
@@ -3606,7 +3611,6 @@ __global__ void __launch_bounds__(1024, 1)
   const int c4 = static_cast<int>(threadIdx.x);
   const int w4 = width / 4;
   const bool live = c4 < w4;
-  const std::int64_t row = t * kHc * w4;
   // Prefetch norm and inject weights into L2 before reading x when token count
   // is small (decode/verify, L2-cold). Skip for large prefill grids where the
   // weights are already L2-resident across many CTAs.
@@ -3676,45 +3680,61 @@ __global__ void __launch_bounds__(1024, 1)
   }
   float4 v[kHc];
   float sums[kHc];
-  float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  if constexpr (kCombine) {
-    if (live) {
-      if constexpr (!kPrefetch) {
-        o = __ldcs(&out[(t * w4) + c4]);
-      } else {
-        o = out[(t * w4) + c4];
-      }
-    }
-  }
 #pragma unroll
   for (int k = 0; k < kHc; ++k) {
     sums[k] = 0.0f;
     v[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   }
   if (live) {
-    // Batch all 4 float4 reads before issuing any streaming stores to avoid
+    const std::int64_t off = (t * kHc * w4) + c4;
+    // Batch all 4 stream reads before issuing any streaming stores to avoid
     // LPDDR5X read/write bus-turnaround bubbles on long-prompt prefill.
+    if (bf16_in) {
+      const auto* x_bf16 = reinterpret_cast<const uint2*>(x);
 #pragma unroll
-    for (int k = 0; k < kHc; ++k) {
-      if constexpr (!kPrefetch) {
-        v[k] = __ldcs(&x[row + (static_cast<std::int64_t>(k) * w4) + c4]);
-      } else {
-        v[k] = x[row + (static_cast<std::int64_t>(k) * w4) + c4];
+      for (int k = 0; k < kHc; ++k) {
+        const uint2 raw = !kPrefetch
+                              ? __ldcs(&x_bf16[off + (static_cast<std::int64_t>(k) * w4)])
+                              : x_bf16[off + (static_cast<std::int64_t>(k) * w4)];
+        v[k] = Bf16x4(raw);
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < kHc; ++k) {
+        if constexpr (!kPrefetch) {
+          v[k] = __ldcs(&x[off + (static_cast<std::int64_t>(k) * w4)]);
+        } else {
+          v[k] = x[off + (static_cast<std::int64_t>(k) * w4)];
+        }
       }
     }
     if constexpr (kCombine) {
+      const float4 o = !kPrefetch ? __ldcs(&out[(t * w4) + c4]) : out[(t * w4) + c4];
 #pragma unroll
       for (int k = 0; k < kHc; ++k) {
         const float g = gains[k];
         v[k] = make_float4(fmaf(o.x, g, v[k].x), fmaf(o.y, g, v[k].y), fmaf(o.z, g, v[k].z),
                            fmaf(o.w, g, v[k].w));
       }
+      if (bf16_out) {
+        auto* streams_bf16 = reinterpret_cast<uint2*>(streams);
 #pragma unroll
-      for (int k = 0; k < kHc; ++k) {
-        if constexpr (!kPrefetch) {
-          __stcs(&streams[row + (static_cast<std::int64_t>(k) * w4) + c4], v[k]);
-        } else {
-          streams[row + (static_cast<std::int64_t>(k) * w4) + c4] = v[k];
+        for (int k = 0; k < kHc; ++k) {
+          const uint2 packed = ToBf16x4(v[k]);
+          if constexpr (!kPrefetch) {
+            __stcs(&streams_bf16[off + (static_cast<std::int64_t>(k) * w4)], packed);
+          } else {
+            streams_bf16[off + (static_cast<std::int64_t>(k) * w4)] = packed;
+          }
+        }
+      } else {
+#pragma unroll
+        for (int k = 0; k < kHc; ++k) {
+          if constexpr (!kPrefetch) {
+            __stcs(&streams[off + (static_cast<std::int64_t>(k) * w4)], v[k]);
+          } else {
+            streams[off + (static_cast<std::int64_t>(k) * w4)] = v[k];
+          }
         }
       }
     }
@@ -3728,6 +3748,7 @@ __global__ void __launch_bounds__(1024, 1)
   const float inverse = 1.0f / static_cast<float>(width);
   if (live) {
     const int col_base = c4 * 4;
+    const std::int64_t off = (t * kHc * w4) + c4;
 #pragma unroll
     for (int k = 0; k < kHc; ++k) {
       const float s = rsqrtf(fmaf(sums[k], inverse, eps));
@@ -3736,9 +3757,9 @@ __global__ void __launch_bounds__(1024, 1)
           make_float4(s * v[k].x * w.x, s * v[k].y * w.y, s * v[k].z * w.z, s * v[k].w * w.w);
       const uint2 xn_bf16 = ToBf16x4(xn);
       if constexpr (!kPrefetch) {
-        __stcs(&normed[row + (static_cast<std::int64_t>(k) * w4) + c4], xn_bf16);
+        __stcs(&normed[off + (static_cast<std::int64_t>(k) * w4)], xn_bf16);
       } else {
-        normed[row + (static_cast<std::int64_t>(k) * w4) + c4] = xn_bf16;
+        normed[off + (static_cast<std::int64_t>(k) * w4)] = xn_bf16;
       }
       const int col = (k * width) + col_base;
       if constexpr (kInjectMode == HcFastInject::kBf16) {
@@ -3754,7 +3775,7 @@ __global__ void __launch_bounds__(1024, 1)
         const std::uint32_t c_off = static_cast<std::uint32_t>(col) >> 1U;
         const std::uint32_t s_stride = static_cast<std::uint32_t>(inject_q.scale_row_bytes);
         const std::uint32_t c_stride = static_cast<std::uint32_t>(inject_q.code_row_bytes);
-#pragma unroll
+#pragma unroll 1
         for (int m = 0; m < kHc; ++m) {
           const std::uint32_t goff = (static_cast<std::uint32_t>(m) * s_stride) + g2;
           const float sc = __uint_as_float(
@@ -3771,7 +3792,278 @@ __global__ void __launch_bounds__(1024, 1)
                                         fmaf(sc, static_cast<float>((packed >> 4U) & 15U), bi),
                                         fmaf(sc, static_cast<float>((packed >> 8U) & 15U), bi),
                                         fmaf(sc, static_cast<float>((packed >> 12U) & 15U), bi));
-          dots[m] += Dot4(xn, iw);
+          const float d = Dot4(xn, iw);
+          if (m == 0) {
+            dots[0] += d;
+          } else if (m == 1) {
+            dots[1] += d;
+          } else if (m == 2) {
+            dots[2] += d;
+          } else {
+            dots[3] += d;
+          }
+        }
+      } else {
+#pragma unroll
+        for (int m = 0; m < kHc; ++m) {
+          dots[m] += Dot4(xn, HcLoadInject4(inject_q, m, col));
+        }
+      }
+    }
+  }
+  BlockSums<kHc>(dots, kHc, shared);
+  if (threadIdx.x < kHc) {
+    const float val = threadIdx.x == 0   ? dots[0]
+                      : threadIdx.x == 1 ? dots[1]
+                      : threadIdx.x == 2 ? dots[2]
+                                         : dots[3];
+    logits[(t * kHc) + threadIdx.x] = val;
+  }
+}
+
+// Register-fused MoE combine + 4-stream HcPrepFast: eliminates the intermediate
+// F32 [width, t] combine buffer round-trip and supports compact BF16 internal
+// HC residual streams.
+template <HcFastInject kInjectMode>
+__global__ void __launch_bounds__(1024, 1) MoeCombineHcPrepFastKernel(
+    const void* down_raw, const std::int32_t* ids, const float* __restrict__ down_scale,
+    const float* weights, const float4* shared_exp, const float* shared_gate, int used,
+    int ids_stride, int experts, const float4* x, const float4* __restrict__ norm,
+    HcInjectDevice inject_q, const float* logits_in, float4* __restrict__ streams,
+    uint2* __restrict__ normed, float* __restrict__ logits, int width, float eps, bool bf16_down,
+    bool prefetch, bool bf16_in, bool bf16_out) {
+  constexpr int kHc = 4;
+  constexpr float kInvHc = 0.25f;
+  __shared__ float shared[32 * kHc];
+  __shared__ float gains[kHc];
+  __shared__ float s_weights[32];
+  __shared__ float s_down_scale[32];
+  __shared__ float s_shared_gate;
+  const std::int64_t t = blockIdx.x;
+  const int c4 = static_cast<int>(threadIdx.x);
+  const int w4 = width / 4;
+  const bool live = c4 < w4;
+  const std::int64_t row = t * kHc * w4;
+  if (prefetch) {
+    if (live) {
+      const int col_base = c4 * 4;
+#pragma unroll
+      for (int k = 0; k < kHc; ++k) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + (static_cast<std::int64_t>(k) * w4) +
+                                                      c4));
+      }
+      if constexpr (kInjectMode == HcFastInject::kBf16) {
+        const auto* bf = reinterpret_cast<const uint2*>(inject_q.codes);
+#pragma unroll
+        for (int m = 0; m < kHc; ++m) {
+#pragma unroll
+          for (int k = 0; k < kHc; ++k) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(
+                bf + (static_cast<std::int64_t>(m) * kHc * w4) +
+                (static_cast<std::int64_t>(k) * w4) + c4));
+          }
+        }
+      } else if constexpr (kInjectMode == HcFastInject::kMlx4Bf16) {
+        const bool group_head = (col_base & (inject_q.group - 1)) == 0;
+#pragma unroll
+        for (int m = 0; m < kHc; ++m) {
+          const std::int64_t crow = static_cast<std::int64_t>(m) * inject_q.code_row_bytes;
+          const std::int64_t srow = static_cast<std::int64_t>(m) * inject_q.scale_row_bytes;
+#pragma unroll
+          for (int k = 0; k < kHc; ++k) {
+            const int col = (k * width) + col_base;
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.codes + crow + (col >> 1)));
+            if (group_head) {
+              const std::int64_t goff =
+                  srow + (static_cast<std::int64_t>(col >> inject_q.group_shift) * 2);
+              asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.scales + goff));
+              asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.aux + goff));
+            }
+          }
+        }
+      } else {
+        const bool is_affine = (inject_q.kind == HcInjectKind::kAffine);
+        const std::int64_t c_stride = is_affine ? inject_q.code_row_bytes : inject_q.wide;
+        const int c_off_base = (is_affine && inject_q.bits == 4) ? (col_base >> 1) : col_base;
+        const int c_stream_step = (is_affine && inject_q.bits == 4) ? (width >> 1) : width;
+#pragma unroll
+        for (int m = 0; m < kHc; ++m) {
+          const std::int64_t crow = static_cast<std::int64_t>(m) * c_stride;
+#pragma unroll
+          for (int k = 0; k < kHc; ++k) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.codes + crow +
+                                                          (static_cast<std::int64_t>(k) *
+                                                           c_stream_step) +
+                                                          c_off_base));
+          }
+        }
+      }
+    }
+  }
+  ggml_cuda_pdl_sync();
+  ggml_cuda_pdl_lc();
+  if (threadIdx.x < kHc) {
+    gains[threadIdx.x] = 2.0f * Sigmoid(logits_in[(t * kHc) + threadIdx.x] * kInvHc);
+  }
+  if (static_cast<int>(threadIdx.x) < used) {
+    const int j = static_cast<int>(threadIdx.x);
+    s_weights[j] = weights != nullptr ? weights[(t * used) + j] : 1.0f;
+    s_down_scale[j] =
+        down_scale != nullptr ? ExpertScale(down_scale, ids[(t * ids_stride) + j], experts) : 1.0f;
+  }
+  if (threadIdx.x == 0) {
+    s_shared_gate =
+        (shared_exp != nullptr && shared_gate != nullptr) ? Sigmoid(shared_gate[t]) : 1.0f;
+  }
+  __syncthreads();
+  float4 v[kHc];
+  float sums[kHc];
+#pragma unroll
+  for (int k = 0; k < kHc; ++k) {
+    sums[k] = 0.0f;
+    v[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+  if (live) {
+    float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int j = 0; j < used; ++j) {
+      const float w = s_weights[j];
+      const std::int64_t idx = (((t * used) + j) * w4) + c4;
+      float4 d;
+      if (bf16_down) {
+        const auto* down_bf16 = static_cast<const uint2*>(down_raw);
+        const uint2 raw = !prefetch ? __ldcs(&down_bf16[idx]) : down_bf16[idx];
+        d = Bf16x4(raw);
+      } else {
+        const auto* down_f32 = static_cast<const float4*>(down_raw);
+        d = !prefetch ? __ldcs(&down_f32[idx]) : down_f32[idx];
+      }
+      float4 e;
+      if (down_scale == nullptr) {
+        e = make_float4(__fmul_rn(d.x, w), __fmul_rn(d.y, w), __fmul_rn(d.z, w), __fmul_rn(d.w, w));
+      } else {
+        const float ds = s_down_scale[j];
+        e = make_float4(__fmul_rn(d.x * ds, w), __fmul_rn(d.y * ds, w), __fmul_rn(d.z * ds, w),
+                        __fmul_rn(d.w * ds, w));
+      }
+      if (j == 0) {
+        o = e;
+      } else {
+        o = make_float4(o.x + e.x, o.y + e.y, o.z + e.z, o.w + e.w);
+      }
+    }
+    if (shared_exp != nullptr) {
+      const float g = s_shared_gate;
+      const float4 s = !prefetch ? __ldcs(&shared_exp[(t * w4) + c4]) : shared_exp[(t * w4) + c4];
+      o = make_float4(o.x + __fmul_rn(s.x, g), o.y + __fmul_rn(s.y, g), o.z + __fmul_rn(s.z, g),
+                      o.w + __fmul_rn(s.w, g));
+    }
+    if (bf16_in) {
+      const auto* x_bf16 = reinterpret_cast<const uint2*>(x);
+#pragma unroll
+      for (int k = 0; k < kHc; ++k) {
+        const uint2 raw = !prefetch
+                              ? __ldcs(&x_bf16[row + (static_cast<std::int64_t>(k) * w4) + c4])
+                              : x_bf16[row + (static_cast<std::int64_t>(k) * w4) + c4];
+        v[k] = Bf16x4(raw);
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < kHc; ++k) {
+        v[k] = !prefetch ? __ldcs(&x[row + (static_cast<std::int64_t>(k) * w4) + c4])
+                         : x[row + (static_cast<std::int64_t>(k) * w4) + c4];
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < kHc; ++k) {
+      const float g = gains[k];
+      v[k] = make_float4(fmaf(o.x, g, v[k].x), fmaf(o.y, g, v[k].y), fmaf(o.z, g, v[k].z),
+                         fmaf(o.w, g, v[k].w));
+    }
+    if (bf16_out) {
+      auto* streams_bf16 = reinterpret_cast<uint2*>(streams);
+#pragma unroll
+      for (int k = 0; k < kHc; ++k) {
+        const uint2 packed = ToBf16x4(v[k]);
+        if (!prefetch) {
+          __stcs(&streams_bf16[row + (static_cast<std::int64_t>(k) * w4) + c4], packed);
+        } else {
+          streams_bf16[row + (static_cast<std::int64_t>(k) * w4) + c4] = packed;
+        }
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < kHc; ++k) {
+        if (!prefetch) {
+          __stcs(&streams[row + (static_cast<std::int64_t>(k) * w4) + c4], v[k]);
+        } else {
+          streams[row + (static_cast<std::int64_t>(k) * w4) + c4] = v[k];
+        }
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < kHc; ++k) {
+      sums[k] = Dot4(v[k], v[k]);
+    }
+  }
+  BlockSums<kHc>(sums, kHc, shared);
+  float dots[kHc] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const float inverse = 1.0f / static_cast<float>(width);
+  if (live) {
+    const int col_base = c4 * 4;
+    const std::int64_t off = (t * kHc * w4) + c4;
+#pragma unroll
+    for (int k = 0; k < kHc; ++k) {
+      const float s = rsqrtf(fmaf(sums[k], inverse, eps));
+      const float4 w = norm[(static_cast<std::int64_t>(k) * w4) + c4];
+      const float4 xn =
+          make_float4(s * v[k].x * w.x, s * v[k].y * w.y, s * v[k].z * w.z, s * v[k].w * w.w);
+      const uint2 xn_bf16 = ToBf16x4(xn);
+      if (!prefetch) {
+        __stcs(&normed[off + (static_cast<std::int64_t>(k) * w4)], xn_bf16);
+      } else {
+        normed[off + (static_cast<std::int64_t>(k) * w4)] = xn_bf16;
+      }
+      const int col = (k * width) + col_base;
+      if constexpr (kInjectMode == HcFastInject::kBf16) {
+        const auto* bf = reinterpret_cast<const uint2*>(inject_q.codes);
+#pragma unroll
+        for (int m = 0; m < kHc; ++m) {
+          const std::int64_t at =
+              (static_cast<std::int64_t>(m) * kHc * w4) + (static_cast<std::int64_t>(k) * w4) + c4;
+          dots[m] += Dot4(xn, Bf16x4(__ldg(bf + at)));
+        }
+      } else if constexpr (kInjectMode == HcFastInject::kMlx4Bf16) {
+        const std::uint32_t g2 = static_cast<std::uint32_t>(col >> inject_q.group_shift) * 2U;
+        const std::uint32_t c_off = static_cast<std::uint32_t>(col) >> 1U;
+        const std::uint32_t s_stride = static_cast<std::uint32_t>(inject_q.scale_row_bytes);
+        const std::uint32_t c_stride = static_cast<std::uint32_t>(inject_q.code_row_bytes);
+#pragma unroll 1
+        for (int m = 0; m < kHc; ++m) {
+          const std::uint32_t goff = (static_cast<std::uint32_t>(m) * s_stride) + g2;
+          const float sc = __uint_as_float(
+              static_cast<std::uint32_t>(
+                  __ldg(reinterpret_cast<const std::uint16_t*>(inject_q.scales + goff)))
+              << 16U);
+          const float bi = __uint_as_float(
+              static_cast<std::uint32_t>(
+                  __ldg(reinterpret_cast<const std::uint16_t*>(inject_q.aux + goff)))
+              << 16U);
+          const auto* p = inject_q.codes + (static_cast<std::uint32_t>(m) * c_stride) + c_off;
+          const std::uint32_t packed = __ldg(reinterpret_cast<const std::uint16_t*>(p));
+          const float4 iw = make_float4(fmaf(sc, static_cast<float>(packed & 15U), bi),
+                                        fmaf(sc, static_cast<float>((packed >> 4U) & 15U), bi),
+                                        fmaf(sc, static_cast<float>((packed >> 8U) & 15U), bi),
+                                        fmaf(sc, static_cast<float>((packed >> 12U) & 15U), bi));
+          const float d = Dot4(xn, iw);
+          if (m == 0) {
+            dots[0] += d;
+          } else if (m == 1) {
+            dots[1] += d;
+          } else if (m == 2) {
+            dots[2] += d;
+          } else {
+            dots[3] += d;
+          }
         }
       } else {
 #pragma unroll
@@ -4625,19 +4917,24 @@ std::expected<void, KernelFailure> RunPleMix(LaunchContext& launch, ggml_tensor*
   });
 }
 
-std::expected<void, KernelFailure> RunHcCombine(LaunchContext& launch, ggml_tensor* node) {
+std::expected<void, KernelFailure> RunHcCombineEx(LaunchContext& launch, ggml_tensor* node,
+                                                  bool bf16_in) {
   if (auto checked = CheckHcCombine(node); !checked) {
     return checked;
   }
-  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+  return launch.Run(base::Bytes(0), [node, bf16_in](ggml_backend_cuda_context& context) {
     const ggml_tensor* res = node->src[0];
     const std::int64_t n4 = ggml_nelements(node) / 4;
     const int hc = static_cast<int>(res->ne[1]);
     HcCombineKernel<<<Blocks(n4, kThreads), kThreads, 0, context.stream()>>>(
         static_cast<const float4*>(res->data), static_cast<const float4*>(node->src[1]->data),
         static_cast<const float*>(node->src[2]->data), static_cast<float4*>(node->data),
-        static_cast<int>(res->ne[0] / 4), hc, n4, 1.0f / static_cast<float>(hc), 0.0f);
+        static_cast<int>(res->ne[0] / 4), hc, n4, 1.0f / static_cast<float>(hc), 0.0f, bf16_in);
   });
+}
+
+std::expected<void, KernelFailure> RunHcCombine(LaunchContext& launch, ggml_tensor* node) {
+  return RunHcCombineEx(launch, node, false);
 }
 
 namespace {
@@ -6532,12 +6829,12 @@ std::expected<void, KernelFailure> RunMoeCombineAdd(LaunchContext& launch, ggml_
   });
 }
 
-std::expected<void, KernelFailure> RunMoeCombineHc(LaunchContext& launch, ggml_tensor* combine,
-                                                   ggml_tensor* hc) {
+std::expected<void, KernelFailure> RunMoeCombineHcEx(LaunchContext& launch, ggml_tensor* combine,
+                                                     ggml_tensor* hc, bool bf16_in) {
   if (auto checked = CheckMoeCombineHc(combine, hc); !checked) {
     return checked;
   }
-  return launch.Run(base::Bytes(0), [combine, hc](ggml_backend_cuda_context& context) {
+  return launch.Run(base::Bytes(0), [combine, hc, bf16_in](ggml_backend_cuda_context& context) {
     const MoeCombineInputs in = ExtractMoeCombineInputs(combine);
     const ggml_tensor* res = hc->src[0];
     const int hc_streams = static_cast<int>(res->ne[1]);
@@ -6558,7 +6855,7 @@ std::expected<void, KernelFailure> RunMoeCombineHc(LaunchContext& launch, ggml_t
           static_cast<float4*>(hc->data), static_cast<int>(in.down->ne[0] / 4),
           static_cast<int>(in.down->ne[1]), ids_stride,
           in.scale != nullptr ? static_cast<int>(in.scale->ne[0]) : 0, hc_streams,
-          1.0f / static_cast<float>(hc_streams), 0.0f, total4);
+          1.0f / static_cast<float>(hc_streams), 0.0f, total4, bf16_in);
     } else {
       MoeCombineHcKernel<false><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
           in.down->data, ids_ptr,
@@ -6569,9 +6866,14 @@ std::expected<void, KernelFailure> RunMoeCombineHc(LaunchContext& launch, ggml_t
           static_cast<float4*>(hc->data), static_cast<int>(in.down->ne[0] / 4),
           static_cast<int>(in.down->ne[1]), ids_stride,
           in.scale != nullptr ? static_cast<int>(in.scale->ne[0]) : 0, hc_streams,
-          1.0f / static_cast<float>(hc_streams), 0.0f, total4);
+          1.0f / static_cast<float>(hc_streams), 0.0f, total4, bf16_in);
     }
   });
+}
+
+std::expected<void, KernelFailure> RunMoeCombineHc(LaunchContext& launch, ggml_tensor* combine,
+                                                   ggml_tensor* hc) {
+  return RunMoeCombineHcEx(launch, combine, hc, false);
 }
 
 std::expected<void, KernelFailure> RunGatedDeltaNetColumns(LaunchContext& launch,
@@ -7489,8 +7791,13 @@ std::expected<void, KernelFailure> RunSigmoidMulBf16(LaunchContext& launch, ggml
   });
 }
 
-std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor* node) {
-  if (auto checked = CheckHcPrep(node); !checked) {
+std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tensor* node,
+                                               bool bf16_in, bool bf16_out) {
+  if (bf16_in || bf16_out) {
+    if (auto checked = CheckHcPrepBf16(node, bf16_in, bf16_out); !checked) {
+      return checked;
+    }
+  } else if (auto checked = CheckHcPrep(node); !checked) {
     return checked;
   }
   const HcPrepLayout layout{.width = node->src[0]->ne[0],
@@ -7564,8 +7871,8 @@ std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor*
   const bool clusters = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_HOPPER;
   const bool quant_inject =
       inject_kind != HcInjectKind::kNone && inject_kind != HcInjectKind::kBf16;
-  return launch.Run(base::Bytes(0), [node, clusters, next, inject_q,
-                                     quant_inject](ggml_backend_cuda_context& context) {
+  return launch.Run(base::Bytes(0), [node, clusters, next, inject_q, quant_inject, bf16_in,
+                                     bf16_out](ggml_backend_cuda_context& context) {
     const HcPrepLayout l{.width = LlmpOpInt(node, 0),
                          .hc = LlmpOpInt(node, 1),
                          .t = LlmpOpInt(node, 2),
@@ -7602,7 +7909,7 @@ std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor*
       const auto launch_fast = [&](auto kernel) {
         const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(threads), 0, s);
         ggml_cuda_kernel_launch(kernel, params, x, norm, inject_q, out, logits_in, streams, normed,
-                                logits, width, eps);
+                                logits, width, eps, bf16_in, bf16_out);
       };
       if (l.combine) {
         if (fast_bf16) {
@@ -7689,6 +7996,105 @@ std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor*
       HcPrepKernel<false, false, false><<<grid, threads, 0, s>>>(x, norm, inject, inject_q, out,
                                                                  logits_in, streams, normed, logits,
                                                                  width, hc, eps, inv_hc);
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor* node) {
+  return RunHcPrepEx(launch, node, false, false);
+}
+
+std::expected<void, KernelFailure> RunMoeCombineHcPrepEx(LaunchContext& launch,
+                                                         ggml_tensor* combine, ggml_tensor* prep,
+                                                         bool bf16_in, bool bf16_out) {
+  if (auto checked = CheckMoeCombineHcPrep(combine, prep); !checked) {
+    return checked;
+  }
+  const HcPrepLayout layout{.width = prep->src[0]->ne[0],
+                            .hc = prep->src[0]->ne[1],
+                            .t = prep->src[0]->ne[2],
+                            .combine = true,
+                            .inject = true};
+  const auto raw_kind = static_cast<HcInjectKind>(LlmpOpInt(prep, 6));
+  const HcInjectKind inject_kind =
+      raw_kind == HcInjectKind::kNone ? HcInjectKind::kBf16 : raw_kind;
+  const std::int32_t affine_flags = static_cast<std::int32_t>(LlmpOpInt(prep, 7));
+  const bool affine_has_aux = (affine_flags & (1 << 23)) != 0;
+  int inject_arity = 0;
+  HcInjectDevice inject_q{};
+  inject_q.kind = inject_kind;
+  inject_q.wide = layout.width * layout.hc;
+  if (inject_kind == HcInjectKind::kBf16) {
+    inject_arity = 1;
+    inject_q.codes = static_cast<const std::uint8_t*>(prep->src[2]->data);
+  } else if (inject_kind == HcInjectKind::kAffine) {
+    inject_arity = affine_has_aux ? 3 : 2;
+    inject_q.codes = static_cast<const std::uint8_t*>(prep->src[2]->data);
+    inject_q.scales = static_cast<const std::uint8_t*>(prep->src[3]->data);
+    inject_q.aux = affine_has_aux ? static_cast<const std::uint8_t*>(prep->src[4]->data) : nullptr;
+    inject_q.code_row_bytes = prep->src[2]->ne[0];
+    inject_q.scale_row_bytes = prep->src[3]->ne[0];
+    inject_q.aux_row_bytes = affine_has_aux ? prep->src[4]->ne[0] : 0;
+    inject_q.bits = affine_flags & 0xFF;
+    inject_q.group = (affine_flags >> 8) & 0xFF;
+    inject_q.group_shift = (inject_q.group > 0 && (inject_q.group & (inject_q.group - 1)) == 0)
+                               ? __builtin_ctz(static_cast<unsigned>(inject_q.group))
+                               : -1;
+    inject_q.scale_elem = (affine_flags >> 20) & 3;
+    inject_q.zero_point = (affine_flags & (1 << 22)) != 0;
+  } else if (inject_kind == HcInjectKind::kMxfp8Split || inject_kind == HcInjectKind::kMxfp8Atoms) {
+    inject_arity = 2;
+    inject_q.codes = static_cast<const std::uint8_t*>(prep->src[2]->data);
+    inject_q.scales = static_cast<const std::uint8_t*>(prep->src[3]->data);
+  }
+  const int next = 2 + inject_arity;
+  return launch.Run(base::Bytes(0), [combine, prep, layout, next, inject_q, bf16_in,
+                                     bf16_out](ggml_backend_cuda_context& context) {
+    const MoeCombineInputs in = ExtractMoeCombineInputs(combine);
+    auto* blob = static_cast<std::uint8_t*>(prep->data);
+    const auto* x = static_cast<const float4*>(prep->src[0]->data);
+    const auto* norm = static_cast<const float4*>(prep->src[1]->data);
+    const auto* logits_in = static_cast<const float*>(prep->src[next + 1]->data);
+    auto* streams = reinterpret_cast<float4*>(blob + HcPrepLayout::streams());
+    auto* normed = reinterpret_cast<uint2*>(blob + layout.normed());
+    auto* logits = reinterpret_cast<float*>(blob + layout.logits());
+    const int width = static_cast<int>(layout.width);
+    const float eps = LlmpOpFloat(prep, 5);
+    const float4* shared_ptr =
+        in.shared != nullptr ? static_cast<const float4*>(in.shared->data) : nullptr;
+    const std::int32_t* ids_ptr =
+        in.ids != nullptr ? static_cast<const std::int32_t*>(in.ids->data) : nullptr;
+    const int ids_stride =
+        in.ids != nullptr ? static_cast<int>(in.ids->nb[1] / sizeof(std::int32_t)) : 0;
+    const int used = static_cast<int>(in.down->ne[1]);
+    const int experts = in.scale != nullptr ? static_cast<int>(in.scale->ne[0]) : 0;
+    const float* down_scale_ptr =
+        in.scale != nullptr ? static_cast<const float*>(in.scale->data) : nullptr;
+    const float* weights_ptr =
+        in.weights != nullptr ? static_cast<const float*>(in.weights->data) : nullptr;
+    const float* shared_gate_ptr =
+        in.gate != nullptr ? static_cast<const float*>(in.gate->data) : nullptr;
+    const auto threads = static_cast<unsigned>(((width / 4) + 31) / 32 * 32);
+    const auto grid = static_cast<unsigned>(layout.t);
+    const bool fast_bf16 = inject_q.kind == HcInjectKind::kBf16;
+    const bool mlx4_bf16 = !fast_bf16 && inject_q.kind == HcInjectKind::kAffine &&
+                           inject_q.bits == 4 && !inject_q.zero_point && inject_q.aux != nullptr &&
+                           inject_q.scale_elem == 2 && inject_q.group_shift >= 0;
+    const bool prefetch = (layout.t <= 16);
+    const bool bf16_down = (in.down->type == GGML_TYPE_BF16);
+    const auto launch_fused = [&](auto kernel) {
+      const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(threads), 0, context.stream());
+      ggml_cuda_kernel_launch(kernel, params, in.down->data, ids_ptr, down_scale_ptr, weights_ptr,
+                              shared_ptr, shared_gate_ptr, used, ids_stride, experts, x, norm,
+                              inject_q, logits_in, streams, normed, logits, width, eps, bf16_down,
+                              prefetch, bf16_in, bf16_out);
+    };
+    if (fast_bf16) {
+      launch_fused(MoeCombineHcPrepFastKernel<HcFastInject::kBf16>);
+    } else if (mlx4_bf16) {
+      launch_fused(MoeCombineHcPrepFastKernel<HcFastInject::kMlx4Bf16>);
+    } else {
+      launch_fused(MoeCombineHcPrepFastKernel<HcFastInject::kGeneric>);
     }
   });
 }

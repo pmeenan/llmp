@@ -5218,6 +5218,14 @@ constexpr std::array kPatterns = {
             .rewrite = &fusions::Rewrite,
             .numerical_change = NumericalChange::kBf16ProductInputAndResult,
             .round = 3},
+    Pattern{.name = "hc_bf16_residual",
+            .result = ir::Fused(FusedKind::kHcPrep),
+            .anchors = kFusedAnchors,
+            .match = &fusions::HcBf16ResidualMatch,
+            .own_checks = true,
+            .rewrite = &fusions::Rewrite,
+            .numerical_change = NumericalChange::kBf16ResidualCarry,
+            .round = 3},
     // Mamba2 SSM fusions: grouped gated RMSNorm, fused prefill chunk, and
     // multi-owner decode conv/scan cohorts.
     Pattern{.name = "ssm_gate_norm",

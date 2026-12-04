@@ -72,6 +72,13 @@ constexpr std::string_view kF9dBf16PrefillDigest =
 constexpr std::string_view kInk8Report = "docs/experiments/m35-ink8/README.md";
 constexpr std::string_view kInk8Digest =
     "fdb85a18a8ef8dc550e88c25e32b84e7ab0dc1eaeae937b2ef3b634d00dfe9c0";
+// W31A: BF16 internal HC residual carry between HcPrep / MoeCombineHcPrep /
+// MoeCombineHc / HcCombine on sm_121
+// (docs/experiments/m37-roofline/hc-bf16-residual-qgate.md).
+constexpr std::string_view kHcBf16ResidualReport =
+    "docs/experiments/m37-roofline/hc-bf16-residual-qgate.md";
+constexpr std::string_view kHcBf16ResidualDigest =
+    "245327b616b1c9050f0feff67cd2dce28cf868df62848fa06043b7f18b7a024d";
 // The accepted reports' SHA-256 digests (each report's identity in a plan's
 // attributed evidence).
 constexpr std::string_view kNativeNumericalEvidence =
@@ -466,6 +473,19 @@ constexpr std::array kEvidence{
                                .encodings = kF32,
                                .scope = kHcNormScope,
                                .rows_per_owner = 4096,
+                               .owners = 4,
+                               .stream_rows = true},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ResidualCarry,
+                               .semantic = "hc.sigmoid_bf16_residual_carry",
+                               .report = kHcBf16ResidualReport,
+                               .digest = kHcBf16ResidualDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kF32,
+                               .scope = kHcNormScope,
+                               .rows_per_owner = 8192,
                                .owners = 4,
                                .stream_rows = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,

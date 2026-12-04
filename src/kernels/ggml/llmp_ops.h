@@ -724,12 +724,29 @@ std::expected<void, KernelFailure> CheckMoeGlu(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMoeCombine(const ggml_tensor* node);
 inline constexpr std::string_view kMoeCombineAddName = "llmp.moe.combine_add";
 inline constexpr std::string_view kMoeCombineHcName = "llmp.moe.combine_hc";
+inline constexpr std::string_view kMoeCombineHcBf16InName = "llmp.moe.combine_hc.bf16_in";
+inline constexpr std::string_view kHcCombineBf16InName = "llmp.hc.combine.bf16_in";
+inline constexpr std::string_view kMoeCombineHcPrepName = "llmp.moe.combine_hc_prep";
+inline constexpr std::string_view kMoeCombineHcPrepBf16OutName =
+    "llmp.moe.combine_hc_prep.bf16_out";
+inline constexpr std::string_view kMoeCombineHcPrepBf16Name = "llmp.moe.combine_hc_prep.bf16";
+inline constexpr std::string_view kMoeCombineHcPrepBf16InName = "llmp.moe.combine_hc_prep.bf16_in";
+inline constexpr std::string_view kHcPrepBf16OutName = "llmp.hc.prep.bf16_out";
+inline constexpr std::string_view kHcPrepBf16Name = "llmp.hc.prep.bf16";
+inline constexpr std::string_view kHcPrepBf16InName = "llmp.hc.prep.bf16_in";
 bool MoeCombineAddPairs(const ggml_tensor* combine, const ggml_tensor* add);
 std::expected<void, KernelFailure> CheckMoeCombineAdd(const ggml_tensor* combine,
                                                       const ggml_tensor* add);
 bool MoeCombineHcPairs(const ggml_tensor* combine, const ggml_tensor* hc);
 std::expected<void, KernelFailure> CheckMoeCombineHc(const ggml_tensor* combine,
                                                      const ggml_tensor* hc);
+bool HcPrepFastEligible(const ggml_tensor* prep);
+const ggml_tensor* HcPrepCombineOutTensor(const ggml_tensor* prep);
+std::expected<void, KernelFailure> CheckHcPrepBf16(const ggml_tensor* node, bool bf16_in,
+                                                   bool bf16_out);
+bool MoeCombineHcPrepPairs(const ggml_tensor* combine, const ggml_tensor* prep);
+std::expected<void, KernelFailure> CheckMoeCombineHcPrep(const ggml_tensor* combine,
+                                                         const ggml_tensor* prep);
 std::expected<void, KernelFailure> CheckBf16(const ggml_tensor* node);
 // And the product's: cuBLAS's int extents, and both operands' rows k
 // elements apart (packed).
@@ -1451,6 +1468,8 @@ std::expected<void, KernelFailure> RunQRows(LaunchContext& launch, ggml_tensor* 
 std::expected<void, KernelFailure> RunArgmax(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunSampleRows(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcCombine(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunHcCombineEx(LaunchContext& launch, ggml_tensor* node,
+                                                  bool bf16_in);
 std::expected<void, KernelFailure> RunHcNorm(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcMix(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMoeGlu(LaunchContext& launch, ggml_tensor* node);
@@ -1459,6 +1478,11 @@ std::expected<void, KernelFailure> RunMoeCombineAdd(LaunchContext& launch, ggml_
                                                     ggml_tensor* add);
 std::expected<void, KernelFailure> RunMoeCombineHc(LaunchContext& launch, ggml_tensor* combine,
                                                    ggml_tensor* hc);
+std::expected<void, KernelFailure> RunMoeCombineHcEx(LaunchContext& launch, ggml_tensor* combine,
+                                                     ggml_tensor* hc, bool bf16_in);
+std::expected<void, KernelFailure> RunMoeCombineHcPrepEx(LaunchContext& launch,
+                                                         ggml_tensor* combine, ggml_tensor* prep,
+                                                         bool bf16_in, bool bf16_out);
 std::expected<void, KernelFailure> RunBf16(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tensor* node);
 std::optional<std::expected<void, KernelFailure>> TryRunBf16CompactMma(LaunchContext& launch,
@@ -1721,6 +1745,8 @@ std::expected<void, KernelFailure> CheckHcPrepSchedule(const ggml_tensor* node, 
 std::expected<void, KernelFailure> CheckHcLo(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcMixBf16(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tensor* node,
+                                               bool bf16_in, bool bf16_out);
 std::expected<void, KernelFailure> RunHcLo(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcMixBf16(LaunchContext& launch, ggml_tensor* node);
 

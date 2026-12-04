@@ -1065,4 +1065,70 @@ TEST_F(GgmlExtValidateTest, SinksNeedWholeGroupsOfEightQueryHeads) {
   Refused(kg::CheckFlashAttnMma(sparse));
 }
 
+TEST_F(GgmlExtValidateTest, HcPrepBf16AndMoeCombineHcPrepValidation) {
+  constexpr std::int64_t width = 64;
+  constexpr std::int64_t hc = 4;
+  constexpr std::int64_t rows = 8;
+  constexpr std::int64_t used = 4;
+
+  ggml_tensor* x = New(GGML_TYPE_F32, width, hc, rows);
+  ggml_tensor* norm = New(GGML_TYPE_F32, width * hc);
+  ggml_tensor* inject = New(GGML_TYPE_BF16, width * hc, hc);
+  ggml_tensor* logits_in = New(GGML_TYPE_F32, hc, rows);
+
+  // Valid MoeCombine -> HcPrep pair.
+  ggml_tensor* down = New(GGML_TYPE_BF16, width, used, rows);
+  ggml_tensor* ids = New(GGML_TYPE_I32, used, rows);
+  ggml_tensor* down_scale = New(GGML_TYPE_F32, 8);
+  ggml_tensor* weights = New(GGML_TYPE_F32, 1, used, rows);
+  ggml_tensor* shared = New(GGML_TYPE_F32, width, rows);
+  ggml_tensor* gate = New(GGML_TYPE_F32, 1, rows);
+  ggml_tensor* combine =
+      Bound(kg::MoeCombine(c(), down, ids, down_scale, weights, shared, gate));
+  ggml_tensor* prep = Bound(kg::HcPrep(c(), x, norm, inject, combine, logits_in, 1e-6f));
+
+  Accepted(kg::CheckHcPrepBf16(prep, false, true));
+  Accepted(kg::CheckHcPrepBf16(prep, true, true));
+  Accepted(kg::CheckHcPrepBf16(prep, true, false));
+  Accepted(kg::CheckMoeCombineHcPrep(combine, prep));
+  EXPECT_TRUE(kg::MoeCombineHcPrepPairs(combine, prep));
+
+  // combine=false refuses bf16_out=true, accepts bf16_in=true/bf16_out=false.
+  ggml_tensor* no_combine = Bound(kg::HcPrep(c(), x, norm, inject, nullptr, nullptr, 1e-6f));
+  Refused(kg::CheckHcPrepBf16(no_combine, false, true));
+  Refused(kg::CheckHcPrepBf16(no_combine, true, true));
+  Accepted(kg::CheckHcPrepBf16(no_combine, true, false));
+  Refused(kg::CheckMoeCombineHcPrep(combine, no_combine));
+
+  // hc != 4 refuses compact BF16 HC streams.
+  ggml_tensor* x2 = New(GGML_TYPE_F32, width, 2, rows);
+  ggml_tensor* norm2 = New(GGML_TYPE_F32, width * 2);
+  ggml_tensor* inject2 = New(GGML_TYPE_BF16, width * 2, 2);
+  ggml_tensor* logits2 = New(GGML_TYPE_F32, 2, rows);
+  ggml_tensor* prep2 = Bound(kg::HcPrep(c(), x2, norm2, inject2, combine, logits2, 1e-6f));
+  Refused(kg::CheckHcPrepBf16(prep2, false, true));
+  Refused(kg::CheckMoeCombineHcPrep(combine, prep2));
+
+  // Non-zero cumulative view offset on prep_out must be refused.
+  ggml_tensor* big_combine = Bound(kg::MoeCombine(c(), New(GGML_TYPE_BF16, width, used, rows + 1),
+                                                  New(GGML_TYPE_I32, used, rows + 1), down_scale,
+                                                  New(GGML_TYPE_F32, 1, used, rows + 1),
+                                                  New(GGML_TYPE_F32, width, rows + 1),
+                                                  New(GGML_TYPE_F32, 1, rows + 1)));
+  ggml_tensor* shifted_view = ggml_view_2d(c(), big_combine, width, rows, big_combine->nb[1],
+                                           static_cast<std::size_t>(big_combine->nb[1]));
+  ggml_tensor* nested_view =
+      ggml_view_2d(c(), shifted_view, width, rows, shifted_view->nb[1], 0);
+  shifted_view->data = static_cast<char*>(big_combine->data) + big_combine->nb[1];
+  nested_view->data = shifted_view->data;
+  ggml_tensor* prep_shifted =
+      Bound(kg::HcPrep(c(), x, norm, inject, nested_view, logits_in, 1e-6f));
+  Refused(kg::CheckMoeCombineHcPrep(big_combine, prep_shifted));
+
+  // Overlapping prep output with a combine input must be refused.
+  ggml_tensor* prep_overlap = kg::HcPrep(c(), x, norm, inject, combine, logits_in, 1e-6f);
+  prep_overlap->data = down->data;
+  Refused(kg::CheckMoeCombineHcPrep(combine, prep_overlap));
+}
+
 }  // namespace

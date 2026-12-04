@@ -5135,3 +5135,87 @@ TEST(GgmlLowerQwen38Test, MlaFp8KvLowersDecodeAndPrefillSteps) {
                                 .want_head = true}}},
                  /*want_mla_fp8=*/false, /*want_kv_decode=*/true, /*want_mma_mla=*/false);
 }
+
+TEST(GgmlLowerQwen38Test, HcBf16ResidualCompactionGatedAndRespectsBoundaries) {
+  constexpr std::int64_t width = 64;
+  constexpr std::int64_t hc = 4;
+  constexpr std::int64_t rows = 8;
+  const auto registry = PlanningRegistry();
+  const pl::StepShape shape{.segments = {{.rows = rows, .outputs = rows}}};
+
+  enum class Mode { kInternal, kKeptStreams, kPartialView, kNonHcConsumer };
+  const auto lower_chain = [&](bool grant_bf16, Mode mode) {
+    ir::Builder b;
+    const auto x0 = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, hc, rows})));
+    const auto norm = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width * hc})));
+    const auto inject =
+        b.Input(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({width * hc, hc})));
+    const auto out0 = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, rows})));
+    const auto out1 = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, rows})));
+    const auto log0 = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({hc, rows})));
+    const std::array enc3{llmp::format::Encoding::kBF16, llmp::format::Encoding::kF32,
+                          llmp::format::Encoding::kF32};
+    const ir::HcNormPostParams hp{.eps = 1e-6F, .streams = hc};
+    const auto p0 = b.Fused(ir::FusedKind::kHcPrep, std::array{x0, norm, inject, out0, log0}, hp, enc3);
+    const auto p1 =
+        b.Fused(ir::FusedKind::kHcPrep, std::array{p0[2], norm, inject, out1, p0[1]}, hp, enc3);
+    b.Output(p1[0]);
+    b.Output(p1[1]);
+    b.Output(p1[2]);
+    if (mode == Mode::kKeptStreams) {
+      b.Output(p0[2]);
+    } else if (mode == Mode::kPartialView) {
+      const auto nb = ir::NaturalStrides(
+          ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, hc, rows})));
+      const ir::TensorId slice =
+          b.View(p0[2], ir::ShapeOf({width, 1, rows}), {nb[0], nb[1], nb[2], 0}, nb[1]);
+      b.Output(slice);
+    } else if (mode == Mode::kNonHcConsumer) {
+      b.Output(b.Unary(p0[2], ir::UnaryFn::kSilu));
+    }
+    auto graph = std::move(b).Finish();
+    EXPECT_TRUE(graph);
+    co::StepGraph step{.graph = std::move(*graph), .inputs = {}, .weights = {}, .state = {}};
+    std::vector<ir::TensorId> staged{x0, norm, inject, out0, out1, log0};
+    for (const auto t : staged) step.inputs.push_back({.tensor = t, .kind = co::InputKind::kFeatures});
+    pl::Policy policy{};
+    if (grant_bf16) {
+      policy.numerical_candidates = {pl::NumericalChange::kBf16ResidualCarry};
+      pl::Canonicalize(policy);
+    }
+    auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy,
+                         {.staged = staged,
+                          .written = &kg::WrittenBytes,
+                          .within = &kg::WithinRoot,
+                          .shape = &shape});
+    EXPECT_TRUE(plan) << llmp::test_support::Failed(plan, &pl::PlanFailure::detail).value_or("");
+    const kn::Addresses addresses{};
+    auto lowered = kg::LowerStep({*plan, step, shape, addresses}, registry, Device());
+    EXPECT_TRUE(lowered)
+        << llmp::test_support::Failed(lowered, &kg::KernelFailure::detail).value_or("");
+    std::vector<std::string_view> impls;
+    for (const auto& st : lowered->plan.steps) impls.push_back(st.implementation);
+    return impls;
+  };
+
+  // Qualified internal edge: p0 -> bf16_out, p1 -> bf16_in (p1[2] is a graph output so stays F32).
+  {
+    const auto impls = lower_chain(/*grant_bf16=*/true, Mode::kInternal);
+    EXPECT_TRUE(std::ranges::contains(impls, kg::kHcPrepBf16OutName));
+    EXPECT_TRUE(std::ranges::contains(impls, kg::kHcPrepBf16InName));
+  }
+  // Unqualified (no D-126 grant): no compact BF16 HC residual recipes emitted.
+  {
+    const auto impls = lower_chain(/*grant_bf16=*/false, Mode::kInternal);
+    EXPECT_FALSE(std::ranges::contains(impls, kg::kHcPrepBf16OutName));
+    EXPECT_FALSE(std::ranges::contains(impls, kg::kHcPrepBf16Name));
+    EXPECT_FALSE(std::ranges::contains(impls, kg::kHcPrepBf16InName));
+  }
+  // Negative cases: kept streams output, partial view into streams, or non-HC consumer.
+  for (const Mode neg : {Mode::kKeptStreams, Mode::kPartialView, Mode::kNonHcConsumer}) {
+    const auto impls = lower_chain(/*grant_bf16=*/true, neg);
+    EXPECT_FALSE(std::ranges::contains(impls, kg::kHcPrepBf16OutName));
+    EXPECT_FALSE(std::ranges::contains(impls, kg::kHcPrepBf16Name));
+    EXPECT_FALSE(std::ranges::contains(impls, kg::kHcPrepBf16InName));
+  }
+}

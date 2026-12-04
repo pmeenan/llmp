@@ -18313,4 +18313,128 @@ TEST_F(GgmlExtOpsTest, Bf16CompactMmaMatchesReference) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, MoeCombineHcPrepAndBf16StreamsMatchF32Reference) {
+  constexpr std::int64_t width = 128;
+  constexpr std::int64_t hc = 4;
+  constexpr std::int64_t rows = 20;
+  constexpr std::int64_t used = 4;
+  constexpr float eps = 1e-6f;
+
+  auto fill = [](std::size_t n, std::uint32_t seed, float scale = 0.5f) {
+    std::vector<float> v(n);
+    std::uint32_t s = seed;
+    for (float& x : v) {
+      s = (s * 1664525U) + 1013904223U;
+      x = ((static_cast<float>(s & 0xFFFFU) / 32768.0f) - 1.0f) * scale;
+    }
+    return v;
+  };
+
+  const auto x_h = fill(static_cast<std::size_t>(width * hc * rows), 11U, 1.0f);
+  const auto norm_h = fill(static_cast<std::size_t>(width * hc), 22U, 0.5f);
+  const auto inject_f = fill(static_cast<std::size_t>(width * hc * hc), 33U, 0.25f);
+  std::vector<ggml_bf16_t> inject_h(inject_f.size());
+  for (std::size_t i = 0; i < inject_f.size(); ++i) inject_h[i] = ggml_fp32_to_bf16(inject_f[i]);
+  const auto down_f = fill(static_cast<std::size_t>(width * used * rows), 44U, 0.5f);
+  std::vector<ggml_bf16_t> down_h(down_f.size());
+  for (std::size_t i = 0; i < down_f.size(); ++i) down_h[i] = ggml_fp32_to_bf16(down_f[i]);
+  const auto weights_h = fill(static_cast<std::size_t>(used * rows), 55U, 0.5f);
+  const auto shared_h = fill(static_cast<std::size_t>(width * rows), 66U, 0.5f);
+  const auto gate_h = fill(static_cast<std::size_t>(rows), 77U, 0.5f);
+  const auto logits_in_h = fill(static_cast<std::size_t>(hc * rows), 88U, 0.5f);
+  constexpr std::int64_t experts = 8;
+  std::vector<std::int32_t> ids_h(static_cast<std::size_t>(used * rows));
+  for (std::size_t i = 0; i < ids_h.size(); ++i) ids_h[i] = static_cast<std::int32_t>(i % experts);
+  const auto scale_h = fill(static_cast<std::size_t>(experts), 99U, 0.5f);
+
+  auto* x_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, hc, rows), x_h);
+  auto* norm_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width * hc), norm_h);
+  auto* inject_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, width * hc, hc), inject_h);
+  auto* down_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_BF16, width, used, rows), down_h);
+  auto* ids_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, used, rows), ids_h);
+  auto* scale_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, experts), scale_h);
+  auto* weights_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, used, rows), weights_h);
+  auto* shared_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), shared_h);
+  auto* gate_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 1, rows), gate_h);
+  auto* logits_in_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hc, rows), logits_in_h);
+
+  // Unfused reference: RunMoeCombine + RunHcPrep (F32 streams).
+  auto* comb_ref = Place(kg::MoeCombine(c(), down_t, ids_t, scale_t, weights_t, shared_t, gate_t));
+  auto* prep_ref = Place(kg::HcPrep(c(), x_t, norm_t, inject_t, comb_ref, logits_in_t, eps));
+  Launched(kg::RunMoeCombine(launch(), comb_ref), "moe_combine_ref");
+  Launched(kg::RunHcPrep(launch(), prep_ref), "hc_prep_ref");
+
+  // Fused F32: RunMoeCombineHcPrepEx(false, false) must match unfused tightly.
+  auto* comb_f32 = Place(kg::MoeCombine(c(), down_t, ids_t, scale_t, weights_t, shared_t, gate_t));
+  auto* prep_f32 = Place(kg::HcPrep(c(), x_t, norm_t, inject_t, comb_f32, logits_in_t, eps));
+  ASSERT_TRUE(kg::CheckMoeCombineHcPrep(comb_f32, prep_f32).has_value());
+  Launched(kg::RunMoeCombineHcPrepEx(launch(), comb_f32, prep_f32, false, false),
+           "moe_combine_hc_prep_f32");
+
+  const kg::HcPrepLayout layout{.width = width, .hc = hc, .t = rows, .combine = true, .inject = true};
+  ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(launch().active_stream().handle)),
+            cudaSuccess);
+  auto copy_f32 = [&](const ggml_tensor* blob, std::uint64_t off, std::size_t n) {
+    std::vector<float> out(n);
+    EXPECT_EQ(cudaMemcpy(out.data(), static_cast<const char*>(blob->data) + off,
+                         n * sizeof(float), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return out;
+  };
+  const auto streams_ref = copy_f32(prep_ref, kg::HcPrepLayout::streams(), x_h.size());
+  const auto streams_f32 = copy_f32(prep_f32, kg::HcPrepLayout::streams(), x_h.size());
+  const auto logits_ref = copy_f32(prep_ref, layout.logits(), logits_in_h.size());
+  const auto logits_f32 = copy_f32(prep_f32, layout.logits(), logits_in_h.size());
+  for (std::size_t i = 0; i < streams_ref.size(); ++i) {
+    EXPECT_NEAR(streams_f32[i], streams_ref[i], 1e-5f);
+  }
+  for (std::size_t i = 0; i < logits_ref.size(); ++i) {
+    EXPECT_NEAR(logits_f32[i], logits_ref[i], 1e-4f);
+  }
+
+  // BF16 internal residual chain:
+  //   HcPrep(bf16_out) -> MoeCombineHcPrep(bf16_in, bf16_out) -> HcCombine(bf16_in)
+  // vs F32 reference chain.
+  auto view_streams = [&](ggml_tensor* blob) {
+    ggml_tensor* v = ggml_view_3d(c(), blob, width, hc, rows, width * sizeof(float),
+                                  width * hc * sizeof(float), kg::HcPrepLayout::streams());
+    v->type = GGML_TYPE_F32;
+    v->nb[0] = sizeof(float);
+    v->nb[1] = static_cast<std::size_t>(width) * sizeof(float);
+    v->nb[2] = static_cast<std::size_t>(width * hc) * sizeof(float);
+    v->nb[3] = static_cast<std::size_t>(width * hc * rows) * sizeof(float);
+    v->data = blob->data;
+    return v;
+  };
+  auto* p1_bf16 = Place(kg::HcPrep(c(), x_t, norm_t, inject_t, shared_t, logits_in_t, eps));
+  auto* p1_streams = view_streams(p1_bf16);
+  auto* comb2 = Place(kg::MoeCombine(c(), down_t, ids_t, scale_t, weights_t, shared_t, gate_t));
+  auto* p2_bf16 = Place(kg::HcPrep(c(), p1_streams, norm_t, inject_t, comb2, logits_in_t, eps));
+  auto* p2_streams = view_streams(p2_bf16);
+  auto* hc_end_bf16 = Place(kg::HcCombine(c(), p2_streams, shared_t, logits_in_t));
+
+  Launched(kg::RunHcPrepEx(launch(), p1_bf16, false, true), "hc_prep_bf16_out");
+  Launched(kg::RunMoeCombineHcPrepEx(launch(), comb2, p2_bf16, true, true),
+           "moe_combine_hc_prep_bf16");
+  Launched(kg::RunHcCombineEx(launch(), hc_end_bf16, true), "hc_combine_bf16_in");
+
+  // Matching F32 chain.
+  auto* p1_f32 = Place(kg::HcPrep(c(), x_t, norm_t, inject_t, shared_t, logits_in_t, eps));
+  auto* p1_f32_s = view_streams(p1_f32);
+  auto* comb2_f32 = Place(kg::MoeCombine(c(), down_t, ids_t, scale_t, weights_t, shared_t, gate_t));
+  auto* p2_f32 = Place(kg::HcPrep(c(), p1_f32_s, norm_t, inject_t, comb2_f32, logits_in_t, eps));
+  auto* p2_f32_s = view_streams(p2_f32);
+  auto* hc_end_f32 = Place(kg::HcCombine(c(), p2_f32_s, shared_t, logits_in_t));
+
+  Launched(kg::RunHcPrep(launch(), p1_f32), "hc_prep_f32_chain1");
+  Launched(kg::RunMoeCombineHcPrepEx(launch(), comb2_f32, p2_f32, false, false),
+           "moe_combine_hc_prep_f32_chain2");
+  Launched(kg::RunHcCombine(launch(), hc_end_f32), "hc_combine_f32_end");
+
+  const auto got_end = Download(hc_end_bf16);
+  const auto want_end = Download(hc_end_f32);
+  std::vector<double> want_d(want_end.begin(), want_end.end());
+  ExpectNmse(got_end, want_d, 1e-4, "HcBf16InternalResidualChain");
+}
+
 }  // namespace

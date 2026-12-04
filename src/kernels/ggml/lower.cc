@@ -7328,6 +7328,12 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           return std::pair{kMoeCombineHcName, *next};
         }
       }
+      if (next_name == kHcPrepName && dead_tensor(combine, consumer) &&
+          MoeCombineHcPrepPairs(combine, consumer)) {
+        if (combine_inputs_disjoint(combine, consumer)) {
+          return std::pair{kMoeCombineHcPrepName, *next};
+        }
+      }
       return std::nullopt;
     };
     // Fuse 2-3 sibling dense llmp.vecq projections sharing the same Q8_1 input
@@ -7728,6 +7734,127 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     if (auto e = emit(*name, {node}, {}); !e) return e;
   }
   if (auto e = flush_stores(); !e) return e;
+  // Compact internal 4-stream HC residual buffers between HcPrep /
+  // MoeCombineHcPrep / MoeCombineHc / HcCombine steps from F32 to BF16
+  // (halving hc_state DRAM traffic while keeping all arithmetic F32 and
+  // leaving graph outputs / external readers in F32), gated on D-126
+  // kBf16ResidualCarry qualification.
+  const bool hc_bf16_residual_qualified = std::ranges::any_of(
+      plan_.applied, [](const planner::Applied& a) {
+        return a.pattern == "hc_bf16_residual" &&
+               a.numerical_change == planner::NumericalChange::kBf16ResidualCarry;
+      });
+  if (hc_bf16_residual_qualified) {
+    const auto view_offset_from_root = [](const ggml_tensor* t) {
+      std::size_t off = 0;
+      while (t != nullptr && t->view_src != nullptr) {
+        off += t->view_offs;
+        t = t->view_src;
+      }
+      return off;
+    };
+    const auto hc_streams_end_offset = [](const ggml_tensor* prep) -> std::uint64_t {
+      const HcPrepLayout l{.width = prep->src[0]->ne[0],
+                           .hc = prep->src[0]->ne[1],
+                           .t = prep->src[0]->ne[2],
+                           .combine = true,
+                           .inject = LlmpOpInt(prep, 4) == 1};
+      return l.normed();
+    };
+    struct HcEdge {
+      std::size_t producer_step = 0;
+      std::uint64_t streams_end = 0;
+      std::vector<std::size_t> consumer_steps;
+      bool valid = true;
+    };
+    std::unordered_map<const ggml_tensor*, HcEdge> hc_edges;
+    for (std::size_t si = 0; si < gp.steps.size(); ++si) {
+      const auto& st = gp.steps[si];
+      const ggml_tensor* prep = nullptr;
+      if (st.implementation == kHcPrepName && st.nodes.size() == 1) {
+        prep = st.nodes[0];
+      } else if (st.implementation == kMoeCombineHcPrepName && st.nodes.size() == 2) {
+        prep = st.nodes[1];
+      }
+      if (prep != nullptr && LlmpOpInt(prep, 3) == 1 && HcPrepFastEligible(prep)) {
+        hc_edges.emplace(prep, HcEdge{.producer_step = si,
+                                      .streams_end = hc_streams_end_offset(prep),
+                                      .consumer_steps = {},
+                                      .valid = true});
+      }
+    }
+    const auto disqualify_if_streams_kept = [&](const ggml_tensor* t) {
+      if (t == nullptr) return;
+      auto it = hc_edges.find(storage(t));
+      if (it == hc_edges.end() || !it->second.valid) return;
+      if (view_offset_from_root(t) < it->second.streams_end) {
+        it->second.valid = false;
+      }
+    };
+    if (!hc_edges.empty()) {
+      for (const TensorId o : p_.outputs()) disqualify_if_streams_kept(made_.at(o.v));
+      for (const TensorId k : p_.keep()) disqualify_if_streams_kept(made_.at(k.v));
+      for (const ggml_tensor* t : out_.keep) disqualify_if_streams_kept(t);
+      for (std::size_t si = 0; si < gp.steps.size(); ++si) {
+        const auto& st = gp.steps[si];
+        for (const ggml_tensor* node : st.nodes) {
+          if (node == nullptr) continue;
+          for (std::size_t k = 0; k < GGML_MAX_SRC; ++k) {
+            const ggml_tensor* s = node->src[k];
+            if (s == nullptr) continue;
+            const ggml_tensor* root = storage(s);
+            auto it = hc_edges.find(root);
+            if (it == hc_edges.end() || !it->second.valid) continue;
+            // Normed and logits views start at or after streams_end; any view
+            // starting before streams_end overlaps the residual streams region.
+            const std::size_t off = view_offset_from_root(s);
+            if (off >= it->second.streams_end) continue;
+            const bool ok_consumer =
+                off == 0 &&
+                ((st.implementation == kHcPrepName && st.nodes.size() == 1 && node == st.nodes[0] &&
+                  k == 0 && HcPrepFastEligible(node)) ||
+                 (st.implementation == kMoeCombineHcPrepName && st.nodes.size() == 2 &&
+                  node == st.nodes[1] && k == 0) ||
+                 (st.implementation == kMoeCombineHcName && st.nodes.size() == 2 &&
+                  node == st.nodes[1] && k == 0) ||
+                 (st.implementation == kHcCombineName && st.nodes.size() == 1 &&
+                  node == st.nodes[0] && k == 0));
+            if (!ok_consumer) {
+              it->second.valid = false;
+            } else {
+              it->second.consumer_steps.push_back(si);
+            }
+          }
+        }
+      }
+      std::vector<bool> compact_in(gp.steps.size(), false);
+      std::vector<bool> compact_out(gp.steps.size(), false);
+      for (const auto& [root, edge] : hc_edges) {
+        if (!edge.valid || edge.consumer_steps.empty()) continue;
+        compact_out[edge.producer_step] = true;
+        for (const std::size_t ci : edge.consumer_steps) {
+          compact_in[ci] = true;
+        }
+      }
+      for (std::size_t si = 0; si < gp.steps.size(); ++si) {
+        if (!compact_in[si] && !compact_out[si]) continue;
+        auto& impl_name = gp.steps[si].implementation;
+        if (impl_name == kHcPrepName) {
+          impl_name = compact_in[si] ? (compact_out[si] ? kHcPrepBf16Name : kHcPrepBf16InName)
+                                     : kHcPrepBf16OutName;
+        } else if (impl_name == kMoeCombineHcPrepName) {
+          impl_name = compact_in[si]
+                          ? (compact_out[si] ? kMoeCombineHcPrepBf16Name
+                                             : kMoeCombineHcPrepBf16InName)
+                          : kMoeCombineHcPrepBf16OutName;
+        } else if (impl_name == kMoeCombineHcName && compact_in[si]) {
+          impl_name = kMoeCombineHcBf16InName;
+        } else if (impl_name == kHcCombineName && compact_in[si]) {
+          impl_name = kHcCombineBf16InName;
+        }
+      }
+    }
+  }
   if (auto checked = CheckOwnerRecipes(gp); !checked) return checked;
   if (auto checked = CheckSelectedHcRecipe(gp); !checked) return checked;
   // The prologue's steps (StepPlan::prologue): the lowered steps whose
@@ -10935,10 +11062,27 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 2)
         return Refused("a MoE combine/add pair without its two nodes");
       if (!measuring) valid = CheckMoeCombineAdd(step.nodes[0], step.nodes[1]);
-    } else if (step.implementation == kMoeCombineHcName) {
+    } else if (step.implementation == kHcPrepBf16OutName ||
+               step.implementation == kHcPrepBf16Name ||
+               step.implementation == kHcPrepBf16InName) {
+      if (step.nodes.size() != 1) return Refused("a compact BF16 hc_prep step without its node");
+      if (!measuring) {
+        const bool bf16_in = step.implementation != kHcPrepBf16OutName;
+        const bool bf16_out = step.implementation != kHcPrepBf16InName;
+        valid = CheckHcPrepBf16(step.nodes[0], bf16_in, bf16_out);
+      }
+    } else if (step.implementation == kMoeCombineHcName ||
+               step.implementation == kMoeCombineHcBf16InName) {
       if (step.nodes.size() != 2)
         return Refused("a MoE combine/hc pair without its two nodes");
       if (!measuring) valid = CheckMoeCombineHc(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kMoeCombineHcPrepName ||
+               step.implementation == kMoeCombineHcPrepBf16OutName ||
+               step.implementation == kMoeCombineHcPrepBf16Name ||
+               step.implementation == kMoeCombineHcPrepBf16InName) {
+      if (step.nodes.size() != 2)
+        return Refused("a MoE combine/hc_prep pair without its two nodes");
+      if (!measuring) valid = CheckMoeCombineHcPrep(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kVecQGluQ8Name) {
       if (step.nodes.size() != 2)
         return Refused("a vecq GLU/Q8_1 pair without its two nodes");

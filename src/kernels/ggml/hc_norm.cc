@@ -266,4 +266,109 @@ std::expected<void, KernelFailure> CheckDsv4F16Copy(const ggml_tensor* copy) {
   return {};
 }
 
+namespace {
+
+int HcPrepInjectArity(const ggml_tensor* prep) {
+  if (prep == nullptr || LlmpOpInt(prep, 4) != 1) return 0;
+  const auto raw_kind = static_cast<HcInjectKind>(LlmpOpInt(prep, 6));
+  const HcInjectKind kind = raw_kind == HcInjectKind::kNone ? HcInjectKind::kBf16 : raw_kind;
+  if (kind == HcInjectKind::kBf16) return 1;
+  if (kind == HcInjectKind::kAffine) {
+    const auto flags = static_cast<std::int32_t>(LlmpOpInt(prep, 7));
+    return (flags & (1 << 23)) != 0 ? 3 : 2;
+  }
+  if (kind == HcInjectKind::kMxfp8Split || kind == HcInjectKind::kMxfp8Atoms) return 2;
+  return -1;
+}
+
+const ggml_tensor* RootStorageOf(const ggml_tensor* t) {
+  while (t != nullptr && t->view_src != nullptr) {
+    t = t->view_src;
+  }
+  return t;
+}
+
+std::size_t CumulativeViewOffset(const ggml_tensor* t) {
+  std::size_t off = 0;
+  while (t != nullptr && t->view_src != nullptr) {
+    off += t->view_offs;
+    t = t->view_src;
+  }
+  return off;
+}
+
+}  // namespace
+
+bool HcPrepFastEligible(const ggml_tensor* prep) {
+  if (prep == nullptr || LlmpOpOf(prep) != LlmpOp::kHcPrep || prep->src[0] == nullptr) {
+    return false;
+  }
+  const std::int64_t width = prep->src[0]->ne[0];
+  const std::int64_t hc = prep->src[0]->ne[1];
+  const std::int64_t t = prep->src[0]->ne[2];
+  const bool inject = LlmpOpInt(prep, 4) == 1;
+  return inject && hc == 4 && width > 0 && width <= 4096 && (width % 4) == 0 &&
+         HcPrepInjectArity(prep) > 0 &&
+         HcPrepVectorExtents(static_cast<std::uint64_t>(width), static_cast<std::uint64_t>(hc),
+                             static_cast<std::uint64_t>(t));
+}
+
+const ggml_tensor* HcPrepCombineOutTensor(const ggml_tensor* prep) {
+  if (prep == nullptr || LlmpOpOf(prep) != LlmpOp::kHcPrep || LlmpOpInt(prep, 3) != 1) {
+    return nullptr;
+  }
+  const int inject_arity = HcPrepInjectArity(prep);
+  if (inject_arity < 0 || 2 + inject_arity >= GGML_MAX_SRC) return nullptr;
+  return prep->src[2 + inject_arity];
+}
+
+std::expected<void, KernelFailure> CheckHcPrepBf16(const ggml_tensor* node, bool bf16_in,
+                                                   bool bf16_out) {
+  if (auto checked = CheckHcPrepSchedule(node, true); !checked) return checked;
+  if (!bf16_in && !bf16_out) return {};
+  if (!HcPrepFastEligible(node)) {
+    return detail::Rejected("compact BF16 HC streams require fast 4-stream inject HcPrep");
+  }
+  if (bf16_out && LlmpOpInt(node, 3) != 1) {
+    return detail::Rejected("compact BF16 HC stream output requires combine=true HcPrep");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckMoeCombineHcPrep(const ggml_tensor* combine,
+                                                         const ggml_tensor* prep) {
+  if (combine == nullptr || LlmpOpOf(combine) != LlmpOp::kMoeCombine) {
+    return detail::Rejected("llmp.moe.combine_hc_prep requires a kMoeCombine producer");
+  }
+  if (auto checked = CheckMoeCombine(combine); !checked) return checked;
+  if (auto checked = CheckHcPrep(prep); !checked) return checked;
+  if (!HcPrepFastEligible(prep) || LlmpOpInt(prep, 3) != 1) {
+    return detail::Rejected(
+        "llmp.moe.combine_hc_prep requires fast 4-stream combine+inject HcPrep");
+  }
+  const ggml_tensor* down = combine->src[0];
+  if (down == nullptr || down->ne[1] <= 0 || down->ne[1] > 32) {
+    return detail::Rejected("llmp.moe.combine_hc_prep requires 1..32 active experts");
+  }
+  const ggml_tensor* prep_out = HcPrepCombineOutTensor(prep);
+  if (prep_out == nullptr || RootStorageOf(prep_out) != combine ||
+      CumulativeViewOffset(prep_out) != 0 || prep_out->data != combine->data ||
+      prep_out->type != GGML_TYPE_F32 || !detail::Packed(prep_out) ||
+      ggml_nelements(prep_out) != ggml_nelements(combine) ||
+      prep->src[0]->ne[0] != combine->ne[0] || prep->src[0]->ne[2] != combine->ne[1]) {
+    return detail::Rejected(
+        "llmp.moe.combine_hc_prep requires HcPrep reading combine output directly");
+  }
+  for (const ggml_tensor* src : combine->src) {
+    if (src != nullptr && !detail::Disjoint(prep, src, false)) {
+      return detail::Rejected("llmp.moe.combine_hc_prep output overlaps a combine input");
+    }
+  }
+  return {};
+}
+
+bool MoeCombineHcPrepPairs(const ggml_tensor* combine, const ggml_tensor* prep) {
+  return CheckMoeCombineHcPrep(combine, prep).has_value();
+}
+
 }  // namespace llmp::kernels::ggml
