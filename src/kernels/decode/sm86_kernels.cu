@@ -645,10 +645,11 @@ __global__ void __launch_bounds__(256)
 
     int has_nan = (isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)) ? 1 : 0;
     float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    const unsigned sub_mask = 0xFFFFU << (tid & 16U);
 #pragma unroll
     for (int off = 8; off > 0; off >>= 1) {
-      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, off, 16));
-      has_nan |= __shfl_xor_sync(0xFFFFFFFFU, has_nan, off, 16);
+      amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, off, 16));
+      has_nan |= __shfl_xor_sync(sub_mask, has_nan, off, 16);
     }
 
     const bool valid = (has_nan == 0) && (amax > 1e-30f) && isfinite(amax);
