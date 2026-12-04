@@ -986,8 +986,14 @@ class Call final : public SelectedCall {
         g && g->tmpl == Template::kVectorQ8)
       return VectorQ8Scratch(g->k, g->rows);
     if (const auto* g = std::get_if<GluGeometry>(&geometry_);
-        g && g->tmpl == Template::kDequantGemmGlu)
-      return g->x_type == StorageType::kBF16 ? 0U : (((g->rows * g->k * 2U) + 255U) / 256U * 256U);
+        g && g->tmpl == Template::kDequantGemmGlu) {
+      if (g->x_type == StorageType::kBF16) return 0U;
+      const std::uint64_t f16_bytes = (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
+      if (DecoderOf(g->gate.format) == DecoderId::kFp8ScaledSplit) {
+        return f16_bytes + (g->rows * (g->k >> 6U) * sizeof(float));
+      }
+      return f16_bytes;
+    }
     if (const auto* g = std::get_if<GluGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorGluQ8)
       return VectorQ8Scratch(g->k, g->rows);
@@ -996,9 +1002,14 @@ class Call final : public SelectedCall {
       return (g->k / 32) * g->rows * sizeof(i16::I16Block);
     // The prefill GEMM (F11-2a): the rounded (or permuted) input and one decoded slice.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
-        g && g->tmpl == Template::kDequantGemm)
+        g && g->tmpl == Template::kDequantGemm) {
+      if (DecoderOf(g->weight.format) == DecoderId::kFp8ScaledSplit) {
+        const std::uint64_t f16_bytes = (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
+        return f16_bytes + (g->rows * (g->k >> 6U) * sizeof(float));
+      }
       return DequantGemmScratch(g->k, g->outputs, g->rows, g->x_type == StorageType::kBF16,
                                 DecoderOf(g->weight.format) == DecoderId::kAffinePermuted);
+    }
     // The block-FP8 prefill GEMM (FP8P): the quantized input, its scales and
     // CUTLASS's workspace.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && Fp8Template(g->tmpl))

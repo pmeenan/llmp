@@ -310,10 +310,12 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // PQ2_0 prepared Q8 products (kPreparedQ8Product); + 1 affine split
   // fused residual (kVectorAdd.rows, 1..kMaxVectorRows); + 9 fused ReLU^2
   // forms (kVectorRelu2: 5 fp8/mxfp8/nvfp4 + 4 NVFP4 W4A8/W4A4); + 1 affine
-  // split fused hc_up + HcMixBf16 (kDequantGemmHcMix, W13B).
+  // split fused hc_up + HcMixBf16 (kDequantGemmHcMix, W13B); + 8 pre-Blackwell
+  // NVFP4 `.rows` forms (split/atoms x vector/vector_glu/vector_add/vector_relu2,
+  // W30C); + 2 pre-Ada FP8 prefill forms (kDequantGemm + kDequantGemmGlu, W30C).
   ASSERT_EQ(implementations.size(),
             static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 +
-                2 + 1 + 9 + 1 - no_mma + (de::fp8::Available() ? 4 : 0) +
+                2 + 1 + 9 + 1 + 8 + 2 - no_mma + (de::fp8::Available() ? 4 : 0) +
                 (de::fp4::Available() ? 4 : 0));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_hc_mix.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_add.affine.split.rows"));
@@ -346,7 +348,8 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.split.rows"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.permuted_split.rows"));
-  EXPECT_FALSE((*source)->Owns("llmp.decode.vector.nvfp4.split.rows"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector.nvfp4.split.rows"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.nvfp4.scale_atoms.rows"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix_fma.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.affine.split"));
@@ -354,6 +357,8 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.nvfp4.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.nvfp4.scale_atoms"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.fp8_scaled.split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_glu.fp8_scaled.split"));
   EXPECT_FALSE((*source)->Owns("llmp.decode.grouped.nvfp4.split"));
 
   EXPECT_TRUE((*source)->ExecutionIdentity().has_value());
@@ -379,11 +384,12 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // NB-Bolt-74B-SPEED, NB-Lightning-SPEED),
   // the integer forms (XM8c: split and atoms, product and GLU, int8 and FP4
   // input), the 6 fused residual forms (split/atoms + w4a8/w4a4), the 6 fused
-  // ReLU^2 forms (split/atoms + w4a8/w4a4), and the declared-W4A4 GEMM's
-  // plain, residual, prepared and GLU forms over scale atoms (NV4P, nv4bias),
-  // where the build has it.
+  // ReLU^2 forms (split/atoms + w4a8/w4a4), the 8 pre-Blackwell `.rows` forms
+  // (split/atoms x vector/vector_glu/vector_add/vector_relu2), and the
+  // declared-W4A4 GEMM's plain, residual, prepared and GLU forms over scale
+  // atoms (NV4P, nv4bias), where the build has it.
   EXPECT_EQ((*nvfp4_source)->Implementations().size(),
-            4U * 4U + 2U + 3U + 8U + 6U + 6U + (de::fp4::Available() ? 4U : 0U));
+            4U * 4U + 2U + 3U + 8U + 6U + 6U + 8U + (de::fp4::Available() ? 4U : 0U));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_add.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_relu2.nvfp4.scale_atoms.w4a4"));
@@ -391,7 +397,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
 
   auto fp8_source = de::ProductsSelectedSource(fmt::Encoding::kFp8Scaled);
   ASSERT_TRUE(fp8_source);
-  EXPECT_EQ((*fp8_source)->Implementations().size(), 6U + (de::fp8::Available() ? 4U : 0U));
+  EXPECT_EQ((*fp8_source)->Implementations().size(), 8U + (de::fp8::Available() ? 4U : 0U));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.fp8_scaled.split"));

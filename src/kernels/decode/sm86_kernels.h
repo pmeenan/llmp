@@ -37,6 +37,14 @@ std::optional<Status> TryLaunchFp8Sm86VectorGlu(const Args& a, Stream stream);
 // Tensor-Core DensePipe handled the launch, or std::nullopt to fall through.
 std::optional<Status> TryLaunchFp8Sm86Matrix(const Args& a, Stream stream);
 
+// Returns a Status if the sm_80..88 pre-converted FP16-A + cp.async E4M3
+// Tensor-Core DensePipe handled the DequantGemm launch, or std::nullopt.
+std::optional<Status> TryLaunchFp8Sm86DequantGemm(const Args& a, Stream stream);
+
+// Returns a Status if the sm_80..88 fused Gate+Up SwiGLU E4M3 Tensor-Core
+// DensePipe handled the DequantGemmGlu launch, or std::nullopt.
+std::optional<Status> TryLaunchFp8Sm86DequantGemmGlu(const Args& a, Stream stream);
+
 // Returns a Status if the sm_80..89 INT8 (m16n8k32) 4-bit affine Tensor-Core
 // DensePipe handled the AWQ/GPTQ/MLX prefill launch, or std::nullopt to fall through.
 std::optional<Status> TryLaunchAffineSm86Int8Pipe(const Args& a, Stream stream);

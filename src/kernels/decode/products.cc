@@ -829,7 +829,9 @@ std::uint64_t DequantGemmSlice(std::uint64_t k, std::uint64_t outputs) {
 std::uint64_t DequantGemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
                                  bool bf16_input, bool permuted) {
   const std::uint64_t input = (bf16_input && !permuted) ? 0U : (((rows * k * 2) + 255) / 256 * 256);
-  return input + (DequantGemmSlice(k, outputs) * k * 2);
+  const std::uint64_t tail = std::max<std::uint64_t>(DequantGemmSlice(k, outputs) * k * 2,
+                                                     rows * (k >> 6U) * sizeof(float));
+  return input + tail;
 }
 
 Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
@@ -840,8 +842,9 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   const DecoderId id = *decoded;
   if (id != DecoderId::kAffineSplit && id != DecoderId::kAffinePermuted &&
       id != DecoderId::kNvfp4GgmlBlocks && id != DecoderId::kNvfp4Split &&
-      id != DecoderId::kNvfp4Atoms && id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
-    return Refused("dequant gemm: affine, NVFP4, Q1_0 or PQ2_0 weights only");
+      id != DecoderId::kNvfp4Atoms && id != DecoderId::kQ1_0Blocks &&
+      id != DecoderId::kPq2_0Blocks && id != DecoderId::kFp8ScaledSplit)
+    return Refused("dequant gemm: affine, NVFP4, Q1_0, PQ2_0 or pre-Ada FP8 weights only");
   // Non-NVFP4 dequant paths do not apply a per-row tensor scale.
   if (op->tensor_scale != nullptr && id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms)
     return Refused("dequant gemm: a tensor-scaled weight");
@@ -883,6 +886,34 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       return Refused("dequant gemm: BF16 output is misaligned or short");
   } else if (p.y == nullptr || !Aligned(p.y, 4) || (p.rows > 1 && p.y_stride < p.outputs)) {
     return Refused("dequant gemm: F32 output is null, misaligned or short");
+  }
+  if (id == DecoderId::kFp8ScaledSplit) {
+    if (bf16_input || bf16_output || AffineDeviceArch() < 80U || AffineDeviceArch() >= 89U) {
+      return Refused("dequant gemm: FP8 scaled requires F32 I/O on pre-Ada sm_80..88");
+    }
+    const std::uint64_t f16_bytes =
+        ((p.rows * static_cast<std::uint64_t>(op->k) * 2U + 255U) / 256U) * 256U;
+    const std::uint64_t sc_bytes = p.rows * static_cast<std::uint64_t>(op->k >> 6U) * sizeof(float);
+    const std::uint64_t fp8_need = f16_bytes + sc_bytes;
+    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, fp8_need, p.x,
+                               RowSpanBytes(p.rows, p.x_stride, op->k, 4U), p.y,
+                               RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U));
+        !ok) {
+      return ok;
+    }
+    Args a;
+    a.w = *op;
+    a.first = static_cast<std::uint32_t>(p.first);
+    a.outputs = static_cast<std::uint32_t>(p.outputs);
+    a.rows = static_cast<std::uint32_t>(p.rows);
+    a.x = p.x;
+    a.x_stride = p.x_stride;
+    a.y = p.y;
+    a.y_stride = p.y_stride;
+    a.prepared = p.scratch;
+    a.prepared_bytes = p.scratch_bytes;
+    if (auto r = TryLaunchFp8Sm86DequantGemm(a, stream)) return *r;
+    return Refused("dequant gemm: FP8 pre-Ada DensePipe unsupported for this shape");
   }
   // Fused W4A16 weight-only NVFP4 dense prefill MMA pipe (128x128x64, 2x4 warps,
   // 3-stage cp.async SMEM pipeline): eliminates transient BF16 weight DRAM traffic
@@ -1277,8 +1308,54 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
   if (!uop) return std::unexpected(uop.error());
   const auto gd = DecoderOf(p.gate.format);
   const auto ud = DecoderOf(p.up.format);
-  if (!gd || !ud || *gd != DecoderId::kAffineSplit || *ud != DecoderId::kAffineSplit)
-    return Refused("dequant gemm glu: split affine weights only");
+  if (!gd || !ud ||
+      !((*gd == DecoderId::kAffineSplit && *ud == DecoderId::kAffineSplit) ||
+        (*gd == DecoderId::kFp8ScaledSplit && *ud == DecoderId::kFp8ScaledSplit)))
+    return Refused("dequant gemm glu: split affine or pre-Ada FP8 weights only");
+  if (*gd == DecoderId::kFp8ScaledSplit) {
+    if (gop->tensor_scale != nullptr || uop->tensor_scale != nullptr)
+      return Refused("dequant gemm glu: tensor-scaled weights unsupported");
+    if (gop->k != uop->k)
+      return Refused("dequant gemm glu: gate and up K must match");
+    if (p.rows == 0 || p.rows > kMaxMatrixRows || p.outputs == 0 || p.gate_first > gop->rows ||
+        p.outputs > gop->rows - p.gate_first || p.up_first > uop->rows ||
+        p.outputs > uop->rows - p.up_first)
+      return Refused("dequant gemm glu: rows or outputs out of range");
+    if (p.x_bf16 != nullptr || p.y_bf16 != nullptr || AffineDeviceArch() < 80U ||
+        AffineDeviceArch() >= 89U)
+      return Refused("dequant gemm glu: FP8 scaled requires F32 I/O on pre-Ada sm_80..88");
+    if (p.x == nullptr || !Aligned(p.x, 16) || p.x_stride < gop->k || (p.x_stride % 4U) != 0U)
+      return Refused("dequant gemm glu: invalid or misaligned F32 input");
+    if (p.y == nullptr || !Aligned(p.y, 4) || p.y_stride < p.outputs)
+      return Refused("dequant gemm glu: invalid or misaligned F32 output");
+    const std::uint64_t f16_bytes =
+        ((p.rows * static_cast<std::uint64_t>(gop->k) * 2U + 255U) / 256U) * 256U;
+    const std::uint64_t sc_bytes =
+        p.rows * static_cast<std::uint64_t>(gop->k >> 6U) * sizeof(float);
+    const std::uint64_t need = f16_bytes + sc_bytes;
+    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x,
+                               RowSpanBytes(p.rows, p.x_stride, gop->k, 4U), p.y,
+                               RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U));
+        !ok)
+      return ok;
+    Args a;
+    a.w = *gop;
+    a.w2 = *uop;
+    a.first = static_cast<std::uint32_t>(p.gate_first);
+    a.first2 = static_cast<std::uint32_t>(p.up_first);
+    a.outputs = static_cast<std::uint32_t>(p.outputs);
+    a.rows = static_cast<std::uint32_t>(p.rows);
+    a.x = p.x;
+    a.x_stride = p.x_stride;
+    a.y = p.y;
+    a.y_stride = p.y_stride;
+    a.glu = static_cast<std::uint8_t>(p.glu.kind);
+    a.limit = p.glu.limit;
+    a.prepared = p.scratch;
+    a.prepared_bytes = p.scratch_bytes;
+    if (auto r = TryLaunchFp8Sm86DequantGemmGlu(a, stream)) return *r;
+    return Refused("dequant gemm glu: FP8 pre-Ada DensePipe GLU unsupported for this shape");
+  }
   if (gop->tensor_scale != nullptr || uop->tensor_scale != nullptr)
     return Refused("dequant gemm glu: tensor-scaled weights unsupported");
   if (gop->k != uop->k || gop->group != uop->group ||

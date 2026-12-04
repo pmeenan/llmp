@@ -244,8 +244,20 @@ bool AffineGroupedPipeArch(const execution::OperandFormat& w, std::uint32_t arch
 constexpr bool kGgmlNvfp4DequantGemm = true;
 ir::ProductArithmetic DequantGemmArithmetic(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
-  if (!w || w->params.f16_activations) return ir::ProductArithmetic::kImplementation;
+  if (!w || w->params.f16_activations || w->encoding == Encoding::kFp8Scaled)
+    return ir::ProductArithmetic::kImplementation;
   return ir::ProductArithmetic::kBf16F32;
+}
+bool Fp8Sm86DequantPipeFits(const execution::OperandFormat& w) {
+  if (w.encoding != Encoding::kFp8Scaled || w.layout != Layout::kSplit || w.params.tensor_scale)
+    return false;
+  if (w.ne[0] == 0) return true;
+  if ((w.ne[0] % 64U) != 0U || w.stacked == 0U || (w.ne[1] % w.stacked) != 0U) return false;
+  const std::uint64_t per_proj = w.ne[1] / w.stacked;
+  const bool per_tensor = (per_proj == w.params.block_rows && w.params.block_cols >= w.ne[0]);
+  const bool block128 = (!per_tensor && w.params.block_rows == 128U && w.params.block_cols == 128U &&
+                         (per_proj & 127U) == 0U && (w.ne[0] & 127U) == 0U);
+  return per_tensor || block128;
 }
 bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
@@ -253,6 +265,9 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   const auto* y = Operand(q, execution::kOutputOperand);
   const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
   if (w != nullptr) {
+    if (w->encoding == Encoding::kFp8Scaled) {
+      if (q.arch < 80 || q.arch >= 89 || !Fp8Sm86DequantPipeFits(*w)) return false;
+    }
     const bool nvfp4_split_or_atoms =
         w->encoding == Encoding::kNvfp4 &&
         (w->layout == Layout::kSplit || w->layout == Layout::kScaleAtoms);
@@ -274,6 +289,7 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
                         (w->ne[0] == 0 || (w->ne[0] % 64) == 0)));
   if (bf16_y && !bf16_y_ok) return false;
   const bool bf16_io = (x != nullptr && x->encoding == Encoding::kBF16) || bf16_y;
+  if (w != nullptr && w->encoding == Encoding::kFp8Scaled && bf16_io) return false;
   if (!bf16_io && q.rows < kDequantGemmMinRows) return false;
   if (bf16_io && !bf16_y && q.rows <= kMaxVectorRows) return false;
   if (bf16_io) {
@@ -315,12 +331,19 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
       AffineGroupedPipeArch(*gate, q.arch) && AffineGroupedPipeArch(*up, q.arch);
   const bool is_f16_zp_pipe =
       q.rows >= 64 && q.rows <= 1024 && f16_zp_pipe(*gate) && f16_zp_pipe(*up);
-  if (!is_bf16_pipe && !is_f16_zp_pipe) return false;
+  const bool is_fp8_sm86_pipe =
+      q.arch >= 80 && q.arch < 89 && q.rows >= kDequantGemmMinRows &&
+      Fp8Sm86DequantPipeFits(*gate) && Fp8Sm86DequantPipeFits(*up) &&
+      gate->params.block_rows == up->params.block_rows &&
+      gate->params.block_cols == up->params.block_cols && gate->stacked == up->stacked;
+  if (!is_bf16_pipe && !is_f16_zp_pipe && !is_fp8_sm86_pipe) return false;
   if (gate->params.tensor_scale || up->params.tensor_scale) return false;
   if (gate->params.group != up->params.group || gate->params.scale != up->params.scale)
     return false;
   const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
-  if (is_f16_zp_pipe && (bf16_y || (x != nullptr && x->encoding == Encoding::kBF16))) return false;
+  if ((is_f16_zp_pipe || is_fp8_sm86_pipe) &&
+      (bf16_y || (x != nullptr && x->encoding == Encoding::kBF16)))
+    return false;
   if (!Accepts(q, /*allow_bf16_out=*/bf16_y)) return false;
   if (q.params.size() >= sizeof(ir::GluParams)) {
     ir::GluParams p{};
@@ -1732,9 +1755,11 @@ const std::vector<Declared>& Table() {
         if (static_cast<Template>(j) == Template::kDequantGemm && id != DecoderId::kAffineSplit &&
             id != DecoderId::kAffinePermuted && id != DecoderId::kNvfp4GgmlBlocks &&
             id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms &&
-            id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
+            id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks &&
+            id != DecoderId::kFp8ScaledSplit)
           continue;
-        if (static_cast<Template>(j) == Template::kDequantGemmGlu && id != DecoderId::kAffineSplit)
+        if (static_cast<Template>(j) == Template::kDequantGemmGlu &&
+            id != DecoderId::kAffineSplit && id != DecoderId::kFp8ScaledSplit)
           continue;
         if (static_cast<Template>(j) == Template::kDequantGemmHcMix && id != DecoderId::kAffineSplit)
           continue;
@@ -1801,11 +1826,17 @@ const std::vector<Declared>& Table() {
           continue;
         }
         t.push_back(Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id}));
-        // An affine vector's tensor-core form by rows (DevThresh), and a
-        // grouped product's vector form at few tokens (Q35-C9).
+        // An affine vector's tensor-core form by rows (DevThresh), pre-Blackwell
+        // small-M NVFP4 MMA by rows, and a grouped product's vector form at few
+        // tokens (Q35-C9).
         if ((DecoderEncoding(id) == Encoding::kAffine &&
              (static_cast<Template>(j) == Template::kVector ||
               static_cast<Template>(j) == Template::kVectorGlu)) ||
+            ((id == DecoderId::kNvfp4Split || id == DecoderId::kNvfp4Atoms) &&
+             (static_cast<Template>(j) == Template::kVector ||
+              static_cast<Template>(j) == Template::kVectorGlu ||
+              static_cast<Template>(j) == Template::kVectorAdd ||
+              static_cast<Template>(j) == Template::kVectorRelu2)) ||
             ((static_cast<Template>(j) == Template::kGrouped ||
               static_cast<Template>(j) == Template::kGroupedGlu) &&
              GroupedVectorRows(id, 2048) != 0))
@@ -2196,6 +2227,13 @@ Implementation Declaration(const Declared& d) {
   if (d.bound.by_rows) {
     c.row_invariant = false;
     c.priority = static_cast<std::uint16_t>(c.priority + 1U);
+    if ((d.bound.gate == DecoderId::kNvfp4Split || d.bound.gate == DecoderId::kNvfp4Atoms) &&
+        (d.bound.tmpl == Template::kVector || d.bound.tmpl == Template::kVectorGlu ||
+         d.bound.tmpl == Template::kVectorAdd || d.bound.tmpl == Template::kVectorRelu2)) {
+      c.device.min_arch = 80;
+      c.device.max_arch = 89;
+      c.shape.min_rows = 2;
+    }
   }
   if (d.bound.gate != d.bound.up) {
     if (d.bound.gate == DecoderId::kMxfp8Split && d.bound.up == DecoderId::kBf16Dense) {
