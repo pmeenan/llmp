@@ -1081,8 +1081,10 @@ std::expected<void, KernelFailure> CheckRmsNormMulF16(const ggml_tensor* norm,
                                                       const ggml_tensor* mul,
                                                       const ggml_tensor* copy);
 std::expected<void, KernelFailure> RunRmsNormMulF16(LaunchContext& launch, ggml_tensor* norm,
-                                                    ggml_tensor* mul, ggml_tensor* copy);
+                                                    ggml_tensor* mul, ggml_tensor* copy,
+                                                    bool write_mul = true);
 inline constexpr std::string_view kRmsNormMulF16Name = "llmp.rms_norm_mul_f16";
+inline constexpr std::string_view kRmsNormMulF16ElideName = "llmp.rms_norm_mul_f16.elide";
 
 // Q35-MLX-PF4: llmp.rms_norm_mul_bf16[.elide] and llmp.add_rms_norm_mul_bf16[.elide]:
 // pair ggml.rms_norm_mul.fused (+ optional preceding ggml.add) with llmp.bf16

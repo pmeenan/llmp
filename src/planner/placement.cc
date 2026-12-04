@@ -365,10 +365,12 @@ std::expected<Placement, std::string> PlaceActivations(
         }
       }
     }
-    // 4. RmsNormMul -> Prepare -> llmp.rms_norm_mul_q8.
+    // 4. RmsNormMul -> Prepare | Convert -> llmp.rms_norm_mul_{q8,bf16,f16}.
     if (n0.key == ir::Fused(ir::FusedKind::kRmsNormMul)) {
       if (const ir::Node* n1 = single_same_lane(s + 1, lane);
-          n1 != nullptr && n1->key == ir::Primitive(ir::Op::kPrepare) &&
+          n1 != nullptr &&
+          (n1->key == ir::Primitive(ir::Op::kPrepare) ||
+           n1->key == ir::Primitive(ir::Op::kConvert)) &&
           reads_output_at(*n1, n0, 0)) {
         read_all_sources(id0, step + 1);
       }

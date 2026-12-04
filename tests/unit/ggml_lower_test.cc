@@ -2790,18 +2790,25 @@ TEST(GgmlLowerTest, FusedExpansionWaitsForComputedNormScale) {
 }
 
 // A fused norm whose product the next step converts to F16 lowers to one
-// llmp.rms_norm_mul_f16 step over [norm, mul, cpy]; a conversion of anything
-// else stays its own step beside the fused norm.
+// llmp.rms_norm_mul_f16[.elide] step over [norm, mul, cpy] (eliding F32 mul
+// when dead, writing both when live); a conversion of anything else stays its
+// own step beside the fused norm.
 TEST(GgmlLowerTest, FusedNormPairsWithTheConversionOfItsProductOnly) {
   using llmp::format::Encoding;
   const auto registry = PlanningRegistry();
-  for (const bool of_product : {true, false}) {
-    SCOPED_TRACE(of_product);
+  struct Mode {
+    bool of_product;
+    bool keep_product;
+  };
+  for (const auto [of_product, keep_product] :
+       {Mode{true, false}, Mode{true, true}, Mode{false, true}}) {
+    SCOPED_TRACE(std::format("of_product={} keep_product={}", of_product, keep_product));
     ir::Builder b;
     const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({896, 4})));
     const auto weight = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({896})));
     const auto product = b.Mul(b.RmsNorm(x, 1.0e-6F), weight);
     if (of_product) {
+      if (keep_product) b.Output(product);
       b.Output(b.Convert(product, Encoding::kF16));
     } else {
       b.Output(product);
@@ -2827,13 +2834,15 @@ TEST(GgmlLowerTest, FusedNormPairsWithTheConversionOfItsProductOnly) {
     };
     if (!of_product) {
       EXPECT_EQ(named(kg::kRmsNormMulF16Name), 0);
+      EXPECT_EQ(named(kg::kRmsNormMulF16ElideName), 0);
       EXPECT_EQ(named(kg::kRmsNormMulFused), 1);
       EXPECT_EQ(named("ggml.convert"), 1);
       continue;
     }
     ASSERT_EQ(steps.size(), 1U);
     const auto& paired = steps[0];
-    EXPECT_EQ(paired.implementation, kg::kRmsNormMulF16Name);
+    EXPECT_EQ(paired.implementation,
+              keep_product ? kg::kRmsNormMulF16Name : kg::kRmsNormMulF16ElideName);
     EXPECT_EQ(paired.operation, llmp::ir::Primitive(llmp::ir::Op::kConvert));
     ASSERT_EQ(paired.nodes.size(), 3U);
     EXPECT_EQ(paired.nodes[0]->op, GGML_OP_RMS_NORM);

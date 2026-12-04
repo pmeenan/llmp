@@ -80,12 +80,20 @@ LLMP_GGML_RECIPE(kDsv4QHeadName, llmp::ir::Primitive(llmp::ir::Op::kRope),
                  ([](LaunchContext& launch, Nodes n) { return RunDsv4QHead(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kRmsNormMulF16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
-                 "RmsNormMulF16Kernel: ggml.rms_norm_mul.fused's F32 rows (GGML's reduction "
-                 "order) and ggml.convert's RN F16 copy of them in one launch; paired by "
-                 "lowering only",
+                 "RmsNormMulF16Kernel<true>: ggml.rms_norm_mul.fused's F32 rows (GGML's "
+                 "reduction order) and ggml.convert's RN F16 copy of them in one launch; paired "
+                 "by lowering only",
                  3, ([](ConstNodes n) { return CheckRmsNormMulF16(n[0], n[1], n[2]); }),
                  ([](LaunchContext& launch, Nodes n) {
-                   return RunRmsNormMulF16(launch, n[0], n[1], n[2]);
+                   return RunRmsNormMulF16(launch, n[0], n[1], n[2], true);
+                 }))
+
+LLMP_GGML_RECIPE(kRmsNormMulF16ElideName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "RmsNormMulF16Kernel<false>: ggml.rms_norm_mul.fused + ggml.convert(F16) in one "
+                 "launch, eliding dead F32 mul output; paired by lowering only",
+                 3, ([](ConstNodes n) { return CheckRmsNormMulF16(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunRmsNormMulF16(launch, n[0], n[1], n[2], false);
                  }))
 
 LLMP_GGML_RECIPE(kRmsNormMulBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),

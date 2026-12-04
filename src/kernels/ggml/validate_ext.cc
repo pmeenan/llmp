@@ -2364,22 +2364,29 @@ std::expected<void, KernelFailure> CheckAddRmsNormMulQ8(const ggml_tensor* add,
 
 bool AddRmsNormMulPairs(const ggml_tensor* add, const ggml_tensor* norm, const ggml_tensor* mul) {
   if (add == nullptr || norm == nullptr || mul == nullptr || add->op != GGML_OP_ADD ||
-      norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || norm->src[0] != add ||
+      norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL ||
       (mul->src[0] != norm && mul->src[1] != norm))
     return false;
+  const ggml_tensor* x = norm->src[0];
+  while (x != nullptr && x->op == GGML_OP_RESHAPE && x->view_offs == 0 && x->view_src != nullptr)
+    x = x->view_src;
+  if (x != add) return false;
   const ggml_tensor* a = add->src[0];
   const ggml_tensor* b = add->src[1];
   const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
-  return a != nullptr && b != nullptr && weight != nullptr && a->type == GGML_TYPE_F32 &&
-         b->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 &&
-         mul->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_is_contiguous(mul) &&
-         ggml_are_same_shape(a, add) && ggml_are_same_shape(b, add) &&
-         ggml_are_same_shape(mul, norm) && a->nb[0] == sizeof(float) &&
-         a->nb[1] % sizeof(float) == 0 && b->nb[0] == sizeof(float) &&
-         b->nb[1] % sizeof(float) == 0 && add->ne[2] == 1 && add->ne[3] == 1 && add->ne[1] >= 1 &&
-         add->ne[1] <= INT32_MAX && add->ne[0] >= 1 && add->ne[0] <= INT32_MAX - 1024 &&
-         weight->ne[0] == add->ne[0] && ggml_nelements(weight) == weight->ne[0] &&
-         weight->nb[0] == sizeof(float);
+  if (a == nullptr || b == nullptr || weight == nullptr || a->type != GGML_TYPE_F32 ||
+      b->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || weight->type != GGML_TYPE_F32 ||
+      mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) || !ggml_is_contiguous(mul) ||
+      !ggml_are_same_shape(a, add) || !ggml_are_same_shape(b, add) ||
+      !ggml_are_same_shape(mul, norm) || add->ne[0] != norm->ne[0] ||
+      ggml_nelements(add) != ggml_nelements(norm) || norm->ne[2] != 1 || norm->ne[3] != 1 ||
+      norm->ne[1] < 1 || norm->ne[1] > INT32_MAX || norm->ne[0] < 1 ||
+      norm->ne[0] > INT32_MAX - 1024 || weight->ne[0] != norm->ne[0] ||
+      ggml_nelements(weight) != weight->ne[0] || weight->nb[0] != sizeof(float))
+    return false;
+  if (add->ne[2] > 1 || add->ne[3] > 1) return ggml_is_contiguous(a) && ggml_is_contiguous(b);
+  return a->nb[0] == sizeof(float) && a->nb[1] % sizeof(float) == 0 && b->nb[0] == sizeof(float) &&
+         b->nb[1] % sizeof(float) == 0;
 }
 
 std::expected<void, KernelFailure> CheckAddRmsNormMul(const ggml_tensor* add,
@@ -2501,24 +2508,35 @@ std::expected<void, KernelFailure> CheckAddRmsNormMulBf16(const ggml_tensor* add
   const ggml_tensor* a = add->src[0];
   const ggml_tensor* b = add->src[1];
   const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
-  if (detail::Overlap(add, a) || detail::Overlap(add, b) || detail::Overlap(add, weight) ||
+  const auto bad_overlap = [](const ggml_tensor* dst, const ggml_tensor* src) {
+    if (!detail::Overlap(dst, src)) return false;
+    return dst->data != src->data || dst->nb[1] != src->nb[1];
+  };
+  if (bad_overlap(add, a) || bad_overlap(add, b) || detail::Overlap(add, weight) ||
       detail::Overlap(add, mul) || detail::Overlap(add, bf16) || detail::Overlap(bf16, a) ||
-      detail::Overlap(bf16, b) || detail::Overlap(mul, a) || detail::Overlap(mul, b))
+      detail::Overlap(bf16, b) || bad_overlap(mul, a) || bad_overlap(mul, b))
     return Rejected("llmp.add_rms_norm_mul_bf16 outputs overlap an operand");
   return {};
 }
 
 bool AddRmsNormMulF16Pairs(const ggml_tensor* add, const ggml_tensor* norm, const ggml_tensor* mul,
                            const ggml_tensor* copy) {
-  if (add == nullptr || norm == nullptr || add->op != GGML_OP_ADD || norm->src[0] != add ||
+  if (add == nullptr || norm == nullptr || add->op != GGML_OP_ADD ||
       !RmsNormMulF16Pairs(norm, mul, copy))
     return false;
+  const ggml_tensor* x = norm->src[0];
+  while (x != nullptr && x->op == GGML_OP_RESHAPE && x->view_offs == 0 && x->view_src != nullptr)
+    x = x->view_src;
+  if (x != add) return false;
   const ggml_tensor* a = add->src[0];
   const ggml_tensor* b = add->src[1];
-  return a != nullptr && b != nullptr && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
-         add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_are_same_shape(a, add) &&
-         ggml_are_same_shape(b, add) && a->nb[0] == sizeof(float) &&
-         a->nb[1] % sizeof(float) == 0 && b->nb[0] == sizeof(float) &&
+  if (a == nullptr || b == nullptr || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
+      add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) || !ggml_are_same_shape(a, add) ||
+      !ggml_are_same_shape(b, add) || add->ne[0] != norm->ne[0] ||
+      ggml_nelements(add) != ggml_nelements(norm))
+    return false;
+  if (add->ne[2] > 1 || add->ne[3] > 1) return ggml_is_contiguous(a) && ggml_is_contiguous(b);
+  return a->nb[0] == sizeof(float) && a->nb[1] % sizeof(float) == 0 && b->nb[0] == sizeof(float) &&
          b->nb[1] % sizeof(float) == 0;
 }
 

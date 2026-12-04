@@ -4796,16 +4796,6 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         continue;
       }
     }
-    if (impl.name == kRmsNormMulFused && want.size() == 2 && i + 1 < plan_.steps.size() &&
-        !consumed[i + 1] &&
-        registry_.at(plan_.steps[i + 1].implementation).name == "ggml.convert" &&
-        same_context(i, i + 1) && wanted[i + 1].size() == 1 &&
-        RmsNormMulF16Pairs(want[0], want[1], wanted[i + 1][0])) {
-      const std::array origins{i, i + 1};
-      want.push_back(wanted[i + 1][0]);
-      if (auto e = emit(kRmsNormMulF16Name, std::move(want), origins); !e) return e;
-      continue;
-    }
     const auto mul_dead = [&](std::size_t norm_step, const ggml_tensor* mul_t,
                               const ggml_tensor* consumer_t) {
       const auto& nodes = plan_.steps[norm_step].nodes;
@@ -6762,88 +6752,74 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     if (impl.name == kAddName && want.size() == 1) {
       const auto n1 = next_real(i);
       const auto n2 = n1 ? next_real(*n1) : std::nullopt;
-      if (n1 && n2 && registry_.at(plan_.steps[*n1].implementation).name == kRmsNormMulFused &&
-          registry_.at(plan_.steps[*n2].implementation).name == kBf16Name &&
-          wanted[*n1].size() == 2 && wanted[*n2].size() == 1 &&
-          AddRmsNormMulBf16Pairs(want[0], wanted[*n1][0], wanted[*n1][1], wanted[*n2][0])) {
-        const std::array origins{i, *n1, *n2};
-        want.push_back(wanted[*n1][0]);
-        want.push_back(wanted[*n1][1]);
-        want.push_back(wanted[*n2][0]);
-        const std::string_view name = mul_dead(*n1, wanted[*n1][1], wanted[*n2][0])
-                                          ? kAddRmsNormMulBf16ElideName
-                                          : kAddRmsNormMulBf16Name;
-        if (auto e = emit(name, std::move(want), origins); !e) return e;
-        continue;
-      }
-      if (n1 && n2 && registry_.at(plan_.steps[*n1].implementation).name == kRmsNormMulFused &&
-          registry_.at(plan_.steps[*n2].implementation).name == kQuantizeQ8Name &&
-          wanted[*n1].size() == 2 && wanted[*n2].size() == 1 &&
-          AddRmsNormMulQ8Pairs(want[0], wanted[*n1][0], wanted[*n1][1], wanted[*n2][0])) {
+      if (n1 && registry_.at(plan_.steps[*n1].implementation).name == kRmsNormMulFused &&
+          wanted[*n1].size() == 2) {
         const ggml_tensor* add = want[0];
         ggml_tensor* norm = wanted[*n1][0];
         ggml_tensor* mul = wanted[*n1][1];
-        ggml_tensor* q8 = wanted[*n2][0];
         const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
-        if (!overlaps(add, add->src[0], true) && !overlaps(add, add->src[1], true) &&
-            !overlaps(add, weight, false) && !overlaps(add, mul, false) &&
-            !overlaps(add, q8, false) && !overlaps(mul, weight, false) &&
-            !overlaps(mul, add->src[0], true) && !overlaps(mul, add->src[1], true) &&
-            !overlaps(q8, add->src[0], false) && !overlaps(q8, add->src[1], false) &&
-            !overlaps(q8, weight, false) && !overlaps(q8, mul, false)) {
-          const std::array origins{i, *n1, *n2};
-          want.push_back(norm);
-          want.push_back(mul);
-          want.push_back(q8);
-          const std::string_view name =
-              mul_dead(*n1, mul, q8) ? kAddRmsNormMulQ8ElideName : kAddRmsNormMulQ8Name;
-          if (auto e = emit(name, std::move(want), origins); !e) return e;
-          continue;
-        }
-      }
-    }
-    if (impl.name == kAddName && want.size() == 1 && i + 1 < plan_.steps.size() &&
-        !consumed[i + 1] &&
-        registry_.at(plan_.steps[i + 1].implementation).name == kRmsNormMulFused &&
-        plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 2 &&
-        std::ranges::contains(plan_.prologue, i) == std::ranges::contains(plan_.prologue, i + 1) &&
-        region_of(i) == region_of(i + 1) &&
-        AddRmsNormMulPairs(want[0], wanted[i + 1][0], wanted[i + 1][1])) {
-      const ggml_tensor* add = want[0];
-      ggml_tensor* norm = wanted[i + 1][0];
-      ggml_tensor* mul = wanted[i + 1][1];
-      const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
-      if (!overlaps(add, add->src[0], true) && !overlaps(add, add->src[1], true) &&
-          !overlaps(add, weight, false) && !overlaps(add, mul, false) &&
-          !overlaps(mul, weight, false) && !overlaps(mul, add->src[0], true) &&
-          !overlaps(mul, add->src[1], true)) {
-        if (i + 2 < plan_.steps.size() && !consumed[i + 2] &&
-            registry_.at(plan_.steps[i + 2].implementation).name == "ggml.convert" &&
-            plan_.steps[i + 2].lane == s.lane && wanted[i + 2].size() == 1 &&
-            std::ranges::contains(plan_.prologue, i) ==
-                std::ranges::contains(plan_.prologue, i + 2) &&
-            region_of(i) == region_of(i + 2) &&
-            AddRmsNormMulF16Pairs(add, norm, mul, wanted[i + 2][0])) {
-          ggml_tensor* copy = wanted[i + 2][0];
-          const ggml_tensor* half = copy->src[1];
-          if (!overlaps(half, add->src[0], false) && !overlaps(half, add->src[1], false) &&
-              !overlaps(half, weight, false) && !overlaps(half, add, false) &&
-              !overlaps(half, mul, false)) {
-            const std::array origins{i, i + 1, i + 2};
-            want.push_back(norm);
-            want.push_back(mul);
-            want.push_back(copy);
-            const std::string_view name =
-                mul_dead(i + 1, mul, copy) ? kAddRmsNormMulF16ElideName : kAddRmsNormMulF16Name;
-            if (auto e = emit(name, std::move(want), origins); !e) return e;
-            continue;
+        const bool add_norm_ok = !overlaps(add, add->src[0], true) &&
+                                 !overlaps(add, add->src[1], true) &&
+                                 !overlaps(add, weight, false) && !overlaps(add, mul, false) &&
+                                 !overlaps(mul, weight, false) &&
+                                 !overlaps(mul, add->src[0], true) &&
+                                 !overlaps(mul, add->src[1], true);
+        if (add_norm_ok && n2 && wanted[*n2].size() == 1) {
+          const auto n2_name = registry_.at(plan_.steps[*n2].implementation).name;
+          if (n2_name == kBf16Name && AddRmsNormMulBf16Pairs(add, norm, mul, wanted[*n2][0])) {
+            ggml_tensor* bf16 = wanted[*n2][0];
+            if (!overlaps(bf16, add->src[0], false) && !overlaps(bf16, add->src[1], false) &&
+                !overlaps(bf16, weight, false) && !overlaps(bf16, add, false) &&
+                !overlaps(bf16, mul, false)) {
+              const std::array origins{i, *n1, *n2};
+              want.push_back(norm);
+              want.push_back(mul);
+              want.push_back(bf16);
+              const std::string_view name =
+                  mul_dead(*n1, mul, bf16) ? kAddRmsNormMulBf16ElideName : kAddRmsNormMulBf16Name;
+              if (auto e = emit(name, std::move(want), origins); !e) return e;
+              continue;
+            }
+          }
+          if (n2_name == kQuantizeQ8Name && AddRmsNormMulQ8Pairs(add, norm, mul, wanted[*n2][0])) {
+            ggml_tensor* q8 = wanted[*n2][0];
+            if (!overlaps(q8, add->src[0], false) && !overlaps(q8, add->src[1], false) &&
+                !overlaps(q8, weight, false) && !overlaps(q8, add, false) &&
+                !overlaps(q8, mul, false)) {
+              const std::array origins{i, *n1, *n2};
+              want.push_back(norm);
+              want.push_back(mul);
+              want.push_back(q8);
+              const std::string_view name =
+                  mul_dead(*n1, mul, q8) ? kAddRmsNormMulQ8ElideName : kAddRmsNormMulQ8Name;
+              if (auto e = emit(name, std::move(want), origins); !e) return e;
+              continue;
+            }
+          }
+          if (n2_name == "ggml.convert" && AddRmsNormMulF16Pairs(add, norm, mul, wanted[*n2][0])) {
+            ggml_tensor* copy = wanted[*n2][0];
+            const ggml_tensor* half = copy->src[1];
+            if (!overlaps(half, add->src[0], false) && !overlaps(half, add->src[1], false) &&
+                !overlaps(half, weight, false) && !overlaps(half, add, false) &&
+                !overlaps(half, mul, false)) {
+              const std::array origins{i, *n1, *n2};
+              want.push_back(norm);
+              want.push_back(mul);
+              want.push_back(copy);
+              const std::string_view name =
+                  mul_dead(*n1, mul, copy) ? kAddRmsNormMulF16ElideName : kAddRmsNormMulF16Name;
+              if (auto e = emit(name, std::move(want), origins); !e) return e;
+              continue;
+            }
           }
         }
-        const std::array origins{i, i + 1};
-        want.push_back(norm);
-        want.push_back(mul);
-        if (auto e = emit(kAddRmsNormMulName, std::move(want), origins); !e) return e;
-        continue;
+        if (add_norm_ok && AddRmsNormMulPairs(add, norm, mul)) {
+          const std::array origins{i, *n1};
+          want.push_back(norm);
+          want.push_back(mul);
+          if (auto e = emit(kAddRmsNormMulName, std::move(want), origins); !e) return e;
+          continue;
+        }
       }
     }
     if (impl.name == kAddName && want.size() == 1 && AddVec4Pairs(want[0])) {
@@ -6940,6 +6916,32 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         const std::string_view name = mul_dead(i, want[1], wanted[q8_idx][0])
                                           ? kRmsNormMulQ8ElideName
                                           : kRmsNormMulQ8Name;
+        if (auto e = emit(name, std::move(want), origins); !e) return e;
+        continue;
+      }
+      std::size_t f16_idx = plan_.steps.size();
+      for (std::size_t j = i + 1; j < plan_.steps.size(); ++j) {
+        if (consumed[j]) continue;
+        if (registry_.at(plan_.steps[j].implementation).name == "ggml.convert" &&
+            same_context(i, j) && wanted[j].size() == 1 &&
+            RmsNormMulF16Pairs(want[0], want[1], wanted[j][0]) &&
+            can_hoist(j, wanted[j][0]->src[1])) {
+          const ggml_tensor* half = wanted[j][0]->src[1];
+          const ggml_tensor* weight =
+              want[1]->src[0] == want[0] ? want[1]->src[1] : want[1]->src[0];
+          if (!overlaps(half, want[0]->src[0], false) && !overlaps(half, weight, false) &&
+              !overlaps(half, want[1], false)) {
+            f16_idx = j;
+            break;
+          }
+        }
+      }
+      if (f16_idx < plan_.steps.size()) {
+        const std::array origins{i, f16_idx};
+        want.push_back(wanted[f16_idx][0]);
+        const std::string_view name = mul_dead(i, want[1], wanted[f16_idx][0])
+                                          ? kRmsNormMulF16ElideName
+                                          : kRmsNormMulF16Name;
         if (auto e = emit(name, std::move(want), origins); !e) return e;
         continue;
       }
@@ -10843,7 +10845,8 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 4) return Refused("an HC post experts/norm without four nodes");
       valid =
           CheckDsv4HcPostExpertsNormF16(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3]);
-    } else if (step.implementation == kRmsNormMulF16Name) {
+    } else if (step.implementation == kRmsNormMulF16Name ||
+               step.implementation == kRmsNormMulF16ElideName) {
       if (step.nodes.size() != 3) return Refused("a norm/F16 conversion without its three nodes");
       if (!measuring) valid = CheckRmsNormMulF16(step.nodes[0], step.nodes[1], step.nodes[2]);
     } else if (step.implementation == kRmsNormMulBf16Name ||
