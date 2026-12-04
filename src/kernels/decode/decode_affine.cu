@@ -4009,34 +4009,42 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U) AffineBf16OffsetM1Kernel
                                  ((reinterpret_cast<std::uintptr_t>(a.w2.scales) & 3U) == 0U) &&
                                  ((reinterpret_cast<std::uintptr_t>(a.w2.biases) & 3U) == 0U)));
 
+  // Coherent loads (no __ldg) so NVCC cannot hoist LDG.E.CONSTANT above ACQBULK (RE-069).
   const auto load_w = [&](std::uint32_t c, uint4(&wc)[kRows], float (&sv)[kRows],
                           float (&bv)[kRows]) {
     const std::uint32_t grp = grp32 ? c : (c >> 1U);
     const std::uint32_t pair = grp >> 1U;
 #pragma unroll
     for (std::uint32_t r = 0U; r < kRows; ++r) {
-      wc[r] =
-          __ldg(reinterpret_cast<const uint4*>(w_ptr[r] + (static_cast<std::uint64_t>(c) << 4U)));
+      wc[r] = *reinterpret_cast<const uint4*>(w_ptr[r] + (static_cast<std::uint64_t>(c) << 4U));
       if (sb_al4) {
-        const std::uint32_t sp = __ldg(reinterpret_cast<const std::uint32_t*>(s_ptr[r]) + pair);
-        const std::uint32_t bp = __ldg(reinterpret_cast<const std::uint32_t*>(b_ptr[r]) + pair);
+        const std::uint32_t sp = reinterpret_cast<const std::uint32_t*>(s_ptr[r])[pair];
+        const std::uint32_t bp = reinterpret_cast<const std::uint32_t*>(b_ptr[r])[pair];
         sv[r] = __uint_as_float((grp & 1U) != 0U ? (sp & ~0xFFFFU) : (sp << 16U));
         bv[r] = __uint_as_float((grp & 1U) != 0U ? (bp & ~0xFFFFU) : (bp << 16U));
       } else {
-        sv[r] = __uint_as_float(static_cast<std::uint32_t>(__ldg(s_ptr[r] + grp)) << 16U);
-        bv[r] = __uint_as_float(static_cast<std::uint32_t>(__ldg(b_ptr[r] + grp)) << 16U);
+        sv[r] = __uint_as_float(static_cast<std::uint32_t>(s_ptr[r][grp]) << 16U);
+        bv[r] = __uint_as_float(static_cast<std::uint32_t>(b_ptr[r][grp]) << 16U);
       }
     }
   };
 
-  // Overlap initial weight loads with the preceding kernel's tail via PDL.
+  // Overlap initial weight L2 prefetch with the preceding kernel's tail via PDL
+  // without issuing LDG before ACQBULK (RE-069 / pdl_audit.py).
+  if (full_iters > 0U && active && (lane & 7U) == 0U) {
+#pragma unroll
+    for (std::uint32_t r = 0U; r < kRows; ++r) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(w_ptr[r] +
+                                                    (static_cast<std::uint64_t>(lane) << 4U)));
+    }
+  }
+  DecodePdlSync();
   uint4 wc_cur[kRows];
   float sv_cur[kRows];
   float bv_cur[kRows];
   if (full_iters > 0U && active) {
     load_w(lane, wc_cur, sv_cur, bv_cur);
   }
-  DecodePdlSync();
 
   const auto load_x_stage = [&](int stage, std::uint32_t base_chunk, std::uint32_t valid_chunks) {
     const auto* const x_base =
@@ -4188,16 +4196,17 @@ struct alignas(32) AffineVec256 {
 __device__ __forceinline__ AffineVec256 LoadAffine256NoAlloc(const void* ptr) {
   AffineVec256 out;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  // Omit .nc so ptxas cannot hoist LDG.E.*.CONSTANT above ACQBULK (RE-069).
   asm volatile(
-      "ld.global.nc.L1::no_allocate.L2::256B.v8.b32 "
+      "ld.global.L1::no_allocate.L2::256B.v8.b32 "
       "{%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
       : "=r"(out.lo.x), "=r"(out.lo.y), "=r"(out.lo.z), "=r"(out.lo.w), "=r"(out.hi.x),
         "=r"(out.hi.y), "=r"(out.hi.z), "=r"(out.hi.w)
       : "l"(ptr));
 #else
   const auto* p = reinterpret_cast<const uint4*>(ptr);
-  out.lo = __ldg(p);
-  out.hi = __ldg(p + 1);
+  out.lo = p[0];
+  out.hi = p[1];
 #endif
   return out;
 }
@@ -4251,6 +4260,7 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
   const std::uint32_t full_iters = groups >> 5U;
   const std::uint32_t tail = groups & 31U;
 
+  // Coherent scale/bias loads (no __ldg) so NVCC cannot hoist LDG.E.CONSTANT above ACQBULK (RE-069).
   const auto load_w = [&](std::uint32_t g, AffineVec256(&wc)[kRows], Sb(&sb)[kRows]) {
     const std::uint64_t w_goff = static_cast<std::uint64_t>(g) << 5U;
     if constexpr (kGlu) {
@@ -4264,19 +4274,15 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
         wc[o * 2U] = LoadAffine256NoAlloc(w0_base + woff0);
         wc[(o * 2U) + 1U] = LoadAffine256NoAlloc(w1_base + woff1);
         if constexpr (kGrp32) {
-          sb[o * 2U].s = __ldg(reinterpret_cast<const std::uint32_t*>(s0_base + soff0) + g);
-          sb[o * 2U].b = __ldg(reinterpret_cast<const std::uint32_t*>(b0_base + soff0) + g);
-          sb[(o * 2U) + 1U].s = __ldg(reinterpret_cast<const std::uint32_t*>(s1_base + soff1) + g);
-          sb[(o * 2U) + 1U].b = __ldg(reinterpret_cast<const std::uint32_t*>(b1_base + soff1) + g);
+          sb[o * 2U].s = reinterpret_cast<const std::uint32_t*>(s0_base + soff0)[g];
+          sb[o * 2U].b = reinterpret_cast<const std::uint32_t*>(b0_base + soff0)[g];
+          sb[(o * 2U) + 1U].s = reinterpret_cast<const std::uint32_t*>(s1_base + soff1)[g];
+          sb[(o * 2U) + 1U].b = reinterpret_cast<const std::uint32_t*>(b1_base + soff1)[g];
         } else {
-          const std::uint32_t sg =
-              __ldg(reinterpret_cast<const std::uint16_t*>(s0_base + soff0) + g);
-          const std::uint32_t bg =
-              __ldg(reinterpret_cast<const std::uint16_t*>(b0_base + soff0) + g);
-          const std::uint32_t su =
-              __ldg(reinterpret_cast<const std::uint16_t*>(s1_base + soff1) + g);
-          const std::uint32_t bu =
-              __ldg(reinterpret_cast<const std::uint16_t*>(b1_base + soff1) + g);
+          const std::uint32_t sg = reinterpret_cast<const std::uint16_t*>(s0_base + soff0)[g];
+          const std::uint32_t bg = reinterpret_cast<const std::uint16_t*>(b0_base + soff0)[g];
+          const std::uint32_t su = reinterpret_cast<const std::uint16_t*>(s1_base + soff1)[g];
+          const std::uint32_t bu = reinterpret_cast<const std::uint16_t*>(b1_base + soff1)[g];
           sb[o * 2U].sb = sg | (bg << 16U);
           sb[(o * 2U) + 1U].sb = su | (bu << 16U);
         }
@@ -4289,20 +4295,40 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
         const std::uint64_t soff = static_cast<std::uint64_t>(ro) * a.w.scale_row_bytes;
         wc[r] = LoadAffine256NoAlloc(w0_base + woff);
         if constexpr (kGrp32) {
-          sb[r].s = __ldg(reinterpret_cast<const std::uint32_t*>(s0_base + soff) + g);
-          sb[r].b = __ldg(reinterpret_cast<const std::uint32_t*>(b0_base + soff) + g);
+          sb[r].s = reinterpret_cast<const std::uint32_t*>(s0_base + soff)[g];
+          sb[r].b = reinterpret_cast<const std::uint32_t*>(b0_base + soff)[g];
         } else {
-          const std::uint32_t sv =
-              __ldg(reinterpret_cast<const std::uint16_t*>(s0_base + soff) + g);
-          const std::uint32_t bv =
-              __ldg(reinterpret_cast<const std::uint16_t*>(b0_base + soff) + g);
+          const std::uint32_t sv = reinterpret_cast<const std::uint16_t*>(s0_base + soff)[g];
+          const std::uint32_t bv = reinterpret_cast<const std::uint16_t*>(b0_base + soff)[g];
           sb[r].sb = sv | (bv << 16U);
         }
       }
     }
   };
 
-  // Overlap initial weight loads with the preceding kernel's tail via PDL.
+  // Overlap initial weight L2 prefetch with the preceding kernel's tail via PDL
+  // without issuing LDG before ACQBULK (RE-069 / pdl_audit.py).
+  if (active && (full_iters > 0U || lane < tail) && (lane & 3U) == 0U) {
+    const std::uint64_t w_goff = static_cast<std::uint64_t>(lane) << 5U;
+    if constexpr (kGlu) {
+#pragma unroll
+      for (std::uint32_t o = 0U; o < kOuts; ++o) {
+        const std::uint32_t ro = min(o, max_o);
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(
+            w0_base + (static_cast<std::uint64_t>(ro) * a.w.row_bytes) + w_goff));
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(
+            w1_base + (static_cast<std::uint64_t>(ro) * a.w2.row_bytes) + w_goff));
+      }
+    } else {
+#pragma unroll
+      for (std::uint32_t r = 0U; r < kRows; ++r) {
+        const std::uint32_t ro = min(r, max_o);
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(
+            w0_base + (static_cast<std::uint64_t>(ro) * a.w.row_bytes) + w_goff));
+      }
+    }
+  }
+  DecodePdlSync();
   AffineVec256 wc_cur[kRows];
   Sb sb_cur[kRows];
   if (full_iters > 0U) {
@@ -4310,7 +4336,6 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
   } else if (active && lane < tail) {
     load_w(lane, wc_cur, sb_cur);
   }
-  DecodePdlSync();
 
   const auto load_x_stage = [&](int stage, std::uint32_t base_grp, std::uint32_t valid_grps) {
     const auto* const x_base =
@@ -5424,6 +5449,7 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
   const std::uint8_t* const b1_base =
       kGlu ? (a.w2.biases + (static_cast<std::uint64_t>(base_r1) * a.w2.scale_row_bytes)) : nullptr;
 
+  // Coherent scale/bias loads (no __ldg) so NVCC cannot hoist LDG.E.CONSTANT above ACQBULK (RE-069).
   const auto load_w = [&](std::uint32_t g, AffineVec256(&wc)[kRows], Sb(&sb)[kRows]) {
     const std::uint64_t code_off = static_cast<std::uint64_t>(g) << 5U;
     const std::uint64_t sb_off = static_cast<std::uint64_t>(g) << (kGrp32 ? 2U : 1U);
@@ -5434,11 +5460,11 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
       const std::uint64_t soff0 = (static_cast<std::uint64_t>(ro) * a.w.scale_row_bytes) + sb_off;
       wc[o] = LoadAffine256NoAlloc(w0_base + woff0);
       if constexpr (kGrp32) {
-        sb[o].s = __ldg(reinterpret_cast<const std::uint32_t*>(s0_base + soff0));
-        sb[o].b = __ldg(reinterpret_cast<const std::uint32_t*>(b0_base + soff0));
+        sb[o].s = *reinterpret_cast<const std::uint32_t*>(s0_base + soff0);
+        sb[o].b = *reinterpret_cast<const std::uint32_t*>(b0_base + soff0);
       } else {
-        const std::uint16_t s16 = __ldg(reinterpret_cast<const std::uint16_t*>(s0_base + soff0));
-        const std::uint16_t b16 = __ldg(reinterpret_cast<const std::uint16_t*>(b0_base + soff0));
+        const std::uint16_t s16 = *reinterpret_cast<const std::uint16_t*>(s0_base + soff0);
+        const std::uint16_t b16 = *reinterpret_cast<const std::uint16_t*>(b0_base + soff0);
         sb[o].sb = static_cast<std::uint32_t>(s16) | (static_cast<std::uint32_t>(b16) << 16U);
       }
       if constexpr (kGlu) {
@@ -5447,11 +5473,11 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
             (static_cast<std::uint64_t>(ro) * a.w2.scale_row_bytes) + sb_off;
         wc[kOuts + o] = LoadAffine256NoAlloc(w1_base + woff1);
         if constexpr (kGrp32) {
-          sb[kOuts + o].s = __ldg(reinterpret_cast<const std::uint32_t*>(s1_base + soff1));
-          sb[kOuts + o].b = __ldg(reinterpret_cast<const std::uint32_t*>(b1_base + soff1));
+          sb[kOuts + o].s = *reinterpret_cast<const std::uint32_t*>(s1_base + soff1);
+          sb[kOuts + o].b = *reinterpret_cast<const std::uint32_t*>(b1_base + soff1);
         } else {
-          const std::uint16_t s16 = __ldg(reinterpret_cast<const std::uint16_t*>(s1_base + soff1));
-          const std::uint16_t b16 = __ldg(reinterpret_cast<const std::uint16_t*>(b1_base + soff1));
+          const std::uint16_t s16 = *reinterpret_cast<const std::uint16_t*>(s1_base + soff1);
+          const std::uint16_t b16 = *reinterpret_cast<const std::uint16_t*>(b1_base + soff1);
           sb[kOuts + o].sb =
               static_cast<std::uint32_t>(s16) | (static_cast<std::uint32_t>(b16) << 16U);
         }
@@ -5463,12 +5489,25 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
   const std::uint32_t full_iters = num_grps >> 5U;
   const std::uint32_t tail = num_grps & 31U;
 
+  if (active && (full_iters != 0U || lane < tail) && (lane & 3U) == 0U) {
+    const std::uint64_t code_off = static_cast<std::uint64_t>(lane) << 5U;
+#pragma unroll
+    for (std::uint32_t o = 0U; o < kOuts; ++o) {
+      const std::uint32_t ro = min(o, max_o);
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(
+          w0_base + (static_cast<std::uint64_t>(ro) * a.w.row_bytes) + code_off));
+      if constexpr (kGlu) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(
+            w1_base + (static_cast<std::uint64_t>(ro) * a.w2.row_bytes) + code_off));
+      }
+    }
+  }
+  DecodePdlSync();
   AffineVec256 wc_cur[kRows];
   Sb sb_cur[kRows];
   if (active && (full_iters != 0U || lane < tail)) {
     load_w(lane, wc_cur, sb_cur);
   }
-  DecodePdlSync();
 
   const auto load_x_stage = [&](std::uint32_t base_grp, std::uint32_t valid_grps) {
 #pragma unroll
@@ -5734,33 +5773,40 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U)
                       ((reinterpret_cast<std::uintptr_t>(p.scales) & 3U) == 0U) &&
                       ((reinterpret_cast<std::uintptr_t>(p.biases) & 3U) == 0U);
 
+  // Coherent loads (no __ldg) so NVCC cannot hoist LDG.E.CONSTANT above ACQBULK (RE-069).
   const auto load_w = [&](std::uint32_t c, uint4(&wc)[kOuts], float (&sv)[kOuts],
                           float (&bv)[kOuts]) {
     const std::uint32_t grp = grp32 ? c : (c >> 1U);
     const std::uint32_t pair = grp >> 1U;
 #pragma unroll
     for (std::uint32_t r = 0U; r < kOuts; ++r) {
-      wc[r] =
-          __ldg(reinterpret_cast<const uint4*>(w_ptr[r] + (static_cast<std::uint64_t>(c) << 4U)));
+      wc[r] = *reinterpret_cast<const uint4*>(w_ptr[r] + (static_cast<std::uint64_t>(c) << 4U));
       if (sb_al4) {
-        const std::uint32_t sp = __ldg(reinterpret_cast<const std::uint32_t*>(s_ptr[r]) + pair);
-        const std::uint32_t bp = __ldg(reinterpret_cast<const std::uint32_t*>(b_ptr[r]) + pair);
+        const std::uint32_t sp = reinterpret_cast<const std::uint32_t*>(s_ptr[r])[pair];
+        const std::uint32_t bp = reinterpret_cast<const std::uint32_t*>(b_ptr[r])[pair];
         sv[r] = __uint_as_float((grp & 1U) != 0U ? (sp & ~0xFFFFU) : (sp << 16U));
         bv[r] = __uint_as_float((grp & 1U) != 0U ? (bp & ~0xFFFFU) : (bp << 16U));
       } else {
-        sv[r] = __uint_as_float(static_cast<std::uint32_t>(__ldg(s_ptr[r] + grp)) << 16U);
-        bv[r] = __uint_as_float(static_cast<std::uint32_t>(__ldg(b_ptr[r] + grp)) << 16U);
+        sv[r] = __uint_as_float(static_cast<std::uint32_t>(s_ptr[r][grp]) << 16U);
+        bv[r] = __uint_as_float(static_cast<std::uint32_t>(b_ptr[r][grp]) << 16U);
       }
     }
   };
 
+  if (full_iters > 0U && active && (lane & 7U) == 0U) {
+#pragma unroll
+    for (std::uint32_t r = 0U; r < kOuts; ++r) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(w_ptr[r] +
+                                                    (static_cast<std::uint64_t>(lane) << 4U)));
+    }
+  }
+  DecodePdlSync();
   uint4 wc_cur[kOuts];
   float sv_cur[kOuts];
   float bv_cur[kOuts];
   if (full_iters > 0U && active) {
     load_w(lane, wc_cur, sv_cur, bv_cur);
   }
-  DecodePdlSync();
 
   const auto load_x_stage = [&](int stage, std::uint32_t base_chunk, std::uint32_t valid_chunks) {
     const auto* const x_base =
@@ -5906,6 +5952,7 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
   const std::uint32_t full_iters = groups >> 5U;
   const std::uint32_t tail = groups & 31U;
 
+  // Coherent scale/bias loads (no __ldg) so NVCC cannot hoist LDG.E.CONSTANT above ACQBULK (RE-069).
   const auto load_w = [&](std::uint32_t g, AffineVec256(&wc)[kOuts], Sb(&sb)[kOuts]) {
     const std::uint64_t w_goff = static_cast<std::uint64_t>(g) << 5U;
 #pragma unroll
@@ -5915,16 +5962,26 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
       const std::uint64_t soff = static_cast<std::uint64_t>(ro) * p.scale_row_bytes;
       wc[r] = LoadAffine256NoAlloc(w_base + woff);
       if constexpr (kGrp32) {
-        sb[r].s = __ldg(reinterpret_cast<const std::uint32_t*>(s_base + soff) + g);
-        sb[r].b = __ldg(reinterpret_cast<const std::uint32_t*>(b_base + soff) + g);
+        sb[r].s = reinterpret_cast<const std::uint32_t*>(s_base + soff)[g];
+        sb[r].b = reinterpret_cast<const std::uint32_t*>(b_base + soff)[g];
       } else {
-        const std::uint32_t sv = __ldg(reinterpret_cast<const std::uint16_t*>(s_base + soff) + g);
-        const std::uint32_t bv = __ldg(reinterpret_cast<const std::uint16_t*>(b_base + soff) + g);
+        const std::uint32_t sv = reinterpret_cast<const std::uint16_t*>(s_base + soff)[g];
+        const std::uint32_t bv = reinterpret_cast<const std::uint16_t*>(b_base + soff)[g];
         sb[r].sb = sv | (bv << 16U);
       }
     }
   };
 
+  if (active && (full_iters > 0U || lane < tail) && (lane & 3U) == 0U) {
+    const std::uint64_t w_goff = static_cast<std::uint64_t>(lane) << 5U;
+#pragma unroll
+    for (std::uint32_t r = 0U; r < kOuts; ++r) {
+      const std::uint32_t ro = min(r, max_o);
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(
+          w_base + (static_cast<std::uint64_t>(ro) * p.row_bytes) + w_goff));
+    }
+  }
+  DecodePdlSync();
   AffineVec256 wc_cur[kOuts];
   Sb sb_cur[kOuts];
   if (full_iters > 0U) {
@@ -5932,7 +5989,6 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
   } else if (active && lane < tail) {
     load_w(lane, wc_cur, sb_cur);
   }
-  DecodePdlSync();
 
   const auto load_x_stage = [&](int stage, std::uint32_t base_grp, std::uint32_t valid_grps) {
     const auto* const x_base =
@@ -6127,6 +6183,7 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
   const std::uint32_t full_iters = num_grps >> 5U;
   const std::uint32_t tail = num_grps & 31U;
 
+  // Coherent scale/bias loads (no __ldg) so NVCC cannot hoist LDG.E.CONSTANT above ACQBULK (RE-069).
   const auto load_w = [&](std::uint32_t g, AffineVec256(&wc)[kOuts], Sb(&sb)[kOuts]) {
     const std::uint64_t w_goff = static_cast<std::uint64_t>(g) << 5U;
 #pragma unroll
@@ -6136,22 +6193,31 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U, 4)
       const std::uint64_t soff = static_cast<std::uint64_t>(ro) * p.scale_row_bytes;
       wc[r] = LoadAffine256NoAlloc(w_base + woff);
       if constexpr (kGrp32) {
-        sb[r].s = __ldg(reinterpret_cast<const std::uint32_t*>(s_base + soff) + g);
-        sb[r].b = __ldg(reinterpret_cast<const std::uint32_t*>(b_base + soff) + g);
+        sb[r].s = reinterpret_cast<const std::uint32_t*>(s_base + soff)[g];
+        sb[r].b = reinterpret_cast<const std::uint32_t*>(b_base + soff)[g];
       } else {
-        const std::uint32_t sv = __ldg(reinterpret_cast<const std::uint16_t*>(s_base + soff) + g);
-        const std::uint32_t bv = __ldg(reinterpret_cast<const std::uint16_t*>(b_base + soff) + g);
+        const std::uint32_t sv = reinterpret_cast<const std::uint16_t*>(s_base + soff)[g];
+        const std::uint32_t bv = reinterpret_cast<const std::uint16_t*>(b_base + soff)[g];
         sb[r].sb = sv | (bv << 16U);
       }
     }
   };
 
+  if (active && (full_iters != 0U || lane < tail) && (lane & 3U) == 0U) {
+    const std::uint64_t w_goff = static_cast<std::uint64_t>(lane) << 5U;
+#pragma unroll
+    for (std::uint32_t r = 0U; r < kOuts; ++r) {
+      const std::uint32_t ro = min(r, max_o);
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(
+          w_base + (static_cast<std::uint64_t>(ro) * p.row_bytes) + w_goff));
+    }
+  }
+  DecodePdlSync();
   AffineVec256 wc_cur[kOuts];
   Sb sb_cur[kOuts];
   if (active && (full_iters != 0U || lane < tail)) {
     load_w(lane, wc_cur, sb_cur);
   }
-  DecodePdlSync();
 
   const auto load_x_stage = [&](std::uint32_t base_grp, std::uint32_t valid_grps) {
 #pragma unroll

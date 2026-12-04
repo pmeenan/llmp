@@ -1073,10 +1073,11 @@ constexpr DecoderKernels Nvfp4AtomsKernels() {
 
 // Raw-compressed 4-stage pipelined GEMV for GGML block_nvfp4 (1-2 rows) with
 // Blackwell PDL (Programmatic Dependent Launch):
-// - Prefetches the first 4 compressed weight segments into registers before
-//   cudaGridDependencySynchronize(), overlapping weight loads with the
-//   preceding kernel's tail wave, and triggers programmatic launch completion
-//   before the final warp reduction/store.
+// - Prefetches the first 4 compressed weight segments into L2 before
+//   cudaGridDependencySynchronize(), overlapping weight prefetches with the
+//   preceding kernel's tail wave without issuing LDG before ACQBULK (RE-069),
+//   and triggers programmatic launch completion before the final warp
+//   reduction/store.
 // - Preserves VectorKernel<Nvfp4GgmlBlocks>'s exact arithmetic and fmaf order
 //   bit-for-bit across all batch sizes (rows >= 3 use LaunchVector).
 __device__ __forceinline__ void NvPdlSignal() {
@@ -1180,17 +1181,30 @@ template <int Cols>
 __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4GgmlVectorKernel(const Args a) {
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t n = (blockIdx.x * kVectorWarps) + (threadIdx.x >> 5U);
-  if (n >= a.outputs) {
-    NvPdlWait();
-    NvPdlSignal();
-    return;
-  }
   const std::uint32_t row = a.first + n;
   const std::uint32_t segs = a.w.k / kSegment;
   const std::uint8_t* const row_data = a.w.data + (static_cast<std::uint64_t>(row) * a.w.row_bytes);
   const std::uint32_t sub = lane & 3U;
   const std::uint32_t sub_shift = sub * 8U;
   const std::uint32_t code_off = 4U + (sub * 8U);
+
+  constexpr int kPipe = 4;
+  if (n < a.outputs) {
+#pragma unroll
+    for (int u = 0; u < kPipe; ++u) {
+      const std::uint32_t pseg = lane + (32U * static_cast<std::uint32_t>(u));
+      if (pseg < segs && sub == 0U) {
+        const std::uint8_t* const blk =
+            row_data + (static_cast<std::uint64_t>(pseg >> 2U) * kGgmlNvfp4BlockBytes);
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(blk));
+      }
+    }
+  }
+  NvPdlWait();
+  if (n >= a.outputs) {
+    NvPdlSignal();
+    return;
+  }
 
   float acc[Cols];
 #pragma unroll
@@ -1201,22 +1215,16 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4GgmlVectorKernel(const
     std::uint32_t w0;
     std::uint32_t w1;
   };
+  // Coherent loads (no __ldg) so NVCC cannot hoist LDG.E.CONSTANT above ACQBULK (RE-069).
   const auto fetch = [&](std::uint32_t seg) -> RawSeg {
     const std::uint8_t* const blk =
         row_data + (static_cast<std::uint64_t>(seg >> 2U) * kGgmlNvfp4BlockBytes);
     const auto* const c = reinterpret_cast<const std::uint32_t*>(blk + code_off);
     return {
-        .sc = __ldg(reinterpret_cast<const std::uint32_t*>(blk)),
-        .w0 = __ldg(c),
-        .w1 = __ldg(c + 1),
+        .sc = *reinterpret_cast<const std::uint32_t*>(blk),
+        .w0 = c[0],
+        .w1 = c[1],
     };
-  };
-  bool pdl_waited = false;
-  const auto ensure_pdl = [&]() {
-    if (!pdl_waited) {
-      NvPdlWait();
-      pdl_waited = true;
-    }
   };
   const auto consume = [&](std::uint32_t seg, const RawSeg& raw) {
     Values v;
@@ -1224,25 +1232,22 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4GgmlVectorKernel(const
     Accumulate<Cols>(a, seg, v, acc, a.x);
   };
 
-  constexpr int kPipe = 4;
   std::uint32_t seg = lane;
   for (; seg + (32U * (kPipe - 1)) < segs; seg += 32U * kPipe) {
     RawSeg raw[kPipe];
 #pragma unroll
     for (int u = 0; u < kPipe; ++u) raw[u] = fetch(seg + (32U * static_cast<std::uint32_t>(u)));
-    ensure_pdl();
 #pragma unroll
     for (int u = 0; u < kPipe; ++u) consume(seg + (32U * static_cast<std::uint32_t>(u)), raw[u]);
   }
   for (; seg < segs; seg += 32U) {
     const RawSeg raw = fetch(seg);
-    ensure_pdl();
     consume(seg, raw);
   }
-  ensure_pdl();
   NvPdlSignal();
 
-  const float scale = RowScale(a.w, row);
+  const float scale =
+      a.w.tensor_scale != nullptr ? a.w.tensor_scale[row / a.w.rows_per_scale] : 1.0f;
 #pragma unroll
   for (int t = 0; t < Cols; ++t) {
     if (static_cast<std::uint32_t>(t) < a.rows) {

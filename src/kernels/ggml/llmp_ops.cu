@@ -425,11 +425,33 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads)
       if (q > 3) qv3_2 = q4[static_cast<std::int64_t>(3) * w4 + c2];
     }
   };
-  if (cache_q && preload_queries) {
-    load_queries();
+  // Overlap static query L2 prefetch with the preceding kernel before PDL sync
+  // without issuing LDG before ACQBULK (RE-069 / pdl_audit.py).
+  if (cache_q && preload_queries && (gtid & 7) == 0) {
+    if (gtid < w4) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + gtid));
+      if (q > 1) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(1) * w4 + gtid));
+      if (q > 2) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(2) * w4 + gtid));
+      if (q > 3) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(3) * w4 + gtid));
+    }
+    if (iters >= 2 && (gtid + 256) < w4) {
+      const int c1 = gtid + 256;
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + c1));
+      if (q > 1) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(1) * w4 + c1));
+      if (q > 2) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(2) * w4 + c1));
+      if (q > 3) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(3) * w4 + c1));
+    }
+    if (iters == 3 && (gtid + 512) < w4) {
+      const int c2 = gtid + 512;
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + c2));
+      if (q > 1) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(1) * w4 + c2));
+      if (q > 2) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(2) * w4 + c2));
+      if (q > 3) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(3) * w4 + c2));
+    }
   }
   ggml_cuda_pdl_sync();
-  if (cache_q && !preload_queries) {
+  asm volatile("" : : : "memory");
+  if (cache_q) {
     load_queries();
   }
 
@@ -905,11 +927,43 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
       }
     }
   };
-  if (cache_q && preload_queries) {
-    load_queries();
+  if (cache_q && preload_queries && (gtid & 7) == 0) {
+    if (gtid < w4) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + gtid));
+      if constexpr (kMultiQ) {
+        if (q > 1) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(1) * w4 + gtid));
+        if (q > 2) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(2) * w4 + gtid));
+        if (q > 3) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(3) * w4 + gtid));
+      }
+    }
+    if (iters >= 2 && (gtid + 256) < w4) {
+      const int c1 = gtid + 256;
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + c1));
+      if constexpr (kMultiQ) {
+        if (q > 1) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(1) * w4 + c1));
+        if (q > 2) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(2) * w4 + c1));
+        if (q > 3) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(3) * w4 + c1));
+      }
+    }
+    if (iters >= 3 && (gtid + 512) < w4) {
+      const int c2 = gtid + 512;
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + c2));
+      if constexpr (kMultiQ) {
+        if (q > 1) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(1) * w4 + c2));
+        if (q > 2) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(2) * w4 + c2));
+        if (q > 3) asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + static_cast<std::int64_t>(3) * w4 + c2));
+      }
+    }
+    if constexpr (!kMultiQ) {
+      constexpr int kClusterStride = kBlockMixCluster * kBlockMixClusterThreads;
+      if (iters == 4 && (gtid + (3 * kClusterStride)) < w4) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(q4 + gtid + (3 * kClusterStride)));
+      }
+    }
   }
   ggml_cuda_pdl_sync();
-  if (cache_q && !preload_queries) {
+  asm volatile("" : : : "memory");
+  if (cache_q) {
     load_queries();
   }
 
@@ -1679,8 +1733,8 @@ __device__ __forceinline__ Mxfp8Block32 LoadMxfp8Block32(const std::uint8_t* ptr
   (void)aligned32;
 #endif
   const auto* p = reinterpret_cast<const uint4*>(ptr);
-  const uint4 a = __ldg(p);
-  const uint4 b = __ldg(p + 1);
+  const uint4 a = p[0];
+  const uint4 b = p[1];
   out.w[0] = a.x;
   out.w[1] = a.y;
   out.w[2] = a.z;
@@ -1706,8 +1760,7 @@ __device__ __forceinline__ Mxfp8Block32 LoadMxfp8Block32(const std::uint8_t* ptr
 // weights are read. (x and y are not __restrict__: PDL and restrict are
 // mutually exclusive, GGML's GGML_CUDA_RESTRICT.)
 template <int kColumns, int kRows, int kWarps>
-__device__ __forceinline__ void Mxfp8GemvBody(const std::uint8_t* __restrict__ codes,
-                                              const std::uint8_t* __restrict__ scales,
+__device__ __forceinline__ void Mxfp8GemvBody(const std::uint8_t* codes, const std::uint8_t* scales,
                                               const float* x, float* y, int n, int k, int x_stride,
                                               bool atoms, int row0) {
   const int lane = static_cast<int>(threadIdx.x) % 32;
@@ -1717,6 +1770,22 @@ __device__ __forceinline__ void Mxfp8GemvBody(const std::uint8_t* __restrict__ c
   const int rows = min(kRows, n - row0);
   const int blocks = k / 32;
   const bool aligned32 = (reinterpret_cast<std::uintptr_t>(codes) & 31U) == 0U;
+  // Overlap pass-0 weight L2 prefetch with predecessor tail without issuing
+  // LDG before ACQBULK (RE-069 / pdl_audit.py).
+  if (lane < blocks && (lane & 3) == 0) {
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      const int row = row0 + min(r, rows - 1);
+      const std::uint8_t* w = codes + (static_cast<std::int64_t>(row) * k);
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(w + (static_cast<std::int64_t>(lane) * 32)));
+      if (lane == 0) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(scales +
+                                                      Mxfp8ScaleOffset(row, 0, blocks, atoms)));
+      }
+    }
+  }
+  ggml_cuda_pdl_sync();
+  asm volatile("" : : : "memory");
   Mxfp8Block32 cur_q[kRows];
   std::uint8_t cur_s[kRows];
   if (lane < blocks) {
@@ -1726,10 +1795,9 @@ __device__ __forceinline__ void Mxfp8GemvBody(const std::uint8_t* __restrict__ c
       const int row = row0 + min(r, rows - 1);
       const std::uint8_t* w = codes + (static_cast<std::int64_t>(row) * k);
       cur_q[r] = LoadMxfp8Block32(w + (static_cast<std::int64_t>(lane) * 32), aligned32);
-      cur_s[r] = __ldg(scales + Mxfp8ScaleOffset(row, lane, blocks, atoms));
+      cur_s[r] = scales[Mxfp8ScaleOffset(row, lane, blocks, atoms)];
     }
   }
-  ggml_cuda_pdl_sync();
   float sum[kRows][kColumns];
 #pragma unroll
   for (int r = 0; r < kRows; ++r) {
@@ -1749,7 +1817,7 @@ __device__ __forceinline__ void Mxfp8GemvBody(const std::uint8_t* __restrict__ c
           const int row = row0 + min(r, rows - 1);
           const std::uint8_t* w = codes + (static_cast<std::int64_t>(row) * k);
           nxt_q[r] = LoadMxfp8Block32(w + (static_cast<std::int64_t>(next_b) * 32), aligned32);
-          nxt_s[r] = __ldg(scales + Mxfp8ScaleOffset(row, next_b, blocks, atoms));
+          nxt_s[r] = scales[Mxfp8ScaleOffset(row, next_b, blocks, atoms)];
         }
       }
       float dot[kRows][kColumns];
@@ -1872,7 +1940,7 @@ __device__ __forceinline__ void Mxfp8GemvBody(const std::uint8_t* __restrict__ c
           const int row = row0 + min(r, rows - 1);
           const std::uint8_t* w = codes + (static_cast<std::int64_t>(row) * k);
           cur_q[r] = LoadMxfp8Block32(w + (static_cast<std::int64_t>(next_b) * 32), aligned32);
-          cur_s[r] = __ldg(scales + Mxfp8ScaleOffset(row, next_b, blocks, atoms));
+          cur_s[r] = scales[Mxfp8ScaleOffset(row, next_b, blocks, atoms)];
         }
       }
 #pragma unroll
@@ -1904,8 +1972,8 @@ __device__ __forceinline__ void Mxfp8GemvBody(const std::uint8_t* __restrict__ c
 
 template <int kColumns, int kRows, int kWarps>
 __global__ void __launch_bounds__(kWarps * 32, (kWarps == 4 && kColumns <= 4 ? 4 : 1))
-    Mxfp8Gemv(const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
-              const float* x, float* y, int n, int k, int x_stride, bool atoms) {
+    Mxfp8Gemv(const std::uint8_t* codes, const std::uint8_t* scales, const float* x, float* y,
+              int n, int k, int x_stride, bool atoms) {
   const int row0 =
       ((static_cast<int>(blockIdx.x) * kWarps) + (static_cast<int>(threadIdx.x) / 32)) * kRows;
   Mxfp8GemvBody<kColumns, kRows, kWarps>(codes, scales, x, y, n, k, x_stride, atoms, row0);
@@ -5120,16 +5188,22 @@ __global__ void __launch_bounds__(256)
   const auto* fw8 = reinterpret_cast<const uint4*>(forget_w + row_off);
   const auto* gw8 = reinterpret_cast<const uint4*>(gain_w + row_off);
 
-  // Overlap static weight loads with the preceding kernel before PDL sync.
+  // Overlap static weight L2 prefetch with the preceding kernel before PDL sync
+  // without issuing LDG before ACQBULK (RE-069 / pdl_audit.py).
+  if (active && lane == 0) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(fw8));
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(gw8));
+  }
+
+  ggml_cuda_pdl_sync();
+  asm volatile("" : : : "memory");
+
   uint4 fu = make_uint4(0U, 0U, 0U, 0U);
   uint4 gu = make_uint4(0U, 0U, 0U, 0U);
   if (active) {
     fu = LoadNoAllocEvictFirst128(fw8 + lane);
     gu = LoadNoAllocEvictFirst128(gw8 + lane);
   }
-
-  ggml_cuda_pdl_sync();
-  asm volatile("" : : : "memory");
 
   float f_sum[kRows];
   float g_sum[kRows];
@@ -6145,10 +6219,10 @@ __global__ void __launch_bounds__(256)
   const bool fast_vec4 = vec4 && (d4 <= 32);
   const bool active4 = lane < d4;
 
-  // Overlap static head_weight load with the preceding kernel before PDL sync.
-  float4 w_pre = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-  if (preload_weight && fast_vec4 && rw != nullptr && active4) {
-    w_pre = reinterpret_cast<const float4*>(rw)[lane];
+  // Overlap static head_weight L2 prefetch with the preceding kernel before PDL
+  // sync without issuing LDG before ACQBULK (RE-069 / pdl_audit.py).
+  if (preload_weight && fast_vec4 && rw != nullptr && active4 && (lane & 7) == 0) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const float4*>(rw) + lane));
   }
 
   ggml_cuda_pdl_sync();
@@ -6172,7 +6246,7 @@ __global__ void __launch_bounds__(256)
         v.w *= rms_inv;
       }
       if (rw4 != nullptr && active4) {
-        const float4 w = preload_weight ? w_pre : rw4[lane];
+        const float4 w = rw4[lane];
         v.x *= w.x;
         v.y *= w.y;
         v.z *= w.z;
@@ -6402,23 +6476,17 @@ __global__ void __launch_bounds__(256)
   if constexpr (kKernel == 4) {
     float* hist = SelectShortConvHist(hists, o) + (static_cast<std::int64_t>(c) * 3);
     const bool taps_vec4 = (reinterpret_cast<std::uintptr_t>(taps) & 15U) == 0U;
-    float4 w{};
-    if (preload_taps) {
-      if (taps_vec4) {
-        w = reinterpret_cast<const float4*>(taps)[c];
-      } else {
-        const float* tap_row = taps + (static_cast<std::int64_t>(c) * 4);
-        w = make_float4(tap_row[0], tap_row[1], tap_row[2], tap_row[3]);
-      }
+    if (preload_taps && (threadIdx.x & 7U) == 0U) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(taps + (static_cast<std::int64_t>(c) * 4)));
     }
     ggml_cuda_pdl_sync();
-    if (!preload_taps) {
-      if (taps_vec4) {
-        w = reinterpret_cast<const float4*>(taps)[c];
-      } else {
-        const float* tap_row = taps + (static_cast<std::int64_t>(c) * 4);
-        w = make_float4(tap_row[0], tap_row[1], tap_row[2], tap_row[3]);
-      }
+    asm volatile("" : : : "memory");
+    float4 w{};
+    if (taps_vec4) {
+      w = reinterpret_cast<const float4*>(taps)[c];
+    } else {
+      const float* tap_row = taps + (static_cast<std::int64_t>(c) * 4);
+      w = make_float4(tap_row[0], tap_row[1], tap_row[2], tap_row[3]);
     }
     float h0 = hist[0];
     float h1 = hist[1];
@@ -6518,23 +6586,17 @@ __global__ void __launch_bounds__(256)
 
   if constexpr (kKernel == 4) {
     const bool taps_vec4 = (reinterpret_cast<std::uintptr_t>(taps) & 15U) == 0U;
-    float4 w{};
-    if (preload_taps) {
-      if (taps_vec4) {
-        w = reinterpret_cast<const float4*>(taps)[c];
-      } else {
-        const float* tap_row = taps + (static_cast<std::int64_t>(c) * 4);
-        w = make_float4(tap_row[0], tap_row[1], tap_row[2], tap_row[3]);
-      }
+    if (preload_taps && (threadIdx.x & 7U) == 0U) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(taps + (static_cast<std::int64_t>(c) * 4)));
     }
     ggml_cuda_pdl_sync();
-    if (!preload_taps) {
-      if (taps_vec4) {
-        w = reinterpret_cast<const float4*>(taps)[c];
-      } else {
-        const float* tap_row = taps + (static_cast<std::int64_t>(c) * 4);
-        w = make_float4(tap_row[0], tap_row[1], tap_row[2], tap_row[3]);
-      }
+    asm volatile("" : : : "memory");
+    float4 w{};
+    if (taps_vec4) {
+      w = reinterpret_cast<const float4*>(taps)[c];
+    } else {
+      const float* tap_row = taps + (static_cast<std::int64_t>(c) * 4);
+      w = make_float4(tap_row[0], tap_row[1], tap_row[2], tap_row[3]);
     }
     const float* hist = SelectShortConvHist(hists, o) + (static_cast<std::int64_t>(c) * 3);
     float h0 = (t0 - 3 < 0) ? hist[3 + t0 - 3] : x[((base_t + t0 - 3) * width) + c];
@@ -6836,29 +6898,21 @@ __global__ void __launch_bounds__(32)
       ((reinterpret_cast<std::uintptr_t>(s.taps) & 15U) == 0U) && (s.cache_stride[o] % 4 == 0) &&
       ((reinterpret_cast<std::uintptr_t>(s.caches[o]) & (s.dst_f32 ? 15U : 7U)) == 0U);
 
-  float4 w0{};
-  float4 w1{};
-  float4 w2{};
-  float4 w3{};
   const int c_base = (h * 128) + (lane * 4);
-  if (fast_128_k4 && s.preload_taps) {
+  if (fast_128_k4 && s.preload_taps && (lane & 1) == 0) {
     const float4* taps4 = reinterpret_cast<const float4*>(s.taps) + c_base;
-    w0 = taps4[0];
-    w1 = taps4[1];
-    w2 = taps4[2];
-    w3 = taps4[3];
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(taps4));
   }
   ggml_cuda_pdl_sync();
+  asm volatile("" : : : "memory");
 
   if (fast_128_k4) {
     float* hptr = s.hists[o] + (static_cast<std::int64_t>(c_base) * 3);
-    if (!s.preload_taps) {
-      const float4* taps4 = reinterpret_cast<const float4*>(s.taps) + c_base;
-      w0 = taps4[0];
-      w1 = taps4[1];
-      w2 = taps4[2];
-      w3 = taps4[3];
-    }
+    const float4* taps4 = reinterpret_cast<const float4*>(s.taps) + c_base;
+    const float4 w0 = taps4[0];
+    const float4 w1 = taps4[1];
+    const float4 w2 = taps4[2];
+    const float4 w3 = taps4[3];
     const bool hist_vec4 = (reinterpret_cast<std::uintptr_t>(s.hists[o]) & 15U) == 0U;
     float h0_0, h0_1, h0_2, h1_0, h1_1, h1_2, h2_0, h2_1, h2_2, h3_0, h3_1, h3_2;
     if (hist_vec4) {

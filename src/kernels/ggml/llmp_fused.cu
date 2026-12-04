@@ -1286,13 +1286,13 @@ __device__ __forceinline__ void GdnStateStore(__half* p, float v) {
 // GdnColumnsKernel's body, which GdnOwnersStepKernel shares (one owner's
 // sequence a block's z), so that both compute the same arithmetic.
 template <int kColumns, int kSk, typename TState = float, bool kNeedOutput = true>
-__device__ __forceinline__ void GdnColumns(const float* __restrict__ q, const float* __restrict__ k,
-                                           const float* __restrict__ v, const float* __restrict__ g,
-                                           const float* __restrict__ beta, const TState* state_in,
-                                           float* __restrict__ dst, TState* state_out, int h,
-                                           int hq, int heads, int tokens, int sv, std::int64_t sq1,
-                                           std::int64_t sq2, std::int64_t sv1, std::int64_t sv2,
-                                           std::int64_t sb1, std::int64_t sb2, float scale) {
+__device__ __forceinline__ void GdnColumns(const float* q, const float* k, const float* v,
+                                           const float* g, const float* beta,
+                                           const TState* state_in, float* __restrict__ dst,
+                                           TState* state_out, int h, int hq, int heads, int tokens,
+                                           int sv, std::int64_t sq1, std::int64_t sq2,
+                                           std::int64_t sv1, std::int64_t sv2, std::int64_t sb1,
+                                           std::int64_t sb2, float scale) {
   constexpr int kLanes = 32 / kColumns;  // lanes_per_col
   constexpr int kRows = kSk / kLanes;    // rows_per_lane
   static_assert(32 % kColumns == 0 && kSk % kLanes == 0);
@@ -1500,13 +1500,12 @@ __global__ void Q16_0StoreKernel(GdnBlockQ16_0* __restrict__ cache, const float*
 
 template <int kColumns, int kSk = 128, typename TState = float, bool kNeedOutput = true>
 __global__ void __launch_bounds__(128)
-    GdnColumnsKernel(const float* __restrict__ q, const float* __restrict__ k,
-                     const float* __restrict__ v, const float* __restrict__ g,
-                     const float* __restrict__ beta, const TState* state_in,
-                     float* __restrict__ dst, TState* state_out, int heads, int qk_heads,
-                     int tokens, int sv, std::int64_t sq1, std::int64_t sq2, std::int64_t sv1,
-                     std::int64_t sv2, std::int64_t sb1, std::int64_t sb2, float scale,
-                     bool grouped = false) {
+    GdnColumnsKernel(const float* q, const float* k, const float* v, const float* g,
+                     const float* beta, const TState* state_in, float* __restrict__ dst,
+                     TState* state_out, int heads, int qk_heads, int tokens, int sv,
+                     std::int64_t sq1, std::int64_t sq2, std::int64_t sv1, std::int64_t sv2,
+                     std::int64_t sb1, std::int64_t sb2, float scale, bool grouped = false) {
+  ggml_cuda_pdl_sync();
   // A programmatic dependent after it (the next product) may launch now and
   // fetch its weights; it waits for this kernel before reading its output.
   ggml_cuda_pdl_lc();
@@ -2385,13 +2384,13 @@ __global__ void __launch_bounds__(256)
 
 template <int kColumns, int kMaxSk, bool kSsd>
 __global__ void __launch_bounds__(128)
-    ScanColumnsKernel(const float* __restrict__ q, const float* __restrict__ k,
-                      const float* __restrict__ v, const float* __restrict__ g,
-                      const float* __restrict__ beta, const float* state_in,
-                      float* __restrict__ dst, float* state_out, int heads, int qk_heads,
-                      int tokens, int sk, int sv, int g_channels, std::int64_t sq1,
-                      std::int64_t sq2, std::int64_t sv1, std::int64_t sv2, std::int64_t sg1,
-                      std::int64_t sg2, std::int64_t sb1, std::int64_t sb2, float scale) {
+    ScanColumnsKernel(const float* q, const float* k, const float* v, const float* g,
+                      const float* beta, const float* state_in, float* __restrict__ dst,
+                      float* state_out, int heads, int qk_heads, int tokens, int sk, int sv,
+                      int g_channels, std::int64_t sq1, std::int64_t sq2, std::int64_t sv1,
+                      std::int64_t sv2, std::int64_t sg1, std::int64_t sg2, std::int64_t sb1,
+                      std::int64_t sb2, float scale) {
+  ggml_cuda_pdl_sync();
   ggml_cuda_pdl_lc();
   constexpr int kRows = kMaxSk / 32;
   const int lane = static_cast<int>(threadIdx.x);
@@ -3446,9 +3445,8 @@ constexpr int kHcPrepCluster = 8;
 constexpr std::int64_t kHcPrepClusterTokens = 8;
 template <bool kCombine, bool kInject, bool kQuantInject = false>
 __global__ void __launch_bounds__(256)
-    HcPrepClusterKernel(const float4* __restrict__ x, const float4* __restrict__ norm,
-                        const uint2* __restrict__ inject_w, HcInjectDevice inject_q,
-                        const float4* __restrict__ out, const float* __restrict__ logits_in,
+    HcPrepClusterKernel(const float4* x, const float4* norm, const uint2* inject_w,
+                        HcInjectDevice inject_q, const float4* out, const float* logits_in,
                         float4* __restrict__ streams, uint2* __restrict__ normed,
                         float* __restrict__ logits, int width, int hc, float eps, float inv_hc) {
   // Thread-block clusters are sm_90 and later: the discrete sm_86 build
@@ -3460,7 +3458,6 @@ __global__ void __launch_bounds__(256)
   __shared__ float gains[kMaxStreams];
   __shared__ float squares[kMaxStreams];  // this block's partial sums
   __shared__ float products[kMaxStreams];
-  ggml_cuda_pdl_lc();  // the down product after it fetches its weights meanwhile
   const int rank = static_cast<int>(cluster.block_rank());
   const std::int64_t t = blockIdx.y;
   const int w4 = width / 4;
@@ -3469,7 +3466,7 @@ __global__ void __launch_bounds__(256)
   const bool live = static_cast<int>(threadIdx.x) < per && c4 < w4;
   const std::int64_t row = t * hc * w4;
   // The norm and inject weights the second half reads depend on nothing
-  // this kernel computes: into L2 before the first exchange.
+  // this kernel computes: into L2 before the first exchange (and before PDL wait).
   if (live) {
     for (int k = 0; k < hc; ++k) {
       asm volatile(
@@ -3483,6 +3480,8 @@ __global__ void __launch_bounds__(256)
       }
     }
   }
+  ggml_cuda_pdl_sync();
+  ggml_cuda_pdl_lc();  // the down product after it fetches its weights meanwhile
   if constexpr (kCombine) {
     if (threadIdx.x < static_cast<unsigned>(hc)) {
       gains[threadIdx.x] = 2.0f * Sigmoid(logits_in[(t * hc) + threadIdx.x] * inv_hc);
@@ -4077,8 +4076,9 @@ void LaunchGemvBf16(const ggml_tensor* node, cudaStream_t s) {
 }
 
 // silu(lo / hc) in BF16.
-__global__ void HcLoKernel(const float* __restrict__ lo, nv_bfloat16* __restrict__ dst,
-                           std::int64_t n, float inv_hc) {
+__global__ void HcLoKernel(const float* lo, nv_bfloat16* __restrict__ dst, std::int64_t n,
+                           float inv_hc) {
+  ggml_cuda_pdl_sync();
   // The up product after it (a programmatic dependent) may launch and fetch
   // its weights now; it waits for this kernel before reading its output.
   ggml_cuda_pdl_lc();
@@ -4198,10 +4198,10 @@ __device__ __forceinline__ float4 GateRow4(const float4* __restrict__ row, int c
 }
 template <typename GateRow>
 __global__ void __launch_bounds__(kRouterWarps * 32)
-    MoeRouterKernel(const float* __restrict__ logits, const float4* __restrict__ x,
-                    const GateRow* __restrict__ gate_row, std::int32_t* __restrict__ ids,
-                    float* __restrict__ weights, float* __restrict__ gate, int tokens, int slots,
-                    int used, int width4) {
+    MoeRouterKernel(const float* logits, const float4* x, const GateRow* gate_row,
+                    std::int32_t* __restrict__ ids, float* __restrict__ weights,
+                    float* __restrict__ gate, int tokens, int slots, int used, int width4) {
+  ggml_cuda_pdl_sync();
   ggml_cuda_pdl_lc();  // the routed products after it may launch meanwhile
   const int lane = static_cast<int>(threadIdx.x) % 32;
   const std::int64_t t =

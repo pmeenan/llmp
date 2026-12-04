@@ -713,8 +713,9 @@ Status LaunchQ8Pdl(dim3 grid, dim3 block, cudaStream_t stream, const char* label
 
 template <bool kQ1BitTransposed>
 __global__ void __launch_bounds__(128)
-    QuantizeQ8_1Kernel(const float* __restrict__ x, std::uint32_t rows, std::uint64_t x_stride,
-                       std::uint32_t k, int* __restrict__ qs_out, void* __restrict__ meta_out) {
+    QuantizeQ8_1Kernel(const float* x, std::uint32_t rows, std::uint64_t x_stride, std::uint32_t k,
+                       int* __restrict__ qs_out, void* __restrict__ meta_out) {
+  Q8PdlWait();
   Q8PdlSignal();
   constexpr std::uint32_t kFullMask = ~std::uint32_t{0};
   const std::uint32_t chunks = k >> 5U;
@@ -724,7 +725,7 @@ __global__ void __launch_bounds__(128)
   const std::uint32_t t = warp_id / chunks;
   const std::uint32_t c = warp_id % chunks;
   const std::uint32_t lane = threadIdx.x & 31U;
-  const float val = __ldg(x + (static_cast<std::uint64_t>(t) * x_stride) + (c * 32U) + lane);
+  const float val = x[(static_cast<std::uint64_t>(t) * x_stride) + (c * 32U) + lane];
   float amax = fabsf(val);
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
