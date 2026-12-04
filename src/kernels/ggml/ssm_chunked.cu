@@ -4,8 +4,8 @@
 // Chunked Tensor Core Mamba2 SSD scan (llmp.ssm.scan prefill):
 //   S_t = exp(g_t) S_{t-1} + k_t (beta_t v_t)^T
 //   o_t = S_t^T q_t
-// over chunks of 64 tokens with state_size sk = 128 and head_dim sv a multiple
-// of 64 (scalar log decay g_channels = 1). Within a chunk with cumulative log
+// over chunks of 64 tokens with state_size sk = 128 and any head_dim sv > 0
+// (scalar log decay g_channels = 1). Within a chunk with cumulative log
 // decays gc_i = sum_{u<=i} g_u and v~_j = beta_j v_j:
 //   P[i, j] = exp(gc_i - gc_j) (q_i . k_j)  for i >= j, else 0
 //   O^T     = exp(gc) o (S_0^T Q^T) + V~^T P^T
@@ -140,10 +140,16 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedKernel(const SsmChunkAr
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) {
       const int kk = (8 * nt) + (2 * ti);
-      const float2 lo = *reinterpret_cast<const float2*>(
-          s0 + (static_cast<std::int64_t>(vb0 + vw + gi) * kD) + kk);
-      const float2 hi = *reinterpret_cast<const float2*>(
-          s0 + (static_cast<std::int64_t>(vb0 + vw + gi + 8) * kD) + kk);
+      const float2 lo =
+          (vb0 + vw + gi < a.sv)
+              ? *reinterpret_cast<const float2*>(
+                    s0 + (static_cast<std::int64_t>(vb0 + vw + gi) * kD) + kk)
+              : make_float2(0.f, 0.f);
+      const float2 hi =
+          (vb0 + vw + gi + 8 < a.sv)
+              ? *reinterpret_cast<const float2*>(
+                    s0 + (static_cast<std::int64_t>(vb0 + vw + gi + 8) * kD) + kk)
+              : make_float2(0.f, 0.f);
       hs[nt][0] = lo.x;
       hs[nt][1] = lo.y;
       hs[nt][2] = hi.x;
@@ -198,13 +204,15 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedKernel(const SsmChunkAr
       for (int i = tid; i < n1 * 10; i += kThreads) {
         const int tok = i / 10;
         const int part = i % 10;
-        const float* base = part < 4   ? a.k + (static_cast<std::int64_t>(t1 + tok) * a.sq2) +
-                                             (hq * a.sq1) + (part * 32)
-                            : part < 8 ? a.q + (static_cast<std::int64_t>(t1 + tok) * a.sq2) +
-                                             (hq * a.sq1) + ((part - 4) * 32)
-                                       : a.v + (static_cast<std::int64_t>(t1 + tok) * a.sv2) +
-                                             (h * a.sv1) + vb0 + ((part - 8) * 32);
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(base));
+        if (part < 8 || (vb0 + ((part - 8) * 32)) < a.sv) {
+          const float* base = part < 4   ? a.k + (static_cast<std::int64_t>(t1 + tok) * a.sq2) +
+                                               (hq * a.sq1) + (part * 32)
+                              : part < 8 ? a.q + (static_cast<std::int64_t>(t1 + tok) * a.sq2) +
+                                               (hq * a.sq1) + ((part - 4) * 32)
+                                         : a.v + (static_cast<std::int64_t>(t1 + tok) * a.sv2) +
+                                               (h * a.sv1) + vb0 + ((part - 8) * 32);
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(base));
+        }
       }
     }
 
@@ -297,8 +305,9 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedKernel(const SsmChunkAr
         const int tok = (8 * nt) + (2 * ti) + (e % 2);
         const int col = vb0 + vw + gi + ((e / 2) * 8);
         const float vv =
-            tok < n ? __ldg(a.v + (static_cast<std::int64_t>(t0 + tok) * a.sv2) + (h * a.sv1) + col)
-                    : 0.f;
+            (tok < n && col < a.sv)
+                ? __ldg(a.v + (static_cast<std::int64_t>(t0 + tok) * a.sv2) + (h * a.sv1) + col)
+                : 0.f;
         vt[nt][e] = vv * s.dt[tok];
         o[nt][e] *= expf(s.gc[tok]);
       }
@@ -361,7 +370,7 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedKernel(const SsmChunkAr
       for (int e = 0; e < 4; ++e) {
         const int tok = (8 * nt) + (2 * ti) + (e % 2);
         const int col = vb0 + vw + gi + ((e / 2) * 8);
-        if (tok < n) {
+        if (tok < n && col < a.sv) {
           a.dst[(static_cast<std::int64_t>(t0 + tok) * so) + (h * a.sv) + col] = o[nt][e];
         }
       }
@@ -406,10 +415,14 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedKernel(const SsmChunkAr
 #pragma unroll
   for (int nt = 0; nt < 16; ++nt) {
     const int kk = (8 * nt) + (2 * ti);
-    *reinterpret_cast<float2*>(s1 + (static_cast<std::int64_t>(vb0 + vw + gi) * kD) + kk) =
-        make_float2(hs[nt][0], hs[nt][1]);
-    *reinterpret_cast<float2*>(s1 + (static_cast<std::int64_t>(vb0 + vw + gi + 8) * kD) + kk) =
-        make_float2(hs[nt][2], hs[nt][3]);
+    if (vb0 + vw + gi < a.sv) {
+      *reinterpret_cast<float2*>(s1 + (static_cast<std::int64_t>(vb0 + vw + gi) * kD) + kk) =
+          make_float2(hs[nt][0], hs[nt][1]);
+    }
+    if (vb0 + vw + gi + 8 < a.sv) {
+      *reinterpret_cast<float2*>(s1 + (static_cast<std::int64_t>(vb0 + vw + gi + 8) * kD) + kk) =
+          make_float2(hs[nt][2], hs[nt][3]);
+    }
   }
 }
 
@@ -428,7 +441,7 @@ bool TryLaunchSsmScanChunked(void* stream, const float* q, const float* k, const
                              int g_channels, std::int64_t sq1, std::int64_t sq2, std::int64_t sv1,
                              std::int64_t sv2, std::int64_t sg1, std::int64_t sg2, std::int64_t sb1,
                              std::int64_t sb2) {
-  if (tokens < kC || sk != kD || sv <= 0 || sv % kBV != 0 || g_channels != 1) {
+  if (tokens < kC || sk != kD || sv <= 0 || g_channels != 1) {
     return false;
   }
   if ((reinterpret_cast<std::uintptr_t>(q) % 16) != 0 ||
@@ -461,7 +474,7 @@ bool TryLaunchSsmScanChunked(void* stream, const float* q, const float* k, const
                           .sg2 = sg2,
                           .sb1 = sb1,
                           .sb2 = sb2};
-  const dim3 grid(static_cast<unsigned>(heads), static_cast<unsigned>(sv / kBV));
+  const dim3 grid(static_cast<unsigned>(heads), static_cast<unsigned>((sv + kBV - 1) / kBV));
   SsmChunkedKernel<<<grid, kThreads, sizeof(SsmSmem), static_cast<cudaStream_t>(stream)>>>(args);
   return true;
 }

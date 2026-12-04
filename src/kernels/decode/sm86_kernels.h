@@ -49,6 +49,14 @@ std::optional<Status> TryLaunchFp8Sm86DequantGemmGlu(const Args& a, Stream strea
 // DensePipe handled the AWQ/GPTQ/MLX prefill launch, or std::nullopt to fall through.
 std::optional<Status> TryLaunchAffineSm86Int8Pipe(const Args& a, Stream stream);
 
+// Returns true if the sm_80..89 register-direct m16n8k16 BF16 Tensor-Core small-M
+// (M=2..8) kernel handled the MLX BF16-offset 4-bit affine launch (plain or GLU).
+bool TryLaunchAffineBf16OffsetSm86SmallMMma(const Args& a, bool glu, Stream stream);
+
+// Returns true if the sm_80..89 register-direct m16n8k16 BF16 Tensor-Core small-M
+// (M=2..8) multi-projection kernel handled the MLX BF16-offset 4-bit affine launch.
+bool TryLaunchAffineBf16OffsetSm86SmallMMmaMulti(const MultiArgs& a, Stream stream);
+
 }  // namespace llmp::kernels::decode
 
 #endif  // LLMP_KERNELS_DECODE_SM86_KERNELS_H_

@@ -87,14 +87,35 @@ __global__ __launch_bounds__(256) void Prepare(const float* x, std::uint64_t pit
     output[b].lo[lane] = static_cast<std::int32_t>(packed_lo);
   }
 }
+__device__ __forceinline__ std::uint32_t LoadWeightU32(const std::uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
+  std::uint32_t v;
+  asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+  return v;
+#else
+  return __ldg(p);
+#endif
+}
+__device__ __forceinline__ unsigned short LoadWeightU16(const unsigned short* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
+  unsigned short v;
+  asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
+  return v;
+#else
+  return __ldg(p);
+#endif
+}
 // Exact bounded eight-byte payload load. q is two-byte aligned; floor(q/4)
 // is q or q-2 (inside its own Q8 block). Last ushort ends at q+7.
-__device__ int2 WeightWords(const std::uint8_t* q) {
+__device__ __forceinline__ int2 WeightWords(const std::uint8_t* q) {
   const auto address = reinterpret_cast<std::uintptr_t>(q);
   const auto* base = reinterpret_cast<const std::uint32_t*>(address & ~std::uintptr_t{3});
-  const auto a = __ldg(base), b = __ldg(base + 1);
-  const std::uint32_t tail = __ldg(reinterpret_cast<const unsigned short*>(q + 6));
   const unsigned shift = static_cast<unsigned>((address & 2U) * 8U);
+  const auto a = LoadWeightU32(base), b = LoadWeightU32(base + 1);
+  if (shift == 0U) {
+    return make_int2(static_cast<int>(a), static_cast<int>(b));
+  }
+  const std::uint32_t tail = LoadWeightU16(reinterpret_cast<const unsigned short*>(q + 6));
   return make_int2(static_cast<int>(__funnelshift_r(a, b, shift)),
                    static_cast<int>(__funnelshift_r(b, tail, shift)));
 }
@@ -106,10 +127,16 @@ struct DotArgs {
   std::uint64_t x_pitch, y_pitch;
   unsigned first, outputs, rows;
 };
-__device__ void PrefetchWeight(const DotArgs& a, unsigned row, unsigned kb) {
+__device__ __forceinline__ void PrefetchWeight(const DotArgs& a, unsigned row, unsigned kb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   const auto* at = a.weight.data + static_cast<std::uint64_t>(row) * a.weight.row_bytes +
                    static_cast<std::uint64_t>(kb) * 34U + 2U;
   asm volatile("prefetch.global.L2 [%0];" : : "l"(at));
+#else
+  (void)a;
+  (void)row;
+  (void)kb;
+#endif
 }
 template <int Cols>
 __global__ __launch_bounds__(128, 1) void Dot(const DotArgs a) {
@@ -130,7 +157,7 @@ __global__ __launch_bounds__(128, 1) void Dot(const DotArgs a) {
     const auto* block = a.weight.data + static_cast<std::uint64_t>(row) * a.weight.row_bytes +
                         static_cast<std::uint64_t>(kb) * 34U;
     const float dw =
-        __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(block))));
+        __half2float(__ushort_as_half(LoadWeightU16(reinterpret_cast<const unsigned short*>(block))));
     const int2 weight_words = WeightWords(block + 2U + 4U * word);
     const int w0 = weight_words.x, w1 = weight_words.y;
 #pragma unroll
@@ -242,7 +269,7 @@ __global__ __launch_bounds__(128, 1) void MultiDot(const DotArgs a) {
               static_cast<std::uint64_t>(a.first + n + output) * a.weight.row_bytes +
               static_cast<std::uint64_t>(kb) * 34U;
           dw[output] =
-              __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(block))));
+              __half2float(__ushort_as_half(LoadWeightU16(reinterpret_cast<const unsigned short*>(block))));
           weights[output] = WeightWords(block + 2U + 4U * word);
         }
       }
