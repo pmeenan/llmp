@@ -459,7 +459,16 @@ per D-002/D-009).
         images + proprioception state → continuous action chunks.
       - **Scientific / molecular structure** (e.g., ESM, Boltz): sequence/SMILES
         → `.pdb`/`.cif` 3D coordinates.
-- [ ] **4. Emerging quantization formats (checkpoint audit at M3.8 entry):**
+- [ ] **4. Emerging models & quantization formats (checkpoint audit at M3.8 entry):**
+      - **Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`, Apache-2.0):** `qwen4_moe` /
+        `qwen4_moe_text` (`Qwen4MoeForConditionalGeneration`) — 40L 3:1
+        GDN:QSA, `hidden=2048`, 256E top-8 + shared expert, `hc_count=4` /
+        `hc_lowrank=256`, 128-part split 3-gram PLE (`ple_layer_ids=[2]`,
+        ~20.5B), 1-layer hybrid `full_attention` MTP head, ViT vision tower,
+        1M native context. Direct sibling of our qualified `qwen4exp`
+        (`Qwen3.8-Flash-Next`) engine; add `qwen4_moe` mapping + 128-part
+        n-gram PLE + ViT wiring, archive BF16 & community quants (GGUF, NVFP4,
+        MLX, EXL3), and qualify under D-142 + M3.7 roofline standards.
       - **FITQ (`Morrowmake/fitq`, Fewest-Instruction Trellis Quantization):**
         audit the open spec, license (D-003/D-017), container layout, C99
         conformance vectors, and checkpoint ecosystem adoption (e.g.
