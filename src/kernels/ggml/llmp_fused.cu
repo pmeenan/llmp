@@ -6393,6 +6393,7 @@ template <int kThreads, bool kHasScalar, bool kHasNextBf16>
 __global__ void __launch_bounds__(kThreads)
     ParallelPostNormVecKernel(const __grid_constant__ ParallelPostNormArgs a) {
   __shared__ float shared[32];
+  ggml_cuda_pdl_sync();
   const std::int64_t row = blockIdx.x;
   const int tid = static_cast<int>(threadIdx.x);
   const int n4 = a.width >> 2;
@@ -6445,6 +6446,9 @@ __global__ void __launch_bounds__(kThreads)
   auto* h4 = reinterpret_cast<float4*>(a.out_h + row * a.width);
   const float sc_val = kHasScalar ? a.scalar[0] : 1.0f;
   float tn = 0.0f;
+  if constexpr (!kHasNextBf16) {
+    ggml_cuda_pdl_lc();
+  }
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     const int i = tid + (k * kThreads);
@@ -6467,6 +6471,7 @@ __global__ void __launch_bounds__(kThreads)
     const float sc_nx = reduce_scale(tn, a.eps_nx);
     const auto* wnx4 = reinterpret_cast<const float4*>(a.w_nx);
     auto* bf4 = reinterpret_cast<uint2*>(a.out_b + row * a.width);
+    ggml_cuda_pdl_lc();
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       const int i = tid + (k * kThreads);
@@ -6534,17 +6539,20 @@ std::expected<void, KernelFailure> RunParallelPostNorm(LaunchContext& launch,
   return launch.Run(
       base::Bytes(0), [args, grid, has_scalar, has_next](ggml_backend_cuda_context& ctx) {
         auto dispatch_t = [&]<bool kSc, bool kNx>() {
+          const auto launch_p = [&](auto kernel, unsigned threads) {
+            const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(threads), 0, ctx.stream());
+            ggml_cuda_kernel_launch(kernel, params, args);
+          };
           if (args.order.block == 32) {
-            ParallelPostNormVecKernel<32, kSc, kNx><<<grid, 32, 0, ctx.stream()>>>(args);
+            launch_p(ParallelPostNormVecKernel<32, kSc, kNx>, 32U);
           } else if (args.order.block == 128) {
-            ParallelPostNormVecKernel<128, kSc, kNx><<<grid, 128, 0, ctx.stream()>>>(args);
+            launch_p(ParallelPostNormVecKernel<128, kSc, kNx>, 128U);
           } else if (args.order.block == 256) {
-            ParallelPostNormVecKernel<256, kSc, kNx><<<grid, 256, 0, ctx.stream()>>>(args);
+            launch_p(ParallelPostNormVecKernel<256, kSc, kNx>, 256U);
           } else if (args.order.block == 512) {
-            ParallelPostNormVecKernel<512, kSc, kNx><<<grid, 512, 0, ctx.stream()>>>(args);
+            launch_p(ParallelPostNormVecKernel<512, kSc, kNx>, 512U);
           } else {
-            ParallelPostNormVecKernel<kNormThreads, kSc, kNx>
-                <<<grid, kNormThreads, 0, ctx.stream()>>>(args);
+            launch_p(ParallelPostNormVecKernel<kNormThreads, kSc, kNx>, kNormThreads);
           }
         };
         if (has_scalar && has_next) {
@@ -6581,6 +6589,7 @@ template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
     NormAddDualNormBf16VecKernel(const __grid_constant__ NormAddDualNormBf16Args a) {
   __shared__ float shared[32];
+  ggml_cuda_pdl_sync();
   const std::int64_t row = blockIdx.x;
   const auto* x4 = reinterpret_cast<const float4*>(a.x1 + (row * a.x1_row));
   const auto* w14 = reinterpret_cast<const float4*>(a.w1);
@@ -6630,6 +6639,7 @@ __global__ void __launch_bounds__(kThreads)
   const float scale_d = RmsNormScale(sum2, a.width, a.eps_d, a.order2);
   const float scale_r =
       a.eps_r == a.eps_d ? scale_d : RmsNormScale(sum2, a.width, a.eps_r, a.order2);
+  ggml_cuda_pdl_lc();
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     const int i = tid + (k * kThreads);
@@ -6705,16 +6715,20 @@ std::expected<void, KernelFailure> RunNormAddDualNormBf16(LaunchContext& launch,
       .order2 = order2,
   };
   return launch.Run(base::Bytes(0), [args, grid](ggml_backend_cuda_context& ctx) {
+    const auto launch_d = [&](auto kernel, unsigned threads) {
+      const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(threads), 0, ctx.stream());
+      ggml_cuda_kernel_launch(kernel, params, args);
+    };
     if (args.order1.block == 32) {
-      NormAddDualNormBf16VecKernel<32><<<grid, 32, 0, ctx.stream()>>>(args);
+      launch_d(NormAddDualNormBf16VecKernel<32>, 32U);
     } else if (args.order1.block == 128) {
-      NormAddDualNormBf16VecKernel<128><<<grid, 128, 0, ctx.stream()>>>(args);
+      launch_d(NormAddDualNormBf16VecKernel<128>, 128U);
     } else if (args.order1.block == 256) {
-      NormAddDualNormBf16VecKernel<256><<<grid, 256, 0, ctx.stream()>>>(args);
+      launch_d(NormAddDualNormBf16VecKernel<256>, 256U);
     } else if (args.order1.block == 512) {
-      NormAddDualNormBf16VecKernel<512><<<grid, 512, 0, ctx.stream()>>>(args);
+      launch_d(NormAddDualNormBf16VecKernel<512>, 512U);
     } else {
-      NormAddDualNormBf16VecKernel<kNormThreads><<<grid, kNormThreads, 0, ctx.stream()>>>(args);
+      launch_d(NormAddDualNormBf16VecKernel<kNormThreads>, kNormThreads);
     }
   });
 }

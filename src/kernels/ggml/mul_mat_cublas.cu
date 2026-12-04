@@ -694,8 +694,10 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
         //   ggml_cuda_mul_mat_vec_f so C1/C2/C4 decode and speculative verify
         //   share the exact same F32 reduction tree as n <= 8 (mmvf) without
         //   1-ULP cuBLAS switches flipping top-k expert selection.
-        // - For prefill batches (n > 256), strip in 256-column chunks so
-        //   cuBLAS picks the same kernel across C1/C2/C4 prefill batches.
+        // - For prefill batches (n > 1024), strip in 1024-column chunks so
+        //   cuBLAS picks the same kernel across C1/C2/C4 prefill batches
+        //   while still saturating wide GPUs (4x fewer launches and 4x higher
+        //   SM occupancy than 256-column strips on m <= 256 router gates).
         // MMVF loads float2 from weights and input, requiring 8-byte alignment
         // on base pointers and row/channel/batch strides; 4-byte-aligned views
         // fall through to cublasSgemm.
@@ -727,9 +729,9 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
           }
           break;
         }
-        if (m <= 256 && n > 256) {
-          for (int col = 0; col < n; col += 256) {
-            const int chunk = std::min(256, n - col);
+        if (m <= 256 && n > 1024) {
+          for (int col = 0; col < n; col += 1024) {
+            const int chunk = std::min(1024, n - col);
             CUBLAS_CHECK(cublasSgemm(
                 cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, m, chunk, k, static_cast<const float*>(alpha),
                 reinterpret_cast<const float*>(src0_ptr), lda,

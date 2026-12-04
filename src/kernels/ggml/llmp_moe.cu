@@ -685,6 +685,79 @@ __global__ void CombineSorted(const __nv_bfloat16* __restrict__ d, const float* 
   dst[i] = acc;
 }
 
+// Block-per-token CombineSorted for width % 8 == 0 and used <= 32:
+// caches per-token routing metadata in SMEM once per token, streams 16-byte
+// uint4 BF16 loads (8 columns/load), and uses PDL with coherent non-__restrict__
+// inputs. Bit-identical to CombineSorted.
+__global__ void __launch_bounds__(256)
+    CombineSortedBlock(const __nv_bfloat16* d, const float* g, const float* down_scale,
+                       const float* weights, const float4* shared, const float* shared_gate,
+                       float4* dst, Route r, int width8) {
+  __shared__ int s_pos[32];
+  __shared__ float s_gj[32];
+  __shared__ float s_ds[32];
+  __shared__ float s_w[32];
+  __shared__ float s_sg;
+  ggml_cuda_pdl_sync();
+  const std::int64_t t = static_cast<std::int64_t>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const float nan = __uint_as_float(0x7fc00000u);
+  if (tid < r.used) {
+    const int p = r.position[(t * r.used) + tid];
+    s_pos[tid] = p;
+    s_ds[tid] = p >= 0 ? down_scale[r.expert[p]] : nan;
+    s_gj[tid] = p >= 0 ? g[p] : nan;
+    s_w[tid] = weights != nullptr ? weights[(t * r.used) + tid] : 1.0f;
+  }
+  if (tid == 0) {
+    s_sg = (shared != nullptr && shared_gate != nullptr) ? Sigmoid(shared_gate[t]) : 1.0f;
+  }
+  __syncthreads();
+  const std::int64_t width = static_cast<std::int64_t>(width8) * 8;
+  const std::int64_t row4 = t * (static_cast<std::int64_t>(width8) * 2);
+  const float sg = s_sg;
+  ggml_cuda_pdl_lc();
+  for (int c8 = tid; c8 < width8; c8 += 256) {
+    float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int j = 0; j < r.used; ++j) {
+      const int p = s_pos[j];
+      const float ds = s_ds[j];
+      const float gj = s_gj[j];
+      const float w = s_w[j];
+      float4 v0 = make_float4(nan, nan, nan, nan);
+      float4 v1 = make_float4(nan, nan, nan, nan);
+      if (p >= 0) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(
+            d + (static_cast<std::int64_t>(p) * width) + (static_cast<std::int64_t>(c8) * 8));
+        const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+        const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+        const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&raw.z);
+        const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&raw.w);
+        v0 = make_float4(__low2float(b0), __high2float(b0), __low2float(b1), __high2float(b1));
+        v1 = make_float4(__low2float(b2), __high2float(b2), __low2float(b3), __high2float(b3));
+      }
+      const float4 e0 = make_float4(__fmul_rn((v0.x * gj) * ds, w), __fmul_rn((v0.y * gj) * ds, w),
+                                    __fmul_rn((v0.z * gj) * ds, w), __fmul_rn((v0.w * gj) * ds, w));
+      const float4 e1 = make_float4(__fmul_rn((v1.x * gj) * ds, w), __fmul_rn((v1.y * gj) * ds, w),
+                                    __fmul_rn((v1.z * gj) * ds, w), __fmul_rn((v1.w * gj) * ds, w));
+      acc0 = j == 0 ? e0 : make_float4(acc0.x + e0.x, acc0.y + e0.y, acc0.z + e0.z, acc0.w + e0.w);
+      acc1 = j == 0 ? e1 : make_float4(acc1.x + e1.x, acc1.y + e1.y, acc1.z + e1.z, acc1.w + e1.w);
+    }
+    const std::int64_t out0 = row4 + (static_cast<std::int64_t>(c8) * 2);
+    if (shared != nullptr) {
+      const float4 s0 = shared[out0];
+      const float4 s1 = shared[out0 + 1];
+      acc0 = make_float4(acc0.x + __fmul_rn(s0.x, sg), acc0.y + __fmul_rn(s0.y, sg),
+                         acc0.z + __fmul_rn(s0.z, sg), acc0.w + __fmul_rn(s0.w, sg));
+      acc1 = make_float4(acc1.x + __fmul_rn(s1.x, sg), acc1.y + __fmul_rn(s1.y, sg),
+                         acc1.z + __fmul_rn(s1.z, sg), acc1.w + __fmul_rn(s1.w, sg));
+    }
+    dst[out0] = acc0;
+    dst[out0 + 1] = acc1;
+  }
+}
+
 // ------------------------------------------------------------------ decode
 
 constexpr int kMatched = 8;
@@ -2409,29 +2482,42 @@ __global__ void __launch_bounds__(128)
 #if defined(BLACKWELL_MMA_AVAILABLE)
   extern __shared__ float s_row[];
   __shared__ float warp_tmp[4];
+  __shared__ int s_pos[32];
+  __shared__ int s_exp[32];
   ggml_cuda_pdl_sync();
   const int t = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const int n4 = out.k >> 2;
+  const bool cache_route = r.used <= 32;
+  if (cache_route && tid < r.used) {
+    const int p = r.position[(t * r.used) + tid];
+    s_pos[tid] = p;
+    s_exp[tid] = p >= 0 ? r.expert[p] : -1;
+  }
   const auto* x4 = reinterpret_cast<const float4*>(x + (static_cast<std::int64_t>(t) * x_row));
   const auto* w4 = reinterpret_cast<const float4*>(weight);
   auto* s4 = reinterpret_cast<float4*>(s_row);
 
-  // Single-pass register + SMEM cache for x: first 4 float4s per thread stay
-  // in registers (covers k <= 2048 with zero SMEM traffic for x); wider rows
-  // spill remaining chunks into s_row (already allocated for out.k floats),
-  // eliminating the second global read of x for all k. Bit-identical.
-  float4 cached[4];
+  // Single-pass register + SMEM cache for x: first 6 float4s per thread stay
+  // in registers via unrolled compile-time indices (STACK:0, covers k <= 3072
+  // with zero SMEM traffic for x); wider rows spill remaining chunks into
+  // s_row (already allocated for out.k floats). Bit-identical.
+  float4 cached[6];
   float sum = 0.0f;
-  for (int i = tid, iter = 0; i < n4; i += 128, ++iter) {
-    const float4 v = x4[i];
-    if (iter < 4) {
+#pragma unroll
+  for (int iter = 0; iter < 6; ++iter) {
+    const int i = tid + (iter * 128);
+    if (i < n4) {
+      const float4 v = x4[i];
       cached[iter] = v;
-    } else {
-      s4[i] = v;
+      sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
+  }
+  for (int i = tid + (6 * 128); i < n4; i += 128) {
+    const float4 v = x4[i];
+    s4[i] = v;
     sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
   }
 #pragma unroll
@@ -2443,8 +2529,20 @@ __global__ void __launch_bounds__(128)
   const float norm_scale = rsqrtf((total / static_cast<float>(out.k)) + eps);
 
   float amax = 0.0f;
-  for (int i = tid, iter = 0; i < n4; i += 128, ++iter) {
-    const float4 xv = (iter < 4) ? cached[iter] : s4[i];
+#pragma unroll
+  for (int iter = 0; iter < 6; ++iter) {
+    const int i = tid + (iter * 128);
+    if (i < n4) {
+      const float4 xv = cached[iter];
+      const float4 wv = w4[i];
+      const float4 y = make_float4(norm_scale * xv.x * wv.x, norm_scale * xv.y * wv.y,
+                                   norm_scale * xv.z * wv.z, norm_scale * xv.w * wv.w);
+      s4[i] = y;
+      amax = fmaxf(amax, fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w))));
+    }
+  }
+  for (int i = tid + (6 * 128); i < n4; i += 128) {
+    const float4 xv = s4[i];
     const float4 wv = w4[i];
     const float4 y = make_float4(norm_scale * xv.x * wv.x, norm_scale * xv.y * wv.y,
                                  norm_scale * xv.z * wv.z, norm_scale * xv.w * wv.w);
@@ -2461,7 +2559,7 @@ __global__ void __launch_bounds__(128)
   const float inv = row_scale > 0.0f ? 1.0f / row_scale : 0.0f;
   ggml_cuda_pdl_lc();
   for (int j = tid; j < r.used; j += 128) {
-    const int p = r.position[(t * r.used) + j];
+    const int p = cache_route ? s_pos[j] : r.position[(t * r.used) + j];
     if (p >= 0) out.row_scales[p] = row_scale;
   }
   for (int b = tid; b < out.k / kSub; b += 128) {
@@ -2477,8 +2575,11 @@ __global__ void __launch_bounds__(128)
     uint2 codes;
     const std::uint8_t scale = QuantizeBlock(vals, inv, codes);
     for (int j = 0; j < r.used; ++j) {
-      const int p = r.position[(t * r.used) + j];
-      if (p >= 0) PutBlock<kLinearScales>(out, r, p, r.expert[p], b, codes, scale);
+      const int p = cache_route ? s_pos[j] : r.position[(t * r.used) + j];
+      if (p >= 0) {
+        const int e = cache_route ? s_exp[j] : r.expert[p];
+        PutBlock<kLinearScales>(out, r, p, e, b, codes, scale);
+      }
     }
   }
 #endif
@@ -2852,14 +2953,28 @@ std::expected<void, KernelFailure> RunMoeCombineSorted(LaunchContext& launch, gg
     const ggml_tensor* weights = LlmpOpInt(node, 3) == 1 ? nullptr : node->src[at++];
     const ggml_tensor* shared = LlmpOpInt(node, 5) == 1 ? nullptr : node->src[at++];
     const ggml_tensor* gate = LlmpOpInt(node, 4) == 1 ? nullptr : node->src[at];
+    const auto* d_ptr = static_cast<const __nv_bfloat16*>(node->src[0]->data);
+    const auto* ds_ptr = static_cast<const float*>(node->src[3]->data);
+    const auto* w_ptr = weights != nullptr ? static_cast<const float*>(weights->data) : nullptr;
+    const auto* sh_ptr = shared != nullptr ? static_cast<const float4*>(shared->data) : nullptr;
+    const auto* g_ptr = gate != nullptr ? static_cast<const float*>(gate->data) : nullptr;
+    auto* dst_ptr = static_cast<float4*>(node->data);
+    const bool block_ok =
+        (node->ne[0] % 8 == 0) && r.used <= 32 && r.tokens > 0 &&
+        (reinterpret_cast<std::uintptr_t>(d_ptr) & 15U) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(dst_ptr) & 15U) == 0 &&
+        (sh_ptr == nullptr || (reinterpret_cast<std::uintptr_t>(sh_ptr) & 15U) == 0);
+    if (block_ok) {
+      const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(r.tokens)), dim3(256), 0,
+                                              context.stream());
+      ggml_cuda_kernel_launch(CombineSortedBlock, lp, d_ptr, a.row_scales, ds_ptr, w_ptr, sh_ptr,
+                              g_ptr, dst_ptr, r, static_cast<int>(node->ne[0] / 8));
+      return;
+    }
     const std::int64_t total4 = ggml_nelements(node) / 4;
     CombineSorted<<<Blocks(total4, 256), 256, 0, context.stream()>>>(
-        static_cast<const __nv_bfloat16*>(node->src[0]->data), a.row_scales,
-        static_cast<const float*>(node->src[3]->data),
-        weights != nullptr ? static_cast<const float*>(weights->data) : nullptr,
-        shared != nullptr ? static_cast<const float4*>(shared->data) : nullptr,
-        gate != nullptr ? static_cast<const float*>(gate->data) : nullptr,
-        static_cast<float4*>(node->data), r, static_cast<int>(node->ne[0] / 4), total4);
+        d_ptr, a.row_scales, ds_ptr, w_ptr, sh_ptr, g_ptr, dst_ptr, r,
+        static_cast<int>(node->ne[0] / 4), total4);
   });
 }
 

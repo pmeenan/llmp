@@ -1025,35 +1025,51 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     }
     return FragmentOut{.stream = out};
   }
-  const ir::TensorId routed_out = norm(reduced, kRoutedPostNorm);
+  // For prefill batches (rows > 16, where decode multi-stream lane regions are
+  // inactive), emit both parallel post-norms outside the branch region right
+  // before their sum so lowering fuses dense_post_norm + routed_post_norm +
+  // sum + post_norm + residual (+ layer_output_scale + next attn pre-norm +
+  // bf16) into llmp.parallel_post_norm. For decode/verify (rows <= 16), keep
+  // each branch's post-norm inside its lane so Branch 1 and Branch 2 overlap.
+  const bool fuse_parallel_post_norm = !d.shared_gate && b.tensor(x).ne(1) > 16;
+  const ir::TensorId routed_out =
+      fuse_parallel_post_norm ? ir::TensorId{} : norm(reduced, kRoutedPostNorm);
   if (tag_branches) b.SetBranch(2);
-  ir::TensorId dense{};
+  ir::TensorId dense_raw{};
   if (d.relu2) {
     const ir::TensorId din = norm(x, kNorm);
     if (d.ungated) {
       const ir::TensorId u = defs::Linear(b, w(kUp), din, d.hidden);
       const ir::TensorId r = b.Unary(u, ir::UnaryFn::kRelu);
-      dense = norm(defs::Linear(b, w(kDown), b.Mul(r, r), d.width), kDensePostNorm);
+      dense_raw = defs::Linear(b, w(kDown), b.Mul(r, r), d.width);
     } else {
       const ir::TensorId g = defs::Linear(b, w(kGate), din, d.hidden);
       const ir::TensorId u = defs::Linear(b, w(kUp), din, d.hidden);
       const ir::TensorId r = b.Unary(g, ir::UnaryFn::kRelu);
-      dense = norm(defs::Linear(b, w(kDown), b.Mul(b.Mul(r, r), u), d.width), kDensePostNorm);
+      dense_raw = defs::Linear(b, w(kDown), b.Mul(b.Mul(r, r), u), d.width);
     }
   } else {
-    dense = norm(moe::EmitGlu(b, dense_in.valid() ? dense_in : norm(x, kNorm), w(kGate), w(kUp),
-                              w(kDown), d.kind, d.shared_limit, d.hidden),
-                 kDensePostNorm);
+    dense_raw = moe::EmitGlu(b, dense_in.valid() ? dense_in : norm(x, kNorm), w(kGate), w(kUp),
+                             w(kDown), d.kind, d.shared_limit, d.hidden);
   }
-  ir::TensorId shared = dense;
-  if (d.shared_gate) {
-    const ir::TensorId logit = f.b.tensor(shared_gate).format.layout == format::Layout::kDense
-                                   ? b.SumRows(b.Mul(x, shared_gate))
-                                   : defs::Linear(b, shared_gate, x, 1);
-    shared = b.Mul(shared, b.Unary(logit, ir::UnaryFn::kSigmoid));
+  ir::TensorId shared{};
+  if (!fuse_parallel_post_norm) {
+    const ir::TensorId dense = norm(dense_raw, kDensePostNorm);
+    if (d.shared_gate) {
+      const ir::TensorId logit = f.b.tensor(shared_gate).format.layout == format::Layout::kDense
+                                     ? b.SumRows(b.Mul(x, shared_gate))
+                                     : defs::Linear(b, shared_gate, x, 1);
+      shared = b.Mul(dense, b.Unary(logit, ir::UnaryFn::kSigmoid));
+    } else {
+      shared = dense;
+    }
   }
   if (tag_branches) b.SetBranch(prev_branch);
-  const ir::TensorId sum = b.Add(shared, routed_out);
+  if (fuse_parallel_post_norm) {
+    shared = norm(dense_raw, kDensePostNorm);
+  }
+  const ir::TensorId sum =
+      b.Add(shared, fuse_parallel_post_norm ? norm(reduced, kRoutedPostNorm) : routed_out);
   return FragmentOut{.stream = b.Add(norm(sum, kPostNorm), x)};
 }
 
