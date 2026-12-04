@@ -7122,6 +7122,53 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       const std::int64_t w = mix->ne[0];
       const int q = static_cast<int>(mix->src[1]->ne[1]);
       const std::int64_t rows = mix->ne[2];
+      // Fuse BlockMix (q == 1) -> DualRmsNormConcat(x, mix) [-> llmp.bf16]
+      // into one launch, avoiding re-reading `mix` from DRAM while still
+      // materializing `mix` for downstream DualGateProjTanhMix.
+      if (q == 1) {
+        if (const auto dual_step = next_real(i);
+            dual_step &&
+            registry_.at(plan_.steps[*dual_step].implementation).name == kDualRmsNormConcatName &&
+            wanted[*dual_step].size() == 1 && wanted[*dual_step][0] != nullptr) {
+          ggml_tensor* dual = wanted[*dual_step][0];
+          const ggml_tensor* x = dual->src[0];
+          const ggml_tensor* m = dual->src[1];
+          const bool m_is_mix = (m == mix) || (m != nullptr && m->view_src == mix &&
+                                               m->view_offs == 0);
+          if (m_is_mix && x != nullptr && m->ne[0] == w && m->ne[1] == rows && x->ne[0] == w &&
+              x->ne[1] == rows && !overlaps(mix, x, false)) {
+            if (const auto bf16_step = next_real(*dual_step);
+                bf16_step &&
+                registry_.at(plan_.steps[*bf16_step].implementation).name == kBf16Name &&
+                wanted[*bf16_step].size() == 1 && wanted[*bf16_step][0] != nullptr &&
+                dead_tensor(dual, wanted[*bf16_step][0]) &&
+                DualRmsNormConcatBf16Pairs(dual, wanted[*bf16_step][0])) {
+              ggml_tensor* bf16 = wanted[*bf16_step][0];
+              if (!overlaps(bf16, mix, false) && !overlaps(bf16, mix->src[0], false) &&
+                  !overlaps(bf16, mix->src[1], false) &&
+                  (mix->src[2] == nullptr || !overlaps(bf16, mix->src[2], false)) &&
+                  !overlaps(bf16, x, false)) {
+                const std::array origins{i, *dual_step, *bf16_step};
+                want.push_back(dual);
+                want.push_back(bf16);
+                if (auto e = emit(kBlockMixDualRmsNormConcatBf16Name, std::move(want), origins); !e)
+                  return e;
+                continue;
+              }
+            }
+            if (!overlaps(dual, mix, false) && !overlaps(dual, mix->src[0], false) &&
+                !overlaps(dual, mix->src[1], false) &&
+                (mix->src[2] == nullptr || !overlaps(dual, mix->src[2], false)) &&
+                !overlaps(dual, x, false)) {
+              const std::array origins{i, *dual_step};
+              want.push_back(dual);
+              if (auto e = emit(kBlockMixDualRmsNormConcatName, std::move(want), origins); !e)
+                return e;
+              continue;
+            }
+          }
+        }
+      }
       if (q >= 1 && q <= 4) {
         struct QGroup {
           std::optional<std::size_t> cont_step;
@@ -11120,6 +11167,16 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() < 2 || step.nodes.size() > static_cast<std::size_t>(kVecQSiblingsMax))
         return Refused("a vecq.siblings fusion without its 2 to 3 nodes");
       if (!measuring) valid = CheckVecQSiblings(step.nodes);
+    } else if (step.implementation == kBlockMixDualRmsNormConcatName) {
+      if (step.nodes.size() != 2)
+        return Refused("a block_mix/dual_rms_norm_concat fusion without its 2 nodes");
+      if (!measuring)
+        valid = CheckBlockMixDualRmsNormConcat(step.nodes[0], step.nodes[1], nullptr);
+    } else if (step.implementation == kBlockMixDualRmsNormConcatBf16Name) {
+      if (step.nodes.size() != 3)
+        return Refused("a block_mix/dual_rms_norm_concat_bf16 fusion without its 3 nodes");
+      if (!measuring)
+        valid = CheckBlockMixDualRmsNormConcat(step.nodes[0], step.nodes[1], step.nodes[2]);
     } else if (step.implementation == kBlockMixRmsNormName ||
                step.implementation == kBlockMixRmsNormElideName ||
                step.implementation == kBlockMixRmsNormBf16ElideName) {

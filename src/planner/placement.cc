@@ -521,6 +521,22 @@ std::expected<Placement, std::string> PlaceActivations(
       if (norms > 0 && last > s) {
         read_all_sources(id0, static_cast<std::int64_t>(last));
       }
+      // 11b. BlockMix -> DualRmsNormConcat -> [Convert] ->
+      // llmp.block_mix_dual_rms_norm_concat[_bf16].
+      if (const ir::Node* n1 = single_same_lane(s + 1, lane);
+          n1 != nullptr && n1->key == ir::Fused(ir::FusedKind::kDualRmsNormConcat) &&
+          reads_output_any(*n1, n0)) {
+        std::size_t dual_last = s + 1;
+        if (const ir::Node* n2 = single_same_lane(s + 2, lane);
+            n2 != nullptr && n2->key == ir::Primitive(ir::Op::kConvert) &&
+            reads_output_at(*n2, *n1, 0)) {
+          dual_last = s + 2;
+        }
+        const auto until = static_cast<std::int64_t>(dual_last);
+        read_all_sources(id0, until);
+        read_all_sources(steps[s + 1].nodes[0], until);
+        if (n0.nout >= 1 && n0.out[0].valid()) read(n0.out[0], until);
+      }
     }
     // 12. Consecutive BF16->F32 Convert steps -> llmp.batch_bf16_to_f32.
     if (is_bf16_to_f32(n0)) {

@@ -1224,6 +1224,17 @@ std::expected<void, KernelFailure> RunDualRmsNormConcatBf16(LaunchContext& launc
                                                             ggml_tensor* dual, ggml_tensor* bf16);
 inline constexpr std::string_view kDualRmsNormConcatBf16Name = "llmp.dual_rms_norm_concat_bf16";
 
+std::expected<void, KernelFailure> CheckBlockMixDualRmsNormConcat(const ggml_tensor* mix,
+                                                                  const ggml_tensor* dual,
+                                                                  const ggml_tensor* bf16);
+std::expected<void, KernelFailure> RunBlockMixDualRmsNormConcat(LaunchContext& launch,
+                                                                ggml_tensor* mix, ggml_tensor* dual,
+                                                                ggml_tensor* bf16);
+inline constexpr std::string_view kBlockMixDualRmsNormConcatName =
+    "llmp.block_mix_dual_rms_norm_concat";
+inline constexpr std::string_view kBlockMixDualRmsNormConcatBf16Name =
+    "llmp.block_mix_dual_rms_norm_concat_bf16";
+
 bool RmsNormScaleMulBf16Pairs(const ggml_tensor* norm, const ggml_tensor* scale,
                               const ggml_tensor* mul, const ggml_tensor* bf16);
 std::expected<void, KernelFailure> CheckRmsNormScaleMulBf16(const ggml_tensor* norm,

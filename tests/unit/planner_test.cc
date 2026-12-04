@@ -12350,5 +12350,62 @@ TEST(PlannerPatternCoverageTest,
   }
 }
 
+TEST(PlannerTest, BlockMixDualRmsNormConcatExtendsLivenessForFusion) {
+  auto impls = Everything();
+  impls.push_back(Fake("t.convert", Any(ir::Primitive(Op::kConvert))));
+  impls.push_back(Fake("t.block_mix", Any(ir::Fused(FusedKind::kBlockMix))));
+  impls.push_back(Fake("t.dual_rms_norm_concat", Any(ir::Fused(FusedKind::kDualRmsNormConcat))));
+  auto registry = Registry(std::move(impls));
+  const auto find_offset = [](const Placement& p, ir::TensorId id) -> std::optional<std::uint64_t> {
+    for (const auto& [tid, off] : p.offsets) {
+      if (tid == id) return off;
+    }
+    return std::nullopt;
+  };
+  // Positive control: BlockMix -> Reshape -> DualRmsNormConcat -> Convert(BF16) keeps
+  // BlockMix's output and sources disjoint from Convert's output buffer.
+  {
+    ir::Builder b(64);
+    const auto entries = b.Input(F32({64, 2, 8}));
+    const auto query = b.Input(F32({64, 1}));
+    const auto x = b.Input(F32({64, 8}));
+    const auto mix = b.Fused(FusedKind::kBlockMix, std::array{entries, query},
+                             ir::BlockMixParams{.eps = 1e-6f})[0];
+    const auto msg = b.Reshape(mix, ir::ShapeOf({64, 8}));
+    const auto dual = b.Fused(FusedKind::kDualRmsNormConcat, std::array{x, msg},
+                              ir::NormParams{.eps = 1e-6f})[0];
+    const auto bf16 = b.Convert(dual, Encoding::kBF16);
+    b.Output(bf16);
+    b.Output(msg);
+    const auto planned = PlanOf(Finish(b), registry);
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+    const auto mix_off = find_offset(planned.placement, mix);
+    const auto bf16_off = find_offset(planned.placement, bf16);
+    ASSERT_TRUE(mix_off.has_value());
+    ASSERT_TRUE(bf16_off.has_value());
+    const std::uint64_t mix_bytes = 64ULL * 8ULL * 4ULL;
+    const std::uint64_t bf16_bytes = 128ULL * 8ULL * 2ULL;
+    EXPECT_TRUE(*mix_off + mix_bytes <= *bf16_off || *bf16_off + bf16_bytes <= *mix_off);
+  }
+  // Refusal control: independent DualRmsNormConcat not reading BlockMix's output
+  // does not corrupt placement or fail verification.
+  {
+    ir::Builder b(64);
+    const auto entries = b.Input(F32({64, 2, 8}));
+    const auto query = b.Input(F32({64, 1}));
+    const auto x = b.Input(F32({64, 8}));
+    const auto y = b.Input(F32({64, 8}));
+    const auto mix = b.Fused(FusedKind::kBlockMix, std::array{entries, query},
+                             ir::BlockMixParams{.eps = 1e-6f})[0];
+    const auto dual = b.Fused(FusedKind::kDualRmsNormConcat, std::array{x, y},
+                              ir::NormParams{.eps = 1e-6f})[0];
+    const auto bf16 = b.Convert(dual, Encoding::kBF16);
+    b.Output(mix);
+    b.Output(bf16);
+    const auto planned = PlanOf(Finish(b), registry);
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+  }
+}
+
 }  // namespace
 }  // namespace llmp::planner

@@ -5389,4 +5389,95 @@ TEST(GgmlLowerTest, AudioGluHalvesSigmoidLowersAndValidates) {
   }
 }
 
+TEST(GgmlLowerTest, BlockMixDualRmsNormConcatFusesAndRefusesInvalidShapes) {
+  const auto registry = PlanningRegistry();
+  const pl::PlanOptions aligned_opts{
+      .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
+  const auto run_case = [&](std::uint64_t queries, bool with_bf16, bool swap_inputs) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto entries = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({64, 2, 16})));
+    std::vector<co::StepWeight> weights;
+    const ir::WeightRef q_ref{.component = 1, .role = 0};
+    const auto query =
+        b.Weight(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({64, queries})), q_ref);
+    weights.push_back(co::StepWeight{
+        .tensor = query, .ref = q_ref, .parts = {{"query", llmp::format::PartRole::kData}}});
+    const auto x = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({64, 16})));
+    const auto mix = b.Fused(ir::FusedKind::kBlockMix, std::array{entries, query},
+                             ir::BlockMixParams{.eps = 1e-6f})[0];
+    ir::TensorId msg{};
+    if (queries == 1) {
+      msg = b.Reshape(mix, ir::ShapeOf({64, 16}));
+    } else {
+      const std::uint64_t row_stride = 4ULL * 64ULL * queries;
+      const auto s = ir::ShapeOf({64, 16});
+      msg = b.Cont(b.View(mix, s, {4, row_stride, row_stride * 16, row_stride * 16}, 0));
+    }
+    const auto dual =
+        b.Fused(ir::FusedKind::kDualRmsNormConcat,
+                swap_inputs ? std::array{msg, x} : std::array{x, msg},
+                ir::NormParams{.eps = 1e-6f})[0];
+    const auto out = with_bf16 ? b.Convert(dual, llmp::format::Encoding::kBF16) : dual;
+    b.Output(out);
+    b.Output(msg);
+    auto built = std::move(b).Finish();
+    EXPECT_TRUE(built);
+    const auto plan = pl::Plan(built->Clone(), registry, Gb10(), {}, aligned_opts);
+    EXPECT_TRUE(plan) << plan.error().detail;
+    const co::GraphBuildIO io{*built, built->inputs(), built->outputs(), weights};
+    auto lowered = kg::LowerStep(kn::LowerInput(*plan, io, {}), registry, Device());
+    EXPECT_TRUE(lowered) << lowered.error().detail;
+    return std::move(*lowered);
+  };
+
+  // Positive 1: BlockMix (q=1) -> DualRmsNormConcat(x, mix) -> Convert(BF16) fuses into one step.
+  {
+    const auto lowered = run_case(/*queries=*/1, /*with_bf16=*/true, /*swap_inputs=*/false);
+    EXPECT_EQ(std::ranges::count_if(lowered.plan.steps,
+                                    [](const auto& s) {
+                                      return s.implementation ==
+                                             kg::kBlockMixDualRmsNormConcatBf16Name;
+                                    }),
+              1);
+    EXPECT_EQ(std::ranges::count_if(lowered.plan.steps,
+                                    [](const auto& s) {
+                                      return s.implementation == kg::kDualRmsNormConcatBf16Name ||
+                                             s.implementation == kg::kBlockMixName;
+                                    }),
+              0);
+  }
+  // Positive 2: BlockMix (q=1) -> DualRmsNormConcat(x, mix) (F32 output) fuses into one step.
+  {
+    const auto lowered = run_case(/*queries=*/1, /*with_bf16=*/false, /*swap_inputs=*/false);
+    EXPECT_EQ(std::ranges::count_if(lowered.plan.steps,
+                                    [](const auto& s) {
+                                      return s.implementation == kg::kBlockMixDualRmsNormConcatName;
+                                    }),
+              1);
+  }
+  // Refusal 1: q > 1 does not fuse into BlockMixDualRmsNormConcat.
+  {
+    const auto lowered = run_case(/*queries=*/3, /*with_bf16=*/true, /*swap_inputs=*/false);
+    EXPECT_EQ(std::ranges::count_if(lowered.plan.steps,
+                                    [](const auto& s) {
+                                      return s.implementation ==
+                                                 kg::kBlockMixDualRmsNormConcatBf16Name ||
+                                             s.implementation == kg::kBlockMixDualRmsNormConcatName;
+                                    }),
+              0);
+  }
+  // Refusal 2: swapped inputs (mix as src[0] instead of src[1]) does not fuse.
+  {
+    const auto lowered = run_case(/*queries=*/1, /*with_bf16=*/true, /*swap_inputs=*/true);
+    EXPECT_EQ(std::ranges::count_if(lowered.plan.steps,
+                                    [](const auto& s) {
+                                      return s.implementation ==
+                                                 kg::kBlockMixDualRmsNormConcatBf16Name ||
+                                             s.implementation == kg::kBlockMixDualRmsNormConcatName;
+                                    }),
+              0);
+  }
+}
+
 }  // namespace

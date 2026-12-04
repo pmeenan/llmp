@@ -2844,6 +2844,34 @@ std::expected<void, KernelFailure> CheckDualRmsNormConcatBf16(const ggml_tensor*
   return {};
 }
 
+std::expected<void, KernelFailure> CheckBlockMixDualRmsNormConcat(const ggml_tensor* mix,
+                                                                  const ggml_tensor* dual,
+                                                                  const ggml_tensor* bf16) {
+  if (auto checked = CheckBlockMix(mix); !checked) return checked;
+  if (auto checked = CheckDualRmsNormConcat(dual); !checked) return checked;
+  if (mix->src[1]->ne[1] != 1)
+    return Rejected("llmp.block_mix_dual_rms_norm_concat requires q == 1");
+  const ggml_tensor* x = dual->src[0];
+  const ggml_tensor* m = dual->src[1];
+  const bool m_is_mix = (m == mix) || (m->view_src == mix && m->view_offs == 0);
+  if (!m_is_mix || m->ne[0] != mix->ne[0] || m->ne[1] != mix->ne[2] || x->ne[0] != mix->ne[0] ||
+      x->ne[1] != mix->ne[2])
+    return Rejected("llmp.block_mix_dual_rms_norm_concat requires dual->src[1] to be mix output");
+  if (detail::Overlap(mix, x))
+    return Rejected("llmp.block_mix_dual_rms_norm_concat mix output overlaps x");
+  const ggml_tensor* norm_out = dual;
+  if (bf16 != nullptr) {
+    if (auto checked = CheckDualRmsNormConcatBf16(dual, bf16); !checked) return checked;
+    norm_out = bf16;
+  }
+  if (detail::Overlap(norm_out, mix) || detail::Overlap(norm_out, mix->src[0]) ||
+      detail::Overlap(norm_out, mix->src[1]) ||
+      (mix->src[2] != nullptr && detail::Overlap(norm_out, mix->src[2])) ||
+      detail::Overlap(norm_out, x))
+    return Rejected("llmp.block_mix_dual_rms_norm_concat norm output overlaps an operand or mix");
+  return {};
+}
+
 bool RmsNormScaleMulBf16Pairs(const ggml_tensor* norm, const ggml_tensor* scale,
                               const ggml_tensor* mul, const ggml_tensor* bf16) {
   if (norm == nullptr || scale == nullptr || mul == nullptr || bf16 == nullptr ||

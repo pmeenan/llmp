@@ -2231,6 +2231,23 @@ LLMP_GGML_RECIPE(kBlockMixRmsNormBf16ElideName, llmp::ir::Fused(llmp::ir::FusedK
                    return RunBlockMixRmsNorm(launch, n, false, false);
                  }))
 
+LLMP_GGML_RECIPE(kBlockMixDualRmsNormConcatName, llmp::ir::Fused(llmp::ir::FusedKind::kBlockMix),
+                 "BlockMixDualRmsNormConcatKernel: llmp.block.mix (q=1) + "
+                 "llmp.dual_rms_norm_concat in one launch; paired by lowering only",
+                 2, ([](ConstNodes n) { return CheckBlockMixDualRmsNormConcat(n[0], n[1], nullptr); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunBlockMixDualRmsNormConcat(launch, n[0], n[1], nullptr);
+                 }))
+
+LLMP_GGML_RECIPE(kBlockMixDualRmsNormConcatBf16Name,
+                 llmp::ir::Fused(llmp::ir::FusedKind::kBlockMix),
+                 "BlockMixDualRmsNormConcatKernel: llmp.block.mix (q=1) + "
+                 "llmp.dual_rms_norm_concat + llmp.bf16 in one launch; paired by lowering only",
+                 3, ([](ConstNodes n) { return CheckBlockMixDualRmsNormConcat(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunBlockMixDualRmsNormConcat(launch, n[0], n[1], n[2]);
+                 }))
+
 LLMP_GGML_RECIPE(kWriteSlotsName, llmp::ir::Fused(llmp::ir::FusedKind::kWriteSlots),
                  "single-pass float4-vectorized slot replacement into [W, S, R] residual streams",
                  1, ([](ConstNodes n) { return CheckWriteSlots(n[0]); }),
