@@ -90,25 +90,27 @@ bool Prepare(int d, int cc);
 bool PrepareBiased(int d, int cc);
 
 // Measured band for FA2 prefill (fa2_prefill.cu): fewest query rows from which
-// FA2 beats GGML's attention on device `cc` for `(head, ratio)`; 0 means never.
-inline constexpr std::int64_t BandMinRows(int cc, std::int64_t head, std::int64_t ratio) {
+// FA2 beats GGML's attention on a device with the queried capability flags
+// (`has_f16_mma`: Ampere-or-later F16 MMA; `has_tma`: Hopper/Blackwell-or-later
+// TMA tier) for `(head, ratio)`; 0 means never.
+inline constexpr std::int64_t BandMinRows(bool has_f16_mma, bool has_tma, std::int64_t head,
+                                          std::int64_t ratio) {
+  if (!has_f16_mma) return 0;
   struct Cell {
-    std::int64_t head, ratio, gb10, sm86;
+    std::int64_t head, ratio, tma_tier, base_tier;
   };
   constexpr Cell kCells[] = {
       {64, 1, 128, 1024},  {64, 2, 128, 0},     {64, 3, 128, 0},    {64, 4, 128, 0},
       {64, 5, 128, 0},     {64, 6, 128, 0},     {64, 7, 128, 0},    {64, 8, 128, 4096},
       {64, 16, 128, 0},    {96, 1, 256, 1024},  {96, 4, 128, 128},  {128, 1, 128, 1024},
-      {128, 2, 128, 256},  {128, 3, 128, 1024}, {128, 4, 4096, 0},  {128, 5, 128, 128},
-      {128, 6, 128, 128},  {128, 7, 128, 128},  {128, 8, 4096, 0},  {256, 1, 128, 1024},
-      {256, 2, 256, 256},  {256, 3, 256, 256},  {256, 4, 256, 0},   {256, 6, 256, 256},
-      {256, 8, 256, 0},    {512, 1, 128, 0},    {512, 2, 128, 0},   {512, 4, 128, 0},
-      {512, 8, 128, 0},
+      {128, 2, 128, 256},  {128, 3, 128, 1024}, {128, 4, 512, 512}, {128, 5, 128, 128},
+      {128, 6, 128, 128},  {128, 7, 128, 128},  {128, 8, 512, 512}, {128, 16, 512, 512},
+      {256, 1, 128, 1024}, {256, 2, 256, 256},  {256, 3, 256, 256}, {256, 4, 256, 0},
+      {256, 6, 256, 256},  {256, 8, 256, 0},    {512, 1, 128, 0},   {512, 2, 128, 0},
+      {512, 4, 128, 0},    {512, 8, 128, 0},
   };
-  const bool gb10 = cc == 121;
-  if (!gb10 && cc != 86) return 0;
   for (const Cell& cell : kCells) {
-    if (cell.head == head && cell.ratio == ratio) return gb10 ? cell.gb10 : cell.sm86;
+    if (cell.head == head && cell.ratio == ratio) return has_tma ? cell.tma_tier : cell.base_tier;
   }
   return 0;
 }

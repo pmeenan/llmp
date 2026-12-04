@@ -1978,7 +1978,8 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
   }
   const std::int64_t fa2_min_rows =
       query->ne[2] > 0 && key->ne[2] > 0 && query->ne[2] % key->ne[2] == 0
-          ? fa2::BandMinRows(static_cast<int>(q.arch), static_cast<std::int64_t>(q.k),
+          ? fa2::BandMinRows((q.features & ex::kF16Mma) != 0U, (q.features & ex::kTma) != 0U,
+                             static_cast<std::int64_t>(q.k),
                              static_cast<std::int64_t>(query->ne[2] / key->ne[2]))
           : 0;
   const bool fa2_batched =

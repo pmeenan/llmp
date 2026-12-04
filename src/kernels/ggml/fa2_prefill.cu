@@ -16,6 +16,7 @@
 
 #include "base/bytes.h"
 #include "common.cuh"
+#include "execution/registry.h"
 #include "kernels/ggml/fa2_prefill.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/ops_ext.h"
@@ -40,7 +41,9 @@ int MaskPlanes(const ggml_tensor* node) {
 std::expected<fa2::Tile, KernelFailure> TileOf(int device, const ggml_tensor* node) {
   if (auto checked = CheckFlashAttnFa2(node); !checked) return std::unexpected(checked.error());
   const int cc = Capability(device);
-  if (!GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc) || cc < 80) {
+  const std::uint32_t features = execution::FeaturesForArch(static_cast<std::uint32_t>(cc));
+  if (!GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc) ||
+      (features & execution::kF16Mma) == 0U) {
     return detail::Rejected("FA2 prefill needs an NVIDIA Ampere-or-later device");
   }
   const fa2::Tile tile =
@@ -64,8 +67,10 @@ std::expected<fa2::Tile, KernelFailure> TileOf(int device, const ggml_tensor* no
 // Table lives in fa2_prefill.h (fa2::BandMinRows) so capabilities and planning
 // share one source of truth.
 bool Fa2MeasuredBand(int cc, const ggml_tensor* node) {
+  const std::uint32_t features = execution::FeaturesForArch(static_cast<std::uint32_t>(cc));
   const std::int64_t first =
-      fa2::BandMinRows(cc, node->src[0]->ne[0], node->src[0]->ne[2] / node->src[1]->ne[2]);
+      fa2::BandMinRows((features & execution::kF16Mma) != 0U, (features & execution::kTma) != 0U,
+                       node->src[0]->ne[0], node->src[0]->ne[2] / node->src[1]->ne[2]);
   return first != 0 && node->src[0]->ne[1] >= first;
 }
 

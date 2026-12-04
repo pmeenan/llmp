@@ -122,6 +122,8 @@ ARCH_GATING_ALLOWLIST: dict[str, tuple[int, str]] = {
     # Temporary ratchet entries (to be migrated to DeviceCapabilities/Feature):
     "src/kernels/decode/decode_affine.cu": (
         19, "Wave 34A: migrate device.arch checks to DeviceCapabilities/Feature"),
+    "src/kernels/decode/dequant_gemm.cc": (
+        1, "Pending: migrate cached_cc != 121 cuBLASLt TMA guard to DeviceCapabilities/Feature"),
     "src/kernels/decode/implementations.cc": (
         8, "Wave 34A: migrate q.arch checks to DeviceCapabilities/Feature"),
     "src/kernels/decode/launch.h": (
@@ -130,33 +132,43 @@ ARCH_GATING_ALLOWLIST: dict[str, tuple[int, str]] = {
         26, "Wave 34A: migrate QueryDeviceArch() checks to DeviceCapabilities/Feature"),
     "src/kernels/exl3/selected_source.cc": (
         27, "Pending: migrate EXL3 arch/min_arch/max_arch dispatch to capabilities"),
+    "src/kernels/exl3/upstream_gemv.cc": (
+        1, "Pending: migrate major/minor CC classification to capabilities"),
     "src/kernels/ggml/biased_attn.cu": (
         1, "Pending: migrate cc < 80 guard to DeviceCapabilities/Feature"),
     "src/kernels/ggml/capabilities.cc": (
-        16, "Pending: migrate q.arch / gate.arch checks to DeviceCapabilities/Feature"),
+        15, "Pending: migrate q.arch / gate.arch checks to DeviceCapabilities/Feature"),
     "src/kernels/ggml/conv2d_tiled.cu": (
         2, "Pending: migrate dev.cc >= 800 checks to DeviceCapabilities/Feature"),
-    "src/kernels/ggml/fa2_prefill.cu": (
-        1, "Pending: migrate cc < 80 check to DeviceCapabilities/Feature"),
-    "src/kernels/ggml/fa2_prefill.h": (
-        2, "Pending: migrate cc == 121 / != 86 band dispatch to capabilities"),
     "src/kernels/ggml/fa2_prefill_kernels.cu": (
         7, "Pending: migrate Sm8x / cc < 80 guards to DeviceCapabilities/Feature"),
     "src/kernels/ggml/llmp_ops.cu": (
         1, "Pending: migrate device.cc < 800 check to DeviceCapabilities/Feature"),
     "src/kernels/ggml/mul_mat_cublas.cu": (
         3, "Pending: migrate cc != 1210 guards to DeviceCapabilities/Feature"),
+    "src/kernels/ggml/mul_mat_q.cu": (
+        5, "Pending: migrate blackwell_mma_available checks to DeviceCapabilities/Feature"),
+    "src/kernels/ggml/mxfp4_mxfp8_mma.cu": (
+        1, "Pending: migrate blackwell_mma_available check to DeviceCapabilities/Feature"),
+    "src/kernels/ggml/q4k_q80_int8_mma.cu": (
+        1, "Pending: migrate blackwell_mma_available check to DeviceCapabilities/Feature"),
 }
 
 ARCH_FIELD_PATTERN = re.compile(r"\b(?:device|q)\s*(?:\.|->)\s*arch\b")
-ARCH_IDENT_PATTERN = re.compile(r"\b(?:QueryDeviceArch|min_arch|max_arch|kCutlassArch|kSm86Arch)\b")
+ARCH_IDENT_PATTERN = re.compile(
+    r"\b(?:QueryDeviceArch|min_arch|max_arch|kCutlassArch|kSm86Arch|blackwell_mma_available|DeviceIsSm121)\b"
+)
 ARCH_DEVCLASS_PATTERN = re.compile(
     r'\b(?P<ident>device_class)\s*(?:==|!=)\s*"sm_[^"]*"'
     r'|"sm_[^"]*"\s*(?:==|!=)\s*(?P<ident2>device_class)\b'
 )
 ARCH_CMP_PATTERN = re.compile(
-    r"(?:\b(?:\w+\s*(?:\.|->)\s*)?(?:arch|cc)\s*(?:==|!=|<=|>=|<|>)\s*(?:[5-9]\d|\d{3,})\b"
-    r"|\b(?:[5-9]\d|\d{3,})\s*(?:==|!=|<=|>=|<|>)\s*(?:\w+\s*(?:\.|->)\s*)?(?:arch|cc)\b)"
+    r"(?:\b(?:\w+\s*(?:\.|->)\s*)?(?:[A-Za-z_]\w*_)?(?:arch|cc)\s*(?:==|!=|<=|>=|<|>)\s*(?:[5-9]\d|\d{3,})\b"
+    r"|\b(?:[5-9]\d|\d{3,})\s*(?:==|!=|<=|>=|<|>)\s*(?:\w+\s*(?:\.|->)\s*)?(?:[A-Za-z_]\w*_)?(?:arch|cc)\b)"
+)
+ARCH_MINOR_PATTERN = re.compile(
+    r"(?:\b(?:\w+\s*(?:\.|->)\s*)?(?:cc_)?minor\s*(?:==|!=|<=|>=|<|>)\s*\d+\b"
+    r"|\b\d+\s*(?:==|!=|<=|>=|<|>)\s*(?:\w+\s*(?:\.|->)\s*)?(?:cc_)?minor\b)"
 )
 ARCH_FWD_PREFIX = re.compile(r"\.\s*arch\s*=\s*$")
 ARCH_EXEMPT_CALLS = frozenset({
@@ -273,10 +285,7 @@ COMPILED_HEADS_ABOVE_512 = frozenset({576})
 # here is allowed in that file only, and an entry the file no longer needs is
 # itself a problem (check()), so the table stays exact.
 FILE_CONSTANTS: dict[str, dict[int, str]] = {
-    # XM2: the FA2 port's measured bands name the measured devices' compute
-    # capabilities (8.6, the RTX 3080 Ti; 12.1 is a hardware constant), and
-    # FA2's retained traits header its upstream __CUDA_ARCH__ >= 750 guard.
-    "src/kernels/ggml/fa2_prefill.h": {86: "CUDA compute capability 8.6 (sm_86), a measured band's device"},
+    # FA2's retained traits header keeps its upstream __CUDA_ARCH__ >= 750 guard.
     "src/kernels/ggml/fa2_kernel_traits.h": {750: "upstream FA2's __CUDA_ARCH__ >= 750 ldmatrix guard"},
     "src/kernels/ggml/mxfp4_mxfp8_mma.cu": {
         0x0F0F0F0F: "MXFP4 packed 4-byte low-nibble E2M1 bitmask for mxf8f6f4 block-scaled MMA",
@@ -971,6 +980,9 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
         for m in ARCH_CMP_PATTERN.finditer(code):
             add_arch(m.start(), m.end(),
                      f"compares runtime arch/cc ({m.group(0)}); use queried DeviceCapabilities/Feature flags")
+        for m in ARCH_MINOR_PATTERN.finditer(code):
+            add_arch(m.start(), m.end(),
+                     f"compares compute-capability minor ({m.group(0)}); use queried DeviceCapabilities/Feature flags")
         for m in ARCH_FIELD_PATTERN.finditer(code):
             if ARCH_FWD_PREFIX.search(code[:m.start()]) or _in_exempt_arch_call(code, m.start()):
                 continue

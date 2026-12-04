@@ -777,6 +777,7 @@ using K96 = Flash_fwd_kernel_traits<96, 128, 64, 4, false, false, cutlass::half_
 using K96s = Flash_fwd_kernel_traits<96, 64, 64, 4, false, false, cutlass::half_t>;
 using K128 = Flash_fwd_kernel_traits<128, 128, 64, 4, false, false, cutlass::half_t>;
 using K128s = Flash_fwd_kernel_traits<128, 64, 64, 4, false, false, cutlass::half_t>;
+using K128w = Flash_fwd_kernel_traits<128, 64, 64, 4, true, true, cutlass::half_t>;
 using K256 = Flash_fwd_kernel_traits<256, 64, 64, 4, false, false, cutlass::half_t>;
 using K256w = Flash_fwd_kernel_traits<256, 64, 32, 4, true, true, cutlass::half_t>;
 
@@ -1268,7 +1269,7 @@ bool NarrowOnly() {
 }
 
 bool Wide(int d, int sms, int rows, int heads, bool masked) {
-  return d == 256 && masked && !NarrowOnly() &&
+  return (d == 128 || d == 256) && masked && !NarrowOnly() &&
          static_cast<std::int64_t>((rows + 63) / 64) * heads > sms;
 }
 
@@ -1282,7 +1283,8 @@ bool Dispatch(int d, int cc, bool wide, F&& f) {
       Sm8x(cc) ? f.template operator()<K96s>() : f.template operator()<K96>();
       return true;
     case 128:
-      Sm8x(cc) ? f.template operator()<K128s>() : f.template operator()<K128>();
+      wide ? f.template operator()<K128w>()
+           : (Sm8x(cc) ? f.template operator()<K128s>() : f.template operator()<K128>());
       return true;
     case 256:
       wide ? f.template operator()<K256w>() : f.template operator()<K256>();

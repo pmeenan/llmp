@@ -496,6 +496,10 @@ class Check(unittest.TestCase):
             ('if (device_class == "sm_86") return true;', 'gates on runtime device_class (device_class == "sm_86")'),
             ('if ("sm_121" != device_class) return false;', 'gates on runtime device_class ("sm_121" != device_class)'),
             ("if (dev.cc >= 800) return true;", "compares runtime arch/cc (dev.cc >= 800)"),
+            ("if (cc == 121) return true;", "compares runtime arch/cc (cc == 121)"),
+            ("if (device_cc >= 1200) return true;", "compares runtime arch/cc (device_cc >= 1200)"),
+            ("if (major == 12 && minor == 1) return true;", "compares compute-capability minor (minor == 1)"),
+            ("if (blackwell_mma_available(cc)) return true;", "uses runtime arch-gating identifier blackwell_mma_available"),
             ("return Foo(q.arch);", "inspects runtime q.arch"),
         )
         for path in ("src/kernels/ggml/custom.cc", "src/runtime/custom.cc"):

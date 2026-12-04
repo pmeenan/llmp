@@ -154,7 +154,7 @@ int QuantizeBf16(const void* x, std::uint32_t rows, std::uint64_t x_stride, std:
   return static_cast<int>(cudaPeekAtLastError());
 }
 
-#if defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
+#if defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED) || defined(CUTLASS_ARCH_MMA_SM120_SUPPORTED)
 
 namespace {
 
@@ -335,33 +335,37 @@ int RunOf(const Gemm& g, const Device& dev, cudaStream_t stream) {
   return status == cutlass::Status::kSuccess ? 0 : -(static_cast<int>(status) + 1);
 }
 
-bool DeviceIsSm121() {
+bool DeviceSupportsSm120Mma() {
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0) return false;
+  const auto probe = [&]() {
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        major < 12) {
+      return false;
+    }
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, cutlass::device_kernel<Wide::Gemm::GemmKernel>) !=
+        cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    return true;
+  };
   if (device < 64) {
     static std::atomic<int> cc_cache[64]{};
     const int cached = cc_cache[device].load(std::memory_order_relaxed);
     if (cached != 0) return cached > 0;
-    int major = 0;
-    int minor = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
-      return false;
-    }
-    const bool ok = (major == 12 && minor == 1);
+    const bool ok = probe();
     cc_cache[device].store(ok ? 1 : -1, std::memory_order_relaxed);
     return ok;
   }
-  int major = 0;
-  int minor = 0;
-  return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
-         major == 12 && minor == 1;
+  return probe();
 }
 
 }  // namespace
 
-bool Available() { return DeviceIsSm121(); }
+bool Available() { return DeviceSupportsSm120Mma(); }
 
 namespace {
 int TileRowsOf(int m, int n, const Device& dev) {
