@@ -330,6 +330,9 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     "src/kernels/decode/dequant_gemm.cc": {
         67: "cuBLASLt Blackwell TMA GEMM algorithm ID (CUBLASLT_ALGO_CONFIG_ID)",
     },
+    "src/kernels/exl3/recon_gemm.cc": {
+        67: "cuBLASLt Blackwell TMA GEMM algorithm ID (CUBLASLT_ALGO_CONFIG_ID)",
+    },
     "src/kernels/decode/i16_products.cu": {
         32512: "signed16 two-plane quantizer clamp 127 * 256 bounds exact DP4A integer sums",
     },

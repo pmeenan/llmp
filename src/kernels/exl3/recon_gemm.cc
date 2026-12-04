@@ -92,14 +92,43 @@ struct Descriptors {
 
 std::string Status(cublasStatus_t status) { return cublasLtGetStatusString(status); }
 
+std::uint32_t OperandAlignment(std::uint64_t address) {
+  return static_cast<std::uint32_t>(
+      address == 0 ? 256U : std::clamp<std::uint64_t>(address & (~address + 1U), 16U, 256U));
+}
+
+// Picks the top valid heuristic candidate within workspace_bytes, preferring
+// Blackwell TMA (algo ID 67) over Ampere cutlass_80 fallbacks.
+std::size_t PickBestHeuristicAlgo(const std::array<cublasLtMatmulHeuristicResult_t, 16>& results,
+                                  std::size_t count, std::uint64_t max_workspace) {
+  std::size_t pick = results.size();
+  for (std::size_t i = 0; i < count; ++i) {
+    if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > max_workspace) {
+      continue;
+    }
+    int algo_id = 0;
+    std::size_t sz = 0;
+    if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID, &algo_id,
+                                             sizeof(algo_id), &sz) == CUBLAS_STATUS_SUCCESS &&
+        algo_id == 67) {
+      return i;
+    }
+    if (pick == results.size()) {
+      pick = i;
+    }
+  }
+  return pick;
+}
+
 }  // namespace
 
 // The heuristic's algorithm for each unpinned GEMM a plan has checked or run.
-// One entry per distinct (m, k, n, ldc, output, SMs, operand alignment):
-// bounded by the shapes the bound plans hold (m at most kMaxRows), about
-// 100 bytes each, with no count cap.
+// One entry per distinct (m, k, n, ldc, output, SMs, per-operand alignments,
+// workspace): bounded by the shapes the bound plans hold (m at most kMaxRows),
+// about 100 bytes each, with no count cap.
 struct ReconGemm::Heuristics {
-  using Key = std::tuple<int, int, int, int, int, int, std::uint32_t, std::uint64_t>;
+  using Key = std::tuple<int, int, int, int, int, int, std::uint32_t, std::uint32_t, std::uint32_t,
+                         std::uint64_t>;
   std::mutex mutex;
   std::map<Key, cublasLtMatmulAlgo_t> chosen;
 };
@@ -188,14 +217,13 @@ std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Pr
   cublasLtMatmulAlgo_t& algo = prepared->algo;
   if (is_unpinned) {
     // cuBLASLt assumes 256-byte operands unless told otherwise and never sees
-    // the addresses; CheckReconGemm guarantees only 16, so the heuristic is
-    // told the operands' actual alignment (at most 256), which is in the key.
-    const std::uint64_t address_bits = o.w | o.x | o.y;
-    const auto alignment = static_cast<std::uint32_t>(
-        address_bits == 0 ? 256U
-                          : std::min<std::uint64_t>(256U, address_bits & (~address_bits + 1U)));
-    const Heuristics::Key key{
-        o.m, o.k, o.n, o.ldc, static_cast<int>(o.output), sm_count, alignment, o.workspace_bytes};
+    // the addresses; pass each operand's own alignment (clamped to [16, 256])
+    // so 256B-aligned A/B in scratch are not downgraded when only D is 16B/64B.
+    const std::uint32_t align_a = OperandAlignment(o.w);
+    const std::uint32_t align_b = OperandAlignment(o.x);
+    const std::uint32_t align_d = OperandAlignment(o.y);
+    const Heuristics::Key key{o.m,      o.k,     o.n,     o.ldc,   static_cast<int>(o.output),
+                              sm_count, align_a, align_b, align_d, o.workspace_bytes};
     {
       const std::scoped_lock lock(heuristics_->mutex);
       if (const auto found = heuristics_->chosen.find(key); found != heuristics_->chosen.end()) {
@@ -211,27 +239,39 @@ std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Pr
     const std::uint64_t max_workspace = o.workspace_bytes;
     status = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                   &max_workspace, sizeof(max_workspace));
-    for (const cublasLtMatmulPreferenceAttributes_t attribute :
-         {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
-          CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
-      if (status == CUBLAS_STATUS_SUCCESS) {
-        status =
-            cublasLtMatmulPreferenceSetAttribute(pref, attribute, &alignment, sizeof alignment);
-      }
+    if (status == CUBLAS_STATUS_SUCCESS) {
+      status = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,
+                                                    &align_a, sizeof(align_a));
     }
-    cublasLtMatmulHeuristicResult_t heuristic{};
+    if (status == CUBLAS_STATUS_SUCCESS) {
+      status = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+                                                    &align_b, sizeof(align_b));
+    }
+    if (status == CUBLAS_STATUS_SUCCESS) {
+      status = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,
+                                                    &align_d, sizeof(align_d));
+    }
+    if (status == CUBLAS_STATUS_SUCCESS) {
+      status = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES,
+                                                    &align_d, sizeof(align_d));
+    }
+    std::array<cublasLtMatmulHeuristicResult_t, 16> heuristics{};
     int returned = 0;
     if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatmulAlgoGetHeuristic(handle_, descriptors.operation, descriptors.a,
-                                              descriptors.b, descriptors.d, descriptors.d, pref, 1,
-                                              &heuristic, &returned);
+      status = cublasLtMatmulAlgoGetHeuristic(
+          handle_, descriptors.operation, descriptors.a, descriptors.b, descriptors.d,
+          descriptors.d, pref, static_cast<int>(heuristics.size()), heuristics.data(), &returned);
     }
     (void)cublasLtMatmulPreferenceDestroy(pref);
-    if (status != CUBLAS_STATUS_SUCCESS || returned < 1 ||
-        heuristic.state != CUBLAS_STATUS_SUCCESS || heuristic.workspaceSize > o.workspace_bytes) {
+    const std::size_t pick =
+        (status == CUBLAS_STATUS_SUCCESS && returned > 0)
+            ? PickBestHeuristicAlgo(heuristics, static_cast<std::size_t>(returned),
+                                    o.workspace_bytes)
+            : heuristics.size();
+    if (pick >= heuristics.size()) {
       return Rejected("cuBLASLt found no heuristic algorithm within the workspace for this GEMM");
     }
-    algo = heuristic.algo;
+    algo = heuristics[pick].algo;
     const std::scoped_lock lock(heuristics_->mutex);
     heuristics_->chosen.emplace(key, algo);
     return prepared;
