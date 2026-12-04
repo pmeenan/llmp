@@ -4631,11 +4631,11 @@ template <std::uint32_t kM, bool kGlu, std::uint32_t kOuts, bool kDistinctX>
 __global__ void __launch_bounds__(kAffineM1Warps * 32U,
                                   (kM <= 2U && !(kDistinctX && kM == 2U)) ? 4 : 2)
     AffineZpVec128Kernel(const Args a) {
-  static_assert(!kDistinctX || (kGlu && kM <= 2U),
-                "distinct gate/up input is only for GLU with M <= 2");
+  static_assert(!kDistinctX || kGlu, "distinct gate/up input is only for GLU");
   constexpr std::uint32_t kRows = kGlu ? (kOuts * 2U) : kOuts;
   constexpr std::uint32_t kXInputs = kDistinctX ? 2U : 1U;
-  __shared__ float4 x_smem[2][kXInputs][kM][32 * 9];
+  constexpr std::uint32_t kStages = (kM * kXInputs <= 4U) ? 2U : 1U;
+  __shared__ float4 x_smem[kStages][kXInputs][kM][32 * 9];
 
   const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t lane = threadIdx.x & 31U;
@@ -4864,22 +4864,30 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U,
     load_x_stage(0, 0U, 32U);
     __syncthreads();
     for (std::uint32_t iter = 0U; iter < full_iters; ++iter) {
-      const int cur_stage = static_cast<int>(iter & 1U);
-      const int nxt_stage = cur_stage ^ 1;
+      const int cur_stage = (kStages == 2U) ? static_cast<int>(iter & 1U) : 0;
+      const int nxt_stage = (kStages == 2U) ? (cur_stage ^ 1) : 0;
       uint4 wc_nxt[kRows];
       float sv_nxt[kRows];
       std::uint32_t ctr_nxt[kRows];
       if (iter + 1U < full_iters) {
         if (active) load_w(((iter + 1U) << 5U) + lane, wc_nxt, sv_nxt, ctr_nxt);
-        load_x_stage(nxt_stage, (iter + 1U) << 5U, 32U);
+        if constexpr (kStages == 2U) {
+          load_x_stage(nxt_stage, (iter + 1U) << 5U, 32U);
+        }
       } else if (tail != 0U) {
         if (active && lane < tail) load_w((full_iters << 5U) + lane, wc_nxt, sv_nxt, ctr_nxt);
-        load_x_stage(nxt_stage, full_iters << 5U, tail);
+        if constexpr (kStages == 2U) {
+          load_x_stage(nxt_stage, full_iters << 5U, tail);
+        }
       }
       if (active) {
         compute_chunk(cur_stage, wc_cur, sv_cur, ctr_cur, acc);
       }
       if (iter + 1U < full_iters) {
+        if constexpr (kStages == 1U) {
+          __syncthreads();
+          load_x_stage(0, (iter + 1U) << 5U, 32U);
+        }
         __syncthreads();
         if (active) {
 #pragma unroll
@@ -4890,6 +4898,10 @@ __global__ void __launch_bounds__(kAffineM1Warps * 32U,
           }
         }
       } else if (tail != 0U) {
+        if constexpr (kStages == 1U) {
+          __syncthreads();
+          load_x_stage(0, full_iters << 5U, tail);
+        }
         __syncthreads();
         if (active && lane < tail) {
           compute_chunk(nxt_stage, wc_nxt, sv_nxt, ctr_nxt, acc);
@@ -5267,7 +5279,6 @@ bool TryLaunchAffineZpVec128(const Args& a, Stream stream) {
     if (!permuted) {
       if (a.order2 != nullptr) return false;
     } else if (a.order2 != nullptr && a.order2 != a.order) {
-      if (a.rows > 2U) return false;
       distinct_x = true;
     }
   }
@@ -5292,8 +5303,14 @@ bool TryLaunchAffineZpVec128(const Args& a, Stream stream) {
       }
       return LaunchAffineZpVec128For<2U, kGlu, false>(mat, sms, s);
     case 3U:
+      if constexpr (kGlu) {
+        if (distinct_x) return LaunchAffineZpVec128For<3U, kGlu, true>(mat, sms, s);
+      }
       return LaunchAffineZpVec128For<3U, kGlu, false>(mat, sms, s);
     case 4U:
+      if constexpr (kGlu) {
+        if (distinct_x) return LaunchAffineZpVec128For<4U, kGlu, true>(mat, sms, s);
+      }
       return LaunchAffineZpVec128For<4U, kGlu, false>(mat, sms, s);
     default:
       return false;
@@ -5414,6 +5431,926 @@ bool TryLaunchAffineZpVec128Multi(const MultiArgs& a, const AffineDevice& device
     default:
       return false;
   }
+}
+
+// W25C: Register-direct m16n8k16 4-bit zero-point/symmetric affine small-M (M=2..8)
+// kernel for sm_80..sm_89 (AWQ Half1, GPTQ permuted_split, CT W4A16 g=128).
+// Loads 2x uint4 (128B contiguous cache line = 256 weights = 2 groups of 128) per
+// 4-lane row-pair, unpacks (q - zp) directly to __half2/__nv_bfloat162 via CodePair<T>,
+// and issues mma.sync.aligned.m16n8k16 with zero SMEM weight ring and zero prepare pass.
+template <class T>
+__device__ __forceinline__ std::uint32_t AffineZpPack2(float a, float b) {
+  if constexpr (std::is_same_v<T, __half>) {
+    const __half2 h = __floats2half2_rn(a, b);
+    std::uint32_t out = 0U;
+    std::memcpy(&out, &h, 4);
+    return out;
+  } else {
+    const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+    std::uint32_t out = 0U;
+    std::memcpy(&out, &h, 4);
+    return out;
+  }
+}
+
+template <class T>
+__global__ void __launch_bounds__(128, 4)
+    AffineZpMma256Kernel(const Args a, float* partials, std::uint32_t split_k) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr std::uint32_t kWarps = 4U;
+  constexpr std::uint32_t kThreads = kWarps * 32U;
+  constexpr std::uint32_t kTileOut = kWarps * 16U;
+  constexpr std::uint32_t kKIter = 256U;
+  constexpr std::uint32_t kXStride = (kKIter / 2U) + 2U;
+  __shared__ std::uint32_t x_smem[2][8][kXStride];
+
+  const std::uint32_t total_iters = a.w.k / kKIter;
+  const std::uint32_t sp = blockIdx.y;
+  const std::uint32_t iter_begin = (total_iters * sp) / split_k;
+  const std::uint32_t iter_end = (total_iters * (sp + 1U)) / split_k;
+  if (iter_begin >= iter_end) return;
+
+  DecodePdlSync();
+
+  const std::uint32_t warp = threadIdx.x >> 5U;
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t g = lane >> 2U;
+  const std::uint32_t q = lane & 3U;
+
+  const std::uint32_t n0 = (blockIdx.x * kTileOut) + (warp * 16U);
+  const std::uint32_t max_o = a.outputs - 1U;
+  const std::uint32_t r0 = a.first + min(n0 + g, max_o);
+  const std::uint32_t r1 = a.first + min(n0 + g + 8U, max_o);
+
+  const std::uint8_t* const w0_base =
+      a.w.data + (static_cast<std::uint64_t>(r0) * a.w.row_bytes);
+  const std::uint8_t* const w1_base =
+      a.w.data + (static_cast<std::uint64_t>(r1) * a.w.row_bytes);
+  const std::uint8_t* const s0_base =
+      a.w.scales + (static_cast<std::uint64_t>(r0) * a.w.scale_row_bytes);
+  const std::uint8_t* const s1_base =
+      a.w.scales + (static_cast<std::uint64_t>(r1) * a.w.scale_row_bytes);
+  const bool has_zp_buf = (a.w.biases != nullptr);
+  const std::uint64_t zero_row =
+      has_zp_buf ? (((static_cast<std::uint64_t>(a.w.k >> 7U) * 4U) + 7U) / 8U) : 0U;
+  const std::uint8_t* const z0_base =
+      has_zp_buf ? (a.w.biases + (static_cast<std::uint64_t>(r0) * zero_row)) : nullptr;
+  const std::uint8_t* const z1_base =
+      has_zp_buf ? (a.w.biases + (static_cast<std::uint64_t>(r1) * zero_row)) : nullptr;
+  const bool f16_scale = (a.w.scale_type & kAffineScaleElement) == 1U;
+
+  const auto decode_scale = [&](std::uint32_t sb) -> float {
+    return f16_scale ? __half2float(__ushort_as_half(static_cast<unsigned short>(sb)))
+                     : __uint_as_float(sb << 16U);
+  };
+
+  const auto load_x = [&](int stage, std::uint32_t k0) {
+    constexpr std::uint32_t kGroups8 = kKIter / 8U;
+    const std::uint32_t total = a.rows * kGroups8;
+    for (std::uint32_t idx = threadIdx.x; idx < total; idx += kThreads) {
+      const std::uint32_t m = idx / kGroups8;
+      const std::uint32_t g8 = idx - (m * kGroups8);
+      const float* const xp =
+          a.x + (static_cast<std::uint64_t>(m) * a.x_stride) + k0 + (g8 * 8U);
+      const float4 va = *reinterpret_cast<const float4*>(xp);
+      const float4 vb = *reinterpret_cast<const float4*>(xp + 4U);
+      std::uint32_t* const dst = &x_smem[stage][m][g8 * 4U];
+      dst[0] = AffineZpPack2<T>(va.x, vb.x);
+      dst[1] = AffineZpPack2<T>(va.y, vb.y);
+      dst[2] = AffineZpPack2<T>(va.z, vb.z);
+      dst[3] = AffineZpPack2<T>(va.w, vb.w);
+    }
+  };
+
+  const auto load_w = [&](std::uint32_t k0, uint4 (&w0)[2], uint4 (&w1)[2], float (&sc0)[2],
+                          float (&sc1)[2], std::uint32_t (&c0)[2], std::uint32_t (&c1)[2]) {
+#pragma unroll
+    for (int st = 0; st < 2; ++st) {
+      const std::uint32_t ks = k0 + (static_cast<std::uint32_t>(st) * 128U);
+      const std::uint64_t off =
+          (static_cast<std::uint64_t>(ks) >> 1U) + (static_cast<std::uint64_t>(q) << 4U);
+      w0[st] = __ldg(reinterpret_cast<const uint4*>(w0_base + off));
+      w1[st] = __ldg(reinterpret_cast<const uint4*>(w1_base + off));
+      const std::uint32_t grp = ks >> 7U;
+      const std::uint32_t sb0 = __ldg(reinterpret_cast<const std::uint16_t*>(s0_base) + grp);
+      const std::uint32_t sb1 = __ldg(reinterpret_cast<const std::uint16_t*>(s1_base) + grp);
+      sc0[st] = decode_scale(sb0);
+      sc1[st] = decode_scale(sb1);
+      if (has_zp_buf) {
+        const std::uint32_t zb0 = __ldg(z0_base + (grp >> 1U));
+        const std::uint32_t zb1 = __ldg(z1_base + (grp >> 1U));
+        const std::uint32_t zp0 = (grp & 1U) != 0U ? ((zb0 >> 4U) & 15U) : (zb0 & 15U);
+        const std::uint32_t zp1 = (grp & 1U) != 0U ? ((zb1 >> 4U) & 15U) : (zb1 & 15U);
+        c0[st] = Element2<T>::kMagic | zp0 | (zp0 << 16U);
+        c1[st] = Element2<T>::kMagic | zp1 | (zp1 << 16U);
+      } else {
+        constexpr std::uint32_t kSymCentre = Element2<T>::kMagic | 8U | (8U << 16U);
+        c0[st] = kSymCentre;
+        c1[st] = kSymCentre;
+      }
+    }
+  };
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  uint4 w0_cur[2];
+  uint4 w1_cur[2];
+  float sc0_cur[2];
+  float sc1_cur[2];
+  std::uint32_t c0_cur[2];
+  std::uint32_t c1_cur[2];
+
+  load_w(iter_begin * kKIter, w0_cur, w1_cur, sc0_cur, sc1_cur, c0_cur, c1_cur);
+  load_x(0, iter_begin * kKIter);
+  __syncthreads();
+
+  for (std::uint32_t iter = iter_begin; iter < iter_end; ++iter) {
+    const int cur = static_cast<int>((iter - iter_begin) & 1U);
+    const int nxt = cur ^ 1;
+    uint4 w0_nxt[2];
+    uint4 w1_nxt[2];
+    float sc0_nxt[2];
+    float sc1_nxt[2];
+    std::uint32_t c0_nxt[2];
+    std::uint32_t c1_nxt[2];
+    if (iter + 1U < iter_end) {
+      load_w((iter + 1U) * kKIter, w0_nxt, w1_nxt, sc0_nxt, sc1_nxt, c0_nxt, c1_nxt);
+      load_x(nxt, (iter + 1U) * kKIter);
+    }
+
+#pragma unroll
+    for (int st = 0; st < 2; ++st) {
+      float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        {
+          const std::uint32_t u0 = __shfl_sync(0xFFFFFFFFU, w0_cur[st].x, h, 4);
+          const std::uint32_t u1 = __shfl_sync(0xFFFFFFFFU, w0_cur[st].y, h, 4);
+          const std::uint32_t v0 = __shfl_sync(0xFFFFFFFFU, w1_cur[st].x, h, 4);
+          const std::uint32_t v1 = __shfl_sync(0xFFFFFFFFU, w1_cur[st].y, h, 4);
+          const std::uint32_t af[4] = {
+              CodePair<T>(u0, static_cast<int>(q), c0_cur[st]),
+              CodePair<T>(v0, static_cast<int>(q), c1_cur[st]),
+              CodePair<T>(u1, static_cast<int>(q), c0_cur[st]),
+              CodePair<T>(v1, static_cast<int>(q), c1_cur[st])};
+          const std::uint32_t xoff =
+              (static_cast<std::uint32_t>(st) * 64U) + (static_cast<std::uint32_t>(h) * 16U) + q;
+          const std::uint32_t xb0 = (g < a.rows) ? x_smem[cur][g][xoff] : 0U;
+          const std::uint32_t xb1 = (g < a.rows) ? x_smem[cur][g][xoff + 4U] : 0U;
+          Mma<T>(part, af, xb0, xb1);
+        }
+        {
+          const std::uint32_t u0 = __shfl_sync(0xFFFFFFFFU, w0_cur[st].z, h, 4);
+          const std::uint32_t u1 = __shfl_sync(0xFFFFFFFFU, w0_cur[st].w, h, 4);
+          const std::uint32_t v0 = __shfl_sync(0xFFFFFFFFU, w1_cur[st].z, h, 4);
+          const std::uint32_t v1 = __shfl_sync(0xFFFFFFFFU, w1_cur[st].w, h, 4);
+          const std::uint32_t af[4] = {
+              CodePair<T>(u0, static_cast<int>(q), c0_cur[st]),
+              CodePair<T>(v0, static_cast<int>(q), c1_cur[st]),
+              CodePair<T>(u1, static_cast<int>(q), c0_cur[st]),
+              CodePair<T>(v1, static_cast<int>(q), c1_cur[st])};
+          const std::uint32_t xoff = (static_cast<std::uint32_t>(st) * 64U) +
+                                     (static_cast<std::uint32_t>(h) * 16U) + 8U + q;
+          const std::uint32_t xb0 = (g < a.rows) ? x_smem[cur][g][xoff] : 0U;
+          const std::uint32_t xb1 = (g < a.rows) ? x_smem[cur][g][xoff + 4U] : 0U;
+          Mma<T>(part, af, xb0, xb1);
+        }
+      }
+      acc[0] = fmaf(sc0_cur[st], part[0], acc[0]);
+      acc[1] = fmaf(sc0_cur[st], part[1], acc[1]);
+      acc[2] = fmaf(sc1_cur[st], part[2], acc[2]);
+      acc[3] = fmaf(sc1_cur[st], part[3], acc[3]);
+    }
+
+    if (iter + 1U < iter_end) {
+      __syncthreads();
+#pragma unroll
+      for (int st = 0; st < 2; ++st) {
+        w0_cur[st] = w0_nxt[st];
+        w1_cur[st] = w1_nxt[st];
+        sc0_cur[st] = sc0_nxt[st];
+        sc1_cur[st] = sc1_nxt[st];
+        c0_cur[st] = c0_nxt[st];
+        c1_cur[st] = c1_nxt[st];
+      }
+    }
+  }
+  DecodePdlLc();
+
+  const std::uint32_t m0 = 2U * q;
+  const std::uint32_t m1 = m0 + 1U;
+  if (split_k == 1U) {
+    const auto store_out = [&](std::uint32_t out_idx, float v0, float v1) {
+      if (out_idx >= a.outputs) return;
+      const float rs = RowScale(a.w, a.first + out_idx);
+      if (m0 < a.rows) {
+        float v = v0 * rs;
+        if (a.c != nullptr) v += a.c[(static_cast<std::uint64_t>(m0) * a.c_stride) + out_idx];
+        if (a.relu2) v = v > 0.0f ? v * v : 0.0f;
+        a.y[(static_cast<std::uint64_t>(m0) * a.y_stride) + out_idx] = v;
+      }
+      if (m1 < a.rows) {
+        float v = v1 * rs;
+        if (a.c != nullptr) v += a.c[(static_cast<std::uint64_t>(m1) * a.c_stride) + out_idx];
+        if (a.relu2) v = v > 0.0f ? v * v : 0.0f;
+        a.y[(static_cast<std::uint64_t>(m1) * a.y_stride) + out_idx] = v;
+      }
+    };
+    store_out(n0 + g, acc[0], acc[1]);
+    store_out(n0 + g + 8U, acc[2], acc[3]);
+  } else {
+    float* const dst =
+        partials + (static_cast<std::uint64_t>(sp) * a.rows * a.outputs);
+    if (n0 + g < a.outputs) {
+      if (m0 < a.rows) dst[(static_cast<std::uint64_t>(m0) * a.outputs) + n0 + g] = acc[0];
+      if (m1 < a.rows) dst[(static_cast<std::uint64_t>(m1) * a.outputs) + n0 + g] = acc[1];
+    }
+    if (n0 + g + 8U < a.outputs) {
+      if (m0 < a.rows) dst[(static_cast<std::uint64_t>(m0) * a.outputs) + n0 + g + 8U] = acc[2];
+      if (m1 < a.rows) dst[(static_cast<std::uint64_t>(m1) * a.outputs) + n0 + g + 8U] = acc[3];
+    }
+  }
+#else
+  (void)a;
+  (void)partials;
+  (void)split_k;
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+    AffineZpMmaReduceKernel(const Args a, const float* partials, std::uint32_t split_k) {
+  DecodePdlSync();
+  const std::uint32_t idx = (blockIdx.x * blockDim.x) + threadIdx.x;
+  const std::uint32_t total = a.rows * a.outputs;
+  if (idx >= total) {
+    DecodePdlLc();
+    return;
+  }
+  const std::uint32_t m = idx / a.outputs;
+  const std::uint32_t n = idx - (m * a.outputs);
+  float sum = 0.0f;
+  for (std::uint32_t sp = 0U; sp < split_k; ++sp) {
+    sum += partials[(static_cast<std::uint64_t>(sp) * total) + idx];
+  }
+  DecodePdlLc();
+  float v = sum * RowScale(a.w, a.first + n);
+  if (a.c != nullptr) v += a.c[(static_cast<std::uint64_t>(m) * a.c_stride) + n];
+  if (a.relu2) v = v > 0.0f ? v * v : 0.0f;
+  a.y[(static_cast<std::uint64_t>(m) * a.y_stride) + n] = v;
+}
+
+template <class T, bool kDistinctX>
+__global__ void __launch_bounds__(128, 4)
+    AffineZpMmaGlu256Kernel(const Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr std::uint32_t kWarps = 4U;
+  constexpr std::uint32_t kThreads = kWarps * 32U;
+  constexpr std::uint32_t kTileOut = kWarps * 16U;
+  constexpr std::uint32_t kKIter = 256U;
+  constexpr std::uint32_t kXStride = (kKIter / 2U) + 2U;
+  constexpr std::uint32_t kXInputs = kDistinctX ? 2U : 1U;
+  __shared__ std::uint32_t x_smem[2][kXInputs][8][kXStride];
+
+  DecodePdlSync();
+
+  const std::uint32_t warp = threadIdx.x >> 5U;
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t g = lane >> 2U;
+  const std::uint32_t q = lane & 3U;
+
+  const std::uint32_t n0 = (blockIdx.x * kTileOut) + (warp * 16U);
+  const std::uint32_t max_o = a.outputs - 1U;
+  const std::uint32_t o0 = min(n0 + g, max_o);
+  const std::uint32_t o1 = min(n0 + g + 8U, max_o);
+
+  const std::uint32_t rg0 = a.first + o0;
+  const std::uint32_t rg1 = a.first + o1;
+  const std::uint32_t ru0 = a.first2 + o0;
+  const std::uint32_t ru1 = a.first2 + o1;
+
+  const bool has_zp_buf = (a.w.biases != nullptr);
+  const std::uint64_t zero_row =
+      has_zp_buf ? (((static_cast<std::uint64_t>(a.w.k >> 7U) * 4U) + 7U) / 8U) : 0U;
+  const bool f16_scale = (a.w.scale_type & kAffineScaleElement) == 1U;
+
+  const std::uint8_t* const wg0_base =
+      a.w.data + (static_cast<std::uint64_t>(rg0) * a.w.row_bytes);
+  const std::uint8_t* const wg1_base =
+      a.w.data + (static_cast<std::uint64_t>(rg1) * a.w.row_bytes);
+  const std::uint8_t* const sg0_base =
+      a.w.scales + (static_cast<std::uint64_t>(rg0) * a.w.scale_row_bytes);
+  const std::uint8_t* const sg1_base =
+      a.w.scales + (static_cast<std::uint64_t>(rg1) * a.w.scale_row_bytes);
+  const std::uint8_t* const zg0_base =
+      has_zp_buf ? (a.w.biases + (static_cast<std::uint64_t>(rg0) * zero_row)) : nullptr;
+  const std::uint8_t* const zg1_base =
+      has_zp_buf ? (a.w.biases + (static_cast<std::uint64_t>(rg1) * zero_row)) : nullptr;
+
+  const std::uint8_t* const wu0_base =
+      a.w2.data + (static_cast<std::uint64_t>(ru0) * a.w2.row_bytes);
+  const std::uint8_t* const wu1_base =
+      a.w2.data + (static_cast<std::uint64_t>(ru1) * a.w2.row_bytes);
+  const std::uint8_t* const su0_base =
+      a.w2.scales + (static_cast<std::uint64_t>(ru0) * a.w2.scale_row_bytes);
+  const std::uint8_t* const su1_base =
+      a.w2.scales + (static_cast<std::uint64_t>(ru1) * a.w2.scale_row_bytes);
+  const std::uint8_t* const zu0_base =
+      has_zp_buf ? (a.w2.biases + (static_cast<std::uint64_t>(ru0) * zero_row)) : nullptr;
+  const std::uint8_t* const zu1_base =
+      has_zp_buf ? (a.w2.biases + (static_cast<std::uint64_t>(ru1) * zero_row)) : nullptr;
+
+  const auto decode_scale = [&](std::uint32_t sb) -> float {
+    return f16_scale ? __half2float(__ushort_as_half(static_cast<unsigned short>(sb)))
+                     : __uint_as_float(sb << 16U);
+  };
+
+  const auto load_x_one = [&](int stage, std::uint32_t xin, const float* x_ptr, std::uint32_t k0) {
+    constexpr std::uint32_t kGroups8 = kKIter / 8U;
+    const std::uint32_t total = a.rows * kGroups8;
+    for (std::uint32_t idx = threadIdx.x; idx < total; idx += kThreads) {
+      const std::uint32_t m = idx / kGroups8;
+      const std::uint32_t g8 = idx - (m * kGroups8);
+      const float* const xp =
+          x_ptr + (static_cast<std::uint64_t>(m) * a.x_stride) + k0 + (g8 * 8U);
+      const float4 va = *reinterpret_cast<const float4*>(xp);
+      const float4 vb = *reinterpret_cast<const float4*>(xp + 4U);
+      std::uint32_t* const dst = &x_smem[stage][xin][m][g8 * 4U];
+      dst[0] = AffineZpPack2<T>(va.x, vb.x);
+      dst[1] = AffineZpPack2<T>(va.y, vb.y);
+      dst[2] = AffineZpPack2<T>(va.z, vb.z);
+      dst[3] = AffineZpPack2<T>(va.w, vb.w);
+    }
+  };
+
+  const auto load_x = [&](int stage, std::uint32_t k0) {
+    load_x_one(stage, 0U, a.x, k0);
+    if constexpr (kDistinctX) {
+      load_x_one(stage, 1U, a.x2, k0);
+    }
+  };
+
+  const auto load_mat = [&](std::uint32_t k0, const std::uint8_t* wb0, const std::uint8_t* wb1,
+                            const std::uint8_t* sb0, const std::uint8_t* sb1,
+                            const std::uint8_t* zb0, const std::uint8_t* zb1, uint4 (&w0)[2],
+                            uint4 (&w1)[2], float (&sc0)[2], float (&sc1)[2],
+                            std::uint32_t (&c0)[2], std::uint32_t (&c1)[2]) {
+#pragma unroll
+    for (int st = 0; st < 2; ++st) {
+      const std::uint32_t ks = k0 + (static_cast<std::uint32_t>(st) * 128U);
+      const std::uint64_t off =
+          (static_cast<std::uint64_t>(ks) >> 1U) + (static_cast<std::uint64_t>(q) << 4U);
+      w0[st] = __ldg(reinterpret_cast<const uint4*>(wb0 + off));
+      w1[st] = __ldg(reinterpret_cast<const uint4*>(wb1 + off));
+      const std::uint32_t grp = ks >> 7U;
+      sc0[st] = decode_scale(__ldg(reinterpret_cast<const std::uint16_t*>(sb0) + grp));
+      sc1[st] = decode_scale(__ldg(reinterpret_cast<const std::uint16_t*>(sb1) + grp));
+      if (has_zp_buf) {
+        const std::uint32_t z0 = __ldg(zb0 + (grp >> 1U));
+        const std::uint32_t z1 = __ldg(zb1 + (grp >> 1U));
+        const std::uint32_t zp0 = (grp & 1U) != 0U ? ((z0 >> 4U) & 15U) : (z0 & 15U);
+        const std::uint32_t zp1 = (grp & 1U) != 0U ? ((z1 >> 4U) & 15U) : (z1 & 15U);
+        c0[st] = Element2<T>::kMagic | zp0 | (zp0 << 16U);
+        c1[st] = Element2<T>::kMagic | zp1 | (zp1 << 16U);
+      } else {
+        constexpr std::uint32_t kSymCentre = Element2<T>::kMagic | 8U | (8U << 16U);
+        c0[st] = kSymCentre;
+        c1[st] = kSymCentre;
+      }
+    }
+  };
+
+  const auto run_mat = [&](int cur, std::uint32_t xin, const uint4 (&w0)[2], const uint4 (&w1)[2],
+                           const float (&sc0)[2], const float (&sc1)[2],
+                           const std::uint32_t (&c0)[2], const std::uint32_t (&c1)[2],
+                           float (&acc)[4]) {
+#pragma unroll
+    for (int st = 0; st < 2; ++st) {
+      float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        {
+          const std::uint32_t u0 = __shfl_sync(0xFFFFFFFFU, w0[st].x, h, 4);
+          const std::uint32_t u1 = __shfl_sync(0xFFFFFFFFU, w0[st].y, h, 4);
+          const std::uint32_t v0 = __shfl_sync(0xFFFFFFFFU, w1[st].x, h, 4);
+          const std::uint32_t v1 = __shfl_sync(0xFFFFFFFFU, w1[st].y, h, 4);
+          const std::uint32_t af[4] = {
+              CodePair<T>(u0, static_cast<int>(q), c0[st]),
+              CodePair<T>(v0, static_cast<int>(q), c1[st]),
+              CodePair<T>(u1, static_cast<int>(q), c0[st]),
+              CodePair<T>(v1, static_cast<int>(q), c1[st])};
+          const std::uint32_t xoff =
+              (static_cast<std::uint32_t>(st) * 64U) + (static_cast<std::uint32_t>(h) * 16U) + q;
+          const std::uint32_t xb0 = (g < a.rows) ? x_smem[cur][xin][g][xoff] : 0U;
+          const std::uint32_t xb1 = (g < a.rows) ? x_smem[cur][xin][g][xoff + 4U] : 0U;
+          Mma<T>(part, af, xb0, xb1);
+        }
+        {
+          const std::uint32_t u0 = __shfl_sync(0xFFFFFFFFU, w0[st].z, h, 4);
+          const std::uint32_t u1 = __shfl_sync(0xFFFFFFFFU, w0[st].w, h, 4);
+          const std::uint32_t v0 = __shfl_sync(0xFFFFFFFFU, w1[st].z, h, 4);
+          const std::uint32_t v1 = __shfl_sync(0xFFFFFFFFU, w1[st].w, h, 4);
+          const std::uint32_t af[4] = {
+              CodePair<T>(u0, static_cast<int>(q), c0[st]),
+              CodePair<T>(v0, static_cast<int>(q), c1[st]),
+              CodePair<T>(u1, static_cast<int>(q), c0[st]),
+              CodePair<T>(v1, static_cast<int>(q), c1[st])};
+          const std::uint32_t xoff = (static_cast<std::uint32_t>(st) * 64U) +
+                                     (static_cast<std::uint32_t>(h) * 16U) + 8U + q;
+          const std::uint32_t xb0 = (g < a.rows) ? x_smem[cur][xin][g][xoff] : 0U;
+          const std::uint32_t xb1 = (g < a.rows) ? x_smem[cur][xin][g][xoff + 4U] : 0U;
+          Mma<T>(part, af, xb0, xb1);
+        }
+      }
+      acc[0] = fmaf(sc0[st], part[0], acc[0]);
+      acc[1] = fmaf(sc0[st], part[1], acc[1]);
+      acc[2] = fmaf(sc1[st], part[2], acc[2]);
+      acc[3] = fmaf(sc1[st], part[3], acc[3]);
+    }
+  };
+
+  const std::uint32_t num_iters = a.w.k / kKIter;
+  float acc_g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc_u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  uint4 w0_a[2];
+  uint4 w1_a[2];
+  float sc0_a[2];
+  float sc1_a[2];
+  std::uint32_t c0_a[2];
+  std::uint32_t c1_a[2];
+
+  load_mat(0U, wg0_base, wg1_base, sg0_base, sg1_base, zg0_base, zg1_base, w0_a, w1_a, sc0_a, sc1_a,
+           c0_a, c1_a);
+  load_x(0, 0U);
+  __syncthreads();
+
+  for (std::uint32_t iter = 0U; iter < num_iters; ++iter) {
+    const int cur = static_cast<int>(iter & 1U);
+    const int nxt = cur ^ 1;
+    uint4 w0_b[2];
+    uint4 w1_b[2];
+    float sc0_b[2];
+    float sc1_b[2];
+    std::uint32_t c0_b[2];
+    std::uint32_t c1_b[2];
+
+    load_mat(iter * kKIter, wu0_base, wu1_base, su0_base, su1_base, zu0_base, zu1_base, w0_b, w1_b,
+             sc0_b, sc1_b, c0_b, c1_b);
+    run_mat(cur, 0U, w0_a, w1_a, sc0_a, sc1_a, c0_a, c1_a, acc_g);
+
+    if (iter + 1U < num_iters) {
+      load_mat((iter + 1U) * kKIter, wg0_base, wg1_base, sg0_base, sg1_base, zg0_base, zg1_base,
+               w0_a, w1_a, sc0_a, sc1_a, c0_a, c1_a);
+      load_x(nxt, (iter + 1U) * kKIter);
+    }
+    run_mat(cur, kDistinctX ? 1U : 0U, w0_b, w1_b, sc0_b, sc1_b, c0_b, c1_b, acc_u);
+    if (iter + 1U < num_iters) {
+      __syncthreads();
+    }
+  }
+  DecodePdlLc();
+
+  const std::uint32_t m0 = 2U * q;
+  const std::uint32_t m1 = m0 + 1U;
+  const auto store_glu = [&](std::uint32_t out_idx, float g0, float g1, float u0, float u1) {
+    if (out_idx >= a.outputs) return;
+    const float rsg = RowScale(a.w, a.first + out_idx);
+    const float rsu = RowScale(a.w2, a.first2 + out_idx);
+    if (m0 < a.rows) {
+      a.y[(static_cast<std::uint64_t>(m0) * a.y_stride) + out_idx] =
+          Glu(a.glu, g0 * rsg, u0 * rsu, a.limit, a.up_limit);
+    }
+    if (m1 < a.rows) {
+      a.y[(static_cast<std::uint64_t>(m1) * a.y_stride) + out_idx] =
+          Glu(a.glu, g1 * rsg, u1 * rsu, a.limit, a.up_limit);
+    }
+  };
+  store_glu(n0 + g, acc_g[0], acc_g[1], acc_u[0], acc_u[1]);
+  store_glu(n0 + g + 8U, acc_g[2], acc_g[3], acc_u[2], acc_u[3]);
+#else
+  (void)a;
+#endif
+}
+
+template <class T, std::uint32_t kWarps, bool kMultiX>
+__global__ void __launch_bounds__(kWarps * 32U, 4)
+    AffineZpMmaMulti256Kernel(const MultiArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr std::uint32_t kThreads = kWarps * 32U;
+  constexpr std::uint32_t kTileOut = kWarps * 16U;
+  constexpr std::uint32_t kKIter = 256U;
+  constexpr std::uint32_t kXStride = (kKIter / 2U) + 2U;
+  __shared__ std::uint32_t x_smem[2][8][kXStride];
+
+  std::uint32_t tile_off[kMaxMultiProjs + 1];
+  tile_off[0] = 0U;
+#pragma unroll
+  for (std::uint32_t i = 0U; i < kMaxMultiProjs; ++i) {
+    tile_off[i + 1] =
+        tile_off[i] + (i < a.num_projs ? ((a.outputs[i] + kTileOut - 1U) / kTileOut) : 0U);
+  }
+  const std::uint32_t tile_n = blockIdx.x;
+  if (tile_n >= tile_off[a.num_projs]) return;
+
+  DecodePdlSync();
+  std::uint32_t proj = 0U;
+#pragma unroll
+  for (std::uint32_t i = 1U; i < kMaxMultiProjs; ++i) {
+    if (i < a.num_projs && tile_n >= tile_off[i]) proj = i;
+  }
+
+  const Operand p = a.w[proj];
+  const std::uint32_t first = a.first[proj];
+  const std::uint32_t outputs = a.outputs[proj];
+  float* const y_base = a.y[proj];
+  const std::uint64_t y_stride = a.y_stride[proj];
+  const float* const x_proj =
+      kMultiX ? (a.x + (static_cast<std::uint64_t>(a.order_idx[proj]) * a.rows * p.k)) : a.x;
+
+  const std::uint32_t warp = threadIdx.x >> 5U;
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t g = lane >> 2U;
+  const std::uint32_t q = lane & 3U;
+
+  const std::uint32_t n0 = ((tile_n - tile_off[proj]) * kTileOut) + (warp * 16U);
+  const std::uint32_t max_o = outputs - 1U;
+  const std::uint32_t r0 = first + min(n0 + g, max_o);
+  const std::uint32_t r1 = first + min(n0 + g + 8U, max_o);
+
+  const std::uint8_t* const w0_base = p.data + (static_cast<std::uint64_t>(r0) * p.row_bytes);
+  const std::uint8_t* const w1_base = p.data + (static_cast<std::uint64_t>(r1) * p.row_bytes);
+  const std::uint8_t* const s0_base =
+      p.scales + (static_cast<std::uint64_t>(r0) * p.scale_row_bytes);
+  const std::uint8_t* const s1_base =
+      p.scales + (static_cast<std::uint64_t>(r1) * p.scale_row_bytes);
+  const bool has_zp_buf = (p.biases != nullptr);
+  const std::uint64_t zero_row =
+      has_zp_buf ? (((static_cast<std::uint64_t>(p.k >> 7U) * 4U) + 7U) / 8U) : 0U;
+  const std::uint8_t* const z0_base =
+      has_zp_buf ? (p.biases + (static_cast<std::uint64_t>(r0) * zero_row)) : nullptr;
+  const std::uint8_t* const z1_base =
+      has_zp_buf ? (p.biases + (static_cast<std::uint64_t>(r1) * zero_row)) : nullptr;
+  const bool f16_scale = (p.scale_type & kAffineScaleElement) == 1U;
+
+  const auto decode_scale = [&](std::uint32_t sb) -> float {
+    return f16_scale ? __half2float(__ushort_as_half(static_cast<unsigned short>(sb)))
+                     : __uint_as_float(sb << 16U);
+  };
+
+  const auto load_x = [&](int stage, std::uint32_t k0) {
+    constexpr std::uint32_t kGroups8 = kKIter / 8U;
+    const std::uint32_t total = a.rows * kGroups8;
+    for (std::uint32_t idx = threadIdx.x; idx < total; idx += kThreads) {
+      const std::uint32_t m = idx / kGroups8;
+      const std::uint32_t g8 = idx - (m * kGroups8);
+      const float* const xp =
+          x_proj + (static_cast<std::uint64_t>(m) * a.x_stride) + k0 + (g8 * 8U);
+      const float4 va = *reinterpret_cast<const float4*>(xp);
+      const float4 vb = *reinterpret_cast<const float4*>(xp + 4U);
+      std::uint32_t* const dst = &x_smem[stage][m][g8 * 4U];
+      dst[0] = AffineZpPack2<T>(va.x, vb.x);
+      dst[1] = AffineZpPack2<T>(va.y, vb.y);
+      dst[2] = AffineZpPack2<T>(va.z, vb.z);
+      dst[3] = AffineZpPack2<T>(va.w, vb.w);
+    }
+  };
+
+  const auto load_w = [&](std::uint32_t k0, uint4 (&w0)[2], uint4 (&w1)[2], float (&sc0)[2],
+                          float (&sc1)[2], std::uint32_t (&c0)[2], std::uint32_t (&c1)[2]) {
+#pragma unroll
+    for (int st = 0; st < 2; ++st) {
+      const std::uint32_t ks = k0 + (static_cast<std::uint32_t>(st) * 128U);
+      const std::uint64_t off =
+          (static_cast<std::uint64_t>(ks) >> 1U) + (static_cast<std::uint64_t>(q) << 4U);
+      w0[st] = __ldg(reinterpret_cast<const uint4*>(w0_base + off));
+      w1[st] = __ldg(reinterpret_cast<const uint4*>(w1_base + off));
+      const std::uint32_t grp = ks >> 7U;
+      sc0[st] = decode_scale(__ldg(reinterpret_cast<const std::uint16_t*>(s0_base) + grp));
+      sc1[st] = decode_scale(__ldg(reinterpret_cast<const std::uint16_t*>(s1_base) + grp));
+      if (has_zp_buf) {
+        const std::uint32_t zb0 = __ldg(z0_base + (grp >> 1U));
+        const std::uint32_t zb1 = __ldg(z1_base + (grp >> 1U));
+        const std::uint32_t zp0 = (grp & 1U) != 0U ? ((zb0 >> 4U) & 15U) : (zb0 & 15U);
+        const std::uint32_t zp1 = (grp & 1U) != 0U ? ((zb1 >> 4U) & 15U) : (zb1 & 15U);
+        c0[st] = Element2<T>::kMagic | zp0 | (zp0 << 16U);
+        c1[st] = Element2<T>::kMagic | zp1 | (zp1 << 16U);
+      } else {
+        constexpr std::uint32_t kSymCentre = Element2<T>::kMagic | 8U | (8U << 16U);
+        c0[st] = kSymCentre;
+        c1[st] = kSymCentre;
+      }
+    }
+  };
+
+  const std::uint32_t num_iters = p.k / kKIter;
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  uint4 w0_cur[2];
+  uint4 w1_cur[2];
+  float sc0_cur[2];
+  float sc1_cur[2];
+  std::uint32_t c0_cur[2];
+  std::uint32_t c1_cur[2];
+
+  load_w(0U, w0_cur, w1_cur, sc0_cur, sc1_cur, c0_cur, c1_cur);
+  load_x(0, 0U);
+  __syncthreads();
+
+  for (std::uint32_t iter = 0U; iter < num_iters; ++iter) {
+    const int cur = static_cast<int>(iter & 1U);
+    const int nxt = cur ^ 1;
+    uint4 w0_nxt[2];
+    uint4 w1_nxt[2];
+    float sc0_nxt[2];
+    float sc1_nxt[2];
+    std::uint32_t c0_nxt[2];
+    std::uint32_t c1_nxt[2];
+    if (iter + 1U < num_iters) {
+      load_w((iter + 1U) * kKIter, w0_nxt, w1_nxt, sc0_nxt, sc1_nxt, c0_nxt, c1_nxt);
+      load_x(nxt, (iter + 1U) * kKIter);
+    }
+
+#pragma unroll
+    for (int st = 0; st < 2; ++st) {
+      float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        {
+          const std::uint32_t u0 = __shfl_sync(0xFFFFFFFFU, w0_cur[st].x, h, 4);
+          const std::uint32_t u1 = __shfl_sync(0xFFFFFFFFU, w0_cur[st].y, h, 4);
+          const std::uint32_t v0 = __shfl_sync(0xFFFFFFFFU, w1_cur[st].x, h, 4);
+          const std::uint32_t v1 = __shfl_sync(0xFFFFFFFFU, w1_cur[st].y, h, 4);
+          const std::uint32_t af[4] = {
+              CodePair<T>(u0, static_cast<int>(q), c0_cur[st]),
+              CodePair<T>(v0, static_cast<int>(q), c1_cur[st]),
+              CodePair<T>(u1, static_cast<int>(q), c0_cur[st]),
+              CodePair<T>(v1, static_cast<int>(q), c1_cur[st])};
+          const std::uint32_t xoff =
+              (static_cast<std::uint32_t>(st) * 64U) + (static_cast<std::uint32_t>(h) * 16U) + q;
+          const std::uint32_t xb0 = (g < a.rows) ? x_smem[cur][g][xoff] : 0U;
+          const std::uint32_t xb1 = (g < a.rows) ? x_smem[cur][g][xoff + 4U] : 0U;
+          Mma<T>(part, af, xb0, xb1);
+        }
+        {
+          const std::uint32_t u0 = __shfl_sync(0xFFFFFFFFU, w0_cur[st].z, h, 4);
+          const std::uint32_t u1 = __shfl_sync(0xFFFFFFFFU, w0_cur[st].w, h, 4);
+          const std::uint32_t v0 = __shfl_sync(0xFFFFFFFFU, w1_cur[st].z, h, 4);
+          const std::uint32_t v1 = __shfl_sync(0xFFFFFFFFU, w1_cur[st].w, h, 4);
+          const std::uint32_t af[4] = {
+              CodePair<T>(u0, static_cast<int>(q), c0_cur[st]),
+              CodePair<T>(v0, static_cast<int>(q), c1_cur[st]),
+              CodePair<T>(u1, static_cast<int>(q), c0_cur[st]),
+              CodePair<T>(v1, static_cast<int>(q), c1_cur[st])};
+          const std::uint32_t xoff = (static_cast<std::uint32_t>(st) * 64U) +
+                                     (static_cast<std::uint32_t>(h) * 16U) + 8U + q;
+          const std::uint32_t xb0 = (g < a.rows) ? x_smem[cur][g][xoff] : 0U;
+          const std::uint32_t xb1 = (g < a.rows) ? x_smem[cur][g][xoff + 4U] : 0U;
+          Mma<T>(part, af, xb0, xb1);
+        }
+      }
+      acc[0] = fmaf(sc0_cur[st], part[0], acc[0]);
+      acc[1] = fmaf(sc0_cur[st], part[1], acc[1]);
+      acc[2] = fmaf(sc1_cur[st], part[2], acc[2]);
+      acc[3] = fmaf(sc1_cur[st], part[3], acc[3]);
+    }
+
+    if (iter + 1U < num_iters) {
+      __syncthreads();
+#pragma unroll
+      for (int st = 0; st < 2; ++st) {
+        w0_cur[st] = w0_nxt[st];
+        w1_cur[st] = w1_nxt[st];
+        sc0_cur[st] = sc0_nxt[st];
+        sc1_cur[st] = sc1_nxt[st];
+        c0_cur[st] = c0_nxt[st];
+        c1_cur[st] = c1_nxt[st];
+      }
+    }
+  }
+  DecodePdlLc();
+
+  const std::uint32_t m0 = 2U * q;
+  const std::uint32_t m1 = m0 + 1U;
+  if (n0 + g < outputs) {
+    const float rs = RowScale(p, first + n0 + g);
+    if (m0 < a.rows) y_base[(static_cast<std::uint64_t>(m0) * y_stride) + n0 + g] = acc[0] * rs;
+    if (m1 < a.rows) y_base[(static_cast<std::uint64_t>(m1) * y_stride) + n0 + g] = acc[1] * rs;
+  }
+  if (n0 + g + 8U < outputs) {
+    const float rs = RowScale(p, first + n0 + g + 8U);
+    if (m0 < a.rows) {
+      y_base[(static_cast<std::uint64_t>(m0) * y_stride) + n0 + g + 8U] = acc[2] * rs;
+    }
+    if (m1 < a.rows) {
+      y_base[(static_cast<std::uint64_t>(m1) * y_stride) + n0 + g + 8U] = acc[3] * rs;
+    }
+  }
+#else
+  (void)a;
+#endif
+}
+
+bool AffineZpMma256WeightFits(const Operand& w) {
+  const std::uint8_t elem = w.scale_type & kAffineScaleElement;
+  return w.bits == 4U && (w.scale_type & kAffineZeroPoint) != 0U && w.group == 128U &&
+         (elem == 1U || elem == 2U) && w.k >= 256U && (w.k % 256U) == 0U &&
+         (reinterpret_cast<std::uintptr_t>(w.data) & 15U) == 0U && (w.row_bytes & 15U) == 0U;
+}
+
+template <bool kGlu>
+bool TryLaunchAffineZpMmaSmallM(const Args& a, Stream stream) {
+  const AffineDevice device = AffineDeviceOf();
+  const bool permuted = (a.order != nullptr);
+  if (device.arch < 80 || device.arch >= 90 || !device.mma || a.rows < 2U || a.rows > 8U ||
+      a.vector_path != VectorPath::kAutoRows || a.outputs == 0U || a.vector_split != 0U ||
+      a.vector_cluster != 0U || a.vector_input != 0U || a.vector_mtile != 0U || a.x == nullptr ||
+      !AffineZpMma256WeightFits(a.w) || AffineCodes<kGlu>(a) < (2ULL << 20U)) {
+    return false;
+  }
+  if (permuted) {
+    if (a.gather_scratch == nullptr ||
+        (reinterpret_cast<std::uintptr_t>(a.gather_scratch) & 15U) != 0U) {
+      return false;
+    }
+  } else {
+    if ((reinterpret_cast<std::uintptr_t>(a.x) & 15U) != 0U || (a.x_stride & 3U) != 0U) {
+      return false;
+    }
+  }
+  bool distinct_x = false;
+  if constexpr (kGlu) {
+    if (!AffineZpMma256WeightFits(a.w2) || a.w2.k != a.w.k ||
+        a.w2.scale_type != a.w.scale_type || (a.w2.biases != nullptr) != (a.w.biases != nullptr) ||
+        (a.x2 != nullptr && a.x2 != a.x)) {
+      return false;
+    }
+    if (!permuted) {
+      if (a.order2 != nullptr) return false;
+    } else if (a.order2 != nullptr && a.order2 != a.order) {
+      distinct_x = true;
+    }
+  }
+  Args mat = a;
+  if (permuted) {
+    if (auto ok = MaterializePermutedInput<kGlu>(mat, stream); !ok) return false;
+  }
+  const auto sms = static_cast<std::uint32_t>(std::max(device.sms, 1));
+  auto* const s = static_cast<cudaStream_t>(stream);
+  const bool f16_tiles = (mat.w.scale_type & kAffineF16Tiles) != 0U;
+  const std::uint32_t n_tiles = Blocks(mat.outputs, 64U);
+  if constexpr (kGlu) {
+    if (f16_tiles) {
+      return distinct_x
+                 ? AffineLaunch<128U>(AffineZpMmaGlu256Kernel<__half, true>, dim3(n_tiles), 0U, s,
+                                      1U, mat)
+                 : AffineLaunch<128U>(AffineZpMmaGlu256Kernel<__half, false>, dim3(n_tiles), 0U, s,
+                                      1U, mat);
+    }
+    return distinct_x
+               ? AffineLaunch<128U>(AffineZpMmaGlu256Kernel<__nv_bfloat16, true>, dim3(n_tiles),
+                                    0U, s, 1U, mat)
+               : AffineLaunch<128U>(AffineZpMmaGlu256Kernel<__nv_bfloat16, false>, dim3(n_tiles),
+                                    0U, s, 1U, mat);
+  } else {
+    std::uint32_t split_k = 1U;
+    const std::uint32_t total_iters = mat.w.k / 256U;
+    if (n_tiles < 3U * sms && mat.prepared != nullptr && total_iters >= 4U) {
+      std::uint32_t want = ((4U * sms) + n_tiles - 1U) / n_tiles;
+      want = std::min(want, std::min(8U, total_iters / 2U));
+      const std::uint64_t one_slice =
+          static_cast<std::uint64_t>(mat.rows) * mat.outputs * sizeof(float);
+      if (one_slice > 0U) {
+        const std::uint64_t max_sp = mat.prepared_bytes / one_slice;
+        want = static_cast<std::uint32_t>(std::min<std::uint64_t>(want, max_sp));
+      } else {
+        want = 1U;
+      }
+      if (want >= 2U) split_k = want;
+    }
+    auto* const partials = (split_k > 1U) ? static_cast<float*>(mat.prepared) : nullptr;
+    const bool ok = f16_tiles ? AffineLaunch<128U>(AffineZpMma256Kernel<__half>,
+                                                   dim3(n_tiles, split_k), 0U, s, 1U, mat, partials,
+                                                   split_k)
+                              : AffineLaunch<128U>(AffineZpMma256Kernel<__nv_bfloat16>,
+                                                   dim3(n_tiles, split_k), 0U, s, 1U, mat, partials,
+                                                   split_k);
+    if (!ok) return false;
+    if (split_k > 1U) {
+      const std::uint32_t red_blocks = Blocks(mat.rows * mat.outputs, 256U);
+      return AffineLaunch<256U>(AffineZpMmaReduceKernel, dim3(red_blocks), 0U, s, 1U, mat, partials,
+                                split_k);
+    }
+    return true;
+  }
+}
+
+bool TryLaunchAffineZpMmaMulti(const MultiArgs& a, const AffineDevice& device, cudaStream_t s) {
+  if (device.arch < 80 || device.arch >= 90 || !device.mma || a.rows < 2U || a.rows > 8U ||
+      a.x == nullptr) {
+    return false;
+  }
+  if (!a.permuted &&
+      ((reinterpret_cast<std::uintptr_t>(a.x) & 15U) != 0U || (a.x_stride & 3U) != 0U)) {
+    return false;
+  }
+  std::uint64_t total_codes = 0U;
+  for (std::uint32_t i = 0U; i < a.num_projs; ++i) {
+    if (!AffineZpMma256WeightFits(a.w[i]) || a.w[i].k != a.w[0].k ||
+        a.w[i].scale_type != a.w[0].scale_type ||
+        (a.w[i].biases != nullptr) != (a.w[0].biases != nullptr) || a.outputs[i] == 0U) {
+      return false;
+    }
+    if (a.permuted && a.w[i].input_order == nullptr) return false;
+    total_codes += (static_cast<std::uint64_t>(a.outputs[i]) * a.w[0].k) / 2U;
+  }
+  if (total_codes < (2ULL << 20U)) return false;
+  MultiArgs mat = a;
+  bool multi_x = false;
+  if (a.permuted) {
+    if (a.num_orders == 0U || a.num_orders > kMaxMultiProjs) return false;
+    for (std::uint32_t i = 0U; i < a.num_projs; ++i) {
+      if (a.w[i].input_order == nullptr || a.order_idx[i] >= a.num_orders) return false;
+    }
+    const std::uint64_t row_elems = static_cast<std::uint64_t>(a.rows) * a.w[0].k;
+    if (a.num_orders == 1U) {
+      if (a.gather_scratch == nullptr ||
+          (reinterpret_cast<std::uintptr_t>(a.gather_scratch) & 15U) != 0U) {
+        return false;
+      }
+      if (auto ok = LaunchGatherColumns({.order = a.w[0].input_order,
+                                         .k = a.w[0].k,
+                                         .x = a.x,
+                                         .rows = a.rows,
+                                         .x_stride = a.x_stride,
+                                         .out = a.gather_scratch},
+                                        s);
+          !ok) {
+        return false;
+      }
+      mat.x = a.gather_scratch;
+      mat.x_stride = a.w[0].k;
+      mat.permuted = false;
+    } else {
+      const std::uint64_t need_bytes =
+          static_cast<std::uint64_t>(a.num_orders) * row_elems * sizeof(float);
+      if (a.prepared == nullptr || a.prepared_bytes < need_bytes ||
+          (reinterpret_cast<std::uintptr_t>(a.prepared) & 15U) != 0U) {
+        return false;
+      }
+      auto* const dst_base = static_cast<float*>(a.prepared);
+      bool done[kMaxMultiProjs] = {};
+      for (std::uint32_t i = 0U; i < a.num_projs; ++i) {
+        const std::uint32_t u = a.order_idx[i];
+        if (done[u]) continue;
+        done[u] = true;
+        if (auto ok = LaunchGatherColumns({.order = a.w[i].input_order,
+                                           .k = a.w[0].k,
+                                           .x = a.x,
+                                           .rows = a.rows,
+                                           .x_stride = a.x_stride,
+                                           .out = dst_base + (u * row_elems)},
+                                          s);
+            !ok) {
+          return false;
+        }
+      }
+      mat.x = dst_base;
+      mat.x_stride = a.w[0].k;
+      mat.permuted = false;
+      multi_x = true;
+    }
+  }
+  const auto sms = static_cast<std::uint32_t>(std::max(device.sms, 1));
+  const bool f16_tiles = (mat.w[0].scale_type & kAffineF16Tiles) != 0U;
+  auto count_tiles = [&](std::uint32_t tile_out) {
+    std::uint32_t total = 0U;
+    for (std::uint32_t i = 0U; i < mat.num_projs; ++i) {
+      total += (mat.outputs[i] + tile_out - 1U) / tile_out;
+    }
+    return total;
+  };
+  const std::uint32_t t2 = count_tiles(32U);
+  if (t2 >= 2U * sms) {
+    if (f16_tiles) {
+      return multi_x ? AffineLaunch<64U>(AffineZpMmaMulti256Kernel<__half, 2U, true>, dim3(t2), 0U,
+                                         s, 1U, mat)
+                     : AffineLaunch<64U>(AffineZpMmaMulti256Kernel<__half, 2U, false>, dim3(t2), 0U,
+                                         s, 1U, mat);
+    }
+    return multi_x ? AffineLaunch<64U>(AffineZpMmaMulti256Kernel<__nv_bfloat16, 2U, true>, dim3(t2),
+                                       0U, s, 1U, mat)
+                   : AffineLaunch<64U>(AffineZpMmaMulti256Kernel<__nv_bfloat16, 2U, false>,
+                                       dim3(t2), 0U, s, 1U, mat);
+  }
+  const std::uint32_t t1 = count_tiles(16U);
+  if (f16_tiles) {
+    return multi_x ? AffineLaunch<32U>(AffineZpMmaMulti256Kernel<__half, 1U, true>, dim3(t1), 0U, s,
+                                       1U, mat)
+                   : AffineLaunch<32U>(AffineZpMmaMulti256Kernel<__half, 1U, false>, dim3(t1), 0U,
+                                       s, 1U, mat);
+  }
+  return multi_x ? AffineLaunch<32U>(AffineZpMmaMulti256Kernel<__nv_bfloat16, 1U, true>, dim3(t1),
+                                     0U, s, 1U, mat)
+                 : AffineLaunch<32U>(AffineZpMmaMulti256Kernel<__nv_bfloat16, 1U, false>, dim3(t1),
+                                     0U, s, 1U, mat);
 }
 
 __device__ __forceinline__ float AffineSum8Bf16(uint4 v) {
@@ -7064,8 +8001,9 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
                    : LaunchAffineBf16IoVec<false, false>(a, s);
     }
   }
-  if (TryLaunchAffineBf16OffsetM1<kGlu>(a, stream) || TryLaunchAffineZpVec128<kGlu>(a, stream) ||
-      TryLaunchAffineBf16OffsetMn<kGlu>(a, stream) || TryLaunchAffineQmmSmallM<kGlu>(a, stream)) {
+  if (TryLaunchAffineBf16OffsetM1<kGlu>(a, stream) || TryLaunchAffineZpMmaSmallM<kGlu>(a, stream) ||
+      TryLaunchAffineZpVec128<kGlu>(a, stream) || TryLaunchAffineBf16OffsetMn<kGlu>(a, stream) ||
+      TryLaunchAffineQmmSmallM<kGlu>(a, stream)) {
     return Launched(kGlu ? "llmp.decode.vector_glu" : "llmp.decode.vector");
   }
   const std::uint32_t groups = AffineGroupsPerChunk(a.w);  // a chunk's
@@ -7132,7 +8070,8 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
       persist_total_iters < static_cast<std::uint64_t>(persist_max_ctas) * 64U;
   // Single-part F16 input fast path for ordinary decode (.rows) on F16-activation
   // 4-bit zero-point affine weights (AWQ / F16 GPTQ, group >= 128) on sm_121
-  // and at rows >= 2 on sm_80..sm_89 (where M=1 takes AffineZpVec128Kernel).
+  // and as fallback for rows >= 2 on sm_80..sm_89 (where M=1 takes AffineZpVec128Kernel
+  // and M=2..8 g=128 takes AffineZpMma256Kernel).
   const bool f16_single_ok =
       a.vector_path == VectorPath::kAutoRows && a.vector_input == 0U && a.vector_mtile == 0U &&
       (device.arch == 121 || (device.arch >= 80 && a.rows >= 2U)) && device.mma && groups == 1U &&
@@ -13580,8 +14519,9 @@ bool TryLaunchAffineMultiGroup(const MultiArgs& a, const AffineDevice& device, c
   const bool x_ok =
       ma.permuted ? orders_ok
                   : (reinterpret_cast<std::uintptr_t>(ma.x) % 16U == 0 && (ma.x_stride % 4U) == 0U);
-  if (TryLaunchAffineBf16OffsetM1Multi(ma, s) || TryLaunchAffineZpVec128Multi(ma, device, s) ||
-      TryLaunchAffineBf16OffsetMnMulti(ma, s) || TryLaunchAffineQmmSmallMMulti(ma, device, s)) {
+  if (TryLaunchAffineBf16OffsetM1Multi(ma, s) || TryLaunchAffineZpMmaMulti(ma, device, s) ||
+      TryLaunchAffineZpVec128Multi(ma, device, s) || TryLaunchAffineBf16OffsetMnMulti(ma, s) ||
+      TryLaunchAffineQmmSmallMMulti(ma, device, s)) {
     return true;
   }
   if (device.arch == 121 && groups != 0U && device.mma && ma.rows >= 1U && x_ok) {
