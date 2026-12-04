@@ -400,6 +400,15 @@ and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
 - **D-142 qualification complete (`101 / 101`):** Zero `kSlower` and zero
   `kUnmeasured` entries across all four `src/runtime/approvals.cc` tables
   (including `qwen3.8-flash-next-mlx`), with zero quality regressions.
+- **Capability-gated dispatch (owner direction, 2026-12-04):** Replace hardcoded
+  architecture-number gates (`arch == 121`, `max_arch = 121`, `arch < 89`,
+  `arch < 90`, `arch == 86 || arch == 121`) with explicit queried
+  `DeviceCapabilities` / `execution::Feature` flags (`kF16Mma`, `kBf16Mma`,
+  `kInt8Mma`, `kHwFp8`, `kHwFp4`, `kClusters`, `kPdl`, `kTma`, plus `forbids`
+  for software fallback paths like `!kHwFp4` / `!kHwFp8`), keeping arch checks
+  only inside the single central probe so untested GPUs (RTX 4090 `sm_89`,
+  H100 `sm_90`, B200 `sm_100`, RTX 5090 `sm_120`) automatically inherit the
+  right fast paths.
 - **Clean verification across all hosts & presets:** Binary-wide
   `tools/pdl_audit.py` (`0` hazards, `0` warnings), `0` stack spills on hot
   kernels, `100%` green tests across `native`, `native-gpu`, `cpu`,
