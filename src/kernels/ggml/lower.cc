@@ -11730,7 +11730,8 @@ std::expected<std::vector<std::uint64_t>, KernelFailure> RebindTable(const Lower
   return table;
 }
 
-std::expected<void, KernelFailure> Rebind(LoweredStep& step, std::span<const std::uint64_t> table) {
+std::expected<void, KernelFailure> Rebind(LoweredStep& step, std::span<const std::uint64_t> table,
+                                          std::vector<const ggml_tensor*>* changed) {
   Rebinding& r = step.rebinding;
   if (!r.complete || step.measuring || !step.routing.empty() || !step.arena)
     return Refused("the step cannot be rebound");
@@ -11843,6 +11844,13 @@ std::expected<void, KernelFailure> Rebind(LoweredStep& step, std::span<const std
     if (r.uses[i] != nullptr)
       step.tensors[i].address =
           static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(r.uses[i]->data));
+  if (changed != nullptr) {
+    changed->clear();
+    for (const auto& [t, data] : before) {
+      if (t->data != data) changed->push_back(t);
+    }
+    std::ranges::sort(*changed);
+  }
   return {};
 }
 

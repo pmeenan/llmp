@@ -227,6 +227,20 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
   // The pool scratch against the launch's pools, then every implementation
   // bound.
   std::expected<void, StepFailure> Bind(StepLaunch& launch) override {
+    if (rebound_in_place_ && bound_.has_value() && *launch_ != nullptr && &launch == *launch_ &&
+        bound_generation_ == *generation_) {
+      if (owner_) {
+        if (auto ready = owner_->Ready(); !ready) {
+          rebound_in_place_ = false;
+          bound_.reset();
+          bound_generation_ = 0;
+          return std::unexpected(StepFailure{.detail = ready.error()});
+        }
+      }
+      rebound_in_place_ = false;
+      return {};
+    }
+    rebound_in_place_ = false;
     bound_.reset();
     bound_generation_ = 0;
     if (owner_) {
@@ -290,6 +304,10 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
     }
     bound_.emplace(std::move(*bound));
     bound_generation_ = *generation_;
+    bound_scratch_ = {context.workspace().base,
+                      scope ? scoped_base : context.scratch_size(0).value()};
+    bound_lane_ws_ = lane_ws;
+    bound_n_lanes_ = n_lanes;
     return {};
   }
 
@@ -302,12 +320,26 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
     if (!table) return std::unexpected(Failure(table.error()));
     return std::move(*table);
   }
-  // The descriptors move; the bound launches go with them (Bind again).
+  // The descriptors move; update only touched steps in place when already
+  // bound to the current launch, avoiding a full BoundGraph::BindImpl rebuild.
   std::expected<void, StepFailure> Rebind(std::span<const std::uint64_t> table) override {
     if (!rebindable())
       return std::unexpected(StepFailure{.detail = "the program is not rebindable"});
-    if (auto moved = ggml::Rebind(lowered_, table); !moved)
+    std::vector<const ggml_tensor*> changed;
+    const bool try_in_place =
+        bound_.has_value() && *launch_ != nullptr && bound_generation_ == *generation_;
+    if (auto moved = ggml::Rebind(lowered_, table, try_in_place ? &changed : nullptr); !moved)
       return std::unexpected(Failure(moved.error()));
+    if (try_in_place) {
+      if (auto ok = bound_->RebindSteps(
+              lowered_.plan, lowered_.selected, (*launch_)->selected(), bound_scratch_,
+              std::span(bound_lane_ws_).first(bound_n_lanes_), changed);
+          ok) {
+        rebound_in_place_ = true;
+        return {};
+      }
+    }
+    rebound_in_place_ = false;
     bound_.reset();
     bound_generation_ = 0;
     return {};
@@ -580,6 +612,10 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
   std::uint64_t launches_ = 0;
   std::uint64_t selected_host_ = 0;
   bool capturable_ = true;
+  bool rebound_in_place_ = false;
+  SelectedWorkspace bound_scratch_{};
+  std::array<SelectedWorkspace, kMaxLanes> bound_lane_ws_{};
+  std::uint32_t bound_n_lanes_ = 0;
   std::optional<BoundGraph> bound_;
 };
 

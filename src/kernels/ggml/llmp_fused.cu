@@ -5192,12 +5192,20 @@ __global__ void __launch_bounds__(256)
   if constexpr (kBf16) {
     auto* out4 = reinterpret_cast<uint2*>(dst) + row * n4;
     for (int i = static_cast<int>(threadIdx.x); i < n4; i += 256) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      __stcs(&out4[i], ToBf16x4(__ldcs(&in4[i])));
+#else
       out4[i] = ToBf16x4(in4[i]);
+#endif
     }
   } else {
     auto* out4 = reinterpret_cast<float4*>(dst) + row * n4;
     for (int i = static_cast<int>(threadIdx.x); i < n4; i += 256) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      __stcs(&out4[i], __ldcs(&in4[i]));
+#else
       out4[i] = in4[i];
+#endif
     }
   }
 }
@@ -5232,7 +5240,11 @@ __global__ void __launch_bounds__(256)
   const auto* in8 = reinterpret_cast<const uint4*>(segs.src[s]) + local_row * n8;
   auto* out8 = reinterpret_cast<uint4*>(dst) + row * n8;
   for (int i = static_cast<int>(threadIdx.x); i < n8; i += 256) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __stcs(&out8[i], __ldcs(&in8[i]));
+#else
     out8[i] = in8[i];
+#endif
   }
 }
 

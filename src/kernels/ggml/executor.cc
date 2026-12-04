@@ -705,6 +705,84 @@ std::expected<BoundGraph, KernelFailure> BoundGraph::BindImpl(
   return result;
 }
 
+std::expected<void, KernelFailure> BoundGraph::RebindSteps(
+    const GraphPlan& plan, std::span<const SelectedNode> selected, SelectedLaunch* native,
+    SelectedWorkspace scratch, std::span<const SelectedWorkspace> lane_workspaces,
+    std::span<const ggml_tensor* const> changed) {
+  if (steps_.size() != plan.steps.size()) {
+    return Rejected("rebind step count differs from bound graph");
+  }
+  if (changed.empty()) return {};
+  const auto touched = [&](const ggml_tensor* t) {
+    return t != nullptr && std::ranges::binary_search(changed, t);
+  };
+  for (std::size_t i = 0; i < steps_.size(); ++i) {
+    Step& step = steps_[i];
+    bool dirty = false;
+    for (const ggml_tensor* n : step.nodes) {
+      if (touched(n)) {
+        dirty = true;
+        break;
+      }
+      for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (touched(n->src[s])) {
+          dirty = true;
+          break;
+        }
+      }
+      if (dirty) break;
+    }
+    if (!dirty) {
+      for (const ggml_tensor* ew : step.extra_writes) {
+        if (touched(ew)) {
+          dirty = true;
+          break;
+        }
+      }
+    }
+    if (!dirty) continue;
+    if (std::holds_alternative<std::unique_ptr<BoundSelectedCall>>(step.kernel)) {
+      const PlanStep& planned = plan.steps[i];
+      const auto external = planned.nodes.size() == 1
+                                ? std::ranges::find(selected, planned.nodes[0],
+                                                    &SelectedNode::tensor)
+                                : selected.end();
+      if (external == selected.end() || native == nullptr ||
+          native->owner() != external->call->owner()) {
+        return Rejected("rebound selected-source call lost its binding");
+      }
+      SelectedWorkspace call_scratch = scratch;
+      if (planned.lane != 0) {
+        if (planned.lane <= lane_workspaces.size()) {
+          call_scratch = lane_workspaces[planned.lane - 1];
+        } else if (external->call->scratch_bytes() > 0) {
+          return Rejected("a selected-source call is on a lane without workspace");
+        } else {
+          call_scratch = {};
+        }
+      }
+      auto call = external->call->Bind(bound_.at(i), *native, call_scratch);
+      if (!call) return std::unexpected(call.error());
+      step.kernel = std::move(*call);
+      continue;
+    }
+    if (const auto* rms = std::get_if<RmsNormMulKernel>(&step.kernel)) {
+      if (auto checked = rms->Check(step.nodes[0], step.nodes[1]); !checked) {
+        return Rejected(std::format("step {} ({}): {}{}", i, rms->name(), checked.error().detail,
+                                    Describe(step.nodes)));
+      }
+      continue;
+    }
+    const auto& kernel = std::get<Kernel>(step.kernel);
+    std::vector<const ggml_tensor*> view(step.nodes.begin(), step.nodes.end());
+    if (auto checked = kernel.Check(view); !checked) {
+      return Rejected(std::format("step {} ({}): {}{}", i, kernel.name(), checked.error().detail,
+                                  Describe(step.nodes)));
+    }
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> BoundGraph::RunStep(LaunchContext& launch, std::size_t i) const {
   const Step& step = steps_[i];
   auto* observer = first_attention_observer.load();

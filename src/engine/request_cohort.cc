@@ -67,19 +67,24 @@ std::expected<RequestCohort::Closures, std::string> RequestCohort::Build(
 std::expected<RequestCohort::Closures, std::string> RequestCohort::Build(
     const catalog::Catalog& catalog, std::span<const ExtentId> shared,
     std::span<const std::vector<ExtentId>* const> slots, SlotMask protected_mask) const {
-  std::vector<ExtentId> all(shared.begin(), shared.end());
-  std::vector<ExtentId> active(shared.begin(), shared.end());
+  auto shared_closure = catalog.ClosureOfExtents(shared);
+  if (!shared_closure) {
+    return Error(std::format("a {} cohort closure is no longer cataloged", model_));
+  }
   std::vector<ExtentId> state;
+  std::vector<ExtentId> active_state;
+  bool all_protected = true;
   Closures out;
   for (std::size_t slot = 0; slot < slots.size() && slot < kSlots; ++slot) {
     if (slots[slot] == nullptr) {
       continue;
     }
     const std::vector<ExtentId>& live = *slots[slot];
-    all.insert(all.end(), live.begin(), live.end());
     state.insert(state.end(), live.begin(), live.end());
     if ((protected_mask & (SlotMask{1} << slot)) != 0) {
-      active.insert(active.end(), live.begin(), live.end());
+      active_state.insert(active_state.end(), live.begin(), live.end());
+    } else if (!live.empty()) {
+      all_protected = false;
     }
     auto fence = catalog.ClosureOfExtents(live);
     if (!fence) {
@@ -87,15 +92,59 @@ std::expected<RequestCohort::Closures, std::string> RequestCohort::Build(
     }
     out.slot_fences[slot] = std::move(*fence);
   }
-  auto everything = catalog.ClosureOfExtents(all);
   auto fence = catalog.ClosureOfExtents(state);
-  auto execution = catalog.ClosureOfExtents(active);
-  if (!everything || !fence || !execution) {
+  if (!fence) {
     return Error(std::format("a {} cohort closure is no longer cataloged", model_));
+  }
+  const auto merge = [&](const catalog::Closure& base,
+                         const catalog::Closure& extra) -> std::expected<catalog::Closure, std::string> {
+    if (extra.extents.empty()) return base;
+    catalog::Closure merged;
+    merged.extents.reserve(base.extents.size() + extra.extents.size());
+    merged.bytes_by_domain = base.bytes_by_domain;
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while (i < base.extents.size() && j < extra.extents.size()) {
+      if (base.extents[i].first < extra.extents[j].first) {
+        merged.extents.push_back(base.extents[i++]);
+      } else if (extra.extents[j].first < base.extents[i].first) {
+        const auto ext = extra.extents[j++];
+        merged.extents.push_back(ext);
+        const auto view = catalog.Describe(ext.first);
+        if (!view) return Error(std::format("a {} cohort closure is no longer cataloged", model_));
+        auto& bytes = merged.bytes_by_domain[view->descriptor.domain];
+        bytes = base::Bytes(bytes.value() + view->descriptor.size.value());
+      } else {
+        merged.extents.push_back(base.extents[i++]);
+        ++j;
+      }
+    }
+    while (i < base.extents.size()) merged.extents.push_back(base.extents[i++]);
+    while (j < extra.extents.size()) {
+      const auto ext = extra.extents[j++];
+      merged.extents.push_back(ext);
+      const auto view = catalog.Describe(ext.first);
+      if (!view) return Error(std::format("a {} cohort closure is no longer cataloged", model_));
+      auto& bytes = merged.bytes_by_domain[view->descriptor.domain];
+      bytes = base::Bytes(bytes.value() + view->descriptor.size.value());
+    }
+    return merged;
+  };
+  auto everything = merge(*shared_closure, *fence);
+  if (!everything) return std::unexpected(everything.error());
+  if (all_protected) {
+    out.execution = *everything;
+  } else {
+    auto active_fence = catalog.ClosureOfExtents(active_state);
+    if (!active_fence) {
+      return Error(std::format("a {} cohort closure is no longer cataloged", model_));
+    }
+    auto execution = merge(*shared_closure, *active_fence);
+    if (!execution) return std::unexpected(execution.error());
+    out.execution = std::move(*execution);
   }
   out.everything = std::move(*everything);
   out.fence = std::move(*fence);
-  out.execution = std::move(*execution);
   return out;
 }
 

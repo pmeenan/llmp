@@ -256,7 +256,9 @@ std::expected<std::vector<std::uint64_t>, KernelFailure> RebindTable(const Lower
 // refreshes the tensor uses. Host work only, between runs that read the
 // descriptors. Refused, with the step as it was, if a check fails or a
 // descriptor still points into a range only the old binding held.
-std::expected<void, KernelFailure> Rebind(LoweredStep& step, std::span<const std::uint64_t> table);
+std::expected<void, KernelFailure> Rebind(
+    LoweredStep& step, std::span<const std::uint64_t> table,
+    std::vector<const ggml_tensor*>* changed = nullptr);
 
 const PhysicalTensor* PhysicalTensorOf(const LoweredStep& step, const ggml_tensor* tensor);
 struct PhysicalReportMetrics {
