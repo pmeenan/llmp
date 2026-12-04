@@ -53,8 +53,15 @@ Llm::Llm(en::PagedNode& node, const config::ModelEntry& entry, const ModelSettin
   settings_ = settings;
   node_ = &node;
   context_ = settings.context.value;
-  max_rows_ = std::max<std::uint32_t>(settings.prefill_chunk.value, 1);
-  configured_rows_ = settings.prefill_chunk.value;
+  tuning_device_fingerprint_ = CurrentDeviceFingerprint();
+  if (!state_dir_.empty()) {
+    if (const auto loaded = LoadRuntimeTuning(state_dir_, TuningKey())) {
+      tuning_tracker_.Seed(*loaded);
+      ApplyRuntimeTuning(settings_, *loaded);
+    }
+  }
+  max_rows_ = std::max<std::uint32_t>(settings_.prefill_chunk.value, 1);
+  configured_rows_ = settings_.prefill_chunk.value;
   checkpoint_directory_ = roles.spill;
   slots_ = std::clamp<std::uint32_t>(settings.max_slots.value, 1,
                                      static_cast<std::uint32_t>(kMaxBranches));
@@ -81,6 +88,7 @@ Llm::~Llm() {
           prior);
     }
   }
+  PersistRuntimeTuning();
   for (auto& c : shared_prefix_checkpoints_) {
     ReleaseTokens(c.tokens, c.tokens_charge);
   }
@@ -160,6 +168,18 @@ Status Llm::Setup() {
   if (branch_depth_) depth_cost_ratio_ = settings_.depth_cost_ratio.value;
   drafter_specs_ = parts->mode.drafters;
   wave_mode_ = parts->wave_mode;
+  if (wave_mode_) {
+    const RuntimeTuningRecord& tr = tuning_tracker_.record();
+    for (std::size_t i = settings_.wave_costs_override_count;
+         i < config::kMaxWaveCostWidths && i + 1 <= execution::AdaptiveWaveMode::kMaxWidth; ++i) {
+      if (tr.wave_costs[i] > 0.0 &&
+          tr.plain_wave_samples[i] >= RuntimeTuningTracker::kMinWaveSamples &&
+          tr.verify_wave_samples[i] >= RuntimeTuningTracker::kMinWaveSamples) {
+        wave_mode_->Calibrate(static_cast<std::uint32_t>(i + 1), tr.wave_costs[i], false, false,
+                              true);
+      }
+    }
+  }
   // A recorded (or configured) steady greedy plain wave's time: probes are
   // charged from the service's first, before its own plain waves are timed.
   plain_wave_seconds_ = {};
@@ -2218,7 +2238,13 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
               std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
           double& plain_s = plain_wave_seconds_[sampled ? 1 : 0][width];
           plain_s = plain_s > 0 ? plain_s + ((seconds - plain_s) / 8) : seconds;
-          if (!sampled) calibration_samples_.PlainWave(width, plain_s);
+          if (!sampled) {
+            calibration_samples_.PlainWave(width, plain_s);
+            if (const auto ratio = tuning_tracker_.ObservePlainWave(width, seconds);
+                ratio && width > settings_.wave_costs_override_count) {
+              wave_mode_->Calibrate(width, *ratio, false, false, false);
+            }
+          }
         }
         wave_mode_->Observe(width, execution::AdaptiveWaveMode::Mode::kPlain, 0, 0, sampled);
       }
@@ -2238,6 +2264,17 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
       const bool steady_wave = steady() == before;
       if (wave_mode_ && !last)
         explore.Ran(width, mode, complete_waves_ != complete_before && timed(true));
+      if (wave_mode_ && !sampled && steady_wave && complete_waves_ != complete_before &&
+          at < CalibrationSamples::kShortContext &&
+          width <= execution::AdaptiveWaveMode::kMaxWidth &&
+          std::ranges::all_of(prepared, [](const auto& unit) { return unit.result.has_value(); })) {
+        const double verify_seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        if (const auto ratio = tuning_tracker_.ObserveVerifyWave(width, verify_seconds);
+            ratio && width > settings_.wave_costs_override_count) {
+          wave_mode_->Calibrate(width, *ratio, false, false, false);
+        }
+      }
       if (wave_mode_) wave_mode_->Shaped(width, mode, PlansUsedSince(plan_mark), members, sampled);
       // Only a short-context, all-OK probe is charged, as plain's time is
       // measured (a long context is not the probe's cost), and one that
@@ -3441,6 +3478,49 @@ void Llm::PersistAdaptivePriorForSlot(std::uint32_t slot) {
   (void)SaveAdaptiveDraftPrior(
       state_dir_,
       {.model_id = entry_.artifact.value_or(name_), .drafter_kind = adaptive_drafter_kind_}, prior);
+}
+
+RuntimeTuningKey Llm::TuningKey() const {
+  return {.model_id = entry_.artifact.value_or(name_),
+          .device_fingerprint = tuning_device_fingerprint_};
+}
+
+void Llm::PersistRuntimeTuning() {
+  if (state_dir_.empty() || !tuning_tracker_.dirty()) return;
+  if (SaveRuntimeTuning(state_dir_, TuningKey(), tuning_tracker_.record()).has_value()) {
+    tuning_tracker_.ClearDirty();
+  }
+}
+
+void Llm::ObservePrefillTelemetry(std::uint32_t tokens, double elapsed_seconds, bool full_prompt) {
+  if (tokens == 0 || elapsed_seconds <= 0.0) return;
+  if (tuning_tracker_.ObservePrefill(tokens, elapsed_seconds) &&
+      settings_.recompute_ms_per_token.source != SettingSource::kOverride) {
+    settings_.recompute_ms_per_token = {tuning_tracker_.record().recompute_ms_per_token,
+                                        SettingSource::kCalibrated, "live-observed EMA"};
+  }
+  if (full_prompt && tokens >= RuntimeTuningTracker::kLongPrefillTokens &&
+      settings_.prefill_chunk.source != SettingSource::kOverride) {
+    std::uint32_t max_allowed = context_ > 0 ? context_ : max_rows_;
+    if (runner_) {
+      max_allowed = std::min(max_allowed, runner_->slots().layout(0).max_rows);
+    }
+    if (caps_.max_segment_rows != 0) {
+      max_allowed = std::min(max_allowed, caps_.max_segment_rows);
+    }
+    constexpr std::uint64_t kSafeHeadroomBytes = std::uint64_t{2} << 30U;
+    const auto free_bytes = node_ref_.FreeBytes();
+    const bool free_vram_ok = free_bytes.has_value() && *free_bytes >= kSafeHeadroomBytes;
+    if (const auto next_chunk = tuning_tracker_.ObservePrefillChunk(
+            max_rows_, tokens, elapsed_seconds, max_allowed, free_vram_ok)) {
+      if (*next_chunk > 0 && *next_chunk <= max_allowed) {
+        max_rows_ = *next_chunk;
+        prefill_.chunk_rows = PrefillRows(max_rows_, max_rows_);
+        settings_.prefill_chunk = {max_rows_, SettingSource::kCalibrated,
+                                   "live-observed adaptive prefill_chunk"};
+      }
+    }
+  }
 }
 
 void Llm::ResetDecodingFor(Branch& branch) {

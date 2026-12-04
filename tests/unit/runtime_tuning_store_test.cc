@@ -1,0 +1,189 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "runtime/runtime_tuning_store.h"
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+#include "runtime/model_settings.h"
+
+namespace llmp::runtime {
+namespace {
+
+namespace fs = std::filesystem;
+
+fs::path MakeTempStateDir(const char* tag) {
+  const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+  const fs::path dir = fs::temp_directory_path() /
+                       ("llmp-w37f-" + std::string(tag) + "-" + std::to_string(now));
+  fs::create_directories(dir);
+  return dir;
+}
+
+TEST(RuntimeTuningStoreTest, AtomicRoundTripAndPrivacySafeFilename) {
+  const fs::path state = MakeTempStateDir("roundtrip");
+  const RuntimeTuningKey key{
+      .model_id = "../../secret/model-name-with-slashes",
+      .device_fingerprint = "TestGPU sm_89 driver 580.00",
+  };
+
+  // D-014 filename safety: hashed filename inside <state>/tuning/, no raw model_id.
+  const fs::path path = RuntimeTuningPath(state, key);
+  EXPECT_EQ(path.parent_path(), state / "tuning");
+  EXPECT_EQ(path.filename().string().size(), 24U + 5U);  // 24 hex + ".json"
+  EXPECT_EQ(path.filename().string().find("secret"), std::string::npos);
+  EXPECT_EQ(path.filename().string().find(".."), std::string::npos);
+
+  RuntimeTuningTracker tracker;
+  EXPECT_FALSE(tracker.ObservePrefill(512, 0.256));  // 1st sample: 0.5 ms/tok
+  EXPECT_TRUE(tracker.ObservePrefill(512, 0.512));   // 2nd sample: 1.0 ms/tok -> EMA 0.625
+  tracker.ObserveRestoreTransfer(std::uint64_t{128} << 20U, 0.02);
+  tracker.ObserveSpillTransfer(std::uint64_t{64} << 20U, 0.01);
+  tracker.ObserveWeightReadTransfer(std::uint64_t{256} << 20U, 0.05);
+
+  EXPECT_FALSE(tracker.ObservePlainWave(1, 0.010).has_value());
+  EXPECT_FALSE(tracker.ObservePlainWave(1, 0.010).has_value());
+  EXPECT_FALSE(tracker.ObserveVerifyWave(1, 0.016).has_value());
+  const auto ratio = tracker.ObserveVerifyWave(1, 0.016);
+  ASSERT_TRUE(ratio.has_value());
+  EXPECT_NEAR(*ratio, 1.6, 1e-3);
+
+  EXPECT_FALSE(tracker.ObserveDepthCostRatio(0.45).has_value());
+  const auto dcr = tracker.ObserveDepthCostRatio(0.45);
+  ASSERT_TRUE(dcr.has_value());
+  EXPECT_NEAR(*dcr, 0.45, 1e-3);
+
+  ASSERT_TRUE(SaveRuntimeTuning(state, key, tracker.record()).has_value());
+  ASSERT_TRUE(fs::exists(path));
+
+  const auto loaded = LoadRuntimeTuning(state, key);
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(loaded->recompute_samples, 2U);
+  EXPECT_NEAR(loaded->recompute_ms_per_token, 0.625, 1e-4);
+  EXPECT_EQ(loaded->restore_samples, 1U);
+  EXPECT_GT(loaded->restore_bytes_per_sec, 1.0e9);
+  EXPECT_EQ(loaded->spill_samples, 1U);
+  EXPECT_EQ(loaded->weight_read_samples, 1U);
+  EXPECT_NEAR(loaded->plain_wave_ms[0], 10.0, 1e-3);
+  EXPECT_NEAR(loaded->verify_wave_ms[0], 16.0, 1e-3);
+  EXPECT_NEAR(loaded->wave_costs[0], 1.6, 1e-3);
+  EXPECT_NEAR(loaded->depth_cost_ratio, 0.45, 1e-3);
+
+  fs::remove_all(state);
+}
+
+TEST(RuntimeTuningStoreTest, CorruptionAndTruncationFallback) {
+  const fs::path state = MakeTempStateDir("corrupt");
+  const RuntimeTuningKey key{.model_id = "m1", .device_fingerprint = "dev1"};
+
+  // Missing file -> nullopt.
+  EXPECT_FALSE(LoadRuntimeTuning(state, key).has_value());
+
+  const fs::path path = RuntimeTuningPath(state, key);
+  fs::create_directories(path.parent_path());
+
+  // Truncated JSON -> nullopt.
+  {
+    std::ofstream out(path);
+    out << "{\"format\":\"llmp-runtime-tuning-v1\",\"recompute_ms_per_token\":0.5";
+  }
+  EXPECT_FALSE(LoadRuntimeTuning(state, key).has_value());
+
+  // Wrong format version -> nullopt.
+  {
+    std::ofstream out(path);
+    out << "{\"format\":\"llmp-runtime-tuning-v999\",\"recompute_ms_per_token\":0.5,"
+           "\"recompute_samples\":3}\n";
+  }
+  EXPECT_FALSE(LoadRuntimeTuning(state, key).has_value());
+
+  // Out-of-range value -> nullopt.
+  {
+    std::ofstream out(path);
+    out << "{\"format\":\"llmp-runtime-tuning-v1\",\"recompute_ms_per_token\":-5.0,"
+           "\"recompute_samples\":3}\n";
+  }
+  EXPECT_FALSE(LoadRuntimeTuning(state, key).has_value());
+
+  fs::remove_all(state);
+}
+
+TEST(RuntimeTuningStoreTest, AdaptivePrefillChunkProbeAndOverridePrecedence) {
+  RuntimeTuningTracker tracker;
+  // Short prefills (< 2048 tokens) do not trigger prefill_chunk tuning.
+  EXPECT_FALSE(tracker.ObservePrefillChunk(1024, 512, 0.1, 4096, true).has_value());
+  EXPECT_EQ(tracker.record().prefill_chunk, 0U);
+
+  // Two baseline long prefills at 1024 (~10,000 tok/s) -> proposes stepping up to 2048.
+  EXPECT_FALSE(tracker.ObservePrefillChunk(1024, 2048, 0.2048, 4096, true).has_value());
+  const auto probe1 = tracker.ObservePrefillChunk(1024, 2048, 0.2048, 4096, true);
+  ASSERT_TRUE(probe1.has_value());
+  EXPECT_EQ(*probe1, 2048U);
+
+  // Probe at 2048 is 15% faster (~11,500 tok/s) -> promoted to winner!
+  const auto eval1 = tracker.ObservePrefillChunk(2048, 4096, 4096.0 / 11500.0, 4096, true);
+  ASSERT_TRUE(eval1.has_value());
+  EXPECT_EQ(*eval1, 2048U);
+  EXPECT_EQ(tracker.record().prefill_chunk, 2048U);
+
+  // Next long prefill at 2048 proposes stepping up to 4096.
+  const auto probe2 = tracker.ObservePrefillChunk(2048, 4096, 4096.0 / 11500.0, 4096, true);
+  ASSERT_TRUE(probe2.has_value());
+  EXPECT_EQ(*probe2, 4096U);
+
+  // Probe at 4096 is slower (~11,000 tok/s) -> reverts to 2048 and records probed_max = 4096.
+  const auto eval2 = tracker.ObservePrefillChunk(4096, 4096, 4096.0 / 11000.0, 4096, true);
+  ASSERT_TRUE(eval2.has_value());
+  EXPECT_EQ(*eval2, 2048U);
+  EXPECT_EQ(tracker.record().prefill_chunk, 2048U);
+  EXPECT_EQ(tracker.record().prefill_chunk_probed_max, 4096U);
+
+  // Does not re-probe 4096 again.
+  EXPECT_FALSE(tracker.ObservePrefillChunk(2048, 4096, 4096.0 / 11500.0, 4096, true).has_value());
+
+  // ApplyRuntimeTuning: kDerived/kFallback gets persisted winner; kOverride ALWAYS wins!
+  ModelSettings derived{};
+  derived.context = {32768, SettingSource::kDerived, "ctx"};
+  derived.prefill_chunk = {1024, SettingSource::kDerived, "recipe"};
+  derived.recompute_ms_per_token = {1.4, SettingSource::kFallback, "fallback"};
+  RuntimeTuningRecord rec = tracker.record();
+  rec.recompute_ms_per_token = 0.25;
+  rec.recompute_samples = 4;
+  ApplyRuntimeTuning(derived, rec);
+  EXPECT_EQ(derived.prefill_chunk.value, 2048U);
+  EXPECT_EQ(derived.prefill_chunk.source, SettingSource::kCalibrated);
+  EXPECT_NEAR(derived.recompute_ms_per_token.value, 0.25, 1e-6);
+
+  ModelSettings overridden{};
+  overridden.context = {32768, SettingSource::kDerived, "ctx"};
+  overridden.prefill_chunk = {512, SettingSource::kOverride, "user"};
+  overridden.recompute_ms_per_token = {2.5, SettingSource::kOverride, "user"};
+  overridden.wave_costs = {{3.0}, SettingSource::kOverride, "user"};
+  overridden.wave_costs_override_count = 0;
+  rec.wave_costs[0] = 1.5;
+  rec.plain_wave_samples[0] = 4;
+  rec.verify_wave_samples[0] = 4;
+  ApplyRuntimeTuning(overridden, rec);
+  EXPECT_EQ(overridden.prefill_chunk.value, 512U);
+  EXPECT_EQ(overridden.prefill_chunk.source, SettingSource::kOverride);
+  EXPECT_NEAR(overridden.recompute_ms_per_token.value, 2.5, 1e-6);
+  EXPECT_EQ(overridden.recompute_ms_per_token.source, SettingSource::kOverride);
+  ASSERT_EQ(overridden.wave_costs.value.size(), 1U);
+  EXPECT_NEAR(overridden.wave_costs.value[0], 3.0, 1e-6);
+
+  // If a seeded prefill_chunk exceeds a smaller max_allowed_chunk, ObservePrefillChunk
+  // clamps it and never returns a chunk > max_allowed_chunk.
+  RuntimeTuningTracker clamped;
+  clamped.Seed(rec);  // seeded prefill_chunk == 2048
+  const auto clamped_out = clamped.ObservePrefillChunk(512, 2048, 0.2, 1024, false);
+  EXPECT_FALSE(clamped_out.has_value());
+  EXPECT_LE(clamped.record().prefill_chunk, 1024U);
+}
+
+}  // namespace
+}  // namespace llmp::runtime

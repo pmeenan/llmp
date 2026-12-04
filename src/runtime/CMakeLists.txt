@@ -22,7 +22,7 @@ add_library(llmp_runtime STATIC runtime.cc commands.cc http.cc api.cc
                                   calibration.cc cohort_capacity.cc
                                   completion_tokens.cc component_admission.cc numerical_evidence.cc hang_ladder.cc intake_limits.cc
                                   kept_record.cc memory_guard.cc model_settings.cc stored_binding_bound.cc image_stage.cc
-                                  memory_policy.cc prefix_key.cc prefill.cc pressure_trim.cc state_keeper.cc swap_room.cc
+                                  memory_policy.cc prefix_key.cc prefill.cc pressure_trim.cc runtime_tuning_store.cc state_keeper.cc swap_room.cc
                                   vision_input.cc audio_input.cc voice.cc watchdog.cc pdf_extract.cc)
 target_include_directories(llmp_runtime PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_base llmp_chat llmp_config llmp_platform

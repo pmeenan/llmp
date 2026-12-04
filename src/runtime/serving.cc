@@ -271,6 +271,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
             .chat_assets = true,
             .chat_reader = startup_reader_,
             .injected_prompts = options_.diagnostic_injected_prompts,
+            .state_dir = roles_.state,
         };
         std::unique_ptr<Llm> llm;
         if (!entry.encoders.empty()) {
@@ -373,6 +374,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
             .prepared = std::move(opened),
             .chat_assets = true,
             .chat_reader = startup_reader_,
+            .state_dir = roles_.state,
         };
         auto emb = std::make_unique<EmbeddingModel>(
             node_, entry, settings, roles_, index,
@@ -663,6 +665,16 @@ Status Server::Start(bool snapshot) {
     if (!resolved) {
       return Error(std::format("model {}: {}", entry.name, resolved.error()));
     }
+    if (!roles_.state.empty()) {
+      if (pager_device_fingerprint_.empty()) {
+        pager_device_fingerprint_ = CurrentDeviceFingerprint();
+      }
+      if (const auto tuning = LoadRuntimeTuning(
+              roles_.state, {.model_id = entry.artifact.value_or(entry.name),
+                             .device_fingerprint = pager_device_fingerprint_})) {
+        ApplyRuntimeTuning(*resolved, *tuning);
+      }
+    }
     for (const std::string& ignored : resolved->ignored) {
       Log(std::format("model {}: ignored {}", entry.name, ignored));
     }
@@ -675,6 +687,16 @@ Status Server::Start(bool snapshot) {
   }
   if (!prepaid) {
     if (auto r = node_.Open(); !r) return r;
+  }
+  if (!roles_.state.empty()) {
+    if (pager_device_fingerprint_.empty()) {
+      pager_device_fingerprint_ = CurrentDeviceFingerprint();
+    }
+    if (const auto pager = LoadRuntimeTuning(
+            roles_.state, {.model_id = "__node_pager__",
+                           .device_fingerprint = pager_device_fingerprint_})) {
+      pager_tuning_.Seed(*pager);
+    }
   }
   if (!node_.zone_buffers_registered() && !node_.zone_buffer_registration_error().empty()) {
     Log(std::format("storage: zone buffer registration fell back to unregistered I/O: {}",
@@ -1864,12 +1886,27 @@ bool Server::NodeHealthy() {
   return checked.has_value();
 }
 
+void Server::PersistPagerTuning() {
+  if (roles_.state.empty() || !pager_tuning_.dirty()) return;
+  if (pager_device_fingerprint_.empty()) {
+    pager_device_fingerprint_ = CurrentDeviceFingerprint();
+  }
+  if (SaveRuntimeTuning(roles_.state,
+                        {.model_id = "__node_pager__",
+                         .device_fingerprint = pager_device_fingerprint_},
+                        pager_tuning_.record())
+          .has_value()) {
+    pager_tuning_.ClearDirty();
+  }
+}
+
 void Server::RecordCalibrations() {
   for (const auto& m : models_) {
     if (!m->llm()) {
       continue;
     }
     auto& l = static_cast<Llm&>(*m);
+    l.PersistRuntimeTuning();
     Llm::CalibrationRecord& record = l.calibration_record();
     auto measured = l.calibration_samples().Take(record.known);
     if (!measured) {
@@ -1888,6 +1925,7 @@ void Server::RecordCalibrations() {
     Log(std::format("model {}: calibration recorded, in force from the next start: {}", m->name(),
                     FormatCalibration(*measured, record.key)));
   }
+  PersistPagerTuning();
 }
 
 void Server::Maintain() {

@@ -40,7 +40,9 @@
 #include "providers/device_runtime.h"
 #include "runtime/component_admission.h"
 #include "runtime/component_bindings.h"
+#include "runtime/calibration.h"
 #include "runtime/kernel_autotune.h"
+#include "runtime/runtime_tuning_store.h"
 #include "runtime/llm_policy.h"
 #include "runtime/memory_guard.h"
 #include "runtime/model_settings.h"
@@ -1565,8 +1567,18 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                 {.vocabulary = hold->choice_vocabulary,
                  .windowed_spans = options.injected_prompts && options.windowed_spans});
             if (step_graph) {
-              const auto shapes = ExtractLayer0MatMulShapes(step_graph->graph);
+              const auto shapes = ExtractLayer0AutotuneShapes(step_graph->graph);
               if (!shapes.empty()) {
+                const KernelAutotuneCacheKey cache_key{
+                    .device_class = dev_facts.device_class,
+                    .driver = CurrentDeviceFingerprint(),
+                    .build_digest = BuildIdentity(),
+                };
+                if (!options.state_dir.empty()) {
+                  if (auto cached = LoadKernelAutotuneCache(options.state_dir, cache_key)) {
+                    autotuned = std::move(*cached);
+                  }
+                }
                 const StartupAutotuneConfig autotune_cfg{.enabled = options.autotune};
                 auto tuned = RunBackendStartupAutotune(
                     autotune_cfg, dev_facts, hold->backend->registry(), stage0_policy, shapes,
@@ -1593,7 +1605,10 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                     },
                     [metadata](std::uint64_t bytes) { metadata->Release(bytes); });
                 if (tuned && !tuned->tuned.empty()) {
-                  autotuned = std::move(tuned->tuned);
+                  autotuned.MergeFrom(tuned->tuned);
+                  if (!options.state_dir.empty()) {
+                    (void)SaveKernelAutotuneCache(options.state_dir, cache_key, autotuned);
+                  }
                 }
               }
             }

@@ -6,7 +6,10 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -389,6 +392,148 @@ TEST(KernelAutotuneTest, ServingOptionsAutotuneWiresAndSkipsStartupAutotune) {
   EXPECT_EQ(dev->memory->reservations(), 0U);
   EXPECT_EQ(dev->memory->backings(), 0U);
   EXPECT_TRUE(dev->execution->DestroyStream(*stream).has_value());
+}
+
+TEST(KernelAutotuneTest, MultiOpDecodePrefillSelectionAndPersistence) {
+  static constexpr std::array<format::Encoding, 1> kF16 = {format::Encoding::kF16};
+  static constexpr std::array<format::Encoding, 1> kF32 = {format::Encoding::kF32};
+  static constexpr std::array<format::Encoding, 1> kI32 = {format::Encoding::kI32};
+  static constexpr std::array<format::Layout, 1> kDense = {format::Layout::kDense};
+  static constexpr std::array<execution::OperandRule, 3> kMatMulRules = {{
+      {.operand = 0, .encodings = kF16, .layouts = kDense},
+      {.operand = 1, .encodings = kF32, .layouts = kDense},
+      {.operand = execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
+  }};
+  static constexpr std::array<execution::OperandRule, 4> kMatMulGluRules = {{
+      {.operand = 0, .encodings = kF16, .layouts = kDense},
+      {.operand = 1, .encodings = kF16, .layouts = kDense},
+      {.operand = 2, .encodings = kF32, .layouts = kDense},
+      {.operand = execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
+  }};
+  static constexpr std::array<execution::OperandRule, 4> kMatMulIdRules = {{
+      {.operand = 0, .encodings = kF16, .layouts = kDense},
+      {.operand = 1, .encodings = kF32, .layouts = kDense},
+      {.operand = 2, .encodings = kI32, .layouts = kDense},
+      {.operand = execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
+  }};
+  static constexpr std::array<execution::OperandRule, 4> kAttnRules = {{
+      {.operand = 0, .encodings = kF32, .layouts = kDense},
+      {.operand = 1, .encodings = kF16, .layouts = kDense},
+      {.operand = 2, .encodings = kF16, .layouts = kDense},
+      {.operand = execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
+  }};
+
+  std::vector<execution::Implementation> impls;
+  auto add_pair = [&](ir::OpKey op, std::string_view def_name, std::string_view alt_name,
+                      std::span<const execution::OperandRule> rules) {
+    impls.push_back(execution::Implementation{
+        .name = std::string(def_name),
+        .operation = op,
+        .source = "test",
+        .revision = "rev1",
+        .build = "build1",
+        .variant = "default",
+        .version = 1,
+        .capability =
+            execution::Capability{
+                .op = op,
+                .operands = rules,
+                .rung = execution::Rung::kNative,
+                .priority = 10,
+            },
+    });
+    impls.push_back(execution::Implementation{
+        .name = std::string(alt_name),
+        .operation = op,
+        .source = "test",
+        .revision = "rev1",
+        .build = "build1",
+        .variant = "alt",
+        .version = 1,
+        .capability =
+            execution::Capability{
+                .op = op,
+                .operands = rules,
+                .rung = execution::Rung::kNative,
+                .priority = 5,
+            },
+    });
+  };
+  add_pair(ir::Primitive(ir::Op::kMatMul), "mm.def", "mm.alt", kMatMulRules);
+  add_pair(ir::Fused(ir::FusedKind::kMatMulGlu), "mmg.def", "mmg.alt", kMatMulGluRules);
+  add_pair(ir::Primitive(ir::Op::kMatMulId), "mmi.def", "mmi.alt", kMatMulIdRules);
+  add_pair(ir::Primitive(ir::Op::kAttention), "attn.def", "attn.alt", kAttnRules);
+
+  auto reg = execution::Registry::Create(std::move(impls));
+  ASSERT_TRUE(reg.has_value());
+
+  planner::DeviceFacts device{
+      .device_class = "generic_gpu",
+      .arch = 89,
+      .features = execution::FeaturesForArch(89),
+      .multiprocessors = 80,
+  };
+  const planner::Policy policy{};
+  const planner::SelectionView selection(*reg, device, policy, false, false);
+
+  std::vector<AutotuneShapeCandidate> shapes = {
+      {.op = ir::Primitive(ir::Op::kMatMul), .k = 4096, .n = 4096},
+      {.op = ir::Fused(ir::FusedKind::kMatMulGlu), .k = 4096, .n = 11008},
+      {.op = ir::Primitive(ir::Op::kMatMulId), .k = 2048, .n = 1024, .experts = 8,
+       .active_experts = 2},
+      {.op = ir::Primitive(ir::Op::kAttention), .k = 128, .n = 128, .heads = 32, .kv_heads = 8,
+       .kv_len = 512},
+  };
+
+  AutotuneOptions opts{};
+  // Default rows_to_tune includes decode and prefill buckets {1, 2, 4, 256, 2048}.
+  EXPECT_EQ(opts.rows_to_tune, (std::vector<std::uint64_t>{1, 2, 4, 256, 2048}));
+
+  const CandidateTimer timer = [](std::string_view impl, const AutotuneShapeCandidate&,
+                                  std::uint64_t rows) -> std::expected<double, std::string> {
+    const bool is_alt = impl.ends_with(".alt");
+    // Challenger wins on decode (rows <= 4) and large prefill (rows == 2048).
+    if (is_alt && (rows <= 4 || rows == 2048)) return 0.50;
+    return 1.00;
+  };
+
+  auto res = RunStartupAutotune(selection, shapes, timer, opts);
+  ASSERT_TRUE(res.has_value());
+  EXPECT_EQ(res->shapes_tested, 4U * 5U);
+  EXPECT_EQ(res->winners_found, 4U * 4U);  // rows {1, 2, 4, 2048} across 4 ops
+
+  // Persist to cache keyed by (device_class, driver, build_digest) and reload.
+  const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+  const std::filesystem::path state =
+      std::filesystem::temp_directory_path() / ("llmp-w37f-ka-" + std::to_string(now));
+  const KernelAutotuneCacheKey key{
+      .device_class = "generic_gpu",
+      .driver = "driver-580.0",
+      .build_digest = "build-abc123",
+  };
+  ASSERT_TRUE(SaveKernelAutotuneCache(state, key, res->tuned).has_value());
+  const auto loaded = LoadKernelAutotuneCache(state, key);
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(loaded->size(), res->tuned.size());
+  EXPECT_EQ(loaded->shapes()[0].implementation, res->tuned.shapes()[0].implementation);
+  EXPECT_TRUE(loaded->shapes()[0].measured_winner);
+
+  // Stale key (different build_digest) misses cleanly.
+  const KernelAutotuneCacheKey stale_key{
+      .device_class = "generic_gpu",
+      .driver = "driver-580.0",
+      .build_digest = "build-other",
+  };
+  EXPECT_FALSE(LoadKernelAutotuneCache(state, stale_key).has_value());
+
+  // Corrupt cache file falls back cleanly to nullopt.
+  {
+    std::ofstream bad(KernelAutotuneCachePath(state, key));
+    bad << "{corrupt";
+  }
+  EXPECT_FALSE(LoadKernelAutotuneCache(state, key).has_value());
+
+  std::filesystem::remove_all(state);
 }
 
 }  // namespace

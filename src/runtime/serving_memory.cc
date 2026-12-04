@@ -358,7 +358,20 @@ struct Server::Reclamation {
   }
 
   void MeasureRates() {
-    // Idle state's cost at the rates measured so far (once a GiB has moved).
+    // Seed from persisted live-observed device transfer rates if available.
+    {
+      const RuntimeTuningRecord& pr = server.pager_tuning_.record();
+      if (pr.spill_samples > 0 && pr.spill_bytes_per_sec > 0.0) {
+        spill_rate = pr.spill_bytes_per_sec;
+      }
+      if (pr.restore_samples > 0 && pr.restore_bytes_per_sec > 0.0) {
+        restore_rate = pr.restore_bytes_per_sec;
+      }
+      if (pr.weight_read_samples > 0 && pr.weight_read_bytes_per_sec > 0.0) {
+        weight_rate = pr.weight_read_bytes_per_sec;
+      }
+    }
+    // Fold newly observed in-process spill/restore transfers into the live EMA.
     {
       Llm::SpillStats all;
       for (const auto& m : server.models_) {
@@ -370,6 +383,29 @@ struct Server::Reclamation {
           all.restore_seconds += s.restore_seconds;
         }
       }
+      if (all.spilled_bytes > server.last_observed_spilled_bytes_ &&
+          all.spill_seconds > server.last_observed_spill_seconds_) {
+        server.pager_tuning_.ObserveSpillTransfer(
+            all.spilled_bytes - server.last_observed_spilled_bytes_,
+            all.spill_seconds - server.last_observed_spill_seconds_);
+        server.last_observed_spilled_bytes_ = all.spilled_bytes;
+        server.last_observed_spill_seconds_ = all.spill_seconds;
+      }
+      if (all.restored_bytes > server.last_observed_restored_bytes_ &&
+          all.restore_seconds > server.last_observed_restore_seconds_) {
+        server.pager_tuning_.ObserveRestoreTransfer(
+            all.restored_bytes - server.last_observed_restored_bytes_,
+            all.restore_seconds - server.last_observed_restore_seconds_);
+        server.last_observed_restored_bytes_ = all.restored_bytes;
+        server.last_observed_restore_seconds_ = all.restore_seconds;
+      }
+      const RuntimeTuningRecord& pr = server.pager_tuning_.record();
+      if (pr.spill_samples > 0 && pr.spill_bytes_per_sec > 0.0) {
+        spill_rate = pr.spill_bytes_per_sec;
+      }
+      if (pr.restore_samples > 0 && pr.restore_bytes_per_sec > 0.0) {
+        restore_rate = pr.restore_bytes_per_sec;
+      }
       constexpr std::uint64_t kEnough = std::uint64_t{1} << 30U;
       if (all.spilled_bytes >= kEnough && all.spill_seconds > 0) {
         spill_rate = static_cast<double>(all.spilled_bytes) / all.spill_seconds;
@@ -378,10 +414,14 @@ struct Server::Reclamation {
         restore_rate = static_cast<double>(all.restored_bytes) / all.restore_seconds;
       }
     }
-    weight_rate =
-        server.page_read_bytes_ >= (std::uint64_t{1} << 30U) && server.page_read_seconds_ > 0
-            ? static_cast<double>(server.page_read_bytes_) / server.page_read_seconds_
-            : kWeightReadBytesPerSecond;
+    if (server.page_read_bytes_ >= (std::uint64_t{1} << 30U) && server.page_read_seconds_ > 0) {
+      weight_rate = static_cast<double>(server.page_read_bytes_) / server.page_read_seconds_;
+    } else if (server.pager_tuning_.record().weight_read_samples > 0 &&
+               server.pager_tuning_.record().weight_read_bytes_per_sec > 0.0) {
+      weight_rate = server.pager_tuning_.record().weight_read_bytes_per_sec;
+    } else {
+      weight_rate = kWeightReadBytesPerSecond;
+    }
   }
 
   void Gather(std::vector<memory::ReclaimCandidate>& candidates, double& below) {

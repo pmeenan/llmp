@@ -967,6 +967,10 @@ struct Server::Activation {
     if (restoring) std::erase(server.spilled_, &m);
     server.page_read_bytes_ += parts.read_bytes;
     server.page_read_seconds_ += parts.page_in + parts.restore;
+    if (parts.read_bytes > 0 && (parts.page_in + parts.restore) > 0.0) {
+      server.pager_tuning_.ObserveWeightReadTransfer(parts.read_bytes,
+                                                     parts.page_in + parts.restore);
+    }
     parts.ready = Clock::now();
     parts.setup = Seconds(parts.ready - loaded);
     parts.total = Seconds(parts.ready - parts.requested);

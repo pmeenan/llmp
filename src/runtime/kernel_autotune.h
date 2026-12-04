@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -53,6 +54,9 @@ class OwnedTunedShapes {
 
   // Appends one tuned shape, copying `impl_name` into owned storage.
   void Add(std::string_view impl_name, execution::TunedShape shape, float speedup = 1.0F);
+  // Merges `other` into this collection, replacing any entry with the same
+  // shape key and appending new ones.
+  void MergeFrom(const OwnedTunedShapes& other);
 
   std::span<const execution::TunedShape> shapes() const;
   std::span<const float> speedups() const;
@@ -78,6 +82,12 @@ struct AutotuneShapeCandidate {
   std::uint64_t k = 0;
   std::uint64_t n = 0;
   std::optional<ir::WeightRef> weight_ref{};
+  // Optional MoE (kMatMulId) / attention (kAttention) dimensions.
+  std::uint64_t experts = 0;
+  std::uint64_t active_experts = 0;
+  std::uint64_t heads = 0;
+  std::uint64_t kv_heads = 0;
+  std::uint64_t kv_len = 0;
 };
 
 struct AutotuneOptions {
@@ -85,7 +95,7 @@ struct AutotuneOptions {
   std::uint32_t timed_runs = 4;
   double min_speedup = 1.03;
   double max_total_ms = 50.0;
-  std::vector<std::uint64_t> rows_to_tune{1, 2, 4, 8, 16};
+  std::vector<std::uint64_t> rows_to_tune{1, 2, 4, 256, 2048};
 };
 
 struct AutotuneResult {
@@ -116,6 +126,32 @@ using CandidateTimer = std::function<std::expected<double, std::string>(
 
 // Extracts unique MatMul shapes from layer 0 of `graph` for micro-tuning.
 std::vector<AutotuneShapeCandidate> ExtractLayer0MatMulShapes(const ir::Graph& graph);
+
+// Extracts unique layer-0 shapes across kMatMul, kMatMulGlu, kMatMulId, and
+// kAttention for multi-candidate micro-tuning.
+std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph& graph);
+
+// Persistent cache key for measured kernel autotune winners, keyed by
+// (device_class, driver, build_digest).
+struct KernelAutotuneCacheKey {
+  std::string device_class;
+  std::string driver;
+  std::string build_digest;
+};
+
+std::filesystem::path KernelAutotuneCachePath(const std::filesystem::path& state_dir,
+                                              const KernelAutotuneCacheKey& key);
+
+// Loads persisted autotune winners for `key`, or returns std::nullopt when
+// absent, stale, truncated, or invalid (never refuses serving).
+std::optional<OwnedTunedShapes> LoadKernelAutotuneCache(const std::filesystem::path& state_dir,
+                                                        const KernelAutotuneCacheKey& key);
+
+// Atomically persists autotune winners under `<state_dir>/tuning/kernels/`
+// (0700 dir / atomic replace), merging with any existing winners for `key`.
+std::expected<void, std::string> SaveKernelAutotuneCache(const std::filesystem::path& state_dir,
+                                                         const KernelAutotuneCacheKey& key,
+                                                         const OwnedTunedShapes& shapes);
 
 // Runs the bounded, in-memory startup micro-tuner on model load.
 // Queries `selection.Candidates(...)` for each `(shape, M)` so ONLY numerically

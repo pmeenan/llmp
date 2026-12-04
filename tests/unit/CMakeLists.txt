@@ -2536,6 +2536,10 @@ target_link_libraries(kernel_autotune_test PRIVATE llmp_runtime_llm llmp_engine_
                                                    llmp_planner llmp_fake_device_backend)
 llmp_gtest(kernel_autotune_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(runtime_tuning_store_test runtime_tuning_store_test.cc)
+target_link_libraries(runtime_tuning_store_test PRIVATE llmp_runtime)
+llmp_gtest(runtime_tuning_store_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 if(LLMP_CUDA)
   add_executable(kernel_autotune_gpu_test kernel_autotune_gpu_test.cc)
   target_include_directories(kernel_autotune_gpu_test SYSTEM PRIVATE

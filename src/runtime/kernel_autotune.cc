@@ -3,12 +3,17 @@
 
 #include "runtime/kernel_autotune.h"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
+#include <filesystem>
 #include <format>
 #include <memory>
 #include <optional>
@@ -21,6 +26,8 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "base/json.h"
+#include "base/sha256.h"
 #include "components/graph_io.h"
 #include "execution/registry.h"
 #include "format/encoding.h"
@@ -35,6 +42,8 @@
 #include "planner/plan.h"
 #include "planner/policy.h"
 #include "planner/select.h"
+#include "platform/files.h"
+#include "platform/kept_files.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
 #include "providers/device_runtime.h"
@@ -60,6 +69,38 @@ void OwnedTunedShapes::Add(std::string_view impl_name, execution::TunedShape sha
   storage_->names.push_back(std::move(owned));
   storage_->shapes.push_back(shape);
   storage_->speedups.push_back(speedup);
+}
+
+void OwnedTunedShapes::MergeFrom(const OwnedTunedShapes& other) {
+  if (other.empty()) return;
+  if (!storage_) storage_ = std::make_unique<Storage>();
+  const auto other_shapes = other.shapes();
+  const auto other_speedups = other.speedups();
+  for (std::size_t i = 0; i < other_shapes.size(); ++i) {
+    const auto& incoming = other_shapes[i];
+    const float incoming_speedup = i < other_speedups.size() ? other_speedups[i] : 1.0F;
+    bool replaced = false;
+    for (std::size_t j = 0; j < storage_->shapes.size(); ++j) {
+      const auto& existing = storage_->shapes[j];
+      if (existing.rows == incoming.rows && existing.k == incoming.k && existing.n == incoming.n &&
+          existing.output_encoding == incoming.output_encoding &&
+          existing.weight_bits == incoming.weight_bits && existing.all_rows == incoming.all_rows &&
+          existing.weight_codebook == incoming.weight_codebook &&
+          existing.weight_encoding == incoming.weight_encoding) {
+        auto owned = std::make_unique<std::string>(incoming.implementation);
+        execution::TunedShape updated = incoming;
+        updated.implementation = *owned;
+        storage_->names[j] = std::move(owned);
+        storage_->shapes[j] = updated;
+        storage_->speedups[j] = incoming_speedup;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      Add(incoming.implementation, incoming, incoming_speedup);
+    }
+  }
 }
 
 std::span<const execution::TunedShape> OwnedTunedShapes::shapes() const {
@@ -165,6 +206,140 @@ std::expected<double, std::string> TimeOnDeviceStream(
   return samples[samples.size() / 2];
 }
 
+std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph& graph) {
+  std::vector<AutotuneShapeCandidate> out;
+  bool seen_layer0_attention = false;
+  const auto append_unique = [&](const AutotuneShapeCandidate& cand) {
+    const bool duplicate = std::ranges::any_of(out, [&](const AutotuneShapeCandidate& existing) {
+      return existing.op == cand.op && existing.weight_encoding == cand.weight_encoding &&
+             existing.weight_layout == cand.weight_layout &&
+             existing.weight_params == cand.weight_params &&
+             existing.input_encoding == cand.input_encoding &&
+             existing.output_encoding == cand.output_encoding && existing.k == cand.k &&
+             existing.n == cand.n && existing.experts == cand.experts &&
+             existing.active_experts == cand.active_experts && existing.heads == cand.heads &&
+             existing.kv_heads == cand.kv_heads;
+    });
+    if (!duplicate) out.push_back(cand);
+  };
+
+  const auto nodes = graph.nodes();
+  for (const auto& node : nodes) {
+    if (node.key == ir::Primitive(ir::Op::kMatMul) && node.nsrc >= 2 && node.nout >= 1) {
+      if (!node.src[0].valid() || !node.src[1].valid() || !node.out[0].valid()) continue;
+      const auto& w = graph.tensor(node.src[0]);
+      const auto& x = graph.tensor(node.src[1]);
+      const auto& y = graph.tensor(node.out[0]);
+      const auto* wref = std::get_if<ir::WeightRef>(&w.binding);
+      if (wref != nullptr && wref->layer != 0) continue;
+      const std::uint64_t k = x.ne(0);
+      const std::uint64_t n = w.ne(1);
+      if (k == 0 || n == 0) continue;
+      append_unique(AutotuneShapeCandidate{
+          .op = node.key,
+          .weight_encoding = w.format.encoding,
+          .weight_layout = w.format.layout,
+          .weight_params = w.format.params,
+          .input_encoding = x.format.encoding,
+          .input_layout = x.format.layout,
+          .output_encoding = y.format.encoding,
+          .output_layout = y.format.layout,
+          .k = k,
+          .n = n,
+          .weight_ref = wref != nullptr ? std::optional<ir::WeightRef>(*wref) : std::nullopt,
+      });
+    } else if (node.key == ir::Fused(ir::FusedKind::kMatMulGlu) && node.nsrc >= 3 &&
+               node.nout >= 1) {
+      if (!node.src[0].valid() || !node.src[2].valid() || !node.out[0].valid()) continue;
+      const auto& w = graph.tensor(node.src[0]);
+      const auto& x = graph.tensor(node.src[2]);
+      const auto& y = graph.tensor(node.out[0]);
+      const auto* wref = std::get_if<ir::WeightRef>(&w.binding);
+      if (wref != nullptr && wref->layer != 0) continue;
+      const std::uint64_t k = x.ne(0);
+      const std::uint64_t n = w.ne(1);
+      if (k == 0 || n == 0) continue;
+      append_unique(AutotuneShapeCandidate{
+          .op = node.key,
+          .weight_encoding = w.format.encoding,
+          .weight_layout = w.format.layout,
+          .weight_params = w.format.params,
+          .input_encoding = x.format.encoding,
+          .input_layout = x.format.layout,
+          .output_encoding = y.format.encoding,
+          .output_layout = y.format.layout,
+          .k = k,
+          .n = n,
+          .weight_ref = wref != nullptr ? std::optional<ir::WeightRef>(*wref) : std::nullopt,
+      });
+    } else if (node.key == ir::Primitive(ir::Op::kMatMulId) && node.nsrc >= 3 && node.nout >= 1) {
+      if (!node.src[0].valid() || !node.src[1].valid() || !node.src[2].valid() ||
+          !node.out[0].valid()) {
+        continue;
+      }
+      const auto& w = graph.tensor(node.src[0]);
+      const auto& x = graph.tensor(node.src[1]);
+      const auto& ids = graph.tensor(node.src[2]);
+      const auto& y = graph.tensor(node.out[0]);
+      const auto* wref = std::get_if<ir::WeightRef>(&w.binding);
+      if (wref != nullptr && wref->layer != 0) continue;
+      const std::uint64_t k = x.ne(0);
+      const std::uint64_t n = w.ne(1);
+      const std::uint64_t experts = std::max<std::uint64_t>(w.ne(2), 1);
+      const std::uint64_t active = std::max<std::uint64_t>(ids.ne(0), 1);
+      if (k == 0 || n == 0) continue;
+      append_unique(AutotuneShapeCandidate{
+          .op = node.key,
+          .weight_encoding = w.format.encoding,
+          .weight_layout = w.format.layout,
+          .weight_params = w.format.params,
+          .input_encoding = x.format.encoding,
+          .input_layout = x.format.layout,
+          .output_encoding = y.format.encoding,
+          .output_layout = y.format.layout,
+          .k = k,
+          .n = n,
+          .weight_ref = wref != nullptr ? std::optional<ir::WeightRef>(*wref) : std::nullopt,
+          .experts = experts,
+          .active_experts = active,
+      });
+    } else if (node.key == ir::Primitive(ir::Op::kAttention) && !seen_layer0_attention &&
+               node.nsrc >= 3 && node.nout >= 1) {
+      if (!node.src[0].valid() || !node.src[1].valid() || !node.src[2].valid() ||
+          !node.out[0].valid()) {
+        continue;
+      }
+      const auto& q = graph.tensor(node.src[0]);
+      const auto& kt = graph.tensor(node.src[1]);
+      const auto& v = graph.tensor(node.src[2]);
+      const auto& y = graph.tensor(node.out[0]);
+      const std::uint64_t dk = q.ne(0);
+      const std::uint64_t dv = v.ne(0);
+      const std::uint64_t heads = std::max<std::uint64_t>(q.ne(2), 1);
+      const std::uint64_t kv_heads = std::max<std::uint64_t>(kt.ne(2), 1);
+      const std::uint64_t kv_len = std::max<std::uint64_t>(kt.ne(1), 64);
+      if (dk == 0 || dv == 0) continue;
+      seen_layer0_attention = true;
+      append_unique(AutotuneShapeCandidate{
+          .op = node.key,
+          .weight_encoding = kt.format.encoding,
+          .weight_layout = kt.format.layout,
+          .weight_params = kt.format.params,
+          .input_encoding = q.format.encoding,
+          .input_layout = q.format.layout,
+          .output_encoding = y.format.encoding,
+          .output_layout = y.format.layout,
+          .k = dk,
+          .n = dv,
+          .heads = heads,
+          .kv_heads = kv_heads,
+          .kv_len = kv_len,
+      });
+    }
+  }
+  return out;
+}
+
 std::vector<AutotuneShapeCandidate> ExtractLayer0MatMulShapes(const ir::Graph& graph) {
   std::vector<AutotuneShapeCandidate> out;
   const auto nodes = graph.nodes();
@@ -227,40 +402,165 @@ std::expected<AutotuneResult, std::string> RunStartupAutotune(
 
       // Build descriptors for SelectionView::Candidates so we race ONLY
       // candidates already numerically qualified by SelectionView (D-126/D-130).
-      ir::TensorDesc w_desc{};
-      w_desc.role = ir::Role::kWeight;
-      w_desc.format = format::TensorFormat{
-          .encoding = shape.weight_encoding,
-          .params = shape.weight_params,
-          .layout = shape.weight_layout,
-          .shape = format::Shape{.ne = {shape.k, shape.n, 1, 1}, .rank = 2},
-      };
-      ir::TensorDesc x_desc{};
-      x_desc.role = ir::Role::kActivation;
-      x_desc.format = format::TensorFormat{
-          .encoding = shape.input_encoding,
-          .layout = shape.input_layout,
-          .shape = format::Shape{.ne = {shape.k, rows, 1, 1}, .rank = 2},
-      };
-      ir::TensorDesc y_desc{};
-      y_desc.role = ir::Role::kActivation;
-      y_desc.format = format::TensorFormat{
-          .encoding = shape.output_encoding,
-          .layout = shape.output_layout,
-          .shape = format::Shape{.ne = {shape.n, rows, 1, 1}, .rank = 2},
-      };
-      const std::array<const ir::TensorDesc*, 2> sources = {&w_desc, &x_desc};
-      const std::array<const ir::TensorDesc*, 1> outputs = {&y_desc};
-      const std::array<execution::OperandBinding, 2> bindings = {
-          execution::OperandBinding{
-              .source = execution::OperandSource::kWholeWeight,
-              .stored = {.rank = 2, .stacked = 1, .expert_array = false},
-          },
-          execution::OperandBinding{.source = execution::OperandSource::kOther},
-      };
-
-      const auto candidates =
-          selection.Candidates(shape.op, sources, outputs, {}, false, false, bindings);
+      std::vector<std::size_t> candidates;
+      if (shape.op == ir::Primitive(ir::Op::kMatMul)) {
+        ir::TensorDesc w_desc{};
+        w_desc.role = ir::Role::kWeight;
+        w_desc.format = format::TensorFormat{
+            .encoding = shape.weight_encoding,
+            .params = shape.weight_params,
+            .layout = shape.weight_layout,
+            .shape = format::Shape{.ne = {shape.k, shape.n, 1, 1}, .rank = 2},
+        };
+        ir::TensorDesc x_desc{};
+        x_desc.role = ir::Role::kActivation;
+        x_desc.format = format::TensorFormat{
+            .encoding = shape.input_encoding,
+            .layout = shape.input_layout,
+            .shape = format::Shape{.ne = {shape.k, rows, 1, 1}, .rank = 2},
+        };
+        ir::TensorDesc y_desc{};
+        y_desc.role = ir::Role::kActivation;
+        y_desc.format = format::TensorFormat{
+            .encoding = shape.output_encoding,
+            .layout = shape.output_layout,
+            .shape = format::Shape{.ne = {shape.n, rows, 1, 1}, .rank = 2},
+        };
+        const std::array<const ir::TensorDesc*, 2> sources = {&w_desc, &x_desc};
+        const std::array<const ir::TensorDesc*, 1> outputs = {&y_desc};
+        const std::array<execution::OperandBinding, 2> bindings = {
+            execution::OperandBinding{
+                .source = execution::OperandSource::kWholeWeight,
+                .stored = {.rank = 2, .stacked = 1, .expert_array = false},
+            },
+            execution::OperandBinding{.source = execution::OperandSource::kOther},
+        };
+        candidates = selection.Candidates(shape.op, sources, outputs, {}, false, false, bindings);
+      } else if (shape.op == ir::Fused(ir::FusedKind::kMatMulGlu)) {
+        ir::TensorDesc w_desc{};
+        w_desc.role = ir::Role::kWeight;
+        w_desc.format = format::TensorFormat{
+            .encoding = shape.weight_encoding,
+            .params = shape.weight_params,
+            .layout = shape.weight_layout,
+            .shape = format::Shape{.ne = {shape.k, shape.n, 1, 1}, .rank = 2},
+        };
+        ir::TensorDesc x_desc{};
+        x_desc.role = ir::Role::kActivation;
+        x_desc.format = format::TensorFormat{
+            .encoding = shape.input_encoding,
+            .layout = shape.input_layout,
+            .shape = format::Shape{.ne = {shape.k, rows, 1, 1}, .rank = 2},
+        };
+        ir::TensorDesc y_desc{};
+        y_desc.role = ir::Role::kActivation;
+        y_desc.format = format::TensorFormat{
+            .encoding = shape.output_encoding,
+            .layout = shape.output_layout,
+            .shape = format::Shape{.ne = {shape.n, rows, 1, 1}, .rank = 2},
+        };
+        const std::array<const ir::TensorDesc*, 3> sources = {&w_desc, &w_desc, &x_desc};
+        const std::array<const ir::TensorDesc*, 1> outputs = {&y_desc};
+        const std::array<execution::OperandBinding, 3> bindings = {
+            execution::OperandBinding{
+                .source = execution::OperandSource::kWholeWeight,
+                .stored = {.rank = 2, .stacked = 1, .expert_array = false},
+            },
+            execution::OperandBinding{
+                .source = execution::OperandSource::kWholeWeight,
+                .stored = {.rank = 2, .stacked = 1, .expert_array = false},
+            },
+            execution::OperandBinding{.source = execution::OperandSource::kOther},
+        };
+        candidates = selection.Candidates(shape.op, sources, outputs, {}, false, false, bindings);
+      } else if (shape.op == ir::Primitive(ir::Op::kMatMulId)) {
+        const std::uint64_t experts = std::max<std::uint64_t>(shape.experts, 1);
+        const std::uint64_t active = std::max<std::uint64_t>(shape.active_experts, 1);
+        ir::TensorDesc w_desc{};
+        w_desc.role = ir::Role::kWeight;
+        w_desc.format = format::TensorFormat{
+            .encoding = shape.weight_encoding,
+            .params = shape.weight_params,
+            .layout = shape.weight_layout,
+            .shape = format::Shape{.ne = {shape.k, shape.n, experts, 1}, .rank = 3},
+        };
+        ir::TensorDesc x_desc{};
+        x_desc.role = ir::Role::kActivation;
+        x_desc.format = format::TensorFormat{
+            .encoding = shape.input_encoding,
+            .layout = shape.input_layout,
+            .shape = format::Shape{.ne = {shape.k, 1, rows, 1}, .rank = 3},
+        };
+        ir::TensorDesc ids_desc{};
+        ids_desc.role = ir::Role::kActivation;
+        ids_desc.format = format::TensorFormat{
+            .encoding = format::Encoding::kI32,
+            .layout = format::Layout::kDense,
+            .shape = format::Shape{.ne = {active, rows, 1, 1}, .rank = 2},
+        };
+        ir::TensorDesc y_desc{};
+        y_desc.role = ir::Role::kActivation;
+        y_desc.format = format::TensorFormat{
+            .encoding = shape.output_encoding,
+            .layout = shape.output_layout,
+            .shape = format::Shape{.ne = {shape.n, active, rows, 1}, .rank = 3},
+        };
+        const std::array<const ir::TensorDesc*, 3> sources = {&w_desc, &x_desc, &ids_desc};
+        const std::array<const ir::TensorDesc*, 1> outputs = {&y_desc};
+        const std::array<execution::OperandBinding, 3> bindings = {
+            execution::OperandBinding{
+                .source = execution::OperandSource::kWholeWeight,
+                .stored = {.rank = 3,
+                           .stacked = static_cast<std::uint8_t>(std::min<std::uint64_t>(experts, 255)),
+                           .expert_array = true},
+            },
+            execution::OperandBinding{.source = execution::OperandSource::kOther},
+            execution::OperandBinding{.source = execution::OperandSource::kOther},
+        };
+        candidates = selection.Candidates(shape.op, sources, outputs, {}, false, false, bindings);
+      } else if (shape.op == ir::Primitive(ir::Op::kAttention)) {
+        const std::uint64_t heads = std::max<std::uint64_t>(shape.heads, 1);
+        const std::uint64_t kv_heads = std::max<std::uint64_t>(shape.kv_heads, 1);
+        const std::uint64_t kv_len = std::max<std::uint64_t>(shape.kv_len, rows);
+        ir::TensorDesc q_desc{};
+        q_desc.role = ir::Role::kActivation;
+        q_desc.format = format::TensorFormat{
+            .encoding = shape.input_encoding,
+            .layout = shape.input_layout,
+            .shape = format::Shape{.ne = {shape.k, rows, heads, 1}, .rank = 4},
+        };
+        ir::TensorDesc k_desc{};
+        k_desc.role = ir::Role::kState;
+        k_desc.format = format::TensorFormat{
+            .encoding = shape.weight_encoding,
+            .params = shape.weight_params,
+            .layout = shape.weight_layout,
+            .shape = format::Shape{.ne = {shape.k, kv_len, kv_heads, 1}, .rank = 4},
+        };
+        ir::TensorDesc v_desc{};
+        v_desc.role = ir::Role::kState;
+        v_desc.format = format::TensorFormat{
+            .encoding = shape.weight_encoding,
+            .params = shape.weight_params,
+            .layout = shape.weight_layout,
+            .shape = format::Shape{.ne = {shape.n, kv_len, kv_heads, 1}, .rank = 4},
+        };
+        ir::TensorDesc y_desc{};
+        y_desc.role = ir::Role::kActivation;
+        y_desc.format = format::TensorFormat{
+            .encoding = shape.output_encoding,
+            .layout = shape.output_layout,
+            .shape = format::Shape{.ne = {shape.n, heads, rows, 1}, .rank = 4},
+        };
+        const std::array<const ir::TensorDesc*, 3> sources = {&q_desc, &k_desc, &v_desc};
+        const std::array<const ir::TensorDesc*, 1> outputs = {&y_desc};
+        const std::array<execution::OperandBinding, 3> bindings = {
+            execution::OperandBinding{.source = execution::OperandSource::kOther},
+            execution::OperandBinding{.source = execution::OperandSource::kState},
+            execution::OperandBinding{.source = execution::OperandSource::kState},
+        };
+        candidates = selection.Candidates(shape.op, sources, outputs, {}, false, false, bindings);
+      }
       if (candidates.size() < 2) continue;
 
       ++result.shapes_tested;
@@ -658,6 +958,215 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
   };
 
   return RunStartupAutotune(selection, raceable, timer, config.options);
+}
+
+namespace {
+
+namespace fs = std::filesystem;
+namespace json = llmp::base::json;
+
+constexpr std::string_view kKernelCacheSubdir = "tuning/kernels";
+constexpr std::string_view kKernelCacheFormat = "llmp-kernel-autotune-v1";
+constexpr std::size_t kMaxKernelCacheBytes = std::size_t{256} << 10U;
+constexpr std::size_t kMaxCachedWinners = 2048;
+
+std::string KernelCacheFilename(const KernelAutotuneCacheKey& key) {
+  const std::string material =
+      std::format("{}\n{}\n{}", key.device_class, key.driver, key.build_digest);
+  const std::string digest = base::ToHex(base::Sha256().Update(material).Finish());
+  return std::format("{}.json", std::string_view(digest).substr(0, 24));
+}
+
+std::string JsonEscape(std::string_view text) {
+  std::string out;
+  out.reserve(text.size() + 2);
+  out.push_back('"');
+  for (const char ch : text) {
+    if (ch == '"' || ch == '\\') {
+      out.push_back('\\');
+      out.push_back(ch);
+    } else if (static_cast<unsigned char>(ch) >= 0x20) {
+      out.push_back(ch);
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+}  // namespace
+
+std::filesystem::path KernelAutotuneCachePath(const std::filesystem::path& state_dir,
+                                              const KernelAutotuneCacheKey& key) {
+  return state_dir / kKernelCacheSubdir / KernelCacheFilename(key);
+}
+
+std::optional<OwnedTunedShapes> LoadKernelAutotuneCache(const std::filesystem::path& state_dir,
+                                                        const KernelAutotuneCacheKey& key) {
+  if (state_dir.empty() || key.device_class.empty() || key.build_digest.empty()) {
+    return std::nullopt;
+  }
+  const auto text =
+      platform::ReadSmallFile(KernelAutotuneCachePath(state_dir, key), kMaxKernelCacheBytes);
+  if (!text) return std::nullopt;
+
+  json::Limits limits;
+  limits.max_bytes = kMaxKernelCacheBytes;
+  auto doc = json::Parse(*text, limits);
+  if (!doc || !doc->root().is_object()) return std::nullopt;
+
+  const json::Value root = doc->root();
+  const auto fmt = root.find("format");
+  const auto dev = root.find("device_class");
+  const auto drv = root.find("driver");
+  const auto bld = root.find("build_digest");
+  const auto winners = root.find("winners");
+  if (!fmt || !fmt->is_string() || fmt->string() != kKernelCacheFormat || !dev ||
+      !dev->is_string() || dev->string() != key.device_class || !drv || !drv->is_string() ||
+      drv->string() != key.driver || !bld || !bld->is_string() ||
+      bld->string() != key.build_digest || !winners || !winners->is_array() ||
+      winners->size() > kMaxCachedWinners) {
+    return std::nullopt;
+  }
+
+  OwnedTunedShapes out;
+  for (std::size_t i = 0; i < winners->size(); ++i) {
+    const json::Value item = winners->at(i);
+    if (!item.is_object()) return std::nullopt;
+    const auto impl = item.find("impl");
+    const auto rows = item.find("rows");
+    const auto k = item.find("k");
+    const auto n = item.find("n");
+    if (!impl || !impl->is_string() || impl->string().empty() || !rows || !rows->is_integer() ||
+        !k || !k->is_integer() || !n || !n->is_integer()) {
+      return std::nullopt;
+    }
+    const auto rows_v = rows->int64();
+    const auto k_v = k->int64();
+    const auto n_v = n->int64();
+    if (!rows_v || *rows_v <= 0 || *rows_v > UINT32_MAX || !k_v || *k_v <= 0 || *k_v > UINT32_MAX ||
+        !n_v || *n_v <= 0 || *n_v > UINT32_MAX) {
+      return std::nullopt;
+    }
+
+    execution::TunedShape shape{};
+    shape.rows = static_cast<std::uint32_t>(*rows_v);
+    shape.k = static_cast<std::uint32_t>(*k_v);
+    shape.n = static_cast<std::uint32_t>(*n_v);
+    shape.measured_winner = true;
+
+    if (const auto wenc = item.find("weight_encoding"); wenc && wenc->is_string()) {
+      const auto enc = format::EncodingByName(wenc->string());
+      if (!enc) return std::nullopt;
+      shape.weight_encoding = *enc;
+    }
+    if (const auto oenc = item.find("output_encoding"); oenc && oenc->is_string()) {
+      const auto enc = format::EncodingByName(oenc->string());
+      if (!enc) return std::nullopt;
+      shape.output_encoding = *enc;
+    }
+    if (const auto wbits = item.find("weight_bits"); wbits && wbits->is_integer()) {
+      const auto bv = wbits->int64();
+      if (!bv || *bv < 0 || *bv > 255) return std::nullopt;
+      shape.weight_bits = static_cast<std::uint8_t>(*bv);
+    }
+    if (const auto cb = item.find("weight_codebook"); cb && cb->is_integer()) {
+      const auto cv = cb->int64();
+      if (!cv || *cv < 0 || *cv > 255) return std::nullopt;
+      const auto codebook = static_cast<format::Codebook>(*cv);
+      if (codebook != format::Codebook::kNone) {
+        if (!format::IsValidCodebook(codebook)) return std::nullopt;
+        shape.weight_codebook = codebook;
+      }
+    }
+    if (const auto ar = item.find("all_rows"); ar && ar->is_bool()) {
+      shape.all_rows = ar->boolean();
+    }
+    float speedup = 1.0F;
+    if (const auto sp = item.find("speedup"); sp && sp->is_number()) {
+      const auto sv = sp->float64();
+      if (sv && std::isfinite(*sv) && *sv > 0.0) {
+        speedup = static_cast<float>(*sv);
+      }
+    }
+    out.Add(impl->string(), shape, speedup);
+  }
+  return out;
+}
+
+std::expected<void, std::string> SaveKernelAutotuneCache(const std::filesystem::path& state_dir,
+                                                         const KernelAutotuneCacheKey& key,
+                                                         const OwnedTunedShapes& shapes) {
+  if (state_dir.empty() || key.device_class.empty() || key.build_digest.empty()) {
+    return std::unexpected("kernel autotune cache requires state_dir, device_class, and build");
+  }
+  if (shapes.empty()) {
+    return std::unexpected("kernel autotune cache has no winners to persist");
+  }
+
+  OwnedTunedShapes merged;
+  if (auto existing = LoadKernelAutotuneCache(state_dir, key)) {
+    merged = std::move(*existing);
+  }
+  merged.MergeFrom(shapes);
+
+  std::error_code ec;
+  const fs::path parent = state_dir / "tuning";
+  fs::create_directories(parent, ec);
+  if (ec) {
+    return std::unexpected(std::format("{}: {}", parent.string(), ec.message()));
+  }
+  const fs::path dir = state_dir / kKernelCacheSubdir;
+  const auto dfd = platform::OpenPrivateDirectory(-1, dir.c_str());
+  if (!dfd) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
+    return std::unexpected(std::format("{}: {}", dir.string(), std::strerror(dfd.error())));
+  }
+
+  std::string payload = std::format(
+      "{{\"format\":\"{}\",\"device_class\":{},\"driver\":{},\"build_digest\":{},\"winners\":[",
+      kKernelCacheFormat, JsonEscape(key.device_class), JsonEscape(key.driver),
+      JsonEscape(key.build_digest));
+  const auto list = merged.shapes();
+  const auto sp = merged.speedups();
+  for (std::size_t i = 0; i < list.size() && i < kMaxCachedWinners; ++i) {
+    if (i != 0) payload += ',';
+    const auto& s = list[i];
+    const float raw_speedup = i < sp.size() ? sp[i] : 1.0F;
+    const float speedup =
+        (std::isfinite(raw_speedup) && raw_speedup > 0.0F) ? raw_speedup : 1.0F;
+    payload += std::format("{{\"impl\":{},\"rows\":{},\"k\":{},\"n\":{},\"speedup\":{:.4f}",
+                           JsonEscape(s.implementation), s.rows, s.k, s.n, speedup);
+    if (s.weight_encoding) {
+      payload += std::format(",\"weight_encoding\":{}",
+                             JsonEscape(format::Info(*s.weight_encoding).name));
+    }
+    if (s.output_encoding) {
+      payload += std::format(",\"output_encoding\":{}",
+                             JsonEscape(format::Info(*s.output_encoding).name));
+    }
+    if (s.weight_bits != 0) {
+      payload += std::format(",\"weight_bits\":{}", s.weight_bits);
+    }
+    if (s.weight_codebook) {
+      payload += std::format(",\"weight_codebook\":{}",
+                             static_cast<std::uint32_t>(*s.weight_codebook));
+    }
+    if (s.all_rows) {
+      payload += ",\"all_rows\":true";
+    }
+    payload += '}';
+  }
+  payload += "]}\n";
+
+  const std::string name = KernelCacheFilename(key);
+  const auto written = platform::ReplacePrivateFile(*dfd, name.c_str(), payload);
+  (void)::close(*dfd);
+  if (!written) {
+    return std::unexpected(
+        // NOLINTNEXTLINE(concurrency-mt-unsafe)
+        std::format("{}: {}", (dir / name).string(), std::strerror(written.error())));
+  }
+  return {};
 }
 
 }  // namespace llmp::runtime

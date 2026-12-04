@@ -143,6 +143,8 @@ struct ComponentBuildOptions {
   // With injected_prompts: whether injected media spans attend bidirectionally
   // (false for causal-only encoders such as Pixtral, Qwen3-VL, Llama 4 Scout).
   bool bidirectional_spans = true;
+  // Optional state directory for persisting startup kernel autotune winners.
+  std::filesystem::path state_dir{};
 };
 
 // The parts of `entry`'s model (its artifact and drafter in `store`), made

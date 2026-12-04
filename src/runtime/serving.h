@@ -106,6 +106,7 @@
 #include "runtime/prefill.h"
 #include "runtime/prefix_key.h"
 #include "runtime/pressure_trim.h"
+#include "runtime/runtime_tuning_store.h"
 #include "runtime/snapshot_store.h"
 #include "runtime/state_keeper.h"
 #include "runtime/turn_reuse.h"
@@ -1140,6 +1141,9 @@ class Llm : public Served {
   // for and the values known (the record's when it registered, then what
   // Server::RecordCalibrations wrote).
   CalibrationSamples& calibration_samples() { return calibration_samples_; }
+  const RuntimeTuningTracker& tuning_tracker() const { return tuning_tracker_; }
+  void PersistRuntimeTuning();
+  void ObservePrefillTelemetry(std::uint32_t tokens, double elapsed_seconds, bool full_prompt);
   struct CalibrationRecord {
     CalibrationKey key;
     Calibration known;
@@ -2238,6 +2242,9 @@ class Llm : public Served {
   std::optional<engine::AdaptiveDraftPrior> adaptive_draft_prior_;
   std::string adaptive_drafter_kind_;
   void PersistAdaptivePriorForSlot(std::uint32_t slot);
+  RuntimeTuningTracker tuning_tracker_;
+  std::string tuning_device_fingerprint_;
+  RuntimeTuningKey TuningKey() const;
   std::optional<execution::AdaptiveWaveMode> wave_mode_;
   // Both forms alternate at a width with no cost known until it is measured.
   WaveCostExploration wave_exploration_;
@@ -2910,6 +2917,13 @@ class Server {
   bool handoff_ = true;
   std::uint64_t page_read_bytes_ = 0;
   double page_read_seconds_ = 0;
+  RuntimeTuningTracker pager_tuning_;
+  std::string pager_device_fingerprint_;
+  std::uint64_t last_observed_spilled_bytes_ = 0;
+  double last_observed_spill_seconds_ = 0.0;
+  std::uint64_t last_observed_restored_bytes_ = 0;
+  double last_observed_restore_seconds_ = 0.0;
+  void PersistPagerTuning();
   bool started_ = false;
   bool token_catalog_ready_ = false;
   std::uint64_t startup_token_capacity_ = 0;

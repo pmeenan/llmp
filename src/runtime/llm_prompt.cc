@@ -468,8 +468,14 @@ Status Llm::PromptSession::CompleteChunk(std::uint32_t rows, double wall_seconds
   if (!scoring_) model_.calibration_samples_.PrefillChunk(at, rows, accounted_seconds);
   from_zero_ = from_zero_ || at == 0;
   chunk_seconds_ += accounted_seconds;
-  if (!scoring_ && from_zero_ && end == tokens_.size())
-    model_.calibration_samples_.Prefill(end, chunk_seconds_);
+  if (!scoring_) {
+    if (from_zero_ && end == tokens_.size()) {
+      model_.calibration_samples_.Prefill(end, chunk_seconds_);
+      model_.ObservePrefillTelemetry(end, chunk_seconds_, /*full_prompt=*/true);
+    } else if (!from_zero_) {
+      model_.ObservePrefillTelemetry(rows, accounted_seconds, /*full_prompt=*/false);
+    }
+  }
   if (scoring_) {
     if (!scored.bytes.empty()) {
       if (!scored.valid() || scored.first != at || scored.rows != rows) {
@@ -877,6 +883,9 @@ Status Llm::Prefill(Branch& branch, std::span<const std::int32_t> tokens, std::v
           chunk_seconds += seconds;
           if (from_zero && completed == all.size()) {
             calibration_samples_.Prefill(completed, chunk_seconds);
+            ObservePrefillTelemetry(completed, chunk_seconds, /*full_prompt=*/true);
+          } else if (!from_zero) {
+            ObservePrefillTelemetry(n, seconds, /*full_prompt=*/false);
           }
         } else {
           branch.capacity_refused_ = CapacityRefused(branch);
