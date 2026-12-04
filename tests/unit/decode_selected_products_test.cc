@@ -552,7 +552,8 @@ TEST(DecodeSelectedProducts, GgmlNvfp4DequantGemmIsGb10OnlyAndNeverTensorScaled)
                                 .rows = 4096,
                                 .k = 2560,
                                 .n = 9216,
-                                .arch = arch};
+                                .arch = arch,
+                                .features = ex::FeaturesForArch(arch)};
     return at->capability->accepts(q);
   };
   EXPECT_TRUE(accepts(121, false));  // Q35-DQ re-gate
@@ -2264,12 +2265,24 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
     }
   }
 
-  // Software FP8 dequant prefill gates on (kF16Mma && !kHwFp8): sm_86 accepts it
-  // while sm_89 (RTX 4090, which has kHwFp8) rejects it.
-  if (de::CompiledFor(86)) {
-    auto created = ex::Registry::Create(de::Implementations());
-    ASSERT_TRUE(created);
-    const std::array operands = {
+  // Positive-capability FP8 prefill & GLU dispatch across architectures:
+  // pre-TMA MMA GPUs (sm_80, sm_86, sm_89) select dequant_gemm / dequant_gemm_glu
+  // (never falling into a no-man's-land kMatrix hole on sm_89 where kHwFp8 && !kTma);
+  // TMA GPUs (sm_90+) promote to native fp8_gemm when compiled.
+  auto created = ex::Registry::Create(de::Implementations());
+  ASSERT_TRUE(created);
+
+  // Pick a compiled arch so CompiledFor(q.arch) passes while we sweep synthetic
+  // capability feature masks (and verify portable arch=0 DeviceRange matching).
+  std::uint32_t probe_arch = 0;
+  for (const std::uint32_t a : {89U, 86U, 80U, 90U, 120U, 121U}) {
+    if (de::CompiledFor(a)) {
+      probe_arch = a;
+      break;
+    }
+  }
+  if (probe_arch != 0U) {
+    const std::array fp8_matmul_ops = {
         ex::OperandFormat{.operand = 0,
                           .encoding = fmt::Encoding::kFp8Scaled,
                           .layout = fmt::Layout::kSplit,
@@ -2284,23 +2297,145 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
                           .layout = fmt::Layout::kDense,
                           .ne = {128, 512, 1, 1}},
     };
-    ex::CapabilityQuery q{.op = ir::Primitive(ir::Op::kMatMul),
-                          .operands = operands,
-                          .rows = 512,
-                          .k = 128,
-                          .n = 128,
-                          .arch = 86,
-                          .features = ex::FeaturesForArch(86)};
-    const auto sm86_cands = ex::Candidates(*created, q);
-    EXPECT_TRUE(std::ranges::any_of(sm86_cands, [&](std::size_t i) {
-      return created->at(i).name == "llmp.decode.dequant_gemm.fp8_scaled.split";
-    }));
-    q.arch = 89;
-    q.features = ex::FeaturesForArch(89);
-    const auto sm89_cands = ex::Candidates(*created, q);
-    EXPECT_FALSE(std::ranges::any_of(sm89_cands, [&](std::size_t i) {
-      return created->at(i).name == "llmp.decode.dequant_gemm.fp8_scaled.split";
-    }));
+    const std::array fp8_glu_ops = {
+        ex::OperandFormat{.operand = 0,
+                          .encoding = fmt::Encoding::kFp8Scaled,
+                          .layout = fmt::Layout::kSplit,
+                          .params = {.block_rows = 128, .block_cols = 128},
+                          .ne = {128, 128, 1, 1}},
+        ex::OperandFormat{.operand = 1,
+                          .encoding = fmt::Encoding::kFp8Scaled,
+                          .layout = fmt::Layout::kSplit,
+                          .params = {.block_rows = 128, .block_cols = 128},
+                          .ne = {128, 128, 1, 1}},
+        ex::OperandFormat{.operand = 2,
+                          .encoding = fmt::Encoding::kF32,
+                          .layout = fmt::Layout::kDense,
+                          .ne = {128, 512, 1, 1}},
+        ex::OperandFormat{.operand = ex::kOutputOperand,
+                          .encoding = fmt::Encoding::kF32,
+                          .layout = fmt::Layout::kDense,
+                          .ne = {128, 512, 1, 1}},
+    };
+    for (const std::uint32_t synth_arch : {80U, 86U, 89U}) {
+      ex::CapabilityQuery q{.op = ir::Primitive(ir::Op::kMatMul),
+                            .operands = fp8_matmul_ops,
+                            .rows = 512,
+                            .k = 128,
+                            .n = 128,
+                            .arch = probe_arch,
+                            .features = ex::FeaturesForArch(synth_arch)};
+      const auto cands = ex::Candidates(*created, q);
+      ASSERT_FALSE(cands.empty()) << "sm_" << synth_arch;
+      EXPECT_EQ(created->at(cands.front()).name, "llmp.decode.dequant_gemm.fp8_scaled.split")
+          << "sm_" << synth_arch << " must not fall into generic kMatrix";
+
+      ex::CapabilityQuery q_glu{.op = ir::Fused(ir::FusedKind::kMatMulGlu),
+                                .operands = fp8_glu_ops,
+                                .rows = 512,
+                                .k = 128,
+                                .n = 128,
+                                .arch = probe_arch,
+                                .features = ex::FeaturesForArch(synth_arch)};
+      const auto glu_cands = ex::Candidates(*created, q_glu);
+      ASSERT_FALSE(glu_cands.empty()) << "sm_" << synth_arch;
+      EXPECT_EQ(created->at(glu_cands.front()).name,
+                "llmp.decode.dequant_gemm_glu.fp8_scaled.split")
+          << "sm_" << synth_arch;
+    }
+
+    // AWQ/GPTQ F16-zp GLU fusion must stay enabled past 1024 rows (e.g. PF2048).
+    const std::array f16_zp_glu_ops = {
+        ex::OperandFormat{.operand = 0,
+                          .encoding = fmt::Encoding::kAffine,
+                          .layout = fmt::Layout::kSplit,
+                          .params = {.bits = 4,
+                                     .group = 128,
+                                     .scale = fmt::AffineScale::kF16,
+                                     .zero_point = true,
+                                     .f16_activations = true},
+                          .ne = {128, 128, 1, 1}},
+        ex::OperandFormat{.operand = 1,
+                          .encoding = fmt::Encoding::kAffine,
+                          .layout = fmt::Layout::kSplit,
+                          .params = {.bits = 4,
+                                     .group = 128,
+                                     .scale = fmt::AffineScale::kF16,
+                                     .zero_point = true,
+                                     .f16_activations = true},
+                          .ne = {128, 128, 1, 1}},
+        ex::OperandFormat{.operand = 2,
+                          .encoding = fmt::Encoding::kF32,
+                          .layout = fmt::Layout::kDense,
+                          .ne = {128, 2048, 1, 1}},
+        ex::OperandFormat{.operand = ex::kOutputOperand,
+                          .encoding = fmt::Encoding::kF32,
+                          .layout = fmt::Layout::kDense,
+                          .ne = {128, 2048, 1, 1}},
+    };
+    ex::CapabilityQuery q_awq_glu{.op = ir::Fused(ir::FusedKind::kMatMulGlu),
+                                  .operands = f16_zp_glu_ops,
+                                  .rows = 2048,
+                                  .k = 128,
+                                  .n = 128,
+                                  .arch = probe_arch,
+                                  .features = ex::FeaturesForArch(89)};
+    const auto awq_glu_cands = ex::Candidates(*created, q_awq_glu);
+    ASSERT_FALSE(awq_glu_cands.empty());
+    EXPECT_EQ(created->at(awq_glu_cands.front()).name, "llmp.decode.dequant_gemm_glu.affine.split");
+
+    // Feature Monotonicity invariant: across sm_75..sm_130 synthetic profiles
+    // (with kDeclaredFp8Inputs enabled so native kFp8Gemm participates when
+    // compiled), adding any single capability bit F never degrades the winning
+    // candidate's (rung, priority) rank.
+    constexpr std::array kProfileArches = {75U, 80U, 86U, 89U, 90U, 100U, 120U, 121U, 130U};
+    constexpr std::array kAllFeatureBits = {
+        ex::kBf16Mma, ex::kInt8Mma,  ex::kHwFp8, ex::kHwFp4, ex::kBlockScaledMma,
+        ex::kF16Mma,  ex::kClusters, ex::kPdl,   ex::kTma,
+    };
+    const std::array<std::string_view, 1> fp8_opts{ex::kDeclaredFp8Inputs};
+    const bool has_fp8_gemm = find("llmp.decode.fp8_gemm.fp8_scaled.split") != nullptr;
+    for (const std::uint32_t synth_arch : kProfileArches) {
+      const std::uint32_t base_f = ex::FeaturesForArch(synth_arch);
+      ex::CapabilityQuery q_base{.op = ir::Primitive(ir::Op::kMatMul),
+                                 .operands = fp8_matmul_ops,
+                                 .rows = 512,
+                                 .k = 128,
+                                 .n = 128,
+                                 .arch = probe_arch,
+                                 .features = base_f};
+      q_base.policy.options = fp8_opts;
+      const auto base_cands = ex::Candidates(*created, q_base);
+      ASSERT_FALSE(base_cands.empty()) << "sm_" << synth_arch;
+      const auto& base_cap = *created->at(base_cands.front()).capability;
+      if (has_fp8_gemm && synth_arch >= 90U) {
+        EXPECT_EQ(created->at(base_cands.front()).name, "llmp.decode.fp8_gemm.fp8_scaled.split")
+            << "sm_" << synth_arch;
+      }
+      for (const std::uint32_t bit : kAllFeatureBits) {
+        ex::CapabilityQuery q_plus = q_base;
+        q_plus.features = base_f | bit;
+        const auto plus_cands = ex::Candidates(*created, q_plus);
+        ASSERT_FALSE(plus_cands.empty()) << "sm_" << synth_arch << " | " << bit;
+        const auto& plus_cap = *created->at(plus_cands.front()).capability;
+        EXPECT_TRUE(static_cast<int>(plus_cap.rung) < static_cast<int>(base_cap.rung) ||
+                    (plus_cap.rung == base_cap.rung && plus_cap.priority >= base_cap.priority))
+            << "monotonicity violated on sm_" << synth_arch << " adding bit " << bit << " ("
+            << created->at(base_cands.front()).name << " -> "
+            << created->at(plus_cands.front()).name << ")";
+      }
+    }
+  }
+
+  // Portable arch=0 DeviceRange check: core MMA kernels do not require CUDA min_arch=80.
+  for (const char* name : {"llmp.decode.matrix.fp8_scaled.split",
+                           "llmp.decode.dequant_gemm.fp8_scaled.split",
+                           "llmp.decode.dequant_gemm_glu.affine.split"}) {
+    const auto* impl = find(name);
+    ASSERT_NE(impl, nullptr) << name;
+    ASSERT_TRUE(impl->capability.has_value()) << name;
+    EXPECT_EQ(impl->capability->device.min_arch, 0U) << name;
+    EXPECT_EQ(impl->capability->device.max_arch, 0xFFFFFFFFU) << name;
   }
 }
 }  // namespace

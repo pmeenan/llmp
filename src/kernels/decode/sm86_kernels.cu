@@ -92,32 +92,11 @@ inline Status Launched(const char* what) {
   return {};
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(LLMP_PRECISION_E2M1_CVT)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 inline constexpr std::uint32_t kFp16x2SignMask = (0x80U << 24U) | (0x80U << 8U);
-inline constexpr std::uint32_t kUe4m3x2SignMask = (0x80U << 8U) | 0x80U;
-
-__device__ __forceinline__ uint4 Sm86LoadStream128(const void* p) {
-  uint4 v;
-  asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ std::uint32_t SwizzleX4(std::uint32_t f4) {
-  return f4 ^ ((f4 >> 3U) & 3U);
-}
 
 __device__ __forceinline__ float RowScale(const Operand& p, std::uint32_t row) {
   return p.tensor_scale != nullptr ? __ldg(p.tensor_scale + (row / p.rows_per_scale)) : 1.0f;
-}
-
-__device__ __forceinline__ float WarpSum(float v) {
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    v += __shfl_xor_sync(0xFFFFFFFFU, v, offset);
-  }
-  return v;
 }
 
 __device__ __forceinline__ float Sm86Silu(float g) { return g / (1.0f + expf(-g)); }
@@ -136,6 +115,35 @@ __device__ __forceinline__ float Sm86Glu(std::uint8_t kind, float g, float u, fl
     default:
       return Sm86Silu(g) * u;
   }
+}
+
+__host__ __device__ constexpr std::uint32_t PackNibbles4(std::uint32_t n0, std::uint32_t n1,
+                                                         std::uint32_t n2, std::uint32_t n3) {
+  return n0 | (n1 << 4U) | (n2 << 8U) | (n3 << 12U);
+}
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(LLMP_PRECISION_E2M1_CVT)
+inline constexpr std::uint32_t kUe4m3x2SignMask = (0x80U << 8U) | 0x80U;
+
+__device__ __forceinline__ uint4 Sm86LoadStream128(const void* p) {
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ std::uint32_t SwizzleX4(std::uint32_t f4) {
+  return f4 ^ ((f4 >> 3U) & 3U);
+}
+
+__device__ __forceinline__ float WarpSum(float v) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v += __shfl_xor_sync(0xFFFFFFFFU, v, offset);
+  }
+  return v;
 }
 
 // Every E2M1 nibble n is bit-exactly 2^14 * f16(((n & 8) << 12) | ((n & 7) << 9)),
@@ -945,11 +953,6 @@ constexpr std::uint32_t PackInt8x4(std::int8_t b0, std::int8_t b1, std::int8_t b
          (static_cast<std::uint32_t>(static_cast<std::uint8_t>(b3)) << 24U);
 }
 
-__host__ __device__ constexpr std::uint32_t PackNibbles4(std::uint32_t n0, std::uint32_t n1,
-                                                         std::uint32_t n2, std::uint32_t n3) {
-  return n0 | (n1 << 4U) | (n2 << 8U) | (n3 << 12U);
-}
-
 inline constexpr std::uint32_t kE2m1MagSelMask = PackNibbles4(7U, 7U, 7U, 7U);
 inline constexpr std::uint32_t kE2m1SignMask4 = PackNibbles4(8U, 8U, 8U, 8U);
 inline constexpr std::uint32_t kE2m1SignPermBase = PackNibbles4(0U, 1U, 2U, 3U);
@@ -1405,7 +1408,7 @@ std::optional<Status> LaunchNvfp4Int8PipeKind(const Args& a, const std::uint8_t*
   return std::nullopt;
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void Fp8CpAsync16(void* to, const void* from) {
   const auto at = static_cast<std::uint32_t>(__cvta_generic_to_shared(to));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(at), "l"(from) : "memory");
@@ -1458,7 +1461,7 @@ inline constexpr std::uint32_t kByteSignMask2 = (0x80U << 8U) | 0x80U;
 // 14 subnormals) is exactly 256.0 * f16(((b & 0x80) << 8) | ((b & 0x7F) << 7)).
 // SWAR NaN check routes 0x7F/0xFF through precision::E4m3; unpacked once per
 // word and shared across all Cols for exact F32 fmaf accumulation.
-__device__ __forceinline__ void UnpackE4m3Word4(std::uint32_t w, float (&out)[4]) {
+[[maybe_unused]] __device__ __forceinline__ void UnpackE4m3Word4(std::uint32_t w, float (&out)[4]) {
   if ((((w & kE4m3MagMask4) + kByteOnes4) & kByteSignMask4) != 0U) {
     constexpr float kInv256 = 0.00390625f;
     out[0] = E4m3(w & 0xFFU) * kInv256;
@@ -2144,7 +2147,7 @@ __global__ void __launch_bounds__(256)
     ConvertFp8Sm86InputKernel(const float* __restrict__ x, std::uint64_t x_stride,
                               std::uint32_t rows, std::uint32_t k, __half* __restrict__ a_f16,
                               float* __restrict__ a_sc) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const std::uint32_t steps = k >> 6U;
   const std::uint64_t total_blocks = static_cast<std::uint64_t>(rows) * steps;
   const std::uint32_t tid = threadIdx.x;
@@ -2213,7 +2216,7 @@ template <int kBM, int kStages, bool kPerTensor>
 __global__ void __launch_bounds__(kFp8PipeThreads, kBM == 64 ? 2 : 1)
     Fp8Sm86DensePipePreconvKernel(const Args a, const __half* __restrict__ a_f16,
                                   const float* __restrict__ a_sc, const std::uint32_t l2_group) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kMt = (kBM / 2) / 16;
   constexpr int kNt = (kFp8PipeBN / 4) / 8;
   extern __shared__ __align__(16) std::uint8_t dense_smem[];
@@ -2585,7 +2588,7 @@ template <int kStages, bool kPerTensor>
 __global__ void __launch_bounds__(kFp8PipeThreads, kStages == 2 ? 2 : 1)
     Fp8Sm86DensePipeGluKernel(const Args a, const __half* __restrict__ a_f16,
                               const float* __restrict__ a_sc, const std::uint32_t l2_group) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kBM = kFp8PipeBMSmall;       // 64
   constexpr int kMt = (kBM / 2) / 16;        // 2
   constexpr int kNt = (kFp8GluBN / 4) / 8;   // 2
@@ -3629,7 +3632,7 @@ std::optional<Status> TryLaunchNvfp4Sm86Int8Pipe(const Args& a, bool atoms, Stre
 template <int Regions>
 std::optional<Status> LaunchFp8Sm86VectorCommon(const Args& a, Stream stream) {
   const int arch = QueryDeviceArch();
-  if (arch < 80 || arch >= 89 || a.rows < 1U || a.rows > 16U || a.outputs == 0U ||
+  if (arch < 80 || arch >= 90 || a.rows < 1U || a.rows > 16U || a.outputs == 0U ||
       (a.w.k % kSegment) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.k) & 15U) != 0U) {
     return std::nullopt;
@@ -3708,7 +3711,7 @@ std::optional<Status> TryLaunchFp8Sm86VectorGlu(const Args& a, Stream stream) {
 
 std::optional<Status> TryLaunchFp8Sm86Matrix(const Args& a, Stream stream) {
   const int arch = QueryDeviceArch();
-  if (arch < 80 || arch >= 89 || a.rows < 17U || a.outputs == 0U || a.c != nullptr || a.relu2 ||
+  if (arch < 80 || arch >= 90 || a.rows < 17U || a.outputs == 0U || a.c != nullptr || a.relu2 ||
       a.x == nullptr || a.y == nullptr || (a.w.k % kFp8PipeBK) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.k) & 15U) != 0U) {
     return std::nullopt;
@@ -3753,7 +3756,7 @@ std::optional<Status> TryLaunchFp8Sm86Matrix(const Args& a, Stream stream) {
 
 std::optional<Status> TryLaunchFp8Sm86DequantGemm(const Args& a, Stream stream) {
   const int arch = QueryDeviceArch();
-  if (arch < 80 || arch >= 89 || a.rows < 17U || a.outputs == 0U || a.c != nullptr || a.relu2 ||
+  if (arch < 80 || a.rows < 17U || a.outputs == 0U || a.c != nullptr || a.relu2 ||
       a.x == nullptr || a.y == nullptr || a.prepared == nullptr || (a.w.k % kFp8PipeBK) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.k) & 15U) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.prepared) & 15U) != 0U)) {
@@ -3818,7 +3821,7 @@ std::optional<Status> TryLaunchFp8Sm86DequantGemm(const Args& a, Stream stream) 
 
 std::optional<Status> TryLaunchFp8Sm86DequantGemmGlu(const Args& a, Stream stream) {
   const int arch = QueryDeviceArch();
-  if (arch < 80 || arch >= 89 || a.rows < 17U || a.outputs == 0U || a.x == nullptr ||
+  if (arch < 80 || a.rows < 17U || a.outputs == 0U || a.x == nullptr ||
       a.y == nullptr || a.prepared == nullptr || a.w2.data == nullptr || a.w2.scales == nullptr ||
       a.w2.k != a.w.k || a.glu > 3U || (a.w.k % kFp8PipeBK) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | reinterpret_cast<std::uintptr_t>(a.w2.data) |

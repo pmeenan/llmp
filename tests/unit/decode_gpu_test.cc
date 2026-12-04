@@ -5606,8 +5606,16 @@ TEST_F(DecodeGpuTest, SelectedGluCapturesSameAndMixedFormatsInBothOperandOrders)
             const auto index = b * rows + r;
             const auto g = DotOf(gate->row(b / 2, j), x.row(index), k);
             const auto u = DotOf(up->row(b / 2, j), x.row(index), k);
-            const auto bg = Bound(g, Tolerance(declaration->gate, false, k));
-            const auto bu = Bound(u, Tolerance(declaration->up, false, k));
+            // Pre-Blackwell .rows NVFP4 vector_glu dispatches M>=2 to the
+            // register-direct FP16->FP32 m16n8k16 MMA kernel (0x1p-11 input
+            // rounding); row-invariant non-.rows keeps full FP32 tolerance.
+            const bool f16_mma_rows = declaration->by_rows &&
+                                      (declaration->gate == DecoderId::kNvfp4Split ||
+                                       declaration->gate == DecoderId::kNvfp4Atoms);
+            const auto bg =
+                Bound(g, Tolerance(declaration->gate, false, k) + (f16_mma_rows ? 0x1p-11 : 0.0));
+            const auto bu =
+                Bound(u, Tolerance(declaration->up, false, k) + (f16_mma_rows ? 0x1p-11 : 0.0));
             const auto want = GluOf(ir::GluKind::kSwiGlu, g.sum, u.sum, 0);
             const auto act = GluOf(ir::GluKind::kSwiGlu, g.sum, 1, 0);
             const auto tolerance = (1.2 * bg * (std::abs(u.sum) + bu)) + std::abs(act) * bu +
@@ -10202,8 +10210,9 @@ TEST_F(DecodeGpuTest, Fp8Sm86DequantGemmAndGluMatchExactProduct) {
   ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
   ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
   const int arch = (major * 10) + minor;
-  if (arch < 80 || arch >= 89) {
-    GTEST_SKIP() << "pre-Ada FP8 DequantGemm path is sm_80..88 only";
+  const std::uint32_t features = execution::FeaturesForArch(static_cast<std::uint32_t>(arch));
+  if ((features & execution::kF16Mma) == 0U) {
+    GTEST_SKIP() << "FP8 F16-MMA DequantGemm path requires kF16Mma";
   }
 
   constexpr std::uint64_t kK = 256;

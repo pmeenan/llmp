@@ -3184,29 +3184,37 @@ std::uint32_t AffinePersistOptin() {
   return ok ? static_cast<std::uint32_t>(optin) : 0U;
 }
 
-// The current device's SMs and whether it has mma.sync (sm_80 on).
+// The current device's SMs, capabilities, L2 and per-SM shared memory budgets.
 struct AffineDevice {
   int sms = 0;
   int arch = 0;  // major * 10 + minor
   bool mma = false;
+  bool clusters = false;
   std::uint64_t l2_bytes = 0;
+  std::uint64_t smem_per_sm = 0;
 };
 AffineDevice AffineDeviceOf() {
   // (arch << 16 | sms) + 1, negated without mma; 0 unknown
   static std::atomic<int> cache[16] = {};
   // l2_cache_bytes + 1 (0 = uncached, 1 = unavailable/zero)
   static std::atomic<std::uint64_t> l2_cache[16] = {};
+  // smem_per_sm + 1 (0 = uncached, 1 = unavailable/zero)
+  static std::atomic<std::uint64_t> smem_cache[16] = {};
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0) return {};
   if (device < 16) {
     const int v = cache[device].load(std::memory_order_acquire);
     if (v != 0) {
       const int packed = (v > 0 ? v : -v) - 1;
+      const int arch = packed >> 16;
       const std::uint64_t cached_l2 = l2_cache[device].load(std::memory_order_relaxed);
+      const std::uint64_t cached_smem = smem_cache[device].load(std::memory_order_relaxed);
       return {.sms = packed & 0xFFFF,
-              .arch = packed >> 16,
+              .arch = arch,
               .mma = v > 0,
-              .l2_bytes = cached_l2 > 0U ? cached_l2 - 1U : 0U};
+              .clusters = arch >= 90,
+              .l2_bytes = cached_l2 > 0U ? cached_l2 - 1U : 0U,
+              .smem_per_sm = cached_smem > 0U ? cached_smem - 1U : 0U};
     }
   }
   int sms = 0;
@@ -3222,24 +3230,35 @@ AffineDevice AffineDeviceOf() {
     l2 = 0;
     (void)cudaGetLastError();
   }
+  int smem_sm = 0;
+  if (cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device) !=
+          cudaSuccess ||
+      smem_sm < 0) {
+    smem_sm = 0;
+    (void)cudaGetLastError();
+  }
+  const int arch = (major * 10) + minor;
   const AffineDevice d{.sms = sms,
-                       .arch = (major * 10) + minor,
+                       .arch = arch,
                        .mma = major >= 8,
-                       .l2_bytes = static_cast<std::uint64_t>(l2)};
+                       .clusters = arch >= 90,
+                       .l2_bytes = static_cast<std::uint64_t>(l2),
+                       .smem_per_sm = static_cast<std::uint64_t>(smem_sm)};
   const int packed = ((d.arch << 16) | sms) + 1;
   if (device < 16) {
     l2_cache[device].store(d.l2_bytes + 1U, std::memory_order_relaxed);
+    smem_cache[device].store(d.smem_per_sm + 1U, std::memory_order_relaxed);
     cache[device].store(d.mma ? packed : -packed, std::memory_order_release);
   }
   return d;
 }
 
-// Runtime L2-derived working-set budgets (2/3 of L2 for weight/activation swizzle
-// groups and small-M vector residency; 5/6 of L2 for atomic combine output slices).
-// On GB10 (24 MiB L2) these yield 16 MiB and 20 MiB; on RTX 3080 Ti (6 MiB L2)
-// they scale down to 4 MiB and 5 MiB.
+// Runtime L2-derived working-set budgets (half to 2/3 of L2, clamped to
+// [2 MiB, 64 MiB] for swizzle groups; 5/6 of L2 for atomic combine slices).
 inline std::uint64_t AffineL2WorkingSetBytes(const AffineDevice& d) {
-  return d.l2_bytes > 0U ? (d.l2_bytes * 2U) / 3U : (16ULL << 20U);
+  return d.l2_bytes > 0U
+             ? std::clamp<std::uint64_t>((d.l2_bytes * 2U) / 3U, 2ULL << 20U, 64ULL << 20U)
+             : (16ULL << 20U);
 }
 inline std::uint64_t AffineL2AtomicSliceBytes(const AffineDevice& d) {
   return d.l2_bytes > 0U ? (d.l2_bytes * 5U) / 6U : (20ULL << 20U);
@@ -3601,7 +3620,7 @@ std::uint32_t AffineClusterOf(const Args& a, std::uint32_t split, int sms) {
   };
   const std::uint32_t max_cluster =
       (std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, Half1>) ? 8U : kAffineMaxCluster;
-  if (AffineDeviceOf().arch < 90) return 1U;
+  if (!AffineDeviceOf().clusters) return 1U;
   if (a.vector_cluster != 0U)  // forced (benchmarks): only the hard limits
     return a.vector_cluster <= max_cluster && fits(a.vector_cluster) ? a.vector_cluster : 1U;
   // A GLU over groups of 32 gained nothing (2,158 against 2,163 us at 4 rows,
@@ -3711,7 +3730,7 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
     // cluster <= 8 eliminates wave tails without ws_ready spin-waits and runs
     // at 92 regs vs 164 regs (16-24 us/layer faster on C2/C4 o_proj).
     if constexpr (!std::is_same_v<T, Half1> && !(std::is_same_v<T, __nv_bfloat16> && !kOffset)) {
-      if (AffineDeviceOf().arch == 121 &&
+      if (AffineDeviceOf().clusters &&
           TryLaunchAffinePersistent<T, kP, kGlu, kOffset>(a, sms, s)) {
         return Launched(kGlu ? "llmp.decode.vector_glu" : "llmp.decode.vector");
       }
@@ -5074,9 +5093,9 @@ bool TryLaunchAffineBf16OffsetM1(const Args& a, Stream stream) {
       AffineBf16OffsetM1G32Aligned(a.w) && (!kGlu || AffineBf16OffsetM1G32Aligned(a.w2));
   const AffineDevice device = AffineDeviceOf();
   const auto sms = static_cast<std::uint32_t>(std::max(device.sms, 1));
-  const bool sm8x = (device.arch >= 80 && device.arch < 90);
+  const bool split_for_waves = device.mma && !device.clusters;
   auto* const s = static_cast<cudaStream_t>(stream);
-  if (sm8x) {
+  if (split_for_waves) {
     if constexpr (kGlu) {
       if (Blocks(a.outputs, kAffineM1Warps * 2U) >= 3U * sms) {
         const dim3 grid(Blocks(a.outputs, kAffineM1Warps * 2U));
@@ -8613,7 +8632,7 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
   if (bf16_offset_ok) {
     return LaunchAffineVectorElement<__nv_bfloat16, kGlu>(a, groups, true, device.sms, stream);
   }
-  if (a.vector_path == VectorPath::kAutoRows && device.arch == 121 && !kGlu && a.c == nullptr &&
+  if (a.vector_path == VectorPath::kAutoRows && device.mma && !kGlu && a.c == nullptr &&
       a.rows >= 2U && a.rows <= 4U && a.outputs != 0U && a.w.bits == 4U && a.w.group == 32U &&
       !AffineOffset(a.w) && a.w.k == 256U &&
       (reinterpret_cast<std::uintptr_t>(a.w.data) & 15U) == 0U && (a.w.row_bytes & 15U) == 0U &&
@@ -8628,7 +8647,7 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
     }
     return Launched("llmp.decode.vector");
   }
-  if (a.vector_path == VectorPath::kAutoRows && device.arch == 121 && a.c == nullptr &&
+  if (a.vector_path == VectorPath::kAutoRows && device.mma && a.c == nullptr &&
       a.rows == 2U && a.outputs != 0U && a.w.bits == 4U && a.w.group == 32U && !AffineOffset(a.w) &&
       (kGlu || a.w.k >= 8192U || a.outputs <= 256U) && a.w.k >= 1024U && (a.w.k % 32U) == 0U &&
       (reinterpret_cast<std::uintptr_t>(a.w.data) & 15U) == 0U && (a.w.row_bytes & 15U) == 0U &&
@@ -8650,19 +8669,19 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
   const std::uint64_t persist_total_iters =
       static_cast<std::uint64_t>(persist_n_tiles) * persist_k_steps;
   const bool persist_auto =
-      !kGlu && groups == 1U && a.vector_path == VectorPath::kAutoRows && device.arch == 121 &&
+      !kGlu && groups == 1U && a.vector_path == VectorPath::kAutoRows && device.clusters &&
       a.rows <= 4U && (a.w.k % (kPersistStageChunks * kAffineChunk) == 0U) &&
       a.prepared != nullptr && AffineCodes<kGlu>(a) >= (2ULL << 20U) && persist_max_ctas >= 1U &&
       persist_max_ctas <= kAffinePersistMaxCtas && persist_n_tiles < 512U &&
       persist_total_iters > 0U &&
       persist_total_iters < static_cast<std::uint64_t>(persist_max_ctas) * 64U;
   // Single-part F16 input fast path for ordinary decode (.rows) on F16-activation
-  // 4-bit zero-point affine weights (AWQ / F16 GPTQ, group >= 128) on sm_121
-  // and as fallback for rows >= 2 on sm_80..sm_89 (where M=1 takes AffineZpVec128Kernel
-  // and M=2..8 g=128 takes AffineZpMma256Kernel).
+  // 4-bit zero-point affine weights (AWQ / F16 GPTQ, group >= 128) on cluster-capable
+  // GPUs and as fallback for rows >= 2 on pre-cluster MMA GPUs (where M=1 takes
+  // AffineZpVec128Kernel and M=2..8 g=128 takes AffineZpMma256Kernel).
   const bool f16_single_ok =
       a.vector_path == VectorPath::kAutoRows && a.vector_input == 0U && a.vector_mtile == 0U &&
-      (device.arch == 121 || (device.arch >= 80 && a.rows >= 2U)) && device.mma && groups == 1U &&
+      (device.clusters || a.rows >= 2U) && device.mma && groups == 1U &&
       (a.w.scale_type & kAffineF16Tiles) != 0 && !AffineOffset(a.w) && a.rows >= 1U &&
       a.rows <= kMaxVectorRows && a.outputs != 0U && x_aligned(a.x, a.order) &&
       a.prepared != nullptr && AffineCodes<kGlu>(a) >= (2ULL << 20U) &&
@@ -8672,10 +8691,10 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
     return LaunchAffineVectorAs<Half1, 1, 1, kGlu, false>(a, device.sms, stream);
   }
   // Single-part BF16 input fast path for ordinary decode (.rows) on BF16-activation
-  // 4-bit zero-point affine weights (GPTQ / compressed-tensors W4A16, group >= 128) on sm_121.
+  // 4-bit zero-point affine weights (GPTQ / compressed-tensors W4A16, group >= 128).
   const bool bf16_single_ok =
       a.vector_path == VectorPath::kAutoRows && a.vector_input == 0U && a.vector_mtile == 0U &&
-      device.arch == 121 && device.mma && groups == 1U && (a.w.scale_type & kAffineF16Tiles) == 0 &&
+      device.mma && groups == 1U && (a.w.scale_type & kAffineF16Tiles) == 0 &&
       !AffineOffset(a.w) && a.rows >= 1U && a.rows <= kMaxVectorRows && a.outputs != 0U &&
       x_aligned(a.x, a.order) && a.prepared != nullptr && AffineCodes<kGlu>(a) >= (2ULL << 20U) &&
       (!kGlu || ((a.w2.scale_type & kAffineF16Tiles) == 0 && AffineGroupsPerChunk(a.w2) == 1U &&
@@ -15132,7 +15151,7 @@ bool TryLaunchAffineMultiGroup(const MultiArgs& a, const AffineDevice& device, c
       TryLaunchAffineQmmSmallMMulti(ma, device, s)) {
     return true;
   }
-  if (device.arch == 121 && groups != 0U && device.mma && ma.rows >= 1U && x_ok) {
+  if (device.clusters && groups != 0U && device.mma && ma.rows >= 1U && x_ok) {
     const bool f16_tiles = (ma.w[0].scale_type & kAffineF16Tiles) != 0U;
     for (std::uint32_t i = 1U; i < ma.num_projs; ++i) {
       if (AffineGroupsPerChunk(ma.w[i]) != groups || AffineOffset(ma.w[i]) != offset ||

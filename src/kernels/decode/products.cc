@@ -888,8 +888,8 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     return Refused("dequant gemm: F32 output is null, misaligned or short");
   }
   if (id == DecoderId::kFp8ScaledSplit) {
-    if (bf16_input || bf16_output || AffineDeviceArch() < 80U || AffineDeviceArch() >= 89U) {
-      return Refused("dequant gemm: FP8 scaled requires F32 I/O on pre-Ada sm_80..88");
+    if (bf16_input || bf16_output || AffineDeviceArch() < 80U) {
+      return Refused("dequant gemm: FP8 scaled requires F32 I/O on kF16Mma (sm_80+)");
     }
     const std::uint64_t f16_bytes =
         ((p.rows * static_cast<std::uint64_t>(op->k) * 2U + 255U) / 256U) * 256U;
@@ -1321,9 +1321,8 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
         p.outputs > gop->rows - p.gate_first || p.up_first > uop->rows ||
         p.outputs > uop->rows - p.up_first)
       return Refused("dequant gemm glu: rows or outputs out of range");
-    if (p.x_bf16 != nullptr || p.y_bf16 != nullptr || AffineDeviceArch() < 80U ||
-        AffineDeviceArch() >= 89U)
-      return Refused("dequant gemm glu: FP8 scaled requires F32 I/O on pre-Ada sm_80..88");
+    if (p.x_bf16 != nullptr || p.y_bf16 != nullptr || AffineDeviceArch() < 80U)
+      return Refused("dequant gemm glu: FP8 scaled requires F32 I/O on kF16Mma (sm_80+)");
     if (p.x == nullptr || !Aligned(p.x, 16) || p.x_stride < gop->k || (p.x_stride % 4U) != 0U)
       return Refused("dequant gemm glu: invalid or misaligned F32 input");
     if (p.y == nullptr || !Aligned(p.y, 4) || p.y_stride < p.outputs)
