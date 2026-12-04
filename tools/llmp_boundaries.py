@@ -35,7 +35,13 @@ check fails when:
   and device spellings are refused as well;
 - a kernel source (src/kernels/<source>/) includes another's headers, or
   src/kernels/common/ includes any kernel source's: sources meet only
-  through the common interface and the composition root.
+  through the common interface and the composition root;
+- runtime architecture/SKU gating (device.arch, q.arch, QueryDeviceArch,
+  min_arch, max_arch, kCutlassArch, kSm86Arch, device_class == "sm_...",
+  or numeric arch/cc comparisons >= 50) appears in src/kernels/ or
+  src/runtime/ outside ARCH_GATING_ALLOWLIST (which enforces a per-file
+  monotonic max-count cap so counts can only go down, never up; owner,
+  2026-12-04).
 
 Includes are compared as paths under src/ (a relative "../" or "./" path is
 resolved against the including file, and a leading "src/" dropped); an
@@ -68,6 +74,8 @@ SOURCE = "source"
 USED_CONSTANT = "used-constant"
 FAMILY = "family"
 DIMENSION = "dimension"
+ARCH_GATING = "arch-gating"
+ARCH_GATING_HOMES = ("src/kernels/", "src/runtime/")
 LINUX_HOMES = ("src/platform/", "src/providers/uring_storage.")
 # CUDA (below): its provider, the kernel sources, the device code they share
 # (src/kernels/device/) and the composition root; never the common interface.
@@ -90,6 +98,81 @@ STRICT_HOMES = ("src/engine/", "src/runtime/", "src/scheduler/", "src/ir/", "src
 
 # path -> {rule: why}. Kept empty when nothing needs one.
 EXCEPTIONS: dict[str, dict[str, str]] = {}
+
+# Runtime architecture/SKU gating check (owner, 2026-12-04; AGENTS.md):
+# kernels and runtime code must gate on queried DeviceCapabilities /
+# execution::Feature flags rather than hard-coded arch/cc/SKU tests.
+#
+# path -> (max_count, why). Monotonic ratchet: the count of matched sites in
+# an allowlisted file may go down (or to 0) as waves migrate sites to
+# capability flags, but may NEVER exceed max_count, and any unlisted file
+# under src/kernels/ or src/runtime/ has an implicit cap of 0.
+ARCH_GATING_ALLOWLIST: dict[str, tuple[int, str]] = {
+    # Permanent legitimate sites (measured device tables & metadata guards):
+    "src/kernels/exl3/packed_tuning.cc": (
+        1, "GB10-measured EXL3 packed tuning table (arch != 121)"),
+    "src/kernels/exl3/reconstruction_tuning.cc": (
+        2, "GB10-measured EXL3 reconstruction tuning table (arch != 121)"),
+    "src/kernels/ggml/measured_ranks.h": (
+        2, "Measured ConvGemm device-gate table fallback (arch >= 120 / >= 80)"),
+    "src/runtime/kernel_autotune.cc": (
+        1, "Autotune cache-key validity guard (device.arch == 0)"),
+    "src/runtime/numerical_evidence.cc": (
+        5, "Numerical-evidence minimum-arch provenance validation"),
+    # Temporary ratchet entries (to be migrated to DeviceCapabilities/Feature):
+    "src/kernels/decode/decode_affine.cu": (
+        19, "Wave 34A: migrate device.arch checks to DeviceCapabilities/Feature"),
+    "src/kernels/decode/implementations.cc": (
+        8, "Wave 34A: migrate q.arch checks to DeviceCapabilities/Feature"),
+    "src/kernels/decode/launch.h": (
+        1, "Pending: migrate Nvfp4VectorRows arch threshold to capability/table"),
+    "src/kernels/decode/sm86_kernels.cu": (
+        26, "Wave 34A: migrate QueryDeviceArch() checks to DeviceCapabilities/Feature"),
+    "src/kernels/exl3/selected_source.cc": (
+        27, "Pending: migrate EXL3 arch/min_arch/max_arch dispatch to capabilities"),
+    "src/kernels/ggml/biased_attn.cu": (
+        1, "Pending: migrate cc < 80 guard to DeviceCapabilities/Feature"),
+    "src/kernels/ggml/capabilities.cc": (
+        16, "Pending: migrate q.arch / gate.arch checks to DeviceCapabilities/Feature"),
+    "src/kernels/ggml/conv2d_tiled.cu": (
+        2, "Pending: migrate dev.cc >= 800 checks to DeviceCapabilities/Feature"),
+    "src/kernels/ggml/fa2_prefill.cu": (
+        1, "Pending: migrate cc < 80 check to DeviceCapabilities/Feature"),
+    "src/kernels/ggml/fa2_prefill.h": (
+        2, "Pending: migrate cc == 121 / != 86 band dispatch to capabilities"),
+    "src/kernels/ggml/fa2_prefill_kernels.cu": (
+        7, "Pending: migrate Sm8x / cc < 80 guards to DeviceCapabilities/Feature"),
+    "src/kernels/ggml/llmp_ops.cu": (
+        1, "Pending: migrate device.cc < 800 check to DeviceCapabilities/Feature"),
+    "src/kernels/ggml/mul_mat_cublas.cu": (
+        3, "Pending: migrate cc != 1210 guards to DeviceCapabilities/Feature"),
+}
+
+ARCH_FIELD_PATTERN = re.compile(r"\b(?:device|q)\s*(?:\.|->)\s*arch\b")
+ARCH_IDENT_PATTERN = re.compile(r"\b(?:QueryDeviceArch|min_arch|max_arch|kCutlassArch|kSm86Arch)\b")
+ARCH_DEVCLASS_PATTERN = re.compile(
+    r'\b(?P<ident>device_class)\s*(?:==|!=)\s*"sm_[^"]*"'
+    r'|"sm_[^"]*"\s*(?:==|!=)\s*(?P<ident2>device_class)\b'
+)
+ARCH_CMP_PATTERN = re.compile(
+    r"(?:\b(?:\w+\s*(?:\.|->)\s*)?(?:arch|cc)\s*(?:==|!=|<=|>=|<|>)\s*(?:[5-9]\d|\d{3,})\b"
+    r"|\b(?:[5-9]\d|\d{3,})\s*(?:==|!=|<=|>=|<|>)\s*(?:\w+\s*(?:\.|->)\s*)?(?:arch|cc)\b)"
+)
+ARCH_FWD_PREFIX = re.compile(r"\.\s*arch\s*=\s*$")
+ARCH_EXEMPT_CALLS = frozenset({
+    "CompiledFor",
+    "CompiledForBlockScaledMma",
+    "format",
+    "Log",
+    "LogInfo",
+    "LogWarn",
+    "LogError",
+    "LogDebug",
+    "Update",
+    "Hash",
+    "HashCombine",
+    "CacheKey",
+})
 
 LINUX_HEADERS = re.compile(
     r"^(linux/|asm/|asm-generic/|liburing|mntent\.h$|malloc\.h$|sys/(epoll|eventfd|signalfd|timerfd|inotify|"
@@ -599,6 +682,30 @@ def _line(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
+def _in_exempt_arch_call(code: str, start: int) -> bool:
+    """True when `code[start:]` is an argument to a compiled-SASS, log, hash or cache-key call."""
+    depth = 0
+    i = start - 1
+    while i >= 0:
+        c = code[i]
+        if c == ")":
+            depth += 1
+        elif c == "(":
+            if depth == 0:
+                j = i - 1
+                while j >= 0 and code[j].isspace():
+                    j -= 1
+                end = j + 1
+                while j >= 0 and _word_char(code[j]):
+                    j -= 1
+                return code[j + 1:end] in ARCH_EXEMPT_CALLS
+            depth -= 1
+        elif c in ";{}":
+            return False
+        i -= 1
+    return False
+
+
 def _parse_int_atom(tok: str, env: dict[str, tuple[int, list[int]]]) -> tuple[int, list[int]] | None:
     tok = tok.strip()
     if tok in env:
@@ -842,11 +949,38 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
                     elif after.startswith("==") or after.startswith("!="):
                         op = after[:2]
                         add(DIMENSION, m.start(), f"compares {op} against constant expression {expr} (== {val}) > 512")
+    if name.startswith(ARCH_GATING_HOMES):
+        arch_spans: list[tuple[int, int]] = []
+
+        def add_arch(start: int, end: int, what: str) -> None:
+            for s, e in arch_spans:
+                if not (end <= s or start >= e):
+                    return
+            arch_spans.append((start, end))
+            add(ARCH_GATING, start, what)
+
+        for m in ARCH_DEVCLASS_PATTERN.finditer(plain):
+            ident_group = "ident" if m.group("ident") is not None else "ident2"
+            if code[m.start(ident_group):m.end(ident_group)] != "device_class":
+                continue
+            add_arch(m.start(), m.end(),
+                     f"gates on runtime device_class ({m.group(0)}); use queried DeviceCapabilities/Feature flags")
+        for m in ARCH_IDENT_PATTERN.finditer(code):
+            add_arch(m.start(), m.end(),
+                     f"uses runtime arch-gating identifier {m.group(0)}; use queried DeviceCapabilities/Feature flags")
+        for m in ARCH_CMP_PATTERN.finditer(code):
+            add_arch(m.start(), m.end(),
+                     f"compares runtime arch/cc ({m.group(0)}); use queried DeviceCapabilities/Feature flags")
+        for m in ARCH_FIELD_PATTERN.finditer(code):
+            if ARCH_FWD_PREFIX.search(code[:m.start()]) or _in_exempt_arch_call(code, m.start()):
+                continue
+            add_arch(m.start(), m.end(),
+                     f"inspects runtime {m.group(0)}; use queried DeviceCapabilities/Feature flags")
     return found
 
 
 def home(rule: str, name: str) -> bool:
-    if rule in (FAMILY, DIMENSION):
+    if rule in (FAMILY, DIMENSION, ARCH_GATING):
         return False
     if rule == KERNEL:
         return name.startswith(KERNEL_HOMES)
@@ -869,6 +1003,7 @@ def check(root: pathlib.Path, names: list[str]) -> tuple[int, list[str]]:
             continue
         checked += 1
         text = path.read_text(encoding="utf-8", errors="replace")
+        arch_file_findings: list[str] = []
         for rule, problem in findings(name, text):
             if rule == USED_CONSTANT:
                 used_constants.add((name, int(problem)))
@@ -878,7 +1013,22 @@ def check(root: pathlib.Path, names: list[str]) -> tuple[int, list[str]]:
             if rule in EXCEPTIONS.get(name, {}):
                 needed.add((name, rule))
                 continue
+            if rule == ARCH_GATING:
+                arch_file_findings.append(problem)
+                continue
             problems.append(problem)
+        if arch_file_findings:
+            cap_entry = ARCH_GATING_ALLOWLIST.get(name)
+            if cap_entry is None:
+                problems.extend(arch_file_findings)
+            else:
+                max_count, _why = cap_entry
+                if len(arch_file_findings) > max_count:
+                    problems.append(
+                        f"{name}: {len(arch_file_findings)} runtime-arch gating site(s) exceed "
+                        f"allowlist cap {max_count}; gate on queried DeviceCapabilities/Feature flags instead"
+                    )
+                    problems.extend(arch_file_findings)
     for name, rules in sorted(EXCEPTIONS.items()):
         for rule in sorted(rules):
             if (name, rule) not in needed:

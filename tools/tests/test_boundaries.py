@@ -45,8 +45,9 @@ class Split(unittest.TestCase):
 class Check(unittest.TestCase):
     def setUp(self):
         self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
-        # The tree's per-file constants are for the tree; tests name their own.
+        # The tree's per-file constants and arch-gating caps are for the tree; tests name their own.
         self.enterContext(mock.patch.dict(boundaries.FILE_CONSTANTS, clear=True))
+        self.enterContext(mock.patch.dict(boundaries.ARCH_GATING_ALLOWLIST, clear=True))
 
     def check(self, files: dict[str, str]) -> list[str]:
         for name, text in files.items():
@@ -481,6 +482,55 @@ class Check(unittest.TestCase):
             self.assertEqual(self.check({"src/runtime/a.cc": "cudaStream_t s;\n"}), [
                 "src/runtime/a.cc:1: uses cudaStream_t, which is CUDA's",
                 "src/runtime/a.cc: allowed an exception to the linux rule it no longer needs"])
+
+    def test_runtime_arch_gating_is_rejected_in_kernels_and_runtime(self):
+        violations = (
+            ("if (q.arch == 121) return true;", "compares runtime arch/cc (q.arch == 121)"),
+            ("if (device.arch < 90) return false;", "compares runtime arch/cc (device.arch < 90)"),
+            ("int m = min_arch;", "uses runtime arch-gating identifier min_arch"),
+            ("int m = max_arch;", "uses runtime arch-gating identifier max_arch"),
+            ("cfg.min_arch = 121;", "uses runtime arch-gating identifier min_arch"),
+            ("int a = QueryDeviceArch();", "uses runtime arch-gating identifier QueryDeviceArch"),
+            ("int a = kCutlassArch;", "uses runtime arch-gating identifier kCutlassArch"),
+            ("int a = kSm86Arch;", "uses runtime arch-gating identifier kSm86Arch"),
+            ('if (device_class == "sm_86") return true;', 'gates on runtime device_class (device_class == "sm_86")'),
+            ('if ("sm_121" != device_class) return false;', 'gates on runtime device_class ("sm_121" != device_class)'),
+            ("if (dev.cc >= 800) return true;", "compares runtime arch/cc (dev.cc >= 800)"),
+            ("return Foo(q.arch);", "inspects runtime q.arch"),
+        )
+        for path in ("src/kernels/ggml/custom.cc", "src/runtime/custom.cc"):
+            for snippet, needle in violations:
+                with self.subTest(path=path, snippet=snippet):
+                    found = self.check({path: f"bool f() {{ {snippet} }}\n"})
+                    self.assertTrue(any(needle in problem for problem in found), found)
+
+    def test_runtime_arch_exempt_forwarding_compiled_and_logging_pass(self):
+        safe = (
+            "// if (q.arch == 121) return true;\n"
+            'const char* note = "device_class == \\"sm_86\\"";\n'
+            "bool ok = CompiledFor(q.arch) && CompiledForBlockScaledMma(q.arch);\n"
+            "Query next{.arch = device.arch};\n"
+            'auto key = std::format("arch={}", device.arch);\n'
+            "hash.Update(q.arch);\n"
+            'Log("arch={}", q.arch);\n'
+        )
+        for path in ("src/kernels/ggml/custom.cc", "src/runtime/custom.cc"):
+            with self.subTest(path=path):
+                self.assertEqual(self.check({path: safe}), [])
+
+    def test_runtime_arch_allowlist_enforces_monotonic_max_cap(self):
+        path = "src/kernels/ggml/custom.cc"
+        with mock.patch.dict(boundaries.ARCH_GATING_ALLOWLIST, {path: (2, "temporary")}):
+            # Below or at cap passes (count can go down to 0).
+            self.assertEqual(self.check({path: "int x = 0;\n"}), [])
+            self.assertEqual(self.check({path: "bool f() { return q.arch == 121; }\n"}), [])
+            self.assertEqual(self.check({path: "bool f() { return q.arch == 121 || device.arch < 90; }\n"}), [])
+            # Exceeding cap fails with summary and line-level findings.
+            found = self.check({
+                path: "bool f() { return q.arch == 121 || device.arch < 90 || device.arch >= 120; }\n"
+            })
+            self.assertEqual(len(found), 4)
+            self.assertIn("3 runtime-arch gating site(s) exceed allowlist cap 2", found[0])
 
 
 class ThisTree(unittest.TestCase):
