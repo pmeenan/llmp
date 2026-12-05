@@ -1478,13 +1478,19 @@ TEST_F(KvQuantTest, Fp8KvStoreDecodeAndFlashAttnMatchesReference) {
     bool ids32 = false;
     bool all_masked = false;
   };
-  const std::array<Case, 6> cases = {{
+  const std::array<Case, 10> cases = {{
       {.d = 64, .heads = 4, .kv_heads = 2, .cells = 256, .rows = 1, .softcap = 0.0F, .use_sinks = false},
       {.d = 128, .heads = 8, .kv_heads = 2, .cells = 1024, .rows = 1, .softcap = 0.0F, .use_sinks = true},
       {.d = 128, .heads = 4, .kv_heads = 2, .cells = 512, .rows = 2, .softcap = 50.0F, .use_sinks = false, .ids32 = true},
       {.d = 256, .heads = 4, .kv_heads = 2, .cells = 256, .rows = 1, .softcap = 30.0F, .use_sinks = false},
       {.d = 512, .heads = 4, .kv_heads = 2, .cells = 256, .rows = 1, .softcap = 0.0F, .use_sinks = false},
       {.d = 128, .heads = 4, .kv_heads = 2, .cells = 512, .rows = 1, .softcap = 0.0F, .use_sinks = false, .all_masked = true},
+      // GQA-packed split-K MMA decode (cells >= 1024, gqa >= 3, D=64/128).
+      {.d = 64, .heads = 12, .kv_heads = 2, .cells = 1280, .rows = 1, .softcap = 0.0F, .use_sinks = false},
+      {.d = 128, .heads = 14, .kv_heads = 2, .cells = 1280, .rows = 3, .softcap = 30.0F, .use_sinks = true, .ids32 = true},
+      // On-chip dequant Tensor-Core MMA prefill (rows >= 16, D=64/128, tail rows & tail cells).
+      {.d = 64, .heads = 8, .kv_heads = 2, .cells = 173, .rows = 71, .softcap = 0.0F, .use_sinks = false},
+      {.d = 128, .heads = 8, .kv_heads = 2, .cells = 192, .rows = 80, .softcap = 50.0F, .use_sinks = true},
   }};
   for (std::size_t ci = 0; ci < cases.size(); ++ci) {
     const auto& tc = cases[ci];

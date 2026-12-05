@@ -555,7 +555,7 @@ constexpr std::array kSplits{SplitOption{.kind = SplitKind::kHeads,
 // below gates it by device capability, head geometry, chunk size, and FLOP/memory
 // budget (a shape outside the crossover keeps the absorbed form).
 // General architectural and compute crossover for expanded MHA prefill:
-// - Device must support high-throughput expanded flash attention (sm_120+).
+// - Device must support FP16 Tensor-Core MMA (kF16Mma) for expanded flash attention.
 // - Expanded per-head K/V dimensions must stay within flash-attention head
 //   bounds (<= 256) and be strictly narrower than the absorbed latent width
 //   (qk_nope_dim + v_dim < 2 * kv_lora_rank) so attention work actually drops.
@@ -565,11 +565,10 @@ constexpr std::array kSplits{SplitOption{.kind = SplitKind::kHeads,
 //   be strictly smaller than attention FLOPs saved.
 bool ExpandedPrefillEligible(const Dims& d, const StepContext& step, const SegmentRows& seg,
                              std::uint64_t read) {
-  constexpr std::uint32_t kMinExpandedArch = 120;
   constexpr std::uint64_t kMaxExpandedHeadDim = 256;
   constexpr std::uint64_t kMinExpandedRows = 512;
   constexpr std::uint64_t kMaxReadToRows = 8;
-  if (step.device_arch() < kMinExpandedArch) return false;
+  if ((step.device_features() & execution::kF16Mma) == 0U) return false;
   if (d.qk_dim() > kMaxExpandedHeadDim || d.v_dim > kMaxExpandedHeadDim) return false;
   const std::uint64_t expanded_width = d.qk_nope_dim + d.v_dim;
   const std::uint64_t absorbed_width = 2 * d.kv_lora_rank;
@@ -1073,7 +1072,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       // decode rows on Ampere+, and otherwise unpack into a transient F16
       // tensor via llmp.mla.kv_decode_fp8_f16.
       const bool direct_fp8_mla =
-          kv_enc == format::Encoding::kF8E4M3 && seg.rows <= 4 && f.step.device_arch() >= 80 &&
+          kv_enc == format::Encoding::kF8E4M3 && seg.rows <= 4 &&
+          (f.step.device_features() & execution::kF16Mma) != 0U &&
           ((kd == 576 && vd == 512) || (kd == 320 && vd == 256));
       const bool decode_to_f16 = kv_enc == format::Encoding::kQ8_0 ||
                                  (kv_enc == format::Encoding::kF8E4M3 && !direct_fp8_mla);

@@ -1955,10 +1955,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     // A chunked ring's segment reads its own chunk's cells (ReadFirst).
     const std::uint64_t first = f.step.ReadFirst(s, cells);
     const bool row_by_row = f.step.row_invariant() && seg.rows > 1 && !d.explicit_scores;
-    // Q4_0 K/V: several query rows read them decoded to F16 (the F16
-    // tensor-core and owner kernels, as llama.cpp's own selector does past
-    // two rows); one row (decode, or a row-invariant verify's rows) reads
-    // the blocks directly with the vector kernel (KVQ4, debugging round 2).
+    // Q4_0 / FP8 K/V: multi-row prefill decodes K/V via the vectorized
+    // KvDecodeF16VecKernel / KvDecodeFp8F16Vec4Kernel (~10 us) into F16 for
+    // fa2_prefill.cu (+6.2-7.4% faster at PF8K than Br=64/Bc=32 on-chip MMA
+    // prefill on sm_89); single-row decode (or row-invariant verify) reads
+    // Q4_0/FP8 directly via the GQA-packed split-K MMA decode kernels.
     const bool decode_f16 = (d.kv_encoding == Encoding::kQ4_0 ||
                              d.kv_encoding == Encoding::kF8E4M3) &&
                             seg.rows > 1 && !row_by_row;

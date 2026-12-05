@@ -5178,7 +5178,8 @@ TEST(ComponentsTest, MlaMeasuredPrefillFollowsTheTable) {
   EXPECT_TRUE(expanded(mistral, {.segments = {Seg(0, 4096, 4096, 8192, 4096)}}, 121));
   EXPECT_TRUE(expanded(mistral, {.segments = {Seg(0, 4096, 8192, 12288, 4096)}}, 121));
   EXPECT_FALSE(expanded(mistral, from_start(256), 121));  // below 512-row floor
-  EXPECT_FALSE(expanded(mistral, from_start(2048), 86));  // arch < 120
+  EXPECT_TRUE(expanded(mistral, from_start(2048), 86));   // kF16Mma capable
+  EXPECT_FALSE(expanded(mistral, from_start(2048), 75));  // no kF16Mma
   EXPECT_FALSE(expanded(
       mistral, {.phase = planner::Phase::kDecode, .segments = {Seg(0, 1, 2048, 2049, 1)}}, 121));
   // GLM-4.7-Flash's geometry (expanded K 256 / V 256, kv_lora 512).
@@ -5188,7 +5189,8 @@ TEST(ComponentsTest, MlaMeasuredPrefillFollowsTheTable) {
   EXPECT_TRUE(expanded(glm, from_start(3072), 121));
   EXPECT_TRUE(expanded(glm, from_start(4096), 121));
   EXPECT_FALSE(expanded(glm, from_start(256), 121));
-  EXPECT_FALSE(expanded(glm, from_start(2048), 86));
+  EXPECT_TRUE(expanded(glm, from_start(2048), 86));
+  EXPECT_FALSE(expanded(glm, from_start(2048), 75));
   EXPECT_TRUE(expanded(glm, {.segments = {Seg(0, 4096, 4096, 8192, 4096)}}, 121));
   EXPECT_TRUE(expanded(glm, {.segments = {Seg(0, 4096, 28672, 32768, 4096)}}, 121));
   // read > 8 * rows stays absorbed.

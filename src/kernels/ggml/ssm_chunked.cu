@@ -115,6 +115,18 @@ struct SsmChunkArgs {
   std::int64_t sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2;
 };
 
+// Lower 16x16 tile row/col indices for items 0..9, bit-packed to avoid local stack spills.
+__device__ __forceinline__ int TileMt(int idx) {
+  constexpr std::uint32_t kPacked = (0u << 0) | (1u << 2) | (1u << 4) | (2u << 6) | (2u << 8) |
+                                    (2u << 10) | (3u << 12) | (3u << 14) | (3u << 16) | (3u << 18);
+  return static_cast<int>((kPacked >> (2 * idx)) & 3u);
+}
+__device__ __forceinline__ int TileNp(int idx) {
+  constexpr std::uint32_t kPacked = (0u << 0) | (0u << 2) | (1u << 4) | (0u << 6) | (1u << 8) |
+                                    (2u << 10) | (0u << 12) | (1u << 14) | (2u << 16) | (3u << 18);
+  return static_cast<int>((kPacked >> (2 * idx)) & 3u);
+}
+
 __global__ void __launch_bounds__(kThreads, 1) SsmChunkedKernel(const SsmChunkArgs a) {
   extern __shared__ __align__(16) unsigned char raw[];
   SsmSmem& s = *reinterpret_cast<SsmSmem*>(raw);
@@ -128,10 +140,6 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedKernel(const SsmChunkAr
   const int vb0 = static_cast<int>(blockIdx.y) * kBV;
   const int hq = h / (a.heads / a.qk_heads);
   const int vw = 16 * warp;
-
-  // Lower-triangular 16x16 tiles of P = Q K^T (10 tiles total, 3 slots per warp).
-  constexpr int kMt[10] = {0, 1, 1, 2, 2, 2, 3, 3, 3, 3};
-  constexpr int kNp[10] = {0, 0, 1, 0, 1, 2, 0, 1, 2, 3};
 
   // Load state S^T [sv, 128] for this warp's 16 value rows into registers.
   float hs[16][4];
@@ -248,8 +256,8 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedKernel(const SsmChunkAr
     for (int slot = 0; slot < 3; ++slot) {
       const int item = warp + (kNW * slot);
       if (item < 10) {
-        const int mt = kMt[item];
-        const int np = kNp[item];
+        const int mt = TileMt(item);
+        const int np = TileNp(item);
         float acc[2][4] = {};
 #pragma unroll
         for (int ks = 0; ks < kD / 16; ++ks) {
@@ -317,8 +325,8 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedKernel(const SsmChunkAr
     for (int slot = 0; slot < 3; ++slot) {
       const int item = warp + (kNW * slot);
       if (item < 10) {
-        const int mt = kMt[item];
-        const int np = kNp[item];
+        const int mt = TileMt(item);
+        const int np = TileNp(item);
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
@@ -936,9 +944,6 @@ __global__ void __launch_bounds__(kThreads, 2) SsmChunkedFusedKernel(const SsmFu
   const int hq = h / (a.heads / a.qk_heads);
   const int vw = 16 * warp;
 
-  constexpr int kMt[10] = {0, 1, 1, 2, 2, 2, 3, 3, 3, 3};
-  constexpr int kNp[10] = {0, 0, 1, 0, 1, 2, 0, 1, 2, 3};
-
   // Seed 3-tap histories in shared memory (zero registers live across chunks).
   {
     const int ch_b = a.d_inner + (hq * kD) + tid;
@@ -1221,8 +1226,8 @@ __global__ void __launch_bounds__(kThreads, 2) SsmChunkedFusedKernel(const SsmFu
     for (int slot = 0; slot < 3; ++slot) {
       const int item = warp + (kNW * slot);
       if (item < 10) {
-        const int mt = kMt[item];
-        const int np = kNp[item];
+        const int mt = TileMt(item);
+        const int np = TileNp(item);
         float acc[2][4] = {};
 #pragma unroll
         for (int ks = 0; ks < kD / 16; ++ks) {
@@ -1305,8 +1310,8 @@ __global__ void __launch_bounds__(kThreads, 2) SsmChunkedFusedKernel(const SsmFu
     for (int slot = 0; slot < 3; ++slot) {
       const int item = warp + (kNW * slot);
       if (item < 10) {
-        const int mt = kMt[item];
-        const int np = kNp[item];
+        const int mt = TileMt(item);
+        const int np = TileNp(item);
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
@@ -1336,8 +1341,8 @@ __global__ void __launch_bounds__(kThreads, 2) SsmChunkedFusedKernel(const SsmFu
     for (int slot = 0; slot < 3; ++slot) {
       const int item = warp + (kNW * slot);
       if (item < 10) {
-        const int mt = kMt[item];
-        const int np = kNp[item];
+        const int mt = TileMt(item);
+        const int np = TileNp(item);
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll

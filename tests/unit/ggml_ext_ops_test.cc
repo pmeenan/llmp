@@ -1458,10 +1458,12 @@ TEST_F(GgmlExtOpsTest, WideTileProductsInColumnGroupsMatchTheReference) {
         EXPECT_FALSE(bits(group8, upstream)) << what << ": groups of 8 did not change the order";
         EXPECT_FALSE(bits(group3, upstream)) << what << ": groups of 3 did not change the order";
       }
-      const bool custom_blackwell =
-          ComputeCapability() >= 1200 &&
+      const auto facts = llmp::providers::QueryDeviceFacts(launch().device());
+      const bool custom_int8_mma =
+          facts.has_value() && facts->int8_mma && facts->bf16_mma &&
+          facts->shared_mem_per_block_optin >= 96 * 1024 + 512 &&
           (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0);
-      if (!custom_blackwell) {
+      if (!custom_int8_mma) {
         if (group >= column_tiles) {
           EXPECT_TRUE(bits(chosen, upstream)) << what << ": the launcher chose upstream's order";
         } else {
@@ -1539,7 +1541,9 @@ TEST_F(GgmlExtOpsTest, TheLauncherGroupsWideDenseProductsByTheDevicesL2) {
   const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
     return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
   };
-  if (ComputeCapability() < 1200) {
+  const bool custom_int8_mma = facts->int8_mma && facts->bf16_mma &&
+                               facts->shared_mem_per_block_optin >= 96 * 1024 + 512;
+  if (!custom_int8_mma) {
     EXPECT_TRUE(same(chosen, forced)) << "the launcher did not take group " << group;
     if (group < column_tiles) {
       EXPECT_FALSE(same(chosen, upstream)) << "group " << group << " ran upstream's order";
@@ -2209,9 +2213,13 @@ TEST_F(GgmlExtOpsTest, ExpertTileProductsInOneExpertGroupsKeepUpstreamsBits) {
       // GGML's column-group ordering (override != 0) preserves upstream's exact bits.
       EXPECT_TRUE(same(forced, upstream)) << what << ": a tile's bits changed with the order";
       EXPECT_TRUE(same(three, upstream)) << what;
-      // On Blackwell (cc >= 1200), override == 0 dispatches Q4_K/Q8_0 to the
-      // Blackwell INT8 MMA kernel, whose K-reduction order differs from GGML MMQ.
-      if (cc >= 1200 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0)) {
+      // When CanUseQ4KQ80Int8Mma is eligible (kInt8Mma + kBf16Mma + smpbo >= 96 KiB + 512 B),
+      // override == 0 dispatches Q4_K/Q8_0 to the INT8 MMA kernel, whose K-reduction order
+      // differs from GGML MMQ.
+      const auto facts = llmp::providers::QueryDeviceFacts(launch().device());
+      const bool custom_int8_mma = facts.has_value() && facts->int8_mma && facts->bf16_mma &&
+                                   facts->shared_mem_per_block_optin >= 96 * 1024 + 512;
+      if (custom_int8_mma && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0)) {
         const std::vector<double> upstream_f64(upstream.begin(), upstream.end());
         ExpectNmse(chosen, upstream_f64, 1e-6, what + " chosen (INT8 MMA) vs upstream (GGML MMQ)");
       } else {
@@ -2309,9 +2317,12 @@ TEST_F(GgmlExtOpsTest, SplitExpertTileProductsInOneExpertGroupsMatchTheReference
       const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
         return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
       };
-      const bool custom_blackwell_q4k_q80 =
-          cc >= 1200 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0);
-      if (!custom_mxfp4_f8 && !custom_blackwell_q4k_q80) {
+      const auto facts = llmp::providers::QueryDeviceFacts(launch().device());
+      const bool custom_int8_mma_q4k_q80 =
+          facts.has_value() && facts->int8_mma && facts->bf16_mma &&
+          facts->shared_mem_per_block_optin >= 96 * 1024 + 512 &&
+          (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0);
+      if (!custom_mxfp4_f8 && !custom_int8_mma_q4k_q80) {
         EXPECT_TRUE(same(chosen, forced)) << what << ": the launcher did not take its expert group";
         if (precision != GGML_PREC_Q4) {
           EXPECT_FALSE(same(chosen, upstream)) << what << ": the launch did not split differently";

@@ -73,6 +73,7 @@
 
 #include "components/component.h"
 #include "components/input_values.h"
+#include "execution/registry.h"
 #include "execution/step_shape.h"
 #include "ir/graph.h"
 #include "model/batching.h"
@@ -527,6 +528,7 @@ class StepContext {
   }
   MlaPrefill mla_prefill() const { return mla_prefill_; }
   std::uint32_t device_arch() const { return device_arch_; }
+  std::uint32_t device_features() const { return execution::FeaturesForArch(device_arch_); }
   // Bidirectional spans on windowed masks only (StepOptions::windowed_spans).
   void SetWindowedSpans(bool windowed) { windowed_spans_ = windowed; }
   // Whether a segment's bidirectional spans reach a mask of `key`: every
