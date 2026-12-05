@@ -2732,7 +2732,7 @@ class ResumeAndBlockTimeoutTests(unittest.TestCase):
                 model_size_gib=10.0,
             )
             self.assertTrue(summary["provenance"]["unique_prompts"])
-            self.assertEqual(summary["provenance"]["prompt_schedule"], "shared_paired_v1")
+            self.assertEqual(summary["provenance"]["prompt_schedule"], "shared_paired_v2")
 
             # Warmup sends identical prompts to both engines; compare full prompt
             # sequences (sorting concurrent C2 requests within each batch by
@@ -2947,12 +2947,12 @@ class ResumeAndBlockTimeoutTests(unittest.TestCase):
             self.assertEqual(llmp2.start_count, 0)
             self.assertEqual(ref2.start_count, 0)
 
-            # 2. Tampering prompt_schedule in persisted provenance must be refused.
+            # 2. Tampering prompt_schedule to legacy v1 in persisted provenance must be refused.
             for fname in ("checkpoint.json", "summary.json"):
                 p = out_dir / fname
                 if p.exists():
                     d = json.loads(p.read_text(encoding="utf-8"))
-                    d["provenance"]["prompt_schedule"] = "legacy_arm_label_v0"
+                    d["provenance"]["prompt_schedule"] = "shared_paired_v1"
                     p.write_text(json.dumps(d), encoding="utf-8")
             with self.assertRaisesRegex(fa.ResumeProvenanceError, "prompt_schedule"):
                 fa.run_abba(
@@ -2966,6 +2966,34 @@ class ResumeAndBlockTimeoutTests(unittest.TestCase):
                 )
             self.assertEqual(llmp2.start_count, 0)
             self.assertEqual(ref2.start_count, 0)
+
+    def test_nonce_allocator_short_prompt_and_small_corpus(self) -> None:
+        """4-token prompts succeed with zero collisions on a 4096-token pool; 1-token corpus raises."""
+        # 4-token prompt with 4096-token pool (4096^4 = 2^48) succeeds with zero collisions.
+        ids_4096 = list(range(100, 100 + 4096))
+        alloc = fa.PromptNonceAllocator.from_ids(ids_4096)
+        short_prompt = [100, 101, 102, 103]
+        seen: set[tuple[int, ...]] = set()
+        for b in range(4):
+            for rep in (0, 1):
+                for tag in (
+                    "d64_r0_1",
+                    "d64_r0_gen16",
+                    "d16384_r1_gen128",
+                    "c1_1_0",
+                    "c4_gen_3",
+                    "custom_ext_tag",
+                ):
+                    p = tuple(alloc.apply(short_prompt, block_idx=b, arm_rep=rep, tag=tag))
+                    self.assertEqual(len(p), 4)
+                    self.assertNotIn(p, seen)
+                    seen.add(p)
+
+        # 1-token corpus (or empty corpus) is explicitly rejected instead of silently repeating.
+        with self.assertRaisesRegex(ValueError, "at least 2 distinct"):
+            fa.PromptNonceAllocator.from_ids([42] * 128)
+        with self.assertRaisesRegex(ValueError, "at least 2 distinct"):
+            fa.PromptNonceAllocator([])
 
 
 if __name__ == "__main__":

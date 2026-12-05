@@ -623,14 +623,16 @@ as the format's `fp8_inputs`) take their input (slice FP8P, [D-130](decisions.md
 amended; accepted by the owner 2026-11-18). The default, `"fp8"` (also the
 unset value), is the checkpoint's own arithmetic: the input quantized per row
 and 128-value group to E4M3 and fed to CUTLASS's blockwise FP8 MMA
-(`llmp.decode.fp8_gemm.fp8_scaled.split`, from 32 rows on a GB10). `"bf16"`
+(`llmp.decode.fp8_gemm.fp8_scaled.split`, from 32 rows on any `kHwFp8` GPU such
+as Ada `sm_89` and Blackwell `sm_120`/`sm_121`). `"bf16"`
 keeps W8A16, the BF16 tile products, on every device (closer to the BF16
 truth than the declared W8A8, about 0.01 mean |dNLL| on Qwen3.8-27B-FP8, and
 4.9 times slower at 8K prefill). The choice reaches the plan as the policy's
 `product declared_fp8_inputs`, which no mapping may set; it is set only
-where it acts (an artifact with declared FP8 activations on a GB10; elsewhere
+where it acts (an artifact with declared FP8 activations on a `kHwFp8` GPU such
+as Ada `sm_89` or Blackwell `sm_120`/`sm_121`; elsewhere
 the key is a no-op and the settings report says "no effect"), so it leaves
-plan identity alone otherwise. Decode rows and sm_86 never use it.
+plan identity alone otherwise. Decode rows and non-`kHwFp8` GPUs (such as sm_86) never use it.
 Compositions refuse the key.
 
 ```toml

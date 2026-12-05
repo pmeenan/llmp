@@ -171,6 +171,14 @@ std::expected<AutotuneResult, std::string> MaybeRunStartupAutotune(
     const StartupAutotuneConfig& config, const planner::SelectionView& selection,
     std::span<const AutotuneShapeCandidate> shapes, const CandidateTimer& timer);
 
+// Enforces an optional pre-Start startup cap (when node_budget == 0 and
+// startup_cap > 0) before delegating to `try_charge_host`.
+bool TryReserveStartupAutotuneBudget(std::uint64_t node_budget, std::uint64_t startup_cap,
+                                     std::uint64_t occupancy, std::uint64_t host_counted,
+                                     std::uint64_t token_charged, std::uint64_t request_charged,
+                                     std::uint64_t bytes,
+                                     const std::function<bool(std::uint64_t)>& try_charge_host);
+
 // Full model-load startup micro-tuner over a device backend:
 // - Returns an empty `AutotuneResult` immediately when `!config.enabled`,
 //   `shapes.empty()`, `registry.size() == 0`, or no `(shape, M)` has >= 2

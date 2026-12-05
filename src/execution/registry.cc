@@ -248,11 +248,21 @@ bool Tuned(const Implementation& implementation, const CapabilityQuery& q) {
 bool MatchesTunedShape(const TunedShape& t, std::string_view implementation,
                        const CapabilityQuery& q) {
   if (t.op && *t.op != q.op) return false;
-  if (t.heads != 0 || t.kv_heads != 0) {
+  if (t.heads != 0 || t.kv_heads != 0 || t.kv_len != 0) {
     const auto q_op = std::ranges::find(q.operands, std::uint8_t{0}, &OperandFormat::operand);
     const auto k_op = std::ranges::find(q.operands, std::uint8_t{1}, &OperandFormat::operand);
     if (t.heads != 0 && (q_op == q.operands.end() || q_op->ne[2] != t.heads)) return false;
     if (t.kv_heads != 0 && (k_op == q.operands.end() || k_op->ne[2] != t.kv_heads)) return false;
+    if (t.kv_len != 0 && (k_op == q.operands.end() || k_op->ne[1] != t.kv_len)) return false;
+  }
+  if (t.experts != 0 || t.active_experts != 0) {
+    const auto w_op = std::ranges::find(q.operands, std::uint8_t{0}, &OperandFormat::operand);
+    const auto ids_op = std::ranges::find(q.operands, std::uint8_t{2}, &OperandFormat::operand);
+    if (t.experts != 0 && (w_op == q.operands.end() || w_op->ne[2] != t.experts)) return false;
+    if (t.active_experts != 0 &&
+        (ids_op == q.operands.end() || ids_op->ne[0] != t.active_experts)) {
+      return false;
+    }
   }
   return t.implementation == implementation &&
          (t.all_rows ? t.rows == 1 && q.rows > 0 : t.rows == q.rows) && t.k == q.k &&

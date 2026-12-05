@@ -19,6 +19,7 @@
 #include "execution/registry.h"
 #include "format/encoding.h"
 #include "format/layout.h"
+#include "ir/builder.h"
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "planner/plan.h"
@@ -1063,6 +1064,390 @@ TEST(KernelAutotuneTest, CacheAndMergePreserveDistinctOpsWithIdenticalDimensions
   mmg_q.op = ir::Fused(ir::FusedKind::kMatMulGlu);
   EXPECT_FALSE(execution::MatchesTunedShape(*got_mm, "mm.winner", mmg_q));
   EXPECT_TRUE(execution::MatchesTunedShape(*got_mmg, "mmg.winner", mmg_q));
+}
+
+TEST(KernelAutotuneTest, StartupCapEnforcedWhenNodeBudgetZero) {
+  // Exact production startup order: node.budget() == 0 with automatic_startup_cap > 0.
+  int host_charge_calls = 0;
+  const auto host_charge = [&](std::uint64_t) {
+    ++host_charge_calls;
+    return true;
+  };
+  constexpr std::uint64_t kCap = std::uint64_t{64} << 20U;
+  constexpr std::uint64_t kOcc = std::uint64_t{48} << 20U;
+  constexpr std::uint64_t kHost = std::uint64_t{8} << 20U;
+  // Remaining headroom under automatic_startup_cap is 8 MiB.
+  EXPECT_FALSE(TryReserveStartupAutotuneBudget(0, kCap, kOcc, kHost, 0, 0, std::uint64_t{9} << 20U,
+                                               host_charge));
+  EXPECT_EQ(host_charge_calls, 0);
+  EXPECT_TRUE(TryReserveStartupAutotuneBudget(0, kCap, kOcc, kHost, 0, 0, std::uint64_t{8} << 20U,
+                                              host_charge));
+  EXPECT_EQ(host_charge_calls, 1);
+
+  // Also verify RunBackendStartupAutotune wired through TryReserveStartupAutotuneBudget
+  // refuses VMM allocation when automatic_startup_cap is tight and node_budget == 0.
+  const auto reg = MakeTestMatMulRegistry();
+  planner::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+  planner::Policy policy{};
+  const std::vector<AutotuneShapeCandidate> shapes{
+      AutotuneShapeCandidate{
+          .op = ir::Primitive(ir::Op::kMatMul),
+          .weight_encoding = format::Encoding::kF16,
+          .input_encoding = format::Encoding::kF32,
+          .output_encoding = format::Encoding::kF32,
+          .k = 64,
+          .n = 64,
+      },
+  };
+  struct MinimalBackend final : public kernels::DeviceBackend {
+    const execution::Registry& reg_ref;
+    planner::DeviceFacts dev_facts;
+    MinimalBackend(const execution::Registry& r, planner::DeviceFacts d)
+        : reg_ref(r), dev_facts(std::move(d)) {}
+    std::uint64_t library_workspace_bytes() const override { return 4096; }
+    std::uint64_t persistent_bytes() const override { return 0; }
+    std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t) override { return 0; }
+    const execution::Registry& registry() const override { return reg_ref; }
+    const planner::DeviceFacts& device() const override { return dev_facts; }
+    kernels::StepBackend Backend() override { return {}; }
+    std::expected<void, std::string> FundConstruction(std::function<bool(std::uint64_t)>,
+                                                      std::function<void(std::uint64_t)>) override {
+      return {};
+    }
+    std::expected<void, std::string> Declare(std::span<const execution::TunedShape>,
+                                             std::function<bool(std::uint64_t)>,
+                                             std::function<void(std::uint64_t)>,
+                                             kernels::DeclaredDefaults) override {
+      return {};
+    }
+    std::expected<void, std::string> BindWorkspaces(std::span<const std::uint64_t>) override {
+      return {};
+    }
+    void ReleaseWorkspaces() override {}
+    std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> Launch(providers::AddressRange,
+                                                                            bool) override {
+      return std::unexpected("unused");
+    }
+  };
+
+  auto dev = providers::OpenDevice(0);
+  ASSERT_TRUE(dev.has_value());
+  auto stream = dev->execution->CreateStream();
+  ASSERT_TRUE(stream.has_value());
+  StartupAutotuneConfig cfg{
+      .enabled = true,
+      .options = {.warmup_runs = 1, .timed_runs = 1, .rows_to_tune = {1}},
+  };
+  int try_charge_calls = 0;
+  auto res = RunBackendStartupAutotune(
+      cfg, device, reg, policy, shapes, *dev->memory, 0, *dev->execution, *stream,
+      [&]() -> std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string> {
+        return std::make_unique<MinimalBackend>(reg, device);
+      },
+      [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+      [&](std::uint64_t bytes) {
+        return TryReserveStartupAutotuneBudget(/*node_budget=*/0,
+                                               /*startup_cap=*/std::uint64_t{8} << 20U,
+                                               /*occupancy=*/std::uint64_t{4} << 20U,
+                                               /*host_counted=*/0, /*token_charged=*/0,
+                                               /*request_charged=*/0, bytes,
+                                               [&](std::uint64_t) {
+                                                 ++try_charge_calls;
+                                                 return true;
+                                               });
+      },
+      [](std::uint64_t) {});
+  ASSERT_TRUE(res.has_value()) << res.error();
+  EXPECT_EQ(try_charge_calls, 0);
+  EXPECT_EQ(res->shapes_tested, 0U);
+  EXPECT_EQ(dev->memory->reservations(), 0U);
+  EXPECT_EQ(dev->memory->backings(), 0U);
+  EXPECT_TRUE(dev->execution->DestroyStream(*stream).has_value());
+}
+
+TEST(KernelAutotuneTest, TransientQueryFailureRecoversOriginalFenceAndAllowsDestroyStream) {
+  struct TransientQueryExecution final : public providers::DeviceExecution {
+    providers::DeviceExecution& inner;
+    int fail_queries_remaining = 0;
+
+    TransientQueryExecution(providers::DeviceExecution& e, int failures)
+        : inner(e), fail_queries_remaining(failures) {}
+
+    std::expected<providers::StreamId, providers::Failure> CreateStream(
+        providers::StreamPriority priority) override {
+      return inner.CreateStream(priority);
+    }
+    std::expected<void, providers::Failure> DestroyStream(providers::StreamId s) override {
+      return inner.DestroyStream(s);
+    }
+    std::expected<void, providers::Failure> Copy(providers::StreamId s, std::uint64_t dst,
+                                                 std::uint64_t src, base::Bytes sz) override {
+      return inner.Copy(s, dst, src, sz);
+    }
+    std::expected<void, providers::Failure> Zero(providers::StreamId s, std::uint64_t dst,
+                                                 base::Bytes sz) override {
+      return inner.Zero(s, dst, sz);
+    }
+    std::expected<providers::NativeStream, providers::Failure> Submission(
+        providers::StreamId s) override {
+      return inner.Submission(s);
+    }
+    std::expected<void, providers::Failure> Wait(providers::StreamId s,
+                                                 providers::FenceId f) override {
+      return inner.Wait(s, f);
+    }
+    std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId s) override {
+      return inner.Record(s);
+    }
+    std::expected<providers::FenceState, providers::Failure> Query(providers::FenceId f) override {
+      if (fail_queries_remaining > 0) {
+        --fail_queries_remaining;
+        return std::unexpected(providers::Failure{
+            .error = providers::ProviderError::kUnknown, .detail = "transient Query failure"});
+      }
+      return inner.Query(f);
+    }
+    std::expected<void, providers::Failure> Release(providers::FenceId f) override {
+      return inner.Release(f);
+    }
+  };
+
+  // (a) Direct TimeOnDeviceStream with 1 transient Query failure: PendingSyncGuard
+  // retries the original fence ID, releases it cleanly, and DestroyStream succeeds.
+  {
+    auto dev = providers::OpenDevice(0);
+    ASSERT_TRUE(dev.has_value());
+    auto stream = dev->execution->CreateStream();
+    ASSERT_TRUE(stream.has_value());
+    TransientQueryExecution exec(*dev->execution, /*failures=*/1);
+    auto timed = TimeOnDeviceStream(
+        exec, *stream, 1, 1,
+        [](providers::NativeStream) -> std::expected<void, std::string> { return {}; });
+    EXPECT_FALSE(timed.has_value());
+    EXPECT_TRUE(dev->execution->DestroyStream(*stream).has_value());
+  }
+
+  // (b) RunBackendStartupAutotune with 1 transient Query failure on FillAsync fence:
+  // CleanupGuard recovers and releases the original fence, frees VMM/budget, and
+  // DestroyStream succeeds; fatal error is still returned to caller.
+  {
+    const auto reg = MakeTestMatMulRegistry();
+    planner::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+    planner::Policy policy{};
+    const std::vector<AutotuneShapeCandidate> shapes{
+        AutotuneShapeCandidate{
+            .op = ir::Primitive(ir::Op::kMatMul),
+            .weight_encoding = format::Encoding::kF16,
+            .input_encoding = format::Encoding::kF32,
+            .output_encoding = format::Encoding::kF32,
+            .k = 64,
+            .n = 64,
+        },
+    };
+    struct MinimalBackend final : public kernels::DeviceBackend {
+      const execution::Registry& reg_ref;
+      planner::DeviceFacts dev_facts;
+      MinimalBackend(const execution::Registry& r, planner::DeviceFacts d)
+          : reg_ref(r), dev_facts(std::move(d)) {}
+      std::uint64_t library_workspace_bytes() const override { return 4096; }
+      std::uint64_t persistent_bytes() const override { return 0; }
+      std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t) override { return 0; }
+      const execution::Registry& registry() const override { return reg_ref; }
+      const planner::DeviceFacts& device() const override { return dev_facts; }
+      kernels::StepBackend Backend() override { return {}; }
+      std::expected<void, std::string> FundConstruction(
+          std::function<bool(std::uint64_t)>, std::function<void(std::uint64_t)>) override {
+        return {};
+      }
+      std::expected<void, std::string> Declare(std::span<const execution::TunedShape>,
+                                               std::function<bool(std::uint64_t)>,
+                                               std::function<void(std::uint64_t)>,
+                                               kernels::DeclaredDefaults) override {
+        return {};
+      }
+      std::expected<void, std::string> BindWorkspaces(std::span<const std::uint64_t>) override {
+        return {};
+      }
+      void ReleaseWorkspaces() override {}
+      std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> Launch(
+          providers::AddressRange, bool) override {
+        return std::unexpected("unused");
+      }
+    };
+
+    auto dev = providers::OpenDevice(0);
+    ASSERT_TRUE(dev.has_value());
+    auto stream = dev->execution->CreateStream();
+    ASSERT_TRUE(stream.has_value());
+    TransientQueryExecution exec(*dev->execution, /*failures=*/1);
+    std::uint64_t charged = 0;
+    std::uint64_t released = 0;
+    StartupAutotuneConfig cfg{
+        .enabled = true,
+        .options = {.warmup_runs = 1, .timed_runs = 1, .rows_to_tune = {1}},
+    };
+    auto res = RunBackendStartupAutotune(
+        cfg, device, reg, policy, shapes, *dev->memory, 0, exec, *stream,
+        [&]() -> std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string> {
+          return std::make_unique<MinimalBackend>(reg, device);
+        },
+        [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+        [&](std::uint64_t bytes) {
+          charged = bytes;
+          return true;
+        },
+        [&](std::uint64_t bytes) { released += bytes; });
+    EXPECT_FALSE(res.has_value());
+    EXPECT_GT(charged, 0U);
+    EXPECT_EQ(released, charged);
+    EXPECT_EQ(dev->memory->reservations(), 0U);
+    EXPECT_EQ(dev->memory->backings(), 0U);
+    EXPECT_TRUE(dev->execution->DestroyStream(*stream).has_value());
+  }
+}
+
+TEST(KernelAutotuneTest, CacheAndMergePreserveAttentionKvLenAndMoeExperts) {
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+                        ("llmp-autotune-kv-moe-" + std::to_string(::getpid()));
+  std::filesystem::remove_all(temp_dir);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() { std::filesystem::remove_all(dir); }
+  } cleanup{temp_dir};
+
+  const KernelAutotuneCacheKey key{
+      .device_class = "sm_121",
+      .driver = "580.196.07",
+      .build_digest = "test-kv-moe-keys",
+  };
+
+  execution::TunedShape attn_short{};
+  attn_short.rows = 1;
+  attn_short.k = 128;
+  attn_short.n = 128;
+  attn_short.weight_encoding = format::Encoding::kF32;
+  attn_short.output_encoding = format::Encoding::kF32;
+  attn_short.measured_winner = true;
+  attn_short.op = ir::Primitive(ir::Op::kAttention);
+  attn_short.heads = 32;
+  attn_short.kv_heads = 8;
+  attn_short.kv_len = 64;
+
+  execution::TunedShape attn_long = attn_short;
+  attn_long.kv_len = 8192;
+
+  execution::TunedShape moe_small{};
+  moe_small.rows = 4;
+  moe_small.k = 2048;
+  moe_small.n = 1024;
+  moe_small.weight_encoding = format::Encoding::kF16;
+  moe_small.output_encoding = format::Encoding::kF32;
+  moe_small.measured_winner = true;
+  moe_small.op = ir::Primitive(ir::Op::kMatMulId);
+  moe_small.experts = 8;
+  moe_small.active_experts = 2;
+
+  execution::TunedShape moe_large = moe_small;
+  moe_large.experts = 128;
+  moe_large.active_experts = 8;
+
+  OwnedTunedShapes batch1;
+  batch1.Add("attn.short", attn_short, 1.12F);
+  batch1.Add("moe.e8_k2", moe_small, 1.18F);
+  ASSERT_TRUE(SaveKernelAutotuneCache(temp_dir, key, batch1).has_value());
+
+  OwnedTunedShapes batch2;
+  batch2.Add("attn.long", attn_long, 1.25F);
+  batch2.Add("moe.e128_k8", moe_large, 1.31F);
+  ASSERT_TRUE(SaveKernelAutotuneCache(temp_dir, key, batch2).has_value());
+
+  auto loaded = LoadKernelAutotuneCache(temp_dir, key);
+  ASSERT_TRUE(loaded.has_value());
+  ASSERT_EQ(loaded->size(), 4U);
+
+  const auto find_impl = [&](std::string_view name) -> const execution::TunedShape* {
+    for (const auto& s : loaded->shapes()) {
+      if (s.implementation == name) return &s;
+    }
+    return nullptr;
+  };
+  const auto* got_short = find_impl("attn.short");
+  const auto* got_long = find_impl("attn.long");
+  const auto* got_small = find_impl("moe.e8_k2");
+  const auto* got_large = find_impl("moe.e128_k8");
+  ASSERT_NE(got_short, nullptr);
+  ASSERT_NE(got_long, nullptr);
+  ASSERT_NE(got_small, nullptr);
+  ASSERT_NE(got_large, nullptr);
+  EXPECT_EQ(got_short->kv_len, 64U);
+  EXPECT_EQ(got_long->kv_len, 8192U);
+  EXPECT_EQ(got_small->experts, 8U);
+  EXPECT_EQ(got_small->active_experts, 2U);
+  EXPECT_EQ(got_large->experts, 128U);
+  EXPECT_EQ(got_large->active_experts, 8U);
+
+  // MatchesTunedShape discriminates kv_len for kAttention and experts/active_experts for kMatMulId.
+  const std::array<execution::OperandFormat, 3> attn_short_ops{{
+      {.operand = 0, .encoding = format::Encoding::kF32, .ne = {128, 1, 32, 1}},
+      {.operand = 1, .encoding = format::Encoding::kF16, .ne = {128, 64, 8, 1}},
+      {.operand = execution::kOutputOperand, .encoding = format::Encoding::kF32},
+  }};
+  execution::CapabilityQuery attn_q{};
+  attn_q.op = ir::Primitive(ir::Op::kAttention);
+  attn_q.operands = attn_short_ops;
+  attn_q.rows = 1;
+  attn_q.k = 128;
+  attn_q.n = 128;
+  EXPECT_TRUE(execution::MatchesTunedShape(*got_short, "attn.short", attn_q));
+  EXPECT_FALSE(execution::MatchesTunedShape(*got_long, "attn.long", attn_q));
+
+  const std::array<execution::OperandFormat, 3> moe_large_ops{{
+      {.operand = 0, .encoding = format::Encoding::kF16, .ne = {2048, 1024, 128, 1}},
+      {.operand = 2, .encoding = format::Encoding::kI32, .ne = {8, 4, 1, 1}},
+      {.operand = execution::kOutputOperand, .encoding = format::Encoding::kF32},
+  }};
+  execution::CapabilityQuery moe_q{};
+  moe_q.op = ir::Primitive(ir::Op::kMatMulId);
+  moe_q.operands = moe_large_ops;
+  moe_q.rows = 4;
+  moe_q.k = 2048;
+  moe_q.n = 1024;
+  EXPECT_FALSE(execution::MatchesTunedShape(*got_small, "moe.e8_k2", moe_q));
+  EXPECT_TRUE(execution::MatchesTunedShape(*got_large, "moe.e128_k8", moe_q));
+}
+
+TEST(KernelAutotuneTest, ExtractLayer0AutotuneShapesSynthesizesFusedGlu) {
+  ir::Builder builder;
+  builder.SetOwner(0);
+  const format::TensorFormat w_fmt{
+      .encoding = format::Encoding::kF16,
+      .layout = format::Layout::kDense,
+      .shape = format::Shape{.ne = {2048, 4096, 1, 1}, .rank = 2},
+  };
+  const format::TensorFormat x_fmt{
+      .encoding = format::Encoding::kF32,
+      .layout = format::Layout::kDense,
+      .shape = format::Shape{.ne = {2048, 1, 1, 1}, .rank = 2},
+  };
+  const auto w_gate = builder.Weight(w_fmt, ir::WeightRef{.component = 0, .layer = 0});
+  const auto w_up = builder.Weight(w_fmt, ir::WeightRef{.component = 1, .layer = 0});
+  const auto x = builder.Input(x_fmt);
+  const auto gate = builder.MatMul(w_gate, x);
+  const auto up = builder.MatMul(w_up, x);
+  const auto glu = builder.Glu(gate, up, ir::GluParams{.kind = ir::GluKind::kSwiGlu});
+  builder.Output(glu);
+  auto graph = std::move(builder).Finish();
+  ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+  const auto shapes = ExtractLayer0AutotuneShapes(*graph);
+  const bool has_mm = std::ranges::any_of(shapes, [](const AutotuneShapeCandidate& c) {
+    return c.op == ir::Primitive(ir::Op::kMatMul) && c.k == 2048 && c.n == 4096;
+  });
+  const bool has_glu = std::ranges::any_of(shapes, [](const AutotuneShapeCandidate& c) {
+    return c.op == ir::Fused(ir::FusedKind::kMatMulGlu) && c.k == 2048 && c.n == 4096;
+  });
+  EXPECT_TRUE(has_mm);
+  EXPECT_TRUE(has_glu);
 }
 
 }  // namespace

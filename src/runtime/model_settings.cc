@@ -1149,7 +1149,8 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
     } else {
       reason = std::string(fp8_choice ? "explicit: " : "") +
                "the checkpoint's declared FP8 activations (W8A8, FP8 tensor cores) at prefill "
-               "rows on a GB10; W8A16 elsewhere (FP8P; set \"bf16\" for W8A16)";
+               "rows on GPUs with hardware FP8 (kHwFp8, e.g. sm_89/sm_120/sm_121); W8A16 "
+               "elsewhere (FP8P; set \"bf16\" for W8A16)";
     }
     s.fp8_activation_encoding = {
         fp8, fp8_choice ? SettingSource::kOverride : SettingSource::kDerived, std::move(reason)};

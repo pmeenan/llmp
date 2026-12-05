@@ -954,12 +954,13 @@ std::expected<void, std::string> GgmlBackend::PrepareDeclaration() {
     selection.Update(std::format("tune:{}:", tune.implementation.size()));
     selection.Update(tune.implementation);
     selection.Update(std::format(
-        ":{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{};", tune.rows, tune.k, tune.n,
+        ":{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{};", tune.rows, tune.k, tune.n,
         tune.output_encoding ? static_cast<int>(*tune.output_encoding) : -1, tune.weight_bits,
         tune.all_rows, tune.weight_codebook ? static_cast<int>(*tune.weight_codebook) : -1,
         tune.weight_encoding ? static_cast<int>(*tune.weight_encoding) : -1,
         tune.measured_winner ? 1 : 0, tune.op ? static_cast<int>(tune.op->op) : -1,
-        tune.op ? static_cast<int>(tune.op->fused) : -1, tune.heads, tune.kv_heads));
+        tune.op ? static_cast<int>(tune.op->fused) : -1, tune.heads, tune.kv_heads, tune.kv_len,
+        tune.experts, tune.active_experts));
   }
   selection.Update(std::as_bytes(std::span(*actual)));
   selection.Update(std::format("{}:{}:{}:{}:{}:{}", facts_.arch, facts_.features,

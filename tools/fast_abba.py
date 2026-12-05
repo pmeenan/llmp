@@ -1409,16 +1409,19 @@ class PromptNonceAllocator:
 
     def __init__(self, pool: Sequence[int]) -> None:
         self.pool: list[int] = list(pool)
-        self.width: int = 0
-        if len(self.pool) >= 2:
-            p_len = len(self.pool)
-            w = 1
-            cap = p_len
-            target = 1 << self._KEY_BITS
-            while cap < target:
-                w += 1
-                cap *= p_len
-            self.width = w
+        if len(self.pool) < 2:
+            raise ValueError(
+                "unique-prompts nonce allocator requires at least 2 distinct corpus "
+                f"token IDs (got {len(self.pool)})"
+            )
+        p_len = len(self.pool)
+        w = 1
+        cap = p_len
+        target = 1 << self._KEY_BITS
+        while cap < target:
+            w += 1
+            cap *= p_len
+        self.width: int = w
 
     @classmethod
     def from_ids(cls, ids: Sequence[int], max_pool: int = 4096) -> "PromptNonceAllocator":
@@ -1449,12 +1452,15 @@ class PromptNonceAllocator:
         elif (m := _NONCE_BATCH_GEN_RE.match(tag)) is not None:
             kind, a, b, c = 3, int(m.group(1)), int(m.group(2)), 0
         else:
-            # Extensibility fallback for non-standard tags: kind=4 + 44-bit hash.
+            # Extensibility fallback for non-standard tags: kind=4 + 34-bit hash
+            # (fits in 48 bits for block_idx < 256 so 4-token prompts never overflow).
             h = int.from_bytes(
-                hashlib.sha256(f"{block_idx}:{arm_rep}:{tag}".encode("utf-8")).digest()[:6],
+                hashlib.sha256(f"{block_idx}:{arm_rep}:{tag}".encode("utf-8")).digest()[:5],
                 "little",
-            ) & ((1 << 44) - 1)
-            return (4 << 57) | (block_idx << 47) | (arm_rep << 44) | h
+            ) & ((1 << 34) - 1)
+            block_lo = block_idx & 0xFF
+            block_hi = (block_idx >> 8) & 0x3
+            return 4 | (arm_rep << 3) | (block_lo << 6) | (h << 14) | (block_hi << 48)
 
         if not (0 <= a < (1 << 20)):
             raise ValueError(f"depth/cell out of range for nonce encoding: {a}")
@@ -1462,38 +1468,51 @@ class PromptNonceAllocator:
             raise ValueError(f"repeat/stream out of range for nonce encoding: {b}")
         if not (0 <= c < (1 << 14)):
             raise ValueError(f"gen_n out of range for nonce encoding: {c}")
-        # 3-bit kind | 10-bit block_idx | 3-bit arm_rep | 10-bit b | 20-bit a | 14-bit c = 60 bits
+        # Low 48 bits fit all standard runs (block_idx < 256, b < 256, c < 1024, a < 65536)
+        # so 4-token prompts with a 4096-token pool (4096^4 = 2^48) never overflow.
+        # High 12 bits carry the upper bits for the full 60-bit injective domain.
+        block_lo = block_idx & 0xFF
+        block_hi = (block_idx >> 8) & 0x3
+        b_lo = b & 0xFF
+        b_hi = (b >> 8) & 0x3
+        c_lo = c & 0x3FF
+        c_hi = (c >> 10) & 0xF
+        a_lo = a & 0xFFFF
+        a_hi = (a >> 16) & 0xF
         return (
-            (kind << 57)
-            | (block_idx << 47)
-            | (arm_rep << 44)
-            | (b << 34)
-            | (a << 14)
-            | c
+            kind
+            | (arm_rep << 3)
+            | (block_lo << 6)
+            | (b_lo << 14)
+            | (c_lo << 22)
+            | (a_lo << 32)
+            | (block_hi << 48)
+            | (b_hi << 50)
+            | (c_hi << 52)
+            | (a_hi << 56)
         )
 
     def encode_index(self, prompt: list[int], idx: int) -> list[int]:
-        if not prompt or len(self.pool) < 2:
+        if not prompt:
             return prompt
         p_len = len(self.pool)
-        w = self.width
-        if len(prompt) < w:
-            raise ValueError(
-                f"prompt too short ({len(prompt)}) for fixed-width nonce prefix ({w} tokens)"
-            )
+        eff_width = min(len(prompt), self.width)
         prefix: list[int] = []
         rem = idx
-        for pos in range(w):
+        for pos in range(eff_width):
             digit = rem % p_len
             rem //= p_len
-            # Offset each position bijectively so idx=0 differs from prompt[:w].
+            # Offset each position bijectively so idx=0 differs from prompt[:eff_width].
             prefix.append(self.pool[(digit + pos + 1) % p_len])
         if rem != 0:
-            raise ValueError(f"nonce index {idx} overflowed fixed width {w} (pool={p_len})")
-        return [*prefix, *prompt[w:]]
+            raise ValueError(
+                f"nonce index {idx} overflowed width {eff_width} for prompt of length "
+                f"{len(prompt)} (pool={p_len})"
+            )
+        return [*prefix, *prompt[eff_width:]]
 
     def apply(self, prompt: list[int], *, block_idx: int, arm_rep: int, tag: str) -> list[int]:
-        if not prompt or len(self.pool) < 2:
+        if not prompt:
             return prompt
         idx = self.key_to_index(block_idx=block_idx, arm_rep=arm_rep, tag=tag)
         return self.encode_index(prompt, idx)
@@ -2643,7 +2662,7 @@ def run_abba(
         "no_solo": cfg.no_solo,
         "ignore_eos": cfg.ignore_eos,
         "unique_prompts": cfg.unique_prompts,
-        "prompt_schedule": "shared_paired_v1" if cfg.unique_prompts else "corpus_default",
+        "prompt_schedule": "shared_paired_v2" if cfg.unique_prompts else "corpus_default",
         "skip_speed": cfg.skip_speed,
         "skip_batch": cfg.skip_batch,
         "near_tie_margin": cfg.near_tie_margin,

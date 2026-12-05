@@ -369,7 +369,7 @@ and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
     remaining quants, `F13-Nemotron-VL` VLM serving, `FLUX.2-klein-9B`
     default-store approval & `ideogram-4-fp8`, `FAM-OPT`).
 
-**Exit criteria (all met at `HEAD = 6a670582`, 2026-12-04):**
+**Exit criteria (`100/101` qualified at `HEAD = 6a670582`, 2026-12-04; `mtp-gemma-4-26b-a4b-it` remains `kUnresolved`):**
 
 - [x] **All 3 NVIDIA targets audited & ≥ 90% roofline (or verified physical floor):** Every major shared format (GGUF `Q4_K`/`Q8_0`/`IQ2`/`IQ3`/`PQ2_0`, `NVFP4`, `MXFP8`/`MXFP4`, `FP8`, `EXL3`, `MLX`/`AWQ`/`GPTQ`, `BF16`) has recorded hardware-roofline numbers against measured device ceilings on **GB10 (`sm_121a`: `234.99 GB/s` pure read / `215.29 GB/s` copy, `85.4 TF` BF16-F32 — `90–98.8%` across all major decode formats)**, **RTX 3080 Ti (`sm_86`: `849.74 GB/s` pure read — final 6-model scorecard)**, and **RTX 4080 Super (`sm_89`: `714.29 GB/s` pure read — Blind Step 1 → Step 2 → Step 3 final 6-model scorecard)** recorded in [optimization-inventory.md](optimization-inventory.md#m37-final-roofline--self-tuning-summary-head--6a670582-2026-12-04).
 - [x] **No premature closeout while big wins remain:** Genuine diminishing returns (`< ~1–2%` remaining recoverable headroom) confirmed by the Round 16 roofline audit across GB10, `sm_86`, and `sm_89`.

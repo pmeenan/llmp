@@ -363,12 +363,17 @@ struct TunedShape {
   // When present, MatchesTunedShape requires query.op == *op so distinct ops
   // with identical (rows, k, n, encodings) never overwrite or alias each other.
   std::optional<ir::OpKey> op{};
-  // Optional attention head counts (Q ne[2], K ne[2]) when op is kAttention.
+  // Optional attention head counts (Q ne[2], K ne[2]) and KV length (K ne[1])
+  // when op is kAttention.
   std::uint16_t heads = 0;
   std::uint16_t kv_heads = 0;
+  std::uint32_t kv_len = 0;
+  // Optional MoE expert counts (W ne[2], ids ne[0]) when op is kMatMulId.
+  std::uint16_t experts = 0;
+  std::uint16_t active_experts = 0;
   bool operator==(const TunedShape&) const = default;
 };
-static_assert(sizeof(TunedShape) <= 56);
+static_assert(sizeof(TunedShape) <= 64);
 
 struct CapabilityQuery {
   ir::OpKey op{};

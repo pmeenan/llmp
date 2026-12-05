@@ -1651,9 +1651,16 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                       return charge_metadata(metadata, bytes);
                     },
                     [metadata](std::uint64_t bytes) { metadata->Release(bytes); },
-                    [&node](std::uint64_t bytes) { return node.TryChargeHost(bytes); },
+                    [&node, startup_cap = options.automatic_startup_cap](std::uint64_t bytes) {
+                      return TryReserveStartupAutotuneBudget(
+                          node.budget().value(), startup_cap,
+                          node.catalog().OccupancyOf(node.domain()).Total().value(),
+                          node.host_counted(), node.token_charged(), node.request_charged(), bytes,
+                          [&node](std::uint64_t n) { return node.TryChargeHost(n); });
+                    },
                     [&node](std::uint64_t bytes) { node.UnchargeHost(bytes); });
-                if (tuned && !tuned->tuned.empty()) {
+                if (!tuned) return Error(tuned.error());
+                if (!tuned->tuned.empty()) {
                   autotuned.MergeFrom(tuned->tuned);
                   if (!options.state_dir.empty()) {
                     (void)SaveKernelAutotuneCache(options.state_dir, cache_key, autotuned);

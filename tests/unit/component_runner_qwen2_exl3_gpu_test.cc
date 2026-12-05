@@ -230,8 +230,8 @@ static_assert(sizeof(pl::RootAlignmentFact) <= 16 && sizeof(kn::InputSlot) <= 51
 static_assert(sizeof(std::pair<llmp::ir::TensorDesc, std::uint64_t>) <= 176);
 static_assert(sizeof(kg::PlanStep) <= 64 && sizeof(kn::TensorUse) <= 64);
 static_assert(llmp::execution::Registry::kMaxImplementations == 1024);
-// Op-scoped TunedShape (op, heads, kv_heads) adds 8 bytes within the metadata budget.
-static_assert(sizeof(llmp::execution::TunedShape) <= 56);
+// Op-scoped TunedShape (op, heads, kv_heads, kv_len, experts, active_experts) fits within 64 bytes.
+static_assert(sizeof(llmp::execution::TunedShape) <= 64);
 static_assert(llmp::ir::kMaxSources == 21 && llmp::ir::kMaxOutputs == 8);
 // Exact logical rank adds eight ABI bytes per transient operand descriptor.
 // These bounded selection vectors remain within the metadata allowance below.

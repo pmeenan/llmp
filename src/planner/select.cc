@@ -70,7 +70,9 @@ std::expected<std::uint64_t, std::string> OwnedDeviceFacts::Bound(const DeviceFa
           before.weight_codebook == tune.weight_codebook &&
           before.weight_encoding == tune.weight_encoding &&
           before.measured_winner == tune.measured_winner && before.op == tune.op &&
-          before.heads == tune.heads && before.kv_heads == tune.kv_heads)
+          before.heads == tune.heads && before.kv_heads == tune.kv_heads &&
+          before.kv_len == tune.kv_len && before.experts == tune.experts &&
+          before.active_experts == tune.active_experts)
         return std::unexpected("owned device facts repeat a tuning key");
     }
     if (!add(tune.implementation.size()) || !add(1))

@@ -442,6 +442,9 @@ std::expected<ExecutionContract, std::string> ExecutionContract::Create(
       }
       hash.Number(tune.heads);
       hash.Number(tune.kv_heads);
+      hash.Number(tune.kv_len);
+      hash.Number(tune.experts);
+      hash.Number(tune.active_experts);
     }
     hash.Digest(stage.backend.recipe);
     hash.Digest(stage.backend.build);

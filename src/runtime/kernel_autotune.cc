@@ -88,7 +88,9 @@ void OwnedTunedShapes::MergeFrom(const OwnedTunedShapes& other) {
           existing.weight_bits == incoming.weight_bits && existing.all_rows == incoming.all_rows &&
           existing.weight_codebook == incoming.weight_codebook &&
           existing.weight_encoding == incoming.weight_encoding && existing.op == incoming.op &&
-          existing.heads == incoming.heads && existing.kv_heads == incoming.kv_heads) {
+          existing.heads == incoming.heads && existing.kv_heads == incoming.kv_heads &&
+          existing.kv_len == incoming.kv_len && existing.experts == incoming.experts &&
+          existing.active_experts == incoming.active_experts) {
         auto owned = std::make_unique<std::string>(incoming.implementation);
         execution::TunedShape updated = incoming;
         updated.implementation = *owned;
@@ -117,20 +119,76 @@ std::span<const float> OwnedTunedShapes::speedups() const {
 
 std::size_t OwnedTunedShapes::size() const { return storage_ ? storage_->shapes.size() : 0; }
 
-std::expected<double, std::string> TimeOnDeviceStream(
+bool TryReserveStartupAutotuneBudget(std::uint64_t node_budget, std::uint64_t startup_cap,
+                                     std::uint64_t occupancy, std::uint64_t host_counted,
+                                     std::uint64_t token_charged, std::uint64_t request_charged,
+                                     std::uint64_t bytes,
+                                     const std::function<bool(std::uint64_t)>& try_charge_host) {
+  if (!try_charge_host) return false;
+  if (node_budget == 0 && startup_cap > 0 && bytes > 0) {
+    if (occupancy > startup_cap) return false;
+    std::uint64_t remaining = startup_cap - occupancy;
+    if (host_counted > remaining) return false;
+    remaining -= host_counted;
+    if (token_charged > remaining) return false;
+    remaining -= token_charged;
+    if (request_charged > remaining) return false;
+    remaining -= request_charged;
+    if (bytes > remaining) return false;
+  }
+  return try_charge_host(bytes);
+}
+
+namespace {
+
+std::expected<void, std::string> WaitTrackedStreamFences(
+    providers::DeviceExecution& execution, providers::StreamId stream,
+    std::vector<providers::FenceId>& pending_fences, bool record_new) {
+  if (record_new) {
+    auto fence = execution.Record(stream);
+    if (!fence) return std::unexpected("Record failed: " + fence.error().detail);
+    pending_fences.push_back(*fence);
+  }
+  while (!pending_fences.empty()) {
+    const providers::FenceId fence = pending_fences.front();
+    for (;;) {
+      auto state = execution.Query(fence);
+      if (!state) {
+        // Keep `fence` in `pending_fences` without calling Release on an
+        // incomplete fence so a subsequent retry can complete and release it.
+        return std::unexpected("Query failed: " + state.error().detail);
+      }
+      if (*state == providers::FenceState::kComplete) break;
+      std::this_thread::yield();
+    }
+    auto released = execution.Release(fence);
+    if (!released) {
+      return std::unexpected("Release failed: " + released.error().detail);
+    }
+    pending_fences.erase(pending_fences.begin());
+  }
+  return {};
+}
+
+std::expected<double, std::string> TimeOnDeviceStreamTracked(
     providers::DeviceExecution& execution, providers::StreamId stream, std::uint32_t warmup_runs,
     std::uint32_t timed_runs,
-    const std::function<std::expected<void, std::string>(providers::NativeStream)>& launch) {
+    const std::function<std::expected<void, std::string>(providers::NativeStream)>& launch,
+    std::vector<providers::FenceId>& pending_fences, bool* stream_idle_out) {
+  if (stream_idle_out != nullptr) *stream_idle_out = false;
   if (!launch || timed_runs == 0) {
+    if (stream_idle_out != nullptr) *stream_idle_out = pending_fences.empty();
     return std::unexpected("TimeOnDeviceStream requires a launch callback and timed_runs > 0");
   }
   auto begin_mark = providers::CreateTimingMark();
   if (!begin_mark) {
+    if (stream_idle_out != nullptr) *stream_idle_out = pending_fences.empty();
     return std::unexpected(std::format("CreateTimingMark: {}", begin_mark.error().text()));
   }
   auto end_mark = providers::CreateTimingMark();
   if (!end_mark) {
     providers::DestroyTimingMark(*begin_mark);
+    if (stream_idle_out != nullptr) *stream_idle_out = pending_fences.empty();
     return std::unexpected(std::format("CreateTimingMark: {}", end_mark.error().text()));
   }
   struct MarkGuard {
@@ -142,33 +200,24 @@ std::expected<double, std::string> TimeOnDeviceStream(
     }
   } guard{*begin_mark, *end_mark};
 
-  const auto wait_stream = [&]() -> std::expected<void, std::string> {
-    auto fence = execution.Record(stream);
-    if (!fence) return std::unexpected("Record failed: " + fence.error().detail);
-    for (;;) {
-      auto state = execution.Query(*fence);
-      if (!state) {
-        (void)execution.Release(*fence);
-        return std::unexpected("Query failed: " + state.error().detail);
-      }
-      if (*state == providers::FenceState::kComplete) break;
-      std::this_thread::yield();
-    }
-    auto released = execution.Release(*fence);
-    if (!released) return std::unexpected("Release failed: " + released.error().detail);
-    return {};
-  };
-
   bool stream_pending = false;
   struct PendingSyncGuard {
-    const decltype(wait_stream)& wait;
+    providers::DeviceExecution& exec;
+    providers::StreamId sid;
+    std::vector<providers::FenceId>& fences;
     bool& pending;
+    bool* idle_out;
     ~PendingSyncGuard() {
-      if (pending) {
-        (void)wait();
+      if (pending || !fences.empty()) {
+        if (WaitTrackedStreamFences(exec, sid, fences, fences.empty())) {
+          pending = false;
+        }
+      }
+      if (idle_out != nullptr) {
+        *idle_out = !pending && fences.empty();
       }
     }
-  } sync_guard{wait_stream, stream_pending};
+  } sync_guard{execution, stream, pending_fences, stream_pending, stream_idle_out};
 
   for (std::uint32_t w = 0; w < warmup_runs; ++w) {
     auto native = execution.Submission(stream);
@@ -176,7 +225,9 @@ std::expected<double, std::string> TimeOnDeviceStream(
     stream_pending = true;
     auto launch_status = launch(*native);
     if (!launch_status) return std::unexpected(launch_status.error());
-    if (auto waited = wait_stream(); !waited) return std::unexpected(waited.error());
+    if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, true); !waited) {
+      return std::unexpected(waited.error());
+    }
     stream_pending = false;
   }
 
@@ -196,7 +247,9 @@ std::expected<double, std::string> TimeOnDeviceStream(
     if (!rec_end.ok()) {
       return std::unexpected(std::format("RecordTimingMark(end): {}", rec_end.text()));
     }
-    if (auto waited = wait_stream(); !waited) return std::unexpected(waited.error());
+    if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, true); !waited) {
+      return std::unexpected(waited.error());
+    }
     stream_pending = false;
     auto ms = providers::ElapsedMilliseconds(*begin_mark, *end_mark);
     if (!ms) {
@@ -206,6 +259,17 @@ std::expected<double, std::string> TimeOnDeviceStream(
   }
   std::ranges::sort(samples);
   return samples[samples.size() / 2];
+}
+
+}  // namespace
+
+std::expected<double, std::string> TimeOnDeviceStream(
+    providers::DeviceExecution& execution, providers::StreamId stream, std::uint32_t warmup_runs,
+    std::uint32_t timed_runs,
+    const std::function<std::expected<void, std::string>(providers::NativeStream)>& launch) {
+  std::vector<providers::FenceId> pending_fences;
+  return TimeOnDeviceStreamTracked(execution, stream, warmup_runs, timed_runs, launch,
+                                   pending_fences, nullptr);
 }
 
 std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph& graph) {
@@ -220,12 +284,63 @@ std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph&
              existing.output_encoding == cand.output_encoding && existing.k == cand.k &&
              existing.n == cand.n && existing.experts == cand.experts &&
              existing.active_experts == cand.active_experts && existing.heads == cand.heads &&
-             existing.kv_heads == cand.kv_heads;
+             existing.kv_heads == cand.kv_heads && existing.kv_len == cand.kv_len;
     });
     if (!duplicate) out.push_back(cand);
   };
 
   const auto nodes = graph.nodes();
+  const auto producer_of = [&](ir::TensorId tid) -> const ir::Node* {
+    if (!tid.valid() || tid.v >= graph.tensor_count()) return nullptr;
+    const ir::NodeId nid = graph.producer(tid);
+    if (!nid.valid() || nid.v >= nodes.size()) return nullptr;
+    return &graph.node(nid);
+  };
+  const auto unwrap_matmul_or_bias = [&](ir::TensorId tid) -> const ir::Node* {
+    const ir::Node* n = producer_of(tid);
+    if (n == nullptr) return nullptr;
+    if (n->key == ir::Primitive(ir::Op::kAdd) && n->nsrc >= 2) {
+      const ir::Node* lhs = producer_of(n->src[0]);
+      if (lhs != nullptr && lhs->key == ir::Primitive(ir::Op::kMatMul)) return lhs;
+      const ir::Node* rhs = producer_of(n->src[1]);
+      if (rhs != nullptr && rhs->key == ir::Primitive(ir::Op::kMatMul)) return rhs;
+    }
+    return n->key == ir::Primitive(ir::Op::kMatMul) ? n : nullptr;
+  };
+  const auto try_append_synthesized_glu = [&](const ir::Node* gate_mm, const ir::Node* up_mm,
+                                              const ir::TensorDesc& out_desc) {
+    if (gate_mm == nullptr || up_mm == nullptr || gate_mm == up_mm) return;
+    if (gate_mm->nsrc < 2 || up_mm->nsrc < 2) return;
+    if (!gate_mm->src[0].valid() || !gate_mm->src[1].valid() || !up_mm->src[0].valid() ||
+        !up_mm->src[1].valid()) {
+      return;
+    }
+    if (gate_mm->src[1] != up_mm->src[1]) return;
+    const auto& wg = graph.tensor(gate_mm->src[0]);
+    const auto& wu = graph.tensor(up_mm->src[0]);
+    const auto& x = graph.tensor(gate_mm->src[1]);
+    if (!(wg.format == wu.format)) return;
+    const auto* wref = std::get_if<ir::WeightRef>(&wg.binding);
+    if (wref != nullptr && wref->layer != 0) return;
+    const auto* uref = std::get_if<ir::WeightRef>(&wu.binding);
+    if (uref != nullptr && uref->layer != 0) return;
+    const std::uint64_t k = x.ne(0);
+    const std::uint64_t n = wg.ne(1);
+    if (k == 0 || n == 0) return;
+    append_unique(AutotuneShapeCandidate{
+        .op = ir::Fused(ir::FusedKind::kMatMulGlu),
+        .weight_encoding = wg.format.encoding,
+        .weight_layout = wg.format.layout,
+        .weight_params = wg.format.params,
+        .input_encoding = x.format.encoding,
+        .input_layout = x.format.layout,
+        .output_encoding = out_desc.format.encoding,
+        .output_layout = out_desc.format.layout,
+        .k = k,
+        .n = n,
+        .weight_ref = wref != nullptr ? std::optional<ir::WeightRef>(*wref) : std::nullopt,
+    });
+  };
   for (const auto& node : nodes) {
     if (node.key == ir::Primitive(ir::Op::kMatMul) && node.nsrc >= 2 && node.nout >= 1) {
       if (!node.src[0].valid() || !node.src[1].valid() || !node.out[0].valid()) continue;
@@ -319,7 +434,8 @@ std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph&
       const std::uint64_t dv = v.ne(0);
       const std::uint64_t heads = std::max<std::uint64_t>(q.ne(2), 1);
       const std::uint64_t kv_heads = std::max<std::uint64_t>(kt.ne(2), 1);
-      const std::uint64_t kv_len = std::max<std::uint64_t>(kt.ne(1), 64);
+      const std::uint64_t kv_len_raw = std::max<std::uint64_t>(kt.ne(1), 256);
+      const std::uint64_t kv_len = ((kv_len_raw + 255) / 256) * 256;
       if (dk == 0 || dv == 0) continue;
       seen_layer0_attention = true;
       append_unique(AutotuneShapeCandidate{
@@ -337,6 +453,27 @@ std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph&
           .kv_heads = kv_heads,
           .kv_len = kv_len,
       });
+    } else if (node.key == ir::Primitive(ir::Op::kGlu) && node.nsrc >= 2 && node.nout >= 1 &&
+               node.out[0].valid()) {
+      // Synthesize fused kMatMulGlu candidate from un-fused layer-0 gate+up MatMul pair.
+      try_append_synthesized_glu(unwrap_matmul_or_bias(node.src[0]),
+                                 unwrap_matmul_or_bias(node.src[1]), graph.tensor(node.out[0]));
+    } else if (node.key == ir::Primitive(ir::Op::kMul) && node.nsrc >= 2 && node.nout >= 1 &&
+               node.out[0].valid()) {
+      const auto unwrap_act_mm = [&](ir::TensorId tid) -> const ir::Node* {
+        const ir::Node* act = producer_of(tid);
+        if (act != nullptr && act->key == ir::Primitive(ir::Op::kUnary) && act->nsrc >= 1) {
+          return unwrap_matmul_or_bias(act->src[0]);
+        }
+        return nullptr;
+      };
+      if (const ir::Node* g0 = unwrap_act_mm(node.src[0])) {
+        try_append_synthesized_glu(g0, unwrap_matmul_or_bias(node.src[1]),
+                                   graph.tensor(node.out[0]));
+      } else if (const ir::Node* g1 = unwrap_act_mm(node.src[1])) {
+        try_append_synthesized_glu(g1, unwrap_matmul_or_bias(node.src[0]),
+                                   graph.tensor(node.out[0]));
+      }
     }
   }
   return out;
@@ -391,24 +528,6 @@ std::uint64_t AlignUp(std::uint64_t value, std::uint64_t alignment) {
   if (alignment <= 1) return value;
   const std::uint64_t rem = value % alignment;
   return rem == 0 ? value : value + (alignment - rem);
-}
-
-std::expected<void, std::string> WaitStreamFence(providers::DeviceExecution& execution,
-                                                 providers::StreamId stream) {
-  auto fence = execution.Record(stream);
-  if (!fence) return std::unexpected("Record failed: " + fence.error().detail);
-  for (;;) {
-    auto state = execution.Query(*fence);
-    if (!state) {
-      (void)execution.Release(*fence);
-      return std::unexpected("Query failed: " + state.error().detail);
-    }
-    if (*state == providers::FenceState::kComplete) break;
-    std::this_thread::yield();
-  }
-  auto released = execution.Release(*fence);
-  if (!released) return std::unexpected("Release failed: " + released.error().detail);
-  return {};
 }
 
 std::expected<std::uint64_t, std::string> TotalPartsBytes(const format::TensorFormat& fmt) {
@@ -502,7 +621,9 @@ std::vector<std::size_t> QueryCandidatesForShape(const planner::SelectionView& s
         },
         execution::OperandBinding{.source = execution::OperandSource::kOther},
     };
-    return selection.Candidates(shape.op, sources, outputs, {}, false, false, bindings);
+    const ir::GluParams glu_params{.kind = ir::GluKind::kSwiGlu};
+    return selection.Candidates(shape.op, sources, outputs, ir::ToBytes(glu_params), false, false,
+                                bindings);
   }
   if (shape.op == ir::Primitive(ir::Op::kMatMulId)) {
     const std::uint64_t experts = std::max<std::uint64_t>(shape.experts, 1);
@@ -577,6 +698,14 @@ std::vector<std::size_t> QueryCandidatesForShape(const planner::SelectionView& s
         .layout = shape.weight_layout,
         .shape = format::Shape{.ne = {shape.n, kv_len, kv_heads, 1}, .rank = 4},
     };
+    const std::uint64_t mask_rows = AlignUp(rows, 32);
+    ir::TensorDesc mask_desc{};
+    mask_desc.role = ir::Role::kActivation;
+    mask_desc.format = format::TensorFormat{
+        .encoding = format::Encoding::kF16,
+        .layout = format::Layout::kDense,
+        .shape = format::Shape{.ne = {kv_len, mask_rows, 1, 1}, .rank = 4},
+    };
     ir::TensorDesc y_desc{};
     y_desc.role = ir::Role::kActivation;
     y_desc.format = format::TensorFormat{
@@ -584,14 +713,20 @@ std::vector<std::size_t> QueryCandidatesForShape(const planner::SelectionView& s
         .layout = shape.output_layout,
         .shape = format::Shape{.ne = {shape.n, heads, rows, 1}, .rank = 4},
     };
-    const std::array<const ir::TensorDesc*, 3> sources = {&q_desc, &k_desc, &v_desc};
+    const std::array<const ir::TensorDesc*, 4> sources = {&q_desc, &k_desc, &v_desc, &mask_desc};
     const std::array<const ir::TensorDesc*, 1> outputs = {&y_desc};
-    const std::array<execution::OperandBinding, 3> bindings = {
+    const std::array<execution::OperandBinding, 4> bindings = {
+        execution::OperandBinding{.source = execution::OperandSource::kOther},
         execution::OperandBinding{.source = execution::OperandSource::kOther},
         execution::OperandBinding{.source = execution::OperandSource::kOther},
         execution::OperandBinding{.source = execution::OperandSource::kOther},
     };
-    return selection.Candidates(shape.op, sources, outputs, {}, false, false, bindings);
+    const ir::AttnParams attn_params{
+        .scale = 1.0F / std::sqrt(static_cast<float>(shape.k)),
+        .accumulate = ir::Accumulate::kF32,
+    };
+    return selection.Candidates(shape.op, sources, outputs, ir::ToBytes(attn_params), false, false,
+                                bindings);
   }
   return {};
 }
@@ -680,6 +815,11 @@ std::expected<ProbeBuffers, std::string> ProbeBufferSizes(const AutotuneShapeCan
         .layout = shape.weight_layout,
         .shape = format::Shape{.ne = {shape.n, kv_len, kv_heads, 1}, .rank = 4},
     };
+    const format::TensorFormat mask_fmt{
+        .encoding = format::Encoding::kF16,
+        .layout = format::Layout::kDense,
+        .shape = format::Shape{.ne = {kv_len, AlignUp(rows, 32), 1, 1}, .rank = 4},
+    };
     const format::TensorFormat y_fmt{
         .encoding = shape.output_encoding,
         .layout = shape.output_layout,
@@ -688,11 +828,14 @@ std::expected<ProbeBuffers, std::string> ProbeBufferSizes(const AutotuneShapeCan
     auto q_bytes = TotalPartsBytes(q_fmt);
     auto k_bytes = TotalPartsBytes(k_fmt);
     auto v_bytes = TotalPartsBytes(v_fmt);
+    auto mask_bytes = TotalPartsBytes(mask_fmt);
     auto y_bytes = TotalPartsBytes(y_fmt);
-    if (!q_bytes || !k_bytes || !v_bytes || !y_bytes) return std::unexpected("PartsOf failed");
+    if (!q_bytes || !k_bytes || !v_bytes || !mask_bytes || !y_bytes) {
+      return std::unexpected("PartsOf failed");
+    }
     return ProbeBuffers{.weight_bytes = 0,
                         .act_bytes = *q_bytes + AlignUp(*k_bytes, 256) + AlignUp(*v_bytes, 256) +
-                                     *y_bytes + 4096};
+                                     AlignUp(*mask_bytes, 256) + *y_bytes + 4096};
   }
   return std::unexpected("unsupported autotune op");
 }
@@ -726,6 +869,13 @@ execution::TunedShape MakeTunedShape(std::string_view impl_name,
         std::clamp<std::uint64_t>(shape.heads, 1, std::numeric_limits<std::uint16_t>::max()));
     ts.kv_heads = static_cast<std::uint16_t>(
         std::clamp<std::uint64_t>(shape.kv_heads, 1, std::numeric_limits<std::uint16_t>::max()));
+    ts.kv_len = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
+        std::max<std::uint64_t>(shape.kv_len, rows), 1, std::numeric_limits<std::uint32_t>::max()));
+  } else if (shape.op == ir::Primitive(ir::Op::kMatMulId)) {
+    ts.experts = static_cast<std::uint16_t>(
+        std::clamp<std::uint64_t>(shape.experts, 1, std::numeric_limits<std::uint16_t>::max()));
+    ts.active_experts = static_cast<std::uint16_t>(std::clamp<std::uint64_t>(
+        shape.active_experts, 1, std::numeric_limits<std::uint16_t>::max()));
   }
   return ts;
 }
@@ -917,11 +1067,13 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
   bool stream_used = false;
   bool stream_proven_idle = true;
   bool fence_failed = false;
+  std::vector<providers::FenceId> pending_fences;
   std::unique_ptr<kernels::StepLaunch> step_launch;
   struct CleanupGuard {
     providers::VmmProvider& mem;
     providers::DeviceExecution& exec;
     providers::StreamId sid;
+    std::vector<providers::FenceId>& fences;
     std::unique_ptr<kernels::StepLaunch>& launch;
     std::unique_ptr<kernels::DeviceBackend>& backend;
     providers::ReservationId res;
@@ -934,15 +1086,15 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     bool& fence_failed_ref;
     bool& budget_active_ref;
     ~CleanupGuard() {
-      if (stream_ref && !idle_ref && !fence_failed_ref) {
-        if (WaitStreamFence(exec, sid)) {
+      if ((stream_ref || !fences.empty()) && !idle_ref && !fence_failed_ref) {
+        if (WaitTrackedStreamFences(exec, sid, fences, fences.empty())) {
           idle_ref = true;
           stream_ref = false;
         } else {
           fence_failed_ref = true;
         }
       }
-      if (!idle_ref) {
+      if (!idle_ref || !fences.empty()) {
         // Stream is not proven idle after async GPU work: keep VMM backing
         // mapped, workspaces bound, backend/launch handles alive, and budget
         // charge pinned until device teardown so the GPU cannot DMA/read freed
@@ -963,9 +1115,9 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       (void)mem.Release(back);
       (void)mem.Free(res);
     }
-  } cleanup{memory,      execution,   stream,        step_launch,       probe_backend,
-            *reservation, *backing,   total_bytes,   mapped,            workspaces_bound,
-            stream_used, stream_proven_idle,         fence_failed,      budget_guard.active};
+  } cleanup{memory,         execution,   stream,          pending_fences, step_launch,
+            probe_backend,  *reservation, *backing,       total_bytes,    mapped,
+            workspaces_bound, stream_used, stream_proven_idle, fence_failed, budget_guard.active};
 
   if (auto m = memory.Map(*reservation, base::Bytes(0), *backing); !m) {
     return std::unexpected("autotune Map: " + m.error().detail);
@@ -994,9 +1146,10 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     }
     stream_used = true;
     stream_proven_idle = false;
-    if (auto waited = WaitStreamFence(execution, stream); !waited) {
-      fence_failed = true;
-      return std::unexpected(waited.error());
+    if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, true); !waited) {
+      // Allow CleanupGuard one recovery attempt on the tracked fence before
+      // pinning VMM/budget, so transient Query failures release the original fence.
+      return std::unexpected("autotune fatal stream fence failure: " + waited.error());
     }
     stream_proven_idle = true;
     stream_used = false;
@@ -1129,13 +1282,21 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
           .layout = shape.weight_layout,
           .shape = format::Shape{.ne = {shape.n, kv_len, kv_heads, 1}, .rank = 4},
       };
-      // Pass Q/K/V as stateless Input leaves so ggml/lower.cc accepts
+      const format::TensorFormat mask_fmt{
+          .encoding = format::Encoding::kF16,
+          .layout = format::Layout::kDense,
+          .shape = format::Shape{.ne = {kv_len, AlignUp(rows, 32), 1, 1}, .rank = 4},
+      };
+      // Pass Q/K/V/mask as stateless Input leaves so ggml/lower.cc accepts
       // Op::kAttention without a token/state binding.
       const auto q_id = builder.Input(q_fmt);
       const auto k_id = builder.Input(k_fmt);
       const auto v_id = builder.Input(v_fmt);
+      const auto mask_id = builder.Input(mask_fmt);
       const float scale = 1.0F / std::sqrt(static_cast<float>(shape.k));
-      const auto y_id = builder.Attention(q_id, k_id, v_id, {}, {}, ir::AttnParams{.scale = scale});
+      const auto y_id = builder.Attention(
+          q_id, k_id, v_id, mask_id, {},
+          ir::AttnParams{.scale = scale, .accumulate = ir::Accumulate::kF32});
       builder.Output(y_id);
     } else {
       return std::unexpected("unsupported autotune op");
@@ -1187,16 +1348,21 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       return std::unexpected("autotune Bind failed: " + bound.error().detail);
     }
 
+    if ((stream_used || !pending_fences.empty()) && !stream_proven_idle) {
+      return std::unexpected("autotune stream not proven idle after prior fence failure");
+    }
     stream_used = true;
     stream_proven_idle = false;
-    auto timed = TimeOnDeviceStream(
+    bool idle_after_call = false;
+    auto timed = TimeOnDeviceStreamTracked(
         execution, stream, config.options.warmup_runs, config.options.timed_runs,
         [&](providers::NativeStream native_stream) -> std::expected<void, std::string> {
           auto ran = (*program)->Run(*step_launch, native_stream);
           if (!ran) return std::unexpected(ran.error().detail);
           return {};
-        });
-    if (timed) {
+        },
+        pending_fences, &idle_after_call);
+    if (idle_after_call) {
       stream_proven_idle = true;
       stream_used = false;
     }
@@ -1204,10 +1370,12 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
   };
 
   auto result = RunStartupAutotune(selection, raceable, timer, config.options);
-  if (stream_used && !stream_proven_idle) {
-    if (auto waited = WaitStreamFence(execution, stream); !waited) {
+  if ((stream_used || !pending_fences.empty()) && !stream_proven_idle) {
+    if (auto waited =
+            WaitTrackedStreamFences(execution, stream, pending_fences, pending_fences.empty());
+        !waited) {
       fence_failed = true;
-      return std::unexpected(waited.error());
+      return std::unexpected("autotune fatal stream fence failure: " + waited.error());
     }
     stream_proven_idle = true;
     stream_used = false;
@@ -1367,6 +1535,22 @@ std::optional<OwnedTunedShapes> LoadKernelAutotuneCache(const std::filesystem::p
       if (!khv || *khv < 0 || *khv > UINT16_MAX) return std::nullopt;
       shape.kv_heads = static_cast<std::uint16_t>(*khv);
     }
+    if (const auto kv_len = item.find("kv_len"); kv_len && kv_len->is_integer()) {
+      const auto klv = kv_len->int64();
+      if (!klv || *klv < 0 || *klv > UINT32_MAX) return std::nullopt;
+      shape.kv_len = static_cast<std::uint32_t>(*klv);
+    }
+    if (const auto experts = item.find("experts"); experts && experts->is_integer()) {
+      const auto ev = experts->int64();
+      if (!ev || *ev < 0 || *ev > UINT16_MAX) return std::nullopt;
+      shape.experts = static_cast<std::uint16_t>(*ev);
+    }
+    if (const auto active_experts = item.find("active_experts");
+        active_experts && active_experts->is_integer()) {
+      const auto aev = active_experts->int64();
+      if (!aev || *aev < 0 || *aev > UINT16_MAX) return std::nullopt;
+      shape.active_experts = static_cast<std::uint16_t>(*aev);
+    }
     float speedup = 1.0F;
     if (const auto sp = item.find("speedup"); sp && sp->is_number()) {
       const auto sv = sp->float64();
@@ -1448,6 +1632,15 @@ std::expected<void, std::string> SaveKernelAutotuneCache(const std::filesystem::
     }
     if (s.kv_heads != 0) {
       payload += std::format(",\"kv_heads\":{}", s.kv_heads);
+    }
+    if (s.kv_len != 0) {
+      payload += std::format(",\"kv_len\":{}", s.kv_len);
+    }
+    if (s.experts != 0) {
+      payload += std::format(",\"experts\":{}", s.experts);
+    }
+    if (s.active_experts != 0) {
+      payload += std::format(",\"active_experts\":{}", s.active_experts);
     }
     payload += '}';
   }

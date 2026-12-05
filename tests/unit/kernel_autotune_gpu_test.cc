@@ -226,6 +226,29 @@ TEST(KernelAutotuneGpuTest, RealGgmlBackendStartupAutotuneLowersAndMeasures) {
        .output_layout = format::Layout::kDense,
        .k = 4096,
        .n = 4096},
+      {.op = ir::Primitive(ir::Op::kMatMulId),
+       .weight_encoding = format::Encoding::kQ4_K,
+       .weight_layout = format::Layout::kGgmlBlocks,
+       .input_encoding = format::Encoding::kF32,
+       .input_layout = format::Layout::kDense,
+       .output_encoding = format::Encoding::kF32,
+       .output_layout = format::Layout::kDense,
+       .k = 2048,
+       .n = 2048,
+       .experts = 8,
+       .active_experts = 2},
+      {.op = ir::Primitive(ir::Op::kAttention),
+       .weight_encoding = format::Encoding::kF16,
+       .weight_layout = format::Layout::kDense,
+       .input_encoding = format::Encoding::kF32,
+       .input_layout = format::Layout::kDense,
+       .output_encoding = format::Encoding::kF32,
+       .output_layout = format::Layout::kDense,
+       .k = 64,
+       .n = 64,
+       .heads = 32,
+       .kv_heads = 8,
+       .kv_len = 512},
   };
 
   StartupAutotuneConfig cfg{};
@@ -269,11 +292,39 @@ TEST(KernelAutotuneGpuTest, RealGgmlBackendStartupAutotuneLowersAndMeasures) {
       << ", winners_found=" << res->winners_found
       << ", last_error=" << res->last_error << ")";
   EXPECT_GT(res->elapsed_ms, 0.0);
-  // Every recorded winner (if any) must carry op == kMatMul and measured_winner == true.
+  // Every recorded winner (if any) must carry a supported op and measured_winner == true.
   for (const auto& win : res->tuned.shapes()) {
     EXPECT_TRUE(win.measured_winner);
-    EXPECT_EQ(win.op, ir::Primitive(ir::Op::kMatMul));
+    EXPECT_TRUE(win.op == ir::Primitive(ir::Op::kMatMul) ||
+                win.op == ir::Primitive(ir::Op::kMatMulId) ||
+                win.op == ir::Fused(ir::FusedKind::kMatMulGlu) ||
+                win.op == ir::Primitive(ir::Op::kAttention));
     EXPECT_FALSE(win.implementation.empty());
+  }
+
+  // Also verify kMatMulId and kAttention individually lower and time cleanly on real GGML.
+  for (const auto& extra_shape : {shapes[3], shapes[4]}) {
+    StartupAutotuneConfig extra_cfg = cfg;
+    extra_cfg.options.rows_to_tune = {1, 4};
+    auto extra_res = RunBackendStartupAutotune(
+        extra_cfg, dev_facts, registry, policy,
+        std::span<const AutotuneShapeCandidate>(&extra_shape, 1), *dev->memory, 0, *dev->execution,
+        *stream,
+        [&]() {
+          kernels::DeviceBackendOptions probe_opts{
+              .lower = {.device_masks = true, .frozen_host_masks = false},
+              .lanes = {}};
+          return kernels::ggml::CreateDeviceBackend(0, *dev->execution, *stream,
+                                                    std::move(probe_opts));
+        },
+        [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+        [](std::uint64_t) { return true; }, [](std::uint64_t) {});
+    ASSERT_TRUE(extra_res.has_value()) << extra_res.error();
+    EXPECT_GE(extra_res->candidates_succeeded, 2U)
+        << "op=" << ir::OpKeyName(extra_shape.op)
+        << " shapes_tested=" << extra_res->shapes_tested
+        << " candidates_timed=" << extra_res->candidates_timed
+        << " last_error=" << extra_res->last_error;
   }
 
   primary->reset();
