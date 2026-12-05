@@ -37,7 +37,9 @@ std::string GranularityText(const CudaGranularity& granularity) {
 
 // Whether the build has SASS for this compute capability (same major and
 // minor >= compiled minor, or exact match) or forward-compatible PTX
-// (device >= compute_XY, D-143). A minor version outside [0, 9] matches nothing.
+// (device >= compute_XY, D-143) on a driver that accepts this build's PTX
+// (driver_version >= built_version). A minor version outside [0, 9] matches
+// nothing.
 bool Targeted(const CudaFacts& facts, const CudaDeviceFacts& device) {
   if (!device.error.empty() || device.minor < 0 || device.minor >= 10) {
     return false;
@@ -46,8 +48,12 @@ bool Targeted(const CudaFacts& facts, const CudaDeviceFacts& device) {
   const bool sass_ok = std::ranges::any_of(facts.built_architectures, [&](int architecture) {
     return architecture / 10 == device.major && device.minor >= architecture % 10;
   });
-  const bool ptx_ok = std::ranges::any_of(facts.built_ptx_architectures,
-                                          [&](int ptx_arch) { return arch >= ptx_arch; });
+  const bool ptx_driver_ok = facts.driver_version > 0 && facts.built_version > 0 &&
+                             facts.driver_version >= facts.built_version;
+  const bool ptx_ok = ptx_driver_ok && std::ranges::any_of(facts.built_ptx_architectures,
+                                                           [&](int ptx_arch) {
+                                                             return arch >= ptx_arch;
+                                                           });
   return sass_ok || ptx_ok;
 }
 
@@ -298,6 +304,13 @@ void DescribeCuda(const CudaFacts& facts, base::Report& report) {
     report.problems.push_back(
         std::format("the driver supports CUDA {}, but this build needs a driver for CUDA {}",
                     CudaVersionText(facts.driver_version), facts.built_version / 1000));
+  } else if (!facts.built_ptx_architectures.empty() && facts.built_version > 0 &&
+             facts.driver_version < facts.built_version) {
+    report.warnings.push_back(std::format(
+        "the driver supports CUDA {} (older than this build's {}): native SASS runs via "
+        "minor-version compatibility, but embedded PTX JIT requires a CUDA {}+ driver",
+        CudaVersionText(facts.driver_version), CudaVersionText(facts.built_version),
+        CudaVersionText(facts.built_version)));
   }
   if (!facts.init_error.empty()) {
     report.problems.push_back("the CUDA driver did not initialize: " + facts.init_error);

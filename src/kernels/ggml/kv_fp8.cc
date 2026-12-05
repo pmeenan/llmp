@@ -40,6 +40,9 @@ std::expected<void, KernelFailure> CheckFlashAttnVecFp8(const ggml_tensor* node)
   if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node)) {
     return Rejected("not a bound flash_attn_ext node");
   }
+  if (IsMlaFp8Split(node)) {
+    return Rejected("FP8 vector attention does not accept split-precision MLA state");
+  }
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
@@ -109,6 +112,9 @@ std::expected<void, KernelFailure> CheckFlashAttnMlaFp8(const ggml_tensor* node)
   }
   if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node)) {
     return Rejected("not a bound flash_attn_ext node");
+  }
+  if (!IsMlaFp8Split(node)) {
+    return Rejected("FP8 MLA attention requires explicit split-precision MLA layout");
   }
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
@@ -222,6 +228,9 @@ std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) 
   if (node == nullptr || node->op != GGML_OP_CPY || !Bound(node)) {
     return Rejected("not a bound cpy node");
   }
+  if (IsMlaFp8Split(node)) {
+    return Rejected("plain FP8 KV decode does not accept split-precision MLA state");
+  }
   const ggml_tensor* src = node->src[0];
   const ggml_tensor* dst = node->src[1];
   if (!Bound(src) || !Bound(dst) || src->type != GGML_TYPE_I8 || dst->type != GGML_TYPE_F16 ||
@@ -251,6 +260,9 @@ std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) 
 std::expected<void, KernelFailure> CheckMlaKvDecodeFp8F16(const ggml_tensor* node) {
   if (node == nullptr || node->op != GGML_OP_CPY || !Bound(node)) {
     return Rejected("not a bound cpy node");
+  }
+  if (!IsMlaFp8Split(node)) {
+    return Rejected("MLA FP8 KV decode requires explicit split-precision MLA layout");
   }
   const ggml_tensor* src = node->src[0];
   const ggml_tensor* dst = node->src[1];

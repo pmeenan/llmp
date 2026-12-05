@@ -288,6 +288,11 @@ std::expected<void, KernelFailure> CheckMulMatIdQ(const ggml_tensor* node) {
   if (input->nb[2] % input->nb[1] != 0 || node->nb[2] % node->nb[1] != 0) {
     return Rejected("mul_mat_id needs token strides that are whole multiples of the row strides");
   }
+  const std::uint64_t dst_slots = node->nb[2] / node->nb[1];
+  if (dst_slots < static_cast<std::uint64_t>(used) ||
+      static_cast<std::uint64_t>(tokens) > static_cast<std::uint64_t>(kInt32Max) / dst_slots) {
+    return Rejected("mul_mat_id destination token stride out of range");
+  }
   if (Overlap(node, ids)) {
     return Rejected("an output overlapping the ids");
   }
@@ -335,7 +340,8 @@ std::expected<void, KernelFailure> CheckMulMatIdQPair(const ggml_tensor* first,
   if (!IsF32(first) || !IsF32(second) || a->type != b->type ||
       first->op_params[3] != second->op_params[3] ||
       first->src[1] != second->src[1] || first->src[2] != second->src[2] ||
-      !std::ranges::equal(a->ne, b->ne) || !std::ranges::equal(first->ne, second->ne)) {
+      !std::ranges::equal(a->ne, b->ne) || !std::ranges::equal(first->ne, second->ne) ||
+      first->nb[2] / first->nb[1] != second->nb[2] / second->nb[1]) {
     return Rejected("paired expert products need one type, precision, shapes, activation and ids");
   }
   if (Overlap(first, second) || Overlap(first, b) || Overlap(second, a)) {

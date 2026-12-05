@@ -79,6 +79,10 @@ std::vector<execution::Implementation> PlanningImplementations();
 // cubin on X.Y up to the next major, an arch-specific `sm_XYa` on X.Y only.
 bool CompiledFor(std::uint32_t arch);
 
+// Whether this build's SM120-family block-scaled MMA units have exact SASS
+// (`sm_120a`/`sm_121a`) for `arch`.
+bool CompiledForBlockScaledMma(std::uint32_t arch);
+
 // Upstream's choice of its vector kernel (MMVQ) for a product of weights
 // in `weights` over `columns` activation columns on an NVIDIA device of
 // `arch` (ggml_cuda_should_use_mmvq at the pin, mmvq.cu, with GGML's

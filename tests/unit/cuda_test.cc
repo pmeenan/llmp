@@ -446,10 +446,12 @@ TEST(DescribeCuda, ComputeMode) {
 }
 
 // Forward-compatible PTX (D-143): a build with 90-virtual targets intermediate
-// (sm_103) and future (sm_130) GPUs via driver JIT, while still rejecting an
-// older untargeted GPU.
+// (sm_103) and future (sm_130) GPUs via driver JIT when the driver supports the
+// toolkit version that emitted the PTX, while still rejecting an older
+// untargeted GPU.
 TEST(DescribeCuda, ForwardCompatiblePtx) {
   CudaFacts facts = SparkFacts();
+  facts.driver_version = facts.built_version;
   facts.built_architectures = {80, 86, 89, 90, 100, 120, 121};
   facts.built_ptx_architectures = {90};
   CudaDeviceFacts future = Rtx3080Ti();
@@ -459,6 +461,7 @@ TEST(DescribeCuda, ForwardCompatiblePtx) {
   facts.devices = {future};
   const llmp::base::Report report = Describe(facts);
   EXPECT_THAT(report.problems, IsEmpty());
+  EXPECT_THAT(report.warnings, IsEmpty());
   EXPECT_EQ(Value(report, "NVIDIA driver", "GPU code (this build)"),
             "sm_80, sm_86, sm_89, sm_90, sm_100, sm_120, sm_121, compute_90 (PTX)");
   EXPECT_EQ(Value(report, "GPU 0: NVIDIA Future GPU", "compute capability"), "13.0 (sm_130)");
@@ -471,6 +474,35 @@ TEST(DescribeCuda, ForwardCompatiblePtx) {
   facts.devices = {older};
   EXPECT_THAT(Describe(facts).problems,
               ElementsAre(HasSubstr("no GPU here is one this build has code for")));
+}
+
+// A driver older than the toolkit version that emitted PTX cannot JIT-compile
+// that PTX (minor-version compatibility covers native SASS only).
+TEST(DescribeCuda, ForwardCompatiblePtxRejectedOnOlderDriver) {
+  CudaFacts facts = SparkFacts();
+  facts.built_version = 13050;
+  facts.driver_version = 13000;
+  facts.built_architectures = {80, 86, 89, 90, 100, 120, 121};
+  facts.built_ptx_architectures = {90};
+
+  // Unlisted GPU (sm_130) must NOT be claimed PTX-compatible on a 13.0 driver.
+  CudaDeviceFacts future = Rtx3080Ti();
+  future.name = "NVIDIA Future GPU";
+  future.major = 13;
+  future.minor = 0;
+  facts.devices = {future};
+  const llmp::base::Report unlisted_report = Describe(facts);
+  EXPECT_THAT(unlisted_report.problems,
+              ElementsAre(HasSubstr("no GPU here is one this build has code for")));
+  EXPECT_THAT(unlisted_report.warnings,
+              ElementsAre(HasSubstr("embedded PTX JIT requires a CUDA 13.5+ driver")));
+
+  // Native SASS GPU (sm_121) still passes on the 13.0 driver, with the PTX note.
+  facts.devices = {Gb10()};
+  const llmp::base::Report native_report = Describe(facts);
+  EXPECT_THAT(native_report.problems, IsEmpty());
+  EXPECT_THAT(native_report.warnings,
+              ElementsAre(HasSubstr("embedded PTX JIT requires a CUDA 13.5+ driver")));
 }
 
 // 12.1 is sm_121; a made-up 1.11 is not, and neither is 12.0.

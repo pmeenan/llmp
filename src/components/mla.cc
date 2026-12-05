@@ -473,6 +473,7 @@ model::StateContract State(const Instance& in) {
                     .cells = model::CellRule::kPerPosition,
                     .rollback = rollback,
                     .replayable = d.replayable,
+                    .mla_fp8_split = (enc == format::Encoding::kF8E4M3),
                 },
             },
     };

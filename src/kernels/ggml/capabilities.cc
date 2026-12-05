@@ -4267,10 +4267,12 @@ bool AcceptsMlaKvPrep(const ex::CapabilityQuery& q) {
       if (cache->encoding != Encoding::kF16 && cache->encoding != Encoding::kF8E4M3) return false;
       cache_enc = cache->encoding;
       if (cache_enc == Encoding::kF8E4M3) {
-        if (p->kv_lora_rank % 128 != 0 || p->qk_rope_dim % 8 != 0) return false;
+        if (!cache->params.mla_fp8_split || p->kv_lora_rank % 128 != 0 || p->qk_rope_dim % 8 != 0)
+          return false;
         expected_cache_ne0 = MlaFp8CellBytes(p->kv_lora_rank, p->qk_rope_dim);
       }
-    } else if (cache->encoding != cache_enc) {
+    } else if (cache->encoding != cache_enc ||
+               (cache_enc == Encoding::kF8E4M3 && !cache->params.mla_fp8_split)) {
       return false;
     }
     if (cache->layout != Layout::kDense || cache->ne[0] != expected_cache_ne0 ||
@@ -6608,7 +6610,8 @@ bool QuantAttention(const ex::CapabilityQuery& q, bool d512 = true) {
   const auto* vo = Operand(q, 2);
   const auto* mask = Operand(q, 3);
   const auto* out = Operand(q, kOut);
-  if (!ko || !vo || !mask || !out || qo->ne[0] != q.k || ko->ne[0] != q.k || vo->ne != ko->ne ||
+  if (!ko || !vo || !mask || !out || ko->params.mla_fp8_split || vo->params.mla_fp8_split ||
+      qo->ne[0] != q.k || ko->ne[0] != q.k || vo->ne != ko->ne ||
       qo->ne[3] != 1 || ko->ne[3] != 1 || qo->ne[1] == 0 || qo->ne[2] == 0 || ko->ne[1] == 0 ||
       ko->ne[2] == 0 || qo->ne[2] % ko->ne[2] != 0 || ko->ne[1] % 256 != 0 ||
       mask->ne[0] != ko->ne[1] || mask->ne[1] < qo->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
@@ -6679,7 +6682,8 @@ bool AcceptsFp8Attention(const ex::CapabilityQuery& q) {
   const auto* vo = Operand(q, 2);
   const auto* mask = Operand(q, 3);
   const auto* out = Operand(q, kOut);
-  if (!ko || !vo || !mask || !out || qo->ne[0] != q.k || ko->ne[0] != q.k || vo->ne != ko->ne ||
+  if (!ko || !vo || !mask || !out || ko->params.mla_fp8_split || vo->params.mla_fp8_split ||
+      qo->ne[0] != q.k || ko->ne[0] != q.k || vo->ne != ko->ne ||
       qo->ne[3] != 1 || ko->ne[3] != 1 || qo->ne[1] == 0 || qo->ne[2] == 0 || ko->ne[1] == 0 ||
       ko->ne[2] == 0 || qo->ne[2] % ko->ne[2] != 0 || mask->ne[0] != ko->ne[1] ||
       mask->ne[1] < qo->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
@@ -6719,7 +6723,8 @@ bool AcceptsMlaFp8Attention(const ex::CapabilityQuery& q) {
   const std::uint64_t width = wide ? 512 : 256;
   const std::uint64_t cell_bytes = MlaFp8CellBytes(width, head - width);
   if (key->binding.source != ex::OperandSource::kState ||
-      value->binding.source != ex::OperandSource::kState || !key->memory || !value->memory ||
+      value->binding.source != ex::OperandSource::kState || !key->params.mla_fp8_split ||
+      !value->params.mla_fp8_split || !key->memory || !value->memory ||
       !key->memory->is_view || !value->memory->is_view ||
       key->memory->view_offset % 16 != 0 ||
       (key->memory->root_alignment != 0 && key->memory->root_alignment % 16 != 0) ||
@@ -6735,6 +6740,7 @@ bool AcceptsFp8KvDecode(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
   const auto* src = Operand(q, 0);
   if (!src || src->ne[0] == 0) return true;
+  if (src->params.mla_fp8_split) return false;
   if (src->memory) {
     // Reject non-contiguous split-precision MLA views (including single-cell views where
     // ne[1] == 1 && ne[2] == 1; handled by llmp.mla.kv_decode_fp8_f16).
@@ -6749,8 +6755,8 @@ bool AcceptsFp8KvDecode(const ex::CapabilityQuery& q) {
 bool AcceptsMlaFp8KvDecode(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
   const auto* src = Operand(q, 0);
-  if (!src || src->binding.source != ex::OperandSource::kState || !src->memory ||
-      !src->memory->is_view || src->memory->nb[0] != 1 || src->ne[3] != 1 ||
+  if (!src || !src->params.mla_fp8_split || src->binding.source != ex::OperandSource::kState ||
+      !src->memory || !src->memory->is_view || src->memory->nb[0] != 1 || src->ne[3] != 1 ||
       src->memory->view_offset % 16 != 0 ||
       (src->memory->root_alignment != 0 && src->memory->root_alignment % 16 != 0))
     return false;
@@ -8152,6 +8158,10 @@ bool CompiledFor(std::uint32_t arch) {
     at = comma + 1;
   }
   return false;
+}
+
+bool CompiledForBlockScaledMma(std::uint32_t arch) {
+  return ::llmp::kernels::CompiledForBlockScaledMma(arch);
 }
 
 bool MmvqRouted(format::Encoding weights, std::uint32_t arch, std::uint64_t columns) {

@@ -63,6 +63,18 @@
 namespace llmp::kernels::ggml {
 namespace {
 
+// Remaps flat token*used + slot indices produced by ggml_cuda_launch_mm_ids_helper
+// into strided token*dst_slots + slot indices when dst->nb[2] > used * dst->nb[1].
+__global__ void RemapIdsDstKernel(std::int32_t* ids_dst, int rows, int used, int dst_slots) {
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < rows) {
+    const std::int32_t flat = ids_dst[i];
+    if (flat >= 0) {
+      ids_dst[i] = (flat / used) * dst_slots + (flat % used);
+    }
+  }
+}
+
 std::unexpected<KernelFailure> Rejected(std::string detail) {
   return std::unexpected(
       KernelFailure{.error = KernelError::kRejected, .detail = std::move(detail)});
@@ -824,7 +836,8 @@ void ApplyMmqDiagnosticEnvironment() {
 
 std::expected<void, KernelFailure> MulMatQ(LaunchContext& launch, ggml_tensor* node) {
   if (node != nullptr && node->op == GGML_OP_MUL_MAT_ID &&
-      (ggml_cuda_mmq_llmp_column_group_override == 0 || node->type == GGML_TYPE_BF16)) {
+      (ggml_cuda_mmq_llmp_column_group_override == 0 || node->type == GGML_TYPE_BF16 ||
+       node->nb[2] != static_cast<std::size_t>(node->ne[1]) * node->nb[1])) {
     return MulMatIdQCompact(launch, node);
   }
   auto scratch = PlanMulMatQ(launch, node);
@@ -1683,6 +1696,18 @@ std::expected<void, KernelFailure> RunExpertProducts(
         static_cast<int>(input->ne[1]), j_best, static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
         static_cast<int>(input->nb[2] / input->nb[1]), broadcast, stream);
     CUDA_CHECK(cudaGetLastError());
+    const auto dst_slots = static_cast<std::int64_t>(first->nb[2] / first->nb[1]);
+    const bool remapped_dst = glu == nullptr && dst_slots > used;
+    if (remapped_dst) {
+      constexpr unsigned kRemapThreads = 256U;
+      const auto remap_blocks =
+          static_cast<unsigned>((static_cast<std::uint64_t>(rows) + kRemapThreads - 1U) /
+                                kRemapThreads);
+      RemapIdsDstKernel<<<remap_blocks, kRemapThreads, 0, stream>>>(
+          ids_dst.get(), static_cast<int>(rows), static_cast<int>(used),
+          static_cast<int>(dst_slots));
+      CUDA_CHECK(cudaGetLastError());
+    }
     const auto bytes =
         prequantized != nullptr
             ? std::size_t{0}
@@ -1831,8 +1856,9 @@ std::expected<void, KernelFailure> RunExpertProducts(
                              ntj,
                              j_best,
                              {}};
+      const int dst_used_arg = remapped_dst ? 0 : static_cast<int>(used);
       if (dst_bf16) {
-        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, /*dst_bf16=*/true, static_cast<int>(used)));
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, /*dst_bf16=*/true, dst_used_arg));
       } else if (type == GGML_TYPE_IQ2_XXS && relu2_q8 != nullptr) {
         CUDA_CHECK(LaunchIq2CompactRelu2Q8(context, args, relu2_q8->data, stream));
       } else if (IsMulMatIdQPairGluQ8Type(type) && activation) {
@@ -1854,7 +1880,7 @@ std::expected<void, KernelFailure> RunExpertProducts(
       } else if (type == GGML_TYPE_IQ2_XXS && iq2_occ2 && j_best == 64) {
         CUDA_CHECK(ggml_cuda_mul_mat_iq2_occ2_pair_product(context, args, stream));
       } else {
-        MmqCase(type, precision, context, args, stream, static_cast<int>(used));
+        MmqCase(type, precision, context, args, stream, dst_used_arg);
       }
     }
   });

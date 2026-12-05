@@ -101,6 +101,9 @@ std::optional<std::string> Invalid(const StateTensorContract& t) {
     return std::format("a state tensor's encoding ({}) is not a state encoding",
                        static_cast<std::uint16_t>(t.encoding));
   }
+  if (t.mla_fp8_split && t.encoding != format::Encoding::kF8E4M3) {
+    return "only an F8E4M3 state tensor uses split-precision MLA layout";
+  }
   if (t.replayable && t.cells != CellRule::kPerPosition && t.cells != CellRule::kPerBlock) {
     return "replayable private state needs position or block cells";
   }
@@ -1006,6 +1009,7 @@ std::string KeptLayoutId(const base::Sha256Digest& spec,
           t.borrowed_from_target ? 1 : 0));
       if (t.replayable) hash.Update("replayable\n");
       if (t.chunked) hash.Update("chunked\n");
+      if (t.mla_fp8_split) hash.Update("mla_fp8_split\n");
     }
     for (const auto& b : s.borrowed) {
       hash.Update(std::format("borrowed {} {} {}:{} {} {}\n", b.layer, b.tensor,

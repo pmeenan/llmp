@@ -26,6 +26,7 @@
 #include <cstdint>
 
 #include "common.cuh"
+#include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/mxfp4_mxfp8_mma.cuh"
 #include "kernels/ggml/mxfp8_quant.cuh"
 #include "unary.cuh"
@@ -823,13 +824,25 @@ cudaError_t DispatchMoe(const mmq_args& args, const float* gate, ggml_glu_op glu
   return cudaGetLastError();
 }
 
+template <typename KernelFn>
+bool KernelImageVersionAtLeast(KernelFn fn, int required_version) {
+  cudaFuncAttributes attr{};
+  if (cudaFuncGetAttributes(&attr, fn) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const int effective_version = attr.ptxVersion > 0 ? attr.ptxVersion : attr.binaryVersion;
+  return effective_version >= required_version;
+}
+
 }  // namespace
 
 bool CanUseMxfp4Mxfp8Mma(int device_cc, const mmq_args& args) {
-  if (!blackwell_mma_available(device_cc) || args.type_x != GGML_TYPE_MXFP4 ||
-      args.ncols_x <= 0 || args.ncols_x % QK_MXFP4 != 0 || args.nrows_x <= 0 ||
-      args.ncols_dst <= 0 || args.y_scale != nullptr || args.q8_dst != nullptr ||
-      args.fusion.gate != nullptr || args.fusion.x_bias != nullptr ||
+  const std::uint32_t arch = device_cc > 0 ? static_cast<std::uint32_t>(device_cc / 10) : 0U;
+  if (!blackwell_mma_available(device_cc) || !CompiledForBlockScaledMma(arch) ||
+      args.type_x != GGML_TYPE_MXFP4 || args.ncols_x <= 0 || args.ncols_x % QK_MXFP4 != 0 ||
+      args.nrows_x <= 0 || args.ncols_dst <= 0 || args.y_scale != nullptr ||
+      args.q8_dst != nullptr || args.fusion.gate != nullptr || args.fusion.x_bias != nullptr ||
       args.fusion.gate_bias != nullptr || args.fusion.x_scale != nullptr ||
       args.fusion.gate_scale != nullptr || args.fusion.shared_up != nullptr ||
       args.fusion.shared_gate != nullptr || args.fusion.shared_dst != nullptr ||
@@ -840,6 +853,12 @@ bool CanUseMxfp4Mxfp8Mma(int device_cc, const mmq_args& args) {
   }
   const bool has_ids = args.ids_dst != nullptr;
   if (has_ids != (args.tile_spec != nullptr)) {
+    return false;
+  }
+  const bool image_ok =
+      has_ids ? KernelImageVersionAtLeast(Mxfp4Mxfp8MoeKernel<64, 1, false, false>, 120)
+              : KernelImageVersionAtLeast(Mxfp4Mxfp8DenseKernel<64, 2, 2>, 120);
+  if (!image_ok) {
     return false;
   }
   if (has_ids) {

@@ -45,6 +45,19 @@ constexpr std::uint64_t MlaFp8CellBytes(std::uint64_t kv_lora, std::uint64_t rop
   return (raw + 15) / 16 * 16;
 }
 
+// Explicit GGML op_params tag marking a flash_attn_ext or cpy node whose
+// source is split-precision MLA FP8 state (format::EncodingParams::mla_fp8_split).
+// Slot 10 is unused by both GGML_OP_FLASH_ATTN_EXT (0..9) and GGML_OP_CPY.
+inline constexpr int kMlaFp8SplitParam = 10;
+inline void SetMlaFp8Split(ggml_tensor* node) {
+  if (node != nullptr) {
+    node->op_params[kMlaFp8SplitParam] = 1;
+  }
+}
+inline bool IsMlaFp8Split(const ggml_tensor* node) {
+  return node != nullptr && node->op_params[kMlaFp8SplitParam] == 1;
+}
+
 struct FlashAttnFp8Plan {
   std::uint32_t splits = 1;
   std::uint64_t pool_bytes = 0;

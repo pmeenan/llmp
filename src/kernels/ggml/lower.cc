@@ -2282,6 +2282,10 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       if (!packed_f32 && n.source(3).valid() && IsCausalMask(graph, n.source(3))) {
         SetFlashAttnCausalMask(t);
       }
+      if (graph.tensor(n.src[1]).format.params.mla_fp8_split &&
+          graph.tensor(n.src[2]).format.params.mla_fp8_split) {
+        SetMlaFp8Split(t);
+      }
       return t;
     }
     case Op::kMaskBuild:
@@ -8979,14 +8983,20 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
       }
       if (impl == kKvDecodeF16Name || impl == kKvDecodeFp8F16Name ||
           impl == kMlaKvDecodeFp8F16Name) {
-        if (auto match = Matches(p_.tensor(n.src[0]), src(0), "a block decode source"); !match)
-          return match;
+        const auto& src_desc = p_.tensor(n.src[0]);
+        if (impl == kMlaKvDecodeFp8F16Name && !src_desc.format.params.mla_fp8_split) {
+          return Refused("MLA FP8 KV decode requires split-precision MLA FP8 source");
+        }
+        if (auto match = Matches(src_desc, src(0), "a block decode source"); !match) return match;
         const auto& dims = out.shape().ne;
         ggml_tensor* destination = ggml_new_tensor_4d(
             c_, GGML_TYPE_F16, static_cast<std::int64_t>(dims[0]),
             static_cast<std::int64_t>(dims[1]), static_cast<std::int64_t>(dims[2]),
             static_cast<std::int64_t>(dims[3]));
         ggml_tensor* t = ggml_cpy(c_, src(0), destination);
+        if (impl == kMlaKvDecodeFp8F16Name) {
+          SetMlaFp8Split(t);
+        }
         if (auto match = Matches(out, t, "a block decode result"); !match) return match;
         placed_root_[n.out[0].v] = destination;
         made_.at(n.out[0].v) = t;

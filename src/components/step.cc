@@ -81,7 +81,10 @@ format::TensorFormat CellFormat(const model::StateTensorContract& c, std::uint64
             .layout = format::Layout::kGgmlBlocks,
             .shape = ir::ShapeOf({values, cells})};
   }
-  return ir::Dense(c.encoding, ir::ShapeOf({c.cell_bytes / (info.element_bits / 8), cells}));
+  format::TensorFormat fmt =
+      ir::Dense(c.encoding, ir::ShapeOf({c.cell_bytes / (info.element_bits / 8), cells}));
+  fmt.params.mla_fp8_split = c.mla_fp8_split;
+  return fmt;
 }
 
 // The stage of a spec by name.

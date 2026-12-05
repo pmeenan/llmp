@@ -1846,6 +1846,7 @@ TEST_F(KvQuantTest, MlaKvPrepFp8MatchesReference) {
       auto* f16_dst = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kd, kCells),
                             std::vector<ggml_fp16_t>(N(kd * kCells), ggml_fp32_to_fp16(0)));
       auto* dec = ggml_cpy(c(), k_view, f16_dst);
+      kg::SetMlaFp8Split(dec);
       TensorArena::Bind(dec, reinterpret_cast<std::uintptr_t>(f16_dst->data));
       ASSERT_TRUE(kg::CheckMlaKvDecodeFp8F16(dec).has_value());
       ASSERT_FALSE(kg::CheckKvDecodeFp8F16(dec).has_value());
@@ -1860,6 +1861,7 @@ TEST_F(KvQuantTest, MlaKvPrepFp8MatchesReference) {
         auto* dst_2d_1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kd, 1),
                                std::vector<ggml_fp16_t>(N(kd), ggml_fp32_to_fp16(0)));
         auto* cpy_2d_1 = ggml_cpy(c(), v2d_1, dst_2d_1);
+        kg::SetMlaFp8Split(cpy_2d_1);
         TensorArena::Bind(cpy_2d_1, reinterpret_cast<std::uintptr_t>(dst_2d_1->data));
         EXPECT_TRUE(kg::CheckMlaKvDecodeFp8F16(cpy_2d_1).has_value());
         EXPECT_FALSE(kg::CheckKvDecodeFp8F16(cpy_2d_1).has_value());
@@ -1869,6 +1871,7 @@ TEST_F(KvQuantTest, MlaKvPrepFp8MatchesReference) {
         auto* dst_3d_1 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, kd, 1, 1),
                                std::vector<ggml_fp16_t>(N(kd), ggml_fp32_to_fp16(0)));
         auto* cpy_3d_1 = ggml_cpy(c(), v3d_1, dst_3d_1);
+        kg::SetMlaFp8Split(cpy_3d_1);
         TensorArena::Bind(cpy_3d_1, reinterpret_cast<std::uintptr_t>(dst_3d_1->data));
         EXPECT_TRUE(kg::CheckMlaKvDecodeFp8F16(cpy_3d_1).has_value());
         EXPECT_FALSE(kg::CheckKvDecodeFp8F16(cpy_3d_1).has_value());
@@ -2004,6 +2007,7 @@ TEST_F(KvQuantTest, FlashAttnMlaFp8MatchesReference) {
     auto* k_f16_dst = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, tc.dk, tc.cells),
                             std::vector<ggml_fp16_t>(N(tc.dk * tc.cells), ggml_fp32_to_fp16(0)));
     auto* k_dec = ggml_cpy(c(), k_view_2d, k_f16_dst);
+    kg::SetMlaFp8Split(k_dec);
     TensorArena::Bind(k_dec, reinterpret_cast<std::uintptr_t>(k_f16_dst->data));
     ASSERT_TRUE(kg::CheckMlaKvDecodeFp8F16(k_dec).has_value());
     Launched(kg::MlaKvDecodeFp8F16(launch(), k_dec), "MlaKvDecodeFp8F16 MLA K");
@@ -2033,6 +2037,7 @@ TEST_F(KvQuantTest, FlashAttnMlaFp8MatchesReference) {
     const float scale = 1.0F / std::sqrt(static_cast<float>(tc.dk));
     auto* out = ggml_flash_attn_ext(c(), q, k_3d, v_3d, mask, scale, 0.0F, 0.0F);
     ggml_prec_set_acc(out, GGML_PREC_F32);
+    kg::SetMlaFp8Split(out);
     Place(out);
 
     ASSERT_TRUE(kg::CheckFlashAttnMlaFp8(out).has_value());
@@ -2168,6 +2173,7 @@ TEST_F(KvQuantTest, FlashAttnMlaDecodeKGroups4MatchesReference) {
       auto* k_f16_dst = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, tc.dk, tc.cells),
                               std::vector<ggml_fp16_t>(N(tc.dk * tc.cells), ggml_fp32_to_fp16(0)));
       auto* k_dec = ggml_cpy(c(), k_view_2d, k_f16_dst);
+      kg::SetMlaFp8Split(k_dec);
       TensorArena::Bind(k_dec, reinterpret_cast<std::uintptr_t>(k_f16_dst->data));
       Launched(kg::MlaKvDecodeFp8F16(launch(), k_dec), "MlaKvDecodeFp8F16 kGroups=4");
       k_f16 = Download<ggml_fp16_t>(k_f16_dst);
@@ -2179,6 +2185,7 @@ TEST_F(KvQuantTest, FlashAttnMlaDecodeKGroups4MatchesReference) {
       TensorArena::Bind(v_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
       auto* out = ggml_flash_attn_ext(c(), q, k_3d, v_3d, mask, scale, 0.0F, 0.0F);
       ggml_prec_set_acc(out, GGML_PREC_F32);
+      kg::SetMlaFp8Split(out);
       Place(out);
       ASSERT_TRUE(kg::PlanFlashAttnMlaFp8(launch(), out).has_value());
       Launched(kg::FlashAttnMlaFp8(launch(), out), "FlashAttnMlaFp8 kGroups=4");
@@ -2237,15 +2244,19 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
   constexpr std::uint64_t kCell = kg::MlaFp8CellBytes(512, 64);
   constexpr std::uint64_t kCells = 2;
 
-  const auto run_query = [&](ex::OperandSource source, bool is_view) {
+  const auto run_query = [&](std::uint64_t kd, std::uint64_t cell, ex::OperandSource source,
+                             bool is_view, bool mla_fp8_split) {
+    fmt::EncodingParams params{};
+    params.mla_fp8_split = mla_fp8_split;
     const std::array<ex::OperandFormat, 2> ops{
         ex::OperandFormat{
             .operand = 0,
             .encoding = fmt::Encoding::kF8E4M3,
             .layout = fmt::Layout::kDense,
+            .params = params,
             .binding = {.source = source},
-            .ne = {kKd, kCells, 1, 1},
-            .memory = ex::OperandMemory{.nb = {1, kCell, kCell * kCells, kCell * kCells},
+            .ne = {kd, kCells, 1, 1},
+            .memory = ex::OperandMemory{.nb = {1, cell, cell * kCells, cell * kCells},
                                         .view_offset = 0,
                                         .root_alignment = 16,
                                         .is_view = is_view ? 1U : 0U},
@@ -2254,7 +2265,7 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
             .operand = ex::kOutputOperand,
             .encoding = fmt::Encoding::kF16,
             .layout = fmt::Layout::kDense,
-            .ne = {kKd, kCells, 1, 1},
+            .ne = {kd, kCells, 1, 1},
         },
     };
     ex::CapabilityQuery q;
@@ -2267,17 +2278,74 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
     return names;
   };
 
-  // Ordinary padded FP8 view (non-state) or non-view must NOT route to llmp.mla.kv_decode_fp8_f16.
-  const auto plain_view = run_query(ex::OperandSource::kOther, /*is_view=*/true);
+  // Ordinary padded FP8 views (even kState views!) without explicit mla_fp8_split
+  // layout identity must NEVER route to llmp.mla.kv_decode_fp8_f16.
+  const auto plain_view = run_query(kKd, kCell, ex::OperandSource::kOther, true, false);
   EXPECT_FALSE(std::ranges::contains(plain_view, kg::kMlaKvDecodeFp8F16Name));
-  const auto unknown_view = run_query(ex::OperandSource::kUnknown, /*is_view=*/true);
+  const auto unknown_view = run_query(kKd, kCell, ex::OperandSource::kUnknown, true, false);
   EXPECT_FALSE(std::ranges::contains(unknown_view, kg::kMlaKvDecodeFp8F16Name));
-  const auto non_view_state = run_query(ex::OperandSource::kState, /*is_view=*/false);
+  const auto non_view_state = run_query(kKd, kCell, ex::OperandSource::kState, false, true);
   EXPECT_FALSE(std::ranges::contains(non_view_state, kg::kMlaKvDecodeFp8F16Name));
+  const auto plain_state_view_256 =
+      run_query(256, kg::MlaFp8CellBytes(256, 0), ex::OperandSource::kState, true, false);
+  EXPECT_FALSE(std::ranges::contains(plain_state_view_256, kg::kMlaKvDecodeFp8F16Name));
 
-  // State view with explicit split-precision cell layout IS accepted.
-  const auto mla_state_view = run_query(ex::OperandSource::kState, /*is_view=*/true);
+  // State view with explicit split-precision layout identity IS accepted (and plain FP8 decode is not).
+  const auto mla_state_view = run_query(kKd, kCell, ex::OperandSource::kState, true, true);
   EXPECT_TRUE(std::ranges::contains(mla_state_view, kg::kMlaKvDecodeFp8F16Name));
+  EXPECT_FALSE(std::ranges::contains(mla_state_view, kg::kKvDecodeFp8F16Name));
+  const auto mla_state_view_256 =
+      run_query(256, kg::MlaFp8CellBytes(256, 0), ex::OperandSource::kState, true, true);
+  EXPECT_TRUE(std::ranges::contains(mla_state_view_256, kg::kMlaKvDecodeFp8F16Name));
+
+  // GPU regression: a valid 256-channel padded FP8 state view (272-byte row stride,
+  // E4M3 1.0 = 0x38 in data and 0x00 in the 16-byte padding tail) WITHOUT the
+  // explicit MLA split-precision tag must be rejected by CheckMlaKvDecodeFp8F16,
+  // and decoding its elements via Cont + KvDecodeFp8F16 yields 1.0 (not 0.0).
+  {
+    constexpr std::int64_t kWidth = 256;
+    constexpr std::uint64_t kPaddedStride = kg::MlaFp8CellBytes(256, 0);  // 272 bytes
+    static_assert(kPaddedStride == 272);
+    std::vector<std::byte> padded_host(static_cast<std::size_t>(kPaddedStride * kCells),
+                                       std::byte{0});
+    for (std::uint64_t row = 0; row < kCells; ++row) {
+      for (std::int64_t col = 0; col < kWidth; ++col) {
+        padded_host[static_cast<std::size_t>((row * kPaddedStride) +
+                                             static_cast<std::uint64_t>(col))] = std::byte{0x38};
+      }
+    }
+    auto* padded_buf =
+        Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kPaddedStride * kCells)),
+              padded_host);
+    auto* padded_view =
+        ggml_view_2d(c(), padded_buf, kWidth, static_cast<std::int64_t>(kCells), kPaddedStride, 0);
+    TensorArena::Bind(padded_view, reinterpret_cast<std::uintptr_t>(padded_buf->data));
+    auto* dst_256 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidth,
+                                             static_cast<std::int64_t>(kCells)),
+                          std::vector<ggml_fp16_t>(N(kWidth * kCells), ggml_fp32_to_fp16(0)));
+    auto* untagged_cpy = ggml_cpy(c(), padded_view, dst_256);
+    TensorArena::Bind(untagged_cpy, reinterpret_cast<std::uintptr_t>(dst_256->data));
+    EXPECT_FALSE(kg::CheckMlaKvDecodeFp8F16(untagged_cpy).has_value());
+
+    // Compact the strided plain FP8 view and decode with plain KvDecodeFp8F16 -> 1.0F.
+    auto* compact_fp8 =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, kWidth, static_cast<std::int64_t>(kCells)),
+              std::vector<std::byte>(N(kWidth * kCells), std::byte{0}));
+    auto* copy_compact = ggml_cpy(c(), padded_view, compact_fp8);
+    TensorArena::Bind(copy_compact, reinterpret_cast<std::uintptr_t>(compact_fp8->data));
+    // Copy the two 256-byte rows from the strided view on device via cudaMemcpy2D.
+    ASSERT_EQ(cudaMemcpy2D(compact_fp8->data, N(kWidth), padded_view->data, kPaddedStride,
+                           N(kWidth), kCells, cudaMemcpyDeviceToDevice),
+              cudaSuccess);
+    auto* plain_dec = ggml_cpy(c(), compact_fp8, dst_256);
+    TensorArena::Bind(plain_dec, reinterpret_cast<std::uintptr_t>(dst_256->data));
+    ASSERT_TRUE(kg::CheckKvDecodeFp8F16(plain_dec).has_value());
+    Launched(kg::KvDecodeFp8F16(launch(), plain_dec), "KvDecodeFp8F16 plain padded 256");
+    const auto decoded = Download<ggml_fp16_t>(dst_256);
+    for (std::size_t i = 0; i < decoded.size(); ++i) {
+      EXPECT_FLOAT_EQ(ggml_fp16_to_fp32(decoded[i]), 1.0F) << "index=" << i;
+    }
+  }
 
   // Runtime check rejects a 2-row padded FP8 view whose backing buffer ends right after row 1's
   // 576 values (1232 B < 2 * 656 B), preventing OOB reads into missing RoPE/scale tails.
@@ -2290,6 +2358,7 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
                                        static_cast<std::int64_t>(kCells)),
                     std::vector<ggml_fp16_t>(N(kKd * kCells), ggml_fp32_to_fp16(0)));
   auto* short_cpy = ggml_cpy(c(), short_view, dst);
+  kg::SetMlaFp8Split(short_cpy);
   TensorArena::Bind(short_cpy, reinterpret_cast<std::uintptr_t>(dst->data));
   EXPECT_FALSE(kg::CheckMlaKvDecodeFp8F16(short_cpy).has_value());
 
@@ -2301,6 +2370,7 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
   raw_src->nb[2] = kCell * kCells;
   raw_src->nb[3] = kCell * kCells;
   auto* raw_cpy = ggml_cpy(c(), raw_src, dst);
+  kg::SetMlaFp8Split(raw_cpy);
   TensorArena::Bind(raw_cpy, reinterpret_cast<std::uintptr_t>(dst->data));
   EXPECT_FALSE(kg::CheckMlaKvDecodeFp8F16(raw_cpy).has_value());
 }

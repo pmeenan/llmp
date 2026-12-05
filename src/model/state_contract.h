@@ -216,6 +216,9 @@ struct StateTensorContract {
   // after that tensor. Its effect is the layout's offsets, which
   // KeptLayoutId already covers.
   bool bank_with_previous = false;
+  // True only for split-precision MLA FP8 latent KV state (attention.mla):
+  // propagates EncodingParams::mla_fp8_split to the IR state tensor.
+  bool mla_fp8_split = false;
   bool operator==(const StateTensorContract&) const = default;
 };
 

@@ -19095,6 +19095,44 @@ TEST_F(GgmlExtOpsTest, MulMatIdQCompactHonorsTokenStrideForBf16AndF32) {
     ExpectNmse(active_got, std::vector<double>(want.begin(), want.end()), 1e-10,
                "MulMatIdQCompact F32 strided");
   }
+
+  // 3. Q4_0 generic MMQ fallback with padded token stride (nb[2] = kSlots * nb[1]).
+  // Verifies non-INT8-MMA types also honor dst->nb[2] and leave padding sentinels untouched.
+  {
+    const auto q4_weights = Quantize(GGML_TYPE_Q4_0, kInner, kRows * kExperts, 773);
+    auto* w_q4 =
+        Place(ggml_new_tensor_3d(c(), GGML_TYPE_Q4_0, kInner, kRows, kExperts), q4_weights.bytes);
+    auto* ref_q4 = Place(ggml_mul_mat_id(c(), w_q4, input, route));
+    Launched(kg::MulMatQ(launch(), ref_q4), "MulMatIdQ Q4_0 ref");
+    const auto want_q4 = Download(ref_q4);
+
+    std::vector<float> init(static_cast<std::size_t>(kRows * kSlots * kTokens), kSentinel);
+    auto* backing = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kRows, kSlots, kTokens), init);
+    auto* prod = ggml_mul_mat_id(c(), w_q4, input, route);
+    prod->nb[2] = static_cast<std::size_t>(kSlots) * prod->nb[1];
+    prod->nb[3] = static_cast<std::size_t>(kTokens) * prod->nb[2];
+    kg::TensorArena::Bind(prod, reinterpret_cast<std::uintptr_t>(backing->data));
+
+    ASSERT_TRUE(kg::CheckMulMatIdQCompact(prod).has_value());
+    Launched(kg::MulMatIdQCompact(launch(), prod), "MulMatIdQCompact Q4_0 strided");
+    const auto raw = Download(backing);
+    std::vector<float> active_got;
+    active_got.reserve(want_q4.size());
+    for (std::int64_t t = 0; t < kTokens; ++t) {
+      for (std::int64_t s = 0; s < kUsed; ++s) {
+        for (std::int64_t r = 0; r < kRows; ++r) {
+          const std::size_t idx = static_cast<std::size_t>(((t * kSlots) + s) * kRows + r);
+          active_got.push_back(raw[idx]);
+        }
+      }
+      for (std::int64_t r = 0; r < kRows; ++r) {
+        const std::size_t idx = static_cast<std::size_t>(((t * kSlots) + kUsed) * kRows + r);
+        EXPECT_EQ(raw[idx], kSentinel) << "Q4_0 token=" << t << " row=" << r;
+      }
+    }
+    ExpectNmse(active_got, std::vector<double>(want_q4.begin(), want_q4.end()), 1e-10,
+               "MulMatIdQCompact Q4_0 strided");
+  }
 }
 
 TEST_F(GgmlExtOpsTest, CheckMulMatQAddRejectsOverflowingElementSpan) {

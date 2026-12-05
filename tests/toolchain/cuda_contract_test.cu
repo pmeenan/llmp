@@ -10,9 +10,10 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <charconv>
 #include <cstdio>
-#include <string>
 #include <string_view>
+#include <system_error>
 
 #ifndef LLMP_CUDA_SASS
 #error "the build defines LLMP_CUDA_SASS (tests/toolchain/CMakeLists.txt)"
@@ -55,6 +56,31 @@ bool Ok(cudaError_t status, const char* what) {
   return true;
 }
 
+bool SassTargeted(int arch) {
+  std::size_t at = 0;
+  while (at < kSass.size()) {
+    if (kSass[at] == '/') {
+      ++at;
+      continue;
+    }
+    const std::size_t slash = kSass.find('/', at);
+    const std::string_view entry = kSass.substr(at, slash - at);
+    int compiled = 0;
+    const auto [end, error] = std::from_chars(entry.data(), entry.data() + entry.size(), compiled);
+    if (error == std::errc{} && compiled > 0) {
+      const bool specific = end < entry.data() + entry.size() && *end == 'a';
+      if (specific ? (arch == compiled) : (arch / 10 == compiled / 10 && arch >= compiled)) {
+        return true;
+      }
+    }
+    if (slash == std::string_view::npos) {
+      break;
+    }
+    at = slash + 1;
+  }
+  return false;
+}
+
 }  // namespace
 
 int main() {
@@ -62,10 +88,14 @@ int main() {
   if (!Ok(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties")) {
     return 1;
   }
+  int driver_version = 0;
+  if (!Ok(cudaDriverGetVersion(&driver_version), "cudaDriverGetVersion")) {
+    return 1;
+  }
   const int arch = (prop.major * 10) + prop.minor;
-  const std::string sass = "/" + std::to_string(arch) + "/";
-  const bool ptx_ok = kPtxMin > 0 && arch >= kPtxMin;
-  const bool targeted = prop.minor >= 0 && prop.minor <= 9 && (kSass.contains(sass) || ptx_ok);
+  const bool sass_ok = SassTargeted(arch);
+  const bool ptx_ok = kPtxMin > 0 && arch >= kPtxMin && driver_version >= CUDART_VERSION;
+  const bool targeted = prop.minor >= 0 && prop.minor <= 9 && (sass_ok || ptx_ok);
   if (!targeted) {
     std::fprintf(stderr, "FAIL: needs a GPU this build has SASS or PTX for, found %s %d.%d\n",
                  prop.name, prop.major, prop.minor);
