@@ -241,6 +241,7 @@ if(LLMP_COMPILER_CACHE)
     foreach(_llmp_setting IN ITEMS
         "CCACHE_CONFIGPATH=/dev/null" "CCACHE_DIR=${LLMP_COMPILER_CACHE_DIR}"
         "CCACHE_MAXSIZE=${LLMP_COMPILER_CACHE_SIZE}" "CCACHE_BASEDIR=${LLMP_SOURCE_ROOT}"
+        "CCACHE_NOHASHDIR=1"
         "CCACHE_COMPILERCHECK=content" "CCACHE_NAMESPACE=llmp-${LLMP_SDK_IDENTITY}"
         "CCACHE_SLOPPINESS=" "CCACHE_REMOTE_STORAGE=")
       _llmp_sh_quote(_llmp_quoted "${_llmp_setting}")
@@ -309,15 +310,22 @@ if(LLMP_CUDA)
   # (compute_90) on both x86-64 and AArch64. Pass -DLLMP_CUDA_ARCHITECTURES="86"
   # (or "121") for fast local dev iteration.
   set(_llmp_default_cuda_architectures 80 86 89 90 100 120 121)
-  if(NOT DEFINED LLMP_CUDA_PTX)
-    set(LLMP_CUDA_PTX ON CACHE BOOL "Include forward-compatible PTX (-virtual, capped at compute_90) for intermediate and future NVIDIA GPUs (D-143)")
-  endif()
+  set(_llmp_narrow_cuda_build OFF)
   if(DEFINED LLMP_CUDA_ARCHITECTURES AND NOT LLMP_CUDA_ARCHITECTURES STREQUAL "")
     set(_llmp_requested_archs ${LLMP_CUDA_ARCHITECTURES})
+    set(_llmp_narrow_cuda_build ON)
   elseif(DEFINED LLMP_CUDA_DISCRETE_ARCHITECTURES AND NOT LLMP_CUDA_DISCRETE_ARCHITECTURES STREQUAL "")
     set(_llmp_requested_archs 121 ${LLMP_CUDA_DISCRETE_ARCHITECTURES})
+    set(_llmp_narrow_cuda_build ON)
   else()
     set(_llmp_requested_archs ${_llmp_default_cuda_architectures})
+  endif()
+  if(NOT DEFINED LLMP_CUDA_PTX)
+    if(_llmp_narrow_cuda_build)
+      set(LLMP_CUDA_PTX OFF CACHE BOOL "Include forward-compatible PTX (-virtual, capped at compute_90) for intermediate and future NVIDIA GPUs (D-143); defaults OFF for narrow dev builds")
+    else()
+      set(LLMP_CUDA_PTX ON CACHE BOOL "Include forward-compatible PTX (-virtual, capped at compute_90) for intermediate and future NVIDIA GPUs (D-143)")
+    endif()
   endif()
   set(LLMP_CUDA_ARCH_NUMBERS "")
   set(LLMP_CUDA_DISCRETE_SASS "")

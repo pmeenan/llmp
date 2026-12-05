@@ -445,7 +445,14 @@ inside the tree reach the compiler relative to the build directory, and
 debug information names that directory `.`. A C++ hit is therefore the
 object a cold compile in this tree gives. A CUDA hit differs only in
 NVCC's internal-linkage name uniquifier, which NVCC derives from the
-absolute source path; executable code is the same. A source that compiles
+absolute source path; executable code is the same. The launcher sets
+`CCACHE_NOHASHDIR=1` alongside `-fdebug-compilation-dir=.` so separate worktrees
+and build directories share cache entries purely by file content, and narrow
+`-DLLMP_CUDA_ARCHITECTURES=...` developer/verification builds default
+`LLMP_CUDA_PTX=OFF` (while the universal D-143 default keeps `LLMP_CUDA_PTX=ON`).
+Keep a persistent verification directory on each Spark (e.g. `~/src/llmp`) rather
+than syncing to a new commit-named path every run so CMake, `build/sources/`, and
+unchanged static links stay incremental. A source that compiles
 in its own tree's path (`tests/support/golden.cc`) misses, as it should.
 Debuggers resolve sources from `build/<preset>` (gdb: run it there, or
 `directory build/<preset>`).
