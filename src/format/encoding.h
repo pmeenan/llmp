@@ -167,12 +167,12 @@ struct EncodingParams {
   // arithmetic, as fp4_inputs is for NVFP4).
   bool fp8_inputs = false;
   bool half_bit = false;  // EXL3: fractional +0.5 bit per weight
-  // fp8_scaled: positive block dimensions in logical [rows, columns] order.
-  std::uint32_t block_rows = 0;
-  std::uint32_t block_cols = 0;
   // f8_e4m3 (dense): split-precision MLA latent KV state cell layout
   // ([c_kv E4M3, k_rope F16, per-128-ch F32 scales] padded to 16B).
   bool mla_fp8_split = false;
+  // fp8_scaled: positive block dimensions in logical [rows, columns] order.
+  std::uint32_t block_rows = 0;
+  std::uint32_t block_cols = 0;
   bool operator==(const EncodingParams&) const = default;
 };
 

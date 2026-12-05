@@ -189,7 +189,7 @@ endif()
 if(_llmp_cache_home AND NOT LLMP_COMPILER_CACHE_DIR)
   set(LLMP_COMPILER_CACHE_DIR "${_llmp_cache_home}/ccache" CACHE PATH "The host's compiler cache (ccache's cache_dir)")
 endif()
-set(LLMP_COMPILER_CACHE_SIZE "20G" CACHE STRING "The compiler cache's bound (ccache's max_size); ccache evicts least recently used entries past it")
+set(LLMP_COMPILER_CACHE_SIZE "50G" CACHE STRING "The compiler cache's bound (ccache's max_size); ccache evicts least recently used entries past it")
 # Host-wide generated tools, content-addressed so every tree with the same
 # bytes names the same path (try_compile projects get the main project's).
 if(NOT DEFINED LLMP_HOST_TOOLCHAIN_DIR)

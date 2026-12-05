@@ -364,10 +364,11 @@ struct TunedShape {
   // with identical (rows, k, n, encodings) never overwrite or alias each other.
   std::optional<ir::OpKey> op{};
   // Optional attention head counts (Q ne[2], K ne[2]) when op is kAttention.
-  std::uint32_t heads = 0;
-  std::uint32_t kv_heads = 0;
+  std::uint16_t heads = 0;
+  std::uint16_t kv_heads = 0;
   bool operator==(const TunedShape&) const = default;
 };
+static_assert(sizeof(TunedShape) <= 56);
 
 struct CapabilityQuery {
   ir::OpKey op{};

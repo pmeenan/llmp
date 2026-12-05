@@ -614,11 +614,15 @@ TEST_F(GgmlExtValidateTest, Iq2OccupancyTwoPairsKeepTheMeasuredGeometryAndOrigin
     EXPECT_FALSE(kg::IsMulMatIdQPairIq2Occ2(a, b));
     EXPECT_TRUE(kg::IsMulMatIdQPairGluPair(a, b));
   }
-  // Padded outputs still satisfy the ordinary pair contract, but they do
-  // not enter the fixed packed-output specialization.
+  // Matched padded outputs satisfy the ordinary pair contract, while mismatched
+  // token strides are refused and padded outputs do not enter the fixed
+  // packed-output specialization.
   second->nb[2] += second->nb[1];
+  Refused(kg::CheckMulMatIdQPair(first, second));
+  first->nb[2] += first->nb[1];
   Accepted(kg::CheckMulMatIdQPair(first, second));
   EXPECT_FALSE(kg::IsMulMatIdQPairIq2Occ2(first, second));
+  first->nb[2] -= first->nb[1];
   second->nb[2] -= second->nb[1];
   TensorArena::Bind(second, reinterpret_cast<std::uintptr_t>(first->data));
   EXPECT_FALSE(kg::IsMulMatIdQPairIq2Occ2(first, second));

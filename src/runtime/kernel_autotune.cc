@@ -722,8 +722,10 @@ execution::TunedShape MakeTunedShape(std::string_view impl_name,
   ts.measured_winner = true;
   ts.op = shape.op;
   if (shape.op == ir::Primitive(ir::Op::kAttention)) {
-    ts.heads = static_cast<std::uint32_t>(std::max<std::uint64_t>(shape.heads, 1));
-    ts.kv_heads = static_cast<std::uint32_t>(std::max<std::uint64_t>(shape.kv_heads, 1));
+    ts.heads = static_cast<std::uint16_t>(
+        std::clamp<std::uint64_t>(shape.heads, 1, std::numeric_limits<std::uint16_t>::max()));
+    ts.kv_heads = static_cast<std::uint16_t>(
+        std::clamp<std::uint64_t>(shape.kv_heads, 1, std::numeric_limits<std::uint16_t>::max()));
   }
   return ts;
 }
@@ -1357,13 +1359,13 @@ std::optional<OwnedTunedShapes> LoadKernelAutotuneCache(const std::filesystem::p
     }
     if (const auto heads = item.find("heads"); heads && heads->is_integer()) {
       const auto hv = heads->int64();
-      if (!hv || *hv < 0 || *hv > UINT32_MAX) return std::nullopt;
-      shape.heads = static_cast<std::uint32_t>(*hv);
+      if (!hv || *hv < 0 || *hv > UINT16_MAX) return std::nullopt;
+      shape.heads = static_cast<std::uint16_t>(*hv);
     }
     if (const auto kv_heads = item.find("kv_heads"); kv_heads && kv_heads->is_integer()) {
       const auto khv = kv_heads->int64();
-      if (!khv || *khv < 0 || *khv > UINT32_MAX) return std::nullopt;
-      shape.kv_heads = static_cast<std::uint32_t>(*khv);
+      if (!khv || *khv < 0 || *khv > UINT16_MAX) return std::nullopt;
+      shape.kv_heads = static_cast<std::uint16_t>(*khv);
     }
     float speedup = 1.0F;
     if (const auto sp = item.find("speedup"); sp && sp->is_number()) {

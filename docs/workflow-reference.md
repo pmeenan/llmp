@@ -424,7 +424,7 @@ Cycle time is dominated by builds, model tests and gates, so overlap them:
 Every preset compiles through the SDK's ccache (4.14.3, a pinned tool in
 [toolchains/](../toolchains/README.md); D-132). One cache serves every tree
 on a host: `~/.cache/llmp/ccache` (under `LLMP_CACHE_HOME` if set), bounded
-at 20 GB (`-DLLMP_COMPILER_CACHE_SIZE=`), least recently used entries
+at 50 GB (`-DLLMP_COMPILER_CACHE_SIZE=`), least recently used entries
 evicted past it. A fresh worktree, a second worktree of the same commit or
 a commit with a small change compiles only what no tree on the host has
 compiled before: on `spark-b` a fresh worktree's full spark-native build
