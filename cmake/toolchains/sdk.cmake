@@ -15,9 +15,11 @@
 #                         capabilities without the dot (e.g. `86` or `121`) for
 #                         fast local iteration; defaults to the universal
 #                         GPU-agnostic set (D-143) on both x86-64 and AArch64
-#   LLMP_CUDA_PTX         default ON: append forward-compatible `-virtual` PTX
-#                         (capped at `compute_90` for non-`a` portability) for
-#                         intermediate and future NVIDIA GPUs (D-143)
+#   LLMP_CUDA_PTX         AUTO (default: ON for universal builds, OFF for narrow
+#                         dev builds), ON or OFF: append forward-compatible
+#                         `-virtual` PTX (capped at `compute_90` for non-`a`
+#                         portability) for intermediate and future NVIDIA GPUs
+#                         (D-143)
 #
 # Compilers and build tools come from the SDK that `mise run setup` provisions;
 # Spark-native also uses the host's declared GNU linker. LLMP_SDK names the
@@ -320,12 +322,22 @@ if(LLMP_CUDA)
   else()
     set(_llmp_requested_archs ${_llmp_default_cuda_architectures})
   endif()
-  if(NOT DEFINED LLMP_CUDA_PTX)
+  set(LLMP_CUDA_PTX "AUTO" CACHE STRING
+      "Include forward-compatible PTX (-virtual, capped at compute_90) for intermediate and future NVIDIA GPUs (D-143): AUTO (ON for universal builds, OFF for narrow dev builds), ON or OFF")
+  set_property(CACHE LLMP_CUDA_PTX PROPERTY STRINGS AUTO ON OFF)
+  string(TOUPPER "${LLMP_CUDA_PTX}" _llmp_cuda_ptx_upper)
+  if(_llmp_cuda_ptx_upper STREQUAL "AUTO")
     if(_llmp_narrow_cuda_build)
-      set(LLMP_CUDA_PTX OFF CACHE BOOL "Include forward-compatible PTX (-virtual, capped at compute_90) for intermediate and future NVIDIA GPUs (D-143); defaults OFF for narrow dev builds")
+      set(_llmp_cuda_ptx OFF)
     else()
-      set(LLMP_CUDA_PTX ON CACHE BOOL "Include forward-compatible PTX (-virtual, capped at compute_90) for intermediate and future NVIDIA GPUs (D-143)")
+      set(_llmp_cuda_ptx ON)
     endif()
+  elseif(_llmp_cuda_ptx_upper MATCHES "^(ON|TRUE|YES|1)$")
+    set(_llmp_cuda_ptx ON)
+  elseif(_llmp_cuda_ptx_upper MATCHES "^(OFF|FALSE|NO|0)$")
+    set(_llmp_cuda_ptx OFF)
+  else()
+    message(FATAL_ERROR "LLMP_CUDA_PTX is '${LLMP_CUDA_PTX}': use AUTO, ON, or OFF (D-143).")
   endif()
   set(LLMP_CUDA_ARCH_NUMBERS "")
   set(LLMP_CUDA_DISCRETE_SASS "")
@@ -363,7 +375,7 @@ if(LLMP_CUDA)
     message(FATAL_ERROR "LLMP_CUDA_ARCHITECTURES must name at least one compute capability (D-143)")
   endif()
   set(LLMP_CUDA_PTX_ARCH "")
-  if(LLMP_CUDA_PTX AND _llmp_max_arch GREATER 0)
+  if(_llmp_cuda_ptx AND _llmp_max_arch GREATER 0)
     # Cap forward-compatible PTX at compute_90: non-`a` compute_120/121 PTX
     # triggers upstream GGML's `__CUDA_ARCH__ >= 1200` block_scale MMA inline
     # asm, which ptxas rejects on non-`a` targets. compute_90 PTX compiles

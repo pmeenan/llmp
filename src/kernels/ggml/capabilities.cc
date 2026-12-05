@@ -6751,13 +6751,9 @@ bool AcceptsFp8KvDecode(const ex::CapabilityQuery& q) {
                             (src->ne[3] == 1 || src->memory->nb[3] == s3);
     if (!contiguous) {
       if (src->ne[0] % 2 != 0) return false;
-      if (src->ne[1] > 1 && (src->memory->nb[1] < s1 || src->memory->nb[1] % 2 != 0)) return false;
-      if (src->ne[2] > 1 &&
-          (src->memory->nb[2] < src->memory->nb[1] * src->ne[1] || src->memory->nb[2] % 2 != 0))
-        return false;
-      if (src->ne[3] > 1 &&
-          (src->memory->nb[3] < src->memory->nb[2] * src->ne[2] || src->memory->nb[3] % 2 != 0))
-        return false;
+      if (src->ne[1] > 1 && src->memory->nb[1] < s1) return false;
+      if (src->ne[2] > 1 && src->memory->nb[2] < src->memory->nb[1] * src->ne[1]) return false;
+      if (src->ne[3] > 1 && src->memory->nb[3] < src->memory->nb[2] * src->ne[2]) return false;
     }
   }
   const std::uint64_t n = src->ne[0] * src->ne[1] * src->ne[2] * src->ne[3];

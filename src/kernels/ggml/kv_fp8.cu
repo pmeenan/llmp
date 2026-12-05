@@ -205,8 +205,10 @@ __global__ void KvDecodeFp8F16StridedKernel(const std::uint8_t* src, __half2* ds
     const std::uint32_t rem = row_flat / ne1;
     const std::uint32_t i2 = rem % ne2;
     const std::uint32_t i3 = rem / ne2;
-    const std::uint8_t* row_ptr = src + i1 * nb1 + i2 * nb2 + i3 * nb3;
-    const std::uint16_t raw = reinterpret_cast<const std::uint16_t*>(row_ptr)[p];
+    const std::uint8_t* pair_ptr =
+        src + i1 * nb1 + i2 * nb2 + i3 * nb3 + (static_cast<std::uint64_t>(p) * 2U);
+    const std::uint16_t raw =
+        static_cast<std::uint16_t>(pair_ptr[0]) | (static_cast<std::uint16_t>(pair_ptr[1]) << 8U);
     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(raw, __NV_E4M3);
     dst[i] = *reinterpret_cast<const __half2*>(&h);
   }
@@ -1182,20 +1184,22 @@ std::expected<void, KernelFailure> KvDecodeFp8F16(LaunchContext& launch, ggml_te
   void* dst_raw = node->src[1]->data;
   const bool contiguous = ggml_is_contiguous(src);
   const auto elements = static_cast<std::uint32_t>(ggml_nelements(src));
+  const bool src_aligned2 = (reinterpret_cast<std::uintptr_t>(src_raw) & 1U) == 0U;
   const bool vec4 = contiguous && (elements % 4U == 0U) &&
                     (reinterpret_cast<std::uintptr_t>(src_raw) & 3U) == 0U &&
                     (reinterpret_cast<std::uintptr_t>(dst_raw) & 7U) == 0U;
-  const auto pairs_per_row = static_cast<std::uint32_t>(src->ne[0] / 2);
-  const auto ne1 = static_cast<std::uint32_t>(src->ne[1]);
-  const auto ne2 = static_cast<std::uint32_t>(src->ne[2]);
-  const std::uint64_t nb1 = src->nb[1];
-  const std::uint64_t nb2 = src->nb[2];
-  const std::uint64_t nb3 = src->nb[3];
+  const std::uint32_t pairs = elements / 2U;
+  const std::uint32_t pairs_per_row =
+      contiguous ? pairs : static_cast<std::uint32_t>(src->ne[0] / 2);
+  const std::uint32_t ne1 = contiguous ? 1U : static_cast<std::uint32_t>(src->ne[1]);
+  const std::uint32_t ne2 = contiguous ? 1U : static_cast<std::uint32_t>(src->ne[2]);
+  const std::uint64_t nb1 = contiguous ? 0U : src->nb[1];
+  const std::uint64_t nb2 = contiguous ? 0U : src->nb[2];
+  const std::uint64_t nb3 = contiguous ? 0U : src->nb[3];
   return launch.Run(
-      base::Bytes(0), [src_raw, dst_raw, elements, contiguous, vec4, pairs_per_row, ne1, ne2, nb1,
-                       nb2, nb3](ggml_backend_cuda_context& ctx) {
-        if (!contiguous) {
-          const std::uint32_t pairs = elements / 2U;
+      base::Bytes(0), [src_raw, dst_raw, elements, contiguous, src_aligned2, vec4, pairs,
+                       pairs_per_row, ne1, ne2, nb1, nb2, nb3](ggml_backend_cuda_context& ctx) {
+        if (!contiguous || !src_aligned2) {
           const std::uint32_t blocks = (pairs + kDecodeThreads - 1U) / kDecodeThreads;
           const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kDecodeThreads), 0,
                                                   ctx.stream());
@@ -1212,7 +1216,6 @@ std::expected<void, KernelFailure> KvDecodeFp8F16(LaunchContext& launch, ggml_te
                                   static_cast<const std::uint32_t*>(src_raw),
                                   static_cast<uint2*>(dst_raw), quads);
         } else {
-          const std::uint32_t pairs = elements / 2U;
           const std::uint32_t blocks = (pairs + kDecodeThreads - 1U) / kDecodeThreads;
           const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kDecodeThreads), 0,
                                                   ctx.stream());

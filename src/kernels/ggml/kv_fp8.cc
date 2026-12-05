@@ -178,7 +178,8 @@ std::expected<void, KernelFailure> CheckFlashAttnMlaFp8(const ggml_tensor* node)
   }
   const auto k_cells = static_cast<std::uint64_t>(k->ne[1]);
   if (k_root->type != GGML_TYPE_I8 || !ggml_is_contiguous(k_root) ||
-      k_offs % expected_cell_bytes != 0 ||
+      static_cast<std::uint64_t>(k_root->ne[0]) != expected_cell_bytes ||
+      k_root->nb[1] != expected_cell_bytes || k_offs % expected_cell_bytes != 0 ||
       k_cells > std::numeric_limits<std::uint64_t>::max() / expected_cell_bytes ||
       k_offs > std::numeric_limits<std::uint64_t>::max() - (k_cells * expected_cell_bytes) ||
       k_offs + (k_cells * expected_cell_bytes) > ggml_nbytes(k_root)) {
@@ -246,17 +247,12 @@ std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) 
   if (!contiguous) {
     const auto s1 = static_cast<std::size_t>(src->ne[0]);
     const bool strided_ok =
-        (src->ne[0] % 2 == 0) &&
-        (src->ne[1] == 1 || (src->nb[1] >= s1 && src->nb[1] % 2 == 0)) &&
-        (src->ne[2] == 1 ||
-         (src->nb[2] >= src->nb[1] * static_cast<std::size_t>(src->ne[1]) &&
-          src->nb[2] % 2 == 0)) &&
-        (src->ne[3] == 1 ||
-         (src->nb[3] >= src->nb[2] * static_cast<std::size_t>(src->ne[2]) &&
-          src->nb[3] % 2 == 0));
+        (src->ne[0] % 2 == 0) && (src->ne[1] == 1 || src->nb[1] >= s1) &&
+        (src->ne[2] == 1 || src->nb[2] >= src->nb[1] * static_cast<std::size_t>(src->ne[1])) &&
+        (src->ne[3] == 1 || src->nb[3] >= src->nb[2] * static_cast<std::size_t>(src->ne[2]));
     if (!strided_ok) {
       return Rejected(
-          "FP8 KV decode strided source requires even row width and even non-overlapping strides");
+          "FP8 KV decode strided source requires even row width and non-overlapping strides");
     }
   }
   if (!AllCurrent({src, dst, node}) || Overlap(dst, src)) {
@@ -266,8 +262,8 @@ std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) 
   if (elements == 0 || elements % 2 != 0 || elements > static_cast<std::uint64_t>(kInt32Max)) {
     return Rejected("FP8 KV decode element count must be positive, even, and <= INT32_MAX");
   }
-  if (!Aligned(src, 2) || !Aligned(dst, 4)) {
-    return Rejected("FP8 KV decode requires 2-byte aligned source and 4-byte aligned F16 output");
+  if (!Aligned(dst, 4)) {
+    return Rejected("FP8 KV decode requires 4-byte aligned F16 output");
   }
   return {};
 }
@@ -319,7 +315,9 @@ std::expected<void, KernelFailure> CheckMlaKvDecodeFp8F16(const ggml_tensor* nod
     total_offs += root->view_offs;
     root = root->view_src;
   }
-  if (root->type != GGML_TYPE_I8 || !ggml_is_contiguous(root) || total_offs % cell_stride != 0 ||
+  if (root->type != GGML_TYPE_I8 || !ggml_is_contiguous(root) ||
+      static_cast<std::uint64_t>(root->ne[0]) != cell_stride || root->nb[1] != cell_stride ||
+      total_offs % cell_stride != 0 ||
       cells > std::numeric_limits<std::uint64_t>::max() / cell_stride ||
       total_offs > std::numeric_limits<std::uint64_t>::max() - (cells * cell_stride) ||
       total_offs + (cells * cell_stride) > ggml_nbytes(root)) {
