@@ -29,6 +29,14 @@ std::optional<Status> TryLaunchNvfp4Sm86Int8Pipe(const Args& a, bool atoms, Stre
 // DensePipe fused Gate+Up SwiGLU handled the NVFP4 prefill launch.
 std::optional<Status> TryLaunchNvfp4Sm86Int8PipeGlu(const Args& a, bool atoms, Stream stream);
 
+// Returns a Status if the kBf16Mma && !kHwFp4 exact BF16-A / BF16-W MMA
+// DensePipe handled the NVFP4 prefill launch, or std::nullopt to fall through.
+std::optional<Status> TryLaunchNvfp4Bf16Pipe(const Args& a, bool atoms, Stream stream);
+
+// Returns a Status if the kBf16Mma && !kHwFp4 exact BF16-A / BF16-W MMA
+// DensePipe fused Gate+Up GLU handled the NVFP4 prefill launch.
+std::optional<Status> TryLaunchNvfp4Bf16PipeGlu(const Args& a, bool atoms, Stream stream);
+
 // Returns a Status if the sm_80..88 software E4M3 GEMV handled the launch,
 // or std::nullopt to fall through to the generic template launcher.
 std::optional<Status> TryLaunchFp8Sm86Vector(const Args& a, Stream stream);

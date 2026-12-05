@@ -347,19 +347,28 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
            (w.params.group % 64) == 0 && (w.params.group & (w.params.group - 1)) == 0 &&
            (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
   };
+  const auto nvfp4_pipe = [&](const execution::OperandFormat& w) {
+    return CompiledFor(q.arch, execution::kBf16Mma) && (q.features & execution::kHwFp4) == 0U &&
+           (q.features & execution::kBf16Mma) != 0U && w.encoding == Encoding::kNvfp4 &&
+           (w.layout == Layout::kSplit || w.layout == Layout::kScaleAtoms) &&
+           !w.params.f16_activations && (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
+  };
   const bool is_bf16_pipe =
       AffineGroupedPipeFeatures(*gate, q.features) && AffineGroupedPipeFeatures(*up, q.features);
   const bool is_f16_zp_pipe = q.rows >= 64 && gate->layout == up->layout &&
                               f16_zp_pipe(*gate) && f16_zp_pipe(*up);
+  const bool is_nvfp4_pipe =
+      q.rows >= 64 && gate->layout == up->layout && nvfp4_pipe(*gate) && nvfp4_pipe(*up);
   const bool is_fp8_sm86_pipe =
       (q.features & execution::kF16Mma) != 0U && !Fp8NativeGemmTakes(q) &&
       q.rows >= kDequantGemmMinRows && Fp8Sm86DequantPipeFits(*gate) &&
       Fp8Sm86DequantPipeFits(*up) &&
       gate->params.block_rows == up->params.block_rows &&
       gate->params.block_cols == up->params.block_cols && gate->stacked == up->stacked;
-  if (!is_bf16_pipe && !is_f16_zp_pipe && !is_fp8_sm86_pipe) return false;
-  if (gate->params.tensor_scale || up->params.tensor_scale) return false;
-  if (gate->params.group != up->params.group || gate->params.scale != up->params.scale)
+  if (!is_bf16_pipe && !is_f16_zp_pipe && !is_fp8_sm86_pipe && !is_nvfp4_pipe) return false;
+  if (!is_nvfp4_pipe && (gate->params.tensor_scale || up->params.tensor_scale)) return false;
+  if (!is_nvfp4_pipe &&
+      (gate->params.group != up->params.group || gate->params.scale != up->params.scale))
     return false;
   const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
   if ((is_f16_zp_pipe || is_fp8_sm86_pipe) &&
@@ -369,9 +378,12 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
   if (q.params.size() >= sizeof(ir::GluParams)) {
     ir::GluParams p{};
     std::memcpy(&p, q.params.data(), sizeof(p));
-    if (p.kind != ir::GluKind::kSwiGlu || p.swapped) return false;
+    if (p.swapped || (p.kind != ir::GluKind::kSwiGlu &&
+                      !(is_nvfp4_pipe && (p.kind == ir::GluKind::kGeGluErf ||
+                                          p.kind == ir::GluKind::kGeGluTanh))))
+      return false;
     if (p.arithmetic != ir::ProductArithmetic::kImplementation &&
-        !(p.arithmetic == ir::ProductArithmetic::kBf16F32 && is_bf16_pipe))
+        !(p.arithmetic == ir::ProductArithmetic::kBf16F32 && (is_bf16_pipe || is_nvfp4_pipe)))
       return false;
   }
   if (!x || x->ne[0] == 0 || gate->ne[0] == 0) return true;
@@ -1803,7 +1815,8 @@ const std::vector<Declared>& Table() {
           continue;
         if (static_cast<Template>(j) == Template::kDequantGemmGlu &&
             id != DecoderId::kAffineSplit && id != DecoderId::kAffinePermuted &&
-            id != DecoderId::kFp8ScaledSplit)
+            id != DecoderId::kFp8ScaledSplit && id != DecoderId::kNvfp4Split &&
+            id != DecoderId::kNvfp4Atoms)
           continue;
         if (static_cast<Template>(j) == Template::kDequantGemmHcMix && id != DecoderId::kAffineSplit)
           continue;
@@ -2038,6 +2051,10 @@ Implementation Declaration(const Declared& d) {
       c.expansion = execution::Expansion::kTransientWorkspace;
       c.row_invariant = false;
       c.priority = 5;
+      if (d.bound.gate == DecoderId::kNvfp4Split || d.bound.gate == DecoderId::kNvfp4Atoms) {
+        c.device.needs |= execution::kBf16Mma;
+        c.device.forbids |= execution::kHwFp4;
+      }
       operation = llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu);
       break;
     case Template::kDequantGemmHcMix:

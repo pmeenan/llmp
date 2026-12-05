@@ -4175,9 +4175,10 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // - 4 affine .rows forms (split/permuted x vector/vector_glu) + 8 NVFP4 .rows forms
   // - 5 grouped_glu + 1 grouped_combine (affine.split) + grouped_rows + grouped_glu_rows
   // - 2 declared W8A8 FP8 dequant_gemm / dequant_gemm_glu forms (.w8a8)
+  // - 2 exact kBf16F32 NVFP4 dequant_gemm_glu forms (split + scale_atoms)
   // - 6 FP8 GEMM forms (when available) + 6 FP4 GEMM forms (when available)
   EXPECT_EQ(declared.size(), (kDecoders.size() * 6) - no_mma + 10 + 8 + 3 + 1 + 8 + 16 + 7 + 5 + 2 +
-                                 4 + 8 + 2 + kGroupedGluDecoders.size() + 1 + grouped_rows +
+                                 4 + 8 + 2 + 2 + kGroupedGluDecoders.size() + 1 + grouped_rows +
                                  grouped_glu_rows + (decode::fp8::Available() ? 6 : 0) +
                                  (decode::fp4::Available() ? 6 : 0));
   const auto registry = execution::Registry::Create(declared);
@@ -10674,8 +10675,8 @@ TEST_F(DecodeGpuTest, Nvfp4DequantGemmAndGluMatchReference) {
   ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
   const std::uint32_t features =
       execution::FeaturesForArch(static_cast<std::uint32_t>((major * 10) + minor));
-  if ((features & execution::kHwFp4) != 0U || (features & execution::kInt8Mma) == 0U) {
-    GTEST_SKIP() << "Requires kInt8Mma without kHwFp4";
+  if ((features & execution::kHwFp4) != 0U || (features & execution::kBf16Mma) == 0U) {
+    GTEST_SKIP() << "Requires kBf16Mma without kHwFp4";
   }
 
   constexpr std::uint64_t kK = 256;
@@ -10763,30 +10764,93 @@ TEST_F(DecodeGpuTest, Nvfp4DequantGemmAndGluMatchReference) {
         }
         EXPECT_LE(std::sqrt(diff_sq / std::max(want_sq, 1e-30)), 0.01);
 
-        // NVFP4 fused DequantGemmGlu has no non-INT8 kBf16F32 implementation and must refuse.
-        const std::uint64_t q_bytes = (((m * kK) + 255U) / 256U) * 256U;
-        const std::uint64_t glu_scratch_bytes = q_bytes + (m * (kK / 64U) * sizeof(float));
-        const Buffer glu_scratch(glu_scratch_bytes);
+        // Exact kBf16F32 fused NVFP4 DequantGemmGlu (SwiGLU + GeGLU, both with
+        // scratch pre-conversion and F32-direct fallback).
+        const std::uint64_t glu_scratch_bytes =
+            bf16_io ? 0U : (((m * kK * 2U) + 255U) / 256U) * 256U;
+        const Buffer glu_scratch(std::max<std::uint64_t>(glu_scratch_bytes, 16U));
         const Buffer y_glu(m * kOut * (bf16_io ? sizeof(std::uint16_t) : sizeof(float)));
-        const auto st_glu =
-            decode::RunDequantGemmGlu({.gate = gate->weight(),
-                                       .gate_first = kFirstRow,
-                                       .up = up->weight(),
-                                       .up_first = kFirstRow,
-                                       .outputs = kOut,
-                                       .glu = {.kind = ir::GluKind::kSwiGlu},
-                                       .x = bf16_io ? nullptr : x.device->as<float>(),
-                                       .x_bf16 = bf16_io ? x_bf16_dev->as<void>() : nullptr,
-                                       .rows = m,
-                                       .x_stride = bf16_io ? kK : x.stride,
-                                       .y = bf16_io ? nullptr : y_glu.as<float>(),
-                                       .y_bf16 = bf16_io ? y_glu.as<void>() : nullptr,
-                                       .y_stride = kOut,
-                                       .scratch = glu_scratch.as<void>(),
-                                       .scratch_bytes = glu_scratch_bytes},
-                                      nullptr);
-        EXPECT_FALSE(st_glu.has_value());
+        for (const ir::GluKind kind : {ir::GluKind::kSwiGlu, ir::GluKind::kGeGluErf}) {
+          const auto st_glu =
+              decode::RunDequantGemmGlu({.gate = gate->weight(),
+                                         .gate_first = kFirstRow,
+                                         .up = up->weight(),
+                                         .up_first = kFirstRow,
+                                         .outputs = kOut,
+                                         .glu = {.kind = kind},
+                                         .x = bf16_io ? nullptr : x.device->as<float>(),
+                                         .x_bf16 = bf16_io ? x_bf16_dev->as<void>() : nullptr,
+                                         .rows = m,
+                                         .x_stride = bf16_io ? kK : x.stride,
+                                         .y = bf16_io ? nullptr : y_glu.as<float>(),
+                                         .y_bf16 = bf16_io ? y_glu.as<void>() : nullptr,
+                                         .y_stride = kOut,
+                                         .scratch = bf16_io ? nullptr : glu_scratch.as<void>(),
+                                         .scratch_bytes = glu_scratch_bytes},
+                                        nullptr);
+          ASSERT_TRUE(st_glu.has_value()) << st_glu.error();
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+          double glu_diff_sq = 0.0;
+          double glu_want_sq = 0.0;
+          if (bf16_io) {
+            const auto got = y_glu.Get<std::uint16_t>();
+            for (std::uint64_t r = 0; r < m; ++r) {
+              for (std::uint64_t col = 0; col < kOut; ++col) {
+                const double g_val = DotOf(gate->row(0, kFirstRow + col), x.row(r), kK).sum;
+                const double u_val = DotOf(up->row(0, kFirstRow + col), x.row(r), kK).sum;
+                const double want = GluOf(kind, g_val, u_val, 0.0);
+                const double g = bf16_to_float(got[(r * kOut) + col]);
+                ASSERT_TRUE(std::isfinite(g));
+                glu_diff_sq += (g - want) * (g - want);
+                glu_want_sq += want * want;
+              }
+            }
+          } else {
+            const auto got = y_glu.Get<float>();
+            for (std::uint64_t r = 0; r < m; ++r) {
+              for (std::uint64_t col = 0; col < kOut; ++col) {
+                const double g_val = DotOf(gate->row(0, kFirstRow + col), x.row(r), kK).sum;
+                const double u_val = DotOf(up->row(0, kFirstRow + col), x.row(r), kK).sum;
+                const double want = GluOf(kind, g_val, u_val, 0.0);
+                const double g = got[(r * kOut) + col];
+                ASSERT_TRUE(std::isfinite(g));
+                glu_diff_sq += (g - want) * (g - want);
+                glu_want_sq += want * want;
+              }
+            }
+          }
+          EXPECT_LE(std::sqrt(glu_diff_sq / std::max(glu_want_sq, 1e-30)), 0.01);
+        }
       }
+    }
+
+    // NaN propagation check: a NaN activation in row 3 must produce NaN in row 3
+    // without contaminating row 0.
+    {
+      constexpr std::uint64_t kNanM = 65;
+      std::vector<float> x_nan(kNanM * kK, 1.0F);
+      x_nan[(3U * kK) + 7U] = std::numeric_limits<float>::quiet_NaN();
+      const Buffer x_nan_dev(x_nan);
+      const Buffer y_nan(kNanM * kOut * sizeof(float));
+      const auto st_nan =
+          decode::RunDequantGemmGlu({.gate = gate->weight(),
+                                     .gate_first = kFirstRow,
+                                     .up = up->weight(),
+                                     .up_first = kFirstRow,
+                                     .outputs = kOut,
+                                     .glu = {.kind = ir::GluKind::kSwiGlu},
+                                     .x = x_nan_dev.as<float>(),
+                                     .rows = kNanM,
+                                     .x_stride = kK,
+                                     .y = y_nan.as<float>(),
+                                     .y_stride = kOut},
+                                    nullptr);
+      ASSERT_TRUE(st_nan.has_value()) << st_nan.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got_nan = y_nan.Get<float>();
+      EXPECT_TRUE(std::isfinite(got_nan[0]));
+      EXPECT_TRUE(std::isnan(got_nan[3U * kOut]));
     }
   }
   ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
@@ -11173,6 +11237,47 @@ TEST_F(DecodeGpuTest, Nvfp4AndPq2Bf16F32OutlierPreservesExactRepresentableSum) {
       for (const std::uint64_t r : {std::uint64_t{0}, std::uint64_t{255}, kM - 1}) {
         for (std::uint64_t col = 0; col < kNOut; ++col) {
           ASSERT_FLOAT_EQ(got[(r * kNOut) + col], 1.0F) << "r=" << r << " col=" << col;
+        }
+      }
+
+      if (id != DecoderId::kPq2_0Blocks) {
+        int major = 0;
+        int minor = 0;
+        ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0),
+                  cudaSuccess);
+        ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0),
+                  cudaSuccess);
+        const std::uint32_t dev_features =
+            execution::FeaturesForArch(static_cast<std::uint32_t>((major * 10) + minor));
+        if ((dev_features & execution::kBf16Mma) != 0U &&
+            (dev_features & execution::kHwFp4) == 0U) {
+          const Buffer y_glu(kM * kNOut * sizeof(float));
+          const auto st_glu =
+              decode::RunDequantGemmGlu({.gate = w->weight(),
+                                         .gate_first = 0,
+                                         .up = w->weight(),
+                                         .up_first = 0,
+                                         .outputs = kNOut,
+                                         .glu = {.kind = ir::GluKind::kSwiGlu},
+                                         .x = bf16_in ? nullptr : x_f32_dev.as<float>(),
+                                         .x_bf16 = bf16_in ? x_bf16_dev.as<void>() : nullptr,
+                                         .rows = kM,
+                                         .x_stride = kK,
+                                         .y = y_glu.as<float>(),
+                                         .y_stride = kNOut,
+                                         .scratch = scratch.as<void>(),
+                                         .scratch_bytes = scratch_bytes},
+                                        nullptr);
+          ASSERT_TRUE(st_glu.has_value()) << st_glu.error();
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          const float want_glu = static_cast<float>(GluOf(ir::GluKind::kSwiGlu, 1.0, 1.0, 0.0));
+          const auto got_glu = y_glu.Get<float>();
+          for (const std::uint64_t r : {std::uint64_t{0}, std::uint64_t{255}, kM - 1}) {
+            for (std::uint64_t col = 0; col < kNOut; ++col) {
+              ASSERT_NEAR(got_glu[(r * kNOut) + col], want_glu, 1e-6F)
+                  << "GLU r=" << r << " col=" << col;
+            }
+          }
         }
       }
     }

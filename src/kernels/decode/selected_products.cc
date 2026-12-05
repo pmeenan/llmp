@@ -537,8 +537,14 @@ std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node
         !g.gate.format.params.f16_activations && !g.up.format.params.f16_activations &&
         !g.gate.format.params.zero_point && !g.up.format.params.zero_point &&
         g.gate.format.params.bits == 4 && g.up.format.params.bits == 4;
-    if ((tmpl != Template::kVectorGlu && tmpl != Template::kDequantGemmGlu) || !affine_bf16)
-      return Reject("vector_glu BF16-F32 arithmetic requires 4-bit bias-mode BF16 affine");
+    const bool nvfp4_dense_glu =
+        tmpl == Template::kDequantGemmGlu && gd == ud &&
+        (gd == DecoderId::kNvfp4Split || gd == DecoderId::kNvfp4Atoms) &&
+        !g.gate.format.params.f16_activations && !g.up.format.params.f16_activations;
+    if ((tmpl != Template::kVectorGlu && tmpl != Template::kDequantGemmGlu) ||
+        (!affine_bf16 && !nvfp4_dense_glu))
+      return Reject(
+          "vector_glu BF16-F32 arithmetic requires 4-bit bias-mode BF16 affine or NVFP4 dense GLU");
     g.bf16_input_truncation = affine_bf16;
   } else if (g.glu.arithmetic != ir::ProductArithmetic::kImplementation) {
     return Reject("selected vector_glu does not implement requested product arithmetic");

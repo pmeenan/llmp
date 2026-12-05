@@ -929,6 +929,53 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     if (auto r = TryLaunchFp8Sm86DequantGemm(a, stream)) return *r;
     return Refused("dequant gemm: FP8 pre-Ada DensePipe unsupported for this shape");
   }
+  // Exact kBf16F32 NVFP4 dense prefill MMA pipe for kBf16Mma && !kHwFp4 GPUs:
+  // eliminates transient BF16 weight DRAM traffic from Dequant + cuBLAS with
+  // zero activation quantization.
+  {
+    const std::uint32_t dev_features = execution::FeaturesForArch(AffineDeviceArch());
+    if ((id == DecoderId::kNvfp4Split || id == DecoderId::kNvfp4Atoms) && !f16 &&
+        (dev_features & execution::kBf16Mma) != 0U && (dev_features & execution::kHwFp4) == 0U &&
+        p.rows >= 32U && (op->k % 64U) == 0U) {
+      const void* pipe_x_bf16 = bf16_input ? p.x_bf16 : nullptr;
+      std::uint64_t pipe_x_stride = p.x_stride;
+      if (!bf16_input) {
+        const std::uint64_t x_bf16_bytes = p.rows * static_cast<std::uint64_t>(op->k) * 2U;
+        const std::uint64_t y_bytes =
+            RowSpanBytes(p.rows, p.y_stride, p.outputs, bf16_output ? 2U : 4U);
+        const void* y_span = bf16_output ? p.y_bf16 : static_cast<const void*>(p.y);
+        if (p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes && Aligned(p.scratch, 16) &&
+            Apart(p.scratch, x_bf16_bytes, p.x, RowSpanBytes(p.rows, p.x_stride, op->k, 4U)) &&
+            Apart(p.scratch, x_bf16_bytes, y_span, y_bytes)) {
+          if (auto ok = LaunchConvertInput({.x = p.x,
+                                            .rows = static_cast<std::uint32_t>(p.rows),
+                                            .x_stride = p.x_stride,
+                                            .k = op->k,
+                                            .order = nullptr,
+                                            .out = p.scratch,
+                                            .f16 = false},
+                                           stream);
+              !ok) {
+            return ok;
+          }
+          pipe_x_bf16 = p.scratch;
+          pipe_x_stride = op->k;
+        }
+      }
+      Args a;
+      a.w = *op;
+      a.first = static_cast<std::uint32_t>(p.first);
+      a.outputs = static_cast<std::uint32_t>(p.outputs);
+      a.rows = static_cast<std::uint32_t>(p.rows);
+      a.x = pipe_x_bf16 != nullptr ? nullptr : p.x;
+      a.x_bf16 = pipe_x_bf16;
+      a.x_stride = pipe_x_stride;
+      a.y = bf16_output ? nullptr : p.y;
+      a.y_bf16 = bf16_output ? p.y_bf16 : nullptr;
+      a.y_stride = p.y_stride;
+      if (auto r = TryLaunchNvfp4Bf16Pipe(a, id == DecoderId::kNvfp4Atoms, stream)) return *r;
+    }
+  }
   // Fused W4A16 weight-only NVFP4 dense prefill MMA pipe (128x128x64, 2x4 warps,
   // 3-stage cp.async SMEM pipeline): eliminates transient BF16 weight DRAM traffic
   // from DequantKernel + cublasGemmEx while matching DequantNvfp4PackedKernel's
@@ -1228,8 +1275,7 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
 }
 
 Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
-  if (p.glu.swapped || p.glu.kind != ir::GluKind::kSwiGlu)
-    return Refused("dequant gemm glu: unswapped SwiGLU only");
+  if (p.glu.swapped) return Refused("dequant gemm glu: unswapped GLU only");
   const auto gop = OperandOf(p.gate);
   if (!gop) return std::unexpected(gop.error());
   const auto uop = OperandOf(p.up);
@@ -1238,8 +1284,83 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
   const auto ud = DecoderOf(p.up.format);
   if (!gd || !ud || *gd != *ud ||
       (*gd != DecoderId::kAffineSplit && *gd != DecoderId::kAffinePermuted &&
-       *gd != DecoderId::kFp8ScaledSplit))
-    return Refused("dequant gemm glu: split/permuted affine or FP8 weights only");
+       *gd != DecoderId::kFp8ScaledSplit && *gd != DecoderId::kNvfp4Split &&
+       *gd != DecoderId::kNvfp4Atoms))
+    return Refused("dequant gemm glu: split/permuted affine, NVFP4, or FP8 weights only");
+  if (*gd == DecoderId::kNvfp4Split || *gd == DecoderId::kNvfp4Atoms) {
+    if (p.glu.kind != ir::GluKind::kSwiGlu && p.glu.kind != ir::GluKind::kGeGluErf &&
+        p.glu.kind != ir::GluKind::kGeGluTanh)
+      return Refused("dequant gemm glu: NVFP4 supports unswapped SwiGLU and GeGLU");
+    if (gop->k != uop->k || (gop->k % 64U) != 0U)
+      return Refused("dequant gemm glu: NVFP4 gate and up K must match and be a multiple of 64");
+    if (p.rows == 0 || p.rows > kMaxMatrixRows || p.outputs == 0 || p.gate_first > gop->rows ||
+        p.outputs > gop->rows - p.gate_first || p.up_first > uop->rows ||
+        p.outputs > uop->rows - p.up_first)
+      return Refused("dequant gemm glu: rows or outputs out of range");
+    const std::uint32_t features = execution::FeaturesForArch(AffineDeviceArch());
+    if ((features & execution::kBf16Mma) == 0U || (features & execution::kHwFp4) != 0U)
+      return Refused("dequant gemm glu: NVFP4 BF16 pipe requires kBf16Mma without kHwFp4");
+    if (p.gate.format.params.f16_activations || p.up.format.params.f16_activations)
+      return Refused("dequant gemm glu: NVFP4 requires BF16 activations");
+    const bool bf16_in = p.x_bf16 != nullptr;
+    const bool bf16_out = p.y_bf16 != nullptr;
+    if (bf16_in) {
+      if (!Aligned(p.x_bf16, 16) || p.x_stride < gop->k || (p.x_stride % 8U) != 0U)
+        return Refused("dequant gemm glu: invalid or misaligned BF16 input");
+    } else {
+      if (p.x == nullptr || !Aligned(p.x, 16) || p.x_stride < gop->k || (p.x_stride % 4U) != 0U)
+        return Refused("dequant gemm glu: invalid or misaligned F32 input");
+    }
+    if (bf16_out) {
+      if (!Aligned(p.y_bf16, 2) || p.y_stride < p.outputs)
+        return Refused("dequant gemm glu: invalid or misaligned BF16 output");
+    } else {
+      if (p.y == nullptr || !Aligned(p.y, 4) || p.y_stride < p.outputs)
+        return Refused("dequant gemm glu: invalid or misaligned F32 output");
+    }
+    const void* pipe_x_bf16 = p.x_bf16;
+    std::uint64_t pipe_x_stride = p.x_stride;
+    if (!bf16_in) {
+      const std::uint64_t need = p.rows * static_cast<std::uint64_t>(gop->k) * 2U;
+      const std::uint64_t x_bytes = RowSpanBytes(p.rows, p.x_stride, gop->k, 4U);
+      const std::uint64_t y_bytes = RowSpanBytes(p.rows, p.y_stride, p.outputs, bf16_out ? 2U : 4U);
+      const void* y_span = bf16_out ? p.y_bf16 : static_cast<const void*>(p.y);
+      if (p.scratch != nullptr && p.scratch_bytes >= need && Aligned(p.scratch, 16) &&
+          Apart(p.scratch, need, p.x, x_bytes) && Apart(p.scratch, need, y_span, y_bytes)) {
+        if (auto ok = LaunchConvertInput({.x = p.x,
+                                          .rows = static_cast<std::uint32_t>(p.rows),
+                                          .x_stride = p.x_stride,
+                                          .k = gop->k,
+                                          .order = nullptr,
+                                          .out = p.scratch,
+                                          .f16 = false},
+                                         stream);
+            !ok)
+          return ok;
+        pipe_x_bf16 = p.scratch;
+        pipe_x_stride = gop->k;
+      }
+    }
+    Args a;
+    a.w = *gop;
+    a.w2 = *uop;
+    a.first = static_cast<std::uint32_t>(p.gate_first);
+    a.first2 = static_cast<std::uint32_t>(p.up_first);
+    a.outputs = static_cast<std::uint32_t>(p.outputs);
+    a.rows = static_cast<std::uint32_t>(p.rows);
+    a.x = pipe_x_bf16 != nullptr ? nullptr : p.x;
+    a.x_bf16 = pipe_x_bf16;
+    a.x_stride = pipe_x_stride;
+    a.y = bf16_out ? nullptr : p.y;
+    a.y_bf16 = p.y_bf16;
+    a.y_stride = p.y_stride;
+    a.glu = static_cast<std::uint8_t>(p.glu.kind);
+    a.limit = p.glu.limit;
+    if (auto r = TryLaunchNvfp4Bf16PipeGlu(a, *gd == DecoderId::kNvfp4Atoms, stream)) return *r;
+    return Refused("dequant gemm glu: NVFP4 BF16 DensePipe GLU unsupported for this shape or image");
+  }
+  if (p.glu.kind != ir::GluKind::kSwiGlu)
+    return Refused("dequant gemm glu: unswapped SwiGLU only");
   if (*gd == DecoderId::kFp8ScaledSplit) {
     if (gop->tensor_scale != nullptr || uop->tensor_scale != nullptr)
       return Refused("dequant gemm glu: tensor-scaled weights unsupported");

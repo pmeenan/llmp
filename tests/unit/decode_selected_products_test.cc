@@ -314,17 +314,18 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // NVFP4 `.rows` forms (split/atoms x vector/vector_glu/vector_add/vector_relu2,
   // W30C); + 2 pre-Ada FP8 prefill forms (kDequantGemm + kDequantGemmGlu, W30C);
   // + 2 W35B forms (kVectorAdd.rows and kDequantGemmGlu for affine.permuted_split);
-  // + 2 declared W8A8 FP8 prefill forms (kDequantGemm.w8a8 + kDequantGemmGlu.w8a8).
+  // + 2 declared W8A8 FP8 prefill forms (kDequantGemm.w8a8 + kDequantGemmGlu.w8a8);
+  // + 2 exact kBf16F32 NVFP4 prefill GLU forms (split + scale_atoms).
   ASSERT_EQ(implementations.size(),
             static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 +
-                2 + 1 + 9 + 1 + 8 + 2 + 2 + 2 - no_mma + (de::fp8::Available() ? 4 : 0) +
+                2 + 1 + 9 + 1 + 8 + 2 + 2 + 2 + 2 - no_mma + (de::fp8::Available() ? 4 : 0) +
                 (de::fp4::Available() ? 4 : 0));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_hc_mix.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_add.affine.split.rows"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_add.affine.permuted_split.rows"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_glu.affine.permuted_split"));
-  EXPECT_FALSE((*source)->Owns("llmp.decode.dequant_gemm_glu.nvfp4.split"));
-  EXPECT_FALSE((*source)->Owns("llmp.decode.dequant_gemm_glu.nvfp4.scale_atoms"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_glu.nvfp4.split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_glu.nvfp4.scale_atoms"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.mxfp8.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.mxfp8.scale_atoms"));
@@ -393,11 +394,12 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // the integer forms (XM8c: split and atoms, product and GLU, int8 and FP4
   // input), the 6 fused residual forms (split/atoms + w4a8/w4a4), the 6 fused
   // ReLU^2 forms (split/atoms + w4a8/w4a4), the 8 pre-Blackwell `.rows` forms
-  // (split/atoms x vector/vector_glu/vector_add/vector_relu2), and the
+  // (split/atoms x vector/vector_glu/vector_add/vector_relu2), the 2 exact
+  // kBf16F32 prefill GLU forms (split + scale_atoms), and the
   // declared-W4A4 GEMM's plain, residual, prepared and GLU forms over scale
   // atoms (NV4P, nv4bias), where the build has it.
   EXPECT_EQ((*nvfp4_source)->Implementations().size(),
-            4U * 4U + 2U + 3U + 8U + 6U + 6U + 8U + (de::fp4::Available() ? 4U : 0U));
+            4U * 4U + 2U + 3U + 8U + 6U + 6U + 8U + 2U + (de::fp4::Available() ? 4U : 0U));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_add.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_relu2.nvfp4.scale_atoms.w4a4"));
@@ -2671,12 +2673,24 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
   // Portable arch=0 DeviceRange check: core MMA kernels do not require CUDA min_arch=80.
   for (const char* name : {"llmp.decode.matrix.fp8_scaled.split",
                            "llmp.decode.dequant_gemm.fp8_scaled.split",
-                           "llmp.decode.dequant_gemm_glu.affine.split"}) {
+                           "llmp.decode.dequant_gemm_glu.affine.split",
+                           "llmp.decode.dequant_gemm_glu.nvfp4.split",
+                           "llmp.decode.dequant_gemm_glu.nvfp4.scale_atoms"}) {
     const auto* impl = find(name);
     ASSERT_NE(impl, nullptr) << name;
     ASSERT_TRUE(impl->capability.has_value()) << name;
     EXPECT_EQ(impl->capability->device.min_arch, 0U) << name;
     EXPECT_EQ(impl->capability->device.max_arch, 0xFFFFFFFFU) << name;
+  }
+
+  // Exact kBf16F32 NVFP4 DequantGemmGlu is gated on kBf16Mma && !kHwFp4.
+  for (const char* name : {"llmp.decode.dequant_gemm_glu.nvfp4.split",
+                           "llmp.decode.dequant_gemm_glu.nvfp4.scale_atoms"}) {
+    const auto* impl = find(name);
+    ASSERT_NE(impl, nullptr) << name;
+    ASSERT_TRUE(impl->capability.has_value()) << name;
+    EXPECT_NE(impl->capability->device.needs & ex::kBf16Mma, 0U) << name;
+    EXPECT_NE(impl->capability->device.forbids & ex::kHwFp4, 0U) << name;
   }
 }
 }  // namespace

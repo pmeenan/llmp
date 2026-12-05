@@ -1453,6 +1453,498 @@ std::optional<Status> LaunchNvfp4Int8PipeKind(const Args& a, const std::uint8_t*
   return std::nullopt;
 }
 
+inline constexpr int kNvBf16BM = 128;
+inline constexpr int kNvBf16BMSmall = 64;
+inline constexpr int kNvBf16BN = 128;
+inline constexpr int kNvBf16BK = 64;  // 4 NVFP4 16-element scale blocks per stage
+inline constexpr int kNvBf16Threads = 256;
+inline constexpr int kNvBf16CodeStride = 32;  // 64 4-bit codes = 32 bytes
+
+template <int kBM, int kBN, int kStages>
+constexpr std::uint32_t Nvfp4Bf16PipeSharedBytes() {
+  return static_cast<std::uint32_t>((kStages * kBM * kNvBf16BK * sizeof(__nv_bfloat16)) +
+                                    (kStages * kBN * kNvBf16CodeStride) +
+                                    (kStages * kBN * 2U * sizeof(std::uint32_t)));
+}
+
+std::uint32_t Nvfp4Bf16PipeL2Group(std::uint32_t grid_m, std::uint32_t bm, std::uint32_t k) {
+  static std::atomic<std::uint64_t> l2_cache[16] = {};
+  std::uint64_t l2_bytes = 0;
+  int device = 0;
+  if (cudaGetDevice(&device) == cudaSuccess && device >= 0) {
+    std::uint64_t cached = device < 16 ? l2_cache[device].load(std::memory_order_relaxed) : 0U;
+    if (cached == 0U) {
+      int l2 = 0;
+      if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) != cudaSuccess || l2 < 0) {
+        l2 = 0;
+        (void)cudaGetLastError();
+      }
+      cached = static_cast<std::uint64_t>(l2) + 1U;
+      if (device < 16) l2_cache[device].store(cached, std::memory_order_relaxed);
+    }
+    l2_bytes = cached - 1U;
+  }
+  const std::uint64_t budget = l2_bytes > 0U ? (l2_bytes * 2U) / 3U : (16ULL << 20U);
+  const std::uint64_t tile_bytes = static_cast<std::uint64_t>(bm) * k * sizeof(__nv_bfloat16);
+  const std::uint32_t from_l2 =
+      tile_bytes > 0U
+          ? static_cast<std::uint32_t>(std::min<std::uint64_t>(grid_m, budget / tile_bytes))
+          : grid_m;
+  return std::max(std::min(grid_m, 4U), from_l2);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void NvBf16CpAsync16(void* to, const void* from) {
+  const auto at = static_cast<std::uint32_t>(__cvta_generic_to_shared(to));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(at), "l"(from) : "memory");
+}
+
+__device__ __forceinline__ void NvBf16CpAsyncCommit() {
+  asm volatile("cp.async.commit_group;\n" : : : "memory");
+}
+
+template <int kPending>
+__device__ __forceinline__ void NvBf16CpAsyncWait() {
+  asm volatile("cp.async.wait_group %0;\n" : : "n"(kPending) : "memory");
+}
+
+__device__ __forceinline__ void NvBf16LdMatrix4(std::uint32_t (&d)[4], const void* p) {
+  const auto addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+               : "r"(addr));
+}
+
+__device__ __forceinline__ void NvBf16Mma16816(float (&d)[4], const std::uint32_t (&a)[4],
+                                               std::uint32_t b0, std::uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ std::uint32_t NvBf16Pack2(float lo, float hi) {
+  const __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(lo, hi));
+  std::uint32_t out = 0U;
+  std::memcpy(&out, &b2, sizeof(out));
+  return out;
+}
+
+__host__ __device__ constexpr std::uint32_t NvBf16PackBytes4(std::uint32_t b0, std::uint32_t b1,
+                                                             std::uint32_t b2, std::uint32_t b3) {
+  return b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
+}
+
+inline constexpr std::uint32_t kNvBf16Ue4m3x2SignMask = (0x80U << 8U) | 0x80U;
+inline constexpr std::uint32_t kNvBf16E2m1Lo0 = NvBf16PackBytes4(0x00U, 0x00U, 0x80U, 0xC0U);
+inline constexpr std::uint32_t kNvBf16E2m1Lo1 = NvBf16PackBytes4(0x00U, 0x40U, 0x80U, 0xC0U);
+inline constexpr std::uint32_t kNvBf16E2m1Hi0 = NvBf16PackBytes4(0x00U, 0x3FU, 0x3FU, 0x3FU);
+inline constexpr std::uint32_t kNvBf16E2m1Hi1 = NvBf16PackBytes4(0x40U, 0x40U, 0x40U, 0x40U);
+inline constexpr std::uint32_t kNvBf16SignHiMask = 0x80U << 24U;
+inline constexpr std::uint32_t kNvBf16PermLo = PackNibbles4(0U, 1U, 0U, 1U);
+inline constexpr std::uint32_t kNvBf16PermHi = PackNibbles4(2U, 3U, 2U, 3U);
+
+__device__ __forceinline__ std::uint32_t NvBf16Ue4m3x2ToBf16x2(std::uint32_t sc16) {
+  const std::uint32_t lo = sc16 & 0x7FU;
+  const std::uint32_t hi = (sc16 >> 8U) & 0x7FU;
+  if (((sc16 & kNvBf16Ue4m3x2SignMask) == 0U) && (lo != 0x7FU) && (hi != 0x7FU)) {
+    const std::uint32_t u = (lo << 7U) | (hi << 23U);
+    __half2 h2;
+    std::memcpy(&h2, &u, sizeof(h2));
+    const float2 f = __half22float2(h2);
+    return NvBf16Pack2(f.x * 256.0f, f.y * 256.0f);
+  }
+  return NvBf16Pack2(Ue4m3(sc16 & 0xFFU), Ue4m3((sc16 >> 8U) & 0xFFU));
+}
+
+// Exact E2M1 byte (2 nibbles) -> scaled BF16x2 with zero subnormals and zero
+// FP32 conversions: E2M1 has 2 bits of precision and UE4M3 has 4 bits, so
+// their product (<= 6 bits) is 100% bit-exact in BF16 (8 bits of precision).
+__device__ __forceinline__ std::uint32_t NvBf16DecodeE2m1Pair(std::uint32_t byte_val,
+                                                              __nv_bfloat162 sc_bf16x2) {
+  const std::uint32_t sel = (byte_val & 0x07U) | ((byte_val & 0x70U) << 4U);
+  const std::uint32_t lo = __byte_perm(kNvBf16E2m1Lo0, kNvBf16E2m1Lo1, sel);
+  const std::uint32_t hi = __byte_perm(kNvBf16E2m1Hi0, kNvBf16E2m1Hi1, sel << 4U);
+  const std::uint32_t sgn = ((byte_val << 12U) & 0x8000U) | ((byte_val << 24U) & kNvBf16SignHiMask);
+  const std::uint32_t w_bits = lo | hi | sgn;
+  __nv_bfloat162 w_b2;
+  std::memcpy(&w_b2, &w_bits, sizeof(w_b2));
+  const __nv_bfloat162 scaled = __hmul2(w_b2, sc_bf16x2);
+  std::uint32_t out = 0U;
+  std::memcpy(&out, &scaled, sizeof(out));
+  return out;
+}
+
+__device__ __forceinline__ float NvBf16RowScale(const Operand& p, std::uint32_t row) {
+  if (p.tensor_scale == nullptr) return 1.0f;
+  return p.rows_per_scale > 0U ? __ldg(p.tensor_scale + (row / p.rows_per_scale))
+                               : __ldg(p.tensor_scale);
+}
+#endif
+
+// Exact kBf16F32 NVFP4 dense prefill MMA pipe (plain GEMM and fused Gate+Up GLU)
+// for kBf16Mma && !kHwFp4 GPUs. Uses mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32
+// with XOR-swizzled cp.async SMEM staging (<= 42 KiB, 2 CTAs/SM) and exact
+// register-direct PRMT + __hmul2 E2M1*UE4M3 -> BF16x2 weight unpacking.
+template <int kBM, int kBN, int kStages, bool kAtoms, bool kBf16In, bool kGlu = false>
+__global__ void __launch_bounds__(kNvBf16Threads, 2)
+    Nvfp4Bf16DensePipeKernel(const Args a, const std::uint32_t l2_group) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int kMt = (kBM / 2) / 16;  // 4 for BM=128, 2 for BM=64
+  constexpr int kNt = (kBN / 4) / 8;   // 4 (32 cols/warp)
+
+  extern __shared__ __align__(16) std::uint8_t pipe_smem[];
+  auto* const as_base = reinterpret_cast<__nv_bfloat16*>(pipe_smem);
+  std::uint8_t* const bc_base =
+      pipe_smem + (kStages * kBM * kNvBf16BK * sizeof(__nv_bfloat16));
+  auto* const bsc_base =
+      reinterpret_cast<std::uint32_t*>(bc_base + (kStages * kBN * kNvBf16CodeStride));
+
+  const auto as_stage = [&](int stage) -> __nv_bfloat16* {
+    return as_base + (stage * kBM * kNvBf16BK);
+  };
+  const auto bc_stage = [&](int stage) -> std::uint8_t* {
+    return bc_base + (stage * kBN * kNvBf16CodeStride);
+  };
+  const auto bsc_stage = [&](int stage) -> std::uint32_t* {
+    return bsc_base + (stage * kBN * 2);
+  };
+
+  const Operand& w = a.w;
+  const std::uint32_t grid_n = gridDim.x;
+  const std::uint32_t grid_m = gridDim.y;
+  const std::uint32_t linear = (blockIdx.y * grid_n) + blockIdx.x;
+  const std::uint32_t tiles_per_group = l2_group * grid_n;
+  const std::uint32_t group_id = linear / tiles_per_group;
+  const std::uint32_t first_m = group_id * l2_group;
+  const std::uint32_t group_m = min(grid_m - first_m, l2_group);
+  const std::uint32_t in_group = linear % tiles_per_group;
+  const std::uint32_t tile_m = first_m + (in_group % group_m);
+  const std::uint32_t tile_n = in_group / group_m;
+
+  const std::uint32_t m0 = tile_m * static_cast<std::uint32_t>(kBM);
+  const std::uint32_t n0 = tile_n * static_cast<std::uint32_t>(kGlu ? (kBN / 2) : kBN);
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t warp_id = tid >> 5U;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wm = warp_id >> 2U;  // 0..1
+  const std::uint32_t wn = warp_id & 3U;   // 0..3
+  const std::uint32_t g = lane >> 2U;      // 0..7
+  const std::uint32_t q = lane & 3U;       // 0..3
+
+  const std::uint32_t steps = w.k / static_cast<std::uint32_t>(kNvBf16BK);
+  const std::uint32_t k_blocks = w.k / kNvfp4Block;
+
+  // B loader geometry: 2 threads/row (br = tid >> 1, half = tid & 1), 1 x 16B copy/thread.
+  const std::uint32_t br = tid >> 1U;
+  const std::uint32_t half = tid & 1U;
+  const bool b_up = kGlu && ((br & 16U) != 0U);
+  const std::uint32_t bn = kGlu ? (n0 + ((br >> 5U) * 16U) + (br & 15U)) : (n0 + br);
+  const bool b_live = bn < a.outputs;
+  const Operand& bw_op = b_up ? a.w2 : a.w;
+  const std::uint32_t b_row = (b_up ? a.first2 : a.first) + (b_live ? bn : 0U);
+  const std::uint8_t* const b_row_data =
+      bw_op.data + (static_cast<std::uint64_t>(b_row) * bw_op.row_bytes);
+  const bool b_aligned16 = ((reinterpret_cast<std::uintptr_t>(bw_op.data) & 15U) == 0U) &&
+                           ((bw_op.row_bytes & 15U) == 0U);
+
+  // A loader geometry (kBK=64: 8 chunks of 8 BF16s/row, or 16 chunks of 4 F32s/row).
+  const std::uint32_t arow0 = kBf16In ? (tid >> 3U) : (tid >> 4U);
+  const std::uint32_t acol8 = kBf16In ? (tid & 7U) : ((tid & 15U) >> 1U);
+  const std::uint32_t acol_f32 = (tid & 15U) * 4U;
+  const std::uint32_t sub4 = (tid & 1U) * 4U;
+  const auto* const x_bf16 = static_cast<const __nv_bfloat16*>(a.x_bf16);
+  const bool a_full = (m0 + static_cast<std::uint32_t>(kBM)) <= a.rows;
+  const __nv_bfloat16* const a_bf16_base =
+      kBf16In ? (x_bf16 + (static_cast<std::uint64_t>(m0 + arow0) * a.x_stride) + (acol8 * 8U))
+              : nullptr;
+  const std::uint64_t a_stride32 = static_cast<std::uint64_t>(32U) * a.x_stride;
+
+  const std::uint32_t row_b_base = (wn * static_cast<std::uint32_t>(kBN / 4)) + g;
+  const std::uint32_t b_swz = ((row_b_base >> 2U) & 1U) * 16U;
+  const std::uint32_t a_row_base = (wm * static_cast<std::uint32_t>(kBM / 2)) + (lane & 15U);
+  const std::uint32_t lane_c8 = lane >> 4U;
+  const std::uint32_t lane_r7 = lane & 7U;
+
+  auto issue_loads = [&](std::uint32_t st, int stage) {
+    const std::uint32_t k0 = st * static_cast<std::uint32_t>(kNvBf16BK);
+    // 1. B raw 4-bit codes via cp.async.cg (XOR-swizzled by (br >> 2) & 1).
+    const std::uint32_t swz_half = half ^ ((br >> 2U) & 1U);
+    std::uint8_t* const b_dst = bc_stage(stage) + (br * kNvBf16CodeStride) + (swz_half * 16U);
+    if (b_live) {
+      const std::uint8_t* const b_src = b_row_data + (st * 32U) + (half * 16U);
+      if (b_aligned16) {
+        NvBf16CpAsync16(b_dst, b_src);
+      } else {
+        const uint2 lo = __ldg(reinterpret_cast<const uint2*>(b_src));
+        const uint2 hi = __ldg(reinterpret_cast<const uint2*>(b_src + 8U));
+        *reinterpret_cast<uint2*>(b_dst) = lo;
+        *reinterpret_cast<uint2*>(b_dst + 8U) = hi;
+      }
+    } else {
+      *reinterpret_cast<uint4*>(b_dst) = make_uint4(0U, 0U, 0U, 0U);
+    }
+    // 2. A BF16 tile into XOR-swizzled SMEM.
+    __nv_bfloat16* const a_stage = as_stage(stage);
+    if constexpr (kBf16In) {
+      constexpr int kARows = kBM / 32;
+      const __nv_bfloat16* a_src = a_bf16_base + k0;
+      if (a_full) {
+#pragma unroll
+        for (int i = 0; i < kARows; ++i) {
+          const std::uint32_t r = arow0 + (static_cast<std::uint32_t>(i) * 32U);
+          const std::uint32_t s_c8 = acol8 ^ (r & 7U);
+          NvBf16CpAsync16(a_stage + (r * kNvBf16BK) + (s_c8 * 8U), a_src);
+          a_src += a_stride32;
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < kARows; ++i) {
+          const std::uint32_t r = arow0 + (static_cast<std::uint32_t>(i) * 32U);
+          const std::uint32_t s_c8 = acol8 ^ (r & 7U);
+          __nv_bfloat16* const a_dst = a_stage + (r * kNvBf16BK) + (s_c8 * 8U);
+          if (m0 + r < a.rows) {
+            NvBf16CpAsync16(a_dst, a_src);
+          } else {
+            *reinterpret_cast<uint4*>(a_dst) = make_uint4(0U, 0U, 0U, 0U);
+          }
+          a_src += a_stride32;
+        }
+      }
+    } else {
+      constexpr int kARows = kBM / 16;
+#pragma unroll
+      for (int i = 0; i < kARows; ++i) {
+        const std::uint32_t r = arow0 + (static_cast<std::uint32_t>(i) * 16U);
+        const std::uint32_t s_c8 = acol8 ^ (r & 7U);
+        __nv_bfloat16* const a_dst = a_stage + (r * kNvBf16BK) + (s_c8 * 8U) + sub4;
+        if (m0 + r < a.rows) {
+          const float4 v = __ldg(reinterpret_cast<const float4*>(
+              a.x + (static_cast<std::uint64_t>(m0 + r) * a.x_stride) + k0 + acol_f32));
+          *reinterpret_cast<uint2*>(a_dst) =
+              make_uint2(NvBf16Pack2(v.x, v.y), NvBf16Pack2(v.z, v.w));
+        } else {
+          *reinterpret_cast<uint2*>(a_dst) = make_uint2(0U, 0U);
+        }
+      }
+    }
+    NvBf16CpAsyncCommit();
+    // 3. B block scales (4 UE4M3 bytes -> 4 exact BF16 scales stored as uint2).
+    if (half == 0U) {
+      uint2 sc_b = make_uint2(0U, 0U);
+      if (b_live) {
+        const std::uint32_t seg0 = st * 4U;
+        const std::uint8_t* const sp =
+            kAtoms ? (bw_op.scales + AtomOffset(b_row, seg0, k_blocks))
+                   : (bw_op.scales + (static_cast<std::uint64_t>(b_row) * k_blocks) + seg0);
+        std::uint32_t sc_word = 0U;
+        if ((reinterpret_cast<std::uintptr_t>(sp) & 3U) == 0U) {
+          sc_word = __ldg(reinterpret_cast<const std::uint32_t*>(sp));
+        } else {
+          sc_word = Byte(sp) | (Byte(sp + 1U) << 8U) | (Byte(sp + 2U) << 16U) |
+                    (Byte(sp + 3U) << 24U);
+        }
+        sc_b.x = NvBf16Ue4m3x2ToBf16x2(sc_word & 0xFFFFU);
+        sc_b.y = NvBf16Ue4m3x2ToBf16x2(sc_word >> 16U);
+      }
+      reinterpret_cast<uint2*>(bsc_stage(stage))[br] = sc_b;
+    }
+  };
+
+  float c[kMt][kNt][4];
+#pragma unroll
+  for (int mt = 0; mt < kMt; ++mt)
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt)
+#pragma unroll
+      for (int l = 0; l < 4; ++l) c[mt][nt][l] = 0.0f;
+
+  // Prologue: prime kStages - 1 stages in flight.
+#pragma unroll
+  for (int s = 0; s < kStages - 1; ++s) {
+    if (static_cast<std::uint32_t>(s) < steps) {
+      issue_loads(static_cast<std::uint32_t>(s), s);
+    } else {
+      NvBf16CpAsyncCommit();
+    }
+  }
+
+  for (std::uint32_t st = 0; st < steps; ++st) {
+    NvBf16CpAsyncWait<kStages - 2>();
+    __syncthreads();
+    const std::uint32_t nxt_st = st + static_cast<std::uint32_t>(kStages - 1);
+    if (nxt_st < steps) {
+      issue_loads(nxt_st, static_cast<int>(nxt_st % static_cast<std::uint32_t>(kStages)));
+    } else {
+      NvBf16CpAsyncCommit();
+    }
+
+    const int cur = static_cast<int>(st % static_cast<std::uint32_t>(kStages));
+    const __nv_bfloat16* const a_cur = as_stage(cur);
+    const std::uint8_t* const bc_cur = bc_stage(cur);
+    const auto* const bsc_cur = reinterpret_cast<const uint2*>(bsc_stage(cur));
+
+    uint2 sc_b[kNt];
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
+      sc_b[nt] = bsc_cur[row_b_base + (static_cast<std::uint32_t>(nt) * 8U)];
+    }
+
+#pragma unroll
+    for (int kk = 0; kk < kNvBf16BK; kk += 16) {
+      const int sb_idx = kk >> 4;
+      const std::uint32_t s_c8 = ((static_cast<std::uint32_t>(kk) >> 3U) + lane_c8) ^ lane_r7;
+      std::uint32_t af[2][4];
+      NvBf16LdMatrix4(af[0], a_cur + (a_row_base * kNvBf16BK) + (s_c8 * 8U));
+      const std::uint32_t boff = ((static_cast<std::uint32_t>(kk) >> 1U) + q) ^ b_swz;
+      std::uint32_t b0[kNt];
+      std::uint32_t b1[kNt];
+#pragma unroll
+      for (int nt = 0; nt < kNt; ++nt) {
+        const std::uint32_t bidx =
+            ((row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * kNvBf16CodeStride) + boff;
+        const std::uint32_t p0 = bc_cur[bidx];
+        const std::uint32_t p1 = bc_cur[bidx + 4U];
+        const std::uint32_t sc_w = (sb_idx < 2) ? sc_b[nt].x : sc_b[nt].y;
+        const std::uint32_t sc_pair =
+            __byte_perm(sc_w, 0U, (sb_idx & 1) ? kNvBf16PermHi : kNvBf16PermLo);
+        __nv_bfloat162 sc_b2;
+        std::memcpy(&sc_b2, &sc_pair, sizeof(sc_b2));
+        b0[nt] = NvBf16DecodeE2m1Pair(p0, sc_b2);
+        b1[nt] = NvBf16DecodeE2m1Pair(p1, sc_b2);
+      }
+#pragma unroll
+      for (int mt = 0; mt < kMt; ++mt) {
+        if (mt + 1 < kMt) {
+          NvBf16LdMatrix4(
+              af[(mt + 1) & 1],
+              a_cur + ((a_row_base + (static_cast<std::uint32_t>(mt + 1) * 16U)) * kNvBf16BK) +
+                  (s_c8 * 8U));
+        }
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          NvBf16Mma16816(c[mt][nt], af[mt & 1], b0[nt], b1[nt]);
+        }
+      }
+    }
+  }
+  NvBf16CpAsyncWait<0>();
+
+  auto store_pair = [&](std::uint32_t row, std::uint32_t col, float v0, float v1) {
+    if (row >= a.rows || col >= a.outputs) return;
+    if (a.y_bf16 != nullptr) {
+      auto* const dst =
+          static_cast<__nv_bfloat16*>(a.y_bf16) + (static_cast<std::uint64_t>(row) * a.y_stride) +
+          col;
+      if ((col + 1U < a.outputs) && ((reinterpret_cast<std::uintptr_t>(dst) & 3U) == 0U)) {
+        *reinterpret_cast<std::uint32_t*>(dst) = NvBf16Pack2(v0, v1);
+      } else {
+        dst[0] = __float2bfloat16_rn(v0);
+        if (col + 1U < a.outputs) dst[1] = __float2bfloat16_rn(v1);
+      }
+    } else {
+      float* const dst = a.y + (static_cast<std::uint64_t>(row) * a.y_stride) + col;
+      if ((col + 1U < a.outputs) && ((reinterpret_cast<std::uintptr_t>(dst) & 7U) == 0U)) {
+        *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+      } else {
+        dst[0] = v0;
+        if (col + 1U < a.outputs) dst[1] = v1;
+      }
+    }
+  };
+
+  if constexpr (kGlu) {
+#pragma unroll
+    for (int nt = 0; nt < kNt / 2; ++nt) {
+      const std::uint32_t col = n0 + (wn * static_cast<std::uint32_t>(kBN / 8)) +
+                                (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
+      const float rsg0 = (col < a.outputs) ? NvBf16RowScale(a.w, a.first + col) : 1.0f;
+      const float rsg1 = (col + 1U < a.outputs) ? NvBf16RowScale(a.w, a.first + col + 1U) : 1.0f;
+      const float rsu0 = (col < a.outputs) ? NvBf16RowScale(a.w2, a.first2 + col) : 1.0f;
+      const float rsu1 = (col + 1U < a.outputs) ? NvBf16RowScale(a.w2, a.first2 + col + 1U) : 1.0f;
+#pragma unroll
+      for (int mt = 0; mt < kMt; ++mt) {
+        const std::uint32_t r0 = m0 + (wm * static_cast<std::uint32_t>(kBM / 2)) +
+                                 (static_cast<std::uint32_t>(mt) * 16U) + g;
+        store_pair(r0, col,
+                   Sm86Glu(a.glu, c[mt][nt][0] * rsg0, c[mt][nt + (kNt / 2)][0] * rsu0, a.limit),
+                   Sm86Glu(a.glu, c[mt][nt][1] * rsg1, c[mt][nt + (kNt / 2)][1] * rsu1, a.limit));
+        store_pair(r0 + 8U, col,
+                   Sm86Glu(a.glu, c[mt][nt][2] * rsg0, c[mt][nt + (kNt / 2)][2] * rsu0, a.limit),
+                   Sm86Glu(a.glu, c[mt][nt][3] * rsg1, c[mt][nt + (kNt / 2)][3] * rsu1, a.limit));
+      }
+    }
+  } else {
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
+      const std::uint32_t col = n0 + (wn * static_cast<std::uint32_t>(kBN / 4)) +
+                                (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
+      const float rs0 = (col < a.outputs) ? NvBf16RowScale(w, a.first + col) : 1.0f;
+      const float rs1 = (col + 1U < a.outputs) ? NvBf16RowScale(w, a.first + col + 1U) : 1.0f;
+#pragma unroll
+      for (int mt = 0; mt < kMt; ++mt) {
+        const std::uint32_t r0 = m0 + (wm * static_cast<std::uint32_t>(kBM / 2)) +
+                                 (static_cast<std::uint32_t>(mt) * 16U) + g;
+        store_pair(r0, col, c[mt][nt][0] * rs0, c[mt][nt][1] * rs1);
+        store_pair(r0 + 8U, col, c[mt][nt][2] * rs0, c[mt][nt][3] * rs1);
+      }
+    }
+  }
+#else
+  (void)a;
+  (void)l2_group;
+#endif
+}
+
+template <int kBM, int kStages, bool kAtoms, bool kBf16In, bool kGlu = false>
+bool LaunchNvfp4Bf16PipeInst(const Args& a, cudaStream_t s) {
+  constexpr std::uint32_t kSmem = Nvfp4Bf16PipeSharedBytes<kBM, kNvBf16BN, kStages>();
+  if (static_cast<std::uint64_t>(kSmem) > QueryBlockSharedBytes()) {
+    return false;
+  }
+  static std::atomic<int> carveout[16] = {};
+  int device = 0;
+  if (cudaGetDevice(&device) == cudaSuccess && device >= 0 && device < 16 &&
+      carveout[device].load(std::memory_order_relaxed) == 0) {
+    (void)cudaFuncSetAttribute(
+        Nvfp4Bf16DensePipeKernel<kBM, kNvBf16BN, kStages, kAtoms, kBf16In, kGlu>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaGetLastError();
+    carveout[device].store(1, std::memory_order_relaxed);
+  }
+  const dim3 grid(Blocks(a.outputs, static_cast<std::uint32_t>(kGlu ? (kNvBf16BN / 2) : kNvBf16BN)),
+                  Blocks(a.rows, static_cast<std::uint32_t>(kBM)));
+  const std::uint32_t l2_group =
+      Nvfp4Bf16PipeL2Group(grid.y, static_cast<std::uint32_t>(kBM), a.w.k);
+  Nvfp4Bf16DensePipeKernel<kBM, kNvBf16BN, kStages, kAtoms, kBf16In, kGlu>
+      <<<grid, kNvBf16Threads, kSmem, s>>>(a, l2_group);
+  return true;
+}
+
+template <bool kAtoms, bool kBf16In, bool kGlu = false>
+std::optional<Status> LaunchNvfp4Bf16PipeKind(const Args& a, cudaStream_t s) {
+  const std::uint32_t sms = static_cast<std::uint32_t>(std::max(QueryDeviceSms(), 1));
+  const std::uint32_t tiles128 =
+      Blocks(a.rows, static_cast<std::uint32_t>(kNvBf16BM)) *
+      Blocks(a.outputs, static_cast<std::uint32_t>(kGlu ? (kNvBf16BN / 2) : kNvBf16BN));
+  const char* const name =
+      kGlu ? "llmp.decode.nvfp4_bf16_pipe_glu" : "llmp.decode.nvfp4_bf16_pipe";
+  if (a.rows <= 256U || tiles128 < sms) {
+    if (LaunchNvfp4Bf16PipeInst<kNvBf16BMSmall, 3, kAtoms, kBf16In, kGlu>(a, s) ||
+        LaunchNvfp4Bf16PipeInst<kNvBf16BMSmall, 2, kAtoms, kBf16In, kGlu>(a, s)) {
+      return Launched(name);
+    }
+  }
+  if (LaunchNvfp4Bf16PipeInst<kNvBf16BM, 2, kAtoms, kBf16In, kGlu>(a, s)) {
+    return Launched(name);
+  }
+  if (LaunchNvfp4Bf16PipeInst<kNvBf16BMSmall, 2, kAtoms, kBf16In, kGlu>(a, s)) {
+    return Launched(name);
+  }
+  return std::nullopt;
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void Fp8CpAsync16(void* to, const void* from) {
   const auto at = static_cast<std::uint32_t>(__cvta_generic_to_shared(to));
@@ -4452,6 +4944,63 @@ std::optional<Status> TryLaunchNvfp4Sm86Int8PipeGlu(const Args& a, bool atoms, S
   }
   return atoms ? LaunchNvfp4Int8PipeKind<true, true>(a, q_buf, d_buf, s)
                : LaunchNvfp4Int8PipeKind<false, true>(a, q_buf, d_buf, s);
+}
+
+std::optional<Status> TryLaunchNvfp4Bf16Pipe(const Args& a, bool atoms, Stream stream) {
+  if (!KernelImageVersionAtLeast(
+          Nvfp4Bf16DensePipeKernel<kNvBf16BMSmall, kNvBf16BN, 2, false, true, false>, 80) ||
+      a.rows == 0U || a.outputs == 0U || a.w.k == 0U || (a.w.k % kNvBf16BK) != 0U ||
+      a.c != nullptr || a.relu2 || (a.x == nullptr && a.x_bf16 == nullptr) ||
+      (a.y == nullptr && a.y_bf16 == nullptr) ||
+      QueryBlockSharedBytes() < Nvfp4Bf16PipeSharedBytes<kNvBf16BMSmall, kNvBf16BN, 2>()) {
+    return std::nullopt;
+  }
+  const bool bf16_in = a.x_bf16 != nullptr;
+  if (bf16_in) {
+    if (((reinterpret_cast<std::uintptr_t>(a.x_bf16) & 15U) != 0U) || a.x_stride < a.w.k ||
+        (a.x_stride & 7U) != 0U) {
+      return std::nullopt;
+    }
+  } else if (((reinterpret_cast<std::uintptr_t>(a.x) & 15U) != 0U) || a.x_stride < a.w.k ||
+             (a.x_stride & 3U) != 0U) {
+    return std::nullopt;
+  }
+  auto* const s = static_cast<cudaStream_t>(stream);
+  if (atoms) {
+    return bf16_in ? LaunchNvfp4Bf16PipeKind<true, true, false>(a, s)
+                   : LaunchNvfp4Bf16PipeKind<true, false, false>(a, s);
+  }
+  return bf16_in ? LaunchNvfp4Bf16PipeKind<false, true, false>(a, s)
+                 : LaunchNvfp4Bf16PipeKind<false, false, false>(a, s);
+}
+
+std::optional<Status> TryLaunchNvfp4Bf16PipeGlu(const Args& a, bool atoms, Stream stream) {
+  if (!KernelImageVersionAtLeast(
+          Nvfp4Bf16DensePipeKernel<kNvBf16BMSmall, kNvBf16BN, 2, false, true, true>, 80) ||
+      a.rows == 0U || a.outputs == 0U || a.w.k == 0U || a.w2.k != a.w.k ||
+      (a.w.k % kNvBf16BK) != 0U || a.c != nullptr || a.relu2 || a.w2.data == nullptr ||
+      a.w2.scales == nullptr || a.glu > 3U || (a.x == nullptr && a.x_bf16 == nullptr) ||
+      (a.y == nullptr && a.y_bf16 == nullptr) ||
+      QueryBlockSharedBytes() < Nvfp4Bf16PipeSharedBytes<kNvBf16BMSmall, kNvBf16BN, 2>()) {
+    return std::nullopt;
+  }
+  const bool bf16_in = a.x_bf16 != nullptr;
+  if (bf16_in) {
+    if (((reinterpret_cast<std::uintptr_t>(a.x_bf16) & 15U) != 0U) || a.x_stride < a.w.k ||
+        (a.x_stride & 7U) != 0U) {
+      return std::nullopt;
+    }
+  } else if (((reinterpret_cast<std::uintptr_t>(a.x) & 15U) != 0U) || a.x_stride < a.w.k ||
+             (a.x_stride & 3U) != 0U) {
+    return std::nullopt;
+  }
+  auto* const s = static_cast<cudaStream_t>(stream);
+  if (atoms) {
+    return bf16_in ? LaunchNvfp4Bf16PipeKind<true, true, true>(a, s)
+                   : LaunchNvfp4Bf16PipeKind<true, false, true>(a, s);
+  }
+  return bf16_in ? LaunchNvfp4Bf16PipeKind<false, true, true>(a, s)
+                 : LaunchNvfp4Bf16PipeKind<false, false, true>(a, s);
 }
 
 template <int Regions>
