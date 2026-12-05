@@ -49,6 +49,10 @@ std::optional<Status> TryLaunchFp8Sm86DequantGemm(const Args& a, Stream stream);
 // DensePipe handled the DequantGemmGlu launch, or std::nullopt.
 std::optional<Status> TryLaunchFp8Sm86DequantGemmGlu(const Args& a, Stream stream);
 
+// Returns true if the loaded CUDA binary/PTX image for the native FP8 m16n8k32
+// kernels was compiled for sm_89+ (so the kernel body is not compiled out).
+bool Fp8MmaImageSupported();
+
 // Returns a Status if the kHwFp8 (sm_89+) non-TMA native FP8 m16n8k32
 // Tensor-Core DensePipe handled the declared-W8A8 DequantGemm launch.
 std::optional<Status> TryLaunchFp8MmaDequantGemm(const Args& a, Stream stream);

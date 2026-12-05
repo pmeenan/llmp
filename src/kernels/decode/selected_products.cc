@@ -75,6 +75,7 @@ struct SingleGeometry : ActivationGeometry {
   std::uint32_t x_head_dim = 0;
   std::uint64_t x_head_stride = 0;
   bool bf16_input_truncation = false;
+  bool allow_fp8_inputs = false;
 };
 bool Fp8Template(Template t) {
   return t == Template::kFp8Gemm || t == Template::kFp8GluGemm || t == Template::kFp8GemmAdd ||
@@ -103,6 +104,7 @@ struct GluGeometry : ActivationGeometry {
   WeightGeometry up;
   ir::GluParams glu{};
   bool bf16_input_truncation = false;
+  bool allow_fp8_inputs = false;
 };
 struct MultiGeometry : ActivationGeometry {
   Template tmpl = Template::kVectorMulti;
@@ -806,6 +808,7 @@ class BoundCall final : public BoundSelectedCall {
           p.vector_path = vector_path_;
           p.bf16_input_truncation = g.bf16_input_truncation;
           p.relu2 = g.tmpl == Template::kVectorRelu2;
+          p.allow_fp8_inputs = g.allow_fp8_inputs;
           // XM4's one batch (ShapeSingle): the GLU's up and the residual.
           if (g.up.ref && g.up.type == StorageType::kBF16) {
             p.up_bf16 = (*extras)[0];
@@ -949,6 +952,7 @@ class BoundCall final : public BoundSelectedCall {
               .scratch_bytes = workspace_.bytes,
               .vector_path = vector_path_,
               .bf16_input_truncation = g.bf16_input_truncation,
+              .allow_fp8_inputs = g.allow_fp8_inputs,
           };
           Status status;
           if (w4a8_) {
@@ -1380,6 +1384,7 @@ class Source final : public SelectedSource {
       if (bound->tmpl == Template::kDequantGemm && geom->weight.format.params.tensor_scale &&
           bound->gate != DecoderId::kNvfp4Split && bound->gate != DecoderId::kNvfp4Atoms)
         return Reject("dequant gemm: the GEMM applies no tensor scale");
+      geom->allow_fp8_inputs = bound->fp8_w8a8;
       return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation));
     }
     if (bound->tmpl == Template::kMatrixFma) {
@@ -1402,6 +1407,7 @@ class Source final : public SelectedSource {
       if (!geom) return std::unexpected(geom.error());
       if (DecoderOf(geom->gate.format) != bound->gate || DecoderOf(geom->up.format) != bound->up)
         return Reject("GLU decoder pair and physical operand formats differ");
+      geom->allow_fp8_inputs = bound->fp8_w8a8;
       return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation),
                                     bound->w4a8);
     }

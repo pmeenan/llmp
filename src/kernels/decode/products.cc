@@ -914,7 +914,8 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     a.y_stride = p.y_stride;
     a.prepared = p.scratch;
     a.prepared_bytes = p.scratch_bytes;
-    if ((features & execution::kHwFp8) != 0U && p.weight.format.params.fp8_inputs) {
+    if (p.allow_fp8_inputs && (features & execution::kHwFp8) != 0U &&
+        p.weight.format.params.fp8_inputs) {
       if (auto r = TryLaunchFp8MmaDequantGemm(a, stream)) return *r;
     }
     if (auto r = TryLaunchFp8Sm86DequantGemm(a, stream)) return *r;
@@ -963,48 +964,6 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     a.y_stride = p.y_stride;
     a.tile_form = (id == DecoderId::kNvfp4Atoms) ? 1U : 0U;
     return LaunchNvfp4DensePipe(a, stream);
-  }
-  // Wave 25B: pre-Hopper (sm_80..89) 4-bit affine INT8 Tensor-Core (m16n8k32,
-  // 272 TOPS on RTX 3080 Ti) DensePipe for BF16-activation 4-bit affine prefill
-  // (MLX-4bit bias and GPTQ permuted act-order). Guarded to !f16 (F16 AWQ keeps
-  // cuBLAS FP16) and sm_80..89 so sm_121a is untouched.
-  if ((id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted) && !f16 &&
-      op->bits == 4U && (op->scale_type & kAffineF16Tiles) == 0U && op->group >= 64U &&
-      (op->group % 64U) == 0U && (op->k % 64U) == 0U && p.rows >= 64U &&
-      AffineDeviceArch() >= 80U && AffineDeviceArch() < 90U) {
-    const std::uint64_t q_bytes =
-        ((p.rows * static_cast<std::uint64_t>(op->k) + 255U) / 256U) * 256U;
-    const std::uint64_t d_bytes =
-        ((p.rows * static_cast<std::uint64_t>(op->k / 64U) * sizeof(float) + 255U) / 256U) * 256U;
-    const std::uint64_t sum_bytes =
-        p.rows * static_cast<std::uint64_t>(op->k / 64U) * sizeof(float);
-    const std::uint64_t int8_need = q_bytes + d_bytes + sum_bytes;
-    const std::uint64_t x_span_bytes =
-        bf16_input ? (p.rows * static_cast<std::uint64_t>(op->k) * 2U)
-                   : RowSpanBytes(p.rows, p.x_stride, op->k, 4U);
-    const void* x_span = bf16_input ? p.x_bf16 : static_cast<const void*>(p.x);
-    const std::uint64_t y_span_bytes =
-        RowSpanBytes(p.rows, p.y_stride, p.outputs, bf16_output ? 2U : 4U);
-    const void* y_span = bf16_output ? p.y_bf16 : static_cast<const void*>(p.y);
-    if (p.scratch != nullptr && p.scratch_bytes >= int8_need && Aligned(p.scratch, 16) &&
-        Apart(p.scratch, int8_need, x_span, x_span_bytes) &&
-        Apart(p.scratch, int8_need, y_span, y_span_bytes)) {
-      Args a;
-      a.w = *op;
-      a.first = static_cast<std::uint32_t>(p.first);
-      a.outputs = static_cast<std::uint32_t>(p.outputs);
-      a.rows = static_cast<std::uint32_t>(p.rows);
-      a.x = bf16_input ? nullptr : p.x;
-      a.x_bf16 = bf16_input ? p.x_bf16 : nullptr;
-      a.x_stride = p.x_stride;
-      a.y = bf16_output ? nullptr : p.y;
-      a.y_bf16 = bf16_output ? p.y_bf16 : nullptr;
-      a.y_stride = p.y_stride;
-      a.prepared = p.scratch;
-      if (auto r = TryLaunchAffineSm86Int8Pipe(a, stream)) {
-        return *r;
-      }
-    }
   }
   // F12-MLX-SPEED / W10E: AffineDensePipeKernel (128x128x64 2-CTA/SM and
   // 256x128x64 for large M) runs for 4-bit BF16 affine dense prefill shapes on
@@ -1172,9 +1131,10 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       !ok)
     return ok;
   const std::uint32_t nvfp4_features = execution::FeaturesForArch(AffineDeviceArch());
+  constexpr std::uint32_t kSm80Int8 = execution::kInt8Mma | execution::kBf16Mma;
   if ((id == DecoderId::kNvfp4Split || id == DecoderId::kNvfp4Atoms) && !f16 && p.rows >= 64U &&
       (op->k % 64U) == 0U && (nvfp4_features & execution::kHwFp4) == 0U &&
-      (nvfp4_features & execution::kInt8Mma) != 0U) {
+      (nvfp4_features & kSm80Int8) == kSm80Int8) {
     const std::uint64_t q_bytes =
         ((p.rows * static_cast<std::uint64_t>(op->k) + 255U) / 256U) * 256U;
     const std::uint64_t d_bytes = p.rows * static_cast<std::uint64_t>(op->k / 64U) * sizeof(float);
@@ -1328,9 +1288,10 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
         p.outputs > uop->rows - p.up_first)
       return Refused("dequant gemm glu: rows or outputs out of range");
     const std::uint32_t features = execution::FeaturesForArch(AffineDeviceArch());
-    if ((features & execution::kHwFp4) != 0U || (features & execution::kInt8Mma) == 0U ||
+    constexpr std::uint32_t kSm80Int8 = execution::kInt8Mma | execution::kBf16Mma;
+    if ((features & execution::kHwFp4) != 0U || (features & kSm80Int8) != kSm80Int8 ||
         p.gate.format.params.f16_activations || p.up.format.params.f16_activations)
-      return Refused("dequant gemm glu: NVFP4 requires kInt8Mma without kHwFp4");
+      return Refused("dequant gemm glu: NVFP4 requires kInt8Mma and kBf16Mma without kHwFp4");
     const bool bf16_in = p.x_bf16 != nullptr;
     const bool bf16_out = p.y_bf16 != nullptr;
     if (bf16_in) {
@@ -1424,8 +1385,8 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
     a.limit = p.glu.limit;
     a.prepared = p.scratch;
     a.prepared_bytes = p.scratch_bytes;
-    if ((features & execution::kHwFp8) != 0U && p.gate.format.params.fp8_inputs &&
-        p.up.format.params.fp8_inputs) {
+    if (p.allow_fp8_inputs && (features & execution::kHwFp8) != 0U &&
+        p.gate.format.params.fp8_inputs && p.up.format.params.fp8_inputs) {
       if (auto r = TryLaunchFp8MmaDequantGemmGlu(a, stream)) return *r;
     }
     if (auto r = TryLaunchFp8Sm86DequantGemmGlu(a, stream)) return *r;

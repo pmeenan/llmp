@@ -322,6 +322,13 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   }
   return AcceptsProduct(q);
 }
+bool AcceptsDequantGemmFp8W8A8(const execution::CapabilityQuery& q) {
+  if ((fp8::Available() && Fp8NativeGemmTakes(q)) || !AcceptsDequantGemm(q)) return false;
+  if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
+    return false;
+  const auto* w = Operand(q, 0);
+  return w != nullptr && w->params.fp8_inputs;
+}
 bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
   if (q.op != ir::Fused(ir::FusedKind::kMatMulGlu)) return false;
   const auto* gate = Operand(q, 0);
@@ -338,7 +345,8 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
            (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
   };
   const auto nvfp4_pipe = [&](const execution::OperandFormat& w) {
-    return (q.features & execution::kHwFp4) == 0U && (q.features & execution::kInt8Mma) != 0U &&
+    constexpr std::uint32_t kSm80Int8 = execution::kInt8Mma | execution::kBf16Mma;
+    return (q.features & execution::kHwFp4) == 0U && (q.features & kSm80Int8) == kSm80Int8 &&
            w.encoding == Encoding::kNvfp4 &&
            (w.layout == Layout::kSplit || w.layout == Layout::kScaleAtoms) &&
            !w.params.f16_activations && (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
@@ -381,6 +389,14 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
   if (y && y->ne[0] && (y->ne != std::array{gate->ne[1], x->ne[1], x->ne[2], x->ne[3]}))
     return false;
   return true;
+}
+bool AcceptsDequantGemmGluFp8W8A8(const execution::CapabilityQuery& q) {
+  if (!AcceptsDequantGemmGlu(q)) return false;
+  if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
+    return false;
+  const auto* gate = Operand(q, 0);
+  const auto* up = Operand(q, 1);
+  return gate != nullptr && up != nullptr && gate->params.fp8_inputs && up->params.fp8_inputs;
 }
 bool AcceptsDequantGemmHcMix(const execution::CapabilityQuery& q) {
   if (q.op != ir::Fused(ir::FusedKind::kMatMulHcFold) ||
@@ -1630,6 +1646,9 @@ Declared Declare(const Bound& b) {
                        "scratch, codes as int8 2 x value, then dp4a over the weight's E2M1 "
                        "codes, block terms exact in F32 and summed in F32, row-invariant";
   }
+  if (b.fp8_w8a8) {
+    d.variant += "; declared W8A8 FP8 MMA (kDeclaredFp8Inputs)";
+  }
   if (b.tmpl == Template::kVector && b.gate == DecoderId::kQ8_0Blocks) {
     d.variant +=
         "; priority 16 for sm_121 true 2D weight/input, otherwise 3; F32 activation "
@@ -1851,6 +1870,12 @@ const std::vector<Declared>& Table() {
           continue;
         }
         t.push_back(Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id}));
+        if (id == DecoderId::kFp8ScaledSplit &&
+            (static_cast<Template>(j) == Template::kDequantGemm ||
+             static_cast<Template>(j) == Template::kDequantGemmGlu)) {
+          t.push_back(
+              Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id, .fp8_w8a8 = true}));
+        }
         // An affine vector's tensor-core form by rows (DevThresh), pre-Blackwell
         // small-M NVFP4 MMA by rows, and a grouped product's vector form at few
         // tokens (Q35-C9).
@@ -2233,6 +2258,12 @@ Implementation Declaration(const Declared& d) {
     }
     c.priority = static_cast<std::uint16_t>(c.priority + 8U);
   }
+  if (d.bound.fp8_w8a8) {
+    c.device.needs |= execution::kHwFp8;
+    c.accepts = d.bound.tmpl == Template::kDequantGemm ? &AcceptsDequantGemmFp8W8A8
+                                                      : &AcceptsDequantGemmGluFp8W8A8;
+    c.priority = static_cast<std::uint16_t>(c.priority + 1U);
+  }
   // Ahead of the row-blind declaration wherever a plan need not be
   // row-invariant.
   if (d.bound.by_rows) {
@@ -2316,6 +2347,7 @@ std::string ImplementationName(const Bound& b) {
   }
   if (b.by_rows) name += ".rows";
   if (b.w4a8) name += *b.w4a8 == W4A8Input::kInt8 ? ".w4a8" : ".w4a4";
+  if (b.fp8_w8a8) name += ".w8a8";
   return name;
 }
 

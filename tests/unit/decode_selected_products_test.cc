@@ -314,10 +314,11 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // NVFP4 `.rows` forms (split/atoms x vector/vector_glu/vector_add/vector_relu2,
   // W30C); + 2 pre-Ada FP8 prefill forms (kDequantGemm + kDequantGemmGlu, W30C);
   // + 4 W35B forms (kVectorAdd.rows for affine.permuted_split, kDequantGemmGlu
-  // for affine.permuted_split, nvfp4.split, and nvfp4.scale_atoms).
+  // for affine.permuted_split, nvfp4.split, and nvfp4.scale_atoms); + 2 declared
+  // W8A8 FP8 prefill forms (kDequantGemm.w8a8 + kDequantGemmGlu.w8a8).
   ASSERT_EQ(implementations.size(),
             static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 +
-                2 + 1 + 9 + 1 + 8 + 2 + 4 - no_mma + (de::fp8::Available() ? 4 : 0) +
+                2 + 1 + 9 + 1 + 8 + 2 + 4 + 2 - no_mma + (de::fp8::Available() ? 4 : 0) +
                 (de::fp4::Available() ? 4 : 0));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_hc_mix.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_add.affine.split.rows"));
@@ -364,7 +365,9 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.nvfp4.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.nvfp4.scale_atoms"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.fp8_scaled.split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.fp8_scaled.split.w8a8"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_glu.fp8_scaled.split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8"));
   EXPECT_FALSE((*source)->Owns("llmp.decode.grouped.nvfp4.split"));
 
   EXPECT_TRUE((*source)->ExecutionIdentity().has_value());
@@ -403,7 +406,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
 
   auto fp8_source = de::ProductsSelectedSource(fmt::Encoding::kFp8Scaled);
   ASSERT_TRUE(fp8_source);
-  EXPECT_EQ((*fp8_source)->Implementations().size(), 8U + (de::fp8::Available() ? 4U : 0U));
+  EXPECT_EQ((*fp8_source)->Implementations().size(), 10U + (de::fp8::Available() ? 4U : 0U));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.fp8_scaled.split"));
@@ -2348,6 +2351,90 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
       EXPECT_EQ(created->at(glu_cands.front()).name,
                 "llmp.decode.dequant_gemm_glu.fp8_scaled.split")
           << "sm_" << synth_arch;
+    }
+
+    // P1 #3: explicit fp8_activation_encoding="bf16" (no kDeclaredFp8Inputs in
+    // policy options) keeps W8A16 dequant_gemm / dequant_gemm_glu even when the
+    // checkpoint sets fp8_inputs=true; enabling kDeclaredFp8Inputs on sm_89
+    // selects the declared .w8a8 form.
+    {
+      auto fp8_glu_declared = fp8_glu_ops;
+      fp8_glu_declared[0].params.fp8_inputs = true;
+      fp8_glu_declared[1].params.fp8_inputs = true;
+      const std::array<std::string_view, 1> fp8_opts{ex::kDeclaredFp8Inputs};
+
+      ex::CapabilityQuery q_bf16{.op = ir::Primitive(ir::Op::kMatMul),
+                                 .operands = fp8_matmul_ops,
+                                 .rows = 512,
+                                 .k = 128,
+                                 .n = 128,
+                                 .arch = probe_arch,
+                                 .features = ex::FeaturesForArch(89U)};
+      const auto bf16_cands = ex::Candidates(*created, q_bf16);
+      ASSERT_FALSE(bf16_cands.empty());
+      EXPECT_EQ(created->at(bf16_cands.front()).name,
+                "llmp.decode.dequant_gemm.fp8_scaled.split");
+
+      ex::CapabilityQuery q_w8a8 = q_bf16;
+      q_w8a8.policy.options = fp8_opts;
+      const auto w8a8_cands = ex::Candidates(*created, q_w8a8);
+      ASSERT_FALSE(w8a8_cands.empty());
+      EXPECT_EQ(created->at(w8a8_cands.front()).name,
+                "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8");
+
+      ex::CapabilityQuery q_glu_bf16{.op = ir::Fused(ir::FusedKind::kMatMulGlu),
+                                     .operands = fp8_glu_declared,
+                                     .rows = 512,
+                                     .k = 128,
+                                     .n = 128,
+                                     .arch = probe_arch,
+                                     .features = ex::FeaturesForArch(89U)};
+      const auto glu_bf16_cands = ex::Candidates(*created, q_glu_bf16);
+      ASSERT_FALSE(glu_bf16_cands.empty());
+      EXPECT_EQ(created->at(glu_bf16_cands.front()).name,
+                "llmp.decode.dequant_gemm_glu.fp8_scaled.split");
+
+      ex::CapabilityQuery q_glu_w8a8 = q_glu_bf16;
+      q_glu_w8a8.policy.options = fp8_opts;
+      const auto glu_w8a8_cands = ex::Candidates(*created, q_glu_w8a8);
+      ASSERT_FALSE(glu_w8a8_cands.empty());
+      EXPECT_EQ(created->at(glu_w8a8_cands.front()).name,
+                "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8");
+    }
+
+    // P1 #1: NVFP4 fused GLU requires cp.async (kInt8Mma | kBf16Mma, sm_80+),
+    // so sm_75 (which has kInt8Mma but not kBf16Mma) must never select it.
+    for (const auto layout : {fmt::Layout::kSplit, fmt::Layout::kScaleAtoms}) {
+      const std::array nvfp4_glu_ops = {
+          ex::OperandFormat{.operand = 0,
+                            .encoding = fmt::Encoding::kNvfp4,
+                            .layout = layout,
+                            .ne = {128, 128, 1, 1}},
+          ex::OperandFormat{.operand = 1,
+                            .encoding = fmt::Encoding::kNvfp4,
+                            .layout = layout,
+                            .ne = {128, 128, 1, 1}},
+          ex::OperandFormat{.operand = 2,
+                            .encoding = fmt::Encoding::kF32,
+                            .layout = fmt::Layout::kDense,
+                            .ne = {128, 512, 1, 1}},
+          ex::OperandFormat{.operand = ex::kOutputOperand,
+                            .encoding = fmt::Encoding::kF32,
+                            .layout = fmt::Layout::kDense,
+                            .ne = {128, 512, 1, 1}},
+      };
+      ex::CapabilityQuery q_sm75{.op = ir::Fused(ir::FusedKind::kMatMulGlu),
+                                 .operands = nvfp4_glu_ops,
+                                 .rows = 512,
+                                 .k = 128,
+                                 .n = 128,
+                                 .arch = probe_arch,
+                                 .features = ex::FeaturesForArch(75U)};
+      const auto sm75_cands = ex::Candidates(*created, q_sm75);
+      for (const std::size_t idx : sm75_cands) {
+        EXPECT_NE(created->at(idx).name, "llmp.decode.dequant_gemm_glu.nvfp4.split");
+        EXPECT_NE(created->at(idx).name, "llmp.decode.dequant_gemm_glu.nvfp4.scale_atoms");
+      }
     }
 
     // AWQ/GPTQ F16-zp GLU fusion must stay enabled past 1024 rows (e.g. PF2048).

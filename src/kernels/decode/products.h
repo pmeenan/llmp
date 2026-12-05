@@ -164,6 +164,9 @@ struct Product {
   bool bf16_input_truncation = false;
   // kVectorRelu2: bit-exact max(out, 0)^2 epilogue in registers before storing y.
   bool relu2 = false;
+  // RunDequantGemm: allow declared W8A8 FP8 activation quantization when the
+  // resolved policy enables declared FP8 inputs (false for fp8_activation_encoding="bf16").
+  bool allow_fp8_inputs = true;
 };
 
 // The scratch an act-order product takes: rows · K F32 (a GLU's twice; a
@@ -396,6 +399,9 @@ struct GluProduct {
   std::uint32_t vector_input = 0;  // launch.h (benchmarks)
   // F12-MLX-SPEED: D-126 gated single-part BF16 input rounding in RunVectorGlu.
   bool bf16_input_truncation = false;
+  // RunDequantGemmGlu: allow declared W8A8 FP8 activation quantization when the
+  // resolved policy enables declared FP8 inputs (false for fp8_activation_encoding="bf16").
+  bool allow_fp8_inputs = true;
 };
 Status RunVectorGlu(const GluProduct& product, Stream stream);
 Status RunDequantGemmGlu(const GluProduct& product, Stream stream);

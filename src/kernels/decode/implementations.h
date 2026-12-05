@@ -68,6 +68,9 @@ struct Bound {
   // declared W4A4 FP4 (`.w4a4`), the dp4a product over the weight's codes.
   // NOLINTNEXTLINE(readability-redundant-member-init) -- needed for designated initializers
   std::optional<W4A8Input> w4a8{};
+  // FP8 dequant_gemm / dequant_gemm_glu declared W8A8 form (requires
+  // execution::kDeclaredFp8Inputs in policy options; false keeps W8A16).
+  bool fp8_w8a8 = false;
   bool operator==(const Bound&) const = default;
 };
 std::string ImplementationName(const Bound& bound);

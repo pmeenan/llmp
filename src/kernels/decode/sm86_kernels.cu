@@ -93,6 +93,22 @@ inline Status Launched(const char* what) {
   return {};
 }
 
+template <typename KernelFn>
+inline bool KernelImageVersionInRange(KernelFn fn, int min_version, int max_exclusive) {
+  cudaFuncAttributes attr{};
+  if (cudaFuncGetAttributes(&attr, fn) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const int effective_version = attr.ptxVersion > 0 ? attr.ptxVersion : attr.binaryVersion;
+  return effective_version >= min_version && effective_version < max_exclusive;
+}
+
+template <typename KernelFn>
+inline bool KernelImageVersionAtLeast(KernelFn fn, int required_version) {
+  return KernelImageVersionInRange(fn, required_version, 10000);
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 [[maybe_unused]] inline constexpr std::uint32_t kFp16x2SignMask = (0x80U << 24U) | (0x80U << 8U);
 
@@ -3813,16 +3829,16 @@ __global__ void __launch_bounds__(256)
       const uint4 idx = __ldg(reinterpret_cast<const uint4*>(order + k_sub));
       if constexpr (kBf16In) {
         const __nv_bfloat16* const xr = x_bf16 + (static_cast<std::uint64_t>(row) * x_stride);
-        v0 = __bfloat162float(__ldg(xr + idx.x));
-        v1 = __bfloat162float(__ldg(xr + idx.y));
-        v2 = __bfloat162float(__ldg(xr + idx.z));
-        v3 = __bfloat162float(__ldg(xr + idx.w));
+        v0 = idx.x < k ? __bfloat162float(__ldg(xr + idx.x)) : 0.0f;
+        v1 = idx.y < k ? __bfloat162float(__ldg(xr + idx.y)) : 0.0f;
+        v2 = idx.z < k ? __bfloat162float(__ldg(xr + idx.z)) : 0.0f;
+        v3 = idx.w < k ? __bfloat162float(__ldg(xr + idx.w)) : 0.0f;
       } else {
         const float* const xr = x_f32 + (static_cast<std::uint64_t>(row) * x_stride);
-        v0 = __ldg(xr + idx.x);
-        v1 = __ldg(xr + idx.y);
-        v2 = __ldg(xr + idx.z);
-        v3 = __ldg(xr + idx.w);
+        v0 = idx.x < k ? __ldg(xr + idx.x) : 0.0f;
+        v1 = idx.y < k ? __ldg(xr + idx.y) : 0.0f;
+        v2 = idx.z < k ? __ldg(xr + idx.z) : 0.0f;
+        v3 = idx.w < k ? __ldg(xr + idx.w) : 0.0f;
       }
     } else {
       if constexpr (kBf16In) {
@@ -4344,11 +4360,45 @@ std::optional<Status> TryLaunchNvfp4Sm86VectorGlu(const Args& a, bool atoms, Str
   return LaunchNvfp4Sm86VectorCommon<2>(a, atoms, stream);
 }
 
+inline bool Nvfp4Int8ImageSupported() {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) return false;
+  static std::atomic<int> supported[64] = {};
+  int v = supported[device].load(std::memory_order_relaxed);
+  if (v == 0) {
+    const bool ok =
+        KernelImageVersionInRange(QuantizeNvfp4Int8Kernel<false>, 80, 100) &&
+        KernelImageVersionInRange(
+            Nvfp4Sm86Int8DensePipeKernel<kNvInt8BMSmall, kNvInt8BN, 2, false, false>, 80, 100) &&
+        KernelImageVersionInRange(
+            Nvfp4Sm86Int8DensePipeKernel<kNvInt8BMSmall, kNvInt8BN, 2, false, true>, 80, 100);
+    v = ok ? 1 : -1;
+    supported[device].store(v, std::memory_order_relaxed);
+  }
+  return v > 0;
+}
+
+bool Fp8MmaImageSupported() {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) return false;
+  static std::atomic<int> supported[64] = {};
+  int v = supported[device].load(std::memory_order_relaxed);
+  if (v == 0) {
+    const bool ok =
+        KernelImageVersionInRange(QuantizeFp8MmaInputKernel, 89, 10000) &&
+        KernelImageVersionInRange(Fp8MmaDensePipeKernel<kFp8PipeBMSmall, 2, false>, 89, 10000) &&
+        KernelImageVersionInRange(Fp8MmaDensePipeGluKernel<2, false>, 89, 10000);
+    v = ok ? 1 : -1;
+    supported[device].store(v, std::memory_order_relaxed);
+  }
+  return v > 0;
+}
+
 std::optional<Status> TryLaunchNvfp4Sm86Int8Pipe(const Args& a, bool atoms, Stream stream) {
-  const int arch = QueryDeviceArch();
-  if (arch < 80 || arch >= 100 || a.rows == 0U || a.outputs == 0U || a.w.k == 0U ||
-      (a.w.k % kNvInt8BK) != 0U || a.prepared == nullptr || a.c != nullptr || a.relu2 ||
-      (a.x == nullptr && a.x_bf16 == nullptr) || (a.y == nullptr && a.y_bf16 == nullptr) ||
+  if (!Nvfp4Int8ImageSupported() || a.rows == 0U || a.outputs == 0U ||
+      a.w.k == 0U || (a.w.k % kNvInt8BK) != 0U || a.prepared == nullptr || a.c != nullptr ||
+      a.relu2 || (a.x == nullptr && a.x_bf16 == nullptr) ||
+      (a.y == nullptr && a.y_bf16 == nullptr) ||
       ((reinterpret_cast<std::uintptr_t>(a.prepared) & 15U) != 0U) ||
       QueryBlockSharedBytes() < Nvfp4Int8PipeSharedBytes<kNvInt8BMSmall, kNvInt8BN, 2>()) {
     return std::nullopt;
@@ -4375,9 +4425,9 @@ std::optional<Status> TryLaunchNvfp4Sm86Int8Pipe(const Args& a, bool atoms, Stre
 }
 
 std::optional<Status> TryLaunchNvfp4Sm86Int8PipeGlu(const Args& a, bool atoms, Stream stream) {
-  if (a.rows == 0U || a.outputs == 0U || a.w.k == 0U || a.w2.k != a.w.k ||
-      (a.w.k % kNvInt8BK) != 0U || a.prepared == nullptr || a.c != nullptr || a.relu2 ||
-      a.w2.data == nullptr || a.w2.scales == nullptr || a.glu > 3U ||
+  if (!Nvfp4Int8ImageSupported() || a.rows == 0U || a.outputs == 0U ||
+      a.w.k == 0U || a.w2.k != a.w.k || (a.w.k % kNvInt8BK) != 0U || a.prepared == nullptr ||
+      a.c != nullptr || a.relu2 || a.w2.data == nullptr || a.w2.scales == nullptr || a.glu > 3U ||
       (a.x == nullptr && a.x_bf16 == nullptr) || (a.y == nullptr && a.y_bf16 == nullptr) ||
       ((reinterpret_cast<std::uintptr_t>(a.prepared) & 15U) != 0U) ||
       QueryBlockSharedBytes() < Nvfp4Int8PipeSharedBytes<kNvInt8BMSmall, kNvInt8BN, 2>()) {
@@ -4650,8 +4700,8 @@ std::optional<Status> TryLaunchFp8Sm86DequantGemmGlu(const Args& a, Stream strea
 }
 
 std::optional<Status> TryLaunchFp8MmaDequantGemm(const Args& a, Stream stream) {
-  if (a.rows < 17U || a.outputs == 0U || a.c != nullptr || a.relu2 || a.x == nullptr ||
-      a.y == nullptr || a.prepared == nullptr || (a.w.k & 127U) != 0U ||
+  if (!Fp8MmaImageSupported() || a.rows < 17U || a.outputs == 0U || a.c != nullptr || a.relu2 ||
+      a.x == nullptr || a.y == nullptr || a.prepared == nullptr || (a.w.k & 127U) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.k) & 15U) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.prepared) & 15U) != 0U)) {
     return std::nullopt;
@@ -4719,8 +4769,8 @@ std::optional<Status> TryLaunchFp8MmaDequantGemm(const Args& a, Stream stream) {
 }
 
 std::optional<Status> TryLaunchFp8MmaDequantGemmGlu(const Args& a, Stream stream) {
-  if (a.rows < 17U || a.outputs == 0U || a.x == nullptr || a.y == nullptr ||
-      a.prepared == nullptr || a.w2.data == nullptr || a.w2.scales == nullptr ||
+  if (!Fp8MmaImageSupported() || a.rows < 17U || a.outputs == 0U || a.x == nullptr ||
+      a.y == nullptr || a.prepared == nullptr || a.w2.data == nullptr || a.w2.scales == nullptr ||
       a.w2.k != a.w.k || a.glu > 3U || (a.w.k & 127U) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | reinterpret_cast<std::uintptr_t>(a.w2.data) |
         a.w.k) &
@@ -4773,7 +4823,8 @@ std::optional<Status> TryLaunchFp8MmaDequantGemmGlu(const Args& a, Stream stream
 
 std::optional<Status> TryLaunchAffineSm86Int8Pipe(const Args& a, Stream stream) {
   const int arch = QueryDeviceArch();
-  if (arch < 80 || arch >= 90 || a.rows < 64U || a.outputs == 0U || a.w.k == 0U ||
+  if (arch < 80 || arch >= 90 || !KernelImageVersionAtLeast(QuantizeAffineSm86Int8Kernel<false, false>, 80) ||
+      a.rows < 64U || a.outputs == 0U || a.w.k == 0U ||
       a.w.bits != 4U || (a.w.scale_type & kAffineF16Tiles) != 0U || a.w.group < 64U ||
       (a.w.group % 64U) != 0U || (a.w.k % kAffI8BK) != 0U || a.prepared == nullptr ||
       a.c != nullptr || a.relu2 || (a.x == nullptr && a.x_bf16 == nullptr) ||
