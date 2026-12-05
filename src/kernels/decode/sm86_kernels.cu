@@ -1464,7 +1464,7 @@ template <int kBM, int kBN, int kStages>
 constexpr std::uint32_t Nvfp4Bf16PipeSharedBytes() {
   return static_cast<std::uint32_t>((kStages * kBM * kNvBf16BK * sizeof(__nv_bfloat16)) +
                                     (kStages * kBN * kNvBf16CodeStride) +
-                                    (kStages * kBN * 2U * sizeof(std::uint32_t)));
+                                    (kStages * kBN * sizeof(std::uint32_t)));
 }
 
 std::uint32_t Nvfp4Bf16PipeL2Group(std::uint32_t grid_m, std::uint32_t bm, std::uint32_t k) {
@@ -1536,44 +1536,35 @@ __host__ __device__ constexpr std::uint32_t NvBf16PackBytes4(std::uint32_t b0, s
   return b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
 }
 
-inline constexpr std::uint32_t kNvBf16Ue4m3x2SignMask = (0x80U << 8U) | 0x80U;
 inline constexpr std::uint32_t kNvBf16E2m1Lo0 = NvBf16PackBytes4(0x00U, 0x00U, 0x80U, 0xC0U);
 inline constexpr std::uint32_t kNvBf16E2m1Lo1 = NvBf16PackBytes4(0x00U, 0x40U, 0x80U, 0xC0U);
 inline constexpr std::uint32_t kNvBf16E2m1Hi0 = NvBf16PackBytes4(0x00U, 0x3FU, 0x3FU, 0x3FU);
 inline constexpr std::uint32_t kNvBf16E2m1Hi1 = NvBf16PackBytes4(0x40U, 0x40U, 0x40U, 0x40U);
 inline constexpr std::uint32_t kNvBf16SignHiMask = 0x80U << 24U;
-inline constexpr std::uint32_t kNvBf16PermLo = PackNibbles4(0U, 1U, 0U, 1U);
-inline constexpr std::uint32_t kNvBf16PermHi = PackNibbles4(2U, 3U, 2U, 3U);
+inline constexpr std::uint32_t kNvBf16Hi16Mask = 0xFFFFU << 16U;
 
-__device__ __forceinline__ std::uint32_t NvBf16Ue4m3x2ToBf16x2(std::uint32_t sc16) {
-  const std::uint32_t lo = sc16 & 0x7FU;
-  const std::uint32_t hi = (sc16 >> 8U) & 0x7FU;
-  if (((sc16 & kNvBf16Ue4m3x2SignMask) == 0U) && (lo != 0x7FU) && (hi != 0x7FU)) {
-    const std::uint32_t u = (lo << 7U) | (hi << 23U);
-    __half2 h2;
-    std::memcpy(&h2, &u, sizeof(h2));
-    const float2 f = __half22float2(h2);
-    return NvBf16Pack2(f.x * 256.0f, f.y * 256.0f);
+__device__ __forceinline__ float NvBf16Ue4m3ToFloat(std::uint32_t sb) {
+  if (sb < 0x7FU) {
+    const std::uint16_t h_bits = static_cast<std::uint16_t>(sb << 7U);
+    __half h;
+    std::memcpy(&h, &h_bits, sizeof(h));
+    return __half2float(h) * 256.0f;
   }
-  return NvBf16Pack2(Ue4m3(sc16 & 0xFFU), Ue4m3((sc16 >> 8U) & 0xFFU));
+  return Ue4m3(sb);
 }
 
-// Exact E2M1 byte (2 nibbles) -> scaled BF16x2 with zero subnormals and zero
-// FP32 conversions: E2M1 has 2 bits of precision and UE4M3 has 4 bits, so
-// their product (<= 6 bits) is 100% bit-exact in BF16 (8 bits of precision).
-__device__ __forceinline__ std::uint32_t NvBf16DecodeE2m1Pair(std::uint32_t byte_val,
-                                                              __nv_bfloat162 sc_bf16x2) {
+// Exact E2M1 byte (2 nibbles) -> BF16x2 after applying combined FP32 scale
+// (Ue4m3(sb) * row_scale) before rounding to BF16, matching DequantNvfp4PackedKernel
+// bit-for-bit (prevents FP32 overflow on tiny tensor_scale and matches BF16 rounding).
+__device__ __forceinline__ std::uint32_t NvBf16DecodeE2m1Pair(std::uint32_t byte_val, float sc) {
   const std::uint32_t sel = (byte_val & 0x07U) | ((byte_val & 0x70U) << 4U);
   const std::uint32_t lo = __byte_perm(kNvBf16E2m1Lo0, kNvBf16E2m1Lo1, sel);
   const std::uint32_t hi = __byte_perm(kNvBf16E2m1Hi0, kNvBf16E2m1Hi1, sel << 4U);
   const std::uint32_t sgn = ((byte_val << 12U) & 0x8000U) | ((byte_val << 24U) & kNvBf16SignHiMask);
   const std::uint32_t w_bits = lo | hi | sgn;
-  __nv_bfloat162 w_b2;
-  std::memcpy(&w_b2, &w_bits, sizeof(w_b2));
-  const __nv_bfloat162 scaled = __hmul2(w_b2, sc_bf16x2);
-  std::uint32_t out = 0U;
-  std::memcpy(&out, &scaled, sizeof(out));
-  return out;
+  const float w0 = __uint_as_float(w_bits << 16U);
+  const float w1 = __uint_as_float(w_bits & kNvBf16Hi16Mask);
+  return NvBf16Pack2(w0 * sc, w1 * sc);
 }
 
 __device__ __forceinline__ float NvBf16RowScale(const Operand& p, std::uint32_t row) {
@@ -1608,7 +1599,7 @@ __global__ void __launch_bounds__(kNvBf16Threads, 2)
     return bc_base + (stage * kBN * kNvBf16CodeStride);
   };
   const auto bsc_stage = [&](int stage) -> std::uint32_t* {
-    return bsc_base + (stage * kBN * 2);
+    return bsc_base + (stage * kBN);
   };
 
   const Operand& w = a.w;
@@ -1730,27 +1721,35 @@ __global__ void __launch_bounds__(kNvBf16Threads, 2)
       }
     }
     NvBf16CpAsyncCommit();
-    // 3. B block scales (4 UE4M3 bytes -> 4 exact BF16 scales stored as uint2).
+    // 3. B block scales (4 raw UE4M3 bytes packed as uint32_t).
     if (half == 0U) {
-      uint2 sc_b = make_uint2(0U, 0U);
+      std::uint32_t sc_word = 0U;
       if (b_live) {
         const std::uint32_t seg0 = st * 4U;
         const std::uint8_t* const sp =
             kAtoms ? (bw_op.scales + AtomOffset(b_row, seg0, k_blocks))
                    : (bw_op.scales + (static_cast<std::uint64_t>(b_row) * k_blocks) + seg0);
-        std::uint32_t sc_word = 0U;
         if ((reinterpret_cast<std::uintptr_t>(sp) & 3U) == 0U) {
           sc_word = __ldg(reinterpret_cast<const std::uint32_t*>(sp));
         } else {
           sc_word = Byte(sp) | (Byte(sp + 1U) << 8U) | (Byte(sp + 2U) << 16U) |
                     (Byte(sp + 3U) << 24U);
         }
-        sc_b.x = NvBf16Ue4m3x2ToBf16x2(sc_word & 0xFFFFU);
-        sc_b.y = NvBf16Ue4m3x2ToBf16x2(sc_word >> 16U);
       }
-      reinterpret_cast<uint2*>(bsc_stage(stage))[br] = sc_b;
+      bsc_stage(stage)[br] = sc_word;
     }
   };
+
+  float rs[kNt];
+#pragma unroll
+  for (int nt = 0; nt < kNt; ++nt) {
+    const std::uint32_t rb = row_b_base + (static_cast<std::uint32_t>(nt) * 8U);
+    const bool is_up = kGlu && ((rb & 16U) != 0U);
+    const std::uint32_t bn_nt = kGlu ? (n0 + ((rb >> 5U) * 16U) + (rb & 15U)) : (n0 + rb);
+    const Operand& op_nt = is_up ? a.w2 : a.w;
+    rs[nt] = (bn_nt < a.outputs) ? NvBf16RowScale(op_nt, (is_up ? a.first2 : a.first) + bn_nt)
+                                 : 0.0f;
+  }
 
   float c[kMt][kNt][4];
 #pragma unroll
@@ -1783,12 +1782,12 @@ __global__ void __launch_bounds__(kNvBf16Threads, 2)
     const int cur = static_cast<int>(st % static_cast<std::uint32_t>(kStages));
     const __nv_bfloat16* const a_cur = as_stage(cur);
     const std::uint8_t* const bc_cur = bc_stage(cur);
-    const auto* const bsc_cur = reinterpret_cast<const uint2*>(bsc_stage(cur));
+    const std::uint32_t* const bsc_cur = bsc_stage(cur);
 
-    uint2 sc_b[kNt];
+    std::uint32_t sc_raw[kNt];
 #pragma unroll
     for (int nt = 0; nt < kNt; ++nt) {
-      sc_b[nt] = bsc_cur[row_b_base + (static_cast<std::uint32_t>(nt) * 8U)];
+      sc_raw[nt] = bsc_cur[row_b_base + (static_cast<std::uint32_t>(nt) * 8U)];
     }
 
 #pragma unroll
@@ -1806,13 +1805,10 @@ __global__ void __launch_bounds__(kNvBf16Threads, 2)
             ((row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * kNvBf16CodeStride) + boff;
         const std::uint32_t p0 = bc_cur[bidx];
         const std::uint32_t p1 = bc_cur[bidx + 4U];
-        const std::uint32_t sc_w = (sb_idx < 2) ? sc_b[nt].x : sc_b[nt].y;
-        const std::uint32_t sc_pair =
-            __byte_perm(sc_w, 0U, (sb_idx & 1) ? kNvBf16PermHi : kNvBf16PermLo);
-        __nv_bfloat162 sc_b2;
-        std::memcpy(&sc_b2, &sc_pair, sizeof(sc_b2));
-        b0[nt] = NvBf16DecodeE2m1Pair(p0, sc_b2);
-        b1[nt] = NvBf16DecodeE2m1Pair(p1, sc_b2);
+        const std::uint32_t sb = (sc_raw[nt] >> (static_cast<std::uint32_t>(sb_idx) * 8U)) & 0xFFU;
+        const float sc = NvBf16Ue4m3ToFloat(sb) * rs[nt];
+        b0[nt] = NvBf16DecodeE2m1Pair(p0, sc);
+        b1[nt] = NvBf16DecodeE2m1Pair(p1, sc);
       }
 #pragma unroll
       for (int mt = 0; mt < kMt; ++mt) {
@@ -1859,20 +1855,16 @@ __global__ void __launch_bounds__(kNvBf16Threads, 2)
     for (int nt = 0; nt < kNt / 2; ++nt) {
       const std::uint32_t col = n0 + (wn * static_cast<std::uint32_t>(kBN / 8)) +
                                 (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
-      const float rsg0 = (col < a.outputs) ? NvBf16RowScale(a.w, a.first + col) : 1.0f;
-      const float rsg1 = (col + 1U < a.outputs) ? NvBf16RowScale(a.w, a.first + col + 1U) : 1.0f;
-      const float rsu0 = (col < a.outputs) ? NvBf16RowScale(a.w2, a.first2 + col) : 1.0f;
-      const float rsu1 = (col + 1U < a.outputs) ? NvBf16RowScale(a.w2, a.first2 + col + 1U) : 1.0f;
 #pragma unroll
       for (int mt = 0; mt < kMt; ++mt) {
         const std::uint32_t r0 = m0 + (wm * static_cast<std::uint32_t>(kBM / 2)) +
                                  (static_cast<std::uint32_t>(mt) * 16U) + g;
         store_pair(r0, col,
-                   Sm86Glu(a.glu, c[mt][nt][0] * rsg0, c[mt][nt + (kNt / 2)][0] * rsu0, a.limit),
-                   Sm86Glu(a.glu, c[mt][nt][1] * rsg1, c[mt][nt + (kNt / 2)][1] * rsu1, a.limit));
+                   Sm86Glu(a.glu, c[mt][nt][0], c[mt][nt + (kNt / 2)][0], a.limit),
+                   Sm86Glu(a.glu, c[mt][nt][1], c[mt][nt + (kNt / 2)][1], a.limit));
         store_pair(r0 + 8U, col,
-                   Sm86Glu(a.glu, c[mt][nt][2] * rsg0, c[mt][nt + (kNt / 2)][2] * rsu0, a.limit),
-                   Sm86Glu(a.glu, c[mt][nt][3] * rsg1, c[mt][nt + (kNt / 2)][3] * rsu1, a.limit));
+                   Sm86Glu(a.glu, c[mt][nt][2], c[mt][nt + (kNt / 2)][2], a.limit),
+                   Sm86Glu(a.glu, c[mt][nt][3], c[mt][nt + (kNt / 2)][3], a.limit));
       }
     }
   } else {
@@ -1880,14 +1872,12 @@ __global__ void __launch_bounds__(kNvBf16Threads, 2)
     for (int nt = 0; nt < kNt; ++nt) {
       const std::uint32_t col = n0 + (wn * static_cast<std::uint32_t>(kBN / 4)) +
                                 (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
-      const float rs0 = (col < a.outputs) ? NvBf16RowScale(w, a.first + col) : 1.0f;
-      const float rs1 = (col + 1U < a.outputs) ? NvBf16RowScale(w, a.first + col + 1U) : 1.0f;
 #pragma unroll
       for (int mt = 0; mt < kMt; ++mt) {
         const std::uint32_t r0 = m0 + (wm * static_cast<std::uint32_t>(kBM / 2)) +
                                  (static_cast<std::uint32_t>(mt) * 16U) + g;
-        store_pair(r0, col, c[mt][nt][0] * rs0, c[mt][nt][1] * rs1);
-        store_pair(r0 + 8U, col, c[mt][nt][2] * rs0, c[mt][nt][3] * rs1);
+        store_pair(r0, col, c[mt][nt][0], c[mt][nt][1]);
+        store_pair(r0 + 8U, col, c[mt][nt][2], c[mt][nt][3]);
       }
     }
   }

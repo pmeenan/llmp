@@ -2683,14 +2683,92 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
     EXPECT_EQ(impl->capability->device.max_arch, 0xFFFFFFFFU) << name;
   }
 
-  // Exact kBf16F32 NVFP4 DequantGemmGlu is gated on kBf16Mma && !kHwFp4.
+  // Exact kBf16F32 NVFP4 DequantGemmGlu is gated on kBf16Mma && !kHwFp4 from 32 rows.
   for (const char* name : {"llmp.decode.dequant_gemm_glu.nvfp4.split",
                            "llmp.decode.dequant_gemm_glu.nvfp4.scale_atoms"}) {
     const auto* impl = find(name);
     ASSERT_NE(impl, nullptr) << name;
     ASSERT_TRUE(impl->capability.has_value()) << name;
+    EXPECT_EQ(impl->capability->shape.min_rows, 32U) << name;
     EXPECT_NE(impl->capability->device.needs & ex::kBf16Mma, 0U) << name;
     EXPECT_NE(impl->capability->device.forbids & ex::kHwFp4, 0U) << name;
+  }
+}
+
+// On kBf16Mma && !kHwFp4 GPUs (sm_86, sm_89), NVFP4 dense and fused GLU prefill
+// with F32 I/O must select dequant_gemm.nvfp4.* and dequant_gemm_glu.nvfp4.*
+// at M=32, 64, 256, 512, while M < 32 stays covered by vector/matrix bands.
+TEST(DecodeSelectedProducts, Nvfp4PreBlackwellF32PrefillSelectsDequantGemmFrom32Rows) {
+  std::vector<ex::Implementation> impls = kg::PlanningImplementations();
+  for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
+  auto created = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(created);
+  const ex::Registry registry = std::move(*created);
+
+  for (const std::uint32_t arch : {86U, 89U}) {
+    if (!de::CompiledFor(arch, ex::kBf16Mma)) continue;
+    const pl::DeviceFacts dev{.device_class = std::format("sm_{}", arch),
+                              .arch = arch,
+                              .features = ex::FeaturesForArch(arch)};
+    for (const auto layout : {fmt::Layout::kSplit, fmt::Layout::kScaleAtoms}) {
+      const std::string suffix = layout == fmt::Layout::kSplit ? "split" : "scale_atoms";
+      fmt::TensorFormat w{.encoding = fmt::Encoding::kNvfp4,
+                          .layout = layout,
+                          .shape = {.ne = {4096, 4096, 1, 1}, .rank = 2}};
+      w.params.tensor_scale = true;
+
+      auto plan_matmul = [&](std::uint64_t rows) -> std::string {
+        ir::Builder b;
+        const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({4096, rows})));
+        const auto wt = b.Weight(w, ir::WeightRef{});
+        b.Output(b.MatMul(wt, x));
+        auto g = std::move(b).Finish();
+        if (!g) return {};
+        pl::Policy policy;
+        pl::Canonicalize(policy);
+        auto plan = pl::Plan(std::move(*g), registry, dev, policy);
+        if (!plan) return {};
+        for (const auto& step : plan->steps)
+          for (const auto id : step.nodes)
+            if (plan->graph.node(id).key == ir::Primitive(ir::Op::kMatMul))
+              return std::string(registry.at(step.implementation).name);
+        return {};
+      };
+
+      auto plan_glu = [&](std::uint64_t rows) -> std::string {
+        ir::Builder b;
+        const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({4096, rows})));
+        const auto wg = b.Weight(w, ir::WeightRef{.role = 0});
+        const auto wu = b.Weight(w, ir::WeightRef{.role = 1});
+        b.Output(b.Glu(b.MatMul(wg, x), b.MatMul(wu, x), ir::GluParams{.kind = ir::GluKind::kSwiGlu}));
+        auto g = std::move(b).Finish();
+        if (!g) return {};
+        pl::Policy policy;
+        pl::Canonicalize(policy);
+        auto plan = pl::Plan(std::move(*g), registry, dev, policy);
+        if (!plan) return {};
+        for (const auto& step : plan->steps)
+          for (const auto id : step.nodes)
+            if (plan->graph.node(id).key == ir::Fused(ir::FusedKind::kMatMulGlu))
+              return std::string(registry.at(step.implementation).name);
+        return {};
+      };
+
+      // M < 32: covered by vector/matrix bands (not dequant_gemm).
+      for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{16}, std::uint64_t{31}}) {
+        SCOPED_TRACE(std::format("sm_{} {} rows={}", arch, suffix, rows));
+        const std::string mm = plan_matmul(rows);
+        EXPECT_FALSE(mm.empty());
+        EXPECT_NE(mm, "llmp.decode.dequant_gemm.nvfp4." + suffix);
+      }
+      // M >= 32 (including 64 and 256): selects dequant_gemm and dequant_gemm_glu.
+      for (const std::uint64_t rows :
+           {std::uint64_t{32}, std::uint64_t{64}, std::uint64_t{256}, std::uint64_t{512}}) {
+        SCOPED_TRACE(std::format("sm_{} {} rows={}", arch, suffix, rows));
+        EXPECT_EQ(plan_matmul(rows), "llmp.decode.dequant_gemm.nvfp4." + suffix);
+        EXPECT_EQ(plan_glu(rows), "llmp.decode.dequant_gemm_glu.nvfp4." + suffix);
+      }
+    }
   }
 }
 }  // namespace

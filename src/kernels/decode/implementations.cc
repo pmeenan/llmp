@@ -287,6 +287,13 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
     if (nvfp4_split_or_atoms && (w->params.f16_activations || Nvfp4DeclaredGemmTakes(q, *w)))
       return false;
   }
+  const bool nvfp4_bf16_pipe =
+      w != nullptr && CompiledFor(q.arch, execution::kBf16Mma) && has_bf16_mma &&
+      (q.features & execution::kHwFp4) == 0U && w->encoding == Encoding::kNvfp4 &&
+      (w->layout == Layout::kSplit || w->layout == Layout::kScaleAtoms) &&
+      !w->params.f16_activations && (w->ne[0] == 0 || (w->ne[0] % 64) == 0);
+  constexpr std::uint64_t kNvfp4Bf16PipeMinRows = 32;
+  const std::uint64_t min_rows = nvfp4_bf16_pipe ? kNvfp4Bf16PipeMinRows : kDequantGemmMinRows;
   const bool bf16_y_ok =
       w != nullptr && ((w->encoding == Encoding::kAffine &&
                         (w->layout == Layout::kSplit || w->layout == Layout::kPermutedSplit) &&
@@ -295,12 +302,12 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
                         has_bf16_mma && !w->params.f16_activations) ||
                        (has_bf16_mma && w->encoding == Encoding::kNvfp4 &&
                         (w->layout == Layout::kSplit || w->layout == Layout::kScaleAtoms) &&
-                        !w->params.f16_activations && q.rows >= kDequantGemmMinRows &&
+                        !w->params.f16_activations && q.rows >= min_rows &&
                         (w->ne[0] == 0 || (w->ne[0] % 64) == 0)));
   if (bf16_y && !bf16_y_ok) return false;
   const bool bf16_io = (x != nullptr && x->encoding == Encoding::kBF16) || bf16_y;
   if (w != nullptr && w->encoding == Encoding::kFp8Scaled && bf16_io) return false;
-  if (!bf16_io && q.rows < kDequantGemmMinRows) return false;
+  if (!bf16_io && q.rows < min_rows) return false;
   if (bf16_io && !bf16_y && q.rows <= kMaxVectorRows) return false;
   if (bf16_io) {
     if (!Accepts(q, /*allow_bf16_out=*/bf16_y)) return false;
@@ -358,7 +365,7 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
   const bool is_f16_zp_pipe = q.rows >= 64 && gate->layout == up->layout &&
                               f16_zp_pipe(*gate) && f16_zp_pipe(*up);
   const bool is_nvfp4_pipe =
-      q.rows >= 64 && gate->layout == up->layout && nvfp4_pipe(*gate) && nvfp4_pipe(*up);
+      q.rows >= 32 && gate->layout == up->layout && nvfp4_pipe(*gate) && nvfp4_pipe(*up);
   const bool is_fp8_sm86_pipe =
       (q.features & execution::kF16Mma) != 0U && !Fp8NativeGemmTakes(q) &&
       q.rows >= kDequantGemmMinRows && Fp8Sm86DequantPipeFits(*gate) &&
@@ -2052,6 +2059,7 @@ Implementation Declaration(const Declared& d) {
       c.row_invariant = false;
       c.priority = 5;
       if (d.bound.gate == DecoderId::kNvfp4Split || d.bound.gate == DecoderId::kNvfp4Atoms) {
+        c.shape.min_rows = 32;
         c.device.needs |= execution::kBf16Mma;
         c.device.forbids |= execution::kHwFp4;
       }

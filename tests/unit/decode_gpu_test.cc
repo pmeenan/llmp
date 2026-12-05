@@ -11475,4 +11475,242 @@ TEST_F(DecodeGpuTest, Fp8DequantGemmAndGluW8A8NeverSilentlyFallbackToW8A16) {
 
   ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
 }
+
+// P1: NVFP4 BF16 dense & GLU kernels must apply tensor_scale before BF16 weight
+// rounding (matching DequantNvfp4PackedKernel bit-for-bit):
+// 1. Finite 2^126 overflow case at rows 31, 32, and 512 (unscaled accumulation
+//    overflows FP32 to +inf, while pre-rounded scaling stays finite 2^126).
+// 2. Exact 0.0078125 cancellation case (1.5 - 1.0 - 0.5 with ts = 1 + 2^-8):
+//    post-accumulation or BF16-pre-rounded scale yields 0.0 instead of 0.0078125.
+TEST_F(DecodeGpuTest, Nvfp4Bf16TensorScaleAppliedBeforeRoundingAndAccumulation) {
+  constexpr std::uint64_t kNOut = 128;
+  constexpr std::uint64_t kK = 128;
+
+  auto float_to_bf16 = [](float v) -> std::uint16_t {
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+    return static_cast<std::uint16_t>((bits + 0x7FFFU + ((bits >> 16U) & 1U)) >> 16U);
+  };
+
+  auto set_nvfp4_uniform_row = [&](HostWeight& host, std::uint8_t byte0, std::uint8_t byte1,
+                                   std::uint8_t scale_byte, float ts) {
+    for (std::size_t i = 0; i < host.roles.size(); ++i) {
+      if (host.roles[i] == PartRole::kCodes) {
+        std::fill(host.bytes[i].begin(), host.bytes[i].end(), B(0));
+        for (std::uint64_t row = 0; row < kNOut; ++row) {
+          host.bytes[i][(row * (kK / 2U)) + 0U] = B(byte0);
+          host.bytes[i][(row * (kK / 2U)) + 1U] = B(byte1);
+        }
+      } else if (host.roles[i] == PartRole::kBlockScales) {
+        std::fill(host.bytes[i].begin(), host.bytes[i].end(), B(scale_byte));
+      } else if (host.roles[i] == PartRole::kTensorScale) {
+        ASSERT_GE(host.bytes[i].size(), sizeof(float));
+        for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
+             off += sizeof(float)) {
+          std::memcpy(host.bytes[i].data() + off, &ts, sizeof(float));
+        }
+      }
+    }
+  };
+
+  cublasHandle_t blas = nullptr;
+  ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
+  ASSERT_EQ(cublasSetStream(blas, nullptr), CUBLAS_STATUS_SUCCESS);
+
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const std::uint32_t dev_features =
+      execution::FeaturesForArch(static_cast<std::uint32_t>((major * 10) + minor));
+  const bool run_glu =
+      (dev_features & execution::kBf16Mma) != 0U && (dev_features & execution::kHwFp4) == 0U;
+
+  // Case 1: Finite 2^126 overflow case at rows 31, 32, and 512.
+  // X[r, 0..3] = 2^126, gate E2M1 = 4.0 (nibble 6) at k=0..3, sb=1.0 (0x38), ts=2^-4:
+  //   unscaled = 4 * (2^126 * 4.0) = +inf; pre-scaled = 4 * (2^126 * 0.25) = 2^126.
+  // up E2M1 = 1.0 (nibble 2) at k=0, sb=1.0 (0x38), ts=2^-126:
+  //   pre-scaled = 2^126 * 2^-126 = 1.0 => SwiGLU(2^126, 1.0) = 2^126.
+  const float kTwo126 = std::ldexp(1.0F, 126);
+  for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+    HostWeight gate_host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+    set_nvfp4_uniform_row(gate_host, 0x66U, 0x66U, 0x38U, std::ldexp(1.0F, -4));
+    const auto w_gate = Upload(gate_host);
+
+    HostWeight up_host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+    set_nvfp4_uniform_row(up_host, 0x02U, 0x00U, 0x38U, std::ldexp(1.0F, -126));
+    const auto w_up = Upload(up_host);
+
+    for (const std::uint64_t rows : {std::uint64_t{31}, std::uint64_t{32}, std::uint64_t{512}}) {
+      std::vector<float> x_f32(rows * kK, 0.0F);
+      std::vector<std::uint16_t> x_bf16(rows * kK, 0U);
+      const std::uint16_t two126_bf16 = float_to_bf16(kTwo126);
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        for (std::uint64_t k = 0; k < 4U; ++k) {
+          x_f32[(r * kK) + k] = kTwo126;
+          x_bf16[(r * kK) + k] = two126_bf16;
+        }
+      }
+      const Buffer x_f32_dev(x_f32);
+      const Buffer x_bf16_dev(x_bf16);
+
+      for (const bool bf16_in : {false, true}) {
+        SCOPED_TRACE(std::format("overflow decoder={} rows={} bf16_in={}",
+                                 decode::DecoderName(id), rows, bf16_in));
+        const std::uint64_t scratch_bytes =
+            decode::DequantGemmScratch(kK, kNOut, rows, bf16_in, /*permuted=*/false);
+        const Buffer scratch(scratch_bytes);
+        const Buffer y_dev(rows * kNOut * sizeof(float));
+        const auto st = decode::RunDequantGemm(
+            {.weight = w_gate->weight(),
+             .first = 0,
+             .outputs = kNOut,
+             .x = bf16_in ? nullptr : x_f32_dev.as<float>(),
+             .rows = rows,
+             .x_stride = kK,
+             .y = y_dev.as<float>(),
+             .y_stride = kNOut,
+             .scratch = scratch.as<void>(),
+             .scratch_bytes = scratch_bytes,
+             .x_bf16 = bf16_in ? x_bf16_dev.as<void>() : nullptr},
+            blas, nullptr);
+        ASSERT_TRUE(st.has_value()) << st.error();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto got = y_dev.Get<float>();
+        for (const std::uint64_t r : {std::uint64_t{0}, rows - 1}) {
+          for (std::uint64_t col = 0; col < kNOut; ++col) {
+            ASSERT_TRUE(std::isfinite(got[(r * kNOut) + col])) << "r=" << r << " col=" << col;
+            ASSERT_FLOAT_EQ(got[(r * kNOut) + col], kTwo126) << "r=" << r << " col=" << col;
+          }
+        }
+
+        if (run_glu) {
+          const Buffer y_glu(rows * kNOut * sizeof(float));
+          const auto st_glu = decode::RunDequantGemmGlu(
+              {.gate = w_gate->weight(),
+               .gate_first = 0,
+               .up = w_up->weight(),
+               .up_first = 0,
+               .outputs = kNOut,
+               .glu = {.kind = ir::GluKind::kSwiGlu},
+               .x = bf16_in ? nullptr : x_f32_dev.as<float>(),
+               .x_bf16 = bf16_in ? x_bf16_dev.as<void>() : nullptr,
+               .rows = rows,
+               .x_stride = kK,
+               .y = y_glu.as<float>(),
+               .y_stride = kNOut,
+               .scratch = scratch.as<void>(),
+               .scratch_bytes = scratch_bytes},
+              nullptr);
+          ASSERT_TRUE(st_glu.has_value()) << st_glu.error();
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          const auto got_glu = y_glu.Get<float>();
+          for (const std::uint64_t r : {std::uint64_t{0}, rows - 1}) {
+            for (std::uint64_t col = 0; col < kNOut; ++col) {
+              ASSERT_TRUE(std::isfinite(got_glu[(r * kNOut) + col]))
+                  << "glu r=" << r << " col=" << col;
+              ASSERT_FLOAT_EQ(got_glu[(r * kNOut) + col], kTwo126)
+                  << "glu r=" << r << " col=" << col;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Case 2: Exact 0.0078125 cancellation case.
+  // k=0: +1.5 (nibble 3), k=1: -1.0 (nibble 0xA), k=2: -0.5 (nibble 0x9), sb=1.0 (0x38),
+  // ts = 1.0 + 2^-8 = 1.00390625:
+  //   bf16(1.5 * ts) + bf16(-1.0 * ts) + bf16(-0.5 * ts) = 1.5078125 - 1.0 - 0.5 = 0.0078125.
+  // For GLU: gate has k=3: +1.0 (nibble 2) with X[r,3]=64.0 (silu(64)=64), up has the
+  // cancellation weight => SwiGLU(64.0, 0.0078125) = 0.5.
+  constexpr float kWantCancel = 0.0078125F;
+  constexpr std::uint64_t kCancelRows = 64;
+  std::vector<float> xc_f32(kCancelRows * kK, 0.0F);
+  std::vector<std::uint16_t> xc_bf16(kCancelRows * kK, 0U);
+  for (std::uint64_t r = 0; r < kCancelRows; ++r) {
+    xc_f32[(r * kK) + 0U] = 1.0F;
+    xc_f32[(r * kK) + 1U] = 1.0F;
+    xc_f32[(r * kK) + 2U] = 1.0F;
+    xc_f32[(r * kK) + 3U] = 64.0F;
+    xc_bf16[(r * kK) + 0U] = float_to_bf16(1.0F);
+    xc_bf16[(r * kK) + 1U] = float_to_bf16(1.0F);
+    xc_bf16[(r * kK) + 2U] = float_to_bf16(1.0F);
+    xc_bf16[(r * kK) + 3U] = float_to_bf16(64.0F);
+  }
+  const Buffer xc_f32_dev(xc_f32);
+  const Buffer xc_bf16_dev(xc_bf16);
+
+  for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+    HostWeight cancel_host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+    set_nvfp4_uniform_row(cancel_host, 0xA3U, 0x09U, 0x38U, 1.0F + std::ldexp(1.0F, -8));
+    const auto w_cancel = Upload(cancel_host);
+
+    HostWeight gate_host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+    set_nvfp4_uniform_row(gate_host, 0x00U, 0x20U, 0x38U, 1.0F);
+    const auto w_gate = Upload(gate_host);
+
+    for (const bool bf16_in : {false, true}) {
+      SCOPED_TRACE(
+          std::format("cancel decoder={} bf16_in={}", decode::DecoderName(id), bf16_in));
+      const std::uint64_t scratch_bytes =
+          decode::DequantGemmScratch(kK, kNOut, kCancelRows, bf16_in, /*permuted=*/false);
+      const Buffer scratch(scratch_bytes);
+      const Buffer y_dev(kCancelRows * kNOut * sizeof(float));
+      const auto st = decode::RunDequantGemm(
+          {.weight = w_cancel->weight(),
+           .first = 0,
+           .outputs = kNOut,
+           .x = bf16_in ? nullptr : xc_f32_dev.as<float>(),
+           .rows = kCancelRows,
+           .x_stride = kK,
+           .y = y_dev.as<float>(),
+           .y_stride = kNOut,
+           .scratch = scratch.as<void>(),
+           .scratch_bytes = scratch_bytes,
+           .x_bf16 = bf16_in ? xc_bf16_dev.as<void>() : nullptr},
+          blas, nullptr);
+      ASSERT_TRUE(st.has_value()) << st.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto got = y_dev.Get<float>();
+      for (const std::uint64_t r : {std::uint64_t{0}, kCancelRows - 1}) {
+        for (std::uint64_t col = 0; col < kNOut; ++col) {
+          ASSERT_FLOAT_EQ(got[(r * kNOut) + col], kWantCancel) << "r=" << r << " col=" << col;
+        }
+      }
+
+      if (run_glu) {
+        const Buffer y_glu(kCancelRows * kNOut * sizeof(float));
+        const auto st_glu = decode::RunDequantGemmGlu(
+            {.gate = w_gate->weight(),
+             .gate_first = 0,
+             .up = w_cancel->weight(),
+             .up_first = 0,
+             .outputs = kNOut,
+             .glu = {.kind = ir::GluKind::kSwiGlu},
+             .x = bf16_in ? nullptr : xc_f32_dev.as<float>(),
+             .x_bf16 = bf16_in ? xc_bf16_dev.as<void>() : nullptr,
+             .rows = kCancelRows,
+             .x_stride = kK,
+             .y = y_glu.as<float>(),
+             .y_stride = kNOut,
+             .scratch = scratch.as<void>(),
+             .scratch_bytes = scratch_bytes},
+            nullptr);
+        ASSERT_TRUE(st_glu.has_value()) << st_glu.error();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got_glu = y_glu.Get<float>();
+        for (const std::uint64_t r : {std::uint64_t{0}, kCancelRows - 1}) {
+          for (std::uint64_t col = 0; col < kNOut; ++col) {
+            ASSERT_FLOAT_EQ(got_glu[(r * kNOut) + col], 64.0F * kWantCancel)
+                << "glu r=" << r << " col=" << col;
+          }
+        }
+      }
+    }
+  }
+
+  ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
+}
 }  // namespace
