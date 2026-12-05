@@ -27,16 +27,15 @@ drafter (Mia's list) has pinned approval rows and v1 artifacts since
 ([qwen-modelopt-v1](experiments/m36-numerical-audit/qwen-modelopt-v1.md)).
 Its MLX import (`Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80`, its norms
 and A folded as ModelOpt's) has a pinned serving approval row in `approvals.cc`
-and is admitted for serving (`kSlower`, owner-pass M3.5 closeout exception
-2026-11-29 deferred to M3.7 W1).
+and is D-142 `kQualified` (`17accddb` / `ba5f4c5e`, M3.7).
 
-**M3.7 D-142 Progress (2026-12-02, in progress):** **99 / 101** approved entries
+**M3.7 D-142 Final Status (2026-12-04, complete):** **101 / 101** approved entries
 across all four tables in `src/runtime/approvals.cc` are officially `kQualified`
 under D-142 (interleaved ABBA `>= 1.000×` per phase or within the 1% parity
-bound: 73/75 LLMs & embeddings, 2/2 image, **16/16 encoders**, **8/8 speech**),
-with **2 `kSlower`** and **0 `kUnmeasured`** remaining (up from M3.5 closeout's
+bound: **75/75** LLMs & embeddings, **2/2** image, **16/16** encoders, **8/8** speech),
+with **0 `kSlower`** and **0 `kUnmeasured`** remaining (up from M3.5 closeout's
 87/101 `kQualified`, 9 `kSlower`, 5 `kUnmeasured`):
-- **12 newly qualified in M3.7:**
+- **All 14 remaining entries qualified in M3.7:**
   - `nemotron-3-super-120b-a12b-nvfp4` (`d26015f3` shared Mamba-2 `q16_0` `ssm_state`: `6 faster`, `2 parity`, `0 failing`, `prefill_8k 1.0689×`, `decode_8k 1.0977×`, `c1/c2/c4_decode` `1.1025×`/`1.0704×`/`1.0399×`, walls `1.0867×`/`1.0460×`/`1.0319×`, [report](experiments/m37-roofline/nemotron-nvfp4-requal.md))
   - `nemotron-3.5-lightning-30b-a3b-nvfp4` (`5d7df2d1` cooperative HTTP micro-batch coalesce + balanced Mamba-2 joined-prefill + fused NVFP4 MoE GEMV prequant: `n=3`, `greedy_ok=true`, `7 faster`, `1 parity`, `0 failing`, `prefill_8k 1.0670×`, `decode_8k 1.1148×`, `c1/c2/c4_decode` `1.1277×`/`1.0424×`/`1.0282×`, walls `1.0733×`/`1.0124×` [`parity`]/`1.0186×`, [report](experiments/m37-roofline/nemotron-nvfp4-requal.md))
   - `qwen3.8-flash-next-modelopt` (`5d7df2d1`, `n=4` swap ABBA vs `Mia vLLM (MTP off)`: `8/8 faster`, `0 failing`, `prefill_8k 1.3124×`, `decode_8k 1.1360×`, `c1/c2/c4_decode` `1.1631×`/`1.1072×`/`1.0437×`, walls `1.1494×`/`1.0932×`/`1.0826×`, diagnostic C2/C4 `greedy_ok=false` non-blocking under D-085/D-142, [report](experiments/m37-roofline/qwen38-modelopt-abba-qualify.md))
@@ -47,8 +46,7 @@ with **2 `kSlower`** and **0 `kUnmeasured`** remaining (up from M3.5 closeout's
   - All 4 Gemma-4 QAT vision encoders (`gemma-4-26b-a4b-it-qat-{,google-}vision*`, `gemma-4-31b-it-qat-{,google-}vision*`: `1.6355×–1.6503×` faster than `llama.cpp mtmd`, `mean_cos >= 0.9988`, [report](experiments/m37-roofline/gemma4-qat-encoders-abba-qualify.md))
   - `inkling2-mini-vision-bf16` (`c6fad5d2` shared vision encoder optimizations: `0.6426×` → `1.3700×` faster vs `ink_vision_ref.py`, `1.076×` vs unspiked `15.37 ms`, `mean_cos=0.999305`, [report](experiments/m37-roofline/inkling2-mini-vision-abba-qualify.md))
   - `qwen3.8-flash-next-modelopt-mtp-mia47172` (`2254cef1`, `n=7` swap ABBA vs `Mia vLLM (MTP 3)`: `greedy_ok=true`, `cache_n_violations=0`, `4 faster`, `1 parity`, `0 failing`: `prefill_8k 1.5155×` [`3188.3` vs `2104.8`], `decode_8k 1.2306×` [`44.12` vs `35.98`], `c1_decode 1.1299×`, `c2_decode 1.0144×` [`parity`, 1sLB `0.9913×`], `c4_decode 1.0549×` [`faster`, `88.41` vs `83.88`, 1sLB `1.0344×`, 7/7 blocks won], `c1_wall 1.1282×`, `c4_wall 1.0237×`)
-- **1 remaining `kSlower` entry (in `kApprovals`):**
-  - `qwen3.8-flash-next-mlx` (`66599fd4`..`ef1809ac`: `decode_8k 1.10×`, `c1 1.04×`, `c2 1.09×`, `prefill_8k 0.956×` / raw GPU `3098 tok/s` `+5.1%` vs TensorFold, `c4 0.924×`, 100% deterministic `greedy_ok=true`; Wave 24A optimizing `AffineGroupedVector256Kernel` from `199 GB/s` toward `240+ GB/s`) → **M3.7**
+  - `qwen3.8-flash-next-mlx` (`17accddb` / `ba5f4c5e`, `n=3` swap ABBA vs `TensorFold 0.6.6`: `6 faster`, `2 parity`, `0 failing`, `cache_n_violations=0`, all 8 cells `> 1.03×`: `prefill_8k 1.0349×` [`2930.6` vs `2829.8`, `parity`], `decode_8k 1.1439×` [`43.71` vs `38.21`], `c1/c2/c4_decode` `1.1306×`/`1.1628×`/`1.0527×` [`parity`], walls `1.1165×`/`1.1226×`/`1.0684×`)
 
 Qwen3.8's v0 GGML-experts form has no v1
 import and is no longer served. Qwen-Image-2.1 is served from its v1
@@ -266,7 +264,7 @@ new pin or source change.
 
 ## Summary
 
-**Reconciled `src/runtime/approvals.cc` totals (101 approved entries, M3.7 2026-12-02):** **99 `kQualified`**, **2 `kSlower`**, **0 `kUnmeasured`** — `kApprovals` (LLMs & `embeddinggemma-2`): 75 total (73 `kQualified`, 2 `kSlower`, 0 `kUnmeasured`); `kImageApprovals`: 2 total (2 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`); `kEncoderApprovals`: 16 total (16 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`); `kSpeechApprovals`: 8 total (8 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`).
+**Reconciled `src/runtime/approvals.cc` totals (101 approved entries, M3.7 2026-12-04):** **101 `kQualified`**, **0 `kSlower`**, **0 `kUnmeasured`** — `kApprovals` (LLMs & `embeddinggemma-2`): 75 total (75 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`); `kImageApprovals`: 2 total (2 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`); `kEncoderApprovals`: 16 total (16 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`); `kSpeechApprovals`: 8 total (8 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`).
 
 | Model | Role | Serving | Performance (D-142) | Status | Level |
 | --- | --- | --- | --- | --- | --- |

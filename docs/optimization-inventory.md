@@ -2253,11 +2253,11 @@ from 2,048 tokens, 1.04-1.05x at 512, decode unchanged, +0.25 GiB), mul1 and 3IN
 expert is 4x Gemma's). Limit: the tier's batches are sized for the most heavy experts a call's
 assignments allow (empty ones cost a few launches). Details: [D2f-2e](experiments/m35-d2f2e/README.md).
 
-## M3.7 Hardware-Roofline Optimizations (2026-12-01 – 2026-12-02)
+## M3.7 Hardware-Roofline Optimizations (2026-12-01 – 2026-12-04)
 
-Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](experiments/m35-perf-audit/gb10-roofline-baseline-2026-11-28.md)), the SM functional-unit overlap audit ([gb10-sm-unit-overlap-m37-2026-11-29.md](experiments/m35-perf-audit/gb10-sm-unit-overlap-m37-2026-11-29.md)), and the `ncu` SM pipe-overlap audit ([ncu-sm-pipe-overlap-audit.md](experiments/m37-roofline/ncu-sm-pipe-overlap-audit.md)), 31+ implementation commits have landed across shared components, IR passes, kernels, and runtime scheduling (`d2a3e3c2` through `d05af4b7`), lifting D-142 qualification to **99/101 `kQualified`** (2 `kSlower`, 0 `kUnmeasured`).
+Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](experiments/m35-perf-audit/gb10-roofline-baseline-2026-11-28.md)), the SM functional-unit overlap audit ([gb10-sm-unit-overlap-m37-2026-11-29.md](experiments/m35-perf-audit/gb10-sm-unit-overlap-m37-2026-11-29.md)), and the `ncu` SM pipe-overlap audit ([ncu-sm-pipe-overlap-audit.md](experiments/m37-roofline/ncu-sm-pipe-overlap-audit.md)), M3.7 closed at `HEAD = 6a670582` with **101/101 `kQualified`** (`0 kSlower`, `0 kUnmeasured`) across all four `src/runtime/approvals.cc` tables and audited rooflines across GB10 (`sm_121a`), RTX 3080 Ti (`sm_86`), and RTX 4080 Super (`sm_89`).
 
-### Measured GB10 Wins
+### Measured GB10 Wins (Waves 1–23, 2026-12-01 – 2026-12-02)
 
 | Commit | Workstream | Change | Measured GB10 Result (before → after) |
 | --- | --- | --- | --- |
@@ -2301,3 +2301,58 @@ Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](exp
 5. **Humming Case 3 W4A16 grouped decode (evaluated in `d2a3e3c2` and `75de59bf`):** After wiring the native `scale_atoms` baseline (`d2a3e3c2`), Humming initially won at `M=20..160` (`+25.4%` to `+34.1%`), but `75de59bf`'s 0-SMEM `Nvfp4GroupedVectorKernel<kAtoms, 1..4>` accelerated the native path `1.53×–1.74×` and beat Humming by **`1.10×–1.71×`** at every batch size, flipping all 4 Case 3 `Adopt` points to `Reject` ([m35-humming-screen](experiments/m35-humming-screen/README.md)).
 6. **D-126 `bf16_rows` on `qwen3.8-flash-next-mlx` (evaluated in `7fc8fe00`):** Measured `mean_abs_dnll = 0.116` (`3.3×` over F12 bound); rejected and not applied.
 7. **`PairListJ=128` (1 CTA/SM) for GGUF Q8_1 MoE pairs (evaluated in `0abdf4af`):** Regressed `-0.7%` to `-2.1%` on GB10 ABBA vs `PairListJ=64` (2 CTAs/SM); kept `PairListJ=64`.
+
+### M3.7 Final Roofline & Self-Tuning Summary (`HEAD = 6a670582`, 2026-12-04)
+
+#### Measured Hardware Ceilings & Final Rooflines Across All 3 NVIDIA Architectures
+
+- **GB10 (`sm_121a` — `234.99 GB/s` pure read / `215.29 GB/s` copy, `85.4 TF` BF16-F32):**
+  - **Decode rooflines (`90–98.8%` across all major formats):** `BF16` **`97.9%`**, `FP8` **`95.3%`**, `NVFP4` **`93.6%`**, `EXL3` **`93.3–98.6%`**, `PQ2_0` **`94.0%`**, `Q8_0` **`~96%`**, `Q4_K` **`93.0%`**, `AWQ` **`95.2%`**, `GPTQ` **`95.3%`**, `MXFP8/MXFP4` **`89–92%`**, and `IQ2/IQ3` weight kernels **`93–100%`**.
+  - **Waves 24A–38 prefill, MoE, attention & recurrence wins:**
+    - `gemma-4-e4b-it-q8_0`: **`+11.82%`** PF8K
+    - `ornith-1.5-35b-a3b-q4km`: **`+9.74%`** PF8K / **`+5.0%`** C4
+    - `gemma-4-26b-a4b-nvfp4`: **`+7.30%`** PF2K / **`+6.25%`** PF8K
+    - `qwen3.8-flash-next-ud-iq3xxs`: **`+6.72%`** PF2K / **`+10.34%`** C4
+    - `qwen3.8-flash-next-modelopt`: **`+6.10%`** PF8K
+    - `qwen3.8-flash-next-mlx`: **`101/101 kQualified`** (`0 kSlower`, `0 kUnmeasured`)
+    - `inkling-2-mini`: **`+3.52%`** PF8K
+    - `FA2 K128w`: **35/35** wins + analytical position masks + half-width `F16 Q` / `BF16 O`
+    - `GdnChunkedKernel` & `SsmChunkedKernel`: zero-spill `TileMt`/`TileNp` (`0` local stack spills)
+  - Round 16 audit confirmed genuine diminishing returns (`< ~1–2%` remaining recoverable headroom) with `0` production PDL violations across `13,617` functions.
+
+- **RTX 3080 Ti (`sm_86` — `849.74 GB/s` pure read):**
+  - **Final 6-model scorecard:**
+
+| Model | Prefill (`PF2048`) | Decode `C1` | Decode `C4` | Notes |
+| --- | --- | --- | --- | --- |
+| `qwen35-4b-mlx4` | — | — | **`651.1 tok/s`** | **`+71.1%`** gain |
+| `nemotron-9b-gguf` | — | **`110.9 tok/s`** (`85.1%` BW) | **`349.3 tok/s`** | Saturated GGUF hybrid |
+| `qwen25-7b-awq` | — | **`126.3 tok/s`** (`82.8%` BW) | **`406.7 tok/s`** | Saturated AWQ |
+| `llama31-8b-nvfp4` | — | **`112.8 tok/s`** (`80.0%` BW) | **`348.9 tok/s`** | Software FP4 fallback on `sm_86` |
+| `mistral-7b-gptq` | **`3,892 tok/s`** | — | **`503.9 tok/s`** | GPTQ fast path |
+| `qwen35-4b-fp8` | **`5,358 tok/s`** | — | **`387.1 tok/s`** | FP8 fast path |
+
+- **RTX 4080 Super (`sm_89` — `714.29 GB/s` pure read):**
+  - **Blind Step 1 → Step 2 → Step 3 progression:**
+    - **Step 1 → Step 2:** Core capability-driven auto-adaptation brought `sm_89` online without SKU hardcoding.
+    - **Step 3:** Added `kHwFp8` non-TMA FP8 `m16n8k32` (**`+29.0%`** `PF2048`), GPTQ/NVFP4 GLU fusion, `q8_0` KV (**`+31.4%`** `PF2048`, beating `f16` KV by **`+4.4%`**), and `fp8` KV (**`+52.36%`** `DEC8K C1`).
+  - **Final 6-model scorecard:**
+
+| Model | Prefill (`PF2048`) | Decode `C1` | Decode `C2` | Decode `C4` |
+| --- | --- | --- | --- | --- |
+| `qwen35-4b-fp8` | **`8,542 tok/s`** | — | — | **`433.7 tok/s`** |
+| `llama31-8b-nvfp4` | **`5,821 tok/s`** | **`92.1%`** BW | **`93.6%`** BW | **`89.9%`** BW |
+| `qwen25-7b-awq` | **`5,048 tok/s`** | — | **`95.4%`** BW | **`91.7%`** BW |
+| `mistral-7b-gptq` | **`4,492 tok/s`** | **`86.0%`** BW | — | — |
+| `qwen35-4b-mlx4` | **`7,536 tok/s`** | **`213.3 tok/s`** | — | **`685.4 tok/s`** |
+| `nemotron-9b-gguf` | **`4,043 tok/s`** | **`90.5%`** BW | — | — |
+
+#### Cross-Platform Capability-Gated Dispatch
+
+- All kernel selection, tile sizing, and fallback gating now flow through queried `execution::Feature` / `DeviceCapabilities` flags rather than hardcoded architecture numbers or SKU whitelists outside the single central capability probe.
+- Guarded permanently by the `(rung, priority)` monotonicity unit test and the `ARCH_GATING` lint rule in `tools/llmp_boundaries.py`.
+
+#### Adaptive Lossless Speculative Decoding & Unified Live Self-Tuning
+
+- **Adaptive lossless speculative decoding (`AdaptiveDraftController`):** Dynamic draft-horizon control with overshoot probing beyond `K=5` and `C×K` concurrency/horizon harmonization delivers **`4.500×`** speedup on code/JSON workloads with **`0.0%`** overhead on prose.
+- **Unified live self-tuning:** `RuntimeTuningStore` + expanded `kernel_autotune` unify bounded runtime micro-tuning and device/shape-derived tuning parameters across kernels and architectures.

@@ -244,12 +244,12 @@ TEST(Exl3TrellisSelectionTest, CandidatesFollowRowsRatesShapesAndDevices) {
   EXPECT_TRUE(Names(r, Product(k4, 1, 896, std::uint64_t{1} << 20)).empty());
   EXPECT_TRUE(Names(r, Product(k4, 65537)).empty());
   EXPECT_TRUE(Names(r, Product(k4, 65536, 896, 65536)).empty());
-  // Devices: nothing below sm_80, a reconstruction only on the GB10 (the
-  // packed kernels wherever the build has SASS for the device).
+  // Devices: nothing without kF16Mma (below sm_80); capability-gated dispatch
+  // admits packed and reconstruction paths wherever sm_80+ SASS is built.
   EXPECT_TRUE(Names(r, Product(k4, 1024, 896, 896, 75)).empty());
-  for (const std::string& name : Names(r, Tuned(Product(k4, 1024, 896, 896, 86), tuned))) {
-    EXPECT_EQ(name, "exl3.linear.gemm");
-  }
+  const Strings sm86 = Names(r, Tuned(Product(k4, 1024, 896, 896, 86), tuned));
+  EXPECT_FALSE(sm86.empty());
+  EXPECT_NE(std::ranges::find(sm86, "exl3.linear.gemm"), sm86.end());
   // The multi-GEMM: two trellises of one rate and codebook, one F16 input.
   const std::array two = {Trellis(0, 5), Trellis(1, 5), Dense(2, Encoding::kF16)};
   ex::CapabilityQuery multi = Product(two, 8);
