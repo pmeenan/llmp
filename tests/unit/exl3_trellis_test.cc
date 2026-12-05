@@ -248,8 +248,12 @@ TEST(Exl3TrellisSelectionTest, CandidatesFollowRowsRatesShapesAndDevices) {
   // admits packed and reconstruction paths wherever sm_80+ SASS is built.
   EXPECT_TRUE(Names(r, Product(k4, 1024, 896, 896, 75)).empty());
   const Strings sm86 = Names(r, Tuned(Product(k4, 1024, 896, 896, 86), tuned));
-  EXPECT_FALSE(sm86.empty());
-  EXPECT_NE(std::ranges::find(sm86, "exl3.linear.gemm"), sm86.end());
+  if (exl3::CompiledForDevice(86)) {
+    EXPECT_FALSE(sm86.empty());
+    EXPECT_NE(std::ranges::find(sm86, "exl3.linear.gemm"), sm86.end());
+  } else {
+    EXPECT_TRUE(sm86.empty());
+  }
   // The multi-GEMM: two trellises of one rate and codebook, one F16 input.
   const std::array two = {Trellis(0, 5), Trellis(1, 5), Dense(2, Encoding::kF16)};
   ex::CapabilityQuery multi = Product(two, 8);

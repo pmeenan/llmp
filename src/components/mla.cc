@@ -393,10 +393,12 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const auto enc = KvEncodingOf(d.kv_encoding);
   if (IsLatentCache(d)) {
     if (enc == format::Encoding::kF8E4M3) {
-      if (d.kv_lora_rank % 128 != 0 || d.qk_rope_dim % 8 != 0) {
+      const bool supported_fp8_geom = (d.kv_lora_rank == 512 || d.kv_lora_rank == 256) &&
+                                      (d.qk_rope_dim == 64 || d.qk_rope_dim == 0);
+      if (!supported_fp8_geom) {
         return std::unexpected(
-            "attention.mla: FP8 latent KV cache requires kv_lora_rank % 128 == 0 and qk_rope_dim "
-            "% 8 == 0");
+            "attention.mla: FP8 latent KV cache requires kv_lora_rank in {256, 512} and "
+            "qk_rope_dim in {0, 64}");
       }
       const auto k_cells = model::CellBytes(enc, MlaFp8CellBytes(d.kv_lora_rank, d.qk_rope_dim));
       if (!k_cells) {

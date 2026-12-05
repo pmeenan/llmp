@@ -19000,4 +19000,126 @@ TEST_F(GgmlExtOpsTest, MoeCombineHcPrepAndBf16StreamsMatchF32Reference) {
   ExpectNmse(got_end, want_d, 1e-4, "HcBf16InternalResidualChain");
 }
 
+TEST_F(GgmlExtOpsTest, MulMatIdQCompactHonorsTokenStrideForBf16AndF32) {
+  constexpr std::int64_t kInner = 512;
+  constexpr std::int64_t kRows = 128;
+  constexpr std::int64_t kExperts = 4;
+  constexpr std::int64_t kUsed = 2;
+  constexpr std::int64_t kSlots = 3;
+  constexpr std::int64_t kTokens = 128;
+  constexpr float kSentinel = -123.5F;
+
+  const auto weights = Quantize(GGML_TYPE_Q4_K, kInner, kRows * kExperts, 771);
+  auto* w = Place(ggml_new_tensor_3d(c(), GGML_TYPE_Q4_K, kInner, kRows, kExperts), weights.bytes);
+  auto* input = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kInner, kUsed, kTokens),
+                      Normal(772, static_cast<std::size_t>(kInner * kUsed * kTokens)));
+  std::vector<std::int32_t> ids;
+  ids.reserve(static_cast<std::size_t>(kUsed * kTokens));
+  for (std::int64_t t = 0; t < kTokens; ++t) {
+    ids.push_back(static_cast<std::int32_t>(t % kExperts));
+    ids.push_back(static_cast<std::int32_t>((t + 1) % kExperts));
+  }
+  auto* route = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids);
+
+  // Reference tightly-packed F32 result via MulMatQ.
+  auto* ref_prod = Place(ggml_mul_mat_id(c(), w, input, route));
+  Launched(kg::MulMatQ(launch(), ref_prod), "MulMatIdQ ref");
+  const auto want = Download(ref_prod);
+
+  // 1. BF16 MulMatIdQCompact with padded token stride (nb[2] = kSlots * nb[1], kSlots > kUsed).
+  {
+    const ggml_bf16_t sentinel_bf16 = ggml_fp32_to_bf16(kSentinel);
+    std::vector<ggml_bf16_t> init(static_cast<std::size_t>(kRows * kSlots * kTokens),
+                                  sentinel_bf16);
+    auto* backing = Place(ggml_new_tensor_3d(c(), GGML_TYPE_BF16, kRows, kSlots, kTokens), init);
+    auto* prod = ggml_mul_mat_id(c(), w, input, route);
+    prod->type = GGML_TYPE_BF16;
+    prod->nb[0] = sizeof(ggml_bf16_t);
+    prod->nb[1] = static_cast<std::size_t>(kRows) * sizeof(ggml_bf16_t);
+    prod->nb[2] = static_cast<std::size_t>(kSlots) * prod->nb[1];
+    prod->nb[3] = static_cast<std::size_t>(kTokens) * prod->nb[2];
+    kg::TensorArena::Bind(prod, reinterpret_cast<std::uintptr_t>(backing->data));
+
+    ASSERT_TRUE(kg::CheckMulMatIdQCompact(prod).has_value());
+    Launched(kg::MulMatIdQCompact(launch(), prod), "MulMatIdQCompact BF16 strided");
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<ggml_bf16_t> raw(init.size());
+    ASSERT_EQ(cudaMemcpy(raw.data(), backing->data, raw.size() * sizeof(ggml_bf16_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    std::vector<float> active_got;
+    active_got.reserve(want.size());
+    for (std::int64_t t = 0; t < kTokens; ++t) {
+      for (std::int64_t s = 0; s < kUsed; ++s) {
+        for (std::int64_t r = 0; r < kRows; ++r) {
+          const std::size_t idx = static_cast<std::size_t>(((t * kSlots) + s) * kRows + r);
+          active_got.push_back(ggml_bf16_to_fp32(raw[idx]));
+        }
+      }
+      // Padding slot (s == kUsed) must remain bit-exact sentinel.
+      for (std::int64_t r = 0; r < kRows; ++r) {
+        const std::size_t idx = static_cast<std::size_t>(((t * kSlots) + kUsed) * kRows + r);
+        EXPECT_EQ(raw[idx].bits, sentinel_bf16.bits) << "token=" << t << " row=" << r;
+      }
+    }
+    ExpectNmse(active_got, std::vector<double>(want.begin(), want.end()), 1e-4,
+               "MulMatIdQCompact BF16 strided");
+  }
+
+  // 2. F32 MulMatIdQCompact with padded token stride (nb[2] = kSlots * nb[1]).
+  {
+    std::vector<float> init(static_cast<std::size_t>(kRows * kSlots * kTokens), kSentinel);
+    auto* backing = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kRows, kSlots, kTokens), init);
+    auto* prod = ggml_mul_mat_id(c(), w, input, route);
+    prod->nb[2] = static_cast<std::size_t>(kSlots) * prod->nb[1];
+    prod->nb[3] = static_cast<std::size_t>(kTokens) * prod->nb[2];
+    kg::TensorArena::Bind(prod, reinterpret_cast<std::uintptr_t>(backing->data));
+
+    ASSERT_TRUE(kg::CheckMulMatIdQCompact(prod).has_value());
+    Launched(kg::MulMatIdQCompact(launch(), prod), "MulMatIdQCompact F32 strided");
+    const auto raw = Download(backing);
+    std::vector<float> active_got;
+    active_got.reserve(want.size());
+    for (std::int64_t t = 0; t < kTokens; ++t) {
+      for (std::int64_t s = 0; s < kUsed; ++s) {
+        for (std::int64_t r = 0; r < kRows; ++r) {
+          const std::size_t idx = static_cast<std::size_t>(((t * kSlots) + s) * kRows + r);
+          active_got.push_back(raw[idx]);
+        }
+      }
+      for (std::int64_t r = 0; r < kRows; ++r) {
+        const std::size_t idx = static_cast<std::size_t>(((t * kSlots) + kUsed) * kRows + r);
+        EXPECT_EQ(raw[idx], kSentinel) << "token=" << t << " row=" << r;
+      }
+    }
+    ExpectNmse(active_got, std::vector<double>(want.begin(), want.end()), 1e-10,
+               "MulMatIdQCompact F32 strided");
+  }
+}
+
+TEST_F(GgmlExtOpsTest, CheckMulMatQAddRejectsOverflowingElementSpan) {
+  auto* w = ggml_new_tensor_2d(c(), GGML_TYPE_Q4_K, 512, 128);
+  auto* x = ggml_new_tensor_2d(c(), GGML_TYPE_F32, 512, 4);
+  auto* prod = ggml_mul_mat(c(), w, x);
+  auto* res = ggml_new_tensor_2d(c(), GGML_TYPE_F32, 128, 4);
+  auto* add = ggml_add(c(), prod, res);
+
+  // Give each tensor a distinct non-overlapping fake aligned pointer.
+  w->data = reinterpret_cast<void*>(0x100000ULL);
+  x->data = reinterpret_cast<void*>(0x200000ULL);
+  prod->data = reinterpret_cast<void*>(0x300000ULL);
+  res->data = reinterpret_cast<void*>(0x400000ULL);
+  add->data = reinterpret_cast<void*>(0x500000ULL);
+
+  // Baseline contiguous residual/add passes.
+  ASSERT_TRUE(kg::CheckMulMatQAdd(prod, add).has_value());
+
+  // Inflate residual->nb[1] so individual stride <= INT32_MAX (1<<30 elements),
+  // but full span 3 * (1<<30) + 127 > INT32_MAX: CheckMulMatQAdd must reject it!
+  res->nb[1] = (std::size_t{1} << 30) * sizeof(float);
+  res->nb[2] = res->nb[1];
+  res->nb[3] = res->nb[1];
+  EXPECT_FALSE(kg::CheckMulMatQAdd(prod, add).has_value());
+}
+
 }  // namespace

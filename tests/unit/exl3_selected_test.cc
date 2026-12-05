@@ -2422,4 +2422,60 @@ TEST(Exl3SelectedTest, HeavyL2SlabAndGroupedBf16Output) {
   }
 }
 
+TEST(Exl3SelectedTest, HalfBitMul1GemvBindsAndRuns) {
+  auto gemv_cap = ex::QueryGemvCapacity(0);
+  ASSERT_TRUE(gemv_cap.has_value()) << gemv_cap.error();
+  auto packed_cap = ex::QueryPackedCapacity(0);
+  ASSERT_TRUE(packed_cap.has_value()) << packed_cap.error();
+  auto source = ex::SelectedSource(ex::FrozenCache::k40G, *gemv_cap, *packed_cap, /*generic=*/true);
+  ASSERT_TRUE(source.has_value()) << source.error();
+  const auto declarations = (*source)->Implementations();
+  const auto implementation = std::ranges::find(declarations, "exl3.device.linear.gemv",
+                                                &llmp::execution::Implementation::name);
+  ASSERT_NE(implementation, declarations.end());
+
+  auto arena = kg::TensorArena::Create(16).value();
+  // 1.5-bpw (bits=1, half_bit=true) Mul1 decode at a GEMV-eligible wide matrix
+  // (n >= 4096): previously failed Bind because GemvCoresident omitted half_bit
+  // and queried unavailable integer 1-bpw Mul1.
+  constexpr int kK = 1024;
+  constexpr int kN = 8192;
+  auto product = Make(arena.context(), 1, kK, kN, Encoding::kF16, /*bits=*/1,
+                      fmt::Codebook::kMul1, /*half_bit=*/true);
+  auto call = (*source)->Lower(*implementation, product.node, product.inputs, product.output);
+  ASSERT_TRUE(call) << llmp::test_support::Failed(call)->detail;
+
+  auto free = [](void* pointer) { EXPECT_EQ(cudaFree(pointer), cudaSuccess); };
+  std::vector<std::unique_ptr<void, decltype(free)>> allocations;
+  const auto allocate = [&](std::uint64_t bytes) {
+    void* pointer = nullptr;
+    EXPECT_EQ(cudaMalloc(&pointer, std::max<std::uint64_t>(bytes, 16)), cudaSuccess);
+    EXPECT_EQ(cudaMemset(pointer, 0, std::max<std::uint64_t>(bytes, 16)), cudaSuccess);
+    allocations.emplace_back(pointer, free);
+    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
+  };
+  kg::TensorOf(product.inputs[1].tensor)->data =
+      reinterpret_cast<void*>(allocate(kK * sizeof(ggml_fp16_t)));
+  kg::TensorOf(product.output.tensor)->data =
+      reinterpret_cast<void*>(allocate(kN * sizeof(ggml_fp16_t)));
+  for (auto& part : product.inputs[0].parts) {
+    kg::TensorOf(part.tensor)->data =
+        reinterpret_cast<void*>(allocate(ggml_nbytes(kg::TensorOf(part.tensor))));
+  }
+  const auto needed = (*call)->scratch_bytes();
+  const auto scratch = allocate(needed);
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  auto launch = (*source)->Launch(
+      0, *execution, stream,
+      {.base = allocate((*source)->persistent_bytes()), .bytes = (*source)->persistent_bytes()});
+  ASSERT_TRUE(launch);
+  auto bound = (*call)->Bind(*implementation, **launch, {.base = scratch, .bytes = needed});
+  ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
+  const auto submission = execution->Submission(stream).value();
+  const auto ran = (*bound)->Run(submission);
+  ASSERT_TRUE(ran) << ran.error().detail;
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
 }  // namespace

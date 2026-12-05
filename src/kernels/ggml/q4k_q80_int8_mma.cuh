@@ -23,8 +23,12 @@ bool CanUseQ4KQ80Int8Mma(int device_cc, const mmq_args& args, bool dst_bf16 = fa
 
 // Launches the pipelined INT8 MMA kernel for Q2_K, Q3_K, Q4_K, Q5_K,
 // Q6_K, Q8_0, IQ4_NL, or IQ4_XS. When `dst_bf16` is true (routed-MoE down),
-// `args.dst` points to a BF16 buffer with element strides.
-cudaError_t LaunchQ4KQ80Int8Mma(const mmq_args& args, cudaStream_t stream, bool dst_bf16 = false);
+// `args.dst` points to a BF16 buffer with element strides. When `dst_used > 0`
+// on a routed-MoE launch (`args.ids_dst != nullptr`) whose token stride
+// `args.stride_channel_dst` exceeds `dst_used * args.nrows_dst`, each flat
+// `token * dst_used + slot` index is mapped to its strided token offset.
+cudaError_t LaunchQ4KQ80Int8Mma(const mmq_args& args, cudaStream_t stream, bool dst_bf16 = false,
+                                int dst_used = 0);
 
 // Launches the routed-MoE pair-GLU up kernel: computes `up`, reads precomputed
 // F32 `gate`, applies `glu_op(gate, up, limit)`, and writes either F32 `dst`

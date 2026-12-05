@@ -158,6 +158,25 @@ std::expected<void, KernelFailure> CheckFlashAttnMlaFp8(const ggml_tensor* node)
       k->nb[1] != expected_cell_bytes || !Packed(node) || !Aligned(node, 8)) {
     return Rejected("FP8 MLA attention operand alignment or split-precision stride unsupported");
   }
+  if (k->view_src == nullptr) {
+    return Rejected("FP8 MLA attention requires K to be a view over a split-precision cache");
+  }
+  const ggml_tensor* k_root = k->view_src;
+  std::uint64_t k_offs = k->view_offs;
+  while (k_root->view_src != nullptr) {
+    if (k_offs > std::numeric_limits<std::uint64_t>::max() - k_root->view_offs) {
+      return Rejected("FP8 MLA attention view offset overflow");
+    }
+    k_offs += k_root->view_offs;
+    k_root = k_root->view_src;
+  }
+  const auto k_cells = static_cast<std::uint64_t>(k->ne[1]);
+  if (k_root->type != GGML_TYPE_I8 || !ggml_is_contiguous(k_root) || k_offs % 16 != 0 ||
+      k_cells > std::numeric_limits<std::uint64_t>::max() / expected_cell_bytes ||
+      k_offs > std::numeric_limits<std::uint64_t>::max() - (k_cells * expected_cell_bytes) ||
+      k_offs + (k_cells * expected_cell_bytes) > ggml_nbytes(k_root)) {
+    return Rejected("FP8 MLA attention backing cache does not cover full split-precision cells");
+  }
   if (!AllCurrent({node, q, k, v, mask}) || Overlap(node, q) || Overlap(node, k) ||
       Overlap(node, mask)) {
     return Rejected("FP8 MLA attention operand stale or overlapping");
@@ -260,6 +279,24 @@ std::expected<void, KernelFailure> CheckMlaKvDecodeFp8F16(const ggml_tensor* nod
       (kd == 256 && cell_stride == MlaFp8CellBytes(256, 0));
   if (!valid_geom || src->nb[0] != 1 || cells == 0 || cells > static_cast<std::uint64_t>(kInt32Max)) {
     return Rejected("MLA FP8 KV decode unsupported cell geometry or stride");
+  }
+  if (src->view_src == nullptr) {
+    return Rejected("MLA FP8 KV decode requires a view over a split-precision cache buffer");
+  }
+  const ggml_tensor* root = src->view_src;
+  std::uint64_t total_offs = src->view_offs;
+  while (root->view_src != nullptr) {
+    if (total_offs > std::numeric_limits<std::uint64_t>::max() - root->view_offs) {
+      return Rejected("MLA FP8 KV decode view offset overflow");
+    }
+    total_offs += root->view_offs;
+    root = root->view_src;
+  }
+  if (root->type != GGML_TYPE_I8 || !ggml_is_contiguous(root) || total_offs % 16 != 0 ||
+      cells > std::numeric_limits<std::uint64_t>::max() / cell_stride ||
+      total_offs > std::numeric_limits<std::uint64_t>::max() - (cells * cell_stride) ||
+      total_offs + (cells * cell_stride) > ggml_nbytes(root)) {
+    return Rejected("MLA FP8 KV decode backing buffer does not cover full split-precision cells");
   }
   if (!Aligned(src, 16) || !Aligned(dst, 4) || !AllCurrent({src, dst, node}) || Overlap(dst, src)) {
     return Rejected("MLA FP8 KV decode alignment, currency, or overlap check failed");

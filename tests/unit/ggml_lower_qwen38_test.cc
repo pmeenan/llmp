@@ -5225,4 +5225,73 @@ TEST(GgmlLowerQwen38Test, HcBf16ResidualCompactionGatedAndRespectsBoundaries) {
     EXPECT_FALSE(std::ranges::contains(impls, kg::kHcPrepBf16Name));
     EXPECT_FALSE(std::ranges::contains(impls, kg::kHcPrepBf16InName));
   }
+
+  // Per-site scoping: two independent eligible HC chains in one graph, where only the first
+  // carries a qualified hc_bf16_residual Applied entry; the second must remain F32.
+  {
+    ir::Builder b;
+    const auto x0a = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, hc, rows})));
+    const auto x0b = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, hc, rows})));
+    const auto norm = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width * hc})));
+    const auto inject =
+        b.Input(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({width * hc, hc})));
+    const auto out0 = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, rows})));
+    const auto out1 = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, rows})));
+    const auto log0 = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({hc, rows})));
+    const std::array enc3{llmp::format::Encoding::kBF16, llmp::format::Encoding::kF32,
+                          llmp::format::Encoding::kF32};
+    const ir::HcNormPostParams hp{.eps = 1e-6F, .streams = hc};
+    const auto p0a = b.Fused(ir::FusedKind::kHcPrep, std::array{x0a, norm, inject, out0, log0}, hp, enc3);
+    const auto p1a =
+        b.Fused(ir::FusedKind::kHcPrep, std::array{p0a[2], norm, inject, out1, p0a[1]}, hp, enc3);
+    const auto p0b = b.Fused(ir::FusedKind::kHcPrep, std::array{x0b, norm, inject, out0, log0}, hp, enc3);
+    const auto p1b =
+        b.Fused(ir::FusedKind::kHcPrep, std::array{p0b[2], norm, inject, out1, p0b[1]}, hp, enc3);
+    b.Output(p1a[0]);
+    b.Output(p1a[1]);
+    b.Output(p1a[2]);
+    b.Output(p1b[0]);
+    b.Output(p1b[1]);
+    b.Output(p1b[2]);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    co::StepGraph step{.graph = std::move(*graph), .inputs = {}, .weights = {}, .state = {}};
+    std::vector<ir::TensorId> staged{x0a, x0b, norm, inject, out0, out1, log0};
+    for (const auto t : staged) step.inputs.push_back({.tensor = t, .kind = co::InputKind::kFeatures});
+    pl::Policy policy{};
+    policy.numerical_candidates = {pl::NumericalChange::kBf16ResidualCarry};
+    pl::Canonicalize(policy);
+    auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy,
+                         {.staged = staged,
+                          .written = &kg::WrittenBytes,
+                          .within = &kg::WithinRoot,
+                          .shape = &shape});
+    ASSERT_TRUE(plan) << llmp::test_support::Failed(plan, &pl::PlanFailure::detail).value_or("");
+
+    // Keep only the first hc_bf16_residual Applied entry; drop the second.
+    int seen_hc_applied = 0;
+    std::erase_if(plan->applied, [&](const pl::Applied& a) {
+      if (a.pattern == "hc_bf16_residual") {
+        return (++seen_hc_applied) > 1;
+      }
+      return false;
+    });
+    ASSERT_EQ(seen_hc_applied, 2);
+
+    const kn::Addresses addresses{};
+    auto lowered = kg::LowerStep({*plan, step, shape, addresses}, registry, Device());
+    ASSERT_TRUE(lowered)
+        << llmp::test_support::Failed(lowered, &kg::KernelFailure::detail).value_or("");
+    int bf16_out = 0;
+    int bf16_in = 0;
+    int plain_f32 = 0;
+    for (const auto& st : lowered->plan.steps) {
+      if (st.implementation == kg::kHcPrepBf16OutName) ++bf16_out;
+      if (st.implementation == kg::kHcPrepBf16InName) ++bf16_in;
+      if (st.implementation == kg::kHcPrepName) ++plain_f32;
+    }
+    EXPECT_EQ(bf16_out, 1);
+    EXPECT_EQ(bf16_in, 1);
+    EXPECT_EQ(plain_f32, 2);
+  }
 }

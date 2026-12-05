@@ -573,7 +573,23 @@ __device__ __forceinline__ void WriteEpilogue(
   }
 }
 
+__device__ __forceinline__ int32_t MapIdsDstCol(int32_t flat, int dst_used, int dst_slots) {
+  if (dst_used > 0 && dst_slots > dst_used) {
+    return (flat / dst_used) * dst_slots + (flat % dst_used);
+  }
+  return flat;
+}
+
 #endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+inline int IdsDstSlotsOf(const mmq_args& args, int dst_used) {
+  if (dst_used > 0 && args.nrows_dst > 0 &&
+      args.stride_channel_dst > args.nrows_dst * static_cast<int64_t>(dst_used) &&
+      args.stride_channel_dst % args.nrows_dst == 0) {
+    return static_cast<int>(args.stride_channel_dst / args.nrows_dst);
+  }
+  return 0;
+}
 
 
 inline int64_t TotalXBytes(const mmq_args& args, int blocks_per_row, int block_bytes) {
@@ -585,22 +601,28 @@ inline int64_t TotalXBytes(const mmq_args& args, int blocks_per_row, int block_b
 
 cudaError_t LaunchQ2KInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                              const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                             void* q8_dst, int q8_dst_layout, bool dst_bf16, cudaStream_t stream);
+                             void* q8_dst, int q8_dst_layout, bool dst_bf16, int dst_used,
+                             cudaStream_t stream);
 cudaError_t LaunchQ3KInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                              const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                             void* q8_dst, int q8_dst_layout, bool dst_bf16, cudaStream_t stream);
+                             void* q8_dst, int q8_dst_layout, bool dst_bf16, int dst_used,
+                             cudaStream_t stream);
 cudaError_t LaunchQ5KInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                              const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                             void* q8_dst, int q8_dst_layout, bool dst_bf16, cudaStream_t stream);
+                             void* q8_dst, int q8_dst_layout, bool dst_bf16, int dst_used,
+                             cudaStream_t stream);
 cudaError_t LaunchQ6KInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                              const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                             void* q8_dst, int q8_dst_layout, bool dst_bf16, cudaStream_t stream);
+                             void* q8_dst, int q8_dst_layout, bool dst_bf16, int dst_used,
+                             cudaStream_t stream);
 cudaError_t LaunchIq4XsInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                                const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                               void* q8_dst, int q8_dst_layout, bool dst_bf16, cudaStream_t stream);
+                               void* q8_dst, int q8_dst_layout, bool dst_bf16, int dst_used,
+                               cudaStream_t stream);
 cudaError_t LaunchIq4NlInt8Mma(const mmq_args& args, bool has_ids, bool has_gate,
                                const float* gate_f32, ggml_glu_op glu_op, float glu_limit,
-                               void* q8_dst, int q8_dst_layout, bool dst_bf16, cudaStream_t stream);
+                               void* q8_dst, int q8_dst_layout, bool dst_bf16, int dst_used,
+                               cudaStream_t stream);
 
 }  // namespace llmp::kernels::ggml::int8_mma_detail
 

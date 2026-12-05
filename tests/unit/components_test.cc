@@ -5854,6 +5854,31 @@ TEST(ComponentsTest, MlaCacheStrategySelection) {
     ASSERT_FALSE(in_bad_v.has_value());
     EXPECT_NE(in_bad_v.error().find("invalid KV cache geometry"), std::string::npos);
   }
+
+  // 7. FP8 latent KV cache admits only geometries the FP8-to-F16 decoder can unpack
+  //    (kv_lora_rank in {256, 512}, qk_rope_dim in {0, 64}).
+  {
+    const auto make_fp8_latent = [&](std::int64_t kv_lora, std::int64_t rope) {
+      return MakeInstance(
+          C("attention.mla",
+            {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)),
+             P("q_lora_rank", I(16)), P("kv_lora_rank", I(kv_lora)),
+             P("qk_nope_dim", I(16)), P("qk_rope_dim", I(rope)), P("v_dim", I(16)),
+             P("cache", N("latent")), P("kv_encoding", N("fp8"))}),
+          kFacts, Site::kLayer, 0, 1);
+    };
+    for (const auto [kv_lora, rope] :
+         {std::pair{512, 64}, std::pair{256, 64}, std::pair{512, 0}, std::pair{256, 0}}) {
+      auto ok = make_fp8_latent(kv_lora, rope);
+      EXPECT_TRUE(ok.has_value()) << kv_lora << "/" << rope << ": " << ok.error();
+    }
+    for (const auto [kv_lora, rope] :
+         {std::pair{128, 64}, std::pair{384, 64}, std::pair{512, 32}, std::pair{256, 128}}) {
+      auto bad = make_fp8_latent(kv_lora, rope);
+      ASSERT_FALSE(bad.has_value()) << "unexpectedly accepted " << kv_lora << "/" << rope;
+      EXPECT_NE(bad.error().find("kv_lora_rank in {256, 512}"), std::string::npos) << bad.error();
+    }
+  }
 }
 
 TEST(ComponentsTest, Mamba2MultiGroupUsesContiguousHeadGroupAssignment) {

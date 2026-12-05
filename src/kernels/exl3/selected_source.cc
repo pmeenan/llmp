@@ -1052,9 +1052,9 @@ class Call final : public SelectedCall {
       if (kind == Kind::kGemv) {
         bound->gemv = gemv;
         if (gemv_device_arch != 0) {
-          auto narrow = runtime.launch->GemvCoresident(codebook, bits, output, rows, 0);
+          auto narrow = runtime.launch->GemvCoresident(codebook, bits, output, rows, 0, half_bit);
           if (!narrow) return std::unexpected(Convert(narrow.error()));
-          auto wide = runtime.launch->GemvCoresident(codebook, bits, output, rows, 1);
+          auto wide = runtime.launch->GemvCoresident(codebook, bits, output, rows, 1, half_bit);
           if (!wide) return std::unexpected(Convert(wide.error()));
           const auto actual = DeviceGemvPlan(
               gemv_device_arch, codebook, rows, k, n, bits, *narrow, *wide, half_bit,
@@ -1067,7 +1067,8 @@ class Call final : public SelectedCall {
           if (!*actual || (*actual)->config != gemv.config || (*actual)->blocks != gemv.blocks)
             return Reject("EXL3 GEMV selection differs from the queried occupancy facts");
         }
-        auto resident = runtime.launch->GemvCoresident(codebook, bits, output, rows, gemv.config);
+        auto resident =
+            runtime.launch->GemvCoresident(codebook, bits, output, rows, gemv.config, half_bit);
         if (!resident) return std::unexpected(Convert(resident.error()));
         if (auto checked = CheckGemv(bound->linear, gemv, *resident, runtime.launch->locks());
             !checked)

@@ -923,7 +923,7 @@ __global__ void FlashAttnVecFp8Kernel(const __grid_constant__ FlashAttnFp8Args a
 
     if (a.splits == 1) {
       const float inv_l = g_l > 0.0F ? (1.0F / g_l) : 0.0F;
-      float* dst = a.out + (row * a.heads + head) * D;
+      float* dst = a.out + (std::uint64_t{row} * a.heads + head) * D;
 #pragma unroll
       for (int i = 0; i < kElemsPerLane; ++i) {
         const int d = lane * kElemsPerLane + i;

@@ -2227,4 +2227,82 @@ TEST_F(KvQuantTest, FlashAttnMlaDecodeKGroups4MatchesReference) {
   }
 }
 
+TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
+  namespace ex = llmp::execution;
+  namespace fmt = llmp::format;
+  auto reg = ex::Registry::Create(kg::Implementations());
+  ASSERT_TRUE(reg.has_value()) << reg.error().detail;
+
+  constexpr std::uint64_t kKd = 576;
+  constexpr std::uint64_t kCell = kg::MlaFp8CellBytes(512, 64);
+  constexpr std::uint64_t kCells = 2;
+
+  const auto run_query = [&](ex::OperandSource source, bool is_view) {
+    const std::array<ex::OperandFormat, 2> ops{
+        ex::OperandFormat{
+            .operand = 0,
+            .encoding = fmt::Encoding::kF8E4M3,
+            .layout = fmt::Layout::kDense,
+            .binding = {.source = source},
+            .ne = {kKd, kCells, 1, 1},
+            .memory = ex::OperandMemory{.nb = {1, kCell, kCell * kCells, kCell * kCells},
+                                        .view_offset = 0,
+                                        .root_alignment = 16,
+                                        .is_view = is_view ? 1U : 0U},
+        },
+        ex::OperandFormat{
+            .operand = ex::kOutputOperand,
+            .encoding = fmt::Encoding::kF16,
+            .layout = fmt::Layout::kDense,
+            .ne = {kKd, kCells, 1, 1},
+        },
+    };
+    ex::CapabilityQuery q;
+    q.op = ir::Primitive(ir::Op::kConvert);
+    q.operands = ops;
+    q.arch = 121;
+    q.features = ex::FeaturesForArch(121);
+    std::vector<std::string_view> names;
+    for (const auto id : ex::Candidates(*reg, q)) names.push_back(reg->at(id).name);
+    return names;
+  };
+
+  // Ordinary padded FP8 view (non-state) or non-view must NOT route to llmp.mla.kv_decode_fp8_f16.
+  const auto plain_view = run_query(ex::OperandSource::kOther, /*is_view=*/true);
+  EXPECT_FALSE(std::ranges::contains(plain_view, kg::kMlaKvDecodeFp8F16Name));
+  const auto unknown_view = run_query(ex::OperandSource::kUnknown, /*is_view=*/true);
+  EXPECT_FALSE(std::ranges::contains(unknown_view, kg::kMlaKvDecodeFp8F16Name));
+  const auto non_view_state = run_query(ex::OperandSource::kState, /*is_view=*/false);
+  EXPECT_FALSE(std::ranges::contains(non_view_state, kg::kMlaKvDecodeFp8F16Name));
+
+  // State view with explicit split-precision cell layout IS accepted.
+  const auto mla_state_view = run_query(ex::OperandSource::kState, /*is_view=*/true);
+  EXPECT_TRUE(std::ranges::contains(mla_state_view, kg::kMlaKvDecodeFp8F16Name));
+
+  // Runtime check rejects a 2-row padded FP8 view whose backing buffer ends right after row 1's
+  // 576 values (1232 B < 2 * 656 B), preventing OOB reads into missing RoPE/scale tails.
+  auto* short_buf = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kCell + kKd)),
+                          std::vector<std::byte>(N(kCell + kKd), std::byte{0}));
+  auto* short_view = ggml_view_2d(c(), short_buf, static_cast<std::int64_t>(kKd),
+                                  static_cast<std::int64_t>(kCells), kCell, 0);
+  TensorArena::Bind(short_view, reinterpret_cast<std::uintptr_t>(short_buf->data));
+  auto* dst = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kKd),
+                                       static_cast<std::int64_t>(kCells)),
+                    std::vector<ggml_fp16_t>(N(kKd * kCells), ggml_fp32_to_fp16(0)));
+  auto* short_cpy = ggml_cpy(c(), short_view, dst);
+  TensorArena::Bind(short_cpy, reinterpret_cast<std::uintptr_t>(dst->data));
+  EXPECT_FALSE(kg::CheckMlaKvDecodeFp8F16(short_cpy).has_value());
+
+  // Runtime check also rejects a non-view tensor with manually inflated nb[1].
+  auto* raw_src = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kKd),
+                                           static_cast<std::int64_t>(kCells)),
+                        std::vector<std::byte>(N(kKd * kCells), std::byte{0}));
+  raw_src->nb[1] = kCell;
+  raw_src->nb[2] = kCell * kCells;
+  raw_src->nb[3] = kCell * kCells;
+  auto* raw_cpy = ggml_cpy(c(), raw_src, dst);
+  TensorArena::Bind(raw_cpy, reinterpret_cast<std::uintptr_t>(dst->data));
+  EXPECT_FALSE(kg::CheckMlaKvDecodeFp8F16(raw_cpy).has_value());
+}
+
 }  // namespace

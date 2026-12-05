@@ -7831,14 +7831,30 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
   // Compact internal 4-stream HC residual buffers between HcPrep /
   // MoeCombineHcPrep / MoeCombineHc / HcCombine steps from F32 to BF16
   // (halving hc_state DRAM traffic while keeping all arithmetic F32 and
-  // leaving graph outputs / external readers in F32), gated on D-126
-  // kBf16ResidualCarry qualification.
-  const bool hc_bf16_residual_qualified = std::ranges::any_of(
-      plan_.applied, [](const planner::Applied& a) {
-        return a.pattern == "hc_bf16_residual" &&
-               a.numerical_change == planner::NumericalChange::kBf16ResidualCarry;
-      });
-  if (hc_bf16_residual_qualified) {
+  // leaving graph outputs / external readers in F32), gated per site on
+  // D-126 kBf16ResidualCarry qualification.
+  std::set<const ggml_tensor*> qualified_hc_roots;
+  for (const planner::Applied& a : plan_.applied) {
+    if (a.pattern != "hc_bf16_residual" ||
+        a.numerical_change != planner::NumericalChange::kBf16ResidualCarry) {
+      continue;
+    }
+    for (const NodeId made : a.made) {
+      if (!made.valid() || made.v >= p_.nodes().size()) continue;
+      const ir::Node& n = p_.node(made);
+      TensorId residual_tid{};
+      if (n.key == ir::Fused(FusedKind::kHcPrep) && n.nout >= 3 && n.out[2].valid()) {
+        residual_tid = n.out[2];
+      } else if (n.key == ir::Fused(FusedKind::kHcNorm) && n.nsrc >= 1 && n.src[0].valid()) {
+        residual_tid = n.src[0];
+      }
+      if (!residual_tid.valid() || residual_tid.v >= made_.size()) continue;
+      if (const ggml_tensor* t = made_[residual_tid.v]; t != nullptr) {
+        qualified_hc_roots.insert(storage(t));
+      }
+    }
+  }
+  if (!qualified_hc_roots.empty()) {
     const auto view_offset_from_root = [](const ggml_tensor* t) {
       std::size_t off = 0;
       while (t != nullptr && t->view_src != nullptr) {
@@ -7870,7 +7886,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       } else if (st.implementation == kMoeCombineHcPrepName && st.nodes.size() == 2) {
         prep = st.nodes[1];
       }
-      if (prep != nullptr && LlmpOpInt(prep, 3) == 1 && HcPrepFastEligible(prep)) {
+      if (prep != nullptr && qualified_hc_roots.contains(prep) && LlmpOpInt(prep, 3) == 1 &&
+          HcPrepFastEligible(prep)) {
         hc_edges.emplace(prep, HcEdge{.producer_step = si,
                                       .streams_end = hc_streams_end_offset(prep),
                                       .consumer_steps = {},
@@ -7882,7 +7899,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         } else if (st.implementation == kMoeCombineHcName && st.nodes.size() == 2) {
           hc_comb = st.nodes[1];
         }
-        if (hc_comb != nullptr && hc_comb->src[0] != nullptr && hc_comb->src[0]->ne[1] == 4 &&
+        if (hc_comb != nullptr && qualified_hc_roots.contains(hc_comb) &&
+            hc_comb->src[0] != nullptr && hc_comb->src[0]->ne[1] == 4 &&
             hc_comb->src[0]->ne[0] > 0 && hc_comb->src[0]->ne[0] <= 4096 &&
             (hc_comb->src[0]->ne[0] % 4) == 0 && hc_comb->src[0]->ne[2] <= 65535) {
           hc_edges.emplace(hc_comb, HcEdge{.producer_step = si,

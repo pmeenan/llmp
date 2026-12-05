@@ -6718,7 +6718,11 @@ bool AcceptsMlaFp8Attention(const ex::CapabilityQuery& q) {
   const std::uint64_t head = wide ? 576 : 320;
   const std::uint64_t width = wide ? 512 : 256;
   const std::uint64_t cell_bytes = MlaFp8CellBytes(width, head - width);
-  if (!key->memory || !value->memory || !key->memory->is_view || !value->memory->is_view ||
+  if (key->binding.source != ex::OperandSource::kState ||
+      value->binding.source != ex::OperandSource::kState || !key->memory || !value->memory ||
+      !key->memory->is_view || !value->memory->is_view ||
+      key->memory->view_offset % 16 != 0 ||
+      (key->memory->root_alignment != 0 && key->memory->root_alignment % 16 != 0) ||
       key->memory->nb[1] != value->memory->nb[1] ||
       key->memory->view_offset != value->memory->view_offset || key->memory->nb[1] != cell_bytes)
     return false;
@@ -6745,7 +6749,11 @@ bool AcceptsFp8KvDecode(const ex::CapabilityQuery& q) {
 bool AcceptsMlaFp8KvDecode(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
   const auto* src = Operand(q, 0);
-  if (!src || !src->memory || src->memory->nb[0] != 1 || src->ne[3] != 1) return false;
+  if (!src || src->binding.source != ex::OperandSource::kState || !src->memory ||
+      !src->memory->is_view || src->memory->nb[0] != 1 || src->ne[3] != 1 ||
+      src->memory->view_offset % 16 != 0 ||
+      (src->memory->root_alignment != 0 && src->memory->root_alignment % 16 != 0))
+    return false;
   const std::uint64_t kd = src->ne[0];
   const bool single_3d =
       src->ne[1] == 1 && src->ne[2] == 1 && src->memory->nb[1] == kd && src->memory->nb[2] > kd;

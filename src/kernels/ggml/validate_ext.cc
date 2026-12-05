@@ -69,6 +69,21 @@ bool StridesFitInt(const ggml_tensor* tensor) {
   });
 }
 
+bool ElementSpanFitsInt(const ggml_tensor* tensor) {
+  const std::uint64_t size = ggml_type_size(tensor->type);
+  if (size == 0) return false;
+  std::uint64_t span = 0;
+  for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+    if (tensor->ne[d] <= 0 || tensor->nb[d] % size != 0) return false;
+    const std::uint64_t stride = tensor->nb[d] / size;
+    if (stride > kInt32Max) return false;
+    const std::uint64_t extent = static_cast<std::uint64_t>(tensor->ne[d] - 1);
+    if (extent > 0 && stride > (kInt32Max - span) / extent) return false;
+    span += extent * stride;
+  }
+  return span <= kInt32Max;
+}
+
 bool AllPacked(std::initializer_list<const ggml_tensor*> tensors) {
   return std::ranges::all_of(tensors, Packed);
 }
@@ -602,6 +617,7 @@ std::expected<void, KernelFailure> CheckMulMatQAdd(const ggml_tensor* product,
       !IsF32(residual) || !IsF32(add) || !ggml_are_same_shape(product, residual) ||
       !ggml_are_same_shape(product, add) || !Aligned(residual, sizeof(float)) ||
       !Aligned(add, sizeof(float)) || !StridesFitInt(residual) || !StridesFitInt(add) ||
+      !ElementSpanFitsInt(residual) || !ElementSpanFitsInt(add) ||
       residual->nb[0] != sizeof(float) || add->nb[0] != sizeof(float) ||
       residual->nb[1] % sizeof(float) != 0 || residual->nb[2] % sizeof(float) != 0 ||
       residual->nb[3] % sizeof(float) != 0 || add->nb[1] % sizeof(float) != 0 ||

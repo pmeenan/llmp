@@ -75,12 +75,12 @@ const ggml_cuda_device_info::cuda_device_info& Device(const LaunchContext& launc
 // mmq.cu's dispatch of one MMQ launch by weight type and activation packing,
 // over the types CheckMulMatQ admits (the build's instance units).
 void MmqCase(ggml_type type, ggml_prec precision, ggml_backend_cuda_context& context,
-             const mmq_args& args, cudaStream_t stream) {
+             const mmq_args& args, cudaStream_t stream, int dst_used = 0) {
   switch (type) {
     case GGML_TYPE_Q8_0: {
       const int cc = ggml_cuda_info().devices[context.device].cc;
       if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
-        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream));
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, false, dst_used));
       } else {
         mul_mat_q_case<GGML_TYPE_Q8_0, GGML_PREC_Q8>(context, args, stream);
       }
@@ -89,7 +89,7 @@ void MmqCase(ggml_type type, ggml_prec precision, ggml_backend_cuda_context& con
     case GGML_TYPE_Q2_K: {
       const int cc = ggml_cuda_info().devices[context.device].cc;
       if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
-        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream));
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, false, dst_used));
       } else {
         mul_mat_q_case<GGML_TYPE_Q2_K, GGML_PREC_Q8>(context, args, stream);
       }
@@ -98,7 +98,7 @@ void MmqCase(ggml_type type, ggml_prec precision, ggml_backend_cuda_context& con
     case GGML_TYPE_Q3_K: {
       const int cc = ggml_cuda_info().devices[context.device].cc;
       if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
-        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream));
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, false, dst_used));
       } else {
         mul_mat_q_case<GGML_TYPE_Q3_K, GGML_PREC_Q8>(context, args, stream);
       }
@@ -107,7 +107,7 @@ void MmqCase(ggml_type type, ggml_prec precision, ggml_backend_cuda_context& con
     case GGML_TYPE_Q4_K: {
       const int cc = ggml_cuda_info().devices[context.device].cc;
       if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
-        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream));
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, false, dst_used));
       } else {
         mul_mat_q_case<GGML_TYPE_Q4_K, GGML_PREC_Q8>(context, args, stream);
       }
@@ -116,7 +116,7 @@ void MmqCase(ggml_type type, ggml_prec precision, ggml_backend_cuda_context& con
     case GGML_TYPE_Q5_K: {
       const int cc = ggml_cuda_info().devices[context.device].cc;
       if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
-        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream));
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, false, dst_used));
       } else {
         mul_mat_q_case<GGML_TYPE_Q5_K, GGML_PREC_Q8>(context, args, stream);
       }
@@ -125,7 +125,7 @@ void MmqCase(ggml_type type, ggml_prec precision, ggml_backend_cuda_context& con
     case GGML_TYPE_Q6_K: {
       const int cc = ggml_cuda_info().devices[context.device].cc;
       if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
-        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream));
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, false, dst_used));
       } else {
         mul_mat_q_case<GGML_TYPE_Q6_K, GGML_PREC_Q8>(context, args, stream);
       }
@@ -167,7 +167,7 @@ void MmqCase(ggml_type type, ggml_prec precision, ggml_backend_cuda_context& con
     case GGML_TYPE_IQ4_NL: {
       const int cc = ggml_cuda_info().devices[context.device].cc;
       if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
-        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream));
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, false, dst_used));
       } else {
         mul_mat_q_case<GGML_TYPE_IQ4_NL, GGML_PREC_Q8>(context, args, stream);
       }
@@ -176,7 +176,7 @@ void MmqCase(ggml_type type, ggml_prec precision, ggml_backend_cuda_context& con
     case GGML_TYPE_IQ4_XS: {
       const int cc = ggml_cuda_info().devices[context.device].cc;
       if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
-        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream));
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, false, dst_used));
       } else {
         mul_mat_q_case<GGML_TYPE_IQ4_XS, GGML_PREC_Q8>(context, args, stream);
       }
@@ -977,7 +977,7 @@ std::expected<void, KernelFailure> MulMatQ(LaunchContext& launch, ggml_tensor* n
                                ntj,
                                j_best,
                                {}};
-        MmqCase(w_type, w_prec, context, args, stream);
+        MmqCase(w_type, w_prec, context, args, stream, static_cast<int>(used));
       }
     });
   }
@@ -1832,7 +1832,7 @@ std::expected<void, KernelFailure> RunExpertProducts(
                              j_best,
                              {}};
       if (dst_bf16) {
-        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, /*dst_bf16=*/true));
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, /*dst_bf16=*/true, static_cast<int>(used)));
       } else if (type == GGML_TYPE_IQ2_XXS && relu2_q8 != nullptr) {
         CUDA_CHECK(LaunchIq2CompactRelu2Q8(context, args, relu2_q8->data, stream));
       } else if (IsMulMatIdQPairGluQ8Type(type) && activation) {
@@ -1854,7 +1854,7 @@ std::expected<void, KernelFailure> RunExpertProducts(
       } else if (type == GGML_TYPE_IQ2_XXS && iq2_occ2 && j_best == 64) {
         CUDA_CHECK(ggml_cuda_mul_mat_iq2_occ2_pair_product(context, args, stream));
       } else {
-        MmqCase(type, precision, context, args, stream);
+        MmqCase(type, precision, context, args, stream, static_cast<int>(used));
       }
     }
   });
