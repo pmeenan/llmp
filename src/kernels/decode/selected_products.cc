@@ -19,6 +19,7 @@
 #include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/i16_products.h"
 #include "kernels/decode/implementations.h"
+#include "kernels/decode/launch.h"
 #include "kernels/decode/nvfp4_w4a8.h"
 #include "kernels/decode/product_rows.h"
 #include "kernels/decode/products.h"
@@ -541,10 +542,13 @@ std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node
         tmpl == Template::kDequantGemmGlu && gd == ud &&
         (gd == DecoderId::kNvfp4Split || gd == DecoderId::kNvfp4Atoms) &&
         !g.gate.format.params.f16_activations && !g.up.format.params.f16_activations;
+    const bool fp8_dense_glu =
+        tmpl == Template::kDequantGemmGlu && gd == ud && gd == DecoderId::kFp8ScaledSplit &&
+        !g.gate.format.params.f16_activations && !g.up.format.params.f16_activations;
     if ((tmpl != Template::kVectorGlu && tmpl != Template::kDequantGemmGlu) ||
-        (!affine_bf16 && !nvfp4_dense_glu))
+        (!affine_bf16 && !nvfp4_dense_glu && !fp8_dense_glu))
       return Reject(
-          "vector_glu BF16-F32 arithmetic requires 4-bit bias-mode BF16 affine or NVFP4 dense GLU");
+          "vector_glu BF16-F32 arithmetic requires 4-bit bias-mode BF16 affine, NVFP4, or FP8 dense GLU");
     g.bf16_input_truncation = affine_bf16;
   } else if (g.glu.arithmetic != ir::ProductArithmetic::kImplementation) {
     return Reject("selected vector_glu does not implement requested product arithmetic");
@@ -1007,7 +1011,7 @@ class Call final : public SelectedCall {
       if (g->x_type == StorageType::kBF16) return 0U;
       const std::uint64_t f16_bytes = (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
       if (gd == DecoderId::kFp8ScaledSplit) {
-        return f16_bytes + (g->rows * (g->k >> 6U) * sizeof(float));
+        return f16_bytes;
       }
       if (gd == DecoderId::kAffinePermuted) {
         return 2U * f16_bytes;
@@ -1023,12 +1027,22 @@ class Call final : public SelectedCall {
     // The prefill GEMM (F11-2a): the rounded (or permuted) input and one decoded slice.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kDequantGemm) {
-      if (DecoderOf(g->weight.format) == DecoderId::kFp8ScaledSplit) {
-        const std::uint64_t f16_bytes = (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
-        return f16_bytes + (g->rows * (g->k >> 6U) * sizeof(float));
+      const auto wd = DecoderOf(g->weight.format);
+      if (wd == DecoderId::kFp8ScaledSplit) {
+        if (g->x_type == StorageType::kBF16) return 0U;
+        return (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
+      }
+      if ((wd == DecoderId::kNvfp4Split || wd == DecoderId::kNvfp4Atoms) &&
+          !g->weight.format.params.f16_activations && (g->k % 64U) == 0U && g->rows >= 32U) {
+        const std::uint32_t dev_features = execution::FeaturesForArch(AffineDeviceArch());
+        if ((dev_features & execution::kBf16Mma) != 0U &&
+            (dev_features & execution::kHwFp4) == 0U) {
+          if (g->x_type == StorageType::kBF16) return 0U;
+          return (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
+        }
       }
       return DequantGemmScratch(g->k, g->outputs, g->rows, g->x_type == StorageType::kBF16,
-                                DecoderOf(g->weight.format) == DecoderId::kAffinePermuted);
+                                wd == DecoderId::kAffinePermuted);
     }
     // The block-FP8 prefill GEMM (FP8P): the quantized input, its scales and
     // CUTLASS's workspace.
@@ -1164,7 +1178,7 @@ class Call final : public SelectedCall {
         return Reject("selected product input or output is misaligned");
       // Prepared FP8 rows may leave no workspace (CUTLASS's alone) to need.
       if (g.tmpl == Template::kVectorI16 || g.tmpl == Template::kVectorQ8 ||
-          g.tmpl == Template::kDequantGemm ||
+          (g.tmpl == Template::kDequantGemm && scratch_bytes() != 0) ||
           (GemmTemplate(g.tmpl) && (g.tmpl != Template::kPreparedFp8Gemm || scratch_bytes())) ||
           permuted() || affine_vector() || w4a8_) {
         const auto bytes = scratch_bytes();

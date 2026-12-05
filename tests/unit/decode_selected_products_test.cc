@@ -2771,4 +2771,64 @@ TEST(DecodeSelectedProducts, Nvfp4PreBlackwellF32PrefillSelectsDequantGemmFrom32
     }
   }
 }
+
+// Regression test: on pre-Blackwell GPUs (kBf16Mma && !kHwFp4), the selected
+// fused NVFP4 DequantGemm product (4096x4096 at 256 rows) must size scratch
+// ONLY for the converted BF16 input buffer (2 MiB for F32 input, 0 for BF16
+// input), NOT the 32 MiB decoded-weight slice.
+TEST(DecodeSelectedProducts, Nvfp4SelectedDequantGemmScratchMatchesFusedPipe) {
+  const std::uint32_t dev_features = ex::FeaturesForArch(de::AffineDeviceArch());
+  if ((dev_features & ex::kBf16Mma) == 0U || (dev_features & ex::kHwFp4) != 0U) {
+    GTEST_SKIP() << "Fused NVFP4 BF16 pipe scratch sizing applies on kBf16Mma && !kHwFp4 GPUs";
+  }
+
+  auto source = de::ProductsSelectedSource();
+  ASSERT_TRUE(source);
+  const auto impls = (*source)->Implementations();
+  constexpr std::uint64_t kTestK = 4096;
+  constexpr std::uint64_t kTestN = 4096;
+  constexpr std::uint64_t kTestRows = 256;
+  constexpr std::uint64_t kExpectedF32Scratch = kTestRows * kTestK * 2U;  // 2 MiB
+
+  for (const auto layout : {fmt::Layout::kSplit, fmt::Layout::kScaleAtoms}) {
+    const std::string name = std::string("llmp.decode.dequant_gemm.nvfp4.") +
+                             (layout == fmt::Layout::kSplit ? "split" : "scale_atoms");
+    const auto it = std::ranges::find(impls, name, &ex::Implementation::name);
+    ASSERT_NE(it, impls.end()) << name;
+
+    fmt::TensorFormat wf{.encoding = fmt::Encoding::kNvfp4,
+                         .layout = layout,
+                         .shape = {.ne = {kTestK, kTestN, 1, 1}, .rank = 2}};
+    wf.params.tensor_scale = true;
+
+    for (const bool bf16_in : {false, true}) {
+      SCOPED_TRACE(std::format("{} bf16_in={}", name, bf16_in));
+      const auto x_enc = bf16_in ? fmt::Encoding::kBF16 : fmt::Encoding::kF32;
+      const ggml_type x_gt = bf16_in ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+
+      auto arena = kg::TensorArena::Create(16);
+      ASSERT_TRUE(arena);
+      auto* c = arena->context();
+      auto rw = RawWeight(c, wf, 0x100000);
+      std::array inputs{
+          rw, Activation(c, ir::ShapeOf({kTestK, kTestRows}), x_enc, x_gt, 0x4000000)};
+      std::array outputs{Activation(c, ir::ShapeOf({kTestN, kTestRows}), fmt::Encoding::kF32,
+                                    GGML_TYPE_F32, 0x8000000)};
+      ir::Node node;
+      node.key = ir::Primitive(ir::Op::kMatMul);
+      node.nsrc = 2;
+      node.nout = 1;
+      node.SetParams(ir::ProductParams{.arithmetic = ir::ProductArithmetic::kBf16F32});
+
+      const auto call = (*source)->Lower(*it, node, inputs, outputs);
+      ASSERT_TRUE(call.has_value()) << call.error().detail;
+      if (bf16_in) {
+        EXPECT_EQ((*call)->scratch_bytes(), 0U);
+      } else {
+        EXPECT_LE((*call)->scratch_bytes(), kExpectedF32Scratch);
+        EXPECT_EQ((*call)->scratch_bytes(), kExpectedF32Scratch);
+      }
+    }
+  }
+}
 }  // namespace

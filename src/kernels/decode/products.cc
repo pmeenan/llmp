@@ -890,44 +890,48 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   }
   if (id == DecoderId::kFp8ScaledSplit) {
     const std::uint32_t features = execution::FeaturesForArch(AffineDeviceArch());
-    if (bf16_input || bf16_output || (features & execution::kF16Mma) == 0U) {
-      return Refused("dequant gemm: FP8 scaled requires F32 I/O on kF16Mma");
+    if (bf16_output || (features & execution::kBf16Mma) == 0U) {
+      return Refused("dequant gemm: FP8 scaled requires F32 output on kBf16Mma");
     }
-    const std::uint64_t f16_bytes =
-        ((p.rows * static_cast<std::uint64_t>(op->k) * 2U + 255U) / 256U) * 256U;
-    const std::uint64_t sc_bytes = p.rows * static_cast<std::uint64_t>(op->k >> 6U) * sizeof(float);
-    const std::uint64_t fp8_need = f16_bytes + sc_bytes;
-    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, fp8_need, p.x,
-                               RowSpanBytes(p.rows, p.x_stride, op->k, 4U), p.y,
-                               RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U));
-        !ok) {
-      return ok;
+    if (p.require_fp8_inputs) {
+      if (bf16_input || !p.allow_fp8_inputs || (features & execution::kHwFp8) == 0U ||
+          !p.weight.format.params.fp8_inputs) {
+        return Refused("dequant gemm: FP8 W8A8 requires F32 input, kHwFp8 and fp8_inputs");
+      }
+    }
+    const std::uint64_t fp8_need =
+        bf16_input ? 0U
+                   : ((((p.rows * static_cast<std::uint64_t>(op->k) * 2U) + 255U) / 256U) * 256U);
+    if (fp8_need != 0U) {
+      if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, fp8_need, p.x,
+                                 RowSpanBytes(p.rows, p.x_stride, op->k, 4U), p.y,
+                                 RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U));
+          !ok) {
+        return ok;
+      }
     }
     Args a;
     a.w = *op;
     a.first = static_cast<std::uint32_t>(p.first);
     a.outputs = static_cast<std::uint32_t>(p.outputs);
     a.rows = static_cast<std::uint32_t>(p.rows);
-    a.x = p.x;
+    a.x = bf16_input ? nullptr : p.x;
+    a.x_bf16 = bf16_input ? p.x_bf16 : nullptr;
     a.x_stride = p.x_stride;
     a.y = p.y;
     a.y_stride = p.y_stride;
     a.prepared = p.scratch;
     a.prepared_bytes = p.scratch_bytes;
     if (p.require_fp8_inputs) {
-      if (!p.allow_fp8_inputs || (features & execution::kHwFp8) == 0U ||
-          !p.weight.format.params.fp8_inputs) {
-        return Refused("dequant gemm: FP8 W8A8 requires kHwFp8 and fp8_inputs");
-      }
       if (auto r = TryLaunchFp8MmaDequantGemm(a, stream)) return *r;
       return Refused("dequant gemm: FP8 W8A8 MMA unsupported for this shape or image");
     }
-    if (p.allow_fp8_inputs && (features & execution::kHwFp8) != 0U &&
+    if (!bf16_input && p.allow_fp8_inputs && (features & execution::kHwFp8) != 0U &&
         p.weight.format.params.fp8_inputs) {
       if (auto r = TryLaunchFp8MmaDequantGemm(a, stream)) return *r;
     }
     if (auto r = TryLaunchFp8Sm86DequantGemm(a, stream)) return *r;
-    return Refused("dequant gemm: FP8 pre-Ada DensePipe unsupported for this shape");
+    return Refused("dequant gemm: FP8 BF16 DensePipe unsupported for this shape");
   }
   // Exact kBf16F32 NVFP4 dense prefill MMA pipe for kBf16Mma && !kHwFp4 GPUs:
   // eliminates transient BF16 weight DRAM traffic from Dequant + cuBLAS with
@@ -1371,22 +1375,34 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
         p.outputs > uop->rows - p.up_first)
       return Refused("dequant gemm glu: rows or outputs out of range");
     const std::uint32_t features = execution::FeaturesForArch(AffineDeviceArch());
-    if (p.x_bf16 != nullptr || p.y_bf16 != nullptr || (features & execution::kF16Mma) == 0U)
-      return Refused("dequant gemm glu: FP8 scaled requires F32 I/O on kF16Mma");
-    if (p.x == nullptr || !Aligned(p.x, 16) || p.x_stride < gop->k || (p.x_stride % 4U) != 0U)
-      return Refused("dequant gemm glu: invalid or misaligned F32 input");
+    const bool bf16_in = p.x_bf16 != nullptr;
+    if (p.y_bf16 != nullptr || (features & execution::kBf16Mma) == 0U)
+      return Refused("dequant gemm glu: FP8 scaled requires F32 output on kBf16Mma");
+    if (p.require_fp8_inputs) {
+      if (bf16_in || !p.allow_fp8_inputs || (features & execution::kHwFp8) == 0U ||
+          !p.gate.format.params.fp8_inputs || !p.up.format.params.fp8_inputs) {
+        return Refused("dequant gemm glu: FP8 W8A8 requires F32 input, kHwFp8 and fp8_inputs");
+      }
+    }
+    if (bf16_in) {
+      if (!Aligned(p.x_bf16, 16) || p.x_stride < gop->k || (p.x_stride % 8U) != 0U)
+        return Refused("dequant gemm glu: invalid or misaligned BF16 input");
+    } else {
+      if (p.x == nullptr || !Aligned(p.x, 16) || p.x_stride < gop->k || (p.x_stride % 4U) != 0U)
+        return Refused("dequant gemm glu: invalid or misaligned F32 input");
+    }
     if (p.y == nullptr || !Aligned(p.y, 4) || p.y_stride < p.outputs)
       return Refused("dequant gemm glu: invalid or misaligned F32 output");
-    const std::uint64_t f16_bytes =
-        ((p.rows * static_cast<std::uint64_t>(gop->k) * 2U + 255U) / 256U) * 256U;
-    const std::uint64_t sc_bytes =
-        p.rows * static_cast<std::uint64_t>(gop->k >> 6U) * sizeof(float);
-    const std::uint64_t need = f16_bytes + sc_bytes;
-    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x,
-                               RowSpanBytes(p.rows, p.x_stride, gop->k, 4U), p.y,
-                               RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U));
-        !ok)
-      return ok;
+    const std::uint64_t need =
+        bf16_in ? 0U
+                : ((((p.rows * static_cast<std::uint64_t>(gop->k) * 2U) + 255U) / 256U) * 256U);
+    if (need != 0U) {
+      if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x,
+                                 RowSpanBytes(p.rows, p.x_stride, gop->k, 4U), p.y,
+                                 RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U));
+          !ok)
+        return ok;
+    }
     Args a;
     a.w = *gop;
     a.w2 = *uop;
@@ -1394,7 +1410,8 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
     a.first2 = static_cast<std::uint32_t>(p.up_first);
     a.outputs = static_cast<std::uint32_t>(p.outputs);
     a.rows = static_cast<std::uint32_t>(p.rows);
-    a.x = p.x;
+    a.x = bf16_in ? nullptr : p.x;
+    a.x_bf16 = bf16_in ? p.x_bf16 : nullptr;
     a.x_stride = p.x_stride;
     a.y = p.y;
     a.y_stride = p.y_stride;
@@ -1403,19 +1420,15 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
     a.prepared = p.scratch;
     a.prepared_bytes = p.scratch_bytes;
     if (p.require_fp8_inputs) {
-      if (!p.allow_fp8_inputs || (features & execution::kHwFp8) == 0U ||
-          !p.gate.format.params.fp8_inputs || !p.up.format.params.fp8_inputs) {
-        return Refused("dequant gemm glu: FP8 W8A8 requires kHwFp8 and fp8_inputs");
-      }
       if (auto r = TryLaunchFp8MmaDequantGemmGlu(a, stream)) return *r;
       return Refused("dequant gemm glu: FP8 W8A8 MMA GLU unsupported for this shape or image");
     }
-    if (p.allow_fp8_inputs && (features & execution::kHwFp8) != 0U &&
+    if (!bf16_in && p.allow_fp8_inputs && (features & execution::kHwFp8) != 0U &&
         p.gate.format.params.fp8_inputs && p.up.format.params.fp8_inputs) {
       if (auto r = TryLaunchFp8MmaDequantGemmGlu(a, stream)) return *r;
     }
     if (auto r = TryLaunchFp8Sm86DequantGemmGlu(a, stream)) return *r;
-    return Refused("dequant gemm glu: FP8 pre-Ada DensePipe GLU unsupported for this shape");
+    return Refused("dequant gemm glu: FP8 BF16 DensePipe GLU unsupported for this shape");
   }
   if (gop->tensor_scale != nullptr || uop->tensor_scale != nullptr)
     return Refused("dequant gemm glu: tensor-scaled weights unsupported");

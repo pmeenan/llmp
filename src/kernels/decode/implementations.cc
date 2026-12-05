@@ -274,7 +274,7 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   if (!has_bf16_mma && !has_f16_mma) return false;
   if (w != nullptr) {
     if (w->encoding == Encoding::kFp8Scaled) {
-      if (!has_f16_mma || !Fp8Sm86DequantPipeFits(*w)) {
+      if (!has_bf16_mma || !Fp8Sm86DequantPipeFits(*w)) {
         return false;
       }
     }
@@ -306,7 +306,6 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
                         (w->ne[0] == 0 || (w->ne[0] % 64) == 0)));
   if (bf16_y && !bf16_y_ok) return false;
   const bool bf16_io = (x != nullptr && x->encoding == Encoding::kBF16) || bf16_y;
-  if (w != nullptr && w->encoding == Encoding::kFp8Scaled && bf16_io) return false;
   if (!bf16_io && q.rows < min_rows) return false;
   if (bf16_io && !bf16_y && q.rows <= kMaxVectorRows) return false;
   if (bf16_io) {
@@ -336,6 +335,8 @@ bool AcceptsDequantGemmFp8W8A8(const execution::CapabilityQuery& q) {
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
     return false;
   if (q.k != 0U && (q.k & 127U) != 0U) return false;
+  const auto* x = Operand(q, 1);
+  if (x != nullptr && x->encoding == Encoding::kBF16) return false;
   const auto* w = Operand(q, 0);
   return w != nullptr && w->params.fp8_inputs && (w->ne[0] == 0U || (w->ne[0] & 127U) == 0U);
 }
@@ -367,7 +368,7 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
   const bool is_nvfp4_pipe =
       q.rows >= 32 && gate->layout == up->layout && nvfp4_pipe(*gate) && nvfp4_pipe(*up);
   const bool is_fp8_sm86_pipe =
-      (q.features & execution::kF16Mma) != 0U && !Fp8NativeGemmTakes(q) &&
+      (q.features & execution::kBf16Mma) != 0U && !Fp8NativeGemmTakes(q) &&
       q.rows >= kDequantGemmMinRows && Fp8Sm86DequantPipeFits(*gate) &&
       Fp8Sm86DequantPipeFits(*up) &&
       gate->params.block_rows == up->params.block_rows &&
@@ -378,9 +379,8 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
       (gate->params.group != up->params.group || gate->params.scale != up->params.scale))
     return false;
   const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
-  if ((is_f16_zp_pipe || is_fp8_sm86_pipe) &&
-      (bf16_y || (x != nullptr && x->encoding == Encoding::kBF16)))
-    return false;
+  if (is_f16_zp_pipe && (bf16_y || (x != nullptr && x->encoding == Encoding::kBF16))) return false;
+  if (is_fp8_sm86_pipe && bf16_y) return false;
   if (!Accepts(q, /*allow_bf16_out=*/bf16_y)) return false;
   if (q.params.size() >= sizeof(ir::GluParams)) {
     ir::GluParams p{};
@@ -390,7 +390,8 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
                                           p.kind == ir::GluKind::kGeGluTanh))))
       return false;
     if (p.arithmetic != ir::ProductArithmetic::kImplementation &&
-        !(p.arithmetic == ir::ProductArithmetic::kBf16F32 && (is_bf16_pipe || is_nvfp4_pipe)))
+        !(p.arithmetic == ir::ProductArithmetic::kBf16F32 &&
+          (is_bf16_pipe || is_nvfp4_pipe || is_fp8_sm86_pipe)))
       return false;
   }
   if (!x || x->ne[0] == 0 || gate->ne[0] == 0) return true;
@@ -408,6 +409,8 @@ bool AcceptsDequantGemmGluFp8W8A8(const execution::CapabilityQuery& q) {
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
     return false;
   if (q.k != 0U && (q.k & 127U) != 0U) return false;
+  const auto* x = Operand(q, 2);
+  if (x != nullptr && x->encoding == Encoding::kBF16) return false;
   const auto* gate = Operand(q, 0);
   const auto* up = Operand(q, 1);
   return gate != nullptr && up != nullptr && gate->params.fp8_inputs && up->params.fp8_inputs &&

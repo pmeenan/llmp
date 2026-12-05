@@ -14770,16 +14770,16 @@ __global__ void __launch_bounds__(256) DequantNvfp4PackedKernel(const DequantRow
       p[4 + i] = pack2(f.x * ts, f.y * ts);
     }
 #else
-    const float s = Ue4m3(sb) * ts;
+    const float sb_f = Ue4m3(sb);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const std::uint32_t pair = (c.x >> (8 * i)) & 0xFFU;
-      p[i] = pack2(E2m1(pair & 15U) * s, E2m1(pair >> 4U) * s);
+      p[i] = pack2((E2m1(pair & 15U) * sb_f) * ts, (E2m1(pair >> 4U) * sb_f) * ts);
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const std::uint32_t pair = (c.y >> (8 * i)) & 0xFFU;
-      p[4 + i] = pack2(E2m1(pair & 15U) * s, E2m1(pair >> 4U) * s);
+      p[4 + i] = pack2((E2m1(pair & 15U) * sb_f) * ts, (E2m1(pair >> 4U) * sb_f) * ts);
     }
 #endif
     auto* const dst = reinterpret_cast<uint4*>(out + (static_cast<std::uint64_t>(r) * a.w.k) +
