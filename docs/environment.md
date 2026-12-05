@@ -145,6 +145,29 @@ updated host. Seven `DecisionServingGpu` tests failed on `spark-b` only
 because its artifact store lacks the decision compositions; they pass on
 `spark`. Throughput was not retimed.
 
+### Driver, kernel, and OS update (2026-12-05)
+
+The owner updated all three hosts to the latest NVIDIA drivers, firmware, and
+OS packages. No SDK pin or third-party dependency required updating: `cuda-nvcc-13-5`
+(`13.5.37-1`) and `libcublas-13-5` (`13.10.0.20-1`) remain the latest available
+CUDA 13.x releases matching [toolchains/manifest.toml](../toolchains/manifest.toml),
+the Sparks remain on Ubuntu 24.04.5 / glibc 2.39 matching the pinned AArch64
+sysroot floor (D-070), and `mise run doctor` passes with zero unmet prerequisites
+(`x86_64-deb566c1b3e8c436`).
+
+| Item | Workstation | `spark` and `spark-b` |
+| --- | --- | --- |
+| Running kernel | `7.0.0-44-generic` | `7.0.0-1027-nvidia` |
+| Driver (CUDA version) | `595.112.07` (CUDA 13.2) | `580.196.07` (CUDA 13.0) |
+| vBIOS | `94.02.71.80.79` | `9A.0B.34.00.00` |
+| glibc | `2.43` (`2.43-2ubuntu2.7`) | `2.39` (`2.39-0ubuntu8.12`) |
+| `rdma-core` / `libibverbs` | `61.0-2ubuntu3` | `50.0-2ubuntu0.2` |
+
+Because both loaded drivers remain below CUDA 13.5 (`13.2` on workstation,
+`13.0` on Sparks), native SASS continues to execute via CUDA 13.x minor-version
+compatibility while forward-compatible `compute_90` PTX JIT for unlisted GPUs
+still requires a CUDA 13.5+ driver (reported accurately by `llmp doctor`).
+
 ## Development host baseline
 
 Captured 2026-09-20 on the reference workstation, read-only. The brief asked

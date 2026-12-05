@@ -19,9 +19,10 @@ code, commands, paths, packages and identifiers.
 **Read this file first (project memory and rulebook), then pull docs on
 demand via the Doc map.**
 
-**Environment (2026-10-28; kernels 2026-11-09):** workstation Ubuntu 26.04.1,
-glibc 2.43, kernel 7.0.0-43, NVIDIA 595.99.02; Sparks Ubuntu 24.04.5, NVIDIA
-580.178.04, kernel 7.0.0-1025-nvidia ([environment.md](docs/environment.md#os-update-2026-10-28)).
+**Environment (2026-10-28; updated 2026-12-05):** workstation Ubuntu 26.04.1,
+glibc 2.43, kernel 7.0.0-44-generic, NVIDIA 595.112.07 (CUDA 13.2); Sparks
+Ubuntu 24.04.5, glibc 2.39, NVIDIA 580.196.07 (CUDA 13.0), kernel
+7.0.0-1027-nvidia ([environment.md](docs/environment.md#driver-kernel-and-os-update-2026-12-05)).
 Repeat matched comparisons on the current stack before blaming code for a
 change in old numbers.
 
