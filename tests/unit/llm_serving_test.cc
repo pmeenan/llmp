@@ -19,8 +19,10 @@
 #include "planner/policy.h"
 #include "planner/select.h"
 #include "runtime/api.h"
+#include "runtime/kernel_autotune.h"
 #include "runtime/model_settings.h"
 #include "runtime/prefix_key.h"
+#include "runtime/serving_support.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/unicode.h"
 
@@ -1010,6 +1012,48 @@ TEST(LlmServingFp8GatingTest, AdaSm89ReceivesDeclaredFp8InputsByDefaultAndOmitsW
   const pl::SelectionView bf16_view(*reg, sm89, bf16_policy, false, false);
   const auto bf16_cands = bf16_view.Candidates(ir::Primitive(ir::Op::kMatMul), srcs, outs);
   EXPECT_TRUE(bf16_cands.empty());
+}
+
+TEST(LlmServingStartupCapTest, SequentialAutotuneScratchAndMetadataNeverExceedCap) {
+  llmp::engine::PagedNode node(llmp::engine::NodeSettings{});
+  ASSERT_TRUE(node.Open().has_value());
+  ASSERT_TRUE(node.open_for_setup());
+  ASSERT_EQ(node.budget().value(), 0U);
+
+  // 1. Admit initial execution metadata allowance.
+  const std::uint64_t base_occ = node.catalog().OccupancyOf(node.domain()).Total().value();
+  const std::uint64_t kCap = base_occ + (std::uint64_t{69} << 20U);
+  const auto effective_cap = [&] {
+    return rt::EffectiveStartupMetadataCap(kCap, node.open_for_setup(), node.host_counted(),
+                                           node.token_charged(), node.request_charged());
+  };
+
+  auto metadata = rt::serving_support::AdmitExecutionMetadata(
+      node, llmp::engine::ExecutionMetadataAllowance::OverheadBytes() + 1, effective_cap());
+  ASSERT_TRUE(metadata.has_value()) << metadata.error();
+
+  // 2. Reserve 40 MiB of autotune scratch through TryReserveStartupAutotuneBudget -> TryChargeHost.
+  constexpr std::uint64_t kAutotuneBytes = std::uint64_t{40} << 20U;
+  ASSERT_TRUE(rt::TryReserveStartupAutotuneBudget(
+      node.budget().value(), kCap, node.catalog().OccupancyOf(node.domain()).Total().value(),
+      node.host_counted(), node.token_charged(), node.request_charged(), kAutotuneBytes,
+      [&node](std::uint64_t n) { return node.TryChargeHost(n); }));
+  EXPECT_EQ(node.host_counted(), kAutotuneBytes);
+
+  // 3. Subsequent metadata growth of 30 MiB would push total past kCap and MUST be refused.
+  EXPECT_FALSE(rt::serving_support::ChargeExecutionMetadata(*metadata, std::uint64_t{30} << 20U,
+                                                            &node, effective_cap()));
+  EXPECT_LE(node.catalog().OccupancyOf(node.domain()).Total().value() + node.host_counted(), kCap);
+
+  // 4. Growth that fits inside the unified remaining headroom (20 MiB) succeeds,
+  // and total admitted bytes never exceed kCap.
+  EXPECT_TRUE(rt::serving_support::ChargeExecutionMetadata(*metadata, std::uint64_t{20} << 20U,
+                                                           &node, effective_cap()));
+  EXPECT_LE(node.catalog().OccupancyOf(node.domain()).Total().value() + node.host_counted(), kCap);
+
+  node.UnchargeHost(kAutotuneBytes);
+  (*metadata).reset();
+  EXPECT_TRUE(node.TearDown({}).has_value());
 }
 
 }  // namespace

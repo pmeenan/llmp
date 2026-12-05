@@ -1392,22 +1392,40 @@ _NONCE_BATCH_GEN_RE = re.compile(r"^c(\d+)_gen_(\d+)$")
 
 
 class PromptNonceAllocator:
-    """Pure stateless, fixed-width bijective prompt nonce encoder.
+    """Stateless/schedule-derived bijective nonce prefix encoder for `--unique-prompts`.
 
-    Maps every `(block_idx, arm_rep, tag)` key directly to a unique 60-bit
-    integer without any mutable state or call-order dependence, then encodes
-    that integer in base `len(pool)` into a fixed-width token prefix
-    (`width = max(5, ceil(60 / log2(len(pool))))`; 5 tokens for a 4096-token
-    pool). Because the mapping is stateless and bijective:
-    - Paired ref and cand arms receive identical prompts.
-    - `--resume` at block `k > 0` produces byte-identical prompts to block `k`
-      of an uninterrupted run.
-    - Distinct `(block_idx, arm_rep, tag)` keys never collide.
+    Encodes `(block_idx, arm_rep, tag)` densely into a base-`len(pool)` prefix
+    of distinct corpus token IDs (LSB-first).
+
+    - When constructed with the run's schedule (`depths`, `cells`, `repeats`,
+      `gen`), known schedule tags map densely into `[0, num_tags * arm_reps *
+      blocks)` with cell/slot/repeat varying fastest so even 2-token prompts on
+      a 4096-ID pool or 4-token prompts on a 256-ID pool never overflow and
+      distinct cells differ in the very first tokens on a 2-ID pool.
+    - When called statelessly without a schedule (`key_to_index`), standard
+      power-of-two depths/gens and batch cells pack into <= 24 bits (2 tokens
+      on a 4096-ID pool, 4 tokens on a 256-ID pool) with `cell`/`repeat` in
+      bits 0..2 so C1 vs C4 differs in token 0 even on a 2-ID pool.
+    - Because the mapping is deterministic and bijective:
+      - Paired ref and cand arms receive identical prompts.
+      - `--resume` at block `k > 0` produces byte-identical prompts to block `k`
+        of an uninterrupted run.
+      - Distinct `(block_idx, arm_rep, tag)` keys never collide.
     """
 
     _KEY_BITS = 60
 
-    def __init__(self, pool: Sequence[int]) -> None:
+    def __init__(
+        self,
+        pool: Sequence[int],
+        *,
+        depths: Sequence[int] = (),
+        cells: Sequence[int] = (),
+        repeats: int = 0,
+        gen: int = 0,
+        gen_long: int = 0,
+        arm_reps: int = 2,
+    ) -> None:
         self.pool: list[int] = list(pool)
         if len(self.pool) < 2:
             raise ValueError(
@@ -1415,16 +1433,52 @@ class PromptNonceAllocator:
                 f"token IDs (got {len(self.pool)})"
             )
         p_len = len(self.pool)
+        self._arm_reps: int = max(1, int(arm_reps))
+        self._tag_to_slot: dict[str, int] = {}
+        schedule_tags: list[str] = []
+        sorted_cells = sorted({int(c) for c in cells if int(c) > 0})
+        if sorted_cells:
+            max_cell = max(sorted_cells)
+            # Vary cell fastest so distinct cells (e.g. C1 vs C4) differ in
+            # the lowest-order prefix tokens even on a 2-ID corpus.
+            for phase in ("1", "gen"):
+                for stream_i in range(max_cell):
+                    for cell in sorted_cells:
+                        if stream_i < cell:
+                            schedule_tags.append(f"c{cell}_{phase}_{stream_i}")
+        sorted_depths = sorted({int(d) for d in depths if int(d) > 0})
+        if sorted_depths and repeats > 0:
+            depth_phases: list[str] = ["1", f"gen{int(gen)}"]
+            if int(gen_long) > int(gen):
+                depth_phases.append(f"gen{int(gen_long)}")
+            for phase in depth_phases:
+                for r in range(int(repeats)):
+                    for depth in sorted_depths:
+                        schedule_tags.append(f"d{depth}_r{r}_{phase}")
+        for slot, tag in enumerate(schedule_tags):
+            self._tag_to_slot[tag] = slot
+        self._sched_cap: int = len(self._tag_to_slot) * self._arm_reps * 1024
         w = 1
         cap = p_len
-        target = 1 << self._KEY_BITS
+        target = (1 << self._KEY_BITS) + self._sched_cap
         while cap < target:
             w += 1
             cap *= p_len
         self.width: int = w
 
     @classmethod
-    def from_ids(cls, ids: Sequence[int], max_pool: int = 4096) -> "PromptNonceAllocator":
+    def from_ids(
+        cls,
+        ids: Sequence[int],
+        max_pool: int = 4096,
+        *,
+        depths: Sequence[int] = (),
+        cells: Sequence[int] = (),
+        repeats: int = 0,
+        gen: int = 0,
+        gen_long: int = 0,
+        arm_reps: int = 2,
+    ) -> "PromptNonceAllocator":
         pool: list[int] = []
         seen: set[int] = set()
         for tid in ids:
@@ -1433,63 +1487,141 @@ class PromptNonceAllocator:
                 pool.append(tid)
                 if len(pool) >= max_pool:
                     break
-        return cls(pool)
+        return cls(
+            pool,
+            depths=depths,
+            cells=cells,
+            repeats=repeats,
+            gen=gen,
+            gen_long=gen_long,
+            arm_reps=arm_reps,
+        )
+
+    @staticmethod
+    def _pow2_exp(val: int, max_exp: int) -> int | None:
+        if val > 0 and (val & (val - 1)) == 0:
+            exp = val.bit_length() - 1
+            if exp <= max_exp:
+                return exp
+        return None
 
     @staticmethod
     def key_to_index(*, block_idx: int, arm_rep: int, tag: str) -> int:
-        """Pure stateless injection from `(block_idx, arm_rep, tag)` to `[0, 2^60)`."""
+        """Pure stateless dense injection from `(block_idx, arm_rep, tag)` to `[0, 2^60)`."""
         if not (0 <= block_idx < 1024):
             raise ValueError(f"block_idx out of range for nonce encoding: {block_idx}")
         if not (0 <= arm_rep < 8):
             raise ValueError(f"arm_rep out of range for nonce encoding: {arm_rep}")
         m = _NONCE_SPEED_1_RE.match(tag)
         if m is not None:
-            kind, a, b, c = 0, int(m.group(1)), int(m.group(2)), 0
-        elif (m := _NONCE_SPEED_GEN_RE.match(tag)) is not None:
-            kind, a, b, c = 1, int(m.group(1)), int(m.group(2)), int(m.group(3))
-        elif (m := _NONCE_BATCH_1_RE.match(tag)) is not None:
-            kind, a, b, c = 2, int(m.group(1)), int(m.group(2)), 0
-        elif (m := _NONCE_BATCH_GEN_RE.match(tag)) is not None:
-            kind, a, b, c = 3, int(m.group(1)), int(m.group(2)), 0
-        else:
-            # Extensibility fallback for non-standard tags: kind=4 + 34-bit hash
-            # (fits in 48 bits for block_idx < 256 so 4-token prompts never overflow).
-            h = int.from_bytes(
-                hashlib.sha256(f"{block_idx}:{arm_rep}:{tag}".encode("utf-8")).digest()[:5],
-                "little",
-            ) & ((1 << 34) - 1)
-            block_lo = block_idx & 0xFF
-            block_hi = (block_idx >> 8) & 0x3
-            return 4 | (arm_rep << 3) | (block_lo << 6) | (h << 14) | (block_hi << 48)
-
-        if not (0 <= a < (1 << 20)):
-            raise ValueError(f"depth/cell out of range for nonce encoding: {a}")
-        if not (0 <= b < 1024):
-            raise ValueError(f"repeat/stream out of range for nonce encoding: {b}")
-        if not (0 <= c < (1 << 14)):
-            raise ValueError(f"gen_n out of range for nonce encoding: {c}")
-        # Low 48 bits fit all standard runs (block_idx < 256, b < 256, c < 1024, a < 65536)
-        # so 4-token prompts with a 4096-token pool (4096^4 = 2^48) never overflow.
-        # High 12 bits carry the upper bits for the full 60-bit injective domain.
+            depth, r = int(m.group(1)), int(m.group(2))
+            if not (0 <= depth < (1 << 20)):
+                raise ValueError(f"depth/cell out of range for nonce encoding: {depth}")
+            if not (0 <= r < 1024):
+                raise ValueError(f"repeat/stream out of range for nonce encoding: {r}")
+            d_exp = PromptNonceAllocator._pow2_exp(depth, 31)
+            if d_exp is not None and r < 8 and arm_rep < 2:
+                # 22 bits: fits in 2 tokens on 4096-ID pool and 4 tokens on 256-ID pool.
+                return r | (0 << 3) | (arm_rep << 6) | (d_exp << 7) | (block_idx << 12)
+            return (
+                (r & 0x7)
+                | (4 << 3)
+                | (arm_rep << 6)
+                | (block_idx << 9)
+                | ((r >> 3) << 19)
+                | (depth << 26)
+            )
+        m = _NONCE_SPEED_GEN_RE.match(tag)
+        if m is not None:
+            depth, r, gen_n = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if not (0 <= depth < (1 << 20)):
+                raise ValueError(f"depth/cell out of range for nonce encoding: {depth}")
+            if not (0 <= r < 1024):
+                raise ValueError(f"repeat/stream out of range for nonce encoding: {r}")
+            if not (0 <= gen_n < (1 << 14)):
+                raise ValueError(f"gen_n out of range for nonce encoding: {gen_n}")
+            d_exp = PromptNonceAllocator._pow2_exp(depth, 31)
+            g_exp = PromptNonceAllocator._pow2_exp(gen_n, 15)
+            if d_exp is not None and g_exp is not None and r < 8 and arm_rep < 2 and block_idx < 256:
+                # 24 bits: fits in 2 tokens on 4096-ID pool and 4 tokens on 256-ID pool.
+                return (
+                    r
+                    | (1 << 3)
+                    | (arm_rep << 6)
+                    | (d_exp << 7)
+                    | (g_exp << 12)
+                    | (block_idx << 16)
+                )
+            return (
+                (r & 0x7)
+                | (5 << 3)
+                | (arm_rep << 6)
+                | (block_idx << 9)
+                | ((r >> 3) << 19)
+                | (gen_n << 26)
+                | (depth << 40)
+            )
+        m = _NONCE_BATCH_1_RE.match(tag)
+        is_gen = False
+        if m is None:
+            m = _NONCE_BATCH_GEN_RE.match(tag)
+            is_gen = m is not None
+        if m is not None:
+            cell, stream_i = int(m.group(1)), int(m.group(2))
+            if not (0 <= cell < (1 << 20)):
+                raise ValueError(f"depth/cell out of range for nonce encoding: {cell}")
+            if not (0 <= stream_i < 1024):
+                raise ValueError(f"repeat/stream out of range for nonce encoding: {stream_i}")
+            if cell < 16 and stream_i < 16 and arm_rep < 2:
+                # 22 bits with cell_lo in bits 0..2 so C1 vs C4 differs in token 0
+                # even on a 2-ID corpus.
+                kind = 3 if is_gen else 2
+                return (
+                    (cell & 0x7)
+                    | (kind << 3)
+                    | (((cell >> 3) & 0x1) << 6)
+                    | (stream_i << 7)
+                    | (arm_rep << 11)
+                    | (block_idx << 12)
+                )
+            return (
+                (cell & 0x7)
+                | (6 << 3)
+                | ((1 if is_gen else 0) << 6)
+                | (arm_rep << 7)
+                | (block_idx << 10)
+                | (stream_i << 20)
+                | ((cell >> 3) << 30)
+            )
+        # Extensibility fallback for non-standard tags: kind=7 + 18-bit hash in
+        # low 32 bits for block_idx < 256 (fits in 4 tokens on 256-ID pool).
+        h = int.from_bytes(
+            hashlib.sha256(f"{block_idx}:{arm_rep}:{tag}".encode("utf-8")).digest()[:4],
+            "little",
+        ) & ((1 << 18) - 1)
         block_lo = block_idx & 0xFF
         block_hi = (block_idx >> 8) & 0x3
-        b_lo = b & 0xFF
-        b_hi = (b >> 8) & 0x3
-        c_lo = c & 0x3FF
-        c_hi = (c >> 10) & 0xF
-        a_lo = a & 0xFFFF
-        a_hi = (a >> 16) & 0xF
         return (
-            kind
-            | (arm_rep << 3)
-            | (block_lo << 6)
-            | (b_lo << 14)
-            | (c_lo << 22)
-            | (a_lo << 32)
-            | (block_hi << 48)
-            | (b_hi << 50)
-            | (c_hi << 52)
-            | (a_hi << 56)
+            (h & 0x7)
+            | (7 << 3)
+            | (arm_rep << 6)
+            | (block_lo << 9)
+            | ((h >> 3) << 17)
+            | (block_hi << 32)
+        )
+
+    def _resolve_index(self, *, block_idx: int, arm_rep: int, tag: str) -> int:
+        if self._tag_to_slot:
+            if not (0 <= block_idx < 1024):
+                raise ValueError(f"block_idx out of range for nonce encoding: {block_idx}")
+            if not (0 <= arm_rep < self._arm_reps):
+                raise ValueError(f"arm_rep out of range for nonce encoding: {arm_rep}")
+            slot = self._tag_to_slot.get(tag)
+            if slot is not None:
+                num_tags = len(self._tag_to_slot)
+                return slot + num_tags * (arm_rep + self._arm_reps * block_idx)
+        return self._sched_cap + self.key_to_index(
+            block_idx=block_idx, arm_rep=arm_rep, tag=tag
         )
 
     def encode_index(self, prompt: list[int], idx: int) -> list[int]:
@@ -1514,7 +1646,7 @@ class PromptNonceAllocator:
     def apply(self, prompt: list[int], *, block_idx: int, arm_rep: int, tag: str) -> list[int]:
         if not prompt:
             return prompt
-        idx = self.key_to_index(block_idx=block_idx, arm_rep=arm_rep, tag=tag)
+        idx = self._resolve_index(block_idx=block_idx, arm_rep=arm_rep, tag=tag)
         return self.encode_index(prompt, idx)
 
 
@@ -1656,7 +1788,14 @@ def run_arm_workload(
         local_allocator = (
             nonce_allocator
             if nonce_allocator is not None
-            else PromptNonceAllocator.from_ids(ids)
+            else PromptNonceAllocator.from_ids(
+                ids,
+                depths=depths,
+                cells=cfg.cells,
+                repeats=cfg.repeats,
+                gen=cfg.gen,
+                gen_long=cfg.gen_long,
+            )
         )
 
     def _with_nonce(prompt: list[int], tag: str) -> list[int]:
@@ -2662,7 +2801,7 @@ def run_abba(
         "no_solo": cfg.no_solo,
         "ignore_eos": cfg.ignore_eos,
         "unique_prompts": cfg.unique_prompts,
-        "prompt_schedule": "shared_paired_v2" if cfg.unique_prompts else "corpus_default",
+        "prompt_schedule": "shared_paired_v3" if cfg.unique_prompts else "corpus_default",
         "skip_speed": cfg.skip_speed,
         "skip_batch": cfg.skip_batch,
         "near_tie_margin": cfg.near_tie_margin,
@@ -2714,7 +2853,18 @@ def run_abba(
                 flush=True,
             )
 
-    nonce_allocator = PromptNonceAllocator.from_ids(ids) if cfg.unique_prompts else None
+    nonce_allocator = (
+        PromptNonceAllocator.from_ids(
+            ids,
+            depths=depths,
+            cells=eval_cells,
+            repeats=cfg.repeats,
+            gen=cfg.gen,
+            gen_long=cfg.gen_long,
+        )
+        if cfg.unique_prompts
+        else None
+    )
 
     def _run_one_arm(
         engine_key: str,

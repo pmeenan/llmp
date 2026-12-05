@@ -622,9 +622,12 @@ dynamic FP8 activations (HF `activation_scheme: dynamic`, recorded at import
 as the format's `fp8_inputs`) take their input (slice FP8P, [D-130](decisions.md)
 amended; accepted by the owner 2026-11-18). The default, `"fp8"` (also the
 unset value), is the checkpoint's own arithmetic: the input quantized per row
-and 128-value group to E4M3 and fed to CUTLASS's blockwise FP8 MMA
-(`llmp.decode.fp8_gemm.fp8_scaled.split`, from 32 rows on any `kHwFp8` GPU such
-as Ada `sm_89` and Blackwell `sm_120`/`sm_121`). `"bf16"`
+and 128-value group to E4M3 and fed to CUTLASS's blockwise FP8 MMA on
+`kHwFp8 | kTma` GPUs (`llmp.decode.fp8_gemm.fp8_scaled.split`, from 32 rows on
+Blackwell `sm_120`/`sm_121`) or to the non-TMA W8A8 path on `kHwFp8` GPUs
+without TMA (`llmp.decode.dequant_gemm.fp8_scaled.split.w8a8` on Ada `sm_89`
+for `rows >= 512` and `K % 128 == 0`, with `rows < 512` selecting ordinary
+`matrix`/`vector`). `"bf16"`
 keeps W8A16, the BF16 tile products, on every device (closer to the BF16
 truth than the declared W8A8, about 0.01 mean |dNLL| on Qwen3.8-27B-FP8, and
 4.9 times slower at 8K prefill). The choice reaches the plan as the policy's

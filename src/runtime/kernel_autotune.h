@@ -82,6 +82,8 @@ struct AutotuneShapeCandidate {
   std::uint64_t k = 0;
   std::uint64_t n = 0;
   std::optional<ir::WeightRef> weight_ref{};
+  std::optional<ir::WeightRef> up_weight_ref{};
+  ir::GluKind glu_kind = ir::GluKind::kSwiGlu;
   // Optional MoE (kMatMulId) / attention (kAttention) dimensions.
   std::uint64_t experts = 0;
   std::uint64_t active_experts = 0;
@@ -170,6 +172,13 @@ std::expected<AutotuneResult, std::string> RunStartupAutotune(
 std::expected<AutotuneResult, std::string> MaybeRunStartupAutotune(
     const StartupAutotuneConfig& config, const planner::SelectionView& selection,
     std::span<const AutotuneShapeCandidate> shapes, const CandidateTimer& timer);
+
+// Computes the remaining catalog/metadata cap under `raw_cap` after accounting
+// for pre-start unbooked host/token/request charges (which are booked into the
+// catalog only once the node starts).
+std::uint64_t EffectiveStartupMetadataCap(std::uint64_t raw_cap, bool open_for_setup,
+                                          std::uint64_t host_counted, std::uint64_t token_charged,
+                                          std::uint64_t request_charged);
 
 // Enforces an optional pre-Start startup cap (when node_budget == 0 and
 // startup_cap > 0) before delegating to `try_charge_host`.

@@ -119,6 +119,18 @@ std::span<const float> OwnedTunedShapes::speedups() const {
 
 std::size_t OwnedTunedShapes::size() const { return storage_ ? storage_->shapes.size() : 0; }
 
+std::uint64_t EffectiveStartupMetadataCap(std::uint64_t raw_cap, bool open_for_setup,
+                                          std::uint64_t host_counted, std::uint64_t token_charged,
+                                          std::uint64_t request_charged) {
+  if (!open_for_setup) return raw_cap;
+  std::uint64_t charged = host_counted;
+  if (__builtin_add_overflow(charged, token_charged, &charged) ||
+      __builtin_add_overflow(charged, request_charged, &charged) || charged >= raw_cap) {
+    return 0;
+  }
+  return raw_cap - charged;
+}
+
 bool TryReserveStartupAutotuneBudget(std::uint64_t node_budget, std::uint64_t startup_cap,
                                      std::uint64_t occupancy, std::uint64_t host_counted,
                                      std::uint64_t token_charged, std::uint64_t request_charged,
@@ -282,11 +294,30 @@ std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph&
              existing.weight_params == cand.weight_params &&
              existing.input_encoding == cand.input_encoding &&
              existing.output_encoding == cand.output_encoding && existing.k == cand.k &&
-             existing.n == cand.n && existing.experts == cand.experts &&
-             existing.active_experts == cand.active_experts && existing.heads == cand.heads &&
-             existing.kv_heads == cand.kv_heads && existing.kv_len == cand.kv_len;
+             existing.n == cand.n && existing.glu_kind == cand.glu_kind &&
+             existing.experts == cand.experts && existing.active_experts == cand.active_experts &&
+             existing.heads == cand.heads && existing.kv_heads == cand.kv_heads &&
+             existing.kv_len == cand.kv_len;
     });
     if (!duplicate) out.push_back(cand);
+  };
+
+  const auto read_glu_kind = [&](const ir::Node& node) -> ir::GluKind {
+    return node.Params<ir::GluParams>().kind;
+  };
+  const auto unary_to_glu_kind = [&](const ir::Node& node) -> std::optional<ir::GluKind> {
+    switch (node.Params<ir::UnaryParams>().fn) {
+      case ir::UnaryFn::kSilu:
+        return ir::GluKind::kSwiGlu;
+      case ir::UnaryFn::kGeluErf:
+        return ir::GluKind::kGeGluErf;
+      case ir::UnaryFn::kGeluTanh:
+        return ir::GluKind::kGeGluTanh;
+      case ir::UnaryFn::kSigmoid:
+        return ir::GluKind::kSigmoidMul;
+      default:
+        return std::nullopt;
+    }
   };
 
   const auto nodes = graph.nodes();
@@ -308,7 +339,8 @@ std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph&
     return n->key == ir::Primitive(ir::Op::kMatMul) ? n : nullptr;
   };
   const auto try_append_synthesized_glu = [&](const ir::Node* gate_mm, const ir::Node* up_mm,
-                                              const ir::TensorDesc& out_desc) {
+                                              const ir::TensorDesc& out_desc,
+                                              ir::GluKind glu_kind) {
     if (gate_mm == nullptr || up_mm == nullptr || gate_mm == up_mm) return;
     if (gate_mm->nsrc < 2 || up_mm->nsrc < 2) return;
     if (!gate_mm->src[0].valid() || !gate_mm->src[1].valid() || !up_mm->src[0].valid() ||
@@ -339,6 +371,8 @@ std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph&
         .k = k,
         .n = n,
         .weight_ref = wref != nullptr ? std::optional<ir::WeightRef>(*wref) : std::nullopt,
+        .up_weight_ref = uref != nullptr ? std::optional<ir::WeightRef>(*uref) : std::nullopt,
+        .glu_kind = glu_kind,
     });
   };
   for (const auto& node : nodes) {
@@ -367,12 +401,18 @@ std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph&
       });
     } else if (node.key == ir::Fused(ir::FusedKind::kMatMulGlu) && node.nsrc >= 3 &&
                node.nout >= 1) {
-      if (!node.src[0].valid() || !node.src[2].valid() || !node.out[0].valid()) continue;
+      if (!node.src[0].valid() || !node.src[1].valid() || !node.src[2].valid() ||
+          !node.out[0].valid()) {
+        continue;
+      }
       const auto& w = graph.tensor(node.src[0]);
+      const auto& wu = graph.tensor(node.src[1]);
       const auto& x = graph.tensor(node.src[2]);
       const auto& y = graph.tensor(node.out[0]);
       const auto* wref = std::get_if<ir::WeightRef>(&w.binding);
       if (wref != nullptr && wref->layer != 0) continue;
+      const auto* uref = std::get_if<ir::WeightRef>(&wu.binding);
+      if (uref != nullptr && uref->layer != 0) continue;
       const std::uint64_t k = x.ne(0);
       const std::uint64_t n = w.ne(1);
       if (k == 0 || n == 0) continue;
@@ -388,6 +428,8 @@ std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph&
           .k = k,
           .n = n,
           .weight_ref = wref != nullptr ? std::optional<ir::WeightRef>(*wref) : std::nullopt,
+          .up_weight_ref = uref != nullptr ? std::optional<ir::WeightRef>(*uref) : std::nullopt,
+          .glu_kind = read_glu_kind(node),
       });
     } else if (node.key == ir::Primitive(ir::Op::kMatMulId) && node.nsrc >= 3 && node.nout >= 1) {
       if (!node.src[0].valid() || !node.src[1].valid() || !node.src[2].valid() ||
@@ -457,22 +499,26 @@ std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph&
                node.out[0].valid()) {
       // Synthesize fused kMatMulGlu candidate from un-fused layer-0 gate+up MatMul pair.
       try_append_synthesized_glu(unwrap_matmul_or_bias(node.src[0]),
-                                 unwrap_matmul_or_bias(node.src[1]), graph.tensor(node.out[0]));
+                                 unwrap_matmul_or_bias(node.src[1]), graph.tensor(node.out[0]),
+                                 read_glu_kind(node));
     } else if (node.key == ir::Primitive(ir::Op::kMul) && node.nsrc >= 2 && node.nout >= 1 &&
                node.out[0].valid()) {
-      const auto unwrap_act_mm = [&](ir::TensorId tid) -> const ir::Node* {
+      const auto unwrap_act_mm =
+          [&](ir::TensorId tid) -> std::pair<const ir::Node*, std::optional<ir::GluKind>> {
         const ir::Node* act = producer_of(tid);
         if (act != nullptr && act->key == ir::Primitive(ir::Op::kUnary) && act->nsrc >= 1) {
-          return unwrap_matmul_or_bias(act->src[0]);
+          const auto kind = unary_to_glu_kind(*act);
+          if (!kind) return {nullptr, std::nullopt};
+          return {unwrap_matmul_or_bias(act->src[0]), kind};
         }
-        return nullptr;
+        return {nullptr, std::nullopt};
       };
-      if (const ir::Node* g0 = unwrap_act_mm(node.src[0])) {
+      if (const auto [g0, kind0] = unwrap_act_mm(node.src[0]); g0 != nullptr && kind0) {
         try_append_synthesized_glu(g0, unwrap_matmul_or_bias(node.src[1]),
-                                   graph.tensor(node.out[0]));
-      } else if (const ir::Node* g1 = unwrap_act_mm(node.src[1])) {
+                                   graph.tensor(node.out[0]), *kind0);
+      } else if (const auto [g1, kind1] = unwrap_act_mm(node.src[1]); g1 != nullptr && kind1) {
         try_append_synthesized_glu(g1, unwrap_matmul_or_bias(node.src[0]),
-                                   graph.tensor(node.out[0]));
+                                   graph.tensor(node.out[0]), *kind1);
       }
     }
   }
@@ -548,32 +594,40 @@ bool IsAutotuneOpSupported(ir::OpKey op) {
          op == ir::Primitive(ir::Op::kMatMulId) || op == ir::Primitive(ir::Op::kAttention);
 }
 
+ir::TensorDesc MakeAutotuneTensorDesc(ir::Role role, format::TensorFormat fmt) {
+  ir::TensorDesc desc{};
+  desc.role = role;
+  desc.format = fmt;
+  desc.nb = ir::NaturalStrides(desc.format);
+  return desc;
+}
+
 std::vector<std::size_t> QueryCandidatesForShape(const planner::SelectionView& selection,
                                                  const AutotuneShapeCandidate& shape,
                                                  std::uint64_t rows) {
   if (shape.op == ir::Primitive(ir::Op::kMatMul)) {
-    ir::TensorDesc w_desc{};
-    w_desc.role = ir::Role::kWeight;
-    w_desc.format = format::TensorFormat{
-        .encoding = shape.weight_encoding,
-        .params = shape.weight_params,
-        .layout = shape.weight_layout,
-        .shape = format::Shape{.ne = {shape.k, shape.n, 1, 1}, .rank = 2},
-    };
-    ir::TensorDesc x_desc{};
-    x_desc.role = ir::Role::kActivation;
-    x_desc.format = format::TensorFormat{
-        .encoding = shape.input_encoding,
-        .layout = shape.input_layout,
-        .shape = format::Shape{.ne = {shape.k, rows, 1, 1}, .rank = 2},
-    };
-    ir::TensorDesc y_desc{};
-    y_desc.role = ir::Role::kActivation;
-    y_desc.format = format::TensorFormat{
-        .encoding = shape.output_encoding,
-        .layout = shape.output_layout,
-        .shape = format::Shape{.ne = {shape.n, rows, 1, 1}, .rank = 2},
-    };
+    const ir::TensorDesc w_desc = MakeAutotuneTensorDesc(
+        ir::Role::kWeight,
+        format::TensorFormat{
+            .encoding = shape.weight_encoding,
+            .params = shape.weight_params,
+            .layout = shape.weight_layout,
+            .shape = format::Shape{.ne = {shape.k, shape.n, 1, 1}, .rank = 2},
+        });
+    const ir::TensorDesc x_desc = MakeAutotuneTensorDesc(
+        ir::Role::kActivation,
+        format::TensorFormat{
+            .encoding = shape.input_encoding,
+            .layout = shape.input_layout,
+            .shape = format::Shape{.ne = {shape.k, rows, 1, 1}, .rank = 2},
+        });
+    const ir::TensorDesc y_desc = MakeAutotuneTensorDesc(
+        ir::Role::kActivation,
+        format::TensorFormat{
+            .encoding = shape.output_encoding,
+            .layout = shape.output_layout,
+            .shape = format::Shape{.ne = {shape.n, rows, 1, 1}, .rank = 2},
+        });
     const std::array<const ir::TensorDesc*, 2> sources = {&w_desc, &x_desc};
     const std::array<const ir::TensorDesc*, 1> outputs = {&y_desc};
     const std::array<execution::OperandBinding, 2> bindings = {
@@ -586,29 +640,37 @@ std::vector<std::size_t> QueryCandidatesForShape(const planner::SelectionView& s
     return selection.Candidates(shape.op, sources, outputs, {}, false, false, bindings);
   }
   if (shape.op == ir::Fused(ir::FusedKind::kMatMulGlu)) {
-    ir::TensorDesc w_desc{};
-    w_desc.role = ir::Role::kWeight;
-    w_desc.format = format::TensorFormat{
-        .encoding = shape.weight_encoding,
-        .params = shape.weight_params,
-        .layout = shape.weight_layout,
-        .shape = format::Shape{.ne = {shape.k, shape.n, 1, 1}, .rank = 2},
-    };
-    ir::TensorDesc x_desc{};
-    x_desc.role = ir::Role::kActivation;
-    x_desc.format = format::TensorFormat{
-        .encoding = shape.input_encoding,
-        .layout = shape.input_layout,
-        .shape = format::Shape{.ne = {shape.k, rows, 1, 1}, .rank = 2},
-    };
-    ir::TensorDesc y_desc{};
-    y_desc.role = ir::Role::kActivation;
-    y_desc.format = format::TensorFormat{
-        .encoding = shape.output_encoding,
-        .layout = shape.output_layout,
-        .shape = format::Shape{.ne = {shape.n, rows, 1, 1}, .rank = 2},
-    };
-    const std::array<const ir::TensorDesc*, 3> sources = {&w_desc, &w_desc, &x_desc};
+    const ir::TensorDesc w_gate_desc = MakeAutotuneTensorDesc(
+        ir::Role::kWeight,
+        format::TensorFormat{
+            .encoding = shape.weight_encoding,
+            .params = shape.weight_params,
+            .layout = shape.weight_layout,
+            .shape = format::Shape{.ne = {shape.k, shape.n, 1, 1}, .rank = 2},
+        });
+    const ir::TensorDesc w_up_desc = MakeAutotuneTensorDesc(
+        ir::Role::kWeight,
+        format::TensorFormat{
+            .encoding = shape.weight_encoding,
+            .params = shape.weight_params,
+            .layout = shape.weight_layout,
+            .shape = format::Shape{.ne = {shape.k, shape.n, 1, 1}, .rank = 2},
+        });
+    const ir::TensorDesc x_desc = MakeAutotuneTensorDesc(
+        ir::Role::kActivation,
+        format::TensorFormat{
+            .encoding = shape.input_encoding,
+            .layout = shape.input_layout,
+            .shape = format::Shape{.ne = {shape.k, rows, 1, 1}, .rank = 2},
+        });
+    const ir::TensorDesc y_desc = MakeAutotuneTensorDesc(
+        ir::Role::kActivation,
+        format::TensorFormat{
+            .encoding = shape.output_encoding,
+            .layout = shape.output_layout,
+            .shape = format::Shape{.ne = {shape.n, rows, 1, 1}, .rank = 2},
+        });
+    const std::array<const ir::TensorDesc*, 3> sources = {&w_gate_desc, &w_up_desc, &x_desc};
     const std::array<const ir::TensorDesc*, 1> outputs = {&y_desc};
     const std::array<execution::OperandBinding, 3> bindings = {
         execution::OperandBinding{
@@ -621,42 +683,42 @@ std::vector<std::size_t> QueryCandidatesForShape(const planner::SelectionView& s
         },
         execution::OperandBinding{.source = execution::OperandSource::kOther},
     };
-    const ir::GluParams glu_params{.kind = ir::GluKind::kSwiGlu};
+    const ir::GluParams glu_params{.kind = shape.glu_kind};
     return selection.Candidates(shape.op, sources, outputs, ir::ToBytes(glu_params), false, false,
                                 bindings);
   }
   if (shape.op == ir::Primitive(ir::Op::kMatMulId)) {
     const std::uint64_t experts = std::max<std::uint64_t>(shape.experts, 1);
     const std::uint64_t active = std::max<std::uint64_t>(shape.active_experts, 1);
-    ir::TensorDesc w_desc{};
-    w_desc.role = ir::Role::kWeight;
-    w_desc.format = format::TensorFormat{
-        .encoding = shape.weight_encoding,
-        .params = shape.weight_params,
-        .layout = shape.weight_layout,
-        .shape = format::Shape{.ne = {shape.k, shape.n, experts, 1}, .rank = 3},
-    };
-    ir::TensorDesc x_desc{};
-    x_desc.role = ir::Role::kActivation;
-    x_desc.format = format::TensorFormat{
-        .encoding = shape.input_encoding,
-        .layout = shape.input_layout,
-        .shape = format::Shape{.ne = {shape.k, 1, rows, 1}, .rank = 3},
-    };
-    ir::TensorDesc ids_desc{};
-    ids_desc.role = ir::Role::kActivation;
-    ids_desc.format = format::TensorFormat{
-        .encoding = format::Encoding::kI32,
-        .layout = format::Layout::kDense,
-        .shape = format::Shape{.ne = {active, rows, 1, 1}, .rank = 2},
-    };
-    ir::TensorDesc y_desc{};
-    y_desc.role = ir::Role::kActivation;
-    y_desc.format = format::TensorFormat{
-        .encoding = shape.output_encoding,
-        .layout = shape.output_layout,
-        .shape = format::Shape{.ne = {shape.n, active, rows, 1}, .rank = 3},
-    };
+    const ir::TensorDesc w_desc = MakeAutotuneTensorDesc(
+        ir::Role::kWeight,
+        format::TensorFormat{
+            .encoding = shape.weight_encoding,
+            .params = shape.weight_params,
+            .layout = shape.weight_layout,
+            .shape = format::Shape{.ne = {shape.k, shape.n, experts, 1}, .rank = 3},
+        });
+    const ir::TensorDesc x_desc = MakeAutotuneTensorDesc(
+        ir::Role::kActivation,
+        format::TensorFormat{
+            .encoding = shape.input_encoding,
+            .layout = shape.input_layout,
+            .shape = format::Shape{.ne = {shape.k, 1, rows, 1}, .rank = 3},
+        });
+    const ir::TensorDesc ids_desc = MakeAutotuneTensorDesc(
+        ir::Role::kActivation,
+        format::TensorFormat{
+            .encoding = format::Encoding::kI32,
+            .layout = format::Layout::kDense,
+            .shape = format::Shape{.ne = {active, rows, 1, 1}, .rank = 2},
+        });
+    const ir::TensorDesc y_desc = MakeAutotuneTensorDesc(
+        ir::Role::kActivation,
+        format::TensorFormat{
+            .encoding = shape.output_encoding,
+            .layout = shape.output_layout,
+            .shape = format::Shape{.ne = {shape.n, active, rows, 1}, .rank = 3},
+        });
     const std::array<const ir::TensorDesc*, 3> sources = {&w_desc, &x_desc, &ids_desc};
     const std::array<const ir::TensorDesc*, 1> outputs = {&y_desc};
     const std::array<execution::OperandBinding, 3> bindings = {
@@ -675,44 +737,44 @@ std::vector<std::size_t> QueryCandidatesForShape(const planner::SelectionView& s
     const std::uint64_t heads = std::max<std::uint64_t>(shape.heads, 1);
     const std::uint64_t kv_heads = std::max<std::uint64_t>(shape.kv_heads, 1);
     const std::uint64_t kv_len = std::max<std::uint64_t>(shape.kv_len, rows);
-    ir::TensorDesc q_desc{};
-    q_desc.role = ir::Role::kActivation;
-    q_desc.format = format::TensorFormat{
-        .encoding = shape.input_encoding,
-        .layout = shape.input_layout,
-        .shape = format::Shape{.ne = {shape.k, rows, heads, 1}, .rank = 4},
-    };
-    ir::TensorDesc k_desc{};
-    k_desc.role = ir::Role::kActivation;
-    k_desc.format = format::TensorFormat{
-        .encoding = shape.weight_encoding,
-        .params = shape.weight_params,
-        .layout = shape.weight_layout,
-        .shape = format::Shape{.ne = {shape.k, kv_len, kv_heads, 1}, .rank = 4},
-    };
-    ir::TensorDesc v_desc{};
-    v_desc.role = ir::Role::kActivation;
-    v_desc.format = format::TensorFormat{
-        .encoding = shape.weight_encoding,
-        .params = shape.weight_params,
-        .layout = shape.weight_layout,
-        .shape = format::Shape{.ne = {shape.n, kv_len, kv_heads, 1}, .rank = 4},
-    };
+    const ir::TensorDesc q_desc = MakeAutotuneTensorDesc(
+        ir::Role::kActivation,
+        format::TensorFormat{
+            .encoding = shape.input_encoding,
+            .layout = shape.input_layout,
+            .shape = format::Shape{.ne = {shape.k, rows, heads, 1}, .rank = 4},
+        });
+    const ir::TensorDesc k_desc = MakeAutotuneTensorDesc(
+        ir::Role::kActivation,
+        format::TensorFormat{
+            .encoding = shape.weight_encoding,
+            .params = shape.weight_params,
+            .layout = shape.weight_layout,
+            .shape = format::Shape{.ne = {shape.k, kv_len, kv_heads, 1}, .rank = 4},
+        });
+    const ir::TensorDesc v_desc = MakeAutotuneTensorDesc(
+        ir::Role::kActivation,
+        format::TensorFormat{
+            .encoding = shape.weight_encoding,
+            .params = shape.weight_params,
+            .layout = shape.weight_layout,
+            .shape = format::Shape{.ne = {shape.n, kv_len, kv_heads, 1}, .rank = 4},
+        });
     const std::uint64_t mask_rows = AlignUp(rows, 32);
-    ir::TensorDesc mask_desc{};
-    mask_desc.role = ir::Role::kActivation;
-    mask_desc.format = format::TensorFormat{
-        .encoding = format::Encoding::kF16,
-        .layout = format::Layout::kDense,
-        .shape = format::Shape{.ne = {kv_len, mask_rows, 1, 1}, .rank = 4},
-    };
-    ir::TensorDesc y_desc{};
-    y_desc.role = ir::Role::kActivation;
-    y_desc.format = format::TensorFormat{
-        .encoding = shape.output_encoding,
-        .layout = shape.output_layout,
-        .shape = format::Shape{.ne = {shape.n, heads, rows, 1}, .rank = 4},
-    };
+    const ir::TensorDesc mask_desc = MakeAutotuneTensorDesc(
+        ir::Role::kActivation,
+        format::TensorFormat{
+            .encoding = format::Encoding::kF16,
+            .layout = format::Layout::kDense,
+            .shape = format::Shape{.ne = {kv_len, mask_rows, 1, 1}, .rank = 4},
+        });
+    const ir::TensorDesc y_desc = MakeAutotuneTensorDesc(
+        ir::Role::kActivation,
+        format::TensorFormat{
+            .encoding = shape.output_encoding,
+            .layout = shape.output_layout,
+            .shape = format::Shape{.ne = {shape.n, heads, rows, 1}, .rank = 4},
+        });
     const std::array<const ir::TensorDesc*, 4> sources = {&q_desc, &k_desc, &v_desc, &mask_desc};
     const std::array<const ir::TensorDesc*, 1> outputs = {&y_desc};
     const std::array<execution::OperandBinding, 4> bindings = {
@@ -760,7 +822,13 @@ std::expected<ProbeBuffers, std::string> ProbeBufferSizes(const AutotuneShapeCan
     auto x_bytes = TotalPartsBytes(x_fmt);
     auto y_bytes = TotalPartsBytes(y_fmt);
     if (!w_bytes || !x_bytes || !y_bytes) return std::unexpected("PartsOf failed");
-    return ProbeBuffers{.weight_bytes = *w_bytes, .act_bytes = *x_bytes + *y_bytes + 4096};
+    std::uint64_t total_w = *w_bytes;
+    if (shape.op == ir::Fused(ir::FusedKind::kMatMulGlu)) {
+      if (__builtin_mul_overflow(total_w, std::uint64_t{2}, &total_w)) {
+        return std::unexpected("autotune fused weight size overflow");
+      }
+    }
+    return ProbeBuffers{.weight_bytes = total_w, .act_bytes = *x_bytes + *y_bytes + 4096};
   }
   if (shape.op == ir::Primitive(ir::Op::kMatMulId)) {
     const std::uint64_t experts = std::max<std::uint64_t>(shape.experts, 1);
@@ -1018,14 +1086,20 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     return AutotuneResult{};
   }
 
+  const auto recoverable_skip = [](std::string note) -> AutotuneResult {
+    AutotuneResult skipped;
+    skipped.last_error = std::move(note);
+    return skipped;
+  };
+
   auto probe_created = make_probe_backend();
-  if (!probe_created) return std::unexpected(probe_created.error());
+  if (!probe_created) return recoverable_skip(probe_created.error());
   std::unique_ptr<kernels::DeviceBackend> probe_backend = std::move(*probe_created);
   if (auto funded = probe_backend->FundConstruction(charge, release); !funded) {
-    return std::unexpected(funded.error());
+    return recoverable_skip(funded.error());
   }
   if (auto declared = probe_backend->Declare({}, charge, release); !declared) {
-    return std::unexpected(declared.error());
+    return recoverable_skip(declared.error());
   }
 
   const std::uint64_t granularity = std::max<std::uint64_t>(memory.Granularity().value(), 256);
@@ -1051,16 +1125,16 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
   } budget_guard{release_vmm, total_bytes, true};
 
   auto reservation = memory.Reserve(base::Bytes(total_bytes));
-  if (!reservation) return std::unexpected("autotune Reserve: " + reservation.error().detail);
+  if (!reservation) return recoverable_skip("autotune Reserve: " + reservation.error().detail);
   auto range = memory.RangeOf(*reservation);
   if (!range) {
     (void)memory.Free(*reservation);
-    return std::unexpected("autotune RangeOf: " + range.error().detail);
+    return recoverable_skip("autotune RangeOf: " + range.error().detail);
   }
   auto backing = memory.Create(device_class, base::Bytes(total_bytes));
   if (!backing) {
     (void)memory.Free(*reservation);
-    return std::unexpected("autotune Create: " + backing.error().detail);
+    return recoverable_skip("autotune Create: " + backing.error().detail);
   }
   bool mapped = false;
   bool workspaces_bound = false;
@@ -1120,13 +1194,13 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
             workspaces_bound, stream_used, stream_proven_idle, fence_failed, budget_guard.active};
 
   if (auto m = memory.Map(*reservation, base::Bytes(0), *backing); !m) {
-    return std::unexpected("autotune Map: " + m.error().detail);
+    return recoverable_skip("autotune Map: " + m.error().detail);
   }
   mapped = true;
   if (auto a = memory.SetAccess(*reservation, base::Bytes(0), base::Bytes(total_bytes),
                                 providers::Access::kReadWrite);
       !a) {
-    return std::unexpected("autotune SetAccess: " + a.error().detail);
+    return recoverable_skip("autotune SetAccess: " + a.error().detail);
   }
 
   const std::uint64_t base_addr = range->base;
@@ -1142,19 +1216,28 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
         *native, reinterpret_cast<void*>(weight_addr), 0,
         static_cast<std::size_t>(weight_bytes + act_bytes));
     if (!filled.ok()) {
-      return std::unexpected(std::format("autotune FillAsync: {}", filled.text()));
+      return recoverable_skip(std::format("autotune FillAsync: {}", filled.text()));
     }
     stream_used = true;
     stream_proven_idle = false;
     if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, true); !waited) {
-      // Allow CleanupGuard one recovery attempt on the tracked fence before
-      // pinning VMM/budget, so transient Query failures release the original fence.
+      // Allow one recovery wait on the tracked fence before concluding the
+      // stream is unusable. If recovery succeeds, CleanupGuard releases every
+      // temporary resource cleanly and model construction continues normally.
+      if (auto retry = WaitTrackedStreamFences(execution, stream, pending_fences,
+                                               pending_fences.empty());
+          retry) {
+        stream_proven_idle = true;
+        stream_used = false;
+        return recoverable_skip("autotune FillAsync fence recovered after: " + waited.error());
+      }
+      fence_failed = true;
       return std::unexpected("autotune fatal stream fence failure: " + waited.error());
     }
     stream_proven_idle = true;
     stream_used = false;
   } else {
-    return std::unexpected("autotune Submission: " + native.error().detail);
+    return recoverable_skip("autotune Submission: " + native.error().detail);
   }
 
   std::vector<std::uint64_t> workspaces{lib_ws_addr};
@@ -1162,28 +1245,33 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     workspaces.push_back(pers_ws_addr);
   }
   if (auto bound = probe_backend->BindWorkspaces(workspaces); !bound) {
-    return std::unexpected("autotune BindWorkspaces: " + bound.error());
+    return recoverable_skip("autotune BindWorkspaces: " + bound.error());
   }
   workspaces_bound = true;
 
   auto created_launch = probe_backend->Launch(
       {.base = pool_addr, .size = base::Bytes(kAutotunePoolBytes)}, /*allow_lanes=*/false);
-  if (!created_launch) return std::unexpected("autotune Launch failed: " + created_launch.error());
+  if (!created_launch) return recoverable_skip("autotune Launch failed: " + created_launch.error());
   step_launch = std::move(*created_launch);
 
   const auto step_backend = probe_backend->Backend();
   const auto& effective_backend = step_backend.owner ? step_backend.owner->backend() : step_backend;
   if (!effective_backend.lower) {
-    return std::unexpected("autotune probe backend has no lowerer");
+    return recoverable_skip("autotune probe backend has no lowerer");
   }
   const auto& probe_registry = probe_backend->registry();
   const auto& probe_device = probe_backend->device();
 
   const CandidateTimer timer = [&](std::string_view impl_name, const AutotuneShapeCandidate& shape,
                                    std::uint64_t rows) -> std::expected<double, std::string> {
-    std::array<std::pair<format::PartRole, std::uint64_t>, format::PartList::kMax> part_addrs{};
-    std::size_t part_count = 0;
+    struct BoundPart {
+      ir::WeightRef ref;
+      format::PartRole role;
+      std::uint64_t addr;
+    };
+    std::vector<BoundPart> part_addrs;
     std::vector<components::StepWeight> step_weights;
+    std::uint64_t next_weight_addr = weight_addr;
 
     ir::Builder builder;
     builder.SetOwner(0);
@@ -1191,26 +1279,27 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
         shape.weight_ref.value_or(ir::WeightRef{.component = 0, .layer = 0});
 
     const auto pack_weight_parts =
-        [&](ir::TensorId tensor, const ir::WeightRef& ref,
-            const format::TensorFormat& w_fmt) -> std::expected<void, std::string> {
+        [&](ir::TensorId tensor, const ir::WeightRef& ref, const format::TensorFormat& w_fmt,
+            std::string_view label) -> std::expected<void, std::string> {
       auto parts = format::PartsOf(w_fmt);
       if (!parts) return std::unexpected("PartsOf failed");
-      std::uint64_t cur_addr = weight_addr;
+      std::uint64_t cur_addr = next_weight_addr;
       components::StepWeight sw{.tensor = tensor, .ref = ref, .parts = {}};
       for (const auto& part : parts->parts()) {
-        part_addrs[part_count++] = {part.role, cur_addr};
-        sw.parts.emplace_back("autotune.weight", part.role);
+        part_addrs.push_back(BoundPart{.ref = ref, .role = part.role, .addr = cur_addr});
+        sw.parts.emplace_back(std::string(label), part.role);
         cur_addr += AlignUp(std::max(part.bytes, part.readable), 256);
       }
       if (cur_addr > weight_addr + weight_bytes) {
         return std::unexpected("weight exceeds autotune buffer");
       }
+      next_weight_addr = cur_addr;
       step_weights.push_back(std::move(sw));
       return {};
     };
 
-    if (shape.op == ir::Primitive(ir::Op::kMatMul) ||
-        shape.op == ir::Fused(ir::FusedKind::kMatMulGlu)) {
+    ir::TensorId moe_ids_tensor{};
+    if (shape.op == ir::Primitive(ir::Op::kMatMul)) {
       const format::TensorFormat w_fmt{
           .encoding = shape.weight_encoding,
           .params = shape.weight_params,
@@ -1223,16 +1312,41 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
           .shape = format::Shape{.ne = {shape.k, rows, 1, 1}, .rank = 2},
       };
       const auto w_id = builder.Weight(w_fmt, wref);
-      if (auto packed = pack_weight_parts(w_id, wref, w_fmt); !packed) {
+      if (auto packed = pack_weight_parts(w_id, wref, w_fmt, "autotune.weight"); !packed) {
         return std::unexpected(packed.error());
       }
       const auto x_id = builder.Input(x_fmt);
-      const auto y_id =
-          shape.op == ir::Primitive(ir::Op::kMatMul)
-              ? builder.MatMul(w_id, x_id)
-              : builder.Fused(ir::FusedKind::kMatMulGlu,
-                              std::array<ir::TensorId, 3>{w_id, w_id, x_id},
-                              ir::GluParams{.kind = ir::GluKind::kSwiGlu})[0];
+      const auto y_id = builder.MatMul(w_id, x_id);
+      builder.Output(y_id);
+    } else if (shape.op == ir::Fused(ir::FusedKind::kMatMulGlu)) {
+      const format::TensorFormat w_fmt{
+          .encoding = shape.weight_encoding,
+          .params = shape.weight_params,
+          .layout = shape.weight_layout,
+          .shape = format::Shape{.ne = {shape.k, shape.n, 1, 1}, .rank = 2},
+      };
+      const format::TensorFormat x_fmt{
+          .encoding = shape.input_encoding,
+          .layout = shape.input_layout,
+          .shape = format::Shape{.ne = {shape.k, rows, 1, 1}, .rank = 2},
+      };
+      const ir::WeightRef wref_gate = wref;
+      ir::WeightRef wref_up = shape.up_weight_ref.value_or(wref_gate);
+      if (wref_up == wref_gate) {
+        wref_up.role = static_cast<std::uint16_t>(wref_gate.role + 1U);
+      }
+      const auto w_gate_id = builder.Weight(w_fmt, wref_gate);
+      if (auto packed = pack_weight_parts(w_gate_id, wref_gate, w_fmt, "autotune.gate"); !packed) {
+        return std::unexpected(packed.error());
+      }
+      const auto w_up_id = builder.Weight(w_fmt, wref_up);
+      if (auto packed = pack_weight_parts(w_up_id, wref_up, w_fmt, "autotune.up"); !packed) {
+        return std::unexpected(packed.error());
+      }
+      const auto x_id = builder.Input(x_fmt);
+      const auto y_id = builder.Fused(ir::FusedKind::kMatMulGlu,
+                                      std::array<ir::TensorId, 3>{w_gate_id, w_up_id, x_id},
+                                      ir::GluParams{.kind = shape.glu_kind})[0];
       builder.Output(y_id);
     } else if (shape.op == ir::Primitive(ir::Op::kMatMulId)) {
       const std::uint64_t experts = std::max<std::uint64_t>(shape.experts, 1);
@@ -1254,11 +1368,12 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
           .shape = format::Shape{.ne = {active, rows, 1, 1}, .rank = 2},
       };
       const auto w_id = builder.Weight(w_fmt, wref);
-      if (auto packed = pack_weight_parts(w_id, wref, w_fmt); !packed) {
+      if (auto packed = pack_weight_parts(w_id, wref, w_fmt, "autotune.weight"); !packed) {
         return std::unexpected(packed.error());
       }
       const auto x_id = builder.Input(x_fmt);
       const auto ids_id = builder.Input(ids_fmt);
+      moe_ids_tensor = ids_id;
       const auto y_id = builder.MatMulId(w_id, x_id, ids_id);
       builder.Output(y_id);
     } else if (shape.op == ir::Primitive(ir::Op::kAttention)) {
@@ -1323,10 +1438,10 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     }
 
     kernels::Addresses addresses{};
-    addresses.weight = [part_addrs, part_count](const ir::WeightRef&,
-                                                format::PartRole role) -> std::uint64_t {
-      for (std::size_t i = 0; i < part_count; ++i) {
-        if (part_addrs[i].first == role) return part_addrs[i].second;
+    addresses.weight = [part_addrs](const ir::WeightRef& ref,
+                                    format::PartRole role) -> std::uint64_t {
+      for (const auto& entry : part_addrs) {
+        if (entry.ref == ref && entry.role == role) return entry.addr;
       }
       return 0;
     };
@@ -1351,6 +1466,63 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     if ((stream_used || !pending_fences.empty()) && !stream_proven_idle) {
       return std::unexpected("autotune stream not proven idle after prior fence failure");
     }
+
+    // For MoE (kMatMulId), upload representative distinct int32_t expert IDs
+    // per token so every active slot reads a distinct expert rather than
+    // zero-filled expert 0.
+    if (shape.op == ir::Primitive(ir::Op::kMatMulId) && moe_ids_tensor.valid()) {
+      const std::uint64_t experts = std::max<std::uint64_t>(shape.experts, 1);
+      const std::uint64_t active = std::max<std::uint64_t>(shape.active_experts, 1);
+      std::optional<std::uint64_t> ids_offset;
+      for (const auto& [tid, off] : plan->placement.offsets) {
+        if (tid == moe_ids_tensor) {
+          ids_offset = off;
+          break;
+        }
+      }
+      if (!ids_offset) {
+        return std::unexpected("autotune MoE ids tensor missing from placement");
+      }
+      const std::uint64_t ids_count = active * rows;
+      const std::uint64_t ids_bytes = ids_count * sizeof(std::int32_t);
+      if (*ids_offset > act_bytes || ids_bytes > act_bytes - *ids_offset) {
+        return std::unexpected("autotune MoE ids exceed activation buffer");
+      }
+      auto host_ids = std::make_unique<std::vector<std::int32_t>>(
+          static_cast<std::size_t>(ids_count));
+      for (std::uint64_t token = 0; token < rows; ++token) {
+        for (std::uint64_t slot = 0; slot < active; ++slot) {
+          (*host_ids)[static_cast<std::size_t>(token * active + slot)] =
+              static_cast<std::int32_t>((token * active + slot) % experts);
+        }
+      }
+      auto native = execution.Submission(stream);
+      if (!native) return std::unexpected("autotune MoE ids Submission: " + native.error().detail);
+      const auto copied = providers::CopyAsync(
+          *native, reinterpret_cast<void*>(act_addr + *ids_offset), host_ids->data(),
+          static_cast<std::size_t>(ids_bytes), providers::CopyKind::kHostToDevice);
+      if (!copied.ok()) {
+        return std::unexpected(std::format("autotune MoE ids CopyAsync: {}", copied.text()));
+      }
+      stream_used = true;
+      stream_proven_idle = false;
+      if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, true); !waited) {
+        if (auto retry = WaitTrackedStreamFences(execution, stream, pending_fences,
+                                                 pending_fences.empty());
+            retry) {
+          stream_proven_idle = true;
+          stream_used = false;
+        } else {
+          // Keep host_ids alive until teardown if the copy fence could not be proven idle.
+          base::RetainForProcess(host_ids.release());
+          return std::unexpected("autotune MoE ids fence failed: " + waited.error());
+        }
+      } else {
+        stream_proven_idle = true;
+        stream_used = false;
+      }
+    }
+
     stream_used = true;
     stream_proven_idle = false;
     bool idle_after_call = false;
@@ -1379,6 +1551,9 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     }
     stream_proven_idle = true;
     stream_used = false;
+  }
+  if (!result) {
+    return recoverable_skip(result.error());
   }
   return result;
 }

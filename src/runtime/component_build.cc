@@ -866,7 +866,10 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     const auto metadata_cap =
         [&node, startup_cap =
                     options.automatic_startup_cap]() -> std::expected<std::uint64_t, std::string> {
-      if (startup_cap != 0) return startup_cap;
+      if (startup_cap != 0) {
+        return EffectiveStartupMetadataCap(startup_cap, node.open_for_setup(), node.host_counted(),
+                                           node.token_charged(), node.request_charged());
+      }
       if (!node.open_for_setup()) return node.budget().value();
       // A stopped diagnostic has no execution budget yet. Physical headroom
       // bounds admission; Start still enforces its eventual configured cap.
@@ -876,7 +879,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
       if (available <= kUncountedMargin ||
           __builtin_add_overflow(occupied, available - kUncountedMargin, &cap))
         return Error("execution metadata lacks bounded physical headroom");
-      return cap;
+      return EffectiveStartupMetadataCap(cap, /*open_for_setup=*/true, node.host_counted(),
+                                         node.token_charged(), node.request_charged());
     };
     const auto charge_metadata =
         [&node, metadata_cap, limit = options.execution_metadata_cap_bytes](
