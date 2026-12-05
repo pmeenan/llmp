@@ -33,7 +33,14 @@ if(LLMP_CUDA)
   set_source_files_properties(fp8_glu.cu fp4_quant.cu PROPERTIES COMPILE_OPTIONS "-use_fast_math")
   target_include_directories(llmp_decode_cutlass PUBLIC "${PROJECT_SOURCE_DIR}/src")
   target_link_libraries(llmp_decode_cutlass PRIVATE llmp_cutlass_headers)
-  set_target_properties(llmp_decode_cutlass PROPERTIES CUDA_ARCHITECTURES 121a-real)
+  if(LLMP_CUDA_BLOCK_SCALED_MMA_ARCHITECTURES)
+    set_target_properties(llmp_decode_cutlass PROPERTIES
+                          CUDA_ARCHITECTURES "${LLMP_CUDA_BLOCK_SCALED_MMA_ARCHITECTURES}")
+  else()
+    # Narrow build without SM120-family archs: compile stubs only.
+    set_target_properties(llmp_decode_cutlass PROPERTIES
+                          CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  endif()
   target_compile_options(llmp_decode_cutlass PRIVATE --expt-relaxed-constexpr
                                                      --diag-suppress=20012)
   target_link_libraries(llmp_decode_kernels PUBLIC llmp_execution llmp_format llmp_ir
@@ -60,17 +67,17 @@ if(LLMP_CUDA)
   if(NOT tree_length EQUAL 64 OR NOT ggml_tree MATCHES "^[0-9a-f]+$")
     message(FATAL_ERROR "The source receipt has no GGML tree for decode identities")
   endif()
-  # sm_121a, as the other kernel modules build, and the profile's discrete
-  # GPUs (D-082).
+  # Universal GPU-agnostic CUDA architectures (or narrow dev override, D-143).
   set_target_properties(llmp_decode_kernels PROPERTIES
-                        CUDA_ARCHITECTURES "121a-real;${LLMP_CUDA_DISCRETE_SASS}")
+                        CUDA_ARCHITECTURES "${LLMP_CUDA_KERNEL_ARCHITECTURES}")
 
   # What each implementation's identity records of the build (D-053).
   string(REPLACE ";" "+" sanitize "${LLMP_SANITIZE}")
   get_target_property(architectures llmp_decode_kernels CUDA_ARCHITECTURES)
   list(JOIN architectures "," architecture_text)
+  list(JOIN LLMP_CUDA_BLOCK_SCALED_MMA_ARCHITECTURES "," cutlass_architecture_text)
   set_source_files_properties(implementations.cc PROPERTIES COMPILE_DEFINITIONS
-    "LLMP_DECODE_GGML_TREE=\"${ggml_tree}\";LLMP_DECODE_SDK=\"${LLMP_SDK_IDENTITY}\";LLMP_DECODE_TARGET=\"${LLMP_TARGET_TRIPLE}\";LLMP_DECODE_CUDA_ARCHITECTURES=\"${architecture_text}\";LLMP_DECODE_BUILD_TYPE=\"${CMAKE_BUILD_TYPE}\";LLMP_DECODE_SANITIZE=\"${sanitize}\"")
+    "LLMP_DECODE_GGML_TREE=\"${ggml_tree}\";LLMP_DECODE_SDK=\"${LLMP_SDK_IDENTITY}\";LLMP_DECODE_TARGET=\"${LLMP_TARGET_TRIPLE}\";LLMP_DECODE_CUDA_ARCHITECTURES=\"${architecture_text}\";LLMP_BLOCK_SCALED_MMA_ARCHITECTURES=\"${cutlass_architecture_text}\";LLMP_DECODE_BUILD_TYPE=\"${CMAKE_BUILD_TYPE}\";LLMP_DECODE_SANITIZE=\"${sanitize}\"")
 
   # And llmpalooza's own code in the module: every file in this directory,
   # hashed at build time into a generated source (module_digest.cmake). A

@@ -90,10 +90,17 @@ endif()
 
 if(LLMP_CUDA)
   add_executable(cuda_contract_test cuda_contract_test.cu)
-  # The compute capabilities it has SASS for, which it requires of device 0,
-  # as "/121/86/" (NVCC splits a definition at commas).
-  string(REPLACE ";" "/" sass "121;${LLMP_CUDA_DISCRETE_ARCHITECTURES}")
-  target_compile_definitions(cuda_contract_test PRIVATE "LLMP_CUDA_SASS=\"/${sass}/\"")
+  # The compute capabilities it has SASS for, as "/80/86/.../121/" (NVCC splits
+  # a definition at commas), plus the minimum PTX arch for forward-compatible
+  # JIT (0 when PTX is disabled).
+  string(REPLACE ";" "/" sass "${LLMP_CUDA_ARCH_NUMBERS}")
+  if(LLMP_CUDA_PTX_ARCH)
+    set(ptx_min "${LLMP_CUDA_PTX_ARCH}")
+  else()
+    set(ptx_min 0)
+  endif()
+  target_compile_definitions(cuda_contract_test PRIVATE "LLMP_CUDA_SASS=\"/${sass}/\""
+                             "LLMP_CUDA_PTX_MIN=${ptx_min}")
   llmp_toolchain_test(cuda_contract_test)
   set_property(TEST toolchain.cuda_contract_test APPEND PROPERTY LABELS gpu)
   # It makes a CUDA context on device 0: serialized with every other GPU

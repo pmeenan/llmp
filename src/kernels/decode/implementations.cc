@@ -261,7 +261,8 @@ bool Fp8Sm86DequantPipeFits(const execution::OperandFormat& w) {
 }
 bool Fp8NativeGemmTakes(const execution::CapabilityQuery& q) {
   constexpr std::uint32_t kTmaFp8 = execution::kHwFp8 | execution::kTma;
-  return (q.features & kTmaFp8) == kTmaFp8 && q.rows >= kFp8GemmMinRows;
+  return CompiledForBlockScaledMma(q.arch) && (q.features & kTmaFp8) == kTmaFp8 &&
+         q.rows >= kFp8GemmMinRows;
 }
 bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
@@ -643,6 +644,7 @@ bool AcceptsFp4GluGemm(const execution::CapabilityQuery& q) {
          k <= fp4::kOnePassMaxK;
 }
 bool AcceptsFp8Plain(const execution::CapabilityQuery& q) {
+  if (!CompiledForBlockScaledMma(q.arch)) return false;
   const auto* x = Operand(q, 1);
   const bool bf16_x = x != nullptr && x->encoding == Encoding::kBF16;
   if (bf16_x) {
@@ -686,6 +688,7 @@ bool AcceptsFp8Plain(const execution::CapabilityQuery& q) {
 // llmp.nvfp4.gemm.cutlass ran from (nvfp4_gemm_band.h Nvfp4GemmMinRows): the
 // same arithmetic, so the same band.
 bool AcceptsFp4Plain(const execution::CapabilityQuery& q) {
+  if (!CompiledForBlockScaledMma(q.arch)) return false;
   if (!AcceptsProductImpl(q, /*allow_bf16_out=*/true)) return false;
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp4Inputs))
     return false;
@@ -718,7 +721,8 @@ bool AcceptsFp4Plain(const execution::CapabilityQuery& q) {
 // Fp8PreparedBytes) and NVFP4 (NV4P, kFp4Gemm, ir::Fp4PreparedBytes).
 template <std::uint64_t (*Bytes)(std::uint64_t, std::uint64_t), const std::string_view* Option>
 bool AcceptsPrepareRows(const execution::CapabilityQuery& q) {
-  if (!CompiledFor(q.arch) || Bytes(q.k, q.rows) == 0 ||
+  if (!CompiledFor(q.arch) || (Option != nullptr && !CompiledForBlockScaledMma(q.arch)) ||
+      Bytes(q.k, q.rows) == 0 ||
       (Option != nullptr &&
        (!q.policy.options || !std::ranges::contains(*q.policy.options, *Option))))
     return false;
@@ -771,8 +775,9 @@ bool AcceptsPrepareFp8Rows(const execution::CapabilityQuery& q) {
 template <std::uint64_t (*Bytes)(std::uint64_t, std::uint64_t), const std::string_view* Option,
           std::uint64_t kMaxK = 0>
 bool AcceptsRmsNormPrepare(const execution::CapabilityQuery& q) {
-  if (!CompiledFor(q.arch) || Bytes(q.k, q.rows) == 0 || (kMaxK != 0 && q.k > kMaxK) ||
-      !q.policy.options || !std::ranges::contains(*q.policy.options, *Option))
+  if (!CompiledFor(q.arch) || !CompiledForBlockScaledMma(q.arch) || Bytes(q.k, q.rows) == 0 ||
+      (kMaxK != 0 && q.k > kMaxK) || !q.policy.options ||
+      !std::ranges::contains(*q.policy.options, *Option))
     return false;
   bool norm_bf16 = false;
   if (!q.params.empty()) {
@@ -2309,10 +2314,11 @@ Implementation Declaration(const Declared& d) {
                         .capability = c};
 }
 
-// The build's architectures: "121a-real,86-real" and the like.
+// The build's architectures: "80-real,86-real,...,121a-real,90-virtual".
 struct Arch {
   std::uint32_t arch = 0;
-  bool specific = false;  // sm_XYa: X.Y only
+  bool specific = false;    // sm_XYa: X.Y only
+  bool is_virtual = false;  // compute_XY PTX: any arch >= X.Y via JIT
 };
 
 std::vector<Arch> CompiledArchitectures() {
@@ -2326,6 +2332,7 @@ std::vector<Arch> CompiledArchitectures() {
     const auto [end, error] = std::from_chars(entry.data(), entry.data() + entry.size(), a.arch);
     if (error == std::errc{} && a.arch != 0) {
       a.specific = end != entry.data() + entry.size() && *end == 'a';
+      a.is_virtual = entry.ends_with("-virtual");
       out.push_back(a);
     }
     at = comma + 1;
@@ -2377,6 +2384,7 @@ std::expected<Bound, std::string> Bind(const Implementation& implementation) {
 bool CompiledFor(std::uint32_t arch) {
   static const std::vector<Arch> compiled = CompiledArchitectures();
   return std::ranges::any_of(compiled, [&](const Arch& a) {
+    if (a.is_virtual) return !a.specific && arch >= a.arch;
     return a.specific ? arch == a.arch : (arch / 10 == a.arch / 10 && arch >= a.arch);
   });
 }

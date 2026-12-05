@@ -188,6 +188,7 @@ CudaFacts ProbeCuda(const std::filesystem::path& root) {
   CudaFacts facts;
   facts.built_version = CUDA_VERSION;
   facts.built_architectures = ParseCudaArchitectures(LLMP_CUDA_ARCHITECTURES);
+  facts.built_ptx_architectures = ParseCudaPtxArchitectures(LLMP_CUDA_ARCHITECTURES);
   facts.nvidia = platform::FindKernelModule(root, "nvidia");
   facts.nvidia_fs = platform::FindKernelModule(root, "nvidia_fs");
   facts.library = LibraryPath();

@@ -8142,7 +8142,10 @@ bool CompiledFor(std::uint32_t arch) {
     const auto [end, error] = std::from_chars(entry.data(), entry.data() + entry.size(), compiled);
     if (error == std::errc{} && compiled != 0) {
       const bool specific = end != entry.data() + entry.size() && *end == 'a';
-      if (specific ? arch == compiled : (arch / 10 == compiled / 10 && arch >= compiled)) {
+      const bool is_virtual = entry.ends_with("-virtual");
+      if (is_virtual
+              ? (!specific && arch >= compiled)
+              : (specific ? arch == compiled : (arch / 10 == compiled / 10 && arch >= compiled))) {
         return true;
       }
     }

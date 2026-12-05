@@ -30,7 +30,7 @@
 
 namespace llmp::kernels::ggml::moe {
 
-#if defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
+#if defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED) || defined(CUTLASS_ARCH_MMA_SM120_SUPPORTED)
 
 namespace {
 

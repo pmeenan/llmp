@@ -78,8 +78,11 @@ struct CudaDeviceFacts {
 struct CudaFacts {
   // CUDA_VERSION of the headers this build used, such as 13040 for 13.4.
   int built_version = 0;
-  // The SASS architectures this build compiled, such as {121} for sm_121.
+  // The SASS architectures this build compiled, such as {80, 86, ..., 121}.
   std::vector<int> built_architectures;
+  // The PTX (-virtual) architectures this build embedded for forward-compatible
+  // JIT on intermediate/future GPUs, such as {90} for compute_90 (D-143).
+  std::vector<int> built_ptx_architectures;
   // Where the loader found libcuda.so.1.
   std::string library;
   // cuDriverGetVersion(), such as 13000 for CUDA 13.0; 0 if unknown.
@@ -107,6 +110,12 @@ inline constexpr std::uint64_t kPagingChunkBytes = std::uint64_t{2} << 20;
 // architecture numbers the build has SASS for ({121, 90}). A `-virtual`
 // (PTX-only) entry, or one without a number, is skipped.
 std::vector<int> ParseCudaArchitectures(std::string_view architectures);
+
+// CMAKE_CUDA_ARCHITECTURES, joined with commas ("121-real,121-virtual"), as
+// the architecture numbers the build has forward-compatible PTX for ({121}).
+// A `-real` (SASS-only) entry, an arch-specific `a` entry, or one without a
+// number is skipped.
+std::vector<int> ParseCudaPtxArchitectures(std::string_view architectures);
 
 // "13.4" for 13040.
 std::string CudaVersionText(int version);

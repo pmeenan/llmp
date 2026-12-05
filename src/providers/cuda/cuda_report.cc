@@ -35,15 +35,20 @@ std::string GranularityText(const CudaGranularity& granularity) {
                      base::FormatBytes(granularity.recommended));
 }
 
-// Whether the build has SASS for exactly this compute capability: sm_121
-// is 12.1, and a minor version above 9 matches nothing.
+// Whether the build has SASS for this compute capability (same major and
+// minor >= compiled minor, or exact match) or forward-compatible PTX
+// (device >= compute_XY, D-143). A minor version outside [0, 9] matches nothing.
 bool Targeted(const CudaFacts& facts, const CudaDeviceFacts& device) {
-  return device.error.empty() && device.minor >= 0 && device.minor < 10 &&
-         std::ranges::any_of(
-             facts.built_architectures,
-             [&](int architecture) {
-               return architecture / 10 == device.major && architecture % 10 == device.minor;
-             });
+  if (!device.error.empty() || device.minor < 0 || device.minor >= 10) {
+    return false;
+  }
+  const int arch = (device.major * 10) + device.minor;
+  const bool sass_ok = std::ranges::any_of(facts.built_architectures, [&](int architecture) {
+    return architecture / 10 == device.major && device.minor >= architecture % 10;
+  });
+  const bool ptx_ok = std::ranges::any_of(facts.built_ptx_architectures,
+                                          [&](int ptx_arch) { return arch >= ptx_arch; });
+  return sass_ok || ptx_ok;
 }
 
 // Why a granularity cannot back D-056's 2 MiB paging chunks, or empty.
@@ -89,10 +94,13 @@ std::string ClassText(const std::optional<CudaDeviceClass>& device_class) {
              : "discrete (its own device memory)";
 }
 
-std::string ArchitecturesText(const std::vector<int>& architectures) {
+std::string ArchitecturesText(const CudaFacts& facts) {
   std::string text;
-  for (const int architecture : architectures) {
+  for (const int architecture : facts.built_architectures) {
     text += std::format("{}sm_{}", text.empty() ? "" : ", ", architecture);
+  }
+  for (const int ptx : facts.built_ptx_architectures) {
+    text += std::format("{}compute_{} (PTX)", text.empty() ? "" : ", ", ptx);
   }
   return text.empty() ? "none" : text;
 }
@@ -116,7 +124,7 @@ void DescribeDriver(const CudaFacts& facts, base::Report& report) {
   }
   driver.Add("CUDA driver API", api);
   driver.Add("CUDA toolkit (this build)", CudaVersionText(facts.built_version));
-  driver.Add("GPU code (this build)", ArchitecturesText(facts.built_architectures));
+  driver.Add("GPU code (this build)", ArchitecturesText(facts));
   // llmpalooza reads files into host VMM itself and does not assume native GDS
   // (D-004, D-034); the module's presence is reported for comparison.
   driver.Add("GPUDirect Storage",
@@ -226,14 +234,35 @@ std::vector<int> ParseCudaArchitectures(std::string_view architectures) {
     const std::string_view entry = architectures.substr(0, comma);
     architectures =
         comma == std::string_view::npos ? std::string_view() : architectures.substr(comma + 1);
-    // A `-virtual` entry is PTX only, which this build never relies on
-    // (D-011): only `-real` and bare entries put SASS in the binary.
+    // A `-virtual` entry is PTX only: only `-real` and bare entries put SASS
+    // in the binary.
     if (entry.ends_with("-virtual")) {
       continue;
     }
     int number = 0;
     const auto [end, error] = std::from_chars(entry.data(), entry.data() + entry.size(), number);
     if (error == std::errc() && end != entry.data() && number > 0 &&
+        !std::ranges::contains(numbers, number)) {
+      numbers.push_back(number);
+    }
+  }
+  return numbers;
+}
+
+std::vector<int> ParseCudaPtxArchitectures(std::string_view architectures) {
+  std::vector<int> numbers;
+  while (!architectures.empty()) {
+    const std::size_t comma = architectures.find(',');
+    const std::string_view entry = architectures.substr(0, comma);
+    architectures =
+        comma == std::string_view::npos ? std::string_view() : architectures.substr(comma + 1);
+    if (entry.ends_with("-real")) {
+      continue;
+    }
+    int number = 0;
+    const auto [end, error] = std::from_chars(entry.data(), entry.data() + entry.size(), number);
+    if (error == std::errc() && end != entry.data() && number > 0 &&
+        !(end != entry.data() + entry.size() && *end == 'a') &&
         !std::ranges::contains(numbers, number)) {
       numbers.push_back(number);
     }
@@ -294,14 +323,14 @@ void DescribeCuda(const CudaFacts& facts, base::Report& report) {
                return Targeted(facts, device);
              })) {
     report.problems.push_back(std::format("no GPU here is one this build has code for ({})",
-                                          ArchitecturesText(facts.built_architectures)));
+                                          ArchitecturesText(facts)));
   } else if (facts.devices.front().ordinal != kUsedDevice ||
              !Targeted(facts, facts.devices.front())) {
     report.problems.push_back(
         std::format("GPU 0 is not one this build has code for ({}), and llmpalooza uses only GPU "
                     "0: select one it "
                     "has code for with CUDA_VISIBLE_DEVICES (D-082)",
-                    ArchitecturesText(facts.built_architectures)));
+                    ArchitecturesText(facts)));
   }
 }
 

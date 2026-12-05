@@ -26,8 +26,9 @@ static_assert(__cplusplus >= 202302L, "C++23 in CUDA code too (D-032)");
 namespace {
 
 constexpr int kCount = 257;
-// The compute capabilities this build has SASS for, such as "/121/86/".
+// The compute capabilities this build has SASS for, such as "/80/86/.../121/".
 constexpr std::string_view kSass = LLMP_CUDA_SASS;
+constexpr int kPtxMin = LLMP_CUDA_PTX_MIN;
 
 // `if consteval` needs C++23 in both passes.
 __host__ __device__ constexpr int Offset() {
@@ -61,11 +62,13 @@ int main() {
   if (!Ok(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties")) {
     return 1;
   }
-  const std::string sass = "/" + std::to_string((prop.major * 10) + prop.minor) + "/";
-  const bool targeted = prop.minor >= 0 && prop.minor <= 9 && kSass.contains(sass);
+  const int arch = (prop.major * 10) + prop.minor;
+  const std::string sass = "/" + std::to_string(arch) + "/";
+  const bool ptx_ok = kPtxMin > 0 && arch >= kPtxMin;
+  const bool targeted = prop.minor >= 0 && prop.minor <= 9 && (kSass.contains(sass) || ptx_ok);
   if (!targeted) {
-    std::fprintf(stderr, "FAIL: needs a GPU this build has SASS for, found %s %d.%d\n", prop.name,
-                 prop.major, prop.minor);
+    std::fprintf(stderr, "FAIL: needs a GPU this build has SASS or PTX for, found %s %d.%d\n",
+                 prop.name, prop.major, prop.minor);
     return 1;
   }
   std::array<int, kCount> host{};

@@ -147,12 +147,13 @@ constexpr std::array<execution::OperandRule, 3> kMultiRules = {{
     {.operand = 2, .encodings = kF16, .layouts = kDense},
 }};
 
-// The build's architectures ("121-real,86-real"): a device runs SASS built
-// for its major version and an equal or lower minor, or for exactly its
-// own with an "a" suffix.
+// The build's architectures ("80-real,...,121-real,90-virtual"): a device
+// runs SASS built for its major version and an equal or lower minor (or exact
+// for an "a" suffix), or JIT-compiles non-"a" PTX ("-virtual") at or below it.
 struct Arch {
   std::uint32_t arch = 0;
   bool specific = false;
+  bool is_virtual = false;
 };
 
 std::vector<Arch> CompiledArchitectures() {
@@ -166,6 +167,7 @@ std::vector<Arch> CompiledArchitectures() {
     const auto [end, error] = std::from_chars(entry.data(), entry.data() + entry.size(), a.arch);
     if (error == std::errc{} && a.arch != 0) {
       a.specific = end != entry.data() + entry.size() && *end == 'a';
+      a.is_virtual = entry.ends_with("-virtual");
       out.push_back(a);
     }
     at = comma + 1;
@@ -176,6 +178,7 @@ std::vector<Arch> CompiledArchitectures() {
 bool CompiledFor(std::uint32_t arch) {
   static const std::vector<Arch> compiled = CompiledArchitectures();
   return std::ranges::any_of(compiled, [&](const Arch& a) {
+    if (a.is_virtual) return !a.specific && arch >= a.arch;
     return a.specific ? arch == a.arch : (arch / 10 == a.arch / 10 && arch >= a.arch);
   });
 }

@@ -39,6 +39,55 @@ one Spark and on two.
 
 ---
 
+## D-143: CPU-specific, GPU-agnostic default builds with optional narrow dev override (2026-12-04, status: accepted — owner direction 2026-12-04; amends D-011, D-032, D-082)
+
+**Decision.** Every release and default build is **CPU-architecture-specific**
+(`x86_64` or `aarch64`, explicit `-march`, never `-march=native`) and
+**GPU-agnostic**: one binary per CPU architecture runs on any supported GPU
+without rebuilding.
+
+1. **Universal NVIDIA CUDA default.** On both x86-64 (`native`) and AArch64
+   (`cross`, `spark-native`), CUDA builds default to embedding compressed
+   (`--compress-mode size`, D-140) native SASS for all major Ampere+ CUDA 13.5
+   generations (`80;86;89;90;100;120;121`, using architecture-accelerated
+   `90a-real;100a-real;120a-real;121a-real` on kernel targets and
+   `120a-real;121a-real` on SM120-family CUTLASS block-scaled MMA targets) plus
+   forward-compatible PTX (`90-virtual`, non-`a`, since non-`a` `compute_120+`
+   PTX triggers `sm_120a`-only `block_scale` MMA asm in GGML) so intermediate
+   and future NVIDIA GPUs (`sm_103`, `sm_110`, `sm_122+`, `sm_130+`) JIT
+   automatically via the driver. Turing (`sm_75`) is excluded from the default
+   because llmpalooza's shared CUDA kernels (`decode`, `ggml`, `exl3`, `fa2`)
+   require Ampere (`sm_80+`) primitives (`cp.async`, `mma.sync.m16n8k16`,
+   native BF16, CUTLASS Sm80 grouped GEMM).
+2. **Optional narrow dev override.** Developers may pass
+   `-DLLMP_CUDA_ARCHITECTURES="86"` or `-DLLMP_CUDA_ARCHITECTURES="121"` (and
+   optionally `-DLLMP_CUDA_PTX=OFF`) for fast local inner-loop compiles.
+   SM120-family CUTLASS targets automatically filter the active architecture
+   list and compile stubs cleanly when neither `120` nor `121` is selected.
+3. **Runtime & planner support.** `CompiledFor` across kernel modules,
+   `cuda_report` (`llmp doctor`), and `cuda_contract_test` recognize both
+   native SASS (exact for `a`-suffixed targets, same-major `minor >= compiled`
+   otherwise) and `-virtual` PTX (`device_arch >= ptx_arch`).
+4. **Non-NVIDIA backends.** Future GPU backends (Intel, AMD, Apple) follow the
+   same rule: CPU-specific, GPU-agnostic defaults with runtime capability
+   dispatch rather than per-SKU builds.
+
+**Context.** D-011, D-032, and D-082 originally restricted AArch64 builds to
+`sm_121` SASS only (no PTX) and x86-64 builds to `sm_121` + `sm_86`. With
+capability-driven runtime dispatch (owner, 2026-12-04) and `--compress-mode
+size` (D-140) keeping multi-arch fatbins compact and lazy-loaded, a single
+GPU-agnostic binary per CPU architecture eliminates per-GPU rebuilds and
+supports Ampere through Blackwell and future GPUs out of the box.
+
+**Consequences.** Default CUDA builds take longer on a cold cache and produce a
+larger (still compressed and lazy-loaded) fatbin, offset by ccache sharing and
+the `LLMP_CUDA_ARCHITECTURES` dev override. `LLMP_CUDA_DISCRETE_ARCHITECTURES`
+is retained only as a fallback alias.
+
+**Reopen if.** Fatbin size approaches toolchain/linker limits or a future CUDA
+toolkit drops a legacy generation from the default list (drop the retired arch
+when upgrading the toolkit pin).
+
 ## D-142: Performance qualification requires >= 1.000x parity on prefill and decode separately against the fastest reference (2026-11-23, status: accepted — owner direction 2026-11-23; supersedes D-085's 0.909x / 1.10x floor for performance qualification)
 
 **Decision.** For every supported model, quantization, and mode — existing and

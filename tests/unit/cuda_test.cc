@@ -112,12 +112,19 @@ llmp::base::Report Describe(const CudaFacts& facts) {
 
 TEST(CudaArchitectures, Parse) {
   using llmp::providers::cuda::ParseCudaArchitectures;
+  using llmp::providers::cuda::ParseCudaPtxArchitectures;
   EXPECT_THAT(ParseCudaArchitectures("121-real"), ElementsAre(121));
   EXPECT_THAT(ParseCudaArchitectures("121-real,90-virtual,86"), ElementsAre(121, 86));
   EXPECT_THAT(ParseCudaArchitectures("121-virtual"), IsEmpty());
   EXPECT_THAT(ParseCudaArchitectures("121a-real,121-real"), ElementsAre(121));
   EXPECT_THAT(ParseCudaArchitectures("native,,0,121"), ElementsAre(121));
   EXPECT_THAT(ParseCudaArchitectures(""), IsEmpty());
+
+  EXPECT_THAT(ParseCudaPtxArchitectures("121-real"), IsEmpty());
+  EXPECT_THAT(ParseCudaPtxArchitectures("121-real,121-virtual"), ElementsAre(121));
+  EXPECT_THAT(ParseCudaPtxArchitectures("121a-virtual,121-virtual"), ElementsAre(121));
+  EXPECT_THAT(ParseCudaPtxArchitectures("86,121-real,121-virtual"), ElementsAre(86, 121));
+  EXPECT_THAT(ParseCudaPtxArchitectures(""), IsEmpty());
 }
 
 TEST(CudaVersion, Text) {
@@ -436,6 +443,34 @@ TEST(DescribeCuda, ComputeMode) {
               ElementsAre("GPU 0 is in the prohibited compute mode, so no process can use it"));
   facts.devices[0].compute_mode.reset();
   EXPECT_EQ(Value(Describe(facts), "GPU 0: NVIDIA GB10", "compute mode"), "unknown");
+}
+
+// Forward-compatible PTX (D-143): a build with 90-virtual targets intermediate
+// (sm_103) and future (sm_130) GPUs via driver JIT, while still rejecting an
+// older untargeted GPU.
+TEST(DescribeCuda, ForwardCompatiblePtx) {
+  CudaFacts facts = SparkFacts();
+  facts.built_architectures = {80, 86, 89, 90, 100, 120, 121};
+  facts.built_ptx_architectures = {90};
+  CudaDeviceFacts future = Rtx3080Ti();
+  future.name = "NVIDIA Future GPU";
+  future.major = 13;
+  future.minor = 0;
+  facts.devices = {future};
+  const llmp::base::Report report = Describe(facts);
+  EXPECT_THAT(report.problems, IsEmpty());
+  EXPECT_EQ(Value(report, "NVIDIA driver", "GPU code (this build)"),
+            "sm_80, sm_86, sm_89, sm_90, sm_100, sm_120, sm_121, compute_90 (PTX)");
+  EXPECT_EQ(Value(report, "GPU 0: NVIDIA Future GPU", "compute capability"), "13.0 (sm_130)");
+
+  // Older untargeted GPU (sm_70) is still rejected even with compute_90 PTX.
+  CudaDeviceFacts older = Rtx3080Ti();
+  older.name = "NVIDIA Volta GPU";
+  older.major = 7;
+  older.minor = 0;
+  facts.devices = {older};
+  EXPECT_THAT(Describe(facts).problems,
+              ElementsAre(HasSubstr("no GPU here is one this build has code for")));
 }
 
 // 12.1 is sm_121; a made-up 1.11 is not, and neither is 12.0.

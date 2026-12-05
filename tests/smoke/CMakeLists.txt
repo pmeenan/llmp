@@ -41,7 +41,7 @@ if(LLMP_CUDA)
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/check_doctor.cmake)
   set_tests_properties(smoke.doctor.gpu PROPERTIES LABELS "smoke;gpu" RESOURCE_LOCK llmp_gpu)
 endif()
-if(LLMP_CUDA_DISCRETE_SASS)
+if(LLMP_CUDA_DISCRETE_SASS AND LLMP_TARGET_TRIPLE STREQUAL "x86_64-linux-gnu")
   add_test(NAME smoke.doctor.discrete
            COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:llmp> "-DEMULATOR=${emulator}"
                    -DMODE=discrete -P ${CMAKE_CURRENT_SOURCE_DIR}/check_doctor.cmake)

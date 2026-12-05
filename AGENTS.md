@@ -104,16 +104,20 @@ and license/provenance obligations stay binding. (D-121)
   `max_arch = 121`, or SKU/generation whitelists outside the single central
   capability probe — so untested and future GPUs automatically inherit every
   applicable fast path.
-- **Develop on x86-64 Linux, cross-build, test on Spark.** Workstation: native
-  builds, CPU and qemu AArch64 tests, `gpu-discrete` tests on the RTX 3080 Ti
-  under hostlock when a change needs them (owner, 2026-11-07). Sparks
+- **Develop on x86-64 Linux, cross-build, test on Spark.** Builds are
+  CPU-specific (`x86_64` or `aarch64`, explicit `-march`, never `-march=native`)
+  and **GPU-agnostic by default** (universal compressed NVIDIA SASS +
+  forward-compatible PTX on both x86-64 and AArch64, with optional narrow
+  `-DLLMP_CUDA_ARCHITECTURES=...` for fast local iteration; D-143). Workstation:
+  native builds, CPU and qemu AArch64 tests, `gpu-discrete` tests on the RTX
+  3080 Ti under hostlock when a change needs them (owner, 2026-11-07). Sparks
   (`spark`, `spark-b`; not app config): ARM concurrency, VMM, kernel, GPU,
-  RDMA/NCCL, distributed. Explicit targets only, never `-march=native`; pinned
-  declarative toolchains. Never invent compiler pins, numbers, supported model
-  combinations or license permissions. Each slice builds natively on a Spark.
-  Nothing over 10 minutes runs unless needed now. New Mia
-  reference runs use the [pinned launcher](docs/experiments/fast-swap/baselines.md#default-mia-launcher-for-new-runs-2026-10-03).
-  (D-011, D-012, D-084, D-085)
+  RDMA/NCCL, distributed. Pinned declarative toolchains. Never invent compiler
+  pins, numbers, supported model combinations or license permissions. Each slice
+  builds natively on a Spark. Nothing over 10 minutes runs unless needed now.
+  New Mia reference runs use the
+  [pinned launcher](docs/experiments/fast-swap/baselines.md#default-mia-launcher-for-new-runs-2026-10-03).
+  (D-011, D-012, D-084, D-085, D-143)
 - **Apache-2.0 core with license tiers.** Any permissive license or MPL-2.0 in
   the core (D-091); copyleft in optional modules, shipped by default, with a
   copyleft-disabled profile (D-080). Unknown or proprietary terms need a
@@ -135,7 +139,7 @@ and license/provenance obligations stay binding. (D-121)
 | `mise.toml`, `mise.lock` | Tasks (`setup`, `prepare`, `doctor`, `build`, `test`, `deploy`) and pinned Python (D-070) |
 | `toolchains/` | SDK manifest, locks, host prerequisites, provenance (D-049, D-070, D-071) |
 | `third_party/` | Source lock → `build/sources/` (D-017, D-057); `patches/` (D-077) |
-| `CMakeLists.txt`, `CMakePresets.json`, `cmake/` | Presets `native` (`sm_121`+`sm_86`; test preset `native-gpu`), `cpu`, `cross`, `spark-native`; outputs in `build/<preset>/` (D-062, D-082) |
+| `CMakeLists.txt`, `CMakePresets.json`, `cmake/` | Presets `native` (GPU-agnostic CUDA; test preset `native-gpu`), `cpu`, `cross`, `spark-native`; optional narrow `-DLLMP_CUDA_ARCHITECTURES=...`; outputs in `build/<preset>/` (D-062, D-082, D-143) |
 | `src/` | One directory per [layer](docs/architecture.md#layers-and-dependency-rules) module |
 | `packaging/` | systemd, sysusers/tmpfiles, maintainer scripts, example config, CPack (D-063, D-074) |
 | `.clang-format`, `.clang-tidy`, `.clangd` | Style and lint (D-059) |

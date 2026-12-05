@@ -19,7 +19,7 @@
     {
       "name": "native",
       "inherits": "base",
-      "displayName": "x86-64 native, CUDA for sm_121 and the discrete sm_86",
+      "displayName": "x86-64 native, GPU-agnostic CUDA (universal NVIDIA archs + PTX)",
       "toolchainFile": "${sourceDir}/cmake/toolchains/x86_64-linux-gnu-native.cmake",
       "cacheVariables": {"LLMP_CUDA": "ON", "LLMP_LIBSTDCXX_ASSERTIONS": "ON"}
     },
@@ -33,7 +33,7 @@
     {
       "name": "cross",
       "inherits": "base",
-      "displayName": "AArch64 cross build for DGX Spark, CUDA for sm_121",
+      "displayName": "AArch64 cross build, GPU-agnostic CUDA (universal NVIDIA archs + PTX)",
       "toolchainFile": "${sourceDir}/cmake/toolchains/aarch64-linux-gnu-cross.cmake",
       "cacheVariables": {"LLMP_CUDA": "ON"}
     },

@@ -56,7 +56,7 @@ constexpr std::uint64_t Nvfp4GemmMinRows(std::uint64_t outputs,
 }
 
 #ifndef LLMP_BLOCK_SCALED_MMA_ARCHITECTURES
-#define LLMP_BLOCK_SCALED_MMA_ARCHITECTURES "121a-real"
+#define LLMP_BLOCK_SCALED_MMA_ARCHITECTURES "120a-real,121a-real"
 #endif
 
 // Whether a comma-separated CUDA_ARCHITECTURES list (e.g. "121a-real") carries

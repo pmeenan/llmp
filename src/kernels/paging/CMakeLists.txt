@@ -12,10 +12,9 @@ if(LLMP_CUDA)
                                            gather_rows.cu)
   target_include_directories(llmp_paging_kernels PUBLIC "${PROJECT_SOURCE_DIR}/src")
   target_link_libraries(llmp_paging_kernels PRIVATE llmp_warnings)
-  # sm_121a, as the GGML module's units build, and the profile's discrete
-  # GPUs (D-082).
+  # Universal GPU-agnostic CUDA architectures (or narrow dev override, D-143).
   set_target_properties(llmp_paging_kernels PROPERTIES
-                        CUDA_ARCHITECTURES "121a-real;${LLMP_CUDA_DISCRETE_SASS}"
+                        CUDA_ARCHITECTURES "${LLMP_CUDA_KERNEL_ARCHITECTURES}"
                         INTERFACE_LLMP_DEVICE_BACKEND cuda
                         COMPATIBLE_INTERFACE_STRING LLMP_DEVICE_BACKEND)
 endif()

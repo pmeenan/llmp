@@ -5,11 +5,14 @@
 
 How llmpalooza stays ready for other GPU platforms (Apple silicon, then Intel,
 then AMD, D-110) and operating systems (macOS, Windows) without rewriting large parts of the
-tree, while costing nothing on the GB10 (D-026, D-082). The owner's goal
-(2026-09-29): every platform a compile target of the same tree, with shared
-code maximized. Nothing here is built for another platform yet; this is
-where the seams are, what checks them, and what a port would still have to
-do.
+tree, while costing nothing on the GB10 (D-026, D-082, D-143). The owner's goal
+(2026-09-29, 2026-12-04): every platform a compile target of the same tree, with
+shared code maximized, and **CPU-specific, GPU-agnostic default builds** so one
+binary per CPU architecture runs on any supported GPU (universal compressed
+NVIDIA SASS + forward-compatible PTX for CUDA, with the same GPU-agnostic rule
+for future Intel, AMD, and Apple backends; D-143). Nothing here is built for
+another platform yet; this is where the seams are, what checks them, and what a
+port would still have to do.
 
 **`sm_86` status (DGPU-catchup, 2026-11-15, RTX 3080 Ti):** `mise run test --
 native --gpu` runs 259 `gpu-discrete` tests: 234 pass, 25 skip, 0 fail. Every skip

@@ -29,7 +29,7 @@
 
 namespace llmp::kernels::ggml::nvfp4 {
 
-#if defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
+#if defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED) || defined(CUTLASS_ARCH_MMA_SM120_SUPPORTED)
 
 namespace {
 

@@ -2490,20 +2490,27 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
     const bool has_fp8_gemm = find("llmp.decode.fp8_gemm.fp8_scaled.split") != nullptr;
     for (const std::uint32_t synth_arch : kProfileArches) {
       const std::uint32_t base_f = ex::FeaturesForArch(synth_arch);
+      const std::uint32_t query_arch = de::CompiledFor(synth_arch) ? synth_arch : probe_arch;
       ex::CapabilityQuery q_base{.op = ir::Primitive(ir::Op::kMatMul),
                                  .operands = fp8_matmul_ops,
                                  .rows = 512,
                                  .k = 128,
                                  .n = 128,
-                                 .arch = probe_arch,
+                                 .arch = query_arch,
                                  .features = base_f};
       q_base.policy.options = fp8_opts;
       const auto base_cands = ex::Candidates(*created, q_base);
       ASSERT_FALSE(base_cands.empty()) << "sm_" << synth_arch;
       const auto& base_cap = *created->at(base_cands.front()).capability;
       if (has_fp8_gemm && synth_arch >= 90U) {
-        EXPECT_EQ(created->at(base_cands.front()).name, "llmp.decode.fp8_gemm.fp8_scaled.split")
-            << "sm_" << synth_arch;
+        if (llmp::kernels::CompiledForBlockScaledMma(query_arch)) {
+          EXPECT_EQ(created->at(base_cands.front()).name, "llmp.decode.fp8_gemm.fp8_scaled.split")
+              << "sm_" << synth_arch;
+        } else {
+          EXPECT_EQ(created->at(base_cands.front()).name,
+                    "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8")
+              << "sm_" << synth_arch << " lacks SM120 CUTLASS SASS and must fall back cleanly";
+        }
       }
       for (const std::uint32_t bit : kAllFeatureBits) {
         ex::CapabilityQuery q_plus = q_base;
@@ -2516,6 +2523,69 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
             << "monotonicity violated on sm_" << synth_arch << " adding bit " << bit << " ("
             << created->at(base_cands.front()).name << " -> "
             << created->at(plus_cands.front()).name << ")";
+      }
+    }
+
+    // D-143: llmp_decode_cutlass (fp8_gemm / fp4_gemm) is compiled only for
+    // SM120-family block-scaled MMA archs (120a, 121a). sm_90, sm_100 and
+    // sm_130 (PTX) must never select CUTLASS fp8_gemm/fp4_gemm, while sm_120
+    // and sm_121 must select them.
+    {
+      const std::array fp4_matmul_ops = {
+          ex::OperandFormat{.operand = 0,
+                            .encoding = fmt::Encoding::kNvfp4,
+                            .layout = fmt::Layout::kScaleAtoms,
+                            .params = {.tensor_scale = true, .fp4_inputs = true},
+                            .ne = {128, 128, 1, 1}},
+          ex::OperandFormat{.operand = 1,
+                            .encoding = fmt::Encoding::kF32,
+                            .layout = fmt::Layout::kDense,
+                            .ne = {128, 512, 1, 1}},
+          ex::OperandFormat{.operand = ex::kOutputOperand,
+                            .encoding = fmt::Encoding::kF32,
+                            .layout = fmt::Layout::kDense,
+                            .ne = {128, 512, 1, 1}},
+      };
+      const std::array<std::string_view, 1> fp4_opts{ex::kDeclaredFp4Inputs};
+      const bool has_fp4_gemm = find("llmp.decode.fp4_gemm.nvfp4.scale_atoms") != nullptr;
+      for (const std::uint32_t a : {90U, 100U, 120U, 121U, 130U}) {
+        if (!de::CompiledFor(a)) continue;
+        const bool expect_cutlass = llmp::kernels::CompiledForBlockScaledMma(a);
+        if (has_fp8_gemm) {
+          ex::CapabilityQuery q_fp8{.op = ir::Primitive(ir::Op::kMatMul),
+                                    .operands = fp8_matmul_ops,
+                                    .rows = 512,
+                                    .k = 128,
+                                    .n = 128,
+                                    .arch = a,
+                                    .features = ex::FeaturesForArch(a)};
+          q_fp8.policy.options = fp8_opts;
+          const auto cands = ex::Candidates(*created, q_fp8);
+          ASSERT_FALSE(cands.empty()) << "sm_" << a;
+          EXPECT_EQ(created->at(cands.front()).name,
+                    expect_cutlass ? "llmp.decode.fp8_gemm.fp8_scaled.split"
+                                   : "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8")
+              << "sm_" << a;
+        }
+        if (has_fp4_gemm) {
+          ex::CapabilityQuery q_fp4{.op = ir::Primitive(ir::Op::kMatMul),
+                                    .operands = fp4_matmul_ops,
+                                    .rows = 512,
+                                    .k = 128,
+                                    .n = 128,
+                                    .arch = a,
+                                    .features = ex::FeaturesForArch(a)};
+          q_fp4.policy.options = fp4_opts;
+          const auto cands = ex::Candidates(*created, q_fp4);
+          ASSERT_FALSE(cands.empty()) << "sm_" << a;
+          if (expect_cutlass) {
+            EXPECT_EQ(created->at(cands.front()).name, "llmp.decode.fp4_gemm.nvfp4.scale_atoms")
+                << "sm_" << a;
+          } else {
+            EXPECT_NE(created->at(cands.front()).name, "llmp.decode.fp4_gemm.nvfp4.scale_atoms")
+                << "sm_" << a;
+          }
+        }
       }
     }
   }

@@ -203,6 +203,20 @@ endfunction()
 # above, so they build under the same toolchain and without exceptions.
 include(cmake/LlmpSources.cmake)
 llmp_sources_add()
+# Apply the profile's GPU-agnostic (or narrowed) CUDA architecture lists to
+# third-party CUDA libraries without modifying locked patches (D-143).
+if(LLMP_CUDA)
+  foreach(_llmp_tp_target IN ITEMS llmp_ggml_cuda llmp_ds4_d2r llmp_ds4_hca)
+    if(TARGET ${_llmp_tp_target})
+      set_target_properties(${_llmp_tp_target} PROPERTIES
+                            CUDA_ARCHITECTURES "${LLMP_CUDA_KERNEL_ARCHITECTURES}")
+    endif()
+  endforeach()
+  if(TARGET llmp_exl3_cuda)
+    set_target_properties(llmp_exl3_cuda PROPERTIES
+                          CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  endif()
+endif()
 if(TARGET llmp_pdfium)
   add_compile_definitions(LLMP_MODULE_PDF=1)
 else()

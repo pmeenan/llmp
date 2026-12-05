@@ -10,10 +10,14 @@
 #   LLMP_TARGET_MARCH   the explicit target CPU baseline (never `native`)
 #   LLMP_LINK_FLAGS     how the SDK's Clang links for this target
 #   LLMP_SYSROOT        cross builds only: the sysroot, relative to the SDK
-#   LLMP_CUDA_DISCRETE_ARCHITECTURES
-#                         x86-64 only, optional: the discrete NVIDIA GPUs a
-#                         CUDA build also targets beside the GB10 (D-082), as
-#                         compute capabilities without the dot (86 for sm_86)
+#   LLMP_CUDA_ARCHITECTURES
+#                         optional override: semicolon-separated NVIDIA compute
+#                         capabilities without the dot (e.g. `86` or `121`) for
+#                         fast local iteration; defaults to the universal
+#                         GPU-agnostic set (D-143) on both x86-64 and AArch64
+#   LLMP_CUDA_PTX         default ON: append forward-compatible `-virtual` PTX
+#                         (capped at `compute_90` for non-`a` portability) for
+#                         intermediate and future NVIDIA GPUs (D-143)
 #
 # Compilers and build tools come from the SDK that `mise run setup` provisions;
 # Spark-native also uses the host's declared GNU linker. LLMP_SDK names the
@@ -30,7 +34,8 @@ cmake_path(GET _llmp_cmake_dir PARENT_PATH LLMP_SOURCE_ROOT)
 # CMake re-reads the toolchain file in every try_compile project; these carry
 # the settings there.
 list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES LLMP_SDK LLMP_CUDA LLMP_TOOLCHAIN_DIR
-     LLMP_CUDA_DISCRETE_ARCHITECTURES LLMP_HOST_TOOLCHAIN_DIR LLMP_COMPILER_CACHE LLMP_COMPILER_CACHE_DIR
+     LLMP_CUDA_ARCHITECTURES LLMP_CUDA_PTX LLMP_CUDA_DISCRETE_ARCHITECTURES
+     LLMP_HOST_TOOLCHAIN_DIR LLMP_COMPILER_CACHE LLMP_COMPILER_CACHE_DIR
      LLMP_COMPILER_CACHE_SIZE)
 
 # The SDK -----------------------------------------------------------------------
@@ -274,7 +279,7 @@ endif()
 # CUDA ----------------------------------------------------------------------------
 
 if(NOT DEFINED LLMP_CUDA)
-  set(LLMP_CUDA ON CACHE BOOL "Build CUDA code for sm_121 (and the profile's discrete GPUs, D-082). OFF is the CPU-only profile, which uses no CUDA SDK (D-026).")
+  set(LLMP_CUDA ON CACHE BOOL "Build CUDA code for the GPU-agnostic NVIDIA architecture set (D-143). OFF is the CPU-only profile, which uses no CUDA SDK (D-026).")
 endif()
 
 if(LLMP_CUDA)
@@ -299,32 +304,78 @@ if(LLMP_CUDA)
     endif()
     string(APPEND CMAKE_CUDA_FLAGS_INIT " --compress-mode ${LLMP_CUDA_COMPRESS_MODE}")
   endif()
-  # The GB10, and the discrete GPUs the profile names (D-082), as SASS: no
-  # PTX to JIT (D-011, D-032). Each is named explicitly, never detected.
-  # Spark builds stay GB10-only. LLMP_CUDA_DISCRETE_SASS is the discrete
-  # part, which the kernel modules' own architecture lists add to theirs.
-  set(LLMP_CUDA_DISCRETE_SASS "")
-  if(LLMP_CUDA_DISCRETE_ARCHITECTURES AND NOT LLMP_TARGET_TRIPLE STREQUAL "x86_64-linux-gnu")
-    message(FATAL_ERROR "The ${LLMP_PROFILE} profile targets the GB10 only; discrete GPUs "
-                        "(LLMP_CUDA_DISCRETE_ARCHITECTURES) are an x86-64 target (D-082).")
+  # CPU-specific, GPU-agnostic CUDA default (D-143): embed compressed SASS for
+  # every supported Ampere+ NVIDIA generation plus forward-compatible PTX
+  # (compute_90) on both x86-64 and AArch64. Pass -DLLMP_CUDA_ARCHITECTURES="86"
+  # (or "121") for fast local dev iteration.
+  set(_llmp_default_cuda_architectures 80 86 89 90 100 120 121)
+  if(NOT DEFINED LLMP_CUDA_PTX)
+    set(LLMP_CUDA_PTX ON CACHE BOOL "Include forward-compatible PTX (-virtual, capped at compute_90) for intermediate and future NVIDIA GPUs (D-143)")
   endif()
-  foreach(_llmp_arch IN LISTS LLMP_CUDA_DISCRETE_ARCHITECTURES)
-    if(NOT _llmp_arch MATCHES "^[1-9][0-9]+$" OR _llmp_arch STREQUAL "121")
-      message(FATAL_ERROR "LLMP_CUDA_DISCRETE_ARCHITECTURES: '${_llmp_arch}' is not a "
-                          "discrete GPU's compute capability, such as 86 (D-082)")
+  if(DEFINED LLMP_CUDA_ARCHITECTURES AND NOT LLMP_CUDA_ARCHITECTURES STREQUAL "")
+    set(_llmp_requested_archs ${LLMP_CUDA_ARCHITECTURES})
+  elseif(DEFINED LLMP_CUDA_DISCRETE_ARCHITECTURES AND NOT LLMP_CUDA_DISCRETE_ARCHITECTURES STREQUAL "")
+    set(_llmp_requested_archs 121 ${LLMP_CUDA_DISCRETE_ARCHITECTURES})
+  else()
+    set(_llmp_requested_archs ${_llmp_default_cuda_architectures})
+  endif()
+  set(LLMP_CUDA_ARCH_NUMBERS "")
+  set(LLMP_CUDA_DISCRETE_SASS "")
+  set(LLMP_CUDA_KERNEL_ARCHITECTURES "")
+  set(LLMP_CUDA_BLOCK_SCALED_MMA_ARCHITECTURES "")
+  set(_llmp_cuda_architectures "")
+  set(_llmp_max_arch 0)
+  set(_llmp_accel_archs 90 100 120 121)
+  set(_llmp_sm120_archs 120 121)
+  foreach(_llmp_arch IN LISTS _llmp_requested_archs)
+    if(NOT _llmp_arch MATCHES "^[1-9][0-9]+$")
+      message(FATAL_ERROR "LLMP_CUDA_ARCHITECTURES: '${_llmp_arch}' is not a "
+                          "numeric compute capability, such as 86 or 121 (D-143)")
     endif()
-    list(APPEND LLMP_CUDA_DISCRETE_SASS "${_llmp_arch}-real")
+    if(NOT _llmp_arch IN_LIST LLMP_CUDA_ARCH_NUMBERS)
+      list(APPEND LLMP_CUDA_ARCH_NUMBERS "${_llmp_arch}")
+      list(APPEND _llmp_cuda_architectures "${_llmp_arch}-real")
+      if(_llmp_arch IN_LIST _llmp_accel_archs)
+        list(APPEND LLMP_CUDA_KERNEL_ARCHITECTURES "${_llmp_arch}a-real")
+      else()
+        list(APPEND LLMP_CUDA_KERNEL_ARCHITECTURES "${_llmp_arch}-real")
+      endif()
+      if(_llmp_arch IN_LIST _llmp_sm120_archs)
+        list(APPEND LLMP_CUDA_BLOCK_SCALED_MMA_ARCHITECTURES "${_llmp_arch}a-real")
+      endif()
+      if(NOT _llmp_arch STREQUAL "121")
+        list(APPEND LLMP_CUDA_DISCRETE_SASS "${_llmp_arch}-real")
+      endif()
+      if(_llmp_arch GREATER _llmp_max_arch)
+        set(_llmp_max_arch "${_llmp_arch}")
+      endif()
+    endif()
   endforeach()
-  list(REMOVE_DUPLICATES LLMP_CUDA_DISCRETE_SASS)
+  if(NOT LLMP_CUDA_ARCH_NUMBERS)
+    message(FATAL_ERROR "LLMP_CUDA_ARCHITECTURES must name at least one compute capability (D-143)")
+  endif()
+  set(LLMP_CUDA_PTX_ARCH "")
+  if(LLMP_CUDA_PTX AND _llmp_max_arch GREATER 0)
+    # Cap forward-compatible PTX at compute_90: non-`a` compute_120/121 PTX
+    # triggers upstream GGML's `__CUDA_ARCH__ >= 1200` block_scale MMA inline
+    # asm, which ptxas rejects on non-`a` targets. compute_90 PTX compiles
+    # cleanly across all modules and JITs on sm_103, sm_110, sm_122+, sm_130+.
+    if(_llmp_max_arch GREATER 90)
+      set(LLMP_CUDA_PTX_ARCH "90")
+    else()
+      set(LLMP_CUDA_PTX_ARCH "${_llmp_max_arch}")
+    endif()
+    list(APPEND _llmp_cuda_architectures "${LLMP_CUDA_PTX_ARCH}-virtual")
+    list(APPEND LLMP_CUDA_KERNEL_ARCHITECTURES "${LLMP_CUDA_PTX_ARCH}-virtual")
+  endif()
   # One list for llmpalooza's code, the kernel modules, the probe that `llmp
   # doctor` reports and the test labels, so CMAKE_CUDA_ARCHITECTURES is not
   # a separate knob (try_compile projects pass on the same list).
-  set(_llmp_cuda_architectures 121-real ${LLMP_CUDA_DISCRETE_SASS})
   if(DEFINED CMAKE_CUDA_ARCHITECTURES
      AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "${_llmp_cuda_architectures}")
     message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}', but this "
-                        "profile builds '${_llmp_cuda_architectures}': name discrete GPUs with "
-                        "LLMP_CUDA_DISCRETE_ARCHITECTURES instead (D-082).")
+                        "profile builds '${_llmp_cuda_architectures}': select GPU targets with "
+                        "LLMP_CUDA_ARCHITECTURES instead (D-143).")
   endif()
   set(CMAKE_CUDA_ARCHITECTURES ${_llmp_cuda_architectures})
 
