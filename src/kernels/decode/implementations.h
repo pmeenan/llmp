@@ -79,10 +79,13 @@ std::string ImplementationName(const Bound& bound);
 // declares it, identity and all.
 std::expected<Bound, std::string> Bind(const execution::Implementation& implementation);
 
-// Whether this build has SASS that runs on a device of architecture
-// `arch` (CUDA's major · 10 + minor): an `sm_XY` cubin on X.Y up to the
-// next major, an arch-specific `sm_XYa` on X.Y only.
+// Whether this build has SASS or forward-compatible PTX that runs on a device
+// of architecture `arch` (CUDA's major · 10 + minor).
 bool CompiledFor(std::uint32_t arch);
+
+// Whether this build's SM120-family CUTLASS unit (llmp_decode_cutlass) has
+// SASS for `arch`.
+bool CompiledForBlockScaledMma(std::uint32_t arch);
 
 }  // namespace llmp::kernels::decode
 

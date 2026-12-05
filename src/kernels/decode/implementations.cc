@@ -2389,4 +2389,8 @@ bool CompiledFor(std::uint32_t arch) {
   });
 }
 
+bool CompiledForBlockScaledMma(std::uint32_t arch) {
+  return llmp::kernels::CompiledForBlockScaledMma(arch);
+}
+
 }  // namespace llmp::kernels::decode

@@ -2503,7 +2503,7 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
       ASSERT_FALSE(base_cands.empty()) << "sm_" << synth_arch;
       const auto& base_cap = *created->at(base_cands.front()).capability;
       if (has_fp8_gemm && synth_arch >= 90U) {
-        if (llmp::kernels::CompiledForBlockScaledMma(query_arch)) {
+        if (de::CompiledForBlockScaledMma(query_arch)) {
           EXPECT_EQ(created->at(base_cands.front()).name, "llmp.decode.fp8_gemm.fp8_scaled.split")
               << "sm_" << synth_arch;
         } else {
@@ -2550,7 +2550,7 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
       const bool has_fp4_gemm = find("llmp.decode.fp4_gemm.nvfp4.scale_atoms") != nullptr;
       for (const std::uint32_t a : {90U, 100U, 120U, 121U, 130U}) {
         if (!de::CompiledFor(a)) continue;
-        const bool expect_cutlass = llmp::kernels::CompiledForBlockScaledMma(a);
+        const bool expect_cutlass = de::CompiledForBlockScaledMma(a);
         if (has_fp8_gemm) {
           ex::CapabilityQuery q_fp8{.op = ir::Primitive(ir::Op::kMatMul),
                                     .operands = fp8_matmul_ops,

@@ -1385,7 +1385,7 @@ TEST_F(KvQuantTest, TheRegistryDeclaresEachWithItsCapability) {
   EXPECT_EQ(attention(Encoding::kQ8_0, 512, 1, arch), Of{std::string(kg::kFlashAttnVecQ8Name)});
   EXPECT_EQ(attention(Encoding::kQ4_0, 512, 1, arch), Of{});
   EXPECT_EQ(attention(Encoding::kQ5_0, 256, 1, arch), Of{});
-  EXPECT_EQ(attention(Encoding::kQ8_0, 256, 1, 90), Of{});  // no SASS for sm_90
+  EXPECT_EQ(attention(Encoding::kQ8_0, 256, 1, 75), Of{});  // no SASS/PTX for sm_75
   // F32 sinks are taken; sinks in another encoding are not.
   for (const auto& [sink, want] :
        {std::pair{Encoding::kF32, Of{std::string(kg::kFlashAttnVecQ8Name)}},
