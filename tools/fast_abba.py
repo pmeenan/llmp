@@ -47,6 +47,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shlex
 import signal
 import socket
@@ -1384,6 +1385,120 @@ def warmup_engine(
                     f.result()
 
 
+_NONCE_SPEED_1_RE = re.compile(r"^d(\d+)_r(\d+)_1$")
+_NONCE_SPEED_GEN_RE = re.compile(r"^d(\d+)_r(\d+)_gen(\d+)$")
+_NONCE_BATCH_1_RE = re.compile(r"^c(\d+)_1_(\d+)$")
+_NONCE_BATCH_GEN_RE = re.compile(r"^c(\d+)_gen_(\d+)$")
+
+
+class PromptNonceAllocator:
+    """Pure stateless, fixed-width bijective prompt nonce encoder.
+
+    Maps every `(block_idx, arm_rep, tag)` key directly to a unique 60-bit
+    integer without any mutable state or call-order dependence, then encodes
+    that integer in base `len(pool)` into a fixed-width token prefix
+    (`width = max(5, ceil(60 / log2(len(pool))))`; 5 tokens for a 4096-token
+    pool). Because the mapping is stateless and bijective:
+    - Paired ref and cand arms receive identical prompts.
+    - `--resume` at block `k > 0` produces byte-identical prompts to block `k`
+      of an uninterrupted run.
+    - Distinct `(block_idx, arm_rep, tag)` keys never collide.
+    """
+
+    _KEY_BITS = 60
+
+    def __init__(self, pool: Sequence[int]) -> None:
+        self.pool: list[int] = list(pool)
+        self.width: int = 0
+        if len(self.pool) >= 2:
+            p_len = len(self.pool)
+            w = 1
+            cap = p_len
+            target = 1 << self._KEY_BITS
+            while cap < target:
+                w += 1
+                cap *= p_len
+            self.width = w
+
+    @classmethod
+    def from_ids(cls, ids: Sequence[int], max_pool: int = 4096) -> "PromptNonceAllocator":
+        pool: list[int] = []
+        seen: set[int] = set()
+        for tid in ids:
+            if tid not in seen:
+                seen.add(tid)
+                pool.append(tid)
+                if len(pool) >= max_pool:
+                    break
+        return cls(pool)
+
+    @staticmethod
+    def key_to_index(*, block_idx: int, arm_rep: int, tag: str) -> int:
+        """Pure stateless injection from `(block_idx, arm_rep, tag)` to `[0, 2^60)`."""
+        if not (0 <= block_idx < 1024):
+            raise ValueError(f"block_idx out of range for nonce encoding: {block_idx}")
+        if not (0 <= arm_rep < 8):
+            raise ValueError(f"arm_rep out of range for nonce encoding: {arm_rep}")
+        m = _NONCE_SPEED_1_RE.match(tag)
+        if m is not None:
+            kind, a, b, c = 0, int(m.group(1)), int(m.group(2)), 0
+        elif (m := _NONCE_SPEED_GEN_RE.match(tag)) is not None:
+            kind, a, b, c = 1, int(m.group(1)), int(m.group(2)), int(m.group(3))
+        elif (m := _NONCE_BATCH_1_RE.match(tag)) is not None:
+            kind, a, b, c = 2, int(m.group(1)), int(m.group(2)), 0
+        elif (m := _NONCE_BATCH_GEN_RE.match(tag)) is not None:
+            kind, a, b, c = 3, int(m.group(1)), int(m.group(2)), 0
+        else:
+            # Extensibility fallback for non-standard tags: kind=4 + 44-bit hash.
+            h = int.from_bytes(
+                hashlib.sha256(f"{block_idx}:{arm_rep}:{tag}".encode("utf-8")).digest()[:6],
+                "little",
+            ) & ((1 << 44) - 1)
+            return (4 << 57) | (block_idx << 47) | (arm_rep << 44) | h
+
+        if not (0 <= a < (1 << 20)):
+            raise ValueError(f"depth/cell out of range for nonce encoding: {a}")
+        if not (0 <= b < 1024):
+            raise ValueError(f"repeat/stream out of range for nonce encoding: {b}")
+        if not (0 <= c < (1 << 14)):
+            raise ValueError(f"gen_n out of range for nonce encoding: {c}")
+        # 3-bit kind | 10-bit block_idx | 3-bit arm_rep | 10-bit b | 20-bit a | 14-bit c = 60 bits
+        return (
+            (kind << 57)
+            | (block_idx << 47)
+            | (arm_rep << 44)
+            | (b << 34)
+            | (a << 14)
+            | c
+        )
+
+    def encode_index(self, prompt: list[int], idx: int) -> list[int]:
+        if not prompt or len(self.pool) < 2:
+            return prompt
+        p_len = len(self.pool)
+        w = self.width
+        if len(prompt) < w:
+            raise ValueError(
+                f"prompt too short ({len(prompt)}) for fixed-width nonce prefix ({w} tokens)"
+            )
+        prefix: list[int] = []
+        rem = idx
+        for pos in range(w):
+            digit = rem % p_len
+            rem //= p_len
+            # Offset each position bijectively so idx=0 differs from prompt[:w].
+            prefix.append(self.pool[(digit + pos + 1) % p_len])
+        if rem != 0:
+            raise ValueError(f"nonce index {idx} overflowed fixed width {w} (pool={p_len})")
+        return [*prefix, *prompt[w:]]
+
+    def apply(self, prompt: list[int], *, block_idx: int, arm_rep: int, tag: str) -> list[int]:
+        if not prompt or len(self.pool) < 2:
+            return prompt
+        idx = self.key_to_index(block_idx=block_idx, arm_rep=arm_rep, tag=tag)
+        return self.encode_index(prompt, idx)
+
+
 def run_arm_workload(
     *,
     api: str,
@@ -1403,6 +1518,7 @@ def run_arm_workload(
     arm_rep: int = 0,
     blocks_completed: int = 0,
     phase: str | None = None,
+    nonce_allocator: PromptNonceAllocator | None = None,
 ) -> dict[str, Any]:
     """Execute speed and/or batch workloads for a single arm against one running server."""
     started = time.monotonic()
@@ -1516,31 +1632,24 @@ def run_arm_workload(
     cell_windows: dict[str, list[tuple[float, float]]] = {}
     speed_rows: list[dict[str, Any]] = []
     batch_cells: list[dict[str, Any]] = []
-    nonce_pool: list[int] = []
+    local_allocator: PromptNonceAllocator | None = None
     if cfg.unique_prompts:
-        seen_ids: set[int] = set()
-        for tid in ids:
-            if tid not in seen_ids:
-                seen_ids.add(tid)
-                nonce_pool.append(tid)
-                if len(nonce_pool) >= 4096:
-                    break
-    def _with_nonce(prompt: list[int], tag: str) -> list[int]:
-        if not cfg.unique_prompts or not prompt or not nonce_pool:
-            return prompt
-        # Derive the shared prompt nonce strictly from (block_idx, arm_rep, tag)
-        # so reference and candidate receive identical prompts in every paired
-        # arm/cell/repeat while staying unique across arms, blocks, cells, and
-        # repeats (defeating server prefix caches without breaking ABBA pairing).
-        key = f"b{block_idx}:rep{arm_rep}:{tag}"
-        h = int.from_bytes(
-            hashlib.sha256(key.encode("utf-8")).digest()[:4],
-            "little",
+        local_allocator = (
+            nonce_allocator
+            if nonce_allocator is not None
+            else PromptNonceAllocator.from_ids(ids)
         )
-        tok0 = nonce_pool[h % len(nonce_pool)]
-        if tok0 == prompt[0] and len(nonce_pool) > 1:
-            tok0 = nonce_pool[(h + 1) % len(nonce_pool)]
-        return [tok0, *prompt[1:]]
+
+    def _with_nonce(prompt: list[int], tag: str) -> list[int]:
+        if not cfg.unique_prompts or not prompt or local_allocator is None:
+            return prompt
+        # Pure stateless bijection from (block_idx, arm_rep, tag) to a
+        # fixed-width prefix so reference and candidate receive identical
+        # prompts, --resume reproduces identical prompts, and distinct keys
+        # never collide.
+        return local_allocator.apply(
+            prompt, block_idx=block_idx, arm_rep=arm_rep, tag=tag
+        )
 
     try:
         if run_speed:
@@ -2586,6 +2695,8 @@ def run_abba(
                 flush=True,
             )
 
+    nonce_allocator = PromptNonceAllocator.from_ids(ids) if cfg.unique_prompts else None
+
     def _run_one_arm(
         engine_key: str,
         srv: EngineServer,
@@ -2621,6 +2732,7 @@ def run_abba(
                 arm_rep=arm_rep,
                 blocks_completed=blocks_completed,
                 phase=phase,
+                nonce_allocator=nonce_allocator,
             )
             arm["engine"] = engine_key
             return arm

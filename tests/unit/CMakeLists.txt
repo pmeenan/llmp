@@ -2545,6 +2545,7 @@ if(LLMP_CUDA)
   target_include_directories(kernel_autotune_gpu_test SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(kernel_autotune_gpu_test PRIVATE llmp_runtime_llm llmp_cuda_probe
-                                                         llmp_device_runtime llmp_exl3_kernels)
+                                                         llmp_device_runtime llmp_exl3_kernels
+                                                         llmp_kernel_set llmp_ggml_kernels)
   llmp_gpu_gtest(kernel_autotune_gpu_test DISCRETE ALL)
 endif()

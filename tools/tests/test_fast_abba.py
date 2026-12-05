@@ -2756,6 +2756,166 @@ class ResumeAndBlockTimeoutTests(unittest.TestCase):
             # Every measured prompt within an engine is unique (no prefix cache reuse).
             self.assertEqual(len(set(p for _, p in llmp_prompts)), len(llmp_prompts))
 
+    def test_unique_prompts_zero_collisions_multi_block_c1_c2_c4(self) -> None:
+        """Multi-block C1/C2/C4 workload with --unique-prompts must have zero prompt collisions."""
+        tracker = _OverlapTracker()
+        ids = _make_ids(8192)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "unique_c1_c2_c4"
+            llmp_srv, ref_srv = self._make_pair(tracker)
+            cfg = self._small_cfg(
+                blocks=4,
+                depths=(64,),
+                cells=(1, 2, 4),
+                repeats=2,
+                gen=8,
+                prompt=64,
+                mode="dual",
+                split_phases="never",
+                unique_prompts=True,
+                no_solo=True,
+            )
+            fa.run_abba(
+                cfg=cfg,
+                ids=ids,
+                llmp_server=llmp_srv,
+                ref_server=ref_srv,
+                out_dir=out_dir,
+                model_size_gib=10.0,
+            )
+
+            def _measured(srv: _MockEngineServer) -> list[tuple[int, tuple[int, ...]]]:
+                return [
+                    (int(req.get("max_tokens", req.get("n_predict", 0))), tuple(req["prompt"]))
+                    for req in srv.requests_seen
+                    if int(req.get("max_tokens", req.get("n_predict", 0))) != 4
+                ]
+
+            llmp_prompts = _measured(llmp_srv)
+            ref_prompts = _measured(ref_srv)
+            # 4 blocks * 2 arm_reps * (2 repeats * 2 speed + (1+2+4)*2 batch) = 8 * 18 = 144.
+            self.assertEqual(len(llmp_prompts), 144)
+            self.assertEqual(sorted(llmp_prompts), sorted(ref_prompts))
+            self.assertEqual(len(set(p for _, p in llmp_prompts)), len(llmp_prompts))
+
+        # Also exercise PromptNonceAllocator directly across 10 blocks of C1/C2/C4
+        # including the exact (b=1, rep=1, c4_gen_0) vs (b=2, rep=0, c1_gen_0) case.
+        alloc = fa.PromptNonceAllocator.from_ids(ids)
+        base_prompt = ids[:1024]
+        seen_prompts: dict[tuple[int, ...], tuple[int, int, str]] = {}
+        for b in range(10):
+            for rep in (0, 1):
+                for cell in (1, 2, 4):
+                    for i in range(cell):
+                        for kind in ("1", "gen"):
+                            tag = f"c{cell}_{kind}_{i}"
+                            p_ref = tuple(alloc.apply(base_prompt, block_idx=b, arm_rep=rep, tag=tag))
+                            p_cand = tuple(alloc.apply(base_prompt, block_idx=b, arm_rep=rep, tag=tag))
+                            self.assertEqual(p_ref, p_cand)
+                            self.assertNotIn(
+                                p_ref,
+                                seen_prompts,
+                                f"collision between {(b, rep, tag)} and {seen_prompts.get(p_ref)}",
+                            )
+                            seen_prompts[p_ref] = (b, rep, tag)
+
+    def test_unique_prompts_resume_matches_uninterrupted_and_zero_collisions(self) -> None:
+        """Resuming at block 1 must emit byte-identical prompts to block 1 of an uninterrupted run and zero collisions with block 0."""
+        tracker = _OverlapTracker()
+        ids = _make_ids(8192)
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Uninterrupted 2-block run
+            out_full = pathlib.Path(tmp) / "full"
+            llmp_full, ref_full = self._make_pair(tracker)
+            cfg_full = self._small_cfg(
+                blocks=2,
+                depths=(64,),
+                cells=(1, 2),
+                repeats=2,
+                gen=8,
+                prompt=64,
+                mode="dual",
+                split_phases="never",
+                unique_prompts=True,
+                no_solo=True,
+            )
+            fa.run_abba(
+                cfg=cfg_full,
+                ids=ids,
+                llmp_server=llmp_full,
+                ref_server=ref_full,
+                out_dir=out_full,
+                model_size_gib=10.0,
+            )
+
+            # 2. Split run: block 0 only, then --resume for blocks=2 (executes block 1)
+            out_res = pathlib.Path(tmp) / "resumed"
+            llmp_b0, ref_b0 = self._make_pair(tracker)
+            cfg_b0 = self._small_cfg(
+                blocks=1,
+                depths=(64,),
+                cells=(1, 2),
+                repeats=2,
+                gen=8,
+                prompt=64,
+                mode="dual",
+                split_phases="never",
+                unique_prompts=True,
+                no_solo=True,
+            )
+            fa.run_abba(
+                cfg=cfg_b0,
+                ids=ids,
+                llmp_server=llmp_b0,
+                ref_server=ref_b0,
+                out_dir=out_res,
+                model_size_gib=10.0,
+            )
+            llmp_b1, ref_b1 = self._make_pair(tracker)
+            cfg_b1 = self._small_cfg(
+                blocks=2,
+                depths=(64,),
+                cells=(1, 2),
+                repeats=2,
+                gen=8,
+                prompt=64,
+                mode="dual",
+                split_phases="never",
+                unique_prompts=True,
+                no_solo=True,
+            )
+            fa.run_abba(
+                cfg=cfg_b1,
+                ids=ids,
+                llmp_server=llmp_b1,
+                ref_server=ref_b1,
+                out_dir=out_res,
+                model_size_gib=10.0,
+                resume=True,
+            )
+
+            def _measured(srv: _MockEngineServer) -> list[tuple[int, tuple[int, ...]]]:
+                return [
+                    (int(req.get("max_tokens", req.get("n_predict", 0))), tuple(req["prompt"]))
+                    for req in srv.requests_seen
+                    if int(req.get("max_tokens", req.get("n_predict", 0))) != 4
+                ]
+
+            full_llmp = _measured(llmp_full)
+            b0_llmp = _measured(llmp_b0)
+            b1_llmp = _measured(llmp_b1)
+            b1_ref = _measured(ref_b1)
+            # Resumed block 1 must be byte-identical to block 1 of uninterrupted run!
+            self.assertEqual(sorted(b0_llmp + b1_llmp), sorted(full_llmp))
+            # Block 1 ref/cand pairing intact:
+            self.assertEqual(sorted(b1_llmp), sorted(b1_ref))
+            # Zero collisions between block 0 and resumed block 1!
+            b0_set = {p for _, p in b0_llmp}
+            b1_set = {p for _, p in b1_llmp}
+            self.assertEqual(len(b0_set), len(b0_llmp))
+            self.assertEqual(len(b1_set), len(b1_llmp))
+            self.assertTrue(b0_set.isdisjoint(b1_set))
+
     def test_resume_rejects_mismatched_unique_prompts_and_schedule(self) -> None:
         """--resume must reject checkpoints whose unique_prompts or prompt_schedule differs."""
         tracker = _OverlapTracker()

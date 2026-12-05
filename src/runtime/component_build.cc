@@ -559,9 +559,7 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
   }
   const auto backend = hold.backend->Backend();
   const bool fp4_device = (backend.Device().features & execution::kFp4Mma) != 0;
-  constexpr std::uint32_t kFp8GemmFeatures =
-      execution::kHwFp8 | execution::kTma | execution::kBlockScaledMma;
-  const bool fp8_device = (backend.Device().features & kFp8GemmFeatures) == kFp8GemmFeatures;
+  const bool fp8_device = (backend.Device().features & execution::kHwFp8) != 0;
   // Each stage's numerical facts, from its own artifact. A block drafter's
   // injection runs in its target's steps; those products read the drafter's
   // weights, so the target's programs also carry the drafter's own facts for
@@ -1575,9 +1573,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         }
         const auto& dev_facts = hold->backend->device();
         const bool fp4_device = (dev_facts.features & execution::kFp4Mma) != 0;
-        constexpr std::uint32_t kFp8GemmFeatures =
-            execution::kHwFp8 | execution::kTma | execution::kBlockScaledMma;
-        const bool fp8_device = (dev_facts.features & kFp8GemmFeatures) == kFp8GemmFeatures;
+        const bool fp8_device = (dev_facts.features & execution::kHwFp8) != 0;
         if (policy_ok) {
           auto numerical = AdmittedNumerics(
               hold->spec, hold->sources.at(0), artifact->sources(), hold->numerical_semantics[0],

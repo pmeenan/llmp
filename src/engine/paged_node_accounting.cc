@@ -31,8 +31,21 @@ bool PagedNode::ChargeRuntime(catalog::ExtentId& held, std::uint64_t& charged, s
     return true;
   }
   // Before the scheduler runs, or once it stopped, there is nothing to
-  // charge against: only the count changes.
+  // charge against in the catalog, but a configured budget still bounds
+  // non-forced pre-start growth.
   if (scheduler_ == nullptr || torn_down_) {
+    if (!torn_down_ && !force && charge > charged && budget_.value() > 0) {
+      const std::uint64_t cap = budget_.value();
+      const std::uint64_t occupancy = catalog_.OccupancyOf(domain_).Total().value();
+      const std::uint64_t pending = host_charged_ + token_charged_ + request_charged_ - charged;
+      const std::uint64_t others = occupancy + pending;
+      if (occupancy > cap || pending > cap - occupancy || charge > cap - others) {
+        if (shortfall != nullptr) {
+          *shortfall = others + charge - cap;
+        }
+        return false;
+      }
+    }
     charged = charge;
     return true;
   }
@@ -236,6 +249,19 @@ bool PagedNode::TryChargeHost(std::uint64_t bytes) {
   CollectHostReleases();
   if (bytes > UINT64_MAX - host_total_ || host_total_ + bytes > UINT64_MAX - (kPagedExtent - 1))
     return false;
+  if (scheduler_ == nullptr && budget_.value() > 0 && bytes > 0) {
+    const std::uint64_t cap = budget_.value();
+    const std::uint64_t occupancy = catalog_.OccupancyOf(domain_).Total().value();
+    if (occupancy > cap) return false;
+    std::uint64_t remaining = cap - occupancy;
+    if (host_total_ > remaining) return false;
+    remaining -= host_total_;
+    if (token_charged_ > remaining) return false;
+    remaining -= token_charged_;
+    if (request_charged_ > remaining) return false;
+    remaining -= request_charged_;
+    if (bytes > remaining) return false;
+  }
   if (!Recharge(host_total_ + bytes, false, nullptr)) return false;
   host_total_ += bytes;
   return true;

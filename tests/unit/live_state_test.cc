@@ -2034,3 +2034,24 @@ TEST_F(TokenBoundaryStateTest, TinyIdleHistoryAvoidsAnUnfundedProspectiveExtent)
   memory.Settle();
   EXPECT_EQ(Occupancy(), fixed_);
 }
+
+TEST(PagedNodePreStartAccountingTest, PreStartTryChargeHostEnforcesConfiguredBudget) {
+  en::PagedNode node({.compute_streams = 1, .slots = 2, .slot_bytes = kExtent});
+  ASSERT_TRUE(node.Open());
+  const std::uint64_t fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+  ASSERT_TRUE(node.SetBudget(Bytes(fixed + (2 * kExtent))).has_value());
+
+  EXPECT_TRUE(node.TryChargeHost(kExtent));
+  EXPECT_EQ(node.host_counted(), kExtent);
+  // Requesting 2 more extents exceeds the 2-extent pre-start headroom.
+  EXPECT_FALSE(node.TryChargeHost(2 * kExtent));
+  EXPECT_EQ(node.host_counted(), kExtent);
+  // After releasing the first extent, 2 extents fit exactly.
+  node.UnchargeHost(kExtent);
+  EXPECT_EQ(node.host_counted(), 0U);
+  EXPECT_TRUE(node.TryChargeHost(2 * kExtent));
+  EXPECT_EQ(node.host_counted(), 2 * kExtent);
+  EXPECT_FALSE(node.TryChargeHost(1));
+  node.UnchargeHost(2 * kExtent);
+  ASSERT_TRUE(node.TearDown({}).has_value());
+}

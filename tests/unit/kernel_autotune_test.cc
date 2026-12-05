@@ -662,6 +662,27 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneAccountsVmmBudgetAndRacesAllSuppo
       kernels::StepBackend b;
       b.lower = [this](const kernels::LowerInput& in)
           -> std::expected<std::unique_ptr<kernels::StepProgram>, std::string> {
+        // Enforce the exact ggml/lower.cc:11588 typed-ports contract,
+        // ggml/lower.cc:1202 listed-weights contract, and stateless no-kState contract.
+        if (!std::ranges::equal(in.io.inputs, in.plan.graph.inputs()) ||
+            !std::ranges::equal(in.io.outputs, in.plan.graph.outputs()) ||
+            in.io.inputs.empty() || in.io.outputs.empty()) {
+          return std::unexpected("lowering needs the graph's exact typed ports");
+        }
+        for (const auto& node : in.plan.graph.nodes()) {
+          if (node.key.op == ir::Op::kState && !in.token) {
+            return std::unexpected("stateless GGML refuses state in the source graph");
+          }
+          if (node.key.op == ir::Op::kWeight) {
+            const ir::TensorId tid = node.out[0];
+            const bool listed = std::ranges::any_of(in.io.weights, [&](const components::StepWeight& w) {
+              return w.tensor == tid && !w.parts.empty();
+            });
+            if (!listed) {
+              return std::unexpected("a weight the step does not list");
+            }
+          }
+        }
         if (!in.plan.steps.empty()) {
           const auto& impl = reg_ref.at(in.plan.steps[0].implementation);
           lowered_ops.push_back(impl.operation);
@@ -773,6 +794,275 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneAccountsVmmBudgetAndRacesAllSuppo
   EXPECT_EQ(dev->memory->reservations(), 0U);
   EXPECT_EQ(dev->memory->backings(), 0U);
   EXPECT_TRUE(dev->execution->DestroyStream(*stream).has_value());
+}
+
+TEST(KernelAutotuneTest, BackendStartupAutotunePinsVmmAndBudgetOnFailedCompletionFence) {
+  const auto reg = MakeTestMatMulRegistry();
+  planner::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+  planner::Policy policy{};
+
+  const std::vector<AutotuneShapeCandidate> shapes{
+      AutotuneShapeCandidate{
+          .op = ir::Primitive(ir::Op::kMatMul),
+          .weight_encoding = format::Encoding::kF16,
+          .input_encoding = format::Encoding::kF32,
+          .output_encoding = format::Encoding::kF32,
+          .k = 64,
+          .n = 64,
+      },
+  };
+
+  struct FakeLaunch final : kernels::StepLaunch {
+    std::expected<std::unique_ptr<kernels::Recorded>, kernels::StepFailure> Capture(
+        providers::NativeStream,
+        const std::function<std::expected<void, kernels::StepFailure>()>&) override {
+      return std::unexpected(kernels::StepFailure{.detail = "unused"});
+    }
+    std::expected<void, kernels::StepFailure> Launch(providers::NativeStream,
+                                                     const kernels::Recorded&) override {
+      return {};
+    }
+  };
+  struct FakeProgram final : kernels::StepProgram {
+    std::uint64_t scratch_bytes() const override { return 0; }
+    std::uint64_t host_bytes() const override { return 0; }
+    std::uint64_t launches() const override { return 1; }
+    std::span<const kernels::InputSlot> inputs() const override { return {}; }
+    std::span<const kernels::OutputSlot> outputs() const override { return {}; }
+    std::span<const kernels::TensorUse> tensors() const override { return {}; }
+    std::expected<void, kernels::StepFailure> Bind(kernels::StepLaunch&) override { return {}; }
+    std::expected<void, kernels::StepFailure> Run(kernels::StepLaunch&,
+                                                  providers::NativeStream) const override {
+      return {};
+    }
+  };
+  struct TrackingProbeBackend final : public kernels::DeviceBackend {
+    const execution::Registry& reg_ref;
+    planner::DeviceFacts dev_facts;
+    int& release_workspaces_calls;
+
+    TrackingProbeBackend(const execution::Registry& r, planner::DeviceFacts d, int& releases)
+        : reg_ref(r), dev_facts(std::move(d)), release_workspaces_calls(releases) {}
+
+    std::uint64_t library_workspace_bytes() const override { return 4096; }
+    std::uint64_t persistent_bytes() const override { return 0; }
+    std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t) override { return 0; }
+    const execution::Registry& registry() const override { return reg_ref; }
+    const planner::DeviceFacts& device() const override { return dev_facts; }
+    kernels::StepBackend Backend() override {
+      kernels::StepBackend b;
+      b.lower = [](const kernels::LowerInput& in)
+          -> std::expected<std::unique_ptr<kernels::StepProgram>, std::string> {
+        if (!std::ranges::equal(in.io.inputs, in.plan.graph.inputs()) ||
+            !std::ranges::equal(in.io.outputs, in.plan.graph.outputs())) {
+          return std::unexpected("lowering needs the graph's exact typed ports");
+        }
+        return std::make_unique<FakeProgram>();
+      };
+      return b;
+    }
+    std::expected<void, std::string> FundConstruction(std::function<bool(std::uint64_t)>,
+                                                      std::function<void(std::uint64_t)>) override {
+      return {};
+    }
+    std::expected<void, std::string> Declare(std::span<const execution::TunedShape>,
+                                             std::function<bool(std::uint64_t)>,
+                                             std::function<void(std::uint64_t)>,
+                                             kernels::DeclaredDefaults) override {
+      return {};
+    }
+    std::expected<void, std::string> BindWorkspaces(std::span<const std::uint64_t>) override {
+      return {};
+    }
+    void ReleaseWorkspaces() override { ++release_workspaces_calls; }
+    std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> Launch(providers::AddressRange,
+                                                                            bool) override {
+      return std::make_unique<FakeLaunch>();
+    }
+  };
+
+  struct FailingFenceExecution final : public providers::DeviceExecution {
+    providers::DeviceExecution& inner;
+    bool fail_record = false;
+    bool fail_query = false;
+
+    explicit FailingFenceExecution(providers::DeviceExecution& e, bool fr, bool fq)
+        : inner(e), fail_record(fr), fail_query(fq) {}
+
+    std::expected<providers::StreamId, providers::Failure> CreateStream(
+        providers::StreamPriority priority) override {
+      return inner.CreateStream(priority);
+    }
+    std::expected<void, providers::Failure> DestroyStream(providers::StreamId s) override {
+      return inner.DestroyStream(s);
+    }
+    std::expected<void, providers::Failure> Copy(providers::StreamId s, std::uint64_t dst,
+                                                 std::uint64_t src, base::Bytes sz) override {
+      return inner.Copy(s, dst, src, sz);
+    }
+    std::expected<void, providers::Failure> Zero(providers::StreamId s, std::uint64_t dst,
+                                                 base::Bytes sz) override {
+      return inner.Zero(s, dst, sz);
+    }
+    std::expected<providers::NativeStream, providers::Failure> Submission(
+        providers::StreamId s) override {
+      return inner.Submission(s);
+    }
+    std::expected<void, providers::Failure> Wait(providers::StreamId s,
+                                                 providers::FenceId f) override {
+      return inner.Wait(s, f);
+    }
+    std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId s) override {
+      if (fail_record) {
+        return std::unexpected(providers::Failure{
+            .error = providers::ProviderError::kUnknown, .detail = "injected Record failure"});
+      }
+      return inner.Record(s);
+    }
+    std::expected<providers::FenceState, providers::Failure> Query(providers::FenceId f) override {
+      if (fail_query) {
+        return std::unexpected(providers::Failure{
+            .error = providers::ProviderError::kUnknown, .detail = "injected Query failure"});
+      }
+      return inner.Query(f);
+    }
+    std::expected<void, providers::Failure> Release(providers::FenceId f) override {
+      return inner.Release(f);
+    }
+  };
+
+  for (const bool fail_record : {true, false}) {
+    auto dev = providers::OpenDevice(0);
+    ASSERT_TRUE(dev.has_value());
+    auto stream = dev->execution->CreateStream();
+    ASSERT_TRUE(stream.has_value());
+    FailingFenceExecution failing_exec(*dev->execution, fail_record, !fail_record);
+
+    int workspace_releases = 0;
+    std::uint64_t charged_bytes = 0;
+    std::uint64_t released_bytes = 0;
+    StartupAutotuneConfig cfg{
+        .enabled = true,
+        .options = {.warmup_runs = 1, .timed_runs = 1, .rows_to_tune = {1}},
+    };
+    auto res = RunBackendStartupAutotune(
+        cfg, device, reg, policy, shapes, *dev->memory, 0, failing_exec, *stream,
+        [&]() -> std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string> {
+          return std::make_unique<TrackingProbeBackend>(reg, device, workspace_releases);
+        },
+        [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+        [&](std::uint64_t bytes) {
+          charged_bytes = bytes;
+          return true;
+        },
+        [&](std::uint64_t bytes) { released_bytes += bytes; });
+    EXPECT_FALSE(res.has_value()) << "fail_record=" << fail_record;
+    EXPECT_GT(charged_bytes, 0U);
+    EXPECT_EQ(released_bytes, 0U) << "budget must stay pinned on failed completion fence";
+    EXPECT_EQ(workspace_releases, 0) << "workspaces must stay bound on failed completion fence";
+    EXPECT_EQ(dev->memory->reservations(), 1U)
+        << "VMM reservation must stay pinned on failed completion fence";
+    EXPECT_EQ(dev->memory->backings(), 1U)
+        << "VMM backing must stay pinned on failed completion fence";
+  }
+}
+
+TEST(KernelAutotuneTest, CacheAndMergePreserveDistinctOpsWithIdenticalDimensions) {
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+                        ("llmp-autotune-ops-" + std::to_string(::getpid()));
+  std::filesystem::remove_all(temp_dir);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() { std::filesystem::remove_all(dir); }
+  } cleanup{temp_dir};
+
+  const KernelAutotuneCacheKey key{
+      .device_class = "sm_121",
+      .driver = "580.178.04",
+      .build_digest = "test-distinct-ops",
+  };
+
+  execution::TunedShape mm{};
+  mm.rows = 4;
+  mm.k = 4096;
+  mm.n = 4096;
+  mm.weight_encoding = format::Encoding::kF16;
+  mm.output_encoding = format::Encoding::kF32;
+  mm.measured_winner = true;
+  mm.op = ir::Primitive(ir::Op::kMatMul);
+
+  execution::TunedShape mmg = mm;
+  mmg.op = ir::Fused(ir::FusedKind::kMatMulGlu);
+
+  execution::TunedShape attn_a{};
+  attn_a.rows = 1;
+  attn_a.k = 128;
+  attn_a.n = 128;
+  attn_a.weight_encoding = format::Encoding::kF16;
+  attn_a.output_encoding = format::Encoding::kF32;
+  attn_a.measured_winner = true;
+  attn_a.op = ir::Primitive(ir::Op::kAttention);
+  attn_a.heads = 32;
+  attn_a.kv_heads = 8;
+
+  execution::TunedShape attn_b = attn_a;
+  attn_b.heads = 16;
+  attn_b.kv_heads = 4;
+
+  OwnedTunedShapes first;
+  first.Add("mm.winner", mm, 1.15F);
+  first.Add("attn.h32", attn_a, 1.10F);
+  ASSERT_TRUE(SaveKernelAutotuneCache(temp_dir, key, first).has_value());
+
+  OwnedTunedShapes second;
+  second.Add("mmg.winner", mmg, 1.25F);
+  second.Add("attn.h16", attn_b, 1.20F);
+  ASSERT_TRUE(SaveKernelAutotuneCache(temp_dir, key, second).has_value());
+
+  auto loaded = LoadKernelAutotuneCache(temp_dir, key);
+  ASSERT_TRUE(loaded.has_value());
+  ASSERT_EQ(loaded->size(), 4U);
+
+  const auto find_impl = [&](std::string_view name) -> const execution::TunedShape* {
+    for (const auto& s : loaded->shapes()) {
+      if (s.implementation == name) return &s;
+    }
+    return nullptr;
+  };
+  const auto* got_mm = find_impl("mm.winner");
+  const auto* got_mmg = find_impl("mmg.winner");
+  const auto* got_attn_a = find_impl("attn.h32");
+  const auto* got_attn_b = find_impl("attn.h16");
+  ASSERT_NE(got_mm, nullptr);
+  ASSERT_NE(got_mmg, nullptr);
+  ASSERT_NE(got_attn_a, nullptr);
+  ASSERT_NE(got_attn_b, nullptr);
+  EXPECT_EQ(got_mm->op, ir::Primitive(ir::Op::kMatMul));
+  EXPECT_EQ(got_mmg->op, ir::Fused(ir::FusedKind::kMatMulGlu));
+  EXPECT_EQ(got_attn_a->op, ir::Primitive(ir::Op::kAttention));
+  EXPECT_EQ(got_attn_a->heads, 32U);
+  EXPECT_EQ(got_attn_a->kv_heads, 8U);
+  EXPECT_EQ(got_attn_b->heads, 16U);
+  EXPECT_EQ(got_attn_b->kv_heads, 4U);
+
+  // Verify MatchesTunedShape never cross-matches kMatMul and kMatMulGlu.
+  const std::array<execution::OperandFormat, 2> mm_ops{{
+      {.operand = 0, .encoding = format::Encoding::kF16},
+      {.operand = execution::kOutputOperand, .encoding = format::Encoding::kF32},
+  }};
+  execution::CapabilityQuery mm_q{};
+  mm_q.op = ir::Primitive(ir::Op::kMatMul);
+  mm_q.operands = mm_ops;
+  mm_q.rows = 4;
+  mm_q.k = 4096;
+  mm_q.n = 4096;
+  EXPECT_TRUE(execution::MatchesTunedShape(*got_mm, "mm.winner", mm_q));
+  EXPECT_FALSE(execution::MatchesTunedShape(*got_mmg, "mmg.winner", mm_q));
+
+  execution::CapabilityQuery mmg_q = mm_q;
+  mmg_q.op = ir::Fused(ir::FusedKind::kMatMulGlu);
+  EXPECT_FALSE(execution::MatchesTunedShape(*got_mm, "mm.winner", mmg_q));
+  EXPECT_TRUE(execution::MatchesTunedShape(*got_mmg, "mmg.winner", mmg_q));
 }
 
 }  // namespace

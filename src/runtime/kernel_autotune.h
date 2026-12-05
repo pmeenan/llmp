@@ -102,8 +102,10 @@ struct AutotuneResult {
   OwnedTunedShapes tuned{};
   std::size_t shapes_tested = 0;
   std::size_t candidates_timed = 0;
+  std::size_t candidates_succeeded = 0;
   std::size_t winners_found = 0;
   double elapsed_ms = 0.0;
+  std::string last_error{};
 };
 
 struct StartupAutotuneConfig {

@@ -3694,6 +3694,25 @@ TEST_F(ComponentCommitTest, PrewarmHotPlansPropagatesHardCaptureErrorAndFaultsRu
   EXPECT_TRUE(runner_->slots().faulted());
 }
 
+TEST_F(ComponentCommitTest, PrewarmHotPlansPropagatesStreamSubmissionErrorAndFaultsRunner) {
+  // Destroying the compute stream leaves TearDown unable to fence it (so
+  // backing stays intentionally pinned until process exit); isolate in a child.
+  EXPECT_EXIT(
+      ([&] {
+        ASSERT_TRUE(node_.execution().DestroyStream(node_.stream(0)).has_value());
+        const pl::StepShape decode_shape = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)});
+        const std::array<en::ModelRunner::PrewarmItem, 1> items{{
+            {.shape = decode_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kFull},
+        }};
+        const auto report = runner_->PrewarmHotPlans(items);
+        ASSERT_FALSE(report.has_value());
+        EXPECT_NE(report.error().find("stream submission"), std::string::npos) << report.error();
+        EXPECT_TRUE(runner_->slots().faulted());
+        std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+      }()),
+      ::testing::ExitedWithCode(0), "");
+}
+
 // A runner with one paged row table (a PLE-style gathered weight) over a
 // published v1 artifact.
 class RowTableRunnerTest : public ModelRunnerTest {

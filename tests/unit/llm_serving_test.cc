@@ -14,8 +14,12 @@
 #include <vector>
 
 #include "chat/chat.h"
+#include "execution/registry.h"
 #include "llm_fixture.h"
+#include "planner/policy.h"
+#include "planner/select.h"
 #include "runtime/api.h"
+#include "runtime/model_settings.h"
 #include "runtime/prefix_key.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/unicode.h"
@@ -925,6 +929,87 @@ TEST_F(LlmServingTest, AdaptivePrefillChunkCanGrowOrdinaryTextAlias) {
   EXPECT_EQ(llm_->max_rows(), 4096U);
 
   Stop();
+}
+
+TEST(LlmServingFp8GatingTest, AdaSm89ReceivesDeclaredFp8InputsByDefaultAndOmitsWhenBf16) {
+  namespace ex = llmp::execution;
+  namespace pl = llmp::planner;
+  namespace fmt = llmp::format;
+  namespace ir = llmp::ir;
+
+  // Ada sm_89 has kHwFp8 without Hopper/Blackwell kTma or kBlockScaledMma.
+  pl::DeviceFacts sm89{};
+  sm89.device_class = "sm_89";
+  sm89.arch = 89;
+  sm89.features = ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma | ex::kHwFp8;
+  ASSERT_EQ(sm89.features & (ex::kTma | ex::kBlockScaledMma), 0U);
+  const bool fp8_device = (sm89.features & ex::kHwFp8) != 0;
+  ASSERT_TRUE(fp8_device);
+
+  rt::ModelSettings default_settings{};
+  rt::ModelSettings bf16_settings{};
+  bf16_settings.fp8_activation_encoding.value = "bf16";
+
+  EXPECT_TRUE(rt::DeclaredFp8Inputs(default_settings.fp8_activation_encoding,
+                                    /*declared_fp8=*/true, fp8_device));
+  EXPECT_FALSE(rt::DeclaredFp8Inputs(bf16_settings.fp8_activation_encoding,
+                                     /*declared_fp8=*/true, fp8_device));
+
+  std::vector<ex::Implementation> impls;
+  ex::Implementation w8a8{};
+  w8a8.name = "test.fp8_w8a8";
+  w8a8.operation = ir::Primitive(ir::Op::kMatMul);
+  w8a8.source = "test";
+  w8a8.revision = "1";
+  w8a8.build = "test";
+  w8a8.variant = "w8a8";
+  w8a8.version = 1;
+  ex::Capability cap{};
+  cap.op = ir::Primitive(ir::Op::kMatMul);
+  cap.device.needs = ex::kHwFp8;
+  cap.rung = ex::Rung::kNative;
+  cap.priority = 100;
+  cap.accepts = [](const ex::CapabilityQuery& q) {
+    return q.policy.options &&
+           std::ranges::contains(*q.policy.options, ex::kDeclaredFp8Inputs);
+  };
+  w8a8.capability = cap;
+  impls.push_back(std::move(w8a8));
+  auto reg = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(reg.has_value());
+
+  ir::TensorDesc w{};
+  w.role = ir::Role::kWeight;
+  w.format = {.encoding = fmt::Encoding::kF8E4M3,
+              .layout = fmt::Layout::kDense,
+              .shape = fmt::Shape{.ne = {4096, 4096, 1, 1}, .rank = 2}};
+  ir::TensorDesc x{};
+  x.role = ir::Role::kActivation;
+  x.format = {.encoding = fmt::Encoding::kBF16,
+              .layout = fmt::Layout::kDense,
+              .shape = fmt::Shape{.ne = {4096, 32, 1, 1}, .rank = 2}};
+  ir::TensorDesc y{};
+  y.role = ir::Role::kActivation;
+  y.format = {.encoding = fmt::Encoding::kBF16,
+              .layout = fmt::Layout::kDense,
+              .shape = fmt::Shape{.ne = {4096, 32, 1, 1}, .rank = 2}};
+  const std::array<const ir::TensorDesc*, 2> srcs = {&w, &x};
+  const std::array<const ir::TensorDesc*, 1> outs = {&y};
+
+  pl::Policy default_policy{};
+  default_policy.products.declared_fp8_inputs =
+      rt::DeclaredFp8Inputs(default_settings.fp8_activation_encoding, true, fp8_device);
+  const pl::SelectionView default_view(*reg, sm89, default_policy, false, false);
+  const auto default_cands = default_view.Candidates(ir::Primitive(ir::Op::kMatMul), srcs, outs);
+  ASSERT_EQ(default_cands.size(), 1U);
+  EXPECT_EQ(reg->at(default_cands[0]).name, "test.fp8_w8a8");
+
+  pl::Policy bf16_policy{};
+  bf16_policy.products.declared_fp8_inputs =
+      rt::DeclaredFp8Inputs(bf16_settings.fp8_activation_encoding, true, fp8_device);
+  const pl::SelectionView bf16_view(*reg, sm89, bf16_policy, false, false);
+  const auto bf16_cands = bf16_view.Candidates(ir::Primitive(ir::Op::kMatMul), srcs, outs);
+  EXPECT_TRUE(bf16_cands.empty());
 }
 
 }  // namespace

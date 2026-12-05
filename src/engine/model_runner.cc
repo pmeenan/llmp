@@ -2342,9 +2342,13 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
     }
     if (!native_queried) {
       native_queried = true;
-      if (auto sub = node_.StreamSubmission(stream_); sub) native = *sub;
+      auto sub = node_.StreamSubmission(stream_);
+      if (!sub) {
+        slots_.Fault();
+        return Error(std::format("prewarm stream submission failed: {}", sub.error()));
+      }
+      native = *sub;
     }
-    if (!native) continue;
 
     if (!plans_.ChargeGraph(*entry, variant)) {
       note_skip("ChargeGraph refused");

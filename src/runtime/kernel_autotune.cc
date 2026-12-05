@@ -27,6 +27,7 @@
 
 #include "base/bytes.h"
 #include "base/json.h"
+#include "base/process_retention.h"
 #include "base/sha256.h"
 #include "components/graph_io.h"
 #include "execution/registry.h"
@@ -86,7 +87,8 @@ void OwnedTunedShapes::MergeFrom(const OwnedTunedShapes& other) {
           existing.output_encoding == incoming.output_encoding &&
           existing.weight_bits == incoming.weight_bits && existing.all_rows == incoming.all_rows &&
           existing.weight_codebook == incoming.weight_codebook &&
-          existing.weight_encoding == incoming.weight_encoding) {
+          existing.weight_encoding == incoming.weight_encoding && existing.op == incoming.op &&
+          existing.heads == incoming.heads && existing.kv_heads == incoming.kv_heads) {
         auto owned = std::make_unique<std::string>(incoming.implementation);
         execution::TunedShape updated = incoming;
         updated.implementation = *owned;
@@ -374,7 +376,9 @@ std::vector<AutotuneShapeCandidate> ExtractLayer0MatMulShapes(const ir::Graph& g
              existing.weight_params == cand.weight_params &&
              existing.input_encoding == cand.input_encoding &&
              existing.output_encoding == cand.output_encoding && existing.k == cand.k &&
-             existing.n == cand.n;
+             existing.n == cand.n && existing.experts == cand.experts &&
+             existing.active_experts == cand.active_experts && existing.heads == cand.heads &&
+             existing.kv_heads == cand.kv_heads;
     });
     if (!duplicate) out.push_back(cand);
   }
@@ -558,7 +562,7 @@ std::vector<std::size_t> QueryCandidatesForShape(const planner::SelectionView& s
         .shape = format::Shape{.ne = {shape.k, rows, heads, 1}, .rank = 4},
     };
     ir::TensorDesc k_desc{};
-    k_desc.role = ir::Role::kState;
+    k_desc.role = ir::Role::kActivation;
     k_desc.format = format::TensorFormat{
         .encoding = shape.weight_encoding,
         .params = shape.weight_params,
@@ -566,7 +570,7 @@ std::vector<std::size_t> QueryCandidatesForShape(const planner::SelectionView& s
         .shape = format::Shape{.ne = {shape.k, kv_len, kv_heads, 1}, .rank = 4},
     };
     ir::TensorDesc v_desc{};
-    v_desc.role = ir::Role::kState;
+    v_desc.role = ir::Role::kActivation;
     v_desc.format = format::TensorFormat{
         .encoding = shape.weight_encoding,
         .params = shape.weight_params,
@@ -584,8 +588,8 @@ std::vector<std::size_t> QueryCandidatesForShape(const planner::SelectionView& s
     const std::array<const ir::TensorDesc*, 1> outputs = {&y_desc};
     const std::array<execution::OperandBinding, 3> bindings = {
         execution::OperandBinding{.source = execution::OperandSource::kOther},
-        execution::OperandBinding{.source = execution::OperandSource::kState},
-        execution::OperandBinding{.source = execution::OperandSource::kState},
+        execution::OperandBinding{.source = execution::OperandSource::kOther},
+        execution::OperandBinding{.source = execution::OperandSource::kOther},
     };
     return selection.Candidates(shape.op, sources, outputs, {}, false, false, bindings);
   }
@@ -686,8 +690,9 @@ std::expected<ProbeBuffers, std::string> ProbeBufferSizes(const AutotuneShapeCan
     auto v_bytes = TotalPartsBytes(v_fmt);
     auto y_bytes = TotalPartsBytes(y_fmt);
     if (!q_bytes || !k_bytes || !v_bytes || !y_bytes) return std::unexpected("PartsOf failed");
-    return ProbeBuffers{.weight_bytes = AlignUp(*k_bytes, 256) + AlignUp(*v_bytes, 256),
-                        .act_bytes = *q_bytes + *y_bytes + 4096};
+    return ProbeBuffers{.weight_bytes = 0,
+                        .act_bytes = *q_bytes + AlignUp(*k_bytes, 256) + AlignUp(*v_bytes, 256) +
+                                     *y_bytes + 4096};
   }
   return std::unexpected("unsupported autotune op");
 }
@@ -715,6 +720,11 @@ execution::TunedShape MakeTunedShape(std::string_view impl_name,
     }
   }
   ts.measured_winner = true;
+  ts.op = shape.op;
+  if (shape.op == ir::Primitive(ir::Op::kAttention)) {
+    ts.heads = static_cast<std::uint32_t>(std::max<std::uint64_t>(shape.heads, 1));
+    ts.kv_heads = static_cast<std::uint32_t>(std::max<std::uint64_t>(shape.kv_heads, 1));
+  }
   return ts;
 }
 
@@ -748,7 +758,11 @@ std::expected<AutotuneResult, std::string> RunStartupAutotune(
       const std::string_view default_name = selection.registry().at(candidates[0]).name;
       const auto default_ms = timer(default_name, shape, rows);
       ++result.candidates_timed;
-      if (!default_ms || *default_ms <= 0.0) continue;
+      if (!default_ms || *default_ms <= 0.0) {
+        if (!default_ms) result.last_error = std::format("{}: {}", default_name, default_ms.error());
+        continue;
+      }
+      ++result.candidates_succeeded;
 
       std::string_view best_name = default_name;
       double best_ms = *default_ms;
@@ -759,9 +773,16 @@ std::expected<AutotuneResult, std::string> RunStartupAutotune(
         const std::string_view cand_name = selection.registry().at(candidates[ci]).name;
         const auto cand_ms = timer(cand_name, shape, rows);
         ++result.candidates_timed;
-        if (cand_ms && *cand_ms > 0.0 && *cand_ms < best_ms) {
-          best_ms = *cand_ms;
-          best_name = cand_name;
+        if (!cand_ms) {
+          result.last_error = std::format("{}: {}", cand_name, cand_ms.error());
+          continue;
+        }
+        if (*cand_ms > 0.0) {
+          ++result.candidates_succeeded;
+          if (*cand_ms < best_ms) {
+            best_ms = *cand_ms;
+            best_name = cand_name;
+          }
         }
       }
 
@@ -831,7 +852,8 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       const auto cands = QueryCandidatesForShape(selection, shape, rows);
       if (cands.size() < 2) continue;
       auto bufs = ProbeBufferSizes(shape, rows);
-      if (!bufs || bufs->weight_bytes == 0 || bufs->weight_bytes > kMaxAutotuneWeightBytes) {
+      if (!bufs || bufs->weight_bytes > kMaxAutotuneWeightBytes ||
+          (shape.op != ir::Primitive(ir::Op::kAttention) && bufs->weight_bytes == 0)) {
         continue;
       }
       has_race = true;
@@ -870,10 +892,11 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
   struct BudgetGuard {
     const std::function<void(std::uint64_t)>& release_fn;
     std::uint64_t bytes;
+    bool active = true;
     ~BudgetGuard() {
-      if (release_fn) release_fn(bytes);
+      if (active && release_fn) release_fn(bytes);
     }
-  } budget_guard{release_vmm, total_bytes};
+  } budget_guard{release_vmm, total_bytes, true};
 
   auto reservation = memory.Reserve(base::Bytes(total_bytes));
   if (!reservation) return std::unexpected("autotune Reserve: " + reservation.error().detail);
@@ -890,10 +913,14 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
   bool mapped = false;
   bool workspaces_bound = false;
   bool stream_used = false;
+  bool stream_proven_idle = true;
+  bool fence_failed = false;
+  std::unique_ptr<kernels::StepLaunch> step_launch;
   struct CleanupGuard {
     providers::VmmProvider& mem;
     providers::DeviceExecution& exec;
     providers::StreamId sid;
+    std::unique_ptr<kernels::StepLaunch>& launch;
     std::unique_ptr<kernels::DeviceBackend>& backend;
     providers::ReservationId res;
     providers::BackingId back;
@@ -901,10 +928,29 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     bool& mapped_ref;
     bool& bound_ref;
     bool& stream_ref;
+    bool& idle_ref;
+    bool& fence_failed_ref;
+    bool& budget_active_ref;
     ~CleanupGuard() {
-      if (stream_ref) {
-        (void)WaitStreamFence(exec, sid);
+      if (stream_ref && !idle_ref && !fence_failed_ref) {
+        if (WaitStreamFence(exec, sid)) {
+          idle_ref = true;
+          stream_ref = false;
+        } else {
+          fence_failed_ref = true;
+        }
       }
+      if (!idle_ref) {
+        // Stream is not proven idle after async GPU work: keep VMM backing
+        // mapped, workspaces bound, backend/launch handles alive, and budget
+        // charge pinned until device teardown so the GPU cannot DMA/read freed
+        // memory.
+        base::RetainForProcess(launch.release());
+        base::RetainForProcess(backend.release());
+        budget_active_ref = false;
+        return;
+      }
+      launch.reset();
       if (bound_ref && backend) {
         backend->ReleaseWorkspaces();
       }
@@ -915,8 +961,9 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       (void)mem.Release(back);
       (void)mem.Free(res);
     }
-  } cleanup{memory, execution, stream, probe_backend,    *reservation,
-            *backing, total_bytes, mapped, workspaces_bound, stream_used};
+  } cleanup{memory,      execution,   stream,        step_launch,       probe_backend,
+            *reservation, *backing,   total_bytes,   mapped,            workspaces_bound,
+            stream_used, stream_proven_idle,         fence_failed,      budget_guard.active};
 
   if (auto m = memory.Map(*reservation, base::Bytes(0), *backing); !m) {
     return std::unexpected("autotune Map: " + m.error().detail);
@@ -944,9 +991,13 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       return std::unexpected(std::format("autotune FillAsync: {}", filled.text()));
     }
     stream_used = true;
+    stream_proven_idle = false;
     if (auto waited = WaitStreamFence(execution, stream); !waited) {
+      fence_failed = true;
       return std::unexpected(waited.error());
     }
+    stream_proven_idle = true;
+    stream_used = false;
   } else {
     return std::unexpected("autotune Submission: " + native.error().detail);
   }
@@ -960,6 +1011,11 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
   }
   workspaces_bound = true;
 
+  auto created_launch = probe_backend->Launch(
+      {.base = pool_addr, .size = base::Bytes(kAutotunePoolBytes)}, /*allow_lanes=*/false);
+  if (!created_launch) return std::unexpected("autotune Launch failed: " + created_launch.error());
+  step_launch = std::move(*created_launch);
+
   const auto step_backend = probe_backend->Backend();
   const auto& effective_backend = step_backend.owner ? step_backend.owner->backend() : step_backend;
   if (!effective_backend.lower) {
@@ -972,10 +1028,7 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
                                    std::uint64_t rows) -> std::expected<double, std::string> {
     std::array<std::pair<format::PartRole, std::uint64_t>, format::PartList::kMax> part_addrs{};
     std::size_t part_count = 0;
-    ir::StateRef k_state_ref{};
-    ir::StateRef v_state_ref{};
-    std::uint64_t k_state_addr = 0;
-    std::uint64_t v_state_addr = 0;
+    std::vector<components::StepWeight> step_weights;
 
     ir::Builder builder;
     builder.SetOwner(0);
@@ -983,17 +1036,21 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
         shape.weight_ref.value_or(ir::WeightRef{.component = 0, .layer = 0});
 
     const auto pack_weight_parts =
-        [&](const format::TensorFormat& w_fmt) -> std::expected<void, std::string> {
+        [&](ir::TensorId tensor, const ir::WeightRef& ref,
+            const format::TensorFormat& w_fmt) -> std::expected<void, std::string> {
       auto parts = format::PartsOf(w_fmt);
       if (!parts) return std::unexpected("PartsOf failed");
       std::uint64_t cur_addr = weight_addr;
+      components::StepWeight sw{.tensor = tensor, .ref = ref, .parts = {}};
       for (const auto& part : parts->parts()) {
         part_addrs[part_count++] = {part.role, cur_addr};
+        sw.parts.emplace_back("autotune.weight", part.role);
         cur_addr += AlignUp(std::max(part.bytes, part.readable), 256);
       }
       if (cur_addr > weight_addr + weight_bytes) {
         return std::unexpected("weight exceeds autotune buffer");
       }
+      step_weights.push_back(std::move(sw));
       return {};
     };
 
@@ -1010,8 +1067,10 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
           .layout = shape.input_layout,
           .shape = format::Shape{.ne = {shape.k, rows, 1, 1}, .rank = 2},
       };
-      if (auto packed = pack_weight_parts(w_fmt); !packed) return std::unexpected(packed.error());
       const auto w_id = builder.Weight(w_fmt, wref);
+      if (auto packed = pack_weight_parts(w_id, wref, w_fmt); !packed) {
+        return std::unexpected(packed.error());
+      }
       const auto x_id = builder.Input(x_fmt);
       const auto y_id =
           shape.op == ir::Primitive(ir::Op::kMatMul)
@@ -1039,8 +1098,10 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
           .layout = format::Layout::kDense,
           .shape = format::Shape{.ne = {active, rows, 1, 1}, .rank = 2},
       };
-      if (auto packed = pack_weight_parts(w_fmt); !packed) return std::unexpected(packed.error());
       const auto w_id = builder.Weight(w_fmt, wref);
+      if (auto packed = pack_weight_parts(w_id, wref, w_fmt); !packed) {
+        return std::unexpected(packed.error());
+      }
       const auto x_id = builder.Input(x_fmt);
       const auto ids_id = builder.Input(ids_fmt);
       const auto y_id = builder.MatMulId(w_id, x_id, ids_id);
@@ -1066,21 +1127,11 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
           .layout = shape.weight_layout,
           .shape = format::Shape{.ne = {shape.n, kv_len, kv_heads, 1}, .rank = 4},
       };
-      auto k_bytes = TotalPartsBytes(k_fmt);
-      auto v_bytes = TotalPartsBytes(v_fmt);
-      if (!k_bytes || !v_bytes) return std::unexpected("PartsOf failed");
-      const std::uint64_t k_span = AlignUp(*k_bytes, 256);
-      const std::uint64_t v_span = AlignUp(*v_bytes, 256);
-      if (k_span + v_span > weight_bytes) {
-        return std::unexpected("attention KV exceeds autotune buffer");
-      }
-      k_state_ref = ir::StateRef{.stage = 0, .tensor = 0, .layer = 0, .segment = 0};
-      v_state_ref = ir::StateRef{.stage = 0, .tensor = 1, .layer = 0, .segment = 0};
-      k_state_addr = weight_addr;
-      v_state_addr = weight_addr + k_span;
+      // Pass Q/K/V as stateless Input leaves so ggml/lower.cc accepts
+      // Op::kAttention without a token/state binding.
       const auto q_id = builder.Input(q_fmt);
-      const auto k_id = builder.State(k_fmt, k_state_ref);
-      const auto v_id = builder.State(v_fmt, v_state_ref);
+      const auto k_id = builder.Input(k_fmt);
+      const auto v_id = builder.Input(v_fmt);
       const float scale = 1.0F / std::sqrt(static_cast<float>(shape.k));
       const auto y_id = builder.Attention(q_id, k_id, v_id, {}, {}, ir::AttnParams{.scale = scale});
       builder.Output(y_id);
@@ -1098,8 +1149,10 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
 
     auto plan = planner::Plan(std::move(*graph), probe_registry, tuned_facts, policy);
     if (!plan) return std::unexpected("autotune Plan failed: " + plan.error().detail);
-    if (plan->steps.size() != 1 ||
-        probe_registry.at(plan->steps[0].implementation).name != impl_name) {
+    const bool selected_impl = std::ranges::any_of(plan->steps, [&](const auto& s) {
+      return probe_registry.at(s.implementation).name == impl_name;
+    });
+    if (!selected_impl) {
       return std::unexpected("candidate was not selected by planner::Plan");
     }
     if (plan->placement.extent > act_bytes) {
@@ -1114,44 +1167,50 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       }
       return 0;
     };
-    addresses.weight_alignment = addresses.weight;
-    if (k_state_addr != 0) {
-      addresses.state = [k_state_ref, k_state_addr, v_state_ref,
-                         v_state_addr](const ir::StateRef& ref) -> std::uint64_t {
-        if (ref == k_state_ref) return k_state_addr;
-        if (ref == v_state_ref) return v_state_addr;
-        return 0;
-      };
-      addresses.state_alignment = [](const ir::StateRef&) -> std::uint64_t { return 256; };
-    }
+    addresses.weight_alignment = [](const ir::WeightRef&, format::PartRole) -> std::uint64_t {
+      return 256;
+    };
     addresses.activations = act_addr;
     addresses.activation_bytes = act_bytes;
     addresses.activation_alignment = 256;
 
-    const components::GraphBuildIO io{plan->graph, {}, {}, {}};
+    const components::GraphBuildIO io{plan->graph, plan->graph.inputs(), plan->graph.outputs(),
+                                      step_weights};
     auto program = effective_backend.lower(kernels::LowerInput{*plan, io, addresses});
     if (!program) return std::unexpected("autotune lower failed: " + program.error());
     if ((*program)->pool_bytes() > kAutotunePoolBytes) {
       return std::unexpected("candidate pool exceeds autotune buffer");
     }
-    auto step_launch = probe_backend->Launch(
-        {.base = pool_addr, .size = base::Bytes(kAutotunePoolBytes)}, /*allow_lanes=*/false);
-    if (!step_launch) return std::unexpected("autotune Launch failed: " + step_launch.error());
-    if (auto bound = (*program)->Bind(**step_launch); !bound) {
+    if (auto bound = (*program)->Bind(*step_launch); !bound) {
       return std::unexpected("autotune Bind failed: " + bound.error().detail);
     }
 
     stream_used = true;
-    return TimeOnDeviceStream(
+    stream_proven_idle = false;
+    auto timed = TimeOnDeviceStream(
         execution, stream, config.options.warmup_runs, config.options.timed_runs,
         [&](providers::NativeStream native_stream) -> std::expected<void, std::string> {
-          auto ran = (*program)->Run(**step_launch, native_stream);
+          auto ran = (*program)->Run(*step_launch, native_stream);
           if (!ran) return std::unexpected(ran.error().detail);
           return {};
         });
+    if (timed) {
+      stream_proven_idle = true;
+      stream_used = false;
+    }
+    return timed;
   };
 
-  return RunStartupAutotune(selection, raceable, timer, config.options);
+  auto result = RunStartupAutotune(selection, raceable, timer, config.options);
+  if (stream_used && !stream_proven_idle) {
+    if (auto waited = WaitStreamFence(execution, stream); !waited) {
+      fence_failed = true;
+      return std::unexpected(waited.error());
+    }
+    stream_proven_idle = true;
+    stream_used = false;
+  }
+  return result;
 }
 
 namespace {
@@ -1185,6 +1244,22 @@ std::string JsonEscape(std::string_view text) {
   }
   out.push_back('"');
   return out;
+}
+
+std::optional<ir::OpKey> ParseOpKeyName(std::string_view name) {
+  if (name.starts_with("fused.")) {
+    const std::string_view tail = name.substr(6);
+    for (std::size_t i = 1; i < ir::kFusedKindCount; ++i) {
+      const auto kind = static_cast<ir::FusedKind>(i);
+      if (ir::FusedKindName(kind) == tail) return ir::Fused(kind);
+    }
+    return std::nullopt;
+  }
+  for (std::size_t i = 0; i < ir::kOpCount; ++i) {
+    const auto op = static_cast<ir::Op>(i);
+    if (op != ir::Op::kFused && ir::OpName(op) == name) return ir::Primitive(op);
+  }
+  return std::nullopt;
 }
 
 }  // namespace
@@ -1275,6 +1350,21 @@ std::optional<OwnedTunedShapes> LoadKernelAutotuneCache(const std::filesystem::p
     if (const auto ar = item.find("all_rows"); ar && ar->is_bool()) {
       shape.all_rows = ar->boolean();
     }
+    if (const auto op = item.find("op"); op && op->is_string()) {
+      const auto parsed_op = ParseOpKeyName(op->string());
+      if (!parsed_op) return std::nullopt;
+      shape.op = *parsed_op;
+    }
+    if (const auto heads = item.find("heads"); heads && heads->is_integer()) {
+      const auto hv = heads->int64();
+      if (!hv || *hv < 0 || *hv > UINT32_MAX) return std::nullopt;
+      shape.heads = static_cast<std::uint32_t>(*hv);
+    }
+    if (const auto kv_heads = item.find("kv_heads"); kv_heads && kv_heads->is_integer()) {
+      const auto khv = kv_heads->int64();
+      if (!khv || *khv < 0 || *khv > UINT32_MAX) return std::nullopt;
+      shape.kv_heads = static_cast<std::uint32_t>(*khv);
+    }
     float speedup = 1.0F;
     if (const auto sp = item.find("speedup"); sp && sp->is_number()) {
       const auto sv = sp->float64();
@@ -1347,6 +1437,15 @@ std::expected<void, std::string> SaveKernelAutotuneCache(const std::filesystem::
     }
     if (s.all_rows) {
       payload += ",\"all_rows\":true";
+    }
+    if (s.op) {
+      payload += std::format(",\"op\":{}", JsonEscape(ir::OpKeyName(*s.op)));
+    }
+    if (s.heads != 0) {
+      payload += std::format(",\"heads\":{}", s.heads);
+    }
+    if (s.kv_heads != 0) {
+      payload += std::format(",\"kv_heads\":{}", s.kv_heads);
     }
     payload += '}';
   }

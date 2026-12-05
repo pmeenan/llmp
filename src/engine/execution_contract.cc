@@ -435,6 +435,13 @@ std::expected<ExecutionContract, std::string> ExecutionContract::Create(
       hash.Number(tune.weight_encoding.has_value());
       if (tune.weight_encoding) hash.Number(static_cast<std::uint16_t>(*tune.weight_encoding));
       hash.Number(tune.measured_winner);
+      hash.Number(tune.op.has_value());
+      if (tune.op) {
+        hash.Number(static_cast<std::uint16_t>(tune.op->op));
+        hash.Number(static_cast<std::uint16_t>(tune.op->fused));
+      }
+      hash.Number(tune.heads);
+      hash.Number(tune.kv_heads);
     }
     hash.Digest(stage.backend.recipe);
     hash.Digest(stage.backend.build);

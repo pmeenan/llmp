@@ -13,7 +13,10 @@
 #include "execution/registry.h"
 #include "format/encoding.h"
 #include "format/layout.h"
+#include "kernels/common/device_backend.h"
+#include "kernels/compose/kernel_set.h"
 #include "kernels/exl3/packed_tuning.h"
+#include "kernels/ggml/step_program.h"
 #include "planner/policy.h"
 #include "planner/select.h"
 #include "providers/cuda/cuda_probe.h"
@@ -171,6 +174,110 @@ TEST(KernelAutotuneGpuTest, RealStreamEventTimingBoundedInMemory) {
 
   EXPECT_TRUE(dev->execution->DestroyStream(*stream).has_value());
   (void)cudaFree(scratch);
+}
+
+TEST(KernelAutotuneGpuTest, RealGgmlBackendStartupAutotuneLowersAndMeasures) {
+  ASSERT_TRUE(kernels::RegisterBuildKernels().has_value());
+  auto dev = providers::OpenDevice(0);
+  ASSERT_TRUE(dev.has_value()) << dev.error().detail;
+  auto stream = dev->execution->CreateStream();
+  ASSERT_TRUE(stream.has_value()) << stream.error().detail;
+
+  auto primary =
+      kernels::ggml::CreateDeviceBackend(0, *dev->execution, *stream, {});
+  ASSERT_TRUE(primary.has_value()) << primary.error();
+  ASSERT_TRUE((*primary)->FundConstruction([](std::uint64_t) { return true; }, [](std::uint64_t) {})
+                  .has_value());
+  ASSERT_TRUE((*primary)
+                  ->Declare({}, [](std::uint64_t) { return true; }, [](std::uint64_t) {})
+                  .has_value());
+
+  const planner::DeviceFacts& dev_facts = (*primary)->device();
+  const execution::Registry& registry = (*primary)->registry();
+  const planner::Policy policy{};
+
+  // Probe common GGUF / dense shapes that have >= 2 numerically qualified real
+  // GGML candidates on discrete NVIDIA GPUs (e.g. Q4_K / Q8_0 / F16 MatMul).
+  const std::vector<AutotuneShapeCandidate> shapes = {
+      {.op = ir::Primitive(ir::Op::kMatMul),
+       .weight_encoding = format::Encoding::kQ4_K,
+       .weight_layout = format::Layout::kGgmlBlocks,
+       .input_encoding = format::Encoding::kF32,
+       .input_layout = format::Layout::kDense,
+       .output_encoding = format::Encoding::kF32,
+       .output_layout = format::Layout::kDense,
+       .k = 4096,
+       .n = 4096},
+      {.op = ir::Primitive(ir::Op::kMatMul),
+       .weight_encoding = format::Encoding::kQ8_0,
+       .weight_layout = format::Layout::kGgmlBlocks,
+       .input_encoding = format::Encoding::kF32,
+       .input_layout = format::Layout::kDense,
+       .output_encoding = format::Encoding::kF32,
+       .output_layout = format::Layout::kDense,
+       .k = 4096,
+       .n = 4096},
+      {.op = ir::Primitive(ir::Op::kMatMul),
+       .weight_encoding = format::Encoding::kF16,
+       .weight_layout = format::Layout::kDense,
+       .input_encoding = format::Encoding::kF32,
+       .input_layout = format::Layout::kDense,
+       .output_encoding = format::Encoding::kF32,
+       .output_layout = format::Layout::kDense,
+       .k = 4096,
+       .n = 4096},
+  };
+
+  StartupAutotuneConfig cfg{};
+  cfg.enabled = true;
+  cfg.options.warmup_runs = 1;
+  cfg.options.timed_runs = 2;
+  cfg.options.rows_to_tune = {1, 4, 32, 256};
+  cfg.options.max_total_ms = 5000.0;
+  // Require only > 0x speedup here so we verify real GGML lowering, execution,
+  // timing, and winner recording deterministically across GPU models.
+  cfg.options.min_speedup = 1.0001;
+
+  std::uint64_t charged_bytes = 0;
+  std::uint64_t released_bytes = 0;
+  auto res = RunBackendStartupAutotune(
+      cfg, dev_facts, registry, policy, shapes, *dev->memory, 0, *dev->execution, *stream,
+      [&]() {
+        kernels::DeviceBackendOptions probe_opts{
+            .lower = {.device_masks = true, .frozen_host_masks = false},
+            .lanes = {}};
+        return kernels::ggml::CreateDeviceBackend(0, *dev->execution, *stream,
+                                                  std::move(probe_opts));
+      },
+      [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+      [&](std::uint64_t bytes) {
+        charged_bytes = bytes;
+        return true;
+      },
+      [&](std::uint64_t bytes) { released_bytes += bytes; });
+  ASSERT_TRUE(res.has_value()) << res.error();
+  EXPECT_GT(charged_bytes, 0U);
+  EXPECT_EQ(released_bytes, charged_bytes);
+  EXPECT_GE(res->shapes_tested, 1U)
+      << "expected at least one multi-candidate GGML shape on " << dev_facts.device_class;
+  EXPECT_GE(res->candidates_timed, 2U)
+      << "expected at least two real GGML candidates to lower and execute";
+  EXPECT_GE(res->candidates_succeeded, 2U)
+      << "expected at least two real GGML candidates to succeed lowering & GPU timing"
+      << " (shapes_tested=" << res->shapes_tested
+      << ", candidates_timed=" << res->candidates_timed
+      << ", winners_found=" << res->winners_found
+      << ", last_error=" << res->last_error << ")";
+  EXPECT_GT(res->elapsed_ms, 0.0);
+  // Every recorded winner (if any) must carry op == kMatMul and measured_winner == true.
+  for (const auto& win : res->tuned.shapes()) {
+    EXPECT_TRUE(win.measured_winner);
+    EXPECT_EQ(win.op, ir::Primitive(ir::Op::kMatMul));
+    EXPECT_FALSE(win.implementation.empty());
+  }
+
+  primary->reset();
+  EXPECT_TRUE(dev->execution->DestroyStream(*stream).has_value());
 }
 
 }  // namespace

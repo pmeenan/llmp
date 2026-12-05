@@ -359,6 +359,13 @@ struct TunedShape {
   // True when a live device micro-benchmark proved this implementation beats
   // the analytical default for this shape; promotes it above static heuristics.
   bool measured_winner = false;
+  // Optional operation key (e.g. kMatMul vs kMatMulGlu vs kMatMulId vs kAttention).
+  // When present, MatchesTunedShape requires query.op == *op so distinct ops
+  // with identical (rows, k, n, encodings) never overwrite or alias each other.
+  std::optional<ir::OpKey> op{};
+  // Optional attention head counts (Q ne[2], K ne[2]) when op is kAttention.
+  std::uint32_t heads = 0;
+  std::uint32_t kv_heads = 0;
   bool operator==(const TunedShape&) const = default;
 };
 
