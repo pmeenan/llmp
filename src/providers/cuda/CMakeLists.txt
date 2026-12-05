@@ -32,7 +32,11 @@ target_link_libraries(llmp_cuda_facts PUBLIC llmp_platform llmp_report PRIVATE l
 add_library(llmp_cuda_probe STATIC cuda_probe.cc)
 target_include_directories(llmp_cuda_probe SYSTEM PRIVATE
                            "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
-list(JOIN CMAKE_CUDA_ARCHITECTURES "," architectures)
+set(_llmp_probe_architectures ${LLMP_CUDA_KERNEL_ARCHITECTURES})
+if(NOT _llmp_probe_architectures)
+  set(_llmp_probe_architectures ${CMAKE_CUDA_ARCHITECTURES})
+endif()
+list(JOIN _llmp_probe_architectures "," architectures)
 target_compile_definitions(llmp_cuda_probe PRIVATE "LLMP_CUDA_ARCHITECTURES=\"${architectures}\"")
 target_link_libraries(llmp_cuda_probe PUBLIC llmp_cuda_facts llmp_cuda_driver
                       PRIVATE llmp_platform llmp_warnings)

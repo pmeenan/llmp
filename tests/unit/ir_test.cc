@@ -1121,6 +1121,22 @@ TEST(IrTest, Fp8ScaledBlockGeometryEntersGraphDigest) {
   EXPECT_NE(digest(2, 4), digest(2, 3));
 }
 
+TEST(IrTest, MlaFp8SplitEntersGraphDigest) {
+  const auto digest = [](bool mla_fp8_split) {
+    format::TensorFormat f{.encoding = Encoding::kF8E4M3,
+                           .layout = Layout::kDense,
+                           .shape = {.ne = {256, 2, 1, 1}, .rank = 2}};
+    f.params.mla_fp8_split = mla_fp8_split;
+    Builder b;
+    const TensorId s = b.State(f, StateRef{.tensor = 0});
+    b.Output(b.Convert(s, Encoding::kF16));
+    auto graph = std::move(b).Finish();
+    EXPECT_TRUE(graph.has_value());
+    return graph ? graph->Digest() : base::Sha256Digest{};
+  };
+  EXPECT_NE(digest(false), digest(true));
+}
+
 TEST(IrTest, DigestHashesAccumulationAndHints) {
   // Production's per-node choices are part of the graph a lowering
   // reproduces: two graphs that differ only in them digest apart.

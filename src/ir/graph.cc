@@ -247,13 +247,16 @@ void Format(Hasher& h, const format::TensorFormat& f) {
     h.U8(f.params.bits);
     h.U32(f.params.group);
     h.U8(static_cast<std::uint8_t>(f.params.scale));
-    // F16 activations add 2; a format without them hashes as before.
-    h.U8((f.params.zero_point ? 1 : 0) | (f.params.f16_activations ? 2 : 0));
+    // F16 activations add 2, symmetric adds 4; a format without them hashes as before.
+    h.U8((f.params.zero_point ? 1 : 0) | (f.params.f16_activations ? 2 : 0) |
+         (f.params.symmetric ? 4 : 0));
   }
   // A declared W4A4 weight (fp4_inputs) adds a byte; others hash as before.
   if (f.params.fp4_inputs) h.U8(4);
   // So does a declared W8A8 FP8 weight (fp8_inputs).
   if (f.params.fp8_inputs) h.U8(8);
+  // And a split-precision MLA FP8 state layout (mla_fp8_split).
+  if (f.params.mla_fp8_split) h.U8(9);
   if (f.encoding == format::Encoding::kFp8Scaled) {
     h.U32(f.params.block_rows);
     h.U32(f.params.block_cols);

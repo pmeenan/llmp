@@ -53,6 +53,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "components/graph_io.h"
 #include "execution/registry.h"
 #include "expected_error.h"
 #include "format/encoding.h"
@@ -62,17 +63,22 @@
 #include "ir/builder.h"
 #include "ir/graph.h"
 #include "ir/op.h"
+#include "kernels/common/step_program.h"
+#include "kernels/ggml/executor.h"
 #include "kernels/ggml/fattn_mla_decode.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/kv_fp8.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/lower.h"
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/ops_ext.h"
+#include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/reference/decode.h"
 #include "kernels/reference/exec.h"
+#include "planner/plan.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
 
@@ -2289,6 +2295,7 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
   const auto plain_state_view_256 =
       run_query(256, kg::MlaFp8CellBytes(256, 0), ex::OperandSource::kState, true, false);
   EXPECT_FALSE(std::ranges::contains(plain_state_view_256, kg::kMlaKvDecodeFp8F16Name));
+  EXPECT_TRUE(std::ranges::contains(plain_state_view_256, kg::kKvDecodeFp8F16Name));
 
   // State view with explicit split-precision layout identity IS accepted (and plain FP8 decode is not).
   const auto mla_state_view = run_query(kKd, kCell, ex::OperandSource::kState, true, true);
@@ -2301,50 +2308,144 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
   // GPU regression: a valid 256-channel padded FP8 state view (272-byte row stride,
   // E4M3 1.0 = 0x38 in data and 0x00 in the 16-byte padding tail) WITHOUT the
   // explicit MLA split-precision tag must be rejected by CheckMlaKvDecodeFp8F16,
-  // and decoding its elements via Cont + KvDecodeFp8F16 yields 1.0 (not 0.0).
+  // and MUST plan, lower, and execute through the production registry + GGML
+  // lowerer/executor to decode E4M3 1.0 -> 1.0F (not 0.0F).
   {
-    constexpr std::int64_t kWidth = 256;
+    namespace kn = llmp::kernels;
+    namespace pl = llmp::planner;
+    constexpr std::uint64_t kWidth = 256;
     constexpr std::uint64_t kPaddedStride = kg::MlaFp8CellBytes(256, 0);  // 272 bytes
     static_assert(kPaddedStride == 272);
     std::vector<std::byte> padded_host(static_cast<std::size_t>(kPaddedStride * kCells),
                                        std::byte{0});
     for (std::uint64_t row = 0; row < kCells; ++row) {
-      for (std::int64_t col = 0; col < kWidth; ++col) {
-        padded_host[static_cast<std::size_t>((row * kPaddedStride) +
-                                             static_cast<std::uint64_t>(col))] = std::byte{0x38};
+      for (std::uint64_t col = 0; col < kWidth; ++col) {
+        padded_host[static_cast<std::size_t>((row * kPaddedStride) + col)] = std::byte{0x38};
       }
     }
-    auto* padded_buf =
-        Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kPaddedStride * kCells)),
-              padded_host);
-    auto* padded_view =
-        ggml_view_2d(c(), padded_buf, kWidth, static_cast<std::int64_t>(kCells), kPaddedStride, 0);
-    TensorArena::Bind(padded_view, reinterpret_cast<std::uintptr_t>(padded_buf->data));
-    auto* dst_256 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidth,
-                                             static_cast<std::int64_t>(kCells)),
-                          std::vector<ggml_fp16_t>(N(kWidth * kCells), ggml_fp32_to_fp16(0)));
-    auto* untagged_cpy = ggml_cpy(c(), padded_view, dst_256);
-    TensorArena::Bind(untagged_cpy, reinterpret_cast<std::uintptr_t>(dst_256->data));
-    EXPECT_FALSE(kg::CheckMlaKvDecodeFp8F16(untagged_cpy).has_value());
 
-    // Compact the strided plain FP8 view and decode with plain KvDecodeFp8F16 -> 1.0F.
-    auto* compact_fp8 =
-        Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, kWidth, static_cast<std::int64_t>(kCells)),
-              std::vector<std::byte>(N(kWidth * kCells), std::byte{0}));
-    auto* copy_compact = ggml_cpy(c(), padded_view, compact_fp8);
-    TensorArena::Bind(copy_compact, reinterpret_cast<std::uintptr_t>(compact_fp8->data));
-    // Copy the two 256-byte rows from the strided view on device via cudaMemcpy2D.
-    ASSERT_EQ(cudaMemcpy2D(compact_fp8->data, N(kWidth), padded_view->data, kPaddedStride,
-                           N(kWidth), kCells, cudaMemcpyDeviceToDevice),
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto raw_in =
+        b.Input(ir::Dense(fmt::Encoding::kF8E4M3, ir::ShapeOf({kPaddedStride * kCells})));
+    const auto padded_view =
+        b.View(raw_in, ir::ShapeOf({kWidth, kCells}),
+               {1, kPaddedStride, kPaddedStride * kCells, kPaddedStride * kCells}, 0);
+    const auto decoded_out = b.Convert(padded_view, fmt::Encoding::kF16);
+    b.Output(decoded_out);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+    int sms = 0, major = 0, minor = 0;
+    ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+    ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+    ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+    const auto arch = static_cast<std::uint32_t>(10 * major + minor);
+    const std::vector<ir::TensorId> staged(graph->inputs().begin(), graph->inputs().end());
+    auto plan = pl::Plan(graph->Clone(), *reg,
+                         {.device_class = std::format("sm_{}", arch),
+                          .arch = arch,
+                          .features = ex::FeaturesForArch(arch),
+                          .multiprocessors = static_cast<std::uint32_t>(sms)},
+                         pl::Policy{},
+                         {.staged = staged,
+                          .written = kg::WrittenBytes,
+                          .within = kg::WithinRoot,
+                          .activation_alignment = 256,
+                          .alignment_staged = staged});
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+
+    bool saw_plain_fp8_decode = false;
+    bool saw_mla_fp8_decode = false;
+    for (const auto& step : plan->steps) {
+      const auto name = reg->at(step.implementation).name;
+      if (name == kg::kKvDecodeFp8F16Name) saw_plain_fp8_decode = true;
+      if (name == kg::kMlaKvDecodeFp8F16Name) saw_mla_fp8_decode = true;
+    }
+    EXPECT_TRUE(saw_plain_fp8_decode);
+    EXPECT_FALSE(saw_mla_fp8_decode);
+
+    const llmp::components::GraphBuildIO io{
+        .graph = *graph, .inputs = graph->inputs(), .outputs = graph->outputs(), .weights = {}};
+    kn::Addresses addresses;
+    addresses.weight = [](const ir::WeightRef&, fmt::PartRole) -> std::uint64_t { return 0; };
+    addresses.weight_alignment = [](const ir::WeightRef&, fmt::PartRole) { return 256ULL; };
+    addresses.activations = 0;
+    addresses.activation_bytes = 0;
+    addresses.activation_alignment = 256;
+    const auto choices = kg::DeviceChoicesOf(launch());
+    auto measured = kg::LowerStep({*plan, io, addresses}, *reg, choices);
+    ASSERT_TRUE(measured.has_value()) << measured.error().detail;
+
+    const std::uint64_t act_bytes =
+        std::max<std::uint64_t>(std::max(plan->placement.extent, measured->extent), 256);
+    void* act_dev = nullptr;
+    ASSERT_EQ(cudaMalloc(&act_dev, static_cast<std::size_t>(act_bytes)), cudaSuccess);
+    auto free_act = std::unique_ptr<void, decltype(&cudaFree)>(act_dev, &cudaFree);
+    addresses.activations = reinterpret_cast<std::uintptr_t>(act_dev);
+    addresses.activation_bytes = act_bytes;
+    auto lowered = kg::LowerStep({*plan, io, addresses}, *reg, choices);
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    ASSERT_EQ(lowered->inputs.size(), 1U);
+    ASSERT_EQ(lowered->inputs[0].bytes, padded_host.size());
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(lowered->inputs[0].device_address),
+                         padded_host.data(), padded_host.size(), cudaMemcpyHostToDevice),
               cudaSuccess);
-    auto* plain_dec = ggml_cpy(c(), compact_fp8, dst_256);
-    TensorArena::Bind(plain_dec, reinterpret_cast<std::uintptr_t>(dst_256->data));
-    ASSERT_TRUE(kg::CheckKvDecodeFp8F16(plain_dec).has_value());
-    Launched(kg::KvDecodeFp8F16(launch(), plain_dec), "KvDecodeFp8F16 plain padded 256");
-    const auto decoded = Download<ggml_fp16_t>(dst_256);
+
+    auto bound = kg::BoundGraph::Bind(*reg, lowered->plan);
+    ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+    auto ran = bound->Run(launch());
+    ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    ASSERT_EQ(lowered->keep.size(), 1U);
+    const ggml_tensor* out_t = lowered->keep[0];
+    ASSERT_EQ(out_t->type, GGML_TYPE_F16);
+    std::vector<ggml_fp16_t> decoded(static_cast<std::size_t>(ggml_nelements(out_t)));
+    ASSERT_EQ(cudaMemcpy(decoded.data(), out_t->data, decoded.size() * sizeof(ggml_fp16_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
     for (std::size_t i = 0; i < decoded.size(); ++i) {
       EXPECT_FLOAT_EQ(ggml_fp16_to_fp32(decoded[i]), 1.0F) << "index=" << i;
     }
+
+    // Also verify a tagged mla_fp8_split view starting 16 bytes into a 272-byte
+    // cell is rejected by CheckMlaKvDecodeFp8F16 (physical cell boundary check).
+    auto* misaligned_buf = Place(
+        ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kPaddedStride * 3)),
+        std::vector<std::byte>(static_cast<std::size_t>(kPaddedStride * 3), std::byte{0}));
+    auto* misaligned_view = ggml_view_2d(c(), misaligned_buf, static_cast<std::int64_t>(kWidth),
+                                         static_cast<std::int64_t>(kCells), kPaddedStride, 16);
+    TensorArena::Bind(misaligned_view,
+                      reinterpret_cast<std::uintptr_t>(misaligned_buf->data) + 16U);
+    auto* dst_256 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kWidth),
+                                             static_cast<std::int64_t>(kCells)),
+                          std::vector<ggml_fp16_t>(N(kWidth * kCells), ggml_fp32_to_fp16(0)));
+    auto* misaligned_cpy = ggml_cpy(c(), misaligned_view, dst_256);
+    kg::SetMlaFp8Split(misaligned_cpy);
+    TensorArena::Bind(misaligned_cpy, reinterpret_cast<std::uintptr_t>(dst_256->data));
+    EXPECT_FALSE(kg::CheckMlaKvDecodeFp8F16(misaligned_cpy).has_value());
+
+    // And a tagged mla_fp8_split attention view starting 16 bytes into a 384-byte
+    // D320/256 cell is rejected by CheckFlashAttnMlaFp8.
+    constexpr std::uint64_t kCell320 = kg::MlaFp8CellBytes(256, 64);
+    auto* attn_buf = Place(
+        ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kCell320 * 3)),
+        std::vector<std::byte>(static_cast<std::size_t>(kCell320 * 3), std::byte{0}));
+    auto* k_mis = ggml_view_3d(c(), attn_buf, 320, static_cast<std::int64_t>(kCells), 1, kCell320,
+                               kCell320 * kCells, 16);
+    auto* v_mis = ggml_view_3d(c(), attn_buf, 256, static_cast<std::int64_t>(kCells), 1, kCell320,
+                               kCell320 * kCells, 16);
+    TensorArena::Bind(k_mis, reinterpret_cast<std::uintptr_t>(attn_buf->data) + 16U);
+    TensorArena::Bind(v_mis, reinterpret_cast<std::uintptr_t>(attn_buf->data) + 16U);
+    auto* q_mis = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 320, 1, 2),
+                        std::vector<float>(320 * 2, 0.0F));
+    auto* m_mis = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kCells), 1),
+                        std::vector<ggml_fp16_t>(N(kCells), ggml_fp32_to_fp16(0)));
+    auto* attn_mis = Place(ggml_flash_attn_ext(c(), q_mis, k_mis, v_mis, m_mis, 1.0F, 0.0F, 0.0F));
+    ggml_prec_set_acc(attn_mis, GGML_PREC_F32);
+    kg::SetMlaFp8Split(attn_mis);
+    EXPECT_FALSE(kg::CheckFlashAttnMlaFp8(attn_mis).has_value());
   }
 
   // Runtime check rejects a 2-row padded FP8 view whose backing buffer ends right after row 1's

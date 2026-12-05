@@ -80,6 +80,10 @@ struct CudaFacts {
   int built_version = 0;
   // The SASS architectures this build compiled, such as {80, 86, ..., 121}.
   std::vector<int> built_architectures;
+  // Subset of `built_architectures` compiled with architecture-specific (`a`)
+  // SASS (e.g. `120a-real`, `121a-real`), which requires an exact compute
+  // capability match rather than minor-version forward compatibility.
+  std::vector<int> built_arch_specific_architectures;
   // The PTX (-virtual) architectures this build embedded for forward-compatible
   // JIT on intermediate/future GPUs, such as {90} for compute_90 (D-143).
   std::vector<int> built_ptx_architectures;
@@ -106,10 +110,16 @@ inline constexpr int kUsedDevice = 0;
 // artifacts page in 2 MiB chunks.
 inline constexpr std::uint64_t kPagingChunkBytes = std::uint64_t{2} << 20;
 
-// CMAKE_CUDA_ARCHITECTURES, joined with commas ("121-real,90"), as the
-// architecture numbers the build has SASS for ({121, 90}). A `-virtual`
-// (PTX-only) entry, or one without a number, is skipped.
+// CMAKE_CUDA_ARCHITECTURES / LLMP_CUDA_KERNEL_ARCHITECTURES, joined with commas
+// ("121a-real,90-virtual,86-real"), as the architecture numbers the build has
+// SASS for ({121, 86}). A `-virtual` (PTX-only) entry, or one without a number,
+// is skipped.
 std::vector<int> ParseCudaArchitectures(std::string_view architectures);
+
+// Architecture-specific (`a`-suffixed) SASS entries from the same comma-joined
+// list ("120a-real,86-real,90-virtual" -> {120}). Entries without `a` or with
+// `-virtual` are skipped.
+std::vector<int> ParseCudaArchSpecificArchitectures(std::string_view architectures);
 
 // CMAKE_CUDA_ARCHITECTURES, joined with commas ("121-real,121-virtual"), as
 // the architecture numbers the build has forward-compatible PTX for ({121}).

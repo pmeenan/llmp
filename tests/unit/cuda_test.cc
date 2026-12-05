@@ -112,6 +112,7 @@ llmp::base::Report Describe(const CudaFacts& facts) {
 
 TEST(CudaArchitectures, Parse) {
   using llmp::providers::cuda::ParseCudaArchitectures;
+  using llmp::providers::cuda::ParseCudaArchSpecificArchitectures;
   using llmp::providers::cuda::ParseCudaPtxArchitectures;
   EXPECT_THAT(ParseCudaArchitectures("121-real"), ElementsAre(121));
   EXPECT_THAT(ParseCudaArchitectures("121-real,90-virtual,86"), ElementsAre(121, 86));
@@ -119,6 +120,11 @@ TEST(CudaArchitectures, Parse) {
   EXPECT_THAT(ParseCudaArchitectures("121a-real,121-real"), ElementsAre(121));
   EXPECT_THAT(ParseCudaArchitectures("native,,0,121"), ElementsAre(121));
   EXPECT_THAT(ParseCudaArchitectures(""), IsEmpty());
+
+  EXPECT_THAT(ParseCudaArchSpecificArchitectures("120a-real"), ElementsAre(120));
+  EXPECT_THAT(ParseCudaArchSpecificArchitectures("120a-real,86-real,90-virtual"), ElementsAre(120));
+  EXPECT_THAT(ParseCudaArchSpecificArchitectures("120a-virtual,86-real"), IsEmpty());
+  EXPECT_THAT(ParseCudaArchSpecificArchitectures(""), IsEmpty());
 
   EXPECT_THAT(ParseCudaPtxArchitectures("121-real"), IsEmpty());
   EXPECT_THAT(ParseCudaPtxArchitectures("121-real,121-virtual"), ElementsAre(121));
@@ -503,6 +509,50 @@ TEST(DescribeCuda, ForwardCompatiblePtxRejectedOnOlderDriver) {
   EXPECT_THAT(native_report.problems, IsEmpty());
   EXPECT_THAT(native_report.warnings,
               ElementsAre(HasSubstr("embedded PTX JIT requires a CUDA 13.5+ driver")));
+}
+
+// Architecture-specific (`a`-suffixed) SASS requires an exact compute
+// capability match: `120a-real` without PTX must reject `sm_121`, while
+// `121a-real` accepts `sm_121` and non-`a` `86-real` still accepts `sm_89`.
+TEST(DescribeCuda, ArchSpecificSassRequiresExactMatch) {
+  using llmp::providers::cuda::ParseCudaArchitectures;
+  using llmp::providers::cuda::ParseCudaArchSpecificArchitectures;
+  using llmp::providers::cuda::ParseCudaPtxArchitectures;
+
+  // 120a-real (no PTX) on GB10 (sm_121): must report untargeted GPU problem.
+  {
+    CudaFacts facts = SparkFacts();
+    facts.built_architectures = ParseCudaArchitectures("120a-real");
+    facts.built_arch_specific_architectures = ParseCudaArchSpecificArchitectures("120a-real");
+    facts.built_ptx_architectures = ParseCudaPtxArchitectures("120a-real");
+    const llmp::base::Report report = Describe(facts);
+    EXPECT_THAT(report.problems,
+                ElementsAre("no GPU here is one this build has code for (sm_120a)"));
+  }
+
+  // 121a-real (no PTX) on GB10 (sm_121): accepted cleanly.
+  {
+    CudaFacts facts = SparkFacts();
+    facts.built_architectures = ParseCudaArchitectures("121a-real");
+    facts.built_arch_specific_architectures = ParseCudaArchSpecificArchitectures("121a-real");
+    facts.built_ptx_architectures = ParseCudaPtxArchitectures("121a-real");
+    const llmp::base::Report report = Describe(facts);
+    EXPECT_THAT(report.problems, IsEmpty());
+    EXPECT_EQ(Value(report, "NVIDIA driver", "GPU code (this build)"), "sm_121a");
+  }
+
+  // Generic 86-real (no PTX) on sm_89: minor-version forward-compatible SASS.
+  {
+    CudaFacts facts = WorkstationFacts();
+    facts.built_architectures = ParseCudaArchitectures("86-real");
+    facts.built_arch_specific_architectures = ParseCudaArchSpecificArchitectures("86-real");
+    facts.built_ptx_architectures = ParseCudaPtxArchitectures("86-real");
+    facts.devices[0].name = "NVIDIA GeForce RTX 4090";
+    facts.devices[0].major = 8;
+    facts.devices[0].minor = 9;
+    const llmp::base::Report report = Describe(facts);
+    EXPECT_THAT(report.problems, IsEmpty());
+  }
 }
 
 // 12.1 is sm_121; a made-up 1.11 is not, and neither is 12.0.

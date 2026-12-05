@@ -6726,7 +6726,7 @@ bool AcceptsMlaFp8Attention(const ex::CapabilityQuery& q) {
       value->binding.source != ex::OperandSource::kState || !key->params.mla_fp8_split ||
       !value->params.mla_fp8_split || !key->memory || !value->memory ||
       !key->memory->is_view || !value->memory->is_view ||
-      key->memory->view_offset % 16 != 0 ||
+      key->memory->view_offset % cell_bytes != 0 ||
       (key->memory->root_alignment != 0 && key->memory->root_alignment % 16 != 0) ||
       key->memory->nb[1] != value->memory->nb[1] ||
       key->memory->view_offset != value->memory->view_offset || key->memory->nb[1] != cell_bytes)
@@ -6742,12 +6742,23 @@ bool AcceptsFp8KvDecode(const ex::CapabilityQuery& q) {
   if (!src || src->ne[0] == 0) return true;
   if (src->params.mla_fp8_split) return false;
   if (src->memory) {
-    // Reject non-contiguous split-precision MLA views (including single-cell views where
-    // ne[1] == 1 && ne[2] == 1; handled by llmp.mla.kv_decode_fp8_f16).
+    if (src->memory->nb[0] != 1) return false;
     const std::uint64_t s1 = src->ne[0];
     const std::uint64_t s2 = s1 * src->ne[1];
-    if (src->memory->nb[0] != 1 || src->memory->nb[1] != s1 || src->memory->nb[2] != s2)
-      return false;
+    const std::uint64_t s3 = s2 * src->ne[2];
+    const bool contiguous = src->memory->nb[1] == s1 &&
+                            (src->ne[2] == 1 || src->memory->nb[2] == s2) &&
+                            (src->ne[3] == 1 || src->memory->nb[3] == s3);
+    if (!contiguous) {
+      if (src->ne[0] % 2 != 0) return false;
+      if (src->ne[1] > 1 && (src->memory->nb[1] < s1 || src->memory->nb[1] % 2 != 0)) return false;
+      if (src->ne[2] > 1 &&
+          (src->memory->nb[2] < src->memory->nb[1] * src->ne[1] || src->memory->nb[2] % 2 != 0))
+        return false;
+      if (src->ne[3] > 1 &&
+          (src->memory->nb[3] < src->memory->nb[2] * src->ne[2] || src->memory->nb[3] % 2 != 0))
+        return false;
+    }
   }
   const std::uint64_t n = src->ne[0] * src->ne[1] * src->ne[2] * src->ne[3];
   return n > 0 && n % 2 == 0 && n <= INT32_MAX;
@@ -6757,7 +6768,6 @@ bool AcceptsMlaFp8KvDecode(const ex::CapabilityQuery& q) {
   const auto* src = Operand(q, 0);
   if (!src || !src->params.mla_fp8_split || src->binding.source != ex::OperandSource::kState ||
       !src->memory || !src->memory->is_view || src->memory->nb[0] != 1 || src->ne[3] != 1 ||
-      src->memory->view_offset % 16 != 0 ||
       (src->memory->root_alignment != 0 && src->memory->root_alignment % 16 != 0))
     return false;
   const std::uint64_t kd = src->ne[0];
@@ -6769,10 +6779,11 @@ bool AcceptsMlaFp8KvDecode(const ex::CapabilityQuery& q) {
   const std::uint64_t cell_stride = is_2d ? src->memory->nb[1] : src->memory->nb[2];
   const std::uint64_t cells = is_2d ? src->ne[1] : src->ne[2];
   if (cells == 0 || cells > INT32_MAX) return false;
-  return (kd == 576 && cell_stride == MlaFp8CellBytes(512, 64)) ||
-         (kd == 320 && cell_stride == MlaFp8CellBytes(256, 64)) ||
-         (kd == 512 && cell_stride == MlaFp8CellBytes(512, 0)) ||
-         (kd == 256 && cell_stride == MlaFp8CellBytes(256, 0));
+  const bool valid_geom = (kd == 576 && cell_stride == MlaFp8CellBytes(512, 64)) ||
+                          (kd == 320 && cell_stride == MlaFp8CellBytes(256, 64)) ||
+                          (kd == 512 && cell_stride == MlaFp8CellBytes(512, 0)) ||
+                          (kd == 256 && cell_stride == MlaFp8CellBytes(256, 0));
+  return valid_geom && src->memory->view_offset % cell_stride == 0;
 }
 bool AcceptsQuantStore(const ex::CapabilityQuery& q) { return Built(q) && q.k >= 32; }
 bool AcceptsQuantRopeStore(const ex::CapabilityQuery& q) {

@@ -192,6 +192,27 @@ __global__ void KvDecodeFp8F16Kernel(const std::uint16_t* src, __half2* dst, std
   ggml_cuda_pdl_lc();
 }
 
+__global__ void KvDecodeFp8F16StridedKernel(const std::uint8_t* src, __half2* dst,
+                                            std::uint32_t pairs_per_row, std::uint32_t ne1,
+                                            std::uint32_t ne2, std::uint64_t nb1, std::uint64_t nb2,
+                                            std::uint64_t nb3, std::uint32_t total_pairs) {
+  ggml_cuda_pdl_sync();
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < total_pairs) {
+    const std::uint32_t p = i % pairs_per_row;
+    const std::uint32_t row_flat = i / pairs_per_row;
+    const std::uint32_t i1 = row_flat % ne1;
+    const std::uint32_t rem = row_flat / ne1;
+    const std::uint32_t i2 = rem % ne2;
+    const std::uint32_t i3 = rem / ne2;
+    const std::uint8_t* row_ptr = src + i1 * nb1 + i2 * nb2 + i3 * nb3;
+    const std::uint16_t raw = reinterpret_cast<const std::uint16_t*>(row_ptr)[p];
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(raw, __NV_E4M3);
+    dst[i] = *reinterpret_cast<const __half2*>(&h);
+  }
+  ggml_cuda_pdl_lc();
+}
+
 // ------------------------------------------------------------ FlashAttnVecFp8
 
 struct FlashAttnFp8Args {
@@ -1156,28 +1177,50 @@ std::expected<void, KernelFailure> SetRowsFp8(LaunchContext& launch, ggml_tensor
 
 std::expected<void, KernelFailure> KvDecodeFp8F16(LaunchContext& launch, ggml_tensor* node) {
   if (auto ok = CheckKvDecodeFp8F16(node); !ok) return std::unexpected(ok.error());
-  const void* src_raw = node->src[0]->data;
+  const ggml_tensor* src = node->src[0];
+  const void* src_raw = src->data;
   void* dst_raw = node->src[1]->data;
-  const auto elements = static_cast<std::uint32_t>(ggml_nelements(node->src[0]));
-  const bool vec4 = (elements % 4U == 0U) && (reinterpret_cast<std::uintptr_t>(src_raw) & 3U) == 0U &&
+  const bool contiguous = ggml_is_contiguous(src);
+  const auto elements = static_cast<std::uint32_t>(ggml_nelements(src));
+  const bool vec4 = contiguous && (elements % 4U == 0U) &&
+                    (reinterpret_cast<std::uintptr_t>(src_raw) & 3U) == 0U &&
                     (reinterpret_cast<std::uintptr_t>(dst_raw) & 7U) == 0U;
-  return launch.Run(base::Bytes(0), [src_raw, dst_raw, elements, vec4](
-                                        ggml_backend_cuda_context& ctx) {
-    if (vec4) {
-      const std::uint32_t quads = elements / 4U;
-      const std::uint32_t blocks = (quads + kDecodeThreads - 1U) / kDecodeThreads;
-      const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kDecodeThreads), 0, ctx.stream());
-      ggml_cuda_kernel_launch(KvDecodeFp8F16Vec4Kernel, lp,
-                              static_cast<const std::uint32_t*>(src_raw),
-                              static_cast<uint2*>(dst_raw), quads);
-    } else {
-      const std::uint32_t pairs = elements / 2U;
-      const std::uint32_t blocks = (pairs + kDecodeThreads - 1U) / kDecodeThreads;
-      const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kDecodeThreads), 0, ctx.stream());
-      ggml_cuda_kernel_launch(KvDecodeFp8F16Kernel, lp, static_cast<const std::uint16_t*>(src_raw),
-                              static_cast<__half2*>(dst_raw), pairs);
-    }
-  });
+  const auto pairs_per_row = static_cast<std::uint32_t>(src->ne[0] / 2);
+  const auto ne1 = static_cast<std::uint32_t>(src->ne[1]);
+  const auto ne2 = static_cast<std::uint32_t>(src->ne[2]);
+  const std::uint64_t nb1 = src->nb[1];
+  const std::uint64_t nb2 = src->nb[2];
+  const std::uint64_t nb3 = src->nb[3];
+  return launch.Run(
+      base::Bytes(0), [src_raw, dst_raw, elements, contiguous, vec4, pairs_per_row, ne1, ne2, nb1,
+                       nb2, nb3](ggml_backend_cuda_context& ctx) {
+        if (!contiguous) {
+          const std::uint32_t pairs = elements / 2U;
+          const std::uint32_t blocks = (pairs + kDecodeThreads - 1U) / kDecodeThreads;
+          const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kDecodeThreads), 0,
+                                                  ctx.stream());
+          ggml_cuda_kernel_launch(KvDecodeFp8F16StridedKernel, lp,
+                                  static_cast<const std::uint8_t*>(src_raw),
+                                  static_cast<__half2*>(dst_raw), pairs_per_row, ne1, ne2, nb1, nb2,
+                                  nb3, pairs);
+        } else if (vec4) {
+          const std::uint32_t quads = elements / 4U;
+          const std::uint32_t blocks = (quads + kDecodeThreads - 1U) / kDecodeThreads;
+          const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kDecodeThreads), 0,
+                                                  ctx.stream());
+          ggml_cuda_kernel_launch(KvDecodeFp8F16Vec4Kernel, lp,
+                                  static_cast<const std::uint32_t*>(src_raw),
+                                  static_cast<uint2*>(dst_raw), quads);
+        } else {
+          const std::uint32_t pairs = elements / 2U;
+          const std::uint32_t blocks = (pairs + kDecodeThreads - 1U) / kDecodeThreads;
+          const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(kDecodeThreads), 0,
+                                                  ctx.stream());
+          ggml_cuda_kernel_launch(KvDecodeFp8F16Kernel, lp,
+                                  static_cast<const std::uint16_t*>(src_raw),
+                                  static_cast<__half2*>(dst_raw), pairs);
+        }
+      });
 }
 
 std::expected<FlashAttnFp8Plan, KernelFailure> DescribeFlashAttnVecFp8(const LaunchContext& launch,

@@ -46,6 +46,9 @@ bool Targeted(const CudaFacts& facts, const CudaDeviceFacts& device) {
   }
   const int arch = (device.major * 10) + device.minor;
   const bool sass_ok = std::ranges::any_of(facts.built_architectures, [&](int architecture) {
+    if (std::ranges::contains(facts.built_arch_specific_architectures, architecture)) {
+      return architecture == arch;
+    }
     return architecture / 10 == device.major && device.minor >= architecture % 10;
   });
   const bool ptx_driver_ok = facts.driver_version > 0 && facts.built_version > 0 &&
@@ -103,7 +106,10 @@ std::string ClassText(const std::optional<CudaDeviceClass>& device_class) {
 std::string ArchitecturesText(const CudaFacts& facts) {
   std::string text;
   for (const int architecture : facts.built_architectures) {
-    text += std::format("{}sm_{}", text.empty() ? "" : ", ", architecture);
+    const bool arch_specific =
+        std::ranges::contains(facts.built_arch_specific_architectures, architecture);
+    text += std::format("{}sm_{}{}", text.empty() ? "" : ", ", architecture,
+                        arch_specific ? "a" : "");
   }
   for (const int ptx : facts.built_ptx_architectures) {
     text += std::format("{}compute_{} (PTX)", text.empty() ? "" : ", ", ptx);
@@ -248,6 +254,27 @@ std::vector<int> ParseCudaArchitectures(std::string_view architectures) {
     int number = 0;
     const auto [end, error] = std::from_chars(entry.data(), entry.data() + entry.size(), number);
     if (error == std::errc() && end != entry.data() && number > 0 &&
+        !std::ranges::contains(numbers, number)) {
+      numbers.push_back(number);
+    }
+  }
+  return numbers;
+}
+
+std::vector<int> ParseCudaArchSpecificArchitectures(std::string_view architectures) {
+  std::vector<int> numbers;
+  while (!architectures.empty()) {
+    const std::size_t comma = architectures.find(',');
+    const std::string_view entry = architectures.substr(0, comma);
+    architectures =
+        comma == std::string_view::npos ? std::string_view() : architectures.substr(comma + 1);
+    if (entry.ends_with("-virtual")) {
+      continue;
+    }
+    int number = 0;
+    const auto [end, error] = std::from_chars(entry.data(), entry.data() + entry.size(), number);
+    if (error == std::errc() && end != entry.data() && number > 0 &&
+        end != entry.data() + entry.size() && *end == 'a' &&
         !std::ranges::contains(numbers, number)) {
       numbers.push_back(number);
     }

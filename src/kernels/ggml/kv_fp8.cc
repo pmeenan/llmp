@@ -177,7 +177,8 @@ std::expected<void, KernelFailure> CheckFlashAttnMlaFp8(const ggml_tensor* node)
     k_root = k_root->view_src;
   }
   const auto k_cells = static_cast<std::uint64_t>(k->ne[1]);
-  if (k_root->type != GGML_TYPE_I8 || !ggml_is_contiguous(k_root) || k_offs % 16 != 0 ||
+  if (k_root->type != GGML_TYPE_I8 || !ggml_is_contiguous(k_root) ||
+      k_offs % expected_cell_bytes != 0 ||
       k_cells > std::numeric_limits<std::uint64_t>::max() / expected_cell_bytes ||
       k_offs > std::numeric_limits<std::uint64_t>::max() - (k_cells * expected_cell_bytes) ||
       k_offs + (k_cells * expected_cell_bytes) > ggml_nbytes(k_root)) {
@@ -238,11 +239,25 @@ std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) 
     return Rejected("FP8 KV decode expects E4M3 (I8) source into F16 destination");
   }
   if (AnyEmpty({src, dst, node}) || !AllSane({src, dst, node}) ||
-      !ggml_are_same_shape(src, dst) || !ggml_is_contiguous(src) || src->nb[0] != 1 ||
-      src->nb[1] != static_cast<std::size_t>(src->ne[0]) ||
-      src->nb[2] != static_cast<std::size_t>(src->ne[0]) * static_cast<std::size_t>(src->ne[1]) ||
-      !Packed(dst)) {
-    return Rejected("FP8 KV decode requires contiguous matching source and packed F16 destination");
+      !ggml_are_same_shape(src, dst) || src->nb[0] != 1 || !Packed(dst)) {
+    return Rejected("FP8 KV decode requires matching source and packed F16 destination");
+  }
+  const bool contiguous = ggml_is_contiguous(src);
+  if (!contiguous) {
+    const auto s1 = static_cast<std::size_t>(src->ne[0]);
+    const bool strided_ok =
+        (src->ne[0] % 2 == 0) &&
+        (src->ne[1] == 1 || (src->nb[1] >= s1 && src->nb[1] % 2 == 0)) &&
+        (src->ne[2] == 1 ||
+         (src->nb[2] >= src->nb[1] * static_cast<std::size_t>(src->ne[1]) &&
+          src->nb[2] % 2 == 0)) &&
+        (src->ne[3] == 1 ||
+         (src->nb[3] >= src->nb[2] * static_cast<std::size_t>(src->ne[2]) &&
+          src->nb[3] % 2 == 0));
+    if (!strided_ok) {
+      return Rejected(
+          "FP8 KV decode strided source requires even row width and even non-overlapping strides");
+    }
   }
   if (!AllCurrent({src, dst, node}) || Overlap(dst, src)) {
     return Rejected("FP8 KV decode operand stale or overlapping");
@@ -304,7 +319,7 @@ std::expected<void, KernelFailure> CheckMlaKvDecodeFp8F16(const ggml_tensor* nod
     total_offs += root->view_offs;
     root = root->view_src;
   }
-  if (root->type != GGML_TYPE_I8 || !ggml_is_contiguous(root) || total_offs % 16 != 0 ||
+  if (root->type != GGML_TYPE_I8 || !ggml_is_contiguous(root) || total_offs % cell_stride != 0 ||
       cells > std::numeric_limits<std::uint64_t>::max() / cell_stride ||
       total_offs > std::numeric_limits<std::uint64_t>::max() - (cells * cell_stride) ||
       total_offs + (cells * cell_stride) > ggml_nbytes(root)) {

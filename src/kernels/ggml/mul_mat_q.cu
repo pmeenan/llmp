@@ -226,11 +226,44 @@ bool Iq2Occ2Pair(const LaunchContext& launch, const ggml_tensor* first, const gg
          IsMulMatIdQPairIq2Occ2(first, second);
 }
 
+bool Mxfp4Mxfp8ImageAvailable(const ggml_tensor* node, int cc) {
+  if (!blackwell_mma_available(cc)) {
+    return false;
+  }
+  const bool is_moe = node != nullptr && node->op == GGML_OP_MUL_MAT_ID;
+  alignas(16) static constexpr std::int32_t kDummyId = 0;
+  static constexpr ggml_cuda_mm_id_tile_spec kDummyTile{};
+  mmq_args probe{};
+  probe.type_x = GGML_TYPE_MXFP4;
+  probe.ncols_x = QK_MXFP4;
+  probe.nrows_x = 1;
+  probe.ncols_dst = 1;
+  probe.nchannels_x = 1;
+  probe.nchannels_y = 1;
+  probe.nsamples_x = 1;
+  probe.nsamples_y = 1;
+  if (is_moe) {
+    probe.ids_dst = &kDummyId;
+    probe.tile_spec = &kDummyTile;
+    probe.ntj = 1;
+    probe.J_best = 64;
+  }
+  return CanUseMxfp4Mxfp8Mma(cc, probe);
+}
+
 // The pairs whose up product writes the activation (mul_mat_q_glu.cuh).
 bool GluPair(const LaunchContext& launch, const ggml_tensor* first, const ggml_tensor* second,
              bool compact_experts) {
-  return compact_experts && Device(launch).cc == GGML_CUDA_CC_DGX_SPARK &&
-         IsMulMatIdQPairGluPair(first, second);
+  const int cc = Device(launch).cc;
+  if (!compact_experts || cc != GGML_CUDA_CC_DGX_SPARK ||
+      !IsMulMatIdQPairGluPair(first, second)) {
+    return false;
+  }
+  if (first->src[0]->type == GGML_TYPE_MXFP4 &&
+      !Mxfp4Mxfp8ImageAvailable(first, cc)) {
+    return false;
+  }
+  return true;
 }
 
 constexpr std::uint64_t kBlock = 256;  // the pool's block boundary (launch.h)
@@ -259,18 +292,20 @@ std::expected<void, KernelFailure> CheckNode(const ggml_tensor* node) {
 
 // The activations' packing for this product, as the patched
 // ggml_cuda_mmq_get_prec_src1 resolves it under GGML_LLMP (patches 0001 and
-// 0015): FP4 (W4A4) only on an explicit Q4 request for FP4 weights on
-// Blackwell, a lossy per-alias mode (D-130); MXFP8 (E2M1 x E4M3
-// block-scaled MMA) only on an explicit F8 request for MXFP4 weights on
-// Blackwell; otherwise Q8_1.
+// 0015): FP4 (W4A4) only on an explicit Q4 request for FP4 weights when
+// Blackwell block-scaled MMA is present in the loaded kernel image, a lossy
+// per-alias mode (D-130); MXFP8 (E2M1 x E4M3 block-scaled MMA) only on an
+// explicit F8 request for MXFP4 weights when the block-scaled MMA image is
+// loaded; otherwise Q8_1 so fallback Q8_1 kernels never read MXFP8/FP4 bytes.
 ggml_prec PackingPrecision(const ggml_tensor* node, int cc) {
   const ggml_type type = node->src[0]->type;
-  if (node->op_params[3] == GGML_PREC_F8 && blackwell_mma_available(cc) &&
-      type == GGML_TYPE_MXFP4) {
+  if (node->op_params[3] == GGML_PREC_F8 && type == GGML_TYPE_MXFP4 &&
+      Mxfp4Mxfp8ImageAvailable(node, cc)) {
     return GGML_PREC_F8;
   }
-  return node->op_params[3] == GGML_PREC_Q4 && blackwell_mma_available(cc) &&
-                 (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4)
+  return node->op_params[3] == GGML_PREC_Q4 &&
+                 (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4) &&
+                 Mxfp4Mxfp8ImageAvailable(node, cc)
              ? GGML_PREC_Q4
              : GGML_PREC_Q8;
 }
@@ -853,7 +888,11 @@ std::expected<void, KernelFailure> MulMatQ(LaunchContext& launch, ggml_tensor* n
       (w_type == GGML_TYPE_Q2_K || w_type == GGML_TYPE_Q3_K || w_type == GGML_TYPE_Q4_K ||
        w_type == GGML_TYPE_Q5_K || w_type == GGML_TYPE_Q6_K || w_type == GGML_TYPE_Q8_0 ||
        w_type == GGML_TYPE_IQ4_NL || w_type == GGML_TYPE_IQ4_XS);
-  if (ggml_cuda_mmq_llmp_column_group_override == 0 && (use_mxfp4_f8 || use_q4k_q80_mma)) {
+  const bool prec_fallback_q8 =
+      (node->op_params[3] == GGML_PREC_F8 || node->op_params[3] == GGML_PREC_Q4) &&
+      w_prec == GGML_PREC_Q8 && (w_type == GGML_TYPE_MXFP4 || w_type == GGML_TYPE_NVFP4);
+  if (prec_fallback_q8 ||
+      (ggml_cuda_mmq_llmp_column_group_override == 0 && (use_mxfp4_f8 || use_q4k_q80_mma))) {
     const ggml_tensor* weights = node->src[0];
     const ggml_tensor* input = node->src[1];
     const std::int64_t columns_opt =
