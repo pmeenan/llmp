@@ -1078,6 +1078,10 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
     TrimIfOwed();
   };
   int empty_pauses = 0;  // consecutive kPaused units with no member paused (M1's race)
+  // Coalesce concurrent cooperative arrivals at most once per cohort (before
+  // the first unit runs) so active decode waves are never stalled by an
+  // unrelated slow HTTP connection.
+  bool cohort_coalesce_open = true;
   while (!active.empty()) {
     if (Readable(wake_fd) && on_wake()) {
       const std::scoped_lock lock(mutex_);
@@ -1157,9 +1161,9 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
         }
         // Coalesce concurrent cooperative arrivals (e.g. C2/C4 bursts still
         // reading their HTTP head/body or parsing) into one joined_prefill
-        // wave instead of back-to-back weight-DRAM passes. When no peer is in
-        // flight (C1), coop_inflight_ == 0 && reading_head_ == 0 -> 0 ms wait.
-        if (queue_.empty() && active.size() < kMaxActiveRequests &&
+        // wave instead of back-to-back weight-DRAM passes. Bounded to the
+        // initial arrival pass so active decode waves never wait on slow peers.
+        if (cohort_coalesce_open && queue_.empty() && active.size() < kMaxActiveRequests &&
             attempts < kMaxActiveRequests &&
             options_.coop_coalesce_window > std::chrono::milliseconds::zero() &&
             !ReleaseWaitingLocked() && (coop_inflight_ > 0 || reading_head_ > 0)) {
@@ -1211,6 +1215,7 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
         break;
       }
     }
+    cohort_coalesce_open = false;
     // Backpressure that blocks others (D-102): the queue waits on this
     // cohort (it must drain for another model, or is full) while a member
     // waits for its client. Such a member yields its place once paused for

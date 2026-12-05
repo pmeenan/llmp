@@ -1082,9 +1082,12 @@ TEST(PleRowsTest, AnalyticalHeadroomAndProportionalBlockCacheAndLandingSizing) {
   EXPECT_EQ(PleProportionalBlockCacheBytes(scales, sum, kPleMaxCachePoolBytes), 256ULL * kMiB);
   EXPECT_EQ(PleProportionalBlockCacheBytes(biases, sum, kPleMaxCachePoolBytes), 256ULL * kMiB);
 
-  // Prefill landing capped by Align4K(table_bytes) + kPleMaxRead for smaller tables.
+  // Prefill landing capped by worst-case table span + per-read split overlaps for smaller tables.
   EXPECT_EQ(PlePrefillLandingBytes(131072U, 90U, 28ULL * kGiB), PleLandingBound(131072U, 90U));
-  EXPECT_EQ(PlePrefillLandingBytes(131072U, 90U, 1ULL * kMiB), (1ULL * kMiB) + kPleMaxRead);
+  const std::uint64_t one_mib_span = (1ULL * kMiB) + kPleBlock;
+  const std::uint64_t one_mib_advance = kPleMaxRead - (2U * kPleBlock) + kPleBlock;
+  EXPECT_EQ(PlePrefillLandingBytes(131072U, 90U, 1ULL * kMiB),
+            one_mib_span + ((one_mib_span / one_mib_advance) * kPleBlock));
 
   // Dynamic io_uring ring depth: bit_ceil(clamp(max_decode_verify_lookups * 2, 128, 1024)).
   EXPECT_EQ(PleRingDepth(16U), 128U);
@@ -1093,6 +1096,52 @@ TEST(PleRowsTest, AnalyticalHeadroomAndProportionalBlockCacheAndLandingSizing) {
   EXPECT_EQ(PleRingDepth(256U), 512U);
   EXPECT_EQ(PleRingDepth(600U), 1024U);
   EXPECT_EQ(PleRingDepth(UINT64_MAX), 1024U);
+}
+
+TEST(PleRowsTest, PrefillLandingAccommodates513DistinctRowsInTenBytePartWith35OverlappingReads) {
+  using llmp::engine::PlePrefillLandingBytes;
+  // 513 4-KiB blocks in a 10-byte-per-row table (e.g. MLX scales/biases part):
+  // 210,124 rows * 10 B = 2,101,240 B (513 * 4096 = 2,101,248 B aligned).
+  constexpr std::uint64_t kRowBytes = 10;
+  constexpr std::uint64_t kBlocks = 513;
+  constexpr std::uint64_t kTableRows = ((kBlocks * kPleBlock) - 1U) / kRowBytes;
+  constexpr std::uint64_t kTableBytes = kTableRows * kRowBytes;
+  constexpr std::uint64_t kGroupOffset = 8192;
+  // An odd file_offset guarantees every even 4-KiB block boundary is straddled
+  // by a 10-byte row (no row starts or ends exactly on a 4-KiB boundary).
+  const PleTable table{
+      .fd = -1,
+      .file_offset = kGroupOffset + 1U,
+      .rows = kTableRows,
+      .row_bytes = kRowBytes,
+      .chunk_file_offset = kGroupOffset,
+      .file_bytes = kGroupOffset + (kBlocks * kPleBlock),
+  };
+
+  // Pick row 0 plus the row straddling every 4-KiB boundary (k = 1..512):
+  // 513 distinct rows touching all 513 blocks and forcing 34 overlapping read
+  // splits across 35 reads = 2,240,512 B (which exceeded the old 2,166,784 B cap).
+  std::vector<std::int32_t> lookups;
+  lookups.reserve(kBlocks);
+  lookups.push_back(0);
+  for (std::uint64_t blk = 1; blk < kBlocks; ++blk) {
+    const std::uint64_t boundary = kGroupOffset + (blk * kPleBlock);
+    const std::uint64_t row = (boundary - table.file_offset - 1U) / kRowBytes;
+    const std::uint64_t start = table.file_offset + (row * kRowBytes);
+    ASSERT_LT(start, boundary);
+    ASSERT_GT(start + kRowBytes, boundary);
+    lookups.push_back(static_cast<std::int32_t>(row));
+  }
+  ASSERT_EQ(lookups.size(), 513U);
+
+  const std::uint64_t cap = PlePrefillLandingBytes(lookups.size(), kRowBytes, kTableBytes);
+  auto plan = PlanPleRows(table, lookups, cap, lookups.size());
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  EXPECT_EQ(plan->distinct_rows.size(), 513U);
+  EXPECT_EQ(plan->reads.size(), 35U);
+  EXPECT_EQ(plan->landing_bytes, 2240512U);
+  EXPECT_LE(plan->landing_bytes, cap);
+  CheckReads(*plan, table, kPleMaxRead);
 }
 
 TEST(PleRowsTest, BlockCacheHitEliminatesReadsAndMatchesUncachedBytes) {

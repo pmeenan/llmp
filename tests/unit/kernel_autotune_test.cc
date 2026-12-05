@@ -536,5 +536,244 @@ TEST(KernelAutotuneTest, MultiOpDecodePrefillSelectionAndPersistence) {
   std::filesystem::remove_all(state);
 }
 
+TEST(KernelAutotuneTest, BackendStartupAutotuneAccountsVmmBudgetAndRacesAllSupportedOps) {
+  static constexpr std::array<format::Encoding, 1> kF16 = {format::Encoding::kF16};
+  static constexpr std::array<format::Encoding, 1> kF32 = {format::Encoding::kF32};
+  static constexpr std::array<format::Encoding, 1> kI32 = {format::Encoding::kI32};
+  static constexpr std::array<format::Layout, 1> kDense = {format::Layout::kDense};
+  static constexpr std::array<execution::OperandRule, 3> kMatMulRules = {{
+      {.operand = 0, .encodings = kF16, .layouts = kDense},
+      {.operand = 1, .encodings = kF32, .layouts = kDense},
+      {.operand = execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
+  }};
+  static constexpr std::array<execution::OperandRule, 4> kMatMulGluRules = {{
+      {.operand = 0, .encodings = kF16, .layouts = kDense},
+      {.operand = 1, .encodings = kF16, .layouts = kDense},
+      {.operand = 2, .encodings = kF32, .layouts = kDense},
+      {.operand = execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
+  }};
+  static constexpr std::array<execution::OperandRule, 4> kMatMulIdRules = {{
+      {.operand = 0, .encodings = kF16, .layouts = kDense},
+      {.operand = 1, .encodings = kF32, .layouts = kDense},
+      {.operand = 2, .encodings = kI32, .layouts = kDense},
+      {.operand = execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
+  }};
+  static constexpr std::array<execution::OperandRule, 4> kAttnRules = {{
+      {.operand = 0, .encodings = kF32, .layouts = kDense},
+      {.operand = 1, .encodings = kF16, .layouts = kDense},
+      {.operand = 2, .encodings = kF16, .layouts = kDense},
+      {.operand = execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
+  }};
+
+  std::vector<execution::Implementation> impls;
+  auto add_pair = [&](ir::OpKey op, std::string_view def_name, std::string_view alt_name,
+                      std::span<const execution::OperandRule> rules) {
+    for (const auto& [name, prio] : std::array<std::pair<std::string_view, std::uint16_t>, 2>{
+             {{def_name, 10}, {alt_name, 5}}}) {
+      impls.push_back(execution::Implementation{
+          .name = std::string(name),
+          .operation = op,
+          .source = "test",
+          .revision = "rev1",
+          .build = "build1",
+          .variant = "v",
+          .version = 1,
+          .capability = execution::Capability{.op = op,
+                                              .operands = rules,
+                                              .rung = execution::Rung::kNative,
+                                              .priority = prio},
+      });
+    }
+  };
+  add_pair(ir::Primitive(ir::Op::kMatMul), "mm.def", "mm.alt", kMatMulRules);
+  add_pair(ir::Fused(ir::FusedKind::kMatMulGlu), "mmg.def", "mmg.alt", kMatMulGluRules);
+  add_pair(ir::Primitive(ir::Op::kMatMulId), "mmi.def", "mmi.alt", kMatMulIdRules);
+  add_pair(ir::Primitive(ir::Op::kAttention), "attn.def", "attn.alt", kAttnRules);
+
+  auto reg = execution::Registry::Create(std::move(impls));
+  ASSERT_TRUE(reg.has_value());
+
+  planner::DeviceFacts device{
+      .device_class = "test_gpu",
+      .arch = 89,
+      .features = execution::FeaturesForArch(89),
+      .multiprocessors = 80,
+  };
+  const planner::Policy policy{};
+
+  std::vector<AutotuneShapeCandidate> shapes = {
+      {.op = ir::Primitive(ir::Op::kMatMul), .k = 128, .n = 128},
+      {.op = ir::Fused(ir::FusedKind::kMatMulGlu), .k = 128, .n = 128},
+      {.op = ir::Primitive(ir::Op::kMatMulId),
+       .k = 128,
+       .n = 128,
+       .experts = 4,
+       .active_experts = 2},
+      {.op = ir::Primitive(ir::Op::kAttention),
+       .k = 64,
+       .n = 64,
+       .heads = 4,
+       .kv_heads = 2,
+       .kv_len = 64},
+  };
+
+  struct FakeLaunch final : kernels::StepLaunch {
+    std::expected<std::unique_ptr<kernels::Recorded>, kernels::StepFailure> Capture(
+        providers::NativeStream,
+        const std::function<std::expected<void, kernels::StepFailure>()>&) override {
+      return std::unexpected(kernels::StepFailure{.detail = "unused"});
+    }
+    std::expected<void, kernels::StepFailure> Launch(providers::NativeStream,
+                                                     const kernels::Recorded&) override {
+      return {};
+    }
+  };
+
+  struct FakeProgram final : kernels::StepProgram {
+    std::uint64_t scratch_bytes() const override { return 0; }
+    std::uint64_t host_bytes() const override { return 0; }
+    std::uint64_t launches() const override { return 1; }
+    std::span<const kernels::InputSlot> inputs() const override { return {}; }
+    std::span<const kernels::OutputSlot> outputs() const override { return {}; }
+    std::span<const kernels::TensorUse> tensors() const override { return {}; }
+    std::expected<void, kernels::StepFailure> Bind(kernels::StepLaunch&) override { return {}; }
+    std::expected<void, kernels::StepFailure> Run(kernels::StepLaunch&,
+                                                  providers::NativeStream) const override {
+      return {};
+    }
+  };
+
+  struct FakeProbeBackend final : kernels::DeviceBackend {
+    const execution::Registry& reg_ref;
+    planner::DeviceFacts dev_facts;
+    std::vector<ir::OpKey>& lowered_ops;
+    std::vector<std::string>& lowered_impls;
+
+    FakeProbeBackend(const execution::Registry& r, planner::DeviceFacts d,
+                     std::vector<ir::OpKey>& ops, std::vector<std::string>& impl_names)
+        : reg_ref(r), dev_facts(std::move(d)), lowered_ops(ops), lowered_impls(impl_names) {}
+
+    std::uint64_t library_workspace_bytes() const override { return 4096; }
+    std::uint64_t persistent_bytes() const override { return 0; }
+    std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t) override { return 0; }
+    const execution::Registry& registry() const override { return reg_ref; }
+    const planner::DeviceFacts& device() const override { return dev_facts; }
+    kernels::StepBackend Backend() override {
+      kernels::StepBackend b;
+      b.lower = [this](const kernels::LowerInput& in)
+          -> std::expected<std::unique_ptr<kernels::StepProgram>, std::string> {
+        if (!in.plan.steps.empty()) {
+          const auto& impl = reg_ref.at(in.plan.steps[0].implementation);
+          lowered_ops.push_back(impl.operation);
+          lowered_impls.push_back(impl.name);
+        }
+        return std::make_unique<FakeProgram>();
+      };
+      return b;
+    }
+    std::expected<void, std::string> FundConstruction(std::function<bool(std::uint64_t)>,
+                                                      std::function<void(std::uint64_t)>) override {
+      return {};
+    }
+    std::expected<void, std::string> Declare(std::span<const execution::TunedShape>,
+                                             std::function<bool(std::uint64_t)>,
+                                             std::function<void(std::uint64_t)>,
+                                             kernels::DeclaredDefaults) override {
+      return {};
+    }
+    std::expected<void, std::string> BindWorkspaces(std::span<const std::uint64_t>) override {
+      return {};
+    }
+    void ReleaseWorkspaces() override {}
+    std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> Launch(providers::AddressRange,
+                                                                            bool) override {
+      return std::make_unique<FakeLaunch>();
+    }
+  };
+
+  auto dev = providers::OpenDevice(0);
+  ASSERT_TRUE(dev.has_value());
+  auto stream = dev->execution->CreateStream();
+  ASSERT_TRUE(stream.has_value());
+
+  StartupAutotuneConfig cfg{
+      .enabled = true,
+      .options = {.warmup_runs = 1, .timed_runs = 1, .rows_to_tune = {1}},
+  };
+
+  // 1) When node VMM budget refuses the temporary allocation, probing is
+  // skipped cleanly with zero VMM reservations or backings.
+  std::vector<ir::OpKey> skipped_ops;
+  std::vector<std::string> skipped_impls;
+  std::uint64_t refused_bytes = 0;
+  std::uint64_t released_on_refuse = 0;
+  auto refused = RunBackendStartupAutotune(
+      cfg, device, *reg, policy, shapes, *dev->memory, 0, *dev->execution, *stream,
+      [&]() -> std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string> {
+        return std::make_unique<FakeProbeBackend>(*reg, device, skipped_ops, skipped_impls);
+      },
+      [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+      [&](std::uint64_t bytes) {
+        refused_bytes = bytes;
+        return false;
+      },
+      [&](std::uint64_t bytes) { released_on_refuse += bytes; });
+  ASSERT_TRUE(refused.has_value()) << refused.error();
+  EXPECT_GT(refused_bytes, 0U);
+  EXPECT_EQ(released_on_refuse, 0U);
+  EXPECT_EQ(refused->shapes_tested, 0U);
+  EXPECT_EQ(refused->candidates_timed, 0U);
+  EXPECT_TRUE(skipped_ops.empty());
+  EXPECT_EQ(dev->memory->reservations(), 0U);
+  EXPECT_EQ(dev->memory->backings(), 0U);
+
+  // 2) When node VMM budget accepts the allocation, all 4 supported ops
+  // (kMatMul, kMatMulGlu, kMatMulId, kAttention) and all 8 candidates
+  // (including challengers like attn.alt) lower and race, then release VMM budget.
+  std::vector<ir::OpKey> lowered_ops;
+  std::vector<std::string> lowered_impls;
+  std::uint64_t charged_bytes = 0;
+  std::uint64_t released_bytes = 0;
+  auto raced = RunBackendStartupAutotune(
+      cfg, device, *reg, policy, shapes, *dev->memory, 0, *dev->execution, *stream,
+      [&]() -> std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string> {
+        return std::make_unique<FakeProbeBackend>(*reg, device, lowered_ops, lowered_impls);
+      },
+      [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+      [&](std::uint64_t bytes) {
+        EXPECT_EQ(dev->memory->reservations(), 0U);
+        EXPECT_EQ(dev->memory->backings(), 0U);
+        charged_bytes = bytes;
+        return true;
+      },
+      [&](std::uint64_t bytes) {
+        EXPECT_EQ(dev->memory->reservations(), 0U);
+        EXPECT_EQ(dev->memory->backings(), 0U);
+        released_bytes = bytes;
+      });
+  ASSERT_TRUE(raced.has_value()) << raced.error();
+  EXPECT_GT(charged_bytes, 0U);
+  EXPECT_EQ(released_bytes, charged_bytes);
+  EXPECT_EQ(raced->shapes_tested, 4U);
+  EXPECT_EQ(raced->candidates_timed, 8U);
+  const auto has_op = [&](ir::OpKey op) {
+    return std::ranges::find(lowered_ops, op) != lowered_ops.end();
+  };
+  const auto has_impl = [&](std::string_view name) {
+    return std::ranges::find(lowered_impls, name) != lowered_impls.end();
+  };
+  EXPECT_TRUE(has_op(ir::Primitive(ir::Op::kMatMul)));
+  EXPECT_TRUE(has_op(ir::Fused(ir::FusedKind::kMatMulGlu)));
+  EXPECT_TRUE(has_op(ir::Primitive(ir::Op::kMatMulId)));
+  EXPECT_TRUE(has_op(ir::Primitive(ir::Op::kAttention)));
+  for (const std::string_view expected :
+       {"mm.def", "mm.alt", "mmg.def", "mmg.alt", "mmi.def", "mmi.alt", "attn.def", "attn.alt"}) {
+    EXPECT_TRUE(has_impl(expected)) << "candidate did not lower: " << expected;
+  }
+  EXPECT_EQ(dev->memory->reservations(), 0U);
+  EXPECT_EQ(dev->memory->backings(), 0U);
+  EXPECT_TRUE(dev->execution->DestroyStream(*stream).has_value());
+}
+
 }  // namespace
 }  // namespace llmp::runtime

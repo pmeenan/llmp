@@ -277,22 +277,41 @@ std::vector<std::uint64_t> AllocatePleBlockCacheBytes(std::span<const std::uint6
                                                       std::uint64_t cache_pool_bytes);
 
 // Prefill landing capacity: bounded by the worst-case distinct-row read span
-// AND by `Align4K(table_bytes) + kPleMaxRead` (reading the whole table at most
-// once plus one split-read overlap).
+// AND by the true upper bound on covering the table's aligned block span with
+// `max_read`-capped direct reads (each overlapping read split advances the read
+// start by at least `max_read + kPleBlock - PleRowBlocks(row_bytes) * kPleBlock`
+// and repeats at most `kPleBlock` bytes).
 constexpr std::uint64_t PlePrefillLandingBytes(std::uint64_t max_prefill_lookups,
-                                               std::uint64_t row_bytes,
-                                               std::uint64_t table_bytes) {
+                                               std::uint64_t row_bytes, std::uint64_t table_bytes,
+                                               std::uint64_t max_read = kPleMaxRead) {
+  if (max_prefill_lookups == 0 || row_bytes == 0 || table_bytes == 0) return 0;
   const std::uint64_t blocks = PleRowBlocks(row_bytes);
+  std::uint64_t row_span = 0;
+  if (__builtin_mul_overflow(blocks, kPleBlock, &row_span)) {
+    row_span = std::numeric_limits<std::uint64_t>::max();
+  }
   std::uint64_t bound = 0;
-  if (__builtin_mul_overflow(max_prefill_lookups, blocks * kPleBlock, &bound)) {
+  if (__builtin_mul_overflow(max_prefill_lookups, row_span, &bound)) {
     bound = std::numeric_limits<std::uint64_t>::max();
   }
   const std::uint64_t aligned_table =
       table_bytes > std::numeric_limits<std::uint64_t>::max() - (kPleBlock - 1)
           ? std::numeric_limits<std::uint64_t>::max()
           : ((table_bytes + kPleBlock - 1) / kPleBlock) * kPleBlock;
-  std::uint64_t table_cap = aligned_table;
-  if (__builtin_add_overflow(aligned_table, kPleMaxRead, &table_cap)) {
+  // A table at a non-4K-aligned file_offset can touch one extra 4-KiB block.
+  std::uint64_t table_span = aligned_table;
+  if (__builtin_add_overflow(aligned_table, kPleBlock, &table_span)) {
+    table_span = std::numeric_limits<std::uint64_t>::max();
+  }
+  const std::uint64_t min_advance =
+      (max_read >= row_span && max_read - row_span <= std::numeric_limits<std::uint64_t>::max() - kPleBlock)
+          ? (max_read - row_span + kPleBlock)
+          : kPleBlock;
+  const std::uint64_t max_overlaps = table_span / min_advance;
+  std::uint64_t overlap_bytes = 0;
+  std::uint64_t table_cap = table_span;
+  if (__builtin_mul_overflow(max_overlaps, kPleBlock, &overlap_bytes) ||
+      __builtin_add_overflow(table_span, overlap_bytes, &table_cap)) {
     table_cap = std::numeric_limits<std::uint64_t>::max();
   }
   return bound < table_cap ? bound : table_cap;

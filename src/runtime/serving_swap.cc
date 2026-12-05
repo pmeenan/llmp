@@ -959,6 +959,11 @@ struct Server::Activation {
     if (auto r = m.CheckPlaces(); !r) {
       return UnloadInvalidIncoming(std::format("{}'s places: {}", m.name(), r.error()));
     }
+    // Synchronous prewarm runs before Commit() so swap readiness timestamps
+    // and elapsed totals include it, and any hard capture fault aborts activation.
+    if (auto r = m.Prewarm(); !r) {
+      return UnloadInvalidIncoming(std::format("{}'s prewarm: {}", m.name(), r.error()));
+    }
     return {};
   }
 
@@ -1074,9 +1079,7 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
   }
   activation.AccountTransfer();
   if (auto valid = activation.ValidateIncoming(); !valid) return valid;
-  auto committed = activation.Commit();
-  if (committed) m.Prewarm();
-  return committed;
+  return activation.Commit();
 }
 
 }  // namespace llmp::runtime

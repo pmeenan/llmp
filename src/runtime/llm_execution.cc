@@ -395,9 +395,9 @@ void Llm::DropPlans() {
   if (runner_) runner_->DropPlans();
 }
 
-void Llm::Prewarm() {
+Status Llm::Prewarm() {
   if (!runner_ || !composer_) {
-    return;
+    return {};
   }
 
   std::vector<en::ModelRunner::PrewarmItem> items;
@@ -475,17 +475,19 @@ void Llm::Prewarm() {
                      en::ModelRunner::PrewarmItem::Capture::kFull);
       }
     }
-    if (items.empty()) return;
+    if (items.empty()) return {};
     const auto report = runner_->PrewarmHotPlans(items);
-    if (log_ && (report.planned != 0 || report.captured != 0 || report.skipped != 0)) {
+    if (!report) return Error(report.error());
+    if (log_ && (report->planned != 0 || report->captured != 0 || report->skipped != 0)) {
       log_(std::format("model {}: prewarmed {} hot plans and {} graphs ({} skipped{}) in {:.2f} s",
-                       name_, report.planned, report.captured, report.skipped,
-                       report.first_skip.empty() ? "" : ": " + report.first_skip, report.seconds));
+                       name_, report->planned, report->captured, report->skipped,
+                       report->first_skip.empty() ? "" : ": " + report->first_skip,
+                       report->seconds));
     }
-    return;
+    return {};
   }
   const auto& mode = speculative_->mode();
-  if (mode.drafters.empty()) return;
+  if (mode.drafters.empty()) return {};
   const std::uint32_t hi = verify_rows_;
   const std::uint32_t lo = verify_rows_ >= 3 ? verify_rows_ - 1 : verify_rows_;
   const auto add_verify_uniform = [&](bool sampled) {
@@ -706,13 +708,16 @@ void Llm::Prewarm() {
     add_verify_uniform(/*sampled=*/true);
     add_verify_mixed(/*sampled=*/true);
   }
-  if (items.empty()) return;
+  if (items.empty()) return {};
   const auto report = runner_->PrewarmHotPlans(items);
-  if (log_ && (report.planned != 0 || report.captured != 0 || report.skipped != 0)) {
+  if (!report) return Error(report.error());
+  if (log_ && (report->planned != 0 || report->captured != 0 || report->skipped != 0)) {
     log_(std::format("model {}: prewarmed {} hot plans and {} graphs ({} skipped{}) in {:.2f} s",
-                     name_, report.planned, report.captured, report.skipped,
-                     report.first_skip.empty() ? "" : ": " + report.first_skip, report.seconds));
+                     name_, report->planned, report->captured, report->skipped,
+                     report->first_skip.empty() ? "" : ": " + report->first_skip,
+                     report->seconds));
   }
+  return {};
 }
 
 Status Llm::RecoverInPlace() {

@@ -1201,10 +1201,61 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     // The actual stored/composed contracts and selected emission mode bound
     // every mask and index-score plane's signed int32 stride (RE-037).
     // A vision LLM's media chunk (D-129): the layout holds its widest span.
-    const std::uint32_t wanted_chunk =
+    std::uint32_t wanted_chunk =
         options.injected_prompts ? std::max(settings.prefill_chunk.value,
                                             std::min(options.media_rows, settings.context.value))
                                  : settings.prefill_chunk.value;
+    // Leave slot-layout headroom for adaptive prefill_chunk step-up probes
+    // when prefill_chunk is not pinned by a user override AND the larger
+    // scratch bound fits within the node's remaining budget.
+    if (settings.prefill_chunk.source != SettingSource::kOverride &&
+        settings.context.value > wanted_chunk) {
+      constexpr std::uint32_t kAdaptiveChunkLayoutCap = 8192U;
+      constexpr std::uint64_t kAdaptiveSafeHeadroomBytes = std::uint64_t{2} << 30U;
+      const std::uint32_t doubled = wanted_chunk <= (kAdaptiveChunkLayoutCap / 2U)
+                                        ? (wanted_chunk * 2U)
+                                        : kAdaptiveChunkLayoutCap;
+      const std::uint32_t candidate_chunk =
+          std::max(wanted_chunk, std::min(settings.context.value, doubled));
+      if (candidate_chunk > wanted_chunk) {
+        const std::uint64_t fixed_bytes =
+            node.catalog().OccupancyOf(node.domain()).Total().value();
+        std::uint64_t avail_budget = node.budget().value();
+        if (avail_budget == 0) {
+          if (options.automatic_startup_cap != 0) {
+            avail_budget = options.automatic_startup_cap;
+          } else if (const auto avail = platform::AvailableMemoryBytes(); avail && *avail > 0) {
+            const std::uint64_t gross = AddSat(fixed_bytes, *avail);
+            avail_budget = gross > kUncountedMargin ? gross - kUncountedMargin : 0;
+          }
+        }
+        const auto sum_art_bytes = [](const ja::Artifact& art) -> std::uint64_t {
+          std::uint64_t bytes = 0;
+          for (const auto& res : art.resources()) bytes = AddSat(bytes, res.bytes.value());
+          for (const auto& arr : art.expert_arrays()) {
+            bytes = AddSat(bytes, MulSat(static_cast<std::uint64_t>(arr.count),
+                                         arr.slice_bytes.value()));
+          }
+          return bytes;
+        };
+        std::uint64_t committed = AddSat(fixed_bytes, sum_art_bytes(*artifact));
+        if (drafter) committed = AddSat(committed, sum_art_bytes(*drafter));
+        const std::uint32_t est_slots = std::clamp<std::uint32_t>(
+            settings.max_slots.value, 1, static_cast<std::uint32_t>(Llm::kMaxBranches));
+        for (std::size_t st = 0; st < hold->spec.stages.size(); ++st) {
+          if (auto lay = components::StageLayout(hold->spec, st, settings.context.value,
+                                                 candidate_chunk, 0U)) {
+            committed = AddSat(committed, MulSat(static_cast<std::uint64_t>(est_slots), lay->bytes));
+          }
+        }
+        committed = AddSat(committed, kAdaptiveSafeHeadroomBytes);
+        const std::uint64_t scratch_need =
+            PrefillScratchBound(hold->spec, settings.context.value, candidate_chunk);
+        if (avail_budget > committed && scratch_need <= avail_budget - committed) {
+          wanted_chunk = candidate_chunk;
+        }
+      }
+    }
     auto prompt_bound = components::StagePrefillRows(hold->spec, 0, settings.context.value,
                                                      wanted_chunk, indexed_masks);
     if (!prompt_bound) return Error(prompt_bound.error());
@@ -1603,7 +1654,9 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                     [metadata, charge_metadata](std::uint64_t bytes) {
                       return charge_metadata(metadata, bytes);
                     },
-                    [metadata](std::uint64_t bytes) { metadata->Release(bytes); });
+                    [metadata](std::uint64_t bytes) { metadata->Release(bytes); },
+                    [&node](std::uint64_t bytes) { return node.TryChargeHost(bytes); },
+                    [&node](std::uint64_t bytes) { node.UnchargeHost(bytes); });
                 if (tuned && !tuned->tuned.empty()) {
                   autotuned.MergeFrom(tuned->tuned);
                   if (!options.state_dir.empty()) {

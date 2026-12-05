@@ -3648,17 +3648,19 @@ TEST_F(ComponentCommitTest, PrewarmHotPlansLowersAndCapturesBeforeFirstRun) {
       {.shape = decode_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kBody},
   }};
   const auto report = runner_->PrewarmHotPlans(items);
-  EXPECT_EQ(report.planned, 3U);
-  EXPECT_EQ(report.captured, 3U);
-  EXPECT_EQ(report.skipped, 0U);
+  ASSERT_TRUE(report) << report.error();
+  EXPECT_EQ(report->planned, 3U);
+  EXPECT_EQ(report->captured, 3U);
+  EXPECT_EQ(report->skipped, 0U);
   EXPECT_EQ(runner_->plans().graphs(), 3U);
   EXPECT_EQ(runner_->share_stats().refused, 0U);
   EXPECT_TRUE(runner_->coverage().first_violation.empty());
 
   // Idempotent on repeat.
   const auto again = runner_->PrewarmHotPlans(items);
-  EXPECT_EQ(again.planned, 0U);
-  EXPECT_EQ(again.captured, 0U);
+  ASSERT_TRUE(again) << again.error();
+  EXPECT_EQ(again->planned, 0U);
+  EXPECT_EQ(again->captured, 0U);
 
   // First Verify() immediately replays the pre-captured graph.
   auto v1 = Verify();
@@ -3676,8 +3678,20 @@ TEST_F(ComponentCommitTest, PrewarmHotPlansRespectsHostFloorHeadroom) {
       {.shape = verify_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kFull},
   }};
   const auto report = runner_->PrewarmHotPlans(items);
-  EXPECT_EQ(report.captured, 0U);
-  EXPECT_GE(report.skipped, 1U);
+  ASSERT_TRUE(report) << report.error();
+  EXPECT_EQ(report->captured, 0U);
+  EXPECT_GE(report->skipped, 1U);
+}
+
+TEST_F(ComponentCommitTest, PrewarmHotPlansPropagatesHardCaptureErrorAndFaultsRunner) {
+  source_->options().fail_record = kn::StepError::kUnknown;
+  const pl::StepShape decode_shape = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)});
+  const std::array<en::ModelRunner::PrewarmItem, 1> items{{
+      {.shape = decode_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kFull},
+  }};
+  const auto report = runner_->PrewarmHotPlans(items);
+  EXPECT_FALSE(report.has_value());
+  EXPECT_TRUE(runner_->slots().faulted());
 }
 
 // A runner with one paged row table (a PLE-style gathered weight) over a

@@ -187,7 +187,9 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     const std::function<std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string>()>&
         make_probe_backend,
     const std::function<bool(std::uint64_t)>& charge,
-    const std::function<void(std::uint64_t)>& release);
+    const std::function<void(std::uint64_t)>& release,
+    const std::function<bool(std::uint64_t)>& reserve_vmm = {},
+    const std::function<void(std::uint64_t)>& release_vmm = {});
 
 }  // namespace llmp::runtime
 

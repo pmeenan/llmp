@@ -2253,7 +2253,8 @@ Status ModelRunner::PrepareStep(const pl::StepShape& shape) {
   return {};
 }
 
-ModelRunner::PrewarmReport ModelRunner::PrewarmHotPlans(std::span<const PrewarmItem> items) {
+std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPlans(
+    std::span<const PrewarmItem> items) {
   PrewarmReport report;
   if (!bound_ || released_ || closing_ || slots_.faulted() || batch_active_ || flights_unproven() ||
       pipelined_ || items.empty()) {
@@ -2268,7 +2269,6 @@ ModelRunner::PrewarmReport ModelRunner::PrewarmHotPlans(std::span<const PrewarmI
   const bool graphs_on = programs_.runs().graphs() && programs_.launch() != nullptr;
   std::optional<providers::NativeStream> native;
   bool native_queried = false;
-  bool capture_faulted = false;
   const Copies empty_inputs;
 
   const auto note_skip = [&](std::string reason) {
@@ -2326,7 +2326,7 @@ ModelRunner::PrewarmReport ModelRunner::PrewarmHotPlans(std::span<const PrewarmI
       ++report.planned;
     }
 
-    if (item.capture == PrewarmItem::Capture::kNone || !graphs_on || capture_faulted) continue;
+    if (item.capture == PrewarmItem::Capture::kNone || !graphs_on) continue;
     const kn::StepProgram& program = *entry->planned->program;
     const std::uint32_t phase_bit = 1U << static_cast<unsigned>(shape.phase);
     if (!program.capturable() || program.routed() || (config_.capture_phases & phase_bit) == 0) {
@@ -2373,15 +2373,24 @@ ModelRunner::PrewarmReport ModelRunner::PrewarmHotPlans(std::span<const PrewarmI
       auto layout = programs_.runs().Layout(program.inputs(), 0);
       auto outputs = OutputCopies(program);
       if (layout && outputs) {
+        const providers::ConditionalRelayParams* cond_params_dev =
+            (shape.stage == 0 && shape.phase == pl::Phase::kDecode &&
+             pipe_dev_ctrl_.base != 0 && pipe_host_ctrl_ != nullptr &&
+             providers::SupportsConditionalReplay())
+                ? reinterpret_cast<const providers::ConditionalRelayParams*>(
+                      support::Pointer(pipe_dev_ctrl_.base))
+                : nullptr;
         captured = programs_.runs().CaptureAhead(runs, *layout, program, *outputs, graph_stats_,
-                                                 *native);
+                                                 *native, {}, /*warm=*/false, cond_params_dev);
       }
     }
     AttributeGraphs(before, PhaseKey(entry->key.shape));
     if (!captured) {
-      capture_faulted = true;
-      ++report.skipped;
-      continue;
+      if (captured.error().error == kn::StepError::kUnknown ||
+          (programs_.launch() != nullptr && programs_.launch()->faulted())) {
+        slots_.Fault();
+      }
+      return Error(std::format("prewarm capture failed: {}", captured.error().detail));
     }
     if (*captured) {
       ++report.captured;

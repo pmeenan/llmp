@@ -389,7 +389,7 @@ class Served {
   virtual void DropPlans() {}
   // Post-bind startup prewarm: lowers and optionally pre-captures canonical
   // hot shapes within the model's plan floor so fresh starts run warm.
-  virtual void Prewarm() {}
+  virtual Status Prewarm() { return {}; }
   // D-102's hang recovery, rung 2 (Server::RecoverModel): after its stream
   // was fenced and with no request open on it, the model made usable again
   // in place (an LLM's runner recovered, the conversations whose state it
@@ -874,7 +874,7 @@ class Llm : public Served {
   std::uint64_t weight_read_bytes() const override;
   Status CheckPlaces() override;
   void DropPlans() override;
-  void Prewarm() override;
+  Status Prewarm() override;
   // D-102's rung 2: the lifecycle's recovery (its untouched spilled slots
   // kept, the rest discarded, their records removed first), the discarded
   // conversations forgotten, every plan dropped.

@@ -1912,14 +1912,14 @@ TEST(SentencePiece, DecodingPiecesPreservesGeneratedLeadingSpaces) {
   const auto with_bos = Encode(*t, "a", {.add_bos_eos = true});
   text.clear();
   ASSERT_TRUE(t->Decode(with_bos, {.remove_space_prefix = true}, text));
-  EXPECT_EQ(text, " a");
+  EXPECT_EQ(text, "a");
   tok::StreamDecoder bos_first(*t, {.remove_space_prefix = true});
   output.clear();
   for (const auto id : with_bos) {
     ASSERT_TRUE(bos_first.Push(id, output));
   }
   bos_first.Finish(output);
-  EXPECT_EQ(output, " a");
+  EXPECT_EQ(output, "a");
 }
 
 TEST(SentencePiece, LongWholeFragmentUsesFundedBoundAndReportsProgress) {
@@ -2927,6 +2927,24 @@ TEST(HfTokenizer, RawPipelineSupportsPrependSpaceAndStripDecoder) {
   decoded.clear();
   ASSERT_TRUE(tokenizer->Decode(fresh, {.remove_space_prefix = false}, decoded));
   EXPECT_EQ(decoded, " a b");
+
+  // With BOS enabled and hidden control tokens, remove_space_prefix must strip
+  // the leading space from the first emitted non-control text (batch and streaming).
+  std::vector<TokenId> with_bos;
+  ASSERT_TRUE(tokenizer->Encode("a b", {.add_bos_eos = true}, with_bos));
+  ASSERT_GT(with_bos.size(), fresh.size());
+  decoded.clear();
+  ASSERT_TRUE(
+      tokenizer->Decode(with_bos, {.control_tokens = false, .remove_space_prefix = true}, decoded));
+  EXPECT_EQ(decoded, "a b");
+
+  tok::StreamDecoder stream(*tokenizer, {.control_tokens = false, .remove_space_prefix = true});
+  std::string streamed;
+  for (const TokenId id : with_bos) {
+    ASSERT_TRUE(stream.Push(id, streamed));
+  }
+  stream.Finish(streamed);
+  EXPECT_EQ(streamed, "a b");
 }
 
 TEST(HfTokenizer, ExtraSpecialTokensUpdateMaterializedMembershipFlags) {

@@ -880,4 +880,51 @@ TEST_F(LlmServingTest, SharedPrefixEligibilityIsDeterministicAcrossClearedAndRet
   Stop();
 }
 
+TEST_F(LlmServingTest, AdaptivePrefillChunkCanGrowOrdinaryTextAlias) {
+  // Build an ordinary text alias with context = 8192 and initial prefill_chunk
+  // = 2048 (not overridden), where the slot layout leaves 2x adaptive headroom
+  // (4096 rows, matching component_build.cc's layout sizing).
+  context_rows_ = 8192;
+  chunk_rows_ = 2048;
+  auto build_with_headroom = [this](const rt::ModelSettings& settings)
+      -> std::expected<rt::LlmBuildParts, std::string> {
+    auto base = Build(/*drafters=*/false)(settings);
+    if (!base) return base;
+    base->config.slots.stages[0].layout.max_rows = 4096;
+    return base;
+  };
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 2, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+  auto s = Settings(/*speculate=*/false);
+  s.context.value = 8192;
+  s.prefill_chunk.value = 2048;
+  ASSERT_NE(s.prefill_chunk.source, rt::SettingSource::kOverride);
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, s, roles_, 0, build_with_headroom);
+  ASSERT_TRUE(llm_->Setup()) << "Llm::Setup failed";
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  // Give >= 4 GiB free VRAM headroom so adaptive chunk step-up is admitted.
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (std::uint64_t{4} << 30U))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+  EXPECT_EQ(llm_->max_rows(), 2048U);
+
+  // Two baseline long prefills (>= 2048 tokens) at 2048-row chunk trigger a
+  // step-up probe to 4096 rows when free VRAM headroom is sufficient.
+  llm_->ObservePrefillTelemetry(2048, 0.20, /*full_prompt=*/true);
+  EXPECT_EQ(llm_->max_rows(), 2048U);
+  llm_->ObservePrefillTelemetry(2048, 0.20, /*full_prompt=*/true);
+  EXPECT_EQ(llm_->max_rows(), 4096U);
+  EXPECT_EQ(llm_->settings().prefill_chunk.value, 4096U);
+
+  // Confirming a >= 1.03x faster prefill at 4096 keeps 4096 as the winner.
+  llm_->ObservePrefillTelemetry(4096, 0.25, /*full_prompt=*/true);
+  EXPECT_EQ(llm_->max_rows(), 4096U);
+
+  Stop();
+}
+
 }  // namespace

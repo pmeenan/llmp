@@ -7421,6 +7421,31 @@ TEST_F(ServerTest, CooperativeCoalesceReleasesOnErrorAndDisconnect) {
   EXPECT_LT(elapsed.count(), 250) << "leaked coop_inflight_ must not delay C1";
 }
 
+TEST_F(ServerTest, CooperativeActiveDecodeWavesAreNotStalledBySlowUnrelatedHttpConnection) {
+  api::ServerOptions options;
+  options.coop_coalesce_window = std::chrono::milliseconds(50);
+  StartCooperative(options);
+
+  // Keep an unrelated slow HTTP connection stuck reading its request head so
+  // `reading_head_ > 0` for the entire duration of active generation.
+  const int slow_fd = Connect("GET /health HTTP/1.1\r\n");
+  ASSERT_GE(slow_fd, 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  // A 12-token generation runs 12+ cooperative decode waves. If coalescing were
+  // re-armed on every pass, this would stall >= 12 * 50 ms = 600 ms. Bounding
+  // coalescing to the initial arrival pass charges at most one 50 ms window.
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string raw = Exchange(Post(Chat("hello", R"(,"max_tokens":12)")));
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0);
+
+  (void)::close(slow_fd);
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 "));
+  EXPECT_LT(elapsed.count(), 250)
+      << "unrelated slow HTTP connection must not stall every active decode wave";
+}
+
 // The pipeline routes refuse a model that is not that pipeline in OnParsed,
 // with 400, before the request is queued or the backend is called.
 TEST_F(ServerTest, PipelineRoutesRefuseOtherModelsBeforeQueueing) {

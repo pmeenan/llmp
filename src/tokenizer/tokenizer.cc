@@ -1884,6 +1884,7 @@ std::string_view Tokenizer::Piece(TokenId id, const DecodeOptions& options) cons
 
 std::expected<void, Error> Tokenizer::Decode(std::span<const TokenId> tokens,
                                              const DecodeOptions& options, std::string& out) const {
+  bool at_start = true;
   for (std::size_t i = 0; i < tokens.size(); ++i) {
     const TokenId id = tokens[i];
     if (id < 0 || static_cast<std::size_t>(id) >= impl_->tokens.size()) {
@@ -1897,18 +1898,26 @@ std::expected<void, Error> Tokenizer::Decode(std::span<const TokenId> tokens,
       case TokenKind::kByte:
       case TokenKind::kNormal: {
         std::string_view piece = impl_->decoded[u];
-        if (i == 0 && impl_->add_space_prefix && options.remove_space_prefix &&
+        const bool non_empty = !piece.empty();
+        if (at_start && impl_->add_space_prefix && options.remove_space_prefix &&
             piece.starts_with(' ')) {
           piece.remove_prefix(1);
         }
+        if (non_empty) at_start = false;
         out += piece;
       } break;
-      case TokenKind::kUserDefined:
-        out += impl_->decode_added_whitespace ? impl_->decoded[u] : impl_->tokens[u];
-        break;
+      case TokenKind::kUserDefined: {
+        const std::string_view piece =
+            impl_->decode_added_whitespace ? impl_->decoded[u] : impl_->tokens[u];
+        if (!piece.empty()) at_start = false;
+        out += piece;
+      } break;
       case TokenKind::kControl:
         if (options.control_tokens) {
-          out += impl_->decode_added_whitespace ? impl_->decoded[u] : impl_->tokens[u];
+          const std::string_view piece =
+              impl_->decode_added_whitespace ? impl_->decoded[u] : impl_->tokens[u];
+          if (!piece.empty()) at_start = false;
+          out += piece;
         }
         break;
     }
@@ -1919,10 +1928,21 @@ std::expected<void, Error> Tokenizer::Decode(std::span<const TokenId> tokens,
 std::expected<void, Error> StreamDecoder::Push(TokenId token, std::string& out) {
   auto options = options_;
   options.remove_space_prefix = options.remove_space_prefix && !started_;
+  const std::size_t before = pending_.size();
   if (auto d = tokenizer_->Decode(std::span(&token, 1), options, pending_); !d) {
     return d;
   }
-  started_ = true;
+  if (!started_) {
+    if (pending_.size() > before) {
+      started_ = true;
+    } else if (options.remove_space_prefix) {
+      auto probe_opts = options;
+      probe_opts.remove_space_prefix = false;
+      if (!tokenizer_->Piece(token, probe_opts).empty()) {
+        started_ = true;
+      }
+    }
+  }
   const std::size_t complete = unicode::CompleteUtf8Prefix(pending_);
   out += unicode::ReplaceInvalidUtf8(std::string_view(pending_).substr(0, complete));
   pending_.erase(0, complete);
