@@ -1063,6 +1063,7 @@ TEST(GgmlLowerTest, VectorRowsBoundTheVectorForms) {
                                     .k = 64,
                                     .n = 32,
                                     .arch = kGb10,
+                                    .features = ex::FeaturesForArch(kGb10),
                                     .policy = policy};
     return std::ranges::any_of(ex::Candidates(registry, query), [&](std::size_t i) {
       return registry.at(i).name == "llmp.vecq.dense";
@@ -1115,6 +1116,7 @@ TEST(GgmlLowerTest, MeasuredRanksChooseBetweenVecQAndMmvq) {
                                   .k = 256,
                                   .n = 64,
                                   .arch = arch,
+                                  .features = ex::FeaturesForArch(arch),
                                   .params = params,
                                   .device_class = gb10 ? "sm_121" : "sm_86",
                                   .device_model = gb10 ? "NVIDIA GB10" : "",
@@ -1537,6 +1539,7 @@ TEST(GgmlLowerTest, RoutedPreparedCapabilityRefusesRepeatingSlotsAndUnsupportedG
                             .k = 64,
                             .n = 16,
                             .arch = kGb10,
+                            .features = ex::FeaturesForArch(kGb10),
                             .policy = {.vector_rows = 4}};
   const auto routed = [&] {
     return std::ranges::any_of(ex::Candidates(registry, query), [&](std::size_t i) {
@@ -3328,6 +3331,7 @@ TEST(GgmlLowerTest, D64VectorSelectionKeepsItsPriorityWhileMmaReportsItsRealSupp
                                                     .k = 64,
                                                     .n = 64,
                                                     .arch = 121,
+                                                    .features = ex::FeaturesForArch(121),
                                                     .params = ir::ToBytes(params)});
   ASSERT_FALSE(candidates.empty());
   EXPECT_EQ(registry.at(candidates.front()).name, "ggml.flash_attn_ext.vec");
@@ -3388,6 +3392,7 @@ TEST(GgmlLowerTest, D128AttentionChoosesTheVectorOrTheGroupedKernelAsUpstreamDoe
                                                  .k = 128,
                                                  .n = 128,
                                                  .arch = c.arch,
+                                                 .features = ex::FeaturesForArch(c.arch),
                                                  .params = ir::ToBytes(params)});
     const auto has = [&](std::string_view name) {
       return std::ranges::any_of(found, [&](auto at) { return registry.at(at).name == name; });
@@ -3523,6 +3528,7 @@ TEST(GgmlLowerTest, CommonAttentionCapabilitiesGateParametersAndOutputEncoding) 
                                                  .k = 128,
                                                  .n = 128,
                                                  .arch = 121,
+                                                 .features = ex::FeaturesForArch(121),
                                                  .params = ir::ToBytes(p)});
     return std::ranges::any_of(
         found, [&](auto at) { return registry.at(at).name == "ggml.flash_attn_ext.mma_common"; });
@@ -3597,6 +3603,7 @@ TEST(GgmlLowerTest, CommonAttentionMaskPaddingFollowsTheThirtyTwoRowTileAtEveryC
                                                    .k = static_cast<std::uint32_t>(head),
                                                    .n = static_cast<std::uint32_t>(head),
                                                    .arch = 121,
+                                                   .features = ex::FeaturesForArch(121),
                                                    .params = ir::ToBytes(base)});
       return std::ranges::any_of(
           found, [&](auto at) { return registry.at(at).name == "ggml.flash_attn_ext.mma_common"; });
@@ -3653,6 +3660,7 @@ TEST(GgmlLowerTest, WidenedNormCapabilitiesGateRotationAndOutputSemantics) {
                                                  .rows = 3,
                                                  .k = 128,
                                                  .arch = 121,
+                                                 .features = ex::FeaturesForArch(121),
                                                  .params = ir::ToBytes(p)});
     return !found.empty();
   };
@@ -4745,6 +4753,7 @@ TEST(GgmlLowerTest, FusedMmvqMoeEnforcesPerArchMmidMaxBatch) {
     ex::CapabilityQuery q{};
     q.op = ir::Fused(ir::FusedKind::kMatMulIdAdd);
     q.arch = arch;
+    q.features = ex::FeaturesForArch(arch);
     q.rows = rows;
     q.k = 512;
     q.n = 256;
@@ -4771,6 +4780,7 @@ TEST(GgmlLowerTest, FusedMmvqMoeEnforcesPerArchMmidMaxBatch) {
     ex::CapabilityQuery q{};
     q.op = ir::Fused(ir::FusedKind::kMatMulIdGlu);
     q.arch = arch;
+    q.features = ex::FeaturesForArch(arch);
     q.rows = rows;
     q.k = 512;
     q.n = 256;

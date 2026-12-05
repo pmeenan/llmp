@@ -1480,23 +1480,28 @@ TEST_F(Dsv4StagesTest, ExtendedGluPairAndPrequantMatchSeparateProducts) {
     Poison(gate);
     Poison(glu);
     Launched(kg::MulMatIdQPairGlu(launch(), up, gate, glu), "fused pair glu");
-    // On GB10, MulMatIdQPair dispatches Q4_K/Q8_0 to Blackwell INT8 MMA while
-    // MulMatIdQPairGlu's fused up+SwiGLU uses GGML's MMQ epilogue kernel
-    // (different K-reduction order); gate uses the same kernel in both paths.
-    const bool up_uses_int8_mma =
-        tc.up_type == GGML_TYPE_Q4_K || tc.up_type == GGML_TYPE_Q8_0;
-    ExpectSameBytes(Download(gate), want_gate, "fused gate");
-    if (up_uses_int8_mma) {
-      ExpectNmse(Download(glu), want_glu, 1e-6, "fused swiglu");
-    } else {
+    // On GB10, the 8 INT8 MMA types (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0,
+    // IQ4_NL, IQ4_XS) run a single-launch fused gate+up+SwiGLU(+Q8_1_MMQ)
+    // kernel that deliberately skips writing the dead intermediate `gate`
+    // buffer and uses INT8 MMA K-reduction order. Other types run the
+    // two-launch GGML MMQ path (gate written first, then fused up+SwiGLU).
+    const bool single_launch_int8_mma =
+        tc.up_type == GGML_TYPE_Q2_K || tc.up_type == GGML_TYPE_Q3_K ||
+        tc.up_type == GGML_TYPE_Q4_K || tc.up_type == GGML_TYPE_Q5_K ||
+        tc.up_type == GGML_TYPE_Q6_K || tc.up_type == GGML_TYPE_Q8_0 ||
+        tc.up_type == GGML_TYPE_IQ4_NL || tc.up_type == GGML_TYPE_IQ4_XS;
+    if (!single_launch_int8_mma) {
+      ExpectSameBytes(Download(gate), want_gate, "fused gate");
       ExpectSameBytes(Download(glu), want_glu, "fused swiglu");
+    } else {
+      ExpectNmse(Download(glu), want_glu, 1e-6, "fused swiglu");
     }
 
     Poison(glu);
     Poison(down);
     Launched(kg::MulMatIdQPairGluQ8(launch(), up, gate, glu, tc.layout), "fused pair glu q8");
     Launched(kg::MulMatIdQCompactPrequant(launch(), down), "prequantized down");
-    if (up_uses_int8_mma) {
+    if (single_launch_int8_mma) {
       ExpectNmse(Download(down), want_down, 1e-4, "prequantized down");
     } else {
       ExpectSameBytes(Download(down), want_down, "prequantized down bytes");

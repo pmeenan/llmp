@@ -233,8 +233,8 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
     // The 32/48/64-row tiles only where the caller accepts a row-dependent
     // plan (row_tiles), and only once a tile replaces at least two 16-row
     // passes (upstream's exl3_gemm_shape_compat). Shapes 8 and 9 (K=16,
-    // 2 CTAs/SM, 1-bar mainloop) are enabled on Blackwell (arch >= 120); on
-    // Ampere (arch >= 86), Shape 9 (64x16x128) is unlocked only on wide
+    // 2 CTAs/SM, 1-bar mainloop) are enabled on kHwFp4 devices; on
+    // pre-Blackwell kF16Mma devices, Shape 9 (64x16x128) is unlocked only on wide
     // matrices (k >= 4096, n >= 4096) where 64-row tiles need fewer passes
     // than 48-row Shape 6 (measured +13-16% over Shape 7 on RTX 3080 Ti,
     // 32/32 variants, avoiding split-K lock contention on narrow widths).

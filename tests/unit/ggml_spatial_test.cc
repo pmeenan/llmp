@@ -125,6 +125,7 @@ void CheckNearestCoordinateBounds() {
       const ex::CapabilityQuery query{.op = capability->op,
                                       .operands = operands,
                                       .arch = 121,
+                                      .features = ex::FeaturesForArch(121),
                                       .params = std::as_bytes(std::span(&params, 1))};
       EXPECT_EQ(capability->accepts(query), !beyond) << axis;
       EXPECT_EQ(kg::CheckUpsampleNearest(&output).has_value(), !beyond) << axis;
@@ -1432,9 +1433,11 @@ TEST(GgmlSpatialTest, TiledDefaultQualificationKeepsPhysicalShapeDeviceAndFormat
                               .k = 576,
                               .n = 1152,
                               .arch = 121,
+                              .features = ex::FeaturesForArch(121),
                               .params = std::as_bytes(std::span(&params, 1))};
     for (const auto arch : {75U, 86U, 121U}) {
       query.arch = arch;
+      query.features = ex::FeaturesForArch(arch);
       if (arch < 80) {
         EXPECT_FALSE(kg::CapabilityOf(kg::kConv2dTiledF32)->accepts(query));
         continue;
@@ -1446,6 +1449,7 @@ TEST(GgmlSpatialTest, TiledDefaultQualificationKeepsPhysicalShapeDeviceAndFormat
                 qualified ? kg::kConv2dTiledF32 : std::string_view("ggml.conv2d.f32"));
     }
     query.arch = 121;
+    query.features = ex::FeaturesForArch(121);
     operands[1].memory->nb[1] += 4;
     EXPECT_FALSE(kg::CapabilityOf(kg::kConv2dTiledF32)->accepts(query));
     operands[1].memory->nb[1] -= 4;

@@ -105,6 +105,7 @@ ex::CapabilityQuery Product(std::span<const ex::OperandFormat> operands, std::ui
   q.k = k;
   q.n = n;
   q.arch = arch;
+  q.features = ex::FeaturesForArch(arch);
   return q;
 }
 
@@ -674,15 +675,15 @@ class Exl3TrellisTest : public ::testing::Test {
         if (*plan) {
           p = **plan;
         } else {
-          const auto coresident =
-              launch_->GemvCoresident(l.format.params.codebook, l.bits(), output, rows, 0);
+          const auto coresident = launch_->GemvCoresident(
+              l.format.params.codebook, l.bits(), output, rows, 0, l.format.params.half_bit);
           ASSERT_TRUE(coresident.has_value()) << coresident.error().detail;
           p.blocks = std::min(n / exl3::GemvColumns(0), *coresident);
         }
         if (l.bits() < 4 || l.format.params.codebook != Codebook::kMcg) {
           for (const int config : {0, 1}) {
-            const auto resident =
-                launch_->GemvCoresident(l.format.params.codebook, l.bits(), output, rows, config);
+            const auto resident = launch_->GemvCoresident(
+                l.format.params.codebook, l.bits(), output, rows, config, l.format.params.half_bit);
             ASSERT_TRUE(resident);
             Check(
                 kernel->Run(

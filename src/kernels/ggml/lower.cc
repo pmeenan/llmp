@@ -7631,7 +7631,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                               plan_.steps[i + 2].lane == s.lane && glu->src[0] == node &&
                               glu->src[1] == second && device_.pair_glu_fits &&
                               MulMatIdQPairGluFits(second, node, glu) &&
-                              device_.pair_glu_fits(second, node) && reads->OnlyReader(second, glu);
+                              device_.pair_glu_fits(second, node) && reads->OnlyReader(node, glu) &&
+                              reads->OnlyReader(second, glu);
           if (glu_ok) {
             auto* down =
                 i + 3 < wanted.size() && wanted[i + 3].size() == 1 ? wanted[i + 3][0] : nullptr;

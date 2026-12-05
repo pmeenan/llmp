@@ -1166,6 +1166,7 @@ TEST(GgmlBf16VectorSelectionTest, DescriptorAndTypedPinRefuseUnsupportedDomains)
                                     .k = 32,
                                     .n = 16,
                                     .arch = 121,
+                                    .features = ex::FeaturesForArch(121),
                                     .tuned = tuning,
                                     .params = std::span(storage).first(count)};
     EXPECT_EQ(capability->accepts(query), change == 0 || change == 12);
@@ -1198,6 +1199,7 @@ TEST(GgmlBf16VectorSelectionTest, OptionEnablesUnpinnedShapeWithoutTuning) {
                             .k = 256,
                             .n = 256,
                             .arch = 121,
+                            .features = ex::FeaturesForArch(121),
                             .tuned = {},
                             .params = std::as_bytes(std::span(&params, 1))};
   EXPECT_FALSE(capability->accepts(query));
@@ -1233,6 +1235,7 @@ TEST(GgmlBf16VectorSelectionTest, Bf16Vec128AcceptsSingleRowForBatchParity) {
                                     .k = 2816,
                                     .n = 2048,
                                     .arch = 121,
+                                    .features = ex::FeaturesForArch(121),
                                     .tuned = {},
                                     .params = std::as_bytes(std::span(&params, 1))};
     EXPECT_TRUE(capability->accepts(query)) << "rows=" << rows;

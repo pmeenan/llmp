@@ -1053,8 +1053,11 @@ TEST(GgmlLowerDsv4Test, PrefixOverwriteCapabilityAndLaunchAgreeOnBoundsAndAliasi
         {{.operand = 0, .encoding = Encoding::kF32, .ne = {cells, 2, 1, 1}},
          {.operand = 1, .encoding = Encoding::kI32, .ne = {2, 1, 1, 1}},
          {.operand = ex::kOutputOperand, .encoding = Encoding::kF32, .ne = {cells, 2, 1, 1}}}};
-    const ex::CapabilityQuery query{
-        .op = cap->op, .operands = operands, .arch = 121, .params = params};
+    const ex::CapabilityQuery query{.op = cap->op,
+                                    .operands = operands,
+                                    .arch = 121,
+                                    .features = ex::FeaturesForArch(121),
+                                    .params = params};
     const bool supported = cells <= INT32_MAX / 2;
     EXPECT_EQ(cap->accepts(query), supported);
     EXPECT_EQ(kg::CheckPrefixOverwrite(output).has_value(), supported);
@@ -1333,8 +1336,11 @@ TEST(GgmlLowerDsv4Test, SinkhornHcMixAdmissionAndBoundLaunchKeepTheirOwnGuards) 
     const ir::HcParams p{
         .mix = ir::HcMixKind::kSinkhorn, .streams = 4, .iterations = 5, .eps = 1e-6F};
     auto params = ir::ToBytes(p);
-    const ex::CapabilityQuery query{
-        .op = cap->op, .operands = operands, .arch = 121, .params = params};
+    const ex::CapabilityQuery query{.op = cap->op,
+                                    .operands = operands,
+                                    .arch = 121,
+                                    .features = ex::FeaturesForArch(121),
+                                    .params = params};
     EXPECT_EQ(cap->accepts(query), rows <= limit);
     EXPECT_EQ(kg::CheckHcComb(out).has_value(), rows <= limit);
     if (rows > limit) continue;
@@ -2076,8 +2082,11 @@ TEST(GgmlLowerDsv4Test, WeightedHcPreAdmissionAndBoundLaunchKeepTheirOwnGuards) 
         o.memory->nb[d] = tensors[i]->nb[d];
       }
     }
-    const ex::CapabilityQuery query{
-        .op = cap->op, .operands = operands, .arch = 121, .params = params};
+    const ex::CapabilityQuery query{.op = cap->op,
+                                    .operands = operands,
+                                    .arch = 121,
+                                    .features = ex::FeaturesForArch(121),
+                                    .params = params};
     EXPECT_EQ(cap->accepts(query), width <= limit);
     EXPECT_EQ(kg::CheckHcPre(out).has_value(), width <= limit);
     if (width > limit) continue;
@@ -3010,8 +3019,11 @@ TEST(GgmlLowerDsv4Test, RoundedIndexScoreCapabilityAndActualLaunchShareEveryGeom
       }
       operands.push_back(f);
     }
-    const ex::CapabilityQuery query{
-        .op = cap->op, .operands = operands, .arch = 121, .params = params};
+    const ex::CapabilityQuery query{.op = cap->op,
+                                    .operands = operands,
+                                    .arch = 121,
+                                    .features = ex::FeaturesForArch(121),
+                                    .params = params};
     const bool supported = mutation == 0 || mutation == 12 || mutation == 13;
     EXPECT_EQ(cap->accepts(query), supported);
     EXPECT_EQ(kg::CheckRoundedIndexScore(output).has_value(), supported);

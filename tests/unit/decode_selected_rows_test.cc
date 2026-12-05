@@ -666,6 +666,7 @@ TEST(DecodeSelectedRows, Mxfp8SchedulesSelectByWorkloadAndRemainExplicitInPlanId
                             .k = 640,
                             .n = 193,
                             .arch = 121,
+                            .features = ex::FeaturesForArch(121),
                             .multiprocessors = 48};
   const auto chosen = [&] { return registry.at(ex::Candidates(registry, query).front()).name; };
   for (const auto k : {32U, 640U, 2560U, 6144U}) {
@@ -692,8 +693,10 @@ TEST(DecodeSelectedRows, Mxfp8SchedulesSelectByWorkloadAndRemainExplicitInPlanId
   EXPECT_EQ(chosen(), "llmp.mxfp8.mul_mat_vec");
   query.multiprocessors = 48;
   query.arch = 86;
+  query.features = ex::FeaturesForArch(86);
   if (!ex::Candidates(registry, query).empty()) EXPECT_EQ(chosen(), "llmp.mxfp8.mul_mat_vec");
   query.arch = 121;
+  query.features = ex::FeaturesForArch(121);
   // Eligibility is independent of priority: an explicit measured row selects
   // a valid schedule outside its automatic preference class.
   query.n = 4097;

@@ -224,6 +224,7 @@ void QueryStateRow(const Registry& registry, std::uint32_t arch, std::uint32_t f
 
 std::vector<FormatCoverageRow> FormatCoverage(const Registry& registry, std::uint32_t arch,
                                               std::uint32_t features) {
+  if (features == 0U && arch != 0U) features = FeaturesForArch(arch);
   const auto shape2d_opt = format::ShapeOf(std::array<std::uint64_t, 2>{256, 256});
   const auto block_layout_opt = format::LayoutByName("ggml_blocks");
   const auto nvfp4_block_layout_opt = format::LayoutByName("ggml_nvfp4_blocks");

@@ -1333,7 +1333,7 @@ TEST_F(GgmlCublasTest, FormatCoverageAllAcceptedFormatsHaveDevicePaths) {
   auto reg = llmp::execution::Registry::Create(std::move(impls));
   ASSERT_TRUE(reg.has_value()) << reg.error().detail;
 
-  const auto rows = llmp::execution::FormatCoverage(*reg, 121, llmp::execution::kBf16Mma);
+  const auto rows = llmp::execution::FormatCoverage(*reg, 121, llmp::execution::FeaturesForArch(121));
   EXPECT_EQ(rows.size(), 105U);
 
   for (const auto& r : rows) {
@@ -1360,7 +1360,7 @@ TEST_F(GgmlCublasTest, FormatCoverageAllAcceptedFormatsHaveDevicePaths) {
   }
 
   const std::string text =
-      llmp::execution::FormatCoverageText(*reg, 121, llmp::execution::kBf16Mma);
+      llmp::execution::FormatCoverageText(*reg, 121, llmp::execution::FeaturesForArch(121));
   EXPECT_TRUE(text.contains("# Format Coverage Matrix"));
   std::cout << "\n" << text << "\n";
 }

@@ -735,7 +735,9 @@ std::vector<std::size_t> SelectionView::ForOperands(
       .k = shape.k,
       .n = shape.n,
       .arch = device_.arch,
-      .features = device_.features,
+      .features = (device_.features != 0U || device_.arch == 0U)
+                      ? device_.features
+                      : execution::FeaturesForArch(device_.arch),
       .row_invariant = row_invariant_ || require_row_invariant,
       .capturable = capturable_,
       .policy = {.max_decode_rows = policy_.max_decode_rows,

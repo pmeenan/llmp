@@ -833,10 +833,7 @@ __global__ void __launch_bounds__(256)
       if constexpr (kHasWeight) {
         wv[k] = w4[i];
       }
-      ss = fmaf(v.x, v.x, ss);
-      ss = fmaf(v.y, v.y, ss);
-      ss = fmaf(v.z, v.z, ss);
-      ss = fmaf(v.w, v.w, ss);
+      ss = RmsNormAdd4(ss, v);
     }
   }
 
@@ -852,7 +849,7 @@ __global__ void __launch_bounds__(256)
   for (int offset = 4; offset >= 1; offset >>= 1) {
     total += __shfl_xor_sync(0xffffffffu, total, offset);
   }
-  const float scale = rsqrtf(fmaf(total, 1.0f / static_cast<float>(width), eps));
+  const float scale = RmsNormScale(total, width, eps, RmsNormOrder{256, kVpt, true});
 
 #pragma unroll
   for (int k = 0; k < kVpt; ++k) {
@@ -921,10 +918,7 @@ __global__ void __launch_bounds__(256)
       const float4 h = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
       hv[k] = h;
       h4[i] = h;
-      ss = fmaf(h.x, h.x, ss);
-      ss = fmaf(h.y, h.y, ss);
-      ss = fmaf(h.z, h.z, ss);
-      ss = fmaf(h.w, h.w, ss);
+      ss = RmsNormAdd4(ss, h);
     }
   }
 
@@ -940,7 +934,7 @@ __global__ void __launch_bounds__(256)
   for (int offset = 4; offset >= 1; offset >>= 1) {
     total += __shfl_xor_sync(0xffffffffu, total, offset);
   }
-  const float scale = rsqrtf(fmaf(total, 1.0f / static_cast<float>(width), eps));
+  const float scale = RmsNormScale(total, width, eps, RmsNormOrder{256, kVpt, true});
 
 #pragma unroll
   for (int k = 0; k < kVpt; ++k) {

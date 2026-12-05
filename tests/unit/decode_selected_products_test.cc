@@ -2292,7 +2292,7 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
         ex::OperandFormat{.operand = 0,
                           .encoding = fmt::Encoding::kFp8Scaled,
                           .layout = fmt::Layout::kSplit,
-                          .params = {.block_rows = 128, .block_cols = 128},
+                          .params = {.fp8_inputs = true, .block_rows = 128, .block_cols = 128},
                           .ne = {128, 128, 1, 1}},
         ex::OperandFormat{.operand = 1,
                           .encoding = fmt::Encoding::kF32,

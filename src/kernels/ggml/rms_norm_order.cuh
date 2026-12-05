@@ -53,10 +53,15 @@ __host__ __device__ constexpr RmsNormOrder RmsNormOrderOf(std::int64_t n, bool a
 }
 
 // The float4 variant's contribution of one float4 to a thread's sum, as
-// rms_norm_f32 writes it.
+// rms_norm_f32 compiles it (FMUL(y, y) -> FFMA(x, x, _) -> FFMA(z, z, _) ->
+// FFMA(w, w, _) -> FADD(tmp, _)). Explicit intrinsics prevent ptxas from
+// swapping x and y across fused kernels (1-ULP scale drift).
 __device__ __forceinline__ float RmsNormAdd4(float tmp, const float4 v) {
-  tmp += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-  return tmp;
+  float s = __fmul_rn(v.y, v.y);
+  s = __fmaf_rn(v.x, v.x, s);
+  s = __fmaf_rn(v.z, v.z, s);
+  s = __fmaf_rn(v.w, v.w, s);
+  return __fadd_rn(tmp, s);
 }
 
 // Virtual thread `tid`'s sum of squares of the row x[0, n) under `order`.

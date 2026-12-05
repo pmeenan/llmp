@@ -278,7 +278,7 @@ TEST(Exl3ValidateTest, DefaultPlansTakeRowTilesOnlyWhenAsked) {
   const auto p512_sm80 = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, cap2_sm80, 512, 5376,
                                                5376, 2, exl3::Output::kF16, false, true, true);
   ASSERT_TRUE(p512_sm80.has_value());
-  EXPECT_EQ(p512_sm80->shape, 7);
+  EXPECT_EQ(p512_sm80->shape, 9);
 }
 
 // The 16-row tile of a single product (D2f-1c, X3K2): the largest tile with
