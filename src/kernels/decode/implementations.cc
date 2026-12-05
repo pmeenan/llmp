@@ -324,11 +324,13 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   return AcceptsProduct(q);
 }
 bool AcceptsDequantGemmFp8W8A8(const execution::CapabilityQuery& q) {
+  if (!CompiledFor(q.arch, execution::kHwFp8)) return false;
   if ((fp8::Available() && Fp8NativeGemmTakes(q)) || !AcceptsDequantGemm(q)) return false;
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
     return false;
+  if (q.k != 0U && (q.k & 127U) != 0U) return false;
   const auto* w = Operand(q, 0);
-  return w != nullptr && w->params.fp8_inputs;
+  return w != nullptr && w->params.fp8_inputs && (w->ne[0] == 0U || (w->ne[0] & 127U) == 0U);
 }
 bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
   if (q.op != ir::Fused(ir::FusedKind::kMatMulGlu)) return false;
@@ -345,29 +347,19 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
            (w.params.group % 64) == 0 && (w.params.group & (w.params.group - 1)) == 0 &&
            (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
   };
-  const auto nvfp4_pipe = [&](const execution::OperandFormat& w) {
-    constexpr std::uint32_t kSm80Int8 = execution::kInt8Mma | execution::kBf16Mma;
-    return (q.features & execution::kHwFp4) == 0U && (q.features & kSm80Int8) == kSm80Int8 &&
-           w.encoding == Encoding::kNvfp4 &&
-           (w.layout == Layout::kSplit || w.layout == Layout::kScaleAtoms) &&
-           !w.params.f16_activations && (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
-  };
   const bool is_bf16_pipe =
       AffineGroupedPipeFeatures(*gate, q.features) && AffineGroupedPipeFeatures(*up, q.features);
   const bool is_f16_zp_pipe = q.rows >= 64 && gate->layout == up->layout &&
                               f16_zp_pipe(*gate) && f16_zp_pipe(*up);
-  const bool is_nvfp4_pipe =
-      q.rows >= 64 && gate->layout == up->layout && nvfp4_pipe(*gate) && nvfp4_pipe(*up);
   const bool is_fp8_sm86_pipe =
       (q.features & execution::kF16Mma) != 0U && !Fp8NativeGemmTakes(q) &&
       q.rows >= kDequantGemmMinRows && Fp8Sm86DequantPipeFits(*gate) &&
       Fp8Sm86DequantPipeFits(*up) &&
       gate->params.block_rows == up->params.block_rows &&
       gate->params.block_cols == up->params.block_cols && gate->stacked == up->stacked;
-  if (!is_bf16_pipe && !is_f16_zp_pipe && !is_fp8_sm86_pipe && !is_nvfp4_pipe) return false;
-  if (!is_nvfp4_pipe && (gate->params.tensor_scale || up->params.tensor_scale)) return false;
-  if (!is_nvfp4_pipe &&
-      (gate->params.group != up->params.group || gate->params.scale != up->params.scale))
+  if (!is_bf16_pipe && !is_f16_zp_pipe && !is_fp8_sm86_pipe) return false;
+  if (gate->params.tensor_scale || up->params.tensor_scale) return false;
+  if (gate->params.group != up->params.group || gate->params.scale != up->params.scale)
     return false;
   const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
   if ((is_f16_zp_pipe || is_fp8_sm86_pipe) &&
@@ -379,7 +371,7 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
     std::memcpy(&p, q.params.data(), sizeof(p));
     if (p.kind != ir::GluKind::kSwiGlu || p.swapped) return false;
     if (p.arithmetic != ir::ProductArithmetic::kImplementation &&
-        !(p.arithmetic == ir::ProductArithmetic::kBf16F32 && (is_bf16_pipe || is_nvfp4_pipe)))
+        !(p.arithmetic == ir::ProductArithmetic::kBf16F32 && is_bf16_pipe))
       return false;
   }
   if (!x || x->ne[0] == 0 || gate->ne[0] == 0) return true;
@@ -392,12 +384,16 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
   return true;
 }
 bool AcceptsDequantGemmGluFp8W8A8(const execution::CapabilityQuery& q) {
+  if (!CompiledFor(q.arch, execution::kHwFp8)) return false;
   if (!AcceptsDequantGemmGlu(q)) return false;
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
     return false;
+  if (q.k != 0U && (q.k & 127U) != 0U) return false;
   const auto* gate = Operand(q, 0);
   const auto* up = Operand(q, 1);
-  return gate != nullptr && up != nullptr && gate->params.fp8_inputs && up->params.fp8_inputs;
+  return gate != nullptr && up != nullptr && gate->params.fp8_inputs && up->params.fp8_inputs &&
+         (gate->ne[0] == 0U || (gate->ne[0] & 127U) == 0U) &&
+         (up->ne[0] == 0U || (up->ne[0] & 127U) == 0U);
 }
 bool AcceptsDequantGemmHcMix(const execution::CapabilityQuery& q) {
   if (q.op != ir::Fused(ir::FusedKind::kMatMulHcFold) ||
@@ -1807,8 +1803,7 @@ const std::vector<Declared>& Table() {
           continue;
         if (static_cast<Template>(j) == Template::kDequantGemmGlu &&
             id != DecoderId::kAffineSplit && id != DecoderId::kAffinePermuted &&
-            id != DecoderId::kFp8ScaledSplit && id != DecoderId::kNvfp4Split &&
-            id != DecoderId::kNvfp4Atoms)
+            id != DecoderId::kFp8ScaledSplit)
           continue;
         if (static_cast<Template>(j) == Template::kDequantGemmHcMix && id != DecoderId::kAffineSplit)
           continue;
@@ -2265,6 +2260,7 @@ Implementation Declaration(const Declared& d) {
   }
   if (d.bound.fp8_w8a8) {
     c.device.needs |= execution::kHwFp8;
+    c.shape.k_multiple = 128;
     c.accepts = d.bound.tmpl == Template::kDequantGemm ? &AcceptsDequantGemmFp8W8A8
                                                       : &AcceptsDequantGemmGluFp8W8A8;
     c.priority = static_cast<std::uint16_t>(c.priority + 1U);
@@ -2381,9 +2377,13 @@ std::expected<Bound, std::string> Bind(const Implementation& implementation) {
       std::format("the decode module has no implementation {}", implementation.name));
 }
 
-bool CompiledFor(std::uint32_t arch) {
+bool CompiledFor(std::uint32_t arch, std::uint32_t required_image_features) {
   static const std::vector<Arch> compiled = CompiledArchitectures();
   return std::ranges::any_of(compiled, [&](const Arch& a) {
+    if (required_image_features != 0U &&
+        (execution::FeaturesForArch(a.arch) & required_image_features) != required_image_features) {
+      return false;
+    }
     if (a.is_virtual) return !a.specific && arch >= a.arch;
     return a.specific ? arch == a.arch : (arch / 10 == a.arch / 10 && arch >= a.arch);
   });

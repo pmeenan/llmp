@@ -167,6 +167,9 @@ struct Product {
   // RunDequantGemm: allow declared W8A8 FP8 activation quantization when the
   // resolved policy enables declared FP8 inputs (false for fp8_activation_encoding="bf16").
   bool allow_fp8_inputs = true;
+  // RunDequantGemm: when true (set by selected .w8a8 forms), refuse instead of
+  // silently falling back to W8A16 if the W8A8 FP8 MMA path cannot launch.
+  bool require_fp8_inputs = false;
 };
 
 // The scratch an act-order product takes: rows · K F32 (a GLU's twice; a
@@ -402,6 +405,9 @@ struct GluProduct {
   // RunDequantGemmGlu: allow declared W8A8 FP8 activation quantization when the
   // resolved policy enables declared FP8 inputs (false for fp8_activation_encoding="bf16").
   bool allow_fp8_inputs = true;
+  // RunDequantGemmGlu: when true (set by selected .w8a8 forms), refuse instead
+  // of silently falling back to W8A16 if the W8A8 FP8 MMA path cannot launch.
+  bool require_fp8_inputs = false;
 };
 Status RunVectorGlu(const GluProduct& product, Stream stream);
 Status RunDequantGemmGlu(const GluProduct& product, Stream stream);

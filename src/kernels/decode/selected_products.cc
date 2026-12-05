@@ -76,6 +76,7 @@ struct SingleGeometry : ActivationGeometry {
   std::uint64_t x_head_stride = 0;
   bool bf16_input_truncation = false;
   bool allow_fp8_inputs = false;
+  bool require_fp8_inputs = false;
 };
 bool Fp8Template(Template t) {
   return t == Template::kFp8Gemm || t == Template::kFp8GluGemm || t == Template::kFp8GemmAdd ||
@@ -105,6 +106,7 @@ struct GluGeometry : ActivationGeometry {
   ir::GluParams glu{};
   bool bf16_input_truncation = false;
   bool allow_fp8_inputs = false;
+  bool require_fp8_inputs = false;
 };
 struct MultiGeometry : ActivationGeometry {
   Template tmpl = Template::kVectorMulti;
@@ -535,14 +537,8 @@ std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node
         !g.gate.format.params.f16_activations && !g.up.format.params.f16_activations &&
         !g.gate.format.params.zero_point && !g.up.format.params.zero_point &&
         g.gate.format.params.bits == 4 && g.up.format.params.bits == 4;
-    const bool nvfp4_dense_glu =
-        tmpl == Template::kDequantGemmGlu && gd == ud &&
-        (gd == DecoderId::kNvfp4Split || gd == DecoderId::kNvfp4Atoms) &&
-        !g.gate.format.params.f16_activations && !g.up.format.params.f16_activations;
-    if ((tmpl != Template::kVectorGlu && tmpl != Template::kDequantGemmGlu) ||
-        (!affine_bf16 && !nvfp4_dense_glu))
-      return Reject(
-          "vector_glu BF16-F32 arithmetic requires 4-bit bias-mode BF16 affine or NVFP4 dense GLU");
+    if ((tmpl != Template::kVectorGlu && tmpl != Template::kDequantGemmGlu) || !affine_bf16)
+      return Reject("vector_glu BF16-F32 arithmetic requires 4-bit bias-mode BF16 affine");
     g.bf16_input_truncation = affine_bf16;
   } else if (g.glu.arithmetic != ir::ProductArithmetic::kImplementation) {
     return Reject("selected vector_glu does not implement requested product arithmetic");
@@ -809,6 +805,7 @@ class BoundCall final : public BoundSelectedCall {
           p.bf16_input_truncation = g.bf16_input_truncation;
           p.relu2 = g.tmpl == Template::kVectorRelu2;
           p.allow_fp8_inputs = g.allow_fp8_inputs;
+          p.require_fp8_inputs = g.require_fp8_inputs;
           // XM4's one batch (ShapeSingle): the GLU's up and the residual.
           if (g.up.ref && g.up.type == StorageType::kBF16) {
             p.up_bf16 = (*extras)[0];
@@ -953,6 +950,7 @@ class BoundCall final : public BoundSelectedCall {
               .vector_path = vector_path_,
               .bf16_input_truncation = g.bf16_input_truncation,
               .allow_fp8_inputs = g.allow_fp8_inputs,
+              .require_fp8_inputs = g.require_fp8_inputs,
           };
           Status status;
           if (w4a8_) {
@@ -1000,10 +998,6 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<GluGeometry>(&geometry_);
         g && g->tmpl == Template::kDequantGemmGlu) {
       const auto gd = DecoderOf(g->gate.format);
-      if (gd == DecoderId::kNvfp4Split || gd == DecoderId::kNvfp4Atoms) {
-        const std::uint64_t q_bytes = (((g->rows * g->k) + 255U) / 256U) * 256U;
-        return q_bytes + (g->rows * (g->k / 64U) * sizeof(float));
-      }
       if (g->x_type == StorageType::kBF16) return 0U;
       const std::uint64_t f16_bytes = (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
       if (gd == DecoderId::kFp8ScaledSplit) {
@@ -1092,9 +1086,6 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<GluGeometry>(&geometry_);
         g && g->tmpl == Template::kDequantGemmGlu) {
       const auto gd = DecoderOf(g->gate.format);
-      if (gd == DecoderId::kNvfp4Split || gd == DecoderId::kNvfp4Atoms) {
-        return 2U * g->batches2 * g->batches3;
-      }
       if (gd == DecoderId::kAffinePermuted) {
         return 3U * g->batches2 * g->batches3;
       }
@@ -1384,7 +1375,10 @@ class Source final : public SelectedSource {
       if (bound->tmpl == Template::kDequantGemm && geom->weight.format.params.tensor_scale &&
           bound->gate != DecoderId::kNvfp4Split && bound->gate != DecoderId::kNvfp4Atoms)
         return Reject("dequant gemm: the GEMM applies no tensor scale");
+      if (bound->fp8_w8a8 && ((geom->k & 127U) != 0U || !geom->weight.format.params.fp8_inputs))
+        return Reject("dequant gemm w8a8: requires K % 128 == 0 and fp8_inputs");
       geom->allow_fp8_inputs = bound->fp8_w8a8;
+      geom->require_fp8_inputs = bound->fp8_w8a8;
       return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation));
     }
     if (bound->tmpl == Template::kMatrixFma) {
@@ -1407,7 +1401,12 @@ class Source final : public SelectedSource {
       if (!geom) return std::unexpected(geom.error());
       if (DecoderOf(geom->gate.format) != bound->gate || DecoderOf(geom->up.format) != bound->up)
         return Reject("GLU decoder pair and physical operand formats differ");
+      if (bound->fp8_w8a8 &&
+          ((geom->k & 127U) != 0U || !geom->gate.format.params.fp8_inputs ||
+           !geom->up.format.params.fp8_inputs))
+        return Reject("dequant gemm glu w8a8: requires K % 128 == 0 and fp8_inputs");
       geom->allow_fp8_inputs = bound->fp8_w8a8;
+      geom->require_fp8_inputs = bound->fp8_w8a8;
       return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation),
                                     bound->w4a8);
     }

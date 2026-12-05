@@ -313,19 +313,18 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // split fused hc_up + HcMixBf16 (kDequantGemmHcMix, W13B); + 8 pre-Blackwell
   // NVFP4 `.rows` forms (split/atoms x vector/vector_glu/vector_add/vector_relu2,
   // W30C); + 2 pre-Ada FP8 prefill forms (kDequantGemm + kDequantGemmGlu, W30C);
-  // + 4 W35B forms (kVectorAdd.rows for affine.permuted_split, kDequantGemmGlu
-  // for affine.permuted_split, nvfp4.split, and nvfp4.scale_atoms); + 2 declared
-  // W8A8 FP8 prefill forms (kDequantGemm.w8a8 + kDequantGemmGlu.w8a8).
+  // + 2 W35B forms (kVectorAdd.rows and kDequantGemmGlu for affine.permuted_split);
+  // + 2 declared W8A8 FP8 prefill forms (kDequantGemm.w8a8 + kDequantGemmGlu.w8a8).
   ASSERT_EQ(implementations.size(),
             static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 +
-                2 + 1 + 9 + 1 + 8 + 2 + 4 + 2 - no_mma + (de::fp8::Available() ? 4 : 0) +
+                2 + 1 + 9 + 1 + 8 + 2 + 2 + 2 - no_mma + (de::fp8::Available() ? 4 : 0) +
                 (de::fp4::Available() ? 4 : 0));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_hc_mix.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_add.affine.split.rows"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_add.affine.permuted_split.rows"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_glu.affine.permuted_split"));
-  EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_glu.nvfp4.split"));
-  EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_glu.nvfp4.scale_atoms"));
+  EXPECT_FALSE((*source)->Owns("llmp.decode.dequant_gemm_glu.nvfp4.split"));
+  EXPECT_FALSE((*source)->Owns("llmp.decode.dequant_gemm_glu.nvfp4.scale_atoms"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.mxfp8.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_relu2.mxfp8.scale_atoms"));
@@ -398,7 +397,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // declared-W4A4 GEMM's plain, residual, prepared and GLU forms over scale
   // atoms (NV4P, nv4bias), where the build has it.
   EXPECT_EQ((*nvfp4_source)->Implementations().size(),
-            4U * 4U + 2U + 3U + 2U + 8U + 6U + 6U + 8U + (de::fp4::Available() ? 4U : 0U));
+            4U * 4U + 2U + 3U + 8U + 6U + 6U + 8U + (de::fp4::Available() ? 4U : 0U));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_add.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_relu2.nvfp4.scale_atoms.w4a4"));
@@ -2400,6 +2399,85 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
       ASSERT_FALSE(glu_w8a8_cands.empty());
       EXPECT_EQ(created->at(glu_w8a8_cands.front()).name,
                 "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8");
+
+      // P2: .w8a8 requires K % 128 == 0 to match TryLaunchFp8MmaDequantGemm{,Glu}.
+      // Per-tensor FP8 with K=192 must decline .w8a8 and select .split (W8A16),
+      // while K=256 selects .w8a8.
+      for (const std::uint64_t k : {std::uint64_t{192}, std::uint64_t{256}}) {
+        const std::array pt_matmul_ops = {
+            ex::OperandFormat{
+                .operand = 0,
+                .encoding = fmt::Encoding::kFp8Scaled,
+                .layout = fmt::Layout::kSplit,
+                .params = {.fp8_inputs = true,
+                           .block_rows = 128,
+                           .block_cols = static_cast<std::uint32_t>(k)},
+                .ne = {k, 128, 1, 1}},
+            ex::OperandFormat{.operand = 1,
+                              .encoding = fmt::Encoding::kF32,
+                              .layout = fmt::Layout::kDense,
+                              .ne = {k, 512, 1, 1}},
+            ex::OperandFormat{.operand = ex::kOutputOperand,
+                              .encoding = fmt::Encoding::kF32,
+                              .layout = fmt::Layout::kDense,
+                              .ne = {128, 512, 1, 1}},
+        };
+        ex::CapabilityQuery q_pt{.op = ir::Primitive(ir::Op::kMatMul),
+                                 .operands = pt_matmul_ops,
+                                 .rows = 512,
+                                 .k = k,
+                                 .n = 128,
+                                 .arch = probe_arch,
+                                 .features = ex::FeaturesForArch(89U),
+                                 .policy = {.options = fp8_opts}};
+        const auto pt_cands = ex::Candidates(*created, q_pt);
+        ASSERT_FALSE(pt_cands.empty()) << "K=" << k;
+        EXPECT_EQ(created->at(pt_cands.front()).name,
+                  k == 192 ? "llmp.decode.dequant_gemm.fp8_scaled.split"
+                           : "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8")
+            << "K=" << k;
+
+        const std::array pt_glu_ops = {
+            ex::OperandFormat{
+                .operand = 0,
+                .encoding = fmt::Encoding::kFp8Scaled,
+                .layout = fmt::Layout::kSplit,
+                .params = {.fp8_inputs = true,
+                           .block_rows = 128,
+                           .block_cols = static_cast<std::uint32_t>(k)},
+                .ne = {k, 128, 1, 1}},
+            ex::OperandFormat{
+                .operand = 1,
+                .encoding = fmt::Encoding::kFp8Scaled,
+                .layout = fmt::Layout::kSplit,
+                .params = {.fp8_inputs = true,
+                           .block_rows = 128,
+                           .block_cols = static_cast<std::uint32_t>(k)},
+                .ne = {k, 128, 1, 1}},
+            ex::OperandFormat{.operand = 2,
+                              .encoding = fmt::Encoding::kF32,
+                              .layout = fmt::Layout::kDense,
+                              .ne = {k, 512, 1, 1}},
+            ex::OperandFormat{.operand = ex::kOutputOperand,
+                              .encoding = fmt::Encoding::kF32,
+                              .layout = fmt::Layout::kDense,
+                              .ne = {128, 512, 1, 1}},
+        };
+        ex::CapabilityQuery q_pt_glu{.op = ir::Fused(ir::FusedKind::kMatMulGlu),
+                                     .operands = pt_glu_ops,
+                                     .rows = 512,
+                                     .k = k,
+                                     .n = 128,
+                                     .arch = probe_arch,
+                                     .features = ex::FeaturesForArch(89U),
+                                     .policy = {.options = fp8_opts}};
+        const auto pt_glu_cands = ex::Candidates(*created, q_pt_glu);
+        ASSERT_FALSE(pt_glu_cands.empty()) << "GLU K=" << k;
+        EXPECT_EQ(created->at(pt_glu_cands.front()).name,
+                  k == 192 ? "llmp.decode.dequant_gemm_glu.fp8_scaled.split"
+                           : "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8")
+            << "GLU K=" << k;
+      }
     }
 
     // P1 #1: NVFP4 fused GLU requires cp.async (kInt8Mma | kBf16Mma, sm_80+),

@@ -80,8 +80,10 @@ std::string ImplementationName(const Bound& bound);
 std::expected<Bound, std::string> Bind(const execution::Implementation& implementation);
 
 // Whether this build has SASS or forward-compatible PTX that runs on a device
-// of architecture `arch` (CUDA's major · 10 + minor).
-bool CompiledFor(std::uint32_t arch);
+// of architecture `arch` (CUDA's major · 10 + minor). When
+// `required_image_features` is non-zero, the matching compiled image must also
+// advertise those `execution::Feature` bits (e.g. `kHwFp8` for FP8 MMA).
+bool CompiledFor(std::uint32_t arch, std::uint32_t required_image_features = 0U);
 
 // Whether this build's SM120-family CUTLASS unit (llmp_decode_cutlass) has
 // SASS for `arch`.
