@@ -24,9 +24,8 @@ constexpr std::array kMxfp8{Encoding::kMxfp8};
 constexpr std::array kPrepared{Encoding::kNvfp4, Encoding::kMxfp8};
 constexpr std::array kNvfp4{Encoding::kNvfp4};
 constexpr std::array kAffine{Encoding::kAffine};
-constexpr std::array kGgufInt8Mma{Encoding::kQ2_K,  Encoding::kQ3_K,  Encoding::kQ4_K,
-                                  Encoding::kQ5_K,  Encoding::kQ6_K,  Encoding::kQ8_0,
-                                  Encoding::kIQ4_NL, Encoding::kIQ4_XS};
+// Encodings with executed down-result accuracy evidence in gguf-moe-bf16-down-qgate.md.
+constexpr std::array kGgufMoeBf16Down{Encoding::kQ4_K, Encoding::kQ6_K, Encoding::kIQ4_NL};
 constexpr std::array kFp8Scaled{Encoding::kFp8Scaled};
 // Track 2 NVFP4 8K qualification: BF16 NVFP4 GDN qkv/gate into GdnChunkedKernel
 // on sm_121 (docs/experiments/m35-perf-audit/track2-qwen35-4b-nvfp4-qualify.md).
@@ -52,7 +51,7 @@ constexpr std::string_view kQ35Mlx3Digest =
 constexpr std::string_view kGgufMoeBf16DownReport =
     "docs/experiments/m37-roofline/gguf-moe-bf16-down-qgate.md";
 constexpr std::string_view kGgufMoeBf16DownDigest =
-    "94d13e068ca42fd4bde27276c3abe4bd4e68a9c7fe98fbfde2207b81e9f42212";
+    "59dabf40fb8385641355f8bb9cb71380d199cbc1ccd130e8919e42e1ccac38c9";
 // F12-MLX-SPEED: 4-bit bias-mode BF16 MLX affine prefill BF16 intermediates
 // (GDN qkv/gate, FFN gate/up) and single-part BF16 vector decode on sm_121
 // (docs/experiments/m35-f12-mlx/README.md).
@@ -87,7 +86,7 @@ constexpr std::string_view kInk8Digest =
 constexpr std::string_view kHcBf16ResidualReport =
     "docs/experiments/m37-roofline/hc-bf16-residual-qgate.md";
 constexpr std::string_view kHcBf16ResidualDigest =
-    "245327b616b1c9050f0feff67cd2dce28cf868df62848fa06043b7f18b7a024d";
+    "30867b91a0031b6eaab263e460ad81c834a354292754f593a3fc87c883d5620a";
 // The accepted reports' SHA-256 digests (each report's identity in a plan's
 // attributed evidence).
 constexpr std::string_view kNativeNumericalEvidence =
@@ -738,7 +737,7 @@ constexpr std::array kEvidence{
                                .device_model = "NVIDIA GB10",
                                .arch = 121,
                                .multiprocessors = 48,
-                               .encodings = kGgufInt8Mma,
+                               .encodings = kGgufMoeBf16Down,
                                .scope = kNvfp4ExpertScope,
                                .rows_per_owner = 4096,
                                .owners = 4,

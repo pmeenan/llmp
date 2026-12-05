@@ -2704,6 +2704,109 @@ class ResumeAndBlockTimeoutTests(unittest.TestCase):
             fa.resolve_llama_kv_types("q8_0", ["-ctk", "f16"], allow_mismatch=True)
         )
 
+    def test_unique_prompts_paired_between_engines_and_unique_across_arms(self) -> None:
+        """--unique-prompts must give identical prompts to ref & cand in paired arms while defeating caches."""
+        tracker = _OverlapTracker()
+        ids = _make_ids(4096)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "unique_paired"
+            llmp_srv, ref_srv = self._make_pair(tracker)
+            cfg = self._small_cfg(
+                blocks=2,
+                depths=(64,),
+                cells=(1, 2),
+                repeats=2,
+                gen=8,
+                prompt=32,
+                mode="dual",
+                split_phases="never",
+                unique_prompts=True,
+                no_solo=True,
+            )
+            summary = fa.run_abba(
+                cfg=cfg,
+                ids=ids,
+                llmp_server=llmp_srv,
+                ref_server=ref_srv,
+                out_dir=out_dir,
+                model_size_gib=10.0,
+            )
+            self.assertTrue(summary["provenance"]["unique_prompts"])
+            self.assertEqual(summary["provenance"]["prompt_schedule"], "shared_paired_v1")
+
+            # Warmup sends identical prompts to both engines; compare full prompt
+            # sequences (sorting concurrent C2 requests within each batch by
+            # first token since thread arrival order is non-deterministic).
+            def _measured_prompts(srv: _MockEngineServer) -> list[tuple[int, tuple[int, ...]]]:
+                # Exclude warmup (max_tokens/n_predict == 4; measured requests use 1 or 8).
+                out: list[tuple[int, tuple[int, ...]]] = []
+                for req in srv.requests_seen:
+                    gen_n = int(req.get("max_tokens", req.get("n_predict", 0)))
+                    if gen_n == 4:
+                        continue
+                    out.append((gen_n, tuple(req["prompt"])))
+                return out
+
+            llmp_prompts = _measured_prompts(llmp_srv)
+            ref_prompts = _measured_prompts(ref_srv)
+            self.assertGreater(len(llmp_prompts), 0)
+            self.assertEqual(len(llmp_prompts), len(ref_prompts))
+            # Exact paired multiset match: ref and cand saw identical prompts!
+            self.assertEqual(sorted(llmp_prompts), sorted(ref_prompts))
+            # Every measured prompt within an engine is unique (no prefix cache reuse).
+            self.assertEqual(len(set(p for _, p in llmp_prompts)), len(llmp_prompts))
+
+    def test_resume_rejects_mismatched_unique_prompts_and_schedule(self) -> None:
+        """--resume must reject checkpoints whose unique_prompts or prompt_schedule differs."""
+        tracker = _OverlapTracker()
+        ids = _make_ids()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "resume_unique"
+            llmp1, ref1 = self._make_pair(tracker)
+            fa.run_abba(
+                cfg=self._small_cfg(blocks=1, unique_prompts=True, no_solo=True),
+                ids=ids,
+                llmp_server=llmp1,
+                ref_server=ref1,
+                out_dir=out_dir,
+                model_size_gib=60.0,
+            )
+
+            # 1. Resuming with unique_prompts=False must be refused without starting servers.
+            llmp2, ref2 = self._make_pair(tracker)
+            with self.assertRaisesRegex(fa.ResumeProvenanceError, "unique_prompts"):
+                fa.run_abba(
+                    cfg=self._small_cfg(blocks=2, unique_prompts=False, no_solo=True),
+                    ids=ids,
+                    llmp_server=llmp2,
+                    ref_server=ref2,
+                    out_dir=out_dir,
+                    model_size_gib=60.0,
+                    resume=True,
+                )
+            self.assertEqual(llmp2.start_count, 0)
+            self.assertEqual(ref2.start_count, 0)
+
+            # 2. Tampering prompt_schedule in persisted provenance must be refused.
+            for fname in ("checkpoint.json", "summary.json"):
+                p = out_dir / fname
+                if p.exists():
+                    d = json.loads(p.read_text(encoding="utf-8"))
+                    d["provenance"]["prompt_schedule"] = "legacy_arm_label_v0"
+                    p.write_text(json.dumps(d), encoding="utf-8")
+            with self.assertRaisesRegex(fa.ResumeProvenanceError, "prompt_schedule"):
+                fa.run_abba(
+                    cfg=self._small_cfg(blocks=2, unique_prompts=True, no_solo=True),
+                    ids=ids,
+                    llmp_server=llmp2,
+                    ref_server=ref2,
+                    out_dir=out_dir,
+                    model_size_gib=60.0,
+                    resume=True,
+                )
+            self.assertEqual(llmp2.start_count, 0)
+            self.assertEqual(ref2.start_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

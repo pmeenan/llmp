@@ -27,26 +27,26 @@ drafter (Mia's list) has pinned approval rows and v1 artifacts since
 ([qwen-modelopt-v1](experiments/m36-numerical-audit/qwen-modelopt-v1.md)).
 Its MLX import (`Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80`, its norms
 and A folded as ModelOpt's) has a pinned serving approval row in `approvals.cc`
-and is D-142 `kQualified` (`17accddb` / `ba5f4c5e`, M3.7).
+and is D-142 `kQualified` (`b55b3c84`, M3.7).
 
-**M3.7 D-142 Final Status (2026-12-04, complete):** **101 / 101** approved entries
+**M3.7 D-142 Status (2026-12-04):** **100 / 101** approved entries
 across all four tables in `src/runtime/approvals.cc` are officially `kQualified`
 under D-142 (interleaved ABBA `>= 1.000×` per phase or within the 1% parity
-bound: **75/75** LLMs & embeddings, **2/2** image, **16/16** encoders, **8/8** speech),
-with **0 `kSlower`** and **0 `kUnmeasured`** remaining (up from M3.5 closeout's
+bound: **74/75** LLMs & embeddings `kQualified` + **1 `kUnresolved`**, **2/2** image, **16/16** encoders, **8/8** speech),
+with **1 `kUnresolved`** (`mtp-gemma-4-26b-a4b-it`), **0 `kSlower`**, and **0 `kUnmeasured`** remaining (up from M3.5 closeout's
 87/101 `kQualified`, 9 `kSlower`, 5 `kUnmeasured`):
-- **All 14 remaining entries qualified in M3.7:**
+- **13 of 14 remaining entries qualified in M3.7 (`mtp-gemma-4-26b-a4b-it` remains `kUnresolved`):**
   - `nemotron-3-super-120b-a12b-nvfp4` (`d26015f3` shared Mamba-2 `q16_0` `ssm_state`: `6 faster`, `2 parity`, `0 failing`, `prefill_8k 1.0689×`, `decode_8k 1.0977×`, `c1/c2/c4_decode` `1.1025×`/`1.0704×`/`1.0399×`, walls `1.0867×`/`1.0460×`/`1.0319×`, [report](experiments/m37-roofline/nemotron-nvfp4-requal.md))
   - `nemotron-3.5-lightning-30b-a3b-nvfp4` (`5d7df2d1` cooperative HTTP micro-batch coalesce + balanced Mamba-2 joined-prefill + fused NVFP4 MoE GEMV prequant: `n=3`, `greedy_ok=true`, `7 faster`, `1 parity`, `0 failing`, `prefill_8k 1.0670×`, `decode_8k 1.1148×`, `c1/c2/c4_decode` `1.1277×`/`1.0424×`/`1.0282×`, walls `1.0733×`/`1.0124×` [`parity`]/`1.0186×`, [report](experiments/m37-roofline/nemotron-nvfp4-requal.md))
   - `qwen3.8-flash-next-modelopt` (`5d7df2d1`, `n=4` swap ABBA vs `Mia vLLM (MTP off)`: `8/8 faster`, `0 failing`, `prefill_8k 1.3124×`, `decode_8k 1.1360×`, `c1/c2/c4_decode` `1.1631×`/`1.1072×`/`1.0437×`, walls `1.1494×`/`1.0932×`/`1.0826×`, diagnostic C2/C4 `greedy_ok=false` non-blocking under D-085/D-142, [report](experiments/m37-roofline/qwen38-modelopt-abba-qualify.md))
   - `qwen2.5-0.5b-instruct-exl3-4.0bpw` (`5d7df2d1`, `n=3` ABBA vs `ExLlamaV3 v1.6.6`: `greedy_ok=true`, `7 faster`, `1 parity` [`1k_c4_decode 1.0262×` 1sLB `0.9933×`], `1 non-blocking unresolved` wall cross-check [`1k_c4_wall 0.9743×`], `0 failing`, [report](experiments/m37-roofline/qwen25-05b-exl3-abba-qualify.md))
-  - `mtp-gemma-4-26b-a4b-it` (`e3cce838`, `n=3` ABBA vs `llama.cpp v1.0.0 --spec-type draft-mtp`: `6/6 faster`, `c1/c2/c4_decode` `1.2325×`/`1.2421×`/`1.1900×`, walls `1.3029×`/`1.3647×`/`1.3714×`, `c1 greedy_ok=true`, diagnostic batched-MoE C2/C4 `greedy_ok=false` non-blocking under D-085/D-142, [report](experiments/m37-roofline/mtp-gemma4-abba-qualify.md))
-  - `mtp-gemma-4-31b-it` (`e3cce838`, `n=3` ABBA vs `llama.cpp v1.0.0 --spec-type draft-mtp`: `greedy_ok=true`, `5/6 faster`, `1/6 parity`, `c1/c2/c4_decode` `1.1167×`/`1.0610×`/`1.0507×` [1sLB `1.0000×` `parity`], walls `1.2515×`/`1.2662×`/`1.3124×`, [report](experiments/m37-roofline/mtp-gemma4-abba-qualify.md))
+  - `mtp-gemma-4-26b-a4b-it` (`b55b3c84`, `w40d-mtp-gemma4-abba3b`, `n=3` full 8-cell ABBA vs `llama.cpp v1.0.0 --spec-type draft-mtp`: **`kUnresolved`** — `prefill_8k 1.5387×` `faster`, `decode_8k 1.2759×` `faster`, walls `1.1157×`/`1.1860×`/`1.1087×`, but `c1/c2/c4_decode` `1.0379×`/`1.1156×`/`0.9660×` `unresolved`, [report](experiments/m37-roofline/mtp-gemma4-abba-qualify.md))
+  - `mtp-gemma-4-31b-it` (`b55b3c84`, `w40d-mtp-gemma4-abba3b`, `n=3` full 8-cell ABBA vs `llama.cpp v1.0.0 --spec-type draft-mtp`: **`kQualified`** — `greedy_ok=true`, `7/8 faster`, `1/8 parity`, `prefill_8k 1.3887×` `faster`, `decode_8k 1.0950×` `faster`, `c1/c2/c4_decode` `1.0236×` [1sLB `1.0021×` `parity`]/`1.2975×`/`1.1251×`, walls `1.1773×`/`1.4005×`/`1.3496×`, [report](experiments/m37-roofline/mtp-gemma4-abba-qualify.md))
   - `qwen3-tts-12hz-1.7b-base` (`d2a3e3c2` speech HTTP micro-batch coalesce: `6/6 faster`, `c2_wall_s` `0.9425×` → `1.4624×`, [report](experiments/m37-roofline/qwen3-tts-17b-abba-qualify.md))
   - All 4 Gemma-4 QAT vision encoders (`gemma-4-26b-a4b-it-qat-{,google-}vision*`, `gemma-4-31b-it-qat-{,google-}vision*`: `1.6355×–1.6503×` faster than `llama.cpp mtmd`, `mean_cos >= 0.9988`, [report](experiments/m37-roofline/gemma4-qat-encoders-abba-qualify.md))
   - `inkling2-mini-vision-bf16` (`c6fad5d2` shared vision encoder optimizations: `0.6426×` → `1.3700×` faster vs `ink_vision_ref.py`, `1.076×` vs unspiked `15.37 ms`, `mean_cos=0.999305`, [report](experiments/m37-roofline/inkling2-mini-vision-abba-qualify.md))
   - `qwen3.8-flash-next-modelopt-mtp-mia47172` (`2254cef1`, `n=7` swap ABBA vs `Mia vLLM (MTP 3)`: `greedy_ok=true`, `cache_n_violations=0`, `4 faster`, `1 parity`, `0 failing`: `prefill_8k 1.5155×` [`3188.3` vs `2104.8`], `decode_8k 1.2306×` [`44.12` vs `35.98`], `c1_decode 1.1299×`, `c2_decode 1.0144×` [`parity`, 1sLB `0.9913×`], `c4_decode 1.0549×` [`faster`, `88.41` vs `83.88`, 1sLB `1.0344×`, 7/7 blocks won], `c1_wall 1.1282×`, `c4_wall 1.0237×`)
-  - `qwen3.8-flash-next-mlx` (`17accddb` / `ba5f4c5e`, `n=3` swap ABBA vs `TensorFold 0.6.6`: `6 faster`, `2 parity`, `0 failing`, `cache_n_violations=0`, all 8 cells `> 1.03×`: `prefill_8k 1.0349×` [`2930.6` vs `2829.8`, `parity`], `decode_8k 1.1439×` [`43.71` vs `38.21`], `c1/c2/c4_decode` `1.1306×`/`1.1628×`/`1.0527×` [`parity`], walls `1.1165×`/`1.1226×`/`1.0684×`)
+  - `qwen3.8-flash-next-mlx` (`b55b3c84`, `w40d-q38mlx-abba3c`, `n=3` swap ABBA vs `TensorFold 0.6.6 (cb2ebf0)` with shared paired `--unique-prompts`: `7 faster`, `1 parity`, `0 failing`, `greedy_ok=true`, `cache_n_violations=0`, all 8 cells `> 1.07×`: `prefill_8k 1.0772×` [`3059.06` vs `2837.91`, `faster`], `decode_8k 1.1589×` [`42.88` vs `36.98`], `c1/c2/c4_decode` `1.1492×`/`1.2023×`/`1.0852×` [`parity`], walls `1.1386×`/`1.1615×`/`1.0918×`; quality re-verified `PPL=4.1761`, verbatim chat match vs TensorFold 0.6.6)
 
 Qwen3.8's v0 GGML-experts form has no v1
 import and is no longer served. Qwen-Image-2.1 is served from its v1
@@ -264,7 +264,7 @@ new pin or source change.
 
 ## Summary
 
-**Reconciled `src/runtime/approvals.cc` totals (101 approved entries, M3.7 2026-12-04):** **101 `kQualified`**, **0 `kSlower`**, **0 `kUnmeasured`** — `kApprovals` (LLMs & `embeddinggemma-2`): 75 total (75 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`); `kImageApprovals`: 2 total (2 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`); `kEncoderApprovals`: 16 total (16 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`); `kSpeechApprovals`: 8 total (8 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`).
+**Reconciled `src/runtime/approvals.cc` totals (101 approved entries, M3.7 2026-12-04):** **100 `kQualified`**, **1 `kUnresolved`** (`mtp-gemma-4-26b-a4b-it`), **0 `kSlower`**, **0 `kUnmeasured`** — `kApprovals` (LLMs & `embeddinggemma-2`): 75 total (74 `kQualified`, 1 `kUnresolved`, 0 `kSlower`, 0 `kUnmeasured`); `kImageApprovals`: 2 total (2 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`); `kEncoderApprovals`: 16 total (16 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`); `kSpeechApprovals`: 8 total (8 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`).
 
 | Model | Role | Serving | Performance (D-142) | Status | Level |
 | --- | --- | --- | --- | --- | --- |

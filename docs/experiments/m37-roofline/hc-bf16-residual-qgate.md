@@ -28,7 +28,10 @@ Both arms ran the identical binary build with `kBf16ResidualCarry` excluded (`ll
 
 ### 2. `qwen3.8-flash-next-mlx` (MLX 4-bit, artifact `ca7235082cef409929aaef4db3f1418f0d0ca40ba8b9dba5ba2a80afb29c41ed`)
 
-- **Note on baseline artifact state:** On `e03df7ca`, the F32 baseline itself produces `NLL = 10.603971` (`PPL = 40294.5106`) and degenerate 1-token chat outputs (`":"`, `"-"`) on this artifact. With BF16 HC residual carry enabled, prefill `NLL = 9.985971` (`PPL = 21719.6111`, `-46.10%` PPL). Recorded here for full provenance; quality qualification rests on the healthy `qwen3.8-flash-next-modelopt` NVFP4 checkpoint above.
+- **Note on `e03df7ca` baseline state:** On `e03df7ca`, the F32 baseline itself produced `NLL = 10.603971` (`PPL = 40294.5106`) and degenerate 1-token chat outputs (`":"`, `"-"`) on this artifact. With BF16 HC residual carry enabled, prefill `NLL = 9.985971` (`PPL = 21719.6111`, `-46.10%` PPL). Recorded here for full provenance; quality qualification originally rested on the healthy `qwen3.8-flash-next-modelopt` NVFP4 checkpoint above.
+- **Re-verification at `b55b3c84` (`spark-b`, `w40d-q38mlx-qprobe` vs TensorFold 0.6.6 `w40d-tf-qprobe`, `--gpu-functional`):** Subsequent M3.7 MLX/runtime fixes resolved the `e03df7ca` MLX baseline issue completely. At `b55b3c84` with BF16 HC residual carry enabled (`context = 4096`, `max_slots = 1`, `kv_cache_encoding = "f16"`):
+  - **Prefill (`echo=true`, `N = 146` tokens, technical prose + Python code):** `NLL = 1.429369`, **`PPL = 4.1761`**.
+  - **Chat decode (`temperature = 0.0`, `max_tokens = 64`):** Prompt 0 (`"What is the capital of France? Answer in one short sentence."`) produces `"The capital of France is Paris."` (`finish_reason = "stop"`) with reasoning and content matching independent reference `TensorFold 0.6.6 (cb2ebf0)` **character-for-character**; prompts 1 & 2 produce coherent reasoning and completions.
 
 ## Performance Verification (Matched Interleaved ABBA, `A1 -> B1 -> B2 -> A2`, `--gpu`, `--ignore-eos`, `depths=8192`, `cells=1,2,4`, `gen=64`)
 

@@ -1400,6 +1400,7 @@ def run_arm_workload(
     block_deadline: float | None = None,
     block_started: float | None = None,
     block_idx: int = 0,
+    arm_rep: int = 0,
     blocks_completed: int = 0,
     phase: str | None = None,
 ) -> dict[str, Any]:
@@ -1524,16 +1525,18 @@ def run_arm_workload(
                 nonce_pool.append(tid)
                 if len(nonce_pool) >= 4096:
                     break
-    nonce_seq = [0]
-
     def _with_nonce(prompt: list[int], tag: str) -> list[int]:
         if not cfg.unique_prompts or not prompt or not nonce_pool:
             return prompt
+        # Derive the shared prompt nonce strictly from (block_idx, arm_rep, tag)
+        # so reference and candidate receive identical prompts in every paired
+        # arm/cell/repeat while staying unique across arms, blocks, cells, and
+        # repeats (defeating server prefix caches without breaking ABBA pairing).
+        key = f"b{block_idx}:rep{arm_rep}:{tag}"
         h = int.from_bytes(
-            hashlib.sha256(f"{arm_label}:{tag}:{nonce_seq[0]}".encode("utf-8")).digest()[:4],
+            hashlib.sha256(key.encode("utf-8")).digest()[:4],
             "little",
         )
-        nonce_seq[0] += 1
         tok0 = nonce_pool[h % len(nonce_pool)]
         if tok0 == prompt[0] and len(nonce_pool) > 1:
             tok0 = nonce_pool[(h + 1) % len(nonce_pool)]
@@ -2530,6 +2533,8 @@ def run_abba(
         "max_context": cfg.max_context,
         "no_solo": cfg.no_solo,
         "ignore_eos": cfg.ignore_eos,
+        "unique_prompts": cfg.unique_prompts,
+        "prompt_schedule": "shared_paired_v1" if cfg.unique_prompts else "corpus_default",
         "skip_speed": cfg.skip_speed,
         "skip_batch": cfg.skip_batch,
         "near_tie_margin": cfg.near_tie_margin,
@@ -2592,6 +2597,7 @@ def run_abba(
         block_deadline: float | None = None,
         block_started: float | None = None,
         block_idx: int = 0,
+        arm_rep: int = 0,
         blocks_completed: int = 0,
         phase: str | None = None,
     ) -> dict[str, Any]:
@@ -2612,6 +2618,7 @@ def run_abba(
                 block_deadline=block_deadline,
                 block_started=block_started,
                 block_idx=block_idx,
+                arm_rep=arm_rep,
                 blocks_completed=blocks_completed,
                 phase=phase,
             )
@@ -2790,6 +2797,7 @@ def run_abba(
                 blk_arms: list[dict[str, Any]] = []
                 for step_idx, engine_key in enumerate(("llmp", "ref", "ref", "llmp"), start=1):
                     label = f"{phase_name}_b{b_idx}_{engine_key}_{step_idx}"
+                    arm_rep = 0 if step_idx in (1, 2) else 1
                     if engine_key == "llmp":
                         arm = _run_one_arm(
                             "llmp",
@@ -2801,6 +2809,7 @@ def run_abba(
                             block_deadline=block_deadline,
                             block_started=block_started,
                             block_idx=b_idx,
+                            arm_rep=arm_rep,
                             blocks_completed=len(phase_completed),
                             phase=phase_name,
                         )
@@ -2817,6 +2826,7 @@ def run_abba(
                             block_deadline=block_deadline,
                             block_started=block_started,
                             block_idx=b_idx,
+                            arm_rep=arm_rep,
                             blocks_completed=len(phase_completed),
                             phase=phase_name,
                         )
@@ -2965,6 +2975,7 @@ def run_abba(
                     blk_arms: list[dict[str, Any]] = []
                     for step_idx, engine_key in enumerate(("llmp", "ref", "ref", "llmp"), start=1):
                         label = f"b{b_idx}_{engine_key}_{step_idx}"
+                        arm_rep = 0 if step_idx in (1, 2) else 1
                         if engine_key == "llmp":
                             arm = _run_one_arm(
                                 "llmp",
@@ -2974,6 +2985,7 @@ def run_abba(
                                 block_deadline=block_deadline,
                                 block_started=block_started,
                                 block_idx=b_idx,
+                                arm_rep=arm_rep,
                                 blocks_completed=len(completed_blocks),
                             )
                             blk_llmp.append(arm)
@@ -2986,6 +2998,7 @@ def run_abba(
                                 block_deadline=block_deadline,
                                 block_started=block_started,
                                 block_idx=b_idx,
+                                arm_rep=arm_rep,
                                 blocks_completed=len(completed_blocks),
                             )
                             blk_ref.append(arm)
@@ -3098,6 +3111,7 @@ def run_abba(
                                 ) from exc
                             raise
                     assert active_srv is not None
+                    arm_rep = 0 if step_idx in (1, 2) else 1
                     arm = _run_one_arm(
                         engine_key,
                         active_srv,
@@ -3106,6 +3120,7 @@ def run_abba(
                         block_deadline=block_deadline,
                         block_started=block_started,
                         block_idx=b_idx,
+                        arm_rep=arm_rep,
                         blocks_completed=len(completed_blocks),
                     )
 

@@ -1,37 +1,39 @@
 <!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# M3.7 W6 D-142 Qualification: Gemma-4 MTP Drafters (`26B-A4B` & `31B`)
+# M3.7 D-142 Qualification: Gemma-4 MTP Drafters (`26B-A4B` & `31B`)
 
-- **Date:** 2026-12-02
-- **Commit:** `e3cce838` (scoped Q8_0 8-row I16/vector override to `Phase::kScore`, capped `ffn.moe` parallel-branch overlap at `rows <= 4`, removed dead `MmvqPreparedExtended` gate re-enabling fused MMQ at `rows=16`)
-- **Runtime:** `llmp-runtime` (`runtime_sha256: 97b2812e737991130c7ef807136a274101e8ca409a0e87b37158da9670cff94d`)
+- **Date:** 2026-12-04 (updated with full 8-cell ABBA including `prefill_8k` & `decode_8k`; supersedes 2026-12-02 6-cell batch-only run at `e3cce838`)
+- **Commit:** `b55b3c84` (`w40d-mtp-gemma4-abba3b`, `spark-b`, NVIDIA GB10 `sm_121a`)
+- **Runtime:** `llmp-runtime` (`runtime_sha256: c0a1a7ab73ae42cae9efb5980b907506c2150aa1b9d3d6e0d93c27e4c38198fe`)
 - **Reference:** `llama.cpp v1.0.0 (--spec-type draft-mtp --spec-draft-n-max 3)`
-- **Protocol:** `n=3` interleaved blocks, `tools/parity_gate.py --equiv-bound 0.01`, `cache_n_violations=0`
+- **Protocol:** `n=3` interleaved dual split-phase ABBA (`depths=8192`, `cells=1,2,4`, `prompt=1024`, `gen=128`, `gen_long=256`), `tools/parity_gate.py --equiv-bound 0.01`, `cache_n_violations=0`
 - **Verdict:**
-  - `mtp-gemma-4-26b-a4b-it`: **`QUALIFIED`** (`6/6 faster`, `0 failing`; `c1 greedy_ok=true`, diagnostic batched-MoE `greedy_ok=false` at C2/C4 under D-085/D-142)
-  - `mtp-gemma-4-31b-it`: **`QUALIFIED`** (`5/6 faster`, `1/6 parity`, `0 failing`, `greedy_ok=true`)
+  - `mtp-gemma-4-26b-a4b-it`: **`NOT_QUALIFIED` (`PerformanceStatus::kUnresolved`)** (`4/8 faster`, `1/8 parity`, `3/8 unresolved`, `0 slower`; `prefill_8k 1.5387×` and `decode_8k 1.2759×` both `faster`, but batch decode cells `c1/c2/c4_decode` are `unresolved` at `b55b3c84` with `c4_decode 0.9660×`; `c1 greedy_ok=true`, diagnostic batched-MoE `greedy_ok=false` at C2/C4 non-blocking under D-085/D-142)
+  - `mtp-gemma-4-31b-it`: **`QUALIFIED` (`PerformanceStatus::kQualified`)** (`7/8 faster`, `1/8 parity`, `0 failing`, `greedy_ok=true`, `cache_n_violations=0`, including `prefill_8k 1.3887×` `faster` and `decode_8k 1.0950×` `faster`)
 
 ## Background
 
-Both Gemma-4 MTP drafters were reverted to `PerformanceStatus::kSlower` in M3.5 review RV-4 pending recorded `n>=3` ABBA reports under `docs/`. Commit `e3cce838` resolved the batched-MTP C2/C4 verify bottlenecks (`+88.4%` Gemma-4 26B C2, `+3.99%` Gemma-4 31B C4), enabling both drafters to pass all 6 D-142 cells against `llama.cpp v1.0.0 --spec-type draft-mtp`.
+The original 2026-12-02 `e3cce838` run recorded only the 6 batch cells (`c1/c2/c4_decode` and `c1/c2/c4_wall_tok_s`) and omitted `prefill_8k` (required by D-142 for `kQualified`). On 2026-12-04 (`w40d-mtp-gemma4-abba3b`), both drafters were re-run on `spark-b` at `b55b3c84` with the full 8-cell ABBA schedule (`prefill_8k`, `decode_8k`, and `c1/c2/c4` decode & wall). `mtp-gemma-4-31b-it` passed all 8 cells (`QUALIFIED`); `mtp-gemma-4-26b-a4b-it` passed `prefill_8k` (`1.5387×`), `decode_8k` (`1.2759×`), and all 3 wall cells, but its batch decode cells were `unresolved` (`c4_decode` point estimate `0.9660×`), so it is honestly recorded as `PerformanceStatus::kUnresolved` in `src/runtime/approvals.cc`.
 
 ---
 
-## 1. `mtp-gemma-4-26b-a4b-it` — **`QUALIFIED`**
+## 1. `mtp-gemma-4-26b-a4b-it` — **`NOT_QUALIFIED` (`kUnresolved`)**
 
 - **Target Artifact:** `8e1aed2b63d8dde0a4ae9a8ccb4c911f702110d648bc7d254c1faf9c8ef905c8` (`gemma-4-26b-a4b-it-ud-q4_k_m`)
 - **Drafter Artifact:** `92337d4e37de0030644b9a29749172b7d040c7a66d2cf2efaf8973c43c3419ad`
-- **Controls:** `cache_n_violations=0`; `c1 greedy_ok=true`; diagnostic batched-MoE `greedy_ok=false` at C2/C4 (12 arm-cell entries across `corpus-0`/`corpus-6`, non-blocking under D-085/D-142)
+- **Controls:** `cache_n_violations=0`; `c1 greedy_ok=true`; diagnostic batched-MoE `greedy_ok=false` at C2/C4 (12 arm-cell entries, non-blocking under D-085/D-142)
 
 | Cell | Phase | `llmp` mean ± std | `llama.cpp` MTP mean ± std | Ratio (`llmp/ref`) | 95% CI | 1sLB | Spread | Status |
 | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
-| `c1_decode` | decode | 97.60 ± 0.24 | 79.20 ± 1.61 | **1.2325×** | [1.1890, 1.2776] | 1.2028× | 0.0328 | `faster` |
-| `c2_decode` | decode | 138.77 ± 0.47 | 111.72 ± 1.26 | **1.2421×** | [1.2023, 1.2833] | 1.2150× | 0.0292 | `faster` |
-| `c4_decode` | decode | 194.84 ± 1.00 | 163.84 ± 6.74 | **1.1900×** | [1.1421, 1.2400] | 1.1573× | 0.0352 | `faster` |
-| `c1_wall_tok_s` | wall | 75.15 ± 0.15 | 57.69 ± 0.83 | **1.3029×** | [1.2701, 1.3365] | 1.2806× | 0.0251 | `faster` |
-| `c2_wall_tok_s` | wall | 97.98 ± 0.19 | 71.80 ± 0.60 | **1.3647×** | [1.3326, 1.3974] | 1.3428× | 0.0228 | `faster` |
-| `c4_wall_tok_s` | wall | 122.84 ± 0.42 | 89.59 ± 1.93 | **1.3714×** | [1.3399, 1.4037] | 1.3499× | 0.0256 | `faster` |
+| `prefill_8k` | prefill | 4543.24 ± 27.89 | 2952.74 ± 19.18 | **1.5387×** | [1.5082, 1.5698] | 1.5179× | 0.0240 | `faster` |
+| `decode_8k` | decode | 108.17 ± 0.72 | 84.80 ± 2.35 | **1.2759×** | [1.2519, 1.3004] | 1.2596× | 0.0181 | `faster` |
+| `c1_decode` | decode | 91.13 ± 2.58 | 87.81 ± 3.02 | 1.0379× | [0.9675, 1.1134] | 0.9896× | 0.0521 | `unresolved` |
+| `c2_decode` | decode | 135.43 ± 2.44 | 121.97 ± 12.33 | 1.1156× | [0.9255, 1.3447] | 0.9827× | 0.1581 | `unresolved` |
+| `c4_decode` | decode | 177.54 ± 11.84 | 183.53 ± 6.25 | 0.9660× | [0.7662, 1.2180] | 0.8254× | 0.1800 | `unresolved` |
+| `c1_wall_tok_s` | wall | 76.05 ± 1.79 | 68.16 ± 1.46 | **1.1157×** | [1.0688, 1.1647] | 1.0836× | 0.0361 | `faster` |
+| `c2_wall_tok_s` | wall | 104.80 ± 1.14 | 88.58 ± 6.68 | **1.1860×** | [1.0388, 1.3541] | 1.0840× | 0.1228 | `faster` |
+| `c4_wall_tok_s` | wall | 128.91 ± 6.11 | 116.18 ± 2.40 | **1.1087×** | [0.9476, 1.2972] | 0.9967× | 0.1371 | `parity` |
 
 ---
 
@@ -43,11 +45,13 @@ Both Gemma-4 MTP drafters were reverted to `PerformanceStatus::kSlower` in M3.5 
 
 | Cell | Phase | `llmp` mean ± std | `llama.cpp` MTP mean ± std | Ratio (`llmp/ref`) | 95% CI | 1sLB | Spread | Status |
 | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
-| `c1_decode` | decode | 32.62 ± 0.04 | 29.22 ± 0.27 | **1.1167×** | [1.1140, 1.1194] | 1.1149× | 0.0021 | `faster` |
-| `c2_decode` | decode | 52.79 ± 0.11 | 49.77 ± 0.92 | **1.0610×** | [1.0326, 1.0901] | 1.0416× | 0.0231 | `faster` |
-| `c4_decode` | decode | 82.88 ± 0.27 | 78.90 ± 1.91 | **1.0507×** | [0.9768, 1.1303] | 1.0000× | 0.0590 | `parity` |
-| `c1_wall_tok_s` | wall | 23.73 ± 0.02 | 18.97 ± 0.12 | **1.2515×** | [1.2482, 1.2547] | 1.2493× | 0.0025 | `faster` |
-| `c2_wall_tok_s` | wall | 32.86 ± 0.06 | 25.95 ± 0.31 | **1.2662×** | [1.2451, 1.2876] | 1.2519× | 0.0171 | `faster` |
-| `c4_wall_tok_s` | wall | 42.38 ± 0.08 | 32.30 ± 0.37 | **1.3124×** | [1.2692, 1.3572] | 1.2829× | 0.0345 | `faster` |
+| `prefill_8k` | prefill | 1048.46 ± 2.06 | 755.00 ± 5.41 | **1.3887×** | [1.3720, 1.4056] | 1.3774× | 0.0131 | `faster` |
+| `decode_8k` | decode | 38.68 ± 0.12 | 35.33 ± 0.18 | **1.0950×** | [1.0881, 1.1019] | 1.0903× | 0.0053 | `faster` |
+| `c1_decode` | decode | 32.12 ± 0.09 | 31.38 ± 0.29 | **1.0236×** | [0.9921, 1.0561] | 1.0021× | 0.0228 | `parity` |
+| `c2_decode` | decode | 57.90 ± 0.08 | 44.65 ± 1.70 | **1.2975×** | [1.2369, 1.3612] | 1.2560× | 0.0446 | `faster` |
+| `c4_decode` | decode | 90.65 ± 0.25 | 80.62 ± 3.19 | **1.1251×** | [1.0113, 1.2518] | 1.0465× | 0.0881 | `faster` |
+| `c1_wall_tok_s` | wall | 25.95 ± 0.05 | 22.04 ± 0.15 | **1.1773×** | [1.1530, 1.2022] | 1.1608× | 0.0173 | `faster` |
+| `c2_wall_tok_s` | wall | 40.57 ± 0.05 | 28.98 ± 0.74 | **1.4005×** | [1.3270, 1.4779] | 1.3502× | 0.0590 | `faster` |
+| `c4_wall_tok_s` | wall | 54.39 ± 0.08 | 40.31 ± 0.74 | **1.3496×** | [1.2849, 1.4176] | 1.3053× | 0.0525 | `faster` |
 
-Both `mtp-gemma-4-26b-a4b-it` and `mtp-gemma-4-31b-it` flip from `PerformanceStatus::kSlower` to `PerformanceStatus::kQualified` in `src/runtime/approvals.cc`.
+`mtp-gemma-4-31b-it` remains `PerformanceStatus::kQualified` (now with full 8-cell prefill + decode D-142 evidence), while `mtp-gemma-4-26b-a4b-it` is recorded honestly as `PerformanceStatus::kUnresolved` in `src/runtime/approvals.cc` pending resolution of its batch decode variance/regression at `b55b3c84`.

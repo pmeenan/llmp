@@ -2791,11 +2791,12 @@ constexpr std::array kApprovals{
              .max_context = kGemma412bContext,
              .max_slots = kGemma412bOwners,
              .performance = PerformanceStatus::kQualified},
-    // M3.7 W6 D-142 n=3 interleaved ABBA vs llama.cpp v1.0.0 (--spec-type draft-mtp
-    // --spec-draft-n-max 3) @ e3cce838 (docs/experiments/m37-roofline/mtp-gemma4-abba-qualify.md):
-    // QUALIFIED (6/6 faster, 0 failing, cache_n_violations=0; c1/c2/c4_decode
-    // 1.2325x/1.2421x/1.1900x, c1/c2/c4_wall_tok_s 1.3029x/1.3647x/1.3714x; c1 greedy_ok=true,
-    // diagnostic batched-MoE greedy_ok=false at C2/C4 non-blocking under D-085/D-142).
+    // M3.7 D-142 n=3 full 8-cell interleaved ABBA vs llama.cpp v1.0.0 (--spec-type draft-mtp
+    // --spec-draft-n-max 3) @ b55b3c84 (w40d-mtp-gemma4-abba3b on spark-b,
+    // docs/experiments/m37-roofline/mtp-gemma4-abba-qualify.md): NOT_QUALIFIED (kUnresolved;
+    // 4/8 faster, 1/8 parity, 3/8 unresolved, 0 slower, cache_n_violations=0: prefill_8k 1.5387x
+    // [1.5082, 1.5698] faster, decode_8k 1.2759x [1.2519, 1.3004] faster, c1/c2/c4_wall_tok_s
+    // 1.1157x/1.1860x/1.1087x; c1/c2/c4_decode 1.0379x/1.1156x/0.9660x unresolved).
     Approval{.name = "mtp-gemma-4-26b-a4b-it",
              .label = "Gemma26 assistant",
              .architecture = "gemma4-assistant",
@@ -2809,12 +2810,14 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .policy = ApprovedPolicy::kNone,
              .target = "gemma-4-26b-a4b-it-ud-q4_k_m",
-             .performance = PerformanceStatus::kQualified},
-    // M3.7 W6 D-142 n=3 interleaved ABBA vs llama.cpp v1.0.0 (--spec-type draft-mtp
-    // --spec-draft-n-max 3) @ e3cce838 (docs/experiments/m37-roofline/mtp-gemma4-abba-qualify.md):
-    // QUALIFIED (5/6 faster, 1/6 parity, 0 failing, greedy_ok=true, cache_n_violations=0;
-    // c1/c2/c4_decode 1.1167x/1.0610x/1.0507x [1sLB 1.0000x parity],
-    // c1/c2/c4_wall_tok_s 1.2515x/1.2662x/1.3124x).
+             .performance = PerformanceStatus::kUnresolved},
+    // M3.7 D-142 n=3 full 8-cell interleaved ABBA vs llama.cpp v1.0.0 (--spec-type draft-mtp
+    // --spec-draft-n-max 3) @ b55b3c84 (w40d-mtp-gemma4-abba3b on spark-b,
+    // docs/experiments/m37-roofline/mtp-gemma4-abba-qualify.md): QUALIFIED (7/8 faster,
+    // 1/8 parity, 0 failing, greedy_ok=true, cache_n_violations=0: prefill_8k 1.3887x
+    // [1.3720, 1.4056] faster, decode_8k 1.0950x [1.0881, 1.1019] faster, c1/c2/c4_decode
+    // 1.0236x [1sLB 1.0021x parity]/1.2975x/1.1251x, c1/c2/c4_wall_tok_s
+    // 1.1773x/1.4005x/1.3496x).
     Approval{.name = "mtp-gemma-4-31b-it",
              .label = "Gemma31 assistant",
              .architecture = "gemma4-assistant",
@@ -3614,14 +3617,17 @@ constexpr std::array kApprovals{
     // Re-imported self-contained (SelfArt, 2026-11-16), its model type the
     // checkpoint's own (`qwen4_exp`, a dialect of this mapping); its payload
     // byte for byte the earlier import's.
-    // Official M3.7 D-142 n=3 swap ABBA vs TensorFold 0.6.6 (cb2ebf0) on freshly
-    // rebooted spark-b (mlx-qual-17accddb-abba3 @ 17accddb, --unique-prompts,
-    // --equiv-bound 0.01, cache_n_violations=0 on both engines, 63-78 W clean):
-    // QUALIFIED (6 faster, 2 parity, 0 slower, 0 unresolved; all 8 cells > 1.03x,
-    // 3/3 blocks > 1.00x on every cell): prefill_8k 1.0349x (2930.6 vs 2829.8,
-    // parity), decode_8k 1.1439x (43.71 vs 38.21), c1_decode 1.1306x (43.78 vs
-    // 38.72), c2_decode 1.1628x (67.16 vs 57.76), c4_decode 1.0527x (88.92 vs
-    // 84.60, parity), c1/c2/c4_wall 1.1165x/1.1226x/1.0684x (70.68 vs 66.20).
+    // Official M3.7 D-142 n=3 swap ABBA vs TensorFold 0.6.6 (cb2ebf0) on spark-b
+    // (w40d-q38mlx-abba3c @ b55b3c84, shared paired --unique-prompts
+    // prompt_schedule=shared_paired_v1, --equiv-bound 0.01, greedy_ok=true,
+    // cache_n_violations=0 on both engines, 56-71 W clean):
+    // QUALIFIED (7 faster, 1 parity, 0 slower, 0 unresolved; all 8 cells > 1.07x):
+    // prefill_8k 1.0772x (3059.06 vs 2837.91, [1.0075, 1.1517], faster),
+    // decode_8k 1.1589x (42.88 vs 36.98), c1_decode 1.1492x (43.79 vs 38.10),
+    // c2_decode 1.2023x (66.75 vs 55.53), c4_decode 1.0852x (88.97 vs 82.08,
+    // [0.9953, 1.1832], parity), c1/c2/c4_wall 1.1386x/1.1615x/1.0918x.
+    // Quality re-verified at b55b3c84 (w40d-q38mlx-qprobe vs TensorFold 0.6.6):
+    // prefill PPL=4.1761 (NLL=1.429369) and verbatim chat match.
     Approval{.name = "qwen3.8-flash-next-mlx",
              .label = "Qwen3.8 MLX",
              .architecture = "qwen4exp",

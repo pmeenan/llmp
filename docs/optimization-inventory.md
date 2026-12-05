@@ -2255,7 +2255,7 @@ assignments allow (empty ones cost a few launches). Details: [D2f-2e](experiment
 
 ## M3.7 Hardware-Roofline Optimizations (2026-12-01 – 2026-12-04)
 
-Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](experiments/m35-perf-audit/gb10-roofline-baseline-2026-11-28.md)), the SM functional-unit overlap audit ([gb10-sm-unit-overlap-m37-2026-11-29.md](experiments/m35-perf-audit/gb10-sm-unit-overlap-m37-2026-11-29.md)), and the `ncu` SM pipe-overlap audit ([ncu-sm-pipe-overlap-audit.md](experiments/m37-roofline/ncu-sm-pipe-overlap-audit.md)), M3.7 closed at `HEAD = 6a670582` with **101/101 `kQualified`** (`0 kSlower`, `0 kUnmeasured`) across all four `src/runtime/approvals.cc` tables and audited rooflines across GB10 (`sm_121a`), RTX 3080 Ti (`sm_86`), and RTX 4080 Super (`sm_89`).
+Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](experiments/m35-perf-audit/gb10-roofline-baseline-2026-11-28.md)), the SM functional-unit overlap audit ([gb10-sm-unit-overlap-m37-2026-11-29.md](experiments/m35-perf-audit/gb10-sm-unit-overlap-m37-2026-11-29.md)), and the `ncu` SM pipe-overlap audit ([ncu-sm-pipe-overlap-audit.md](experiments/m37-roofline/ncu-sm-pipe-overlap-audit.md)), M3.7 reached **100/101 `kQualified`** (`1 kUnresolved`: `mtp-gemma-4-26b-a4b-it`, `0 kSlower`, `0 kUnmeasured`) across all four `src/runtime/approvals.cc` tables and audited rooflines across GB10 (`sm_121a`), RTX 3080 Ti (`sm_86`), and RTX 4080 Super (`sm_89`).
 
 ### Measured GB10 Wins (Waves 1–23, 2026-12-01 – 2026-12-02)
 
@@ -2289,7 +2289,7 @@ Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](exp
 | `7fc8fe00` | W1/W5 | `GdnChunkedKernel` coalesced gated-norm epilogue via `o_smem`, L2 `state_out` staging, precomputed `gam`/`dlast`, on-the-fly `Split()` (255→238 regs); `HcLoadInject4`/`HcMixBf16` fast paths | `chunk_gate` microbench **`-9.1%`** (`1.977->1.797 ms`); `prefill_8k`: `qwen3.8-flash-next-mlx` `+0.72%`, `qwen3.8-27b-nvfp4` `+0.86%` |
 | `b30c60c0` | W1/W4 | Custom Blackwell `sm_121a` `cp.async` INT8 MMA kernels for `Q4_K` & `Q8_0` | Microbench vs GGML `mul_mat_q`: `Q4_K` up/down `+32.3%–45.6%`, `Q8_0` `+18.4%–24.6%`; `prefill_8k`: `qwen3.8-27b-q4_k_m` **`+8.8%`** (`1196.8->1301.7`), `glm-4.7-flash-q4_k_m` **`+4.4%`** (`3159.8->3299.4`), `gemma-4-12b-it-q8_0` **`+1.9%`** (`2486.3->2535.2`) |
 | `3f65dfa5` | W1/W4 | Fuse MXFP8 MoE experts (`llmp.mxfp8.moe.experts`, 6-kernel prefill & fused GEMV decode) + import-time `kGateUp` scale-atoms relayout (`kInkling2MiniRelayouts` 88→96) | `inkling-2-mini`: `prefill_8k` **`+2.51%`** (`3408.5->3494.1 tok/s`), `decode_8k` `+0.90%`, `c1/c2/c4_wall` `+0.57%–0.85%` |
-| `e3cce838` | W3/W6 | Scope Q8_0 8-row I16/vector override to `Phase::kScore`, cap `ffn.moe` parallel-branch overlap at `rows <= 4`, remove dead `MmvqPreparedExtended`, lift stale `qwen4exp` MTP wave caps | `mtp-gemma-4-26b-a4b-it` C2 **`+88.4%`** (**`QUALIFIED`** `6/6 faster` `1.190–1.371×`), `mtp-gemma-4-31b-it` C4 **`+3.99%`** (**`QUALIFIED`** `5 faster`/`1 parity` `1.051–1.312×`), `qwen3.8-flash-next-modelopt-mtp-mia47172` C2 `+3.21%` / C4 **`+7.67%`** |
+| `e3cce838` | W3/W6 | Scope Q8_0 8-row I16/vector override to `Phase::kScore`, cap `ffn.moe` parallel-branch overlap at `rows <= 4`, remove dead `MmvqPreparedExtended`, lift stale `qwen4exp` MTP wave caps | `mtp-gemma-4-26b-a4b-it` C2 **`+88.4%`** (6-cell decode screen `6/6 faster`; full 8-cell ABBA `w40d-mtp-gemma4-abba3b`: `prefill_8k 1.5387×`, `decode_8k 1.2759×`, `kUnresolved` on C1/C2/C4 decode), `mtp-gemma-4-31b-it` C4 **`+3.99%`** (full 8-cell ABBA **`QUALIFIED`** `7/8 faster`, `1/8 parity`), `qwen3.8-flash-next-modelopt-mtp-mia47172` C2 `+3.21%` / C4 **`+7.67%`** |
 | `d05af4b7` | W1/W6 | State-aware `RowTableFitsResident` + 512 MiB PLE cache + resident `side.ngram`, `qwen4exp` default `.prefill_rows` 4096→8192, `HcMixBf16Kernel` rounded-only path (skips 2.08 GB dead MXFP8 writes/8K prefill), stage-local `RunChainedDraft` guard | `qwen3.8-flash-next-mlx` `prefill_8k` **`+17.5%`** mean (`2011->2364 tok/s`, peak `2438 tok/s` = `+21.2%`, GPU util `77%->90%`) |
 
 ### Measured Negative Findings & Rejected Directions (M3.7)
@@ -2302,7 +2302,7 @@ Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](exp
 6. **D-126 `bf16_rows` on `qwen3.8-flash-next-mlx` (evaluated in `7fc8fe00`):** Measured `mean_abs_dnll = 0.116` (`3.3×` over F12 bound); rejected and not applied.
 7. **`PairListJ=128` (1 CTA/SM) for GGUF Q8_1 MoE pairs (evaluated in `0abdf4af`):** Regressed `-0.7%` to `-2.1%` on GB10 ABBA vs `PairListJ=64` (2 CTAs/SM); kept `PairListJ=64`.
 
-### M3.7 Final Roofline & Self-Tuning Summary (`HEAD = 6a670582`, 2026-12-04)
+### M3.7 Final Roofline & Self-Tuning Summary (2026-12-04)
 
 #### Measured Hardware Ceilings & Final Rooflines Across All 3 NVIDIA Architectures
 
@@ -2314,14 +2314,14 @@ Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](exp
     - `gemma-4-26b-a4b-nvfp4`: **`+7.30%`** PF2K / **`+6.25%`** PF8K
     - `qwen3.8-flash-next-ud-iq3xxs`: **`+6.72%`** PF2K / **`+10.34%`** C4
     - `qwen3.8-flash-next-modelopt`: **`+6.10%`** PF8K
-    - `qwen3.8-flash-next-mlx`: **`101/101 kQualified`** (`0 kSlower`, `0 kUnmeasured`)
+    - `qwen3.8-flash-next-mlx`: **`QUALIFIED`** in paired `n=3` ABBA (`PF8K 1.0772×`, `DEC8K 1.1589×`, `PPL 4.1761`; fleet total **`100/101 kQualified`**, `1 kUnresolved`, `0 kSlower`, `0 kUnmeasured`)
     - `inkling-2-mini`: **`+3.52%`** PF8K
     - `FA2 K128w`: **35/35** wins + analytical position masks + half-width `F16 Q` / `BF16 O`
     - `GdnChunkedKernel` & `SsmChunkedKernel`: zero-spill `TileMt`/`TileNp` (`0` local stack spills)
   - Round 16 audit confirmed genuine diminishing returns (`< ~1–2%` remaining recoverable headroom) with `0` production PDL violations across `13,617` functions.
 
-- **RTX 3080 Ti (`sm_86` — `849.74 GB/s` pure read):**
-  - **Final 6-model scorecard:**
+- **RTX 3080 Ti (`sm_86` — `849.74 GB/s` pure read, 12 GB VRAM):**
+  - **Final 6-model fitting-format scorecard (`MLX`, `GGUF`, `AWQ`, `NVFP4`, `GPTQ`, `FP8`; `EXL3`/`MXFP8`/large-MoE rooflines measured on GB10):** `C1` decode reaches `80.0%–85.1%` of pure-read BW (GDDR6X launch/reduction & software-FP4 floor):
 
 | Model | Prefill (`PF2048`) | Decode `C1` | Decode `C4` | Notes |
 | --- | --- | --- | --- | --- |
@@ -2332,11 +2332,11 @@ Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](exp
 | `mistral-7b-gptq` | **`3,892 tok/s`** | — | **`503.9 tok/s`** | GPTQ fast path |
 | `qwen35-4b-fp8` | **`5,358 tok/s`** | — | **`387.1 tok/s`** | FP8 fast path |
 
-- **RTX 4080 Super (`sm_89` — `714.29 GB/s` pure read):**
+- **RTX 4080 Super (`sm_89` — `714.29 GB/s` pure read, 16 GB VRAM):**
   - **Blind Step 1 → Step 2 → Step 3 progression:**
     - **Step 1 → Step 2:** Core capability-driven auto-adaptation brought `sm_89` online without SKU hardcoding.
     - **Step 3:** Added `kHwFp8` non-TMA FP8 `m16n8k32` (**`+29.0%`** `PF2048`), GPTQ/NVFP4 GLU fusion, `q8_0` KV (**`+31.4%`** `PF2048`, beating `f16` KV by **`+4.4%`**), and `fp8` KV (**`+52.36%`** `DEC8K C1`).
-  - **Final 6-model scorecard:**
+  - **Final 6-model fitting-format scorecard (`FP8`, `NVFP4`, `AWQ`, `GPTQ`, `MLX`, `GGUF`):**
 
 | Model | Prefill (`PF2048`) | Decode `C1` | Decode `C2` | Decode `C4` |
 | --- | --- | --- | --- | --- |
@@ -2349,8 +2349,8 @@ Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](exp
 
 #### Cross-Platform Capability-Gated Dispatch
 
-- All kernel selection, tile sizing, and fallback gating now flow through queried `execution::Feature` / `DeviceCapabilities` flags rather than hardcoded architecture numbers or SKU whitelists outside the single central capability probe.
-- Guarded permanently by the `(rung, priority)` monotonicity unit test and the `ARCH_GATING` lint rule in `tools/llmp_boundaries.py`.
+- Planner, selection, and capability dispatch flow through queried `execution::Feature` / `DeviceCapabilities` flags rather than hardcoded architecture numbers or SKU whitelists outside the central capability probe.
+- Guarded permanently by the `(rung, priority)` monotonicity unit test and the `ARCH_GATING` lint rule in `tools/llmp_boundaries.py` (which enforces a strict downward-ratcheting `ARCH_GATING_ALLOWLIST` over remaining legacy launch-site guards in `sm86_kernels.cu`, `ggml/`, and `exl3/`, preventing any new runtime arch gating).
 
 #### Adaptive Lossless Speculative Decoding & Unified Live Self-Tuning
 

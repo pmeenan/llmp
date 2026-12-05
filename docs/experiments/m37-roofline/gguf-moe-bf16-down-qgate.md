@@ -4,7 +4,7 @@
 # Wave 37C: GGUF INT8 MMA MoE `BF16` Down Output Quality & Speed Gate
 
 ## Scope
-- `product.selected_bf16_result` (`NumericalChange::kBf16ProductInputAndResult`) for GGUF INT8 MMA routed-MoE down projections (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`) emitting `GGML_TYPE_BF16` directly into `MoeCombineKernel` (`bf16_moe_down`).
+- `product.selected_bf16_result` (`NumericalChange::kBf16ProductInputAndResult`) for GGUF INT8 MMA routed-MoE down projections with executed down-result evidence (`Q4_K`, `Q6_K`, `IQ4_NL`) emitting `GGML_TYPE_BF16` directly into `MoeCombineKernel` (`bf16_moe_down`). Other INT8 MMA encodings (`Q2_K`, `Q3_K`, `Q5_K`, `Q8_0`, `IQ4_XS`) remain ungranted pending executed down-result accuracy evidence.
 - Combined with single-launch fused `Q4_K`/`Q8_0`/`Q5_K`/`Q6_K`/`Q2_K`/`Q3_K`/`IQ4_XS`/`IQ4_NL` `MulMatIdGlu -> Q8_1_MMQ` epilogue and `ne[0] % 128 == 0` unlock for `MulMatIdQCompactPrequantFits` (`QK = 32` down weights such as `IQ4_NL` at `F = 640`).
 
 ## Unit & Kernel Audits (`spark-b`, NVIDIA GB10 `sm_121a`)
