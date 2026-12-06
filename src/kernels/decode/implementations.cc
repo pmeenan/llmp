@@ -335,8 +335,6 @@ bool AcceptsDequantGemmFp8W8A8(const execution::CapabilityQuery& q) {
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
     return false;
   if (q.k != 0U && (q.k & 127U) != 0U) return false;
-  const auto* x = Operand(q, 1);
-  if (x != nullptr && x->encoding == Encoding::kBF16) return false;
   const auto* w = Operand(q, 0);
   return w != nullptr && w->params.fp8_inputs && (w->ne[0] == 0U || (w->ne[0] & 127U) == 0U);
 }
@@ -409,8 +407,6 @@ bool AcceptsDequantGemmGluFp8W8A8(const execution::CapabilityQuery& q) {
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
     return false;
   if (q.k != 0U && (q.k & 127U) != 0U) return false;
-  const auto* x = Operand(q, 2);
-  if (x != nullptr && x->encoding == Encoding::kBF16) return false;
   const auto* gate = Operand(q, 0);
   const auto* up = Operand(q, 1);
   return gate != nullptr && up != nullptr && gate->params.fp8_inputs && up->params.fp8_inputs &&

@@ -1008,11 +1008,17 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<GluGeometry>(&geometry_);
         g && g->tmpl == Template::kDequantGemmGlu) {
       const auto gd = DecoderOf(g->gate.format);
+      if (gd == DecoderId::kFp8ScaledSplit) {
+        if (g->require_fp8_inputs) {
+          const std::uint64_t q_bytes = (((g->rows * g->k) + 255U) / 256U) * 256U;
+          const std::uint64_t sc_bytes = g->rows * (g->k >> 7U) * sizeof(float);
+          return q_bytes + sc_bytes;
+        }
+        if (g->x_type == StorageType::kBF16) return 0U;
+        return (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
+      }
       if (g->x_type == StorageType::kBF16) return 0U;
       const std::uint64_t f16_bytes = (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
-      if (gd == DecoderId::kFp8ScaledSplit) {
-        return f16_bytes;
-      }
       if (gd == DecoderId::kAffinePermuted) {
         return 2U * f16_bytes;
       }
@@ -1029,6 +1035,11 @@ class Call final : public SelectedCall {
         g && g->tmpl == Template::kDequantGemm) {
       const auto wd = DecoderOf(g->weight.format);
       if (wd == DecoderId::kFp8ScaledSplit) {
+        if (g->require_fp8_inputs) {
+          const std::uint64_t q_bytes = (((g->rows * g->k) + 255U) / 256U) * 256U;
+          const std::uint64_t sc_bytes = g->rows * (g->k >> 7U) * sizeof(float);
+          return q_bytes + sc_bytes;
+        }
         if (g->x_type == StorageType::kBF16) return 0U;
         return (((g->rows * g->k * 2U) + 255U) / 256U) * 256U;
       }

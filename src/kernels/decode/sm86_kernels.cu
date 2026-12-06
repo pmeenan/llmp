@@ -2047,34 +2047,60 @@ __device__ __forceinline__ void Fp8LdMatrix4(std::uint32_t (&r)[4], const void* 
   b1 = E4m3PairToF16Raw(p1);
 }
 
-// Exact E4M3FN quad -> packed BF16x2 (no 256x scale fold; exact for all 256 byte
-// values including zeros, subnormals, normals, and NaN).
-__device__ __forceinline__ void E4m3QuadToBf16Raw(std::uint32_t p0, std::uint32_t p1,
-                                                  std::uint32_t& b0, std::uint32_t& b1) {
+// Split FP32 weight scale into an exact power-of-two factor (pre-scaled by
+// kE4m3ScaleFix for pre-Ada E4M3->FP16 decode) and a signed mantissa factor:
+//   sc * scale_fix == pow2_fix * mant.
+// Clamping p_exp to [-117, 119] guarantees every E4M3FN value in [2^-9, 448]
+// multiplied by 2^p_exp stays a finite normal BF16 in [2^-126, 1.75 * 2^127]
+// (zero weight rounding loss, zero overflow/subnormal flush), while folding any
+// residual exponent into mant for FP32 application after accumulation.
+__device__ __forceinline__ void SplitFp8Scale(float sc, float scale_fix, float& pow2_fix,
+                                              float& mant) {
+  if (sc == 0.0f) {
+    pow2_fix = 0.0f;
+    mant = 0.0f;
+    return;
+  }
+  if (!isfinite(sc)) {
+    pow2_fix = scale_fix;
+    mant = sc;
+    return;
+  }
+  int exp = 0;
+  const float m = frexpf(sc, &exp);
+  // BF16 normal exponents span [-126, 127]; E4M3FN non-zero magnitudes span
+  // [2^-9, 1.75 * 2^8]. Keep e4m3 * 2^p_exp strictly inside normal BF16.
+  constexpr int kBf16MaxExp = 127;
+  constexpr int kMinSafeExp = -(kBf16MaxExp - 1) + 9;
+  constexpr int kMaxSafeExp = kBf16MaxExp - 8;
+  const int p_exp = exp < kMinSafeExp ? kMinSafeExp : (exp > kMaxSafeExp ? kMaxSafeExp : exp);
+  pow2_fix = ldexpf(scale_fix, p_exp);
+  mant = ldexpf(m, exp - p_exp);
+}
+
+// Exact E4M3FN quad -> scaled packed BF16x2. On < sm_89, E4m3QuadToF16Raw emits
+// e4m3 / 256, so callers pre-multiply `scale` by kE4m3ScaleFix (256.0f on
+// < sm_89, 1.0f on >= sm_89) once per row/block outside the inner K loop.
+__device__ __forceinline__ void E4m3QuadToBf16Scaled(std::uint32_t p0, std::uint32_t p1,
+                                                     float scale, std::uint32_t& b0,
+                                                     std::uint32_t& b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   std::uint32_t h0_u = 0U;
   std::uint32_t h1_u = 0U;
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0_u) : "h"(static_cast<std::uint16_t>(p0)));
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1_u) : "h"(static_cast<std::uint16_t>(p1)));
-  __half2 h0, h1;
-  std::memcpy(&h0, &h0_u, sizeof(h0));
-  std::memcpy(&h1, &h1_u, sizeof(h1));
-  const float2 f0 = __half22float2(h0);
-  const float2 f1 = __half22float2(h1);
-  b0 = NvBf16Pack2(f0.x, f0.y);
-  b1 = NvBf16Pack2(f1.x, f1.y);
 #else
   std::uint32_t h0_u = 0U;
   std::uint32_t h1_u = 0U;
   E4m3QuadToF16Raw(p0, p1, h0_u, h1_u);
+#endif
   __half2 h0, h1;
   std::memcpy(&h0, &h0_u, sizeof(h0));
   std::memcpy(&h1, &h1_u, sizeof(h1));
   const float2 f0 = __half22float2(h0);
   const float2 f1 = __half22float2(h1);
-  b0 = NvBf16Pack2(f0.x * 256.0f, f0.y * 256.0f);
-  b1 = NvBf16Pack2(f1.x * 256.0f, f1.y * 256.0f);
-#endif
+  b0 = NvBf16Pack2(f0.x * scale, f0.y * scale);
+  b1 = NvBf16Pack2(f1.x * scale, f1.y * scale);
 }
 #endif
 
@@ -2397,6 +2423,11 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kBM == 64 ? 2 : 1)
   const std::uint32_t acol_f32 = (tid & 15U) * 4U;
   const std::uint32_t sub4 = (tid & 1U) * 4U;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  constexpr float kE4m3ScaleFix = 1.0f;
+#else
+  constexpr float kE4m3ScaleFix = 256.0f;
+#endif
   const std::uint32_t row_b_base = (wn * 32U) + g;
   const std::uint32_t a_row_base = (wm * static_cast<std::uint32_t>(kBM / 2)) + (lane & 15U);
   const std::uint32_t lane_c8 = lane >> 4U;
@@ -2486,6 +2517,25 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kBM == 64 ? 2 : 1)
         for (int l = 0; l < 4; ++l) blk[mt][nt][l] = 0.0f;
   }
 
+  float w_pow2[kNt];
+  if constexpr (kPerTensor) {
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
+      const std::uint32_t bn = n0 + row_b_base + (static_cast<std::uint32_t>(nt) * 8U);
+      float sc = 0.0f;
+      if (bn < a.outputs) {
+        const std::uint32_t b_row = a.first + bn;
+        const std::uint32_t proj = b_row < per_projection ? 0U : (b_row / per_projection);
+        sc = __ldg(reinterpret_cast<const float*>(w.scales) + proj) * RowScale(w, b_row);
+      }
+      float unused_mant = 0.0f;
+      SplitFp8Scale(sc, kE4m3ScaleFix, w_pow2[nt], unused_mant);
+    }
+  } else {
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) w_pow2[nt] = 0.0f;
+  }
+
   if (steps > 0U) {
     issue_b(0U, 0);
     float4 v0[kARows];
@@ -2506,6 +2556,17 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kBM == 64 ? 2 : 1)
     const int cur = static_cast<int>(st & 1U);
     const __nv_bfloat16* const a_cur = as_stage(cur);
     const std::uint8_t* const bc_cur = bc_stage(cur);
+    if constexpr (!kPerTensor) {
+      if ((st & 1U) == 0U) {
+        const float* const sc_cur = sc_stage(cur);
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          float unused_mant = 0.0f;
+          SplitFp8Scale(sc_cur[row_b_base + (static_cast<std::uint32_t>(nt) * 8U)], kE4m3ScaleFix,
+                        w_pow2[nt], unused_mant);
+        }
+      }
+    }
 
 #pragma unroll
     for (int kk = 0; kk < kFp8PipeBK; kk += 16) {
@@ -2522,7 +2583,7 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kBM == 64 ? 2 : 1)
         const std::uint8_t* const bp = bc_cur + (rb * kFp8PipeBK) + (swz_c16 * 16U) + (q * 2U);
         const std::uint32_t p0 = *reinterpret_cast<const std::uint16_t*>(bp);
         const std::uint32_t p1 = *reinterpret_cast<const std::uint16_t*>(bp + 8U);
-        E4m3QuadToBf16Raw(p0, p1, b0[nt], b1[nt]);
+        E4m3QuadToBf16Scaled(p0, p1, w_pow2[nt], b0[nt], b1[nt]);
       }
 #pragma unroll
       for (int mt = 0; mt < kMt; ++mt) {
@@ -2550,12 +2611,15 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kBM == 64 ? 2 : 1)
         for (int nt = 0; nt < kNt; ++nt) {
           const std::uint32_t c_loc = (wn * 32U) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
           const float2 bsc = *reinterpret_cast<const float2*>(sc_cur + c_loc);
+          float unused_p0 = 0.0f, unused_p1 = 0.0f, m0_s = 0.0f, m1_s = 0.0f;
+          SplitFp8Scale(bsc.x, kE4m3ScaleFix, unused_p0, m0_s);
+          SplitFp8Scale(bsc.y, kE4m3ScaleFix, unused_p1, m1_s);
 #pragma unroll
           for (int mt = 0; mt < kMt; ++mt) {
-            c[mt][nt][0] = fmaf(blk[mt][nt][0], bsc.x, c[mt][nt][0]);
-            c[mt][nt][1] = fmaf(blk[mt][nt][1], bsc.y, c[mt][nt][1]);
-            c[mt][nt][2] = fmaf(blk[mt][nt][2], bsc.x, c[mt][nt][2]);
-            c[mt][nt][3] = fmaf(blk[mt][nt][3], bsc.y, c[mt][nt][3]);
+            c[mt][nt][0] = fmaf(blk[mt][nt][0], m0_s, c[mt][nt][0]);
+            c[mt][nt][1] = fmaf(blk[mt][nt][1], m1_s, c[mt][nt][1]);
+            c[mt][nt][2] = fmaf(blk[mt][nt][2], m0_s, c[mt][nt][2]);
+            c[mt][nt][3] = fmaf(blk[mt][nt][3], m1_s, c[mt][nt][3]);
             blk[mt][nt][0] = 0.0f;
             blk[mt][nt][1] = 0.0f;
             blk[mt][nt][2] = 0.0f;
@@ -2590,12 +2654,16 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kBM == 64 ? 2 : 1)
       if (col < a.outputs) {
         const std::uint32_t r = a.first + col;
         const std::uint32_t proj = r < per_projection ? 0U : (r / per_projection);
-        s0 = __ldg(reinterpret_cast<const float*>(w.scales) + proj) * RowScale(w, r);
+        float unused_p = 0.0f;
+        SplitFp8Scale(__ldg(reinterpret_cast<const float*>(w.scales) + proj) * RowScale(w, r),
+                      kE4m3ScaleFix, unused_p, s0);
       }
       if (col + 1U < a.outputs) {
         const std::uint32_t r = a.first + col + 1U;
         const std::uint32_t proj = r < per_projection ? 0U : (r / per_projection);
-        s1 = __ldg(reinterpret_cast<const float*>(w.scales) + proj) * RowScale(w, r);
+        float unused_p = 0.0f;
+        SplitFp8Scale(__ldg(reinterpret_cast<const float*>(w.scales) + proj) * RowScale(w, r),
+                      kE4m3ScaleFix, unused_p, s1);
       }
     }
 #pragma unroll
@@ -2749,6 +2817,11 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kBM == 64 ? 2 : 1)
       a_bf16 + (static_cast<std::uint64_t>(m0 + arow0) * a_stride) + (acol8 * 8U);
   const std::uint64_t a_stride32 = static_cast<std::uint64_t>(32U) * a_stride;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  constexpr float kE4m3ScaleFix = 1.0f;
+#else
+  constexpr float kE4m3ScaleFix = 256.0f;
+#endif
   const std::uint32_t row_b_base = (wn * 32U) + g;
   const std::uint32_t a_row_base = (wm * static_cast<std::uint32_t>(kBM / 2)) + (lane & 15U);
   const std::uint32_t lane_c8 = lane >> 4U;
@@ -2832,6 +2905,25 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kBM == 64 ? 2 : 1)
         for (int l = 0; l < 4; ++l) blk[mt][nt][l] = 0.0f;
   }
 
+  float w_pow2[kNt];
+  if constexpr (kPerTensor) {
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
+      const std::uint32_t bn = n0 + row_b_base + (static_cast<std::uint32_t>(nt) * 8U);
+      float sc = 0.0f;
+      if (bn < a.outputs) {
+        const std::uint32_t b_row = a.first + bn;
+        const std::uint32_t proj = b_row < per_projection ? 0U : (b_row / per_projection);
+        sc = __ldg(reinterpret_cast<const float*>(w.scales) + proj) * RowScale(w, b_row);
+      }
+      float unused_mant = 0.0f;
+      SplitFp8Scale(sc, kE4m3ScaleFix, w_pow2[nt], unused_mant);
+    }
+  } else {
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) w_pow2[nt] = 0.0f;
+  }
+
 #pragma unroll
   for (int s = 0; s < kStages - 1; ++s) {
     if (static_cast<std::uint32_t>(s) < steps) {
@@ -2854,6 +2946,17 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kBM == 64 ? 2 : 1)
     const int cur = static_cast<int>(st % static_cast<std::uint32_t>(kStages));
     const __nv_bfloat16* const a_cur = as_stage(cur);
     const std::uint8_t* const bc_cur = bc_stage(cur);
+    if constexpr (!kPerTensor) {
+      if ((st & 1U) == 0U) {
+        const float* const sc_cur = sc_stage(cur);
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          float unused_mant = 0.0f;
+          SplitFp8Scale(sc_cur[row_b_base + (static_cast<std::uint32_t>(nt) * 8U)], kE4m3ScaleFix,
+                        w_pow2[nt], unused_mant);
+        }
+      }
+    }
 
 #pragma unroll
     for (int kk = 0; kk < kFp8PipeBK; kk += 16) {
@@ -2870,7 +2973,7 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kBM == 64 ? 2 : 1)
         const std::uint8_t* const bp = bc_cur + (rb * kFp8PipeBK) + (swz_c16 * 16U) + (q * 2U);
         const std::uint32_t p0 = *reinterpret_cast<const std::uint16_t*>(bp);
         const std::uint32_t p1 = *reinterpret_cast<const std::uint16_t*>(bp + 8U);
-        E4m3QuadToBf16Raw(p0, p1, b0[nt], b1[nt]);
+        E4m3QuadToBf16Scaled(p0, p1, w_pow2[nt], b0[nt], b1[nt]);
       }
 #pragma unroll
       for (int mt = 0; mt < kMt; ++mt) {
@@ -2898,12 +3001,15 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kBM == 64 ? 2 : 1)
         for (int nt = 0; nt < kNt; ++nt) {
           const std::uint32_t c_loc = (wn * 32U) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
           const float2 bsc = *reinterpret_cast<const float2*>(sc_cur + c_loc);
+          float unused_p0 = 0.0f, unused_p1 = 0.0f, m0_s = 0.0f, m1_s = 0.0f;
+          SplitFp8Scale(bsc.x, kE4m3ScaleFix, unused_p0, m0_s);
+          SplitFp8Scale(bsc.y, kE4m3ScaleFix, unused_p1, m1_s);
 #pragma unroll
           for (int mt = 0; mt < kMt; ++mt) {
-            c[mt][nt][0] = fmaf(blk[mt][nt][0], bsc.x, c[mt][nt][0]);
-            c[mt][nt][1] = fmaf(blk[mt][nt][1], bsc.y, c[mt][nt][1]);
-            c[mt][nt][2] = fmaf(blk[mt][nt][2], bsc.x, c[mt][nt][2]);
-            c[mt][nt][3] = fmaf(blk[mt][nt][3], bsc.y, c[mt][nt][3]);
+            c[mt][nt][0] = fmaf(blk[mt][nt][0], m0_s, c[mt][nt][0]);
+            c[mt][nt][1] = fmaf(blk[mt][nt][1], m1_s, c[mt][nt][1]);
+            c[mt][nt][2] = fmaf(blk[mt][nt][2], m0_s, c[mt][nt][2]);
+            c[mt][nt][3] = fmaf(blk[mt][nt][3], m1_s, c[mt][nt][3]);
             blk[mt][nt][0] = 0.0f;
             blk[mt][nt][1] = 0.0f;
             blk[mt][nt][2] = 0.0f;
@@ -2935,12 +3041,16 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kBM == 64 ? 2 : 1)
       if (col < a.outputs) {
         const std::uint32_t r = a.first + col;
         const std::uint32_t proj = r < per_projection ? 0U : (r / per_projection);
-        s0 = __ldg(reinterpret_cast<const float*>(w.scales) + proj) * RowScale(w, r);
+        float unused_p = 0.0f;
+        SplitFp8Scale(__ldg(reinterpret_cast<const float*>(w.scales) + proj) * RowScale(w, r),
+                      kE4m3ScaleFix, unused_p, s0);
       }
       if (col + 1U < a.outputs) {
         const std::uint32_t r = a.first + col + 1U;
         const std::uint32_t proj = r < per_projection ? 0U : (r / per_projection);
-        s1 = __ldg(reinterpret_cast<const float*>(w.scales) + proj) * RowScale(w, r);
+        float unused_p = 0.0f;
+        SplitFp8Scale(__ldg(reinterpret_cast<const float*>(w.scales) + proj) * RowScale(w, r),
+                      kE4m3ScaleFix, unused_p, s1);
       }
     }
 #pragma unroll
@@ -3072,6 +3182,11 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kStages == 2 ? 2 : 1)
       a_bf16 + (static_cast<std::uint64_t>(m0 + arow0) * a_stride) + (acol8 * 8U);
   const std::uint64_t a_stride32 = static_cast<std::uint64_t>(32U) * a_stride;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  constexpr float kE4m3ScaleFix = 1.0f;
+#else
+  constexpr float kE4m3ScaleFix = 256.0f;
+#endif
   const std::uint32_t row_b_base = (wn * 16U) + g;
   const std::uint32_t a_row_base = (wm * 32U) + (lane & 15U);
   const std::uint32_t lane_c8 = lane >> 4U;
@@ -3168,6 +3283,34 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kStages == 2 ? 2 : 1)
       }
   }
 
+  float wg_pow2[kNt];
+  float wu_pow2[kNt];
+  if constexpr (kPerTensor) {
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
+      const std::uint32_t bn = n0 + row_b_base + (static_cast<std::uint32_t>(nt) * 8U);
+      float sg = 0.0f;
+      float su = 0.0f;
+      if (bn < a.outputs) {
+        const std::uint32_t rg = a.first + bn;
+        const std::uint32_t ru = a.first2 + bn;
+        const std::uint32_t pg = rg < per_projection ? 0U : (rg / per_projection);
+        const std::uint32_t pu = ru < per_projection ? 0U : (ru / per_projection);
+        sg = __ldg(reinterpret_cast<const float*>(a.w.scales) + pg) * RowScale(a.w, rg);
+        su = __ldg(reinterpret_cast<const float*>(a.w2.scales) + pu) * RowScale(a.w2, ru);
+      }
+      float unused_mg = 0.0f, unused_mu = 0.0f;
+      SplitFp8Scale(sg, kE4m3ScaleFix, wg_pow2[nt], unused_mg);
+      SplitFp8Scale(su, kE4m3ScaleFix, wu_pow2[nt], unused_mu);
+    }
+  } else {
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
+      wg_pow2[nt] = 0.0f;
+      wu_pow2[nt] = 0.0f;
+    }
+  }
+
 #pragma unroll
   for (int s = 0; s < kStages - 1; ++s) {
     if (static_cast<std::uint32_t>(s) < steps) {
@@ -3191,6 +3334,19 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kStages == 2 ? 2 : 1)
     const __nv_bfloat16* const a_cur = as_stage(cur);
     const std::uint8_t* const bg_cur = bg_stage(cur);
     const std::uint8_t* const bu_cur = bu_stage(cur);
+    if constexpr (!kPerTensor) {
+      if ((st & 1U) == 0U) {
+        const float* const scg_cur = scg_stage(cur);
+        const float* const scu_cur = scu_stage(cur);
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          const std::uint32_t rb = row_b_base + (static_cast<std::uint32_t>(nt) * 8U);
+          float unused_mg = 0.0f, unused_mu = 0.0f;
+          SplitFp8Scale(scg_cur[rb], kE4m3ScaleFix, wg_pow2[nt], unused_mg);
+          SplitFp8Scale(scu_cur[rb], kE4m3ScaleFix, wu_pow2[nt], unused_mu);
+        }
+      }
+    }
 
 #pragma unroll
     for (int kk = 0; kk < kFp8PipeBK; kk += 16) {
@@ -3205,12 +3361,12 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kStages == 2 ? 2 : 1)
         const std::uint32_t rb = row_b_base + (static_cast<std::uint32_t>(nt) * 8U);
         const std::uint32_t swz_c16 = c16 ^ (rb & 3U);
         const std::uint32_t boff = (rb * kFp8PipeBK) + (swz_c16 * 16U) + (q * 2U);
-        E4m3QuadToBf16Raw(*reinterpret_cast<const std::uint16_t*>(bg_cur + boff),
-                          *reinterpret_cast<const std::uint16_t*>(bg_cur + boff + 8U), bg0[nt],
-                          bg1[nt]);
-        E4m3QuadToBf16Raw(*reinterpret_cast<const std::uint16_t*>(bu_cur + boff),
-                          *reinterpret_cast<const std::uint16_t*>(bu_cur + boff + 8U), bu0[nt],
-                          bu1[nt]);
+        E4m3QuadToBf16Scaled(*reinterpret_cast<const std::uint16_t*>(bg_cur + boff),
+                             *reinterpret_cast<const std::uint16_t*>(bg_cur + boff + 8U), wg_pow2[nt],
+                             bg0[nt], bg1[nt]);
+        E4m3QuadToBf16Scaled(*reinterpret_cast<const std::uint16_t*>(bu_cur + boff),
+                             *reinterpret_cast<const std::uint16_t*>(bu_cur + boff + 8U), wu_pow2[nt],
+                             bu0[nt], bu1[nt]);
       }
 #pragma unroll
       for (int mt = 0; mt < kMt; ++mt) {
@@ -3236,16 +3392,21 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kStages == 2 ? 2 : 1)
           const std::uint32_t c_loc = (wn * 16U) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
           const float2 bscg = *reinterpret_cast<const float2*>(scg_cur + c_loc);
           const float2 bscu = *reinterpret_cast<const float2*>(scu_cur + c_loc);
+          float up0 = 0.0f, up1 = 0.0f, mg0 = 0.0f, mg1 = 0.0f, mu0 = 0.0f, mu1 = 0.0f;
+          SplitFp8Scale(bscg.x, kE4m3ScaleFix, up0, mg0);
+          SplitFp8Scale(bscg.y, kE4m3ScaleFix, up1, mg1);
+          SplitFp8Scale(bscu.x, kE4m3ScaleFix, up0, mu0);
+          SplitFp8Scale(bscu.y, kE4m3ScaleFix, up1, mu1);
 #pragma unroll
           for (int mt = 0; mt < kMt; ++mt) {
-            cg[mt][nt][0] = fmaf(blkg[mt][nt][0], bscg.x, cg[mt][nt][0]);
-            cg[mt][nt][1] = fmaf(blkg[mt][nt][1], bscg.y, cg[mt][nt][1]);
-            cg[mt][nt][2] = fmaf(blkg[mt][nt][2], bscg.x, cg[mt][nt][2]);
-            cg[mt][nt][3] = fmaf(blkg[mt][nt][3], bscg.y, cg[mt][nt][3]);
-            cu[mt][nt][0] = fmaf(blku[mt][nt][0], bscu.x, cu[mt][nt][0]);
-            cu[mt][nt][1] = fmaf(blku[mt][nt][1], bscu.y, cu[mt][nt][1]);
-            cu[mt][nt][2] = fmaf(blku[mt][nt][2], bscu.x, cu[mt][nt][2]);
-            cu[mt][nt][3] = fmaf(blku[mt][nt][3], bscu.y, cu[mt][nt][3]);
+            cg[mt][nt][0] = fmaf(blkg[mt][nt][0], mg0, cg[mt][nt][0]);
+            cg[mt][nt][1] = fmaf(blkg[mt][nt][1], mg1, cg[mt][nt][1]);
+            cg[mt][nt][2] = fmaf(blkg[mt][nt][2], mg0, cg[mt][nt][2]);
+            cg[mt][nt][3] = fmaf(blkg[mt][nt][3], mg1, cg[mt][nt][3]);
+            cu[mt][nt][0] = fmaf(blku[mt][nt][0], mu0, cu[mt][nt][0]);
+            cu[mt][nt][1] = fmaf(blku[mt][nt][1], mu1, cu[mt][nt][1]);
+            cu[mt][nt][2] = fmaf(blku[mt][nt][2], mu0, cu[mt][nt][2]);
+            cu[mt][nt][3] = fmaf(blku[mt][nt][3], mu1, cu[mt][nt][3]);
             blkg[mt][nt][0] = 0.0f;
             blkg[mt][nt][1] = 0.0f;
             blkg[mt][nt][2] = 0.0f;
@@ -3285,16 +3446,22 @@ __global__ void __launch_bounds__(kFp8PipeThreads, kStages == 2 ? 2 : 1)
         const std::uint32_t ru = a.first2 + col;
         const std::uint32_t pg = rg < per_projection ? 0U : (rg / per_projection);
         const std::uint32_t pu = ru < per_projection ? 0U : (ru / per_projection);
-        sg0 = __ldg(reinterpret_cast<const float*>(a.w.scales) + pg) * RowScale(a.w, rg);
-        su0 = __ldg(reinterpret_cast<const float*>(a.w2.scales) + pu) * RowScale(a.w2, ru);
+        float unused_p = 0.0f;
+        SplitFp8Scale(__ldg(reinterpret_cast<const float*>(a.w.scales) + pg) * RowScale(a.w, rg),
+                      kE4m3ScaleFix, unused_p, sg0);
+        SplitFp8Scale(__ldg(reinterpret_cast<const float*>(a.w2.scales) + pu) * RowScale(a.w2, ru),
+                      kE4m3ScaleFix, unused_p, su0);
       }
       if (col + 1U < a.outputs) {
         const std::uint32_t rg = a.first + col + 1U;
         const std::uint32_t ru = a.first2 + col + 1U;
         const std::uint32_t pg = rg < per_projection ? 0U : (rg / per_projection);
         const std::uint32_t pu = ru < per_projection ? 0U : (ru / per_projection);
-        sg1 = __ldg(reinterpret_cast<const float*>(a.w.scales) + pg) * RowScale(a.w, rg);
-        su1 = __ldg(reinterpret_cast<const float*>(a.w2.scales) + pu) * RowScale(a.w2, ru);
+        float unused_p = 0.0f;
+        SplitFp8Scale(__ldg(reinterpret_cast<const float*>(a.w.scales) + pg) * RowScale(a.w, rg),
+                      kE4m3ScaleFix, unused_p, sg1);
+        SplitFp8Scale(__ldg(reinterpret_cast<const float*>(a.w2.scales) + pu) * RowScale(a.w2, ru),
+                      kE4m3ScaleFix, unused_p, su1);
       }
     }
 #pragma unroll
@@ -3367,10 +3534,11 @@ __device__ __forceinline__ void Fp8MmaE4m3F32(float (&d)[4], const std::uint32_t
 // Per-row, per-128-element E4M3FN activation quantization matching D-126 /
 // fp8::Quantize (s = max(max |x|, 1e-10) / 448; NaN propagates via s = NaN).
 // 1 warp per (row, group_128), 8 warps per 256-thread CTA.
+template <bool kBf16In>
 __global__ void __launch_bounds__(256)
-    QuantizeFp8MmaInputKernel(const float* __restrict__ x, std::uint64_t x_stride,
-                              std::uint32_t rows, std::uint32_t k, std::uint8_t* __restrict__ a_q,
-                              float* __restrict__ a_sc) {
+    QuantizeFp8MmaInputKernel(const float* __restrict__ x, const __nv_bfloat16* __restrict__ x_bf16,
+                              std::uint64_t x_stride, std::uint32_t rows, std::uint32_t k,
+                              std::uint8_t* __restrict__ a_q, float* __restrict__ a_sc) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   const std::uint32_t groups = k >> 7U;
   const std::uint64_t total_groups = static_cast<std::uint64_t>(rows) * groups;
@@ -3382,8 +3550,18 @@ __global__ void __launch_bounds__(256)
     const auto row = static_cast<std::uint32_t>(g / groups);
     const auto grp = static_cast<std::uint32_t>(g % groups);
     const std::uint32_t col = (grp << 7U) + (lane << 2U);
-    const float4 v = __ldg(reinterpret_cast<const float4*>(
-        x + (static_cast<std::uint64_t>(row) * x_stride) + col));
+    float4 v;
+    if constexpr (kBf16In) {
+      const auto* const p = reinterpret_cast<const uint2*>(
+          x_bf16 + (static_cast<std::uint64_t>(row) * x_stride) + col);
+      const uint2 raw = __ldg(p);
+      const auto* const h = reinterpret_cast<const __nv_bfloat16*>(&raw);
+      v = make_float4(__bfloat162float(h[0]), __bfloat162float(h[1]), __bfloat162float(h[2]),
+                      __bfloat162float(h[3]));
+    } else {
+      v = __ldg(reinterpret_cast<const float4*>(
+          x + (static_cast<std::uint64_t>(row) * x_stride) + col));
+    }
     const bool bad = !(v.x == v.x && v.y == v.y && v.z == v.z && v.w == v.w);
     const bool row_nan = __any_sync(0xFFFFFFFFU, bad);
     float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
@@ -3412,6 +3590,7 @@ __global__ void __launch_bounds__(256)
   }
 #else
   (void)x;
+  (void)x_bf16;
   (void)x_stride;
   (void)rows;
   (void)k;
@@ -4697,7 +4876,8 @@ bool Fp8MmaImageSupported() {
   int v = supported[device].load(std::memory_order_relaxed);
   if (v == 0) {
     const bool ok =
-        KernelImageVersionInRange(QuantizeFp8MmaInputKernel, 89, 10000) &&
+        KernelImageVersionInRange(QuantizeFp8MmaInputKernel<false>, 89, 10000) &&
+        KernelImageVersionInRange(QuantizeFp8MmaInputKernel<true>, 89, 10000) &&
         KernelImageVersionInRange(Fp8MmaDensePipeKernel<kFp8PipeBMSmall, 2, false>, 89, 10000) &&
         KernelImageVersionInRange(Fp8MmaDensePipeGluKernel<2, false>, 89, 10000);
     v = ok ? 1 : -1;
@@ -5093,10 +5273,20 @@ std::optional<Status> TryLaunchFp8Sm86DequantGemmGlu(const Args& a, Stream strea
 }
 
 std::optional<Status> TryLaunchFp8MmaDequantGemm(const Args& a, Stream stream) {
+  const bool bf16_in = a.x_bf16 != nullptr;
   if (!Fp8MmaImageSupported() || a.rows < 17U || a.outputs == 0U || a.c != nullptr || a.relu2 ||
-      a.x == nullptr || a.y == nullptr || a.prepared == nullptr || (a.w.k & 127U) != 0U ||
+      a.y == nullptr || a.prepared == nullptr || (a.w.k & 127U) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.k) & 15U) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.prepared) & 15U) != 0U)) {
+    return std::nullopt;
+  }
+  if (bf16_in) {
+    if (((reinterpret_cast<std::uintptr_t>(a.x_bf16) & 15U) != 0U) || a.x_stride < a.w.k ||
+        (a.x_stride & 7U) != 0U) {
+      return std::nullopt;
+    }
+  } else if (a.x == nullptr || ((reinterpret_cast<std::uintptr_t>(a.x) & 15U) != 0U) ||
+             a.x_stride < a.w.k || (a.x_stride & 3U) != 0U) {
     return std::nullopt;
   }
   const std::uint32_t per_projection = a.w.rows_per_scale;
@@ -5124,7 +5314,13 @@ std::optional<Status> TryLaunchFp8MmaDequantGemm(const Args& a, Stream stream) {
   const std::uint64_t total_groups = static_cast<std::uint64_t>(a.rows) * (a.w.k >> 7U);
   const auto q_grid =
       static_cast<unsigned>(std::min<std::uint64_t>((total_groups + 7U) / 8U, 65535U));
-  QuantizeFp8MmaInputKernel<<<q_grid, 256, 0, s>>>(a.x, a.x_stride, a.rows, a.w.k, a_q, a_sc);
+  if (bf16_in) {
+    QuantizeFp8MmaInputKernel<true><<<q_grid, 256, 0, s>>>(
+        nullptr, static_cast<const __nv_bfloat16*>(a.x_bf16), a.x_stride, a.rows, a.w.k, a_q, a_sc);
+  } else {
+    QuantizeFp8MmaInputKernel<false><<<q_grid, 256, 0, s>>>(
+        a.x, nullptr, a.x_stride, a.rows, a.w.k, a_q, a_sc);
+  }
 
   const std::uint32_t sms = static_cast<std::uint32_t>(std::max(QueryDeviceSms(), 1));
   const std::uint32_t tiles128 = Blocks(a.rows, kFp8PipeBM) * Blocks(a.outputs, kFp8PipeBN);
@@ -5162,13 +5358,23 @@ std::optional<Status> TryLaunchFp8MmaDequantGemm(const Args& a, Stream stream) {
 }
 
 std::optional<Status> TryLaunchFp8MmaDequantGemmGlu(const Args& a, Stream stream) {
-  if (!Fp8MmaImageSupported() || a.rows < 17U || a.outputs == 0U || a.x == nullptr ||
+  const bool bf16_in = a.x_bf16 != nullptr;
+  if (!Fp8MmaImageSupported() || a.rows < 17U || a.outputs == 0U ||
       a.y == nullptr || a.prepared == nullptr || a.w2.data == nullptr || a.w2.scales == nullptr ||
       a.w2.k != a.w.k || a.glu > 3U || (a.w.k & 127U) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | reinterpret_cast<std::uintptr_t>(a.w2.data) |
         a.w.k) &
        15U) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.prepared) & 15U) != 0U)) {
+    return std::nullopt;
+  }
+  if (bf16_in) {
+    if (((reinterpret_cast<std::uintptr_t>(a.x_bf16) & 15U) != 0U) || a.x_stride < a.w.k ||
+        (a.x_stride & 7U) != 0U) {
+      return std::nullopt;
+    }
+  } else if (a.x == nullptr || ((reinterpret_cast<std::uintptr_t>(a.x) & 15U) != 0U) ||
+             a.x_stride < a.w.k || (a.x_stride & 3U) != 0U) {
     return std::nullopt;
   }
   const std::uint32_t per_projection = a.w.rows_per_scale;
@@ -5198,7 +5404,13 @@ std::optional<Status> TryLaunchFp8MmaDequantGemmGlu(const Args& a, Stream stream
   const std::uint64_t total_groups = static_cast<std::uint64_t>(a.rows) * (a.w.k >> 7U);
   const auto q_grid =
       static_cast<unsigned>(std::min<std::uint64_t>((total_groups + 7U) / 8U, 65535U));
-  QuantizeFp8MmaInputKernel<<<q_grid, 256, 0, s>>>(a.x, a.x_stride, a.rows, a.w.k, a_q, a_sc);
+  if (bf16_in) {
+    QuantizeFp8MmaInputKernel<true><<<q_grid, 256, 0, s>>>(
+        nullptr, static_cast<const __nv_bfloat16*>(a.x_bf16), a.x_stride, a.rows, a.w.k, a_q, a_sc);
+  } else {
+    QuantizeFp8MmaInputKernel<false><<<q_grid, 256, 0, s>>>(
+        a.x, nullptr, a.x_stride, a.rows, a.w.k, a_q, a_sc);
+  }
 
   if (per_tensor) {
     if (LaunchFp8MmaGluInst<3, true>(a, a_q, a_sc, s) ||

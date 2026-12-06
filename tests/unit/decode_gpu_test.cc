@@ -12037,4 +12037,421 @@ TEST_F(DecodeGpuTest, Nvfp4BlockScaleAppliedBeforeTensorScale) {
 
   ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
 }
+
+// Regression test for FP8 weight-scale application before BF16 MMA accumulation:
+// E4M3 = 256 (0x78) with weight scale 2^-8 (= exact weight 1.0) and activation
+// 2^120 must accumulate 1.0 * 2^120 = exact 2^120 (not 256 * 2^120 = +Inf before
+// epilogue rescaling) across per-tensor and 128x128 block scales, dense GEMM
+// (RunDequantGemm + RunMatrix), fused SwiGLU, and F32 + BF16 inputs.
+TEST_F(DecodeGpuTest, Fp8WeightScaleAppliedBeforeAccumulationPreventsOverflow) {
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const std::uint32_t dev_features =
+      execution::FeaturesForArch(static_cast<std::uint32_t>((major * 10) + minor));
+  if ((dev_features & execution::kBf16Mma) == 0U) {
+    GTEST_SKIP() << "BF16 MMA requires sm_80+";
+  }
+
+  constexpr std::uint64_t kM = 512;
+  constexpr std::uint64_t kNOut = 512;
+  constexpr std::uint64_t kK = 256;
+  const float kScale = std::ldexp(1.0F, -8);
+  const float kAct = std::ldexp(1.0F, 120);
+  const auto float_to_bf16 = [](float v) -> std::uint16_t {
+    const auto u = std::bit_cast<std::uint32_t>(v);
+    const std::uint32_t rounded = u + 0x7FFFU + ((u >> 16U) & 1U);
+    return static_cast<std::uint16_t>(rounded >> 16U);
+  };
+
+  // x[r, 0] = 2^120, x[r, 1] = 1.0F, rest 0.0F.
+  std::vector<float> x_f32(kM * kK, 0.0F);
+  std::vector<std::uint16_t> x_bf16(kM * kK, 0U);
+  const std::uint16_t kActBf16 = float_to_bf16(kAct);
+  const std::uint16_t kOneBf16 = float_to_bf16(1.0F);
+  for (std::uint64_t r = 0; r < kM; ++r) {
+    x_f32[(r * kK) + 0U] = kAct;
+    x_f32[(r * kK) + 1U] = 1.0F;
+    x_bf16[(r * kK) + 0U] = kActBf16;
+    x_bf16[(r * kK) + 1U] = kOneBf16;
+  }
+  const Buffer x_f32_dev(x_f32);
+  const Buffer x_bf16_dev(x_bf16);
+
+  cublasHandle_t blas = nullptr;
+  ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
+  ASSERT_EQ(cublasSetStream(blas, nullptr), CUBLAS_STATUS_SUCCESS);
+
+  auto make_fp8_weight = [&](bool per_tensor, std::uint64_t active_k) {
+    HostWeight w_host = MakeWeight(DecoderId::kFp8ScaledSplit, kK, kNOut, 1, rng_, false, 1);
+    if (per_tensor) {
+      w_host.format.params.block_rows = kNOut;
+      w_host.format.params.block_cols = kK;
+    }
+    for (std::size_t i = 0; i < w_host.roles.size(); ++i) {
+      if (w_host.roles[i] == PartRole::kCodes) {
+        std::fill(w_host.bytes[i].begin(), w_host.bytes[i].end(), std::byte{0});
+        for (std::uint64_t row = 0; row < kNOut; ++row) {
+          // E4M3FN 0x78 = 256.0; 256.0 * 2^-8 = 1.0 exactly.
+          w_host.bytes[i][(row * kK) + active_k] = std::byte{0x78};
+        }
+      } else if (w_host.roles[i] == PartRole::kBlockScales) {
+        if (per_tensor) {
+          w_host.bytes[i].resize(sizeof(float));
+        }
+        for (std::size_t off = 0; off + sizeof(float) <= w_host.bytes[i].size();
+             off += sizeof(float)) {
+          std::memcpy(w_host.bytes[i].data() + off, &kScale, sizeof(float));
+        }
+      }
+    }
+    return Upload(w_host);
+  };
+
+  for (const bool per_tensor : {false, true}) {
+    const auto w_k0 = make_fp8_weight(per_tensor, 0U);
+    const auto w_k1 = make_fp8_weight(per_tensor, 1U);
+
+    // Also exercise Fp8Sm86DensePipeKernel (RunMatrix) on sm_86.
+    {
+      SCOPED_TRACE(std::format("RunMatrix per_tensor={}", per_tensor));
+      const Buffer y_mat(kM * kNOut * sizeof(float));
+      const auto st_mat = decode::RunMatrix({.weight = w_k0->weight(),
+                                             .first = 0,
+                                             .outputs = kNOut,
+                                             .x = x_f32_dev.as<float>(),
+                                             .rows = kM,
+                                             .x_stride = kK,
+                                             .y = y_mat.as<float>(),
+                                             .y_stride = kNOut},
+                                            decode::MatrixPath::kMma, nullptr);
+      ASSERT_TRUE(st_mat.has_value()) << st_mat.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got_mat = y_mat.Get<float>();
+      for (const std::uint64_t r : {std::uint64_t{0}, kM - 1}) {
+        for (const std::uint64_t col : {std::uint64_t{0}, kNOut / 2, kNOut - 1}) {
+          ASSERT_FLOAT_EQ(got_mat[(r * kNOut) + col], kAct) << "r=" << r << " col=" << col;
+        }
+      }
+    }
+
+    for (const bool bf16_in : {false, true}) {
+      SCOPED_TRACE(std::format("per_tensor={} bf16_in={}", per_tensor, bf16_in));
+      const std::uint64_t scratch_bytes =
+          bf16_in ? 0U : ((((kM * kK * 2U) + 255U) / 256U) * 256U);
+      const Buffer scratch(std::max<std::uint64_t>(scratch_bytes, 256U));
+      const Buffer y_dev(kM * kNOut * sizeof(float));
+      const auto st = decode::RunDequantGemm(
+          {.weight = w_k0->weight(),
+           .first = 0,
+           .outputs = kNOut,
+           .x = bf16_in ? nullptr : x_f32_dev.as<float>(),
+           .rows = kM,
+           .x_stride = kK,
+           .y = y_dev.as<float>(),
+           .y_stride = kNOut,
+           .scratch = bf16_in ? nullptr : scratch.as<void>(),
+           .scratch_bytes = scratch_bytes,
+           .x_bf16 = bf16_in ? x_bf16_dev.as<void>() : nullptr,
+           .allow_fp8_inputs = false},
+          blas, nullptr);
+      ASSERT_TRUE(st.has_value()) << st.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got = y_dev.Get<float>();
+      for (const std::uint64_t r : {std::uint64_t{0}, kM - 1}) {
+        for (const std::uint64_t col : {std::uint64_t{0}, kNOut / 2, kNOut - 1}) {
+          ASSERT_FLOAT_EQ(got[(r * kNOut) + col], kAct) << "r=" << r << " col=" << col;
+        }
+      }
+
+      // Fused SwiGLU: gate = 2^120 (via k=0), up = 1.0 (via k=1) -> SiLU(2^120) * 1.0 = 2^120.
+      const Buffer y_glu(kM * kNOut * sizeof(float));
+      const auto st_glu = decode::RunDequantGemmGlu(
+          {.gate = w_k0->weight(),
+           .gate_first = 0,
+           .up = w_k1->weight(),
+           .up_first = 0,
+           .outputs = kNOut,
+           .glu = {.kind = ir::GluKind::kSwiGlu},
+           .x = bf16_in ? nullptr : x_f32_dev.as<float>(),
+           .x_bf16 = bf16_in ? x_bf16_dev.as<void>() : nullptr,
+           .rows = kM,
+           .x_stride = kK,
+           .y = y_glu.as<float>(),
+           .y_stride = kNOut,
+           .scratch = bf16_in ? nullptr : scratch.as<void>(),
+           .scratch_bytes = scratch_bytes,
+           .allow_fp8_inputs = false},
+          nullptr);
+      ASSERT_TRUE(st_glu.has_value()) << st_glu.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got_glu = y_glu.Get<float>();
+      for (const std::uint64_t r : {std::uint64_t{0}, kM - 1}) {
+        for (const std::uint64_t col : {std::uint64_t{0}, kNOut / 2, kNOut - 1}) {
+          ASSERT_FLOAT_EQ(got_glu[(r * kNOut) + col], kAct) << "glu r=" << r << " col=" << col;
+        }
+      }
+
+      // Symmetric SwiGLU: gate = 1.0 (via k=1), up = 2^120 (via k=0) -> SiLU(1.0) * 2^120.
+      const Buffer y_glu_sym(kM * kNOut * sizeof(float));
+      const auto st_glu_sym = decode::RunDequantGemmGlu(
+          {.gate = w_k1->weight(),
+           .gate_first = 0,
+           .up = w_k0->weight(),
+           .up_first = 0,
+           .outputs = kNOut,
+           .glu = {.kind = ir::GluKind::kSwiGlu},
+           .x = bf16_in ? nullptr : x_f32_dev.as<float>(),
+           .x_bf16 = bf16_in ? x_bf16_dev.as<void>() : nullptr,
+           .rows = kM,
+           .x_stride = kK,
+           .y = y_glu_sym.as<float>(),
+           .y_stride = kNOut,
+           .scratch = bf16_in ? nullptr : scratch.as<void>(),
+           .scratch_bytes = scratch_bytes,
+           .allow_fp8_inputs = false},
+          nullptr);
+      ASSERT_TRUE(st_glu_sym.has_value()) << st_glu_sym.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const float want_sym = (1.0F / (1.0F + std::exp(-1.0F))) * kAct;
+      const auto got_glu_sym = y_glu_sym.Get<float>();
+      for (const std::uint64_t r : {std::uint64_t{0}, kM - 1}) {
+        for (const std::uint64_t col : {std::uint64_t{0}, kNOut / 2, kNOut - 1}) {
+          ASSERT_NEAR(got_glu_sym[(r * kNOut) + col], want_sym, want_sym * 1e-5F)
+              << "glu_sym r=" << r << " col=" << col;
+        }
+      }
+    }
+  }
+
+  ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
+}
+
+// Regression test for P2 #3: BF16-stored inputs on kHwFp8 (sm_89) with declared
+// W8A8 FP8 enabled must preserve exact W8A8 arithmetic and match F32-stored W8A8
+// results for both dense GEMM and fused SwiGLU.
+TEST_F(DecodeGpuTest, Fp8W8A8Bf16InputMatchesF32Input) {
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const std::uint32_t dev_features =
+      execution::FeaturesForArch(static_cast<std::uint32_t>((major * 10) + minor));
+  if ((dev_features & execution::kHwFp8) == 0U || !decode::Fp8MmaImageSupported()) {
+    GTEST_SKIP() << "FP8 W8A8 MMA requires kHwFp8 (sm_89+) image";
+  }
+
+  constexpr std::uint64_t kM = 64;
+  constexpr std::uint64_t kNOut = 128;
+  constexpr std::uint64_t kK = 256;
+  const float kTwo20 = std::ldexp(1.0F, 20);
+  const float kTwoNeg20 = std::ldexp(1.0F, -20);
+  const auto float_to_bf16 = [](float v) -> std::uint16_t {
+    const auto u = std::bit_cast<std::uint32_t>(v);
+    const std::uint32_t rounded = u + 0x7FFFU + ((u >> 16U) & 1U);
+    return static_cast<std::uint16_t>(rounded >> 16U);
+  };
+  const auto bf16_to_float = [](std::uint16_t h) -> float {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16U);
+  };
+
+  // Discriminating input [2^20, 2^-20]: W8A8 quantizes 2^-20 to 0.0 -> dot = 0.0
+  // (whereas W8A16 would return 1.0F dense / ~0.731059F SwiGLU).
+  std::vector<float> x_disc_f32(kM * kK, 0.0F);
+  std::vector<std::uint16_t> x_disc_bf16(kM * kK, 0U);
+  for (std::uint64_t r = 0; r < kM; ++r) {
+    x_disc_f32[(r * kK) + 0U] = kTwo20;
+    x_disc_f32[(r * kK) + 1U] = kTwoNeg20;
+    x_disc_bf16[(r * kK) + 0U] = float_to_bf16(kTwo20);
+    x_disc_bf16[(r * kK) + 1U] = float_to_bf16(kTwoNeg20);
+  }
+  const Buffer x_disc_f32_dev(x_disc_f32);
+  const Buffer x_disc_bf16_dev(x_disc_bf16);
+
+  // Random BF16-representable input: F32 and BF16 storage must produce bit-exact
+  // identical W8A8 outputs.
+  std::vector<float> x_rand_f32(kM * kK, 0.0F);
+  std::vector<std::uint16_t> x_rand_bf16(kM * kK, 0U);
+  std::uniform_real_distribution<float> dist(-2.0F, 2.0F);
+  for (std::uint64_t i = 0; i < kM * kK; ++i) {
+    const std::uint16_t h = float_to_bf16(dist(rng_));
+    x_rand_bf16[i] = h;
+    x_rand_f32[i] = bf16_to_float(h);
+  }
+  const Buffer x_rand_f32_dev(x_rand_f32);
+  const Buffer x_rand_bf16_dev(x_rand_bf16);
+
+  HostWeight w_disc_host = MakeWeight(DecoderId::kFp8ScaledSplit, kK, kNOut, 1, rng_, false, 1);
+  w_disc_host.format.params.fp8_inputs = true;
+  for (std::size_t i = 0; i < w_disc_host.roles.size(); ++i) {
+    if (w_disc_host.roles[i] == PartRole::kCodes) {
+      std::fill(w_disc_host.bytes[i].begin(), w_disc_host.bytes[i].end(), std::byte{0});
+      for (std::uint64_t row = 0; row < kNOut; ++row) {
+        w_disc_host.bytes[i][(row * kK) + 1U] = std::byte{0x38};  // 1.0
+      }
+    } else if (w_disc_host.roles[i] == PartRole::kBlockScales) {
+      for (std::size_t off = 0; off + sizeof(float) <= w_disc_host.bytes[i].size();
+           off += sizeof(float)) {
+        std::memcpy(w_disc_host.bytes[i].data() + off, &kTwo20, sizeof(float));
+      }
+    }
+  }
+  const auto w_disc = Upload(w_disc_host);
+
+  HostWeight w_rand_host = MakeWeight(DecoderId::kFp8ScaledSplit, kK, kNOut, 1, rng_, false, 1);
+  w_rand_host.format.params.fp8_inputs = true;
+  const auto w_rand = Upload(w_rand_host);
+
+  const std::uint64_t w8a8_scratch =
+      ((((kM * kK) + 255U) / 256U) * 256U) + (kM * (kK >> 7U) * sizeof(float));
+  const Buffer scratch(w8a8_scratch);
+
+  cublasHandle_t blas = nullptr;
+  ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
+  ASSERT_EQ(cublasSetStream(blas, nullptr), CUBLAS_STATUS_SUCCESS);
+
+  // 1. Discriminating case: BF16-stored W8A8 must return 0.0F (not W8A16's 1.0F / 0.731059F).
+  {
+    const Buffer y_dense(kM * kNOut * sizeof(float));
+    const auto st = decode::RunDequantGemm({.weight = w_disc->weight(),
+                                            .first = 0,
+                                            .outputs = kNOut,
+                                            .x = nullptr,
+                                            .rows = kM,
+                                            .x_stride = kK,
+                                            .y = y_dense.as<float>(),
+                                            .y_stride = kNOut,
+                                            .scratch = scratch.as<void>(),
+                                            .scratch_bytes = w8a8_scratch,
+                                            .x_bf16 = x_disc_bf16_dev.as<void>(),
+                                            .allow_fp8_inputs = true,
+                                            .require_fp8_inputs = true},
+                                           blas, nullptr);
+    ASSERT_TRUE(st.has_value()) << st.error();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto got = y_dense.Get<float>();
+    for (const std::uint64_t r : {std::uint64_t{0}, kM - 1}) {
+      for (std::uint64_t col = 0; col < kNOut; ++col) {
+        ASSERT_FLOAT_EQ(got[(r * kNOut) + col], 0.0F) << "dense r=" << r << " col=" << col;
+      }
+    }
+
+    const Buffer y_glu(kM * kNOut * sizeof(float));
+    const auto st_glu = decode::RunDequantGemmGlu({.gate = w_disc->weight(),
+                                                   .gate_first = 0,
+                                                   .up = w_disc->weight(),
+                                                   .up_first = 0,
+                                                   .outputs = kNOut,
+                                                   .glu = {.kind = ir::GluKind::kSwiGlu},
+                                                   .x = nullptr,
+                                                   .x_bf16 = x_disc_bf16_dev.as<void>(),
+                                                   .rows = kM,
+                                                   .x_stride = kK,
+                                                   .y = y_glu.as<float>(),
+                                                   .y_stride = kNOut,
+                                                   .scratch = scratch.as<void>(),
+                                                   .scratch_bytes = w8a8_scratch,
+                                                   .allow_fp8_inputs = true,
+                                                   .require_fp8_inputs = true},
+                                                  nullptr);
+    ASSERT_TRUE(st_glu.has_value()) << st_glu.error();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto got_glu = y_glu.Get<float>();
+    for (const std::uint64_t r : {std::uint64_t{0}, kM - 1}) {
+      for (std::uint64_t col = 0; col < kNOut; ++col) {
+        ASSERT_FLOAT_EQ(got_glu[(r * kNOut) + col], 0.0F) << "glu r=" << r << " col=" << col;
+      }
+    }
+  }
+
+  // 2. Random BF16-representable inputs: BF16-stored W8A8 matches F32-stored W8A8 bit-for-bit.
+  {
+    const Buffer y_f32(kM * kNOut * sizeof(float));
+    const Buffer y_bf16(kM * kNOut * sizeof(float));
+    ASSERT_TRUE(decode::RunDequantGemm({.weight = w_rand->weight(),
+                                        .first = 0,
+                                        .outputs = kNOut,
+                                        .x = x_rand_f32_dev.as<float>(),
+                                        .rows = kM,
+                                        .x_stride = kK,
+                                        .y = y_f32.as<float>(),
+                                        .y_stride = kNOut,
+                                        .scratch = scratch.as<void>(),
+                                        .scratch_bytes = w8a8_scratch,
+                                        .allow_fp8_inputs = true,
+                                        .require_fp8_inputs = true},
+                                       blas, nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunDequantGemm({.weight = w_rand->weight(),
+                                        .first = 0,
+                                        .outputs = kNOut,
+                                        .x = nullptr,
+                                        .rows = kM,
+                                        .x_stride = kK,
+                                        .y = y_bf16.as<float>(),
+                                        .y_stride = kNOut,
+                                        .scratch = scratch.as<void>(),
+                                        .scratch_bytes = w8a8_scratch,
+                                        .x_bf16 = x_rand_bf16_dev.as<void>(),
+                                        .allow_fp8_inputs = true,
+                                        .require_fp8_inputs = true},
+                                       blas, nullptr)
+                    .has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto got_f32 = y_f32.Get<float>();
+    const auto got_bf16 = y_bf16.Get<float>();
+    ASSERT_EQ(got_f32.size(), got_bf16.size());
+    for (std::size_t i = 0; i < got_f32.size(); ++i) {
+      ASSERT_FLOAT_EQ(got_bf16[i], got_f32[i]) << "dense idx=" << i;
+    }
+
+    const Buffer y_glu_f32(kM * kNOut * sizeof(float));
+    const Buffer y_glu_bf16(kM * kNOut * sizeof(float));
+    ASSERT_TRUE(decode::RunDequantGemmGlu({.gate = w_rand->weight(),
+                                           .gate_first = 0,
+                                           .up = w_rand->weight(),
+                                           .up_first = 0,
+                                           .outputs = kNOut,
+                                           .glu = {.kind = ir::GluKind::kSwiGlu},
+                                           .x = x_rand_f32_dev.as<float>(),
+                                           .rows = kM,
+                                           .x_stride = kK,
+                                           .y = y_glu_f32.as<float>(),
+                                           .y_stride = kNOut,
+                                           .scratch = scratch.as<void>(),
+                                           .scratch_bytes = w8a8_scratch,
+                                           .allow_fp8_inputs = true,
+                                           .require_fp8_inputs = true},
+                                          nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunDequantGemmGlu({.gate = w_rand->weight(),
+                                           .gate_first = 0,
+                                           .up = w_rand->weight(),
+                                           .up_first = 0,
+                                           .outputs = kNOut,
+                                           .glu = {.kind = ir::GluKind::kSwiGlu},
+                                           .x = nullptr,
+                                           .x_bf16 = x_rand_bf16_dev.as<void>(),
+                                           .rows = kM,
+                                           .x_stride = kK,
+                                           .y = y_glu_bf16.as<float>(),
+                                           .y_stride = kNOut,
+                                           .scratch = scratch.as<void>(),
+                                           .scratch_bytes = w8a8_scratch,
+                                           .allow_fp8_inputs = true,
+                                           .require_fp8_inputs = true},
+                                          nullptr)
+                    .has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto got_glu_f32 = y_glu_f32.Get<float>();
+    const auto got_glu_bf16 = y_glu_bf16.Get<float>();
+    ASSERT_EQ(got_glu_f32.size(), got_glu_bf16.size());
+    for (std::size_t i = 0; i < got_glu_f32.size(); ++i) {
+      ASSERT_FLOAT_EQ(got_glu_bf16[i], got_glu_f32[i]) << "glu idx=" << i;
+    }
+  }
+
+  ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
+}
 }  // namespace

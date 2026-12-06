@@ -2402,6 +2402,28 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
       EXPECT_EQ(created->at(glu_w8a8_cands.front()).name,
                 "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8");
 
+      // P2 #3: BF16-stored activations with kDeclaredFp8Inputs on sm_89 must
+      // still select .w8a8 (dense and SwiGLU) rather than falling back to W8A16.
+      {
+        auto fp8_matmul_bf16_x = fp8_matmul_ops;
+        fp8_matmul_bf16_x[1].encoding = fmt::Encoding::kBF16;
+        ex::CapabilityQuery q_w8a8_bf16_x = q_w8a8;
+        q_w8a8_bf16_x.operands = fp8_matmul_bf16_x;
+        const auto cands = ex::Candidates(*created, q_w8a8_bf16_x);
+        ASSERT_FALSE(cands.empty());
+        EXPECT_EQ(created->at(cands.front()).name,
+                  "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8");
+
+        auto fp8_glu_bf16_x = fp8_glu_declared;
+        fp8_glu_bf16_x[2].encoding = fmt::Encoding::kBF16;
+        ex::CapabilityQuery q_glu_w8a8_bf16_x = q_glu_w8a8;
+        q_glu_w8a8_bf16_x.operands = fp8_glu_bf16_x;
+        const auto glu_cands = ex::Candidates(*created, q_glu_w8a8_bf16_x);
+        ASSERT_FALSE(glu_cands.empty());
+        EXPECT_EQ(created->at(glu_cands.front()).name,
+                  "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8");
+      }
+
       // P2: .w8a8 requires K % 128 == 0 to match TryLaunchFp8MmaDequantGemm{,Glu}.
       // Per-tensor FP8 with K=192 must decline .w8a8 and select .split (W8A16),
       // while K=256 selects .w8a8.
@@ -2828,6 +2850,75 @@ TEST(DecodeSelectedProducts, Nvfp4SelectedDequantGemmScratchMatchesFusedPipe) {
         EXPECT_LE((*call)->scratch_bytes(), kExpectedF32Scratch);
         EXPECT_EQ((*call)->scratch_bytes(), kExpectedF32Scratch);
       }
+    }
+  }
+}
+
+TEST(DecodeSelectedProducts, Fp8W8A8Bf16InputAllocatesQuantScratch) {
+  auto source = de::ProductsSelectedSource();
+  ASSERT_TRUE(source);
+  const auto impls = (*source)->Implementations();
+  constexpr std::uint64_t kTestK = 256;
+  constexpr std::uint64_t kTestN = 128;
+  constexpr std::uint64_t kTestRows = 64;
+  constexpr std::uint64_t kExpectedW8A8Scratch =
+      ((((kTestRows * kTestK) + 255U) / 256U) * 256U) +
+      (kTestRows * (kTestK >> 7U) * sizeof(float));
+
+  fmt::TensorFormat wf{.encoding = fmt::Encoding::kFp8Scaled,
+                       .params = {.fp8_inputs = true, .block_rows = 128, .block_cols = 128},
+                       .layout = fmt::Layout::kSplit,
+                       .shape = {.ne = {kTestK, kTestN, 1, 1}, .rank = 2}};
+
+  const auto dense_it = std::ranges::find(
+      impls, "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8", &ex::Implementation::name);
+  ASSERT_NE(dense_it, impls.end());
+  const auto glu_it = std::ranges::find(
+      impls, "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8", &ex::Implementation::name);
+  ASSERT_NE(glu_it, impls.end());
+
+  for (const bool bf16_in : {false, true}) {
+    SCOPED_TRACE(std::format("bf16_in={}", bf16_in));
+    const auto x_enc = bf16_in ? fmt::Encoding::kBF16 : fmt::Encoding::kF32;
+    const ggml_type x_gt = bf16_in ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+
+    {
+      auto arena = kg::TensorArena::Create(16);
+      ASSERT_TRUE(arena);
+      auto* c = arena->context();
+      auto rw = RawWeight(c, wf, 0x100000);
+      std::array inputs{
+          rw, Activation(c, ir::ShapeOf({kTestK, kTestRows}), x_enc, x_gt, 0x4000000)};
+      std::array outputs{Activation(c, ir::ShapeOf({kTestN, kTestRows}), fmt::Encoding::kF32,
+                                    GGML_TYPE_F32, 0x8000000)};
+      ir::Node node;
+      node.key = ir::Primitive(ir::Op::kMatMul);
+      node.nsrc = 2;
+      node.nout = 1;
+
+      const auto call = (*source)->Lower(*dense_it, node, inputs, outputs);
+      ASSERT_TRUE(call.has_value()) << call.error().detail;
+      EXPECT_EQ((*call)->scratch_bytes(), kExpectedW8A8Scratch);
+    }
+    {
+      auto arena = kg::TensorArena::Create(16);
+      ASSERT_TRUE(arena);
+      auto* c = arena->context();
+      auto rg = RawWeight(c, wf, 0x100000);
+      auto ru = RawWeight(c, wf, 0x200000);
+      std::array inputs{
+          rg, ru, Activation(c, ir::ShapeOf({kTestK, kTestRows}), x_enc, x_gt, 0x4000000)};
+      std::array outputs{Activation(c, ir::ShapeOf({kTestN, kTestRows}), fmt::Encoding::kF32,
+                                    GGML_TYPE_F32, 0x8000000)};
+      ir::Node node;
+      node.key = ir::Fused(ir::FusedKind::kMatMulGlu);
+      node.nsrc = 3;
+      node.nout = 1;
+      node.SetParams(ir::GluParams{.kind = ir::GluKind::kSwiGlu});
+
+      const auto call = (*source)->Lower(*glu_it, node, inputs, outputs);
+      ASSERT_TRUE(call.has_value()) << call.error().detail;
+      EXPECT_EQ((*call)->scratch_bytes(), kExpectedW8A8Scratch);
     }
   }
 }

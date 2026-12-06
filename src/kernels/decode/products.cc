@@ -894,18 +894,23 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       return Refused("dequant gemm: FP8 scaled requires F32 output on kBf16Mma");
     }
     if (p.require_fp8_inputs) {
-      if (bf16_input || !p.allow_fp8_inputs || (features & execution::kHwFp8) == 0U ||
+      if (!p.allow_fp8_inputs || (features & execution::kHwFp8) == 0U ||
           !p.weight.format.params.fp8_inputs) {
-        return Refused("dequant gemm: FP8 W8A8 requires F32 input, kHwFp8 and fp8_inputs");
+        return Refused("dequant gemm: FP8 W8A8 requires kHwFp8 and fp8_inputs");
       }
     }
-    const std::uint64_t fp8_need =
-        bf16_input ? 0U
-                   : ((((p.rows * static_cast<std::uint64_t>(op->k) * 2U) + 255U) / 256U) * 256U);
+    const std::uint64_t w8a8_need =
+        ((((p.rows * static_cast<std::uint64_t>(op->k)) + 255U) / 256U) * 256U) +
+        (p.rows * static_cast<std::uint64_t>(op->k >> 7U) * sizeof(float));
+    const std::uint64_t bf16_need =
+        ((((p.rows * static_cast<std::uint64_t>(op->k) * 2U) + 255U) / 256U) * 256U);
+    const std::uint64_t fp8_need = p.require_fp8_inputs ? w8a8_need : (bf16_input ? 0U : bf16_need);
+    const void* const x_ptr = bf16_input ? p.x_bf16 : static_cast<const void*>(p.x);
+    const std::uint64_t x_bytes = RowSpanBytes(p.rows, p.x_stride, op->k, bf16_input ? 2U : 4U);
+    const std::uint64_t y_bytes = RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U);
     if (fp8_need != 0U) {
-      if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, fp8_need, p.x,
-                                 RowSpanBytes(p.rows, p.x_stride, op->k, 4U), p.y,
-                                 RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U));
+      if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, fp8_need, x_ptr, x_bytes, p.y,
+                                 y_bytes);
           !ok) {
         return ok;
       }
@@ -926,8 +931,10 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       if (auto r = TryLaunchFp8MmaDequantGemm(a, stream)) return *r;
       return Refused("dequant gemm: FP8 W8A8 MMA unsupported for this shape or image");
     }
-    if (!bf16_input && p.allow_fp8_inputs && (features & execution::kHwFp8) != 0U &&
-        p.weight.format.params.fp8_inputs) {
+    if (p.allow_fp8_inputs && (features & execution::kHwFp8) != 0U &&
+        p.weight.format.params.fp8_inputs &&
+        (!bf16_input ||
+         CheckScratch(p.scratch, p.scratch_bytes, w8a8_need, x_ptr, x_bytes, p.y, y_bytes))) {
       if (auto r = TryLaunchFp8MmaDequantGemm(a, stream)) return *r;
     }
     if (auto r = TryLaunchFp8Sm86DequantGemm(a, stream)) return *r;
@@ -1379,9 +1386,9 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
     if (p.y_bf16 != nullptr || (features & execution::kBf16Mma) == 0U)
       return Refused("dequant gemm glu: FP8 scaled requires F32 output on kBf16Mma");
     if (p.require_fp8_inputs) {
-      if (bf16_in || !p.allow_fp8_inputs || (features & execution::kHwFp8) == 0U ||
+      if (!p.allow_fp8_inputs || (features & execution::kHwFp8) == 0U ||
           !p.gate.format.params.fp8_inputs || !p.up.format.params.fp8_inputs) {
-        return Refused("dequant gemm glu: FP8 W8A8 requires F32 input, kHwFp8 and fp8_inputs");
+        return Refused("dequant gemm glu: FP8 W8A8 requires kHwFp8 and fp8_inputs");
       }
     }
     if (bf16_in) {
@@ -1393,13 +1400,17 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
     }
     if (p.y == nullptr || !Aligned(p.y, 4) || p.y_stride < p.outputs)
       return Refused("dequant gemm glu: invalid or misaligned F32 output");
-    const std::uint64_t need =
-        bf16_in ? 0U
-                : ((((p.rows * static_cast<std::uint64_t>(gop->k) * 2U) + 255U) / 256U) * 256U);
+    const std::uint64_t w8a8_need =
+        ((((p.rows * static_cast<std::uint64_t>(gop->k)) + 255U) / 256U) * 256U) +
+        (p.rows * static_cast<std::uint64_t>(gop->k >> 7U) * sizeof(float));
+    const std::uint64_t bf16_need =
+        ((((p.rows * static_cast<std::uint64_t>(gop->k) * 2U) + 255U) / 256U) * 256U);
+    const std::uint64_t need = p.require_fp8_inputs ? w8a8_need : (bf16_in ? 0U : bf16_need);
+    const void* const x_ptr = bf16_in ? p.x_bf16 : static_cast<const void*>(p.x);
+    const std::uint64_t x_bytes = RowSpanBytes(p.rows, p.x_stride, gop->k, bf16_in ? 2U : 4U);
+    const std::uint64_t y_bytes = RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U);
     if (need != 0U) {
-      if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x,
-                                 RowSpanBytes(p.rows, p.x_stride, gop->k, 4U), p.y,
-                                 RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U));
+      if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, x_ptr, x_bytes, p.y, y_bytes);
           !ok)
         return ok;
     }
@@ -1423,8 +1434,10 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
       if (auto r = TryLaunchFp8MmaDequantGemmGlu(a, stream)) return *r;
       return Refused("dequant gemm glu: FP8 W8A8 MMA GLU unsupported for this shape or image");
     }
-    if (!bf16_in && p.allow_fp8_inputs && (features & execution::kHwFp8) != 0U &&
-        p.gate.format.params.fp8_inputs && p.up.format.params.fp8_inputs) {
+    if (p.allow_fp8_inputs && (features & execution::kHwFp8) != 0U &&
+        p.gate.format.params.fp8_inputs && p.up.format.params.fp8_inputs &&
+        (!bf16_in ||
+         CheckScratch(p.scratch, p.scratch_bytes, w8a8_need, x_ptr, x_bytes, p.y, y_bytes))) {
       if (auto r = TryLaunchFp8MmaDequantGemmGlu(a, stream)) return *r;
     }
     if (auto r = TryLaunchFp8Sm86DequantGemmGlu(a, stream)) return *r;
