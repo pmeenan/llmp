@@ -245,11 +245,18 @@ std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) 
   }
   const bool contiguous = ggml_is_contiguous(src);
   if (!contiguous) {
-    const auto s1 = static_cast<std::size_t>(src->ne[0]);
-    const bool strided_ok =
-        (src->ne[0] % 2 == 0) && (src->ne[1] == 1 || src->nb[1] >= s1) &&
-        (src->ne[2] == 1 || src->nb[2] >= src->nb[1] * static_cast<std::size_t>(src->ne[1])) &&
-        (src->ne[3] == 1 || src->nb[3] >= src->nb[2] * static_cast<std::size_t>(src->ne[2]));
+    bool strided_ok = (src->ne[0] % 2 == 0);
+    std::uint64_t min_stride = static_cast<std::uint64_t>(src->ne[0]);
+    for (int d = 1; d < 4 && strided_ok; ++d) {
+      if (src->ne[d] <= 1) continue;
+      const auto stride = static_cast<std::uint64_t>(src->nb[d]);
+      const auto extent = static_cast<std::uint64_t>(src->ne[d]);
+      if (stride < min_stride || extent > std::numeric_limits<std::uint64_t>::max() / stride) {
+        strided_ok = false;
+        break;
+      }
+      min_stride = extent * stride;
+    }
     if (!strided_ok) {
       return Rejected(
           "FP8 KV decode strided source requires even row width and non-overlapping strides");

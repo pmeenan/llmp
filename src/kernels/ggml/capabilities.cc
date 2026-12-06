@@ -6743,18 +6743,17 @@ bool AcceptsFp8KvDecode(const ex::CapabilityQuery& q) {
   if (src->params.mla_fp8_split) return false;
   if (src->memory) {
     if (src->memory->nb[0] != 1) return false;
-    const std::uint64_t s1 = src->ne[0];
-    const std::uint64_t s2 = s1 * src->ne[1];
-    const std::uint64_t s3 = s2 * src->ne[2];
-    const bool contiguous = src->memory->nb[1] == s1 &&
-                            (src->ne[2] == 1 || src->memory->nb[2] == s2) &&
-                            (src->ne[3] == 1 || src->memory->nb[3] == s3);
-    if (!contiguous) {
-      if (src->ne[0] % 2 != 0) return false;
-      if (src->ne[1] > 1 && src->memory->nb[1] < s1) return false;
-      if (src->ne[2] > 1 && src->memory->nb[2] < src->memory->nb[1] * src->ne[1]) return false;
-      if (src->ne[3] > 1 && src->memory->nb[3] < src->memory->nb[2] * src->ne[2]) return false;
+    bool contiguous = true;
+    std::uint64_t min_stride = src->ne[0];
+    for (std::size_t d = 1; d < 4; ++d) {
+      if (src->ne[d] <= 1) continue;
+      const std::uint64_t stride = src->memory->nb[d];
+      if (stride < min_stride) return false;
+      if (stride != min_stride) contiguous = false;
+      if (src->ne[d] > std::numeric_limits<std::uint64_t>::max() / stride) return false;
+      min_stride = src->ne[d] * stride;
     }
+    if (!contiguous && src->ne[0] % 2 != 0) return false;
   }
   const std::uint64_t n = src->ne[0] * src->ne[1] * src->ne[2] * src->ne[3];
   return n > 0 && n % 2 == 0 && n <= INT32_MAX;

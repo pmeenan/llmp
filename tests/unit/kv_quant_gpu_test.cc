@@ -2508,4 +2508,130 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
   EXPECT_FALSE(kg::CheckMlaKvDecodeFp8F16(raw_cpy).has_value());
 }
 
+TEST_F(KvQuantTest, PermutedFp8WithSingletonAxisDecodesCorrectly) {
+  namespace ex = llmp::execution;
+  namespace fmt = llmp::format;
+  namespace kn = llmp::kernels;
+  namespace pl = llmp::planner;
+
+  auto reg = ex::Registry::Create(kg::Implementations());
+  ASSERT_TRUE(reg.has_value()) << reg.error().detail;
+
+  int sms = 0;
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const auto arch = static_cast<std::uint32_t>(10 * major + minor);
+
+  // Distinct exact E4M3 byte encodings (positive and negative powers/multiples).
+  // 0x38 = 1.0, 0x3C = 1.5, 0x40 = 2.0, 0x44 = 3.0, 0xB8 = -1.0, 0xBC = -1.5, 0xC0 = -2.0, 0xC4 = -3.0.
+  constexpr std::array<std::uint8_t, 8> kFp8Codes{0x38, 0x3C, 0x40, 0x44, 0xB8, 0xBC, 0xC0, 0xC4};
+  constexpr std::array<float, 8> kFp8Values{1.0F, 1.5F, 2.0F, 3.0F, -1.0F, -1.5F, -2.0F, -3.0F};
+  constexpr std::uint64_t kWidth = 256;
+  constexpr std::uint64_t kRows = 2;
+
+  // Test both packed [256, 2, 1] -> [256, 1, 2] (nb = [1, 512, 256, 512]) and
+  // strided/padded [256, 2, 1] (nb1 = 272) -> [256, 1, 2] (nb = [1, 544, 272, 544]).
+  for (const std::uint64_t row_stride : {kWidth, kWidth + 16}) {
+    SCOPED_TRACE(std::format("row_stride={}", row_stride));
+    const std::uint64_t raw_bytes = row_stride * kRows;
+    std::vector<std::byte> host_in(static_cast<std::size_t>(raw_bytes), std::byte{0});
+    std::vector<float> expected(static_cast<std::size_t>(kWidth * kRows));
+    for (std::uint64_t r = 0; r < kRows; ++r) {
+      for (std::uint64_t c = 0; c < kWidth; ++c) {
+        const std::size_t code_idx = static_cast<std::size_t>((r * 3 + c) % kFp8Codes.size());
+        host_in[static_cast<std::size_t>(r * row_stride + c)] =
+            static_cast<std::byte>(kFp8Codes[code_idx]);
+        expected[static_cast<std::size_t>(r * kWidth + c)] = kFp8Values[code_idx];
+      }
+    }
+
+    ir::Builder b;
+    b.SetOwner(0);
+    const ir::TensorId src =
+        (row_stride == kWidth)
+            ? b.Input(ir::Dense(fmt::Encoding::kF8E4M3, ir::ShapeOf({kWidth, kRows, 1})))
+            : b.View(b.Input(ir::Dense(fmt::Encoding::kF8E4M3, ir::ShapeOf({raw_bytes}))),
+                     ir::ShapeOf({kWidth, kRows, 1}),
+                     {1, row_stride, row_stride * kRows, row_stride * kRows}, 0);
+    const auto permuted = b.Permute(src, {0, 2, 1, 3});
+    const auto decoded_out = b.Convert(permuted, fmt::Encoding::kF16);
+    b.Output(decoded_out);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+    const std::vector<ir::TensorId> staged(graph->inputs().begin(), graph->inputs().end());
+    auto plan = pl::Plan(graph->Clone(), *reg,
+                         {.device_class = std::format("sm_{}", arch),
+                          .arch = arch,
+                          .features = ex::FeaturesForArch(arch),
+                          .multiprocessors = static_cast<std::uint32_t>(sms)},
+                         pl::Policy{},
+                         {.staged = staged,
+                          .written = kg::WrittenBytes,
+                          .within = kg::WithinRoot,
+                          .activation_alignment = 256,
+                          .alignment_staged = staged});
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+
+    bool saw_plain_fp8_decode = false;
+    for (const auto& step : plan->steps) {
+      if (reg->at(step.implementation).name == kg::kKvDecodeFp8F16Name) {
+        saw_plain_fp8_decode = true;
+      }
+    }
+    EXPECT_TRUE(saw_plain_fp8_decode);
+
+    const llmp::components::GraphBuildIO io{
+        .graph = *graph, .inputs = graph->inputs(), .outputs = graph->outputs(), .weights = {}};
+    kn::Addresses addresses;
+    addresses.weight = [](const ir::WeightRef&, fmt::PartRole) -> std::uint64_t { return 0; };
+    addresses.weight_alignment = [](const ir::WeightRef&, fmt::PartRole) { return 256ULL; };
+    addresses.activations = 0;
+    addresses.activation_bytes = 0;
+    addresses.activation_alignment = 256;
+    const auto choices = kg::DeviceChoicesOf(launch());
+    auto measured = kg::LowerStep({*plan, io, addresses}, *reg, choices);
+    ASSERT_TRUE(measured.has_value()) << measured.error().detail;
+
+    const std::uint64_t act_bytes =
+        std::max<std::uint64_t>(std::max(plan->placement.extent, measured->extent), 256);
+    void* act_dev = nullptr;
+    ASSERT_EQ(cudaMalloc(&act_dev, static_cast<std::size_t>(act_bytes)), cudaSuccess);
+    auto free_act = std::unique_ptr<void, decltype(&cudaFree)>(act_dev, &cudaFree);
+    addresses.activations = reinterpret_cast<std::uintptr_t>(act_dev);
+    addresses.activation_bytes = act_bytes;
+    auto lowered = kg::LowerStep({*plan, io, addresses}, *reg, choices);
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    ASSERT_EQ(lowered->inputs.size(), 1U);
+    ASSERT_EQ(lowered->inputs[0].bytes, host_in.size());
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(lowered->inputs[0].device_address), host_in.data(),
+                         host_in.size(), cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    auto bound = kg::BoundGraph::Bind(*reg, lowered->plan);
+    ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+    auto ran = bound->Run(launch());
+    ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    ASSERT_EQ(lowered->keep.size(), 1U);
+    const ggml_tensor* out_t = lowered->keep[0];
+    ASSERT_EQ(out_t->type, GGML_TYPE_F16);
+    ASSERT_EQ(out_t->ne[0], static_cast<std::int64_t>(kWidth));
+    ASSERT_EQ(out_t->ne[1], 1);
+    ASSERT_EQ(out_t->ne[2], static_cast<std::int64_t>(kRows));
+    ASSERT_EQ(ggml_nelements(out_t), static_cast<std::int64_t>(kWidth * kRows));
+    std::vector<ggml_fp16_t> decoded(static_cast<std::size_t>(ggml_nelements(out_t)));
+    ASSERT_EQ(cudaMemcpy(decoded.data(), out_t->data, decoded.size() * sizeof(ggml_fp16_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    for (std::size_t i = 0; i < decoded.size(); ++i) {
+      EXPECT_FLOAT_EQ(ggml_fp16_to_fp32(decoded[i]), expected[i]) << "index=" << i;
+    }
+  }
+}
+
 }  // namespace
