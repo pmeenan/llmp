@@ -72,6 +72,8 @@ void ClearFillFailure();
 // The next `count` CreateTimingMark calls fail with kNoMemory.
 void FailNextTimingMarkCreation(std::size_t count = 1);
 void ClearTimingMarkFailure();
+// Number of fake TimingMark objects currently live (created minus destroyed).
+std::size_t LiveTimingMarks();
 // One exact-pointer free invokes this callback after physically freeing its
 // allocation. The hook is taken before the free and called without its mutex,
 // so a test can fault subsequent bookkeeping deterministically. No callback

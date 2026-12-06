@@ -61,6 +61,7 @@ std::mutex fill_failure_mutex;
 std::optional<FillFailure> fill_failure;
 std::mutex timing_mark_failure_mutex;
 std::size_t timing_mark_failures = 0;
+std::atomic<std::size_t> live_timing_marks{0};
 struct PinnedFreeHook {
   void* pointer;
   std::function<void()> callback;
@@ -242,6 +243,7 @@ std::expected<TimingMark, DeviceStatus> CreateTimingMark() {
   if (TakeTimingMarkFailure()) {
     return Failed(RuntimeError::kNoMemory);
   }
+  live_timing_marks.fetch_add(1, std::memory_order_relaxed);
   return TimingMark{.handle = new Mark()};  // NOLINT(cppcoreguidelines-owning-memory)
 }
 
@@ -273,6 +275,7 @@ std::expected<float, DeviceStatus> ElapsedMilliseconds(TimingMark begin, TimingM
 void DestroyTimingMark(TimingMark mark) {
   if (mark.handle != nullptr) {
     (void)GuardBlockingDriverCall();
+    live_timing_marks.fetch_sub(1, std::memory_order_relaxed);
     delete static_cast<Mark*>(mark.handle);  // NOLINT(cppcoreguidelines-owning-memory)
   }
 }
@@ -485,6 +488,7 @@ void ClearTimingMarkFailure() {
   const std::scoped_lock lock(timing_mark_failure_mutex);
   timing_mark_failures = 0;
 }
+std::size_t LiveTimingMarks() { return live_timing_marks.load(std::memory_order_relaxed); }
 
 void MisalignNextPinned(std::size_t bytes) {
   const std::scoped_lock lock(pinned_alignment_mutex);

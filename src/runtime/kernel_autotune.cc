@@ -189,7 +189,7 @@ std::expected<double, std::string> TimeOnDeviceStreamTracked(
     std::uint32_t timed_runs,
     const std::function<std::expected<void, std::string>(providers::NativeStream)>& launch,
     std::vector<providers::FenceId>& pending_fences, bool& unfenced_work, bool* stream_idle_in_out,
-    bool* fence_failed_out) {
+    bool* fence_failed_out, std::vector<providers::TimingMark>* pending_marks = nullptr) {
   const bool incoming_idle = (stream_idle_in_out != nullptr)
                                  ? (*stream_idle_in_out && !unfenced_work && pending_fences.empty())
                                  : false;
@@ -221,10 +221,16 @@ std::expected<double, std::string> TimeOnDeviceStreamTracked(
     const bool& recorded;
     const bool& unfenced;
     const std::vector<providers::FenceId>& fences;
+    std::vector<providers::TimingMark>* deferred_marks;
     ~MarkGuard() {
       if (!recorded || (!unfenced && fences.empty())) {
         providers::DestroyTimingMark(b);
         providers::DestroyTimingMark(a);
+      } else if (deferred_marks != nullptr) {
+        // Defer destroy-vs-retain until the outer drain completes so a
+        // recovered outer fence destroys the marks instead of leaking them.
+        if (b.handle != nullptr) deferred_marks->push_back(b);
+        if (a.handle != nullptr) deferred_marks->push_back(a);
       } else {
         // Timing marks may still be referenced by queued stream work: keep
         // them alive until process teardown rather than destroying them.
@@ -232,7 +238,7 @@ std::expected<double, std::string> TimeOnDeviceStreamTracked(
         base::RetainForProcess(a.handle);
       }
     }
-  } guard{*begin_mark, *end_mark, marks_recorded, unfenced_work, pending_fences};
+  } guard{*begin_mark, *end_mark, marks_recorded, unfenced_work, pending_fences, pending_marks};
 
   struct PendingSyncGuard {
     providers::DeviceExecution& exec;
@@ -1286,6 +1292,7 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
   };
   std::vector<PendingHostIds> pending_host_ids;
   std::vector<std::unique_ptr<kernels::StepProgram>> pending_programs;
+  std::vector<providers::TimingMark> pending_marks;
   std::unique_ptr<kernels::StepLaunch> step_launch;
   struct CleanupGuard {
     providers::VmmProvider& mem;
@@ -1294,6 +1301,7 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     std::vector<providers::FenceId>& fences;
     std::vector<PendingHostIds>& pending_host_ids_ref;
     std::vector<std::unique_ptr<kernels::StepProgram>>& pending_programs_ref;
+    std::vector<providers::TimingMark>& pending_marks_ref;
     const std::function<void(std::uint64_t)>& release_vmm_ref;
     std::unique_ptr<kernels::StepLaunch>& launch;
     std::unique_ptr<kernels::DeviceBackend>& backend;
@@ -1317,8 +1325,13 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       if (!idle_ref || unfenced_work_ref || !fences.empty()) {
         // Stream is not proven idle after async GPU work: keep VMM backing
         // mapped, workspaces bound, backend/launch/program handles alive,
-        // pending host upload buffers alive, and budget charges pinned until
-        // device teardown so the GPU cannot DMA/read freed memory.
+        // pending timing marks and host upload buffers alive, and budget
+        // charges pinned until device teardown so the GPU cannot DMA/read or
+        // signal freed memory.
+        for (const auto& mark : pending_marks_ref) {
+          base::RetainForProcess(mark.handle);
+        }
+        pending_marks_ref.clear();
         for (auto& host_buf : pending_host_ids_ref) {
           base::RetainForProcess(host_buf.data.release());
         }
@@ -1332,6 +1345,10 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
         budget_active_ref = false;
         return;
       }
+      for (const auto& mark : pending_marks_ref) {
+        providers::DestroyTimingMark(mark);
+      }
+      pending_marks_ref.clear();
       for (auto& host_buf : pending_host_ids_ref) {
         host_buf.data.reset();
         if (host_buf.charged_bytes != 0 && release_vmm_ref) {
@@ -1351,11 +1368,11 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       (void)mem.Release(back);
       (void)mem.Free(res);
     }
-  } cleanup{memory,         execution,         stream,        pending_fences,
-            pending_host_ids, pending_programs, release_vmm,  step_launch,
-            probe_backend,  *reservation,      *backing,      total_bytes,
-            mapped,         workspaces_bound,  unfenced_work, stream_proven_idle,
-            fence_failed,   budget_guard.active};
+  } cleanup{memory,         execution,        stream,        pending_fences,
+            pending_host_ids, pending_programs, pending_marks, release_vmm,
+            step_launch,    probe_backend,    *reservation,  *backing,
+            total_bytes,    mapped,           workspaces_bound, unfenced_work,
+            stream_proven_idle, fence_failed, budget_guard.active};
 
   if (auto m = memory.Map(*reservation, base::Bytes(0), *backing); !m) {
     return recoverable_skip("autotune Map: " + m.error().detail);
@@ -1826,7 +1843,7 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
           if (!ran) return std::unexpected(ran.error().detail);
           return {};
         },
-        pending_fences, unfenced_work, &idle_after_call, &timing_fence_failed);
+        pending_fences, unfenced_work, &idle_after_call, &timing_fence_failed, &pending_marks);
     stream_proven_idle = idle_after_call;
     if (!idle_after_call) {
       pending_programs.push_back(std::move(*program));
