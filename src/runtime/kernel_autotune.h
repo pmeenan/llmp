@@ -188,6 +188,17 @@ bool TryReserveStartupAutotuneBudget(std::uint64_t node_budget, std::uint64_t st
                                      std::uint64_t bytes,
                                      const std::function<bool(std::uint64_t)>& try_charge_host);
 
+// Computes the tightly packed single-expert byte stride for a kMatMulId probe
+// shape inside RunBackendStartupAutotune's compact VMM buffer (0 for other ops).
+std::expected<std::uint64_t, std::string> ProbeCompactExpertStride(
+    const AutotuneShapeCandidate& shape);
+
+// Builds a probe-only expert_stride callback returning the compact
+// single-expert stride for every kMatMulId shape in `shapes` (rather than a
+// live artifact's interleaved slab pitch).
+std::function<std::uint64_t(const ir::WeightRef&)> MakeProbeExpertStride(
+    std::span<const AutotuneShapeCandidate> shapes);
+
 // Full model-load startup micro-tuner over a device backend:
 // - Returns an empty `AutotuneResult` immediately when `!config.enabled`,
 //   `shapes.empty()`, `registry.size() == 0`, or no `(shape, M)` has >= 2
@@ -208,7 +219,8 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     const std::function<bool(std::uint64_t)>& charge,
     const std::function<void(std::uint64_t)>& release,
     const std::function<bool(std::uint64_t)>& reserve_vmm = {},
-    const std::function<void(std::uint64_t)>& release_vmm = {});
+    const std::function<void(std::uint64_t)>& release_vmm = {},
+    const std::function<std::uint64_t(const ir::WeightRef&)>& probe_expert_stride = {});
 
 }  // namespace llmp::runtime
 

@@ -248,6 +248,12 @@ bool Tuned(const Implementation& implementation, const CapabilityQuery& q) {
 bool MatchesTunedShape(const TunedShape& t, std::string_view implementation,
                        const CapabilityQuery& q) {
   if (t.op && *t.op != q.op) return false;
+  if (t.glu_kind) {
+    if (q.params.size() < sizeof(ir::GluParams)) return false;
+    ir::GluParams glu{};
+    std::memcpy(&glu, q.params.data(), sizeof(glu));
+    if (glu.kind != *t.glu_kind) return false;
+  }
   if (t.heads != 0 || t.kv_heads != 0 || t.kv_len != 0) {
     const auto q_op = std::ranges::find(q.operands, std::uint8_t{0}, &OperandFormat::operand);
     const auto k_op = std::ranges::find(q.operands, std::uint8_t{1}, &OperandFormat::operand);

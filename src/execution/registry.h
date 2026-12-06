@@ -371,6 +371,8 @@ struct TunedShape {
   // Optional MoE expert counts (W ne[2], ids ne[0]) when op is kMatMulId.
   std::uint16_t experts = 0;
   std::uint16_t active_experts = 0;
+  // Optional GLU activation kind when op is kMatMulGlu.
+  std::optional<ir::GluKind> glu_kind{};
   bool operator==(const TunedShape&) const = default;
 };
 static_assert(sizeof(TunedShape) <= 64);

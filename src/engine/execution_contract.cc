@@ -419,7 +419,9 @@ std::expected<ExecutionContract, std::string> ExecutionContract::Create(
                              &format::EncodingInfo::id) == format::Encodings().end()) ||
           (tune.weight_encoding &&
            std::ranges::find(format::Encodings(), *tune.weight_encoding,
-                             &format::EncodingInfo::id) == format::Encodings().end())) {
+                             &format::EncodingInfo::id) == format::Encodings().end()) ||
+          (tune.glu_kind && static_cast<std::uint8_t>(*tune.glu_kind) >
+                                static_cast<std::uint8_t>(ir::GluKind::kRelu2))) {
         return std::unexpected("execution compatibility has an invalid immutable tuning key");
       }
       hash.Text(tune.implementation);
@@ -445,6 +447,8 @@ std::expected<ExecutionContract, std::string> ExecutionContract::Create(
       hash.Number(tune.kv_len);
       hash.Number(tune.experts);
       hash.Number(tune.active_experts);
+      hash.Number(tune.glu_kind.has_value());
+      if (tune.glu_kind) hash.Number(static_cast<std::uint8_t>(*tune.glu_kind));
     }
     hash.Digest(stage.backend.recipe);
     hash.Digest(stage.backend.build);

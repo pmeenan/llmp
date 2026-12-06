@@ -59,7 +59,9 @@ std::expected<std::uint64_t, std::string> OwnedDeviceFacts::Bound(const DeviceFa
              format::Encodings().end()) ||
         (tune.weight_encoding &&
          std::ranges::find(format::Encodings(), *tune.weight_encoding, &format::EncodingInfo::id) ==
-             format::Encodings().end()))
+             format::Encodings().end()) ||
+        (tune.glu_kind && static_cast<std::uint8_t>(*tune.glu_kind) >
+                              static_cast<std::uint8_t>(ir::GluKind::kRelu2)))
       return std::unexpected("owned device facts have an invalid tuning key");
     for (std::size_t j = 0; j < i; ++j) {
       const auto& before = facts.tuned[j];
@@ -72,7 +74,7 @@ std::expected<std::uint64_t, std::string> OwnedDeviceFacts::Bound(const DeviceFa
           before.measured_winner == tune.measured_winner && before.op == tune.op &&
           before.heads == tune.heads && before.kv_heads == tune.kv_heads &&
           before.kv_len == tune.kv_len && before.experts == tune.experts &&
-          before.active_experts == tune.active_experts)
+          before.active_experts == tune.active_experts && before.glu_kind == tune.glu_kind)
         return std::unexpected("owned device facts repeat a tuning key");
     }
     if (!add(tune.implementation.size()) || !add(1))

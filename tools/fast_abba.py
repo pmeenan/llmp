@@ -1680,13 +1680,15 @@ def run_arm_workload(
         if not sampler.start():
             sampler = None
 
+    block_num = block_idx + 1
+
     def _budget(ctx: str) -> float:
         return _remaining_block_timeout(
             request_timeout_s=cfg.request_timeout_s,
             block_deadline=block_deadline,
             block_started=blk_started,
             block_timeout_s=cfg.block_timeout_s,
-            block_idx=block_idx,
+            block_idx=block_num,
             blocks_completed=blocks_completed,
             phase=phase,
             context=ctx,
@@ -1723,10 +1725,10 @@ def run_arm_workload(
                 elapsed = time.monotonic() - blk_started
                 phase_str = f" phase={phase}" if phase else ""
                 raise BlockTimeoutError(
-                    f"block {block_idx}{phase_str} timed out during {context_label} "
+                    f"block {block_num}{phase_str} timed out during {context_label} "
                     f"(--block-timeout {cfg.block_timeout_s:.1f}s, elapsed {elapsed:.1f}s); "
                     f"{blocks_completed} completed block(s) persisted",
-                    block_idx=block_idx,
+                    block_idx=block_num,
                     timeout_s=cfg.block_timeout_s,
                     elapsed_s=elapsed,
                     blocks_completed=blocks_completed,
@@ -1766,10 +1768,10 @@ def run_arm_workload(
                 elapsed = time.monotonic() - blk_started
                 phase_str = f" phase={phase}" if phase else ""
                 raise BlockTimeoutError(
-                    f"block {block_idx}{phase_str} timed out during {context_label} "
+                    f"block {block_num}{phase_str} timed out during {context_label} "
                     f"(--block-timeout {cfg.block_timeout_s:.1f}s, elapsed {elapsed:.1f}s); "
                     f"{blocks_completed} completed block(s) persisted",
-                    block_idx=block_idx,
+                    block_idx=block_num,
                     timeout_s=cfg.block_timeout_s,
                     elapsed_s=elapsed,
                     blocks_completed=blocks_completed,
@@ -1790,8 +1792,8 @@ def run_arm_workload(
             if nonce_allocator is not None
             else PromptNonceAllocator.from_ids(
                 ids,
-                depths=depths,
-                cells=cfg.cells,
+                depths=depths if run_speed else (),
+                cells=cfg.cells if run_batch else (),
                 repeats=cfg.repeats,
                 gen=cfg.gen,
                 gen_long=cfg.gen_long,
@@ -2801,7 +2803,7 @@ def run_abba(
         "no_solo": cfg.no_solo,
         "ignore_eos": cfg.ignore_eos,
         "unique_prompts": cfg.unique_prompts,
-        "prompt_schedule": "shared_paired_v3" if cfg.unique_prompts else "corpus_default",
+        "prompt_schedule": "shared_paired_v4" if cfg.unique_prompts else "corpus_default",
         "skip_speed": cfg.skip_speed,
         "skip_batch": cfg.skip_batch,
         "near_tie_margin": cfg.near_tie_margin,
@@ -3089,7 +3091,7 @@ def run_abba(
                             run_batch=run_batch,
                             block_deadline=block_deadline,
                             block_started=block_started,
-                            block_idx=b_idx,
+                            block_idx=b_idx - 1,
                             arm_rep=arm_rep,
                             blocks_completed=len(phase_completed),
                             phase=phase_name,
@@ -3106,7 +3108,7 @@ def run_abba(
                             run_batch=run_batch,
                             block_deadline=block_deadline,
                             block_started=block_started,
-                            block_idx=b_idx,
+                            block_idx=b_idx - 1,
                             arm_rep=arm_rep,
                             blocks_completed=len(phase_completed),
                             phase=phase_name,
@@ -3265,7 +3267,7 @@ def run_abba(
                                 label,
                                 block_deadline=block_deadline,
                                 block_started=block_started,
-                                block_idx=b_idx,
+                                block_idx=b_idx - 1,
                                 arm_rep=arm_rep,
                                 blocks_completed=len(completed_blocks),
                             )
@@ -3278,7 +3280,7 @@ def run_abba(
                                 label,
                                 block_deadline=block_deadline,
                                 block_started=block_started,
-                                block_idx=b_idx,
+                                block_idx=b_idx - 1,
                                 arm_rep=arm_rep,
                                 blocks_completed=len(completed_blocks),
                             )
@@ -3400,7 +3402,7 @@ def run_abba(
                         label,
                         block_deadline=block_deadline,
                         block_started=block_started,
-                        block_idx=b_idx,
+                        block_idx=b_idx - 1,
                         arm_rep=arm_rep,
                         blocks_completed=len(completed_blocks),
                     )

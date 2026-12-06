@@ -2732,7 +2732,7 @@ class ResumeAndBlockTimeoutTests(unittest.TestCase):
                 model_size_gib=10.0,
             )
             self.assertTrue(summary["provenance"]["unique_prompts"])
-            self.assertEqual(summary["provenance"]["prompt_schedule"], "shared_paired_v3")
+            self.assertEqual(summary["provenance"]["prompt_schedule"], "shared_paired_v4")
 
             # Warmup sends identical prompts to both engines; compare full prompt
             # sequences (sorting concurrent C2 requests within each batch by
@@ -3045,6 +3045,110 @@ class ResumeAndBlockTimeoutTests(unittest.TestCase):
             fa.PromptNonceAllocator.from_ids([42] * 128)
         with self.assertRaisesRegex(ValueError, "at least 2 distinct"):
             fa.PromptNonceAllocator([])
+
+    def test_one_block_one_token_prompt_five_ids_zero_overflow(self) -> None:
+        """1-block ABBA with 1-token prompts and 5 corpus IDs zero-bases block 1 to index 0."""
+        tracker = _OverlapTracker()
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = pathlib.Path(td) / "abba_1tok_5ids"
+            ids = [10, 20, 30, 40, 50]
+            llmp_srv, ref_srv = self._make_pair(tracker)
+            cfg = self._small_cfg(
+                blocks=1,
+                depths=(1,),
+                cells=(),
+                repeats=1,
+                gen=8,
+                prompt=1,
+                mode="dual",
+                split_phases="never",
+                unique_prompts=True,
+                skip_batch=True,
+                no_solo=True,
+            )
+            summary = fa.run_abba(
+                cfg=cfg,
+                ids=ids,
+                llmp_server=llmp_srv,
+                ref_server=ref_srv,
+                out_dir=out_dir,
+                model_size_gib=10.0,
+            )
+            self.assertEqual(summary["provenance"]["prompt_schedule"], "shared_paired_v4")
+            self.assertEqual(summary["blocks_completed"], 1)
+
+    def test_llmp_only_skip_batch_default_cells_one_token_prompt_five_ids(self) -> None:
+        """--llmp-only --skip-batch with default C1/C2/C4 cells and 5 IDs only allocates speed tags."""
+        tracker = _OverlapTracker()
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = pathlib.Path(td) / "llmp_only_skip_batch"
+            ids = [10, 20, 30, 40, 50]
+            llmp_srv, _ = self._make_pair(tracker)
+            cfg = self._small_cfg(
+                blocks=1,
+                depths=(1,),
+                cells=(1, 2, 4),
+                repeats=1,
+                gen=8,
+                prompt=1,
+                mode="dual",
+                split_phases="never",
+                unique_prompts=True,
+                skip_batch=True,
+                no_solo=True,
+            )
+            summary = fa.run_llmp_only(
+                cfg=cfg,
+                ids=ids,
+                llmp_server=llmp_srv,
+                out_dir=out_dir,
+            )
+            self.assertEqual(summary.get("mode"), "llmp_only")
+            self.assertGreater(len(llmp_srv.requests_seen), 0)
+
+    def test_resume_rejects_shared_paired_v3_under_v4(self) -> None:
+        """--resume refuses a checkpoint written under shared_paired_v3 now that schedule is v4."""
+        tracker = _OverlapTracker()
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = pathlib.Path(td) / "resume_v3_reject"
+            ids = list(range(100, 356))
+            llmp_srv, ref_srv = self._make_pair(tracker)
+            cfg = self._small_cfg(
+                blocks=2,
+                depths=(64,),
+                cells=(1,),
+                repeats=1,
+                gen=8,
+                prompt=32,
+                mode="dual",
+                split_phases="never",
+                unique_prompts=True,
+                no_solo=True,
+            )
+            fa.run_abba(
+                cfg=cfg,
+                ids=ids,
+                llmp_server=llmp_srv,
+                ref_server=ref_srv,
+                out_dir=out_dir,
+                model_size_gib=10.0,
+            )
+            ckpt_path = out_dir / "checkpoint.json"
+            self.assertTrue(ckpt_path.exists())
+            ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            ckpt["provenance"]["prompt_schedule"] = "shared_paired_v3"
+            ckpt_path.write_text(json.dumps(ckpt), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "prompt_schedule"):
+                fa.run_abba(
+                    cfg=cfg,
+                    ids=ids,
+                    llmp_server=llmp_srv,
+                    ref_server=ref_srv,
+                    out_dir=out_dir,
+                    model_size_gib=10.0,
+                    resume=True,
+                )
 
 
 if __name__ == "__main__":

@@ -1631,22 +1631,20 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                   }
                 }
                 const StartupAutotuneConfig autotune_cfg{.enabled = options.autotune};
+                const auto probe_expert_stride = MakeProbeExpertStride(shapes);
                 auto tuned = RunBackendStartupAutotune(
                     autotune_cfg, dev_facts, hold->backend->registry(), stage0_policy, shapes,
                     node.memory(), node.device_class(), node.execution(),
                     node.stream(static_cast<std::uint32_t>(index)),
-                    [&node, index, frozen = recipe.frozen_host_masks, held]() {
+                    [&node, index, frozen = recipe.frozen_host_masks, probe_expert_stride]() {
                       // Single-op autotune probes run sequentially on one stream with
-                      // allow_lanes=false, so the probe backend must have 0 concurrent lanes.
+                      // allow_lanes=false, so the probe backend must have 0 concurrent lanes,
+                      // and use the compact probe expert stride matching the probe VMM buffer.
                       kernels::DeviceBackendOptions probe_opts{
                           .lower = {.device_masks = true,
                                     .frozen_host_masks = frozen,
                                     .index_scratch_limit = kServingReaderScratchBytes,
-                                    .expert_stride = [held](const ir::WeightRef& ref)
-                                        -> std::uint64_t {
-                                      const auto at = held->pitch.find(ref);
-                                      return at == held->pitch.end() ? 0 : at->second;
-                                    }},
+                                    .expert_stride = probe_expert_stride},
                           .lanes = {}};
                       return engine::CreateDeviceBackend(node, static_cast<std::uint32_t>(index),
                                                          std::move(probe_opts));
@@ -1662,7 +1660,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                           node.host_counted(), node.token_charged(), node.request_charged(), bytes,
                           [&node](std::uint64_t n) { return node.TryChargeHost(n); });
                     },
-                    [&node](std::uint64_t bytes) { node.UnchargeHost(bytes); });
+                    [&node](std::uint64_t bytes) { node.UnchargeHost(bytes); },
+                    probe_expert_stride);
                 if (!tuned) return Error(tuned.error());
                 if (!tuned->tuned.empty()) {
                   autotuned.MergeFrom(tuned->tuned);

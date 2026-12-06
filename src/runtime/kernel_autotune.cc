@@ -90,7 +90,8 @@ void OwnedTunedShapes::MergeFrom(const OwnedTunedShapes& other) {
           existing.weight_encoding == incoming.weight_encoding && existing.op == incoming.op &&
           existing.heads == incoming.heads && existing.kv_heads == incoming.kv_heads &&
           existing.kv_len == incoming.kv_len && existing.experts == incoming.experts &&
-          existing.active_experts == incoming.active_experts) {
+          existing.active_experts == incoming.active_experts &&
+          existing.glu_kind == incoming.glu_kind) {
         auto owned = std::make_unique<std::string>(incoming.implementation);
         execution::TunedShape updated = incoming;
         updated.implementation = *owned;
@@ -833,11 +834,11 @@ std::expected<ProbeBuffers, std::string> ProbeBufferSizes(const AutotuneShapeCan
   if (shape.op == ir::Primitive(ir::Op::kMatMulId)) {
     const std::uint64_t experts = std::max<std::uint64_t>(shape.experts, 1);
     const std::uint64_t active = std::max<std::uint64_t>(shape.active_experts, 1);
-    const format::TensorFormat w_fmt{
+    const format::TensorFormat one_fmt{
         .encoding = shape.weight_encoding,
         .params = shape.weight_params,
         .layout = shape.weight_layout,
-        .shape = format::Shape{.ne = {shape.k, shape.n, experts, 1}, .rank = 3},
+        .shape = format::Shape{.ne = {shape.k, shape.n, 1, 1}, .rank = 2},
     };
     const format::TensorFormat x_fmt{
         .encoding = shape.input_encoding,
@@ -854,12 +855,29 @@ std::expected<ProbeBuffers, std::string> ProbeBufferSizes(const AutotuneShapeCan
         .layout = shape.output_layout,
         .shape = format::Shape{.ne = {shape.n, active, rows, 1}, .rank = 3},
     };
-    auto w_bytes = TotalPartsBytes(w_fmt);
+    auto one_parts = format::PartsOf(one_fmt);
     auto x_bytes = TotalPartsBytes(x_fmt);
     auto ids_bytes = TotalPartsBytes(ids_fmt);
     auto y_bytes = TotalPartsBytes(y_fmt);
-    if (!w_bytes || !x_bytes || !ids_bytes || !y_bytes) return std::unexpected("PartsOf failed");
-    return ProbeBuffers{.weight_bytes = *w_bytes,
+    if (!one_parts || one_parts->parts().empty() || !x_bytes || !ids_bytes || !y_bytes) {
+      return std::unexpected("PartsOf failed");
+    }
+    std::uint64_t total_w = 0;
+    for (const auto& part : one_parts->parts()) {
+      const std::uint64_t slice = std::max(part.bytes, part.readable);
+      if (slice == 0) return std::unexpected("empty MoE weight part");
+      std::uint64_t last_off = 0;
+      std::uint64_t part_bytes = 0;
+      if (__builtin_mul_overflow(experts - 1, slice, &last_off) ||
+          __builtin_add_overflow(last_off, slice, &part_bytes)) {
+        return std::unexpected("autotune MoE part size overflow");
+      }
+      const std::uint64_t aligned = AlignUp(part_bytes, 256);
+      if (aligned < part_bytes || __builtin_add_overflow(total_w, aligned, &total_w)) {
+        return std::unexpected("autotune MoE total weight size overflow");
+      }
+    }
+    return ProbeBuffers{.weight_bytes = total_w,
                         .act_bytes = *x_bytes + *ids_bytes + *y_bytes + 4096};
   }
   if (shape.op == ir::Primitive(ir::Op::kAttention)) {
@@ -944,6 +962,8 @@ execution::TunedShape MakeTunedShape(std::string_view impl_name,
         std::clamp<std::uint64_t>(shape.experts, 1, std::numeric_limits<std::uint16_t>::max()));
     ts.active_experts = static_cast<std::uint16_t>(std::clamp<std::uint64_t>(
         shape.active_experts, 1, std::numeric_limits<std::uint16_t>::max()));
+  } else if (shape.op == ir::Fused(ir::FusedKind::kMatMulGlu)) {
+    ts.glu_kind = shape.glu_kind;
   }
   return ts;
 }
@@ -1031,6 +1051,68 @@ std::expected<AutotuneResult, std::string> MaybeRunStartupAutotune(
   return RunStartupAutotune(selection, shapes, timer, config.options);
 }
 
+namespace {
+
+ir::WeightRef DisambiguatedProbeWeightRef(const AutotuneShapeCandidate& shape,
+                                          std::vector<ir::WeightRef>& used_refs) {
+  ir::WeightRef ref = shape.weight_ref.value_or(ir::WeightRef{.component = 0, .layer = 0});
+  while (std::ranges::find(used_refs, ref) != used_refs.end()) {
+    ++ref.layer;
+  }
+  used_refs.push_back(ref);
+  return ref;
+}
+
+}  // namespace
+
+std::expected<std::uint64_t, std::string> ProbeCompactExpertStride(
+    const AutotuneShapeCandidate& shape) {
+  if (shape.op != ir::Primitive(ir::Op::kMatMulId)) {
+    return std::uint64_t{0};
+  }
+  if (shape.k == 0 || shape.n == 0) {
+    return std::unexpected("invalid kMatMulId dimensions for compact expert stride");
+  }
+  const format::TensorFormat one_fmt{
+      .encoding = shape.weight_encoding,
+      .params = shape.weight_params,
+      .layout = shape.weight_layout,
+      .shape = format::Shape{.ne = {shape.k, shape.n, 1, 1}, .rank = 2},
+  };
+  auto one_parts = format::PartsOf(one_fmt);
+  if (!one_parts || one_parts->parts().empty()) {
+    return std::unexpected("PartsOf failed for compact expert stride");
+  }
+  std::uint64_t max_slice_bytes = 0;
+  for (const auto& part : one_parts->parts()) {
+    const std::uint64_t slice = std::max(part.bytes, part.readable);
+    if (slice == 0) {
+      return std::unexpected("empty MoE weight part for compact expert stride");
+    }
+    max_slice_bytes = std::max(max_slice_bytes, slice);
+  }
+  return max_slice_bytes;
+}
+
+std::function<std::uint64_t(const ir::WeightRef&)> MakeProbeExpertStride(
+    std::span<const AutotuneShapeCandidate> shapes) {
+  std::vector<std::pair<ir::WeightRef, std::uint64_t>> strides;
+  std::vector<ir::WeightRef> used_refs;
+  for (const auto& shape : shapes) {
+    if (shape.op != ir::Primitive(ir::Op::kMatMulId)) continue;
+    const ir::WeightRef wref = DisambiguatedProbeWeightRef(shape, used_refs);
+    auto stride = ProbeCompactExpertStride(shape);
+    if (!stride || *stride == 0) continue;
+    strides.emplace_back(wref, *stride);
+  }
+  return [strides = std::move(strides)](const ir::WeightRef& ref) -> std::uint64_t {
+    for (const auto& [wref, stride] : strides) {
+      if (wref == ref) return stride;
+    }
+    return 0;
+  };
+}
+
 std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     const StartupAutotuneConfig& config, const planner::DeviceFacts& device,
     const execution::Registry& registry, const planner::Policy& policy,
@@ -1041,7 +1123,8 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     const std::function<bool(std::uint64_t)>& charge,
     const std::function<void(std::uint64_t)>& release,
     const std::function<bool(std::uint64_t)>& reserve_vmm,
-    const std::function<void(std::uint64_t)>& release_vmm) {
+    const std::function<void(std::uint64_t)>& release_vmm,
+    const std::function<std::uint64_t(const ir::WeightRef&)>& probe_expert_stride) {
   if (!config.enabled || shapes.empty() || registry.size() == 0 || device.arch == 0 ||
       device.device_class == "fake" || device.device_class == "cpu") {
     return AutotuneResult{};
@@ -1061,9 +1144,14 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
   constexpr std::uint64_t kMaxAutotuneWeightBytes = std::uint64_t{256} << 20U;
   constexpr std::uint64_t kAutotunePoolBytes = std::uint64_t{32} << 20U;
   std::vector<AutotuneShapeCandidate> raceable;
+  std::vector<ir::WeightRef> used_moe_refs;
   std::uint64_t max_weight_bytes = 0;
   std::uint64_t max_act_bytes = 0;
   for (const auto& shape : shapes) {
+    std::optional<ir::WeightRef> resolved_moe_ref;
+    if (shape.op == ir::Primitive(ir::Op::kMatMulId)) {
+      resolved_moe_ref = DisambiguatedProbeWeightRef(shape, used_moe_refs);
+    }
     if (!IsAutotuneOpSupported(shape.op) || shape.k == 0 || shape.n == 0) continue;
 
     bool has_race = false;
@@ -1080,7 +1168,11 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       max_weight_bytes = std::max(max_weight_bytes, bufs->weight_bytes);
       max_act_bytes = std::max(max_act_bytes, bufs->act_bytes);
     }
-    if (has_race) raceable.push_back(shape);
+    if (has_race) {
+      AutotuneShapeCandidate copy = shape;
+      if (resolved_moe_ref) copy.weight_ref = *resolved_moe_ref;
+      raceable.push_back(copy);
+    }
   }
   if (raceable.empty()) {
     return AutotuneResult{};
@@ -1141,13 +1233,16 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
   bool stream_used = false;
   bool stream_proven_idle = true;
   bool fence_failed = false;
+  bool prior_fence_failed = false;
   std::vector<providers::FenceId> pending_fences;
+  std::vector<std::unique_ptr<std::vector<std::int32_t>>> pending_host_ids;
   std::unique_ptr<kernels::StepLaunch> step_launch;
   struct CleanupGuard {
     providers::VmmProvider& mem;
     providers::DeviceExecution& exec;
     providers::StreamId sid;
     std::vector<providers::FenceId>& fences;
+    std::vector<std::unique_ptr<std::vector<std::int32_t>>>& pending_host_ids_ref;
     std::unique_ptr<kernels::StepLaunch>& launch;
     std::unique_ptr<kernels::DeviceBackend>& backend;
     providers::ReservationId res;
@@ -1170,14 +1265,19 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       }
       if (!idle_ref || !fences.empty()) {
         // Stream is not proven idle after async GPU work: keep VMM backing
-        // mapped, workspaces bound, backend/launch handles alive, and budget
-        // charge pinned until device teardown so the GPU cannot DMA/read freed
-        // memory.
+        // mapped, workspaces bound, backend/launch handles alive, pending host
+        // upload buffers alive, and budget charge pinned until device teardown
+        // so the GPU cannot DMA/read freed memory.
+        for (auto& host_buf : pending_host_ids_ref) {
+          base::RetainForProcess(host_buf.release());
+        }
+        pending_host_ids_ref.clear();
         base::RetainForProcess(launch.release());
         base::RetainForProcess(backend.release());
         budget_active_ref = false;
         return;
       }
+      pending_host_ids_ref.clear();
       launch.reset();
       if (bound_ref && backend) {
         backend->ReleaseWorkspaces();
@@ -1189,9 +1289,10 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       (void)mem.Release(back);
       (void)mem.Free(res);
     }
-  } cleanup{memory,         execution,   stream,          pending_fences, step_launch,
-            probe_backend,  *reservation, *backing,       total_bytes,    mapped,
-            workspaces_bound, stream_used, stream_proven_idle, fence_failed, budget_guard.active};
+  } cleanup{memory,         execution,        stream,          pending_fences,  pending_host_ids,
+            step_launch,    probe_backend,    *reservation,    *backing,        total_bytes,
+            mapped,         workspaces_bound, stream_used,     stream_proven_idle, fence_failed,
+            budget_guard.active};
 
   if (auto m = memory.Map(*reservation, base::Bytes(0), *backing); !m) {
     return recoverable_skip("autotune Map: " + m.error().detail);
@@ -1244,6 +1345,8 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
   if (probe_backend->persistent_bytes() != 0) {
     workspaces.push_back(pers_ws_addr);
   }
+  stream_used = true;
+  stream_proven_idle = false;
   if (auto bound = probe_backend->BindWorkspaces(workspaces); !bound) {
     return recoverable_skip("autotune BindWorkspaces: " + bound.error());
   }
@@ -1299,6 +1402,7 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     };
 
     ir::TensorId moe_ids_tensor{};
+    std::vector<std::pair<std::string, kernels::ExpertPartBinding>> moe_expert_bindings;
     if (shape.op == ir::Primitive(ir::Op::kMatMul)) {
       const format::TensorFormat w_fmt{
           .encoding = shape.weight_encoding,
@@ -1368,9 +1472,73 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
           .shape = format::Shape{.ne = {active, rows, 1, 1}, .rank = 2},
       };
       const auto w_id = builder.Weight(w_fmt, wref);
-      if (auto packed = pack_weight_parts(w_id, wref, w_fmt, "autotune.weight"); !packed) {
-        return std::unexpected(packed.error());
+      format::TensorFormat one_fmt = w_fmt;
+      one_fmt.shape.rank = 2;
+      one_fmt.shape.ne[2] = 1;
+      one_fmt.shape.ne[3] = 1;
+      auto one_parts = format::PartsOf(one_fmt);
+      if (!one_parts || one_parts->parts().empty()) {
+        return std::unexpected("PartsOf failed for MoE probe weight");
       }
+      auto compact_stride = ProbeCompactExpertStride(shape);
+      if (!compact_stride || *compact_stride == 0) {
+        return std::unexpected(compact_stride ? "invalid compact expert stride"
+                                              : compact_stride.error());
+      }
+      const std::uint64_t configured_stride =
+          probe_expert_stride ? probe_expert_stride(wref) : 0;
+      const bool single_data_part = one_parts->parts().size() == 1 &&
+                                    one_parts->parts()[0].role == format::PartRole::kData;
+      if (!single_data_part && configured_stride != 0) {
+        std::uint64_t last_off = 0;
+        std::uint64_t req = 0;
+        if (configured_stride < *compact_stride ||
+            __builtin_mul_overflow(experts - 1, configured_stride, &last_off) ||
+            __builtin_add_overflow(last_off, *compact_stride, &req) || req > weight_bytes) {
+          return std::unexpected("autotune MoE expert stride exceeds weight buffer");
+        }
+      }
+      std::uint64_t cur_addr = next_weight_addr;
+      components::StepWeight sw{.tensor = w_id, .ref = wref, .parts = {}};
+      for (std::size_t part_idx = 0; part_idx < one_parts->parts().size(); ++part_idx) {
+        const auto& part = one_parts->parts()[part_idx];
+        const std::uint64_t min_pitch = std::max(part.bytes, part.readable);
+        if (min_pitch == 0) {
+          return std::unexpected("empty MoE probe weight part");
+        }
+        const std::uint64_t pitch =
+            (single_data_part && configured_stride != 0) ? configured_stride : min_pitch;
+        std::uint64_t last_expert_offset = 0;
+        std::uint64_t part_bytes = 0;
+        std::uint64_t alloc_bytes = 0;
+        if (pitch < min_pitch ||
+            __builtin_mul_overflow(experts - 1, pitch, &last_expert_offset) ||
+            __builtin_add_overflow(last_expert_offset, part.readable, &part_bytes) ||
+            __builtin_add_overflow(last_expert_offset, min_pitch, &alloc_bytes)) {
+          return std::unexpected("autotune MoE expert stride exceeds weight buffer");
+        }
+        const std::uint64_t packed_extent = AlignUp(std::max(part_bytes, alloc_bytes), 256);
+        std::uint64_t next_addr = 0;
+        if (packed_extent < std::max(part_bytes, alloc_bytes) ||
+            __builtin_add_overflow(cur_addr, packed_extent, &next_addr) ||
+            next_addr > weight_addr + weight_bytes) {
+          return std::unexpected("autotune MoE expert stride exceeds weight buffer");
+        }
+        const std::string part_name = std::format("autotune.weight.{}", part_idx);
+        part_addrs.push_back(BoundPart{.ref = wref, .role = part.role, .addr = cur_addr});
+        sw.parts.emplace_back(part_name, part.role);
+        moe_expert_bindings.emplace_back(
+            part_name, kernels::ExpertPartBinding{
+                           .address = cur_addr,
+                           .bytes = part_bytes,
+                           .pitch = pitch,
+                           .format = one_fmt,
+                           .role = part.role,
+                       });
+        cur_addr = next_addr;
+      }
+      next_weight_addr = cur_addr;
+      step_weights.push_back(std::move(sw));
       const auto x_id = builder.Input(x_fmt);
       const auto ids_id = builder.Input(ids_fmt);
       moe_ids_tensor = ids_id;
@@ -1448,6 +1616,17 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     addresses.weight_alignment = [](const ir::WeightRef&, format::PartRole) -> std::uint64_t {
       return 256;
     };
+    if (!moe_expert_bindings.empty()) {
+      addresses.expert_part =
+          [bindings = std::move(moe_expert_bindings)](
+              std::uint16_t,
+              std::string_view name) -> std::optional<kernels::ExpertPartBinding> {
+        for (const auto& [part_name, binding] : bindings) {
+          if (part_name == name) return binding;
+        }
+        return std::nullopt;
+      };
+    }
     addresses.activations = act_addr;
     addresses.activation_bytes = act_bytes;
     addresses.activation_alignment = 256;
@@ -1463,7 +1642,7 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       return std::unexpected("autotune Bind failed: " + bound.error().detail);
     }
 
-    if ((stream_used || !pending_fences.empty()) && !stream_proven_idle) {
+    if (prior_fence_failed) {
       return std::unexpected("autotune stream not proven idle after prior fence failure");
     }
 
@@ -1513,8 +1692,9 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
           stream_proven_idle = true;
           stream_used = false;
         } else {
-          // Keep host_ids alive until teardown if the copy fence could not be proven idle.
-          base::RetainForProcess(host_ids.release());
+          // Keep host_ids alive until the final fence decision in CleanupGuard.
+          pending_host_ids.push_back(std::move(host_ids));
+          prior_fence_failed = true;
           return std::unexpected("autotune MoE ids fence failed: " + waited.error());
         }
       } else {
@@ -1537,6 +1717,8 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     if (idle_after_call) {
       stream_proven_idle = true;
       stream_used = false;
+    } else {
+      prior_fence_failed = true;
     }
     return timed;
   };
@@ -1726,6 +1908,14 @@ std::optional<OwnedTunedShapes> LoadKernelAutotuneCache(const std::filesystem::p
       if (!aev || *aev < 0 || *aev > UINT16_MAX) return std::nullopt;
       shape.active_experts = static_cast<std::uint16_t>(*aev);
     }
+    if (const auto gk = item.find("glu_kind"); gk) {
+      if (!gk->is_integer()) return std::nullopt;
+      const auto gkv = gk->int64();
+      if (!gkv || *gkv < 0 || *gkv > static_cast<std::int64_t>(ir::GluKind::kRelu2)) {
+        return std::nullopt;
+      }
+      shape.glu_kind = static_cast<ir::GluKind>(*gkv);
+    }
     float speedup = 1.0F;
     if (const auto sp = item.find("speedup"); sp && sp->is_number()) {
       const auto sv = sp->float64();
@@ -1816,6 +2006,9 @@ std::expected<void, std::string> SaveKernelAutotuneCache(const std::filesystem::
     }
     if (s.active_experts != 0) {
       payload += std::format(",\"active_experts\":{}", s.active_experts);
+    }
+    if (s.glu_kind) {
+      payload += std::format(",\"glu_kind\":{}", static_cast<std::uint32_t>(*s.glu_kind));
     }
     payload += '}';
   }
