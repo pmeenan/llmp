@@ -2068,12 +2068,17 @@ __device__ __forceinline__ void SplitFp8Scale(float sc, float scale_fix, float& 
   }
   int exp = 0;
   const float m = frexpf(sc, &exp);
+  // frexpf returns |m| in [0.5, 1.0) with sc = m * 2^exp. Using raw_exp = exp - 1
+  // gives 2^raw_exp <= |sc| < 2^(raw_exp + 1) and |2*m| in [1.0, 2.0), so the
+  // pre-scaled weight never inflates above |w * sc| before accumulation.
   // BF16 normal exponents span [-126, 127]; E4M3FN non-zero magnitudes span
   // [2^-9, 1.75 * 2^8]. Keep e4m3 * 2^p_exp strictly inside normal BF16.
   constexpr int kBf16MaxExp = 127;
   constexpr int kMinSafeExp = -(kBf16MaxExp - 1) + 9;
   constexpr int kMaxSafeExp = kBf16MaxExp - 8;
-  const int p_exp = exp < kMinSafeExp ? kMinSafeExp : (exp > kMaxSafeExp ? kMaxSafeExp : exp);
+  const int raw_exp = exp - 1;
+  const int p_exp =
+      raw_exp < kMinSafeExp ? kMinSafeExp : (raw_exp > kMaxSafeExp ? kMaxSafeExp : raw_exp);
   pow2_fix = ldexpf(scale_fix, p_exp);
   mant = ldexpf(m, exp - p_exp);
 }

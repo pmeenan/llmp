@@ -2424,6 +2424,55 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
                   "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8");
       }
 
+      // P2 #3 (re-review): Ada's dense and fused-GLU W8A8 crossover at
+      // kDequantGemmMinRows (512) must apply identically to F32 and BF16 input
+      // storage: rows 17, 64, 511 must NOT select .w8a8; row 512 MUST select .w8a8.
+      for (const std::uint64_t rows :
+           {std::uint64_t{17}, std::uint64_t{64}, std::uint64_t{511}, std::uint64_t{512}}) {
+        const bool expect_w8a8 = rows >= de::kDequantGemmMinRows;
+        for (const bool bf16_x : {false, true}) {
+          SCOPED_TRACE(std::format("rows={} bf16_x={}", rows, bf16_x));
+          auto dense_ops = fp8_matmul_ops;
+          dense_ops[1].encoding = bf16_x ? fmt::Encoding::kBF16 : fmt::Encoding::kF32;
+          dense_ops[1].ne[1] = rows;
+          dense_ops[2].ne[1] = rows;
+          ex::CapabilityQuery q_dense = q_w8a8;
+          q_dense.operands = dense_ops;
+          q_dense.rows = rows;
+          const auto cands = ex::Candidates(*created, q_dense);
+          ASSERT_FALSE(cands.empty());
+          const bool has_w8a8 = std::ranges::any_of(cands, [&](std::size_t idx) {
+            return created->at(idx).name == "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8";
+          });
+          EXPECT_EQ(has_w8a8, expect_w8a8);
+          if (expect_w8a8) {
+            EXPECT_EQ(created->at(cands.front()).name,
+                      "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8");
+          } else {
+            EXPECT_NE(created->at(cands.front()).name,
+                      "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8");
+          }
+
+          auto glu_ops = fp8_glu_declared;
+          glu_ops[2].encoding = bf16_x ? fmt::Encoding::kBF16 : fmt::Encoding::kF32;
+          glu_ops[2].ne[1] = rows;
+          glu_ops[3].ne[1] = rows;
+          ex::CapabilityQuery q_glu = q_glu_w8a8;
+          q_glu.operands = glu_ops;
+          q_glu.rows = rows;
+          const auto glu_cands = ex::Candidates(*created, q_glu);
+          const bool has_glu_w8a8 = std::ranges::any_of(glu_cands, [&](std::size_t idx) {
+            return created->at(idx).name == "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8";
+          });
+          EXPECT_EQ(has_glu_w8a8, expect_w8a8);
+          if (expect_w8a8) {
+            ASSERT_FALSE(glu_cands.empty());
+            EXPECT_EQ(created->at(glu_cands.front()).name,
+                      "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8");
+          }
+        }
+      }
+
       // P2: .w8a8 requires K % 128 == 0 to match TryLaunchFp8MmaDequantGemm{,Glu}.
       // Per-tensor FP8 with K=192 must decline .w8a8 and select .split (W8A16),
       // while K=256 selects .w8a8.

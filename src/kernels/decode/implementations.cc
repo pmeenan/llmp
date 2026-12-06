@@ -331,6 +331,7 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
 }
 bool AcceptsDequantGemmFp8W8A8(const execution::CapabilityQuery& q) {
   if (!CompiledFor(q.arch, execution::kHwFp8)) return false;
+  if (q.rows < kDequantGemmMinRows) return false;
   if ((fp8::Available() && Fp8NativeGemmTakes(q)) || !AcceptsDequantGemm(q)) return false;
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
     return false;
@@ -2284,6 +2285,7 @@ Implementation Declaration(const Declared& d) {
   }
   if (d.bound.fp8_w8a8) {
     c.device.needs |= execution::kHwFp8;
+    c.shape.min_rows = kDequantGemmMinRows;
     c.shape.k_multiple = 128;
     c.accepts = d.bound.tmpl == Template::kDequantGemm ? &AcceptsDequantGemmFp8W8A8
                                                       : &AcceptsDequantGemmGluFp8W8A8;
