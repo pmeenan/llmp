@@ -11,7 +11,6 @@
 #include <expected>
 #include <limits>
 #include <numeric>
-#include <vector>
 
 #include "ggml.h"
 #include "kernels/ggml/validate_util.h"
@@ -230,7 +229,69 @@ std::expected<void, KernelFailure> CheckSetRowsFp8(const ggml_tensor* node) {
   return {};
 }
 
-bool Fp8KvDecodeStridesValid(std::array<std::uint64_t, 4> ne, std::array<std::uint64_t, 4> nb) {
+namespace {
+
+// Exact O(log m) minimum of min((x * a) % m, m - ((x * a) % m)) over 1 <= x <= limit,
+// for 0 <= a < m, m > 0, limit >= 1. Uses a unimodular lattice basis reduction
+// (Euclidean / Stern-Brocot step) with O(1) memory and zero overflow.
+std::uint64_t MinModDistance(std::uint64_t a, std::uint64_t m, std::uint64_t limit) {
+  a %= m;
+  if (a == 0) return 0;
+  std::uint64_t x_p = 1;
+  std::uint64_t r_p = a;
+  std::uint64_t x_n = 0;
+  std::uint64_t r_n = m;
+  std::uint64_t best = a;
+  while (true) {
+    if (r_n > r_p) {
+      const std::uint64_t k = std::min(r_n / r_p, (limit - x_n) / x_p);
+      if (k == 0) break;
+      x_n += k * x_p;
+      r_n -= k * r_p;
+      if (r_n == 0) return 0;
+      best = std::min(best, r_n);
+    } else {
+      const std::uint64_t k = std::min(r_p / r_n, (limit - x_p) / x_n);
+      if (k == 0) break;
+      x_p += k * x_n;
+      r_p -= k * r_n;
+      if (r_p == 0) return 0;
+      best = std::min(best, r_p);
+    }
+  }
+  return best;
+}
+
+// Exact O(log s0) disjointness check for two live axes with row_bytes <= s0 <= s1,
+// n0 >= 2, n1 >= 2, and (n0 - 1) * s0 + (n1 - 1) * s1 + row_bytes <= INT64_MAX.
+bool TwoAxisRowsDisjoint(std::uint64_t row_bytes, std::uint64_t n0, std::uint64_t s0,
+                         std::uint64_t n1, std::uint64_t s1) {
+  const std::uint64_t span0 = (n0 - 1) * s0;
+  // Fast path: axis 1 does not interleave with axis 0's bounding interval.
+  if (s1 >= span0 + row_bytes) return true;
+  // Fast path: GCD separation when at least one axis stays within one period.
+  const std::uint64_t g = std::gcd(s0, s1);
+  if (g >= row_bytes && (n0 <= s1 / g || n1 <= s0 / g)) return true;
+
+  // All distinct pairs (a1, b1) != (a2, b2) are separated by >= row_bytes iff
+  // for every 1 <= db <= n1 - 1 and 0 <= k <= n0 - 1, |db * s1 - k * s0| >= row_bytes.
+  // For db <= m_full (where db * s1 < span0), the nearest valid multiples of s0
+  // bracket db * s1 on both sides, so the distance is min((db * s1) % s0, s0 - (db * s1) % s0).
+  const std::uint64_t m_full = std::min(n1 - 1, (span0 - 1) / s1);
+  if (m_full > 0 && MinModDistance(s1 % s0, s0, m_full) < row_bytes) {
+    return false;
+  }
+  // For db >= m_full + 1, db * s1 >= span0, so the nearest valid multiple of s0 is
+  // always span0 = (n0 - 1) * s0, and distance db * s1 - span0 increases with db.
+  const std::uint64_t next_db = m_full + 1;
+  if (next_db <= n1 - 1 && (next_db * s1) - span0 < row_bytes) {
+    return false;
+  }
+  return true;
+}
+
+bool Fp8KvDecodeStridesValidUncached(std::array<std::uint64_t, 4> ne,
+                                     std::array<std::uint64_t, 4> nb) {
   if (nb[0] != 1) return false;
   const std::uint64_t row_bytes = ne[0];
   if (row_bytes == 0) return false;
@@ -286,49 +347,80 @@ bool Fp8KvDecodeStridesValid(std::array<std::uint64_t, 4> ne, std::array<std::ui
   }
   if (non_overlapping_boxes) return true;
 
-  // Fast exact path for 2 live interleaved axes: if gcd(s0, s1) >= row_bytes
-  // and either n0 <= s1 / g or n1 <= s0 / g, every distinct pair (a, b) maps to
-  // a distinct multiple of g, so all rows are separated by >= g >= row_bytes.
+  // Exact O(log s) zero-allocation check for 2 live interleaved axes.
   if (live_count == 2) {
-    const std::uint64_t g = std::gcd(live[0].nb, live[1].nb);
-    if (g >= row_bytes && (live[0].ne <= live[1].nb / g || live[1].ne <= live[0].nb / g)) {
-      return true;
-    }
+    return TwoAxisRowsDisjoint(row_bytes, live[0].ne, live[0].nb, live[1].ne, live[1].nb);
   }
 
-  // General exact fallback for interleaved 2- or 3-axis layouts when total row
-  // count is bounded: sort row byte offsets and check adjacent spacing.
-  constexpr std::uint64_t kMaxExactRows = 65536;
+  // 3 live axes: if the outermost axis does not overlap the (0, 1) plane's
+  // bounding interval, reduce directly to the exact 2-axis check.
+  const std::uint64_t n0 = live[0].ne;
+  const std::uint64_t n1 = live[1].ne;
+  const std::uint64_t n2 = live[2].ne;
+  const std::uint64_t s0 = live[0].nb;
+  const std::uint64_t s1 = live[1].nb;
+  const std::uint64_t s2 = live[2].nb;
+  const std::uint64_t occupied_end_01 = row_bytes + ((n0 - 1) * s0) + ((n1 - 1) * s1);
+  if (s2 >= occupied_end_01) {
+    return TwoAxisRowsDisjoint(row_bytes, n0, s0, n1, s1);
+  }
+  // If axis 0 fits strictly inside each (1, 2) block and the (1, 2) blocks are
+  // disjoint, all 3 axes are disjoint.
+  const std::uint64_t block0 = row_bytes + ((n0 - 1) * s0);
+  if (s1 >= block0 && TwoAxisRowsDisjoint(block0, n1, s1, n2, s2)) {
+    return true;
+  }
+
+  // Bounded-stack exact fallback for genuinely 3-way interleaved layouts (zero
+  // heap allocation).
+  constexpr std::uint64_t kMaxExact3AxisRows = 1024;
   std::uint64_t total_rows = 1;
   for (std::size_t i = 0; i < live_count; ++i) {
-    if (__builtin_mul_overflow(total_rows, live[i].ne, &total_rows) || total_rows > kMaxExactRows) {
+    if (__builtin_mul_overflow(total_rows, live[i].ne, &total_rows) ||
+        total_rows > kMaxExact3AxisRows) {
       return false;
     }
   }
-  std::vector<std::uint64_t> offsets;
-  offsets.reserve(static_cast<std::size_t>(total_rows));
-  const std::uint64_t n0 = live_count >= 1 ? live[0].ne : 1;
-  const std::uint64_t n1 = live_count >= 2 ? live[1].ne : 1;
-  const std::uint64_t n2 = live_count >= 3 ? live[2].ne : 1;
-  const std::uint64_t s0 = live_count >= 1 ? live[0].nb : 0;
-  const std::uint64_t s1 = live_count >= 2 ? live[1].nb : 0;
-  const std::uint64_t s2 = live_count >= 3 ? live[2].nb : 0;
+  std::array<std::uint64_t, kMaxExact3AxisRows> offsets{};
+  std::size_t count = 0;
   for (std::uint64_t i2 = 0; i2 < n2; ++i2) {
     const std::uint64_t base2 = i2 * s2;
     for (std::uint64_t i1 = 0; i1 < n1; ++i1) {
       const std::uint64_t base1 = base2 + (i1 * s1);
       for (std::uint64_t i0 = 0; i0 < n0; ++i0) {
-        offsets.push_back(base1 + (i0 * s0));
+        offsets[count++] = base1 + (i0 * s0);
       }
     }
   }
-  std::sort(offsets.begin(), offsets.end());
-  for (std::size_t k = 1; k < offsets.size(); ++k) {
+  std::sort(offsets.begin(), offsets.begin() + static_cast<std::ptrdiff_t>(count));
+  for (std::size_t k = 1; k < count; ++k) {
     if (offsets[k] - offsets[k - 1] < row_bytes) {
       return false;
     }
   }
   return true;
+}
+
+}  // namespace
+
+bool Fp8KvDecodeStridesValid(std::array<std::uint64_t, 4> ne, std::array<std::uint64_t, 4> nb) {
+  struct CacheEntry {
+    std::array<std::uint64_t, 4> ne{};
+    std::array<std::uint64_t, 4> nb{};
+    bool valid = false;
+    bool populated = false;
+  };
+  thread_local std::array<CacheEntry, 4> cache{};
+  thread_local std::size_t next_slot = 0;
+  for (const auto& entry : cache) {
+    if (entry.populated && entry.ne == ne && entry.nb == nb) {
+      return entry.valid;
+    }
+  }
+  const bool valid = Fp8KvDecodeStridesValidUncached(ne, nb);
+  cache[next_slot] = {.ne = ne, .nb = nb, .valid = valid, .populated = true};
+  next_slot = (next_slot + 1) % cache.size();
+  return valid;
 }
 
 std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) {

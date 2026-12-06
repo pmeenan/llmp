@@ -75,6 +75,21 @@ if(LLMP_CUDA)
   set(CMAKE_CUDA_EXTENSIONS OFF)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-exceptions>")
+  if(NOT _LLMP_CUDA_THREADS_MIGRATED)
+    # Build directories configured before LLMP_CUDA_THREADS moved from
+    # CMAKE_CUDA_FLAGS_INIT to add_compile_options() cached `--threads <N>` in
+    # CMAKE_CUDA_FLAGS. Strip that legacy flag once on upgrade while preserving
+    # all other cached and user-supplied CUDA flags.
+    set(_llmp_cuda_flags " ${CMAKE_CUDA_FLAGS} ")
+    while(_llmp_cuda_flags MATCHES "[ \t]--threads(=|[ \t]+)[0-9]+[ \t]")
+      string(REGEX REPLACE "[ \t]--threads(=|[ \t]+)[0-9]+[ \t]" " " _llmp_cuda_flags "${_llmp_cuda_flags}")
+    endwhile()
+    string(STRIP "${_llmp_cuda_flags}" _llmp_cuda_flags)
+    if(NOT _llmp_cuda_flags STREQUAL "${CMAKE_CUDA_FLAGS}")
+      set(CMAKE_CUDA_FLAGS "${_llmp_cuda_flags}" CACHE STRING "Flags used by the CUDA compiler during all build types." FORCE)
+    endif()
+    set(_LLMP_CUDA_THREADS_MIGRATED ON CACHE INTERNAL "Migrated legacy --threads flag out of CMAKE_CUDA_FLAGS.")
+  endif()
   if(NOT LLMP_CUDA_THREADS STREQUAL "" AND NOT LLMP_CUDA_THREADS STREQUAL "1")
     if(NOT LLMP_CUDA_THREADS MATCHES "^[0-9]+$")
       message(FATAL_ERROR "LLMP_CUDA_THREADS is '${LLMP_CUDA_THREADS}': use a non-negative integer (0 = all cores) or empty.")
