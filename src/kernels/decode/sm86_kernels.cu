@@ -2135,10 +2135,17 @@ __global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4)
   const bool cold = (static_cast<std::uint64_t>(a.outputs) * a.w.k *
                      static_cast<std::uint64_t>(Regions)) > kSm86ColdWeightBytes;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  constexpr float kE4m3ScaleFix = 1.0f;
+#else
+  constexpr float kE4m3ScaleFix = 256.0f;
+#endif
+
   // All Outs rows (n0..n0+Outs-1, aligned to Outs <= 4) share the same
   // 128-row scale block when a.first % Outs == 0 (enforced by launcher).
   const float* wscale_row0[Regions] = {};
   const std::uint8_t* wdata[Regions][Outs];
+  float pt_pow2[Regions][Outs] = {};
 #pragma unroll
   for (int reg = 0; reg < Regions; ++reg) {
     const Operand& op = (reg == 0) ? a.w : a.w2;
@@ -2152,6 +2159,12 @@ __global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4)
     for (int o = 0; o < Outs; ++o) {
       const std::uint32_t r = first + min(n0 + static_cast<std::uint32_t>(o), a.outputs - 1U);
       wdata[reg][o] = op.data + (static_cast<std::uint64_t>(r) * op.k);
+      if constexpr (kPerTensor) {
+        const std::uint32_t proj = r < per_projection ? 0U : (r / per_projection);
+        float unused_mant = 0.0f;
+        SplitFp8Scale(__ldg(reinterpret_cast<const float*>(op.scales) + proj), kE4m3ScaleFix,
+                      pt_pow2[reg][o], unused_mant);
+      }
     }
   }
 
@@ -2164,11 +2177,6 @@ __global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4)
       for (int t = 0; t < Cols; ++t) acc[reg][o][t] = 0.0f;
 
   const auto fetch_seg = [&](std::uint32_t seg, uint4 (&raw)[Regions][Outs], float (&sc)[Regions]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    constexpr float kE4m3ScaleFix = 1.0f;
-#else
-    constexpr float kE4m3ScaleFix = 256.0f;
-#endif
 #pragma unroll
     for (int reg = 0; reg < Regions; ++reg) {
 #pragma unroll
@@ -2177,20 +2185,26 @@ __global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4)
         raw[reg][o] = cold ? Sm86LoadStream128(ptr) : __ldg(reinterpret_cast<const uint4*>(ptr));
       }
       if constexpr (!kPerTensor) {
-        sc[reg] = __ldg(wscale_row0[reg] + ((seg * kSegment) >> 7U)) * kE4m3ScaleFix;
+        sc[reg] = __ldg(wscale_row0[reg] + ((seg * kSegment) >> 7U));
       }
     }
   };
 
   const auto consume_seg = [&](std::uint32_t seg, const uint4 (&raw)[Regions][Outs],
                                const float (&sc)[Regions]) {
+    float pow2_fix[Regions] = {};
+    float mant[Regions] = {};
     float seg_dot[Regions][Outs][Cols];
+    if constexpr (!kPerTensor) {
 #pragma unroll
-    for (int reg = 0; reg < Regions; ++reg)
+      for (int reg = 0; reg < Regions; ++reg) {
+        SplitFp8Scale(sc[reg], kE4m3ScaleFix, pow2_fix[reg], mant[reg]);
 #pragma unroll
-      for (int o = 0; o < Outs; ++o)
+        for (int o = 0; o < Outs; ++o)
 #pragma unroll
-        for (int t = 0; t < Cols; ++t) seg_dot[reg][o][t] = 0.0f;
+          for (int t = 0; t < Cols; ++t) seg_dot[reg][o][t] = 0.0f;
+      }
+    }
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
       float4 xv[Cols];
@@ -2211,30 +2225,48 @@ __global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4)
                      : (q == 1 ? raw[reg][o].y : (q == 2 ? raw[reg][o].z : raw[reg][o].w));
           float w4[4];
           UnpackE4m3Word4(word, w4);
+          float p2 = 0.0f;
+          if constexpr (kPerTensor) {
+            p2 = pt_pow2[reg][o];
+          } else {
+            p2 = pow2_fix[reg];
+          }
+          w4[0] *= p2;
+          w4[1] *= p2;
+          w4[2] *= p2;
+          w4[3] *= p2;
 #pragma unroll
           for (int t = 0; t < Cols; ++t) {
             if (static_cast<std::uint32_t>(t) < a.rows) {
-              float s = w4[0] * xv[t].x;
-              s = fmaf(w4[1], xv[t].y, s);
-              s = fmaf(w4[2], xv[t].z, s);
-              s = fmaf(w4[3], xv[t].w, s);
-              seg_dot[reg][o][t] += s;
+              if constexpr (kPerTensor) {
+                float s = acc[reg][o][t];
+                s = fmaf(w4[0], xv[t].x, s);
+                s = fmaf(w4[1], xv[t].y, s);
+                s = fmaf(w4[2], xv[t].z, s);
+                s = fmaf(w4[3], xv[t].w, s);
+                acc[reg][o][t] = s;
+              } else {
+                float s = seg_dot[reg][o][t];
+                s = fmaf(w4[0], xv[t].x, s);
+                s = fmaf(w4[1], xv[t].y, s);
+                s = fmaf(w4[2], xv[t].z, s);
+                s = fmaf(w4[3], xv[t].w, s);
+                seg_dot[reg][o][t] = s;
+              }
             }
           }
         }
       }
     }
+    if constexpr (!kPerTensor) {
 #pragma unroll
-    for (int reg = 0; reg < Regions; ++reg) {
+      for (int reg = 0; reg < Regions; ++reg) {
 #pragma unroll
-      for (int o = 0; o < Outs; ++o) {
+        for (int o = 0; o < Outs; ++o) {
 #pragma unroll
-        for (int t = 0; t < Cols; ++t) {
-          if (static_cast<std::uint32_t>(t) < a.rows) {
-            if constexpr (kPerTensor) {
-              acc[reg][o][t] += seg_dot[reg][o][t];
-            } else {
-              acc[reg][o][t] = fmaf(seg_dot[reg][o][t], sc[reg], acc[reg][o][t]);
+          for (int t = 0; t < Cols; ++t) {
+            if (static_cast<std::uint32_t>(t) < a.rows) {
+              acc[reg][o][t] = fmaf(seg_dot[reg][o][t], mant[reg], acc[reg][o][t]);
             }
           }
         }
@@ -2265,11 +2297,6 @@ __global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4)
     }
   }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-  constexpr float kE4m3PtScaleFix = 1.0f;
-#else
-  constexpr float kE4m3PtScaleFix = 256.0f;
-#endif
 #pragma unroll
   for (int o = 0; o < Outs; ++o) {
     const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
@@ -2278,7 +2305,11 @@ __global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4)
     float rscale0 = RowScale(a.w, r0);
     if constexpr (kPerTensor) {
       const std::uint32_t proj = r0 < per_projection ? 0U : (r0 / per_projection);
-      rscale0 *= __ldg(reinterpret_cast<const float*>(a.w.scales) + proj) * kE4m3PtScaleFix;
+      float unused_pow2 = 0.0f;
+      float mant0 = 1.0f;
+      SplitFp8Scale(__ldg(reinterpret_cast<const float*>(a.w.scales) + proj), kE4m3ScaleFix,
+                    unused_pow2, mant0);
+      rscale0 *= mant0;
     }
     float rscale1 = 1.0f;
     if constexpr (Regions == 2) {
@@ -2286,7 +2317,11 @@ __global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4)
       rscale1 = RowScale(a.w2, r1);
       if constexpr (kPerTensor) {
         const std::uint32_t proj = r1 < per_projection ? 0U : (r1 / per_projection);
-        rscale1 *= __ldg(reinterpret_cast<const float*>(a.w2.scales) + proj) * kE4m3PtScaleFix;
+        float unused_pow2 = 0.0f;
+        float mant1 = 1.0f;
+        SplitFp8Scale(__ldg(reinterpret_cast<const float*>(a.w2.scales) + proj), kE4m3ScaleFix,
+                      unused_pow2, mant1);
+        rscale1 *= mant1;
       }
     }
 #pragma unroll
