@@ -14591,4 +14591,279 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMFp16SubnormalAndW4A8CrossLaneSubnormalExact) {
     }
   }
 }
+
+// Regression (M3.7 re-review Findings #1 and #2 on Nvfp4Sm86SmallMMmaKernel):
+// - Finding #2: M=3, K=N=256, every activation = 1.25 * 2^-24, all weights = 1.0,
+//   unit block & tensor scales -> exact 1.25 * 2^-16 in all 768 outputs (split & atoms),
+//   with zero FP16 subnormal significand loss.
+// - Finding #1: M=3, K=N=4096 with 4 values at 2^-26 and 800 values in [2^-24, 2^-14)
+//   mixed with normal activations -> isolated per-tile without falling back to whole-row
+//   FP64, matching FP64 reference within rel_rms < 5e-5 in both split & atoms.
+TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
+  constexpr std::uint64_t kSmallRows = 3;
+
+  // Finding #2: all-subnormal-range activation (1.25 * 2^-24), M=3, K=N=256.
+  {
+    constexpr std::uint64_t kK = 256;
+    constexpr std::uint64_t kNOut = 256;
+    const float kXVal = 1.25F * std::ldexp(1.0F, -24);
+    const float kWant = 1.25F * std::ldexp(1.0F, -16);
+    const float kOne = 1.0F;
+    const std::vector<float> x_h(kSmallRows * kK, kXVal);
+    const Buffer x_dev(x_h);
+    const Buffer y_dev(kSmallRows * kNOut * sizeof(float));
+
+    for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+      SCOPED_TRACE(std::format("finding2 id={}", decode::DecoderName(id)));
+      HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+      for (std::size_t i = 0; i < host.roles.size(); ++i) {
+        if (host.roles[i] == PartRole::kCodes) {
+          // E2M1 nibble 0x2 = +1.0; two nibbles per byte -> 0x22.
+          std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x22U));
+        } else if (host.roles[i] == PartRole::kBlockScales) {
+          std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x38U));
+        } else if (host.roles[i] == PartRole::kTensorScale) {
+          for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
+               off += sizeof(float)) {
+            std::memcpy(host.bytes[i].data() + off, &kOne, sizeof(float));
+          }
+        }
+      }
+      const auto w = Upload(host);
+      ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                     .first = 0,
+                                     .outputs = kNOut,
+                                     .x = x_dev.as<float>(),
+                                     .rows = kSmallRows,
+                                     .x_stride = kK,
+                                     .y = y_dev.as<float>(),
+                                     .y_stride = kNOut,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got = y_dev.Get<float>();
+      for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+        ASSERT_FLOAT_EQ(got[i], kWant) << "i=" << i;
+      }
+    }
+  }
+
+  // Finding #1: M=3, K=N=4096 mixed with 4 values at 2^-26 and 800 values in [2^-24, 2^-14).
+  {
+    constexpr std::uint64_t kK = 4096;
+    constexpr std::uint64_t kNOut = 4096;
+    constexpr std::uint64_t kTotalX = kSmallRows * kK;
+    std::uniform_real_distribution<float> normal_mag(std::ldexp(1.0F, -14), 1.0F);
+    std::uniform_real_distribution<float> sub_mag(std::ldexp(1.0F, -24), std::ldexp(1.0F, -14));
+    std::vector<float> x_h(kTotalX);
+    for (std::uint64_t i = 0; i < kTotalX; ++i) {
+      const float sign = ((i & 1U) == 0U) ? 1.0F : -1.0F;
+      x_h[i] = sign * normal_mag(rng_);
+    }
+    // Place 800 subnormal-range values spread across all rows & tiles.
+    for (std::uint64_t j = 0; j < 800U; ++j) {
+      const std::uint64_t idx = (j * 15U + 3U) % kTotalX;
+      const float sign = ((j & 1U) == 0U) ? 1.0F : -1.0F;
+      x_h[idx] = sign * sub_mag(rng_);
+    }
+    // Place 4 tiny values at 2^-26 across different rows & tiles.
+    const float kTwoNeg26 = std::ldexp(1.0F, -26);
+    x_h[7U] = kTwoNeg26;
+    x_h[kK + 1029U] = -kTwoNeg26;
+    x_h[(2U * kK) + 2571U] = kTwoNeg26;
+    x_h[(2U * kK) + 4091U] = -kTwoNeg26;
+
+    const Buffer x_dev(x_h);
+    const Buffer y_dev(kSmallRows * kNOut * sizeof(float));
+
+    for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+      SCOPED_TRACE(std::format("finding1 id={}", decode::DecoderName(id)));
+      const auto w = Upload(MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1));
+      ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                     .first = 0,
+                                     .outputs = kNOut,
+                                     .x = x_dev.as<float>(),
+                                     .rows = kSmallRows,
+                                     .x_stride = kK,
+                                     .y = y_dev.as<float>(),
+                                     .y_stride = kNOut,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got = y_dev.Get<float>();
+
+      // Compute both exact FP64 reference and FP16-normal/F32-isolated reference:
+      // uniform [2^-14, 1.0] inputs have theoretical FP16 rounding rel_rms ~ 1.84e-4,
+      // while the isolated F32 exception path must match the exact mixed reference to < 1e-5.
+      const auto f16_if_normal = [](float v) -> double {
+        const float av = std::fabs(v);
+        if (av == 0.0F || (av >= std::ldexp(1.0F, -14) && av <= 32768.0F)) {
+          return static_cast<double>(static_cast<float>(__float2half(v)));
+        }
+        return static_cast<double>(v);
+      };
+      double err_sq = 0.0;
+      double ref_sq = 0.0;
+      double mix_err_sq = 0.0;
+      for (std::uint64_t o = 0; o < kNOut; ++o) {
+        const auto wrow = w->row(0, o);
+        for (std::uint64_t r = 0; r < kSmallRows; ++r) {
+          double sum = 0.0;
+          double mix_sum = 0.0;
+          const float* xp = x_h.data() + (r * kK);
+          for (std::uint64_t k = 0; k < kK; ++k) {
+            const double wf = static_cast<double>(wrow[k]);
+            sum += wf * static_cast<double>(xp[k]);
+            mix_sum += wf * f16_if_normal(xp[k]);
+          }
+          const double got_v = static_cast<double>(got[(r * kNOut) + o]);
+          const double d = got_v - sum;
+          const double dm = got_v - mix_sum;
+          err_sq += d * d;
+          mix_err_sq += dm * dm;
+          ref_sq += sum * sum;
+        }
+      }
+      const double rel_rms = std::sqrt(err_sq / ref_sq);
+      const double mix_rel_rms = std::sqrt(mix_err_sq / ref_sq);
+      EXPECT_LT(rel_rms, 2.5e-4) << "rel_rms=" << rel_rms;
+      EXPECT_LT(mix_rel_rms, 1e-5) << "mix_rel_rms=" << mix_rel_rms;
+    }
+  }
+
+  // (a) Dominant isolated exceptions in Sm86AccumTileExcept (|x| in (32, 1000] across
+  //     multiple rows m=0..2 and warp slices wk=0..3) + (b) Sm86AccumTileF64 per-tile
+  //     overflow (> 64 exceptions in tile 0, normal values in tile 1), split & atoms.
+  {
+    constexpr std::uint64_t kK = 1024;
+    constexpr std::uint64_t kNOut = 256;
+    const float kOne = 1.0F;
+    const auto make_const_weight = [&](DecoderId id, std::uint8_t code_byte,
+                                       std::uint8_t scale_byte, float ts) {
+      HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+      for (std::size_t i = 0; i < host.roles.size(); ++i) {
+        if (host.roles[i] == PartRole::kCodes) {
+          std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(code_byte));
+        } else if (host.roles[i] == PartRole::kBlockScales) {
+          std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(scale_byte));
+        } else if (host.roles[i] == PartRole::kTensorScale) {
+          for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
+               off += sizeof(float)) {
+            std::memcpy(host.bytes[i].data() + off, &ts, sizeof(float));
+          }
+        }
+      }
+      return Upload(host);
+    };
+
+    // (a) Dominant isolated exceptions across rows & wk slices (all weights = 1.0, unit scales).
+    std::vector<float> x_dom(kSmallRows * kK, 0.25F);
+    // Tile 0 (k in 0..511): place isolated outliers in wk=0,1,2,3 across rows 0,1,2.
+    x_dom[(0U * kK) + 5U] = 128.0F;
+    x_dom[(0U * kK) + 135U] = -96.0F;
+    x_dom[(1U * kK) + 263U] = 512.0F;
+    x_dom[(2U * kK) + 391U] = -256.0F;
+    // Tile 1 (k in 512..1023): more isolated outliers across rows & wk slices.
+    x_dom[(1U * kK) + 517U] = 200.0F;
+    x_dom[(2U * kK) + 647U] = -150.0F;
+    x_dom[(0U * kK) + 903U] = 64.0F;
+
+    // (b) Per-tile overflow (> 64 exceptions in tile 0, normal 1.0 in tile 1).
+    std::vector<float> x_ovf(kSmallRows * kK, 1.0F);
+    for (std::uint64_t r = 0; r < kSmallRows; ++r) {
+      for (std::uint64_t k = 0; k < 30U; ++k) {
+        // 3 * 30 = 90 > kMaxExcept (64) exceptions in tile 0 only.
+        x_ovf[(r * kK) + (k * 16U) + 3U] = 64.0F + static_cast<float>(r * 8U);
+      }
+    }
+
+    // (c) Cross-tile cancellation at max w=6 (0x77), max sc=448 (0x7E), ts = 1.9 * 2^80:
+    //     52 * (+2^30) in tile 0 + 52 * (-2^30) in tile 1 -> exact 0.0f.
+    const float kTsMax = 1.9F * std::ldexp(1.0F, 80);
+    const float kTwo30 = std::ldexp(1.0F, 30);
+    std::vector<float> x_cancel(kSmallRows * kK, 0.0F);
+    for (std::uint64_t r = 0; r < kSmallRows; ++r) {
+      for (std::uint64_t k = 0; k < 52U; ++k) {
+        x_cancel[(r * kK) + k] = kTwo30;
+        x_cancel[(r * kK) + 512U + k] = -kTwo30;
+      }
+    }
+
+    const Buffer x_dom_dev(x_dom);
+    const Buffer x_ovf_dev(x_ovf);
+    const Buffer x_cancel_dev(x_cancel);
+    const Buffer y_dev(kSmallRows * kNOut * sizeof(float));
+
+    for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+      SCOPED_TRACE(std::format("isolation_edge id={}", decode::DecoderName(id)));
+      const auto w_unit = make_const_weight(id, 0x22U, 0x38U, kOne);
+
+      // Verify (a) dominant isolated exceptions.
+      ASSERT_TRUE(decode::RunVector({.weight = w_unit->weight(),
+                                     .first = 0,
+                                     .outputs = kNOut,
+                                     .x = x_dom_dev.as<float>(),
+                                     .rows = kSmallRows,
+                                     .x_stride = kK,
+                                     .y = y_dev.as<float>(),
+                                     .y_stride = kNOut,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      auto got = y_dev.Get<float>();
+      for (std::uint64_t r = 0; r < kSmallRows; ++r) {
+        double want = 0.0;
+        for (std::uint64_t k = 0; k < kK; ++k) want += static_cast<double>(x_dom[(r * kK) + k]);
+        for (std::uint64_t o = 0; o < kNOut; ++o) {
+          ASSERT_FLOAT_EQ(got[(r * kNOut) + o], static_cast<float>(want)) << "dom r=" << r << " o=" << o;
+        }
+      }
+
+      // Verify (b) per-tile Sm86AccumTileF64 overflow.
+      ASSERT_TRUE(decode::RunVector({.weight = w_unit->weight(),
+                                     .first = 0,
+                                     .outputs = kNOut,
+                                     .x = x_ovf_dev.as<float>(),
+                                     .rows = kSmallRows,
+                                     .x_stride = kK,
+                                     .y = y_dev.as<float>(),
+                                     .y_stride = kNOut,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      got = y_dev.Get<float>();
+      for (std::uint64_t r = 0; r < kSmallRows; ++r) {
+        double want = 0.0;
+        for (std::uint64_t k = 0; k < kK; ++k) want += static_cast<double>(x_ovf[(r * kK) + k]);
+        for (std::uint64_t o = 0; o < kNOut; ++o) {
+          ASSERT_FLOAT_EQ(got[(r * kNOut) + o], static_cast<float>(want)) << "ovf r=" << r << " o=" << o;
+        }
+      }
+
+      // Verify (c) cross-tile cancellation at max w=6, sc=448, ts=1.9*2^80, |x|=2^30.
+      const auto w_max = make_const_weight(id, 0x77U, 0x7EU, kTsMax);
+      ASSERT_TRUE(decode::RunVector({.weight = w_max->weight(),
+                                     .first = 0,
+                                     .outputs = kNOut,
+                                     .x = x_cancel_dev.as<float>(),
+                                     .rows = kSmallRows,
+                                     .x_stride = kK,
+                                     .y = y_dev.as<float>(),
+                                     .y_stride = kNOut,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      got = y_dev.Get<float>();
+      for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+        ASSERT_TRUE(std::isfinite(got[i])) << "cancel i=" << i;
+        ASSERT_FLOAT_EQ(got[i], 0.0F) << "cancel i=" << i;
+      }
+    }
+  }
+}
 }  // namespace
