@@ -20,6 +20,9 @@
 #                         `-virtual` PTX (capped at `compute_90` for non-`a`
 #                         portability) for intermediate and future NVIDIA GPUs
 #                         (D-143)
+#   LLMP_CUDA_THREADS     nvcc `--threads` count for parallel multi-architecture
+#                         compilation (default `0`, meaning all available CPU
+#                         cores; set `1` or empty to disable)
 #
 # Compilers and build tools come from the SDK that `mise run setup` provisions;
 # Spark-native also uses the host's declared GNU linker. LLMP_SDK names the
@@ -37,8 +40,8 @@ cmake_path(GET _llmp_cmake_dir PARENT_PATH LLMP_SOURCE_ROOT)
 # the settings there.
 list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES LLMP_SDK LLMP_CUDA LLMP_TOOLCHAIN_DIR
      LLMP_CUDA_ARCHITECTURES LLMP_CUDA_PTX LLMP_CUDA_DISCRETE_ARCHITECTURES
-     LLMP_HOST_TOOLCHAIN_DIR LLMP_COMPILER_CACHE LLMP_COMPILER_CACHE_DIR
-     LLMP_COMPILER_CACHE_SIZE)
+     LLMP_CUDA_THREADS LLMP_HOST_TOOLCHAIN_DIR LLMP_COMPILER_CACHE
+     LLMP_COMPILER_CACHE_DIR LLMP_COMPILER_CACHE_SIZE)
 
 # The SDK -----------------------------------------------------------------------
 
@@ -306,6 +309,16 @@ if(LLMP_CUDA)
       message(FATAL_ERROR "LLMP_CUDA_COMPRESS_MODE is '${LLMP_CUDA_COMPRESS_MODE}': use default, size, speed, balance or none.")
     endif()
     string(APPEND CMAKE_CUDA_FLAGS_INIT " --compress-mode ${LLMP_CUDA_COMPRESS_MODE}")
+  endif()
+  # Parallelize per-architecture cicc/ptxas compilation inside nvcc so universal
+  # fatbin builds (and multi-arch narrow builds) do not serialize on a single
+  # core at the tail of the build. `0` uses all available CPU cores.
+  set(LLMP_CUDA_THREADS "0" CACHE STRING "nvcc --threads count for multi-architecture compilation (0 = all cores, 1 or empty = serial)")
+  if(NOT LLMP_CUDA_THREADS STREQUAL "" AND NOT LLMP_CUDA_THREADS STREQUAL "1")
+    if(NOT LLMP_CUDA_THREADS MATCHES "^[0-9]+$")
+      message(FATAL_ERROR "LLMP_CUDA_THREADS is '${LLMP_CUDA_THREADS}': use a non-negative integer (0 = all cores) or empty.")
+    endif()
+    string(APPEND CMAKE_CUDA_FLAGS_INIT " --threads ${LLMP_CUDA_THREADS}")
   endif()
   # CPU-specific, GPU-agnostic CUDA default (D-143): embed compressed SASS for
   # every supported Ampere+ NVIDIA generation plus forward-compatible PTX

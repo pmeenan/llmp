@@ -274,7 +274,7 @@ TEST(KernelAutotuneGpuTest, RealGgmlBackendStartupAutotuneLowersAndMeasures) {
       },
       [](std::uint64_t) { return true; }, [](std::uint64_t) {},
       [&](std::uint64_t bytes) {
-        charged_bytes = bytes;
+        charged_bytes += bytes;
         return true;
       },
       [&](std::uint64_t bytes) { released_bytes += bytes; });
