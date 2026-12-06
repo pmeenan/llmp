@@ -16,12 +16,13 @@
 // row), expands each code to 2 · value as int8 (__byte_perm over an eight-
 // entry table and its negation), then for each input row loads its 64 int8
 // values and four scales once for the four output rows: per block
-// isum = four __dp4a, acc += sum * (xs * xf) * (w_scale * tensor_scale) on the
-// fast FMA path when scales are in safe normal range, and a warp-wide FP64
+// isum = four __dp4a, acc += (float)isum · (w_scale · x_scale) on the fast
+// FMA path when scales are in safe normal range, and a warp-wide FP64
 // fallback otherwise (carrying xs and xf separately and reducing across warp
 // lanes in double) so neither subnormal activation scales nor extreme-value
 // cross-lane cancellation flush to zero or overflow prematurely. A warp sum
-// finishes each output.
+// and the row factor times the weight's tensor scale (one F32 product, as
+// the declared GEMM's alpha) finish each output.
 // The column order, the block order and the dp4a order are fixed, so each
 // row's sums are the same bits at any row count.
 
@@ -156,17 +157,24 @@ __device__ __forceinline__ std::uint32_t OutputOf(std::uint32_t block, std::uint
 constexpr int kF32ExpBias = 127;
 constexpr std::uint32_t kW4A8SafeXsMinExp = static_cast<std::uint32_t>(kF32ExpBias) - 60U;  // 2^-60
 constexpr std::uint32_t kW4A8SafeXsMaxExp = static_cast<std::uint32_t>(kF32ExpBias) + 35U;  // < 2^36
+constexpr std::uint32_t kW4A8SafeXsExpSpan = kW4A8SafeXsMaxExp - kW4A8SafeXsMinExp;
 constexpr std::uint32_t kW4A8SafeFactorExpMargin = 26U;  // [2^-26, 2^27)
 
-__device__ __forceinline__ bool W4A8IsSafeXs(float v) {
+__device__ __forceinline__ bool W4A8IsUnsafeXs(float v) {
   const std::uint32_t ax = __float_as_uint(v) & 0x7FFFFFFFU;
-  if (ax == 0U) return true;
   const std::uint32_t e = ax >> 23U;
-  // Exact 0.0f or biased exponent in [67, 162] <=> |v| in [2^-60, 2^36).
-  // Combined with safe xf/ts in [2^-26, 2^27), UE4M3 block scales in [2^-9, 448],
-  // and |sum| <= 24384 (< 2^15), every product stays strictly normal and finite
-  // in [2^-121, 2^127) up to K = 131072 with zero overflow, underflow, or 0*Inf.
-  return e >= kW4A8SafeXsMinExp && e <= kW4A8SafeXsMaxExp;
+  // Safe iff exact 0.0f (ax == 0) or biased exponent in [67, 162] <=> |v| in
+  // [2^-60, 2^36). Combined with safe xf/ts in [2^-26, 2^27), UE4M3 block
+  // scales in [2^-9, 448], and |sum| <= 24384 (< 2^15), Ue4m3 * xs stays in
+  // {0} U [2^-69, 2^45), every inner-loop term stays in {0} U [2^-69, 2^60),
+  // and the epilogue product with xf * ts stays strictly normal and finite in
+  // [2^-121, 2^127) up to K = 131072 with zero overflow, underflow, or 0*Inf.
+  return (ax != 0U) & ((e - kW4A8SafeXsMinExp) > kW4A8SafeXsExpSpan);
+}
+
+__device__ __forceinline__ bool W4A8IsUnsafeXs4(float4 xs) {
+  return W4A8IsUnsafeXs(xs.x) | W4A8IsUnsafeXs(xs.y) | W4A8IsUnsafeXs(xs.z) |
+         W4A8IsUnsafeXs(xs.w);
 }
 
 __device__ __forceinline__ bool W4A8IsSafeFactor(float v) {
@@ -174,8 +182,8 @@ __device__ __forceinline__ bool W4A8IsSafeFactor(float v) {
   if (ax == 0U) return true;
   const std::uint32_t e = ax >> 23U;
   // Exact 0.0f or biased exponent in [101, 153] <=> |v| in [2^-26, 2^27).
-  return e >= (static_cast<std::uint32_t>(kF32ExpBias) - kW4A8SafeFactorExpMargin) &&
-         e <= (static_cast<std::uint32_t>(kF32ExpBias) + kW4A8SafeFactorExpMargin);
+  return (e - (static_cast<std::uint32_t>(kF32ExpBias) - kW4A8SafeFactorExpMargin)) <=
+         (2U * kW4A8SafeFactorExpMargin);
 }
 
 __device__ __forceinline__ double WarpSumF64(double v) {
@@ -367,9 +375,8 @@ __device__ __forceinline__ void W4A8WarpFallbackF64R2(
 template <int Cols, bool Atoms, bool Staged, bool CheckXs>
 __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* const code[kOuts],
                                        const std::uint8_t* const scale[kOuts], const uint4* staged,
-                                       const float ts[kOuts], std::uint32_t c, bool cold,
-                                       const KernelArgs& a, float acc[kOuts][Cols],
-                                       std::uint32_t& lane_unsafe_mask) {
+                                       std::uint32_t c, bool cold, const KernelArgs& a,
+                                       float acc[kOuts][Cols], std::uint32_t& lane_unsafe_mask) {
   (void)p;
   const std::uint32_t k = a.w.k;
   if constexpr (Cols <= 2) {
@@ -388,16 +395,12 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
         const float4 xs = *reinterpret_cast<const float4*>(
             a.xs + (static_cast<std::uint64_t>(t) * (k / kNvfp4Block)) + (c * 4U));
         if constexpr (CheckXs) {
-          if (!(W4A8IsSafeXs(xs.x) && W4A8IsSafeXs(xs.y) && W4A8IsSafeXs(xs.z) &&
-                W4A8IsSafeXs(xs.w))) {
-            lane_unsafe_mask |= (1U << t);
-          }
+          lane_unsafe_mask |= static_cast<std::uint32_t>(W4A8IsUnsafeXs4(xs)) << t;
         }
-        const float f = a.xf[t];
-        sx[t][0] = xs.x * f;
-        sx[t][1] = xs.y * f;
-        sx[t][2] = xs.z * f;
-        sx[t][3] = xs.w * f;
+        sx[t][0] = xs.x;
+        sx[t][1] = xs.y;
+        sx[t][2] = xs.z;
+        sx[t][3] = xs.w;
       }
     }
     std::uint32_t atom_words[4] = {};
@@ -424,9 +427,7 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
           Atoms ? atom_words[o] : __ldg(reinterpret_cast<const std::uint32_t*>(scale[o]) + c);
       float sw[4];
 #pragma unroll
-      for (int b = 0; b < 4; ++b) {
-        sw[b] = Ue4m3((sword >> (8 * b)) & 0xFFU) * ts[o];
-      }
+      for (int b = 0; b < 4; ++b) sw[b] = Ue4m3((sword >> (8 * b)) & 0xFFU);
       const std::uint32_t words[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
       int w[16];
 #pragma unroll
@@ -443,8 +444,7 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
             sum = __dp4a(w[(4 * b) + 1], static_cast<int>(xv[t][b].y), sum);
             sum = __dp4a(w[(4 * b) + 2], static_cast<int>(xv[t][b].z), sum);
             sum = __dp4a(w[(4 * b) + 3], static_cast<int>(xv[t][b].w), sum);
-            acc[o][t] = (sum != 0) ? fmaf(static_cast<float>(sum), sx[t][b] * sw[b], acc[o][t])
-                                   : acc[o][t];
+            acc[o][t] = fmaf(static_cast<float>(sum), sw[b] * sx[t][b], acc[o][t]);
           }
         }
       }
@@ -479,9 +479,7 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
           Atoms ? atom_words[o] : __ldg(reinterpret_cast<const std::uint32_t*>(scale[o]) + c);
       float sw[4];
 #pragma unroll
-      for (int b = 0; b < 4; ++b) {
-        sw[b] = Ue4m3((sword >> (8 * b)) & 0xFFU) * ts[o];
-      }
+      for (int b = 0; b < 4; ++b) sw[b] = Ue4m3((sword >> (8 * b)) & 0xFFU);
       const std::uint32_t words[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
       int w[16];
 #pragma unroll
@@ -502,21 +500,18 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
           const float4 xs = *reinterpret_cast<const float4*>(
               a.xs + (static_cast<std::uint64_t>(t) * (k / kNvfp4Block)) + (c * 4U));
           if constexpr (CheckXs) {
-            if (o == 0 && !(W4A8IsSafeXs(xs.x) && W4A8IsSafeXs(xs.y) && W4A8IsSafeXs(xs.z) &&
-                            W4A8IsSafeXs(xs.w))) {
-              lane_unsafe_mask |= (1U << t);
+            if (o == 0) {
+              lane_unsafe_mask |= static_cast<std::uint32_t>(W4A8IsUnsafeXs4(xs)) << t;
             }
           }
-          const float f = a.xf[t];
-          const float sxf[4] = {xs.x * f, xs.y * f, xs.z * f, xs.w * f};
+          const float sxs[4] = {xs.x, xs.y, xs.z, xs.w};
 #pragma unroll
           for (int b = 0; b < 4; ++b) {
             int sum = __dp4a(w[4 * b], static_cast<int>(xv[b].x), 0);
             sum = __dp4a(w[(4 * b) + 1], static_cast<int>(xv[b].y), sum);
             sum = __dp4a(w[(4 * b) + 2], static_cast<int>(xv[b].z), sum);
             sum = __dp4a(w[(4 * b) + 3], static_cast<int>(xv[b].w), sum);
-            acc[o][t] = (sum != 0) ? fmaf(static_cast<float>(sum), sxf[b] * sw[b], acc[o][t])
-                                   : acc[o][t];
+            acc[o][t] = fmaf(static_cast<float>(sum), sw[b] * sxs[b], acc[o][t]);
           }
         }
       }
@@ -547,27 +542,17 @@ __device__ __forceinline__ void W4A8KernelBody(const KernelArgs& a) {
     return;  // staged: whole atoms, every warp live
   }
   const bool cold = (static_cast<std::uint64_t>(a.outputs) * a.w.row_bytes) > kColdWeightBytes;
-  float ts[Regions][kOuts];
-  bool ts_safe = true;
+  const std::uint8_t* code[Regions][kOuts];
+  const std::uint8_t* scale[Regions][kOuts];
+  Pointers<Atoms>(a.w, a.first, n, code[0], scale[0]);
+  if constexpr (Regions == 2) Pointers<Atoms>(a.w2, a.first2, n, code[1], scale[1]);
+  float acc[Regions][kOuts][Cols];
 #pragma unroll
-  for (int o = 0; o < kOuts; ++o) {
-    ts[0][o] = RowScale(a.w, a.first + n[o]);
-    if (!W4A8IsSafeFactor(ts[0][o])) ts_safe = false;
-    if constexpr (Regions == 2) {
-      ts[1][o] = RowScale(a.w2, a.first2 + n[o]);
-      if (!W4A8IsSafeFactor(ts[1][o])) ts_safe = false;
-    }
-  }
-  const std::uint32_t all_rows_mask = (1U << a.rows) - 1U;
-  std::uint32_t pre_unsafe_mask = ts_safe ? 0U : all_rows_mask;
-  if (ts_safe) {
+  for (int r = 0; r < Regions; ++r)
 #pragma unroll
-    for (int t = 0; t < Cols; ++t) {
-      if (static_cast<std::uint32_t>(t) < a.rows && !W4A8IsSafeFactor(a.xf[t])) {
-        pre_unsafe_mask |= (1U << t);
-      }
-    }
-  }
+    for (int o = 0; o < kOuts; ++o)
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) acc[r][o][t] = 0.0f;
   const std::uint32_t columns = a.w.k / kColumn;
   const uint4* staged[Regions] = {};
   if constexpr (Staged) {
@@ -591,63 +576,71 @@ __device__ __forceinline__ void W4A8KernelBody(const KernelArgs& a) {
     }
     __syncthreads();
   }
-  std::uint32_t warp_unsafe_mask = pre_unsafe_mask;
-  if (pre_unsafe_mask != all_rows_mask) {
-    const std::uint8_t* code[Regions][kOuts];
-    const std::uint8_t* scale[Regions][kOuts];
-    Pointers<Atoms>(a.w, a.first, n, code[0], scale[0]);
-    if constexpr (Regions == 2) Pointers<Atoms>(a.w2, a.first2, n, code[1], scale[1]);
-    float acc[Regions][kOuts][Cols];
+  std::uint32_t lane_unsafe_mask = 0U;
+  for (std::uint32_t c = lane; c < columns; c += 32U) {
+    Column<Cols, Atoms, Staged, true>(a.w, code[0], scale[0], staged[0], c, cold, a, acc[0],
+                                      lane_unsafe_mask);
+    if constexpr (Regions == 2)
+      Column<Cols, Atoms, Staged, false>(a.w2, code[1], scale[1], staged[Regions - 1], c, cold, a,
+                                         acc[1], lane_unsafe_mask);
+  }
+  std::uint32_t warp_unsafe_mask = lane_unsafe_mask;
 #pragma unroll
-    for (int r = 0; r < Regions; ++r)
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    warp_unsafe_mask |= __shfl_xor_sync(0xFFFFFFFFU, warp_unsafe_mask, offset);
+  }
+  float ts[Regions][kOuts];
+  bool ts_safe = true;
 #pragma unroll
-      for (int o = 0; o < kOuts; ++o)
-#pragma unroll
-        for (int t = 0; t < Cols; ++t) acc[r][o][t] = 0.0f;
-    std::uint32_t lane_unsafe_mask = pre_unsafe_mask;
-    for (std::uint32_t c = lane; c < columns; c += 32U) {
-      Column<Cols, Atoms, Staged, true>(a.w, code[0], scale[0], staged[0], ts[0], c, cold, a,
-                                        acc[0], lane_unsafe_mask);
-      if constexpr (Regions == 2)
-        Column<Cols, Atoms, Staged, false>(a.w2, code[1], scale[1], staged[Regions - 1],
-                                           ts[Regions - 1], c, cold, a, acc[1], lane_unsafe_mask);
+  for (int o = 0; o < kOuts; ++o) {
+    ts[0][o] = RowScale(a.w, a.first + n[o]);
+    if (!W4A8IsSafeFactor(ts[0][o])) ts_safe = false;
+    if constexpr (Regions == 2) {
+      ts[1][o] = RowScale(a.w2, a.first2 + n[o]);
+      if (!W4A8IsSafeFactor(ts[1][o])) ts_safe = false;
     }
-    warp_unsafe_mask = lane_unsafe_mask;
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      warp_unsafe_mask |= __shfl_xor_sync(0xFFFFFFFFU, warp_unsafe_mask, offset);
-    }
-    if (warp_unsafe_mask == 0U) {
-      DecodePdlLc();
-    }
+  }
+  if (!ts_safe) {
+    warp_unsafe_mask = (1U << a.rows) - 1U;
+  } else {
 #pragma unroll
     for (int t = 0; t < Cols; ++t) {
-      if (static_cast<std::uint32_t>(t) >= a.rows) continue;
-      if ((warp_unsafe_mask & (1U << t)) != 0U) continue;
-#pragma unroll
-      for (int o = 0; o < kOuts; ++o) {
-        const float g = WarpSum(acc[0][o][t]);
-        float out = g;
-        if constexpr (Regions == 2) {
-          const float u = WarpSum(acc[1][o][t]);
-          out = Glu(a.glu, g, u, a.limit);
-        }
-        if (lane == 0 && live[o]) {
-          if constexpr (Regions == 1) {
-            if (a.c != nullptr) {
-              out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]]);
-            }
-            if (a.relu2) {
-              out = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
-            }
-          }
-          a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;
-        }
+      if (static_cast<std::uint32_t>(t) < a.rows && !W4A8IsSafeFactor(a.xf[t])) {
+        warp_unsafe_mask |= (1U << t);
       }
     }
-    if (warp_unsafe_mask == 0U) {
-      return;
+  }
+  if (warp_unsafe_mask == 0U) {
+    DecodePdlLc();
+  }
+#pragma unroll
+  for (int t = 0; t < Cols; ++t) {
+    if (static_cast<std::uint32_t>(t) >= a.rows) continue;
+    if ((warp_unsafe_mask & (1U << t)) != 0U) continue;
+    const float f = a.xf[t];
+#pragma unroll
+    for (int o = 0; o < kOuts; ++o) {
+      const float g = __fmul_rn(WarpSum(acc[0][o][t]), (f * ts[0][o]));
+      float out = g;
+      if constexpr (Regions == 2) {
+        const float u = WarpSum(acc[1][o][t]) * (f * ts[1][o]);
+        out = Glu(a.glu, g, u, a.limit);
+      }
+      if (lane == 0 && live[o]) {
+        if constexpr (Regions == 1) {
+          if (a.c != nullptr) {
+            out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]]);
+          }
+          if (a.relu2) {
+            out = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
+          }
+        }
+        a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;
+      }
     }
+  }
+  if (warp_unsafe_mask == 0U) {
+    return;
   }
   if constexpr (Regions == 1) {
     W4A8WarpFallbackF64R1<Atoms, Staged>(a.w.data, a.w.scales, a.w.tensor_scale, a.w.rows_per_scale,
