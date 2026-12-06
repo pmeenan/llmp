@@ -14734,8 +14734,8 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
   }
 
   // (a) Dominant isolated exceptions in Sm86AccumTileExcept (|x| in (32, 1000] across
-  //     multiple rows m=0..2 and warp slices wk=0..3) + (b) Sm86AccumTileF64 per-tile
-  //     overflow (> 64 exceptions in tile 0, normal values in tile 1), split & atoms.
+  //     multiple rows m=0..2 and warp slices wk=0..3) + (b) exception-buffer overflow
+  //     promotion to whole-K FP64 (> 64 exceptions in tile 0, normal in tile 1), split & atoms.
   {
     constexpr std::uint64_t kK = 1024;
     constexpr std::uint64_t kNOut = 256;
@@ -14822,7 +14822,7 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
         }
       }
 
-      // Verify (b) per-tile Sm86AccumTileF64 overflow.
+      // Verify (b) exception-buffer overflow promotion to whole-K FP64.
       ASSERT_TRUE(decode::RunVector({.weight = w_unit->weight(),
                                      .first = 0,
                                      .outputs = kNOut,
@@ -14862,6 +14862,267 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
       for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
         ASSERT_TRUE(std::isfinite(got[i])) << "cancel i=" << i;
         ASSERT_FLOAT_EQ(got[i], 0.0F) << "cancel i=" << i;
+      }
+    }
+  }
+
+  // Finding #1 regression: sparse NVFP4 exception cancellation must preserve exact
+  // small terms in FP64 regardless of atomic insertion order across threads.
+  {
+    constexpr std::uint64_t kK = 256;
+    constexpr std::uint64_t kNOut = 256;
+    const float kTs25 = std::ldexp(1.0F, 25);
+    const float kTiny25 = std::ldexp(1.0F, -25);
+    const auto make_const = [&](DecoderId id, std::uint8_t code_byte, std::uint8_t scale_byte,
+                                float ts) {
+      HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+      for (std::size_t i = 0; i < host.roles.size(); ++i) {
+        if (host.roles[i] == PartRole::kCodes) {
+          std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(code_byte));
+        } else if (host.roles[i] == PartRole::kBlockScales) {
+          std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(scale_byte));
+        } else if (host.roles[i] == PartRole::kTensorScale) {
+          for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
+               off += sizeof(float)) {
+            std::memcpy(host.bytes[i].data() + off, &ts, sizeof(float));
+          }
+        }
+      }
+      return Upload(host);
+    };
+
+    std::vector<float> x_case1(kSmallRows * kK, 0.0F);
+    std::vector<float> x_case2(kSmallRows * kK, 0.0F);
+    for (std::uint64_t r = 0; r < kSmallRows; ++r) {
+      x_case1[(r * kK) + 0U] = 64.0F;
+      x_case1[(r * kK) + 1U] = -64.0F;
+      x_case1[(r * kK) + 8U] = kTiny25;
+
+      x_case2[(r * kK) + 0U] = 65536.0F;
+      x_case2[(r * kK) + 1U] = -65536.0F;
+      x_case2[(r * kK) + 8U] = kTiny25;
+    }
+    const Buffer x1_dev(x_case1);
+    const Buffer x2_dev(x_case2);
+    const Buffer y_dev(kSmallRows * kNOut * sizeof(float));
+
+    for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+      SCOPED_TRACE(std::format("finding1 id={}", decode::DecoderName(id)));
+      const auto w = make_const(id, 0x22U, 0x38U, kTs25);
+      for (const Buffer* x_buf : {&x1_dev, &x2_dev}) {
+        ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                       .first = 0,
+                                       .outputs = kNOut,
+                                       .x = x_buf->as<float>(),
+                                       .rows = kSmallRows,
+                                       .x_stride = kK,
+                                       .y = y_dev.as<float>(),
+                                       .y_stride = kNOut,
+                                       .vector_path = decode::VectorPath::kAutoRows},
+                                      nullptr)
+                        .has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got = y_dev.Get<float>();
+        for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+          ASSERT_FLOAT_EQ(got[i], 1.0F) << "i=" << i;
+        }
+      }
+    }
+  }
+
+  // Finding #2 regression: (a) K=256 (kWarpsK=2) warp partials of 2^-150 must stay
+  // in double through the CTA reduction to produce exact 2^-149 (plain & GLU);
+  // (b) K=1,048,576 cancelling inputs must produce exact 0.0f (not NaN) in plain & GLU.
+  {
+    constexpr std::uint64_t kKSmall = 256;
+    constexpr std::uint64_t kNSmall = 256;
+    const auto make_const_sz = [&](DecoderId id, std::uint64_t k, std::uint64_t n,
+                                   std::uint8_t code_byte, std::uint8_t scale_byte, float ts) {
+      HostWeight host = MakeWeight(id, k, n, 1, rng_, /*tensor_scale=*/true, 1);
+      for (std::size_t i = 0; i < host.roles.size(); ++i) {
+        if (host.roles[i] == PartRole::kCodes) {
+          std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(code_byte));
+        } else if (host.roles[i] == PartRole::kBlockScales) {
+          std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(scale_byte));
+        } else if (host.roles[i] == PartRole::kTensorScale) {
+          for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
+               off += sizeof(float)) {
+            std::memcpy(host.bytes[i].data() + off, &ts, sizeof(float));
+          }
+        }
+      }
+      return Upload(host);
+    };
+
+    // (a) K=256: two warp partials (k=0 in wk=0, k=128 in wk=1) of 2^-150 -> 2^-149.
+    const float kTwoM70 = std::ldexp(1.0F, -70);
+    const float kTwoM80 = std::ldexp(1.0F, -80);
+    const float kTwoP71 = std::ldexp(1.0F, 71);
+    const float kTwoM149 = std::ldexp(1.0F, -149);
+    std::vector<float> x_sub(kSmallRows * kKSmall, 0.0F);
+    for (std::uint64_t r = 0; r < kSmallRows; ++r) {
+      x_sub[(r * kKSmall) + 0U] = kTwoM70;
+      x_sub[(r * kKSmall) + 128U] = kTwoM70;
+    }
+    const Buffer x_sub_dev(x_sub);
+    const Buffer y_sub_dev(kSmallRows * kNSmall * sizeof(float));
+    const float want_glu =
+        static_cast<float>((4.0 / (1.0 + std::exp(-4.0))) * static_cast<double>(kTwoM149));
+    for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+      SCOPED_TRACE(std::format("finding2_subnormal id={}", decode::DecoderName(id)));
+      const auto w_up = make_const_sz(id, kKSmall, kNSmall, 0x22U, 0x38U, kTwoM80);
+      const auto w_gate = make_const_sz(id, kKSmall, kNSmall, 0x22U, 0x38U, kTwoP71);
+      ASSERT_TRUE(decode::RunVector({.weight = w_up->weight(),
+                                     .first = 0,
+                                     .outputs = kNSmall,
+                                     .x = x_sub_dev.as<float>(),
+                                     .rows = kSmallRows,
+                                     .x_stride = kKSmall,
+                                     .y = y_sub_dev.as<float>(),
+                                     .y_stride = kNSmall,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      auto got = y_sub_dev.Get<float>();
+      for (std::uint64_t i = 0; i < kSmallRows * kNSmall; ++i) {
+        ASSERT_EQ(got[i], kTwoM149) << "plain subnormal i=" << i;
+      }
+
+      ASSERT_TRUE(decode::RunVectorGlu({.gate = w_gate->weight(),
+                                        .gate_first = 0,
+                                        .up = w_up->weight(),
+                                        .up_first = 0,
+                                        .outputs = kNSmall,
+                                        .glu = {.kind = ir::GluKind::kSwiGlu},
+                                        .x = x_sub_dev.as<float>(),
+                                        .rows = kSmallRows,
+                                        .x_stride = kKSmall,
+                                        .y = y_sub_dev.as<float>(),
+                                        .y_stride = kNSmall,
+                                        .vector_path = decode::VectorPath::kAutoRows},
+                                       nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      got = y_sub_dev.Get<float>();
+      for (std::uint64_t i = 0; i < kSmallRows * kNSmall; ++i) {
+        ASSERT_EQ(got[i], want_glu) << "glu subnormal i=" << i;
+      }
+    }
+
+    // (b) K=1,048,576 exact cancellation (plain & fused GLU): must return 0.0f, not NaN.
+    constexpr std::uint64_t kKBig = 1048576ULL;
+    constexpr std::uint64_t kNBig = 64ULL;
+    constexpr std::uint64_t kRowsBig = 2ULL;
+    const float kTs80 = std::ldexp(1.0F, 80);
+    const float kTwo18 = std::ldexp(1.0F, 18);
+    std::vector<float> x_big(kRowsBig * kKBig, 0.0F);
+    for (std::uint64_t r = 0; r < kRowsBig; ++r) {
+      for (std::uint64_t k = 0; k < kKBig / 2U; ++k) {
+        x_big[(r * kKBig) + k] = kTwo18;
+        x_big[(r * kKBig) + (kKBig / 2U) + k] = -kTwo18;
+      }
+    }
+    const Buffer x_big_dev(x_big);
+    const Buffer y_big_dev(kRowsBig * kNBig * sizeof(float));
+    for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+      SCOPED_TRACE(std::format("finding2_bigk id={}", decode::DecoderName(id)));
+      const auto w_big = make_const_sz(id, kKBig, kNBig, 0x77U, 0x7EU, kTs80);
+      ASSERT_TRUE(decode::RunVector({.weight = w_big->weight(),
+                                     .first = 0,
+                                     .outputs = kNBig,
+                                     .x = x_big_dev.as<float>(),
+                                     .rows = kRowsBig,
+                                     .x_stride = kKBig,
+                                     .y = y_big_dev.as<float>(),
+                                     .y_stride = kNBig,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      auto got = y_big_dev.Get<float>();
+      for (std::uint64_t i = 0; i < kRowsBig * kNBig; ++i) {
+        ASSERT_TRUE(std::isfinite(got[i])) << "bigk plain i=" << i;
+        ASSERT_FLOAT_EQ(got[i], 0.0F) << "bigk plain i=" << i;
+      }
+
+      ASSERT_TRUE(decode::RunVectorGlu({.gate = w_big->weight(),
+                                        .gate_first = 0,
+                                        .up = w_big->weight(),
+                                        .up_first = 0,
+                                        .outputs = kNBig,
+                                        .glu = {.kind = ir::GluKind::kSwiGlu},
+                                        .x = x_big_dev.as<float>(),
+                                        .rows = kRowsBig,
+                                        .x_stride = kKBig,
+                                        .y = y_big_dev.as<float>(),
+                                        .y_stride = kNBig,
+                                        .vector_path = decode::VectorPath::kAutoRows},
+                                       nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      got = y_big_dev.Get<float>();
+      for (std::uint64_t i = 0; i < kRowsBig * kNBig; ++i) {
+        ASSERT_TRUE(std::isfinite(got[i])) << "bigk glu i=" << i;
+        ASSERT_FLOAT_EQ(got[i], 0.0F) << "bigk glu i=" << i;
+      }
+    }
+  }
+
+  // Finding #3 regression: 64 vs 65 values of 33.0f mixed with 1.0f at M=3, K=N=4096
+  // must stay exact on the unscaled 1.0x FP16 MMA fast path with zero exceptions.
+  {
+    constexpr std::uint64_t kK = 4096;
+    constexpr std::uint64_t kNOut = 4096;
+    const float kOne = 1.0F;
+    const auto make_unit = [&](DecoderId id) {
+      HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+      for (std::size_t i = 0; i < host.roles.size(); ++i) {
+        if (host.roles[i] == PartRole::kCodes) {
+          std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x22U));
+        } else if (host.roles[i] == PartRole::kBlockScales) {
+          std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x38U));
+        } else if (host.roles[i] == PartRole::kTensorScale) {
+          for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
+               off += sizeof(float)) {
+            std::memcpy(host.bytes[i].data() + off, &kOne, sizeof(float));
+          }
+        }
+      }
+      return Upload(host);
+    };
+
+    const Buffer y_dev(kSmallRows * kNOut * sizeof(float));
+    for (const std::uint64_t n33 : {64ULL, 65ULL}) {
+      std::vector<float> x33(kSmallRows * kK, 1.0F);
+      for (std::uint64_t i = 0; i < n33; ++i) {
+        x33[((i % kSmallRows) * kK) + (i / kSmallRows)] = 33.0F;
+      }
+      const Buffer x33_dev(x33);
+      for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+        SCOPED_TRACE(std::format("finding3 n33={} id={}", n33, decode::DecoderName(id)));
+        const auto w = make_unit(id);
+        ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                       .first = 0,
+                                       .outputs = kNOut,
+                                       .x = x33_dev.as<float>(),
+                                       .rows = kSmallRows,
+                                       .x_stride = kK,
+                                       .y = y_dev.as<float>(),
+                                       .y_stride = kNOut,
+                                       .vector_path = decode::VectorPath::kAutoRows},
+                                      nullptr)
+                        .has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got = y_dev.Get<float>();
+        for (std::uint64_t r = 0; r < kSmallRows; ++r) {
+          double want = 0.0;
+          for (std::uint64_t k = 0; k < kK; ++k) want += static_cast<double>(x33[(r * kK) + k]);
+          for (std::uint64_t o = 0; o < kNOut; ++o) {
+            ASSERT_FLOAT_EQ(got[(r * kNOut) + o], static_cast<float>(want))
+                << "n33=" << n33 << " r=" << r << " o=" << o;
+          }
+        }
       }
     }
   }
