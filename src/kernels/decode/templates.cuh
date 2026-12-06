@@ -104,7 +104,9 @@ __device__ __forceinline__ void DecodePdlLc() {
 }
 
 __device__ __forceinline__ float RowScale(const Operand& p, std::uint32_t row) {
-  return p.tensor_scale != nullptr ? __ldg(p.tensor_scale + (row / p.rows_per_scale)) : 1.0f;
+  if (p.tensor_scale == nullptr) return 1.0f;
+  return p.rows_per_scale > 0U ? __ldg(p.tensor_scale + (row / p.rows_per_scale))
+                               : __ldg(p.tensor_scale);
 }
 
 __device__ __forceinline__ float WarpSum(float v) {
@@ -150,6 +152,16 @@ struct PermutedInput : std::false_type {};
 template <class D>
 struct PermutedInput<D, std::void_t<decltype(D::kPermutedInput)>>
     : std::bool_constant<D::kPermutedInput> {};
+
+// Whether D::Load already multiplies each decoded weight by RowScale(p, row)
+// before accumulation (NVFP4 decoders, preventing pre-RowScale overflow when
+// block_scale * x exceeds F32 range while (w * block_scale) * tensor_scale * x
+// stays finite). Templates skip the epilogue RowScale when true.
+template <class D, class = void>
+struct PreScaledRowScale : std::false_type {};
+template <class D>
+struct PreScaledRowScale<D, std::void_t<decltype(D::kPreScaledRowScale)>>
+    : std::bool_constant<D::kPreScaledRowScale> {};
 
 // x[t, 16 seg .. 16 seg + 16) times the decoded segment, into each row's
 // sum, for the rows the product has (x: a.x, or a GLU's up input a.x2).
@@ -478,6 +490,18 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
       for (int t = 0; t < Cols; ++t) acc[r][o][t] = 0.0f;
     }
   }
+  float rscale[Regions][Outs];
+  if constexpr (PreScaledRowScale<D>::value) {
+#pragma unroll
+    for (int r = 0; r < Regions; ++r) {
+      const Operand& p = r == 0 ? a.w : a.w2;
+      const std::uint32_t first = r == 0 ? a.first : a.first2;
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) {
+        rscale[r][o] = RowScale(p, first + n[o]);
+      }
+    }
+  }
   const float* x2 = Regions == 2 && a.x2 != nullptr ? a.x2 : a.x;
   // A segment's block scales, decoded before its sums so the sums stay branch-free.
   const auto scales = [&](std::uint32_t seg, const Fetched(&c)[Regions][Outs],
@@ -587,13 +611,20 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
 #if defined(LLMP_PRECISION_E2M1_CVT)
             const float2 f0 = __half22float2(__hmul2(precision::E2m1x2(b0), sc2[r][o]));
             const float2 f1 = __half22float2(__hmul2(precision::E2m1x2(b1), sc2[r][o]));
-            const float w0 = f0.x, w1 = f0.y, w2 = f1.x, w3 = f1.y;
+            float w0 = f0.x, w1 = f0.y, w2 = f1.x, w3 = f1.y;
 #else
-            const float w0 = E2m1(b0 & 15U) * sc[r][o];
-            const float w1 = E2m1(b0 >> 4U) * sc[r][o];
-            const float w2 = E2m1(b1 & 15U) * sc[r][o];
-            const float w3 = E2m1(b1 >> 4U) * sc[r][o];
+            float w0 = E2m1(b0 & 15U) * sc[r][o];
+            float w1 = E2m1(b0 >> 4U) * sc[r][o];
+            float w2 = E2m1(b1 & 15U) * sc[r][o];
+            float w3 = E2m1(b1 >> 4U) * sc[r][o];
 #endif
+            if constexpr (PreScaledRowScale<D>::value) {
+              const float ts = rscale[r][o];
+              w0 = __fmul_rn(w0, ts);
+              w1 = __fmul_rn(w1, ts);
+              w2 = __fmul_rn(w2, ts);
+              w3 = __fmul_rn(w3, ts);
+            }
 #pragma unroll
             for (int t = 0; t < Cols; ++t) {
               const float4 x = (r == 0) ? xa[t] : xb[t];
@@ -612,7 +643,16 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
 #pragma unroll
       for (int r = 0; r < Regions; ++r) {
 #pragma unroll
-        for (int o = 0; o < Outs; ++o) Fp4Pairs(c[r][o].c.x, c[r][o].c.y, sc[r][o], w[r][o]);
+        for (int o = 0; o < Outs; ++o) {
+          Fp4Pairs(c[r][o].c.x, c[r][o].c.y, sc[r][o], w[r][o]);
+          if constexpr (PreScaledRowScale<D>::value) {
+            const float ts = rscale[r][o];
+#pragma unroll
+            for (int i = 0; i < static_cast<int>(kSegment); ++i) {
+              w[r][o][i] = __fmul_rn(w[r][o][i], ts);
+            }
+          }
+        }
       }
 #pragma unroll
       for (int t = 0; t < Cols; ++t) {
@@ -724,15 +764,17 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
   DecodePdlLc();
 #pragma unroll
   for (int o = 0; o < Outs; ++o) {
-    const float s0 = RowScale(a.w, a.first + n[o]);
+    const float s0 = PreScaledRowScale<D>::value ? 1.0f : RowScale(a.w, a.first + n[o]);
 #pragma unroll
     for (int t = 0; t < Cols; ++t) {
       if (static_cast<std::uint32_t>(t) < a.rows) {
         const float g = WarpSum(acc[0][o][t]);
-        float out = __fmul_rn(g, s0);
+        float out = PreScaledRowScale<D>::value ? g : __fmul_rn(g, s0);
         if constexpr (Regions == 2) {
           const float us = WarpSum(acc[1][o][t]);
-          out = Glu(a.glu, out, us * RowScale(a.w2, a.first2 + n[o]), a.limit);
+          const float u_val =
+              PreScaledRowScale<D>::value ? us : (us * RowScale(a.w2, a.first2 + n[o]));
+          out = Glu(a.glu, out, u_val, a.limit);
         }
         if (lane == 0) {
           if constexpr (Regions == 1) {
@@ -841,13 +883,13 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
   } else {
     DecodePdlLc();
   }
-  const float scale = RowScale(a.w, row);
+  const float scale = PreScaledRowScale<D>::value ? 1.0f : RowScale(a.w, row);
 #pragma unroll
   for (int t = 0; t < Cols; ++t) {
     if (static_cast<std::uint32_t>(t) < a.rows) {
       const float s = WarpSum(acc[t]);
       if (lane == 0) {
-        float out = __fmul_rn(s, scale);
+        float out = PreScaledRowScale<D>::value ? s : __fmul_rn(s, scale);
         if (a.c != nullptr) {
           out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n]);
         }
@@ -1439,11 +1481,13 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
     static_assert(Outs <= 4);
     const std::uint8_t* wdata[Outs];
     const std::uint8_t* wscale[Outs];
+    float rscale[Outs];
     const std::uint64_t nblocks = a.w.k / kNvfp4Block;
 #pragma unroll
     for (int o = 0; o < Outs; ++o) {
       wdata[o] = a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.row_bytes);
       wscale[o] = a.w.scales + (static_cast<std::uint64_t>(row[o]) * nblocks);
+      rscale[o] = RowScale(a.w, row[o]);
     }
     uint2 cur_c[Outs];
     std::uint32_t cur_sp = 0U;
@@ -1503,12 +1547,17 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
 #if defined(LLMP_PRECISION_E2M1_CVT)
           const float2 f0 = __half22float2(__hmul2(precision::E2m1x2(b0), sc[o]));
           const float2 f1 = __half22float2(__hmul2(precision::E2m1x2(b1), sc[o]));
-          const float w0 = f0.x, w1 = f0.y, w2 = f1.x, w3 = f1.y;
+          const float ts = rscale[o];
+          const float w0 = __fmul_rn(f0.x, ts);
+          const float w1 = __fmul_rn(f0.y, ts);
+          const float w2 = __fmul_rn(f1.x, ts);
+          const float w3 = __fmul_rn(f1.y, ts);
 #else
-          const float w0 = E2m1(b0 & 15U) * sc[o];
-          const float w1 = E2m1(b0 >> 4U) * sc[o];
-          const float w2 = E2m1(b1 & 15U) * sc[o];
-          const float w3 = E2m1(b1 >> 4U) * sc[o];
+          const float ts = rscale[o];
+          const float w0 = __fmul_rn(E2m1(b0 & 15U) * sc[o], ts);
+          const float w1 = __fmul_rn(E2m1(b0 >> 4U) * sc[o], ts);
+          const float w2 = __fmul_rn(E2m1(b1 & 15U) * sc[o], ts);
+          const float w3 = __fmul_rn(E2m1(b1 >> 4U) * sc[o], ts);
 #endif
 #pragma unroll
           for (int t = 0; t < Cols; ++t) {
@@ -1737,13 +1786,13 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
 #pragma unroll
   for (int o = 0; o < Outs; ++o) {
     const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
-    const float scale = RowScale(a.w, row[o]);
+    const float scale = PreScaledRowScale<D>::value ? 1.0f : RowScale(a.w, row[o]);
 #pragma unroll
     for (int t = 0; t < Cols; ++t) {
       if (static_cast<std::uint32_t>(t) < a.rows) {
         const float s = WarpSum(acc[o][t]);
         if (lane == 0 && n < a.outputs) {
-          float out = __fmul_rn(s, scale);
+          float out = PreScaledRowScale<D>::value ? s : __fmul_rn(s, scale);
           if (a.c != nullptr) {
             out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n]);
           }
@@ -1792,7 +1841,7 @@ __global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorKernel(con
   for (int o = 0; o < Outs; ++o) {
     const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
     row[o] = a.first + (n < a.outputs ? n : (a.outputs - 1U));
-    scale[o] = RowScale(w, row[o]);
+    scale[o] = PreScaledRowScale<D>::value ? 1.0f : RowScale(w, row[o]);
   }
   for (std::uint32_t m0 = begin; m0 < end; m0 += static_cast<std::uint32_t>(Cols)) {
     // Each pair's input row, or none (past the expert's pairs, or a row
@@ -1851,7 +1900,8 @@ __global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorKernel(con
         const float s = WarpSum(acc[o][t]);
         const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
         if (lane == 0 && out < a.y_rows && n < a.outputs) {
-          a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = s * scale[o];
+          a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] =
+              PreScaledRowScale<D>::value ? s : (s * scale[o]);
         }
       }
     }
@@ -1894,8 +1944,8 @@ __global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorGluKernel(
   const std::uint32_t gate_row = a.first + n;
   const std::uint32_t up_row = a.first2 + n;
   const std::uint32_t segs = w.k / kSegment;
-  const float g_scale = RowScale(w, gate_row);
-  const float u_scale = RowScale(w2, up_row);
+  const float g_scale = PreScaledRowScale<D>::value ? 1.0f : RowScale(w, gate_row);
+  const float u_scale = PreScaledRowScale<D>::value ? 1.0f : RowScale(w2, up_row);
   for (std::uint32_t m0 = begin; m0 < end; m0 += static_cast<std::uint32_t>(Cols)) {
     const float* xp[Cols];
     bool live[Cols];
@@ -1944,8 +1994,8 @@ __global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorGluKernel(
 #pragma unroll
     for (int t = 0; t < Cols; ++t) {
       if (!live[t]) continue;
-      const float gs = WarpSum(g[t]) * g_scale;
-      const float us = WarpSum(u[t]) * u_scale;
+      const float gs = PreScaledRowScale<D>::value ? WarpSum(g[t]) : (WarpSum(g[t]) * g_scale);
+      const float us = PreScaledRowScale<D>::value ? WarpSum(u[t]) : (WarpSum(u[t]) * u_scale);
       const std::uint32_t m = m0 + static_cast<std::uint32_t>(t);
       std::uint32_t out = m;
       if (a.pair_out != nullptr) {
@@ -1995,16 +2045,17 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorGluKernel(const Args 
     Accumulate<Cols>(a, seg, w, u, a.x2 != nullptr ? a.x2 : a.x);
   }
   DecodePdlLc();
-  const float gate_scale = RowScale(a.w, gate_row);
-  const float up_scale = RowScale(a.w2, up_row);
+  const float gate_scale = PreScaledRowScale<DG>::value ? 1.0f : RowScale(a.w, gate_row);
+  const float up_scale = PreScaledRowScale<DU>::value ? 1.0f : RowScale(a.w2, up_row);
 #pragma unroll
   for (int t = 0; t < Cols; ++t) {
     if (static_cast<std::uint32_t>(t) < a.rows) {
       const float gs = WarpSum(g[t]);
       const float us = WarpSum(u[t]);
       if (lane == 0) {
-        a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] =
-            Glu(a.glu, gs * gate_scale, us * up_scale, a.limit);
+        const float gv = PreScaledRowScale<DG>::value ? gs : (gs * gate_scale);
+        const float uv = PreScaledRowScale<DU>::value ? us : (us * up_scale);
+        a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = Glu(a.glu, gv, uv, a.limit);
       }
     }
   }
@@ -2238,7 +2289,8 @@ __global__ void __launch_bounds__(kTileThreads) TileKernel(const Args a) {
           return;
         }
       }
-      a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = value * RowScale(w, a.first + n);
+      a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] =
+          PreScaledRowScale<D>::value ? value : (value * RowScale(w, a.first + n));
     };
     if constexpr (kMma) {
 #pragma unroll
@@ -2482,7 +2534,8 @@ __global__ void __launch_bounds__(kPipeThreads) GroupedPipeKernel(const Args a) 
         out = static_cast<std::uint32_t>(po);
       }
       if (out >= a.y_rows) return;
-      a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = value * RowScale(w, a.first + n);
+      a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] =
+          PreScaledRowScale<D>::value ? value : (value * RowScale(w, a.first + n));
     };
     // kGlu: output n's gate sum gs and up sum us, each scaled as its product
     // stores it, then the GLU.
@@ -2497,8 +2550,9 @@ __global__ void __launch_bounds__(kPipeThreads) GroupedPipeKernel(const Args a) 
         out = static_cast<std::uint32_t>(po);
       }
       if (out >= a.y_rows) return;
-      a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] =
-          GroupedGluEval(a, gs * RowScale(w, a.first + n), us * RowScale(w2, a.first2 + n));
+      const float gv = PreScaledRowScale<D>::value ? gs : (gs * RowScale(w, a.first + n));
+      const float uv = PreScaledRowScale<D>::value ? us : (us * RowScale(w2, a.first2 + n));
+      a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = GroupedGluEval(a, gv, uv);
     };
 #pragma unroll
     for (int mt = 0; mt < kMt; ++mt) {
@@ -2545,7 +2599,7 @@ __global__ void __launch_bounds__(128) RowsKernel(const Args a) {
     return;
   }
   const auto row = static_cast<std::uint32_t>(id);
-  const float scale = RowScale(a.w, row);
+  const float scale = PreScaledRowScale<D>::value ? 1.0f : RowScale(a.w, row);
   for (std::uint32_t seg = threadIdx.x; seg < segs; seg += blockDim.x) {
     Values v;
     D::Load(a.w, row, seg, v);
@@ -2556,7 +2610,9 @@ __global__ void __launch_bounds__(128) RowsKernel(const Args a) {
       const std::uint32_t at = PermutedInput<D>::value
                                    ? __ldg(a.w.input_order + (seg * kSegment) + j)
                                    : (seg * kSegment) + j;
-      if (!PermutedInput<D>::value || at < a.w.k) out[at] = v[j] * scale;
+      if (!PermutedInput<D>::value || at < a.w.k) {
+        out[at] = PreScaledRowScale<D>::value ? v[j] : (v[j] * scale);
+      }
     }
   }
 }

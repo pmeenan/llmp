@@ -313,22 +313,41 @@ __device__ __forceinline__ void Nvfp4Codes(const Operand& p, std::uint32_t row, 
   Fp4Pairs<F16Scale>(c.x, c.y, s, v);
 }
 
+__device__ __forceinline__ float DecoderRowScale(const Operand& p, std::uint32_t row) {
+  if (p.tensor_scale == nullptr) return 1.0f;
+  return p.rows_per_scale > 0U ? __ldg(p.tensor_scale + (row / p.rows_per_scale))
+                               : __ldg(p.tensor_scale);
+}
+
+__device__ __forceinline__ void ApplyRowScale(const Operand& p, std::uint32_t row, Values& v) {
+  if (p.tensor_scale == nullptr) return;
+  const float ts = DecoderRowScale(p, row);
+#pragma unroll
+  for (int i = 0; i < static_cast<int>(kSegment); ++i) {
+    v[i] = __fmul_rn(v[i], ts);
+  }
+}
+
 struct Nvfp4Split {
   static constexpr DecoderId kId = DecoderId::kNvfp4Split;
+  static constexpr bool kPreScaledRowScale = true;
   using Mma = __nv_bfloat16;
   __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
     const float s =
         Ue4m3(Byte(p.scales + (row * static_cast<std::uint64_t>(p.k / kNvfp4Block)) + seg));
     Nvfp4Codes(p, row, seg, s, v);
+    ApplyRowScale(p, row, v);
   }
 };
 
 struct Nvfp4Atoms {
   static constexpr DecoderId kId = DecoderId::kNvfp4Atoms;
+  static constexpr bool kPreScaledRowScale = true;
   using Mma = __nv_bfloat16;
   __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
     const float s = Ue4m3(Byte(p.scales + AtomOffset(row, seg, p.k / kNvfp4Block)));
     Nvfp4Codes(p, row, seg, s, v);
+    ApplyRowScale(p, row, v);
   }
 };
 
@@ -336,6 +355,7 @@ struct Nvfp4Atoms {
 // (9K / 16) need not be aligned beyond one byte.
 struct Nvfp4Interleaved {
   static constexpr DecoderId kId = DecoderId::kNvfp4Interleaved;
+  static constexpr bool kPreScaledRowScale = true;
   using Mma = __nv_bfloat16;
   __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
     const std::uint8_t* base = p.data + (row * p.row_bytes);
@@ -346,6 +366,7 @@ struct Nvfp4Interleaved {
     const std::uint32_t hi =
         Byte(c + 4) | (Byte(c + 5) << 8U) | (Byte(c + 6) << 16U) | (Byte(c + 7) << 24U);
     Fp4Pairs(lo, hi, s, v);
+    ApplyRowScale(p, row, v);
   }
 };
 
@@ -354,6 +375,7 @@ struct Nvfp4Interleaved {
 // segment is a sub-block; blocks are 36 bytes, so four-byte loads align.
 struct Nvfp4GgmlBlocks {
   static constexpr DecoderId kId = DecoderId::kNvfp4GgmlBlocks;
+  static constexpr bool kPreScaledRowScale = true;
   using Mma = __nv_bfloat16;
   __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
     const std::uint8_t* block = p.data + (row * p.row_bytes) +
@@ -389,6 +411,7 @@ struct Nvfp4GgmlBlocks {
       v[j + 8] = E2m1(b >> 4U) * s;
     }
 #endif
+    ApplyRowScale(p, row, v);
   }
 };
 

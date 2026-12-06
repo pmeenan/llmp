@@ -113,7 +113,9 @@ inline bool KernelImageVersionAtLeast(KernelFn fn, int required_version) {
 [[maybe_unused]] inline constexpr std::uint32_t kFp16x2SignMask = (0x80U << 24U) | (0x80U << 8U);
 
 __device__ __forceinline__ float RowScale(const Operand& p, std::uint32_t row) {
-  return p.tensor_scale != nullptr ? __ldg(p.tensor_scale + (row / p.rows_per_scale)) : 1.0f;
+  if (p.tensor_scale == nullptr) return 1.0f;
+  return p.rows_per_scale > 0U ? __ldg(p.tensor_scale + (row / p.rows_per_scale))
+                               : __ldg(p.tensor_scale);
 }
 
 __device__ __forceinline__ float Sm86Silu(float g) { return g / (1.0f + expf(-g)); }
@@ -303,6 +305,7 @@ __global__ void __launch_bounds__(
 
   const std::uint8_t* wdata[Regions][Outs];
   const std::uint8_t* wscale0[Regions] = {};
+  float rscale[Regions][Outs];
 #pragma unroll
   for (int reg = 0; reg < Regions; ++reg) {
     const Operand& op = (reg == 0) ? a.w : a.w2;
@@ -315,6 +318,7 @@ __global__ void __launch_bounds__(
     for (int o = 0; o < Outs; ++o) {
       const std::uint32_t r = first + min(n0 + static_cast<std::uint32_t>(o), a.outputs - 1U);
       wdata[reg][o] = op.data + (static_cast<std::uint64_t>(r) * op.row_bytes);
+      rscale[reg][o] = RowScale(op, r);
     }
   }
 
@@ -426,15 +430,8 @@ __global__ void __launch_bounds__(
         sc_pair[reg][o] = Ue4m3x2Scaled14(sc16[reg][o]);
       }
     }
-    float seg_dot[Regions][Outs][Cols];
 #pragma unroll
     for (int seg_half = 0; seg_half < 2; ++seg_half) {
-#pragma unroll
-      for (int reg = 0; reg < Regions; ++reg)
-#pragma unroll
-        for (int o = 0; o < Outs; ++o)
-#pragma unroll
-          for (int t = 0; t < Cols; ++t) seg_dot[reg][o][t] = 0.0f;
 #pragma unroll
       for (int w_idx = 0; w_idx < 2; ++w_idx) {
         const std::uint32_t q_off = static_cast<std::uint32_t>((seg_half * 4) + (w_idx * 2));
@@ -463,12 +460,19 @@ __global__ void __launch_bounds__(
           for (int o = 0; o < Outs; ++o) {
             const std::uint32_t word = (seg_half == 0) ? (w_idx == 0 ? c[reg][o].x : c[reg][o].y)
                                                        : (w_idx == 0 ? c[reg][o].z : c[reg][o].w);
+            const float sc = (seg_half == 0) ? sc_pair[reg][o].x : sc_pair[reg][o].y;
+            const float ts = rscale[reg][o];
             float w8[8];
             UnpackE2m1Word8(word, w8);
 #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              w8[i] = __fmul_rn(__fmul_rn(w8[i], sc), ts);
+            }
+#pragma unroll
             for (int t = 0; t < Cols; ++t) {
               if (Cols == 1 || static_cast<std::uint32_t>(t) < a.rows) {
-                float s = w8[0] * xa[t].x;
+                float s = acc[reg][o][t];
+                s = fmaf(w8[0], xa[t].x, s);
                 s = fmaf(w8[1], xa[t].y, s);
                 s = fmaf(w8[2], xa[t].z, s);
                 s = fmaf(w8[3], xa[t].w, s);
@@ -476,21 +480,8 @@ __global__ void __launch_bounds__(
                 s = fmaf(w8[5], xb[t].y, s);
                 s = fmaf(w8[6], xb[t].z, s);
                 s = fmaf(w8[7], xb[t].w, s);
-                seg_dot[reg][o][t] += s;
+                acc[reg][o][t] = s;
               }
-            }
-          }
-        }
-      }
-#pragma unroll
-      for (int reg = 0; reg < Regions; ++reg) {
-#pragma unroll
-        for (int o = 0; o < Outs; ++o) {
-          const float sc = (seg_half == 0) ? sc_pair[reg][o].x : sc_pair[reg][o].y;
-#pragma unroll
-          for (int t = 0; t < Cols; ++t) {
-            if (Cols == 1 || static_cast<std::uint32_t>(t) < a.rows) {
-              acc[reg][o][t] = fmaf(seg_dot[reg][o][t], sc, acc[reg][o][t]);
             }
           }
         }
@@ -558,8 +549,6 @@ __global__ void __launch_bounds__(
   for (int o = 0; o < Outs; ++o) {
     const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
     if (n >= a.outputs) continue;
-    const float rscale0 = RowScale(a.w, a.first + n);
-    const float rscale1 = (Regions == 2) ? RowScale(a.w2, a.first2 + n) : 1.0f;
 #pragma unroll
     for (int t = 0; t < Cols; ++t) {
       if (static_cast<std::uint32_t>(t) < a.rows) {
@@ -567,13 +556,11 @@ __global__ void __launch_bounds__(
         if constexpr (Regions == 2) {
           const float s1 = WarpSum(acc[1][o][t]);
           if (lane == 0U) {
-            const float g = __fmul_rn(s0, rscale0);
-            const float u = __fmul_rn(s1, rscale1);
-            a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = Sm86Glu(a.glu, g, u, a.limit);
+            a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = Sm86Glu(a.glu, s0, s1, a.limit);
           }
         } else {
           if (lane == 0U) {
-            float out = __fmul_rn(s0, rscale0);
+            float out = s0;
             if (a.c != nullptr) {
               out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n]);
             }
@@ -654,6 +641,8 @@ __global__ void __launch_bounds__(128, 4)
   const std::uint8_t* w1_base[Regions];
   const std::uint8_t* sc0_base[Regions];
   const std::uint8_t* sc1_base[Regions];
+  float ts0[Regions];
+  float ts1[Regions];
 #pragma unroll
   for (int reg = 0; reg < Regions; ++reg) {
     const Operand& op = (reg == 0) ? a.w : a.w2;
@@ -662,6 +651,8 @@ __global__ void __launch_bounds__(128, 4)
     const std::uint32_t r1 = first + min(n0 + g + 8U, max_o);
     w0_base[reg] = op.data + (static_cast<std::uint64_t>(r0) * op.row_bytes) + w_off0;
     w1_base[reg] = op.data + (static_cast<std::uint64_t>(r1) * op.row_bytes) + w_off0;
+    ts0[reg] = RowScale(op, r0);
+    ts1[reg] = RowScale(op, r1);
     if constexpr (kAtoms) {
       sc0_base[reg] = op.scales + AtomOffset(r0, blk0, k_blocks);
       sc1_base[reg] = op.scales + AtomOffset(r1, blk0, k_blocks);
@@ -760,10 +751,10 @@ __global__ void __launch_bounds__(128, 4)
               UnpackE2m1PairF16(u1, q), UnpackE2m1PairF16(v1, q)};
           float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
           Sm86MmaF16F32(part, af, xb0, xb1);
-          acc[reg][0] = fmaf(sc0, part[0], acc[reg][0]);
-          acc[reg][1] = fmaf(sc0, part[1], acc[reg][1]);
-          acc[reg][2] = fmaf(sc1, part[2], acc[reg][2]);
-          acc[reg][3] = fmaf(sc1, part[3], acc[reg][3]);
+          acc[reg][0] = fmaf(__fmul_rn(part[0], sc0), ts0[reg], acc[reg][0]);
+          acc[reg][1] = fmaf(__fmul_rn(part[1], sc0), ts0[reg], acc[reg][1]);
+          acc[reg][2] = fmaf(__fmul_rn(part[2], sc1), ts1[reg], acc[reg][2]);
+          acc[reg][3] = fmaf(__fmul_rn(part[3], sc1), ts1[reg], acc[reg][3]);
         }
       }
       {
@@ -783,10 +774,10 @@ __global__ void __launch_bounds__(128, 4)
               UnpackE2m1PairF16(u1, q), UnpackE2m1PairF16(v1, q)};
           float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
           Sm86MmaF16F32(part, af, xb0, xb1);
-          acc[reg][0] = fmaf(sc0, part[0], acc[reg][0]);
-          acc[reg][1] = fmaf(sc0, part[1], acc[reg][1]);
-          acc[reg][2] = fmaf(sc1, part[2], acc[reg][2]);
-          acc[reg][3] = fmaf(sc1, part[3], acc[reg][3]);
+          acc[reg][0] = fmaf(__fmul_rn(part[0], sc0), ts0[reg], acc[reg][0]);
+          acc[reg][1] = fmaf(__fmul_rn(part[1], sc0), ts0[reg], acc[reg][1]);
+          acc[reg][2] = fmaf(__fmul_rn(part[2], sc1), ts1[reg], acc[reg][2]);
+          acc[reg][3] = fmaf(__fmul_rn(part[3], sc1), ts1[reg], acc[reg][3]);
         }
       }
     }
@@ -839,12 +830,10 @@ __global__ void __launch_bounds__(128, 4)
   const auto write_out = [&](std::uint32_t col, std::uint32_t m, float v0, float v1_glu) {
     if (col >= a.outputs || m >= a.rows) return;
     if constexpr (Regions == 2) {
-      const float g_val = __fmul_rn(v0, RowScale(a.w, a.first + col));
-      const float u_val = __fmul_rn(v1_glu, RowScale(a.w2, a.first2 + col));
       a.y[(static_cast<std::uint64_t>(m) * a.y_stride) + col] =
-          Sm86Glu(a.glu, g_val, u_val, a.limit);
+          Sm86Glu(a.glu, v0, v1_glu, a.limit);
     } else {
-      float out = __fmul_rn(v0, RowScale(a.w, a.first + col));
+      float out = v0;
       if (a.c != nullptr) {
         out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(m) * a.c_stride) + col]);
       }
@@ -992,6 +981,16 @@ __device__ __forceinline__ float NvInt8RowScale(const Operand& p, std::uint32_t 
   if (p.tensor_scale == nullptr) return 1.0f;
   return p.rows_per_scale > 0U ? __ldg(p.tensor_scale + (row / p.rows_per_scale))
                                : __ldg(p.tensor_scale);
+}
+
+// Threshold above which (Ue4m3 <= 448) * tensor_scale could overflow F32:
+// 448 * 2^118 < 1.5e38 < FLT_MAX. When |ts| > 2^118, pre-scale by ts * 2^-9
+// in the K-loop and restore the exact 512.0f factor in the epilogue.
+inline constexpr float kNvInt8MaxDirectTs = 0x1.0p118f;
+
+__device__ __forceinline__ float NvInt8EpilogueScale(const Operand& p, std::uint32_t row) {
+  const float rs = NvInt8RowScale(p, row);
+  return fabsf(rs) > kNvInt8MaxDirectTs ? 512.0f : 1.0f;
 }
 #endif
 
@@ -1149,6 +1148,8 @@ __global__ void __launch_bounds__(kNvInt8Threads, kMinBlocks)
   const std::uint32_t b_row = (b_up ? a.first2 : a.first) + (b_live ? bn : 0U);
   const std::uint8_t* const b_row_data =
       bw_op.data + (static_cast<std::uint64_t>(b_row) * bw_op.row_bytes);
+  const float b_ts_raw = b_live ? NvInt8RowScale(bw_op, b_row) : 0.0f;
+  const float b_ts_eff = (fabsf(b_ts_raw) > kNvInt8MaxDirectTs) ? (b_ts_raw * 0x1.0p-9f) : b_ts_raw;
   const bool b_aligned16 = ((reinterpret_cast<std::uintptr_t>(bw_op.data) & 15U) == 0U) &&
                            ((bw_op.row_bytes & 15U) == 0U);
 
@@ -1217,10 +1218,10 @@ __global__ void __launch_bounds__(kNvInt8Threads, kMinBlocks)
         f23 = Ue4m3x2ToFloat2(sc_word >> 16U);
       }
       float* const bsf = bsf_stage(stage);
-      bsf[(0 * kBN) + br] = f01.x;
-      bsf[(1 * kBN) + br] = f01.y;
-      bsf[(2 * kBN) + br] = f23.x;
-      bsf[(3 * kBN) + br] = f23.y;
+      bsf[(0 * kBN) + br] = f01.x * b_ts_eff;
+      bsf[(1 * kBN) + br] = f01.y * b_ts_eff;
+      bsf[(2 * kBN) + br] = f23.x * b_ts_eff;
+      bsf[(3 * kBN) + br] = f23.y * b_ts_eff;
     } else if (br < static_cast<std::uint32_t>(kBM)) {
       ad_stage(stage)[br] =
           (m0 + br < a.rows) ? __ldg(a_d + (static_cast<std::uint64_t>(m0 + br) * steps) + st)
@@ -1363,10 +1364,10 @@ __global__ void __launch_bounds__(kNvInt8Threads, kMinBlocks)
     for (int nt = 0; nt < kNt / 2; ++nt) {
       const std::uint32_t col = n0 + (wn * static_cast<std::uint32_t>(kBN / 8)) +
                                 (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
-      const float rsg0 = (col < a.outputs) ? NvInt8RowScale(a.w, a.first + col) : 1.0f;
-      const float rsg1 = (col + 1U < a.outputs) ? NvInt8RowScale(a.w, a.first + col + 1U) : 1.0f;
-      const float rsu0 = (col < a.outputs) ? NvInt8RowScale(a.w2, a.first2 + col) : 1.0f;
-      const float rsu1 = (col + 1U < a.outputs) ? NvInt8RowScale(a.w2, a.first2 + col + 1U) : 1.0f;
+      const float rsg0 = (col < a.outputs) ? NvInt8EpilogueScale(a.w, a.first + col) : 1.0f;
+      const float rsg1 = (col + 1U < a.outputs) ? NvInt8EpilogueScale(a.w, a.first + col + 1U) : 1.0f;
+      const float rsu0 = (col < a.outputs) ? NvInt8EpilogueScale(a.w2, a.first2 + col) : 1.0f;
+      const float rsu1 = (col + 1U < a.outputs) ? NvInt8EpilogueScale(a.w2, a.first2 + col + 1U) : 1.0f;
 #pragma unroll
       for (int mt = 0; mt < kMt; ++mt) {
         const std::uint32_t r0 = m0 + (wm * static_cast<std::uint32_t>(kBM / 2)) +
@@ -1384,8 +1385,8 @@ __global__ void __launch_bounds__(kNvInt8Threads, kMinBlocks)
     for (int nt = 0; nt < kNt; ++nt) {
       const std::uint32_t col = n0 + (wn * static_cast<std::uint32_t>(kBN / 4)) +
                                 (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
-      const float rs0 = (col < a.outputs) ? NvInt8RowScale(w, a.first + col) : 1.0f;
-      const float rs1 = (col + 1U < a.outputs) ? NvInt8RowScale(w, a.first + col + 1U) : 1.0f;
+      const float rs0 = (col < a.outputs) ? NvInt8EpilogueScale(w, a.first + col) : 1.0f;
+      const float rs1 = (col + 1U < a.outputs) ? NvInt8EpilogueScale(w, a.first + col + 1U) : 1.0f;
 #pragma unroll
       for (int mt = 0; mt < kMt; ++mt) {
         const std::uint32_t r0 = m0 + (wm * static_cast<std::uint32_t>(kBM / 2)) +

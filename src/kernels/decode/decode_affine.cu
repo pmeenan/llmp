@@ -14805,10 +14805,15 @@ __global__ void __launch_bounds__(256) DequantRowsKernel(const DequantRowsArgs a
       T h[kSegment];
       uint4 q[2];
     } packed;
-    if (a.w.tensor_scale != nullptr) {
-      const float scale = RowScale(a.w, row);
+    if constexpr (!PreScaledRowScale<D>::value) {
+      if (a.w.tensor_scale != nullptr) {
+        const float scale = RowScale(a.w, row);
 #pragma unroll
-      for (std::uint32_t j = 0; j < kSegment; ++j) packed.h[j] = FromFloat<T>(v[j] * scale);
+        for (std::uint32_t j = 0; j < kSegment; ++j) packed.h[j] = FromFloat<T>(v[j] * scale);
+      } else {
+#pragma unroll
+        for (std::uint32_t j = 0; j < kSegment; ++j) packed.h[j] = FromFloat<T>(v[j]);
+      }
     } else {
 #pragma unroll
       for (std::uint32_t j = 0; j < kSegment; ++j) packed.h[j] = FromFloat<T>(v[j]);
