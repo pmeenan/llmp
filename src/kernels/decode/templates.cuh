@@ -838,20 +838,16 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     if constexpr (std::is_same_v<D, Fp8ScaledSplit>) {
       const std::uint8_t* const wdata = a.w.data + (static_cast<std::uint64_t>(row) * a.w.k);
+      const std::uint32_t proj = row < a.w.rows_per_scale ? 0U : (row / a.w.rows_per_scale);
+      const float tensor_s = __ldg(reinterpret_cast<const float*>(a.w.scales) + proj);
       for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
         const uint4 raw = Load16(wdata + (static_cast<std::uint64_t>(seg) * kSegment));
         Values w;
-        UnpackE4m3x4Raw(raw.x, &w[0]);
-        UnpackE4m3x4Raw(raw.y, &w[4]);
-        UnpackE4m3x4Raw(raw.z, &w[8]);
-        UnpackE4m3x4Raw(raw.w, &w[12]);
+        UnpackE4m3x4(raw.x, tensor_s, &w[0]);
+        UnpackE4m3x4(raw.y, tensor_s, &w[4]);
+        UnpackE4m3x4(raw.z, tensor_s, &w[8]);
+        UnpackE4m3x4(raw.w, tensor_s, &w[12]);
         Accumulate<Cols>(a, seg, w, acc, a.x);
-      }
-      const std::uint32_t proj = row < a.w.rows_per_scale ? 0U : (row / a.w.rows_per_scale);
-      const float tensor_s = __ldg(reinterpret_cast<const float*>(a.w.scales) + proj);
-#pragma unroll
-      for (int t = 0; t < Cols; ++t) {
-        acc[t] *= tensor_s;
       }
     }
 #endif
@@ -1033,9 +1029,12 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     if (per_tensor) {
       const std::uint8_t* wdata[Outs];
+      float tensor_s[Outs];
 #pragma unroll
       for (int o = 0; o < Outs; ++o) {
         wdata[o] = a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.k);
+        const std::uint32_t proj = row[o] < per_projection ? 0U : (row[o] / per_projection);
+        tensor_s[o] = __ldg(reinterpret_cast<const float*>(a.w.scales) + proj);
       }
       uint4 cur_raw[Outs];
       uint4 nxt1_raw[Outs];
@@ -1079,7 +1078,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
                 q == 0 ? cur_raw[o].x
                        : (q == 1 ? cur_raw[o].y : (q == 2 ? cur_raw[o].z : cur_raw[o].w));
             float w4[4];
-            UnpackE4m3x4Raw(word, w4);
+            UnpackE4m3x4(word, tensor_s[o], w4);
 #pragma unroll
             for (int t = 0; t < Cols; ++t) {
               if (static_cast<std::uint32_t>(t) < a.rows) {
@@ -1102,20 +1101,6 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
           for (int o = 0; o < Outs; ++o) nxt1_raw[o] = nxt2_raw[o];
         }
       });
-      // Apply constant per-tensor weight scale once after the K-loop instead of
-      // multiplying every unpacked weight inside the inner loop (saves 16*Outs
-      // FMULs per K-segment and frees Outs live registers across run_tiles).
-      if (active) {
-#pragma unroll
-        for (int o = 0; o < Outs; ++o) {
-          const std::uint32_t proj = row[o] < per_projection ? 0U : (row[o] / per_projection);
-          const float tensor_s = __ldg(reinterpret_cast<const float*>(a.w.scales) + proj);
-#pragma unroll
-          for (int t = 0; t < Cols; ++t) {
-            acc[o][t] *= tensor_s;
-          }
-        }
-      }
     } else if (block128) {
       const std::uint8_t* wdata[Outs];
       const float* wscale_row[Outs];
