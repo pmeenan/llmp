@@ -2610,6 +2610,7 @@ TEST_F(KvQuantTest, PermutedFp8WithSingletonAxisDecodesCorrectly) {
     ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(lowered->inputs[0].device_address), host_in.data(),
                          host_in.size(), cudaMemcpyHostToDevice),
               cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
     auto bound = kg::BoundGraph::Bind(*reg, lowered->plan);
     ASSERT_TRUE(bound.has_value()) << bound.error().detail;
@@ -2828,6 +2829,7 @@ TEST_F(KvQuantTest, StridedAndPermutedFp8SpanValidationAndDecode) {
       ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(lowered->inputs[0].device_address),
                            host_in.data(), host_in.size(), cudaMemcpyHostToDevice),
                 cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
       auto bound = kg::BoundGraph::Bind(*reg, lowered->plan);
       ASSERT_TRUE(bound.has_value()) << bound.error().detail;
