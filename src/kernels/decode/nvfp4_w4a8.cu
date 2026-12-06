@@ -158,13 +158,18 @@ constexpr int kF32SubnormalShift = 24;
 constexpr std::uint32_t kF32ExpMask = 0xFFU << 23U;
 constexpr std::uint32_t kF32SignMask = 1U << 31U;
 constexpr std::uint32_t kW4A8SafeScaleExpMargin = 50U;
+constexpr int kW4A8CancelShift = 24;
+constexpr int kW4A8CancelExpMin = 120;
+constexpr int kW4A8CancelExpMax = kF32ExpBias + kW4A8CancelShift - 1;
 
 __device__ __forceinline__ bool W4A8IsSafeScale(float v) {
-  const std::uint32_t e = (__float_as_uint(v) >> 23U) & 0xFFU;
-  // Biased exponent in [127 - 50, 127 + 50] <=> |v| in [2^-50, 2^51). With
-  // UE4M3 block scales in [-9, +8] and |sum| <= 24384 (< 2^15), sx * (sb * ts)
-  // stays in [2^-109, 2^110) and sum * (sx * (sb * ts)) stays strictly normal
-  // and finite with zero intermediate overflow or underflow.
+  const std::uint32_t ax = __float_as_uint(v) & 0x7FFFFFFFU;
+  if (ax == 0U) return true;
+  const std::uint32_t e = ax >> 23U;
+  // Exact 0.0f or biased exponent in [127 - 50, 127 + 50] <=> |v| in [2^-50, 2^51).
+  // With UE4M3 block scales in [-9, +8] and |sum| <= 24384 (< 2^15), sx * (sb * ts)
+  // stays in {0} U [2^-109, 2^110) and sum * (sx * (sb * ts)) stays strictly normal
+  // (or exact 0.0f) and finite with zero intermediate overflow, underflow, or 0*Inf.
   return e >= (static_cast<std::uint32_t>(kF32ExpBias) - kW4A8SafeScaleExpMargin) &&
          e <= (static_cast<std::uint32_t>(kF32ExpBias) + kW4A8SafeScaleExpMargin);
 }
@@ -220,7 +225,18 @@ __device__ __noinline__ float W4A8AccumScaledDotSlow(int sum, float sx, float sw
   int et = 0;
   W4A8DecomposeF32(sx, mx, ex);
   W4A8DecomposeF32(ts_eff, mt, et);
-  return acc + W4A8Ldexp(((sum_f * sw) * mx) * mt, ex + et);
+  const float prod = ((sum_f * sw) * mx) * mt;
+  const int e_shift = ex + et;
+  const int e_total =
+      static_cast<int>((__float_as_uint(prod) >> 23U) & 0xFFU) - kF32ExpBias + e_shift;
+  if (e_total >= kW4A8CancelExpMin && e_total <= kW4A8CancelExpMax) {
+    const float acc_scaled = acc * 5.9604644775390625e-8f;  // 2^-24
+    const float term_scaled = W4A8Ldexp(prod, e_shift - kW4A8CancelShift);
+    const float sum_scaled = acc_scaled + term_scaled;
+    if (sum_scaled == 0.0f || !isfinite(sum_scaled)) return sum_scaled;
+    return W4A8Ldexp(sum_scaled, kW4A8CancelShift);
+  }
+  return acc + W4A8Ldexp(prod, e_shift);
 }
 
 // One region's (weight's) column c sums over the input rows into acc.
