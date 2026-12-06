@@ -53,7 +53,11 @@ struct Scratch {
   std::int8_t* xq;
   float* xs;
   float* xf;
+  std::uint32_t* row_unsafe;
 };
+
+static_assert((kMaxVectorRows * sizeof(float)) <= 64U &&
+              (64U + (kMaxVectorRows * sizeof(std::uint32_t))) <= kAlign);
 
 Scratch ScratchOf(void* base, std::uint64_t k, std::uint64_t rows) {
   auto* b = static_cast<std::uint8_t*>(base);
@@ -61,7 +65,35 @@ Scratch ScratchOf(void* base, std::uint64_t k, std::uint64_t rows) {
   const std::uint64_t s = Align(rows * (k / kNvfp4Block) * 4U);
   return {.xq = reinterpret_cast<std::int8_t*>(b),
           .xs = reinterpret_cast<float*>(b + q),
-          .xf = reinterpret_cast<float*>(b + q + s)};
+          .xf = reinterpret_cast<float*>(b + q + s),
+          .row_unsafe = reinterpret_cast<std::uint32_t*>(b + q + s + 64U)};
+}
+
+constexpr int kF32ExpBias = 127;
+constexpr std::uint32_t kW4A8SafeXsMinExp = static_cast<std::uint32_t>(kF32ExpBias) - 60U;  // 2^-60
+constexpr std::uint32_t kW4A8SafeXsMaxExp = static_cast<std::uint32_t>(kF32ExpBias) + 35U;  // < 2^36
+constexpr std::uint32_t kW4A8SafeXsExpSpan = kW4A8SafeXsMaxExp - kW4A8SafeXsMinExp;
+constexpr std::uint32_t kW4A8SafeFactorExpMargin = 26U;  // [2^-26, 2^27)
+
+__device__ __forceinline__ bool W4A8IsUnsafeXs(float v) {
+  const std::uint32_t ax = __float_as_uint(v) & 0x7FFFFFFFU;
+  const std::uint32_t e = ax >> 23U;
+  // Safe iff exact 0.0f (ax == 0) or biased exponent in [67, 162] <=> |v| in
+  // [2^-60, 2^36). Combined with safe xf/ts in [2^-26, 2^27), UE4M3 block
+  // scales in [2^-9, 448], and |sum| <= 24384 (< 2^15), Ue4m3 * xs stays in
+  // {0} U [2^-69, 2^45), every inner-loop term stays in {0} U [2^-69, 2^60),
+  // and the epilogue product with xf * ts stays strictly normal and finite in
+  // [2^-121, 2^127) up to K = 131072 with zero overflow, underflow, or 0*Inf.
+  return (ax != 0U) & ((e - kW4A8SafeXsMinExp) > kW4A8SafeXsExpSpan);
+}
+
+__device__ __forceinline__ bool W4A8IsSafeFactor(float v) {
+  const std::uint32_t ax = __float_as_uint(v) & 0x7FFFFFFFU;
+  if (ax == 0U) return true;
+  const std::uint32_t e = ax >> 23U;
+  // Exact 0.0f or biased exponent in [101, 153] <=> |v| in [2^-26, 2^27).
+  return (e - (static_cast<std::uint32_t>(kF32ExpBias) - kW4A8SafeFactorExpMargin)) <=
+         (2U * kW4A8SafeFactorExpMargin);
 }
 
 // ---- Quantization --------------------------------------------------------
@@ -71,46 +103,52 @@ __global__ void QuantizeInt8(const float* x, std::uint64_t x_stride, std::uint32
   DecodePdlSync();
   const std::uint32_t t = blockIdx.y;
   const std::uint32_t blocks = k / kNvfp4Block;
-  const std::uint32_t b = (blockIdx.x * blockDim.x) + threadIdx.x;
   if (t >= rows) {
     DecodePdlLc();
     return;
   }
-  if (b == 0) s.xf[t] = 0.5f;  // the weight's integers are 2 · value
-  if (b >= blocks) {
-    DecodePdlLc();
-    return;
-  }
-  const float* row = x + (static_cast<std::uint64_t>(t) * x_stride) + (b * kNvfp4Block);
-  float v[16];
+  bool local_unsafe = false;
+  for (std::uint32_t b = threadIdx.x; b < blocks; b += blockDim.x) {
+    const float* row = x + (static_cast<std::uint64_t>(t) * x_stride) + (b * kNvfp4Block);
+    float v[16];
 #pragma unroll
-  for (int i = 0; i < 16; i += 4) {
-    const float4 f = *reinterpret_cast<const float4*>(row + i);
-    v[i] = f.x;
-    v[i + 1] = f.y;
-    v[i + 2] = f.z;
-    v[i + 3] = f.w;
-  }
-  float amax = 0.0f;
-#pragma unroll
-  for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(v[i]));
-  const float d = amax / 127.0f;
-  const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
-  std::uint32_t w[4];
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    std::uint32_t word = 0;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int q = max(-127, min(127, __float2int_rn(v[(4 * j) + i] * inv)));
-      word |= (static_cast<std::uint32_t>(q) & 0xFFU) << (8 * i);
+    for (int i = 0; i < 16; i += 4) {
+      const float4 f = *reinterpret_cast<const float4*>(row + i);
+      v[i] = f.x;
+      v[i + 1] = f.y;
+      v[i + 2] = f.z;
+      v[i + 3] = f.w;
     }
-    w[j] = word;
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(v[i]));
+    const float d = amax / 127.0f;
+    local_unsafe |= W4A8IsUnsafeXs(d);
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    std::uint32_t w[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      std::uint32_t word = 0;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int q = max(-127, min(127, __float2int_rn(v[(4 * j) + i] * inv)));
+        word |= (static_cast<std::uint32_t>(q) & 0xFFU) << (8 * i);
+      }
+      w[j] = word;
+    }
+    *reinterpret_cast<uint4*>(s.xq + (static_cast<std::uint64_t>(t) * k) + (b * kNvfp4Block)) =
+        make_uint4(w[0], w[1], w[2], w[3]);
+    s.xs[(static_cast<std::uint64_t>(t) * blocks) + b] = d;
   }
+  const int any_unsafe = __syncthreads_or(local_unsafe ? 1 : 0);
   DecodePdlLc();
-  *reinterpret_cast<uint4*>(s.xq + (static_cast<std::uint64_t>(t) * k) + (b * kNvfp4Block)) =
-      make_uint4(w[0], w[1], w[2], w[3]);
-  s.xs[(static_cast<std::uint64_t>(t) * blocks) + b] = d;
+  if (threadIdx.x == 0) {
+    s.xf[t] = 0.5f;  // the weight's integers are 2 · value
+    s.row_unsafe[t] = any_unsafe ? 1U : 0U;
+  }
+  if (t == 0 && threadIdx.x >= rows && threadIdx.x < kMaxVectorRows) {
+    s.row_unsafe[threadIdx.x] = 0U;
+  }
 }
 
 // ---- Products ------------------------------------------------------------
@@ -154,38 +192,6 @@ __device__ __forceinline__ std::uint32_t OutputOf(std::uint32_t block, std::uint
   }
 }
 
-constexpr int kF32ExpBias = 127;
-constexpr std::uint32_t kW4A8SafeXsMinExp = static_cast<std::uint32_t>(kF32ExpBias) - 60U;  // 2^-60
-constexpr std::uint32_t kW4A8SafeXsMaxExp = static_cast<std::uint32_t>(kF32ExpBias) + 35U;  // < 2^36
-constexpr std::uint32_t kW4A8SafeXsExpSpan = kW4A8SafeXsMaxExp - kW4A8SafeXsMinExp;
-constexpr std::uint32_t kW4A8SafeFactorExpMargin = 26U;  // [2^-26, 2^27)
-
-__device__ __forceinline__ bool W4A8IsUnsafeXs(float v) {
-  const std::uint32_t ax = __float_as_uint(v) & 0x7FFFFFFFU;
-  const std::uint32_t e = ax >> 23U;
-  // Safe iff exact 0.0f (ax == 0) or biased exponent in [67, 162] <=> |v| in
-  // [2^-60, 2^36). Combined with safe xf/ts in [2^-26, 2^27), UE4M3 block
-  // scales in [2^-9, 448], and |sum| <= 24384 (< 2^15), Ue4m3 * xs stays in
-  // {0} U [2^-69, 2^45), every inner-loop term stays in {0} U [2^-69, 2^60),
-  // and the epilogue product with xf * ts stays strictly normal and finite in
-  // [2^-121, 2^127) up to K = 131072 with zero overflow, underflow, or 0*Inf.
-  return (ax != 0U) & ((e - kW4A8SafeXsMinExp) > kW4A8SafeXsExpSpan);
-}
-
-__device__ __forceinline__ bool W4A8IsUnsafeXs4(float4 xs) {
-  return W4A8IsUnsafeXs(xs.x) | W4A8IsUnsafeXs(xs.y) | W4A8IsUnsafeXs(xs.z) |
-         W4A8IsUnsafeXs(xs.w);
-}
-
-__device__ __forceinline__ bool W4A8IsSafeFactor(float v) {
-  const std::uint32_t ax = __float_as_uint(v) & 0x7FFFFFFFU;
-  if (ax == 0U) return true;
-  const std::uint32_t e = ax >> 23U;
-  // Exact 0.0f or biased exponent in [101, 153] <=> |v| in [2^-26, 2^27).
-  return (e - (static_cast<std::uint32_t>(kF32ExpBias) - kW4A8SafeFactorExpMargin)) <=
-         (2U * kW4A8SafeFactorExpMargin);
-}
-
 __device__ __forceinline__ double WarpSumF64(double v) {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -214,14 +220,13 @@ __device__ __forceinline__ void Pointers(const Operand& p, std::uint32_t first,
   }
 }
 
-template <bool Atoms, bool Staged>
+template <bool Atoms>
 __device__ __forceinline__ double W4A8WarpDotF64Impl(
     const std::uint8_t* data, const std::uint8_t* scales, const float* tensor_scale,
-    std::uint32_t rows_per_scale, std::uint64_t row_bytes, const uint4* staged_region,
-    std::uint32_t k, std::uint64_t row, std::uint64_t row0, int o, bool cold,
-    const std::int8_t* xq_row, const float* xs_row, double xf_d) {
+    std::uint32_t rows_per_scale, std::uint64_t row_bytes, std::uint32_t k, std::uint64_t row,
+    std::uint64_t row0, int o, bool cold, const std::int8_t* xq_row, const float* xs_row,
+    double xf_d) {
   const std::uint32_t lane = threadIdx.x & 31U;
-  const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t columns = k / kColumn;
   const std::uint32_t k_blocks = k / kNvfp4Block;
   const float ts = (tensor_scale != nullptr)
@@ -234,9 +239,6 @@ __device__ __forceinline__ double W4A8WarpDotF64Impl(
   for (std::uint32_t c = lane; c < columns; c += 32U) {
     const auto* xr =
         reinterpret_cast<const uint4*>(xq_row + (static_cast<std::uint64_t>(c) * kColumn));
-    uint4 xv[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) xv[i] = xr[i];
     const float4 xs = *reinterpret_cast<const float4*>(xs_row + (c * 4U));
     const auto* q = reinterpret_cast<const uint4*>(data + (row * row_bytes) +
                                                    (static_cast<std::uint64_t>(c) * 32U));
@@ -244,29 +246,25 @@ __device__ __forceinline__ double W4A8WarpDotF64Impl(
     const uint4 r1 = cold ? LoadStream128(q + 1) : __ldg(q + 1);
     std::uint32_t sword = 0U;
     if constexpr (Atoms) {
-      uint4 line;
-      if constexpr (Staged) {
-        line = staged_region[(c * kWarps) + warp];
-      } else {
-        const std::uint8_t* sp =
-            scales + ((row0 / kAtomRows) * (k / (kNvfp4Block * kAtomBlocks)) * kAtomBytes) +
-            ((row0 % 32U) * 16U) + (static_cast<std::uint64_t>(c) * kAtomBytes);
-        line = cold ? LoadStream128(sp) : __ldg(reinterpret_cast<const uint4*>(sp));
-      }
+      const std::uint8_t* sp =
+          scales + ((row0 / kAtomRows) * (k / (kNvfp4Block * kAtomBlocks)) * kAtomBytes) +
+          ((row0 % 32U) * 16U) + (static_cast<std::uint64_t>(c) * kAtomBytes);
+      const uint4 line = cold ? LoadStream128(sp) : __ldg(reinterpret_cast<const uint4*>(sp));
       sword = (o == 0) ? line.x : ((o == 1) ? line.y : ((o == 2) ? line.z : line.w));
     } else {
       const std::uint8_t* sp = scales + (row * k_blocks);
       sword = __ldg(reinterpret_cast<const std::uint32_t*>(sp) + c);
     }
-#pragma unroll
+#pragma unroll 1
     for (int b = 0; b < 4; ++b) {
+      const uint4 xv = xr[b];
       const std::uint32_t u0 = (b == 0) ? r0.x : ((b == 1) ? r0.z : ((b == 2) ? r1.x : r1.z));
       const std::uint32_t u1 = (b == 0) ? r0.y : ((b == 1) ? r0.w : ((b == 2) ? r1.y : r1.w));
       const float xs_b = (b == 0) ? xs.x : ((b == 1) ? xs.y : ((b == 2) ? xs.z : xs.w));
-      int sum = __dp4a(Fp4x4(u0), static_cast<int>(xv[b].x), 0);
-      sum = __dp4a(Fp4x4(u0 >> 16U), static_cast<int>(xv[b].y), sum);
-      sum = __dp4a(Fp4x4(u1), static_cast<int>(xv[b].z), sum);
-      sum = __dp4a(Fp4x4(u1 >> 16U), static_cast<int>(xv[b].w), sum);
+      int sum = __dp4a(Fp4x4(u0), static_cast<int>(xv.x), 0);
+      sum = __dp4a(Fp4x4(u0 >> 16U), static_cast<int>(xv.y), sum);
+      sum = __dp4a(Fp4x4(u1), static_cast<int>(xv.z), sum);
+      sum = __dp4a(Fp4x4(u1 >> 16U), static_cast<int>(xv.w), sum);
       if (sum != 0) {
         const double sb_d = static_cast<double>(Ue4m3((sword >> (8 * b)) & 0xFFU));
         const double term =
@@ -280,16 +278,16 @@ __device__ __forceinline__ double W4A8WarpDotF64Impl(
 
 // Warp-wide FP64 fallback for the subset of input rows in `row_mask` whose
 // activation scale, row factor, or tensor scale leaves the safe FMA range.
-// Invoked only at the cold tail of W4A8KernelBody (after all safe rows are
-// reduced and written) with flat scalar/pointer arguments so no local-memory
-// frame or spills are needed on any architecture.
-template <bool Atoms, bool Staged>
+// Invoked only at the cold tail of W4A8KernelBody with flat scalar/pointer
+// arguments and unroll(1) inner loops so inlining avoids ABI-call register
+// spills on the hot path while keeping zero spills on all Cols=1,2,3,4,8.
+template <bool Atoms>
 __device__ __forceinline__ void W4A8WarpFallbackF64R1(
     const std::uint8_t* w_data, const std::uint8_t* w_scales, const float* w_ts,
     std::uint32_t w_rps, std::uint64_t w_row_bytes, std::uint32_t first, std::uint32_t k,
     std::uint32_t outputs, std::uint32_t rows, const std::int8_t* xq, const float* xs,
     const float* xf, float* y, std::uint64_t y_stride, const float* c, std::uint64_t c_stride,
-    bool relu2, const uint4* staged_base, std::uint32_t row_mask) {
+    bool relu2, std::uint32_t row_mask) {
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t k_blocks = k / kNvfp4Block;
@@ -308,10 +306,9 @@ __device__ __forceinline__ void W4A8WarpFallbackF64R1(
       const std::uint32_t v = OutputOf<Atoms>(blockIdx.x, warp, o);
       const bool live_o = v < outputs;
       const std::uint32_t n_o = min(v, outputs - 1U);
-      float out = static_cast<float>(W4A8WarpDotF64Impl<Atoms, Staged>(
-          w_data, w_scales, w_ts, w_rps, w_row_bytes, staged_base, k,
-          static_cast<std::uint64_t>(first) + n_o, static_cast<std::uint64_t>(first) + n0, o, cold,
-          xq_row, xs_row, xf_d));
+      float out = static_cast<float>(W4A8WarpDotF64Impl<Atoms>(
+          w_data, w_scales, w_ts, w_rps, w_row_bytes, k, static_cast<std::uint64_t>(first) + n_o,
+          static_cast<std::uint64_t>(first) + n0, o, cold, xq_row, xs_row, xf_d));
       if (lane == 0 && live_o) {
         if (c != nullptr) {
           out = __fadd_rn(out, c[(static_cast<std::uint64_t>(t) * c_stride) + n_o]);
@@ -325,7 +322,7 @@ __device__ __forceinline__ void W4A8WarpFallbackF64R1(
   }
 }
 
-template <bool Atoms, bool Staged>
+template <bool Atoms>
 __device__ __forceinline__ void W4A8WarpFallbackF64R2(
     const std::uint8_t* w0_data, const std::uint8_t* w0_scales, const float* w0_ts,
     std::uint32_t w0_rps, std::uint64_t w0_row_bytes, std::uint32_t first0,
@@ -333,14 +330,11 @@ __device__ __forceinline__ void W4A8WarpFallbackF64R2(
     std::uint32_t w1_rps, std::uint64_t w1_row_bytes, std::uint32_t first1, std::uint32_t k,
     std::uint32_t outputs, std::uint32_t rows, const std::int8_t* xq, const float* xs,
     const float* xf, float* y, std::uint64_t y_stride, std::uint8_t glu, float limit,
-    const uint4* staged_base, std::uint32_t row_mask) {
+    std::uint32_t row_mask) {
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t warp = threadIdx.x >> 5U;
-  const std::uint32_t columns = k / kColumn;
   const std::uint32_t k_blocks = k / kNvfp4Block;
   const bool cold = (static_cast<std::uint64_t>(outputs) * w0_row_bytes) > kColdWeightBytes;
-  const std::uint32_t lines_per_region = columns * kWarps;
-  const uint4* staged1 = Staged ? (staged_base + lines_per_region) : nullptr;
   const std::uint32_t v0 = OutputOf<Atoms>(blockIdx.x, warp, 0);
   const std::uint32_t n0 = min(v0, outputs - 1U);
 
@@ -355,12 +349,12 @@ __device__ __forceinline__ void W4A8WarpFallbackF64R2(
       const std::uint32_t v = OutputOf<Atoms>(blockIdx.x, warp, o);
       const bool live_o = v < outputs;
       const std::uint32_t n_o = min(v, outputs - 1U);
-      const float g = static_cast<float>(W4A8WarpDotF64Impl<Atoms, Staged>(
-          w0_data, w0_scales, w0_ts, w0_rps, w0_row_bytes, staged_base, k,
+      const float g = static_cast<float>(W4A8WarpDotF64Impl<Atoms>(
+          w0_data, w0_scales, w0_ts, w0_rps, w0_row_bytes, k,
           static_cast<std::uint64_t>(first0) + n_o, static_cast<std::uint64_t>(first0) + n0, o,
           cold, xq_row, xs_row, xf_d));
-      const float u = static_cast<float>(W4A8WarpDotF64Impl<Atoms, Staged>(
-          w1_data, w1_scales, w1_ts, w1_rps, w1_row_bytes, staged1, k,
+      const float u = static_cast<float>(W4A8WarpDotF64Impl<Atoms>(
+          w1_data, w1_scales, w1_ts, w1_rps, w1_row_bytes, k,
           static_cast<std::uint64_t>(first1) + n_o, static_cast<std::uint64_t>(first1) + n0, o,
           cold, xq_row, xs_row, xf_d));
       const float out = Glu(glu, g, u, limit);
@@ -372,13 +366,14 @@ __device__ __forceinline__ void W4A8WarpFallbackF64R2(
 }
 
 // One region's (weight's) column c sums over the input rows into acc.
-template <int Cols, bool Atoms, bool Staged, bool CheckXs>
+template <int Cols, bool Atoms, bool Staged>
 __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* const code[kOuts],
                                        const std::uint8_t* const scale[kOuts], const uint4* staged,
                                        std::uint32_t c, bool cold, const KernelArgs& a,
-                                       float acc[kOuts][Cols], std::uint32_t& lane_unsafe_mask) {
+                                       float acc[kOuts][Cols]) {
   (void)p;
   const std::uint32_t k = a.w.k;
+  const std::uint32_t k_blocks = k / kNvfp4Block;
   if constexpr (Cols <= 2) {
     // Load the 1-2 input rows once, then stream each output row's codes/scales
     // through 16 int registers instead of 64 (eliminates register spills on
@@ -393,10 +388,7 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
 #pragma unroll
         for (int i = 0; i < 4; ++i) xv[t][i] = xr[i];
         const float4 xs = *reinterpret_cast<const float4*>(
-            a.xs + (static_cast<std::uint64_t>(t) * (k / kNvfp4Block)) + (c * 4U));
-        if constexpr (CheckXs) {
-          lane_unsafe_mask |= static_cast<std::uint32_t>(W4A8IsUnsafeXs4(xs)) << t;
-        }
+            a.xs + (static_cast<std::uint64_t>(t) * k_blocks) + (c * 4U));
         sx[t][0] = xs.x;
         sx[t][1] = xs.y;
         sx[t][2] = xs.z;
@@ -452,9 +444,11 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
   } else {
     // Stream each output row's codes/scales through 16 int registers instead of
     // 64 so Cols=4 stays <= 128 registers (2 blocks/SM) with STACK:0 while
-    // keeping the exact same dp4a/fmaf order per (o, t). Quantized activations
-    // are small and L1-hot across the four output rows.
-    std::uint32_t atom_words[4] = {};
+    // keeping the exact same dp4a/fmaf order per (o, t). For Cols=3 (exact M=3),
+    // dropping the per-row guard lets nvcc hoist the 3 rows' activations out of
+    // the output loop with 0 spills. Quantized activations are small and L1-hot
+    // across the four output rows.
+    std::uint32_t swords[4] = {};
     if constexpr (Atoms) {
       // Byte 4 · o + b of the 16 at the warp's row slot: row r + 32 · o, block b.
       uint4 line;
@@ -464,10 +458,16 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
         const auto* sp = scale[0] + (static_cast<std::uint64_t>(c) * kAtomBytes);
         line = cold ? LoadStream128(sp) : __ldg(reinterpret_cast<const uint4*>(sp));
       }
-      atom_words[0] = line.x;
-      atom_words[1] = line.y;
-      atom_words[2] = line.z;
-      atom_words[3] = line.w;
+      swords[0] = line.x;
+      swords[1] = line.y;
+      swords[2] = line.z;
+      swords[3] = line.w;
+    } else {
+      // Pre-issue all 4 split scale loads together to hide L2/DRAM latency.
+#pragma unroll
+      for (int o = 0; o < kOuts; ++o) {
+        swords[o] = __ldg(reinterpret_cast<const std::uint32_t*>(scale[o]) + c);
+      }
     }
 #pragma unroll
     for (int o = 0; o < kOuts; ++o) {
@@ -475,8 +475,7 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
           reinterpret_cast<const uint4*>(code[o] + (static_cast<std::uint64_t>(c) * 32U));
       const uint4 r0 = cold ? LoadStream128(q) : __ldg(q);
       const uint4 r1 = cold ? LoadStream128(q + 1) : __ldg(q + 1);
-      const std::uint32_t sword =
-          Atoms ? atom_words[o] : __ldg(reinterpret_cast<const std::uint32_t*>(scale[o]) + c);
+      const std::uint32_t sword = swords[o];
       float sw[4];
 #pragma unroll
       for (int b = 0; b < 4; ++b) sw[b] = Ue4m3((sword >> (8 * b)) & 0xFFU);
@@ -489,7 +488,7 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
       }
 #pragma unroll
       for (int t = 0; t < Cols; ++t) {
-        if (static_cast<std::uint32_t>(t) < a.rows) {
+        if (Cols <= 3 || static_cast<std::uint32_t>(t) < a.rows) {
           // Coherent loads (no __ldg) so PDL never hoists producer-written
           // quantized activations ahead of DecodePdlSync() (RE-069).
           const auto* xr = reinterpret_cast<const uint4*>(
@@ -498,12 +497,7 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
 #pragma unroll
           for (int i = 0; i < 4; ++i) xv[i] = xr[i];
           const float4 xs = *reinterpret_cast<const float4*>(
-              a.xs + (static_cast<std::uint64_t>(t) * (k / kNvfp4Block)) + (c * 4U));
-          if constexpr (CheckXs) {
-            if (o == 0) {
-              lane_unsafe_mask |= static_cast<std::uint32_t>(W4A8IsUnsafeXs4(xs)) << t;
-            }
-          }
+              a.xs + (static_cast<std::uint64_t>(t) * k_blocks) + (c * 4U));
           const float sxs[4] = {xs.x, xs.y, xs.z, xs.w};
 #pragma unroll
           for (int b = 0; b < 4; ++b) {
@@ -542,6 +536,72 @@ __device__ __forceinline__ void W4A8KernelBody(const KernelArgs& a) {
     return;  // staged: whole atoms, every warp live
   }
   const bool cold = (static_cast<std::uint64_t>(a.outputs) * a.w.row_bytes) > kColdWeightBytes;
+  const std::uint32_t columns = a.w.k / kColumn;
+  bool ts_safe = true;
+  if (a.w.tensor_scale != nullptr) {
+    if (a.w.rows_per_scale >= a.first + a.outputs) {
+      ts_safe = W4A8IsSafeFactor(__ldg(a.w.tensor_scale));
+    } else {
+#pragma unroll
+      for (int o = 0; o < kOuts; ++o) {
+        if (!W4A8IsSafeFactor(RowScale(a.w, a.first + n[o]))) ts_safe = false;
+      }
+    }
+  }
+  if constexpr (Regions == 2) {
+    if (a.w2.tensor_scale != nullptr) {
+      if (a.w2.rows_per_scale >= a.first2 + a.outputs) {
+        if (!W4A8IsSafeFactor(__ldg(a.w2.tensor_scale))) ts_safe = false;
+      } else {
+#pragma unroll
+        for (int o = 0; o < kOuts; ++o) {
+          if (!W4A8IsSafeFactor(RowScale(a.w2, a.first2 + n[o]))) ts_safe = false;
+        }
+      }
+    }
+  }
+  const std::uint32_t all_rows_mask = (1U << a.rows) - 1U;
+  // Coherent 128-bit load(s) (no __ldg) so PDL never hoists producer-written
+  // row_unsafe ahead of DecodePdlSync() (RE-069). row_unsafe sits at +64 bytes
+  // (+16 floats) after xf in Scratch, so a.xf + 16 tracks t0 across LaunchAll
+  // splits with zero extra KernelArgs bytes, and row_unsafe[t] already covers
+  // both block scales (xs) and row factors (xf) for kInt8 and kFp4.
+  const auto* row_unsafe = reinterpret_cast<const std::uint32_t*>(a.xf + 16);
+  const uint4 ru0 = *reinterpret_cast<const uint4*>(row_unsafe);
+  std::uint32_t act_unsafe = (ru0.x != 0U ? 1U : 0U) | (ru0.y != 0U ? 2U : 0U) |
+                             (ru0.z != 0U ? 4U : 0U) | (ru0.w != 0U ? 8U : 0U);
+  if constexpr (Cols > 4) {
+    const uint4 ru1 = *reinterpret_cast<const uint4*>(row_unsafe + 4);
+    act_unsafe |= (ru1.x != 0U ? 16U : 0U) | (ru1.y != 0U ? 32U : 0U) | (ru1.z != 0U ? 64U : 0U) |
+                  (ru1.w != 0U ? 128U : 0U);
+  }
+  const std::uint32_t warp_unsafe_mask = ts_safe ? (act_unsafe & all_rows_mask) : all_rows_mask;
+  const bool all_unsafe = (__all_sync(0xFFFFFFFFU, warp_unsafe_mask == all_rows_mask) != 0);
+  const uint4* staged[Regions] = {};
+  if constexpr (Staged) {
+    extern __shared__ uint4 lines[];
+    const std::uint32_t lines_per_region = columns * kWarps;
+#pragma unroll
+    for (int r = 0; r < Regions; ++r) staged[r] = lines + (r * lines_per_region);
+    if (__builtin_expect(__syncthreads_and(all_unsafe ? 1 : 0) == 0, 1)) {
+      // Warp 0's slot-0 pointer is the block's first line (rows rr0 + 32 · j).
+#pragma unroll
+      for (int r = 0; r < Regions; ++r) {
+        const Operand& p = r == 0 ? a.w : a.w2;
+        const std::uint64_t row0 = (r == 0 ? a.first : a.first2) + OutputOf<true>(blockIdx.x, 0, 0);
+        const std::uint8_t* base =
+            p.scales + ((row0 / kAtomRows) * (p.k / (kNvfp4Block * kAtomBlocks)) * kAtomBytes) +
+            ((row0 % 32U) * 16U);
+        uint4* to = lines + (r * lines_per_region);
+        for (std::uint32_t i = threadIdx.x; i < lines_per_region; i += blockDim.x) {
+          const auto* ptr =
+              base + (static_cast<std::uint64_t>(i / kWarps) * kAtomBytes) + ((i % kWarps) * 16U);
+          to[i] = cold ? LoadStream128(ptr) : __ldg(reinterpret_cast<const uint4*>(ptr));
+        }
+      }
+      __syncthreads();
+    }
+  }
   const std::uint8_t* code[Regions][kOuts];
   const std::uint8_t* scale[Regions][kOuts];
   Pointers<Atoms>(a.w, a.first, n, code[0], scale[0]);
@@ -553,112 +613,93 @@ __device__ __forceinline__ void W4A8KernelBody(const KernelArgs& a) {
     for (int o = 0; o < kOuts; ++o)
 #pragma unroll
       for (int t = 0; t < Cols; ++t) acc[r][o][t] = 0.0f;
-  const std::uint32_t columns = a.w.k / kColumn;
-  const uint4* staged[Regions] = {};
-  if constexpr (Staged) {
-    extern __shared__ uint4 lines[];
-    // Warp 0's slot-0 pointer is the block's first line (rows rr0 + 32 · j).
-    const std::uint32_t lines_per_region = columns * kWarps;
-#pragma unroll
-    for (int r = 0; r < Regions; ++r) {
-      const Operand& p = r == 0 ? a.w : a.w2;
-      const std::uint64_t row0 = (r == 0 ? a.first : a.first2) + OutputOf<true>(blockIdx.x, 0, 0);
-      const std::uint8_t* base =
-          p.scales + ((row0 / kAtomRows) * (p.k / (kNvfp4Block * kAtomBlocks)) * kAtomBytes) +
-          ((row0 % 32U) * 16U);
-      uint4* to = lines + (r * lines_per_region);
-      for (std::uint32_t i = threadIdx.x; i < lines_per_region; i += blockDim.x) {
-        const auto* ptr =
-            base + (static_cast<std::uint64_t>(i / kWarps) * kAtomBytes) + ((i % kWarps) * 16U);
-        to[i] = cold ? LoadStream128(ptr) : __ldg(reinterpret_cast<const uint4*>(ptr));
-      }
-      staged[r] = to;
-    }
-    __syncthreads();
-  }
-  std::uint32_t lane_unsafe_mask = 0U;
-  for (std::uint32_t c = lane; c < columns; c += 32U) {
-    Column<Cols, Atoms, Staged, true>(a.w, code[0], scale[0], staged[0], c, cold, a, acc[0],
-                                      lane_unsafe_mask);
+  // When all_unsafe, start c at columns so the FP32 K-loop executes 0
+  // iterations without wrapping the loop/WarpSum epilogue in a branch.
+  for (std::uint32_t c = all_unsafe ? columns : lane; c < columns; c += 32U) {
+    Column<Cols, Atoms, Staged>(a.w, code[0], scale[0], staged[0], c, cold, a, acc[0]);
     if constexpr (Regions == 2)
-      Column<Cols, Atoms, Staged, false>(a.w2, code[1], scale[1], staged[Regions - 1], c, cold, a,
-                                         acc[1], lane_unsafe_mask);
+      Column<Cols, Atoms, Staged>(a.w2, code[1], scale[1], staged[Regions - 1], c, cold, a,
+                                  acc[1]);
   }
-  std::uint32_t warp_unsafe_mask = lane_unsafe_mask;
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    warp_unsafe_mask |= __shfl_xor_sync(0xFFFFFFFFU, warp_unsafe_mask, offset);
-  }
-  float ts[Regions][kOuts];
-  bool ts_safe = true;
-#pragma unroll
-  for (int o = 0; o < kOuts; ++o) {
-    ts[0][o] = RowScale(a.w, a.first + n[o]);
-    if (!W4A8IsSafeFactor(ts[0][o])) ts_safe = false;
-    if constexpr (Regions == 2) {
-      ts[1][o] = RowScale(a.w2, a.first2 + n[o]);
-      if (!W4A8IsSafeFactor(ts[1][o])) ts_safe = false;
-    }
-  }
-  if (!ts_safe) {
-    warp_unsafe_mask = (1U << a.rows) - 1U;
-  } else {
-#pragma unroll
-    for (int t = 0; t < Cols; ++t) {
-      if (static_cast<std::uint32_t>(t) < a.rows && !W4A8IsSafeFactor(a.xf[t])) {
-        warp_unsafe_mask |= (1U << t);
-      }
-    }
-  }
-  if (warp_unsafe_mask == 0U) {
+  if (__builtin_expect(warp_unsafe_mask == 0U, 1)) {
     DecodePdlLc();
   }
+  // Reduce across warp lanes first (no a.c / relu2 / mask branches) so nvcc
+  // never duplicates the WarpSum epilogue; keeps total kernel code well under
+  // the 64 KB L1I$ cliff on Blackwell.
 #pragma unroll
   for (int t = 0; t < Cols; ++t) {
-    if (static_cast<std::uint32_t>(t) >= a.rows) continue;
-    if ((warp_unsafe_mask & (1U << t)) != 0U) continue;
-    const float f = a.xf[t];
+    if (Cols <= 3 || static_cast<std::uint32_t>(t) < a.rows) {
 #pragma unroll
-    for (int o = 0; o < kOuts; ++o) {
-      const float g = __fmul_rn(WarpSum(acc[0][o][t]), (f * ts[0][o]));
-      float out = g;
-      if constexpr (Regions == 2) {
-        const float u = WarpSum(acc[1][o][t]) * (f * ts[1][o]);
-        out = Glu(a.glu, g, u, a.limit);
-      }
-      if (lane == 0 && live[o]) {
-        if constexpr (Regions == 1) {
-          if (a.c != nullptr) {
-            out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]]);
-          }
-          if (a.relu2) {
-            out = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
-          }
+      for (int r = 0; r < Regions; ++r) {
+#pragma unroll
+        for (int o = 0; o < kOuts; ++o) {
+          acc[r][o][t] = WarpSum(acc[r][o][t]);
         }
-        a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;
       }
     }
   }
-  if (warp_unsafe_mask == 0U) {
+  if (lane == 0) {
+    float ts[Regions][kOuts];
+#pragma unroll
+    for (int o = 0; o < kOuts; ++o) {
+      ts[0][o] = RowScale(a.w, a.first + n[o]);
+      if constexpr (Regions == 2) ts[1][o] = RowScale(a.w2, a.first2 + n[o]);
+    }
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      if ((Cols <= 3 || static_cast<std::uint32_t>(t) < a.rows) &&
+          (warp_unsafe_mask & (1U << t)) == 0U) {
+        const float f = a.xf[t];
+#pragma unroll
+        for (int o = 0; o < kOuts; ++o) {
+          if (live[o]) {
+            const float g = __fmul_rn(acc[0][o][t], (f * ts[0][o]));
+            float out = g;
+            if constexpr (Regions == 2) {
+              const float u = acc[1][o][t] * (f * ts[1][o]);
+              out = Glu(a.glu, g, u, a.limit);
+            } else {
+              if (a.c != nullptr) {
+                out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]]);
+              }
+              const float r = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
+              out = a.relu2 ? r : out;
+            }
+            a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;
+          }
+        }
+      }
+    }
+  }
+  if (__builtin_expect(warp_unsafe_mask == 0U, 1)) {
     return;
   }
   if constexpr (Regions == 1) {
-    W4A8WarpFallbackF64R1<Atoms, Staged>(a.w.data, a.w.scales, a.w.tensor_scale, a.w.rows_per_scale,
-                                         a.w.row_bytes, a.first, a.w.k, a.outputs, a.rows, a.xq,
-                                         a.xs, a.xf, a.y, a.y_stride, a.c, a.c_stride, a.relu2,
-                                         staged[0], warp_unsafe_mask);
+    W4A8WarpFallbackF64R1<Atoms>(a.w.data, a.w.scales, a.w.tensor_scale, a.w.rows_per_scale,
+                                 a.w.row_bytes, a.first, a.w.k, a.outputs, a.rows, a.xq, a.xs,
+                                 a.xf, a.y, a.y_stride, a.c, a.c_stride, a.relu2,
+                                 warp_unsafe_mask);
   } else {
-    W4A8WarpFallbackF64R2<Atoms, Staged>(a.w.data, a.w.scales, a.w.tensor_scale, a.w.rows_per_scale,
-                                         a.w.row_bytes, a.first, a.w2.data, a.w2.scales,
-                                         a.w2.tensor_scale, a.w2.rows_per_scale, a.w2.row_bytes,
-                                         a.first2, a.w.k, a.outputs, a.rows, a.xq, a.xs, a.xf, a.y,
-                                         a.y_stride, a.glu, a.limit, staged[0], warp_unsafe_mask);
+    W4A8WarpFallbackF64R2<Atoms>(a.w.data, a.w.scales, a.w.tensor_scale, a.w.rows_per_scale,
+                                 a.w.row_bytes, a.first, a.w2.data, a.w2.scales, a.w2.tensor_scale,
+                                 a.w2.rows_per_scale, a.w2.row_bytes, a.first2, a.w.k, a.outputs,
+                                 a.rows, a.xq, a.xs, a.xf, a.y, a.y_stride, a.glu, a.limit,
+                                 warp_unsafe_mask);
   }
   DecodePdlLc();
 }
 
 template <int Cols, bool Atoms, int Regions, bool Staged>
 __global__ void __launch_bounds__(kWarps * 32) W4A8Kernel(const KernelArgs a) {
+  W4A8KernelBody<Cols, Atoms, Regions, Staged>(a);
+}
+
+// Cols=4 Atoms Staged Regions=1 fits in 80 registers (3 blocks/SM on 64K-reg
+// SMs) with 0 spills, matching origin/main's 3-block/SM occupancy instead of
+// drifting to 124 registers (2 blocks/SM) from the cold FP64 tail.
+template <int Cols, bool Atoms, int Regions, bool Staged>
+__global__ void __launch_bounds__(kWarps * 32, 3) W4A8KernelDense(const KernelArgs a) {
   W4A8KernelBody<Cols, Atoms, Regions, Staged>(a);
 }
 
@@ -694,6 +735,8 @@ Status LaunchOne(const KernelArgs& a, cudaStream_t s) {
   auto* const kernel = [&]() {
     if constexpr (Cols == 8 && Regions == 2) {
       return &W4A8KernelWide<Cols, Atoms, Regions, Staged>;
+    } else if constexpr (Cols == 4 && Atoms && Regions == 1 && Staged) {
+      return &W4A8KernelDense<Cols, Atoms, Regions, Staged>;
     } else {
       return &W4A8Kernel<Cols, Atoms, Regions, Staged>;
     }
@@ -719,6 +762,7 @@ Status LaunchCols(const KernelArgs& a, cudaStream_t s) {
     case 2:
       return LaunchOne<2, Atoms, Regions, Staged>(a, s);
     case 3:
+      return LaunchOne<3, Atoms, Regions, Staged>(a, s);
     case 4:
       return LaunchOne<4, Atoms, Regions, Staged>(a, s);
     default:
@@ -763,10 +807,11 @@ bool LayoutFits(format::Layout layout, std::uint64_t k, std::uint64_t first,
 Status Quantize(const float* x, std::uint64_t x_stride, std::uint64_t k, std::uint64_t rows,
                 W4A8Input input, const Scratch& s, cudaStream_t stream) {
   if (input == W4A8Input::kFp4)
-    return QuantizeNvfp4W4A8Fp4(x, x_stride, k, rows, s.xq, s.xs, s.xf, stream);
+    return QuantizeNvfp4W4A8Fp4(x, x_stride, k, rows, s.xq, s.xs, s.xf, s.row_unsafe, stream);
   const auto blocks = static_cast<std::uint32_t>(k / kNvfp4Block);
-  const dim3 grid((blocks + 255U) / 256U, static_cast<unsigned>(rows));
-  return LaunchWithPdl(QuantizeInt8, grid, dim3(256), 0, stream, "nvfp4 w4a8 quantization", x,
+  const unsigned threads = blocks <= 256U ? 256U : (blocks <= 512U ? 512U : 1024U);
+  const dim3 grid(1U, static_cast<unsigned>(rows));
+  return LaunchWithPdl(QuantizeInt8, grid, dim3(threads), 0, stream, "nvfp4 w4a8 quantization", x,
                        x_stride, static_cast<std::uint32_t>(k), static_cast<std::uint32_t>(rows),
                        s);
 }
