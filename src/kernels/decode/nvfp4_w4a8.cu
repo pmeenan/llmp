@@ -16,11 +16,12 @@
 // row), expands each code to 2 · value as int8 (__byte_perm over an eight-
 // entry table and its negation), then for each input row loads its 64 int8
 // values and four scales once for the four output rows: per block
-// isum = four __dp4a, acc += ScaleDotF32(isum, x_scale · xf, w_scale, tensor_scale),
-// using a fast FMA path when scales are in safe normal range and an exact
-// exponent-preserving decomposition otherwise so neither intermediate scale
-// products nor zero blocks overflow/NaN on extreme activation or tensor_scale
-// ranges. A warp sum finishes each output.
+// isum = four __dp4a, acc += sum * (xs * xf) * (w_scale * tensor_scale) on the
+// fast FMA path when scales are in safe normal range, and a warp-wide FP64
+// fallback otherwise (carrying xs and xf separately and reducing across warp
+// lanes in double) so neither subnormal activation scales nor extreme-value
+// cross-lane cancellation flush to zero or overflow prematurely. A warp sum
+// finishes each output.
 // The column order, the block order and the dp4a order are fixed, so each
 // row's sums are the same bits at any row count.
 
@@ -153,98 +154,174 @@ __device__ __forceinline__ std::uint32_t OutputOf(std::uint32_t block, std::uint
 }
 
 constexpr int kF32ExpBias = 127;
-constexpr int kF32MinNormalExp = -126;
-constexpr int kF32SubnormalShift = 24;
-constexpr std::uint32_t kF32ExpMask = 0xFFU << 23U;
-constexpr std::uint32_t kF32SignMask = 1U << 31U;
-constexpr std::uint32_t kW4A8SafeScaleExpMargin = 50U;
-constexpr int kW4A8CancelShift = 24;
-constexpr int kW4A8CancelExpMin = 120;
-constexpr int kW4A8CancelExpMax = kF32ExpBias + kW4A8CancelShift - 1;
+constexpr std::uint32_t kW4A8SafeXsExpMargin = 32U;
+constexpr std::uint32_t kW4A8SafeFactorExpMargin = 26U;
 
-__device__ __forceinline__ bool W4A8IsSafeScale(float v) {
+__device__ __forceinline__ bool W4A8IsSafeXs(float v) {
   const std::uint32_t ax = __float_as_uint(v) & 0x7FFFFFFFU;
   if (ax == 0U) return true;
   const std::uint32_t e = ax >> 23U;
-  // Exact 0.0f or biased exponent in [127 - 50, 127 + 50] <=> |v| in [2^-50, 2^51).
-  // With UE4M3 block scales in [-9, +8] and |sum| <= 24384 (< 2^15), sx * (sb * ts)
-  // stays in {0} U [2^-109, 2^110) and sum * (sx * (sb * ts)) stays strictly normal
-  // (or exact 0.0f) and finite with zero intermediate overflow, underflow, or 0*Inf.
-  return e >= (static_cast<std::uint32_t>(kF32ExpBias) - kW4A8SafeScaleExpMargin) &&
-         e <= (static_cast<std::uint32_t>(kF32ExpBias) + kW4A8SafeScaleExpMargin);
+  // Exact 0.0f or biased exponent in [127 - 32, 127 + 32] <=> |v| in [2^-32, 2^33).
+  return e >= (static_cast<std::uint32_t>(kF32ExpBias) - kW4A8SafeXsExpMargin) &&
+         e <= (static_cast<std::uint32_t>(kF32ExpBias) + kW4A8SafeXsExpMargin);
 }
 
-__device__ __forceinline__ void W4A8DecomposeF32(float v, float& mant, int& exp) {
-  std::uint32_t bits = __float_as_uint(v);
-  std::uint32_t biased = (bits >> 23U) & 0xFFU;
-  int adjust = 0;
-  if (biased == 0U) {
-    v *= 16777216.0f;  // 2^24 normalizes all FP32 subnormals
-    bits = __float_as_uint(v);
-    biased = (bits >> 23U) & 0xFFU;
-    adjust = -kF32SubnormalShift;
-  }
-  exp = static_cast<int>(biased) - kF32ExpBias + adjust;
-  mant = __uint_as_float((bits & ~kF32ExpMask) |
-                         (static_cast<std::uint32_t>(kF32ExpBias) << 23U));
+__device__ __forceinline__ bool W4A8IsSafeFactor(float v) {
+  const std::uint32_t ax = __float_as_uint(v) & 0x7FFFFFFFU;
+  if (ax == 0U) return true;
+  const std::uint32_t e = ax >> 23U;
+  // Exact 0.0f or biased exponent in [127 - 26, 127 + 26] <=> |v| in [2^-26, 2^27).
+  // Combined with safe xs in [2^-32, 2^33), UE4M3 block scales in [2^-9, 448],
+  // and |sum| <= 24384 (< 2^15), every product and K-sum stays strictly normal
+  // and finite in [2^-93, 2^127) with zero overflow, underflow, or 0*Inf.
+  return e >= (static_cast<std::uint32_t>(kF32ExpBias) - kW4A8SafeFactorExpMargin) &&
+         e <= (static_cast<std::uint32_t>(kF32ExpBias) + kW4A8SafeFactorExpMargin);
 }
 
-__device__ __forceinline__ float W4A8Ldexp(float m, int delta_exp) {
-  const std::uint32_t bits = __float_as_uint(m);
-  const std::uint32_t sign = bits & kF32SignMask;
-  const int e = static_cast<int>((bits >> 23U) & 0xFFU) - kF32ExpBias + delta_exp;
-  if (e > kF32ExpBias) return __uint_as_float(sign | kF32ExpMask);
-  const std::uint32_t mant = bits & ~kF32ExpMask;
-  if (e >= kF32MinNormalExp) {
-    return __uint_as_float(mant | (static_cast<std::uint32_t>(e + kF32ExpBias) << 23U));
+__device__ __forceinline__ double WarpSumF64(double v) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v += __shfl_xor_sync(0xFFFFFFFFU, v, offset);
   }
-  if (e >= (kF32MinNormalExp - kF32SubnormalShift)) {
-    return __uint_as_float(mant |
-                           (static_cast<std::uint32_t>(e + kF32ExpBias + kF32SubnormalShift)
-                            << 23U)) *
-           5.9604644775390625e-8f;  // 2^-24
-  }
-  return __uint_as_float(sign);
+  return v;
 }
 
-// Exact exponent-preserving fallback for acc + sum * sx * sw * ts_eff.
-// Precondition: sw is strictly normal or zero in [2^-59, 2^59) (either raw
-// UE4M3 sb or sb * ts when ts is safe), so sum_f * sw is strictly normal in
-// [2^-59, 2^74) whenever sum != 0 and sw != 0.
-__device__ __noinline__ float W4A8AccumScaledDotSlow(int sum, float sx, float sw, float ts_eff,
-                                                     float acc) {
-  if (sum == 0) return acc;
-  const float sum_f = static_cast<float>(sum);
-  if (!isfinite(sx) || !isfinite(sw) || !isfinite(ts_eff)) {
-    return acc + (((sum_f * sx) * sw) * ts_eff);
+template <bool Atoms>
+__device__ __forceinline__ void Pointers(const Operand& p, std::uint32_t first,
+                                         const std::uint32_t n[kOuts],
+                                         const std::uint8_t* code[kOuts],
+                                         const std::uint8_t* scale[kOuts]) {
+#pragma unroll
+  for (int o = 0; o < kOuts; ++o) {
+    const std::uint64_t row = first + n[o];
+    code[o] = p.data + (row * p.row_bytes);
+    if constexpr (Atoms) {
+      // The atom column 0 line of row r (r % 128 < 32): rows r + 32 · o follow
+      // in its words.
+      scale[o] = p.scales + ((row / kAtomRows) * (p.k / (kNvfp4Block * kAtomBlocks)) * kAtomBytes) +
+                 ((row % 32U) * 16U);
+    } else {
+      scale[o] = p.scales + (row * (p.k / kNvfp4Block));
+    }
   }
-  if (sx == 0.0f || sw == 0.0f || ts_eff == 0.0f) return acc;
-  float mx = 0.0f;
-  float mt = 0.0f;
-  int ex = 0;
-  int et = 0;
-  W4A8DecomposeF32(sx, mx, ex);
-  W4A8DecomposeF32(ts_eff, mt, et);
-  const float prod = ((sum_f * sw) * mx) * mt;
-  const int e_shift = ex + et;
-  const int e_total =
-      static_cast<int>((__float_as_uint(prod) >> 23U) & 0xFFU) - kF32ExpBias + e_shift;
-  if (e_total >= kW4A8CancelExpMin && e_total <= kW4A8CancelExpMax) {
-    const float acc_scaled = acc * 5.9604644775390625e-8f;  // 2^-24
-    const float term_scaled = W4A8Ldexp(prod, e_shift - kW4A8CancelShift);
-    const float sum_scaled = acc_scaled + term_scaled;
-    if (sum_scaled == 0.0f || !isfinite(sum_scaled)) return sum_scaled;
-    return W4A8Ldexp(sum_scaled, kW4A8CancelShift);
+}
+
+// Warp-wide FP64 fallback when any activation scale, row factor, or tensor
+// scale leaves the safe FMA range. Computes per-output pointers/scales as
+// scalars inside the (t, o) loop (no dynamically indexed local arrays -> zero
+// stack frame / zero spills), carries xs and a.xf[t] separately in double, and
+// reduces across all 32 warp lanes in double before casting to float.
+template <int Cols, bool Atoms, int Regions, bool Staged>
+__device__ __forceinline__ void W4A8WarpFallbackF64(const KernelArgs& a, const uint4* staged_base) {
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t warp = threadIdx.x >> 5U;
+  const std::uint32_t k = a.w.k;
+  const std::uint32_t columns = k / kColumn;
+  const std::uint32_t k_blocks = k / kNvfp4Block;
+  const bool cold = (static_cast<std::uint64_t>(a.outputs) * a.w.row_bytes) > kColdWeightBytes;
+  const std::uint32_t lines_per_region = columns * kWarps;
+
+#pragma unroll 1
+  for (int t = 0; t < Cols; ++t) {
+    if (static_cast<std::uint32_t>(t) >= a.rows) continue;
+    const double xf_d = static_cast<double>(a.xf[t]);
+#pragma unroll 1
+    for (int o = 0; o < kOuts; ++o) {
+      const std::uint32_t v = OutputOf<Atoms>(blockIdx.x, warp, o);
+      const bool live_o = v < a.outputs;
+      const std::uint32_t n_o = min(v, a.outputs - 1U);
+      const std::uint32_t v0 = OutputOf<Atoms>(blockIdx.x, warp, 0);
+      const std::uint32_t n0 = min(v0, a.outputs - 1U);
+
+      double d_acc[Regions];
+#pragma unroll
+      for (int r = 0; r < Regions; ++r) d_acc[r] = 0.0;
+
+#pragma unroll 1
+      for (std::uint32_t c = lane; c < columns; c += 32U) {
+        const auto* xr = reinterpret_cast<const uint4*>(
+            a.xq + (static_cast<std::uint64_t>(t) * k) + (static_cast<std::uint64_t>(c) * kColumn));
+        uint4 xv[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) xv[i] = xr[i];
+        const float4 xs = *reinterpret_cast<const float4*>(
+            a.xs + (static_cast<std::uint64_t>(t) * k_blocks) + (c * 4U));
+
+#pragma unroll
+        for (int r = 0; r < Regions; ++r) {
+          const Operand& p = (r == 0) ? a.w : a.w2;
+          const std::uint64_t first = (r == 0) ? a.first : a.first2;
+          const std::uint64_t row = first + n_o;
+          const auto* q = reinterpret_cast<const uint4*>(
+              p.data + (row * p.row_bytes) + (static_cast<std::uint64_t>(c) * 32U));
+          const uint4 r0 = cold ? LoadStream128(q) : __ldg(q);
+          const uint4 r1 = cold ? LoadStream128(q + 1) : __ldg(q + 1);
+          std::uint32_t sword = 0U;
+          if constexpr (Atoms) {
+            uint4 line;
+            if constexpr (Staged) {
+              line = staged_base[(static_cast<std::uint32_t>(r) * lines_per_region) + (c * kWarps) +
+                                 warp];
+            } else {
+              const std::uint64_t row0 = first + n0;
+              const std::uint8_t* sp =
+                  p.scales + ((row0 / kAtomRows) * (k / (kNvfp4Block * kAtomBlocks)) * kAtomBytes) +
+                  ((row0 % 32U) * 16U) + (static_cast<std::uint64_t>(c) * kAtomBytes);
+              line = cold ? LoadStream128(sp) : __ldg(reinterpret_cast<const uint4*>(sp));
+            }
+            sword = (o == 0) ? line.x : ((o == 1) ? line.y : ((o == 2) ? line.z : line.w));
+          } else {
+            const std::uint8_t* sp = p.scales + (row * k_blocks);
+            sword = __ldg(reinterpret_cast<const std::uint32_t*>(sp) + c);
+          }
+          const double ts_d = static_cast<double>(RowScale(p, static_cast<std::uint32_t>(row)));
+#pragma unroll
+          for (int b = 0; b < 4; ++b) {
+            const std::uint32_t u0 = (b == 0) ? r0.x : ((b == 1) ? r0.z : ((b == 2) ? r1.x : r1.z));
+            const std::uint32_t u1 = (b == 0) ? r0.y : ((b == 1) ? r0.w : ((b == 2) ? r1.y : r1.w));
+            const float xs_b = (b == 0) ? xs.x : ((b == 1) ? xs.y : ((b == 2) ? xs.z : xs.w));
+            int sum = __dp4a(Fp4x4(u0), static_cast<int>(xv[b].x), 0);
+            sum = __dp4a(Fp4x4(u0 >> 16U), static_cast<int>(xv[b].y), sum);
+            sum = __dp4a(Fp4x4(u1), static_cast<int>(xv[b].z), sum);
+            sum = __dp4a(Fp4x4(u1 >> 16U), static_cast<int>(xv[b].w), sum);
+            if (sum != 0) {
+              const double sb_d = static_cast<double>(Ue4m3((sword >> (8 * b)) & 0xFFU));
+              const double term = (static_cast<double>(sum) * static_cast<double>(xs_b)) *
+                                  (xf_d * (sb_d * ts_d));
+              d_acc[r] += term;
+            }
+          }
+        }
+      }
+
+      const float g = static_cast<float>(WarpSumF64(d_acc[0]));
+      float out = g;
+      if constexpr (Regions == 2) {
+        const float u = static_cast<float>(WarpSumF64(d_acc[1]));
+        out = Glu(a.glu, g, u, a.limit);
+      }
+      if (lane == 0 && live_o) {
+        if constexpr (Regions == 1) {
+          if (a.c != nullptr) {
+            out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n_o]);
+          }
+          if (a.relu2) {
+            out = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
+          }
+        }
+        a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n_o] = out;
+      }
+    }
   }
-  return acc + W4A8Ldexp(prod, e_shift);
 }
 
 // One region's (weight's) column c sums over the input rows into acc.
 template <int Cols, bool Atoms, bool Staged>
 __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* const code[kOuts],
                                        const std::uint8_t* const scale[kOuts], const uint4* staged,
-                                       const float ts[kOuts], bool ts_safe, std::uint32_t c,
-                                       bool cold, const KernelArgs& a, float acc[kOuts][Cols]) {
+                                       const float ts[kOuts], std::uint32_t c, bool cold,
+                                       const KernelArgs& a, float acc[kOuts][Cols],
+                                       bool& lane_unsafe) {
   (void)p;
   const std::uint32_t k = a.w.k;
   if constexpr (Cols <= 2) {
@@ -253,10 +330,8 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
     // Cols=2 Staged while keeping the exact same dp4a/fmaf order per (o, t)).
     uint4 xv[Cols][4];
     float sx[Cols][4];
-    bool sx_safe[Cols];
 #pragma unroll
     for (int t = 0; t < Cols; ++t) {
-      sx_safe[t] = false;
       if (static_cast<std::uint32_t>(t) < a.rows) {
         const auto* xr = reinterpret_cast<const uint4*>(a.xq + (static_cast<std::uint64_t>(t) * k) +
                                                         (static_cast<std::uint64_t>(c) * kColumn));
@@ -264,13 +339,15 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
         for (int i = 0; i < 4; ++i) xv[t][i] = xr[i];
         const float4 xs = *reinterpret_cast<const float4*>(
             a.xs + (static_cast<std::uint64_t>(t) * (k / kNvfp4Block)) + (c * 4U));
+        if (!(W4A8IsSafeXs(xs.x) && W4A8IsSafeXs(xs.y) && W4A8IsSafeXs(xs.z) &&
+              W4A8IsSafeXs(xs.w))) {
+          lane_unsafe = true;
+        }
         const float f = a.xf[t];
         sx[t][0] = xs.x * f;
         sx[t][1] = xs.y * f;
         sx[t][2] = xs.z * f;
         sx[t][3] = xs.w * f;
-        sx_safe[t] = ts_safe && W4A8IsSafeScale(sx[t][0]) && W4A8IsSafeScale(sx[t][1]) &&
-                     W4A8IsSafeScale(sx[t][2]) && W4A8IsSafeScale(sx[t][3]);
       }
     }
     std::uint32_t atom_words[4] = {};
@@ -296,11 +373,9 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
       const std::uint32_t sword =
           Atoms ? atom_words[o] : __ldg(reinterpret_cast<const std::uint32_t*>(scale[o]) + c);
       float sw[4];
-      const float ts_eff = ts_safe ? 1.0f : ts[o];
 #pragma unroll
       for (int b = 0; b < 4; ++b) {
-        const float sb = Ue4m3((sword >> (8 * b)) & 0xFFU);
-        sw[b] = ts_safe ? (sb * ts[o]) : sb;
+        sw[b] = Ue4m3((sword >> (8 * b)) & 0xFFU) * ts[o];
       }
       const std::uint32_t words[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
       int w[16];
@@ -312,25 +387,14 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
 #pragma unroll
       for (int t = 0; t < Cols; ++t) {
         if (static_cast<std::uint32_t>(t) < a.rows) {
-          if (sx_safe[t]) {
 #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-              int sum = __dp4a(w[4 * b], static_cast<int>(xv[t][b].x), 0);
-              sum = __dp4a(w[(4 * b) + 1], static_cast<int>(xv[t][b].y), sum);
-              sum = __dp4a(w[(4 * b) + 2], static_cast<int>(xv[t][b].z), sum);
-              sum = __dp4a(w[(4 * b) + 3], static_cast<int>(xv[t][b].w), sum);
-              acc[o][t] = (sum != 0) ? fmaf(static_cast<float>(sum), sx[t][b] * sw[b], acc[o][t])
-                                     : acc[o][t];
-            }
-          } else {
-#pragma unroll
-            for (int b = 0; b < 4; ++b) {
-              int sum = __dp4a(w[4 * b], static_cast<int>(xv[t][b].x), 0);
-              sum = __dp4a(w[(4 * b) + 1], static_cast<int>(xv[t][b].y), sum);
-              sum = __dp4a(w[(4 * b) + 2], static_cast<int>(xv[t][b].z), sum);
-              sum = __dp4a(w[(4 * b) + 3], static_cast<int>(xv[t][b].w), sum);
-              acc[o][t] = W4A8AccumScaledDotSlow(sum, sx[t][b], sw[b], ts_eff, acc[o][t]);
-            }
+          for (int b = 0; b < 4; ++b) {
+            int sum = __dp4a(w[4 * b], static_cast<int>(xv[t][b].x), 0);
+            sum = __dp4a(w[(4 * b) + 1], static_cast<int>(xv[t][b].y), sum);
+            sum = __dp4a(w[(4 * b) + 2], static_cast<int>(xv[t][b].z), sum);
+            sum = __dp4a(w[(4 * b) + 3], static_cast<int>(xv[t][b].w), sum);
+            acc[o][t] = (sum != 0) ? fmaf(static_cast<float>(sum), sx[t][b] * sw[b], acc[o][t])
+                                   : acc[o][t];
           }
         }
       }
@@ -364,11 +428,9 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
       const std::uint32_t sword =
           Atoms ? atom_words[o] : __ldg(reinterpret_cast<const std::uint32_t*>(scale[o]) + c);
       float sw[4];
-      const float ts_eff = ts_safe ? 1.0f : ts[o];
 #pragma unroll
       for (int b = 0; b < 4; ++b) {
-        const float sb = Ue4m3((sword >> (8 * b)) & 0xFFU);
-        sw[b] = ts_safe ? (sb * ts[o]) : sb;
+        sw[b] = Ue4m3((sword >> (8 * b)) & 0xFFU) * ts[o];
       }
       const std::uint32_t words[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
       int w[16];
@@ -389,52 +451,23 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
           for (int i = 0; i < 4; ++i) xv[i] = xr[i];
           const float4 xs = *reinterpret_cast<const float4*>(
               a.xs + (static_cast<std::uint64_t>(t) * (k / kNvfp4Block)) + (c * 4U));
+          if (o == 0 && !(W4A8IsSafeXs(xs.x) && W4A8IsSafeXs(xs.y) && W4A8IsSafeXs(xs.z) &&
+                          W4A8IsSafeXs(xs.w))) {
+            lane_unsafe = true;
+          }
           const float f = a.xf[t];
           const float sxf[4] = {xs.x * f, xs.y * f, xs.z * f, xs.w * f};
-          int sums[4];
 #pragma unroll
           for (int b = 0; b < 4; ++b) {
             int sum = __dp4a(w[4 * b], static_cast<int>(xv[b].x), 0);
             sum = __dp4a(w[(4 * b) + 1], static_cast<int>(xv[b].y), sum);
             sum = __dp4a(w[(4 * b) + 2], static_cast<int>(xv[b].z), sum);
-            sums[b] = __dp4a(w[(4 * b) + 3], static_cast<int>(xv[b].w), sum);
-          }
-          if (ts_safe && W4A8IsSafeScale(sxf[0]) && W4A8IsSafeScale(sxf[1]) &&
-              W4A8IsSafeScale(sxf[2]) && W4A8IsSafeScale(sxf[3])) {
-#pragma unroll
-            for (int b = 0; b < 4; ++b) {
-              acc[o][t] = (sums[b] != 0)
-                              ? fmaf(static_cast<float>(sums[b]), sxf[b] * sw[b], acc[o][t])
-                              : acc[o][t];
-            }
-          } else {
-#pragma unroll
-            for (int b = 0; b < 4; ++b) {
-              acc[o][t] = W4A8AccumScaledDotSlow(sums[b], sxf[b], sw[b], ts_eff, acc[o][t]);
-            }
+            sum = __dp4a(w[(4 * b) + 3], static_cast<int>(xv[b].w), sum);
+            acc[o][t] = (sum != 0) ? fmaf(static_cast<float>(sum), sxf[b] * sw[b], acc[o][t])
+                                   : acc[o][t];
           }
         }
       }
-    }
-  }
-}
-
-template <bool Atoms>
-__device__ __forceinline__ void Pointers(const Operand& p, std::uint32_t first,
-                                         const std::uint32_t n[kOuts],
-                                         const std::uint8_t* code[kOuts],
-                                         const std::uint8_t* scale[kOuts]) {
-#pragma unroll
-  for (int o = 0; o < kOuts; ++o) {
-    const std::uint64_t row = first + n[o];
-    code[o] = p.data + (row * p.row_bytes);
-    if constexpr (Atoms) {
-      // The atom column 0 line of row r (r % 128 < 32): rows r + 32 · o follow
-      // in its words.
-      scale[o] = p.scales + ((row / kAtomRows) * (p.k / (kNvfp4Block * kAtomBlocks)) * kAtomBytes) +
-                 ((row % 32U) * 16U);
-    } else {
-      scale[o] = p.scales + (row * (p.k / kNvfp4Block));
     }
   }
 }
@@ -444,7 +477,7 @@ __device__ __forceinline__ void Pointers(const Operand& p, std::uint32_t first,
 // copied to shared memory, coalesced, as F7f's staged atoms read them
 // (cold scales are read in whole lines).
 template <int Cols, bool Atoms, int Regions, bool Staged>
-__global__ void __launch_bounds__(kWarps * 32) W4A8Kernel(const KernelArgs a) {
+__global__ void __launch_bounds__(kWarps * 32, 1) W4A8Kernel(const KernelArgs a) {
   static_assert(Atoms || !Staged);
   DecodePdlSync();
   const std::uint32_t lane = threadIdx.x & 31U;
@@ -462,30 +495,23 @@ __global__ void __launch_bounds__(kWarps * 32) W4A8Kernel(const KernelArgs a) {
     return;  // staged: whole atoms, every warp live
   }
   const bool cold = (static_cast<std::uint64_t>(a.outputs) * a.w.row_bytes) > kColdWeightBytes;
-  const std::uint8_t* code[Regions][kOuts];
-  const std::uint8_t* scale[Regions][kOuts];
-  Pointers<Atoms>(a.w, a.first, n, code[0], scale[0]);
-  if constexpr (Regions == 2) Pointers<Atoms>(a.w2, a.first2, n, code[1], scale[1]);
   float ts[Regions][kOuts];
-  bool ts_safe[Regions];
-#pragma unroll
-  for (int r = 0; r < Regions; ++r) ts_safe[r] = true;
+  bool warp_need_f64 = false;
 #pragma unroll
   for (int o = 0; o < kOuts; ++o) {
     ts[0][o] = RowScale(a.w, a.first + n[o]);
-    ts_safe[0] = ts_safe[0] && W4A8IsSafeScale(ts[0][o]);
+    if (!W4A8IsSafeFactor(ts[0][o])) warp_need_f64 = true;
     if constexpr (Regions == 2) {
       ts[1][o] = RowScale(a.w2, a.first2 + n[o]);
-      ts_safe[1] = ts_safe[1] && W4A8IsSafeScale(ts[1][o]);
+      if (!W4A8IsSafeFactor(ts[1][o])) warp_need_f64 = true;
     }
   }
-  float acc[Regions][kOuts][Cols];
 #pragma unroll
-  for (int r = 0; r < Regions; ++r)
-#pragma unroll
-    for (int o = 0; o < kOuts; ++o)
-#pragma unroll
-      for (int t = 0; t < Cols; ++t) acc[r][o][t] = 0.0f;
+  for (int t = 0; t < Cols; ++t) {
+    if (static_cast<std::uint32_t>(t) < a.rows && !W4A8IsSafeFactor(a.xf[t])) {
+      warp_need_f64 = true;
+    }
+  }
   const std::uint32_t columns = a.w.k / kColumn;
   const uint4* staged[Regions] = {};
   if constexpr (Staged) {
@@ -509,38 +535,57 @@ __global__ void __launch_bounds__(kWarps * 32) W4A8Kernel(const KernelArgs a) {
     }
     __syncthreads();
   }
-  for (std::uint32_t c = lane; c < columns; c += 32U) {
-    Column<Cols, Atoms, Staged>(a.w, code[0], scale[0], staged[0], ts[0], ts_safe[0], c, cold, a,
-                                acc[0]);
-    if constexpr (Regions == 2)
-      Column<Cols, Atoms, Staged>(a.w2, code[1], scale[1], staged[Regions - 1], ts[Regions - 1],
-                                  ts_safe[Regions - 1], c, cold, a, acc[1]);
-  }
-  DecodePdlLc();
+  if (!warp_need_f64) {
+    const std::uint8_t* code[Regions][kOuts];
+    const std::uint8_t* scale[Regions][kOuts];
+    Pointers<Atoms>(a.w, a.first, n, code[0], scale[0]);
+    if constexpr (Regions == 2) Pointers<Atoms>(a.w2, a.first2, n, code[1], scale[1]);
+    float acc[Regions][kOuts][Cols];
 #pragma unroll
-  for (int t = 0; t < Cols; ++t) {
-    if (static_cast<std::uint32_t>(t) >= a.rows) continue;
+    for (int r = 0; r < Regions; ++r)
 #pragma unroll
-    for (int o = 0; o < kOuts; ++o) {
-      const float g = WarpSum(acc[0][o][t]);
-      float out = g;
-      if constexpr (Regions == 2) {
-        const float u = WarpSum(acc[1][o][t]);
-        out = Glu(a.glu, g, u, a.limit);
-      }
-      if (lane == 0 && live[o]) {
-        if constexpr (Regions == 1) {
-          if (a.c != nullptr) {
-            out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]]);
+      for (int o = 0; o < kOuts; ++o)
+#pragma unroll
+        for (int t = 0; t < Cols; ++t) acc[r][o][t] = 0.0f;
+    bool lane_unsafe = false;
+    for (std::uint32_t c = lane; c < columns; c += 32U) {
+      Column<Cols, Atoms, Staged>(a.w, code[0], scale[0], staged[0], ts[0], c, cold, a, acc[0],
+                                  lane_unsafe);
+      if constexpr (Regions == 2)
+        Column<Cols, Atoms, Staged>(a.w2, code[1], scale[1], staged[Regions - 1], ts[Regions - 1],
+                                    c, cold, a, acc[1], lane_unsafe);
+    }
+    if (__any_sync(0xFFFFFFFFU, lane_unsafe ? 1 : 0) == 0) {
+      DecodePdlLc();
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) {
+        if (static_cast<std::uint32_t>(t) >= a.rows) continue;
+#pragma unroll
+        for (int o = 0; o < kOuts; ++o) {
+          const float g = WarpSum(acc[0][o][t]);
+          float out = g;
+          if constexpr (Regions == 2) {
+            const float u = WarpSum(acc[1][o][t]);
+            out = Glu(a.glu, g, u, a.limit);
           }
-          if (a.relu2) {
-            out = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
+          if (lane == 0 && live[o]) {
+            if constexpr (Regions == 1) {
+              if (a.c != nullptr) {
+                out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]]);
+              }
+              if (a.relu2) {
+                out = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
+              }
+            }
+            a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;
           }
         }
-        a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;
       }
+      return;
     }
   }
+  W4A8WarpFallbackF64<Cols, Atoms, Regions, Staged>(a, staged[0]);
+  DecodePdlLc();
 }
 
 // The shared bytes a staged block takes: Regions · K / 64 lines of 16 bytes

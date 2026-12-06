@@ -14401,4 +14401,194 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMAndW4A8MixedMagnitudeAndCancellationExact) {
     }
   }
 }
+
+// Regression (M3.7 re-review Findings #1, #2, #3, #4):
+// - Small-M NVFP4 FP16 subnormal activations ([2^-24, 2^-14)) stay on FP16 MMA
+//   (x=[1, 1+2^-9, 2^-15], w=[-1, 1, 0], ts=512 -> exact 1.0) and out-of-FP16
+//   activations (2^-26) fall back to FP64 without BF16 rounding of 1+2^-9.
+// - Small-M NVFP4 within-block extreme-value cancellation in both orders
+//   (v = 127 * 2^120, x=[v, v, -v] and x=[-v, v, v], w=[2, 2, 2] -> exact 2v).
+// - Opt-in W4A8 cross-lane cancellation (x[0]=-127, x[64]=x[65]=127, w=2,
+//   ts=2^120 -> exact 254 * 2^120) and subnormal activation scale
+//   (x[0]=127 * 2^-149, w=2, ts=2^126 -> exact 254 * 2^-23) at M=1 and M=3.
+TEST_F(DecodeGpuTest, Nvfp4SmallMFp16SubnormalAndW4A8CrossLaneSubnormalExact) {
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kNOut = 256;
+  constexpr std::uint64_t kSmallRows = 3;
+  const float kTwoNeg9 = std::ldexp(1.0F, -9);
+  const float kTwoNeg15 = std::ldexp(1.0F, -15);
+  const float kTwoNeg26 = std::ldexp(1.0F, -26);
+  const float kTwoNeg149 = std::ldexp(1.0F, -149);
+  const float kTwo120 = std::ldexp(1.0F, 120);
+  const float kTwo126 = std::ldexp(1.0F, 126);
+  const float kV = 127.0F * kTwo120;
+
+  const auto make_weight_pairs =
+      [&](DecoderId id, const std::vector<std::pair<std::uint64_t, std::uint8_t>>& nibbles,
+          float ts) {
+        HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+        for (std::size_t i = 0; i < host.roles.size(); ++i) {
+          if (host.roles[i] == PartRole::kCodes) {
+            std::fill(host.bytes[i].begin(), host.bytes[i].end(), std::byte{0});
+            for (std::uint64_t row = 0; row < kNOut; ++row) {
+              for (const auto& [k_pos, nib] : nibbles) {
+                const std::uint64_t off = (row * (kK / 2U)) + (k_pos / 2U);
+                auto cur = static_cast<std::uint8_t>(host.bytes[i][off]);
+                if ((k_pos & 1U) == 0U) {
+                  cur = static_cast<std::uint8_t>((cur & 0xF0U) | (nib & 0x0FU));
+                } else {
+                  cur = static_cast<std::uint8_t>((cur & 0x0FU) | ((nib & 0x0FU) << 4U));
+                }
+                host.bytes[i][off] = static_cast<std::byte>(cur);
+              }
+            }
+          } else if (host.roles[i] == PartRole::kBlockScales) {
+            std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x38U));
+          } else if (host.roles[i] == PartRole::kTensorScale) {
+            for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
+                 off += sizeof(float)) {
+              std::memcpy(host.bytes[i].data() + off, &ts, sizeof(float));
+            }
+          }
+        }
+        return Upload(host);
+      };
+
+  for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+    SCOPED_TRACE(std::format("id={}", decode::DecoderName(id)));
+
+    // Finding #1: w=[-1, 1, 0] (nibbles 0x0A, 0x02, 0x00), ts=512,
+    // x=[1, 1+2^-9, 2^-15] (FP16 subnormal fast path) and x=[1, 1+2^-9, 2^-26] (FP64 fallback).
+    const auto w_f1 = make_weight_pairs(id, {{0U, 0x0AU}, {1U, 0x02U}}, 512.0F);
+    for (const float third : {kTwoNeg15, kTwoNeg26}) {
+      std::vector<float> x_h(kSmallRows * kK, 0.0F);
+      for (std::uint64_t r = 0; r < kSmallRows; ++r) {
+        x_h[(r * kK) + 0U] = 1.0F;
+        x_h[(r * kK) + 1U] = 1.0F + kTwoNeg9;
+        x_h[(r * kK) + 2U] = third;
+      }
+      const Buffer x_dev(x_h);
+      const Buffer y_dev(kSmallRows * kNOut * sizeof(float));
+      ASSERT_TRUE(decode::RunVector({.weight = w_f1->weight(),
+                                     .first = 0,
+                                     .outputs = kNOut,
+                                     .x = x_dev.as<float>(),
+                                     .rows = kSmallRows,
+                                     .x_stride = kK,
+                                     .y = y_dev.as<float>(),
+                                     .y_stride = kNOut,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got = y_dev.Get<float>();
+      for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+        ASSERT_FLOAT_EQ(got[i], 1.0F) << "finding1 third=" << third << " i=" << i;
+      }
+    }
+
+    // Finding #2: within-block cancellation in both orders:
+    // x=[v, v, -v] and x=[-v, v, v], w=[2, 2, 2] (nibble 0x04), unit scales -> exact 2v.
+    const auto w_f2 = make_weight_pairs(id, {{0U, 0x04U}, {1U, 0x04U}, {2U, 0x04U}}, 1.0F);
+    for (const bool neg_first : {false, true}) {
+      std::vector<float> x_h(kSmallRows * kK, 0.0F);
+      for (std::uint64_t r = 0; r < kSmallRows; ++r) {
+        x_h[(r * kK) + 0U] = neg_first ? -kV : kV;
+        x_h[(r * kK) + 1U] = kV;
+        x_h[(r * kK) + 2U] = neg_first ? kV : -kV;
+      }
+      const Buffer x_dev(x_h);
+      const Buffer y_dev(kSmallRows * kNOut * sizeof(float));
+      ASSERT_TRUE(decode::RunVector({.weight = w_f2->weight(),
+                                     .first = 0,
+                                     .outputs = kNOut,
+                                     .x = x_dev.as<float>(),
+                                     .rows = kSmallRows,
+                                     .x_stride = kK,
+                                     .y = y_dev.as<float>(),
+                                     .y_stride = kNOut,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got = y_dev.Get<float>();
+      for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+        ASSERT_TRUE(std::isfinite(got[i])) << "finding2 neg_first=" << neg_first << " i=" << i;
+        ASSERT_FLOAT_EQ(got[i], 2.0F * kV) << "finding2 neg_first=" << neg_first << " i=" << i;
+      }
+    }
+
+    // Finding #3: W4A8 cross-lane cancellation (and same-lane cancellation):
+    // x[0]=-127, x[pos]=x[pos+1]=127, w=2 at those 3 positions, unit block scales,
+    // ts=2^120 -> exact 254 * 2^120 at M=1 and M=3.
+    for (const std::uint64_t pos : {std::uint64_t{16}, std::uint64_t{64}}) {
+      const auto w_f3 = make_weight_pairs(id, {{0U, 0x04U}, {pos, 0x04U}, {pos + 1U, 0x04U}},
+                                          kTwo120);
+      for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{3}}) {
+        std::vector<float> x_h(rows * kK, 0.0F);
+        for (std::uint64_t r = 0; r < rows; ++r) {
+          x_h[(r * kK) + 0U] = -127.0F;
+          x_h[(r * kK) + pos] = 127.0F;
+          x_h[(r * kK) + pos + 1U] = 127.0F;
+        }
+        const Buffer x_dev(x_h);
+        const std::uint64_t sb = decode::Nvfp4W4A8Scratch(kK, rows);
+        const Buffer scratch(sb);
+        const Buffer y_dev(rows * kNOut * sizeof(float));
+        ASSERT_TRUE(decode::RunNvfp4W4A8({.weight = w_f3->weight(),
+                                          .first = 0,
+                                          .outputs = kNOut,
+                                          .x = x_dev.as<float>(),
+                                          .rows = rows,
+                                          .x_stride = kK,
+                                          .y = y_dev.as<float>(),
+                                          .y_stride = kNOut,
+                                          .scratch = scratch.as<void>(),
+                                          .scratch_bytes = sb},
+                                         decode::W4A8Input::kInt8, nullptr)
+                        .has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got = y_dev.Get<float>();
+        for (std::uint64_t i = 0; i < rows * kNOut; ++i) {
+          ASSERT_TRUE(std::isfinite(got[i])) << "finding3 pos=" << pos << " rows=" << rows << " i=" << i;
+          ASSERT_FLOAT_EQ(got[i], 254.0F * kTwo120)
+              << "finding3 pos=" << pos << " rows=" << rows << " i=" << i;
+        }
+      }
+    }
+
+    // Finding #4: W4A8 subnormal activation scale:
+    // x[0] = 127 * 2^-149, w[0] = 2, unit block scale, ts = 2^126 -> exact 254 * 2^-23.
+    const auto w_f4 = make_weight_pairs(id, {{0U, 0x04U}}, kTwo126);
+    const float kWantF4 = 254.0F * std::ldexp(1.0F, -23);
+    for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{3}}) {
+      std::vector<float> x_h(rows * kK, 0.0F);
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        x_h[(r * kK) + 0U] = 127.0F * kTwoNeg149;
+      }
+      const Buffer x_dev(x_h);
+      const std::uint64_t sb = decode::Nvfp4W4A8Scratch(kK, rows);
+      const Buffer scratch(sb);
+      const Buffer y_dev(rows * kNOut * sizeof(float));
+      ASSERT_TRUE(decode::RunNvfp4W4A8({.weight = w_f4->weight(),
+                                        .first = 0,
+                                        .outputs = kNOut,
+                                        .x = x_dev.as<float>(),
+                                        .rows = rows,
+                                        .x_stride = kK,
+                                        .y = y_dev.as<float>(),
+                                        .y_stride = kNOut,
+                                        .scratch = scratch.as<void>(),
+                                        .scratch_bytes = sb},
+                                       decode::W4A8Input::kInt8, nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got = y_dev.Get<float>();
+      for (std::uint64_t i = 0; i < rows * kNOut; ++i) {
+        ASSERT_TRUE(std::isfinite(got[i])) << "finding4 rows=" << rows << " i=" << i;
+        ASSERT_FLOAT_EQ(got[i], kWantF4) << "finding4 rows=" << rows << " i=" << i;
+      }
+    }
+  }
+}
 }  // namespace
