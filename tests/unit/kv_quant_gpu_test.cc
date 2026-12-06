@@ -3027,8 +3027,99 @@ TEST_F(KvQuantTest, LargeInterleavedFp8ViewsAndExactOverlapCrossCheck) {
     EXPECT_FALSE(kg::CheckKvDecodeFp8F16(cpy2).has_value());
   }
 
+  // 2b) 4-D interleaved view [64, 257, 2, 2] with nb = [1, 256, 320, 384]:
+  //     1,028 disjoint rows (65,792 values) in 66,304 bytes, plus negative
+  //     overlapping 4-D variants.
+  {
+    constexpr std::uint64_t kW = 64;
+    constexpr std::uint64_t kN1 = 257;
+    constexpr std::uint64_t kN2 = 2;
+    constexpr std::uint64_t kN3 = 2;
+    constexpr std::uint64_t kS1 = 256;
+    constexpr std::uint64_t kS2 = 320;
+    constexpr std::uint64_t kS3 = 384;
+    constexpr std::uint64_t kRawBytes =
+        kW + ((kN1 - 1) * kS1) + ((kN2 - 1) * kS2) + ((kN3 - 1) * kS3);
+    static_assert(kRawBytes == 66304ULL);
+
+    EXPECT_TRUE(kg::Fp8KvDecodeStridesValid({kW, kN1, kN2, kN3}, {1, kS1, kS2, kS3}));
+    EXPECT_TRUE(selector_accepts({kW, kN1, kN2, kN3}, {1, kS1, kS2, kS3}));
+    // Permuted axis order where the large axis is not nb[1].
+    EXPECT_TRUE(kg::Fp8KvDecodeStridesValid({kW, kN2, kN1, kN3}, {1, kS2, kS1, kS3}));
+    // Very large n1 with small outer planes (n2 * n3 = 4 <= 1024).
+    EXPECT_TRUE(kg::Fp8KvDecodeStridesValid({kW, 100000, kN2, kN3}, {1, kS1, kS2, kS3}));
+
+    constexpr std::array<std::uint8_t, 8> kFp8Codes{0x38, 0x3C, 0x40, 0x44, 0xB8, 0xBC, 0xC0, 0xC4};
+    constexpr std::array<float, 8> kFp8Values{1.0F, 1.5F, 2.0F, 3.0F, -1.0F, -1.5F, -2.0F, -3.0F};
+    std::vector<std::byte> host_in(static_cast<std::size_t>(kRawBytes), std::byte{0});
+    for (std::uint64_t i3 = 0; i3 < kN3; ++i3) {
+      for (std::uint64_t i2 = 0; i2 < kN2; ++i2) {
+        for (std::uint64_t i1 = 0; i1 < kN1; ++i1) {
+          const std::size_t row_off =
+              static_cast<std::size_t>((i3 * kS3) + (i2 * kS2) + (i1 * kS1));
+          for (std::uint64_t i0 = 0; i0 < kW; ++i0) {
+            const std::size_t code_idx =
+                static_cast<std::size_t>((i3 * 7 + i2 * 5 + i1 * 3 + i0) % 8);
+            host_in[row_off + static_cast<std::size_t>(i0)] =
+                static_cast<std::byte>(kFp8Codes[code_idx]);
+          }
+        }
+      }
+    }
+
+    auto* raw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(kRawBytes)),
+                      host_in);
+    auto* view = ggml_view_4d(c(), raw, static_cast<std::int64_t>(kW),
+                              static_cast<std::int64_t>(kN1), static_cast<std::int64_t>(kN2),
+                              static_cast<std::int64_t>(kN3), kS1, kS2, kS3, 0);
+    TensorArena::Bind(view, reinterpret_cast<std::uintptr_t>(raw->data));
+    constexpr std::size_t kTotalElems = static_cast<std::size_t>(kW * kN1 * kN2 * kN3);
+    static_assert(kTotalElems == 65792U);
+    auto* dst = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(kW),
+                                         static_cast<std::int64_t>(kN1),
+                                         static_cast<std::int64_t>(kN2),
+                                         static_cast<std::int64_t>(kN3)),
+                      std::vector<ggml_fp16_t>(kTotalElems, ggml_fp32_to_fp16(0.0F)));
+    auto* cpy = ggml_cpy(c(), view, dst);
+    TensorArena::Bind(cpy, reinterpret_cast<std::uintptr_t>(dst->data));
+
+    ASSERT_TRUE(kg::CheckKvDecodeFp8F16(cpy).has_value());
+    Launched(kg::KvDecodeFp8F16(launch(), cpy), "interleaved_4d_1028_rows");
+    const auto decoded = Download<ggml_fp16_t>(dst);
+    ASSERT_EQ(decoded.size(), kTotalElems);
+    for (std::uint64_t i3 = 0; i3 < kN3; ++i3) {
+      for (std::uint64_t i2 = 0; i2 < kN2; ++i2) {
+        for (std::uint64_t i1 = 0; i1 < kN1; ++i1) {
+          const std::size_t out_row =
+              static_cast<std::size_t>(((((i3 * kN2) + i2) * kN1) + i1) * kW);
+          for (std::uint64_t i0 = 0; i0 < kW; ++i0) {
+            const std::size_t code_idx =
+                static_cast<std::size_t>((i3 * 7 + i2 * 5 + i1 * 3 + i0) % 8);
+            ASSERT_FLOAT_EQ(ggml_fp16_to_fp32(decoded[out_row + static_cast<std::size_t>(i0)]),
+                            kFp8Values[code_idx])
+                << "i3=" << i3 << " i2=" << i2 << " i1=" << i1 << " i0=" << i0;
+          }
+        }
+      }
+    }
+
+    // Negative overlapping 4-D cases: nb=[1, 256, 319, 384] and nb=[1, 256, 320, 383].
+    EXPECT_FALSE(kg::Fp8KvDecodeStridesValid({kW, kN1, kN2, kN3}, {1, 256, 319, 384}));
+    EXPECT_FALSE(selector_accepts({kW, kN1, kN2, kN3}, {1, 256, 319, 384}));
+    EXPECT_FALSE(kg::Fp8KvDecodeStridesValid({kW, kN1, kN2, kN3}, {1, 256, 320, 383}));
+    EXPECT_FALSE(selector_accepts({kW, kN1, kN2, kN3}, {1, 256, 320, 383}));
+
+    auto* bad_view = ggml_view_4d(c(), raw, static_cast<std::int64_t>(kW),
+                                  static_cast<std::int64_t>(kN1), static_cast<std::int64_t>(kN2),
+                                  static_cast<std::int64_t>(kN3), 256, 319, 384, 0);
+    TensorArena::Bind(bad_view, reinterpret_cast<std::uintptr_t>(raw->data));
+    auto* bad_cpy = ggml_cpy(c(), bad_view, dst);
+    TensorArena::Bind(bad_cpy, reinterpret_cast<std::uintptr_t>(dst->data));
+    EXPECT_FALSE(kg::CheckKvDecodeFp8F16(bad_cpy).has_value());
+  }
+
   // 3) Exhaustive brute-force cross-check of Fp8KvDecodeStridesValid against exact
-  //    offset sorting across 1,000 random 2D and 3D interleaved shapes.
+  //    offset sorting across 1,000+ random 2D and 4D interleaved shapes.
   {
     const auto brute_force_disjoint = [](std::uint64_t w, std::uint64_t n0, std::uint64_t s0,
                                          std::uint64_t n1, std::uint64_t s1, std::uint64_t n2,
@@ -3071,21 +3162,26 @@ TEST_F(KvQuantTest, LargeInterleavedFp8ViewsAndExactOverlapCrossCheck) {
       ASSERT_EQ(got_swapped, want) << "2D swapped iter=" << iter;
     }
 
-    // 200 random 3D cases (both separated outer axis and genuinely 3-way interleaved <= 1024 rows).
-    for (int iter = 0; iter < 200; ++iter) {
+    // 400 random 4D (3 live axes) cases: both <= 1024 total rows and > 1024 total
+    // rows where the two smaller axes have product <= 1024, exercising the exact
+    // modulo-stride plane-residue check (fast gap path + sliding-window path).
+    for (int iter = 0; iter < 400; ++iter) {
       const std::uint64_t w = 2ULL * (1ULL + (rng() % 16));
-      const std::uint64_t n0 = 2ULL + (rng() % 8);
-      const std::uint64_t n1 = 2ULL + (rng() % 8);
-      const std::uint64_t n2 = 2ULL + (rng() % 8);
-      const std::uint64_t s0 = w + (rng() % (w * 6 + 1));
+      const std::uint64_t n0 = (iter < 200) ? (2ULL + (rng() % 8)) : (100ULL + (rng() % 250));
+      const std::uint64_t n1 = 2ULL + (rng() % 7);
+      const std::uint64_t n2 = 2ULL + (rng() % 7);
+      const std::uint64_t s0 = w + (rng() % (w * 8 + 1));
       const std::uint64_t s1 = s0 + (rng() % (s0 * 4 + 1));
       const std::uint64_t span01 = w + ((n0 - 1) * s0) + ((n1 - 1) * s1);
-      const std::uint64_t s2 = (iter % 2 == 0) ? (span01 + (rng() % (w * 4 + 1)))
+      const std::uint64_t s2 = (iter % 3 == 0) ? (span01 + (rng() % (w * 4 + 1)))
                                                : (s1 + (rng() % (s1 * 3 + 1)));
       const bool want = brute_force_disjoint(w, n0, s0, n1, s1, n2, s2);
       const bool got = kg::Fp8KvDecodeStridesValid({w, n0, n1, n2}, {1, s0, s1, s2});
-      ASSERT_EQ(got, want) << "3D iter=" << iter << " w=" << w << " n=[" << n0 << "," << n1 << ","
+      ASSERT_EQ(got, want) << "4D iter=" << iter << " w=" << w << " n=[" << n0 << "," << n1 << ","
                            << n2 << "] s=[" << s0 << "," << s1 << "," << s2 << "]";
+      // Permuted axis order exercises max_axis selection for non-0 indices.
+      const bool got_perm = kg::Fp8KvDecodeStridesValid({w, n1, n2, n0}, {1, s1, s2, s0});
+      ASSERT_EQ(got_perm, want) << "4D permuted iter=" << iter;
     }
   }
 }

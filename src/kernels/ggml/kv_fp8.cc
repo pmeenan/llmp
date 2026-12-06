@@ -371,31 +371,75 @@ bool Fp8KvDecodeStridesValidUncached(std::array<std::uint64_t, 4> ne,
     return true;
   }
 
-  // Bounded-stack exact fallback for genuinely 3-way interleaved layouts (zero
-  // heap allocation).
-  constexpr std::uint64_t kMaxExact3AxisRows = 1024;
-  std::uint64_t total_rows = 1;
-  for (std::size_t i = 0; i < live_count; ++i) {
-    if (__builtin_mul_overflow(total_rows, live[i].ne, &total_rows) ||
-        total_rows > kMaxExact3AxisRows) {
-      return false;
-    }
+  // Zero-heap exact modulo-stride plane-residue check for 3 live axes:
+  // pick the axis with the largest extent as the periodic axis (n_a, s_a) so
+  // the remaining two axes form the fewest planes P = n_b * n_c.
+  std::size_t max_axis = 0;
+  if (live[1].ne > live[max_axis].ne) max_axis = 1;
+  if (live[2].ne > live[max_axis].ne) max_axis = 2;
+  const std::size_t axis_b = (max_axis == 0) ? 1 : 0;
+  const std::size_t axis_c = (max_axis == 2) ? 1 : 2;
+  const std::uint64_t n_a = live[max_axis].ne;
+  const std::uint64_t s_a = live[max_axis].nb;
+  const std::uint64_t n_b = live[axis_b].ne;
+  const std::uint64_t s_b = live[axis_b].nb;
+  const std::uint64_t n_c = live[axis_c].ne;
+  const std::uint64_t s_c = live[axis_c].nb;
+
+  constexpr std::uint64_t kMaxExact3AxisPlanes = 1024;
+  std::uint64_t plane_count = 0;
+  if (__builtin_mul_overflow(n_b, n_c, &plane_count) || plane_count > kMaxExact3AxisPlanes) {
+    return false;
   }
-  std::array<std::uint64_t, kMaxExact3AxisRows> offsets{};
+
+  struct PlaneOffset {
+    std::uint64_t rem;
+    std::uint64_t off;
+  };
+  std::array<PlaneOffset, kMaxExact3AxisPlanes> planes{};
   std::size_t count = 0;
-  for (std::uint64_t i2 = 0; i2 < n2; ++i2) {
-    const std::uint64_t base2 = i2 * s2;
-    for (std::uint64_t i1 = 0; i1 < n1; ++i1) {
-      const std::uint64_t base1 = base2 + (i1 * s1);
-      for (std::uint64_t i0 = 0; i0 < n0; ++i0) {
-        offsets[count++] = base1 + (i0 * s0);
-      }
+  for (std::uint64_t ic = 0; ic < n_c; ++ic) {
+    const std::uint64_t base_c = ic * s_c;
+    for (std::uint64_t ib = 0; ib < n_b; ++ib) {
+      const std::uint64_t off = base_c + (ib * s_b);
+      planes[count++] = {.rem = off % s_a, .off = off};
     }
   }
-  std::sort(offsets.begin(), offsets.begin() + static_cast<std::ptrdiff_t>(count));
-  for (std::size_t k = 1; k < count; ++k) {
-    if (offsets[k] - offsets[k - 1] < row_bytes) {
-      return false;
+  std::sort(planes.begin(), planes.begin() + static_cast<std::ptrdiff_t>(count),
+            [](const PlaneOffset& lhs, const PlaneOffset& rhs) {
+              return lhs.rem < rhs.rem || (lhs.rem == rhs.rem && lhs.off < rhs.off);
+            });
+
+  // Fast sufficient check: if every circular residue gap is >= row_bytes, no
+  // two planes can produce overlapping rows for any n_a.
+  bool all_gaps_disjoint = true;
+  for (std::size_t k = 0; k < count; ++k) {
+    const std::uint64_t gap = (k + 1 < count) ? (planes[k + 1].rem - planes[k].rem)
+                                              : ((s_a - planes[k].rem) + planes[0].rem);
+    if (gap < row_bytes) {
+      all_gaps_disjoint = false;
+      break;
+    }
+  }
+  if (all_gaps_disjoint) return true;
+
+  // Exact sliding-window check over pairs whose forward modular distance is
+  // < row_bytes: two planes with offset difference delta = q * s_a + r overlap
+  // iff (q < n_a && r < row_bytes) || (q + 1 < n_a && s_a - r < row_bytes).
+  for (std::size_t i = 0; i < count; ++i) {
+    for (std::size_t step = 1; step < count; ++step) {
+      const std::size_t j = (i + step) % count;
+      const std::uint64_t fwd = (j > i) ? (planes[j].rem - planes[i].rem)
+                                        : ((s_a - planes[i].rem) + planes[j].rem);
+      if (fwd >= row_bytes) break;
+      const std::uint64_t off_a = planes[i].off;
+      const std::uint64_t off_b = planes[j].off;
+      const std::uint64_t delta = (off_a <= off_b) ? (off_b - off_a) : (off_a - off_b);
+      const std::uint64_t q = delta / s_a;
+      const std::uint64_t r = delta % s_a;
+      if ((q < n_a && r < row_bytes) || (q + 1 < n_a && (s_a - r) < row_bytes)) {
+        return false;
+      }
     }
   }
   return true;
