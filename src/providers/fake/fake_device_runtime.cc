@@ -53,6 +53,14 @@ struct CopyFailure {
 };
 std::mutex copy_failure_mutex;
 std::optional<CopyFailure> copy_failure;
+struct FillFailure {
+  bool queue_first;
+  std::size_t matches_before;
+};
+std::mutex fill_failure_mutex;
+std::optional<FillFailure> fill_failure;
+std::mutex timing_mark_failure_mutex;
+std::size_t timing_mark_failures = 0;
 struct PinnedFreeHook {
   void* pointer;
   std::function<void()> callback;
@@ -81,6 +89,23 @@ std::optional<CopyFailure> TakeCopyFailure(CopyKind kind, std::size_t bytes) {
     return {};
   }
   return std::exchange(copy_failure, std::nullopt);
+}
+
+std::optional<FillFailure> TakeFillFailure() {
+  const std::scoped_lock lock(fill_failure_mutex);
+  if (!fill_failure) return {};
+  if (fill_failure->matches_before != 0) {
+    --fill_failure->matches_before;
+    return {};
+  }
+  return std::exchange(fill_failure, std::nullopt);
+}
+
+bool TakeTimingMarkFailure() {
+  const std::scoped_lock lock(timing_mark_failure_mutex);
+  if (timing_mark_failures == 0) return false;
+  --timing_mark_failures;
+  return true;
 }
 
 DeviceStatus Fail(RuntimeError error) {
@@ -196,11 +221,14 @@ DeviceStatus FillAsync(NativeStream stream, void* to, std::uint8_t value, std::s
   if (bytes != 0 && to == nullptr) {
     return Fail(RuntimeError::kInvalidValue);
   }
-  return Queue(stream, [to, value, bytes] {
+  const auto failure = TakeFillFailure();
+  if (failure && !failure->queue_first) return Fail(RuntimeError::kInvalidValue);
+  const auto queued = Queue(stream, [to, value, bytes] {
     if (bytes != 0) {
       std::memset(to, value, bytes);
     }
   });
+  return queued.ok() && failure ? Fail(RuntimeError::kInvalidValue) : queued;
 }
 
 DeviceStatus TakeLastError() { return DeviceStatus(std::exchange(last_error, 0)); }
@@ -210,6 +238,9 @@ DeviceStatus PeekLastError() { return DeviceStatus(last_error); }
 std::expected<TimingMark, DeviceStatus> CreateTimingMark() {
   if (const DeviceStatus guard = GuardBlockingDriverCall(); !guard.ok()) {
     return std::unexpected(guard);
+  }
+  if (TakeTimingMarkFailure()) {
+    return Failed(RuntimeError::kNoMemory);
   }
   return TimingMark{.handle = new Mark()};  // NOLINT(cppcoreguidelines-owning-memory)
 }
@@ -437,6 +468,22 @@ void FailNextCopy(CopyKind kind, std::size_t bytes, bool queue_first, std::size_
 void ClearCopyFailure() {
   const std::scoped_lock lock(copy_failure_mutex);
   copy_failure.reset();
+}
+void FailNextFill(bool queue_first, std::size_t matches_before) {
+  const std::scoped_lock lock(fill_failure_mutex);
+  fill_failure = FillFailure{queue_first, matches_before};
+}
+void ClearFillFailure() {
+  const std::scoped_lock lock(fill_failure_mutex);
+  fill_failure.reset();
+}
+void FailNextTimingMarkCreation(std::size_t count) {
+  const std::scoped_lock lock(timing_mark_failure_mutex);
+  timing_mark_failures = count;
+}
+void ClearTimingMarkFailure() {
+  const std::scoped_lock lock(timing_mark_failure_mutex);
+  timing_mark_failures = 0;
 }
 
 void MisalignNextPinned(std::size_t bytes) {

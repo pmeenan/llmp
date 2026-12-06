@@ -3180,5 +3180,1085 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneMoeHostIdsBudgetAccountingAndDeni
   }
 }
 
+TEST(KernelAutotuneTest, BackendStartupAutotuneMoeCopyAsyncQueuedErrorFencesOrRetains) {
+  auto make_impl = [](std::string name, std::uint16_t priority) {
+    execution::Implementation impl{};
+    impl.name = std::move(name);
+    impl.operation = ir::Primitive(ir::Op::kMatMulId);
+    impl.source = "test";
+    impl.revision = "1";
+    impl.build = "test";
+    impl.variant = "v1";
+    impl.version = 1;
+    execution::Capability cap{};
+    cap.op = ir::Primitive(ir::Op::kMatMulId);
+    cap.rung = execution::Rung::kNative;
+    cap.priority = priority;
+    impl.capability = cap;
+    return impl;
+  };
+  std::vector<execution::Implementation> impls;
+  impls.push_back(make_impl("moe.def", 100));
+  impls.push_back(make_impl("moe.alt", 90));
+  auto reg = execution::Registry::Create(std::move(impls));
+  ASSERT_TRUE(reg.has_value());
+
+  const std::vector<AutotuneShapeCandidate> shapes{
+      AutotuneShapeCandidate{
+          .op = ir::Primitive(ir::Op::kMatMulId),
+          .weight_encoding = format::Encoding::kF16,
+          .input_encoding = format::Encoding::kF32,
+          .output_encoding = format::Encoding::kF32,
+          .k = 64,
+          .n = 64,
+          .experts = 8,
+          .active_experts = 2,
+      },
+  };
+  constexpr std::uint64_t kRows = 4;
+  constexpr std::uint64_t kExpectedIdsBytes = 2U * kRows * sizeof(std::int32_t);
+
+  struct DummyLaunch final : public kernels::StepLaunch {
+    std::expected<std::unique_ptr<kernels::Recorded>, kernels::StepFailure> Capture(
+        providers::NativeStream,
+        const std::function<std::expected<void, kernels::StepFailure>()>&) override {
+      return std::unexpected(kernels::StepFailure{.detail = "unused"});
+    }
+    std::expected<void, kernels::StepFailure> Launch(providers::NativeStream,
+                                                     const kernels::Recorded&) override {
+      return {};
+    }
+  };
+  struct DummyProgram final : public kernels::StepProgram {
+    std::uint64_t scratch_bytes() const override { return 0; }
+    std::uint64_t host_bytes() const override { return 0; }
+    std::uint64_t launches() const override { return 1; }
+    std::span<const kernels::InputSlot> inputs() const override { return {}; }
+    std::span<const kernels::OutputSlot> outputs() const override { return {}; }
+    std::span<const kernels::TensorUse> tensors() const override { return {}; }
+    std::expected<void, kernels::StepFailure> Bind(kernels::StepLaunch&) override { return {}; }
+    std::expected<void, kernels::StepFailure> Run(kernels::StepLaunch&,
+                                                  providers::NativeStream) const override {
+      return {};
+    }
+  };
+  struct DummyBackend final : public kernels::DeviceBackend {
+    const execution::Registry& reg_ref;
+    planner::DeviceFacts dev_facts;
+    DummyBackend(const execution::Registry& r, planner::DeviceFacts d)
+        : reg_ref(r), dev_facts(std::move(d)) {}
+    std::uint64_t library_workspace_bytes() const override { return 4096; }
+    std::uint64_t persistent_bytes() const override { return 0; }
+    std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t) override { return 0; }
+    const execution::Registry& registry() const override { return reg_ref; }
+    const planner::DeviceFacts& device() const override { return dev_facts; }
+    kernels::StepBackend Backend() override {
+      kernels::StepBackend sb{};
+      sb.lower = [](const kernels::LowerInput&)
+          -> std::expected<std::unique_ptr<kernels::StepProgram>, std::string> {
+        return std::make_unique<DummyProgram>();
+      };
+      return sb;
+    }
+    std::expected<void, std::string> FundConstruction(std::function<bool(std::uint64_t)>,
+                                                      std::function<void(std::uint64_t)>) override {
+      return {};
+    }
+    std::expected<void, std::string> Declare(std::span<const execution::TunedShape>,
+                                             std::function<bool(std::uint64_t)>,
+                                             std::function<void(std::uint64_t)>,
+                                             kernels::DeclaredDefaults) override {
+      return {};
+    }
+    std::expected<void, std::string> BindWorkspaces(std::span<const std::uint64_t>) override {
+      return {};
+    }
+    void ReleaseWorkspaces() override {}
+    std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> Launch(providers::AddressRange,
+                                                                            bool) override {
+      return std::make_unique<DummyLaunch>();
+    }
+  };
+  struct TrackingExecution final : public providers::DeviceExecution {
+    providers::DeviceExecution& inner;
+    int fail_record_from = 0;  // 0 = never fail
+    int record_calls = 0;
+    int completed_fences = 0;
+
+    TrackingExecution(providers::DeviceExecution& e, int fail_from)
+        : inner(e), fail_record_from(fail_from) {}
+
+    std::expected<providers::StreamId, providers::Failure> CreateStream(
+        providers::StreamPriority priority) override {
+      return inner.CreateStream(priority);
+    }
+    std::expected<void, providers::Failure> DestroyStream(providers::StreamId s) override {
+      return inner.DestroyStream(s);
+    }
+    std::expected<void, providers::Failure> Copy(providers::StreamId s, std::uint64_t dst,
+                                                 std::uint64_t src, base::Bytes sz) override {
+      return inner.Copy(s, dst, src, sz);
+    }
+    std::expected<void, providers::Failure> Zero(providers::StreamId s, std::uint64_t dst,
+                                                 base::Bytes sz) override {
+      return inner.Zero(s, dst, sz);
+    }
+    std::expected<providers::NativeStream, providers::Failure> Submission(
+        providers::StreamId s) override {
+      return inner.Submission(s);
+    }
+    std::expected<void, providers::Failure> Wait(providers::StreamId s,
+                                                 providers::FenceId f) override {
+      return inner.Wait(s, f);
+    }
+    std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId s) override {
+      ++record_calls;
+      if (fail_record_from > 0 && record_calls >= fail_record_from) {
+        return std::unexpected(providers::Failure{
+            .error = providers::ProviderError::kUnknown,
+            .detail = "injected Record failure after queued CopyAsync"});
+      }
+      return inner.Record(s);
+    }
+    std::expected<providers::FenceState, providers::Failure> Query(providers::FenceId f) override {
+      auto state = inner.Query(f);
+      if (state && *state == providers::FenceState::kComplete) {
+        ++completed_fences;
+      }
+      return state;
+    }
+    std::expected<void, providers::Failure> Release(providers::FenceId f) override {
+      return inner.Release(f);
+    }
+  };
+  struct CopyFailureReset {
+    ~CopyFailureReset() { providers::fake::ClearCopyFailure(); }
+  };
+
+  const planner::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+  const planner::Policy policy{};
+  const StartupAutotuneConfig cfg{
+      .enabled = true,
+      .options = {.warmup_runs = 1, .timed_runs = 1, .rows_to_tune = {kRows}},
+  };
+
+  // Case A: CopyAsync queues copy then returns error on 2nd candidate; cleanup fence succeeds.
+  // Both host_ids and VMM backing must stay alive until the fence completes.
+  {
+    CopyFailureReset reset;
+    providers::fake::FailNextCopy(providers::CopyKind::kHostToDevice, kExpectedIdsBytes,
+                                  /*queue_first=*/true, /*matches_before=*/1);
+    auto dev = providers::OpenDevice(0);
+    ASSERT_TRUE(dev.has_value());
+    TrackingExecution exec(*dev->execution, /*fail_from=*/0);
+    auto stream = exec.CreateStream(providers::StreamPriority{});
+    ASSERT_TRUE(stream.has_value());
+
+    std::uint64_t charged = 0;
+    int fences_at_second_ids_release = -1;
+    int fences_at_second_ids_charge = -1;
+    int ids_charge_count = 0;
+    int ids_release_count = 0;
+    auto res = RunBackendStartupAutotune(
+        cfg, device, *reg, policy, shapes, *dev->memory, 0, exec, *stream,
+        [&]() -> std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string> {
+          return std::make_unique<DummyBackend>(*reg, device);
+        },
+        [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+        [&](std::uint64_t bytes) {
+          charged += bytes;
+          if (bytes == kExpectedIdsBytes) {
+            ++ids_charge_count;
+            if (ids_charge_count == 2) {
+              fences_at_second_ids_charge = exec.completed_fences;
+            }
+          }
+          return true;
+        },
+        [&](std::uint64_t bytes) {
+          ASSERT_GE(charged, bytes);
+          charged -= bytes;
+          if (bytes == kExpectedIdsBytes) {
+            ++ids_release_count;
+            if (ids_release_count == 2) {
+              fences_at_second_ids_release = exec.completed_fences;
+            }
+          }
+        });
+
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_EQ(res->candidates_succeeded, 1U);
+    EXPECT_NE(res->last_error.find("CopyAsync"), std::string::npos) << res->last_error;
+    EXPECT_EQ(ids_charge_count, 2);
+    EXPECT_EQ(ids_release_count, 2);
+    // A fence must have completed between charging and releasing the 2nd candidate's host_ids.
+    EXPECT_GT(fences_at_second_ids_release, fences_at_second_ids_charge);
+    EXPECT_EQ(charged, 0U);
+    EXPECT_EQ(dev->memory->reservations(), 0U);
+    EXPECT_EQ(dev->memory->backings(), 0U);
+    EXPECT_TRUE(exec.DestroyStream(*stream).has_value());
+  }
+
+  // Case B: CopyAsync queues copy then returns error on 2nd candidate; cleanup fence fails.
+  // Returns fatal error and pins both host_ids (+ charge) and VMM backing (+ charge).
+  {
+    CopyFailureReset reset;
+    providers::fake::FailNextCopy(providers::CopyKind::kHostToDevice, kExpectedIdsBytes,
+                                  /*queue_first=*/true, /*matches_before=*/1);
+    auto dev = providers::OpenDevice(0);
+    ASSERT_TRUE(dev.has_value());
+    // Record calls before 2nd candidate's CopyAsync:
+    // 1: initial FillAsync, 2: cand1 CopyAsync, 3: cand1 warmup, 4: cand1 timed.
+    // Call 5 is the cleanup fence after cand2's failed CopyAsync -> fail from 5 onward.
+    TrackingExecution exec(*dev->execution, /*fail_from=*/5);
+    auto stream = exec.CreateStream(providers::StreamPriority{});
+    ASSERT_TRUE(stream.has_value());
+
+    std::uint64_t vmm_pool_bytes = 0;
+    std::uint64_t charged = 0;
+    const std::size_t retained_before = base::ProcessRetained();
+    auto res = RunBackendStartupAutotune(
+        cfg, device, *reg, policy, shapes, *dev->memory, 0, exec, *stream,
+        [&]() -> std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string> {
+          return std::make_unique<DummyBackend>(*reg, device);
+        },
+        [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+        [&](std::uint64_t bytes) {
+          if (vmm_pool_bytes == 0) vmm_pool_bytes = bytes;
+          charged += bytes;
+          return true;
+        },
+        [&](std::uint64_t bytes) {
+          ASSERT_GE(charged, bytes);
+          charged -= bytes;
+        });
+
+    ASSERT_FALSE(res.has_value());
+    EXPECT_NE(res.error().find("autotune fatal stream fence failure"), std::string::npos)
+        << res.error();
+    EXPECT_EQ(charged, vmm_pool_bytes + kExpectedIdsBytes);
+    EXPECT_EQ(dev->memory->reservations(), 1U);
+    EXPECT_EQ(dev->memory->backings(), 1U);
+    EXPECT_GT(base::ProcessRetained(), retained_before);
+  }
+}
+
+TEST(KernelAutotuneTest, BackendStartupAutotuneInitialFillAsyncQueuedErrorFencesOrRetains) {
+  const auto reg = MakeTestMatMulRegistry();
+  const planner::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+  const planner::Policy policy{};
+  const std::vector<AutotuneShapeCandidate> shapes{
+      AutotuneShapeCandidate{
+          .op = ir::Primitive(ir::Op::kMatMul),
+          .weight_encoding = format::Encoding::kF16,
+          .input_encoding = format::Encoding::kF32,
+          .output_encoding = format::Encoding::kF32,
+          .k = 64,
+          .n = 64,
+      },
+  };
+  const StartupAutotuneConfig cfg{
+      .enabled = true,
+      .options = {.warmup_runs = 1, .timed_runs = 1, .rows_to_tune = {1}},
+  };
+
+  struct DummyLaunch final : public kernels::StepLaunch {
+    std::expected<std::unique_ptr<kernels::Recorded>, kernels::StepFailure> Capture(
+        providers::NativeStream,
+        const std::function<std::expected<void, kernels::StepFailure>()>&) override {
+      return std::unexpected(kernels::StepFailure{.detail = "unused"});
+    }
+    std::expected<void, kernels::StepFailure> Launch(providers::NativeStream,
+                                                     const kernels::Recorded&) override {
+      return {};
+    }
+  };
+  struct DummyBackend final : public kernels::DeviceBackend {
+    const execution::Registry& reg_ref;
+    planner::DeviceFacts dev_facts;
+    DummyBackend(const execution::Registry& r, planner::DeviceFacts d)
+        : reg_ref(r), dev_facts(std::move(d)) {}
+    std::uint64_t library_workspace_bytes() const override { return 4096; }
+    std::uint64_t persistent_bytes() const override { return 0; }
+    std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t) override { return 0; }
+    const execution::Registry& registry() const override { return reg_ref; }
+    const planner::DeviceFacts& device() const override { return dev_facts; }
+    kernels::StepBackend Backend() override { return {}; }
+    std::expected<void, std::string> FundConstruction(std::function<bool(std::uint64_t)>,
+                                                      std::function<void(std::uint64_t)>) override {
+      return {};
+    }
+    std::expected<void, std::string> Declare(std::span<const execution::TunedShape>,
+                                             std::function<bool(std::uint64_t)>,
+                                             std::function<void(std::uint64_t)>,
+                                             kernels::DeclaredDefaults) override {
+      return {};
+    }
+    std::expected<void, std::string> BindWorkspaces(std::span<const std::uint64_t>) override {
+      return {};
+    }
+    void ReleaseWorkspaces() override {}
+    std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> Launch(providers::AddressRange,
+                                                                            bool) override {
+      return std::make_unique<DummyLaunch>();
+    }
+  };
+  struct TrackingExecution final : public providers::DeviceExecution {
+    providers::DeviceExecution& inner;
+    bool fail_record = false;
+    int record_calls = 0;
+    int completed_fences = 0;
+
+    TrackingExecution(providers::DeviceExecution& e, bool fr) : inner(e), fail_record(fr) {}
+
+    std::expected<providers::StreamId, providers::Failure> CreateStream(
+        providers::StreamPriority priority) override {
+      return inner.CreateStream(priority);
+    }
+    std::expected<void, providers::Failure> DestroyStream(providers::StreamId s) override {
+      return inner.DestroyStream(s);
+    }
+    std::expected<void, providers::Failure> Copy(providers::StreamId s, std::uint64_t dst,
+                                                 std::uint64_t src, base::Bytes sz) override {
+      return inner.Copy(s, dst, src, sz);
+    }
+    std::expected<void, providers::Failure> Zero(providers::StreamId s, std::uint64_t dst,
+                                                 base::Bytes sz) override {
+      return inner.Zero(s, dst, sz);
+    }
+    std::expected<providers::NativeStream, providers::Failure> Submission(
+        providers::StreamId s) override {
+      return inner.Submission(s);
+    }
+    std::expected<void, providers::Failure> Wait(providers::StreamId s,
+                                                 providers::FenceId f) override {
+      return inner.Wait(s, f);
+    }
+    std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId s) override {
+      ++record_calls;
+      if (fail_record) {
+        return std::unexpected(providers::Failure{
+            .error = providers::ProviderError::kUnknown,
+            .detail = "injected Record failure after queued FillAsync"});
+      }
+      return inner.Record(s);
+    }
+    std::expected<providers::FenceState, providers::Failure> Query(providers::FenceId f) override {
+      auto state = inner.Query(f);
+      if (state && *state == providers::FenceState::kComplete) {
+        ++completed_fences;
+      }
+      return state;
+    }
+    std::expected<void, providers::Failure> Release(providers::FenceId f) override {
+      return inner.Release(f);
+    }
+  };
+  struct FillFailureReset {
+    ~FillFailureReset() { providers::fake::ClearFillFailure(); }
+  };
+
+  // Case A: Initial FillAsync queues work then returns error; cleanup fence succeeds.
+  {
+    FillFailureReset reset;
+    providers::fake::FailNextFill(/*queue_first=*/true);
+    auto dev = providers::OpenDevice(0);
+    ASSERT_TRUE(dev.has_value());
+    TrackingExecution exec(*dev->execution, /*fail_record=*/false);
+    auto stream = exec.CreateStream(providers::StreamPriority{});
+    ASSERT_TRUE(stream.has_value());
+
+    std::uint64_t charged = 0;
+    int fences_at_release = 0;
+    auto res = RunBackendStartupAutotune(
+        cfg, device, reg, policy, shapes, *dev->memory, 0, exec, *stream,
+        [&]() -> std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string> {
+          return std::make_unique<DummyBackend>(reg, device);
+        },
+        [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+        [&](std::uint64_t bytes) {
+          charged += bytes;
+          return true;
+        },
+        [&](std::uint64_t bytes) {
+          fences_at_release = exec.completed_fences;
+          ASSERT_GE(charged, bytes);
+          charged -= bytes;
+        });
+
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_NE(res->last_error.find("autotune FillAsync"), std::string::npos) << res->last_error;
+    EXPECT_EQ(exec.record_calls, 1);
+    EXPECT_EQ(fences_at_release, 1);
+    EXPECT_EQ(charged, 0U);
+    EXPECT_EQ(dev->memory->reservations(), 0U);
+    EXPECT_EQ(dev->memory->backings(), 0U);
+    EXPECT_TRUE(exec.DestroyStream(*stream).has_value());
+  }
+
+  // Case B: Initial FillAsync queues work then returns error; cleanup fence fails.
+  {
+    FillFailureReset reset;
+    providers::fake::FailNextFill(/*queue_first=*/true);
+    auto dev = providers::OpenDevice(0);
+    ASSERT_TRUE(dev.has_value());
+    TrackingExecution exec(*dev->execution, /*fail_record=*/true);
+    auto stream = exec.CreateStream(providers::StreamPriority{});
+    ASSERT_TRUE(stream.has_value());
+
+    std::uint64_t vmm_pool_bytes = 0;
+    std::uint64_t charged = 0;
+    const std::size_t retained_before = base::ProcessRetained();
+    auto res = RunBackendStartupAutotune(
+        cfg, device, reg, policy, shapes, *dev->memory, 0, exec, *stream,
+        [&]() -> std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string> {
+          return std::make_unique<DummyBackend>(reg, device);
+        },
+        [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+        [&](std::uint64_t bytes) {
+          if (vmm_pool_bytes == 0) vmm_pool_bytes = bytes;
+          charged += bytes;
+          return true;
+        },
+        [&](std::uint64_t bytes) {
+          ASSERT_GE(charged, bytes);
+          charged -= bytes;
+        });
+
+    ASSERT_FALSE(res.has_value());
+    EXPECT_NE(res.error().find("autotune fatal stream fence failure"), std::string::npos)
+        << res.error();
+    EXPECT_EQ(exec.record_calls, 1);
+    EXPECT_EQ(charged, vmm_pool_bytes);
+    EXPECT_EQ(dev->memory->reservations(), 1U);
+    EXPECT_EQ(dev->memory->backings(), 1U);
+    EXPECT_GT(base::ProcessRetained(), retained_before);
+  }
+}
+
+TEST(KernelAutotuneTest, BackendStartupAutotuneTimingMarkFailurePreservesWorkspaceWork) {
+  static constexpr std::array<format::Encoding, 1> kF16 = {format::Encoding::kF16};
+  static constexpr std::array<format::Encoding, 1> kF32 = {format::Encoding::kF32};
+  static constexpr std::array<format::Layout, 1> kDense = {format::Layout::kDense};
+  static constexpr std::array<execution::OperandRule, 3> kRules = {{
+      {.operand = 0, .encodings = kF16, .layouts = kDense},
+      {.operand = 1, .encodings = kF32, .layouts = kDense},
+      {.operand = execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
+  }};
+  std::vector<execution::Implementation> impls;
+  for (int i = 0; i < 8; ++i) {
+    impls.push_back(execution::Implementation{
+        .name = "test.matmul.cand_" + std::to_string(i),
+        .operation = ir::Primitive(ir::Op::kMatMul),
+        .source = "test",
+        .revision = "rev1",
+        .build = "build1",
+        .variant = "v" + std::to_string(i),
+        .version = 1,
+        .capability = execution::Capability{
+            .op = ir::Primitive(ir::Op::kMatMul),
+            .operands = kRules,
+            .rung = execution::Rung::kNative,
+            .priority = static_cast<std::uint16_t>(100 - i),
+        },
+    });
+  }
+  auto reg = execution::Registry::Create(std::move(impls));
+  ASSERT_TRUE(reg.has_value());
+
+  const planner::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+  const planner::Policy policy{};
+  const std::vector<AutotuneShapeCandidate> shapes{
+      AutotuneShapeCandidate{
+          .op = ir::Primitive(ir::Op::kMatMul),
+          .weight_encoding = format::Encoding::kF16,
+          .input_encoding = format::Encoding::kF32,
+          .output_encoding = format::Encoding::kF32,
+          .k = 64,
+          .n = 64,
+      },
+  };
+  const StartupAutotuneConfig cfg{
+      .enabled = true,
+      .options = {.warmup_runs = 1, .timed_runs = 1, .rows_to_tune = {1}},
+  };
+
+  struct DummyLaunch final : public kernels::StepLaunch {
+    std::expected<std::unique_ptr<kernels::Recorded>, kernels::StepFailure> Capture(
+        providers::NativeStream,
+        const std::function<std::expected<void, kernels::StepFailure>()>&) override {
+      return std::unexpected(kernels::StepFailure{.detail = "unused"});
+    }
+    std::expected<void, kernels::StepFailure> Launch(providers::NativeStream,
+                                                     const kernels::Recorded&) override {
+      return {};
+    }
+  };
+  struct DummyProgram final : public kernels::StepProgram {
+    std::uint64_t scratch_bytes() const override { return 0; }
+    std::uint64_t host_bytes() const override { return 0; }
+    std::uint64_t launches() const override { return 1; }
+    std::span<const kernels::InputSlot> inputs() const override { return {}; }
+    std::span<const kernels::OutputSlot> outputs() const override { return {}; }
+    std::span<const kernels::TensorUse> tensors() const override { return {}; }
+    std::expected<void, kernels::StepFailure> Bind(kernels::StepLaunch&) override { return {}; }
+    std::expected<void, kernels::StepFailure> Run(kernels::StepLaunch&,
+                                                  providers::NativeStream) const override {
+      return {};
+    }
+  };
+  struct QueueingWorkspaceBackend final : public kernels::DeviceBackend {
+    const execution::Registry& reg_ref;
+    planner::DeviceFacts dev_facts;
+    providers::DeviceExecution& exec;
+    providers::StreamId stream;
+    QueueingWorkspaceBackend(const execution::Registry& r, planner::DeviceFacts d,
+                             providers::DeviceExecution& e, providers::StreamId s)
+        : reg_ref(r), dev_facts(std::move(d)), exec(e), stream(s) {}
+    std::uint64_t library_workspace_bytes() const override { return 4096; }
+    std::uint64_t persistent_bytes() const override { return 0; }
+    std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t) override { return 0; }
+    const execution::Registry& registry() const override { return reg_ref; }
+    const planner::DeviceFacts& device() const override { return dev_facts; }
+    kernels::StepBackend Backend() override {
+      kernels::StepBackend sb{};
+      sb.lower = [](const kernels::LowerInput&)
+          -> std::expected<std::unique_ptr<kernels::StepProgram>, std::string> {
+        return std::make_unique<DummyProgram>();
+      };
+      return sb;
+    }
+    std::expected<void, std::string> FundConstruction(std::function<bool(std::uint64_t)>,
+                                                      std::function<void(std::uint64_t)>) override {
+      return {};
+    }
+    std::expected<void, std::string> Declare(std::span<const execution::TunedShape>,
+                                             std::function<bool(std::uint64_t)>,
+                                             std::function<void(std::uint64_t)>,
+                                             kernels::DeclaredDefaults) override {
+      return {};
+    }
+    std::expected<void, std::string> BindWorkspaces(
+        std::span<const std::uint64_t> workspaces) override {
+      auto native = exec.Submission(stream);
+      if (!native) return std::unexpected(native.error().detail);
+      const auto status =
+          providers::FillAsync(*native, reinterpret_cast<void*>(workspaces[0]), 0x5A, 256);
+      if (!status.ok()) return std::unexpected(status.text());
+      return {};
+    }
+    void ReleaseWorkspaces() override {}
+    std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> Launch(providers::AddressRange,
+                                                                            bool) override {
+      return std::make_unique<DummyLaunch>();
+    }
+  };
+  struct TrackingExecution final : public providers::DeviceExecution {
+    providers::DeviceExecution& inner;
+    int fail_record_from = 0;
+    int record_calls = 0;
+    int completed_fences = 0;
+
+    TrackingExecution(providers::DeviceExecution& e, int fail_from)
+        : inner(e), fail_record_from(fail_from) {}
+
+    std::expected<providers::StreamId, providers::Failure> CreateStream(
+        providers::StreamPriority priority) override {
+      return inner.CreateStream(priority);
+    }
+    std::expected<void, providers::Failure> DestroyStream(providers::StreamId s) override {
+      return inner.DestroyStream(s);
+    }
+    std::expected<void, providers::Failure> Copy(providers::StreamId s, std::uint64_t dst,
+                                                 std::uint64_t src, base::Bytes sz) override {
+      return inner.Copy(s, dst, src, sz);
+    }
+    std::expected<void, providers::Failure> Zero(providers::StreamId s, std::uint64_t dst,
+                                                 base::Bytes sz) override {
+      return inner.Zero(s, dst, sz);
+    }
+    std::expected<providers::NativeStream, providers::Failure> Submission(
+        providers::StreamId s) override {
+      return inner.Submission(s);
+    }
+    std::expected<void, providers::Failure> Wait(providers::StreamId s,
+                                                 providers::FenceId f) override {
+      return inner.Wait(s, f);
+    }
+    std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId s) override {
+      ++record_calls;
+      if (fail_record_from > 0 && record_calls >= fail_record_from) {
+        return std::unexpected(providers::Failure{
+            .error = providers::ProviderError::kUnknown,
+            .detail = "injected Record failure on final workspace drain"});
+      }
+      return inner.Record(s);
+    }
+    std::expected<providers::FenceState, providers::Failure> Query(providers::FenceId f) override {
+      auto state = inner.Query(f);
+      if (state && *state == providers::FenceState::kComplete) {
+        ++completed_fences;
+      }
+      return state;
+    }
+    std::expected<void, providers::Failure> Release(providers::FenceId f) override {
+      return inner.Release(f);
+    }
+  };
+  struct TimingMarkFailureReset {
+    ~TimingMarkFailureReset() { providers::fake::ClearTimingMarkFailure(); }
+  };
+
+  // Case A: CreateTimingMark fails across all 8 dense candidates after BindWorkspaces queued
+  // work on the stream; finalize_and_drain must fence before releasing VMM backing.
+  {
+    TimingMarkFailureReset reset;
+    providers::fake::FailNextTimingMarkCreation(8);
+    auto dev = providers::OpenDevice(0);
+    ASSERT_TRUE(dev.has_value());
+    TrackingExecution exec(*dev->execution, /*fail_from=*/0);
+    auto stream = exec.CreateStream(providers::StreamPriority{});
+    ASSERT_TRUE(stream.has_value());
+
+    std::uint64_t charged = 0;
+    int fences_at_release = 0;
+    auto res = RunBackendStartupAutotune(
+        cfg, device, *reg, policy, shapes, *dev->memory, 0, exec, *stream,
+        [&]() -> std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string> {
+          return std::make_unique<QueueingWorkspaceBackend>(*reg, device, exec, *stream);
+        },
+        [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+        [&](std::uint64_t bytes) {
+          charged += bytes;
+          return true;
+        },
+        [&](std::uint64_t bytes) {
+          fences_at_release = exec.completed_fences;
+          ASSERT_GE(charged, bytes);
+          charged -= bytes;
+        });
+
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_EQ(res->candidates_succeeded, 0U);
+    EXPECT_NE(res->last_error.find("CreateTimingMark"), std::string::npos) << res->last_error;
+    // 1 fence for initial FillAsync + 1 fence in finalize_and_drain for BindWorkspaces work.
+    EXPECT_EQ(exec.record_calls, 2);
+    EXPECT_EQ(fences_at_release, 2);
+    EXPECT_EQ(charged, 0U);
+    EXPECT_EQ(dev->memory->reservations(), 0U);
+    EXPECT_EQ(dev->memory->backings(), 0U);
+    EXPECT_TRUE(exec.DestroyStream(*stream).has_value());
+  }
+
+  // Case B: Same 8 CreateTimingMark failures, but final drain fence fails -> fatal error,
+  // VMM backing and budget charge remain pinned.
+  {
+    TimingMarkFailureReset reset;
+    providers::fake::FailNextTimingMarkCreation(8);
+    auto dev = providers::OpenDevice(0);
+    ASSERT_TRUE(dev.has_value());
+    TrackingExecution exec(*dev->execution, /*fail_from=*/2);
+    auto stream = exec.CreateStream(providers::StreamPriority{});
+    ASSERT_TRUE(stream.has_value());
+
+    std::uint64_t vmm_pool_bytes = 0;
+    std::uint64_t charged = 0;
+    const std::size_t retained_before = base::ProcessRetained();
+    auto res = RunBackendStartupAutotune(
+        cfg, device, *reg, policy, shapes, *dev->memory, 0, exec, *stream,
+        [&]() -> std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string> {
+          return std::make_unique<QueueingWorkspaceBackend>(*reg, device, exec, *stream);
+        },
+        [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+        [&](std::uint64_t bytes) {
+          if (vmm_pool_bytes == 0) vmm_pool_bytes = bytes;
+          charged += bytes;
+          return true;
+        },
+        [&](std::uint64_t bytes) {
+          ASSERT_GE(charged, bytes);
+          charged -= bytes;
+        });
+
+    ASSERT_FALSE(res.has_value());
+    EXPECT_NE(res.error().find("autotune fatal stream fence failure"), std::string::npos)
+        << res.error();
+    EXPECT_EQ(exec.record_calls, 2);
+    EXPECT_EQ(charged, vmm_pool_bytes);
+    EXPECT_EQ(dev->memory->reservations(), 1U);
+    EXPECT_EQ(dev->memory->backings(), 1U);
+    EXPECT_GT(base::ProcessRetained(), retained_before);
+  }
+}
+
+TEST(KernelAutotuneTest, TimeOnDeviceStreamRetainsInFlightTimingMarksOnFenceFailure) {
+  struct FailAllRecordExecution final : public providers::DeviceExecution {
+    providers::DeviceExecution& inner;
+    int record_calls = 0;
+
+    explicit FailAllRecordExecution(providers::DeviceExecution& e) : inner(e) {}
+
+    std::expected<providers::StreamId, providers::Failure> CreateStream(
+        providers::StreamPriority priority) override {
+      return inner.CreateStream(priority);
+    }
+    std::expected<void, providers::Failure> DestroyStream(providers::StreamId s) override {
+      return inner.DestroyStream(s);
+    }
+    std::expected<void, providers::Failure> Copy(providers::StreamId s, std::uint64_t dst,
+                                                 std::uint64_t src, base::Bytes sz) override {
+      return inner.Copy(s, dst, src, sz);
+    }
+    std::expected<void, providers::Failure> Zero(providers::StreamId s, std::uint64_t dst,
+                                                 base::Bytes sz) override {
+      return inner.Zero(s, dst, sz);
+    }
+    std::expected<providers::NativeStream, providers::Failure> Submission(
+        providers::StreamId s) override {
+      return inner.Submission(s);
+    }
+    std::expected<void, providers::Failure> Wait(providers::StreamId s,
+                                                 providers::FenceId f) override {
+      return inner.Wait(s, f);
+    }
+    std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId) override {
+      ++record_calls;
+      return std::unexpected(providers::Failure{
+          .error = providers::ProviderError::kUnknown,
+          .detail = "permanent Record failure after RecordTimingMark"});
+    }
+    std::expected<providers::FenceState, providers::Failure> Query(providers::FenceId f) override {
+      return inner.Query(f);
+    }
+    std::expected<void, providers::Failure> Release(providers::FenceId f) override {
+      return inner.Release(f);
+    }
+  };
+
+  auto dev = providers::OpenDevice(0);
+  ASSERT_TRUE(dev.has_value());
+  FailAllRecordExecution exec(*dev->execution);
+  auto stream = exec.CreateStream(providers::StreamPriority{});
+  ASSERT_TRUE(stream.has_value());
+
+  const std::size_t retained_before = base::ProcessRetained();
+  auto timed = TimeOnDeviceStream(
+      exec, *stream, /*warmup_runs=*/0, /*timed_runs=*/1,
+      [](providers::NativeStream) -> std::expected<void, std::string> { return {}; });
+  ASSERT_FALSE(timed.has_value());
+  // Both timed-run loop and PendingSyncGuard attempted Record because unfenced_work stayed true.
+  EXPECT_EQ(exec.record_calls, 2);
+  // Both begin and end TimingMarks must be retained (not destroyed) while still queued on stream.
+  EXPECT_GE(base::ProcessRetained(), retained_before + 2U);
+
+  // Drain the underlying fake stream directly: the queued RecordTimingMark callbacks write to
+  // the retained Mark objects. Under ASan this catches any UAF if MarkGuard destroyed them.
+  auto drain_fence = dev->execution->Record(*stream);
+  ASSERT_TRUE(drain_fence.has_value());
+  auto state = dev->execution->Query(*drain_fence);
+  ASSERT_TRUE(state.has_value());
+  EXPECT_EQ(*state, providers::FenceState::kComplete);
+  ASSERT_TRUE(dev->execution->Release(*drain_fence).has_value());
+  EXPECT_TRUE(dev->execution->DestroyStream(*stream).has_value());
+}
+
+TEST(KernelAutotuneTest, BackendStartupAutotuneRetainsInFlightProgramAndSkipsSubsequentBind) {
+  const auto reg = MakeTestMatMulRegistry();
+  const planner::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+  const planner::Policy policy{};
+  const std::vector<AutotuneShapeCandidate> shapes{
+      AutotuneShapeCandidate{
+          .op = ir::Primitive(ir::Op::kMatMul),
+          .weight_encoding = format::Encoding::kF16,
+          .input_encoding = format::Encoding::kF32,
+          .output_encoding = format::Encoding::kF32,
+          .k = 64,
+          .n = 64,
+      },
+  };
+  const StartupAutotuneConfig cfg{
+      .enabled = true,
+      .options = {.warmup_runs = 0, .timed_runs = 1, .rows_to_tune = {1}},
+  };
+
+  struct DummyLaunch final : public kernels::StepLaunch {
+    std::expected<std::unique_ptr<kernels::Recorded>, kernels::StepFailure> Capture(
+        providers::NativeStream,
+        const std::function<std::expected<void, kernels::StepFailure>()>&) override {
+      return std::unexpected(kernels::StepFailure{.detail = "unused"});
+    }
+    std::expected<void, kernels::StepFailure> Launch(providers::NativeStream,
+                                                     const kernels::Recorded&) override {
+      return {};
+    }
+  };
+  struct AsyncHostReadingProgram final : public kernels::StepProgram {
+    int& bind_calls;
+    int& destroyed_count;
+    std::uint64_t dst_addr;
+    std::vector<std::uint8_t> payload;
+
+    AsyncHostReadingProgram(int& bc, int& dc, std::uint64_t dst)
+        : bind_calls(bc), destroyed_count(dc), dst_addr(dst), payload(256, 0xAB) {}
+    ~AsyncHostReadingProgram() override { ++destroyed_count; }
+
+    std::uint64_t scratch_bytes() const override { return 0; }
+    std::uint64_t host_bytes() const override { return 0; }
+    std::uint64_t launches() const override { return 1; }
+    std::span<const kernels::InputSlot> inputs() const override { return {}; }
+    std::span<const kernels::OutputSlot> outputs() const override { return {}; }
+    std::span<const kernels::TensorUse> tensors() const override { return {}; }
+    std::expected<void, kernels::StepFailure> Bind(kernels::StepLaunch&) override {
+      ++bind_calls;
+      return {};
+    }
+    std::expected<void, kernels::StepFailure> Run(
+        kernels::StepLaunch&, providers::NativeStream native_stream) const override {
+      // Queue a host-to-device copy reading this StepProgram's member buffer.
+      // If the StepProgram were destroyed before the stream completes, draining
+      // the stream would trigger a heap-use-after-free under ASan.
+      const auto st = providers::CopyAsync(native_stream, reinterpret_cast<void*>(dst_addr),
+                                           payload.data(), payload.size(),
+                                           providers::CopyKind::kHostToDevice);
+      if (!st.ok()) {
+        return std::unexpected(kernels::StepFailure{.detail = st.text()});
+      }
+      return {};
+    }
+  };
+  struct TrackingBackend final : public kernels::DeviceBackend {
+    const execution::Registry& reg_ref;
+    planner::DeviceFacts dev_facts;
+    int& lower_calls;
+    int& bind_calls;
+    int& destroyed_count;
+    TrackingBackend(const execution::Registry& r, planner::DeviceFacts d, int& lc, int& bc, int& dc)
+        : reg_ref(r),
+          dev_facts(std::move(d)),
+          lower_calls(lc),
+          bind_calls(bc),
+          destroyed_count(dc) {}
+    std::uint64_t library_workspace_bytes() const override { return 4096; }
+    std::uint64_t persistent_bytes() const override { return 0; }
+    std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t) override { return 0; }
+    const execution::Registry& registry() const override { return reg_ref; }
+    const planner::DeviceFacts& device() const override { return dev_facts; }
+    kernels::StepBackend Backend() override {
+      kernels::StepBackend sb{};
+      sb.lower = [this](const kernels::LowerInput& in)
+          -> std::expected<std::unique_ptr<kernels::StepProgram>, std::string> {
+        ++lower_calls;
+        return std::make_unique<AsyncHostReadingProgram>(bind_calls, destroyed_count,
+                                                         in.addresses.activations);
+      };
+      return sb;
+    }
+    std::expected<void, std::string> FundConstruction(std::function<bool(std::uint64_t)>,
+                                                      std::function<void(std::uint64_t)>) override {
+      return {};
+    }
+    std::expected<void, std::string> Declare(std::span<const execution::TunedShape>,
+                                             std::function<bool(std::uint64_t)>,
+                                             std::function<void(std::uint64_t)>,
+                                             kernels::DeclaredDefaults) override {
+      return {};
+    }
+    std::expected<void, std::string> BindWorkspaces(std::span<const std::uint64_t>) override {
+      return {};
+    }
+    void ReleaseWorkspaces() override {}
+    std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> Launch(providers::AddressRange,
+                                                                            bool) override {
+      return std::make_unique<DummyLaunch>();
+    }
+  };
+  struct FailRecordFromSecondExecution final : public providers::DeviceExecution {
+    providers::DeviceExecution& inner;
+    int record_calls = 0;
+
+    explicit FailRecordFromSecondExecution(providers::DeviceExecution& e) : inner(e) {}
+
+    std::expected<providers::StreamId, providers::Failure> CreateStream(
+        providers::StreamPriority priority) override {
+      return inner.CreateStream(priority);
+    }
+    std::expected<void, providers::Failure> DestroyStream(providers::StreamId s) override {
+      return inner.DestroyStream(s);
+    }
+    std::expected<void, providers::Failure> Copy(providers::StreamId s, std::uint64_t dst,
+                                                 std::uint64_t src, base::Bytes sz) override {
+      return inner.Copy(s, dst, src, sz);
+    }
+    std::expected<void, providers::Failure> Zero(providers::StreamId s, std::uint64_t dst,
+                                                 base::Bytes sz) override {
+      return inner.Zero(s, dst, sz);
+    }
+    std::expected<providers::NativeStream, providers::Failure> Submission(
+        providers::StreamId s) override {
+      return inner.Submission(s);
+    }
+    std::expected<void, providers::Failure> Wait(providers::StreamId s,
+                                                 providers::FenceId f) override {
+      return inner.Wait(s, f);
+    }
+    std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId s) override {
+      ++record_calls;
+      // Call 1: initial FillAsync (succeeds). Call 2+: candidate 0 timed fence (fails).
+      if (record_calls >= 2) {
+        return std::unexpected(providers::Failure{
+            .error = providers::ProviderError::kUnknown,
+            .detail = "injected Record failure on candidate 0"});
+      }
+      return inner.Record(s);
+    }
+    std::expected<providers::FenceState, providers::Failure> Query(providers::FenceId f) override {
+      return inner.Query(f);
+    }
+    std::expected<void, providers::Failure> Release(providers::FenceId f) override {
+      return inner.Release(f);
+    }
+  };
+
+  auto dev = providers::OpenDevice(0);
+  ASSERT_TRUE(dev.has_value());
+  FailRecordFromSecondExecution exec(*dev->execution);
+  auto stream = exec.CreateStream(providers::StreamPriority{});
+  ASSERT_TRUE(stream.has_value());
+
+  int lower_calls = 0;
+  int bind_calls = 0;
+  int destroyed_count = 0;
+  std::uint64_t charged = 0;
+  auto res = RunBackendStartupAutotune(
+      cfg, device, reg, policy, shapes, *dev->memory, 0, exec, *stream,
+      [&]() -> std::expected<std::unique_ptr<kernels::DeviceBackend>, std::string> {
+        return std::make_unique<TrackingBackend>(reg, device, lower_calls, bind_calls,
+                                                 destroyed_count);
+      },
+      [](std::uint64_t) { return true; }, [](std::uint64_t) {},
+      [&](std::uint64_t bytes) {
+        charged += bytes;
+        return true;
+      },
+      [&](std::uint64_t bytes) {
+        ASSERT_GE(charged, bytes);
+        charged -= bytes;
+      });
+
+  ASSERT_FALSE(res.has_value());
+  EXPECT_NE(res.error().find("autotune fatal stream fence failure"), std::string::npos)
+      << res.error();
+  // Candidate 2 must never lower or rebind *step_launch after candidate 1's fence failed.
+  EXPECT_EQ(lower_calls, 1);
+  EXPECT_EQ(bind_calls, 1);
+  // In-flight StepProgram must be retained, not destroyed.
+  EXPECT_EQ(destroyed_count, 0);
+  EXPECT_GT(charged, 0U);
+  EXPECT_EQ(dev->memory->reservations(), 1U);
+  EXPECT_EQ(dev->memory->backings(), 1U);
+
+  // Drain the underlying fake stream directly: the queued CopyAsync reads Program::payload
+  // into the retained VMM activation buffer. Under ASan this proves both ends stayed alive.
+  auto drain_fence = dev->execution->Record(*stream);
+  ASSERT_TRUE(drain_fence.has_value());
+  auto state = dev->execution->Query(*drain_fence);
+  ASSERT_TRUE(state.has_value());
+  EXPECT_EQ(*state, providers::FenceState::kComplete);
+  ASSERT_TRUE(dev->execution->Release(*drain_fence).has_value());
+  EXPECT_TRUE(dev->execution->DestroyStream(*stream).has_value());
+}
+
+TEST(KernelAutotuneTest, UnfencedWorkTracksRetryAndAvoidsDuplicateFences) {
+  struct SelectiveFaultExecution final : public providers::DeviceExecution {
+    providers::DeviceExecution& inner;
+    int fail_record_call = 0;
+    int fail_query_call = 0;
+    int record_calls = 0;
+    int query_calls = 0;
+
+    SelectiveFaultExecution(providers::DeviceExecution& e, int fr, int fq)
+        : inner(e), fail_record_call(fr), fail_query_call(fq) {}
+
+    std::expected<providers::StreamId, providers::Failure> CreateStream(
+        providers::StreamPriority priority) override {
+      return inner.CreateStream(priority);
+    }
+    std::expected<void, providers::Failure> DestroyStream(providers::StreamId s) override {
+      return inner.DestroyStream(s);
+    }
+    std::expected<void, providers::Failure> Copy(providers::StreamId s, std::uint64_t dst,
+                                                 std::uint64_t src, base::Bytes sz) override {
+      return inner.Copy(s, dst, src, sz);
+    }
+    std::expected<void, providers::Failure> Zero(providers::StreamId s, std::uint64_t dst,
+                                                 base::Bytes sz) override {
+      return inner.Zero(s, dst, sz);
+    }
+    std::expected<providers::NativeStream, providers::Failure> Submission(
+        providers::StreamId s) override {
+      return inner.Submission(s);
+    }
+    std::expected<void, providers::Failure> Wait(providers::StreamId s,
+                                                 providers::FenceId f) override {
+      return inner.Wait(s, f);
+    }
+    std::expected<providers::FenceId, providers::Failure> Record(providers::StreamId s) override {
+      ++record_calls;
+      if (record_calls == fail_record_call) {
+        return std::unexpected(providers::Failure{
+            .error = providers::ProviderError::kUnknown, .detail = "transient Record failure"});
+      }
+      return inner.Record(s);
+    }
+    std::expected<providers::FenceState, providers::Failure> Query(providers::FenceId f) override {
+      ++query_calls;
+      if (query_calls == fail_query_call) {
+        return std::unexpected(providers::Failure{
+            .error = providers::ProviderError::kUnknown, .detail = "transient Query failure"});
+      }
+      return inner.Query(f);
+    }
+    std::expected<void, providers::Failure> Release(providers::FenceId f) override {
+      return inner.Release(f);
+    }
+  };
+
+  // Subcase A: Transient Record failure on timed run -> unfenced_work remains true so
+  // PendingSyncGuard retries Record, drains the stream, and DestroyStream succeeds.
+  {
+    auto dev = providers::OpenDevice(0);
+    ASSERT_TRUE(dev.has_value());
+    SelectiveFaultExecution exec(*dev->execution, /*fail_record_call=*/1, /*fail_query_call=*/0);
+    auto stream = exec.CreateStream(providers::StreamPriority{});
+    ASSERT_TRUE(stream.has_value());
+
+    auto timed = TimeOnDeviceStream(
+        exec, *stream, /*warmup_runs=*/0, /*timed_runs=*/1,
+        [](providers::NativeStream) -> std::expected<void, std::string> { return {}; });
+    ASSERT_FALSE(timed.has_value());
+    EXPECT_EQ(exec.record_calls, 2);
+    EXPECT_EQ(exec.query_calls, 1);
+    EXPECT_TRUE(exec.DestroyStream(*stream).has_value());
+  }
+
+  // Subcase B: Transient Query failure on timed run -> unfenced_work was cleared when Record
+  // succeeded, so PendingSyncGuard retries Query without recording a duplicate fence.
+  {
+    auto dev = providers::OpenDevice(0);
+    ASSERT_TRUE(dev.has_value());
+    SelectiveFaultExecution exec(*dev->execution, /*fail_record_call=*/0, /*fail_query_call=*/1);
+    auto stream = exec.CreateStream(providers::StreamPriority{});
+    ASSERT_TRUE(stream.has_value());
+
+    auto timed = TimeOnDeviceStream(
+        exec, *stream, /*warmup_runs=*/0, /*timed_runs=*/1,
+        [](providers::NativeStream) -> std::expected<void, std::string> { return {}; });
+    ASSERT_FALSE(timed.has_value());
+    EXPECT_EQ(exec.record_calls, 1);
+    EXPECT_EQ(exec.query_calls, 2);
+    EXPECT_TRUE(exec.DestroyStream(*stream).has_value());
+  }
+}
+
 }  // namespace
 }  // namespace llmp::runtime

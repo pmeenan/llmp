@@ -65,6 +65,13 @@ void ConfigureFakeDevice(FakeDeviceSettings settings);
 void FailNextCopy(CopyKind kind, std::size_t bytes, bool queue_first = false,
                   std::size_t matches_before = 0);
 void ClearCopyFailure();
+// One matching runtime fill fails. With queue_first its actual fill is queued
+// before the failure, so callers must fence before releasing the destination.
+void FailNextFill(bool queue_first = false, std::size_t matches_before = 0);
+void ClearFillFailure();
+// The next `count` CreateTimingMark calls fail with kNoMemory.
+void FailNextTimingMarkCreation(std::size_t count = 1);
+void ClearTimingMarkFailure();
 // One exact-pointer free invokes this callback after physically freeing its
 // allocation. The hook is taken before the free and called without its mutex,
 // so a test can fault subsequent bookkeeping deterministically. No callback

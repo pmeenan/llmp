@@ -156,11 +156,12 @@ namespace {
 
 std::expected<void, std::string> WaitTrackedStreamFences(
     providers::DeviceExecution& execution, providers::StreamId stream,
-    std::vector<providers::FenceId>& pending_fences, bool record_new) {
-  if (record_new) {
+    std::vector<providers::FenceId>& pending_fences, bool& unfenced_work) {
+  if (unfenced_work) {
     auto fence = execution.Record(stream);
     if (!fence) return std::unexpected("Record failed: " + fence.error().detail);
     pending_fences.push_back(*fence);
+    unfenced_work = false;
   }
   while (!pending_fences.empty()) {
     const providers::FenceId fence = pending_fences.front();
@@ -187,61 +188,98 @@ std::expected<double, std::string> TimeOnDeviceStreamTracked(
     providers::DeviceExecution& execution, providers::StreamId stream, std::uint32_t warmup_runs,
     std::uint32_t timed_runs,
     const std::function<std::expected<void, std::string>(providers::NativeStream)>& launch,
-    std::vector<providers::FenceId>& pending_fences, bool* stream_idle_out) {
-  if (stream_idle_out != nullptr) *stream_idle_out = false;
+    std::vector<providers::FenceId>& pending_fences, bool& unfenced_work, bool* stream_idle_in_out,
+    bool* fence_failed_out) {
+  const bool incoming_idle = (stream_idle_in_out != nullptr)
+                                 ? (*stream_idle_in_out && !unfenced_work && pending_fences.empty())
+                                 : false;
+  if (stream_idle_in_out != nullptr) *stream_idle_in_out = incoming_idle;
+  if (fence_failed_out != nullptr) *fence_failed_out = false;
   if (!launch || timed_runs == 0) {
-    if (stream_idle_out != nullptr) *stream_idle_out = pending_fences.empty();
     return std::unexpected("TimeOnDeviceStream requires a launch callback and timed_runs > 0");
   }
   auto begin_mark = providers::CreateTimingMark();
   if (!begin_mark) {
-    if (stream_idle_out != nullptr) *stream_idle_out = pending_fences.empty();
     return std::unexpected(std::format("CreateTimingMark: {}", begin_mark.error().text()));
   }
   auto end_mark = providers::CreateTimingMark();
   if (!end_mark) {
     providers::DestroyTimingMark(*begin_mark);
-    if (stream_idle_out != nullptr) *stream_idle_out = pending_fences.empty();
     return std::unexpected(std::format("CreateTimingMark: {}", end_mark.error().text()));
   }
+
+  bool marks_recorded = false;
+  bool work_submitted_here = false;
+  bool stream_idle = incoming_idle;
+  bool fence_failed = false;
+
+  // Declared before PendingSyncGuard so ~MarkGuard() runs AFTER
+  // ~PendingSyncGuard() finishes its final drain attempt.
   struct MarkGuard {
     providers::TimingMark a;
     providers::TimingMark b;
+    const bool& recorded;
+    const bool& unfenced;
+    const std::vector<providers::FenceId>& fences;
     ~MarkGuard() {
-      providers::DestroyTimingMark(b);
-      providers::DestroyTimingMark(a);
+      if (!recorded || (!unfenced && fences.empty())) {
+        providers::DestroyTimingMark(b);
+        providers::DestroyTimingMark(a);
+      } else {
+        // Timing marks may still be referenced by queued stream work: keep
+        // them alive until process teardown rather than destroying them.
+        base::RetainForProcess(b.handle);
+        base::RetainForProcess(a.handle);
+      }
     }
-  } guard{*begin_mark, *end_mark};
+  } guard{*begin_mark, *end_mark, marks_recorded, unfenced_work, pending_fences};
 
-  bool stream_pending = false;
   struct PendingSyncGuard {
     providers::DeviceExecution& exec;
     providers::StreamId sid;
     std::vector<providers::FenceId>& fences;
-    bool& pending;
+    bool& unfenced;
+    bool& submitted_here;
+    bool& idle;
+    bool& fence_failed_ref;
     bool* idle_out;
+    bool* fence_failed_out_ptr;
     ~PendingSyncGuard() {
-      if (pending || !fences.empty()) {
-        if (WaitTrackedStreamFences(exec, sid, fences, fences.empty())) {
-          pending = false;
+      if (submitted_here || !fences.empty()) {
+        if (WaitTrackedStreamFences(exec, sid, fences, unfenced)) {
+          submitted_here = false;
+          idle = true;
+          fence_failed_ref = false;
+        } else {
+          idle = false;
+          fence_failed_ref = true;
         }
       }
       if (idle_out != nullptr) {
-        *idle_out = !pending && fences.empty();
+        *idle_out = idle && !submitted_here && !unfenced && fences.empty();
+      }
+      if (fence_failed_out_ptr != nullptr) {
+        *fence_failed_out_ptr = fence_failed_ref;
       }
     }
-  } sync_guard{execution, stream, pending_fences, stream_pending, stream_idle_out};
+  } sync_guard{execution,   stream,        pending_fences,      unfenced_work,   work_submitted_here,
+               stream_idle, fence_failed,  stream_idle_in_out,  fence_failed_out};
 
   for (std::uint32_t w = 0; w < warmup_runs; ++w) {
     auto native = execution.Submission(stream);
     if (!native) return std::unexpected("warmup Submission failed: " + native.error().detail);
-    stream_pending = true;
+    work_submitted_here = true;
+    unfenced_work = true;
+    stream_idle = false;
     auto launch_status = launch(*native);
     if (!launch_status) return std::unexpected(launch_status.error());
-    if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, true); !waited) {
+    if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, unfenced_work);
+        !waited) {
+      fence_failed = true;
       return std::unexpected(waited.error());
     }
-    stream_pending = false;
+    work_submitted_here = false;
+    stream_idle = true;
   }
 
   std::vector<double> samples;
@@ -249,21 +287,27 @@ std::expected<double, std::string> TimeOnDeviceStreamTracked(
   for (std::uint32_t r = 0; r < timed_runs; ++r) {
     auto native = execution.Submission(stream);
     if (!native) return std::unexpected("timed Submission failed: " + native.error().detail);
+    work_submitted_here = true;
+    unfenced_work = true;
+    stream_idle = false;
+    marks_recorded = true;
     const auto rec_begin = providers::RecordTimingMark(*begin_mark, *native);
     if (!rec_begin.ok()) {
       return std::unexpected(std::format("RecordTimingMark(begin): {}", rec_begin.text()));
     }
-    stream_pending = true;
     auto launch_status = launch(*native);
     if (!launch_status) return std::unexpected(launch_status.error());
     const auto rec_end = providers::RecordTimingMark(*end_mark, *native);
     if (!rec_end.ok()) {
       return std::unexpected(std::format("RecordTimingMark(end): {}", rec_end.text()));
     }
-    if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, true); !waited) {
+    if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, unfenced_work);
+        !waited) {
+      fence_failed = true;
       return std::unexpected(waited.error());
     }
-    stream_pending = false;
+    work_submitted_here = false;
+    stream_idle = true;
     auto ms = providers::ElapsedMilliseconds(*begin_mark, *end_mark);
     if (!ms) {
       return std::unexpected(std::format("ElapsedMilliseconds: {}", ms.error().text()));
@@ -281,8 +325,9 @@ std::expected<double, std::string> TimeOnDeviceStream(
     std::uint32_t timed_runs,
     const std::function<std::expected<void, std::string>(providers::NativeStream)>& launch) {
   std::vector<providers::FenceId> pending_fences;
+  bool unfenced_work = false;
   return TimeOnDeviceStreamTracked(execution, stream, warmup_runs, timed_runs, launch,
-                                   pending_fences, nullptr);
+                                   pending_fences, unfenced_work, nullptr, nullptr);
 }
 
 std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph& graph) {
@@ -1230,7 +1275,7 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
   }
   bool mapped = false;
   bool workspaces_bound = false;
-  bool stream_used = false;
+  bool unfenced_work = false;
   bool stream_proven_idle = true;
   bool fence_failed = false;
   bool prior_fence_failed = false;
@@ -1240,6 +1285,7 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     std::uint64_t charged_bytes = 0;
   };
   std::vector<PendingHostIds> pending_host_ids;
+  std::vector<std::unique_ptr<kernels::StepProgram>> pending_programs;
   std::unique_ptr<kernels::StepLaunch> step_launch;
   struct CleanupGuard {
     providers::VmmProvider& mem;
@@ -1247,6 +1293,7 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     providers::StreamId sid;
     std::vector<providers::FenceId>& fences;
     std::vector<PendingHostIds>& pending_host_ids_ref;
+    std::vector<std::unique_ptr<kernels::StepProgram>>& pending_programs_ref;
     const std::function<void(std::uint64_t)>& release_vmm_ref;
     std::unique_ptr<kernels::StepLaunch>& launch;
     std::unique_ptr<kernels::DeviceBackend>& backend;
@@ -1255,28 +1302,31 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     std::uint64_t bytes;
     bool& mapped_ref;
     bool& bound_ref;
-    bool& stream_ref;
+    bool& unfenced_work_ref;
     bool& idle_ref;
     bool& fence_failed_ref;
     bool& budget_active_ref;
     ~CleanupGuard() {
-      if ((stream_ref || !idle_ref || !fences.empty()) && !fence_failed_ref) {
-        if (WaitTrackedStreamFences(exec, sid, fences, fences.empty())) {
+      if ((unfenced_work_ref || !idle_ref || !fences.empty()) && !fence_failed_ref) {
+        if (WaitTrackedStreamFences(exec, sid, fences, unfenced_work_ref)) {
           idle_ref = true;
-          stream_ref = false;
         } else {
           fence_failed_ref = true;
         }
       }
-      if (!idle_ref || !fences.empty()) {
+      if (!idle_ref || unfenced_work_ref || !fences.empty()) {
         // Stream is not proven idle after async GPU work: keep VMM backing
-        // mapped, workspaces bound, backend/launch handles alive, pending host
-        // upload buffers alive, and budget charges pinned until device teardown
-        // so the GPU cannot DMA/read freed memory.
+        // mapped, workspaces bound, backend/launch/program handles alive,
+        // pending host upload buffers alive, and budget charges pinned until
+        // device teardown so the GPU cannot DMA/read freed memory.
         for (auto& host_buf : pending_host_ids_ref) {
           base::RetainForProcess(host_buf.data.release());
         }
         pending_host_ids_ref.clear();
+        for (auto& prog : pending_programs_ref) {
+          base::RetainForProcess(prog.release());
+        }
+        pending_programs_ref.clear();
         base::RetainForProcess(launch.release());
         base::RetainForProcess(backend.release());
         budget_active_ref = false;
@@ -1289,6 +1339,7 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
         }
       }
       pending_host_ids_ref.clear();
+      pending_programs_ref.clear();
       launch.reset();
       if (bound_ref && backend) {
         backend->ReleaseWorkspaces();
@@ -1300,9 +1351,10 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       (void)mem.Release(back);
       (void)mem.Free(res);
     }
-  } cleanup{memory,         execution,        stream,          pending_fences,  pending_host_ids,
-            release_vmm,    step_launch,      probe_backend,   *reservation,    *backing,
-            total_bytes,    mapped,           workspaces_bound, stream_used,    stream_proven_idle,
+  } cleanup{memory,         execution,         stream,        pending_fences,
+            pending_host_ids, pending_programs, release_vmm,  step_launch,
+            probe_backend,  *reservation,      *backing,      total_bytes,
+            mapped,         workspaces_bound,  unfenced_work, stream_proven_idle,
             fence_failed,   budget_guard.active};
 
   if (auto m = memory.Map(*reservation, base::Bytes(0), *backing); !m) {
@@ -1322,50 +1374,18 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
   const std::uint64_t weight_addr = pool_addr + kAutotunePoolBytes;
   const std::uint64_t act_addr = weight_addr + weight_bytes;
 
-  // Zero-fill weight and activation buffers so all quantized scales/values are finite.
-  if (auto native = execution.Submission(stream); native) {
-    const auto filled = providers::FillAsync(
-        *native, reinterpret_cast<void*>(weight_addr), 0,
-        static_cast<std::size_t>(weight_bytes + act_bytes));
-    if (!filled.ok()) {
-      return recoverable_skip(std::format("autotune FillAsync: {}", filled.text()));
-    }
-    stream_used = true;
-    stream_proven_idle = false;
-    if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, true); !waited) {
-      // Allow one recovery wait on the tracked fence before concluding the
-      // stream is unusable. If recovery succeeds, CleanupGuard releases every
-      // temporary resource cleanly and model construction continues normally.
-      if (auto retry = WaitTrackedStreamFences(execution, stream, pending_fences,
-                                               pending_fences.empty());
-          retry) {
-        stream_proven_idle = true;
-        stream_used = false;
-        return recoverable_skip("autotune FillAsync fence recovered after: " + waited.error());
-      }
-      fence_failed = true;
-      return std::unexpected("autotune fatal stream fence failure: " + waited.error());
-    }
-    stream_proven_idle = true;
-    stream_used = false;
-  } else {
-    return recoverable_skip("autotune Submission: " + native.error().detail);
-  }
-
   const auto finalize_and_drain =
       [&](std::expected<AutotuneResult, std::string> outcome)
       -> std::expected<AutotuneResult, std::string> {
-    if (stream_used || !stream_proven_idle || !pending_fences.empty()) {
-      if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences,
-                                                pending_fences.empty());
+    if (unfenced_work || !stream_proven_idle || !pending_fences.empty()) {
+      if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, unfenced_work);
           !waited) {
         fence_failed = true;
         return std::unexpected("autotune fatal stream fence failure: " + waited.error());
       }
       stream_proven_idle = true;
-      stream_used = false;
     }
-    if (!stream_proven_idle || !pending_fences.empty()) {
+    if (!stream_proven_idle || unfenced_work || !pending_fences.empty()) {
       fence_failed = true;
       return std::unexpected("autotune fatal stream fence failure: stream not proven idle");
     }
@@ -1375,11 +1395,40 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
     return outcome;
   };
 
+  // Zero-fill weight and activation buffers so all quantized scales/values are finite.
+  if (auto native = execution.Submission(stream); native) {
+    unfenced_work = true;
+    stream_proven_idle = false;
+    const auto filled = providers::FillAsync(
+        *native, reinterpret_cast<void*>(weight_addr), 0,
+        static_cast<std::size_t>(weight_bytes + act_bytes));
+    if (!filled.ok()) {
+      return finalize_and_drain(
+          recoverable_skip(std::format("autotune FillAsync: {}", filled.text())));
+    }
+    if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, unfenced_work);
+        !waited) {
+      // Allow one recovery wait on the tracked fence before concluding the
+      // stream is unusable. If recovery succeeds, CleanupGuard releases every
+      // temporary resource cleanly and model construction continues normally.
+      if (auto retry = WaitTrackedStreamFences(execution, stream, pending_fences, unfenced_work);
+          retry) {
+        stream_proven_idle = true;
+        return recoverable_skip("autotune FillAsync fence recovered after: " + waited.error());
+      }
+      fence_failed = true;
+      return std::unexpected("autotune fatal stream fence failure: " + waited.error());
+    }
+    stream_proven_idle = true;
+  } else {
+    return recoverable_skip("autotune Submission: " + native.error().detail);
+  }
+
   std::vector<std::uint64_t> workspaces{lib_ws_addr};
   if (probe_backend->persistent_bytes() != 0) {
     workspaces.push_back(pers_ws_addr);
   }
-  stream_used = true;
+  unfenced_work = true;
   stream_proven_idle = false;
   if (auto bound = probe_backend->BindWorkspaces(workspaces); !bound) {
     return finalize_and_drain(recoverable_skip("autotune BindWorkspaces: " + bound.error()));
@@ -1404,6 +1453,9 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
 
   const CandidateTimer timer = [&](std::string_view impl_name, const AutotuneShapeCandidate& shape,
                                    std::uint64_t rows) -> std::expected<double, std::string> {
+    if (prior_fence_failed) {
+      return std::unexpected("autotune stream not proven idle after prior fence failure");
+    }
     struct BoundPart {
       ir::WeightRef ref;
       format::PartRole role;
@@ -1679,10 +1731,6 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       return std::unexpected("autotune Bind failed: " + bound.error().detail);
     }
 
-    if (prior_fence_failed) {
-      return std::unexpected("autotune stream not proven idle after prior fence failure");
-    }
-
     // For MoE (kMatMulId), upload representative distinct int32_t expert IDs
     // per token so every active slot reads a distinct expert rather than
     // zero-filled expert 0.
@@ -1722,20 +1770,37 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
       }
       auto native = execution.Submission(stream);
       if (!native) return std::unexpected("autotune MoE ids Submission: " + native.error().detail);
+      unfenced_work = true;
+      stream_proven_idle = false;
       const auto copied = providers::CopyAsync(
           *native, reinterpret_cast<void*>(act_addr + *ids_offset), host_ids->data(),
           static_cast<std::size_t>(ids_bytes), providers::CopyKind::kHostToDevice);
       if (!copied.ok()) {
+        // CopyAsync may have queued work before reporting an error; fence the
+        // stream before releasing host_ids, or retain host_ids and its charge
+        // until CleanupGuard if fencing fails.
+        if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, unfenced_work);
+            waited) {
+          stream_proven_idle = true;
+        } else if (auto retry =
+                       WaitTrackedStreamFences(execution, stream, pending_fences, unfenced_work);
+                   retry) {
+          stream_proven_idle = true;
+        } else {
+          pending_host_ids.push_back(PendingHostIds{
+              .data = std::move(host_ids),
+              .charged_bytes = ids_budget_guard.active ? ids_budget_guard.bytes : 0,
+          });
+          ids_budget_guard.active = false;
+          prior_fence_failed = true;
+        }
         return std::unexpected(std::format("autotune MoE ids CopyAsync: {}", copied.text()));
       }
-      stream_used = true;
-      stream_proven_idle = false;
-      if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, true); !waited) {
-        if (auto retry = WaitTrackedStreamFences(execution, stream, pending_fences,
-                                                 pending_fences.empty());
+      if (auto waited = WaitTrackedStreamFences(execution, stream, pending_fences, unfenced_work);
+          !waited) {
+        if (auto retry = WaitTrackedStreamFences(execution, stream, pending_fences, unfenced_work);
             retry) {
           stream_proven_idle = true;
-          stream_used = false;
         } else {
           // Keep host_ids and its budget charge alive until the final fence
           // decision in CleanupGuard.
@@ -1749,13 +1814,11 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
         }
       } else {
         stream_proven_idle = true;
-        stream_used = false;
       }
     }
 
-    stream_used = true;
-    stream_proven_idle = false;
-    bool idle_after_call = false;
+    bool idle_after_call = stream_proven_idle;
+    bool timing_fence_failed = false;
     auto timed = TimeOnDeviceStreamTracked(
         execution, stream, config.options.warmup_runs, config.options.timed_runs,
         [&](providers::NativeStream native_stream) -> std::expected<void, std::string> {
@@ -1763,12 +1826,13 @@ std::expected<AutotuneResult, std::string> RunBackendStartupAutotune(
           if (!ran) return std::unexpected(ran.error().detail);
           return {};
         },
-        pending_fences, &idle_after_call);
-    if (idle_after_call) {
-      stream_proven_idle = true;
-      stream_used = false;
-    } else {
-      prior_fence_failed = true;
+        pending_fences, unfenced_work, &idle_after_call, &timing_fence_failed);
+    stream_proven_idle = idle_after_call;
+    if (!idle_after_call) {
+      pending_programs.push_back(std::move(*program));
+      if (timing_fence_failed) {
+        prior_fence_failed = true;
+      }
     }
     return timed;
   };
