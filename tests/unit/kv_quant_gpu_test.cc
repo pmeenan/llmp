@@ -2397,6 +2397,7 @@ TEST_F(KvQuantTest, PaddedPlainFp8ViewNotMisroutedToMlaScaleDecoder) {
       ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(lowered->inputs[0].device_address),
                            padded_host.data(), padded_host.size(), cudaMemcpyHostToDevice),
                 cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
       auto bound = kg::BoundGraph::Bind(*reg, lowered->plan);
       ASSERT_TRUE(bound.has_value()) << bound.error().detail;
@@ -2688,30 +2689,46 @@ TEST_F(KvQuantTest, StridedAndPermutedFp8SpanValidationAndDecode) {
   EXPECT_TRUE(selector_accepts({256, 2, 2, 1}, {1, 272, 528, 1056}));
   // 2) Packed outer-axis permutation [256, 2, 2] with nb = [1, 512, 256].
   EXPECT_TRUE(selector_accepts({256, 2, 2, 1}, {1, 512, 256, 1024}));
+  // 3) Disjoint interleaved planes via GCD fast path: [256, 3, 2], nb = [1, 512, 768].
+  EXPECT_TRUE(selector_accepts({256, 3, 2, 1}, {1, 512, 768, 2048}));
+  // 4) Disjoint interleaved planes via exact offset-sort fallback: [256, 2, 2], nb = [1, 512, 770].
+  EXPECT_TRUE(selector_accepts({256, 2, 2, 1}, {1, 512, 770, 1538}));
 
   // Negative capability selector cases (overlapping views, odd-width permuted view,
-  // and strides > INT64_MAX on both live and singleton axes):
+  // overlapping interleaved views, and strides > INT64_MAX on both live and singleton axes):
   EXPECT_FALSE(selector_accepts({256, 2, 2, 1}, {1, 272, 527, 1054}));
   EXPECT_FALSE(selector_accepts({256, 2, 2, 1}, {1, 256, 256, 512}));
   EXPECT_FALSE(selector_accepts({256, 2, 2, 1}, {1, 200, 528, 1056}));
+  EXPECT_FALSE(selector_accepts({256, 3, 2, 1}, {1, 512, 767, 2048}));
+  EXPECT_FALSE(selector_accepts({256, 4, 3, 1}, {1, 512, 768, 4096}));
   EXPECT_FALSE(selector_accepts({3, 2, 2, 1}, {1, 6, 3, 12}));
   EXPECT_FALSE(selector_accepts({256, 2, 1, 1}, {1, (1ULL << 63), 0, 0}));
   EXPECT_FALSE(selector_accepts({256, 1, 1, 1}, {1, (1ULL << 63), 0, 0}));
 
   // Direct launch validation negative cases (overlapping views):
   {
-    auto* raw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, 2048),
-                      std::vector<std::byte>(2048, std::byte{0}));
-    auto* dst = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, 256, 2, 2),
-                      std::vector<ggml_fp16_t>(1024, ggml_fp32_to_fp16(0.0F)));
-    const std::array<std::pair<std::size_t, std::size_t>, 3> bad_strides{{
-        {272, 527},
-        {256, 256},
-        {200, 528},
+    auto* raw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, 4096),
+                      std::vector<std::byte>(4096, std::byte{0}));
+    struct BadCase {
+      std::int64_t ne1;
+      std::int64_t ne2;
+      std::size_t nb1;
+      std::size_t nb2;
+    };
+    const std::array<BadCase, 5> bad_cases{{
+        {.ne1 = 2, .ne2 = 2, .nb1 = 272, .nb2 = 527},
+        {.ne1 = 2, .ne2 = 2, .nb1 = 256, .nb2 = 256},
+        {.ne1 = 2, .ne2 = 2, .nb1 = 200, .nb2 = 528},
+        {.ne1 = 3, .ne2 = 2, .nb1 = 512, .nb2 = 767},
+        {.ne1 = 4, .ne2 = 3, .nb1 = 512, .nb2 = 768},
     }};
-    for (const auto& [nb1, nb2] : bad_strides) {
-      SCOPED_TRACE(std::format("bad strides nb1={} nb2={}", nb1, nb2));
-      auto* view = ggml_view_3d(c(), raw, 256, 2, 2, nb1, nb2, 0);
+    for (const auto& bc : bad_cases) {
+      SCOPED_TRACE(std::format("bad view [256,{},{}] nb1={} nb2={}", bc.ne1, bc.ne2, bc.nb1,
+                               bc.nb2));
+      auto* dst = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, 256, bc.ne1, bc.ne2),
+                        std::vector<ggml_fp16_t>(static_cast<std::size_t>(256 * bc.ne1 * bc.ne2),
+                                                 ggml_fp32_to_fp16(0.0F)));
+      auto* view = ggml_view_3d(c(), raw, 256, bc.ne1, bc.ne2, bc.nb1, bc.nb2, 0);
       TensorArena::Bind(view, reinterpret_cast<std::uintptr_t>(raw->data));
       auto* cpy = ggml_cpy(c(), view, dst);
       TensorArena::Bind(cpy, reinterpret_cast<std::uintptr_t>(dst->data));
@@ -2719,32 +2736,52 @@ TEST_F(KvQuantTest, StridedAndPermutedFp8SpanValidationAndDecode) {
     }
   }
 
-  // Positive GPU decode + full planner/lowerer/executor tests for both valid views.
+  // Positive GPU decode + full planner/lowerer/executor tests for all valid views.
   constexpr std::array<std::uint8_t, 8> kFp8Codes{0x38, 0x3C, 0x40, 0x44, 0xB8, 0xBC, 0xC0, 0xC4};
   constexpr std::array<float, 8> kFp8Values{1.0F, 1.5F, 2.0F, 3.0F, -1.0F, -1.5F, -2.0F, -3.0F};
   struct ValidCase {
     const char* name;
+    std::uint64_t ne1;
+    std::uint64_t ne2;
     std::uint64_t nb1;
     std::uint64_t nb2;
     std::uint64_t raw_bytes;
   };
-  const std::array<ValidCase, 2> valid_cases{{
-      {.name = "tight_plane_pitch", .nb1 = 272, .nb2 = 528, .raw_bytes = 1056},
-      {.name = "outer_axis_permutation", .nb1 = 512, .nb2 = 256, .raw_bytes = 1024},
+  const std::array<ValidCase, 4> valid_cases{{
+      {.name = "tight_plane_pitch", .ne1 = 2, .ne2 = 2, .nb1 = 272, .nb2 = 528, .raw_bytes = 1056},
+      {.name = "outer_axis_permutation",
+       .ne1 = 2,
+       .ne2 = 2,
+       .nb1 = 512,
+       .nb2 = 256,
+       .raw_bytes = 1024},
+      {.name = "interleaved_gcd_planes",
+       .ne1 = 3,
+       .ne2 = 2,
+       .nb1 = 512,
+       .nb2 = 768,
+       .raw_bytes = 2048},
+      {.name = "interleaved_non_gcd_planes",
+       .ne1 = 2,
+       .ne2 = 2,
+       .nb1 = 512,
+       .nb2 = 770,
+       .raw_bytes = 1538},
   }};
 
   for (const auto& vc : valid_cases) {
     SCOPED_TRACE(vc.name);
+    const std::size_t total_elems = static_cast<std::size_t>(256 * vc.ne1 * vc.ne2);
     std::vector<std::byte> host_in(static_cast<std::size_t>(vc.raw_bytes), std::byte{0});
-    std::vector<float> expected(1024, 0.0F);
-    for (std::uint64_t i2 = 0; i2 < 2; ++i2) {
-      for (std::uint64_t i1 = 0; i1 < 2; ++i1) {
+    std::vector<float> expected(total_elems, 0.0F);
+    for (std::uint64_t i2 = 0; i2 < vc.ne2; ++i2) {
+      for (std::uint64_t i1 = 0; i1 < vc.ne1; ++i1) {
         for (std::uint64_t i0 = 0; i0 < 256; ++i0) {
           const std::size_t code_idx =
               static_cast<std::size_t>((i2 * 5 + i1 * 3 + i0) % kFp8Codes.size());
           const std::size_t src_off = static_cast<std::size_t>(i2 * vc.nb2 + i1 * vc.nb1 + i0);
           host_in[src_off] = static_cast<std::byte>(kFp8Codes[code_idx]);
-          expected[static_cast<std::size_t>((i2 * 2 + i1) * 256 + i0)] = kFp8Values[code_idx];
+          expected[static_cast<std::size_t>((i2 * vc.ne1 + i1) * 256 + i0)] = kFp8Values[code_idx];
         }
       }
     }
@@ -2754,16 +2791,19 @@ TEST_F(KvQuantTest, StridedAndPermutedFp8SpanValidationAndDecode) {
       auto* raw =
           Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(vc.raw_bytes)),
                 host_in);
-      auto* view = ggml_view_3d(c(), raw, 256, 2, 2, vc.nb1, vc.nb2, 0);
+      auto* view = ggml_view_3d(c(), raw, 256, static_cast<std::int64_t>(vc.ne1),
+                                static_cast<std::int64_t>(vc.ne2), vc.nb1, vc.nb2, 0);
       TensorArena::Bind(view, reinterpret_cast<std::uintptr_t>(raw->data));
-      auto* dst = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, 256, 2, 2),
-                        std::vector<ggml_fp16_t>(1024, ggml_fp32_to_fp16(0.0F)));
+      auto* dst = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, 256,
+                                           static_cast<std::int64_t>(vc.ne1),
+                                           static_cast<std::int64_t>(vc.ne2)),
+                        std::vector<ggml_fp16_t>(total_elems, ggml_fp32_to_fp16(0.0F)));
       auto* cpy = ggml_cpy(c(), view, dst);
       TensorArena::Bind(cpy, reinterpret_cast<std::uintptr_t>(dst->data));
       ASSERT_TRUE(kg::CheckKvDecodeFp8F16(cpy).has_value());
       Launched(kg::KvDecodeFp8F16(launch(), cpy), vc.name);
       const auto decoded = Download<ggml_fp16_t>(dst);
-      ASSERT_EQ(decoded.size(), 1024U);
+      ASSERT_EQ(decoded.size(), total_elems);
       for (std::size_t i = 0; i < decoded.size(); ++i) {
         EXPECT_FLOAT_EQ(ggml_fp16_to_fp32(decoded[i]), expected[i]) << "direct index=" << i;
       }
@@ -2774,7 +2814,7 @@ TEST_F(KvQuantTest, StridedAndPermutedFp8SpanValidationAndDecode) {
       ir::Builder b;
       b.SetOwner(0);
       const auto raw_in = b.Input(ir::Dense(fmt::Encoding::kF8E4M3, ir::ShapeOf({vc.raw_bytes})));
-      const auto view = b.View(raw_in, ir::ShapeOf({256, 2, 2}),
+      const auto view = b.View(raw_in, ir::ShapeOf({256, vc.ne1, vc.ne2}),
                                {1, vc.nb1, vc.nb2, vc.raw_bytes}, 0);
       const auto decoded_out = b.Convert(view, fmt::Encoding::kF16);
       b.Output(decoded_out);
@@ -2840,8 +2880,8 @@ TEST_F(KvQuantTest, StridedAndPermutedFp8SpanValidationAndDecode) {
       ASSERT_EQ(lowered->keep.size(), 1U);
       const ggml_tensor* out_t = lowered->keep[0];
       ASSERT_EQ(out_t->type, GGML_TYPE_F16);
-      ASSERT_EQ(ggml_nelements(out_t), 1024);
-      std::vector<ggml_fp16_t> decoded(1024);
+      ASSERT_EQ(ggml_nelements(out_t), static_cast<std::int64_t>(total_elems));
+      std::vector<ggml_fp16_t> decoded(total_elems);
       ASSERT_EQ(cudaMemcpy(decoded.data(), out_t->data, decoded.size() * sizeof(ggml_fp16_t),
                            cudaMemcpyDeviceToHost),
                 cudaSuccess);

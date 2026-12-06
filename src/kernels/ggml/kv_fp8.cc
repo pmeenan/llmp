@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <numeric>
+#include <vector>
 
 #include "ggml.h"
 #include "kernels/ggml/validate_util.h"
@@ -228,6 +230,107 @@ std::expected<void, KernelFailure> CheckSetRowsFp8(const ggml_tensor* node) {
   return {};
 }
 
+bool Fp8KvDecodeStridesValid(std::array<std::uint64_t, 4> ne, std::array<std::uint64_t, 4> nb) {
+  if (nb[0] != 1) return false;
+  const std::uint64_t row_bytes = ne[0];
+  if (row_bytes == 0) return false;
+  constexpr auto kMaxStride =
+      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  bool contiguous = true;
+  std::uint64_t logical_stride = row_bytes;
+  struct Axis {
+    std::uint64_t ne;
+    std::uint64_t nb;
+  };
+  std::array<Axis, 3> live{};
+  std::size_t live_count = 0;
+  for (std::size_t d = 1; d < 4; ++d) {
+    if (ne[d] == 0) return false;
+    const std::uint64_t stride = nb[d];
+    if (stride > kMaxStride) return false;
+    if (ne[d] <= 1) continue;
+    if (contiguous) {
+      if (stride != logical_stride) {
+        contiguous = false;
+      } else if (__builtin_mul_overflow(logical_stride, ne[d], &logical_stride)) {
+        return false;
+      }
+    }
+    live[live_count++] = {.ne = ne[d], .nb = stride};
+  }
+  if (contiguous) return true;
+  if (row_bytes % 2 != 0) return false;
+
+  std::sort(live.begin(), live.begin() + static_cast<std::ptrdiff_t>(live_count),
+            [](const Axis& a, const Axis& b) { return a.nb < b.nb; });
+
+  std::uint64_t extent = row_bytes;
+  for (std::size_t i = 0; i < live_count; ++i) {
+    if (live[i].nb < row_bytes) return false;
+    std::uint64_t step = 0;
+    if (__builtin_mul_overflow(live[i].ne - 1, live[i].nb, &step) ||
+        __builtin_add_overflow(extent, step, &extent) || extent > kMaxStride) {
+      return false;
+    }
+  }
+
+  // Fast path O(1): ascending-stride bounding-interval check.
+  bool non_overlapping_boxes = true;
+  std::uint64_t occupied_end = row_bytes;
+  for (std::size_t i = 0; i < live_count; ++i) {
+    if (live[i].nb < occupied_end) {
+      non_overlapping_boxes = false;
+      break;
+    }
+    occupied_end += (live[i].ne - 1) * live[i].nb;
+  }
+  if (non_overlapping_boxes) return true;
+
+  // Fast exact path for 2 live interleaved axes: if gcd(s0, s1) >= row_bytes
+  // and either n0 <= s1 / g or n1 <= s0 / g, every distinct pair (a, b) maps to
+  // a distinct multiple of g, so all rows are separated by >= g >= row_bytes.
+  if (live_count == 2) {
+    const std::uint64_t g = std::gcd(live[0].nb, live[1].nb);
+    if (g >= row_bytes && (live[0].ne <= live[1].nb / g || live[1].ne <= live[0].nb / g)) {
+      return true;
+    }
+  }
+
+  // General exact fallback for interleaved 2- or 3-axis layouts when total row
+  // count is bounded: sort row byte offsets and check adjacent spacing.
+  constexpr std::uint64_t kMaxExactRows = 65536;
+  std::uint64_t total_rows = 1;
+  for (std::size_t i = 0; i < live_count; ++i) {
+    if (__builtin_mul_overflow(total_rows, live[i].ne, &total_rows) || total_rows > kMaxExactRows) {
+      return false;
+    }
+  }
+  std::vector<std::uint64_t> offsets;
+  offsets.reserve(static_cast<std::size_t>(total_rows));
+  const std::uint64_t n0 = live_count >= 1 ? live[0].ne : 1;
+  const std::uint64_t n1 = live_count >= 2 ? live[1].ne : 1;
+  const std::uint64_t n2 = live_count >= 3 ? live[2].ne : 1;
+  const std::uint64_t s0 = live_count >= 1 ? live[0].nb : 0;
+  const std::uint64_t s1 = live_count >= 2 ? live[1].nb : 0;
+  const std::uint64_t s2 = live_count >= 3 ? live[2].nb : 0;
+  for (std::uint64_t i2 = 0; i2 < n2; ++i2) {
+    const std::uint64_t base2 = i2 * s2;
+    for (std::uint64_t i1 = 0; i1 < n1; ++i1) {
+      const std::uint64_t base1 = base2 + (i1 * s1);
+      for (std::uint64_t i0 = 0; i0 < n0; ++i0) {
+        offsets.push_back(base1 + (i0 * s0));
+      }
+    }
+  }
+  std::sort(offsets.begin(), offsets.end());
+  for (std::size_t k = 1; k < offsets.size(); ++k) {
+    if (offsets[k] - offsets[k - 1] < row_bytes) {
+      return false;
+    }
+  }
+  return true;
+}
+
 std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) {
   if (node == nullptr || node->op != GGML_OP_CPY || !Bound(node)) {
     return Rejected("not a bound cpy node");
@@ -245,40 +348,12 @@ std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) 
       !ggml_are_same_shape(src, dst) || src->nb[0] != 1 || !Packed(dst)) {
     return Rejected("FP8 KV decode requires matching source and packed F16 destination");
   }
-  const bool contiguous = ggml_is_contiguous(src);
-  if (!contiguous) {
-    bool strided_ok = (src->ne[0] % 2 == 0);
-    struct Axis {
-      std::uint64_t ne;
-      std::uint64_t nb;
-    };
-    std::array<Axis, 3> live{};
-    std::size_t live_count = 0;
-    for (int d = 1; d < 4; ++d) {
-      if (src->ne[d] > 1) {
-        live[live_count++] = {.ne = static_cast<std::uint64_t>(src->ne[d]),
-                              .nb = static_cast<std::uint64_t>(src->nb[d])};
-      }
-    }
-    std::sort(live.begin(), live.begin() + static_cast<std::ptrdiff_t>(live_count),
-              [](const Axis& a, const Axis& b) { return a.nb < b.nb; });
-    std::uint64_t occupied_end = static_cast<std::uint64_t>(src->ne[0]);
-    for (std::size_t i = 0; i < live_count && strided_ok; ++i) {
-      if (live[i].nb < occupied_end) {
-        strided_ok = false;
-        break;
-      }
-      std::uint64_t step = 0;
-      if (__builtin_mul_overflow(live[i].ne - 1, live[i].nb, &step) ||
-          __builtin_add_overflow(occupied_end, step, &occupied_end)) {
-        strided_ok = false;
-        break;
-      }
-    }
-    if (!strided_ok) {
-      return Rejected(
-          "FP8 KV decode strided source requires even row width and non-overlapping strides");
-    }
+  if (!Fp8KvDecodeStridesValid(
+          {static_cast<std::uint64_t>(src->ne[0]), static_cast<std::uint64_t>(src->ne[1]),
+           static_cast<std::uint64_t>(src->ne[2]), static_cast<std::uint64_t>(src->ne[3])},
+          {src->nb[0], src->nb[1], src->nb[2], src->nb[3]})) {
+    return Rejected(
+        "FP8 KV decode strided source requires even row width and non-overlapping strides");
   }
   if (!AllCurrent({src, dst, node}) || Overlap(dst, src)) {
     return Rejected("FP8 KV decode operand stale or overlapping");

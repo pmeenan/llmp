@@ -313,12 +313,14 @@ if(LLMP_CUDA)
   # Parallelize per-architecture cicc/ptxas compilation inside nvcc so universal
   # fatbin builds (and multi-arch narrow builds) do not serialize on a single
   # core at the tail of the build. `0` uses all available CPU cores.
+  # Applied via add_compile_options() in CMakeLists.txt so reconfiguring an
+  # existing build directory updates the flag without overwriting user
+  # CMAKE_CUDA_FLAGS.
   set(LLMP_CUDA_THREADS "0" CACHE STRING "nvcc --threads count for multi-architecture compilation (0 = all cores, 1 or empty = serial)")
   if(NOT LLMP_CUDA_THREADS STREQUAL "" AND NOT LLMP_CUDA_THREADS STREQUAL "1")
     if(NOT LLMP_CUDA_THREADS MATCHES "^[0-9]+$")
       message(FATAL_ERROR "LLMP_CUDA_THREADS is '${LLMP_CUDA_THREADS}': use a non-negative integer (0 = all cores) or empty.")
     endif()
-    string(APPEND CMAKE_CUDA_FLAGS_INIT " --threads ${LLMP_CUDA_THREADS}")
   endif()
   # CPU-specific, GPU-agnostic CUDA default (D-143): embed compressed SASS for
   # every supported Ampere+ NVIDIA generation plus forward-compatible PTX

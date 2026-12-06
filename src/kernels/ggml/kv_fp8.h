@@ -16,6 +16,7 @@
 #ifndef LLMP_KERNELS_GGML_KV_FP8_H_
 #define LLMP_KERNELS_GGML_KV_FP8_H_
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <string_view>
@@ -77,6 +78,8 @@ std::expected<void, KernelFailure> FlashAttnMlaFp8(LaunchContext& launch, ggml_t
 
 std::expected<void, KernelFailure> CheckSetRowsFp8(const ggml_tensor* node);
 std::expected<void, KernelFailure> SetRowsFp8(LaunchContext& launch, ggml_tensor* node);
+
+bool Fp8KvDecodeStridesValid(std::array<std::uint64_t, 4> ne, std::array<std::uint64_t, 4> nb);
 
 std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node);
 std::expected<void, KernelFailure> KvDecodeFp8F16(LaunchContext& launch, ggml_tensor* node);

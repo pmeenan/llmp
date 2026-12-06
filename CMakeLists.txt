@@ -75,6 +75,12 @@ if(LLMP_CUDA)
   set(CMAKE_CUDA_EXTENSIONS OFF)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-exceptions>")
+  if(NOT LLMP_CUDA_THREADS STREQUAL "" AND NOT LLMP_CUDA_THREADS STREQUAL "1")
+    if(NOT LLMP_CUDA_THREADS MATCHES "^[0-9]+$")
+      message(FATAL_ERROR "LLMP_CUDA_THREADS is '${LLMP_CUDA_THREADS}': use a non-negative integer (0 = all cores) or empty.")
+    endif()
+    add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:SHELL:--threads ${LLMP_CUDA_THREADS}>")
+  endif()
   # The host compiler script's path names its content (sdk.cmake), but CMake
   # keeps the one it identified first: a changed script, or a removed
   # ~/.cache/llmp/toolchain, needs a fresh configure. tools/build reads the

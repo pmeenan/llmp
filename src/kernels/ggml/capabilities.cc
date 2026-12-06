@@ -6746,43 +6746,8 @@ bool AcceptsFp8KvDecode(const ex::CapabilityQuery& q) {
     if (src->ne[d] == 0 || __builtin_mul_overflow(n, src->ne[d], &n)) return false;
   }
   if (n == 0 || n % 2 != 0 || n > INT32_MAX) return false;
-  if (src->memory) {
-    if (src->memory->nb[0] != 1) return false;
-    bool contiguous = true;
-    std::uint64_t logical_stride = src->ne[0];
-    struct Axis {
-      std::uint64_t ne;
-      std::uint64_t nb;
-    };
-    std::array<Axis, 3> live{};
-    std::size_t live_count = 0;
-    constexpr auto kMaxStride =
-        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-    for (std::size_t d = 1; d < 4; ++d) {
-      const std::uint64_t stride = src->memory->nb[d];
-      if (stride > kMaxStride) return false;
-      if (src->ne[d] <= 1) continue;
-      if (contiguous) {
-        if (stride != logical_stride) {
-          contiguous = false;
-        } else {
-          logical_stride *= src->ne[d];
-        }
-      }
-      live[live_count++] = {.ne = src->ne[d], .nb = stride};
-    }
-    if (!contiguous && src->ne[0] % 2 != 0) return false;
-    std::sort(live.begin(), live.begin() + static_cast<std::ptrdiff_t>(live_count),
-              [](const Axis& a, const Axis& b) { return a.nb < b.nb; });
-    std::uint64_t occupied_end = src->ne[0];
-    for (std::size_t i = 0; i < live_count; ++i) {
-      if (live[i].nb < occupied_end) return false;
-      std::uint64_t step = 0;
-      if (__builtin_mul_overflow(live[i].ne - 1, live[i].nb, &step) ||
-          __builtin_add_overflow(occupied_end, step, &occupied_end)) {
-        return false;
-      }
-    }
+  if (src->memory && !Fp8KvDecodeStridesValid(src->ne, src->memory->nb)) {
+    return false;
   }
   return true;
 }
