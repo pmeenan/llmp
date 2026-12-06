@@ -290,6 +290,69 @@ bool TwoAxisRowsDisjoint(std::uint64_t row_bytes, std::uint64_t n0, std::uint64_
   return true;
 }
 
+__int128 FloorDivI128(__int128 num, __int128 den) {
+  const __int128 q = num / den;
+  const __int128 r = num % den;
+  return (r < 0) ? (q - 1) : q;
+}
+
+__int128 CeilDivI128(__int128 num, __int128 den) {
+  const __int128 q = num / den;
+  const __int128 r = num % den;
+  return (r > 0) ? (q + 1) : q;
+}
+
+// Exact O(1)-memory disjointness check for 3 live axes when n_b * n_c exceeds
+// the stack-array plane limit. Preconditions: row_bytes >= 2, n_{a,b,c} >= 2,
+// s_{a,b,c} >= row_bytes, and
+// row_bytes + (n_a - 1) * s_a + (n_b - 1) * s_b + (n_c - 1) * s_c <= INT64_MAX.
+bool ThreeAxisRowsDisjointBounded(std::uint64_t row_bytes, std::uint64_t n_a, std::uint64_t s_a,
+                                  std::uint64_t n_b, std::uint64_t s_b, std::uint64_t n_c,
+                                  std::uint64_t s_c) {
+  // Two distinct rows (a, b, c) and (a', b', c') overlap iff there exists
+  // (da, db, dc) != (0, 0, 0) with |da| < n_a, |db| < n_b, |dc| < n_c and
+  // |da * s_a + db * s_b + dc * s_c| < row_bytes.
+  // Pick the outer loop axis (c) to minimize the number of dc iterations.
+  const std::uint64_t max_a_span = ((n_a - 1) * s_a) + row_bytes;
+  const std::uint64_t span_b = (n_b - 1) * s_b;
+  const std::uint64_t span_c = (n_c - 1) * s_c;
+  const std::uint64_t max_dc_c = std::min(n_c - 1, (span_b + max_a_span - 1) / s_c);
+  const std::uint64_t max_dc_b = std::min(n_b - 1, (span_c + max_a_span - 1) / s_b);
+  if (max_dc_b < max_dc_c) {
+    std::swap(n_b, n_c);
+    std::swap(s_b, s_c);
+  }
+  const std::uint64_t max_dc = std::min(max_dc_c, max_dc_b);
+
+  // Case dc == 0: exact O(log s) two-axis check on (a, b).
+  const bool ab_disjoint = (s_a <= s_b) ? TwoAxisRowsDisjoint(row_bytes, n_a, s_a, n_b, s_b)
+                                        : TwoAxisRowsDisjoint(row_bytes, n_b, s_b, n_a, s_a);
+  if (!ab_disjoint) return false;
+
+  // Case 1 <= dc <= max_dc (dc < 0 covered by sign symmetry; dc > max_dc cannot
+  // satisfy |dc * s_c + db * s_b| < max_a_span for any db >= -(n_b - 1)).
+  const __int128 limit = static_cast<__int128>(max_a_span - 1);
+  const __int128 sb_i128 = static_cast<__int128>(s_b);
+  const __int128 sc_i128 = static_cast<__int128>(s_c);
+  const __int128 max_db = static_cast<__int128>(n_b - 1);
+
+  for (std::uint64_t dc = 1; dc <= max_dc; ++dc) {
+    const __int128 base = static_cast<__int128>(dc) * sc_i128;
+    const __int128 db_lo = std::max(-max_db, CeilDivI128(-limit - base, sb_i128));
+    const __int128 db_hi = std::min(max_db, FloorDivI128(limit - base, sb_i128));
+    for (__int128 db = db_lo; db <= db_hi; ++db) {
+      const __int128 delta = base + (db * sb_i128);
+      const std::uint64_t delta_abs = static_cast<std::uint64_t>(delta < 0 ? -delta : delta);
+      const std::uint64_t q = delta_abs / s_a;
+      const std::uint64_t r = delta_abs % s_a;
+      if ((q < n_a && r < row_bytes) || (q + 1 < n_a && (s_a - r) < row_bytes)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool Fp8KvDecodeStridesValidUncached(std::array<std::uint64_t, 4> ne,
                                      std::array<std::uint64_t, 4> nb) {
   if (nb[0] != 1) return false;
@@ -389,7 +452,7 @@ bool Fp8KvDecodeStridesValidUncached(std::array<std::uint64_t, 4> ne,
   constexpr std::uint64_t kMaxExact3AxisPlanes = 1024;
   std::uint64_t plane_count = 0;
   if (__builtin_mul_overflow(n_b, n_c, &plane_count) || plane_count > kMaxExact3AxisPlanes) {
-    return false;
+    return ThreeAxisRowsDisjointBounded(row_bytes, n_a, s_a, n_b, s_b, n_c, s_c);
   }
 
   struct PlaneOffset {
@@ -484,6 +547,10 @@ std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) 
       !ggml_are_same_shape(src, dst) || src->nb[0] != 1 || !Packed(dst)) {
     return Rejected("FP8 KV decode requires matching source and packed F16 destination");
   }
+  const std::uint64_t elements = static_cast<std::uint64_t>(ggml_nelements(src));
+  if (elements == 0 || elements % 2 != 0 || elements > static_cast<std::uint64_t>(kInt32Max)) {
+    return Rejected("FP8 KV decode element count must be positive, even, and <= INT32_MAX");
+  }
   if (!Fp8KvDecodeStridesValid(
           {static_cast<std::uint64_t>(src->ne[0]), static_cast<std::uint64_t>(src->ne[1]),
            static_cast<std::uint64_t>(src->ne[2]), static_cast<std::uint64_t>(src->ne[3])},
@@ -493,10 +560,6 @@ std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) 
   }
   if (!AllCurrent({src, dst, node}) || Overlap(dst, src)) {
     return Rejected("FP8 KV decode operand stale or overlapping");
-  }
-  const std::uint64_t elements = static_cast<std::uint64_t>(ggml_nelements(src));
-  if (elements == 0 || elements % 2 != 0 || elements > static_cast<std::uint64_t>(kInt32Max)) {
-    return Rejected("FP8 KV decode element count must be positive, even, and <= INT32_MAX");
   }
   if (!Aligned(dst, 4)) {
     return Rejected("FP8 KV decode requires 4-byte aligned F16 output");
