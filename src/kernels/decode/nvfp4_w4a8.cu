@@ -254,7 +254,9 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
             sum = __dp4a(w[(4 * b) + 1], static_cast<int>(xv[t][b].y), sum);
             sum = __dp4a(w[(4 * b) + 2], static_cast<int>(xv[t][b].z), sum);
             sum = __dp4a(w[(4 * b) + 3], static_cast<int>(xv[t][b].w), sum);
-            acc[o][t] = fmaf(static_cast<float>(sum), (sx[t][b] * ts_a[o]) * sw[b], acc[o][t]);
+            acc[o][t] =
+                (sum != 0) ? fmaf(static_cast<float>(sum), (sx[t][b] * ts_a[o]) * sw[b], acc[o][t])
+                           : acc[o][t];
           }
         }
       }
@@ -318,7 +320,8 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
             sum = __dp4a(w[(4 * b) + 1], static_cast<int>(xv[b].y), sum);
             sum = __dp4a(w[(4 * b) + 2], static_cast<int>(xv[b].z), sum);
             sum = __dp4a(w[(4 * b) + 3], static_cast<int>(xv[b].w), sum);
-            acc[o][t] = fmaf(static_cast<float>(sum), sxf[b] * sw[b], acc[o][t]);
+            acc[o][t] =
+                (sum != 0) ? fmaf(static_cast<float>(sum), sxf[b] * sw[b], acc[o][t]) : acc[o][t];
           }
         }
       }
