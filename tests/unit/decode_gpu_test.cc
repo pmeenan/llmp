@@ -13894,6 +13894,64 @@ TEST_F(DecodeGpuTest, Nvfp4SmallRowPreservesF32InputRangeOver65536) {
     run_extreme_case(0x04U, 0x0CU, kTwo127, kTwo127, 0.0F, "repro_a_cancel");
     // Repro B: w[0]=1.0 (0x02), sb=256, ts=2^-12, x[0]=2^120 -> exact 2^116.
     run_extreme_case(0x02U, 0x00U, kTwo120, 0.0F, kTwo116, "repro_b");
+
+    // 4) Full F32 range preservation (M3.7 re-review Finding #1):
+    //    (a) w=1.0, sb=1.0, ts=FLT_MAX, x=0.25 -> exact FLT_MAX / 4 (not +Inf)
+    //    (b) small-scale exact 2^-122 (both tiny ts and tiny x)
+    //    (c) x[0]=FLT_MAX in zero-weight lane + x[16]=1.0, w[16]=1.0 -> exact 1.0 (not NaN)
+    const auto run_full_f32_case = [&](std::uint8_t byte_b0, std::uint8_t byte_b1,
+                                       std::uint8_t sb_byte, float ts, float x_b0, float x_b1,
+                                       float want, const char* tag) {
+      HostWeight eh = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+      for (std::size_t i = 0; i < eh.roles.size(); ++i) {
+        if (eh.roles[i] == PartRole::kCodes) {
+          std::fill(eh.bytes[i].begin(), eh.bytes[i].end(), std::byte{0});
+          for (std::uint64_t row = 0; row < kNOut; ++row) {
+            eh.bytes[i][(row * (kK / 2U)) + 0U] = static_cast<std::byte>(byte_b0);
+            eh.bytes[i][(row * (kK / 2U)) + 8U] = static_cast<std::byte>(byte_b1);
+          }
+        } else if (eh.roles[i] == PartRole::kBlockScales) {
+          std::fill(eh.bytes[i].begin(), eh.bytes[i].end(), static_cast<std::byte>(sb_byte));
+        } else if (eh.roles[i] == PartRole::kTensorScale) {
+          for (std::size_t off = 0; off + sizeof(float) <= eh.bytes[i].size();
+               off += sizeof(float)) {
+            std::memcpy(eh.bytes[i].data() + off, &ts, sizeof(float));
+          }
+        }
+      }
+      const auto ew = Upload(eh);
+      std::vector<float> ex(kSmallRows * kK, 0.0F);
+      for (std::uint64_t r = 0; r < kSmallRows; ++r) {
+        ex[(r * kK) + 0U] = x_b0;
+        ex[(r * kK) + 16U] = x_b1;
+      }
+      const Buffer ex_dev(ex);
+      const Buffer ey_dev(kSmallRows * kNOut * sizeof(float));
+      ASSERT_TRUE(decode::RunVector({.weight = ew->weight(),
+                                     .first = 0,
+                                     .outputs = kNOut,
+                                     .x = ex_dev.as<float>(),
+                                     .rows = kSmallRows,
+                                     .x_stride = kK,
+                                     .y = ey_dev.as<float>(),
+                                     .y_stride = kNOut,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto eg = ey_dev.Get<float>();
+      for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+        ASSERT_TRUE(std::isfinite(eg[i])) << tag << " i=" << i << " v=" << eg[i];
+        ASSERT_FLOAT_EQ(eg[i], want) << tag << " i=" << i;
+      }
+    };
+    const float kFltMax = std::numeric_limits<float>::max();
+    const float kTwoNeg122 = std::ldexp(1.0F, -122);
+    run_full_f32_case(0x02U, 0x00U, 0x38U, kFltMax, 0.25F, 0.0F, kFltMax * 0.25F,
+                      "flt_max_ts_quarter_x");
+    run_full_f32_case(0x02U, 0x00U, 0x38U, kTwoNeg122, 1.0F, 0.0F, kTwoNeg122, "small_ts_2neg122");
+    run_full_f32_case(0x02U, 0x00U, 0x38U, 1.0F, kTwoNeg122, 0.0F, kTwoNeg122, "small_x_2neg122");
+    run_full_f32_case(0x00U, 0x02U, 0x38U, 1.0F, kFltMax, 1.0F, 1.0F, "flt_max_x_zero_w_lane");
   }
 
   const auto fence = exec->Record(stream).value();
@@ -13996,6 +14054,86 @@ TEST_F(DecodeGpuTest, Nvfp4W4A8AndInt8PipeHandleZeroBlockWithExtremeActivation) 
         ASSERT_FLOAT_EQ(got_plain[i], kTs) << "w4a8 plain i=" << i;
         ASSERT_TRUE(std::isfinite(got_glu[i])) << "w4a8 glu i=" << i;
         ASSERT_FLOAT_EQ(got_glu[i], kTs) << "w4a8 glu i=" << i;
+      }
+    }
+
+    // 1b) W4A8 INT8 nonzero integer dot with extreme combined exponent
+    //     (M3.7 re-review Finding #3): x=[127 * 2^121, 2^121], w=[0, 0.5],
+    //     sb=2^-9 (UE4M3 0x01), ts=2^16 -> exact 2^127 at M=1 and M=3 (dense & GLU).
+    {
+      const float kTwo121 = std::ldexp(1.0F, 121);
+      const float kTwo127 = std::ldexp(1.0F, 127);
+      const float kTwoNeg111 = std::ldexp(1.0F, -111);
+      const auto make_k1_half_weight = [&](float ts) {
+        HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+        for (std::size_t i = 0; i < host.roles.size(); ++i) {
+          if (host.roles[i] == PartRole::kCodes) {
+            std::fill(host.bytes[i].begin(), host.bytes[i].end(), std::byte{0});
+            for (std::uint64_t row = 0; row < kNOut; ++row) {
+              // k=0 is low nibble (0.0), k=1 is high nibble (0x1 == E2M1 0.5).
+              host.bytes[i][(row * (kK / 2U)) + 0U] = static_cast<std::byte>(0x10U);
+            }
+          } else if (host.roles[i] == PartRole::kBlockScales) {
+            // UE4M3 0x01 == 2^-9.
+            std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x01U));
+          } else if (host.roles[i] == PartRole::kTensorScale) {
+            for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
+                 off += sizeof(float)) {
+              std::memcpy(host.bytes[i].data() + off, &ts, sizeof(float));
+            }
+          }
+        }
+        return Upload(host);
+      };
+      const auto w_ext = make_k1_half_weight(kTs);
+      const auto u_ext = make_k1_half_weight(kTwoNeg111);
+      for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{3}}) {
+        SCOPED_TRACE(std::format("w4a8_extreme_nonzero rows={}", rows));
+        std::vector<float> x_host(rows * kK, 0.0F);
+        for (std::uint64_t r = 0; r < rows; ++r) {
+          x_host[(r * kK) + 0U] = 127.0F * kTwo121;
+          x_host[(r * kK) + 1U] = kTwo121;
+        }
+        const Buffer x_dev(x_host);
+        const std::uint64_t sb = decode::Nvfp4W4A8Scratch(kK, rows);
+        const Buffer scratch(sb);
+        const Buffer y_plain(rows * kNOut * sizeof(float));
+        ASSERT_TRUE(decode::RunNvfp4W4A8({.weight = w_ext->weight(),
+                                          .first = 0,
+                                          .outputs = kNOut,
+                                          .x = x_dev.as<float>(),
+                                          .rows = rows,
+                                          .x_stride = kK,
+                                          .y = y_plain.as<float>(),
+                                          .y_stride = kNOut,
+                                          .scratch = scratch.as<void>(),
+                                          .scratch_bytes = sb},
+                                         decode::W4A8Input::kInt8, nullptr)
+                        .has_value());
+        const Buffer y_glu(rows * kNOut * sizeof(float));
+        ASSERT_TRUE(decode::RunNvfp4W4A8Glu({.gate = w_ext->weight(),
+                                             .gate_first = 0,
+                                             .up = u_ext->weight(),
+                                             .up_first = 0,
+                                             .outputs = kNOut,
+                                             .glu = {.kind = ir::GluKind::kSwiGlu},
+                                             .x = x_dev.as<float>(),
+                                             .rows = rows,
+                                             .x_stride = kK,
+                                             .y = y_glu.as<float>(),
+                                             .y_stride = kNOut},
+                                            decode::W4A8Input::kInt8, scratch.as<void>(), sb,
+                                            nullptr)
+                        .has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got_plain = y_plain.Get<float>();
+        const auto got_glu = y_glu.Get<float>();
+        for (std::uint64_t i = 0; i < rows * kNOut; ++i) {
+          ASSERT_TRUE(std::isfinite(got_plain[i])) << "w4a8_ext plain i=" << i;
+          ASSERT_FLOAT_EQ(got_plain[i], kTwo127) << "w4a8_ext plain i=" << i;
+          ASSERT_TRUE(std::isfinite(got_glu[i])) << "w4a8_ext glu i=" << i;
+          ASSERT_FLOAT_EQ(got_glu[i], kTwo127) << "w4a8_ext glu i=" << i;
+        }
       }
     }
 

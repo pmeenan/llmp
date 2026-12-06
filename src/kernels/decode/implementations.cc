@@ -2299,7 +2299,7 @@ Implementation Declaration(const Declared& d) {
     if ((d.bound.gate == DecoderId::kNvfp4Split || d.bound.gate == DecoderId::kNvfp4Atoms) &&
         (d.bound.tmpl == Template::kVector || d.bound.tmpl == Template::kVectorGlu ||
          d.bound.tmpl == Template::kVectorAdd || d.bound.tmpl == Template::kVectorRelu2)) {
-      c.device.needs |= execution::kBf16Mma;
+      c.device.needs |= execution::kF16Mma | execution::kBf16Mma;
       c.device.forbids |= execution::kHwFp4;
       c.shape.min_rows = 2;
     }
