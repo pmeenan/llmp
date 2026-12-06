@@ -2634,4 +2634,220 @@ TEST_F(KvQuantTest, PermutedFp8WithSingletonAxisDecodesCorrectly) {
   }
 }
 
+TEST_F(KvQuantTest, StridedAndPermutedFp8SpanValidationAndDecode) {
+  namespace ex = llmp::execution;
+  namespace fmt = llmp::format;
+  namespace kn = llmp::kernels;
+  namespace pl = llmp::planner;
+
+  auto reg = ex::Registry::Create(kg::Implementations());
+  ASSERT_TRUE(reg.has_value()) << reg.error().detail;
+
+  int sms = 0;
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const auto arch = static_cast<std::uint32_t>(10 * major + minor);
+
+  const auto selector_accepts = [&](std::array<std::uint64_t, 4> ne,
+                                    std::array<std::uint64_t, 4> nb) {
+    const std::array<ex::OperandFormat, 2> ops{
+        ex::OperandFormat{
+            .operand = 0,
+            .encoding = fmt::Encoding::kF8E4M3,
+            .layout = fmt::Layout::kDense,
+            .ne = ne,
+            .memory = ex::OperandMemory{.nb = nb,
+                                        .view_offset = 0,
+                                        .root_alignment = 16,
+                                        .is_view = 1U},
+        },
+        ex::OperandFormat{
+            .operand = ex::kOutputOperand,
+            .encoding = fmt::Encoding::kF16,
+            .layout = fmt::Layout::kDense,
+            .ne = ne,
+        },
+    };
+    ex::CapabilityQuery q;
+    q.op = ir::Primitive(ir::Op::kConvert);
+    q.operands = ops;
+    q.arch = arch;
+    q.features = ex::FeaturesForArch(arch);
+    for (const auto id : ex::Candidates(*reg, q)) {
+      if (reg->at(id).name == kg::kKvDecodeFp8F16Name) return true;
+    }
+    return false;
+  };
+
+  // Positive capability selector cases:
+  // 1) [256, 2, 2] with row pitch 272 and plane pitch 528 (occupied span of plane 0 is 256+272=528).
+  EXPECT_TRUE(selector_accepts({256, 2, 2, 1}, {1, 272, 528, 1056}));
+  // 2) Packed outer-axis permutation [256, 2, 2] with nb = [1, 512, 256].
+  EXPECT_TRUE(selector_accepts({256, 2, 2, 1}, {1, 512, 256, 1024}));
+
+  // Negative capability selector cases (overlapping views, odd-width permuted view,
+  // and strides > INT64_MAX on both live and singleton axes):
+  EXPECT_FALSE(selector_accepts({256, 2, 2, 1}, {1, 272, 527, 1054}));
+  EXPECT_FALSE(selector_accepts({256, 2, 2, 1}, {1, 256, 256, 512}));
+  EXPECT_FALSE(selector_accepts({256, 2, 2, 1}, {1, 200, 528, 1056}));
+  EXPECT_FALSE(selector_accepts({3, 2, 2, 1}, {1, 6, 3, 12}));
+  EXPECT_FALSE(selector_accepts({256, 2, 1, 1}, {1, (1ULL << 63), 0, 0}));
+  EXPECT_FALSE(selector_accepts({256, 1, 1, 1}, {1, (1ULL << 63), 0, 0}));
+
+  // Direct launch validation negative cases (overlapping views):
+  {
+    auto* raw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, 2048),
+                      std::vector<std::byte>(2048, std::byte{0}));
+    auto* dst = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, 256, 2, 2),
+                      std::vector<ggml_fp16_t>(1024, ggml_fp32_to_fp16(0.0F)));
+    const std::array<std::pair<std::size_t, std::size_t>, 3> bad_strides{{
+        {272, 527},
+        {256, 256},
+        {200, 528},
+    }};
+    for (const auto& [nb1, nb2] : bad_strides) {
+      SCOPED_TRACE(std::format("bad strides nb1={} nb2={}", nb1, nb2));
+      auto* view = ggml_view_3d(c(), raw, 256, 2, 2, nb1, nb2, 0);
+      TensorArena::Bind(view, reinterpret_cast<std::uintptr_t>(raw->data));
+      auto* cpy = ggml_cpy(c(), view, dst);
+      TensorArena::Bind(cpy, reinterpret_cast<std::uintptr_t>(dst->data));
+      EXPECT_FALSE(kg::CheckKvDecodeFp8F16(cpy).has_value());
+    }
+  }
+
+  // Positive GPU decode + full planner/lowerer/executor tests for both valid views.
+  constexpr std::array<std::uint8_t, 8> kFp8Codes{0x38, 0x3C, 0x40, 0x44, 0xB8, 0xBC, 0xC0, 0xC4};
+  constexpr std::array<float, 8> kFp8Values{1.0F, 1.5F, 2.0F, 3.0F, -1.0F, -1.5F, -2.0F, -3.0F};
+  struct ValidCase {
+    const char* name;
+    std::uint64_t nb1;
+    std::uint64_t nb2;
+    std::uint64_t raw_bytes;
+  };
+  const std::array<ValidCase, 2> valid_cases{{
+      {.name = "tight_plane_pitch", .nb1 = 272, .nb2 = 528, .raw_bytes = 1056},
+      {.name = "outer_axis_permutation", .nb1 = 512, .nb2 = 256, .raw_bytes = 1024},
+  }};
+
+  for (const auto& vc : valid_cases) {
+    SCOPED_TRACE(vc.name);
+    std::vector<std::byte> host_in(static_cast<std::size_t>(vc.raw_bytes), std::byte{0});
+    std::vector<float> expected(1024, 0.0F);
+    for (std::uint64_t i2 = 0; i2 < 2; ++i2) {
+      for (std::uint64_t i1 = 0; i1 < 2; ++i1) {
+        for (std::uint64_t i0 = 0; i0 < 256; ++i0) {
+          const std::size_t code_idx =
+              static_cast<std::size_t>((i2 * 5 + i1 * 3 + i0) % kFp8Codes.size());
+          const std::size_t src_off = static_cast<std::size_t>(i2 * vc.nb2 + i1 * vc.nb1 + i0);
+          host_in[src_off] = static_cast<std::byte>(kFp8Codes[code_idx]);
+          expected[static_cast<std::size_t>((i2 * 2 + i1) * 256 + i0)] = kFp8Values[code_idx];
+        }
+      }
+    }
+
+    // 1) Direct launch validation + kernel launch.
+    {
+      auto* raw =
+          Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(vc.raw_bytes)),
+                host_in);
+      auto* view = ggml_view_3d(c(), raw, 256, 2, 2, vc.nb1, vc.nb2, 0);
+      TensorArena::Bind(view, reinterpret_cast<std::uintptr_t>(raw->data));
+      auto* dst = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, 256, 2, 2),
+                        std::vector<ggml_fp16_t>(1024, ggml_fp32_to_fp16(0.0F)));
+      auto* cpy = ggml_cpy(c(), view, dst);
+      TensorArena::Bind(cpy, reinterpret_cast<std::uintptr_t>(dst->data));
+      ASSERT_TRUE(kg::CheckKvDecodeFp8F16(cpy).has_value());
+      Launched(kg::KvDecodeFp8F16(launch(), cpy), vc.name);
+      const auto decoded = Download<ggml_fp16_t>(dst);
+      ASSERT_EQ(decoded.size(), 1024U);
+      for (std::size_t i = 0; i < decoded.size(); ++i) {
+        EXPECT_FLOAT_EQ(ggml_fp16_to_fp32(decoded[i]), expected[i]) << "direct index=" << i;
+      }
+    }
+
+    // 2) Full planner -> lowerer -> BoundGraph execution.
+    {
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto raw_in = b.Input(ir::Dense(fmt::Encoding::kF8E4M3, ir::ShapeOf({vc.raw_bytes})));
+      const auto view = b.View(raw_in, ir::ShapeOf({256, 2, 2}),
+                               {1, vc.nb1, vc.nb2, vc.raw_bytes}, 0);
+      const auto decoded_out = b.Convert(view, fmt::Encoding::kF16);
+      b.Output(decoded_out);
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+      const std::vector<ir::TensorId> staged(graph->inputs().begin(), graph->inputs().end());
+      auto plan = pl::Plan(graph->Clone(), *reg,
+                           {.device_class = std::format("sm_{}", arch),
+                            .arch = arch,
+                            .features = ex::FeaturesForArch(arch),
+                            .multiprocessors = static_cast<std::uint32_t>(sms)},
+                           pl::Policy{},
+                           {.staged = staged,
+                            .written = kg::WrittenBytes,
+                            .within = kg::WithinRoot,
+                            .activation_alignment = 256,
+                            .alignment_staged = staged});
+      ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+
+      bool saw_plain_fp8_decode = false;
+      for (const auto& step : plan->steps) {
+        if (reg->at(step.implementation).name == kg::kKvDecodeFp8F16Name) {
+          saw_plain_fp8_decode = true;
+        }
+      }
+      EXPECT_TRUE(saw_plain_fp8_decode);
+
+      const llmp::components::GraphBuildIO io{
+          .graph = *graph, .inputs = graph->inputs(), .outputs = graph->outputs(), .weights = {}};
+      kn::Addresses addresses;
+      addresses.weight = [](const ir::WeightRef&, fmt::PartRole) -> std::uint64_t { return 0; };
+      addresses.weight_alignment = [](const ir::WeightRef&, fmt::PartRole) { return 256ULL; };
+      addresses.activations = 0;
+      addresses.activation_bytes = 0;
+      addresses.activation_alignment = 256;
+      const auto choices = kg::DeviceChoicesOf(launch());
+      auto measured = kg::LowerStep({*plan, io, addresses}, *reg, choices);
+      ASSERT_TRUE(measured.has_value()) << measured.error().detail;
+
+      const std::uint64_t act_bytes =
+          std::max<std::uint64_t>(std::max(plan->placement.extent, measured->extent), 256);
+      void* act_dev = nullptr;
+      ASSERT_EQ(cudaMalloc(&act_dev, static_cast<std::size_t>(act_bytes)), cudaSuccess);
+      auto free_act = std::unique_ptr<void, decltype(&cudaFree)>(act_dev, &cudaFree);
+      addresses.activations = reinterpret_cast<std::uintptr_t>(act_dev);
+      addresses.activation_bytes = act_bytes;
+      auto lowered = kg::LowerStep({*plan, io, addresses}, *reg, choices);
+      ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+      ASSERT_EQ(lowered->inputs.size(), 1U);
+      ASSERT_EQ(lowered->inputs[0].bytes, host_in.size());
+      ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(lowered->inputs[0].device_address),
+                           host_in.data(), host_in.size(), cudaMemcpyHostToDevice),
+                cudaSuccess);
+
+      auto bound = kg::BoundGraph::Bind(*reg, lowered->plan);
+      ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+      auto ran = bound->Run(launch());
+      ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      ASSERT_EQ(lowered->keep.size(), 1U);
+      const ggml_tensor* out_t = lowered->keep[0];
+      ASSERT_EQ(out_t->type, GGML_TYPE_F16);
+      ASSERT_EQ(ggml_nelements(out_t), 1024);
+      std::vector<ggml_fp16_t> decoded(1024);
+      ASSERT_EQ(cudaMemcpy(decoded.data(), out_t->data, decoded.size() * sizeof(ggml_fp16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      for (std::size_t i = 0; i < decoded.size(); ++i) {
+        EXPECT_FLOAT_EQ(ggml_fp16_to_fp32(decoded[i]), expected[i]) << "planned index=" << i;
+      }
+    }
+  }
+}
+
 }  // namespace

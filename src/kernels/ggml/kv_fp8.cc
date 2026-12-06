@@ -4,7 +4,9 @@
 #include "kernels/ggml/kv_fp8.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <limits>
@@ -246,16 +248,32 @@ std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) 
   const bool contiguous = ggml_is_contiguous(src);
   if (!contiguous) {
     bool strided_ok = (src->ne[0] % 2 == 0);
-    std::uint64_t min_stride = static_cast<std::uint64_t>(src->ne[0]);
-    for (int d = 1; d < 4 && strided_ok; ++d) {
-      if (src->ne[d] <= 1) continue;
-      const auto stride = static_cast<std::uint64_t>(src->nb[d]);
-      const auto extent = static_cast<std::uint64_t>(src->ne[d]);
-      if (stride < min_stride || extent > std::numeric_limits<std::uint64_t>::max() / stride) {
+    struct Axis {
+      std::uint64_t ne;
+      std::uint64_t nb;
+    };
+    std::array<Axis, 3> live{};
+    std::size_t live_count = 0;
+    for (int d = 1; d < 4; ++d) {
+      if (src->ne[d] > 1) {
+        live[live_count++] = {.ne = static_cast<std::uint64_t>(src->ne[d]),
+                              .nb = static_cast<std::uint64_t>(src->nb[d])};
+      }
+    }
+    std::sort(live.begin(), live.begin() + static_cast<std::ptrdiff_t>(live_count),
+              [](const Axis& a, const Axis& b) { return a.nb < b.nb; });
+    std::uint64_t occupied_end = static_cast<std::uint64_t>(src->ne[0]);
+    for (std::size_t i = 0; i < live_count && strided_ok; ++i) {
+      if (live[i].nb < occupied_end) {
         strided_ok = false;
         break;
       }
-      min_stride = extent * stride;
+      std::uint64_t step = 0;
+      if (__builtin_mul_overflow(live[i].ne - 1, live[i].nb, &step) ||
+          __builtin_add_overflow(occupied_end, step, &occupied_end)) {
+        strided_ok = false;
+        break;
+      }
     }
     if (!strided_ok) {
       return Rejected(
