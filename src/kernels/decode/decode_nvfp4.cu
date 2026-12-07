@@ -1050,25 +1050,17 @@ Status LaunchNvfp4GroupedGlu(const Args& a, Stream stream) {
   return LaunchGroupedGlu<D>(a, stream);
 }
 
-// 106-bit double-double accumulation for the cold exact fallback path when
-// tensor_scale or activations fall outside the normal F32 range.
-struct NvDd {
-  double hi;
-  double lo;
-};
-
-inline constexpr int kNvF32ExpBias = 127;
-inline constexpr std::uint32_t kNvSafeTsLoBits =
-    static_cast<std::uint32_t>(kNvF32ExpBias - 24) << 23U;  // 2^-24
-inline constexpr std::uint32_t kNvSafeTsHiBits =
-    static_cast<std::uint32_t>(kNvF32ExpBias + 10) << 23U;       // 1024.0f
-inline constexpr float kNvSafeXLo = 2.8421709430404007e-14f;     // 2^-45
-inline constexpr float kNvSafeXHi = 1024.0f;
-inline constexpr float kNvTinyOut = 8.0779356694631609e-28f;     // 2^-90
+// 53-bit double accumulation for the cold exact fallback path when
+// tensor_scale or activations fall outside the F32-safe range.
+inline constexpr float kNvSafeTsLo = 5.4210108624275222e-20f;  // 2^-64
+inline constexpr float kNvSafeTsHi = 3.6893488147419103e+19f;  // 2^65
+inline constexpr float kNvSafeXLo = 2.8421709430404007e-14f;   // 2^-45
+inline constexpr float kNvSafeXHi = 262144.0f;                 // 2^18
+inline constexpr float kNvTinyOut = 8.0779356694631609e-28f;   // 2^-90
 
 __device__ __forceinline__ bool NvIsExtremeTs(float ts) {
-  const std::uint32_t bits = __float_as_uint(ts) & 0x7FFFFFFFU;
-  return bits != 0U && (bits < kNvSafeTsLoBits || bits > kNvSafeTsHiBits);
+  const float a = fabsf(ts);
+  return (a != 0.0f && (a < kNvSafeTsLo || a > kNvSafeTsHi)) || !isfinite(ts);
 }
 
 __device__ __forceinline__ float NvTrackMaxX4(float mx, float4 v) {
@@ -1085,71 +1077,31 @@ __device__ __forceinline__ float NvWarpMax(float v) {
   return v;
 }
 
-__device__ __forceinline__ bool NvRowNeedsDd(bool ts_bad, float ts, float max_x, float s) {
-  return ts_bad || (max_x > kNvSafeXHi) || (fabsf(ts) * max_x > kNvSafeXHi) ||
-         (max_x > 0.0f && max_x < kNvSafeXLo) || !isfinite(s) ||
-         (max_x > 0.0f && fabsf(s) < kNvTinyOut);
+__device__ __forceinline__ bool NvRowNeedsF64(bool ts_bad, float max_x, float s) {
+  return ts_bad || (max_x > kNvSafeXHi) || (max_x > 0.0f && max_x < kNvSafeXLo) ||
+         !isfinite(max_x) || !isfinite(s) || (max_x > 0.0f && fabsf(s) < kNvTinyOut);
 }
 
-__device__ __forceinline__ NvDd NvTwoSum(double a, double b) {
-  const double s = __dadd_rn(a, b);
-  if (!isfinite(s)) return {s, 0.0};
-  const double bb = __dsub_rn(s, a);
-  const double e = __dadd_rn(__dsub_rn(a, __dsub_rn(s, bb)), __dsub_rn(b, bb));
-  return {s, e};
-}
-
-__device__ __forceinline__ NvDd NvQuickTwoSum(double a, double b) {
-  const double s = __dadd_rn(a, b);
-  if (!isfinite(s)) return {s, 0.0};
-  const double e = __dsub_rn(b, __dsub_rn(s, a));
-  return {s, e};
-}
-
-__device__ __forceinline__ NvDd NvDdAddDouble(NvDd a, double b) {
-  const NvDd t = NvTwoSum(a.hi, b);
-  const double lo = __dadd_rn(a.lo, t.lo);
-  return NvQuickTwoSum(t.hi, lo);
-}
-
-__device__ __forceinline__ NvDd NvDdAdd(NvDd a, NvDd b) {
-  const NvDd s = NvTwoSum(a.hi, b.hi);
-  const NvDd t = NvTwoSum(a.lo, b.lo);
-  const NvDd c = NvQuickTwoSum(s.hi, __dadd_rn(s.lo, t.hi));
-  return NvQuickTwoSum(c.hi, __dadd_rn(c.lo, t.lo));
-}
-
-__device__ __forceinline__ NvDd NvDdMulDouble(NvDd a, double b) {
-  const double p = __dmul_rn(a.hi, b);
-  if (!isfinite(p)) return {p, 0.0};
-  const double e = __fma_rn(a.hi, b, -p);
-  return NvQuickTwoSum(p, __fma_rn(a.lo, b, e));
-}
-
-__device__ __forceinline__ NvDd NvWarpSumDd(NvDd v) {
+__device__ __forceinline__ double WarpSumF64(double v) {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
-    const NvDd other{
-        __shfl_xor_sync(0xFFFFFFFFU, v.hi, offset),
-        __shfl_xor_sync(0xFFFFFFFFU, v.lo, offset),
-    };
-    v = NvDdAdd(v, other);
+    v += __shfl_xor_sync(0xFFFFFFFFU, v, offset);
   }
   return v;
 }
 
 template <bool kAtoms>
-__device__ __forceinline__ float Nvfp4WarpExactDotDd(const std::uint8_t* data,
-                                                     const std::uint8_t* scales,
-                                                     const float* tensor_scale, std::uint32_t k,
-                                                     std::uint64_t row_bytes,
-                                                     std::uint32_t rows_per_scale,
-                                                     std::uint32_t row, const float* x_row,
-                                                     std::uint32_t lane) {
+__device__ __forceinline__ float Nvfp4WarpExactDotF64(const std::uint8_t* data,
+                                                      const std::uint8_t* scales,
+                                                      const float* tensor_scale, std::uint32_t k,
+                                                      std::uint64_t row_bytes,
+                                                      std::uint32_t rows_per_scale,
+                                                      std::uint32_t row, const float* x_row,
+                                                      std::uint32_t lane) {
   const std::uint32_t segs = k / kSegment;
   const std::uint32_t k_blocks = k / kNvfp4Block;
   const std::uint8_t* const row_data = data + (static_cast<std::uint64_t>(row) * row_bytes);
-  NvDd acc{0.0, 0.0};
+  double acc = 0.0;
   for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
     const uint2 raw = *reinterpret_cast<const uint2*>(row_data + (seg * 8U));
     const std::uint8_t* const sp =
@@ -1163,31 +1115,26 @@ __device__ __forceinline__ float Nvfp4WarpExactDotDd(const std::uint8_t* data,
       const std::uint32_t word = (q < 2) ? raw.x : raw.y;
       const std::uint32_t b0 = (word >> (16 * (q & 1))) & 0xFFU;
       const std::uint32_t b1 = (word >> ((16 * (q & 1)) + 8)) & 0xFFU;
-      acc = NvDdAddDouble(acc, (static_cast<double>(E2m1(b0 & 15U)) * sc) *
-                                   static_cast<double>(xv.x));
-      acc = NvDdAddDouble(acc, (static_cast<double>(E2m1(b0 >> 4U)) * sc) *
-                                   static_cast<double>(xv.y));
-      acc = NvDdAddDouble(acc, (static_cast<double>(E2m1(b1 & 15U)) * sc) *
-                                   static_cast<double>(xv.z));
-      acc = NvDdAddDouble(acc, (static_cast<double>(E2m1(b1 >> 4U)) * sc) *
-                                   static_cast<double>(xv.w));
+      acc = __fma_rn(static_cast<double>(E2m1(b0 & 15U)) * sc, static_cast<double>(xv.x), acc);
+      acc = __fma_rn(static_cast<double>(E2m1(b0 >> 4U)) * sc, static_cast<double>(xv.y), acc);
+      acc = __fma_rn(static_cast<double>(E2m1(b1 & 15U)) * sc, static_cast<double>(xv.z), acc);
+      acc = __fma_rn(static_cast<double>(E2m1(b1 >> 4U)) * sc, static_cast<double>(xv.w), acc);
     }
   }
-  const NvDd sum = NvWarpSumDd(acc);
+  const double sum = WarpSumF64(acc);
   const float ts_f =
       tensor_scale == nullptr
           ? 1.0f
           : (rows_per_scale > 0U ? __ldg(tensor_scale + (row / rows_per_scale))
                                  : __ldg(tensor_scale));
-  const NvDd scaled = NvDdMulDouble(sum, static_cast<double>(ts_f));
-  return static_cast<float>(__dadd_rn(scaled.hi, scaled.lo));
+  return static_cast<float>(sum * static_cast<double>(ts_f));
 }
 
 template <bool kAtoms>
-__device__ __forceinline__ float Nvfp4CallExactDotDd(const Operand& w, std::uint32_t row,
-                                                     const float* x_row, std::uint32_t lane) {
-  return Nvfp4WarpExactDotDd<kAtoms>(w.data, w.scales, w.tensor_scale, w.k, w.row_bytes,
-                                     w.rows_per_scale, row, x_row, lane);
+__device__ __forceinline__ float Nvfp4CallExactDotF64(const Operand& w, std::uint32_t row,
+                                                      const float* x_row, std::uint32_t lane) {
+  return Nvfp4WarpExactDotF64<kAtoms>(w.data, w.scales, w.tensor_scale, w.k, w.row_bytes,
+                                      w.rows_per_scale, row, x_row, lane);
 }
 
 template <int Cols, int MyRows>
@@ -1309,7 +1256,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4VectorSafeKernel(const
     if (static_cast<std::uint32_t>(t) < a.rows) {
       const float mx = smem_max_x[t];
       const float s = extreme_ts ? 0.0f : WarpSum(acc[t]);
-      if (NvRowNeedsDd(extreme_ts, ts, mx, s)) {
+      if (NvRowNeedsF64(extreme_ts, mx, s)) {
         dd_mask |= 1U << static_cast<std::uint32_t>(t);
       } else if (lane == 0) {
         float out = s;
@@ -1330,7 +1277,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4VectorSafeKernel(const
   for (int t = 0; t < Cols; ++t) {
     if (static_cast<std::uint32_t>(t) < a.rows &&
         (((dd_mask >> static_cast<std::uint32_t>(t)) & 1U) != 0U)) {
-      const float s = Nvfp4CallExactDotDd<kAtoms>(
+      const float s = Nvfp4CallExactDotF64<kAtoms>(
           a.w, row, a.x + (static_cast<std::uint64_t>(t) * a.x_stride), lane);
       if (lane == 0) {
         float out = s;
@@ -1628,7 +1575,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
       if (n < a.outputs && static_cast<std::uint32_t>(t) < a.rows) {
         const std::uint32_t shift = static_cast<std::uint32_t>((o * Cols) + t);
         const float s0 = WarpSum(acc[0][o][t]);
-        const bool need_dd0 = NvRowNeedsDd(ts0_bad, rscale[0][o], warp_mx[t], s0);
+        const bool need_dd0 = NvRowNeedsF64(ts0_bad, warp_mx[t], s0);
         if (need_dd0) dd_bits0 |= 1ULL << shift;
         if constexpr (Regions == 1) {
           if (!need_dd0 && lane == 0) {
@@ -1643,7 +1590,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
           }
         } else {
           const float s1 = WarpSum(acc[1][o][t]);
-          const bool need_dd1 = NvRowNeedsDd(ts1_bad, rscale[1][o], warp_mx[t], s1);
+          const bool need_dd1 = NvRowNeedsF64(ts1_bad, warp_mx[t], s1);
           if (need_dd1) dd_bits1 |= 1ULL << shift;
           if (lane == 0) {
             if (!need_dd0 && !need_dd1) {
@@ -1673,7 +1620,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
           const bool need_dd0 = ((dd_bits0 >> shift) & 1ULL) != 0ULL;
           if constexpr (Regions == 1) {
             if (need_dd0) {
-              const float s = Nvfp4CallExactDotDd<false>(
+              const float s = Nvfp4CallExactDotF64<false>(
                   a.w, a.first + n, a.x + (static_cast<std::uint64_t>(t) * a.x_stride), lane);
               if (lane == 0) {
                 float out = s;
@@ -1706,7 +1653,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
                   const std::uint32_t row_id = ((reg == 0) ? a.first : a.first2) + n;
                   const float* const x_ptr =
                       a.x + (static_cast<std::uint64_t>(t) * a.x_stride);
-                  const float val = Nvfp4CallExactDotDd<false>(op, row_id, x_ptr, lane);
+                  const float val = Nvfp4CallExactDotF64<false>(op, row_id, x_ptr, lane);
                   if (reg == 0) {
                     v0 = val;
                   } else {
@@ -1726,11 +1673,12 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
   }
 }
 
-template <int Span, int Cols, int Outs, int Regions, int Depth, bool CoopX = false>
+template <int Span, int Cols, int Outs, int Regions, int Depth, bool Staged = true,
+          bool CoopX = false>
 __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(const Args a) {
   static_assert(Span * 4 == kVectorWarps * Outs && Depth >= 1);
   static_assert(Regions == 1 || Regions == 2);
-  static_assert(!CoopX || (Cols == 4 && Depth <= 2));
+  static_assert(!CoopX || (Cols == 4 && Depth <= 2 && Staged));
   using Traits = StagedAtomsTraits<Nvfp4Atoms>;
   DecodePdlSync();
   const std::uint32_t lane = threadIdx.x & 31U;
@@ -1786,11 +1734,16 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(
     const std::uint32_t slot = (n[o] % Span) + (Span * ((n[o] % kStagedRows) / 32U));
 #pragma unroll
     for (int r = 0; r < Regions; ++r) {
-      scale[r][o] = StagedScales() + (((r * 4U * Span) + slot) * blocks);
+      if constexpr (Staged) {
+        scale[r][o] = StagedScales() + (((r * 4U * Span) + slot) * blocks);
+      } else {
+        scale[r][o] = nullptr;
+      }
     }
   }
   struct Fetched {
     uint2 c;
+    std::uint32_t s;
   };
   const auto fetch = [&]<bool Guarded>(std::uint32_t at, Fetched(&c)[Depth][Regions][Outs]) {
 #pragma unroll
@@ -1807,6 +1760,17 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(
           } else {
             c[u][r][o].c = make_uint2(0U, 0U);
           }
+          if constexpr (!Staged) {
+            const Operand& p = r == 0 ? a.w : a.w2;
+            const std::uint32_t first = r == 0 ? a.first : a.first2;
+            if (in) {
+              const std::uint8_t* sp =
+                  p.scales + AtomOffset(first + n[o], Traits::ScaleIndex(seg), blocks);
+              c[u][r][o].s = cold ? LoadStream8(sp) : Byte(sp);
+            } else {
+              c[u][r][o].s = 0U;
+            }
+          }
         }
       }
     }
@@ -1818,15 +1782,17 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(
   } else {
     fetch.template operator()<true>(lane, cur);
   }
+  if constexpr (Staged) {
 #pragma unroll
-  for (int r = 0; r < Regions; ++r) {
-    StageAtoms<Nvfp4Atoms, Span>(r == 0 ? a.w : a.w2, r == 0 ? a.first : a.first2, blockIdx.x,
-                                 StagedScales() + StagedBytes<Nvfp4Atoms>(a.w.k, Span, r), cold);
+    for (int r = 0; r < Regions; ++r) {
+      StageAtoms<Nvfp4Atoms, Span>(r == 0 ? a.w : a.w2, r == 0 ? a.first : a.first2, blockIdx.x,
+                                   StagedScales() + StagedBytes<Nvfp4Atoms>(a.w.k, Span, r), cold);
+    }
+    if constexpr (CoopX) {
+      load_x_tile(0U);
+    }
+    __syncthreads();
   }
-  if constexpr (CoopX) {
-    load_x_tile(0U);
-  }
-  __syncthreads();
   float acc[Regions][Outs][Cols];
 #pragma unroll
   for (int r = 0; r < Regions; ++r) {
@@ -1848,12 +1814,17 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(
   }
   const float* x2 = Regions == 2 && a.x2 != nullptr ? a.x2 : a.x;
 
-  const auto scales = [&](std::uint32_t seg, float (&sc)[Regions][Outs]) {
+  const auto scales = [&](std::uint32_t seg, const Fetched(&c)[Regions][Outs],
+                          float (&sc)[Regions][Outs]) {
 #pragma unroll
     for (int r = 0; r < Regions; ++r) {
 #pragma unroll
       for (int o = 0; o < Outs; ++o) {
-        sc[r][o] = Traits::Scale(scale[r][o][seg]);
+        if constexpr (Staged) {
+          sc[r][o] = Traits::Scale(scale[r][o][seg]);
+        } else {
+          sc[r][o] = Traits::Scale(c[r][o].s);
+        }
       }
     }
   };
@@ -1998,13 +1969,14 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(
       for (int u = 0; u < Depth; ++u) {
         const std::uint32_t seg = at + (32U * static_cast<std::uint32_t>(u));
         float sc[Regions][Outs];
-        scales(seg, sc);
+        scales(seg, c[u], sc);
         sum(seg, c[u], sc);
       }
     } else {
       float sc[Depth][Regions][Outs];
 #pragma unroll
-      for (int u = 0; u < Depth; ++u) scales(at + (32U * static_cast<std::uint32_t>(u)), sc[u]);
+      for (int u = 0; u < Depth; ++u)
+        scales(at + (32U * static_cast<std::uint32_t>(u)), c[u], sc[u]);
 #pragma unroll
       for (int u = 0; u < Depth; ++u) sum(at + (32U * static_cast<std::uint32_t>(u)), c[u], sc[u]);
     }
@@ -2062,7 +2034,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(
     const std::uint32_t seg = at + (32U * static_cast<std::uint32_t>(u));
     if (seg < segs) {
       float sc[Regions][Outs];
-      scales(seg, sc);
+      scales(seg, cur[u], sc);
       sum(seg, cur[u], sc);
     }
   }
@@ -2109,7 +2081,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(
       if (static_cast<std::uint32_t>(t) < a.rows) {
         const std::uint32_t shift = static_cast<std::uint32_t>((o * Cols) + t);
         const float s0 = WarpSum(acc[0][o][t]);
-        const bool need_dd0 = NvRowNeedsDd(ts0_bad, rscale[0][o], warp_mx[t], s0);
+        const bool need_dd0 = NvRowNeedsF64(ts0_bad, warp_mx[t], s0);
         if (need_dd0) dd_bits0 |= 1ULL << shift;
         if constexpr (Regions == 1) {
           if (!need_dd0 && lane == 0) {
@@ -2124,7 +2096,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(
           }
         } else {
           const float s1 = WarpSum(acc[1][o][t]);
-          const bool need_dd1 = NvRowNeedsDd(ts1_bad, rscale[1][o], warp_mx2[t], s1);
+          const bool need_dd1 = NvRowNeedsF64(ts1_bad, warp_mx2[t], s1);
           if (need_dd1) dd_bits1 |= 1ULL << shift;
           if (lane == 0) {
             if (!need_dd0 && !need_dd1) {
@@ -2143,7 +2115,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(
   if ((dd_bits0 | dd_bits1) == 0ULL) {
     return;
   }
-  // Pass 2 (cold exact DD): compute only DD-flagged outputs with a single inlined DD call site.
+  // Pass 2 (cold exact F64): compute only F64-flagged outputs with a single inlined call site.
 #pragma unroll 1
   for (int o = 0; o < Outs; ++o) {
     const std::uint32_t out_n =
@@ -2155,7 +2127,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(
         const bool need_dd0 = ((dd_bits0 >> shift) & 1ULL) != 0ULL;
         if constexpr (Regions == 1) {
           if (need_dd0) {
-            float out = Nvfp4CallExactDotDd<true>(
+            float out = Nvfp4CallExactDotF64<true>(
                 a.w, a.first + out_n, a.x + (static_cast<std::uint64_t>(t) * a.x_stride), lane);
             if (lane == 0) {
               if (a.c != nullptr) {
@@ -2187,7 +2159,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4StagedAtomsSafeKernel(
                 const std::uint32_t row_id = ((reg == 0) ? a.first : a.first2) + out_n;
                 const float* const x_ptr =
                     ((reg == 0) ? a.x : x2) + (static_cast<std::uint64_t>(t) * a.x_stride);
-                const float val = Nvfp4CallExactDotDd<true>(op, row_id, x_ptr, lane);
+                const float val = Nvfp4CallExactDotF64<true>(op, row_id, x_ptr, lane);
                 if (reg == 0) {
                   v0 = val;
                 } else {
@@ -2297,8 +2269,8 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4VectorGluSafeKernel(co
       const float mxu = diff_x2 ? smem_max_x2[t] : mxg;
       const float gv = ts_g_bad ? 0.0f : WarpSum(g[t]);
       const float uv = ts_u_bad ? 0.0f : WarpSum(u[t]);
-      const bool dd_g = NvRowNeedsDd(ts_g_bad, ts_g, mxg, gv);
-      const bool dd_u = NvRowNeedsDd(ts_u_bad, ts_u, mxu, uv);
+      const bool dd_g = NvRowNeedsF64(ts_g_bad, mxg, gv);
+      const bool dd_u = NvRowNeedsF64(ts_u_bad, mxu, uv);
       if (dd_g) dd_g_mask |= 1U << static_cast<std::uint32_t>(t);
       if (dd_u) dd_u_mask |= 1U << static_cast<std::uint32_t>(t);
       if (lane == 0) {
@@ -2338,7 +2310,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4VectorGluSafeKernel(co
             const std::uint32_t row_id = (reg == 0) ? gate_row : up_row;
             const float* const x_ptr =
                 ((reg == 0) ? a.x : x2) + (static_cast<std::uint64_t>(t) * a.x_stride);
-            const float val = Nvfp4CallExactDotDd<kAtoms>(op, row_id, x_ptr, lane);
+            const float val = Nvfp4CallExactDotF64<kAtoms>(op, row_id, x_ptr, lane);
             if (reg == 0) {
               v0 = val;
             } else {
@@ -2363,17 +2335,22 @@ Status LaunchNvfp4StagedAtomsSafe(const Args& a, Stream stream) {
   const char* const what = Regions == 2
                                ? "llmp.decode.vector_glu"
                                : (Outs == 1 ? "llmp.decode.vector" : "llmp.decode.vector_outs");
+  if (AtomScalesGlobal()) {
+    return LaunchWithPdl(
+        Nvfp4StagedAtomsSafeKernel<kSpan, Cols, Outs, Regions, Depth, false, false>, grid, block,
+        AtomPadDiagnostic(), s, a, what);
+  }
   const std::uint64_t scale_bytes = StagedBytes<Nvfp4Atoms>(a.w.k, kSpan, Regions);
   if constexpr (Cols == 4 && Depth <= 2) {
     if ((Regions == 1 || a.x2 == nullptr || a.x2 == a.x) &&
         (scale_bytes + kCoopXBytes) <= BlockSharedBytes()) {
-      return LaunchWithPdl(Nvfp4StagedAtomsSafeKernel<kSpan, Cols, Outs, Regions, Depth, true>,
-                           grid, block, static_cast<std::size_t>(scale_bytes + kCoopXBytes), s, a,
-                           what);
+      return LaunchWithPdl(
+          Nvfp4StagedAtomsSafeKernel<kSpan, Cols, Outs, Regions, Depth, true, true>, grid, block,
+          static_cast<std::size_t>(scale_bytes + kCoopXBytes), s, a, what);
     }
   }
-  return LaunchWithPdl(Nvfp4StagedAtomsSafeKernel<kSpan, Cols, Outs, Regions, Depth, false>, grid,
-                       block, static_cast<std::size_t>(scale_bytes), s, a, what);
+  return LaunchWithPdl(Nvfp4StagedAtomsSafeKernel<kSpan, Cols, Outs, Regions, Depth, true, false>,
+                       grid, block, static_cast<std::size_t>(scale_bytes), s, a, what);
 }
 
 template <int Cols, int Outs, int Regions>
@@ -2383,6 +2360,10 @@ Status LaunchNvfp4StagedAtomsSafeDepth(const Args& a, Stream stream) {
       return LaunchNvfp4StagedAtomsSafe<Cols, Outs, Regions, 1>(a, stream);
     case 2:
       return LaunchNvfp4StagedAtomsSafe<Cols, Outs, Regions, 2>(a, stream);
+    case 4:
+      return LaunchNvfp4StagedAtomsSafe<Cols, Outs, Regions, 4>(a, stream);
+    case 8:
+      return LaunchNvfp4StagedAtomsSafe<Cols, Outs, Regions, 8>(a, stream);
     default:
       break;
   }
@@ -2395,7 +2376,6 @@ Status LaunchNvfp4StagedAtomsSafeDepth(const Args& a, Stream stream) {
 
 template <int Cols, int Regions>
 std::optional<Status> TryLaunchNvfp4StagedAtomsSafe(const Args& a, Stream stream) {
-  if (AtomScalesGlobal()) return std::nullopt;
   const int forced = AtomOutsDiagnostic();
   int outs = forced >= 0 ? forced : StagedAtomsOuts(Cols, a.w.k);
   if (forced < 0) {
@@ -2407,7 +2387,6 @@ std::optional<Status> TryLaunchNvfp4StagedAtomsSafe(const Args& a, Stream stream
     if (narrow_outs4) outs = 2;
     while (outs > 1 && !StagedAtomsFit<Nvfp4Atoms>(a, 2 * outs, Regions)) outs /= 2;
     if (Regions == 2 && Cols <= 2 && outs == 1) return std::nullopt;
-    if (Regions == 1 && Cols == 4 && outs == 2 && !narrow_outs4) return std::nullopt;
   }
   if (outs <= 0 || a.rows == 0 || !StagedAtomsFit<Nvfp4Atoms>(a, 2 * outs, Regions)) {
     return std::nullopt;
