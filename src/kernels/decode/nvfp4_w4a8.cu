@@ -155,11 +155,12 @@ __global__ void QuantizeInt8(const float* x, std::uint64_t x_stride, std::uint32
       chunk_unsafe[(t * kMaxQuantChunks) + bx] = any_unsafe ? std::uint8_t{1} : std::uint8_t{0};
       if (bx == 0) {
         s.xf[t] = 0.5f;  // the weight's integers are 2 · value
-        for (std::uint32_t c = gridDim.x; c < kMaxQuantChunks; ++c) {
-          chunk_unsafe[(t * kMaxQuantChunks) + c] = 0U;
-        }
       }
     }
+  } else if (bx == 0U && gridDim.x > 1U && threadIdx.x >= gridDim.x &&
+             threadIdx.x < kMaxQuantChunks) {
+    auto* chunk_unsafe = reinterpret_cast<std::uint8_t*>(s.row_unsafe);
+    chunk_unsafe[(t * kMaxQuantChunks) + threadIdx.x] = 0U;
   }
   if (bx == 0 && t == 0 && threadIdx.x >= rows && threadIdx.x < kMaxVectorRows) {
     s.row_unsafe[threadIdx.x] = make_uint4(0U, 0U, 0U, 0U);
@@ -838,7 +839,11 @@ Status LaunchCols(const KernelArgs& a, cudaStream_t s) {
     case 2:
       return LaunchOne<2, Atoms, Regions, Staged>(a, s);
     case 3:
-      return LaunchOne<3, Atoms, Regions, Staged>(a, s);
+      if constexpr (Regions == 2 && !Atoms) {
+        return LaunchOne<4, Atoms, Regions, Staged>(a, s);
+      } else {
+        return LaunchOne<3, Atoms, Regions, Staged>(a, s);
+      }
     case 4:
       return LaunchOne<4, Atoms, Regions, Staged>(a, s);
     case 5:
