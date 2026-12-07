@@ -57,7 +57,8 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.6 Engine components | One engine of shared components over llmpalooza's own graph IR: the format layer, one runner and serving adapter, the native importer, every current model migrated within 1% of its current speed, and capability-driven optimization/normalization without checkpoint pins (D-107 to D-110, D-123); `done` (2026-10-17, R14–R19 completed 2026-10-20), see the [record](m36-record.md) | M3 |
 | M3.7 Hardware-roofline optimizations | Post-D-142 shared kernel, fusion, scheduling and byte-reduction optimizations driven by measured GB10, `sm_86`, and `sm_89` bandwidth and Tensor-Core roofline headroom (MoE prefill, EXL3 low-bpw/MoE, ultra-low-bit/C4+ scaling, dense NVFP4/GGUF prefill, quantized KV, adaptive speculative decoding, capability-gated dispatch, live self-tuning); `done` (2026-12-04, `6a670582`) | M3.5 |
 | M3.8 Universal modalities & 3D generation | Universal engine coverage across every remaining modality, I/O format and transport: 3D generation (`sam-3d-objects`, SAM 3D Body, TRELLIS/Hunyuan3D), dense vision (SAM 2/3, depth, detection, pose), music/SFX & stem separation, V2V/ControlNet/upscaling, real-time duplex voice-to-voice (WebSocket), multimodal embeddings & rerankers, extended codecs/containers, and time-series/tabular/VLA/molecular models — qualified at `>= 1.000×` reference floor and optimized toward GB10 hardware-roofline limits | M3.7 |
-| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash, sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs | M3.8 |
+| M3.9 Hybrid drafter + history-copy adaptive speculation | Combine neural drafters (MTP / assistant / block) with adaptive history-copy speculation (`AdaptiveDraftController`) per slot: opportunistic history-first on strong exact n-gram hits and automatic fallback when drafter acceptance drops or $K$ shrinks, with bounded verify-row budgets, clean stateful-drafter catch-up, and verified throughput gains on code-editing and tool-calling workloads without regressing prose or exact verification | M3.8 |
+| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash, sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs | M3.9 |
 | M5 One resident model | Importer, verifier, the three client protocols plus the Gemini API and code completion, TLS and management on the small fixtures | M4 |
 | M6 First useful product | A→B→A with partial retention; switching policy chosen from measurement | M5 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M6 |
@@ -482,13 +483,74 @@ per D-002/D-009).
   concurrent batching, bounded memory admission, spill-retention, and
   cancellation tests on GB10.
 
+## M3.9 — Hybrid drafter + history-copy adaptive speculation  `pending`
+
+Goal: allow models with a configured neural drafter (stored MTP layers,
+companion autoregressive drafters, or block drafters) to combine neural
+drafting with adaptive history-copy speculation (`ema_history_` /
+`AdaptiveDraftController`) per slot, capturing zero-drafter-compute speedups on
+code-editing, diff, verbatim-quote, and tool-calling workloads where prompt and
+recent-history matches outperform or complement the drafter.
+
+**Scope:**
+
+- [ ] **Lift the mutual-exclusion constraint cleanly (`src/engine/decoding.cc`,
+  `src/runtime/component_build.cc`, `src/runtime/llm_execution.cc`):**
+  - Allow `DecodingMode::history_depth > 0` alongside `!mode.drafters.empty()`
+    when configured as per-step **alternatives** (not concatenated), so
+    `DecodingMode::verify_rows()` sizes to `max(drafter_rows, history_depth) + 1`
+    rather than summing them and inflating verify graph shapes or workspace.
+  - Wire `DecodingPolicy::history_propose` on drafter-equipped `Llm` instances
+    and preserve D-092 exact-verify / greedy bit-for-bit guarantees and
+    stochastic rejection-sampling correctness.
+- [ ] **Dual trigger & adaptive arbitration (`AdaptiveDraftController` /
+  per-slot arbiter):**
+  - **Fallback on drafter drop:** when the drafter's adaptive controller
+    (`ema_draft_` or `DraftSchedule`) shrinks $K$ or pauses to $K = 0$, allow
+    `ema_history_` to supply proposals if a history match exists (backing off
+    automatically when history acceptance is also low).
+  - **Opportunistic history-first on strong exact matches:** when CPU history
+    lookup finds a match meeting a minimum match-length threshold (tuned so
+    stateful-drafter catch-up never outweighs the saved draft passes), let
+    history propose directly and skip the GPU drafter pass for that step.
+  - Keep `ema_draft_` / `DraftSchedule` and `ema_history_` accounting strictly
+    isolated so steps handled by one proposer never bias the other's EMA or
+    probe cadence; optionally extend `DrafterChoice`-style expected
+    accepted-tokens-per-ms arbitration when both are active.
+- [ ] **Stateful drafter KV / feature-tap catch-up:**
+  - Verify zero-overhead switching for `borrows_target` / `anchored` drafters
+    (no private drafter KV).
+  - For stateful autoregressive drafters (`catch_up = true`, e.g., Qwen3.8 MTP),
+    ensure committed tokens from history-handled steps advance/catch up
+    `cursor_` and drafter KV cleanly on the next drafter step without stale
+    state or extra full-prompt re-prefill, and measure the exact catch-up
+    break-even threshold.
+- [ ] **Unit tests & real-model ABBA qualification (GB10):**
+  - Unit tests covering hybrid mode validation, `verify_rows()` sizing,
+    isolated EMA updates, fallback on drafter collapse, opportunistic
+    preemption, stateful-drafter catch-up, greedy bit-for-bit parity (D-092),
+    and stochastic sampling (`temperature > 0`) under C1/C2/C4 batching.
+  - Interleaved ABBA benchmarks on GB10 with real drafter-equipped models
+    (e.g., Qwen3.8 MTP, DeepSeek V4 DSpark) across three workload classes:
+    code-editing / diff traces, structured tool-calling traces, and
+    high-entropy prose (no-regression check).
+
+**Exit criteria:**
+
+- Hybrid drafter + history-copy speculation is enabled by default for
+  compatible drafter-equipped models, passes all unit and D-092 exact-verify
+  correctness checks (greedy and sampled, C1/C2/C4), and achieves measured
+  ABBA throughput gains on code-editing and tool-calling traces on GB10 while
+  staying within the 1% parity bound (`>= 0.990×` 95% lower bound, `ci_high >= 1.000×`)
+  on high-entropy prose where history rarely matches.
+
 ## M4 — Two-Spark fast full swap  `pending`
 
 Goal: the same cycle for models too big for one Spark, sharded across both.
 Each node holds its shard on disk, and the conductor loads both shards at
 once.
 
-**Entry:** M3.8 exit (M3.7 exit before 2026-11-30; M3.5 exit before 2026-11-28; M3 exit before 2026-09-29). By entry, model-parallel artifact partitioning is
+**Entry:** M3.9 exit (M3.8 exit before M3.9; M3.7 exit before 2026-11-30; M3.5 exit before 2026-11-28; M3 exit before 2026-09-29). By entry, model-parallel artifact partitioning is
 decided ([artifact-format.md](artifact-format.md#deliberately-open); moved
 from M8's entry), and each model's checkpoint, recipe and baselines are
 pinned and audited as in M3. That decision includes the partitioning
