@@ -191,6 +191,18 @@ std::uint64_t AffineMultiVectorScratch(const format::TensorFormat& format, std::
                                        std::uint64_t rows, std::uint32_t num_projs);
 
 // Decode-shaped: 1 to 16 rows, each weight byte read once.
+//
+// NVFP4 numerical contract (RunVector / RunVectorGlu):
+// - Preserves full F32 input and scale range: no spurious Inf/NaN from FP16
+//   narrowing, no 0*Inf on zero-weight lanes, and no premature subnormal flush.
+//   Inputs outside the product-safe F32 window (|tensor_scale| outside
+//   [2^-64, 2^65) or |x| outside {0} U [2^-45, 2^18], or non-finite) use a
+//   wide binary64 fallback carrying double partials through the final reduction.
+// - Guarantees in-place residual safety (c == y), fixed-plan launch
+//   determinism, and D-092 bitwise row invariance where advertised.
+// - Does not guarantee arbitrary exact-zero catastrophic cancellation recovery
+//   inside FP16-input/FP32-accumulating MMA or F32 vector paths; cancellation
+//   error is bounded by the Higham forward-error budget O(eps) * sum(|w_i x_i|).
 Status RunVector(const Product& product, Stream stream);
 // Decode-shaped: 2 to 4 sibling 4-bit affine projections sharing one input x (e.g. Q/K/V/gate).
 inline constexpr std::uint32_t kMaxMultiVectorProjs = 4;

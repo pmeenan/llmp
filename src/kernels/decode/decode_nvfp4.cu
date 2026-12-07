@@ -2378,17 +2378,19 @@ template <int Cols, int Regions>
 std::optional<Status> TryLaunchNvfp4StagedAtomsSafe(const Args& a, Stream stream) {
   const int forced = AtomOutsDiagnostic();
   int outs = forced >= 0 ? forced : StagedAtomsOuts(Cols, a.w.k);
+  const bool staged_scales = !AtomScalesGlobal();
   if (forced < 0) {
     if (Regions == 2 && Cols == 4 && outs > 2) outs = 2;
     const bool narrow_outs4 =
         (Regions == 1 && Cols == 4 && outs == 4 &&
          ((a.outputs / kStagedRows) * (32U / 8U)) < kStagedDepth1Blocks &&
-         StagedAtomsFit<Nvfp4Atoms>(a, 8, 1));
+         StagedAtomsFit<Nvfp4Atoms>(a, 8, 1, staged_scales));
     if (narrow_outs4) outs = 2;
-    while (outs > 1 && !StagedAtomsFit<Nvfp4Atoms>(a, 2 * outs, Regions)) outs /= 2;
+    while (outs > 1 && !StagedAtomsFit<Nvfp4Atoms>(a, 2 * outs, Regions, staged_scales)) outs /= 2;
     if (Regions == 2 && Cols <= 2 && outs == 1) return std::nullopt;
   }
-  if (outs <= 0 || a.rows == 0 || !StagedAtomsFit<Nvfp4Atoms>(a, 2 * outs, Regions)) {
+  if (outs <= 0 || a.rows == 0 ||
+      !StagedAtomsFit<Nvfp4Atoms>(a, 2 * outs, Regions, staged_scales)) {
     return std::nullopt;
   }
   if (outs == 4) return LaunchNvfp4StagedAtomsSafeDepth<Cols, 4, Regions>(a, stream);

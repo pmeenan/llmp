@@ -17432,4 +17432,62 @@ TEST_F(DecodeGpuTest, Nvfp4W4A8Cols78AndTenChunkQuantize) {
     }
   }
 }
+
+TEST_F(DecodeGpuTest, Nvfp4GluSiluNegativeTailPreservesFiniteProduct) {
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kNOut = 256;
+  const auto make_const = [&](DecoderId id, std::uint8_t code_byte, std::uint8_t scale_byte,
+                              float ts) {
+    HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+    for (std::size_t i = 0; i < host.roles.size(); ++i) {
+      if (host.roles[i] == PartRole::kCodes) {
+        std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(code_byte));
+      } else if (host.roles[i] == PartRole::kBlockScales) {
+        std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(scale_byte));
+      } else if (host.roles[i] == PartRole::kTensorScale) {
+        for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
+             off += sizeof(float)) {
+          std::memcpy(host.bytes[i].data() + off, &ts, sizeof(float));
+        }
+      }
+    }
+    return Upload(host);
+  };
+
+  // gate = -90.0f (E2M1 -1.0 = 0xA, sc = 1.0 = 0x38, ts = 90.0f),
+  // up = 2^126 (E2M1 +1.0 = 0x2, sc = 1.0 = 0x38, ts = 2^126).
+  // silu(-90) * 2^126 = -6.2736254f; expf(90) overflows FLT_MAX if computed naively.
+  const float want = static_cast<float>((-90.0 * std::exp(-90.0)) * std::ldexp(1.0, 126));
+  for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+    SCOPED_TRACE(std::format("id={}", decode::DecoderName(id)));
+    const auto w_gate = make_const(id, 0xAAU, 0x38U, 90.0F);
+    const auto w_up = make_const(id, 0x22U, 0x38U, std::ldexp(1.0F, 126));
+    for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{3}}) {
+      std::vector<float> x_h(rows * kK, 0.0F);
+      for (std::uint64_t r = 0; r < rows; ++r) x_h[(r * kK) + 0U] = 1.0F;
+      const Buffer x_dev(x_h);
+      const Buffer y_dev(rows * kNOut * sizeof(float));
+      ASSERT_TRUE(decode::RunVectorGlu({.gate = w_gate->weight(),
+                                        .gate_first = 0,
+                                        .up = w_up->weight(),
+                                        .up_first = 0,
+                                        .outputs = kNOut,
+                                        .glu = {.kind = ir::GluKind::kSwiGlu},
+                                        .x = x_dev.as<float>(),
+                                        .rows = rows,
+                                        .x_stride = kK,
+                                        .y = y_dev.as<float>(),
+                                        .y_stride = kNOut,
+                                        .vector_path = decode::VectorPath::kAutoRows},
+                                       nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got = y_dev.Get<float>();
+      for (std::uint64_t i = 0; i < rows * kNOut; ++i) {
+        ASSERT_NEAR(got[i], want, std::fabs(want) * 1e-5F)
+            << "rows=" << rows << " i=" << i;
+      }
+    }
+  }
+}
 }  // namespace

@@ -117,7 +117,14 @@ __device__ __forceinline__ float WarpSum(float v) {
   return v;
 }
 
-__device__ __forceinline__ float Silu(float g) { return g / (1.0f + expf(-g)); }
+__device__ __forceinline__ float Silu(float g) {
+  if (g < -80.0f) {
+    if (g < -709.0f) return -0.0f;
+    const double gd = static_cast<double>(g);
+    return static_cast<float>(gd * exp(gd));
+  }
+  return g / (1.0f + expf(-g));
+}
 
 // ir::GluKind: kSwiGlu 0, kGeGluErf 1, kGeGluTanh 2, kSwiGluClamp 3, kSwiGluSoftcap 5.
 __device__ __forceinline__ float Glu(std::uint8_t kind, float g, float u, float limit,
@@ -2795,14 +2802,14 @@ inline std::uint64_t BlockSharedBytes() {
 // rows whole, the scales' lines aligned, the staged bytes within the
 // default shared memory): `regions` 2 for a GLU's two weights.
 template <class D = Nvfp4Atoms>
-inline bool StagedAtomsFit(const Args& a, int span, int regions) {
+inline bool StagedAtomsFit(const Args& a, int span, int regions, bool staged = true) {
   constexpr std::uint32_t kScaleBlock = StagedAtomsTraits<D>::kScaleBlock;
   const auto aligned = [](const Operand& p) {
     return (reinterpret_cast<std::uintptr_t>(p.scales) % 16U) == 0 &&
            p.k % (kScaleBlock * kAtomBlocks) == 0;
   };
   return a.outputs > 0 && a.outputs % kStagedRows == 0 && a.first % kStagedRows == 0 &&
-         aligned(a.w) && StagedBytes<D>(a.w.k, span, regions) <= BlockSharedBytes() &&
+         aligned(a.w) && (!staged || StagedBytes<D>(a.w.k, span, regions) <= BlockSharedBytes()) &&
          (regions == 1 || (a.first2 % kStagedRows == 0 && a.w2.k == a.w.k && aligned(a.w2)));
 }
 

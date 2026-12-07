@@ -118,7 +118,14 @@ __device__ __forceinline__ float RowScale(const Operand& p, std::uint32_t row) {
                                : __ldg(p.tensor_scale);
 }
 
-__device__ __forceinline__ float Sm86Silu(float g) { return g / (1.0f + expf(-g)); }
+__device__ __forceinline__ float Sm86Silu(float g) {
+  if (g < -80.0f) {
+    if (g < -709.0f) return -0.0f;
+    const double gd = static_cast<double>(g);
+    return static_cast<float>(gd * exp(gd));
+  }
+  return g / (1.0f + expf(-g));
+}
 
 __device__ __forceinline__ float Sm86Glu(std::uint8_t kind, float g, float u, float limit) {
   switch (kind) {
