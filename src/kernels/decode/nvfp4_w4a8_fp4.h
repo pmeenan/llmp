@@ -22,7 +22,7 @@ namespace llmp::kernels::decode {
 // 2 · value): x ≈ xq / 2 · xs · 4 · xf, the GEMM's dequantized value.
 Status QuantizeNvfp4W4A8Fp4(const float* x, std::uint64_t x_stride, std::uint64_t k,
                             std::uint64_t rows, std::int8_t* xq, float* xs, float* xf,
-                            std::uint32_t* row_unsafe, Stream stream);
+                            std::uint64_t* row_unsafe, Stream stream);
 
 }  // namespace llmp::kernels::decode
 

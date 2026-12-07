@@ -55,7 +55,7 @@ __device__ __forceinline__ bool Fp4IsSafeFactor(float v) {
 
 __global__ void QuantizeFp4(const float* x, std::uint64_t x_stride, int k,
                             std::int8_t* __restrict__ xq, float* __restrict__ xs,
-                            float* __restrict__ xf, std::uint32_t* __restrict__ row_unsafe) {
+                            float* __restrict__ xf, std::uint64_t* __restrict__ row_unsafe) {
   Fp4QuantPdlSync();
   __shared__ float warp_amax[32];
   const auto t = static_cast<std::uint64_t>(blockIdx.y);
@@ -68,11 +68,11 @@ __global__ void QuantizeFp4(const float* x, std::uint64_t x_stride, int k,
     xf[t] = f;
     // Block scales xs are UE4M3 values in {0} U [2^-9, 448], always inside the
     // safe FMA range [2^-60, 2^36); extreme row scales are caught here via xf.
-    if (row_unsafe != nullptr) row_unsafe[t] = Fp4IsSafeFactor(f) ? 0U : 1U;
+    if (row_unsafe != nullptr) row_unsafe[t] = Fp4IsSafeFactor(f) ? 0ULL : 1ULL;
   }
   if (blockIdx.x == 0 && blockIdx.y == 0 && row_unsafe != nullptr && threadIdx.x >= gridDim.y &&
       threadIdx.x < 16U) {
-    row_unsafe[threadIdx.x] = 0U;
+    row_unsafe[threadIdx.x] = 0ULL;
   }
   const int b = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
   if (b < blocks) {
@@ -109,7 +109,7 @@ __global__ void QuantizeFp4(const float* x, std::uint64_t x_stride, int k,
 
 Status QuantizeNvfp4W4A8Fp4(const float* x, std::uint64_t x_stride, std::uint64_t k,
                             std::uint64_t rows, std::int8_t* xq, float* xs, float* xf,
-                            std::uint32_t* row_unsafe, Stream stream) {
+                            std::uint64_t* row_unsafe, Stream stream) {
   if (k == 0 || k % 16U != 0 || k > (1U << 30U) || rows == 0)
     return std::unexpected(std::string("nvfp4 w4a8 fp4 quantization: K a multiple of 16, rows"));
   if (rows > 65535U) return std::unexpected(std::string("nvfp4 w4a8 fp4 quantization: rows"));

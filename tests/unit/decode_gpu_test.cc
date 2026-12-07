@@ -15854,4 +15854,212 @@ TEST_F(DecodeGpuTest, Nvfp4W4A8PrecomputedRowUnsafeEarlyExitAndReuse) {
     }
   }
 }
+
+// Regression (M3.7 P2 fixes on W4A8):
+// - Cols=6 specialization (M=5, M=6) matches M=1 bit-for-bit (D-092) for both
+//   split and scale-atom layouts, safe and mixed safe/unsafe rows, and GLU.
+// - 8-chunk quantizer (K=28,672 = 7 chunks) captures an unsafe block in chunk 6
+//   and preserves row_unsafe across rows=9 (t0=8) and quantized==true reuse.
+TEST_F(DecodeGpuTest, Nvfp4W4A8Cols6AndEightChunkQuantize) {
+  const float kTwoNeg149 = std::ldexp(1.0F, -149);
+  const float kTwo26 = std::ldexp(1.0F, 26);
+
+  auto make_const_weight = [&](DecoderId id, std::uint64_t k, std::uint64_t n, float ts_val,
+                               std::uint8_t code_byte, std::uint8_t scale_byte) {
+    HostWeight host = MakeWeight(id, k, n, 1, rng_, /*tensor_scale=*/true, 1);
+    for (std::size_t i = 0; i < host.roles.size(); ++i) {
+      if (host.roles[i] == PartRole::kCodes) {
+        std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(code_byte));
+      } else if (host.roles[i] == PartRole::kBlockScales) {
+        std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(scale_byte));
+      } else if (host.roles[i] == PartRole::kTensorScale) {
+        for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
+             off += sizeof(float)) {
+          std::memcpy(host.bytes[i].data() + off, &ts_val, sizeof(float));
+        }
+      }
+    }
+    return Upload(host);
+  };
+
+  for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+    SCOPED_TRACE(std::format("id={}", decode::DecoderName(id)));
+
+    // 1. M=5 and M=6 D-092 bit-for-bit row invariance vs M=1 (random weights,
+    //    both kInt8 with mixed safe/unsafe rows and kFp4, plus GLU).
+    {
+      constexpr std::uint64_t kK = 256;
+      constexpr std::uint64_t kNOut = 256;
+      const auto w = Upload(MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1));
+      const auto w_up = Upload(MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1));
+      for (const std::uint64_t rows : {std::uint64_t{5}, std::uint64_t{6}}) {
+        for (const decode::W4A8Input input : {decode::W4A8Input::kInt8, decode::W4A8Input::kFp4}) {
+          std::vector<float> x_h(rows * kK, 0.0F);
+          for (std::uint64_t r = 0; r < rows; ++r) {
+            if (input == decode::W4A8Input::kInt8 && r == rows - 1U) {
+              x_h[(r * kK) + 0U] = 127.0F * kTwoNeg149;  // last live row unsafe
+            } else {
+              for (std::uint64_t k = 0; k < kK; ++k) {
+                const float sign = ((r + k) % 2U == 0U) ? 1.0F : -1.0F;
+                x_h[(r * kK) + k] = sign * 0.125F * static_cast<float>(((r * 3U + k) % 9U) + 1U);
+              }
+            }
+          }
+          const Buffer x_dev(x_h);
+          const std::uint64_t sb = decode::Nvfp4W4A8Scratch(kK, rows);
+          const Buffer scratch(sb);
+          const Buffer y_dev(rows * kNOut * sizeof(float));
+          const Buffer y_glu_dev(rows * kNOut * sizeof(float));
+          ASSERT_TRUE(decode::RunNvfp4W4A8({.weight = w->weight(),
+                                            .first = 0,
+                                            .outputs = kNOut,
+                                            .x = x_dev.as<float>(),
+                                            .rows = rows,
+                                            .x_stride = kK,
+                                            .y = y_dev.as<float>(),
+                                            .y_stride = kNOut,
+                                            .scratch = scratch.as<void>(),
+                                            .scratch_bytes = sb},
+                                           input, nullptr)
+                          .has_value());
+          ASSERT_TRUE(decode::RunNvfp4W4A8Glu({.gate = w->weight(),
+                                               .gate_first = 0,
+                                               .up = w_up->weight(),
+                                               .up_first = 0,
+                                               .outputs = kNOut,
+                                               .glu = {.kind = ir::GluKind::kSwiGlu},
+                                               .x = x_dev.as<float>(),
+                                               .rows = rows,
+                                               .x_stride = kK,
+                                               .y = y_glu_dev.as<float>(),
+                                               .y_stride = kNOut},
+                                              input, scratch.as<void>(), sb, nullptr)
+                          .has_value());
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          const auto got = y_dev.Get<float>();
+          const auto got_glu = y_glu_dev.Get<float>();
+
+          const std::uint64_t sb1 = decode::Nvfp4W4A8Scratch(kK, 1);
+          const Buffer scratch1(sb1);
+          const Buffer y1_dev(kNOut * sizeof(float));
+          const Buffer y1_glu_dev(kNOut * sizeof(float));
+          for (std::uint64_t r = 0; r < rows; ++r) {
+            std::vector<float> x1(x_h.begin() + static_cast<std::ptrdiff_t>(r * kK),
+                                  x_h.begin() + static_cast<std::ptrdiff_t>((r + 1U) * kK));
+            const Buffer x1_dev(x1);
+            ASSERT_TRUE(decode::RunNvfp4W4A8({.weight = w->weight(),
+                                              .first = 0,
+                                              .outputs = kNOut,
+                                              .x = x1_dev.as<float>(),
+                                              .rows = 1,
+                                              .x_stride = kK,
+                                              .y = y1_dev.as<float>(),
+                                              .y_stride = kNOut,
+                                              .scratch = scratch1.as<void>(),
+                                              .scratch_bytes = sb1},
+                                             input, nullptr)
+                            .has_value());
+            ASSERT_TRUE(decode::RunNvfp4W4A8Glu({.gate = w->weight(),
+                                                 .gate_first = 0,
+                                                 .up = w_up->weight(),
+                                                 .up_first = 0,
+                                                 .outputs = kNOut,
+                                                 .glu = {.kind = ir::GluKind::kSwiGlu},
+                                                 .x = x1_dev.as<float>(),
+                                                 .rows = 1,
+                                                 .x_stride = kK,
+                                                 .y = y1_glu_dev.as<float>(),
+                                                 .y_stride = kNOut},
+                                                input, scratch1.as<void>(), sb1, nullptr)
+                            .has_value());
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto got1 = y1_dev.Get<float>();
+            const auto got1_glu = y1_glu_dev.Get<float>();
+            for (std::uint64_t o = 0; o < kNOut; ++o) {
+              std::uint32_t bm = 0, b1 = 0, gm = 0, g1 = 0;
+              std::memcpy(&bm, &got[(r * kNOut) + o], sizeof(bm));
+              std::memcpy(&b1, &got1[o], sizeof(b1));
+              ASSERT_EQ(bm, b1) << "Cols=6 D-092 mismatch rows=" << rows << " r=" << r
+                                << " o=" << o;
+              std::memcpy(&gm, &got_glu[(r * kNOut) + o], sizeof(gm));
+              std::memcpy(&g1, &got1_glu[o], sizeof(g1));
+              ASSERT_EQ(gm, g1) << "Cols=6 GLU D-092 mismatch rows=" << rows << " r=" << r
+                                << " o=" << o;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. K = 28,672 (Llama 70B down_proj, 7 quantizer chunks) with an unsafe
+    //    subnormal block ONLY in chunk 6 (block 6 * 256 + 17 = 1553), rows = 9
+    //    (exercising t0 = 8 row_unsafe pointer offset + quantized==true reuse).
+    {
+      constexpr std::uint64_t kLongK = 28672;
+      constexpr std::uint64_t kNOut = 128;
+      constexpr std::uint64_t kLongRows = 9;
+      constexpr std::uint64_t kChunk6Idx = ((6U * 256U) + 17U) * 16U;
+      const auto w_safe_ts_sub = make_const_weight(id, kLongK, kNOut, kTwo26,
+                                                   /*code_byte=*/0x44U, /*scale_byte=*/0x01U);
+      std::vector<float> x_h(kLongRows * kLongK, 0.0F);
+      for (std::uint64_t r = 0; r < kLongRows; ++r) {
+        if (r == 1 || r == 5 || r == 8) {
+          x_h[(r * kLongK) + kChunk6Idx] = 127.0F * kTwoNeg149;
+        } else {
+          x_h[(r * kLongK) + 0U] = 1.0F;
+        }
+      }
+      const Buffer x_dev(x_h);
+      const std::uint64_t sb = decode::Nvfp4W4A8Scratch(kLongK, kLongRows);
+      const Buffer scratch(sb);
+      const Buffer y1_dev(kLongRows * kNOut * sizeof(float));
+      const Buffer y2_dev(kLongRows * kNOut * sizeof(float));
+      ASSERT_TRUE(decode::RunNvfp4W4A8({.weight = w_safe_ts_sub->weight(),
+                                        .first = 0,
+                                        .outputs = kNOut,
+                                        .x = x_dev.as<float>(),
+                                        .rows = kLongRows,
+                                        .x_stride = kLongK,
+                                        .y = y1_dev.as<float>(),
+                                        .y_stride = kNOut,
+                                        .scratch = scratch.as<void>(),
+                                        .scratch_bytes = sb},
+                                       decode::W4A8Input::kInt8, nullptr, /*quantized=*/false)
+                      .has_value());
+      ASSERT_TRUE(decode::RunNvfp4W4A8({.weight = w_safe_ts_sub->weight(),
+                                        .first = 0,
+                                        .outputs = kNOut,
+                                        .x = x_dev.as<float>(),
+                                        .rows = kLongRows,
+                                        .x_stride = kLongK,
+                                        .y = y2_dev.as<float>(),
+                                        .y_stride = kNOut,
+                                        .scratch = scratch.as<void>(),
+                                        .scratch_bytes = sb},
+                                       decode::W4A8Input::kInt8, nullptr, /*quantized=*/true)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got1 = y1_dev.Get<float>();
+      const auto got2 = y2_dev.Get<float>();
+      for (std::uint64_t r : {std::uint64_t{1}, std::uint64_t{5}, std::uint64_t{8}}) {
+        for (std::uint64_t o = 0; o < kNOut; ++o) {
+          ASSERT_EQ(got1[(r * kNOut) + o], 0x1.fcp-125F)
+              << "7-chunk chunk6 unsafe r=" << r << " o=" << o;
+          ASSERT_EQ(got2[(r * kNOut) + o], 0x1.fcp-125F)
+              << "7-chunk chunk6 reuse r=" << r << " o=" << o;
+        }
+      }
+      // Safe rows: code 4 (+2.0) * scale 2^-9 * ts 2^26 * x=1.0 = 2^18.
+      const float want_safe = std::ldexp(1.0F, 18);
+      for (std::uint64_t r : {std::uint64_t{0}, std::uint64_t{4}, std::uint64_t{7}}) {
+        for (std::uint64_t o = 0; o < kNOut; ++o) {
+          ASSERT_FLOAT_EQ(got1[(r * kNOut) + o], want_safe)
+              << "7-chunk safe r=" << r << " o=" << o;
+          ASSERT_FLOAT_EQ(got2[(r * kNOut) + o], want_safe)
+              << "7-chunk safe reuse r=" << r << " o=" << o;
+        }
+      }
+    }
+  }
+}
 }  // namespace

@@ -45,6 +45,7 @@ constexpr int kWarps = 8;
 constexpr int kOuts = 4;               // output rows a warp
 constexpr std::uint32_t kColumn = 64;  // K values a lane step: four blocks
 constexpr std::uint32_t kMaxCols = 8;  // input rows a launch (16: two launches)
+constexpr std::uint32_t kMaxQuantChunks = 8U;  // up to 8 * 256 * 16 = 32768 K per pass
 constexpr std::uint64_t kAlign = 256;
 
 constexpr std::uint64_t Align(std::uint64_t v) { return (v + kAlign - 1U) / kAlign * kAlign; }
@@ -53,11 +54,11 @@ struct Scratch {
   std::int8_t* xq;
   float* xs;
   float* xf;
-  std::uint32_t* row_unsafe;
+  std::uint64_t* row_unsafe;
 };
 
 static_assert((kMaxVectorRows * sizeof(float)) <= 64U &&
-              (64U + (kMaxVectorRows * sizeof(std::uint32_t))) <= kAlign);
+              (64U + (kMaxVectorRows * sizeof(std::uint64_t))) <= kAlign);
 
 Scratch ScratchOf(void* base, std::uint64_t k, std::uint64_t rows) {
   auto* b = static_cast<std::uint8_t*>(base);
@@ -66,7 +67,7 @@ Scratch ScratchOf(void* base, std::uint64_t k, std::uint64_t rows) {
   return {.xq = reinterpret_cast<std::int8_t*>(b),
           .xs = reinterpret_cast<float*>(b + q),
           .xf = reinterpret_cast<float*>(b + q + s),
-          .row_unsafe = reinterpret_cast<std::uint32_t*>(b + q + s + 64U)};
+          .row_unsafe = reinterpret_cast<std::uint64_t*>(b + q + s + 64U)};
 }
 
 constexpr int kF32ExpBias = 127;
@@ -146,16 +147,16 @@ __global__ void QuantizeInt8(const float* x, std::uint64_t x_stride, std::uint32
   DecodePdlLc();
   auto* chunk_unsafe = reinterpret_cast<std::uint8_t*>(s.row_unsafe);
   if (threadIdx.x == 0) {
-    chunk_unsafe[(t * 4U) + bx] = any_unsafe ? std::uint8_t{1} : std::uint8_t{0};
+    chunk_unsafe[(t * kMaxQuantChunks) + bx] = any_unsafe ? std::uint8_t{1} : std::uint8_t{0};
     if (bx == 0) {
       s.xf[t] = 0.5f;  // the weight's integers are 2 · value
-      for (std::uint32_t c = gridDim.x; c < 4U; ++c) {
-        chunk_unsafe[(t * 4U) + c] = 0U;
+      for (std::uint32_t c = gridDim.x; c < kMaxQuantChunks; ++c) {
+        chunk_unsafe[(t * kMaxQuantChunks) + c] = 0U;
       }
     }
   }
   if (bx == 0 && t == 0 && threadIdx.x >= rows && threadIdx.x < kMaxVectorRows) {
-    s.row_unsafe[threadIdx.x] = 0U;
+    s.row_unsafe[threadIdx.x] = 0ULL;
   }
 }
 
@@ -178,6 +179,7 @@ struct KernelArgs {
   const std::int8_t* xq = nullptr;
   const float* xs = nullptr;
   const float* xf = nullptr;
+  const std::uint64_t* row_unsafe = nullptr;
   float* y = nullptr;
   std::uint64_t y_stride = 0;
   const float* c = nullptr;
@@ -295,7 +297,7 @@ __device__ __forceinline__ double W4A8WarpDotF64Impl(
 // activation scale, row factor, or tensor scale leaves the safe FMA range.
 // Invoked only at the cold tail of W4A8KernelBody with flat scalar/pointer
 // arguments so inlining avoids ABI-call register spills on the hot path while
-// keeping zero spills on all Cols=1,2,3,4,8 and reading staged SMEM scales
+// keeping zero spills on all Cols=1,2,3,4,6,8 and reading staged SMEM scales
 // when Staged is enabled.
 template <bool Atoms, bool Staged>
 __device__ __forceinline__ void W4A8WarpFallbackF64R1(
@@ -386,7 +388,7 @@ __device__ __forceinline__ void W4A8WarpFallbackF64R2(
 }
 
 // One region's (weight's) column c sums over the input rows into acc.
-template <int Cols, bool Atoms, bool Staged>
+template <int Cols, bool Atoms, int Regions, bool Staged>
 __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* const code[kOuts],
                                        const std::uint8_t* const scale[kOuts], const uint4* staged,
                                        std::uint32_t c, bool cold, const KernelArgs& a,
@@ -506,9 +508,15 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
         w[2 * i] = Fp4x4(words[i]);
         w[(2 * i) + 1] = Fp4x4(words[i] >> 16U);
       }
+      // For Cols=3 (exact M=3) and Cols=6 Regions=1 (t < 5 always live since
+      // Cols=6 serves M=5,6), dropping the per-row guard lets nvcc hoist live
+      // rows' activations out of the output loop with 0 spills. Cols=4 keeps
+      // its guard so W4A8KernelDense stays <= 80 registers (3 blocks/SM) with
+      // 0 spills, and Regions=2 keeps its guard to stay <= 128 registers.
 #pragma unroll
       for (int t = 0; t < Cols; ++t) {
-        if (Cols <= 3 || static_cast<std::uint32_t>(t) < a.rows) {
+        if (Cols <= 3 || (Cols == 6 && Regions == 1 && t < 5) ||
+            static_cast<std::uint32_t>(t) < a.rows) {
           // Coherent loads (no __ldg) so PDL never hoists producer-written
           // quantized activations ahead of DecodePdlSync() (RE-069).
           const auto* xr = reinterpret_cast<const uint4*>(
@@ -543,57 +551,66 @@ __device__ __forceinline__ void W4A8KernelBody(const KernelArgs& a) {
   DecodePdlSync();
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t warp = threadIdx.x >> 5U;
-  std::uint32_t n[kOuts];
-  bool live[kOuts];
-#pragma unroll
-  for (int o = 0; o < kOuts; ++o) {
-    const std::uint32_t v = OutputOf<Atoms>(blockIdx.x, warp, o);
-    live[o] = v < a.outputs;
-    n[o] = min(v, a.outputs - 1U);
-  }
-  if (!Staged && !live[0]) {
-    DecodePdlLc();
-    return;  // staged: whole atoms, every warp live
-  }
-  const bool cold = (static_cast<std::uint64_t>(a.outputs) * a.w.row_bytes) > kColdWeightBytes;
-  const std::uint32_t columns = a.w.k / kColumn;
+  const std::uint8_t* code[Regions][kOuts];
+  const std::uint8_t* scale[Regions][kOuts];
   bool ts_safe = true;
-  if (a.w.tensor_scale != nullptr) {
-    if (a.w.rows_per_scale >= a.first + a.outputs) {
-      ts_safe = W4A8IsSafeFactor(__ldg(a.w.tensor_scale));
-    } else {
+  {
+    std::uint32_t n[kOuts];
 #pragma unroll
-      for (int o = 0; o < kOuts; ++o) {
-        if (!W4A8IsSafeFactor(RowScale(a.w, a.first + n[o]))) ts_safe = false;
+    for (int o = 0; o < kOuts; ++o) {
+      const std::uint32_t v = OutputOf<Atoms>(blockIdx.x, warp, o);
+      if (o == 0 && !Staged && v >= a.outputs) {
+        DecodePdlLc();
+        return;  // staged: whole atoms, every warp live
       }
+      n[o] = min(v, a.outputs - 1U);
     }
-  }
-  if constexpr (Regions == 2) {
-    if (a.w2.tensor_scale != nullptr) {
-      if (a.w2.rows_per_scale >= a.first2 + a.outputs) {
-        if (!W4A8IsSafeFactor(__ldg(a.w2.tensor_scale))) ts_safe = false;
+    if (a.w.tensor_scale != nullptr) {
+      if (a.w.rows_per_scale >= a.first + a.outputs) {
+        ts_safe = W4A8IsSafeFactor(__ldg(a.w.tensor_scale));
       } else {
 #pragma unroll
         for (int o = 0; o < kOuts; ++o) {
-          if (!W4A8IsSafeFactor(RowScale(a.w2, a.first2 + n[o]))) ts_safe = false;
+          if (!W4A8IsSafeFactor(RowScale(a.w, a.first + n[o]))) ts_safe = false;
         }
       }
     }
+    if constexpr (Regions == 2) {
+      if (a.w2.tensor_scale != nullptr) {
+        if (a.w2.rows_per_scale >= a.first2 + a.outputs) {
+          if (!W4A8IsSafeFactor(__ldg(a.w2.tensor_scale))) ts_safe = false;
+        } else {
+#pragma unroll
+          for (int o = 0; o < kOuts; ++o) {
+            if (!W4A8IsSafeFactor(RowScale(a.w2, a.first2 + n[o]))) ts_safe = false;
+          }
+        }
+      }
+    }
+    Pointers<Atoms>(a.w, a.first, n, code[0], scale[0]);
+    if constexpr (Regions == 2) Pointers<Atoms>(a.w2, a.first2, n, code[1], scale[1]);
   }
+  const bool cold = (static_cast<std::uint64_t>(a.outputs) * a.w.row_bytes) > kColdWeightBytes;
+  const std::uint32_t columns = a.w.k / kColumn;
   const std::uint32_t all_rows_mask = (1U << a.rows) - 1U;
   // Coherent 128-bit load(s) (no __ldg) so PDL never hoists producer-written
-  // row_unsafe ahead of DecodePdlSync() (RE-069). row_unsafe sits at +64 bytes
-  // (+16 floats) after xf in Scratch, so a.xf + 16 tracks t0 across LaunchAll
-  // splits with zero extra KernelArgs bytes, and row_unsafe[t] already covers
-  // both block scales (xs) and row factors (xf) for kInt8 and kFp4.
-  const auto* row_unsafe = reinterpret_cast<const std::uint32_t*>(a.xf + 16);
-  const uint4 ru0 = *reinterpret_cast<const uint4*>(row_unsafe);
-  std::uint32_t act_unsafe = (ru0.x != 0U ? 1U : 0U) | (ru0.y != 0U ? 2U : 0U) |
-                             (ru0.z != 0U ? 4U : 0U) | (ru0.w != 0U ? 8U : 0U);
+  // row_unsafe ahead of DecodePdlSync() (RE-069). Each row owns 8 bytes
+  // (up to 8 quantization chunks for kInt8, or 0/1 for kFp4) and LaunchAll
+  // advances row_unsafe by t0 alongside xf.
+  const auto* ru_vec = reinterpret_cast<const ulonglong2*>(a.row_unsafe);
+  const ulonglong2 ru0 = ru_vec[0];
+  std::uint32_t act_unsafe = (ru0.x != 0ULL ? 1U : 0U) | (ru0.y != 0ULL ? 2U : 0U);
+  if constexpr (Cols > 2) {
+    const ulonglong2 ru1 = ru_vec[1];
+    act_unsafe |= (ru1.x != 0ULL ? 4U : 0U) | (ru1.y != 0ULL ? 8U : 0U);
+  }
   if constexpr (Cols > 4) {
-    const uint4 ru1 = *reinterpret_cast<const uint4*>(row_unsafe + 4);
-    act_unsafe |= (ru1.x != 0U ? 16U : 0U) | (ru1.y != 0U ? 32U : 0U) | (ru1.z != 0U ? 64U : 0U) |
-                  (ru1.w != 0U ? 128U : 0U);
+    const ulonglong2 ru2 = ru_vec[2];
+    act_unsafe |= (ru2.x != 0ULL ? 16U : 0U) | (ru2.y != 0ULL ? 32U : 0U);
+  }
+  if constexpr (Cols > 6) {
+    const ulonglong2 ru3 = ru_vec[3];
+    act_unsafe |= (ru3.x != 0ULL ? 64U : 0U) | (ru3.y != 0ULL ? 128U : 0U);
   }
   const std::uint32_t warp_unsafe_mask = ts_safe ? (act_unsafe & all_rows_mask) : all_rows_mask;
   const bool all_unsafe = (__all_sync(0xFFFFFFFFU, warp_unsafe_mask == all_rows_mask) != 0);
@@ -621,10 +638,6 @@ __device__ __forceinline__ void W4A8KernelBody(const KernelArgs& a) {
     }
     __syncthreads();
   }
-  const std::uint8_t* code[Regions][kOuts];
-  const std::uint8_t* scale[Regions][kOuts];
-  Pointers<Atoms>(a.w, a.first, n, code[0], scale[0]);
-  if constexpr (Regions == 2) Pointers<Atoms>(a.w2, a.first2, n, code[1], scale[1]);
   float acc[Regions][kOuts][Cols];
 #pragma unroll
   for (int r = 0; r < Regions; ++r)
@@ -635,10 +648,10 @@ __device__ __forceinline__ void W4A8KernelBody(const KernelArgs& a) {
   // When all_unsafe, start c at columns so the FP32 K-loop executes 0
   // iterations without wrapping the loop/WarpSum epilogue in a branch.
   for (std::uint32_t c = all_unsafe ? columns : lane; c < columns; c += 32U) {
-    Column<Cols, Atoms, Staged>(a.w, code[0], scale[0], staged[0], c, cold, a, acc[0]);
+    Column<Cols, Atoms, Regions, Staged>(a.w, code[0], scale[0], staged[0], c, cold, a, acc[0]);
     if constexpr (Regions == 2)
-      Column<Cols, Atoms, Staged>(a.w2, code[1], scale[1], staged[Regions - 1], c, cold, a,
-                                  acc[1]);
+      Column<Cols, Atoms, Regions, Staged>(a.w2, code[1], scale[1], staged[Regions - 1], c, cold, a,
+                                           acc[1]);
   }
   if (__builtin_expect(warp_unsafe_mask == 0U, 1)) {
     DecodePdlLc();
@@ -659,11 +672,16 @@ __device__ __forceinline__ void W4A8KernelBody(const KernelArgs& a) {
     }
   }
   if (lane == 0) {
+    std::uint32_t n_ep[kOuts];
+    bool live_ep[kOuts];
     float ts[Regions][kOuts];
 #pragma unroll
     for (int o = 0; o < kOuts; ++o) {
-      ts[0][o] = RowScale(a.w, a.first + n[o]);
-      if constexpr (Regions == 2) ts[1][o] = RowScale(a.w2, a.first2 + n[o]);
+      const std::uint32_t v = OutputOf<Atoms>(blockIdx.x, warp, o);
+      live_ep[o] = v < a.outputs;
+      n_ep[o] = min(v, a.outputs - 1U);
+      ts[0][o] = RowScale(a.w, a.first + n_ep[o]);
+      if constexpr (Regions == 2) ts[1][o] = RowScale(a.w2, a.first2 + n_ep[o]);
     }
 #pragma unroll
     for (int t = 0; t < Cols; ++t) {
@@ -672,7 +690,7 @@ __device__ __forceinline__ void W4A8KernelBody(const KernelArgs& a) {
         const float f = a.xf[t];
 #pragma unroll
         for (int o = 0; o < kOuts; ++o) {
-          if (live[o]) {
+          if (live_ep[o]) {
             const float g = __fmul_rn(acc[0][o][t], (f * ts[0][o]));
             float out = g;
             if constexpr (Regions == 2) {
@@ -680,12 +698,12 @@ __device__ __forceinline__ void W4A8KernelBody(const KernelArgs& a) {
               out = Glu(a.glu, g, u, a.limit);
             } else {
               if (a.c != nullptr) {
-                out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]]);
+                out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n_ep[o]]);
               }
               const float r = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
               out = a.relu2 ? r : out;
             }
-            a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;
+            a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n_ep[o]] = out;
           }
         }
       }
@@ -785,6 +803,9 @@ Status LaunchCols(const KernelArgs& a, cudaStream_t s) {
       return LaunchOne<3, Atoms, Regions, Staged>(a, s);
     case 4:
       return LaunchOne<4, Atoms, Regions, Staged>(a, s);
+    case 5:
+    case 6:
+      return LaunchOne<6, Atoms, Regions, Staged>(a, s);
     default:
       return LaunchOne<8, Atoms, Regions, Staged>(a, s);
   }
@@ -801,6 +822,7 @@ Status LaunchAll(KernelArgs a, bool atoms, std::uint64_t k, cudaStream_t s) {
     part.xq = a.xq + (static_cast<std::uint64_t>(t0) * k);
     part.xs = a.xs + (static_cast<std::uint64_t>(t0) * (k / kNvfp4Block));
     part.xf = a.xf + t0;
+    part.row_unsafe = a.row_unsafe + t0;
     part.y = a.y + (static_cast<std::uint64_t>(t0) * a.y_stride);
     if (a.c != nullptr) part.c = a.c + (static_cast<std::uint64_t>(t0) * a.c_stride);
     const bool staged = atoms && StagedBytes(k, Regions) <= OptInBytes();
@@ -830,7 +852,7 @@ Status Quantize(const float* x, std::uint64_t x_stride, std::uint64_t k, std::ui
     return QuantizeNvfp4W4A8Fp4(x, x_stride, k, rows, s.xq, s.xs, s.xf, s.row_unsafe, stream);
   const auto blocks = static_cast<std::uint32_t>(k / kNvfp4Block);
   constexpr unsigned kThreads = 256U;
-  const unsigned num_chunks = std::min((blocks + kThreads - 1U) / kThreads, 4U);
+  const unsigned num_chunks = std::min((blocks + kThreads - 1U) / kThreads, kMaxQuantChunks);
   const dim3 grid(num_chunks, static_cast<unsigned>(rows));
   return LaunchWithPdl(QuantizeInt8, grid, dim3(kThreads), 0, stream, "nvfp4 w4a8 quantization", x,
                        x_stride, static_cast<std::uint32_t>(k), static_cast<std::uint32_t>(rows),
@@ -894,6 +916,7 @@ Status RunNvfp4W4A8(const Product& p, W4A8Input input, Stream stream, bool quant
   a.xq = scratch.xq;
   a.xs = scratch.xs;
   a.xf = scratch.xf;
+  a.row_unsafe = scratch.row_unsafe;
   a.y = p.y;
   a.y_stride = p.y_stride;
   a.c = p.c;
@@ -938,6 +961,7 @@ Status RunNvfp4W4A8Glu(const GluProduct& p, W4A8Input input, void* scratch_base,
   a.xq = scratch.xq;
   a.xs = scratch.xs;
   a.xf = scratch.xf;
+  a.row_unsafe = scratch.row_unsafe;
   a.y = p.y;
   a.y_stride = p.y_stride;
   a.glu = static_cast<std::uint8_t>(p.glu.kind);
