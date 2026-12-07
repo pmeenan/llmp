@@ -17,18 +17,18 @@
 #include "kernels/ggml/fattn_mma.h"
 #include "kernels/ggml/fattn_mma_shape.cuh"
 
-DECL_FATTN_MMA_F16_CASE(128, 128, 8, 1);
-DECL_FATTN_MMA_F16_CASE(128, 128, 16, 1);
-DECL_FATTN_MMA_F16_CASE(128, 128, 32, 1);
-DECL_FATTN_MMA_F16_CASE(128, 128, 64, 1);
+DECL_FATTN_MMA_F16_CASE(128, 128, 8, 1, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(128, 128, 16, 1, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(128, 128, 32, 1, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(128, 128, 64, 1, GGML_TYPE_F16, GGML_TYPE_F16);
 // Query head grouping (ncols2 8, upstream's choice for a GQA ratio that is a
 // multiple of 8 on 256-padded cells: Muse Glimmer's 32 heads over 2), for one,
 // two, four and eight query rows a head group (switch_ncols1<128, 128, 8>,
 // fattn.cu:194-286).
-DECL_FATTN_MMA_F16_CASE(128, 128, 1, 8);
-DECL_FATTN_MMA_F16_CASE(128, 128, 2, 8);
-DECL_FATTN_MMA_F16_CASE(128, 128, 4, 8);
-DECL_FATTN_MMA_F16_CASE(128, 128, 8, 8);
+DECL_FATTN_MMA_F16_CASE(128, 128, 1, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(128, 128, 2, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(128, 128, 4, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(128, 128, 8, 8, GGML_TYPE_F16, GGML_TYPE_F16);
 
 namespace llmp::kernels::ggml::detail {
 

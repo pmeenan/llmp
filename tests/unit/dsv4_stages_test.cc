@@ -652,7 +652,7 @@ TEST_F(Dsv4StagesTest, D512FlashAttentionReadsF16QueriesAsItRoundsF32Ones) {
     auto* sinks = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 64), Normal(394, 64));
     const auto make = [&](ggml_tensor* query) {
       auto* node = ggml_flash_attn_ext(c(), query, kv, kv, tm, 0.04419417306780815f, 0, 0);
-      ggml_flash_attn_ext_add_sinks(node, sinks);
+      ggml_flash_attn_ext_set_sinks(node, sinks);
       if (test.n_kv_max > 0) {
         ggml_flash_attn_ext_set_n_kv_max(node, test.n_kv_max);
       }
@@ -708,7 +708,7 @@ TEST_F(Dsv4StagesTest, TheDs4HcaCoreReadsF16QueriesAsItRoundsF32Ones) {
     const auto make = [&](ggml_tensor* packed) {
       auto* q = ggml_permute(c(), packed, 0, 2, 1, 3);
       auto* node = Place(ggml_flash_attn_ext(c(), q, kv, kv, mask, 0.04419417306780815F, 0, 0));
-      ggml_flash_attn_ext_add_sinks(node, sinks);
+      ggml_flash_attn_ext_set_sinks(node, sinks);
       EXPECT_TRUE(ggml_prec_set_acc(node, GGML_PREC_F32));
       ggml_flash_attn_ext_set_n_kv_max(node, 128 + kCompressed);
       kg::SetFlashAttnSparseAny(node);

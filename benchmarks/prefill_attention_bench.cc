@@ -258,7 +258,7 @@ void Run(Fixture& f, const Shape& s, int repeats, bool screen_0026) {
   if (s.window >= 0) kg::SetFlashAttnCausalMask(node);
   if (s.sinks) {
     auto* sinks = f.Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, s.hq), Random(sz(s.hq), 1.0f, rng));
-    ggml_flash_attn_ext_add_sinks(node, sinks);
+    ggml_flash_attn_ext_set_sinks(node, sinks);
   }
   const bool mla = s.d == 576 || s.d == 320;
   const bool common = !mla && (s.d != 256 || s.hq == s.hkv) && s.d != 512;

@@ -16,10 +16,10 @@ files llmpalooza compiles (third_party/patches/exllamav3/0002-llmp-build.patch):
   with GCC, which only warns).
 
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
-index bd9e357..6307c3b 100644
+index f76d8c4..e173d48 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
-@@ -222,11 +222,13 @@ void exl3_gemm_kernel_inner
+@@ -228,11 +228,13 @@ void exl3_gemm_kernel_inner
      // TILEBLOCKS_M == 1 (dense / decode): A fragments double-buffered across the fragment stages,
      // as before. TILEBLOCKS_M > 1 (fused MoE prefill tiles): one A fragment per 16-row block,
      // single-buffered, so the row fragments fit alongside the prefetched B fragments

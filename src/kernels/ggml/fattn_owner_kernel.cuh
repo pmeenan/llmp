@@ -64,7 +64,8 @@ static __device__ __forceinline__ void process_owner_tile(
         const int32_t * indices, const float * sinks, float2 * dst, float2 * meta,
         float scale, float slope, float softcap, uint3 ne01, int ne02, int gqa_ratio,
         int ne11, int stride_Q1, int stride_Q2, int stride_K, int stride_V,
-        int stride_mask, int jt, int zt_gqa, int kb0_start, int kb0_stop, int actual_tiles) {
+        int stride_mask, int jt, int zt_gqa, int kb0_start, int kb0_stop, int actual_tiles,
+        int kb0_max = -1) {
     if constexpr (Bounded) {
         static_assert(!Bounded || Common ||
                       (((DKQ == 256 && DV == 256 && ncols1 == 4 && ncols2 == 2) ||
@@ -80,11 +81,12 @@ static __device__ __forceinline__ void process_owner_tile(
         }
         kb0_stop = min(kb0_stop, actual_tiles);
     }
+    const int eff_max = kb0_max >= 0 ? kb0_max : kb0_stop;
     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps,
-        use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, Common && use_logit_softcap>
+        use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, half2, half2, Common && use_logit_softcap>
         (Q, K, V, mask, indices, sinks, dst, meta, scale, slope, softcap,
          ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V,
-         stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
+         stride_mask, jt, zt_gqa, kb0_start, kb0_stop, eff_max);
 }
 // clang-format on
 // clang-format off
@@ -209,6 +211,16 @@ static __global__ void flash_attn_owner_f16(
     int kb0_start = kbc % iter_k;
     int kb0_stop  = min(iter_k, kb0_start + kbc_stop - kbc);
 
+    constexpr bool rotate = !Bounded && !use_sparse &&
+        ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, use_sparse) > 1;
+    const int kbc0     = kbc;
+    int       kbc_tile = kbc;
+    if (rotate && kb0_start != 0) {
+        const int64_t nkbc    = int64_t(iter_k)*iter_j*iter_z_gqa*ne12*ne03;
+        const int64_t b_first = ((kbc - kb0_start + 1)*int64_t(gridDim.x) - 1) / nkbc;
+        kbc_tile = b_first*nkbc / gridDim.x;
+    }
+
     while (kbc < kbc_stop && kb0_stop == iter_k) {
         // z_KV == K/V head index, zt_gqa = Q head start index per K/V head, jt = token position start index
         const int sequence =  kbc /(iter_k*iter_j*iter_z_gqa*ne12);
@@ -233,44 +245,60 @@ static __global__ void flash_attn_owner_f16(
         const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
 
         int kb0_begin = kb0_start;
+        int kb0_end = kb0_stop;
+        int kb0_max = -1;
         if (use_sparse) {
-            kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
+            kb0_end = min(kb0_end, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
         } else if (KV_max) {
             const int range = KV_max[sequence*iter_j + jt];
-            kb0_stop  = min(kb0_stop, OwnerRangeEnd(range));
-            kb0_begin = max(kb0_begin, OwnerRangeStart(range));
+            const int r_start = OwnerRangeStart(range);
+            const int r_end   = OwnerRangeEnd(range);
+            if (rotate && r_start == 0 && r_end > 0) {
+                kb0_begin = (kbc - kbc_tile) % iter_k;
+                kb0_end   = kb0_begin + kb0_stop - kb0_start;
+                kb0_max   = r_end;
+            } else {
+                kb0_end   = min(kb0_end, r_end);
+                kb0_begin = max(kb0_begin, r_start);
+            }
+        } else if (rotate) {
+            kb0_begin = (kbc - kbc_tile) % iter_k;
+            kb0_end   = kb0_begin + kb0_stop - kb0_start;
+            kb0_max   = iter_k;
         }
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         // The block that writes dst adds the sinks in its last iteration (process_tile, !is_fixup):
         // with its share hidden (a dst-writing block's hidden share lies past the visible end, so
         // its own first batch is hidden) it still scores that one batch (exp(-inf) = 0 plus the
         // sinks) rather than the empty partial, which carries no sink term.
-        if (sinks_f && kb0_begin >= kb0_stop) {
+        if (sinks_f && kb0_begin >= kb0_end) {
             kb0_begin = kb0_start;
-            kb0_stop  = kb0_start + 1;
+            kb0_end   = kb0_start + 1;
+            kb0_max   = -1;
         }
         if (kb0_start == 0) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
-            if (kb0_begin >= kb0_stop) {
+            if (kb0_begin >= kb0_end) {
                 empty_owner_tile<DV, ncols1, ncols2, needs_fixup, is_fixup>(dstk, dst_meta, ne01, ne02, gqa_ratio, jt, zt_gqa);
             } else {
             process_owner_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, Bounded, Common>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_begin, kb0_stop, actual_tiles);
+                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_begin, kb0_end, actual_tiles, kb0_max);
             }
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
-            if (kb0_begin >= kb0_stop) {
+            if (kb0_begin >= kb0_end) {
                 empty_owner_tile<DV, ncols1, ncols2, needs_fixup, is_fixup>(dstk, dst_meta, ne01, ne02, gqa_ratio, jt, zt_gqa);
             } else {
             process_owner_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, Bounded, Common>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_begin, kb0_stop, actual_tiles);
+                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_begin, kb0_end, actual_tiles, kb0_max);
             }
         }
 
         kbc += iter_k;
         kbc -= kbc % iter_k;
+        kbc_tile = kbc0;
 
         kb0_start = 0;
         kb0_stop  = min(iter_k, kbc_stop - kbc);
@@ -303,23 +331,37 @@ static __global__ void flash_attn_owner_f16(
     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
 
     int kb0_begin = kb0_start;
+    int kb0_end = kb0_stop;
+    int kb0_max = -1;
     if (use_sparse) {
-        kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
+        kb0_end = min(kb0_end, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
     } else if (KV_max) {
         const int range = KV_max[sequence*iter_j + jt];
-        kb0_stop  = min(kb0_stop, OwnerRangeEnd(range));
-        kb0_begin = max(kb0_begin, OwnerRangeStart(range));
+        const int r_start = OwnerRangeStart(range);
+        const int r_end   = OwnerRangeEnd(range);
+        if (rotate && r_start == 0 && r_end > 0) {
+            kb0_begin = (kbc - kbc_tile) % iter_k;
+            kb0_end   = kb0_begin + kb0_stop - kb0_start;
+            kb0_max   = r_end;
+        } else {
+            kb0_end   = min(kb0_end, r_end);
+            kb0_begin = max(kb0_begin, r_start);
+        }
+    } else if (rotate) {
+        kb0_begin = (kbc - kbc_tile) % iter_k;
+        kb0_end   = kb0_begin + kb0_stop - kb0_start;
+        kb0_max   = iter_k;
     }
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     constexpr bool needs_fixup = false;
-    if (kb0_begin >= kb0_stop) {
+    if (kb0_begin >= kb0_end) {
         empty_owner_tile<DV, ncols1, ncols2, needs_fixup, is_fixup>(dstk, dst_meta, ne01, ne02, gqa_ratio, jt, zt_gqa);
         return;
     }
     process_owner_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, Bounded, Common>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-         ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_begin, kb0_stop, actual_tiles);
+         ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_begin, kb0_end, actual_tiles, kb0_max);
 #else
     GGML_UNUSED_VARS(Q_ptr, bases, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,

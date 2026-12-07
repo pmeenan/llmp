@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 045ae6c..91b134c 100644
+index 9660ee3..8b7eb63 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -627,7 +627,7 @@
+@@ -727,7 +727,7 @@ static __global__ void mul_mat_vec_q(
          uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
          const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
          const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
@@ -11,7 +11,7 @@ index 045ae6c..91b134c 100644
      const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
      const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
      const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
-@@ -660,6 +660,24 @@
+@@ -760,6 +760,24 @@ static __global__ void mul_mat_vec_q(
      uint32_t channel_y;
      uint32_t sample_dst;
  
@@ -34,9 +34,9 @@ index 045ae6c..91b134c 100644
 +#endif
 +
      ggml_cuda_pdl_sync();
-     channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
-     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
-@@ -784,6 +802,13 @@
+     sample_dst = blockIdx.z;
+     if (ncols_dst == 1 && ids) {
+@@ -897,6 +915,13 @@ static __global__ void mul_mat_vec_q(
          }
      }
  
@@ -50,7 +50,7 @@ index 045ae6c..91b134c 100644
      __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
      [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
  
-@@ -1052,7 +1077,7 @@
+@@ -1174,7 +1199,7 @@ static void mul_mat_vec_q_switch_fusion(
          const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
          const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
          const dim3 & block_nums, const dim3 & block_dims, const int nbytes_shared,
@@ -59,7 +59,7 @@ index 045ae6c..91b134c 100644
  
      const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                              fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
-@@ -1062,7 +1087,7 @@
+@@ -1184,7 +1209,7 @@ static void mul_mat_vec_q_switch_fusion(
              ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
                   vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -68,7 +68,7 @@ index 045ae6c..91b134c 100644
              return;
          }
      }
-@@ -1073,7 +1098,7 @@
+@@ -1195,7 +1220,7 @@ static void mul_mat_vec_q_switch_fusion(
      ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>, launch_params,
          vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
          channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -77,7 +77,7 @@ index 045ae6c..91b134c 100644
  }
  
  template <ggml_type type>
-@@ -1117,7 +1142,7 @@
+@@ -1239,7 +1264,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
          const int nchannels_x, const int nchannels_y, const int nchannels_dst,
          const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
          const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
@@ -86,7 +86,7 @@ index 045ae6c..91b134c 100644
  
      GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
      GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
-@@ -1230,7 +1255,7 @@
+@@ -1352,7 +1377,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                      vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                      channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
                      stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
@@ -95,7 +95,7 @@ index 045ae6c..91b134c 100644
              };
  
              if (should_use_small_k(c_ncols_dst)) {
-@@ -1247,7 +1272,7 @@
+@@ -1369,7 +1394,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
              mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
@@ -104,7 +104,7 @@ index 045ae6c..91b134c 100644
          } break;
          case 3: {
              constexpr int c_ncols_dst = 3;
-@@ -1255,7 +1280,7 @@
+@@ -1377,7 +1402,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
              mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
@@ -113,7 +113,7 @@ index 045ae6c..91b134c 100644
          } break;
          case 4: {
              constexpr int c_ncols_dst = 4;
-@@ -1263,7 +1288,7 @@
+@@ -1385,7 +1410,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
              mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
@@ -122,7 +122,7 @@ index 045ae6c..91b134c 100644
          } break;
          case 5: {
              constexpr int c_ncols_dst = 5;
-@@ -1271,7 +1296,7 @@
+@@ -1393,7 +1418,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
              mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
@@ -131,7 +131,7 @@ index 045ae6c..91b134c 100644
          } break;
          case 6: {
              constexpr int c_ncols_dst = 6;
-@@ -1279,7 +1304,7 @@
+@@ -1401,7 +1426,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
              mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
@@ -140,7 +140,7 @@ index 045ae6c..91b134c 100644
          } break;
          case 7: {
              constexpr int c_ncols_dst = 7;
-@@ -1287,7 +1312,7 @@
+@@ -1409,7 +1434,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
              mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
@@ -149,7 +149,7 @@ index 045ae6c..91b134c 100644
          } break;
          case 8: {
              constexpr int c_ncols_dst = 8;
-@@ -1295,7 +1320,7 @@
+@@ -1417,7 +1442,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
              mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
@@ -158,7 +158,7 @@ index 045ae6c..91b134c 100644
          } break;
          default:
              GGML_ABORT("fatal error");
-@@ -1308,145 +1333,145 @@
+@@ -1430,145 +1455,145 @@ static void mul_mat_vec_q_switch_type(
          const int nchannels_x, const int nchannels_y, const int nchannels_dst,
          const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
          const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
@@ -328,7 +328,7 @@ index 045ae6c..91b134c 100644
              break;
          default:
              GGML_ABORT("fatal error");
-@@ -1597,7 +1622,7 @@
+@@ -1718,7 +1743,7 @@ void ggml_cuda_op_mul_mat_vec_q(
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
      const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
@@ -337,7 +337,7 @@ index 045ae6c..91b134c 100644
  
      const int64_t ne00 = src0->ne[0];
      const int64_t row_diff = row_high - row_low;
-@@ -1619,7 +1644,7 @@
+@@ -1740,7 +1765,7 @@ void ggml_cuda_op_mul_mat_vec_q(
      ggml_cuda_mm_fusion_args_device fusion_local{};
      mul_mat_vec_q_switch_type(
          src0_dd_i, src0->type, src1_ddq_i, nullptr, fusion_local, dst_dd_i, ne00, row_diff, src1_ncols, stride_row_x, stride_col_y, nrows_dst,
@@ -350,7 +350,7 @@ diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
 index 5605bf7..dc301f1 100644
 --- a/ggml/src/ggml-cuda/mmvq.cuh
 +++ b/ggml/src/ggml-cuda/mmvq.cuh
-@@ -15,4 +15,6 @@
+@@ -15,4 +15,6 @@ void ggml_cuda_op_mul_mat_vec_q(
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
      const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,

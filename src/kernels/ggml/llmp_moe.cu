@@ -2621,7 +2621,7 @@ std::expected<std::uint64_t, KernelFailure> PlanMoeGemm(const LaunchContext& lau
     return std::unexpected(checked.error());
   }
   const auto& device = ggml_cuda_info().devices[launch.device()];
-  if (device.cc != GGML_CUDA_CC_DGX_SPARK || !moe::GroupedGemmAvailable()) {
+  if (device.cc != GGML_CUDA_CC_GB10 || !moe::GroupedGemmAvailable()) {
     return Refused("the NVFP4 grouped GEMM runs on a compute capability 12.1 device only");
   }
   const int experts = LlmpOpInt(node, 0);
@@ -2763,7 +2763,7 @@ std::expected<std::uint64_t, KernelFailure> PlanNvfp4Gemm(const LaunchContext& l
     return std::unexpected(checked.error());
   }
   const auto& device = ggml_cuda_info().devices[launch.device()];
-  if (device.cc != GGML_CUDA_CC_DGX_SPARK || !nvfp4::Available()) {
+  if (device.cc != GGML_CUDA_CC_GB10 || !nvfp4::Available()) {
     return Refused("the NVFP4 W4A4 GEMM runs on a compute capability 12.1 device only");
   }
   return DenseRowsOf(node).bytes() + WeightAtomBytes(node) +
@@ -2833,7 +2833,7 @@ std::expected<void, KernelFailure> RunMoeGluQuantize(LaunchContext& launch, ggml
       return d1_ok;
     }
     const auto& device = ggml_cuda_info().devices[launch.device()];
-    if (device.cc != GGML_CUDA_CC_DGX_SPARK || !moe::GroupedGemmAvailable()) {
+    if (device.cc != GGML_CUDA_CC_GB10 || !moe::GroupedGemmAvailable()) {
       return Refused("the NVFP4 grouped GEMM runs on a compute capability 12.1 device only");
     }
     const int experts = LlmpOpInt(node, 0);
@@ -3579,7 +3579,7 @@ std::expected<std::uint64_t, KernelFailure> PlanMxfp8MoeGemm(const LaunchContext
     return std::unexpected(checked.error());
   }
   const auto& device = ggml_cuda_info().devices[launch.device()];
-  if (device.cc != GGML_CUDA_CC_DGX_SPARK || !mxfp8::GroupedGemmAvailable()) {
+  if (device.cc != GGML_CUDA_CC_GB10 || !mxfp8::GroupedGemmAvailable()) {
     return Refused("the MXFP8 grouped GEMM runs on a compute capability 12.1 device only");
   }
   return static_cast<std::uint64_t>(

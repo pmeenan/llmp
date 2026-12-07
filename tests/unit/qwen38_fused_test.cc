@@ -1044,9 +1044,9 @@ TEST_F(Qwen38FusedTest, GatedDeltaNetColumnsIsUpstreamsRecurrence) {
     ggml_tensor* tg = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tokens, 1), g);
     ggml_tensor* tb = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tokens, 1), beta);
     ggml_tensor* ts = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, kS, kS, kHv, 1), state);
-    ggml_tensor* upstream = ggml_gated_delta_net(c(), tq, tk, tv, tg, tb, ts, 1);
-    ggml_tensor* columns = ggml_gated_delta_net(c(), tq, tk, tv, tg, tb, ts, 1);
-    ggml_tensor* lanes = ggml_gated_delta_net(c(), tq, tk, tv, tg, tb, ts, 1);
+    ggml_tensor* upstream = ggml_gated_delta_net_ext(c(), tq, tk, tv, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
+    ggml_tensor* columns = ggml_gated_delta_net_ext(c(), tq, tk, tv, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
+    ggml_tensor* lanes = ggml_gated_delta_net_ext(c(), tq, tk, tv, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
     for (ggml_tensor* out : {upstream, columns, lanes}) {
       TensorArena::Bind(out, Allocate(ggml_nbytes(out)));
     }
@@ -1169,7 +1169,7 @@ TEST_F(Qwen38FusedTest, GatedDeltaNetChunkedIsTheRecurrenceInBf16Pairs) {
     ggml_tensor* tg = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tokens, 1), g);
     ggml_tensor* tb = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tokens, 1), beta);
     ggml_tensor* ts = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, kS, kS, kHv, 1), state);
-    ggml_tensor* chunked = ggml_gated_delta_net(c(), tq, tk, tv, tg, tb, ts, 1);
+    ggml_tensor* chunked = ggml_gated_delta_net_ext(c(), tq, tk, tv, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
     TensorArena::Bind(chunked, Allocate(ggml_nbytes(chunked)));
     const std::vector<ggml_tensor*> views = {tq, tk, tv};
     kg::BindViews(views);
@@ -1411,7 +1411,7 @@ TEST_F(Qwen38FusedTest, GdnChunkIsTheConvolutionAndChunkedRecurrence) {
                                    token * n(tokens), head * n(kHk));
     ggml_tensor* tv = ggml_view_4d(c(), conv_node, kS, kHv, tokens, 1, head, token,
                                    token * n(tokens), head * n(2 * kHk));
-    ggml_tensor* chunked = ggml_gated_delta_net(c(), tq, tk, tv, tg, tb, ts, 1);
+    ggml_tensor* chunked = ggml_gated_delta_net_ext(c(), tq, tk, tv, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
     TensorArena::Bind(chunked, Allocate(ggml_nbytes(chunked)));
     const std::vector<ggml_tensor*> views = {tq, tk, tv};
     kg::BindViews(views);

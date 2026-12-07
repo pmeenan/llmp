@@ -8,17 +8,17 @@ Decode-path L2 streaming policy and dead-barrier removal for EXL3 GEMM/multi-GEM
    cp_async_policy for single-use quantized weight B loads so streaming weights
    do not evict hot activations and KV cache from L2.
 3. quant/exl3_gemm_kernel.cuh:
-   - Drop the dead trailing EXL3_GRID_SYNC() in exl3_gemm_kernel when
-     size_m_ <= 0 (the post-loop svh Hadamard block is commented out because
-     shmem_out_had == true already performs it inside exl3_gemm_kernel_inner).
    - Skip the redundant group_barrier / EXL3_GRID_SYNC() in exl3_mgemm_kernel
      when had_src_list != nullptr (the sliced input Hadamard already synced the
      whole grid before the loop and A_had is read-only inside the loop).
+   (The trailing EXL3_GRID_SYNC() when size_m_ <= 0 in exl3_gemm_kernel was
+   adopted upstream in v1.7.0.)
 
 diff --git a/exllamav3/exllamav3_ext/ptx.cuh b/exllamav3/exllamav3_ext/ptx.cuh
+index 58736f0..aaca7ff 100644
 --- a/exllamav3/exllamav3_ext/ptx.cuh
 +++ b/exllamav3/exllamav3_ext/ptx.cuh
-@@ -310,6 +310,24 @@
+@@ -310,6 +310,24 @@ __device__ inline void cp_async_stream(void* smem_ptr, const void* glob_ptr)
  #endif
  }
  
@@ -44,9 +44,10 @@ diff --git a/exllamav3/exllamav3_ext/ptx.cuh b/exllamav3/exllamav3_ext/ptx.cuh
  
  __device__ inline void cp_async_fence()
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
+index e173d48..f1a5caa 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
-@@ -248,6 +248,15 @@
+@@ -254,6 +254,15 @@ void exl3_gemm_kernel_inner
          }
      };
  
@@ -62,7 +63,7 @@ diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh b/exllamav3/exlla
      // Schedule load of the next A, B tiles to shared memory and advance the pipeline
      auto async_load_gl = [&] ()
      {
-@@ -278,7 +287,16 @@
+@@ -284,7 +293,16 @@ void exl3_gemm_kernel_inner
                  for (int i = 0; i < load_b_iters; ++i)
                  {
                      // cp_async_pred(sh + EXL3_GEMM_BASE_THREADS * i + t, gl + load_b_gl[i], pred_b_gl[i]);
@@ -81,18 +82,10 @@ diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh b/exllamav3/exlla
              }
              advance0();
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh
+index 66ec789..ae371a5 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh
-@@ -60,7 +60,7 @@
-         else                  C_ = (void*) (((half*) C_) + TILESIZE_M * size_n);
-         size_m_ -= TILESIZE_M;
- 
--        if (size_m_ > 0 || svh)
-+        if (size_m_ > 0)
-             EXL3_GRID_SYNC();
-     }
- 
-@@ -219,11 +219,14 @@
+@@ -235,11 +235,14 @@ void exl3_mgemm_kernel(EXL3_MGEMM_ARGS)
                  );
          }
  

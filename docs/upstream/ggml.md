@@ -6,32 +6,39 @@
 - **Repository:** [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp).
   GGML is developed there and synced with
   [ggml-org/ggml](https://github.com/ggml-org/ggml). MIT.
-- **Llmpalooza's pin:** build `b12318`, commit
-  `7021f7e0993c2bae3860a9b7e6507bead16c90af` (2026-11-12), since slice D3b:
-  a published build tag that GitHub marks prerelease, pinned with the
-  owner's approval because no v0.x release yet holds 69ee2ecc0 (the MMQ
-  expert tile list); moving to a later v0.x release is an ordinary refresh.
-  Before it release `v0.9.0`, `cd959bae99ff4bed22bef2604f45241c09bbb8c8`
+- **Llmpalooza's pin:** build `b13046`, commit
+  `90cbf22e99562f00938dfbc679994686301a49ed` (2026-12-07, GGML `1.2.0`).
+  Before it build `b12318`, `7021f7e0993c2bae3860a9b7e6507bead16c90af`
+  (slice D3b, 2026-11-12), release `v0.9.0`, `cd959bae99ff4bed22bef2604f45241c09bbb8c8`
   (slice D3a, 2026-11-07), and `v0.6.0`
   ([sources.lock.json](../../third_party/sources.lock.json)). Llmpalooza compiles
   only GGML's tensor code and the CUDA kernels it launches, with its own
   dispatch (D-053, D-077). Its changes are in
   [third_party/patches/ggml/](../../third_party/patches/ggml/): 0001-0003,
-  0006-0019 rebased onto b12318 (including `0015-llmp-mxfp8-activations.patch`:
+  0006, 0008-0010, 0012-0016, 0018-0019, 0021-0029 rebased onto `b13046`
+  (23 patches; including `0015-llmp-mxfp8-activations.patch`:
   `GGML_PREC_F8` and Blackwell `mma_block_scaled_e2m1_e4m3` MXFP4×MXFP8 `m16n8k32`
-  MMQ path with UE8M0 per-32 scales, guarded under `GGML_LLMP`), 0004 dropped, 0020 and 0021 added (D3b,
-  [report](../experiments/m35-d3b-ggml-mmq/README.md)), 0022 added (G4: F32 P·V
-  accumulators, RE-068), 0023 (GGML_MAX_SRC), 0024 (Q4_0 key dot, KVQ4), 0025 (vector attention skips
-  hidden cells, D2f-1d), 0026 (whole tiles for causal prompt chunks of MLA's one-stage
-  D576/512 kernel at `ncols2 == 4` on GB10, GLM-MX) and 0027 (uniform GB10 `calc_nwarps == 4`
-  for `ncols_dst <= 8` and chunked `mul_mat_vec_q_moe_launch` up to 32 tokens with
-  `fusion_chunk.shared_dst` offset, Track 2 Gemma 4 GGUF greedy parity). The llama.cpp reference images the quality gates
+  MMQ path with UE8M0 per-32 scales, guarded under `GGML_LLMP`, `0021` IQ2 occ2,
+  `0022` F32 P·V accumulators, `0023` `GGML_MAX_SRC`, `0024` Q4_0 key dot,
+  `0025` vector attention skips hidden cells, `0026` whole tiles for causal prompt
+  chunks on GB10, `0027` uniform GB10 MMVQ invariance, `0028` MXFP4 F8 occ2,
+  and `0029` MMQ add/GLU/Q8 writeback). Dropped as superseded upstream at `b13046`:
+  `0007` (fattn empty rows, replaced by upstream `fattn_normalize`),
+  `0011` (BF16 `SET_ROWS`, upstream `#32387`),
+  `0017` (PDL ordered copies, upstream `#33384` applied `GGML_CUDA_RESTRICT` directly to `ggml_cuda_memcpy_1`),
+  and `0020` (NVFP4 scale-tail padding, upstream `mmq.cu` now pads `src1_scale` by `J_best - 1`).
+  Previously dropped at `b12318`: `0004` (superseded by upstream's expert tile list,
+  [report](../experiments/m35-d3b-ggml-mmq/README.md)). The llama.cpp reference images the quality gates
   use as truth retain their registered pins: most use `v0.6.0`; the D3a
   Gemma likelihood/verify/components, dense row-count and Gemma 3 mtmd
   re-gates use their separately registered `v0.9.0` references
   (tools/reference/images and the D3a report).
-- **Last upstream check:** 2026-11-12, build `b12318` (GGML `0.29.0`),
-  master 23 commits further; no v0.x release after `v0.9.0`. Fixed upstream since v0.6.0, among the entries below: the MMA
+- **Last upstream check:** 2026-12-07, build `b13046` (GGML `1.2.0`). Fixed
+  upstream since `b12318`: flash-attention empty-row 0/0 normalization (`fattn_normalize`,
+  dropping patch `0007`), native BF16 `SET_ROWS` (`#32387`, dropping patch `0011`),
+  PDL `GGML_CUDA_RESTRICT` on `ggml_cuda_memcpy_1` (`#33384`, dropping patch `0017`),
+  and NVFP4 `src1_scale` tail padding (`+ J_best - 1`, dropping patch `0020`).
+  Previously fixed upstream since `v0.6.0`: the MMA
   flash attention's combine race (1bb2b9fcb, v0.7.0; also ported to
   llmpalooza's `fattn_mma_q16.cuh` copy), MMQ's src1 and output-ID tail
   reads (fc9ce6b9d, v0.7.0; "Routed MMQ dummy-column scratch padding"),

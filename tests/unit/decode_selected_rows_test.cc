@@ -1501,7 +1501,7 @@ TEST(DecodeSelectedRowsGpu, RetainedExl3ModelsOwnStateAcrossSwitchAndScratchRema
         [paid = life->payment](std::uint64_t n) { return paid->Charge(n); },
         [paid = life->payment](std::uint64_t n) { paid->Release(n); }));
     const auto persistent = life->backends[model]->persistent_bytes();
-    ASSERT_EQ(persistent, 31'500'800U);
+    ASSERT_EQ(persistent, 52'472'320U);
     auto weights = std::make_unique<en::PagedWeights>();
     ASSERT_TRUE(weights->Open(artifact));
     auto* paged = weights.get();
@@ -1556,7 +1556,7 @@ TEST(DecodeSelectedRowsGpu, RetainedExl3ModelsOwnStateAcrossSwitchAndScratchRema
   // Pinned backing is charged in whole 2MiB extents PER retained model.
   const auto paid =
       2 * en::kPagedExtent * ((life->state[0].bytes + en::kPagedExtent - 1) / en::kPagedExtent);
-  EXPECT_EQ(paid, 64ULL << 20);
+  EXPECT_EQ(paid, 104ULL << 20);
   ASSERT_TRUE(life->node.MapWorkspace(activation_bytes, pool_bytes, 0, true));
   for (std::size_t model = 0; model < 2; ++model) {
     const auto& own = life->state[model];

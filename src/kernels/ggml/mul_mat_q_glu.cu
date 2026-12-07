@@ -292,7 +292,7 @@ cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const f
   // Compact Q8_1 gate/up experts over a prefill chunk of kDsv4StagePairMinRows to
   // kDsv4StageMaxRows tokens (the caller checks the tokens; here the routed
   // rows), over upstream's tile list built for kJ.
-  if (cc != GGML_CUDA_CC_DGX_SPARK || args.type_x != kType || args.ncols_x < 256 ||
+  if (cc != GGML_CUDA_CC_GB10 || args.type_x != kType || args.ncols_x < 256 ||
       args.ncols_x % 256 != 0 || args.nrows_x <= 0 || args.nrows_x % 128 != 0 ||
       args.ncols_dst < kDsv4StagePairMinRows ||
       args.ncols_dst > static_cast<int64_t>(kDsv4StageMaxRows) * args.nchannels_x ||
@@ -712,7 +712,7 @@ cudaError_t LaunchMxfp4Glu(ggml_backend_cuda_context& ctx, const mmq_args& args,
   static_cast<void>(ctx);
   const int device = ggml_cuda_get_device();
   const int cc = ggml_cuda_info().devices[device].cc;
-  if (cc != GGML_CUDA_CC_DGX_SPARK || args.type_x != kType || args.ncols_x < 256 ||
+  if (cc != GGML_CUDA_CC_GB10 || args.type_x != kType || args.ncols_x < 256 ||
       args.ncols_x % 256 != 0 || args.nrows_x <= 0 || args.nrows_x % 128 != 0 ||
       args.ncols_dst < kDsv4StagePairMinRows ||
       args.ncols_dst > static_cast<int64_t>(kDsv4StageMaxRows) * args.nchannels_x ||

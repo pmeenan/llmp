@@ -167,7 +167,7 @@ TEST(Exl3KernelTablesTest, TheHostChecksUseTheHeadersConstants) {
   EXPECT_EQ(llmp_exl3::GemmShapeSharedMemory(0, 4, false, true), 0);
   EXPECT_EQ(llmp_exl3::GemmShapeSharedMemory(kShapes + 1, 4, false, true), 0);
   EXPECT_EQ(e::kGemvMaxRows, llmp_exl3::GemvMaxRows());
-  EXPECT_EQ(e::kLockBytes, (MAX_TILES_C + (MAX_BARRIERS * 2) + MOE_SCHED_INTS) * sizeof(int));
+  EXPECT_EQ(e::kLockBytes, (EXL3_SLOT_OFFSET + EXL3_SLOT_FLOATS) * sizeof(int));
 }
 
 }  // namespace

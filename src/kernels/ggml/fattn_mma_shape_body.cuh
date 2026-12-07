@@ -59,7 +59,7 @@ std::expected<::llmp::kernels::ggml::detail::MmaKernelShape, std::string> MmaSha
     return std::unexpected(std::string("the MMA kernel's DV split needs more shared memory"));
   }
   const auto kernel = flash_attn_ext_f16<D, V, kColumns, kGroup, /*use_logit_softcap=*/kSoftcap,
-                                         /*V_is_K_view=*/D == 576, kSparse>;
+                                         /*V_is_K_view=*/D == 576, kSparse, GGML_TYPE_F16, GGML_TYPE_F16>;
   // As the case does before launch_fattn queries the occupancy.
   cudaError_t error = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                            static_cast<int>(shared));

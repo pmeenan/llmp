@@ -154,8 +154,8 @@ void Run(std::int64_t tokens, const Dumped* dumped, const char* out_path) {
   kg::TensorArena::Bind(tg, address + offsets[1]);
   kg::TensorArena::Bind(tb, address + offsets[2]);
   kg::TensorArena::Bind(ts, address + offsets[3]);
-  auto* lanes = ggml_gated_delta_net(c, q, k, v, tg, tb, ts, 1);
-  auto* chunked = ggml_gated_delta_net(c, q, k, v, tg, tb, ts, 1);
+  auto* lanes = ggml_gated_delta_net_ext(c, q, k, v, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
+  auto* chunked = ggml_gated_delta_net_ext(c, q, k, v, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
   kg::TensorArena::Bind(lanes, address + offsets[4]);
   kg::TensorArena::Bind(chunked, address + offsets[5]);
   const std::vector<ggml_tensor*> bound = {q, k, v};

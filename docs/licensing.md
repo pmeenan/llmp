@@ -329,7 +329,7 @@ distinct values and as value multisets under ties; which tied index is
 chosen differs. ExLlamaV3's audited kept kernels (MIT) now link into
 production through the backend's selected-operation source. Shipped binaries
 carry ExLlamaV3's MIT text
-([below](#exllamav3-gemm-kernels-in-the-core-m2)). CUTLASS 4.8.1
+([below](#exllamav3-gemm-kernels-in-the-core-m2)). CUTLASS 4.9.0
 (BSD-3-Clause, lock component `cutlass`, headers only; M3's Qwen3.8
 prefill) is included by four llmpalooza units: `src/kernels/ggml/moe_cutlass.cu`,
 which instantiates its SM120 block-scaled NVFP4 grouped GEMM for the routed
@@ -564,7 +564,7 @@ License: BSD-3-Clause ("Copyright (c) 2022, the respective contributors, as show
 by the AUTHORS file"), category implementation, tier core (D-091: permissive);
 the files carry `BSD-3-Clause AND Apache-2.0` and the upstream copyright (rule
 12), NOTICE reproduces the notice, LICENSES/BSD-3-Clause.txt the text. Its CuTe
-headers come from the locked CUTLASS 4.8.1 (BSD-3-Clause). The archive is not a
+headers come from the locked CUTLASS 4.9.0 (BSD-3-Clause). The archive is not a
 lock component: nothing is compiled from it; the retained headers live in the
 tree like the vLLM-adapted `fp8_gemm.cu` configuration.
 
@@ -1163,7 +1163,7 @@ Marlin's license is not recorded here yet. No reuse decision is made here.
 | vLLM `csrc/libtorch_stable/quantization/fp4/` | vLLM's NVFP4 activation quantization and CUTLASS GEMMs, `nvfp4_scaled_mm_sm120_kernels.cu` among them | Apache-2.0: 9 files "Copyright (c) 2025, NVIDIA CORPORATION" with the Apache notice, 2 MXFP4 files vLLM's SPDX header |
 | FlashInfer `csrc/fused_moe/cutlass_backend/`, `csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/`, `csrc/cute_sm120_mxfp8_groupwise/` (97 files) | The CUTLASS fused MoE and FP4 GEMMs, from TensorRT-LLM, and an sm_120 MXFP8 groupwise GEMM | Apache-2.0 notices, NVIDIA or FlashInfer team copyright. Root `LICENSE` Apache-2.0; `NOTICE` names NVIDIA and the FlashInfer community; `licenses/` holds CUTLASS's BSD-3-Clause, FlashAttention-3's, fmt's and spdlog's texts |
 | FlashInfer `flashinfer/gemm/kernels/` CuTe-DSL kernels, `dense_blockscaled_gemm_sm120_b12x.py` among them | Block-scaled FP4 and FP8 GEMMs written in CUTLASS's Python DSL | BSD-3-Clause SPDX headers (NVIDIA); three cuTile files MIT. They compile through `nvidia-cutlass-dsl` 4.7.1, whose wheel is under NVIDIA's proprietary CUTLASS Python DSL license (PyPI "Other/Proprietary License"; [terms](https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/license.html)). Those terms are proprietary, not permissive, so reusing a CuTe-DSL kernel would need a decision (D-091) |
-| CUTLASS C++ (vLLM fetches v4.7.1; FlashInfer's submodule `b46b16d0`) | Templates under both | BSD-3-Clause. Llmpalooza's source lock pins v4.8.1's headers (v4.7.1's until D1, 2026-11-07) for its own grouped and MXFP8 GEMMs ([above](#what-builds-llmpalooza)) |
+| CUTLASS C++ (vLLM fetches v4.7.1; FlashInfer's submodule `b46b16d0`) | Templates under both | BSD-3-Clause. Llmpalooza's source lock pins v4.9.0's headers (v4.8.1 until 2026-12-07; v4.7.1 until D1, 2026-11-07) for its own grouped and MXFP8 GEMMs ([above](#what-builds-llmpalooza)) |
 | `humming-kernels` 0.1.12, the `b12x` extra | Other vLLM candidates | PyPI declares no license for `humming-kernels`; `b12x` not checked. Unknown until needed |
 | Humming `3f2fa22` (`vllm-project/humming@3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61`, v0.1.19 plus 6; screened at `5b500b4`) | Pinned in `third_party/sources.lock.json` for M3.5 sm_121a screening harness (`benchmarks/humming_screen_kernels.cu`, D-085). Kept tree is Apache-2.0 (`LICENSE` and 63 headers under `humming/include/humming`), compiled only into `llmp_humming_screen` (`use: test`) | Apache-2.0 ("Copyright (c) 2026, The vLLM team") |
 
@@ -1208,12 +1208,12 @@ components are `category: implementation`, `tier: optional`, `use: product`.
 The audits are in the source lock (`license.scope`, `evidence`,
 `obligations`); PNG and JPEG never go through them.
 
-- **dav1d 1.5.4: BSD-2-Clause.** `COPYING` is the 2-clause BSD text; all 128
+- **dav1d 1.5.5: BSD-2-Clause.** `COPYING` is the 2-clause BSD text; all 129
   files its build compiles carry it. Compiled by the lock's own CMake into a
   static library inside libavcodec (aarch64 Neon, dotprod, i8mm and SVE
   assembly; no assembly on x86-64, so `src/ext/x86/x86inc.asm` (ISC) is never
   compiled). The package's notices carry `COPYING`; no source offer is owed.
-- **FFmpeg 9.0.2: LGPL-2.1-or-later.** Built from the pinned release archive
+- **FFmpeg 9.1: LGPL-2.1-or-later.** Built from the pinned release archive
   with `third_party/patches/ffmpeg/0001-llmp-build.patch` (sidecar tagged
   `LGPL-2.1-or-later AND Apache-2.0`; [LICENSES/LGPL-2.1-or-later.txt](../LICENSES/LGPL-2.1-or-later.txt))
   as five shared libraries
@@ -1233,13 +1233,13 @@ The audits are in the source lock (`license.scope`, `evidence`,
   `libavutil/avsscanf.c`), BSD-3-Clause (`libavutil/fixed_dsp.c`, `fixed_dsp.h`,
   `softfloat_tables.h`, `uuid.c`), BSD-2-Clause
   (`libavcodec/aom_film_grain_template.c`) and BSL-1.0 (the Boost-derived
-  Bessel and erf functions in `libavutil/mathematics.c` and `libm.h`).
+  Bessel functions in `libavutil/mathematics.c`).
 - **LGPL obligations, met by dynamic linking and section 2(b) change notice.**
   The libraries ship as modified shared libraries in `/usr/lib/llmp` (the
   runtime's private directory, like cuBLAS) under their sonames, so a user can
   replace them with a build of the same sonames; llmpalooza's code is not a
-  derivative of them. Pursuant to LGPL-2.1 section 2(b), FFmpeg 9.0.2 was
-  modified by llmpalooza contributors on **2026-11-14** in
+  derivative of them. Pursuant to LGPL-2.1 section 2(b), FFmpeg 9.1 was
+  modified by llmpalooza contributors on **2026-12-07** (originally 2026-11-14 on 9.0.2) in
   `third_party/patches/ffmpeg/0001-llmp-build.patch`:
   1. `libavformat/mov.c` hardens HEIF item parsing for untrusted input (`iloc`
      and `iinf` count bounds checked before allocation, `ipma` property re-parse

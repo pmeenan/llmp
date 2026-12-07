@@ -669,8 +669,12 @@ std::expected<RgbImage, std::string> DecodeIsobmff(std::span<const std::uint8_t>
         tiles->vertical_offset != 0 || tiles->nb_tiles == 0)
       return Refused("the image's grid is not its header's size");
     for (unsigned t = 0; t < tiles->nb_tiles; ++t) {
-      if (tiles->offsets[t].idx >= grid->nb_streams) return Refused("a grid tile names no item");
-      const AVStream* st = grid->streams[tiles->offsets[t].idx];
+      if (tiles->offsets[t].idx >= grid->nb_entries) return Refused("a grid tile names no item");
+      const AVStreamGroupEntry* entry = grid->entries[tiles->offsets[t].idx];
+      if (entry == nullptr || entry->type != AV_STREAM_GROUP_ENTRY_STREAM ||
+          entry->stream == nullptr)
+        return Refused("a grid tile names no stream");
+      const AVStream* st = entry->stream;
       // Tiles are of one size (ISO/IEC 23008-12, 6.6.2.3), no larger than
       // the image a coding unit over, and the canvas they make covers the
       // image by less than one tile: so a tile's frame is within the plan.

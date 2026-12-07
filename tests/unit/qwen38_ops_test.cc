@@ -785,7 +785,7 @@ TEST_F(Qwen38OpsTest, TensorCoreAttentionAtTwelveQueryHeadsPerKvHead) {
     // With sinks at this ratio the check still refuses (RE-030).
     ggml_tensor* with_sinks = ggml_flash_attn_ext(c(), qt, kt, vt, mt, scale, 0.0f, 0.0f);
     ggml_tensor* sinks = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, heads));
-    ggml_flash_attn_ext_add_sinks(with_sinks, sinks);
+    ggml_flash_attn_ext_set_sinks(with_sinks, sinks);
     Place(with_sinks);
     EXPECT_FALSE(kg::CheckFlashAttnMma(with_sinks).has_value()) << what;
   }

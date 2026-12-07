@@ -2275,7 +2275,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
                                            p.scale, p.max_bias, p.softcap);
       if (packed_f32) t->src[3] = s[3];
       if (p.accumulate == ir::Accumulate::kF32) ggml_prec_set_acc(t, GGML_PREC_F32);
-      if (s[4] != nullptr) ggml_flash_attn_ext_add_sinks(t, s[4]);
+      if (s[4] != nullptr) ggml_flash_attn_ext_set_sinks(t, s[4]);
       if (p.n_kv_max != 0)
         ggml_flash_attn_ext_set_n_kv_max(t, static_cast<std::int32_t>(p.n_kv_max));
       if (p.sparse_any) SetFlashAttnSparseAny(t);
@@ -9089,7 +9089,7 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
       if (Selected(id) == kGdnRectName || dk != d) {
         result = GatedDeltaNetRect(c_, src(0), src(1), src(2), src(3), src(4), src(5));
       } else {
-        result = ggml_gated_delta_net(c_, src(0), src(1), src(2), src(3), src(4), src(5), 1);
+        result = ggml_gated_delta_net_ext(c_, src(0), src(1), src(2), src(3), src(4), src(5), nullptr, nullptr, nullptr, nullptr, false);
       }
       Node(result, id);
       ggml_tensor* attn = ggml_view_4d(c_, result, d, hv, nt, b, ggml_row_size(result->type, d),
@@ -9222,7 +9222,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       ggml_tensor* out =
           ggml_flash_attn_ext(c_, src(0), keys, values, src(3), p.scale, p.max_bias, p.softcap);
       if (p.accumulate == ir::Accumulate::kF32) ggml_prec_set_acc(out, GGML_PREC_F32);
-      if (src(4) != nullptr) ggml_flash_attn_ext_add_sinks(out, src(4));
+      if (src(4) != nullptr) ggml_flash_attn_ext_set_sinks(out, src(4));
       if (p.n_kv_max != 0)
         ggml_flash_attn_ext_set_n_kv_max(out, static_cast<std::int32_t>(p.n_kv_max));
       if (p.sparse_any) SetFlashAttnSparseAny(out);
@@ -12463,9 +12463,9 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
       total = ((sv * hv * nt * b) + (sk * sv * hv * b)) * sizeof(float);
     } else {
       ggml_tensor* r =
-          ggml_gated_delta_net(c, leaf(n.src[0], GGML_TYPE_F32), leaf(n.src[1], GGML_TYPE_F32),
+          ggml_gated_delta_net_ext(c, leaf(n.src[0], GGML_TYPE_F32), leaf(n.src[1], GGML_TYPE_F32),
                                leaf(n.src[2], GGML_TYPE_F32), leaf(n.src[3], GGML_TYPE_F32),
-                               leaf(n.src[4], GGML_TYPE_F32), leaf(n.src[5], GGML_TYPE_F32), 1);
+                               leaf(n.src[4], GGML_TYPE_F32), leaf(n.src[5], GGML_TYPE_F32), nullptr, nullptr, nullptr, nullptr, false);
       total = ggml_nbytes(r);
     }
   } else if (n.key == ir::Fused(FusedKind::kGdnChunk)) {

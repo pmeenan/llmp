@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index 42a3afd..8b37e94 100644
+index 3bf2def..570386a 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
-@@ -1002,6 +1002,38 @@
+@@ -1016,6 +1016,38 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
  }
  
  
@@ -39,9 +39,9 @@ index 42a3afd..8b37e94 100644
 +#endif // defined(GGML_LLMP)
 +
  // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
+ // force_tiling lets the host use the native tiled path for configs that normally use Stream-K.
  
- template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
-@@ -1014,7 +1046,11 @@
+@@ -1029,7 +1061,11 @@ static __global__ void mul_mat_q(
          const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
          const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
          const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
@@ -54,7 +54,7 @@ index 42a3afd..8b37e94 100644
  
  #ifdef TURING_MMA_AVAILABLE
      constexpr bool fusion_available = true;
-@@ -1139,6 +1175,10 @@
+@@ -1160,6 +1196,10 @@ static __global__ void mul_mat_q(
      int kb0_start = fastmodulo(kbc, blocks_per_ne00);
      int kb0_stop  = min(blocks_per_ne00.z, uint32_t(kb0_start + kbc_stop - kbc));
      while (kbc < kbc_stop && kb0_stop == int(blocks_per_ne00.z)) {
@@ -65,7 +65,7 @@ index 42a3afd..8b37e94 100644
          int tmp = fastdiv(kbc, blocks_per_ne00);
          uint2 tmp2 = fast_div_modulo(tmp, ntj);
          const int jt = tmp2.y;
-@@ -1149,6 +1189,7 @@
+@@ -1170,6 +1210,7 @@ static __global__ void mul_mat_q(
          tmp2 = fast_div_modulo(tmp, nsamples_y);
          const int wt = tmp2.y;
          const int it = tmp2.x;
@@ -73,7 +73,7 @@ index 42a3afd..8b37e94 100644
  
          // Defaults for regular matrix multiplication:
          int col_low        = jt*J;
-@@ -1218,6 +1259,10 @@
+@@ -1241,6 +1282,10 @@ static __global__ void mul_mat_q(
          return;
      }
  
@@ -84,7 +84,7 @@ index 42a3afd..8b37e94 100644
      int tmp = fastdiv(kbc, blocks_per_ne00);
      uint2 tmp2 = fast_div_modulo(tmp, ntj);
      const int jt = tmp2.y;
-@@ -1228,6 +1273,7 @@
+@@ -1251,6 +1296,7 @@ static __global__ void mul_mat_q(
      tmp2 = fast_div_modulo(tmp, nsamples_y);
      const int wt = tmp2.y;
      const int it = tmp2.x;
@@ -92,7 +92,7 @@ index 42a3afd..8b37e94 100644
  
      // Defaults for regular matrix multiplication:
      int col_low        = jt*J;
-@@ -1288,7 +1334,11 @@
+@@ -1324,7 +1370,11 @@ static __global__ void mul_mat_q_stream_k_fixup(
          const int32_t * __restrict__ ids_dst, const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, float * __restrict__ dst,
          float * __restrict__ tmp_last_tile, const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst,
          const int stride_col_dst, const uint3 nchannels_y, const int stride_channel_dst, const uint3 nsamples_y,
@@ -103,9 +103,9 @@ index 42a3afd..8b37e94 100644
 +#endif // defined(GGML_LLMP)
 +        ) {
      constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
-     constexpr int nwarps          = (ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / 2) / warp_size;
+     constexpr int nwarps          = mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>() / warp_size;
      constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
-@@ -1355,6 +1405,10 @@
+@@ -1391,6 +1441,10 @@ static __global__ void mul_mat_q_stream_k_fixup(
          return;
      }
  
@@ -116,15 +116,15 @@ index 42a3afd..8b37e94 100644
      int tmp = fastdiv(kbc0, blocks_per_ne00);
      uint2 tmp2 = fast_div_modulo(tmp, ntj);
      const int jt = tmp2.y;
-@@ -1365,6 +1419,7 @@
+@@ -1401,6 +1455,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
      tmp2 = fast_div_modulo(tmp, nsamples_y);
      const int wt = tmp2.y;
      const int it = tmp2.x;
 +#endif // defined(GGML_LLMP)
  
      if (!ids_dst) {
-         const int offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst + it*I;
-@@ -1443,6 +1498,84 @@
+         const int64_t offset_dst = (int64_t) wt*stride_sample_dst + (int64_t) zt*stride_channel_dst + (int64_t) jt*J*stride_col_dst + it*I;
+@@ -1479,6 +1534,84 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
      return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
  }
  
@@ -209,9 +209,9 @@ index 42a3afd..8b37e94 100644
  template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
  static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
      const int id = ggml_cuda_get_device();
-@@ -1514,13 +1647,21 @@
-     const dim3 block_nums_fixup(block_nums_stream_k.x, config.I/warp_size, 1);
-     const dim3 block_dims_fixup(block_dims.x, block_dims.y/2, block_dims.z);
+@@ -1585,13 +1718,21 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
+     const int nwarps_fixup = GGML_CUDA_CC_IS_GCN(cc) ? nwarps : nwarps/2;
+     const dim3 block_dims_fixup(block_dims.x, nwarps_fixup, block_dims.z);
  
 +#if defined(GGML_LLMP)
 +    const int column_group = mmq_llmp_column_group(id, args.ntj*ntzw, config.J, args.ncols_x,
@@ -232,7 +232,7 @@ index 42a3afd..8b37e94 100644
  
      if (!fixup_needed) {
          return;
-@@ -1530,7 +1671,11 @@
+@@ -1601,7 +1742,11 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
      mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
          (args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
           args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst,

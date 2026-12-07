@@ -149,7 +149,7 @@ void Run(std::int64_t tokens, bool bf16, bool grouped, bool gate, bool zbf16) {
   auto* k = ggml_view_4d(c, conv, kS, kHk, tokens, 1, head, row, row * n(tokens), head * n(kHk));
   auto* v =
       ggml_view_4d(c, conv, kS, kHv, tokens, 1, head, row, row * n(tokens), head * n(2 * kHk));
-  auto* chunked = ggml_gated_delta_net(c, q, k, v, tg, tb, ts, 1);
+  auto* chunked = ggml_gated_delta_net_ext(c, q, k, v, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false);
   kg::TensorArena::Bind(chunked, address + offsets[7]);
   const std::vector<ggml_tensor*> bound = {q, k, v};
   kg::BindViews(bound);

@@ -20,9 +20,10 @@ models, rates and codebooks):
      the final (r, j) iteration.
 
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+index a99d07c..a6e9d2b 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-@@ -429,14 +429,29 @@
+@@ -439,14 +439,29 @@ __device__ __forceinline__ void gemv_tile
      const uint32_t* bp = B32 + (size_t) ks0 * slice_stride + (group * WN + wn) * GWORDS + lane;
      [[maybe_unused]] uint32_t* stage = sh_stage + warp * STAGE_WORDS;
  
@@ -55,7 +56,7 @@ diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/
      };
  
      uint32_t pf[PF][LOADS];
-@@ -565,7 +580,6 @@
+@@ -575,7 +590,6 @@ __device__ __forceinline__ void gemv_tile
          if (c_f32) ((float*) C)[idx] = sum;
          else       ((half*) C)[idx] = __float2half_rn(sum);
      }
@@ -63,7 +64,7 @@ diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/
  }
  
  // Completion counter: every thread fences its own stores, then one thread arrives. Returns true
-@@ -833,7 +847,8 @@
+@@ -843,7 +857,8 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
              had128(a0, a1, a2, a3, lane);
              store_h4(p.act_out + off, a0, a1, a2, a3);
          }
@@ -73,7 +74,7 @@ diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/
      }
  }
  
-@@ -854,7 +869,6 @@
+@@ -864,7 +879,6 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
      uint32_t* sh_stage = smem_dyn + WK * ROWS * COLS;
      float* sh_part = (float*) (smem_dyn + WK * ROWS * COLS + (tile_may_stage<bits, HALF>() ? WK * STAGE_WORDS : 0));
      __shared__ int sh_flag;
@@ -81,7 +82,7 @@ diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/
      __shared__ float sh_gate;
      __shared__ int sh_res[4];
      __shared__ int sh_rows[ROWS];
-@@ -893,16 +907,10 @@
+@@ -903,16 +917,10 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
          const int row = s / p.topk;
          const int chunk = (group * CPB + j) / GPC;
  
@@ -102,7 +103,7 @@ diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/
          if (p.dbg & 2) continue;
  
          const int col = chunk * 128 + lane * 4;
-@@ -987,7 +995,8 @@
+@@ -997,7 +1005,8 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
                  if (col + 2 < p.H_out) dst[2] = o2;
              }
          }
@@ -113,9 +114,10 @@ diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/
  }
  
 diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+index a86c371..7ae2d20 100644
 --- a/llmp/llmp_exl3_moe.cu
 +++ b/llmp/llmp_exl3_moe.cu
-@@ -83,10 +83,11 @@
+@@ -83,10 +83,11 @@ int PickKsplit(int base, int kslices, int max_split, int sms) {
    return std::max(1, std::min(std::min(want, kcap), max_split));
  }
  
@@ -130,7 +132,7 @@ diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
  }
  
  int OptIn(const MoeCoopKernel& kernel) {
-@@ -173,8 +174,10 @@
+@@ -173,8 +174,10 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
    const auto stream = static_cast<cudaStream_t>(stream_handle);
    const int nproj = 2;
    p.a_global = p.bsz > 1;

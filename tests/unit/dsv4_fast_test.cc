@@ -3036,7 +3036,7 @@ TEST_F(Dsv4FastTest, MqaSplitKFlashDecodingD256D512SinksOddKvC1C4) {
           auto* m_t = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, cells, 1, 1, 1), mask_f16);
           auto* s_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kHeads), sinks_f32);
           auto* out_t = Place(ggml_flash_attn_ext(c(), q_t, k_t, v_t, m_t, scale, 0.0f, 0.0f));
-          ggml_flash_attn_ext_add_sinks(out_t, s_t);
+          ggml_flash_attn_ext_set_sinks(out_t, s_t);
 
           ASSERT_TRUE(kg::SupportsSingleMqaSplitK(out_t))
               << "d=" << d << " cells=" << cells << " k_eq_v=" << k_eq_v;
@@ -3263,7 +3263,7 @@ TEST_F(Dsv4FastTest, MqaSplitKMultiRowMatchesReferenceAndC1Parity) {
           auto* out_t = Place(ggml_flash_attn_ext(c(), q_t, k_t, v_t, m_t, scale, 0.0f, 0.0f));
           if (with_sinks) {
             auto* s_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kHeads), sinks_f32);
-            ggml_flash_attn_ext_add_sinks(out_t, s_t);
+            ggml_flash_attn_ext_set_sinks(out_t, s_t);
           }
           if (cells == 1024) {
             ggml_flash_attn_ext_set_n_kv_max(out_t, 128);

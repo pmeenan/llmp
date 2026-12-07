@@ -2362,7 +2362,7 @@ TEST_F(Qwen38FastTest, GdnStepIsTheColumnsRecurrenceInPlace) {
     ggml_tensor* state = leaf(state_h, d, d, heads);
     ggml_tensor* state_read = leaf(state_h, d, d, heads);
     ggml_tensor* state_commit = leaf(state_h, d, d, heads);
-    ggml_tensor* ref = ggml_gated_delta_net(c(), q, k, v, g, beta, state_ref, 1);
+    ggml_tensor* ref = ggml_gated_delta_net_ext(c(), q, k, v, g, beta, state_ref, nullptr, nullptr, nullptr, nullptr, false);
     ggml_tensor* step = kg::GdnStep(c(), q, k, v, g, beta, state);
     // A verify's: the same output, the state read and left as it was.
     ggml_tensor* read = kg::GdnStep(c(), q, k, v, g, beta, state_read, false);
@@ -4568,7 +4568,7 @@ struct Environment {
       ASSERT_TRUE(owner->Ready());
     }
 
-    ASSERT_LE(backend->persistent_bytes(), 32U << 20);
+    ASSERT_LE(backend->persistent_bytes(), 64U << 20);
     selected_state.bytes = backend->persistent_bytes();
     selected_state.base = selected_state.bytes ? Allocate(selected_state.bytes) : 0;
     const auto pool = Allocate(kPool);

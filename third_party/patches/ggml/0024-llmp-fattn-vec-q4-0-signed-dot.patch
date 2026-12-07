@@ -1,7 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index b54802f..78133fc 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
-@@ -194,12 +194,18 @@
+@@ -224,12 +224,18 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_0(
          int v;
          ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_q4_0[ib].qs + sizeof(int)*iqs4);
          v = (v >> shift) & 0x0F0F0F0F;

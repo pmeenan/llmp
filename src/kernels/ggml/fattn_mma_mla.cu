@@ -45,17 +45,17 @@
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/ggml/validate_util.h"
 
-DECL_FATTN_MMA_F16_CASE(576, 512, 2, 4);
-DECL_FATTN_MMA_F16_CASE(576, 512, 4, 4);
-DECL_FATTN_MMA_F16_CASE(576, 512, 8, 4);
-DECL_FATTN_MMA_F16_CASE(576, 512, 16, 4);
-DECL_FATTN_MMA_F16_CASE(576, 512, 1, 16);
-DECL_FATTN_MMA_F16_CASE(576, 512, 2, 16);
-DECL_FATTN_MMA_F16_CASE(576, 512, 4, 16);
-DECL_FATTN_MMA_F16_CASE(576, 512, 1, 32);
-DECL_FATTN_MMA_F16_CASE(576, 512, 2, 32);
-DECL_FATTN_MMA_F16_CASE(320, 256, 1, 32);
-DECL_FATTN_MMA_F16_CASE(320, 256, 2, 32);
+DECL_FATTN_MMA_F16_CASE(576, 512, 2, 4, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(576, 512, 4, 4, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(576, 512, 8, 4, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(576, 512, 16, 4, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(576, 512, 1, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(576, 512, 2, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(576, 512, 4, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(576, 512, 1, 32, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(576, 512, 2, 32, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(320, 256, 1, 32, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(320, 256, 2, 32, GGML_TYPE_F16, GGML_TYPE_F16);
 
 namespace llmp::kernels::ggml::detail {
 
@@ -178,7 +178,7 @@ MlaTile ChooseMlaTile(int cc, std::int64_t head, std::int64_t rows, std::int64_t
   if (head == 320) {
     group = 32;
   } else if (ratio == 20 && GGML_CUDA_CC_IS_NVIDIA(cc)) {  // GLM 4.7 Flash
-    if (cc >= GGML_CUDA_CC_DGX_SPARK) {
+    if (cc >= GGML_CUDA_CC_GB10) {
       group = rows <= 8 ? 16 : 4;
     } else if (cc >= GGML_CUDA_CC_BLACKWELL) {
       group = rows <= 4 && cells >= 65536 ? 16 : 4;
@@ -262,7 +262,7 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaMla(const LaunchC
   // causal chunk) are not mirrored: this plan may reserve stream-K blocks and
   // fixup scratch the launch leaves unused (never fewer than it uses).
   const bool prefer_whole_tiles =
-      cc == GGML_CUDA_CC_DGX_SPARK && shape->async_kv_preload && plan.mask_prepass;
+      cc == GGML_CUDA_CC_GB10 && shape->async_kv_preload && plan.mask_prepass;
   const bool stream_k =
       !(prefer_whole_tiles && efficiency >= 75) &&
       ((GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) || efficiency < 75);

@@ -5,16 +5,22 @@
 
 - **Repository:** [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3),
   MIT.
-- **Llmpalooza's pin:** release v1.6.6, `bd1f519172406a9560bd5c90e61000691bb69a07`
-  (2026-10-31; [sources.lock.json](../../third_party/sources.lock.json)), the
-  same revision as the EXL3 reference image `llmp-exl3-reference:20261103`
-  (slice D2, 2026-11-07; before it, `6b84a21b`, one commit after v1.5.1).
+- **Llmpalooza's pin:** release v1.7.0, `56e52987512477e61531ea52b9faaf2b885b0f8f`
+  (2026-12-04; [sources.lock.json](../../third_party/sources.lock.json); before
+  it, v1.6.6 `bd1f519172` and `6b84a21b`).
   Llmpalooza compiles only the kernels its native EXL3 linear launches, from its
   own launchers (`src/kernels/exl3/`, D-053, D-080), and links that same audited kept set into the production backend, tests
   and benchmarks (`use: product`, R6). Its changes are in
   [third_party/patches/exllamav3/](../../third_party/patches/exllamav3/),
-  all regenerated on v1.6.6. v1.6.6 adds two kept headers, `arch.cuh`
-  and `ptx_portable.cuh`, and grows the GEMM shape table from four to
+  all rebased onto v1.7.0. v1.7.0 keeps the same 119-file kept set (105
+  unchanged, 14 modified) and adds `DqLaneMeta` / K=5..8 dequantization
+  optimizations (`exl3_dq.cuh`, `exl3_gemm_inner.cuh`, `exl3_moe_coop_kernel.cuh`,
+  `reconstruct.cu`), slot-based parallel split-K reduction (`EXL3_SLOT_ARGS`,
+  `EXL3_SLOT_OFFSET`/`EXL3_SLOT_FLOATS` in `exl3_devctx.cuh`, expanding
+  `kLockBytes` from 4,202,760 to 8,397,072 bytes), softcapped SwiGLU
+  (`ACT_SOFTCAP`/`MOE_ACT_SOFTCAP` + `act_limit2`), and host-ordered MoE ticket
+  dispatch (`order`/`num_order`). Earlier, v1.6.6 added two kept headers, `arch.cuh`
+  and `ptx_portable.cuh`, and grew the GEMM shape table from four to
   seven shapes (32-, 48- and 64-row tiles, upstream `3bbc777`); patch
   `0008-llmp-seven-shapes.patch` updates llmpalooza's build comments for them.
   U7d patch `0004-llmp-low-bit-instances.patch` extends the build tables to
@@ -82,13 +88,12 @@
   `ptx.cuh`, hoists `createpolicy.fractional.L2::evict_first.b64` once before
   the main loop of `exl3_gemm_kernel_inner` for 16-row decode tiles
   (`TILEBLOCKS_M == 1`) so single-use quantized weight `B` loads do not evict
-  activations and KV cache from L2, and removes two dead barriers in
-  `exl3_gemm_kernel.cuh` (the trailing `EXL3_GRID_SYNC()` in `exl3_gemm_kernel`
-  when `size_m_ <= 0`, where the post-loop `svh` block is commented out, and
-  the redundant `group_barrier` / `EXL3_GRID_SYNC()` in `exl3_mgemm_kernel`
-  when `had_src_list != nullptr`, where the sliced input Hadamard already
-  synced the grid). Candidate upstream improvement (small, self-contained,
-  generic across all EXL3 models).
+  activations and KV cache from L2, and skips the redundant `group_barrier` /
+  `EXL3_GRID_SYNC()` in `exl3_mgemm_kernel` when `had_src_list != nullptr`,
+  where the sliced input Hadamard already synced the grid. (The trailing
+  `EXL3_GRID_SYNC()` removal in `exl3_gemm_kernel` when `size_m_ <= 0` was
+  adopted upstream in v1.7.0 and dropped from `0014`.) Candidate upstream
+  improvement (small, self-contained, generic across all EXL3 models).
   Patch `0015-llmp-moe-coop-gb10-wide-l2-barrier.patch` extends `PickWide` in
   `llmp/llmp_exl3_moe.cu` on Blackwell to select the wide 128-column tile
   (`WIDE=1`, `GPC=1`, `WKK=4`) whenever the wide grid already fills at least
@@ -103,8 +108,20 @@
   thread 0), and on the final `(r, j)` epilogue iteration of
   `exl3_moe_coop_{a,b}_kernel`. Candidate upstream improvement (small,
   self-contained, generic across all EXL3 MoE models).
-- **Last upstream check:** 2026-11-07, release v1.6.6 = master `bd1f5191`
-  (slice D2), by regenerating every patch on it and building the kept set.
+  Patch `0016-llmp-m37-exl3-moe-prefill-decode.patch` adds M3.7 W1/W2 MoE
+  prefill/decode tuning and PDL (`cudaTriggerProgrammaticLaunchCompletion` on
+  `sm_90+`).
+  Patch `0017-llmp-m37-exl3-wave5.patch` adds Wave 5 2-CTA/SM 1-barrier MoE
+  prefill (`FSTAGE_1BAR`), fused gate+up cooperative decode (`fused_gu`), and
+  HALF wide GEMV support (rebased onto v1.7.0's `DqLaneMeta` and `act_limit2`).
+  Patch `0018-llmp-m37-exl3-dense-2cta.patch` adds Wave 9 dense 2-CTA/SM
+  prefill Shapes 8 (`32x16x128`) and 9 (`64x16x128`, replacing v1.7.0's
+  `32x32x256` and `128x16x128` at indices 8 and 9 to preserve `src/kernels/exl3/`
+  tables), parallel M-slabs for `TILESIZE_M > 16`, and
+  `llmp_exl3::GemmShapeSharedMemory()`, while preserving v1.7.0's
+  `EXL3_SLOT_ARGS` decode reduction for `TILESIZE_M == 16`.
+- **Last upstream check:** 2026-12-07, release v1.7.0 = `56e529875124`
+  (rebased all 18 patches onto v1.7.0 and verified build and EXL3 tests).
 
 ## The `register` storage class breaks NVCC with a Clang host compiler
 
@@ -121,9 +138,8 @@
   `0003-llmp-kernel-split.patch` drop the keyword. The kernels' SASS was
   unchanged at the earlier pin (checked against the reference build's hashes,
   [licensing.md](../licensing.md)). Cost: two small hunks to rebase.
-- **Upstream master:** all six are still there at v1.6.6 (`bd1f5191`):
-  the four in `exl3_gemm_inner.cuh` (now about line 227) and the two in
-  `quant/reconstruct.cu` (lines 40 and 257).
+- **Upstream master:** all six are still there at v1.7.0 (`56e52987`):
+  the four in `exl3_gemm_inner.cuh` and the two in `quant/reconstruct.cu`.
 - **Upstream refs:** none found.
 - **Proposed action:** a tiny PR removing `register` from those arrays
   (about 6 lines), noting the Clang-host failure and the unchanged SASS.

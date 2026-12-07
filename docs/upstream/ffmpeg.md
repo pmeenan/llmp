@@ -3,9 +3,10 @@
 
 # FFmpeg
 
-Pinned: FFmpeg 9.0.2 (`ffmpeg-9.0.2.tar.xz`, tag `n9.0.2`, commit
-`946fcce07b6dcd0331c8cc609192aeff5e1924f8`), built by
-`third_party/patches/ffmpeg/0001-llmp-build.patch` (slice MediaIn,
+Pinned: FFmpeg 9.1 (`ffmpeg-9.1.tar.xz`, tag `n9.1`, commit
+`74e4393595cf2b5857f0da925c4e0dd74ea306e5`), built by
+`third_party/patches/ffmpeg/0001-llmp-build.patch` (rebased onto 9.1 on
+2026-12-07; originally slice MediaIn,
 [report](../experiments/m35-mediain/README.md)).
 
 ## HEIF item parsing in the ISO-BMFF demuxer trusts its counts

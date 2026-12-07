@@ -1,9 +1,10 @@
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index 6ba2852..319d8f8 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
-@@ -278,6 +278,26 @@
+@@ -282,6 +282,26 @@ static __global__ void flash_attn_ext_vec(
               // Increment pointers after each loop:
-              K += gridDim.y*nthreads*nb11, V += gridDim.y*nthreads*nb21, maskh += gridDim.y*nthreads) {
+              K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
  
 +        // llmp: a warp reads and weighs only its own 32 cells of the tile (the KQ and V loops below
 +        // index i_KQ and k within threadIdx.y*WARP_SIZE + [0, WARP_SIZE), with warp syncs only), so a

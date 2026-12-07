@@ -5,22 +5,18 @@
 
 - **Repository:** [NVIDIA/cutlass](https://github.com/NVIDIA/cutlass),
   BSD-3-Clause.
-- **Llmpalooza's pin:** v4.8.1, commit `2c85f497547eb441f0fe80bfb0fb2e6f9add1719`
+- **Llmpalooza's pin:** v4.9.0, commit `0383f97e16189dd5872503395e2f9be7dcf26c3f`
   ([sources.lock.json](../../third_party/sources.lock.json)), headers only;
-  v4.7.1 (`cb424739`) until D1 (2026-11-07).
+  v4.8.1 (`2c85f497`) until 2026-12-07 (v4.7.1 until D1, 2026-11-07).
   Llmpalooza's own `sm_121a` units include them: Qwen3.8's routed experts over
   the NVFP4 grouped GEMM (`src/kernels/ggml/moe_cutlass.cu`) and the MXFP8
   products (`src/kernels/ggml/mxfp8_cutlass.cu`).
-- **Last upstream check:** 2026-11-07, v4.8.1 (2026-10-21), the latest
+- **Last upstream check:** 2026-12-07, v4.9.0 (2026-12-02), the latest
   release, adopted because product dependencies track their latest releases
-  (D-121, owner 2026-11-07). Against 4.7.1 the kept headers add 13 SM107
-  files and change 78; no SM120 dense or ptr-array block-scaled collective
-  or kernel changed (only `sm120_blockscaled_sparse_mma_tma.hpp`, a sparse
-  path llmpalooza does not use), nor `sm1xx_blockscaled_layout.hpp`, the scale
-  layout llmpalooza writes by hand. Shared pieces that did change include
-  `PipelineState` (a one-stage specialization), the tile scheduler's SM
-  clamp (whole clusters; no effect at cluster 1×1×1) and the collective
-  builders' SM107 cases.
+  (D-121, owner 2026-11-07). Against 4.8.1 the kept headers grow from 839 to
+  846 (mostly Rubin/SM100/CuTe additions); no SM120 dense or ptr-array
+  block-scaled collective or kernel changed, nor `sm1xx_blockscaled_layout.hpp`,
+  the scale layout llmpalooza writes by hand.
 
 ## The SM120 block-scaled GEMM's default rasterization halves speed on wide products at 8,192 rows (RE-034)
 

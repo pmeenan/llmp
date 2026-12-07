@@ -37,7 +37,7 @@ index 1ccbc14..f5ef3f4 100644
  }
  
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
-index 3bf3061..f733ab5 100644
+index 31eb37e..813d51d 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
 @@ -1,6 +1,5 @@
@@ -47,7 +47,7 @@ index 3bf3061..f733ab5 100644
  #include <cuda_fp16.h>
  #include <cuda_runtime.h>
  #include <cstdint>
-@@ -23,8 +22,8 @@ struct MoeCoopParams
+@@ -24,8 +23,8 @@ struct MoeCoopParams
      // Inputs
      const half* x;              // (bsz, H), row stride x_stride
      int x_stride;
@@ -58,7 +58,7 @@ index 3bf3061..f733ab5 100644
      int bsz;
      int topk;
      int H;                      // x width (the experts' input width before padding)
-@@ -77,80 +76,6 @@ struct MoeCoopParams
+@@ -79,82 +78,6 @@ struct MoeCoopParams
      const half* sh_gate_w;      // (H,) or null
  };
  
@@ -83,6 +83,7 @@ index 3bf3061..f733ab5 100644
 -    bool mcg, bool mul1,
 -    int act,
 -    float act_limit,
+-    float act_limit2,
 -    bool gated,
 -    at::Tensor& had_g,
 -    at::Tensor& had_u,
@@ -123,6 +124,7 @@ index 3bf3061..f733ab5 100644
 -    bool mcg, bool mul1,
 -    int act,
 -    float act_limit,
+-    float act_limit2,
 -    bool gated,
 -    at::Tensor& had_g,
 -    at::Tensor& had_u,
@@ -140,10 +142,10 @@ index 3bf3061..f733ab5 100644
  // MAX_BSZN * top_k)
  inline int64_t exl3_moe_coop_ctr_len(int64_t slots_max, int64_t bsz_max, int64_t I, int64_t Ho)
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-index ce8a2f1..71ba27b 100644
+index 41d85b7..20ba73a 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-@@ -210,7 +210,7 @@ __device__ __forceinline__ SlotInfo slot_info(const MoeCoopParams& p, int s)
+@@ -219,7 +219,7 @@ __device__ __forceinline__ SlotInfo slot_info(const MoeCoopParams& p, int s)
      SlotInfo si;
      si.row = s / p.topk;
      int64_t e = p.sel[s];

@@ -576,7 +576,7 @@ ggml_type ComputeType(const ggml_tensor* node, int cc) {
 // accumulation at half rate.
 bool F32Output(ggml_type compute, int cc) {
   if (compute == GGML_TYPE_F16) {
-    return cc == GGML_CUDA_CC_VOLTA || cc == GGML_CUDA_CC_DGX_SPARK || GGML_CUDA_CC_IS_RDNA4(cc) ||
+    return cc == GGML_CUDA_CC_VOLTA || cc == GGML_CUDA_CC_GB10 || GGML_CUDA_CC_IS_RDNA4(cc) ||
            GGML_CUDA_CC_IS_CDNA(cc);
   }
   if (compute == GGML_TYPE_BF16) {
@@ -592,7 +592,7 @@ bool UpstreamSelectsCublas(const ggml_tensor* node, int cc, int warp_size) {
   const ggml_tensor* src0 = node->src[0];
   const ggml_tensor* src1 = node->src[1];
   const std::int64_t ne11 = src1->ne[1];
-  if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
+  if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id=*/false)) {
     return false;
   }
   // When src0->ne[1] == 1 and ne11 > MMVF_MAX_BATCH_SIZE, upstream uses a

@@ -919,7 +919,8 @@ template <int kHead, ggml_type kType>
 cudaError_t Occupancy(int threads, int columns, bool softcap, int* per_sm) {
   const auto query = [&]<int kColumns, bool kSoftcap>() {
     return cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        per_sm, flash_attn_ext_vec<kHead, kColumns, kType, kType, kSoftcap>, threads, 0);
+        per_sm, flash_attn_ext_vec<kHead, kColumns, kType, kType, kSoftcap, false, false>, threads,
+        0);
   };
   if (columns == 1) {
     return softcap ? query.template operator()<1, true>() : query.template operator()<1, false>();

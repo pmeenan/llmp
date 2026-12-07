@@ -243,7 +243,8 @@ bool UpstreamMmqMoe(ggml_type type, const void* w, const float* x_f32, const int
 
 bool UpstreamQuantizeQ8(const float* x_f32, void* q8_dst, int k, int rows, cudaStream_t stream) {
   const std::int64_t padded = GGML_PAD(k, MATRIX_ROW_PADDING);
-  quantize_row_q8_1_cuda(x_f32, q8_dst, k, k, k, k * rows, padded, rows, 1, 1, stream);
+  quantize_row_q8_1_cuda(x_f32, GGML_TYPE_F32, q8_dst, k, k, k, k * rows, padded, rows, 1, 1,
+                         stream);
   return cudaGetLastError() == cudaSuccess;
 }
 

@@ -14,10 +14,10 @@ M3.7 Wave 5 EXL3 roofline optimizations (D-107, shared across all EXL3 models):
    2 CTAs/SM launch in llmp_exl3_moe_fused.cu.
 
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
-index bc49621..f02ccf2 100644
+index f1a5caa..f0ccb7d 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
-@@ -52,7 +52,7 @@ void exl3_gemm_kernel_inner
+@@ -58,7 +58,7 @@ void exl3_gemm_kernel_inner
      const int sh_b_stage_size = TILEBLOCKS_K * TILEBLOCKS_N * TILE_U16;   // in uint16s
      const int sh_c_size = MAX  // in floats
      (
@@ -26,7 +26,7 @@ index bc49621..f02ccf2 100644
          shmem_out_had ? TILESIZE_N * TILESIZE_M : 0
      );
  
-@@ -309,7 +309,7 @@ void exl3_gemm_kernel_inner
+@@ -318,7 +318,7 @@ void exl3_gemm_kernel_inner
      // Load fragments
      // Ref. for fragment layout:
      // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#matrix-fragments-for-mma-m16n8k16-with-floating-point-type
@@ -35,8 +35,8 @@ index bc49621..f02ccf2 100644
      {
          if (!slice1_iters) return;
  
-@@ -336,10 +336,16 @@ void exl3_gemm_kernel_inner
-             dq_dispatch<bits, cb, half_k>(shb, lane_id << 3, frag_b[buf][n2], frag_b[buf][n2 + 1]);
+@@ -345,10 +345,16 @@ void exl3_gemm_kernel_inner
+             dq_dispatch_pre<bits, cb, half_k>(shb, dq_meta, frag_b[buf][n2], frag_b[buf][n2 + 1]);
          }
  
 -        __syncthreads();
@@ -53,7 +53,7 @@ index bc49621..f02ccf2 100644
      // Clear C fragments
      auto clear_frag_c = [&] ()
      {
-@@ -940,6 +946,50 @@ void exl3_gemm_kernel_inner
+@@ -1009,6 +1015,50 @@ void exl3_gemm_kernel_inner
          }
      };
  
@@ -104,17 +104,17 @@ index bc49621..f02ccf2 100644
      // Start global to shared pipeline
      #pragma unroll
      for (int i = 0; i < SH_STAGES - 1; ++i)
-@@ -1022,4 +1072,5 @@ void exl3_gemm_kernel_inner
+@@ -1091,4 +1141,5 @@ void exl3_gemm_kernel_inner
              FSTAGE(0, 4);
          }
      }
 +    }
  }
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh b/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
-index e6d03d2..d50622e 100644
+index 3d0a079..8168fa4 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
-@@ -193,8 +193,8 @@ __host__ __device__ constexpr int exl3_gemm_smem_bytes(
+@@ -199,8 +199,8 @@ __host__ __device__ constexpr int exl3_gemm_smem_bytes(
  #else
      int frags_n_per_warp = 2 * tileblocks_n / num_warps;
      int sh_a_stage_size = tilesize_m * tilesize_k;                             // halfs
@@ -126,10 +126,10 @@ index e6d03d2..d50622e 100644
  #endif
  }
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
-index e8de44b..d2265de 100644
+index 9ba52ef..4a0d2e5 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
-@@ -11,9 +11,17 @@
+@@ -12,9 +12,17 @@
  
  #define MOE_SMS_PER_EXPERT 8       // default/minimum group width, also sets max concurrency (buffer count)
  #define MOE_MAX_SMS_PER_EXPERT 32  // widest expert group when few experts are active
@@ -149,19 +149,19 @@ index e8de44b..d2265de 100644
  
  #define EXL3_MOE_KERNEL_ARGS                    \
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
-index 429930c..bd3c130 100644
+index e8d9678..16f3667 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
-@@ -46,6 +46,7 @@ struct MoeCoopParams
-     int act;                    // MOE_COOP_ACT_*
+@@ -48,6 +48,7 @@ struct MoeCoopParams
      float act_limit;
+     float act_limit2;           // MOE_COOP_ACT_SOFTCAP: up softcap
      bool gated;                 // false: no gate projection, activation is relu(u) * u
 +    bool fused_gu;              // true: WIDE + ksplit_a == 1 + gated: one block computes gate+up+act in SMEM
  
      // Scratch (leading dim >= bsz * topk)
      half* had_g;                // (slots, Hi) rotated gate input (bsz > 1, written by the rot kernel)
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
-index 03cee86..b1591d7 100644
+index 087e023..2905522 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
 @@ -59,8 +59,9 @@ template <int bits>
@@ -188,7 +188,7 @@ index 03cee86..b1591d7 100644
  template <int bits, bool HALF = false>
  __host__ __device__ constexpr int smem_b_bytes() { return smem_red_bytes() + smem_stage_bytes<bits, HALF>() + smem_part_bytes(); }
  
-@@ -362,7 +364,7 @@ __device__ __forceinline__ bool read_run(const MoeCoopParams& p, int run_idx, in
+@@ -371,7 +373,7 @@ __device__ __forceinline__ bool read_run(const MoeCoopParams& p, int run_idx, in
  // 2/3/4 bpw; other widths stage each k-slice's tile words in shared memory and decode with
  // dq_dispatch
  
@@ -197,7 +197,7 @@ index 03cee86..b1591d7 100644
  __device__ __forceinline__ void gemv_tile
  (
      const uint32_t* __restrict__ B32,
-@@ -576,9 +578,16 @@ __device__ __forceinline__ void gemv_tile
+@@ -586,9 +588,16 @@ __device__ __forceinline__ void gemv_tile
          #pragma unroll
          for (int j = 0; j < WKK; ++j)
              sum += sh_red[(j * ROWS + r) * TCOLS + c];
@@ -217,7 +217,7 @@ index 03cee86..b1591d7 100644
      }
  }
  
-@@ -707,6 +716,9 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+@@ -717,6 +726,9 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
          if (rem % nproj == 0 && s % p.topk == 0 && token_active_slots(p, si.row) == 0)
              for (int oc = c; oc < p.Ho / 128; oc += chunks)
                  write_empty_row_chunk(p, si.row, oc, lane);
@@ -227,7 +227,7 @@ index 03cee86..b1591d7 100644
          return;
      }
      const half* suh = (const half*) (is_gate ? p.g_suh : p.u_suh)[si.local];
-@@ -735,6 +747,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+@@ -745,6 +757,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
      half* sh_A = (half*) smem_dyn;
      float* sh_red = (float*) (smem_dyn + p.Hi / 2);
      uint32_t* sh_stage = smem_dyn + p.Hi / 2 + WK * ROWS * COLS;
@@ -235,7 +235,7 @@ index 03cee86..b1591d7 100644
      __shared__ int sh_flag;
      __shared__ int sh_res[4];
      __shared__ int sh_rows[ROWS];
-@@ -751,6 +764,122 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+@@ -761,6 +774,122 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
      for (int i = blockIdx.x * THREADS + threadIdx.x; i < p.ctr_b_len; i += gridDim.x * THREADS)
          p.ctr_b[i] = 0;
  
@@ -333,10 +333,10 @@ index 03cee86..b1591d7 100644
 +                scale_h4(((const half*) p.g_svh[local]) + col, g0, g1, g2, g3);
 +                if (p.g_bias) add_bias4_bounded((const void*) p.g_bias[local], p.bias_f32, col, I_lim, g0, g1, g2, g3);
 +
-+                float a0 = act_gate(p.act, true, g0, u0, p.act_limit);
-+                float a1 = act_gate(p.act, true, g1, u1, p.act_limit);
-+                float a2 = act_gate(p.act, true, g2, u2, p.act_limit);
-+                float a3 = act_gate(p.act, true, g3, u3, p.act_limit);
++                float a0 = act_gate(p.act, true, g0, u0, p.act_limit, p.act_limit2);
++                float a1 = act_gate(p.act, true, g1, u1, p.act_limit, p.act_limit2);
++                float a2 = act_gate(p.act, true, g2, u2, p.act_limit, p.act_limit2);
++                float a3 = act_gate(p.act, true, g3, u3, p.act_limit, p.act_limit2);
 +                if (col + 3 >= I_lim)
 +                {
 +                    if (col + 0 >= I_lim) a0 = 0.0f;
@@ -358,7 +358,7 @@ index 03cee86..b1591d7 100644
      const int item = blockIdx.x;
      const bool is_gate = p.gated && (item % nproj) == 0;
      const int rem = item / nproj;
-@@ -770,6 +899,9 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+@@ -780,6 +909,9 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
                  for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * WK)
                      write_empty_row_chunk(p, row, oc, lane);
          }
@@ -368,7 +368,7 @@ index 03cee86..b1591d7 100644
          return;
      }
      const int local = slot_info(p, sh_rows[0]).local;
-@@ -898,9 +1030,12 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+@@ -908,9 +1040,12 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
      cudaGridDependencySynchronize();
  #endif
@@ -384,7 +384,7 @@ index 03cee86..b1591d7 100644
  
      const int item = blockIdx.x;
      const int ks = item % p.ksplit_b;
-@@ -908,7 +1043,13 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+@@ -918,7 +1053,13 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
      const int run_idx = rem / ng;
      const int group = rem % ng;
      int nrows = 0;
@@ -400,7 +400,7 @@ index 03cee86..b1591d7 100644
      const int kslices_all = p.I / 16;
      const int k_begin = kslices_all * ks / p.ksplit_b;
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
-index 5a64ebe..13167a7 100644
+index e8f25d3..c1ebf23 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
 @@ -137,7 +137,11 @@ void moe_gemm_rows_pipe
@@ -503,7 +503,7 @@ index 8f5ca15..fc1152a 100644
    const int grid_a = base_a * p.ksplit_a;
    const int grid_b = base_b * p.ksplit_b;
 diff --git a/llmp/llmp_exl3_moe_fused.cu b/llmp/llmp_exl3_moe_fused.cu
-index 4a6f79a..b32c43c 100644
+index 1f968fd..61392b7 100644
 --- a/llmp/llmp_exl3_moe_fused.cu
 +++ b/llmp/llmp_exl3_moe_fused.cu
 @@ -185,14 +185,25 @@ bool MoeFusedSupported(int k2_g, int k2_u, int k2_d, int codebook, int H, int I)
@@ -534,10 +534,10 @@ index 4a6f79a..b32c43c 100644
        return 2;
    }
    return 0;
-@@ -270,8 +281,17 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
-                     &count_hi,         &gate_bias,        &up_bias,
-                     &down_bias,        &bias_is_f32,      &logical_intermediate_dim,
-                     &logical_hidden_dim};
+@@ -274,8 +285,17 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
+                     &count_hi,         &order,            &num_order,
+                     &gate_bias,        &up_bias,          &down_bias,
+                     &bias_is_f32,      &logical_intermediate_dim, &logical_hidden_dim};
 +    const int smem = TierSmemBytes(k2_g, k2_u, k2_d, a.H, a.I, tiers[t].m_tile);
 +    int per_sm = 1;
 +    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(

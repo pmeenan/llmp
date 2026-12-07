@@ -442,7 +442,7 @@ TEST_F(GgmlExtValidateTest, Ds4HcaRequiresExplicitCanonicalMetadataAndPreservesD
     auto* mask = Bound(kg::Dsv4SparseMask(c(), New(GGML_TYPE_F16, 4352, rows), nullptr,
                                           New(GGML_TYPE_I32, rows), 4352, 256));
     auto* node = Bound(ggml_flash_attn_ext(c(), q, kv, kv, mask, 0.04419417306780815F, 0, 0));
-    ggml_flash_attn_ext_add_sinks(node, New(GGML_TYPE_F32, 64));
+    ggml_flash_attn_ext_set_sinks(node, New(GGML_TYPE_F32, 64));
     EXPECT_TRUE(ggml_prec_set_acc(node, GGML_PREC_F32));
     ggml_flash_attn_ext_set_n_kv_max(node, 384);
     kg::SetFlashAttnSparseAny(node);
@@ -477,7 +477,7 @@ TEST_F(GgmlExtValidateTest, Ds4HcaRequiresExplicitCanonicalMetadataAndPreservesD
   refuse_param(0, 0);
   refuse_param(1, 0x3f800000);
   refuse_param(2, 0x3f800000);
-  refuse_param(3, GGML_PREC_DEFAULT);
+  refuse_param(3, GGML_PREC_UNDEFINED);
   refuse_param(4, 383);
   refuse_param(kg::kFlashAttnSparseParam, 0);
   refuse_param(kg::kFlashAttnWideSparseParam, 1);
@@ -994,9 +994,9 @@ TEST_F(GgmlExtValidateTest, LinearAttentionTakesQwen38sShapes) {
   // The gated delta rule: 16 query/key heads and 48 value heads of 128.
   const auto gdn = [this](std::int64_t s, std::int64_t hk) {
     return Bound(
-        ggml_gated_delta_net(c(), New(GGML_TYPE_F32, s, hk, 6, 1), New(GGML_TYPE_F32, s, hk, 6, 1),
+        ggml_gated_delta_net_ext(c(), New(GGML_TYPE_F32, s, hk, 6, 1), New(GGML_TYPE_F32, s, hk, 6, 1),
                              New(GGML_TYPE_F32, s, 48, 6, 1), New(GGML_TYPE_F32, 1, 48, 6, 1),
-                             New(GGML_TYPE_F32, 1, 48, 6, 1), New(GGML_TYPE_F32, s, s, 48, 1), 1));
+                             New(GGML_TYPE_F32, 1, 48, 6, 1), New(GGML_TYPE_F32, s, s, 48, 1), nullptr, nullptr, nullptr, nullptr, false));
   };
   Accepted(kg::CheckGatedDeltaNet(gdn(128, 16)));
   Refused(kg::CheckGatedDeltaNet(gdn(96, 16)));  // no kernel for 96
@@ -1054,7 +1054,7 @@ TEST_F(GgmlExtValidateTest, SinksNeedWholeGroupsOfEightQueryHeads) {
     ggml_tensor* node = ggml_flash_attn_ext(c(), New(GGML_TYPE_F32, head, rows, heads), k, k,
                                             New(GGML_TYPE_F16, cells, rows), 0.1f, 0.0f, 0.0f);
     if (sinks) {
-      ggml_flash_attn_ext_add_sinks(node, New(GGML_TYPE_F32, heads));
+      ggml_flash_attn_ext_set_sinks(node, New(GGML_TYPE_F32, heads));
     }
     return Bound(node);
   };

@@ -1497,7 +1497,7 @@ bool MulMatVecGeGluPrecisionFits(const ggml_tensor* gate, const ggml_tensor* up)
   // half accumulation: the fused path must not silently change that contract.
   const auto fits = [](const ggml_tensor* node) {
     return node->op_params[0] == GGML_PREC_F32 ||
-           (node->src[0]->type != GGML_TYPE_F16 && node->op_params[0] == GGML_PREC_DEFAULT);
+           (node->src[0]->type != GGML_TYPE_F16 && node->op_params[0] == GGML_PREC_UNDEFINED);
   };
   return fits(gate) && fits(up);
 }

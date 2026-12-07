@@ -183,20 +183,20 @@ std::string_view PlanKernel(int id) {
     case 8:
       return "_Z10k_set_rowsIfl6__halfEvPKT_PKT0_PT1_llllllllllllll5uint3S9_S9_S9_S9_";
     case 16:
-      return "_Z13mul_mat_vec_fI6__halfS0_Li1ELi224ELb0ELb0EEvPKT_PKfPKi31ggml_cuda_mm_fusion_args_"
-             "devicePfi5uint3iiiSA_iiiSA_iiii";
+      return "_Z13mul_mat_vec_fI6__halfS0_Li1ELi224ELb0ELb0EfEvPKT_PKT5_PKi31ggml_cuda_mm_fusion_"
+             "args_devicePfi5uint3iiiSB_iiiSB_iiii";
     case 17:
-      return "_Z13mul_mat_vec_fI6__halfS0_Li1ELi224ELb1ELb0EEvPKT_PKfPKi31ggml_cuda_mm_fusion_args_"
-             "devicePfi5uint3iiiSA_iiiSA_iiii";
+      return "_Z13mul_mat_vec_fI6__halfS0_Li1ELi224ELb1ELb0EfEvPKT_PKT5_PKi31ggml_cuda_mm_fusion_"
+             "args_devicePfi5uint3iiiSB_iiiSB_iiii";
     case 18:
-      return "_Z13mul_mat_vec_fI6__halfS0_Li1ELi256ELb0ELb0EEvPKT_PKfPKi31ggml_cuda_mm_fusion_args_"
-             "devicePfi5uint3iiiSA_iiiSA_iiii";
+      return "_Z13mul_mat_vec_fI6__halfS0_Li1ELi256ELb0ELb0EfEvPKT_PKT5_PKi31ggml_cuda_mm_fusion_"
+             "args_devicePfi5uint3iiiSB_iiiSB_iiii";
     case 19:
-      return "_Z13mul_mat_vec_fI6__halfS0_Li1ELi256ELb1ELb0EEvPKT_PKfPKi31ggml_cuda_mm_fusion_args_"
-             "devicePfi5uint3iiiSA_iiiSA_iiii";
+      return "_Z13mul_mat_vec_fI6__halfS0_Li1ELi256ELb1ELb0EfEvPKT_PKT5_PKi31ggml_cuda_mm_fusion_"
+             "args_devicePfi5uint3iiiSB_iiiSB_iiii";
     case 20:
-      return "_Z13mul_mat_vec_fI6__halffLi1ELi224ELb1ELb0EEvPKT_PKfPKi31ggml_cuda_mm_fusion_args_"
-             "devicePfi5uint3iiiSA_iiiSA_iiii";
+      return "_Z13mul_mat_vec_fI6__halffLi1ELi224ELb1ELb0EfEvPKT_PKT5_PKi31ggml_cuda_mm_fusion_"
+             "args_devicePfi5uint3iiiSB_iiiSB_iiii";
     case 24:
       return "_Z9rope_neoxILb1ELb0Ef6__halfEvPKT1_PT2_iiiiiiiiiiiPKifff14rope_corr_dimsfPKfPKlib";
     case 25:
@@ -1833,7 +1833,7 @@ TEST_F(GgmlOpsTest, GemmaAdversarialRefusalsSubmitNoGpuWorkOrOutputWrites) {
   const auto precision_events = Record([&] {
     ggml_prec_set_acc(g, GGML_PREC_F32);
     EXPECT_EQ(FailedCode(kg::MulMatVecGeGlu(*launch, g, u, fused)), KernelError::kRejected);
-    ggml_prec_set_acc(g, GGML_PREC_DEFAULT);
+    ggml_prec_set_acc(g, GGML_PREC_UNDEFINED);
     ggml_prec_set_acc(u, GGML_PREC_F32);
     EXPECT_EQ(FailedCode(kg::MulMatVecGeGlu(*launch, g, u, fused)), KernelError::kRejected);
     ggml_prec_set_acc(g, GGML_PREC_F32);

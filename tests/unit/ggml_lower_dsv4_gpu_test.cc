@@ -3673,7 +3673,7 @@ TEST(GgmlRoundedConsumerGpu, DeclaredCountsSelectOneFullMaskAcrossChangedCapture
   ASSERT_NE(table.owner, nullptr);
   ASSERT_TRUE(table.owner->Ready());
   const auto& native = table.owner->backend();
-  ASSERT_LE(life->backend->persistent_bytes(), 32U << 20);
+  ASSERT_LE(life->backend->persistent_bytes(), 64U << 20);
   life->selected_state.bytes = life->backend->persistent_bytes();
   life->selected_state.base =
       life->selected_state.bytes ? life->Allocate(life->selected_state.bytes) : 0;
@@ -3913,7 +3913,7 @@ TEST(GgmlGdnHistoryGpu, SelectedTwoOwnerCommitsAndPoisonedChangedInputReplay) {
   ASSERT_NE(table.owner, nullptr);
   ASSERT_TRUE(table.owner->Ready());
   const auto& native = table.owner->backend();
-  ASSERT_LE(life->backend->persistent_bytes(), 32U << 20);
+  ASSERT_LE(life->backend->persistent_bytes(), 64U << 20);
   life->selected_state.bytes = life->backend->persistent_bytes();
   life->selected_state.base =
       life->selected_state.bytes ? life->Allocate(life->selected_state.bytes) : 0;
@@ -4427,7 +4427,7 @@ TEST(GgmlRoundedConsumerGpu, RealMappedSourceBuildsAndExecutesItsAttentionPipeli
   ASSERT_TRUE(life->backend->Declare({}, workspace.value(), charge, refund));
   ASSERT_TRUE(life->backend->LendCublas(life->cublas.get()));
   ASSERT_TRUE(life->backend->Backend().owner->Ready());
-  ASSERT_LE(life->backend->persistent_bytes(), 32U << 20);
+  ASSERT_LE(life->backend->persistent_bytes(), 64U << 20);
   life->selected_state.bytes = life->backend->persistent_bytes();
   life->selected_state.base =
       life->selected_state.bytes ? life->Allocate(life->selected_state.bytes) : 0;

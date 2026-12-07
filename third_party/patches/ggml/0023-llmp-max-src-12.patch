@@ -1,8 +1,8 @@
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index a763d52..732770c 100644
+index 9def1c8..cb2b9b5 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -221,7 +221,7 @@
+@@ -48,7 +48,7 @@
  
  #define GGML_MAX_DIMS           4
  #define GGML_MAX_PARAMS         2048

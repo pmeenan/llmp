@@ -58,9 +58,9 @@ Patch 0009 extends the prepared ordinary MMVQ entry point with explicit
 immutable-weight metadata: PDL-capable kernels may prefetch only those weights
 before waiting, then signal after the unchanged dot loop. Other callers and
 pre-Hopper images retain their ordinary scheduling.
-Patch 0011 admits same-type BF16 indexed stores in the tensor constructor and
-CUDA dispatcher, reusing the existing indexed-copy kernel with I32 or I64
-indices. It adds no conversion, workspace, or new arithmetic.
+Patch 0011 (dropped at `b13046`, superseded by upstream `#32387`) previously
+admitted same-type BF16 indexed stores in the tensor constructor and CUDA
+dispatcher.
 Patch 0012 dispatches F32 + F16 into F32 through the existing typed broadcast
 kernel, including the fused broadcast entry point. It reads half operands with
 their actual two-byte strides instead of interpreting them as F32 bytes.
@@ -77,14 +77,10 @@ groups of one expert's column tiles, so an expert's row tiles run together
 and share its activations through L2 instead of every row tile re-reading
 every expert's from DRAM (slice G6b, docs/experiments/m35-g6b-mmq-loop/).
 Each tile's arithmetic is unchanged.
-Patch 0017 adds `ggml_cuda_memcpy_1_ordered`, `ggml_cuda_memcpy_1` with
-`GGML_CUDA_RESTRICT` pointers (a macro it defines before the device helpers),
-for the vector flash attention's query loads. Under programmatic dependent
-launch on Hopper and newer, those loads then cannot become invariant loads
-that the compiler schedules above griddepcontrol.wait. Before it, the first
-query column was read before the kernel that wrote the queries had finished
-(slice X3, docs/rough-edges.md RE-069). Copies and arithmetic are unchanged.
-FFmpeg 9.0.2 (LGPL-2.1-or-later) and dav1d 1.5.4 (BSD-2-Clause) form the
+Patch 0017 (dropped at `b13046`, superseded by upstream `#33384`, which moved
+`GGML_CUDA_RESTRICT` onto `ggml_cuda_memcpy_1` itself) previously added
+`ggml_cuda_memcpy_1_ordered` for vector flash-attention query loads under PDL.
+FFmpeg 9.1 (LGPL-2.1-or-later) and dav1d 1.5.5 (BSD-2-Clause) form the
 optional module `media` (D-136), which is `"default": true`. Both are
 unmodified archives plus one patch each that adds `llmp/CMakeLists.txt`.
 dav1d is compiled by CMake from the sources of upstream's `libdav1d` target

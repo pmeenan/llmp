@@ -36,12 +36,12 @@ namespace llmp::kernels::ggml {
 // The CUTLASS layout's scale swizzle (moe_cutlass.h SfOffset), which the
 // checks here, the conversions and the importer's artifacts (modelopt_qwen38.py)
 // all write out by hand, is CUTLASS's SM1xx block-scaled layout, written
-// against 4.7.1 and reviewed unchanged in 4.8.1, the source lock's
+// against 4.7.1, 4.8.1 and reviewed unchanged in 4.9.0, the source lock's
 // `cutlass`: another CUTLASS is reviewed against it before the lock moves.
 // (Every profile compiles this, the CPU-only one too, whose receipt lists
 // the component.)
-static_assert(CUTLASS_MAJOR == 4 && CUTLASS_MINOR == 8 && CUTLASS_PATCH == 1,
-              "the CUTLASS expert layout was reviewed against CUTLASS 4.8.1");
+static_assert(CUTLASS_MAJOR == 4 && CUTLASS_MINOR == 9 && CUTLASS_PATCH == 0,
+              "the CUTLASS expert layout was reviewed against CUTLASS 4.9.0");
 
 namespace {
 

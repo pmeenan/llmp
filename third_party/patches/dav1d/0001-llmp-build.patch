@@ -77,7 +77,7 @@ index 0000000..0000001
 +endif()
 +list(JOIN lines "\n" body)
 +file(CONFIGURE OUTPUT "${gen}/config.h" CONTENT "/* llmpalooza's fixed dav1d configuration */\n#pragma once\n${body}\n" @ONLY)
-+file(CONFIGURE OUTPUT "${gen}/vcs_version.h" CONTENT "#define DAV1D_VERSION \"1.5.4\"\n" @ONLY)
++file(CONFIGURE OUTPUT "${gen}/vcs_version.h" CONTENT "#define DAV1D_VERSION \"1.5.5\"\n" @ONLY)
 +
 +set(common cdf cpu ctx data decode dequant_tables getbits intra_edge itx_1d lf_mask lib log mem
 +    msac obu pal picture qm ref refmvs scan tables thread_task warpmv wedge)
@@ -90,7 +90,7 @@ index 0000000..0000001
 +set(asm "")
 +if(arch STREQUAL "aarch64")
 +  list(APPEND common "${root}/src/arm/cpu.c")
-+  foreach(f IN ITEMS itx looprestoration_common msac refmvs cdef filmgrain ipred loopfilter
++  foreach(f IN ITEMS itx lf_mask looprestoration_common msac refmvs cdef filmgrain ipred loopfilter
 +          looprestoration mc mc_dotprod cdef16 filmgrain16 ipred16 itx16 loopfilter16
 +          looprestoration16 mc16 mc16_sve)
 +    list(APPEND asm "${root}/src/arm/64/${f}.S")

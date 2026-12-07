@@ -1879,13 +1879,15 @@ void CaptureAndReplayEqualsEager(const std::shared_ptr<const llmp::kernels::Sele
   // all be 0 after every run; persistent group_barrier sense words (odd words
   // in [BARRIER_LOCKS_OFFSET..MOE_SCHED_OFFSET)) toggle 0 <-> 1 across runs
   // when a kernel executes an odd number of group_barrier calls (patch 0014).
+  // The v1.7.0 partial-sum slot buffer starting at EXL3_SLOT_OFFSET is scratch
+  // written during TILESIZE_M==16 reductions and not required to be zeroed.
   const auto locks_zero = [&] {
-    const auto host = download(locks, ex::kLockBytes);
     constexpr std::size_t kMaxTilesC = 1024U * 1024U;
     constexpr std::size_t kMaxBarriers = 1024U;
     constexpr std::size_t kBarrierEnd = kMaxTilesC + (2U * kMaxBarriers);
-    const std::size_t words = host.size() / sizeof(std::uint32_t);
-    for (std::size_t i = 0; i < words; ++i) {
+    constexpr std::size_t kSlotOffsetWords = 1050692U;
+    const auto host = download(locks, kSlotOffsetWords * sizeof(std::uint32_t));
+    for (std::size_t i = 0; i < kSlotOffsetWords; ++i) {
       std::uint32_t word = 0;
       std::memcpy(&word, host.data() + (i * sizeof(std::uint32_t)), sizeof(word));
       const bool is_sense = i >= kMaxTilesC && i < kBarrierEnd && ((i - kMaxTilesC) & 1U) == 1U;

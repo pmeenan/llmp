@@ -100,7 +100,7 @@ class ExllamaV3Component(unittest.TestCase):
     none exists.
     """
 
-    COMMIT = "bd1f519172406a9560bd5c90e61000691bb69a07"
+    COMMIT = "56e52987512477e61531ea52b9faaf2b885b0f8f"
     EXT = "exllamav3/exllamav3_ext/"
     # The compilation units the build compiles: all three codebooks (cb0, cb1, cb2)
     # at integer rates 1..8, the mul1 half-bit units h1..h3, and llmpalooza's instance unit.
@@ -146,8 +146,8 @@ class ExllamaV3Component(unittest.TestCase):
         self.assertEqual(comp["archive"]["urls"],
                          [f"https://github.com/turboderp-org/exllamav3/archive/{self.COMMIT}.tar.gz"])
         self.assertEqual(comp["archive"]["sha256"],
-                         "20e6670c4947e1d8165e0b72ff9ee8bfe3cf42306c692b21ef81044a245d402c")
-        self.assertEqual(comp["archive"]["size"], 9489568)
+                         "a3fe6f13fb9d64361ab85c2ebf4ae04785c5bef774814f659afe824be1b223a4")
+        self.assertEqual(comp["archive"]["size"], 9768137)
         self.assertEqual((comp["category"], comp["tier"], comp["use"]), ("implementation", "core", "product"))
         self.assertNotIn("module", comp)
         self.assertEqual(comp["license"]["expression"], "MIT")

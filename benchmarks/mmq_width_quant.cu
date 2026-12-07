@@ -13,8 +13,8 @@ namespace llmp::benchmarks::mmq_width {
 void QuantizeQ8(ggml_type weights, const float* x, void* q8, long k, long columns,
                 cudaStream_t stream) {
   const long padded = GGML_PAD(k, MATRIX_ROW_PADDING);
-  quantize_mmq_q8_1_cuda(x, nullptr, q8, weights, k, k, k * columns, k * columns, padded, columns,
-                         1, 1, stream);
+  quantize_mmq_q8_1_cuda(x, GGML_TYPE_F32, nullptr, q8, weights, k, k, k * columns, k * columns,
+                         padded, columns, 1, 1, stream);
 }
 
 }  // namespace llmp::benchmarks::mmq_width

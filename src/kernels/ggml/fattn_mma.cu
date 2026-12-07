@@ -693,7 +693,7 @@ static std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaGroup(
   const std::int64_t waves = (ntiles_dst + max_blocks - 1) / max_blocks;
   const auto efficiency = 100 * ntiles_dst / (max_blocks * waves);
   const bool prefer_whole_tiles =
-      cc == GGML_CUDA_CC_DGX_SPARK && shape->async_kv_preload && plan.mask_prepass;
+      cc == GGML_CUDA_CC_GB10 && shape->async_kv_preload && plan.mask_prepass;
   const bool stream_k =
       !(prefer_whole_tiles && efficiency >= 75) &&
       ((GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) || efficiency < 75);
@@ -909,7 +909,7 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
   // causal chunk) are not mirrored: this plan may reserve stream-K blocks and
   // fixup scratch the launch leaves unused (never fewer than it uses).
   const bool prefer_whole_tiles =
-      cc == GGML_CUDA_CC_DGX_SPARK && shape->async_kv_preload && plan.mask_prepass;
+      cc == GGML_CUDA_CC_GB10 && shape->async_kv_preload && plan.mask_prepass;
   const bool stream_k =
       !(prefer_whole_tiles && efficiency >= 75) &&
       ((GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) || efficiency < 75);

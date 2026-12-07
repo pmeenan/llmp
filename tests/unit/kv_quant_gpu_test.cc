@@ -1065,7 +1065,7 @@ TEST_F(KvQuantTest, AttentionMatchesTheReferenceExecutorAtDecodeAndPrefillShapes
       auto* m = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, ac.cells, mask_rows), mask_bits);
       auto* node = ggml_flash_attn_ext(c(), q, k, v, m, scale, 0.0f, ac.softcap);
       if (!sink_values.empty())
-        ggml_flash_attn_ext_add_sinks(
+        ggml_flash_attn_ext_set_sinks(
             node, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, ac.heads), sink_values));
       ggml_prec_set_acc(node, GGML_PREC_F32);
       Place(node);
@@ -1261,7 +1261,7 @@ TEST_F(KvQuantTest, ChecksRefuseWhatTheKernelsWouldNotTake) {
   {
     auto* node = attention(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 64, 256, 0);
     auto* sinks = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 4));
-    ggml_flash_attn_ext_add_sinks(node, sinks);
+    ggml_flash_attn_ext_set_sinks(node, sinks);
     EXPECT_TRUE(kg::CheckFlashAttnVecQuant(node));
   }
   for (const auto& [type, count] :
@@ -1587,7 +1587,7 @@ TEST_F(KvQuantTest, Fp8KvStoreDecodeAndFlashAttnMatchesReference) {
     auto* out = Place(ggml_flash_attn_ext(c(), q, k_perm, v_perm, mask, scale, 0.0F, tc.softcap),
                       std::vector<float>(N(tc.d * tc.heads * tc.rows), 0.0F));
     ggml_prec_set_acc(out, GGML_PREC_F32);
-    if (sinks != nullptr) ggml_flash_attn_ext_add_sinks(out, sinks);
+    if (sinks != nullptr) ggml_flash_attn_ext_set_sinks(out, sinks);
     Launched(kg::FlashAttnVecFp8(launch(), out), "FlashAttnVecFp8");
     const auto got = Download<float>(out);
 

@@ -66,10 +66,14 @@ static std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnVecHead(const La
   const auto query = [&]<bool kSoftcap>() {
     return plan.columns_per_block == 1
                ? cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                     &per_sm, flash_attn_ext_vec<kHead, 1, GGML_TYPE_F16, GGML_TYPE_F16, kSoftcap>,
+                     &per_sm,
+                     flash_attn_ext_vec<kHead, 1, GGML_TYPE_F16, GGML_TYPE_F16, kSoftcap, false,
+                                        false>,
                      threads, 0)
                : cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                     &per_sm, flash_attn_ext_vec<kHead, 2, GGML_TYPE_F16, GGML_TYPE_F16, kSoftcap>,
+                     &per_sm,
+                     flash_attn_ext_vec<kHead, 2, GGML_TYPE_F16, GGML_TYPE_F16, kSoftcap, false,
+                                        false>,
                      threads, 0);
   };
   cudaError_t occupancy;

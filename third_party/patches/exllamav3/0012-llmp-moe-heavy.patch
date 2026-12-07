@@ -108,7 +108,7 @@ index 42eafc6..4b1d51d 100644
  // Expert groups the device holds co-resident (upstream's exl3_moe_max_concurrency).
  int MoeFusedGroups(int sms);
 diff --git a/llmp/llmp_exl3_moe_fused.cu b/llmp/llmp_exl3_moe_fused.cu
-index 30f6a41..40d2fbf 100644
+index afe4503..0f62202 100644
 --- a/llmp/llmp_exl3_moe_fused.cu
 +++ b/llmp/llmp_exl3_moe_fused.cu
 @@ -181,7 +181,7 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
@@ -120,7 +120,7 @@ index 30f6a41..40d2fbf 100644
        !a.x || !a.count || !a.token_sorted || !a.weight_sorted || !a.slot_base || !a.tables ||
        !a.state_g || !a.state_u || !a.interm_g || !a.interm_u || !a.scratch || !a.locks)
      return 1;
-@@ -223,6 +223,9 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
+@@ -226,6 +226,9 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
    for (int t = 0; t < n; ++t) {
      const auto kernel = Pick(k2_g, k2_u, k2_d, codebook, a.H, a.I, tiers[t].m_tile);
      int count_lo = tiers[t].lo, count_hi = tiers[t].hi;

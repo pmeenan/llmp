@@ -181,28 +181,28 @@ index 0000000..0000001
 +  "${ff_prefix}/lib/libavformat.so" "${ff_prefix}/lib/libavcodec.so"
 +  "${ff_prefix}/lib/libswresample.so" "${ff_prefix}/lib/libswscale.so"
 +  "${ff_prefix}/lib/libavutil.so")
-+# The shared libraries' sonames (FFmpeg 9.0's major versions), which the
++# The shared libraries' sonames (FFmpeg 9.1's major versions), which the
 +# runtime's NEEDED entries name and the package ships.
 +set_target_properties(llmp_ffmpeg PROPERTIES
 +  LLMP_FFMPEG_LIBDIR "${ff_prefix}/lib"
 +  LLMP_FFMPEG_SONAMES "libavformat.so.63;libavcodec.so.63;libswresample.so.7;libswscale.so.10;libavutil.so.61")
 diff --git a/libavutil/aarch64/Makefile b/libavutil/aarch64/Makefile
-index 0000002..0000003 100644
+index b286cfad..4e13d35a 100644
 --- a/libavutil/aarch64/Makefile
 +++ b/libavutil/aarch64/Makefile
-@@ -2,7 +2,6 @@ OBJS += aarch64/cpu.o                                                 \
+@@ -3,7 +3,6 @@ OBJS += aarch64/aes_init.o                                            \
          aarch64/float_dsp_init.o                                      \
          aarch64/tx_float_init.o                                       \
  
 -ARMV8-OBJS += aarch64/crc.o
  
- NEON-OBJS += aarch64/float_dsp_neon.o                                 \
-              aarch64/tx_float_neon.o                                  \
+ NEON-OBJS += aarch64/aes.o                                            \
+              aarch64/base64.o                                         \
 diff --git a/libavformat/mov.c b/libavformat/mov.c
-index 0000004..0000005 100644
+index 4aeb80a5..b4060a29 100644
 --- a/libavformat/mov.c
 +++ b/libavformat/mov.c
-@@ -60,6 +60,7 @@
+@@ -63,6 +63,7 @@
  #include "avformat.h"
  #include "internal.h"
  #include "avio_internal.h"
@@ -210,7 +210,7 @@ index 0000004..0000005 100644
  #include "demux.h"
  #include "dvdclut.h"
  #include "iamf_parse.h"
-@@ -9197,6 +9198,16 @@ static int mov_read_iloc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -9510,6 +9511,16 @@ static int mov_read_iloc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
          return AVERROR_PATCHWELCOME;
      }
      item_count = (version < 2) ? avio_rb16(pb) : avio_rb32(pb);
@@ -225,9 +225,9 @@ index 0000004..0000005 100644
 +            return AVERROR_INVALIDDATA;
 +    }
  
-     heif_item = av_realloc_array(c->heif_item, FFMAX(item_count, c->nb_heif_item), sizeof(*c->heif_item));
-     if (!heif_item)
-@@ -9214,6 +9225,10 @@ static int mov_read_iloc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     if (item_count > atom.size)
+         return AVERROR_INVALIDDATA;
+@@ -9530,6 +9541,10 @@ static int mov_read_iloc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
          int offset_type = (version > 0) ? avio_rb16(pb) & 0xf : 0;
          int j;
  
@@ -238,7 +238,7 @@ index 0000004..0000005 100644
          if (avio_feof(pb))
              return AVERROR_INVALIDDATA;
          if (offset_type > 1) {
-@@ -9355,6 +9370,16 @@ static int mov_read_iinf(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -9672,6 +9687,16 @@ static int mov_read_iinf(MOVContext *c, AVIOContext *pb, MOVAtom atom)
      version = avio_r8(pb);
      avio_rb24(pb);  // flags.
      entry_count = version ? avio_rb32(pb) : avio_rb16(pb);
@@ -253,24 +253,30 @@ index 0000004..0000005 100644
 +            return AVERROR_INVALIDDATA;
 +    }
  
-     heif_item = av_realloc_array(c->heif_item, FFMAX(entry_count, c->nb_heif_item), sizeof(*c->heif_item));
-     if (!heif_item)
-@@ -9368,6 +9393,9 @@ static int mov_read_iinf(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     if (entry_count > atom.size)
+         return AVERROR_INVALIDDATA;
+@@ -9696,6 +9721,9 @@ static int mov_read_iinf(MOVContext *c, AVIOContext *pb, MOVAtom atom)
      for (i = 0; i < entry_count; i++) {
          MOVAtom infe;
  
 +        if (ff_check_interrupt(&c->fc->interrupt_callback))
 +            return AVERROR_EXIT;
 +
-         infe.size = avio_rb32(pb) - 8;
+         infe.size = avio_rb32(pb);
          infe.type = avio_rl32(pb);
-         if (avio_feof(pb)) {
-@@ -9648,6 +9676,17 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
-     int nb_atoms = 0;
+         if (avio_feof(pb) || infe.size < 8 || infe.size > atom.size ||
+@@ -10132,11 +10160,22 @@ static int mov_read_ipco(MOVContext *c, AVIOContext *pb, MOVAtom atom,
+ }
+ 
+ static int mov_read_ipma(MOVContext *c, AVIOContext *pb, MOVAtom atom,
+-                         MOVAtomExt *atoms, int nb_atoms)
++                         MOVAtomExt *atoms, int nb_atoms, int64_t iprp_size)
+ {
+     unsigned count;
      int version, flags;
      int ret;
 +    int64_t reparsed = 0;
-+    int64_t limit = atom.size;
++    int64_t limit = iprp_size;
 +    int64_t fsize = avio_size(pb);
 +    int64_t max_reparsed;
 +
@@ -281,36 +287,49 @@ index 0000004..0000005 100644
 +    max_reparsed = (limit > (INT64_MAX - (1 << 20)) / 16)
 +        ? INT64_MAX : 16 * limit + (1 << 20);
  
-     a.size = avio_rb32(pb);
-     a.type = avio_rl32(pb);
-@@ -9703,6 +9742,11 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     version = avio_r8(pb);
+     flags   = avio_rb24(pb);
+@@ -10147,6 +10186,9 @@ static int mov_read_ipma(MOVContext *c, AVIOContext *pb, MOVAtom atom,
          int item_id = version ? avio_rb32(pb) : avio_rb16(pb);
          int assoc_count = avio_r8(pb);
  
-+        if (ff_check_interrupt(&c->fc->interrupt_callback)) {
-+            ret = AVERROR_EXIT;
-+            goto fail;
-+        }
++        if (ff_check_interrupt(&c->fc->interrupt_callback))
++            return AVERROR_EXIT;
 +
-         if (avio_feof(pb)) {
-             ret = AVERROR_INVALIDDATA;
-             goto fail;
-@@ -9720,6 +9764,14 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
-                 goto fail;
+         atom.size -= (version ? 5 : 3) + assoc_count * (1 + (flags & 1));
+         if (avio_feof(pb) || atom.size < 0)
+             return AVERROR_INVALIDDATA;
+@@ -10165,6 +10207,12 @@ static int mov_read_ipma(MOVContext *c, AVIOContext *pb, MOVAtom atom,
+                 return AVERROR_INVALIDDATA;
              }
              ref = &atoms[--index];
 +            /* llmpalooza: every association re-parses its property; bound
 +             * the bytes re-parsed by the box's own size, so a large
 +             * property named many times is refused, not parsed for hours. */
-+            if (ref->size < 0 || ref->size > max_reparsed - reparsed) {
-+                ret = AVERROR_INVALIDDATA;
-+                goto fail;
-+            }
++            if (ref->size < 0 || ref->size > max_reparsed - reparsed)
++                return AVERROR_INVALIDDATA;
 +            reparsed += ref->size;
  
              av_log(c->fc, AV_LOG_TRACE, "ipma: property_index %d, item_id %d, item_type %s\n",
                     index + 1, item_id, av_fourcc2str(ref->type));
-@@ -9893,6 +9945,12 @@ static int mov_read_default(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -10192,6 +10240,7 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     MOVAtom a;
+     int nb_atoms = 0;
+     int ret;
++    int64_t iprp_size = atom.size;
+ 
+     a.size = avio_rb32(pb);
+     a.type = avio_rl32(pb);
+@@ -10216,7 +10265,7 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+ 
+     a.size -= 8;
+ 
+-    ret = mov_read_ipma(c, pb, a, atoms, nb_atoms);
++    ret = mov_read_ipma(c, pb, a, atoms, nb_atoms, iprp_size);
+     if (ret < 0)
+         goto fail;
+ 
+@@ -10454,6 +10503,12 @@ static int mov_read_default(MOVContext *c, AVIOContext *pb, MOVAtom atom)
          atom.size = INT64_MAX;
      while (total_size <= atom.size - 8) {
          int (*parse)(MOVContext*, AVIOContext*, MOVAtom) = NULL;
@@ -323,14 +342,16 @@ index 0000004..0000005 100644
          a.size = avio_rb32(pb);
          a.type = avio_rl32(pb);
          if (avio_feof(pb))
-@@ -10852,6 +10910,10 @@ static int mov_parse_tiles(AVFormatContext *s)
-             int tile_id = grid->tile_id_list[j];
-             int k;
+@@ -11510,7 +11565,11 @@ static int mov_parse_tiles(AVFormatContext *s)
  
+         for (int j = 0; j < grid->nb_items; j++) {
+             int tile_id = grid->item_id_list[j];
+-            HEIFItem *item = get_heif_item(mov, tile_id);
++            HEIFItem *item;
 +            /* llmpalooza: the item lookup is quadratic; stay cancellable. */
 +            if (ff_check_interrupt(&s->interrupt_callback))
 +                return AVERROR_EXIT;
-+
-             for (k = 0; k < mov->nb_heif_item; k++) {
-                 HEIFItem *item = mov->heif_item[k];
-                 AVStream *st;
++            item = get_heif_item(mov, tile_id);
+             AVStream *st;
+ 
+             if (!item) {

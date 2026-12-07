@@ -1,8 +1,8 @@
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 973aea2..a763d52 100644
+index a223d69..9def1c8 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -450,6 +450,7 @@
+@@ -276,6 +276,7 @@ extern "C" {
          GGML_PREC_BF16      = 15,
          GGML_PREC_F16       = 20,
          GGML_PREC_Q8        = 30,
@@ -11,10 +11,10 @@ index 973aea2..a763d52 100644
      };
  
 diff --git a/ggml/src/ggml-cuda/mma.cuh b/ggml/src/ggml-cuda/mma.cuh
-index 524db9d..9fe91a5 100644
+index 7a27624..0fc60e7 100644
 --- a/ggml/src/ggml-cuda/mma.cuh
 +++ b/ggml/src/ggml-cuda/mma.cuh
-@@ -1303,6 +1303,32 @@
+@@ -1303,6 +1303,32 @@ namespace ggml_cuda_mma {
  #endif // BLACKWELL_MMA_AVAILABLE
      }
  
@@ -48,10 +48,10 @@ index 524db9d..9fe91a5 100644
              tile<16, 8, float> & D, const tile<16, 8, half2> & A, const tile<8, 8, half2> & B) {
  #ifdef TURING_MMA_AVAILABLE
 diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
-index 8b4c1e8..060602b 100644
+index 9a5a6a4..d032d95 100644
 --- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 +++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
-@@ -1724,6 +1724,67 @@
+@@ -1723,6 +1723,67 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
      }
  }
  
@@ -123,7 +123,7 @@ diff --git a/ggml/src/ggml-cuda/mmq-vec-dot.cuh b/ggml/src/ggml-cuda/mmq-vec-dot
 index a75dd04..f71ef5c 100644
 --- a/ggml/src/ggml-cuda/mmq-vec-dot.cuh
 +++ b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
-@@ -1169,6 +1169,70 @@
+@@ -1169,6 +1169,70 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
  
  // ---------------------------------------------------------------------------------------------
  
@@ -195,10 +195,10 @@ index a75dd04..f71ef5c 100644
  // Both quantizations encode values as e2m1 (FP4) and produce one uint32 scale per
  // m16n8k64 MMA call; only the PTX kind (scale_vec::2X ue8m0 vs scale_vec::4X ue4m3)
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index 17c5cce..f0985cc 100644
+index 62ee6d4..bc1d6af 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
-@@ -143,6 +143,12 @@
+@@ -143,6 +143,12 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
                  mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q4>(ctx, args, stream);
                  break;
              }
@@ -211,15 +211,23 @@ index 17c5cce..f0985cc 100644
              mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q8>(ctx, args, stream);
              break;
  #endif
-@@ -198,11 +204,20 @@
-     }
+@@ -195,7 +201,11 @@ static ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
+ 
+ bool ggml_cuda_mmq_prec_src1_supported(const ggml_prec prec_requested) {
+     const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
++#if defined(GGML_LLMP)
++    return prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4 || prec == GGML_PREC_F8;
++#else
+     return prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4;
++#endif
+ }
+ 
+ // src1 is quantized to Q8_1 unless the FP4 types can use 4-bit activations, in which case they
+@@ -205,10 +215,16 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
+     const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
  
      // Q4 only for the FP4 types on Blackwell
-+#if defined(GGML_LLMP)
-+    GGML_ASSERT(prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4 || prec == GGML_PREC_F8);
-+#else
-     GGML_ASSERT(prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4);
-+#endif
++
      const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
  #if defined(GGML_LLMP)
      // Native dispatch owns precision: FP4 activations are a lossy opt-in, taken
@@ -233,38 +241,41 @@ index 17c5cce..f0985cc 100644
      if (prec != GGML_PREC_Q4 || !can_use_q4) {
          return GGML_PREC_Q8;
      }
-@@ -370,6 +385,11 @@
-                 quantize_mmq_fp4_cuda(src1_d, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
+@@ -381,6 +397,12 @@ void ggml_cuda_mul_mat_q(
+                 quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                          ne11, ne12, ne13, stream);
  
 +#if defined(GGML_LLMP)
 +            } else if (prec_src1 == GGML_PREC_F8) {
-+                quantize_mmq_mxfp8_cuda(src1_d, nullptr, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded,
++                GGML_ASSERT(src1->type == GGML_TYPE_F32);
++                quantize_mmq_mxfp8_cuda((const float *) src1->data, nullptr, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded,
 +                                        ne11, ne12, ne13, stream);
 +#endif
              } else {
-                 quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+                 quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
-@@ -448,6 +468,14 @@
-                 quantize_mmq_fp4_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
+@@ -459,6 +481,16 @@ void ggml_cuda_mul_mat_q(
+                 quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
                                          ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
              }
 +#if defined(GGML_LLMP)
 +        } else if (prec_src1 == GGML_PREC_F8 && dedup_bcast) {
-+            quantize_scatter_mmq_mxfp8_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), ne10,
++            GGML_ASSERT(src1->type == GGML_TYPE_F32);
++            quantize_scatter_mmq_mxfp8_cuda((const float *) src1->data, ids_src1.get(), src1_q8_1.get(), ne10,
 +                                    /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
 +        } else if (prec_src1 == GGML_PREC_F8) {
-+            quantize_mmq_mxfp8_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), ne10, s11, s12, s13,
++            GGML_ASSERT(src1->type == GGML_TYPE_F32);
++                quantize_mmq_mxfp8_cuda((const float *) src1->data, ids_src1.get(), src1_q8_1.get(), ne10, s11, s12, s13,
 +                                   ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
 +#endif
          } else if (dedup_bcast) {
-             quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
+             quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
                                      /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index 8b37e94..a1aa17e 100644
+index 570386a..aa95e0c 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
-@@ -739,6 +739,15 @@
+@@ -753,6 +753,15 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                      ggml_cuda_mmq_vec_dot_fp4_fp4_mma<type, J, fallback>,
                      ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
              }
@@ -280,7 +291,7 @@ index 8b37e94..a1aa17e 100644
              break;
          case GGML_TYPE_NVFP4:
              if (prec_src1 == GGML_PREC_Q4) {
-@@ -1765,6 +1774,10 @@
+@@ -1836,6 +1845,10 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
  #define DECL_MMQ_CASE_W4A4(type)                                                   \
      template void mul_mat_q_case<type, GGML_PREC_Q4>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
  
@@ -291,7 +302,7 @@ index 8b37e94..a1aa17e 100644
  extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
  extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
  extern DECL_MMQ_CASE(GGML_TYPE_Q4_0);
-@@ -1792,6 +1805,9 @@
+@@ -1863,6 +1876,9 @@ extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
  extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
  extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
  extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
@@ -302,10 +313,10 @@ index 8b37e94..a1aa17e 100644
  // -------------------------------------------------------------------------------------------------------------------------
  
 diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
-index 4ec8b77..a62c51e 100644
+index 0e6723a..3b43d24 100644
 --- a/ggml/src/ggml-cuda/quantize.cu
 +++ b/ggml/src/ggml-cuda/quantize.cu
-@@ -556,6 +556,118 @@
+@@ -637,6 +637,118 @@ static __global__ void quantize_mmq_q8_1(
      GGML_UNUSED(n_expert_used);
  }
  
@@ -421,14 +432,14 @@ index 4ec8b77..a62c51e 100644
 +}
 +#endif // defined(GGML_LLMP)
 +
- void quantize_row_q8_1_cuda(
-         const float * x, void * vy,
-         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+ // calls launch with x as const float * or const nv_bfloat16 *, the src1 types that the quantize kernels read
+ template <typename F>
+ static void quantize_launch_typed(const void * x, const ggml_type type_src1, const F & launch) {
 diff --git a/ggml/src/ggml-cuda/quantize.cuh b/ggml/src/ggml-cuda/quantize.cuh
-index 9ae72ee..d42fdba 100644
+index 6063410..d02650b 100644
 --- a/ggml/src/ggml-cuda/quantize.cuh
 +++ b/ggml/src/ggml-cuda/quantize.cuh
-@@ -52,6 +52,27 @@
+@@ -112,6 +112,27 @@ void quantize_scatter_mmq_fp4_cuda(const void *    x,
                                     int             n_expert_used,
                                     cudaStream_t    stream);
  
@@ -453,9 +464,9 @@ index 9ae72ee..d42fdba 100644
 +                                     cudaStream_t    stream);
 +#endif // defined(GGML_LLMP)
 +
- void quantize_scatter_mmq_q8_1_cuda(const float *   x,
+ void quantize_scatter_mmq_q8_1_cuda(const void *    x,
+                                     ggml_type       type_src1,
                                      const int32_t * ids_src1_inv,
-                                     void *          vy,
 diff --git a/ggml/src/ggml-cuda/template-instances/mmq-instance-mxfp4.cu b/ggml/src/ggml-cuda/template-instances/mmq-instance-mxfp4.cu
 index 0c1c7f2..14bb48d 100644
 --- a/ggml/src/ggml-cuda/template-instances/mmq-instance-mxfp4.cu

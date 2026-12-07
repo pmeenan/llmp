@@ -3924,7 +3924,7 @@ TEST_F(GgmlExtOpsTest, GatedDeltaRuleMatchesTheReference) {
     ggml_tensor* tg = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tokens, 1), g);
     ggml_tensor* tb = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tokens, 1), beta);
     ggml_tensor* ts = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, kS, kS, kHv, 1), state);
-    ggml_tensor* out = Place(ggml_gated_delta_net(c(), tq, tk, tv, tg, tb, ts, 1));
+    ggml_tensor* out = Place(ggml_gated_delta_net_ext(c(), tq, tk, tv, tg, tb, ts, nullptr, nullptr, nullptr, nullptr, false));
     Launched(kg::GatedDeltaNet(launch(), out), "gated_delta_net");
 
     // The kernel's recurrence (gated_delta_net.cu:52-110), with its layouts:
@@ -4330,7 +4330,7 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
     ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, tm, scale, 0.0F, 0.0F);
     ggml_prec_set_acc(node, GGML_PREC_F32);
     if (t.sinks)
-      ggml_flash_attn_ext_add_sinks(node,
+      ggml_flash_attn_ext_set_sinks(node,
                                     Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, t.heads), sink));
     Place(node);
     for (ggml_tensor* view : {tq, tk, tv}) {
@@ -4824,7 +4824,7 @@ TEST_F(GgmlExtOpsTest, CommonMmaGroupsEightQueryHeadsForGptOssPrefill) {
     auto* node = bound(ggml_flash_attn_ext(context, q, k, v, mask, 0.125F, 0, 0));
     // Sinks where the tensor-core kernel takes them (whole groups of 8, RE-030).
     if ((c.heads / c.kv_heads) % 8 == 0)
-      ggml_flash_attn_ext_add_sinks(node,
+      ggml_flash_attn_ext_set_sinks(node,
                                     bound(ggml_new_tensor_1d(context, GGML_TYPE_F32, c.heads)));
     ggml_prec_set_acc(node, GGML_PREC_F32);
     ASSERT_TRUE(kg::CheckFlashAttnMmaCommon(node).has_value());
@@ -5767,7 +5767,7 @@ TEST_F(GgmlExtOpsTest, Head192Value128GroupedAttentionMatchesTheReference) {
         Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, test.cells, test.rows, 1, 1), mask16);
     const float scale = 1.0F / std::sqrt(static_cast<float>(kKd));
     ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, tm, scale, 0.0F, 0.0F);
-    if (tsinks != nullptr) ggml_flash_attn_ext_add_sinks(node, tsinks);
+    if (tsinks != nullptr) ggml_flash_attn_ext_set_sinks(node, tsinks);
     ggml_prec_set_acc(node, GGML_PREC_F32);
     Place(node);
     const auto plan = kg::PlanFlashAttnMmaCommon(launch(), node);
@@ -6925,7 +6925,7 @@ TEST_F(GgmlExtOpsTest, TensorCoreFlashAttentionMatchesTheReference) {
       const float scale = 1.0f / std::sqrt(static_cast<float>(test.head));
       ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, tm, scale, 0.0f, 0.0f);
       if (test.sinks) {
-        ggml_flash_attn_ext_add_sinks(
+        ggml_flash_attn_ext_set_sinks(
             node, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, test.heads), sinks));
       }
       if (test.n_kv_max > 0) {
@@ -7164,7 +7164,7 @@ TEST_F(GgmlExtOpsTest, Ds4HcaPlansItsWholeScratchRefusesCaptureAndPreservesOwnRe
     auto* sinks = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 64), Normal(139, 64));
     const auto make = [&] {
       auto* node = Place(ggml_flash_attn_ext(c(), q, kv, kv, mask, 0.04419417306780815F, 0, 0));
-      ggml_flash_attn_ext_add_sinks(node, sinks);
+      ggml_flash_attn_ext_set_sinks(node, sinks);
       EXPECT_TRUE(ggml_prec_set_acc(node, GGML_PREC_F32));
       ggml_flash_attn_ext_set_n_kv_max(node, 128 + compressed);
       kg::SetFlashAttnSparseAny(node);
@@ -7332,7 +7332,7 @@ TEST_F(GgmlExtOpsTest, TensorCoreFlashAttentionAt128WithoutMaskMatchesTheReferen
   EXPECT_EQ(FailedCode(kg::CheckFlashAttnMma128(build(128, 8, 2, false))), KernelError::kRejected);
   EXPECT_EQ(FailedCode(kg::CheckFlashAttnMma128(build(256, 4, 4, false))), KernelError::kRejected);
   ggml_tensor* sinks = build(128, 4, 4, false);
-  ggml_flash_attn_ext_add_sinks(sinks, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 4)));
+  ggml_flash_attn_ext_set_sinks(sinks, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 4)));
   EXPECT_EQ(FailedCode(kg::CheckFlashAttnMma128(sinks)), KernelError::kRejected);
 }
 
@@ -7490,15 +7490,15 @@ TEST_F(GgmlExtOpsTest, FlashAttentionChecksRefuseWhatTheKernelsWouldNotTake) {
   EXPECT_EQ(FailedCode(kg::CheckFlashAttnMma(build(512, 2, 2, 256, 0.0f))), KernelError::kRejected);
   // Sinks where a 4-head tile would read past the last head's (a group of 3).
   ggml_tensor* three = build(256, 6, 2, 256, 0.0f);
-  ggml_flash_attn_ext_add_sinks(three, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 6)));
+  ggml_flash_attn_ext_set_sinks(three, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 6)));
   EXPECT_EQ(FailedCode(kg::CheckFlashAttnMma(three)), KernelError::kRejected);
   // Sinks where a group of 8 would read past the last head's: Qwen3.8's 12
   // query heads per KV head. DeepSeek's 64 take them.
   ggml_tensor* qwen = build(256, 24, 2, 256, 0.0f);
-  ggml_flash_attn_ext_add_sinks(qwen, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 24)));
+  ggml_flash_attn_ext_set_sinks(qwen, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 24)));
   EXPECT_EQ(FailedCode(kg::CheckFlashAttnMma(qwen)), KernelError::kRejected);
   ggml_tensor* deepseek = build(512, 64, 1, 256, 0.0f);
-  ggml_flash_attn_ext_add_sinks(deepseek, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 64)));
+  ggml_flash_attn_ext_set_sinks(deepseek, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 64)));
   EXPECT_TRUE(kg::CheckFlashAttnMma(deepseek).has_value());
 }
 
@@ -7803,7 +7803,7 @@ TEST_F(GgmlExtOpsTest, OperationsReadWriteAndDrawOnlyWhatTheyShould) {
             // Sinks only where the heads per KV head are whole groups of 8
             // (validate_ext.h): DeepSeek's.
             if ((fa.heads / fa.kv_heads) % 8 == 0) {
-              ggml_flash_attn_ext_add_sinks(node, sinks);
+              ggml_flash_attn_ext_set_sinks(node, sinks);
             }
             if (fa.n_kv_max > 0) {
               ggml_flash_attn_ext_set_n_kv_max(node, fa.n_kv_max);
@@ -7896,7 +7896,7 @@ TEST_F(GgmlExtOpsTest, OperationsReadWriteAndDrawOnlyWhatTheyShould) {
           ggml_tensor* g = place(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 48, 3, 1));
           ggml_tensor* b = place(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 48, 3, 1));
           ggml_tensor* s = place(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 128, 48, 1));
-          ggml_tensor* node = place(ggml_gated_delta_net(ctx, q, k, v, g, b, s, 1));
+          ggml_tensor* node = place(ggml_gated_delta_net_ext(ctx, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false));
           return Built{.outputs = {node}, .plan = no_scratch, .run = [node](LaunchContext& l) {
                          return kg::GatedDeltaNet(l, node);
                        }};

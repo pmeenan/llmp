@@ -174,7 +174,7 @@ constexpr int kMaxPairs = 256;  // CheckVecQ: used · tokens <= 256
          type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
 }
 constexpr __device__ bool PrefetchesOnDevice(ggml_type type) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_GB10
   return Prefetches(type);
 #else
   (void)type;
@@ -3218,7 +3218,7 @@ std::expected<void, KernelFailure> RunQuantizeQ8(LaunchContext& launch, ggml_ten
     const auto f = [](std::size_t bytes) {
       return static_cast<std::int64_t>(bytes / sizeof(float));
     };
-    quantize_row_q8_1_cuda(static_cast<const float*>(x->data), node->data, k, f(x->nb[1]),
+    quantize_row_q8_1_cuda(static_cast<const float*>(x->data), GGML_TYPE_F32, node->data, k, f(x->nb[1]),
                            f(x->nb[2]), f(x->nb[2]) * x->ne[2], padded, x->ne[1], x->ne[2], 1,
                            context.stream());
   });

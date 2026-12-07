@@ -4,10 +4,10 @@ project. It compiles only the files it names, with GGML_LLMP defined.
 
 diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
 new file mode 100644
-index 0000000..a2a7493
+index 0000000..0634eee
 --- /dev/null
 +++ b/llmp/CMakeLists.txt
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,125 @@
 +# SPDX-FileCopyrightText: 2026 llmpalooza contributors
 +# SPDX-License-Identifier: Apache-2.0
 +
@@ -54,8 +54,11 @@ index 0000000..a2a7493
 +  "${ggml}/src/ggml-threading.cpp")
 +# ggml.c's version header, which GGML's CMake would generate: its version
 +# (ggml/CMakeLists.txt) and the pinned commit.
-+set(GGML_VERSION 0.29.0)
-+set(GGML_BUILD_COMMIT 7021f7e0993c2bae3860a9b7e6507bead16c90af)
++set(GGML_VERSION_MAJOR 1)
++set(GGML_VERSION_MINOR 2)
++set(GGML_VERSION_PATCH 0)
++set(GGML_VERSION 1.2.0)
++set(GGML_BUILD_COMMIT 90cbf22e99562f00938dfbc679994686301a49ed)
 +configure_file("${ggml}/src/ggml-version.h.in" "${CMAKE_CURRENT_BINARY_DIR}/ggml-version.h" @ONLY)
 +target_include_directories(llmp_ggml_base PUBLIC "${ggml}/include" "${ggml}/src"
 +                           PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

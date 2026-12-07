@@ -4587,7 +4587,7 @@ std::expected<std::uint64_t, KernelFailure> PlanMxfp8GemmImpl(const LaunchContex
     return std::unexpected(checked.error());
   }
   const auto& device = ggml_cuda_info().devices[launch.device()];
-  if (device.cc != GGML_CUDA_CC_DGX_SPARK || !mxfp8::Available()) {
+  if (device.cc != GGML_CUDA_CC_GB10 || !mxfp8::Available()) {
     return std::unexpected(
         KernelFailure{.error = KernelError::kRejected,
                       .detail = "the MXFP8 product runs on a compute capability 12.1 device only"});

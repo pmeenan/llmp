@@ -1326,7 +1326,7 @@ TEST_F(GgmlOpsValidateTest, GemmaMmvfGeGluFusionPreservesItsOwnOneColumnContract
     ggml_prec_set_acc(up, GGML_PREC_F32);
     auto* glu = Bound(ggml_geglu_split(context(), gate, up));
     EXPECT_EQ(kg::CheckMulMatVecGeGlu(gate, up, glu).has_value(), rows == 1);
-    ggml_prec_set_acc(gate, GGML_PREC_DEFAULT);
+    ggml_prec_set_acc(gate, GGML_PREC_UNDEFINED);
     Rejected(kg::CheckMulMatVecGeGlu(gate, up, glu));
     ggml_prec_set_acc(gate, GGML_PREC_F32);
     Rejected(CheckMulMatVecGlu(gate, up, glu));
@@ -1664,7 +1664,7 @@ TEST_F(GgmlOpsValidateTest, TransformerPostPlanFusionsValidateAndRejectInvalidOp
     // GGML_PREC_F32 must be rejected.
     ggml_prec_set_acc(fc1, GGML_PREC_F32);
     Rejected(kg::CheckMulMatCublasBias(fc1, add1));
-    ggml_prec_set_acc(fc1, GGML_PREC_DEFAULT);
+    ggml_prec_set_acc(fc1, GGML_PREC_UNDEFINED);
 
     auto* w2 = Typed(GGML_TYPE_F16, 128, 64);
     auto* b2 = F32(64);

@@ -8,20 +8,20 @@ the temp buffers hold runs in windows of max_tokens_per_expert rows (a group
 barrier between windows) instead of being skipped for upstream's reconstruct
 tiers, which llmpalooza runs as a separate product.
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
-index 3c214bd..146d070 100644
+index b63a2ae..7a2ae20 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
-@@ -189,7 +189,8 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+@@ -207,7 +207,8 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+                 // Skip if no tokens or too many tokens for fused kernel (batch is handled by reconstruct path
+                 // outside kernel)
+                 if (token_count == 0) continue;
+-                if (token_count > max_tokens_per_expert) continue;
++                // llmpalooza (patch 0011): an expert above the temp buffers' rows runs in windows of
++                // max_tokens_per_expert rows below instead of being left to a reconstruct tier
+                 // Skip if outside this launch's row-tile tier
+                 if (token_count < count_lo || token_count > count_hi) continue;
  
-         // Skip if no tokens or too many tokens for fused kernel (batch is handled by reconstruct path outside kernel)
-         if (token_count == 0) continue;
--        if (token_count > max_tokens_per_expert) continue;
-+        // llmpalooza (patch 0011): an expert above the temp buffers' rows runs in windows of
-+        // max_tokens_per_expert rows below instead of being left to a reconstruct tier
-         // Skip if outside this launch's row-tile tier
-         if (token_count < count_lo || token_count > count_hi) continue;
- 
-@@ -207,6 +208,16 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+@@ -230,6 +231,16 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
          const half* exp_down_suh = down_suh[expert_idx];
          const half* exp_down_svh = down_svh[expert_idx];
  
@@ -38,7 +38,7 @@ index 3c214bd..146d070 100644
          // Gather + input hadamard for g, u. Non-gated mode skips the g staging (and the g GEMM
          // below); the activation synthesizes the gate lane from u
          const bool gated = act_function != MOE_ACT_RELU2_NOGATE;
-@@ -351,7 +362,7 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+@@ -375,7 +386,7 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
              // stored there; exl3_moe_gather then sums each token's top-k slots in a fixed
              // order. Otherwise the contributions are atomically added into the token row in
              // arrival order, which is not bit-reproducible run to run
@@ -47,7 +47,7 @@ index 3c214bd..146d070 100644
              for (int warp_idx = warp_idx0; warp_idx < total_warps; warp_idx += warps_per_group)
              {
                  int row = warp_idx / warps_per_token;
-@@ -384,6 +395,11 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+@@ -408,6 +419,11 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
          };
  
          had_d_out();
@@ -147,10 +147,10 @@ index fc83cdb..42eafc6 100644
  #endif  // LLMP_EXL3_KERNELS_H_
 diff --git a/llmp/llmp_exl3_moe_fused.cu b/llmp/llmp_exl3_moe_fused.cu
 new file mode 100644
-index 0000000..30f6a41
+index 0000000..afe4503
 --- /dev/null
 +++ b/llmp/llmp_exl3_moe_fused.cu
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,260 @@
 +// SPDX-FileCopyrightText: 2025 Turboderp
 +// SPDX-FileCopyrightText: 2026 llmpalooza contributors
 +// SPDX-License-Identifier: MIT AND Apache-2.0
@@ -366,11 +366,14 @@ index 0000000..30f6a41
 +  int max_tokens_per_expert = a.rows_max;
 +  int num_groups = a.groups;
 +  float act_limit = 0.0f;
++  float act_limit2 = 0.0f;
 +  int act_function = a.act;
 +  int K2_gate = k2_g, K2_up = k2_u, K2_down = k2_d;
 +  int* locks = a.locks;
 +  void* output_scratch = a.scratch;
 +  const void* fused_base = a.slot_base;
++  const int* order = nullptr;
++  int num_order = 0;
 +  Tier tiers[3];
 +  const int n = Tiers(codebook, tiers);
 +  for (int t = 0; t < n; ++t) {
@@ -384,10 +387,11 @@ index 0000000..30f6a41
 +                    &expert_count,     &token_sorted,     &weight_sorted,
 +                    &hidden_dim,       &intermediate_dim, &num_experts,
 +                    &num_experts_per_tok, &max_tokens_per_expert, &num_groups,
-+                    &act_limit,        &act_function,     &K2_gate,
++                    &act_limit,        &act_limit2,       &act_function,
++                    &K2_gate,
 +                    &K2_up,            &K2_down,          &locks,
 +                    &output_scratch,   &fused_base,       &count_lo,
-+                    &count_hi};
++                    &count_hi,         &order,            &num_order};
 +    if (cudaLaunchKernel(reinterpret_cast<const void*>(kernel),
 +                         dim3(MOE_SMS_PER_EXPERT, 1, num_groups), dim3(kThreads), args, SMEM_MAX,
 +                         stream) != cudaSuccess)

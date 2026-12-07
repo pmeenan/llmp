@@ -13,32 +13,31 @@ M3.7 Wave 9 Slice 4 dense EXL3 prefill optimization (D-107, shared across all EX
 4. Expose exact per-shape dynamic SMEM via llmp_exl3::GemmShapeSharedMemory().
 
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
-index f02ccf2..6c4105f 100644
+index f0ccb7d..a818a6e 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
-@@ -34,7 +34,9 @@ void exl3_gemm_kernel_inner
-     const int size_n,
-     int* __restrict__ locks,
-     const half* post_scale,
--    int size_n_stride = 0     // full width of B and C when computing a column slice (0: = size_n)
-+    int size_n_stride = 0,    // full width of B and C when computing a column slice (0: = size_n)
+@@ -40,7 +40,9 @@ void exl3_gemm_kernel_inner
+     // partial sums of blocks sharing a column (null: they hand a running sum from one to the next), and the
+     // slot of this grid's first block
+     float* slots = nullptr,
+-    int slot_base = 0
++    int slot_base = 0,
 +    int slice_id = -1,        // override blockIdx.x for slice partitioning (-1: use blockIdx.x)
 +    int slice_count = 0       // override gridDim.x for slice partitioning (0: use gridDim.x)
  )
  {
      const int TILEBLOCKS_M = TILESIZE_M / 16;
-@@ -104,9 +106,31 @@ void exl3_gemm_kernel_inner
-     int blocks_n = tiles_n * TILEBLOCKS_N;
+@@ -111,8 +113,30 @@ void exl3_gemm_kernel_inner
  
      // Start and end index of current slice, must span at least one tile
--    int num_slices = gridDim.x;
+     int num_slices = gridDim.x;
 -    int slice_beg = tiles_k * tiles_n * blockIdx.x / num_slices;
 -    int slice_end = tiles_k * tiles_n * (blockIdx.x + 1) / num_slices;
 +    int slice_beg;
 +    int slice_end;
 +    if constexpr (TILEBLOCKS_M > 1)
 +    {
-+        int num_slices = slice_count > 0 ? slice_count : (int) gridDim.x;
++        num_slices = slice_count > 0 ? slice_count : (int) gridDim.x;
 +        int my_slice = slice_id >= 0 ? slice_id : (int) blockIdx.x;
 +        if (num_slices == tiles_n)
 +        {
@@ -55,26 +54,30 @@ index f02ccf2..6c4105f 100644
 +    {
 +        (void) slice_id;
 +        (void) slice_count;
-+        int num_slices = gridDim.x;
 +        slice_beg = tiles_k * tiles_n * blockIdx.x / num_slices;
 +        slice_end = tiles_k * tiles_n * (blockIdx.x + 1) / num_slices;
 +    }
      int slice_len = slice_end - slice_beg;
      if (slice_len < 1) return;
  
-@@ -868,12 +892,19 @@ void exl3_gemm_kernel_inner
+@@ -907,10 +931,10 @@ void exl3_gemm_kernel_inner
          // free to proceed to the next column right away
          int lock_i = tiles_k - slice2_k - 1;
          int lock_d = slice2_k - slice2_k0 + 1;
 -        int* lock = &locks[slice_m * blocks_n + slice2_n];
 -
--        barrier_acquire(lock, lock_i);
--
          bool first = lock_i == 0;
          bool last = lock_i + lock_d == tiles_k;
 +        const bool need_lock = (TILEBLOCKS_M == 1) || !(first && last);
 +        int* lock = &locks[slice_m * blocks_n + slice2_n];
-+
+ 
+         // With slots, the blocks of a column do not wait on one another: each stores its partial sum and
+         // counts its k-tiles in, in any order, and the block holding the head of the column, once the
+@@ -926,7 +950,14 @@ void exl3_gemm_kernel_inner
+             }
+         }
+ 
+-        barrier_acquire(lock, lock_i);
 +        if (need_lock)
 +        {
 +            barrier_acquire(lock, lock_i);
@@ -84,9 +87,9 @@ index f02ccf2..6c4105f 100644
 +            __syncthreads();
 +        }
  
-         // Second and subsequent threadblocks in column read back the intermediate sum from global memory
-         if (!sub_k && !first)
-@@ -903,7 +934,14 @@ void exl3_gemm_kernel_inner
+         if constexpr (TILEBLOCKS_M == 1)
+         {
+@@ -972,7 +1003,14 @@ void exl3_gemm_kernel_inner
                  output_had_sh_gl();
          }
  
@@ -102,7 +105,7 @@ index f02ccf2..6c4105f 100644
  
          clear_frag_c();
      };
-@@ -946,11 +984,12 @@ void exl3_gemm_kernel_inner
+@@ -1015,11 +1053,12 @@ void exl3_gemm_kernel_inner
          }
      };
  
@@ -120,7 +123,7 @@ index f02ccf2..6c4105f 100644
      {
          async_load_gl();
          async_load_gl();
-@@ -986,6 +1025,7 @@ void exl3_gemm_kernel_inner
+@@ -1055,6 +1094,7 @@ void exl3_gemm_kernel_inner
                  FSTAGE_1BAR(0, 2);
              }
          }
@@ -129,10 +132,10 @@ index f02ccf2..6c4105f 100644
      }
      else
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh
-index aab9043..d12db23 100644
+index ae371a5..a5fe760 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh
-@@ -21,8 +21,8 @@
+@@ -35,8 +35,8 @@
  #endif
  
  template<EXL3_GEMM_T_ARGS>
@@ -143,7 +146,7 @@ index aab9043..d12db23 100644
  {
      auto grid = cg::this_grid();
  
-@@ -45,6 +45,40 @@ void exl3_gemm_kernel(EXL3_GEMM_ARGS)
+@@ -59,6 +59,40 @@ void exl3_gemm_kernel(EXL3_GEMM_ARGS)
          A = A_had;
      }
  
@@ -173,7 +176,7 @@ index aab9043..d12db23 100644
 +                        : (void*) (((half*) C) + (size_t) row0 * size_n);
 +                    exl3_gemm_kernel_inner
 +                    <bits, half_k, c_fp32, cb, TILESIZE_M, TILESIZE_K, TILESIZE_N, SH_STAGES, FRAG_STAGES, true>
-+                    (A_slab, B, C_slab, rows_this, size_k, size_n, locks, svh, 0, n_tile, tiles_n);
++                    (A_slab, B, C_slab, rows_this, size_k, size_n, locks, svh, 0, nullptr, 0, n_tile, tiles_n);
 +                    if (m_slab + m_par < m_slabs) __syncthreads();
 +                }
 +            }
@@ -184,7 +187,7 @@ index aab9043..d12db23 100644
      int size_m_ = size_m;
      const half* A_ = A;
      void* C_ = C;
-@@ -63,35 +97,22 @@ void exl3_gemm_kernel(EXL3_GEMM_ARGS)
+@@ -77,35 +111,22 @@ void exl3_gemm_kernel(EXL3_GEMM_ARGS)
          if (size_m_ > 0)
              EXL3_GRID_SYNC();
      }
@@ -234,7 +237,7 @@ index aab9043..d12db23 100644
  }
  
  #define MAX_INDICES 128
-@@ -101,8 +122,8 @@ __device__ half v_weights[128];
+@@ -115,8 +136,8 @@ __device__ half v_weights[128];
  __device__ int bszm_sync;
  
  template<EXL3_GEMM_T_ARGS>
@@ -245,7 +248,7 @@ index aab9043..d12db23 100644
  {
      int bszm = MAX(bszm_in, bszm_out);
      auto grid = cg::this_grid();
-@@ -360,3 +381,23 @@ void exl3_mgemm_kernel(EXL3_MGEMM_ARGS)
+@@ -377,3 +398,23 @@ void exl3_mgemm_kernel(EXL3_MGEMM_ARGS)
          }
      }
  }
@@ -270,37 +273,36 @@ index aab9043..d12db23 100644
 +        size_n_list, C_list, n_stride_list, had_src_list, num_had_src);
 +}
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh b/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
-index d50622e..8f99917 100644
+index 8168fa4..ea155f3 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
 +++ b/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
-@@ -118,22 +118,48 @@ typedef void (*fp_exl3_mgemm_kernel) (EXL3_MGEMM_ARGS);
+@@ -118,16 +118,16 @@ typedef void (*fp_exl3_mgemm_kernel) (EXL3_MGEMM_ARGS);
  #define EXL3_GEMM_SHAPE_5     32,     32,    128,     3,     3
  #define EXL3_GEMM_SHAPE_6     48,     32,    128,     3,     3
  #define EXL3_GEMM_SHAPE_7     64,     32,    128,     3,     3
--
--#define EXL3_GEMM_TILESIZE_M  0, 16, 16, 16, 16, 32, 48, 64
--#define EXL3_GEMM_TILESIZE_K  0, 16, 32, 32, 16, 32, 32, 32
--#define EXL3_GEMM_TILESIZE_N  0, 128, 128, 256, 512, 128, 128, 128
--#define EXL3_GEMM_BLOCKDIM    0, 256, 512, 512, 256, 512, 512, 512
--
--#define EXL3_GEMM_NUM_SHAPES 7
+-// Wide / single-pass medium-batch tiles (m = 32..144): shape 8 doubles N-width at m = 32
+-// (halving A reloads and column locks); shape 9 runs a single weight pass up to m = 128 with
+-// TILESIZE_K = 16 (256 threads, zero threadblock_reduce, 255-reg cap)
+-#define EXL3_GEMM_SHAPE_8     32,     32,    256,     3,     2
+-#define EXL3_GEMM_SHAPE_9    128,     16,    128,     3,     2
 +// 2-CTA/SM prefill tiles (llmp Wave 9): TILESIZE_K=16 (256 threads, TILEBLOCKS_K=1,
 +// zero sh_c_reduce, 1-barrier SH_STAGES=4 mainloop) fitting 2 CTAs/SM in SMEM & regs.
 +// Shapes 1..7 remain untouched to preserve authenticated P0/P3 decode records.
 +#define EXL3_GEMM_SHAPE_8     32,     16,    128,     4,     3
 +#define EXL3_GEMM_SHAPE_9     64,     16,    128,     4,     3
-+
+ 
+-#define EXL3_GEMM_TILESIZE_M  0, 16, 16, 16, 16, 32, 48, 64, 32, 128
+-#define EXL3_GEMM_TILESIZE_K  0, 16, 32, 32, 16, 32, 32, 32, 32, 16
+-#define EXL3_GEMM_TILESIZE_N  0, 128, 128, 256, 512, 128, 128, 128, 256, 128
+-#define EXL3_GEMM_BLOCKDIM    0, 256, 512, 512, 256, 512, 512, 512, 512, 256
 +#define EXL3_GEMM_TILESIZE_M  0, 16, 16, 16, 16, 32, 48, 64, 32, 64
 +#define EXL3_GEMM_TILESIZE_K  0, 16, 32, 32, 16, 32, 32, 32, 16, 16
 +#define EXL3_GEMM_TILESIZE_N  0, 128, 128, 256, 512, 128, 128, 128, 128, 128
 +#define EXL3_GEMM_BLOCKDIM    0, 256, 512, 512, 256, 512, 512, 512, 256, 256
-+
-+#define EXL3_GEMM_NUM_SHAPES 9
+ 
+ #define EXL3_GEMM_NUM_SHAPES 9
  #define EXL3_GEMM_FOREACH_SHAPE(X, ...) \
-     X(1, __VA_ARGS__) X(2, __VA_ARGS__) X(3, __VA_ARGS__) X(4, __VA_ARGS__) \
--    X(5, __VA_ARGS__) X(6, __VA_ARGS__) X(7, __VA_ARGS__)
-+    X(5, __VA_ARGS__) X(6, __VA_ARGS__) X(7, __VA_ARGS__) X(8, __VA_ARGS__) \
-+    X(9, __VA_ARGS__)
+@@ -137,9 +137,29 @@ typedef void (*fp_exl3_mgemm_kernel) (EXL3_MGEMM_ARGS);
  
  #endif
  

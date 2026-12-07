@@ -616,11 +616,13 @@ TEST_F(GgmlExl3OpsTest, VectorAttentionMatchesTheRecordAndAnFp64Reference) {
       ++e;
     }
     ASSERT_EQ(events.size(), e + 2);
-    EXPECT_EQ(events[e].name,
-              columns == 1 ? "_Z18flash_attn_ext_vecILi64ELi1EL9ggml_type1ELS0_1ELb0EEvPKcS2_S2_S2_"
-                             "S2_PKiS4_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiiil"
-                           : "_Z18flash_attn_ext_vecILi64ELi2EL9ggml_type1ELS0_1ELb0EEvPKcS2_S2_S2_"
-                             "S2_PKiS4_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiiil");
+    EXPECT_EQ(
+        events[e].name,
+        columns == 1
+            ? "_Z18flash_attn_ext_vecILi64ELi1EL9ggml_type1ELS0_1ELb0ELb0ELb0EEvPK6float2PKcS5_"
+              "PK6__halfPKfPKiSC_PfPS1_ffffjfi5uint3iiiiiiiiiiiliiliiiill18fattn_bias_indexed"
+            : "_Z18flash_attn_ext_vecILi64ELi2EL9ggml_type1ELS0_1ELb0ELb0ELb0EEvPK6float2PKcS5_"
+              "PK6__halfPKfPKiSC_PfPS1_ffffjfi5uint3iiiiiiiiiiiliiliiiill18fattn_bias_indexed");
     EXPECT_EQ(events[e].grid,
               (std::array<unsigned, 3>{tiles, static_cast<unsigned>(a.parallel_blocks), kHeads}));
     EXPECT_EQ(events[e].block, (std::array<unsigned, 3>{32, 4, 1}));

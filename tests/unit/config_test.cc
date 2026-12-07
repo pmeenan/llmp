@@ -438,7 +438,7 @@ checkpoints = "/mnt/nas/llmp/checkpoints"
 TEST(NodeConfigTest, SyntaxErrorsNameTheFileAndPosition) {
   EXPECT_THAT(Failures("schema_version = 2\nstorage = [\n"), ElementsAre(HasSubstr("a.toml:2:")));
   EXPECT_THAT(Failures("schema_version = 2\na = 1\na = 2\n"), ElementsAre(HasSubstr("a.toml:3:")));
-  EXPECT_THAT(Failures("schema_version = 2\nk = \"\xff\"\n"), ElementsAre(HasSubstr("utf-8")));
+  EXPECT_THAT(Failures("schema_version = 2\nk = \"\xff\"\n"), ElementsAre(HasSubstr("UTF-8")));
 }
 
 // What the toml++ pin was chosen for, and cluster-design.md's integer rules.

@@ -87,7 +87,7 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQ2D2r(const LaunchContex
 bool MulMatIdQ2D2rFits(const LaunchContext& launch, const ggml_tensor* node) {
   if (!PlanMulMatIdQ2D2r(launch, node)) return false;
   const auto* x = node->src[1];
-  return ggml_cuda_info().devices[launch.device()].cc == GGML_CUDA_CC_DGX_SPARK &&
+  return ggml_cuda_info().devices[launch.device()].cc == GGML_CUDA_CC_GB10 &&
          x->ne[2] >= kDsv4StageMinRows && x->ne[2] <= kDsv4StageMaxRows;
 }
 
@@ -115,7 +115,7 @@ std::expected<void, KernelFailure> MulMatIdQ2D2r(LaunchContext& launch, ggml_ten
         static_cast<const std::int32_t*>(ids->data), src.get(), dst.get(), spec.get(),
         static_cast<int>(w->ne[2]), static_cast<int>(tokens), static_cast<int>(used),
         static_cast<int>(x->ne[1]), j, static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
-        static_cast<int>(x->nb[2] / x->nb[1]), false, stream);
+        static_cast<int>(x->nb[2] / x->nb[1]), false, nullptr, 0, 0, 0, stream);
     CUDA_CHECK(cudaGetLastError());
     BoundsFromTileList<<<1, 256, 0, stream>>>(spec.get(), seams, static_cast<int>(w->ne[2]),
                                               bounds.get());
@@ -125,7 +125,7 @@ std::expected<void, KernelFailure> MulMatIdQ2D2r(LaunchContext& launch, ggml_ten
         static_cast<std::size_t>(rows * padded) * sizeof(block_q8_1_mmq) / QK8_1_MMQ +
         static_cast<std::size_t>(j) * sizeof(block_q8_1_mmq);
     ggml_cuda_pool_alloc<char> quant(c.pool(), quant_bytes);
-    quantize_mmq_q8_1_cuda(static_cast<const float*>(x->data), src.get(), quant.get(), w->type,
+    quantize_mmq_q8_1_cuda(static_cast<const float*>(x->data), GGML_TYPE_F32, src.get(), quant.get(), w->type,
                            x->ne[0], static_cast<std::int64_t>(x->nb[1] / sizeof(float)),
                            static_cast<std::int64_t>(x->nb[2] / sizeof(float)),
                            static_cast<std::int64_t>(x->nb[3] / sizeof(float)), padded, rows, 1, 1,

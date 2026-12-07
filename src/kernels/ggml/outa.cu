@@ -297,7 +297,7 @@ bool Dsv4OutASupported(const LaunchContext& launch) {
   const auto& info = ggml_cuda_info();
   if (launch.device() < 0 || launch.device() >= info.device_count) return false;
   const auto& d = info.devices[launch.device()];
-  return d.cc == GGML_CUDA_CC_DGX_SPARK && d.warp_size == 32 && d.smpbo >= kShared;
+  return d.cc == GGML_CUDA_CC_GB10 && d.warp_size == 32 && d.smpbo >= kShared;
 }
 
 std::expected<std::uint64_t, KernelFailure> PlanDsv4OutA(const LaunchContext& launch,
