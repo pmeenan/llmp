@@ -102,13 +102,15 @@ __global__ void QuantizeInt8(const float* x, std::uint64_t x_stride, std::uint32
                              std::uint32_t rows, Scratch s) {
   DecodePdlSync();
   const std::uint32_t t = blockIdx.y;
+  const std::uint32_t bx = blockIdx.x;
   const std::uint32_t blocks = k / kNvfp4Block;
   if (t >= rows) {
     DecodePdlLc();
     return;
   }
   bool local_unsafe = false;
-  for (std::uint32_t b = threadIdx.x; b < blocks; b += blockDim.x) {
+  const std::uint32_t stride = gridDim.x * blockDim.x;
+  for (std::uint32_t b = (bx * blockDim.x) + threadIdx.x; b < blocks; b += stride) {
     const float* row = x + (static_cast<std::uint64_t>(t) * x_stride) + (b * kNvfp4Block);
     float v[16];
 #pragma unroll
@@ -142,11 +144,17 @@ __global__ void QuantizeInt8(const float* x, std::uint64_t x_stride, std::uint32
   }
   const int any_unsafe = __syncthreads_or(local_unsafe ? 1 : 0);
   DecodePdlLc();
+  auto* chunk_unsafe = reinterpret_cast<std::uint8_t*>(s.row_unsafe);
   if (threadIdx.x == 0) {
-    s.xf[t] = 0.5f;  // the weight's integers are 2 · value
-    s.row_unsafe[t] = any_unsafe ? 1U : 0U;
+    chunk_unsafe[(t * 4U) + bx] = any_unsafe ? std::uint8_t{1} : std::uint8_t{0};
+    if (bx == 0) {
+      s.xf[t] = 0.5f;  // the weight's integers are 2 · value
+      for (std::uint32_t c = gridDim.x; c < 4U; ++c) {
+        chunk_unsafe[(t * 4U) + c] = 0U;
+      }
+    }
   }
-  if (t == 0 && threadIdx.x >= rows && threadIdx.x < kMaxVectorRows) {
+  if (bx == 0 && t == 0 && threadIdx.x >= rows && threadIdx.x < kMaxVectorRows) {
     s.row_unsafe[threadIdx.x] = 0U;
   }
 }
@@ -220,42 +228,50 @@ __device__ __forceinline__ void Pointers(const Operand& p, std::uint32_t first,
   }
 }
 
-template <bool Atoms>
+template <bool Atoms, bool Staged>
 __device__ __forceinline__ double W4A8WarpDotF64Impl(
     const std::uint8_t* data, const std::uint8_t* scales, const float* tensor_scale,
-    std::uint32_t rows_per_scale, std::uint64_t row_bytes, std::uint32_t k, std::uint64_t row,
-    std::uint64_t row0, int o, bool cold, const std::int8_t* xq_row, const float* xs_row,
-    double xf_d) {
+    std::uint32_t rows_per_scale, std::uint64_t row_bytes, const uint4* staged_region,
+    std::uint32_t k, std::uint64_t row, std::uint64_t row0, int o, bool cold,
+    const std::int8_t* xq_row, const float* xs_row, double xf_d) {
   const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t columns = k / kColumn;
   const std::uint32_t k_blocks = k / kNvfp4Block;
   const float ts = (tensor_scale != nullptr)
                        ? tensor_scale[static_cast<std::uint32_t>(row) / rows_per_scale]
                        : 1.0f;
-  const double ts_d = static_cast<double>(ts);
+  const double xf_ts_d = xf_d * static_cast<double>(ts);
   double d_acc = 0.0;
+
+  const std::uint8_t* const row_data = data + (row * row_bytes);
+  const std::uint8_t* const sp_base =
+      Atoms ? (scales + ((row0 / kAtomRows) * (k / (kNvfp4Block * kAtomBlocks)) * kAtomBytes) +
+               ((row0 % 32U) * 16U))
+            : (scales + (row * k_blocks));
 
 #pragma unroll 1
   for (std::uint32_t c = lane; c < columns; c += 32U) {
     const auto* xr =
         reinterpret_cast<const uint4*>(xq_row + (static_cast<std::uint64_t>(c) * kColumn));
     const float4 xs = *reinterpret_cast<const float4*>(xs_row + (c * 4U));
-    const auto* q = reinterpret_cast<const uint4*>(data + (row * row_bytes) +
-                                                   (static_cast<std::uint64_t>(c) * 32U));
+    const auto* q = reinterpret_cast<const uint4*>(row_data + (static_cast<std::uint64_t>(c) * 32U));
     const uint4 r0 = cold ? LoadStream128(q) : __ldg(q);
     const uint4 r1 = cold ? LoadStream128(q + 1) : __ldg(q + 1);
     std::uint32_t sword = 0U;
     if constexpr (Atoms) {
-      const std::uint8_t* sp =
-          scales + ((row0 / kAtomRows) * (k / (kNvfp4Block * kAtomBlocks)) * kAtomBytes) +
-          ((row0 % 32U) * 16U) + (static_cast<std::uint64_t>(c) * kAtomBytes);
-      const uint4 line = cold ? LoadStream128(sp) : __ldg(reinterpret_cast<const uint4*>(sp));
+      uint4 line;
+      if constexpr (Staged) {
+        line = staged_region[(c * kWarps) + warp];
+      } else {
+        const std::uint8_t* sp = sp_base + (static_cast<std::uint64_t>(c) * kAtomBytes);
+        line = cold ? LoadStream128(sp) : __ldg(reinterpret_cast<const uint4*>(sp));
+      }
       sword = (o == 0) ? line.x : ((o == 1) ? line.y : ((o == 2) ? line.z : line.w));
     } else {
-      const std::uint8_t* sp = scales + (row * k_blocks);
-      sword = __ldg(reinterpret_cast<const std::uint32_t*>(sp) + c);
+      sword = __ldg(reinterpret_cast<const std::uint32_t*>(sp_base) + c);
     }
-#pragma unroll 1
+#pragma unroll
     for (int b = 0; b < 4; ++b) {
       const uint4 xv = xr[b];
       const std::uint32_t u0 = (b == 0) ? r0.x : ((b == 1) ? r0.z : ((b == 2) ? r1.x : r1.z));
@@ -267,8 +283,7 @@ __device__ __forceinline__ double W4A8WarpDotF64Impl(
       sum = __dp4a(Fp4x4(u1 >> 16U), static_cast<int>(xv.w), sum);
       if (sum != 0) {
         const double sb_d = static_cast<double>(Ue4m3((sword >> (8 * b)) & 0xFFU));
-        const double term =
-            (static_cast<double>(sum) * static_cast<double>(xs_b)) * (xf_d * (sb_d * ts_d));
+        const double term = (static_cast<double>(sum) * static_cast<double>(xs_b)) * (sb_d * xf_ts_d);
         d_acc += term;
       }
     }
@@ -279,15 +294,16 @@ __device__ __forceinline__ double W4A8WarpDotF64Impl(
 // Warp-wide FP64 fallback for the subset of input rows in `row_mask` whose
 // activation scale, row factor, or tensor scale leaves the safe FMA range.
 // Invoked only at the cold tail of W4A8KernelBody with flat scalar/pointer
-// arguments and unroll(1) inner loops so inlining avoids ABI-call register
-// spills on the hot path while keeping zero spills on all Cols=1,2,3,4,8.
-template <bool Atoms>
+// arguments so inlining avoids ABI-call register spills on the hot path while
+// keeping zero spills on all Cols=1,2,3,4,8 and reading staged SMEM scales
+// when Staged is enabled.
+template <bool Atoms, bool Staged>
 __device__ __forceinline__ void W4A8WarpFallbackF64R1(
     const std::uint8_t* w_data, const std::uint8_t* w_scales, const float* w_ts,
     std::uint32_t w_rps, std::uint64_t w_row_bytes, std::uint32_t first, std::uint32_t k,
     std::uint32_t outputs, std::uint32_t rows, const std::int8_t* xq, const float* xs,
     const float* xf, float* y, std::uint64_t y_stride, const float* c, std::uint64_t c_stride,
-    bool relu2, std::uint32_t row_mask) {
+    bool relu2, const uint4* staged_base, std::uint32_t row_mask) {
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t k_blocks = k / kNvfp4Block;
@@ -306,9 +322,10 @@ __device__ __forceinline__ void W4A8WarpFallbackF64R1(
       const std::uint32_t v = OutputOf<Atoms>(blockIdx.x, warp, o);
       const bool live_o = v < outputs;
       const std::uint32_t n_o = min(v, outputs - 1U);
-      float out = static_cast<float>(W4A8WarpDotF64Impl<Atoms>(
-          w_data, w_scales, w_ts, w_rps, w_row_bytes, k, static_cast<std::uint64_t>(first) + n_o,
-          static_cast<std::uint64_t>(first) + n0, o, cold, xq_row, xs_row, xf_d));
+      float out = static_cast<float>(W4A8WarpDotF64Impl<Atoms, Staged>(
+          w_data, w_scales, w_ts, w_rps, w_row_bytes, staged_base, k,
+          static_cast<std::uint64_t>(first) + n_o, static_cast<std::uint64_t>(first) + n0, o, cold,
+          xq_row, xs_row, xf_d));
       if (lane == 0 && live_o) {
         if (c != nullptr) {
           out = __fadd_rn(out, c[(static_cast<std::uint64_t>(t) * c_stride) + n_o]);
@@ -322,7 +339,7 @@ __device__ __forceinline__ void W4A8WarpFallbackF64R1(
   }
 }
 
-template <bool Atoms>
+template <bool Atoms, bool Staged>
 __device__ __forceinline__ void W4A8WarpFallbackF64R2(
     const std::uint8_t* w0_data, const std::uint8_t* w0_scales, const float* w0_ts,
     std::uint32_t w0_rps, std::uint64_t w0_row_bytes, std::uint32_t first0,
@@ -330,11 +347,14 @@ __device__ __forceinline__ void W4A8WarpFallbackF64R2(
     std::uint32_t w1_rps, std::uint64_t w1_row_bytes, std::uint32_t first1, std::uint32_t k,
     std::uint32_t outputs, std::uint32_t rows, const std::int8_t* xq, const float* xs,
     const float* xf, float* y, std::uint64_t y_stride, std::uint8_t glu, float limit,
-    std::uint32_t row_mask) {
+    const uint4* staged_base, std::uint32_t row_mask) {
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t warp = threadIdx.x >> 5U;
+  const std::uint32_t columns = k / kColumn;
   const std::uint32_t k_blocks = k / kNvfp4Block;
   const bool cold = (static_cast<std::uint64_t>(outputs) * w0_row_bytes) > kColdWeightBytes;
+  const std::uint32_t lines_per_region = columns * kWarps;
+  const uint4* staged1 = Staged ? (staged_base + lines_per_region) : nullptr;
   const std::uint32_t v0 = OutputOf<Atoms>(blockIdx.x, warp, 0);
   const std::uint32_t n0 = min(v0, outputs - 1U);
 
@@ -349,12 +369,12 @@ __device__ __forceinline__ void W4A8WarpFallbackF64R2(
       const std::uint32_t v = OutputOf<Atoms>(blockIdx.x, warp, o);
       const bool live_o = v < outputs;
       const std::uint32_t n_o = min(v, outputs - 1U);
-      const float g = static_cast<float>(W4A8WarpDotF64Impl<Atoms>(
-          w0_data, w0_scales, w0_ts, w0_rps, w0_row_bytes, k,
+      const float g = static_cast<float>(W4A8WarpDotF64Impl<Atoms, Staged>(
+          w0_data, w0_scales, w0_ts, w0_rps, w0_row_bytes, staged_base, k,
           static_cast<std::uint64_t>(first0) + n_o, static_cast<std::uint64_t>(first0) + n0, o,
           cold, xq_row, xs_row, xf_d));
-      const float u = static_cast<float>(W4A8WarpDotF64Impl<Atoms>(
-          w1_data, w1_scales, w1_ts, w1_rps, w1_row_bytes, k,
+      const float u = static_cast<float>(W4A8WarpDotF64Impl<Atoms, Staged>(
+          w1_data, w1_scales, w1_ts, w1_rps, w1_row_bytes, staged1, k,
           static_cast<std::uint64_t>(first1) + n_o, static_cast<std::uint64_t>(first1) + n0, o,
           cold, xq_row, xs_row, xf_d));
       const float out = Glu(glu, g, u, limit);
@@ -581,26 +601,25 @@ __device__ __forceinline__ void W4A8KernelBody(const KernelArgs& a) {
   if constexpr (Staged) {
     extern __shared__ uint4 lines[];
     const std::uint32_t lines_per_region = columns * kWarps;
+    // Warp 0's slot-0 pointer is the block's first line (rows rr0 + 32 · j).
+    // Always stage scale lines into SMEM so both the FP32 loop and the FP64
+    // fallback read coalesced SMEM scales instead of strided global loads.
 #pragma unroll
-    for (int r = 0; r < Regions; ++r) staged[r] = lines + (r * lines_per_region);
-    if (__builtin_expect(__syncthreads_and(all_unsafe ? 1 : 0) == 0, 1)) {
-      // Warp 0's slot-0 pointer is the block's first line (rows rr0 + 32 · j).
-#pragma unroll
-      for (int r = 0; r < Regions; ++r) {
-        const Operand& p = r == 0 ? a.w : a.w2;
-        const std::uint64_t row0 = (r == 0 ? a.first : a.first2) + OutputOf<true>(blockIdx.x, 0, 0);
-        const std::uint8_t* base =
-            p.scales + ((row0 / kAtomRows) * (p.k / (kNvfp4Block * kAtomBlocks)) * kAtomBytes) +
-            ((row0 % 32U) * 16U);
-        uint4* to = lines + (r * lines_per_region);
-        for (std::uint32_t i = threadIdx.x; i < lines_per_region; i += blockDim.x) {
-          const auto* ptr =
-              base + (static_cast<std::uint64_t>(i / kWarps) * kAtomBytes) + ((i % kWarps) * 16U);
-          to[i] = cold ? LoadStream128(ptr) : __ldg(reinterpret_cast<const uint4*>(ptr));
-        }
+    for (int r = 0; r < Regions; ++r) {
+      const Operand& p = r == 0 ? a.w : a.w2;
+      const std::uint64_t row0 = (r == 0 ? a.first : a.first2) + OutputOf<true>(blockIdx.x, 0, 0);
+      const std::uint8_t* base =
+          p.scales + ((row0 / kAtomRows) * (p.k / (kNvfp4Block * kAtomBlocks)) * kAtomBytes) +
+          ((row0 % 32U) * 16U);
+      uint4* to = lines + (r * lines_per_region);
+      for (std::uint32_t i = threadIdx.x; i < lines_per_region; i += blockDim.x) {
+        const auto* ptr =
+            base + (static_cast<std::uint64_t>(i / kWarps) * kAtomBytes) + ((i % kWarps) * 16U);
+        to[i] = cold ? LoadStream128(ptr) : __ldg(reinterpret_cast<const uint4*>(ptr));
       }
-      __syncthreads();
+      staged[r] = to;
     }
+    __syncthreads();
   }
   const std::uint8_t* code[Regions][kOuts];
   const std::uint8_t* scale[Regions][kOuts];
@@ -676,16 +695,16 @@ __device__ __forceinline__ void W4A8KernelBody(const KernelArgs& a) {
     return;
   }
   if constexpr (Regions == 1) {
-    W4A8WarpFallbackF64R1<Atoms>(a.w.data, a.w.scales, a.w.tensor_scale, a.w.rows_per_scale,
-                                 a.w.row_bytes, a.first, a.w.k, a.outputs, a.rows, a.xq, a.xs,
-                                 a.xf, a.y, a.y_stride, a.c, a.c_stride, a.relu2,
-                                 warp_unsafe_mask);
+    W4A8WarpFallbackF64R1<Atoms, Staged>(a.w.data, a.w.scales, a.w.tensor_scale, a.w.rows_per_scale,
+                                         a.w.row_bytes, a.first, a.w.k, a.outputs, a.rows, a.xq,
+                                         a.xs, a.xf, a.y, a.y_stride, a.c, a.c_stride, a.relu2,
+                                         staged[0], warp_unsafe_mask);
   } else {
-    W4A8WarpFallbackF64R2<Atoms>(a.w.data, a.w.scales, a.w.tensor_scale, a.w.rows_per_scale,
-                                 a.w.row_bytes, a.first, a.w2.data, a.w2.scales, a.w2.tensor_scale,
-                                 a.w2.rows_per_scale, a.w2.row_bytes, a.first2, a.w.k, a.outputs,
-                                 a.rows, a.xq, a.xs, a.xf, a.y, a.y_stride, a.glu, a.limit,
-                                 warp_unsafe_mask);
+    W4A8WarpFallbackF64R2<Atoms, Staged>(a.w.data, a.w.scales, a.w.tensor_scale, a.w.rows_per_scale,
+                                         a.w.row_bytes, a.first, a.w2.data, a.w2.scales,
+                                         a.w2.tensor_scale, a.w2.rows_per_scale, a.w2.row_bytes,
+                                         a.first2, a.w.k, a.outputs, a.rows, a.xq, a.xs, a.xf, a.y,
+                                         a.y_stride, a.glu, a.limit, staged[0], warp_unsafe_mask);
   }
   DecodePdlLc();
 }
@@ -735,7 +754,8 @@ Status LaunchOne(const KernelArgs& a, cudaStream_t s) {
   auto* const kernel = [&]() {
     if constexpr (Cols == 8 && Regions == 2) {
       return &W4A8KernelWide<Cols, Atoms, Regions, Staged>;
-    } else if constexpr (Cols == 4 && Atoms && Regions == 1 && Staged) {
+    } else if constexpr ((Cols == 4 && Atoms && Regions == 1 && Staged) ||
+                         (Cols == 1 && Atoms && Regions == 1 && !Staged)) {
       return &W4A8KernelDense<Cols, Atoms, Regions, Staged>;
     } else {
       return &W4A8Kernel<Cols, Atoms, Regions, Staged>;
@@ -809,9 +829,10 @@ Status Quantize(const float* x, std::uint64_t x_stride, std::uint64_t k, std::ui
   if (input == W4A8Input::kFp4)
     return QuantizeNvfp4W4A8Fp4(x, x_stride, k, rows, s.xq, s.xs, s.xf, s.row_unsafe, stream);
   const auto blocks = static_cast<std::uint32_t>(k / kNvfp4Block);
-  const unsigned threads = blocks <= 256U ? 256U : (blocks <= 512U ? 512U : 1024U);
-  const dim3 grid(1U, static_cast<unsigned>(rows));
-  return LaunchWithPdl(QuantizeInt8, grid, dim3(threads), 0, stream, "nvfp4 w4a8 quantization", x,
+  constexpr unsigned kThreads = 256U;
+  const unsigned num_chunks = std::min((blocks + kThreads - 1U) / kThreads, 4U);
+  const dim3 grid(num_chunks, static_cast<unsigned>(rows));
+  return LaunchWithPdl(QuantizeInt8, grid, dim3(kThreads), 0, stream, "nvfp4 w4a8 quantization", x,
                        x_stride, static_cast<std::uint32_t>(k), static_cast<std::uint32_t>(rows),
                        s);
 }

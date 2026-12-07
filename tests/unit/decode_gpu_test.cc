@@ -15368,24 +15368,25 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
 // - Precomputed per-row row_unsafe[t] in Scratch preserves quantized==true reuse
 //   (including rows > 8 multi-launch), D-092 row-invariance on mixed safe/unsafe
 //   batches, and kFp4 input mode with extreme/subnormal scales on reused scratch.
-// - Pre-loop ts_safe / row_unsafe / xf check skips the FP32 K-loop and staged
-//   SMEM copy when all rows are unsafe (e.g. ts = 2^-27) in both split and
-//   scale-atom layouts.
+// - Pre-loop ts_safe / row_unsafe / xf check skips the FP32 K-loop when all
+//   rows are unsafe (e.g. ts = 2^-27) in both split and scale-atom layouts.
 TEST_F(DecodeGpuTest, Nvfp4W4A8PrecomputedRowUnsafeEarlyExitAndReuse) {
   constexpr std::uint64_t kK = 256;
   constexpr std::uint64_t kNOut = 256;
   const float kTwoNeg27 = std::ldexp(1.0F, -27);
   const float kTwoNeg149 = std::ldexp(1.0F, -149);
+  const float kTwo26 = std::ldexp(1.0F, 26);
   const float kTwo126 = std::ldexp(1.0F, 126);
   const float kOne = 1.0F;
 
-  auto make_unit_weight = [&](DecoderId id, float ts_val, std::uint8_t code_byte = 0x22U) {
+  auto make_unit_weight = [&](DecoderId id, float ts_val, std::uint8_t code_byte = 0x22U,
+                              std::uint8_t scale_byte = 0x38U) {
     HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
     for (std::size_t i = 0; i < host.roles.size(); ++i) {
       if (host.roles[i] == PartRole::kCodes) {
         std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(code_byte));
       } else if (host.roles[i] == PartRole::kBlockScales) {
-        std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x38U));
+        std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(scale_byte));
       } else if (host.roles[i] == PartRole::kTensorScale) {
         for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
              off += sizeof(float)) {
@@ -15487,6 +15488,36 @@ TEST_F(DecodeGpuTest, Nvfp4W4A8PrecomputedRowUnsafeEarlyExitAndReuse) {
       for (std::uint64_t r : {std::uint64_t{1}, std::uint64_t{8}}) {
         for (std::uint64_t o = 0; o < kNOut; ++o) {
           ASSERT_FLOAT_EQ(got2[(r * kNOut) + o], want_sub) << "reuse r=" << r << " o=" << o;
+        }
+      }
+
+      // Third call reuses the same quantized scratch (quantized == true) on a
+      // weight with SAFE ts = 2^26, block scale 2^-9 (UE4M3 0x01), code nibble
+      // 4 (+2.0): ts_safe == true, so only row_unsafe[1] and row_unsafe[8]
+      // (past the 8-row launch boundary) route those rows to FP64 fallback.
+      // Without FP64 fallback, sw * xs = 2^-9 * 2^-149 flushes to 0.0f; with
+      // FP64 fallback, (2*2*127) * 2^-149 * 0.5 * 2^-9 * 2^26 == 0x1.fcp-125f.
+      const auto w_safe_ts_sub =
+          make_unit_weight(id, kTwo26, /*code_byte=*/0x44U, /*scale_byte=*/0x01U);
+      const Buffer y2b_dev(kBatchRows * kNOut * sizeof(float));
+      ASSERT_TRUE(decode::RunNvfp4W4A8({.weight = w_safe_ts_sub->weight(),
+                                        .first = 0,
+                                        .outputs = kNOut,
+                                        .x = x_dev.as<float>(),
+                                        .rows = kBatchRows,
+                                        .x_stride = kK,
+                                        .y = y2b_dev.as<float>(),
+                                        .y_stride = kNOut,
+                                        .scratch = scratch.as<void>(),
+                                        .scratch_bytes = sb},
+                                       decode::W4A8Input::kInt8, nullptr, /*quantized=*/true)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got2b = y2b_dev.Get<float>();
+      for (std::uint64_t r : {std::uint64_t{1}, std::uint64_t{8}}) {
+        for (std::uint64_t o = 0; o < kNOut; ++o) {
+          ASSERT_EQ(got2b[(r * kNOut) + o], 0x1.fcp-125F)
+              << "reuse safe-ts subnormal r=" << r << " o=" << o;
         }
       }
 
