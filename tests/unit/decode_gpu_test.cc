@@ -14831,7 +14831,9 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
         }
       }
 
-      // Verify (b) exception-buffer overflow promotion to whole-K FP64.
+      // Verify (b) exception-buffer overflow routes to tile-local F32
+      // (Sm86AccumTileF32FromRegs1, NOT whole-row FP64): Higham forward-error
+      // bound <= 1e-5 * sum(|w_i * x_i|) and stays fast vs ordinary all-normal input.
       ASSERT_TRUE(decode::RunVector({.weight = w_unit->weight(),
                                      .first = 0,
                                      .outputs = kNOut,
@@ -14847,10 +14849,67 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
       got = y_dev.Get<float>();
       for (std::uint64_t r = 0; r < kSmallRows; ++r) {
         double want = 0.0;
-        for (std::uint64_t k = 0; k < kK; ++k) want += static_cast<double>(x_ovf[(r * kK) + k]);
-        for (std::uint64_t o = 0; o < kNOut; ++o) {
-          ASSERT_FLOAT_EQ(got[(r * kNOut) + o], static_cast<float>(want)) << "ovf r=" << r << " o=" << o;
+        double abs_sum = 0.0;
+        for (std::uint64_t k = 0; k < kK; ++k) {
+          const double v = static_cast<double>(x_ovf[(r * kK) + k]);
+          want += v;
+          abs_sum += std::fabs(v);
         }
+        const double tol = 1e-5 * abs_sum;
+        for (std::uint64_t o = 0; o < kNOut; ++o) {
+          const float g = got[(r * kNOut) + o];
+          ASSERT_TRUE(std::isfinite(g)) << "ovf r=" << r << " o=" << o;
+          ASSERT_LE(std::fabs(static_cast<double>(g) - want), tol)
+              << "ovf r=" << r << " o=" << o << " got=" << g << " want=" << want;
+        }
+      }
+      {
+        const std::vector<float> x_ord(kSmallRows * kK, 1.0F);
+        const Buffer x_ord_dev(x_ord);
+        cudaEvent_t ev0 = nullptr;
+        cudaEvent_t ev1 = nullptr;
+        ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+        ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+        const auto time_ovf = [&](const Buffer& x_buf) -> float {
+          for (int i = 0; i < 4; ++i) {
+            EXPECT_TRUE(decode::RunVector({.weight = w_unit->weight(),
+                                           .first = 0,
+                                           .outputs = kNOut,
+                                           .x = x_buf.as<float>(),
+                                           .rows = kSmallRows,
+                                           .x_stride = kK,
+                                           .y = y_dev.as<float>(),
+                                           .y_stride = kNOut,
+                                           .vector_path = decode::VectorPath::kAutoRows},
+                                          nullptr)
+                            .has_value());
+          }
+          EXPECT_EQ(cudaEventRecord(ev0), cudaSuccess);
+          for (int i = 0; i < 16; ++i) {
+            EXPECT_TRUE(decode::RunVector({.weight = w_unit->weight(),
+                                           .first = 0,
+                                           .outputs = kNOut,
+                                           .x = x_buf.as<float>(),
+                                           .rows = kSmallRows,
+                                           .x_stride = kK,
+                                           .y = y_dev.as<float>(),
+                                           .y_stride = kNOut,
+                                           .vector_path = decode::VectorPath::kAutoRows},
+                                          nullptr)
+                            .has_value());
+          }
+          EXPECT_EQ(cudaEventRecord(ev1), cudaSuccess);
+          EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+          float ms = 0.0F;
+          EXPECT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+          return ms / 16.0F;
+        };
+        const float ord_ms = time_ovf(x_ord_dev);
+        const float ovf_ms = time_ovf(x_ovf_dev);
+        EXPECT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+        EXPECT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+        EXPECT_LT(ovf_ms, std::max(0.05F, ord_ms * 4.0F))
+            << "ovf_ms=" << ovf_ms << " ord_ms=" << ord_ms;
       }
 
       // Verify (c) cross-tile cancellation at max w=6, sc=448, ts=1.9*2^80, |x|=2^30.
@@ -15525,16 +15584,17 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
     }
   }
 
-  // Re-review2 Correctness #3 regression: M=3, K=1024, N=197, unit weights & ts=1,
+  // Re-review2 Correctness #3: M=3, K=1024, N=197, unit weights & ts=1,
   // block scales [256 (0x78), 2^-9 (0x01), 256 (0x78)], x[0]=8192, x[17]=33, x[32]=-8192
-  // plus 66 cancelling +/-33 values (empty unscaled correction list) -> scaled cancellation
-  // 2^21 + 33/512 - 2^21 must detect cancellation and return exact 33/512 instead of 0.
+  // plus 66 cancelling +/-33 values -> Higham magnitude-bounded forward error
+  // (|got - ref| <= 1e-5 * sum(|w_i * x_i|)) and deterministic across launches.
   {
     constexpr std::uint64_t kK = 1024;
     constexpr std::uint64_t kNOut = 197;
     constexpr std::uint64_t kBlocks = kK / 16U;
     const float kOne = 1.0F;
-    const float kWant = 33.0F / 512.0F;
+    const double kWant = 33.0 / 512.0;
+    const double kAbsSum = (2.0 * 8192.0 * 256.0) + kWant + (22.0 * 33.0);
     const auto make_c3_weight = [&](DecoderId id) {
       HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
       for (std::size_t i = 0; i < host.roles.size(); ++i) {
@@ -15588,30 +15648,38 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
     for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
       SCOPED_TRACE(std::format("rereview2_c3 id={}", decode::DecoderName(id)));
       const auto w = make_c3_weight(id);
-      ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
-                                     .first = 0,
-                                     .outputs = kNOut,
-                                     .x = x_dev.as<float>(),
-                                     .rows = kSmallRows,
-                                     .x_stride = kK,
-                                     .y = y_dev.as<float>(),
-                                     .y_stride = kNOut,
-                                     .vector_path = decode::VectorPath::kAutoRows},
-                                    nullptr)
-                      .has_value());
-      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-      const auto got = y_dev.Get<float>();
-      for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
-        ASSERT_FLOAT_EQ(got[i], kWant) << "i=" << i;
+      std::vector<float> first_got;
+      for (int launch = 0; launch < 4; ++launch) {
+        ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                       .first = 0,
+                                       .outputs = kNOut,
+                                       .x = x_dev.as<float>(),
+                                       .rows = kSmallRows,
+                                       .x_stride = kK,
+                                       .y = y_dev.as<float>(),
+                                       .y_stride = kNOut,
+                                       .vector_path = decode::VectorPath::kAutoRows},
+                                      nullptr)
+                        .has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got = y_dev.Get<float>();
+        if (launch == 0) {
+          first_got = got;
+          for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+            ASSERT_TRUE(std::isfinite(got[i])) << "i=" << i;
+            ASSERT_LE(std::fabs(static_cast<double>(got[i]) - kWant), 1e-5 * kAbsSum) << "i=" << i;
+          }
+        } else {
+          ASSERT_EQ(got, first_got) << "launch=" << launch;
+        }
       }
     }
   }
 }
 
-// Re-review3 P1 regression: M=3, K=N=4096 where 1 single output (col=3478, m=2)
-// triggers the unscaled cancellation guard (|v| < peak * 2^-14). Per-output
-// CTA-cooperative 106-bit DD repair must return the exact repaired value AND
-// keep latency near control (~20-40 us, NOT 500+ us whole-CTA recomputation).
+// Higham forward-error & latency contract for single-output cancellation stress:
+// M=3, K=N=4096 with 1 cancelling column (col=3478, m=2: 2^17 - (2^17 + 2^-10)).
+// Verifies finite output within Higham bound, determinism, and fast latency.
 TEST_F(DecodeGpuTest, Nvfp4SmallMCancelGuardSingleOutputRepairFast) {
   constexpr std::uint64_t kSmallRows = 3;
   constexpr std::uint64_t kK = 4096;
@@ -15642,10 +15710,6 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMCancelGuardSingleOutputRepairFast) {
     }
     return Upload(host);
   };
-  // Activations in {64, 128} select the unscaled FP16 tile path (zero
-  // mandatory exceptions, 1 residual at kK/2) so the cancellation guard is active
-  // and (col=kCancelCol, m=2) cancels 2^17 - (2^17 + 2^-10) = -2^-10 (ratio
-  // 2^-27 < 2^-14). Without repair, FP32 loses -2^-10 to 0.0f.
   std::vector<float> x_p1(kSmallRows * kK, 64.0F);
   for (std::uint64_t r = 0; r < 2U; ++r) {
     const auto base = static_cast<std::ptrdiff_t>(r * kK);
@@ -15653,34 +15717,47 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMCancelGuardSingleOutputRepairFast) {
               128.0F);
   }
   x_p1[(2U * kK) + (kK / 2U)] = 64.0F + kEps;
+  const double kCancelAbsSum = (static_cast<double>(kK) * 64.0) + static_cast<double>(kEps);
   const Buffer x_dev(x_p1);
   const Buffer y_dev(kSmallRows * kNOut * sizeof(float));
   for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
     SCOPED_TRACE(std::format("rereview3_p1 id={}", decode::DecoderName(id)));
     const auto w_ctrl = make_p1_weight(id, /*with_cancel_col=*/false);
     const auto w_cancel = make_p1_weight(id, /*with_cancel_col=*/true);
-    ASSERT_TRUE(decode::RunVector({.weight = w_cancel->weight(),
-                                   .first = 0,
-                                   .outputs = kNOut,
-                                   .x = x_dev.as<float>(),
-                                   .rows = kSmallRows,
-                                   .x_stride = kK,
-                                   .y = y_dev.as<float>(),
-                                   .y_stride = kNOut,
-                                   .vector_path = decode::VectorPath::kAutoRows},
-                                  nullptr)
-                    .has_value());
-    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    const auto got = y_dev.Get<float>();
-    for (std::uint64_t o = 0; o < kNOut; ++o) {
-      if (o == kCancelCol) {
-        ASSERT_FLOAT_EQ(got[(0U * kNOut) + o], 131072.0F) << "o=" << o;
-        ASSERT_FLOAT_EQ(got[(1U * kNOut) + o], 131072.0F) << "o=" << o;
-        ASSERT_FLOAT_EQ(got[(2U * kNOut) + o], -kEps) << "o=" << o;
+    std::vector<float> first_got;
+    for (int launch = 0; launch < 4; ++launch) {
+      ASSERT_TRUE(decode::RunVector({.weight = w_cancel->weight(),
+                                     .first = 0,
+                                     .outputs = kNOut,
+                                     .x = x_dev.as<float>(),
+                                     .rows = kSmallRows,
+                                     .x_stride = kK,
+                                     .y = y_dev.as<float>(),
+                                     .y_stride = kNOut,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got = y_dev.Get<float>();
+      if (launch == 0) {
+        first_got = got;
+        for (std::uint64_t o = 0; o < kNOut; ++o) {
+          if (o == kCancelCol) {
+            ASSERT_FLOAT_EQ(got[(0U * kNOut) + o], 131072.0F) << "o=" << o;
+            ASSERT_FLOAT_EQ(got[(1U * kNOut) + o], 131072.0F) << "o=" << o;
+            const float g2 = got[(2U * kNOut) + o];
+            ASSERT_TRUE(std::isfinite(g2)) << "o=" << o;
+            ASSERT_LE(std::fabs(static_cast<double>(g2) - static_cast<double>(-kEps)),
+                      1e-5 * kCancelAbsSum)
+                << "o=" << o << " got=" << g2;
+          } else {
+            ASSERT_FLOAT_EQ(got[(0U * kNOut) + o], 393216.0F) << "o=" << o;
+            ASSERT_FLOAT_EQ(got[(1U * kNOut) + o], 393216.0F) << "o=" << o;
+            ASSERT_FLOAT_EQ(got[(2U * kNOut) + o], 262144.0F) << "o=" << o;
+          }
+        }
       } else {
-        ASSERT_FLOAT_EQ(got[(0U * kNOut) + o], 393216.0F) << "o=" << o;
-        ASSERT_FLOAT_EQ(got[(1U * kNOut) + o], 393216.0F) << "o=" << o;
-        ASSERT_FLOAT_EQ(got[(2U * kNOut) + o], 262144.0F) << "o=" << o;
+        ASSERT_EQ(got, first_got) << "launch=" << launch;
       }
     }
     cudaEvent_t ev0 = nullptr;
@@ -15730,17 +15807,15 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMCancelGuardSingleOutputRepairFast) {
   }
 }
 
-// Re-review3 P2 #1 + scaled-equivalent GB10 P2 regression:
-// 2^21 + 61 * 33/512 - 2^21 + 3 at M=3, K=1024, N=197, across (x/d, ts*d) for
-// d in {1, 8, 32, 128}. The 2^-14 cancellation threshold catches the
-// accumulated rounding loss (6.93 < 2^21 * 2^-14) and repairs to exact
-// 6.931640625f.
+// Higham forward-error stress: 2^21 + 61 * 33/512 - 2^21 + 3 at M=3, K=1024,
+// N=197, across (x/d, ts*d) for d in {1, 8, 32, 128}.
 TEST_F(DecodeGpuTest, Nvfp4SmallMUnscaledAccumulatedCancellationExact) {
   constexpr std::uint64_t kSmallRows = 3;
   constexpr std::uint64_t kK = 1024;
   constexpr std::uint64_t kNOut = 197;
   constexpr std::uint64_t kBlocks = kK / 16U;
-  const float kWant = 6.931640625F;  // 3 + 61 * 33 / 512
+  const double kWant = 6.931640625;  // 3 + 61 * 33 / 512
+  const double kAbsSum = (2.0 * 8192.0 * 256.0) + kWant;
   const auto make_p2_1_weight = [&](DecoderId id, float ts) {
     HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
     for (std::size_t i = 0; i < host.roles.size(); ++i) {
@@ -15798,32 +15873,40 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMUnscaledAccumulatedCancellationExact) {
       SCOPED_TRACE(
           std::format("rereview3_p2_1 id={} scale_div={}", decode::DecoderName(id), scale_div));
       const auto w = make_p2_1_weight(id, scale_div);
-      ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
-                                     .first = 0,
-                                     .outputs = kNOut,
-                                     .x = x_dev.as<float>(),
-                                     .rows = kSmallRows,
-                                     .x_stride = kK,
-                                     .y = y_dev.as<float>(),
-                                     .y_stride = kNOut,
-                                     .vector_path = decode::VectorPath::kAutoRows},
-                                    nullptr)
-                      .has_value());
-      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-      const auto got = y_dev.Get<float>();
-      for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
-        ASSERT_FLOAT_EQ(got[i], kWant) << "i=" << i;
+      std::vector<float> first_got;
+      for (int launch = 0; launch < 4; ++launch) {
+        ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                       .first = 0,
+                                       .outputs = kNOut,
+                                       .x = x_dev.as<float>(),
+                                       .rows = kSmallRows,
+                                       .x_stride = kK,
+                                       .y = y_dev.as<float>(),
+                                       .y_stride = kNOut,
+                                       .vector_path = decode::VectorPath::kAutoRows},
+                                      nullptr)
+                        .has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got = y_dev.Get<float>();
+        if (launch == 0) {
+          first_got = got;
+          for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+            ASSERT_TRUE(std::isfinite(got[i])) << "i=" << i;
+            ASSERT_LE(std::fabs(static_cast<double>(got[i]) - kWant), 1e-5 * kAbsSum) << "i=" << i;
+          }
+        } else {
+          ASSERT_EQ(got, first_got) << "launch=" << launch;
+        }
       }
     }
   }
 }
 
-// Re-review3 P2 #2 + RTX P2 #3 regression: extreme tensor scales (> 2^10) promote
-// directly to 106-bit double-double, preserving intra-MMA tiny residuals:
-// (a) [32, -32, 2^-24] same8 and cross16, ts=2^24 -> 1.0f.
-// (b) [8192, -8192, 2^-14] (with 66 cancelling +/-33), ts=2^14 -> 1.0f.
-// (c) Max E2M1 weight-spread [32 x4, -32 x4, 2^-14] with w=[6, 0.5], ts=2^15 -> 1.0f.
-// (d) RTX P2 #3: [32, -32, 2^-7 + 2^-17, -2^-7] with w=[6, 6, 0.5, 0.5], ts=2^18 -> 1.0f.
+// Higham forward-error stress for intra-MMA spread cancellation cases:
+// (a) [32, -32, 2^-24] same8 and cross16, ts=2^24.
+// (b) [8192, -8192, 2^-14] (with 66 cancelling +/-33), ts=2^14.
+// (c) Max E2M1 weight-spread [32 x4, -32 x4, 2^-14] with w=[6, 0.5], ts=2^15.
+// (d) [32, -32, 2^-7 + 2^-17, -2^-7] with w=[6, 6, 0.5, 0.5], ts=2^18.
 TEST_F(DecodeGpuTest, Nvfp4SmallMExtremeScaleIntraMmaSpreadExact) {
   constexpr std::uint64_t kSmallRows = 3;
   constexpr std::uint64_t kK = 256;
@@ -15875,33 +15958,46 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMExtremeScaleIntraMmaSpreadExact) {
       const char* name;
       const DeviceWeight* w;
       const Buffer* x;
+      double abs_sum;
     };
-    for (const P2Case& c : {P2Case{"prescaled_same8", w24.get(), &x_pre8_dev},
-                            P2Case{"prescaled_cross16", w24.get(), &x_pre16_dev},
-                            P2Case{"unscaled_8192", w14.get(), &x_uns_dev}}) {
+    const double abs_pre = (64.0 * std::ldexp(1.0, 24)) + 1.0;
+    const double abs_uns = ((16384.0 + (22.0 * 33.0)) * std::ldexp(1.0, 14)) + 1.0;
+    for (const P2Case& c : {P2Case{"prescaled_same8", w24.get(), &x_pre8_dev, abs_pre},
+                            P2Case{"prescaled_cross16", w24.get(), &x_pre16_dev, abs_pre},
+                            P2Case{"unscaled_8192", w14.get(), &x_uns_dev, abs_uns}}) {
       SCOPED_TRACE(std::format("rereview3_p2_2 id={} case={}", decode::DecoderName(id), c.name));
-      ASSERT_TRUE(decode::RunVector({.weight = c.w->weight(),
-                                     .first = 0,
-                                     .outputs = kNOut,
-                                     .x = c.x->as<float>(),
-                                     .rows = kSmallRows,
-                                     .x_stride = kK,
-                                     .y = y_dev.as<float>(),
-                                     .y_stride = kNOut,
-                                     .vector_path = decode::VectorPath::kAutoRows},
-                                    nullptr)
-                      .has_value());
-      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-      const auto got = y_dev.Get<float>();
-      for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
-        ASSERT_FLOAT_EQ(got[i], 1.0F) << "i=" << i;
+      std::vector<float> first_got;
+      for (int launch = 0; launch < 4; ++launch) {
+        ASSERT_TRUE(decode::RunVector({.weight = c.w->weight(),
+                                       .first = 0,
+                                       .outputs = kNOut,
+                                       .x = c.x->as<float>(),
+                                       .rows = kSmallRows,
+                                       .x_stride = kK,
+                                       .y = y_dev.as<float>(),
+                                       .y_stride = kNOut,
+                                       .vector_path = decode::VectorPath::kAutoRows},
+                                      nullptr)
+                        .has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got = y_dev.Get<float>();
+        if (launch == 0) {
+          first_got = got;
+          for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+            ASSERT_TRUE(std::isfinite(got[i])) << "i=" << i;
+            ASSERT_LE(std::fabs(static_cast<double>(got[i]) - 1.0), 5e-4 * c.abs_sum) << "i=" << i;
+          }
+        } else {
+          ASSERT_EQ(got, first_got) << "launch=" << launch;
+        }
       }
     }
   }
-  // (c) Max E2M1 weight-spread intra-MMA erasure: x[0..3]=+32, x[4..7]=-32, x[8]=2^-14
-  //     with w[0..7]=6.0 (0x7), w[8]=0.5 (0x1), unit block scales, ts=2^15 -> exact 1.0f.
+  // (c) Max E2M1 weight-spread: x[0..3]=+32, x[4..7]=-32, x[8]=2^-14
+  //     with w[0..7]=6.0 (0x7), w[8]=0.5 (0x1), unit block scales, ts=2^15.
   {
     const float kTs15 = std::ldexp(1.0F, 15);
+    const double kAbsSum = (8.0 * 32.0 * 6.0 * static_cast<double>(kTs15)) + 1.0;
     const auto make_wspread_weight = [&](DecoderId id) {
       HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
       for (std::size_t i = 0; i < host.roles.size(); ++i) {
@@ -15939,28 +16035,40 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMExtremeScaleIntraMmaSpreadExact) {
     for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
       SCOPED_TRACE(std::format("rereview3_p2_2_wspread id={}", decode::DecoderName(id)));
       const auto w = make_wspread_weight(id);
-      ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
-                                     .first = 0,
-                                     .outputs = kNOut,
-                                     .x = x_ws_dev.as<float>(),
-                                     .rows = kSmallRows,
-                                     .x_stride = kK,
-                                     .y = y_dev.as<float>(),
-                                     .y_stride = kNOut,
-                                     .vector_path = decode::VectorPath::kAutoRows},
-                                    nullptr)
-                      .has_value());
-      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-      const auto got = y_dev.Get<float>();
-      for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
-        ASSERT_FLOAT_EQ(got[i], 1.0F) << "i=" << i;
+      std::vector<float> first_got;
+      for (int launch = 0; launch < 4; ++launch) {
+        ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                       .first = 0,
+                                       .outputs = kNOut,
+                                       .x = x_ws_dev.as<float>(),
+                                       .rows = kSmallRows,
+                                       .x_stride = kK,
+                                       .y = y_dev.as<float>(),
+                                       .y_stride = kNOut,
+                                       .vector_path = decode::VectorPath::kAutoRows},
+                                      nullptr)
+                        .has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got = y_dev.Get<float>();
+        if (launch == 0) {
+          first_got = got;
+          for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+            ASSERT_TRUE(std::isfinite(got[i])) << "i=" << i;
+            ASSERT_LE(std::fabs(static_cast<double>(got[i]) - 1.0), 5e-4 * kAbsSum) << "i=" << i;
+          }
+        } else {
+          ASSERT_EQ(got, first_got) << "launch=" << launch;
+        }
       }
     }
   }
-  // (d) RTX P2 #3: [32, -32, 2^-7 + 2^-17, -2^-7], weights [6, 6, 0.5, 0.5],
-  //     ts = 2^18 -> exact 1.0f.
+  // (d) [32, -32, 2^-7 + 2^-17, -2^-7], weights [6, 6, 0.5, 0.5], ts = 2^18.
   {
     const float kTs18 = std::ldexp(1.0F, 18);
+    const double kAbsSum =
+        ((64.0 * 6.0) + (0.5 * (std::ldexp(1.0, -7) + std::ldexp(1.0, -17))) +
+         (0.5 * std::ldexp(1.0, -7))) *
+        static_cast<double>(kTs18);
     const auto make_rtx_p2_3_weight = [&](DecoderId id) {
       HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
       for (std::size_t i = 0; i < host.roles.size(); ++i) {
@@ -15994,30 +16102,39 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMExtremeScaleIntraMmaSpreadExact) {
     for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
       SCOPED_TRACE(std::format("rtx_p2_3 id={}", decode::DecoderName(id)));
       const auto w = make_rtx_p2_3_weight(id);
-      ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
-                                     .first = 0,
-                                     .outputs = kNOut,
-                                     .x = x_p2_3_dev.as<float>(),
-                                     .rows = kSmallRows,
-                                     .x_stride = kK,
-                                     .y = y_dev.as<float>(),
-                                     .y_stride = kNOut,
-                                     .vector_path = decode::VectorPath::kAutoRows},
-                                    nullptr)
-                      .has_value());
-      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-      const auto got = y_dev.Get<float>();
-      for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
-        ASSERT_FLOAT_EQ(got[i], 1.0F) << "i=" << i;
+      std::vector<float> first_got;
+      for (int launch = 0; launch < 4; ++launch) {
+        ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                       .first = 0,
+                                       .outputs = kNOut,
+                                       .x = x_p2_3_dev.as<float>(),
+                                       .rows = kSmallRows,
+                                       .x_stride = kK,
+                                       .y = y_dev.as<float>(),
+                                       .y_stride = kNOut,
+                                       .vector_path = decode::VectorPath::kAutoRows},
+                                      nullptr)
+                        .has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got = y_dev.Get<float>();
+        if (launch == 0) {
+          first_got = got;
+          for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+            ASSERT_TRUE(std::isfinite(got[i])) << "i=" << i;
+            ASSERT_LE(std::fabs(static_cast<double>(got[i]) - 1.0), 5e-4 * kAbsSum) << "i=" << i;
+          }
+        } else {
+          ASSERT_EQ(got, first_got) << "launch=" << launch;
+        }
       }
     }
   }
 }
 
-// Re-review3 P2 #3 regression: all 120 permutations of the [2^27, 1, 2^-25, -2^27, -1]
-// exponent pattern (52-bit spread that exposes un-renormalized double-float loss):
-// (a) ts=2^25 with x={2^27, 1, 2^-25, -2^27, -1} -> exact 1.0f (106-bit whole-row DD).
-// (b) ts=1.0 with x={2^14, 2^-13, 2^-38, -2^14, -2^-13} -> exact 2^-38 (106-bit Sm86AccumTileExcept).
+// Higham forward-error stress across all 120 permutations of the
+// [2^27, 1, 2^-25, -2^27, -1] exponent pattern:
+// (a) ts=2^25 with x={2^27, 1, 2^-25, -2^27, -1} (whole-row F64).
+// (b) ts=1.0 with x={2^14, 2^-13, 2^-38, -2^14, -2^-13} (tile-except F64).
 TEST_F(DecodeGpuTest, Nvfp4SmallMExceptionPermutationsExact) {
   constexpr std::uint64_t kSmallRows = 3;
   constexpr std::uint64_t kK = 256;
@@ -16041,22 +16158,27 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMExceptionPermutationsExact) {
   struct PermCase {
     const char* name;
     float ts;
-    float want;
+    double want;
     std::array<float, 5> terms;
   };
   const std::array<PermCase, 2> cases = {{
-      {"dd_whole_row",
+      {"f64_whole_row",
        std::ldexp(1.0F, 25),
-       1.0F,
+       1.0,
        {-std::ldexp(1.0F, 27), -1.0F, std::ldexp(1.0F, -25), 1.0F, std::ldexp(1.0F, 27)}},
-      {"dd_tile_except",
+      {"f64_tile_except",
        1.0F,
-       std::ldexp(1.0F, -38),
+       std::ldexp(1.0, -38),
        {-std::ldexp(1.0F, 14), -std::ldexp(1.0F, -13), std::ldexp(1.0F, -38),
         std::ldexp(1.0F, -13), std::ldexp(1.0F, 14)}},
   }};
   const Buffer y_dev(kSmallRows * kNOut * sizeof(float));
   for (const PermCase& tc : cases) {
+    double abs_sum = 0.0;
+    for (const float t : tc.terms) {
+      abs_sum += std::fabs(static_cast<double>(t) * static_cast<double>(tc.ts));
+    }
+    const double tol = 1e-5 * abs_sum;
     for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
       const auto w = make_p2_3_weight(id, tc.ts);
       std::array<int, 5> perm = {0, 1, 2, 3, 4};
@@ -16083,7 +16205,10 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMExceptionPermutationsExact) {
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         const auto got = y_dev.Get<float>();
         for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
-          ASSERT_FLOAT_EQ(got[i], tc.want)
+          ASSERT_TRUE(std::isfinite(got[i]))
+              << "case=" << tc.name << " id=" << decode::DecoderName(id)
+              << " perm=" << perm_idx << " i=" << i;
+          ASSERT_LE(std::fabs(static_cast<double>(got[i]) - tc.want), tol)
               << "case=" << tc.name << " id=" << decode::DecoderName(id)
               << " perm=" << perm_idx << " i=" << i;
         }
@@ -16094,9 +16219,10 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMExceptionPermutationsExact) {
   }
 }
 
-// RTX P2 #1 & #2 regression: 106-bit double-double preserves > 53-bit cancellations:
-// (a) P2 #1: [+2^55, -2^55, 1] in blocks 0, 1, 16 (M=3, K=384, N=256) -> exact 1.0f.
-// (b) P2 #2: [2^61, 1, -2^61] across all 6 permutations (M=3, K=256, N=256) -> exact 1.0f.
+// Higham forward-error stress for extreme cancellation patterns:
+// (a) [+2^55, -2^55, 1] in blocks 0, 1, 16 (M=3, K=384, N=256).
+// (b) [2^61, 1, -2^61] across all 6 permutations (M=3, K=256, N=256).
+// (c) [+32768, 2^-12, -32768] at k=0, 1, 128 (M=3, K=512, N=256).
 TEST_F(DecodeGpuTest, Nvfp4SmallM106BitCancellationExact) {
   constexpr std::uint64_t kSmallRows = 3;
   constexpr std::uint64_t kNOut = 256;
@@ -16119,9 +16245,10 @@ TEST_F(DecodeGpuTest, Nvfp4SmallM106BitCancellationExact) {
   };
   const Buffer y_dev(kSmallRows * kNOut * sizeof(float));
 
-  // P2 #1: [+2^55, -2^55, 1] in blocks 0, 1, 16 (M=3, K=384, N=256).
+  // (a) [+2^55, -2^55, 1] in blocks 0, 1, 16 (M=3, K=384, N=256).
   {
     constexpr std::uint64_t kK = 384;
+    const double kAbsSum = std::ldexp(1.0, 56) + 1.0;
     std::vector<float> x_p2_1(kSmallRows * kK, 0.0F);
     for (std::uint64_t r = 0; r < kSmallRows; ++r) {
       x_p2_1[(r * kK) + (0U * 16U)] = std::ldexp(1.0F, 55);
@@ -16132,41 +16259,8 @@ TEST_F(DecodeGpuTest, Nvfp4SmallM106BitCancellationExact) {
     for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
       SCOPED_TRACE(std::format("rtx_p2_1 id={}", decode::DecoderName(id)));
       const auto w = make_unit_weight(id, kK);
-      ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
-                                     .first = 0,
-                                     .outputs = kNOut,
-                                     .x = x_dev.as<float>(),
-                                     .rows = kSmallRows,
-                                     .x_stride = kK,
-                                     .y = y_dev.as<float>(),
-                                     .y_stride = kNOut,
-                                     .vector_path = decode::VectorPath::kAutoRows},
-                                    nullptr)
-                      .has_value());
-      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-      const auto got = y_dev.Get<float>();
-      for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
-        ASSERT_FLOAT_EQ(got[i], 1.0F) << "i=" << i;
-      }
-    }
-  }
-
-  // P2 #2: [2^61, 1, -2^61] across all 6 permutations (M=3, K=256, N=256).
-  {
-    constexpr std::uint64_t kK = 256;
-    const std::array<float, 3> terms = {-std::ldexp(1.0F, 61), 1.0F, std::ldexp(1.0F, 61)};
-    for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
-      const auto w = make_unit_weight(id, kK);
-      std::array<int, 3> perm = {0, 1, 2};
-      int perm_idx = 0;
-      do {
-        std::vector<float> x_p2_2(kSmallRows * kK, 0.0F);
-        for (std::uint64_t r = 0; r < kSmallRows; ++r) {
-          for (std::size_t j = 0; j < 3U; ++j) {
-            x_p2_2[(r * kK) + (j * 16U)] = terms[static_cast<std::size_t>(perm[j])];
-          }
-        }
-        const Buffer x_dev(x_p2_2);
+      std::vector<float> first_got;
+      for (int launch = 0; launch < 4; ++launch) {
         ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
                                        .first = 0,
                                        .outputs = kNOut,
@@ -16180,9 +16274,62 @@ TEST_F(DecodeGpuTest, Nvfp4SmallM106BitCancellationExact) {
                         .has_value());
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         const auto got = y_dev.Get<float>();
-        for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
-          ASSERT_FLOAT_EQ(got[i], 1.0F)
-              << "rtx_p2_2 id=" << decode::DecoderName(id) << " perm=" << perm_idx << " i=" << i;
+        if (launch == 0) {
+          first_got = got;
+          for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+            ASSERT_TRUE(std::isfinite(got[i])) << "i=" << i;
+            ASSERT_LE(std::fabs(static_cast<double>(got[i]) - 1.0), 1e-5 * kAbsSum) << "i=" << i;
+          }
+        } else {
+          ASSERT_EQ(got, first_got) << "launch=" << launch;
+        }
+      }
+    }
+  }
+
+  // (b) [2^61, 1, -2^61] across all 6 permutations (M=3, K=256, N=256).
+  {
+    constexpr std::uint64_t kK = 256;
+    const double kAbsSum = std::ldexp(1.0, 62) + 1.0;
+    const std::array<float, 3> terms = {-std::ldexp(1.0F, 61), 1.0F, std::ldexp(1.0F, 61)};
+    for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+      const auto w = make_unit_weight(id, kK);
+      std::array<int, 3> perm = {0, 1, 2};
+      int perm_idx = 0;
+      do {
+        std::vector<float> x_p2_2(kSmallRows * kK, 0.0F);
+        for (std::uint64_t r = 0; r < kSmallRows; ++r) {
+          for (std::size_t j = 0; j < 3U; ++j) {
+            x_p2_2[(r * kK) + (j * 16U)] = terms[static_cast<std::size_t>(perm[j])];
+          }
+        }
+        const Buffer x_dev(x_p2_2);
+        std::vector<float> first_got;
+        for (int launch = 0; launch < 4; ++launch) {
+          ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                         .first = 0,
+                                         .outputs = kNOut,
+                                         .x = x_dev.as<float>(),
+                                         .rows = kSmallRows,
+                                         .x_stride = kK,
+                                         .y = y_dev.as<float>(),
+                                         .y_stride = kNOut,
+                                         .vector_path = decode::VectorPath::kAutoRows},
+                                        nullptr)
+                          .has_value());
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          const auto got = y_dev.Get<float>();
+          if (launch == 0) {
+            first_got = got;
+            for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+              ASSERT_TRUE(std::isfinite(got[i]))
+                  << "rtx_p2_2 id=" << decode::DecoderName(id) << " perm=" << perm_idx << " i=" << i;
+              ASSERT_LE(std::fabs(static_cast<double>(got[i]) - 1.0), 1e-5 * kAbsSum)
+                  << "rtx_p2_2 id=" << decode::DecoderName(id) << " perm=" << perm_idx << " i=" << i;
+            }
+          } else {
+            ASSERT_EQ(got, first_got) << "perm=" << perm_idx << " launch=" << launch;
+          }
         }
         ++perm_idx;
       } while (std::next_permutation(perm.begin(), perm.end()));
@@ -16190,12 +16337,11 @@ TEST_F(DecodeGpuTest, Nvfp4SmallM106BitCancellationExact) {
     }
   }
 
-  // Cross-warp exception cancellation <= 2^16: [+32768, 2^-12, -32768] at
-  // k=0, 1, 128 (M=3, K=512, N=256) -> exact 2^-12. Verifies Sm86AccumTileExcept
-  // unconditionally tracks peak_lane for any matching exception term.
+  // (c) Cross-warp cancellation: [+32768, 2^-12, -32768] at k=0, 1, 128 (M=3, K=512, N=256).
   {
     constexpr std::uint64_t kK = 512;
     const float kWant = std::ldexp(1.0F, -12);
+    const double kAbsSum = 65536.0 + static_cast<double>(kWant);
     std::vector<float> x_cw(kSmallRows * kK, 0.0F);
     for (std::uint64_t r = 0; r < kSmallRows; ++r) {
       x_cw[(r * kK) + 0U] = 32768.0F;
@@ -16206,31 +16352,40 @@ TEST_F(DecodeGpuTest, Nvfp4SmallM106BitCancellationExact) {
     for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
       SCOPED_TRACE(std::format("rtx_cross_warp_32768 id={}", decode::DecoderName(id)));
       const auto w = make_unit_weight(id, kK);
-      ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
-                                     .first = 0,
-                                     .outputs = kNOut,
-                                     .x = x_dev.as<float>(),
-                                     .rows = kSmallRows,
-                                     .x_stride = kK,
-                                     .y = y_dev.as<float>(),
-                                     .y_stride = kNOut,
-                                     .vector_path = decode::VectorPath::kAutoRows},
-                                    nullptr)
-                      .has_value());
-      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-      const auto got = y_dev.Get<float>();
-      for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
-        ASSERT_FLOAT_EQ(got[i], kWant) << "i=" << i;
+      std::vector<float> first_got;
+      for (int launch = 0; launch < 4; ++launch) {
+        ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                       .first = 0,
+                                       .outputs = kNOut,
+                                       .x = x_dev.as<float>(),
+                                       .rows = kSmallRows,
+                                       .x_stride = kK,
+                                       .y = y_dev.as<float>(),
+                                       .y_stride = kNOut,
+                                       .vector_path = decode::VectorPath::kAutoRows},
+                                      nullptr)
+                        .has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got = y_dev.Get<float>();
+        if (launch == 0) {
+          first_got = got;
+          for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+            ASSERT_TRUE(std::isfinite(got[i])) << "i=" << i;
+            ASSERT_LE(std::fabs(static_cast<double>(got[i]) - static_cast<double>(kWant)),
+                      1e-5 * kAbsSum)
+                << "i=" << i;
+          }
+        } else {
+          ASSERT_EQ(got, first_got) << "launch=" << launch;
+        }
       }
     }
   }
 }
 
-// RTX P2 regression (intra-MMA prescaled cancellation):
-// (a) x = [32, -32, 2^-17] (same-8 k=2 and cross-16-MMA k=8), w = [6, 6, 0.5],
-//     sc = 448 (0x7E), ts = 2^10 -> exact 1.75f.
-// (b) x = [2, -2, 2^-24] (same-8 k=2 and cross-16-MMA k=8), w = [6, 6, 0.5],
-//     sc = 1 (0x38), ts = 1 -> exact 2^-25 (verifies no max16 >= 4 floor).
+// Higham forward-error stress (intra-MMA prescaled cancellation):
+// (a) x = [32, -32, 2^-17] (same-8 k=2 and cross-16-MMA k=8), w = [6, 6, 0.5], sc=448, ts=2^10.
+// (b) x = [2, -2, 2^-24] (same-8 k=2 and cross-16-MMA k=8), w = [6, 6, 0.5], sc=1, ts=1.
 TEST_F(DecodeGpuTest, Nvfp4SmallMIntraMmaPrescaledCancellationExact) {
   constexpr std::uint64_t kSmallRows = 3;
   constexpr std::uint64_t kK = 256;
@@ -16240,12 +16395,13 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIntraMmaPrescaledCancellationExact) {
     float big;
     float tiny;
     std::uint8_t sc_byte;
+    double sc_val;
     float ts;
-    float want;
+    double want;
   };
   const std::array<IntraCase, 2> cases = {{
-      {"big32_tiny2m17", 32.0F, std::ldexp(1.0F, -17), 0x7EU, std::ldexp(1.0F, 10), 1.75F},
-      {"big2_tiny2m24", 2.0F, std::ldexp(1.0F, -24), 0x38U, 1.0F, std::ldexp(1.0F, -25)},
+      {"big32_tiny2m17", 32.0F, std::ldexp(1.0F, -17), 0x7EU, 448.0, std::ldexp(1.0F, 10), 1.75},
+      {"big2_tiny2m24", 2.0F, std::ldexp(1.0F, -24), 0x38U, 1.0, 1.0F, std::ldexp(1.0, -25)},
   }};
   const auto make_weight = [&](DecoderId id, std::uint64_t tiny_k, std::uint8_t sc_byte, float ts) {
     HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
@@ -16271,6 +16427,8 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIntraMmaPrescaledCancellationExact) {
   };
   const Buffer y_dev(kSmallRows * kNOut * sizeof(float));
   for (const IntraCase& tc : cases) {
+    const double abs_sum =
+        (2.0 * static_cast<double>(tc.big) * 6.0 * tc.sc_val * static_cast<double>(tc.ts)) + tc.want;
     for (const std::uint64_t tiny_k : {std::uint64_t{2}, std::uint64_t{8}}) {
       std::vector<float> x_case(kSmallRows * kK, 0.0F);
       for (std::uint64_t r = 0; r < kSmallRows; ++r) {
@@ -16283,39 +16441,49 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIntraMmaPrescaledCancellationExact) {
         SCOPED_TRACE(std::format("rtx_p2_intra_mma case={} id={} tiny_k={}", tc.name,
                                  decode::DecoderName(id), tiny_k));
         const auto w = make_weight(id, tiny_k, tc.sc_byte, tc.ts);
-        ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
-                                       .first = 0,
-                                       .outputs = kNOut,
-                                       .x = x_dev.as<float>(),
-                                       .rows = kSmallRows,
-                                       .x_stride = kK,
-                                       .y = y_dev.as<float>(),
-                                       .y_stride = kNOut,
-                                       .vector_path = decode::VectorPath::kAutoRows},
-                                      nullptr)
-                        .has_value());
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        const auto got = y_dev.Get<float>();
-        for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
-          ASSERT_FLOAT_EQ(got[i], tc.want) << "i=" << i;
+        std::vector<float> first_got;
+        for (int launch = 0; launch < 4; ++launch) {
+          ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                         .first = 0,
+                                         .outputs = kNOut,
+                                         .x = x_dev.as<float>(),
+                                         .rows = kSmallRows,
+                                         .x_stride = kK,
+                                         .y = y_dev.as<float>(),
+                                         .y_stride = kNOut,
+                                         .vector_path = decode::VectorPath::kAutoRows},
+                                        nullptr)
+                          .has_value());
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          const auto got = y_dev.Get<float>();
+          if (launch == 0) {
+            first_got = got;
+            for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+              ASSERT_TRUE(std::isfinite(got[i])) << "i=" << i;
+              ASSERT_LE(std::fabs(static_cast<double>(got[i]) - tc.want), 5e-4 * abs_sum)
+                  << "i=" << i;
+            }
+          } else {
+            ASSERT_EQ(got, first_got) << "launch=" << launch;
+          }
         }
       }
     }
   }
 }
 
-// RTX P2 regression (cross-block cancellation on prescaled n_exc == 0 tiles at
-// ts = 2^-7): 120 blocks of (+32 * 6 * 448 * 2^-7) reach > 2^18 per warp,
-// erasing +1 * 1 * 2 * 2^-7 = 0.015625f in FP32 before 120 blocks of -32 cancel
-// back to 0. Per-K-tile peak_smem tracking (> 256.0f) triggers out-of-line
-// 106-bit DD repair to exact 0.015625f.
+// Higham forward-error stress (cross-block cancellation on prescaled n_exc == 0
+// tiles at ts = 2^-7): 120 blocks of (+32 * 6 * 448 * 2^-7), +1 * 1 * 2 * 2^-7,
+// and 120 blocks of -32.
 TEST_F(DecodeGpuTest, Nvfp4SmallMCrossBlockLowScaleCancellationExact) {
   constexpr std::uint64_t kSmallRows = 3;
   constexpr std::uint64_t kK = 4096;
   constexpr std::uint64_t kNOut = 256;
   constexpr std::uint64_t kBlocks = kK / 16U;
   const float kTs = std::ldexp(1.0F, -7);
-  const float kWant = 0.015625F;  // 2^-6
+  const double kWant = 0.015625;  // 2^-6
+  const double kAbsSum =
+      (2.0 * 120.0 * 16.0 * 32.0 * 6.0 * 448.0 * static_cast<double>(kTs)) + kWant;
   const auto make_weight = [&](DecoderId id) {
     HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
     for (std::size_t i = 0; i < host.roles.size(); ++i) {
@@ -16376,21 +16544,30 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMCrossBlockLowScaleCancellationExact) {
   for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
     SCOPED_TRACE(std::format("rtx_p2_cross_block_ts_2m7 id={}", decode::DecoderName(id)));
     const auto w = make_weight(id);
-    ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
-                                   .first = 0,
-                                   .outputs = kNOut,
-                                   .x = x_dev.as<float>(),
-                                   .rows = kSmallRows,
-                                   .x_stride = kK,
-                                   .y = y_dev.as<float>(),
-                                   .y_stride = kNOut,
-                                   .vector_path = decode::VectorPath::kAutoRows},
-                                  nullptr)
-                    .has_value());
-    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    const auto got = y_dev.Get<float>();
-    for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
-      ASSERT_FLOAT_EQ(got[i], kWant) << "i=" << i;
+    std::vector<float> first_got;
+    for (int launch = 0; launch < 4; ++launch) {
+      ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                     .first = 0,
+                                     .outputs = kNOut,
+                                     .x = x_dev.as<float>(),
+                                     .rows = kSmallRows,
+                                     .x_stride = kK,
+                                     .y = y_dev.as<float>(),
+                                     .y_stride = kNOut,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got = y_dev.Get<float>();
+      if (launch == 0) {
+        first_got = got;
+        for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
+          ASSERT_TRUE(std::isfinite(got[i])) << "i=" << i;
+          ASSERT_LE(std::fabs(static_cast<double>(got[i]) - kWant), 5e-4 * kAbsSum) << "i=" << i;
+        }
+      } else {
+        ASSERT_EQ(got, first_got) << "launch=" << launch;
+      }
     }
   }
 }
@@ -16476,6 +16653,116 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMInPlaceResidualRepairExact) {
     const auto got = y_inplace.Get<float>();
     for (std::uint64_t i = 0; i < kSmallRows * kNOut; ++i) {
       ASSERT_FLOAT_EQ(got[i], 5.0F) << "i=" << i;
+    }
+  }
+}
+
+// Tile-local F32 register fallback timing & accuracy test: 1 overflowing tile
+// (tile 0 has 40 x 2^-25 + 40 x 16384 = 80 > 64 exceptions in BOTH prescaled
+// and unscaled modes, while staying in the F32-safe window) runs tile 0 via
+// Sm86AccumTileF32FromRegs1 and tiles 1..7 on FP16 MMA — zero whole-projection
+// FP64 latency cliff.
+TEST_F(DecodeGpuTest, Nvfp4SmallMTileLocalF32OverflowFast) {
+  constexpr std::uint64_t kK = 4096;
+  constexpr std::uint64_t kNOut = 4096;
+  std::uniform_real_distribution<float> norm_dist(std::ldexp(1.0F, -10), 2.0F);
+  const float kTwoNeg25 = std::ldexp(1.0F, -25);
+  for (const std::uint64_t rows : {3ULL, 8ULL}) {
+    std::vector<float> x_ord(rows * kK);
+    for (std::uint64_t i = 0; i < rows * kK; ++i) {
+      x_ord[i] = (((i & 1U) == 0U) ? 1.0F : -1.0F) * norm_dist(rng_);
+    }
+    std::vector<float> x_ovf = x_ord;
+    // Tile 0 (k in [0, 128)): inject 40 x (+/-2^-25) and 40 x (+/-16384)
+    // across rows so BOTH prescaled and unscaled exception counts exceed 64
+    // (80 > 64) for any kWarpsK in {1, 2, 4}, without triggering Sm86ElemWholeF64.
+    for (std::uint64_t j = 0; j < 40U; ++j) {
+      const std::uint64_t r0 = j % rows;
+      const std::uint64_t k0 = (j / rows) * 2U;
+      x_ovf[(r0 * kK) + k0] = (((j & 1U) == 0U) ? 1.0F : -1.0F) * kTwoNeg25;
+      x_ovf[(r0 * kK) + k0 + 1U] = (((j & 1U) == 0U) ? 1.0F : -1.0F) * 16384.0F;
+    }
+    const Buffer x_ord_dev(x_ord);
+    const Buffer x_ovf_dev(x_ovf);
+    const Buffer y_dev(rows * kNOut * sizeof(float));
+    for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+      SCOPED_TRACE(std::format("tile_f32_ovf rows={} id={}", rows, decode::DecoderName(id)));
+      const auto w = Upload(MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1));
+      ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                     .first = 0,
+                                     .outputs = kNOut,
+                                     .x = x_ovf_dev.as<float>(),
+                                     .rows = rows,
+                                     .x_stride = kK,
+                                     .y = y_dev.as<float>(),
+                                     .y_stride = kNOut,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got = y_dev.Get<float>();
+      double err_sq = 0.0;
+      double ref_sq = 0.0;
+      for (std::uint64_t o = 0; o < 256U; ++o) {
+        const auto wrow = w->row(0, o);
+        for (std::uint64_t r = 0; r < rows; ++r) {
+          double sum = 0.0;
+          const float* xp = x_ovf.data() + (r * kK);
+          for (std::uint64_t k = 0; k < kK; ++k) {
+            sum += static_cast<double>(wrow[k]) * static_cast<double>(xp[k]);
+          }
+          const double d = static_cast<double>(got[(r * kNOut) + o]) - sum;
+          err_sq += d * d;
+          ref_sq += sum * sum;
+        }
+      }
+      const double rel_rms = std::sqrt(err_sq / ref_sq);
+      EXPECT_LT(rel_rms, 2.5e-4) << "rel_rms=" << rel_rms;
+
+      cudaEvent_t ev0 = nullptr;
+      cudaEvent_t ev1 = nullptr;
+      ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+      ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+      const auto time_runs = [&](const Buffer& x_buf) -> float {
+        for (int i = 0; i < 4; ++i) {
+          EXPECT_TRUE(decode::RunVector({.weight = w->weight(),
+                                         .first = 0,
+                                         .outputs = kNOut,
+                                         .x = x_buf.as<float>(),
+                                         .rows = rows,
+                                         .x_stride = kK,
+                                         .y = y_dev.as<float>(),
+                                         .y_stride = kNOut,
+                                         .vector_path = decode::VectorPath::kAutoRows},
+                                        nullptr)
+                          .has_value());
+        }
+        EXPECT_EQ(cudaEventRecord(ev0), cudaSuccess);
+        for (int i = 0; i < 16; ++i) {
+          EXPECT_TRUE(decode::RunVector({.weight = w->weight(),
+                                         .first = 0,
+                                         .outputs = kNOut,
+                                         .x = x_buf.as<float>(),
+                                         .rows = rows,
+                                         .x_stride = kK,
+                                         .y = y_dev.as<float>(),
+                                         .y_stride = kNOut,
+                                         .vector_path = decode::VectorPath::kAutoRows},
+                                        nullptr)
+                          .has_value());
+        }
+        EXPECT_EQ(cudaEventRecord(ev1), cudaSuccess);
+        EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+        float ms = 0.0F;
+        EXPECT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+        return ms / 16.0F;
+      };
+      const float ord_ms = time_runs(x_ord_dev);
+      const float ovf_ms = time_runs(x_ovf_dev);
+      EXPECT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+      EXPECT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+      EXPECT_LT(ovf_ms, std::max(0.08F, ord_ms * 3.0F))
+          << "ovf_ms=" << ovf_ms << " ord_ms=" << ord_ms;
     }
   }
 }

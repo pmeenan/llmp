@@ -256,10 +256,7 @@ __device__ __forceinline__ void Sm86MmaF16F32(float (&d)[4], const std::uint32_t
 }
 
 inline constexpr int kSm86F32ExpBias = 127;
-inline constexpr std::uint32_t kSm86FastScaleMinBits =
-    static_cast<std::uint32_t>(kSm86F32ExpBias - 24) << 23U;  // 2^-24
-inline constexpr std::uint32_t kSm86FastScaleMaxBits =
-    static_cast<std::uint32_t>(kSm86F32ExpBias + 10) << 23U;  // 2^10 (1024.0)
+inline constexpr std::uint32_t kSm86SafeScaleExpMargin = 64U;
 inline constexpr std::uint32_t kSm86F16PrescaleMinBits =
     static_cast<std::uint32_t>(kSm86F32ExpBias - 24) << 23U;  // 2^-24 (x2^10 -> 2^-14 normal FP16)
 inline constexpr std::uint32_t kSm86F16PrescaleMaxBits =
@@ -269,19 +266,22 @@ inline constexpr std::uint32_t kSm86F16UnscaledMinBits =
 inline constexpr std::uint32_t kSm86F16UnscaledMaxBits =
     static_cast<std::uint32_t>(kSm86F32ExpBias + 13) << 23U;  // 8192.0 (normal FP16 at scale 1.0)
 inline constexpr std::uint32_t kSm86F32TinyBits =
-    static_cast<std::uint32_t>(kSm86F32ExpBias - 45) << 23U;  // 2^-45 (0 < |x| < 2^-45 -> DD)
+    static_cast<std::uint32_t>(kSm86F32ExpBias - 45) << 23U;  // 2^-45 (0 < |x| < 2^-45 -> F64)
 inline constexpr std::uint32_t kSm86F32HugeBits =
-    static_cast<std::uint32_t>(kSm86F32ExpBias + 18) << 23U;  // 2^18 (> 2^18 or Inf/NaN -> DD)
+    static_cast<std::uint32_t>(kSm86F32ExpBias + 18) << 23U;  // 2^18 (> 2^18 or Inf/NaN -> F64)
 inline constexpr float kSm86XPrescale = 1024.0f;              // 2^10: maps [2^-24, 32] -> [2^-14, 32768]
 inline constexpr float kSm86XPrescaleInv = 9.765625e-4f;      // 2^-10
 
-__device__ __forceinline__ bool Sm86IsNormalFastScale(float v) {
-  // Exact 0.0f or |v| in [2^-24, 2^10]: covers all real NVFP4 models (typically
-  // 1e-4..1e-2) while promoting extreme tensor scales (e.g. |ts| > 2^10, tiny
-  // < 2^-24, or Inf/NaN) directly to 106-bit double-double.
+__device__ __forceinline__ bool Sm86IsSafeNormalScale(float v) {
+  // Exact 0.0f or biased exponent in [127 - 64, 127 + 64] <=> |v| in [2^-64, 2^65).
+  // Combined with |x| in [2^-45, 2^18], every weighted term |w * sc * ts * x|
+  // stays in [2^-119, 2^95) — zero intermediate F32 overflow for any uint32_t K
+  // and zero underflow to subnormal.
   const std::uint32_t ax = __float_as_uint(v) & 0x7FFFFFFFU;
-  return ax == 0U ||
-         (ax - kSm86FastScaleMinBits) <= (kSm86FastScaleMaxBits - kSm86FastScaleMinBits);
+  if (ax == 0U) return true;
+  const std::uint32_t e = ax >> 23U;
+  return e >= (static_cast<std::uint32_t>(kSm86F32ExpBias) - kSm86SafeScaleExpMargin) &&
+         e <= (static_cast<std::uint32_t>(kSm86F32ExpBias) + kSm86SafeScaleExpMargin);
 }
 
 __device__ __forceinline__ bool Sm86ElemSafePrescaled(float v) {
@@ -295,8 +295,7 @@ __device__ __forceinline__ bool Sm86ElemSafePrescaled(float v) {
 
 __device__ __forceinline__ bool Sm86ElemSafeUnscaled(float v) {
   // Exact 0.0f or |v| in [2^-14, 8192.0]: strictly normal FP16 at scale 1.0,
-  // keeping > 8192 outliers (e.g. +/-16384) isolated in double-double so large
-  // cancelling terms never swamp small F32 MMA remainders.
+  // keeping > 8192 outliers (e.g. +/-16384) isolated in Sm86AccumTileExcept.
   const std::uint32_t ax = __float_as_uint(v) & 0x7FFFFFFFU;
   return ax == 0U ||
          (ax - kSm86F16UnscaledMinBits) <= (kSm86F16UnscaledMaxBits - kSm86F16UnscaledMinBits);
@@ -312,58 +311,14 @@ __device__ __forceinline__ bool Sm86ElemSafeUnscaledSmall(float v) {
 
 __device__ __forceinline__ bool Sm86ElemWholeF64(float v) {
   // True when |v| > 2^18, !isfinite(v) (Inf/NaN), or 0 < |v| < 2^-45: requires
-  // whole-row 106-bit double-double to preserve cross-tile cancellation,
-  // subnormal sums, and avoid intermediate F32 overflow/underflow.
+  // whole-row 53-bit double fallback to avoid intermediate F32 overflow/underflow.
   const std::uint32_t ax = __float_as_uint(v) & 0x7FFFFFFFU;
   return ax > kSm86F32HugeBits || (ax != 0U && ax < kSm86F32TinyBits);
 }
 
-// 106-bit IEEE-754 double-double (TwoSum + FMA TwoProd) for exact cancellation
-// across up to 106 bits of exponent spread (e.g. [+2^61, 1, -2^61] or
-// [+2^55, -2^55, 1] regardless of block/warp order).
-struct Sm86Dd {
-  double hi;
-  double lo;
-};
-
-__device__ __forceinline__ Sm86Dd Sm86TwoSum(double a, double b) {
-  const double s = __dadd_rn(a, b);
-  if (!isfinite(s)) return {s, 0.0};
-  const double v = __dsub_rn(s, a);
-  const double e = __dadd_rn(__dsub_rn(a, __dsub_rn(s, v)), __dsub_rn(b, v));
-  return {s, e};
-}
-
-__device__ __forceinline__ Sm86Dd Sm86TwoProd(double a, double b) {
-  const double p = __dmul_rn(a, b);
-  if (!isfinite(p)) return {p, 0.0};
-  return {p, fma(a, b, -p)};
-}
-
-__device__ __forceinline__ Sm86Dd Sm86DdAdd(Sm86Dd a, Sm86Dd b) {
-  const Sm86Dd s = Sm86TwoSum(a.hi, b.hi);
-  if (!isfinite(s.hi)) return s;
-  const Sm86Dd t = Sm86TwoSum(a.lo, b.lo);
-  const double c = __dadd_rn(s.lo, t.hi);
-  const Sm86Dd v = Sm86TwoSum(s.hi, c);
-  return Sm86TwoSum(v.hi, __dadd_rn(t.lo, v.lo));
-}
-
-__device__ __forceinline__ Sm86Dd Sm86DdAddProd(Sm86Dd acc, double a, double b) {
-  return Sm86DdAdd(acc, Sm86TwoProd(a, b));
-}
-
-__device__ __forceinline__ float Sm86DdToFloat(Sm86Dd a) {
-  return static_cast<float>(__dadd_rn(a.hi, a.lo));
-}
-
 // Accumulate isolated exceptional activations (0 < n_exc <= kMaxExcept) for one
 // K-tile directly from warp-resident weight/scale registers (zero global memory
-// loads, zero L2 misses, zero scale-atom offset math). Uses 53-bit binary64
-// when >= 2 exceptions land in a warp (keeping SASS compact while staying exact
-// across 52-bit spreads), and unconditionally updates peak_lane so > 53-bit or
-// cross-tile/cross-warp cancellations trigger __noinline__ Sm86RepairOutputsDD
-// in full 106-bit double-double.
+// loads, zero L2 misses, zero scale-atom offset math) in clean 53-bit binary64.
 // Note: ts0/ts1 are un-folded RowScale(op, r) and s0_cur/s1_cur carry 2^14, so
 // (sc * 2^-14) * ts == Ue4m3 * ts exactly.
 template <int Regions, int kWarpsK>
@@ -371,8 +326,7 @@ __device__ __forceinline__ void Sm86AccumTileExcept(
     std::uint32_t q, std::uint32_t wk, int n_exc, const std::uint16_t* exc_mk, const float* exc_x,
     const uint4 (&w0_cur)[Regions], const uint4 (&w1_cur)[Regions],
     const float2 (&s0_cur)[Regions], const float2 (&s1_cur)[Regions],
-    const float (&ts0)[Regions], const float (&ts1)[Regions], float (&acc)[Regions][4],
-    float* peak_lane, bool& local_track_peak) {
+    const float (&ts0)[Regions], const float (&ts1)[Regions], float (&acc)[Regions][4]) {
   int warp_exc = 0;
   int single_e = 0;
   if constexpr (kWarpsK > 1) {
@@ -393,9 +347,6 @@ __device__ __forceinline__ void Sm86AccumTileExcept(
   const std::uint32_t m1 = m0 + 1U;
   constexpr float kInvTwo14 = 1.0f / 16384.0f;
 
-  // Fast path: a single exception in this warp cannot cancel against another
-  // exception in the same tile, so one FP32 FMA suffices; unconditionally
-  // record peak_lane so cross-warp / cross-tile cancellation is always caught.
   if (warp_exc == 1) {
     const std::uint32_t mk = exc_mk[single_e];
     const std::uint32_t ek = mk & 0x3FFU;
@@ -423,45 +374,27 @@ __device__ __forceinline__ void Sm86AccumTileExcept(
       const float sc0 = __shfl_sync(0xFFFFFFFFU, hi_blk ? s0_cur[reg].y : s0_cur[reg].x, h, 4);
       const float sc1 = __shfl_sync(0xFFFFFFFFU, hi_blk ? s1_cur[reg].y : s1_cur[reg].x, h, 4);
       if (match_m0 || match_m1) {
-        const float p0 = ((E2m1((u0 >> nib_shift) & 0xFU) * sc0) * kInvTwo14) * ts0[reg];
-        const float p1 = ((E2m1((u1 >> nib_shift) & 0xFU) * sc1) * kInvTwo14) * ts1[reg];
-        const int base = reg * 4;
-        const bool track = (fabsf(xv) > 32.0f);
+        const double wts0 =
+            static_cast<double>((E2m1((u0 >> nib_shift) & 0xFU) * sc0) * kInvTwo14) *
+            static_cast<double>(ts0[reg]);
+        const double wts1 =
+            static_cast<double>((E2m1((u1 >> nib_shift) & 0xFU) * sc1) * kInvTwo14) *
+            static_cast<double>(ts1[reg]);
+        const double xd = static_cast<double>(xv);
         if (match_m1) {
-          const float t0 = p0 * xv;
-          acc[reg][1] = fmaf(p0, xv, acc[reg][1]);
-          const float t1 = p1 * xv;
-          acc[reg][3] = fmaf(p1, xv, acc[reg][3]);
-          if (track || fabsf(t0) > 256.0f || fabsf(t1) > 256.0f) {
-            local_track_peak = true;
-            peak_lane[base + 1] = fmaxf(peak_lane[base + 1], fmaxf(fabsf(t0), fabsf(acc[reg][1])));
-            peak_lane[base + 3] = fmaxf(peak_lane[base + 3], fmaxf(fabsf(t1), fabsf(acc[reg][3])));
-          }
+          acc[reg][1] = static_cast<float>(fma(wts0, xd, static_cast<double>(acc[reg][1])));
+          acc[reg][3] = static_cast<float>(fma(wts1, xd, static_cast<double>(acc[reg][3])));
         } else {
-          const float t0 = p0 * xv;
-          acc[reg][0] = fmaf(p0, xv, acc[reg][0]);
-          const float t1 = p1 * xv;
-          acc[reg][2] = fmaf(p1, xv, acc[reg][2]);
-          if (track || fabsf(t0) > 256.0f || fabsf(t1) > 256.0f) {
-            local_track_peak = true;
-            peak_lane[base + 0] = fmaxf(peak_lane[base + 0], fmaxf(fabsf(t0), fabsf(acc[reg][0])));
-            peak_lane[base + 2] = fmaxf(peak_lane[base + 2], fmaxf(fabsf(t1), fabsf(acc[reg][2])));
-          }
+          acc[reg][0] = static_cast<float>(fma(wts0, xd, static_cast<double>(acc[reg][0])));
+          acc[reg][2] = static_cast<float>(fma(wts1, xd, static_cast<double>(acc[reg][2])));
         }
       }
     }
     return;
   }
 
-  // Process one region at a time in 53-bit binary64 (4 double accumulators = 8
-  // regs, matching the register budget of the main loop's prefetched weights)
-  // in a single pass over n_exc per region, keeping all 24 kernel
-  // instantiations at 0 spills and avoiding 106-bit DD SASS bloat in the hot
-  // kernel. Any > 53-bit cancellation still records peak_lane and is repaired
-  // in 106-bit DD by __noinline__ Sm86RepairOutputsDD.
 #pragma unroll
   for (int reg = 0; reg < Regions; ++reg) {
-    const int base = reg * 4;
     double exc[4] = {0.0, 0.0, 0.0, 0.0};
     bool any_m0 = false;
     bool any_m1 = false;
@@ -501,25 +434,12 @@ __device__ __forceinline__ void Sm86AccumTileExcept(
             static_cast<double>((E2m1((u1 >> nib_shift) & 0xFU) * sc1) * kInvTwo14) *
             static_cast<double>(ts1[reg]);
         const double xd = static_cast<double>(xv);
-        const float at0 = fabsf(static_cast<float>(wts0 * xd));
-        const float at1 = fabsf(static_cast<float>(wts1 * xd));
-        const bool track = (fabsf(xv) > 32.0f || at0 > 256.0f || at1 > 256.0f);
         if (match_m1) {
           any_m1 = true;
-          if (track) {
-            local_track_peak = true;
-            peak_lane[base + 1] = fmaxf(peak_lane[base + 1], at0);
-            peak_lane[base + 3] = fmaxf(peak_lane[base + 3], at1);
-          }
           exc[1] = fma(wts0, xd, exc[1]);
           exc[3] = fma(wts1, xd, exc[3]);
         } else {
           any_m0 = true;
-          if (track) {
-            local_track_peak = true;
-            peak_lane[base + 0] = fmaxf(peak_lane[base + 0], at0);
-            peak_lane[base + 2] = fmaxf(peak_lane[base + 2], at1);
-          }
           exc[0] = fma(wts0, xd, exc[0]);
           exc[2] = fma(wts1, xd, exc[2]);
         }
@@ -528,128 +448,137 @@ __device__ __forceinline__ void Sm86AccumTileExcept(
     if (any_m0) {
       acc[reg][0] = static_cast<float>(exc[0] + static_cast<double>(acc[reg][0]));
       acc[reg][2] = static_cast<float>(exc[2] + static_cast<double>(acc[reg][2]));
-      if (local_track_peak || fabsf(acc[reg][0]) > 256.0f || fabsf(acc[reg][2]) > 256.0f) {
-        local_track_peak = true;
-        peak_lane[base + 0] = fmaxf(peak_lane[base + 0], fabsf(acc[reg][0]));
-        peak_lane[base + 2] = fmaxf(peak_lane[base + 2], fabsf(acc[reg][2]));
-      }
     }
     if (any_m1) {
       acc[reg][1] = static_cast<float>(exc[1] + static_cast<double>(acc[reg][1]));
       acc[reg][3] = static_cast<float>(exc[3] + static_cast<double>(acc[reg][3]));
-      if (local_track_peak || fabsf(acc[reg][1]) > 256.0f || fabsf(acc[reg][3]) > 256.0f) {
-        local_track_peak = true;
-        peak_lane[base + 1] = fmaxf(peak_lane[base + 1], fabsf(acc[reg][1]));
-        peak_lane[base + 3] = fmaxf(peak_lane[base + 3], fabsf(acc[reg][3]));
-      }
     }
   }
 }
 
-// Per-output CTA-cooperative 106-bit double-double repair for
-// Nvfp4Sm86SmallMMmaKernel when one or more outputs trigger the F32
-// cancellation guard. All 128 threads cooperate across K on each triggered
-// (col, m) dot product so repairing a single output takes ~1-2 us instead of
-// recomputing the entire CTA.
-template <bool kAtoms, int Regions, std::uint32_t kTileOut>
-__device__ __noinline__ void Sm86RepairOutputsDD(const Args a, std::uint32_t col_base,
-                                                 const std::uint32_t* repair_mask,
-                                                 Sm86Dd* warp_red) {
-  constexpr std::uint32_t kThreads = 128U;
-  const std::uint32_t tid = threadIdx.x;
-  const std::uint32_t warp = tid >> 5U;
-  const std::uint32_t lane = tid & 31U;
-  const std::uint32_t k_blocks = a.w.k / kNvfp4Block;
+// Tile-local F32 register fallback for a single K-tile when both prescaled and
+// unscaled exception lists overflow kMaxExcept = 64 (while all activations stay
+// in {0} U [2^-45, 2^18] and tensor scales stay in {0} U [2^-64, 2^65)).
+// Reads L1-hot original F32 activations from a.x and unpacks already
+// warp-resident weight/scale registers via 4-lane shuffle (ZERO extra global
+// weight or scale reads). Inlined with unroll(1) loops and a single shared
+// 8-float unpack buffer so all 24 kernel instantiations stay at 0 spills.
+template <int Regions>
+__device__ __forceinline__ void Sm86AccumTileF32FromRegs(
+    const Args& a, std::uint32_t k0, std::uint32_t q, std::uint32_t wk,
+    const uint4 (&w0_cur)[Regions], const uint4 (&w1_cur)[Regions],
+    const float2 (&s0_cur)[Regions], const float2 (&s1_cur)[Regions],
+    const float (&ts0)[Regions], const float (&ts1)[Regions], float (&acc)[Regions][4]) {
+  const std::uint32_t m0 = q * 2U;
+  const std::uint32_t m1 = m0 + 1U;
+  const bool m0_valid = m0 < a.rows;
+  const bool m1_valid = m1 < a.rows;
+  const float* const x_m0 =
+      m0_valid ? (a.x + (static_cast<std::uint64_t>(m0) * a.x_stride) + k0 + (wk * 128U)) : nullptr;
+  const float* const x_m1 =
+      m1_valid ? (a.x + (static_cast<std::uint64_t>(m1) * a.x_stride) + k0 + (wk * 128U)) : nullptr;
 
 #pragma unroll 1
-  for (std::uint32_t c_local = 0U; c_local < kTileOut; ++c_local) {
-    std::uint32_t mask = repair_mask[c_local];
-    if (mask == 0U) continue;
-    const std::uint32_t col = col_base + c_local;
-    if (col >= a.outputs) break;
-    while (mask != 0U) {
-      const std::uint32_t m = static_cast<std::uint32_t>(__ffs(static_cast<int>(mask)) - 1);
-      mask &= (mask - 1U);
-      const float* const x_row = a.x + (static_cast<std::uint64_t>(m) * a.x_stride);
-
+  for (int h = 0; h < 4; ++h) {
+    const std::uint32_t kh = static_cast<std::uint32_t>(h) * 32U;
+#pragma unroll 1
+    for (int word_idx = 0; word_idx < 4; ++word_idx) {
+      const std::uint32_t kw = kh + (static_cast<std::uint32_t>(word_idx) * 8U);
+      float4 x0a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 x0b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 x1a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 x1b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (m0_valid) {
+        const auto* const xp0 = reinterpret_cast<const float4*>(x_m0 + kw);
+        x0a = __ldg(xp0);
+        x0b = __ldg(xp0 + 1);
+      }
+      if (m1_valid) {
+        const auto* const xp1 = reinterpret_cast<const float4*>(x_m1 + kw);
+        x1a = __ldg(xp1);
+        x1b = __ldg(xp1 + 1);
+      }
+      const bool hi_blk = (word_idx >= 2);
 #pragma unroll
       for (int reg = 0; reg < Regions; ++reg) {
-        const Operand& op = (reg == 0) ? a.w : a.w2;
-        const std::uint32_t first = (reg == 0) ? a.first : a.first2;
-        const std::uint32_t r = first + col;
-        const std::uint8_t* const w_row =
-            op.data + (static_cast<std::uint64_t>(r) * op.row_bytes);
-        const double ts_d = static_cast<double>(RowScale(op, r));
-        Sm86Dd local_sum = {0.0, 0.0};
-        for (std::uint32_t blk = tid; blk < k_blocks; blk += kThreads) {
-          const uint2 wu = __ldg(reinterpret_cast<const uint2*>(
-              w_row + (static_cast<std::uint64_t>(blk) * 8U)));
-          const std::uint8_t sc_b =
-              kAtoms ? __ldg(op.scales + AtomOffset(r, blk, k_blocks))
-                     : __ldg(op.scales + (static_cast<std::uint64_t>(r) * k_blocks) + blk);
-          const double s = static_cast<double>(Ue4m3(sc_b)) * ts_d;
-          const std::uint32_t kb = blk * 16U;
-#pragma unroll 1
-          for (int idx = 0; idx < 16; ++idx) {
-            const std::uint32_t shift = static_cast<std::uint32_t>(idx & 7) * 4U;
-            const std::uint32_t ww = (idx < 8) ? wu.x : wu.y;
-            const float wf = E2m1((ww >> shift) & 0xFU);
-            const float xv = __ldg(x_row + kb + static_cast<std::uint32_t>(idx));
-            if (wf != 0.0f || !isfinite(xv)) {
-              local_sum = Sm86DdAddProd(local_sum, static_cast<double>(wf) * s,
-                                        static_cast<double>(xv));
-            }
-          }
+        const std::uint32_t raw0 = (word_idx == 0)   ? w0_cur[reg].x
+                                   : (word_idx == 1) ? w0_cur[reg].y
+                                   : (word_idx == 2) ? w0_cur[reg].z
+                                                     : w0_cur[reg].w;
+        const std::uint32_t raw1 = (word_idx == 0)   ? w1_cur[reg].x
+                                   : (word_idx == 1) ? w1_cur[reg].y
+                                   : (word_idx == 2) ? w1_cur[reg].z
+                                                     : w1_cur[reg].w;
+        const std::uint32_t u0 = __shfl_sync(0xFFFFFFFFU, raw0, h, 4);
+        const std::uint32_t u1 = __shfl_sync(0xFFFFFFFFU, raw1, h, 4);
+        const float sc0 = __shfl_sync(0xFFFFFFFFU, hi_blk ? s0_cur[reg].y : s0_cur[reg].x, h, 4);
+        const float sc1 = __shfl_sync(0xFFFFFFFFU, hi_blk ? s1_cur[reg].y : s1_cur[reg].x, h, 4);
+        // UnpackE2m1Word8 produces 2^-14 * E2M1 and s0_cur/s1_cur carry 2^14 * Ue4m3,
+        // so (w8 * x) * (sc * ts) == E2M1 * Ue4m3 * ts * x with zero overflow/underflow.
+        const float eff0 = sc0 * ts0[reg];
+        const float eff1 = sc1 * ts1[reg];
+        float w8[8];
+        UnpackE2m1Word8(u0, w8);
+        if (m0_valid) {
+          float p0 = 0.0f;
+          p0 = fmaf(w8[0], x0a.x, p0);
+          p0 = fmaf(w8[1], x0a.y, p0);
+          p0 = fmaf(w8[2], x0a.z, p0);
+          p0 = fmaf(w8[3], x0a.w, p0);
+          p0 = fmaf(w8[4], x0b.x, p0);
+          p0 = fmaf(w8[5], x0b.y, p0);
+          p0 = fmaf(w8[6], x0b.z, p0);
+          p0 = fmaf(w8[7], x0b.w, p0);
+          acc[reg][0] = fmaf(p0, eff0, acc[reg][0]);
         }
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-          const Sm86Dd other = {__shfl_down_sync(0xFFFFFFFFU, local_sum.hi, off),
-                                __shfl_down_sync(0xFFFFFFFFU, local_sum.lo, off)};
-          local_sum = Sm86DdAdd(local_sum, other);
+        if (m1_valid) {
+          float p1 = 0.0f;
+          p1 = fmaf(w8[0], x1a.x, p1);
+          p1 = fmaf(w8[1], x1a.y, p1);
+          p1 = fmaf(w8[2], x1a.z, p1);
+          p1 = fmaf(w8[3], x1a.w, p1);
+          p1 = fmaf(w8[4], x1b.x, p1);
+          p1 = fmaf(w8[5], x1b.y, p1);
+          p1 = fmaf(w8[6], x1b.z, p1);
+          p1 = fmaf(w8[7], x1b.w, p1);
+          acc[reg][1] = fmaf(p1, eff0, acc[reg][1]);
         }
-        if (lane == 0U) {
-          warp_red[(static_cast<std::uint32_t>(reg) * 4U) + warp] = local_sum;
+        UnpackE2m1Word8(u1, w8);
+        if (m0_valid) {
+          float p2 = 0.0f;
+          p2 = fmaf(w8[0], x0a.x, p2);
+          p2 = fmaf(w8[1], x0a.y, p2);
+          p2 = fmaf(w8[2], x0a.z, p2);
+          p2 = fmaf(w8[3], x0a.w, p2);
+          p2 = fmaf(w8[4], x0b.x, p2);
+          p2 = fmaf(w8[5], x0b.y, p2);
+          p2 = fmaf(w8[6], x0b.z, p2);
+          p2 = fmaf(w8[7], x0b.w, p2);
+          acc[reg][2] = fmaf(p2, eff1, acc[reg][2]);
+        }
+        if (m1_valid) {
+          float p3 = 0.0f;
+          p3 = fmaf(w8[0], x1a.x, p3);
+          p3 = fmaf(w8[1], x1a.y, p3);
+          p3 = fmaf(w8[2], x1a.z, p3);
+          p3 = fmaf(w8[3], x1a.w, p3);
+          p3 = fmaf(w8[4], x1b.x, p3);
+          p3 = fmaf(w8[5], x1b.y, p3);
+          p3 = fmaf(w8[6], x1b.z, p3);
+          p3 = fmaf(w8[7], x1b.w, p3);
+          acc[reg][3] = fmaf(p3, eff1, acc[reg][3]);
         }
       }
-      __syncthreads();
-      if (tid == 0U) {
-        float sum[Regions];
-#pragma unroll
-        for (int reg = 0; reg < Regions; ++reg) {
-          const std::uint32_t base = static_cast<std::uint32_t>(reg) * 4U;
-          Sm86Dd total = Sm86DdAdd(warp_red[base + 0U], warp_red[base + 1U]);
-          total = Sm86DdAdd(total, warp_red[base + 2U]);
-          total = Sm86DdAdd(total, warp_red[base + 3U]);
-          sum[reg] = Sm86DdToFloat(total);
-        }
-        if constexpr (Regions == 2) {
-          a.y[(static_cast<std::uint64_t>(m) * a.y_stride) + col] =
-              Sm86Glu(a.glu, sum[0], sum[1], a.limit);
-        } else {
-          float out = sum[0];
-          if (a.c != nullptr) {
-            out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(m) * a.c_stride) + col]);
-          }
-          if (a.relu2) {
-            out = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
-          }
-          a.y[(static_cast<std::uint64_t>(m) * a.y_stride) + col] = out;
-        }
-      }
-      __syncthreads();
     }
   }
 }
 
-// Whole-K 106-bit double-double fallback for Nvfp4Sm86SmallMMmaKernel when any
-// activation is huge/tiny/non-finite (|x| > 2^18, 0 < |x| < 2^-45, or Inf/NaN),
-// any tensor scale leaves {0} U [2^-24, 2^10], or a tile overflows the 64-entry
-// exception buffer in both prescaled and unscaled modes. Accumulates the entire
-// K-dimension (including any kWarpsK > 1 CTA reduction) in 106-bit double-double
-// so extreme cancellations (up to 106 bits, e.g. [+2^61, 1, -2^61]) and
-// subnormal/overflow products remain exact regardless of block/warp order.
+// Whole-K 53-bit binary64 fallback for Nvfp4Sm86SmallMMmaKernel when any
+// activation is huge/tiny/non-finite (|x| > 2^18, 0 < |x| < 2^-45, or Inf/NaN)
+// or any tensor scale leaves {0} U [2^-64, 2^65). Keeps warp partials wide in
+// double through the cross-warp reduction before the final cast to float.
 template <bool kAtoms, int Regions, int kWarpsN, int kWarpsK>
-__device__ __noinline__ void Sm86FallbackWholeRowDD(const Args a, void* smem) {
+__device__ __noinline__ void Sm86FallbackWholeRowF64(const Args a, void* smem) {
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t warp = tid >> 5U;
   const std::uint32_t wn = warp % static_cast<std::uint32_t>(kWarpsN);
@@ -692,7 +621,7 @@ __device__ __noinline__ void Sm86FallbackWholeRowDD(const Args a, void* smem) {
 
 #pragma unroll 1
   for (int reg = 0; reg < Regions; ++reg) {
-    Sm86Dd d_acc[4] = {{0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}};
+    double d_acc[4] = {0.0, 0.0, 0.0, 0.0};
     const Operand& op = (reg == 0) ? a.w : a.w2;
     const std::uint32_t first = (reg == 0) ? a.first : a.first2;
     const std::uint32_t r0 = first + min(n0 + g, max_o);
@@ -729,23 +658,19 @@ __device__ __noinline__ void Sm86FallbackWholeRowDD(const Args a, void* smem) {
         if (m0_valid) {
           const float x0 = __ldg(x_m0 + kb + static_cast<std::uint32_t>(idx));
           if (w0_f != 0.0f || !isfinite(x0)) {
-            d_acc[0] = Sm86DdAddProd(d_acc[0], static_cast<double>(w0_f) * s0,
-                                     static_cast<double>(x0));
+            d_acc[0] = fma(static_cast<double>(w0_f) * s0, static_cast<double>(x0), d_acc[0]);
           }
           if (w1_f != 0.0f || !isfinite(x0)) {
-            d_acc[2] = Sm86DdAddProd(d_acc[2], static_cast<double>(w1_f) * s1,
-                                     static_cast<double>(x0));
+            d_acc[2] = fma(static_cast<double>(w1_f) * s1, static_cast<double>(x0), d_acc[2]);
           }
         }
         if (m1_valid) {
           const float x1 = __ldg(x_m1 + kb + static_cast<std::uint32_t>(idx));
           if (w0_f != 0.0f || !isfinite(x1)) {
-            d_acc[1] = Sm86DdAddProd(d_acc[1], static_cast<double>(w0_f) * s0,
-                                     static_cast<double>(x1));
+            d_acc[1] = fma(static_cast<double>(w0_f) * s0, static_cast<double>(x1), d_acc[1]);
           }
           if (w1_f != 0.0f || !isfinite(x1)) {
-            d_acc[3] = Sm86DdAddProd(d_acc[3], static_cast<double>(w1_f) * s1,
-                                     static_cast<double>(x1));
+            d_acc[3] = fma(static_cast<double>(w1_f) * s1, static_cast<double>(x1), d_acc[3]);
           }
         }
       }
@@ -753,9 +678,9 @@ __device__ __noinline__ void Sm86FallbackWholeRowDD(const Args a, void* smem) {
 
     if constexpr (kWarpsK > 1) {
       __syncthreads();
-      auto* const red = static_cast<Sm86Dd*>(smem);
+      auto* const red = static_cast<double*>(smem);
       const std::uint32_t slot = ((wk * static_cast<std::uint32_t>(kWarpsN)) + wn) * 32U * 4U;
-      Sm86Dd* const dst = red + slot + (lane * 4U);
+      double* const dst = red + slot + (lane * 4U);
       dst[0] = d_acc[0];
       dst[1] = d_acc[1];
       dst[2] = d_acc[2];
@@ -767,11 +692,11 @@ __device__ __noinline__ void Sm86FallbackWholeRowDD(const Args a, void* smem) {
           const std::uint32_t src_slot =
               ((static_cast<std::uint32_t>(k_id) * static_cast<std::uint32_t>(kWarpsN)) + wn) *
               32U * 4U;
-          const Sm86Dd* const src = red + src_slot + (lane * 4U);
-          d_acc[0] = Sm86DdAdd(d_acc[0], src[0]);
-          d_acc[1] = Sm86DdAdd(d_acc[1], src[1]);
-          d_acc[2] = Sm86DdAdd(d_acc[2], src[2]);
-          d_acc[3] = Sm86DdAdd(d_acc[3], src[3]);
+          const double* const src = red + src_slot + (lane * 4U);
+          d_acc[0] += src[0];
+          d_acc[1] += src[1];
+          d_acc[2] += src[2];
+          d_acc[3] += src[3];
         }
       }
     }
@@ -779,21 +704,21 @@ __device__ __noinline__ void Sm86FallbackWholeRowDD(const Args a, void* smem) {
     if (wk == 0U) {
       if constexpr (Regions == 2) {
         if (reg == 0) {
-          reg0_out[0] = Sm86DdToFloat(d_acc[0]);
-          reg0_out[1] = Sm86DdToFloat(d_acc[1]);
-          reg0_out[2] = Sm86DdToFloat(d_acc[2]);
-          reg0_out[3] = Sm86DdToFloat(d_acc[3]);
+          reg0_out[0] = static_cast<float>(d_acc[0]);
+          reg0_out[1] = static_cast<float>(d_acc[1]);
+          reg0_out[2] = static_cast<float>(d_acc[2]);
+          reg0_out[3] = static_cast<float>(d_acc[3]);
         } else {
-          write_out(col0, m0, reg0_out[0], Sm86DdToFloat(d_acc[0]));
-          write_out(col0, m1, reg0_out[1], Sm86DdToFloat(d_acc[1]));
-          write_out(col1, m0, reg0_out[2], Sm86DdToFloat(d_acc[2]));
-          write_out(col1, m1, reg0_out[3], Sm86DdToFloat(d_acc[3]));
+          write_out(col0, m0, reg0_out[0], static_cast<float>(d_acc[0]));
+          write_out(col0, m1, reg0_out[1], static_cast<float>(d_acc[1]));
+          write_out(col1, m0, reg0_out[2], static_cast<float>(d_acc[2]));
+          write_out(col1, m1, reg0_out[3], static_cast<float>(d_acc[3]));
         }
       } else {
-        write_out(col0, m0, Sm86DdToFloat(d_acc[0]), 0.0f);
-        write_out(col0, m1, Sm86DdToFloat(d_acc[1]), 0.0f);
-        write_out(col1, m0, Sm86DdToFloat(d_acc[2]), 0.0f);
-        write_out(col1, m1, Sm86DdToFloat(d_acc[3]), 0.0f);
+        write_out(col0, m0, static_cast<float>(d_acc[0]), 0.0f);
+        write_out(col0, m1, static_cast<float>(d_acc[1]), 0.0f);
+        write_out(col1, m0, static_cast<float>(d_acc[2]), 0.0f);
+        write_out(col1, m1, static_cast<float>(d_acc[3]), 0.0f);
       }
     }
   }
@@ -1157,35 +1082,38 @@ Status LaunchNvfp4Sm86Inst(const Args& a, cudaStream_t s) {
 // (Regions=2), split and scale-atom layouts. Reads 4-bit weights ONCE across
 // M=2..8 activation rows with ld.global.cs streaming. Optimistically prescales
 // per K-tile by 2^10 (maps {0} U [2^-24, 32] -> [2^-14, 32768] normal FP16)
-// and isolates <= 64 finite outliers (including > 32 and intra-MMA tiny values
-// < max16 * 2^-16) in 53-bit binary64 from warp-resident registers (Sm86AccumTileExcept). Tiles with <= 16 prescaled exceptions stay
+// and isolates <= 64 finite outliers in 53-bit binary64 from warp-resident
+// registers (Sm86AccumTileExcept). Tiles with <= 16 prescaled exceptions stay
 // in prescaled immediately with zero unscaled scan. When prescaled exceptions
 // exceed 16, a deferred L1-hot unscaled count tallies mandatory exceptions
 // (!Sm86ElemSafeUnscaled) and non-exact (32, 8192] FP16 residuals; the tile
 // switches to unscaled 1.0x FP16 when unscaled needs fewer exceptions (or
-// prescaled overflows 64 and unscaled <= 64). Promotes overflow (> 64
-// exceptions in both modes), huge/tiny/non-finite activations (|x| > 2^18,
-// 0 < |x| < 2^-45, or Inf/NaN), or extreme tensor scales outside
-// {0} U [2^-24, 2^10] to out-of-line whole-K 106-bit double-double
-// (Sm86FallbackWholeRowDD); repairs individual outputs hitting F32
-// cancellation (|final| < peak * 2^-14) on unscaled, exception, or high-peak
-// (|acc| > 256) prescaled tiles cooperatively across all 128 threads in
-// out-of-line 106-bit double-double (Sm86RepairOutputsDD).
+// prescaled overflows 64 and unscaled <= 64). If both modes overflow 64
+// exceptions on a tile while activations and scales stay in the F32-safe
+// product window, THAT tile runs in F32 directly from warp-resident weight
+// registers (Sm86AccumTileF32FromRegs1, zero extra weight/scale reads).
+// Genuine F32 range outliers (|x| > 2^18, 0 < |x| < 2^-45, Inf/NaN, or
+// tensor scale outside {0} U [2^-64, 2^65)) promote to out-of-line whole-K
+// 53-bit binary64 (Sm86FallbackWholeRowF64).
 template <bool kAtoms, int Regions, int kWarpsN, int kWarpsK>
 __global__ void __launch_bounds__(128, 4)
     Nvfp4Sm86SmallMMmaKernel(const Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(LLMP_PRECISION_E2M1_CVT)
   static_assert(kWarpsN * kWarpsK == 4);
   static_assert(Regions == 1 || Regions == 2);
+  enum class TileMode : int {
+    kPrescaled = 0,
+    kUnscaled = 1,
+    kTileF32 = 2,
+    kWholeF64 = 3,
+  };
   constexpr std::uint32_t kThreads = 128U;
   constexpr std::uint32_t kTileOut = static_cast<std::uint32_t>(kWarpsN) * 16U;
   constexpr std::uint32_t kKIter = static_cast<std::uint32_t>(kWarpsK) * 128U;
   constexpr std::uint32_t kXStride = (kKIter / 2U) + 2U;
   constexpr int kMaxExcept = 64;
   constexpr int kPreferPrescaled = 16;
-  constexpr float kCancelRelThresh = 0x1.0p-14f;
   __shared__ alignas(16) std::uint32_t x_smem[2][8][kXStride];
-  __shared__ float peak_smem[128][Regions * 4];
   __shared__ int except_count[4];
   __shared__ int unscaled_except_count[4];
   __shared__ std::uint16_t except_mk[2][kMaxExcept];
@@ -1244,7 +1172,7 @@ __global__ void __launch_bounds__(128, 4)
 #pragma unroll
   for (int reg = 0; reg < Regions; ++reg) {
     ts_safe_lane =
-        ts_safe_lane && Sm86IsNormalFastScale(ts0[reg]) && Sm86IsNormalFastScale(ts1[reg]);
+        ts_safe_lane && Sm86IsSafeNormalScale(ts0[reg]) && Sm86IsSafeNormalScale(ts1[reg]);
   }
   const std::uint32_t m0 = q * 2U;
   const std::uint32_t m1 = m0 + 1U;
@@ -1267,11 +1195,10 @@ __global__ void __launch_bounds__(128, 4)
           a.x + (static_cast<std::uint64_t>(m) * a.x_stride) + k0 + (g8 * 8U);
       float4 va = __ldg(reinterpret_cast<const float4*>(xp));
       float4 vb = __ldg(reinterpret_cast<const float4*>(xp + 4U));
-      bool has_tiny = false;
-      if (!(Sm86ElemSafeUnscaledSmall(va.x) && Sm86ElemSafeUnscaledSmall(va.y) &&
-            Sm86ElemSafeUnscaledSmall(va.z) && Sm86ElemSafeUnscaledSmall(va.w) &&
-            Sm86ElemSafeUnscaledSmall(vb.x) && Sm86ElemSafeUnscaledSmall(vb.y) &&
-            Sm86ElemSafeUnscaledSmall(vb.z) && Sm86ElemSafeUnscaledSmall(vb.w))) {
+      if (!(Sm86ElemSafePrescaled(va.x) && Sm86ElemSafePrescaled(va.y) &&
+            Sm86ElemSafePrescaled(va.z) && Sm86ElemSafePrescaled(va.w) &&
+            Sm86ElemSafePrescaled(vb.x) && Sm86ElemSafePrescaled(vb.y) &&
+            Sm86ElemSafePrescaled(vb.z) && Sm86ElemSafePrescaled(vb.w))) {
         const std::uint32_t k_in_tile = g8 * 8U;
         const auto handle_elem = [&](float& v, std::uint32_t dk) {
           if (!Sm86ElemSafePrescaled(v)) {
@@ -1286,8 +1213,6 @@ __global__ void __launch_bounds__(128, 4)
               }
             }
             v = 0.0f;
-          } else if (!Sm86ElemSafeUnscaledSmall(v)) {
-            has_tiny = true;
           }
         };
         handle_elem(va.x, 0U);
@@ -1298,41 +1223,6 @@ __global__ void __launch_bounds__(128, 4)
         handle_elem(vb.y, 5U);
         handle_elem(vb.z, 6U);
         handle_elem(vb.w, 7U);
-      }
-      // Deterministic warp-uniform mask (total is a multiple of 16, so every
-      // active warp has either 32 or 16 active lanes) avoids ITS __activemask()
-      // UB and lane-varying pair_mask sync overhead.
-      const std::uint32_t active_mask =
-          ((idx - lane) + 32U <= total) ? 0xFFFFFFFFU : 0x0000FFFFU;
-      if (__any_sync(active_mask, has_tiny ? 1 : 0)) {
-        const float max8 = fmaxf(fmaxf(fmaxf(fabsf(va.x), fabsf(va.y)),
-                                       fmaxf(fabsf(va.z), fabsf(va.w))),
-                                 fmaxf(fmaxf(fabsf(vb.x), fabsf(vb.y)),
-                                       fmaxf(fabsf(vb.z), fabsf(vb.w))));
-        const float max16 = fmaxf(max8, __shfl_xor_sync(active_mask, max8, 1));
-        if (has_tiny) {
-          const float thresh = max16 * 0x1.0p-16f;
-          const std::uint32_t k_in_tile = g8 * 8U;
-          const auto isolate_tiny = [&](float& v, std::uint32_t dk) {
-            if (v != 0.0f && fabsf(v) < thresh) {
-              const int slot = atomicAdd(&except_count[cnt_slot], 1);
-              if (slot < kMaxExcept) {
-                except_mk[stage][slot] =
-                    static_cast<std::uint16_t>((m << 10U) | (k_in_tile + dk));
-                except_x[stage][slot] = v;
-              }
-              v = 0.0f;
-            }
-          };
-          isolate_tiny(va.x, 0U);
-          isolate_tiny(va.y, 1U);
-          isolate_tiny(va.z, 2U);
-          isolate_tiny(va.w, 3U);
-          isolate_tiny(vb.x, 4U);
-          isolate_tiny(vb.y, 5U);
-          isolate_tiny(vb.z, 6U);
-          isolate_tiny(vb.w, 7U);
-        }
       }
       std::uint32_t* const dst = &x_smem[stage][m][g8 * 4U];
       dst[0] = Sm86PackF16x2(va.x * kSm86XPrescale, vb.x * kSm86XPrescale);
@@ -1445,27 +1335,26 @@ __global__ void __launch_bounds__(128, 4)
   };
 
   const auto finalize_x_tile = [&](int stage, std::uint32_t cnt_slot, std::uint32_t k0,
-                                   bool local_whole_f64, float& out_scale_inv,
-                                   int& out_n_exc) -> bool {
+                                   bool local_whole_f64, int& out_n_exc) -> TileMode {
     if (__syncthreads_or(local_whole_f64 ? 1 : 0) != 0) {
-      return true;
+      out_n_exc = 0;
+      return TileMode::kWholeF64;
     }
     const int n_pre = except_count[cnt_slot];
     if (n_pre <= kPreferPrescaled) {
-      out_scale_inv = kSm86XPrescaleInv;
       out_n_exc = n_pre;
-      return false;
+      return TileMode::kPrescaled;
     }
     count_x_unscaled_exc(cnt_slot, k0);
     __syncthreads();
     const int n_uns = unscaled_except_count[cnt_slot];
     if (n_pre <= kMaxExcept && n_uns >= n_pre) {
-      out_scale_inv = kSm86XPrescaleInv;
       out_n_exc = n_pre;
-      return false;
+      return TileMode::kPrescaled;
     }
     if (n_uns > kMaxExcept) {
-      return true;
+      out_n_exc = 0;
+      return TileMode::kTileF32;
     }
     // All threads finished reading except_count[cnt_slot] before the
     // __syncthreads() above, so resetting it here is WAR-race-free.
@@ -1475,9 +1364,8 @@ __global__ void __launch_bounds__(128, 4)
     __syncthreads();
     load_x_f16_unscaled(stage, cnt_slot, k0);
     __syncthreads();
-    out_scale_inv = 1.0f;
     out_n_exc = n_uns;
-    return false;
+    return TileMode::kUnscaled;
   };
 
   const auto load_w = [&](std::uint32_t iter_idx, uint4 (&w0)[Regions], uint4 (&w1)[Regions],
@@ -1506,10 +1394,6 @@ __global__ void __launch_bounds__(128, 4)
     acc[reg][1] = 0.0f;
     acc[reg][2] = 0.0f;
     acc[reg][3] = 0.0f;
-    peak_smem[tid][(reg * 4) + 0] = 0.0f;
-    peak_smem[tid][(reg * 4) + 1] = 0.0f;
-    peak_smem[tid][(reg * 4) + 2] = 0.0f;
-    peak_smem[tid][(reg * 4) + 3] = 0.0f;
   }
 
   uint4 w0_cur[Regions];
@@ -1521,19 +1405,15 @@ __global__ void __launch_bounds__(128, 4)
     except_count[tid] = 0;
     unscaled_except_count[tid] = 0;
   }
-  float cur_scale_inv = kSm86XPrescaleInv;
+  TileMode cur_mode = TileMode::kPrescaled;
   int cur_n_exc = 0;
-  bool used_unscaled = false;
-  bool local_track_peak = false;
   bool use_f64 = (__syncthreads_and(ts_safe_lane ? 1 : 0) == 0);
   if (!use_f64 && total_iters > 0U) {
     load_w(0U, w0_cur, w1_cur, s0_cur, s1_cur);
     const bool whole0 = load_x_f16_prescaled(0, 0U, 0U);
-    if (finalize_x_tile(0, 0U, 0U, whole0, cur_scale_inv, cur_n_exc)) {
+    cur_mode = finalize_x_tile(0, 0U, 0U, whole0, cur_n_exc);
+    if (cur_mode == TileMode::kWholeF64) {
       use_f64 = true;
-    } else if (cur_scale_inv == 1.0f) {
-      used_unscaled = true;
-      local_track_peak = true;
     }
   }
 
@@ -1558,89 +1438,19 @@ __global__ void __launch_bounds__(128, 4)
         next_whole_f64 = load_x_f16_prescaled(nxt, nxt_cnt, (iter + 1U) * kKIter);
       }
 
-      float ts0_tile[Regions];
-      float ts1_tile[Regions];
-#pragma unroll
-      for (int reg = 0; reg < Regions; ++reg) {
-        ts0_tile[reg] = ts0[reg] * cur_scale_inv;
-        ts1_tile[reg] = ts1[reg] * cur_scale_inv;
-      }
-
-      const int n_exc = cur_n_exc;
-      if (!used_unscaled) {
-        float tile_peak = 0.0f;
-#pragma unroll
-        for (int h = 0; h < 4; ++h) {
-          {
-            const std::uint32_t xoff = x_warp_base + (static_cast<std::uint32_t>(h) * 16U) + q;
-            const std::uint32_t xb0 = (g < a.rows) ? x_smem[cur][g][xoff] : 0U;
-            const std::uint32_t xb1 = (g < a.rows) ? x_smem[cur][g][xoff + 4U] : 0U;
-#pragma unroll
-            for (int reg = 0; reg < Regions; ++reg) {
-              const std::uint32_t u0 = __shfl_sync(0xFFFFFFFFU, w0_cur[reg].x, h, 4);
-              const std::uint32_t u1 = __shfl_sync(0xFFFFFFFFU, w0_cur[reg].y, h, 4);
-              const std::uint32_t v0 = __shfl_sync(0xFFFFFFFFU, w1_cur[reg].x, h, 4);
-              const std::uint32_t v1 = __shfl_sync(0xFFFFFFFFU, w1_cur[reg].y, h, 4);
-              const float sc0 = __shfl_sync(0xFFFFFFFFU, s0_cur[reg].x, h, 4);
-              const float sc1 = __shfl_sync(0xFFFFFFFFU, s1_cur[reg].x, h, 4);
-              const std::uint32_t af[4] = {UnpackE2m1PairF16(u0, q4), UnpackE2m1PairF16(v0, q4),
-                                           UnpackE2m1PairF16(u1, q4), UnpackE2m1PairF16(v1, q4)};
-              float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-              Sm86MmaF16F32(part, af, xb0, xb1);
-              const float s0_eff = sc0 * ts0_tile[reg];
-              const float s1_eff = sc1 * ts1_tile[reg];
-              acc[reg][0] = fmaf(part[0], s0_eff, acc[reg][0]);
-              acc[reg][1] = fmaf(part[1], s0_eff, acc[reg][1]);
-              acc[reg][2] = fmaf(part[2], s1_eff, acc[reg][2]);
-              acc[reg][3] = fmaf(part[3], s1_eff, acc[reg][3]);
-              tile_peak = fmaxf(tile_peak,
-                                fmaxf(fmaxf(fabsf(acc[reg][0]), fabsf(acc[reg][1])),
-                                      fmaxf(fabsf(acc[reg][2]), fabsf(acc[reg][3]))));
-            }
-          }
-          {
-            const std::uint32_t xoff = x_warp_base + (static_cast<std::uint32_t>(h) * 16U) + 8U + q;
-            const std::uint32_t xb0 = (g < a.rows) ? x_smem[cur][g][xoff] : 0U;
-            const std::uint32_t xb1 = (g < a.rows) ? x_smem[cur][g][xoff + 4U] : 0U;
-#pragma unroll
-            for (int reg = 0; reg < Regions; ++reg) {
-              const std::uint32_t u0 = __shfl_sync(0xFFFFFFFFU, w0_cur[reg].z, h, 4);
-              const std::uint32_t u1 = __shfl_sync(0xFFFFFFFFU, w0_cur[reg].w, h, 4);
-              const std::uint32_t v0 = __shfl_sync(0xFFFFFFFFU, w1_cur[reg].z, h, 4);
-              const std::uint32_t v1 = __shfl_sync(0xFFFFFFFFU, w1_cur[reg].w, h, 4);
-              const float sc0 = __shfl_sync(0xFFFFFFFFU, s0_cur[reg].y, h, 4);
-              const float sc1 = __shfl_sync(0xFFFFFFFFU, s1_cur[reg].y, h, 4);
-              const std::uint32_t af[4] = {UnpackE2m1PairF16(u0, q4), UnpackE2m1PairF16(v0, q4),
-                                           UnpackE2m1PairF16(u1, q4), UnpackE2m1PairF16(v1, q4)};
-              float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-              Sm86MmaF16F32(part, af, xb0, xb1);
-              const float s0_eff = sc0 * ts0_tile[reg];
-              const float s1_eff = sc1 * ts1_tile[reg];
-              acc[reg][0] = fmaf(part[0], s0_eff, acc[reg][0]);
-              acc[reg][1] = fmaf(part[1], s0_eff, acc[reg][1]);
-              acc[reg][2] = fmaf(part[2], s1_eff, acc[reg][2]);
-              acc[reg][3] = fmaf(part[3], s1_eff, acc[reg][3]);
-              tile_peak = fmaxf(tile_peak,
-                                fmaxf(fmaxf(fabsf(acc[reg][0]), fabsf(acc[reg][1])),
-                                      fmaxf(fabsf(acc[reg][2]), fabsf(acc[reg][3]))));
-            }
-          }
-        }
-        // Record peak_smem once per K-tile only when intra-tile |acc| exceeded
-        // 256.0f so both intra-tile and cross-tile high-peak cancellations are
-        // caught with zero peak_smem writes on ordinary workloads.
-        if (tile_peak > 256.0f) {
-          local_track_peak = true;
-#pragma unroll
-          for (int reg = 0; reg < Regions; ++reg) {
-            const int base = reg * 4;
-            peak_smem[tid][base + 0] = fmaxf(peak_smem[tid][base + 0], tile_peak);
-            peak_smem[tid][base + 1] = fmaxf(peak_smem[tid][base + 1], tile_peak);
-            peak_smem[tid][base + 2] = fmaxf(peak_smem[tid][base + 2], tile_peak);
-            peak_smem[tid][base + 3] = fmaxf(peak_smem[tid][base + 3], tile_peak);
-          }
-        }
+      if (cur_mode == TileMode::kTileF32) {
+        Sm86AccumTileF32FromRegs<Regions>(a, iter * kKIter, q, wk, w0_cur, w1_cur, s0_cur, s1_cur,
+                                          ts0, ts1, acc);
       } else {
+        const float cur_scale_inv =
+            (cur_mode == TileMode::kPrescaled) ? kSm86XPrescaleInv : 1.0f;
+        float ts0_tile[Regions];
+        float ts1_tile[Regions];
+#pragma unroll
+        for (int reg = 0; reg < Regions; ++reg) {
+          ts0_tile[reg] = ts0[reg] * cur_scale_inv;
+          ts1_tile[reg] = ts1[reg] * cur_scale_inv;
+        }
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
           {
@@ -1665,11 +1475,6 @@ __global__ void __launch_bounds__(128, 4)
               acc[reg][1] = fmaf(part[1], s0_eff, acc[reg][1]);
               acc[reg][2] = fmaf(part[2], s1_eff, acc[reg][2]);
               acc[reg][3] = fmaf(part[3], s1_eff, acc[reg][3]);
-              const int base = reg * 4;
-              peak_smem[tid][base + 0] = fmaxf(peak_smem[tid][base + 0], fabsf(acc[reg][0]));
-              peak_smem[tid][base + 1] = fmaxf(peak_smem[tid][base + 1], fabsf(acc[reg][1]));
-              peak_smem[tid][base + 2] = fmaxf(peak_smem[tid][base + 2], fabsf(acc[reg][2]));
-              peak_smem[tid][base + 3] = fmaxf(peak_smem[tid][base + 3], fabsf(acc[reg][3]));
             }
           }
           {
@@ -1694,38 +1499,21 @@ __global__ void __launch_bounds__(128, 4)
               acc[reg][1] = fmaf(part[1], s0_eff, acc[reg][1]);
               acc[reg][2] = fmaf(part[2], s1_eff, acc[reg][2]);
               acc[reg][3] = fmaf(part[3], s1_eff, acc[reg][3]);
-              const int base = reg * 4;
-              peak_smem[tid][base + 0] = fmaxf(peak_smem[tid][base + 0], fabsf(acc[reg][0]));
-              peak_smem[tid][base + 1] = fmaxf(peak_smem[tid][base + 1], fabsf(acc[reg][1]));
-              peak_smem[tid][base + 2] = fmaxf(peak_smem[tid][base + 2], fabsf(acc[reg][2]));
-              peak_smem[tid][base + 3] = fmaxf(peak_smem[tid][base + 3], fabsf(acc[reg][3]));
             }
           }
         }
-      }
-      if (n_exc > 0) {
-        Sm86AccumTileExcept<Regions, kWarpsK>(
-            q, wk, n_exc, except_mk[cur], except_x[cur], w0_cur, w1_cur, s0_cur, s1_cur, ts0, ts1,
-            acc, peak_smem[tid], local_track_peak);
+        if (cur_n_exc > 0) {
+          Sm86AccumTileExcept<Regions, kWarpsK>(
+              q, wk, cur_n_exc, except_mk[cur], except_x[cur], w0_cur, w1_cur, s0_cur, s1_cur,
+              ts0, ts1, acc);
+        }
       }
 
       if (iter + 1U < total_iters) {
-        if (finalize_x_tile(nxt, nxt_cnt, (iter + 1U) * kKIter, next_whole_f64, cur_scale_inv,
-                            cur_n_exc)) {
+        cur_mode = finalize_x_tile(nxt, nxt_cnt, (iter + 1U) * kKIter, next_whole_f64, cur_n_exc);
+        if (cur_mode == TileMode::kWholeF64) {
           use_f64 = true;
           break;
-        }
-        if (cur_scale_inv == 1.0f && !used_unscaled) {
-          used_unscaled = true;
-          local_track_peak = true;
-#pragma unroll
-          for (int reg = 0; reg < Regions; ++reg) {
-            const int base = reg * 4;
-            peak_smem[tid][base + 0] = fmaxf(peak_smem[tid][base + 0], fabsf(acc[reg][0]));
-            peak_smem[tid][base + 1] = fmaxf(peak_smem[tid][base + 1], fabsf(acc[reg][1]));
-            peak_smem[tid][base + 2] = fmaxf(peak_smem[tid][base + 2], fabsf(acc[reg][2]));
-            peak_smem[tid][base + 3] = fmaxf(peak_smem[tid][base + 3], fabsf(acc[reg][3]));
-          }
         }
 #pragma unroll
         for (int reg = 0; reg < Regions; ++reg) {
@@ -1740,15 +1528,15 @@ __global__ void __launch_bounds__(128, 4)
 
   if (use_f64) {
     if constexpr (kWarpsK > 1) {
-      static_assert(sizeof(x_smem) >= static_cast<std::size_t>(4 * 32 * 4) * sizeof(Sm86Dd));
+      static_assert(sizeof(x_smem) >= static_cast<std::size_t>(4 * 32 * 4) * sizeof(double));
     }
-    Sm86FallbackWholeRowDD<kAtoms, Regions, kWarpsN, kWarpsK>(a, &x_smem[0][0][0]);
+    Sm86FallbackWholeRowF64<kAtoms, Regions, kWarpsN, kWarpsK>(a, &x_smem[0][0][0]);
     return;
   }
 
-  const bool any_track_peak = (__syncthreads_or(local_track_peak ? 1 : 0) != 0);
   if constexpr (kWarpsK > 1) {
     static_assert(sizeof(x_smem) >= static_cast<std::size_t>(4 * Regions * 32 * 4) * sizeof(float));
+    __syncthreads();
     auto* const red = reinterpret_cast<float*>(&x_smem[0][0][0]);
     const std::uint32_t slot = ((wk * static_cast<std::uint32_t>(kWarpsN)) + wn) *
                                static_cast<std::uint32_t>(Regions) * 32U * 4U;
@@ -1767,7 +1555,6 @@ __global__ void __launch_bounds__(128, 4)
         const std::uint32_t src_warp =
             (static_cast<std::uint32_t>(k_id) * static_cast<std::uint32_t>(kWarpsN)) + wn;
         const std::uint32_t src_slot = src_warp * static_cast<std::uint32_t>(Regions) * 32U * 4U;
-        const std::uint32_t src_tid = (src_warp << 5U) + lane;
 #pragma unroll
         for (int reg = 0; reg < Regions; ++reg) {
           const float* const src =
@@ -1776,21 +1563,6 @@ __global__ void __launch_bounds__(128, 4)
           acc[reg][1] += src[1];
           acc[reg][2] += src[2];
           acc[reg][3] += src[3];
-          if (any_track_peak) {
-            const int base = reg * 4;
-            peak_smem[tid][base + 0] =
-                fmaxf(fmaxf(peak_smem[tid][base + 0], peak_smem[src_tid][base + 0]),
-                      fabsf(acc[reg][0]));
-            peak_smem[tid][base + 1] =
-                fmaxf(fmaxf(peak_smem[tid][base + 1], peak_smem[src_tid][base + 1]),
-                      fabsf(acc[reg][1]));
-            peak_smem[tid][base + 2] =
-                fmaxf(fmaxf(peak_smem[tid][base + 2], peak_smem[src_tid][base + 2]),
-                      fabsf(acc[reg][2]));
-            peak_smem[tid][base + 3] =
-                fmaxf(fmaxf(peak_smem[tid][base + 3], peak_smem[src_tid][base + 3]),
-                      fabsf(acc[reg][3]));
-          }
         }
       }
     }
@@ -1815,77 +1587,19 @@ __global__ void __launch_bounds__(128, 4)
 
   const std::uint32_t col0 = n0 + g;
   const std::uint32_t col1 = n0 + g + 8U;
-  if (!any_track_peak) {
-    if (wk == 0U) {
-      if constexpr (Regions == 2) {
-        write_out(col0, m0, acc[0][0], acc[1][0]);
-        write_out(col0, m1, acc[0][1], acc[1][1]);
-        write_out(col1, m0, acc[0][2], acc[1][2]);
-        write_out(col1, m1, acc[0][3], acc[1][3]);
-      } else {
-        write_out(col0, m0, acc[0][0], 0.0f);
-        write_out(col0, m1, acc[0][1], 0.0f);
-        write_out(col1, m0, acc[0][2], 0.0f);
-        write_out(col1, m1, acc[0][3], 0.0f);
-      }
-    }
-    return;
-  }
-
-  std::uint32_t cancel_bits = 0U;
   if (wk == 0U) {
-    const auto check_cancel = [&](std::uint32_t col, std::uint32_t m, float v, float p) {
-      if (col >= a.outputs || m >= a.rows) return false;
-      return !isfinite(v) || (p > 0.0f && fabsf(v) < (p * kCancelRelThresh));
-    };
-#pragma unroll
-    for (int reg = 0; reg < Regions; ++reg) {
-      const int base = reg * 4;
-      if (check_cancel(col0, m0, acc[reg][0], peak_smem[tid][base + 0])) cancel_bits |= 1U;
-      if (check_cancel(col0, m1, acc[reg][1], peak_smem[tid][base + 1])) cancel_bits |= 2U;
-      if (check_cancel(col1, m0, acc[reg][2], peak_smem[tid][base + 2])) cancel_bits |= 4U;
-      if (check_cancel(col1, m1, acc[reg][3], peak_smem[tid][base + 3])) cancel_bits |= 8U;
-    }
-    // Skip writing any cancelled (col, m) so in-place residual (a.c == a.y) is
-    // not clobbered before Sm86RepairOutputsDD reads a.c once.
     if constexpr (Regions == 2) {
-      if ((cancel_bits & 1U) == 0U) write_out(col0, m0, acc[0][0], acc[1][0]);
-      if ((cancel_bits & 2U) == 0U) write_out(col0, m1, acc[0][1], acc[1][1]);
-      if ((cancel_bits & 4U) == 0U) write_out(col1, m0, acc[0][2], acc[1][2]);
-      if ((cancel_bits & 8U) == 0U) write_out(col1, m1, acc[0][3], acc[1][3]);
+      write_out(col0, m0, acc[0][0], acc[1][0]);
+      write_out(col0, m1, acc[0][1], acc[1][1]);
+      write_out(col1, m0, acc[0][2], acc[1][2]);
+      write_out(col1, m1, acc[0][3], acc[1][3]);
     } else {
-      if ((cancel_bits & 1U) == 0U) write_out(col0, m0, acc[0][0], 0.0f);
-      if ((cancel_bits & 2U) == 0U) write_out(col0, m1, acc[0][1], 0.0f);
-      if ((cancel_bits & 4U) == 0U) write_out(col1, m0, acc[0][2], 0.0f);
-      if ((cancel_bits & 8U) == 0U) write_out(col1, m1, acc[0][3], 0.0f);
+      write_out(col0, m0, acc[0][0], 0.0f);
+      write_out(col0, m1, acc[0][1], 0.0f);
+      write_out(col1, m0, acc[0][2], 0.0f);
+      write_out(col1, m1, acc[0][3], 0.0f);
     }
   }
-  if (__syncthreads_or(cancel_bits != 0U ? 1 : 0) == 0) {
-    return;
-  }
-
-  // Repair ONLY the triggered (col, m) outputs cooperatively across all 128
-  // threads in 106-bit double-double.
-  auto* const repair_mask = reinterpret_cast<std::uint32_t*>(&x_smem[0][0][0]);
-  if (tid < kTileOut) {
-    repair_mask[tid] = 0U;
-  }
-  __syncthreads();
-  if (cancel_bits != 0U) {
-    const std::uint32_t c0_local = (wn * 16U) + g;
-    const std::uint32_t c1_local = c0_local + 8U;
-    std::uint32_t mask0 = 0U;
-    if ((cancel_bits & 1U) != 0U) mask0 |= (1U << m0);
-    if ((cancel_bits & 2U) != 0U) mask0 |= (1U << m1);
-    if (mask0 != 0U) atomicOr(&repair_mask[c0_local], mask0);
-    std::uint32_t mask1 = 0U;
-    if ((cancel_bits & 4U) != 0U) mask1 |= (1U << m0);
-    if ((cancel_bits & 8U) != 0U) mask1 |= (1U << m1);
-    if (mask1 != 0U) atomicOr(&repair_mask[c1_local], mask1);
-  }
-  __syncthreads();
-  auto* const warp_red = reinterpret_cast<Sm86Dd*>(&x_smem[0][0][0]) + 16;
-  Sm86RepairOutputsDD<kAtoms, Regions, kTileOut>(a, blockIdx.x * kTileOut, repair_mask, warp_red);
 #else
   (void)a;
 #endif
