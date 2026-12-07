@@ -1017,13 +1017,16 @@ Status LaunchNvfp4Sm86Inst(const Args& a, cudaStream_t s) {
 // M=2..8 activation rows with ld.global.cs streaming. Optimistically prescales
 // per K-tile by 2^10 (maps {0} U [2^-24, 32] -> [2^-14, 32768] normal FP16)
 // and isolates <= 64 finite outliers (including > 32) in double-float from
-// warp-resident registers (Sm86AccumTileExcept). Only if prescaled exceptions
-// exceed 64 does it switch the tile to unscaled 1.0x normal FP16 ({0} U
-// [2^-14, 8192], plus bonus F32-FP16 residuals for non-exact (32, 8192] values
-// while slots remain). Promotes overflow (> 64 exceptions in both modes),
-// huge/tiny/non-finite activations (|x| > 2^18, 0 < |x| < 2^-45, or Inf/NaN),
-// or extreme tensor scales outside [2^-64, 2^65) to whole-K FP64
-// (Sm86FallbackWholeRowF64).
+// warp-resident registers (Sm86AccumTileExcept). Tiles with <= 16 prescaled
+// exceptions stay in prescaled immediately with zero unscaled scan. When
+// prescaled exceptions exceed 16, a deferred L1-hot unscaled count tallies both
+// mandatory exceptions (!Sm86ElemSafeUnscaled) and non-exact (32, 8192] FP16
+// residuals; the tile switches to unscaled 1.0x FP16 when unscaled needs fewer
+// exceptions (or prescaled overflows 64 and unscaled <= 64). Promotes overflow
+// (> 64 exceptions in both modes), huge/tiny/non-finite activations (|x| > 2^18,
+// 0 < |x| < 2^-45, or Inf/NaN), extreme tensor scales outside [2^-64, 2^65), or
+// catastrophic F32 accumulator cancellation (|final| < peak * 2^-20) to whole-K
+// FP64 (Sm86FallbackWholeRowF64).
 template <bool kAtoms, int Regions, int kWarpsN, int kWarpsK>
 __global__ void __launch_bounds__(128, 4)
     Nvfp4Sm86SmallMMmaKernel(const Args a) {
@@ -1035,6 +1038,8 @@ __global__ void __launch_bounds__(128, 4)
   constexpr std::uint32_t kKIter = static_cast<std::uint32_t>(kWarpsK) * 128U;
   constexpr std::uint32_t kXStride = (kKIter / 2U) + 2U;
   constexpr int kMaxExcept = 64;
+  constexpr int kPreferPrescaled = 16;
+  constexpr float kCancelRelThresh = 0x1.0p-20f;
   __shared__ alignas(8) std::uint32_t x_smem[2][8][kXStride];
   __shared__ int except_count[4];
   __shared__ int unscaled_except_count[4];
@@ -1102,15 +1107,13 @@ __global__ void __launch_bounds__(128, 4)
   // Optimistic prescaled loader: prescales {0} U [2^-24, 32] by 2^10 into
   // strictly normal FP16 ([2^-14, 32768]) in (q, q+4) order. All finite
   // outliers outside {0} U [2^-24, 32] (including (32, 2^18]) are isolated in
-  // except_mk/except_x; simultaneously counts elements outside unscaled
-  // {0} U [2^-14, 8192] into unscaled_except_count so finalize_x_tile only
-  // switches to unscaled when prescaled overflows kMaxExcept and unscaled fits.
+  // except_mk/except_x. Ordinary tiles (n_pre <= kPreferPrescaled) pay zero
+  // unscaled-exception counting overhead.
   const auto load_x_f16_prescaled = [&](int stage, std::uint32_t cnt_slot,
                                         std::uint32_t k0) -> bool {
     constexpr std::uint32_t kGroups8 = kKIter / 8U;
     const std::uint32_t total = a.rows * kGroups8;
     bool local_whole_f64 = false;
-    int local_unscaled_exc = 0;
     for (std::uint32_t idx = tid; idx < total; idx += kThreads) {
       const std::uint32_t m = idx / kGroups8;
       const std::uint32_t g8 = idx - (m * kGroups8);
@@ -1118,14 +1121,6 @@ __global__ void __launch_bounds__(128, 4)
           a.x + (static_cast<std::uint64_t>(m) * a.x_stride) + k0 + (g8 * 8U);
       float4 va = __ldg(reinterpret_cast<const float4*>(xp));
       float4 vb = __ldg(reinterpret_cast<const float4*>(xp + 4U));
-      local_unscaled_exc += static_cast<int>(!Sm86ElemSafeUnscaled(va.x)) +
-                            static_cast<int>(!Sm86ElemSafeUnscaled(va.y)) +
-                            static_cast<int>(!Sm86ElemSafeUnscaled(va.z)) +
-                            static_cast<int>(!Sm86ElemSafeUnscaled(va.w)) +
-                            static_cast<int>(!Sm86ElemSafeUnscaled(vb.x)) +
-                            static_cast<int>(!Sm86ElemSafeUnscaled(vb.y)) +
-                            static_cast<int>(!Sm86ElemSafeUnscaled(vb.z)) +
-                            static_cast<int>(!Sm86ElemSafeUnscaled(vb.w));
       if (!(Sm86ElemSafePrescaled(va.x) && Sm86ElemSafePrescaled(va.y) &&
             Sm86ElemSafePrescaled(va.z) && Sm86ElemSafePrescaled(va.w) &&
             Sm86ElemSafePrescaled(vb.x) && Sm86ElemSafePrescaled(vb.y) &&
@@ -1161,6 +1156,33 @@ __global__ void __launch_bounds__(128, 4)
       dst[2] = Sm86PackF16x2(va.z * kSm86XPrescale, vb.z * kSm86XPrescale);
       dst[3] = Sm86PackF16x2(va.w * kSm86XPrescale, vb.w * kSm86XPrescale);
     }
+    return local_whole_f64;
+  };
+
+  // Deferred L1-hot count of total unscaled exceptions (both mandatory
+  // !Sm86ElemSafeUnscaled elements AND non-exact (32, 8192] FP16 residuals).
+  // Runs only when prescaled exceptions exceed kPreferPrescaled.
+  const auto count_x_unscaled_exc = [&](std::uint32_t cnt_slot, std::uint32_t k0) {
+    constexpr std::uint32_t kGroups8 = kKIter / 8U;
+    const std::uint32_t total = a.rows * kGroups8;
+    int local_unscaled_exc = 0;
+    const auto is_unscaled_exc = [](float v) -> int {
+      if (Sm86ElemSafeUnscaledSmall(v)) return 0;
+      if (!Sm86ElemSafeUnscaled(v)) return 1;
+      return (v != __half2float(__float2half(v))) ? 1 : 0;
+    };
+    for (std::uint32_t idx = tid; idx < total; idx += kThreads) {
+      const std::uint32_t m = idx / kGroups8;
+      const std::uint32_t g8 = idx - (m * kGroups8);
+      const float* const xp =
+          a.x + (static_cast<std::uint64_t>(m) * a.x_stride) + k0 + (g8 * 8U);
+      const float4 va = __ldg(reinterpret_cast<const float4*>(xp));
+      const float4 vb = __ldg(reinterpret_cast<const float4*>(xp + 4U));
+      local_unscaled_exc += is_unscaled_exc(va.x) + is_unscaled_exc(va.y) +
+                            is_unscaled_exc(va.z) + is_unscaled_exc(va.w) +
+                            is_unscaled_exc(vb.x) + is_unscaled_exc(vb.y) +
+                            is_unscaled_exc(vb.z) + is_unscaled_exc(vb.w);
+    }
     if (__any_sync(0xFFFFFFFFU, local_unscaled_exc != 0)) {
       int sum = local_unscaled_exc;
 #pragma unroll
@@ -1171,14 +1193,13 @@ __global__ void __launch_bounds__(128, 4)
         atomicAdd(&unscaled_except_count[cnt_slot], sum);
       }
     }
-    return local_whole_f64;
   };
 
-  // Unscaled 1.0x re-pack (L1-hot) when prescaled overflows kMaxExcept and
-  // unscaled fits (unscaled_except_count <= kMaxExcept). Mandatory exceptions
-  // (!Sm86ElemSafeUnscaled) fill slots [0, mandatory); non-exact values in
-  // (32, 8192] pack their FP16 rounded value h and record their F32 residual
-  // (v - h) in bonus slots [mandatory, kMaxExcept) without overflowing to FP64.
+  // Unscaled 1.0x re-pack (L1-hot) when unscaled has <= kMaxExcept total
+  // exceptions (mandatory !Sm86ElemSafeUnscaled + non-exact (32, 8192]
+  // residuals) and either prescaled overflowed or unscaled has fewer exceptions
+  // than prescaled. Every mandatory exception and non-exact residual is
+  // guaranteed to fit in [0, n_uns) <= kMaxExcept without dropping any term.
   const auto load_x_f16_unscaled = [&](int stage, std::uint32_t cnt_slot, std::uint32_t k0) {
     constexpr std::uint32_t kGroups8 = kKIter / 8U;
     const std::uint32_t total = a.rows * kGroups8;
@@ -1207,7 +1228,7 @@ __global__ void __launch_bounds__(128, 4)
             const float h = __half2float(__float2half(v));
             const float err = v - h;
             if (err != 0.0f) {
-              const int slot = atomicAdd(&unscaled_except_count[cnt_slot], 1);
+              const int slot = atomicAdd(&except_count[cnt_slot], 1);
               if (slot < kMaxExcept) {
                 except_mk[stage][slot] =
                     static_cast<std::uint16_t>((m << 10U) | (k_in_tile + dk));
@@ -1241,14 +1262,24 @@ __global__ void __launch_bounds__(128, 4)
       return true;
     }
     const int n_pre = except_count[cnt_slot];
-    if (n_pre <= kMaxExcept) {
+    if (n_pre <= kPreferPrescaled) {
       out_scale_inv = kSm86XPrescaleInv;
       out_n_exc = n_pre;
       return false;
     }
-    if (unscaled_except_count[cnt_slot] > kMaxExcept) {
+    count_x_unscaled_exc(cnt_slot, k0);
+    __syncthreads();
+    const int n_uns = unscaled_except_count[cnt_slot];
+    if (n_pre <= kMaxExcept && n_uns >= n_pre) {
+      out_scale_inv = kSm86XPrescaleInv;
+      out_n_exc = n_pre;
+      return false;
+    }
+    if (n_uns > kMaxExcept) {
       return true;
     }
+    // All threads finished reading except_count[cnt_slot] before the
+    // __syncthreads() above, so resetting it here is WAR-race-free.
     if (tid == 0U) {
       except_count[cnt_slot] = 0;
     }
@@ -1256,7 +1287,7 @@ __global__ void __launch_bounds__(128, 4)
     load_x_f16_unscaled(stage, cnt_slot, k0);
     __syncthreads();
     out_scale_inv = 1.0f;
-    out_n_exc = min(unscaled_except_count[cnt_slot], kMaxExcept);
+    out_n_exc = n_uns;
     return false;
   };
 
@@ -1280,12 +1311,17 @@ __global__ void __launch_bounds__(128, 4)
   };
 
   float acc[Regions][4];
+  float peak_acc[Regions][4];
 #pragma unroll
   for (int reg = 0; reg < Regions; ++reg) {
     acc[reg][0] = 0.0f;
     acc[reg][1] = 0.0f;
     acc[reg][2] = 0.0f;
     acc[reg][3] = 0.0f;
+    peak_acc[reg][0] = 0.0f;
+    peak_acc[reg][1] = 0.0f;
+    peak_acc[reg][2] = 0.0f;
+    peak_acc[reg][3] = 0.0f;
   }
 
   uint4 w0_cur[Regions];
@@ -1362,6 +1398,10 @@ __global__ void __launch_bounds__(128, 4)
             acc[reg][1] = fmaf(part[1], s0_eff, acc[reg][1]);
             acc[reg][2] = fmaf(part[2], s1_eff, acc[reg][2]);
             acc[reg][3] = fmaf(part[3], s1_eff, acc[reg][3]);
+            peak_acc[reg][0] = fmaxf(peak_acc[reg][0], fabsf(acc[reg][0]));
+            peak_acc[reg][1] = fmaxf(peak_acc[reg][1], fabsf(acc[reg][1]));
+            peak_acc[reg][2] = fmaxf(peak_acc[reg][2], fabsf(acc[reg][2]));
+            peak_acc[reg][3] = fmaxf(peak_acc[reg][3], fabsf(acc[reg][3]));
           }
         }
         {
@@ -1386,6 +1426,10 @@ __global__ void __launch_bounds__(128, 4)
             acc[reg][1] = fmaf(part[1], s0_eff, acc[reg][1]);
             acc[reg][2] = fmaf(part[2], s1_eff, acc[reg][2]);
             acc[reg][3] = fmaf(part[3], s1_eff, acc[reg][3]);
+            peak_acc[reg][0] = fmaxf(peak_acc[reg][0], fabsf(acc[reg][0]));
+            peak_acc[reg][1] = fmaxf(peak_acc[reg][1], fabsf(acc[reg][1]));
+            peak_acc[reg][2] = fmaxf(peak_acc[reg][2], fabsf(acc[reg][2]));
+            peak_acc[reg][3] = fmaxf(peak_acc[reg][3], fabsf(acc[reg][3]));
           }
         }
       }
@@ -1393,6 +1437,13 @@ __global__ void __launch_bounds__(128, 4)
         Sm86AccumTileExcept<Regions, kWarpsK>(
             q, wk, n_exc, except_mk[cur], except_x[cur], w0_cur, w1_cur, s0_cur, s1_cur, ts0, ts1,
             acc);
+#pragma unroll
+        for (int reg = 0; reg < Regions; ++reg) {
+          peak_acc[reg][0] = fmaxf(peak_acc[reg][0], fabsf(acc[reg][0]));
+          peak_acc[reg][1] = fmaxf(peak_acc[reg][1], fabsf(acc[reg][1]));
+          peak_acc[reg][2] = fmaxf(peak_acc[reg][2], fabsf(acc[reg][2]));
+          peak_acc[reg][3] = fmaxf(peak_acc[reg][3], fabsf(acc[reg][3]));
+        }
       }
 
       if (iter + 1U < total_iters) {
@@ -1416,36 +1467,70 @@ __global__ void __launch_bounds__(128, 4)
     Sm86FallbackWholeRowF64<kAtoms, Regions, kWarpsN, kWarpsK>(a, &x_smem[0][0][0]);
     return;
   } else if constexpr (kWarpsK > 1) {
+    static_assert(sizeof(x_smem) >= static_cast<std::size_t>(4 * Regions * 32 * 8) * sizeof(float));
     __syncthreads();
     auto* const red = reinterpret_cast<float*>(&x_smem[0][0][0]);
     const std::uint32_t slot = ((wk * static_cast<std::uint32_t>(kWarpsN)) + wn) *
-                               static_cast<std::uint32_t>(Regions) * 32U * 4U;
+                               static_cast<std::uint32_t>(Regions) * 32U * 8U;
 #pragma unroll
     for (int reg = 0; reg < Regions; ++reg) {
-      float* const dst = red + slot + (static_cast<std::uint32_t>(reg) * 128U) + (lane * 4U);
+      float* const dst = red + slot + (static_cast<std::uint32_t>(reg) * 256U) + (lane * 8U);
       dst[0] = acc[reg][0];
       dst[1] = acc[reg][1];
       dst[2] = acc[reg][2];
       dst[3] = acc[reg][3];
+      dst[4] = peak_acc[reg][0];
+      dst[5] = peak_acc[reg][1];
+      dst[6] = peak_acc[reg][2];
+      dst[7] = peak_acc[reg][3];
     }
     __syncthreads();
-    if (wk != 0U) return;
+    if (wk == 0U) {
 #pragma unroll
-    for (int k_id = 1; k_id < kWarpsK; ++k_id) {
-      const std::uint32_t src_slot = ((static_cast<std::uint32_t>(k_id) *
-                                       static_cast<std::uint32_t>(kWarpsN)) +
-                                      wn) *
-                                     static_cast<std::uint32_t>(Regions) * 32U * 4U;
+      for (int k_id = 1; k_id < kWarpsK; ++k_id) {
+        const std::uint32_t src_slot = ((static_cast<std::uint32_t>(k_id) *
+                                         static_cast<std::uint32_t>(kWarpsN)) +
+                                        wn) *
+                                       static_cast<std::uint32_t>(Regions) * 32U * 8U;
 #pragma unroll
-      for (int reg = 0; reg < Regions; ++reg) {
-        const float* const src =
-            red + src_slot + (static_cast<std::uint32_t>(reg) * 128U) + (lane * 4U);
-        acc[reg][0] += src[0];
-        acc[reg][1] += src[1];
-        acc[reg][2] += src[2];
-        acc[reg][3] += src[3];
+        for (int reg = 0; reg < Regions; ++reg) {
+          const float* const src =
+              red + src_slot + (static_cast<std::uint32_t>(reg) * 256U) + (lane * 8U);
+          acc[reg][0] += src[0];
+          acc[reg][1] += src[1];
+          acc[reg][2] += src[2];
+          acc[reg][3] += src[3];
+          peak_acc[reg][0] = fmaxf(fmaxf(peak_acc[reg][0], src[4]), fabsf(acc[reg][0]));
+          peak_acc[reg][1] = fmaxf(fmaxf(peak_acc[reg][1], src[5]), fabsf(acc[reg][1]));
+          peak_acc[reg][2] = fmaxf(fmaxf(peak_acc[reg][2], src[6]), fabsf(acc[reg][2]));
+          peak_acc[reg][3] = fmaxf(fmaxf(peak_acc[reg][3], src[7]), fabsf(acc[reg][3]));
+        }
       }
     }
+  }
+
+  const std::uint32_t col0 = n0 + g;
+  const std::uint32_t col1 = n0 + g + 8U;
+  bool cancel_lane = false;
+  if (wk == 0U) {
+    const auto check_cancel = [&](std::uint32_t col, std::uint32_t m, float v, float p) {
+      if (col >= a.outputs || m >= a.rows) return false;
+      return !isfinite(v) || (p > 0.0f && fabsf(v) < (p * kCancelRelThresh));
+    };
+#pragma unroll
+    for (int reg = 0; reg < Regions; ++reg) {
+      cancel_lane = cancel_lane || check_cancel(col0, m0, acc[reg][0], peak_acc[reg][0]) ||
+                    check_cancel(col0, m1, acc[reg][1], peak_acc[reg][1]) ||
+                    check_cancel(col1, m0, acc[reg][2], peak_acc[reg][2]) ||
+                    check_cancel(col1, m1, acc[reg][3], peak_acc[reg][3]);
+    }
+  }
+  if (__syncthreads_or(cancel_lane ? 1 : 0) != 0) {
+    Sm86FallbackWholeRowF64<kAtoms, Regions, kWarpsN, kWarpsK>(a, &x_smem[0][0][0]);
+    return;
+  }
+  if constexpr (kWarpsK > 1) {
+    if (wk != 0U) return;
   }
 
   const auto write_out = [&](std::uint32_t col, std::uint32_t m, float v0, float v1_glu) {
@@ -1465,8 +1550,6 @@ __global__ void __launch_bounds__(128, 4)
     }
   };
 
-  const std::uint32_t col0 = n0 + g;
-  const std::uint32_t col1 = n0 + g + 8U;
   if constexpr (Regions == 2) {
     write_out(col0, m0, acc[0][0], acc[1][0]);
     write_out(col0, m1, acc[0][1], acc[1][1]);
