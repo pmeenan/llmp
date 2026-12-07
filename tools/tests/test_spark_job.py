@@ -117,6 +117,21 @@ class SparkJobTest(unittest.TestCase):
         result = self.run_tool("wait", name, "--timeout", str(timeout), timeout=timeout + 30)
         return result, time.monotonic() - began
 
+    def test_help_and_no_args_include_best_practices(self):
+        no_args = self.run_tool()
+        self.assertEqual(no_args.returncode, 2)
+        top_help = self.run_tool("--help")
+        self.assertEqual(top_help.returncode, 0)
+        self.assertEqual(no_args.stdout, top_help.stdout)
+        for phrase in ("admission classes", "best practices:", "Job naming (--name):",
+                       "--keep-cache", "--owner", "~/.local/bin/spark-job wait"):
+            self.assertIn(phrase, top_help.stdout)
+        start_help = self.run_tool("start", "--help")
+        self.assertEqual(start_help.returncode, 0)
+        for phrase in ("overlap protection", "start exit codes:", "best practices:",
+                       "--gpu --keep-cache", "trailing digits"):
+            self.assertIn(phrase, start_help.stdout)
+
     def test_normal_exit(self):
         self.start("ok", "--", "bash", "-c", "echo hello; echo oops >&2")
         result, _ = self.wait("ok")
@@ -1354,6 +1369,27 @@ class SparkJobTest(unittest.TestCase):
         self.start("gate2", "--gpu", "--owner", "d3ai", "--", "true")
         for name in ("other", "anon", "build", "gate2", "tree1", "tree3"):
             self.assertEqual(self.wait(name)[0].returncode, 0, name)
+
+    def test_fixed_name_overlap_guard_and_no_wait_preserve_finished_record(self):
+        # First finish a run of `prod-batch`, then hold the host so a refused `--no-wait`
+        # replacement must leave the finished record intact and a waiting `prod-batch`
+        # re-submitted with the same `--name` and `--owner` exits 1 (active name), not 4.
+        self.start("prod-batch", "--", "bash", "-c", "echo first-run")
+        self.assertEqual(self.wait("prod-batch")[0].returncode, 0)
+        release = self.hold_memory()
+        no_wait = self.run_tool("start", "--name", "prod-batch", "--owner", "prod-batch",
+                                "--gpu", "--no-wait", "--", "true")
+        self.assertEqual(no_wait.returncode, 1, no_wait.stderr)
+        self.assertEqual(self.state("prod-batch")["state"], "done")
+        self.assertIn("first-run", pathlib.Path(self.state("prod-batch")["log"]).read_text())
+        self.start("prod-batch", "--owner", "prod-batch", "--gpu", "--", "true")
+        self.wait_for(lambda: self.state("prod-batch").get("gpu_waiting"))
+        overlap = self.run_tool("start", "--name", "prod-batch", "--owner", "prod-batch",
+                                "--gpu", "--", "true")
+        self.assertEqual(overlap.returncode, 1, overlap.stderr)
+        self.assertIn("pick another name or kill it", overlap.stderr)
+        release.touch()
+        self.assertEqual(self.wait("prod-batch")[0].returncode, 0)
 
     def test_functional_steps_run_in_a_memory_scope_and_see_their_declaration(self):
         self.start("model", "--gpu-functional", "--mem", "2G", "--", "bash", "-c", "echo mem=$LLMP_JOB_MEM")

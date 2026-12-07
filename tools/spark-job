@@ -1842,6 +1842,12 @@ def cmd_start(args: argparse.Namespace) -> int:
     root.mkdir(parents=True, exist_ok=True)
     with open(root / ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # two starts of one name cannot both pass the check
+        if job_dir.exists():
+            info = job_state(job_dir)
+            if info["state"] in ("starting", "running", "remote") or info.get("orphans"):
+                print(f"spark-job: {args.name!r} is {describe(info)}; pick another name or kill it",
+                      file=sys.stderr)
+                return 1
         if cls in ("exclusive", "functional") and owner:
             # One waiting --gpu or --gpu-functional ticket per owner per host
             # (docs/workflow.md): a pre-queued batch would hold every later build behind it.
@@ -1871,13 +1877,6 @@ def cmd_start(args: argparse.Namespace) -> int:
                 return QUEUE_EXIT
         # Expected length and cores from earlier runs of its kind (the record it replaces included).
         guess = estimate(root, args.name, cls, args.timeout)
-        if job_dir.exists():
-            info = job_state(job_dir)
-            if info["state"] in ("starting", "running", "remote") or info.get("orphans"):
-                print(f"spark-job: {args.name!r} is {describe(info)}; pick another name or kill it",
-                      file=sys.stderr)
-                return 1
-            shutil.rmtree(job_dir)  # a finished or lost job of that name is replaced
         admission = None
         # The job's place in the admission queue, taken now, under the lock: arrival order.
         ticket = next_ticket(root) if cls else None
@@ -1892,6 +1891,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                 print(f"spark-job: {what} {blockers(root, args.name, admission.ahead, admission.memory, admission.no_backfill)}; "
                       "not started (--no-wait)", file=sys.stderr)
                 return 1
+        if job_dir.exists():
+            shutil.rmtree(job_dir)  # a finished or lost job of that name is replaced
         job_dir.mkdir()
         log = job_dir / "log"
         # Steps run with the caller's umask, never looser than 022, so that what a step creates
@@ -2792,12 +2793,96 @@ def cmd_busy(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- main
 
+TOP_EPILOG = f"""\
+admission classes (pass one to `start` for any CPU or GPU workload):
+  --gpu             exclusive: runs alone on this Spark. Drops the OS page cache first for
+                    cold-cache timing/benchmarks; add --keep-cache for batch or production
+                    GPU runs to keep warm model weights and build caches resident while
+                    avoiding unified-memory contention.
+  --gpu-functional  non-timing GPU work: coexists with --shared and other functional jobs
+                    while unified memory fits (one 128 GB CPU+GPU pool), never beside --gpu.
+                    Omit --mem to auto-reserve {MEM_FACTOR:g}x recorded peak ({FUNCTIONAL_MEM_DEFAULT // GIB}G first run,
+                    unenforced); pass --mem SIZE if first-run peak > {FUNCTIONAL_MEM_DEFAULT // GIB}G or to enforce systemd MemoryMax=SIZE.
+  --shared          builds, lint, staging/copies, and CPU/light tests: up to
+                    $LLMP_JOBS_SHARED (default {SHARED_DEFAULT}) within the CPU core budget ({SHARED_MEM_DEFAULT // GIB}G default
+                    reservation), never beside --gpu.
+
+best practices:
+  Job naming (--name):
+    * Fixed name for recurring/cron jobs (e.g. --name prod-batch): built-in overlap guard
+      (`start` exits 1 if a previous run is still waiting, running, or has live orphans)
+      and self-cleaning (replaces the finished job dir while keeping .history.jsonl stats).
+    * Prefix + trailing digits for distinct runs (e.g. gate-1, gate-2, batch-2026120718):
+      keeps separate job dirs/logs while sharing one history key (trailing digits stripped)
+      for expected-runtime backfill and --mem defaults; prune old dirs with `spark-job gc`.
+  Timeouts and ownership (--timeout, --owner):
+    * Always pass a realistic --timeout SECONDS (counted from admission, never queue wait;
+      use --queue-timeout to bound waiting). Unbounded jobs block backfill behind waiting
+      work; realistic timeouts let short jobs backfill ahead of queued work.
+    * Pass --owner NAME explicitly over SSH ($LLMP_JOB_OWNER does not cross ssh). Each owner
+      may have at most 1 waiting --gpu/--gpu-functional job (rc {OWNER_EXIT}) and {QUEUE_CAP} waiting jobs per
+      owner+cwd (rc {QUEUE_EXIT}); fold back-to-back GPU steps into `--steps FILE --stop-on-fail`.
+  Remote SSH and detached I/O:
+    * Invoke via ~/.local/bin/spark-job (non-login ssh omits ~/.local/bin from PATH).
+    * `start` detaches in a new session (stdin=/dev/null; stdout/stderr go to
+      ~/.local/share/llmp/jobs/<name>/log) and survives transient SSH drops. Block with
+      `spark-job wait <name>` (rc 0 on done; prints log tail on failure), stream live output
+      with `spark-job tail -f <name>` (`-n N` for more context), or cancel with `spark-job kill <name>`.
+  Keep transfers and daemons out of --gpu:
+    * scp/rsync inputs before `start` (or stage in a --shared job) and fetch outputs after
+      `wait` so network transfers or builds never hold the exclusive GPU lock.
+    * Load and exit per job: leave no persistent GPU daemons after exit (`busy` flags
+      unattributed nvidia-smi processes with rc {BUSY_EXIT}), and use `docker run --rm` so normal
+      exits clean up (timed-out/killed jobs force-remove their labeled containers).
+
+example (remote SSH batch or exclusive GPU job):
+  ssh spark-b '~/.local/bin/spark-job start \\
+      --name prod-batch --owner prod-batch --gpu --keep-cache --timeout 1800 \\
+      -- /path/to/cmd arg1 arg2 \\
+    && ~/.local/bin/spark-job wait prod-batch'
+
+more detail:
+  spark-job start --help              all submission flags and `start` exit codes
+  head -n 250 ~/.local/bin/spark-job  scheduler, backfill, timing-window & memory internals
+"""
+
+START_EPILOG = f"""\
+start exit codes:
+  0  job started (or queued for admission under its supervisor)
+  1  refused: --name is active/has live orphans, --no-wait busy, or invalid --name/command/flag constraint
+  2  argparse usage error (unknown flag, missing --name, or non-numeric float/int argument)
+  {OWNER_EXIT}  --owner already has a waiting --gpu or --gpu-functional job on this host
+  {QUEUE_EXIT}  --owner (if set) and working directory (-C/cwd) already have {QUEUE_CAP} waiting jobs on this host
+
+best practices:
+  * Naming: reuse a fixed --name (e.g. prod-batch) for recurring jobs to prevent overlapping
+    runs (rc 1) and auto-replace finished dirs; use a consistent prefix + trailing digits
+    (e.g. run-1, run-2) when you want separate logs that still share runtime/memory history.
+  * Exclusive non-benchmark GPU work (e.g. hourly AI batch): pass `--gpu --keep-cache` so the
+    job gets the full Spark without flushing warm model weights or build page caches.
+  * Coexisting GPU work: pass `--gpu-functional` (omitting --mem lets spark-job reserve {MEM_FACTOR:g}x
+    the recorded peak without enforcing a hard systemd MemoryMax kill cap).
+  * Stage/copy inputs and compile before `start --gpu` (e.g. over scp/rsync or in a `--shared`
+    job), always pass a finite `--timeout` and explicit `--owner` over SSH, and block with
+    `~/.local/bin/spark-job wait <name>` (`stdin` is /dev/null; logs go to jobs/<name>/log).
+"""
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="spark-job", description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(prog="spark-job", description=__doc__.split("\n")[0],
+                                     epilog=TOP_EPILOG,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True,
                                 metavar="{start,status,wait,tail,kill,gc,busy,report}")
-    p = sub.add_parser("start", help="run CMD (or a queue of steps) detached under a supervisor")
-    p.add_argument("--name", required=True)
+    p = sub.add_parser("start", help="run CMD (or a queue of steps) detached under a supervisor",
+                       description="Run CMD (or --steps FILE) detached on this Spark under a supervisor.",
+                       epilog=START_EPILOG,
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--name", required=True,
+                   help="job name ([A-Za-z0-9][A-Za-z0-9._-]{0,63}); reuse a fixed name (e.g. "
+                        "prod-batch) for overlap protection (rc 1 if active) and auto-cleanup, or "
+                        "use prefix + trailing digits (e.g. gate-1, gate-2) to keep separate logs "
+                        "while sharing runtime and memory history")
     p.add_argument("--timeout", type=float,
                    help="the whole job's limit, seconds, counted from its admission (the start of its first "
                         "step), never from submission; also the bound by which a --shared or "
@@ -2834,9 +2919,10 @@ def main() -> int:
                         "else 16G (shared) or 48G (functional); a --mem over "
                         f"{MEM_WARN_RATIO:g}x the recorded peak warns")
     p.add_argument("--keep-cache", action="store_true",
-                   help="with --gpu: do not drop the page cache before the job (a deliberately warm-cache "
-                        "measurement); otherwise an exclusive job starts after `sudo -n llmp-drop-caches`, "
-                        "or a per-file POSIX_FADV_DONTNEED of the build tree and ~/.local/share/llmp")
+                   help="with --gpu: do not drop the page cache before the job (use for batch/production "
+                        "GPU jobs or deliberately warm-cache measurements); otherwise an exclusive job "
+                        "starts after `sudo -n llmp-drop-caches`, or a per-file POSIX_FADV_DONTNEED of "
+                        "the build tree and ~/.local/share/llmp")
     p.add_argument("--no-wait", action="store_true",
                    help="with --gpu, --shared or --gpu-functional: refuse at once if the job cannot "
                         "start now (by arrival order or backfill), instead of waiting")
@@ -2886,6 +2972,9 @@ def main() -> int:
     p.add_argument("--hours", type=float, default=48.0)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_report)
+    if len(sys.argv) == 1:
+        parser.print_help()
+        return 2
     args = parser.parse_args()
     return args.func(args)
 
