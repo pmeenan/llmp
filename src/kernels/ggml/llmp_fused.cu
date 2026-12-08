@@ -4723,6 +4723,25 @@ __device__ __forceinline__ uint4 LoadNoAllocEvictFirst128(const uint4* ptr, std:
 #endif
 }
 
+// Coherent variant (no .nc, memory clobber) so NVCC/ptxas never hoists
+// LDG.E.*.CONSTANT ahead of ggml_cuda_pdl_sync() (RE-069, tools/pdl_audit.py).
+__device__ __forceinline__ uint4 LoadCoherentNoAllocEvictFirst128(const uint4* ptr,
+                                                                  std::uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  uint4 out;
+  asm volatile(
+      "ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.b32 "
+      "{%0, %1, %2, %3}, [%4], %5;"
+      : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+      : "l"(ptr), "l"(policy)
+      : "memory");
+  return out;
+#else
+  (void)policy;
+  return *ptr;
+#endif
+}
+
 // Both are programmatic dependents (PDL): the first two weight vectors per
 // thread are issued before the wait for the kernel before, which then only
 // gates coherent x loads.
@@ -4909,29 +4928,31 @@ void LaunchGemvBf16(const ggml_tensor* node, cudaStream_t s) {
 // Bit-identical to GemvBf16Rows(BF16) + HcMixBf16Kernel.
 template <int kCols, bool kBf16Out>
 __global__ void __launch_bounds__(256)
-    GemvBf16HcFoldKernel(const uint4* __restrict__ w, const uint4* x,
+    GemvBf16HcFoldKernel(const uint4* w, const uint4* x,
                          const __nv_bfloat16* xn, void* __restrict__ y_raw, int width,
                          int k, int t) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int col = (static_cast<int>(blockIdx.x) * 8) + (static_cast<int>(threadIdx.x) >> 5);
-  if (col >= width) {
-    return;
-  }
   const int vectors = k / 8;
   const std::uint64_t evict_policy = MakeL2EvictFirstPolicy();
   const uint4* wr[4];
+  if (col < width) {
 #pragma unroll
-  for (int s = 0; s < 4; ++s) {
-    wr[s] = w + (static_cast<std::int64_t>((s * width) + col) * vectors);
-    if (lane < vectors) {
-      asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[s] + lane));
+    for (int s = 0; s < 4; ++s) {
+      wr[s] = w + (static_cast<std::int64_t>((s * width) + col) * vectors);
+      if (lane < vectors) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[s] + lane));
+      }
     }
   }
   ggml_cuda_pdl_sync();
+  if (col >= width) {
+    return;
+  }
   uint4 cur_q[4];
 #pragma unroll
   for (int s = 0; s < 4; ++s) {
-    cur_q[s] = lane < vectors ? LoadNoAllocEvictFirst128(wr[s] + lane, evict_policy)
+    cur_q[s] = lane < vectors ? LoadCoherentNoAllocEvictFirst128(wr[s] + lane, evict_policy)
                               : make_uint4(0U, 0U, 0U, 0U);
   }
   float sum[4][kCols];
@@ -4948,7 +4969,7 @@ __global__ void __launch_bounds__(256)
     if (v_next < vectors) {
 #pragma unroll
       for (int s = 0; s < 4; ++s) {
-        nxt_q[s] = LoadNoAllocEvictFirst128(wr[s] + v_next, evict_policy);
+        nxt_q[s] = LoadCoherentNoAllocEvictFirst128(wr[s] + v_next, evict_policy);
       }
     }
 #pragma unroll

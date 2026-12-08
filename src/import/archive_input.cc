@@ -203,6 +203,18 @@ std::string_view Directory(std::string_view path) {
   const auto slash = path.rfind('/');
   return slash == std::string_view::npos ? std::string_view() : path.substr(0, slash);
 }
+std::string_view Basename(std::string_view path) {
+  const auto slash = path.rfind('/');
+  return slash == std::string_view::npos ? path : path.substr(slash + 1);
+}
+// Unindexed safetensors sidecars that the safetensors reader validates and
+// loads alongside an indexed checkpoint (EXL3 hashed n-gram embeddings and
+// split MTP shards).
+bool IsUnindexedSafetensorsSidecar(std::string_view path) {
+  const auto file = Basename(path);
+  return file == "ngram_embedding.safetensors" ||
+         (file.starts_with("mtp") && file.ends_with(".safetensors"));
+}
 // Each safetensors index the import read, by its directory: the shards its
 // weight_map names, revision-relative.
 using Indexed = std::map<std::string, std::set<std::string>, std::less<>>;
@@ -248,7 +260,9 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
       if (index == indexed.end() && dir == "tensors") {
         index = indexed.find("");
       }
-      if (name.ends_with(".safetensors") && index != indexed.end() && !index->second.contains(name))
+      if (name.ends_with(".safetensors") && index != indexed.end() &&
+          !index->second.contains(name) &&
+          !(weights.contains(name) && IsUnindexedSafetensorsSidecar(name)))
         continue;
       members.insert(name);
     }

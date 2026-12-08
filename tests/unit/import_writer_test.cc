@@ -1552,6 +1552,58 @@ TEST_F(ImportWriterTest, IndexedSafetensorsVariantsIgnoreUnindexedSidecars) {
   subset.files.erase(subset.files.begin() + 2);
   EXPECT_FALSE(ArchiveIdentities(**archive, subset));
 }
+// Indexed safetensors variants admit validated EXL3 unindexed sidecars
+// (ngram_embedding.safetensors and mtp*.safetensors) when listed in the
+// archive variant and read by ReadCheckpoint, while still rejecting unknown
+// unindexed safetensors or missing indexed shards.
+TEST_F(ImportWriterTest, IndexedSafetensorsVariantsAdmitValidatedExl3Sidecars) {
+  const auto revision = dir_ / "staged-exl3";
+  const std::string index =
+      R"({"metadata":{},"weight_map":{"a":"model-00001-of-00002.safetensors",)"
+      R"("b":"model-00002-of-00002.safetensors"}})";
+  std::vector<std::pair<std::string, std::vector<std::byte>>> files;
+  for (const std::string name :
+       {"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
+        "model.safetensors.index.json", "ngram_embedding.safetensors", "mtp_fp8.safetensors",
+        "amax.safetensors", "config.json"}) {
+    std::vector<std::byte> bytes(16 + name.size(), std::byte{9});
+    if (name.ends_with(".index.json"))
+      bytes =
+          std::vector<std::byte>(reinterpret_cast<const std::byte*>(index.data()),
+                                 reinterpret_cast<const std::byte*>(index.data()) + index.size());
+    Write(revision / name, bytes);
+    files.emplace_back(name, bytes);
+  }
+  std::ranges::sort(files);
+  Write(revision / "llmp-archive.json", ArchiveManifestFiles(files));
+  auto archive = FindArchiveInput(revision);
+  ASSERT_TRUE(archive && *archive);
+  const auto source_file = [&](const std::string& name) {
+    const auto bytes = std::filesystem::file_size(revision / name);
+    return SourceFile{.name = name, .path = revision / name, .bytes = bytes, .parsed = {bytes, {}}};
+  };
+  Checkpoint base{.container = "safetensors"};
+  for (const std::string name :
+       {"config.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
+        "model.safetensors.index.json"})
+    base.files.push_back(source_file(name));
+  // Indexed shards + ngram_embedding.safetensors sidecar.
+  Checkpoint with_ngram = base;
+  with_ngram.files.push_back(source_file("ngram_embedding.safetensors"));
+  EXPECT_TRUE(ArchiveIdentities(**archive, with_ngram));
+  // Indexed shards + ngram_embedding.safetensors + mtp*.safetensors sidecars.
+  Checkpoint with_both = with_ngram;
+  with_both.files.push_back(source_file("mtp_fp8.safetensors"));
+  EXPECT_TRUE(ArchiveIdentities(**archive, with_both));
+  // Missing an indexed shard is still rejected even when sidecars are present.
+  Checkpoint missing_shard = with_both;
+  missing_shard.files.erase(missing_shard.files.begin() + 2);
+  EXPECT_FALSE(ArchiveIdentities(**archive, missing_shard));
+  // An unrecognized unindexed safetensors file is still rejected.
+  Checkpoint bogus = base;
+  bogus.files.push_back(source_file("amax.safetensors"));
+  EXPECT_FALSE(ArchiveIdentities(**archive, bogus));
+}
 // A component's import event: every source the checkpoint holds as the
 // archive has it, and the only other the caller's named input (its list).
 TEST_F(ImportWriterTest, ComponentEventsAdmitOnlyTheCallersNamedSource) {

@@ -83,11 +83,15 @@ TEST(DecodeSelectedGrouped, StackedPaddedExpertsRetainEveryPhysicalPart) {
   auto source = de::GroupedSelectedSource();
   ASSERT_TRUE(source);
   const auto implementations = (*source)->Implementations();
-  // One tiles declaration a decoder, a `.rows` one (Q35-C9b) for each decoder launch.h
-  // GroupedVectorRows admits at its screened K, plus the declared W8A8 FP8 grouped form.
-  std::size_t expected = static_cast<std::size_t>(de::DecoderId::kCount) + 1U;
+  // One tiles declaration per grouped-capable decoder (kExl3Ring is rows-only), a `.rows` one
+  // (Q35-C9b) for each decoder launch.h GroupedVectorRows admits at its screened K, plus the
+  // declared W8A8 FP8 grouped form.
+  std::size_t expected = 1U;
   for (std::size_t id = 0; id != static_cast<std::size_t>(de::DecoderId::kCount); ++id) {
-    expected += de::GroupedVectorRows(static_cast<de::DecoderId>(id), 2048U) != 0;
+    const auto decoder = static_cast<de::DecoderId>(id);
+    if (decoder == de::DecoderId::kExl3Ring) continue;
+    expected += 1U;
+    expected += de::GroupedVectorRows(decoder, 2048U) != 0;
   }
   ASSERT_EQ(implementations.size(), expected);
   const auto at = std::ranges::find(implementations, "llmp.decode.grouped.nvfp4.split",
@@ -492,6 +496,7 @@ TEST(DecodeSelectedGrouped, EveryDecoderRetainsPitchedCompletePhysicalParts) {
   constexpr auto count = static_cast<std::size_t>(de::DecoderId::kCount);
   for (std::size_t index = 0; index < 2 * count; ++index) {
     const auto decoder = static_cast<de::DecoderId>(index % count);
+    if (decoder == de::DecoderId::kExl3Ring) continue;
     const bool native = index >= count;
     SCOPED_TRACE(native ? "native packed experts" : "pitched raw parts");
     SCOPED_TRACE(de::DecoderName(decoder));
