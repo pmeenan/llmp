@@ -110,6 +110,7 @@ constinit std::array kTagNvfp4Gemm = std::to_array("llmp.nvfp4.gemm");
 constinit std::array kTagHcPrep = std::to_array("llmp.hc.prep");
 constinit std::array kTagHcLo = std::to_array("llmp.hc.lo");
 constinit std::array kTagHcMixBf16 = std::to_array("llmp.hc.mix_bf16");
+constinit std::array kTagGemmBf16HcFold = std::to_array("llmp.gemm.bf16.hc_fold");
 constinit std::array kTagMoeRouter = std::to_array("llmp.moe.router");
 constinit std::array kTagGdnHistory = std::to_array("llmp.gdn.history");
 constinit std::array kTagQsaPrepStreaming = std::to_array("llmp.qsa.prep.streaming");
@@ -393,6 +394,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagHcPrep.data(), LlmpOp::kHcPrep},
       {kTagHcLo.data(), LlmpOp::kHcLo},
       {kTagHcMixBf16.data(), LlmpOp::kHcMixBf16},
+      {kTagGemmBf16HcFold.data(), LlmpOp::kGemmBf16HcFold},
       {kTagMxfp8Quantize.data(), LlmpOp::kMxfp8Quantize},
       {kTagMxfp8Swizzle.data(), LlmpOp::kMxfp8Swizzle},
       {kTagMxfp8Gemm.data(), LlmpOp::kMxfp8Gemm},
@@ -5245,6 +5247,19 @@ ggml_tensor* HcMixBf16(ggml_context* context, ggml_tensor* normed, ggml_tensor* 
       {hc, width, t, mxfp8 ? 1 : 0, bf16 ? 1 : 0, write_f32 ? 0 : 1});
 }
 
+ggml_tensor* GemmBf16HcFold(ggml_context* context, ggml_tensor* w_up, ggml_tensor* lob,
+                            ggml_tensor* xn, std::int64_t hc, bool rounded) {
+  if (!w_up || !lob || !xn || hc != 4 || w_up->ne[1] <= 0 || w_up->ne[1] % hc != 0 ||
+      w_up->ne[0] <= 0 || lob->ne[1] <= 0) {
+    return nullptr;
+  }
+  const std::int64_t width = w_up->ne[1] / hc;
+  const std::int64_t t = lob->ne[1];
+  return WithInts(Custom(context, rounded ? GGML_TYPE_BF16 : GGML_TYPE_F32, {width, t, 1, 1},
+                         {w_up, lob, xn}, kTagGemmBf16HcFold.data()),
+                  {hc, width, t, rounded ? 1 : 0});
+}
+
 namespace {
 
 HcPrepLayout HcPrepLayoutOf(const ggml_tensor* node) {
@@ -5421,6 +5436,45 @@ std::expected<void, KernelFailure> CheckHcMixBf16(const ggml_tensor* node) {
     return Rejected("an F32 output [width, t], or the blob of its layout");
   }
   return CheckDense(node, {normed, gate});
+}
+
+std::expected<void, KernelFailure> CheckGemmBf16HcFold(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kGemmBf16HcFold, 3); !checked) {
+    return checked;
+  }
+  const ggml_tensor* w_up = node->src[0];
+  const ggml_tensor* lob = node->src[1];
+  const ggml_tensor* xn = node->src[2];
+  const std::int64_t hc = LlmpOpInt(node, 0);
+  const std::int64_t width = LlmpOpInt(node, 1);
+  const std::int64_t t = LlmpOpInt(node, 2);
+  const std::int64_t raw_rounded = LlmpOpInt(node, 3);
+  const bool rounded = raw_rounded == 1;
+  if (hc != 4 || width <= 0 || width % 32 != 0 || t <= 0 ||
+      (raw_rounded != 0 && !rounded) || w_up == nullptr || lob == nullptr || xn == nullptr) {
+    return Rejected("4-stream BF16 hc_up + hc_fold with width multiple of 32");
+  }
+  const std::int64_t k = w_up->ne[0];
+  const std::int64_t n = width * hc;
+  if (k <= 0 || k % 32 != 0 || !Rows(w_up, GGML_TYPE_BF16, k, n) ||
+      !Rows(lob, GGML_TYPE_BF16, k, t) || !Rows(xn, GGML_TYPE_BF16, n, t)) {
+    return Rejected("BF16 packed 16B-aligned w_up [K, 4*W], lob [K, T], xn [4*W, T] with K%32==0");
+  }
+  const ggml_type want_type = rounded ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+  if (node->type != want_type || !Shaped(node, width, t, 1) || !Aligned(node, rounded ? 8 : 16)) {
+    return Rejected("packed BF16/F32 output [W, T]");
+  }
+  return CheckDense(node, {w_up, lob, xn});
+}
+
+std::expected<void, KernelFailure> CheckGemvBf16HcLo(const ggml_tensor* mm,
+                                                     const ggml_tensor* hc_lo) {
+  if (auto checked = CheckGemmBf16(mm); !checked) return checked;
+  if (auto checked = CheckHcLo(hc_lo); !checked) return checked;
+  if (!UsesGemvBf16Vector(mm) || mm->type != GGML_TYPE_F32 || hc_lo->src[0] != mm) {
+    return Rejected("vector F32 GemvBf16 feeding llmp.hc.lo");
+  }
+  return CheckDense(hc_lo, {mm->src[0], mm->src[1]});
 }
 
 QsaStreamingParams QsaStreamingParamsOf(const ggml_tensor* node) {

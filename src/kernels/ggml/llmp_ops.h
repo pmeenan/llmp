@@ -129,6 +129,7 @@ enum class LlmpOp : std::uint8_t {
   kHcPrep,
   kHcLo,
   kHcMixBf16,
+  kGemmBf16HcFold,
   kMoeRouter,
   kGdnHistory,
   kQsaPrep,
@@ -1768,15 +1769,23 @@ struct HcMixLayout {
 ggml_tensor* HcMixBf16(ggml_context* context, ggml_tensor* normed, ggml_tensor* gate,
                        std::int64_t hc, bool mxfp8 = false, bool bf16 = false,
                        bool write_f32 = true);
+ggml_tensor* GemmBf16HcFold(ggml_context* context, ggml_tensor* w_up, ggml_tensor* lob,
+                            ggml_tensor* xn, std::int64_t hc, bool rounded);
 std::expected<void, KernelFailure> CheckHcPrep(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcPrepSchedule(const ggml_tensor* node, bool vector);
 std::expected<void, KernelFailure> CheckHcLo(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcMixBf16(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckGemmBf16HcFold(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckGemvBf16HcLo(const ggml_tensor* mm,
+                                                     const ggml_tensor* hc_lo);
 std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tensor* node,
                                                bool bf16_in, bool bf16_out);
 std::expected<void, KernelFailure> RunHcLo(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcMixBf16(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunGemmBf16HcFold(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunGemvBf16HcLo(LaunchContext& launch, ggml_tensor* mm,
+                                                   ggml_tensor* hc_lo);
 
 // The spatial channel norm (ir FusedKind::kSpatialChannelNorm), as
 // llmp.image.spatial_channel_norm: each pixel's channels of `x` F32 [W, H,

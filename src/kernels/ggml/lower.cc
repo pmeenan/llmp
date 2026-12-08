@@ -7497,6 +7497,21 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         }
       }
     }
+    if ((impl.name == kGemmBf16Name || impl.name == kGemvBf16InvariantName) && want.size() == 1 &&
+        UsesGemvBf16Vector(want[0]) && want[0]->type == GGML_TYPE_F32) {
+      if (const auto next = next_real(i);
+          next && registry_.at(plan_.steps[*next].implementation).name == kHcLoName &&
+          wanted[*next].size() == 1 && wanted[*next][0]->src[0] == want[0] &&
+          dead_tensor(want[0], wanted[*next][0])) {
+        ggml_tensor* hc_lo = wanted[*next][0];
+        if (!overlaps(hc_lo, want[0]->src[0], false) && !overlaps(hc_lo, want[0]->src[1], false)) {
+          const std::array origins{i, *next};
+          want.push_back(hc_lo);
+          if (auto e = emit(kGemvBf16HcLoName, std::move(want), origins); !e) return e;
+          continue;
+        }
+      }
+    }
     if (((impl.name == kMoeCombineName && want.size() == 1) ||
          (impl.name == kDsv4CombineName && want.size() == 1 && LlmpOpInt(want[0], 0) == 1) ||
          (impl.name == kDsv4WeightedReduceName && want.size() == 1))) {
@@ -8410,6 +8425,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kHcPrep:
     case FusedKind::kScaledUnary:
     case FusedKind::kHcFold:
+    case FusedKind::kMatMulHcFold:
     case FusedKind::kHcCombine:
     case FusedKind::kPleMix:
     case FusedKind::kHcNorm:
@@ -9434,6 +9450,16 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         Node(rounded, id);
         set(out_idx++, rounded);
       }
+      return {};
+    }
+    case FusedKind::kMatMulHcFold: {
+      const auto p = n.Params<ir::HcFoldParams>();
+      ggml_tensor* t =
+          GemmBf16HcFold(c_, src(0), src(1), src(2), static_cast<std::int64_t>(p.streams),
+                         p.rounded);
+      if (!t) return Refused("BF16 hc_up + hc_fold exceeds native bounds");
+      Node(t, id);
+      set(0, t);
       return {};
     }
     case FusedKind::kHcCombine: {
@@ -11386,6 +11412,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 2)
         return Refused("a vecq GLU/Q8_1 pair without its two nodes");
       if (!measuring) valid = CheckVecQGluQ8(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kGemvBf16HcLoName) {
+      if (step.nodes.size() != 2)
+        return Refused("a GemvBf16/hc_lo pair without its two nodes");
+      if (!measuring) valid = CheckGemvBf16HcLo(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kVecQSiblingsName) {
       if (step.nodes.size() < 2 || step.nodes.size() > static_cast<std::size_t>(kVecQSiblingsMax))
         return Refused("a vecq.siblings fusion without its 2 to 3 nodes");

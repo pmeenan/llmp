@@ -2836,4 +2836,103 @@ TEST_F(Qwen38FusedTest, GdnStepAndOwnersMultiTokenNormGateMatchUnfused) {
   }
 }
 
+TEST_F(Qwen38FusedTest, GemmBf16HcFoldMatchesUnfusedAcrossDecodeAndPrefill) {
+  constexpr std::int64_t kRank = 256;
+  constexpr std::int64_t kW = 2048;
+  constexpr std::int64_t kStreams = 4;
+  constexpr std::int64_t kN = kW * kStreams;
+  const auto to_bf16 = [](const std::vector<float>& v) {
+    std::vector<std::uint16_t> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) out[i] = Bf16Bits(v[i]);
+    return out;
+  };
+  const auto w_h = to_bf16(Normal(1401U, static_cast<std::size_t>(kRank * kN), 0.1f));
+  ggml_tensor* w_up = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kRank, kN), w_h);
+
+  for (const std::int64_t t :
+       {std::int64_t{1}, std::int64_t{2}, std::int64_t{3}, std::int64_t{4}, std::int64_t{7},
+        std::int64_t{8}, std::int64_t{9}, std::int64_t{63}, std::int64_t{64}, std::int64_t{65},
+        std::int64_t{256}, std::int64_t{517}}) {
+    SCOPED_TRACE(t);
+    const auto lob_h = to_bf16(Normal(1410U + static_cast<std::uint64_t>(t),
+                                      static_cast<std::size_t>(kRank * t), 0.5f));
+    const auto xn_h = to_bf16(Normal(1420U + static_cast<std::uint64_t>(t),
+                                     static_cast<std::size_t>(kN * t), 0.5f));
+    ggml_tensor* lob = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kRank, t), lob_h);
+    ggml_tensor* xn = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kN, t), xn_h);
+
+    // Unfused reference: GemvBf16/GemmBf16 (BF16 gate) + HcMixBf16 (F32).
+    ggml_tensor* gate =
+        t <= kg::kGemvBf16Columns ? kg::GemvBf16(c(), w_up, lob, GGML_TYPE_BF16)
+                                  : kg::GemmBf16(c(), w_up, lob, GGML_TYPE_BF16);
+    if (t <= kg::kGemvBf16Columns) kg::SetGemvBf16Wide(gate);
+    ggml_tensor* mix_ref = kg::HcMixBf16(c(), xn, gate, kStreams);
+    ggml_tensor* fused_f32 = kg::GemmBf16HcFold(c(), w_up, lob, xn, kStreams, false);
+    ggml_tensor* fused_bf16 = kg::GemmBf16HcFold(c(), w_up, lob, xn, kStreams, true);
+    ASSERT_NE(fused_f32, nullptr);
+    ASSERT_NE(fused_bf16, nullptr);
+
+    for (ggml_tensor* node : {gate, mix_ref, fused_f32, fused_bf16}) {
+      kg::TensorArena::Bind(node, Allocate(ggml_nbytes(node) + 64));
+    }
+    ASSERT_TRUE(kg::RunGemmBf16(*launch_, gate).has_value());
+    ASSERT_TRUE(kg::RunHcMixBf16(*launch_, mix_ref).has_value());
+    ASSERT_TRUE(kg::RunGemmBf16HcFold(*launch_, fused_f32).has_value());
+    ASSERT_TRUE(kg::RunGemmBf16HcFold(*launch_, fused_bf16).has_value());
+    Finish();
+
+    const auto ref = Download<float>(mix_ref);
+    const auto got_f32 = Download<float>(fused_f32);
+    const auto got_bf16 = Download<std::uint16_t>(fused_bf16);
+    ASSERT_EQ(got_f32.size(), ref.size());
+    ASSERT_EQ(got_bf16.size(), ref.size());
+    if (t <= kg::kGemvBf16Columns) {
+      ExpectSame(got_f32, ref, "GemvBf16HcFold F32 exact match");
+    } else {
+      float max_abs = 0.0f;
+      for (std::size_t i = 0; i < ref.size(); ++i) {
+        max_abs = std::max(max_abs, std::fabs(got_f32[i] - ref[i]));
+      }
+      EXPECT_LT(max_abs, 2e-3f) << "Bf16GemmHcFold F32 t=" << t;
+    }
+    for (std::size_t i = 0; i < got_bf16.size(); ++i) {
+      EXPECT_EQ(got_bf16[i], Bf16Bits(got_f32[i])) << "t=" << t << " i=" << i;
+    }
+  }
+}
+
+TEST_F(Qwen38FusedTest, GemvBf16HcLoMatchesUnfused) {
+  constexpr std::int64_t kK = 8192;
+  constexpr std::int64_t kN = 256;
+  constexpr float kInvHc = 0.25f;
+  const auto to_bf16 = [](const std::vector<float>& v) {
+    std::vector<std::uint16_t> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) out[i] = Bf16Bits(v[i]);
+    return out;
+  };
+  const auto w_h = to_bf16(Normal(1501U, static_cast<std::size_t>(kK * kN), 0.05f));
+  ggml_tensor* w_down = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kK, kN), w_h);
+
+  for (const std::int64_t t : {std::int64_t{1}, std::int64_t{2}, std::int64_t{4}, std::int64_t{8}}) {
+    SCOPED_TRACE(t);
+    const auto x_h = to_bf16(Normal(1510U + static_cast<std::uint64_t>(t),
+                                    static_cast<std::size_t>(kK * t), 0.5f));
+    ggml_tensor* xn = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kK, t), x_h);
+    ggml_tensor* mm_ref = kg::GemvBf16(c(), w_down, xn, GGML_TYPE_F32);
+    kg::SetGemvBf16Wide(mm_ref);
+    ggml_tensor* lo_ref = kg::ScaledSiluBf16(c(), mm_ref, kInvHc);
+    ggml_tensor* mm_fused = kg::GemvBf16(c(), w_down, xn, GGML_TYPE_F32);
+    kg::SetGemvBf16Wide(mm_fused);
+    ggml_tensor* lo_fused = kg::ScaledSiluBf16(c(), mm_fused, kInvHc);
+    for (ggml_tensor* node : {mm_ref, lo_ref, mm_fused, lo_fused}) {
+      kg::TensorArena::Bind(node, Allocate(ggml_nbytes(node) + 64));
+    }
+    ASSERT_TRUE(kg::RunGemmBf16(*launch_, mm_ref).has_value());
+    ASSERT_TRUE(kg::RunHcLo(*launch_, lo_ref).has_value());
+    ASSERT_TRUE(kg::RunGemvBf16HcLo(*launch_, mm_fused, lo_fused).has_value());
+    Finish();
+    EXPECT_EQ(Download<std::uint16_t>(lo_fused), Download<std::uint16_t>(lo_ref)) << "t=" << t;
+  }
+}
+
 }  // namespace

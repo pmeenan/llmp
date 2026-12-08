@@ -12243,9 +12243,8 @@ TEST(PlannerPatternTest, HcUpFoldFusesInRound2) {
     EXPECT_TRUE(ir::Verify(planned.graph).has_value());
   }
 
-  // 3) Refusal controls: rows < 128 and live gate reader must not fuse.
-  for (const bool small_rows : {true, false}) {
-    const std::uint64_t r = small_rows ? 64 : kRows;
+  // 3) Decode/verify rows (1, 8) also fuse when an implementation accepts them.
+  for (const std::uint64_t r : {std::uint64_t{1}, std::uint64_t{8}}) {
     ir::Builder b;
     const auto w_up = b.Weight(bf16({kK, kHw}), ir::WeightRef{.role = 1});
     const auto lob = b.Input(bf16({kK, r}));
@@ -12259,11 +12258,32 @@ TEST(PlannerPatternTest, HcUpFoldFusesInRound2) {
         b.Fused(FusedKind::kHcFold, std::array{xn, gate},
                 ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = true});
     b.Output(folded[1]);
-    if (!small_rows) b.Output(gate);  // second reader on gate
     const auto g = Finish(b);
     const auto planned = PlanOf(g.Clone(), registry);
-    EXPECT_EQ(std::ranges::count(planned.applied, "hc_up_fold", &Applied::pattern), 0)
-        << "small_rows=" << small_rows;
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_up_fold", &Applied::pattern), 1)
+        << "rows=" << r;
+    CheckRegisteredRewrite("hc_up_fold", g, registry, true);
+  }
+
+  // 4) Refusal control: live gate reader must not fuse.
+  {
+    ir::Builder b;
+    const auto w_up = b.Weight(bf16({kK, kHw}), ir::WeightRef{.role = 1});
+    const auto lob = b.Input(bf16({kK, kRows}));
+    const auto xn = b.Input(bf16({kHw, kRows}));
+    ir::TensorDesc gate_req;
+    gate_req.format.encoding = Encoding::kBF16;
+    gate_req.format.layout = format::Layout::kDense;
+    const auto gate = b.Emit(ir::Primitive(Op::kMatMul), ir::ToBytes(ir::ProductParams{}),
+                             std::array{w_up, lob}, std::span(&gate_req, 1))[0];
+    const auto folded =
+        b.Fused(FusedKind::kHcFold, std::array{xn, gate},
+                ir::HcFoldParams{.streams = 4, .prepared = false, .rounded = true});
+    b.Output(folded[1]);
+    b.Output(gate);  // second reader on gate
+    const auto g = Finish(b);
+    const auto planned = PlanOf(g.Clone(), registry);
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_up_fold", &Applied::pattern), 0);
     CheckRegisteredRewrite("hc_up_fold", g, registry, false);
   }
 }

@@ -1907,6 +1907,19 @@ LLMP_GGML_RECIPE("llmp.hc.lo", llmp::ir::Primitive(llmp::ir::Op::kUnary),
                  ([](ConstNodes n) { return CheckHcLo(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunHcLo(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kGemvBf16HcLoName, llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                 "GemvBf16Rows/GemvBf16Split fused with HcLo silu(lo * inv_hc) -> BF16", 2,
+                 ([](ConstNodes n) { return CheckGemvBf16HcLo(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunGemvBf16HcLo(launch, n[0], n[1]);
+                 }))
+
+LLMP_GGML_RECIPE(kGemmBf16HcFoldName, llmp::ir::Fused(llmp::ir::FusedKind::kMatMulHcFold),
+                 "Bf16GemmHcFoldKernel (MMA prefill) / GemvBf16HcFoldKernel (vector decode): "
+                 "fused BF16 hc_up + 4-stream HcMixBf16 epilogue with zero gate DRAM traffic",
+                 1, ([](ConstNodes n) { return CheckGemmBf16HcFold(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunGemmBf16HcFold(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.hc.mix_bf16", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
                  "HcMixBf16Kernel: eight columns of a token a thread, BF16 streams and logits", 1,
                  ([](ConstNodes n) { return CheckHcMixBf16(n[0]); }),

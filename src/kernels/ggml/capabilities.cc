@@ -521,6 +521,10 @@ constexpr std::array<Rule, 2> kHcLoRules = {
 constexpr std::array<Rule, 2> kHcFoldRules = {
     {{.operand = 0, .encodings = kBf16, .layouts = kDense},
      {.operand = 1, .encodings = kBf16, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kGemmBf16HcFoldRules = {
+    {{.operand = 0, .encodings = kBf16, .layouts = kDense},
+     {.operand = 1, .encodings = kBf16, .layouts = kDense},
+     {.operand = 2, .encodings = kBf16, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kHcCombineRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -3875,6 +3879,45 @@ bool AcceptsHcFold(const ex::CapabilityQuery& q) {
   if ((p->prepared || p->rounded) && rows <= 4)
     return false;
   if (p->prepared && width % 128 != 0) return false;
+  return true;
+}
+bool AcceptsGemmBf16HcFold(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::HcFoldParams>(q);
+  if (!Built(q) || !p || p->streams != 4 || p->prepared ||
+      (q.features & ex::kBf16Mma) == 0U) {
+    return false;
+  }
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* xn = Operand(q, 2);
+  const auto* y = Operand(q, ex::kOutputOperand);
+  if (!w || w->encoding != Encoding::kBF16 || w->layout != Layout::kDense ||
+      !NativePacked(*w, 2) || !KnownAligned(*w, 16) ||
+      (w->ne[0] != 0 && ((w->ne[0] % 32) != 0 || w->ne[2] != 1 || w->ne[3] != 1)) ||
+      (w->ne[1] != 0 && (w->ne[1] % 128) != 0)) {
+    return false;
+  }
+  if (!x || x->ne[0] == 0 || w->ne[0] == 0) return true;
+  const std::uint64_t rows = x->ne[1];
+  if (q.row_invariant && rows > static_cast<std::uint64_t>(kGemvBf16Columns)) return false;
+  if (x->encoding != Encoding::kBF16 || x->layout != Layout::kDense || !NativePacked(*x, 2) ||
+      !KnownAligned(*x, 16) || x->ne[0] != w->ne[0] || rows == 0 || x->ne[2] != 1 ||
+      x->ne[3] != 1) {
+    return false;
+  }
+  if (!xn || xn->ne[0] == 0 || xn->encoding != Encoding::kBF16 || xn->layout != Layout::kDense ||
+      !NativePacked(*xn, 2) || !KnownAligned(*xn, 16) || xn->ne[0] != w->ne[1] ||
+      xn->ne[1] != rows || xn->ne[2] != 1 || xn->ne[3] != 1) {
+    return false;
+  }
+  if (y && y->ne[0] != 0) {
+    const Encoding want_enc = p->rounded ? Encoding::kBF16 : Encoding::kF32;
+    if (y->encoding != want_enc || y->layout != Layout::kDense ||
+        !NativePacked(*y, p->rounded ? 2 : 4) || !KnownAligned(*y, p->rounded ? 8 : 16) ||
+        y->ne != std::array{w->ne[1] / 4, rows, std::uint64_t{1}, std::uint64_t{1}}) {
+      return false;
+    }
+  }
   return true;
 }
 bool AcceptsHcCombine(const ex::CapabilityQuery& q) {
@@ -7840,6 +7883,10 @@ const std::array kEntries = {
           "; selectable for the build's SASS architectures: positive I32 streams within signed "
           "storage; prepared past 4 "
           "rows of whole 128-value rows"},
+    Entry{kGemmBf16HcFoldName,
+          Cap(F(FusedKind::kMatMulHcFold), kGemmBf16HcFoldRules, &AcceptsGemmBf16HcFold, true),
+          "; BF16 hc_up GEMM/GEMV fused with 4-stream HcMixBf16 epilogue (kBf16Mma; zero gate "
+          "DRAM traffic)"},
     Entry{kHcCombineName, Cap(F(FusedKind::kHcCombine), kHcCombineRules, &AcceptsHcCombine, true),
           kBuilt},
     Entry{kPleMixName, Cap(F(FusedKind::kPleMix), kPleMixRules, &AcceptsPleMix, true), kBuilt},

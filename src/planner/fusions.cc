@@ -1072,9 +1072,17 @@ std::optional<Match> HcUpFoldMatch(const MatchContext& c, NodeId anchor) {
   }
   const std::uint64_t rows = c.tensor(lob).ne(1);
   const std::uint64_t width = c.tensor(fold.out[0]).ne(0);
-  if (rows < 128 || width == 0 || (width % 32U) != 0 ||
+  if (rows == 0 || width == 0 || (width % 32U) != 0 ||
       c.tensor(w_up).ne(1) != width * 4U || c.tensor(xn).ne(0) != width * 4U ||
       c.tensor(xn).ne(1) != rows) {
+    return std::nullopt;
+  }
+  // Multi-owner single-output decode waves require row-invariant arithmetic:
+  // vector GEMV+fold (rows <= 8) is row-invariant; larger MMA tiles are not.
+  if (rows > 8 && c.shape() && c.shape()->segments.size() > 1 &&
+      !Disabled(c.view().policy(), "owner_row_invariant") &&
+      std::ranges::all_of(c.shape()->segments,
+                          [](const auto& segment) { return segment.outputs == 1; })) {
     return std::nullopt;
   }
   const TensorId out0 = fold.out[0];
