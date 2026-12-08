@@ -179,6 +179,9 @@ std::expected<Geometry, Failure> Shape(const ir::Node& node,
     } else if (fp8_scalar && role == Role::kBlockScales) {
       if (!Packed(at->tensor, StorageType::kI8, 4, 1))
         return Reject("selected row part has inconsistent physical geometry");
+    } else if (role == Role::kInputSigns) {
+      if (!Packed(at->tensor, StorageType::kI8, (*parts)[i].bytes, 1))
+        return Reject("selected row part has inconsistent physical geometry");
     } else {
       const auto row_bytes = format::RowBytes(f, role);
       if (!row_bytes || !Packed(at->tensor, StorageType::kI8, *row_bytes, resident))
@@ -212,6 +215,9 @@ std::expected<std::array<DevicePart, format::PartList::kMax>, Failure> BindParts
           return Reject("selected row geometry changed after lowering");
       } else if (fp8_scalar && g.roles[i] == Role::kBlockScales) {
         if (!Packed(g.parts[i], StorageType::kI8, 4, 1))
+          return Reject("selected row geometry changed after lowering");
+      } else if (g.roles[i] == Role::kInputSigns) {
+        if (!Packed(g.parts[i], StorageType::kI8, g.effective.shape.ne[0] * 2, 1))
           return Reject("selected row geometry changed after lowering");
       } else {
         const auto row_bytes = format::RowBytes(g.effective, g.roles[i]);

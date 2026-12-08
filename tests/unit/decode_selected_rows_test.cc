@@ -308,6 +308,7 @@ TEST(DecodeSelectedRows, SharedLoweringRetainsFourthDimensionPartsForEveryDecode
   auto registry = llmp::execution::Registry::Create(source->Implementations()).value();
   for (std::size_t index = 0; index < static_cast<std::size_t>(de::DecoderId::kCount); ++index) {
     const auto decoder = static_cast<de::DecoderId>(index);
+    if (decoder == de::DecoderId::kExl3Ring) continue;  // Rows-only decoder (no MatMul).
     SCOPED_TRACE(de::DecoderName(decoder));
     fmt::TensorFormat f{.encoding = de::DecoderEncoding(decoder),
                         .layout = de::DecoderLayout(decoder),
@@ -2435,4 +2436,140 @@ TEST(DecodeSelectedRows, Fp8ScalarPagedRowsLowerSuccessfully) {
   EXPECT_EQ((*call)->launches(), 1U);
   EXPECT_EQ((*call)->scratch_bytes(), 0U);
   EXPECT_LE((*call)->host_bytes(), 2048U);
+}
+
+TEST(DecodeSelectedRows, Exl3RingRowsLoweringPagedAndResident) {
+  auto source = de::RowsSelectedSource();
+  ASSERT_TRUE(source) << source.error();
+  const auto native = (*source)->Implementations();
+  const auto exl3 = std::ranges::find(native, "llmp.decode.rows.exl3.ring",
+                                      &llmp::execution::Implementation::name);
+  ASSERT_NE(exl3, native.end());
+
+  auto implementations = kg::Implementations();
+  implementations.insert(implementations.end(), native.begin(), native.end());
+  auto registry = llmp::execution::Registry::Create(implementations);
+  ASSERT_TRUE(registry) << registry.error().detail;
+
+  const auto make_format = [](bool ring_signs) {
+    return fmt::TensorFormat{.encoding = fmt::Encoding::kExl3Trellis,
+                             .params = {.k_bits = 4,
+                                        .codebook = fmt::Codebook::kMul1,
+                                        .group = kWidth,
+                                        .ring_signs = ring_signs},
+                             .layout = fmt::Layout::kSplit,
+                             .shape = ir::ShapeOf({kWidth, kTableRows})};
+  };
+
+  // Direct selected_rows lowering: 1-part paged (exl3_ngram_trellis),
+  // 2-part resident (embed_tokens), and 2-part paged with kInputSigns.
+  for (const bool ring_signs : {false, true}) {
+    const fmt::TensorFormat table_fmt = make_format(ring_signs);
+    ASSERT_TRUE(fmt::Validate(table_fmt));
+    const auto row_bytes = fmt::RowBytes(table_fmt, Role::kCodes);
+    ASSERT_TRUE(row_bytes);
+    if (ring_signs) {
+      EXPECT_FALSE(fmt::RowBytes(table_fmt, Role::kInputSigns).has_value());
+    }
+    for (const bool paged : {false, true}) {
+      SCOPED_TRACE(std::format("ring_signs={} paged={}", ring_signs, paged));
+      kg::TensorArena arena(std::move(*kg::TensorArena::Create(8)));
+      auto* ctx = arena.context();
+      std::array<kg::SelectedOperand, 2> inputs;
+      std::array<kg::SelectedOperand, 1> outputs;
+      auto& w = inputs[0];
+      w.desc.format = table_fmt;
+      const std::int64_t code_rows = paged ? kRows : kTableRows;
+      if (paged) w.paged_weight = kWeight;
+      w.parts = {{Role::kCodes, kg::Ref(ggml_new_tensor_2d(
+                                    ctx, GGML_TYPE_I8, static_cast<std::int64_t>(*row_bytes),
+                                    code_rows))}};
+      if (ring_signs) {
+        w.parts.push_back(
+            {Role::kInputSigns, kg::Ref(ggml_new_tensor_1d(ctx, GGML_TYPE_I8, kWidth * 2))});
+      }
+      for (std::size_t i = 0; i < w.parts.size(); ++i) {
+        kg::TensorArena::Bind(kg::TensorOf(w.parts[i].tensor), 0x100000ULL + i * 0x1000ULL);
+      }
+      w.tensor = w.parts.front().tensor;
+
+      auto& ids = inputs[1];
+      ids.desc.format = ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({kRows}));
+      ids.desc.nb = ir::NaturalStrides(ids.desc.format);
+      ids.tensor = kg::Ref(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kRows));
+      if (paged) ids.side_rows_component = kWeight.component;
+      kg::TensorArena::Bind(kg::TensorOf(ids.tensor), 0x200000ULL);
+
+      auto& out = outputs[0];
+      out.desc.format = ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({kWidth, kRows}));
+      out.desc.nb = ir::NaturalStrides(out.desc.format);
+      out.tensor = kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kWidth, kRows));
+      kg::TensorArena::Bind(kg::TensorOf(out.tensor), 0x300000ULL);
+
+      ir::Node node;
+      node.key = ir::Primitive(ir::Op::kGetRows);
+      node.nsrc = 2;
+      node.nout = 1;
+
+      auto call = (*source)->Lower(*exl3, node, inputs, outputs);
+      ASSERT_TRUE(call) << call.error().detail;
+      EXPECT_EQ((*call)->launches(), 1U);
+      EXPECT_EQ((*call)->scratch_bytes(), 0U);
+      EXPECT_LE((*call)->host_bytes(), 2048U);
+
+      if (ring_signs && paged) {
+        // Mismatched kInputSigns byte width must refuse.
+        kg::TensorOf(w.parts[1].tensor)->ne[0] = kWidth;
+        EXPECT_FALSE((*source)->Lower(*exl3, node, inputs, outputs));
+      }
+    }
+  }
+
+  // Full planner + GGML lowering (MakeLeaf + MakeParts + selected_rows):
+  // 1-part paged/resident (exl3_ngram_trellis) and 2-part resident/paged (embed_tokens).
+  const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+  for (const bool ring_signs : {false, true}) {
+    for (const bool paged : {false, true}) {
+      SCOPED_TRACE(std::format("LowerStep ring_signs={} paged={}", ring_signs, paged));
+      ir::Builder builder;
+      const auto weight = builder.Weight(make_format(ring_signs), kWeight);
+      const auto ids = builder.Input(ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({kRows})));
+      const auto output = builder.GetRows(weight, ids);
+      builder.Output(output);
+      auto graph = std::move(builder).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+
+      co::StepWeight step_weight{.tensor = weight,
+                                 .ref = kWeight,
+                                 .parts = {{"codes", Role::kCodes}}};
+      if (ring_signs) step_weight.parts.emplace_back("input_signs", Role::kInputSigns);
+      co::StepGraph step{
+          .graph = std::move(*graph),
+          .inputs = {{.tensor = ids,
+                      .kind = paged ? co::InputKind::kSideRows : co::InputKind::kTokens,
+                      .component = kWeight.component}},
+          .weights = {std::move(step_weight)},
+          .state = {},
+          .logits = output};
+
+      auto plan = pl::Plan(step.graph.Clone(), *registry, device, {});
+      ASSERT_TRUE(plan) << plan.error().detail;
+      ASSERT_EQ(plan->steps.size(), 1U);
+      EXPECT_EQ(registry->at(plan->steps.front().implementation).name,
+                "llmp.decode.rows.exl3.ring");
+
+      const auto shape = Shape();
+      const kn::Addresses addresses{
+          .weight = {},
+          .weight_rows = [paged](const ir::WeightRef& ref) -> std::uint64_t {
+            return paged && ref == kWeight ? kRows : 0;
+          },
+          .state = {},
+          .save = {}};
+      auto lowered = kg::LowerStep({*plan, step, shape, addresses, kContext}, *registry, {},
+                                   {.selected_source = source->get()});
+      ASSERT_TRUE(lowered) << lowered.error().detail;
+      ASSERT_EQ(lowered->selected.size(), 1U);
+    }
+  }
 }

@@ -1202,6 +1202,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
     if (at == weights_.end()) return Refused("a weight the step does not list");
     if (at->second->parts.size() != 1 || d.format.encoding == Encoding::kMxfp8 ||
         d.format.encoding == Encoding::kFp8Scaled || d.format.encoding == Encoding::kPq2_0 ||
+        d.format.encoding == Encoding::kExl3Trellis ||
         (d.format.encoding == Encoding::kNvfp4 &&
          d.format.layout != format::Layout::kGgmlNvfp4Blocks)) {
       return MakeParts(out, d, *at->second);
@@ -1604,6 +1605,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
     }
   } else if (options_.selected_source != nullptr &&
              (d.format.encoding == Encoding::kNvfp4 || d.format.encoding == Encoding::kAffine ||
+              d.format.encoding == Encoding::kExl3Trellis ||
               (d.format.encoding == Encoding::kFp8Scaled &&
                (d.format.params.block_rows == 1 ||
                 (d.format.params.block_rows == d.format.shape.ne[1] &&
@@ -1622,10 +1624,12 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
         part(extent.role, ggml_new_tensor_1d(c_, GGML_TYPE_F32, 1));
       } else if (fp8_scalar && extent.role == format::PartRole::kBlockScales) {
         part(extent.role, bytes(4, 1, 1));
-      } else if (extent.role == format::PartRole::kInputOrder) {
-        // The act-order input order: K U32, one vector for the matrix (D-133).
+      } else if (extent.role == format::PartRole::kInputOrder ||
+                 extent.role == format::PartRole::kInputSigns) {
+        // The act-order input order (K U32, D-133) or EXL3 ring input signs
+        // (K F16): one vector for the matrix.
         if (extent.bytes > static_cast<std::uint64_t>(INT64_MAX))
-          return Refused("invalid input order bytes");
+          return Refused("invalid input vector bytes");
         part(extent.role, bytes(static_cast<std::int64_t>(extent.bytes), 1, 1));
       } else {
         const auto rb = format::RowBytes(d.format, extent.role);
