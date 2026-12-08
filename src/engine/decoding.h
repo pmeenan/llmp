@@ -132,6 +132,10 @@ struct DrafterSpec {
   // scaling gamma dynamically across [0 .. max_depth] (including beyond K=5)
   // based on per-slot acceptance rate.
   bool adaptive_ema = false;
+  // Adaptive target verify width (execution::VerifyWidthSelector): drafts at
+  // the drafter's full block/depth, then trims the verified target prefix to
+  // the bucket maximizing ExpectedTokens(w) / VerifyCost(w, C, context_band).
+  bool adaptive_verify = false;
   double depth_cost = 1.16;
   // Alternatives: its unit's cost relative to the others' (the choice
   // weighs the tokens it commits by it).
@@ -313,6 +317,11 @@ struct DecodingPolicy {
   std::function<void(std::uint32_t slot, std::size_t drafter, std::uint32_t depth,
                      std::uint32_t kept, bool complete)>
       observe;
+  // Optional caller-owned acceptance profile (for conversation-persisted
+  // adaptive verify-width selection). Unset: the orchestrator uses its own
+  // per-slot profile.
+  std::function<const execution::AcceptanceProfile*(std::uint32_t slot, std::size_t drafter)>
+      profile;
   // A greedy owner's head row, read back right after its plain step or
   // verify (HeadRowReadback): `readback` names one of its output rows from
   // the step's tokens (a plain step's anchor; a verify's anchor and
@@ -447,6 +456,9 @@ class DecodingOrchestrator {
                      const std::optional<AdaptiveDraftPrior>& prior = std::nullopt);
   // Seed every slot's adaptive controllers from a loaded prior on startup.
   void SeedAdaptivePrior(const AdaptiveDraftPrior& prior);
+  const execution::VerifyWidthSelector& verify_width() const { return verify_width_; }
+  void ObserveVerifyCost(std::uint32_t wave_width, std::uint32_t max_past_positions,
+                         std::uint32_t verify_width, double duration_ms);
   const DrafterChoice& choice(std::uint32_t slot) const { return choice_.at(slot); }
 
  private:
@@ -469,9 +481,10 @@ class DecodingOrchestrator {
   DecodingPolicy policy_;
   std::vector<std::uint32_t> cursor_;               // by slot, then drafter
   std::vector<execution::DraftSchedule> adaptive_;  // by slot, then drafter
-  std::vector<AdaptiveDraftController> ema_draft_;  // by slot, then drafter
+  std::vector<AdaptiveDraftController> ema_draft_;    // by slot, then drafter
   std::vector<AdaptiveDraftController> ema_history_;  // by slot
-  std::vector<DrafterChoice> choice_;               // by slot
+  execution::VerifyWidthSelector verify_width_;
+  std::vector<DrafterChoice> choice_;  // by slot
 };
 
 }  // namespace llmp::engine

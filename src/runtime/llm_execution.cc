@@ -488,9 +488,42 @@ Status Llm::Prewarm() {
   }
   const auto& mode = speculative_->mode();
   if (mode.drafters.empty()) return {};
+  const bool adaptive_verify = mode.drafters.size() == 1 && mode.drafters[0].adaptive_verify;
   const std::uint32_t hi = verify_rows_;
   const std::uint32_t lo = verify_rows_ >= 3 ? verify_rows_ - 1 : verify_rows_;
   const auto add_verify_uniform = [&](bool sampled) {
+    if (adaptive_verify) {
+      // Order by hit probability across all wave widths first so C=4's compact
+      // verify buckets (w=2,3 -> rows=3,4) are prewarmed before secondary C=1/C=2
+      // buckets exhaust graph headroom.
+      const auto buckets = speculative_->verify_width().buckets();
+      const auto add_bucket = [&](std::uint32_t w, std::uint32_t b) {
+        if (b == 0U || std::ranges::find(buckets, b) == buckets.end()) return;
+        if (w >= 4U && b > execution::VerifyWidthSelector::kCompactWaveCap) return;
+        const std::uint32_t rows = 1U + b;
+        const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
+        add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled, invariant,
+                     en::ModelRunner::PrewarmItem::Capture::kFull);
+      };
+      // Tier 1: primary operating widths across C=1,2,4.
+      for (const std::uint32_t w : kWidths) {
+        if (w == 1U) {
+          add_bucket(w, hi > 0U ? hi - 1U : 0U);  // cold-start / high-acceptance code (w=max)
+          add_bucket(w, 3U);                      // prose/moderate sweet spot
+          add_bucket(w, 2U);
+        } else {
+          add_bucket(w, 2U);                      // C>=2 initial / prose sweet spot
+          add_bucket(w, 3U);                      // C>=2 high-acceptance compact cap
+        }
+      }
+      // Tier 2: remaining buckets (w=5, w=1, etc.).
+      for (const std::uint32_t w : kWidths) {
+        for (auto it = buckets.rbegin(); it != buckets.rend(); ++it) {
+          add_bucket(w, *it);
+        }
+      }
+      return;
+    }
     for (const std::uint32_t w : kWidths) {
       for (const std::uint32_t rows : {hi, lo}) {
         const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
@@ -500,7 +533,7 @@ Status Llm::Prewarm() {
     }
   };
   const auto add_verify_mixed = [&](bool sampled) {
-    if (lo == hi) return;
+    if (adaptive_verify || lo == hi) return;
     // C=2 mixed {hi, lo} pairs: [hi, lo] and [lo, hi].
     const bool inv2 = mode.row_invariant;
     const std::array<std::uint32_t, 2> p_hl{hi, lo};
@@ -1509,6 +1542,13 @@ en::DecodingPolicy Llm::Policy() {
       }
     };
   }
+  if (!drafter_specs_.empty() && drafter_specs_.front().adaptive_verify) {
+    policy.profile = [this](std::uint32_t slot,
+                            std::size_t) -> const execution::AcceptanceProfile* {
+      const auto b = branch(slot);
+      return b ? &BranchDecoding(**b).profile() : nullptr;
+    };
+  }
   if (branch_depth_ && !drafter_specs_.empty()) {
     policy.depth = [this](std::uint32_t slot, std::size_t) {
       const auto b = branch(slot);
@@ -1961,7 +2001,47 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
   speculative_wave_width_ = static_cast<std::uint32_t>(units.size());
   ++speculative_waves_;
   if (!speculative_) return;
+  const bool track_verify_cost =
+      !drafter_specs_.empty() && drafter_specs_.front().adaptive_verify && !units.empty();
+  const auto steady_mark = [this]() -> std::array<std::uint64_t, 3> {
+    if (!runner_) return {};
+    const en::GraphStats& g = runner_->graph_stats();
+    return {g.captured + g.refused, g.recordings, runner_->plans().size()};
+  };
+  const auto verify_steady_before =
+      track_verify_cost ? steady_mark() : std::array<std::uint64_t, 3>{};
+  const auto verify_started = track_verify_cost ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
   const en::DecodeReport report = speculative_->Step(work);
+  if (track_verify_cost && steady_mark() == verify_steady_before) {
+    const double step_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - verify_started)
+            .count();
+    bool uniform = true;
+    std::uint32_t width = 0;
+    std::uint32_t max_past = 0;
+    for (std::size_t i = 0; i < units.size(); ++i) {
+      const en::DecodeOutcome& out = report.outcomes[i];
+      const bool draft_refused =
+          std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
+      if (out.refusal || draft_refused || units[i].step.left <= out.proposed.size()) {
+        uniform = false;
+        break;
+      }
+      const auto w = static_cast<std::uint32_t>(out.proposed.size());
+      if (i == 0) {
+        width = w;
+      } else if (w != width) {
+        uniform = false;
+        break;
+      }
+      max_past = std::max(max_past, units[i].step.position);
+    }
+    if (uniform) {
+      speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(units.size()), max_past, width,
+                                      step_ms);
+    }
+  }
   std::uint32_t complete = 0;
   std::uint32_t committed = 0;
   for (std::size_t i = 0; i < units.size(); ++i) {
@@ -3208,7 +3288,49 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     }
   } wave_draft_readback_guard{runner_ ? &*runner_ : nullptr, any_sampled_wave};
   if (!speculative_) return Error("speculative engine unavailable");
+  const bool track_verify_cost = !drafter_specs_.empty() &&
+                                 drafter_specs_.front().adaptive_verify && prompts.empty() &&
+                                 !spec_work.empty() && spec_indices.size() == generations.size();
+  const auto steady_mark = [this]() -> std::array<std::uint64_t, 3> {
+    if (!runner_) return {};
+    const en::GraphStats& g = runner_->graph_stats();
+    return {g.captured + g.refused, g.recordings, runner_->plans().size()};
+  };
+  const auto verify_steady_before =
+      track_verify_cost ? steady_mark() : std::array<std::uint64_t, 3>{};
+  const auto verify_started = track_verify_cost ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
   const en::DecodeReport report = speculative_->Step(spec_work, verify_runner);
+  if (track_verify_cost && verify_ran && steady_mark() == verify_steady_before) {
+    const double step_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - verify_started)
+            .count();
+    bool uniform = true;
+    std::uint32_t verified_width = 0;
+    std::uint32_t max_past = 0;
+    for (std::size_t k = 0; k < spec_work.size(); ++k) {
+      const PreparedGeneration& unit = generations[spec_indices[k]];
+      const en::DecodeOutcome& out = report.outcomes[k];
+      const bool draft_refused =
+          std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
+      if (out.refusal || draft_refused || unit.step.left <= out.proposed.size()) {
+        uniform = false;
+        break;
+      }
+      const auto w = static_cast<std::uint32_t>(out.proposed.size());
+      if (k == 0) {
+        verified_width = w;
+      } else if (w != verified_width) {
+        uniform = false;
+        break;
+      }
+      max_past = std::max(max_past, unit.step.position);
+    }
+    if (uniform) {
+      speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
+                                      verified_width, step_ms);
+    }
+  }
   if (!verify_ran && (!prompts.empty() || spec_indices.size() < generations.size())) {
     (void)verify_runner({}, {}, {});
   }

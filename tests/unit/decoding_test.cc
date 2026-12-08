@@ -3654,4 +3654,180 @@ TEST(ChainedGreedyDraftTest, BatchedC4PolicyDepthHarmonizesAndChainsDrafts) {
   }
 }
 
+class DecodingTest4 : public DecodingFixture {
+ protected:
+  std::uint32_t Slots() const override { return 4U; }
+  md::Rollback KvRollback() const override { return md::Rollback::kTruncate; }
+};
+
+TEST_F(DecodingTest, AdaptiveVerifyWidthBlockDrafterDraftsFullBlockAndTrimsVerify) {
+  en::DrafterSpec block = Block(7);
+  block.anchor_row = true;
+  block.draft_before_limit = true;
+  block.adaptive_verify = true;
+  auto policy = Policy();
+  policy.propose =
+      [this](std::uint32_t slot, std::size_t drafter, std::span<const std::byte> out,
+             std::uint32_t want,
+             std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
+    const auto rows = Rows(out);
+    auto& kept = draft_rows_[{slot, drafter}];
+    kept.insert(kept.end(), rows.begin(), rows.end());
+    std::vector<std::int32_t> proposed;
+    for (const auto& row : rows) proposed.push_back(Truth(row.position));
+    if (proposed.size() > want) proposed.resize(want);
+    return proposed;
+  };
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .combine = en::DecodingMode::Drafters::kCascade,
+                 .row_invariant = false},
+                std::move(policy));
+  const std::array<std::uint32_t, 3> prompts = {40, 41, 42};
+  Prefill(prompts, &o);
+
+  // High-acceptance C=1 code: stays at full verify width w=7 (8 target rows)
+  // while drafting full B=8 block rows.
+  accept_[0] = 7U;
+  for (int step = 0; step < 8; ++step) {
+    const auto rep = Unit(o, {0});
+    const auto& out = rep.outcomes[0];
+    ASSERT_FALSE(out.refusal) << out.refusal->what;
+    ASSERT_EQ(out.drafts.size(), 1U);
+    EXPECT_EQ(out.drafts[0].depth, 7U);
+    EXPECT_EQ(out.drafts[0].proposed, 7U);
+    EXPECT_EQ(out.proposed.size(), 7U);
+    EXPECT_EQ(verify_rows_[0].size(), 8U);
+    EXPECT_EQ(out.kept, 8U);
+    EXPECT_TRUE(out.full);
+  }
+
+  // Low-acceptance C=1 prose on slot 1 (only 1 draft accepted): cold-start
+  // guard holds w=7 for the first 4 steps, then shrinks verify width while
+  // still drafting the full B=8 block.
+  accept_[1] = 1U;
+  std::uint32_t shrunk_width = 7U;
+  for (int step = 0; step < 12; ++step) {
+    const auto rep = Unit(o, {1});
+    const auto& out = rep.outcomes[0];
+    ASSERT_FALSE(out.refusal) << out.refusal->what;
+    ASSERT_EQ(out.drafts.size(), 1U);
+    EXPECT_EQ(out.drafts[0].depth, 7U);
+    EXPECT_EQ(out.drafts[0].proposed, 7U);
+    EXPECT_EQ(verify_rows_[1].size(), out.proposed.size() + 1U);
+    EXPECT_TRUE(out.full);
+    if (step < static_cast<int>(llmp::execution::VerifyWidthSelector::kColdStartSteps)) {
+      EXPECT_EQ(out.proposed.size(), 7U) << "cold start step " << step;
+    } else {
+      shrunk_width = std::min(shrunk_width, static_cast<std::uint32_t>(out.proposed.size()));
+    }
+  }
+  EXPECT_LT(shrunk_width, 7U);
+  EXPECT_GE(shrunk_width, 1U);
+}
+
+TEST_F(DecodingTest4, AdaptiveVerifyWidthC4HarmonizesToCompactWidth) {
+  en::DrafterSpec block = Block(7);
+  block.anchor_row = true;
+  block.draft_before_limit = true;
+  block.adaptive_verify = true;
+  auto policy = Policy();
+  policy.propose =
+      [this](std::uint32_t slot, std::size_t drafter, std::span<const std::byte> out,
+             std::uint32_t want,
+             std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
+    const auto rows = Rows(out);
+    auto& kept = draft_rows_[{slot, drafter}];
+    kept.insert(kept.end(), rows.begin(), rows.end());
+    std::vector<std::int32_t> proposed;
+    for (const auto& row : rows) proposed.push_back(Truth(row.position));
+    if (proposed.size() > want) proposed.resize(want);
+    return proposed;
+  };
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .combine = en::DecodingMode::Drafters::kCascade,
+                 .row_invariant = false},
+                std::move(policy));
+  const std::array<std::uint32_t, 4> prompts = {40, 41, 42, 43};
+  Prefill(prompts, &o);
+
+  // Moderate acceptance on C=4: all 4 slots draft full B=8 and harmonize to
+  // the same compact verify width <= kCompactWaveCap (3).
+  accept_ = {2U, 1U, 2U, 1U};
+  for (int step = 0; step < 6; ++step) {
+    const auto rep = Unit(o, {0, 1, 2, 3});
+    const std::size_t expected_w = rep.outcomes[0].proposed.size();
+    EXPECT_LE(expected_w, llmp::execution::VerifyWidthSelector::kCompactWaveCap);
+    EXPECT_GE(expected_w, 1U);
+    for (std::uint32_t slot = 0; slot < 4U; ++slot) {
+      const auto& out = rep.outcomes[slot];
+      ASSERT_FALSE(out.refusal) << out.refusal->what;
+      ASSERT_EQ(out.drafts.size(), 1U);
+      EXPECT_EQ(out.drafts[0].depth, 7U);
+      EXPECT_EQ(out.drafts[0].proposed, 7U);
+      EXPECT_EQ(out.proposed.size(), expected_w) << "slot " << slot;
+      EXPECT_EQ(verify_rows_[slot].size(), expected_w + 1U) << "slot " << slot;
+      EXPECT_TRUE(out.full);
+    }
+  }
+}
+
+TEST_F(DecodingTest, AdaptiveVerifyWidthZeroAndTrimmedComplete) {
+  en::DrafterSpec block = Block(7);
+  block.anchor_row = true;
+  block.adaptive_verify = true;
+  block.draft_before_limit = true;
+  bool observed_trimmed_complete = false;
+  auto policy = Policy();
+  policy.propose = [this](std::uint32_t slot, std::size_t drafter,
+                          std::span<const std::byte> outputs, std::uint32_t want,
+                          std::span<const float>) -> std::expected<std::vector<std::int32_t>,
+                                                                   std::string> {
+    const auto rows = Rows(outputs);
+    auto& kept = draft_rows_[{slot, drafter}];
+    kept.insert(kept.end(), rows.begin(), rows.end());
+    std::vector<std::int32_t> proposed;
+    for (const auto& row : rows) proposed.push_back(Truth(row.position));
+    if (proposed.size() > want) proposed.resize(want);
+    return proposed;
+  };
+  policy.observe = [&](std::uint32_t, std::size_t, std::uint32_t depth, std::uint32_t,
+                       bool complete) {
+    if (depth == 7U && complete) observed_trimmed_complete = true;
+  };
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .combine = en::DecodingMode::Drafters::kCascade,
+                 .row_invariant = false},
+                std::move(policy));
+  const std::array<std::uint32_t, 1> prompts = {32};
+  Prefill(prompts, &o);
+
+  // Zero acceptance: once past cold-start, selector drops to w=0 (anchor-only
+  // verify, 1 row). Verify Accept/positions stay in sync and trimmed steps do
+  // not mark policy.observe complete=true.
+  accept_ = {0U};
+  bool saw_zero_width = false;
+  for (int step = 0; step < 30; ++step) {
+    const std::uint32_t pos_before = runner_->slots().positions(0);
+    const auto rep = Unit(o, {0});
+    const auto& out = rep.outcomes[0];
+    ASSERT_FALSE(out.refusal) << out.refusal->what;
+    EXPECT_EQ(out.kept, 1U);
+    EXPECT_EQ(runner_->slots().positions(0), pos_before + 1U);
+    if (out.proposed.empty()) {
+      saw_zero_width = true;
+      EXPECT_EQ(verify_rows_[0].size(), 1U);
+    }
+    if (out.proposed.size() < 7U) {
+      // Trimmed steps must not report complete=true to policy.observe.
+      EXPECT_FALSE(observed_trimmed_complete);
+    } else {
+      observed_trimmed_complete = false;
+    }
+  }
+  EXPECT_TRUE(saw_zero_width);
+}
+
 }  // namespace

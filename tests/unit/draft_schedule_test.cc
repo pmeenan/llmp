@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -152,6 +153,232 @@ TEST(DraftScheduleTest, LoadRefusesWordsNoStateCouldGive) {
   EXPECT_TRUE(refused(6, 1));                                   // a probe while preferring max
   EXPECT_TRUE(refused(7, std::bit_cast<std::uint64_t>(1.5)));   // p > 1
   EXPECT_TRUE(refused(7 + AcceptanceProfile::kMaxDepth, 129));  // seen past the memory
+}
+
+TEST(VerifyWidthSelectorTest, BucketsAndContextBands) {
+  using llmp::execution::VerifyWidthSelector;
+  const VerifyWidthSelector sel7(7);
+  const std::vector<std::uint32_t> expected7{0U, 1U, 2U, 3U, 5U, 7U};
+  EXPECT_EQ(std::vector<std::uint32_t>(sel7.buckets().begin(), sel7.buckets().end()), expected7);
+
+  const VerifyWidthSelector sel4(4);
+  const std::vector<std::uint32_t> expected4{0U, 1U, 2U, 3U, 4U};
+  EXPECT_EQ(std::vector<std::uint32_t>(sel4.buckets().begin(), sel4.buckets().end()), expected4);
+
+  EXPECT_EQ(VerifyWidthSelector::ContextBand(0U), 0U);
+  EXPECT_EQ(VerifyWidthSelector::ContextBand(2047U), 0U);
+  EXPECT_EQ(VerifyWidthSelector::ContextBand(2048U), 1U);
+  EXPECT_EQ(VerifyWidthSelector::ContextBand(8192U), 2U);
+  EXPECT_EQ(VerifyWidthSelector::ContextBand(32768U), 3U);
+}
+
+TEST(VerifyWidthSelectorTest, ColdStartShortPromptGuardProtectsC1ShortPromptsOnly) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector sel(7);
+  AcceptanceProfile prof;
+  const std::array<const AcceptanceProfile*, 1> c1{&prof};
+
+  // C=1, short prompt (< 2048), < 4 steps: held at max_depth (7).
+  for (std::uint64_t step = 0; step < VerifyWidthSelector::kColdStartSteps; ++step) {
+    const auto choice = sel.Choose(c1, /*max_past_positions=*/512U, 7U);
+    EXPECT_EQ(choice.width, 7U) << step;
+    EXPECT_TRUE(choice.cold_start) << step;
+    EXPECT_FALSE(choice.probing);
+    prof.Observe(ProposalSource::kLearnedDrafter, 7, 1);
+  }
+  // After 4 low-acceptance steps, cold start ends and width shrinks.
+  const auto after = sel.Choose(c1, /*max_past_positions=*/512U, 7U);
+  EXPECT_FALSE(after.cold_start);
+  EXPECT_LT(after.width, 7U);
+
+  // Long prompt (>= 2048) does NOT hold at max_depth during cold start.
+  AcceptanceProfile fresh;
+  const std::array<const AcceptanceProfile*, 1> c1_fresh{&fresh};
+  const auto long_prompt = sel.Choose(c1_fresh, /*max_past_positions=*/4096U, 7U);
+  EXPECT_FALSE(long_prompt.cold_start);
+  EXPECT_LT(long_prompt.width, 7U);
+}
+
+TEST(VerifyWidthSelectorTest, ProseShrinksAndCodeStaysAtMaxDepth) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector sel(7);
+
+  // Low-acceptance prose: p_1 ~ 0.6, p_2 ~ 0.4, p_3+ ~ 0.2.
+  AcceptanceProfile prose;
+  for (int i = 0; i < 40; ++i) {
+    prose.Observe(ProposalSource::kLearnedDrafter, 7, (i % 5 == 0) ? 2U : ((i % 2 == 0) ? 1U : 0U));
+  }
+  const std::array<const AcceptanceProfile*, 1> c1_prose{&prose};
+  const auto prose_choice = sel.Choose(c1_prose, 256U, 7U);
+  EXPECT_FALSE(prose_choice.cold_start);
+  EXPECT_LE(prose_choice.width, 3U);
+  EXPECT_GE(prose_choice.width, 1U);
+
+  // High-acceptance code: all 7 drafts accepted.
+  AcceptanceProfile code;
+  for (int i = 0; i < 20; ++i) {
+    code.Observe(ProposalSource::kLearnedDrafter, 7, 7U);
+  }
+  const std::array<const AcceptanceProfile*, 1> c1_code{&code};
+  const auto code_choice = sel.Choose(c1_code, 256U, 7U);
+  EXPECT_FALSE(code_choice.cold_start);
+  EXPECT_EQ(code_choice.width, 7U);
+}
+
+TEST(VerifyWidthSelectorTest, C4CompactCapShrinksOnModerateAcceptance) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector sel(7);
+
+  // Moderate acceptance (AL ~ 2.5): C=4 must stay <= kCompactWaveCap (3).
+  std::array<AcceptanceProfile, 4> profs;
+  for (auto& p : profs) {
+    for (int i = 0; i < 20; ++i) {
+      p.Observe(ProposalSource::kLearnedDrafter, 7, (i % 2 == 0) ? 2U : 1U);
+    }
+  }
+  const std::array<const AcceptanceProfile*, 4> c4{&profs[0], &profs[1], &profs[2], &profs[3]};
+  const auto choice = sel.Choose(c4, 256U, 7U);
+  EXPECT_FALSE(choice.cold_start);
+  EXPECT_LE(choice.width, VerifyWidthSelector::kCompactWaveCap);
+  EXPECT_GE(choice.width, 1U);
+}
+
+TEST(VerifyWidthSelectorTest, OlsLinearCostFitAndOutlierRejection) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector sel(7);
+
+  // Before 3 distinct widths, uses uncalibrated prior.
+  EXPECT_FALSE(sel.CostModel(1U, 0U).calibrated);
+  sel.ObserveCost(1U, 0U, 1U, 21.5);
+  sel.ObserveCost(1U, 0U, 1U, 21.5);
+  sel.ObserveCost(1U, 0U, 3U, 28.5);
+  sel.ObserveCost(1U, 0U, 3U, 28.5);
+  EXPECT_FALSE(sel.CostModel(1U, 0U).calibrated);
+
+  // 3rd width completes exact linear relation y = 18.0 + 3.5 * w.
+  sel.ObserveCost(1U, 0U, 7U, 42.5);
+  const auto fit = sel.CostModel(1U, 0U);
+  ASSERT_TRUE(fit.calibrated);
+  EXPECT_NEAR(fit.c0, 18.0, 1e-6);
+  EXPECT_NEAR(fit.c1, 3.5, 1e-6);
+  EXPECT_NEAR(sel.VerifyCost(5U, 1U, 0U), 35.5, 1e-6);
+
+  // Outlier spike (> 4x min_warm = 4 * 21.5 = 86.0) is rejected.
+  sel.ObserveCost(1U, 0U, 7U, 250.0);
+  const auto after_spike = sel.CostModel(1U, 0U);
+  EXPECT_NEAR(after_spike.c0, 18.0, 1e-6);
+  EXPECT_NEAR(after_spike.c1, 3.5, 1e-6);
+}
+
+TEST(VerifyWidthSelectorTest, HopelessWidthPruningAndRepaymentBackoff) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector sel(7);
+
+  // Very low acceptance at depth 1: 0/40 accepted -> p_1 = 0.5 / 41 ~ 0.012.
+  // Even if every position > 1 accepted 100%, E_opt(5) ~ 1.06, 1.06 / 1.50 < E(1) / 1.10,
+  // so wider widths are mathematically hopeless.
+  AcceptanceProfile hopeless_prof;
+  for (int i = 0; i < 40; ++i) {
+    hopeless_prof.Observe(ProposalSource::kLearnedDrafter, 7, 0U);
+  }
+  const std::array<const AcceptanceProfile*, 1> h_ptrs{&hopeless_prof};
+  EXPECT_TRUE(sel.IsHopeless(h_ptrs, 1U, 5U, 1U, 0U));
+  EXPECT_TRUE(sel.IsHopeless(h_ptrs, 1U, 7U, 1U, 0U));
+
+  // Moderate acceptance where w=2 wins, w=3 is NOT hopeless (high survival at w=2,
+  // but p_3 is currently low so w=2 beats w=3).
+  AcceptanceProfile probe_prof;
+  for (int i = 0; i < 30; ++i) {
+    probe_prof.Observe(ProposalSource::kLearnedDrafter, 7, 2U);
+  }
+  const std::array<const AcceptanceProfile*, 1> p_ptrs{&probe_prof};
+  const auto initial = sel.Choose(p_ptrs, 256U, 7U);
+  ASSERT_EQ(initial.width, 2U);
+  ASSERT_FALSE(initial.probing);
+  ASSERT_FALSE(sel.IsHopeless(p_ptrs, 2U, 3U, 1U, 0U));
+
+  // Run steps until first probe fires, verify failed probe backs off.
+  int first_probe_step = -1;
+  for (int step = 0; step < 64; ++step) {
+    const auto c = sel.Choose(p_ptrs, 256U, 7U);
+    sel.ObserveStep(p_ptrs, 256U, c);
+    if (c.probing) {
+      first_probe_step = step;
+      EXPECT_EQ(c.width, 3U);
+      break;
+    }
+  }
+  ASSERT_GE(first_probe_step, static_cast<int>(VerifyWidthSelector::kBaseProbeInterval));
+
+  int second_probe_gap = -1;
+  for (int step = 0; step < 128; ++step) {
+    const auto c = sel.Choose(p_ptrs, 256U, 7U);
+    sel.ObserveStep(p_ptrs, 256U, c);
+    if (c.probing) {
+      second_probe_gap = step;
+      break;
+    }
+  }
+  ASSERT_GT(second_probe_gap, first_probe_step);
+
+  // Ceiling-clip fast recovery: 3 consecutive full-acceptance steps trigger an
+  // immediate probe even after exponential backoff.
+  for (int i = 0; i < 3; ++i) {
+    const auto c = sel.Choose(p_ptrs, 256U, 7U);
+    sel.ObserveStep(p_ptrs, 256U, c, /*ceiling_clipped=*/true);
+  }
+  const auto fast_probe = sel.Choose(p_ptrs, 256U, 7U);
+  EXPECT_TRUE(fast_probe.probing);
+  EXPECT_EQ(fast_probe.width, 3U);
+}
+
+TEST(VerifyWidthSelectorTest, EdgeCasesAndNumericalStability) {
+  using llmp::execution::VerifyWidthSelector;
+  // max_depth == 0 clamps to 1, max_depth == 1 has buckets {0, 1}.
+  const VerifyWidthSelector sel0(0U);
+  EXPECT_EQ(sel0.max_depth(), 1U);
+  EXPECT_EQ(sel0.buckets().size(), 2U);
+  const VerifyWidthSelector sel1(1U);
+  EXPECT_EQ(sel1.max_depth(), 1U);
+  EXPECT_EQ(sel1.buckets().size(), 2U);
+
+  // ContextBand bounds: 0, boundaries, >1M, UINT32_MAX.
+  EXPECT_EQ(VerifyWidthSelector::ContextBand(0U), 0U);
+  EXPECT_EQ(VerifyWidthSelector::ContextBand(2047U), 0U);
+  EXPECT_EQ(VerifyWidthSelector::ContextBand(2048U), 1U);
+  EXPECT_EQ(VerifyWidthSelector::ContextBand(8192U), 2U);
+  EXPECT_EQ(VerifyWidthSelector::ContextBand(32768U), 3U);
+  EXPECT_EQ(VerifyWidthSelector::ContextBand(2'000'000U), 3U);
+  EXPECT_EQ(VerifyWidthSelector::ContextBand(UINT32_MAX), 3U);
+
+  // C == 0 and C > kMaxWaveWidth clamp cleanly without out-of-bounds access.
+  VerifyWidthSelector sel(7U);
+  EXPECT_GT(sel.VerifyCost(3U, 0U, 0U), 0.0);
+  EXPECT_GT(sel.VerifyCost(3U, 32U, 99U), 0.0);
+
+  // Non-finite, zero, negative, and out-of-range cost observations are ignored.
+  sel.ObserveCost(1U, 0U, 1U, std::numeric_limits<double>::quiet_NaN());
+  sel.ObserveCost(1U, 0U, 2U, std::numeric_limits<double>::infinity());
+  sel.ObserveCost(1U, 0U, 3U, -5.0);
+  sel.ObserveCost(1U, 0U, 5U, 0.0);
+  sel.ObserveCost(1U, 99U, 1U, 10.0);
+  sel.ObserveCost(1U, 0U, 99U, 10.0);
+  EXPECT_FALSE(sel.CostModel(1U, 0U).calibrated);
+
+  // Negative OLS slope clamps c1 to 0 and keeps finite positive c0.
+  sel.ObserveCost(2U, 0U, 1U, 20.0);
+  sel.ObserveCost(2U, 0U, 3U, 15.0);
+  sel.ObserveCost(2U, 0U, 7U, 10.0);
+  const auto flat = sel.CostModel(2U, 0U);
+  EXPECT_TRUE(flat.calibrated);
+  EXPECT_DOUBLE_EQ(flat.c1, 0.0);
+  EXPECT_GT(flat.c0, 0.0);
+
+  // Empty profiles or max_allowed_width == 0 returns width 0 safely.
+  AcceptanceProfile prof;
+  const std::array<const AcceptanceProfile*, 1> ptrs{&prof};
+  EXPECT_EQ(sel.Choose({}, 256U, 7U).width, 0U);
+  EXPECT_EQ(sel.Choose(ptrs, 256U, 0U).width, 0U);
 }
 
 }  // namespace

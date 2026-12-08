@@ -119,4 +119,283 @@ std::optional<DraftSchedule> DraftSchedule::Load(std::span<const std::uint64_t> 
   return out;
 }
 
+namespace {
+
+double AvgExpectedTokens(std::span<const AcceptanceProfile* const> profiles,
+                         std::uint32_t width) noexcept {
+  double sum = 0.0;
+  std::size_t n = 0;
+  for (const AcceptanceProfile* p : profiles) {
+    if (p == nullptr) continue;
+    sum += p->ExpectedTokens(ProposalSource::kLearnedDrafter, width);
+    ++n;
+  }
+  return n > 0 ? sum / static_cast<double>(n) : 1.0;
+}
+
+double AvgPrefixSurvival(std::span<const AcceptanceProfile* const> profiles,
+                         std::uint32_t width) noexcept {
+  double sum = 0.0;
+  std::size_t n = 0;
+  for (const AcceptanceProfile* p : profiles) {
+    if (p == nullptr) continue;
+    double surv = 1.0;
+    for (std::uint32_t d = 1; d <= width; ++d) {
+      surv *= p->Conditional(ProposalSource::kLearnedDrafter, d);
+    }
+    sum += surv;
+    ++n;
+  }
+  return n > 0 ? sum / static_cast<double>(n) : 0.0;
+}
+
+std::size_t WaveIndex(std::uint32_t wave_width) noexcept {
+  return static_cast<std::size_t>(
+             std::clamp(wave_width, 1U, VerifyWidthSelector::kMaxWaveWidth)) -
+         1U;
+}
+
+}  // namespace
+
+VerifyWidthSelector::VerifyWidthSelector(std::uint32_t max_depth)
+    : max_depth_(
+          std::clamp(max_depth, 1U, static_cast<std::uint32_t>(AcceptanceProfile::kMaxDepth))) {
+  static constexpr std::array<std::uint32_t, 6> kCanonicalBuckets{0U, 1U, 2U, 3U, 5U, 7U};
+  buckets_.reserve(kCanonicalBuckets.size());
+  for (const std::uint32_t b : kCanonicalBuckets) {
+    if (b <= max_depth_) buckets_.push_back(b);
+  }
+  if (buckets_.empty() || buckets_.back() != max_depth_) buckets_.push_back(max_depth_);
+}
+
+std::size_t VerifyWidthSelector::ContextBand(std::uint32_t past_positions) noexcept {
+  if (past_positions < kShortPromptLimit) return 0U;
+  if (past_positions < 8192U) return 1U;
+  if (past_positions < 32768U) return 2U;
+  return 3U;
+}
+
+VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
+    std::uint32_t wave_width, std::size_t context_band) const noexcept {
+  const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
+  const std::size_t band = std::min(context_band, kContextBands - 1U);
+  // Both c_0 (fixed draft pass + base C-row verify floor) and c_1 scale with C,
+  // so c_1 / c_0 stays near ~0.11 across wave widths while context band adds
+  // KV-read slope; C >= 4's compact cap separately bounds C * (1 + w).
+  const double prior_c1 =
+      (0.11 + (0.005 * static_cast<double>(c - 1U))) * (1.0 + (0.15 * static_cast<double>(band)));
+  const LinearCost prior{.c0 = 1.0, .c1 = prior_c1, .calibrated = false};
+
+  const CostCell& cell = costs_[WaveIndex(c)][band];
+  std::size_t n = 0;
+  double sum_w = 0.0;
+  double sum_y = 0.0;
+  for (std::size_t w = 0; w < cell.timings.size(); ++w) {
+    if (cell.timings[w].count == 0) continue;
+    ++n;
+    sum_w += static_cast<double>(w);
+    sum_y += cell.timings[w].mean_ms;
+  }
+  if (n < kMinOlsWidths) return prior;
+
+  const double mean_w = sum_w / static_cast<double>(n);
+  const double mean_y = sum_y / static_cast<double>(n);
+  double s_ww = 0.0;
+  double s_wy = 0.0;
+  for (std::size_t w = 0; w < cell.timings.size(); ++w) {
+    if (cell.timings[w].count == 0) continue;
+    const double dw = static_cast<double>(w) - mean_w;
+    const double dy = cell.timings[w].mean_ms - mean_y;
+    s_ww += dw * dw;
+    s_wy += dw * dy;
+  }
+  if (s_ww <= 1e-12) return prior;
+
+  double c1 = s_wy / s_ww;
+  double c0 = mean_y - (c1 * mean_w);
+  if (c1 < 0.0) {
+    c1 = 0.0;
+    c0 = mean_y;
+  }
+  if (!std::isfinite(c0) || !std::isfinite(c1) || c0 <= 1e-6) return prior;
+  return LinearCost{.c0 = c0, .c1 = c1, .calibrated = true};
+}
+
+bool VerifyWidthSelector::IsHopeless(std::span<const AcceptanceProfile* const> profiles,
+                                     std::uint32_t current, std::uint32_t wider,
+                                     std::uint32_t wave_width,
+                                     std::size_t context_band) const noexcept {
+  if (wider <= current) return true;
+  const LinearCost cost = CostModel(wave_width, context_band);
+  const double cost_cur = cost.At(current);
+  const double cost_wide = cost.At(wider);
+  if (cost_cur <= 0.0 || cost_wide <= 0.0) return false;
+  const double e_cur = AvgExpectedTokens(profiles, current);
+  const double surv = AvgPrefixSurvival(profiles, current);
+  const double e_opt = e_cur + (surv * static_cast<double>(wider - current));
+  return (e_opt / cost_wide) <= (e_cur / cost_cur);
+}
+
+std::uint32_t VerifyWidthSelector::EffectiveCap(std::span<const AcceptanceProfile* const> profiles,
+                                                std::uint32_t wave_width,
+                                                std::uint32_t max_allowed_width) const noexcept {
+  std::uint32_t cap = std::min(max_depth_, max_allowed_width);
+  if (wave_width >= 4U && cap > kCompactWaveCap) {
+    const std::uint32_t ref_w = std::min(kCompactWaveCap, max_depth_);
+    if (AvgExpectedTokens(profiles, ref_w) < kHighAcceptanceE3) {
+      cap = kCompactWaveCap;
+    }
+  }
+  return cap;
+}
+
+std::uint32_t VerifyWidthSelector::BestBucket(std::span<const AcceptanceProfile* const> profiles,
+                                              std::uint32_t wave_width, std::size_t context_band,
+                                              std::uint32_t cap) const noexcept {
+  const LinearCost cost = CostModel(wave_width, context_band);
+  std::uint32_t best_w = 0;
+  double best_rate = -1.0;
+  for (const std::uint32_t w : buckets_) {
+    if (w > cap) break;
+    const double c = cost.At(w);
+    if (c <= 0.0) continue;
+    const double rate = AvgExpectedTokens(profiles, w) / c;
+    // Strict > breaks ties in favour of the narrower width (less compute/memory).
+    if (rate > best_rate) {
+      best_rate = rate;
+      best_w = w;
+    }
+  }
+  return best_w;
+}
+
+VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
+    std::span<const AcceptanceProfile* const> profiles, std::uint32_t max_past_positions,
+    std::uint32_t max_allowed_width) const {
+  if (max_allowed_width == 0U || profiles.empty()) {
+    return Selection{.width = 0U, .probing = false, .cold_start = false};
+  }
+  const auto wave_width = static_cast<std::uint32_t>(profiles.size());
+  const std::size_t band = ContextBand(max_past_positions);
+
+  // Cold-start / short-prompt guard: on C == 1 short prompts, stay at
+  // max_depth (snapped to allowed cap) until enough steps have been observed so
+  // high-acceptance code prompts are never penalized during warm-up.
+  if (wave_width == 1U && max_past_positions < kShortPromptLimit && profiles[0] != nullptr &&
+      profiles[0]->Steps(ProposalSource::kLearnedDrafter) < kColdStartSteps) {
+    std::uint32_t w = 0U;
+    const std::uint32_t cap = std::min(max_depth_, max_allowed_width);
+    for (const std::uint32_t b : buckets_) {
+      if (b <= cap) w = b;
+    }
+    return Selection{.width = w, .probing = false, .cold_start = true};
+  }
+
+  const std::uint32_t cap = EffectiveCap(profiles, wave_width, max_allowed_width);
+  const std::uint32_t best_w = BestBucket(profiles, wave_width, band, cap);
+
+  // Look for the next wider eligible non-hopeless bucket to probe on a
+  // repayment-bound schedule.
+  std::optional<std::uint32_t> probe_w;
+  for (const std::uint32_t w : buckets_) {
+    if (w <= best_w) continue;
+    if (w > cap) break;
+    if (!IsHopeless(profiles, best_w, w, wave_width, band)) {
+      probe_w = w;
+      break;
+    }
+  }
+  if (probe_w) {
+    const ProbeState& state = probes_[WaveIndex(wave_width)];
+    const LinearCost cost = CostModel(wave_width, band);
+    const double cost_best = cost.At(best_w);
+    const double cost_probe = cost.At(*probe_w);
+    const double overhead =
+        cost_best > 0.0 ? std::max(0.0, (cost_probe / cost_best) - 1.0) : 0.0;
+    // Cap worst-case probe overhead at ~2% via repayment-bound spacing.
+    constexpr double kMaxProbeOverheadFraction = 0.02;
+    const double raw_repayment = std::ceil(overhead / kMaxProbeOverheadFraction);
+    const std::uint32_t repayment_interval =
+        (!std::isfinite(raw_repayment) || raw_repayment >= static_cast<double>(kMaxProbeInterval))
+            ? kMaxProbeInterval
+            : static_cast<std::uint32_t>(std::max(0.0, raw_repayment));
+    const std::uint32_t interval =
+        std::clamp(std::max(state.backoff_interval, repayment_interval), kBaseProbeInterval,
+                   kMaxProbeInterval);
+    if (state.steps_since_probe >= interval) {
+      return Selection{.width = *probe_w, .probing = true, .cold_start = false};
+    }
+  }
+  return Selection{.width = best_w, .probing = false, .cold_start = false};
+}
+
+void VerifyWidthSelector::ObserveStep(std::span<const AcceptanceProfile* const> profiles,
+                                      std::uint32_t max_past_positions, Selection chosen,
+                                      bool ceiling_clipped) {
+  if (profiles.empty() || chosen.cold_start) return;
+  const auto wave_width = static_cast<std::uint32_t>(profiles.size());
+  const std::size_t band = ContextBand(max_past_positions);
+  const std::uint32_t cap = EffectiveCap(profiles, wave_width, max_depth_);
+  const std::uint32_t new_best = BestBucket(profiles, wave_width, band, cap);
+  ProbeState& state = probes_[WaveIndex(wave_width)];
+  constexpr std::uint32_t kCeilingProbeTrigger = 3U;
+  if (chosen.probing) {
+    state.steps_since_probe = 0U;
+    if (new_best >= chosen.width) {
+      state.backoff_interval = kBaseProbeInterval;
+      state.ceiling_hits = ceiling_clipped ? 2U : 0U;
+    } else if (ceiling_clipped && chosen.width < cap) {
+      // Every verified draft at the probed width was accepted (regime shift
+      // from prose to code): keep probing without exponential backoff.
+      state.backoff_interval = kBaseProbeInterval;
+      state.ceiling_hits = kCeilingProbeTrigger - 1U;
+      state.steps_since_probe = kMaxProbeInterval;
+    } else {
+      state.backoff_interval = std::min(state.backoff_interval * 2U, kMaxProbeInterval);
+      state.ceiling_hits = 0U;
+    }
+  } else if (new_best > state.last_best_width) {
+    state.backoff_interval = kBaseProbeInterval;
+    state.steps_since_probe = 0U;
+    state.ceiling_hits = ceiling_clipped ? 1U : 0U;
+  } else {
+    ++state.steps_since_probe;
+    if (ceiling_clipped && chosen.width < cap) {
+      if (++state.ceiling_hits >= kCeilingProbeTrigger) {
+        state.backoff_interval = kBaseProbeInterval;
+        state.steps_since_probe = kMaxProbeInterval;
+      }
+    } else if (state.ceiling_hits > 0U) {
+      --state.ceiling_hits;
+    }
+  }
+  state.last_best_width = new_best;
+}
+
+void VerifyWidthSelector::ObserveCost(std::uint32_t wave_width, std::size_t context_band,
+                                      std::uint32_t width, double duration_ms) noexcept {
+  if (width > AcceptanceProfile::kMaxDepth || context_band >= kContextBands ||
+      !std::isfinite(duration_ms) || duration_ms <= 0.0) {
+    return;
+  }
+  CostCell& cell = costs_[WaveIndex(wave_width)][context_band];
+  // Reject obvious graph-capture / preemption outliers once any width is warm.
+  double min_warm = 0.0;
+  for (const WidthTiming& t : cell.timings) {
+    if (t.count >= 2U && (min_warm == 0.0 || t.mean_ms < min_warm)) {
+      min_warm = t.mean_ms;
+    }
+  }
+  if (min_warm > 0.0 && duration_ms > 4.0 * min_warm) return;
+
+  WidthTiming& t = cell.timings[width];
+  ++t.count;
+  const double alpha = std::max(1.0 / static_cast<double>(t.count), 1.0 / 32.0);
+  t.mean_ms = (t.count == 1U) ? duration_ms : (t.mean_ms + (alpha * (duration_ms - t.mean_ms)));
+}
+
+void VerifyWidthSelector::ResetProbeState() noexcept {
+  for (ProbeState& s : probes_) s = ProbeState{};
+}
+
 }  // namespace llmp::execution

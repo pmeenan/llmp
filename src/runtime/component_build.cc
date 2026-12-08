@@ -1403,6 +1403,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                   .features = !block,
                   .adaptive = mtp && depth >= 3 && depth <= 7,
                   .adaptive_ema = !block && depth >= 2 && !(mtp && depth >= 3 && depth <= 7),
+                  .adaptive_verify = block && depth >= 2 && depth <= 7,
                   .depth_cost = mtp ? settings.depth_cost_ratio.value : non_mtp_cost,
                   .device_tokens = serving_policy->device_tokens(),
                   .draft_before_limit = true,

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "execution/acceptance_profile.h"
 
@@ -85,6 +86,114 @@ class DraftSchedule {
   std::uint32_t since_probe_ = 0;
   std::uint32_t probe_left_ = 0;
   AcceptanceProfile profile_;
+};
+
+// Generalized acceptance-per-cost target verify-width selector.
+//
+// Decouples a drafter's full draft width (e.g. a block drafter's trained
+// block) from the target verify prefix width w in [0, max_depth] (verifying
+// 1 + w target rows). Chooses
+//
+//   w* = argmax_{w in buckets} ExpectedTokens(w) / VerifyCost(w, C, band)
+//
+// where ExpectedTokens(w) comes from AcceptanceProfile and VerifyCost(w, C,
+// band) uses a per-(wave_width, context_band) linear cost model c_0 + c_1 * w
+// calibrated via OLS once >= kMinOlsWidths distinct widths are observed,
+// falling back to a wave-width- and context-band-aware analytical prior before
+// then.
+//
+// Zero-regression guards:
+// - Cold-start / short-prompt guard: on C == 1 with past < kShortPromptLimit,
+//   stays at max_depth until the profile has observed >= kColdStartSteps steps.
+// - Multi-slot compact cap: on C >= 4, caps candidate widths to
+//   kCompactWaveCap unless the wave's expected tokens at that width already
+//   reaches kHighAcceptanceE3.
+// - Hopeless-width pruning: never probes a wider width w > w* whose optimistic
+//   upper bound E_opt(w) / Cost(w) cannot beat E(w*) / Cost(w*).
+// - Repayment-bound backoff: probing a wider non-hopeless width backs off
+//   exponentially when probes fail to beat w*, bounded by the probe's relative
+//   cost overhead.
+class VerifyWidthSelector {
+ public:
+  static constexpr std::uint32_t kMaxWaveWidth = 8;
+  static constexpr std::size_t kContextBands = 4;
+  static constexpr std::uint32_t kShortPromptLimit = 2048;
+  static constexpr std::uint64_t kColdStartSteps = 4;
+  static constexpr std::size_t kMinOlsWidths = 3;
+  static constexpr std::uint32_t kBaseProbeInterval = 16;
+  static constexpr std::uint32_t kMaxProbeInterval = 256;
+  static constexpr std::uint32_t kCompactWaveCap = 3;
+  static constexpr double kHighAcceptanceE3 = 3.4;
+
+  struct LinearCost {
+    double c0 = 1.0;
+    double c1 = 0.10;
+    bool calibrated = false;
+    double At(std::uint32_t w) const noexcept { return c0 + (c1 * static_cast<double>(w)); }
+  };
+
+  struct Selection {
+    std::uint32_t width = 0;  // chosen draft prefix w (target verifies 1 + w rows)
+    bool probing = false;     // true when probing a wider bucket than the argmax
+    bool cold_start = false;  // true when held at max_depth by the C=1 short-prompt guard
+  };
+
+  explicit VerifyWidthSelector(std::uint32_t max_depth = 7);
+
+  std::span<const std::uint32_t> buckets() const noexcept { return buckets_; }
+  std::uint32_t max_depth() const noexcept { return max_depth_; }
+
+  static std::size_t ContextBand(std::uint32_t past_positions) noexcept;
+
+  LinearCost CostModel(std::uint32_t wave_width, std::size_t context_band) const noexcept;
+
+  double VerifyCost(std::uint32_t width, std::uint32_t wave_width,
+                    std::size_t context_band) const noexcept {
+    return CostModel(wave_width, context_band).At(width);
+  }
+
+  bool IsHopeless(std::span<const AcceptanceProfile* const> profiles, std::uint32_t current,
+                  std::uint32_t wider, std::uint32_t wave_width,
+                  std::size_t context_band) const noexcept;
+
+  Selection Choose(std::span<const AcceptanceProfile* const> profiles,
+                   std::uint32_t max_past_positions, std::uint32_t max_allowed_width) const;
+
+  void ObserveStep(std::span<const AcceptanceProfile* const> profiles,
+                   std::uint32_t max_past_positions, Selection chosen,
+                   bool ceiling_clipped = false);
+
+  void ObserveCost(std::uint32_t wave_width, std::size_t context_band, std::uint32_t width,
+                   double duration_ms) noexcept;
+
+  void ResetProbeState() noexcept;
+
+ private:
+  struct WidthTiming {
+    double mean_ms = 0.0;
+    std::uint32_t count = 0;
+  };
+  struct CostCell {
+    std::array<WidthTiming, AcceptanceProfile::kMaxDepth + 1> timings{};
+  };
+  struct ProbeState {
+    std::uint32_t steps_since_probe = 0;
+    std::uint32_t backoff_interval = kBaseProbeInterval;
+    std::uint32_t last_best_width = 0;
+    std::uint32_t ceiling_hits = 0;
+  };
+
+  std::uint32_t EffectiveCap(std::span<const AcceptanceProfile* const> profiles,
+                             std::uint32_t wave_width,
+                             std::uint32_t max_allowed_width) const noexcept;
+  std::uint32_t BestBucket(std::span<const AcceptanceProfile* const> profiles,
+                           std::uint32_t wave_width, std::size_t context_band,
+                           std::uint32_t cap) const noexcept;
+
+  std::uint32_t max_depth_;
+  std::vector<std::uint32_t> buckets_;
+  std::array<std::array<CostCell, kContextBands>, kMaxWaveWidth> costs_{};
+  std::array<ProbeState, kMaxWaveWidth> probes_{};
 };
 
 }  // namespace llmp::execution

@@ -112,7 +112,13 @@ void DrafterChoice::Observe(std::size_t drafter, std::uint32_t committed) {
 
 DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveComposer& composer,
                                            DecodingMode mode, DecodingPolicy policy)
-    : runner_(&runner), composer_(&composer), mode_(std::move(mode)), policy_(std::move(policy)) {
+    : runner_(&runner),
+      composer_(&composer),
+      mode_(std::move(mode)),
+      policy_(std::move(policy)),
+      verify_width_((mode_.drafters.size() == 1 && mode_.drafters[0].adaptive_verify)
+                        ? mode_.drafters[0].max_depth
+                        : 1U) {
   const std::uint32_t slots = runner.slots().slots();
   cursor_.assign(std::size_t{slots} * mode_.drafters.size(), 0);
   std::vector<double> costs;
@@ -120,7 +126,7 @@ DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveCompos
   for (const DrafterSpec& d : mode_.drafters) costs.push_back(d.unit_cost);
   for (std::uint32_t slot = 0; slot < slots; ++slot) {
     for (const DrafterSpec& d : mode_.drafters) {
-      adaptive_.emplace_back(d.adaptive ? d.max_depth : 1, d.depth_cost);
+      adaptive_.emplace_back((d.adaptive || d.adaptive_verify) ? d.max_depth : 1, d.depth_cost);
       ema_draft_.emplace_back(AdaptiveDraftConfig{
           .max_depth = d.adaptive_ema ? d.max_depth : 0U,
           .min_depth = 0U,
@@ -180,9 +186,10 @@ std::expected<DecodingOrchestrator, std::string> DecodingOrchestrator::Make(
       return Error("complete passes before verify truncation need one drafter");
     seen[d.stage] = true;
     const model::StateLayoutDerived& layout = slots.layout(d.stage);
-    if (d.max_depth == 0 || (d.adaptive && !d.adaptive_ema && d.max_depth > 7)) {
+    const bool bounded_profile = (d.adaptive && !d.adaptive_ema) || d.adaptive_verify;
+    if (d.max_depth == 0 || (bounded_profile && d.max_depth > 7)) {
       return Error(std::format("stage {} drafts 1 to {} rows", d.stage,
-                               (d.adaptive && !d.adaptive_ema) ? 7 : 1U << 31U));
+                               bounded_profile ? 7 : 1U << 31U));
     }
     if (d.shared_wave_depth > d.max_depth ||
         (d.shared_wave_depth != 0 && d.shape != DrafterSpec::Shape::kAutoregressive)) {
@@ -340,12 +347,17 @@ void DecodingOrchestrator::TickHistoryPaused(std::uint32_t slot) {
 void DecodingOrchestrator::ResetAdaptive(std::uint32_t slot,
                                          const std::optional<AdaptiveDraftPrior>& prior) {
   for (std::size_t d = 0; d < mode_.drafters.size(); ++d) {
+    if (mode_.drafters[d].adaptive_verify) {
+      adaptive_.at(At(slot, d)) =
+          execution::DraftSchedule(mode_.drafters[d].max_depth, mode_.drafters[d].depth_cost);
+    }
     if (prior) {
       ema_draft_.at(At(slot, d)).SeedFromPrior(*prior);
     } else {
       ema_draft_.at(At(slot, d)).Reset();
     }
   }
+  verify_width_.ResetProbeState();
   if (slot < ema_history_.size()) {
     if (prior) {
       ema_history_[slot].SeedFromPrior(*prior);
@@ -358,6 +370,14 @@ void DecodingOrchestrator::ResetAdaptive(std::uint32_t slot,
 void DecodingOrchestrator::SeedAdaptivePrior(const AdaptiveDraftPrior& prior) {
   for (auto& ctrl : ema_draft_) ctrl.SeedFromPrior(prior);
   for (auto& ctrl : ema_history_) ctrl.SeedFromPrior(prior);
+}
+
+void DecodingOrchestrator::ObserveVerifyCost(std::uint32_t wave_width,
+                                             std::uint32_t max_past_positions,
+                                             std::uint32_t verify_width, double duration_ms) {
+  verify_width_.ObserveCost(wave_width,
+                            execution::VerifyWidthSelector::ContextBand(max_past_positions),
+                            verify_width, duration_ms);
 }
 
 DecodeReport DecodingOrchestrator::Step(std::span<const DecodeWork> work,
@@ -1342,6 +1362,43 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     }
   }
 
+  // Adaptive target verify width (execution::VerifyWidthSelector): keeps a
+  // block (or AR) drafter running at its trained full draft width, then trims
+  // the verified target prefix to the bucket maximizing ExpectedTokens / Cost
+  // and harmonizes across active wave slots so verify plans/CUDA graphs stay
+  // uniform.
+  std::vector<std::size_t> verify_width_units;
+  std::vector<const execution::AcceptanceProfile*> verify_width_profiles;
+  std::uint32_t verify_width_max_past = 0;
+  std::optional<execution::VerifyWidthSelector::Selection> verify_width_sel;
+  if (drafters == 1 && mode_.drafters[0].adaptive_verify) {
+    std::uint32_t max_allowed = 0;
+    for (std::size_t i = 0; i < work.size(); ++i) {
+      const Unit& u = units[i];
+      if (!u.live || u.depth[0] == 0 || u.proposed.empty()) continue;
+      const std::uint32_t slot = work[i].slot;
+      const execution::AcceptanceProfile* prof =
+          policy_.profile ? policy_.profile(slot, 0) : &adaptive_.at(At(slot, 0)).profile();
+      if (prof == nullptr) prof = &adaptive_.at(At(slot, 0)).profile();
+      verify_width_units.push_back(i);
+      verify_width_profiles.push_back(prof);
+      verify_width_max_past = std::max(verify_width_max_past, u.positions);
+      max_allowed = std::max(max_allowed, static_cast<std::uint32_t>(u.proposed.size()));
+    }
+    if (!verify_width_units.empty()) {
+      verify_width_sel =
+          verify_width_.Choose(verify_width_profiles, verify_width_max_past, max_allowed);
+      for (const std::size_t i : verify_width_units) {
+        Unit& u = units[i];
+        if (verify_width_sel->width < u.proposed.size()) {
+          const std::size_t cut = u.proposed.size() - verify_width_sel->width;
+          u.proposed.resize(verify_width_sel->width);
+          if (any_history) u.history.resize(u.history.size() - cut);
+        }
+      }
+    }
+  }
+
   // One verify of every slot's anchor and proposals.
   const auto live_units =
       static_cast<std::size_t>(std::ranges::count_if(units, [](const Unit& u) { return u.live; }));
@@ -1530,7 +1587,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       const bool judged = accepted >= u.first[d];
       const std::uint32_t own = judged ? std::min(accepted - u.first[d], run.proposed) : 0;
       const bool complete = u.full[d] && judged && !run.refusal && run.proposed == u.depth[d] &&
-                            judged_rows.size() == u.proposed.size() + 1;
+                            judged_rows.size() == u.proposed.size() + 1 &&
+                            (!verify_width_sel || u.proposed.size() == run.proposed);
       if (policy_.kept_probe) policy_.kept_probe(slot, d, u.depth[d], own + 1, complete);
       if (policy_.observe)
         policy_.observe(slot, d, u.depth[d], own + 1, complete);
@@ -1551,6 +1609,35 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       }
     }
     if (u.alternative) choice_.at(slot).Observe(*u.alternative, verdict->keep);
+  }
+
+  if (verify_width_sel) {
+    std::size_t verified_units = 0;
+    std::size_t clipped_units = 0;
+    for (const std::size_t i : verify_width_units) {
+      const DecodeOutcome& out = report.outcomes[i];
+      if (out.refusal) continue;
+      ++verified_units;
+      const auto verified_drafts = static_cast<std::uint32_t>(out.proposed.size());
+      const std::uint32_t judged_drafts =
+          std::min<std::uint32_t>(verified_drafts, work[i].left > 0 ? work[i].left - 1 : 0);
+      const std::uint32_t accepted_drafts =
+          std::min<std::uint32_t>(out.kept > 0 ? out.kept - 1 : 0, judged_drafts);
+      if (verified_drafts > 0 && judged_drafts == verified_drafts &&
+          accepted_drafts == verified_drafts) {
+        ++clipped_units;
+      }
+      if (!policy_.profile && judged_drafts > 0) {
+        adaptive_.at(At(work[i].slot, 0))
+            .ObserveDrafts(execution::ProposalSource::kLearnedDrafter, judged_drafts,
+                           accepted_drafts);
+      }
+    }
+    if (verified_units > 0) {
+      const bool ceiling_clipped = (clipped_units * 2U) >= verified_units;
+      verify_width_.ObserveStep(verify_width_profiles, verify_width_max_past, *verify_width_sel,
+                                ceiling_clipped);
+    }
   }
 
   for (std::size_t i = 0; i < report.outcomes.size(); ++i)
