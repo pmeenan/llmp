@@ -11567,14 +11567,18 @@ TEST(PlannerPatternCoverageTest, Bf16SiblingProductsMergesTwoToSixDecodeProjs) {
     EXPECT_TRUE(ir::Verify(planned.graph).has_value());
   }
 
-  // Refusals: rows > 4, F32 weights, K < 256, K not multiple of 16, row_invariant=true.
+  // Refusals: rows > 8, F32 weights, K < 256, K not multiple of 16, row_invariant=true.
   const auto pat = FindPattern("bf16_sibling_products");
   ASSERT_NE(pat, nullptr);
   const std::array<std::uint64_t, 2> pair{512, 256};
   const Policy default_policy{};
   const SelectionView view(registry, kDevice, default_policy, false, false);
+  {
+    const auto planned8 = PlanOf(make_siblings(pair, 8), registry);
+    EXPECT_EQ(std::ranges::count(planned8.applied, "bf16_sibling_products", &Applied::pattern), 1);
+  }
   for (const auto& bad :
-       std::array{make_siblings(pair, 5), make_siblings(pair, 2, 2304, Encoding::kF32),
+       std::array{make_siblings(pair, 9), make_siblings(pair, 2, 2304, Encoding::kF32),
                   make_siblings(pair, 2, 128), make_siblings(pair, 2, 264)}) {
     const MatchContext ctx(bad, view);
     for (std::uint32_t i = 0; i < bad.nodes().size(); ++i) {

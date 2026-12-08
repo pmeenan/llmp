@@ -8714,7 +8714,7 @@ ggml_tensor* Bf16Siblings(ggml_context* context, std::span<ggml_tensor* const> w
   }
   const int count = static_cast<int>(weights.size());
   if (input->type != GGML_TYPE_F32 || input->ne[0] < 256 || (input->ne[0] % 16) != 0 ||
-      input->ne[1] < 1 || input->ne[1] > 4 || input->ne[2] != 1 || input->ne[3] != 1) {
+      input->ne[1] < 1 || input->ne[1] > 8 || input->ne[2] != 1 || input->ne[3] != 1) {
     return nullptr;
   }
   Bf16SiblingsLayout layout{};
@@ -8758,9 +8758,9 @@ std::expected<void, KernelFailure> CheckBf16Siblings(const ggml_tensor* node) {
     return Rejected("unbound, empty, or stale bf16_siblings operands");
   }
   if (input->type != GGML_TYPE_F32 || !ggml_is_contiguous(input) || input->ne[0] < 256 ||
-      (input->ne[0] % 16) != 0 || input->ne[1] < 1 || input->ne[1] > 4 || input->ne[2] != 1 ||
+      (input->ne[0] % 16) != 0 || input->ne[1] < 1 || input->ne[1] > 8 || input->ne[2] != 1 ||
       input->ne[3] != 1 || !Aligned(input, 16)) {
-    return Rejected("llmp.mul_mat.bf16_siblings requires 16B-aligned contiguous F32 [K, 1..4]");
+    return Rejected("llmp.mul_mat.bf16_siblings requires 16B-aligned contiguous F32 [K, 1..8]");
   }
   const ggml_type w_type = node->src[0]->type;
   if (w_type != GGML_TYPE_BF16 && w_type != GGML_TYPE_F16) {
@@ -8782,7 +8782,9 @@ std::expected<void, KernelFailure> CheckBf16Siblings(const ggml_tensor* node) {
       return Rejected("llmp.mul_mat.bf16_siblings output overlaps a weight");
     }
     layout.n[static_cast<std::size_t>(i)] = w->ne[1];
-    total_blocks += (static_cast<std::uint64_t>(w->ne[1]) + 3U) / 4U;
+    const std::uint64_t min_rows_per_block = input->ne[1] <= 4 ? 4U : 2U;
+    total_blocks += (static_cast<std::uint64_t>(w->ne[1]) + min_rows_per_block - 1U) /
+                    min_rows_per_block;
   }
   if (!Disjoint(node, input, false)) {
     return Rejected("llmp.mul_mat.bf16_siblings output overlaps input");

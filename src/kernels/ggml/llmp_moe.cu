@@ -2080,22 +2080,28 @@ __global__ void __launch_bounds__(256, kMaxMatched <= 2 ? 3 : 2) GemvExperts(Gem
               if (b_next < blocks) {
                 load_w(b_next, nxt_qs, nxt_ss);
               }
+              int2 lo[kRows];
+              int2 hi[kRows];
+              float sc[kRows];
 #pragma unroll
               for (int r = 0; r < kRows; ++r) {
-                const int2 lo = get_int_from_table_16(static_cast<int>(qs[r].x), kvalues_mxfp4);
-                const int2 hi = get_int_from_table_16(static_cast<int>(qs[r].y), kvalues_mxfp4);
-                const float sc = ggml_cuda_ue4m3_to_fp32(static_cast<std::uint8_t>(
+                lo[r] = get_int_from_table_16(static_cast<int>(qs[r].x), kvalues_mxfp4);
+                hi[r] = get_int_from_table_16(static_cast<int>(qs[r].y), kvalues_mxfp4);
+                sc[r] = ggml_cuda_ue4m3_to_fp32(static_cast<std::uint8_t>(
                     (ss_packed >> (8U * static_cast<std::uint32_t>(r))) & 0xffU));
+              }
 #pragma unroll
-                for (int m = 0; m < kMaxMatched; ++m) {
-                  if (m < m_count) {
-                    const int4 xqm = a.xq[x_bases[m] + b];
-                    const float dm = a.xd[x_bases[m] + b];
-                    int dot = ggml_cuda_dp4a(lo.x, xqm.x, 0);
-                    dot = ggml_cuda_dp4a(lo.y, xqm.y, dot);
-                    dot = ggml_cuda_dp4a(hi.x, xqm.z, dot);
-                    dot = ggml_cuda_dp4a(hi.y, xqm.w, dot);
-                    sum_m[m][r] = fmaf(static_cast<float>(dot), sc * dm, sum_m[m][r]);
+              for (int m = 0; m < kMaxMatched; ++m) {
+                if (m < m_count) {
+                  const int4 xqm = a.xq[x_bases[m] + b];
+                  const float dm = a.xd[x_bases[m] + b];
+#pragma unroll
+                  for (int r = 0; r < kRows; ++r) {
+                    int dot = ggml_cuda_dp4a(lo[r].x, xqm.x, 0);
+                    dot = ggml_cuda_dp4a(lo[r].y, xqm.y, dot);
+                    dot = ggml_cuda_dp4a(hi[r].x, xqm.z, dot);
+                    dot = ggml_cuda_dp4a(hi[r].y, xqm.w, dot);
+                    sum_m[m][r] = fmaf(static_cast<float>(dot), sc[r] * dm, sum_m[m][r]);
                   }
                 }
               }

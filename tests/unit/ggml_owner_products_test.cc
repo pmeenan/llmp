@@ -623,10 +623,13 @@ void CheckHcProducts(const Fixture& f, const kg::LoweredStep& lowered, const ex:
     else
       EXPECT_EQ(selection->group, "ggml.mul_mat");
     const auto& operation = *operations[i];
-    EXPECT_EQ(operation.implementation, fused                         ? kg::kGemmBf16Name
-                                        : f.plan->owner_row_invariant ? kg::kMulMatVecFRows
-                                                                      : kg::kMulMatTensorCore);
-    ASSERT_EQ(operation.nodes.size(), 1U);
+    const bool hc_lo_fused = fused && operation.implementation == kg::kGemvBf16HcLoName;
+    if (!hc_lo_fused) {
+      EXPECT_EQ(operation.implementation, fused                         ? kg::kGemmBf16Name
+                                          : f.plan->owner_row_invariant ? kg::kMulMatVecFRows
+                                                                        : kg::kMulMatTensorCore);
+    }
+    ASSERT_EQ(operation.nodes.size(), hc_lo_fused ? 2U : 1U);
     const auto* node = operation.nodes[0];
     const ggml_tensor* leaf = nullptr;
     for (const auto& candidate : lowered.leaves) {

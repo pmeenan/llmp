@@ -16288,10 +16288,10 @@ TEST_F(GgmlExtOpsTest, Track2CCBf16VecDualGateProjTanhMixAndShortConvAddBitExact
     std::vector<ggml_bf16_t> wb(w_elems);
     for (std::size_t i = 0; i < w_elems; ++i) wb[i] = ggml_fp32_to_bf16(wf[i]);
     const std::vector<float> x_all = Normal(21100U + static_cast<std::size_t>(s.k + s.n),
-                                            static_cast<std::size_t>(s.k * 4), 0.5f);
+                                            static_cast<std::size_t>(s.k * 16), 0.5f);
     ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, s.k, s.n), wb);
     std::vector<float> row0_ref;
-    for (const std::int64_t rows : {1, 2, 3, 4}) {
+    for (const std::int64_t rows : {1, 2, 3, 4, 5, 7, 8, 9, 16}) {
       std::vector<float> xr(x_all.begin(), x_all.begin() + (s.k * rows));
       ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, s.k, rows), xr);
       ggml_tensor* dst = Place(ggml_mul_mat(c(), tw, tx));
@@ -16556,6 +16556,10 @@ TEST_F(GgmlExtOpsTest, MulMatBf16SiblingsBitExactVsStandalone) {
       {.k = 2304, .ns = {2304, 256, 256, 1152, 18, 2304}, .w_type = GGML_TYPE_BF16},
       // M = 6 F16 weights
       {.k = 2304, .ns = {512, 128, 128, 256, 18, 512}, .w_type = GGML_TYPE_F16},
+      // M = 3 all_large_n BF16 (exercises Float16Vec256WarpPdlSiblingsKernel + odd n boundaries)
+      {.k = 1024, .ns = {257, 511, 512}, .w_type = GGML_TYPE_BF16},
+      // M = 2 all_large_n F16 (exercises Float16Vec256WarpPdlSiblingsKernel with uneven F16 n)
+      {.k = 2048, .ns = {259, 300}, .w_type = GGML_TYPE_F16},
   };
   for (std::size_t ci = 0; ci < cases.size(); ++ci) {
     const auto& sc = cases[ci];
@@ -16575,8 +16579,8 @@ TEST_F(GgmlExtOpsTest, MulMatBf16SiblingsBitExactVsStandalone) {
       }
     }
     const std::vector<float> x_all =
-        Normal(32000U + ci * 100U, static_cast<std::size_t>(sc.k * 4), 0.5f);
-    for (const std::int64_t rows : {1, 2, 3, 4}) {
+        Normal(32000U + ci * 100U, static_cast<std::size_t>(sc.k * 8), 0.5f);
+    for (const std::int64_t rows : {1, 2, 4, 7, 8}) {
       std::vector<float> xr(x_all.begin(), x_all.begin() + (sc.k * rows));
       ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, sc.k, rows), xr);
       ggml_tensor* blob = Place(kg::Bf16Siblings(c(), ws, tx));
@@ -16604,9 +16608,13 @@ TEST_F(GgmlExtOpsTest, MulMatBf16SiblingsBitExactVsStandalone) {
         const auto want = Download(ref);
         ASSERT_EQ(got.size(), want.size());
         // Standalone MulMatBf16Vec routes n >= 256, k >= 1024 to the 32-lane
-        // Float16Vec256WarpPdlKernel (Wave 26A), which has a different F32
-        // reduction tree than MulMatBf16Siblings's 128/256-thread block kernel.
-        if (sc.ns[i] >= 256 && sc.k >= 1024) {
+        // Float16Vec256WarpPdlKernel (Wave 26A). MulMatBf16Siblings uses the
+        // matching 32-lane Float16Vec256WarpPdlSiblingsKernel when every
+        // sibling has n >= 256 and k >= 1024 (bit-exact), and otherwise falls
+        // back to the 128/256-thread block kernel (different F32 reduction tree).
+        const bool all_large_n =
+            sc.k >= 1024 && std::ranges::all_of(sc.ns, [](std::int64_t n) { return n >= 256; });
+        if (!all_large_n && sc.ns[i] >= 256 && sc.k >= 1024) {
           for (std::size_t j = 0; j < got.size(); ++j) {
             ASSERT_TRUE(std::isfinite(got[j]) && std::isfinite(want[j]))
                 << "non-finite case=" << ci << " sibling=" << i << " j=" << j;
@@ -16713,9 +16721,9 @@ TEST_F(GgmlExtOpsTest, MulMatBf16VecLargeNWarpPdlMatchesReferenceAndIsRowInvaria
   std::vector<ggml_bf16_t> wb(wf.size());
   for (std::size_t i = 0; i < wf.size(); ++i) wb[i] = ggml_fp32_to_bf16(wf[i]);
   ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, k, n), wb);
-  const std::vector<float> x_all = Normal(35002U, static_cast<std::size_t>(k * 4), 0.5f);
+  const std::vector<float> x_all = Normal(35002U, static_cast<std::size_t>(k * 8), 0.5f);
   std::vector<float> c1_cols;
-  for (std::int64_t col = 0; col < 4; ++col) {
+  for (std::int64_t col = 0; col < 8; ++col) {
     std::vector<float> x1(x_all.begin() + col * k, x_all.begin() + (col + 1) * k);
     ggml_tensor* tx1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, 1), x1);
     ggml_tensor* dst1 = Place(ggml_mul_mat(c(), tw, tx1));
@@ -16724,14 +16732,23 @@ TEST_F(GgmlExtOpsTest, MulMatBf16VecLargeNWarpPdlMatchesReferenceAndIsRowInvaria
     const auto got1 = Download(dst1);
     c1_cols.insert(c1_cols.end(), got1.begin(), got1.end());
   }
-  ggml_tensor* tx4 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, 4), x_all);
+  const std::vector<float> x4(x_all.begin(), x_all.begin() + 4 * k);
+  ggml_tensor* tx4 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, 4), x4);
   ggml_tensor* dst4 = Place(ggml_mul_mat(c(), tw, tx4));
   ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst4).has_value());
   Launched(kg::MulMatBf16Vec(launch(), dst4), "bf16_vec_large_n_c4");
   const auto got4 = Download(dst4);
-  ASSERT_EQ(got4.size(), c1_cols.size());
+  ASSERT_EQ(got4.size(), static_cast<std::size_t>(4 * n));
   EXPECT_EQ(std::memcmp(got4.data(), c1_cols.data(), got4.size() * sizeof(float)), 0)
       << "bf16_vec large-N warp PDL C1 vs C4 bit-exact mismatch";
+  ggml_tensor* tx8 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, 8), x_all);
+  ggml_tensor* dst8 = Place(ggml_mul_mat(c(), tw, tx8));
+  ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst8).has_value());
+  Launched(kg::MulMatBf16Vec(launch(), dst8), "bf16_vec_large_n_c8");
+  const auto got8 = Download(dst8);
+  ASSERT_EQ(got8.size(), c1_cols.size());
+  EXPECT_EQ(std::memcmp(got8.data(), c1_cols.data(), got8.size() * sizeof(float)), 0)
+      << "bf16_vec large-N warp PDL C1 vs C8 bit-exact mismatch";
   // Check first 16 rows against FP64 reference.
   for (std::int64_t col = 0; col < 4; ++col) {
     for (std::int64_t r = 0; r < 16; ++r) {

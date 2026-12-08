@@ -7497,8 +7497,12 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         }
       }
     }
-    if ((impl.name == kGemmBf16Name || impl.name == kGemvBf16InvariantName) && want.size() == 1 &&
-        UsesGemvBf16Vector(want[0]) && want[0]->type == GGML_TYPE_F32) {
+    const bool protected_hc =
+        selected_hc_ && want.size() == 1 &&
+        (want[0] == made_.at(p_.node(selected_hc_->low).out[0].v) ||
+         want[0] == made_.at(p_.node(selected_hc_->high).out[0].v));
+    if (!protected_hc && (impl.name == kGemmBf16Name || impl.name == kGemvBf16InvariantName) &&
+        want.size() == 1 && UsesGemvBf16Vector(want[0]) && want[0]->type == GGML_TYPE_F32) {
       if (const auto next = next_real(i);
           next && registry_.at(plan_.steps[*next].implementation).name == kHcLoName &&
           wanted[*next].size() == 1 && wanted[*next][0]->src[0] == want[0] &&
@@ -10531,9 +10535,12 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
             down_scales == nullptr) {
           return Refused("ungated NVFP4 experts require separate codes and scale-atoms parts");
         }
-        if (nt <= kMoeGemvWaveTokens) {
-          const bool up_split = desc(0).format.layout == format::Layout::kSplit;
-          const bool down_split = desc(1).format.layout == format::Layout::kSplit;
+        const bool up_split = desc(0).format.layout == format::Layout::kSplit;
+        const bool down_split = desc(1).format.layout == format::Layout::kSplit;
+        const bool use_gemv =
+            nt <= kMoeGemvTokens ||
+            (nt <= kMoeGemvWaveTokens && (up_split || down_split || (nt * used * 2 <= e)));
+        if (use_gemv) {
           const bool prequant = nt >= 2 && f >= 32 && (f % 16) == 0;
           ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
           Node(x, id);
@@ -10562,7 +10569,9 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         const float up_cap = p.glu.kind == ir::GluKind::kSwiGluSoftcap ? p.glu.up_limit : 0.0f;
         const MoeGluKind glu_kind =
             p.glu.kind == ir::GluKind::kGeGluTanh ? MoeGluKind::kGeGluTanh : MoeGluKind::kSwiGlu;
-        if (nt <= kMoeGemvWaveTokens) {
+        const bool use_gemv =
+            nt <= kMoeGemvTokens || (nt <= kMoeGemvWaveTokens && (nt * used * 2 <= e));
+        if (use_gemv) {
           const bool prequant = nt >= 2 && f >= 32 && (f % 16) == 0;
           ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
           Node(x, id);
@@ -12426,7 +12435,13 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
     ggml_tensor* shared =
         n.source(5).valid() ? ggml_new_tensor_2d(c, GGML_TYPE_F32, width, nt) : nullptr;
     ggml_tensor* gate = n.source(6).valid() ? ggml_new_tensor_2d(c, GGML_TYPE_F32, 1, nt) : nullptr;
-    if (nt <= kMoeGemvWaveTokens) {
+    const bool split_scales = p.ungated_relu2 &&
+                              (graph.tensor(n.src[0]).format.layout == format::Layout::kSplit ||
+                               graph.tensor(n.src[1]).format.layout == format::Layout::kSplit);
+    const bool use_gemv =
+        nt <= kMoeGemvTokens ||
+        (nt <= kMoeGemvWaveTokens && (split_scales || (nt * used * 2 <= e)));
+    if (use_gemv) {
       ggml_tensor* x3 = ggml_reshape_3d(c, x, width, 1, nt);
       ggml_tensor* act = p.ungated_relu2 ? MoeGemvRelu2(c, experts, experts, x3, ids, f, scale)
                                          : MoeGemvSwiglu(c, experts, x3, ids, f, scale, scale,

@@ -2551,7 +2551,7 @@ std::optional<Match> Bf16SiblingProductsMatch(const MatchContext& c, NodeId anch
   const auto& xd = c.tensor(x);
   if (xd.format.encoding != format::Encoding::kF32 || xd.format.layout != format::Layout::kDense ||
       !ir::IsContiguous(xd) || xd.ne(0) < 256 || (xd.ne(0) % 16U) != 0U || xd.ne(1) < 1 ||
-      xd.ne(1) > 4 || xd.ne(2) != 1 || xd.ne(3) != 1) {
+      xd.ne(1) > 8 || xd.ne(2) != 1 || xd.ne(3) != 1) {
     return std::nullopt;
   }
   const auto& w0 = c.tensor(first.src[0]);

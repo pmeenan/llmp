@@ -1130,7 +1130,14 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
   if (!w || (w->encoding != Encoding::kBF16 && w->encoding != Encoding::kF16 &&
              w->encoding != Encoding::kF32))
     return false;
-  if (!q.row_invariant && w->encoding != Encoding::kF32 && q.rows > 4) return false;
+  if (!q.row_invariant && w->encoding != Encoding::kF32 && q.rows > 8) return false;
+  if (!q.row_invariant && w->encoding == Encoding::kBF16 &&
+      std::ranges::any_of(q.tuned, [&](const ex::TunedShape& t) {
+        return t.implementation == kMulMatVecFRows && t.rows == q.rows && t.k == q.k &&
+               t.n == q.n && t.output_encoding == Encoding::kF32;
+      })) {
+    return false;
+  }
   const std::uint64_t w_elem = w->encoding == Encoding::kF32 ? 4 : 2;
   return packed64(0, w->encoding, q.k, q.n, w_elem, 16) &&
          packed64(1, Encoding::kF32, q.k, q.rows, 4, 16) &&
@@ -1140,7 +1147,7 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
 bool AcceptsBf16Siblings(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
   if (!Built(q) || !p || q.row_invariant || (q.features & ex::kBf16Mma) == 0U || q.rows < 1 ||
-      q.rows > 4 || q.k < 256 ||
+      q.rows > 8 || q.k < 256 ||
       (q.k % 16) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
       !std::ranges::all_of(q.params.subspan(sizeof(*p)),
                            [](std::byte value) { return value == std::byte{0}; }) ||
@@ -1194,6 +1201,13 @@ bool AcceptsBf16Siblings(const ex::CapabilityQuery& q) {
     const auto* wi = Operand(q, static_cast<std::uint8_t>(i));
     if (!wi || wi->ne[1] == 0) return false;
     const std::uint64_t ni = wi->ne[1];
+    if (w_enc == Encoding::kBF16 &&
+        std::ranges::any_of(q.tuned, [&](const ex::TunedShape& t) {
+          return t.implementation == kMulMatVecFRows && t.rows == q.rows && t.k == q.k &&
+                 t.n == ni && t.output_encoding == Encoding::kF32;
+        })) {
+      return false;
+    }
     if (!packed64(static_cast<std::uint8_t>(i), w_enc, q.k, ni, 2, 32) ||
         !packed64(static_cast<std::uint8_t>(ex::kOutputOperand + i), Encoding::kF32, ni, q.rows, 4,
                   4)) {
@@ -5597,10 +5611,20 @@ bool AcceptsMoeExperts(const ex::CapabilityQuery& q) {
   const auto* down = Operand(q, 1);
   if (gate_up == nullptr || down == nullptr) return false;
   if (p->ungated_relu2) {
-    // Decode (<= kMoeGemvWaveTokens) runs W4A16 MoeGemvRelu2 + MoeGemv + MoeCombine
-    // (no FP4 activation quantization) and supports both kScaleAtoms and kSplit scales.
+    // Decode runs W4A16 MoeGemvRelu2 + MoeGemv + MoeCombine (no FP4 activation
+    // quantization): up to kMoeGemvTokens always, and up to kMoeGemvWaveTokens
+    // for split-scale layouts or sparse waves (slots * 2 <= experts); denser
+    // scale-atoms waves above kMoeGemvTokens run W4A4 grouped MMA when
+    // declared_fp4_inputs is set.
+    const bool split_scales =
+        gate_up->layout == Layout::kSplit || down->layout == Layout::kSplit;
     const auto* x = Operand(q, 2);
-    if (x != nullptr && x->ne[1] > 0 && x->ne[1] <= kMoeGemvWaveTokens) {
+    const auto* ids = Operand(q, 3);
+    const bool sparse_wave = x != nullptr && ids != nullptr && gate_up->ne[2] > 0 &&
+                             (x->ne[1] * ids->ne[0] * 2U) <= gate_up->ne[2];
+    const auto gemv_limit = static_cast<std::uint64_t>(
+        (split_scales || sparse_wave) ? kMoeGemvWaveTokens : kMoeGemvTokens);
+    if (x != nullptr && x->ne[1] > 0 && x->ne[1] <= gemv_limit) {
       return true;
     }
     if (gate_up->layout != Layout::kScaleAtoms || down->layout != Layout::kScaleAtoms) return false;
@@ -7273,7 +7297,7 @@ constexpr std::array<Rule, 4> kBf16SiblingsRules = {
 constexpr ex::Capability Bf16SiblingsProduct() {
   auto cap =
       Cap(ir::Fused(FusedKind::kBf16SiblingProducts), kBf16SiblingsRules, &AcceptsBf16Siblings,
-          false, {}, 4, {.min_rows = 1, .max_rows = 4, .k_multiple = 16, .n_multiple = 1});
+          false, {}, 4, {.min_rows = 1, .max_rows = 8, .k_multiple = 16, .n_multiple = 1});
   cap.needs_tuning = false;
   return cap;
 }
@@ -7505,10 +7529,10 @@ const std::array kEntries = {
           "; a D-092 exact verify's quantized product of 1..32 columns, each with the "
           "one-column MMVQ launch's arithmetic (llmp.mul_mat.mmvq_rows)"},
     Entry{kMulMatBf16Vec, Bf16Vec128Product(),
-          "; GB10 128-bit vectorized BF16/F32/F32 product (64-bit offsets), 1..4 rows"},
+          "; GB10 128-bit vectorized BF16/F32/F32 product (64-bit offsets), 1..8 rows"},
     Entry{kMulMatBf16Siblings, Bf16SiblingsProduct(),
           "; horizontal sibling BF16/F16 256-bit streaming multi-projection GEMV with PDL, 2..8 "
-          "siblings, 1..4 rows"},
+          "siblings, 1..8 rows"},
     Entry{kMulMatVecFRows, Bf16VectorProduct(),
           "; exact output-typed tuning; packed BF16/F32/F32 product, 1..8 physical columns"},
     Entry{"ggml.mul_mat.mmvf",
