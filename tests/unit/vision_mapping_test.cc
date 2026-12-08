@@ -20,6 +20,7 @@
 
 #include "components/spatial.h"
 #include "import/image_pipeline.h"
+#include "import/normalize.h"
 #include "import/reader.h"
 #include "import/source_mapping.h"
 #include "import/stage_recipe.h"
@@ -498,6 +499,423 @@ TEST(VisionMapping, Inkling2MiniPlansVisionEncoderStage) {
   EXPECT_EQ(graph->outputs()[1].shape, (llmp::components::SpatialShape{8, 18, 2304, 1}));
   EXPECT_EQ(graph->outputs()[2].shape, (llmp::components::SpatialShape{20, 12, 2304, 1}));
   EXPECT_FALSE(llmp::components::InferSpatialStage(plan->spec, {500, 480, 3, 1}));
+}
+
+TEST(VisionMapping, Qwen4GgufMmprojPlansAndBounds) {
+  for (const std::string_view mmproj :
+       {"/mnt/llm/checkpoints/hf/ggml-org/Qwen4-35B-A3B-GGUF@"
+        "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+        "/mnt/llm/checkpoints/hf/unsloth/Qwen4-35B-A3B-GGUF@"
+        "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/mmproj-BF16.gguf"}) {
+    SCOPED_TRACE(mmproj);
+    if (!std::filesystem::exists(mmproj)) {
+      GTEST_SKIP() << "Qwen4 GGUF mmproj checkpoint not present: " << mmproj;
+    }
+    auto source = im::ReadCheckpoint(std::filesystem::path(mmproj));
+    ASSERT_TRUE(source) << source.error().reason;
+    EXPECT_EQ(source->container, "gguf");
+    EXPECT_EQ(source->architecture, "clip");
+    const sp::Mapping* mapping = im::FindImportMapping(source->container, source->architecture);
+    ASSERT_NE(mapping, nullptr);
+    auto bound = im::NormalizationBound(*source);
+    ASSERT_TRUE(bound) << bound.error().reason;
+    auto plan = im::PlanSpatialComponent(*source, *mapping);
+    ASSERT_TRUE(plan) << plan.error().reason;
+    EXPECT_EQ(plan->canonical.tensors.size(), 334U);
+    const auto& stage = plan->spec.stages.front();
+    const auto& input = stage.layers.front().components.front();
+    ASSERT_EQ(input.kind, "image.input");
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("align")->value), 32);
+    EXPECT_EQ(std::get<std::string>(input.Find("span_layers")->value), "none");
+    std::uint64_t paid = 0;
+    const llmp::components::SpatialPayment payment{[&](std::uint64_t n) {
+                                                     paid += n;
+                                                     return true;
+                                                   },
+                                                   [&](std::uint64_t n) { paid -= n; }};
+    const std::array<std::span<const llmp::components::BoundTensor>, 1> tables{
+        plan->canonical.tensors};
+    const std::array owners{llmp::components::SpatialOwner{0, {448, 352, 3, 1}},
+                            llmp::components::SpatialOwner{1, {640, 480, 3, 1}}};
+    auto graph = llmp::components::BuildSpatialStep(
+        plan->spec, tables, owners, payment,
+        {.links = stage.links, .reference_buffers = false, .exports = stage.exports});
+    ASSERT_TRUE(graph) << graph.error();
+    ASSERT_EQ(graph->outputs().size(), 2U);
+    EXPECT_EQ(graph->outputs()[0].shape, (llmp::components::SpatialShape{14, 11, 2048, 1}));
+    EXPECT_EQ(graph->outputs()[1].shape, (llmp::components::SpatialShape{20, 15, 2048, 1}));
+  }
+}
+
+TEST(VisionMapping, Qwen4SafetensorsMlxAndExl3PlanQwen3VlMergerStage) {
+  struct Case {
+    std::string_view label;
+    std::string_view dir;
+    std::string_view expected_container;
+    std::size_t expected_canonical_tensors;
+  };
+  const std::array cases{
+      Case{"BF16",
+           "/mnt/llm/checkpoints/hf/Qwen/Qwen4-35B-A3B@"
+           "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+           "safetensors", 333U},
+      Case{"FP8",
+           "/mnt/llm/checkpoints/hf/Qwen/Qwen4-35B-A3B-FP8@"
+           "aeea6b313e3ce2b4df043194bcb0aa3a5a25ec9c",
+           "safetensors", 333U},
+      Case{"MLX",
+           "/mnt/llm/checkpoints/hf/unsloth/Qwen4-35B-A3B-MLX-4bit@"
+           "ee9d210744422f9c29214c69ad16ac2f13e0b115",
+           "mlx", 333U},
+  };
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.label);
+    const std::filesystem::path dir(tc.dir);
+    if (!std::filesystem::exists(dir / "config.json")) {
+      GTEST_SKIP() << "Qwen4 checkpoint not present: " << tc.dir;
+    }
+    auto source = im::ReadCheckpoint(dir);
+    ASSERT_TRUE(source) << source.error().reason;
+    EXPECT_EQ(source->container, tc.expected_container);
+    EXPECT_EQ(source->architecture, "qwen4_moe");
+    const sp::Mapping* mapping =
+        im::FindImportMapping(source->container, source->architecture, "vision");
+    ASSERT_NE(mapping, nullptr);
+    EXPECT_EQ(mapping->architecture, "qwen3vl_merger");
+    auto bound = im::NormalizationBound(*source, {.component = "vision"});
+    ASSERT_TRUE(bound) << bound.error().reason;
+    auto plan = im::PlanSpatialComponent(*source, *mapping);
+    ASSERT_TRUE(plan) << plan.error().reason;
+    ASSERT_EQ(plan->spec.stages.size(), 1U);
+    EXPECT_EQ(plan->canonical.tensors.size(), tc.expected_canonical_tensors);
+    const auto& stage = plan->spec.stages.front();
+    const auto& input = stage.layers.front().components.front();
+    ASSERT_EQ(input.kind, "image.input");
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("align")->value), 32);
+    EXPECT_EQ(std::get<std::string>(input.Find("span_layers")->value), "none");
+    std::uint64_t paid = 0;
+    const llmp::components::SpatialPayment payment{[&](std::uint64_t n) {
+                                                     paid += n;
+                                                     return true;
+                                                   },
+                                                   [&](std::uint64_t n) { paid -= n; }};
+    const std::array<std::span<const llmp::components::BoundTensor>, 1> tables{
+        plan->canonical.tensors};
+    const std::array owners{llmp::components::SpatialOwner{0, {448, 352, 3, 1}},
+                            llmp::components::SpatialOwner{1, {640, 480, 3, 1}}};
+    auto graph = llmp::components::BuildSpatialStep(
+        plan->spec, tables, owners, payment,
+        {.links = stage.links, .reference_buffers = false, .exports = stage.exports});
+    ASSERT_TRUE(graph) << graph.error();
+    ASSERT_EQ(graph->outputs().size(), 2U);
+    EXPECT_EQ(graph->outputs()[0].shape, (llmp::components::SpatialShape{14, 11, 2048, 1}));
+    EXPECT_EQ(graph->outputs()[1].shape, (llmp::components::SpatialShape{20, 15, 2048, 1}));
+    EXPECT_FALSE(llmp::components::InferSpatialStage(plan->spec, {448, 340, 3, 1}));
+  }
+}
+
+TEST(VisionMapping, Qwen4Exl3VisionShardPlansQwen3VlMergerStage) {
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/turboderp/Qwen4-35B-A3B-exl3@"
+      "e13beea67ce3420aa976c3d07274380700071ae0";
+  const std::filesystem::path shard = dir / "model-00003-of-00003.safetensors";
+  if (!std::filesystem::exists(shard) || !std::filesystem::exists(dir / "config.json")) {
+    GTEST_SKIP() << "Qwen4 EXL3 checkpoint not present";
+  }
+  // turboderp/Qwen4-35B-A3B-exl3 splits mtp.* into mtp4.safetensors without
+  // updating model.safetensors.index.json; symlink the real vision shard +
+  // config.json to exercise ReadCheckpoint/ReadExl3 on all 987 real vision
+  // tensors without weakening shard-index integrity checks.
+  const std::filesystem::path tmp =
+      std::filesystem::temp_directory_path() / "llmp_qwen4_exl3_vit_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(tmp, ec)) << ec.message();
+  struct Cleanup {
+    std::filesystem::path path;
+    ~Cleanup() {
+      std::error_code ignored;
+      std::filesystem::remove_all(path, ignored);
+    }
+  } cleanup{tmp};
+  std::filesystem::create_symlink(dir / "config.json", tmp / "config.json", ec);
+  ASSERT_FALSE(ec) << ec.message();
+  std::filesystem::create_symlink(shard, tmp / "model.safetensors", ec);
+  ASSERT_FALSE(ec) << ec.message();
+
+  auto source = im::ReadCheckpoint(tmp);
+  ASSERT_TRUE(source) << source.error().reason;
+  EXPECT_EQ(source->container, "exl3");
+  EXPECT_EQ(source->architecture, "qwen4_moe");
+  const sp::Mapping* mapping =
+      im::FindImportMapping(source->container, source->architecture, "vision");
+  ASSERT_NE(mapping, nullptr);
+  EXPECT_EQ(mapping->architecture, "qwen3vl_merger");
+  auto bound = im::NormalizationBound(*source, {.component = "vision"});
+  ASSERT_TRUE(bound) << bound.error().reason;
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().reason;
+  ASSERT_EQ(plan->spec.stages.size(), 1U);
+  // 987 visual tensors - 54 leftover unquantized attn.qkv.{weight,bias} = 933 canonical parts.
+  EXPECT_EQ(plan->canonical.tensors.size(), 933U);
+  const auto& stage = plan->spec.stages.front();
+  std::uint64_t paid = 0;
+  const llmp::components::SpatialPayment payment{[&](std::uint64_t n) {
+                                                   paid += n;
+                                                   return true;
+                                                 },
+                                                 [&](std::uint64_t n) { paid -= n; }};
+  const std::array<std::span<const llmp::components::BoundTensor>, 1> tables{
+      plan->canonical.tensors};
+  const std::array owners{llmp::components::SpatialOwner{0, {448, 352, 3, 1}},
+                          llmp::components::SpatialOwner{1, {640, 480, 3, 1}}};
+  auto graph = llmp::components::BuildSpatialStep(
+      plan->spec, tables, owners, payment,
+      {.links = stage.links, .reference_buffers = false, .exports = stage.exports});
+  ASSERT_TRUE(graph) << graph.error();
+  ASSERT_EQ(graph->outputs().size(), 2U);
+  EXPECT_EQ(graph->outputs()[0].shape, (llmp::components::SpatialShape{14, 11, 2048, 1}));
+  EXPECT_EQ(graph->outputs()[1].shape, (llmp::components::SpatialShape{20, 15, 2048, 1}));
+}
+
+TEST(VisionMapping, SyntheticQwen4MoeVisionSafetensorsMlxAndDeepstackRefusal) {
+  auto make_source = [](std::string container, std::string prefix, bool channel_last_patch,
+                        bool with_deepstack) {
+    im::Checkpoint c;
+    c.container = std::move(container);
+    c.architecture = "qwen4_moe";
+    c.files = {{.name = "model.safetensors", .path = "model.safetensors", .bytes = 1ULL << 24U}};
+    c.metadata = {
+        {"model_type", std::string("qwen4_moe")},
+        {"image_token_id", std::int64_t{248056}},
+        {"video_token_id", std::int64_t{248057}},
+        {"vision_start_token_id", std::int64_t{248053}},
+        {"vision_end_token_id", std::int64_t{248054}},
+        {"vision_config.model_type", std::string("qwen4_moe_vision")},
+        {"vision_config.depth", std::int64_t{1}},
+        {"vision_config.hidden_size", std::int64_t{64}},
+        {"vision_config.intermediate_size", std::int64_t{128}},
+        {"vision_config.num_heads", std::int64_t{4}},
+        {"vision_config.in_channels", std::int64_t{3}},
+        {"vision_config.patch_size", std::int64_t{4}},
+        {"vision_config.temporal_patch_size", std::int64_t{2}},
+        {"vision_config.spatial_merge_size", std::int64_t{2}},
+        {"vision_config.num_position_embeddings", std::int64_t{16}},
+        {"vision_config.out_hidden_size", std::int64_t{96}},
+        {"vision_config.hidden_act", std::string("gelu_pytorch_tanh")},
+        {"vision_config.deepstack_visual_indexes",
+         with_deepstack ? std::vector<std::int64_t>{0} : std::vector<std::int64_t>{}},
+    };
+    std::uint64_t offset = 0;
+    auto add_bf16 = [&](std::string name, std::vector<std::uint64_t> dims) {
+      im::Tensor t;
+      t.name = std::move(name);
+      t.dtype = "BF16";
+      t.dims = dims;
+      t.format.encoding = llmp::format::Encoding::kBF16;
+      t.format.layout = llmp::format::Layout::kDense;
+      const std::size_t rank = dims.size();
+      t.format.shape.rank = static_cast<std::uint8_t>(std::min<std::size_t>(rank, 4U));
+      t.format.shape.ne = {1, 1, 1, 1};
+      std::uint64_t elems = 1;
+      for (std::size_t d = 0; d < rank; ++d) {
+        const std::uint64_t dim = dims[rank - 1 - d];
+        elems *= dim;
+        if (d < 4U)
+          t.format.shape.ne[d] = dim;
+        else
+          t.format.shape.ne[3] *= dim;
+      }
+      t.extent = {.file = 0, .offset = offset, .bytes = elems * 2U};
+      offset += t.extent.bytes;
+      c.tensors.push_back(std::move(t));
+    };
+    add_bf16(prefix + "patch_embed.proj.weight",
+             channel_last_patch ? std::vector<std::uint64_t>{64, 2, 4, 4, 3}
+                                : std::vector<std::uint64_t>{64, 3, 2, 4, 4});
+    add_bf16(prefix + "patch_embed.proj.bias", {64});
+    add_bf16(prefix + "pos_embed.weight", {16, 64});
+    add_bf16(prefix + "blocks.0.norm1.weight", {64});
+    add_bf16(prefix + "blocks.0.norm1.bias", {64});
+    add_bf16(prefix + "blocks.0.attn.qkv.weight", {192, 64});
+    add_bf16(prefix + "blocks.0.attn.qkv.bias", {192});
+    add_bf16(prefix + "blocks.0.attn.proj.weight", {64, 64});
+    add_bf16(prefix + "blocks.0.attn.proj.bias", {64});
+    add_bf16(prefix + "blocks.0.norm2.weight", {64});
+    add_bf16(prefix + "blocks.0.norm2.bias", {64});
+    add_bf16(prefix + "blocks.0.mlp.linear_fc1.weight", {128, 64});
+    add_bf16(prefix + "blocks.0.mlp.linear_fc1.bias", {128});
+    add_bf16(prefix + "blocks.0.mlp.linear_fc2.weight", {64, 128});
+    add_bf16(prefix + "blocks.0.mlp.linear_fc2.bias", {64});
+    add_bf16(prefix + "merger.norm.weight", {64});
+    add_bf16(prefix + "merger.norm.bias", {64});
+    add_bf16(prefix + "merger.linear_fc1.weight", {256, 256});
+    add_bf16(prefix + "merger.linear_fc1.bias", {256});
+    add_bf16(prefix + "merger.linear_fc2.weight", {96, 256});
+    add_bf16(prefix + "merger.linear_fc2.bias", {96});
+    // Language model tensors ignored cleanly.
+    add_bf16("model.language_model.embed_tokens.weight", {16, 96});
+    add_bf16("lm_head.weight", {16, 96});
+    return c;
+  };
+
+  for (const auto& [container, prefix, ch_last] :
+       std::array<std::tuple<std::string, std::string, bool>, 2>{
+           {{"safetensors", "model.visual.", false}, {"mlx", "vision_tower.", true}}}) {
+    SCOPED_TRACE(container);
+    auto source = make_source(container, prefix, ch_last, /*with_deepstack=*/false);
+    const sp::Mapping* mapping =
+        im::FindImportMapping(source.container, source.architecture, "vision");
+    ASSERT_NE(mapping, nullptr);
+    EXPECT_EQ(mapping->architecture, "qwen3vl_merger");
+    auto bound = im::NormalizationBound(source, {.component = "vision"});
+    ASSERT_TRUE(bound) << bound.error().reason;
+    auto plan = im::PlanSpatialComponent(source, *mapping);
+    ASSERT_TRUE(plan) << plan.error().reason;
+    EXPECT_EQ(plan->canonical.tensors.size(), 21U);
+    std::uint64_t paid = 0;
+    const llmp::components::SpatialPayment payment{[&](std::uint64_t n) {
+                                                     paid += n;
+                                                     return true;
+                                                   },
+                                                   [&](std::uint64_t n) { paid -= n; }};
+    const std::array<std::span<const llmp::components::BoundTensor>, 1> tables{
+        plan->canonical.tensors};
+    const std::array owners{llmp::components::SpatialOwner{0, {32, 24, 3, 1}}};
+    const auto& stage = plan->spec.stages.front();
+    auto graph = llmp::components::BuildSpatialStep(
+        plan->spec, tables, owners, payment,
+        {.links = stage.links, .reference_buffers = false, .exports = stage.exports});
+    ASSERT_TRUE(graph) << graph.error();
+    ASSERT_EQ(graph->outputs().size(), 1U);
+    EXPECT_EQ(graph->outputs()[0].shape, (llmp::components::SpatialShape{4, 3, 96, 1}));
+  }
+
+  // Non-empty deepstack_visual_indexes is refused.
+  auto ds_source = make_source("safetensors", "model.visual.", false, /*with_deepstack=*/true);
+  const sp::Mapping* mapping =
+      im::FindImportMapping(ds_source.container, ds_source.architecture, "vision");
+  ASSERT_NE(mapping, nullptr);
+  EXPECT_FALSE(im::PlanSpatialComponent(ds_source, *mapping));
+
+  // Non-square, zero, and negative num_position_embeddings are refused.
+  for (const std::int64_t bad_pos : {std::int64_t{15}, std::int64_t{0}, std::int64_t{-4}}) {
+    SCOPED_TRACE(bad_pos);
+    auto bad_src = make_source("safetensors", "model.visual.", false, /*with_deepstack=*/false);
+    for (auto& kv : bad_src.metadata) {
+      if (kv.key == "vision_config.num_position_embeddings") kv.value = bad_pos;
+    }
+    EXPECT_FALSE(im::PlanSpatialComponent(bad_src, *mapping));
+  }
+
+  // Malformed EXL3 multi-part .trellis weights (stray .suh next to dense .trellis,
+  // or conflicting .mcg + .mul1 codebook markers) are refused.
+  {
+    auto make_exl3_source = [&]() {
+      im::Checkpoint c = make_source("exl3", "model.visual.", false, /*with_deepstack=*/false);
+      // Replace linear weights with split q/k/v + .trellis placeholders.
+      c.tensors.erase(std::remove_if(c.tensors.begin(), c.tensors.end(),
+                                     [](const im::Tensor& t) {
+                                       return t.name.ends_with(".attn.qkv.weight") ||
+                                              t.name.ends_with(".attn.qkv.bias") ||
+                                              t.name.ends_with(".attn.proj.weight") ||
+                                              t.name.ends_with(".mlp.linear_fc1.weight") ||
+                                              t.name.ends_with(".mlp.linear_fc2.weight") ||
+                                              t.name.ends_with(".merger.linear_fc1.weight") ||
+                                              t.name.ends_with(".merger.linear_fc2.weight");
+                                     }),
+                      c.tensors.end());
+      std::uint64_t off = 1ULL << 20U;
+      auto add_exl3 = [&](std::string stem, std::uint64_t rows, std::uint64_t cols,
+                          bool add_conflicting_mul1) {
+        llmp::format::TensorFormat fmt{};
+        fmt.encoding = llmp::format::Encoding::kExl3Trellis;
+        fmt.layout = llmp::format::Layout::kExl3Tiles;
+        fmt.params.k_bits = 4;
+        fmt.params.codebook = llmp::format::Codebook::kMcg;
+        fmt.shape.rank = 2;
+        fmt.shape.ne = {cols, rows, 1, 1};
+        const auto parts = llmp::format::PartsOf(fmt);
+        ASSERT_TRUE(parts.has_value());
+        for (std::size_t pi = 0; pi < parts->size(); ++pi) {
+          const auto& p = (*parts)[pi];
+          im::Tensor t;
+          t.format = fmt;
+          t.part = p.role;
+          if (p.role == llmp::format::PartRole::kCodes)
+            t.name = stem + ".trellis";
+          else if (p.role == llmp::format::PartRole::kInputSigns)
+            t.name = stem + ".suh";
+          else if (p.role == llmp::format::PartRole::kOutputSigns)
+            t.name = stem + ".svh";
+          else if (p.role == llmp::format::PartRole::kCodebookMarker)
+            t.name = stem + ".mcg";
+          t.extent = {.file = 0, .offset = off, .bytes = p.bytes};
+          off += p.bytes;
+          c.tensors.push_back(std::move(t));
+        }
+        if (add_conflicting_mul1) {
+          im::Tensor dup = c.tensors.back();
+          dup.name = stem + ".mul1";
+          dup.extent.offset = off;
+          off += dup.extent.bytes;
+          c.tensors.push_back(std::move(dup));
+        }
+      };
+      auto add_bias = [&](std::string name, std::uint64_t n) {
+        im::Tensor t;
+        t.name = std::move(name);
+        t.dtype = "BF16";
+        t.dims = {n};
+        t.format.encoding = llmp::format::Encoding::kBF16;
+        t.format.layout = llmp::format::Layout::kDense;
+        t.format.shape.rank = 1;
+        t.format.shape.ne = {n, 1, 1, 1};
+        t.extent = {.file = 0, .offset = off, .bytes = n * 2U};
+        off += t.extent.bytes;
+        c.tensors.push_back(std::move(t));
+      };
+      add_exl3("model.visual.blocks.0.attn.q_proj", 64, 64, false);
+      add_bias("model.visual.blocks.0.attn.q_proj.bias", 64);
+      add_exl3("model.visual.blocks.0.attn.k_proj", 64, 64, false);
+      add_bias("model.visual.blocks.0.attn.k_proj.bias", 64);
+      add_exl3("model.visual.blocks.0.attn.v_proj", 64, 64, false);
+      add_bias("model.visual.blocks.0.attn.v_proj.bias", 64);
+      add_exl3("model.visual.blocks.0.attn.proj", 64, 64, false);
+      add_exl3("model.visual.blocks.0.mlp.linear_fc1", 128, 64, false);
+      add_exl3("model.visual.blocks.0.mlp.linear_fc2", 64, 128, false);
+      add_exl3("model.visual.merger.linear_fc1", 256, 256, false);
+      add_exl3("model.visual.merger.linear_fc2", 96, 256, false);
+      return c;
+    };
+    const sp::Mapping* exl3_mapping = im::FindImportMapping("exl3", "qwen4_moe", "vision");
+    ASSERT_NE(exl3_mapping, nullptr);
+    auto valid = make_exl3_source();
+    auto ok_plan = im::PlanSpatialComponent(valid, *exl3_mapping);
+    ASSERT_TRUE(ok_plan) << ok_plan.error().reason;
+
+    // Adding a conflicting .mul1 alongside .mcg must be refused.
+    auto dup_marker = valid;
+    for (const auto& t : valid.tensors) {
+      if (t.name == "model.visual.blocks.0.attn.q_proj.mcg") {
+        im::Tensor extra = t;
+        extra.name = "model.visual.blocks.0.attn.q_proj.mul1";
+        dup_marker.tensors.push_back(std::move(extra));
+        break;
+      }
+    }
+    EXPECT_FALSE(im::PlanSpatialComponent(dup_marker, *exl3_mapping));
+
+    // Missing .svh must be refused.
+    auto missing_svh = valid;
+    missing_svh.tensors.erase(
+        std::remove_if(missing_svh.tensors.begin(), missing_svh.tensors.end(),
+                       [](const im::Tensor& t) {
+                         return t.name == "model.visual.blocks.0.attn.q_proj.svh";
+                       }),
+        missing_svh.tensors.end());
+    EXPECT_FALSE(im::PlanSpatialComponent(missing_svh, *exl3_mapping));
+  }
 }
 
 }  // namespace

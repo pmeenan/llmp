@@ -1943,6 +1943,8 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::MiniMaxH3VaeEncoderMapping(),
                                  &mappings::MingTransformerMapping(),
                                  &mappings::VisionClipMapping(),
+                                 &mappings::VisionQwen3VlNativeMapping(),
+                                 &mappings::VisionQwen3VlTrellisMapping(),
                                  &mappings::VisionRadioMapping(),
                                  &mappings::VisionInklingMapping(),
                                  &mappings::VisionQwenOmniMapping(),

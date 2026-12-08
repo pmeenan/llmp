@@ -329,7 +329,11 @@ std::expected<void, Error> Apply(const Quantization& q, std::vector<Tensor>& ten
       continue;  // not a quantized module's scales: a tensor of its own
     }
     std::optional<Scheme> scheme = q.fallback;
-    if (const auto o = q.modules.find(module); o != q.modules.end()) {
+    auto o = q.modules.find(module);
+    if (o == q.modules.end() && module.starts_with("language_model.")) {
+      o = q.modules.find(std::string_view(module).substr(15));
+    }
+    if (o != q.modules.end()) {
       if (!o->second.quantized) {
         return RefuseTensor(Rule::kQuantization,
                             "an MLX module the config leaves unquantized with scales",

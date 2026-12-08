@@ -364,7 +364,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     return Invalid();
   if (table.stage_recipe != nullptr) {
     if ((container != "gguf" && container != "safetensors" && container != "mlx" &&
-         container != "pytorch_zip") ||
+         container != "exl3" && container != "pytorch_zip") ||
         !std::ranges::contains(table.containers, container) || !spec::ValidateMapping(table) ||
         !table.slots.empty() || !table.tensors.empty() || !table.params.empty() ||
         !table.tensor_aliases.empty() || !table.key_aliases.empty() ||

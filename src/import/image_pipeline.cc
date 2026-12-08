@@ -288,8 +288,8 @@ std::expected<ComponentPlan, Error> PlanComponent(
     std::span<const spec::RecipeExpansion::Tensor> recipe_inventory,
     std::span<const components::SpatialBuildOptions::Borrowed> lent,
     std::span<const std::string_view> import_folds) {
-  if (comp.container != "safetensors" && comp.container != "gguf" &&
-      comp.container != "pytorch_zip")
+  if (comp.container != "safetensors" && comp.container != "gguf" && comp.container != "mlx" &&
+      comp.container != "exl3" && comp.container != "pytorch_zip")
     return Bad("image component uses an unsupported source container", Rule::kContainer);
   if (!groups.empty() && groups.size() != expected_tensors.size())
     return Bad("component groups do not name every expected tensor", Rule::kConfig);
@@ -402,6 +402,10 @@ std::expected<ComponentPlan, Error> PlanComponent(
       if (name.ends_with(suffix) && name.size() > suffix.size())
         return std::string(name.substr(0, name.size() - suffix.size())) + ".weight";
     }
+    for (std::string_view suffix : {".suh", ".svh", ".mcg", ".mul1"}) {
+      if (name.ends_with(suffix) && name.size() > suffix.size())
+        return std::string(name.substr(0, name.size() - suffix.size())) + ".trellis";
+    }
     return std::string(name);
   };
   for (std::size_t i = 0; i < comp.tensors.size(); ++i) {
@@ -449,6 +453,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
         }
       }
   std::vector<std::pair<std::string_view, std::size_t>> squeezed;
+  std::vector<bool> routed(comp.tensors.size(), false);
   for (std::size_t idx = 0; idx < expected_tensors.size(); ++idx) {
     const auto& need = expected_tensors[idx];
     if (is_stacked_expert(idx, need)) {
@@ -486,6 +491,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
           return Bad("stacked expert tensors disagree in format or size");
         }
         const auto si = static_cast<std::uint32_t>(found - comp.tensors.data());
+        routed[si] = true;
         route.stacked.emplace_back(si, found->extent);
         if (__builtin_add_overflow(payload, found->extent.bytes, &payload))
           return Bad("a component's payload exceeds 64-bit bounds", Rule::kBounds);
@@ -532,10 +538,12 @@ std::expected<ComponentPlan, Error> PlanComponent(
         return Bad("a component tensor's shape is not its family's");
     }
     const auto parts = format::PartsOf(found->format);
-    if (parts && parts->size() > 1 && found->format.layout == format::Layout::kSplit &&
-        found->part == format::PartRole::kCodes && found->format.stacked == 1 &&
-        need.name.ends_with(".weight")) {
-      const std::string_view stem(need.name.data(), need.name.size() - 7);
+    if (parts && parts->size() > 1 &&
+        ((found->format.layout == format::Layout::kSplit && need.name.ends_with(".weight")) ||
+         (found->format.layout == format::Layout::kExl3Tiles && need.name.ends_with(".trellis"))) &&
+        found->part == format::PartRole::kCodes && found->format.stacked == 1) {
+      const std::size_t suf_len = need.name.ends_with(".trellis") ? 8 : 7;
+      const std::string_view stem(need.name.data(), need.name.size() - suf_len);
       for (std::size_t pi = 0; pi < parts->size(); ++pi) {
         const auto& part_info = (*parts)[pi];
         const Tensor* part_tensor = nullptr;
@@ -545,13 +553,29 @@ std::expected<ComponentPlan, Error> PlanComponent(
           for (std::string_view suf : {".weight_scale", ".weight_scale_inv"}) {
             const auto it = source_names.find(std::string(stem) + std::string(suf));
             if (it != source_names.end()) {
+              if (part_tensor)
+                return Bad("a quantized component tensor has conflicting scale parts");
               part_tensor = it->second;
-              break;
             }
           }
         } else if (part_info.role == format::PartRole::kTensorScale) {
           const auto it = source_names.find(std::string(stem) + ".weight_scale_2");
           if (it != source_names.end()) part_tensor = it->second;
+        } else if (part_info.role == format::PartRole::kInputSigns) {
+          const auto it = source_names.find(std::string(stem) + ".suh");
+          if (it != source_names.end()) part_tensor = it->second;
+        } else if (part_info.role == format::PartRole::kOutputSigns) {
+          const auto it = source_names.find(std::string(stem) + ".svh");
+          if (it != source_names.end()) part_tensor = it->second;
+        } else if (part_info.role == format::PartRole::kCodebookMarker) {
+          for (std::string_view suf : {".mcg", ".mul1"}) {
+            const auto it = source_names.find(std::string(stem) + std::string(suf));
+            if (it != source_names.end()) {
+              if (part_tensor)
+                return Bad("a quantized component tensor has conflicting codebook markers");
+              part_tensor = it->second;
+            }
+          }
         }
         if (!part_tensor || part_tensor->part != part_info.role ||
             part_tensor->format != found->format || part_tensor->extent.bytes != part_info.bytes)
@@ -568,6 +592,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
                                      .experts = false});
         split_parts[need.name].emplace_back(canonical_name, part_info.role);
         const auto si = static_cast<std::uint32_t>(part_tensor - comp.tensors.data());
+        routed[si] = true;
         routes.push_back({
             .source_tensor = si,
             .extent = part_tensor->extent,
@@ -591,6 +616,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
                                  .part = format::PartRole::kData,
                                  .experts = false});
     const auto si = static_cast<std::uint32_t>(found - comp.tensors.data());
+    routed[si] = true;
     routes.push_back({
         .source_tensor = si,
         .extent = found->extent,
@@ -600,6 +626,16 @@ std::expected<ComponentPlan, Error> PlanComponent(
     if (__builtin_add_overflow(payload, found->extent.bytes, &payload)) {
       return Bad("a component's payload exceeds 64-bit bounds", Rule::kBounds);
     }
+  }
+  for (std::size_t i = 0; i < comp.tensors.size(); ++i) {
+    if (comp.tensors[i].part != format::PartRole::kData && !routed[i] &&
+        !IgnoredTensor(ignored, ignored_prefixes, comp.tensors[i].name))
+      return std::unexpected(
+          Error{.rule = Rule::kContainer,
+                .reason = "a quantized component tensor has an unconsumed part",
+                .file = comp.tensors[i].extent.file,
+                .kind = ItemKind::kTensor,
+                .item = i});
   }
   // The effective spec: the given one, or (when the importer folds a derived
   // parameter) a copy whose stage carries the fold and whose components'

@@ -782,5 +782,43 @@ TEST(VisionBlocks, AxialNormalRopeWithPrefixTokensAndDynamicGrid) {
   }
 }
 
+TEST(VisionBlocks, TemporalSumChannelLastAndF16ConvMatchesReference) {
+  // Non-symmetric shape (ci=3, k=3, taps=2, co=4) so any axis permutation error fails.
+  for (const auto enc : {format::Encoding::kF32, format::Encoding::kF16}) {
+    RunCase({.name = enc == format::Encoding::kF16 ? "conv.spatial temporal_sum channel_last F16"
+                                                   : "conv.spatial temporal_sum channel_last F32",
+             .component = {.kind = "conv.spatial",
+                           .params = {{"channel_last", true},
+                                      {"in_channels", std::int64_t{3}},
+                                      {"kernel", std::int64_t{3}},
+                                      {"out_channels", std::int64_t{4}},
+                                      {"padding", std::int64_t{0}},
+                                      {"stride", std::int64_t{3}},
+                                      {"temporal_kernel", std::int64_t{2}},
+                                      {"temporal_sum", true}},
+                           .weights = {{.role = "bias", .tensor = "b"},
+                                       {.role = "kernel", .tensor = "k"}}},
+             .tensors = {{"b", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))},
+                         {"k", ir::Dense(enc, ir::ShapeOf({3, 3, 3, 8}))}},
+             .values = {Values(4, 42), Values(3 * 3 * 3 * 8, 41)},
+             .owners = {{6, 9, 3, 1}, {9, 6, 3, 1}}});
+  }
+  RunCase({.name = "conv.spatial temporal_sum F16",
+           .component = {.kind = "conv.spatial",
+                         .params = {{"in_channels", std::int64_t{3}},
+                                    {"kernel", std::int64_t{3}},
+                                    {"out_channels", std::int64_t{4}},
+                                    {"padding", std::int64_t{0}},
+                                    {"stride", std::int64_t{3}},
+                                    {"temporal_kernel", std::int64_t{2}},
+                                    {"temporal_sum", true}},
+                         .weights = {{.role = "bias", .tensor = "b"},
+                                     {.role = "kernel", .tensor = "k"}}},
+           .tensors = {{"b", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))},
+                       {"k", ir::Dense(format::Encoding::kF16, ir::ShapeOf({3, 3, 2, 12}))}},
+           .values = {Values(4, 44), Values(3 * 3 * 2 * 12, 43)},
+           .owners = {{6, 9, 3, 1}, {9, 6, 3, 1}}});
+}
+
 }  // namespace
 }  // namespace llmp::components

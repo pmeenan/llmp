@@ -1096,8 +1096,452 @@ const Mapping kMapping{.architecture = "clip",
                        .auxiliary = kAuxiliary,
                        .ignored_tensor_prefixes = kIgnoredPrefixes};
 
+// ------------------------------------------------------------ native qwen3vl_merger
+// Shared native HF Safetensors (BF16/FP8/NVFP4), MLX (`vision_tower.*` with
+// channels-last 5D patch conv), and EXL3 (`model.visual.*` with split EXL3
+// q_proj/k_proj/v_proj) mappings for the `qwen3vl_merger` vision tower without
+// DeepStack (Qwen4-35B-A3B `qwen4_moe` / `qwen4_moe_vision`, Qwen3.5 `qwen3_5`
+// / `qwen3_5_moe`).
+constexpr std::array<std::string_view, 2> kNativeQwen3VlContainers{"safetensors", "mlx"};
+constexpr std::array<std::string_view, 1> kTrellisQwen3VlContainers{"exl3"};
+constexpr std::array<std::string_view, 4> kQwen3VlSourceArchitectures{
+    "qwen4_moe", "qwen4_moe_vision", "qwen3_5", "qwen3_5_moe"};
+
+constexpr auto kNWidth = Key("vision_config.hidden_size");
+constexpr auto kNHidden = Key("vision_config.intermediate_size");
+constexpr auto kNBlocks = Key("vision_config.depth");
+constexpr auto kNHeads = Key("vision_config.num_heads");
+constexpr auto kNInChannelsKey = Key("vision_config.in_channels");
+constexpr auto kNInChansKey = Key("vision_config.in_chans");
+constexpr auto kNChannelsFallback = ex::First(kNInChansKey, kThree);
+constexpr auto kNChannels = ex::First(kNInChannelsKey, kNChannelsFallback);
+constexpr auto kNPatch = Key("vision_config.patch_size");
+constexpr auto kNTemporalPatch = Key("vision_config.temporal_patch_size");
+constexpr auto kNMergeKey = Key("vision_config.spatial_merge_size");
+constexpr auto kNMerge = ex::First(kNMergeKey, kTwo);
+constexpr auto kNPositions = Key("vision_config.num_position_embeddings");
+constexpr auto kNPosSideReal = U(K::kSqrt, kNPositions);
+constexpr auto kNPosSide = E(K::kProduct, kNPosSideReal, kOne);
+constexpr auto kNOutWidth = Key("vision_config.out_hidden_size");
+constexpr auto kNEpsReal = R(1e-6);
+constexpr auto kNEps = U(K::kFloat32, kNEpsReal);
+
+constexpr auto kNCell = E(K::kMultiply, kNPatch, kNMerge);
+constexpr auto kNCellPixels = E(K::kMultiply, kNCell, kNCell);
+constexpr auto kNMinPixels = E(K::kMultiply, kQLeastCells, kNCellPixels);
+constexpr auto kNMaxPixels = E(K::kMultiply, kQMostCells, kNCellPixels);
+constexpr auto kNSide = E(K::kMultiply, kQSixteen, kNCell);
+constexpr auto kNOutSide = E(K::kDivideExact, kNSide, kNCell);
+constexpr auto kNQkvWidth = E(K::kMultiply, kThree, kNWidth);
+constexpr auto kNMergeArea = E(K::kMultiply, kNMerge, kNMerge);
+constexpr auto kNMergedWidth = E(K::kMultiply, kNMergeArea, kNWidth);
+
+const std::array kNInputP{P("width", kNSide),
+                          P("height", kNSide),
+                          P("mean_r", R(0.5)),
+                          P("mean_g", R(0.5)),
+                          P("mean_b", R(0.5)),
+                          P("std_r", R(0.5)),
+                          P("std_g", R(0.5)),
+                          P("std_b", R(0.5)),
+                          P("filter", S("bicubic")),
+                          P("pad", S("ceil")),
+                          P("pad_r", I(0)),
+                          P("pad_g", I(0)),
+                          P("pad_b", I(0)),
+                          P("media_begin", kQBeginText),
+                          P("media_end", kQEndText),
+                          P("align", kNCell),
+                          P("min_pixels", kNMinPixels),
+                          P("max_pixels", kNMaxPixels),
+                          P("span_layers", S("none"))};
+const RecipeNode kNInput{
+    .name = "input", .component_kind = "image.input", .params = kNInputP, .input = Input()};
+
+const std::array kNPatchP{P("in_channels", kNChannels), P("out_channels", kNWidth),
+                          P("kernel", kNPatch),         P("stride", kNPatch),
+                          P("padding", I(0)),           P("temporal_kernel", kNTemporalPatch),
+                          P("temporal_sum", B(true))};
+const std::array kNMlxPatchP{P("in_channels", kNChannels), P("out_channels", kNWidth),
+                             P("kernel", kNPatch),         P("stride", kNPatch),
+                             P("padding", I(0)),           P("temporal_kernel", kNTemporalPatch),
+                             P("temporal_sum", B(true)),   P("channel_last", B(true))};
+const std::array kNPosP{P("channels", kNWidth), P("positions", kNPositions), P("side", kNPosSide)};
+const std::array kNLnP{P("width", kNWidth), P("eps", kNEps), P("planes", B(true))};
+const std::array kNSquareP{P("in_channels", kNWidth), P("out_channels", kNWidth),
+                           P("bias", B(true))};
+const std::array kNQkvP{P("in_channels", kNWidth), P("out_channels", kNQkvWidth),
+                        P("bias", B(true))};
+const std::array kNRopeP{P("heads", kNHeads), P("base", R(10000.0)), P("layout", S("vision")),
+                         P("qkv", B(true))};
+const std::array kNAttnP{P("heads", kNHeads)};
+const std::array kNFc1P{P("in_channels", kNWidth), P("out_channels", kNHidden), P("bias", B(true)),
+                        P("gelu", B(true))};
+const std::array kNFc2P{P("in_channels", kNHidden), P("out_channels", kNWidth), P("bias", B(true))};
+const std::array kNMergeP{P("kernel", kNMerge)};
+const std::array kNMergerFc1P{P("in_channels", kNMergedWidth), P("out_channels", kNMergedWidth),
+                              P("bias", B(true))};
+const std::array kNGeluErfP{P("activation", S("gelu_erf"))};
+const std::array kNMergerFc2P{P("in_channels", kNMergedWidth), P("out_channels", kNOutWidth),
+                              P("bias", B(true))};
+
+// Shared `model.visual.*` Safetensors branch (BF16 / FP8 / NVFP4).
+const std::array kSfPatchW{W("kernel", "model.visual.patch_embed.proj.weight"),
+                           W("bias", "model.visual.patch_embed.proj.bias")};
+const std::array kSfPosW{W("table", "model.visual.pos_embed.weight")};
+const std::array kSfLn1W{W("weight", "model.visual.blocks.{block}.norm1.weight"),
+                         W("bias", "model.visual.blocks.{block}.norm1.bias")};
+const std::array kSfLn2W{W("weight", "model.visual.blocks.{block}.norm2.weight"),
+                         W("bias", "model.visual.blocks.{block}.norm2.bias")};
+const std::array kSfQkvW{W("weight", "model.visual.blocks.{block}.attn.qkv.weight"),
+                         W("bias", "model.visual.blocks.{block}.attn.qkv.bias")};
+const std::array kSfProjW{W("weight", "model.visual.blocks.{block}.attn.proj.weight"),
+                          W("bias", "model.visual.blocks.{block}.attn.proj.bias")};
+const std::array kSfFc1W{W("weight", "model.visual.blocks.{block}.mlp.linear_fc1.weight"),
+                         W("bias", "model.visual.blocks.{block}.mlp.linear_fc1.bias")};
+const std::array kSfFc2W{W("weight", "model.visual.blocks.{block}.mlp.linear_fc2.weight"),
+                         W("bias", "model.visual.blocks.{block}.mlp.linear_fc2.bias")};
+const std::array kSfMergerLnW{W("weight", "model.visual.merger.norm.weight"),
+                              W("bias", "model.visual.merger.norm.bias")};
+const std::array kSfMergerFc1W{W("weight", "model.visual.merger.linear_fc1.weight"),
+                               W("bias", "model.visual.merger.linear_fc1.bias")};
+const std::array kSfMergerFc2W{W("weight", "model.visual.merger.linear_fc2.weight"),
+                               W("bias", "model.visual.merger.linear_fc2.bias")};
+
+const RecipeNode kSfPatches{.name = "patches",
+                            .component_kind = "conv.spatial",
+                            .params = kNPatchP,
+                            .weights = kSfPatchW,
+                            .input = Link("image")};
+const RecipeNode kSfPosition{.name = "positioned",
+                             .component_kind = "embedding.position",
+                             .params = kNPosP,
+                             .weights = kSfPosW,
+                             .input = Link("patches")};
+const RecipeNode kSfLn1 =
+    LayerNode("ln1.{block}", "norm.layer", kNLnP, kSfLn1W, Link("stream.{block}"));
+const RecipeNode kSfQkv =
+    LayerNode("qkv.{block}", "projection.spatial", kNQkvP, kSfQkvW, Link("ln1.{block}"));
+const RecipeNode kNRope =
+    LayerNode("rotated.{block}", "rope.spatial", kNRopeP, kNoWeights, Link("qkv.{block}"));
+const RecipeNode kNAttend{.name = "attended.{block}",
+                          .component_kind = "attention.spatial",
+                          .params = kNAttnP,
+                          .input = Link("rotated.{block}")};
+const RecipeNode kSfProj =
+    LayerNode("o.{block}", "projection.spatial", kNSquareP, kSfProjW, Link("attended.{block}"));
+const RecipeNode kSfLn2 =
+    LayerNode("ln2.{block}", "norm.layer", kNLnP, kSfLn2W, Link("res1.{block}"));
+const RecipeNode kSfFc1 =
+    LayerNode("up.{block}", "projection.spatial", kNFc1P, kSfFc1W, Link("ln2.{block}"));
+const RecipeNode kSfFc2 =
+    LayerNode("down.{block}", "projection.spatial", kNFc2P, kSfFc2W, Link("up.{block}"));
+const std::array kSfBlockSteps{Node(kSfLn1),  Node(kSfQkv), Node(kNRope), Node(kNAttend),
+                               Node(kSfProj), Node(kRes1),  Node(kSfLn2), Node(kSfFc1),
+                               Node(kSfFc2),  Node(kRes2)};
+const RecipeRepeat kSfBlocksRepeat{.index = "block",
+                                   .count = kNBlocks,
+                                   .body = kSfBlockSteps,
+                                   .input = Link("positioned"),
+                                   .input_name = "stream.{block}",
+                                   .body_yield = "next.{block}",
+                                   .yield = "blocks"};
+const RecipeNode kSfMergerLn{.name = "post",
+                             .component_kind = "norm.layer",
+                             .params = kNLnP,
+                             .weights = kSfMergerLnW,
+                             .input = Link("blocks")};
+const RecipeNode kNMerged{
+    .name = "merged", .component_kind = "merge.spatial", .params = kNMergeP, .input = Link("post")};
+const RecipeNode kSfMergerFc1{.name = "fc1",
+                              .component_kind = "projection.spatial",
+                              .params = kNMergerFc1P,
+                              .weights = kSfMergerFc1W,
+                              .input = Link("merged")};
+const RecipeNode kNMergerAct{.name = "fc1_act",
+                             .component_kind = "activation.elementwise",
+                             .params = kNGeluErfP,
+                             .input = Link("fc1")};
+const RecipeNode kSfMergerFc2{.name = "embeddings",
+                              .component_kind = "projection.spatial",
+                              .params = kNMergerFc2P,
+                              .weights = kSfMergerFc2W,
+                              .input = Link("fc1_act")};
+const std::array kSfSteps{
+    Node(kSfPatches),  Node(kSfPosition),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kSfBlocksRepeat},
+    Node(kSfMergerLn), Node(kNMerged),
+    Node(kSfMergerFc1), Node(kNMergerAct),
+    Node(kSfMergerFc2)};
+
+// Shared `vision_tower.*` MLX branch (channels-last 5D patch conv).
+const std::array kMlxPatchW{W("kernel", "vision_tower.patch_embed.proj.weight"),
+                            W("bias", "vision_tower.patch_embed.proj.bias")};
+const std::array kMlxPosW{W("table", "vision_tower.pos_embed.weight")};
+const std::array kMlxLn1W{W("weight", "vision_tower.blocks.{block}.norm1.weight"),
+                          W("bias", "vision_tower.blocks.{block}.norm1.bias")};
+const std::array kMlxLn2W{W("weight", "vision_tower.blocks.{block}.norm2.weight"),
+                          W("bias", "vision_tower.blocks.{block}.norm2.bias")};
+const std::array kMlxQkvW{W("weight", "vision_tower.blocks.{block}.attn.qkv.weight"),
+                          W("bias", "vision_tower.blocks.{block}.attn.qkv.bias")};
+const std::array kMlxProjW{W("weight", "vision_tower.blocks.{block}.attn.proj.weight"),
+                           W("bias", "vision_tower.blocks.{block}.attn.proj.bias")};
+const std::array kMlxFc1W{W("weight", "vision_tower.blocks.{block}.mlp.linear_fc1.weight"),
+                          W("bias", "vision_tower.blocks.{block}.mlp.linear_fc1.bias")};
+const std::array kMlxFc2W{W("weight", "vision_tower.blocks.{block}.mlp.linear_fc2.weight"),
+                          W("bias", "vision_tower.blocks.{block}.mlp.linear_fc2.bias")};
+const std::array kMlxMergerLnW{W("weight", "vision_tower.merger.norm.weight"),
+                               W("bias", "vision_tower.merger.norm.bias")};
+const std::array kMlxMergerFc1W{W("weight", "vision_tower.merger.linear_fc1.weight"),
+                                W("bias", "vision_tower.merger.linear_fc1.bias")};
+const std::array kMlxMergerFc2W{W("weight", "vision_tower.merger.linear_fc2.weight"),
+                                W("bias", "vision_tower.merger.linear_fc2.bias")};
+
+const RecipeNode kMlxPatches{.name = "patches",
+                             .component_kind = "conv.spatial",
+                             .params = kNMlxPatchP,
+                             .weights = kMlxPatchW,
+                             .input = Link("image")};
+const RecipeNode kMlxPosition{.name = "positioned",
+                              .component_kind = "embedding.position",
+                              .params = kNPosP,
+                              .weights = kMlxPosW,
+                              .input = Link("patches")};
+const RecipeNode kMlxLn1 =
+    LayerNode("ln1.{block}", "norm.layer", kNLnP, kMlxLn1W, Link("stream.{block}"));
+const RecipeNode kMlxQkv =
+    LayerNode("qkv.{block}", "projection.spatial", kNQkvP, kMlxQkvW, Link("ln1.{block}"));
+const RecipeNode kMlxProj =
+    LayerNode("o.{block}", "projection.spatial", kNSquareP, kMlxProjW, Link("attended.{block}"));
+const RecipeNode kMlxLn2 =
+    LayerNode("ln2.{block}", "norm.layer", kNLnP, kMlxLn2W, Link("res1.{block}"));
+const RecipeNode kMlxFc1 =
+    LayerNode("up.{block}", "projection.spatial", kNFc1P, kMlxFc1W, Link("ln2.{block}"));
+const RecipeNode kMlxFc2 =
+    LayerNode("down.{block}", "projection.spatial", kNFc2P, kMlxFc2W, Link("up.{block}"));
+const std::array kMlxBlockSteps{Node(kMlxLn1),  Node(kMlxQkv), Node(kNRope), Node(kNAttend),
+                                Node(kMlxProj), Node(kRes1),   Node(kMlxLn2), Node(kMlxFc1),
+                                Node(kMlxFc2),  Node(kRes2)};
+const RecipeRepeat kMlxBlocksRepeat{.index = "block",
+                                    .count = kNBlocks,
+                                    .body = kMlxBlockSteps,
+                                    .input = Link("positioned"),
+                                    .input_name = "stream.{block}",
+                                    .body_yield = "next.{block}",
+                                    .yield = "blocks"};
+const RecipeNode kMlxMergerLn{.name = "post",
+                              .component_kind = "norm.layer",
+                              .params = kNLnP,
+                              .weights = kMlxMergerLnW,
+                              .input = Link("blocks")};
+const RecipeNode kMlxMergerFc1{.name = "fc1",
+                               .component_kind = "projection.spatial",
+                               .params = kNMergerFc1P,
+                               .weights = kMlxMergerFc1W,
+                               .input = Link("merged")};
+const RecipeNode kMlxMergerFc2{.name = "embeddings",
+                               .component_kind = "projection.spatial",
+                               .params = kNMergerFc2P,
+                               .weights = kMlxMergerFc2W,
+                               .input = Link("fc1_act")};
+const std::array kMlxSteps{
+    Node(kMlxPatches),  Node(kMlxPosition),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kMlxBlocksRepeat},
+    Node(kMlxMergerLn), Node(kNMerged),
+    Node(kMlxMergerFc1), Node(kNMergerAct),
+    Node(kMlxMergerFc2)};
+
+constexpr Expr kIsMlxVisionTower{.kind = K::kTensorPresent,
+                                 .name = "vision_tower.pos_embed.weight"};
+const RecipeIf kByNativePrefix{.condition = kIsMlxVisionTower,
+                               .then_steps = kMlxSteps,
+                               .else_steps = kSfSteps,
+                               .input = Link("input"),
+                               .then_yield = "embeddings",
+                               .else_yield = "embeddings",
+                               .yield = "tower",
+                               .input_name = "image"};
+const std::array kNativeQwen3VlSteps{
+    Node(kNInput), RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByNativePrefix}};
+
+// Shared trellis-quantized `model.visual.*` recipe (split q_proj/k_proj/v_proj + .trellis linears).
+const std::array kTrellisQW{W("weight", "model.visual.blocks.{block}.attn.q_proj.trellis"),
+                            W("bias", "model.visual.blocks.{block}.attn.q_proj.bias")};
+const std::array kTrellisKW{W("weight", "model.visual.blocks.{block}.attn.k_proj.trellis"),
+                            W("bias", "model.visual.blocks.{block}.attn.k_proj.bias")};
+const std::array kTrellisVW{W("weight", "model.visual.blocks.{block}.attn.v_proj.trellis"),
+                            W("bias", "model.visual.blocks.{block}.attn.v_proj.bias")};
+const std::array kTrellisProjW{W("weight", "model.visual.blocks.{block}.attn.proj.trellis"),
+                               W("bias", "model.visual.blocks.{block}.attn.proj.bias")};
+const std::array kTrellisFc1W{W("weight", "model.visual.blocks.{block}.mlp.linear_fc1.trellis"),
+                              W("bias", "model.visual.blocks.{block}.mlp.linear_fc1.bias")};
+const std::array kTrellisFc2W{W("weight", "model.visual.blocks.{block}.mlp.linear_fc2.trellis"),
+                              W("bias", "model.visual.blocks.{block}.mlp.linear_fc2.bias")};
+const std::array kTrellisMergerFc1W{W("weight", "model.visual.merger.linear_fc1.trellis"),
+                                    W("bias", "model.visual.merger.linear_fc1.bias")};
+const std::array kTrellisMergerFc2W{W("weight", "model.visual.merger.linear_fc2.trellis"),
+                                    W("bias", "model.visual.merger.linear_fc2.bias")};
+
+const RecipeNode kTrellisPatches{.name = "patches",
+                                 .component_kind = "conv.spatial",
+                                 .params = kNPatchP,
+                                 .weights = kSfPatchW,
+                                 .input = Link("input")};
+const RecipeNode kTrellisQ =
+    LayerNode("q.{block}", "projection.spatial", kNSquareP, kTrellisQW, Link("ln1.{block}"));
+const RecipeNode kTrellisK =
+    LayerNode("k.{block}", "projection.spatial", kNSquareP, kTrellisKW, Link("ln1.{block}"));
+const RecipeNode kTrellisV =
+    LayerNode("v.{block}", "projection.spatial", kNSquareP, kTrellisVW, Link("ln1.{block}"));
+const RecipeNode kTrellisProj =
+    LayerNode("o.{block}", "projection.spatial", kNSquareP, kTrellisProjW, Link("attended.{block}"));
+constexpr auto kTrellisHidden = ex::TensorDim("model.visual.blocks.0.mlp.linear_fc1.bias", 0);
+const std::array kTrellisFc1P{P("in_channels", kNWidth), P("out_channels", kTrellisHidden),
+                              P("bias", B(true)), P("gelu", B(true))};
+const std::array kTrellisFc2P{P("in_channels", kTrellisHidden), P("out_channels", kNWidth),
+                              P("bias", B(true))};
+const RecipeNode kTrellisFc1 =
+    LayerNode("up.{block}", "projection.spatial", kTrellisFc1P, kTrellisFc1W, Link("ln2.{block}"));
+const RecipeNode kTrellisFc2 =
+    LayerNode("down.{block}", "projection.spatial", kTrellisFc2P, kTrellisFc2W, Link("up.{block}"));
+const std::array kTrellisBlockSteps{Node(kSfLn1),      Node(kTrellisQ),   Node(kTrellisK),
+                                    Node(kTrellisV),   Node(kQk),         Node(kQkv),
+                                    Node(kNRope),      Node(kNAttend),    Node(kTrellisProj),
+                                    Node(kRes1),       Node(kSfLn2),      Node(kTrellisFc1),
+                                    Node(kTrellisFc2), Node(kRes2)};
+const RecipeRepeat kTrellisBlocksRepeat{.index = "block",
+                                        .count = kNBlocks,
+                                        .body = kTrellisBlockSteps,
+                                        .input = Link("positioned"),
+                                        .input_name = "stream.{block}",
+                                        .body_yield = "next.{block}",
+                                        .yield = "blocks"};
+const RecipeNode kTrellisMergerFc1{.name = "fc1",
+                                   .component_kind = "projection.spatial",
+                                   .params = kNMergerFc1P,
+                                   .weights = kTrellisMergerFc1W,
+                                   .input = Link("merged")};
+const RecipeNode kTrellisMergerFc2{.name = "embeddings",
+                                   .component_kind = "projection.spatial",
+                                   .params = kNMergerFc2P,
+                                   .weights = kTrellisMergerFc2W,
+                                   .input = Link("fc1_act")};
+const std::array kTrellisQwen3VlSteps{
+    Node(kNInput),        Node(kTrellisPatches),
+    Node(kSfPosition),    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kTrellisBlocksRepeat},
+    Node(kSfMergerLn),    Node(kNMerged),
+    Node(kTrellisMergerFc1), Node(kNMergerAct),
+    Node(kTrellisMergerFc2)};
+
+const RecipeSpatialOperand kNPrimary{
+    .shape = {.width = kNSide, .height = kNSide, .channels = kNChannels, .images = kOne}};
+const std::array kNOutputs{RecipeSpatialShape{
+    .width = kNOutSide, .height = kNOutSide, .channels = kNOutWidth, .images = kOne}};
+constexpr std::array kNChecks{
+    RecipeCheck{.key = "vision_config.hidden_act",
+                .kind = RecipeCheck::Kind::kString,
+                .text = "gelu_pytorch_tanh"},
+    RecipeCheck{.key = "vision_config.deepstack_visual_indexes",
+                .kind = RecipeCheck::Kind::kInts,
+                .optional = true},
+};
+const StageRecipe kNativeQwen3VlRecipe{.name = "vision",
+                                       .role = StageRole::kEncoder,
+                                       .artifact = 0,
+                                       .stream_width = kNChannels,
+                                       .primary_input = kNPrimary,
+                                       .steps = kNativeQwen3VlSteps,
+                                       .expected_outputs = kNOutputs,
+                                       .checks = kNChecks};
+const StageRecipe kTrellisQwen3VlRecipe{.name = "vision",
+                                        .role = StageRole::kEncoder,
+                                        .artifact = 0,
+                                        .stream_width = kNChannels,
+                                        .primary_input = kNPrimary,
+                                        .steps = kTrellisQwen3VlSteps,
+                                        .expected_outputs = kNOutputs,
+                                        .checks = kNChecks};
+
+constexpr std::array kNativeQwen3VlAuxiliary{
+    AuxiliaryNamespace{"architectures", "transformers class provenance"},
+    AuxiliaryNamespace{"dtype", "checkpoint nominal dtype"},
+    AuxiliaryNamespace{"eos_token_id", "tokenizer eos token id"},
+    AuxiliaryNamespace{"image_token_id", "vision image placeholder token id"},
+    AuxiliaryNamespace{"video_token_id", "vision video placeholder token id"},
+    AuxiliaryNamespace{"vision_start_token_id", "vision span start token id"},
+    AuxiliaryNamespace{"vision_end_token_id", "vision span end token id"},
+    AuxiliaryNamespace{"language_model_only", "text-only export flag"},
+    AuxiliaryNamespace{"tie_word_embeddings", "language model embedding tie flag"},
+    AuxiliaryNamespace{"transformers_version", "transformers library provenance"},
+    AuxiliaryNamespace{"text_config.", "the language model is another stage"},
+    AuxiliaryNamespace{"quantization_config.", "checkpoint quantization metadata"},
+    AuxiliaryNamespace{"quantization.", "checkpoint quantization metadata"},
+    AuxiliaryNamespace{"vision_config.model_type", "vision encoder family identifier"},
+    AuxiliaryNamespace{"vision_config.hidden_act", "gelu_pytorch_tanh bound by recipe"},
+    AuxiliaryNamespace{"vision_config.initializer_range", "training weight init"},
+    AuxiliaryNamespace{"vision_config.deepstack_visual_indexes",
+                       "checked empty by recipe; DeepStack tensors are refused as unread"},
+    AuxiliaryNamespace{"vision_config.in_chans", "duplicated in in_channels"},
+    AuxiliaryNamespace{"vision_config.spatial_patch_size", "duplicated in patch_size"},
+    AuxiliaryNamespace{"vision_config.tokens_per_second", "video rate"},
+};
+constexpr std::array kTrellisQwen3VlAuxiliary{
+    AuxiliaryNamespace{"architectures", "transformers class provenance"},
+    AuxiliaryNamespace{"dtype", "checkpoint nominal dtype"},
+    AuxiliaryNamespace{"eos_token_id", "tokenizer eos token id"},
+    AuxiliaryNamespace{"image_token_id", "vision image placeholder token id"},
+    AuxiliaryNamespace{"video_token_id", "vision video placeholder token id"},
+    AuxiliaryNamespace{"vision_start_token_id", "vision span start token id"},
+    AuxiliaryNamespace{"vision_end_token_id", "vision span end token id"},
+    AuxiliaryNamespace{"language_model_only", "text-only export flag"},
+    AuxiliaryNamespace{"tie_word_embeddings", "language model embedding tie flag"},
+    AuxiliaryNamespace{"transformers_version", "transformers library provenance"},
+    AuxiliaryNamespace{"text_config.", "the language model is another stage"},
+    AuxiliaryNamespace{"quantization_config.", "checkpoint quantization metadata"},
+    AuxiliaryNamespace{"quantization.", "checkpoint quantization metadata"},
+    AuxiliaryNamespace{"vision_config.model_type", "vision encoder family identifier"},
+    AuxiliaryNamespace{"vision_config.hidden_act", "gelu_pytorch_tanh bound by recipe"},
+    AuxiliaryNamespace{"vision_config.initializer_range", "training weight init"},
+    AuxiliaryNamespace{"vision_config.intermediate_size",
+                       "nominal MLP hidden width; linear_fc1.bias states trellis-padded width"},
+    AuxiliaryNamespace{"vision_config.deepstack_visual_indexes",
+                       "checked empty by recipe; DeepStack tensors are refused as unread"},
+    AuxiliaryNamespace{"vision_config.in_chans", "duplicated in in_channels"},
+    AuxiliaryNamespace{"vision_config.spatial_patch_size", "duplicated in patch_size"},
+    AuxiliaryNamespace{"vision_config.tokens_per_second", "video rate"},
+};
+constexpr std::array<std::string_view, 4> kNativeQwen3VlIgnoredPrefixes{
+    "lm_head.", "language_model.", "model.language_model.", "mtp."};
+constexpr std::array<std::string_view, 2> kTrellisQwen3VlIgnoredTensors{
+    "model.visual.blocks.{layer}.attn.qkv.weight",
+    "model.visual.blocks.{layer}.attn.qkv.bias"};
+
+const Mapping kNativeQwen3VlMapping{.architecture = "qwen3vl_merger",
+                                    .source_architectures = kQwen3VlSourceArchitectures,
+                                    .version = 1,
+                                    .pipeline = PipelineKind::kImage,
+                                    .role = StageRole::kEncoder,
+                                    .stage = "vision",
+                                    .stage_recipe = &kNativeQwen3VlRecipe,
+                                    .containers = kNativeQwen3VlContainers,
+                                    .auxiliary = kNativeQwen3VlAuxiliary,
+                                    .ignored_tensor_prefixes = kNativeQwen3VlIgnoredPrefixes};
+const Mapping kTrellisQwen3VlMapping{.architecture = "qwen3vl_merger",
+                                     .source_architectures = kQwen3VlSourceArchitectures,
+                                     .version = 1,
+                                     .pipeline = PipelineKind::kImage,
+                                     .role = StageRole::kEncoder,
+                                     .stage = "vision",
+                                     .stage_recipe = &kTrellisQwen3VlRecipe,
+                                     .containers = kTrellisQwen3VlContainers,
+                                     .auxiliary = kTrellisQwen3VlAuxiliary,
+                                     .ignored_tensors = kTrellisQwen3VlIgnoredTensors,
+                                     .ignored_tensor_prefixes = kNativeQwen3VlIgnoredPrefixes};
+
 }  // namespace
 
 const Mapping& VisionClipMapping() { return kMapping; }
+const Mapping& VisionQwen3VlNativeMapping() { return kNativeQwen3VlMapping; }
+const Mapping& VisionQwen3VlTrellisMapping() { return kTrellisQwen3VlMapping; }
 
 }  // namespace llmp::spec::mappings

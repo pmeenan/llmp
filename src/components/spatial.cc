@@ -153,8 +153,10 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
   // The bias is the checkpoint's when it has one (a ViT patch embedding
   // without one, Gemma 4's, binds only the kernel).
   const bool bias = ConvHasBias(in);
-  if (in.params.Flag("channel_last") && !in.params.Flag("flat_kernel"))
-    return std::unexpected("channel_last spatial convolution requires flat_kernel");
+  if (in.params.Flag("channel_last") && !in.params.Flag("flat_kernel") &&
+      !(taps != 0 && in.params.Flag("temporal_sum")))
+    return std::unexpected(
+        "channel_last spatial convolution requires flat_kernel or temporal_sum");
   if (in.params.Flag("flat_kernel")) {
     const std::uint64_t per_channel = in.params.Flag("channel_last") ? 9 : 8;
     if (bias || taps != 0 || in.params.Flag("paired") || in.params.Flag("reflect") ||
@@ -177,8 +179,14 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
         return std::unexpected("symmetric temporal_conv requires an odd temporal_kernel");
       if (taps > 5) return std::unexpected("temporal_conv exceeds spatial node budget");
     }
-    if (in.params.Flag("temporal_sum") && (3 * taps) + 2 > kConvMaxNodes)
+    const std::uint64_t per_tap = in.params.Flag("channel_last") ? 4 : 3;
+    if (in.params.Flag("temporal_sum") && (per_tap * taps) + 2 > kConvMaxNodes)
       return std::unexpected("temporal_sum convolution exceeds spatial node budget");
+    if (in.params.Flag("channel_last")) {
+      if (!Values({ci, k, k, taps * co}))
+        return std::unexpected("spatial convolution kernel exceeds its value bound");
+      return std::vector{defs::Role(0, {ci, k, k, taps * co}), defs::Role(1, {co})};
+    }
     return std::vector{defs::Role(0, {k, k, taps, ci * co}), defs::Role(1, {co})};
   }
   if (in.params.Flag("temporal_conv") || in.params.Flag("temporal_causal"))
@@ -305,9 +313,11 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
     // temporal slices in F32 (e.g., Qwen3-VL 3D patch_embed over a duplicated
     // frame); otherwise view only its last temporal plane (causal 3D frame 0).
     const auto encoding = f.builder.tensor(f.weights[0]).format.encoding;
-    if (encoding != format::Encoding::kF32 && encoding != format::Encoding::kBF16)
+    const bool allow_f16 = f.instance.params.Flag("temporal_sum");
+    if (encoding != format::Encoding::kF32 && encoding != format::Encoding::kBF16 &&
+        !(allow_f16 && encoding == format::Encoding::kF16))
       return std::unexpected("a temporal convolution kernel's encoding differs");
-    const std::uint64_t elem = encoding == format::Encoding::kBF16 ? 2 : 4;
+    const std::uint64_t elem = encoding == format::Encoding::kF32 ? 4 : 2;
     const auto k = static_cast<std::uint64_t>(f.instance.params.Int("kernel"));
     const auto ci = static_cast<std::uint64_t>(f.instance.params.Int("in_channels"));
     const auto co = static_cast<std::uint64_t>(f.instance.params.Int("out_channels"));
@@ -385,29 +395,52 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
       return SpatialValue{acc, *out};
     }
     if (f.instance.params.Flag("temporal_sum")) {
-      if ((3 * taps) + 2 > kConvMaxNodes)
+      const bool ch_last = f.instance.params.Flag("channel_last");
+      const std::uint64_t per_tap = ch_last ? 4 : 3;
+      if ((per_tap * taps) + 2 > kConvMaxNodes)
         return std::unexpected("temporal_sum convolution exceeds spatial node budget");
       const ir::TensorId wf32 = encoding == format::Encoding::kF32
                                     ? f.weights[0]
                                     : f.builder.Convert(f.weights[0], format::Encoding::kF32);
       const std::uint64_t f32_elem = 4;
-      std::uint64_t f32_frame = 0;
-      std::uint64_t f32_kernel_stride = 0;
-      if (__builtin_mul_overflow(plane, taps, &f32_frame) ||
-          __builtin_mul_overflow(f32_frame, f32_elem, &f32_frame) ||
-          __builtin_mul_overflow(f32_frame, ci, &f32_kernel_stride))
-        return std::unexpected("a temporal convolution kernel's view strides overflow");
-      const std::array<std::uint64_t, format::kMaxDims> f32_strides{f32_elem, k * f32_elem,
-                                                                    f32_frame, f32_kernel_stride};
       ir::TensorId acc{};
-      for (std::uint64_t t = 0; t < taps; ++t) {
-        std::uint64_t offset = 0;
-        if (__builtin_mul_overflow(plane, t, &offset) ||
-            __builtin_mul_overflow(offset, f32_elem, &offset))
-          return std::unexpected("a temporal convolution kernel's view offset overflows");
-        ir::TensorId slice =
-            f.builder.Cont(f.builder.View(wf32, ir::ShapeOf({k, k, ci, co}), f32_strides, offset));
-        acc = t == 0 ? slice : f.builder.Add(acc, slice);
+      if (ch_last) {
+        // MLX 5D layout [Out, T, K, K, In] -> GGML [In, K, K, T * Out].
+        std::uint64_t tap_bytes = 0;
+        std::uint64_t out_stride = 0;
+        if (__builtin_mul_overflow(plane, ci, &tap_bytes) ||
+            __builtin_mul_overflow(tap_bytes, f32_elem, &tap_bytes) ||
+            __builtin_mul_overflow(tap_bytes, taps, &out_stride))
+          return std::unexpected("a temporal convolution kernel's view strides overflow");
+        const std::array<std::uint64_t, format::kMaxDims> cl_strides{
+            f32_elem, ci * f32_elem, k * ci * f32_elem, out_stride};
+        for (std::uint64_t t = 0; t < taps; ++t) {
+          std::uint64_t offset = 0;
+          if (__builtin_mul_overflow(tap_bytes, t, &offset))
+            return std::unexpected("a temporal convolution kernel's view offset overflows");
+          const ir::TensorId viewed =
+              f.builder.View(wf32, ir::ShapeOf({ci, k, k, co}), cl_strides, offset);
+          const ir::TensorId slice = f.builder.Cont(f.builder.Permute(viewed, {2, 0, 1, 3}));
+          acc = t == 0 ? slice : f.builder.Add(acc, slice);
+        }
+      } else {
+        std::uint64_t f32_frame = 0;
+        std::uint64_t f32_kernel_stride = 0;
+        if (__builtin_mul_overflow(plane, taps, &f32_frame) ||
+            __builtin_mul_overflow(f32_frame, f32_elem, &f32_frame) ||
+            __builtin_mul_overflow(f32_frame, ci, &f32_kernel_stride))
+          return std::unexpected("a temporal convolution kernel's view strides overflow");
+        const std::array<std::uint64_t, format::kMaxDims> f32_strides{f32_elem, k * f32_elem,
+                                                                      f32_frame, f32_kernel_stride};
+        for (std::uint64_t t = 0; t < taps; ++t) {
+          std::uint64_t offset = 0;
+          if (__builtin_mul_overflow(plane, t, &offset) ||
+              __builtin_mul_overflow(offset, f32_elem, &offset))
+            return std::unexpected("a temporal convolution kernel's view offset overflows");
+          ir::TensorId slice =
+              f.builder.Cont(f.builder.View(wf32, ir::ShapeOf({k, k, ci, co}), f32_strides, offset));
+          acc = t == 0 ? slice : f.builder.Add(acc, slice);
+        }
       }
       kernel = acc;
     } else {
@@ -627,7 +660,9 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
                 if (temporal_sum) {
                   for (std::uint64_t t = 0; t < taps; ++t) {
                     const auto weight =
-                        kx + (k * (ky + (k * (t + (taps * (ci + (io.shape.channels * c)))))));
+                        channel_last
+                            ? ci + (io.shape.channels * (kx + (k * (ky + (k * (t + (taps * c)))))))
+                            : kx + (k * (ky + (k * (t + (taps * (ci + (io.shape.channels * c)))))));
                     w_val += io.kernel[weight];
                   }
                 } else if (channel_last) {
