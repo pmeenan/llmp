@@ -31,6 +31,7 @@
 #include "kernels/decode/operand.h"
 #include "kernels/decode/product_rows.h"
 #include "kernels/decode/products.h"
+#include "kernels/decode/sm86_kernels.h"
 
 // The build's part of each identity, from CMakeLists.txt.
 #if !defined(LLMP_DECODE_GGML_TREE) || !defined(LLMP_DECODE_SDK) ||             \
@@ -1283,6 +1284,8 @@ bool GroupedGluScreened(const execution::OperandFormat& w, std::uint32_t arch) {
   if (w.encoding == Encoding::kMxfp8 &&
       (w.layout == Layout::kSplit || w.layout == Layout::kScaleAtoms))
     return true;
+  if (w.encoding == Encoding::kFp8Scaled && w.layout == Layout::kSplit && !w.params.tensor_scale)
+    return true;
   return w.encoding == Encoding::kNvfp4 &&
          (w.layout == Layout::kSplit || w.layout == Layout::kScaleAtoms);
 }
@@ -1307,9 +1310,10 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   if (!GroupedGluScreened(*gate, q.arch)) return false;
   const bool is_nvfp4 = gate->encoding == Encoding::kNvfp4;
   const bool is_mxfp8 = gate->encoding == Encoding::kMxfp8;
+  const bool is_fp8 = gate->encoding == Encoding::kFp8Scaled;
   const bool glu_ok = [&] {
     if (is_nvfp4) return p.glu.kind == ir::GluKind::kRelu2;
-    if (is_mxfp8) {
+    if (is_mxfp8 || is_fp8) {
       if (p.glu.kind == ir::GluKind::kSwiGlu) return true;
       return p.glu.kind == ir::GluKind::kSwiGluSoftcap && std::isfinite(p.glu.limit) &&
              p.glu.limit > 0.0f && std::isfinite(p.glu.up_limit) && p.glu.up_limit > 0.0f;
@@ -1339,9 +1343,10 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   if (is_nvfp4 && ids->ne[1] < kGroupedGluMinRows) return false;
   if (!is_nvfp4 && (bf16_x || bf16_out) && ids->ne[1] < kGroupedGluMinRows) return false;
   const DecoderId gate_decoder =
-      is_mxfp8
-          ? (gate->layout == Layout::kScaleAtoms ? DecoderId::kMxfp8Atoms : DecoderId::kMxfp8Split)
-          : DecoderId::kAffineSplit;
+      is_fp8 ? DecoderId::kFp8ScaledSplit
+             : (is_mxfp8 ? (gate->layout == Layout::kScaleAtoms ? DecoderId::kMxfp8Atoms
+                                                                : DecoderId::kMxfp8Split)
+                         : DecoderId::kAffineSplit);
   if (!is_nvfp4 && ids->ne[1] < kGroupedGluMinRows &&
       GroupedVectorRows(gate_decoder, static_cast<std::uint32_t>(gate->ne[0])) == 0)
     return false;
@@ -1355,6 +1360,30 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
     return false;
   return !out || out->ne[0] == 0 ||
          out->ne == std::array{gate->ne[1], ids->ne[0], ids->ne[1], std::uint64_t{1}};
+}
+bool AcceptsGroupedFp8W8A8(const execution::CapabilityQuery& q) {
+  if ((q.features & execution::kHwFp8) == 0U || !Fp8MmaImageSupported()) return false;
+  if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
+    return false;
+  if (!AcceptsGrouped(q)) return false;
+  const auto* w = Operand(q, 0);
+  const auto* ids = Operand(q, 2);
+  if (!w || !ids || !Fp8Sm86DequantPipeFits(*w)) return false;
+  if (w->ne[0] != 0 && (w->ne[0] & 127U) != 0U) return false;
+  if (ids->ne[1] != 0 && ids->ne[1] < kGroupedGluMinRows) return false;
+  return true;
+}
+bool AcceptsGroupedGluFp8W8A8(const execution::CapabilityQuery& q) {
+  if ((q.features & execution::kHwFp8) == 0U || !Fp8MmaImageSupported()) return false;
+  if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
+    return false;
+  if (!AcceptsGroupedGlu(q)) return false;
+  const auto* gate = Operand(q, 0);
+  const auto* ids = Operand(q, 3);
+  if (!gate || !ids || !Fp8Sm86DequantPipeFits(*gate)) return false;
+  if (gate->ne[0] != 0 && (gate->ne[0] & 127U) != 0U) return false;
+  if (ids->ne[1] != 0 && ids->ne[1] < kGroupedGluMinRows) return false;
+  return true;
 }
 // fused.mul_mat_id_combine (w [F, W, E], x [F, lanes, T], ids [U, T],
 // weights [U, T], shared? [W, T], shared_gate? [1, T]) -> [W, T] F32 (M3.7 W16B):
@@ -1841,7 +1870,8 @@ const std::vector<Declared>& Table() {
         // any MMA decoder but act-order for a screen to declare it.
         if (static_cast<Template>(j) == Template::kGroupedGlu && id != DecoderId::kAffineSplit &&
             id != DecoderId::kMxfp8Split && id != DecoderId::kMxfp8Atoms &&
-            id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms)
+            id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms &&
+            id != DecoderId::kFp8ScaledSplit)
           continue;
         if (static_cast<Template>(j) == Template::kGroupedCombine && id != DecoderId::kAffineSplit)
           continue;
@@ -1893,7 +1923,9 @@ const std::vector<Declared>& Table() {
         t.push_back(Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id}));
         if (id == DecoderId::kFp8ScaledSplit &&
             (static_cast<Template>(j) == Template::kDequantGemm ||
-             static_cast<Template>(j) == Template::kDequantGemmGlu)) {
+             static_cast<Template>(j) == Template::kDequantGemmGlu ||
+             static_cast<Template>(j) == Template::kGrouped ||
+             static_cast<Template>(j) == Template::kGroupedGlu)) {
           t.push_back(
               Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id, .fp8_w8a8 = true}));
         }
@@ -2242,7 +2274,7 @@ Implementation Declaration(const Declared& d) {
       c.accepts = &AcceptsGroupedGlu;
       if (d.bound.by_rows) {
         c.shape.min_rows = 1;
-        c.shape.max_rows = 4;
+        c.shape.max_rows = GroupedVectorRows(d.bound.gate, 2048);
       } else {
         if (d.bound.gate == DecoderId::kAffineSplit || d.bound.gate == DecoderId::kNvfp4Split ||
             d.bound.gate == DecoderId::kNvfp4Atoms)
@@ -2286,11 +2318,19 @@ Implementation Declaration(const Declared& d) {
   }
   if (d.bound.fp8_w8a8) {
     c.device.needs |= execution::kHwFp8;
-    c.shape.min_rows = kDequantGemmMinRows;
     c.shape.k_multiple = 128;
-    c.accepts = d.bound.tmpl == Template::kDequantGemm ? &AcceptsDequantGemmFp8W8A8
-                                                      : &AcceptsDequantGemmGluFp8W8A8;
-    c.priority = static_cast<std::uint16_t>(c.priority + 1U);
+    if (d.bound.tmpl == Template::kGrouped || d.bound.tmpl == Template::kGroupedGlu) {
+      c.shape.min_rows = kGroupedGluMinRows;
+      c.accepts = d.bound.tmpl == Template::kGrouped ? &AcceptsGroupedFp8W8A8
+                                                     : &AcceptsGroupedGluFp8W8A8;
+      c.row_invariant = false;
+      c.priority = static_cast<std::uint16_t>(c.priority + 2U);
+    } else {
+      c.shape.min_rows = kDequantGemmMinRows;
+      c.accepts = d.bound.tmpl == Template::kDequantGemm ? &AcceptsDequantGemmFp8W8A8
+                                                        : &AcceptsDequantGemmGluFp8W8A8;
+      c.priority = static_cast<std::uint16_t>(c.priority + 1U);
+    }
   }
   // Ahead of the row-blind declaration wherever a plan need not be
   // row-invariant.

@@ -3,6 +3,7 @@
 
 // Every template over MXFP8's decoders: split and CUTLASS's scale atoms.
 
+#include "kernels/decode/decode_fp8_moe.h"
 #include "kernels/decode/decoders.cuh"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/sm86_kernels.h"
@@ -25,6 +26,8 @@ constexpr DecoderKernels Fp8ScaledSplitKernels() {
   DecoderKernels k = KernelsOf<Fp8ScaledSplit>();
   k.by_template[static_cast<int>(Template::kVector)] = &LaunchFp8ScaledVector;
   k.by_template[static_cast<int>(Template::kMatrix)] = &LaunchFp8ScaledMatrix;
+  k.by_template[static_cast<int>(Template::kGrouped)] = &LaunchFp8ScaledGrouped;
+  k.by_template[static_cast<int>(Template::kGroupedGlu)] = &LaunchFp8ScaledGroupedGlu;
   return k;
 }
 

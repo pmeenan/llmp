@@ -9,7 +9,7 @@
 # builds only. Device code takes the format geometry from operand.h's
 # local copies, which decode_test checks against the format layer.
 if(LLMP_CUDA)
-  add_library(llmp_decode_kernels STATIC decode_affine.cu decode_dense.cu decode_iq1.cu decode_iq1_pipe.cu decode_pq2_pipe.cu decode_q8_0.cu decode_nvfp4.cu
+  add_library(llmp_decode_kernels STATIC decode_affine.cu decode_dense.cu decode_fp8_moe.cu decode_iq1.cu decode_iq1_pipe.cu decode_pq2_pipe.cu decode_q8_0.cu decode_nvfp4.cu
                                          decode_mxfp8.cu decode_mixed.cu dequant_gemm.cc products.cc
                                          implementations.cc grouped_binding.cc grouped_route.cu i16_products.cu
                                          nvfp4_w4a8.cu nvfp4_w4a8_fp4.cu sm86_kernels.cu)
@@ -82,7 +82,7 @@ if(LLMP_CUDA)
   # And llmpalooza's own code in the module: every file in this directory,
   # hashed at build time into a generated source (module_digest.cmake). A
   # file added here without being listed fails the next configure.
-  set(module_files CMakeLists.txt affine_tiles.h decode_affine.cu decode_dense.cu decode_iq1.cu decode_iq1_pipe.cu decode_pq2_pipe.cu decode_mixed.cu decode_mxfp8.cu decode_nvfp4.cu
+  set(module_files CMakeLists.txt affine_tiles.h decode_affine.cu decode_dense.cu decode_fp8_moe.cu decode_fp8_moe.h decode_iq1.cu decode_iq1_pipe.cu decode_pq2_pipe.cu decode_mixed.cu decode_mxfp8.cu decode_nvfp4.cu
                    decode_q8_0.cu decoders.cuh dequant_gemm.cc fp4_gemm.cu fp4_gemm.h fp4_quant.cu fp8_gemm.cu fp8_gemm.h fp8_glu.cu ../device/float_formats.cuh grouped_binding.cc grouped_binding.h grouped_route.cu grouped_route.h implementations.cc implementations.h launch.h
                    i16_products.h i16_products.cu module_digest.cmake nvfp4_w4a8.cu nvfp4_w4a8.h nvfp4_w4a8_fp4.cu nvfp4_w4a8_fp4.h ../device/nvfp4_quantize.cuh operand.h product_rows.h products.cc products.h selected_grouped.cc selected_grouped.h selected_products.cc selected_products.h selected_i16.cc selected_i16.h selected_fp8_rows.cc selected_fp8_rows.h selected_weight.h selected_rows.cc selected_rows.h selected_source.cc selected_source.h sm86_kernels.cu sm86_kernels.h templates.cuh)
   file(GLOB present CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"

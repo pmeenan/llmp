@@ -105,6 +105,10 @@ constexpr std::uint32_t GroupedVectorRows(DecoderId decoder, std::uint32_t k) {
   if ((decoder == DecoderId::kNvfp4Split || decoder == DecoderId::kNvfp4Atoms) && k >= 64U &&
       (k % 64U) == 0U)
     return 4U;
+  // Block-FP8 (Fp8ScaledSplit) routed experts at 1 to 8 decode tokens:
+  // streaming warp-level Fp8GroupedVectorKernel avoids 16-row MMA tile padding
+  // and keeps L2 clean via ld.global.cs.v4.u32 loads.
+  if (decoder == DecoderId::kFp8ScaledSplit && k >= 64U && (k % 16U) == 0U) return 8U;
   return 0U;
 }
 
@@ -224,6 +228,9 @@ struct Args {
   // kGrouped at 64-row tiles: GroupedPipeKernel (Q35PF) or TileKernel, by
   // PipeTaken; tests and benchmarks force one (1 the tiles, 2 the pipe).
   std::uint8_t tile_form = 0;
+  // kGrouped/kGroupedGlu (Fp8ScaledSplit): native kHwFp8 W8A8 Tensor-Core
+  // grouped prefill when checkpoint declares FP8 inputs and scratch is provided.
+  bool fp8_w8a8 = false;
   // kRows: the ids, and a flag set when one is outside the weight.
   const std::int32_t* ids = nullptr;
   std::int32_t* bad = nullptr;

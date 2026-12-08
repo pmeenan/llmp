@@ -21,6 +21,7 @@
 #include "format/layout.h"
 #include "format/tensor_format.h"
 #include "ir/op.h"
+#include "kernels/decode/decode_fp8_moe.h"
 #include "kernels/decode/fp4_gemm.h"
 #include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/launch.h"
@@ -2373,6 +2374,12 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
       a.w.scale_type |= kAffineF16Tiles;  // the launcher's tile element; each expert's own
     }
   }
+  if (p.format.encoding == Encoding::kFp8Scaled) {
+    a.w.scale_row_bytes = p.format.params.block_rows;
+    a.w.pad = p.format.params.block_cols;
+    a.w.rows_per_scale =
+        static_cast<std::uint32_t>(p.format.stacked > 0 ? (n / p.format.stacked) : n);
+  }
   a.experts = p.experts;
   a.first = static_cast<std::uint32_t>(p.first);
   a.outputs = static_cast<std::uint32_t>(p.outputs);
@@ -2394,11 +2401,33 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
   a.y_rows = static_cast<std::uint32_t>(p.y_rows);
   a.tile_rows = p.rows_hint > 16 ? 64 : 16;
   // The launcher takes the vector form at a hint its decoder's screen chose.
-  a.rows = (p.by_rows || p.force_vector) && p.rows_hint <= 4
+  const std::uint64_t vec_max =
+      std::max<std::uint64_t>(4U, GroupedVectorRows(*id, static_cast<std::uint32_t>(k)));
+  a.rows = (p.by_rows || p.force_vector) && p.rows_hint <= vec_max
                ? static_cast<std::uint32_t>(p.rows_hint)
                : 0U;
   a.grouped_vector = p.force_vector;
+  a.fp8_w8a8 = p.fp8_w8a8;
   a.tile_form = p.tile_form;
+  if (*id == DecoderId::kFp8ScaledSplit && p.fp8_w8a8 && !p.format.params.tensor_scale &&
+      a.tile_rows == 64 && a.rows == 0) {
+    const std::uint64_t need = Fp8GroupedW8A8ScratchBytes(p.x_rows, k);
+    if (need != 0 && p.scratch != nullptr && p.scratch_bytes >= need && Aligned(p.scratch, 16) &&
+        Apart(p.scratch, need, p.x, RowSpanBytes(p.x_rows, p.x_stride, k, 4U)) &&
+        Apart(p.scratch, need, p.y, RowSpanBytes(p.y_rows, p.y_stride, p.outputs, 4U)) &&
+        Apart(p.scratch, need, p.experts, p.experts_count * sizeof(Operand)) &&
+        Apart(p.scratch, need, p.offsets, (p.experts_count + 1) * sizeof(std::int32_t)) &&
+        Apart(p.scratch, need, p.pair_rows, p.pairs * sizeof(std::int32_t)) &&
+        (p.pair_out == nullptr ||
+         Apart(p.scratch, need, p.pair_out, p.pairs * sizeof(std::int32_t))) &&
+        (p.tile_descs == nullptr ||
+         (Apart(p.scratch, need, p.tile_descs,
+                MaxGroupedTiles(p.pairs, p.experts_count, p.tile_m) * sizeof(GroupedTileDesc)) &&
+          Apart(p.scratch, need, p.tile_count, sizeof(std::uint32_t))))) {
+      a.prepared = p.scratch;
+      a.prepared_bytes = p.scratch_bytes;
+    }
+  }
   DecoderId use = *id;
   // The pipe's screen (launch.h PipeTaken) covered AffineSplit's own experts:
   // act-order experts, gathered then run as AffineSplit below, keep the tiles.
@@ -2521,16 +2550,19 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
         return false;
     }
   }();
-  const bool vector_rows = (p.by_rows || p.force_vector) && p.rows_hint >= 1 && p.rows_hint <= 4;
+  const std::uint64_t k = p.format.shape.ne[0];
+  const std::uint64_t vec_max =
+      std::max<std::uint64_t>(4U, GroupedVectorRows(*id, static_cast<std::uint32_t>(k)));
+  const bool vector_rows =
+      (p.by_rows || p.force_vector) && p.rows_hint >= 1 && p.rows_hint <= vec_max;
   if (!glu_ok || (nvfp4_relu2 && p.rows_hint < kGroupedGluMinRows) ||
       (!nvfp4_relu2 && !vector_rows && p.rows_hint < kGroupedGluMinRows) ||
       p.up_experts == nullptr || !Aligned(p.up_experts, alignof(Operand)) ||
       (p.up_scale != nullptr && (!nvfp4_relu2 || !Aligned(p.up_scale, alignof(float)))))
     return Refused(
-        std::format("grouped glu: supported GLU (or NVFP4 Relu2) from {} rows (or 1-4 vector rows) "
+        std::format("grouped glu: supported GLU (or NVFP4 Relu2) from {} rows (or 1-8 vector rows) "
                     "with an up table",
                     kGroupedGluMinRows));
-  const std::uint64_t k = p.format.shape.ne[0];
   const std::uint64_t n = p.format.shape.ne[1];
   if (k % Row(*id).k_multiple != 0 || k >= kMaxK || n >= kMaxRows)
     return Refused(std::format("grouped glu: K {} must be a multiple of {} below 2^30", k,
@@ -2583,6 +2615,16 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
       a.w2.scale_type |= kAffineF16Tiles;
     }
   }
+  if (p.format.encoding == Encoding::kFp8Scaled) {
+    a.w.scale_row_bytes = p.format.params.block_rows;
+    a.w.pad = p.format.params.block_cols;
+    a.w.rows_per_scale =
+        static_cast<std::uint32_t>(p.format.stacked > 0 ? (n / p.format.stacked) : n);
+    a.w2.scale_row_bytes = p.up_format.params.block_rows;
+    a.w2.pad = p.up_format.params.block_cols;
+    a.w2.rows_per_scale =
+        static_cast<std::uint32_t>(p.up_format.stacked > 0 ? (n / p.up_format.stacked) : n);
+  }
   a.experts = p.experts;
   a.experts2 = p.up_experts;
   a.first = a.first2 = static_cast<std::uint32_t>(p.first);
@@ -2606,10 +2648,31 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   a.tile_rows = vector_rows ? 16 : 64;
   a.rows = vector_rows ? static_cast<std::uint32_t>(p.rows_hint) : 0U;
   a.grouped_vector = p.force_vector;
+  a.fp8_w8a8 = p.fp8_w8a8;
   a.glu = p.glu;
   a.limit = p.limit;
   a.up_limit = p.up_limit;
   a.up_scale = p.up_scale;
+  if (*id == DecoderId::kFp8ScaledSplit && p.fp8_w8a8 && !p.format.params.tensor_scale &&
+      !p.up_format.params.tensor_scale && a.tile_rows == 64 && a.rows == 0) {
+    const std::uint64_t need = Fp8GroupedW8A8ScratchBytes(p.x_rows, k);
+    if (need != 0 && p.scratch != nullptr && p.scratch_bytes >= need && Aligned(p.scratch, 16) &&
+        Apart(p.scratch, need, p.x, RowSpanBytes(p.x_rows, p.x_stride, k, 4U)) &&
+        Apart(p.scratch, need, p.y, RowSpanBytes(p.y_rows, p.y_stride, p.outputs, 4U)) &&
+        Apart(p.scratch, need, p.experts, p.experts_count * sizeof(Operand)) &&
+        Apart(p.scratch, need, p.up_experts, p.experts_count * sizeof(Operand)) &&
+        Apart(p.scratch, need, p.offsets, (p.experts_count + 1) * sizeof(std::int32_t)) &&
+        Apart(p.scratch, need, p.pair_rows, p.pairs * sizeof(std::int32_t)) &&
+        (p.pair_out == nullptr ||
+         Apart(p.scratch, need, p.pair_out, p.pairs * sizeof(std::int32_t))) &&
+        (p.tile_descs == nullptr ||
+         (Apart(p.scratch, need, p.tile_descs,
+                MaxGroupedTiles(p.pairs, p.experts_count, p.tile_m) * sizeof(GroupedTileDesc)) &&
+          Apart(p.scratch, need, p.tile_count, sizeof(std::uint32_t))))) {
+      a.prepared = p.scratch;
+      a.prepared_bytes = p.scratch_bytes;
+    }
+  }
   if (*id == DecoderId::kAffineSplit && !bf16_in && a.tile_rows == 64 && a.rows == 0 &&
       a.glu == 0 && AffineDensePipeFits(a.w) && p.x_rows > 0 && p.x != nullptr &&
       Aligned(p.x, 16) && (p.x_stride % 4U) == 0U && p.x_stride >= k) {

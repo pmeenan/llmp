@@ -1385,6 +1385,13 @@ if(LLMP_CUDA)
   llmp_cublas_runpath(fp8_shared_gpu_test)
   llmp_gpu_gtest(fp8_shared_gpu_test DISCRETE ALL)
 
+  add_executable(fp8_moe_gpu_test fp8_moe_gpu_test.cc)
+  target_include_directories(fp8_moe_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(fp8_moe_gpu_test PRIVATE llmp_decode_kernels)
+  llmp_cublas_runpath(fp8_moe_gpu_test)
+  llmp_gpu_gtest(fp8_moe_gpu_test DISCRETE ALL)
+
   add_executable(kv_quant_gpu_test kv_quant_gpu_test.cc)
   target_include_directories(kv_quant_gpu_test SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")

@@ -468,7 +468,9 @@ struct GroupedProduct {
   std::uint64_t y_stride = 0;
   std::uint64_t rows_hint = 0;
   bool by_rows = false;
-  // Tests and benchmarks: the vector form at a hint of 1 to 4 whatever the
+  // Declared-W8A8 block-FP8 Tensor-Core grouped prefill (kHwFp8 + kDeclaredFp8Inputs).
+  bool fp8_w8a8 = false;
+  // Tests and benchmarks: the vector form at a hint of 1 to 8 whatever the
   // decoder's screen and device.
   bool force_vector = false;
   // Tests and benchmarks: the 64-row tile form (launch.h PipeTaken):

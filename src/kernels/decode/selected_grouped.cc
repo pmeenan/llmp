@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "kernels/common/grouped_worklist.h"
+#include "kernels/decode/decode_fp8_moe.h"
 #include "kernels/decode/grouped_binding.h"
 #include "kernels/decode/grouped_route.h"
 #include "kernels/decode/implementations.h"
@@ -50,6 +51,8 @@ struct Geometry {
   std::uint64_t used = 0, tokens = 0, lanes = 0, ids_bytes = 0, x_bytes = 0, y_bytes = 0;
   // The bound declaration's `.rows` form (Q35-C9): the vector form at few tokens.
   bool by_rows = false;
+  // Declared-W8A8 block-FP8 Tensor-Core grouped prefill (M3.8 S5a).
+  bool fp8_w8a8 = false;
   // fused.mul_mat_id_glu's input (Q35FUSE): x [W, T], one row a token (a
   // MatMulId's is [W, lanes, T]).
   bool flat_x = false;
@@ -302,6 +305,7 @@ class BoundCall final : public BoundSelectedCall {
          .y_stride = g.format.shape.ne[1],
          .rows_hint = g.tokens,
          .by_rows = g.by_rows,
+         .fp8_w8a8 = g.fp8_w8a8,
          // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
          .scratch = reinterpret_cast<void*>(workspace_.base),
          .scratch_bytes = workspace_.bytes},
@@ -326,12 +330,17 @@ class Call final : public SelectedCall {
         geometry_(geometry),
         identity_(identity),
         place_(std::make_shared<RoutePlace>()) {}
-  // An act-order weight's gathered pair rows (D-133); nothing otherwise.
+  // An act-order weight's gathered pair rows (D-133) or FP8 W8A8 activation quantization scratch.
   std::uint64_t scratch_bytes() const override {
-    return DecoderOf(geometry_.format) == DecoderId::kAffinePermuted
-               ? PermutedGroupedScratch(geometry_.format.shape.ne[0],
-                                        geometry_.tokens * geometry_.used)
-               : 0;
+    if (DecoderOf(geometry_.format) == DecoderId::kAffinePermuted) {
+      return PermutedGroupedScratch(geometry_.format.shape.ne[0],
+                                    geometry_.tokens * geometry_.used);
+    }
+    if (geometry_.fp8_w8a8 && geometry_.tokens > 16) {
+      return Fp8GroupedW8A8ScratchBytes(geometry_.tokens * geometry_.lanes,
+                                       geometry_.format.shape.ne[0]);
+    }
+    return 0;
   }
   std::uint64_t host_bytes() const override { return 4096; }
   std::uint64_t launches() const override {
@@ -394,7 +403,8 @@ class Source final : public SelectedSource {
     hash.Update("llmp-native-split-routed-group-v2");
     hash.Update(
         "direct-weight-parts;original-route-ids;complete-read-inventory;"
-        "pitched-stacked-experts;token-or-original-slot;inverse-output-slot;affine-and-nvfp4");
+        "pitched-stacked-experts;token-or-original-slot;inverse-output-slot;affine-and-nvfp4;"
+        "fp8-moe-w8a8");
     for (const auto& impl : implementations_) {
       const auto implementation = execution::IdentityOf(impl);
       hash.Update(std::as_bytes(std::span(implementation)));
@@ -424,6 +434,7 @@ class Source final : public SelectedSource {
     if (!geometry) return std::unexpected(geometry.error());
     if (!CheckGroupedFormat(implementation, geometry->format))
       return Reject("grouped implementation and weight encoding differ");
+    if (const auto bound = decode::Bind(implementation)) geometry->fp8_w8a8 = bound->fp8_w8a8;
     return std::make_unique<Call>(this, *geometry, execution::IdentityOf(implementation));
   }
   std::expected<std::unique_ptr<SelectedLaunch>, Failure> Launch(
@@ -455,6 +466,7 @@ struct ResidentScratch {
   std::uint64_t work_counts = 0;
   std::uint64_t gather = 0, gather_bytes = 0;  // an act-order weight's gathered rows (D-133)
   std::uint64_t x_bf16 = 0, x_bf16_bytes = 0;  // pre-converted BF16 input for AffineGroupedPipe
+  std::uint64_t fp8_q = 0, fp8_q_bytes = 0;    // quantized E4M3 input + scales for Fp8MmaGroupedPipe
 };
 ResidentScratch ScratchOf(const Geometry& g, bool allow_x_bf16 = true) {
   ResidentScratch s;
@@ -467,7 +479,8 @@ ResidentScratch ScratchOf(const Geometry& g, bool allow_x_bf16 = true) {
   s.out = s.rows + Align256(pairs * sizeof(std::int32_t));
   s.active_experts = s.out + Align256(pairs * sizeof(std::int32_t));
   s.bytes = s.active_experts + Align256(s.groups * sizeof(std::uint32_t));
-  if (DecoderOf(g.format) == DecoderId::kAffineSplit && g.tokens > 16) {
+  const auto dec = DecoderOf(g.format);
+  if ((dec == DecoderId::kAffineSplit || dec == DecoderId::kFp8ScaledSplit) && g.tokens > 16) {
     s.tile_m = AffineGroupedPipeTileM(pairs, s.groups);
     const std::uint64_t max_tiles = MaxGroupedTiles(pairs, s.groups, s.tile_m);
     if (max_tiles > 0) {
@@ -476,7 +489,8 @@ ResidentScratch ScratchOf(const Geometry& g, bool allow_x_bf16 = true) {
       s.tile_count = s.bytes;
       s.bytes = s.tile_count + Align256(sizeof(std::uint32_t));
     }
-    if (allow_x_bf16 && !g.x_bf16 && g.format.params.bits == 4 && !g.format.params.zero_point &&
+    if (dec == DecoderId::kAffineSplit && allow_x_bf16 && !g.x_bf16 &&
+        g.format.params.bits == 4 && !g.format.params.zero_point &&
         !g.format.params.f16_activations &&
         (g.format.params.group == 32U ||
          (g.format.params.group >= 64U && (g.format.params.group % 64U) == 0U)) &&
@@ -490,10 +504,17 @@ ResidentScratch ScratchOf(const Geometry& g, bool allow_x_bf16 = true) {
     s.work_counts = s.bytes;
     s.bytes = s.work_counts + Align256(2 * experts * sizeof(std::int32_t));
   }
-  if (DecoderOf(g.format) == DecoderId::kAffinePermuted) {
+  if (dec == DecoderId::kAffinePermuted) {
     s.gather = s.bytes;
     s.gather_bytes = PermutedGroupedScratch(g.format.shape.ne[0], pairs);
     s.bytes = s.gather + Align256(s.gather_bytes);
+  }
+  if (dec == DecoderId::kFp8ScaledSplit && g.fp8_w8a8 && g.tokens > 16) {
+    s.fp8_q_bytes = Fp8GroupedW8A8ScratchBytes(g.tokens * g.lanes, g.format.shape.ne[0]);
+    if (s.fp8_q_bytes != 0) {
+      s.fp8_q = s.bytes;
+      s.bytes = s.fp8_q + Align256(s.fp8_q_bytes);
+    }
   }
   return s;
 }
@@ -634,6 +655,7 @@ class ResidentBoundCall final : public BoundSelectedCall {
                     .y_stride = g.format.shape.ne[1],
                     .rows_hint = g.tokens,
                     .by_rows = g.by_rows,
+                    .fp8_w8a8 = g.fp8_w8a8,
                     .scratch = gather_,
                     .scratch_bytes = gather_bytes_},
                    stream.handle);
@@ -660,7 +682,7 @@ class ResidentCall final : public SelectedCall {
   std::uint64_t launches() const override {
     const auto s = ScratchOf(geometry_);
     return (s.work_counts != 0 ? 3U : 1U) + (s.gather_bytes != 0 ? 1U : 0U) +
-           (s.x_bf16_bytes != 0 ? 1U : 0U) + 1U;
+           (s.x_bf16_bytes != 0 ? 1U : 0U) + (s.fp8_q_bytes != 0 ? 1U : 0U) + 1U;
   }
   bool lane_safe() const override { return true; }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
@@ -734,9 +756,13 @@ class ResidentCall final : public SelectedCall {
             : (scratch.x_bf16_bytes
                    // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
                    ? reinterpret_cast<void*>(workspace.base + scratch.x_bf16)
-                   : nullptr);
+                   : (scratch.fp8_q_bytes
+                          // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                          ? reinterpret_cast<void*>(workspace.base + scratch.fp8_q)
+                          : nullptr));
     const std::uint64_t call_scratch_bytes =
-        scratch.gather_bytes ? scratch.gather_bytes : scratch.x_bf16_bytes;
+        scratch.gather_bytes ? scratch.gather_bytes
+                             : (scratch.x_bf16_bytes ? scratch.x_bf16_bytes : scratch.fp8_q_bytes);
     return std::make_unique<ResidentBoundCall>(static_cast<ResidentRuntime&>(launch), bound, route,
                                                call_scratch, call_scratch_bytes);
   }
@@ -828,6 +854,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
                        .y_stride = g.format.shape.ne[1],
                        .rows_hint = g.tokens,
                        .by_rows = g.by_rows,
+                       .fp8_w8a8 = g.fp8_w8a8,
                        .scratch = x_bf16_scratch_,
                        .scratch_bytes = x_bf16_bytes_,
                        .up_experts = up_,
@@ -883,7 +910,8 @@ class ResidentGluCall final : public SelectedCall {
   }
   std::uint64_t launches() const override {
     const auto s = base_scratch();
-    return (s.work_counts != 0 ? 4U : 2U) + (s.x_bf16_bytes != 0 ? 1U : 0U);
+    return (s.work_counts != 0 ? 4U : 2U) + (s.x_bf16_bytes != 0 ? 1U : 0U) +
+           (s.fp8_q_bytes != 0 ? 1U : 0U);
   }
   bool lane_safe() const override { return true; }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
@@ -968,13 +996,19 @@ class ResidentGluCall final : public SelectedCall {
     if (g.lanes != 1) return Reject("resident grouped GLU input is not a row a token");
     GluGeometry bound_geometry = geometry_;
     bound_geometry.gate.by_rows = native->by_rows;
-    return std::make_unique<ResidentGluBoundCall>(
-        static_cast<ResidentRuntime&>(launch), bound_geometry, route, up,
+    void* const glu_scratch =
         scratch.x_bf16_bytes
             // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
             ? reinterpret_cast<void*>(workspace.base + scratch.x_bf16)
-            : nullptr,
-        scratch.x_bf16_bytes);
+            : (scratch.fp8_q_bytes
+                   // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                   ? reinterpret_cast<void*>(workspace.base + scratch.fp8_q)
+                   : nullptr);
+    const std::uint64_t glu_scratch_bytes =
+        scratch.x_bf16_bytes ? scratch.x_bf16_bytes : scratch.fp8_q_bytes;
+    return std::make_unique<ResidentGluBoundCall>(static_cast<ResidentRuntime&>(launch),
+                                                  bound_geometry, route, up, glu_scratch,
+                                                  glu_scratch_bytes);
   }
 
  private:
@@ -1299,7 +1333,8 @@ class ResidentSource final : public SelectedSource {
     hash.Update(
         "direct-weight-parts;device-route-worklist;compact-active-experts;"
         "pitched-stacked-experts;token-or-original-slot;affine-and-nvfp4;fused-swiglu-pair;"
-        "nvfp4-relu2-up-scale;mxfp8-glu-softcap;shared-persistent-route;fused-down-combine");
+        "nvfp4-relu2-up-scale;mxfp8-glu-softcap;shared-persistent-route;fused-down-combine;"
+        "fp8-moe-w8a8");
     for (const auto& impl : implementations_) {
       const auto implementation = execution::IdentityOf(impl);
       hash.Update(std::as_bytes(std::span(implementation)));
@@ -1332,6 +1367,7 @@ class ResidentSource final : public SelectedSource {
       if (!geometry) return std::unexpected(geometry.error());
       if (DecoderOf(geometry->gate.format) != bound->gate)
         return Reject("resident grouped GLU implementation and weight encoding differ");
+      geometry->gate.fp8_w8a8 = bound->fp8_w8a8;
       return std::make_unique<ResidentGluCall>(this, *geometry,
                                                execution::IdentityOf(implementation));
     } else if (bound && bound->tmpl == Template::kGroupedCombine) {
@@ -1346,6 +1382,7 @@ class ResidentSource final : public SelectedSource {
     if (!geometry) return std::unexpected(geometry.error());
     if (!CheckGroupedFormat(implementation, geometry->format))
       return Reject("resident grouped implementation and weight encoding differ");
+    if (const auto bound = decode::Bind(implementation)) geometry->fp8_w8a8 = bound->fp8_w8a8;
     return std::make_unique<ResidentCall>(this, *geometry, execution::IdentityOf(implementation));
   }
   std::expected<std::unique_ptr<SelectedLaunch>, Failure> Launch(
