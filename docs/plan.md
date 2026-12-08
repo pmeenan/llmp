@@ -393,57 +393,89 @@ lands in shared components, patterns, or kernels (D-107). (Universal modalities,
 3D generation, and FITQ moved to M3.10 by owner direction on 2026-12-07 so M3.8
 focuses exclusively on Qwen4.)
 
-**Scope:**
+**Scope (progress as of `2026-12-08`, `HEAD 30887869` — 15 code slices landed):**
 
-- [ ] **1. Core `qwen4_moe` / `qwen4_moe_text` mapping, 128-part `0 B`-VRAM PLE & Safetensors/GGUF import:**
-      - Architecture mapping for `qwen4_moe` / `qwen4_moe_text`
-        (`Qwen4MoeForConditionalGeneration`), 1-based `ple_layer_ids: [2]` →
-        0-based `layers.1.ple.*` normalization, and 128-part split n-gram PLE
-        (`~20.5B` params, BF16 / scalar-scale FP8 / GGUF `per_layer_token_embd`)
-        running with `0 B` VRAM via SSD/page-cache host cache + early gather.
-      - Full import and verified execution for `Qwen/Qwen4-35B-A3B@e45bb952`
-        (BF16 truth), `Qwen/Qwen4-35B-A3B-FP8@aeea6b31` (official block-FP8),
+- [x] **1. Core `qwen4_moe` / `qwen4_moe_text` mapping, 128-part `0 B`-VRAM PLE & Safetensors/GGUF import (`ace5971f`, `e04735e3`):**
+      - Mapped `qwen4_moe` / `qwen4_moe_text` (`Qwen4MoeForConditionalGeneration`)
+        onto shared `qwen4exp`, normalized 1-based `ple_layer_ids: [2]` →
+        0-based `layers.1.ple.*`, and added 128-part split n-gram PLE (`0 B`
+        VRAM SSD/page-cache + resident, BF16 / scalar-scale FP8 / GGUF
+        `per_layer_token_embd`).
+      - Added native Qwen4 `tiktoken.model` / `tokenizer-compat/` discovery,
+        GGUF `"qwen4"` pre-tokenizer preset (`10/10` bit-exact vs `llama.cpp
+        b13043` and HF `transformers 5.27.0`), and all 3 archived chat template
+        SHA-256 hashes.
+      - Imported and verified end-to-end on GB10 with zero overrides:
+        `Qwen/Qwen4-35B-A3B-FP8@aeea6b31` (official block-FP8),
         `RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103` (`modelopt` NVFP4 + FP8 PLE),
         `kenwaylabs/Qwen4-35B-A3B-NVFP4-FP8-Attn@629eca16` (`compressed-tensors`
         NVFP4 experts + block-FP8 dense/attn), `ggml-org/Qwen4-35B-A3B-GGUF@a13293c9`
         (`Q4_K_M`, `Q8_0`), and `unsloth/Qwen4-35B-A3B-GGUF@252c8a4e` (`UD-Q4_K_XL`).
-- [ ] **2. Native `1207` MTP, external DFlash2 (`K=7`/`B=8`) & QSA indexer ring fix:**
+        *(Note: `Qwen/Qwen4-35B-A3B@e45bb952` BF16 truth mapping, tokenizer, and
+        ViT tower are verified on CPU; full-model GB10 BF16 truth execution is
+        not yet run.)*
+- [x] **2. Native `1207` MTP, external DFlash2 (`K=7`/`B=8`) & QSA indexer ring fix (`53ecb2e5`, `e71a56ac`, `ecf2f050`):**
       - Native 1-layer hybrid `full_attention` `1207` MTP across safetensors
         (fused BF16 & split FP8), GGUF (standalone `mtp-*.gguf` & unsloth
-        `blk.40`), EXL3 (`mtp{2,4,6}.safetensors`), and MLX (`model-mtp.safetensors`).
+        `blk.40`), EXL3 (`mtp{2,4,6}.safetensors`), and MLX (`model-mtp.safetensors`),
+        with `kMtpFolds` / `kMtpNativeFolds` verified on GB10.
       - External **DFlash2** (`RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55`,
-        Apache-2.0, `block_size=8`, `selector_top_k=16`) generalized to `qwen4exp`.
-      - **Power-of-2 QSA indexer ring alignment** preventing speculative rollback
-        corruption at `K=7`, verified under D-092 exact-verify greedy parity.
+        Apache-2.0, `block_size=8`, `selector_top_k=16`) generalized to `qwen4exp`
+        with `TapPoint::kLayerMixed` (`attn_mix` output at `tap_layer + 1`,
+        lifting code greedy AL `2.54 → 4.506`) and shared `VerifyWidthSelector`
+        adaptive verify trimming (`+23.9%` C1 prose vs fixed `K=7`).
+      - **Power-of-2 QSA indexer ring alignment** (`QsaCellAlign(ratio)`) landed
+        and verified across unit and GB10 speculative runs. *(Note: D-092
+        bit-exact `exact_verify=true` mode remains gated to Gemma 3/4 GGUF; under
+        `exact_verify=false`, plain `M=1` vs `+MTP`/`+DFlash2` `M>1` can diverge
+        on near-tie logits.)*
 - [ ] **3. EXL3, MLX-4bit & ViT vision tower (`qwen4_moe_vision` / `qwen3vl_merger`):**
-      - `turboderp/Qwen4-35B-A3B-exl3` (`2.65`/`4.17`/`6.08` bpw) including
-        `exl3_ngram_trellis` 128-shard PLE and standalone `mtp{2,4,6}.safetensors`.
-      - `unsloth/Qwen4-35B-A3B-MLX-4bit@ee9d2107` (`language_model.model.*`
-        prefix, mixed 4/5/8-bit affine, 128-shard affine PLE, `model-mtp`,
-        `model-vision`).
-      - ViT vision tower (`depth=27, hidden=1152, out=2048`) across safetensors,
-        GGUF `mmproj`, MLX, and EXL3, verified against independent references.
-- [ ] **4. Shared lossless GB10 optimizations (default-on, D-107):**
-      - SSD/page-cache n-gram PLE (`0 B` VRAM) + early host gather;
-      - Exact FP32 block-recursive Schur-complement WY GDN prefill (`5` barriers /
-        L2-resident waves);
-      - Fused writeback + RMSNorm + Hyper-Connection inject / 2-CTA Cluster
-        Split-K HC + direct BF16 GEMM epilogues;
-      - CUDA-graphed fixed-grid TC QSA indexer + 128-row L2-resident prefill QSA
-        + CTA-local SMEM radix top-512;
-      - DFlash2 `4096`-token modulo ring KV + adaptive `B=8` verify trimming;
-      - Single-pass bit-exact MTP readout + non-logit row compaction;
-      - Small-M vs. large-M block-FP8 dispatch split.
+      - **EXL3 (`9239f132`, `f377c83c`, `bc0cfcfe`, `30887869`) — done:**
+        `turboderp/Qwen4-35B-A3B-exl3` (`2.65`/`4.17`/`6.08` bpw) with
+        `exl3_ngram_trellis` 128-shard PLE (`Exl3RingRowsKernel`), standalone
+        `mtp{2,4,6}.safetensors`, and `4.17 bpw` verified end-to-end on GB10
+        (`3,339.0 tok/s` 8K prefill @ chunk=4096 / `3,942 tok/s` @ chunk=2048;
+        `59.62 tok/s` C1 decode).
+      - **MLX-4bit (`9239f132`, `04fbc48d`) — done:**
+        `unsloth/Qwen4-35B-A3B-MLX-4bit@ee9d2107` (`language_model.model.*`,
+        general `{2,3,4,5,6,8}`-bit affine decode for 5-bit `switch_mlp.down_proj`,
+        128-shard affine PLE, `qwen4_moe` zero-centered norm fold, `model-mtp`)
+        verified end-to-end on GB10 (`3,606.7 tok/s` 8K prefill, `46.59 tok/s`
+        plain C1, `65.69 tok/s` 8K decode / `61.27 tok/s` C1 code `+MTP`).
+      - **ViT vision tower (`4228be55`) — partial:** wired across Safetensors,
+        GGUF `mmproj`, MLX, and EXL3 (`14/14` `vision_mapping_test`, `32/32`
+        `vision_blocks_test` on CPU); **open:** end-to-end Spark GB10 GPU golden
+        parity against an independent vision reference.
+- [x] **4. Shared lossless GB10 optimizations (default-on, D-107, `0` PDL / `0` `ARCH_GATING` violations):**
+      - `0 B`-VRAM SSD/page-cache 128-part n-gram PLE (`ace5971f`, `9239f132`);
+      - Exact FP32 2×16 block-recursive Schur-complement WY `GdnChunkedKernel`
+        (`kC=32`, `40.4 KiB` SMEM, `0 B` spills, NMSE `3.3e-11`) + 4-way
+        `QsaAttnPrefill4Kernel` (`1.33×` QSA prefill across `F16`/`FP8`/`Q8_0`)
+        + streaming `QsaSelectStreamKernel` (`ef984238`);
+      - Fused BF16 & F16 Hyper-Connection prefill/decode corridor (`HcPrepFast8`,
+        `GemvBf16Split kHcLo`, `GemvBf16HcFoldKernel`, `Bf16GemmHcFoldKernel`,
+        eliminating `HcMixBf16Kernel`/`HcLoKernel`; `5ba9a132`, `30887869`);
+      - Shared Block-FP8 MoE W8A8 TC prefill (`Fp8MmaGroupedPipeKernel`) &
+        streaming GEMV decode (`Fp8GroupedVectorKernel`, `1.71×` prefill /
+        `1.21×` decode on Official FP8; `96cc2e25`);
+      - Multi-row `M=1..8` BF16 streaming GEMV/siblings + NVFP4 MoE batch
+        crossover (`019d81be`);
+      - Shared `VerifyWidthSelector` adaptive `B=8` block-drafter verify width
+        trimming (`ecf2f050`).
+      - Full GB10 roofline and matched-reference numbers recorded in
+        [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-08-head-30887869).
 - [ ] **5. Opt-in quality-tradeoff modes (off by default, D-108/D-130) & D-142 qualification:**
-      - `fp8` and `nvfp4` QSA KV cache (`7.1 GiB` for 1M ctx), plus optional
-        vocab-trimmed DFlash2 (`d2t` remap) / load-time requant if warranted.
-      - Competitive GB10 ABBA qualification (`n >= 3`) against **Ferrite-Qwen4 v6**
-        (`78.7` prose / `158.2` code / `174.3` edit C1, `290`/`415` C4/C8,
-        `4,015`/`3,814` 128K/261K prefill; MTP `69.0`/`89.0`), **Djordje 3-patch
-        vLLM** (`100.2` C1, `284.2` C10, `85.0` @ 100K, `5,842`–`6,441` prefill),
-        **Mia TensorFold Zig** (`79.4`/`86.1` C1, `155–233` C4–C16,
-        `5,776`/`4,953` 8K/128K prefill), `llama.cpp b13043`, `ExLlamaV3 v1.7.1`,
-        `vLLM`, `SGLang`, and `TensorFold v1.4.0`.
+      - `fp8` and `q8_0` QSA KV modes supported across the new QSA prefill/decode
+        kernels (`ef984238`); **open:** `nvfp4` QSA KV cache mode (`7.1 GiB` for
+        1M ctx).
+      - Matched GB10 reference baselines (`Ferrite-Qwen4 v6`, `Mia TensorFold Zig`,
+        `llama.cpp b13043`, `ExLlamaV3 v1.7.1`) and post-optimization GB10 sweeps
+        completed across all 7 checkpoint formats (see
+        [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-08-head-30887869));
+        **open:** formal `n >= 3` interleaved ABBA qualification reports
+        (`tools/parity_gate.py`) and approval-table registration in
+        `src/runtime/approvals.cc` (currently `0` Qwen4-35B-A3B rows pinned in
+        `approvals.cc`).
 
 **Exit criteria:**
 

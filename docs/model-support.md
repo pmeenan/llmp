@@ -273,7 +273,7 @@ new pin or source change.
 | [DSpark](#dspark) for DeepSeek V4 Flash 0731 (Q8_0) | drafter | `approved` | **`qualified`** (`aba96c61-dspark-q8-abba4-r2`, `n=4` swap vs llama.cpp v1.0.0: C1 `1.1321×`, C2 `1.1810×`, C4 `1.1139×`, walls `1.205–1.245×`, 6/6 faster, [report](experiments/m35-perf-audit/dspark-dsv4-q8-abba-qualify.md)) | Served (M3), with its target | paged-correct |
 | [Qwen3.8 Flash Next](#qwen38-flash-next) NVFP4 | target | `approved` | **`qualified`** (`8/8 faster`, `1.044–1.312×`, `n=4` @ `5d7df2d1` vs Mia vLLM MTP off, [report](experiments/m37-roofline/qwen38-modelopt-abba-qualify.md)) | Served (M3) | paged-correct, one accepted greedy divergence (below); M3.7 W6 D-142 `n=4` swap ABBA vs `Mia vLLM (MTP off)` @ `5d7df2d1` (`cache_n_violations=0`, diagnostic C2/C4 `greedy_ok=false` non-blocking under D-085/D-142): `prefill_8k 1.3124×`, `decode_8k 1.1360×`, `c1/c2/c4_decode 1.1631×`/`1.1072×`/`1.0437×`, walls `1.1494×`/`1.0932×`/`1.0826×` |
 | [Qwen3.8 MTP](#qwen38-mtp) | drafter | `approved` | **`qualified`** (`4 faster`, `1 parity`, `0 failing`, `1.014–1.516×`, `n=7` @ `2254cef1` vs Mia vLLM MTP 3) | Served (M3), with its target | paged-correct; D-142 `n=7` swap ABBA @ `2254cef1` (`greedy_ok=true`, `cache_n_violations=0`): `prefill_8k 1.5155×`, `decode_8k 1.2306×`, `c1_decode 1.1299×`, `c2_decode 1.0144×` (`parity`), `c4_decode 1.0549×` (`88.41` vs `83.88`, 7/7 blocks won), `c4_wall 1.0237×` |
-| **Qwen4-35B-A3B** (`Qwen/Qwen4-35B-A3B`, Apache-2.0) | target + vision + MTP | `planned` (M3.8) | `unmeasured` | Planned (M3.8): `qwen4_moe` / `qwen4_moe_text` (`Qwen4MoeForConditionalGeneration`), 40L 3:1 GDN:QSA, `hidden=2048`, 256E top-8 (`moe_inter=512`), `hc_count=4`/`hc_lowrank=256`, 128-part split 3-gram PLE (`ple_layer_ids=[2]`, ~20.5B), 1L hybrid full-attn MTP, ViT vision tower, 1M context | Direct sibling of our qualified `qwen4exp` (`Qwen3.8-Flash-Next`) architecture — reuses GDN, QSA, HC, PLE, and MTP components; needs `qwen4_moe` dialect mapping, 128-part split n-gram PLE support, ViT tower wiring, and GGUF/NVFP4/MLX/EXL3 quant imports + D-142 qualification |
+| [**Qwen4-35B-A3B**](#qwen4-35b-a3b) (`qwen4_moe` / `qwen4exp`, Apache-2.0) | target + vision + MTP + DFlash2 | `structural` (M3.8; `0` rows in `approvals.cc`) | `unresolved` (GB10 sweeps across all 7 formats; formal `n>=3` ABBA & `approvals.cc` pending) | Brought up & benchmarked (M3.8, `30887869`): zero-override serving across GGUF (`Q4_K_M`/`Q8_0`/`UD-Q4_K_XL`), Official FP8, RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3 (`4.17 bpw`), MLX-4bit, native `1207` MTP, and external DFlash2 (`kLayerMixed` + `VerifyWidthSelector`) | Native `10/10` bit-exact tokenizer/chat templates; `0 B`-VRAM 128-part PLE; GB10 sweeps recorded in [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-08-head-30887869) (e.g., GGUF `Q4_K_M` `2,891.6` pf / `63.18` C1 [`1.86×`/`1.17×` vs `llama.cpp`], Kenwaylabs `5,427–5,918` pf / `55.32` C1 / `65.08` prose + `75–84` code `+DFlash2`, EXL3 `4.17 bpw` `3,339`/`3,942` pf / `59.62` C1 vs ExLlamaV3 `3,659`/`58.7–60.0`); ViT CPU-verified (Spark GPU golden pending); **not `kQualified`** in `approvals.cc` yet |
 | [Qwen3.8 Flash Next GGUF](#qwen38-flash-next-gguf) UD-IQ3_XXS | target | `approved` | **`qualified`** (`1.042–1.529×`, 8/8 `faster` vs `llama.cpp v1.0.0`, ABBA × 3) | Served (runtime registers it; not in the swap table) | resident-correct against llama.cpp on the same GGUF; paged through the runtime; [track1-greedy-unblocked-qualify](experiments/m35-perf-audit/track1-greedy-unblocked-qualify.md) (`n=3` swap ABBA vs `llama.cpp v1.0.0`: **`QUALIFIED`**, 8/8 `faster` `1.0419–1.5294×`, `cache_n_violations=0`; diagnostic `greedy_ok=false` at C2; prior [track1-flash-inkling-sweep](experiments/m35-perf-audit/track1-flash-inkling-sweep.md), [batch6](experiments/m35-perf-audit/track1-batch6-rerun.md)) |
 | [Qwen3.8 Flash Next MLX 4-bit & Q4_1 MTP](#qwen38-flash-next-mlx-4-bit-and-selected-q41-mtp-drafter) | target, with MTP drafter | `approved` | **`qualified`** (`6 faster`, `2 parity`, `0 failing`, `1.035–1.163×`, `n=3` @ `17accddb` vs TensorFold 0.6.6) | Served (M3.5, on the shared engine) | paged-correct; 32/32 Teacher32 argmax match with TensorFold; official D-142 `n=3` swap ABBA vs `TensorFold 0.6.6` @ `17accddb` (`spark-b`, `mlx-qual-17accddb-abba3`, `--unique-prompts`, `--equiv-bound 0.01`, `cache_n_violations=0` on both engines, 63–78 W clean): **`QUALIFIED`** (all 8 cells `> 1.03×`, 3/3 blocks `> 1.00×` on every cell): `prefill_8k 1.0349×` (`2930.6` vs `2829.8`, `parity`), `decode_8k 1.1439×` (`43.71` vs `38.21`), `c1 1.1306×`, `c2 1.1628×`, `c4 1.0527×` (`88.92` vs `84.60`, `parity`), `c1/c2/c4_wall 1.1165×/1.1226×/1.0684×` (`70.68` vs `66.20`) |
 | [Qwen-Image-2.1](#qwen-image-21) BF16 | composition of 3 components | `approved` | **`qualified`** (6/6 `faster`, `1.457–1.656×` vs `diffusers` BF16, ABBA × 3) | Served (M3), one prompt a process | paged-correct; D-142 interleaved ABBA × 3 vs `diffusers` BF16 (`track1-b3-image-r2`, [report](experiments/m35-perf-audit/track1-batch3-rerun.md)): 6/6 `faster` (`1.4565×–1.6557×`) |
@@ -1331,6 +1331,45 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
   verify take their hyper-connection products from different kernels) was
   measured after the comparison, and the rows it moves by more than 2 are
   not diagnosed.
+
+## Qwen4-35B-A3B
+
+- **Architecture:** `qwen4_moe` / `qwen4_moe_text` mapped onto the shared
+  `qwen4exp` canonical architecture (`spec/mappings/qwen38.*`, D-107): 40L 3:1
+  GDN:QSA, `hidden=2048`, 256 routed experts top-8 (`moe_inter=512`) + shared
+  expert, `hc_count=4` / `hc_lowrank=256`, 128-part split 3-gram PLE
+  (`ple_layer_ids: [2]` → 0-based `layers.1.ple.*`, `~20.5B` params running
+  with `0 B` VRAM via SSD/page-cache host cache or resident), 1-layer hybrid
+  full-attention `1207` MTP (`qwen4exp-mtp`), external DFlash2
+  (`RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55`, `block_size=8`), and ViT vision
+  tower (`qwen4_moe_vision` / `qwen3vl_merger`, `depth=27, hidden=1152,
+  out=2048`).
+- **Serving & D-142 Status (`2026-12-08`, `HEAD 30887869`):** Brought up and
+  benchmarked on GB10 via D-119 **structural** zero-override serving (native
+  `tiktoken.model` / `tokenizer-compat/` / GGUF `"qwen4"` pre-tokenizer with
+  `10/10` bit-exact parity vs `llama.cpp b13043` & HF `transformers 5.27.0`,
+  all 3 archived chat template hashes registered). **Not `kQualified` or pinned
+  in `src/runtime/approvals.cc`** (`0` approval rows added yet) pending formal
+  `n >= 3` interleaved ABBA qualification (`tools/parity_gate.py`) and
+  end-to-end Spark ViT GPU golden parity.
+- **Archived Checkpoint Matrix & Measured GB10 Status** (full roofline and
+  matched-reference table in
+  [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-08-head-30887869)):
+
+| Checkpoint Pin (Apache-2.0) | Format / Features | GB10 Status (`30887869`) | Measured GB10 Numbers (zero overrides) |
+| --- | --- | --- | --- |
+| `Qwen/Qwen4-35B-A3B@e45bb952` | BF16 truth + ViT + `1207` MTP | Mapping/tokenizer/ViT CPU-verified; full-model GB10 run pending | — |
+| `Qwen/Qwen4-35B-A3B-FP8@aeea6b31` | Official block-FP8 + scalar-FP8 PLE + `1207` MTP + ViT | Brought up & benchmarked (`structural`, not `kQualified`) | Plain: `3,765–4,236` 8K pf, `38.83–39.21` C1 (`90.6–91.5%` BW), `97.3–107.1` C4; `+MTP`: `55.8–58.0` prose / `62.2–67.3` code; `+DFlash2`: `48.6` prose / `63.7` code / `126.1` C4 |
+| `RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103` | ModelOpt NVFP4 + scalar-FP8 PLE + `1207` MTP | Brought up & benchmarked (`structural`, not `kQualified`) | Plain: `5,181.6` 8K pf, `41.34` C1 (`88.9%` BW), `115.7` C4, `173.8` C8; `+MTP`: `61.22` prose / `71.92` code / `122.3` C4; `+DFlash2`: `46.3–54.5` prose / `81.3–91.7` code |
+| `kenwaylabs/Qwen4-35B-A3B-NVFP4-FP8-Attn@629eca16` | `compressed-tensors` NVFP4 experts + block-FP8 dense/attn | Brought up & benchmarked (`structural`, not `kQualified`) | Plain: `5,427.1` (`5,917.5` warm ABBA) 8K pf, `55.32` C1 (`86.9%` BW), `131.1` C4; `+DFlash2` (`VerifyWidthSelector`): `65.08` prose / `75.0–84.2` code / `112.8` warm C4 |
+| `ggml-org/Qwen4-35B-A3B-GGUF@a13293c9` | GGUF `Q4_K_M`, `Q8_0`, standalone `mtp-*.gguf`, `mmproj` | Brought up & benchmarked (`structural`, not `kQualified`) | `Q4_K_M`: `2,891.6` 8K pf / `63.18` C1 (`85.5%` BW; `1.86×`/`1.17×` vs `llama.cpp`), `+MTP`: `94.65` prose / `100.34` code; `Q8_0`: `2,786.4` pf / `55.32` C1 (`86.4%` BW) / `111.6` C4 |
+| `unsloth/Qwen4-35B-A3B-GGUF@252c8a4e` | GGUF `UD-Q4_K_XL` (incl. `blk.40` NextN) + `mmproj` | Brought up & benchmarked (`structural`, not `kQualified`) | Plain: `2,782.8` 8K pf / `61.32` C1 |
+| `turboderp/Qwen4-35B-A3B-exl3` (`@e13beea6` `4.17` / `@dde56d75` `2.65` / `@93fb81c5` `6.08` bpw) | EXL3 + `exl3_ngram_trellis` 128-shard PLE (`Exl3RingRowsKernel`) + `mtp{2,4,6}` + ViT | All 3 normalize cleanly; `4.17 bpw` brought up & benchmarked (`structural`, not `kQualified`) | `4.17 bpw` plain: `3,339.0` (`chunk=4096`) / `3,942` (`chunk=2048`) 8K pf, `59.62` C1 (matches/beats ExLlamaV3 v1.7.1 `3,659` pf / `58.7–60.0` C1) |
+| `unsloth/Qwen4-35B-A3B-MLX-4bit@ee9d2107` | MLX mixed 4/5/8-bit affine + 128-shard affine PLE + `model-mtp` + ViT | Brought up & benchmarked (`structural`, not `kQualified`) | Plain: `3,606.7` 8K pf, `46.59` C1 (peak `36.7 GiB`); `+MTP`: `65.69` 8K dec (`70.3%` accept), `61.27` C1 code (`60.8%` accept) |
+
+- **Drafters & Vision:**
+  - **Native `1207` MTP & External DFlash2 (`162f0a55`):** Both run end-to-end on GB10 with power-of-2 QSA indexer ring alignment (`53ecb2e5`), `TapPoint::kLayerMixed` (`e71a56ac`), and `VerifyWidthSelector` (`ecf2f050`). Note: D-092 `exact_verify=true` mode remains gated to Gemma 3/4 GGUF; under `exact_verify=false`, plain `M=1` vs speculative `M>1` can diverge on near-tie logits.
+  - **ViT Vision Tower (`4228be55`):** Wired across Safetensors, GGUF `mmproj`, MLX, and EXL3 (`14/14` `vision_mapping_test`, `32/32` `vision_blocks_test` on CPU); end-to-end Spark GB10 GPU golden parity against an independent vision reference remains open.
 
 ## Qwen-Image-2.1
 
