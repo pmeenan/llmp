@@ -783,14 +783,27 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
       group.experts = name->index.has_value() && name->is_expert;
       group.shards = name->index.has_value() && name->is_shard;
     } else {
+      const auto is_scalar_fp8 = [](const format::TensorFormat& f) {
+        return f.encoding == format::Encoding::kFp8Scaled && f.layout == format::Layout::kSplit &&
+               f.shape.rank == 2 && f.stacked == 1 && f.params.block_rows == f.shape.ne[1] &&
+               f.params.block_cols == f.shape.ne[0];
+      };
+      const auto is_shared_part = [&](format::PartRole role, const format::TensorFormat& f) {
+        return role == format::PartRole::kTensorScale ||
+               (role == format::PartRole::kBlockScales && is_scalar_fp8(f));
+      };
       auto basis = group.output.format;
       // Shards may have unequal row counts (the last one may be shorter).
-      if (group.shards || name->is_shard) basis.shape.ne[1] = tensor.format.shape.ne[1];
+      if (group.shards || name->is_shard) {
+        basis.shape.ne[1] = tensor.format.shape.ne[1];
+        if (is_scalar_fp8(group.output.format) && is_scalar_fp8(tensor.format))
+          basis.params.block_rows = tensor.format.params.block_rows;
+      }
       if (basis != tensor.format)
         return Bad("paired tensor parts disagree on logical format", ItemKind::kTensor, ti);
       if (name->index && !group.experts && !group.shards) {
-        if (std::ranges::any_of(group.members, [](const auto& part) {
-              return part.first != format::PartRole::kTensorScale;
+        if (std::ranges::any_of(group.members, [&](const auto& part) {
+              return !is_shared_part(part.first, group.output.format);
             }))
           return Bad("indexed tensor parts mix with an unindexed matrix", ItemKind::kTensor, ti);
         group.experts = name->is_expert;
@@ -798,7 +811,7 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
       }
       if ((name->index && (group.experts != name->is_expert || group.shards != name->is_shard)) ||
           (!name->index && (group.experts || group.shards) &&
-           tensor.part != format::PartRole::kTensorScale))
+           !is_shared_part(tensor.part, tensor.format)))
         return Bad("paired tensor parts disagree on index kind", ItemKind::kTensor, ti);
     }
     auto& members = group.members[tensor.part];
@@ -825,6 +838,11 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
         out.format.shape.rank = 3;
         out.format.shape.ne[2] = count;
       } else {
+        const bool was_scalar_fp8 = out.format.encoding == format::Encoding::kFp8Scaled &&
+                                    out.format.layout == format::Layout::kSplit &&
+                                    out.format.shape.rank == 2 && out.format.stacked == 1 &&
+                                    out.format.params.block_rows == out.format.shape.ne[1] &&
+                                    out.format.params.block_cols == out.format.shape.ne[0];
         out.format.shape.ne[1] = 0;
         for (auto [index, ti] : codes->second) {
           (void)index;
@@ -832,12 +850,24 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
                                      &out.format.shape.ne[1]))
             return Bad("gathered row count overflow", Rule::kBounds);
         }
+        if (was_scalar_fp8) {
+          if (out.format.shape.ne[1] > std::numeric_limits<std::uint32_t>::max())
+            return Bad("gathered FP8 scalar table row count overflow", Rule::kBounds);
+          out.format.params.block_rows = static_cast<std::uint32_t>(out.format.shape.ne[1]);
+        }
       }
     }
+    const bool scalar_fp8 = out.format.encoding == format::Encoding::kFp8Scaled &&
+                            out.format.layout == format::Layout::kSplit &&
+                            out.format.shape.rank == 2 && out.format.stacked == 1 &&
+                            out.format.params.block_rows == out.format.shape.ne[1] &&
+                            out.format.params.block_cols == out.format.shape.ne[0];
     for (const auto& part : source_parts->parts()) {
       auto found = group.members.find(part.role);
       if (found == group.members.end()) return Bad("logical tensor is missing an encoded part");
-      const bool shared = group.shards && part.role == format::PartRole::kTensorScale;
+      const bool shared = group.shards &&
+                          (part.role == format::PartRole::kTensorScale ||
+                           (part.role == format::PartRole::kBlockScales && scalar_fp8));
       const std::uint64_t expected_count = shared ? 1U : std::max<std::uint64_t>(count, 1U);
       if (found->second.size() != expected_count)
         return Bad("gathered tensor part coverage differs");
@@ -1380,8 +1410,11 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     if (!interval || *interval <= 0) return Bad("layer interval is not positive");
     if (const auto* flags_value = value_for(m.layer_flags_key)) {
       const auto* flags = std::get_if<std::vector<std::int64_t>>(flags_value);
-      if (!flags || flags->size() < layers) return Bad("layer flags do not cover their layers");
-      for (std::uint64_t layer = 0; layer < layers; ++layer) {
+      const std::uint64_t checked_layers =
+          layers > trailing_layers ? layers - trailing_layers : layers;
+      if (!flags || flags->size() < checked_layers)
+        return Bad("layer flags do not cover their layers");
+      for (std::uint64_t layer = 0; layer < checked_layers; ++layer) {
         const char type = (layer + 1) % static_cast<std::uint64_t>(*interval) == 0
                               ? m.layer_types.back()
                               : m.layer_types.front();
@@ -1536,7 +1569,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       // NOLINTEND(bugprone-suspicious-stringview-data-usage)
       const auto rest = name.substr(dot + 1);
       if (rest.starts_with("nextn.eh_proj.") || rest.starts_with("nextn.enorm.") ||
-          rest.starts_with("nextn.hnorm."))
+          rest.starts_with("nextn.hnorm.") || rest.starts_with("nextn.hc_head_"))
         marked[static_cast<std::size_t>(n - layers)] = true;
     }
     if (std::ranges::find(marked, false) != marked.end())

@@ -94,6 +94,7 @@ enum class QuantScheme : std::uint8_t {
   kGptq,
   kCompressedNvfp4,
   kCompressedPack,
+  kCompressedMixed,
   // ModelOpt's FP8 (quant_algo FP8, per module of a MIXED_PRECISION export):
   // M.weight F8_E4M3 [N, K] and one F32 M.weight_scale for the whole matrix
   // (a scalar), described as kFp8Scaled with one block, N x K. The module's
@@ -120,6 +121,16 @@ struct CompressedPackGroup {
   bool operator==(const CompressedPackGroup&) const = default;
 };
 
+struct CompressedMixedGroup {
+  QuantScheme scheme = QuantScheme::kFp8Scaled;
+  std::uint32_t block_rows = 0;
+  std::uint32_t block_cols = 0;
+  bool fp8_dynamic_inputs = false;
+  std::vector<std::string> targets{};
+  std::vector<std::string> exclude{};
+  bool operator==(const CompressedMixedGroup&) const = default;
+};
+
 struct Quantization {
   std::string method{};                          // "modelopt"
   std::string algorithm{};                       // NVFP4, W4A16_NVFP4, MXFP8, MXFP4, W4A16_MXFP4,
@@ -143,6 +154,7 @@ struct Quantization {
   bool desc_act = false;
   bool gptq_v2 = false;
   std::vector<CompressedPackGroup> pack_groups{};
+  std::vector<CompressedMixedGroup> mixed_groups{};
   bool operator==(const Quantization&) const = default;
 };
 // NOLINTEND(readability-redundant-member-init)

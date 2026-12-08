@@ -1604,16 +1604,24 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
     }
   } else if (options_.selected_source != nullptr &&
              (d.format.encoding == Encoding::kNvfp4 || d.format.encoding == Encoding::kAffine ||
-              (d.format.encoding == Encoding::kFp8Scaled && d.format.params.block_rows == 1)) &&
+              (d.format.encoding == Encoding::kFp8Scaled &&
+               (d.format.params.block_rows == 1 ||
+                (d.format.params.block_rows == d.format.shape.ne[1] &&
+                 d.format.params.block_cols >= d.format.shape.ne[0])))) &&
              (d.format.layout == format::Layout::kSplit ||
               (d.format.layout == format::Layout::kPermutedSplit &&
                d.format.encoding == Encoding::kAffine && slots == 0)) &&
              matrices == 1 && !w.ref.expert_array && d.format.stacked == 1) {
     const auto extents = format::PartsOf(d.format);
     if (!extents) return Refused("invalid split weight format");
+    const bool fp8_scalar = d.format.encoding == Encoding::kFp8Scaled &&
+                            d.format.params.block_rows == d.format.shape.ne[1] &&
+                            d.format.params.block_cols >= d.format.shape.ne[0];
     for (const auto& extent : extents->parts()) {
       if (extent.role == format::PartRole::kTensorScale) {
         part(extent.role, ggml_new_tensor_1d(c_, GGML_TYPE_F32, 1));
+      } else if (fp8_scalar && extent.role == format::PartRole::kBlockScales) {
+        part(extent.role, bytes(4, 1, 1));
       } else if (extent.role == format::PartRole::kInputOrder) {
         // The act-order input order: K U32, one vector for the matrix (D-133).
         if (extent.bytes > static_cast<std::uint64_t>(INT64_MAX))

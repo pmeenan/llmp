@@ -106,7 +106,7 @@ std::uint64_t GgmlBytes(std::uint32_t type, const std::vector<std::uint64_t>& ne
 // packed as gguf.cpp writes it, each padded to the alignment.
 class Gguf {
  public:
-  Gguf() { Str("general.architecture", "test"); }
+  explicit Gguf(std::string_view arch = "test") { Str("general.architecture", arch); }
 
   // A key/value of any type number, the format's or not.
   Gguf& KvRaw(std::string_view key, std::uint32_t type, const std::vector<std::byte>& payload) {
@@ -1762,9 +1762,13 @@ TEST(ImportQuantizationTest, PairsModelOptFp8WithOneScalarScale) {
   // Without an input_scale it declares no FP8 activations (W8A16).
   EXPECT_FALSE(Named(*top, "m.weight").format.params.fp8_inputs);
 
-  // A scale that is not one F32 value, or codes that are not E4M3, are refused.
+  // F16/BF16 scalar scales are accepted (folded to F32); non-float scales,
+  // non-scalar scales, or codes that are not E4M3 are refused.
+  EXPECT_TRUE(parse({E("layers.0.attn.q_proj.weight", "F8_E4M3", {8, 32}),
+                     E("layers.0.attn.q_proj.weight_scale", "F16", {})})
+                  .has_value());
   EXPECT_EQ(RuleOf(parse({E("layers.0.attn.q_proj.weight", "F8_E4M3", {8, 32}),
-                          E("layers.0.attn.q_proj.weight_scale", "F16", {})})),
+                          E("layers.0.attn.q_proj.weight_scale", "I32", {})})),
             Rule::kQuantization);
   EXPECT_EQ(RuleOf(parse({E("layers.0.attn.q_proj.weight", "F8_E4M3", {8, 32}),
                           E("layers.0.attn.q_proj.weight_scale", "F32", {8})})),
@@ -4551,6 +4555,158 @@ TEST(PytorchZipTest, KokoroDirectoryRejectsSymlinkEscapeAndMalformedConfig) {
   auto bad_link = ReadKokoroDirectory(dir);
   ASSERT_FALSE(bad_link.has_value());
   EXPECT_EQ(bad_link.error().rule, Rule::kEscape);
+}
+
+TEST(ImportTest, CompressedTensorsMixedPrecisionAndSharedFp8ScalarPleShards) {
+  // 1. Kenwaylabs compressed-tensors mixed-precision: group_0 block-FP8 [128,128]
+  //    with BF16 weight_scale, group_1 nvfp4-pack-quantized experts, plus
+  //    128-shard-style F8_E4M3 PLE table with BF16 [1] ancestor weight_scale.
+  const std::string mixed_cfg = R"({
+    "quant_method": "compressed-tensors",
+    "format": "mixed-precision",
+    "ignore": ["lm_head"],
+    "config_groups": {
+      "group_0": {
+        "format": "float-quantized",
+        "input_activations": {"dynamic": true, "group_size": 128, "num_bits": 8, "strategy": "group", "symmetric": true, "type": "float"},
+        "targets": [
+          "re:.*self_attn\\.(q|k|v|o)_proj$",
+          "re:.*linear_attn\\.(in_proj_qkv|in_proj_z|out_proj)$",
+          "re:.*mlp\\.shared_expert\\.(gate|up|down)_proj$"
+        ],
+        "weights": {"block_structure": [128, 128], "dynamic": false, "num_bits": 8, "strategy": "block", "symmetric": true, "type": "float"}
+      },
+      "group_1": {
+        "format": "nvfp4-pack-quantized",
+        "input_activations": {"dynamic": "local", "group_size": 16, "num_bits": 4, "strategy": "tensor_group", "symmetric": true, "type": "float"},
+        "targets": ["re:.*mlp\\.experts\\.\\d+\\.(gate|up|down)_proj$"],
+        "weights": {"dynamic": false, "group_size": 16, "num_bits": 4, "strategy": "tensor_group", "symmetric": true, "type": "float"}
+      }
+    }
+  })";
+  const auto shard = Shard({
+      E("model.language_model.layers.3.self_attn.q_proj.weight", "F8_E4M3", {256, 128}),
+      E("model.language_model.layers.3.self_attn.q_proj.weight_scale", "BF16", {2, 1}),
+      E("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_packed", "U8", {16, 32}),
+      E("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale", "F8_E4M3", {16, 4}),
+      E("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_global_scale", "F32", {1}),
+      E("model.language_model.layers.0.mlp.experts.0.gate_proj.input_global_scale", "F32", {1}),
+      E("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", "F8_E4M3",
+        {64, 128}),
+      E("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight", "F8_E4M3",
+        {64, 128}),
+      E("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale", "BF16",
+        {1}),
+  });
+  const auto c = ParseSafetensors(
+      shard, std::format(R"({{"model_type":"qwen4_moe","quantization_config":{}}})", mixed_cfg));
+  ASSERT_TRUE(c.has_value()) << c.error().ToString();
+
+  const Tensor& q_w = Named(*c, "model.language_model.layers.3.self_attn.q_proj.weight");
+  EXPECT_EQ(q_w.format.encoding, Encoding::kFp8Scaled);
+  EXPECT_EQ(q_w.part, PartRole::kCodes);
+  EXPECT_EQ(q_w.format.params.block_rows, 128U);
+  EXPECT_EQ(q_w.format.params.block_cols, 128U);
+  EXPECT_TRUE(q_w.format.params.fp8_inputs);
+
+  const Tensor& q_s = Named(*c, "model.language_model.layers.3.self_attn.q_proj.weight_scale");
+  EXPECT_EQ(q_s.format.encoding, Encoding::kFp8Scaled);
+  EXPECT_EQ(q_s.part, PartRole::kBlockScales);
+  EXPECT_EQ(q_s.scalar_storage, Encoding::kBF16);
+
+  const Tensor& e_w = Named(*c, "model.language_model.layers.0.mlp.experts.0.gate_proj.weight");
+  EXPECT_EQ(e_w.format.encoding, Encoding::kNvfp4);
+  EXPECT_EQ(e_w.part, PartRole::kCodes);
+  EXPECT_TRUE(e_w.format.params.tensor_scale);
+
+  const Tensor& e_s2 =
+      Named(*c, "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2");
+  EXPECT_EQ(e_s2.part, PartRole::kTensorScale);
+  EXPECT_EQ(e_s2.scalar_fold, ScalarFold::kReciprocal);
+
+  for (const char* sname :
+       {"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight"}) {
+    const Tensor& ple_w = Named(*c, sname);
+    EXPECT_EQ(ple_w.format.encoding, Encoding::kFp8Scaled);
+    EXPECT_EQ(ple_w.part, PartRole::kCodes);
+    EXPECT_EQ(ple_w.format.params.block_rows, 64U);
+    EXPECT_EQ(ple_w.format.params.block_cols, 128U);
+  }
+  const Tensor& ple_s =
+      Named(*c, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale");
+  EXPECT_EQ(ple_s.format.encoding, Encoding::kFp8Scaled);
+  EXPECT_EQ(ple_s.part, PartRole::kBlockScales);
+  EXPECT_EQ(ple_s.scalar_storage, Encoding::kBF16);
+
+  // 2. Official HF fp8 block config with shared BF16 scalar PLE scale.
+  const std::string fp8_cfg =
+      R"({"quant_method":"fp8","weight_block_size":[128,128],"activation_scheme":"dynamic"})";
+  const auto fp8_shard = Shard({
+      E("model.language_model.layers.0.mlp.experts.0.gate_proj.weight", "F8_E4M3", {128, 128}),
+      E("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv", "F32", {1, 1}),
+      E("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", "F8_E4M3",
+        {64, 128}),
+      E("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale", "BF16",
+        {1}),
+  });
+  const auto c_fp8 = ParseSafetensors(
+      fp8_shard, std::format(R"({{"model_type":"qwen4_moe","quantization_config":{}}})", fp8_cfg));
+  ASSERT_TRUE(c_fp8.has_value()) << c_fp8.error().ToString();
+  EXPECT_EQ(Named(*c_fp8,
+                  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
+                .format.encoding,
+            Encoding::kFp8Scaled);
+  EXPECT_EQ(Named(*c_fp8,
+                  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale")
+                .part,
+            PartRole::kBlockScales);
+}
+
+TEST(ImportGgufTest, Qwen4ExpFusedProjectionSplitValidatesOverflowAndConflicts) {
+  // 1. Valid Q8_0 fused projection splits on exact row byte boundaries.
+  const auto valid_file = Gguf("qwen4exp")
+                              .U32("qwen4exp.ssm.group_count", 1)
+                              .U32("qwen4exp.ssm.state_size", 2)
+                              .U32("qwen4exp.ssm.inner_size", 3)
+                              .Tensor("output.weight", kF32, {4, 2})
+                              .Tensor("blk.0.ssm_a", kF32, {2})
+                              .Tensor("blk.0.attn_qkv_gate.weight", kQ8_0, {64, 10})
+                              .Build();
+  const auto valid = ParseGguf(valid_file);
+  ASSERT_TRUE(valid.has_value()) << valid.error().ToString();
+  const Tensor& qkv = Named(*valid, "blk.0.attn_qkv.weight");
+  const Tensor& gate = Named(*valid, "blk.0.attn_gate.weight");
+  EXPECT_EQ(qkv.format.encoding, Encoding::kQ8_0);
+  EXPECT_EQ(qkv.format.shape.ne[0], 64U);
+  EXPECT_EQ(qkv.format.shape.ne[1], 7U);
+  EXPECT_EQ(qkv.extent.bytes, 7U * 2U * 34U);
+  EXPECT_EQ(gate.format.encoding, Encoding::kQ8_0);
+  EXPECT_EQ(gate.format.shape.ne[0], 64U);
+  EXPECT_EQ(gate.format.shape.ne[1], 3U);
+  EXPECT_EQ(gate.extent.offset, qkv.extent.offset + qkv.extent.bytes);
+  EXPECT_EQ(gate.extent.bytes, 3U * 2U * 34U);
+
+  // 2. Overflow in 2 * k_heads * state_size must never wrap around to match ne[1].
+  const auto overflow_file = Gguf("qwen4exp")
+                                 .U64("qwen4exp.ssm.group_count", std::uint64_t{1} << 32U)
+                                 .U64("qwen4exp.ssm.state_size", std::uint64_t{1} << 31U)
+                                 .U64("qwen4exp.ssm.inner_size", 2U)
+                                 .Tensor("blk.0.attn_qkv_gate.weight", kQ8_0, {32, 4})
+                                 .Build();
+  EXPECT_EQ(RuleOf(ParseGguf(overflow_file)), Rule::kContainer);
+
+  // 3. Conflict with an existing split tensor is refused even alongside short SSO names.
+  const auto conflict_file = Gguf("qwen4exp")
+                                 .U32("qwen4exp.ssm.group_count", 1)
+                                 .U32("qwen4exp.ssm.state_size", 2)
+                                 .U32("qwen4exp.ssm.inner_size", 3)
+                                 .Tensor("output.weight", kF32, {4, 2})
+                                 .Tensor("blk.0.ssm_a", kF32, {2})
+                                 .Tensor("blk.0.attn_gate.weight", kQ8_0, {64, 3})
+                                 .Tensor("blk.0.attn_qkv_gate.weight", kQ8_0, {64, 10})
+                                 .Build();
+  EXPECT_EQ(RuleOf(ParseGguf(conflict_file)), Rule::kContainer);
 }
 
 }  // namespace

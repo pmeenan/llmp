@@ -504,6 +504,104 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
         };
         return std::optional<Quantization>(std::move(q));
       }
+      if (fmt == "mixed-precision") {
+        const auto cfg_groups = object.find("config_groups");
+        if (!cfg_groups || !cfg_groups->is_object() || cfg_groups->size() == 0 ||
+            cfg_groups->size() > kMaxQuantizedLayers) {
+          return Refuse(Rule::kConfig,
+                        "compressed-tensors mixed-precision requires config_groups");
+        }
+        auto exclude = Patterns(object);
+        if (!exclude) return std::unexpected(exclude.error());
+        std::vector<CompressedMixedGroup> mixed_groups;
+        mixed_groups.reserve(cfg_groups->size());
+        for (std::size_t g = 0; g < cfg_groups->size(); ++g) {
+          const json::Value grp = cfg_groups->member(g);
+          if (!grp.is_object()) {
+            return Refuse(Rule::kConfig, "compressed-tensors config group must be an object");
+          }
+          const auto grp_fmt = StringMember(grp, "format");
+          const auto weights_obj = grp.find("weights");
+          if (!grp_fmt || !weights_obj || !weights_obj->is_object()) {
+            return Refuse(Rule::kConfig,
+                          "compressed-tensors mixed-precision group missing format or weights");
+          }
+          auto grp_exclude = Patterns(grp);
+          if (!grp_exclude) return std::unexpected(grp_exclude.error());
+          std::vector<std::string> grp_targets;
+          if (const auto targets = grp.find("targets"); targets && !targets->is_null()) {
+            if (!targets->is_array() || targets->size() > kMaxExclusions) {
+              return Refuse(Rule::kConfig,
+                            "compressed-tensors config group targets must be a list of strings");
+            }
+            for (std::size_t t = 0; t < targets->size(); ++t) {
+              const json::Value tv = targets->at(t);
+              if (!tv.is_string() || !ValidExclusionPattern(tv.string())) {
+                return Refuse(Rule::kConfig,
+                              "compressed-tensors config group target is not a valid pattern");
+              }
+              grp_targets.emplace_back(tv.string());
+            }
+          }
+          if (*grp_fmt == "float-quantized") {
+            const auto w_type = StringMember(*weights_obj, "type");
+            const auto num_bits = weights_obj->find("num_bits");
+            const auto strategy = StringMember(*weights_obj, "strategy");
+            const auto block = weights_obj->find("block_structure");
+            if (w_type != "float" || !num_bits || num_bits->int64() != 8 || strategy != "block" ||
+                !block || !block->is_array() || block->size() != 2 || !block->at(0).int64() ||
+                !block->at(1).int64() || *block->at(0).int64() <= 0 || *block->at(1).int64() <= 0 ||
+                std::cmp_greater(*block->at(0).int64(), std::numeric_limits<std::uint32_t>::max()) ||
+                std::cmp_greater(*block->at(1).int64(), std::numeric_limits<std::uint32_t>::max())) {
+              return Refuse(Rule::kUnsupported,
+                            "compressed-tensors float-quantized group must be 8-bit block FP8");
+            }
+            bool fp8_dyn = false;
+            if (const auto act = grp.find("input_activations"); act && act->is_object()) {
+              const auto dyn = act->find("dynamic");
+              const auto a_bits = act->find("num_bits");
+              if (dyn && dyn->is_bool() && dyn->boolean() &&
+                  StringMember(*act, "type") == "float" && a_bits && a_bits->int64() == 8) {
+                fp8_dyn = true;
+              }
+            }
+            mixed_groups.push_back(CompressedMixedGroup{
+                .scheme = QuantScheme::kFp8Scaled,
+                .block_rows = static_cast<std::uint32_t>(*block->at(0).int64()),
+                .block_cols = static_cast<std::uint32_t>(*block->at(1).int64()),
+                .fp8_dynamic_inputs = fp8_dyn,
+                .targets = std::move(grp_targets),
+                .exclude = std::move(*grp_exclude),
+            });
+          } else if (*grp_fmt == "nvfp4-pack-quantized") {
+            const auto w_type = StringMember(*weights_obj, "type");
+            const auto num_bits = weights_obj->find("num_bits");
+            const auto grp_size = weights_obj->find("group_size");
+            if (w_type != "float" || !num_bits || num_bits->int64() != 4 ||
+                (grp_size && (!grp_size->int64() || *grp_size->int64() != 16))) {
+              return Refuse(Rule::kUnsupported,
+                            "compressed-tensors nvfp4-pack-quantized group must be 4-bit group 16");
+            }
+            mixed_groups.push_back(CompressedMixedGroup{
+                .scheme = QuantScheme::kCompressedNvfp4,
+                .targets = std::move(grp_targets),
+                .exclude = std::move(*grp_exclude),
+            });
+          } else {
+            return Refuse(Rule::kUnsupported,
+                          "a compressed-tensors mixed-precision group format the reader cannot "
+                          "describe");
+          }
+        }
+        Quantization q{
+            .method = "compressed-tensors",
+            .algorithm = "mixed-precision",
+            .scheme = QuantScheme::kCompressedMixed,
+            .exclude = std::move(*exclude),
+            .mixed_groups = std::move(mixed_groups),
+        };
+        return std::optional<Quantization>(std::move(q));
+      }
       return Refuse(Rule::kUnsupported, "a compressed-tensors format the reader cannot describe");
     }
     if (m == "mxfp4") {
@@ -1031,11 +1129,13 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
     return refuse("a GGML-packed weight cannot have scale companions");
   }
   if (scheme == QuantScheme::kFp8Tensor) {
-    if (w.dims.size() != 2 || w.dtype != "F8_E4M3" || s.dtype != "F32" || Elements(s) != 1 ||
+    if (w.dims.size() != 2 || w.dtype != "F8_E4M3" ||
+        (s.dtype != "F32" && s.dtype != "BF16" && s.dtype != "F16") || Elements(s) != 1 ||
         s.dims.size() > 2 || p.tensor_scale ||
         w.dims[0] > std::numeric_limits<std::uint32_t>::max() ||
         w.dims[1] > std::numeric_limits<std::uint32_t>::max()) {
-      return refuse("a ModelOpt FP8 weight that is not E4M3 codes [N, K] with one F32 scale");
+      return refuse(
+          "a per-tensor FP8 weight that is not E4M3 codes [N, K] with one F32, BF16 or F16 scale");
     }
     // One block the size of the matrix: the scale grid is 1 x 1. A module
     // with its static `input_scale` declares FP8 activations (W8A8; NV4P,
@@ -1053,7 +1153,9 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
     if (!grid || grid->ne[0] != 1 || grid->ne[1] != 1 || !codes_part || !scales_part) {
       return refuse("a ModelOpt FP8 weight whose scale grid is not one block");
     }
-    if (codes_part->bytes != w.extent.bytes || scales_part->bytes != s.extent.bytes) {
+    const std::uint64_t expected_scale_bytes =
+        s.dtype == "F32" ? scales_part->bytes : scales_part->bytes / 2;
+    if (codes_part->bytes != w.extent.bytes || expected_scale_bytes != s.extent.bytes) {
       return refuse("a ModelOpt FP8 weight whose part sizes disagree with its source");
     }
     return f;
@@ -1239,7 +1341,8 @@ std::expected<std::optional<Quantization>, Error> RecognizeQuantization(json::Va
                                        (**from_hf).symmetric == from_config->symmetric &&
                                        (**from_hf).desc_act == from_config->desc_act &&
                                        (**from_hf).gptq_v2 == from_config->gptq_v2 &&
-                                       (**from_hf).pack_groups == from_config->pack_groups;
+                                       (**from_hf).pack_groups == from_config->pack_groups &&
+                                       (**from_hf).mixed_groups == from_config->mixed_groups;
     if (!compatible_exclusions) {
       return Refuse(Rule::kConfig,
                     "config.json and hf_quant_config.json describe different quantizations");
@@ -1721,8 +1824,141 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     for (std::size_t i = 0; i < tensors.size(); ++i) index.emplace(tensors[i].name, i);
   }
 
+  // Pairs sharded 2D F8_E4M3 tables (e.g. Qwen4's 128-shard n-gram PLE table)
+  // that share a single scalar `<ancestor>.weight_scale` (F32, BF16 or F16)
+  // with no `<ancestor>.weight` of its own.
+  const auto apply_shared_fp8_scalar_shards =
+      [&](std::vector<bool>& described) -> std::expected<void, Error> {
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+      if (described[i] || tensors[i].part != PartRole::kData || tensors[i].dtype != "F8_E4M3" ||
+          tensors[i].dims.size() != 2) {
+        continue;
+      }
+      const std::string_view name = tensors[i].name;
+      constexpr std::string_view kWeightSuffix = ".weight";
+      if (name.size() <= kWeightSuffix.size() || !name.ends_with(kWeightSuffix)) continue;
+      const std::string_view module = name.substr(0, name.size() - kWeightSuffix.size());
+      std::optional<std::size_t> scale_idx;
+      for (std::size_t dot = module.rfind('.'); dot != std::string_view::npos && dot != 0;
+           dot = module.rfind('.', dot - 1)) {
+        const std::string ancestor(module.substr(0, dot));
+        if (const auto s = find(ancestor + ".weight_scale")) {
+          if (!find(ancestor + ".weight") && Elements(tensors[*s]) == 1 &&
+              tensors[*s].dims.size() <= 2 &&
+              (tensors[*s].dtype == "F32" || tensors[*s].dtype == "BF16" ||
+               tensors[*s].dtype == "F16")) {
+            scale_idx = s;
+          }
+          break;
+        }
+      }
+      if (!scale_idx) continue;
+      const Pair pair{.weight = i, .scale = *scale_idx, .fp8_inputs = false};
+      auto f = Describe(QuantScheme::kFp8Tensor, pair, tensors);
+      if (!f) return std::unexpected(f.error());
+      tensors[i].format = *f;
+      tensors[i].part = PartRole::kCodes;
+      tensors[i].experts = false;
+      described[i] = true;
+
+      Tensor& sc = tensors[*scale_idx];
+      if (described[*scale_idx]) {
+        if (sc.part != PartRole::kBlockScales || sc.format.encoding != Encoding::kFp8Scaled ||
+            sc.format.shape.ne[0] != f->shape.ne[0]) {
+          return RefuseTensor(Rule::kQuantization,
+                              "a shared FP8 scalar scale whose shards disagree on row width", sc,
+                              *scale_idx);
+        }
+      } else {
+        sc.format = *f;
+        sc.part = PartRole::kBlockScales;
+        sc.dims = {1, 1};
+        sc.experts = false;
+        if (sc.dtype == "BF16") sc.scalar_storage = Encoding::kBF16;
+        if (sc.dtype == "F16") sc.scalar_storage = Encoding::kF16;
+        described[*scale_idx] = true;
+      }
+    }
+    return {};
+  };
+
+  const auto apply_compressed_nvfp4_one = [&](std::size_t i,
+                                              const std::string& module) -> std::expected<void, Error> {
+    const auto scale_idx = find(module + ".weight_scale");
+    const auto s2_idx = find(module + ".weight_global_scale");
+    if (!scale_idx || !s2_idx) {
+      return RefuseTensor(
+          Rule::kQuantization,
+          "compressed-tensors nvfp4 missing weight_scale or weight_global_scale companion",
+          tensors[i], i);
+    }
+    Tensor& w = tensors[i];
+    Tensor& s = tensors[*scale_idx];
+    Tensor& s2 = tensors[*s2_idx];
+    if (w.dtype != "U8" || s.dtype != "F8_E4M3") {
+      return RefuseTensor(Rule::kQuantization,
+                          "NVFP4 codes that are not U8 or block scales that are not F8_E4M3", w, i);
+    }
+    if ((s2.dtype != "F32" && s2.dtype != "BF16" && s2.dtype != "F16") || Elements(s2) != 1 ||
+        s2.dims.size() > 1) {
+      return RefuseTensor(Rule::kQuantization,
+                          "an NVFP4 tensor scale that is not one F32, BF16 or F16 value", s2,
+                          *s2_idx);
+    }
+    if (w.dims.size() != 2 || s.dims.size() != 2) {
+      return RefuseTensor(Rule::kQuantization,
+                          "a scaled weight or its scales of other than two dimensions", w, i);
+    }
+    const std::uint64_t n = w.dims[0];
+    const std::uint64_t k = w.dims[1] * 2;
+    if (k % 16 != 0 || s.dims[0] != n || s.dims[1] != k / 16) {
+      return RefuseTensor(Rule::kQuantization,
+                          "a scaled weight's physical dimensions disagree with its block geometry",
+                          w, i);
+    }
+    format::TensorFormat f{
+        .encoding = Encoding::kNvfp4,
+        .params = {.tensor_scale = true},
+        .layout = format::Layout::kSplit,
+        .shape = {.ne = {k, n, 1, 1}, .rank = 2},
+    };
+    const auto parts = format::PartsOf(f);
+    if (!parts) {
+      return RefuseTensor(Rule::kQuantization, "a scaled weight whose rows are not whole blocks", w,
+                          i);
+    }
+    if (parts->Find(PartRole::kCodes)->bytes != w.extent.bytes ||
+        parts->Find(PartRole::kBlockScales)->bytes != s.extent.bytes) {
+      return RefuseTensor(Rule::kQuantization,
+                          "a scaled weight's parts are not the sizes its format gives them", w, i);
+    }
+    const std::uint64_t s2_bytes = s2.dtype == "F32" ? 4U : 2U;
+    if (s2.extent.bytes != s2_bytes) {
+      return RefuseTensor(Rule::kQuantization,
+                          "a scaled weight's parts are not the sizes its format gives them", s2,
+                          *s2_idx);
+    }
+    w.name = module + ".weight";
+    w.format = f;
+    w.part = PartRole::kCodes;
+    w.experts = false;
+
+    s.format = f;
+    s.part = PartRole::kBlockScales;
+    s.experts = false;
+
+    s2.name = module + ".weight_scale_2";
+    s2.format = f;
+    s2.part = PartRole::kTensorScale;
+    s2.experts = false;
+    s2.scalar_storage = format::EncodingOfDtype(s2.dtype);
+    s2.scalar_fold = ScalarFold::kReciprocal;
+    return {};
+  };
+
   if (q.scheme == QuantScheme::kCompressedNvfp4) {
     std::uint64_t budget = kMatchBudget;
+    std::vector<bool> described(tensors.size(), false);
     for (std::size_t i = 0; i < tensors.size(); ++i) {
       const std::string_view name = tensors[i].name;
       constexpr std::string_view kSuffix = ".weight_packed";
@@ -1737,79 +1973,101 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       if (!covered->scheme) {
         continue;
       }
-      const auto scale_idx = find(module + ".weight_scale");
-      const auto s2_idx = find(module + ".weight_global_scale");
-      if (!scale_idx || !s2_idx) {
-        return RefuseTensor(
-            Rule::kQuantization,
-            "compressed-tensors nvfp4 missing weight_scale or weight_global_scale companion",
-            tensors[i], i);
-      }
-      Tensor& w = tensors[i];
-      Tensor& s = tensors[*scale_idx];
-      Tensor& s2 = tensors[*s2_idx];
-      if (w.dtype != "U8" || s.dtype != "F8_E4M3") {
-        return RefuseTensor(Rule::kQuantization,
-                            "NVFP4 codes that are not U8 or block scales that are not F8_E4M3", w,
-                            i);
-      }
-      if ((s2.dtype != "F32" && s2.dtype != "BF16" && s2.dtype != "F16") || Elements(s2) != 1 ||
-          s2.dims.size() > 1) {
-        return RefuseTensor(Rule::kQuantization,
-                            "an NVFP4 tensor scale that is not one F32, BF16 or F16 value", s2,
-                            *s2_idx);
-      }
-      if (w.dims.size() != 2 || s.dims.size() != 2) {
-        return RefuseTensor(Rule::kQuantization,
-                            "a scaled weight or its scales of other than two dimensions", w, i);
-      }
-      const std::uint64_t n = w.dims[0];
-      const std::uint64_t k = w.dims[1] * 2;
-      if (k % 16 != 0 || s.dims[0] != n || s.dims[1] != k / 16) {
-        return RefuseTensor(
-            Rule::kQuantization,
-            "a scaled weight's physical dimensions disagree with its block geometry", w, i);
-      }
-      format::TensorFormat f{
-          .encoding = Encoding::kNvfp4,
-          .params = {.tensor_scale = true},
-          .layout = format::Layout::kSplit,
-          .shape = {.ne = {k, n, 1, 1}, .rank = 2},
-      };
-      const auto parts = format::PartsOf(f);
-      if (!parts) {
-        return RefuseTensor(Rule::kQuantization, "a scaled weight whose rows are not whole blocks",
-                            w, i);
-      }
-      if (parts->Find(PartRole::kCodes)->bytes != w.extent.bytes ||
-          parts->Find(PartRole::kBlockScales)->bytes != s.extent.bytes) {
-        return RefuseTensor(Rule::kQuantization,
-                            "a scaled weight's parts are not the sizes its format gives them", w,
-                            i);
-      }
-      const std::uint64_t s2_bytes = s2.dtype == "F32" ? 4U : 2U;
-      if (s2.extent.bytes != s2_bytes) {
-        return RefuseTensor(Rule::kQuantization,
-                            "a scaled weight's parts are not the sizes its format gives them", s2,
-                            *s2_idx);
-      }
-      w.name = module + ".weight";
-      w.format = f;
-      w.part = PartRole::kCodes;
-      w.experts = false;
-
-      s.format = f;
-      s.part = PartRole::kBlockScales;
-      s.experts = false;
-
-      s2.name = module + ".weight_scale_2";
-      s2.format = f;
-      s2.part = PartRole::kTensorScale;
-      s2.experts = false;
-      s2.scalar_storage = format::EncodingOfDtype(s2.dtype);
-      s2.scalar_fold = ScalarFold::kReciprocal;
+      if (auto ok = apply_compressed_nvfp4_one(i, module); !ok) return ok;
+      described[i] = true;
+      described[*find(module + ".weight_scale")] = true;
+      described[*find(module + ".weight_global_scale")] = true;
     }
-    return {};
+    return apply_shared_fp8_scalar_shards(described);
+  }
+
+  if (q.scheme == QuantScheme::kCompressedMixed) {
+    std::uint64_t budget = kMatchBudget;
+    std::vector<bool> described(tensors.size(), false);
+    const auto match_mixed_group =
+        [&](std::string_view module, QuantScheme want) -> std::expected<const CompressedMixedGroup*, Error> {
+      const auto top_excl = MatchesPatternList(q.exclude, module, budget);
+      if (!top_excl) {
+        return Refuse(Rule::kBounds, "quantization exclusions beyond the reader's matching budget");
+      }
+      if (*top_excl) return nullptr;
+      for (const CompressedMixedGroup& grp : q.mixed_groups) {
+        if (grp.scheme != want) continue;
+        const auto grp_excl = MatchesPatternList(grp.exclude, module, budget);
+        if (!grp_excl) {
+          return Refuse(Rule::kBounds,
+                        "quantization exclusions beyond the reader's matching budget");
+        }
+        if (*grp_excl) continue;
+        const bool specific =
+            !grp.targets.empty() && std::ranges::none_of(grp.targets, [](const std::string& t) {
+              return t == "Linear";
+            });
+        if (specific) {
+          const auto grp_tgt = MatchesPatternList(grp.targets, module, budget);
+          if (!grp_tgt) {
+            return Refuse(Rule::kBounds,
+                          "quantization exclusions beyond the reader's matching budget");
+          }
+          if (!*grp_tgt) continue;
+        }
+        return &grp;
+      }
+      return nullptr;
+    };
+    // Pass 1: NVFP4 packed modules.
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+      const std::string_view name = tensors[i].name;
+      constexpr std::string_view kSuffix = ".weight_packed";
+      if (!name.ends_with(kSuffix) || name.size() <= kSuffix.size()) continue;
+      const std::string module(name.substr(0, name.size() - kSuffix.size()));
+      auto grp = match_mixed_group(module, QuantScheme::kCompressedNvfp4);
+      if (!grp) return std::unexpected(grp.error());
+      if (*grp == nullptr) continue;
+      if (auto ok = apply_compressed_nvfp4_one(i, module); !ok) return ok;
+      described[i] = true;
+      described[*find(module + ".weight_scale")] = true;
+      described[*find(module + ".weight_global_scale")] = true;
+    }
+    // Pass 2: block-FP8 modules (`.weight` + `.weight_scale` or `.weight_scale_inv`).
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+      if (described[i]) continue;
+      const std::string_view name = tensors[i].name;
+      std::string module;
+      if (name.ends_with(".weight_scale") && name.size() > 13) {
+        module = std::string(name.substr(0, name.size() - 13));
+      } else if (name.ends_with(".weight_scale_inv") && name.size() > 17) {
+        module = std::string(name.substr(0, name.size() - 17));
+      } else {
+        continue;
+      }
+      const auto weight = find(module + ".weight");
+      if (!weight || described[*weight]) continue;
+      auto grp = match_mixed_group(module, QuantScheme::kFp8Scaled);
+      if (!grp) return std::unexpected(grp.error());
+      if (*grp == nullptr) continue;
+      const Pair pair{
+          .weight = *weight,
+          .scale = i,
+          .block_rows = (*grp)->block_rows,
+          .block_cols = (*grp)->block_cols,
+          .fp8_inputs = (*grp)->fp8_dynamic_inputs,
+      };
+      auto f = Describe(QuantScheme::kFp8Scaled, pair, tensors);
+      if (!f) return std::unexpected(f.error());
+      tensors[*weight].format = *f;
+      tensors[*weight].part = PartRole::kCodes;
+      tensors[*weight].experts = false;
+      described[*weight] = true;
+
+      tensors[i].format = *f;
+      tensors[i].part = PartRole::kBlockScales;
+      tensors[i].experts = false;
+      if (tensors[i].dtype == "BF16") tensors[i].scalar_storage = Encoding::kBF16;
+      if (tensors[i].dtype == "F16") tensors[i].scalar_storage = Encoding::kF16;
+      described[i] = true;
+    }
+    return apply_shared_fp8_scalar_shards(described);
   }
 
   if (q.scheme == QuantScheme::kAwq || q.scheme == QuantScheme::kGptq ||
@@ -2324,11 +2582,13 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     };
     set(*weight, PartRole::kCodes);
     set(i, PartRole::kBlockScales);
-    // HF block FP8's narrower block scales, widened exactly to F32 at import
-    // (a matrix's 1/16384 of its code bytes, never a bulk weight).
-    if (*scheme == QuantScheme::kFp8Scaled && tensors[i].dtype == "BF16")
+    // HF block FP8's and per-tensor FP8's narrower scales, widened exactly to F32
+    // at import (never a bulk weight).
+    if ((*scheme == QuantScheme::kFp8Scaled || *scheme == QuantScheme::kFp8Tensor) &&
+        tensors[i].dtype == "BF16")
       tensors[i].scalar_storage = Encoding::kBF16;
-    if (*scheme == QuantScheme::kFp8Scaled && tensors[i].dtype == "F16")
+    if ((*scheme == QuantScheme::kFp8Scaled || *scheme == QuantScheme::kFp8Tensor) &&
+        tensors[i].dtype == "F16")
       tensors[i].scalar_storage = Encoding::kF16;
     // One scalar scale is the 1 x 1 grid of the matrix's single block: the same
     // four bytes, described with the grid's two dimensions.
@@ -2391,7 +2651,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     described[*wi] = true;
   }
 
-  return {};
+  return apply_shared_fp8_scalar_shards(described);
 }
 
 }  // namespace llmp::import

@@ -128,8 +128,14 @@ bool RowAddressable(const format::TensorFormat& format) {
   if (!parts || format.shape.rank == 0 || format.shape.rank > 2 || format.shape.ne[2] != 1 ||
       format.shape.ne[3] != 1)
     return false;
+  const bool fp8_scalar = format.encoding == format::Encoding::kFp8Scaled &&
+                          format.layout == format::Layout::kSplit && format.stacked == 1 &&
+                          format.params.block_rows == format.shape.ne[1] &&
+                          format.params.block_cols >= format.shape.ne[0];
   return std::ranges::all_of(parts->parts(), [&](const auto& part) {
-    return part.role == format::PartRole::kTensorScale || format::RowBytes(format, part.role);
+    return part.role == format::PartRole::kTensorScale ||
+           (fp8_scalar && part.role == format::PartRole::kBlockScales) ||
+           format::RowBytes(format, part.role);
   });
 }
 

@@ -2378,3 +2378,61 @@ TEST(DecodeSelectedRows, SharedI16RealRegistryPreservesEveryProductsQualificatio
     }
   }
 }
+
+TEST(DecodeSelectedRows, Fp8ScalarPagedRowsLowerSuccessfully) {
+  auto source = de::RowsSelectedSource();
+  ASSERT_TRUE(source);
+  const auto impl = (*source)->Implementations();
+  const auto fp8 = std::ranges::find(impl, "llmp.decode.rows.fp8_scaled.split",
+                                     &llmp::execution::Implementation::name);
+  ASSERT_NE(fp8, impl.end());
+
+  const fmt::TensorFormat table_fmt{
+      .encoding = fmt::Encoding::kFp8Scaled,
+      .params = {.block_rows = static_cast<std::uint32_t>(kTableRows),
+                 .block_cols = static_cast<std::uint32_t>(kWidth)},
+      .layout = fmt::Layout::kSplit,
+      .shape = ir::ShapeOf({kWidth, kTableRows})};
+  EXPECT_TRUE(ir::RowAddressable(table_fmt));
+  EXPECT_EQ(fmt::RowBytes(table_fmt, Role::kCodes), kWidth);
+  EXPECT_FALSE(fmt::RowBytes(table_fmt, Role::kBlockScales).has_value());
+
+  kg::TensorArena arena(std::move(*kg::TensorArena::Create(8)));
+  auto* ctx = arena.context();
+  std::array<kg::SelectedOperand, 2> inputs;
+  std::array<kg::SelectedOperand, 1> outputs;
+  ir::Node node;
+
+  auto& w = inputs[0];
+  w.desc.format = table_fmt;
+  w.paged_weight = kWeight;
+  w.parts = {{Role::kCodes, kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, kWidth, kRows))},
+             {Role::kBlockScales, kg::Ref(ggml_new_tensor_1d(ctx, GGML_TYPE_I8, 4))}};
+  for (std::size_t i = 0; i < w.parts.size(); ++i) {
+    kg::TensorArena::Bind(kg::TensorOf(w.parts[i].tensor), 0x100000ULL + i * 0x1000ULL);
+  }
+  w.tensor = w.parts.front().tensor;
+
+  auto& ids = inputs[1];
+  ids.desc.format = ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({kRows}));
+  ids.desc.nb = ir::NaturalStrides(ids.desc.format);
+  ids.tensor = kg::Ref(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kRows));
+  ids.side_rows_component = kWeight.component;
+  kg::TensorArena::Bind(kg::TensorOf(ids.tensor), 0x200000ULL);
+
+  auto& out = outputs[0];
+  out.desc.format = ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({kWidth, kRows}));
+  out.desc.nb = ir::NaturalStrides(out.desc.format);
+  out.tensor = kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kWidth, kRows));
+  kg::TensorArena::Bind(kg::TensorOf(out.tensor), 0x300000ULL);
+
+  node.key = ir::Primitive(ir::Op::kGetRows);
+  node.nsrc = 2;
+  node.nout = 1;
+
+  auto call = (*source)->Lower(*fp8, node, inputs, outputs);
+  ASSERT_TRUE(call) << call.error().detail;
+  EXPECT_EQ((*call)->launches(), 1U);
+  EXPECT_EQ((*call)->scratch_bytes(), 0U);
+  EXPECT_LE((*call)->host_bytes(), 2048U);
+}

@@ -240,8 +240,9 @@ const ParamValue* FindValue(const Mapping& m, const Values& values, std::string_
 // Explicit {} member initializers stay: removing them triggers -Werror=missing-field-initializers
 // in designated initializers.
 struct LayerAt {
-  std::uint32_t layer = 0;   // the stored layer
-  std::uint32_t layers = 0;  // the stored layers
+  std::uint32_t layer = 0;     // the stored layer
+  std::uint32_t layers = 0;    // the stored layers
+  std::uint32_t trailing = 0;  // trailing layers excluded by trailing_layers_key
   // Each stored layer's type letter (empty: unknown).
   std::string_view types{};
   // Under a layer schedule (Mapping::schedule): the visit (the stage layer),
@@ -274,6 +275,7 @@ class RuleEnv final : public Env {
   std::optional<std::uint64_t> Index(std::string_view name) const override {
     if (name == "layer") return layer_.layer;
     if (name == "layers") return layer_.layers;
+    if (name == "trailing_layers" && layer_.trailing > 0) return layer_.trailing;
     if (name == "source_layers" && !m_.source_layers_key.empty()) {
       if (const ParamValue* found = FindValue(m_, values_, m_.source_layers_key)) {
         if (const auto* n = std::get_if<std::int64_t>(found); n != nullptr && *n > 0) {
@@ -778,11 +780,12 @@ class Synthesis {
  public:
   Synthesis(const Mapping& m, const Source& s, const Values& v, std::uint32_t layers,
             std::string_view target_stage, std::string types, std::span<const std::string> folds,
-            std::vector<std::uint32_t> visits)
+            std::vector<std::uint32_t> visits, std::uint32_t trailing = 0)
       : m_(m),
         source_(s),
         values_(v),
         layers_(layers),
+        trailing_(trailing),
         target_stage_(target_stage),
         folds_(folds),
         types_(std::move(types)),
@@ -1076,6 +1079,7 @@ class Synthesis {
     const char type = layered ? Type(layer) : char{0};
     const LayerAt at{.layer = layer,
                      .layers = layers_,
+                     .trailing = trailing_,
                      .types = types_,
                      .visit = visit.value_or(0),
                      .visits = Visits(),
@@ -1171,6 +1175,7 @@ class Synthesis {
   const Source& source_;
   const Values& values_;
   std::uint32_t layers_;
+  std::uint32_t trailing_ = 0;
   std::string_view target_stage_;
   std::map<std::string_view, const SourceTensor*> names_;
   std::set<std::string_view> present_;
@@ -1306,7 +1311,8 @@ std::optional<std::string> InferLayerTypesFromTensors(const Mapping& m, const So
 // Each layer's type: by the layer type key's values (layer_type_key), or
 // inferred from distinguishing per-layer tensors, or the mapping's repeating pattern.
 std::expected<std::string, std::string> LayerTypes(const Mapping& m, const Source& source,
-                                                   const Values& values, std::uint64_t layers) {
+                                                   const Values& values, std::uint64_t layers,
+                                                   std::uint64_t trailing = 0) {
   std::optional<std::uint64_t> interval;
   if (const auto* value = FindValue(m, values, m.layer_type_interval_key)) {
     const auto* integer = std::get_if<std::int64_t>(value);
@@ -1330,7 +1336,7 @@ std::expected<std::string, std::string> LayerTypes(const Mapping& m, const Sourc
   if (found == nullptr && !m.layer_flags_key.empty()) {
     if (const auto* value = FindValue(m, values, m.layer_flags_key)) {
       const auto* flags = std::get_if<std::vector<std::int64_t>>(value);
-      if (flags == nullptr || flags->size() != layers)
+      if (flags == nullptr || (flags->size() != layers && flags->size() != layers + trailing))
         return Refuse(m.layer_flags_key, "not a flag for each layer");
       char other = 0;
       for (const char type : m.layer_types) {
@@ -1342,7 +1348,8 @@ std::expected<std::string, std::string> LayerTypes(const Mapping& m, const Sourc
       if (other == 0) return Refuse(m.layer_flags_key, "flags do not describe a two-type schedule");
       std::string types;
       types.reserve(static_cast<std::size_t>(layers));
-      for (const auto flag : *flags) types.push_back(flag != 0 ? m.layer_flag_type : other);
+      for (std::uint64_t il = 0; il < layers; ++il)
+        types.push_back((*flags)[il] != 0 ? m.layer_flag_type : other);
       return finish(std::move(types), true);
     }
   }
@@ -1454,7 +1461,8 @@ std::expected<void, std::string> CheckLayerValues(const Mapping& m, const Values
 // A layer-flag list (layer_flags_key): one flag a layer, set exactly at
 // the layers of layer_flag_type.
 std::expected<void, std::string> CheckLayerFlags(const Mapping& m, const Values& values,
-                                                 std::string_view types, std::uint64_t layers) {
+                                                 std::string_view types, std::uint64_t layers,
+                                                 std::uint64_t trailing = 0) {
   if (m.layer_flags_key.empty()) {
     return {};
   }
@@ -1463,7 +1471,7 @@ std::expected<void, std::string> CheckLayerFlags(const Mapping& m, const Values&
     return {};
   }
   const auto* flags = std::get_if<std::vector<std::int64_t>>(found);
-  if (flags == nullptr || flags->size() != layers) {
+  if (flags == nullptr || (flags->size() != layers && flags->size() != layers + trailing)) {
     return Refuse(m.layer_flags_key, std::format("not a flag for each of {} layers", layers));
   }
   for (std::uint64_t il = 0; il < layers; ++il) {
@@ -1527,6 +1535,7 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
     return std::unexpected(layers.error());
   }
   // The trailing layers the stage does not hold (Mapping::trailing_layers_key).
+  std::uint64_t trailing_layers = 0;
   if (!mapping.trailing_layers_key.empty()) {
     if (const ParamValue* tv = FindValue(mapping, by_key, mapping.trailing_layers_key);
         tv != nullptr) {
@@ -1534,15 +1543,16 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
       if (!trailing) return std::unexpected(trailing.error());
       if (*trailing >= *layers)
         return Refuse(mapping.trailing_layers_key, "trailing layers leave the stage no layer");
-      *layers -= *trailing;
+      trailing_layers = *trailing;
+      *layers -= trailing_layers;
     }
   }
   if (auto ok = CheckRequirements(mapping, by_key); !ok) {
     return std::unexpected(ok.error());
   }
-  auto types = LayerTypes(mapping, source, by_key, *layers);
+  auto types = LayerTypes(mapping, source, by_key, *layers, trailing_layers);
   if (!types) return std::unexpected(types.error());
-  if (auto ok = CheckLayerFlags(mapping, by_key, *types, *layers); !ok) {
+  if (auto ok = CheckLayerFlags(mapping, by_key, *types, *layers, trailing_layers); !ok) {
     return std::unexpected(ok.error());
   }
   if (auto ok = CheckLayerValues(mapping, by_key, *types, *layers); !ok) {
@@ -1556,7 +1566,8 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
   auto visits = Visits(mapping, by_key, *layers);
   if (!visits) return std::unexpected(visits.error());
   Synthesis syn(mapping, source, by_key, static_cast<std::uint32_t>(*layers), target_stage,
-                std::move(*types), effective_folds, std::move(*visits));
+                std::move(*types), effective_folds, std::move(*visits),
+                static_cast<std::uint32_t>(trailing_layers));
   if (auto ok = syn.Gate(); !ok) {
     return std::unexpected(ok.error());
   }
@@ -2093,6 +2104,7 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
   if (d->explicit_layer_rules) {
     m.layer_count_key = d->layer_count_key;
     m.source_layers_key = d->source_layers_key;
+    m.trailing_layers_key = d->trailing_layers_key;
     m.context_key = d->context_key;
     m.softcap_key = d->softcap_key;
     m.layer_types = d->layer_types;

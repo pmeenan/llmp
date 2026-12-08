@@ -155,6 +155,10 @@ std::expected<Geometry, Failure> Shape(const ir::Node& node,
       return Reject("selected native row table has inconsistent physical geometry");
     return g;
   }
+  const bool fp8_scalar = f.encoding == format::Encoding::kFp8Scaled &&
+                          f.layout == format::Layout::kSplit && f.stacked == 1 &&
+                          f.params.block_rows == f.shape.ne[1] &&
+                          f.params.block_cols >= f.shape.ne[0];
   for (std::size_t i = 0; i < g.count; ++i) {
     const auto role = (*parts)[i].role;
     const auto at = std::ranges::find(w.parts, role, &SelectedPart::role);
@@ -172,6 +176,9 @@ std::expected<Geometry, Failure> Shape(const ir::Node& node,
     if (role == Role::kTensorScale) {
       if (!Packed(at->tensor, StorageType::kF32, 1, 1))
         return Reject("selected row part has inconsistent physical geometry");
+    } else if (fp8_scalar && role == Role::kBlockScales) {
+      if (!Packed(at->tensor, StorageType::kI8, 4, 1))
+        return Reject("selected row part has inconsistent physical geometry");
     } else {
       const auto row_bytes = format::RowBytes(f, role);
       if (!row_bytes || !Packed(at->tensor, StorageType::kI8, *row_bytes, resident))
@@ -179,6 +186,7 @@ std::expected<Geometry, Failure> Shape(const ir::Node& node,
     }
   }
   g.effective.shape.ne[1] = resident;
+  if (fp8_scalar) g.effective.params.block_rows = static_cast<std::uint32_t>(resident);
   return g;
 }
 std::expected<std::array<DevicePart, format::PartList::kMax>, Failure> BindParts(
@@ -193,9 +201,17 @@ std::expected<std::array<DevicePart, format::PartList::kMax>, Failure> BindParts
   if (g.native) {
     if (!NativeSlots(g)) return Reject("selected row geometry changed after lowering");
   } else if (!g.resident) {
+    const bool fp8_scalar = g.effective.encoding == format::Encoding::kFp8Scaled &&
+                            g.effective.layout == format::Layout::kSplit &&
+                            g.effective.stacked == 1 &&
+                            g.effective.params.block_rows == g.effective.shape.ne[1] &&
+                            g.effective.params.block_cols >= g.effective.shape.ne[0];
     for (std::size_t i = 0; i < g.count; ++i) {
       if (g.roles[i] == Role::kTensorScale) {
         if (!Packed(g.parts[i], StorageType::kF32, 1, 1))
+          return Reject("selected row geometry changed after lowering");
+      } else if (fp8_scalar && g.roles[i] == Role::kBlockScales) {
+        if (!Packed(g.parts[i], StorageType::kI8, 4, 1))
           return Reject("selected row geometry changed after lowering");
       } else {
         const auto row_bytes = format::RowBytes(g.effective, g.roles[i]);

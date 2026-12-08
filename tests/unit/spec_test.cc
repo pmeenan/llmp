@@ -4830,5 +4830,24 @@ TEST(Spec, MingImageMappingValidatesAndSynthesizes) {
   EXPECT_DOUBLE_EQ(profile->scheduler.base_shift, 6.0);
 }
 
+TEST(MappingTest, Qwen4MoeArchitectureAndTrailingNextNGguf) {
+  const Mapping& canonical = mappings::Qwen38Mapping();
+  const Mapping& mtp = mappings::Qwen38MtpMapping();
+  for (const std::string_view arch : {"qwen4_moe", "qwen4_moe_text"}) {
+    for (const std::string_view container : {"safetensors", "mlx"}) {
+      EXPECT_EQ(FindMapping(arch, container), &canonical) << arch << " " << container;
+      const auto resolved = ResolveSourceMapping(canonical, arch, container);
+      ASSERT_TRUE(resolved) << arch << " " << container << ": " << resolved.error();
+      EXPECT_EQ(resolved->mapping.architecture, "qwen4exp");
+      const auto mtp_resolved = ResolveSourceMapping(mtp, arch, container);
+      ASSERT_TRUE(mtp_resolved) << arch << " " << container << ": " << mtp_resolved.error();
+      EXPECT_EQ(mtp_resolved->mapping.architecture, "qwen4exp-mtp");
+    }
+  }
+  const auto gguf_resolved = ResolveSourceMapping(canonical, "qwen4exp", "gguf");
+  ASSERT_TRUE(gguf_resolved) << gguf_resolved.error();
+  EXPECT_EQ(gguf_resolved->mapping.trailing_layers_key, "nextn_predict_layers");
+}
+
 }  // namespace
 }  // namespace llmp::spec

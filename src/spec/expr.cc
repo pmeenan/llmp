@@ -367,14 +367,19 @@ class Evaluator {
         const auto size = ints ? ints->size() : reals->size();
         const auto layer = env_.Index("layer");
         const auto layers = env_.Index("layers");
-        if (!layer || !layers) return Bad("per-layer value outside a layer");
+        if (!layer || !layers || *layer >= *layers) return Bad("per-layer value outside a layer");
         std::uint64_t index = *layer;
         if (size != *layers) {
-          const auto source_layers = env_.Index("source_layers");
-          if (!source_layers || size != *source_layers || *source_layers < *layers) {
-            return Bad(std::format("a list of {} values for {} layers", size, *layers));
+          const auto trailing = env_.Index("trailing_layers");
+          if (trailing && *trailing > 0 && size == *layers + *trailing) {
+            index = *layer;
+          } else {
+            const auto source_layers = env_.Index("source_layers");
+            if (!source_layers || size != *source_layers || *source_layers < *layers) {
+              return Bad(std::format("a list of {} values for {} layers", size, *layers));
+            }
+            index = (*source_layers - *layers) + *layer;
           }
-          index = (*source_layers - *layers) + *layer;
         }
         if (index >= size) {
           return Bad(std::format("layer index {} out of range for {} values", index, size));

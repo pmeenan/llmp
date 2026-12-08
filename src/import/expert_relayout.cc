@@ -457,9 +457,12 @@ std::set<std::string, std::less<>> DeclaredFp4Weights(const Checkpoint& source) 
   // do not); a W4A16_NVFP4 checkpoint's stray input_scale declares nothing.
   if (source.quantization != "modelopt NVFP4" &&
       source.quantization != "modelopt MIXED_PRECISION" &&
-      source.quantization != "modelopt PARAMETER_GROUPS")
+      source.quantization != "modelopt PARAMETER_GROUPS" &&
+      source.quantization != "compressed-tensors nvfp4-pack-quantized" &&
+      source.quantization != "compressed-tensors mixed-precision")
     return declared;
-  // A linear's `<name>.input_scale` declares `<name>.weight`; a stacked
+  // A linear's `<name>.input_scale` (or compressed-tensors'
+  // `<name>.input_global_scale`) declares `<name>.weight`; a stacked
   // expert projection's `<m>.<p>_input_scale` (Llama 4's
   // `experts.gate_up_proj_input_scale`) declares `<m>.<p>` and
   // `<m>.<p>.weight`, the name the ModelOpt reader gives its codes
@@ -467,6 +470,7 @@ std::set<std::string, std::less<>> DeclaredFp4Weights(const Checkpoint& source) 
   // tensor whose `required_activation_quantization` declared `nvfp4_e2m1`
   // already carries `format.params.fp4_inputs`.
   constexpr std::string_view kInputScale = ".input_scale";
+  constexpr std::string_view kInputGlobalScale = ".input_global_scale";
   constexpr std::string_view kStackedInputScale = "_input_scale";
   for (const Tensor& t : source.tensors) {
     if (t.format.encoding == format::Encoding::kNvfp4 && t.format.params.fp4_inputs) {
@@ -474,6 +478,8 @@ std::set<std::string, std::less<>> DeclaredFp4Weights(const Checkpoint& source) 
     }
     if (t.name.size() > kInputScale.size() && t.name.ends_with(kInputScale)) {
       declared.insert(t.name.substr(0, t.name.size() - kInputScale.size()) + ".weight");
+    } else if (t.name.size() > kInputGlobalScale.size() && t.name.ends_with(kInputGlobalScale)) {
+      declared.insert(t.name.substr(0, t.name.size() - kInputGlobalScale.size()) + ".weight");
     } else if (t.name.size() > kStackedInputScale.size() && t.name.ends_with(kStackedInputScale)) {
       std::string stacked = t.name.substr(0, t.name.size() - kStackedInputScale.size());
       declared.insert(stacked + ".weight");

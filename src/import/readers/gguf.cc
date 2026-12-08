@@ -63,6 +63,14 @@ std::optional<std::uint64_t> Add(std::uint64_t a, std::uint64_t b) {
   return out;
 }
 
+std::optional<std::uint64_t> Mul(std::uint64_t a, std::uint64_t b) {
+  std::uint64_t out = 0;
+  if (__builtin_mul_overflow(a, b, &out)) {
+    return std::nullopt;
+  }
+  return out;
+}
+
 // x rounded up to a power of two `a`.
 std::optional<std::uint64_t> AlignUp(std::uint64_t x, std::uint64_t a) {
   const auto sum = Add(x, a - 1);
@@ -603,6 +611,123 @@ std::expected<Checkpoint, Error> Assemble(
   for (File& f : files) {
     std::ranges::move(f.skipped, std::back_inserter(c.skipped_tensors));
     std::ranges::move(f.tensors, std::back_inserter(c.tensors));
+  }
+  // Split llama.cpp's fused row-contiguous qwen4exp projections into their
+  // canonical pairs by exact byte-offset slicing (zero repacking; preserves
+  // source encoding per D-108).
+  if (c.architecture == "qwen4exp") {
+    const auto meta_u64 = [&](std::string_view suffix) -> std::optional<std::uint64_t> {
+      const auto it = meta.find("qwen4exp." + std::string(suffix));
+      if (it == meta.end()) return std::nullopt;
+      if (const auto* v = std::get_if<std::int64_t>(&it->second); v && *v > 0) {
+        return static_cast<std::uint64_t>(*v);
+      }
+      return std::nullopt;
+    };
+    const auto k_heads = meta_u64("ssm.group_count");
+    const auto v_heads = meta_u64("ssm.time_step_rank");
+    const auto state_size = meta_u64("ssm.state_size");
+    const auto inner_size = meta_u64("ssm.inner_size");
+    const auto hc_rank = meta_u64("hyper_connection.low_rank");
+    const auto hc_count = meta_u64("hyper_connection.count");
+    const auto has_fused = std::ranges::any_of(c.tensors, [](const Tensor& t) {
+      return t.name.ends_with(".attn_qkv_gate.weight") ||
+             t.name.ends_with(".ssm_beta_alpha.weight") ||
+             t.name.ends_with(".hc_attn_down_inject.weight") ||
+             t.name.ends_with(".hc_ffn_down_inject.weight");
+    });
+    if (has_fused) {
+      std::set<std::string, std::less<>> existing_names;
+      for (const Tensor& t : c.tensors) existing_names.insert(t.name);
+      for (const SkippedTensor& s : c.skipped_tensors) existing_names.insert(s.name);
+      std::optional<std::uint64_t> qkv_rows;
+      if (k_heads && state_size && inner_size) {
+        if (const auto ks = Mul(*k_heads, *state_size)) {
+          if (const auto qk = Mul(2U, *ks)) {
+            qkv_rows = Add(*qk, *inner_size);
+          }
+        }
+      }
+      struct SplitSpec {
+        std::string_view suffix;
+        std::string_view first_suffix;
+        std::string_view second_suffix;
+        std::optional<std::uint64_t> first_rows;
+        std::optional<std::uint64_t> second_rows;
+      };
+      const std::array<SplitSpec, 4> specs{{
+          {".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight", qkv_rows, inner_size},
+          {".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight", v_heads, v_heads},
+          {".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight", hc_rank,
+           hc_count},
+          {".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight", hc_rank,
+           hc_count},
+      }};
+      std::vector<Tensor> expanded;
+      expanded.reserve(c.tensors.size() + 128);
+      for (std::size_t ti = 0; ti < c.tensors.size(); ++ti) {
+        Tensor& t = c.tensors[ti];
+        bool matched = false;
+        for (const SplitSpec& sp : specs) {
+          if (!t.name.ends_with(sp.suffix) || t.name.size() <= sp.suffix.size()) continue;
+          matched = true;
+          const auto rb = format::RowBytes(t.format, t.part);
+          const auto total_rows =
+              (sp.first_rows && sp.second_rows) ? Add(*sp.first_rows, *sp.second_rows)
+                                                : std::nullopt;
+          const auto first_bytes = (sp.first_rows && rb) ? Mul(*sp.first_rows, *rb) : std::nullopt;
+          const auto second_bytes =
+              (sp.second_rows && rb) ? Mul(*sp.second_rows, *rb) : std::nullopt;
+          const auto total_bytes =
+              (first_bytes && second_bytes) ? Add(*first_bytes, *second_bytes) : std::nullopt;
+          const auto second_offset =
+              first_bytes ? Add(t.extent.offset, *first_bytes) : std::nullopt;
+          if (!total_rows || !total_bytes || !second_offset || t.format.shape.rank != 2 ||
+              t.format.shape.ne[1] != *total_rows || t.extent.bytes != *total_bytes) {
+            return Fail(Rule::kContainer,
+                        "fused qwen4exp GGUF tensor disagrees with its declared split dimensions",
+                        t.extent.file, ItemKind::kTensor, ti);
+          }
+          const std::string prefix = t.name.substr(0, t.name.size() - sp.suffix.size());
+          const std::string name_a = prefix + std::string(sp.first_suffix);
+          const std::string name_b = prefix + std::string(sp.second_suffix);
+          if (existing_names.contains(name_a) || existing_names.contains(name_b)) {
+            return Fail(Rule::kContainer,
+                        "fused qwen4exp GGUF tensor conflicts with an existing split tensor",
+                        t.extent.file, ItemKind::kTensor, ti);
+          }
+          existing_names.insert(name_a);
+          existing_names.insert(name_b);
+          Tensor a = t;
+          a.name = name_a;
+          a.format.shape.ne[1] = *sp.first_rows;
+          if (a.dims.size() >= 2) a.dims[1] = *sp.first_rows;
+          a.extent.bytes = *first_bytes;
+          Tensor b = t;
+          b.name = name_b;
+          b.format.shape.ne[1] = *sp.second_rows;
+          if (b.dims.size() >= 2) b.dims[1] = *sp.second_rows;
+          b.extent.offset = *second_offset;
+          b.extent.bytes = *second_bytes;
+          expanded.push_back(std::move(a));
+          expanded.push_back(std::move(b));
+          break;
+        }
+        if (!matched) expanded.push_back(std::move(t));
+      }
+      if (expanded.size() + c.skipped_tensors.size() > kMaxTensors) {
+        return Fail(Rule::kBounds, "more tensors than the reader's cap", kNoItem);
+      }
+      const std::size_t added = expanded.size() - c.tensors.size();
+      if (added != 0) {
+        if (auto it = meta.find("split.tensors.count"); it != meta.end()) {
+          if (auto* v = std::get_if<std::int64_t>(&it->second); v != nullptr) {
+            *v += static_cast<std::int64_t>(added);
+          }
+        }
+      }
+      c.tensors = std::move(expanded);
+    }
   }
   c.metadata.reserve(meta.size());
   for (auto& [key, value] : meta) {

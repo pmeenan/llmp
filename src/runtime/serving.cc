@@ -580,6 +580,8 @@ Status Server::Start(bool snapshot) {
     std::uint64_t cap = AutomaticStartup() ? ceiling : 0;
     if (options_.diagnostic_budget_cap_bytes) {
       cap = std::min(*options_.diagnostic_budget_cap_bytes, ceiling);
+    } else if (AutomaticStartup() && config_.memory.budget_gib.value > 0) {
+      cap = std::min(cap, std::uint64_t{config_.memory.budget_gib.value} << 30U);
     }
     if (auto check = CheckStartupHostAllowance(bytes, cap, available); !check) return check;
     startup_parser_loan_ = bytes;

@@ -13,6 +13,7 @@
 #include "components/step.h"
 #include "import/normalize.h"
 #include "qwen38_fixture.h"
+#include "qwen38_gguf_normalization_fixture.h"
 #include "spec/mappings/qwen38.h"
 
 namespace llmp::import {
@@ -214,6 +215,133 @@ TEST(ImportModelOptNormalizeTest, UnknownSourceRefusalKeepsSourceOwnership) {
   EXPECT_EQ(source.tensors.data(), owned);
   ASSERT_EQ(source.tensors.size(), 1U);
   EXPECT_EQ(source.tensors[0].name, "owned source");
+}
+
+TEST(ImportModelOptNormalizeTest, Qwen4MoeArchitectureAnd128ShardPleTableNormalize) {
+  // Verify qwen4_moe and qwen4_moe_text resolve to the native qwen4exp mapping,
+  // and that 128-shard PLE tables (both BF16 and scalar-scaled F8_E4M3) assemble
+  // as streaming kRows + kSharedTensorScale with total row count and block_rows updated.
+  for (const std::string_view arch : {"qwen4_moe", "qwen4_moe_text"}) {
+    EXPECT_NE(FindImportMapping("safetensors", arch), nullptr) << arch;
+    EXPECT_NE(FindImportMapping("mlx", arch), nullptr) << arch;
+  }
+
+  for (const bool fp8_ple : {false, true}) {
+    SCOPED_TRACE(fp8_ple ? "fp8_scalar_ple" : "bf16_ple");
+    Checkpoint source;
+    source.container = "safetensors";
+    source.architecture = "qwen4_moe";
+    source.quantization = fp8_ple ? "modelopt MIXED_PRECISION" : "";
+    source.files.push_back({.name = "model.safetensors", .bytes = 1ULL << 30U});
+
+    constexpr std::uint32_t kShards = 128;
+    constexpr std::uint64_t kRowsPerShard = 8;
+    constexpr std::uint64_t kWidth = 128;
+    const format::TensorFormat shard_fmt =
+        fp8_ple ? format::TensorFormat{.encoding = Encoding::kFp8Scaled,
+                                       .params = {.block_rows = kRowsPerShard, .block_cols = kWidth},
+                                       .layout = format::Layout::kSplit,
+                                       .shape = {.ne = {kWidth, kRowsPerShard, 1, 1}, .rank = 2}}
+                : format::TensorFormat{.encoding = Encoding::kBF16,
+                                       .layout = format::Layout::kDense,
+                                       .shape = {.ne = {kWidth, kRowsPerShard, 1, 1}, .rank = 2}};
+    std::uint64_t off = 0;
+    const std::uint64_t shard_bytes = fp8_ple ? (kRowsPerShard * kWidth) : (kRowsPerShard * kWidth * 2);
+    for (std::uint32_t s = 0; s < kShards; ++s) {
+      source.tensors.push_back({
+          .name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_" +
+                  std::to_string(s) + ".weight",
+          .format = shard_fmt,
+          .part = fp8_ple ? PartRole::kCodes : PartRole::kData,
+          .extent = {.file = 0, .offset = off, .bytes = shard_bytes},
+          .dtype = fp8_ple ? "F8_E4M3" : "BF16",
+          .dims = {kRowsPerShard, kWidth},
+      });
+      off += shard_bytes;
+    }
+    if (fp8_ple) {
+      source.tensors.push_back({
+          .name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale",
+          .format = shard_fmt,
+          .part = PartRole::kBlockScales,
+          .extent = {.file = 0, .offset = off, .bytes = 2},
+          .dtype = "BF16",
+          .dims = {1, 1},
+          .scalar_storage = Encoding::kBF16,
+      });
+    }
+
+    // Validate the indexed part assembly plan directly via IndexedPartPlan::Bound + Make.
+    TensorAssembly out{.name = "per_layer_token_embd.weight", .format = shard_fmt};
+    out.format.shape.ne[1] = kShards * kRowsPerShard;
+    if (fp8_ple) out.format.params.block_rows = static_cast<std::uint32_t>(kShards * kRowsPerShard);
+    PartAssembly rows_part{.part = fp8_ple ? PartRole::kCodes : PartRole::kData,
+                           .kind = PartAssemblyKind::kRows};
+    for (std::uint32_t s = 0; s < kShards; ++s) rows_part.sources.push_back(s);
+    out.parts.push_back(std::move(rows_part));
+    if (fp8_ple) {
+      out.parts.push_back({.part = PartRole::kBlockScales,
+                           .kind = PartAssemblyKind::kSharedTensorScale,
+                           .sources = {kShards}});
+    }
+    std::vector<TensorAssembly> outputs;
+    outputs.push_back(std::move(out));
+    auto bound = IndexedPartPlan::Bound(source, outputs);
+    ASSERT_TRUE(bound) << bound.error().ToString();
+    std::vector<SourceDisposition> disp(source.tensors.size(),
+                                        {.kind = SourceDispositionKind::kRouted, .rule = 0});
+    auto plan = IndexedPartPlan::Make(std::move(source), outputs, disp, *bound);
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    EXPECT_EQ(plan->outputs().size(), 1U);
+    EXPECT_EQ(plan->outputs()[0].format.shape.ne[1], kShards * kRowsPerShard);
+    if (fp8_ple) {
+      EXPECT_EQ(plan->outputs()[0].format.params.block_rows, kShards * kRowsPerShard);
+      EXPECT_EQ(plan->members().size(), kShards + 1U);
+    } else {
+      EXPECT_EQ(plan->members().size(), kShards);
+    }
+  }
+
+  // Verify GGUF normalization with trailing NextN layer (block_count = 49,
+  // nextn_predict_layers = 1, 49-element compress_ratios & recurrent_layers,
+  // plus blk.48.* tensors, as in unsloth UD-Q4_K_XL).
+  Checkpoint gguf = test_support::Qwen38GgufCheckpoint();
+  std::vector<std::int64_t> recurrent;
+  for (auto& m : gguf.metadata) {
+    if (m.key == "qwen4exp.block_count") m.value = std::int64_t{49};
+    if (m.key == "qwen4exp.attention.compress_ratios") {
+      auto& list = std::get<std::vector<std::int64_t>>(m.value);
+      for (const auto r : list) recurrent.push_back(r == 0 ? 1 : 0);
+      list.push_back(4);
+      recurrent.push_back(0);
+    }
+  }
+  gguf.metadata.push_back({"qwen4exp.nextn_predict_layers", std::int64_t{1}});
+  gguf.metadata.push_back({"qwen4exp.attention.recurrent_layers", std::move(recurrent)});
+  std::ranges::sort(gguf.metadata, {}, &MetaEntry::key);
+  std::uint64_t gguf_end = 0;
+  for (const auto& t : gguf.tensors) gguf_end = std::max(gguf_end, t.extent.offset + t.extent.bytes);
+  gguf_end = ((gguf_end + 31U) / 32U) * 32U;
+  const std::uint64_t nextn_bytes = 256ULL * 10240 * 2;
+  gguf.tensors.push_back({
+      .name = "blk.48.nextn.hc_head_up.weight",
+      .format = {.encoding = Encoding::kBF16,
+                 .layout = format::Layout::kDense,
+                 .shape = {.ne = {256, 10240, 1, 1}, .rank = 2}},
+      .part = PartRole::kData,
+      .extent = {.file = 0, .offset = gguf_end, .bytes = nextn_bytes},
+      .dtype = "BF16",
+      .dims = {256, 10240},
+  });
+  gguf.files[0].bytes = gguf_end + nextn_bytes;
+  auto gguf_bound = NormalizationBound(gguf);
+  ASSERT_TRUE(gguf_bound) << gguf_bound.error().ToString();
+  auto gguf_plan =
+      Normalize(std::move(gguf), NormalizationLimits{.metadata_bytes = gguf_bound->metadata_bytes,
+                                                     .work_units = gguf_bound->work_units});
+  ASSERT_TRUE(gguf_plan) << gguf_plan.error().ToString();
+  ASSERT_EQ(gguf_plan->spec().stages.size(), 1U);
+  EXPECT_EQ(gguf_plan->spec().stages[0].layers.size(), 48U);
 }
 }  // namespace
 }  // namespace llmp::import

@@ -1417,8 +1417,13 @@ TEST(DrafterPipelineTest, Qwen4MtpDialectsCoverFusedBf16SplitFp8AndStandaloneGgu
   EXPECT_EQ(gguf_resolved->mapping.layer_count_key, "nextn_predict_layers");
   EXPECT_EQ(gguf_resolved->mapping.source_layers_key, "block_count");
   EXPECT_TRUE(has_alias(gguf_resolved->mapping, "blk.{layer}.nextn.eh_proj.weight"));
-  EXPECT_TRUE(has_alias(gguf_resolved->mapping, "blk.{layer}.hc_attn_down_inject.weight"));
-  EXPECT_TRUE(has_alias(gguf_resolved->mapping, "blk.{layer}.hc_ffn_down_inject.weight"));
+  const auto has_tensor = [](const spec::Mapping& m, std::string_view pattern) {
+    return std::ranges::any_of(m.tensors, [&](const spec::TensorRule& t) {
+      return t.pattern == pattern;
+    });
+  };
+  EXPECT_TRUE(has_tensor(gguf_resolved->mapping, "blk.{layer}.hc_attn_inject.weight"));
+  EXPECT_TRUE(has_tensor(gguf_resolved->mapping, "blk.{layer}.hc_ffn_inject.weight"));
 
   // 3. Real archived standalone GGUF MTP header bounds cleanly when mounted.
   constexpr std::string_view kQwen4GgufMtp =

@@ -213,14 +213,22 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
          out.format.shape.ne[1] != out.transpose->cols ||
          out.transpose->rows * out.transpose->cols > (std::uint64_t{1} << 18U)))
       return std::unexpected(Bad("invalid indexed transpose"));
-    const auto basis = std::ranges::find_if(
-        out.parts, [](const auto& p) { return p.part != format::PartRole::kTensorScale; });
+    const bool scalar_fp8 = out.format.encoding == format::Encoding::kFp8Scaled &&
+                            out.format.layout == format::Layout::kSplit &&
+                            out.format.shape.rank == 2 && out.format.stacked == 1 &&
+                            out.format.params.block_rows == out.format.shape.ne[1] &&
+                            out.format.params.block_cols == out.format.shape.ne[0];
+    const auto basis = std::ranges::find_if(out.parts, [&](const auto& p) {
+      return p.part != format::PartRole::kTensorScale &&
+             !(scalar_fp8 && p.part == format::PartRole::kBlockScales);
+    });
     if (basis == out.parts.end())
       return std::unexpected(Bad("indexed output lacks a non-scalar part"));
     for (const auto& part : out.parts) {
       const bool shared = (basis->kind == PartAssemblyKind::kRows ||
                            basis->kind == PartAssemblyKind::kInterleavedRows) &&
-                          part.part == format::PartRole::kTensorScale;
+                          (part.part == format::PartRole::kTensorScale ||
+                           (scalar_fp8 && part.part == format::PartRole::kBlockScales));
       if (part.kind != (shared ? PartAssemblyKind::kSharedTensorScale : basis->kind) ||
           (!shared && part.sources.size() != basis->sources.size()))
         return std::unexpected(Bad("indexed multipart assembly disagrees on grouping"));
@@ -365,6 +373,10 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         // The output's W4A4 declaration (SameEncoding) is no source's.
         if (as_output.encoding == format::Encoding::kNvfp4 && !as_output.params.fp4_inputs)
           as_output.params.fp4_inputs = out.format.params.fp4_inputs;
+        if (scalar_fp8 && t.format.encoding == format::Encoding::kFp8Scaled &&
+            t.format.params.block_rows == t.format.shape.ne[1] &&
+            t.format.params.block_cols == t.format.shape.ne[0])
+          as_output.params.block_rows = out.format.params.block_rows;
         if (out.fold && IsFoldSourceEncoding(t.format.encoding))
           as_output.encoding = format::Encoding::kF32;
         if (out.separate_tensor_scale) {
@@ -427,7 +439,9 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
               return std::unexpected(
                   Bad("row shards of an act-order weight would need one input order; refused"));
             valid =
-                out.format.encoding != format::Encoding::kFp8Scaled && GatherEncoding(out.format) &&
+                ((out.format.encoding != format::Encoding::kFp8Scaled &&
+                  GatherEncoding(out.format)) ||
+                 (scalar_fp8 && assembly.part == format::PartRole::kCodes)) &&
                 out.format.stacked == 1 && out.format.shape.rank == 2 && t.format.shape.rank == 2 &&
                 t.format.shape.ne[0] == out.format.shape.ne[0] &&
                 assembly.part != format::PartRole::kTensorScale && Add(rows, t.format.shape.ne[1]);
@@ -478,11 +492,12 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             break;
           }
           case PartAssemblyKind::kSharedTensorScale:
-            valid = out.format.encoding == format::Encoding::kNvfp4 && out.format.shape.rank == 2 &&
-                    t.format.shape.rank == 2 && out.format.stacked == 1 &&
-                    t.format.shape.ne[0] == out.format.shape.ne[0] &&
-                    assembly.part == format::PartRole::kTensorScale && SourcePartBytes(t) &&
-                    t.extent.bytes == *SourcePartBytes(t);
+            valid = ((out.format.encoding == format::Encoding::kNvfp4 &&
+                      assembly.part == format::PartRole::kTensorScale) ||
+                     (scalar_fp8 && assembly.part == format::PartRole::kBlockScales)) &&
+                    out.format.shape.rank == 2 && t.format.shape.rank == 2 &&
+                    out.format.stacked == 1 && t.format.shape.ne[0] == out.format.shape.ne[0] &&
+                    SourcePartBytes(t) && t.extent.bytes == *SourcePartBytes(t);
             break;
         }
         if (!valid) return std::unexpected(Bad("indexed assembly geometry mismatch"));
