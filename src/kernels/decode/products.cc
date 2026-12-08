@@ -84,6 +84,7 @@ constexpr std::array<DecoderRow, static_cast<std::size_t>(DecoderId::kCount)> kD
      kPq2_0Block, "f16", 2},
     {DecoderId::kAffinePermuted, Encoding::kAffine, Layout::kPermutedSplit, "affine.permuted_split",
      kSegment, "bf16", 8},
+    {DecoderId::kExl3Ring, Encoding::kExl3Trellis, Layout::kSplit, "exl3.ring", 16, "f32", 2},
 }};
 
 constexpr bool InIdOrder() {
@@ -113,8 +114,9 @@ bool Aligned(const void* p, std::uint64_t alignment) {
 }
 
 const DecoderKernels* KernelsFor(DecoderId id) {
-  for (const DecoderKernels* k : {DenseKernels(id), Iq1Kernels(id), Q8_0Kernels(id),
-                                  Nvfp4Kernels(id), Mxfp8Kernels(id), AffineKernels(id)}) {
+  for (const DecoderKernels* k :
+       {DenseKernels(id), Iq1Kernels(id), Q8_0Kernels(id), Nvfp4Kernels(id), Mxfp8Kernels(id),
+        AffineKernels(id), Exl3RingKernels(id)}) {
     if (k != nullptr) {
       return k;
     }
@@ -237,6 +239,7 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
         op.row_bytes = share / n;
         break;
       case PartRole::kBlockScales:
+      case PartRole::kInputSigns:
         op.scales = base;
         break;
       case PartRole::kTensorScale:
@@ -273,6 +276,11 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
     op.scale_row_bytes = f.params.block_rows;
     op.pad = f.params.block_cols;
   }
+  if (f.encoding == Encoding::kExl3Trellis && f.layout == Layout::kSplit) {
+    op.group = static_cast<std::uint16_t>(f.params.group);
+    op.bits = f.params.k_bits;
+    op.scale_type = f.params.ring_signs ? 1U : 0U;
+  }
   // The decoder's loads: the table's alignment of the codes, but 16 bytes
   // for 8-bit affine codes (AffineSplit loads a segment's 16 codes at once,
   // 4-bit codes 8 bytes); scales (and an affine bias of the scale's type)
@@ -282,6 +290,8 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
   std::uint64_t scale_align = 1;
   if (f.encoding == Encoding::kFp8Scaled) {
     scale_align = alignof(float);
+  } else if (f.encoding == Encoding::kExl3Trellis && f.layout == Layout::kSplit) {
+    scale_align = 2;
   } else if (affine && f.params.scale == format::AffineScale::kF32) {
     scale_align = 4;
   } else if (affine) {
@@ -515,7 +525,12 @@ Status RunVector(const Product& p, Stream stream) {
   a.vector_input = p.vector_input;
   a.vector_mtile = p.vector_mtile;
   a.bf16_input_truncation = p.bf16_input_truncation;
-  return LauncherFor(id, Template::kVector)(a, stream);
+  const Launcher launch = LauncherFor(id, Template::kVector);
+  if (launch == nullptr) {
+    return Refused(std::format("vector: decoder {} does not support vector products",
+                               DecoderName(id)));
+  }
+  return launch(a, stream);
 }
 
 Status RunVectorMulti(const MultiProduct& p, Stream stream) {
@@ -2466,7 +2481,12 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
       a.x_stride = k;
     }
   }
-  return LauncherFor(use, Template::kGrouped)(a, stream);
+  const Launcher launch = LauncherFor(use, Template::kGrouped);
+  if (launch == nullptr) {
+    return Refused(std::format("grouped: decoder {} does not support grouped products",
+                               DecoderName(use)));
+  }
+  return launch(a, stream);
 }
 
 Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
@@ -2760,7 +2780,12 @@ Status RunRows(const RowsGather& g, Stream stream) {
   a.bad = g.bad;
   const auto decoded = DecoderOf(g.weight.format);
   if (!decoded) return Refused("rows: unsupported decoder");
-  return LauncherFor(*decoded, Template::kRows)(a, stream);
+  const Launcher launch = LauncherFor(*decoded, Template::kRows);
+  if (launch == nullptr) {
+    return Refused(std::format("rows: decoder {} does not support row gather",
+                               DecoderName(*decoded)));
+  }
+  return launch(a, stream);
 }
 
 }  // namespace llmp::kernels::decode

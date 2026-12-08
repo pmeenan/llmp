@@ -90,9 +90,15 @@ constexpr std::array kNgramParams{
     ParamSpec{.name = "multipliers", .type = ParamType::kInts, .least = -kInt64, .most = kInt64},
     ParamSpec{.name = "offsets", .type = ParamType::kInts, .least = 0, .most = kInt64},
     ParamSpec{.name = "vocab", .type = ParamType::kInts, .least = 1, .most = kInt64},
+    // Optional per-head bias added to each head's decoded row (EXL3 ring-trellis n-gram tables).
+    ParamSpec{.name = "head_bias", .type = ParamType::kBool, .required = false},
 };
 constexpr std::array kNgramRoles{
-    WeightRole{.name = "table", .rows_on_demand = true, .import_transform = {.row_table = true}}};
+    WeightRole{.name = "table", .rows_on_demand = true, .import_transform = {.row_table = true}},
+    WeightRole{.name = "head_bias",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .small_parameter = true}};
 
 std::uint64_t NgramHeads(const Instance& in) {
   return static_cast<std::uint64_t>(in.params.Int("ngram") - 1) *
@@ -110,7 +116,12 @@ std::expected<std::vector<RoleShape>, std::string> NgramShapes(const Instance& i
     return std::unexpected("a multiplier a context place, an offset and a vocabulary a head");
   }
   // A row's heads are each row's width (side input heads · row).
-  return std::vector<RoleShape>{Role(0, {static_cast<std::uint64_t>(in.params.Int("row")), 0})};
+  const auto row = static_cast<std::uint64_t>(in.params.Int("row"));
+  std::vector<RoleShape> out{Role(0, {row, 0})};
+  if (in.params.Flag("head_bias")) {
+    out.push_back(Role(1, {row, heads}));
+  }
+  return out;
 }
 
 std::expected<FragmentOut, std::string> NgramEmit(Fragment& f) {
@@ -129,9 +140,13 @@ std::expected<FragmentOut, std::string> NgramEmit(Fragment& f) {
     }
   }
   const ir::TensorId picked = b.GetRows(table, f.step.SideRows(in.index, heads));
-  return FragmentOut{
-      .stream = b.Reshape(picked, Shape({heads * static_cast<std::uint64_t>(in.params.Int("row")),
-                                         f.step.rows()}))};
+  const auto width = heads * static_cast<std::uint64_t>(in.params.Int("row"));
+  ir::TensorId stream = b.Reshape(picked, Shape({width, f.step.rows()}));
+  if (in.params.Flag("head_bias")) {
+    F32Parameters<kNgramRoles.size()> parameters(f);
+    stream = b.Add(stream, b.Reshape(parameters.Get(1), Shape({width})));
+  }
+  return FragmentOut{.stream = stream};
 }
 
 std::expected<void, std::string> NgramRows(const Instance& in,
@@ -179,13 +194,22 @@ std::expected<void, std::string> NgramReference(RefIO& io) {
   const std::uint64_t rows = io.rows();
   if (io.side_rows.size() != heads * rows) return std::unexpected("ngram reference: its rows");
   io.stream.assign(heads * row * rows, 0.0);
+  const bool has_bias = in.params.Flag("head_bias");
+  const std::span<const float> bias = has_bias ? io.weights.at(1) : std::span<const float>{};
+  if (has_bias && bias.size() != heads * row) {
+    return std::unexpected("ngram reference: its head_bias");
+  }
   for (std::size_t i = 0; i < io.side_rows.size(); ++i) {
     const auto r = static_cast<std::uint64_t>(io.side_rows[i]);
     if (io.side_rows[i] < 0 || (r + 1) * row > table.size()) {
       return std::unexpected("ngram reference: a row past the table");
     }
-    for (std::uint64_t j = 0; j < row; ++j)
-      io.stream[(i * row) + j] = static_cast<double>(table[(r * row) + j]);
+    const std::uint64_t head = i % heads;
+    for (std::uint64_t j = 0; j < row; ++j) {
+      double v = static_cast<double>(table[(r * row) + j]);
+      if (has_bias) v += static_cast<double>(bias[(head * row) + j]);
+      io.stream[(i * row) + j] = v;
+    }
   }
   return {};
 }

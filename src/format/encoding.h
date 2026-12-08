@@ -167,6 +167,9 @@ struct EncodingParams {
   // arithmetic, as fp4_inputs is for NVFP4).
   bool fp8_inputs = false;
   bool half_bit = false;  // EXL3: fractional +0.5 bit per weight
+  // EXL3 ring-trellis rows (Layout::kSplit): rotated rings with Hadamard
+  // transform and F16 sign vector (PartRole::kInputSigns, e.g. embed_tokens).
+  bool ring_signs = false;
   // f8_e4m3 (dense): split-precision MLA latent KV state cell layout
   // ([c_kv E4M3, k_rope F16, per-128-ch F32 scales] padded to 16B).
   bool mla_fp8_split = false;

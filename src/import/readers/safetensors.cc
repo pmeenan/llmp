@@ -1089,6 +1089,130 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
                            .inode = f->inode,
                            .parsed = f->parsed});
   }
+  // EXL3 checkpoints may split indexed `mtp.*` tensors out into a sibling
+  // `mtp*.safetensors` file and store hashed n-gram trellis shards in a
+  // standalone `ngram_embedding.safetensors` sidecar. Load both strictly:
+  // every tensor in `mtp*.safetensors` must match an indexed `mtp.*` tensor
+  // missing from the indexed shards, and no `ngram_embedding.safetensors`
+  // tensor may collide with the index or another shard.
+  const auto is_exl3 = [&] {
+    const auto q = config->document.root().find("quantization_config");
+    const auto m = q && q->is_object() ? q->find("quant_method") : std::nullopt;
+    return m && m->is_string() && m->string() == "exl3";
+  }();
+  std::size_t unindexed_sidecar_tensors = 0;
+  if (is_exl3 && index) {
+    // Track which indexed tensors were found in the indexed shards.
+    std::set<std::string_view> present;
+    for (const auto& t : tensors) present.insert(t.name);
+    for (const auto& t : skipped) present.insert(t.name);
+    if (present.size() < index->size()) {
+      std::set<std::string_view> missing;
+      bool all_mtp = true;
+      for (const auto& [name, shard_name] : *index) {
+        (void)shard_name;
+        if (!present.contains(name)) {
+          if (!name.starts_with("mtp.")) {
+            all_mtp = false;
+            break;
+          }
+          missing.insert(name);
+        }
+      }
+      if (all_mtp && !missing.empty()) {
+        std::vector<std::string> mtp_candidates;
+        std::error_code dir_ec;
+        std::filesystem::directory_iterator it(*root, dir_ec);
+        std::size_t entries = 0;
+        while (!dir_ec && it != std::filesystem::directory_iterator()) {
+          if (++entries > kMaxDirectoryEntries) {
+            return Fail(Rule::kBounds,
+                        "a checkpoint directory of more entries than the reader's cap");
+          }
+          const std::string fname = it->path().filename().string();
+          if (fname.starts_with("mtp") && fname.ends_with(kShardSuffix) &&
+              !std::ranges::contains(shards, fname)) {
+            mtp_candidates.push_back(fname);
+          }
+          it.increment(dir_ec);
+        }
+        if (mtp_candidates.size() == 1 && shard_files.size() < kMaxShards) {
+          const std::string& mtp_name = mtp_candidates.front();
+          const auto file = static_cast<std::uint32_t>(shard_files.size());
+          auto f = OpenCheckpointFile(*root / mtp_name, file);
+          if (!f) return std::unexpected(f.error());
+          ShardFormat format = ShardFormat::kNone;
+          const auto first_skipped = skipped.size();
+          auto shard = ReadShard(*f, file, format, skipped);
+          if (!shard) return std::unexpected(shard.error());
+          if (tensors.size() + shard->size() + skipped.size() > kMaxTensors) {
+            return Fail(Rule::kBounds, "more tensors than the reader's cap", file);
+          }
+          for (std::size_t t = 0; t < shard->size(); ++t) {
+            if (!missing.contains((*shard)[t].name)) {
+              return Fail(Rule::kShards,
+                          "an EXL3 MTP shard holds a tensor not missing from the shard index", file,
+                          ItemKind::kTensor, t);
+            }
+          }
+          for (std::size_t t = first_skipped; t < skipped.size(); ++t) {
+            if (!missing.contains(skipped[t].name)) {
+              return Fail(Rule::kShards,
+                          "an EXL3 MTP shard holds a skipped tensor not missing from the index",
+                          file);
+            }
+          }
+          std::ranges::move(*shard, std::back_inserter(tensors));
+          shard_files.push_back({.name = mtp_name,
+                                 .path = f->path,
+                                 .bytes = f->bytes,
+                                 .device = f->device,
+                                 .inode = f->inode,
+                                 .parsed = f->parsed});
+        }
+      }
+    }
+    constexpr std::string_view kNgramFile = "ngram_embedding.safetensors";
+    if (!std::ranges::contains(shards, kNgramFile)) {
+      const auto file = static_cast<std::uint32_t>(shard_files.size());
+      auto f = OpenCheckpointFileIfPresent(*root / std::string(kNgramFile), file);
+      if (!f) return std::unexpected(f.error());
+      if (*f) {
+        if (shard_files.size() >= kMaxShards) {
+          return Fail(Rule::kBounds, "more shards than the reader's cap");
+        }
+        ShardFormat format = ShardFormat::kNone;
+        const auto first_skipped = skipped.size();
+        auto shard = ReadShard(**f, file, format, skipped);
+        if (!shard) return std::unexpected(shard.error());
+        if (tensors.size() + shard->size() + skipped.size() > kMaxTensors) {
+          return Fail(Rule::kBounds, "more tensors than the reader's cap", file);
+        }
+        for (std::size_t t = 0; t < shard->size(); ++t) {
+          if (index->contains((*shard)[t].name)) {
+            return Fail(Rule::kShards,
+                        "ngram_embedding.safetensors duplicates a tensor in the shard index", file,
+                        ItemKind::kTensor, t);
+          }
+        }
+        for (std::size_t t = first_skipped; t < skipped.size(); ++t) {
+          if (index->contains(skipped[t].name)) {
+            return Fail(Rule::kShards,
+                        "ngram_embedding.safetensors duplicates a skipped tensor in the index",
+                        file);
+          }
+        }
+        unindexed_sidecar_tensors = shard->size() + (skipped.size() - first_skipped);
+        std::ranges::move(*shard, std::back_inserter(tensors));
+        shard_files.push_back({.name = std::string(kNgramFile),
+                               .path = (*f)->path,
+                               .bytes = (*f)->bytes,
+                               .device = (*f)->device,
+                               .inode = (*f)->inode,
+                               .parsed = (*f)->parsed});
+      }
+    }
+  }
   // Names borrow their owning vectors only once every shard has been appended.
   for (const auto& tensor : skipped)
     if (!seen.insert(tensor.name).second)
@@ -1139,7 +1263,7 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
       }
     }
   }
-  if (index && index->size() != tensors.size() + skipped.size()) {
+  if (index && index->size() + unindexed_sidecar_tensors != tensors.size() + skipped.size()) {
     return Fail(Rule::kShards, "the shard index names a tensor no shard holds");
   }
   HfDirectory out{

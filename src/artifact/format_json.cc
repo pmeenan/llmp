@@ -107,14 +107,16 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
       if (!n) return std::unexpected(n.error());
       (key == "block_rows" ? p.block_rows : p.block_cols) = static_cast<std::uint32_t>(*n);
     } else if (key == "tensor_scale" || key == "zero_point" || key == "symmetric" ||
-               key == "half_bit" || key == "f16_activations" || key == "fp4_inputs" ||
-               key == "fp8_inputs") {
+               key == "half_bit" || key == "ring_signs" || key == "f16_activations" ||
+               key == "fp4_inputs" || key == "fp8_inputs") {
       auto flag = Flag(value);
       if (!flag) {
         return std::unexpected(flag.error());
       }
       if (key == "half_bit") {
         p.half_bit = true;
+      } else if (key == "ring_signs") {
+        p.ring_signs = true;
       } else if (key == "symmetric") {
         p.symmetric = true;
       } else if (key == "f16_activations") {
@@ -267,6 +269,10 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
   if (p.k_bits != 0) {
     key("k_bits");
     out += std::to_string(p.k_bits);
+  }
+  if (p.ring_signs) {
+    key("ring_signs");
+    out += "true";
   }
   if (p.scale != AffineScale::kNone) {
     key("scale");

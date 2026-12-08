@@ -2044,7 +2044,9 @@ TEST(MappingTest, ContainerLookupIsExactAndUnknownVariantsRefuse) {
   EXPECT_EQ(FindMapping("gemma2", "safetensors"), &mappings::Gemma2Mapping());
   EXPECT_EQ(FindMapping("gemma3_text", "safetensors"), &mappings::Gemma3Mapping());
   EXPECT_EQ(FindMapping("gemma3", "safetensors"), &mappings::Gemma3Mapping());
-  EXPECT_EQ(FindMapping("qwen4exp", "exl3"), nullptr);
+  EXPECT_EQ(FindMapping("qwen4exp", "exl3"), &mappings::Qwen38Mapping());
+  EXPECT_EQ(FindMapping("qwen4exp-mtp", "exl3"), &mappings::Qwen38MtpNativeMapping());
+  EXPECT_EQ(FindMapping("qwen4exp", "unknown-container"), nullptr);
   EXPECT_EQ(FindMapping("qwen4exp", ""), nullptr);
   EXPECT_EQ(FindMapping("qwen4exp-mtp", "gguf"), &mappings::Qwen38MtpMapping());
   EXPECT_EQ(FindMapping("qwen4exp-mtp", "safetensors"), &mappings::Qwen38MtpNativeMapping());

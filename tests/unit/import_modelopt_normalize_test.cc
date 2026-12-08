@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -12,6 +13,8 @@
 
 #include "components/step.h"
 #include "import/normalize.h"
+#include "import/readers/exl3.h"
+#include "import/readers/mlx.h"
 #include "qwen38_fixture.h"
 #include "qwen38_gguf_normalization_fixture.h"
 #include "spec/mappings/qwen38.h"
@@ -342,6 +345,138 @@ TEST(ImportModelOptNormalizeTest, Qwen4MoeArchitectureAnd128ShardPleTableNormali
   ASSERT_TRUE(gguf_plan) << gguf_plan.error().ToString();
   ASSERT_EQ(gguf_plan->spec().stages.size(), 1U);
   EXPECT_EQ(gguf_plan->spec().stages[0].layers.size(), 48U);
+}
+
+TEST(ImportModelOptNormalizeTest, Qwen4MoeMlx128ShardAffinePleAndRealCheckpoints) {
+  // Synthetic 128-shard affine PLE (U32 codes + BF16 scales + BF16 biases,
+  // 4-bit group 64) streaming into one paged/resident row table without widening.
+  {
+    Checkpoint source;
+    source.container = "mlx";
+    source.architecture = "qwen4_moe";
+    source.quantization = "mlx affine";
+    source.files.push_back({.name = "model-00001-of-00007.safetensors", .bytes = 1ULL << 30U});
+
+    constexpr std::uint32_t kShards = 128;
+    constexpr std::uint64_t kRowsPerShard = 8;
+    constexpr std::uint64_t kWidth = 128;
+    const format::TensorFormat shard_fmt{
+        .encoding = Encoding::kAffine,
+        .params = {.bits = 4, .group = 64, .scale = format::AffineScale::kBF16},
+        .layout = format::Layout::kSplit,
+        .shape = {.ne = {kWidth, kRowsPerShard, 1, 1}, .rank = 2}};
+    const auto shard_parts = format::PartsOf(shard_fmt);
+    ASSERT_TRUE(shard_parts);
+    const std::uint64_t code_bytes = shard_parts->Find(PartRole::kCodes)->bytes;
+    const std::uint64_t scale_bytes = shard_parts->Find(PartRole::kBlockScales)->bytes;
+    const std::uint64_t bias_bytes = shard_parts->Find(PartRole::kBiases)->bytes;
+    std::uint64_t off = 0;
+    PartAssembly codes_part{.part = PartRole::kCodes, .kind = PartAssemblyKind::kRows};
+    PartAssembly scales_part{.part = PartRole::kBlockScales, .kind = PartAssemblyKind::kRows};
+    PartAssembly biases_part{.part = PartRole::kBiases, .kind = PartAssemblyKind::kRows};
+    for (std::uint32_t s = 0; s < kShards; ++s) {
+      const std::string base =
+          "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards." +
+          std::to_string(s);
+      codes_part.sources.push_back(static_cast<std::uint32_t>(source.tensors.size()));
+      source.tensors.push_back({.name = base + ".weight",
+                                .format = shard_fmt,
+                                .part = PartRole::kCodes,
+                                .extent = {.file = 0, .offset = off, .bytes = code_bytes},
+                                .dtype = "U32",
+                                .dims = {kRowsPerShard, kWidth / 8}});
+      off += code_bytes;
+      scales_part.sources.push_back(static_cast<std::uint32_t>(source.tensors.size()));
+      source.tensors.push_back({.name = base + ".scales",
+                                .format = shard_fmt,
+                                .part = PartRole::kBlockScales,
+                                .extent = {.file = 0, .offset = off, .bytes = scale_bytes},
+                                .dtype = "BF16",
+                                .dims = {kRowsPerShard, kWidth / 64}});
+      off += scale_bytes;
+      biases_part.sources.push_back(static_cast<std::uint32_t>(source.tensors.size()));
+      source.tensors.push_back({.name = base + ".biases",
+                                .format = shard_fmt,
+                                .part = PartRole::kBiases,
+                                .extent = {.file = 0, .offset = off, .bytes = bias_bytes},
+                                .dtype = "BF16",
+                                .dims = {kRowsPerShard, kWidth / 64}});
+      off += bias_bytes;
+    }
+    TensorAssembly out{.name = "per_layer_token_embd.weight", .format = shard_fmt};
+    out.format.shape.ne[1] = kShards * kRowsPerShard;
+    out.parts.push_back(std::move(codes_part));
+    out.parts.push_back(std::move(scales_part));
+    out.parts.push_back(std::move(biases_part));
+    std::vector<TensorAssembly> outputs;
+    outputs.push_back(std::move(out));
+    auto bound = IndexedPartPlan::Bound(source, outputs);
+    ASSERT_TRUE(bound) << bound.error().ToString();
+    std::vector<SourceDisposition> disp(source.tensors.size(),
+                                        {.kind = SourceDispositionKind::kRouted, .rule = 0});
+    auto plan = IndexedPartPlan::Make(std::move(source), outputs, disp, *bound);
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    EXPECT_EQ(plan->outputs().size(), 1U);
+    EXPECT_EQ(plan->outputs()[0].format.shape.ne[1], kShards * kRowsPerShard);
+    EXPECT_EQ(plan->members().size(), kShards * 3U);
+  }
+
+  // Real archived MLX-4bit checkpoint (main + MTP) when NAS is mounted.
+  const std::filesystem::path mlx_dir =
+      "/mnt/llm/checkpoints/hf/unsloth/"
+      "Qwen4-35B-A3B-MLX-4bit@ee9d210744422f9c29214c69ad16ac2f13e0b115";
+  if (std::filesystem::is_directory(mlx_dir)) {
+    auto cp = ReadMlx(mlx_dir);
+    ASSERT_TRUE(cp) << cp.error().ToString();
+    auto main_bound = NormalizationBound(*cp);
+    ASSERT_TRUE(main_bound) << main_bound.error().ToString();
+    auto main_plan =
+        Normalize(*cp, NormalizationLimits{.metadata_bytes = main_bound->metadata_bytes,
+                                           .work_units = main_bound->work_units});
+    ASSERT_TRUE(main_plan) << main_plan.error().ToString();
+    NormalizationTarget target{.mapping = &spec::mappings::Qwen38Mapping(),
+                               .model = main_plan->spec(),
+                               .source = main_plan->canonical()};
+    auto mtp_bound = NormalizationBound(*cp, {.component = "mtp"});
+    ASSERT_TRUE(mtp_bound) << mtp_bound.error().ToString();
+    auto mtp_plan =
+        Normalize(*cp,
+                  NormalizationLimits{.metadata_bytes = mtp_bound->metadata_bytes,
+                                      .work_units = mtp_bound->work_units},
+                  &target, {.component = "mtp"});
+    EXPECT_TRUE(mtp_plan) << mtp_plan.error().ToString();
+  }
+
+  // Real archived EXL3 checkpoints (4.17, 6.08, 2.65 bpw; main + MTP) when NAS is mounted.
+  for (const std::string_view dir_name : {
+           "Qwen4-35B-A3B-exl3@e13beea67ce3420aa976c3d07274380700071ae0",
+           "Qwen4-35B-A3B-exl3@93fb81c53567fcd19ccbabcc874f9e17ec6e7602",
+           "Qwen4-35B-A3B-exl3@dde56d7540f721f9519168559ded9a2ac2c9406e",
+       }) {
+    const std::filesystem::path exl3_dir =
+        std::filesystem::path("/mnt/llm/checkpoints/hf/turboderp") / dir_name;
+    if (!std::filesystem::is_directory(exl3_dir)) continue;
+    SCOPED_TRACE(std::string(dir_name));
+    auto cp = ReadExl3(exl3_dir);
+    ASSERT_TRUE(cp) << cp.error().ToString();
+    auto main_bound = NormalizationBound(*cp);
+    ASSERT_TRUE(main_bound) << main_bound.error().ToString();
+    auto main_plan =
+        Normalize(*cp, NormalizationLimits{.metadata_bytes = main_bound->metadata_bytes,
+                                           .work_units = main_bound->work_units});
+    ASSERT_TRUE(main_plan) << main_plan.error().ToString();
+    NormalizationTarget target{.mapping = &spec::mappings::Qwen38Mapping(),
+                               .model = main_plan->spec(),
+                               .source = main_plan->canonical()};
+    auto mtp_bound = NormalizationBound(*cp, {.component = "mtp"});
+    ASSERT_TRUE(mtp_bound) << mtp_bound.error().ToString();
+    auto mtp_plan =
+        Normalize(*cp,
+                  NormalizationLimits{.metadata_bytes = mtp_bound->metadata_bytes,
+                                      .work_units = mtp_bound->work_units},
+                  &target, {.component = "mtp"});
+    EXPECT_TRUE(mtp_plan) << mtp_plan.error().ToString();
+  }
 }
 }  // namespace
 }  // namespace llmp::import

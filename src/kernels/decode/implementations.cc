@@ -68,14 +68,14 @@ constexpr std::array<Encoding, kDecoderCount> kEncodings = {
     Encoding::kNvfp4, Encoding::kNvfp4,  Encoding::kMxfp8, Encoding::kMxfp8, Encoding::kMxfp4,
     Encoding::kMxfp4, Encoding::kAffine, Encoding::kQ1_0,  Encoding::kIQ1_M, Encoding::kFp8Scaled,
     Encoding::kTQ1_0, Encoding::kTQ2_0,  Encoding::kQ8_1,  Encoding::kQ8_K,  Encoding::kPq2_0,
-    Encoding::kAffine};
+    Encoding::kAffine, Encoding::kExl3Trellis};
 constexpr std::array<Layout, kDecoderCount> kLayouts = {
     Layout::kDense,        Layout::kDense,          Layout::kGgmlBlocks,      Layout::kSplit,
     Layout::kScaleAtoms,   Layout::kRowInterleaved, Layout::kGgmlNvfp4Blocks, Layout::kSplit,
     Layout::kScaleAtoms,   Layout::kSplit,          Layout::kScaleAtoms,      Layout::kSplit,
     Layout::kGgmlBlocks,   Layout::kGgmlBlocks,     Layout::kSplit,           Layout::kGgmlBlocks,
     Layout::kGgmlBlocks,   Layout::kGgmlBlocks,     Layout::kGgmlBlocks,      Layout::kGgmlBlocks,
-    Layout::kPermutedSplit};
+    Layout::kPermutedSplit, Layout::kSplit};
 constexpr std::array<Encoding, 1> kF32 = {Encoding::kF32};
 constexpr std::array<Encoding, 2> kF32OrBf16 = {Encoding::kF32, Encoding::kBF16};
 constexpr std::array<Encoding, 1> kU8 = {Encoding::kU8};
@@ -1810,6 +1810,7 @@ const std::vector<Declared>& Table() {
     for (std::size_t i = 0; i < kDecoderCount; ++i) {
       const auto id = static_cast<DecoderId>(i);
       for (std::size_t j = 0; j < static_cast<std::size_t>(Template::kCount); ++j) {
+        if (id == DecoderId::kExl3Ring && static_cast<Template>(j) != Template::kRows) continue;
         if (static_cast<Template>(j) == Template::kMatrix && !DecoderHasMma(id)) continue;
         // Q35PF: GGML's block_nvfp4 too; F9b-SPEED: Q1_0 and PQ2_0 (BF16);
         // NB-Bolt-74B-SPEED: split NVFP4 (W4A16_NVFP4, BF16 with tensor scale);

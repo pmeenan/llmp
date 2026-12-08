@@ -229,6 +229,73 @@ void AffineRow(const TensorFormat& f, const Parts& p, std::uint64_t r, float* y)
   }
 }
 
+// EXL3 mul1 codebook (bit-exact with exllamav3 ngram_codec.py mul1_codebook).
+float Exl3Mul1Codebook(std::uint16_t state) {
+  const std::uint32_t prod = static_cast<std::uint32_t>(state) * 0x83DCD12DU;
+  const std::uint32_t bsum = (prod & 255U) + ((prod >> 8U) & 255U) + ((prod >> 16U) & 255U) +
+                             ((prod >> 24U) & 255U);
+  const float h = static_cast<float>(1024U + bsum);
+  const float k_inv = F16ToF32(0x1eeeU);
+  const float k_bias = F16ToF32(0xc931U);
+  return F16ToF32(F32ToF16((h * k_inv) + k_bias));
+}
+
+void Exl3RingRow(const TensorFormat& f, const Parts& p, std::uint64_t r, float* y) {
+  const std::uint32_t group = f.params.group;
+  const std::uint32_t k_bits = f.params.k_bits;
+  const std::uint64_t k = f.shape.ne[0];
+  const std::uint64_t groups = k / group;
+  const std::uint32_t stream_words = (group * k_bits) / 16U;
+  const std::uint32_t words_per_group = 1U + stream_words;
+  const std::uint64_t row_bytes = groups * words_per_group * 2ULL;
+  const Bytes row = p.codes.subspan(r * row_bytes, row_bytes);
+  const std::uint32_t mask = (1U << k_bits) - 1U;
+  std::array<std::uint16_t, 1024> syms{};
+  std::array<float, 1024> buf{};
+  for (std::uint64_t g = 0; g < groups; ++g) {
+    const Bytes grp = row.subspan(g * words_per_group * 2ULL, words_per_group * 2ULL);
+    const float scale = F16ToF32(Load<std::uint16_t>(grp, 0));
+    for (std::uint32_t i = 0; i < group; ++i) {
+      const std::uint32_t bit = i * k_bits;
+      const std::uint32_t w0 = bit >> 4U;
+      const std::uint32_t w1 = (w0 + 1U) % stream_words;
+      const std::uint32_t lo = Load<std::uint16_t>(grp, 2ULL * (1U + w0));
+      const std::uint32_t hi = Load<std::uint16_t>(grp, 2ULL * (1U + w1));
+      const std::uint32_t window = lo | (hi << 16U);
+      syms[i] = static_cast<std::uint16_t>((window >> (bit & 15U)) & mask);
+    }
+    for (std::uint32_t i = 0; i < group; ++i) {
+      std::uint32_t state = 0;
+      for (std::uint32_t j = 0; j * k_bits < 16U; ++j) {
+        const std::uint32_t idx = (i + group - (j % group)) % group;
+        state |= static_cast<std::uint32_t>(syms[idx]) << (j * k_bits);
+      }
+      buf[i] = Exl3Mul1Codebook(static_cast<std::uint16_t>(state & 0xFFFFU)) * scale;
+    }
+    if (f.params.ring_signs) {
+      for (std::uint32_t h = 1; h < group; h <<= 1U) {
+        for (std::uint32_t base = 0; base < group; base += 2U * h) {
+          for (std::uint32_t j = 0; j < h; ++j) {
+            const float a = buf[base + j];
+            const float b = buf[base + j + h];
+            buf[base + j] = a + b;
+            buf[base + j + h] = a - b;
+          }
+        }
+      }
+      const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(group));
+      for (std::uint32_t i = 0; i < group; ++i) {
+        const float sgn = F16ToF32(Load<std::uint16_t>(p.input_signs, 2ULL * ((g * group) + i)));
+        y[(g * group) + i] = buf[i] * inv_sqrt * sgn;
+      }
+    } else {
+      for (std::uint32_t i = 0; i < group; ++i) {
+        y[(g * group) + i] = buf[i];
+      }
+    }
+  }
+}
+
 std::expected<void, DecodeError> DecodeRow(const TensorFormat& f, const Parts& p, std::uint64_t r,
                                            float* y) {
   const format::EncodingInfo& info = format::Info(f.encoding);
@@ -322,6 +389,10 @@ std::expected<void, DecodeError> DecodeRow(const TensorFormat& f, const Parts& p
     case Layout::kScaleAtoms: {
       if (f.encoding == Encoding::kAffine) {
         AffineRow(f, p, r, y);
+        return {};
+      }
+      if (f.encoding == Encoding::kExl3Trellis) {
+        Exl3RingRow(f, p, r, y);
         return {};
       }
       if (f.encoding == Encoding::kFp8Scaled) {
@@ -624,7 +695,8 @@ bool CanDecodeOnCpu(const format::TensorFormat& format) {
     case Layout::kSplit:
     case Layout::kRowInterleaved:
     case Layout::kScaleAtoms:
-      if (format.encoding == Encoding::kAffine || format.encoding == Encoding::kFp8Scaled) {
+      if (format.encoding == Encoding::kAffine || format.encoding == Encoding::kFp8Scaled ||
+          (format.layout == Layout::kSplit && format.encoding == Encoding::kExl3Trellis)) {
         return true;
       }
       return format.encoding == Encoding::kNvfp4 || format.encoding == Encoding::kMxfp4 ||

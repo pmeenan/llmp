@@ -399,6 +399,9 @@ constexpr std::array kNativeFolds = {
     FoldRule{.fold = "norm.plus_one", .container = "mlx"},
     FoldRule{.fold = "ssm.a_neg_exp", .container = "mlx", .imported = true},
     FoldRule{.fold = "gdn.value_heads_tiled", .container = "mlx", .imported = true},
+    FoldRule{.fold = "norm.plus_one", .container = "exl3", .imported = true},
+    FoldRule{.fold = "ssm.a_neg_exp", .container = "exl3", .imported = true},
+    FoldRule{.fold = "gdn.value_heads_tiled", .container = "exl3", .imported = true},
 };
 
 constexpr Mapping kMapping{
@@ -545,6 +548,10 @@ constexpr std::array kNativeTensorExtras{
     Biases("output.weight_bias", "output", "weight"),
     Scales("per_layer_token_embd.weight_scale", "ngram", "table"),
     Biases("per_layer_token_embd.weight_bias", "ngram", "table"),
+    TensorRule{.pattern = "per_layer_token_embd.head_bias",
+               .slot = "ngram",
+               .role = "head_bias",
+               .optional = true},
     ExpertScales("blk.{layer}.ffn_gate_exps.weight_scale", "gate_experts"),
     ExpertScales("blk.{layer}.ffn_up_exps.weight_scale", "up_experts"),
     ExpertScales("blk.{layer}.ffn_down_exps.weight_scale", "down_experts"),
@@ -553,7 +560,18 @@ constexpr std::array kNativeTensorExtras{
     ExpertBiases("blk.{layer}.ffn_down_exps.weight_bias", "down_experts"),
 };
 constexpr auto kNativeTensors = Overlay<kTensors, kNativeTensorEdits, kNativeTensorExtras>();
-static_assert(kNativeTensors.size() == kTensors.size() + 10);
+static_assert(kNativeTensors.size() == kTensors.size() + 11);
+constexpr bool TrellisTensor(const TensorRule& r) {
+  return r.part == PartRole::kData || r.part == PartRole::kCodes;
+}
+constexpr auto kTrellisTensors = [] {
+  std::array<TensorRule, std::ranges::count_if(kNativeTensors, TrellisTensor)> out{};
+  std::size_t n = 0;
+  for (const auto& rule : kNativeTensors) {
+    if (TrellisTensor(rule)) out[n++] = rule;
+  }
+  return out;
+}();
 
 // The native form of the block's parameters (the target's and its
 // drafter's): the experts' stacking a fact of their tensors, every epsilon
@@ -626,10 +644,12 @@ constexpr auto kNativeParamExtras = Concat(
     kNativeRequirements,
     std::array{
         FromKey("ngram", "declared_width", "ple.embed_dim", kInt, Transform::kNone, {}, true),
+        FromTensor("ngram", "head_bias", "per_layer_token_embd.head_bias"),
+        Flag("ngram", "head_bias", false),
         FromKey("ple", "input_width", "ple.embed_dim", kInt, Transform::kNone, {}, true)},
     kNativeCausal);
 constexpr auto kNativeParams = Overlay<kParams, kNativeParamEdits, kNativeParamExtras>();
-static_assert(kNativeParams.size() == kParams.size() + 23);
+static_assert(kNativeParams.size() == kParams.size() + 25);
 // The native import's fast forms. Routed experts whose checkpoint
 // quantized their activations too (kActivationScales: W4A4) take the
 // converted form's (kPolicies[0]): its moe_experts runs a block-scaled
@@ -666,18 +686,30 @@ constexpr std::array kNativeSemanticTensors = {
     SemanticTensorRule{.tensor = "model.layers.{layer}.ple.ple_embedding.layer_multipliers",
                        .key = "ple.layer_multipliers",
                        .size = 0},
+    SemanticTensorRule{
+        .tensor = "model.layers.{layer}.ple.ple_embedding.ngram_embedding.layer_multipliers",
+        .key = "ple.layer_multipliers",
+        .size = 0},
     SemanticTensorRule{.tensor = "model.layers.{layer}.self_attn.ple_embed.layer_multipliers",
                        .key = "ple.layer_multipliers",
                        .size = 0},
     SemanticTensorRule{.tensor = "model.layers.{layer}.ple.ple_embedding.ngram_heads_offsets",
                        .key = "ple.head_offsets",
                        .size = 0},
+    SemanticTensorRule{
+        .tensor = "model.layers.{layer}.ple.ple_embedding.ngram_embedding.head_offsets",
+        .key = "ple.head_offsets",
+        .size = 0},
     SemanticTensorRule{.tensor = "model.layers.{layer}.self_attn.ple_embed.head_offsets",
                        .key = "ple.head_offsets",
                        .size = 0},
     SemanticTensorRule{.tensor = "model.layers.{layer}.ple.ple_embedding.ngram_heads_vocab_sizes",
                        .key = "ple.head_vocab_sizes",
                        .size = 0},
+    SemanticTensorRule{
+        .tensor = "model.layers.{layer}.ple.ple_embedding.ngram_embedding.head_vocab_sizes",
+        .key = "ple.head_vocab_sizes",
+        .size = 0},
     SemanticTensorRule{.tensor = "model.layers.{layer}.self_attn.ple_embed.head_vocab_sizes",
                        .key = "ple.head_vocab_sizes",
                        .size = 0},
@@ -779,6 +811,10 @@ constexpr auto kNativeTensorAliases = Aliases(
     TensorAlias{"model.layers.{layer}.ple.norm_query.weight", "blk.{layer}.ple_norm_query.weight"},
     TensorAlias{"model.layers.1.ple.ple_embedding.ngram_embedding.shard_{shard}.weight",
                 "per_layer_token_embd.weight"},
+    TensorAlias{"model.layers.1.ple.ple_embedding.ngram_embedding.shards.{shard}.weight",
+                "per_layer_token_embd.weight"},
+    TensorAlias{"model.layers.1.ple.ple_embedding.ngram_embedding.head_bias",
+                "per_layer_token_embd.head_bias"},
     TensorAlias{"model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale",
                 "per_layer_token_embd.weight_scale"},
     TensorAlias{"model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale_2",
@@ -798,6 +834,17 @@ constexpr auto kNativeTensorAliases = Aliases(
                 "per_layer_token_embd.weight_scale"},
     TensorAlias{"model.layers.1.self_attn.ple_embed.weight_scale_2",
                 "per_layer_token_embd.weight_scale_2"});
+constexpr bool TrellisAlias(const TensorAlias& a) {
+  return !a.canonical.ends_with(".weight_scale") && !a.canonical.ends_with(".weight_scale_2");
+}
+constexpr auto kTrellisTensorAliases = [] {
+  std::array<TensorAlias, std::ranges::count_if(kNativeTensorAliases, TrellisAlias)> out{};
+  std::size_t n = 0;
+  for (const auto& a : kNativeTensorAliases) {
+    if (TrellisAlias(a)) out[n++] = a;
+  }
+  return out;
+}();
 
 // ------------------------------------------------------------ qwen4exp-mtp
 
@@ -1036,6 +1083,16 @@ constexpr auto kMtpNativeTensorExtras =
 constexpr auto kMtpNativeTensors =
     Overlay<kMtpTensors, kMtpNativeTensorEdits, kMtpNativeTensorExtras>();
 static_assert(kMtpNativeTensors.size() == kMtpTensors.size() + 51);
+constexpr auto kMtpTrellisTensors = [] {
+  std::array<TensorRule, std::ranges::count_if(kMtpNativeTensors, TrellisTensor)> out{};
+  std::size_t n = 0;
+  for (auto rule : kMtpNativeTensors) {
+    if (!TrellisTensor(rule)) continue;
+    if (rule.target) rule.any_part = true;
+    out[n++] = rule;
+  }
+  return out;
+}();
 // Its parameters: the block's native form (kNativeBlockEdits), its norms
 // zero-centered as the checkpoint holds them unless the importer stored
 // 1 + w in F32 (norm.plus_one, as the converted drafter's), and its config's
@@ -1200,8 +1257,6 @@ constexpr std::array kQwen38MtpNativeAuxiliary = {
     AuxiliaryNamespace{"video_token_id", "multimodal video token id"},
     AuxiliaryNamespace{"vision_start_token_id", "multimodal vision start token id"},
     AuxiliaryNamespace{"vision_end_token_id", "multimodal vision end token id"},
-    AuxiliaryNamespace{"output_router_logits", "training router auxiliary output flag"},
-    AuxiliaryNamespace{"router_aux_loss_coef", "training router auxiliary loss weight"},
 };
 constexpr std::array<std::string_view, 3> kMtpNativeNulls{
     "bos_token_id",
@@ -1380,10 +1435,12 @@ constexpr SourceDialect NativeTargetDialect(std::string_view architecture,
           .explicit_layer_rules = true,
           .complete_params = true,
           .params = kNativeParams,
-          .tensors = kNativeTensors,
+          .tensors = (container == "exl3") ? std::span<const TensorRule>(kTrellisTensors)
+                                           : std::span<const TensorRule>(kNativeTensors),
           .slots = kNativeSlotSourceOverrides,
           .folds = kNativeFolds,
-          .tensor_aliases = kNativeTensorAliases,
+          .tensor_aliases = (container == "exl3") ? std::span<const TensorAlias>(kTrellisTensorAliases)
+                                                  : std::span<const TensorAlias>(kNativeTensorAliases),
           .key_aliases = kNativeKeyAliases,
           .auxiliary = kQwen38TargetNativeAuxiliary,
           .requirements = kQwen38NativeRequirements,
@@ -1398,22 +1455,27 @@ constexpr SourceDialect NativeTargetDialect(std::string_view architecture,
           .explicit_source_semantics = true,
           .semantic_tensors = kNativeSemanticTensors};
 }
-constexpr std::array<SourceDialect, 11> kTargetDialects = {
+constexpr std::array<SourceDialect, 16> kTargetDialects = {
     kGgufTargetDialect,
     NativeTargetDialect("qwen3_8_flash_next", "safetensors"),
     NativeTargetDialect("qwen3_8_flash_next", "mlx"),
+    NativeTargetDialect("qwen3_8_flash_next", "exl3"),
     NativeTargetDialect("qwen4_exp", "safetensors"),
     NativeTargetDialect("qwen4_exp", "mlx"),
+    NativeTargetDialect("qwen4_exp", "exl3"),
     NativeTargetDialect("qwen4_moe", "safetensors"),
     NativeTargetDialect("qwen4_moe", "mlx"),
+    NativeTargetDialect("qwen4_moe", "exl3"),
     NativeTargetDialect("qwen4_moe_text", "safetensors"),
     NativeTargetDialect("qwen4_moe_text", "mlx"),
+    NativeTargetDialect("qwen4_moe_text", "exl3"),
     NativeTargetDialect("qwen4exp", "safetensors"),
-    NativeTargetDialect("qwen4exp", "mlx")};
+    NativeTargetDialect("qwen4exp", "mlx"),
+    NativeTargetDialect("qwen4exp", "exl3")};
 constexpr auto kQwenAllTensors = WithNewIdentities<kTensors, kNativeTensors>();
 constexpr auto kQwenAllParams = WithNewIdentities<kParams, kNativeParams>();
-constexpr std::array<std::string_view, 3> kQwenContainers{"gguf", "safetensors", "mlx"};
-constexpr std::array<std::string_view, 3> kMtpContainers{"gguf", "safetensors", "mlx"};
+constexpr std::array<std::string_view, 4> kQwenContainers{"gguf", "safetensors", "mlx", "exl3"};
+constexpr std::array<std::string_view, 4> kMtpContainers{"gguf", "safetensors", "mlx", "exl3"};
 constexpr Mapping kQwenCanonicalMapping = [] {
   auto mapping = kMapping;
   mapping.source_architectures = kNativeSourceArchitectures;
@@ -1561,7 +1623,8 @@ constexpr SourceDialect NativeMtpDialect(std::string_view architecture,
           .explicit_layer_rules = true,
           .complete_params = true,
           .params = kMtpNativeParams,
-          .tensors = kMtpNativeTensors,
+          .tensors = (container == "exl3") ? std::span<const TensorRule>(kMtpTrellisTensors)
+                                           : std::span<const TensorRule>(kMtpNativeTensors),
           .folds = kNativeFolds,
           .tensor_aliases = kMtpNativeTensorAliases,
           .key_aliases = kMtpNativeKeyAliases,
@@ -1576,17 +1639,22 @@ constexpr SourceDialect NativeMtpDialect(std::string_view architecture,
           .explicit_source_semantics = true,
           .draft_values = kMtpValues};
 }
-constexpr std::array<SourceDialect, 12> kMtpDialects = {
+constexpr std::array<SourceDialect, 17> kMtpDialects = {
     NativeMtpDialect("qwen3_8_flash_next", "safetensors"),
     NativeMtpDialect("qwen3_8_flash_next", "mlx"),
+    NativeMtpDialect("qwen3_8_flash_next", "exl3"),
     NativeMtpDialect("qwen4_exp", "safetensors"),
     NativeMtpDialect("qwen4_exp", "mlx"),
+    NativeMtpDialect("qwen4_exp", "exl3"),
     NativeMtpDialect("qwen4_moe", "safetensors"),
     NativeMtpDialect("qwen4_moe", "mlx"),
+    NativeMtpDialect("qwen4_moe", "exl3"),
     NativeMtpDialect("qwen4_moe_text", "safetensors"),
     NativeMtpDialect("qwen4_moe_text", "mlx"),
+    NativeMtpDialect("qwen4_moe_text", "exl3"),
     NativeMtpDialect("qwen4exp-mtp", "safetensors"),
     NativeMtpDialect("qwen4exp-mtp", "mlx"),
+    NativeMtpDialect("qwen4exp-mtp", "exl3"),
     GgufMtpDialect("qwen4exp"),
     GgufMtpDialect("qwen4exp-mtp")};
 constexpr auto kMtpTensorsWithNative = WithNewIdentities<kMtpTensors, kMtpNativeTensors>();

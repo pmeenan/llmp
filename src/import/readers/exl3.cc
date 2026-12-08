@@ -62,7 +62,7 @@ std::uint64_t Elements(const Tensor& t) {
 bool EmptyPart(std::span<const SkippedTensor> skipped) {
   return std::ranges::any_of(skipped, [](const SkippedTensor& t) {
     return std::ranges::any_of(
-        std::array<std::string_view, 5>{".trellis", ".suh", ".svh", ".mcg", ".mul1"},
+        std::array<std::string_view, 6>{".trellis", ".suh", ".svh", ".mcg", ".mul1", ".signs"},
         [&](std::string_view suffix) { return t.name.ends_with(suffix); });
   });
 }
@@ -113,6 +113,95 @@ std::expected<void, Error> Apply(std::vector<Tensor>& tensors,
       return RefuseTensor(rule, reason, trellis, i);
     };
     const std::string module(name.substr(0, name.size() - kTrellis.size()));
+    // 2-D ring-trellis tables: token embeddings (`.trellis` + `.signs`) and
+    // hashed n-gram shards (`...shard_<n>.trellis` with sibling `.head_bias`).
+    if (trellis.dtype == "I16" && trellis.dims.size() == 2) {
+      const std::uint64_t rows = trellis.dims[0];
+      const std::uint64_t words = trellis.dims[1];
+      if (const auto signs_idx = find(module + ".signs")) {
+        const Tensor& signs = tensors[*signs_idx];
+        if (signs.dtype != "F16" || signs.dims.size() != 2 || signs.dims[0] == 0 ||
+            signs.dims[1] < 16 || signs.dims[1] > 1024 || words % signs.dims[0] != 0) {
+          return refuse(Rule::kQuantization,
+                        "an EXL3 ring-trellis embedding whose signs shape disagrees");
+        }
+        const std::uint64_t groups = signs.dims[0];
+        const std::uint64_t group = signs.dims[1];
+        const std::uint64_t words_per_group = words / groups;
+        if (words_per_group <= 1 || ((words_per_group - 1) * 16) % group != 0) {
+          return refuse(Rule::kQuantization,
+                        "an EXL3 ring-trellis embedding with an invalid bits-per-weight rate");
+        }
+        const std::uint64_t k_bits = ((words_per_group - 1) * 16) / group;
+        if (k_bits < 1 || k_bits > 8) {
+          return refuse(Rule::kUnsupported,
+                        "an EXL3 ring-trellis rate other than 1 to 8 bits a weight");
+        }
+        format::TensorFormat f{.encoding = Encoding::kExl3Trellis,
+                               .params = {.k_bits = static_cast<std::uint8_t>(k_bits),
+                                          .codebook = Codebook::kMul1,
+                                          .group = static_cast<std::uint32_t>(group),
+                                          .ring_signs = true},
+                               .layout = format::Layout::kSplit,
+                               .shape = {.ne = {groups * group, rows, 1, 1}, .rank = 2}};
+        const auto parts = format::PartsOf(f);
+        if (!parts || parts->Find(PartRole::kCodes)->bytes != trellis.extent.bytes ||
+            parts->Find(PartRole::kInputSigns)->bytes != signs.extent.bytes) {
+          return refuse(Rule::kQuantization,
+                        "an EXL3 ring-trellis embedding's parts do not match its format");
+        }
+        tensors[i].format = f;
+        tensors[i].part = PartRole::kCodes;
+        tensors[i].experts = false;
+        tensors[*signs_idx].format = f;
+        tensors[*signs_idx].part = PartRole::kInputSigns;
+        tensors[*signs_idx].experts = false;
+        continue;
+      }
+      // N-gram shard ring trellis: `<prefix>.shard_<digits>.trellis`.
+      const auto dot_shard = module.rfind(".shard_");
+      if (dot_shard != std::string::npos && dot_shard + 7 < module.size()) {
+        const std::string_view digits(module.data() + dot_shard + 7,
+                                      module.size() - (dot_shard + 7));
+        const bool all_digits = std::ranges::all_of(
+            digits, [](char c) { return c >= '0' && c <= '9'; });
+        if (all_digits) {
+          const std::string prefix = module.substr(0, dot_shard);
+          const auto bias_idx = find(prefix + ".head_bias");
+          if (!bias_idx || tensors[*bias_idx].dims.size() != 2 || tensors[*bias_idx].dims[1] < 16 ||
+              tensors[*bias_idx].dims[1] > 1024) {
+            return refuse(Rule::kQuantization,
+                          "an EXL3 n-gram ring-trellis shard without a valid head_bias");
+          }
+          const std::uint64_t group = tensors[*bias_idx].dims[1];
+          if (words <= 1 || ((words - 1) * 16) % group != 0) {
+            return refuse(Rule::kQuantization,
+                          "an EXL3 n-gram ring-trellis shard with an invalid bits-per-weight rate");
+          }
+          const std::uint64_t k_bits = ((words - 1) * 16) / group;
+          if (k_bits < 1 || k_bits > 8) {
+            return refuse(Rule::kUnsupported,
+                          "an EXL3 n-gram ring-trellis rate other than 1 to 8 bits a weight");
+          }
+          format::TensorFormat f{.encoding = Encoding::kExl3Trellis,
+                                 .params = {.k_bits = static_cast<std::uint8_t>(k_bits),
+                                            .codebook = Codebook::kMul1,
+                                            .group = static_cast<std::uint32_t>(group),
+                                            .ring_signs = false},
+                                 .layout = format::Layout::kSplit,
+                                 .shape = {.ne = {group, rows, 1, 1}, .rank = 2}};
+          const auto parts = format::PartsOf(f);
+          if (!parts || parts->Find(PartRole::kCodes)->bytes != trellis.extent.bytes) {
+            return refuse(Rule::kQuantization,
+                          "an EXL3 n-gram ring-trellis shard's bytes do not match its format");
+          }
+          tensors[i].format = f;
+          tensors[i].part = PartRole::kCodes;
+          tensors[i].experts = false;
+          continue;
+        }
+      }
+    }
     if (trellis.dtype != "I16" || trellis.dims.size() != 3) {
       return refuse(Rule::kQuantization, "an EXL3 trellis that is not I16 of three dimensions");
     }

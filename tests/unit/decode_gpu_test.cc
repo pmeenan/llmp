@@ -111,6 +111,7 @@ constexpr std::uint64_t kOutputs = kN - 9;
 
 std::uint64_t KFor(DecoderId id) {
   if (id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted) return 256 + 32;
+  if (id == DecoderId::kExl3Ring) return 256;
   return 256 + decode::DecoderKMultiple(id);
 }
 
@@ -204,6 +205,11 @@ HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint6
     f.params.block_rows = block_rows;
     f.params.block_cols = block_cols;
     f.stacked = stacked;
+  } else if (f.encoding == Encoding::kExl3Trellis && f.layout == Layout::kSplit) {
+    f.params.k_bits = 6;
+    f.params.codebook = format::Codebook::kMul1;
+    f.params.group = 64;
+    f.params.ring_signs = true;
   }
   const format::PartList extents = format::PartsOf(f).value();
   for (const format::PartExtent& e : extents.parts()) {
@@ -264,10 +270,21 @@ HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint6
         }
         break;
       case PartRole::kCodes:
-        for (std::byte& b : bytes) {
-          b = (f.encoding == Encoding::kMxfp8 || f.encoding == Encoding::kFp8Scaled)
-                  ? B(CodeE4m3(rng))
-                  : B(static_cast<std::uint8_t>(rng()));
+        if (f.encoding == Encoding::kExl3Trellis && f.layout == Layout::kSplit) {
+          for (std::byte& b : bytes) b = B(static_cast<std::uint8_t>(rng()));
+          const std::uint64_t words_per_group =
+              1ULL + ((static_cast<std::uint64_t>(f.params.group) * f.params.k_bits) / 16ULL);
+          const std::uint64_t group_bytes = words_per_group * 2ULL;
+          for (std::size_t off = 0; off < bytes.size(); off += group_bytes) {
+            const std::uint16_t scale = static_cast<std::uint16_t>(0x3400U + (rng() % 0x0800U));
+            std::memcpy(bytes.data() + off, &scale, 2);
+          }
+        } else {
+          for (std::byte& b : bytes) {
+            b = (f.encoding == Encoding::kMxfp8 || f.encoding == Encoding::kFp8Scaled)
+                    ? B(CodeE4m3(rng))
+                    : B(static_cast<std::uint8_t>(rng()));
+          }
         }
         break;
       case PartRole::kBlockScales:
@@ -308,6 +325,12 @@ HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint6
         }
         break;
       }
+      case PartRole::kInputSigns:
+        for (std::size_t i = 0; i < bytes.size(); i += 2) {
+          const std::uint16_t sgn = (rng() & 1U) != 0 ? 0xBC00U : 0x3C00U;
+          std::memcpy(bytes.data() + i, &sgn, 2);
+        }
+        break;
       case PartRole::kTensorScale: {
         std::uniform_real_distribution<float> dist(0.5f, 2.0f);
         for (std::size_t i = 0; i < bytes.size(); i += 4) {
@@ -481,6 +504,7 @@ class DecodeGpuTest : public ::testing::Test {
 
 TEST_F(DecodeGpuTest, VectorAndMatrixProductsOfEveryDecoder) {
   for (const DecoderId id : kDecoders) {
+    if (id == DecoderId::kExl3Ring) continue;
     const std::uint64_t k = KFor(id);
     const auto w = Upload(MakeWeight(id, k, kN, 1, rng_));
     for (const decode::Template t :
@@ -2448,6 +2472,7 @@ TEST_F(DecodeGpuTest, I16SchedulesReturnDotOneBits) {
 // An input row's outputs do not depend on the other rows (D-092).
 TEST_F(DecodeGpuTest, ProductsAreRowInvariant) {
   for (const DecoderId id : kDecoders) {
+    if (id == DecoderId::kExl3Ring) continue;
     const std::uint64_t k = KFor(id);
     const auto w = Upload(MakeWeight(id, k, kN, 1, rng_));
     for (const decode::Template t :
@@ -2495,6 +2520,7 @@ TEST_F(DecodeGpuTest, WideVectorProductsKeepTheOneRowBits) {
   // rows are the only thing between it and a read past the weight.
   constexpr std::uint64_t kWideFirst = kWideN - kWideOutputs;
   for (const DecoderId id : kDecoders) {
+    if (id == DecoderId::kExl3Ring) continue;
     for (const std::uint64_t k : {KFor(id), 8192 + KFor(id)}) {  // both sides of kPipelinedVectorK
       const auto w = Upload(MakeWeight(id, k, kWideN, 1, rng_));
       SCOPED_TRACE(std::format("{} K {}", decode::DecoderName(id), k));
@@ -3105,6 +3131,7 @@ TEST_F(DecodeGpuTest, GluOfEveryDecoderAndMixedPairs) {
   };
   std::vector<Case> cases;
   for (const DecoderId id : kDecoders) {
+    if (id == DecoderId::kExl3Ring) continue;
     cases.push_back({id, id});
   }
   // Act-order gate and up weights with different input orders: each reads x
@@ -3580,6 +3607,7 @@ TEST_F(DecodeGpuTest, GroupedProductsOfEveryDecoder) {
   constexpr std::uint64_t kExperts = 6;
   constexpr std::uint64_t kUsed = 2;
   for (const DecoderId id : kDecoders) {
+    if (id == DecoderId::kExl3Ring) continue;
     const std::uint64_t k = KFor(id);
     std::vector<std::unique_ptr<DeviceWeight>> experts;
     std::vector<decode::Operand> operands;
@@ -3999,6 +4027,97 @@ TEST_F(DecodeGpuTest, RowsGatherExactly) {
   EXPECT_EQ(bad.Get<std::int32_t>()[0], 1);
 }
 
+TEST_F(DecodeGpuTest, Exl3RingRowsUnrotatedAndRotated) {
+  struct Case {
+    std::uint64_t k;
+    std::uint32_t group;
+    std::uint8_t k_bits;
+    bool ring_signs;
+  };
+  const std::array<Case, 2> cases = {{
+      {.k = 128, .group = 128, .k_bits = 8, .ring_signs = false},
+      {.k = 2048, .group = 256, .k_bits = 6, .ring_signs = true},
+  }};
+  for (const Case& c : cases) {
+    SCOPED_TRACE(std::format("k={} group={} bits={} signs={}", c.k, c.group, c.k_bits,
+                             c.ring_signs));
+    HostWeight host;
+    host.format = format::TensorFormat{
+        .encoding = Encoding::kExl3Trellis,
+        .params = {.k_bits = c.k_bits,
+                   .codebook = format::Codebook::kMul1,
+                   .group = c.group,
+                   .ring_signs = c.ring_signs},
+        .layout = Layout::kSplit,
+        .shape = format::ShapeOf(std::array<std::uint64_t, 2>{c.k, 16}).value()};
+    const auto extents = format::PartsOf(host.format).value();
+    const std::uint64_t words_per_group =
+        1ULL + ((static_cast<std::uint64_t>(c.group) * c.k_bits) / 16ULL);
+    for (const format::PartExtent& e : extents.parts()) {
+      host.roles.push_back(e.role);
+      std::vector<std::byte> bytes(e.bytes);
+      if (e.role == PartRole::kCodes) {
+        for (std::byte& b : bytes) b = B(static_cast<std::uint8_t>(rng_()));
+        for (std::size_t off = 0; off < bytes.size(); off += words_per_group * 2ULL) {
+          const std::uint16_t scale = static_cast<std::uint16_t>(0x3400U + (rng_() % 0x0800U));
+          std::memcpy(bytes.data() + off, &scale, 2);
+        }
+      } else {
+        for (std::size_t i = 0; i < bytes.size(); i += 2) {
+          const std::uint16_t sgn = (rng_() & 1U) != 0 ? 0xBC00U : 0x3C00U;
+          std::memcpy(bytes.data() + i, &sgn, 2);
+        }
+      }
+      host.bytes.push_back(std::move(bytes));
+    }
+    const auto w = Upload(host);
+    const std::vector<std::int32_t> ids = {0, 15, 7, -1, 16};
+    const Buffer d_ids(ids);
+    const std::uint64_t stride = c.k + 3;
+    const Buffer out(ids.size() * stride * sizeof(float));
+    out.Fill(0xFF);
+    const Buffer bad(sizeof(std::int32_t));
+    bad.Fill(0);
+    const auto ran = decode::RunRows({.weight = w->weight(),
+                                      .ids = d_ids.as<std::int32_t>(),
+                                      .count = ids.size(),
+                                      .out = out.as<float>(),
+                                      .out_stride = stride,
+                                      .bad = bad.as<std::int32_t>()},
+                                     nullptr);
+    ASSERT_TRUE(ran.has_value()) << ran.error();
+    const std::vector<float> got = out.Get<float>();
+    for (std::size_t i = 0; i < 3; ++i) {
+      const float* want = w->row(0, static_cast<std::uint64_t>(ids[i]));
+      for (std::uint64_t j = 0; j < c.k; ++j) {
+        ASSERT_EQ(std::bit_cast<std::uint32_t>(got[(i * stride) + j]),
+                  std::bit_cast<std::uint32_t>(want[j]))
+            << "row " << i << " col " << j;
+      }
+    }
+    for (std::size_t i = 3; i < 5; ++i) {
+      for (std::uint64_t j = 0; j < c.k; ++j) {
+        ASSERT_EQ(got[(i * stride) + j], 0.0f) << "oob row " << i << " col " << j;
+      }
+    }
+    EXPECT_EQ(bad.Get<std::int32_t>()[0], 1);
+
+    // Non-rows products refuse cleanly rather than dereferencing a null launcher.
+    const Inputs x = MakeInputs(1, c.k, rng_);
+    const Buffer y(16 * sizeof(float));
+    EXPECT_FALSE(decode::RunVector({.weight = w->weight(),
+                                    .first = 0,
+                                    .outputs = 16,
+                                    .x = x.device->as<float>(),
+                                    .rows = 1,
+                                    .x_stride = x.stride,
+                                    .y = y.as<float>(),
+                                    .y_stride = 16},
+                                   nullptr)
+                     .has_value());
+  }
+}
+
 // A corrupt act-order input order (entries past K, which the importer never writes) gives
 // wrong values, never an access outside the input row or the gathered row: a product's input
 // gather reads 0 for an out-of-range entry and the row gather drops it (D-133).
@@ -4177,9 +4296,10 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // - 2 declared W8A8 FP8 dequant_gemm / dequant_gemm_glu forms (.w8a8)
   // - 2 exact kBf16F32 NVFP4 dequant_gemm_glu forms (split + scale_atoms)
   // - 6 FP8 GEMM forms (when available) + 6 FP4 GEMM forms (when available)
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) - no_mma + 10 + 8 + 3 + 1 + 8 + 16 + 7 + 5 + 2 +
-                                 4 + 8 + 2 + 2 + kGroupedGluDecoders.size() + 1 + grouped_rows +
-                                 grouped_glu_rows + (decode::fp8::Available() ? 6 : 0) +
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) - no_mma - 4 + 10 + 8 + 3 + 1 + 8 + 16 + 7 +
+                                 5 + 2 + 4 + 8 + 2 + 2 + kGroupedGluDecoders.size() + 1 +
+                                 grouped_rows + grouped_glu_rows +
+                                 (decode::fp8::Available() ? 6 : 0) +
                                  (decode::fp4::Available() ? 6 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
@@ -4913,6 +5033,7 @@ void ExpectCaptured(const Run& run, std::size_t floats, std::size_t kernels = 1)
 
 TEST_F(DecodeGpuTest, EveryTemplateCapturesAsOneKernel) {
   for (const DecoderId id : kDecoders) {
+    if (id == DecoderId::kExl3Ring) continue;
     const std::uint64_t k = KFor(id);
     const auto w = Upload(MakeWeight(id, k, kN, 1, rng_));
     const Inputs x2 = MakeInputs(2, k, rng_);
@@ -5216,6 +5337,7 @@ TEST_F(DecodeGpuTest, SelectedProductsExecuteBatchedBroadcastAndPitchesForEveryD
   const auto implementations = source->Implementations();
   constexpr std::uint64_t rows = 3, batch2 = 4, batch3 = 2;
   for (const auto decoder : kDecoders) {
+    if (decoder == DecoderId::kExl3Ring) continue;
     SCOPED_TRACE(decode::DecoderName(decoder));
     const auto k = KFor(decoder);
     const auto weight = Upload(MakeWeight(decoder, k, kN, 2, rng_));

@@ -1220,4 +1220,139 @@ TEST(ReferenceDecodeTest, RefusesPartsAndRangesThatDoNotFit) {
             ref::DecodeError::kUnsupported);
 }
 
+// EXL3 ring-trellis rows (Layout::kSplit): unrotated 8-bit n-gram rows (D=128)
+// and rotated 6-bit token embedding rows (G=8, D=256, F16 signs), verified
+// against the exact exllamav3 ngram_codec.py specification.
+TEST(ReferenceDecodeTest, Exl3RingTrellisNgramAndRotatedEmbedParity) {
+  auto ref_decode_ring = [](std::span<const std::uint16_t> words, std::uint32_t dim,
+                            std::uint32_t k_bits,
+                            std::span<const std::uint16_t> signs) -> std::vector<float> {
+    const std::uint32_t stream_words = (dim * k_bits) / 16U;
+    const float scale = ref::F16ToF32(words[0]);
+    std::vector<std::uint32_t> sym(dim);
+    const std::uint32_t mask = (1U << k_bits) - 1U;
+    for (std::uint32_t i = 0; i < dim; ++i) {
+      const std::uint32_t bit = i * k_bits;
+      const std::uint32_t w0 = bit >> 4U;
+      const std::uint32_t w1 = (w0 + 1U) % stream_words;
+      const std::uint32_t win = static_cast<std::uint32_t>(words[1U + w0]) |
+                                (static_cast<std::uint32_t>(words[1U + w1]) << 16U);
+      sym[i] = (win >> (bit & 15U)) & mask;
+    }
+    std::vector<float> out(dim);
+    for (std::uint32_t i = 0; i < dim; ++i) {
+      std::uint32_t st = 0;
+      for (std::uint32_t j = 0; j * k_bits < 16U; ++j) {
+        st |= sym[(i + dim - (j % dim)) % dim] << (j * k_bits);
+      }
+      const std::uint16_t cb_f16 =
+          ref::Exl3CodebookValue(format::Codebook::kMul1, static_cast<std::uint16_t>(st & 0xFFFFU));
+      out[i] = ref::F16ToF32(cb_f16) * scale;
+    }
+    if (!signs.empty()) {
+      for (std::uint32_t h = 1; h < dim; h <<= 1U) {
+        for (std::uint32_t base = 0; base < dim; base += 2U * h) {
+          for (std::uint32_t j = 0; j < h; ++j) {
+            const float a = out[base + j];
+            const float b = out[base + j + h];
+            out[base + j] = a + b;
+            out[base + j + h] = a - b;
+          }
+        }
+      }
+      const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(dim));
+      for (std::uint32_t i = 0; i < dim; ++i) {
+        out[i] = out[i] * inv_sqrt * ref::F16ToF32(signs[i]);
+      }
+    }
+    return out;
+  };
+
+  // Case 1: Unrotated 8-bit n-gram ring trellis (D=128, 65 I16 words = 130 bytes/row).
+  {
+    constexpr std::uint64_t kDim = 128;
+    constexpr std::uint64_t kRows = 4;
+    TensorFormat f = Matrix(Encoding::kExl3Trellis, Layout::kSplit, kDim, kRows);
+    f.params.k_bits = 8;
+    f.params.codebook = format::Codebook::kMul1;
+    f.params.group = kDim;
+    f.params.ring_signs = false;
+    const auto parts = format::PartsOf(f);
+    ASSERT_TRUE(parts.has_value());
+    EXPECT_EQ(parts->size(), 1U);
+    EXPECT_EQ((*parts)[0].bytes, kRows * 65U * 2U);
+    EXPECT_EQ(format::RowBytes(f, PartRole::kCodes), 130U);
+
+    std::mt19937_64 rng(42);  // NOLINT(bugprone-random-generator-seed): reproducible
+    std::vector<std::uint16_t> words(kRows * 65U);
+    for (std::uint64_t r = 0; r < kRows; ++r) {
+      words[r * 65U] = ref::F32ToF16(0.25f + (0.1f * static_cast<float>(r)));
+      for (std::uint64_t w = 1; w < 65U; ++w) {
+        words[(r * 65U) + w] = static_cast<std::uint16_t>(rng() & 0xFFFFU);
+      }
+    }
+    const std::vector<ref::PartView> views = {
+        {PartRole::kCodes, std::as_bytes(std::span(words))}};
+    const std::vector<float> got = Decode(f, views, 0, 0, kRows);
+    for (std::uint64_t r = 0; r < kRows; ++r) {
+      const auto want = ref_decode_ring(std::span(words).subspan(r * 65U, 65U), kDim, 8, {});
+      for (std::uint64_t j = 0; j < kDim; ++j) {
+        ASSERT_TRUE(SameBits(got[(r * kDim) + j], want[j])) << r << "," << j;
+      }
+    }
+  }
+
+  // Case 2: Rotated 6-bit token embedding ring trellis (G=8, D=256, 776 I16 words = 1552 B/row).
+  {
+    constexpr std::uint64_t kGroups = 8;
+    constexpr std::uint64_t kGroup = 256;
+    constexpr std::uint64_t kK = kGroups * kGroup;
+    constexpr std::uint64_t kRows = 3;
+    constexpr std::uint64_t kWordsPerGroup = 1U + ((kGroup * 6U) / 16U);  // 97
+    constexpr std::uint64_t kRowWords = kGroups * kWordsPerGroup;         // 776
+    TensorFormat f = Matrix(Encoding::kExl3Trellis, Layout::kSplit, kK, kRows);
+    f.params.k_bits = 6;
+    f.params.codebook = format::Codebook::kMul1;
+    f.params.group = kGroup;
+    f.params.ring_signs = true;
+    const auto parts = format::PartsOf(f);
+    ASSERT_TRUE(parts.has_value());
+    EXPECT_EQ(parts->size(), 2U);
+    EXPECT_EQ(parts->Find(PartRole::kCodes)->bytes, kRows * kRowWords * 2U);
+    EXPECT_EQ(parts->Find(PartRole::kInputSigns)->bytes, kK * 2U);
+    EXPECT_EQ(format::RowBytes(f, PartRole::kCodes), 1552U);
+    EXPECT_FALSE(format::RowBytes(f, PartRole::kInputSigns).has_value());
+
+    std::mt19937_64 rng(99);  // NOLINT(bugprone-random-generator-seed): reproducible
+    std::vector<std::uint16_t> words(kRows * kRowWords);
+    for (std::uint64_t r = 0; r < kRows; ++r) {
+      for (std::uint64_t g = 0; g < kGroups; ++g) {
+        const std::uint64_t base = (r * kRowWords) + (g * kWordsPerGroup);
+        words[base] = ref::F32ToF16(0.5f + (0.05f * static_cast<float>(g)));
+        for (std::uint64_t w = 1; w < kWordsPerGroup; ++w) {
+          words[base + w] = static_cast<std::uint16_t>(rng() & 0xFFFFU);
+        }
+      }
+    }
+    std::vector<std::uint16_t> signs(kK);
+    for (std::uint64_t i = 0; i < kK; ++i) {
+      signs[i] = ref::F32ToF16((rng() & 1U) != 0 ? -1.0f : 1.0f);
+    }
+    const std::vector<ref::PartView> views = {
+        {PartRole::kCodes, std::as_bytes(std::span(words))},
+        {PartRole::kInputSigns, std::as_bytes(std::span(signs))}};
+    const std::vector<float> got = Decode(f, views, 0, 0, kRows);
+    for (std::uint64_t r = 0; r < kRows; ++r) {
+      for (std::uint64_t g = 0; g < kGroups; ++g) {
+        const auto want = ref_decode_ring(
+            std::span(words).subspan((r * kRowWords) + (g * kWordsPerGroup), kWordsPerGroup),
+            kGroup, 6, std::span(signs).subspan(g * kGroup, kGroup));
+        for (std::uint64_t j = 0; j < kGroup; ++j) {
+          ASSERT_NEAR(got[(r * kK) + (g * kGroup) + j], want[j], 1e-6f) << r << "," << g << "," << j;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace

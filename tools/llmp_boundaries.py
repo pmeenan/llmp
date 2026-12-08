@@ -404,6 +404,11 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         0xC931: "F16 addend of the mul1 __hfma, -10.3828125 (upstream definition)",
         0x7E00: "F16 quiet NaN, for a codebook that does not exist",
     },
+    "src/kernels/decode/decode_mixed.cu": {
+        0x83DCD12D: "EXL3 decode_3inst<2> (mul1) multiplier (upstream codebook definition)",
+        0x1EEE: "F16 multiplier of the mul1 __hfma, 1774 * 2^-18 (upstream definition)",
+        0xC931: "F16 addend of the mul1 __hfma, -10.3828125 (upstream definition)",
+    },
     "src/kernels/decode/nvfp4_w4a8.cu": {
         0x7777: "E2M1 magnitude bits of four nibble selectors (__byte_perm reads 3 bits each)",
         0x03020100: "E2M1 magnitudes x 2 for codes 0-3 (0, 1, 2, 3) as int8 bytes",

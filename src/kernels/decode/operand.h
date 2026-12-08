@@ -45,6 +45,7 @@ enum class DecoderId : std::uint8_t {
   kQ8_KBlocks,        // GGML: F32 delta, 256 I8 quants, 16 bsums (292 bytes); F32 arithmetic
   kPq2_0Blocks,       // PrismML: F16 scale, 128 2-bit values in 34 bytes
   kAffinePermuted,    // affine split with its K axis permuted: input order[i] at stored column i
+  kExl3Ring,          // EXL3 ring-trellis rows (ngram_embedding and rotated embed_tokens)
   kCount
 };
 

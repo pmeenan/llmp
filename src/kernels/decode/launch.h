@@ -474,7 +474,8 @@ const DecoderKernels* Iq1Kernels(DecoderId id);     // decode_iq1.cu: Q1_0, IQ1_
 const DecoderKernels* Q8_0Kernels(DecoderId id);    // decode_q8_0.cu: Q8_0, Q8_1, Q8_K
 const DecoderKernels* Nvfp4Kernels(DecoderId id);   // decode_nvfp4.cu
 const DecoderKernels* Mxfp8Kernels(DecoderId id);   // decode_mxfp8.cu
-const DecoderKernels* AffineKernels(DecoderId id);  // decode_affine.cu
+const DecoderKernels* AffineKernels(DecoderId id);    // decode_affine.cu
+const DecoderKernels* Exl3RingKernels(DecoderId id);  // decode_mixed.cu: EXL3 ring-trellis rows
 // The GLU of two different decoders, where decode_mixed.cu instantiates
 // the pair (null otherwise); a pair of one decoder is in its unit's table.
 Launcher MixedGluLauncher(DecoderId gate, DecoderId up);

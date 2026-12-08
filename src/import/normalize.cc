@@ -383,7 +383,7 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
     }
   if (!found) {
     if (container == "exl3") {
-      for (std::string_view suffix : {".trellis", ".suh", ".svh", ".mcg", ".mul1"}) {
+      for (std::string_view suffix : {".trellis", ".suh", ".svh", ".mcg", ".mul1", ".signs"}) {
         if (!name.ends_with(suffix)) continue;
         const std::string base =
             std::string(name.substr(0, name.size() - suffix.size())) + ".weight";
@@ -558,7 +558,7 @@ std::string WeightName(std::string_view name, format::PartRole part) {
   for (std::string_view suffix :
        {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
         ".weight_input_order", ".scales", ".scale", ".biases", ".zeros", ".trellis", ".suh", ".svh",
-        ".mcg", ".mul1"})
+        ".mcg", ".mul1", ".signs"})
     if (stripped.ends_with(suffix))
       return std::string(stripped.substr(0, stripped.size() - suffix.size())) + ".weight";
   return std::string(name);
@@ -1846,24 +1846,43 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
         const auto k = tensor.format.shape.ne[0];
         const auto n = tensor.format.shape.ne[1];
         if (tensor.format.encoding != format::Encoding::kExl3Trellis ||
-            tensor.format.layout != format::Layout::kExl3Tiles || tensor.format.shape.rank != 2 ||
-            tensor.format.params.tensor_scale)
+            tensor.format.shape.rank != 2 || tensor.format.params.tensor_scale)
           return Bad("EXL3 trellis tensor disagrees with its role format", ItemKind::kTensor, i);
-        const auto expected_last = (16ULL * bits) + (tensor.format.params.half_bit ? 8ULL : 0ULL);
         bool dims_ok = false;
-        if (tensor.part == format::PartRole::kCodes) {
-          dims_ok = (tensor.dtype == "I16" || tensor.dtype == "exl3_trellis") &&
-                    tensor.dims == std::vector<std::uint64_t>{k / 16, n / 16, expected_last};
-        } else if (tensor.part == format::PartRole::kInputSigns) {
-          dims_ok = (tensor.dtype == "F16" || tensor.dtype == "exl3_trellis") &&
-                    tensor.dims == std::vector<std::uint64_t>{k};
-        } else if (tensor.part == format::PartRole::kOutputSigns) {
-          dims_ok = (tensor.dtype == "F16" || tensor.dtype == "exl3_trellis") &&
-                    tensor.dims == std::vector<std::uint64_t>{n};
+        if (tensor.format.layout == format::Layout::kSplit) {
+          const auto group = tensor.format.params.group;
+          if (group == 0 || k % group != 0)
+            return Bad("EXL3 ring-trellis tensor disagrees with its role format", ItemKind::kTensor,
+                       i);
+          const auto groups = k / group;
+          const auto words_per_group = 1ULL + ((static_cast<std::uint64_t>(group) * bits) / 16ULL);
+          if (tensor.part == format::PartRole::kCodes) {
+            dims_ok = (tensor.dtype == "I16" || tensor.dtype == "exl3_trellis") &&
+                      tensor.dims == std::vector<std::uint64_t>{n, groups * words_per_group};
+          } else if (tensor.part == format::PartRole::kInputSigns) {
+            dims_ok = tensor.format.params.ring_signs &&
+                      (tensor.dtype == "F16" || tensor.dtype == "exl3_trellis") &&
+                      (tensor.dims == std::vector<std::uint64_t>{groups, group} ||
+                       tensor.dims == std::vector<std::uint64_t>{k});
+          }
+        } else if (tensor.format.layout == format::Layout::kExl3Tiles) {
+          const auto expected_last = (16ULL * bits) + (tensor.format.params.half_bit ? 8ULL : 0ULL);
+          if (tensor.part == format::PartRole::kCodes) {
+            dims_ok = (tensor.dtype == "I16" || tensor.dtype == "exl3_trellis") &&
+                      tensor.dims == std::vector<std::uint64_t>{k / 16, n / 16, expected_last};
+          } else if (tensor.part == format::PartRole::kInputSigns) {
+            dims_ok = (tensor.dtype == "F16" || tensor.dtype == "exl3_trellis") &&
+                      tensor.dims == std::vector<std::uint64_t>{k};
+          } else if (tensor.part == format::PartRole::kOutputSigns) {
+            dims_ok = (tensor.dtype == "F16" || tensor.dtype == "exl3_trellis") &&
+                      tensor.dims == std::vector<std::uint64_t>{n};
+          } else {
+            dims_ok = tensor.part == format::PartRole::kCodebookMarker &&
+                      (tensor.dtype == "I32" || tensor.dtype == "exl3_trellis") &&
+                      tensor.dims.empty();
+          }
         } else {
-          dims_ok = tensor.part == format::PartRole::kCodebookMarker &&
-                    (tensor.dtype == "I32" || tensor.dtype == "exl3_trellis") &&
-                    tensor.dims.empty();
+          return Bad("EXL3 trellis tensor disagrees with its role format", ItemKind::kTensor, i);
         }
         if (!dims_ok)
           return Bad("EXL3 trellis part dtype or dimensions disagree", ItemKind::kTensor, i);

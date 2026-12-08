@@ -93,6 +93,19 @@ std::expected<void, FormatError> CheckParams(const TensorFormat& f, const Encodi
   if (p.mla_fp8_split && (f.encoding != Encoding::kF8E4M3 || f.layout != Layout::kDense)) {
     return std::unexpected(FormatError::kParams);
   }
+  const bool exl3_ring = f.encoding == Encoding::kExl3Trellis && f.layout == Layout::kSplit;
+  if (p.ring_signs && !exl3_ring) {
+    return std::unexpected(FormatError::kParams);
+  }
+  if (exl3_ring) {
+    if (p.bits != 0 || p.scale != AffineScale::kNone || p.zero_point || p.symmetric ||
+        p.f16_activations || p.half_bit || p.codebook != Codebook::kMul1 || p.group < 16 ||
+        p.group > 1024 || (p.group * p.k_bits) % 16 != 0 ||
+        (p.ring_signs && (p.group & (p.group - 1)) != 0)) {
+      return std::unexpected(FormatError::kParams);
+    }
+    return {};
+  }
   const bool affine = f.encoding == Encoding::kAffine;
   if (!affine) {
     if (p.bits != 0 || p.group != 0 || p.scale != AffineScale::kNone || p.zero_point ||
@@ -144,7 +157,8 @@ bool Holds(Layout layout, const EncodingInfo& info) {
     case Layout::kGgmlNvfp4Blocks:
       return info.id == Encoding::kNvfp4;
     case Layout::kSplit:
-      return BlockScaled(info) || info.id == Encoding::kAffine || info.id == Encoding::kFp8Scaled;
+      return BlockScaled(info) || info.id == Encoding::kAffine ||
+             info.id == Encoding::kFp8Scaled || info.id == Encoding::kExl3Trellis;
     case Layout::kRowInterleaved:
     case Layout::kScaleAtoms:
       return BlockScaled(info);
@@ -237,6 +251,20 @@ std::expected<PartList, FormatError> MatrixParts(const TensorFormat& f, const En
         if (scales) scales = Mul(*scales, 4);
         ok = add(PartRole::kCodes, codes);
         if (ok) ok = add(PartRole::kBlockScales, scales);
+        break;
+      }
+      if (f.encoding == Encoding::kExl3Trellis) {
+        if (k % f.params.group != 0) {
+          return std::unexpected(FormatError::kBlock);
+        }
+        const std::uint64_t groups = k / f.params.group;
+        const std::uint64_t words_per_group =
+            1ULL + ((static_cast<std::uint64_t>(f.params.group) * f.params.k_bits) / 16ULL);
+        const Size row = Mul(groups, words_per_group * 2ULL);
+        ok = add(PartRole::kCodes, row ? Mul(*row, n) : row);
+        if (ok && f.params.ring_signs) {
+          ok = add(PartRole::kInputSigns, Mul(k, 2));
+        }
         break;
       }
       if (k % info.block_elements != 0) {
@@ -467,6 +495,13 @@ std::expected<std::uint64_t, FormatError> RowBytes(const TensorFormat& format, P
         if (role == PartRole::kCodes) return k;
         if (format.params.block_rows != 1) return std::unexpected(FormatError::kLayout);
         return ((k / format.params.block_cols) + (k % format.params.block_cols != 0)) * 4;
+      }
+      if (format.encoding == Encoding::kExl3Trellis) {
+        if (role != PartRole::kCodes) return std::unexpected(FormatError::kLayout);
+        const std::uint64_t groups = k / format.params.group;
+        const std::uint64_t words_per_group =
+            1ULL + ((static_cast<std::uint64_t>(format.params.group) * format.params.k_bits) / 16ULL);
+        return groups * words_per_group * 2ULL;
       }
       return role == PartRole::kCodes ? CodeRowBytes(k, info) : k / info.block_elements;
     case Layout::kRowInterleaved:
