@@ -367,10 +367,20 @@ class Evaluator {
         const auto size = ints ? ints->size() : reals->size();
         const auto layer = env_.Index("layer");
         const auto layers = env_.Index("layers");
-        if (!layer || !layers || size != *layers || *layer >= size)
-          return Bad(std::format("a list of {} values for {} layers", size, layers ? *layers : 0));
-        if (ints) return Value((*ints)[*layer]);
-        return Value((*reals)[*layer]);
+        if (!layer || !layers) return Bad("per-layer value outside a layer");
+        std::uint64_t index = *layer;
+        if (size != *layers) {
+          const auto source_layers = env_.Index("source_layers");
+          if (!source_layers || size != *source_layers || *source_layers < *layers) {
+            return Bad(std::format("a list of {} values for {} layers", size, *layers));
+          }
+          index = (*source_layers - *layers) + *layer;
+        }
+        if (index >= size) {
+          return Bad(std::format("layer index {} out of range for {} values", index, size));
+        }
+        if (ints) return Value((*ints)[index]);
+        return Value((*reals)[index]);
       }
       case ExprKind::kLastOfType: {
         const auto* bound = std::get_if<std::int64_t>(&v);

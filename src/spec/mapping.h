@@ -561,6 +561,17 @@ struct DraftRecipe {
   // names the block's rows, its proposals one fewer.
   bool anchor_row = false;
   std::string_view target_architecture{};
+  // Additional target architectures this drafter may compose onto (e.g.
+  // DFlash2 targets both qwen35 and qwen4exp).
+  std::span<const std::string_view> target_architectures{};
+  constexpr bool SupportsTarget(std::string_view arch) const {
+    if (arch.empty()) return false;
+    if (arch == target_architecture) return true;
+    for (const std::string_view extra : target_architectures) {
+      if (extra == arch) return true;
+    }
+    return false;
+  }
   // Only used when the stored drafter carries no kept metadata (old native
   // artifacts). New imports use the same target-spec extraction rules.
   std::span<const ValueRule> values{};
@@ -722,7 +733,8 @@ struct SourceDialect {
   std::string_view key_prefix{};
   bool unprefixed_keys = false;
   std::string_view tensor_prefix{}, source_key_prefix{};
-  std::string_view layer_count_key{}, context_key{}, softcap_key{}, layer_types{};
+  std::string_view layer_count_key{}, source_layers_key{}, context_key{}, softcap_key{},
+      layer_types{};
   std::string_view layer_type_key{}, layer_type_interval_key{}, layer_flags_key{};
   char layer_flag_type = 0;
   std::span<const LayerTypeCode> layer_type_codes{};

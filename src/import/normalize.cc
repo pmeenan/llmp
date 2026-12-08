@@ -1696,7 +1696,8 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     const bool covered_by_list_rule = std::ranges::any_of(t.lists, [&](const auto& rule) {
       return rule.per_layer && spec::MatchesCanonicalKey(m, rule.key, key->canonical);
     });
-    if (per_layer && !covered_by_list_rule && count != layers)
+    if (per_layer && !covered_by_list_rule && count != layers &&
+        (source_layers == 0 || count != source_layers))
       return Bad("selected layer list does not cover every layer", ItemKind::kKey, i);
     if (t.extended_components && !per_layer && std::ranges::none_of(t.lists, [&](const auto& rule) {
           return spec::MatchesCanonicalKey(m, rule.key, key->canonical);
@@ -2127,7 +2128,9 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     const std::string_view checkpoint_architecture =
         target_mapping && spec::SupportsSource(*target_mapping, input.architecture, input.container)
             ? std::string_view(input.architecture)
-            : table.draft->target_architecture;
+            : (target_mapping && table.draft->SupportsTarget(target_mapping->architecture)
+                   ? target_mapping->architecture
+                   : table.draft->target_architecture);
     const auto* checkpoint_mapping = FindImportMapping(input.container, checkpoint_architecture);
     if (!checkpoint_mapping || !target_mapping ||
         checkpoint_mapping->architecture != target_mapping->architecture ||
@@ -3093,7 +3096,7 @@ std::expected<void, Error> ValidateTarget(const NormalizationTarget& target,
   if (!drafter.draft || target.mapping == nullptr ||
       target.mapping != spec::FindMapping(target.source.architecture, target.source.container) ||
       target.mapping->role != spec::StageRole::kTarget ||
-      drafter.draft->target_architecture != target.mapping->architecture ||
+      !drafter.draft->SupportsTarget(target.mapping->architecture) ||
       target.model.stages.size() != 1 ||
       target.model.stages.front().role != spec::StageRole::kTarget ||
       target.model.stages.front().artifact != 0)

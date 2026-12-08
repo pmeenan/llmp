@@ -56,9 +56,10 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.5 Model families | The core engine runs the major open model families, MoE and dense (Gemma, Llama, MiMo and the other top-tier families), each correct, as fast as its reference and flat with context, before the system is built around it; image, video and audio file inputs on the models that take them, decision models over the Jev API, and image, video and speech generation routes (D-101); `done` (2026-11-30), see the [record](m35-record.md) | M3; parked 2026-10-08, resumed on M3.6's exit |
 | M3.6 Engine components | One engine of shared components over llmpalooza's own graph IR: the format layer, one runner and serving adapter, the native importer, every current model migrated within 1% of its current speed, and capability-driven optimization/normalization without checkpoint pins (D-107 to D-110, D-123); `done` (2026-10-17, R14–R19 completed 2026-10-20), see the [record](m36-record.md) | M3 |
 | M3.7 Hardware-roofline optimizations | Post-D-142 shared kernel, fusion, scheduling and byte-reduction optimizations driven by measured GB10, `sm_86`, and `sm_89` bandwidth and Tensor-Core roofline headroom (MoE prefill, EXL3 low-bpw/MoE, ultra-low-bit/C4+ scaling, dense NVFP4/GGUF prefill, quantized KV, adaptive speculative decoding, capability-gated dispatch, live self-tuning); `done` (2026-12-04, `6a670582`) | M3.5 |
-| M3.8 Universal modalities & 3D generation | Universal engine coverage across every remaining modality, I/O format and transport: 3D generation (`sam-3d-objects`, SAM 3D Body, TRELLIS/Hunyuan3D), dense vision (SAM 2/3, depth, detection, pose), music/SFX & stem separation, V2V/ControlNet/upscaling, real-time duplex voice-to-voice (WebSocket), multimodal embeddings & rerankers, extended codecs/containers, and time-series/tabular/VLA/molecular models — qualified at `>= 1.000×` reference floor and optimized toward GB10 hardware-roofline limits | M3.7 |
+| M3.8 Qwen4-35B-A3B support & optimization | Full native support, quality verification, and GB10 roofline optimization for `Qwen4-35B-A3B` (`qwen4_moe` / `qwen4_moe_text`) across all checkpoint formats (GGUF, BF16, official FP8, RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3, MLX-4bit), 128-part `0 B`-VRAM SSD/page-cache n-gram PLE, ViT vision tower, native `1207` MTP and external DFlash2 drafters, and shared lossless optimizations qualified against Ferrite-Qwen4 v6, Djordje 3-patch vLLM, Mia TensorFold Zig, llama.cpp, ExLlamaV3, vLLM, SGLang, and TensorFold v1.4.0 | M3.7 |
 | M3.9 Hybrid drafter + history-copy adaptive speculation | Combine neural drafters (MTP / assistant / block) with adaptive history-copy speculation (`AdaptiveDraftController`) per slot: opportunistic history-first on strong exact n-gram hits and automatic fallback when drafter acceptance drops or $K$ shrinks, with bounded verify-row budgets, clean stateful-drafter catch-up, and verified throughput gains on code-editing and tool-calling workloads without regressing prose or exact verification | M3.8 |
-| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash, sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs | M3.9 |
+| M3.10 Universal modalities & 3D generation | Universal engine coverage across every remaining modality, I/O format and transport: 3D generation (`sam-3d-objects`, SAM 3D Body, TRELLIS/Hunyuan3D), dense vision (SAM 2/3, depth, detection, pose), music/SFX & stem separation, V2V/ControlNet/upscaling, real-time duplex voice-to-voice (WebSocket), multimodal embeddings & rerankers, extended codecs/containers, time-series/tabular/VLA/molecular models, and FITQ audit — qualified at `>= 1.000×` reference floor and optimized toward GB10 hardware-roofline limits | M3.9 |
+| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash, sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs | M3.10 |
 | M5 One resident model | Importer, verifier, the three client protocols plus the Gemini API and code completion, TLS and management on the small fixtures | M4 |
 | M6 First useful product | A→B→A with partial retention; switching policy chosen from measurement | M5 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M6 |
@@ -379,151 +380,84 @@ and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
 - [x] **Quantized KV (`q8_0`/`q4_0`/`fp8`), adaptive speculative decoding & live self-tuning:** On-chip MMA prefill/decode + warp-store fast paths for `q8_0`/`q4_0`/`fp8` KV caches, lossless `AdaptiveDraftController` (overshoot probing beyond `K=5`, `4.500×` code/JSON speedup, `0.0%` prose overhead, `C×K` harmonization), and unified live self-tuning (`RuntimeTuningStore` + expanded `kernel_autotune`).
 - [x] **Clean verification across all hosts & presets:** Binary-wide `tools/pdl_audit.py` (**`0`** production PDL violations across `13,617` functions), **`0`** ASan/UBSan/LSan/TSan bugs, **`0`** stack spills on hot kernels (`GdnChunkedKernel`/`SsmChunkedKernel`), `100%` green test suites across `native`, `native-gpu`, `cpu`, `spark-native` (CPU + GPU), `cross-asan`, and `cross-tsan`, plus updated [optimization-inventory.md](optimization-inventory.md) and [model-support.md](model-support.md).
 
-## M3.8 — Universal modalities and 3D generation  `pending`
+## M3.8 — Qwen4-35B-A3B support and optimization  `in progress`
 
-Goal: make llmpalooza's shared component engine, importers, routes, transports
-and MCP server genuinely universal across every remaining AI modality, input
-and output format, running natively on GB10 without Python in the hot path.
-Because M3.8 runs after M3.7, every newly added model and shared kernel family
-is held to **both** the D-142 `>= 1.000×` fastest-reference qualification floor
-**and** M3.7's GB10 hardware-roofline optimization target (measuring Layer-1
-LPDDR5X bandwidth and Tensor-Core TFLOPs utilization plus Layer-2 telemetry and
-closing clear hardware-headroom bottlenecks in one sweep rather than stopping
-at bare break-even).
-
-**Entry:** M3.7 exit. Checkpoints and licenses are audited at entry (note:
-`facebookresearch/sam-3d-objects` uses Meta's SAM License — never vendor or
-copy upstream code; implement the architecture cleanly in Apache-2.0
-components and import user-provided checkpoints as untrusted prepared artifacts
-per D-002/D-009).
+Goal: deliver first-class native support and GB10 hardware-roofline performance
+for **Qwen4-35B-A3B** (`Qwen/Qwen4-35B-A3B`, Apache-2.0) across every archived
+checkpoint format, vision tower, and speculative drafter (native `1207` MTP and
+external DFlash2), held to **both** the D-142 `>= 1.000×` fastest-reference
+qualification floor (against Ferrite-Qwen4 v6, Djordje 3-patch vLLM, Mia
+TensorFold Zig, llama.cpp, ExLlamaV3, vLLM, SGLang, and TensorFold v1.4.0)
+**and** M3.7's GB10 hardware-roofline optimization standard. Every optimization
+lands in shared components, patterns, or kernels (D-107). (Universal modalities,
+3D generation, and FITQ moved to M3.10 by owner direction on 2026-12-07 so M3.8
+focuses exclusively on Qwen4.)
 
 **Scope:**
 
-- [ ] **1. Media & perception modalities:**
-      - **3D generation & reconstruction:** shared sparse-3D / structured-latent
-        decoders, vision + mask/box/point conditioning, multi-stage geometry/pose
-        and texture/refinement DiTs, 3D Gaussian Splat `.ply` export, Marching
-        Cubes / FlexiCubes mesh extraction, UV texture baking, and
-        `.glb`/`.gltf`/`.obj` packaging. Target models include **SAM 3D Objects**
-        (`facebookresearch/sam-3d-objects`, single- and multi-object scenes with
-        pose/layout), **SAM 3D Body**, and pinned open-weight 3D generators (e.g.,
-        TRELLIS / Hunyuan3D / TripoSG), served over an async job route (matching
-        `/v1/videos` job/spill/cancel/download semantics) and the MCP media
-        server.
-      - **Dense vision prediction (segmentation, depth, detection, pose):**
-        shared promptable-mask, dense-prediction and detection components (e.g.,
-        SAM 2/3, Depth Anything V2, GroundingDINO, RT-DETR) taking image/video +
-        point/box/mask/text prompts and returning RLE/PNG masks, 16-bit/F32 depth
-        maps, 2D/3D boxes and keypoints (and feeding object masks directly into
-        SAM 3D Objects).
-      - **Music / SFX generation & audio separation:** non-speech audio DiT +
-        stereo audio VAE and source-separation pipelines (e.g., ACE-Step, Stable
-        Audio, MusicGen, Demucs) taking text/lyrics/BPM/style or source audio and
-        returning stereo 44.1/48 kHz audio or separated stems.
-      - **Video-to-video, ControlNet & image/video restoration:** input-video
-        conditioning on `/v1/videos`, full LTX-2.5 joint audio+video branches,
-        audio-to-video cross-attention, and audio VAE/vocoder (M3.5 review #29),
-        depth/canny/pose/mask conditioning on image and video generation, and
-        super-resolution / frame-interpolation pipelines (e.g., SeedVR2, ESRGAN,
-        RIFE).
-      - **Real-time full-duplex speech-to-speech:** streaming audio-in /
-        audio-out + transcript with barge-in/interruption (e.g., Moshi,
-        Qwen-Omni Talker, OpenAI Realtime API shape).
-      - **Multimodal embeddings & cross-encoder rerankers:** image/audio/video/doc
-        embeddings (SigLIP/CLIP, ColPali, Qwen3-VL-Embed) on `/v1/embeddings` and
-        dedicated cross-encoder reranking (`/v1/rerank`; pulled forward from M10
-        where shared encoder components suffice).
-- [ ] **2. Extended input/output formats & transports:**
-      - **Audio codecs:** MP3, Opus, FLAC, OGG, M4A decode and encode over the
-        existing FFmpeg media module alongside WAV/PCM.
-      - **Image/video containers:** WebP, AVIF, 16-bit PNG, EXR (depth/HDR) and
-        alpha-channel video (WebM VP9/AV1).
-      - **3D inputs:** `.glb`/`.gltf`/`.ply`/point-cloud intake for 3D-aware
-        VLMs and 3D-to-3D retexturing/refinement.
-      - **Bidirectional streaming transport:** WebSocket support for Realtime
-        voice-to-voice and live camera/audio streams.
-- [ ] **3. Specialized non-media domains:**
-      - **Time-series forecasting** (e.g., Chronos, TimesFM, Moirai): numeric
-        series arrays → probabilistic quantile forecast arrays.
-      - **Tabular foundation models** (e.g., TabPFN): typed tables →
-        classification/regression distributions.
-      - **Vision-Language-Action / robotics** (e.g., OpenVLA, π0): multi-camera
-        images + proprioception state → continuous action chunks.
-      - **Scientific / molecular structure** (e.g., ESM, Boltz): sequence/SMILES
-        → `.pdb`/`.cif` 3D coordinates.
-- [ ] **4. Emerging models & quantization formats (checkpoint audit at M3.8 entry):**
-      - **Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`, Apache-2.0):** `qwen4_moe` /
-        `qwen4_moe_text` (`Qwen4MoeForConditionalGeneration`) — 40L 3:1
-        GDN:QSA, `hidden=2048`, 256E top-8 (`moe_inter=512`), `hc_count=4` /
-        `hc_lowrank=256`, 128-part split 3-gram PLE (`ple_layer_ids=[2]`,
-        ~20.5B / ~38 GiB BF16), 1-layer hybrid `full_attention` native MTP head
-        (31 `mtp.*` BF16 tensors, refreshed `2026-12-07` `1207` weights for
-        higher multi-step acceptance), ViT vision tower, 1M native context.
-        Direct sibling of our qualified `qwen4exp` (`Qwen3.8-Flash-Next`)
-        engine; add `qwen4_moe` mapping + SSD/page-cache-backed 128-part
-        n-gram PLE (`0 B` VRAM) + ViT wiring + native `1207` MTP + external
-        **DFlash2** (`RadixArk/Qwen4-35B-A3B-Dflash2`, Apache-2.0, block-8
-        parallel diffusion drafter) support.
-        - *Archived reference checkpoints (`2026-12-07` pins):*
-          `Qwen/Qwen4-35B-A3B@e45bb952` (BF16 truth + `1207` MTP),
-          `Qwen/Qwen4-35B-A3B-FP8@aeea6b31` (official FP8 + `1207` MTP),
-          `RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103` (NVFP4 experts + FP8 PLE +
-          `1207` MTP), `kenwaylabs/Qwen4-35B-A3B-NVFP4-FP8-Attn@629eca16`
-          (NVFP4 experts + block-FP8 dense/attn hybrid),
-          `unsloth/Qwen4-35B-A3B-GGUF@252c8a4e` (`UD-Q4_K_XL` + `MTP` +
-          `mmproj`), `ggml-org/Qwen4-35B-A3B-GGUF@a13293c9` (`Q4_K_M`, `Q8_0`,
-          `mtp-*`, `mmproj`), `turboderp/Qwen4-35B-A3B-exl3` (`2.65`/`4.17`/
-          `6.08` bpw), `unsloth/Qwen4-35B-A3B-MLX-4bit@ee9d2107` (`1207` MTP),
-          and `RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55`.
-        - *Competitive GB10 reference engines & benchmark targets:*
-          **Ferrite-Qwen4 v6** (`deathbyorderfill/Qwen4_SD_RUST_Engine`,
-          NVFP4 + DFlash2: `78.7` prose / `158.2` code / `174.3` edit C1,
-          `290`/`415` C4/C8, `4,015`/`3,814` tok/s 128K/261K prefill; native
-          MTP `69.0` prose / `89.0` code), **Djordje 3-patch vLLM**
-          (`Djordje-Stojanovic/dgx-spark-inferencetune`, NVFP4+FP8 + DFlash2
-          `K=7` + FP8 KV: `100.2` C1, `284.2` C10, `85.0` @ 100K, `5,842`–
-          `6,441` prefill, `0.0247` KLD vs BF16), **Mia TensorFold Zig**
-          (`MiaAI-Lab/Qwen4-35B-FP8-DGX-Spark`, official FP8 + DFlash2/MTP:
-          `79.4`/`86.1` C1, `155–233` C4–C16, `5,776`/`4,953` 8K/128K prefill),
-          plus latest `llama.cpp`, `ExLlamaV3 v1.7.1`, `vLLM`, `SGLang`, and
-          official Zig `TensorFold v1.4.0`.
-        - *Shared lossless optimizations (default-on, D-107):* SSD/page-cache
-          n-gram PLE (`0 B` VRAM) + early host gather; exact FP32
-          block-recursive Schur-complement WY GDN prefill (`5` barriers /
-          L2-resident waves); fused writeback + RMSNorm + Hyper-Connection
-          inject / 2-CTA Cluster Split-K HC; direct BF16 GEMM epilogues;
-          CUDA-graphed fixed-grid TC QSA indexer + 128-row L2-resident prefill
-          QSA + CTA-local SMEM radix top-512 + **power-of-2 QSA indexer ring
-          alignment** (prevents speculative rollback corruption at `K=7`);
-          DFlash2 `4096`-token modulo ring KV + adaptive `B=8` verify trimming;
-          single-pass bit-exact MTP readout + non-logit row compaction;
-          small-M vs. large-M block-FP8 dispatch split.
-        - *Opt-in quality-tradeoff modes (off by default, D-108/D-130):*
-          `fp8` and `nvfp4` QSA KV cache (`7.1 GiB` for 1M ctx), load-time
-          dense/HC/MTP/drafter requantization (`1×64 FP8G` or selective
-          NVFP4/MXFP8), vocab-trimmed DFlash2 (`d2t` remap), and opt-in
-          Looped recurrent depth (`sliderforthewin/Looped-Qwen4-35B-A3B`).
-      - **FITQ (`Morrowmake/fitq`, Fewest-Instruction Trellis Quantization):**
-        audit the open spec, license (D-003/D-017), container layout, C99
-        conformance vectors, and checkpoint ecosystem adoption (e.g.
-        `Morrowmake/...` 2–4 bpw HF checkpoints). If license and ecosystem
-        check out, add native on-chip FITQ import + branchless LUT-free decode
-        kernels (reusing shared trellis/Hadamard tile infrastructure where
-        applicable) and qualify on both GB10 and RTX 3080 Ti against the
-        hardware-roofline floor.
+- [ ] **1. Core `qwen4_moe` / `qwen4_moe_text` mapping, 128-part `0 B`-VRAM PLE & Safetensors/GGUF import:**
+      - Architecture mapping for `qwen4_moe` / `qwen4_moe_text`
+        (`Qwen4MoeForConditionalGeneration`), 1-based `ple_layer_ids: [2]` →
+        0-based `layers.1.ple.*` normalization, and 128-part split n-gram PLE
+        (`~20.5B` params, BF16 / scalar-scale FP8 / GGUF `per_layer_token_embd`)
+        running with `0 B` VRAM via SSD/page-cache host cache + early gather.
+      - Full import and verified execution for `Qwen/Qwen4-35B-A3B@e45bb952`
+        (BF16 truth), `Qwen/Qwen4-35B-A3B-FP8@aeea6b31` (official block-FP8),
+        `RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103` (`modelopt` NVFP4 + FP8 PLE),
+        `kenwaylabs/Qwen4-35B-A3B-NVFP4-FP8-Attn@629eca16` (`compressed-tensors`
+        NVFP4 experts + block-FP8 dense/attn), `ggml-org/Qwen4-35B-A3B-GGUF@a13293c9`
+        (`Q4_K_M`, `Q8_0`), and `unsloth/Qwen4-35B-A3B-GGUF@252c8a4e` (`UD-Q4_K_XL`).
+- [ ] **2. Native `1207` MTP, external DFlash2 (`K=7`/`B=8`) & QSA indexer ring fix:**
+      - Native 1-layer hybrid `full_attention` `1207` MTP across safetensors
+        (fused BF16 & split FP8), GGUF (standalone `mtp-*.gguf` & unsloth
+        `blk.40`), EXL3 (`mtp{2,4,6}.safetensors`), and MLX (`model-mtp.safetensors`).
+      - External **DFlash2** (`RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55`,
+        Apache-2.0, `block_size=8`, `selector_top_k=16`) generalized to `qwen4exp`.
+      - **Power-of-2 QSA indexer ring alignment** preventing speculative rollback
+        corruption at `K=7`, verified under D-092 exact-verify greedy parity.
+- [ ] **3. EXL3, MLX-4bit & ViT vision tower (`qwen4_moe_vision` / `qwen3vl_merger`):**
+      - `turboderp/Qwen4-35B-A3B-exl3` (`2.65`/`4.17`/`6.08` bpw) including
+        `exl3_ngram_trellis` 128-shard PLE and standalone `mtp{2,4,6}.safetensors`.
+      - `unsloth/Qwen4-35B-A3B-MLX-4bit@ee9d2107` (`language_model.model.*`
+        prefix, mixed 4/5/8-bit affine, 128-shard affine PLE, `model-mtp`,
+        `model-vision`).
+      - ViT vision tower (`depth=27, hidden=1152, out=2048`) across safetensors,
+        GGUF `mmproj`, MLX, and EXL3, verified against independent references.
+- [ ] **4. Shared lossless GB10 optimizations (default-on, D-107):**
+      - SSD/page-cache n-gram PLE (`0 B` VRAM) + early host gather;
+      - Exact FP32 block-recursive Schur-complement WY GDN prefill (`5` barriers /
+        L2-resident waves);
+      - Fused writeback + RMSNorm + Hyper-Connection inject / 2-CTA Cluster
+        Split-K HC + direct BF16 GEMM epilogues;
+      - CUDA-graphed fixed-grid TC QSA indexer + 128-row L2-resident prefill QSA
+        + CTA-local SMEM radix top-512;
+      - DFlash2 `4096`-token modulo ring KV + adaptive `B=8` verify trimming;
+      - Single-pass bit-exact MTP readout + non-logit row compaction;
+      - Small-M vs. large-M block-FP8 dispatch split.
+- [ ] **5. Opt-in quality-tradeoff modes (off by default, D-108/D-130) & D-142 qualification:**
+      - `fp8` and `nvfp4` QSA KV cache (`7.1 GiB` for 1M ctx), plus optional
+        vocab-trimmed DFlash2 (`d2t` remap) / load-time requant if warranted.
+      - Competitive GB10 ABBA qualification (`n >= 3`) against **Ferrite-Qwen4 v6**
+        (`78.7` prose / `158.2` code / `174.3` edit C1, `290`/`415` C4/C8,
+        `4,015`/`3,814` 128K/261K prefill; MTP `69.0`/`89.0`), **Djordje 3-patch
+        vLLM** (`100.2` C1, `284.2` C10, `85.0` @ 100K, `5,842`–`6,441` prefill),
+        **Mia TensorFold Zig** (`79.4`/`86.1` C1, `155–233` C4–C16,
+        `5,776`/`4,953` 8K/128K prefill), `llama.cpp b13043`, `ExLlamaV3 v1.7.1`,
+        `vLLM`, `SGLang`, and `TensorFold v1.4.0`.
 
 **Exit criteria:**
 
-- Every M3.8 target model (including SAM 3D Objects and at least one reference
-  model per modality group in Scope 1–3) imports cleanly as a prepared artifact,
-  passes reference quality gates on real checkpoints against its independent
-  upstream reference, and meets **both** the D-142 `>= 1.000×` fastest-reference
-  floor **and** M3.7's GB10 hardware-roofline efficiency standard (recorded
-  Layer-1 bandwidth/TFLOPs roofline + Layer-2 telemetry, with any `<65%`
-  outlier explained via `ncu` in `docs/optimization-inventory.md`).
-- All new HTTP, async job, WebSocket, and MCP routes pass end-to-end serving,
-  concurrent batching, bounded memory admission, spill-retention, and
-  cancellation tests on GB10.
+- Every archived Qwen4-35B-A3B checkpoint format (GGUF, BF16, official FP8,
+  RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3, MLX-4bit), ViT vision tower,
+  native `1207` MTP, and external DFlash2 imports cleanly as a prepared artifact,
+  passes independent reference quality gates (and D-092 exact-verify parity for
+  drafters), and meets **both** the D-142 `>= 1.000×` fastest-reference floor
+  **and** M3.7's GB10 hardware-roofline efficiency standard (recorded Layer-1
+  bandwidth/TFLOPs roofline + Layer-2 telemetry in `docs/optimization-inventory.md`
+  and `src/runtime/approvals.cc`).
+- All checks (`check:full`, `smoke.boundaries`, `pdl_audit.py`, `spark-native`
+  on both Sparks, and Qwen4 model tests) pass with zero regressions on existing
+  models.
 
 ## M3.9 — Hybrid drafter + history-copy adaptive speculation  `pending`
 
@@ -585,6 +519,35 @@ recent-history matches outperform or complement the drafter.
   ABBA throughput gains on code-editing and tool-calling traces on GB10 while
   staying within the 1% parity bound (`>= 0.990×` 95% lower bound, `ci_high >= 1.000×`)
   on high-entropy prose where history rarely matches.
+
+## M3.10 — Universal modalities and 3D generation  `pending`
+
+Goal: make llmpalooza's shared component engine, importers, routes, transports
+and MCP server genuinely universal across every remaining AI modality, input
+and output format, running natively on GB10 without Python in the hot path,
+plus the FITQ trellis quantization audit (moved from M3.8 on 2026-12-07 so M3.8
+focuses exclusively on Qwen4-35B-A3B).
+
+**Entry:** M3.9 exit. Checkpoints and licenses are audited at entry (note:
+`facebookresearch/sam-3d-objects` uses Meta's SAM License — never vendor or
+copy upstream code; implement the architecture cleanly in Apache-2.0
+components and import user-provided checkpoints as untrusted prepared artifacts
+per D-002/D-009).
+
+**Scope:**
+
+- [ ] **1. Media & perception modalities:** 3D generation & reconstruction (SAM 3D Objects, SAM 3D Body, TRELLIS/Hunyuan3D/TripoSG), dense vision prediction (SAM 2/3, Depth Anything V2, GroundingDINO, RT-DETR), music/SFX & stem separation (ACE-Step, Stable Audio, MusicGen, Demucs), V2V/ControlNet/LTX-2.5 audio+video/super-resolution (SeedVR2, ESRGAN, RIFE), real-time full-duplex speech-to-speech (Moshi, Qwen-Omni Talker, OpenAI Realtime), and multimodal embeddings & cross-encoder rerankers (`/v1/embeddings`, `/v1/rerank`).
+- [ ] **2. Extended input/output formats & transports:** MP3/Opus/FLAC/OGG/M4A codecs, WebP/AVIF/16-bit PNG/EXR/alpha-video containers, `.glb`/`.gltf`/`.ply`/point-cloud 3D inputs, and WebSocket bidirectional streaming.
+- [ ] **3. Specialized non-media domains:** Time-series forecasting (Chronos, TimesFM, Moirai), tabular foundation models (TabPFN), VLA/robotics (OpenVLA, π0), and scientific/molecular structure (ESM, Boltz).
+- [ ] **4. FITQ (`Morrowmake/fitq`):** Audit open spec, license (D-003/D-017), container layout, conformance vectors, and checkpoint ecosystem; if approved, add native import + branchless LUT-free decode kernels and qualify on GB10 and RTX 3080 Ti.
+
+**Exit criteria:**
+
+- Every M3.10 target model imports cleanly as a prepared artifact, passes
+  independent reference quality gates, and meets D-142 `>= 1.000×` and GB10
+  hardware-roofline targets; all new HTTP, async job, WebSocket, and MCP routes
+  pass end-to-end serving, batching, memory admission, spill, and cancellation
+  tests on GB10.
 
 ## M4 — Two-Spark fast full swap  `pending`
 

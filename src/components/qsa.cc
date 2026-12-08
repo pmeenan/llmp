@@ -51,6 +51,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -246,28 +247,39 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   return out;
 }
 
+std::uint32_t QsaCellAlign(std::uint64_t ratio) {
+  return std::max<std::uint32_t>(256U, static_cast<std::uint32_t>(std::bit_ceil(ratio)));
+}
+
 model::StateContract State(const Instance& in) {
   const Dims d = DimsOf(in);
   const model::Rollback rollback =
       d.snapshot ? model::Rollback::kSnapshot : model::Rollback::kTruncate;
   const auto kv = model::CellBytes(d.kv_encoding, d.kvh * d.d);
   base::Check(kv.has_value(), "a cell of any width");
+  // Power-of-2 cell alignment at least 256 and >= bit_ceil(ratio) so
+  // indexer_k and KV capacities are always whole-block multiples of ratio
+  // across speculative verify/rollback boundaries.
+  const std::uint32_t align = QsaCellAlign(d.ratio);
   return {.tensors = {{.name = "k",
                        .kind = model::StateKind::kKv,
                        .encoding = d.kv_encoding,
                        .cell_bytes = *kv,
+                       .cell_pad = align,
                        .rollback = rollback,
                        .replayable = d.replayable},
                       {.name = "v",
                        .kind = model::StateKind::kKv,
                        .encoding = d.kv_encoding,
                        .cell_bytes = *kv,
+                       .cell_pad = align,
                        .rollback = rollback,
                        .replayable = d.replayable},
                       {.name = "indexer_k",
                        .kind = model::StateKind::kIndex,
                        .encoding = Encoding::kF32,
                        .cell_bytes = d.idim * 4,
+                       .cell_pad = align,
                        .rollback = rollback,
                        .replayable = d.replayable},
                       {.name = "indexer_blocks",
@@ -276,6 +288,7 @@ model::StateContract State(const Instance& in) {
                        .cell_bytes = d.idim * 2,
                        .cells = model::CellRule::kPerBlock,
                        .block_ratio = static_cast<std::uint32_t>(d.ratio),
+                       .cell_pad = align,
                        .basis = model::BlockBasis::kReadCells,
                        .rollback = rollback,
                        .replayable = d.replayable}}};
@@ -387,7 +400,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     b.SetOwner(static_cast<std::uint8_t>(s));
     const ir::TensorId blocks_state = f.State(s, kCacheBlocks);
     const CellKey block_cells{.capacity = Desc(b, blocks_state).ne(1),
-                              .block = static_cast<std::uint32_t>(d.ratio)};
+                              .block = static_cast<std::uint32_t>(d.ratio),
+                              .cell_pad = QsaCellAlign(d.ratio)};
     const std::uint64_t blocks = f.step.ReadCells(s, block_cells);
     if (blocks * d.ratio > index_cells.capacity) {
       return std::unexpected("block keys of cells past the indexer's cache");
@@ -469,7 +483,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       b.SetOwner(static_cast<std::uint8_t>(s));
       // Every block of the read cells' key, from the cache (stored above).
       const CellKey block_cells{.capacity = Desc(b, f.State(s, kCacheBlocks)).ne(1),
-                                .block = static_cast<std::uint32_t>(d.ratio)};
+                                .block = static_cast<std::uint32_t>(d.ratio),
+                                .cell_pad = QsaCellAlign(d.ratio)};
       if (blocks != f.step.ReadCells(s, block_cells)) {
         return std::unexpected("a selection over other blocks than the cache's");
       }

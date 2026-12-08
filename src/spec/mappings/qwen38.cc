@@ -1171,6 +1171,22 @@ constexpr std::array kQwen38MtpNativeAuxiliary = {
                        "dense FFN width; the drafter's block routes its experts"},
     AuxiliaryNamespace{"text_config.mtp_use_dedicated_embeddings",
                        "MTP embedding sharing: the drafter borrows its target's table"},
+    AuxiliaryNamespace{"architectures", "transformers class provenance"},
+    AuxiliaryNamespace{"transformers_version", "transformers writer version provenance"},
+    AuxiliaryNamespace{"initializer_range", "weight initializer scale"},
+    AuxiliaryNamespace{"use_cache", "transformers generation cache default"},
+    AuxiliaryNamespace{"language_model_only", "multimodal wrapper flag"},
+    AuxiliaryNamespace{"image_token_id", "multimodal image token id"},
+    AuxiliaryNamespace{"video_token_id", "multimodal video token id"},
+    AuxiliaryNamespace{"vision_start_token_id", "multimodal vision start token id"},
+    AuxiliaryNamespace{"vision_end_token_id", "multimodal vision end token id"},
+    AuxiliaryNamespace{"output_router_logits", "training router auxiliary output flag"},
+    AuxiliaryNamespace{"router_aux_loss_coef", "training router auxiliary loss weight"},
+};
+constexpr std::array<std::string_view, 3> kMtpNativeNulls{
+    "bos_token_id",
+    "pad_token_id",
+    "mtp.mtp_use_hidden_state_from_layer",
 };
 constexpr std::array kMtpNativeTensorAliases = {
     TensorAlias{"mtp.fc_embedding.weight", "fc_embd.weight"},
@@ -1217,6 +1233,8 @@ constexpr std::array kMtpNativeTensorAliases = {
                 "blk.{layer}.ffn_up_shexp.weight"},
     TensorAlias{"mtp.layers.{layer}.mlp.shared_expert.down_proj.weight",
                 "blk.{layer}.ffn_down_shexp.weight"},
+    TensorAlias{"mtp.layers.{layer}.mlp.experts.gate_up_proj", names::kFfnGateUpExpsFused.gguf},
+    TensorAlias{"mtp.layers.{layer}.mlp.experts.down_proj", names::kFfnDownExps.gguf},
     TensorAlias{"mtp.layers.{layer}.mlp.experts.{expert}.gate_proj.weight",
                 "blk.{layer}.ffn_gate_exps.weight"},
     TensorAlias{"mtp.layers.{layer}.mlp.experts.{expert}.up_proj.weight",
@@ -1370,7 +1388,7 @@ constexpr std::array<SourceDialect, 7> kTargetDialects = {
 constexpr auto kQwenAllTensors = WithNewIdentities<kTensors, kNativeTensors>();
 constexpr auto kQwenAllParams = WithNewIdentities<kParams, kNativeParams>();
 constexpr std::array<std::string_view, 3> kQwenContainers{"gguf", "safetensors", "mlx"};
-constexpr std::array<std::string_view, 2> kMtpContainers{"safetensors", "mlx"};
+constexpr std::array<std::string_view, 3> kMtpContainers{"gguf", "safetensors", "mlx"};
 constexpr Mapping kQwenCanonicalMapping = [] {
   auto mapping = kMapping;
   mapping.source_architectures = kNativeSourceArchitectures;
@@ -1381,14 +1399,142 @@ constexpr Mapping kQwenCanonicalMapping = [] {
   return mapping;
 }();
 
-// The native drafter (its only containers): the native forms of its tables
-// and the extraction values its kept metadata may lack.
+// Standalone GGUF MTP (ggml-org / unsloth Qwen4-35B-A3B mtp-*.gguf):
+// 32 tensors under blk.40.nextn.* and blk.40.* with joined nextn.eh_proj,
+// fused hc_{attn,ffn}_down_inject, split indexer, and unstacked experts.
+constexpr std::array kMtpGgufTensors = {
+    TensorRule{
+        .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .target = true},
+    Plain("norm_embd.weight", "embedding", "norm_embd"),
+    Plain("norm_hidden.weight", "embedding", "norm_hidden"),
+    Matrix("nextn.eh_proj.weight", "embedding", "fc"),
+    Plain("blk.{layer}.hc_attn_norm.weight", "attn_mix", "norm"),
+    Matrix("blk.{layer}.hc_attn_down.weight", "attn_mix", "down"),
+    Matrix("blk.{layer}.hc_attn_up.weight", "attn_mix", "up"),
+    Plain("blk.{layer}.hc_ffn_norm.weight", "ffn_mix", "norm"),
+    Matrix("blk.{layer}.hc_ffn_down.weight", "ffn_mix", "down"),
+    Matrix("blk.{layer}.hc_ffn_up.weight", "ffn_mix", "up"),
+    Matrix(names::kAttnQ.gguf, "attention", "q"),
+    Matrix(names::kAttnK.gguf, "attention", "k"),
+    Matrix(names::kAttnV.gguf, "attention", "v"),
+    Matrix(names::kAttnOutput.gguf, "attention", "output"),
+    Plain(names::kAttnQNorm.gguf, "attention", "q_norm"),
+    Plain(names::kAttnKNorm.gguf, "attention", "k_norm"),
+    Matrix("blk.{layer}.indexer.q_proj.weight", "attention", "indexer_q"),
+    Matrix("blk.{layer}.indexer.k_proj.weight", "attention", "indexer_k"),
+    Plain("blk.{layer}.indexer.q_norm.weight", "attention", "indexer_q_norm"),
+    Plain("blk.{layer}.indexer.k_norm.weight", "attention", "indexer_k_norm"),
+    Matrix(names::kFfnGateInp.gguf, "moe", "router"),
+    Matrix(names::kFfnGateInpShexp.gguf, "moe", "shared_gate"),
+    Matrix(names::kFfnGateShexp.gguf, "moe", "gate"),
+    Matrix(names::kFfnUpShexp.gguf, "moe", "up"),
+    Matrix(names::kFfnDownShexp.gguf, "moe", "down"),
+    TensorRule{.pattern = names::kFfnGateExps.gguf,
+               .slot = "moe",
+               .role = "gate_experts",
+               .experts = true},
+    TensorRule{
+        .pattern = names::kFfnUpExps.gguf, .slot = "moe", .role = "up_experts", .experts = true},
+    TensorRule{.pattern = names::kFfnDownExps.gguf,
+               .slot = "moe",
+               .role = "down_experts",
+               .experts = true},
+    Plain("output_hc_norm.weight", "output_mix", "norm"),
+    Matrix("output_hc_down.weight", "output_mix", "down"),
+    Matrix("output_hc_up.weight", "output_mix", "up"),
+    Matrix("draft_output.weight", "selected", "weight"),
+    Plain("draft_output.ids", "selected", "ids"),
+    TensorRule{.pattern = names::kOutput.gguf, .slot = "output", .role = "weight", .target = true},
+};
+constexpr auto kMtpGgufParams = Concat(
+    kMtpParams, std::array{
+                    Flag("embedding", "joined", true),
+                    Flag("attn_mix", "fused_inject", true),
+                    Flag("attn_combine", "fused_inject", true),
+                    Flag("ffn_mix", "fused_inject", true),
+                    Flag("ffn_combine", "fused_inject", true),
+                });
+constexpr std::array kMtpGgufTensorAliases = {
+    TensorAlias{.source = "blk.{layer}.nextn.enorm.weight",
+                .canonical = "norm_embd.weight",
+                .stage_layer = true},
+    TensorAlias{.source = "blk.{layer}.nextn.hnorm.weight",
+                .canonical = "norm_hidden.weight",
+                .stage_layer = true},
+    TensorAlias{.source = "blk.{layer}.nextn.eh_proj.weight",
+                .canonical = "nextn.eh_proj.weight",
+                .stage_layer = true},
+    TensorAlias{.source = "blk.{layer}.nextn.hc_head_norm.weight",
+                .canonical = "output_hc_norm.weight",
+                .stage_layer = true},
+    TensorAlias{.source = "blk.{layer}.nextn.hc_head_down.weight",
+                .canonical = "output_hc_down.weight",
+                .stage_layer = true},
+    TensorAlias{.source = "blk.{layer}.nextn.hc_head_up.weight",
+                .canonical = "output_hc_up.weight",
+                .stage_layer = true},
+    TensorAlias{"blk.{layer}.hc_attn_down_inject.weight", "blk.{layer}.hc_attn_down.weight"},
+    TensorAlias{"blk.{layer}.hc_ffn_down_inject.weight", "blk.{layer}.hc_ffn_down.weight"},
+};
+constexpr auto kMtpGgufAuxiliary =
+    Concat(kGgufAuxiliary,
+           std::array{
+               AuxiliaryNamespace{"qwen4exp.ssm.", "target GDN parameters in standalone MTP GGUF"},
+               AuxiliaryNamespace{"qwen4exp.attention.recurrent_layers",
+                                  "target layer schedule in standalone MTP GGUF"},
+               AuxiliaryNamespace{"qwen4exp.full_attention_interval",
+                                  "target layer schedule in standalone MTP GGUF"},
+           });
+constexpr std::array kMtpGgufRequirements = {
+    ScalarRequirement{.key = "attention.value_length", .equals_key = "attention.key_length"},
+    ScalarRequirement{.key = "nextn_predict_layers", .reject_equal = 1, .require_equal = true},
+};
+constexpr std::array kMtpGgufLists = {
+    ListRequirement{.key = "rope.dimension_sections",
+                    .size = 4,
+                    .min_size = 3,
+                    .sections_of = "rope.dimension_count"},
+};
+constexpr std::array<std::string_view, 2> kMtpGgufIgnoredTensors{
+    names::kTokenEmbd.gguf,
+    names::kOutput.gguf,
+};
+constexpr std::array<std::string_view, 5> kMtpSourceArchitectures{
+    "qwen3_8_flash_next", "qwen4_exp", "qwen4exp", "qwen4_moe", "qwen4_moe_text"};
+constexpr SourceDialect GgufMtpDialect(std::string_view architecture) {
+  return {
+      .architecture = architecture,
+      .container = "gguf",
+      .execution_architecture = "qwen4exp-mtp",
+      .source_architectures = kMtpSourceArchitectures,
+      .key_prefix = "qwen4exp",
+      .layer_count_key = "nextn_predict_layers",
+      .source_layers_key = "block_count",
+      .layer_types = "f",
+      .explicit_layer_rules = true,
+      .complete_params = true,
+      .params = kMtpGgufParams,
+      .tensors = kMtpGgufTensors,
+      .folds = kFolds,
+      .tensor_aliases = kMtpGgufTensorAliases,
+      .auxiliary = kMtpGgufAuxiliary,
+      .requirements = kMtpGgufRequirements,
+      .ignored_tensors = kMtpGgufIgnoredTensors,
+      .policies = kMtpPolicies,
+      .lists = kMtpGgufLists,
+      .extended_components = true,
+      .explicit_source_semantics = true,
+  };
+}
+
+// The native drafter: the native forms of its tables and the extraction
+// values its kept metadata may lack.
 constexpr SourceDialect NativeMtpDialect(std::string_view architecture,
                                          std::string_view container) {
   return {.architecture = architecture,
           .container = container,
           .execution_architecture = "qwen4exp-mtp",
-          .source_architectures = kNativeSourceArchitectures,
+          .source_architectures = kMtpSourceArchitectures,
           .source_key_prefix = "text_config.",
           .layer_count_key = "block_count",
           .layer_types = "f",
@@ -1402,6 +1548,7 @@ constexpr SourceDialect NativeMtpDialect(std::string_view architecture,
           .auxiliary = kQwen38MtpNativeAuxiliary,
           .requirements = kQwen38MtpNativeRequirements,
           .semantic = kQwen38NativeSemantic,
+          .null_semantics = kMtpNativeNulls,
           .ignored_tensor_prefixes = kMtpNativeIgnoredPrefixes,
           .policies = kMtpPolicies,
           .lists = kQwen38MtpNativeLists,
@@ -1409,18 +1556,26 @@ constexpr SourceDialect NativeMtpDialect(std::string_view architecture,
           .explicit_source_semantics = true,
           .draft_values = kMtpValues};
 }
-constexpr std::array<SourceDialect, 6> kMtpDialects = {
+constexpr std::array<SourceDialect, 12> kMtpDialects = {
     NativeMtpDialect("qwen3_8_flash_next", "safetensors"),
     NativeMtpDialect("qwen3_8_flash_next", "mlx"),
     NativeMtpDialect("qwen4_exp", "safetensors"),
     NativeMtpDialect("qwen4_exp", "mlx"),
+    NativeMtpDialect("qwen4_moe", "safetensors"),
+    NativeMtpDialect("qwen4_moe", "mlx"),
+    NativeMtpDialect("qwen4_moe_text", "safetensors"),
+    NativeMtpDialect("qwen4_moe_text", "mlx"),
     NativeMtpDialect("qwen4exp-mtp", "safetensors"),
-    NativeMtpDialect("qwen4exp-mtp", "mlx")};
-constexpr auto kMtpAllTensors = WithNewIdentities<kMtpTensors, kMtpNativeTensors>();
-constexpr auto kMtpAllParams = WithNewIdentities<kMtpParams, kMtpNativeParams>();
+    NativeMtpDialect("qwen4exp-mtp", "mlx"),
+    GgufMtpDialect("qwen4exp"),
+    GgufMtpDialect("qwen4exp-mtp")};
+constexpr auto kMtpTensorsWithNative = WithNewIdentities<kMtpTensors, kMtpNativeTensors>();
+constexpr auto kMtpAllTensors = WithNewIdentities<kMtpTensorsWithNative, kMtpGgufTensors>();
+constexpr auto kMtpParamsWithNative = WithNewIdentities<kMtpParams, kMtpNativeParams>();
+constexpr auto kMtpAllParams = WithNewIdentities<kMtpParamsWithNative, kMtpGgufParams>();
 constexpr Mapping kMtpCanonicalMapping = [] {
   auto mapping = kMtpMapping;
-  mapping.source_architectures = kNativeSourceArchitectures;
+  mapping.source_architectures = kMtpSourceArchitectures;
   mapping.containers = kMtpContainers;
   mapping.tensors = kMtpAllTensors;
   mapping.params = kMtpAllParams;

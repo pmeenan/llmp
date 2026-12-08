@@ -160,6 +160,9 @@ constexpr std::array kMixParams{
     // A head's mix gathers the output rows' streams first; false: every row
     // is an output (a drafter's head).
     MixFlag("gather", 1.0),
+    // Fused down + inject projection (GGUF hc_*_down_inject.weight [hw, rank + hc]):
+    // first `rank` rows drive the gate, last `hc` rows carry pre-projected inject logits.
+    MixFlag("fused_inject", 0.0),
 };
 enum : std::uint16_t { kMixNorm, kMixDown, kMixUp, kMixFn, kMixBase, kMixScale, kMixPostNorm };
 constexpr std::array kMixRoles{
@@ -210,8 +213,13 @@ std::expected<std::vector<RoleShape>, std::string> MixShapes(const Instance& in)
   if (!in.params.Given("rank") || in.params.Int("rank") < 1) {
     return std::unexpected("a sigmoid mix's gate rank");
   }
+  const bool fused_inject = in.params.Flag("fused_inject");
+  if (fused_inject && (head || !in.params.Flag("inject"))) {
+    return std::unexpected("fused_inject applies to an injecting block's mix only");
+  }
   const auto rank = static_cast<std::uint64_t>(in.params.Int("rank"));
-  return std::vector<RoleShape>{Role(kMixNorm, {hw}), Role(kMixDown, {hw, rank}),
+  return std::vector<RoleShape>{Role(kMixNorm, {hw}),
+                                Role(kMixDown, {hw, rank + (fused_inject ? hc : 0ULL)}),
                                 Role(kMixUp, {rank, hw})};
 }
 
@@ -347,7 +355,18 @@ std::expected<FragmentOut, std::string> MixEmit(Fragment& f) {
   ir::TensorId xn = b.RmsNorm(x, eps);
   xn = b.Reshape(xn, Shape({w * hc, rows}));
   xn = b.Mul(xn, parameters.Norm(kMixNorm));
+  const bool fused_inject = in.params.Flag("fused_inject");
   ir::TensorId lo = b.MatMul(f.Weight(kMixDown), xn);
+  ir::TensorId fused_carry{};
+  if (fused_inject) {
+    const auto rank = static_cast<std::uint64_t>(in.params.Int("rank"));
+    const auto ld = Desc(b, lo);
+    const format::Shape lo_shape = Shape({rank, rows});
+    const format::Shape inj_shape = Shape({hc, rows});
+    fused_carry = b.Cont(
+        b.View(lo, inj_shape, ViewStrides(ld.nb[0], ld.nb[1], 0, inj_shape), rank * ld.nb[0]));
+    lo = b.Cont(b.View(lo, lo_shape, ViewStrides(ld.nb[0], ld.nb[1], 0, lo_shape), 0));
+  }
   lo = b.Unary(b.Scale(lo, inv), ir::UnaryFn::kSilu);
   const ir::TensorId gate = b.Unary(b.MatMul(f.Weight(kMixUp), lo), ir::UnaryFn::kSigmoid);
   const ir::TensorId gated = b.Reshape(b.Mul(xn, gate), Shape({w, hc, rows}));
@@ -360,7 +379,7 @@ std::expected<FragmentOut, std::string> MixEmit(Fragment& f) {
   for (std::uint64_t s = 1; s < hc; ++s)
     mixed = b.Add(mixed, b.View(gated, one, strides, s * nb[1]));
   out.stream = b.Scale(mixed, inv);
-  if (in.params.Flag("inject")) out.carry = xn;
+  if (in.params.Flag("inject")) out.carry = fused_inject ? fused_carry : xn;
   return out;
 }
 
@@ -508,8 +527,22 @@ std::expected<void, std::string> MixReference(RefIO& io) {
   std::vector<float> norm = io.weights.at(kMixNorm);
   if (in.params.Flag("norm_zero_centered"))
     for (float& value : norm) value += 1.0F;
+  const bool fused_inject = in.params.Flag("fused_inject");
   const std::vector<double> xn = MixNormed(x, w, in.params.Real("eps"), norm);
-  std::vector<double> lo = Product(io.weights.at(kMixDown), hw, rank, xn);
+  std::vector<double> lo;
+  std::vector<double> fused_carry;
+  if (fused_inject) {
+    const std::vector<double> both = Product(io.weights.at(kMixDown), hw, rank + hc, xn);
+    lo.resize(rank * rows);
+    fused_carry.resize(hc * rows);
+    for (std::uint64_t t = 0; t < rows; ++t) {
+      for (std::uint64_t i = 0; i < rank; ++i) lo[(t * rank) + i] = both[(t * (rank + hc)) + i];
+      for (std::uint64_t s = 0; s < hc; ++s)
+        fused_carry[(t * hc) + s] = both[(t * (rank + hc)) + rank + s];
+    }
+  } else {
+    lo = Product(io.weights.at(kMixDown), hw, rank, xn);
+  }
   for (double& v : lo) v = Silu(v / static_cast<double>(hc));
   const std::vector<double> gate = Product(io.weights.at(kMixUp), rank, hw, lo);
   io.stream.assign(w * rows, 0.0);
@@ -522,7 +555,7 @@ std::expected<void, std::string> MixReference(RefIO& io) {
     }
   }
   for (double& v : io.stream) v /= static_cast<double>(hc);
-  if (in.params.Flag("inject")) io.carry = xn;
+  if (in.params.Flag("inject")) io.carry = fused_inject ? std::move(fused_carry) : xn;
   return {};
 }
 
@@ -533,12 +566,14 @@ constexpr std::array kCombineParams{
     // The mix it combines after: "sigmoid" (its inject weights) or
     // "sinkhorn" (its mix's post weights and combination).
     ParamSpec{.name = "mix", .type = ParamType::kName, .required = false, .choices = kMixes},
+    // Pre-projected inject logits carried from hc.mix's fused down_inject.
+    MixFlag("fused_inject", 0.0),
 };
 constexpr std::array kCombineRoles{WeightRole{.name = "inject"}};
 
 std::expected<std::vector<RoleShape>, std::string> CombineShapes(const Instance& in) {
   if (auto ok = Streams(in); !ok) return std::unexpected(ok.error());
-  if (Sinkhorn(in)) return std::vector<RoleShape>{};
+  if (Sinkhorn(in) || in.params.Flag("fused_inject")) return std::vector<RoleShape>{};
   const std::uint64_t hc = in.stage.streams;
   return std::vector<RoleShape>{Role(kInject, {in.stage.width * hc, hc})};
 }
@@ -564,7 +599,8 @@ std::expected<FragmentOut, std::string> CombineEmit(Fragment& f) {
   const std::uint64_t rows = Desc(b, f.residual).ne(2);
   const ir::TensorId block =
       b.Repeat(b.Reshape(f.stream, Shape({w, 1, rows})), Shape({w, hc, rows}));
-  ir::TensorId weights = b.MatMul(f.Weight(kInject), f.carry);
+  ir::TensorId weights =
+      in.params.Flag("fused_inject") ? f.carry : b.MatMul(f.Weight(kInject), f.carry);
   weights = b.Unary(b.Scale(weights, 1.0F / static_cast<float>(hc)), ir::UnaryFn::kSigmoid);
   weights = b.Reshape(b.Scale(weights, 2.0F), Shape({1, hc, rows}));
   return FragmentOut{.stream = f.stream, .residual = b.Add(f.residual, b.Mul(block, weights))};
@@ -594,11 +630,13 @@ std::expected<void, std::string> CombineReference(RefIO& io) {
     }
     return {};
   }
+  const bool fused_inject = in.params.Flag("fused_inject");
   if (io.residual.size() != w * hc * rows || io.stream.size() != w * rows ||
-      io.carry.size() != w * hc * rows) {
+      io.carry.size() != (fused_inject ? hc * rows : w * hc * rows)) {
     return std::unexpected("hc.combine reference: streams, stream or carry");
   }
-  const std::vector<double> inject = Product(io.weights.at(kInject), w * hc, hc, io.carry);
+  const std::vector<double> inject =
+      fused_inject ? io.carry : Product(io.weights.at(kInject), w * hc, hc, io.carry);
   for (std::uint64_t t = 0; t < rows; ++t) {
     for (std::uint64_t s = 0; s < hc; ++s) {
       const double weight = 2.0 / (1.0 + std::exp(-inject[(t * hc) + s] / static_cast<double>(hc)));

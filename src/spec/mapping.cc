@@ -274,6 +274,14 @@ class RuleEnv final : public Env {
   std::optional<std::uint64_t> Index(std::string_view name) const override {
     if (name == "layer") return layer_.layer;
     if (name == "layers") return layer_.layers;
+    if (name == "source_layers" && !m_.source_layers_key.empty()) {
+      if (const ParamValue* found = FindValue(m_, values_, m_.source_layers_key)) {
+        if (const auto* n = std::get_if<std::int64_t>(found); n != nullptr && *n > 0) {
+          return static_cast<std::uint64_t>(*n);
+        }
+      }
+      return std::nullopt;
+    }
     if (name == "visits") return layer_.visits;
     if (!layer_.at_visit) return std::nullopt;
     if (name == "visit") return layer_.visit;
@@ -2084,6 +2092,7 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
   m.source_key_prefix = d->source_key_prefix;
   if (d->explicit_layer_rules) {
     m.layer_count_key = d->layer_count_key;
+    m.source_layers_key = d->source_layers_key;
     m.context_key = d->context_key;
     m.softcap_key = d->softcap_key;
     m.layer_types = d->layer_types;
@@ -2623,6 +2632,10 @@ Status ValidateMapping(const Mapping& m) {
   if (m.draft) {
     if (!IsArchitecture(m.draft->target_architecture))
       return Refuse(where, "drafter lacks a target architecture");
+    for (const std::string_view extra : m.draft->target_architectures) {
+      if (!IsArchitecture(extra))
+        return Refuse(where, "drafter names an invalid extra target architecture");
+    }
     for (const ValueRule& rule : m.draft->values)
       if (!IsText(rule.key) || rule.dimension >= format::kMaxDims ||
           static_cast<unsigned>(rule.origin) > static_cast<unsigned>(ValueOrigin::kTensorPresent) ||
@@ -3348,11 +3361,20 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
         tap_layer = static_cast<std::uint32_t>(layer);
       }
     }
+    // A single-width layer-out tap on a multi-stream hyper-connection target
+    // (e.g. DFlash2 on qwen4exp) collapses the layer's residual streams by
+    // mean (TapPoint::kStreamMean), matching DeepSeek V4 DSpark.
+    const bool hc_streams = target_stage.stream.streams > 1 &&
+                            target_stage.stream.mixing.has_value() &&
+                            target_stage.stream.mixing->kind == "residual.hc";
+    const TapPoint point = (r.point == TapPoint::kLayerOut && hc_streams)
+                               ? TapPoint::kStreamMean
+                               : r.point;
     const auto tap = std::ranges::find(target_stage.taps, r.name, &FeatureTap::name);
     if (tap == target_stage.taps.end()) {
       target_stage.taps.push_back(
-          {.name = std::string(r.name), .layer = tap_layer, .point = r.point});
-    } else if (tap->point != r.point || tap->layer != tap_layer) {
+          {.name = std::string(r.name), .layer = tap_layer, .point = point});
+    } else if (tap->point != point || tap->layer != tap_layer) {
       return Refuse(where,
                     std::format("the target's tap {} is not the one the drafter reads", r.name));
     }

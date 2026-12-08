@@ -22,6 +22,7 @@
 #include "format/encoding.h"
 #include "import/normalize.h"
 #include "import/reader.h"
+#include "import/readers/gguf.h"
 #include "import/readers/safetensors.h"
 #include "ir/graph.h"
 #include "ir/op.h"
@@ -1383,6 +1384,69 @@ TEST(DrafterPipelineTest, ArchivedOrnithMtpBlk40ComposesOntoOrnithTarget) {
   ASSERT_TRUE(draft_step) << draft_step.error();
   EXPECT_TRUE(draft_step->features.valid());
   EXPECT_TRUE(draft_step->logits.valid());
+}
+
+TEST(DrafterPipelineTest, Qwen4MtpDialectsCoverFusedBf16SplitFp8AndStandaloneGguf) {
+  // 1. Mapping discovery for qwen4_moe / qwen4_moe_text safetensors and qwen4exp gguf MTP.
+  const auto* st_moe = import::FindImportMapping("safetensors", "qwen4_moe", "mtp");
+  ASSERT_NE(st_moe, nullptr);
+  EXPECT_EQ(st_moe->architecture, "qwen4exp-mtp");
+  const auto* st_text = import::FindImportMapping("safetensors", "qwen4_moe_text", "mtp");
+  ASSERT_NE(st_text, nullptr);
+  EXPECT_EQ(st_text->architecture, "qwen4exp-mtp");
+  const auto* gguf_mtp = import::FindImportMapping("gguf", "qwen4exp", "mtp");
+  ASSERT_NE(gguf_mtp, nullptr);
+  EXPECT_EQ(gguf_mtp->architecture, "qwen4exp-mtp");
+
+  // 2. Dialect resolution verifies fused BF16 aliases, split FP8 aliases, and standalone GGUF
+  // nextn/down_inject aliases.
+  auto st_resolved = spec::ResolveSourceMapping(*st_moe, "qwen4_moe", "safetensors");
+  ASSERT_TRUE(st_resolved) << st_resolved.error();
+  auto has_alias = [](const spec::Mapping& m, std::string_view src) {
+    return std::ranges::any_of(m.tensor_aliases,
+                               [&](const spec::TensorAlias& a) { return a.source == src; });
+  };
+  EXPECT_TRUE(has_alias(st_resolved->mapping, "mtp.layers.{layer}.mlp.experts.gate_up_proj"));
+  EXPECT_TRUE(has_alias(st_resolved->mapping, "mtp.layers.{layer}.mlp.experts.down_proj"));
+  EXPECT_TRUE(
+      has_alias(st_resolved->mapping, "mtp.layers.{layer}.mlp.experts.{expert}.gate_proj.weight"));
+
+  auto gguf_resolved = spec::ResolveSourceMapping(*gguf_mtp, "qwen4exp", "gguf");
+  ASSERT_TRUE(gguf_resolved) << gguf_resolved.error();
+  EXPECT_EQ(gguf_resolved->mapping.key_prefix, "qwen4exp");
+  EXPECT_EQ(gguf_resolved->mapping.layer_count_key, "nextn_predict_layers");
+  EXPECT_EQ(gguf_resolved->mapping.source_layers_key, "block_count");
+  EXPECT_TRUE(has_alias(gguf_resolved->mapping, "blk.{layer}.nextn.eh_proj.weight"));
+  EXPECT_TRUE(has_alias(gguf_resolved->mapping, "blk.{layer}.hc_attn_down_inject.weight"));
+  EXPECT_TRUE(has_alias(gguf_resolved->mapping, "blk.{layer}.hc_ffn_down_inject.weight"));
+
+  // 3. Real archived standalone GGUF MTP header bounds cleanly when mounted.
+  constexpr std::string_view kQwen4GgufMtp =
+      "/mnt/llm/checkpoints/hf/ggml-org/Qwen4-35B-A3B-GGUF@"
+      "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/mtp-Qwen4-35B-A3B-BF16.gguf";
+  if (fs::exists(kQwen4GgufMtp)) {
+    auto cp = import::ReadGguf(kQwen4GgufMtp);
+    ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+    auto bound = import::NormalizationBound(*cp, {.component = "mtp"});
+    ASSERT_TRUE(bound.has_value()) << bound.error().ToString();
+    EXPECT_EQ(bound->layers, 1U);
+    EXPECT_EQ(bound->layer_base, 40U);
+  }
+}
+
+TEST(DrafterPipelineTest, Qwen4Dflash2ArchivedCheckpointBoundsCleanly) {
+  constexpr std::string_view kQwen4Dflash2 =
+      "/mnt/llm/checkpoints/hf/RadixArk/Qwen4-35B-A3B-Dflash2@"
+      "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8";
+  if (!fs::exists(kQwen4Dflash2)) {
+    GTEST_SKIP() << "RadixArk/Qwen4-35B-A3B-Dflash2 not mounted";
+  }
+  auto cp = import::ReadSafetensors(kQwen4Dflash2);
+  ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+  EXPECT_EQ(cp->architecture, "qwen3");
+  auto bound = import::NormalizationBound(*cp, {.component = "dflash2"});
+  ASSERT_TRUE(bound.has_value()) << bound.error().ToString();
+  EXPECT_EQ(bound->layers, 5U);
 }
 
 }  // namespace

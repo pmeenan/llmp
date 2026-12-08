@@ -1437,8 +1437,9 @@ TEST(ComponentsQwen38Test, TheJoinedMtpDraftersInputMatchesItsReference) {
   EXPECT_EQ(contract.tensors[0].cells, model::CellRule::kPerRow);
   EXPECT_TRUE(contract.tensors[0].target_writes);
   EXPECT_EQ(contract.tensors[0].cell_bytes, kHcWidth * 4);
+  // Joined MTP also supports multi-stream HC stages (Qwen4 GGUF nextn.eh_proj).
   auto streams = MakeInstance(joined, kHcFacts, Site::kEmbedding, 0, 0);
-  EXPECT_FALSE(streams.has_value() && in->def->shapes(*streams).has_value());
+  EXPECT_TRUE(streams.has_value() && in->def->shapes(*streams).has_value());
   auto summed = MakeInstance(C("embedding.mtp", {P("eps", R(1e-6)), P("tap", N("features"))}), one,
                              Site::kEmbedding, 0, 0);
   EXPECT_FALSE(summed.has_value() && in->def->shapes(*summed).has_value());
@@ -3055,6 +3056,272 @@ TEST(ComponentsQwen38Test, PromptRowsFollowActualF32MaskGeometry) {
   EXPECT_FALSE(StagePrefillRows(*target, 0, 0, 1));
   EXPECT_FALSE(StagePrefillRows(*target, 0, target->stages.front().context + 1, 1));
   EXPECT_FALSE(StagePrefillRows(*target, 1, 16, 1));
+}
+
+TEST(ComponentsQwen38Test, QsaAttentionSpeculativeVerifyRollbackMatchesSingleRowDecode) {
+  // Verify power-of-2 cell alignment on QSA state contract (both ratio=4 and ratio=512).
+  {
+    auto in4 = MakeInstance(Qsa("fused"), kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in4.has_value()) << in4.error();
+    const model::StateContract st4 = in4->def->state(*in4);
+    ASSERT_EQ(st4.tensors.size(), 4U);
+    for (const auto& t : st4.tensors) {
+      EXPECT_EQ(t.cell_pad, 256U);
+      EXPECT_EQ(t.cell_pad & (t.cell_pad - 1U), 0U);
+    }
+    ComponentRef qsa512 = Qsa("fused");
+    for (auto& p : qsa512.params) {
+      if (p.name == "ratio") p.value = std::int64_t{512};
+    }
+    auto in512 = MakeInstance(qsa512, kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in512.has_value()) << in512.error();
+    const model::StateContract st512 = in512->def->state(*in512);
+    for (const auto& t : st512.tensors) {
+      EXPECT_EQ(t.cell_pad, 512U);
+      EXPECT_EQ(t.cell_pad & (t.cell_pad - 1U), 0U);
+    }
+  }
+
+  // Exercise speculative verify (K=7, B=8) + partial rejection + truncate rollback
+  // across ratio=4 block boundaries for every starting phase past % 4 in {0, 1, 2, 3}.
+  auto in = MakeInstance(Qsa("fused", /*budget=*/8), kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value()) << shapes.error();
+  std::mt19937 rng(20261208);
+  std::uniform_real_distribution<float> dist(-0.25F, 0.25F);
+  std::vector<std::vector<float>> weights(in->def->roles.size());
+  for (const RoleShape& rs : *shapes) {
+    std::uint64_t n = 1;
+    for (std::uint8_t d = 0; d < rs.rank; ++d) n *= rs.ne[d];
+    weights[rs.role].resize(n);
+    const bool norm = in->def->roles[rs.role].f32_read;
+    for (float& v : weights[rs.role]) v = norm ? 1.0F + 0.1F * dist(rng) : dist(rng);
+  }
+  const std::array<std::uint64_t, 4> state_cells{64, 64, 64, 16};
+  const auto make_state = [&] {
+    std::vector<std::vector<double>> s(4);
+    s[0].assign(64 * 64, 0.0);  // k
+    s[1].assign(64 * 64, 0.0);  // v
+    s[2].assign(64 * 32, 0.0);  // indexer_k
+    s[3].assign(16 * 32, 0.0);  // indexer_blocks
+    return s;
+  };
+  constexpr std::uint32_t kTotal = 32;
+  std::vector<std::vector<double>> true_rows(kTotal, std::vector<double>(kWidth));
+  std::vector<std::vector<double>> bad_rows(8, std::vector<double>(kWidth));
+  for (auto& row : true_rows)
+    for (double& v : row) v = dist(rng);
+  for (auto& row : bad_rows)
+    for (double& v : row) v = 2.0 * dist(rng);
+
+  auto run_ref = [&](std::vector<std::vector<double>>& state, std::uint32_t past,
+                     std::span<const std::vector<double>> rows_in) {
+    RefIO io;
+    io.instance = &*in;
+    io.weights.resize(weights.size());
+    for (std::size_t i = 0; i < weights.size(); ++i) io.weights[i] = weights[i];
+    io.segments = {{.rows = static_cast<std::uint32_t>(rows_in.size()),
+                    .past = past,
+                    .read_cells = 64,
+                    .outputs = static_cast<std::uint32_t>(rows_in.size())}};
+    io.state_cells.assign(state_cells.begin(), state_cells.end());
+    io.state = {state};
+    io.stream.reserve(rows_in.size() * kWidth);
+    for (const auto& r : rows_in) io.stream.insert(io.stream.end(), r.begin(), r.end());
+    auto ok = in->def->reference(io);
+    EXPECT_TRUE(ok.has_value()) << (ok ? "" : ok.error());
+    state = std::move(io.state[0]);
+    return io.stream;
+  };
+
+  for (const std::uint32_t start_past : {12U, 13U, 14U, 15U}) {
+    for (const std::uint32_t keep : {1U, 2U, 3U, 5U}) {
+      SCOPED_TRACE(std::format("start_past={} keep={}", start_past, keep));
+      auto ref_state = make_state();
+      // Prefill [0..start_past).
+      run_ref(ref_state, 0, std::span(true_rows).first(start_past));
+      auto spec_state = ref_state;
+
+      // Ground truth: 1-row-at-a-time decode for 12 tokens [start_past..start_past+12).
+      std::vector<std::vector<double>> ref_outs;
+      for (std::uint32_t i = 0; i < 12; ++i) {
+        ref_outs.push_back(run_ref(ref_state, start_past + i, std::span(&true_rows[start_past + i], 1)));
+      }
+
+      // Speculative verify B=8 (K=7): first `keep` rows match true_rows, remaining 8-keep are bad.
+      std::vector<std::vector<double>> verify_batch(8);
+      for (std::uint32_t i = 0; i < 8; ++i) {
+        verify_batch[i] = i < keep ? true_rows[start_past + i] : bad_rows[i];
+      }
+      const auto verify_out = run_ref(spec_state, start_past, verify_batch);
+      for (std::uint32_t i = 0; i < keep; ++i) {
+        for (std::uint64_t j = 0; j < kWidth; ++j) {
+          EXPECT_NEAR(verify_out[(i * kWidth) + j], ref_outs[i][j], 1e-6)
+              << "verify accepted row " << i << " col " << j;
+        }
+      }
+      // Partial rejection (truncate rollback): past advances by `keep`, rejected indexer_k and
+      // indexer_blocks remain dirty until overwritten; continue decoding true_rows[start_past+keep..].
+      std::uint32_t cur = start_past + keep;
+      while (cur < start_past + 12) {
+        const std::uint32_t idx = cur - start_past;
+        const auto got = run_ref(spec_state, cur, std::span(&true_rows[cur], 1));
+        for (std::uint64_t j = 0; j < kWidth; ++j) {
+          EXPECT_NEAR(got[j], ref_outs[idx][j], 1e-6) << "post-rollback row " << idx << " col " << j;
+        }
+        ++cur;
+      }
+      // All completed blocks at start_past + 12 must match exactly.
+      const std::uint32_t completed_blocks = (start_past + 12) / 4;
+      for (std::uint32_t b = 0; b < completed_blocks; ++b) {
+        for (std::uint32_t j = 0; j < 32; ++j) {
+          EXPECT_EQ(spec_state[3][(b * 32) + j], ref_state[3][(b * 32) + j])
+              << "completed block " << b << " col " << j;
+        }
+      }
+    }
+  }
+}
+
+TEST(ComponentsQwen38Test, MtpJoinedEmbeddingAndFusedHcInjectMatchReference) {
+  // 1. embedding.mtp with joined=true on a 4-stream HC stage (Qwen4 GGUF MTP eh_proj).
+  {
+    ComponentRef ref = C("embedding.mtp", {P("eps", R(1e-6)), P("tap", N("streams")),
+                                           P("joined", B(true))});
+    auto in = MakeInstance(ref, kHcFacts, Site::kEmbedding, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    const std::vector<format::TensorFormat> fmts{
+        Matrix(Encoding::kF32, kHcWidth, 40),          // table
+        Vector(kHcWidth),                              // norm_embd
+        Vector(1),                                     // fc_embd (unused)
+        Vector(kHcWidth * kStreams),                   // norm_hidden
+        Vector(1),                                     // fc_hidden (unused)
+        Matrix(Encoding::kF32, 2 * kHcWidth, kHcWidth),  // fc (joined eh_proj)
+    };
+    const std::array<std::uint64_t, 1> cells{9};
+    Compare(*in, fmts, cells, RowSteps(), kTolerance, kTolerance);
+  }
+  // 2. hc.mix + hc.combine with fused_inject=true (Qwen4 GGUF hc_*_down_inject).
+  {
+    ComponentRef mix = C("hc.mix", {P("eps", R(1e-6)), P("rank", I(8)), P("inject", B(true)),
+                                    P("fused_inject", B(true))});
+    auto mix_in = MakeInstance(mix, kHcFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(mix_in.has_value()) << mix_in.error();
+    const std::uint64_t hw = kHcWidth * kStreams;
+    const std::vector<format::TensorFormat> mix_fmts{
+        Vector(hw),
+        Matrix(Encoding::kF32, hw, 8 + kStreams),  // fused down + inject
+        Matrix(Encoding::kF32, 8, hw),
+        Vector(1),
+        Vector(1),
+        Vector(1),
+        Vector(1),
+    };
+    Compare(*mix_in, mix_fmts, {}, RowSteps(), kTolerance, kTolerance,
+            {.inputs = {.residual = true}});
+
+    ComponentRef comb = C("hc.combine", {P("fused_inject", B(true))});
+    auto comb_in = MakeInstance(comb, kHcFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(comb_in.has_value()) << comb_in.error();
+    const auto comb_shapes = comb_in->def->shapes(*comb_in);
+    ASSERT_TRUE(comb_shapes.has_value()) << comb_shapes.error();
+    EXPECT_TRUE(comb_shapes->empty());
+  }
+}
+
+TEST(ComponentsQwen38Test, Dflash2HfComposesOntoQwen4ExpWithStreamMeanTapsAndCausalAttention) {
+  auto target = TargetSpec(Sources().modelopt_cutlass, fx::Form::kCutlass);
+  ASSERT_TRUE(target) << target.error();
+  ASSERT_EQ(target->stages.front().stream.streams, 4U);
+  const std::uint64_t w = target->stages.front().stream.width;
+  const std::uint64_t vocab = 64;
+  constexpr std::uint64_t kKd = 16;
+  constexpr std::uint64_t kHeads = 2;
+  constexpr std::uint64_t kKv = 1;
+  constexpr std::uint64_t kFfn = 32;
+  constexpr std::uint64_t kRank = 8;
+  constexpr std::uint64_t kWindow = 2048;
+
+  spec::Source drafter_source{.architecture = "qwen3", .container = "safetensors"};
+  const auto add_d = [&](std::string name, std::initializer_list<std::uint64_t> ne) {
+    drafter_source.tensors.push_back(
+        {.name = std::move(name),
+         .format = {.encoding = Encoding::kF32, .shape = ir::ShapeOf(ne)}});
+  };
+  add_d("fc.weight", {5 * w, w});
+  add_d("enc.output_norm.weight", {w});
+  add_d("blk.0.attn_norm.weight", {w});
+  add_d("blk.0.attn_q.weight", {w, kHeads * kKd});
+  add_d("blk.0.attn_k.weight", {w, kKv * kKd});
+  add_d("blk.0.attn_v.weight", {w, kKv * kKd});
+  add_d("blk.0.attn_output.weight", {kHeads * kKd, w});
+  add_d("blk.0.attn_q_norm.weight", {kKd});
+  add_d("blk.0.attn_k_norm.weight", {kKd});
+  add_d("blk.0.attn_conv_base", {2, 2, w});
+  add_d("blk.0.attn_conv_proj.weight", {w, 2 * 2 * (w / 16)});
+  add_d("blk.0.ffn_norm.weight", {w});
+  add_d("blk.0.ffn_gate.weight", {w, kFfn});
+  add_d("blk.0.ffn_up.weight", {w, kFfn});
+  add_d("blk.0.ffn_down.weight", {kFfn, w});
+  add_d("blk.0.ffn_conv_base", {2, 2, w});
+  add_d("blk.0.ffn_conv_proj.weight", {w, 2 * 2 * (w / 16)});
+  add_d("output_norm.weight", {w});
+  add_d("selector_hidden.weight", {w, kRank});
+  add_d("selector_predecessor.weight", {kRank, vocab});
+  add_d("selector_successor.weight", {kRank, vocab});
+
+  const std::vector<spec::SourceValue> drafter_values{
+      {"block_count", std::int64_t{1}},
+      {"context_length", std::int64_t{4096}},
+      {"embedding_length", static_cast<std::int64_t>(w)},
+      {"feed_forward_length", static_cast<std::int64_t>(kFfn)},
+      {"attention.layer_norm_rms_epsilon", 1e-6},
+      {"attention.head_count", static_cast<std::int64_t>(kHeads)},
+      {"attention.head_count_kv", static_cast<std::int64_t>(kKv)},
+      {"attention.key_length", static_cast<std::int64_t>(kKd)},
+      {"attention.sliding_window", static_cast<std::int64_t>(kWindow)},
+      {"rope.freq_base", 10000000.0},
+      {"rope.scaling.type", std::string("default")},
+      {"attention.causal", true},
+      {"use_sliding_window", true},
+      {"tie_word_embeddings", false},
+      {"attention_bias", false},
+      {"hidden_act", std::string("silu")},
+      {"layer_types", std::vector<std::int64_t>{1}},
+      {"dflash.block_size", std::int64_t{8}},
+      {"tokenizer.ggml.mask_token_id", std::int64_t{vocab - 1}},
+      {"conv_kernel_size", std::int64_t{2}},
+      {"conv_group_size", std::int64_t{16}},
+      {"selector_top_k", std::int64_t{16}},
+      {"target_layers", std::vector<std::int64_t>{19, 23, 27, 31, 35}},
+  };
+  const auto& dflash2_hf = spec::mappings::Dflash2HfMapping();
+  ASSERT_NE(dflash2_hf.draft, nullptr);
+  EXPECT_TRUE(dflash2_hf.draft->SupportsTarget("qwen4exp"));
+  EXPECT_TRUE(dflash2_hf.draft->SupportsTarget("qwen35"));
+  EXPECT_FALSE(dflash2_hf.draft->SupportsTarget("llama"));
+
+  ASSERT_GE(target->stages.front().layers.size(), 40U);
+  auto composed = spec::ComposeDrafter(*target, spec::mappings::Qwen38Mapping(), dflash2_hf,
+                                       drafter_source, drafter_values);
+  ASSERT_TRUE(composed.has_value()) << composed.error();
+  ASSERT_EQ(composed->stages.size(), 2U);
+  // All 5 target taps must resolve to TapPoint::kStreamMean because qwen4exp has 4 HC streams.
+  ASSERT_EQ(composed->stages[0].taps.size(), 5U);
+  const std::array<std::uint32_t, 5> want_layers{19, 23, 27, 31, 35};
+  for (std::size_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(composed->stages[0].taps[i].point, spec::TapPoint::kStreamMean);
+    EXPECT_EQ(composed->stages[0].taps[i].layer, want_layers[i]);
+  }
+  // Causal DFlash2 must set injected_causal=true and ring cells = window + 256.
+  const auto& attn = composed->stages[1].layers[0].components.at(0);
+  ASSERT_EQ(attn.kind, "attention.dense");
+  ASSERT_NE(attn.Find("injected_causal"), nullptr);
+  EXPECT_TRUE(std::get<bool>(attn.Find("injected_causal")->value));
+  ASSERT_NE(attn.Find("cells"), nullptr);
+  EXPECT_EQ(std::get<std::int64_t>(attn.Find("cells")->value),
+            static_cast<std::int64_t>(kWindow + 256));
 }
 
 }  // namespace

@@ -439,7 +439,7 @@ constexpr std::array kDflash2Tensors = {
     Dflash2Tensor("selector_successor.weight", "output", "selector_next"),
 };
 
-constexpr std::array kDflash2Params = {
+constexpr std::array kDflash2BaseParams = {
     FromKey(kStageSlot, "context", kContext, kInt),
     FromKey(kStreamSlot, "width", kWidth, kInt),
     FromKey("embedding", "eps", kEps, kReal),
@@ -475,10 +475,14 @@ constexpr std::array kDflash2Params = {
     FromKey("final_norm", "eps", kEps, kReal),
     Flag("output", "gather", true),
     FromKey("output", "selector_top_k", "selector_top_k", kInt),
-    // Non-causal block attention (llama.cpp's llama_set_causal_attn(false),
-    // vLLM's is_causal false); every layer windowed (the layer types).
-    ParamRule{.key = "attention.causal", .type = kBool, .value = {.flag = false}},
 };
+constexpr auto kDflash2Params = Concat(
+    kDflash2BaseParams,
+    std::array{
+        // Non-causal block attention (llama.cpp's llama_set_causal_attn(false),
+        // vLLM's is_causal false); every layer windowed (the layer types).
+        ParamRule{.key = "attention.causal", .type = kBool, .value = {.flag = false}},
+    });
 
 // The streams entering the target layers it names (llama.cpp's
 // llama_get_embeddings_layer_inp of each).
@@ -497,11 +501,13 @@ constexpr std::array kDflash2Reads = {Dflash2Read("features_0", 0), Dflash2Read(
 // A block of dflash.block_size rows: the anchor, then rows of
 // tokenizer.ggml.mask_token_id, each of which proposes its own position's
 // token.
+constexpr std::array<std::string_view, 1> kDflash2ExtraTargets{"qwen4exp"};
 constexpr DraftRecipe kDflash2Draft{.shape = DraftRecipe::Shape::kBlock,
                                     .depth_key = "dflash.block_size",
                                     .fill_key = "tokenizer.ggml.mask_token_id",
                                     .anchor_row = true,
-                                    .target_architecture = "qwen35"};
+                                    .target_architecture = "qwen35",
+                                    .target_architectures = kDflash2ExtraTargets};
 
 constexpr std::array kDflash2SlidingCodes = {LayerTypeCode{.value = 1, .type = 's'}};
 // The degenerate M-RoPE sections of a draft for an M-RoPE target: the
@@ -591,23 +597,71 @@ constexpr std::array kDflash2HfKeys = {
     keys::kHeadDim,
     keys::kRopeParametersTheta,
     keys::kRopeParametersType,
+    keys::kRopeTheta,
+    KeyAlias{"rope_scaling.rope_theta", "rope.freq_base"},
+    KeyAlias{"rope_scaling.rope_type", "rope.scaling.type"},
+    KeyAlias{"partial_rotary_factor", "rope.partial_rotary_factor"},
+    KeyAlias{"rope_parameters.partial_rotary_factor", "rope.partial_rotary_factor"},
+    KeyAlias{"rope_scaling.partial_rotary_factor", "rope.partial_rotary_factor"},
+    KeyAlias{"rope_parameters.use_fope", "rope.use_fope"},
+    KeyAlias{"rope_scaling.use_fope", "rope.use_fope"},
+    KeyAlias{"rope_is_neox_style", "rope.is_neox_style"},
+    KeyAlias{"is_neox_style", "rope.is_neox_style"},
     keys::kSlidingWindow,
     keys::kHiddenAct,
     keys::kAttentionBias,
+    KeyAlias{"use_gemma_norm", "use_gemma_norm"},
+    KeyAlias{"attention_sink_bias", "attention_sink_bias"},
+    KeyAlias{"dflash_config.attention_sink_bias", "attention_sink_bias"},
+    KeyAlias{"has_embed_tokens", "has_embed_tokens"},
     KeyAlias{"is_causal", "attention.causal"},
     KeyAlias{"use_sliding_window", "use_sliding_window"},
     KeyAlias{"tie_word_embeddings", "tie_word_embeddings"},
     KeyAlias{"layer_types", "layer_types"},
+    KeyAlias{"block_size", "dflash.block_size"},
     KeyAlias{"dflash_config.block_size", "dflash.block_size"},
     KeyAlias{"dflash_config.mask_token_id", "tokenizer.ggml.mask_token_id"},
     KeyAlias{"dflash_config.conv_kernel_size", "conv_kernel_size"},
     KeyAlias{"dflash_config.conv_group_size", "conv_group_size"},
     KeyAlias{"dflash_config.selector_top_k", "selector_top_k"},
     KeyAlias{"dflash_config.target_layer_ids", "target_layers"},
+    KeyAlias{"dflash_config.attention_mode", "dflash.attention_mode"},
+    KeyAlias{"dflash_config.output_multiplier", "dflash.output_multiplier"},
 };
 constexpr std::array kDflash2HfParams = Concat(
-    kDflash2Params,
-    std::array{Require("rope.scaling.type", "default", false),
+    kDflash2BaseParams,
+    std::array{FromKey("attention", "injected_causal", "attention.causal", kBool, Transform::kNone,
+                       {}, true),
+               Require("rope.scaling.type", "default", false),
+               ParamRule{.key = "rope.partial_rotary_factor",
+                         .type = kReal,
+                         .value = {.real = 1.0},
+                         .optional = true},
+               ParamRule{.key = "rope.use_fope",
+                         .type = kBool,
+                         .value = {.flag = false},
+                         .optional = true},
+               ParamRule{.key = "rope.is_neox_style",
+                         .type = kBool,
+                         .value = {.flag = true},
+                         .optional = true},
+               ParamRule{.key = "use_gemma_norm",
+                         .type = kBool,
+                         .value = {.flag = false},
+                         .optional = true},
+               ParamRule{.key = "attention_sink_bias",
+                         .type = kBool,
+                         .value = {.flag = false},
+                         .optional = true},
+               ParamRule{.key = "has_embed_tokens",
+                         .type = kBool,
+                         .value = {.flag = false},
+                         .optional = true},
+               Require("dflash.attention_mode", "gqa", true),
+               ParamRule{.key = "dflash.output_multiplier",
+                         .type = kReal,
+                         .value = {.real = 1.0},
+                         .optional = true},
                ParamRule{.key = "use_sliding_window", .type = kBool, .value = {.flag = true}},
                ParamRule{.key = "tie_word_embeddings", .type = kBool, .value = {.flag = false}},
                ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}},
@@ -641,10 +695,32 @@ constexpr std::array kDflash2HfAuxiliary{
                        "its target's layer count; target_layer_ids name its taps"},
     AuxiliaryNamespace{"vocab_size", "the vocabulary its selector tables state",
                        "candidate_selector.predecessor_codebook", 1},
+    AuxiliaryNamespace{"draft_vocab_size", "the draft vocabulary its selector tables state",
+                       "candidate_selector.predecessor_codebook", 1},
     AuxiliaryNamespace{"dflash_config.selector_rank", "the selector's rank, its tables state",
                        "candidate_selector.hidden_projection.weight", 1},
+    AuxiliaryNamespace{"dflash_config.num_target_layers",
+                       "its target's layer count; target_layer_ids name its taps"},
+    AuxiliaryNamespace{"dflash_config.mask_token",
+                       "mask token string; dflash_config.mask_token_id supplies the token ID"},
+    AuxiliaryNamespace{"dflash_config.final_logit_softcapping",
+                       "logit softcap; null when disabled"},
+    AuxiliaryNamespace{"dflash_config.projector_type",
+                       "projector type; null for default linear fc"},
+    AuxiliaryNamespace{"dflash_config.attention_value_scale",
+                       "attention value scale; null when disabled"},
+    AuxiliaryNamespace{"specforge_artifact.", "SpecForge converter provenance"},
 };
-constexpr std::array<std::string_view, 1> kDflash2HfNulls{"bos_token_id"};
+constexpr std::array<std::string_view, 8> kDflash2HfNulls{
+    "bos_token_id",
+    "eos_token_id",
+    "pad_token_id",
+    "num_target_layers",
+    "dflash_config.num_target_layers",
+    "dflash_config.final_logit_softcapping",
+    "dflash_config.projector_type",
+    "dflash_config.attention_value_scale",
+};
 constexpr std::array<std::string_view, 1> kDflash2HfContainers{"safetensors"};
 constexpr std::array<std::string_view, 1> kDflash2HfSourceArchitectures{"qwen3"};
 

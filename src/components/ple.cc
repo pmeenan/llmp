@@ -548,9 +548,8 @@ std::expected<std::vector<RoleShape>, std::string> MtpShapes(const Instance& in)
   const std::uint64_t w = in.stage.width;
   const std::uint64_t hc = in.stage.streams;
   if (in.params.Flag("joined")) {
-    if (hc != 1) return std::unexpected("a joined MTP drafter input in a stage of streams");
     return std::vector<RoleShape>{Role(kTable, {w, 0}), Role(kNormEmbd, {w}),
-                                  Role(kNormHidden, {w}), Role(kFc, {2 * w, w})};
+                                  Role(kNormHidden, {w * hc}), Role(kFc, {2 * w, w})};
   }
   if (hc < 2) return std::unexpected("an MTP drafter's input in a stage of one stream");
   return std::vector<RoleShape>{Role(kTable, {w, 0}), Role(kNormEmbd, {w}), Role(kFcEmbd, {w, w}),
@@ -581,15 +580,25 @@ std::expected<FragmentOut, std::string> MtpEmit(Fragment& f) {
   ir::TensorId e = b.GetRows(table, tokens);
   if (in.params.Flag("joined")) {
     // llama.cpp's graph_mtp order: the feature's norm, the token's, then
-    // their join and the projection.
-    const ir::TensorId hidden = f.step.Features(w);
+    // their join and the projection. With hc >= 2 (Qwen4 GGUF MTP's
+    // nextn.eh_proj [2*w, w]), each stream s joins [e; h_s] before the
+    // shared projection.
+    const ir::TensorId hidden = f.step.Features(w * hc);
     ir::TensorId h = b.RmsNorm(hidden, eps);
     h = b.Mul(h, parameters.Norm(kNormHidden));
     e = b.RmsNorm(e, eps);
     e = b.Mul(e, parameters.Norm(kNormEmbd));
-    const ir::TensorId x = b.MatMul(f.Weight(kFc), b.Concat(e, h, 0));
+    if (hc == 1) {
+      const ir::TensorId x = b.MatMul(f.Weight(kFc), b.Concat(e, h, 0));
+      f.step.PreserveOwnerProduct(x);
+      return FragmentOut{.stream = x};
+    }
+    h = b.Reshape(h, Shape({w, hc, rows}));
+    const ir::TensorId e_rep = b.Repeat(b.Reshape(e, Shape({w, 1, rows})), Shape({w, hc, rows}));
+    const ir::TensorId eh = b.Reshape(b.Concat(e_rep, h, 0), Shape({2 * w, hc * rows}));
+    const ir::TensorId x = b.MatMul(f.Weight(kFc), eh);
     f.step.PreserveOwnerProduct(x);
-    return FragmentOut{.stream = x};
+    return FragmentOut{.residual = b.Reshape(x, Shape({w, hc, rows}))};
   }
   const ir::TensorId fc_embd = f.Weight(kFcEmbd);
   e = b.RmsNorm(e, eps);
@@ -639,15 +648,24 @@ std::expected<void, std::string> MtpReference(RefIO& io) {
   RmsRows(e, w, eps, weight(kNormEmbd));
   if (joined) {
     std::vector<double> h = io.features;
-    RmsRows(h, w, eps, weight(kNormHidden));
-    std::vector<double> both(2 * w * rows);
+    RmsRows(h, w * hc, eps, weight(kNormHidden));
+    std::vector<double> both(2 * w * hc * rows);
     for (std::uint64_t r = 0; r < rows; ++r) {
-      for (std::uint64_t i = 0; i < w; ++i) {
-        both[(r * 2 * w) + i] = e[(r * w) + i];
-        both[(r * 2 * w) + w + i] = h[(r * w) + i];
+      for (std::uint64_t s = 0; s < hc; ++s) {
+        const std::size_t dst = ((r * hc) + s) * 2 * w;
+        const std::size_t hs = ((r * hc) + s) * w;
+        for (std::uint64_t i = 0; i < w; ++i) {
+          both[dst + i] = e[(r * w) + i];
+          both[dst + w + i] = h[hs + i];
+        }
       }
     }
-    io.stream = Product(weight(kFc), 2 * w, w, both);
+    std::vector<double> projected = Product(weight(kFc), 2 * w, w, both);
+    if (hc == 1) {
+      io.stream = std::move(projected);
+    } else {
+      io.residual = std::move(projected);
+    }
     return {};
   }
   e = Product(weight(kFcEmbd), w, w, e);

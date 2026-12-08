@@ -513,7 +513,7 @@ TEST(MappingTest, Gemma4AndQwen38UseOneCanonicalMappingWithMoveStableDialects) {
   EXPECT_EQ(FindMapping("qwen3_8_flash_next", "mlx"), &qwen);
   EXPECT_EQ(FindMapping("qwen4_exp", "safetensors"), &qwen);
   EXPECT_EQ(FindMapping("qwen4exp-mtp", "mlx"), &mtp);
-  EXPECT_EQ(FindMapping("qwen4exp-mtp", "gguf"), nullptr);
+  EXPECT_EQ(FindMapping("qwen4exp-mtp", "gguf"), &mtp);
 
   const auto canonical_mtp = ResolveSourceMapping(mtp, "qwen4exp-mtp", "safetensors");
   const auto alias_mtp = ResolveSourceMapping(mtp, "qwen3_8_flash_next", "safetensors");
@@ -2046,7 +2046,7 @@ TEST(MappingTest, ContainerLookupIsExactAndUnknownVariantsRefuse) {
   EXPECT_EQ(FindMapping("gemma3", "safetensors"), &mappings::Gemma3Mapping());
   EXPECT_EQ(FindMapping("qwen4exp", "exl3"), nullptr);
   EXPECT_EQ(FindMapping("qwen4exp", ""), nullptr);
-  EXPECT_EQ(FindMapping("qwen4exp-mtp", "gguf"), nullptr);
+  EXPECT_EQ(FindMapping("qwen4exp-mtp", "gguf"), &mappings::Qwen38MtpMapping());
   EXPECT_EQ(FindMapping("qwen4exp-mtp", "safetensors"), &mappings::Qwen38MtpNativeMapping());
   auto values = fam::Gemma2Values(fam::Gemma2_2B());
   ASSERT_TRUE(values);

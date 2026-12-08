@@ -364,6 +364,9 @@ constexpr auto kParams = WithCommon(std::array{
     // cache (Inkling 2 DSpark: k_ctx, v_ctx, k_norm_ctx, ctx_norm, ctx_fuse).
     Flag("ctx_proj"),
     OptionalInt("ctx_taps", 16),
+    // Causal attention within a block drafter's own rows while still attending
+    // its injected context KV ring (RadixArk Qwen4 DFlash2: is_causal=true).
+    Flag("injected_causal"),
 });
 
 constexpr auto kBorrowedParams = WithCommon(std::array{
@@ -507,7 +510,7 @@ struct Dims {
   bool parallel = false, longrope = false, qkv_fused = false, layer_norm = false,
        video_rope = false, output_bias = false, separate_output_gate = false, padded_v = false;
   bool chunked_attention = false, attn_temp_tuning = false, hidden_norm = false, injected = false,
-       ctx_proj = false;
+       injected_causal = false, ctx_proj = false;
   // Inkling 2's extras (the dense kind's parameters q_scale to row_sinks).
   bool q_scale = false, kv_input_norms = false, normed = false, kv_streams = false,
        kv_conv_dynamic = false, kv_conv_residual = false, relative_bias = false, row_sinks = false;
@@ -624,6 +627,7 @@ Dims DimsOf(const Instance& in) {
           .attn_temp_tuning = p.Flag("attn_temp_tuning"),
           .hidden_norm = !borrowed && p.Flag("hidden_norm"),
           .injected = !borrowed && p.Name("cache") == "injected",
+          .injected_causal = dense && !borrowed && p.Flag("injected_causal"),
           .ctx_proj = dense && !borrowed && p.Flag("ctx_proj"),
           .q_scale = dense && p.Flag("q_scale"),
           .kv_input_norms = dense && p.Flag("kv_input_norms"),
@@ -828,6 +832,9 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
         "an injected cache is a full F16 cache (window=0, cells=0) or a windowed F16 ring of more "
         "cells than its window, of plain separate Q/K/V attention");
   }
+  if (d.injected_causal && !d.injected) {
+    return std::unexpected("injected_causal requires an injected cache");
+  }
   if (d.ctx_proj != (d.ctx_taps != 0) || (d.ctx_proj && !d.injected)) {
     return std::unexpected("ctx_proj requires an injected cache and positive ctx_taps");
   }
@@ -1028,7 +1035,10 @@ model::StateContract State(const Instance& in) {
 std::vector<MaskUse> Masks(const Instance& in) {
   const Dims d = DimsOf(in);
   if (d.stateless) return {};
-  return {{.tensor = 0, .window = d.window, .ahead = d.injected, .chunked = d.chunked_attention}};
+  return {{.tensor = 0,
+           .window = d.window,
+           .ahead = d.injected && !d.injected_causal,
+           .chunked = d.chunked_attention}};
 }
 
 // By heads: Q, K and V by their output rows (whole heads, a query head's
@@ -1949,7 +1959,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       return std::unexpected(std::format("{} rows and a window of {} in a ring of {} cells",
                                          seg.rows, d.window, cells.capacity));
     }
-    auto mask = f.step.Mask(s, cells, d.window, d.injected, false, d.chunked_attention);
+    auto mask = f.step.Mask(s, cells, d.window, d.injected && !d.injected_causal, false,
+                            d.chunked_attention);
     if (!mask) return std::unexpected(mask.error());
     b.SetOwner(static_cast<std::uint8_t>(s));
     // A chunked ring's segment reads its own chunk's cells (ReadFirst).
@@ -2714,7 +2725,11 @@ std::expected<void, std::string> Reference(RefIO& io) {
           // these arithmetic held positions (c < end above); the device mask
           // bounds it explicitly (engine/step_inputs.cc).
           visible[c] =
-              held >= 0 && (held <= p ? in_win : d.injected && std::cmp_less(held, end)) ? 1U : 0U;
+              held >= 0 &&
+                      (held <= p ? in_win
+                                 : d.injected && !d.injected_causal && std::cmp_less(held, end))
+                  ? 1U
+                  : 0U;
           bias_at(held);
         }
         AttendCacheRow(
