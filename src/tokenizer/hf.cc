@@ -4,23 +4,29 @@
 #include "tokenizer/hf.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <optional>
+#include <queue>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "base/json.h"
+#include "base/media.h"
 #include "base/work_pulse.h"
 #include "tokenizer/error.h"
 #include "tokenizer/pretokenize.h"
 #include "tokenizer/tokenizer.h"
+#include "tokenizer/unicode.h"
 
 namespace llmp::tokenizer {
 namespace {
@@ -840,6 +846,194 @@ std::expected<TokenizerSpec, Error> ReadHfSlowTokenizer(std::string_view vocab_j
   auto spec = ReadHfTokenizer(json);
   if (!spec) return spec;
   if (auto applied = ApplyHfTokenizerConfig(tokenizer_config, *spec); !applied)
+    return std::unexpected(applied.error());
+  return spec;
+}
+
+std::expected<TokenizerSpec, Error> ReadHfTiktokenTokenizer(std::string_view tiktoken_model,
+                                                            std::string_view tokenizer_config) {
+  auto config = base::json::Parse(tokenizer_config);
+  if (!config || !config->root().is_object())
+    return Fail(Rule::kFormat, "tokenizer_config.json does not parse");
+  const auto regex = StringMember(config->root(), "pretokenize_regex");
+  if (!regex || regex->empty())
+    return Fail(Rule::kUnsupported, "tiktoken tokenizer_config.json lacks pretokenize_regex");
+
+  struct RawEntry {
+    std::string bytes;
+    std::uint32_t rank = 0;
+  };
+  std::vector<RawEntry> entries;
+  std::size_t max_rank = 0;
+  bool any_entry = false;
+  std::size_t at = 0;
+  std::uint64_t line_no = 0;
+  while (at < tiktoken_model.size()) {
+    if ((line_no & 0x3FFU) == 0 && !base::Pulse())
+      return Fail(Rule::kCancelled, "tiktoken.model parsing was asked to stop", line_no);
+    std::size_t end = tiktoken_model.find('\n', at);
+    if (end == std::string_view::npos) end = tiktoken_model.size();
+    std::string_view line = tiktoken_model.substr(at, end - at);
+    at = end + 1;
+    ++line_no;
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line.empty()) continue;
+    const std::size_t space = line.find(' ');
+    if (space == std::string_view::npos || space == 0 || space + 1 >= line.size() ||
+        line.find(' ', space + 1) != std::string_view::npos)
+      return Fail(Rule::kFormat, "a tiktoken.model line is not '<base64> <rank>'", line_no);
+    const std::string_view b64 = line.substr(0, space);
+    if (b64.find_first_of("\t\r") != std::string_view::npos)
+      return Fail(Rule::kFormat, "tiktoken.model token contains whitespace", line_no);
+    const std::string_view rank_text = line.substr(space + 1);
+    std::size_t rank = 0;
+    const auto parsed =
+        std::from_chars(rank_text.data(), rank_text.data() + rank_text.size(), rank);
+    if (parsed.ec != std::errc{} || parsed.ptr != rank_text.data() + rank_text.size() ||
+        rank >= kMaxVocabulary)
+      return Fail(Rule::kVocabulary, "tiktoken.model rank is invalid or outside vocabulary",
+                  line_no);
+    if (entries.size() >= kMaxVocabulary)
+      return Fail(Rule::kVocabulary, "tiktoken.model exceeds maximum vocabulary size", line_no);
+    auto decoded = base::Base64Decode(b64, kMaxTokenBytes);
+    if (!decoded || decoded->empty())
+      return Fail(Rule::kFormat, "tiktoken.model token is not valid non-empty base64", line_no);
+    std::string raw(reinterpret_cast<const char*>(decoded->data()), decoded->size());
+    entries.push_back({.bytes = std::move(raw), .rank = static_cast<std::uint32_t>(rank)});
+    max_rank = std::max(max_rank, rank);
+    any_entry = true;
+  }
+  if (!any_entry || entries.size() != max_rank + 1)
+    return Fail(Rule::kVocabulary, "tiktoken.model ranks are not dense from 0");
+
+  const std::size_t count = entries.size();
+  std::vector<std::string> raw_by_rank(count);
+  std::vector<bool> seen(count, false);
+  for (auto& e : entries) {
+    if (seen[e.rank]) return Fail(Rule::kVocabulary, "duplicate rank in tiktoken.model", e.rank);
+    seen[e.rank] = true;
+    raw_by_rank[e.rank] = std::move(e.bytes);
+  }
+  entries.clear();
+
+  // Map raw byte sequences to their rank and verify all 256 single bytes exist.
+  std::unordered_map<std::string_view, std::uint32_t> rank_of;
+  rank_of.reserve(count);
+  for (std::size_t r = 0; r < count; ++r) {
+    auto [it, inserted] = rank_of.emplace(raw_by_rank[r], static_cast<std::uint32_t>(r));
+    if (!inserted) return Fail(Rule::kVocabulary, "duplicate token bytes in tiktoken.model", r);
+  }
+  for (unsigned b = 0; b < 256; ++b) {
+    const char ch = static_cast<char>(b);
+    if (!rank_of.contains(std::string_view(&ch, 1)))
+      return Fail(Rule::kVocabulary, "tiktoken.model is missing a single-byte token", b);
+  }
+
+  // GPT-2 byte alphabet: printable Latin-1 bytes map to themselves, others to U+0100+.
+  std::array<std::string, 256> byte_utf8{};
+  char32_t next_cp = 256;
+  for (unsigned b = 0; b < 256; ++b) {
+    const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+    const char32_t cp = printable ? static_cast<char32_t>(b) : next_cp++;
+    unicode::AppendUtf8(cp, byte_utf8[b]);
+  }
+  const auto byte_encode = [&](std::string_view raw) -> std::string {
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (const char ch : raw) out += byte_utf8[static_cast<unsigned char>(ch)];
+    return out;
+  };
+
+  TokenizerSpec spec;
+  spec.pre_tokenizer = PreTokenizer::kByteBpe;
+  spec.normalization = Normalization::kNone;
+  spec.split_expressions = {std::string(*regex)};
+  spec.split_dialect = RegexDialect::kHuggingFace;
+  spec.tokens.resize(count);
+  spec.kinds.assign(count, TokenKind::kNormal);
+  for (std::size_t r = 0; r < count; ++r) {
+    spec.tokens[r] = byte_encode(raw_by_rank[r]);
+    if (spec.tokens[r].size() > kMaxTokenBytes)
+      return Fail(Rule::kVocabulary, "tiktoken.model token exceeds maximum token bytes", r);
+  }
+
+  // Reconstruct BPE merges in ascending rank order (identical to TikTokenConverter):
+  // for each multi-byte token of rank r, greedily merge adjacent spans by lowest
+  // rank < r (leftmost on tie) in O(L log L) time via a doubly-linked span list
+  // and min-heap; when two spans remain, their pair is the merge forming rank r.
+  spec.merges.reserve(count);
+  constexpr std::size_t kNoSpan = std::numeric_limits<std::size_t>::max();
+  struct MergeCand {
+    std::uint32_t rank;
+    std::size_t left;
+    std::size_t left_end;
+    std::size_t right_end;
+    bool operator>(const MergeCand& o) const noexcept {
+      return rank != o.rank ? rank > o.rank : left > o.left;
+    }
+  };
+  std::vector<std::size_t> span_end;
+  std::vector<std::size_t> prev;
+  std::vector<std::size_t> next;
+  std::vector<bool> alive;
+  for (std::size_t r = 0; r < count; ++r) {
+    if ((r & 0x3FFU) == 0 && !base::Pulse())
+      return Fail(Rule::kCancelled, "tiktoken.model merge reconstruction was asked to stop", r);
+    const std::string_view raw = raw_by_rank[r];
+    const std::size_t len = raw.size();
+    if (len < 2) continue;
+    span_end.resize(len);
+    prev.resize(len);
+    next.resize(len);
+    alive.assign(len, true);
+    for (std::size_t i = 0; i < len; ++i) {
+      span_end[i] = i + 1;
+      prev[i] = i == 0 ? kNoSpan : i - 1;
+      next[i] = i + 1 < len ? i + 1 : kNoSpan;
+    }
+    std::priority_queue<MergeCand, std::vector<MergeCand>, std::greater<>> heap;
+    const auto push_pair = [&](std::size_t u) {
+      if (u == kNoSpan || !alive[u]) return;
+      const std::size_t v = next[u];
+      if (v == kNoSpan || !alive[v]) return;
+      const std::string_view piece = raw.substr(u, span_end[v] - u);
+      const auto it = rank_of.find(piece);
+      if (it != rank_of.end() && it->second < r) {
+        heap.push(
+            {.rank = it->second, .left = u, .left_end = span_end[u], .right_end = span_end[v]});
+      }
+    };
+    for (std::size_t i = 0; i + 1 < len; ++i) push_pair(i);
+    std::size_t active = len;
+    while (active > 2 && !heap.empty()) {
+      const MergeCand cand = heap.top();
+      heap.pop();
+      const std::size_t u = cand.left;
+      if (!alive[u]) continue;
+      const std::size_t v = next[u];
+      if (v == kNoSpan || !alive[v] || span_end[u] != cand.left_end ||
+          span_end[v] != cand.right_end)
+        continue;
+      span_end[u] = span_end[v];
+      alive[v] = false;
+      const std::size_t w = next[v];
+      next[u] = w;
+      if (w != kNoSpan) prev[w] = u;
+      --active;
+      if (prev[u] != kNoSpan) push_pair(prev[u]);
+      push_pair(u);
+    }
+    if (active == 2) {
+      const std::size_t v = next[0];
+      const std::string_view left = raw.substr(0, span_end[0]);
+      const std::string_view right = raw.substr(v, span_end[v] - v);
+      if (rank_of.contains(left) && rank_of.contains(right)) {
+        spec.merges.emplace_back(byte_encode(left), byte_encode(right));
+      }
+    }
+  }
+
+  if (auto applied = ApplyHfTokenizerConfig(tokenizer_config, spec); !applied)
     return std::unexpected(applied.error());
   return spec;
 }

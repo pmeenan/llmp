@@ -2120,6 +2120,13 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
   // - 12827f24...: unsloth/Qwen3.8-Flash-Next-GGUF@38bb39ee (GGUF tokenizer.chat_template; also
   //   unsloth/Qwen3.8-27B-GGUF@4ca72078)
   // - 5a38bfa0...: Qwen/Qwen3-Coder-30B-A3B-Instruct@b2cff646 (chat-template corpus)
+  // - 33d8fe1c...: Qwen/Qwen4-35B-A3B@e45bb952 (tokenizer-compat/chat_template.jinja; also
+  //   Qwen/Qwen4-35B-A3B-FP8@aeea6b31, RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103,
+  //   kenwaylabs/Qwen4-35B-A3B-NVFP4-FP8-Attn@629eca16, turboderp/Qwen4-35B-A3B-exl3@e13beea6)
+  // - fa5c7fb0...: ggml-org/Qwen4-35B-A3B-GGUF@a13293c9 (GGUF tokenizer.chat_template; also
+  //   ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF@59927ab1)
+  // - 50383841...: unsloth/Qwen4-35B-A3B-MLX-4bit@ee9d2107 (chat_template.jinja; also
+  //   unsloth/Qwen4-35B-A3B-GGUF@252c8a4e)
   if (sha256 == "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715" ||
       sha256 == "575fb74f54ed264df9047d0ecce3c98938aae953fb4f50356675706264cbb68a" ||
       sha256 == "58933db77d3099b4f78c55a38347a72e1ea05b97d6bd8f38775303dc0194e0a9" ||
@@ -2131,7 +2138,10 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
       sha256 == "f55f52930aa8bf44ab5cb85f99370fcc3c56e9a85640b812086d5330bce5d86b" ||
       sha256 == "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041" ||
       sha256 == "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce" ||
-      sha256 == "5a38bfa05833266240066aedc497decc9b00cc0d3e3b8cceea98cf530196ab06")
+      sha256 == "5a38bfa05833266240066aedc497decc9b00cc0d3e3b8cceea98cf530196ab06" ||
+      sha256 == "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0" ||
+      sha256 == "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f" ||
+      sha256 == "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78")
     return &QwenToolCalls();
 
   // Qwen JSON envelope (`<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>`):

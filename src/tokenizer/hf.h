@@ -56,6 +56,14 @@ std::expected<TokenizerSpec, Error> ReadHfSlowTokenizer(std::string_view vocab_j
                                                         std::string_view merges_txt,
                                                         std::string_view tokenizer_config);
 
+// A tiktoken BPE vocabulary file (base64-encoded bytes and dense rank per line,
+// as Qwen4's root `tiktoken.model` ships) paired with its `tokenizer_config.json`
+// carrying `pretokenize_regex` and special-token metadata. Converts the ranked
+// byte vocabulary into the equivalent byte-level BPE `TokenizerSpec` and applies
+// `ApplyHfTokenizerConfig`.
+std::expected<TokenizerSpec, Error> ReadHfTiktokenTokenizer(std::string_view tiktoken_model,
+                                                            std::string_view tokenizer_config);
+
 }  // namespace llmp::tokenizer
 
 #endif  // LLMP_TOKENIZER_HF_H_

@@ -835,5 +835,69 @@ TEST(ImportSafetensorsTest, ModelOptGgmlPackedValidationAndBlockConfigsHardening
   EXPECT_EQ(r_fields.error().rule, Rule::kBounds);
 }
 
+TEST_F(ScratchTest, SafetensorsDiscoversTokenizerCompatAndTiktokenFallback) {
+  // Case 1: Checkpoint with root tiktoken.model + tokenizer_config.json and
+  // tokenizer-compat/{tokenizer.json, chat_template.jinja, tokenizer_config.json} (Qwen4 layout).
+  const auto compat_dir = dir_ / "qwen4_compat";
+  Write(compat_dir / "config.json", R"({"model_type":"qwen4"})");
+  Write(compat_dir / "model.safetensors", Shard({E("w", "F32", {4})}));
+  Write(compat_dir / "tiktoken.model", std::string_view("IQ== 0\n"));
+  Write(compat_dir / "tokenizer_config.json", R"({"tokenizer_class":"Qwen4Tokenizer"})");
+  Write(compat_dir / "tokenizer-compat" / "tokenizer.json", R"({"version":"1.0"})");
+  Write(compat_dir / "tokenizer-compat" / "chat_template.jinja",
+        std::string_view("{{ messages }}"));
+  Write(compat_dir / "tokenizer-compat" / "tokenizer_config.json",
+        R"({"tokenizer_class":"TokenizersBackend"})");
+
+  const auto c1 = ReadCheckpoint(compat_dir);
+  ASSERT_TRUE(c1.has_value()) << c1.error().ToString();
+  std::map<std::string, std::filesystem::path> kept1;
+  for (const SourceFile& f : c1->files) kept1.emplace(f.name, f.path);
+  EXPECT_TRUE(kept1.contains("tokenizer.json"));
+  EXPECT_EQ(kept1["tokenizer.json"].parent_path().filename(), "tokenizer-compat");
+  EXPECT_TRUE(kept1.contains("chat_template.jinja"));
+  EXPECT_EQ(kept1["chat_template.jinja"].parent_path().filename(), "tokenizer-compat");
+  // Root tokenizer_config.json wins over tokenizer-compat/tokenizer_config.json.
+  ASSERT_TRUE(kept1.contains("tokenizer_config.json"));
+  EXPECT_EQ(kept1["tokenizer_config.json"].parent_path(), compat_dir);
+  // tiktoken.model is omitted when tokenizer-compat/tokenizer.json supplies a fast tokenizer.
+  EXPECT_FALSE(kept1.contains("tiktoken.model"));
+
+  // Case 2: Checkpoint with tiktoken.model + tokenizer_config.json only (no tokenizer-compat/).
+  const auto tik_dir = dir_ / "tiktoken_only";
+  Write(tik_dir / "config.json", R"({"model_type":"qwen4"})");
+  Write(tik_dir / "model.safetensors", Shard({E("w", "F32", {4})}));
+  Write(tik_dir / "tiktoken.model", std::string_view("IQ== 0\n"));
+  Write(tik_dir / "tokenizer_config.json", R"({"tokenizer_class":"Qwen4Tokenizer"})");
+
+  const auto c2 = ReadCheckpoint(tik_dir);
+  ASSERT_TRUE(c2.has_value()) << c2.error().ToString();
+  std::set<std::string> kept2;
+  for (const SourceFile& f : c2->files) kept2.insert(f.name);
+  EXPECT_TRUE(kept2.contains("tiktoken.model"));
+  EXPECT_TRUE(kept2.contains("tokenizer_config.json"));
+
+  // Case 3: Symlink inside tokenizer-compat/ escaping the checkpoint tree is skipped,
+  // and an escaped tokenizer-compat/tokenizer.json does NOT suppress root tiktoken.model.
+  const auto esc_dir = dir_ / "compat_escape";
+  Write(esc_dir / "config.json", R"({"model_type":"qwen4"})");
+  Write(esc_dir / "model.safetensors", Shard({E("w", "F32", {4})}));
+  Write(esc_dir / "tiktoken.model", std::string_view("IQ== 0\n"));
+  Write(dir_ / "outside.jinja", std::string_view("secret"));
+  Write(dir_ / "outside.json", std::string_view("{}"));
+  std::filesystem::create_directories(esc_dir / "tokenizer-compat");
+  std::filesystem::create_symlink(dir_ / "outside.jinja",
+                                  esc_dir / "tokenizer-compat" / "chat_template.jinja");
+  std::filesystem::create_symlink(dir_ / "outside.json",
+                                  esc_dir / "tokenizer-compat" / "tokenizer.json");
+  const auto c3 = ReadCheckpoint(esc_dir);
+  ASSERT_TRUE(c3.has_value()) << c3.error().ToString();
+  ASSERT_EQ(c3->skipped.size(), 2U);
+  std::set<std::string> kept3;
+  for (const SourceFile& f : c3->files) kept3.insert(f.name);
+  EXPECT_TRUE(kept3.contains("tiktoken.model"));
+  EXPECT_FALSE(kept3.contains("tokenizer.json"));
+}
+
 }  // namespace
 }  // namespace llmp::import

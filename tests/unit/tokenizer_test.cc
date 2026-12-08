@@ -6,6 +6,7 @@
 // GGUF and tokenizer.json readers as untrusted input. The real vocabularies
 // and the references' outputs are tokenizer_models_test's.
 
+#include "base/media.h"
 #include "tokenizer/tokenizer.h"
 
 #include <gtest/gtest.h>
@@ -3804,4 +3805,139 @@ TEST(PreTokenize, M35PresetsSplitHanDigitGroupsAndStages) {
   EXPECT_EQ(Pieces("ufakzeka", "日本語1234#tag"), (Strings{"日本語", "123", "4", "#tag"}));
   EXPECT_EQ(Pieces("bailingmoe", "Hello's 42!"), (Strings{"Hello", "'s", " ", "4", "2", "!"}));
   EXPECT_EQ(Pieces("seed-coder", "fn's 123"), (Strings{"fn", "'s", " ", "1", "2", "3"}));
+}
+
+TEST(PreTokenizer, Qwen4GgufPresetResolvesAndMatchesQwen35) {
+  auto preset = tok::ReadPreTokenizerPreset("qwen4");
+  ASSERT_TRUE(preset.has_value()) << preset.error().ToString();
+  auto q35 = tok::ReadPreTokenizerPreset("qwen35");
+  ASSERT_TRUE(q35.has_value()) << q35.error().ToString();
+  EXPECT_EQ(preset->expressions, q35->expressions);
+  EXPECT_EQ(preset->ignore_merges, q35->ignore_merges);
+  EXPECT_EQ(preset->add_bos, q35->add_bos);
+  for (const auto& expr : preset->expressions) {
+    EXPECT_TRUE(tok::Regex::Compile(expr, tok::RegexDialect::kGguf).has_value()) << expr;
+  }
+  EXPECT_TRUE(tok::ReadGgufTokenizer(SmallGguf("qwen4").Bytes()).has_value());
+
+  const std::string_view samples[] = {
+      "Hello, world!",
+      "It's don't we're I've I'm they'll she'd IT'S DON'T",
+      "cafe\xCC\x81 na\xC3\xAFve 1234567890",
+      "def fib(n: int) -> int:\n    return n\n",
+      "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C\xEF\xBC\x81",
+  };
+  for (const auto sample : samples) {
+    EXPECT_EQ(Pieces("qwen4", sample), Pieces("qwen35", sample)) << sample;
+  }
+}
+
+TEST(HfTokenizer, TiktokenModelLoadsReconstructsMergesAndRefusesMalformed) {
+  // Build a minimal valid tiktoken.model with all 256 single bytes + merged multi-byte tokens,
+  // mixing CRLF and LF line endings (as Qwen4 checkpoints do).
+  std::string tiktoken;
+  for (unsigned b = 0; b < 256; ++b) {
+    const std::uint8_t byte = static_cast<std::uint8_t>(b);
+    tiktoken += llmp::base::Base64Encode(std::span<const std::uint8_t>(&byte, 1));
+    tiktoken += ' ';
+    tiktoken += std::to_string(b);
+    tiktoken += (b % 2 == 0) ? "\r\n" : "\n";
+  }
+  const auto add_tok = [&](std::string_view s, unsigned rank) {
+    std::vector<std::uint8_t> bytes(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) bytes[i] = static_cast<std::uint8_t>(s[i]);
+    tiktoken += llmp::base::Base64Encode(bytes);
+    tiktoken += ' ';
+    tiktoken += std::to_string(rank);
+    tiktoken += "\r\n";
+  };
+  add_tok("he", 256);
+  add_tok("ll", 257);
+  add_tok("hel", 258);
+  add_tok("hell", 259);
+  add_tok("hello", 260);
+
+  constexpr std::string_view kConfig = R"({
+    "tokenizer_class": "Qwen4Tokenizer",
+    "eos_token": "<|im_end|>",
+    "pad_token": "<|endoftext|>",
+    "add_bos_token": false,
+    "pretokenize_regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "added_tokens_decoder": {
+      "261": {"content": "<|endoftext|>", "lstrip": false, "normalized": false, "rstrip": false, "single_word": false, "special": true},
+      "262": {"content": "<|im_start|>", "lstrip": false, "normalized": false, "rstrip": false, "single_word": false, "special": true},
+      "263": {"content": "<|im_end|>", "lstrip": false, "normalized": false, "rstrip": false, "single_word": false, "special": true},
+      "264": {"content": "<think>", "lstrip": false, "normalized": false, "rstrip": false, "single_word": false, "special": true}
+    }
+  })";
+
+  auto spec = tok::ReadHfTiktokenTokenizer(tiktoken, kConfig);
+  ASSERT_TRUE(spec.has_value()) << spec.error().ToString();
+  EXPECT_EQ(spec->eos, 263);
+  EXPECT_EQ(spec->tokens.size(), 265U);
+  auto tokenizer = tok::Tokenizer::Create(std::move(*spec));
+  ASSERT_TRUE(tokenizer.has_value()) << tokenizer.error().ToString();
+
+  std::vector<tok::TokenId> ids;
+  ASSERT_TRUE(tokenizer->Encode("<|im_start|>hello<|im_end|><think>",
+                                {.special = tok::SpecialTokens::kParse}, ids));
+  EXPECT_EQ(ids, (std::vector<tok::TokenId>{262, 260, 263, 264}));
+
+  // Refusals: missing pretokenize_regex, non-dense ranks, invalid base64, missing byte.
+  EXPECT_FALSE(tok::ReadHfTiktokenTokenizer(tiktoken, R"({"tokenizer_class":"Qwen4Tokenizer"})"));
+  EXPECT_FALSE(tok::ReadHfTiktokenTokenizer(tiktoken, "{malformed"));
+  EXPECT_FALSE(tok::ReadHfTiktokenTokenizer("IQ== 0\nIg== 2\n", kConfig));
+  EXPECT_FALSE(tok::ReadHfTiktokenTokenizer("!!! 0\n", kConfig));
+  EXPECT_FALSE(tok::ReadHfTiktokenTokenizer("IQ== 0\n", kConfig));
+  // Adversarial: rank overflow / out-of-range / negative, duplicate rank, whitespace in b64,
+  // added token colliding with base rank with different text.
+  EXPECT_FALSE(tok::ReadHfTiktokenTokenizer("IQ== 999999999999999999999999\n", kConfig));
+  EXPECT_FALSE(tok::ReadHfTiktokenTokenizer("IQ== -1\n", kConfig));
+  EXPECT_FALSE(tok::ReadHfTiktokenTokenizer("IQ== 0\nIg== 0\nIw== 2\n", kConfig));
+  EXPECT_FALSE(tok::ReadHfTiktokenTokenizer("\tIQ== 0\n", kConfig));
+  EXPECT_FALSE(tok::ReadHfTiktokenTokenizer(
+      tiktoken,
+      R"({"pretokenize_regex":"\\S+","added_tokens_decoder":{"0":{"content":"x","special":true}}})"));
+  // Oversized token (> kMaxTokenBytes after byte-encoding: 600 NUL bytes -> 1200 UTF-8 bytes).
+  {
+    std::string over = tiktoken;
+    std::vector<std::uint8_t> big(600, 0);
+    over += llmp::base::Base64Encode(big) + " 261\n";
+    EXPECT_FALSE(tok::ReadHfTiktokenTokenizer(over, kConfig));
+  }
+  // NUL-byte multi-byte token + leftmost tie-breaking ("aaa") + long merge chain (O(L log L)).
+  {
+    std::string chain;
+    for (unsigned b = 0; b < 256; ++b) {
+      const std::uint8_t byte = static_cast<std::uint8_t>(b);
+      chain += llmp::base::Base64Encode(std::span<const std::uint8_t>(&byte, 1));
+      chain += ' ';
+      chain += std::to_string(b);
+      chain += '\n';
+    }
+    unsigned next_rank = 256;
+    const auto push = [&](std::string_view bytes) {
+      chain += llmp::base::Base64Encode(std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
+      chain += ' ';
+      chain += std::to_string(next_rank++);
+      chain += '\n';
+    };
+    push(std::string_view("\x00\x01", 2));
+    std::string run = "a";
+    for (int k = 2; k <= 512; ++k) {
+      run.push_back('a');
+      push(run);
+    }
+    auto cspec = tok::ReadHfTiktokenTokenizer(chain, R"({"pretokenize_regex":"\\S+|\\s+"})");
+    ASSERT_TRUE(cspec.has_value()) << cspec.error().ToString();
+    auto ctok = tok::Tokenizer::Create(std::move(*cspec));
+    ASSERT_TRUE(ctok.has_value()) << ctok.error().ToString();
+    std::vector<tok::TokenId> out;
+    ASSERT_TRUE(ctok->Encode(run, {}, out));
+    EXPECT_EQ(out, (std::vector<tok::TokenId>{static_cast<tok::TokenId>(next_rank - 1)}));
+    std::string decoded;
+    ASSERT_TRUE(ctok->Decode(std::vector<tok::TokenId>{256}, {}, decoded));
+    EXPECT_EQ(decoded, std::string_view("\x00\x01", 2));
+  }
 }

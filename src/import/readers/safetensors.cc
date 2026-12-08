@@ -892,19 +892,36 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   // role whatever the model. Never follow a kept-file link outside the
   // checkpoint tree (HF cache blobs count).
   bool has_generation_config = false;
+  std::error_code compat_error;
+  const auto compat_dir = *root / "tokenizer-compat";
+  const auto compat_status = std::filesystem::status(compat_dir, compat_error);
+  if (compat_error && compat_error != std::errc::no_such_file_or_directory)
+    return Fail(Rule::kIo, "cannot stat the checkpoint's tokenizer-compat");
+  const bool has_compat =
+      !compat_error && std::filesystem::is_directory(compat_status) &&
+      ResolvesInside(*root, compat_dir);
   std::error_code fast_error;
-  const bool fast_tokenizer = std::filesystem::exists(*root / "tokenizer.json", fast_error);
+  bool fast_tokenizer = std::filesystem::exists(*root / "tokenizer.json", fast_error);
   if (fast_error) return Fail(Rule::kIo, "cannot stat the checkpoint's tokenizer.json");
+  if (fast_tokenizer) fast_tokenizer = ResolvesInside(*root, *root / "tokenizer.json");
+  if (!fast_tokenizer && has_compat) {
+    fast_tokenizer = std::filesystem::exists(compat_dir / "tokenizer.json", fast_error);
+    if (fast_error)
+      return Fail(Rule::kIo, "cannot stat the checkpoint's tokenizer-compat/tokenizer.json");
+    if (fast_tokenizer) fast_tokenizer = ResolvesInside(*root, compat_dir / "tokenizer.json");
+  }
+  std::set<std::string_view> kept_names;
   for (const auto* const name :
        {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
         "generation_config.json", "chat_template.jinja", "chat_template.json", "tokenizer.model",
         "preprocessor_config.json", "processor_config.json", "image_processor_config.json",
         "video_preprocessor_config.json", "feature_extractor_config.json",
-        // A slow tokenizer's files, kept only where the checkpoint has no
-        // tokenizer.json (runtime ReadChatAssets reads them then).
-        "vocab.json", "merges.txt"}) {
+        // A slow or tiktoken tokenizer's files, kept only where the checkpoint
+        // has no tokenizer.json (runtime ReadChatAssets reads them then).
+        "vocab.json", "merges.txt", "tiktoken.model"}) {
     const auto path = *root / name;
-    if ((std::string_view(name) == "vocab.json" || std::string_view(name) == "merges.txt") &&
+    if ((std::string_view(name) == "vocab.json" || std::string_view(name) == "merges.txt" ||
+         std::string_view(name) == "tiktoken.model") &&
         fast_tokenizer)
       continue;
     auto file = OpenCheckpointFileIfPresent(path, kNoItem);
@@ -919,6 +936,29 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
     }
     auto text = keep(name, **file, artifact::kMaxMetadataBytes);
     if (!text) return std::unexpected(text.error());
+    kept_names.insert(name);
+  }
+  // Standard HF compatibility subfolder (e.g. Qwen4's `tokenizer-compat/`):
+  // fill in any missing root tokenizer or chat template documents under their
+  // standard flat metadata names so prepared artifacts serve without overrides.
+  if (has_compat) {
+    for (const auto* const name :
+         {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
+          "chat_template.jinja", "chat_template.json"}) {
+      if (kept_names.contains(name)) continue;
+      const auto path = compat_dir / name;
+      auto file = OpenCheckpointFileIfPresent(path, kNoItem);
+      if (!file) return std::unexpected(file.error());
+      if (!*file) continue;
+      if (!ResolvesInside(*root, path)) {
+        skipped_files.push_back({std::string("tokenizer-compat/") + name,
+                                 "kept document resolves outside the checkpoint tree"});
+        continue;
+      }
+      auto text = keep(name, **file, artifact::kMaxMetadataBytes);
+      if (!text) return std::unexpected(text.error());
+      kept_names.insert(name);
+    }
   }
 
   const auto is_sampling_key = [](std::string_view k) {

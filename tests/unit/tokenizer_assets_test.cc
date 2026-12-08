@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -14,6 +15,7 @@
 
 #include "artifact/artifact.h"
 #include "artifact_writer.h"
+#include "base/media.h"
 #include "config/node_config.h"
 #include "expected_error.h"
 #include "runtime/model_settings.h"
@@ -243,6 +245,37 @@ TEST_F(TokenizerAssets, ValidKeptAssetsAreOverriddenAndMissingOverrideDoesNotFal
   missing_template.name = "m";
   missing_template.chat_template = path_ / "does-not-exist.jinja";
   EXPECT_FALSE(llmp::runtime::ReadChatAssets(*artifact, missing_template));
+}
+
+TEST_F(TokenizerAssets, KeptTiktokenModelLoadsAndAppliesTheKeptConfig) {
+  std::string tiktoken;
+  for (unsigned b = 0; b < 256; ++b) {
+    const std::uint8_t byte = static_cast<std::uint8_t>(b);
+    tiktoken += llmp::base::Base64Encode(std::span<const std::uint8_t>(&byte, 1));
+    tiktoken += ' ';
+    tiktoken += std::to_string(b);
+    tiktoken += '\n';
+  }
+  const std::uint8_t hi[] = {'h', 'i'};
+  tiktoken += llmp::base::Base64Encode(hi) + " 256\n";
+  const std::string config =
+      R"({"eos_token":"<|im_end|>","pretokenize_regex":"\\S+|\\s+",)"
+      R"("added_tokens_decoder":{"257":{"content":"<|im_end|>","lstrip":false,)"
+      R"("normalized":false,"rstrip":false,"single_word":false,"special":true}}})";
+  const auto artifact = llmp::artifact::Artifact::Open(PublishWith(
+      path_ / "store", {{"tiktoken.model", tiktoken}, {"tokenizer_config.json", config}}));
+  ASSERT_TRUE(artifact)
+      << llmp::test_support::Failed(artifact, &llmp::artifact::Error::ToString).value_or("");
+  auto assets = llmp::runtime::ReadChatAssets(*artifact, {});
+  ASSERT_TRUE(assets) << llmp::test_support::Failed(assets).value_or("");
+  EXPECT_EQ(assets->from, "tiktoken.model");
+  auto tokenizer = llmp::tokenizer::Tokenizer::Create(std::move(assets->spec));
+  ASSERT_TRUE(tokenizer)
+      << llmp::test_support::Failed(tokenizer, &llmp::tokenizer::Error::ToString).value_or("");
+  std::vector<llmp::tokenizer::TokenId> ids;
+  ASSERT_TRUE(tokenizer->Encode("hi<|im_end|>",
+                                {.special = llmp::tokenizer::SpecialTokens::kParse}, ids));
+  EXPECT_EQ(ids, (std::vector<llmp::tokenizer::TokenId>{256, 257}));
 }
 
 }  // namespace

@@ -817,12 +817,26 @@ std::expected<ChatAssets, std::string> ReadChatAssets(const ja::Artifact& target
     // The configuration's override, read as its extension says.
     auto read = ReadRegularFile(*entry.tokenizer, kMaxTokenizerBytes);
     if (!read) return std::unexpected(read.error());
-    const bool model = entry.tokenizer->extension() == ".model";
-    auto spec =
-        model ? tokenizer::ReadSentencePieceTokenizer(*read) : tokenizer::ReadHfTokenizer(*read);
+    const bool tiktoken = entry.tokenizer->filename() == "tiktoken.model";
+    const bool model = !tiktoken && entry.tokenizer->extension() == ".model";
+    std::expected<tokenizer::TokenizerSpec, tokenizer::Error> spec =
+        std::unexpected(tokenizer::Error{tokenizer::Rule::kFormat, ""});
+    if (tiktoken) {
+      auto config = kept("tokenizer_config.json");
+      if (!config) return std::unexpected(config.error());
+      if (!*config)
+        return Error(std::format("{}: tiktoken.model override requires kept tokenizer_config.json",
+                                 entry.tokenizer->string()));
+      spec = tokenizer::ReadHfTiktokenTokenizer(*read, **config);
+    } else {
+      spec =
+          model ? tokenizer::ReadSentencePieceTokenizer(*read) : tokenizer::ReadHfTokenizer(*read);
+    }
     if (!spec)
       return Error(std::format("{}: {}", entry.tokenizer->string(), spec.error().ToString()));
-    if (auto applied = configure(*spec); !applied) return std::unexpected(applied.error());
+    if (!tiktoken) {
+      if (auto applied = configure(*spec); !applied) return std::unexpected(applied.error());
+    }
     assets.spec = std::move(*spec);
     assets.from = entry.tokenizer->string();
     // A GGUF's own template still applies unless that is overridden too.
@@ -865,13 +879,25 @@ std::expected<ChatAssets, std::string> ReadChatAssets(const ja::Artifact& target
       if (!spec) return Error("vocab.json and merges.txt: " + spec.error().ToString());
       assets.spec = std::move(*spec);
       assets.from = "vocab.json";
+    } else if (!*data && Keeps(target, "tiktoken.model") &&
+               Keeps(target, "tokenizer_config.json")) {
+      auto tiktoken_meta = target.ReadMetadata("tiktoken.model");
+      if (!tiktoken_meta)
+        return Error(std::format("tiktoken.model: {}", tiktoken_meta.error().ToString()));
+      auto config_meta = target.ReadMetadata("tokenizer_config.json");
+      if (!config_meta)
+        return Error(std::format("tokenizer_config.json: {}", config_meta.error().ToString()));
+      auto spec = tokenizer::ReadHfTiktokenTokenizer(*tiktoken_meta, *config_meta);
+      if (!spec) return Error("tiktoken.model: " + spec.error().ToString());
+      assets.spec = std::move(*spec);
+      assets.from = "tiktoken.model";
     } else if (!*data) {
       // Self-contained artifacts (owner, 2026-11-16): never fall back to a
       // source checkpoint; an import that kept no tokenizer is redone.
       return Error(std::format(
-          "the artifact keeps no tokenizer (GGUF metadata, tokenizer.json, tokenizer.model or "
-          "a slow tokenizer's files): re-import it from its source, or set models.{}.tokenizer "
-          "to override",
+          "the artifact keeps no tokenizer (GGUF metadata, tokenizer.json, tokenizer.model, "
+          "tiktoken.model or a slow tokenizer's files): re-import it from its source, or set "
+          "models.{}.tokenizer to override",
           entry.name));
     } else {
       auto spec = model ? tokenizer::ReadSentencePieceTokenizer(**data)

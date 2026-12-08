@@ -59,7 +59,7 @@ fixtures retain llama.cpp `b29c606e`; new Llama 3.2 evidence uses the locked
    transcribed from llama.cpp `d81235049384534c167caea52b85a694f6103d14`,
    `src/llama-vocab.cpp`. This includes `llama-bpe`/`llama3`/`llama-v3`,
    `gpt-2`/`phi-2`, `gpt-4o`, `tekken`, `starcoder`, `falcon`, `command-r`,
-   `qwen2`/`qwen35`, `deepseek-llm`/`deepseek-coder`/`deepseek-v3` and
+   `qwen2`/`qwen35`/`qwen4`, `deepseek-llm`/`deepseek-coder`/`deepseek-v3` and
    `joyai-llm`, with the pinned aliases recorded in `presets.cc`. Unknown
    names refuse. Explicit `default`, an empty name and absent byte-BPE `pre`
    select the pin's four-stage BPE default; this is distinct from GPT-2 and
@@ -67,6 +67,14 @@ fixtures retain llama.cpp `b29c606e`; new Llama 3.2 evidence uses the locked
    lookup before merges and automatic BOS; explicit GGUF BOS/EOS booleans
    override defaults, including false. HF supplies expressions directly:
    a new expression within the supported grammar needs no family code.
+   For Hugging Face safetensors checkpoints that ship a `tokenizer-compat/`
+   compatibility subfolder (such as Qwen4), the importer discovers missing root
+   tokenizer and chat-template documents (`tokenizer.json`,
+   `tokenizer_config.json`, `chat_template.jinja`, `chat_template.json`) from
+   `tokenizer-compat/` under their standard flat metadata names. Checkpoints
+   that ship only `tiktoken.model` plus `tokenizer_config.json` (carrying
+   `pretokenize_regex`) are also read natively (`ReadHfTiktokenTokenizer`),
+   reconstructing the rank-ordered BPE merges into `TokenizerSpec`.
 
    Matching chooses the first successful alternative at the leftmost position.
    The grammar includes UTF-8 literals, escaped metacharacters and whitespace,

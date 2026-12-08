@@ -921,4 +921,90 @@ TEST(ChatTemplates, SingleTokenStructuredImageTemplateFallsBackToExpandMedia) {
   ASSERT_EQ(rendered->media.size(), 1U);
 }
 
+TEST(ChatTemplate, Qwen4TemplateToolCallsAndThinkingEffortRender) {
+  // All three archived Qwen4 template hashes map to QwenToolCalls().
+  EXPECT_EQ(chat::ToolCallsForTemplate(
+                "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"),
+            &chat::QwenToolCalls());
+  EXPECT_EQ(chat::ToolCallsForTemplate(
+                "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f"),
+            &chat::QwenToolCalls());
+  EXPECT_EQ(chat::ToolCallsForTemplate(
+                "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78"),
+            &chat::QwenToolCalls());
+
+  // Faithful Qwen4 compat template subset exercising effort, thinking, macros,
+  // generation block, tool rendering, and stop-token detection.
+  chat::TokenFacts facts;
+  facts.eos = "<|im_end|>";
+  facts.control = {"<|im_start|>", "<|im_end|>",   "<think>",       "</think>",
+                   "<tool_call>",  "</tool_call>", "<|vision_start|>",
+                   "<|image_pad|>", "<|vision_end|>"};
+  constexpr std::string_view kQwen4Excerpt = R"(
+{%- macro render_content(content) -%}
+  {%- if content is string -%}{{- content -}}
+  {%- elif content is iterable and content is not mapping -%}
+    {%- for item in content -%}
+      {%- if item is string -%}{{- item -}}
+      {%- elif item.get('type') == 'text' -%}{{- item.get('text', '') | default('', true) -}}
+      {%- elif item.get('type') in ('image', 'image_url') -%}{{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
+{%- endmacro -%}
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if enable_thinking is none -%}
+  {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+  {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+  {%- set effort = 'off' -%}
+{%- endif -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.<|im_end|>\n' -}}
+{%- for message in messages -%}
+  {%- if message.get('role') in ('system', 'user') -%}
+    {{- '<|im_start|>' + message.get('role') + '\n' + render_content(message.get('content')) + '<|im_end|>\n' -}}
+  {%- elif message.get('role') == 'assistant' -%}
+    {{- '<|im_start|>assistant\n<think>' -}}
+    {%- generation -%}{{- '</think>' + (render_content(message.get('content')) | trim) + '<|im_end|>' -}}{%- endgeneration -%}{{- '\n' -}}
+  {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+  {{- '<|im_start|>assistant\n<think>' -}}
+  {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}
+)";
+  auto t = chat::ChatTemplate::ForText(kQwen4Excerpt, facts);
+  ASSERT_TRUE(t.has_value()) << t.error();
+  EXPECT_EQ(t->how(), chat::ChatTemplate::How::kInterpreted);
+  EXPECT_EQ(t->stop(), (std::vector<std::string>{"<|im_end|>"}));
+
+  chat::Conversation c;
+  c.messages = {chat::Message{.role = chat::Role::kUser, .content = chat::Content("Hello")}};
+  auto r_default = t->Render(c);
+  ASSERT_TRUE(r_default.has_value()) << r_default.error().reason;
+  EXPECT_EQ(r_default->text,
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+            "<|im_start|>user\nHello<|im_end|>\n"
+            "<|im_start|>assistant\n<think>");
+
+  c.enable_thinking = false;
+  auto r_off = t->Render(c);
+  ASSERT_TRUE(r_off.has_value()) << r_off.error().reason;
+  EXPECT_EQ(r_off->text,
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+            "<|im_start|>user\nHello<|im_end|>\n"
+            "<|im_start|>assistant\n<think></think>");
+
+  c.enable_thinking.reset();
+  c.reasoning_effort = "xhigh";
+  auto r_xhigh = t->Render(c);
+  ASSERT_TRUE(r_xhigh.has_value()) << r_xhigh.error().reason;
+  EXPECT_EQ(r_xhigh->text,
+            "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n"
+            "<|im_start|>user\nHello<|im_end|>\n"
+            "<|im_start|>assistant\n<think>");
+}
+
 }  // namespace
