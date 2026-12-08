@@ -3087,7 +3087,10 @@ Outputs DecomposeHcFold(D& d, const ParamBytes& params) {
     o.ids.at(o.n++) = b.Prepare(mixed, format::Encoding::kMxfp8, format::Layout::kScaleAtoms);
   }
   if (p.rounded && b.ok()) {
-    o.ids.at(o.n++) = b.Convert(mixed, format::Encoding::kBF16);
+    const auto rounded_enc = d.t(xn).format.encoding == format::Encoding::kF16
+                                 ? format::Encoding::kF16
+                                 : format::Encoding::kBF16;
+    o.ids.at(o.n++) = b.Convert(mixed, rounded_enc);
   }
   return o;
 }
@@ -3106,7 +3109,10 @@ Outputs DecomposeMatMulHcFold(D& d, const ParamBytes& params) {
   if (!b.ok()) return {};
   const TensorId mixed = HcFoldOf(d, d.s(2), gate, p.streams);
   if (!b.ok()) return {};
-  return One(p.rounded ? b.Convert(mixed, format::Encoding::kBF16) : mixed);
+  const auto rounded_enc = d.t(d.s(2)).format.encoding == format::Encoding::kF16
+                               ? format::Encoding::kF16
+                               : format::Encoding::kBF16;
+  return One(p.rounded ? b.Convert(mixed, rounded_enc) : mixed);
 }
 
 Outputs DecomposeHcCombine(D& d, const ParamBytes& params) {

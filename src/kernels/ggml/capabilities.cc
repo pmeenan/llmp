@@ -477,9 +477,9 @@ constexpr std::array<Rule, 2> kMxfp8Prepare = {
     {{.operand = 0, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = kOut, .encodings = kMxfp8, .layouts = kAtoms}}};
 constexpr std::array<Rule, 3> kBf16Product = {
-    {{.operand = 0, .encodings = kBf16, .layouts = kDense},
-     {.operand = 1, .encodings = kBf16, .layouts = kDense},
-     {.operand = kOut, .encodings = kF32Bf16, .layouts = kDense}}};
+    {{.operand = 0, .encodings = kBf16OrF16, .layouts = kDense},
+     {.operand = 1, .encodings = kBf16OrF16, .layouts = kDense},
+     {.operand = kOut, .encodings = kBf16OrF16OrF32, .layouts = kDense}}};
 // Widening, narrowing to F16, and F32 to I32 (a graph's own integer
 // values: a spatial grid's positions, exact below 2^24; ggml_cpy truncates).
 constexpr std::array<Rule, 2> kFloatConvert = {
@@ -514,17 +514,17 @@ constexpr std::array<Rule, 2> kQRowsTable = {
 constexpr std::array<Rule, 3> kHcPrepRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
-     {.operand = kOut, .encodings = kBf16, .layouts = kDense}}};
+     {.operand = kOut, .encodings = kBf16OrF16, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kHcLoRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
-     {.operand = kOut, .encodings = kBf16, .layouts = kDense}}};
+     {.operand = kOut, .encodings = kBf16OrF16, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kHcFoldRules = {
-    {{.operand = 0, .encodings = kBf16, .layouts = kDense},
-     {.operand = 1, .encodings = kBf16, .layouts = kDense}}};
+    {{.operand = 0, .encodings = kBf16OrF16, .layouts = kDense},
+     {.operand = 1, .encodings = kBf16OrF16, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kGemmBf16HcFoldRules = {
-    {{.operand = 0, .encodings = kBf16, .layouts = kDense},
-     {.operand = 1, .encodings = kBf16, .layouts = kDense},
-     {.operand = 2, .encodings = kBf16, .layouts = kDense}}};
+    {{.operand = 0, .encodings = kBf16OrF16, .layouts = kDense},
+     {.operand = 1, .encodings = kBf16OrF16, .layouts = kDense},
+     {.operand = 2, .encodings = kBf16OrF16, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kHcCombineRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -1661,10 +1661,12 @@ bool AcceptsBf16MatrixProduct(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
   const auto* out = Operand(q, kOut);
-  if (!Built(q) || !p || !w || !x || !out || w->encoding != Encoding::kBF16 ||
-      x->encoding != Encoding::kBF16 ||
-      (out->encoding != Encoding::kF32 && out->encoding != Encoding::kBF16) || w->ne[2] != 1 ||
-      w->ne[3] != 1 || w->ne[0] != x->ne[0] ||
+  if (!Built(q) || !p || !w || !x || !out) return false;
+  const bool half_ok = (w->encoding == Encoding::kBF16 && x->encoding == Encoding::kBF16 &&
+                        (out->encoding == Encoding::kF32 || out->encoding == Encoding::kBF16)) ||
+                       (w->encoding == Encoding::kF16 && x->encoding == Encoding::kF16 &&
+                        (out->encoding == Encoding::kF32 || out->encoding == Encoding::kF16));
+  if (!half_ok || w->ne[2] != 1 || w->ne[3] != 1 || w->ne[0] != x->ne[0] ||
       out->ne != std::array<std::uint64_t, 4>{w->ne[1], x->ne[1], x->ne[2], x->ne[3]} ||
       (p->accumulate != ir::Accumulate::kDefault && p->accumulate != ir::Accumulate::kF32) ||
       (p->hint != ir::ProductHint::kNone && p->hint != ir::ProductHint::kHadamard) ||
@@ -1677,7 +1679,8 @@ bool AcceptsBf16MatrixProduct(const ex::CapabilityQuery& q) {
   if (w->ne[0] > max || w->ne[1] > max) return false;
   const auto packed = [](const ex::OperandFormat* value) {
     if (value->layout != Layout::kDense || !value->memory) return false;
-    std::uint64_t bytes = value->encoding == Encoding::kBF16 ? 2 : 4;
+    std::uint64_t bytes =
+        (value->encoding == Encoding::kBF16 || value->encoding == Encoding::kF16) ? 2 : 4;
     for (std::size_t axis = 0; axis < 4; ++axis)
       if (value->ne[axis] == 0 || (value->ne[axis] > 1 && value->memory->nb[axis] != bytes) ||
           __builtin_mul_overflow(bytes, value->ne[axis], &bytes))
@@ -1685,6 +1688,10 @@ bool AcceptsBf16MatrixProduct(const ex::CapabilityQuery& q) {
     return true;
   };
   return packed(w) && packed(x) && packed(out);
+}
+bool AcceptsBf16LtProduct(const ex::CapabilityQuery& q) {
+  const auto* w = Operand(q, 0);
+  return w != nullptr && w->encoding == Encoding::kBF16 && AcceptsBf16MatrixProduct(q);
 }
 // This named recipe never falls back to cuBLAS. It is requested only by a
 // per-row arithmetic contract, so ordinary qualified BF16 dispatch is unchanged.
@@ -3833,14 +3840,15 @@ bool AcceptsHcPrepSchedule(const ex::CapabilityQuery& q) {
   };
   const auto alignment = Vector ? 16U : 4U;
   if (!packed(0, Encoding::kF32, 4, alignment) || !packed(1, Encoding::kF32, 4, alignment) ||
-      (Has(q, kOut) && !packed(kOut, Encoding::kBF16, 2, 2)))
+      (Has(q, kOut) && !packed(kOut, Encoding::kBF16, 2, 2) && !packed(kOut, Encoding::kF16, 2, 2)))
     return false;
   if (inject) {
     if (!ShapedOperand(q, 2, {width * hc, hc, 1, 1})) return false;
     const auto* o = Operand(q, 2);
     if (!o) return false;
     const std::uint64_t wide = width * hc;
-    const bool bf16_ok = o->encoding == Encoding::kBF16 && o->layout == Layout::kDense &&
+    const bool bf16_ok = (o->encoding == Encoding::kBF16 || o->encoding == Encoding::kF16) &&
+                         o->layout == Layout::kDense &&
                          NativePacked(*o, 2) && KnownAligned(*o, Vector ? 16 : 2);
     const bool affine_ok =
         o->encoding == Encoding::kAffine && o->layout == Layout::kSplit &&
@@ -3883,6 +3891,11 @@ bool AcceptsHcFold(const ex::CapabilityQuery& q) {
   if (!ShapedOperand(q, 0, {Ne(q, 0, 0), Ne(q, 0, 1), 1, 1}) ||
       !ShapedOperand(q, 1, {Ne(q, 0, 0), Ne(q, 0, 1), 1, 1}))
     return false;
+  const auto* n0 = Operand(q, 0);
+  const auto* g0 = Operand(q, 1);
+  if (!n0 || !g0 || n0->encoding != g0->encoding ||
+      (n0->encoding != Encoding::kBF16 && n0->encoding != Encoding::kF16))
+    return false;
   const std::uint64_t width = Ne(q, 0, 0) / p->streams;
   const std::uint64_t rows = Ne(q, 0, 1);
   if (!HcFoldExtents(static_cast<std::int64_t>(width), p->streams, static_cast<std::int64_t>(rows),
@@ -3897,15 +3910,22 @@ bool AcceptsHcFold(const ex::CapabilityQuery& q) {
 }
 bool AcceptsGemmBf16HcFold(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::HcFoldParams>(q);
-  if (!Built(q) || !p || p->streams != 4 || p->prepared ||
-      (q.features & ex::kBf16Mma) == 0U) {
+  if (!Built(q) || !p || p->streams != 4 || p->prepared) {
     return false;
   }
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
   const auto* xn = Operand(q, 2);
   const auto* y = Operand(q, ex::kOutputOperand);
-  if (!w || w->encoding != Encoding::kBF16 || w->layout != Layout::kDense ||
+  if (!w || (w->encoding != Encoding::kBF16 && w->encoding != Encoding::kF16)) {
+    return false;
+  }
+  const Encoding enc = w->encoding;
+  const auto need_mma = enc == Encoding::kF16 ? ex::kF16Mma : ex::kBf16Mma;
+  if ((q.features & need_mma) == 0U) {
+    return false;
+  }
+  if (w->layout != Layout::kDense ||
       !NativePacked(*w, 2) || !KnownAligned(*w, 16) ||
       (w->ne[0] != 0 && ((w->ne[0] % 32) != 0 || w->ne[2] != 1 || w->ne[3] != 1)) ||
       (w->ne[1] != 0 && (w->ne[1] % 128) != 0)) {
@@ -3914,18 +3934,18 @@ bool AcceptsGemmBf16HcFold(const ex::CapabilityQuery& q) {
   if (!x || x->ne[0] == 0 || w->ne[0] == 0) return true;
   const std::uint64_t rows = x->ne[1];
   if (q.row_invariant && rows > static_cast<std::uint64_t>(kGemvBf16Columns)) return false;
-  if (x->encoding != Encoding::kBF16 || x->layout != Layout::kDense || !NativePacked(*x, 2) ||
+  if (x->encoding != enc || x->layout != Layout::kDense || !NativePacked(*x, 2) ||
       !KnownAligned(*x, 16) || x->ne[0] != w->ne[0] || rows == 0 || x->ne[2] != 1 ||
       x->ne[3] != 1) {
     return false;
   }
-  if (!xn || xn->ne[0] == 0 || xn->encoding != Encoding::kBF16 || xn->layout != Layout::kDense ||
+  if (!xn || xn->ne[0] == 0 || xn->encoding != enc || xn->layout != Layout::kDense ||
       !NativePacked(*xn, 2) || !KnownAligned(*xn, 16) || xn->ne[0] != w->ne[1] ||
       xn->ne[1] != rows || xn->ne[2] != 1 || xn->ne[3] != 1) {
     return false;
   }
   if (y && y->ne[0] != 0) {
-    const Encoding want_enc = p->rounded ? Encoding::kBF16 : Encoding::kF32;
+    const Encoding want_enc = p->rounded ? enc : Encoding::kF32;
     if (y->encoding != want_enc || y->layout != Layout::kDense ||
         !NativePacked(*y, p->rounded ? 2 : 4) || !KnownAligned(*y, p->rounded ? 8 : 16) ||
         y->ne != std::array{w->ne[1] / 4, rows, std::uint64_t{1}, std::uint64_t{1}}) {
@@ -7875,7 +7895,7 @@ const std::array kEntries = {
     // The pinned form below the plain one: a policy that ranks it (the
     // image's) takes it.
     Entry{kGemmBf16LtName,
-          Cap(P(Op::kMatMul), kBf16Product, &AcceptsBf16MatrixProduct, false, {}, 3), kBuilt},
+          Cap(P(Op::kMatMul), kBf16Product, &AcceptsBf16LtProduct, false, {}, 3), kBuilt},
     Entry{
         "ggml.convert", Cap(P(Op::kConvert), kFloatConvert, &AcceptsConvert, true),
         "; selectable for the build's SASS architectures: F16/F32 casts and I32 to F32 within I32 "

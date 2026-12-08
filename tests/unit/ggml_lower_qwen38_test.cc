@@ -1942,10 +1942,18 @@ TEST(GgmlLowerQwen38Test, HcFoldCapabilitiesUseVectorAndStorageBounds) {
   const auto* fold = kg::CapabilityOf(kg::kHcMixBf16Name);
   ASSERT_NE(fold, nullptr);
   ir::HcFoldParams p{.streams = 9};
-  std::array inputs{ex::OperandFormat{.operand = 0, .ne = {384 * 9, 21, 1, 1}},
-                    ex::OperandFormat{.operand = 1, .ne = {384 * 9, 21, 1, 1}}};
+  std::array inputs{
+      ex::OperandFormat{
+          .operand = 0, .encoding = llmp::format::Encoding::kBF16, .ne = {384 * 9, 21, 1, 1}},
+      ex::OperandFormat{
+          .operand = 1, .encoding = llmp::format::Encoding::kBF16, .ne = {384 * 9, 21, 1, 1}}};
   ex::CapabilityQuery q{.operands = inputs, .arch = 121, .params = std::as_bytes(std::span(&p, 1))};
   EXPECT_TRUE(fold->accepts(q));
+  inputs[0].encoding = inputs[1].encoding = llmp::format::Encoding::kF16;
+  EXPECT_TRUE(fold->accepts(q));
+  inputs[1].encoding = llmp::format::Encoding::kBF16;
+  EXPECT_FALSE(fold->accepts(q));
+  inputs[0].encoding = llmp::format::Encoding::kBF16;
   p.prepared = true;
   p.rounded = true;
   EXPECT_TRUE(fold->accepts(q));

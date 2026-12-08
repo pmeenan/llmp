@@ -4850,10 +4850,13 @@ std::expected<void, KernelFailure> CheckGemmBf16(const ggml_tensor* node) {
   const std::int64_t k = weights->ne[0];
   const std::int64_t n = weights->ne[1];
   const std::int64_t t = x->ne[1];
-  if (weights->type != GGML_TYPE_BF16 || x->type != GGML_TYPE_BF16 ||
-      (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_BF16) || !Shaped(weights, k, n, 1) ||
-      !Shaped(x, k, t, 1) || !Shaped(node, n, t, 1)) {
-    return Rejected("BF16 weights [k, n] and activations [k, t] into F32 or BF16 [n, t]");
+  const bool half_ok =
+      (weights->type == GGML_TYPE_BF16 && x->type == GGML_TYPE_BF16 &&
+       (node->type == GGML_TYPE_F32 || node->type == GGML_TYPE_BF16)) ||
+      (weights->type == GGML_TYPE_F16 && x->type == GGML_TYPE_F16 &&
+       (node->type == GGML_TYPE_F32 || node->type == GGML_TYPE_F16));
+  if (!half_ok || !Shaped(weights, k, n, 1) || !Shaped(x, k, t, 1) || !Shaped(node, n, t, 1)) {
+    return Rejected("BF16/F16 weights [k, n] and activations [k, t] into F32 or matching half [n, t]");
   }
   if (std::cmp_greater(k, kInt32Max) || std::cmp_greater(n, kInt32Max) ||
       std::cmp_greater(t, kInt32Max) || !Aligned(weights, 16) || !Aligned(x, 16) ||
@@ -5141,18 +5144,18 @@ std::uint64_t HcPrepLayout::bytes() const {
 }
 
 ggml_tensor* HcPrep(ggml_context* context, ggml_tensor* x, ggml_tensor* norm, ggml_tensor* inject,
-                    ggml_tensor* out, ggml_tensor* logits, float eps) {
+                    ggml_tensor* out, ggml_tensor* logits, float eps, bool xn_f16) {
   HcInjectSpec spec{};
   if (inject != nullptr) {
-    spec.kind = HcInjectKind::kBf16;
+    spec.kind = inject->type == GGML_TYPE_F16 ? HcInjectKind::kF16 : HcInjectKind::kBf16;
     spec.codes = inject;
   }
-  return HcPrepQuantized(context, x, norm, spec, out, logits, eps);
+  return HcPrepQuantized(context, x, norm, spec, out, logits, eps, xn_f16);
 }
 
 ggml_tensor* HcPrepQuantized(ggml_context* context, ggml_tensor* x, ggml_tensor* norm,
                              const HcInjectSpec& inject, ggml_tensor* out, ggml_tensor* logits,
-                             float eps) {
+                             float eps, bool xn_f16) {
   const bool has_inject = inject.kind != HcInjectKind::kNone;
   if (!x || !norm || (out == nullptr) != (logits == nullptr) ||
       !HcPrepExtents(static_cast<std::uint64_t>(x->ne[0]), static_cast<std::uint64_t>(x->ne[1]),
@@ -5169,7 +5172,7 @@ ggml_tensor* HcPrepQuantized(ggml_context* context, ggml_tensor* x, ggml_tensor*
   list[n++] = x;
   list[n++] = norm;
   std::int32_t affine_flags = 0;
-  if (inject.kind == HcInjectKind::kBf16) {
+  if (inject.kind == HcInjectKind::kBf16 || inject.kind == HcInjectKind::kF16) {
     if (!inject.codes) return nullptr;
     list[n++] = inject.codes;
   } else if (inject.kind == HcInjectKind::kAffine) {
@@ -5189,6 +5192,7 @@ ggml_tensor* HcPrepQuantized(ggml_context* context, ggml_tensor* x, ggml_tensor*
   } else if (inject.kind != HcInjectKind::kNone) {
     return nullptr;
   }
+  if (xn_f16) affine_flags |= (1 << 24);
   if (out != nullptr) {
     list[n++] = out;
     list[n++] = logits;
@@ -5207,12 +5211,14 @@ ggml_tensor* HcLo(ggml_context* context, ggml_tensor* lo, std::int64_t hc) {
   return ScaledSiluBf16(context, lo, 1.0f / static_cast<float>(hc));
 }
 
-ggml_tensor* ScaledSiluBf16(ggml_context* context, ggml_tensor* lo, float scale) {
-  if (!IsF32(lo) || lo->ne[0] <= 0 || lo->ne[1] <= 0 || lo->ne[2] != 1 || lo->ne[3] != 1 ||
-      lo->ne[0] > INT32_MAX / lo->ne[1] || !std::isfinite(scale))
+ggml_tensor* ScaledSiluBf16(ggml_context* context, ggml_tensor* lo, float scale,
+                            ggml_type out_type) {
+  if (!IsF32(lo) || (out_type != GGML_TYPE_BF16 && out_type != GGML_TYPE_F16) || lo->ne[0] <= 0 ||
+      lo->ne[1] <= 0 || lo->ne[2] != 1 || lo->ne[3] != 1 || lo->ne[0] > INT32_MAX / lo->ne[1] ||
+      !std::isfinite(scale))
     return nullptr;
   return WithEps(
-      Custom(context, GGML_TYPE_BF16, {lo->ne[0], lo->ne[1], 1, 1}, {lo}, kTagHcLo.data()), scale);
+      Custom(context, out_type, {lo->ne[0], lo->ne[1], 1, 1}, {lo}, kTagHcLo.data()), scale);
 }
 
 std::uint64_t HcMixLayout::quantized_bytes() const {
@@ -5255,7 +5261,9 @@ ggml_tensor* GemmBf16HcFold(ggml_context* context, ggml_tensor* w_up, ggml_tenso
   }
   const std::int64_t width = w_up->ne[1] / hc;
   const std::int64_t t = lob->ne[1];
-  return WithInts(Custom(context, rounded ? GGML_TYPE_BF16 : GGML_TYPE_F32, {width, t, 1, 1},
+  const ggml_type out_type =
+      rounded ? (w_up->type == GGML_TYPE_F16 ? GGML_TYPE_F16 : GGML_TYPE_BF16) : GGML_TYPE_F32;
+  return WithInts(Custom(context, out_type, {width, t, 1, 1},
                          {w_up, lob, xn}, kTagGemmBf16HcFold.data()),
                   {hc, width, t, rounded ? 1 : 0});
 }
@@ -5288,7 +5296,7 @@ std::expected<void, KernelFailure> CheckHcPrep(const ggml_tensor* node) {
   const std::int32_t affine_flags = static_cast<std::int32_t>(LlmpOpInt(node, 7));
   const bool affine_has_aux = (affine_flags & (1 << 23)) != 0;
   int inject_arity = 0;
-  if (inject_kind == HcInjectKind::kBf16) {
+  if (inject_kind == HcInjectKind::kBf16 || inject_kind == HcInjectKind::kF16) {
     inject_arity = 1;
   } else if (inject_kind == HcInjectKind::kAffine) {
     inject_arity = affine_has_aux ? 3 : 2;
@@ -5321,11 +5329,12 @@ std::expected<void, KernelFailure> CheckHcPrep(const ggml_tensor* node) {
       (out && (!IsF32(out) || !Shaped(out, l.width, l.t, 1) || !Aligned(out, alignment))) ||
       (logits && (!IsF32(logits) || !Shaped(logits, l.hc, l.t, 1) || !Aligned(logits, 4))))
     return Rejected("packed F32 streams, norm, output and logits");
-  if (inject_kind == HcInjectKind::kBf16) {
+  if (inject_kind == HcInjectKind::kBf16 || inject_kind == HcInjectKind::kF16) {
     const ggml_tensor* inject = node->src[2];
-    if (inject->type != GGML_TYPE_BF16 || !Shaped(inject, wide, l.hc, 1) ||
+    const ggml_type want = inject_kind == HcInjectKind::kF16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+    if (inject->type != want || !Shaped(inject, wide, l.hc, 1) ||
         !Aligned(inject, vector ? 16 : 2))
-      return Rejected("BF16 injection matrix");
+      return Rejected("BF16/F16 injection matrix");
     if (auto checked = CheckDense(node, {inject}); !checked) return checked;
   } else if (inject_kind == HcInjectKind::kAffine) {
     const int bits = affine_flags & 0xFF;
@@ -5396,10 +5405,11 @@ std::expected<void, KernelFailure> CheckHcLo(const ggml_tensor* node) {
   const ggml_tensor* lo = node->src[0];
   const float scale = LlmpOpEps(node);
   if (!AllSane({lo, node}) || !IsF32(lo) || lo->ne[2] != 1 || lo->ne[3] != 1 ||
-      node->type != GGML_TYPE_BF16 || !ggml_are_same_shape(node, lo) || !std::isfinite(scale) ||
+      (node->type != GGML_TYPE_BF16 && node->type != GGML_TYPE_F16) ||
+      !ggml_are_same_shape(node, lo) || !std::isfinite(scale) ||
       lo->ne[0] <= 0 || lo->ne[1] <= 0 || lo->ne[0] > INT32_MAX / lo->ne[1] ||
       !Aligned(lo, sizeof(float)) || !Aligned(node, 2)) {
-    return Rejected("bounded F32 [rank, t] into BF16 of its shape, with a finite scale");
+    return Rejected("bounded F32 [rank, t] into BF16/F16 of its shape, with a finite scale");
   }
   return CheckDense(node, {lo});
 }
@@ -5421,13 +5431,15 @@ std::expected<void, KernelFailure> CheckHcMixBf16(const ggml_tensor* node) {
   const bool skip_f32 = raw_skip_f32 == 1;
   const bool blob = mxfp8 || bf16;
   const HcMixLayout layout{.width = width, .t = t, .mxfp8 = mxfp8, .bf16 = bf16};
+  const ggml_type half_type = normed->type;
   if (!HcFoldExtents(width, hc, t, mxfp8) || (raw_mxfp8 != 0 && !mxfp8) ||
       (raw_bf16 != 0 && !bf16) || (raw_skip_f32 != 0 && !skip_f32) || (!blob && skip_f32) ||
-      !Rows(normed, GGML_TYPE_BF16, width * hc, t) ||
-      !Rows(gate, GGML_TYPE_BF16, width * hc, t) || !Aligned(node, blob ? 256 : 16) ||
+      (half_type != GGML_TYPE_BF16 && half_type != GGML_TYPE_F16) ||
+      !Rows(normed, half_type, width * hc, t) ||
+      !Rows(gate, half_type, width * hc, t) || !Aligned(node, blob ? 256 : 16) ||
       std::cmp_greater(width * t / 8, kInt32Max)) {
     return Rejected(
-        "BF16 normalized streams and logits [width · hc, t], width whole 8 values (128 for the "
+        "BF16/F16 normalized streams and logits [width · hc, t], width whole 8 values (128 for the "
         "quantization)");
   }
   if (blob ? node->type != GGML_TYPE_I8 ||
@@ -5456,13 +5468,16 @@ std::expected<void, KernelFailure> CheckGemmBf16HcFold(const ggml_tensor* node) 
   }
   const std::int64_t k = w_up->ne[0];
   const std::int64_t n = width * hc;
-  if (k <= 0 || k % 32 != 0 || !Rows(w_up, GGML_TYPE_BF16, k, n) ||
-      !Rows(lob, GGML_TYPE_BF16, k, t) || !Rows(xn, GGML_TYPE_BF16, n, t)) {
-    return Rejected("BF16 packed 16B-aligned w_up [K, 4*W], lob [K, T], xn [4*W, T] with K%32==0");
+  const ggml_type half_type = w_up->type;
+  if (k <= 0 || k % 32 != 0 ||
+      (half_type != GGML_TYPE_BF16 && half_type != GGML_TYPE_F16) ||
+      !Rows(w_up, half_type, k, n) ||
+      !Rows(lob, half_type, k, t) || !Rows(xn, half_type, n, t)) {
+    return Rejected("BF16/F16 packed 16B-aligned w_up [K, 4*W], lob [K, T], xn [4*W, T] with K%32==0");
   }
-  const ggml_type want_type = rounded ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+  const ggml_type want_type = rounded ? half_type : GGML_TYPE_F32;
   if (node->type != want_type || !Shaped(node, width, t, 1) || !Aligned(node, rounded ? 8 : 16)) {
-    return Rejected("packed BF16/F32 output [W, T]");
+    return Rejected("packed BF16/F16/F32 output [W, T]");
   }
   return CheckDense(node, {w_up, lob, xn});
 }
@@ -5471,8 +5486,9 @@ std::expected<void, KernelFailure> CheckGemvBf16HcLo(const ggml_tensor* mm,
                                                      const ggml_tensor* hc_lo) {
   if (auto checked = CheckGemmBf16(mm); !checked) return checked;
   if (auto checked = CheckHcLo(hc_lo); !checked) return checked;
-  if (!UsesGemvBf16Vector(mm) || mm->type != GGML_TYPE_F32 || hc_lo->src[0] != mm) {
-    return Rejected("vector F32 GemvBf16 feeding llmp.hc.lo");
+  if (!UsesGemvBf16Vector(mm) || mm->type != GGML_TYPE_F32 || hc_lo->src[0] != mm ||
+      hc_lo->type != mm->src[0]->type) {
+    return Rejected("vector F32 GemvBf16/F16 feeding matching llmp.hc.lo");
   }
   return CheckDense(hc_lo, {mm->src[0], mm->src[1]});
 }

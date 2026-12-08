@@ -557,6 +557,13 @@ __global__ void __launch_bounds__(kThreads)
 
 __device__ __forceinline__ float4 Bf16x4(uint2 raw);
 __device__ __forceinline__ uint2 ToBf16x4(float4 v);
+__device__ __forceinline__ uint2 ToF16x4(float4 v);
+
+__device__ __forceinline__ float4 F16x4(uint2 raw) {
+  const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+  const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+  return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
 
 // res + out · (2 · sigmoid(inject / hc)), four columns a thread.
 __global__ void HcCombineKernel(const float4* __restrict__ res, const float4* __restrict__ out,
@@ -3313,6 +3320,11 @@ __device__ __forceinline__ float4 HcLoadInject4(const HcInjectDevice& w, int m, 
     const std::int64_t at = (static_cast<std::int64_t>(m) * (w.wide >> 2)) + (col >> 2);
     return Bf16x4(__ldg(bf + at));
   }
+  if (w.kind == HcInjectKind::kF16) {
+    const auto* fp = reinterpret_cast<const uint2*>(w.codes);
+    const std::int64_t at = (static_cast<std::int64_t>(m) * (w.wide >> 2)) + (col >> 2);
+    return F16x4(__ldg(fp + at));
+  }
   if (w.kind == HcInjectKind::kAffine) {
     const int g = w.group_shift >= 0 ? (col >> w.group_shift) : (col / w.group);
     const std::int64_t sr = static_cast<std::int64_t>(m) * w.scale_row_bytes;
@@ -3406,6 +3418,10 @@ __device__ __forceinline__ float HcLoadInject1(const HcInjectDevice& w, std::int
     const auto* bf = reinterpret_cast<const nv_bfloat16*>(w.codes);
     return __bfloat162float(bf[(m * w.wide) + col]);
   }
+  if (w.kind == HcInjectKind::kF16) {
+    const auto* fp = reinterpret_cast<const __half*>(w.codes);
+    return __half2float(fp[(m * w.wide) + col]);
+  }
   if (w.kind == HcInjectKind::kAffine) {
     const std::int64_t g = col / w.group;
     const std::int64_t sr = m * w.scale_row_bytes;
@@ -3458,7 +3474,8 @@ __global__ void __launch_bounds__(1024)
                  const uint2* __restrict__ inject_w, HcInjectDevice inject_q,
                  const float4* __restrict__ out, const float* __restrict__ logits_in,
                  float4* __restrict__ streams, uint2* __restrict__ normed,
-                 float* __restrict__ logits, int width, int hc, float eps, float inv_hc) {
+                 float* __restrict__ logits, int width, int hc, float eps, float inv_hc,
+                 bool xn_f16 = false) {
   __shared__ float shared[32 * kMaxStreams];
   __shared__ float gains[kMaxStreams];
   const std::int64_t t = blockIdx.x;
@@ -3507,7 +3524,7 @@ __global__ void __launch_bounds__(1024)
       const float4 w = norm[(static_cast<std::int64_t>(k) * w4) + c4];
       const float4 xn =
           make_float4(s * v[k].x * w.x, s * v[k].y * w.y, s * v[k].z * w.z, s * v[k].w * w.w);
-      normed[row + (static_cast<std::int64_t>(k) * w4) + c4] = ToBf16x4(xn);
+      normed[row + (static_cast<std::int64_t>(k) * w4) + c4] = xn_f16 ? ToF16x4(xn) : ToBf16x4(xn);
       if constexpr (kInject) {
 #pragma unroll
         for (int m = 0; m < kMaxStreams; ++m) {
@@ -3553,7 +3570,8 @@ __global__ void __launch_bounds__(256)
     HcPrepClusterKernel(const float4* x, const float4* norm, const uint2* inject_w,
                         HcInjectDevice inject_q, const float4* out, const float* logits_in,
                         float4* __restrict__ streams, uint2* __restrict__ normed,
-                        float* __restrict__ logits, int width, int hc, float eps, float inv_hc) {
+                        float* __restrict__ logits, int width, int hc, float eps, float inv_hc,
+                        bool xn_f16 = false) {
   // Thread-block clusters are sm_90 and later: the discrete sm_86 build
   // (D-082) compiles an empty body, which RunHcPrep never launches there.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
@@ -3648,7 +3666,7 @@ __global__ void __launch_bounds__(256)
       const float4 w = norm[(static_cast<std::int64_t>(k) * w4) + c4];
       const float4 xn =
           make_float4(s * v[k].x * w.x, s * v[k].y * w.y, s * v[k].z * w.z, s * v[k].w * w.w);
-      normed[row + (static_cast<std::int64_t>(k) * w4) + c4] = ToBf16x4(xn);
+      normed[row + (static_cast<std::int64_t>(k) * w4) + c4] = xn_f16 ? ToF16x4(xn) : ToBf16x4(xn);
       if constexpr (kInject) {
 #pragma unroll
         for (int m = 0; m < kMaxStreams; ++m) {
@@ -3691,19 +3709,20 @@ enum class HcFastInject : int {
   kBf16 = 0,
   kMlx4Bf16 = 1,
   kGeneric = 2,
+  kF16 = 3,
 };
 
 // Fast 1-CTA-per-token HcPrep kernel for hc == 4 and width <= 4096 (multiple of
 // 4, <= 1024 threads/CTA): 0 cluster barriers, 0 DSMEM reads, v[4]/sums[4]/
-// dots[4] in registers (STACK:0), branchless BF16 (kBf16) or 4-bit MLX BF16
-// (kMlx4Bf16) loads, and L2 prefetch on norm + inject weights at entry for
-// small token counts (kPrefetch, where weights are L2-cold).
+// dots[4] in registers (STACK:0), branchless BF16 (kBf16) or F16 (kF16) or
+// 4-bit MLX BF16 (kMlx4Bf16) loads, and L2 prefetch on norm + inject weights
+// at entry for small token counts (kPrefetch, where weights are L2-cold).
 template <bool kCombine, HcFastInject kInjectMode, bool kPrefetch>
 __global__ void __launch_bounds__(1024, 1)
     HcPrepFastKernel(const float4* x, const float4* __restrict__ norm, HcInjectDevice inject_q,
                      const float4* out, const float* logits_in, float4* __restrict__ streams,
                      uint2* __restrict__ normed, float* __restrict__ logits, int width, float eps,
-                     bool bf16_in = false, bool bf16_out = false) {
+                     bool bf16_in = false, bool bf16_out = false, bool xn_f16 = false) {
   constexpr int kHc = 4;
   constexpr float kInvHc = 0.25f;
   __shared__ float shared[32 * kHc];
@@ -3723,7 +3742,7 @@ __global__ void __launch_bounds__(1024, 1)
         asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + (static_cast<std::int64_t>(k) * w4) +
                                                       c4));
       }
-      if constexpr (kInjectMode == HcFastInject::kBf16) {
+      if constexpr (kInjectMode == HcFastInject::kBf16 || kInjectMode == HcFastInject::kF16) {
         const auto* bf = reinterpret_cast<const uint2*>(inject_q.codes);
 #pragma unroll
         for (int m = 0; m < kHc; ++m) {
@@ -3856,20 +3875,21 @@ __global__ void __launch_bounds__(1024, 1)
       const float4 w = norm[(static_cast<std::int64_t>(k) * w4) + c4];
       const float4 xn =
           make_float4(s * v[k].x * w.x, s * v[k].y * w.y, s * v[k].z * w.z, s * v[k].w * w.w);
-      const uint2 xn_bf16 = ToBf16x4(xn);
+      const uint2 xn_half = xn_f16 ? ToF16x4(xn) : ToBf16x4(xn);
       if constexpr (!kPrefetch) {
-        __stcs(&normed[off + (static_cast<std::int64_t>(k) * w4)], xn_bf16);
+        __stcs(&normed[off + (static_cast<std::int64_t>(k) * w4)], xn_half);
       } else {
-        normed[off + (static_cast<std::int64_t>(k) * w4)] = xn_bf16;
+        normed[off + (static_cast<std::int64_t>(k) * w4)] = xn_half;
       }
       const int col = (k * width) + col_base;
-      if constexpr (kInjectMode == HcFastInject::kBf16) {
+      if constexpr (kInjectMode == HcFastInject::kBf16 || kInjectMode == HcFastInject::kF16) {
         const auto* bf = reinterpret_cast<const uint2*>(inject_q.codes);
 #pragma unroll
         for (int m = 0; m < kHc; ++m) {
           const std::int64_t at =
               (static_cast<std::int64_t>(m) * kHc * w4) + (static_cast<std::int64_t>(k) * w4) + c4;
-          dots[m] += Dot4(xn, Bf16x4(__ldg(bf + at)));
+          const uint2 raw = __ldg(bf + at);
+          dots[m] += Dot4(xn, kInjectMode == HcFastInject::kF16 ? F16x4(raw) : Bf16x4(raw));
         }
       } else if constexpr (kInjectMode == HcFastInject::kMlx4Bf16) {
         const std::uint32_t g2 = static_cast<std::uint32_t>(col >> inject_q.group_shift) * 2U;
@@ -3926,13 +3946,18 @@ __global__ void __launch_bounds__(1024, 1)
 template <HcFastInject kInjectMode>
 __device__ __forceinline__ void HcLoadInject8(const HcInjectDevice& inject_q, int m, int k, int c8,
                                               int w8, int width, float4& iw0, float4& iw1) {
-  if constexpr (kInjectMode == HcFastInject::kBf16) {
+  if constexpr (kInjectMode == HcFastInject::kBf16 || kInjectMode == HcFastInject::kF16) {
     const auto* bf = reinterpret_cast<const uint4*>(inject_q.codes);
     const std::int64_t at =
         (static_cast<std::int64_t>(m) * 4 * w8) + (static_cast<std::int64_t>(k) * w8) + c8;
     const uint4 iw = __ldg(bf + at);
-    iw0 = Bf16x4(make_uint2(iw.x, iw.y));
-    iw1 = Bf16x4(make_uint2(iw.z, iw.w));
+    if constexpr (kInjectMode == HcFastInject::kF16) {
+      iw0 = F16x4(make_uint2(iw.x, iw.y));
+      iw1 = F16x4(make_uint2(iw.z, iw.w));
+    } else {
+      iw0 = Bf16x4(make_uint2(iw.x, iw.y));
+      iw1 = Bf16x4(make_uint2(iw.z, iw.w));
+    }
   } else if constexpr (kInjectMode == HcFastInject::kMlx4Bf16) {
     const int col0 = (k * width) + (c8 * 8);
     const std::uint32_t g2 = static_cast<std::uint32_t>(col0 >> inject_q.group_shift) * 2U;
@@ -3973,7 +3998,7 @@ __global__ void __launch_bounds__(512, 2)
     HcPrepFast8Kernel(const float4* x, const float4* norm, HcInjectDevice inject_q,
                       const float4* out, const float* logits_in, float4* __restrict__ streams,
                       uint4* __restrict__ normed, float* __restrict__ logits, int width, float eps,
-                      bool bf16_in = false, bool bf16_out = false) {
+                      bool bf16_in = false, bool bf16_out = false, bool xn_f16 = false) {
   constexpr int kHc = 4;
   constexpr float kInvHc = 0.25f;
   __shared__ float shared[16 * kHc];
@@ -3990,7 +4015,7 @@ __global__ void __launch_bounds__(512, 2)
         asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + n2));
         asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + n2 + 1));
       }
-      if constexpr (kInjectMode == HcFastInject::kBf16) {
+      if constexpr (kInjectMode == HcFastInject::kBf16 || kInjectMode == HcFastInject::kF16) {
         const auto* bf = reinterpret_cast<const uint4*>(inject_q.codes);
 #pragma unroll
         for (int m = 0; m < kHc; ++m) {
@@ -4107,13 +4132,13 @@ __global__ void __launch_bounds__(512, 2)
       const float4 xn1 =
           make_float4(s * v1[k].x * w1.x, s * v1[k].y * w1.y, s * v1[k].z * w1.z,
                       s * v1[k].w * w1.w);
-      const uint2 p0 = ToBf16x4(xn0);
-      const uint2 p1 = ToBf16x4(xn1);
-      const uint4 xn_bf16 = make_uint4(p0.x, p0.y, p1.x, p1.y);
+      const uint2 p0 = xn_f16 ? ToF16x4(xn0) : ToBf16x4(xn0);
+      const uint2 p1 = xn_f16 ? ToF16x4(xn1) : ToBf16x4(xn1);
+      const uint4 xn_half = make_uint4(p0.x, p0.y, p1.x, p1.y);
       if constexpr (!kPrefetch) {
-        __stcs(&normed[off8 + (static_cast<std::int64_t>(k) * w8)], xn_bf16);
+        __stcs(&normed[off8 + (static_cast<std::int64_t>(k) * w8)], xn_half);
       } else {
-        normed[off8 + (static_cast<std::int64_t>(k) * w8)] = xn_bf16;
+        normed[off8 + (static_cast<std::int64_t>(k) * w8)] = xn_half;
       }
 #pragma unroll
       for (int m = 0; m < kHc; ++m) {
@@ -4143,7 +4168,7 @@ __global__ void __launch_bounds__(128)
                              HcInjectDevice inject_q, const float4* out, const float* logits_in,
                              float4* __restrict__ streams, uint4* __restrict__ normed,
                              float* __restrict__ logits, int width, float eps, bool bf16_in,
-                             bool bf16_out) {
+                             bool bf16_out, bool xn_f16 = false) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   constexpr int kHc = 4;
   constexpr float kInvHc = 0.25f;
@@ -4167,7 +4192,7 @@ __global__ void __launch_bounds__(128)
       asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + n2));
       asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + n2 + 1));
     }
-    if constexpr (kInjectMode == HcFastInject::kBf16) {
+    if constexpr (kInjectMode == HcFastInject::kBf16 || kInjectMode == HcFastInject::kF16) {
       const auto* bf = reinterpret_cast<const uint4*>(inject_q.codes);
 #pragma unroll
       for (int m = 0; m < kHc; ++m) {
@@ -4297,8 +4322,8 @@ __global__ void __launch_bounds__(128)
       const float4 xn1 =
           make_float4(s * v1[k].x * w1.x, s * v1[k].y * w1.y, s * v1[k].z * w1.z,
                       s * v1[k].w * w1.w);
-      const uint2 p0 = ToBf16x4(xn0);
-      const uint2 p1 = ToBf16x4(xn1);
+      const uint2 p0 = xn_f16 ? ToF16x4(xn0) : ToBf16x4(xn0);
+      const uint2 p1 = xn_f16 ? ToF16x4(xn1) : ToBf16x4(xn1);
       normed[off8 + (static_cast<std::int64_t>(k) * w8)] = make_uint4(p0.x, p0.y, p1.x, p1.y);
 #pragma unroll
       for (int m = 0; m < kHc; ++m) {
@@ -4346,6 +4371,7 @@ __global__ void __launch_bounds__(128)
   (void)eps;
   (void)bf16_in;
   (void)bf16_out;
+  (void)xn_f16;
 #endif
 }
 
@@ -4359,7 +4385,7 @@ __global__ void __launch_bounds__(1024, 1) MoeCombineHcPrepFastKernel(
     int ids_stride, int experts, const float4* x, const float4* __restrict__ norm,
     HcInjectDevice inject_q, const float* logits_in, float4* __restrict__ streams,
     uint2* __restrict__ normed, float* __restrict__ logits, int width, float eps, bool bf16_down,
-    bool prefetch, bool bf16_in, bool bf16_out) {
+    bool prefetch, bool bf16_in, bool bf16_out, bool xn_f16 = false) {
   constexpr int kHc = 4;
   constexpr float kInvHc = 0.25f;
   __shared__ float shared[32 * kHc];
@@ -4380,7 +4406,7 @@ __global__ void __launch_bounds__(1024, 1) MoeCombineHcPrepFastKernel(
         asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + (static_cast<std::int64_t>(k) * w4) +
                                                       c4));
       }
-      if constexpr (kInjectMode == HcFastInject::kBf16) {
+      if constexpr (kInjectMode == HcFastInject::kBf16 || kInjectMode == HcFastInject::kF16) {
         const auto* bf = reinterpret_cast<const uint2*>(inject_q.codes);
 #pragma unroll
         for (int m = 0; m < kHc; ++m) {
@@ -4545,20 +4571,21 @@ __global__ void __launch_bounds__(1024, 1) MoeCombineHcPrepFastKernel(
       const float4 w = norm[(static_cast<std::int64_t>(k) * w4) + c4];
       const float4 xn =
           make_float4(s * v[k].x * w.x, s * v[k].y * w.y, s * v[k].z * w.z, s * v[k].w * w.w);
-      const uint2 xn_bf16 = ToBf16x4(xn);
+      const uint2 xn_half = xn_f16 ? ToF16x4(xn) : ToBf16x4(xn);
       if (!prefetch) {
-        __stcs(&normed[off + (static_cast<std::int64_t>(k) * w4)], xn_bf16);
+        __stcs(&normed[off + (static_cast<std::int64_t>(k) * w4)], xn_half);
       } else {
-        normed[off + (static_cast<std::int64_t>(k) * w4)] = xn_bf16;
+        normed[off + (static_cast<std::int64_t>(k) * w4)] = xn_half;
       }
       const int col = (k * width) + col_base;
-      if constexpr (kInjectMode == HcFastInject::kBf16) {
+      if constexpr (kInjectMode == HcFastInject::kBf16 || kInjectMode == HcFastInject::kF16) {
         const auto* bf = reinterpret_cast<const uint2*>(inject_q.codes);
 #pragma unroll
         for (int m = 0; m < kHc; ++m) {
           const std::int64_t at =
               (static_cast<std::int64_t>(m) * kHc * w4) + (static_cast<std::int64_t>(k) * w4) + c4;
-          dots[m] += Dot4(xn, Bf16x4(__ldg(bf + at)));
+          const uint2 raw = __ldg(bf + at);
+          dots[m] += Dot4(xn, kInjectMode == HcFastInject::kF16 ? F16x4(raw) : Bf16x4(raw));
         }
       } else if constexpr (kInjectMode == HcFastInject::kMlx4Bf16) {
         const std::uint32_t g2 = static_cast<std::uint32_t>(col >> inject_q.group_shift) * 2U;
@@ -4615,7 +4642,7 @@ __global__ void __launch_bounds__(1024, 1) MoeCombineHcPrepFastKernel(
 __global__ void __launch_bounds__(256)
     HcPrepScalarKernel(const float* x, const float* norm, const float* out, const float* logits_in,
                        float* streams, nv_bfloat16* normed, float* inverse, std::int64_t width,
-                       std::int64_t hc, std::int64_t rows, float eps) {
+                       std::int64_t hc, std::int64_t rows, float eps, bool xn_f16 = false) {
   __shared__ float shared[32];
   for (std::int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
     const auto token = row / hc;
@@ -4633,8 +4660,14 @@ __global__ void __launch_bounds__(256)
     const float scale =
         HcRowScaleWide<256>(values, width, eps, shared, RmsNormOrder{256, 1, false});
     if (inverse && threadIdx.x == 0) inverse[row] = scale;
-    for (std::int64_t c = threadIdx.x; c < width; c += blockDim.x)
-      normed[row * width + c] = Store<nv_bfloat16>(scale * values[c] * norm[stream * width + c]);
+    for (std::int64_t c = threadIdx.x; c < width; c += blockDim.x) {
+      const float val = scale * values[c] * norm[stream * width + c];
+      if (xn_f16) {
+        reinterpret_cast<__half*>(normed)[row * width + c] = __float2half_rn(val);
+      } else {
+        normed[row * width + c] = Store<nv_bfloat16>(val);
+      }
+    }
     __syncthreads();
   }
 }
@@ -4676,15 +4709,28 @@ __global__ void __launch_bounds__(256)
 //   GemvBf16Split  a block of 256 two rows, 128 threads a row and a fixed
 //                  reduction order, for long rows (the down product, k
 //                  10,240): 31.3 us.
-__device__ __forceinline__ float DotBf16x8(const uint4 a, const uint4 b, float sum) {
-  const auto* pa = reinterpret_cast<const __nv_bfloat162*>(&a);
-  const auto* pb = reinterpret_cast<const __nv_bfloat162*>(&b);
+template <typename HalfT>
+__device__ __forceinline__ float DotHalfx8(const uint4 a, const uint4 b, float sum) {
+  if constexpr (std::is_same_v<HalfT, __half>) {
+    const auto* pa = reinterpret_cast<const __half2*>(&a);
+    const auto* pb = reinterpret_cast<const __half2*>(&b);
 #pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const float2 fa = __bfloat1622float2(pa[j]);
-    const float2 fb = __bfloat1622float2(pb[j]);
-    sum = fmaf(fa.x, fb.x, sum);
-    sum = fmaf(fa.y, fb.y, sum);
+    for (int j = 0; j < 4; ++j) {
+      const float2 fa = __half22float2(pa[j]);
+      const float2 fb = __half22float2(pb[j]);
+      sum = fmaf(fa.x, fb.x, sum);
+      sum = fmaf(fa.y, fb.y, sum);
+    }
+  } else {
+    const auto* pa = reinterpret_cast<const __nv_bfloat162*>(&a);
+    const auto* pb = reinterpret_cast<const __nv_bfloat162*>(&b);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 fa = __bfloat1622float2(pa[j]);
+      const float2 fb = __bfloat1622float2(pb[j]);
+      sum = fmaf(fa.x, fb.x, sum);
+      sum = fmaf(fa.y, fb.y, sum);
+    }
   }
   return sum;
 }
@@ -4693,6 +4739,8 @@ template <typename Out>
 __device__ __forceinline__ void StoreOut(Out* y, std::int64_t at, float v) {
   if constexpr (std::is_same_v<Out, float>) {
     y[at] = v;
+  } else if constexpr (std::is_same_v<Out, __half>) {
+    y[at] = __float2half_rn(v);
   } else {
     y[at] = __float2bfloat16(v);
   }
@@ -4745,7 +4793,7 @@ __device__ __forceinline__ uint4 LoadCoherentNoAllocEvictFirst128(const uint4* p
 // Both are programmatic dependents (PDL): the first two weight vectors per
 // thread are issued before the wait for the kernel before, which then only
 // gates coherent x loads.
-template <int kCols, typename Out, bool kHcLo = false>
+template <typename HalfT, int kCols, typename Out, bool kHcLo = false>
 __global__ void __launch_bounds__(256)
     GemvBf16Rows(const uint4* __restrict__ w, const uint4* x, Out* y, int n, int k, int t,
                  float inv_hc = 1.0f) {
@@ -4781,7 +4829,7 @@ __global__ void __launch_bounds__(256)
     for (int c = 0; c < kCols; ++c) {
       if (kCols <= 2 || c < t) {
         const uint4 xv = x[(static_cast<std::int64_t>(c) * vectors) + v];
-        sum[c] = DotBf16x8(cur_q, xv, sum[c]);
+        sum[c] = DotHalfx8<HalfT>(cur_q, xv, sum[c]);
       }
     }
     cur_q = nxt_q;
@@ -4804,7 +4852,7 @@ __global__ void __launch_bounds__(256)
 // prior 2-rows/256-thread form) for 2x finer grid granularity and balanced SM
 // utilization across arbitrary SM counts.
 constexpr int kGemvSplitThreads = 128;
-template <int kCols, typename Out, bool kHcLo = false>
+template <typename HalfT, int kCols, typename Out, bool kHcLo = false>
 __global__ void __launch_bounds__(kGemvSplitThreads)
     GemvBf16Split(const uint4* __restrict__ w, const uint4* x, Out* y, int n, int k, int t,
                   float inv_hc = 1.0f) {
@@ -4843,7 +4891,7 @@ __global__ void __launch_bounds__(kGemvSplitThreads)
     for (int c = 0; c < kCols; ++c) {
       if (kCols <= 2 || c < t) {
         const uint4 xv = x[(static_cast<std::int64_t>(c) * vectors) + v];
-        sum[c] = DotBf16x8(cur_q, xv, sum[c]);
+        sum[c] = DotHalfx8<HalfT>(cur_q, xv, sum[c]);
       }
     }
     cur_q = nxt_q;
@@ -4872,19 +4920,19 @@ __global__ void __launch_bounds__(kGemvSplitThreads)
   }
 }
 
-template <int kCols, typename Out, bool kHcLo = false>
+template <typename HalfT, int kCols, typename Out, bool kHcLo = false>
 void LaunchGemvBf16Cols(const uint4* w, const uint4* x, Out* y, int n, int k, int t, float inv_hc,
                         cudaStream_t s) {
   const int vectors = k / 8;
   const auto rows_grid = static_cast<unsigned>((n + 7) / 8);
   const auto split_grid = static_cast<unsigned>(n);
   if (vectors <= 32 * 12) {
-    ggml_cuda_kernel_launch(GemvBf16Rows<kCols, Out, kHcLo>,
+    ggml_cuda_kernel_launch(GemvBf16Rows<HalfT, kCols, Out, kHcLo>,
                             ggml_cuda_kernel_launch_params(dim3(rows_grid), dim3(256), 0, s), w, x,
                             y, n, k, t, inv_hc);
   } else {
     ggml_cuda_kernel_launch(
-        GemvBf16Split<kCols, Out, kHcLo>,
+        GemvBf16Split<HalfT, kCols, Out, kHcLo>,
         ggml_cuda_kernel_launch_params(dim3(split_grid), dim3(kGemvSplitThreads), 0, s), w, x, y, n,
         k, t, inv_hc);
   }
@@ -4895,7 +4943,7 @@ void LaunchGemvBf16Cols(const uint4* w, const uint4* x, Out* y, int n, int k, in
 // of it. The lowering gives the vector form only a weight leaf (lower.cc,
 // the hyper-connections' products); anything else takes GemmBf16's other
 // paths.
-template <typename Out, bool kHcLo = false>
+template <typename HalfT, typename Out, bool kHcLo = false>
 void LaunchGemvBf16As(const ggml_tensor* node, void* y_ptr, float inv_hc, cudaStream_t s) {
   const auto* w = static_cast<const uint4*>(node->src[0]->data);
   const auto* x = static_cast<const uint4*>(node->src[1]->data);
@@ -4904,32 +4952,37 @@ void LaunchGemvBf16As(const ggml_tensor* node, void* y_ptr, float inv_hc, cudaSt
   const int n = static_cast<int>(node->src[0]->ne[1]);
   const int t = static_cast<int>(node->src[1]->ne[1]);
   if (t <= 1) {
-    LaunchGemvBf16Cols<1, Out, kHcLo>(w, x, y, n, k, t, inv_hc, s);
+    LaunchGemvBf16Cols<HalfT, 1, Out, kHcLo>(w, x, y, n, k, t, inv_hc, s);
   } else if (t == 2) {
-    LaunchGemvBf16Cols<2, Out, kHcLo>(w, x, y, n, k, t, inv_hc, s);
+    LaunchGemvBf16Cols<HalfT, 2, Out, kHcLo>(w, x, y, n, k, t, inv_hc, s);
   } else if (t <= 4) {
-    LaunchGemvBf16Cols<4, Out, kHcLo>(w, x, y, n, k, t, inv_hc, s);
+    LaunchGemvBf16Cols<HalfT, 4, Out, kHcLo>(w, x, y, n, k, t, inv_hc, s);
   } else {
-    LaunchGemvBf16Cols<8, Out, kHcLo>(w, x, y, n, k, t, inv_hc, s);
+    LaunchGemvBf16Cols<HalfT, 8, Out, kHcLo>(w, x, y, n, k, t, inv_hc, s);
   }
 }
 
 void LaunchGemvBf16(const ggml_tensor* node, cudaStream_t s) {
-  if (node->type == GGML_TYPE_BF16) {
-    LaunchGemvBf16As<__nv_bfloat16, false>(node, node->data, 1.0f, s);
+  if (node->src[0]->type == GGML_TYPE_F16) {
+    if (node->type == GGML_TYPE_F16) {
+      LaunchGemvBf16As<__half, __half, false>(node, node->data, 1.0f, s);
+    } else {
+      LaunchGemvBf16As<__half, float, false>(node, node->data, 1.0f, s);
+    }
+  } else if (node->type == GGML_TYPE_BF16) {
+    LaunchGemvBf16As<__nv_bfloat16, __nv_bfloat16, false>(node, node->data, 1.0f, s);
   } else {
-    LaunchGemvBf16As<float, false>(node, node->data, 1.0f, s);
+    LaunchGemvBf16As<__nv_bfloat16, float, false>(node, node->data, 1.0f, s);
   }
 }
 
-// Fused decode/verify BF16 hc_up GEMV + 4-stream HcMixBf16 epilogue (t <= 8).
+// Fused decode/verify BF16/F16 hc_up GEMV + 4-stream HcMix epilogue (t <= 8).
 // One warp handles one output column across all 4 HC streams, reusing lob[k]
-// across all 4 streams and eliminating gate DRAM traffic + HcMixBf16 launches.
-// Bit-identical to GemvBf16Rows(BF16) + HcMixBf16Kernel.
-template <int kCols, bool kBf16Out>
+// across all 4 streams and eliminating gate DRAM traffic + HcMix launches.
+template <typename HalfT, int kCols, bool kRoundedOut>
 __global__ void __launch_bounds__(256)
     GemvBf16HcFoldKernel(const uint4* w, const uint4* x,
-                         const __nv_bfloat16* xn, void* __restrict__ y_raw, int width,
+                         const HalfT* xn, void* __restrict__ y_raw, int width,
                          int k, int t) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int col = (static_cast<int>(blockIdx.x) * 8) + (static_cast<int>(threadIdx.x) >> 5);
@@ -4978,7 +5031,7 @@ __global__ void __launch_bounds__(256)
         const uint4 xv = x[(static_cast<std::int64_t>(c) * vectors) + v];
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
-          sum[s][c] = DotBf16x8(cur_q[s], xv, sum[s][c]);
+          sum[s][c] = DotHalfx8<HalfT>(cur_q[s], xv, sum[s][c]);
         }
       }
     }
@@ -5003,14 +5056,25 @@ __global__ void __launch_bounds__(256)
         const std::int64_t xn_base = (static_cast<std::int64_t>(c) * 4 * width) + col;
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
-          const float g_bf16 = __bfloat162float(__float2bfloat16(g[s]));
-          const float xnv = __bfloat162float(xn[xn_base + (static_cast<std::int64_t>(s) * width)]);
-          acc = fmaf(xnv, Sigmoid(g_bf16), acc);
+          float g_half = 0.0f;
+          float xnv = 0.0f;
+          if constexpr (std::is_same_v<HalfT, __half>) {
+            g_half = __half2float(__float2half_rn(g[s]));
+            xnv = __half2float(xn[xn_base + (static_cast<std::int64_t>(s) * width)]);
+          } else {
+            g_half = __bfloat162float(__float2bfloat16(g[s]));
+            xnv = __bfloat162float(xn[xn_base + (static_cast<std::int64_t>(s) * width)]);
+          }
+          acc = fmaf(xnv, Sigmoid(g_half), acc);
         }
         acc *= 0.25f;
         const std::int64_t out_idx = (static_cast<std::int64_t>(c) * width) + col;
-        if constexpr (kBf16Out) {
-          static_cast<__nv_bfloat16*>(y_raw)[out_idx] = __float2bfloat16(acc);
+        if constexpr (kRoundedOut) {
+          if constexpr (std::is_same_v<HalfT, __half>) {
+            static_cast<__half*>(y_raw)[out_idx] = __float2half_rn(acc);
+          } else {
+            static_cast<__nv_bfloat16*>(y_raw)[out_idx] = __float2bfloat16(acc);
+          }
         } else {
           static_cast<float*>(y_raw)[out_idx] = acc;
         }
@@ -5053,33 +5117,48 @@ __device__ __forceinline__ void HcLdMatrix2(std::uint32_t (&r)[2], const void* s
                : "r"(addr));
 }
 
-__device__ __forceinline__ void HcMmaBf16(float (&d)[4], const std::uint32_t (&a)[4],
+template <typename HalfT>
+__device__ __forceinline__ void HcMmaHalf(float (&d)[4], const std::uint32_t (&a)[4],
                                           const std::uint32_t (&b)[2]) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+  if constexpr (std::is_same_v<HalfT, __half>) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+  } else {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+  }
 }
 
-__device__ __forceinline__ std::uint32_t HcPackBf16PairF32(float a, float b) {
-  const __nv_bfloat162 p = __float22bfloat162_rn(make_float2(a, b));
+template <typename HalfT>
+__device__ __forceinline__ std::uint32_t HcPackHalfPairF32(float a, float b) {
   std::uint32_t bits = 0U;
-  std::memcpy(&bits, &p, sizeof(bits));
+  if constexpr (std::is_same_v<HalfT, __half>) {
+    const __half2 p = __floats2half2_rn(a, b);
+    std::memcpy(&bits, &p, sizeof(bits));
+  } else {
+    const __nv_bfloat162 p = __float22bfloat162_rn(make_float2(a, b));
+    std::memcpy(&bits, &p, sizeof(bits));
+  }
   return bits;
 }
 #endif
 
-// Prefill fused BF16 hc_up GEMM + 4-stream HcMixBf16 epilogue (kBf16Mma).
+// Prefill fused BF16/F16 hc_up GEMM + 4-stream HcMix epilogue (kBf16Mma / kF16Mma).
 // Tile: kBM x 128 x 32 (2 stages, 256 threads, 32 KiB SMEM for kBM=128).
 // B rows are staged in stream-interleaved order so each warp's nt=0..3 hold
 // all 4 HC streams for the same 8 output columns, then staged through the
 // same SMEM for coalesced 64-byte xn reads and y writes with zero gate DRAM traffic.
-template <int kBM, bool kBf16Out>
+template <typename HalfT, int kBM, bool kRoundedOut>
 __global__ void __launch_bounds__(256, 2)
-    Bf16GemmHcFoldKernel(const __nv_bfloat16* __restrict__ w_up,
-                         const __nv_bfloat16* lob,
-                         const __nv_bfloat16* xn, void* __restrict__ y_raw, int m,
+    Bf16GemmHcFoldKernel(const HalfT* __restrict__ w_up,
+                         const HalfT* lob,
+                         const HalfT* xn, void* __restrict__ y_raw, int m,
                          int width, int k, std::uint32_t l2_group) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kBN = 128;
@@ -5202,7 +5281,7 @@ __global__ void __launch_bounds__(256, 2)
         HcLdMatrix4(af, smem_a(stage, ar, c_base + a_lane_c));
 #pragma unroll
         for (int nt = 0; nt < kNt; ++nt) {
-          HcMmaBf16(acc[mt][nt], af, bf[nt]);
+          HcMmaHalf<HalfT>(acc[mt][nt], af, bf[nt]);
         }
       }
     }
@@ -5219,8 +5298,10 @@ __global__ void __launch_bounds__(256, 2)
     const int lr1 = lr0 + 8;
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
-      gate_smem[(((lr0 * 4) + s) * 16) + col_pair] = HcPackBf16PairF32(acc[mt][s][0], acc[mt][s][1]);
-      gate_smem[(((lr1 * 4) + s) * 16) + col_pair] = HcPackBf16PairF32(acc[mt][s][2], acc[mt][s][3]);
+      gate_smem[(((lr0 * 4) + s) * 16) + col_pair] =
+          HcPackHalfPairF32<HalfT>(acc[mt][s][0], acc[mt][s][1]);
+      gate_smem[(((lr1 * 4) + s) * 16) + col_pair] =
+          HcPackHalfPairF32<HalfT>(acc[mt][s][2], acc[mt][s][3]);
     }
   }
   __syncthreads();
@@ -5248,16 +5329,17 @@ __global__ void __launch_bounds__(256, 2)
       for (int s = 0; s < 4; ++s) {
         const std::uint32_t g_lo = gate_smem[(((lr * 4) + s) * 16) + (col_chunk * 2)];
         const std::uint32_t g_hi = gate_smem[(((lr * 4) + s) * 16) + (col_chunk * 2) + 1];
-        const float4 nv = Bf16x4(xn_raw[s]);
-        const float4 gv = Bf16x4(make_uint2(g_lo, g_hi));
+        const float4 nv = std::is_same_v<HalfT, __half> ? F16x4(xn_raw[s]) : Bf16x4(xn_raw[s]);
+        const float4 gv = std::is_same_v<HalfT, __half> ? F16x4(make_uint2(g_lo, g_hi))
+                                                        : Bf16x4(make_uint2(g_lo, g_hi));
         out = make_float4(fmaf(nv.x, Sigmoid(gv.x), out.x), fmaf(nv.y, Sigmoid(gv.y), out.y),
                           fmaf(nv.z, Sigmoid(gv.z), out.z), fmaf(nv.w, Sigmoid(gv.w), out.w));
       }
       out = make_float4(out.x * 0.25f, out.y * 0.25f, out.z * 0.25f, out.w * 0.25f);
       const std::int64_t out_off = (static_cast<std::int64_t>(row) * width) + col;
-      if constexpr (kBf16Out) {
-        __stcs(reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(y_raw) + out_off),
-               ToBf16x4(out));
+      if constexpr (kRoundedOut) {
+        const uint2 packed = std::is_same_v<HalfT, __half> ? ToF16x4(out) : ToBf16x4(out);
+        __stcs(reinterpret_cast<uint2*>(static_cast<HalfT*>(y_raw) + out_off), packed);
       } else {
         __stcs(reinterpret_cast<float4*>(static_cast<float*>(y_raw) + out_off), out);
       }
@@ -5275,16 +5357,21 @@ __global__ void __launch_bounds__(256, 2)
 #endif
 }
 
-// silu(lo / hc) in BF16.
-__global__ void HcLoKernel(const float* lo, nv_bfloat16* __restrict__ dst, std::int64_t n,
-                           float inv_hc) {
+// silu(lo / hc) in BF16 or F16.
+template <typename OutT>
+__global__ void HcLoKernel(const float* lo, OutT* __restrict__ dst, std::int64_t n, float inv_hc) {
   ggml_cuda_pdl_sync();
   // The up product after it (a programmatic dependent) may launch and fetch
   // its weights now; it waits for this kernel before reading its output.
   ggml_cuda_pdl_lc();
   const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
   if (i < n) {
-    dst[i] = __float2bfloat16(Silu(lo[i] * inv_hc));
+    const float v = Silu(lo[i] * inv_hc);
+    if constexpr (std::is_same_v<OutT, __half>) {
+      dst[i] = __float2half_rn(v);
+    } else {
+      dst[i] = __float2bfloat16(v);
+    }
   }
 }
 
@@ -5298,7 +5385,7 @@ __global__ void __launch_bounds__(256)
     HcMixBf16Kernel(const uint4* normed, const uint4* gate, float4* __restrict__ dst,
                     std::uint8_t* __restrict__ codes, std::uint8_t* __restrict__ scales,
                     uint4* __restrict__ rounded, int width8, int hc, std::int64_t tokens,
-                    float inv_hc) {
+                    float inv_hc, bool f16 = false) {
   ggml_cuda_pdl_sync();
   ggml_cuda_pdl_lc();  // the products after it fetch their weights meanwhile
   const std::int64_t c8 = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
@@ -5320,10 +5407,10 @@ __global__ void __launch_bounds__(256)
       const uint4 n_raw3 = normed[base + (3 * width8)];
       const uint4 g_raw3 = gate[base + (3 * width8)];
       const auto accum = [&](uint4 n, uint4 g) {
-        const float4 n0 = Bf16x4(make_uint2(n.x, n.y));
-        const float4 n1 = Bf16x4(make_uint2(n.z, n.w));
-        const float4 g0 = Bf16x4(make_uint2(g.x, g.y));
-        const float4 g1 = Bf16x4(make_uint2(g.z, g.w));
+        const float4 n0 = f16 ? F16x4(make_uint2(n.x, n.y)) : Bf16x4(make_uint2(n.x, n.y));
+        const float4 n1 = f16 ? F16x4(make_uint2(n.z, n.w)) : Bf16x4(make_uint2(n.z, n.w));
+        const float4 g0 = f16 ? F16x4(make_uint2(g.x, g.y)) : Bf16x4(make_uint2(g.x, g.y));
+        const float4 g1 = f16 ? F16x4(make_uint2(g.z, g.w)) : Bf16x4(make_uint2(g.z, g.w));
         lo = make_float4(fmaf(n0.x, Sigmoid(g0.x), lo.x), fmaf(n0.y, Sigmoid(g0.y), lo.y),
                          fmaf(n0.z, Sigmoid(g0.z), lo.z), fmaf(n0.w, Sigmoid(g0.w), lo.w));
         hi = make_float4(fmaf(n1.x, Sigmoid(g1.x), hi.x), fmaf(n1.y, Sigmoid(g1.y), hi.y),
@@ -5338,10 +5425,10 @@ __global__ void __launch_bounds__(256)
         const std::int64_t at = (((t * hc) + k) * width8) + c8;
         const uint4 n = normed[at];
         const uint4 g = gate[at];
-        const float4 n0 = Bf16x4(make_uint2(n.x, n.y));
-        const float4 n1 = Bf16x4(make_uint2(n.z, n.w));
-        const float4 g0 = Bf16x4(make_uint2(g.x, g.y));
-        const float4 g1 = Bf16x4(make_uint2(g.z, g.w));
+        const float4 n0 = f16 ? F16x4(make_uint2(n.x, n.y)) : Bf16x4(make_uint2(n.x, n.y));
+        const float4 n1 = f16 ? F16x4(make_uint2(n.z, n.w)) : Bf16x4(make_uint2(n.z, n.w));
+        const float4 g0 = f16 ? F16x4(make_uint2(g.x, g.y)) : Bf16x4(make_uint2(g.x, g.y));
+        const float4 g1 = f16 ? F16x4(make_uint2(g.z, g.w)) : Bf16x4(make_uint2(g.z, g.w));
         lo = make_float4(fmaf(n0.x, Sigmoid(g0.x), lo.x), fmaf(n0.y, Sigmoid(g0.y), lo.y),
                          fmaf(n0.z, Sigmoid(g0.z), lo.z), fmaf(n0.w, Sigmoid(g0.w), lo.w));
         hi = make_float4(fmaf(n1.x, Sigmoid(g1.x), hi.x), fmaf(n1.y, Sigmoid(g1.y), hi.y),
@@ -5376,8 +5463,8 @@ __global__ void __launch_bounds__(256)
       }
     }
     if constexpr (kRound) {
-      const uint2 a = ToBf16x4(lo);
-      const uint2 b = ToBf16x4(hi);
+      const uint2 a = f16 ? ToF16x4(lo) : ToBf16x4(lo);
+      const uint2 b = f16 ? ToF16x4(hi) : ToBf16x4(hi);
       rounded[i] = make_uint4(a.x, a.y, b.x, b.y);
     }
   }
@@ -8737,11 +8824,12 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
                     : HcInjectKind::kNone;
   const std::int32_t affine_flags = static_cast<std::int32_t>(LlmpOpInt(node, 7));
   const bool affine_has_aux = (affine_flags & (1 << 23)) != 0;
+  const bool xn_f16 = (affine_flags & (1 << 24)) != 0;
   int inject_arity = 0;
   HcInjectDevice inject_q{};
   inject_q.kind = inject_kind;
   inject_q.wide = layout.width * layout.hc;
-  if (inject_kind == HcInjectKind::kBf16) {
+  if (inject_kind == HcInjectKind::kBf16 || inject_kind == HcInjectKind::kF16) {
     inject_arity = 1;
     inject_q.codes = static_cast<const std::uint8_t*>(node->src[2]->data);
   } else if (inject_kind == HcInjectKind::kAffine) {
@@ -8768,8 +8856,8 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
   if (!HcPrepVectorExtents(static_cast<std::uint64_t>(layout.width),
                            static_cast<std::uint64_t>(layout.hc),
                            static_cast<std::uint64_t>(layout.t))) {
-    return launch.Run(base::Bytes(0), [node, layout, next,
-                                       inject_q](ggml_backend_cuda_context& context) {
+    return launch.Run(base::Bytes(0), [node, layout, next, inject_q,
+                                       xn_f16](ggml_backend_cuda_context& context) {
       auto* blob = static_cast<std::uint8_t*>(node->data);
       const auto* x = static_cast<const float*>(node->src[0]->data);
       const auto* norm = static_cast<const float*>(node->src[1]->data);
@@ -8783,7 +8871,8 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
       const auto grid = static_cast<unsigned>(std::min<std::int64_t>(rows, 65535));
       HcPrepScalarKernel<<<grid, 256, 0, context.stream()>>>(x, norm, out, logits_in, streams,
                                                              normed, inverse, layout.width,
-                                                             layout.hc, rows, LlmpOpFloat(node, 5));
+                                                             layout.hc, rows, LlmpOpFloat(node, 5),
+                                                             xn_f16);
       if (layout.inject) {
         HcPrepInjectScalarKernel<<<grid, 256, 0, context.stream()>>>(
             layout.combine ? streams : x, norm, inject_q, inverse,
@@ -8798,7 +8887,7 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
   const bool quant_inject =
       inject_kind != HcInjectKind::kNone && inject_kind != HcInjectKind::kBf16;
   return launch.Run(base::Bytes(0), [node, clusters, next, inject_q, quant_inject, bf16_in,
-                                     bf16_out](ggml_backend_cuda_context& context) {
+                                     bf16_out, xn_f16](ggml_backend_cuda_context& context) {
     const HcPrepLayout l{.width = LlmpOpInt(node, 0),
                          .hc = LlmpOpInt(node, 1),
                          .t = LlmpOpInt(node, 2),
@@ -8823,8 +8912,11 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
     cudaStream_t s = context.stream();
     const bool fast_bf16 = !quant_inject && l.inject && inject_q.kind == HcInjectKind::kBf16 &&
                            hc == 4 && width <= 4096 && (width % 4) == 0;
-    const bool fast_quant = quant_inject && l.inject && hc == 4 && width <= 4096 && (width % 4) == 0;
-    if (fast_bf16 || fast_quant) {
+    const bool fast_f16 = l.inject && inject_q.kind == HcInjectKind::kF16 &&
+                          hc == 4 && width <= 4096 && (width % 4) == 0;
+    const bool fast_quant = quant_inject && !fast_f16 && l.inject && hc == 4 && width <= 4096 &&
+                            (width % 4) == 0;
+    if (fast_bf16 || fast_f16 || fast_quant) {
       const bool mlx4_bf16_8 = fast_quant && inject_q.kind == HcInjectKind::kAffine &&
                                inject_q.bits == 4 && !inject_q.zero_point &&
                                inject_q.aux != nullptr && inject_q.scale_elem == 2 &&
@@ -8834,7 +8926,7 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
           (reinterpret_cast<std::uintptr_t>(x) & 15U) == 0U &&
           (reinterpret_cast<std::uintptr_t>(norm) & 15U) == 0U &&
           (reinterpret_cast<std::uintptr_t>(normed) & 15U) == 0U &&
-          (!fast_bf16 || (reinterpret_cast<std::uintptr_t>(inject_q.codes) & 15U) == 0U) &&
+          (!(fast_bf16 || fast_f16) || (reinterpret_cast<std::uintptr_t>(inject_q.codes) & 15U) == 0U) &&
           (!mlx4_bf16_8 || ((reinterpret_cast<std::uintptr_t>(inject_q.codes) & 3U) == 0U &&
                             (inject_q.code_row_bytes & 3) == 0)) &&
           (!l.combine || ((reinterpret_cast<std::uintptr_t>(out) & 15U) == 0U &&
@@ -8862,11 +8954,13 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
           const auto launch_c8 = [&](auto kernel) {
             CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, x, norm, inject_q, out, logits_in,
                                           streams, normed_u4, logits, width, eps, bf16_in,
-                                          bf16_out));
+                                          bf16_out, xn_f16));
           };
           if (l.combine) {
             if (fast_bf16) {
               launch_c8(HcPrepFastCluster8Kernel<true, HcFastInject::kBf16>);
+            } else if (fast_f16) {
+              launch_c8(HcPrepFastCluster8Kernel<true, HcFastInject::kF16>);
             } else if (mlx4_bf16_8) {
               launch_c8(HcPrepFastCluster8Kernel<true, HcFastInject::kMlx4Bf16>);
             } else {
@@ -8875,6 +8969,8 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
           } else {
             if (fast_bf16) {
               launch_c8(HcPrepFastCluster8Kernel<false, HcFastInject::kBf16>);
+            } else if (fast_f16) {
+              launch_c8(HcPrepFastCluster8Kernel<false, HcFastInject::kF16>);
             } else if (mlx4_bf16_8) {
               launch_c8(HcPrepFastCluster8Kernel<false, HcFastInject::kMlx4Bf16>);
             } else {
@@ -8889,12 +8985,15 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
         const auto launch_fast8 = [&](auto kernel) {
           const ggml_cuda_kernel_launch_params params(dim3(grid8), dim3(threads8), 0, s);
           ggml_cuda_kernel_launch(kernel, params, x, norm, inject_q, out, logits_in, streams,
-                                  normed_u4, logits, width, eps, bf16_in, bf16_out);
+                                  normed_u4, logits, width, eps, bf16_in, bf16_out, xn_f16);
         };
         if (l.combine) {
           if (fast_bf16) {
             prefetch8 ? launch_fast8(HcPrepFast8Kernel<true, HcFastInject::kBf16, true>)
                       : launch_fast8(HcPrepFast8Kernel<true, HcFastInject::kBf16, false>);
+          } else if (fast_f16) {
+            prefetch8 ? launch_fast8(HcPrepFast8Kernel<true, HcFastInject::kF16, true>)
+                      : launch_fast8(HcPrepFast8Kernel<true, HcFastInject::kF16, false>);
           } else if (mlx4_bf16_8) {
             prefetch8 ? launch_fast8(HcPrepFast8Kernel<true, HcFastInject::kMlx4Bf16, true>)
                       : launch_fast8(HcPrepFast8Kernel<true, HcFastInject::kMlx4Bf16, false>);
@@ -8906,6 +9005,9 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
           if (fast_bf16) {
             prefetch8 ? launch_fast8(HcPrepFast8Kernel<false, HcFastInject::kBf16, true>)
                       : launch_fast8(HcPrepFast8Kernel<false, HcFastInject::kBf16, false>);
+          } else if (fast_f16) {
+            prefetch8 ? launch_fast8(HcPrepFast8Kernel<false, HcFastInject::kF16, true>)
+                      : launch_fast8(HcPrepFast8Kernel<false, HcFastInject::kF16, false>);
           } else if (mlx4_bf16_8) {
             prefetch8 ? launch_fast8(HcPrepFast8Kernel<false, HcFastInject::kMlx4Bf16, true>)
                       : launch_fast8(HcPrepFast8Kernel<false, HcFastInject::kMlx4Bf16, false>);
@@ -8926,12 +9028,15 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
       const auto launch_fast = [&](auto kernel) {
         const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(threads), 0, s);
         ggml_cuda_kernel_launch(kernel, params, x, norm, inject_q, out, logits_in, streams, normed,
-                                logits, width, eps, bf16_in, bf16_out);
+                                logits, width, eps, bf16_in, bf16_out, xn_f16);
       };
       if (l.combine) {
         if (fast_bf16) {
           prefetch ? launch_fast(HcPrepFastKernel<true, HcFastInject::kBf16, true>)
                    : launch_fast(HcPrepFastKernel<true, HcFastInject::kBf16, false>);
+        } else if (fast_f16) {
+          prefetch ? launch_fast(HcPrepFastKernel<true, HcFastInject::kF16, true>)
+                   : launch_fast(HcPrepFastKernel<true, HcFastInject::kF16, false>);
         } else if (mlx4_bf16) {
           prefetch ? launch_fast(HcPrepFastKernel<true, HcFastInject::kMlx4Bf16, true>)
                    : launch_fast(HcPrepFastKernel<true, HcFastInject::kMlx4Bf16, false>);
@@ -8943,6 +9048,9 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
         if (fast_bf16) {
           prefetch ? launch_fast(HcPrepFastKernel<false, HcFastInject::kBf16, true>)
                    : launch_fast(HcPrepFastKernel<false, HcFastInject::kBf16, false>);
+        } else if (fast_f16) {
+          prefetch ? launch_fast(HcPrepFastKernel<false, HcFastInject::kF16, true>)
+                   : launch_fast(HcPrepFastKernel<false, HcFastInject::kF16, false>);
         } else if (mlx4_bf16) {
           prefetch ? launch_fast(HcPrepFastKernel<false, HcFastInject::kMlx4Bf16, true>)
                    : launch_fast(HcPrepFastKernel<false, HcFastInject::kMlx4Bf16, false>);
@@ -8968,7 +9076,7 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
       config.numAttrs = 1;
       const auto go = [&](auto kernel) {
         CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, x, norm, inject, inject_q, out, logits_in,
-                                      streams, normed, logits, width, hc, eps, inv_hc));
+                                      streams, normed, logits, width, hc, eps, inv_hc, xn_f16));
       };
       if (l.combine && l.inject) {
         quant_inject ? go(HcPrepClusterKernel<true, true, true>)
@@ -8989,30 +9097,30 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
       if (quant_inject) {
         HcPrepKernel<true, true, true><<<grid, threads, 0, s>>>(x, norm, inject, inject_q, out,
                                                                 logits_in, streams, normed, logits,
-                                                                width, hc, eps, inv_hc);
+                                                                width, hc, eps, inv_hc, xn_f16);
       } else {
         HcPrepKernel<true, true, false><<<grid, threads, 0, s>>>(x, norm, inject, inject_q, out,
                                                                  logits_in, streams, normed, logits,
-                                                                 width, hc, eps, inv_hc);
+                                                                 width, hc, eps, inv_hc, xn_f16);
       }
     } else if (l.combine) {
       HcPrepKernel<true, false, false><<<grid, threads, 0, s>>>(x, norm, inject, inject_q, out,
                                                                 logits_in, streams, normed, logits,
-                                                                width, hc, eps, inv_hc);
+                                                                width, hc, eps, inv_hc, xn_f16);
     } else if (l.inject) {
       if (quant_inject) {
         HcPrepKernel<false, true, true><<<grid, threads, 0, s>>>(x, norm, inject, inject_q, out,
                                                                  logits_in, streams, normed, logits,
-                                                                 width, hc, eps, inv_hc);
+                                                                 width, hc, eps, inv_hc, xn_f16);
       } else {
-        HcPrepKernel<false, true, false><<<grid, threads, 0, s>>>(x, norm, inject, inject_q, out,
-                                                                  logits_in, streams, normed,
-                                                                  logits, width, hc, eps, inv_hc);
+        HcPrepKernel<false, true, false><<<grid, threads, 0, s>>>(
+            x, norm, inject, inject_q, out, logits_in, streams, normed, logits, width, hc, eps,
+            inv_hc, xn_f16);
       }
     } else {
       HcPrepKernel<false, false, false><<<grid, threads, 0, s>>>(x, norm, inject, inject_q, out,
                                                                  logits_in, streams, normed, logits,
-                                                                 width, hc, eps, inv_hc);
+                                                                 width, hc, eps, inv_hc, xn_f16);
     }
   });
 }
@@ -9037,11 +9145,12 @@ std::expected<void, KernelFailure> RunMoeCombineHcPrepEx(LaunchContext& launch,
       raw_kind == HcInjectKind::kNone ? HcInjectKind::kBf16 : raw_kind;
   const std::int32_t affine_flags = static_cast<std::int32_t>(LlmpOpInt(prep, 7));
   const bool affine_has_aux = (affine_flags & (1 << 23)) != 0;
+  const bool xn_f16 = (affine_flags & (1 << 24)) != 0;
   int inject_arity = 0;
   HcInjectDevice inject_q{};
   inject_q.kind = inject_kind;
   inject_q.wide = layout.width * layout.hc;
-  if (inject_kind == HcInjectKind::kBf16) {
+  if (inject_kind == HcInjectKind::kBf16 || inject_kind == HcInjectKind::kF16) {
     inject_arity = 1;
     inject_q.codes = static_cast<const std::uint8_t*>(prep->src[2]->data);
   } else if (inject_kind == HcInjectKind::kAffine) {
@@ -9065,8 +9174,8 @@ std::expected<void, KernelFailure> RunMoeCombineHcPrepEx(LaunchContext& launch,
     inject_q.scales = static_cast<const std::uint8_t*>(prep->src[3]->data);
   }
   const int next = 2 + inject_arity;
-  return launch.Run(base::Bytes(0), [combine, prep, layout, next, inject_q, bf16_in,
-                                     bf16_out](ggml_backend_cuda_context& context) {
+  return launch.Run(base::Bytes(0), [combine, prep, layout, next, inject_q, bf16_in, bf16_out,
+                                     xn_f16](ggml_backend_cuda_context& context) {
     const MoeCombineInputs in = ExtractMoeCombineInputs(combine);
     auto* blob = static_cast<std::uint8_t*>(prep->data);
     const auto* x = static_cast<const float4*>(prep->src[0]->data);
@@ -9094,7 +9203,8 @@ std::expected<void, KernelFailure> RunMoeCombineHcPrepEx(LaunchContext& launch,
     const auto threads = static_cast<unsigned>(((width / 4) + 31) / 32 * 32);
     const auto grid = static_cast<unsigned>(layout.t);
     const bool fast_bf16 = inject_q.kind == HcInjectKind::kBf16;
-    const bool mlx4_bf16 = !fast_bf16 && inject_q.kind == HcInjectKind::kAffine &&
+    const bool fast_f16 = inject_q.kind == HcInjectKind::kF16;
+    const bool mlx4_bf16 = !fast_bf16 && !fast_f16 && inject_q.kind == HcInjectKind::kAffine &&
                            inject_q.bits == 4 && !inject_q.zero_point && inject_q.aux != nullptr &&
                            inject_q.scale_elem == 2 && inject_q.group_shift >= 0;
     const bool prefetch = (layout.t <= 16);
@@ -9104,10 +9214,12 @@ std::expected<void, KernelFailure> RunMoeCombineHcPrepEx(LaunchContext& launch,
       ggml_cuda_kernel_launch(kernel, params, in.down->data, ids_ptr, down_scale_ptr, weights_ptr,
                               shared_ptr, shared_gate_ptr, used, ids_stride, experts, x, norm,
                               inject_q, logits_in, streams, normed, logits, width, eps, bf16_down,
-                              prefetch, bf16_in, bf16_out);
+                              prefetch, bf16_in, bf16_out, xn_f16);
     };
     if (fast_bf16) {
       launch_fused(MoeCombineHcPrepFastKernel<HcFastInject::kBf16>);
+    } else if (fast_f16) {
+      launch_fused(MoeCombineHcPrepFastKernel<HcFastInject::kF16>);
     } else if (mlx4_bf16) {
       launch_fused(MoeCombineHcPrepFastKernel<HcFastInject::kMlx4Bf16>);
     } else {
@@ -9122,9 +9234,15 @@ std::expected<void, KernelFailure> RunHcLo(LaunchContext& launch, ggml_tensor* n
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const std::int64_t n = ggml_nelements(node);
-    HcLoKernel<<<Blocks(n, kThreads), kThreads, 0, context.stream()>>>(
-        static_cast<const float*>(node->src[0]->data), static_cast<nv_bfloat16*>(node->data), n,
-        LlmpOpEps(node));
+    if (node->type == GGML_TYPE_F16) {
+      HcLoKernel<__half><<<Blocks(n, kThreads), kThreads, 0, context.stream()>>>(
+          static_cast<const float*>(node->src[0]->data), static_cast<__half*>(node->data), n,
+          LlmpOpEps(node));
+    } else {
+      HcLoKernel<nv_bfloat16><<<Blocks(n, kThreads), kThreads, 0, context.stream()>>>(
+          static_cast<const float*>(node->src[0]->data), static_cast<nv_bfloat16*>(node->data), n,
+          LlmpOpEps(node));
+    }
   });
 }
 
@@ -9135,7 +9253,12 @@ std::expected<void, KernelFailure> RunGemvBf16HcLo(LaunchContext& launch, ggml_t
   }
   const float inv_hc = LlmpOpEps(hc_lo);
   return launch.Run(base::Bytes(0), [mm, hc_lo, inv_hc](ggml_backend_cuda_context& context) {
-    LaunchGemvBf16As<__nv_bfloat16, true>(mm, hc_lo->data, inv_hc, context.stream());
+    if (mm->src[0]->type == GGML_TYPE_F16) {
+      LaunchGemvBf16As<__half, __half, true>(mm, hc_lo->data, inv_hc, context.stream());
+    } else {
+      LaunchGemvBf16As<__nv_bfloat16, __nv_bfloat16, true>(mm, hc_lo->data, inv_hc,
+                                                           context.stream());
+    }
   });
 }
 
@@ -9147,68 +9270,76 @@ std::expected<void, KernelFailure> RunGemmBf16HcFold(LaunchContext& launch, ggml
   const int t = static_cast<int>(LlmpOpInt(node, 2));
   const bool rounded = LlmpOpInt(node, 3) == 1;
   const int k = static_cast<int>(node->src[0]->ne[0]);
-  return launch.Run(base::Bytes(0), [node, width, t, rounded, k](
+  const bool is_f16 = node->src[0]->type == GGML_TYPE_F16;
+  return launch.Run(base::Bytes(0), [node, width, t, rounded, k, is_f16](
                                         ggml_backend_cuda_context& context) {
     cudaStream_t s = context.stream();
-    if (t <= static_cast<int>(kGemvBf16Columns)) {
-      const auto* w = static_cast<const uint4*>(node->src[0]->data);
-      const auto* x = static_cast<const uint4*>(node->src[1]->data);
-      const auto* xn = static_cast<const __nv_bfloat16*>(node->src[2]->data);
+    const auto dispatch = [&]<typename HalfT>() {
+      if (t <= static_cast<int>(kGemvBf16Columns)) {
+        const auto* w = static_cast<const uint4*>(node->src[0]->data);
+        const auto* x = static_cast<const uint4*>(node->src[1]->data);
+        const auto* xn = static_cast<const HalfT*>(node->src[2]->data);
+        void* y = node->data;
+        const auto grid = static_cast<unsigned>((width + 7) / 8);
+        const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(256), 0, s);
+        const auto go = [&](auto kernel) {
+          ggml_cuda_kernel_launch(kernel, params, w, x, xn, y, width, k, t);
+        };
+        if (rounded) {
+          if (t <= 1) {
+            go(GemvBf16HcFoldKernel<HalfT, 1, true>);
+          } else if (t == 2) {
+            go(GemvBf16HcFoldKernel<HalfT, 2, true>);
+          } else if (t <= 4) {
+            go(GemvBf16HcFoldKernel<HalfT, 4, true>);
+          } else {
+            go(GemvBf16HcFoldKernel<HalfT, 8, true>);
+          }
+        } else {
+          if (t <= 1) {
+            go(GemvBf16HcFoldKernel<HalfT, 1, false>);
+          } else if (t == 2) {
+            go(GemvBf16HcFoldKernel<HalfT, 2, false>);
+          } else if (t <= 4) {
+            go(GemvBf16HcFoldKernel<HalfT, 4, false>);
+          } else {
+            go(GemvBf16HcFoldKernel<HalfT, 8, false>);
+          }
+        }
+        return;
+      }
+      const auto* w_up = static_cast<const HalfT*>(node->src[0]->data);
+      const auto* lob = static_cast<const HalfT*>(node->src[1]->data);
+      const auto* xn = static_cast<const HalfT*>(node->src[2]->data);
       void* y = node->data;
-      const auto grid = static_cast<unsigned>((width + 7) / 8);
-      const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(256), 0, s);
-      const auto go = [&](auto kernel) {
-        ggml_cuda_kernel_launch(kernel, params, w, x, xn, y, width, k, t);
-      };
-      if (rounded) {
-        if (t <= 1) {
-          go(GemvBf16HcFoldKernel<1, true>);
-        } else if (t == 2) {
-          go(GemvBf16HcFoldKernel<2, true>);
-        } else if (t <= 4) {
-          go(GemvBf16HcFoldKernel<4, true>);
+      const bool use_bm64 = t < 128;
+      const int bm = use_bm64 ? 64 : 128;
+      const unsigned grid_n = static_cast<unsigned>((width + 31) / 32);
+      const unsigned grid_m = static_cast<unsigned>((t + bm - 1) / bm);
+      const std::uint32_t l2_group = std::min<std::uint32_t>(grid_m, 8U);
+      const ggml_cuda_kernel_launch_params params(dim3(grid_n, grid_m), dim3(256), 0, s);
+      if (use_bm64) {
+        if (rounded) {
+          ggml_cuda_kernel_launch(Bf16GemmHcFoldKernel<HalfT, 64, true>, params, w_up, lob, xn, y,
+                                  t, width, k, l2_group);
         } else {
-          go(GemvBf16HcFoldKernel<8, true>);
+          ggml_cuda_kernel_launch(Bf16GemmHcFoldKernel<HalfT, 64, false>, params, w_up, lob, xn, y,
+                                  t, width, k, l2_group);
         }
       } else {
-        if (t <= 1) {
-          go(GemvBf16HcFoldKernel<1, false>);
-        } else if (t == 2) {
-          go(GemvBf16HcFoldKernel<2, false>);
-        } else if (t <= 4) {
-          go(GemvBf16HcFoldKernel<4, false>);
+        if (rounded) {
+          ggml_cuda_kernel_launch(Bf16GemmHcFoldKernel<HalfT, 128, true>, params, w_up, lob, xn, y,
+                                  t, width, k, l2_group);
         } else {
-          go(GemvBf16HcFoldKernel<8, false>);
+          ggml_cuda_kernel_launch(Bf16GemmHcFoldKernel<HalfT, 128, false>, params, w_up, lob, xn, y,
+                                  t, width, k, l2_group);
         }
       }
-      return;
-    }
-    const auto* w_up = static_cast<const __nv_bfloat16*>(node->src[0]->data);
-    const auto* lob = static_cast<const __nv_bfloat16*>(node->src[1]->data);
-    const auto* xn = static_cast<const __nv_bfloat16*>(node->src[2]->data);
-    void* y = node->data;
-    const bool use_bm64 = t < 128;
-    const int bm = use_bm64 ? 64 : 128;
-    const unsigned grid_n = static_cast<unsigned>((width + 31) / 32);
-    const unsigned grid_m = static_cast<unsigned>((t + bm - 1) / bm);
-    const std::uint32_t l2_group = std::min<std::uint32_t>(grid_m, 8U);
-    const ggml_cuda_kernel_launch_params params(dim3(grid_n, grid_m), dim3(256), 0, s);
-    if (use_bm64) {
-      if (rounded) {
-        ggml_cuda_kernel_launch(Bf16GemmHcFoldKernel<64, true>, params, w_up, lob, xn, y, t, width,
-                                k, l2_group);
-      } else {
-        ggml_cuda_kernel_launch(Bf16GemmHcFoldKernel<64, false>, params, w_up, lob, xn, y, t, width,
-                                k, l2_group);
-      }
+    };
+    if (is_f16) {
+      dispatch.template operator()<__half>();
     } else {
-      if (rounded) {
-        ggml_cuda_kernel_launch(Bf16GemmHcFoldKernel<128, true>, params, w_up, lob, xn, y, t, width,
-                                k, l2_group);
-      } else {
-        ggml_cuda_kernel_launch(Bf16GemmHcFoldKernel<128, false>, params, w_up, lob, xn, y, t,
-                                width, k, l2_group);
-      }
+      dispatch.template operator()<__nv_bfloat16>();
     }
   });
 }
@@ -9245,10 +9376,11 @@ std::expected<void, KernelFailure> RunHcMixBf16(LaunchContext& launch, ggml_tens
     const dim3 grid(Blocks(width8, kThreads),
                     static_cast<unsigned>(std::min<std::int64_t>(layout.t, 65535)));
     const bool write_f32 = LlmpOpInt(node, 5) == 0;
+    const bool is_f16 = node->src[0]->type == GGML_TYPE_F16;
     const ggml_cuda_kernel_launch_params params(grid, dim3(kThreads), 0, s);
     const auto launch_mix = [&](auto kernel) {
       ggml_cuda_kernel_launch(kernel, params, normed, gate, dst, codes, scales, rounded, width8, hc,
-                              layout.t, inv_hc);
+                              layout.t, inv_hc, is_f16);
     };
     if (hc == 4) {
       if (quantize && layout.bf16) {
@@ -9315,7 +9447,7 @@ std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tenso
       LaunchGemvBf16(node, context.stream());
     });
   }
-  if (!GemmBf16Pinned(node)) {
+  if (node->src[0]->type == GGML_TYPE_BF16 && !GemmBf16Pinned(node)) {
     if (auto compact_result = TryRunBf16CompactMma(launch, node); compact_result.has_value()) {
       return *compact_result;
     }
@@ -9336,24 +9468,29 @@ std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tenso
     const int k = static_cast<int>(weights->ne[0]);
     const int n = static_cast<int>(weights->ne[1]);
     const int t = static_cast<int>(x->ne[1]);
-    // llmp.gemm.bf16_lt: the pinned cuBLASLt algorithm where the shape has
-    // one (the image's products).
-    if (GemmBf16Pinned(node) &&
-        internal::TryPinnedBf16Gemm(context, lt.base, lt.size.value(), n, t, k, weights->data,
-                                    x->data, node->data, node->type == GGML_TYPE_BF16))
-      return;
-    if (internal::TryHeuristicBf16Gemm(context, lt.base, lt.size.value(), n, t, k, weights->data,
-                                       x->data, node->data, node->type == GGML_TYPE_BF16))
-      return;
+    const bool is_f16 = weights->type == GGML_TYPE_F16;
+    if (!is_f16) {
+      // llmp.gemm.bf16_lt: the pinned cuBLASLt algorithm where the shape has
+      // one (the image's products).
+      if (GemmBf16Pinned(node) &&
+          internal::TryPinnedBf16Gemm(context, lt.base, lt.size.value(), n, t, k, weights->data,
+                                      x->data, node->data, node->type == GGML_TYPE_BF16))
+        return;
+      if (internal::TryHeuristicBf16Gemm(context, lt.base, lt.size.value(), n, t, k, weights->data,
+                                         x->data, node->data, node->type == GGML_TYPE_BF16))
+        return;
+    }
     const float alpha = 1.0f;
     const float beta = 0.0f;
-    // ggml_cuda_mul_mat_cublas_impl's call for BF16 weights with F32 output
-    // (its lda and ldb the packed rows, ldc the output's), or BF16 output.
-    const cudaDataType_t out = node->type == GGML_TYPE_BF16 ? CUDA_R_16BF : CUDA_R_32F;
+    // ggml_cuda_mul_mat_cublas_impl's call for BF16/F16 weights with F32 output
+    // (its lda and ldb the packed rows, ldc the output's), or BF16/F16 output.
+    const cudaDataType_t in_type = is_f16 ? CUDA_R_16F : CUDA_R_16BF;
+    const cudaDataType_t out = node->type == GGML_TYPE_BF16
+                                   ? CUDA_R_16BF
+                                   : (node->type == GGML_TYPE_F16 ? CUDA_R_16F : CUDA_R_32F);
     CUBLAS_CHECK(cublasGemmEx(context.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N, n, t, k, &alpha,
-                              weights->data, CUDA_R_16BF, k, x->data, CUDA_R_16BF, k, &beta,
-                              node->data, out, n, CUBLAS_COMPUTE_32F,
-                              CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                              weights->data, in_type, k, x->data, in_type, k, &beta, node->data,
+                              out, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   });
 }
 

@@ -1719,6 +1719,7 @@ enum class HcInjectKind : std::int32_t {
   kAffine = 2,
   kMxfp8Split = 3,
   kMxfp8Atoms = 4,
+  kF16 = 5,
 };
 struct HcInjectSpec {
   HcInjectKind kind = HcInjectKind::kNone;
@@ -1734,16 +1735,17 @@ struct HcInjectSpec {
 // [width · hc, hc] or null; with `out` F32 [width, t] and `logits` F32 [hc,
 // t] (packed rows), the combine first. I8 [HcPrepLayout.bytes()].
 ggml_tensor* HcPrep(ggml_context* context, ggml_tensor* x, ggml_tensor* norm, ggml_tensor* inject,
-                    ggml_tensor* out, ggml_tensor* logits, float eps);
+                    ggml_tensor* out, ggml_tensor* logits, float eps, bool xn_f16 = false);
 // Same as HcPrep, accepting quantized (kAffine split or kMxfp8 split/atoms)
-// or BF16 injection weights.
+// or BF16/F16 injection weights.
 ggml_tensor* HcPrepQuantized(ggml_context* context, ggml_tensor* x, ggml_tensor* norm,
                              const HcInjectSpec& inject, ggml_tensor* out, ggml_tensor* logits,
-                             float eps);
+                             float eps, bool xn_f16 = false);
 // `lo` F32 [rank, t], `hc` the streams: BF16 [rank, t].
 ggml_tensor* HcLo(ggml_context* context, ggml_tensor* lo, std::int64_t hc);
 // Preserve the IR scale without reconstructing an integer stream count.
-ggml_tensor* ScaledSiluBf16(ggml_context* context, ggml_tensor* lo, float scale);
+ggml_tensor* ScaledSiluBf16(ggml_context* context, ggml_tensor* lo, float scale,
+                            ggml_type out_type = GGML_TYPE_BF16);
 // Native scalar parameters, vector width, output grid and input byte bounds.
 bool HcFoldExtents(std::int64_t width, std::int64_t hc, std::int64_t rows, bool prepared = false);
 // `normed` and `gate` BF16 [width · hc, t] (packed rows): F32 [width, t];

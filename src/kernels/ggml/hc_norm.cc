@@ -272,7 +272,7 @@ int HcPrepInjectArity(const ggml_tensor* prep) {
   if (prep == nullptr || LlmpOpInt(prep, 4) != 1) return 0;
   const auto raw_kind = static_cast<HcInjectKind>(LlmpOpInt(prep, 6));
   const HcInjectKind kind = raw_kind == HcInjectKind::kNone ? HcInjectKind::kBf16 : raw_kind;
-  if (kind == HcInjectKind::kBf16) return 1;
+  if (kind == HcInjectKind::kBf16 || kind == HcInjectKind::kF16) return 1;
   if (kind == HcInjectKind::kAffine) {
     const auto flags = static_cast<std::int32_t>(LlmpOpInt(prep, 7));
     return (flags & (1 << 23)) != 0 ? 3 : 2;

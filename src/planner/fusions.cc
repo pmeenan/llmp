@@ -659,9 +659,30 @@ bool NeedsPreparedFold(const MatchContext& c, TensorId mixed) {
   return false;
 }
 
-// Whether the mixed stream feeds a router or any downstream product whose
-// authenticated incumbent arithmetic is BF16-input F32-accumulate.
-bool NeedsRoundedFold(const MatchContext& c, TensorId mixed) {
+// Whether the mixed stream feeds a router, an explicit F16 convert (for F16
+// corridor models like EXL3), or any downstream product whose authenticated
+// incumbent arithmetic is BF16-input F32-accumulate.
+bool NeedsRoundedFold(const MatchContext& c, TensorId mixed, Encoding corridor) {
+  if (corridor == Encoding::kF16) {
+    for (const NodeId r : c.readers(mixed)) {
+      const ir::Node& q = c.node(r);
+      if (q.key == Prim(Op::kConvert) && q.src[0] == mixed &&
+          c.tensor(q.out[0]).format.encoding == Encoding::kF16) {
+        return true;
+      }
+      if (q.key == Prim(Op::kMatMul) && q.src[1] == mixed) {
+        const Encoding w_enc = c.tensor(q.src[0]).format.encoding;
+        if (w_enc == Encoding::kExl3Trellis) {
+          return true;
+        }
+      }
+      if (q.key == ir::Fused(FusedKind::kMatMulGlu) && q.src[2] == mixed &&
+          c.tensor(q.src[0]).format.encoding == Encoding::kExl3Trellis) {
+        return true;
+      }
+    }
+    return false;
+  }
   if (FeedsRouter(c, mixed)) return true;
   for (const NodeId r : c.readers(mixed)) {
     const ir::Node& q = c.node(r);
@@ -741,7 +762,11 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
   const std::array<TensorId, 5> prep_src = {x, m.w_norm, m.w_inject,
                                             combine ? combine->out : TensorId{},
                                             combine ? combine->logits : TensorId{}};
-  const ir::TensorDesc xn_d = DenseDesc(Encoding::kBF16, {hw, m.rows});
+  const Encoding corridor = (c.tensor(m.w_down).format.encoding == Encoding::kF16 &&
+                             c.tensor(m.w_up).format.encoding == Encoding::kF16)
+                                ? Encoding::kF16
+                                : Encoding::kBF16;
+  const ir::TensorDesc xn_d = DenseDesc(corridor, {hw, m.rows});
   const ir::TensorDesc logits_d = DenseDesc(Encoding::kF32, {m.hc, m.rows});
   const ir::TensorDesc streams_d = DenseDesc(Encoding::kF32, {m.width, m.hc, m.rows});
   std::array<const ir::TensorDesc*, 3> prep_out{&xn_d, nullptr, nullptr};
@@ -761,10 +786,10 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
       std::ranges::all_of(c.shape()->segments,
                           [](const auto& segment) { return segment.outputs == 1; })) {
     const auto columns = c.shape()->segments.size();
-    const auto input = DenseDesc(Encoding::kBF16, {hw, columns});
+    const auto input = DenseDesc(corridor, {hw, columns});
     const auto low = DenseDesc(Encoding::kF32, {rank, columns});
-    const auto activated = DenseDesc(Encoding::kBF16, {rank, columns});
-    const auto high = DenseDesc(Encoding::kBF16, {hw, columns});
+    const auto activated = DenseDesc(corridor, {rank, columns});
+    const auto high = DenseDesc(corridor, {hw, columns});
     const std::array down_sources{&c.tensor(m.w_down), &input};
     const std::array up_sources{&c.tensor(m.w_up), &activated};
     const std::array down_outputs{&low};
@@ -778,8 +803,8 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
       return std::nullopt;
   }
   const ir::TensorDesc lo_d = DenseDesc(Encoding::kF32, {rank, m.rows});
-  const ir::TensorDesc lo_b = DenseDesc(Encoding::kBF16, {rank, m.rows});
-  const ir::TensorDesc gate_d = DenseDesc(Encoding::kBF16, {hw, m.rows});
+  const ir::TensorDesc lo_b = DenseDesc(corridor, {rank, m.rows});
+  const ir::TensorDesc gate_d = DenseDesc(corridor, {hw, m.rows});
   {
     const std::array<const ir::TensorDesc*, 2> s = {&c.tensor(m.w_down), &xn_d};
     const std::array<const ir::TensorDesc*, 1> o = {&lo_d};
@@ -802,7 +827,7 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
   const ir::TensorDesc rows_d = Desc(format::TensorFormat{.encoding = Encoding::kMxfp8,
                                                           .layout = format::Layout::kScaleAtoms,
                                                           .shape = ir::ShapeOf({m.width, m.rows})});
-  const ir::TensorDesc rounded_d = DenseDesc(Encoding::kBF16, {m.width, m.rows});
+  const ir::TensorDesc rounded_d = DenseDesc(corridor, {m.width, m.rows});
   ir::HcFoldParams fold{.streams = static_cast<std::uint32_t>(m.hc)};
   const std::array<const ir::TensorDesc*, 2> fold_src = {&xn_d, &gate_d};
   const auto fold_ok = [&](const ir::HcFoldParams& p) {
@@ -822,7 +847,7 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
   if (!Is(c, gathered, Op::kGetRows)) {
     ir::HcFoldParams wide = fold;
     wide.prepared = NeedsPreparedFold(c, mixed);
-    wide.rounded = NeedsRoundedFold(c, mixed);
+    wide.rounded = NeedsRoundedFold(c, mixed, corridor);
     if ((wide.prepared || wide.rounded) && fold_ok(wide)) {
       fold = wide;
     }
@@ -834,8 +859,8 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
   const NodeId m1 = mm.m1;
   const std::optional<Combine> cm = combine;
   auto pulled = b.TakePulled();
-  auto emit = [mm = std::move(mm), cm, pulled = std::move(pulled), prep_params, lo_params, fold, x](
-                  RewriteContext& r, int) {
+  auto emit = [mm = std::move(mm), cm, pulled = std::move(pulled), prep_params, lo_params, fold, x,
+               corridor](RewriteContext& r, int) {
     const ir::Graph& g = r.original();
     PullLeaves(r, pulled);
     ContextOf(r, g.node(mm.m1));
@@ -843,7 +868,7 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
     const std::array<TensorId, 5> src = {r.Map(x), r.Map(mm.w_norm), r.Map(mm.w_inject),
                                          cm ? r.Map(cm->out) : TensorId{},
                                          cm ? r.Map(cm->logits) : TensorId{}};
-    const std::array<Encoding, 3> enc = {Encoding::kBF16, Encoding::kF32, Encoding::kF32};
+    const std::array<Encoding, 3> enc = {corridor, Encoding::kF32, Encoding::kF32};
     const ir::Outputs outs = b.Fused(FusedKind::kHcPrep, src, prep_params, enc);
     const TensorId xn = outs[0];
     std::size_t k = 1;
@@ -851,11 +876,11 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
     if (cm) r.Set(g.node(cm->add).out[0], outs[k++]);
     ContextOf(r, g.node(mm.d));
     const TensorId lo = b.MatMul(r.Map(mm.w_down), xn, g.node(mm.d).Params<ir::ProductParams>());
-    const std::array<Encoding, 1> bf16 = {Encoding::kBF16};
-    const TensorId lob = b.Fused(FusedKind::kScaledUnary, std::array{lo}, lo_params, bf16)[0];
+    const std::array<Encoding, 1> half_enc = {corridor};
+    const TensorId lob = b.Fused(FusedKind::kScaledUnary, std::array{lo}, lo_params, half_enc)[0];
     ContextOf(r, g.node(mm.p));
     ir::TensorDesc gate_req;
-    gate_req.format.encoding = Encoding::kBF16;
+    gate_req.format.encoding = corridor;
     gate_req.format.layout = format::Layout::kDense;
     const TensorId gate = b.Emit(Prim(Op::kMatMul), g.node(mm.p).params,
                                  std::array{r.Map(mm.w_up), lob}, std::span(&gate_req, 1))[0];
@@ -1053,8 +1078,12 @@ std::optional<Match> HcUpFoldMatch(const MatchContext& c, NodeId anchor) {
   }
   const TensorId xn = fold.src[0];
   const TensorId gate = fold.src[1];
-  if (!xn.valid() || !gate.valid() || c.tensor(xn).format.encoding != Encoding::kBF16 ||
-      c.tensor(gate).format.encoding != Encoding::kBF16) {
+  if (!xn.valid() || !gate.valid()) {
+    return std::nullopt;
+  }
+  const Encoding corridor = c.tensor(xn).format.encoding;
+  if ((corridor != Encoding::kBF16 && corridor != Encoding::kF16) ||
+      c.tensor(gate).format.encoding != corridor) {
     return std::nullopt;
   }
   // Preserve selected final-norm HC corridors (kGetRows -> kReshape -> kHcPrep
@@ -1081,7 +1110,8 @@ std::optional<Match> HcUpFoldMatch(const MatchContext& c, NodeId anchor) {
   }
   const TensorId w_up = c.node(mm_id).src[0];
   const TensorId lob = c.node(mm_id).src[1];
-  if (!Weight(c, w_up) || !lob.valid() || c.tensor(lob).format.encoding != Encoding::kBF16) {
+  if (!Weight(c, w_up) || !lob.valid() || c.tensor(w_up).format.encoding != corridor ||
+      c.tensor(lob).format.encoding != corridor) {
     return std::nullopt;
   }
   const std::uint64_t rows = c.tensor(lob).ne(1);
@@ -1151,7 +1181,7 @@ std::optional<Match> HcUpFoldMatch(const MatchContext& c, NodeId anchor) {
       r.Set(out0, fused);
     } else {
       r.Set(out0, fused);
-      r.Set(out1, rb.Convert(fused, Encoding::kBF16));
+      r.Set(out1, rb.Convert(fused, corridor));
     }
   };
   return b.Finish({{anchor, 0}}, std::move(emit));
@@ -5687,7 +5717,7 @@ std::optional<Match> HcFoldInputsMatch(const MatchContext& c, NodeId anchor) {
   if (n.key == Prim(Op::kPrepare) && prepared.valid() && ir::PreparedRows(od.format)) {
     stands = prepared;
   } else if (n.key == Prim(Op::kConvert) && rounded.valid() &&
-             od.format.encoding == Encoding::kBF16) {
+             od.format.encoding == c.tensor(rounded).format.encoding) {
     stands = rounded;
   }
   if (stands.valid() && c.tensor(stands).format == od.format) {

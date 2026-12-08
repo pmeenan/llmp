@@ -3609,11 +3609,13 @@ std::expected<void, KernelFailure> Lowering::CheckSelectedHc() {
           ir::ToBytes(ir::ScaledUnaryParams{.scale = 1.0F / static_cast<float>(hc)}))
     return Refused("selected HC: changed planned product corridor");
   const auto rank = p_.tensor(low->out[0]).ne(0);
-  if (!planned.Dense(low->src[0], Encoding::kBF16, ir::ShapeOf({hw, rank})) ||
+  const Encoding hc_enc = p_.tensor(low->src[0]).format.encoding;
+  if ((hc_enc != Encoding::kBF16 && hc_enc != Encoding::kF16) ||
+      !planned.Dense(low->src[0], hc_enc, ir::ShapeOf({hw, rank})) ||
       !planned.Dense(low->out[0], Encoding::kF32, ir::ShapeOf({rank, count})) ||
-      !planned.Dense(activation->out[0], Encoding::kBF16, ir::ShapeOf({rank, count})) ||
-      !planned.Dense(high->src[0], Encoding::kBF16, ir::ShapeOf({rank, hw})) ||
-      !planned.Dense(high->out[0], Encoding::kBF16, ir::ShapeOf({hw, count})) || hw % 8 != 0 ||
+      !planned.Dense(activation->out[0], hc_enc, ir::ShapeOf({rank, count})) ||
+      !planned.Dense(high->src[0], hc_enc, ir::ShapeOf({rank, hw})) ||
+      !planned.Dense(high->out[0], hc_enc, ir::ShapeOf({hw, count})) || hw % 8 != 0 ||
       !GemvBf16VectorExtents(hw, count) || !GemvBf16VectorExtents(rank, count))
     return Refused("selected HC: protected vector geometry is unsupported");
   // The rewrite elides original low/high results. Pair by the surviving
@@ -7512,7 +7514,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           wanted[*next].size() == 1 && wanted[*next][0]->src[0] == want[0] &&
           dead_tensor(want[0], wanted[*next][0])) {
         ggml_tensor* hc_lo = wanted[*next][0];
-        if (!overlaps(hc_lo, want[0]->src[0], false) && !overlaps(hc_lo, want[0]->src[1], false)) {
+        if (hc_lo->type == want[0]->src[0]->type && !overlaps(hc_lo, want[0]->src[0], false) &&
+            !overlaps(hc_lo, want[0]->src[1], false)) {
           const std::array origins{i, *next};
           want.push_back(hc_lo);
           if (auto e = emit(kGemvBf16HcLoName, std::move(want), origins); !e) return e;
@@ -8824,7 +8827,10 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
   const std::string_view impl = Selected(id);
   const auto src = [&](std::size_t i) { return made_.at(n.src.at(i).v); };
   const ir::TensorDesc& out = p_.tensor(n.out[0]);
-  const auto out_type = out.format.encoding == Encoding::kBF16 ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+  const auto out_type =
+      out.format.encoding == Encoding::kBF16
+          ? GGML_TYPE_BF16
+          : (out.format.encoding == Encoding::kF16 ? GGML_TYPE_F16 : GGML_TYPE_F32);
   switch (n.key.op) {
     case Op::kMatMul: {
       const ir::TensorDesc& w = p_.tensor(n.src[0]);
@@ -8870,7 +8876,8 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
         if (!imported_atoms) Inside(swizzled, n.out[0], Round(ggml_nbytes(t), 256));
         return {};
       }
-      if (w.format.encoding == Encoding::kBF16 && x.format.encoding == Encoding::kBF16) {
+      if ((w.format.encoding == Encoding::kBF16 && x.format.encoding == Encoding::kBF16) ||
+          (w.format.encoding == Encoding::kF16 && x.format.encoding == Encoding::kF16)) {
         // The hyper-connections' products (their normed streams' and
         // low-rank rows): GemvBf16, which takes its vector kernel at one
         // column; any other GemmBf16. The vector kernel loads its weights
@@ -9353,6 +9360,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       ggml_tensor* out = src(3) != nullptr ? ggml_reshape_2d(c_, src(3), width, nt) : nullptr;
       if (out != nullptr) Node(out, id);
       const bool has_inject = n.src[2].valid();
+      const bool xn_f16 = p_.tensor(n.out[0]).format.encoding == Encoding::kF16;
       ggml_tensor* blob = nullptr;
       if (has_inject && desc(2).format.encoding == Encoding::kAffine) {
         const auto& fmt = desc(2).format;
@@ -9368,7 +9376,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
                               ? 3
                               : (fmt.params.scale == format::AffineScale::kBF16 ? 2 : 1);
         spec.zero_point = fmt.params.zero_point;
-        blob = HcPrepQuantized(c_, src(0), src(1), spec, out, src(4), p.eps);
+        blob = HcPrepQuantized(c_, src(0), src(1), spec, out, src(4), p.eps, xn_f16);
       } else if (has_inject && desc(2).format.encoding == Encoding::kMxfp8) {
         const auto& fmt = desc(2).format;
         HcInjectSpec spec{};
@@ -9376,15 +9384,16 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
                                                               : HcInjectKind::kMxfp8Split;
         spec.codes = Part(n.src[2], format::PartRole::kCodes);
         spec.scales = Part(n.src[2], format::PartRole::kBlockScales);
-        blob = HcPrepQuantized(c_, src(0), src(1), spec, out, src(4), p.eps);
+        blob = HcPrepQuantized(c_, src(0), src(1), spec, out, src(4), p.eps, xn_f16);
       } else {
-        blob = HcPrep(c_, src(0), src(1), src(2), out, src(4), p.eps);
+        blob = HcPrep(c_, src(0), src(1), src(2), out, src(4), p.eps, xn_f16);
       }
       if (!blob) return Refused("HC preparation exceeds signed storage bounds");
       Node(blob, id);
       const HcPrepLayout layout{
           .width = width, .hc = hc, .t = nt, .combine = out != nullptr, .inject = has_inject};
-      ggml_tensor* xn = TypedView(c_, blob, GGML_TYPE_BF16, width * hc, nt, layout.normed());
+      ggml_tensor* xn = TypedView(c_, blob, xn_f16 ? GGML_TYPE_F16 : GGML_TYPE_BF16, width * hc, nt,
+                                  layout.normed());
       Node(xn, id);
       set(0, xn);
       placed_root_[n.out[0].v] = blob;
@@ -9406,7 +9415,9 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     }
     case FusedKind::kScaledUnary: {
       const auto p = n.Params<ir::ScaledUnaryParams>();
-      ggml_tensor* t = ScaledSiluBf16(c_, src(0), p.scale);
+      const ggml_type out_type =
+          p_.tensor(n.out[0]).format.encoding == Encoding::kF16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+      ggml_tensor* t = ScaledSiluBf16(c_, src(0), p.scale, out_type);
       if (!t) return Refused("scaled SiLU shape or scale exceeds native bounds");
       Node(t, id);
       set(0, t);
@@ -9454,7 +9465,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         set(out_idx++, rows);
       }
       if (p.rounded) {
-        ggml_tensor* rounded = TypedView(c_, both, GGML_TYPE_BF16, width, nt, mix.rounded());
+        const ggml_type rounded_type = src(0)->type == GGML_TYPE_F16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+        ggml_tensor* rounded = TypedView(c_, both, rounded_type, width, nt, mix.rounded());
         Node(rounded, id);
         set(out_idx++, rounded);
       }
