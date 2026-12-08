@@ -27,18 +27,26 @@ constexpr std::uint64_t Fp8GroupedW8A8ScratchBytes(std::uint64_t x_rows, std::ui
 
 // Grouped MoE product (Template::kGrouped) for Fp8ScaledSplit:
 // - Decode (1..8 tokens via by_rows / force_vector): streaming warp-level GEMV.
-// - Prefill (tile_rows == 64, a.fp8_w8a8 && scratch): native kHwFp8 m16n8k32
-//   W8A8 grouped GEMM (with optional compacted GroupedTileDesc).
+// - Prefill (tile_rows == 64, a.fp8_w8a8): native kHwFp8 m16n8k32 W8A8 grouped
+//   GEMM (supporting F32/BF16 SMEM-staged coalesced output and pre-quantized
+//   contiguous expert-sorted input via a.fp8_sorted_in).
 // - Fallback: generic LaunchGrouped<Fp8ScaledSplit> (BF16 MMA pipe / tiles).
 Status LaunchFp8ScaledGrouped(const Args& a, Stream stream);
 
 // Fused Gate+Up+GLU MoE product (Template::kGroupedGlu) for Fp8ScaledSplit:
 // - Decode (1..8 tokens via by_rows / force_vector): streaming warp-level fused
 //   Gate+Up+GLU GEMV.
-// - Prefill (tile_rows == 64, a.fp8_w8a8 && scratch): native kHwFp8 m16n8k32
-//   W8A8 fused Gate+Up+GLU grouped GEMM.
+// - Prefill (tile_rows == 64, a.fp8_w8a8): native kHwFp8 m16n8k32 W8A8 fused
+//   Gate+Up+GLU grouped GEMM (with optional inline 128-col E4M3 quantization
+//   in contiguous expert-sorted order via a.fp8_sorted_out).
 // - Fallback: generic LaunchGroupedGlu<Fp8ScaledSplit> (BF16 MMA pipe).
 Status LaunchFp8ScaledGroupedGlu(const Args& a, Stream stream);
+
+// Fused down + weighted combine (Template::kGroupedCombine) for Fp8ScaledSplit:
+// - Initializes F32 y [outputs, y_rows] with optional shared * sigmoid(gate) or
+//   zero, then runs native kHwFp8 W8A8 grouped GEMM with SMEM-staged coalesced
+//   red.global.add.f32 weighted scatter-add.
+Status LaunchFp8ScaledGroupedCombine(const Args& a, Stream stream);
 
 }  // namespace llmp::kernels::decode
 

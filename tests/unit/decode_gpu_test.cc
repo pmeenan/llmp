@@ -4294,11 +4294,12 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // - 2 vector_multi forms (affine.split.rows, affine.permuted.rows)
   // - 4 affine .rows forms (split/permuted x vector/vector_glu) + 8 NVFP4 .rows forms
   // - 6 grouped_glu + 1 grouped_combine (affine.split) + grouped_rows + grouped_glu_rows
-  // - 4 declared W8A8 FP8 forms (dequant_gemm, dequant_gemm_glu, grouped, grouped_glu .w8a8)
+  // - 5 declared W8A8 FP8 forms (dequant_gemm, dequant_gemm_glu, grouped, grouped_glu,
+  //   grouped_combine .w8a8)
   // - 2 exact kBf16F32 NVFP4 dequant_gemm_glu forms (split + scale_atoms)
   // - 6 FP8 GEMM forms (when available) + 6 FP4 GEMM forms (when available)
   EXPECT_EQ(declared.size(), (kDecoders.size() * 6) - no_mma - 4 + 10 + 8 + 3 + 1 + 8 + 16 + 7 +
-                                 5 + 2 + 4 + 8 + 4 + 2 + kGroupedGluDecoders.size() + 1 +
+                                 5 + 2 + 4 + 8 + 5 + 2 + kGroupedGluDecoders.size() + 1 +
                                  grouped_rows + grouped_glu_rows +
                                  (decode::fp8::Available() ? 6 : 0) +
                                  (decode::fp4::Available() ? 6 : 0));

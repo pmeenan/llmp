@@ -28,6 +28,7 @@ constexpr DecoderKernels Fp8ScaledSplitKernels() {
   k.by_template[static_cast<int>(Template::kMatrix)] = &LaunchFp8ScaledMatrix;
   k.by_template[static_cast<int>(Template::kGrouped)] = &LaunchFp8ScaledGrouped;
   k.by_template[static_cast<int>(Template::kGroupedGlu)] = &LaunchFp8ScaledGroupedGlu;
+  k.by_template[static_cast<int>(Template::kGroupedCombine)] = &LaunchFp8ScaledGroupedCombine;
   return k;
 }
 

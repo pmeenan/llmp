@@ -228,9 +228,17 @@ struct Args {
   // kGrouped at 64-row tiles: GroupedPipeKernel (Q35PF) or TileKernel, by
   // PipeTaken; tests and benchmarks force one (1 the tiles, 2 the pipe).
   std::uint8_t tile_form = 0;
-  // kGrouped/kGroupedGlu (Fp8ScaledSplit): native kHwFp8 W8A8 Tensor-Core
-  // grouped prefill when checkpoint declares FP8 inputs and scratch is provided.
+  // kGrouped/kGroupedGlu/kGroupedCombine (Fp8ScaledSplit): native kHwFp8 W8A8
+  // Tensor-Core grouped prefill when checkpoint declares FP8 inputs.
   bool fp8_w8a8 = false;
+  // kGroupedGlu (Fp8ScaledSplit + fp8_w8a8): fuse inline 128-col E4M3
+  // quantization into the epilogue and emit contiguous expert-sorted
+  // (a_q, a_sc) directly into `y` (skipping F32 scatter).
+  bool fp8_sorted_out = false;
+  // kGrouped/kGroupedCombine (Fp8ScaledSplit + fp8_w8a8): `x` already holds
+  // contiguous expert-sorted (a_q, a_sc) emitted by `fp8_sorted_out`; skip
+  // QuantizeFp8GroupedInputKernel and read row `m` directly without pair_rows.
+  bool fp8_sorted_in = false;
   // kRows: the ids, and a flag set when one is outside the weight.
   const std::int32_t* ids = nullptr;
   std::int32_t* bad = nullptr;

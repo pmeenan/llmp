@@ -2348,8 +2348,10 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
   const bool bf16_out = p.y_bf16 != nullptr;
   if (bf16_in || bf16_out) {
     const bool nvfp4_bf16 = *id == DecoderId::kNvfp4Split || *id == DecoderId::kNvfp4Atoms;
-    if (*id != DecoderId::kAffineSplit && !nvfp4_bf16)
-      return Refused("grouped: BF16 input/output requires affine.split or nvfp4");
+    const bool fp8_bf16_out =
+        *id == DecoderId::kFp8ScaledSplit && p.fp8_w8a8 && !bf16_in && bf16_out;
+    if (*id != DecoderId::kAffineSplit && !nvfp4_bf16 && !fp8_bf16_out)
+      return Refused("grouped: BF16 input/output requires affine.split, nvfp4, or fp8 w8a8 output");
     if (bf16_in) {
       if (p.x != nullptr || !Aligned(p.x_bf16, 16) || p.x_stride % 8 != 0 || p.x_stride < k)
         return Refused("grouped: BF16 input must be 16-byte aligned with x_stride % 8 == 0");
@@ -2364,6 +2366,13 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
     }
   } else if (auto ok = CheckRows(p.x, 2, p.x_stride, k, p.y, p.y_stride, p.outputs); !ok) {
     return ok;
+  }
+  if (p.fp8_sorted_in) {
+    const std::uint64_t need_sorted = Fp8GroupedW8A8ScratchBytes(p.pairs, k);
+    if (*id != DecoderId::kFp8ScaledSplit || !p.fp8_w8a8 || bf16_in || p.x == nullptr ||
+        !Aligned(p.x, 16) || (k & 127U) != 0U || p.x_stride != k || p.x_rows < p.pairs ||
+        need_sorted == 0U || (p.x_rows * k * sizeof(float)) < need_sorted)
+      return Refused("grouped: fp8_sorted_in requires packed Fp8ScaledSplit W8A8 sorted payload");
   }
   Args a;
   a.w.k = static_cast<std::uint32_t>(k);  // each expert's operand must match
@@ -2411,13 +2420,17 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
                : 0U;
   a.grouped_vector = p.force_vector;
   a.fp8_w8a8 = p.fp8_w8a8;
+  a.fp8_sorted_in = p.fp8_sorted_in;
   a.tile_form = p.tile_form;
-  if (*id == DecoderId::kFp8ScaledSplit && p.fp8_w8a8 && !p.format.params.tensor_scale &&
-      a.tile_rows == 64 && a.rows == 0) {
+  if (*id == DecoderId::kFp8ScaledSplit && p.fp8_w8a8 && !p.fp8_sorted_in &&
+      !p.format.params.tensor_scale && a.tile_rows == 64 && a.rows == 0) {
     const std::uint64_t need = Fp8GroupedW8A8ScratchBytes(p.x_rows, k);
+    const void* y_span = bf16_out ? p.y_bf16 : static_cast<const void*>(p.y);
+    const std::uint64_t y_span_bytes =
+        RowSpanBytes(p.y_rows, p.y_stride, p.outputs, bf16_out ? 2U : 4U);
     if (need != 0 && p.scratch != nullptr && p.scratch_bytes >= need && Aligned(p.scratch, 16) &&
         Apart(p.scratch, need, p.x, RowSpanBytes(p.x_rows, p.x_stride, k, 4U)) &&
-        Apart(p.scratch, need, p.y, RowSpanBytes(p.y_rows, p.y_stride, p.outputs, 4U)) &&
+        Apart(p.scratch, need, y_span, y_span_bytes) &&
         Apart(p.scratch, need, p.experts, p.experts_count * sizeof(Operand)) &&
         Apart(p.scratch, need, p.offsets, (p.experts_count + 1) * sizeof(std::int32_t)) &&
         Apart(p.scratch, need, p.pair_rows, p.pairs * sizeof(std::int32_t)) &&
@@ -2602,6 +2615,14 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   } else if (auto ok = CheckRows(p.x, 2, p.x_stride, k, p.y, p.y_stride, p.outputs); !ok) {
     return ok;
   }
+  if (p.fp8_sorted_out) {
+    const std::uint64_t need_sorted = Fp8GroupedW8A8ScratchBytes(p.pairs, p.outputs);
+    if (*id != DecoderId::kFp8ScaledSplit || !p.fp8_w8a8 || bf16_out || p.y == nullptr ||
+        !Aligned(p.y, 16) || (p.outputs & 127U) != 0U || p.y_stride != p.outputs ||
+        p.y_rows < p.pairs || need_sorted == 0U ||
+        (p.y_rows * p.outputs * sizeof(float)) < need_sorted)
+      return Refused("grouped glu: fp8_sorted_out requires packed Fp8ScaledSplit W8A8 output");
+  }
   Args a;
   a.w.k = a.w2.k = static_cast<std::uint32_t>(k);
   a.w.rows = a.w2.rows = static_cast<std::uint32_t>(n);
@@ -2652,6 +2673,7 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   a.rows = vector_rows ? static_cast<std::uint32_t>(p.rows_hint) : 0U;
   a.grouped_vector = p.force_vector;
   a.fp8_w8a8 = p.fp8_w8a8;
+  a.fp8_sorted_out = p.fp8_sorted_out;
   a.glu = p.glu;
   a.limit = p.limit;
   a.up_limit = p.up_limit;
@@ -2719,8 +2741,10 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
 
 Status RunGroupedCombine(const GroupedProduct& p, Stream stream) {
   const auto id = DecoderOf(p.format);
-  if (!id || *id != DecoderId::kAffineSplit)
-    return Refused("grouped combine: requires affine.split weights");
+  const bool is_affine = id && *id == DecoderId::kAffineSplit;
+  const bool is_fp8 = id && *id == DecoderId::kFp8ScaledSplit && p.fp8_w8a8;
+  if (!is_affine && !is_fp8)
+    return Refused("grouped combine: requires affine.split or fp8_scaled.split w8a8 weights");
   if (auto valid = format::Validate(p.format); !valid)
     return Refused(std::format("grouped combine: {}", format::FormatErrorName(valid.error())));
   const std::uint64_t k = p.format.shape.ne[0];
@@ -2745,10 +2769,19 @@ Status RunGroupedCombine(const GroupedProduct& p, Stream stream) {
     return Refused("grouped combine: invalid geometry, route buffers or combine inputs");
   const bool bf16_in = p.x_bf16 != nullptr;
   if (bf16_in) {
-    if (p.x != nullptr || !Aligned(p.x_bf16, 16) || p.x_stride % 8 != 0 || p.x_stride < k)
+    if (!is_affine || p.x != nullptr || !Aligned(p.x_bf16, 16) || p.x_stride % 8 != 0 ||
+        p.x_stride < k)
       return Refused("grouped combine: BF16 input must be 16-byte aligned with x_stride % 8 == 0");
   } else if (p.x == nullptr || !Aligned(p.x, 16) || p.x_stride % 4 != 0 || p.x_stride < k) {
     return Refused("grouped combine: F32 input must be 16-byte aligned with x_stride % 4 == 0");
+  }
+  if (p.fp8_sorted_in) {
+    const std::uint64_t need_sorted = Fp8GroupedW8A8ScratchBytes(p.pairs, k);
+    if (!is_fp8 || bf16_in || p.x == nullptr || !Aligned(p.x, 16) || (k & 127U) != 0U ||
+        p.x_stride != k || p.x_rows < p.pairs || need_sorted == 0U ||
+        (p.x_rows * k * sizeof(float)) < need_sorted)
+      return Refused(
+          "grouped combine: fp8_sorted_in requires packed Fp8ScaledSplit W8A8 sorted payload");
   }
   if (p.y == nullptr || p.y_bf16 != nullptr || !Aligned(p.y, alignof(float)) ||
       p.y_stride != p.outputs)
@@ -2756,11 +2789,18 @@ Status RunGroupedCombine(const GroupedProduct& p, Stream stream) {
   Args a;
   a.w.k = static_cast<std::uint32_t>(k);
   a.w.rows = static_cast<std::uint32_t>(n);
-  a.w.group = static_cast<std::uint16_t>(p.format.params.group);
-  a.w.bits = p.format.params.bits;
-  a.w.scale_type = static_cast<std::uint8_t>(p.format.params.scale);
-  if (p.format.params.zero_point) a.w.scale_type |= kAffineZeroPoint;
-  if (p.format.params.f16_activations) a.w.scale_type |= kAffineF16Tiles;
+  if (is_affine) {
+    a.w.group = static_cast<std::uint16_t>(p.format.params.group);
+    a.w.bits = p.format.params.bits;
+    a.w.scale_type = static_cast<std::uint8_t>(p.format.params.scale);
+    if (p.format.params.zero_point) a.w.scale_type |= kAffineZeroPoint;
+    if (p.format.params.f16_activations) a.w.scale_type |= kAffineF16Tiles;
+  } else {
+    a.w.scale_row_bytes = p.format.params.block_rows;
+    a.w.pad = p.format.params.block_cols;
+    a.w.rows_per_scale =
+        static_cast<std::uint32_t>(p.format.stacked > 0 ? (n / p.format.stacked) : n);
+  }
   a.experts = p.experts;
   a.first = static_cast<std::uint32_t>(p.first);
   a.outputs = static_cast<std::uint32_t>(p.outputs);
@@ -2781,11 +2821,37 @@ Status RunGroupedCombine(const GroupedProduct& p, Stream stream) {
   a.y_rows = static_cast<std::uint32_t>(p.y_rows);
   a.tile_rows = 64;
   a.rows = 0;
+  a.fp8_w8a8 = p.fp8_w8a8;
+  a.fp8_sorted_in = p.fp8_sorted_in;
   a.combine_weights = p.combine_weights;
   a.combine_shared = p.combine_shared;
   a.combine_shared_gate = p.combine_shared_gate;
   a.combine_used = static_cast<std::uint32_t>(p.combine_used);
-  if (!bf16_in && AffineDensePipeFits(a.w) && p.x_rows > 0 && p.x != nullptr &&
+  if (is_fp8 && !p.fp8_sorted_in && !p.format.params.tensor_scale) {
+    const std::uint64_t need = Fp8GroupedW8A8ScratchBytes(p.x_rows, k);
+    const std::uint64_t y_span_bytes = RowSpanBytes(p.y_rows, p.y_stride, p.outputs, 4U);
+    if (need != 0 && p.scratch != nullptr && p.scratch_bytes >= need && Aligned(p.scratch, 16) &&
+        Apart(p.scratch, need, p.x, RowSpanBytes(p.x_rows, p.x_stride, k, 4U)) &&
+        Apart(p.scratch, need, p.y, y_span_bytes) &&
+        Apart(p.scratch, need, p.experts, p.experts_count * sizeof(Operand)) &&
+        Apart(p.scratch, need, p.offsets, (p.experts_count + 1) * sizeof(std::int32_t)) &&
+        Apart(p.scratch, need, p.pair_rows, p.pairs * sizeof(std::int32_t)) &&
+        (p.pair_out == nullptr ||
+         Apart(p.scratch, need, p.pair_out, p.pairs * sizeof(std::int32_t))) &&
+        Apart(p.scratch, need, p.combine_weights, p.pairs * sizeof(float)) &&
+        (p.combine_shared == nullptr ||
+         Apart(p.scratch, need, p.combine_shared, y_span_bytes)) &&
+        (p.combine_shared_gate == nullptr ||
+         Apart(p.scratch, need, p.combine_shared_gate, p.y_rows * sizeof(float))) &&
+        (p.tile_descs == nullptr ||
+         (Apart(p.scratch, need, p.tile_descs,
+                MaxGroupedTiles(p.pairs, p.experts_count, p.tile_m) * sizeof(GroupedTileDesc)) &&
+          Apart(p.scratch, need, p.tile_count, sizeof(std::uint32_t))))) {
+      a.prepared = p.scratch;
+      a.prepared_bytes = p.scratch_bytes;
+    }
+  }
+  if (is_affine && !bf16_in && AffineDensePipeFits(a.w) && p.x_rows > 0 && p.x != nullptr &&
       Aligned(p.x, 16) && (p.x_stride % 4U) == 0U && p.x_stride >= k) {
     const std::uint64_t x_bf16_bytes = p.x_rows * k * 2U;
     const std::uint64_t y_span_bytes = RowSpanBytes(p.y_rows, p.y_stride, p.outputs, 4U);

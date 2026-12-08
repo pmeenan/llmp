@@ -470,6 +470,12 @@ struct GroupedProduct {
   bool by_rows = false;
   // Declared-W8A8 block-FP8 Tensor-Core grouped prefill (kHwFp8 + kDeclaredFp8Inputs).
   bool fp8_w8a8 = false;
+  // RunGroupedGlu (Fp8ScaledSplit + fp8_w8a8): emit inline-quantized
+  // contiguous expert-sorted (a_q, a_sc) directly into `y` instead of F32.
+  bool fp8_sorted_out = false;
+  // RunGrouped/RunGroupedCombine (Fp8ScaledSplit + fp8_w8a8): `x` already holds
+  // contiguous expert-sorted (a_q, a_sc) from `fp8_sorted_out`.
+  bool fp8_sorted_in = false;
   // Tests and benchmarks: the vector form at a hint of 1 to 8 whatever the
   // decoder's screen and device.
   bool force_vector = false;

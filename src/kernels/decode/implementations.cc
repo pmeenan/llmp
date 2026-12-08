@@ -1243,7 +1243,7 @@ ir::ProductArithmetic AffineGroupedArithmetic(const execution::CapabilityQuery& 
   if (tokens < kGroupedGluMinRows) return ir::ProductArithmetic::kImplementation;
   return ir::ProductArithmetic::kBf16F32;
 }
-bool AcceptsGrouped(const execution::CapabilityQuery& q) {
+bool AcceptsGroupedImpl(const execution::CapabilityQuery& q, bool allow_fp8_bf16_out) {
   if (!Accepts(q)) return false;
   if (q.params.size() >= sizeof(ir::ProductParams)) {
     ir::ProductParams p{};
@@ -1257,8 +1257,13 @@ bool AcceptsGrouped(const execution::CapabilityQuery& q) {
   if (!w || !x || !ids) return true;
   const bool bf16_x = x->encoding == Encoding::kBF16;
   const bool bf16_out = out && out->encoding == Encoding::kBF16;
+  const bool fp8_bf16_out =
+      allow_fp8_bf16_out && !bf16_x && bf16_out && (q.features & execution::kHwFp8) != 0U &&
+      Fp8MmaImageSupported() && q.policy.options &&
+      std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs) &&
+      Fp8Sm86DequantPipeFits(*w) && (w->ne[0] == 0 || (w->ne[0] & 127U) == 0U);
   if ((bf16_x || bf16_out) && !AffineGroupedPipeFeatures(*w, q.features) &&
-      !Nvfp4GroupedPipeFeatures(*w, q.features)) {
+      !Nvfp4GroupedPipeFeatures(*w, q.features) && !fp8_bf16_out) {
     return false;
   }
   if (!w->ne[0] || !x->ne[0] || !ids->ne[0]) return true;
@@ -1275,6 +1280,7 @@ bool AcceptsGrouped(const execution::CapabilityQuery& q) {
   return !out || out->ne[0] == 0 ||
          out->ne == std::array{w->ne[1], ids->ne[0], ids->ne[1], std::uint64_t{1}};
 }
+bool AcceptsGrouped(const execution::CapabilityQuery& q) { return AcceptsGroupedImpl(q, false); }
 // Where the fused grouped GLU was screened faster than the grouped products
 // and their GLU (decode_templates --case grouped_glu): affine split's BF16 form
 // (Qwen3.6-35B-A3B's MLX experts; the pipe's own screen, launch.h PipeTaken) on
@@ -1368,7 +1374,7 @@ bool AcceptsGroupedFp8W8A8(const execution::CapabilityQuery& q) {
   if ((q.features & execution::kHwFp8) == 0U || !Fp8MmaImageSupported()) return false;
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
     return false;
-  if (!AcceptsGrouped(q)) return false;
+  if (!AcceptsGroupedImpl(q, true)) return false;
   const auto* w = Operand(q, 0);
   const auto* ids = Operand(q, 2);
   if (!w || !ids || !Fp8Sm86DequantPipeFits(*w)) return false;
@@ -1429,6 +1435,60 @@ bool AcceptsGroupedCombine(const execution::CapabilityQuery& q) {
   if (w->ne[2] > 4096 || w->ne[3] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
       x->ne[0] != w->ne[0] || x->ne[2] != ids->ne[1] ||
       (x->ne[1] != 1 && x->ne[1] != ids->ne[0]) || !Packed(*x, bf16_x ? 2 : 4))
+    return false;
+  if (!GroupedRouteBound({w->ne[2], ids->ne[0], ids->ne[1], x->ne[1]})) return false;
+  if (ids->memory && (ids->memory->nb[0] != 4 || ids->memory->nb[1] % 4 ||
+                      ids->memory->nb[1] / 4 < ids->ne[0] || ids->memory->nb[1] / 4 > INT32_MAX))
+    return false;
+  if (weights->ne[0] != ids->ne[0] || weights->ne[1] != ids->ne[1] || weights->ne[2] != 1 ||
+      weights->ne[3] != 1)
+    return false;
+  if (shared != nullptr && (shared->ne[0] != w->ne[1] || shared->ne[1] != ids->ne[1] ||
+                            shared->ne[2] != 1 || shared->ne[3] != 1))
+    return false;
+  if (shared_gate != nullptr &&
+      (shared_gate->ne[0] != 1 || shared_gate->ne[1] != ids->ne[1] || shared_gate->ne[2] != 1 ||
+       shared_gate->ne[3] != 1))
+    return false;
+  return !out || out->ne[0] == 0 ||
+         (out->encoding == Encoding::kF32 &&
+          out->ne == std::array{w->ne[1], ids->ne[1], std::uint64_t{1}, std::uint64_t{1}});
+}
+bool AcceptsGroupedCombineFp8W8A8(const execution::CapabilityQuery& q) {
+  if ((q.features & execution::kHwFp8) == 0U || !Fp8MmaImageSupported()) return false;
+  if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
+    return false;
+  if (!Accepts(q)) return false;
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* ids = Operand(q, 2);
+  const auto* weights = Operand(q, 3);
+  const auto* shared = Operand(q, 4);
+  const auto* shared_gate = Operand(q, 5);
+  const auto* out = Operand(q, execution::kOutputOperand);
+  if (!w || !x || !ids || !weights) return false;
+  if (!Fp8Sm86DequantPipeFits(*w) || (w->ne[0] != 0 && (w->ne[0] & 127U) != 0U)) return false;
+  if (x->encoding != Encoding::kF32) return false;
+  if (weights->encoding != Encoding::kF32 || weights->layout != Layout::kDense ||
+      !Packed(*weights, 4))
+    return false;
+  if (shared_gate != nullptr && shared == nullptr) return false;
+  if (shared != nullptr &&
+      (shared->encoding != Encoding::kF32 || shared->layout != Layout::kDense ||
+       !Packed(*shared, 4)))
+    return false;
+  if (shared_gate != nullptr &&
+      (shared_gate->encoding != Encoding::kF32 || shared_gate->layout != Layout::kDense ||
+       !Packed(*shared_gate, 4)))
+    return false;
+  if (!w->ne[0] || !x->ne[0] || !ids->ne[0]) return true;
+  if (w->memory && w->memory->is_view) return false;
+  if (ids->ne[1] < kGroupedGluMinRows) return false;
+  // Deterministic fused scatter-add only when U == 1 (no cross-CTA atomic race).
+  if (ids->ne[0] != 1) return false;
+  if (w->ne[2] > 4096 || w->ne[3] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+      x->ne[0] != w->ne[0] || x->ne[2] != ids->ne[1] ||
+      (x->ne[1] != 1 && x->ne[1] != ids->ne[0]) || !Packed(*x, 4))
     return false;
   if (!GroupedRouteBound({w->ne[2], ids->ne[0], ids->ne[1], x->ne[1]})) return false;
   if (ids->memory && (ids->memory->nb[0] != 4 || ids->memory->nb[1] % 4 ||
@@ -1876,7 +1936,8 @@ const std::vector<Declared>& Table() {
             id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms &&
             id != DecoderId::kFp8ScaledSplit)
           continue;
-        if (static_cast<Template>(j) == Template::kGroupedCombine && id != DecoderId::kAffineSplit)
+        if (static_cast<Template>(j) == Template::kGroupedCombine &&
+            id != DecoderId::kAffineSplit && id != DecoderId::kFp8ScaledSplit)
           continue;
         if ((static_cast<Template>(j) == Template::kFp4Gemm ||
              static_cast<Template>(j) == Template::kFp4GluGemm ||
@@ -1921,6 +1982,14 @@ const std::vector<Declared>& Table() {
             t.push_back(
                 Declare({.tmpl = Template::kVectorMulti, .gate = id, .up = id, .by_rows = true}));
           }
+          continue;
+        }
+        if (id == DecoderId::kFp8ScaledSplit &&
+            static_cast<Template>(j) == Template::kGroupedCombine) {
+          t.push_back(Declare({.tmpl = Template::kGroupedCombine,
+                               .gate = id,
+                               .up = id,
+                               .fp8_w8a8 = true}));
           continue;
         }
         t.push_back(Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id}));
@@ -2290,7 +2359,9 @@ Implementation Declaration(const Declared& d) {
     case Template::kGroupedCombine:
       c.op = ir::Fused(ir::FusedKind::kMatMulIdCombine);
       c.accepts = &AcceptsGroupedCombine;
-      c.product_arithmetic = &AffineGroupedArithmetic;
+      if (d.bound.gate == DecoderId::kAffineSplit) {
+        c.product_arithmetic = &AffineGroupedArithmetic;
+      }
       c.shape.min_rows = kGroupedGluMinRows;
       c.device.needs = execution::kBf16Mma;
       operation = llmp::ir::Fused(llmp::ir::FusedKind::kMatMulIdCombine);
@@ -2322,10 +2393,13 @@ Implementation Declaration(const Declared& d) {
   if (d.bound.fp8_w8a8) {
     c.device.needs |= execution::kHwFp8;
     c.shape.k_multiple = 128;
-    if (d.bound.tmpl == Template::kGrouped || d.bound.tmpl == Template::kGroupedGlu) {
+    if (d.bound.tmpl == Template::kGrouped || d.bound.tmpl == Template::kGroupedGlu ||
+        d.bound.tmpl == Template::kGroupedCombine) {
       c.shape.min_rows = kGroupedGluMinRows;
-      c.accepts = d.bound.tmpl == Template::kGrouped ? &AcceptsGroupedFp8W8A8
-                                                     : &AcceptsGroupedGluFp8W8A8;
+      c.accepts = d.bound.tmpl == Template::kGrouped
+                      ? &AcceptsGroupedFp8W8A8
+                      : (d.bound.tmpl == Template::kGroupedGlu ? &AcceptsGroupedGluFp8W8A8
+                                                               : &AcceptsGroupedCombineFp8W8A8);
       c.row_invariant = false;
       c.priority = static_cast<std::uint16_t>(c.priority + 2U);
     } else {
