@@ -3956,6 +3956,11 @@ TEST_F(Qwen38FastTest, QsaAttnGenericAcceptsDiverseHeadSizesAndGqa) {
       // d = 192
       {.d = 192, .heads = 18, .kv_heads = 1, .t = 1, .q8 = false},
       {.d = 192, .heads = 18, .kv_heads = 1, .t = 1, .q8 = true},
+      // d = 256, group <= 8 (kGroupLe8 fast path) for both decode (shares > 1) and prefill (shares == 1)
+      {.d = 256, .heads = 16, .kv_heads = 2, .t = 1, .q8 = false},
+      {.d = 256, .heads = 16, .kv_heads = 2, .t = 1, .q8 = true},
+      {.d = 256, .heads = 16, .kv_heads = 2, .t = 96, .q8 = false},
+      {.d = 256, .heads = 16, .kv_heads = 2, .t = 96, .q8 = true},
   };
 
   for (const auto& tc : cases) {
@@ -4105,6 +4110,171 @@ TEST_F(Qwen38FastTest, QsaAttnGenericAcceptsDiverseHeadSizesAndGqa) {
       }
     }
     ExpectNear(got, want, 1e-5, std::format("qsa attn diverse, d={}, q8={}", tc.d, tc.q8));
+  }
+}
+
+TEST_F(Qwen38FastTest, QsaAttnPrefill4SortedAndEdgeCasesMatchReference) {
+  constexpr std::int64_t d = 256;
+  constexpr std::int64_t cells = 256;
+  constexpr std::int64_t row = 112;  // non-32-aligned, > kIdxChunk (64) to exercise refill
+  struct Case {
+    std::int64_t heads;
+    std::int64_t kv_heads;
+    std::int64_t t;
+    bool q8;
+    int pattern;  // 0: sorted block4+refill+empty rows; 1: duplicates (unsorted fallback)
+  };
+  const std::array<Case, 5> cases = {{
+      {.heads = 16, .kv_heads = 2, .t = 65, .q8 = false, .pattern = 0},  // tail 1, group=8, F16
+      {.heads = 12, .kv_heads = 2, .t = 66, .q8 = true, .pattern = 0},   // tail 2, group=6, Q8_0
+      {.heads = 8, .kv_heads = 2, .t = 67, .q8 = false, .pattern = 0},   // tail 3, group=4, F16
+      {.heads = 16, .kv_heads = 2, .t = 65, .q8 = true, .pattern = 0},   // tail 1, group=8, Q8_0
+      {.heads = 16, .kv_heads = 2, .t = 66, .q8 = false, .pattern = 1},  // duplicates fallback
+  }};
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto& tc = cases[ci];
+    SCOPED_TRACE(std::format("case={} heads={} kv_heads={} t={} q8={} pattern={}", ci, tc.heads,
+                             tc.kv_heads, tc.t, tc.q8, tc.pattern));
+    const float scale = 1.0f / std::sqrt(static_cast<float>(d));
+    std::vector<float> q_h(static_cast<std::size_t>(d * tc.heads * tc.t));
+    for (std::size_t i = 0; i < q_h.size(); ++i) {
+      q_h[i] = std::sin(static_cast<float>(i + 1 + ci) * 0.03f);
+    }
+    std::vector<std::int32_t> idx(static_cast<std::size_t>(row * tc.t), -1);
+    for (std::int64_t r = 0; r < tc.t; ++r) {
+      if (tc.pattern == 0) {
+        // CTA 1 (rows 4..7): all 4 tokens have 0 selected blocks.
+        // Row 9: single empty token mixed with 3 non-empty tokens in CTA 2.
+        if ((r >= 4 && r < 8) || r == 9) {
+          continue;
+        }
+        // Strictly ascending list with 4-cell aligned blocks (exercising block4_ok) plus
+        // non-contiguous cells and > 64 entries (exercising maybe_refill_idx).
+        std::vector<std::int32_t> list;
+        const std::int64_t shift = (r % 4) * 4;
+        for (std::int64_t b = 0; b < 20; ++b) {
+          const std::int64_t base_cell = ((b * 8) + shift) % (cells - 4);
+          for (std::int64_t k = 0; k < 4; ++k) {
+            list.push_back(static_cast<std::int32_t>(base_cell + k));
+          }
+        }
+        list.push_back(static_cast<std::int32_t>(cells - 3));
+        list.push_back(static_cast<std::int32_t>(cells - 1));
+        std::sort(list.begin(), list.end());
+        list.erase(std::unique(list.begin(), list.end()), list.end());
+        for (std::size_t i = 0; i < list.size() && i < static_cast<std::size_t>(row); ++i) {
+          idx[static_cast<std::size_t>((r * row) + static_cast<std::int64_t>(i))] = list[i];
+        }
+      } else {
+        // Duplicate indices (triggers all_sorted == false fallback).
+        for (std::int64_t i = 0; i < 40; ++i) {
+          idx[static_cast<std::size_t>((r * row) + i)] =
+              static_cast<std::int32_t>(((i / 2) * 3 + r) % cells);
+        }
+      }
+    }
+    ggml_tensor* q = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, tc.heads, tc.t), q_h);
+    ggml_tensor* cells_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, row, tc.t), idx);
+    std::vector<std::uint16_t> k_f16, v_f16;
+    std::vector<char> k_q8, v_q8;
+    ggml_tensor* k = nullptr;
+    ggml_tensor* v = nullptr;
+    if (tc.q8) {
+      const std::size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, d * tc.kv_heads);
+      k_q8.resize(row_bytes * static_cast<std::size_t>(cells));
+      v_q8.resize(row_bytes * static_cast<std::size_t>(cells));
+      const std::int64_t blocks_per_row = (d * tc.kv_heads) / 32;
+      for (std::int64_t cell = 0; cell < cells; ++cell) {
+        auto* b_k =
+            reinterpret_cast<Q8_0Block*>(k_q8.data() + (static_cast<std::size_t>(cell) * row_bytes));
+        auto* b_v =
+            reinterpret_cast<Q8_0Block*>(v_q8.data() + (static_cast<std::size_t>(cell) * row_bytes));
+        for (std::int64_t blk = 0; blk < blocks_per_row; ++blk) {
+          b_k[blk].d = ggml_fp32_to_fp16(0.0625f);
+          b_v[blk].d = ggml_fp32_to_fp16(0.0625f);
+          for (int j = 0; j < 32; ++j) {
+            b_k[blk].qs[j] = static_cast<std::int8_t>(((j + blk + cell) % 7) - 3);
+            b_v[blk].qs[j] = static_cast<std::int8_t>(((j * 2 + cell) % 9) - 4);
+          }
+        }
+      }
+      k = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_Q8_0, d * tc.kv_heads, cells), k_q8);
+      v = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_Q8_0, d * tc.kv_heads, cells), v_q8);
+    } else {
+      k_f16.resize(static_cast<std::size_t>(d * tc.kv_heads * cells));
+      v_f16.resize(static_cast<std::size_t>(d * tc.kv_heads * cells));
+      for (std::size_t i = 0; i < k_f16.size(); ++i) {
+        k_f16[i] = ggml_fp32_to_fp16(std::cos(static_cast<float>(i + 3) * 0.02f));
+        v_f16[i] = ggml_fp32_to_fp16(std::sin(static_cast<float>(i + 7) * 0.02f));
+      }
+      k = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F16, d * tc.kv_heads, cells), k_f16);
+      v = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F16, d * tc.kv_heads, cells), v_f16);
+    }
+    const auto k_val = [&](std::int64_t cell, std::int64_t kh, std::int64_t col) -> double {
+      if (tc.q8) {
+        const std::size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, d * tc.kv_heads);
+        const auto* b = reinterpret_cast<const Q8_0Block*>(
+                            k_q8.data() + (static_cast<std::size_t>(cell) * row_bytes)) +
+                        ((kh * d + col) / 32);
+        return static_cast<double>(ggml_fp16_to_fp32(b->d)) *
+               static_cast<double>(b->qs[(kh * d + col) % 32]);
+      }
+      return static_cast<double>(
+          ggml_fp16_to_fp32(k_f16[static_cast<std::size_t>(((cell * tc.kv_heads) + kh) * d + col)]));
+    };
+    const auto v_val = [&](std::int64_t cell, std::int64_t kh, std::int64_t col) -> double {
+      if (tc.q8) {
+        const std::size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, d * tc.kv_heads);
+        const auto* b = reinterpret_cast<const Q8_0Block*>(
+                            v_q8.data() + (static_cast<std::size_t>(cell) * row_bytes)) +
+                        ((kh * d + col) / 32);
+        return static_cast<double>(ggml_fp16_to_fp32(b->d)) *
+               static_cast<double>(b->qs[(kh * d + col) % 32]);
+      }
+      return static_cast<double>(
+          ggml_fp16_to_fp32(v_f16[static_cast<std::size_t>(((cell * tc.kv_heads) + kh) * d + col)]));
+    };
+    ggml_tensor* attn = kg::QsaAttn(c(), q, k, v, cells_t, scale);
+    TensorArena::Bind(attn, Allocate(ggml_nbytes(attn)));
+    ASSERT_TRUE(kg::CheckQsaAttn(attn).has_value());
+    ASSERT_TRUE(kg::RunQsaAttn(launch(), attn).has_value());
+    const auto got = Download(attn);
+
+    std::vector<double> want(static_cast<std::size_t>(d * tc.heads * tc.t), 0.0);
+    for (std::int64_t r = 0; r < tc.t; ++r) {
+      for (std::int64_t h = 0; h < tc.heads; ++h) {
+        const std::int64_t kh = h / (tc.heads / tc.kv_heads);
+        std::vector<double> qd(static_cast<std::size_t>(d));
+        for (std::int64_t j = 0; j < d; ++j) {
+          qd[static_cast<std::size_t>(j)] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(
+              q_h[static_cast<std::size_t>((((r * tc.heads) + h) * d) + j)] * scale));
+        }
+        std::vector<double> logits;
+        std::vector<std::int64_t> kept;
+        for (std::int64_t i = 0; i < row; ++i) {
+          const std::int32_t cell = idx[static_cast<std::size_t>((r * row) + i)];
+          if (cell < 0) break;
+          double s = 0.0;
+          for (std::int64_t j = 0; j < d; ++j) s += qd[static_cast<std::size_t>(j)] * k_val(cell, kh, j);
+          logits.push_back(s);
+          kept.push_back(cell);
+        }
+        if (!logits.empty()) {
+          const double m = *std::ranges::max_element(logits);
+          double l = 0.0;
+          for (double& s : logits) {
+            s = std::exp(s - m);
+            l += s;
+          }
+          for (std::int64_t j = 0; j < d; ++j) {
+            double o = 0.0;
+            for (std::size_t i = 0; i < kept.size(); ++i) o += logits[i] * v_val(kept[i], kh, j);
+            want[static_cast<std::size_t>((((r * tc.heads) + h) * d) + j)] = l > 0.0 ? (o / l) : 0.0;
+          }
+        }
+      }
+    }
+    ExpectNear(got, want, 1e-5, std::format("qsa prefill4 edge case {}", ci));
   }
 }
 

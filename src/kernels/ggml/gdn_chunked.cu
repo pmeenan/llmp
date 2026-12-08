@@ -63,7 +63,7 @@
 namespace llmp::kernels::ggml {
 namespace {
 
-constexpr int kC = 64;
+constexpr int kC = 32;
 constexpr int kD = 128;
 constexpr int kKP = kD + 8;
 constexpr int kTP = kC + 8;
@@ -206,15 +206,15 @@ __device__ __forceinline__ float ConvSilu(float i0, float i1, float i2, float i3
   return sum / (1.0f + expf(-sum));
 }
 
-// Rows [t0 + first - 3, t0 + first + 7] of four channels from c0, the
-// history's taps before row 0 and zero past the tokens: a warp's eight
+// Rows [t0 + first - 3, t0 + first + 3] of four channels from c0, the
+// history's taps before row 0 and zero past the tokens: a warp's four
 // tokens' convolution windows. Issued together up front to hide DRAM latency.
 template <typename X>
-__device__ __forceinline__ void LoadWindow(float4 (&win)[11], const X* __restrict__ x,
+__device__ __forceinline__ void LoadWindow(float4 (&win)[7], const X* __restrict__ x,
                                            const float* __restrict__ history, int channels, int c0,
                                            int row0, int tokens) {
 #pragma unroll
-  for (int r = 0; r < 11; ++r) {
+  for (int r = 0; r < 7; ++r) {
     const int row = row0 + r;
     if (row >= 0 && row < tokens) {
       win[r] = Load4(x + (static_cast<std::int64_t>(row) * channels) + c0);
@@ -233,17 +233,9 @@ __device__ __forceinline__ float GateAct(float z, int silu) {
   return silu ? z / (1.0f + expf(-z)) : 1.0f / (1.0f + expf(-z));
 }
 
-// Lower 16x16 tile row/col indices for items 0..9, bit-packed to avoid local stack spills.
-__device__ __forceinline__ int TileMt(int idx) {
-  constexpr std::uint32_t kPacked = (0u << 0) | (1u << 2) | (1u << 4) | (2u << 6) | (2u << 8) |
-                                    (2u << 10) | (3u << 12) | (3u << 14) | (3u << 16) | (3u << 18);
-  return static_cast<int>((kPacked >> (2 * idx)) & 3u);
-}
-__device__ __forceinline__ int TileNp(int idx) {
-  constexpr std::uint32_t kPacked = (0u << 0) | (0u << 2) | (1u << 4) | (0u << 6) | (1u << 8) |
-                                    (2u << 10) | (0u << 12) | (1u << 14) | (2u << 16) | (3u << 18);
-  return static_cast<int>((kPacked >> (2 * idx)) & 3u);
-}
+// Lower 16x16 tile row/col indices for kC=32 items 0..2: (0,0), (1,0), (1,1).
+__device__ __forceinline__ int TileMt(int idx) { return idx == 0 ? 0 : 1; }
+__device__ __forceinline__ int TileNp(int idx) { return idx == 2 ? 1 : 0; }
 
 // kGate: 0 the attention; 1 (F32 z) or 2 (BF16 z) the gated output norm of
 // it (llmp.gdn.norm_gate's arithmetic, its sum of squares in the
@@ -334,23 +326,22 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
         *reinterpret_cast<uint2*>(&s.w.q.lo[tok][4 * c4]) = make_uint2(l0, l1);
       }
     } else {
-      // The convolution in the load: a warp eight consecutive tokens, a lane
+      // The convolution in the load: a warp four consecutive tokens, a lane
       // four channels of the head, the window in registers; then each
       // token's L2 norm over the warp in rms_norm's float4 order (lane l
       // sums channels 4l to 4l + 3, then one warp sum), as llmp.gdn.conv.
-      // v's convolution likewise, staged in this chunk's rows of the
-      // head's attention output (each element read back and then
-      // overwritten by the one thread that owns it in step 4).
-      static_assert(kNW * 8 == kC, "a warp eight tokens of the chunk");
+      // v's convolution likewise, staged in this head's state_out (dead until
+      // after all chunks; 32x128 F32 = 16 KiB/head, L2-resident).
+      static_assert(kNW * 4 == kC, "a warp four tokens of the chunk");
       static_assert(kBV == kD, "v staged whole in the head's output rows");
-      const int first = 8 * warp;
+      const int first = 4 * warp;
 #pragma unroll
       for (int which = 0; which < 3; ++which) {  // k, q, then v
         const int c0 = (which == 0   ? (a.qk_channels / 2) + (hq * kD)
                         : which == 1 ? hq * kD
                                      : a.qk_channels + (h * kD)) +
                        (4 * lane);
-        float4 win[11];
+        float4 win[7];
         LoadWindow(win, x, a.history, a.channels, c0, t0 + first - 3, tokens);
         const float4 w0 = __ldg(reinterpret_cast<const float4*>(a.weight) + c0);
         const float4 w1 = __ldg(reinterpret_cast<const float4*>(a.weight) + c0 + 1);
@@ -358,7 +349,7 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
         const float4 w3 = __ldg(reinterpret_cast<const float4*>(a.weight) + c0 + 3);
         Pair& dstp = which == 0 ? s.k : s.w.q;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < 4; ++j) {
           float4 y;
           y.x = ConvSilu(win[j].x, win[j + 1].x, win[j + 2].x, win[j + 3].x, w0, a.bias);
           y.y = ConvSilu(win[j].y, win[j + 1].y, win[j + 2].y, win[j + 3].y, w1, a.bias);
@@ -366,8 +357,6 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
           y.w = ConvSilu(win[j].w, win[j + 1].w, win[j + 2].w, win[j + 3].w, w3, a.bias);
           if (which == 2) {
             if (first + j < n) {
-              // Stage v in the head's own state_out (128x128 F32, dead until after all chunks):
-              // 64x128 floats (32 KiB/head), contiguous and L2-resident (avoids DRAM traffic on dst).
               *reinterpret_cast<float4*>(a.state_out + (static_cast<std::int64_t>(h) * kD * kD) +
                                          (static_cast<std::int64_t>(first + j) * kD) +
                                          (4 * lane)) = y;
@@ -438,92 +427,75 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
       }
     }
     if (warp == 0) {
-      float g0 = 0.f, g1 = 0.f, b0 = 0.f, b1 = 0.f;
-      const int i0 = 2 * lane;
-      if (i0 < n) {
-        const std::int64_t gb = (static_cast<std::int64_t>(t0 + i0) * sb2) + (h * sb1);
-        g0 = g[gb];
-        b0 = beta[gb];
+      float gv = 0.f, bv = 0.f;
+      if (lane < n) {
+        const std::int64_t gb = (static_cast<std::int64_t>(t0 + lane) * sb2) + (h * sb1);
+        gv = g[gb];
+        bv = beta[gb];
       }
-      if (i0 + 1 < n) {
-        const std::int64_t gb = (static_cast<std::int64_t>(t0 + i0 + 1) * sb2) + (h * sb1);
-        g1 = g[gb];
-        b1 = beta[gb];
-      }
-      float incl = g0 + g1;
+      float gc = gv;
 #pragma unroll
       for (int o = 1; o < 32; o <<= 1) {
-        const float y = __shfl_up_sync(0xffffffffu, incl, o);
-        if (lane >= o) incl += y;
+        const float y = __shfl_up_sync(0xffffffffu, gc, o);
+        if (lane >= o) gc += y;
       }
-      const float excl = incl - (g0 + g1);
-      const float gc0 = excl + g0;
-      const float gc1 = incl;
-      const float glast = __shfl_sync(0xffffffffu, incl, 31);
-      s.gc[i0] = gc0;
-      s.gc[i0 + 1] = gc1;
-      s.beta[i0] = b0;
-      s.beta[i0 + 1] = b1;
-      s.gam[i0] = expf(gc0);
-      s.gam[i0 + 1] = expf(gc1);
-      s.dlast[i0] = expf(glast - gc0);
-      s.dlast[i0 + 1] = expf(glast - gc1);
+      const float glast = __shfl_sync(0xffffffffu, gc, 31);
+      s.gc[lane] = gc;
+      s.beta[lane] = bv;
+      s.gam[lane] = expf(gc);
+      s.dlast[lane] = expf(glast - gc);
     }
     __syncthreads();
     // 2a. A = strictly lower beta_i e^(gc_i - gc_j) k_i.k_j (F32, to shared memory)
-    // and the warp's tiles of P = lower-or-diag q_i.k_j (held until q is dead):
-    // items warp, warp + 8 and warp + 16; only the last two can be P's.
-    float pacc[2][2][4] = {};
+    // and P = lower-or-diag q_i.k_j (held in registers until q is dead):
+    // 3 lower 16x16 tiles of A (warps 0..2) and 3 of P (warps 3..5) in one pass.
+    float pacc[2][4] = {};
+    if (warp < 6) {
+      const bool is_p = warp >= 3;
+      const int idx = is_p ? (warp - 3) : warp;
+      const int mt = TileMt(idx);
+      const int np = TileNp(idx);
+      float acc[2][4] = {};
+      const Pair& px = is_p ? s.w.q : s.k;
 #pragma unroll
-    for (int slot = 0; slot < 3; ++slot) {
-      const int item = warp + (kNW * slot);
-      if (item < 20) {
-        const bool is_p = item >= 10;
-        const int mt = TileMt(item % 10);
-        const int np = TileNp(item % 10);
-        float acc[2][4] = {};
-        const Pair& x = is_p ? s.w.q : s.k;
+      for (int ks = 0; ks < kD / 16; ++ks) {
+        const int ar = (16 * mt) + (lane % 8) + (((lane / 8) % 2) * 8);
+        const int ac = (16 * ks) + ((lane / 16) * 8);
+        const int br = (16 * np) + (lane % 8) + ((lane / 16) * 8);
+        const int bc = (16 * ks) + (((lane / 8) % 2) * 8);
+        std::uint32_t ah[4], al[4], bh[4], bl[4];
+        Ldsm4(ah, &px.hi[ar][ac]);
+        Ldsm4(al, &px.lo[ar][ac]);
+        Ldsm4(bh, &s.k.hi[br][bc]);
+        Ldsm4(bl, &s.k.lo[br][bc]);
+        Mma3(acc[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
+        Mma3(acc[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+      }
+      if (is_p) {
 #pragma unroll
-        for (int ks = 0; ks < kD / 16; ++ks) {
-          const int ar = (16 * mt) + (lane % 8) + (((lane / 8) % 2) * 8);
-          const int ac = (16 * ks) + ((lane / 16) * 8);
-          const int br = (16 * np) + (lane % 8) + ((lane / 16) * 8);
-          const int bc = (16 * ks) + (((lane / 8) % 2) * 8);
-          std::uint32_t ah[4], al[4], bh[4], bl[4];
-          Ldsm4(ah, &x.hi[ar][ac]);
-          Ldsm4(al, &x.lo[ar][ac]);
-          Ldsm4(bh, &s.k.hi[br][bc]);
-          Ldsm4(bl, &s.k.lo[br][bc]);
-          Mma3(acc[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
-          Mma3(acc[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+        for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) pacc[nt][e] = acc[nt][e];
         }
-        if (is_p) {
-          if (slot > 0) {
+      } else {
 #pragma unroll
-            for (int nt = 0; nt < 2; ++nt) {
+        for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
-              for (int e = 0; e < 4; ++e) pacc[slot - 1][nt][e] = acc[nt][e];
-            }
-          }
-        } else {
-#pragma unroll
-          for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-            for (int hi = 0; hi < 2; ++hi) {
-              const int i = (16 * mt) + gi + (hi * 8);
-              const int j = (16 * np) + (8 * nt) + (2 * ti);
-              const float b = s.beta[i];
-              s.u.a[i][j] = i > j ? acc[nt][2 * hi] * b * expf(s.gc[i] - s.gc[j]) : 0.f;
-              s.u.a[i][j + 1] =
-                  i > j + 1 ? acc[nt][(2 * hi) + 1] * b * expf(s.gc[i] - s.gc[j + 1]) : 0.f;
-            }
+          for (int hi = 0; hi < 2; ++hi) {
+            const int i = (16 * mt) + gi + (hi * 8);
+            const int j = (16 * np) + (8 * nt) + (2 * ti);
+            const float b = s.beta[i];
+            s.u.a[i][j] = i > j ? acc[nt][2 * hi] * b * expf(s.gc[i] - s.gc[j]) : 0.f;
+            s.u.a[i][j + 1] =
+                i > j + 1 ? acc[nt][(2 * hi) + 1] * b * expf(s.gc[i] - s.gc[j + 1]) : 0.f;
           }
         }
       }
     }
     // 2b. The state's part, a warp's 16 value columns: Y = S^T K^T, O = S^T Q^T.
-    float y[8][4] = {};
-    float o[8][4] = {};
+    constexpr int kNT = kC / 8;  // 4
+    float y[kNT][4] = {};
+    float o[kNT][4] = {};
 #pragma unroll
     for (int ks = 0; ks < kD / 16; ++ks) {
       std::uint32_t ah[4], al[4];
@@ -532,7 +504,7 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
       Split(hs[(2 * ks) + 1][0], hs[(2 * ks) + 1][1], ah[2], al[2]);
       Split(hs[(2 * ks) + 1][2], hs[(2 * ks) + 1][3], ah[3], al[3]);
 #pragma unroll
-      for (int np = 0; np < 4; ++np) {
+      for (int np = 0; np < kC / 16; ++np) {
         std::uint32_t bh[4], bl[4];
         const int row = (16 * np) + (lane % 8) + ((lane / 16) * 8);
         const int col = (16 * ks) + (((lane / 8) % 2) * 8);
@@ -547,61 +519,31 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
       }
     }
     __syncthreads();  // q is dead and A complete
-    // 3. The warp's v (F32, for R), issued before T-inverse to hide load latency.
-    float vr[8][4];
-    if constexpr (kMode == 0) {
+    // 3. P = scale e^(gc_i - gc_j) (q_i.k_j), lower or diagonal, as BF16 pairs.
+    if (warp >= 3 && warp < 6) {
+      const int idx = warp - 3;
+      const int mt = TileMt(idx);
+      const int np = TileNp(idx);
 #pragma unroll
-      for (int nt = 0; nt < 8; ++nt) {
+      for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          const int tok = (8 * nt) + (2 * ti) + (e % 2);
-          const int col = vb0 + vw + gi + ((e / 2) * 8);
-          vr[nt][e] = tok < n
-                          ? __ldg(v + (static_cast<std::int64_t>(t0 + tok) * sv2) + (h * sv1) + col)
-                          : 0.f;
-        }
-      }
-    } else {
-      const float* vs = a.state_out + (static_cast<std::int64_t>(h) * kD * kD);
-#pragma unroll
-      for (int nt = 0; nt < 8; ++nt) {
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          const int tok = (8 * nt) + (2 * ti) + (e % 2);
-          const int col = vb0 + vw + gi + ((e / 2) * 8);
-          vr[nt][e] = tok < n ? __ldcg(vs + (static_cast<std::int64_t>(tok) * kD) + col) : 0.f;
+        for (int hi = 0; hi < 2; ++hi) {
+          const int i = (16 * mt) + gi + (hi * 8);
+          const int j = (16 * np) + (8 * nt) + (2 * ti);
+          const float p0 = i >= j ? pacc[nt][2 * hi] * scale * expf(s.gc[i] - s.gc[j]) : 0.f;
+          const float p1 =
+              i >= j + 1 ? pacc[nt][(2 * hi) + 1] * scale * expf(s.gc[i] - s.gc[j + 1]) : 0.f;
+          std::uint32_t ph = 0, pl = 0;
+          Split(p0, p1, ph, pl);
+          *reinterpret_cast<std::uint32_t*>(&s.w.tp.p.hi[i][j]) = ph;
+          *reinterpret_cast<std::uint32_t*>(&s.w.tp.p.lo[i][j]) = pl;
         }
       }
     }
-    // P = scale e^(gc_i - gc_j) (q_i.k_j), lower or diagonal, as BF16 pairs.
-#pragma unroll
-    for (int slot = 1; slot < 3; ++slot) {
-      const int item = warp + (kNW * slot);
-      if (item >= 10 && item < 20) {
-        const int mt = TileMt(item - 10);
-        const int np = TileNp(item - 10);
-#pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-          for (int hi = 0; hi < 2; ++hi) {
-            const int i = (16 * mt) + gi + (hi * 8);
-            const int j = (16 * np) + (8 * nt) + (2 * ti);
-            const float p0 =
-                i >= j ? pacc[slot - 1][nt][2 * hi] * scale * expf(s.gc[i] - s.gc[j]) : 0.f;
-            const float p1 =
-                i >= j + 1 ? pacc[slot - 1][nt][(2 * hi) + 1] * scale * expf(s.gc[i] - s.gc[j + 1])
-                           : 0.f;
-            std::uint32_t ph = 0, pl = 0;
-            Split(p0, p1, ph, pl);
-            *reinterpret_cast<std::uint32_t*>(&s.w.tp.p.hi[i][j]) = ph;
-            *reinterpret_cast<std::uint32_t*>(&s.w.tp.p.lo[i][j]) = pl;
-          }
-        }
-      }
-    }
-    // 3a. T's diagonal 16 x 16 blocks: (I + A_bb)^-1 by forward substitution,
-    // a lane a column.
-    if (warp < 4 && lane < 16) {
+    // 3a. Exact FP32 2x16 block-recursive Schur-complement inverse T = (I + A)^-1:
+    // diagonal 16x16 blocks T_00 (warp 0) and T_11 (warp 1) by forward substitution
+    // in FP32 registers (one lane per column).
+    if (warp < 2 && lane < 16) {
       const int b0 = 16 * warp;
       const int cc = lane;
       float x[16];
@@ -616,63 +558,29 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
       for (int r = 0; r < 16; ++r) s.w.tp.t[b0 + r][b0 + cc] = x[r];
     }
     __syncthreads();
-    // 3b. Off-diagonal blocks: T_ij = -T_ii sum_k=j..i-1 A_ik T_kj, by
-    // distance; M_ij staged in the (unused) upper block (j, i).
-#pragma unroll 1
-    for (int d = 1; d < 4; ++d) {
-      // A thread a row of four columns of one block.
-      for (int e = tid; e < (4 - d) * 64; e += kThreads) {
-        const int jb = e / 64;
-        const int ib = jb + d;
-        const int r = (e % 64) / 4;
-        const int c0 = 4 * (e % 4);
-        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-        for (int kb = jb; kb < ib; ++kb) {
-#pragma unroll
-          for (int l = 0; l < 16; l += 4) {
-            const float4 a4 =
-                *reinterpret_cast<const float4*>(&s.u.a[(16 * ib) + r][(16 * kb) + l]);
-            const float av[4] = {a4.x, a4.y, a4.z, a4.w};
-#pragma unroll
-            for (int u = 0; u < 4; ++u) {
-              const float4 t4 =
-                  *reinterpret_cast<const float4*>(&s.w.tp.t[(16 * kb) + l + u][(16 * jb) + c0]);
-              acc.x = fmaf(av[u], t4.x, acc.x);
-              acc.y = fmaf(av[u], t4.y, acc.y);
-              acc.z = fmaf(av[u], t4.z, acc.z);
-              acc.w = fmaf(av[u], t4.w, acc.w);
-            }
-          }
-        }
-        *reinterpret_cast<float4*>(&s.w.tp.t[(16 * jb) + r][(16 * ib) + c0]) = acc;
+    // 3b. Off-diagonal Schur complement T_10 = -T_11 * A_10 * T_00 in exact FP32:
+    // 256 threads compute the 16x16 block in two 1-element-per-thread passes
+    // (staging M = A_10 * T_00 in unused upper-right s.w.tp.t[0..15][16..31]).
+    {
+      const int r = tid >> 4;
+      const int c_col = tid & 15;
+      float acc = s.u.a[16 + r][c_col];  // l == c_col: T_00[c_col][c_col] == 1
+      for (int l = c_col + 1; l < 16; ++l) {
+        acc = fmaf(s.u.a[16 + r][l], s.w.tp.t[l][c_col], acc);
       }
-      __syncthreads();
-      for (int e = tid; e < (4 - d) * 64; e += kThreads) {
-        const int jb = e / 64;
-        const int ib = jb + d;
-        const int r = (e % 64) / 4;
-        const int c0 = 4 * (e % 4);
-        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-        for (int l = 0; l < 16; l += 4) {
-          const float4 x4 =
-              *reinterpret_cast<const float4*>(&s.w.tp.t[(16 * ib) + r][(16 * ib) + l]);
-          const float xv[4] = {x4.x, x4.y, x4.z, x4.w};
-#pragma unroll
-          for (int u = 0; u < 4; ++u) {
-            const float4 m4 =
-                *reinterpret_cast<const float4*>(&s.w.tp.t[(16 * jb) + l + u][(16 * ib) + c0]);
-            acc.x = fmaf(xv[u], m4.x, acc.x);
-            acc.y = fmaf(xv[u], m4.y, acc.y);
-            acc.z = fmaf(xv[u], m4.z, acc.z);
-            acc.w = fmaf(xv[u], m4.w, acc.w);
-          }
-        }
-        *reinterpret_cast<float4*>(&s.w.tp.t[(16 * ib) + r][(16 * jb) + c0]) =
-            make_float4(-acc.x, -acc.y, -acc.z, -acc.w);
-      }
-      __syncthreads();
+      s.w.tp.t[r][16 + c_col] = acc;
     }
+    __syncthreads();
+    {
+      const int r = tid >> 4;
+      const int c_col = tid & 15;
+      float acc = s.w.tp.t[r][16 + c_col];  // l == r: T_11[r][r] == 1
+      for (int l = 0; l < r; ++l) {
+        acc = fmaf(s.w.tp.t[16 + r][16 + l], s.w.tp.t[l][16 + c_col], acc);
+      }
+      s.w.tp.t[16 + r][c_col] = -acc;
+    }
+    __syncthreads();
     // 3c. Tu = T diag(beta), lower, as BF16 pairs (over A, now dead).
     for (int e = tid; e < kC * kC / 2; e += kThreads) {
       const int i = e / (kC / 2);
@@ -685,22 +593,51 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
     }
     __syncthreads();
     // 4. R = V^T - gamma o Y in place (overwriting y), and O *= gamma * scale.
-    // Splitting on-the-fly inside ks loops avoids 32-reg arh/avh/auh arrays.
+    // Loading v here avoids holding 16 vr registers live across T-inverse (0 B stack spills).
+    {
+      const float* vs = a.state_out + (static_cast<std::int64_t>(h) * kD * kD);
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-      const float g0 = s.gam[(8 * nt) + (2 * ti)];
-      const float g1 = s.gam[(8 * nt) + (2 * ti) + 1];
-      y[nt][0] = vr[nt][0] - (g0 * y[nt][0]);
-      y[nt][1] = vr[nt][1] - (g1 * y[nt][1]);
-      y[nt][2] = vr[nt][2] - (g0 * y[nt][2]);
-      y[nt][3] = vr[nt][3] - (g1 * y[nt][3]);
-      o[nt][0] *= g0 * scale;
-      o[nt][1] *= g1 * scale;
-      o[nt][2] *= g0 * scale;
-      o[nt][3] *= g1 * scale;
+      for (int nt = 0; nt < kNT; ++nt) {
+        float vr0 = 0.f, vr1 = 0.f, vr2 = 0.f, vr3 = 0.f;
+        const int tok0 = (8 * nt) + (2 * ti);
+        const int tok1 = tok0 + 1;
+        const int col0 = vb0 + vw + gi;
+        const int col1 = col0 + 8;
+        if constexpr (kMode == 0) {
+          if (tok0 < n) {
+            const std::int64_t r0 = (static_cast<std::int64_t>(t0 + tok0) * sv2) + (h * sv1);
+            vr0 = __ldg(v + r0 + col0);
+            vr2 = __ldg(v + r0 + col1);
+          }
+          if (tok1 < n) {
+            const std::int64_t r1 = (static_cast<std::int64_t>(t0 + tok1) * sv2) + (h * sv1);
+            vr1 = __ldg(v + r1 + col0);
+            vr3 = __ldg(v + r1 + col1);
+          }
+        } else {
+          if (tok0 < n) {
+            vr0 = __ldcg(vs + (static_cast<std::int64_t>(tok0) * kD) + col0);
+            vr2 = __ldcg(vs + (static_cast<std::int64_t>(tok0) * kD) + col1);
+          }
+          if (tok1 < n) {
+            vr1 = __ldcg(vs + (static_cast<std::int64_t>(tok1) * kD) + col0);
+            vr3 = __ldcg(vs + (static_cast<std::int64_t>(tok1) * kD) + col1);
+          }
+        }
+        const float g0 = s.gam[tok0];
+        const float g1 = s.gam[tok1];
+        y[nt][0] = vr0 - (g0 * y[nt][0]);
+        y[nt][1] = vr1 - (g1 * y[nt][1]);
+        y[nt][2] = vr2 - (g0 * y[nt][2]);
+        y[nt][3] = vr3 - (g1 * y[nt][3]);
+        o[nt][0] *= g0 * scale;
+        o[nt][1] *= g1 * scale;
+        o[nt][2] *= g0 * scale;
+        o[nt][3] *= g1 * scale;
+      }
     }
     // Vn^T = R Tu^T (on-the-fly Split of R from y).
-    float vn[8][4] = {};
+    float vn[kNT][4] = {};
 #pragma unroll
     for (int ks = 0; ks < kC / 16; ++ks) {
       std::uint32_t ah[4], al[4];
@@ -709,7 +646,7 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
       Split(y[(2 * ks) + 1][0], y[(2 * ks) + 1][1], ah[2], al[2]);
       Split(y[(2 * ks) + 1][2], y[(2 * ks) + 1][3], ah[3], al[3]);
 #pragma unroll
-      for (int np = ks; np < 4; ++np) {
+      for (int np = ks; np < kC / 16; ++np) {
         const int row = (16 * np) + (lane % 8) + ((lane / 16) * 8);
         const int col = (16 * ks) + (((lane / 8) % 2) * 8);
         std::uint32_t bh[4], bl[4];
@@ -728,7 +665,7 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
       Split(vn[(2 * ks) + 1][0], vn[(2 * ks) + 1][1], ah[2], al[2]);
       Split(vn[(2 * ks) + 1][2], vn[(2 * ks) + 1][3], ah[3], al[3]);
 #pragma unroll
-      for (int np = ks; np < 4; ++np) {
+      for (int np = ks; np < kC / 16; ++np) {
         const int row = (16 * np) + (lane % 8) + ((lane / 16) * 8);
         const int col = (16 * ks) + (((lane / 8) % 2) * 8);
         std::uint32_t bh[4], bl[4];
@@ -740,7 +677,7 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
     }
     if constexpr (kGate == 0) {
 #pragma unroll
-      for (int nt = 0; nt < 8; ++nt) {
+      for (int nt = 0; nt < kNT; ++nt) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
           const int tok = (8 * nt) + (2 * ti) + (e % 2);
@@ -750,12 +687,12 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
       }
     } else {
       // Coalesced gated-norm epilogue through s.w.o_smem (reusing dead s.w.tp):
-      // turns 24 KiB-strided scalar loads/stores of z and dst into 128 B float4/uint2 transactions
-      // and computes RMS norm in rms_norm's coalesced float4 WarpSum order (no s.red needed).
+      // turns strided scalar loads/stores of z and dst into 128 B float4/uint2 transactions
+      // and computes RMS norm in rms_norm's coalesced float4 WarpSum order.
       static_assert(kBV == kD && kNW == 8, "a CTA the head's whole row");
       __syncthreads();  // s.w.tp.p is dead across all warps
 #pragma unroll
-      for (int nt = 0; nt < 8; ++nt) {
+      for (int nt = 0; nt < kNT; ++nt) {
         const int tok0 = (8 * nt) + (2 * ti);
         const int col0 = vw + gi;
         s.w.o_smem[tok0][col0] = o[nt][0];
@@ -764,12 +701,12 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
         s.w.o_smem[tok0 + 1][col0 + 8] = o[nt][3];
       }
       __syncthreads();
-      const int first = 8 * warp;
+      const int first = 4 * warp;
       using Z = std::conditional_t<kGate == 2, __nv_bfloat16, float>;
       const Z* __restrict__ zp = static_cast<const Z*>(a.z);
       const float4 nw = __ldg(reinterpret_cast<const float4*>(a.norm_w) + lane);
 #pragma unroll
-      for (int j = 0; j < 8; ++j) {
+      for (int j = 0; j < 4; ++j) {
         const int tok = first + j;
         if (tok < n) {
           const float4 ov = *reinterpret_cast<const float4*>(&s.w.o_smem[tok][4 * lane]);

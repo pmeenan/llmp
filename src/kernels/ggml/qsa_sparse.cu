@@ -40,11 +40,6 @@
 namespace llmp::kernels::ggml {
 namespace {
 
-std::unexpected<KernelFailure> Refused(std::string detail) {
-  return std::unexpected(
-      KernelFailure{.error = KernelError::kRejected, .detail = std::move(detail)});
-}
-
 constexpr unsigned kFull = 0xffffffffU;
 
 __device__ __forceinline__ float WarpSum(float x) {
@@ -550,6 +545,7 @@ __global__ void __launch_bounds__(128)
     QsaScoreMmaKernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ blocks,
                       const std::int32_t* __restrict__ positions, std::uint32_t* __restrict__ keys,
                       int n_blocks, int t, int ratio, int tokens_per_block) {
+  ggml_cuda_pdl_sync();
   extern __shared__ __align__(16) __nv_bfloat16 staged[];
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid / 32;
@@ -560,6 +556,7 @@ __global__ void __launch_bounds__(128)
   const int r_begin = static_cast<int>(blockIdx.y) * tokens_per_block;
   const int r_end = min(t, r_begin + tokens_per_block);
   if (r_begin >= r_end) {
+    ggml_cuda_pdl_lc();
     return;
   }
   for (int i = tid; i < kScoreBlocks * 16; i += 128) {
@@ -675,6 +672,7 @@ __global__ void __launch_bounds__(128)
     __syncthreads();  // before the next load writes this tile's buffer
     stage ^= 1;
   }
+  ggml_cuda_pdl_lc();
 }
 
 // ---------------------------------------------------------------- selection
@@ -688,14 +686,11 @@ __global__ void __launch_bounds__(128)
 // share their high bytes), and adds to one address serialize.
 constexpr int kSelectThreads = 256;
 constexpr int kSelectWarps = kSelectThreads / 32;
-constexpr int kTileItems = static_cast<int>(kQsaTopKTile) / kSelectThreads;         // 32
-constexpr int kMergeItems = static_cast<int>(kQsaTopKCandidates) / kSelectThreads;  // 32
+constexpr int kTileItems = static_cast<int>(kQsaTopKTile) / kSelectThreads;  // 32
 static_assert(kTileItems * kSelectThreads == kQsaTopKTile);
-static_assert(kMergeItems * kSelectThreads == kQsaTopKCandidates);
 
 __device__ __forceinline__ int Padded(int i) { return i + (i >> 5); }
 constexpr int kTileWords = static_cast<int>(kQsaTopKTile + (kQsaTopKTile >> 5) + 1);
-constexpr int kMergeWords = static_cast<int>(kQsaTopKCandidates + (kQsaTopKCandidates >> 5) + 1);
 
 struct SelectShared {
   std::uint32_t hist[kSelectWarps][256];  // each warp's; the sums in hist[0]
@@ -1008,67 +1003,157 @@ __global__ void __launch_bounds__(kSelectThreads)
   }
 }
 
-// A token's tiles' candidates, in tile order (so in block order), selected
-// once more into its cells.
-struct MergeShared {
-  std::uint32_t key[kMergeWords];
-  std::uint32_t block[kMergeWords];
-  std::uint32_t offset[kQsaTopKMaxTiles + 1];
-  SelectShared s;
-};
-constexpr std::size_t kMergeShared = sizeof(MergeShared);
-
+// Streaming single-CTA radix selector for long contexts (n_blocks > kQsaTopKTile):
+// uses only SelectShared (~8.2 KiB SMEM -> 6 CTAs/SM), streams keys from global/L2
+// in contiguous per-thread block runs across 4 byte-wise passes, and writes kept
+// cells directly in ascending block order without tile-merge scratch traffic.
 __global__ void __launch_bounds__(kSelectThreads)
-    QsaSelectMergeKernel(const uint2* __restrict__ pairs, const std::uint32_t* __restrict__ counts,
-                         const std::int32_t* __restrict__ positions, std::int32_t* __restrict__ out,
-                         int tiles, int width, int ratio, int row, int candidates) {
+    QsaSelectStreamKernel(const std::uint32_t* __restrict__ keys,
+                          const std::int32_t* __restrict__ positions,
+                          std::int32_t* __restrict__ out, int n_blocks, int width, int ratio,
+                          int row) {
   ggml_cuda_pdl_sync();
-  extern __shared__ __align__(16) unsigned char merge_shared[];
-  auto& m = *reinterpret_cast<MergeShared*>(merge_shared);
+  __shared__ SelectShared s;
   const int r = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
-  const std::uint32_t* count = counts + (static_cast<std::int64_t>(r) * tiles);
-  if (tid == 0) {
-    std::uint32_t at = 0;
-    for (int i = 0; i < tiles; ++i) {
-      m.offset[i] = at;
-      at += min(count[i], static_cast<std::uint32_t>(candidates));
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int pos = positions[r];
+  const std::uint32_t* src = keys + (static_cast<std::int64_t>(r) * n_blocks);
+  const int per_thread = (n_blocks + kSelectThreads - 1) / kSelectThreads;
+  const int base = tid * per_thread;
+  const int end = min(n_blocks, base + per_thread);
+  ggml_cuda_pdl_lc();
+
+  std::uint32_t prefix = 0U;
+  std::uint32_t remaining = static_cast<std::uint32_t>(width);
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    for (int b = lane; b < 256; b += 32) {
+      s.hist[warp][b] = 0U;
     }
-    m.offset[tiles] = min(at, static_cast<std::uint32_t>(kQsaTopKCandidates));
-  }
-  __syncthreads();
-  for (int i = 0; i < tiles; ++i) {
-    const uint2* src = pairs + (((static_cast<std::int64_t>(r) * tiles) + i) * candidates);
-    const std::uint32_t n = min(count[i], static_cast<std::uint32_t>(candidates));
-    for (std::uint32_t j = static_cast<std::uint32_t>(tid); j < n; j += kSelectThreads) {
-      const std::uint32_t at = m.offset[i] + j;
-      if (at < static_cast<std::uint32_t>(kQsaTopKCandidates)) {
-        const uint2 p = src[j];
-        m.key[Padded(static_cast<int>(at))] = p.x;
-        m.block[Padded(static_cast<int>(at))] = p.y;
+    __syncwarp();
+    std::uint32_t last = 0U;
+    std::uint32_t run = 0U;
+    for (int i = base; i < end; ++i) {
+      const std::uint32_t w = Visible(i, pos, ratio);
+      if (w == 0U) {
+        continue;
+      }
+      const std::uint32_t k = __ldg(src + i);
+      if (shift != 24 && (k >> (static_cast<unsigned>(shift) + 8U)) != prefix) {
+        continue;
+      }
+      const std::uint32_t bin = (k >> static_cast<unsigned>(shift)) & 255U;
+      if (run != 0U && bin != last) {
+        atomicAdd(&s.hist[warp][last], run);
+        run = 0U;
+      }
+      last = bin;
+      run += w;
+    }
+    if (run != 0U) {
+      atomicAdd(&s.hist[warp][last], run);
+    }
+    __syncthreads();
+    for (int b = tid; b < 256; b += kSelectThreads) {
+      std::uint32_t sum = 0U;
+#pragma unroll
+      for (int w = 0; w < kSelectWarps; ++w) {
+        sum += s.hist[w][b];
+      }
+      s.hist[0][b] = sum;
+    }
+    __syncthreads();
+    if (warp == 0) {
+      std::uint32_t mine = 0U;
+#pragma unroll
+      for (int d = 0; d < 8; ++d) {
+        mine += s.hist[0][255 - (8 * lane) - d];
+      }
+      std::uint32_t upto = mine;
+#pragma unroll
+      for (int offset = 1; offset < 32; offset <<= 1) {
+        const std::uint32_t y = __shfl_up_sync(kFull, upto, offset);
+        if (lane >= offset) {
+          upto += y;
+        }
+      }
+      const std::uint32_t reach = __ballot_sync(kFull, upto >= remaining);
+      if (reach == 0U) {
+        if (lane == 31) {
+          s.chosen[0] = prefix << 8U;
+          s.chosen[1] = remaining - (upto - s.hist[0][0]);
+        }
+      } else if (lane == __ffs(static_cast<int>(reach)) - 1) {
+        std::uint32_t above = upto - mine;
+        int digit = 255 - (8 * lane);
+        for (int d = 0; d < 8; ++d, --digit) {
+          if (digit == 0 || above + s.hist[0][digit] >= remaining) {
+            break;
+          }
+          above += s.hist[0][digit];
+        }
+        s.chosen[0] = (prefix << 8U) | static_cast<std::uint32_t>(digit);
+        s.chosen[1] = remaining - above;
       }
     }
+    __syncthreads();
+    prefix = s.chosen[0];
+    remaining = s.chosen[1];
+    __syncthreads();
   }
-  __syncthreads();
-  const int n = static_cast<int>(m.offset[tiles]);
-  const int pos = positions[r];
-  ggml_cuda_pdl_lc();
-  const auto at = [&](int i) { return m.key[Padded(i)]; };
-  const auto block = [&](int i) { return static_cast<int>(m.block[Padded(i)]); };
-  const auto weight = [&](int i) { return Visible(block(i), pos, ratio); };
-  std::uint32_t prefix = 0;
-  std::uint32_t remaining = 0;
-  RadixSelect<kMergeItems>(at, weight, n, static_cast<std::uint32_t>(width), m.s, prefix,
-                           remaining);
-  std::uint32_t kept[kMergeItems];
-  std::uint32_t cells_before = 0;
-  std::uint32_t cells_total = 0;
-  std::uint32_t blocks_before = 0;
-  std::uint32_t blocks_total = 0;
-  Kept(at, weight, n, prefix, remaining, m.s, kept, cells_before, cells_total, blocks_before,
-       blocks_total);
-  WriteCells(kept, block, cells_before, cells_total, ratio,
-             out + (static_cast<std::int64_t>(r) * row), row);
+
+  std::uint32_t equal = 0U;
+  for (int i = base; i < end; ++i) {
+    const std::uint32_t w = Visible(i, pos, ratio);
+    if (w != 0U && __ldg(src + i) == prefix) {
+      equal += w;
+    }
+  }
+  std::uint32_t total_eq = 0U;
+  std::uint32_t equal_before = BlockScan(equal, s, total_eq);
+
+  std::uint32_t eq_cur = equal_before;
+  std::uint32_t cells = 0U;
+  for (int i = base; i < end; ++i) {
+    const std::uint32_t w = Visible(i, pos, ratio);
+    if (w == 0U) continue;
+    const std::uint32_t k = __ldg(src + i);
+    if (k > prefix) {
+      cells += w;
+    } else if (k == prefix) {
+      const std::uint32_t left = eq_cur < remaining ? remaining - eq_cur : 0U;
+      cells += min(w, left);
+      eq_cur += w;
+    }
+  }
+  std::uint32_t cells_total = 0U;
+  std::uint32_t at = BlockScan(cells, s, cells_total);
+  std::int32_t* dst = out + (static_cast<std::int64_t>(r) * row);
+  eq_cur = equal_before;
+  for (int i = base; i < end; ++i) {
+    const std::uint32_t w = Visible(i, pos, ratio);
+    if (w == 0U) continue;
+    const std::uint32_t k = __ldg(src + i);
+    std::uint32_t keep = 0U;
+    if (k > prefix) {
+      keep = w;
+    } else if (k == prefix) {
+      const std::uint32_t left = eq_cur < remaining ? remaining - eq_cur : 0U;
+      keep = min(w, left);
+      eq_cur += w;
+    }
+    for (std::uint32_t c = 0; c < keep; ++c) {
+      if (at < static_cast<std::uint32_t>(row)) {
+        dst[at] = (i * ratio) + static_cast<int>(c);
+      }
+      ++at;
+    }
+  }
+  for (int i = static_cast<int>(min(cells_total, static_cast<std::uint32_t>(row))) + tid; i < row;
+       i += kSelectThreads) {
+    dst[i] = -1;
+  }
 }
 
 // ---------------------------------------------------------------- attention
@@ -1081,28 +1166,26 @@ constexpr int kAttnWarps = 2;
 constexpr int kHalfSteps = kHeadSteps / kAttnWarps;  // 8
 constexpr std::size_t kAttnScoreBytes =
     static_cast<std::size_t>(kAttnWarps) * 32 * 8 * sizeof(float);  // 2048 B
-// XOR-swizzled kbuf/vbuf (stride = 256 halves = 512 B, 0 padding, 0 bank
-// conflicts) plus separate sbuf (2 KiB) so no extra barriers are needed inside
-// the gather loop: 2 * 16 * 256 * 2 + 2048 = 18,432 B (5 CTAs/SM on GB10).
 constexpr std::size_t kAttnShared =
     (static_cast<std::size_t>(2) * kGather * kAttnStride * sizeof(__half)) + kAttnScoreBytes;
+// 4-token packed prefill kernel (group <= 8, shares == 1): 4 warps = 2 token-pairs
+// x 2 D-halves, sharing a single 16-row cp.async gather of K and V into SMEM
+// (16 KiB K+V + 4 KiB sbuf + 1 KiB idx_cache = 21.5 KiB -> 4 CTAs/SM = 16 warps/SM)
+// with block-accelerated online 4-way sorted merge in SMEM (~2.5-3x fewer L2 reads).
+constexpr int kPrefillPackWarps = 4;
+constexpr std::size_t kPrefillPackShared =
+    (static_cast<std::size_t>(2) * kGather * kAttnStride * sizeof(__half)) +
+    (2 * kAttnScoreBytes);  // 20,480 B dynamic SMEM
 
 __device__ __forceinline__ int SwizzleCol8(int row, int col8) { return col8 ^ (row & 7); }
 
-// Two cooperating warps (64 threads) per work item: token r's KV head kh
-// (its query heads the rows of one 16-row tile) over one share of its cells.
-// Each warp owns half the head dimension (128 cols: 8 k-steps of QK^T and
-// 16 n-tiles of PV), cutting live registers from 255 to ~115 and doubling
-// warp occupancy and cp.async/MMA issue bandwidth per shared-memory tile.
-// Both warps sum the partial QK^T scores in fixed warp order (warp 0 + warp 1)
-// so online softmax and PV remain deterministic bit for bit.
 enum class QsaKvMode { kF16, kQ8_0, kFp8 };
 
 __device__ __forceinline__ std::uint32_t PackHalf2Raw(__half2_raw h) {
   return static_cast<std::uint32_t>(h.x) | (static_cast<std::uint32_t>(h.y) << 16);
 }
 
-template <QsaKvMode kMode>
+template <QsaKvMode kMode, bool kGroupLe8>
 __global__ void __launch_bounds__(64)
     QsaAttnKernel(const float* __restrict__ q, const char* __restrict__ k,
                   const char* __restrict__ v, std::int64_t kv_row_bytes, int cells,
@@ -1118,10 +1201,21 @@ __global__ void __launch_bounds__(64)
   const int lane = tid & 31;
   const int g = lane >> 2;
   const int tig = lane & 3;
-  const int item = static_cast<int>(blockIdx.x);
-  const int share = item % shares;
-  const int kh = (item / shares) % kv_heads;
-  const int r = item / (shares * kv_heads);
+  int r = 0;
+  int kh = 0;
+  int share = 0;
+  int item = 0;
+  if (shares == 1) {
+    r = static_cast<int>(blockIdx.x);
+    kh = static_cast<int>(blockIdx.y);
+    share = 0;
+    item = (r * kv_heads) + kh;
+  } else {
+    item = static_cast<int>(blockIdx.x);
+    share = item % shares;
+    kh = (item / shares) % kv_heads;
+    r = item / (shares * kv_heads);
+  }
   const int group = heads / kv_heads;
   const int gathers = row / kGather;
   const int per = (gathers + shares - 1) / shares;
@@ -1129,7 +1223,6 @@ __global__ void __launch_bounds__(64)
   const int c1 = min(gathers, c0 + per);
   const std::int32_t* list = idx + (static_cast<std::int64_t>(r) * row);
 
-  // This warp's half of the query heads, scaled, as F16 A fragments.
   const int col_base = warp * (kHead / 2);
   const float* qrow =
       q +
@@ -1138,7 +1231,7 @@ __global__ void __launch_bounds__(64)
     if (h >= group) {
       return 0U;
     }
-    const float2 x = *reinterpret_cast<const float2*>(qrow + (h * kHead) + col);
+    const float2 x = __ldg(reinterpret_cast<const float2*>(qrow + (h * kHead) + col));
     return PackHalf2(x.x * scale, x.y * scale);
   };
   std::uint32_t qa[kHalfSteps][4];
@@ -1146,9 +1239,9 @@ __global__ void __launch_bounds__(64)
   for (int kk = 0; kk < kHalfSteps; ++kk) {
     const int col = col_base + (kk * 16) + (2 * tig);
     qa[kk][0] = qpair(g, col);
-    qa[kk][1] = qpair(g + 8, col);
+    qa[kk][1] = kGroupLe8 ? 0U : qpair(g + 8, col);
     qa[kk][2] = qpair(g, col + 8);
-    qa[kk][3] = qpair(g + 8, col + 8);
+    qa[kk][3] = kGroupLe8 ? 0U : qpair(g + 8, col + 8);
   }
   constexpr int kWarpOutTiles = (kHead / 2) / 8;  // 16
   float o[kWarpOutTiles][4];
@@ -1165,7 +1258,6 @@ __global__ void __launch_bounds__(64)
   float l1 = 0.0f;
   constexpr bool kAsyncF16 = (kMode == QsaKvMode::kF16);
   const std::int64_t head_offset = static_cast<std::int64_t>(kh) * kHead;
-  // Two warps cooperatively gather 16 rows (warp 0: even rows, warp 1: odd rows).
   const auto gather = [&](int c, __half* buf, const char* base) {
     const int mine = lane < kGather ? list[(c * kGather) + lane] : -1;
 #pragma unroll
@@ -1221,14 +1313,12 @@ __global__ void __launch_bounds__(64)
   }
   for (int c = c0; c < c1; ++c) {
     const int mine = lane < kGather ? list[(c * kGather) + lane] : -1;
-    // A token's cells come first, then -1: a gather that starts with -1
-    // ends it.
     if (__shfl_sync(kFull, mine, 0) < 0) {
       break;
     }
     const bool more = c + 1 < c1 && list[(c + 1) * kGather] >= 0;
     if constexpr (kAsyncF16) {
-      CopyWait<1>();  // this gather's K (its V may still be in flight)
+      CopyWait<1>();
     }
     __syncthreads();
     float sc[2][4];
@@ -1251,12 +1341,14 @@ __global__ void __launch_bounds__(64)
     float* my_sc = sbuf + (((warp * 32) + lane) * 8);
     my_sc[0] = sc[0][0];
     my_sc[1] = sc[0][1];
-    my_sc[2] = sc[0][2];
-    my_sc[3] = sc[0][3];
     my_sc[4] = sc[1][0];
     my_sc[5] = sc[1][1];
-    my_sc[6] = sc[1][2];
-    my_sc[7] = sc[1][3];
+    if constexpr (!kGroupLe8) {
+      my_sc[2] = sc[0][2];
+      my_sc[3] = sc[0][3];
+      my_sc[6] = sc[1][2];
+      my_sc[7] = sc[1][3];
+    }
     __syncthreads();
     if (more) {
       gather(c + 1, kbuf, k);
@@ -1265,13 +1357,14 @@ __global__ void __launch_bounds__(64)
     const float* sc1 = sbuf + ((32 + lane) * 8);
     sc[0][0] = sc0[0] + sc1[0];
     sc[0][1] = sc0[1] + sc1[1];
-    sc[0][2] = sc0[2] + sc1[2];
-    sc[0][3] = sc0[3] + sc1[3];
     sc[1][0] = sc0[4] + sc1[4];
     sc[1][1] = sc0[5] + sc1[5];
-    sc[1][2] = sc0[6] + sc1[6];
-    sc[1][3] = sc0[7] + sc1[7];
-    // Cells past the token's are not attended.
+    if constexpr (!kGroupLe8) {
+      sc[0][2] = sc0[2] + sc1[2];
+      sc[0][3] = sc0[3] + sc1[3];
+      sc[1][2] = sc0[6] + sc1[6];
+      sc[1][3] = sc0[7] + sc1[7];
+    }
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
@@ -1279,11 +1372,510 @@ __global__ void __launch_bounds__(64)
         const int cell = __shfl_sync(kFull, mine, (nt * 8) + (2 * tig) + j);
         if (cell < 0 || cell >= cells) {
           sc[nt][j] = -INFINITY;
+          if constexpr (!kGroupLe8) {
+            sc[nt][2 + j] = -INFINITY;
+          }
+        }
+      }
+    }
+    float x0 = fmaxf(fmaxf(sc[0][0], sc[0][1]), fmaxf(sc[1][0], sc[1][1]));
+    x0 = fmaxf(x0, __shfl_xor_sync(kFull, x0, 1));
+    x0 = fmaxf(x0, __shfl_xor_sync(kFull, x0, 2));
+    const float n0 = fmaxf(m0, x0);
+    const float a0 = n0 == -INFINITY ? 1.0f : __expf(m0 - n0);
+    float n1 = -INFINITY;
+    float a1 = 1.0f;
+    if constexpr (!kGroupLe8) {
+      float x1 = fmaxf(fmaxf(sc[0][2], sc[0][3]), fmaxf(sc[1][2], sc[1][3]));
+      x1 = fmaxf(x1, __shfl_xor_sync(kFull, x1, 1));
+      x1 = fmaxf(x1, __shfl_xor_sync(kFull, x1, 2));
+      n1 = fmaxf(m1, x1);
+      a1 = n1 == -INFINITY ? 1.0f : __expf(m1 - n1);
+    }
+    float p[2][4];
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      p[nt][0] = n0 == -INFINITY ? 0.0f : __expf(sc[nt][0] - n0);
+      p[nt][1] = n0 == -INFINITY ? 0.0f : __expf(sc[nt][1] - n0);
+      if constexpr (!kGroupLe8) {
+        p[nt][2] = n1 == -INFINITY ? 0.0f : __expf(sc[nt][2] - n1);
+        p[nt][3] = n1 == -INFINITY ? 0.0f : __expf(sc[nt][3] - n1);
+      } else {
+        p[nt][2] = 0.0f;
+        p[nt][3] = 0.0f;
+      }
+    }
+    float s0 = (p[0][0] + p[0][1]) + (p[1][0] + p[1][1]);
+    s0 += __shfl_xor_sync(kFull, s0, 1);
+    s0 += __shfl_xor_sync(kFull, s0, 2);
+    l0 = (l0 * a0) + s0;
+    m0 = n0;
+    if constexpr (!kGroupLe8) {
+      float s1 = (p[0][2] + p[0][3]) + (p[1][2] + p[1][3]);
+      s1 += __shfl_xor_sync(kFull, s1, 1);
+      s1 += __shfl_xor_sync(kFull, s1, 2);
+      l1 = (l1 * a1) + s1;
+      m1 = n1;
+    }
+#pragma unroll
+    for (int nt = 0; nt < kWarpOutTiles; ++nt) {
+      o[nt][0] *= a0;
+      o[nt][1] *= a0;
+      if constexpr (!kGroupLe8) {
+        o[nt][2] *= a1;
+        o[nt][3] *= a1;
+      }
+    }
+    const std::uint32_t pa[4] = {PackHalf2(p[0][0], p[0][1]), PackHalf2(p[0][2], p[0][3]),
+                                 PackHalf2(p[1][0], p[1][1]), PackHalf2(p[1][2], p[1][3])};
+    if constexpr (kAsyncF16) {
+      if (more) {
+        CopyWait<1>();
+      } else {
+        CopyWait<0>();
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int np = 0; np < kHalfSteps; ++np) {
+      std::uint32_t b[4];
+      const int row_v = (lane % 8) + (((lane / 8) % 2) * 8);
+      const int col8_v = (col_base / 8) + (np * 2) + (lane / 16);
+      Ldmatrix4Trans(b, vbuf + (row_v * kAttnStride) + (SwizzleCol8(row_v, col8_v) * 8));
+      MmaF16(o[2 * np], pa, b[0], b[1]);
+      MmaF16(o[(2 * np) + 1], pa, b[2], b[3]);
+    }
+    __syncthreads();
+    if (more) {
+      gather(c + 1, vbuf, v);
+    }
+  }
+  if constexpr (kAsyncF16) {
+    CopyWait<0>();
+  }
+  ggml_cuda_pdl_lc();
+  if (shares == 1) {
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f;
+    const float i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    float* dst =
+        out + (((static_cast<std::int64_t>(r) * heads) + (static_cast<std::int64_t>(kh) * group)) *
+               kHead);
+#pragma unroll
+    for (int nt = 0; nt < kWarpOutTiles; ++nt) {
+      const int col = col_base + (nt * 8) + (2 * tig);
+      if (g < group) {
+        *reinterpret_cast<float2*>(dst + (g * kHead) + col) =
+            make_float2(o[nt][0] * i0, o[nt][1] * i0);
+      }
+      if constexpr (!kGroupLe8) {
+        if (g + 8 < group) {
+          *reinterpret_cast<float2*>(dst + ((g + 8) * kHead) + col) =
+              make_float2(o[nt][2] * i1, o[nt][3] * i1);
+        }
+      }
+    }
+    return;
+  }
+  float* part = partial + (static_cast<std::int64_t>(item) * group * (2 + kHead));
+  if (warp == 0 && tig == 0) {
+    if (g < group) {
+      part[g] = m0;
+      part[group + g] = l0;
+    }
+    if constexpr (!kGroupLe8) {
+      if (g + 8 < group) {
+        part[g + 8] = m1;
+        part[group + g + 8] = l1;
+      }
+    }
+  }
+  float* rows = part + (2 * group);
+#pragma unroll
+  for (int nt = 0; nt < kWarpOutTiles; ++nt) {
+    const int col = col_base + (nt * 8) + (2 * tig);
+    if (g < group) {
+      *reinterpret_cast<float2*>(rows + (g * kHead) + col) = make_float2(o[nt][0], o[nt][1]);
+    }
+    if constexpr (!kGroupLe8) {
+      if (g + 8 < group) {
+        *reinterpret_cast<float2*>(rows + ((g + 8) * kHead) + col) =
+            make_float2(o[nt][2], o[nt][3]);
+      }
+    }
+  }
+}
+
+// 4-token packed prefill QSA attention (group <= 8, shares == 1, t >= 4):
+// packs 2 consecutive tokens into the 16 rows of each m16n8k16 MMA tile (100% TC
+// utilization, 2x fewer MMAs) and shares a single 16-row cooperative KV gather
+// across 4 consecutive tokens via a block-accelerated online 4-way sorted merge in
+// SMEM (0 global scratch, ~2.5-3x fewer L2 KV reads). Falls back cleanly within
+// the CTA if any token's index list is unsorted (e.g. shuffled unit test fixtures).
+template <QsaKvMode kMode>
+__global__ void __launch_bounds__(128, 4)
+    QsaAttnPrefill4Kernel(const float* __restrict__ q, const char* __restrict__ k,
+                          const char* __restrict__ v, std::int64_t kv_row_bytes, int cells,
+                          const std::int32_t* __restrict__ idx, int row, float* __restrict__ out,
+                          int heads, int kv_heads, int t, float scale) {
+  ggml_cuda_pdl_sync();
+  extern __shared__ __align__(16) __half gathered[];
+  __half* kbuf = gathered;
+  __half* vbuf = gathered + (kGather * kAttnStride);
+  auto* sbuf = reinterpret_cast<float*>(vbuf + (kGather * kAttnStride));
+  constexpr int kPack = 4;
+  constexpr int kIdxChunk = 64;
+  __shared__ std::int32_t idx_cache[kPack][kIdxChunk];  // 1 KiB: coalesced SMEM staging
+  __shared__ int m_base[kPack];
+  __shared__ int m_pos[kPack];
+  __shared__ int u_tok_s;
+  __shared__ int u_pos_s;
+  __shared__ std::int32_t u_cell[2][kGather];
+  __shared__ std::uint8_t u_mask[2][kGather];
+  __shared__ int u_count[2];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;   // 0..3
+  const int pair = warp >> 1;  // 0..1
+  const int hw = warp & 1;     // 0: cols 0..127; 1: cols 128..255
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int tig = lane & 3;
+  const int r0 = static_cast<int>(blockIdx.x) * kPack;
+  const int kh = static_cast<int>(blockIdx.y);
+  const int group = heads / kv_heads;
+  const int r_lo = r0 + (2 * pair);
+  const int r_hi = r_lo + 1;
+
+  // Verify whether all active lists are strictly ascending (1 warp per token).
+  int local_sorted = 1;
+  if (r0 + warp < t) {
+    const std::int32_t* lp = idx + (static_cast<std::int64_t>(r0 + warp) * row);
+    for (int i = lane; i < row - 1; i += 32) {
+      const int a = __ldg(lp + i);
+      const int b = __ldg(lp + i + 1);
+      if (a < 0) {
+        if (b >= 0) local_sorted = 0;
+      } else if (b >= 0 && b <= a) {
+        local_sorted = 0;
+      }
+    }
+  }
+  const bool all_sorted = __syncthreads_and(local_sorted) != 0;
+
+  if (tid < kPack) {
+    m_base[tid] = 0;
+    m_pos[tid] = 0;
+    if (tid == 0) {
+      u_tok_s = 0;
+      u_pos_s = 0;
+    }
+  }
+  // Cooperative coalesced initial load of idx_cache[0..3][0..63] (1 warp per token).
+  {
+    const bool active_w = (r0 + warp) < t;
+    const std::int32_t* lp =
+        active_w ? (idx + (static_cast<std::int64_t>(r0 + warp) * row)) : nullptr;
+    const int v0 = (active_w && lane < row) ? __ldg(lp + lane) : -1;
+    const int v1 = (active_w && (lane + 32) < row) ? __ldg(lp + lane + 32) : -1;
+    idx_cache[warp][lane] = (v0 >= 0 && v0 < cells) ? v0 : INT32_MAX;
+    idx_cache[warp][lane + 32] = (v1 >= 0 && v1 < cells) ? v1 : INT32_MAX;
+  }
+
+  // Pack 2 tokens' query heads into rows 0..7 (r_lo) and 8..15 (r_hi).
+  const int col_base = hw * (kHead / 2);
+  const auto qpair = [&](int r_tok, int h, int col) -> std::uint32_t {
+    if (r_tok >= t || h >= group) {
+      return 0U;
+    }
+    const float* qrow =
+        q +
+        (((static_cast<std::int64_t>(r_tok) * heads) + (static_cast<std::int64_t>(kh) * group)) *
+         kHead);
+    const float2 x = __ldg(reinterpret_cast<const float2*>(qrow + (h * kHead) + col));
+    return PackHalf2(x.x * scale, x.y * scale);
+  };
+  std::uint32_t qa[kHalfSteps][4];
+#pragma unroll
+  for (int kk = 0; kk < kHalfSteps; ++kk) {
+    const int col = col_base + (kk * 16) + (2 * tig);
+    qa[kk][0] = qpair(r_lo, g, col);
+    qa[kk][1] = qpair(r_hi, g, col);
+    qa[kk][2] = qpair(r_lo, g, col + 8);
+    qa[kk][3] = qpair(r_hi, g, col + 8);
+  }
+
+  constexpr int kWarpOutTiles = (kHead / 2) / 8;  // 16
+  float o[kWarpOutTiles][4];
+#pragma unroll
+  for (int nt = 0; nt < kWarpOutTiles; ++nt) {
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      o[nt][e] = 0.0f;
+    }
+  }
+  float m0 = -INFINITY;
+  float m1 = -INFINITY;
+  float l0 = 0.0f;
+  float l1 = 0.0f;
+
+  constexpr bool kAsyncF16 = (kMode == QsaKvMode::kF16);
+  const std::int64_t head_offset = static_cast<std::int64_t>(kh) * kHead;
+
+  // Cooperatively refill idx_cache[warp] whenever m_pos[warp] >= kIdxChunk - kGather - 4 (44).
+  const auto maybe_refill_idx = [&]() {
+    if (!all_sorted) return;
+    const int pos = m_pos[warp];
+    if (pos >= kIdxChunk - kGather - 4) {
+      const int new_base = m_base[warp] + pos;
+      const bool active_w = (r0 + warp) < t;
+      const std::int32_t* lp =
+          active_w ? (idx + (static_cast<std::int64_t>(r0 + warp) * row)) : nullptr;
+      const int v0 = (active_w && (new_base + lane) < row) ? __ldg(lp + new_base + lane) : -1;
+      const int v1 =
+          (active_w && (new_base + lane + 32) < row) ? __ldg(lp + new_base + lane + 32) : -1;
+      idx_cache[warp][lane] = (v0 >= 0 && v0 < cells) ? v0 : INT32_MAX;
+      idx_cache[warp][lane + 32] = (v1 >= 0 && v1 < cells) ? v1 : INT32_MAX;
+      if (lane == 0) {
+        m_base[warp] = new_base;
+        m_pos[warp] = 0;
+      }
+    }
+  };
+
+  // Pure-SMEM block-accelerated 4-way sorted merge by tid == 0 (0 global loads!).
+  const auto fill_union_tile = [&](int bidx) {
+    if (tid != 0) return;
+    int cnt = 0;
+    if (all_sorted) {
+      int p0 = m_pos[0], p1 = m_pos[1], p2 = m_pos[2], p3 = m_pos[3];
+      int c0 = idx_cache[0][p0], c1 = idx_cache[1][p1], c2 = idx_cache[2][p2],
+          c3 = idx_cache[3][p3];
+      int i = 0;
+      while (i < kGather) {
+        const int mn = min(min(c0, c1), min(c2, c3));
+        if (mn == INT32_MAX) {
+          for (; i < kGather; ++i) {
+            u_cell[bidx][i] = -1;
+            u_mask[bidx][i] = 0U;
+          }
+          break;
+        }
+        std::uint8_t mask = 0U;
+        bool block4_ok = ((mn & 3) == 0) && (i + 4 <= kGather);
+        if (c0 == mn) {
+          mask |= 1U;
+          if (block4_ok && idx_cache[0][p0 + 3] != mn + 3) block4_ok = false;
+        } else if (c0 < mn + 4) {
+          block4_ok = false;
+        }
+        if (c1 == mn) {
+          mask |= 2U;
+          if (block4_ok && idx_cache[1][p1 + 3] != mn + 3) block4_ok = false;
+        } else if (c1 < mn + 4) {
+          block4_ok = false;
+        }
+        if (c2 == mn) {
+          mask |= 4U;
+          if (block4_ok && idx_cache[2][p2 + 3] != mn + 3) block4_ok = false;
+        } else if (c2 < mn + 4) {
+          block4_ok = false;
+        }
+        if (c3 == mn) {
+          mask |= 8U;
+          if (block4_ok && idx_cache[3][p3 + 3] != mn + 3) block4_ok = false;
+        } else if (c3 < mn + 4) {
+          block4_ok = false;
+        }
+        if (block4_ok) {
+          if (mask & 1U) { p0 += 4; c0 = idx_cache[0][p0]; }
+          if (mask & 2U) { p1 += 4; c1 = idx_cache[1][p1]; }
+          if (mask & 4U) { p2 += 4; c2 = idx_cache[2][p2]; }
+          if (mask & 8U) { p3 += 4; c3 = idx_cache[3][p3]; }
+          u_cell[bidx][i + 0] = mn;
+          u_cell[bidx][i + 1] = mn + 1;
+          u_cell[bidx][i + 2] = mn + 2;
+          u_cell[bidx][i + 3] = mn + 3;
+          u_mask[bidx][i + 0] = mask;
+          u_mask[bidx][i + 1] = mask;
+          u_mask[bidx][i + 2] = mask;
+          u_mask[bidx][i + 3] = mask;
+          i += 4;
+          cnt += 4;
+        } else {
+          if (mask & 1U) { ++p0; c0 = idx_cache[0][p0]; }
+          if (mask & 2U) { ++p1; c1 = idx_cache[1][p1]; }
+          if (mask & 4U) { ++p2; c2 = idx_cache[2][p2]; }
+          if (mask & 8U) { ++p3; c3 = idx_cache[3][p3]; }
+          u_cell[bidx][i] = mn;
+          u_mask[bidx][i] = mask;
+          ++i;
+          ++cnt;
+        }
+      }
+      m_pos[0] = p0;
+      m_pos[1] = p1;
+      m_pos[2] = p2;
+      m_pos[3] = p3;
+    } else {
+      int u_tok = u_tok_s;
+      int u_pos = u_pos_s;
+      for (int i = 0; i < kGather; ++i) {
+        int found = -1;
+        std::uint8_t mask = 0U;
+        while (u_tok < kPack) {
+          if (r0 + u_tok >= t || u_pos >= row) {
+            ++u_tok;
+            u_pos = 0;
+            continue;
+          }
+          const int cval = idx[(static_cast<std::int64_t>(r0 + u_tok) * row) + u_pos++];
+          if (cval < 0) {
+            ++u_tok;
+            u_pos = 0;
+            continue;
+          }
+          if (cval < cells) {
+            found = cval;
+            mask = static_cast<std::uint8_t>(1U << u_tok);
+            break;
+          }
+        }
+        u_cell[bidx][i] = found;
+        u_mask[bidx][i] = mask;
+        if (found >= 0) ++cnt;
+      }
+      u_tok_s = u_tok;
+      u_pos_s = u_pos;
+    }
+    u_count[bidx] = cnt;
+  };
+
+  const auto gather_tile = [&](int bidx, __half* buf, const char* base) {
+#pragma unroll
+    for (int i = warp; i < kGather; i += kPrefillPackWarps) {
+      const int cell = u_cell[bidx][i];
+      const bool valid = cell >= 0 && cell < cells;
+      if constexpr (kMode == QsaKvMode::kQ8_0) {
+        uint4 packed{0, 0, 0, 0};
+        if (valid) {
+          const auto* b = reinterpret_cast<const block_q8_0*>(
+                              base + (static_cast<std::int64_t>(cell) * kv_row_bytes)) +
+                          (kh * (kHead / 32)) + (lane / 4);
+          const float d = __half2float(b->d);
+          const int8_t* qs = b->qs + ((lane % 4) * 8);
+          packed.x = PackHalf2(static_cast<float>(qs[0]) * d, static_cast<float>(qs[1]) * d);
+          packed.y = PackHalf2(static_cast<float>(qs[2]) * d, static_cast<float>(qs[3]) * d);
+          packed.z = PackHalf2(static_cast<float>(qs[4]) * d, static_cast<float>(qs[5]) * d);
+          packed.w = PackHalf2(static_cast<float>(qs[6]) * d, static_cast<float>(qs[7]) * d);
+        }
+        *reinterpret_cast<uint4*>(buf + (i * kAttnStride) + (SwizzleCol8(i, lane) * 8)) = packed;
+      } else if constexpr (kMode == QsaKvMode::kFp8) {
+        uint4 packed{0, 0, 0, 0};
+        if (valid) {
+          const uint2 raw = *reinterpret_cast<const uint2*>(
+              base + (static_cast<std::int64_t>(cell) * kv_row_bytes) + head_offset + (lane * 8));
+          packed.x = PackHalf2Raw(
+              __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(raw.x), __NV_E4M3));
+          packed.y = PackHalf2Raw(
+              __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(raw.x >> 16), __NV_E4M3));
+          packed.z = PackHalf2Raw(
+              __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(raw.y), __NV_E4M3));
+          packed.w = PackHalf2Raw(
+              __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(raw.y >> 16), __NV_E4M3));
+        }
+        *reinterpret_cast<uint4*>(buf + (i * kAttnStride) + (SwizzleCol8(i, lane) * 8)) = packed;
+      } else {
+        const auto* base_f16 = reinterpret_cast<const __half*>(base);
+        CopyAsync16(buf + (i * kAttnStride) + (SwizzleCol8(i, lane) * 8),
+                    valid ? reinterpret_cast<const __half*>(
+                                base + (static_cast<std::int64_t>(cell) * kv_row_bytes)) +
+                                head_offset + (lane * 8)
+                          : base_f16,
+                    valid);
+      }
+    }
+    if constexpr (kAsyncF16) {
+      CopyCommit();
+    }
+  };
+
+  int cur_buf = 0;
+  __syncthreads();  // initial idx_cache + m_pos ready
+  fill_union_tile(0);
+  __syncthreads();
+  if (u_count[0] > 0) {
+    gather_tile(0, kbuf, k);
+    gather_tile(0, vbuf, v);
+  }
+
+  const int lo_bit = 2 * pair;
+  const int hi_bit = lo_bit + 1;
+
+  while (u_count[cur_buf] > 0) {
+    const int nxt_buf = cur_buf ^ 1;
+    maybe_refill_idx();
+    if constexpr (kAsyncF16) {
+      CopyWait<1>();  // this tile's K (its V may still be in flight)
+    }
+    __syncthreads();
+    fill_union_tile(nxt_buf);
+    const int mine_mask = lane < kGather ? static_cast<int>(u_mask[cur_buf][lane]) : 0;
+
+    float sc[2][4];
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        sc[nt][e] = 0.0f;
+      }
+    }
+#pragma unroll
+    for (int kk = 0; kk < kHalfSteps; ++kk) {
+      std::uint32_t b[4];
+      const int row_k = (lane % 8) + ((lane / 16) * 8);
+      const int col8_k = (col_base / 8) + (kk * 2) + ((lane / 8) % 2);
+      Ldmatrix4(b, kbuf + (row_k * kAttnStride) + (SwizzleCol8(row_k, col8_k) * 8));
+      MmaF16(sc[0], qa[kk], b[0], b[1]);
+      MmaF16(sc[1], qa[kk], b[2], b[3]);
+    }
+    float* p_sbuf = sbuf + (static_cast<std::size_t>(pair) * kAttnWarps * 32 * 8);
+    float* my_sc = p_sbuf + (((hw * 32) + lane) * 8);
+    my_sc[0] = sc[0][0];
+    my_sc[1] = sc[0][1];
+    my_sc[2] = sc[0][2];
+    my_sc[3] = sc[0][3];
+    my_sc[4] = sc[1][0];
+    my_sc[5] = sc[1][1];
+    my_sc[6] = sc[1][2];
+    my_sc[7] = sc[1][3];
+    __syncthreads();
+    const bool more = u_count[nxt_buf] > 0;
+    if (more) {
+      gather_tile(nxt_buf, kbuf, k);
+    }
+    const float* sc0 = p_sbuf + (lane * 8);
+    const float* sc1 = p_sbuf + ((32 + lane) * 8);
+    sc[0][0] = sc0[0] + sc1[0];
+    sc[0][1] = sc0[1] + sc1[1];
+    sc[0][2] = sc0[2] + sc1[2];
+    sc[0][3] = sc0[3] + sc1[3];
+    sc[1][0] = sc0[4] + sc1[4];
+    sc[1][1] = sc0[5] + sc1[5];
+    sc[1][2] = sc0[6] + sc1[6];
+    sc[1][3] = sc0[7] + sc1[7];
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int um = __shfl_sync(kFull, mine_mask, (nt * 8) + (2 * tig) + j);
+        if (((um >> lo_bit) & 1) == 0) {
+          sc[nt][j] = -INFINITY;
+        }
+        if (((um >> hi_bit) & 1) == 0) {
           sc[nt][2 + j] = -INFINITY;
         }
       }
     }
-    // The online softmax of rows g (sc[.][0..1]) and g + 8 (sc[.][2..3]).
     float x0 = fmaxf(fmaxf(sc[0][0], sc[0][1]), fmaxf(sc[1][0], sc[1][1]));
     float x1 = fmaxf(fmaxf(sc[0][2], sc[0][3]), fmaxf(sc[1][2], sc[1][3]));
     x0 = fmaxf(x0, __shfl_xor_sync(kFull, x0, 1));
@@ -1323,7 +1915,7 @@ __global__ void __launch_bounds__(64)
                                  PackHalf2(p[1][0], p[1][1]), PackHalf2(p[1][2], p[1][3])};
     if constexpr (kAsyncF16) {
       if (more) {
-        CopyWait<1>();  // this gather's V (the next K may still be in flight)
+        CopyWait<1>();
       } else {
         CopyWait<0>();
       }
@@ -1340,54 +1932,39 @@ __global__ void __launch_bounds__(64)
     }
     __syncthreads();
     if (more) {
-      gather(c + 1, vbuf, v);
+      gather_tile(nxt_buf, vbuf, v);
     }
+    cur_buf = nxt_buf;
   }
   if constexpr (kAsyncF16) {
     CopyWait<0>();
   }
   ggml_cuda_pdl_lc();
-  if (shares == 1) {
-    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f;
-    const float i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
-    float* dst =
-        out + (((static_cast<std::int64_t>(r) * heads) + (static_cast<std::int64_t>(kh) * group)) *
-               kHead);
+
+  const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f;
+  const float i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+  if (r_lo < t && g < group) {
+    float* dst_lo =
+        out +
+        (((static_cast<std::int64_t>(r_lo) * heads) + (static_cast<std::int64_t>(kh) * group)) *
+         kHead);
 #pragma unroll
     for (int nt = 0; nt < kWarpOutTiles; ++nt) {
       const int col = col_base + (nt * 8) + (2 * tig);
-      if (g < group) {
-        *reinterpret_cast<float2*>(dst + (g * kHead) + col) =
-            make_float2(o[nt][0] * i0, o[nt][1] * i0);
-      }
-      if (g + 8 < group) {
-        *reinterpret_cast<float2*>(dst + ((g + 8) * kHead) + col) =
-            make_float2(o[nt][2] * i1, o[nt][3] * i1);
-      }
-    }
-    return;
-  }
-  // The share's partial result: each head's max and sum, then its output.
-  float* part = partial + (static_cast<std::int64_t>(item) * group * (2 + kHead));
-  if (warp == 0 && tig == 0) {
-    if (g < group) {
-      part[g] = m0;
-      part[group + g] = l0;
-    }
-    if (g + 8 < group) {
-      part[g + 8] = m1;
-      part[group + g + 8] = l1;
+      *reinterpret_cast<float2*>(dst_lo + (g * kHead) + col) =
+          make_float2(o[nt][0] * i0, o[nt][1] * i0);
     }
   }
-  float* rows = part + (2 * group);
+  if (r_hi < t && g < group) {
+    float* dst_hi =
+        out +
+        (((static_cast<std::int64_t>(r_hi) * heads) + (static_cast<std::int64_t>(kh) * group)) *
+         kHead);
 #pragma unroll
-  for (int nt = 0; nt < kWarpOutTiles; ++nt) {
-    const int col = col_base + (nt * 8) + (2 * tig);
-    if (g < group) {
-      *reinterpret_cast<float2*>(rows + (g * kHead) + col) = make_float2(o[nt][0], o[nt][1]);
-    }
-    if (g + 8 < group) {
-      *reinterpret_cast<float2*>(rows + ((g + 8) * kHead) + col) = make_float2(o[nt][2], o[nt][3]);
+    for (int nt = 0; nt < kWarpOutTiles; ++nt) {
+      const int col = col_base + (nt * 8) + (2 * tig);
+      *reinterpret_cast<float2*>(dst_hi + (g * kHead) + col) =
+          make_float2(o[nt][2] * i1, o[nt][3] * i1);
     }
   }
 }
@@ -2050,20 +2627,6 @@ std::expected<void, KernelFailure> RunQsaTopK(LaunchContext& launch, ggml_tensor
   if (auto checked = CheckQsaTopK(node); !checked) {
     return checked;
   }
-  // The second selection's shared memory is past the default 48 KiB.
-  static PerDeviceOnce raised;
-  cudaError_t merge_shared = cudaSuccess;
-  if (!raised.Ensure(launch.device(), [&merge_shared] {
-        merge_shared =
-            cudaFuncSetAttribute(QsaSelectMergeKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(kMergeShared));
-        if (merge_shared == cudaSuccess) return true;
-        (void)cudaGetLastError();
-        return false;
-      })) {
-    return Refused(std::string("the selection's shared memory: ") +
-                   cudaGetErrorString(merge_shared));
-  }
   const std::uint64_t scratch = PlanQsaTopK(node);
   return launch.Run(base::Bytes(scratch), [node, scratch](ggml_backend_cuda_context& context) {
     const int n_blocks = LlmpOpInt(node, 0);
@@ -2125,16 +2688,16 @@ std::expected<void, KernelFailure> RunQsaTopK(LaunchContext& launch, ggml_tensor
                                           static_cast<int>(layout.d),
                                           static_cast<int>(layout.heads), ratio);
       } else {
-        // Enough blocks for every multiprocessor twice: the tokens split
-        // when the blocks are few.
         const unsigned columns = Blocks(n_blocks, kScoreBlocks);
         const unsigned groups =
             std::max(1U, std::min(Blocks(t, kScoreTokens), Blocks(192, static_cast<int>(columns))));
         const int per =
             static_cast<int>(Blocks(Blocks(t, static_cast<int>(groups)), kScoreTokens)) *
             kScoreTokens;
-        QsaScoreMmaKernel<<<dim3(columns, Blocks(t, per)), 128, kScoreShared, stream>>>(
-            query, blocks, positions, keys, n_blocks, t, ratio, per);
+        const ggml_cuda_kernel_launch_params mma_params(
+            dim3(columns, Blocks(t, per)), dim3(128), kScoreShared, stream);
+        ggml_cuda_kernel_launch(QsaScoreMmaKernel, mma_params, query, blocks, positions, keys,
+                                n_blocks, t, ratio, per);
       }
     }
     if (tiles == 1) {
@@ -2149,15 +2712,11 @@ std::expected<void, KernelFailure> RunQsaTopK(LaunchContext& launch, ggml_tensor
       }
       return;
     }
-    const ggml_cuda_kernel_launch_params sel_params(
-        dim3(static_cast<unsigned>(tiles), static_cast<unsigned>(t)), dim3(kSelectThreads), 0,
-        stream);
-    ggml_cuda_kernel_launch(QsaSelectTileKernel<false>, sel_params, keys, positions, out, pairs,
-                            counts, n_blocks, width, ratio, row, candidates);
-    const ggml_cuda_kernel_launch_params merge_params(dim3(static_cast<unsigned>(t)),
-                                                      dim3(kSelectThreads), kMergeShared, stream);
-    ggml_cuda_kernel_launch(QsaSelectMergeKernel, merge_params, pairs, counts, positions, out,
-                            tiles, width, ratio, row, candidates);
+    // Multi-tile / long-context (64K-1M+): single-CTA streaming SMEM radix select.
+    const ggml_cuda_kernel_launch_params stream_params(dim3(static_cast<unsigned>(t)),
+                                                       dim3(kSelectThreads), 0, stream);
+    ggml_cuda_kernel_launch(QsaSelectStreamKernel, stream_params, keys, positions, out, n_blocks,
+                            width, ratio, row);
   });
 }
 
@@ -2245,32 +2804,63 @@ std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor
           ggml_cuda_kernel_launch(QsaAttnCombineKernel, comb_params, verify_partial, out, heads,
                                   kv_heads, verify_shares);
         }
-      } else {
-        const std::int64_t items = static_cast<std::int64_t>(t) * kv_heads * shares;
-        const ggml_cuda_kernel_launch_params attn_params(dim3(static_cast<unsigned>(items)),
-                                                         dim3(kAttnWarps * 32), kAttnShared,
-                                                         context.stream());
+      } else if (shares == 1 && (heads / kv_heads) <= 8 && t >= 4) {
+        const dim3 grid(static_cast<unsigned>((t + 3) / 4), static_cast<unsigned>(kv_heads));
+        const ggml_cuda_kernel_launch_params pack_params(
+            grid, dim3(kPrefillPackWarps * 32), kPrefillPackShared, context.stream());
         if (k->type == GGML_TYPE_Q8_0) {
           ggml_cuda_kernel_launch(
-              QsaAttnKernel<QsaKvMode::kQ8_0>, attn_params,
+              QsaAttnPrefill4Kernel<QsaKvMode::kQ8_0>, pack_params,
               static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
               static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
-              static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
-              out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4));
+              static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data),
+              row, out, heads, kv_heads, t, LlmpOpFloat(node, 4));
         } else if (k->type == GGML_TYPE_I8) {
           ggml_cuda_kernel_launch(
-              QsaAttnKernel<QsaKvMode::kFp8>, attn_params,
+              QsaAttnPrefill4Kernel<QsaKvMode::kFp8>, pack_params,
               static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
               static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
-              static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
-              out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4));
+              static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data),
+              row, out, heads, kv_heads, t, LlmpOpFloat(node, 4));
         } else {
           ggml_cuda_kernel_launch(
-              QsaAttnKernel<QsaKvMode::kF16>, attn_params,
+              QsaAttnPrefill4Kernel<QsaKvMode::kF16>, pack_params,
               static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
               static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
-              static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
-              out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4));
+              static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data),
+              row, out, heads, kv_heads, t, LlmpOpFloat(node, 4));
+        }
+      } else {
+        const dim3 grid = shares == 1
+                              ? dim3(static_cast<unsigned>(t), static_cast<unsigned>(kv_heads))
+                              : dim3(static_cast<unsigned>(static_cast<std::int64_t>(t) * kv_heads *
+                                                           shares));
+        const bool group_le8 = (heads / kv_heads) <= 8;
+        const ggml_cuda_kernel_launch_params attn_params(grid, dim3(kAttnWarps * 32), kAttnShared,
+                                                         context.stream());
+        const auto launch_attn = [&]<QsaKvMode kMode>() {
+          if (group_le8) {
+            ggml_cuda_kernel_launch(
+                QsaAttnKernel<kMode, true>, attn_params,
+                static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
+                static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
+                static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data),
+                row, out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4));
+          } else {
+            ggml_cuda_kernel_launch(
+                QsaAttnKernel<kMode, false>, attn_params,
+                static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
+                static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
+                static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data),
+                row, out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4));
+          }
+        };
+        if (k->type == GGML_TYPE_Q8_0) {
+          launch_attn.template operator()<QsaKvMode::kQ8_0>();
+        } else if (k->type == GGML_TYPE_I8) {
+          launch_attn.template operator()<QsaKvMode::kFp8>();
+        } else {
+          launch_attn.template operator()<QsaKvMode::kF16>();
         }
         if (shares > 1) {
           const ggml_cuda_kernel_launch_params comb_params(dim3(static_cast<unsigned>(t * heads)),

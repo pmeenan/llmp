@@ -1645,11 +1645,17 @@ TEST_F(KvQuantTest, QsaAttnFp8MatchesReference) {
     std::int64_t kept;  // finite selected cells per row (<= row_stride)
     std::int64_t row_stride;
   };
-  const std::array<Case, 3> cases = {{
+  const std::array<Case, 6> cases = {{
       // Legacy MMA path (d == 256, heads/kv_heads <= 16), decode t=1 with split-K shares > 1.
       {.d = 256, .heads = 16, .kv_heads = 2, .cells = 1024, .rows = 1, .kept = 240, .row_stride = 256},
       // Legacy MMA path, multi-row t=4 with partial gather and -1 sentinels.
       {.d = 256, .heads = 8, .kv_heads = 2, .cells = 512, .rows = 4, .kept = 73, .row_stride = 96},
+      // Prefill t=96 (shares == 1, L2-grouped grid), kGroupLe8 == true, non-32-aligned row_stride.
+      {.d = 256, .heads = 16, .kv_heads = 2, .cells = 512, .rows = 96, .kept = 113, .row_stride = 144},
+      // Prefill t=67 (t % 4 == 3 tail CTA, sorted 4-way merge + refill), group == 4.
+      {.d = 256, .heads = 8, .kv_heads = 2, .cells = 512, .rows = 67, .kept = 96, .row_stride = 112},
+      // Prefill t=96 (shares == 1, L2-grouped grid), kGroupLe8 == false (group == 12).
+      {.d = 256, .heads = 24, .kv_heads = 2, .cells = 512, .rows = 96, .kept = 105, .row_stride = 112},
       // Generic path (d == 128).
       {.d = 128, .heads = 8, .kv_heads = 2, .cells = 512, .rows = 2, .kept = 55, .row_stride = 64},
   }};
@@ -1697,6 +1703,9 @@ TEST_F(KvQuantTest, QsaAttnFp8MatchesReference) {
       std::vector<std::int32_t> perm(N(tc.cells));
       for (std::int64_t i = 0; i < tc.cells; ++i) perm[N(i)] = static_cast<std::int32_t>(i);
       std::shuffle(perm.begin(), perm.end(), rng);
+      if (ci == 3) {
+        std::sort(perm.begin(), perm.begin() + static_cast<std::ptrdiff_t>(tc.kept));
+      }
       for (std::int64_t i = 0; i < tc.kept; ++i) {
         idx_vals[N(r * tc.row_stride + i)] = perm[N(i)];
       }
