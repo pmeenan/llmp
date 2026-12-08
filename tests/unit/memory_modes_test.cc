@@ -27,6 +27,7 @@
 #include "config/node_config.h"
 #include "engine/execution_contract.h"
 #include "engine/paged_node.h"
+#include "engine/ple_rows.h"
 #include "providers/device_runtime.h"
 #include "providers/fake/fake_device_memory.h"
 #include "providers/fake/fake_device_runtime.h"
@@ -1569,6 +1570,40 @@ TEST(MemoryPolicy, ADiscreteDevicesBudgetIsSizedFromItsFreeMemory) {
                                 .extent = kExtent})
                 .value_or(0),
             std::uint64_t{2} << 30U);
+}
+
+TEST(MemoryPolicy, StartupBudgetCapUsesDiscreteVramAndPreservesUnifiedHostCap) {
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  constexpr std::uint64_t kHostCap = 56ULL * kGiB;
+  // 16 GiB discrete GPU (e.g. RTX 4080 Super) with ~15.54 GiB free VRAM and 64 GiB host RAM.
+  constexpr std::uint64_t kDiscreteFree = (15ULL * kGiB) + (553ULL << 20U);
+
+  // Unified memory (e.g. GB10 Spark): keeps host cap unchanged.
+  EXPECT_EQ(rt::StartupBudgetCap(kHostCap, /*unified=*/true, kDiscreteFree), kHostCap);
+  EXPECT_EQ(rt::StartupBudgetCap(kHostCap, /*unified=*/false, std::nullopt), kHostCap);
+
+  // Discrete GPU: caps to whole-extent (device_free - kDeviceUncountedMargin).
+  const std::uint64_t discrete_cap =
+      rt::StartupBudgetCap(kHostCap, /*unified=*/false, kDiscreteFree);
+  const std::uint64_t expected_cap =
+      ((kDiscreteFree - rt::kDeviceUncountedMargin) / kExtent) * kExtent;
+  EXPECT_EQ(discrete_cap, expected_cap);
+  EXPECT_LT(discrete_cap, 15ULL * kGiB);
+
+  // A model with 11.5 GiB base weights + 20.8 GiB PLE table would wrongly fit
+  // under host_cap (56 GiB), but auto-pages PLE under discrete_cap (~14.54 GiB).
+  constexpr std::uint64_t kTotalWeights = (32ULL * kGiB) + (307ULL << 20U);
+  constexpr std::uint64_t kStateBytes = 1ULL * kGiB;
+  constexpr std::uint64_t kHeadroom = 2ULL * kGiB;
+  EXPECT_TRUE(llmp::engine::RowTableFitsResident(kTotalWeights, kStateBytes, kHostCap, kHeadroom));
+  EXPECT_FALSE(
+      llmp::engine::RowTableFitsResident(kTotalWeights, kStateBytes, discrete_cap, kHeadroom));
+
+  // Explicit smaller host/budget cap is preserved on discrete GPUs too.
+  EXPECT_EQ(rt::StartupBudgetCap(10ULL * kGiB, /*unified=*/false, kDiscreteFree), 10ULL * kGiB);
+
+  // Free VRAM at or below kDeviceUncountedMargin yields 0.
+  EXPECT_EQ(rt::StartupBudgetCap(kHostCap, /*unified=*/false, rt::kDeviceUncountedMargin), 0U);
 }
 
 TEST(PressureTrimModes, ObserveAndHysteresisRecovery) {

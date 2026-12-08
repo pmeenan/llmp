@@ -711,6 +711,26 @@ Status Server::Start(bool snapshot) {
     const auto facts = providers::QueryDeviceFacts(node_.device_ordinal());
     unified_ = !facts || facts->unified;
     policy_ = ChooseMemoryPolicy(config_.memory, unified_);
+    if (!unified_ && AutomaticStartup() && startup_cap_ != 0) {
+      if (const auto info = providers::QueryDeviceMemory(); info) {
+        const auto capped =
+            StartupBudgetCap(startup_cap_, unified_, info->free, kDeviceUncountedMargin, kExtent);
+        const auto held = node_.catalog().OccupancyOf(node_.domain()).Total().value();
+        if (capped == 0 || held > capped) {
+          return Error(
+              "startup needs discrete device memory past the uncounted margin and startup "
+              "allowance");
+        }
+        if (capped != startup_cap_) {
+          Log(std::format("discrete device: automatic startup cap {:.2f} GiB -> {:.2f} GiB "
+                          "({:.2f} GiB free VRAM)",
+                          static_cast<double>(startup_cap_) / (1ULL << 30U),
+                          static_cast<double>(capped) / (1ULL << 30U),
+                          static_cast<double>(info->free) / (1ULL << 30U)));
+          startup_cap_ = capped;
+        }
+      }
+    }
     Log(std::format("memory: {} mode ({}; {} device memory)", policy_.name(),
                     policy_.configured ? "configured" : "the device's default",
                     unified_ ? "unified" : "discrete"));

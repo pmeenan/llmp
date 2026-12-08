@@ -16,6 +16,7 @@
 // prepared, giving the same state as one unchunked run.
 
 #include "engine/model_runner.h"
+#include "engine/step_transaction.h"
 
 #include <gtest/gtest.h>
 
@@ -3885,6 +3886,65 @@ TEST_F(RowTableStallTest, ARecoverysFenceHarvestsLandedReadsAndTheNextStepServes
   auto served = Step(0);
   ASSERT_TRUE(served) << served.error().what;
   EXPECT_FALSE(storage_->mixed);
+}
+
+TEST_F(RowTableStallTest, OverlappedPlePrefetchMatchesSyncAndHandlesCancellation) {
+  const std::vector<std::int32_t> tokens{1, 2, 3, 4, 5, 6, 7, 8};
+  const auto run_chunk = [&](std::uint8_t slot, std::uint32_t past) {
+    const std::array work{en::SegmentWork{
+        .tokens = std::span(tokens).subspan(past, 4), .bytes = {}, .history = tokens}};
+    return runner_->RunStep({.shape = Shape(pl::Phase::kDecode, {Seg(slot, past, 4, 4)}),
+                             .work = work,
+                             .step_bytes = {},
+                             .advance = true,
+                             .ahead = {}});
+  };
+  const auto expect_same_payload = [](const en::StepReport& got, const en::StepReport& want) {
+    const auto got_rows = Rows(got.outputs[0]);
+    const auto want_rows = Rows(want.outputs[0]);
+    ASSERT_EQ(got_rows.size(), want_rows.size());
+    for (std::size_t i = 0; i < got_rows.size(); ++i) {
+      EXPECT_EQ(got_rows[i].token, want_rows[i].token);
+      EXPECT_EQ(got_rows[i].cells, want_rows[i].cells);
+      EXPECT_EQ(got_rows[i].hash, want_rows[i].hash);
+    }
+  };
+
+  // Synchronous baseline on slot 0 (chunks 0 and 1, no prefetch).
+  auto sync0 = run_chunk(0, 0);
+  ASSERT_TRUE(sync0) << sync0.error().what;
+  auto sync1 = run_chunk(0, 4);
+  ASSERT_TRUE(sync1) << sync1.error().what;
+
+  // Overlapped path on slot 1: start Chunk 0 prefetch early, schedule Chunk 1
+  // prefetch to run inside Chunk 0's `meanwhile` overlap window.
+  en::StepTransaction::StartUpcomingPlePrefetch(*runner_, 0, tokens, 0, 4);
+  const auto submitted_after_start = storage_->submitted;
+  EXPECT_GT(submitted_after_start, 0U);
+
+  en::StepTransaction::ScheduleUpcomingPlePrefetch(*runner_, 0, tokens, 4, 4);
+  auto ov0 = run_chunk(1, 0);
+  en::StepTransaction::ClearUpcomingPlePrefetch(*runner_);
+  ASSERT_TRUE(ov0) << ov0.error().what;
+  expect_same_payload(*ov0, *sync0);
+
+  const auto submitted_before_chunk1 = storage_->submitted;
+  auto ov1 = run_chunk(1, 4);
+  ASSERT_TRUE(ov1) << ov1.error().what;
+  expect_same_payload(*ov1, *sync1);
+  // Chunk 1 should have been served from the prefetched landing with no new reads.
+  EXPECT_EQ(storage_->submitted, submitted_before_chunk1);
+
+  // Cancellation safety: scheduling and clearing before a step leaves no
+  // dangling reference and the next step succeeds cleanly on slot 2.
+  {
+    std::vector<std::int32_t> ephemeral{9, 10, 11, 12, 13, 14, 15, 16};
+    en::StepTransaction::ScheduleUpcomingPlePrefetch(*runner_, 0, ephemeral, 4, 4);
+    en::StepTransaction::ClearUpcomingPlePrefetch(*runner_);
+  }
+  auto after_cancel = run_chunk(2, 0);
+  ASSERT_TRUE(after_cancel) << after_cancel.error().what;
+  expect_same_payload(*after_cancel, *sync0);
 }
 
 // A row table's read-ahead outlives the step that planned its reads when

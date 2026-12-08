@@ -45,6 +45,7 @@
 #include "runtime/runtime_tuning_store.h"
 #include "runtime/llm_policy.h"
 #include "runtime/memory_guard.h"
+#include "runtime/memory_policy.h"
 #include "runtime/model_settings.h"
 #include "runtime/prefill.h"
 #include "runtime/serving.h"
@@ -1229,6 +1230,13 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
           } else if (const auto avail = platform::AvailableMemoryBytes(); avail && *avail > 0) {
             const std::uint64_t gross = AddSat(fixed_bytes, *avail);
             avail_budget = gross > kUncountedMargin ? gross - kUncountedMargin : 0;
+            if (const auto facts = providers::QueryDeviceFacts(node.device_ordinal());
+                facts && !facts->unified) {
+              if (const auto info = providers::QueryDeviceMemory(); info) {
+                avail_budget = StartupBudgetCap(avail_budget, /*unified=*/false, info->free,
+                                                kDeviceUncountedMargin, kExtent);
+              }
+            }
           }
         }
         const auto sum_art_bytes = [](const ja::Artifact& art) -> std::uint64_t {
@@ -1487,6 +1495,13 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         // back before subtracting kUncountedMargin to avoid double-counting.
         const std::uint64_t gross = AddSat(fixed_catalog_bytes, *avail);
         resident_budget = gross > kUncountedMargin ? gross - kUncountedMargin : 0;
+        if (const auto facts = providers::QueryDeviceFacts(node.device_ordinal());
+            facts && !facts->unified) {
+          if (const auto info = providers::QueryDeviceMemory(); info) {
+            resident_budget = StartupBudgetCap(resident_budget, /*unified=*/false, info->free,
+                                               kDeviceUncountedMargin, kExtent);
+          }
+        }
       }
     }
     std::uint64_t total_state_bytes = 0;

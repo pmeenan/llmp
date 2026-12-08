@@ -1056,6 +1056,8 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     bool step_used_cache = false;
     bool step_from_prefetch = false;
     bool pending_cache_insert = false;
+    bool pending_prefetch_warm = false;
+    std::uint64_t pending_warm_landing_offset = 0;
     std::uint64_t* sources = nullptr;
     std::uint32_t* count = nullptr;
     std::unique_ptr<providers::Storage> storage;
@@ -1078,6 +1080,14 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     }
   };
   std::vector<std::unique_ptr<RowTableState>> row_tables_;
+  struct DeferredPlePrefetch {
+    std::uint16_t stage = 0;
+    std::span<const std::int32_t> tokens;
+    std::size_t current_end = 0;
+    std::size_t upcoming_rows = 0;
+    bool active = false;
+  };
+  DeferredPlePrefetch deferred_ple_prefetch_;
   // Every slot's carried features (by slot, then stage: carry_offset_ and
   // carry_bytes_ by stage, carry_stride_ a slot) and the rows each holds.
   Mapped carry_;

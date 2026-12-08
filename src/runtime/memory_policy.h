@@ -67,6 +67,17 @@ std::optional<std::uint64_t> BudgetHeadroom(const HeadroomInputs& inputs);
 // until M6 measures the device budget (D-082).
 inline constexpr std::uint64_t kDeviceUncountedMargin = std::uint64_t{1} << 30U;
 
+// Automatic startup budget cap (in whole extents of `extent` bytes):
+// starts from `host_cap` (the host's MeasuredStartupCeiling, optionally
+// narrowed by diagnostic/configured budget caps), and on a discrete device
+// (`!unified`, with known `device_free`) caps it to
+// `whole(device_free - device_reserve)` so startup residency decisions
+// (e.g. PLE row-table paging) reflect discrete VRAM rather than host RAM.
+std::uint64_t StartupBudgetCap(std::uint64_t host_cap, bool unified,
+                               std::optional<std::uint64_t> device_free,
+                               std::uint64_t device_reserve = kDeviceUncountedMargin,
+                               std::uint64_t extent = std::uint64_t{2} << 20U);
+
 }  // namespace llmp::runtime
 
 #endif  // LLMP_RUNTIME_MEMORY_POLICY_H_

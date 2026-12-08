@@ -31,6 +31,19 @@ class StepTransaction {
                              std::span<const std::span<const std::int32_t>> histories,
                              std::span<const std::byte> step_bytes, const BatchAhead& ahead,
                              bool* over_budget);
+  // Schedules upcoming-chunk PLE row prefetching to be planned and started
+  // inside the current step's `meanwhile` overlap window (after GPU launch).
+  // `tokens` is borrowed only until ClearUpcomingPlePrefetch (or consumption).
+  static void ScheduleUpcomingPlePrefetch(ModelRunner& runner, std::uint16_t stage,
+                                          std::span<const std::int32_t> tokens,
+                                          std::size_t current_end, std::size_t upcoming_rows);
+  static void ClearUpcomingPlePrefetch(ModelRunner& runner);
+  // Immediately plans and submits non-blocking async io_uring reads for
+  // upcoming PLE rows into the prefetch landing (e.g. for Chunk 0 right after
+  // tokenization).
+  static void StartUpcomingPlePrefetch(ModelRunner& runner, std::uint16_t stage,
+                                       std::span<const std::int32_t> tokens,
+                                       std::size_t current_end, std::size_t upcoming_rows);
   static void PrefetchUpcomingPleRows(ModelRunner& runner, std::uint16_t stage,
                                       std::span<const std::int32_t> tokens, std::size_t current_end,
                                       std::size_t upcoming_rows);
@@ -83,6 +96,8 @@ class StepTransaction {
                                                   const kernels::InputSlot& input,
                                                   std::vector<std::int32_t>& ids) const;
   std::expected<void, StepRefusal> Validate(const StepRequest& request) const;
+  static void BeginPendingPlePrefetches(ModelRunner& runner);
+  static void DrainActivePlePrefetches(ModelRunner& runner);
   std::expected<void, StepRefusal> ValidateAuthorization(
       const StepRequest& request, std::span<const StepAuthorization> authorization) const;
   static bool TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Plans::Entry& entry,

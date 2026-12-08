@@ -28,6 +28,7 @@
 #include "chat/chat.h"
 #include "engine/checkpoint_file.h"
 #include "engine/live_state.h"
+#include "engine/step_transaction.h"
 #include "execution/draft_schedule.h"
 #include "execution/sampling.h"
 #include "memory/reclaim.h"
@@ -232,6 +233,14 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
   // it reuses (media rows' keys are never a token's), is placed by one.
   // BeginMediaPrompt sets its own map after this.
   branch.ReleaseRotary();
+  // Kick off Chunk 0's cold PLE row reads as soon as tokenization finishes so
+  // NVMe I/O overlaps with KV slot setup, state admission, and plan lookup.
+  if (runner_ && fresh && !resume && side.empty() && !scoring) {
+    const std::size_t chunk0_rows = std::min<std::size_t>(
+        prefill_.chunk_rows > 0 ? prefill_.chunk_rows : max_rows_, session->tokens_.size());
+    engine::StepTransaction::StartUpcomingPlePrefetch(*runner_, 0, session->tokens_, 0,
+                                                      chunk0_rows);
+  }
   return session;
 }
 

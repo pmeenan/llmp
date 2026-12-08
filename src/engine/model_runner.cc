@@ -1957,11 +1957,15 @@ Status ModelRunner::Release() {
   // What used the kernels' memory goes before it.
   if (prepared_ && config_.retire) config_.retire();
   std::vector<std::string> problems;
+  deferred_ple_prefetch_ = {};
   for (auto& table : row_tables_) {
     table->read_ahead.Cancel();
     table->prefetch_ahead.Cancel();
     table->prefetch_ready = false;
     table->pending_prefetch_plan.reset();
+    table->pending_cache_insert = false;
+    table->pending_prefetch_warm = false;
+    table->pending_warm_landing_offset = 0;
     table->block_cache.Reset();
     const std::array<void*, 1> landings{table->buffer_allocation};
     if (node_.RetireRing(std::move(table->storage), landings)) {

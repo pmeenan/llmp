@@ -46,4 +46,14 @@ std::optional<std::uint64_t> BudgetHeadroom(const HeadroomInputs& inputs) {
   return headroom;
 }
 
+std::uint64_t StartupBudgetCap(std::uint64_t host_cap, bool unified,
+                               std::optional<std::uint64_t> device_free,
+                               std::uint64_t device_reserve, std::uint64_t extent) {
+  if (unified || !device_free) return host_cap;
+  const std::uint64_t step = std::max<std::uint64_t>(extent, 1);
+  const std::uint64_t device_cap =
+      *device_free > device_reserve ? ((*device_free - device_reserve) / step) * step : 0;
+  return std::min(host_cap, device_cap);
+}
+
 }  // namespace llmp::runtime

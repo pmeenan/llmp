@@ -2753,12 +2753,18 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                                    wave_mode_->probing(owners, sampled)));
           },
       .catch_up_stage = catch_up_stage};
+  struct ClearScheduledPlePrefetch {
+    en::ModelRunner* runner = nullptr;
+    ~ClearScheduledPlePrefetch() {
+      if (runner != nullptr) en::StepTransaction::ClearUpcomingPlePrefetch(*runner);
+    }
+  } clear_ple_prefetch{runner_.get()};
   if (of.size() == 1) {
     const auto& unit = prepared[of.front()];
     const std::size_t upcoming_rows =
         units.front().next.rows > 0 ? units.front().next.rows : prefill_.chunk_rows;
-    en::StepTransaction::PrefetchUpcomingPleRows(*runner_, 0, unit.all, unit.past + unit.rows,
-                                                 upcoming_rows);
+    en::StepTransaction::ScheduleUpcomingPlePrefetch(*runner_, 0, unit.all, unit.past + unit.rows,
+                                                     upcoming_rows);
   }
   en::PrefillOrchestrator prefill(*runner_, *composer_, prefill_);
   const auto report = prefill.StepPrepared(units, peers, continuation);
