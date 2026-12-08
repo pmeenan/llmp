@@ -380,10 +380,13 @@ Cycle time is dominated by builds, model tests and gates, so overlap them:
   source checkpoints and references, frozen oracles, captured replay
   inputs, test inputs, the SDK and the other standing stores under
   `~/.local/share/llmp` (`sdk/`, `models/`, `references/`,
-  `reference-models/`, `ucd/`, `chat-templates/`), and the next
+  `reference-models/`, `ucd/`, `chat-templates/`), owner-pinned staged
+  models (`.llmp-keep` under `~/.local/share/llmp/models/*/*` and zero-copy
+  hardlink aliases under `~/shared-models/`), and the next
   milestone's work. When unsure, list the file for the owner. Model
-  checkpoints no longer needed locally go to the NAS (`/mnt/llm`) rather
-  than being deleted. A worktree with uncommitted or unmerged work is
+  checkpoints no longer needed locally (and not marked `.llmp-keep`) go to
+  the NAS (`/mnt/llm`) rather than being deleted. A worktree with
+  uncommitted or unmerged work is
   listed for the owner, or its changes saved as a patch, never silently
   dropped.
 - **Notes stay out of the docs.** Handoff and review notes live in the final

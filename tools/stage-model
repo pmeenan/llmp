@@ -1,34 +1,33 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 llmpalooza contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Stage an archived revision on this host's model store, then optionally on a peer.
+"""Discover, stage, pin, and share archived model checkpoints on a Spark's local NVMe store.
 
-    stage-model ORG/REPO[@COMMIT] [--variant GLOB]... [--dest DIR] [--host NAME]
-                [--peer HOST [--peer-address ADDR] [--peer-dest DIR]] [--archive DIR]
-    stage-model ORG/REPO@COMMIT --adopt DIR      verify an existing local copy, write its manifest
-    stage-model ORG/REPO@COMMIT --release        remove this host's temporary peer copy
-    stage-model --gc-temp [HOURS]                remove temporary copies unused for HOURS (default 48)
+    stage-model --list [--dest DIR] [--shared-dir DIR]
+    stage-model --available [WORD...] [--all-variants] [--archive DIR] [--dest DIR]
+    stage-model ORG/REPO[@COMMIT] [--variant GLOB]... [--keep [REASON]] [--shared-link ALIAS]
+                [--dest DIR] [--shared-dir DIR] [--nas] [--peer HOST [--peer-address ADDR]]
+    stage-model ORG/REPO[@COMMIT] --unkeep [--dest DIR] [--archive DIR]
+    stage-model --remove-shared-link ALIAS [--shared-dir DIR]
+    stage-model ORG/REPO[@COMMIT] --adopt DIR      verify an existing local copy, write its manifest
+    stage-model ORG/REPO[@COMMIT] --release        remove this host's temporary peer copy
+    stage-model --gc-temp [HOURS]                  remove temporary copies unused for HOURS (default 48)
 
-Run on the receiving Spark (docs/model-archive.md, "Staging to the
-Sparks"). Copies the selected variants (globs over variant IDs; all when
-none is given) and the revision's other present files from the archive to
-<dest>/<org>/<repo>@<first 8 of the commit>/, hashing each against the
-archive's manifest while copying, and writes the manifest last, byte for
-byte. --peer then sends the verified files over SSH (AES-128-GCM, to
---peer-address, the direct link) with rsync, has the peer rehash them with
-sha256sum -c and sends the manifest last. Records `stage` events. A rerun
-keeps what already matches. --dest defaults to ~/.local/share/llmp/models
-(owner environment).
+Run on the receiving Spark (docs/model-archive.md, "Staging to the Sparks"). Copies the selected
+variants (globs over variant IDs; all archived variants when none is given) and the revision's other
+present files from the NAS archive (or over the 200 Gb/s direct link when the peer Spark already
+holds them) to <dest>/<org>/<repo>@<first 8 of the commit>/, hashing each against the archive's
+manifest while copying, and writes llmp-archive.json last, byte for byte.
 
-Each staged checkpoint lives on one Spark (owner, 2026-11-17). When the
-revision is not staged here and the other Spark has it complete (manifest present, selected files at their size), the files come over the direct
-link, are rehashed against the archive's manifest, and the copy is marked
-temporary (`.llmp-temp`, whose mtime is its last use; tools/require-staged
-refreshes it). A peer copy sent with --peer is marked the same way. Without a
-peer copy, the files come from the NAS and stay (permanent). Remove a temporary
-copy with --release when the job ends; --gc-temp, also run (48 h) at the start
-of every stage, removes the forgotten ones. --release and --gc-temp never touch
-an unmarked copy; --nas skips the peer source.
+Retention markers inside <dest>/<org>/<repo>@<commit8>/:
+  .llmp-keep  written by --keep [REASON] (or --shared-link ALIAS): pins the checkpoint for shared
+              or external workloads so --release, --gc-temp, and agent slice/milestone cleanups
+              never delete it, and promotes a peer-Spark copy to permanent (no .llmp-temp).
+  .llmp-temp  written on unpinned copies pulled from the peer Spark (or pushed via --peer);
+              tools/require-staged refreshes its mtime, --release removes it when a job ends, and
+              --gc-temp (also run at 48 h on every stage) sweeps stale temporary copies.
+  (unmarked)  staged directly from the NAS without --keep; skipped by --release and --gc-temp,
+              eligible for manual agent disk cleanups once no slice or test needs it.
 """
 
 import sys
@@ -36,43 +35,174 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import datetime
+import errno
 import fnmatch
+import math
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import subprocess
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+for _mod_dir in (pathlib.Path.home() / ".local/lib/llmp", pathlib.Path(__file__).resolve().parent):
+    sys.path.insert(0, str(_mod_dir))
 import llmp_archive as arc  # noqa: E402
 
 TOOL = f"stage-model/{arc.TOOL_VERSION}"
 CIPHER = "aes128-gcm@openssh.com"
 TEMP = ".llmp-temp"  # marks a temporary peer copy; its mtime is the last use
+KEEP = ".llmp-keep"  # marks an owner/shared pinned copy; never removed by --release, --gc-temp or cleanups
+ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
 DIRECT_PEERS = {"spark": ("spark-b", "10.100.208.1"), "spark-b": ("spark", "10.100.208.2")}  # docs/environment.md
 GC_HOURS = 48.0
+DEFAULT_DEST = pathlib.Path.home() / ".local/share/llmp/models"
+DEFAULT_SHARED_DIR = pathlib.Path.home() / "shared-models"
+
+HELP_EPILOG = f"""\
+discovery (what is on the NAS vs. already on this Spark):
+  --available [WORD...]   lists every archived model variant present on the NAS (/mnt/llm/checkpoints)
+                          matching all WORDs (case-insensitive across repo, variant, container, quant
+                          scheme, model, and family), annotated with [local: ...] when already staged
+                          on this Spark. Add --all-variants to include unarchived Hub variants.
+  --list                  lists checkpoints currently staged on this Spark (<dest>) and any zero-copy
+                          hardlink aliases under <shared-dir> (~/shared-models), with sizes, variants,
+                          and retention state (kept, temp, or staged). Fast and local (no NAS read).
+
+protecting shared models from cleanup (--keep and --shared-link):
+  * Tagging with `--keep "reason"` writes {KEEP} inside ~/.local/share/llmp/models/<org>/<repo>@<commit8>/
+    (and removes {TEMP}, even when fast-copied over the 200 Gb/s direct link from the peer Spark).
+    `--release`, `--gc-temp`, and agent disk-cleanup sweeps never delete a {KEEP} directory.
+  * Adding `--shared-link ALIAS` (implies `--keep`) also builds ~/shared-models/<ALIAS>/ using
+    same-filesystem hardlinks (`os.link`: 0 extra disk bytes, shared OS page cache). External SSH or
+    batch jobs get a stable path without `@<commit8>`, llmpalooza still sees the canonical staged
+    directory (never re-staging a duplicate), and the weight inodes survive even if one path is removed.
+  * Pinning an already-staged checkpoint (`--keep` / `--shared-link`) finishes instantaneously in place
+    without re-hashing; use `--unkeep` and `--remove-shared-link ALIAS` when no longer needed.
+
+best practices (local and over SSH):
+  * Invoke via `~/.local/bin/stage-model` over SSH (non-login ssh omits ~/.local/bin from PATH).
+  * Check `--list` and `--available WORD` before staging so you reuse what is already local and pass
+    the exact `--variant GLOB` for multi-quant GGUF repositories (avoiding staging every quant).
+  * Wrap any new staging copy in `spark-job --shared` — NEVER inside an exclusive `spark-job --gpu`
+    job (a 100 MB/s NAS or 1 GB/s peer copy must not hold the GPU lock). Fast read-only/metadata calls
+    (`--list`, `--available`, `--unkeep`, or `--keep`/`--shared-link` on an already-staged model)
+    need no `spark-job` wrapper.
+
+exit codes:
+  0  completed (staged, listed, pinned/unpinned, released, or swept)
+  1  error or refusal (missing revision/variant, hash mismatch, or --release on a kept/permanent copy)
+  2  CLI usage error (or invoked with no arguments, after printing this help)
+
+examples (over SSH to spark-b):
+  # 1. See what is already staged/pinned on spark-b, and search the NAS archive for NVFP4 or GGUF models:
+  ssh spark-b '~/.local/bin/stage-model --list'
+  ssh spark-b '~/.local/bin/stage-model --available nvfp4'
+  ssh spark-b '~/.local/bin/stage-model --available gguf gemma-4'
+
+  # 2. Stage (if needed), pin against cleanup, and expose at ~/shared-models/gemma4-26b-q4km:
+  ssh spark-b '~/.local/bin/spark-job start \\
+      --name stage-gemma4 --owner prod-batch --shared --timeout 3600 \\
+      -- ~/.local/bin/stage-model unsloth/gemma-4-26B-A4B-it-GGUF \\
+           --variant "*UD-Q4_K_M*" --keep "hourly prod batch" --shared-link gemma4-26b-q4km \\
+    && ~/.local/bin/spark-job wait stage-gemma4'
+"""
 
 
-def parse_args(argv):
-    p = argparse.ArgumentParser(prog="stage-model", description=__doc__.split("\n\n")[0])
-    p.add_argument("repo", nargs="?", help="ORG/REPO[@COMMIT]; without a commit, the newest archived one")
-    p.add_argument("--variant", action="append", default=[], metavar="GLOB")
-    p.add_argument("--dest", type=pathlib.Path, default=pathlib.Path.home() / ".local/share/llmp/models")
-    p.add_argument("--host", default=arc.host_name(), help="this host's name in the catalog")
-    p.add_argument("--peer")
-    p.add_argument("--peer-address")
-    p.add_argument("--peer-dest", help="the peer's store (default: the same path as --dest)")
-    p.add_argument("--adopt", type=pathlib.Path)
-    p.add_argument("--nas", action="store_true", help="never use the other Spark's copy as the source")
-    p.add_argument("--release", action="store_true", help="remove this host's temporary copy of the revision")
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="stage-model", description=__doc__.split("\n\n")[0],
+                                epilog=HELP_EPILOG,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("repo", nargs="?",
+                   help="ORG/REPO[@COMMIT] (full 40-hex commit or >=8-hex prefix; without @COMMIT, "
+                        "uses the newest archived revision on --archive)")
+    p.add_argument("--list", action="store_true",
+                   help="list checkpoints staged locally in --dest and hardlink aliases in --shared-dir")
+    p.add_argument("--available", nargs="*", metavar="WORD",
+                   help="list archived model variants present on --archive (the NAS catalog) matching "
+                        "every WORD (omit WORD to list all archived variants)")
+    p.add_argument("--all-variants", action="store_true",
+                   help="with --available: also show unarchived (absent/partial) variants from repo manifests")
+    p.add_argument("--variant", action="append", default=[], metavar="GLOB",
+                   help="glob matching variant ID(s) to stage (repeatable; default: all archived variants, "
+                        "or locally present variants when pinning an already-staged revision in place)")
+    p.add_argument("--keep", nargs="?", const="pinned", metavar="REASON",
+                   help=f"pin the staged copy with {KEEP} (optional REASON text) so --release, --gc-temp, "
+                        "and agent cleanups never remove it; promotes a peer copy to permanent")
+    p.add_argument("--unkeep", action="store_true",
+                   help=f"remove {KEEP} from ORG/REPO[@COMMIT] on this host (keeps the staged files in place)")
+    p.add_argument("--shared-link", metavar="ALIAS",
+                   help="create/update a zero-copy hardlink tree at <shared-dir>/<ALIAS> (implies --keep)")
+    p.add_argument("--remove-shared-link", metavar="ALIAS",
+                   help="remove a stage-model hardlink alias directory at <shared-dir>/<ALIAS>")
+    p.add_argument("--shared-dir", type=pathlib.Path, default=DEFAULT_SHARED_DIR, metavar="DIR",
+                   help=f"directory for --shared-link hardlink aliases (default: {DEFAULT_SHARED_DIR})")
+    p.add_argument("--dest", type=pathlib.Path, default=DEFAULT_DEST,
+                   help=f"local staged model store (default: {DEFAULT_DEST})")
+    p.add_argument("--host", default=arc.host_name(), help="this host's name in catalog stage events")
+    p.add_argument("--peer", metavar="HOST",
+                   help="after staging here, push a temporary verified copy to HOST over SSH")
+    p.add_argument("--peer-address", metavar="ADDR",
+                   help="direct-link address for --peer (defaults to --peer)")
+    p.add_argument("--peer-dest", metavar="DIR",
+                   help="the peer's store for --peer (default: same path as --dest)")
+    p.add_argument("--adopt", type=pathlib.Path, metavar="DIR",
+                   help="verify an existing local directory against the archive manifest and write llmp-archive.json")
+    p.add_argument("--nas", action="store_true",
+                   help="copy directly from --archive (never pull from the peer Spark's staged copy)")
+    p.add_argument("--release", action="store_true",
+                   help=f"remove this host's temporary ({TEMP}) copy of ORG/REPO[@COMMIT] (refuses kept/permanent)")
     p.add_argument("--gc-temp", nargs="?", type=float, const=GC_HOURS, metavar="HOURS",
-                   help="remove temporary copies unused for HOURS (default 48), then exit")
+                   help=f"remove unpinned {TEMP} copies unused for HOURS (default {GC_HOURS:g}), then exit")
     p.add_argument("--archive", type=pathlib.Path,
-                   default=pathlib.Path(os.environ.get("LLMP_ARCHIVE", "/mnt/llm/checkpoints")))
+                   default=pathlib.Path(os.environ.get("LLMP_ARCHIVE", "/mnt/llm/checkpoints")),
+                   help="long-term checkpoint archive root (default: $LLMP_ARCHIVE, else /mnt/llm/checkpoints)")
+    return p
+
+
+def parse_args(argv: list[str], parser: argparse.ArgumentParser | None = None) -> argparse.Namespace:
+    p = parser or build_parser()
     args = p.parse_args(argv)
-    if args.gc_temp is None and not args.repo:
-        p.error("a repo is required")
+    if args.all_variants and args.available is None:
+        p.error("--all-variants applies to --available only")
+    if args.gc_temp is not None and (not math.isfinite(args.gc_temp) or args.gc_temp < 0):
+        p.error("--gc-temp HOURS must be a non-negative finite number")
+    for flag, alias in (("--shared-link", args.shared_link), ("--remove-shared-link", args.remove_shared_link)):
+        if alias is not None and not ALIAS_RE.fullmatch(alias):
+            p.error(f"{flag} {alias!r} must match {ALIAS_RE.pattern} (a plain directory name, no '/')")
+    modes = [name for name, on in (
+        ("--list", args.list),
+        ("--available", args.available is not None),
+        ("--gc-temp", args.gc_temp is not None),
+        ("--release", args.release),
+        ("--unkeep", args.unkeep),
+        ("--remove-shared-link", args.remove_shared_link is not None and not args.repo and not args.unkeep),
+    ) if on]
+    if len(modes) > 1:
+        p.error(f"{', '.join(modes)} are mutually exclusive")
+    staging_extras = any((args.keep is not None, args.shared_link is not None, args.adopt is not None,
+                          args.peer is not None, args.nas))
+    if modes and (staging_extras or (bool(args.variant) and modes[0] not in ("--release", "--unkeep"))):
+        p.error(f"{modes[0]} cannot be combined with staging/pinning flags")
+    if args.remove_shared_link is not None and (staging_extras or (bool(args.variant) and not args.unkeep)):
+        p.error("--remove-shared-link cannot be combined with staging/pinning flags")
+    if args.remove_shared_link is not None and args.repo and not args.unkeep:
+        p.error("--remove-shared-link takes no repo argument unless combined with --unkeep")
+    if args.available is not None:
+        if args.repo:
+            args.available = [args.repo, *args.available]
+            args.repo = None
+        args.commit = ""
+        return args
+    if args.list or args.gc_temp is not None or (args.remove_shared_link is not None and not args.repo):
+        if args.repo:
+            p.error(f"{modes[0]} takes no repo argument")
+        args.commit = ""
+        return args
+    if not args.repo:
+        p.error("a repo (ORG/REPO[@COMMIT]) or --list / --available / --gc-temp is required")
     args.repo, _, args.commit = (args.repo or "").partition("@")
     return args
 
@@ -81,11 +211,35 @@ def log(message: str) -> None:
     print(f"stage-model: {message}", flush=True)
 
 
+def keep_reason(directory: pathlib.Path) -> str | None:
+    marker = directory / KEEP
+    if not marker.is_file():
+        return None
+    try:
+        text = marker.read_text(errors="replace").strip().splitlines()
+        return text[0].strip() if text and text[0].strip() else "pinned"
+    except OSError:
+        return "pinned"
+
+
+def keep_bytes(reason: str) -> bytes:
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    clean = " ".join(reason.splitlines()).strip() or "pinned"
+    return f"{clean}\npinned {stamp} by {TOOL}\n".encode()
+
+
+def write_keep(directory: pathlib.Path, reason: str, writer: str, payload: bytes | None = None) -> None:
+    arc.atomic_write(directory / KEEP, payload if payload is not None else keep_bytes(reason), writer)
+    (directory / TEMP).unlink(missing_ok=True)
+
+
 def gc_temp(dest: pathlib.Path, hours: float) -> int:
-    """Remove temporary copies whose marker is older than `hours`; returns how many."""
+    """Remove unpinned temporary copies whose marker is older than `hours`; returns how many."""
     removed = 0
     cutoff = time.time() - hours * 3600
     for marker in dest.glob(f"*/*/{TEMP}"):
+        if (marker.parent / KEEP).is_file():
+            continue
         try:
             if marker.stat().st_mtime < cutoff:
                 log(f"removing unused temporary copy {marker.parent}")
@@ -97,12 +251,351 @@ def gc_temp(dest: pathlib.Path, hours: float) -> int:
 
 
 def release(directory: pathlib.Path) -> bool:
+    reason = keep_reason(directory)
+    if reason is not None:
+        log(f"{directory} is pinned ({KEEP}: {reason}); kept (use --unkeep to unpin)")
+        return False
     if not (directory / TEMP).is_file():
         log(f"{directory} is not a temporary copy; kept")
         return False
     shutil.rmtree(directory)
     log(f"removed temporary copy {directory}")
     return True
+
+
+def _valid_local_file(path: pathlib.Path, size: int) -> bool:
+    return not path.is_symlink() and path.is_file() and path.stat().st_size == size
+
+
+def _read_valid_manifest(directory: pathlib.Path) -> dict | None:
+    if directory.is_symlink() or (directory / arc.MANIFEST).is_symlink():
+        return None
+    try:
+        return arc.read_manifest(directory)
+    except arc.ArchiveError:
+        return None
+
+
+def scan_shared_links(shared_dir: pathlib.Path) -> tuple[dict[tuple[str, str], list[str]], list[tuple[str, pathlib.Path, dict | None]]]:
+    """Map (repo, commit) -> [alias_path, ...] and return all entries under shared_dir."""
+    by_rev: dict[tuple[str, str], list[str]] = {}
+    entries: list[tuple[str, pathlib.Path, dict | None]] = []
+    if not shared_dir.is_dir() or shared_dir.is_symlink():
+        return by_rev, entries
+    for entry in sorted(shared_dir.iterdir()):
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        manifest = _read_valid_manifest(entry)
+        entries.append((entry.name, entry, manifest))
+        if manifest:
+            key = (manifest["repo"], manifest["commit"])
+            by_rev.setdefault(key, []).append(str(entry))
+    return by_rev, entries
+
+
+def local_status_summary(directory: pathlib.Path, manifest: dict) -> tuple[int, list[str], str]:
+    """Return (local_bytes, complete_variant_ids, retention_label) for a staged directory."""
+    valid_paths: set[str] = set()
+    total_bytes = 0
+    for e in manifest.get("files", []):
+        p = directory / e["path"]
+        if not p.is_symlink() and p.is_file():
+            try:
+                sz = p.stat().st_size
+            except OSError:
+                continue
+            total_bytes += sz
+            if sz == e["size"]:
+                valid_paths.add(e["path"])
+    weight_paths = {f for v in manifest.get("variants", []) for f in v.get("files", [])}
+    common_ok = all(e["path"] in valid_paths for e in manifest.get("files", [])
+                    if e["path"] not in weight_paths and e.get("present"))
+    complete = ([v["id"] for v in manifest.get("variants", [])
+                 if v.get("files") and all(f in valid_paths for f in v["files"])]
+                if common_ok else [])
+    reason = keep_reason(directory)
+    if reason is not None:
+        state = f"kept ({reason})"
+    elif (directory / TEMP).is_file():
+        try:
+            idle_h = max(0.0, (time.time() - (directory / TEMP).stat().st_mtime) / 3600)
+            state = f"temp (idle {idle_h:.1f}h)"
+        except OSError:
+            state = "temp"
+    else:
+        state = "staged"
+    return total_bytes, complete, state
+
+
+def list_local(dest: pathlib.Path, shared_dir: pathlib.Path) -> int:
+    by_rev, shared_entries = scan_shared_links(shared_dir)
+    seen_revs: set[tuple[str, str]] = set()
+    rows = 0
+    if dest.is_dir():
+        for org_dir in sorted(p for p in dest.iterdir() if p.is_dir() and not p.name.startswith(".")):
+            for rev_dir in sorted(p for p in org_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
+                try:
+                    manifest = arc.read_manifest(rev_dir)
+                except arc.ArchiveError as err:
+                    print(f"{org_dir.name}/{rev_dir.name}  [invalid manifest: {err}]  {rev_dir}")
+                    rows += 1
+                    continue
+                if manifest is None:
+                    reason = keep_reason(rev_dir)
+                    tag = f"kept ({reason}), unmanaged" if reason else "unmanaged (no llmp-archive.json)"
+                    print(f"{org_dir.name}/{rev_dir.name}  [{tag}]  {rev_dir}")
+                    rows += 1
+                    continue
+                key = (manifest["repo"], manifest["commit"])
+                seen_revs.add(key)
+                local_bytes, complete, state = local_status_summary(rev_dir, manifest)
+                variants = ", ".join(complete) if complete else "(common files only)"
+                links = by_rev.get(key, [])
+                link_note = f"  links: {', '.join(links)}" if links else ""
+                print(f"{manifest['repo']}@{manifest['commit'][:8]}  [{state}]  {local_bytes / 1e9:.1f} GB  "
+                      f"variants: {variants}  path: {rev_dir}{link_note}")
+                rows += 1
+    for alias, entry, manifest in shared_entries:
+        if manifest is None:
+            print(f"{alias}  [shared-dir directory, unmanaged]  path: {entry}")
+            rows += 1
+        elif (manifest["repo"], manifest["commit"]) not in seen_revs:
+            local_bytes, complete, _ = local_status_summary(entry, manifest)
+            variants = ", ".join(complete) if complete else "(common files only)"
+            print(f"{manifest['repo']}@{manifest['commit'][:8]}  [shared-link only: {alias}]  "
+                  f"{local_bytes / 1e9:.1f} GB  variants: {variants}  path: {entry}")
+            rows += 1
+    if rows == 0:
+        log(f"no staged checkpoints in {dest} (or shared links in {shared_dir})")
+    else:
+        log(f"{rows} local entry/entries ({dest}; shared links: {shared_dir})")
+    return 0
+
+
+def index_local_variants(dest: pathlib.Path, shared_dir: pathlib.Path) -> dict[tuple[str, str, str], str]:
+    """Map (repo, commit, variant_id) -> short local annotation for --available."""
+    _, shared_entries = scan_shared_links(shared_dir)
+    links_by_variant: dict[tuple[str, str, str], list[str]] = {}
+    for _, entry, manifest in shared_entries:
+        if manifest:
+            _, complete, _ = local_status_summary(entry, manifest)
+            for vid in complete:
+                links_by_variant.setdefault((manifest["repo"], manifest["commit"], vid), []).append(str(entry))
+    out: dict[tuple[str, str, str], str] = {}
+    if dest.is_dir():
+        for org_dir in sorted(p for p in dest.iterdir() if p.is_dir() and not p.name.startswith(".")):
+            for rev_dir in sorted(p for p in org_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
+                manifest = _read_valid_manifest(rev_dir)
+                if not manifest:
+                    continue
+                _, complete, state = local_status_summary(rev_dir, manifest)
+                for vid in complete:
+                    links = links_by_variant.get((manifest["repo"], manifest["commit"], vid), [])
+                    out[(manifest["repo"], manifest["commit"], vid)] = state + (
+                        f", link {', '.join(links)}" if links else "")
+    for key, links in links_by_variant.items():
+        out.setdefault(key, f"link {', '.join(links)}")
+    return out
+
+
+def list_available(archive: pathlib.Path, dest: pathlib.Path, shared_dir: pathlib.Path,
+                   words: list[str], include_absent: bool) -> int:
+    if not (archive / arc.ROOT_MARKER).exists() and (not archive.exists() or not any(archive.iterdir())):
+        log(f"no archive at {archive} (or the NAS share is not mounted)")
+        print("0 of 0 archived variants")
+        return 0
+    root = arc.open_root(archive, create=False)
+    catalog_path = arc.catalog_dir(root) / "catalog.json"
+    try:
+        snapshot = arc.loads_strict(arc.read_capped(catalog_path, arc.PACK_CAP), str(catalog_path))
+    except FileNotFoundError:
+        snapshot = arc.compact(root)
+    local_map = index_local_variants(dest, shared_dir)
+    all_rows = arc.variant_rows(snapshot)
+    pool = all_rows if include_absent else [r for r in all_rows if r["present"] is True]
+    needles = [w.lower() for w in words]
+    shown = 0
+    for r in pool:
+        local_note = local_map.get((r["repo"], r["commit"], r["variant"]), "")
+        searchable = " ".join(str(v) for v in r.values()).lower() + (" local " + local_note.lower() if local_note else "")
+        if all(w in searchable for w in needles):
+            bits = f"{r['bits']:.2f}" if isinstance(r["bits"], float) else (r["bits"] or "?")
+            state = "" if r["present"] is True and not include_absent else (
+                "  " + {True: "present", False: "absent", "partial": "partial"}[r["present"]])
+            here = f"  [local: {local_note}]" if local_note else ""
+            print(f"{r['repo']}@{r['commit'][:8]}  variant {r['variant']}  {r['container']} {r['scheme']} "
+                  f"{bits} bits  {r['bytes'] / 1e9:.1f} GB{state}  model {r['model']}{here}")
+            shown += 1
+    scope = "all catalog variants" if include_absent else "archived variants on NAS"
+    print(f"{shown} of {len(pool)} {scope} (catalog generated {snapshot['generated']})")
+    return 0
+
+
+def find_local_revision(dest: pathlib.Path, repo: str, commit: str) -> tuple[pathlib.Path, dict] | None:
+    """Resolve ORG/REPO[@COMMIT] from already-staged directories in `dest` when unique."""
+    org, name = repo.split("/")
+    org_dir = dest / org
+    if not org_dir.is_dir():
+        return None
+    matches = []
+    prefix = commit.lower()
+    for entry in sorted(org_dir.iterdir()):
+        if not entry.is_dir() or entry.is_symlink() or not entry.name.lower().startswith(f"{name.lower()}@"):
+            continue
+        try:
+            manifest = arc.read_manifest(entry)
+        except arc.ArchiveError:
+            continue
+        if manifest is None or manifest["repo"].lower() != repo.lower():
+            continue
+        if not prefix or manifest["commit"].startswith(prefix):
+            matches.append((entry, manifest))
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1 and prefix:
+        raise arc.ArchiveError(f"{repo}@{commit}: {len(matches)} locally staged revisions match")
+    return None
+
+
+def locally_complete_files(target: pathlib.Path, manifest: dict, globs: list[str]) -> tuple[list[dict], list[str]] | None:
+    """If `target` already has a valid matching llmp-archive.json and complete files for `globs` (or
+    at least one complete variant and no half-staged variant when `globs` is empty), return (files, variant_ids)."""
+    local_manifest = _read_valid_manifest(target)
+    if local_manifest is None or (local_manifest["repo"], local_manifest["commit"]) != (
+            manifest["repo"], manifest["commit"]):
+        return None
+    if any(target.rglob(f"*{arc.PARTIAL}*")):
+        return None
+    if globs:
+        files = selected(manifest, globs)
+        if all(_valid_local_file(target / e["path"], e["size"]) for e in files):
+            vids = [v["id"] for v in manifest["variants"] if any(fnmatch.fnmatchcase(v["id"], g) for g in globs)]
+            return files, vids
+        return None
+    by_path = {e["path"]: e for e in manifest["files"]}
+    weight_paths = {p for v in manifest["variants"] for p in v["files"]}
+    common = [e for e in manifest["files"] if e["path"] not in weight_paths and e["present"]]
+    if not all(_valid_local_file(target / e["path"], e["size"]) for e in common):
+        return None
+    if not manifest["variants"]:
+        return common, []
+    complete_vids = []
+    want_weights: set[str] = set()
+    for v in manifest["variants"]:
+        present_count = 0
+        for f in v["files"]:
+            e = by_path.get(f)
+            p = target / f
+            if not e or (not p.exists() and not p.is_symlink()):
+                continue
+            if not _valid_local_file(p, e["size"]):
+                return None  # partial/mismatched/symlinked file: fall back to full verified staging
+            present_count += 1
+        if present_count == len(v["files"]) and v["files"]:
+            complete_vids.append(v["id"])
+            want_weights.update(v["files"])
+        elif 0 < present_count < len(v["files"]):
+            return None  # partially staged multi-shard variant: complete it via normal staging
+    if not complete_vids:
+        return None
+    files = [e for e in manifest["files"] if e["path"] in want_weights or (e["path"] not in weight_paths and e["present"])]
+    return files, complete_vids
+
+
+def _existing_ancestor(path: pathlib.Path) -> pathlib.Path:
+    cur = path
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    return cur
+
+
+def preflight_shared_link(target: pathlib.Path, shared_dir: pathlib.Path, alias: str) -> pathlib.Path:
+    """Validate <shared_dir>/<alias> before staging or mutating retention markers."""
+    if shared_dir.is_symlink():
+        raise arc.ArchiveError(f"--shared-dir {shared_dir} must not be a symlink")
+    dest_link = shared_dir / alias
+    if dest_link.is_symlink():
+        raise arc.ArchiveError(f"{dest_link} already exists and is a symlink")
+    t_res, l_res = target.resolve(), dest_link.resolve()
+    if t_res == l_res or t_res in l_res.parents or l_res in t_res.parents:
+        raise arc.ArchiveError(f"--shared-link {dest_link} must not overlap target directory {target}")
+    if dest_link.exists() and (not dest_link.is_dir() or _read_valid_manifest(dest_link) is None):
+        raise arc.ArchiveError(f"{dest_link} already exists and is not a stage-model shared-link directory")
+    t_anc, s_anc = _existing_ancestor(target), _existing_ancestor(shared_dir)
+    if t_anc.exists() and s_anc.exists() and os.stat(t_anc).st_dev != os.stat(s_anc).st_dev:
+        raise arc.ArchiveError(f"--shared-link requires {shared_dir} on the same filesystem as {target} "
+                               "for zero-copy hardlinks")
+    return dest_link
+
+
+def create_shared_link(target: pathlib.Path, files: list[dict], shared_dir: pathlib.Path,
+                       alias: str, writer: str, pin_payload: bytes | None = None) -> pathlib.Path:
+    """Atomically build <shared_dir>/<alias>/ with hardlinks to `target`'s staged files."""
+    dest_link = preflight_shared_link(target, shared_dir, alias)
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    # Map relative path -> verified source file; preserve already-linked verified files from other
+    # variants of the same revision by linking from dest_link itself.
+    sources: dict[str, pathlib.Path] = {e["path"]: target / e["path"] for e in files}
+    if dest_link.is_dir():
+        old_manifest = _read_valid_manifest(dest_link)
+        new_manifest = _read_valid_manifest(target)
+        if old_manifest and new_manifest and (old_manifest["repo"], old_manifest["commit"]) == (
+                new_manifest["repo"], new_manifest["commit"]):
+            for e in new_manifest["files"]:
+                if e["path"] not in sources and _valid_local_file(dest_link / e["path"], e["size"]):
+                    sources[e["path"]] = dest_link / e["path"]
+    sources[arc.MANIFEST] = target / arc.MANIFEST
+    if pin_payload is None and (target / KEEP).is_file() and not (target / KEEP).is_symlink():
+        sources[KEEP] = target / KEEP
+    tmp_link = shared_dir / f".{alias}.llmp-tmp.{writer}"
+    old_link = shared_dir / f".{alias}.llmp-old.{writer}"
+    if tmp_link.exists():
+        shutil.rmtree(tmp_link)
+    try:
+        tmp_link.mkdir(parents=True)
+        for rel in sorted(sources):
+            src_file = sources[rel]
+            if src_file.is_symlink():
+                raise arc.ArchiveError(f"refusing to hardlink symlink {src_file}")
+            dst_file = tmp_link / rel
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(src_file, dst_file, follow_symlinks=False)
+            except OSError as err:
+                if err.errno == errno.EXDEV:
+                    raise arc.ArchiveError(f"--shared-link requires {shared_dir} on the same filesystem as {target} "
+                                           "for zero-copy hardlinks") from err
+                raise
+        if pin_payload is not None:
+            arc.atomic_write(tmp_link / KEEP, pin_payload, writer)
+        if dest_link.exists():
+            if old_link.exists():
+                shutil.rmtree(old_link)
+            os.replace(dest_link, old_link)
+        try:
+            os.replace(tmp_link, dest_link)
+        except BaseException:
+            if old_link.exists() and not dest_link.exists():
+                os.replace(old_link, dest_link)
+            raise
+        if old_link.exists():
+            shutil.rmtree(old_link)
+    finally:
+        if tmp_link.exists():
+            shutil.rmtree(tmp_link, ignore_errors=True)
+    return dest_link
+
+
+def remove_shared_link(shared_dir: pathlib.Path, alias: str) -> int:
+    dest_link = shared_dir / alias
+    if not dest_link.exists() and not dest_link.is_symlink():
+        log(f"shared link {dest_link} is already absent")
+        return 0
+    if dest_link.is_symlink() or not dest_link.is_dir() or _read_valid_manifest(dest_link) is None:
+        raise arc.ArchiveError(f"{dest_link} is not a stage-model shared-link directory; refusing to remove")
+    shutil.rmtree(dest_link)
+    log(f"removed shared link {dest_link}")
+    return 0
 
 
 def peer_has(address: str, peer_target: str, files: list[dict], manifest_bytes: bytes = b"") -> list[dict]:
@@ -166,29 +659,105 @@ def run(cmd: list[str], stdin: bytes | None = None) -> None:
         raise arc.ArchiveError(f"{shlex.join(cmd[:3])} ... exited {result.returncode}")
 
 
+def resolve_revision(args: argparse.Namespace, checked_repo: str) -> tuple[pathlib.Path | None, pathlib.Path | None, dict, bytes]:
+    """Resolve (root_or_None, archive_rev_dir_or_None, manifest, manifest_bytes), falling back to a
+    unique locally staged copy for local-only operations (--release, --unkeep, in-place --keep) when
+    the NAS archive is unavailable."""
+    local_only_ok = args.release or args.unkeep or (
+        (args.keep is not None or args.shared_link is not None) and not args.adopt and not args.peer)
+    try:
+        root = arc.open_root(args.archive, create=False)
+        source, manifest = find_revision(root, checked_repo, args.commit)
+        return root, source, manifest, arc.read_capped(source / arc.MANIFEST, arc.MANIFEST_CAP)
+    except (arc.ArchiveError, OSError):
+        if not local_only_ok:
+            raise
+        found = find_local_revision(args.dest, checked_repo, args.commit)
+        if found is None:
+            raise
+        local_dir, manifest = found
+        return None, None, manifest, arc.read_capped(local_dir / arc.MANIFEST, arc.MANIFEST_CAP)
+
+
 def main(argv=None) -> int:
-    args = parse_args(sys.argv[1:] if argv is None else argv)
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    parser = build_parser()
+    if not raw_argv:
+        parser.print_help()
+        return 2
+    args = parse_args(raw_argv, parser)
     try:
         os.nice(10)
     except OSError:
         pass
-    if args.gc_temp is not None:
-        gc_temp(args.dest, args.gc_temp)
-        return 0
     try:
-        root = arc.open_root(args.archive, create=False)
-        source, manifest = find_revision(root, arc.check_repo(args.repo), args.commit)
+        if args.list:
+            return list_local(args.dest, args.shared_dir)
+        if args.available is not None:
+            return list_available(args.archive, args.dest, args.shared_dir, args.available, args.all_variants)
+        if args.gc_temp is not None:
+            gc_temp(args.dest, args.gc_temp)
+            return 0
+        if args.remove_shared_link is not None and not args.repo:
+            return remove_shared_link(args.shared_dir, args.remove_shared_link)
+
+        checked_repo = arc.check_repo(args.repo)
+        root, source, manifest, manifest_bytes = resolve_revision(args, checked_repo)
         repo, commit = manifest["repo"], manifest["commit"]
-        manifest_bytes = arc.read_capped(source / arc.MANIFEST, arc.MANIFEST_CAP)
         org, name = repo.split("/")
-        if args.release:
-            target = args.dest / pathlib.PurePosixPath(org, f"{name}@{commit[:8]}")
-            return 0 if release(target) or not target.exists() else 1
-        files = selected(manifest, args.variant)
         relative = pathlib.PurePosixPath(org, f"{name}@{commit[:8]}")
         target = args.adopt or args.dest / relative
+        writer = arc.writer_id(args.host)
+
         if args.release:
             return 0 if release(target) or not target.exists() else 1
+
+        if args.unkeep:
+            if not target.exists():
+                log(f"{target} is not staged on this host")
+                return 1
+            if args.remove_shared_link is not None:
+                remove_shared_link(args.shared_dir, args.remove_shared_link)
+            was_kept = (target / KEEP).is_file()
+            (target / KEEP).unlink(missing_ok=True)
+            by_rev, _ = scan_shared_links(args.shared_dir)
+            remaining = by_rev.get((repo, commit), [])
+            extra = f" (shared hardlink(s) still present: {', '.join(remaining)})" if remaining else ""
+            log(f"{'unpinned' if was_kept else 'already unpinned'} {target}{extra}")
+            return 0
+
+        if args.shared_link is not None:
+            preflight_shared_link(target, args.shared_dir, args.shared_link)
+
+        pin_reason = args.keep if args.keep is not None else (
+            f"shared-link:{args.shared_link}" if args.shared_link is not None else None)
+        pin_payload = keep_bytes(pin_reason) if pin_reason is not None else None
+
+        # Fast path: pinning/linking an already-staged revision in place without re-reading 100+ GB.
+        # Promoting a .llmp-temp peer copy requires the archive catalog (`root`) so its `stage` event
+        # is never silently dropped.
+        if pin_reason is not None and not args.adopt and not args.peer:
+            already = locally_complete_files(target, manifest, args.variant)
+            if already is not None and (not (target / TEMP).is_file() or root is not None):
+                files, variants = already
+                was_temp = (target / TEMP).is_file()
+                if args.shared_link is not None:
+                    link_path = create_shared_link(target, files, args.shared_dir, args.shared_link,
+                                                   writer, pin_payload=pin_payload)
+                write_keep(target, pin_reason, writer, payload=pin_payload)
+                log(f"pinned {repo}@{commit[:8]} at {target} ({KEEP}: {pin_reason})")
+                if args.shared_link is not None:
+                    log(f"hardlinked {len(files)} file(s) at {link_path} (0 extra disk bytes)")
+                if was_temp:
+                    arc.write_event(root, "stage", {"host": args.host, "repo": repo, "commit": commit,
+                                                    "path": str(target), "variants": variants}, TOOL)
+                    arc.compact(root)
+                return 0
+
+        if root is None or source is None:
+            raise arc.ArchiveError(f"{repo}@{commit[:8]} is not complete in {target} and {args.archive} is unavailable")
+
+        files = selected(manifest, args.variant)
         if not args.adopt:
             gc_temp(args.dest, GC_HOURS)
         peer_name, peer_addr = DIRECT_PEERS.get(args.host, (None, None))
@@ -196,14 +765,14 @@ def main(argv=None) -> int:
         if not args.adopt and not args.nas and peer_name and not (target / arc.MANIFEST).is_file():
             peer_files = peer_has(peer_addr, str(args.dest / relative), files, manifest_bytes)
         peer_src = sum(e["size"] for e in peer_files) * 2 > sum(e["size"] for e in files)  # most bytes, not just READMEs
-        writer = arc.writer_id(args.host)
         variants = [v["id"] for v in manifest["variants"]
                     if not args.variant or any(fnmatch.fnmatchcase(v["id"], g) for g in args.variant)]
         if not args.adopt:
             target.mkdir(parents=True, exist_ok=True)  # local; the archive's directories are never made here
         if peer_src:
             (target / TEMP).write_text(f"copied from {peer_name} at {time.time()}\n")
-            log(f"{peer_name} holds {repo}@{commit[:8]}; copying over the direct link (temporary copy)")
+            kind = "pinned copy" if pin_reason is not None else "temporary copy"
+            log(f"{peer_name} holds {repo}@{commit[:8]}; copying over the direct link ({kind})")
             listing = "".join(f"{e['path']}\n" for e in peer_files).encode()  # the rest come from the NAS below
             run(["rsync", "-rlp", "--size-only", "--partial", "--files-from=-", "-e", f"ssh -c {CIPHER}",
                  f"{peer_addr}:{args.dest / relative}/", f"{target}/"], listing)  # hashed against the archive below
@@ -221,6 +790,14 @@ def main(argv=None) -> int:
                 raise arc.ArchiveError(f"{e['path']}: another stage of this revision is running here")
             log(f"{e['path']}: staged and verified ({e['size']:,} bytes)")
         arc.atomic_write(target / arc.MANIFEST, manifest_bytes, writer)
+        if args.shared_link is not None:
+            link_path = create_shared_link(target, files, args.shared_dir, args.shared_link,
+                                           writer, pin_payload=pin_payload)
+        if pin_reason is not None:
+            write_keep(target, pin_reason, writer, payload=pin_payload)
+            log(f"pinned {repo}@{commit[:8]} at {target} ({KEEP}: {pin_reason})")
+        if args.shared_link is not None:
+            log(f"hardlinked {len(files)} file(s) at {link_path} (0 extra disk bytes)")
         if (target / TEMP).is_file():
             os.utime(target / TEMP)
         else:  # a temporary copy is not a staging the catalog should send later jobs to
@@ -242,6 +819,12 @@ def main(argv=None) -> int:
             run(["rsync", "-p", "-e", ssh, str(target / arc.MANIFEST), f"{address}:{peer_target}/"])
             log(f"staged and verified on {args.peer} at {peer_target}")
         arc.compact(root)
+        return 0
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except OSError:
+            pass
         return 0
     except (arc.ArchiveError, OSError) as error:
         print(f"stage-model: error: {error}", file=sys.stderr)

@@ -1006,6 +1006,173 @@ class StageTest(ArchiveCase):
         self.assertIn("SHA-256", self.out.getvalue())
         self.assertFalse((other / "unsloth" / f"M-GGUF@{COMMIT[:8]}" / arc.MANIFEST).exists())
 
+    def test_help_and_no_args_include_discovery_keep_and_best_practices(self):
+        no_args = io.StringIO()
+        with contextlib.redirect_stdout(no_args), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(stage_model.main([]), 2)
+        help_out = io.StringIO()
+        with contextlib.redirect_stdout(help_out), self.assertRaises(SystemExit) as cm:
+            stage_model.main(["--help"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(no_args.getvalue(), help_out.getvalue())
+        for phrase in ("--available", "--list", "--keep", "--shared-link", ".llmp-keep",
+                       "best practices", "exit codes:", "spark-job start"):
+            self.assertIn(phrase, help_out.getvalue())
+
+    def test_keep_promotes_peer_copy_protects_from_gc_and_release_and_unkeep_unpins(self):
+        hub = gguf_repo()
+        self.assertEqual(self.archive(hub, "unsloth/M-GGUF", "--include", "M-Q4_K_M.gguf"), 0)
+        peer_store, dest = self.tmp / "peer", self.tmp / "store"
+        self.assertEqual(self.stage(peer_store, "--nas"), 0)
+        rel = f"unsloth/M-GGUF@{COMMIT[:8]}"
+
+        def fake_rsync(cmd, stdin=None):
+            for name in stdin.decode().split():
+                (dest / rel / name).write_bytes((peer_store / rel / name).read_bytes())
+
+        with unittest.mock.patch.object(stage_model, "peer_has", side_effect=lambda *a: a[2]), \
+                unittest.mock.patch.object(stage_model, "run", side_effect=fake_rsync):
+            self.assertEqual(self.stage(dest, "--keep", "prod-batch", "--host", "spark-b"), 0, self.out.getvalue())
+        self.assertTrue((dest / rel / stage_model.KEEP).is_file())
+        self.assertIn("prod-batch", (dest / rel / stage_model.KEEP).read_text())
+        self.assertFalse((dest / rel / stage_model.TEMP).exists())
+        snapshot = json.loads((self.root / "catalog/catalog.json").read_text())
+        self.assertEqual({s["host"] for s in snapshot["revisions"][0]["staged"]}, {"spark", "spark-b"})
+        # Even if a stale .llmp-temp marker exists beside .llmp-keep, gc_temp and --release refuse removal.
+        (dest / rel / stage_model.TEMP).write_text("stale\n")
+        old = time.time() - 96 * 3600
+        os.utime(dest / rel / stage_model.TEMP, (old, old))
+        self.assertEqual(stage_model.gc_temp(dest, 0), 0)
+        self.out.truncate(0)
+        self.out.seek(0)
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.out):
+            self.assertEqual(stage_model.main(["unsloth/M-GGUF", "--release", "--dest", str(dest),
+                                               "--archive", str(self.root)]), 1)
+        self.assertIn("prod-batch", self.out.getvalue())
+        self.assertTrue((dest / rel / "M-Q4_K_M.gguf").is_file())
+        # --unkeep removes .llmp-keep while preserving staged files (and works even when archive is offline).
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.out):
+            self.assertEqual(stage_model.main(["unsloth/M-GGUF", "--unkeep", "--dest", str(dest),
+                                               "--archive", str(self.tmp / "offline")]), 0)
+        self.assertFalse((dest / rel / stage_model.KEEP).exists())
+        self.assertTrue((dest / rel / "M-Q4_K_M.gguf").is_file())
+
+    def test_in_place_keep_and_shared_link_hardlinks_and_survives_store_removal(self):
+        hub = gguf_repo()
+        self.assertEqual(self.archive(hub, "unsloth/M-GGUF", "--all-variants"), 0)
+        peer_store, dest, shared = self.tmp / "peer", self.tmp / "store", self.tmp / "shared"
+        self.assertEqual(self.stage(peer_store, "--nas"), 0)
+        rel = f"unsloth/M-GGUF@{COMMIT[:8]}"
+
+        def fake_rsync(cmd, stdin=None):
+            for name in stdin.decode().split():
+                (dest / rel / name).write_bytes((peer_store / rel / name).read_bytes())
+
+        # Stage ONLY M-Q4_K_M locally as a temporary peer copy (M-Q8_0 is archived on NAS, not staged here).
+        with unittest.mock.patch.object(stage_model, "peer_has", side_effect=lambda *a: a[2]), \
+                unittest.mock.patch.object(stage_model, "run", side_effect=fake_rsync):
+            self.assertEqual(self.stage(dest, "--host", "spark-b"), 0)
+        self.assertTrue((dest / rel / stage_model.TEMP).is_file())
+        self.assertFalse((dest / rel / "M-Q8_0.gguf").exists())
+
+        # A failing --shared-link (unmanaged target) must not pin `target` or remove `.llmp-temp`.
+        unmanaged = shared / "hand-made"
+        unmanaged.mkdir(parents=True)
+        (unmanaged / "notes.txt").write_text("do not overwrite")
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.out):
+            self.assertEqual(stage_model.main(["unsloth/M-GGUF", "--shared-link", "hand-made",
+                                               "--dest", str(dest), "--shared-dir", str(shared),
+                                               "--archive", str(self.root)]), 1)
+        self.assertEqual((unmanaged / "notes.txt").read_text(), "do not overwrite")
+        self.assertTrue((dest / rel / stage_model.TEMP).is_file())
+        self.assertFalse((dest / rel / stage_model.KEEP).exists())
+
+        # Pinning + hardlinking in place without --variant pins the locally staged variant only, without
+        # pulling M-Q8_0 from NAS, promotes from .llmp-temp, and links identical inodes into shared/.
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.out):
+            self.assertEqual(stage_model.main(["unsloth/M-GGUF", "--keep", "hourly batch",
+                                               "--shared-link", "m-q4", "--dest", str(dest),
+                                               "--shared-dir", str(shared), "--archive", str(self.root),
+                                               "--host", "spark-b"]), 0, self.out.getvalue())
+        self.assertFalse((dest / rel / "M-Q8_0.gguf").exists())
+        self.assertFalse((dest / rel / stage_model.TEMP).exists())
+        self.assertTrue((dest / rel / stage_model.KEEP).is_file())
+        snapshot = json.loads((self.root / "catalog/catalog.json").read_text())
+        self.assertEqual({s["host"] for s in snapshot["revisions"][0]["staged"]}, {"spark", "spark-b"})
+        linked = shared / "m-q4" / "M-Q4_K_M.gguf"
+        self.assertTrue(linked.is_file())
+        self.assertEqual(os.stat(linked).st_ino, os.stat(dest / rel / "M-Q4_K_M.gguf").st_ino)
+        # Invalid alias names, negative --gc-temp, and repo + --remove-shared-link without --unkeep are refused.
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as bad_alias:
+            stage_model.main(["unsloth/M-GGUF", "--shared-link", "../escape", "--dest", str(dest)])
+        self.assertEqual(bad_alias.exception.code, 2)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as bad_gc:
+            stage_model.main(["--gc-temp", "-1", "--dest", str(dest)])
+        self.assertEqual(bad_gc.exception.code, 2)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as bad_rm:
+            stage_model.main(["unsloth/M-GGUF", "--remove-shared-link", "m-q4", "--shared-dir", str(shared)])
+        self.assertEqual(bad_rm.exception.code, 2)
+        # Stage M-Q8_0 without adding a shared link: --available must attach link m-q4 only to M-Q4_K_M.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(stage_model.main(["unsloth/M-GGUF", "--variant", "M-Q8_0", "--nas",
+                                               "--dest", str(dest), "--archive", str(self.root)]), 0)
+        avail = io.StringIO()
+        with contextlib.redirect_stdout(avail):
+            self.assertEqual(stage_model.main(["--available", "--archive", str(self.root),
+                                               "--dest", str(dest), "--shared-dir", str(shared)]), 0)
+        q4_line = next(l for l in avail.getvalue().splitlines() if "variant M-Q4_K_M " in l)
+        q8_line = next(l for l in avail.getvalue().splitlines() if "variant M-Q8_0 " in l)
+        self.assertIn("link ", q4_line)
+        self.assertNotIn("link ", q8_line)
+        # Even if the ~/.local/share/llmp/models/ directory were deleted, the hardlinked weights survive.
+        import shutil
+        shutil.rmtree(dest / rel)
+        self.assertEqual(linked.read_bytes(), hub.files["M-Q4_K_M.gguf"])
+        list_out = io.StringIO()
+        with contextlib.redirect_stdout(list_out):
+            self.assertEqual(stage_model.main(["--list", "--dest", str(dest), "--shared-dir", str(shared)]), 0)
+        self.assertIn("shared-link only: m-q4", list_out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(stage_model.main(["--remove-shared-link", "m-q4", "--shared-dir", str(shared)]), 0)
+        self.assertFalse((shared / "m-q4").exists())
+
+    def test_list_and_available_discover_nas_and_annotate_local_state(self):
+        hub = gguf_repo()
+        self.assertEqual(self.archive(hub, "unsloth/M-GGUF", "--include", "M-Q4_K_M.gguf"), 0)
+        dest, shared = self.tmp / "store", self.tmp / "shared"
+        self.assertEqual(self.stage(dest, "--nas", "--shared-link", "m-q4", "--shared-dir", str(shared)), 0)
+
+        avail_out = io.StringIO()
+        with contextlib.redirect_stdout(avail_out):
+            self.assertEqual(stage_model.main(["--available", "--archive", str(self.root),
+                                               "--dest", str(dest), "--shared-dir", str(shared)]), 0)
+        text = avail_out.getvalue()
+        self.assertIn("M-Q4_K_M", text)
+        self.assertNotIn("M-Q8_0", text)  # unarchived variant omitted unless --all-variants
+        self.assertIn("[local: kept (shared-link:m-q4), link", text)
+
+        all_out = io.StringIO()
+        with contextlib.redirect_stdout(all_out):
+            self.assertEqual(stage_model.main(["--available", "q8_0", "--all-variants",
+                                               "--archive", str(self.root), "--dest", str(dest),
+                                               "--shared-dir", str(shared)]), 0)
+        self.assertIn("M-Q8_0", all_out.getvalue())
+        self.assertIn("absent", all_out.getvalue())
+
+        # Word before --available (positional folded into search words) also filters cleanly.
+        folded_out = io.StringIO()
+        with contextlib.redirect_stdout(folded_out):
+            self.assertEqual(stage_model.main(["q4_k_m", "--available", "--archive", str(self.root),
+                                               "--dest", str(dest), "--shared-dir", str(shared)]), 0)
+        self.assertIn("1 of 1 archived variants on NAS", folded_out.getvalue())
+
+        list_out = io.StringIO()
+        with contextlib.redirect_stdout(list_out):
+            self.assertEqual(stage_model.main(["--list", "--dest", str(dest), "--shared-dir", str(shared)]), 0)
+        self.assertIn(f"unsloth/M-GGUF@{COMMIT[:8]}", list_out.getvalue())
+        self.assertIn("kept (shared-link:m-q4)", list_out.getvalue())
+        self.assertIn(str(shared / "m-q4"), list_out.getvalue())
+
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     seen = []

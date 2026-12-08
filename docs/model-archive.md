@@ -504,6 +504,28 @@ only if marked); `tools/require-staged` refreshes the marker's mtime, and
 copies unused that long. `--nas` skips the peer source. `--peer` is for when the
 other Spark will need the copy soon; it is not a way to keep two.
 
+**Discovery and owner-pinned shared models (`--available`, `--list`, `--keep`,
+`--shared-link`).** `stage-model` (also installed standalone at
+`~/.local/bin/stage-model` with `~/.local/lib/llmp/llmp_archive.py` on each
+Spark) covers discovery and pinning directly:
+- `stage-model --available [WORD...]` lists every archived model variant present
+  on the NAS (`/mnt/llm/checkpoints/catalog/catalog.json`) matching all words,
+  annotated with `[local: ...]` when already staged on this Spark (`--all-variants`
+  includes unarchived Hub variants).
+- `stage-model --list` lists checkpoints staged locally in
+  `~/.local/share/llmp/models/` and any zero-copy hardlink aliases in
+  `~/shared-models/`, with sizes, locally complete variants, and retention state.
+- `stage-model ORG/REPO[@COMMIT] --keep [REASON]` writes `.llmp-keep` (and
+  removes `.llmp-temp`, even when fast-copied over the direct link from the peer
+  Spark, recording the catalog `stage` event). `--release`, `--gc-temp`, and
+  agent slice/milestone disk cleanups never delete a `.llmp-keep` directory;
+  `--unkeep` removes `.llmp-keep` while leaving the files in place.
+- `--shared-link ALIAS` (implies `--keep`) atomically builds
+  `~/shared-models/<ALIAS>/` via same-filesystem hardlinks (`os.link`, 0 extra
+  disk bytes), giving external SSH/batch jobs a stable path without
+  `@<commit8>` while keeping the canonical staged directory visible to
+  `require-staged` (`--remove-shared-link ALIAS` removes the alias directory).
+
 Source checkpoints live only under `~/.local/share/llmp/models/` so this one mechanism
 tracks them. A copy made elsewhere (`reference-models/`, `mimo-reference/model`, a slice's
 `gguf-*` directory) is moved into its `<org>/<repo>@<commit8>/` directory and adopted
@@ -540,9 +562,11 @@ printing the command that stages it. Tests that need a staged source skip, namin
 when it is absent (`tests/support/staged_source.h`); serving and numerics tests
 read published artifacts only (docs/workflow-reference.md, "Model tests"). Light reads of the archive itself
 (`/mnt/llm/checkpoints/hf`, as many golden scripts do) stay allowed. Delete
-staged copies once no import or reference run needs them (rule 8's cleanup); a
-checkpoint is permanently staged on one Spark at most, the other Spark's job
-takes a temporary peer copy and releases it ([above](#staging-to-the-sparks)).
+unpinned staged copies once no import or reference run needs them (rule 8's
+cleanup), never touching directories marked `.llmp-keep` or `~/shared-models/`; a
+checkpoint is permanently staged on one Spark at most unless pinned with
+`--keep`, while the other Spark's job takes a temporary peer copy and releases
+it ([above](#staging-to-the-sparks)).
 
 ## The native importer and `llmp install`
 

@@ -78,7 +78,7 @@ description = "Show, compact or rebuild the model archive's catalog (show WORD..
 run = "python3 tools/archive-catalog"
 
 [tasks.stage]
-description = "Stage an archived revision on this Spark's model store, verified, optionally then on its peer (--peer)"
+description = "Discover (--available, --list), stage, or pin (--keep, --shared-link) archived model revisions on this Spark's store"
 run = "python3 tools/stage-model"
 
 [tasks."check:spark"]

@@ -234,7 +234,8 @@ review → commit loop, the heavy path, the ground rules in brief.
    telemetry never. Each slice cleans up on every host the day it merges or is
    abandoned (worktrees, Spark copies, raw outputs, job records, slice-only
    stores; owner, 2026-11-05), then `sudo fstrim -v /` on each Spark; keep
-   only what current or later work uses (docs/workflow-reference.md). No
+   only what current or later work uses (docs/workflow-reference.md), and never
+   delete owner-pinned staged models (`.llmp-keep`) or `~/shared-models/`. No
    archive; unused checkpoints go to the NAS; a worktree with unmerged work is
    listed for the owner, never dropped.
 9. **Hosts: the Sparks first, the workstation as overflow (owner,
@@ -408,7 +409,9 @@ review → commit loop, the heavy path, the ground rules in brief.
     self-contained (owner, 2026-11-16): import carries everything serving
     needs (tokenizer, templates, processor and media configs, auxiliary
     files), so the source checkpoint can be archived or deleted afterwards;
-    staged checkpoints stay only while an import or reference run needs them.
+    staged checkpoints stay only while an import or reference run needs them,
+    unless pinned with `.llmp-keep` (`stage-model --keep` / `--shared-link`,
+    which also exposes zero-copy hardlinks under `~/shared-models/`).
     Staging is its own `spark-job --shared` job before the GPU job, never a
     step inside a `--gpu` job (owner, 2026-11-16). One copy per model/quant
     per machine (owner, 2026-11-17): slices import into the shared store and
@@ -416,7 +419,7 @@ review → commit loop, the heavy path, the ground rules in brief.
     or checkpoint copies; a new import replaces the old one (keep both only
     while an import A/B needs them). Each staged checkpoint is kept on one
     Spark; the other gets a temporary peer copy over the direct link and
-    releases it (`stage --release`).
+    releases it (`stage --release`), unless pinned with `--keep`.
 
 ## Current status
 
