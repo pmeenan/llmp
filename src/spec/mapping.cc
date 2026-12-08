@@ -2709,7 +2709,7 @@ Status ValidateMapping(const Mapping& m) {
   }
   for (const ReadRule& r : m.reads) {
     if (!IsName(r.name) || static_cast<std::uint8_t>(r.kind) > 1 ||
-        static_cast<std::uint8_t>(r.point) > static_cast<std::uint8_t>(TapPoint::kStreamMean)) {
+        static_cast<std::uint8_t>(r.point) > static_cast<std::uint8_t>(TapPoint::kLayerMixed)) {
       return Refuse(std::format("{} read {}", where, r.name), "an invalid name, kind or point");
     }
     if (!r.layers_key.empty() && (!IsText(r.layers_key) || r.kind != ReadKind::kTap ||
@@ -3376,14 +3376,28 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
       }
     }
     // A single-width layer-out tap on a multi-stream hyper-connection target
-    // (e.g. DFlash2 on qwen4exp) collapses the layer's residual streams by
-    // mean (TapPoint::kStreamMean), matching DeepSeek V4 DSpark.
+    // (e.g. DFlash2 on qwen4exp): when the following layer starts with
+    // `hc.mix`, tap that layer's collapsed single-width input stream
+    // (`TapPoint::kLayerMixed` at `tap_layer + 1`, matching Qwen4 DFlash2 /
+    // TensorFold `Mode.mixed`); otherwise collapse the layer's residual streams
+    // by mean (`TapPoint::kStreamMean`, matching DeepSeek V4 DSpark).
     const bool hc_streams = target_stage.stream.streams > 1 &&
                             target_stage.stream.mixing.has_value() &&
                             target_stage.stream.mixing->kind == "residual.hc";
-    const TapPoint point = (r.point == TapPoint::kLayerOut && hc_streams)
-                               ? TapPoint::kStreamMean
-                               : r.point;
+    TapPoint point = r.point;
+    if (r.point == TapPoint::kLayerOut && hc_streams) {
+      const std::uint32_t next_layer = tap_layer + 1;
+      const bool next_has_hc_mix =
+          next_layer < target_stage.layers.size() &&
+          std::ranges::any_of(target_stage.layers[next_layer].components,
+                              [](const ComponentRef& c) { return c.kind == "hc.mix"; });
+      if (next_has_hc_mix) {
+        point = TapPoint::kLayerMixed;
+        tap_layer = next_layer;
+      } else {
+        point = TapPoint::kStreamMean;
+      }
+    }
     const auto tap = std::ranges::find(target_stage.taps, r.name, &FeatureTap::name);
     if (tap == target_stage.taps.end()) {
       target_stage.taps.push_back(

@@ -970,6 +970,18 @@ constexpr DraftRecipe kMtpDraft{.shape = DraftRecipe::Shape::kMtp,
                                 .head_ids = kHeadIds,
                                 .vocab_key = kRecipeDraftVocab};
 
+// The folds the GGUF converter applies to MTP (full-attention only; no GDN
+// layers, so ssm.a_neg_exp and gdn.value_heads_tiled have no tensor closure).
+constexpr std::array kMtpFolds = {
+    FoldRule{.fold = "norm.plus_one", .container = "gguf"},
+};
+constexpr std::array kMtpNativeFolds = {
+    FoldRule{.fold = "norm.plus_one", .container = "safetensors", .imported = true},
+    // MLX conversion stores the RMS scale itself; HF stores gamma - 1.
+    FoldRule{.fold = "norm.plus_one", .container = "mlx"},
+    FoldRule{.fold = "norm.plus_one", .container = "exl3", .imported = true},
+};
+
 constexpr Mapping kMtpMapping{
     .architecture = "qwen4exp-mtp",
     .version = 1,
@@ -979,7 +991,7 @@ constexpr Mapping kMtpMapping{
     .slots = kMtpSlots,
     .tensors = kMtpTensors,
     .params = kMtpParams,
-    .folds = kFolds,
+    .folds = kMtpFolds,
     .role = StageRole::kDrafter,
     .stage = "mtp",
     .reads = kMtpReads,
@@ -1597,7 +1609,7 @@ constexpr SourceDialect GgufMtpDialect(std::string_view architecture) {
       .complete_params = true,
       .params = kMtpGgufParams,
       .tensors = kMtpGgufTensors,
-      .folds = kFolds,
+      .folds = kMtpFolds,
       .tensor_aliases = kMtpGgufTensorAliases,
       .auxiliary = kMtpGgufAuxiliary,
       .requirements = kMtpGgufRequirements,
@@ -1625,7 +1637,7 @@ constexpr SourceDialect NativeMtpDialect(std::string_view architecture,
           .params = kMtpNativeParams,
           .tensors = (container == "exl3") ? std::span<const TensorRule>(kMtpTrellisTensors)
                                            : std::span<const TensorRule>(kMtpNativeTensors),
-          .folds = kNativeFolds,
+          .folds = kMtpNativeFolds,
           .tensor_aliases = kMtpNativeTensorAliases,
           .key_aliases = kMtpNativeKeyAliases,
           .auxiliary = kQwen38MtpNativeAuxiliary,

@@ -754,5 +754,13 @@ TEST(ImportDrafterNormalizeModelsTest,
   std::filesystem::remove_all(scratch, ec);
 }
 
+TEST(ImportDrafterNormalizeTest, Qwen38MtpAllDialectsPassImportMappingValidation) {
+  const auto& mtp = spec::mappings::Qwen38MtpMapping();
+  for (const std::string_view container : {"gguf", "safetensors", "mlx"}) {
+    const auto ok = ValidateImportMapping(mtp, container);
+    EXPECT_TRUE(ok) << container << ": " << (ok ? "" : ok.error().ToString());
+  }
+}
+
 }  // namespace
 }  // namespace llmp::import

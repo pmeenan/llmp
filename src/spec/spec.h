@@ -82,6 +82,7 @@ enum class TapPoint : std::uint8_t {
   kStreams,        // the hyper-connection streams after layer `layer`
   kPostFinalNorm,  // the final norm's output (layer 0)
   kStreamMean,     // the mean of the hyper-connection streams after layer `layer`
+  kLayerMixed,     // the mixed single-width input stream of layer `layer` (first `hc.mix` output)
 };
 enum class ReadKind : std::uint8_t {
   kTap,    // another stage's feature tap

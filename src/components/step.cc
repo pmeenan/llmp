@@ -2605,6 +2605,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   for (std::size_t l = 0; l < instances->layers.size(); ++l) {
     flow.carry = {};  // a layer's own
     flow.carry2 = {};
+    bool captured_layer_mixed = false;
     for (std::size_t c = 0; c < instances->layers[l].size(); ++c) {
       const Instance& in = instances->layers[l][c];
       const auto& st = stateful[l][c];
@@ -2640,6 +2641,23 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       }
       follow(flow, *out);
       narrowed = narrowed || narrow;
+      if (!captured_layer_mixed && in.def->kind == "hc.mix") {
+        captured_layer_mixed = true;
+        for (const TapWrite& tap : *taps) {
+          if (tap.tap.point != spec::TapPoint::kLayerMixed || tap.tap.layer != l) continue;
+          if (narrowed) return Refused("a layer's tap after the step narrowed its rows");
+          if (auto ok = write_tap(tap, flow.stream, false); !ok) return std::unexpected(ok.error());
+        }
+        for (const Injection& inj : *injections) {
+          for (const spec::FeatureTap& tap : inj.taps) {
+            if (tap.point != spec::TapPoint::kLayerMixed || tap.layer != l ||
+                captured.contains(tap.name))
+              continue;
+            if (narrowed) return Refused("an injection's tap after the step narrowed its rows");
+            captured.emplace(tap.name, flow.stream);
+          }
+        }
+      }
     }
     if (has_embeds && !self.inject_layers.empty()) {
       for (std::size_t k = 0; k < self.inject_layers.size(); ++k) {
@@ -2657,7 +2675,9 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       }
     }
     for (const TapWrite& tap : *taps) {
-      if (tap.tap.point == spec::TapPoint::kPostFinalNorm || tap.tap.layer != l) continue;
+      if (tap.tap.point == spec::TapPoint::kPostFinalNorm ||
+          tap.tap.point == spec::TapPoint::kLayerMixed || tap.tap.layer != l)
+        continue;
       ir::TensorId source = flow.stream;
       if (tap.tap.point == spec::TapPoint::kStreams ||
           tap.tap.point == spec::TapPoint::kStreamMean) {
@@ -2671,7 +2691,8 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     // The layer's taps an injection reads, kept for it.
     for (const Injection& inj : *injections) {
       for (const spec::FeatureTap& tap : inj.taps) {
-        if (tap.point == spec::TapPoint::kPostFinalNorm || tap.layer != l ||
+        if (tap.point == spec::TapPoint::kPostFinalNorm ||
+            tap.point == spec::TapPoint::kLayerMixed || tap.layer != l ||
             captured.contains(tap.name))
           continue;
         if (narrowed) return Refused("an injection's tap after the step narrowed its rows");
@@ -2831,7 +2852,9 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       const ir::Builder::Context caller = b.context();
       b.SetComponent(kFrameworkComponent);
       const ir::TensorId value =
-          tap->point == spec::TapPoint::kLayerOut || tap->point == spec::TapPoint::kPostFinalNorm
+          tap->point == spec::TapPoint::kLayerOut ||
+                  tap->point == spec::TapPoint::kPostFinalNorm ||
+                  tap->point == spec::TapPoint::kLayerMixed
               ? kept->second
               : TapOfStreams(b, kept->second, tap->point);
       b.SetContext(caller);

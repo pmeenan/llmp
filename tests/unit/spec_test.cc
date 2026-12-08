@@ -4851,5 +4851,33 @@ TEST(MappingTest, Qwen4MoeArchitectureAndTrailingNextNGguf) {
   EXPECT_EQ(gguf_resolved->mapping.trailing_layers_key, "nextn_predict_layers");
 }
 
+TEST(SpecTest, TapPointLayerMixedValidationAndRoundTrip) {
+  ModelSpec spec = Fixture();
+  spec.stages[0].layers[1].components.insert(spec.stages[0].layers[1].components.begin(),
+                                             C("hc.mix", {}, {}));
+  spec.stages[0].taps.push_back(
+      FeatureTap{.name = "mixed", .layer = 1, .point = TapPoint::kLayerMixed});
+  Canonicalize(spec);
+  EXPECT_TRUE(Validate(spec)) << Validate(spec).error();
+  const std::string json = ToJson(spec);
+  EXPECT_NE(json.find("\"layer_mixed\""), std::string::npos);
+  auto parsed = FromJson(json);
+  ASSERT_TRUE(parsed) << parsed.error();
+  EXPECT_EQ(*parsed, spec);
+
+  // Layer without hc.mix must be refused.
+  ModelSpec no_mix = spec;
+  no_mix.stages[0].layers[1].components.erase(no_mix.stages[0].layers[1].components.begin());
+  EXPECT_FALSE(Validate(no_mix));
+
+  // Single-stream stage must be refused.
+  ModelSpec one_stream = spec;
+  one_stream.stages[0].stream.streams = 1;
+  one_stream.stages[0].stream.mixing.reset();
+  one_stream.stages[0].taps = {
+      FeatureTap{.name = "mixed", .layer = 1, .point = TapPoint::kLayerMixed}};
+  EXPECT_FALSE(Validate(one_stream));
+}
+
 }  // namespace
 }  // namespace llmp::spec

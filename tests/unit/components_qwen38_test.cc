@@ -3230,7 +3230,7 @@ TEST(ComponentsQwen38Test, MtpJoinedEmbeddingAndFusedHcInjectMatchReference) {
   }
 }
 
-TEST(ComponentsQwen38Test, Dflash2HfComposesOntoQwen4ExpWithStreamMeanTapsAndCausalAttention) {
+TEST(ComponentsQwen38Test, Dflash2HfComposesOntoQwen4ExpWithLayerMixedTapsAndCausalAttention) {
   auto target = TargetSpec(Sources().modelopt_cutlass, fx::Form::kCutlass);
   ASSERT_TRUE(target) << target.error();
   ASSERT_EQ(target->stages.front().stream.streams, 4U);
@@ -3307,11 +3307,12 @@ TEST(ComponentsQwen38Test, Dflash2HfComposesOntoQwen4ExpWithStreamMeanTapsAndCau
                                        drafter_source, drafter_values);
   ASSERT_TRUE(composed.has_value()) << composed.error();
   ASSERT_EQ(composed->stages.size(), 2U);
-  // All 5 target taps must resolve to TapPoint::kStreamMean because qwen4exp has 4 HC streams.
+  // All 5 target taps must resolve to TapPoint::kLayerMixed at target_layer_id + 1
+  // (the attn_mix collapsed single-width input of the next layer on qwen4exp).
   ASSERT_EQ(composed->stages[0].taps.size(), 5U);
-  const std::array<std::uint32_t, 5> want_layers{19, 23, 27, 31, 35};
+  const std::array<std::uint32_t, 5> want_layers{20, 24, 28, 32, 36};
   for (std::size_t i = 0; i < 5; ++i) {
-    EXPECT_EQ(composed->stages[0].taps[i].point, spec::TapPoint::kStreamMean);
+    EXPECT_EQ(composed->stages[0].taps[i].point, spec::TapPoint::kLayerMixed);
     EXPECT_EQ(composed->stages[0].taps[i].layer, want_layers[i]);
   }
   // Causal DFlash2 must set injected_causal=true and ring cells = window + 256.
@@ -3322,6 +3323,33 @@ TEST(ComponentsQwen38Test, Dflash2HfComposesOntoQwen4ExpWithStreamMeanTapsAndCau
   ASSERT_NE(attn.Find("cells"), nullptr);
   EXPECT_EQ(std::get<std::int64_t>(attn.Find("cells")->value),
             static_cast<std::int64_t>(kWindow + 256));
+}
+
+TEST(ComponentsQwen38Test, GgufMtpFoldClosureContainsOnlyNormPlusOne) {
+  const auto& mtp = spec::mappings::Qwen38MtpMapping();
+  const auto gguf_resolved = spec::ResolveSourceMapping(mtp, "qwen4exp", "gguf");
+  ASSERT_TRUE(gguf_resolved) << gguf_resolved.error();
+  ASSERT_EQ(gguf_resolved->mapping.folds.size(), 1U);
+  EXPECT_EQ(gguf_resolved->mapping.folds[0].fold, "norm.plus_one");
+  EXPECT_EQ(gguf_resolved->mapping.folds[0].container, "gguf");
+  EXPECT_FALSE(gguf_resolved->mapping.folds[0].imported);
+
+  auto target = TargetSpec(Sources().gguf, fx::Form::kGguf);
+  ASSERT_TRUE(target) << target.error();
+  auto mtp_values = fam::Qwen38MtpValues(fam::Qwen38Flash(), 0);
+  ASSERT_TRUE(mtp_values) << mtp_values.error();
+  auto composed =
+      spec::ComposeDrafter(*target, spec::mappings::Qwen38Mapping(), mtp, Sources().mtp, *mtp_values);
+  ASSERT_TRUE(composed) << composed.error();
+  auto norm_closure = components::FoldTensors(*composed, 1, "norm.plus_one");
+  ASSERT_TRUE(norm_closure) << norm_closure.error();
+  EXPECT_FALSE(norm_closure->empty());
+  auto ssm_closure = components::FoldTensors(*composed, 1, "ssm.a_neg_exp");
+  ASSERT_TRUE(ssm_closure) << ssm_closure.error();
+  EXPECT_TRUE(ssm_closure->empty());
+  auto gdn_closure = components::FoldTensors(*composed, 1, "gdn.value_heads_tiled");
+  ASSERT_TRUE(gdn_closure) << gdn_closure.error();
+  EXPECT_TRUE(gdn_closure->empty());
 }
 
 }  // namespace

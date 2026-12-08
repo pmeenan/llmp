@@ -63,8 +63,8 @@ constexpr std::array<std::string_view, 6> kPipelines = {"llm",    "image",    "e
                                                         "speech", "decision", "video"};
 constexpr std::array<std::string_view, 6> kRoles = {"target",       "drafter",  "encoder",
                                                     "text_encoder", "denoiser", "vae"};
-constexpr std::array<std::string_view, 4> kTapPoints = {"layer_out", "streams", "post_final_norm",
-                                                        "stream_mean"};
+constexpr std::array<std::string_view, 5> kTapPoints = {"layer_out", "streams", "post_final_norm",
+                                                        "stream_mean", "layer_mixed"};
 constexpr std::array<std::string_view, 2> kReadKinds = {"tap", "state"};
 constexpr std::array kParts = {format::PartRole::kData,           format::PartRole::kCodes,
                                format::PartRole::kBlockScales,    format::PartRole::kTensorScale,
@@ -1320,9 +1320,15 @@ Status CheckStage(const ModelSpec& spec, const Stage& s, const std::string& wher
                                             : t.layer >= s.layers.size()) {
       return Refuse(at, "a layer past the stage's, or a final norm's tap without one");
     }
-    if ((t.point == TapPoint::kStreams || t.point == TapPoint::kStreamMean) &&
+    if ((t.point == TapPoint::kStreams || t.point == TapPoint::kStreamMean ||
+         t.point == TapPoint::kLayerMixed) &&
         s.stream.streams < 2) {
       return Refuse(at, "the streams of a stage with one");
+    }
+    if (t.point == TapPoint::kLayerMixed &&
+        !std::ranges::any_of(s.layers[t.layer].components,
+                             [](const ComponentRef& c) { return c.kind == "hc.mix"; })) {
+      return Refuse(at, "a layer_mixed tap on a layer without hc.mix");
     }
   }
   if (!StrictlySorted(s.reads, [](const Read& r) {
