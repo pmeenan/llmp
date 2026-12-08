@@ -44,21 +44,27 @@
 // head's own attention output (dst) and read back in step 3 by the thread that overwrites that
 // element in step 4. Bit for bit the unfused pair (unit test, tiled; key-grouped against FP64).
 
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <expected>
+#include <mutex>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #include "base/bytes.h"
 #include "common.cuh"
+#include "execution/registry.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/rms_norm_order.cuh"
+#include "providers/device_runtime.h"
 
 namespace llmp::kernels::ggml {
 namespace {
@@ -86,16 +92,20 @@ struct Smem {
       float t[kC][kAP];  // T = (I + A)^-1
       TilePair p;
     } tp;
-    float o_smem[kC][kD + 4];  // coalesced output / gated-norm staging (after P is dead)
   } w;
   union {
     float a[kC][kAP];
     TilePair tu;  // T diag(beta)
   } u;
+  // Staged v (kMode != 0, dead after Step 2b/4a) and coalesced gated-norm
+  // output staging (kGate != 0, after Step 4b): zero global v round-trip and
+  // zero pre-epilogue barrier.
+  float vo[kC][kD + 4];
   float gc[kC];
   float beta[kC];
-  float gam[kC];    // expf(gc[t])
-  float dlast[kC];  // expf(gc[kC - 1] - gc[t])
+  float gam[kC];      // expf(gc[t])
+  float inv_gam[kC];  // expf(-gc[t]) when glast > -40
+  float dlast[kC];    // expf(gc[kC - 1] - gc[t])
 };
 
 __device__ __forceinline__ std::uint32_t Smem32(const void* p) {
@@ -144,6 +154,41 @@ __device__ __forceinline__ float WarpSum(float x) {
   }
   return x;
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ float HalfWarpSum(float x) {
+#pragma unroll
+  for (int offset = 8; offset > 0; offset >>= 1) {
+    x += __shfl_xor_sync(0xffffffffu, x, offset, 16);
+  }
+  return x;
+}
+#endif
+
+constexpr int kClusterWarps = 4;
+constexpr int kClusterBV = 16 * kClusterWarps;  // 64
+
+struct ClusterSmem {
+  Pair k;
+  union {
+    Pair q;  // through the state's products
+    struct {
+      float t[kC][kAP];  // T = (I + A)^-1 (CTA 0)
+      TilePair p;        // P (computed on CTA 1, exchanged to CTA 0 via DSMEM)
+    } tp;
+  } w;
+  union {
+    float a[kC][kAP];  // A (CTA 0)
+    TilePair tu;       // T diag(beta) (computed on CTA 0, exchanged to CTA 1 via DSMEM)
+  } u;
+  float vo[kC][kClusterBV + 4];  // staged v (kMode != 0) & gated-norm staging (kGate != 0)
+  float gc[kC];
+  float beta[kC];
+  float gam[kC];      // expf(gc[t])
+  float inv_gam[kC];  // expf(-gc[t]) when glast > -40
+  float dlast[kC];    // expf(gc[kC - 1] - gc[t])
+  float norm_ss[kC];  // partial 64-col sum-of-squares for kGate != 0 DSMEM exchange
+};
 
 // The kernel's operands. Plain (kMode 0): q, k: element (d, hq, t) at
 // t * sq2 + hq * sq1 + d; v: (d, h, t) at t * sv2 + h * sv1 + d. Fused with
@@ -330,8 +375,7 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
       // four channels of the head, the window in registers; then each
       // token's L2 norm over the warp in rms_norm's float4 order (lane l
       // sums channels 4l to 4l + 3, then one warp sum), as llmp.gdn.conv.
-      // v's convolution likewise, staged in this head's state_out (dead until
-      // after all chunks; 32x128 F32 = 16 KiB/head, L2-resident).
+      // v's convolution likewise, staged in s.vo (shared memory; dead after Step 2c).
       static_assert(kNW * 4 == kC, "a warp four tokens of the chunk");
       static_assert(kBV == kD, "v staged whole in the head's output rows");
       const int first = 4 * warp;
@@ -357,9 +401,7 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
           y.w = ConvSilu(win[j].w, win[j + 1].w, win[j + 2].w, win[j + 3].w, w3, a.bias);
           if (which == 2) {
             if (first + j < n) {
-              *reinterpret_cast<float4*>(a.state_out + (static_cast<std::int64_t>(h) * kD * kD) +
-                                         (static_cast<std::int64_t>(first + j) * kD) +
-                                         (4 * lane)) = y;
+              *reinterpret_cast<float4*>(&s.vo[first + j][4 * lane]) = y;
             }
             continue;
           }
@@ -440,12 +482,15 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
         if (lane >= o) gc += y;
       }
       const float glast = __shfl_sync(0xffffffffu, gc, 31);
+      const bool fast = __all_sync(0xffffffffu, fabsf(gc) < 40.0f);
       s.gc[lane] = gc;
       s.beta[lane] = bv;
       s.gam[lane] = expf(gc);
+      s.inv_gam[lane] = fast ? expf(-gc) : 0.f;
       s.dlast[lane] = expf(glast - gc);
     }
     __syncthreads();
+    const bool fast_exp = s.inv_gam[0] != 0.f;
     // 2a. A = strictly lower beta_i e^(gc_i - gc_j) k_i.k_j (F32, to shared memory)
     // and P = lower-or-diag q_i.k_j (held in registers until q is dead):
     // 3 lower 16x16 tiles of A (warps 0..2) and 3 of P (warps 3..5) in one pass.
@@ -485,9 +530,13 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
             const int i = (16 * mt) + gi + (hi * 8);
             const int j = (16 * np) + (8 * nt) + (2 * ti);
             const float b = s.beta[i];
-            s.u.a[i][j] = i > j ? acc[nt][2 * hi] * b * expf(s.gc[i] - s.gc[j]) : 0.f;
-            s.u.a[i][j + 1] =
-                i > j + 1 ? acc[nt][(2 * hi) + 1] * b * expf(s.gc[i] - s.gc[j + 1]) : 0.f;
+            const float e0 =
+                i > j ? (fast_exp ? s.gam[i] * s.inv_gam[j] : expf(s.gc[i] - s.gc[j])) : 0.f;
+            const float e1 =
+                i > j + 1 ? (fast_exp ? s.gam[i] * s.inv_gam[j + 1] : expf(s.gc[i] - s.gc[j + 1]))
+                          : 0.f;
+            s.u.a[i][j] = i > j ? acc[nt][2 * hi] * b * e0 : 0.f;
+            s.u.a[i][j + 1] = i > j + 1 ? acc[nt][(2 * hi) + 1] * b * e1 : 0.f;
           }
         }
       }
@@ -518,7 +567,51 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
         Mma3(o[(2 * np) + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
       }
     }
-    __syncthreads();  // q is dead and A complete
+    // 2c. R = V^T - gamma o Y in place (overwriting y), and O *= gamma * scale.
+    // Done right after 2b so s.vo (v staging) is dead across all warps after the
+    // barrier below and can be reused for kGate's o_smem without an extra barrier.
+    {
+#pragma unroll
+      for (int nt = 0; nt < kNT; ++nt) {
+        float vr0 = 0.f, vr1 = 0.f, vr2 = 0.f, vr3 = 0.f;
+        const int tok0 = (8 * nt) + (2 * ti);
+        const int tok1 = tok0 + 1;
+        const int col0 = vb0 + vw + gi;
+        const int col1 = col0 + 8;
+        if constexpr (kMode == 0) {
+          if (tok0 < n) {
+            const std::int64_t r0 = (static_cast<std::int64_t>(t0 + tok0) * sv2) + (h * sv1);
+            vr0 = __ldg(v + r0 + col0);
+            vr2 = __ldg(v + r0 + col1);
+          }
+          if (tok1 < n) {
+            const std::int64_t r1 = (static_cast<std::int64_t>(t0 + tok1) * sv2) + (h * sv1);
+            vr1 = __ldg(v + r1 + col0);
+            vr3 = __ldg(v + r1 + col1);
+          }
+        } else {
+          if (tok0 < n) {
+            vr0 = s.vo[tok0][col0];
+            vr2 = s.vo[tok0][col1];
+          }
+          if (tok1 < n) {
+            vr1 = s.vo[tok1][col0];
+            vr3 = s.vo[tok1][col1];
+          }
+        }
+        const float g0 = s.gam[tok0];
+        const float g1 = s.gam[tok1];
+        y[nt][0] = vr0 - (g0 * y[nt][0]);
+        y[nt][1] = vr1 - (g1 * y[nt][1]);
+        y[nt][2] = vr2 - (g0 * y[nt][2]);
+        y[nt][3] = vr3 - (g1 * y[nt][3]);
+        o[nt][0] *= g0 * scale;
+        o[nt][1] *= g1 * scale;
+        o[nt][2] *= g0 * scale;
+        o[nt][3] *= g1 * scale;
+      }
+    }
+    __syncthreads();  // q and s.vo (v) are dead and A complete
     // 3. P = scale e^(gc_i - gc_j) (q_i.k_j), lower or diagonal, as BF16 pairs.
     if (warp >= 3 && warp < 6) {
       const int idx = warp - 3;
@@ -530,9 +623,13 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
         for (int hi = 0; hi < 2; ++hi) {
           const int i = (16 * mt) + gi + (hi * 8);
           const int j = (16 * np) + (8 * nt) + (2 * ti);
-          const float p0 = i >= j ? pacc[nt][2 * hi] * scale * expf(s.gc[i] - s.gc[j]) : 0.f;
-          const float p1 =
-              i >= j + 1 ? pacc[nt][(2 * hi) + 1] * scale * expf(s.gc[i] - s.gc[j + 1]) : 0.f;
+          const float e0 =
+              i >= j ? (fast_exp ? s.gam[i] * s.inv_gam[j] : expf(s.gc[i] - s.gc[j])) : 0.f;
+          const float e1 =
+              i >= j + 1 ? (fast_exp ? s.gam[i] * s.inv_gam[j + 1] : expf(s.gc[i] - s.gc[j + 1]))
+                         : 0.f;
+          const float p0 = i >= j ? pacc[nt][2 * hi] * scale * e0 : 0.f;
+          const float p1 = i >= j + 1 ? pacc[nt][(2 * hi) + 1] * scale * e1 : 0.f;
           std::uint32_t ph = 0, pl = 0;
           Split(p0, p1, ph, pl);
           *reinterpret_cast<std::uint32_t*>(&s.w.tp.p.hi[i][j]) = ph;
@@ -592,51 +689,7 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
       *reinterpret_cast<std::uint32_t*>(&s.u.tu.lo[i][j]) = tl;
     }
     __syncthreads();
-    // 4. R = V^T - gamma o Y in place (overwriting y), and O *= gamma * scale.
-    // Loading v here avoids holding 16 vr registers live across T-inverse (0 B stack spills).
-    {
-      const float* vs = a.state_out + (static_cast<std::int64_t>(h) * kD * kD);
-#pragma unroll
-      for (int nt = 0; nt < kNT; ++nt) {
-        float vr0 = 0.f, vr1 = 0.f, vr2 = 0.f, vr3 = 0.f;
-        const int tok0 = (8 * nt) + (2 * ti);
-        const int tok1 = tok0 + 1;
-        const int col0 = vb0 + vw + gi;
-        const int col1 = col0 + 8;
-        if constexpr (kMode == 0) {
-          if (tok0 < n) {
-            const std::int64_t r0 = (static_cast<std::int64_t>(t0 + tok0) * sv2) + (h * sv1);
-            vr0 = __ldg(v + r0 + col0);
-            vr2 = __ldg(v + r0 + col1);
-          }
-          if (tok1 < n) {
-            const std::int64_t r1 = (static_cast<std::int64_t>(t0 + tok1) * sv2) + (h * sv1);
-            vr1 = __ldg(v + r1 + col0);
-            vr3 = __ldg(v + r1 + col1);
-          }
-        } else {
-          if (tok0 < n) {
-            vr0 = __ldcg(vs + (static_cast<std::int64_t>(tok0) * kD) + col0);
-            vr2 = __ldcg(vs + (static_cast<std::int64_t>(tok0) * kD) + col1);
-          }
-          if (tok1 < n) {
-            vr1 = __ldcg(vs + (static_cast<std::int64_t>(tok1) * kD) + col0);
-            vr3 = __ldcg(vs + (static_cast<std::int64_t>(tok1) * kD) + col1);
-          }
-        }
-        const float g0 = s.gam[tok0];
-        const float g1 = s.gam[tok1];
-        y[nt][0] = vr0 - (g0 * y[nt][0]);
-        y[nt][1] = vr1 - (g1 * y[nt][1]);
-        y[nt][2] = vr2 - (g0 * y[nt][2]);
-        y[nt][3] = vr3 - (g1 * y[nt][3]);
-        o[nt][0] *= g0 * scale;
-        o[nt][1] *= g1 * scale;
-        o[nt][2] *= g0 * scale;
-        o[nt][3] *= g1 * scale;
-      }
-    }
-    // Vn^T = R Tu^T (on-the-fly Split of R from y).
+    // 4. Vn^T = R Tu^T (on-the-fly Split of R from y).
     float vn[kNT][4] = {};
 #pragma unroll
     for (int ks = 0; ks < kC / 16; ++ks) {
@@ -686,39 +739,47 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
         }
       }
     } else {
-      // Coalesced gated-norm epilogue through s.w.o_smem (reusing dead s.w.tp):
-      // turns strided scalar loads/stores of z and dst into 128 B float4/uint2 transactions
-      // and computes RMS norm in rms_norm's coalesced float4 WarpSum order.
+      // Coalesced gated-norm epilogue through s.vo (dead since Step 2c, so no
+      // pre-write barrier needed): pre-issue all 4 z loads up front to hide DRAM/L2
+      // latency behind the RMS-norm WarpSum and rsqrtf.
       static_assert(kBV == kD && kNW == 8, "a CTA the head's whole row");
-      __syncthreads();  // s.w.tp.p is dead across all warps
 #pragma unroll
       for (int nt = 0; nt < kNT; ++nt) {
         const int tok0 = (8 * nt) + (2 * ti);
         const int col0 = vw + gi;
-        s.w.o_smem[tok0][col0] = o[nt][0];
-        s.w.o_smem[tok0 + 1][col0] = o[nt][1];
-        s.w.o_smem[tok0][col0 + 8] = o[nt][2];
-        s.w.o_smem[tok0 + 1][col0 + 8] = o[nt][3];
+        s.vo[tok0][col0] = o[nt][0];
+        s.vo[tok0 + 1][col0] = o[nt][1];
+        s.vo[tok0][col0 + 8] = o[nt][2];
+        s.vo[tok0 + 1][col0 + 8] = o[nt][3];
       }
       __syncthreads();
       const int first = 4 * warp;
       using Z = std::conditional_t<kGate == 2, __nv_bfloat16, float>;
       const Z* __restrict__ zp = static_cast<const Z*>(a.z);
       const float4 nw = __ldg(reinterpret_cast<const float4*>(a.norm_w) + lane);
+      float4 zv[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int tok = first + j;
         if (tok < n) {
-          const float4 ov = *reinterpret_cast<const float4*>(&s.w.o_smem[tok][4 * lane]);
+          const std::int64_t at =
+              (static_cast<std::int64_t>(t0 + tok) * so) + (h * kD) + (4 * lane);
+          zv[j] = Load4(zp + at);
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int tok = first + j;
+        if (tok < n) {
+          const float4 ov = *reinterpret_cast<const float4*>(&s.vo[tok][4 * lane]);
           const float sum = WarpSum(RmsNormAdd4(0.0f, ov));
           const float r = rsqrtf(fmaf(sum, 1.0f / kD, a.norm_eps));
           const std::int64_t at =
               (static_cast<std::int64_t>(t0 + tok) * so) + (h * kD) + (4 * lane);
-          const float4 zv = Load4(zp + at);
-          const float4 out4 = make_float4(r * ov.x * nw.x * GateAct(zv.x, a.silu),
-                                          r * ov.y * nw.y * GateAct(zv.y, a.silu),
-                                          r * ov.z * nw.z * GateAct(zv.z, a.silu),
-                                          r * ov.w * nw.w * GateAct(zv.w, a.silu));
+          const float4 out4 = make_float4(r * ov.x * nw.x * GateAct(zv[j].x, a.silu),
+                                          r * ov.y * nw.y * GateAct(zv[j].y, a.silu),
+                                          r * ov.z * nw.z * GateAct(zv[j].z, a.silu),
+                                          r * ov.w * nw.w * GateAct(zv[j].w, a.silu));
           if constexpr (kOutBf16) {
             const __nv_bfloat162 b0 = __floats2bfloat162_rn(out4.x, out4.y);
             const __nv_bfloat162 b1 = __floats2bfloat162_rn(out4.z, out4.w);
@@ -773,6 +834,640 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
     *reinterpret_cast<float2*>(s1 + (static_cast<std::int64_t>(vb0 + vw + gi + 8) * kD) + kk) =
         make_float2(hs[nt][2], hs[nt][3]);
   }
+}
+
+// 2-CTA thread-block cluster variant (gated on execution::Feature::kClusters):
+// splits each 128-wide value head into two 64-column CTAs (clusterDim.y = 2,
+// 4 warps = 128 threads/CTA, __launch_bounds__(128, 2)), activating all SMs
+// when heads < SMs (e.g. 32 heads -> 64 CTAs across 48 SMs on GB10).
+// CTA 0 computes (A, T, Tu); CTA 1 computes P and overlaps V load + R/O scaling;
+// one cluster.sync() exchanges Tu and P (5 KiB each) via DSMEM with a split
+// barrier hidden behind Vn/O MMAs; kGate != 0 exchanges 32 partial sum-of-squares
+// floats (128 B) via DSMEM for full 128-wide RMS norm.
+template <int kMode, int kGate = 0, bool kOutBf16 = false>
+__global__ void __launch_bounds__(128, 2) GdnChunkedClusterKernel(const ChunkArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  using X = std::conditional_t<kMode == 2, __nv_bfloat16, float>;
+  namespace cg = cooperative_groups;
+  const cg::cluster_group cluster = cg::this_cluster();
+  const float* __restrict__ q = a.q;
+  const float* __restrict__ k = a.k;
+  const float* __restrict__ v = a.v;
+  const X* __restrict__ x = static_cast<const X*>(a.x);
+  const float* __restrict__ g = a.g;
+  const float* __restrict__ beta = a.beta;
+  const int heads = a.heads;
+  const int tokens = a.tokens;
+  const std::int64_t sq1 = a.sq1, sq2 = a.sq2, sv1 = a.sv1, sv2 = a.sv2, sb1 = a.sb1, sb2 = a.sb2;
+  const float scale = a.scale;
+  float* __restrict__ dst = a.dst;
+  constexpr int kNW = kClusterWarps;  // 4
+  constexpr int kBV = kClusterBV;     // 64
+  constexpr int kThreads = 32 * kNW;  // 128
+  static_assert(kBV * 2 == kD, "2-CTA cluster covers kD=128 value columns");
+  extern __shared__ __align__(16) unsigned char raw[];
+  ClusterSmem& s = *reinterpret_cast<ClusterSmem*>(raw);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid % 32;
+  const int warp = tid / 32;
+  const int gi = lane / 4;
+  const int ti = lane % 4;
+  const int h = static_cast<int>(blockIdx.x);
+  const int rank = static_cast<int>(cluster.block_rank());
+  const int vb0 = rank * kBV;  // 0 for rank 0, 64 for rank 1
+  const int hq = a.grouped ? h / (heads / a.qk_heads) : h % a.qk_heads;
+  const int vw = 16 * warp;  // 0, 16, 32, 48
+
+  // H^T rows (value columns vb0 + vw + gi (+8)), columns k = 8 nt + 2 ti (+1).
+  float hs[16][4];
+  {
+    const float* s0 = a.state_in + (static_cast<std::int64_t>(h) * kD * kD);
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+      const int kk = (8 * nt) + (2 * ti);
+      const float2 lo = *reinterpret_cast<const float2*>(
+          s0 + (static_cast<std::int64_t>(vb0 + vw + gi) * kD) + kk);
+      const float2 hi = *reinterpret_cast<const float2*>(
+          s0 + (static_cast<std::int64_t>(vb0 + vw + gi + 8) * kD) + kk);
+      hs[nt][0] = lo.x;
+      hs[nt][1] = lo.y;
+      hs[nt][2] = hi.x;
+      hs[nt][3] = hi.y;
+    }
+  }
+  const std::int64_t so = static_cast<std::int64_t>(heads) * kD;
+  const int chunks = static_cast<int>((static_cast<std::int64_t>(tokens) + kC - 1) / kC);
+  for (int c = 0; c < chunks; ++c) {
+    const int t0 = c * kC;
+    const int n = min(kC, tokens - t0);
+    // 1. Load k and q as BF16 pairs (zero rows past n), and conv+SiLU v for kMode != 0.
+    if constexpr (kMode == 0) {
+#pragma unroll
+      for (int batch = 0; batch < 2; ++batch) {
+        float4 kf[4], qf[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int i = tid + (((batch * 4) + u) * kThreads);
+          const int tok = i / (kD / 4);
+          const int c4 = i % (kD / 4);
+          kf[u] = make_float4(0.f, 0.f, 0.f, 0.f);
+          qf[u] = kf[u];
+          if (tok < n) {
+            const std::int64_t at =
+                (static_cast<std::int64_t>(t0 + tok) * sq2) + (hq * sq1) + (4 * c4);
+            kf[u] = __ldg(reinterpret_cast<const float4*>(k + at));
+            qf[u] = __ldg(reinterpret_cast<const float4*>(q + at));
+          }
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int i = tid + (((batch * 4) + u) * kThreads);
+          const int tok = i / (kD / 4);
+          const int c4 = i % (kD / 4);
+          std::uint32_t h0 = 0, l0 = 0, h1 = 0, l1 = 0;
+          Split(kf[u].x, kf[u].y, h0, l0);
+          Split(kf[u].z, kf[u].w, h1, l1);
+          *reinterpret_cast<uint2*>(&s.k.hi[tok][4 * c4]) = make_uint2(h0, h1);
+          *reinterpret_cast<uint2*>(&s.k.lo[tok][4 * c4]) = make_uint2(l0, l1);
+          Split(qf[u].x, qf[u].y, h0, l0);
+          Split(qf[u].z, qf[u].w, h1, l1);
+          *reinterpret_cast<uint2*>(&s.w.q.hi[tok][4 * c4]) = make_uint2(h0, h1);
+          *reinterpret_cast<uint2*>(&s.w.q.lo[tok][4 * c4]) = make_uint2(l0, l1);
+        }
+      }
+    } else {
+      // k and q: each of the 4 warps processes 8 tokens in two 4-token passes
+      // reusing the overlapping 3-row history tail across passes.
+      const int base_tok = 8 * warp;
+#pragma unroll
+      for (int which = 0; which < 2; ++which) {
+        const int c0 = (which == 0 ? (a.qk_channels / 2) + (hq * kD) : hq * kD) + (4 * lane);
+        const float4 w0 = __ldg(reinterpret_cast<const float4*>(a.weight) + c0);
+        const float4 w1 = __ldg(reinterpret_cast<const float4*>(a.weight) + c0 + 1);
+        const float4 w2 = __ldg(reinterpret_cast<const float4*>(a.weight) + c0 + 2);
+        const float4 w3 = __ldg(reinterpret_cast<const float4*>(a.weight) + c0 + 3);
+        Pair& dstp = which == 0 ? s.k : s.w.q;
+        float4 win[7];
+        LoadWindow(win, x, a.history, a.channels, c0, t0 + base_tok - 3, tokens);
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+          if (pass == 1) {
+            win[0] = win[4];
+            win[1] = win[5];
+            win[2] = win[6];
+#pragma unroll
+            for (int r = 3; r < 7; ++r) {
+              const int row = t0 + base_tok + 1 + r;
+              if (row < tokens) {
+                win[r] = Load4(x + (static_cast<std::int64_t>(row) * a.channels) + c0);
+              } else {
+                win[r] = make_float4(0.f, 0.f, 0.f, 0.f);
+              }
+            }
+          }
+          const int first = base_tok + (4 * pass);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            float4 y;
+            y.x = ConvSilu(win[j].x, win[j + 1].x, win[j + 2].x, win[j + 3].x, w0, a.bias);
+            y.y = ConvSilu(win[j].y, win[j + 1].y, win[j + 2].y, win[j + 3].y, w1, a.bias);
+            y.z = ConvSilu(win[j].z, win[j + 1].z, win[j + 2].z, win[j + 3].z, w2, a.bias);
+            y.w = ConvSilu(win[j].w, win[j + 1].w, win[j + 2].w, win[j + 3].w, w3, a.bias);
+            const float tmp = WarpSum(RmsNormAdd4(0.0f, y));
+            const float sc = RmsNormScale(tmp, kD, a.eps, RmsNormOrderOf(kD, true));
+            const int tok = first + j;
+            if (tok < n) {
+              y.x = (a.l2_scale * (sc * y.x)) + a.bias;
+              y.y = (a.l2_scale * (sc * y.y)) + a.bias;
+              y.z = (a.l2_scale * (sc * y.z)) + a.bias;
+              y.w = (a.l2_scale * (sc * y.w)) + a.bias;
+            } else {
+              y = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+            std::uint32_t h0 = 0, l0 = 0, h1 = 0, l1 = 0;
+            Split(y.x, y.y, h0, l0);
+            Split(y.z, y.w, h1, l1);
+            *reinterpret_cast<uint2*>(&dstp.hi[tok][4 * lane]) = make_uint2(h0, h1);
+            *reinterpret_cast<uint2*>(&dstp.lo[tok][4 * lane]) = make_uint2(l0, l1);
+          }
+        }
+      }
+      // v: only this CTA's 64 value columns; each half-warp handles 4 tokens x 64 cols
+      // so all 32 tokens finish in a single pass with 100% lane utilization.
+      {
+        const int half = lane >> 4;
+        const int lane16 = lane & 15;
+        const int first_v = (8 * warp) + (4 * half);
+        const int c0_v = a.qk_channels + (h * kD) + vb0 + (4 * lane16);
+        float4 win[7];
+        LoadWindow(win, x, a.history, a.channels, c0_v, t0 + first_v - 3, tokens);
+        const float4 w0 = __ldg(reinterpret_cast<const float4*>(a.weight) + c0_v);
+        const float4 w1 = __ldg(reinterpret_cast<const float4*>(a.weight) + c0_v + 1);
+        const float4 w2 = __ldg(reinterpret_cast<const float4*>(a.weight) + c0_v + 2);
+        const float4 w3 = __ldg(reinterpret_cast<const float4*>(a.weight) + c0_v + 3);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float4 y;
+          y.x = ConvSilu(win[j].x, win[j + 1].x, win[j + 2].x, win[j + 3].x, w0, a.bias);
+          y.y = ConvSilu(win[j].y, win[j + 1].y, win[j + 2].y, win[j + 3].y, w1, a.bias);
+          y.z = ConvSilu(win[j].z, win[j + 1].z, win[j + 2].z, win[j + 3].z, w2, a.bias);
+          y.w = ConvSilu(win[j].w, win[j + 1].w, win[j + 2].w, win[j + 3].w, w3, a.bias);
+          if (first_v + j < n) {
+            *reinterpret_cast<float4*>(&s.vo[first_v + j][4 * lane16]) = y;
+          }
+        }
+      }
+    }
+    if constexpr (kGate == 2) {
+      using Z = __nv_bfloat16;
+      constexpr int kLines = kBV * static_cast<int>(sizeof(Z)) / 128;  // 1
+      for (int pass = c == 0 ? 0 : 1; pass < 2; ++pass) {
+        const int tz = t0 + (pass * kC);
+        const int nz = min(kC, tokens - tz);
+        for (int i = tid; i < nz * kLines; i += kThreads) {
+          const Z* line = static_cast<const Z*>(a.z) +
+                          (static_cast<std::int64_t>(tz + (i / kLines)) * so) + (h * kD) + vb0 +
+                          ((i % kLines) * (128 / static_cast<int>(sizeof(Z))));
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(line));
+        }
+      }
+    }
+    if (c + 1 < chunks) {
+      const int t1 = t0 + kC;
+      const int n1 = min(kC, tokens - t1);
+      for (int i = tid; i < n1 * 10; i += kThreads) {
+        const int tok = i / 10;
+        const int part = i % 10;
+        if constexpr (kMode == 0) {
+          const float* base =
+              part < 4 ? k + (static_cast<std::int64_t>(t1 + tok) * sq2) + (hq * sq1) + (part * 32)
+              : part < 8
+                  ? q + (static_cast<std::int64_t>(t1 + tok) * sq2) + (hq * sq1) + ((part - 4) * 32)
+                  : v + (static_cast<std::int64_t>(t1 + tok) * sv2) + (h * sv1) + vb0 +
+                        ((part - 8) * 32);
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(base));
+        } else {
+          const int channel = part < 4   ? (a.qk_channels / 2) + (hq * kD) + (part * 32)
+                              : part < 8 ? (hq * kD) + ((part - 4) * 32)
+                                         : a.qk_channels + (h * kD) + vb0 + ((part - 8) * 32);
+          const X* base = x + (static_cast<std::int64_t>(t1 + tok) * a.channels) + channel;
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(base));
+        }
+      }
+    }
+    if (warp == 0) {
+      float gv = 0.f, bv = 0.f;
+      if (lane < n) {
+        const std::int64_t gb = (static_cast<std::int64_t>(t0 + lane) * sb2) + (h * sb1);
+        gv = g[gb];
+        bv = beta[gb];
+      }
+      float gc = gv;
+#pragma unroll
+      for (int o = 1; o < 32; o <<= 1) {
+        const float y = __shfl_up_sync(0xffffffffu, gc, o);
+        if (lane >= o) gc += y;
+      }
+      const float glast = __shfl_sync(0xffffffffu, gc, 31);
+      const bool fast = __all_sync(0xffffffffu, fabsf(gc) < 40.0f);
+      s.gc[lane] = gc;
+      s.beta[lane] = bv;
+      s.gam[lane] = expf(gc);
+      s.inv_gam[lane] = fast ? expf(-gc) : 0.f;
+      s.dlast[lane] = expf(glast - gc);
+    }
+    __syncthreads();
+    const bool fast_exp = s.inv_gam[0] != 0.f;
+    // 2a. Split across cluster: CTA 0 warps 0..2 compute A (3 lower tiles);
+    // CTA 1 warps 0..2 compute P (3 lower tiles, held in pacc until q is dead).
+    float pacc[2][4] = {};
+    if (warp < 3) {
+      const bool is_p = (rank == 1);
+      const int idx = warp;
+      const int mt = TileMt(idx);
+      const int np = TileNp(idx);
+      float acc[2][4] = {};
+      const Pair& px = is_p ? s.w.q : s.k;
+#pragma unroll
+      for (int ks = 0; ks < kD / 16; ++ks) {
+        const int ar = (16 * mt) + (lane % 8) + (((lane / 8) % 2) * 8);
+        const int ac = (16 * ks) + ((lane / 16) * 8);
+        const int br = (16 * np) + (lane % 8) + ((lane / 16) * 8);
+        const int bc = (16 * ks) + (((lane / 8) % 2) * 8);
+        std::uint32_t ah[4], al[4], bh[4], bl[4];
+        Ldsm4(ah, &px.hi[ar][ac]);
+        Ldsm4(al, &px.lo[ar][ac]);
+        Ldsm4(bh, &s.k.hi[br][bc]);
+        Ldsm4(bl, &s.k.lo[br][bc]);
+        Mma3(acc[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
+        Mma3(acc[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+      }
+      if (is_p) {
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) pacc[nt][e] = acc[nt][e];
+        }
+      } else {
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+          for (int hi = 0; hi < 2; ++hi) {
+            const int i = (16 * mt) + gi + (hi * 8);
+            const int j = (16 * np) + (8 * nt) + (2 * ti);
+            const float b = s.beta[i];
+            const float e0 =
+                i > j ? (fast_exp ? s.gam[i] * s.inv_gam[j] : expf(s.gc[i] - s.gc[j])) : 0.f;
+            const float e1 =
+                i > j + 1 ? (fast_exp ? s.gam[i] * s.inv_gam[j + 1] : expf(s.gc[i] - s.gc[j + 1]))
+                          : 0.f;
+            s.u.a[i][j] = i > j ? acc[nt][2 * hi] * b * e0 : 0.f;
+            s.u.a[i][j + 1] = i > j + 1 ? acc[nt][(2 * hi) + 1] * b * e1 : 0.f;
+          }
+        }
+      }
+    }
+    // 2b. State products for this CTA's 64 value columns (4 warps x 16 cols):
+    // Y = S^T K^T, O = S^T Q^T.
+    constexpr int kNT = kC / 8;  // 4
+    float y[kNT][4] = {};
+    float o[kNT][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < kD / 16; ++ks) {
+      std::uint32_t ah[4], al[4];
+      Split(hs[2 * ks][0], hs[2 * ks][1], ah[0], al[0]);
+      Split(hs[2 * ks][2], hs[2 * ks][3], ah[1], al[1]);
+      Split(hs[(2 * ks) + 1][0], hs[(2 * ks) + 1][1], ah[2], al[2]);
+      Split(hs[(2 * ks) + 1][2], hs[(2 * ks) + 1][3], ah[3], al[3]);
+#pragma unroll
+      for (int np = 0; np < kC / 16; ++np) {
+        std::uint32_t bh[4], bl[4];
+        const int row = (16 * np) + (lane % 8) + ((lane / 16) * 8);
+        const int col = (16 * ks) + (((lane / 8) % 2) * 8);
+        Ldsm4(bh, &s.k.hi[row][col]);
+        Ldsm4(bl, &s.k.lo[row][col]);
+        Mma3(y[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
+        Mma3(y[(2 * np) + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+        Ldsm4(bh, &s.w.q.hi[row][col]);
+        Ldsm4(bl, &s.w.q.lo[row][col]);
+        Mma3(o[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
+        Mma3(o[(2 * np) + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+      }
+    }
+    __syncthreads();  // q is dead locally; on CTA 0, A is complete
+    auto load_v_and_scale_ro = [&]() __attribute__((always_inline)) {
+#pragma unroll
+      for (int nt = 0; nt < kNT; ++nt) {
+        float vr0 = 0.f, vr1 = 0.f, vr2 = 0.f, vr3 = 0.f;
+        const int tok0 = (8 * nt) + (2 * ti);
+        const int tok1 = tok0 + 1;
+        const int lcol0 = vw + gi;
+        const int lcol1 = lcol0 + 8;
+        if constexpr (kMode == 0) {
+          const int col0 = vb0 + lcol0;
+          const int col1 = vb0 + lcol1;
+          if (tok0 < n) {
+            const std::int64_t r0 = (static_cast<std::int64_t>(t0 + tok0) * sv2) + (h * sv1);
+            vr0 = __ldg(v + r0 + col0);
+            vr2 = __ldg(v + r0 + col1);
+          }
+          if (tok1 < n) {
+            const std::int64_t r1 = (static_cast<std::int64_t>(t0 + tok1) * sv2) + (h * sv1);
+            vr1 = __ldg(v + r1 + col0);
+            vr3 = __ldg(v + r1 + col1);
+          }
+        } else {
+          if (tok0 < n) {
+            vr0 = s.vo[tok0][lcol0];
+            vr2 = s.vo[tok0][lcol1];
+          }
+          if (tok1 < n) {
+            vr1 = s.vo[tok1][lcol0];
+            vr3 = s.vo[tok1][lcol1];
+          }
+        }
+        const float g0 = s.gam[tok0];
+        const float g1 = s.gam[tok1];
+        y[nt][0] = vr0 - (g0 * y[nt][0]);
+        y[nt][1] = vr1 - (g1 * y[nt][1]);
+        y[nt][2] = vr2 - (g0 * y[nt][2]);
+        y[nt][3] = vr3 - (g1 * y[nt][3]);
+        o[nt][0] *= g0 * scale;
+        o[nt][1] *= g1 * scale;
+        o[nt][2] *= g0 * scale;
+        o[nt][3] *= g1 * scale;
+      }
+    };
+    // 3. CTA 0 computes exact FP32 T = (I + A)^-1 and Tu = T diag(beta);
+    // CTA 1 computes P and overlaps V load + R/O scaling while CTA 0 finishes T.
+    if (rank == 0) {
+      if (warp < 2 && lane < 16) {
+        const int b0 = 16 * warp;
+        const int cc = lane;
+        float xv[16];
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+          float acc = 0.f;
+#pragma unroll
+          for (int j = 0; j < r; ++j) acc = fmaf(s.u.a[b0 + r][b0 + j], xv[j], acc);
+          xv[r] = r == cc ? 1.f : (r < cc ? 0.f : -acc);
+        }
+#pragma unroll
+        for (int r = 0; r < 16; ++r) s.w.tp.t[b0 + r][b0 + cc] = xv[r];
+      }
+      __syncthreads();
+#pragma unroll
+      for (int e = tid; e < 256; e += kThreads) {
+        const int r = e >> 4;
+        const int c_col = e & 15;
+        float acc = s.u.a[16 + r][c_col];
+        for (int l = c_col + 1; l < 16; ++l) {
+          acc = fmaf(s.u.a[16 + r][l], s.w.tp.t[l][c_col], acc);
+        }
+        s.w.tp.t[r][16 + c_col] = acc;
+      }
+      __syncthreads();
+#pragma unroll
+      for (int e = tid; e < 256; e += kThreads) {
+        const int r = e >> 4;
+        const int c_col = e & 15;
+        float acc = s.w.tp.t[r][16 + c_col];
+        for (int l = 0; l < r; ++l) {
+          acc = fmaf(s.w.tp.t[16 + r][16 + l], s.w.tp.t[l][16 + c_col], acc);
+        }
+        s.w.tp.t[16 + r][c_col] = -acc;
+      }
+      __syncthreads();
+#pragma unroll
+      for (int e = tid; e < kC * kC / 2; e += kThreads) {
+        const int i = e / (kC / 2);
+        const int j = 2 * (e % (kC / 2));
+        std::uint32_t th = 0, tl = 0;
+        Split(j <= i ? s.w.tp.t[i][j] * s.beta[j] : 0.f,
+              j + 1 <= i ? s.w.tp.t[i][j + 1] * s.beta[j + 1] : 0.f, th, tl);
+        *reinterpret_cast<std::uint32_t*>(&s.u.tu.hi[i][j]) = th;
+        *reinterpret_cast<std::uint32_t*>(&s.u.tu.lo[i][j]) = tl;
+      }
+    } else {
+      if (warp < 3) {
+        const int idx = warp;
+        const int mt = TileMt(idx);
+        const int np = TileNp(idx);
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+          for (int hi = 0; hi < 2; ++hi) {
+            const int i = (16 * mt) + gi + (hi * 8);
+            const int j = (16 * np) + (8 * nt) + (2 * ti);
+            const float e0 =
+                i >= j ? (fast_exp ? s.gam[i] * s.inv_gam[j] : expf(s.gc[i] - s.gc[j])) : 0.f;
+            const float e1 =
+                i >= j + 1 ? (fast_exp ? s.gam[i] * s.inv_gam[j + 1] : expf(s.gc[i] - s.gc[j + 1]))
+                           : 0.f;
+            const float p0 = i >= j ? pacc[nt][2 * hi] * scale * e0 : 0.f;
+            const float p1 = i >= j + 1 ? pacc[nt][(2 * hi) + 1] * scale * e1 : 0.f;
+            std::uint32_t ph = 0, pl = 0;
+            Split(p0, p1, ph, pl);
+            *reinterpret_cast<std::uint32_t*>(&s.w.tp.p.hi[i][j]) = ph;
+            *reinterpret_cast<std::uint32_t*>(&s.w.tp.p.lo[i][j]) = pl;
+          }
+        }
+      }
+      load_v_and_scale_ro();
+    }
+    cluster.sync();
+    // 3d. DSMEM exchange: CTA 0 copies P from CTA 1; CTA 1 copies Tu from CTA 0 (5,120 B each).
+    static_assert(sizeof(TilePair) % sizeof(uint4) == 0);
+    constexpr int kTilePairU4 = static_cast<int>(sizeof(TilePair) / sizeof(uint4));
+    if (rank == 0) {
+      const uint4* peer_p = reinterpret_cast<const uint4*>(cluster.map_shared_rank(&s.w.tp.p, 1));
+      uint4* local_p = reinterpret_cast<uint4*>(&s.w.tp.p);
+      for (int i = tid; i < kTilePairU4; i += kThreads) {
+        local_p[i] = peer_p[i];
+      }
+      load_v_and_scale_ro();
+    } else {
+      const uint4* peer_tu = reinterpret_cast<const uint4*>(cluster.map_shared_rank(&s.u.tu, 0));
+      uint4* local_tu = reinterpret_cast<uint4*>(&s.u.tu);
+      for (int i = tid; i < kTilePairU4; i += kThreads) {
+        local_tu[i] = peer_tu[i];
+      }
+    }
+    // Signal peer that our DSMEM read is done; wait is deferred until after Step 4b MMAs.
+    auto dsmem_done = cluster.barrier_arrive();
+    __syncthreads();
+    // 4. Vn^T = R Tu^T (on-the-fly Split of R from y).
+    float vn[kNT][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < kC / 16; ++ks) {
+      std::uint32_t ah[4], al[4];
+      Split(y[2 * ks][0], y[2 * ks][1], ah[0], al[0]);
+      Split(y[2 * ks][2], y[2 * ks][3], ah[1], al[1]);
+      Split(y[(2 * ks) + 1][0], y[(2 * ks) + 1][1], ah[2], al[2]);
+      Split(y[(2 * ks) + 1][2], y[(2 * ks) + 1][3], ah[3], al[3]);
+#pragma unroll
+      for (int np = ks; np < kC / 16; ++np) {
+        const int row = (16 * np) + (lane % 8) + ((lane / 16) * 8);
+        const int col = (16 * ks) + (((lane / 8) % 2) * 8);
+        std::uint32_t bh[4], bl[4];
+        Ldsm4(bh, &s.u.tu.hi[row][col]);
+        Ldsm4(bl, &s.u.tu.lo[row][col]);
+        Mma3(vn[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
+        Mma3(vn[(2 * np) + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+      }
+    }
+    // O^T += Vn^T P^T (on-the-fly Split of vn).
+#pragma unroll
+    for (int ks = 0; ks < kC / 16; ++ks) {
+      std::uint32_t ah[4], al[4];
+      Split(vn[2 * ks][0], vn[2 * ks][1], ah[0], al[0]);
+      Split(vn[2 * ks][2], vn[2 * ks][3], ah[1], al[1]);
+      Split(vn[(2 * ks) + 1][0], vn[(2 * ks) + 1][1], ah[2], al[2]);
+      Split(vn[(2 * ks) + 1][2], vn[(2 * ks) + 1][3], ah[3], al[3]);
+#pragma unroll
+      for (int np = ks; np < kC / 16; ++np) {
+        const int row = (16 * np) + (lane % 8) + ((lane / 16) * 8);
+        const int col = (16 * ks) + (((lane / 8) % 2) * 8);
+        std::uint32_t bh[4], bl[4];
+        Ldsm4(bh, &s.w.tp.p.hi[row][col]);
+        Ldsm4(bl, &s.w.tp.p.lo[row][col]);
+        Mma3(o[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
+        Mma3(o[(2 * np) + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+      }
+    }
+    // Ensure peer has finished reading our s.w.tp.p / s.u.tu before reusing s.w for
+    // o_smem (kGate != 0) or next chunk's q/a.
+    cluster.barrier_wait(std::move(dsmem_done));
+    if constexpr (kGate == 0) {
+#pragma unroll
+      for (int nt = 0; nt < kNT; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int tok = (8 * nt) + (2 * ti) + (e % 2);
+          const int col = vb0 + vw + gi + ((e / 2) * 8);
+          if (tok < n) dst[(static_cast<std::int64_t>(t0 + tok) * so) + (h * kD) + col] = o[nt][e];
+        }
+      }
+    } else {
+      // Coalesced gated-norm epilogue: each CTA stages its 64 columns in s.vo
+      // (dead since load_v_and_scale_ro, before Step 4b's __syncthreads()),
+      // reduces partial sum-of-squares per token over 64 columns, exchanges 32
+      // floats (128 B) via DSMEM, then writes its 64 output columns.
+#pragma unroll
+      for (int nt = 0; nt < kNT; ++nt) {
+        const int tok0 = (8 * nt) + (2 * ti);
+        const int col0 = vw + gi;
+        s.vo[tok0][col0] = o[nt][0];
+        s.vo[tok0 + 1][col0] = o[nt][1];
+        s.vo[tok0][col0 + 8] = o[nt][2];
+        s.vo[tok0 + 1][col0 + 8] = o[nt][3];
+      }
+      __syncthreads();
+      const int half = lane >> 4;
+      const int lane16 = lane & 15;
+      const int first = 8 * warp;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int tok = first + (2 * j) + half;
+        const float4 ov = tok < n ? *reinterpret_cast<const float4*>(&s.vo[tok][4 * lane16])
+                                  : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float ss = HalfWarpSum(RmsNormAdd4(0.0f, ov));
+        if (tok < n && lane16 == 0) s.norm_ss[tok] = ss;
+      }
+      cluster.sync();
+      const float* peer_ss = cluster.map_shared_rank(s.norm_ss, 1 - rank);
+      using Z = std::conditional_t<kGate == 2, __nv_bfloat16, float>;
+      const Z* __restrict__ zp = static_cast<const Z*>(a.z);
+      const float4 nw = __ldg(reinterpret_cast<const float4*>(a.norm_w) + (vb0 / 4) + lane16);
+      float4 zv[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int tok = first + (2 * j) + half;
+        if (tok < n) {
+          const std::int64_t at =
+              (static_cast<std::int64_t>(t0 + tok) * so) + (h * kD) + vb0 + (4 * lane16);
+          zv[j] = Load4(zp + at);
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int tok = first + (2 * j) + half;
+        if (tok < n) {
+          const float sum =
+              rank == 0 ? (s.norm_ss[tok] + peer_ss[tok]) : (peer_ss[tok] + s.norm_ss[tok]);
+          const float r = rsqrtf(fmaf(sum, 1.0f / kD, a.norm_eps));
+          const float4 ov = *reinterpret_cast<const float4*>(&s.vo[tok][4 * lane16]);
+          const std::int64_t at =
+              (static_cast<std::int64_t>(t0 + tok) * so) + (h * kD) + vb0 + (4 * lane16);
+          const float4 out4 = make_float4(r * ov.x * nw.x * GateAct(zv[j].x, a.silu),
+                                          r * ov.y * nw.y * GateAct(zv[j].y, a.silu),
+                                          r * ov.z * nw.z * GateAct(zv[j].z, a.silu),
+                                          r * ov.w * nw.w * GateAct(zv[j].w, a.silu));
+          if constexpr (kOutBf16) {
+            const __nv_bfloat162 b0 = __floats2bfloat162_rn(out4.x, out4.y);
+            const __nv_bfloat162 b1 = __floats2bfloat162_rn(out4.z, out4.w);
+            auto* const dst_bf16 = reinterpret_cast<__nv_bfloat16*>(dst);
+            *reinterpret_cast<uint2*>(dst_bf16 + at) =
+                make_uint2(*reinterpret_cast<const std::uint32_t*>(&b0),
+                           *reinterpret_cast<const std::uint32_t*>(&b1));
+          } else {
+            *reinterpret_cast<float4*>(dst + at) = out4;
+          }
+        }
+      }
+    }
+    // Ensure peer has finished reading our s.norm_ss before kernel exit (last chunk).
+    std::conditional_t<kGate != 0, cg::cluster_group::arrival_token, int> ss_done{};
+    if constexpr (kGate != 0) {
+      ss_done = cluster.barrier_arrive();
+    }
+    // H^T = e^glast H^T + (Vn^T o e^(gc_last - gc_tok)) K.
+    const float dl = s.gam[kC - 1];
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+#pragma unroll
+      for (int e = 0; e < 4; ++e) hs[nt][e] *= dl;
+    }
+#pragma unroll
+    for (int ks = 0; ks < kC / 16; ++ks) {
+      std::uint32_t ah[4], al[4];
+      const int tok0 = (16 * ks) + (2 * ti);
+      const float d0 = s.dlast[tok0];
+      const float d1 = s.dlast[tok0 + 1];
+      const float d2 = s.dlast[tok0 + 8];
+      const float d3 = s.dlast[tok0 + 9];
+      Split(vn[2 * ks][0] * d0, vn[2 * ks][1] * d1, ah[0], al[0]);
+      Split(vn[2 * ks][2] * d0, vn[2 * ks][3] * d1, ah[1], al[1]);
+      Split(vn[(2 * ks) + 1][0] * d2, vn[(2 * ks) + 1][1] * d3, ah[2], al[2]);
+      Split(vn[(2 * ks) + 1][2] * d2, vn[(2 * ks) + 1][3] * d3, ah[3], al[3]);
+#pragma unroll
+      for (int np = 0; np < 8; ++np) {
+        const int row = (16 * ks) + (lane % 8) + (((lane / 8) % 2) * 8);
+        const int col = (16 * np) + ((lane / 16) * 8);
+        std::uint32_t bh[4], bl[4];
+        Ldsm4T(bh, &s.k.hi[row][col]);
+        Ldsm4T(bl, &s.k.lo[row][col]);
+        Mma3(hs[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
+        Mma3(hs[(2 * np) + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+      }
+    }
+    if constexpr (kGate != 0) {
+      cluster.barrier_wait(std::move(ss_done));
+    }
+    __syncthreads();
+  }
+  float* s1 = a.state_out + (static_cast<std::int64_t>(h) * kD * kD);
+#pragma unroll
+  for (int nt = 0; nt < 16; ++nt) {
+    const int kk = (8 * nt) + (2 * ti);
+    *reinterpret_cast<float2*>(s1 + (static_cast<std::int64_t>(vb0 + vw + gi) * kD) + kk) =
+        make_float2(hs[nt][0], hs[nt][1]);
+    *reinterpret_cast<float2*>(s1 + (static_cast<std::int64_t>(vb0 + vw + gi + 8) * kD) + kk) =
+        make_float2(hs[nt][2], hs[nt][3]);
+  }
+#else
+  (void)a;
+#endif
 }
 
 // llmp.gdn.gate_products (GDNP3): a Gated DeltaNet layer's alpha and beta
@@ -1095,12 +1790,82 @@ void LaunchGdnGateProductsVec(const GateProductArgs& args, cudaStream_t stream) 
 
 constexpr int kWarps = 8;
 
+struct DeviceClusterInfo {
+  std::uint32_t features = 0U;
+  int multiprocessors = 0;
+};
+
+DeviceClusterInfo QueryClusterInfo(int device) {
+  if (device < 0 || device >= PerDeviceOnce::kDevices) return {};
+  static std::array<std::once_flag, PerDeviceOnce::kDevices> once;
+  static std::array<DeviceClusterInfo, PerDeviceOnce::kDevices> info{};
+  std::call_once(once[static_cast<std::size_t>(device)], [device] {
+    const auto facts = providers::QueryDeviceFacts(device);
+    if (!facts) return;
+    DeviceClusterInfo out{};
+    if (facts->clusters) out.features |= execution::Feature::kClusters;
+    out.multiprocessors = facts->multiprocessors;
+    info[static_cast<std::size_t>(device)] = out;
+  });
+  return info[static_cast<std::size_t>(device)];
+}
+
+bool DeviceSupportsClusters(int device) {
+  return (QueryClusterInfo(device).features & execution::Feature::kClusters) != 0U;
+}
+
+// 2-CTA cluster split (grid = (heads, 2)) reduces per-SM value-column work only
+// when all 2 * heads CTAs fit at <= 1 CTA/SM (2 * heads <= SMs) and without the
+// extra gated-norm cluster.sync(). When 2 * heads exceeds SMs, pigeonholing puts
+// 2 CTAs (8 warps = 1 full head) on the tail SMs with no reduction in max work/SM.
+bool PreferClusterForHeads(int device, int heads, bool gated) {
+  if (gated || heads <= 0) return false;
+  const DeviceClusterInfo d = QueryClusterInfo(device);
+  return (d.features & execution::Feature::kClusters) != 0U && d.multiprocessors > 0 &&
+         (2 * heads) <= d.multiprocessors;
+}
+
 template <int kMode, int kGate = 0, bool kOutBf16 = false>
-bool Raised() {
-  static const bool raised = cudaFuncSetAttribute(GdnChunkedKernel<kWarps, kMode, kGate, kOutBf16>,
-                                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                  static_cast<int>(sizeof(Smem))) == cudaSuccess;
-  return raised;
+bool Raised(int device) {
+  static PerDeviceOnce once;
+  return once.Ensure(device, [] {
+    return cudaFuncSetAttribute(GdnChunkedKernel<kWarps, kMode, kGate, kOutBf16>,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                static_cast<int>(sizeof(Smem))) == cudaSuccess;
+  });
+}
+
+template <int kMode, int kGate = 0, bool kOutBf16 = false>
+bool RaisedCluster(int device) {
+  if (!DeviceSupportsClusters(device)) return false;
+  static PerDeviceOnce once;
+  return once.Ensure(device, [] {
+    if (cudaFuncSetAttribute(GdnChunkedClusterKernel<kMode, kGate, kOutBf16>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(sizeof(ClusterSmem))) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(1, 2, 1);
+    config.blockDim = dim3(32 * kClusterWarps, 1, 1);
+    config.dynamicSmemBytes = sizeof(ClusterSmem);
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.val.clusterDim.x = 1;
+    attr.val.clusterDim.y = 2;
+    attr.val.clusterDim.z = 1;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    int active = 0;
+    const cudaError_t queried = cudaOccupancyMaxActiveClusters(
+        &active, GdnChunkedClusterKernel<kMode, kGate, kOutBf16>, &config);
+    if (queried != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    return active > 0;
+  });
 }
 
 std::expected<void, KernelFailure> SharedRefused(std::string_view name) {
@@ -1112,7 +1877,23 @@ std::expected<void, KernelFailure> SharedRefused(std::string_view name) {
 }
 
 template <int kMode, int kGate = 0, bool kOutBf16 = false>
-void Launch(const ChunkArgs& args, cudaStream_t stream) {
+void Launch(const ChunkArgs& args, cudaStream_t stream, bool use_cluster) {
+  if (use_cluster) {
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(static_cast<unsigned>(args.heads), 2, 1);
+    config.blockDim = dim3(32 * kClusterWarps, 1, 1);
+    config.dynamicSmemBytes = sizeof(ClusterSmem);
+    config.stream = stream;
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.val.clusterDim.x = 1;
+    attr.val.clusterDim.y = 2;
+    attr.val.clusterDim.z = 1;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    CUDA_CHECK(cudaLaunchKernelEx(&config, GdnChunkedClusterKernel<kMode, kGate, kOutBf16>, args));
+    return;
+  }
   GdnChunkedKernel<kWarps, kMode, kGate, kOutBf16>
       <<<dim3(static_cast<unsigned>(args.heads), 1), 32 * kWarps, sizeof(Smem), stream>>>(args);
 }
@@ -1124,12 +1905,25 @@ std::int64_t Floats(std::size_t bytes) { return static_cast<std::int64_t>(bytes 
 std::size_t GatedDeltaNetChunkedSharedBytes() { return sizeof(Smem); }
 
 std::expected<void, KernelFailure> RunGatedDeltaNetChunked(LaunchContext& launch,
-                                                           ggml_tensor* node) {
+                                                           ggml_tensor* node,
+                                                           GdnClusterPolicy cluster_policy) {
   if (auto checked = CheckGatedDeltaNetChunked(node); !checked) {
     return checked;
   }
-  if (!Raised<0>()) return SharedRefused("llmp.gated_delta_net.chunked");
-  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+  const int device = launch.device();
+  const int heads = static_cast<int>(node->src[2]->ne[1]);
+  const bool want_cluster =
+      cluster_policy == GdnClusterPolicy::kForce ||
+      (cluster_policy == GdnClusterPolicy::kAuto &&
+       PreferClusterForHeads(device, heads, /*gated=*/false));
+  const bool use_cluster = want_cluster && RaisedCluster<0>(device);
+  if (cluster_policy == GdnClusterPolicy::kForce && !use_cluster) {
+    return std::unexpected(KernelFailure{
+        .error = KernelError::kRejected,
+        .detail = "llmp.gated_delta_net.chunked 2-CTA cluster requires kClusters"});
+  }
+  if (!use_cluster && !Raised<0>(device)) return SharedRefused("llmp.gated_delta_net.chunked");
+  return launch.Run(base::Bytes(0), [node, use_cluster](ggml_backend_cuda_context& context) {
     const ggml_tensor* q = node->src[0];
     const ggml_tensor* v = node->src[2];
     const ggml_tensor* beta = node->src[4];
@@ -1156,29 +1950,56 @@ std::expected<void, KernelFailure> RunGatedDeltaNetChunked(LaunchContext& launch
     args.sb1 = Floats(beta->nb[1]);
     args.sb2 = Floats(beta->nb[2]);
     args.scale = 1.0f / sqrtf(static_cast<float>(kD));
-    Launch<0>(args, context.stream());
+    Launch<0>(args, context.stream(), use_cluster);
   });
 }
 
-std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tensor* node) {
+std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tensor* node,
+                                               GdnClusterPolicy cluster_policy) {
   if (auto checked = CheckGdnChunk(node); !checked) {
     return checked;
   }
+  const int device = launch.device();
   const bool bf16 = node->src[0]->type == GGML_TYPE_BF16;
   const GdnChunkShape shape = GdnChunkShapeOf(node);
   const std::int32_t gate = shape.gate;
   const int zg = gate == 0 ? 0 : (node->src[6]->type == GGML_TYPE_BF16 ? 2 : 1);
   const bool out_bf16 = shape.out_bf16 && zg != 0;
-  const bool raised = out_bf16 ? (bf16 ? (zg == 1 ? Raised<2, 1, true>() : Raised<2, 2, true>())
-                                       : (zg == 1 ? Raised<1, 1, true>() : Raised<1, 2, true>()))
-                               : (bf16 ? (zg == 0   ? Raised<2>()
-                                          : zg == 1 ? Raised<2, 1>()
-                                                    : Raised<2, 2>())
-                                       : (zg == 0   ? Raised<1>()
-                                          : zg == 1 ? Raised<1, 1>()
-                                                    : Raised<1, 2>()));
-  if (!raised) return SharedRefused("llmp.gdn.chunk");
-  return launch.Run(base::Bytes(0), [node, bf16, zg, out_bf16](ggml_backend_cuda_context& context) {
+  const bool want_cluster =
+      cluster_policy == GdnClusterPolicy::kForce ||
+      (cluster_policy == GdnClusterPolicy::kAuto &&
+       PreferClusterForHeads(device, static_cast<int>(shape.v_heads), zg != 0));
+  const bool use_cluster =
+      want_cluster &&
+      (out_bf16 ? (bf16 ? (zg == 1 ? RaisedCluster<2, 1, true>(device)
+                                   : RaisedCluster<2, 2, true>(device))
+                        : (zg == 1 ? RaisedCluster<1, 1, true>(device)
+                                   : RaisedCluster<1, 2, true>(device)))
+                : (bf16 ? (zg == 0   ? RaisedCluster<2>(device)
+                           : zg == 1 ? RaisedCluster<2, 1>(device)
+                                     : RaisedCluster<2, 2>(device))
+                        : (zg == 0   ? RaisedCluster<1>(device)
+                           : zg == 1 ? RaisedCluster<1, 1>(device)
+                                     : RaisedCluster<1, 2>(device))));
+  if (cluster_policy == GdnClusterPolicy::kForce && !use_cluster) {
+    return std::unexpected(
+        KernelFailure{.error = KernelError::kRejected,
+                      .detail = "llmp.gdn.chunk 2-CTA cluster requires kClusters"});
+  }
+  if (!use_cluster) {
+    const bool raised =
+        out_bf16 ? (bf16 ? (zg == 1 ? Raised<2, 1, true>(device) : Raised<2, 2, true>(device))
+                         : (zg == 1 ? Raised<1, 1, true>(device) : Raised<1, 2, true>(device)))
+                 : (bf16 ? (zg == 0   ? Raised<2>(device)
+                            : zg == 1 ? Raised<2, 1>(device)
+                                      : Raised<2, 2>(device))
+                         : (zg == 0   ? Raised<1>(device)
+                            : zg == 1 ? Raised<1, 1>(device)
+                                      : Raised<1, 2>(device)));
+    if (!raised) return SharedRefused("llmp.gdn.chunk");
+  }
+  return launch.Run(base::Bytes(0), [node, bf16, zg, out_bf16,
+                                     use_cluster](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
     const ggml_tensor* g = node->src[3];
     const int channels = static_cast<int>(x->ne[0]);
@@ -1216,18 +2037,20 @@ std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tenso
     cudaStream_t stream = context.stream();
     if (out_bf16) {
       if (bf16) {
-        zg == 1 ? Launch<2, 1, true>(args, stream) : Launch<2, 2, true>(args, stream);
+        zg == 1 ? Launch<2, 1, true>(args, stream, use_cluster)
+                : Launch<2, 2, true>(args, stream, use_cluster);
       } else {
-        zg == 1 ? Launch<1, 1, true>(args, stream) : Launch<1, 2, true>(args, stream);
+        zg == 1 ? Launch<1, 1, true>(args, stream, use_cluster)
+                : Launch<1, 2, true>(args, stream, use_cluster);
       }
     } else if (bf16) {
-      zg == 0   ? Launch<2>(args, stream)
-      : zg == 1 ? Launch<2, 1>(args, stream)
-                : Launch<2, 2>(args, stream);
+      zg == 0   ? Launch<2>(args, stream, use_cluster)
+      : zg == 1 ? Launch<2, 1>(args, stream, use_cluster)
+                : Launch<2, 2>(args, stream, use_cluster);
     } else {
-      zg == 0   ? Launch<1>(args, stream)
-      : zg == 1 ? Launch<1, 1>(args, stream)
-                : Launch<1, 2>(args, stream);
+      zg == 0   ? Launch<1>(args, stream, use_cluster)
+      : zg == 1 ? Launch<1, 1>(args, stream, use_cluster)
+                : Launch<1, 2>(args, stream, use_cluster);
     }
   });
 }

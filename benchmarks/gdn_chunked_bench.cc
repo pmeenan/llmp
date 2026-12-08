@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <expected>
 #include <print>
 #include <random>
@@ -207,9 +208,141 @@ void Run(std::int64_t tokens, const Dumped* dumped, const char* out_path) {
   (void)execution->DestroyStream(stream);  // the provider may refuse an unfenced stream
   Check(cudaFree(allocation));
 }
+
+// Interleaved A/B screen of single-CTA (kDisable) vs 2-CTA cluster (kForce)
+// on Qwen4-35B-A3B's GDN shape (32 value heads, 16 key heads, kD=128) for both
+// RunGatedDeltaNetChunked (mode 0) and RunGdnChunk (BF16 x, BF16 z SiLU, BF16 out).
+void RunClusterAB(std::int64_t tokens, std::int64_t kHv, std::int64_t kHk) {
+  constexpr std::int64_t kS = 128;
+  const std::int64_t kCh = kS * ((2 * kHk) + kHv);
+  const auto n = [](std::int64_t c) { return static_cast<std::size_t>(c); };
+  auto execution = Must(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Must(execution->CreateStream());
+  const auto native = Must(execution->Submission(stream));
+  const auto cuda_stream = static_cast<cudaStream_t>(native.handle);
+
+  std::mt19937 rng(7);
+  std::normal_distribution<float> normal(0.f, 1.f);
+  std::uniform_real_distribution<float> uniform(0.f, 1.f);
+  std::vector<std::uint16_t> x16(n(kCh * tokens));
+  std::vector<float> history(n(3 * kCh)), weight(n(4 * kCh)), g(n(kHv * tokens)), beta(g.size()),
+      state(n(kS * kS * kHv)), norm_w(n(kS));
+  std::vector<std::uint16_t> z16(n(kS * kHv * tokens));
+  const auto to_bf16 = [](float f) -> std::uint16_t {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    return static_cast<std::uint16_t>(u >> 16);
+  };
+  for (auto& v : x16) v = to_bf16(normal(rng));
+  for (auto& v : history) v = normal(rng);
+  for (auto& v : weight) v = 0.5f * normal(rng);
+  for (auto& v : g) v = -(0.01f + (1.5f * uniform(rng) * uniform(rng)));
+  for (auto& v : beta) v = uniform(rng);
+  for (auto& v : state) v = 0.1f * normal(rng);
+  for (auto& v : norm_w) v = 1.0f + (0.3f * normal(rng));
+  for (auto& v : z16) v = to_bf16(normal(rng));
+
+  const std::size_t out_bf16_bytes = (n((kS / 2) * kHv * tokens) + state.size()) * sizeof(float);
+  const std::size_t out_f32_bytes = (n(kS * kHv * tokens) + state.size()) * sizeof(float);
+  const std::size_t sizes[] = {
+      x16.size() * 2, history.size() * 4, weight.size() * 4, g.size() * 4,
+      beta.size() * 4, state.size() * 4, z16.size() * 2, norm_w.size() * 4,
+      out_bf16_bytes, out_f32_bytes};
+  std::size_t total = 0;
+  std::size_t offsets[10];
+  for (int i = 0; i < 10; ++i) {
+    offsets[i] = total;
+    total += (sizes[i] + 255) / 256 * 256;
+  }
+  void* allocation = nullptr;
+  Check(cudaMalloc(&allocation, total));
+  auto* base = static_cast<char*>(allocation);
+  Check(cudaMemcpy(base + offsets[0], x16.data(), sizes[0], cudaMemcpyHostToDevice));
+  Check(cudaMemcpy(base + offsets[1], history.data(), sizes[1], cudaMemcpyHostToDevice));
+  Check(cudaMemcpy(base + offsets[2], weight.data(), sizes[2], cudaMemcpyHostToDevice));
+  Check(cudaMemcpy(base + offsets[3], g.data(), sizes[3], cudaMemcpyHostToDevice));
+  Check(cudaMemcpy(base + offsets[4], beta.data(), sizes[4], cudaMemcpyHostToDevice));
+  Check(cudaMemcpy(base + offsets[5], state.data(), sizes[5], cudaMemcpyHostToDevice));
+  Check(cudaMemcpy(base + offsets[6], z16.data(), sizes[6], cudaMemcpyHostToDevice));
+  Check(cudaMemcpy(base + offsets[7], norm_w.data(), sizes[7], cudaMemcpyHostToDevice));
+
+  auto arena = Must(kg::TensorArena::Create(32));
+  auto* c = arena.context();
+  const auto address = reinterpret_cast<std::uintptr_t>(allocation);
+  auto* tx = ggml_new_tensor_2d(c, GGML_TYPE_BF16, kCh, tokens);
+  auto* th = ggml_new_tensor_2d(c, GGML_TYPE_F32, 3 * kCh, 1);
+  auto* tw = ggml_new_tensor_2d(c, GGML_TYPE_F32, 4, kCh);
+  auto* tg = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, kHv, tokens, 1);
+  auto* tb = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, kHv, tokens, 1);
+  auto* ts = ggml_new_tensor_4d(c, GGML_TYPE_F32, kS, kS, kHv, 1);
+  auto* tz = ggml_new_tensor_3d(c, GGML_TYPE_BF16, kS, kHv, tokens);
+  auto* tnw = ggml_new_tensor_1d(c, GGML_TYPE_F32, kS);
+  kg::TensorArena::Bind(tx, address + offsets[0]);
+  kg::TensorArena::Bind(th, address + offsets[1]);
+  kg::TensorArena::Bind(tw, address + offsets[2]);
+  kg::TensorArena::Bind(tg, address + offsets[3]);
+  kg::TensorArena::Bind(tb, address + offsets[4]);
+  kg::TensorArena::Bind(ts, address + offsets[5]);
+  kg::TensorArena::Bind(tz, address + offsets[6]);
+  kg::TensorArena::Bind(tnw, address + offsets[7]);
+
+  const float eps = 1e-6f / static_cast<float>(kS);
+  const float l2 = 1.0f / std::sqrt(static_cast<float>(kS));
+  auto* gated_bf16 = kg::GdnChunk(
+      c, tx, th, tw, tg, tb, ts, kHk, /*grouped=*/true, eps, l2,
+      kg::GdnChunkGate{.z = tz, .w = tnw, .fn = 2, .eps = 1e-6f, .out_bf16 = true});
+  auto* ungated = kg::GdnChunk(c, tx, th, tw, tg, tb, ts, kHk, /*grouped=*/true, eps, l2);
+  kg::TensorArena::Bind(gated_bf16, address + offsets[8]);
+  kg::TensorArena::Bind(ungated, address + offsets[9]);
+
+  auto launch = Must(
+      kg::LaunchContext::Create(0, *execution, stream, {.base = 0, .size = llmp::base::Bytes(0)}));
+  cudaEvent_t start = nullptr, stop = nullptr;
+  Check(cudaEventCreate(&start));
+  Check(cudaEventCreate(&stop));
+
+  for (const auto& [label, node] :
+       {std::pair{"gdn_chunk_bf16_gated_bf16out", gated_bf16},
+        std::pair{"gdn_chunk_bf16_ungated", ungated}}) {
+    for (int sample = -kWarmups; sample < kSamples; ++sample) {
+      for (int arm = 0; arm < 2; ++arm) {
+        const int which = (sample + arm) % 2;
+        const auto policy =
+            which == 0 ? kg::GdnClusterPolicy::kDisable : kg::GdnClusterPolicy::kForce;
+        Check(cudaEventRecord(start, cuda_stream));
+        for (int r = 0; r < kReps; ++r) {
+          const auto ran = kg::RunGdnChunk(*launch, node, policy);
+          if (!ran) Fail(ran.error().detail);
+        }
+        Check(cudaEventRecord(stop, cuda_stream));
+        Check(cudaEventSynchronize(stop));
+        float ms = 0;
+        Check(cudaEventElapsedTime(&ms, start, stop));
+        if (sample >= 0) {
+          std::println("{{\"op\":\"{}\",\"tokens\":{},\"heads\":{},\"arm\":\"{}\",\"sample\":{},"
+                       "\"ms\":{}}}",
+                       label, tokens, kHv, which == 0 ? "single_cta" : "cluster_2cta", sample,
+                       ms / kReps);
+        }
+      }
+    }
+  }
+  Check(cudaEventDestroy(start));
+  Check(cudaEventDestroy(stop));
+  launch.reset();
+  (void)execution->DestroyStream(stream);
+  Check(cudaFree(allocation));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (std::getenv("GDN_BENCH_CLUSTER_AB") != nullptr) {
+    const std::int64_t tokens = argc > 1 ? std::atoll(argv[1]) : 7904;
+    const std::int64_t heads = argc > 2 ? std::atoll(argv[2]) : 32;
+    const std::int64_t qk_heads = argc > 3 ? std::atoll(argv[3]) : 16;
+    RunClusterAB(tokens, heads, qk_heads);
+    return 0;
+  }
   // GDN_BENCH_DUMP=FILE: one run on a dumped call's operands; GDN_BENCH_OUT=FILE writes the
   // chunked kernel's output and final state (o then s1, F32).
   if (const char* dump = std::getenv("GDN_BENCH_DUMP"); dump != nullptr) {

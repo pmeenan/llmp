@@ -1519,10 +1519,18 @@ std::optional<std::expected<void, KernelFailure>> TryRunBf16CompactMma(LaunchCon
 std::expected<void, KernelFailure> RunGatedDeltaNetColumns(LaunchContext& launch,
                                                            ggml_tensor* node);
 std::expected<void, KernelFailure> RunGatedDeltaNetLanes(LaunchContext& launch, ggml_tensor* node);
-std::expected<void, KernelFailure> RunGatedDeltaNetChunked(LaunchContext& launch,
-                                                           ggml_tensor* node);
+enum class GdnClusterPolicy {
+  kAuto,     // 2-CTA cluster when kClusters && !gated && 2 * heads <= multiprocessors, else single-CTA
+  kDisable,  // force single-CTA path
+  kForce,    // force 2-CTA cluster path (rejected if device lacks kClusters)
+};
+std::expected<void, KernelFailure> RunGatedDeltaNetChunked(
+    LaunchContext& launch, ggml_tensor* node,
+    GdnClusterPolicy cluster_policy = GdnClusterPolicy::kAuto);
 std::expected<void, KernelFailure> RunGdnConv(LaunchContext& launch, ggml_tensor* node);
-std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunGdnChunk(
+    LaunchContext& launch, ggml_tensor* node,
+    GdnClusterPolicy cluster_policy = GdnClusterPolicy::kAuto);
 std::expected<void, KernelFailure> RunGdnGateProducts(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnNormGate(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnHistory(LaunchContext& launch, ggml_tensor* node);

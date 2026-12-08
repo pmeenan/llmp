@@ -57,6 +57,7 @@
 #include "planner/policy.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
+#include "providers/device_runtime.h"
 #include "qwen38_fixture.h"
 #include "spec/mapping.h"
 #include "spec/mappings/qwen38.h"
@@ -1418,6 +1419,374 @@ TEST_F(Qwen38FusedTest, GdnChunkIsTheConvolutionAndChunkedRecurrence) {
     ASSERT_TRUE(kg::RunGdnConv(launch(), conv_node).has_value());
     ASSERT_TRUE(kg::RunGatedDeltaNetChunked(launch(), chunked).has_value());
     ExpectSame(got, Download(chunked), what + " against the unfused pair");
+  }
+}
+
+// 2-CTA cluster split (kBV=64, clusterDim.y=2, gated on kClusters) vs single-CTA
+// fallback (kBV=128) and FP64 reference across T=1, 17, 32, 65, 256, 1024 at
+// Qwen4-35B-A3B's head shape (32 value heads, 16 key heads, kD=128), with and
+// without kGate (F32/BF16 z, F32/BF16 output), non-zero initial state and final
+// state verification.
+TEST_F(Qwen38FusedTest, GdnChunkClusterMatchesSingleCtaAndFp64) {
+  constexpr std::int64_t kS = 128;
+  constexpr std::int64_t kHk = 16;
+  constexpr std::int64_t kHv = 32;
+  constexpr std::int64_t kChannels = kS * ((2 * kHk) + kHv);
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  const auto at = [](const auto& v, std::size_t from, std::size_t to) {
+    using T = typename std::decay_t<decltype(v)>::value_type;
+    return std::vector<T>(v.begin() + static_cast<std::ptrdiff_t>(from),
+                          v.begin() + static_cast<std::ptrdiff_t>(to));
+  };
+  const float eps = kEps / static_cast<float>(kS);
+  const float l2 = 1.0f / std::sqrt(static_cast<float>(kS));
+  const auto facts = llmp::providers::QueryDeviceFacts(launch().device());
+  ASSERT_TRUE(facts.has_value());
+  const bool has_clusters = facts->clusters;
+
+  for (const auto [tokens, bf16, grouped] : {std::tuple<std::int64_t, bool, bool>{1, false, false},
+                                             {17, false, false},
+                                             {32, false, false},
+                                             {64, false, false},
+                                             {65, true, true},
+                                             {256, true, false},
+                                             {1024, true, true}}) {
+    std::vector<float> rows = Normal(311 + n(tokens), n(kChannels * tokens));
+    std::vector<std::uint16_t> rows16;
+    if (bf16) {
+      rows16.resize(rows.size());
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        rows16[i] = Bf16Bits(rows[i]);
+        rows[i] = FromBf16(rows16[i]);
+      }
+    }
+    const std::vector<float> history = Normal(312, n(3 * kChannels));
+    const std::vector<float> weight = Normal(313, n(4 * kChannels), 0.5f);
+    std::vector<float> g = Normal(314, n(kHv * tokens), 0.5f, -1.0f);
+    for (float& v : g) v = -std::abs(v);
+    std::vector<float> beta = Normal(315, n(kHv * tokens), 0.2f, 0.5f);
+    for (float& v : beta) v = std::clamp(v, 0.0f, 1.0f);
+    const std::vector<float> state = Normal(316, n(kS * kS * kHv), 0.1f);
+    const std::size_t attn_size = n(kS * kHv * tokens);
+
+    // FP64 reference (conv + SiLU + L2 norm + token recurrence).
+    std::vector<double> conv(n(kChannels * tokens));
+    for (std::int64_t t = 0; t < tokens; ++t) {
+      for (std::int64_t ch = 0; ch < kChannels; ++ch) {
+        double sum = 0.0;
+        for (std::int64_t j = 0; j < 4; ++j) {
+          const std::int64_t tau = t + j;
+          const double in =
+              tau < 3 ? history[n((ch * 3) + tau)] : rows[n(((tau - 3) * kChannels) + ch)];
+          sum += in * weight[n((ch * 4) + j)];
+        }
+        conv[n((t * kChannels) + ch)] = sum / (1.0 + std::exp(-sum));
+      }
+      for (std::int64_t head = 0; head < 2 * kHk; ++head) {
+        double* row = conv.data() + n((t * kChannels) + (head * kS));
+        double ss = 0.0;
+        for (std::int64_t i = 0; i < kS; ++i) ss += row[i] * row[i];
+        const double inv = l2 / std::sqrt((ss / kS) + eps);
+        for (std::int64_t i = 0; i < kS; ++i) row[i] *= inv;
+      }
+    }
+    std::vector<double> want(attn_size + state.size());
+    const double scale = 1.0 / std::sqrt(static_cast<double>(kS));
+    for (std::int64_t h = 0; h < kHv; ++h) {
+      const std::int64_t hq = grouped ? h / (kHv / kHk) : h % kHk;
+      std::vector<double> s(state.begin() + static_cast<std::ptrdiff_t>(h * kS * kS),
+                            state.begin() + static_cast<std::ptrdiff_t>((h + 1) * kS * kS));
+      for (std::int64_t t = 0; t < tokens; ++t) {
+        const double decay = std::exp(static_cast<double>(g[n((t * kHv) + h)]));
+        const double b = beta[n((t * kHv) + h)];
+        const double* qt = conv.data() + n((t * kChannels) + (hq * kS));
+        const double* kt = qt + (kHk * kS);
+        const double* vt = conv.data() + n((t * kChannels) + (((2 * kHk) + h) * kS));
+        for (std::int64_t col = 0; col < kS; ++col) {
+          double kv = 0.0;
+          for (std::int64_t i = 0; i < kS; ++i) kv += s[n((col * kS) + i)] * kt[i];
+          const double delta = (vt[col] - (decay * kv)) * b;
+          double attn = 0.0;
+          for (std::int64_t i = 0; i < kS; ++i) {
+            double& cell = s[n((col * kS) + i)];
+            cell = (decay * cell) + (kt[i] * delta);
+            attn += cell * qt[i];
+          }
+          want[n(((t * kHv) + h) * kS) + n(col)] = attn * scale;
+        }
+      }
+      std::ranges::copy(
+          s, want.begin() + static_cast<std::ptrdiff_t>(attn_size + n(h * kS * kS)));
+    }
+
+    ggml_tensor* x = bf16 ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kChannels, tokens), rows16)
+                          : Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kChannels, tokens), rows);
+    ggml_tensor* th = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 3 * kChannels, 1), history);
+    ggml_tensor* tw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, kChannels), weight);
+    ggml_tensor* tg = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tokens, 1), g);
+    ggml_tensor* tb = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tokens, 1), beta);
+    ggml_tensor* ts = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, kS, kS, kHv, 1), state);
+
+    const std::string what = "gdn cluster T=" + std::to_string(tokens) + (bf16 ? " BF16" : " F32") +
+                             (grouped ? " grouped" : " tiled");
+
+    // 1 & 2. RunGdnChunk (requires tokens >= kGatedDeltaNetChunkedTokens = 64):
+    // ungated and gated (BF16 z + SiLU, F32 out and BF16 out), single-CTA vs cluster vs FP64.
+    std::vector<float> got_single;
+    if (tokens >= kg::kGatedDeltaNetChunkedTokens) {
+      ggml_tensor* out_single = kg::GdnChunk(c(), x, th, tw, tg, tb, ts, kHk, grouped, eps, l2);
+      TensorArena::Bind(out_single, Allocate(ggml_nbytes(out_single)));
+      ASSERT_TRUE(kg::RunGdnChunk(launch(), out_single, kg::GdnClusterPolicy::kDisable).has_value());
+      got_single = Download(out_single);
+      EXPECT_LE(Nmse(at(got_single, 0, attn_size), at(want, 0, attn_size)), 1e-10)
+          << what << " single-CTA attn";
+      EXPECT_LE(Nmse(at(got_single, attn_size, got_single.size()), at(want, attn_size, want.size())),
+                1e-10)
+          << what << " single-CTA state";
+
+      ggml_tensor* out_cluster = kg::GdnChunk(c(), x, th, tw, tg, tb, ts, kHk, grouped, eps, l2);
+      TensorArena::Bind(out_cluster, Allocate(ggml_nbytes(out_cluster)));
+      const auto cluster_res = kg::RunGdnChunk(launch(), out_cluster, kg::GdnClusterPolicy::kForce);
+      if (!has_clusters) {
+        EXPECT_FALSE(cluster_res.has_value());
+        EXPECT_EQ(cluster_res.error().error, kg::KernelError::kRejected);
+        ASSERT_TRUE(kg::RunGdnChunk(launch(), out_cluster, kg::GdnClusterPolicy::kAuto).has_value());
+        ExpectSame(Download(out_cluster), got_single, what + " auto fallback");
+      } else {
+        ASSERT_TRUE(cluster_res.has_value()) << cluster_res.error().detail;
+        const auto got_cluster = Download(out_cluster);
+        EXPECT_LE(Nmse(at(got_cluster, 0, attn_size), at(want, 0, attn_size)), 1e-10)
+            << what << " cluster attn";
+        EXPECT_LE(
+            Nmse(at(got_cluster, attn_size, got_cluster.size()), at(want, attn_size, want.size())),
+            1e-10)
+            << what << " cluster state";
+        ExpectSame(got_cluster, got_single, what + " cluster vs single-CTA ungated");
+      }
+
+      // 2. Gated RunGdnChunk (BF16 z + SiLU, F32 out and BF16 out): single-CTA vs cluster vs FP64.
+      std::vector<float> zf = Normal(317 + n(tokens), attn_size);
+      std::vector<std::uint16_t> z16(zf.size());
+      for (std::size_t i = 0; i < zf.size(); ++i) {
+        z16[i] = Bf16Bits(zf[i]);
+        zf[i] = FromBf16(z16[i]);
+      }
+      const std::vector<float> nw = Normal(318, n(kS), 0.3f, 1.0f);
+      ggml_tensor* tz = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_BF16, kS, kHv, tokens), z16);
+      ggml_tensor* tn = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kS), nw);
+
+      std::vector<double> want_gated(attn_size);
+      for (std::size_t r = 0; r < attn_size / n(kS); ++r) {
+        double ss = 0.0;
+        for (std::size_t i = 0; i < n(kS); ++i) ss += want[(r * n(kS)) + i] * want[(r * n(kS)) + i];
+        const double inv = 1.0 / std::sqrt((ss / kS) + kEps);
+        for (std::size_t i = 0; i < n(kS); ++i) {
+          const double zz = zf[(r * n(kS)) + i];
+          const double gate = zz / (1.0 + std::exp(-zz));
+          want_gated[(r * n(kS)) + i] = want[(r * n(kS)) + i] * inv * nw[i] * gate;
+        }
+      }
+
+      ggml_tensor* g_single =
+          kg::GdnChunk(c(), x, th, tw, tg, tb, ts, kHk, grouped, eps, l2,
+                       kg::GdnChunkGate{.z = tz, .w = tn, .fn = 2, .eps = kEps});
+      TensorArena::Bind(g_single, Allocate(ggml_nbytes(g_single)));
+      ASSERT_TRUE(kg::RunGdnChunk(launch(), g_single, kg::GdnClusterPolicy::kDisable).has_value());
+      const auto got_g_single = Download(g_single);
+      EXPECT_LE(Nmse(at(got_g_single, 0, attn_size), want_gated), 1e-10)
+          << what << " single-CTA gated";
+
+      if (has_clusters) {
+        ggml_tensor* g_cluster =
+            kg::GdnChunk(c(), x, th, tw, tg, tb, ts, kHk, grouped, eps, l2,
+                         kg::GdnChunkGate{.z = tz, .w = tn, .fn = 2, .eps = kEps});
+        TensorArena::Bind(g_cluster, Allocate(ggml_nbytes(g_cluster)));
+        ASSERT_TRUE(kg::RunGdnChunk(launch(), g_cluster, kg::GdnClusterPolicy::kForce).has_value());
+        const auto got_g_cluster = Download(g_cluster);
+        EXPECT_LE(Nmse(at(got_g_cluster, 0, attn_size), want_gated), 1e-10)
+            << what << " cluster gated";
+        float max_abs = 0.0f;
+        for (std::size_t i = 0; i < attn_size; ++i) {
+          max_abs = std::max(max_abs, std::abs(got_g_cluster[i] - got_g_single[i]));
+        }
+        EXPECT_LE(max_abs, 1e-5f) << what << " cluster vs single-CTA gated max_abs=" << max_abs;
+        ExpectSame(at(got_g_cluster, attn_size, got_g_cluster.size()),
+                   at(got_single, attn_size, got_single.size()), what + " cluster gated state");
+
+        // BF16 gated output: bit-exact RNE of cluster F32 gated output and bit-exact state.
+        ggml_tensor* g_cluster_bf16 =
+            kg::GdnChunk(c(), x, th, tw, tg, tb, ts, kHk, grouped, eps, l2,
+                         kg::GdnChunkGate{.z = tz, .w = tn, .fn = 2, .eps = kEps, .out_bf16 = true});
+        TensorArena::Bind(g_cluster_bf16, Allocate(ggml_nbytes(g_cluster_bf16)));
+        ASSERT_TRUE(
+            kg::RunGdnChunk(launch(), g_cluster_bf16, kg::GdnClusterPolicy::kForce).has_value());
+        const auto gbf_raw = Download(g_cluster_bf16);
+        const std::size_t bf16_floats = attn_size / 2;
+        std::vector<std::uint16_t> got_bf16(attn_size);
+        std::memcpy(got_bf16.data(), gbf_raw.data(), attn_size * sizeof(std::uint16_t));
+        for (std::size_t i = 0; i < attn_size; ++i) {
+          ASSERT_EQ(got_bf16[i], Bf16Bits(got_g_cluster[i]))
+              << what << " cluster BF16 gated mismatch at " << i;
+        }
+        ExpectSame(at(gbf_raw, bf16_floats, gbf_raw.size()),
+                   at(got_single, attn_size, got_single.size()), what + " cluster BF16 gated state");
+      }
+    }
+
+    // 3. Mode 0 (RunGatedDeltaNetChunked) for all tiled sequence lengths (including T=1, 17, 32).
+    if (!grouped) {
+      ggml_tensor* conv_node = kg::GdnConv(c(), x, th, tw, 2 * kHk * kS, kS, eps, l2);
+      TensorArena::Bind(conv_node, Allocate(ggml_nbytes(conv_node)));
+      const std::size_t head = ggml_row_size(GGML_TYPE_F32, kS);
+      const std::size_t token = conv_node->nb[1];
+      ggml_tensor* tq =
+          ggml_view_4d(c(), conv_node, kS, kHk, tokens, 1, head, token, token * n(tokens), 0);
+      ggml_tensor* tk = ggml_view_4d(c(), conv_node, kS, kHk, tokens, 1, head, token,
+                                     token * n(tokens), head * n(kHk));
+      ggml_tensor* tv = ggml_view_4d(c(), conv_node, kS, kHv, tokens, 1, head, token,
+                                     token * n(tokens), head * n(2 * kHk));
+      ggml_tensor* m0_single = ggml_gated_delta_net_ext(c(), tq, tk, tv, tg, tb, ts, nullptr,
+                                                        nullptr, nullptr, nullptr, false);
+      TensorArena::Bind(m0_single, Allocate(ggml_nbytes(m0_single)));
+      const std::vector<ggml_tensor*> views = {tq, tk, tv};
+      kg::BindViews(views);
+      ASSERT_TRUE(kg::RunGdnConv(launch(), conv_node).has_value());
+      ASSERT_TRUE(
+          kg::RunGatedDeltaNetChunked(launch(), m0_single, kg::GdnClusterPolicy::kDisable)
+              .has_value());
+      const auto got_m0_single = Download(m0_single);
+      EXPECT_LE(Nmse(at(got_m0_single, 0, attn_size), at(want, 0, attn_size)), 1e-10)
+          << what << " mode0 single-CTA attn";
+      EXPECT_LE(Nmse(at(got_m0_single, attn_size, got_m0_single.size()),
+                     at(want, attn_size, want.size())),
+                1e-10)
+          << what << " mode0 single-CTA state";
+      if (!got_single.empty()) {
+        ExpectSame(got_m0_single, got_single, what + " mode0 single-CTA");
+      }
+      if (has_clusters) {
+        ggml_tensor* m0_cluster = ggml_gated_delta_net_ext(c(), tq, tk, tv, tg, tb, ts, nullptr,
+                                                           nullptr, nullptr, nullptr, false);
+        TensorArena::Bind(m0_cluster, Allocate(ggml_nbytes(m0_cluster)));
+        ASSERT_TRUE(
+            kg::RunGatedDeltaNetChunked(launch(), m0_cluster, kg::GdnClusterPolicy::kForce)
+                .has_value());
+        const auto got_m0_cluster = Download(m0_cluster);
+        EXPECT_LE(Nmse(at(got_m0_cluster, 0, attn_size), at(want, 0, attn_size)), 1e-10)
+            << what << " mode0 cluster attn";
+        EXPECT_LE(Nmse(at(got_m0_cluster, attn_size, got_m0_cluster.size()),
+                       at(want, attn_size, want.size())),
+                  1e-10)
+            << what << " mode0 cluster state";
+        ExpectSame(got_m0_cluster, got_m0_single, what + " mode0 cluster vs single-CTA");
+      }
+    }
+  }
+
+  // Exercise !fast_exp fallback: (a) strong decay (gc < -40) and (b) non-monotonic
+  // g with intermediate |gc| >= 40 returning to small glast, ensuring neither
+  // single-CTA nor 2-CTA cluster produces NaN/Inf and both match FP64.
+  for (const int decay_mode : {0, 1}) {
+    constexpr std::int64_t tokens = 64;
+    const std::vector<float> rows =
+        Normal(351U + static_cast<std::uint64_t>(decay_mode), n(kChannels * tokens));
+    const std::vector<float> history = Normal(352, n(3 * kChannels));
+    const std::vector<float> weight = Normal(353, n(4 * kChannels), 0.5f);
+    std::vector<float> g(n(kHv * tokens), 0.0f);
+    for (std::int64_t t = 0; t < tokens; ++t) {
+      for (std::int64_t h = 0; h < kHv; ++h) {
+        if (decay_mode == 0) {
+          // Strong decay: cumulative gc reaches ~-128 (< -40) within each 32-token chunk.
+          g[n((t * kHv) + h)] = -4.0f;
+        } else {
+          // Non-monotonic: gc dips below -41 mid-chunk (|gc| >= 40 -> !fast_exp),
+          // then positive g brings glast back above -40 (-33.6) while keeping
+          // gc[i] - gc[j] <= 8.0 well-conditioned.
+          const int local = static_cast<int>(t % 32);
+          g[n((t * kHv) + h)] = local < 16 ? -2.6f : 0.5f;
+        }
+      }
+    }
+    std::vector<float> beta = Normal(355, n(kHv * tokens), 0.2f, 0.5f);
+    for (float& v : beta) v = std::clamp(v, 0.0f, 1.0f);
+    const std::vector<float> state = Normal(356, n(kS * kS * kHv), 0.1f);
+    const std::size_t attn_size = n(kS * kHv * tokens);
+
+    std::vector<double> conv(n(kChannels * tokens));
+    for (std::int64_t t = 0; t < tokens; ++t) {
+      for (std::int64_t ch = 0; ch < kChannels; ++ch) {
+        double sum = 0.0;
+        for (std::int64_t j = 0; j < 4; ++j) {
+          const std::int64_t tau = t + j;
+          const double in =
+              tau < 3 ? history[n((ch * 3) + tau)] : rows[n(((tau - 3) * kChannels) + ch)];
+          sum += in * weight[n((ch * 4) + j)];
+        }
+        conv[n((t * kChannels) + ch)] = sum / (1.0 + std::exp(-sum));
+      }
+      for (std::int64_t head = 0; head < 2 * kHk; ++head) {
+        double* row = conv.data() + n((t * kChannels) + (head * kS));
+        double ss = 0.0;
+        for (std::int64_t i = 0; i < kS; ++i) ss += row[i] * row[i];
+        const double inv = l2 / std::sqrt((ss / kS) + eps);
+        for (std::int64_t i = 0; i < kS; ++i) row[i] *= inv;
+      }
+    }
+    std::vector<double> want(attn_size + state.size());
+    const double scale = 1.0 / std::sqrt(static_cast<double>(kS));
+    for (std::int64_t h = 0; h < kHv; ++h) {
+      const std::int64_t hq = h / (kHv / kHk);
+      std::vector<double> s(state.begin() + static_cast<std::ptrdiff_t>(h * kS * kS),
+                            state.begin() + static_cast<std::ptrdiff_t>((h + 1) * kS * kS));
+      for (std::int64_t t = 0; t < tokens; ++t) {
+        const double decay = std::exp(static_cast<double>(g[n((t * kHv) + h)]));
+        const double b = beta[n((t * kHv) + h)];
+        const double* qt = conv.data() + n((t * kChannels) + (hq * kS));
+        const double* kt = qt + (kHk * kS);
+        const double* vt = conv.data() + n((t * kChannels) + (((2 * kHk) + h) * kS));
+        for (std::int64_t col = 0; col < kS; ++col) {
+          double kv = 0.0;
+          for (std::int64_t i = 0; i < kS; ++i) kv += s[n((col * kS) + i)] * kt[i];
+          const double delta = (vt[col] - (decay * kv)) * b;
+          double attn = 0.0;
+          for (std::int64_t i = 0; i < kS; ++i) {
+            double& cell = s[n((col * kS) + i)];
+            cell = (decay * cell) + (kt[i] * delta);
+            attn += cell * qt[i];
+          }
+          want[n(((t * kHv) + h) * kS) + n(col)] = attn * scale;
+        }
+      }
+      std::ranges::copy(
+          s, want.begin() + static_cast<std::ptrdiff_t>(attn_size + n(h * kS * kS)));
+    }
+
+    ggml_tensor* x = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kChannels, tokens), rows);
+    ggml_tensor* th = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 3 * kChannels, 1), history);
+    ggml_tensor* tw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, kChannels), weight);
+    ggml_tensor* tg = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tokens, 1), g);
+    ggml_tensor* tb = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tokens, 1), beta);
+    ggml_tensor* ts = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, kS, kS, kHv, 1), state);
+    const std::string what = decay_mode == 0 ? "gdn !fast_exp strong decay"
+                                             : "gdn !fast_exp non-monotonic positive g";
+    ggml_tensor* out_single = kg::GdnChunk(c(), x, th, tw, tg, tb, ts, kHk, true, eps, l2);
+    TensorArena::Bind(out_single, Allocate(ggml_nbytes(out_single)));
+    ASSERT_TRUE(kg::RunGdnChunk(launch(), out_single, kg::GdnClusterPolicy::kDisable).has_value());
+    const auto got_single = Download(out_single);
+    for (float v : got_single) ASSERT_TRUE(std::isfinite(v)) << what << " single-CTA non-finite";
+    EXPECT_LE(Nmse(at(got_single, 0, attn_size), at(want, 0, attn_size)), 1e-10)
+        << what << " single-CTA attn";
+    EXPECT_LE(Nmse(at(got_single, attn_size, got_single.size()), at(want, attn_size, want.size())),
+              1e-10)
+        << what << " single-CTA state";
+    if (has_clusters) {
+      ggml_tensor* out_cluster = kg::GdnChunk(c(), x, th, tw, tg, tb, ts, kHk, true, eps, l2);
+      TensorArena::Bind(out_cluster, Allocate(ggml_nbytes(out_cluster)));
+      ASSERT_TRUE(kg::RunGdnChunk(launch(), out_cluster, kg::GdnClusterPolicy::kForce).has_value());
+      const auto got_cluster = Download(out_cluster);
+      for (float v : got_cluster) ASSERT_TRUE(std::isfinite(v)) << what << " cluster non-finite";
+      ExpectSame(got_cluster, got_single, what + " cluster vs single-CTA");
+    }
   }
 }
 
