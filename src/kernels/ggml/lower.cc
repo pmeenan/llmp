@@ -7524,6 +7524,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       }
     }
     if (((impl.name == kMoeCombineName && want.size() == 1) ||
+         (impl.name == kMoeCombineSortedName && want.size() == 1) ||
+         (impl.name == kMxfp8MoeCombineSortedName && want.size() == 1) ||
          (impl.name == kDsv4CombineName && want.size() == 1 && LlmpOpInt(want[0], 0) == 1) ||
          (impl.name == kDsv4WeightedReduceName && want.size() == 1))) {
       if (const auto fused = try_combine_epilogue(want[0], i)) {
@@ -7535,9 +7537,16 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     }
     if (impl.capability && !impl.capability->launches.empty()) {
       std::optional<std::pair<std::string_view, std::size_t>> trailing_combine;
-      if (!want.empty() && LlmpOpOf(want.back()) == LlmpOp::kMoeCombine &&
-          std::ranges::contains(impl.capability->launches, kMoeCombineName)) {
-        trailing_combine = try_combine_epilogue(want.back(), i);
+      if (!want.empty()) {
+        const LlmpOp last_op = LlmpOpOf(want.back());
+        if ((last_op == LlmpOp::kMoeCombine &&
+             std::ranges::contains(impl.capability->launches, kMoeCombineName)) ||
+            (last_op == LlmpOp::kMoeCombineSorted &&
+             std::ranges::contains(impl.capability->launches, kMoeCombineSortedName)) ||
+            (last_op == LlmpOp::kMxfp8MoeCombineSorted &&
+             std::ranges::contains(impl.capability->launches, kMxfp8MoeCombineSortedName))) {
+          trailing_combine = try_combine_epilogue(want.back(), i);
+        }
       }
       const std::size_t plain_count = trailing_combine ? want.size() - 1 : want.size();
       for (std::size_t k = 0; k < plain_count; ++k) {
@@ -8030,6 +8039,164 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           impl_name = kHcMixBf16InName;
         }
       }
+    }
+  }
+  // L2-resident sub-chunk strip-mining for the 4-op row-local HC corridor
+  // ([MoeCombine+]HcPrep -> hc_down -> HcLo -> MatMulHcFold | hc_up + HcMixBf16):
+  // reuses xn_tile [hw, B_T] in L2 across waves instead of spilling xn to DRAM.
+  if (!device_.row_invariant && !plan_.owner_row_invariant && plan_.prologue.empty()) {
+    const auto view_offset_from_root = [](const ggml_tensor* t) {
+      std::size_t off = 0;
+      while (t != nullptr && t->view_src != nullptr) {
+        off += t->view_offs;
+        t = t->view_src;
+      }
+      return off;
+    };
+    std::vector<bool> in_region(gp.steps.size(), false);
+    for (const planner::Region& r : plan_.regions) {
+      if (r.first > r.last || r.last >= plan_.steps.size()) continue;
+      for (std::size_t k = r.first; k <= r.last; ++k) {
+        if (launches_nothing[k]) continue;
+        for (std::size_t g = step_gp_first[k]; g <= step_gp_last[k] && g < gp.steps.size(); ++g) {
+          in_region[g] = true;
+        }
+      }
+    }
+    const ggml_tensor* sel_low =
+        selected_hc_ ? made_.at(p_.node(selected_hc_->low).out[0].v) : nullptr;
+    const ggml_tensor* sel_high =
+        selected_hc_ ? made_.at(p_.node(selected_hc_->high).out[0].v) : nullptr;
+    for (std::size_t si = 0; si + 3 < gp.steps.size(); ++si) {
+      const auto& st0 = gp.steps[si];
+      if (st0.lane != 0 || in_region[si]) continue;
+      bool has_combine = false;
+      bool bf16_in = false;
+      bool bf16_out = false;
+      if (st0.implementation == kHcPrepName && st0.nodes.size() == 1) {
+        has_combine = false;
+      } else if (st0.implementation == kHcPrepBf16OutName && st0.nodes.size() == 1) {
+        bf16_out = true;
+      } else if (st0.implementation == kHcPrepBf16Name && st0.nodes.size() == 1) {
+        bf16_in = true;
+        bf16_out = true;
+      } else if (st0.implementation == kHcPrepBf16InName && st0.nodes.size() == 1) {
+        bf16_in = true;
+      } else if (st0.implementation == kMoeCombineHcPrepName && st0.nodes.size() == 2) {
+        has_combine = true;
+      } else if (st0.implementation == kMoeCombineHcPrepBf16OutName && st0.nodes.size() == 2) {
+        has_combine = true;
+        bf16_out = true;
+      } else if (st0.implementation == kMoeCombineHcPrepBf16Name && st0.nodes.size() == 2) {
+        has_combine = true;
+        bf16_in = true;
+        bf16_out = true;
+      } else if (st0.implementation == kMoeCombineHcPrepBf16InName && st0.nodes.size() == 2) {
+        has_combine = true;
+        bf16_in = true;
+      } else {
+        continue;
+      }
+      const auto& st1 = gp.steps[si + 1];
+      const auto& st2 = gp.steps[si + 2];
+      const auto& st3 = gp.steps[si + 3];
+      if (st1.lane != 0 || st2.lane != 0 || st3.lane != 0 || in_region[si + 1] ||
+          in_region[si + 2] || in_region[si + 3] || st1.implementation != kGemmBf16Name ||
+          st1.nodes.size() != 1 || st2.implementation != kHcLoName || st2.nodes.size() != 1 ||
+          st3.nodes.size() != 1) {
+        continue;
+      }
+      ggml_tensor* mm_down = st1.nodes[0];
+      ggml_tensor* hc_lo = st2.nodes[0];
+      if (mm_down == sel_low || mm_down == sel_high || owner_recipes_.contains(mm_down)) continue;
+      std::size_t tail_steps = 0;
+      std::vector<ggml_tensor*> corridor_nodes;
+      corridor_nodes.reserve(6);
+      for (ggml_tensor* n : st0.nodes) corridor_nodes.push_back(n);
+      corridor_nodes.push_back(mm_down);
+      corridor_nodes.push_back(hc_lo);
+      ggml_tensor* mm_up = nullptr;
+      if (st3.implementation == kGemmBf16HcFoldName) {
+        if (owner_recipes_.contains(st3.nodes[0])) continue;
+        corridor_nodes.push_back(st3.nodes[0]);
+        tail_steps = 3;
+      } else if (si + 4 < gp.steps.size() && st3.implementation == kGemmBf16Name &&
+                 gp.steps[si + 4].lane == 0 && !in_region[si + 4] &&
+                 gp.steps[si + 4].implementation == kHcMixBf16Name &&
+                 gp.steps[si + 4].nodes.size() == 1) {
+        mm_up = st3.nodes[0];
+        if (mm_up == sel_low || mm_up == sel_high || owner_recipes_.contains(mm_up) ||
+            owner_recipes_.contains(gp.steps[si + 4].nodes[0])) {
+          continue;
+        }
+        corridor_nodes.push_back(mm_up);
+        corridor_nodes.push_back(gp.steps[si + 4].nodes[0]);
+        tail_steps = 4;
+      } else {
+        continue;
+      }
+      std::vector<const ggml_tensor*> cnodes(corridor_nodes.begin(), corridor_nodes.end());
+      if (!CheckHcCorridorTiled(cnodes, bf16_in, bf16_out)) continue;
+      const ggml_tensor* prep = has_combine ? st0.nodes[1] : st0.nodes[0];
+      const HcPrepLayout layout{.width = prep->src[0]->ne[0],
+                                .hc = prep->src[0]->ne[1],
+                                .t = prep->src[0]->ne[2],
+                                .combine = LlmpOpInt(prep, 3) == 1,
+                                .inject = LlmpOpInt(prep, 4) == 1};
+      const std::uint64_t xn_begin = layout.normed();
+      const std::uint64_t xn_end =
+          xn_begin + (static_cast<std::uint64_t>(layout.width) *
+                      static_cast<std::uint64_t>(layout.hc) *
+                      static_cast<std::uint64_t>(layout.t) * 2U);
+      const auto touches_corridor_temp = [&](const ggml_tensor* t) -> bool {
+        if (t == nullptr) return false;
+        const ggml_tensor* root = storage(t);
+        if (root == mm_down || root == hc_lo || (mm_up != nullptr && root == mm_up)) {
+          return true;
+        }
+        if (root == prep) {
+          const std::uint64_t off = view_offset_from_root(t);
+          const std::uint64_t bytes = ggml_nbytes(t);
+          if (off < xn_end && off + bytes > xn_begin) return true;
+        }
+        return false;
+      };
+      bool escaped = false;
+      for (const TensorId o : p_.outputs()) {
+        if (touches_corridor_temp(made_.at(o.v))) escaped = true;
+      }
+      for (const TensorId k : p_.keep()) {
+        if (touches_corridor_temp(made_.at(k.v))) escaped = true;
+      }
+      for (const ggml_tensor* t : out_.keep) {
+        if (touches_corridor_temp(t)) escaped = true;
+      }
+      for (std::size_t oj = 0; !escaped && oj < gp.steps.size(); ++oj) {
+        if (oj >= si && oj <= si + tail_steps) continue;
+        for (const ggml_tensor* node : gp.steps[oj].nodes) {
+          if (node == nullptr) continue;
+          if (touches_corridor_temp(node->view_src)) {
+            escaped = true;
+            break;
+          }
+          for (const ggml_tensor* s_node : node->src) {
+            if (touches_corridor_temp(s_node)) {
+              escaped = true;
+              break;
+            }
+          }
+          if (escaped) break;
+        }
+      }
+      if (escaped) continue;
+      gp.steps[si].implementation =
+          bf16_in ? (bf16_out ? kHcCorridorTiledBf16Name : kHcCorridorTiledBf16InName)
+                  : (bf16_out ? kHcCorridorTiledBf16OutName : kHcCorridorTiledName);
+      gp.steps[si].nodes = std::move(corridor_nodes);
+      for (std::size_t k = 1; k <= tail_steps; ++k) {
+        gp.steps[si + k].implementation = kHcCorridorElidedName;
+      }
+      si += tail_steps;
     }
   }
   // Wave 37B: (1) elide kCausalMaskName when every consumer is analytical FlashAttnFa2;
@@ -11433,6 +11600,23 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 2)
         return Refused("a MoE combine/hc_prep pair without its two nodes");
       if (!measuring) valid = CheckMoeCombineHcPrep(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kHcCorridorTiledName ||
+               step.implementation == kHcCorridorTiledBf16OutName ||
+               step.implementation == kHcCorridorTiledBf16Name ||
+               step.implementation == kHcCorridorTiledBf16InName) {
+      if (step.nodes.size() < 4 || step.nodes.size() > 6)
+        return Refused("a tiled HC corridor step without its 4 to 6 nodes");
+      if (!measuring) {
+        std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
+        const bool bf16_in = step.implementation == kHcCorridorTiledBf16Name ||
+                             step.implementation == kHcCorridorTiledBf16InName;
+        const bool bf16_out = step.implementation == kHcCorridorTiledBf16Name ||
+                              step.implementation == kHcCorridorTiledBf16OutName;
+        valid = CheckHcCorridorTiled(cnodes, bf16_in, bf16_out);
+      }
+    } else if (step.implementation == kHcCorridorElidedName) {
+      if (step.nodes.size() != 1 || step.nodes[0] == nullptr)
+        return Refused("an elided HC corridor step without its node");
     } else if (step.implementation == kVecQGluQ8Name) {
       if (step.nodes.size() != 2)
         return Refused("a vecq GLU/Q8_1 pair without its two nodes");

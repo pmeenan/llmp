@@ -745,6 +745,11 @@ inline constexpr std::string_view kMoeCombineHcPrepBf16InName = "llmp.moe.combin
 inline constexpr std::string_view kHcPrepBf16OutName = "llmp.hc.prep.bf16_out";
 inline constexpr std::string_view kHcPrepBf16Name = "llmp.hc.prep.bf16";
 inline constexpr std::string_view kHcPrepBf16InName = "llmp.hc.prep.bf16_in";
+inline constexpr std::string_view kHcCorridorTiledName = "llmp.hc.corridor.tiled";
+inline constexpr std::string_view kHcCorridorTiledBf16OutName = "llmp.hc.corridor.tiled.bf16_out";
+inline constexpr std::string_view kHcCorridorTiledBf16Name = "llmp.hc.corridor.tiled.bf16";
+inline constexpr std::string_view kHcCorridorTiledBf16InName = "llmp.hc.corridor.tiled.bf16_in";
+inline constexpr std::string_view kHcCorridorElidedName = "llmp.hc.corridor.elided";
 bool MoeCombineAddPairs(const ggml_tensor* combine, const ggml_tensor* add);
 std::expected<void, KernelFailure> CheckMoeCombineAdd(const ggml_tensor* combine,
                                                       const ggml_tensor* add);
@@ -758,6 +763,14 @@ std::expected<void, KernelFailure> CheckHcPrepBf16(const ggml_tensor* node, bool
 bool MoeCombineHcPrepPairs(const ggml_tensor* combine, const ggml_tensor* prep);
 std::expected<void, KernelFailure> CheckMoeCombineHcPrep(const ggml_tensor* combine,
                                                          const ggml_tensor* prep);
+// Sub-chunk wave size B_T (multiple of 128) for L2-resident HC corridor
+// strip-mining, computed from queried device L2 cache budget. Returns total_t
+// when tiling is unnecessary or weights exceed the L2 budget.
+std::int64_t HcCorridorTileRows(std::uint64_t l2_bytes, std::int64_t hw,
+                                std::uint64_t w_down_bytes, std::uint64_t w_up_bytes,
+                                std::int64_t total_t, bool fused_fold);
+std::expected<void, KernelFailure> CheckHcCorridorTiled(std::span<const ggml_tensor* const> nodes,
+                                                        bool bf16_in, bool bf16_out);
 std::expected<void, KernelFailure> CheckBf16(const ggml_tensor* node);
 // And the product's: cuBLAS's int extents, and both operands' rows k
 // elements apart (packed).
@@ -1512,6 +1525,10 @@ std::expected<void, KernelFailure> RunMoeCombineHcEx(LaunchContext& launch, ggml
 std::expected<void, KernelFailure> RunMoeCombineHcPrepEx(LaunchContext& launch,
                                                          ggml_tensor* combine, ggml_tensor* prep,
                                                          bool bf16_in, bool bf16_out);
+std::expected<void, KernelFailure> RunHcCorridorTiledEx(LaunchContext& launch,
+                                                        std::span<ggml_tensor* const> nodes,
+                                                        bool bf16_in, bool bf16_out);
+std::expected<void, KernelFailure> RunHcCorridorElided(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunBf16(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tensor* node);
 std::optional<std::expected<void, KernelFailure>> TryRunBf16CompactMma(LaunchContext& launch,

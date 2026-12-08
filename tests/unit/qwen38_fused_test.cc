@@ -3485,4 +3485,414 @@ TEST_F(Qwen38FusedTest, HcPrepF16MatchesReference) {
   }
 }
 
+TEST(HcCorridorTileRowsTest, BudgetSizing) {
+  constexpr std::uint64_t kMiB = 1024U * 1024U;
+  // 24 MiB L2, hw=8192, w_down=w_up=4 MiB, T=7904:
+  // budget=16 MiB, avail=8 MiB -> fused B_T=512, unfused B_T=256.
+  EXPECT_EQ(kg::HcCorridorTileRows(24U * kMiB, 8192, 4U * kMiB, 4U * kMiB, 7904, true), 512);
+  EXPECT_EQ(kg::HcCorridorTileRows(24U * kMiB, 8192, 4U * kMiB, 4U * kMiB, 7904, false), 256);
+  // 6 MiB L2, hw=2048, w_down=w_up=256 KiB, T=2048:
+  // budget=4 MiB, avail=3.5 MiB -> fused B_T=896.
+  EXPECT_EQ(kg::HcCorridorTileRows(6U * kMiB, 2048, 256U * 1024U, 256U * 1024U, 2048, true), 896);
+  // Weights exceeding budget or zero L2 -> no tiling (returns total_t).
+  EXPECT_EQ(kg::HcCorridorTileRows(0U, 8192, 4U * kMiB, 4U * kMiB, 7904, true), 7904);
+  EXPECT_EQ(kg::HcCorridorTileRows(6U * kMiB, 8192, 4U * kMiB, 4U * kMiB, 7904, true), 7904);
+  EXPECT_EQ(kg::HcCorridorTileRows(24U * kMiB, 8192, 4U * kMiB, 4U * kMiB, 128, true), 128);
+}
+
+TEST_F(Qwen38FusedTest, MoeCombineSortedHcPrepFast8MatchesUnfused) {
+  constexpr std::int64_t kW = 512;
+  constexpr std::int64_t kStreams = 4;
+  constexpr std::int64_t kWide = kW * kStreams;
+  constexpr std::int64_t kExperts = 16;
+  constexpr std::int64_t kUsed = 4;
+  constexpr std::int64_t kFfn = 64;
+  constexpr float kNormEps = 1e-6f;
+
+  const auto to_bf16 = [](const std::vector<float>& v) {
+    std::vector<std::uint16_t> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) out[i] = ggml_fp32_to_bf16(v[i]).bits;
+    return out;
+  };
+  const auto to_f16 = [](const std::vector<float>& v) {
+    std::vector<std::uint16_t> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) out[i] = ggml_fp32_to_fp16(v[i]);
+    return out;
+  };
+
+  const auto norm_f = Normal(2101U, static_cast<std::size_t>(kWide), 0.3f, 1.0f);
+  const auto inject_f = Normal(2102U, static_cast<std::size_t>(kWide * kStreams), 0.05f);
+  const auto inject_bf16 = to_bf16(inject_f);
+  const auto inject_f16 = to_f16(inject_f);
+  const auto down_scale_f = Normal(2103U, static_cast<std::size_t>(kExperts), 0.1f, 0.8f);
+  ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kWide), norm_f);
+  ggml_tensor* inject_b = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kWide, kStreams), inject_bf16);
+  ggml_tensor* inject_h = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWide, kStreams), inject_f16);
+  ggml_tensor* down_scale = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts), down_scale_f);
+
+  for (const bool use_f16 : {false, true}) {
+    for (const std::int64_t t : {std::int64_t{4}, std::int64_t{300}}) {
+      SCOPED_TRACE((use_f16 ? 1000 : 0) + t);
+      const std::int64_t slots = kUsed * t;
+      std::vector<std::int32_t> ids_h(static_cast<std::size_t>(slots));
+      for (std::int64_t ti = 0; ti < t; ++ti) {
+        for (std::int64_t j = 0; j < kUsed; ++j) {
+          ids_h[static_cast<std::size_t>((ti * kUsed) + j)] =
+              static_cast<std::int32_t>((ti * 3 + j * 5) % kExperts);
+        }
+      }
+      const auto d_f = Normal(2110U + static_cast<std::uint64_t>(t),
+                              static_cast<std::size_t>(kW * slots), 0.4f);
+      const auto d_bf16 = to_bf16(d_f);
+      const auto w_f = Normal(2120U + static_cast<std::uint64_t>(t),
+                              static_cast<std::size_t>(slots), 0.2f, 0.25f);
+      const auto sh_f = Normal(2130U + static_cast<std::uint64_t>(t),
+                               static_cast<std::size_t>(kW * t), 0.3f);
+      const auto sg_f = Normal(2140U + static_cast<std::uint64_t>(t),
+                               static_cast<std::size_t>(t), 0.5f);
+      const auto x_f = Normal(2150U + static_cast<std::uint64_t>(t),
+                              static_cast<std::size_t>(kWide * t), 0.5f);
+      const auto lin_f = Normal(2160U + static_cast<std::uint64_t>(t),
+                                static_cast<std::size_t>(kStreams * t), 0.5f);
+
+      ggml_tensor* ids = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, t), ids_h);
+      ggml_tensor* route = kg::MoeRoute(c(), ids, kExperts);
+      ASSERT_NE(route, nullptr);
+      kg::TensorArena::Bind(route, Allocate(ggml_nbytes(route) + 256));
+      ASSERT_TRUE(kg::RunMoeRoute(*launch_, route).has_value());
+
+      // Build a valid MoeGluQuantize blob so a.row_scales is populated.
+      const auto d1_f = Normal(2170U + static_cast<std::uint64_t>(t),
+                               static_cast<std::size_t>(2 * kFfn * slots), 0.3f);
+      const auto d1_bf16 = to_bf16(d1_f);
+      ggml_tensor* d1 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, 2 * kFfn, slots), d1_bf16);
+      ggml_tensor* x_q_in = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, t), sh_f);
+      ggml_tensor* a1 = kg::MoeQuantize(c(), x_q_in, route);
+      ASSERT_NE(a1, nullptr);
+      kg::TensorArena::Bind(a1, Allocate(ggml_nbytes(a1) + 256));
+      ASSERT_TRUE(kg::RunMoeQuantize(*launch_, a1).has_value());
+      const std::vector<float> ones_e(static_cast<std::size_t>(kExperts), 1.0f);
+      ggml_tensor* s1 = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts), ones_e);
+      ggml_tensor* a2 = kg::MoeGluQuantize(c(), d1, a1, route, s1, s1, nullptr);
+      ASSERT_NE(a2, nullptr);
+      kg::TensorArena::Bind(a2, Allocate(ggml_nbytes(a2) + 256));
+      ASSERT_TRUE(kg::RunMoeGluQuantize(*launch_, a2).has_value());
+
+      ggml_tensor* d2 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kW, slots), d_bf16);
+      ggml_tensor* weights = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kUsed, t), w_f);
+      ggml_tensor* shared = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, t), sh_f);
+      ggml_tensor* sgate = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 1, t), sg_f);
+      ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kW, kStreams, t), x_f);
+      ggml_tensor* lin = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kStreams, t), lin_f);
+
+      ggml_tensor* comb = kg::MoeCombineSorted(c(), d2, a2, route, down_scale, weights, shared, sgate);
+      ASSERT_NE(comb, nullptr);
+      kg::TensorArena::Bind(comb, Allocate(ggml_nbytes(comb) + 256));
+
+      ggml_tensor* inject = use_f16 ? inject_h : inject_b;
+      ggml_tensor* ref_prep = kg::HcPrep(c(), x, norm, inject, comb, lin, kNormEps, use_f16);
+      ggml_tensor* fused_prep = kg::HcPrep(c(), x, norm, inject, comb, lin, kNormEps, use_f16);
+      ASSERT_NE(ref_prep, nullptr);
+      ASSERT_NE(fused_prep, nullptr);
+      kg::TensorArena::Bind(ref_prep, Allocate(ggml_nbytes(ref_prep) + 256));
+      kg::TensorArena::Bind(fused_prep, Allocate(ggml_nbytes(fused_prep) + 256));
+
+      ASSERT_TRUE(kg::RunMoeCombineSorted(*launch_, comb).has_value());
+      ASSERT_TRUE(kg::RunHcPrep(*launch_, ref_prep).has_value());
+      ASSERT_TRUE(kg::CheckMoeCombineHcPrep(comb, fused_prep).has_value());
+      ASSERT_TRUE(kg::RunMoeCombineHcPrepEx(*launch_, comb, fused_prep, false, false).has_value());
+      Finish();
+
+      const kg::HcPrepLayout layout{
+          .width = kW, .hc = kStreams, .t = t, .combine = true, .inject = true};
+      const auto ref_bytes = Download<std::uint8_t>(ref_prep);
+      const auto fused_bytes = Download<std::uint8_t>(fused_prep);
+      EXPECT_EQ(std::memcmp(fused_bytes.data() + kg::HcPrepLayout::streams(),
+                            ref_bytes.data() + kg::HcPrepLayout::streams(),
+                            layout.streams_bytes()),
+                0);
+      EXPECT_EQ(std::memcmp(fused_bytes.data() + layout.normed(),
+                            ref_bytes.data() + layout.normed(),
+                            static_cast<std::size_t>(kWide * t * 2)),
+                0);
+      const auto* ref_logits = reinterpret_cast<const float*>(ref_bytes.data() + layout.logits());
+      const auto* fused_logits =
+          reinterpret_cast<const float*>(fused_bytes.data() + layout.logits());
+      for (std::int64_t i = 0; i < kStreams * t; ++i) {
+        EXPECT_NEAR(fused_logits[i], ref_logits[i], 1e-4f);
+      }
+    }
+  }
+}
+
+TEST_F(Qwen38FusedTest, HcCorridorTiledMatchesUnfusedAcrossWaves) {
+  constexpr std::int64_t kW = 512;
+  constexpr std::int64_t kStreams = 4;
+  constexpr std::int64_t kWide = kW * kStreams;
+  constexpr std::int64_t kRank = 64;
+  // T = 1100 exceeds B_T = 896 on 6 MiB L2 (2 waves: 896 + 204 tail).
+  constexpr std::int64_t kT = 1100;
+  constexpr float kNormEps = 1e-6f;
+  constexpr float kLoScale = 0.25f;
+
+  const auto to_bf16 = [](const std::vector<float>& v) {
+    std::vector<std::uint16_t> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) out[i] = ggml_fp32_to_bf16(v[i]).bits;
+    return out;
+  };
+  const auto to_f16 = [](const std::vector<float>& v) {
+    std::vector<std::uint16_t> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) out[i] = ggml_fp32_to_fp16(v[i]);
+    return out;
+  };
+
+  const auto norm_f = Normal(2201U, static_cast<std::size_t>(kWide), 0.3f, 1.0f);
+  const auto inject_f = Normal(2202U, static_cast<std::size_t>(kWide * kStreams), 0.05f);
+  const auto w_down_f = Normal(2203U, static_cast<std::size_t>(kWide * kRank), 0.05f);
+  const auto w_up_f = Normal(2204U, static_cast<std::size_t>(kRank * kWide), 0.05f);
+  const auto x_f = Normal(2205U, static_cast<std::size_t>(kWide * kT), 0.5f);
+  const auto out_f = Normal(2206U, static_cast<std::size_t>(kW * kT), 0.5f);
+  const auto lin_f = Normal(2207U, static_cast<std::size_t>(kStreams * kT), 0.5f);
+
+  ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kWide), norm_f);
+  ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kW, kStreams, kT), x_f);
+  ggml_tensor* out = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, kT), out_f);
+  ggml_tensor* lin = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kStreams, kT), lin_f);
+
+  for (const bool use_f16 : {false, true}) {
+    for (const bool fused_fold : {true, false}) {
+      SCOPED_TRACE((use_f16 ? 10 : 0) + (fused_fold ? 1 : 0));
+      const ggml_type half_type = use_f16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+      const auto inject_h = use_f16 ? to_f16(inject_f) : to_bf16(inject_f);
+      const auto w_down_h = use_f16 ? to_f16(w_down_f) : to_bf16(w_down_f);
+      const auto w_up_h = use_f16 ? to_f16(w_up_f) : to_bf16(w_up_f);
+      ggml_tensor* inject = Leaf(ggml_new_tensor_2d(c(), half_type, kWide, kStreams), inject_h);
+      ggml_tensor* w_down = Leaf(ggml_new_tensor_2d(c(), half_type, kWide, kRank), w_down_h);
+      ggml_tensor* w_up = Leaf(ggml_new_tensor_2d(c(), half_type, kRank, kWide), w_up_h);
+
+      const kg::HcPrepLayout layout{
+          .width = kW, .hc = kStreams, .t = kT, .combine = true, .inject = true};
+      const auto make_corridor = [&]() {
+        struct Corridor {
+          ggml_tensor* prep = nullptr;
+          ggml_tensor* mm_down = nullptr;
+          ggml_tensor* hc_lo = nullptr;
+          ggml_tensor* fold = nullptr;
+          ggml_tensor* mm_up = nullptr;
+          ggml_tensor* mix = nullptr;
+        } r;
+        r.prep = kg::HcPrep(c(), x, norm, inject, out, lin, kNormEps, use_f16);
+        EXPECT_NE(r.prep, nullptr);
+        kg::TensorArena::Bind(r.prep, Allocate(ggml_nbytes(r.prep) + 256));
+        ggml_tensor* xn = ggml_view_2d(c(), r.prep, kWide, kT,
+                                       static_cast<std::size_t>(kWide) * 2U, layout.normed());
+        xn->type = half_type;
+        xn->nb[0] = 2U;
+        xn->nb[1] = static_cast<std::size_t>(kWide) * 2U;
+        xn->nb[2] = xn->nb[1] * static_cast<std::size_t>(kT);
+        xn->nb[3] = xn->nb[2];
+        xn->data = static_cast<std::uint8_t*>(r.prep->data) + layout.normed();
+        r.mm_down = kg::GemmBf16(c(), w_down, xn);
+        kg::TensorArena::Bind(r.mm_down, Allocate(ggml_nbytes(r.mm_down) + 256));
+        r.hc_lo = kg::ScaledSiluBf16(c(), r.mm_down, kLoScale, half_type);
+        kg::TensorArena::Bind(r.hc_lo, Allocate(ggml_nbytes(r.hc_lo) + 256));
+        if (fused_fold) {
+          r.fold = kg::GemmBf16HcFold(c(), w_up, r.hc_lo, xn, kStreams, false);
+          kg::TensorArena::Bind(r.fold, Allocate(ggml_nbytes(r.fold) + 256));
+        } else {
+          r.mm_up = kg::GemmBf16(c(), w_up, r.hc_lo, half_type);
+          kg::TensorArena::Bind(r.mm_up, Allocate(ggml_nbytes(r.mm_up) + 256));
+          r.mix = kg::HcMixBf16(c(), xn, r.mm_up, kStreams);
+          kg::TensorArena::Bind(r.mix, Allocate(ggml_nbytes(r.mix) + 256));
+        }
+        return r;
+      };
+
+      const auto ref = make_corridor();
+      const auto tiled = make_corridor();
+
+      ASSERT_TRUE(kg::RunHcPrep(*launch_, ref.prep).has_value());
+      ASSERT_TRUE(kg::RunGemmBf16(*launch_, ref.mm_down).has_value());
+      ASSERT_TRUE(kg::RunHcLo(*launch_, ref.hc_lo).has_value());
+      if (fused_fold) {
+        ASSERT_TRUE(kg::RunGemmBf16HcFold(*launch_, ref.fold).has_value());
+        std::array<ggml_tensor*, 4> tnodes{tiled.prep, tiled.mm_down, tiled.hc_lo, tiled.fold};
+        ASSERT_TRUE(kg::RunHcCorridorTiledEx(*launch_, tnodes, false, false).has_value());
+      } else {
+        ASSERT_TRUE(kg::RunGemmBf16(*launch_, ref.mm_up).has_value());
+        ASSERT_TRUE(kg::RunHcMixBf16(*launch_, ref.mix).has_value());
+        std::array<ggml_tensor*, 5> tnodes{tiled.prep, tiled.mm_down, tiled.hc_lo, tiled.mm_up,
+                                           tiled.mix};
+        ASSERT_TRUE(kg::RunHcCorridorTiledEx(*launch_, tnodes, false, false).has_value());
+      }
+      Finish();
+
+      const auto ref_bytes = Download<std::uint8_t>(ref.prep);
+      const auto tiled_bytes = Download<std::uint8_t>(tiled.prep);
+      EXPECT_EQ(std::memcmp(tiled_bytes.data() + kg::HcPrepLayout::streams(),
+                            ref_bytes.data() + kg::HcPrepLayout::streams(),
+                            layout.streams_bytes()),
+                0);
+      EXPECT_EQ(std::memcmp(tiled_bytes.data() + layout.logits(),
+                            ref_bytes.data() + layout.logits(),
+                            static_cast<std::size_t>(kStreams * kT) * sizeof(float)),
+                0);
+      const auto ref_y = Download<float>(fused_fold ? ref.fold : ref.mix);
+      const auto tiled_y = Download<float>(fused_fold ? tiled.fold : tiled.mix);
+      ASSERT_EQ(tiled_y.size(), ref_y.size());
+      for (std::size_t i = 0; i < ref_y.size(); ++i) {
+        EXPECT_NEAR(tiled_y[i], ref_y[i], 2e-3f) << "mismatch at " << i;
+      }
+    }
+  }
+}
+
+TEST_F(Qwen38FusedTest, HcCorridorTiledWithMoeCombineSortedMatchesUnfusedAcrossWaves) {
+  constexpr std::int64_t kW = 512;
+  constexpr std::int64_t kStreams = 4;
+  constexpr std::int64_t kWide = kW * kStreams;
+  constexpr std::int64_t kRank = 64;
+  constexpr std::int64_t kExperts = 16;
+  constexpr std::int64_t kUsed = 4;
+  constexpr std::int64_t kFfn = 64;
+  // T = 1100 exceeds B_T = 896 on 6 MiB L2 -> exercises t0 > 0 with combine != nullptr.
+  constexpr std::int64_t kT = 1100;
+  constexpr std::int64_t kSlots = kUsed * kT;
+  constexpr float kNormEps = 1e-6f;
+  constexpr float kLoScale = 0.25f;
+
+  const auto to_bf16 = [](const std::vector<float>& v) {
+    std::vector<std::uint16_t> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) out[i] = ggml_fp32_to_bf16(v[i]).bits;
+    return out;
+  };
+  const auto to_f16 = [](const std::vector<float>& v) {
+    std::vector<std::uint16_t> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) out[i] = ggml_fp32_to_fp16(v[i]);
+    return out;
+  };
+
+  std::vector<std::int32_t> ids_h(static_cast<std::size_t>(kSlots));
+  for (std::int64_t ti = 0; ti < kT; ++ti) {
+    for (std::int64_t j = 0; j < kUsed; ++j) {
+      ids_h[static_cast<std::size_t>((ti * kUsed) + j)] =
+          static_cast<std::int32_t>((ti * 3 + j * 5) % kExperts);
+    }
+  }
+  const auto d1_bf16 = to_bf16(Normal(2301U, static_cast<std::size_t>(2 * kFfn * kSlots), 0.3f));
+  const auto d2_bf16 = to_bf16(Normal(2302U, static_cast<std::size_t>(kW * kSlots), 0.4f));
+  const auto down_scale_f = Normal(2303U, static_cast<std::size_t>(kExperts), 0.1f, 0.8f);
+  const auto w_f = Normal(2304U, static_cast<std::size_t>(kSlots), 0.2f, 0.25f);
+  const auto sh_f = Normal(2305U, static_cast<std::size_t>(kW * kT), 0.3f);
+  const auto sg_f = Normal(2306U, static_cast<std::size_t>(kT), 0.5f);
+  const auto norm_f = Normal(2307U, static_cast<std::size_t>(kWide), 0.3f, 1.0f);
+  const auto inject_f = Normal(2308U, static_cast<std::size_t>(kWide * kStreams), 0.05f);
+  const auto w_down_f = Normal(2309U, static_cast<std::size_t>(kWide * kRank), 0.05f);
+  const auto w_up_f = Normal(2310U, static_cast<std::size_t>(kRank * kWide), 0.05f);
+  const auto x_f = Normal(2311U, static_cast<std::size_t>(kWide * kT), 0.5f);
+  const auto lin_f = Normal(2312U, static_cast<std::size_t>(kStreams * kT), 0.5f);
+
+  ggml_tensor* ids = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kT), ids_h);
+  ggml_tensor* route = kg::MoeRoute(c(), ids, kExperts);
+  ASSERT_NE(route, nullptr);
+  kg::TensorArena::Bind(route, Allocate(ggml_nbytes(route) + 256));
+  ASSERT_TRUE(kg::RunMoeRoute(*launch_, route).has_value());
+
+  ggml_tensor* d1 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, 2 * kFfn, kSlots), d1_bf16);
+  ggml_tensor* x_q_in = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, kT), sh_f);
+  ggml_tensor* a1 = kg::MoeQuantize(c(), x_q_in, route);
+  ASSERT_NE(a1, nullptr);
+  kg::TensorArena::Bind(a1, Allocate(ggml_nbytes(a1) + 256));
+  ASSERT_TRUE(kg::RunMoeQuantize(*launch_, a1).has_value());
+  const std::vector<float> ones_e(static_cast<std::size_t>(kExperts), 1.0f);
+  ggml_tensor* s1 = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts), ones_e);
+  ggml_tensor* a2 = kg::MoeGluQuantize(c(), d1, a1, route, s1, s1, nullptr);
+  ASSERT_NE(a2, nullptr);
+  kg::TensorArena::Bind(a2, Allocate(ggml_nbytes(a2) + 256));
+  ASSERT_TRUE(kg::RunMoeGluQuantize(*launch_, a2).has_value());
+
+  ggml_tensor* d2 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kW, kSlots), d2_bf16);
+  ggml_tensor* down_scale = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts), down_scale_f);
+  ggml_tensor* weights = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kUsed, kT), w_f);
+  ggml_tensor* shared = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, kT), sh_f);
+  ggml_tensor* sgate = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 1, kT), sg_f);
+  ggml_tensor* comb = kg::MoeCombineSorted(c(), d2, a2, route, down_scale, weights, shared, sgate);
+  ASSERT_NE(comb, nullptr);
+  kg::TensorArena::Bind(comb, Allocate(ggml_nbytes(comb) + 256));
+  ASSERT_TRUE(kg::RunMoeCombineSorted(*launch_, comb).has_value());
+
+  ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kWide), norm_f);
+  ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kW, kStreams, kT), x_f);
+  ggml_tensor* lin = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kStreams, kT), lin_f);
+
+  for (const bool use_f16 : {false, true}) {
+    SCOPED_TRACE(use_f16 ? "f16" : "bf16");
+    const ggml_type half_type = use_f16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+    const auto inject_h = use_f16 ? to_f16(inject_f) : to_bf16(inject_f);
+    const auto w_down_h = use_f16 ? to_f16(w_down_f) : to_bf16(w_down_f);
+    const auto w_up_h = use_f16 ? to_f16(w_up_f) : to_bf16(w_up_f);
+    ggml_tensor* inject = Leaf(ggml_new_tensor_2d(c(), half_type, kWide, kStreams), inject_h);
+    ggml_tensor* w_down = Leaf(ggml_new_tensor_2d(c(), half_type, kWide, kRank), w_down_h);
+    ggml_tensor* w_up = Leaf(ggml_new_tensor_2d(c(), half_type, kRank, kWide), w_up_h);
+
+    const kg::HcPrepLayout layout{
+        .width = kW, .hc = kStreams, .t = kT, .combine = true, .inject = true};
+    const auto make_corridor = [&]() {
+      struct Corridor {
+        ggml_tensor* prep = nullptr;
+        ggml_tensor* mm_down = nullptr;
+        ggml_tensor* hc_lo = nullptr;
+        ggml_tensor* fold = nullptr;
+      } r;
+      r.prep = kg::HcPrep(c(), x, norm, inject, comb, lin, kNormEps, use_f16);
+      EXPECT_NE(r.prep, nullptr);
+      kg::TensorArena::Bind(r.prep, Allocate(ggml_nbytes(r.prep) + 256));
+      ggml_tensor* xn = ggml_view_2d(c(), r.prep, kWide, kT,
+                                     static_cast<std::size_t>(kWide) * 2U, layout.normed());
+      xn->type = half_type;
+      xn->nb[0] = 2U;
+      xn->nb[1] = static_cast<std::size_t>(kWide) * 2U;
+      xn->nb[2] = xn->nb[1] * static_cast<std::size_t>(kT);
+      xn->nb[3] = xn->nb[2];
+      xn->data = static_cast<std::uint8_t*>(r.prep->data) + layout.normed();
+      r.mm_down = kg::GemmBf16(c(), w_down, xn);
+      kg::TensorArena::Bind(r.mm_down, Allocate(ggml_nbytes(r.mm_down) + 256));
+      r.hc_lo = kg::ScaledSiluBf16(c(), r.mm_down, kLoScale, half_type);
+      kg::TensorArena::Bind(r.hc_lo, Allocate(ggml_nbytes(r.hc_lo) + 256));
+      r.fold = kg::GemmBf16HcFold(c(), w_up, r.hc_lo, xn, kStreams, false);
+      kg::TensorArena::Bind(r.fold, Allocate(ggml_nbytes(r.fold) + 256));
+      return r;
+    };
+
+    const auto ref = make_corridor();
+    const auto tiled = make_corridor();
+
+    ASSERT_TRUE(kg::RunHcPrep(*launch_, ref.prep).has_value());
+    ASSERT_TRUE(kg::RunGemmBf16(*launch_, ref.mm_down).has_value());
+    ASSERT_TRUE(kg::RunHcLo(*launch_, ref.hc_lo).has_value());
+    ASSERT_TRUE(kg::RunGemmBf16HcFold(*launch_, ref.fold).has_value());
+
+    std::array<ggml_tensor*, 5> tnodes{comb, tiled.prep, tiled.mm_down, tiled.hc_lo, tiled.fold};
+    ASSERT_TRUE(kg::RunHcCorridorTiledEx(*launch_, tnodes, false, false).has_value());
+    Finish();
+
+    const auto ref_bytes = Download<std::uint8_t>(ref.prep);
+    const auto tiled_bytes = Download<std::uint8_t>(tiled.prep);
+    EXPECT_EQ(std::memcmp(tiled_bytes.data() + kg::HcPrepLayout::streams(),
+                          ref_bytes.data() + kg::HcPrepLayout::streams(), layout.streams_bytes()),
+              0);
+    const auto* ref_logits = reinterpret_cast<const float*>(ref_bytes.data() + layout.logits());
+    const auto* tiled_logits = reinterpret_cast<const float*>(tiled_bytes.data() + layout.logits());
+    for (std::int64_t i = 0; i < kStreams * kT; ++i) {
+      EXPECT_NEAR(tiled_logits[i], ref_logits[i], 1e-4f);
+    }
+    const auto ref_y = Download<float>(ref.fold);
+    const auto tiled_y = Download<float>(tiled.fold);
+    ASSERT_EQ(tiled_y.size(), ref_y.size());
+    for (std::size_t i = 0; i < ref_y.size(); ++i) {
+      EXPECT_NEAR(tiled_y[i], ref_y[i], 2e-3f) << "mismatch at " << i;
+    }
+  }
+}
+
 }  // namespace

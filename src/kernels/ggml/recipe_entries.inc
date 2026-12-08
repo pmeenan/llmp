@@ -1515,6 +1515,51 @@ LLMP_GGML_RECIPE(
       return RunMoeCombineHcPrepEx(launch, n[0], n[1], true, false);
     }))
 
+LLMP_GGML_RECIPE(
+    kHcCorridorTiledName, llmp::ir::Fused(llmp::ir::FusedKind::kHcPrep),
+    "L2-resident sub-chunk strip-mined HC corridor ([MoeCombine+]HcPrep -> hc_down -> HcLo -> "
+    "MatMulHcFold | hc_up + HcMixBf16)",
+    0, ([](ConstNodes n) { return CheckHcCorridorTiled(n, false, false); }),
+    ([](LaunchContext& launch, Nodes n) {
+      return RunHcCorridorTiledEx(launch, n, false, false);
+    }))
+
+LLMP_GGML_RECIPE(
+    kHcCorridorTiledBf16OutName, llmp::ir::Fused(llmp::ir::FusedKind::kHcPrep),
+    "L2-resident sub-chunk strip-mined HC corridor writing compact BF16 HC streams", 0,
+    ([](ConstNodes n) { return CheckHcCorridorTiled(n, false, true); }),
+    ([](LaunchContext& launch, Nodes n) {
+      return RunHcCorridorTiledEx(launch, n, false, true);
+    }))
+
+LLMP_GGML_RECIPE(
+    kHcCorridorTiledBf16Name, llmp::ir::Fused(llmp::ir::FusedKind::kHcPrep),
+    "L2-resident sub-chunk strip-mined HC corridor with compact BF16 HC streams", 0,
+    ([](ConstNodes n) { return CheckHcCorridorTiled(n, true, true); }),
+    ([](LaunchContext& launch, Nodes n) {
+      return RunHcCorridorTiledEx(launch, n, true, true);
+    }))
+
+LLMP_GGML_RECIPE(
+    kHcCorridorTiledBf16InName, llmp::ir::Fused(llmp::ir::FusedKind::kHcPrep),
+    "L2-resident sub-chunk strip-mined HC corridor reading compact BF16 HC streams", 0,
+    ([](ConstNodes n) { return CheckHcCorridorTiled(n, true, false); }),
+    ([](LaunchContext& launch, Nodes n) {
+      return RunHcCorridorTiledEx(launch, n, true, false);
+    }))
+
+LLMP_GGML_RECIPE(
+    kHcCorridorElidedName, llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+    "elided HC corridor tail step executed inside preceding llmp.hc.corridor.tiled", 1,
+    ([](ConstNodes n) -> std::expected<void, KernelFailure> {
+      if (n.empty() || n[0] == nullptr) {
+        return std::unexpected(
+            KernelFailure{.error = KernelError::kRejected, .detail = "elided HC corridor node"});
+      }
+      return {};
+    }),
+    ([](LaunchContext& launch, Nodes n) { return RunHcCorridorElided(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.bf16", llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "Bf16Kernel: __float2bfloat16, an element a thread", 1,
                  ([](ConstNodes n) { return CheckBf16(n[0]); }),

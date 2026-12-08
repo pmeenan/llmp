@@ -11,6 +11,7 @@
 #include <functional>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -423,21 +424,102 @@ std::expected<Placement, std::string> PlaceActivations(
         }
       }
     }
-    // 8. MoeCombine -> Add | HcCombine -> llmp.moe_combine_add / llmp.moe_combine_hc.
-    if (n0.key == ir::Fused(ir::FusedKind::kMoeCombine)) {
-      if (const ir::Node* n1 = single_same_lane(s + 1, lane);
-          n1 != nullptr && reads_output_any(*n1, n0)) {
-        const bool taken_by_add_norm =
-            n1->key == ir::Primitive(ir::Op::kAdd) &&
-            [&]() {
-              const ir::Node* n2 = single_same_lane(s + 2, lane);
-              return n2 != nullptr && n2->key == ir::Fused(ir::FusedKind::kRmsNormMul) &&
-                     reads_output_at(*n2, *n1, 0);
-            }();
-        if ((n1->key == ir::Primitive(ir::Op::kAdd) && !taken_by_add_norm) ||
-            n1->key == ir::Fused(ir::FusedKind::kHcCombine)) {
-          read_all_sources(id0, step + 1);
+    // 8. MoeCombine | MoeExperts -> Add | HcCombine | HcPrep ->
+    // llmp.moe_combine_{add,hc,hc_prep}, plus L2-tiled HC corridor
+    // (HcPrep -> hc_down -> hc_lo -> MatMulHcFold | hc_up -> HcFold).
+    const auto is_view_op = [](ir::OpKey k) {
+      return k == ir::Primitive(ir::Op::kView) || k == ir::Primitive(ir::Op::kReshape) ||
+             k == ir::Primitive(ir::Op::kPermute);
+    };
+    const auto next_real_same_lane = [&](std::size_t from,
+                                         std::uint32_t l) -> std::optional<std::size_t> {
+      for (std::size_t k = from + 1; k < steps.size(); ++k) {
+        if (steps[k].lane != l || steps[k].nodes.size() != 1) return std::nullopt;
+        if (is_view_op(graph.node(steps[k].nodes[0]).key)) continue;
+        return k;
+      }
+      return std::nullopt;
+    };
+    struct HcCorridorSpan {
+      std::size_t down_idx = 0;
+      std::size_t lo_idx = 0;
+      std::size_t end_idx = 0;
+    };
+    const auto hc_corridor_span = [&](std::size_t prep_idx,
+                                      std::uint32_t l) -> std::optional<HcCorridorSpan> {
+      const ir::Node& prep = graph.node(steps[prep_idx].nodes[0]);
+      if (prep.key != ir::Fused(ir::FusedKind::kHcPrep) || prep.nsrc < 3 || prep.nout < 1 ||
+          !prep.src[0].valid() || !prep.out[0].valid()) {
+        return std::nullopt;
+      }
+      if (graph.tensor(prep.src[0]).ne(2) <= 16) return std::nullopt;
+      const auto down_idx = next_real_same_lane(prep_idx, l);
+      if (!down_idx) return std::nullopt;
+      const ir::Node& down = graph.node(steps[*down_idx].nodes[0]);
+      if (down.key != ir::Primitive(ir::Op::kMatMul) || !reads_output_at(down, prep, 1)) {
+        return std::nullopt;
+      }
+      const auto lo_idx = next_real_same_lane(*down_idx, l);
+      if (!lo_idx) return std::nullopt;
+      const ir::Node& lo = graph.node(steps[*lo_idx].nodes[0]);
+      if (lo.key != ir::Fused(ir::FusedKind::kScaledUnary) || !reads_output_at(lo, down, 0)) {
+        return std::nullopt;
+      }
+      const auto fold_idx = next_real_same_lane(*lo_idx, l);
+      if (!fold_idx) return std::nullopt;
+      const ir::Node& fold = graph.node(steps[*fold_idx].nodes[0]);
+      if (fold.key == ir::Fused(ir::FusedKind::kMatMulHcFold) && reads_output_at(fold, lo, 1) &&
+          reads_output_at(fold, prep, 2)) {
+        return HcCorridorSpan{.down_idx = *down_idx, .lo_idx = *lo_idx, .end_idx = *fold_idx};
+      }
+      if (fold.key == ir::Primitive(ir::Op::kMatMul) && reads_output_at(fold, lo, 1)) {
+        const auto mix_idx = next_real_same_lane(*fold_idx, l);
+        if (mix_idx) {
+          const ir::Node& mix = graph.node(steps[*mix_idx].nodes[0]);
+          if (mix.key == ir::Fused(ir::FusedKind::kHcFold) && reads_output_at(mix, prep, 0) &&
+              reads_output_at(mix, fold, 1)) {
+            return HcCorridorSpan{.down_idx = *down_idx, .lo_idx = *lo_idx, .end_idx = *mix_idx};
+          }
         }
+      }
+      return std::nullopt;
+    };
+    if (n0.key == ir::Fused(ir::FusedKind::kMoeCombine) ||
+        n0.key == ir::Fused(ir::FusedKind::kMoeExperts)) {
+      if (const auto s1 = next_real_same_lane(s, lane); s1.has_value()) {
+        const ir::Node& n1 = graph.node(steps[*s1].nodes[0]);
+        if (reads_output_any(n1, n0)) {
+          const bool taken_by_add_norm =
+              n1.key == ir::Primitive(ir::Op::kAdd) &&
+              [&]() {
+                const auto s2 = next_real_same_lane(*s1, lane);
+                return s2.has_value() &&
+                       graph.node(steps[*s2].nodes[0]).key ==
+                           ir::Fused(ir::FusedKind::kRmsNormMul) &&
+                       reads_output_at(graph.node(steps[*s2].nodes[0]), n1, 0);
+              }();
+          if ((n1.key == ir::Primitive(ir::Op::kAdd) && !taken_by_add_norm) ||
+              n1.key == ir::Fused(ir::FusedKind::kHcCombine)) {
+            read_all_sources(id0, static_cast<std::int64_t>(*s1));
+          } else if (n1.key == ir::Fused(ir::FusedKind::kHcPrep)) {
+            const auto span = hc_corridor_span(*s1, lane);
+            const std::size_t end = span ? span->end_idx : *s1;
+            read_all_sources(id0, static_cast<std::int64_t>(end));
+            if (n0.nout >= 1 && n0.out[0].valid()) {
+              read(n0.out[0], static_cast<std::int64_t>(end));
+            }
+          }
+        }
+      }
+    }
+    if (n0.key == ir::Fused(ir::FusedKind::kHcPrep)) {
+      if (const auto span = hc_corridor_span(s, lane); span.has_value()) {
+        const auto until = static_cast<std::int64_t>(span->end_idx);
+        read_all_sources(id0, until);
+        const ir::Node& down = graph.node(steps[span->down_idx].nodes[0]);
+        if (down.nout >= 1 && down.out[0].valid()) read(down.out[0], until);
+        const ir::Node& lo = graph.node(steps[span->lo_idx].nodes[0]);
+        if (lo.nout >= 1 && lo.out[0].valid()) read(lo.out[0], until);
       }
     }
     // 9. MatMulGlu | MatMulIdGlu -> Prepare -> llmp.vecq.glu_q8.

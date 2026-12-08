@@ -225,10 +225,13 @@ std::string_view RmsNormMulKernel::name() const { return entry_->name; }
 
 bool UsesCublas(std::string_view implementation) {
   // The declarations above whose launchers take the lent cuBLAS handle
-  // (MulMatCublas, RunGemmBf16); a new one belongs here.
+  // (MulMatCublas, RunGemmBf16, RunHcCorridorTiledEx); a new one belongs here.
   return implementation == "ggml.mul_mat.cublas" || implementation == "llmp.gemm.bf16" ||
          implementation == kGemmBf16LtName || implementation == kConv2dTiledF32 ||
-         implementation == kConv1x1Name;
+         implementation == kConv1x1Name || implementation == kHcCorridorTiledName ||
+         implementation == kHcCorridorTiledBf16OutName ||
+         implementation == kHcCorridorTiledBf16Name ||
+         implementation == kHcCorridorTiledBf16InName;
 }
 
 std::expected<Kernel, KernelFailure> Kernel::Bind(const execution::Implementation& implementation) {
