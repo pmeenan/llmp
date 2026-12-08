@@ -290,9 +290,13 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   auto source = de::ProductsSelectedSource();
   ASSERT_TRUE(source);
   const auto implementations = (*source)->Implementations();
+  std::size_t product_decoders = 0;
   std::size_t no_mma = 0;
   for (std::uint8_t i = 0; i < static_cast<std::uint8_t>(de::DecoderId::kCount); ++i) {
-    if (!de::DecoderHasMma(static_cast<de::DecoderId>(i))) ++no_mma;
+    const auto id = static_cast<de::DecoderId>(i);
+    if (id == de::DecoderId::kExl3Ring) continue;  // rows-only decoder
+    ++product_decoders;
+    if (!de::DecoderHasMma(id)) ++no_mma;
   }
   // + 7: the prefill dequant GEMMs (affine split and act-order, F11-2a; GGML
   // NVFP4, Q35PF; split NVFP4, NB-Bolt-74B-SPEED; scale-atoms NVFP4,
@@ -317,7 +321,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // + 2 declared W8A8 FP8 prefill forms (kDequantGemm.w8a8 + kDequantGemmGlu.w8a8);
   // + 2 exact kBf16F32 NVFP4 prefill GLU forms (split + scale_atoms).
   ASSERT_EQ(implementations.size(),
-            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 +
+            product_decoders * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 +
                 2 + 1 + 9 + 1 + 8 + 2 + 2 + 2 + 2 - no_mma + (de::fp8::Available() ? 4 : 0) +
                 (de::fp4::Available() ? 4 : 0));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_hc_mix.affine.split"));
@@ -1352,6 +1356,11 @@ fmt::TensorFormat DecoderFormat(de::DecoderId decoder, std::uint64_t matrices = 
     f.params.block_rows = 128;
     f.params.block_cols = 128;
   }
+  if (f.encoding == fmt::Encoding::kExl3Trellis) {
+    f.params.k_bits = 8;
+    f.params.codebook = fmt::Codebook::kMul1;
+    f.params.group = 128;
+  }
   return f;
 }
 kg::SelectedOperand RawWeight(ggml_context* c, const fmt::TensorFormat& format,
@@ -1411,6 +1420,7 @@ TEST(DecodeSelectedProducts, EveryDecoderLowersAllProductTemplatesWithBatchedBro
   const auto implementations = (*source)->Implementations();
   for (std::size_t index = 0; index < static_cast<std::size_t>(de::DecoderId::kCount); ++index) {
     const auto decoder = static_cast<de::DecoderId>(index);
+    if (decoder == de::DecoderId::kExl3Ring) continue;  // rows-only decoder
     SCOPED_TRACE(de::DecoderName(decoder));
     auto arena = kg::TensorArena::Create(16);
     ASSERT_TRUE(arena);
@@ -1551,32 +1561,34 @@ TEST(DecodeSelectedProducts, CanonicalSingletonRowsAndExpertsUseLogicalExtents) 
           &ex::Implementation::name);
     };
     ir::Node node;
-    node.key = ir::Primitive(ir::Op::kMatMul);
-    node.nsrc = 2;
     node.nout = 1;
-    node.SetParams(ir::ProductParams{});
-    for (const auto tmpl :
-         {de::Template::kVector, de::Template::kMatrix, de::Template::kMatrixFma}) {
-      if (tmpl == de::Template::kMatrix && !de::DecoderHasMma(decoder)) continue;
-      auto call = (*source)->Lower(implementation(tmpl), node, inputs, outputs);
-      ASSERT_TRUE(call) << call.error().detail;
-      if (native) {
-        auto wrong = inputs;
-        // Keep the exact dimensions, byte extent and strides; change only
-        // the backend's claimed storage identity, which must be refused.
-        auto facts = inputs[0].tensor.facts();
-        facts.type = llmp::kernels::StorageType::kOther;
-        wrong[0].tensor = llmp::kernels::TensorRef{
-            &facts,
-            [](const void* p) { return *static_cast<const llmp::kernels::TensorFacts*>(p); }};
-        EXPECT_FALSE((*source)->Lower(implementation(tmpl), node, wrong, outputs));
+    if (decoder != de::DecoderId::kExl3Ring) {
+      node.key = ir::Primitive(ir::Op::kMatMul);
+      node.nsrc = 2;
+      node.SetParams(ir::ProductParams{});
+      for (const auto tmpl :
+           {de::Template::kVector, de::Template::kMatrix, de::Template::kMatrixFma}) {
+        if (tmpl == de::Template::kMatrix && !de::DecoderHasMma(decoder)) continue;
+        auto call = (*source)->Lower(implementation(tmpl), node, inputs, outputs);
+        ASSERT_TRUE(call) << call.error().detail;
+        if (native) {
+          auto wrong = inputs;
+          // Keep the exact dimensions, byte extent and strides; change only
+          // the backend's claimed storage identity, which must be refused.
+          auto facts = inputs[0].tensor.facts();
+          facts.type = llmp::kernels::StorageType::kOther;
+          wrong[0].tensor = llmp::kernels::TensorRef{
+              &facts,
+              [](const void* p) { return *static_cast<const llmp::kernels::TensorFacts*>(p); }};
+          EXPECT_FALSE((*source)->Lower(implementation(tmpl), node, wrong, outputs));
+        }
       }
+      std::array glu{inputs[0], weight(0x500000), inputs[1]};
+      node.key = ir::Fused(ir::FusedKind::kMatMulGlu);
+      node.nsrc = 3;
+      node.SetParams(ir::GluParams{.kind = ir::GluKind::kSwiGlu});
+      ASSERT_TRUE((*source)->Lower(implementation(de::Template::kVectorGlu), node, glu, outputs));
     }
-    std::array glu{inputs[0], weight(0x500000), inputs[1]};
-    node.key = ir::Fused(ir::FusedKind::kMatMulGlu);
-    node.nsrc = 3;
-    node.SetParams(ir::GluParams{.kind = ir::GluKind::kSwiGlu});
-    ASSERT_TRUE((*source)->Lower(implementation(de::Template::kVectorGlu), node, glu, outputs));
     std::array rows{inputs[0],
                     Activation(c, ir::ShapeOf({3}), fmt::Encoding::kI32, GGML_TYPE_I32, 0x3000000)};
     std::array gathered{
@@ -1584,6 +1596,7 @@ TEST(DecodeSelectedProducts, CanonicalSingletonRowsAndExpertsUseLogicalExtents) 
     node.key = ir::Primitive(ir::Op::kGetRows);
     node.nsrc = 2;
     ASSERT_TRUE((*source)->Lower(implementation(de::Template::kRows), node, rows, gathered));
+    if (decoder == de::DecoderId::kExl3Ring) continue;  // rows-only decoder
     std::array grouped{
         inputs[0],
         Activation(c, ir::ShapeOf({256, 1, 2}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x5000000),

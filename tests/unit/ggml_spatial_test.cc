@@ -536,12 +536,14 @@ TEST(GgmlSpatialTest, FullSourceConditionedBlockUsesSharedProductsMaskAndThreeNo
     std::vector<std::string> planned_keys;
     // The QK norms are the planner's rms_norm_mul_rope_sections (with
     // their three rotations); the other RMS norms fuse with their weight.
-    std::size_t fused_norms = 0, sectioned = 0;
+    std::size_t fused_norms = 0, sectioned = 0, sibling_products = 0;
     for (const auto& node : plan->graph.nodes()) {
       planned_keys.push_back(ir::OpKeyName(node.key));
       if (node.key == ir::Fused(ir::FusedKind::kRmsNormMulRopeSections)) {
         EXPECT_EQ(node.Params<ir::RopeSectionsParams>().sections, 3U);
         ++sectioned;
+      } else if (node.key == ir::Fused(ir::FusedKind::kBf16SiblingProducts)) {
+        ++sibling_products;
       } else if (node.key != ir::Primitive(node.key.op)) {
         EXPECT_EQ(node.key, ir::Fused(ir::FusedKind::kRmsNormMul));
         ++fused_norms;
@@ -549,6 +551,7 @@ TEST(GgmlSpatialTest, FullSourceConditionedBlockUsesSharedProductsMaskAndThreeNo
     }
     EXPECT_EQ(sectioned, 2U);
     EXPECT_EQ(fused_norms, 0U);
+    EXPECT_EQ(sibling_products, 2U);
     std::ranges::sort(planned_keys);
     planned_keys.erase(std::unique(planned_keys.begin(), planned_keys.end()), planned_keys.end());
     std::string keys;
@@ -568,7 +571,7 @@ TEST(GgmlSpatialTest, FullSourceConditionedBlockUsesSharedProductsMaskAndThreeNo
     ASSERT_EQ(lowered->outputs.size(), 2U);
     EXPECT_EQ(lowered->outputs[0].bytes, 6U * 4096U * 4U);
     EXPECT_EQ(lowered->outputs[1].bytes, 2U * 4096U * 4U);
-    std::size_t rotations = 0, products = 0, softmax = 0, norms = 0;
+    std::size_t rotations = 0, products = 0, sibling_steps = 0, softmax = 0, norms = 0;
     for (const auto& step : lowered->plan.steps) {
       if (step.implementation == "ggml.norm") {
         ++norms;
@@ -596,6 +599,11 @@ TEST(GgmlSpatialTest, FullSourceConditionedBlockUsesSharedProductsMaskAndThreeNo
         ASSERT_TRUE(sections) << Failed(sections, &kg::KernelFailure::detail).value_or("");
         rotations += sections->sections;
       }
+      if (step.implementation == kg::kMulMatBf16Siblings) {
+        ASSERT_TRUE(kg::CheckBf16Siblings(step.nodes.front()));
+        ++sibling_steps;
+        products += static_cast<std::size_t>(kg::LlmpOpInt(step.nodes.front(), 0));
+      }
       products += step.implementation == "ggml.mul_mat.cublas" ||
                   step.implementation == kg::kMulMatVecFRows ||
                   step.implementation == kg::kMulMatBf16Vec;
@@ -603,6 +611,7 @@ TEST(GgmlSpatialTest, FullSourceConditionedBlockUsesSharedProductsMaskAndThreeNo
     }
     EXPECT_EQ(norms, 2U);
     EXPECT_EQ(rotations, 6U);
+    EXPECT_EQ(sibling_steps, 2U);
     EXPECT_EQ(products, 13U);  // eleven source projections and QK/AV
     EXPECT_EQ(softmax, 1U);
     for (const auto& slot : lowered->inputs) EXPECT_EQ(slot.kind, kn::InputKind::kStepBytes);
@@ -960,12 +969,14 @@ TEST(GgmlSpatialTest, Whole32BlockFlowPreservesPhysicalPlansAndFinalEulerPorts) 
     std::vector<std::string> planned_keys;
     // The QK norms are the planner's rms_norm_mul_rope_sections (with
     // their three rotations); the other RMS norms fuse with their weight.
-    std::size_t fused_norms = 0, sectioned = 0;
+    std::size_t fused_norms = 0, sectioned = 0, sibling_products = 0;
     for (const auto& node : plan->graph.nodes()) {
       planned_keys.push_back(ir::OpKeyName(node.key));
       if (node.key == ir::Fused(ir::FusedKind::kRmsNormMulRopeSections)) {
         EXPECT_EQ(node.Params<ir::RopeSectionsParams>().sections, 3U);
         ++sectioned;
+      } else if (node.key == ir::Fused(ir::FusedKind::kBf16SiblingProducts)) {
+        ++sibling_products;
       } else if (node.key != ir::Primitive(node.key.op)) {
         EXPECT_EQ(node.key, ir::Fused(ir::FusedKind::kRmsNormMul));
         ++fused_norms;
@@ -973,6 +984,7 @@ TEST(GgmlSpatialTest, Whole32BlockFlowPreservesPhysicalPlansAndFinalEulerPorts) 
     }
     EXPECT_EQ(sectioned, 64U);
     EXPECT_EQ(fused_norms, 1U);
+    EXPECT_EQ(sibling_products, 64U);
     std::ranges::sort(planned_keys);
     planned_keys.erase(std::unique(planned_keys.begin(), planned_keys.end()), planned_keys.end());
     std::string keys;
@@ -992,7 +1004,7 @@ TEST(GgmlSpatialTest, Whole32BlockFlowPreservesPhysicalPlansAndFinalEulerPorts) 
     ASSERT_EQ(lowered->outputs.size(), 2U);
     EXPECT_EQ(lowered->outputs[0].bytes, 4U * 64U * 4U);
     EXPECT_EQ(lowered->outputs[1].bytes, 4U * 64U * 4U);
-    std::size_t rotations = 0, products = 0, softmax = 0, norms = 0;
+    std::size_t rotations = 0, products = 0, sibling_steps = 0, softmax = 0, norms = 0;
     for (const auto& step : lowered->plan.steps) {
       if (step.implementation == "ggml.norm") {
         ++norms;
@@ -1004,6 +1016,11 @@ TEST(GgmlSpatialTest, Whole32BlockFlowPreservesPhysicalPlansAndFinalEulerPorts) 
         ASSERT_TRUE(sections) << Failed(sections, &kg::KernelFailure::detail).value_or("");
         rotations += sections->sections;
       }
+      if (step.implementation == kg::kMulMatBf16Siblings) {
+        ASSERT_TRUE(kg::CheckBf16Siblings(step.nodes.front()));
+        ++sibling_steps;
+        products += static_cast<std::size_t>(kg::LlmpOpInt(step.nodes.front(), 0));
+      }
       products += step.implementation == "ggml.mul_mat.cublas" ||
                   step.implementation == kg::kMulMatVecFRows ||
                   step.implementation == kg::kMulMatBf16Vec;
@@ -1011,6 +1028,7 @@ TEST(GgmlSpatialTest, Whole32BlockFlowPreservesPhysicalPlansAndFinalEulerPorts) 
     }
     EXPECT_EQ(norms, 65U);
     EXPECT_EQ(rotations, 192U);
+    EXPECT_EQ(sibling_steps, 64U);
     EXPECT_EQ(products, 296U);  // 232 source projections and 64 QK/AV
     EXPECT_EQ(softmax, 32U);
     for (const auto& slot : lowered->inputs) EXPECT_EQ(slot.kind, kn::InputKind::kStepBytes);

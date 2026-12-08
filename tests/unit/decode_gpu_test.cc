@@ -4395,7 +4395,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
                   bound->gate == decode::DecoderId::kQ1_0Blocks ||
                   bound->gate == decode::DecoderId::kPq2_0Blocks ||
                   bound->gate == decode::DecoderId::kFp8ScaledSplit);
-      EXPECT_EQ(impl.capability->shape.min_rows, 1U);
+      EXPECT_EQ(impl.capability->shape.min_rows,
+                bound->fp8_w8a8 ? decode::kDequantGemmMinRows : 1U);
       EXPECT_FALSE(impl.capability->row_invariant);
     }
     EXPECT_EQ(
