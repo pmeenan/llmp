@@ -78,6 +78,10 @@ class Runtime final : public SelectedLaunch {
         stream_(stream),
         locks_(locks),
         sms_(sms) {}
+  ~Runtime() override {
+    if (heavy_ready_event != nullptr) (void)cudaEventDestroy(heavy_ready_event);
+    if (heavy_host_live != nullptr) (void)cudaFreeHost(heavy_host_live);
+  }
   bool faulted() const override { return launch && launch->faulted(); }
   // Capture opt-in for the dense decode calls (Call kinds kGemm, kGemv,
   // kMulti, kSibling, kBias, with or without the F32 input conversion) and the
@@ -253,9 +257,12 @@ class Runtime final : public SelectedLaunch {
   std::unique_ptr<ReconGemm> gemm;
   grouped::GemmBlocks grouped_blocks{};
   bool grouped_prepared = false;
-  // The heavy-expert tier's GEMMs' co-resident blocks (heavy::Prepare), once.
+  // The heavy-expert tier's GEMMs' co-resident blocks (heavy::Prepare), once,
+  // plus pinned host storage and event for async live-count D2H (eliminates empty batches).
   heavy::GemmBlocks heavy_blocks{};
   bool heavy_prepared = false;
+  std::int32_t* heavy_host_live = nullptr;
+  cudaEvent_t heavy_ready_event = nullptr;
 
  private:
   struct SiblingTableKey {
@@ -356,7 +363,8 @@ class Bound final : public BoundSelectedCall {
         break;
       case Kind::kMoeFused:
         if (moe_fused.heavy_rows > 0) {
-          const LaunchContext::HeavyTier tier{.run = &RunHeavy, .context = this};
+          const LaunchContext::HeavyTier tier{
+              .plan = &PlanHeavy, .run = &RunHeavy, .context = this};
           ran = runtime_.launch->MoeFused(moe_fused, &tier);
         } else {
           ran = runtime_.launch->MoeFused(moe_fused);
@@ -387,10 +395,23 @@ class Bound final : public BoundSelectedCall {
     return {};
   }
   // The heavy-expert tier (heavy_moe.h), inside the fused prefill MoE's launches.
-  static std::string RunHeavy(const void* context, void* stream, bool* queued) {
+  static std::string PlanHeavy(const void* context, int tokens, std::uint64_t x_half, void* stream,
+                               bool* queued) {
     const auto& self = *static_cast<const Bound*>(context);
-    return heavy::Run(self.heavy_moe, self.runtime_.launch->sm_count(), self.heavy_blocks, stream,
-                      queued);
+    heavy::Operands h = self.heavy_moe;
+    h.tokens = tokens;
+    h.x_half = x_half;
+    return heavy::Plan(h, stream, queued, self.runtime_.heavy_host_live,
+                       self.runtime_.heavy_ready_event);
+  }
+  static std::string RunHeavy(const void* context, int tokens, std::uint64_t x_half, void* stream,
+                              bool* queued) {
+    const auto& self = *static_cast<const Bound*>(context);
+    heavy::Operands h = self.heavy_moe;
+    h.tokens = tokens;
+    h.x_half = x_half;
+    return heavy::RunPlanned(h, self.runtime_.launch->sm_count(), self.heavy_blocks, stream, queued,
+                             self.runtime_.heavy_host_live, self.runtime_.heavy_ready_event);
   }
   std::uint64_t convert_x = 0, convert_y = 0, convert_elements = 0;
   std::uint64_t persistent_table_ = 0;
@@ -461,17 +482,16 @@ CoopLayout CoopScratch(int experts, int used, int tokens, int width, int hidden,
 // The fused prefill MoE's scratch (MoeFusedOperands), 256-byte aligned pieces.
 struct FusedLayout {
   std::uint64_t tables = 0, count = 0, slot_base = 0, token_sorted = 0, weight_sorted = 0,
-                slot_of = 0, x_half = 0, state_g = 0, state_u = 0, interm_g = 0, interm_u = 0,
-                slots = 0, total = 0;
+                slot_of = 0, order = 0, x_half = 0, state_g = 0, state_u = 0, interm_g = 0,
+                interm_u = 0, slots = 0, total = 0;
 };
 // The heavy-expert tier's bound override: -1 the policy, 0 no heavy tier, a
 // row count that bound for every codebook. LLMP_DIAGNOSTIC_EXL3_MOE_HEAVY_ROWS
 // sets it once, before the first plan; tests set it directly.
 std::atomic<int> heavy_rows_override{-1};
 
-// The heavy-expert tier's bound for the codebook (selected_source.h; per
-// codebook: MCG measured 256, mul1 and 3INST off, unmeasured), or the override.
-int HeavyExpertRows(format::Codebook codebook) {
+// The heavy-expert tier's shape-aware bound (selected_source.h), or the override.
+int HeavyExpertRows(format::Codebook codebook, int width, int hidden, std::uint64_t l2_bytes) {
   static std::once_flag once;
   std::call_once(once, [] {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): once, before this process's first plan
@@ -490,9 +510,7 @@ int HeavyExpertRows(format::Codebook codebook) {
     heavy_rows_override.store(rows);
   });
   if (const int rows = heavy_rows_override.load(); rows >= 0) return rows;
-  if (codebook == format::Codebook::kMcg) return kMoeHeavyRowsMcg;
-  if (codebook == format::Codebook::kMul1) return kMoeHeavyRowsMul1;
-  return 0;
+  return HeavyExpertRowsForShape(codebook, width, hidden, l2_bytes);
 }
 
 FusedLayout FusedScratch(int experts, int used, int tokens, int width, int hidden, bool f32,
@@ -515,12 +533,13 @@ FusedLayout FusedScratch(int experts, int used, int tokens, int width, int hidde
   l.token_sorted = take(a * 8ULL);
   l.weight_sorted = take(a * 2ULL);
   l.slot_of = take(a * 4ULL);
+  l.order = take(e * 4ULL);
   l.x_half = f32 ? take(w * static_cast<std::uint64_t>(tokens) * 2ULL) : 0;
   l.state_g = take(temp * w * 2ULL);
   l.state_u = take(temp * w * 2ULL);
   l.interm_g = take(temp * f * 2ULL);
   l.interm_u = take(temp * f * 2ULL);
-  l.slots = take(a * w * 4ULL);
+  l.slots = take(a * w * 2ULL);
   l.total = at;
   return l;
 }
@@ -537,10 +556,15 @@ class Call final : public SelectedCall {
                ? kReconWorkspaceBytes
                : 0U;
   }
+  int SubTokens() const {
+    return MoeFusedSubChunkTokens(tokens, used, experts, k, n, groups, kMoeFusedRows,
+                                  l2_cache_bytes);
+  }
   int HeavyBatch() const { return heavy::BatchExperts(experts, k, n, l2_cache_bytes); }
   std::uint64_t HeavyScratch() const {
     if (heavy_rows <= 0) return 0;
-    const std::uint64_t a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
+    const std::uint64_t a =
+        static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(SubTokens());
     return heavy::ScratchLayout(experts, a, k, n, HeavyBatch()).total;
   }
   std::uint64_t scratch_bytes() const override {
@@ -553,7 +577,7 @@ class Call final : public SelectedCall {
     }
     if (kind == Kind::kMoeFused) {
       const int lw = logical_k > 0 ? logical_k : k;
-      return FusedScratch(experts, used, tokens, k, n, convert_input || lw < k, groups).total +
+      return FusedScratch(experts, used, SubTokens(), k, n, convert_input || lw < k, groups).total +
              HeavyScratch();
     }
     if (kind == Kind::kGrouped)
@@ -594,13 +618,18 @@ class Call final : public SelectedCall {
   std::uint64_t launches() const override {
     if (kind == Kind::kCoop) return 5;  // lazy zero, prepare, rotation, gate/up, down
     if (kind == Kind::kMoeFused) {
-      // lazy zero, prepare, up to 3 row tiers, gather; the heavy tier's plan,
-      // then 9 a batch (gather, fused reconstruct gate/up, arguments, GEMM, GLU,
-      // reconstruct down, arguments, GEMM, output rotation).
-      const std::uint64_t a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
-      return 6U + (heavy_rows > 0 ? 1U + (9U * static_cast<unsigned>(heavy::Batches(
-                                                   experts, a, heavy_rows, HeavyBatch())))
-                                  : 0U);
+      // lazy zero + per sub-chunk: prepare, up to 3 row tiers, gather; the heavy
+      // tier's plan, then up to 9 a batch.
+      const int sub = SubTokens();
+      const std::uint64_t chunks =
+          (static_cast<std::uint64_t>(tokens) + static_cast<std::uint64_t>(sub) - 1U) /
+          static_cast<std::uint64_t>(sub);
+      const std::uint64_t a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(sub);
+      const std::uint64_t per_chunk =
+          5U + (heavy_rows > 0 ? 1U + (9U * static_cast<unsigned>(heavy::Batches(
+                                                experts, a, heavy_rows, HeavyBatch())))
+                               : 0U);
+      return 1U + (chunks * per_chunk);
     }
     if (kind == Kind::kGrouped) {
       // lazy zero, route, gather, then per batch reconstruct, arguments and the
@@ -732,7 +761,8 @@ class Call final : public SelectedCall {
         if (groups < 1 || groups > llmp_exl3::MoeFusedGroups(runtime.launch->sm_count()))
           return Reject("the fused prefill MoE's expert groups exceed the device's");
         const bool need_x_half = convert_input || lw < k;
-        const auto l = FusedScratch(experts, used, tokens, k, n, need_x_half, groups);
+        const int sub = SubTokens();
+        const auto l = FusedScratch(experts, used, sub, k, n, need_x_half, groups);
         auto& o = bound->moe_fused;
         common(o);
         o.tables = scratch.base + l.tables;
@@ -741,6 +771,7 @@ class Call final : public SelectedCall {
         o.token_sorted = scratch.base + l.token_sorted;
         o.weight_sorted = scratch.base + l.weight_sorted;
         o.slot_of = scratch.base + l.slot_of;
+        o.order = scratch.base + l.order;
         o.x_half = need_x_half ? scratch.base + l.x_half : 0;
         o.state_g = scratch.base + l.state_g;
         o.state_u = scratch.base + l.state_u;
@@ -757,6 +788,22 @@ class Call final : public SelectedCall {
           if (!runtime.heavy_prepared) {
             if (!heavy::Prepare(&runtime.heavy_blocks))
               return Reject("the heavy-expert tier's GEMMs refused their shared memory");
+            if (runtime.heavy_host_live == nullptr) {
+              void* pinned = nullptr;
+              if (cudaMallocHost(&pinned, sizeof(std::int32_t)) != cudaSuccess) {
+                (void)cudaGetLastError();
+                runtime.heavy_host_live = nullptr;
+              } else {
+                runtime.heavy_host_live = static_cast<std::int32_t*>(pinned);
+              }
+            }
+            if (runtime.heavy_ready_event == nullptr) {
+              if (cudaEventCreateWithFlags(&runtime.heavy_ready_event, cudaEventDisableTiming) !=
+                  cudaSuccess) {
+                (void)cudaGetLastError();
+                runtime.heavy_ready_event = nullptr;
+              }
+            }
             runtime.heavy_prepared = true;
           }
           auto& h = bound->heavy_moe;
@@ -764,7 +811,7 @@ class Call final : public SelectedCall {
                .width = k,
                .hidden = n,
                .used = used,
-               .tokens = tokens,
+               .tokens = sub,
                .logical_width = lw,
                .logical_hidden = lf,
                .act = activation,
@@ -2175,10 +2222,10 @@ class Source final : public kernels::SelectedSource {
               "GLU, down and rotation an expert, 64/32/16-row tiles (mul1), slots gathered in k "
               "order" +
               std::format(
-                  "; heavy-expert tier above {} rows (MCG) or {} (mul1; 0 none): "
+                  "; heavy-expert tier above {} rows (L2-fit), {} (MCG) or {} (mul1; 0 none): "
                   "llmp_reconstruct_live_kernel to F16 (rotated basis) and CUTLASS {} GemmGrouped "
-                  "64/128x128x32x3 sm80 (gate/up F16 out, down F32 into the slots)",
-                  kMoeHeavyRowsMcg, kMoeHeavyRowsMul1, LLMP_EXL3_CUTLASS_TREE);
+                  "64/128x128x32x3 sm80 (gate/up and down F16 into F16 slots)",
+                  kMoeHeavyRowsL2Fit, kMoeHeavyRowsMcg, kMoeHeavyRowsMul1, LLMP_EXL3_CUTLASS_TREE);
           fused_decl.capability->shape.min_rows =
               static_cast<std::uint64_t>(kMoeCoopMaxTokens) + 1U;
           fused_decl.capability->shape.max_rows =
@@ -2879,15 +2926,16 @@ class Source final : public kernels::SelectedSource {
         return Reject("the fused prefill MoE has no kernel for these rates, codebook or widths");
       call->groups = llmp_exl3::MoeFusedGroups(defaults_->sms);
       if (call->groups < 1) return Reject("the device holds no fused prefill MoE expert group");
-      const int rows = HeavyExpertRows(call->codebook);
+      const int rows = HeavyExpertRows(call->codebook, call->k, call->n, call->l2_cache_bytes);
+      const std::uint64_t sub_tokens = static_cast<std::uint64_t>(call->SubTokens());
       // The heavy tier runs where an expert can pass its bound (a router's top-k
       // experts are distinct, so an expert holds at most one row a token; were
       // they not, the fused kernel still takes every expert of a call without
       // the tier) and its kernels exist.
-      if (rows > 0 && std::cmp_greater(tokens, rows) &&
-          heavy::MaxHeavy(call->experts, used * tokens, rows) > 0 &&
+      if (rows > 0 && std::cmp_greater(sub_tokens, rows) &&
+          heavy::MaxHeavy(call->experts, used * sub_tokens, rows) > 0 &&
           width * hidden <= static_cast<std::uint64_t>(INT32_MAX) &&
-          used * tokens * width <= static_cast<std::uint64_t>(INT32_MAX) * 8ULL &&
+          used * sub_tokens * width <= static_cast<std::uint64_t>(INT32_MAX) * 8ULL &&
           llmp_exl3::ReconstructLiveKernel(UpstreamCodebook(call->codebook), call->bits,
                                            call->half_bit) != nullptr &&
           llmp_exl3::ReconstructLiveKernel(UpstreamCodebook(call->codebook), call->bits_down,

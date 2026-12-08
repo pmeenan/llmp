@@ -132,7 +132,10 @@ class LaunchContext {
   // rest: run on this stream after the fused launches and before the gather;
   // it returns "" or its failure, and whether it queued anything.
   struct HeavyTier {
-    std::string (*run)(const void* context, void* stream, bool* queued) = nullptr;
+    std::string (*plan)(const void* context, int tokens, std::uint64_t x_half, void* stream,
+                        bool* queued) = nullptr;
+    std::string (*run)(const void* context, int tokens, std::uint64_t x_half, void* stream,
+                       bool* queued) = nullptr;
     const void* context = nullptr;
   };
   std::expected<void, KernelFailure> PrepareMoeFused(const MoeFusedOperands& operands) const;
@@ -198,6 +201,7 @@ class LaunchContext {
 
   int device() const { return device_; }
   int sm_count() const { return sm_count_; }
+  std::uint64_t l2_bytes() const { return l2_bytes_; }
   CcClass cc_class() const { return cc_class_; }
   std::uint64_t locks() const { return locks_; }
   bool faulted() const { return faulted_; }
@@ -220,7 +224,7 @@ class LaunchContext {
  private:
   LaunchContext(int device, providers::DeviceExecution& execution, providers::StreamId stream,
                 providers::NativeStream native, std::uint64_t locks, int sm_count,
-                CcClass cc_class);
+                std::uint64_t l2_bytes, CcClass cc_class);
 
   std::expected<void*, KernelFailure> Begin();
   // `launched` is the launch call's own result.
@@ -233,6 +237,7 @@ class LaunchContext {
   providers::NativeStream native_;
   std::uint64_t locks_;
   int sm_count_;
+  std::uint64_t l2_bytes_;
   CcClass cc_class_;
   bool faulted_ = false;
   bool needs_zero_ = false;

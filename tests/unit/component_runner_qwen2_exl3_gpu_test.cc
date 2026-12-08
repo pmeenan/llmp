@@ -3695,7 +3695,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
   // biases (F16 and F32) + 128-padded trellis widths (2752->2816, 704->768)
   // across decode (coop + CUDA graph capture), prefill (fused), and the heavy
   // tier (GO-EXL3-SPEED).
-  const std::array<Case, 20> cases{{
+  const std::array<Case, 22> cases{{
       {fmt::Codebook::kMcg, 3, false, 4, false, 1, Encoding::kF16, true, false,
        ir::GluKind::kGeGluTanh, false},
       {fmt::Codebook::kMcg, 2, false, 3, false, 2, Encoding::kF32, true, true, ir::GluKind::kSwiGlu,
@@ -3736,6 +3736,12 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
        ir::GluKind::kSwiGluOai, true, 11, 0, false, 7.0f, true, Encoding::kF32, 2752, 704},
       {fmt::Codebook::kMcg, 4, false, 4, false, 40, Encoding::kF32, false, false,
        ir::GluKind::kSwiGluOai, false, 11, 16, true, 7.0f, true, Encoding::kF16, 2752, 704},
+      // W2-3: multi-sub-chunk fused MoE (1200 tokens -> 2 sub-chunks on 24 MiB L2)
+      // with descending order, F16 output_scratch, and heavy tier on both mul1 and MCG.
+      {fmt::Codebook::kMul1, 4, false, 4, false, 1200, Encoding::kF16, true, false,
+       ir::GluKind::kSwiGlu, false, 11, 128, true},
+      {fmt::Codebook::kMcg, 4, false, 4, false, 1200, Encoding::kF32, false, false,
+       ir::GluKind::kSwiGlu, false, 11, 128, false},
   }};
 
   std::uint64_t rng = 0x243f6a8885a308d3ULL;
@@ -4127,11 +4133,11 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
       // A fused-only call queues 6 launches; the tier adds its plan, gather and
       // 9 a batch.
       const int bound =
-          cfg.heavy >= 0 ? cfg.heavy : (cfg.codebook == fmt::Codebook::kMcg ? 256 : 0);
+          cfg.heavy >= 0 ? cfg.heavy : ex::HeavyExpertRowsForShape(cfg.codebook, kW, kF, 0);
       const bool expect_heavy = bound > 0 && cfg.tokens > static_cast<std::uint32_t>(bound);
       const auto launches = lowered->selected[0].call->launches();
       if (expect_heavy)
-        EXPECT_GE(launches, 6U + 2U + 9U) << "the heavy-expert tier did not engage";
+        EXPECT_GE(launches, 6U + 1U + 9U) << "the heavy-expert tier did not engage";
       else
         EXPECT_EQ(launches, 6U) << "the heavy-expert tier engaged beyond its bound";
     }

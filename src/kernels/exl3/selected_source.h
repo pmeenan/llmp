@@ -60,9 +60,28 @@ inline constexpr std::uint64_t kGroupedPairsPerExpert = 4;
 // MCG now instantiates 32- and 64-row fused tiles alongside mul1 (patch 0016),
 // shifting its heavy-tier crossover from 256 to 512 rows (measured on GB10:
 // Gemma 4 26B-A4B 2.54/4.10 bpw +6-9% prefill over 256).
+// When one reconstructed expert's F16 [gate, up] slab (`4 * width * hidden` bytes)
+// fits within half the device's L2 cache, reconstructing once and running CUTLASS
+// grouped GEMMs beats repeated 64-row software trellis dequantization passes above
+// `kMoeHeavyRowsL2Fit` rows for BOTH MCG and mul1. When the slab exceeds half of L2
+// (e.g. Mistral Small 4 H=4096, I=2048 -> 32 MiB > 12 MiB on GB10), fall back to
+// the larger-slab codebook thresholds.
+inline constexpr int kMoeHeavyRowsL2Fit = 128;
 inline constexpr int kMoeHeavyRowsMcg = 512;
-inline constexpr int kMoeHeavyRowsMul1 = 0;  // and 3INST: off, unmeasured
-// Overrides both bounds for the calls lowered after it (tests and
+inline constexpr int kMoeHeavyRowsMul1 = 0;  // large-slab mul1 and 3INST: off
+constexpr int HeavyExpertRowsForShape(format::Codebook codebook, int width, int hidden,
+                                      std::uint64_t l2_bytes) {
+  if (codebook != format::Codebook::kMcg && codebook != format::Codebook::kMul1) return 0;
+  if (l2_bytes > 0 && width > 0 && hidden > 0) {
+    const std::uint64_t slab =
+        4ULL * static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hidden);
+    if (slab * 2ULL <= l2_bytes) return kMoeHeavyRowsL2Fit;
+  }
+  if (codebook == format::Codebook::kMcg) return kMoeHeavyRowsMcg;
+  if (codebook == format::Codebook::kMul1) return kMoeHeavyRowsMul1;
+  return 0;
+}
+// Overrides all bounds for the calls lowered after it (tests and
 // LLMP_DIAGNOSTIC_EXL3_MOE_HEAVY_ROWS): -1 the policy, 0 no heavy tier.
 void SetHeavyExpertRowsOverride(int rows);
 constexpr bool GroupedRouted(std::uint64_t tokens, std::uint64_t used, std::uint64_t experts) {

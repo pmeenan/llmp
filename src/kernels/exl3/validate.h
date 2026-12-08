@@ -25,6 +25,7 @@
 #ifndef LLMP_KERNELS_EXL3_VALIDATE_H_
 #define LLMP_KERNELS_EXL3_VALIDATE_H_
 
+#include <algorithm>
 #include <cstdint>
 #include <expected>
 #include <string>
@@ -393,8 +394,8 @@ struct MoeFusedOperands {
   std::uint64_t y = 0;
   // Scratch.
   std::uint64_t tables = 0, count = 0, slot_base = 0, token_sorted = 0, weight_sorted = 0,
-                slot_of = 0, x_half = 0, state_g = 0, state_u = 0, interm_g = 0, interm_u = 0,
-                slots = 0;
+                slot_of = 0, order = 0, x_half = 0, state_g = 0, state_u = 0, interm_g = 0,
+                interm_u = 0, slots = 0;
   int groups = 0, rows_max = 0;
   // Experts above this many rows are left to the heavy-expert tier
   // (heavy_moe.h, LaunchContext::MoeFused); 0, every expert fused.
@@ -406,8 +407,42 @@ inline constexpr int kMoeFusedRows = 256;
 // At most this many assignments (tokens x top-k) a call: the gather's and
 // the slots' int32 indexing.
 inline constexpr int kMoeFusedMaxAssignments = 1 << 20;
+// L2-budgeted token sub-chunk size for LaunchContext::MoeFused: keeps the
+// active F16 hidden_state plus the co-resident expert groups' active temp
+// buffers within 75% of the device's L2 cache so large prefill chunks (e.g.
+// 4096 tokens) do not thrash L2. Returns `tokens` when L2 is unknown or the
+// full chunk fits; otherwise the largest power-of-two sub-chunk (>= 512)
+// that fits.
+constexpr int MoeFusedSubChunkTokens(int tokens, int used, int experts, int width, int hidden,
+                                     int groups, int rows_max, std::uint64_t l2_bytes) {
+  if (tokens <= 512 || l2_bytes == 0 || width < 1 || hidden < 1 || groups < 1 || experts < 1 ||
+      used < 1 || rows_max < 1) {
+    return tokens;
+  }
+  const std::uint64_t budget = (l2_bytes * 3ULL) / 4ULL;
+  const auto working_set = [&](int bt) -> std::uint64_t {
+    const std::uint64_t hidden_bytes =
+        static_cast<std::uint64_t>(bt) * static_cast<std::uint64_t>(width) * 2ULL;
+    const std::uint64_t avg_rows = std::clamp<std::uint64_t>(
+        ((static_cast<std::uint64_t>(bt) * static_cast<std::uint64_t>(used)) +
+         static_cast<std::uint64_t>(experts) - 1ULL) /
+            static_cast<std::uint64_t>(experts),
+        16ULL, static_cast<std::uint64_t>(rows_max));
+    const std::uint64_t temp_bytes =
+        static_cast<std::uint64_t>(groups) * avg_rows *
+        ((2ULL * static_cast<std::uint64_t>(width)) + (2ULL * static_cast<std::uint64_t>(hidden))) *
+        2ULL;
+    return hidden_bytes + temp_bytes;
+  };
+  if (working_set(tokens) <= budget) return tokens;
+  int candidate = 512;
+  while (candidate * 2 < tokens && working_set(candidate * 2) <= budget) {
+    candidate *= 2;
+  }
+  return candidate;
+}
 std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& operands,
-                                                 std::uint64_t locks);
+                                                 std::uint64_t locks, int scratch_tokens = 0);
 
 // Columns [column, column + columns) of the linear's weights, reconstructed
 // into w (k × columns F16, row-major): in the rotated basis

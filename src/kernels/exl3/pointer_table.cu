@@ -301,8 +301,16 @@ __global__ void __launch_bounds__(kFusedRouteThreads) PrepareMoeFusedKernel(MoeF
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();
 #endif
-  __shared__ std::int32_t cursor[kMaxRoutedExperts];
-  __shared__ std::int32_t runs[kFusedRouteThreads];
+  __shared__ union {
+    struct {
+      std::int32_t cursor[kMaxRoutedExperts];
+      std::int32_t runs[kFusedRouteThreads];
+    } route;
+    struct {
+      std::int32_t cnt[kMaxRoutedExperts];
+      std::int32_t idx[kMaxRoutedExperts];
+    } sort;
+  } smem;
   const auto used = static_cast<std::uint32_t>(o.used);
   const std::uint32_t assignments = used * static_cast<std::uint32_t>(o.tokens);
   const int experts = o.experts;
@@ -362,11 +370,11 @@ __global__ void __launch_bounds__(kFusedRouteThreads) PrepareMoeFusedKernel(MoeF
     return;
   }
   for (int e = static_cast<int>(threadIdx.x); e < experts; e += static_cast<int>(blockDim.x))
-    cursor[e] = 0;
+    smem.route.cursor[e] = 0;
   __syncthreads();
   for (std::uint32_t a = threadIdx.x; a < assignments; a += blockDim.x) {
     const std::int32_t e = id_of(a);
-    if (e >= 0 && e < experts) atomicAdd(&cursor[e], 1);
+    if (e >= 0 && e < experts) atomicAdd(&smem.route.cursor[e], 1);
   }
   __syncthreads();
   // Each thread a run of experts; an exclusive scan of the runs' rows.
@@ -375,23 +383,23 @@ __global__ void __launch_bounds__(kFusedRouteThreads) PrepareMoeFusedKernel(MoeF
   const int first_e = min(experts, static_cast<int>(threadIdx.x) * per);
   const int last_e = min(experts, first_e + per);
   std::int32_t mine = 0;
-  for (int e = first_e; e < last_e; ++e) mine += cursor[e];
-  runs[threadIdx.x] = mine;
+  for (int e = first_e; e < last_e; ++e) mine += smem.route.cursor[e];
+  smem.route.runs[threadIdx.x] = mine;
   __syncthreads();
   for (unsigned offset = 1; offset < kFusedRouteThreads; offset <<= 1U) {
-    const std::int32_t v = threadIdx.x >= offset ? runs[threadIdx.x - offset] : 0;
+    const std::int32_t v = threadIdx.x >= offset ? smem.route.runs[threadIdx.x - offset] : 0;
     __syncthreads();
-    runs[threadIdx.x] += v;
+    smem.route.runs[threadIdx.x] += v;
     __syncthreads();
   }
   auto* count = reinterpret_cast<std::int64_t*>(o.count);
   auto* slot_base = reinterpret_cast<std::int64_t*>(o.slot_base);
-  std::int32_t at = runs[threadIdx.x] - mine;
+  std::int32_t at = smem.route.runs[threadIdx.x] - mine;
   for (int e = first_e; e < last_e; ++e) {
-    const std::int32_t c = cursor[e];
+    const std::int32_t c = smem.route.cursor[e];
     count[e] = c;
     slot_base[e] = at;
-    cursor[e] = at;
+    smem.route.cursor[e] = at;
     at += c;
   }
   if (threadIdx.x == 0) count[experts] = 0;
@@ -405,13 +413,52 @@ __global__ void __launch_bounds__(kFusedRouteThreads) PrepareMoeFusedKernel(MoeF
       slot_of[a] = -1;
       continue;
     }
-    const std::int32_t pos = atomicAdd(&cursor[id], 1);
+    const std::int32_t pos = atomicAdd(&smem.route.cursor[id], 1);
     slot_of[a] = pos;
     const std::uint32_t t = a / used, u = a % used;
     const float w = *reinterpret_cast<const float*>(o.weights + t * o.weights_stride + u * 4U);
     const float scale = o.scale != 0 ? reinterpret_cast<const float*>(o.scale)[id] : 1.0f;
     token_sorted[pos] = static_cast<std::int64_t>(t);
     weight_sorted[pos] = __float2half_rn(w * scale);
+  }
+  if (o.order != 0) {
+    __syncthreads();
+    // Bitonic sort experts descending by count[e] (tie-break ascending by expert index)
+    // so exl3_moe_kernel's dynamic ticket scheduler draws the largest experts first and
+    // avoids tail stragglers across expert groups.
+    int n_pow2 = 1;
+    while (n_pow2 < experts) n_pow2 <<= 1;
+    for (int i = static_cast<int>(threadIdx.x); i < n_pow2; i += static_cast<int>(blockDim.x)) {
+      smem.sort.cnt[i] = i < experts ? static_cast<std::int32_t>(count[i]) : -1;
+      smem.sort.idx[i] = i;
+    }
+    __syncthreads();
+    for (int k = 2; k <= n_pow2; k <<= 1) {
+      for (int j = k >> 1; j > 0; j >>= 1) {
+        for (int i = static_cast<int>(threadIdx.x); i < n_pow2; i += static_cast<int>(blockDim.x)) {
+          const int ixj = i ^ j;
+          if (ixj > i) {
+            const bool ascending = (i & k) != 0;
+            const std::int32_t ci = smem.sort.cnt[i];
+            const std::int32_t cj = smem.sort.cnt[ixj];
+            const std::int32_t ei = smem.sort.idx[i];
+            const std::int32_t ej = smem.sort.idx[ixj];
+            const bool i_before_j = (ci > cj) || (ci == cj && ei < ej);
+            if (ascending ? i_before_j : !i_before_j) {
+              smem.sort.cnt[i] = cj;
+              smem.sort.cnt[ixj] = ci;
+              smem.sort.idx[i] = ej;
+              smem.sort.idx[ixj] = ei;
+            }
+          }
+        }
+        __syncthreads();
+      }
+    }
+    auto* order = reinterpret_cast<std::int32_t*>(o.order);
+    for (int i = static_cast<int>(threadIdx.x); i < experts; i += static_cast<int>(blockDim.x)) {
+      order[i] = smem.sort.idx[i];
+    }
   }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   cudaTriggerProgrammaticLaunchCompletion();

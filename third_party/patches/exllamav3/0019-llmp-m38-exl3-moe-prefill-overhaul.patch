@@ -1,0 +1,282 @@
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
+@@ -62,7 +62,7 @@
+                                                 \
+     int* __restrict__ locks,                    \
+                                                 \
+-    float* __restrict__ output_scratch,         \
++    half* __restrict__ output_scratch,          \
+     const int64_t* __restrict__ fused_base,     \
+                                                 \
+     const int count_lo,                         \
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
+@@ -186,17 +186,38 @@
+     int end = 0;
+     int expert_idx = 0;
+     int expert_idx_assign = 0;
++    int order_pos = 0;
+     for (;;)
+     {
+         int token_count = 0;
+         if (order)
+         {
+-            if (ticket >= num_order) break;
+-            expert_idx = order[ticket];
+-            start = 0;
+-            for (int i = 0; i < expert_idx; ++i) start += (int) expert_count[i];
+-            token_count = (int) expert_count[expert_idx];
+-            end = start + token_count;
++            // Device-sorted descending order table: scan within [count_lo, count_hi],
++            // breaking early once counts drop below count_lo.
++            bool found = false;
++            for (; order_pos < num_order; ++order_pos)
++            {
++                const int e = order[order_pos];
++                token_count = (int) expert_count[e];
++                if (token_count < count_lo) { order_pos = num_order; break; }
++                if (token_count > count_hi) continue;
++                if (expert_idx_assign++ != ticket) continue;
++                expert_idx = e;
++                if (fused_base)
++                {
++                    start = (int) fused_base[e];
++                }
++                else
++                {
++                    start = 0;
++                    for (int i = 0; i < e; ++i) start += (int) expert_count[i];
++                }
++                end = start + token_count;
++                found = true;
++                break;
++            }
++            if (!found) break;
++            ++order_pos;
+         }
+         else
+         {
+@@ -410,8 +431,8 @@
+                 int token_off = warp_idx % warps_per_token;
+                 if (output_scratch)
+                 {
+-                    float* out_ptr = output_scratch + (slot_base + row) * hidden_dim + token_off * 128;
+-                    had_hf_r_128_d_inner<false>
++                    half* out_ptr = output_scratch + (slot_base + row) * hidden_dim + token_off * 128;
++                    had_hf_r_128_d_f16_inner
+                     (
+                         temp_state_g + 128 * warp_idx,
+                         out_ptr,
+--- a/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
++++ b/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
+@@ -613,3 +613,79 @@
+         output_ptr[96 + t] = sh[96 + t];
+     }
+ }
++
++// Fused op: o = half(out_had(i)), streaming coalesced store into FP16 output_scratch
++inline __device__
++void had_hf_r_128_d_f16_inner
++(
++    const half* __restrict__ input_ptr,
++    half* __restrict__ output_ptr,
++    const half* __restrict__ post_scale,
++    const float r_scale,
++    const void* __restrict__ bias = nullptr,
++    const bool bias_f32 = false,
++    const float weight = 1.0f,
++    const int col_base = 0,
++    const int logical_H = 0
++)
++{
++    int t = threadIdx.x & 31;
++
++    // Load
++    half4 v = ((half4*) input_ptr)[t];
++
++    // 4 element had
++    float v0 = __half2float(__low2half(v.x));
++    float v1 = __half2float(__high2half(v.x));
++    float v2 = __half2float(__low2half(v.y));
++    float v3 = __half2float(__high2half(v.y));
++    float s0 = v0 + v1;
++    float d0 = v0 - v1;
++    float s1 = v2 + v3;
++    float d1 = v2 - v3;
++    float h0 = s0 + s1;
++    float h1 = d0 + d1;
++    float h2 = s0 - s1;
++    float h3 = d0 - d1;
++
++    // 32 element had, warp shuffle
++    shuffle_had_f4x32(h0, h1, h2, h3, t);
++    h0 *= r_scale;
++    h1 *= r_scale;
++    h2 *= r_scale;
++    h3 *= r_scale;
++
++    // Post scale
++    int i = blockIdx.y * 32 + t;
++    half4 scales = ((half4*) post_scale)[i];
++    h0 *= __low2float(scales.x);
++    h1 *= __high2float(scales.x);
++    h2 *= __low2float(scales.y);
++    h3 *= __high2float(scales.y);
++    if (bias != nullptr)
++    {
++        const int col = col_base + t * 4;
++        const int lim = logical_H > 0 ? logical_H : (col_base + 128);
++        auto load_b = [&](int idx) -> float {
++            return bias_f32 ? ((const float*) bias)[idx] : __half2float(((const half*) bias)[idx]);
++        };
++        if (col + 0 < lim) h0 += weight * load_b(col + 0);
++        if (col + 1 < lim) h1 += weight * load_b(col + 1);
++        if (col + 2 < lim) h2 += weight * load_b(col + 2);
++        if (col + 3 < lim) h3 += weight * load_b(col + 3);
++    }
++
++    half4 o;
++    o.x = __floats2half2_rn(h0, h1);
++    o.y = __floats2half2_rn(h2, h3);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    uint2 raw;
++    raw.x = *reinterpret_cast<const unsigned int*>(&o.x);
++    raw.y = *reinterpret_cast<const unsigned int*>(&o.y);
++    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n"
++                 :: "l"(reinterpret_cast<uint2*>(output_ptr) + t), "r"(raw.x), "r"(raw.y)
++                 : "memory");
++#else
++    ((half4*) output_ptr)[t] = o;
++#endif
++}
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -151,8 +151,9 @@
+   void* state_u = nullptr;       // half (groups, rows_max, H)
+   void* interm_g = nullptr;      // half (groups, rows_max, I)
+   void* interm_u = nullptr;      // half (groups, rows_max, I)
+-  float* scratch = nullptr;      // fp32 (assignments, H): the slots
++  void* scratch = nullptr;       // fp16 (assignments, H): the slots
+   int* locks = nullptr;          // the device's EXL3 lock area (kLockBytes), zero at first use
++  const int* order = nullptr;    // int32 (experts): descending expert order, or nullptr
+   // Experts above this many rows are left to the caller's heavy-expert tier (slice D2f-2e):
+   // every row tier's upper bound is clamped to it. 0: no bound (every expert fused).
+   int count_max = 0;
+@@ -171,8 +172,9 @@
+                    int sms, void* stream);
+ // out[t, :] = the sum over k of scratch[slot(t, k), :] in k order (upstream's
+ // exl3_moe_gather_kernel with every slot weighted by the fused kernel): slot_of (tokens, topk)
+-// int32, -1 for a dropped assignment; out fp32 (tokens, H), written, not accumulated.
+-int MoeFusedGather(float* out, const float* scratch, const int* slot_of, int tokens, int topk,
++// int32, -1 for a dropped assignment; scratch fp16 (assignments, H), accumulated in fp32;
++// out fp32 (tokens, H), written, not accumulated.
++int MoeFusedGather(float* out, const void* scratch, const int* slot_of, int tokens, int topk,
+                    int H, void* stream, int H_out = 0);
+ 
+ }  // namespace llmp_exl3
+--- a/llmp/llmp_exl3_moe_fused.cu
++++ b/llmp/llmp_exl3_moe_fused.cu
+@@ -128,7 +128,7 @@
+ // Upstream's exl3_moe_gather_kernel with every slot weighted by the fused
+ // kernel (slot_kind 1) and the slots resolved by the caller (slot_of).
+ constexpr int kGatherMaxTopk = 32;
+-__global__ void GatherKernel(float* __restrict__ out, const float* __restrict__ scratch,
++__global__ void GatherKernel(float* __restrict__ out, const __half* __restrict__ scratch,
+                              const int* __restrict__ slot_of, int topk, int H, int H_out) {
+   __shared__ int slots[kGatherMaxTopk];
+   __shared__ int nslots;
+@@ -143,27 +143,57 @@
+   }
+   __syncthreads();
+   const int n = nslots;
+-  if ((H & 3) == 0 && (H_out & 3) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0 &&
++  if ((H & 7) == 0 && (H_out & 7) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0 &&
+       (reinterpret_cast<uintptr_t>(scratch) & 15) == 0) {
++    const int vecs = H_out >> 3;
++    const int h_vecs = H >> 3;
++    auto* out4 = reinterpret_cast<float4*>(out) + static_cast<long long>(token) * (vecs * 2);
++    const auto* scr8 = reinterpret_cast<const uint4*>(scratch);
++    for (int v = threadIdx.x; v < vecs; v += blockDim.x) {
++      float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
++      float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
++      for (int k = 0; k < n; ++k) {
++        const uint4 raw = __ldcs(scr8 + static_cast<long long>(slots[k]) * h_vecs + v);
++        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
++        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
++        const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
++        const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
++        s0 += f0.x;
++        s1 += f0.y;
++        s2 += f1.x;
++        s3 += f1.y;
++        s4 += f2.x;
++        s5 += f2.y;
++        s6 += f3.x;
++        s7 += f3.y;
++      }
++      out4[2 * v] = make_float4(s0, s1, s2, s3);
++      out4[2 * v + 1] = make_float4(s4, s5, s6, s7);
++    }
++  } else if ((H & 3) == 0 && (H_out & 3) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0 &&
++             (reinterpret_cast<uintptr_t>(scratch) & 7) == 0) {
+     const int vecs = H_out >> 2;
+     const int h_vecs = H >> 2;
+     auto* out4 = reinterpret_cast<float4*>(out) + static_cast<long long>(token) * vecs;
+-    const auto* scr4 = reinterpret_cast<const float4*>(scratch);
++    const auto* scr4 = reinterpret_cast<const uint2*>(scratch);
+     for (int v = threadIdx.x; v < vecs; v += blockDim.x) {
+       float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+       for (int k = 0; k < n; ++k) {
+-        const float4 x = __ldcs(scr4 + static_cast<long long>(slots[k]) * h_vecs + v);
+-        s0 += x.x;
+-        s1 += x.y;
+-        s2 += x.z;
+-        s3 += x.w;
++        const uint2 raw = __ldcs(scr4 + static_cast<long long>(slots[k]) * h_vecs + v);
++        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
++        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
++        s0 += f0.x;
++        s1 += f0.y;
++        s2 += f1.x;
++        s3 += f1.y;
+       }
+       out4[v] = make_float4(s0, s1, s2, s3);
+     }
+   } else {
+     for (int col = threadIdx.x; col < H_out; col += blockDim.x) {
+       float sum = 0.0f;
+-      for (int k = 0; k < n; ++k) sum += __ldcs(scratch + static_cast<long long>(slots[k]) * H + col);
++      for (int k = 0; k < n; ++k)
++        sum += __half2float(__ldcs(scratch + static_cast<long long>(slots[k]) * H + col));
+       out[static_cast<long long>(token) * H_out + col] = sum;
+     }
+   }
+@@ -260,8 +290,8 @@
+   int* locks = a.locks;
+   void* output_scratch = a.scratch;
+   const void* fused_base = a.slot_base;
+-  const int* order = nullptr;
+-  int num_order = 0;
++  const int* order = a.order;
++  int num_order = a.order ? a.experts : 0;
+   Tier tiers[3];
+   const int n = Tiers(codebook, tiers);
+   for (int t = 0; t < n; ++t) {
+@@ -302,7 +332,7 @@
+   return cudaPeekAtLastError() == cudaSuccess ? 0 : 2;
+ }
+ 
+-int MoeFusedGather(float* out, const float* scratch, const int* slot_of, int tokens, int topk,
++int MoeFusedGather(float* out, const void* scratch, const int* slot_of, int tokens, int topk,
+                    int H, void* stream_handle, int H_out) {
+   const int out_w = H_out > 0 ? H_out : H;
+   if (!out || !scratch || !slot_of || tokens < 1 || topk < 1 || topk > kGatherMaxTopk || H < 1 ||
+@@ -310,7 +340,7 @@
+     return 1;
+   const int threads = ((H & 3) == 0 && (out_w & 3) == 0) ? 256 : std::max(std::min(out_w, 1024), 32);
+   GatherKernel<<<tokens, threads, 0, static_cast<cudaStream_t>(stream_handle)>>>(
+-      out, scratch, slot_of, topk, H, out_w);
++      out, static_cast<const __half*>(scratch), slot_of, topk, H, out_w);
+   return cudaPeekAtLastError() == cudaSuccess ? 0 : 2;
+ }
+ 

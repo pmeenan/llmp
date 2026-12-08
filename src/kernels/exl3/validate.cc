@@ -1143,7 +1143,8 @@ std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& o) {
   return {};
 }
 
-std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std::uint64_t locks) {
+std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std::uint64_t locks,
+                                                 int scratch_tokens) {
   if (o.experts < 1 || o.experts > kMaxRoutedExperts) {
     return Rejected(
         std::format("{} experts; the fused MoE takes 1 to {}", o.experts, kMaxRoutedExperts));
@@ -1168,7 +1169,8 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std:
   const auto f = static_cast<std::uint64_t>(o.hidden);
   const auto lw = static_cast<std::uint64_t>(o.logical_width > 0 ? o.logical_width : o.width);
   const bool need_x_half = o.x_is_f32 || lw < w;
-  const auto t = static_cast<std::uint64_t>(o.tokens);
+  const auto t = static_cast<std::uint64_t>(
+      scratch_tokens > 0 && scratch_tokens < o.tokens ? scratch_tokens : o.tokens);
   const auto e = static_cast<std::uint64_t>(o.experts);
   const auto a = static_cast<std::uint64_t>(o.used) * t;
   const auto temp = static_cast<std::uint64_t>(o.groups) * static_cast<std::uint64_t>(o.rows_max);
@@ -1177,19 +1179,20 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std:
   if (w * t > static_cast<std::uint64_t>(INT32_MAX) ||
       temp * std::max(w, f) > static_cast<std::uint64_t>(INT32_MAX))
     return Rejected("the fused prefill MoE's int indexing would overflow at these sizes");
-  const std::array<Range, 12> scratch{{
+  const std::array<Range, 13> scratch{{
       {"the pointer tables", o.tables, 9U * e * 8U},
       {"the expert counts", o.count, (e + 1U) * 8U},
       {"the expert slots", o.slot_base, e * 8U},
       {"the sorted tokens", o.token_sorted, a * 8U},
       {"the sorted weights", o.weight_sorted, a * 2U},
       {"the assignment slots", o.slot_of, a * 4U},
+      {"the expert order", o.order, o.order != 0 ? e * 4U : 0U},
       {"the F16 input", o.x_half, need_x_half ? w * t * 2U : 0U},
       {"state_g", o.state_g, temp * w * 2U},
       {"state_u", o.state_u, temp * w * 2U},
       {"interm_g", o.interm_g, temp * f * 2U},
       {"interm_u", o.interm_u, temp * f * 2U},
-      {"the slots", o.slots, a * w * 4U},
+      {"the slots", o.slots, a * w * 2U},
   }};
   for (const auto& piece : scratch) {
     if (piece.bytes == 0) continue;

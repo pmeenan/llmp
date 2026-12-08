@@ -473,9 +473,13 @@
         {
           "path": "patches/exllamav3/0018-llmp-m37-exl3-dense-2cta.patch",
           "sha256": "0454cbd6bd65328d13db9c0380932214d1f9192da57c9add9f24f146fd945544"
+        },
+        {
+          "path": "patches/exllamav3/0019-llmp-m38-exl3-moe-prefill-overhaul.patch",
+          "sha256": "05fc30f220403e3f9353163738ab25de1db1e11d79bddef1171ab1af40f2fb0a"
         }
       ],
-      "tree_sha256": "badb002692ba547a873ca9fb25d581e5bda8fa58d165b31cdf61619f556bbae3",
+      "tree_sha256": "ab2e80c2d7571efca1c4cf5b2a507767dabfc38b245eab9c4b143cdec4edf8dd",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

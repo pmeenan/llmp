@@ -2424,6 +2424,46 @@ TEST(Exl3SelectedTest, HeavyL2SlabAndGroupedBf16Output) {
   }
 }
 
+TEST(Exl3SelectedTest, MoeFusedL2SubChunkAndShapeAwareHeavy) {
+  constexpr std::uint64_t kGb10L2 = 24ULL << 20;
+  constexpr std::uint64_t kLargeL2 = 64ULL << 20;
+
+  // 1. L2-budgeted sub-chunk sizing (capability/budget-driven, zero arch numbers):
+  //    Qwen3.5/4 (H=2048, I=512, E=256, topk=8, groups=6, rows_max=256) on 24 MiB L2:
+  //    4096 tokens -> 23.5 MiB > 18 MiB (75% of 24 MiB); 2048 -> 11.75 MiB <= 18 MiB.
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 256, 2048, 512, 6, 256, kGb10L2), 2048);
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(2048, 8, 256, 2048, 512, 6, 256, kGb10L2), 2048);
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(8192, 8, 256, 2048, 512, 6, 256, kGb10L2), 2048);
+  //    Qwen3-30B (H=2048, I=768, E=128, topk=8, groups=6) on 24 MiB L2:
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 128, 2048, 768, 6, 256, kGb10L2), 2048);
+  //    Gemma 4 26B (H=2816, I=768, E=128, topk=8, groups=6) on 24 MiB L2:
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 128, 2816, 768, 6, 256, kGb10L2), 1024);
+  //    Larger L2 (64 MiB): 4096 fits in one shot.
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 256, 2048, 512, 6, 256, kLargeL2), 4096);
+  //    Small chunks or unknown L2 never split.
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(512, 8, 256, 2048, 512, 6, 256, kGb10L2), 512);
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 256, 2048, 512, 6, 256, 0), 4096);
+
+  // 2. Shape-aware HeavyExpertRowsForShape for BOTH MCG and mul1:
+  //    Qwen4 (H=2048, I=512 -> 4 MiB slab <= 12 MiB half-L2): 128 for both MCG and mul1.
+  EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::kMul1, 2048, 512, kGb10L2),
+            ex::kMoeHeavyRowsL2Fit);
+  EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::kMcg, 2048, 512, kGb10L2),
+            ex::kMoeHeavyRowsL2Fit);
+  //    Gemma 4 (H=2816, I=768 -> 8.25 MiB slab <= 12 MiB half-L2): 128 for both.
+  EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::kMul1, 2816, 768, kGb10L2),
+            ex::kMoeHeavyRowsL2Fit);
+  EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::kMcg, 2816, 768, kGb10L2),
+            ex::kMoeHeavyRowsL2Fit);
+  //    Mistral Small 4 (H=4096, I=2048 -> 32 MiB slab > 12 MiB half-L2): fallback policy.
+  EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::kMcg, 4096, 2048, kGb10L2),
+            ex::kMoeHeavyRowsMcg);
+  EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::kMul1, 4096, 2048, kGb10L2),
+            ex::kMoeHeavyRowsMul1);
+  //    3INST stays off regardless of L2.
+  EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::k3Inst, 2048, 512, kGb10L2), 0);
+}
+
 TEST(Exl3SelectedTest, HalfBitMul1GemvBindsAndRuns) {
   auto gemv_cap = ex::QueryGemvCapacity(0);
   ASSERT_TRUE(gemv_cap.has_value()) << gemv_cap.error();

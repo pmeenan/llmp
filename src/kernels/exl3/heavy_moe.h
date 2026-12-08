@@ -85,7 +85,7 @@ constexpr int Batches(int experts, std::uint64_t assignments, int rows, int batc
 struct Layout {
   std::uint64_t list = 0, live = 0, live2 = 0, tables = 0, gu_packed = 0, batch_slot = 0,
                 problems_gu = 0, ptrs_gu = 0, lds_gu = 0, problems_d = 0, ptrs_d = 0, lds_d = 0,
-                g = 0, u = 0, w = 0, total = 0;
+                a_g = 0, a_u = 0, g = 0, u = 0, w = 0, total = 0;
 };
 constexpr Layout ScratchLayout(int experts, std::uint64_t assignments, int width, int hidden,
                                int batch) {
@@ -105,16 +105,18 @@ constexpr Layout ScratchLayout(int experts, std::uint64_t assignments, int width
   l.live2 = take(4U);
   l.tables = take(9U * e * 8U);                      // g, u, d x trellis, suh, svh, by list entry
   l.gu_packed = take(2U * e * 8U);                   // interleaved [gate, up] trellis ptrs
-  l.batch_slot = take(b * 8U);                       // per-batch row offsets into g/u
+  l.batch_slot = take(b * 8U);                       // per-batch row offsets into a_g/a_u/g/u
   l.problems_gu = take(2U * b * 12U);                // GemmCoord (m, n, k): gate's, then up's
   l.ptrs_gu = take(std::uint64_t{3} * 2U * b * 8U);  // A, B, D pointers
   l.lds_gu = take(std::uint64_t{3} * 2U * b * 8U);   // lda, ldb, ldd
   l.problems_d = take(b * 12U);
   l.ptrs_d = take(3U * b * 8U);
   l.lds_d = take(3U * b * 8U);
-  l.g = take(assignments * f * 2U);  // F16, by slot: gate's output, then the GLU's
-  l.u = take(assignments * f * 2U);  // F16, by slot: up's output
-  l.w = take(2U * b * w * f * 2U);   // gate's slabs (down's after the GLU), up's slabs
+  l.a_g = take(assignments * w * 2U);  // F16, packed per batch: rotated gate inputs
+  l.a_u = take(assignments * w * 2U);  // F16, packed per batch: rotated up inputs
+  l.g = take(assignments * f * 2U);    // F16, packed per batch: gate's output, then the GLU's
+  l.u = take(assignments * f * 2U);    // F16, packed per batch: up's output
+  l.w = take(2U * b * w * f * 2U);     // gate's slabs (down's after the GLU), up's slabs
   l.total = at;
   return l;
 }
@@ -132,7 +134,7 @@ struct Operands {
   // The fused preparation's (MoeFusedOperands): I64 counts [experts + 1],
   // I64 first slots [experts], I64 sorted tokens and F16 sorted weights
   // [used * tokens], the 9 x experts pointer tables, the F16 input
-  // [tokens, width] and the F32 slots [used * tokens, width].
+  // [tokens, width] and the F16 slots [used * tokens, width].
   std::uint64_t count = 0, slot_base = 0, token_sorted = 0, weight_sorted = 0, tables = 0,
                 x_half = 0, slots = 0;
   std::uint64_t scratch = 0;  // ScratchLayout(...).total bytes, 256-byte aligned
@@ -156,8 +158,19 @@ std::string Check(const Operands& operands);
 // blocks a multiprocessor of the F16-output (gate/up) and F32-output (down)
 // GEMMs (128x128x32 and 64x128x32), or returns false. Call before any capture.
 bool Prepare(GemmBlocks* blocks);
-// Queues the tier on `stream` (a cudaStream_t). Returns "" or the failure;
-// `queued` tells whether any work was queued before it.
+// Queues PlanKernel (and optional async D2H of `live` into pinned `host_live`
+// with `ready_event` recorded on `stream`) so the fused kernel can execute on
+// the GPU while the host learns the exact heavy expert count.
+std::string Plan(const Operands& operands, void* stream, bool* queued,
+                 std::int32_t* host_live = nullptr, void* ready_event = nullptr);
+// Runs the heavy batches prepared by Plan(). When `host_live` and `ready_event`
+// are non-null (and the stream is not capturing), synchronizes on `ready_event`
+// and launches only the ceil(*host_live / batch) non-empty batches (0 if none).
+std::string RunPlanned(const Operands& operands, int sms, GemmBlocks blocks, void* stream,
+                       bool* queued, const std::int32_t* host_live = nullptr,
+                       void* ready_event = nullptr);
+// Queues the tier on `stream` (a cudaStream_t): Plan + RunPlanned. Returns ""
+// or the failure; `queued` tells whether any work was queued before it.
 std::string Run(const Operands& operands, int sms, GemmBlocks blocks, void* stream, bool* queued);
 
 }  // namespace llmp::kernels::exl3::heavy

@@ -104,6 +104,7 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
     return Rejected(std::string("a CUDA error is pending: ") + cudaGetErrorString(stale));
   }
   int sm_count = 0;
+  int l2_cache = 0;
   int major = 0;
   int minor = 0;
   if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
@@ -112,6 +113,11 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
       sm_count < 1) {
     (void)cudaGetLastError();
     return Rejected(std::format("device {} does not report its SMs and capability", device));
+  }
+  if (cudaDeviceGetAttribute(&l2_cache, cudaDevAttrL2CacheSize, device) != cudaSuccess ||
+      l2_cache < 0) {
+    (void)cudaGetLastError();
+    l2_cache = 0;
   }
   // Raise the dynamic shared memory opt-in to each (shape, bitrate) kernel's
   // exact footprint (exl3_gemm_smem_bytes_for_shape), rather than the 90 KiB
@@ -159,20 +165,23 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
     areas.push_back(locks);
   }
   auto result = std::unique_ptr<LaunchContext>(new LaunchContext(
-      device, execution, stream, *native, locks, sm_count, UpstreamCcClass(major, minor)));
+      device, execution, stream, *native, locks, sm_count, static_cast<std::uint64_t>(l2_cache),
+      UpstreamCcClass(major, minor)));
   result->needs_zero_ = defer_zero;
   return result;
 }
 
 LaunchContext::LaunchContext(int device, providers::DeviceExecution& execution,
                              providers::StreamId stream, providers::NativeStream native,
-                             std::uint64_t locks, int sm_count, CcClass cc_class)
+                             std::uint64_t locks, int sm_count, std::uint64_t l2_bytes,
+                             CcClass cc_class)
     : device_(device),
       execution_(execution),
       stream_(stream),
       native_(native),
       locks_(locks),
       sm_count_(sm_count),
+      l2_bytes_(l2_bytes),
       cc_class_(cc_class) {}
 
 LaunchContext::~LaunchContext() {
@@ -739,15 +748,19 @@ llmp_exl3::MoeFusedArgs FusedArgs(const MoeFusedOperands& o, std::uint64_t locks
   a.state_u = Pointer(o.state_u);
   a.interm_g = Pointer(o.interm_g);
   a.interm_u = Pointer(o.interm_u);
-  a.scratch = static_cast<float*>(Pointer(o.slots));
+  a.scratch = Pointer(o.slots);
   a.locks = static_cast<int*>(Pointer(locks));
+  // NOLINTNEXTLINE(performance-no-int-to-ptr): device address.
+  a.order = reinterpret_cast<const int*>(o.order);
   a.count_max = o.heavy_rows;
   return a;
 }
 }  // namespace
 
 std::expected<void, KernelFailure> LaunchContext::PrepareMoeFused(const MoeFusedOperands& o) const {
-  if (auto checked = CheckMoeFused(o, locks_); !checked) return checked;
+  const int sub = MoeFusedSubChunkTokens(o.tokens, o.used, o.experts, o.width, o.hidden, o.groups,
+                                         o.rows_max, l2_bytes_);
+  if (auto checked = CheckMoeFused(o, locks_, sub); !checked) return checked;
   const int gu = HalfBits(o.bits_gu, o.half_gu);
   const int d = HalfBits(o.bits_d, o.half_d);
   const int status =
@@ -762,41 +775,76 @@ std::expected<void, KernelFailure> LaunchContext::PrepareMoeFused(const MoeFused
 
 std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperands& o,
                                                            const HeavyTier* tier) {
-  if (auto checked = CheckMoeFused(o, locks_); !checked) return checked;
+  const int sub = MoeFusedSubChunkTokens(o.tokens, o.used, o.experts, o.width, o.hidden, o.groups,
+                                         o.rows_max, l2_bytes_);
+  if (auto checked = CheckMoeFused(o, locks_, sub); !checked) return checked;
   // Experts above heavy_rows are the heavy tier's: without it they would be dropped.
   if (o.heavy_rows > 0 && (tier == nullptr || tier->run == nullptr))
     return Rejected("the fused prefill MoE's heavy experts have no tier to run them");
   if (o.groups > llmp_exl3::MoeFusedGroups(sm_count_))
     return Rejected(std::format("{} expert groups; the device holds {} co-resident", o.groups,
                                 llmp_exl3::MoeFusedGroups(sm_count_)));
-  {
-    auto stream = Begin();
-    if (!stream) return std::unexpected(stream.error());
-    if (auto prepared = End(LaunchPrepareMoeFused(*stream, o)); !prepared) return prepared;
-  }
-  auto stream = Begin();
-  if (!stream) return AfterQueued(std::unexpected(stream.error()));
   const int gu = HalfBits(o.bits_gu, o.half_gu);
   const int d = HalfBits(o.bits_d, o.half_d);
-  int status = llmp_exl3::MoeFusedLaunch(FusedArgs(o, locks_), gu, gu, d,
-                                         UpstreamCodebook(o.codebook), sm_count_, *stream);
-  if (status == 0 && o.heavy_rows > 0) {
-    bool queued = false;
-    // The prepare and fused launches are queued: any failure here is a fault.
-    if (auto failed = tier->run(tier->context, *stream, &queued); !failed.empty())
-      return AfterQueued(End(Fault(failed)));
+  const int lw = o.logical_width > 0 ? o.logical_width : o.width;
+  const bool need_x_half = o.x_is_f32 || lw < o.width;
+  const std::uint64_t x_elem_bytes = o.x_is_f32 ? 4ULL : 2ULL;
+  bool any_queued = false;
+  for (int t0 = 0; t0 < o.tokens; t0 += sub) {
+    const int bt = std::min(sub, o.tokens - t0);
+    MoeFusedOperands sub_o = o;
+    sub_o.tokens = bt;
+    sub_o.x = o.x + (static_cast<std::uint64_t>(t0) * static_cast<std::uint64_t>(lw) * x_elem_bytes);
+    sub_o.ids = o.ids + (static_cast<std::uint64_t>(t0) * o.ids_stride);
+    sub_o.weights = o.weights + (static_cast<std::uint64_t>(t0) * o.weights_stride);
+    sub_o.y = o.y + (static_cast<std::uint64_t>(t0) * static_cast<std::uint64_t>(lw) * 4ULL);
+    const std::uint64_t x_half_addr = need_x_half ? sub_o.x_half : sub_o.x;
+    const bool chunk_heavy =
+        o.heavy_rows > 0 && bt > o.heavy_rows &&
+        (static_cast<std::uint64_t>(o.used) * static_cast<std::uint64_t>(bt)) >
+            static_cast<std::uint64_t>(o.heavy_rows);
+    if (!chunk_heavy) sub_o.heavy_rows = 0;
+    {
+      auto stream = Begin();
+      if (!stream) {
+        return any_queued ? AfterQueued(std::unexpected(stream.error()))
+                          : std::unexpected(stream.error());
+      }
+      auto prepared = End(LaunchPrepareMoeFused(*stream, sub_o));
+      if (!prepared) return any_queued ? AfterQueued(prepared) : prepared;
+      any_queued = true;
+    }
+    auto stream = Begin();
+    if (!stream) return AfterQueued(std::unexpected(stream.error()));
+    if (chunk_heavy && tier->plan != nullptr) {
+      bool queued = false;
+      if (auto failed = tier->plan(tier->context, bt, x_half_addr, *stream, &queued);
+          !failed.empty())
+        return AfterQueued(End(Fault(failed)));
+    }
+    int status = llmp_exl3::MoeFusedLaunch(FusedArgs(sub_o, locks_), gu, gu, d,
+                                           UpstreamCodebook(sub_o.codebook), sm_count_, *stream);
+    if (status == 0 && chunk_heavy) {
+      bool queued = false;
+      // The prepare and fused launches are queued: any failure here is a fault.
+      if (auto failed = tier->run(tier->context, bt, x_half_addr, *stream, &queued);
+          !failed.empty())
+        return AfterQueued(End(Fault(failed)));
+    }
+    if (status == 0) {
+      status = llmp_exl3::MoeFusedGather(
+          static_cast<float*>(Pointer(sub_o.y)), Pointer(sub_o.slots),
+          // NOLINTNEXTLINE(performance-no-int-to-ptr): device address.
+          reinterpret_cast<const int*>(sub_o.slot_of), bt, sub_o.used, sub_o.width, *stream, lw);
+    }
+    if (status == 1)
+      return AfterQueued(Rejected("the fused prefill MoE refused its launch arguments"));
+    if (auto done = AfterQueued(End(status == 0 ? std::expected<void, KernelFailure>{}
+                                                : Fault("the fused prefill MoE launch failed")));
+        !done)
+      return done;
   }
-  if (status == 0) {
-    const int lw = o.logical_width > 0 ? o.logical_width : o.width;
-    status = llmp_exl3::MoeFusedGather(
-        static_cast<float*>(Pointer(o.y)), static_cast<const float*>(Pointer(o.slots)),
-        // NOLINTNEXTLINE(performance-no-int-to-ptr): device address.
-        reinterpret_cast<const int*>(o.slot_of), o.tokens, o.used, o.width, *stream, lw);
-  }
-  if (status == 1)
-    return AfterQueued(Rejected("the fused prefill MoE refused its launch arguments"));
-  return AfterQueued(End(status == 0 ? std::expected<void, KernelFailure>{}
-                                     : Fault("the fused prefill MoE launch failed")));
+  return {};
 }
 
 std::expected<void, KernelFailure> LaunchContext::Reconstruct(const ReconstructOperands& o) {
