@@ -149,30 +149,30 @@ struct EncodingParams {
   std::uint8_t bits = 0;
   std::uint32_t group = 0;
   AffineScale scale = AffineScale::kNone;
-  bool zero_point = false;
-  bool symmetric = false;
+  bool zero_point : 1 = false;
+  bool symmetric : 1 = false;
   // Affine: the model computes in F16 (its config's `torch_dtype` or
   // `dtype` is float16, recorded at import), so the tile products round
   // their inputs and decoded weights to F16, not BF16 (F11-2a). The
   // scales' element is no signal: GPTQ stores F16 scales on BF16 models.
-  bool f16_activations = false;
+  bool f16_activations : 1 = false;
   // NVFP4: the checkpoint declares this weight's activations FP4 (W4A4,
   // D-130's carve-out: a ModelOpt linear's `input_scale`, recorded at
   // import), so its products may quantize their inputs to NVFP4.
-  bool fp4_inputs = false;
+  bool fp4_inputs : 1 = false;
   // fp8_scaled: the checkpoint declares this weight's activations FP8,
   // quantized dynamically per row and 128-value group (HF FineGrainedFP8's
   // `activation_scheme: dynamic`, recorded at import; slice FP8P), so its
   // products may quantize their inputs so (W8A8, the checkpoint's own
   // arithmetic, as fp4_inputs is for NVFP4).
-  bool fp8_inputs = false;
-  bool half_bit = false;  // EXL3: fractional +0.5 bit per weight
+  bool fp8_inputs : 1 = false;
+  bool half_bit : 1 = false;  // EXL3: fractional +0.5 bit per weight
   // EXL3 ring-trellis rows (Layout::kSplit): rotated rings with Hadamard
   // transform and F16 sign vector (PartRole::kInputSigns, e.g. embed_tokens).
-  bool ring_signs = false;
+  bool ring_signs : 1 = false;
   // f8_e4m3 (dense): split-precision MLA latent KV state cell layout
   // ([c_kv E4M3, k_rope F16, per-128-ch F32 scales] padded to 16B).
-  bool mla_fp8_split = false;
+  bool mla_fp8_split : 1 = false;
   // fp8_scaled: positive block dimensions in logical [rows, columns] order.
   std::uint32_t block_rows = 0;
   std::uint32_t block_cols = 0;
