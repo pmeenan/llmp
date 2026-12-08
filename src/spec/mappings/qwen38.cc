@@ -395,8 +395,21 @@ constexpr std::array kNativeFolds = {
     FoldRule{.fold = "norm.plus_one", .container = "safetensors", .imported = true},
     FoldRule{.fold = "ssm.a_neg_exp", .container = "safetensors", .imported = true},
     FoldRule{.fold = "gdn.value_heads_tiled", .container = "safetensors", .imported = true},
-    // MLX conversion stores the RMS scale itself; HF stores gamma - 1.
+    // MLX Qwen3.8 / qwen4_exp conversion stores the RMS scale itself; HF stores gamma - 1.
     FoldRule{.fold = "norm.plus_one", .container = "mlx"},
+    FoldRule{.fold = "ssm.a_neg_exp", .container = "mlx", .imported = true},
+    FoldRule{.fold = "gdn.value_heads_tiled", .container = "mlx", .imported = true},
+    FoldRule{.fold = "norm.plus_one", .container = "exl3", .imported = true},
+    FoldRule{.fold = "ssm.a_neg_exp", .container = "exl3", .imported = true},
+    FoldRule{.fold = "gdn.value_heads_tiled", .container = "exl3", .imported = true},
+};
+// MLX Qwen4 MoE checkpoints (qwen4_moe / qwen4_moe_text) keep HF zero-centered
+// (gamma - 1) norms; fold +1 at import alongside safetensors and EXL3.
+constexpr std::array kQwen4MoeNativeFolds = {
+    FoldRule{.fold = "norm.plus_one", .container = "safetensors", .imported = true},
+    FoldRule{.fold = "ssm.a_neg_exp", .container = "safetensors", .imported = true},
+    FoldRule{.fold = "gdn.value_heads_tiled", .container = "safetensors", .imported = true},
+    FoldRule{.fold = "norm.plus_one", .container = "mlx", .imported = true},
     FoldRule{.fold = "ssm.a_neg_exp", .container = "mlx", .imported = true},
     FoldRule{.fold = "gdn.value_heads_tiled", .container = "mlx", .imported = true},
     FoldRule{.fold = "norm.plus_one", .container = "exl3", .imported = true},
@@ -977,8 +990,15 @@ constexpr std::array kMtpFolds = {
 };
 constexpr std::array kMtpNativeFolds = {
     FoldRule{.fold = "norm.plus_one", .container = "safetensors", .imported = true},
-    // MLX conversion stores the RMS scale itself; HF stores gamma - 1.
+    // MLX Qwen3.8 / qwen4_exp conversion stores the RMS scale itself; HF stores gamma - 1.
     FoldRule{.fold = "norm.plus_one", .container = "mlx"},
+    FoldRule{.fold = "norm.plus_one", .container = "exl3", .imported = true},
+};
+constexpr std::array kQwen4MoeMtpNativeFolds = {
+    FoldRule{.fold = "norm.plus_one", .container = "safetensors", .imported = true},
+    // MLX Qwen4 MoE checkpoints (qwen4_moe / qwen4_moe_text) keep HF zero-centered
+    // (gamma - 1) norms; fold +1 at import alongside safetensors and EXL3.
+    FoldRule{.fold = "norm.plus_one", .container = "mlx", .imported = true},
     FoldRule{.fold = "norm.plus_one", .container = "exl3", .imported = true},
 };
 
@@ -1450,7 +1470,9 @@ constexpr SourceDialect NativeTargetDialect(std::string_view architecture,
           .tensors = (container == "exl3") ? std::span<const TensorRule>(kTrellisTensors)
                                            : std::span<const TensorRule>(kNativeTensors),
           .slots = kNativeSlotSourceOverrides,
-          .folds = kNativeFolds,
+          .folds = (architecture == "qwen4_moe" || architecture == "qwen4_moe_text")
+                       ? std::span<const FoldRule>(kQwen4MoeNativeFolds)
+                       : std::span<const FoldRule>(kNativeFolds),
           .tensor_aliases = (container == "exl3") ? std::span<const TensorAlias>(kTrellisTensorAliases)
                                                   : std::span<const TensorAlias>(kNativeTensorAliases),
           .key_aliases = kNativeKeyAliases,
@@ -1637,7 +1659,9 @@ constexpr SourceDialect NativeMtpDialect(std::string_view architecture,
           .params = kMtpNativeParams,
           .tensors = (container == "exl3") ? std::span<const TensorRule>(kMtpTrellisTensors)
                                            : std::span<const TensorRule>(kMtpNativeTensors),
-          .folds = kMtpNativeFolds,
+          .folds = (architecture == "qwen4_moe" || architecture == "qwen4_moe_text")
+                       ? std::span<const FoldRule>(kQwen4MoeMtpNativeFolds)
+                       : std::span<const FoldRule>(kMtpNativeFolds),
           .tensor_aliases = kMtpNativeTensorAliases,
           .key_aliases = kMtpNativeKeyAliases,
           .auxiliary = kQwen38MtpNativeAuxiliary,

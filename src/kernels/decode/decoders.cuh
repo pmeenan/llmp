@@ -549,10 +549,10 @@ struct Mxfp4Atoms {
   }
 };
 
-// Affine integer quantization: unsigned codes q (4 or 8 bits) per row,
-// scale s and bias b (or zero point z) per group of `group` values along a row.
-// Each 16-value segment lies entirely within one group g = (seg * 16) / group.
-// Arithmetic matches kernels/reference/decode.h:
+// Affine integer quantization: unsigned codes q (2, 3, 4, 5, 6, or 8 bits) per
+// row, scale s and bias b (or zero point z) per group of `group` values along a
+// row. Each 16-value segment lies entirely within one group g = (seg * 16) /
+// group. Arithmetic matches kernels/reference/decode.h:
 // s * q + b (std::fma) or s * (q - z).
 struct AffineSplit {
   static constexpr DecoderId kId = DecoderId::kAffineSplit;
@@ -589,8 +589,17 @@ struct AffineSplit {
         if (p.bits == 4) {
           const std::uint32_t zb = Byte(z_base + (g / 2U));
           z = static_cast<std::int32_t>((g & 1U) != 0 ? (zb >> 4U) & 15U : (zb & 15U));
-        } else {
+        } else if (p.bits == 8) {
           z = static_cast<std::int32_t>(Byte(z_base + g));
+        } else {
+          const std::uint64_t bit = static_cast<std::uint64_t>(g) * p.bits;
+          const std::uint64_t byte_at = bit >> 3U;
+          const std::uint32_t sh = static_cast<std::uint32_t>(bit & 7U);
+          std::uint32_t raw = Byte(z_base + byte_at) >> sh;
+          if (sh + p.bits > 8U) {
+            raw |= Byte(z_base + byte_at + 1U) << (8U - sh);
+          }
+          z = static_cast<std::int32_t>(raw & ((1U << p.bits) - 1U));
         }
       }
     } else if (p.biases != nullptr) {
@@ -637,7 +646,7 @@ struct AffineSplit {
           v[8 + (2 * i) + 1] = fmaf(s, static_cast<float>(pair >> 4U), b);
         }
       }
-    } else {
+    } else if (p.bits == 8) {
       const auto* src = p.data + (row * p.row_bytes) + (seg * 16U);
       const uint4 c = __ldg(reinterpret_cast<const uint4*>(src));
       const std::uint32_t w[4] = {c.x, c.y, c.z, c.w};
@@ -651,6 +660,45 @@ struct AffineSplit {
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
           const std::uint32_t code = (w[i / 4] >> (8 * (i % 4))) & 0xFFU;
+          v[i] = fmaf(s, static_cast<float>(code), b);
+        }
+      }
+    } else {
+      // General packed little-endian bit stream (2, 3, 5, 6 bits): 16 codes
+      // occupy 2 * bits bytes (always 2-byte aligned, at most 12 bytes).
+      const std::uint32_t bits = p.bits;
+      const auto* src = reinterpret_cast<const unsigned short*>(
+          p.data + (row * p.row_bytes) + (static_cast<std::uint64_t>(seg) * 2U * bits));
+      std::uint32_t w[4] = {0U, 0U, 0U, 0U};
+      for (std::uint32_t i = 0; i < bits; ++i) {
+        const std::uint32_t h = __ldg(src + i);
+        w[i >> 1U] |= h << ((i & 1U) * 16U);
+      }
+      const std::uint32_t mask = (1U << bits) - 1U;
+      if (zero_point) {
+#pragma unroll
+        for (std::uint32_t i = 0; i < 16U; ++i) {
+          const std::uint32_t bit = i * bits;
+          const std::uint32_t wi = bit >> 5U;
+          const std::uint32_t sh = bit & 31U;
+          std::uint32_t raw = w[wi] >> sh;
+          if (sh + bits > 32U) {
+            raw |= w[wi + 1U] << (32U - sh);
+          }
+          const std::uint32_t code = raw & mask;
+          v[i] = s * static_cast<float>(static_cast<std::int32_t>(code) - z);
+        }
+      } else {
+#pragma unroll
+        for (std::uint32_t i = 0; i < 16U; ++i) {
+          const std::uint32_t bit = i * bits;
+          const std::uint32_t wi = bit >> 5U;
+          const std::uint32_t sh = bit & 31U;
+          std::uint32_t raw = w[wi] >> sh;
+          if (sh + bits > 32U) {
+            raw |= w[wi + 1U] << (32U - sh);
+          }
+          const std::uint32_t code = raw & mask;
           v[i] = fmaf(s, static_cast<float>(code), b);
         }
       }

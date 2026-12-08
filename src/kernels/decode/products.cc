@@ -198,9 +198,10 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
                                extents->size()));
   }
   if (f.encoding == Encoding::kAffine) {
-    if (f.params.bits != 4 && f.params.bits != 8) {
-      return Refused(
-          std::format("{}: affine decoder supports 4 or 8 bits, got {}", d.name, f.params.bits));
+    const std::uint8_t bits = f.params.bits;
+    if (bits != 2 && bits != 3 && bits != 4 && bits != 5 && bits != 6 && bits != 8) {
+      return Refused(std::format("{}: affine decoder supports 2, 3, 4, 5, 6, or 8 bits, got {}",
+                                 d.name, f.params.bits));
     }
     if (f.params.group != 32 && f.params.group != 64 && f.params.group != 128) {
       return Refused(std::format("{}: affine decoder supports group 32, 64, or 128, got {}", d.name,
@@ -282,12 +283,14 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
     op.bits = f.params.k_bits;
     op.scale_type = f.params.ring_signs ? 1U : 0U;
   }
-  // The decoder's loads: the table's alignment of the codes, but 16 bytes
-  // for 8-bit affine codes (AffineSplit loads a segment's 16 codes at once,
-  // 4-bit codes 8 bytes); scales (and an affine bias of the scale's type)
-  // at their element's size, F32 scales 4 bytes; zero points are bytes.
+  // The decoder's loads: 16 bytes for 8-bit affine codes, 8 bytes for 4-bit
+  // affine codes, 2 bytes for other affine bit widths (2*bits bytes per
+  // 16-value segment), and the table's alignment for other decoders; scales
+  // (and an affine bias of the scale's type) at their element's size, F32
+  // scales 4 bytes; zero points are bytes.
   const bool affine = f.encoding == Encoding::kAffine;
-  const std::uint64_t code_align = affine && f.params.bits == 8 ? 16 : d.align;
+  const std::uint64_t code_align =
+      !affine ? d.align : (f.params.bits == 8 ? 16 : (f.params.bits == 4 ? d.align : 2));
   std::uint64_t scale_align = 1;
   if (f.encoding == Encoding::kFp8Scaled) {
     scale_align = alignof(float);

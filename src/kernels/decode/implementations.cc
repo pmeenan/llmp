@@ -199,6 +199,9 @@ bool ProductRows(const execution::OperandFormat& o) {
   if (!o.memory || !o.ne[0]) return true;
   return ProductRowsExtent(o.ne, o.memory->nb).has_value();
 }
+bool AffineBitsSupported(std::uint8_t bits) {
+  return bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8;
+}
 bool Accepts(const execution::CapabilityQuery& q, bool allow_bf16_out = false) {
   if (!CompiledFor(q.arch) || q.k >= (1ULL << 30) || q.n >= (1ULL << 31)) return false;
   return std::ranges::all_of(q.operands, [&](const auto& o) {
@@ -208,7 +211,7 @@ bool Accepts(const execution::CapabilityQuery& q, bool allow_bf16_out = false) {
         q.op != ir::Fused(ir::FusedKind::kMatMulIdCombine) && !WeightReadable(o))
       return false;
     if (o.encoding == Encoding::kAffine && o.params.bits != 0 &&
-        ((o.params.bits != 4 && o.params.bits != 8) ||
+        (!AffineBitsSupported(o.params.bits) ||
          (o.params.group != 32 && o.params.group != 64 && o.params.group != 128) ||
          (o.params.scale != format::AffineScale::kBF16 &&
           o.params.scale != format::AffineScale::kF16 &&

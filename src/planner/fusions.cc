@@ -1057,6 +1057,20 @@ std::optional<Match> HcUpFoldMatch(const MatchContext& c, NodeId anchor) {
       c.tensor(gate).format.encoding != Encoding::kBF16) {
     return std::nullopt;
   }
+  // Preserve selected final-norm HC corridors (kGetRows -> kReshape -> kHcPrep
+  // -> ... -> kHcFold) so lowering's selected_hc proof and protected pair
+  // contract remain intact.
+  if (const NodeId prep_id = Made(c, xn);
+      prep_id.valid() && c.node(prep_id).key == ir::Fused(FusedKind::kHcPrep) &&
+      c.node(prep_id).nsrc == 5 && c.node(prep_id).nout == 1) {
+    const NodeId reshape_id = Made(c, c.node(prep_id).src[0]);
+    if (Is(c, reshape_id, Op::kReshape) && c.node(reshape_id).nsrc == 1) {
+      const NodeId rows_id = Made(c, c.node(reshape_id).src[0]);
+      if (Is(c, rows_id, Op::kGetRows) && c.node(rows_id).nsrc == 2) {
+        return std::nullopt;
+      }
+    }
+  }
   const NodeId mm_id = Made(c, gate);
   if (!Is(c, mm_id, Op::kMatMul) || c.taken(mm_id) || c.node(mm_id).nsrc != 2) {
     return std::nullopt;

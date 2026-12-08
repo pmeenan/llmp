@@ -238,9 +238,28 @@ TEST(GroupedBindingTest, AffineOperandOfChecksGeometryAndParts) {
   ASSERT_TRUE(op_zp.has_value()) << op_zp.error();
   EXPECT_TRUE((op_zp->scale_type & 0x80U) != 0);
 
+  // 5-bit MLX affine (group=64, K=512, N=16 -> row_bytes = 320, 2-byte aligned)
+  fmt::TensorFormat f5 = f;
+  f5.params.bits = 5;
+  f5.params.group = 64;
+  f5.shape = fmt::ShapeOf(std::array<std::uint64_t, 2>{512, 16}).value();
+  alignas(16) std::array<std::byte, 5120> codes5{};
+  alignas(16) std::array<std::byte, 256> scales5{};
+  alignas(16) std::array<std::byte, 256> biases5{};
+  std::array<de::DevicePart, 3> parts5 = {
+      de::DevicePart{.role = fmt::PartRole::kCodes, .address = codes5.data(), .bytes = 5120},
+      de::DevicePart{.role = fmt::PartRole::kBlockScales, .address = scales5.data(), .bytes = 256},
+      de::DevicePart{.role = fmt::PartRole::kBiases, .address = biases5.data(), .bytes = 256}};
+  auto op5 = de::OperandOf({.format = f5, .parts = parts5});
+  ASSERT_TRUE(op5.has_value()) << op5.error();
+  EXPECT_EQ(op5->bits, 5U);
+  EXPECT_EQ(op5->group, 64U);
+  EXPECT_EQ(op5->row_bytes, 320U);
+  EXPECT_EQ(op5->scale_row_bytes, 16U);
+
   // Rejections
   auto f_bad_bits = f;
-  f_bad_bits.params.bits = 3;
+  f_bad_bits.params.bits = 7;
   EXPECT_FALSE(de::OperandOf({.format = f_bad_bits, .parts = parts}).has_value());
 
   auto f_bad_grp = f;

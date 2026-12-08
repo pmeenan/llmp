@@ -4878,7 +4878,8 @@ struct Environment {
     }
     const auto table = backend->Backend();
     const auto& native = table.owner ? table.owner->backend() : table;
-    pl::Policy policy{.enabled = {"hc_prep", "owner_row_invariant"}, .disabled = {"rms_norm_mul"}};
+    pl::Policy policy{.enabled = {"hc_prep", "owner_row_invariant"},
+                      .disabled = {"rms_norm_mul", "hc_up_fold"}};
     // Synthetic operand/lane control; no production quality evidence is claimed.
     policy.numerical_candidates = {pl::NumericalChange::kBf16HyperConnectionIntermediates};
     pl::Canonicalize(policy);
@@ -5021,7 +5022,9 @@ struct Environment {
     for (std::size_t op = 0; op < p.program->bound()->size(); ++op) {
       const auto& implementation = p.program->bound()->at(op);
       if (implementation.operation == llmp::ir::Primitive(llmp::ir::Op::kMatMul)) {
-        ASSERT_EQ(implementation.name, kg::kGemmBf16Name);
+        ASSERT_TRUE(implementation.name == kg::kGemmBf16Name ||
+                    implementation.name == kg::kGemvBf16HcLoName)
+            << implementation.name;
         ++products;
       }
     }

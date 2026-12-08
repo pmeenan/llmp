@@ -532,8 +532,17 @@ TEST(ImportMlxNormalizeTest, Qwen38MlxDialectAssertsNormPlusOneWithoutImporterFo
           return r.fold == "norm.plus_one" && r.container == "mlx";
         });
         ASSERT_NE(it, dialect.folds.end());
-        EXPECT_FALSE(it->imported)
-            << "MLX already stores 1 + w; importer must not double-fold norm.plus_one";
+        const bool qwen4_moe =
+            dialect.architecture == "qwen4_moe" || dialect.architecture == "qwen4_moe_text";
+        if (qwen4_moe) {
+          EXPECT_TRUE(it->imported)
+              << dialect.architecture
+              << ": Qwen4 MoE MLX keeps HF zero-centered (gamma - 1) norms and needs import fold";
+        } else {
+          EXPECT_FALSE(it->imported)
+              << dialect.architecture
+              << ": Qwen3.8 MLX already stores 1 + w; importer must not double-fold norm.plus_one";
+        }
       } else if (dialect.container == "safetensors") {
         saw_safetensors = true;
         const auto it = std::ranges::find_if(dialect.folds, [](const auto& r) {

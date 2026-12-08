@@ -1043,9 +1043,16 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
   const auto prefix = static_cast<std::uint64_t>(f.instance.params.Int("rows"));
   const ir::TensorDesc wd = Desc(b, weight);
   if (prefix > wd.ne(1)) return std::unexpected("head rows exceed the weight's vocabulary");
+  bool slice_logits = false;
   if (prefix != 0 && prefix < wd.ne(1)) {
-    const format::Shape shape = Shape({wd.ne(0), prefix});
-    weight = b.View(weight, shape, ViewStrides(wd.nb[0], wd.nb[1], 0, shape), 0);
+    if (ir::UnitBytes(wd.format) != 0) {
+      const format::Shape shape = Shape({wd.ne(0), prefix});
+      weight = b.View(weight, shape, ViewStrides(wd.nb[0], wd.nb[1], 0, shape), 0);
+    } else {
+      // Multi-part weights (e.g. affine) cannot be sliced by IR View;
+      // slice the dense F32 logits after Linear instead.
+      slice_logits = true;
+    }
   }
   // Of a head wider than its tokenizer, the rows a greedy choice reads: none
   // past the tokenizer's vocabulary (f.vocabulary, RE-050), so a padding row
@@ -1055,6 +1062,9 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
   const std::uint64_t kept = prefix != 0 ? prefix : wd.ne(1);
   const float scale = F32(f.instance.params.Real("scale"));
   if (f.instance.params.Flag("markov_rnn")) {
+    if (slice_logits) {
+      return std::unexpected("markov_rnn head cannot slice a multi-part weight");
+    }
     auto logits = MarkovRnn(f, weight, rows, scale);
     if (!logits) return std::unexpected(logits.error());
     FragmentOut out{.stream = f.stream, .logits = *logits};
@@ -1067,6 +1077,11 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
                                   ? f.vocabulary
                                   : 0;
   ir::TensorId logits = Linear(b, weight, rows);
+  if (slice_logits) {
+    const ir::TensorDesc ld = Desc(b, logits);
+    const format::Shape shape = Shape({prefix, ld.ne(1)});
+    logits = b.Cont(b.View(logits, shape, ViewStrides(ld.nb[0], ld.nb[1], 0, shape), 0));
+  }
   if (scale != 1.0F) logits = b.Scale(logits, scale);
   if (f.instance.stage.softcap.has_value()) {
     const float cap = F32(*f.instance.stage.softcap);
