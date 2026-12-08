@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: 2026 llmpalooza contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# llmp-vllm-reference: the official vLLM v0.33.0 release image for arm64
-# (vllm/vllm-openai:v0.33.0-aarch64, published 2026-11-02), unchanged but for
-# llmpalooza's drivers and the feature probe (images/vllm/probe.py), which
-# records what this release registers for the M3.5 comparisons.
+# llmp-vllm-reference: the official vLLM nightly arm64 release image
+# (vllm/vllm-openai:nightly-aarch64, 0.35.0rc1.dev376+g899943466, torch
+# 2.14.0+cu130, published 2026-12-07), unchanged but for llmpalooza's drivers
+# and feature probe (images/vllm/probe.py).
 # Build context: tools/reference (images/build.py).
-FROM vllm/vllm-openai@sha256:e3481489818d3e563cae517b84ab959cc8b69f85a9fbb771c189140131ffc65c
+FROM vllm/vllm-openai@sha256:c8f186a295a1b32d7b7a7fd0ce5848961e9a3bcab4b1e47a2f840a66450920d6
 COPY logits.py golden.py images/vllm/probe.py /opt/llmp-reference/
 RUN python3 -m pip freeze --all > /opt/llmp-reference/resolved.txt
 LABEL org.llmp.reference="vllm"

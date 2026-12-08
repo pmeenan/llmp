@@ -51,7 +51,35 @@ Slice R0 of the M3.5 completion run (2026-11-03) set the convention every
   in [`m35-clef-decision-head-and-execution/golden/`](experiments/m35-clef-decision-head-and-execution/golden/)
   with its provenance.
 
-### Reference images
+### 2026-12-07 M3.8 entry refresh
+
+All core inference reference images were refreshed on 2026-12-07 ahead of M3.8
+(Qwen4-35B-A3B and universal modalities), adding official Zig TensorFold
+(`v1.4.0`), SGLang (`dev-cu13`), vLLM Qwen4 (`qwen4-arm64-cu132`), and
+Ferrite-Qwen4 v6 alongside updated `llama.cpp`, `vLLM`, `ExLlamaV3`, `hf`, and
+`prism-cuda`. Historical M3.5 image IDs remain registered in
+`images.json`'s `allowed_images` so all existing golden provenance checks stay
+valid. Every image passed offline (`--network none --gpus all`) GB10 smoke
+probes (`smoke-ref-imgs-1207` on `spark`, `smoke-tf-ferrite-1207` on `spark-b`)
+and is replicated across both Sparks over the direct link.
+
+| Image | Image ID | Pinned contents |
+| --- | --- | --- |
+| `llmp-llamacpp-reference:20261207` | `sha256:2c463e166d7a4b0c70e3a2dbed54c1494467c8477dd6da1134b0c0a05e561026` | `ghcr.io/ggml-org/llama.cpp@sha256:5580745c…` (`1.1.1-dev`, `b13043`, commit `6606b17dd`) + `llamacpp_logits` |
+| `llmp-vllm-reference:20261207` | `sha256:90e2873aa5e293e2cb2e4b30fc11e919a997568e864262b49e44c2f827542dcf` | `vllm/vllm-openai:nightly-aarch64@sha256:c8f186a2…` (`0.35.0rc1.dev376+g899943466`, torch `2.14.0+cu130`) |
+| `llmp-vllm-qwen4-reference:20261207` | `sha256:de338c4f5f5d32b061f7bfb3910e44e93492c54b522b0ad6e1334560d3e7a7dd` | `vllm/vllm-openai:qwen4-arm64-cu132@sha256:d835af2c…` (`0.1.dev26393+gf247de72b`, torch `2.14.0+cu132`) |
+| `llmp-hf-reference:20261207` | `sha256:816592bf9dcc3b9c9fb8a782d9755b34a4ff6369bb63b1356f00d386d60d361f` | NGC PyTorch `26.11-py3` (`2.15.0a0+fd23299d96.nv26.11`), `transformers 5.27.0`, `diffusers 0.43.0`, `accelerate 1.16.0`, `datasets 5.2.0`, `gguf 0.19.0`, `sentencepiece 0.2.3` |
+| `llmp-exl3-reference:20261207` | `sha256:75991bf57eed6df232a6f61ba1d350c3a2c9ebd0be8e13180af66f897ee2b5c5` | `turboderp-org/exllamav3` `v1.7.1` (`0ae901ba08`), compiled for `sm_121` on NGC `26.11-py3` |
+| `llmp-sglang-reference:20261207` | `sha256:6da4641951e36ae6e834dff08830202ed8d5d45c1af041a3c6f7429eaf49c44f` | `lmsysorg/sglang:dev-cu13@sha256:ee4f190a…` (`nightly-dev-cu13-20261207-11249fb5`, torch `2.14.1+cu130`) |
+| `llmp-tensorfold-reference:20261207` | `sha256:a0ede7f388a868940ed483c620eb559a2b406879c3d2b376268844ffea630d7b` | `ashhart/TensorFold` `v1.4.0` (official signed Zig `tensorfold-native` aarch64 release, Ed25519 + SHA-256 verified, CUDA 13.0.2) |
+| `llmp-ferrite-qwen4-reference:20261207` | `sha256:038c18b7810adf56693a39dea4b5052f32bd0bad7499c24fc52c08acd49276cf` | `deathbyorderfill/Qwen4_SD_RUST_Engine@8c8eba41` (Ferrite-Qwen4 v6, zero-dep Rust + `sm_121a` CUDA) |
+| `llmp-prism-cuda-reference:20261207` | `sha256:5ee4f0743bd12dc06b7066b6887319107376addbf1951841744145d07b8a599d` | `PrismML-Eng/llama.cpp` `v0.0.2-prism` (`bc8122e43a`), CUDA `sm_121` (`llama-server` + `llamacpp_logits`) |
+
+Additional standalone Qwen4 benchmark recipes staged under `~/ref-engines/` on `spark-b`:
+- `MiaAI-Lab/Qwen4-35B-FP8-DGX-Spark` (Apache-2.0, custom `sm_121` TensorFold Zig fork, image `llmp-mia-tensorfold-qwen4:20261207`, `sha256:8e38595683a67f8d100f991e5266b6d3489202bcaf469cde5dbae523cd7ce8ed`)
+- `Djordje-Stojanovic/dgx-spark-inferencetune` (MIT, 3-patch vLLM recipe)
+
+### Reference images (2026-11-03 historical M3.5 pins)
 
 Each image is built once, with network access, on a Spark under `spark-job`
 (the owner's permission of 2026-11-03), by

@@ -80,9 +80,9 @@ DEFAULT_BLOCK_TIMEOUT_S = 1800.0
 DEFAULT_DROP_CACHES_CMD = ("sudo", "-n", "/usr/local/sbin/llmp-drop-caches")
 DEFAULT_LLAMA_IMAGE = (
     "ghcr.io/ggml-org/llama.cpp@sha256:"
-    "e3e22a380bb7f30b32c0b4cabff9a4980840fb2d73ad36da3b34478fed4128a2"
+    "5580745c230d8c184b9d8a12ecec6a728dde1ccc602f8c7357a1ac3236899d09"
 )
-DEFAULT_VLLM_IMAGE = "llmp-vllm-reference:20261103"
+DEFAULT_VLLM_IMAGE = "llmp-vllm-reference:20261207"
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 

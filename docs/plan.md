@@ -454,13 +454,55 @@ per D-002/D-009).
 - [ ] **4. Emerging models & quantization formats (checkpoint audit at M3.8 entry):**
       - **Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`, Apache-2.0):** `qwen4_moe` /
         `qwen4_moe_text` (`Qwen4MoeForConditionalGeneration`) — 40L 3:1
-        GDN:QSA, `hidden=2048`, 256E top-8 + shared expert, `hc_count=4` /
+        GDN:QSA, `hidden=2048`, 256E top-8 (`moe_inter=512`), `hc_count=4` /
         `hc_lowrank=256`, 128-part split 3-gram PLE (`ple_layer_ids=[2]`,
-        ~20.5B), 1-layer hybrid `full_attention` MTP head, ViT vision tower,
-        1M native context. Direct sibling of our qualified `qwen4exp`
-        (`Qwen3.8-Flash-Next`) engine; add `qwen4_moe` mapping + 128-part
-        n-gram PLE + ViT wiring, archive BF16 & community quants (GGUF, NVFP4,
-        MLX, EXL3), and qualify under D-142 + M3.7 roofline standards.
+        ~20.5B / ~38 GiB BF16), 1-layer hybrid `full_attention` native MTP head
+        (31 `mtp.*` BF16 tensors, refreshed `2026-12-07` `1207` weights for
+        higher multi-step acceptance), ViT vision tower, 1M native context.
+        Direct sibling of our qualified `qwen4exp` (`Qwen3.8-Flash-Next`)
+        engine; add `qwen4_moe` mapping + SSD/page-cache-backed 128-part
+        n-gram PLE (`0 B` VRAM) + ViT wiring + native `1207` MTP + external
+        **DFlash2** (`RadixArk/Qwen4-35B-A3B-Dflash2`, Apache-2.0, block-8
+        parallel diffusion drafter) support.
+        - *Archived reference checkpoints (`2026-12-07` pins):*
+          `Qwen/Qwen4-35B-A3B@e45bb952` (BF16 truth + `1207` MTP),
+          `Qwen/Qwen4-35B-A3B-FP8@aeea6b31` (official FP8 + `1207` MTP),
+          `RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103` (NVFP4 experts + FP8 PLE +
+          `1207` MTP), `kenwaylabs/Qwen4-35B-A3B-NVFP4-FP8-Attn@629eca16`
+          (NVFP4 experts + block-FP8 dense/attn hybrid),
+          `unsloth/Qwen4-35B-A3B-GGUF@252c8a4e` (`UD-Q4_K_XL` + `MTP` +
+          `mmproj`), `ggml-org/Qwen4-35B-A3B-GGUF@a13293c9` (`Q4_K_M`, `Q8_0`,
+          `mtp-*`, `mmproj`), `turboderp/Qwen4-35B-A3B-exl3` (`2.65`/`4.17`/
+          `6.08` bpw), `unsloth/Qwen4-35B-A3B-MLX-4bit@ee9d2107` (`1207` MTP),
+          and `RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55`.
+        - *Competitive GB10 reference engines & benchmark targets:*
+          **Ferrite-Qwen4 v6** (`deathbyorderfill/Qwen4_SD_RUST_Engine`,
+          NVFP4 + DFlash2: `78.7` prose / `158.2` code / `174.3` edit C1,
+          `290`/`415` C4/C8, `4,015`/`3,814` tok/s 128K/261K prefill; native
+          MTP `69.0` prose / `89.0` code), **Djordje 3-patch vLLM**
+          (`Djordje-Stojanovic/dgx-spark-inferencetune`, NVFP4+FP8 + DFlash2
+          `K=7` + FP8 KV: `100.2` C1, `284.2` C10, `85.0` @ 100K, `5,842`–
+          `6,441` prefill, `0.0247` KLD vs BF16), **Mia TensorFold Zig**
+          (`MiaAI-Lab/Qwen4-35B-FP8-DGX-Spark`, official FP8 + DFlash2/MTP:
+          `79.4`/`86.1` C1, `155–233` C4–C16, `5,776`/`4,953` 8K/128K prefill),
+          plus latest `llama.cpp`, `ExLlamaV3 v1.7.1`, `vLLM`, `SGLang`, and
+          official Zig `TensorFold v1.4.0`.
+        - *Shared lossless optimizations (default-on, D-107):* SSD/page-cache
+          n-gram PLE (`0 B` VRAM) + early host gather; exact FP32
+          block-recursive Schur-complement WY GDN prefill (`5` barriers /
+          L2-resident waves); fused writeback + RMSNorm + Hyper-Connection
+          inject / 2-CTA Cluster Split-K HC; direct BF16 GEMM epilogues;
+          CUDA-graphed fixed-grid TC QSA indexer + 128-row L2-resident prefill
+          QSA + CTA-local SMEM radix top-512 + **power-of-2 QSA indexer ring
+          alignment** (prevents speculative rollback corruption at `K=7`);
+          DFlash2 `4096`-token modulo ring KV + adaptive `B=8` verify trimming;
+          single-pass bit-exact MTP readout + non-logit row compaction;
+          small-M vs. large-M block-FP8 dispatch split.
+        - *Opt-in quality-tradeoff modes (off by default, D-108/D-130):*
+          `fp8` and `nvfp4` QSA KV cache (`7.1 GiB` for 1M ctx), load-time
+          dense/HC/MTP/drafter requantization (`1×64 FP8G` or selective
+          NVFP4/MXFP8), vocab-trimmed DFlash2 (`d2t` remap), and opt-in
+          Looped recurrent depth (`sliderforthewin/Looped-Qwen4-35B-A3B`).
       - **FITQ (`Morrowmake/fitq`, Fewest-Instruction Trellis Quantization):**
         audit the open spec, license (D-003/D-017), container layout, C99
         conformance vectors, and checkpoint ecosystem adoption (e.g.
