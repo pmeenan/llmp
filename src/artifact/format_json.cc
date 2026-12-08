@@ -125,8 +125,10 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
         p.fp4_inputs = true;
       } else if (key == "fp8_inputs") {
         p.fp8_inputs = true;
+      } else if (key == "tensor_scale") {
+        p.tensor_scale = true;
       } else {
-        (key == "tensor_scale" ? p.tensor_scale : p.zero_point) = true;
+        p.zero_point = true;
       }
     } else if (key == "codebook") {
       if (!value.is_string()) {
