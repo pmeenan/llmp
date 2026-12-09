@@ -163,13 +163,16 @@ ErrorStats Compare(const std::vector<float>& got, const std::vector<float>& ref)
   return {.max_abs = max_abs, .rel_rms = rel_rms};
 }
 
-bool DeviceHasHwFp8() {
+std::uint32_t DeviceFeatures() {
   int major = 0, minor = 0;
   if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess ||
       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0) != cudaSuccess)
-    return false;
-  const std::uint32_t features = ex::FeaturesForArch(static_cast<std::uint32_t>(major * 10 + minor));
-  return (features & ex::kHwFp8) != 0U && kd::Fp8MmaImageSupported();
+    return 0U;
+  return ex::FeaturesForArch(static_cast<std::uint32_t>(major * 10 + minor));
+}
+
+bool DeviceHasHwFp8() {
+  return (DeviceFeatures() & ex::kHwFp8) != 0U && kd::Fp8MmaImageSupported();
 }
 
 void RunPlainParityCase(std::uint64_t k, std::uint64_t n, std::uint64_t experts,
@@ -1077,7 +1080,12 @@ TEST(Fp8MoeGpuTest, PrefillW8A8SortedCorridorAndBf16DownParity) {
           got = d_y_f32.Download();
         }
         const auto err = Compare(got, ref);
-        const double tol = bf16_down ? 5e-3 : 1.5e-3;
+        // Chained 2-stage FP8 corridor (Gate+Up+SwiGLU -> FP8 -> Down):
+        // GPUs with native FP4 Tensor Cores (kHwFp4) use full IEEE FP32 internal
+        // accumulation in mma.sync.f32.e4m3.e4m3.f32; earlier kHwFp8 GPUs
+        // (without kHwFp4) use 13-14 bit internal FP8 MMA accumulation.
+        const bool full_fp32_fp8_acc = (DeviceFeatures() & ex::kHwFp4) != 0U;
+        const double tol = bf16_down ? 5e-3 : (full_fp32_fp8_acc ? 1.5e-3 : 4e-3);
         EXPECT_LT(err.rel_rms, tol)
             << "use_descs=" << use_descs << " bf16_down=" << bf16_down << " tokens=" << tokens
             << " max_abs=" << err.max_abs;

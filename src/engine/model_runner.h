@@ -263,6 +263,12 @@ struct RunnerConfig {
   // Node memory budget available for proportional paged row-table block-cache
   // sizing when ModelRunner::Setup runs before node_.Start() (0: use node_.budget()).
   std::uint64_t row_table_budget = 0;
+  // On discrete GPUs (`!node_.unified_memory()`), host RAM budget available for
+  // host-pinned row-table landing and block-cache allocations (`std::nullopt`:
+  // unset, fall back to `row_table_budget`; `0`: zero host headroom -> 0 block
+  // cache, never falling back to VRAM `row_table_budget`). Ignored on
+  // unified-memory devices where host and device share one budget.
+  std::optional<std::uint64_t> row_table_host_budget;
   // Test hooks only: each row table's own ring (unset: providers::
   // OpenStorage), and how long its reads may make no progress before a step
   // gives up on them (ReadPleRows).

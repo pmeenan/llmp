@@ -799,12 +799,15 @@ Status PagedNode::RetireMapped(Mapped& mapped) {
 
 std::expected<void*, std::string> PagedNode::Pinned(std::uint64_t bytes, int owner,
                                                     std::vector<ExtentId>& staging,
-                                                    bool* over_budget) {
+                                                    bool* over_budget, bool host_domain) {
   if (over_budget) *over_budget = false;
   refused_shortfall_ = 0;
   bytes = std::max<std::uint64_t>(bytes, 256);
+  const catalog::DomainId target_domain =
+      (host_domain && !unified_memory_) ? host_domain_ : domain_;
+  const bool in_device_domain = target_domain == domain_;
   const auto add_extent = [&]() -> std::expected<ExtentId, std::string> {
-    auto extent = catalog_.AddExtent({.domain = domain_,
+    auto extent = catalog_.AddExtent({.domain = target_domain,
                                       .memory_class = MemoryClass::kStaging,
                                       .recovery = catalog::Recovery::kPinned,
                                       .size = Bytes(bytes),
@@ -814,7 +817,8 @@ std::expected<void*, std::string> PagedNode::Pinned(std::uint64_t bytes, int own
     return *extent;
   };
   const auto place = [&](ExtentId extent, void* pointer) {
-    staging.push_back(extent);
+    // Only device-domain extents belong in device-domain acquisition closures.
+    if (in_device_domain) staging.push_back(extent);
     AddSpan({.base = Address(pointer),
              .size = bytes,
              .extent = extent,
@@ -834,6 +838,28 @@ std::expected<void*, std::string> PagedNode::Pinned(std::uint64_t bytes, int own
     place(*extent, *allocated);
     pinned_.push_back(*allocated);
     return *allocated;
+  }
+  if (!in_device_domain) {
+    // Discrete-GPU host-pinned allocation: lives in host RAM (`host_domain_`),
+    // outside the discrete-VRAM domain's budget and pool.
+    auto allocated = providers::AllocatePinned(bytes);
+    if (!allocated) return Error("pinned memory");
+    void* const pointer = *allocated;
+    auto placed = RegionCatalog(
+        [&]() -> Status {
+          auto added = add_extent();
+          if (!added) return Error(added.error());
+          place(*added, pointer);
+          SortSpans();
+          return {};
+        },
+        "placing host-domain pinned staging");
+    if (!placed) {
+      providers::FreePinned(pointer);
+      return std::unexpected(placed.error());
+    }
+    pinned_.push_back(pointer);
+    return pointer;
   }
   // What does not fit has the reclaim order free it first, then is
   // checked again (and again when it is charged).

@@ -673,6 +673,8 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   catalog::Catalog& catalog() { return catalog_; }
   const catalog::Catalog& catalog() const { return catalog_; }
   catalog::DomainId domain() const { return domain_; }
+  catalog::DomainId host_domain() const { return host_domain_; }
+  bool unified_memory() const { return unified_memory_; }
   scheduler::Scheduler& scheduler() { return *scheduler_; }
   [[nodiscard]] base::Bytes budget() const noexcept;
   // The driver's: the execution budget for every later page-in, applied by
@@ -707,10 +709,14 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // Pinned host memory, cataloged as staging. After Run, added on the
   // scheduler's thread within the execution budget: what does not fit has
   // the reclaimer free it first (as ChargeHost does), and is refused only
-  // when it still does not.
+  // when it still does not. When `host_domain` is true on a discrete GPU
+  // (`!unified_memory()`), the allocation is cataloged in `host_domain()`
+  // rather than the discrete-VRAM `domain()` (on unified memory, both are
+  // the same shared domain).
   std::expected<void*, std::string> Pinned(std::uint64_t bytes, int owner,
                                            std::vector<catalog::ExtentId>& staging,
-                                           bool* over_budget = nullptr);
+                                           bool* over_budget = nullptr,
+                                           bool host_domain = false);
   // Pinned staging set apart once, at the runtime's start, for one user at
   // a time (a turn checkpoint's capture or restore, engine/
   // checkpoint_file.h), so a budget full of reclaimable plans, graphs and
@@ -1325,6 +1331,8 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // before these callbacks; their final payments must refund a live catalog.
   std::vector<WeightFile> weight_files_;
   catalog::DomainId domain_;
+  catalog::DomainId host_domain_;
+  bool unified_memory_ = true;
   std::vector<Span> spans_;  // sorted by base once setup ends
   base::Bytes budget_;
   std::string pool_shortfall_;

@@ -28,21 +28,26 @@ RunnerMemory::Status RunnerMemory::Map(Mapped& mapped, std::string name, std::ui
   return {};
 }
 
-std::expected<void*, std::string> RunnerMemory::Pinned(std::uint64_t bytes, bool* over_budget) {
+std::expected<void*, std::string> RunnerMemory::Pinned(std::uint64_t bytes, bool* over_budget,
+                                                       bool host_domain) {
   if (over_budget) *over_budget = false;
   const auto charged = std::max<std::uint64_t>(bytes, 256);
   if (charged > UINT64_MAX - pinned_bytes_)
     return std::unexpected("pinned staging accounting overflows");
-  auto allocated = node_.Pinned(bytes, owner_, staging_, over_budget);
+  const std::size_t before = staging_.size();
+  auto allocated = node_.Pinned(bytes, owner_, staging_, over_budget, host_domain);
   if (allocated) {
     pinned_bytes_ += charged;
-    pinned_.push_back({*allocated, staging_.back(), charged});
+    const catalog::ExtentId extent =
+        staging_.size() > before ? staging_.back() : catalog::ExtentId{};
+    pinned_.push_back({*allocated, extent, charged});
   }
   return allocated;
 }
 
 std::expected<AlignedPinned, std::string> RunnerMemory::PinnedAligned(std::uint64_t bytes,
-                                                                      std::uint64_t alignment) {
+                                                                      std::uint64_t alignment,
+                                                                      bool host_domain) {
   if (bytes == 0 || !std::has_single_bit(alignment) ||
       alignment > std::numeric_limits<std::size_t>::max() ||
       bytes > std::numeric_limits<std::size_t>::max() - (alignment - 1)) {
@@ -52,7 +57,7 @@ std::expected<AlignedPinned, std::string> RunnerMemory::PinnedAligned(std::uint6
   if (allocation_bytes > std::numeric_limits<std::uint64_t>::max() - pinned_bytes_) {
     return std::unexpected("aligned pinned staging accounting overflows");
   }
-  auto allocation = Pinned(allocation_bytes);
+  auto allocation = Pinned(allocation_bytes, nullptr, host_domain);
   if (!allocation) return std::unexpected(allocation.error());
   void* view = *allocation;
   auto available = static_cast<std::size_t>(allocation_bytes);
@@ -127,7 +132,7 @@ RunnerMemory::Status RunnerMemory::Retire() {
   while (!pinned_.empty()) {
     const auto& allocation = pinned_.back();
     if (auto retired = node_.FreePinned(allocation.pointer); !retired) return retired;
-    std::erase(staging_, allocation.extent);
+    if (allocation.extent.valid()) std::erase(staging_, allocation.extent);
     pinned_bytes_ -= allocation.bytes;
     pinned_.pop_back();
   }

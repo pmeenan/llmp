@@ -60,14 +60,17 @@ class RunnerMemory {
   Status Map(Mapped& mapped, std::string name, std::uint64_t bytes,
              catalog::MemoryClass memory_class, bool* over_budget = nullptr);
   // Pinned host memory, cataloged as the runner's staging. Before the
-  // node runs.
-  std::expected<void*, std::string> Pinned(std::uint64_t bytes, bool* over_budget = nullptr);
+  // node runs. When `host_domain` is true on a discrete GPU, the extent is
+  // cataloged in `node_.host_domain()` rather than discrete-VRAM `domain()`.
+  std::expected<void*, std::string> Pinned(std::uint64_t bytes, bool* over_budget = nullptr,
+                                           bool host_domain = false);
   // An aligned view of pinned staging. A nonzero size and power-of-two
   // alignment are required. The allocation includes alignment - 1 slack
   // bytes and is charged whole before use; node teardown owns its lifetime.
   // RetireRing/KeepPinned/FreePinned must receive allocation, never data.
   std::expected<AlignedPinned, std::string> PinnedAligned(std::uint64_t bytes,
-                                                          std::uint64_t alignment);
+                                                          std::uint64_t alignment,
+                                                          bool host_domain = false);
   // Successful setup allocations only, before the scheduler starts. Device
   // mappings include extent alignment; pinned bytes include PagedNode's 256
   // byte minimum. This excludes the shared workspace and growing live state.

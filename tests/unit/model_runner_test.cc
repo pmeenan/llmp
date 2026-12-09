@@ -617,6 +617,103 @@ TEST_F(RunnerAlignedPinnedTest, InvalidGeometryAndUnfundedSlackAllocateNothing) 
   EXPECT_EQ(after, before);
 }
 
+TEST(RunnerHostDomainPinnedTest, DiscreteGpuSeparatesHostPinnedPleBuffersFromVramCap) {
+  namespace pf = llmp::providers::fake;
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+  pf::ConfigureFakeDevice({.capacity = Bytes(std::uint64_t{16} << 30U),
+                           .unified = false,
+                           .free = Bytes(std::uint64_t{15} << 30U)});
+  struct Restore {
+    ~Restore() { pf::ConfigureFakeDevice({}); }
+  } restore;
+
+  en::PagedNode node({.compute_streams = 1, .slots = 2, .slot_bytes = 2 * kMiB});
+  ASSERT_TRUE(node.Open());
+  EXPECT_FALSE(node.unified_memory());
+  EXPECT_NE(node.host_domain(), node.domain());
+
+  const std::uint64_t before_vram = node.catalog().OccupancyOf(node.domain()).Total().value();
+  const std::uint64_t before_host = node.catalog().OccupancyOf(node.host_domain()).Total().value();
+  EXPECT_EQ(before_host, 0U);
+
+  // Tight discrete-VRAM startup cap: only 8 MiB above initial node occupancy.
+  const std::uint64_t vram_cap = before_vram + 8 * kMiB;
+  en::RunnerMemory memory(node, 0, 0);
+
+  // Allocate 16 MiB PLE landing + 1 MiB source table in host-pinned RAM
+  // (larger than the 8 MiB discrete-VRAM startup cap headroom).
+  auto landing = memory.PinnedAligned(16 * kMiB, en::kPleBlock, /*host_domain=*/true);
+  ASSERT_TRUE(landing) << landing.error();
+  auto sources = memory.Pinned(1 * kMiB, nullptr, /*host_domain=*/true);
+  ASSERT_TRUE(sources) << sources.error();
+
+  // Discrete VRAM domain occupancy must be unchanged; host domain tracks both.
+  EXPECT_EQ(node.catalog().OccupancyOf(node.domain()).Total().value(), before_vram);
+  EXPECT_EQ(node.catalog().OccupancyOf(node.host_domain()).Total().value(),
+            landing->allocation_bytes + 1 * kMiB);
+  EXPECT_TRUE(memory.extents().empty());
+
+  // ExecutionMetadataAllowance growth under the discrete-VRAM startup cap still
+  // succeeds because host-pinned PLE buffers did not consume VRAM cap.
+  const std::uint64_t init_bytes = 2 * kMiB;
+  auto allowance = en::ExecutionMetadataAllowance::AdmitWithin(
+      node.catalog(), node.domain(), init_bytes, vram_cap, std::uint64_t{64} << 30U,
+      std::uint64_t{1} << 30U);
+  ASSERT_TRUE(allowance) << allowance.error();
+  auto grown = allowance.value()->ChargeOrGrow(node.catalog(), node.domain(), 2 * kMiB, vram_cap,
+                                               std::uint64_t{64} << 30U, std::uint64_t{1} << 30U);
+  EXPECT_TRUE(grown) << grown.error();
+  allowance->reset();
+
+  ASSERT_TRUE(node.Start(Bytes(vram_cap + 16 * kMiB)));
+  node.Run();
+  EXPECT_TRUE(memory.Retire());
+  std::uint64_t after_host = 1;
+  ASSERT_TRUE(node.Call(
+      [&]() -> en::Status {
+        after_host = node.catalog().OccupancyOf(node.host_domain()).Total().value();
+        return {};
+      },
+      "checking retired host-domain occupancy"));
+  EXPECT_EQ(after_host, 0U);
+  EXPECT_TRUE(node.TearDown({}));
+}
+
+TEST(RunnerHostDomainPinnedTest, UnifiedMemoryChargesHostPinnedPleBuffersToSharedDomain) {
+  namespace pf = llmp::providers::fake;
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+  pf::ConfigureFakeDevice({.capacity = Bytes(std::uint64_t{128} << 30U), .unified = true});
+  struct Restore {
+    ~Restore() { pf::ConfigureFakeDevice({}); }
+  } restore;
+
+  en::PagedNode node({.compute_streams = 1, .slots = 2, .slot_bytes = 2 * kMiB});
+  ASSERT_TRUE(node.Open());
+  EXPECT_TRUE(node.unified_memory());
+  EXPECT_EQ(node.host_domain(), node.domain());
+
+  const std::uint64_t before = node.catalog().OccupancyOf(node.domain()).Total().value();
+  const std::uint64_t shared_cap = before + 8 * kMiB;
+  en::RunnerMemory memory(node, 0, 0);
+
+  auto landing = memory.PinnedAligned(16 * kMiB, en::kPleBlock, /*host_domain=*/true);
+  ASSERT_TRUE(landing) << landing.error();
+
+  // On unified memory (GB10 Spark), host-pinned PLE buffers DO charge against
+  // the single shared domain and are part of the runner's closure.
+  EXPECT_EQ(node.catalog().OccupancyOf(node.domain()).Total().value(),
+            before + landing->allocation_bytes);
+  EXPECT_EQ(memory.extents().size(), 1U);
+
+  // Admission against the shared 8 MiB headroom cap is rejected because the
+  // 16 MiB PLE landing consumed the shared budget.
+  auto refused = en::ExecutionMetadataAllowance::AdmitWithin(
+      node.catalog(), node.domain(), 2 * kMiB, shared_cap, std::uint64_t{64} << 30U,
+      std::uint64_t{1} << 30U);
+  EXPECT_FALSE(refused);
+  EXPECT_TRUE(node.TearDown({}));
+}
+
 // The target: 4 KiB a position (tensor 0: 512 positions an extent, two
 // extents) and 4 KiB of fixed state (tensor 1, a third extent).
 std::vector<en::StageState> Stages() {
@@ -3982,6 +4079,52 @@ TEST(RowTableReadAheadTest, StalledReadsNeverReferToTheirStepsPlan) {
   plan.reset();
   ahead.Cancel();  // nothing of the plan is read after it is gone
   EXPECT_FALSE(ahead.active());
+}
+
+class DiscreteRowTableHostBudgetTest : public RowTableRunnerTest {
+ protected:
+  void SetUp() override {
+    llmp::providers::fake::ConfigureFakeDevice({.capacity = Bytes(std::uint64_t{16} << 30U),
+                                                .unified = false,
+                                                .free = Bytes(std::uint64_t{15} << 30U)});
+    RowTableRunnerTest::SetUp();
+  }
+  void TearDown() override {
+    RowTableRunnerTest::TearDown();
+    llmp::providers::fake::ConfigureFakeDevice({});
+  }
+  void Configure(en::RunnerConfig& config) override {
+    RowTableRunnerTest::Configure(config);
+    config.row_table_budget = std::uint64_t{64} << 30U;
+    config.row_table_host_budget = std::uint64_t{0};
+  }
+};
+
+TEST_F(DiscreteRowTableHostBudgetTest, ZeroHostBudgetAllocatesNoBlockCacheInsteadOfFallingBack) {
+  ASSERT_FALSE(node_.unified_memory());
+  ASSERT_NE(node_.host_domain(), node_.domain());
+  // RowTableRunnerTest has 1 row table of 64 rows x 64 B (4 KiB), 4 lookups.
+  constexpr std::uint64_t kRowBytes = 64;
+  constexpr std::uint64_t kTableBytes = 64 * kRowBytes;
+  constexpr std::uint64_t kLanding = en::PlePrefillLandingBytes(4, kRowBytes, kTableBytes);
+  constexpr std::uint64_t kPrefetch = std::min(en::PleLandingBound(4, kRowBytes), kLanding);
+  constexpr std::uint64_t kTotalLandings = kLanding + 2 * kPrefetch;
+  constexpr std::uint64_t kExpectedLandingAlloc = kTotalLandings + en::kPleBlock - 1;
+  constexpr std::uint64_t kExpectedSourcesAlloc = 256;  // 4 * 8 + 4 = 36 -> 256 B min
+  // Verify that falling back to row_table_budget (64 GiB) WOULD allocate a nonzero block cache.
+  ASSERT_GT(en::PleProportionalBlockCacheBytes(
+                kTableBytes, kTableBytes,
+                en::PleBlockCachePoolBytes(std::uint64_t{64} << 30U, kTotalLandings)),
+            0U);
+  std::uint64_t host_occ = 0;
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        host_occ = node_.catalog().OccupancyOf(node_.host_domain()).Total().value();
+        return {};
+      },
+      "reading discrete host-domain occupancy"));
+  // row_table_host_budget = 0 must yield 0 block cache, never falling back to row_table_budget.
+  EXPECT_EQ(host_occ, kExpectedLandingAlloc + kExpectedSourcesAlloc);
 }
 
 TEST_F(ComponentCommitTest, JoinedSavesSurviveAPeerStepAndLatePreparationFailure) {

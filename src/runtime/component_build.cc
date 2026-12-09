@@ -697,6 +697,7 @@ struct PreparedServing {
   base::Sha256Digest bound;
   std::uint32_t logit_width = 0, verify_rows = 0, branch_depth = 0;
   std::uint64_t row_table_budget = 0;
+  std::optional<std::uint64_t> row_table_host_budget;
   std::shared_ptr<const ja::Artifact> target_artifact;
 };
 
@@ -744,6 +745,7 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
   parts.config.split_expert_parts = true;
   parts.config.row_tables = std::move(built.rows);
   parts.config.row_table_budget = built.row_table_budget;
+  parts.config.row_table_host_budget = built.row_table_host_budget;
   if (options.capture_first_verify)
     parts.config.capture_first_phases = 1U << static_cast<unsigned>(planner::Phase::kVerify);
   parts.config.automatic_capture_phases &= ~(1U << static_cast<unsigned>(planner::Phase::kPrefill));
@@ -1484,11 +1486,17 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     auto setup = std::move(*measured);
     const std::uint64_t fixed_catalog_bytes =
         node.catalog().OccupancyOf(node.domain()).Total().value();
+    const auto avail = platform::AvailableMemoryBytes();
+    // On discrete GPUs, `fixed_catalog_bytes` lives in VRAM rather than host
+    // RAM, so size the host-RAM row-table budget purely from `avail` (0 if
+    // unknown, never falling back to VRAM `row_table_budget`).
+    const std::optional<std::uint64_t> row_table_host_budget =
+        (avail && *avail > kUncountedMargin) ? (*avail - kUncountedMargin) : std::uint64_t{0};
     std::uint64_t resident_budget = node.budget().value();
     if (resident_budget == 0) {
       if (options.automatic_startup_cap != 0) {
         resident_budget = options.automatic_startup_cap;
-      } else if (const auto avail = platform::AvailableMemoryBytes(); avail && *avail > 0) {
+      } else if (avail && *avail > 0) {
         // AvailableMemoryBytes() is measured AFTER fixed_catalog_bytes is
         // already allocated; Server::Start computes budget_ = fixed_ +
         // (available - kUncountedMargin - ...), so add fixed_catalog_bytes
@@ -1724,6 +1732,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                                          .verify_rows = verify_rows,
                                          .branch_depth = (mtp && depth >= 3 && depth <= 7) ? depth : 0,
                                          .row_table_budget = resident_budget,
+                                         .row_table_host_budget = row_table_host_budget,
                                          .target_artifact = artifact});
     if (!parts) return parts;
     parts->chat_reader = std::move(chat_reader);

@@ -1356,6 +1356,7 @@ Status ModelRunner::SetupRowTables() {
   std::vector<RowTableSizing> sizings;
   sizings.reserve(config_.row_tables.size());
   std::uint64_t row_tables_fixed_bytes = 0;
+  std::uint64_t row_tables_host_bytes = 0;
   for (const auto& config : config_.row_tables) {
     const auto row_bytes = *format::RowBytes(config.format, config.part);
     std::uint64_t max_prefill = 0;
@@ -1377,9 +1378,10 @@ Status ModelRunner::SetupRowTables() {
         PlePrefillLandingBytes(max_prefill, row_bytes, table_bytes);
     const std::uint64_t prefetch_landing_bytes =
         std::min(PleLandingBound(max_decode_verify, row_bytes), landing_bytes);
-    row_tables_fixed_bytes = add_sat(
-        row_tables_fixed_bytes,
-        add_sat(slot_bytes, add_sat(landing_bytes, mul_sat(prefetch_landing_bytes, 2U))));
+    const std::uint64_t table_host_bytes =
+        add_sat(landing_bytes, mul_sat(prefetch_landing_bytes, 2U));
+    row_tables_host_bytes = add_sat(row_tables_host_bytes, table_host_bytes);
+    row_tables_fixed_bytes = add_sat(row_tables_fixed_bytes, add_sat(slot_bytes, table_host_bytes));
     sizings.push_back({.max_prefill_lookups = max_prefill,
                        .max_decode_verify_lookups = max_decode_verify,
                        .table_bytes = table_bytes,
@@ -1390,7 +1392,12 @@ Status ModelRunner::SetupRowTables() {
   const std::uint64_t effective_budget =
       config_.row_table_budget != 0 ? config_.row_table_budget : node_.budget().value();
   std::uint64_t cache_pool = 0;
-  if (effective_budget > 0) {
+  if (!node_.unified_memory() && config_.row_table_host_budget.has_value()) {
+    // On discrete GPUs, host-pinned PLE landings and block caches live in host
+    // RAM (`node_.host_domain()`), not discrete VRAM. A `0` value means zero
+    // host headroom (`cache_pool = 0`), never falling back to `row_table_budget`.
+    cache_pool = PleBlockCachePoolBytes(*config_.row_table_host_budget, row_tables_host_bytes);
+  } else if (effective_budget > 0) {
     std::uint64_t non_paged_footprint = row_tables_fixed_bytes;
     for (const auto& stage_weights : config_.weights) {
       if (!stage_weights.weights) continue;
@@ -1476,12 +1483,12 @@ Status ModelRunner::SetupRowTables() {
       cache_bytes = 0;
       total_buffer_bytes = total_landings;
     }
-    auto buffer = memory_.PinnedAligned(total_buffer_bytes, kPleBlock);
+    auto buffer = memory_.PinnedAligned(total_buffer_bytes, kPleBlock, /*host_domain=*/true);
     if (!buffer && cache_bytes > 0) {
       // Fall back without the block cache when a tight node budget cannot fit it.
       cache_bytes = 0;
       total_buffer_bytes = total_landings;
-      buffer = memory_.PinnedAligned(total_buffer_bytes, kPleBlock);
+      buffer = memory_.PinnedAligned(total_buffer_bytes, kPleBlock, /*host_domain=*/true);
     }
     if (!buffer) return Error(buffer.error());
     held.buffer_allocation = buffer->allocation;
@@ -1516,7 +1523,7 @@ Status ModelRunner::SetupRowTables() {
         [[maybe_unused]] const auto registered = held.storage->RegisterBuffers(segments);
       }
     }
-    auto sources = memory_.Pinned(source_bytes);
+    auto sources = memory_.Pinned(source_bytes, nullptr, /*host_domain=*/true);
     if (!sources) return Error(sources.error());
     held.sources = static_cast<std::uint64_t*>(*sources);
     held.count = reinterpret_cast<std::uint32_t*>(held.sources + held.capacity);

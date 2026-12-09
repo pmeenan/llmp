@@ -3,6 +3,7 @@
 
 #include "engine/execution_contract.h"
 #include "engine/paged_node_internal.h"
+#include "providers/device_runtime.h"
 
 namespace llmp::engine {
 
@@ -260,7 +261,10 @@ Status PagedNode::Open() {
   storage_ = std::move(*storage);
   counting_ = std::make_unique<CountingStorage>(*storage_, settings_.hold_reads,
                                                 settings_.hold_cancellable);
-  domain_ = catalog_.AddDomain("gb10");
+  const auto facts = providers::QueryDeviceFacts(settings_.device_ordinal);
+  unified_memory_ = !facts || facts->unified;
+  domain_ = catalog_.AddDomain(unified_memory_ ? "gb10" : "device");
+  host_domain_ = unified_memory_ ? domain_ : catalog_.AddDomain("host");
   // Fixed node runtime metadata is part of the startup occupancy, before
   // choosing/filling the pool and before BackingService constructs its ledger.
   // The existing metadata owner also pays its own catalog/control overhead.
