@@ -18403,4 +18403,181 @@ TEST_F(DecodeGpuTest, AffineBf16OffsetM14568BitMatchesReference) {
     }
   }
 }
+
+TEST_F(DecodeGpuTest, AffineBf16OffsetM1Bit8StreamAndSplitKMatchesReference) {
+  struct Case {
+    std::uint16_t group;
+    std::uint64_t k;
+    std::uint64_t n;
+    bool residual;
+    bool inplace_residual;
+  };
+  const std::array<Case, 12> cases{{
+      // Short-K sub-warp 16 (hc_*_up shape + group=32)
+      {64, 256, 512, false, false},
+      {32, 256, 131, true, false},
+      // K=512 full-warp 32 (shexp_down shape + group=32)
+      {64, 512, 2048, false, false},
+      {32, 512, 257, true, true},
+      // Tiny-N Split-K (shexp_gate_inp N=1, hc_*_inject N=4, ssm_alpha/beta N=32)
+      {64, 2048, 1, false, false},
+      {64, 8192, 4, true, false},
+      {32, 2048, 32, true, true},
+      // Medium-N Split-K (hc_*_down N=256, K=8192 + tail K=2112)
+      {64, 8192, 256, false, false},
+      {32, 2112, 256, true, false},
+      // Standard K=2048/4096 streaming warp (shexp gate+up N=512, attn N=4096)
+      {64, 2048, 512, false, false},
+      {64, 2048, 4096, true, true},
+      {32, 4096, 512, false, false},
+  }};
+
+  constexpr double kTol = 2e-5;
+  for (const auto& c : cases) {
+    SCOPED_TRACE(std::format("bit8 g={} K={} N={} res={} inplace={}", c.group, c.k, c.n, c.residual,
+                             c.inplace_residual));
+    const auto w = Upload(MakeWeight(DecoderId::kAffineSplit, c.k, c.n, 1, rng_, false, 2, 128, 128,
+                                     false, c.group, 8));
+    const auto w2 = Upload(MakeWeight(DecoderId::kAffineSplit, c.k, c.n, 1, rng_, false, 2, 128,
+                                      128, false, c.group, 8));
+    const Inputs x = MakeInputs(1, c.k, rng_);
+    const Inputs res = MakeInputs(1, c.n, rng_);
+    const Buffer y_plain(c.n * sizeof(float));
+    const Buffer y_glu(c.n * sizeof(float));
+    const Buffer y_multi0(c.n * sizeof(float));
+    const Buffer y_multi1(c.n * sizeof(float));
+
+    if (c.residual && c.inplace_residual) {
+      ASSERT_EQ(cudaMemcpy(y_plain.as<float>(), res.device->as<float>(), c.n * sizeof(float),
+                           cudaMemcpyDeviceToDevice),
+                cudaSuccess);
+    }
+
+    decode::Product p{};
+    p.weight = w->weight();
+    p.outputs = c.n;
+    p.rows = 1;
+    p.x = x.device->as<float>();
+    p.x_stride = x.stride;
+    p.c = c.residual ? (c.inplace_residual ? y_plain.as<float>() : res.device->as<float>())
+                     : nullptr;
+    p.c_stride = c.residual ? (c.inplace_residual ? c.n : res.stride) : 0;
+    p.y = y_plain.as<float>();
+    p.y_stride = c.n;
+    p.vector_path = decode::VectorPath::kAutoRows;
+    const auto ran_plain = decode::RunVector(p, nullptr);
+    ASSERT_TRUE(ran_plain.has_value()) << ran_plain.error();
+
+    decode::GluProduct gp{};
+    gp.gate = w->weight();
+    gp.up = w2->weight();
+    gp.outputs = c.n;
+    gp.rows = 1;
+    gp.x = x.device->as<float>();
+    gp.x_stride = x.stride;
+    gp.y = y_glu.as<float>();
+    gp.y_stride = c.n;
+    gp.glu.kind = ir::GluKind::kSwiGlu;
+    gp.vector_path = decode::VectorPath::kAutoRows;
+    const auto ran_glu = decode::RunVectorGlu(gp, nullptr);
+    ASSERT_TRUE(ran_glu.has_value()) << ran_glu.error();
+
+    decode::MultiProduct mp{};
+    mp.rows = 1;
+    mp.x = x.device->as<float>();
+    mp.x_stride = x.stride;
+    mp.weights[0] = w->weight();
+    mp.outputs[0] = c.n;
+    mp.y[0] = y_multi0.as<float>();
+    mp.y_stride[0] = c.n;
+    mp.weights[1] = w2->weight();
+    mp.outputs[1] = c.n;
+    mp.y[1] = y_multi1.as<float>();
+    mp.y_stride[1] = c.n;
+    mp.num_projs = 2;
+    const auto ran_multi = decode::RunVectorMulti(mp, nullptr);
+    ASSERT_TRUE(ran_multi.has_value()) << ran_multi.error();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto got_plain = y_plain.Get<float>();
+    const auto got_glu = y_glu.Get<float>();
+    const auto got_m0 = y_multi0.Get<float>();
+    const auto got_m1 = y_multi1.Get<float>();
+    const float* x_row = x.row(0);
+    const float* res_row = res.row(0);
+    for (std::uint64_t j = 0; j < c.n; ++j) {
+      const Dot dg = DotOf(w->row(0, j), x_row, c.k);
+      const double want_plain = dg.sum + (c.residual ? static_cast<double>(res_row[j]) : 0.0);
+      ASSERT_LE(std::abs(static_cast<double>(got_plain[j]) - want_plain),
+                Bound(dg, kTol) + (c.residual ? 1e-5 : 0.0))
+          << "plain j=" << j;
+      ASSERT_LE(std::abs(static_cast<double>(got_m0[j]) - dg.sum), Bound(dg, kTol))
+          << "multi0 j=" << j;
+
+      const Dot du = DotOf(w2->row(0, j), x_row, c.k);
+      ASSERT_LE(std::abs(static_cast<double>(got_m1[j]) - du.sum), Bound(du, kTol))
+          << "multi1 j=" << j;
+      const double want_glu = (dg.sum / (1.0 + std::exp(-dg.sum))) * du.sum;
+      const double glu_bound = (Bound(dg, kTol) * (std::abs(du.sum) + 1.0)) +
+                               (Bound(du, kTol) * (std::abs(dg.sum) + 1.0)) +
+                               (1e-4 * std::abs(want_glu) + 1e-5);
+      ASSERT_LE(std::abs(static_cast<double>(got_glu[j]) - want_glu), glu_bound)
+          << "glu j=" << j;
+    }
+  }
+
+  // Dedicated 8-bit odd-LSB exactness guard across sub-warp (K=256), warp (K=512), and Split-K.
+  struct ExactCase {
+    std::uint16_t group;
+    std::uint64_t k;
+    std::uint64_t n;
+  };
+  for (const ExactCase ec :
+       {ExactCase{64, 256, 67}, ExactCase{32, 256, 67}, ExactCase{64, 512, 67},
+        ExactCase{64, 2048, 4}, ExactCase{32, 2048, 256}}) {
+    SCOPED_TRACE(std::format("bit8-exact g={} K={} N={}", ec.group, ec.k, ec.n));
+    HostWeight hw = MakeWeight(DecoderId::kAffineSplit, ec.k, ec.n, 1, rng_, false, 2, 128, 128,
+                               false, ec.group, 8);
+    std::uint64_t expected_row_sum = 0;
+    for (std::uint64_t k = 0; k < ec.k; ++k) expected_row_sum += 129ULL + (2ULL * (k & 63ULL));
+    for (std::size_t pi = 0; pi < hw.roles.size(); ++pi) {
+      if (hw.roles[pi] == PartRole::kCodes) {
+        for (std::uint64_t r = 0; r < ec.n; ++r) {
+          for (std::uint64_t k = 0; k < ec.k; ++k) {
+            hw.bytes[pi][(r * ec.k) + k] = B(static_cast<std::uint8_t>(129U + (2U * (k & 63U))));
+          }
+        }
+      } else if (hw.roles[pi] == PartRole::kBlockScales) {
+        const std::uint16_t one_bf16 = 0x3F80U;
+        for (std::size_t off = 0; off < hw.bytes[pi].size(); off += 2) {
+          std::memcpy(hw.bytes[pi].data() + off, &one_bf16, 2);
+        }
+      } else if (hw.roles[pi] == PartRole::kBiases) {
+        std::memset(hw.bytes[pi].data(), 0, hw.bytes[pi].size());
+      }
+    }
+    const auto dw = Upload(std::move(hw));
+    const std::vector<float> x_ones(ec.k, 1.0F);
+    const Buffer d_x(x_ones);
+    const Buffer d_y(ec.n * sizeof(float));
+
+    decode::Product p{};
+    p.weight = dw->weight();
+    p.outputs = ec.n;
+    p.rows = 1;
+    p.x = d_x.as<float>();
+    p.x_stride = ec.k;
+    p.y = d_y.as<float>();
+    p.y_stride = ec.n;
+    p.vector_path = decode::VectorPath::kAutoRows;
+    ASSERT_TRUE(decode::RunVector(p, nullptr).has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto got = d_y.Get<float>();
+    const float want = static_cast<float>(expected_row_sum);
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      ASSERT_EQ(got[i], want) << "M1 8-bit stream/splitk odd-LSB exactness failed at i=" << i;
+    }
+  }
+}
 }  // namespace
