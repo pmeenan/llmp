@@ -25,6 +25,7 @@
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 #include "cutlass/util/packed_stride.hpp"
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "kernels/ggml/nvfp4_cutlass.h"
 
 namespace llmp::kernels::ggml::nvfp4 {
@@ -113,17 +114,26 @@ std::size_t Scratch(const Gemm& gemm, int sms, int device) {
 int Run(const Gemm& gemm, int sms, void* stream, int device) {
   auto* cuda_stream = static_cast<cudaStream_t>(stream);
   const auto arguments = ArgumentsOf(gemm, sms, device);
-  Op op;
-  cutlass::Status status = op.can_implement(arguments);
+  cutlass::Status status = Op::can_implement(arguments);
   if (status != cutlass::Status::kSuccess) {
     return static_cast<int>(status) + 1;
   }
-  // initialize() may queue workspace setup and run() queues the kernel;
-  // either failing leaves queued work undetermined, so it is reported
+  // initialize_workspace() may queue workspace setup and run() queues the
+  // kernel; either failing leaves queued work undetermined, so it is reported
   // negative.
-  status = op.initialize(arguments, gemm.scratch, cuda_stream);
+  using GemmKernel = typename Op::GemmKernel;
+  status = GemmKernel::initialize_workspace(arguments, gemm.scratch, cuda_stream, nullptr);
   if (status == cutlass::Status::kSuccess) {
-    status = op.run(cuda_stream);
+    auto params = GemmKernel::to_underlying_arguments(arguments, gemm.scratch);
+    constexpr int kSmemSize = GemmKernel::SharedStorageSize;
+    if constexpr (kSmemSize >= (48 << 10)) {
+      static device::PerDeviceMaxSmem smem_cache;
+      if (smem_cache.Ensure(device, cutlass::device_kernel<GemmKernel>, kSmemSize) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -(static_cast<int>(cutlass::Status::kErrorInternal) + 1);
+      }
+    }
+    status = Op::run(params, cuda_stream);
   }
   return status == cutlass::Status::kSuccess ? 0 : -(static_cast<int>(status) + 1);
 }

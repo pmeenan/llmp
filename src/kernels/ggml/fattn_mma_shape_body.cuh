@@ -61,8 +61,8 @@ std::expected<::llmp::kernels::ggml::detail::MmaKernelShape, std::string> MmaSha
   const auto kernel = flash_attn_ext_f16<D, V, kColumns, kGroup, /*use_logit_softcap=*/kSoftcap,
                                          /*V_is_K_view=*/D == 576, kSparse, GGML_TYPE_F16, GGML_TYPE_F16>;
   // As the case does before launch_fattn queries the occupancy.
-  cudaError_t error = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                           static_cast<int>(shared));
+  static ::llmp::kernels::device::PerDeviceMaxSmem smem_cache;
+  cudaError_t error = smem_cache.Ensure(device, kernel, static_cast<int>(shared));
   int per_sm = 0;
   if (error == cudaSuccess) {
     error =

@@ -26,6 +26,7 @@
 #include <cstdint>
 
 #include "common.cuh"
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/mxfp4_mxfp8_mma.cuh"
 #include "kernels/ggml/mxfp8_quant.cuh"
@@ -772,9 +773,9 @@ cudaError_t DispatchDense(const mmq_args& args, cudaStream_t stream) {
   constexpr size_t kSmemBytes =
       kStages * (static_cast<size_t>(kBM) * 96 + static_cast<size_t>(kBN) * kColYBytes);
   auto kernel = Mxfp4Mxfp8DenseKernel<kBN, kStages, kMinBlocks>;
-  if (kSmemBytes > 48 * 1024) {
-    cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                           static_cast<int>(kSmemBytes));
+  if constexpr (kSmemBytes > 48 * 1024) {
+    static device::PerDeviceMaxSmem smem_cache;
+    cudaError_t err = smem_cache.EnsureCurrentDevice(kernel, static_cast<int>(kSmemBytes));
     if (err != cudaSuccess) return err;
   }
   const int blocks_per_row = static_cast<int>(args.ncols_x / QK_MXFP4);
@@ -806,9 +807,9 @@ cudaError_t DispatchMoe(const mmq_args& args, const float* gate, ggml_glu_op glu
                                 2 * static_cast<size_t>(kBN) * kColYBytes +
                                 static_cast<size_t>(kBN) * sizeof(int32_t);
   auto kernel = Mxfp4Mxfp8MoeKernel<kBN, kMinBlocks, kGlu, kGluMxfp8>;
-  if (kSmemBytes > 48 * 1024) {
-    cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                           static_cast<int>(kSmemBytes));
+  if constexpr (kSmemBytes > 48 * 1024) {
+    static device::PerDeviceMaxSmem smem_cache;
+    cudaError_t err = smem_cache.EnsureCurrentDevice(kernel, static_cast<int>(kSmemBytes));
     if (err != cudaSuccess) return err;
   }
   const int blocks_per_row = static_cast<int>(args.ncols_x / QK_MXFP4);

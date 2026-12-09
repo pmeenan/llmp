@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "fattn-mma-f16.cuh"
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "kernels/ggml/fattn_mma.h"
 #include "kernels/ggml/fattn_owner.h"
 #include "kernels/ggml/fattn_owner_common.h"
@@ -53,8 +54,8 @@ std::expected<void, KernelFailure> Resources(int device, FlashAttnOwnersPlan& pl
   plan.shared_bytes = std::max(join, q_in_reg ? std::max(q, kv + mask) : q + kv + mask);
   plan.threads = threads;
   const auto kernel = flash_attn_owner_f16<D, D, Columns, Group, Softcap, false, false, Bounded>;
-  auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     static_cast<int>(plan.shared_bytes));
+  static device::PerDeviceMaxSmem smem_cache;
+  auto status = smem_cache.Ensure(device, kernel, static_cast<int>(plan.shared_bytes));
   if (status == cudaSuccess)
     status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&plan.owner_blocks_per_sm, kernel,
                                                            threads, plan.shared_bytes);
@@ -94,8 +95,8 @@ std::expected<void, KernelFailure> ResourcesPartial(int device, FlashAttnOwnersP
   plan.shared_bytes = std::max(join, q_in_reg ? std::max(q, kv + mask) : q + kv + mask);
   plan.threads = threads;
   const auto kernel = flash_attn_owner_partial_f16<D, D, Columns, Group, false, false, false>;
-  auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     static_cast<int>(plan.shared_bytes));
+  static device::PerDeviceMaxSmem smem_cache;
+  auto status = smem_cache.Ensure(device, kernel, static_cast<int>(plan.shared_bytes));
   if (status == cudaSuccess)
     status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&plan.owner_blocks_per_sm, kernel,
                                                            threads, plan.shared_bytes);

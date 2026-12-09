@@ -19,6 +19,7 @@
 
 // fattn-mma-f16.cuh has no include guard: the includer includes it once,
 // before this header.
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "kernels/ggml/fattn_mma.h"
 
 namespace llmp::kernels::ggml::detail {

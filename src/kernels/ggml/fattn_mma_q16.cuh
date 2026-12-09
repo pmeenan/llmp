@@ -22,6 +22,7 @@
 #include "common.cuh"
 #include "cp-async.cuh"
 #include "fattn-common.cuh"
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "mma.cuh"
 
 // Defined in llmpalooza's fattn_mma.cu.
@@ -2713,20 +2714,14 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                 fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel>;
                 use_sparse = true;
 
-                static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
-                if (!shared_memory_limit_raised[id]) {
-                    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-                    shared_memory_limit_raised[id] = true;
-                }
+                static ::llmp::kernels::device::PerDeviceMaxSmem smem_cache;
+                CUDA_CHECK(smem_cache.Ensure(id, reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), nbytes_shared_total));
             } else {
                 constexpr bool use_sparse_kernel = false;
                 fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel>;
 
-                static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
-                if (!shared_memory_limit_raised[id]) {
-                    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-                    shared_memory_limit_raised[id] = true;
-                }
+                static ::llmp::kernels::device::PerDeviceMaxSmem smem_cache;
+                CUDA_CHECK(smem_cache.Ensure(id, reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), nbytes_shared_total));
             }
         } else
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -2734,22 +2729,16 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             constexpr bool use_sparse_kernel = false;
             fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel>;
 
-            static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
-            if (!shared_memory_limit_raised[id]) {
-                CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-                shared_memory_limit_raised[id] = true;
-            }
+            static ::llmp::kernels::device::PerDeviceMaxSmem smem_cache;
+            CUDA_CHECK(smem_cache.Ensure(id, reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), nbytes_shared_total));
         }
     } else {
         constexpr bool use_logit_softcap = true;
         constexpr bool use_sparse_kernel = false;
         fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel>;
 
-        static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
-        if (!shared_memory_limit_raised[id]) {
-            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-            shared_memory_limit_raised[id] = true;
-        }
+        static ::llmp::kernels::device::PerDeviceMaxSmem smem_cache;
+        CUDA_CHECK(smem_cache.Ensure(id, reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), nbytes_shared_total));
     }
 
     const bool async_kv_preload = nstages == 2 && !use_sparse;

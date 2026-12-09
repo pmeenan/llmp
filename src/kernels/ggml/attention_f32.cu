@@ -1035,28 +1035,35 @@ std::expected<std::uint64_t, KernelFailure> PlanAttentionF32(const LaunchContext
   output.src[0] = &query;
   auto flash = Physical(launch, &output, *plan, reinterpret_cast<std::byte*>(0x1000000000ULL));
   if (!flash) return std::unexpected(flash.error());
-  const int smem = SmemForF16(kF16Depth);
-  if (cudaFuncSetAttribute(FlashForwardF16Kernel<kF16Depth, false, false>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
-      cudaFuncSetAttribute(FlashForwardF16Kernel<kF16Depth, true, false>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
-      cudaFuncSetAttribute(FlashForwardF16Kernel<kF16Depth, false, true>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
-      cudaFuncSetAttribute(FlashForwardF16Kernel<kF16Depth, true, true>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
-      cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, false, false>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
-      cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, true, false>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
-      cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, false, true>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
-      cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, true, true>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
-      cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, false, true, float>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
-      cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, true, true, float>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
+  static PerDeviceOnce raised;
+  const bool ready = raised.Ensure(launch.device(), [] {
+    const int smem = SmemForF16(kF16Depth);
+    if (cudaFuncSetAttribute(FlashForwardF16Kernel<kF16Depth, false, false>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess &&
+        cudaFuncSetAttribute(FlashForwardF16Kernel<kF16Depth, true, false>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess &&
+        cudaFuncSetAttribute(FlashForwardF16Kernel<kF16Depth, false, true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess &&
+        cudaFuncSetAttribute(FlashForwardF16Kernel<kF16Depth, true, true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess &&
+        cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, false, false>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess &&
+        cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, true, false>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess &&
+        cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, false, true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess &&
+        cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, true, true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess &&
+        cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, false, true, float>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess &&
+        cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, true, true, float>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess) {
+      return true;
+    }
     (void)cudaGetLastError();
+    return false;
+  });
+  if (!ready) {
     return detail::Rejected("attention shared memory limit");
   }
   return plan->packing_bytes + flash->scratch;

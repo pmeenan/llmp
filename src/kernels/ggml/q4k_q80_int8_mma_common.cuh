@@ -15,6 +15,7 @@
 #include <cstdint>
 
 #include "common.cuh"
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "kernels/ggml/q4k_q80_int8_mma.cuh"
 #include "unary.cuh"
 

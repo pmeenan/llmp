@@ -218,7 +218,7 @@ if(LLMP_CUDA)
   # build's configure (CONFIGURE_DEPENDS), so none escapes the identity;
   # editors' hidden, backup and autosave files (.x, x~, #x#, x.orig, x.rej)
   # are not sources and are skipped (as in ggml_module_digest_test.cmake).
-  set(module_files measured_ranks.h ../device/float_formats.cuh float_route.cc float_route.h CMakeLists.txt capabilities.cc capabilities.h recipe_entries.inc lower.cc lower.h history_bounds.cc step_program.cc
+  set(module_files measured_ranks.h ../device/cuda_smem_cache.cuh ../device/float_formats.cuh float_route.cc float_route.h CMakeLists.txt capabilities.cc capabilities.h recipe_entries.inc lower.cc lower.h history_bounds.cc step_program.cc
                    step_program.h cublas.cc cublas.h vecq.cu vecq.h rope_scaled.cuh binary_shift.h mqa_fast.cu mqa_sparse.cu
                    weighted_reduce.h weighted_reduce.cc weighted_reduce.cu
                    topk_moe.h topk_moe.cc topk_moe.cu

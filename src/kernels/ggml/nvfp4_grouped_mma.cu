@@ -24,6 +24,7 @@
 #include <cstdint>
 
 #include "common.cuh"
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "kernels/ggml/moe_cutlass.h"
 #include "kernels/ggml/nvfp4_grouped_mma.cuh"
 
@@ -1287,9 +1288,9 @@ int RunNvfp4GroupedGemmGluQuant(const Nvfp4GroupedGemmGluQuant& gemm, int sms, v
   auto launch_glu = [&]<bool kG, int kB>() -> int {
     constexpr std::size_t kSmem = 2U * GluStageLayout<kG, kB>::kStageBytes;
     if constexpr (kSmem > 48U * 1024U) {
-      if (cudaFuncSetAttribute(Nvfp4GroupedGemmGluQuantKernel<kG, kB>,
-                               cudaFuncAttributeMaxDynamicSharedMemorySize,
-                               static_cast<int>(kSmem)) != cudaSuccess) {
+      static device::PerDeviceMaxSmem smem_cache;
+      if (smem_cache.EnsureCurrentDevice(Nvfp4GroupedGemmGluQuantKernel<kG, kB>,
+                                         static_cast<int>(kSmem)) != cudaSuccess) {
         return -2;
       }
     }

@@ -19,6 +19,7 @@
 
 #include "base/bytes.h"
 #include "common.cuh"
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 
@@ -718,8 +719,8 @@ std::expected<void, KernelFailure> RunLstm(LaunchContext& launch, ggml_tensor* n
     const unsigned threads = hidden >= 256 ? 512U : 256U;
     const std::size_t shared = sizeof(float) * 6U * static_cast<std::size_t>(hidden);
     if (shared > 48U * 1024U) {
-      CUDA_CHECK(cudaFuncSetAttribute(LstmKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      static_cast<int>(shared)));
+      static device::PerDeviceMaxSmem smem_cache;
+      CUDA_CHECK(smem_cache.Ensure(context.device, LstmKernel, static_cast<int>(shared)));
     }
     LstmKernel<<<static_cast<unsigned>(batch), threads, shared, context.stream()>>>(
         xp_data, xp_nb1, xp_nb2, w_view, h0, c0, out_data, hidden, steps, reverse != 0);

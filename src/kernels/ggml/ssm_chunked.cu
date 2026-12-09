@@ -29,6 +29,7 @@
 
 #include "base/bytes.h"
 #include "common.cuh"
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 
@@ -435,10 +436,9 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedKernel(const SsmChunkAr
 }
 
 bool RaisedSsmChunked() {
-  static const bool raised =
-      cudaFuncSetAttribute(SsmChunkedKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(sizeof(SsmSmem))) == cudaSuccess;
-  return raised;
+  static device::PerDeviceMaxSmem smem_cache;
+  return smem_cache.EnsureCurrentDevice(SsmChunkedKernel, static_cast<int>(sizeof(SsmSmem))) ==
+         cudaSuccess;
 }
 
 }  // namespace
@@ -1475,11 +1475,9 @@ __global__ void __launch_bounds__(kThreads, 2) SsmChunkedFusedKernel(const SsmFu
 
 template <typename TState>
 bool RaisedSsmChunkedFused() {
-  static const bool raised =
-      cudaFuncSetAttribute(SsmChunkedFusedKernel<TState>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(sizeof(SsmFusedSmem))) == cudaSuccess;
-  return raised;
+  static device::PerDeviceMaxSmem smem_cache;
+  return smem_cache.EnsureCurrentDevice(SsmChunkedFusedKernel<TState>,
+                                        static_cast<int>(sizeof(SsmFusedSmem))) == cudaSuccess;
 }
 
 // ------------------------------------------------------------ SsmOwnersConv

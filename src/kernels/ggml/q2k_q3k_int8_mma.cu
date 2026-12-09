@@ -868,9 +868,9 @@ cudaError_t DispatchQ2K(const mmq_args& args, const float* gate_f32, ggml_glu_op
 
   auto kernel = Q2KInt8MmaKernel<kBM, kBN, kNumThreads, kWarpsM, kWarpsN, kStagesY, kMinBlocks,
                                  kIds, kGlu>;
-  if (kSmemBytes > 48 * 1024) {
-    cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                           static_cast<int>(kSmemBytes));
+  if constexpr (kSmemBytes > 48 * 1024) {
+    static device::PerDeviceMaxSmem smem_cache;
+    cudaError_t err = smem_cache.EnsureCurrentDevice(kernel, static_cast<int>(kSmemBytes));
     if (err != cudaSuccess) return err;
   }
 
@@ -911,9 +911,9 @@ cudaError_t DispatchQ3K(const mmq_args& args, const float* gate_f32, ggml_glu_op
 
   auto kernel = Q3KInt8MmaKernel<kBM, kBN, kNumThreads, kWarpsM, kWarpsN, kStagesY, kMinBlocks,
                                  kIds, kGlu>;
-  if (kSmemBytes > 48 * 1024) {
-    cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                           static_cast<int>(kSmemBytes));
+  if constexpr (kSmemBytes > 48 * 1024) {
+    static device::PerDeviceMaxSmem smem_cache;
+    cudaError_t err = smem_cache.EnsureCurrentDevice(kernel, static_cast<int>(kSmemBytes));
     if (err != cudaSuccess) return err;
   }
 

@@ -25,6 +25,7 @@
 #include "cutlass/gemm/group_array_problem_shape.hpp"
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 #include "cutlass/util/packed_stride.hpp"
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "kernels/ggml/mxfp8_cutlass.h"
 
 namespace llmp::kernels::ggml::mxfp8 {
@@ -114,18 +115,27 @@ std::size_t ScratchOf(const Gemm& gemm, int sms, int device) {
 template <typename ElementD, typename ElementC = void>
 int RunOf(const Gemm& gemm, int sms, cudaStream_t stream, int device) {
   using G = typename Config<ElementD, ElementC>::Gemm;
+  using GemmKernel = typename G::GemmKernel;
   const auto arguments = ArgumentsOf<ElementD, ElementC>(gemm, sms, device);
-  G op;
-  cutlass::Status status = op.can_implement(arguments);
+  cutlass::Status status = G::can_implement(arguments);
   if (status != cutlass::Status::kSuccess) {
     return static_cast<int>(status) + 1;
   }
-  // initialize() may queue workspace setup and run() queues the kernel;
-  // either failing leaves queued work undetermined (and CUTLASS has read
-  // and cleared the runtime's launch error), so it is reported negative.
-  status = op.initialize(arguments, gemm.scratch, stream);
+  // initialize_workspace() may queue workspace setup and run() queues the
+  // kernel; either failing leaves queued work undetermined (and CUTLASS has
+  // read and cleared the runtime's launch error), so it is reported negative.
+  status = GemmKernel::initialize_workspace(arguments, gemm.scratch, stream, nullptr);
   if (status == cutlass::Status::kSuccess) {
-    status = op.run(stream);
+    auto params = GemmKernel::to_underlying_arguments(arguments, gemm.scratch);
+    constexpr int kSmemSize = GemmKernel::SharedStorageSize;
+    if constexpr (kSmemSize >= (48 << 10)) {
+      static device::PerDeviceMaxSmem smem_cache;
+      if (smem_cache.Ensure(device, cutlass::device_kernel<GemmKernel>, kSmemSize) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -(static_cast<int>(cutlass::Status::kErrorInternal) + 1);
+      }
+    }
+    status = G::run(params, stream);
   }
   return status == cutlass::Status::kSuccess ? 0 : -(static_cast<int>(status) + 1);
 }
@@ -283,8 +293,7 @@ int RunGroupedGemm(const GroupedGemm& gemm, int sms, void* stream, int device) {
       CarveGroupArrays(reinterpret_cast<std::uintptr_t>(gemm.scratch), gemm.groups);
   const typename GroupGemmOp::Arguments arguments =
       GroupArgumentsOf(arrays, gemm.groups, sms, device);
-  GroupGemmOp op;
-  cutlass::Status status = op.can_implement(arguments);
+  cutlass::Status status = GroupGemmOp::can_implement(arguments);
   if (status != cutlass::Status::kSuccess) {
     return static_cast<int>(status) + 1;
   }
@@ -295,9 +304,19 @@ int RunGroupedGemm(const GroupedGemm& gemm, int sms, void* stream, int device) {
     return -(static_cast<int>(cutlass::Status::kErrorInternal) + 1);
   }
   void* workspace = static_cast<char*>(gemm.scratch) + arrays.bytes;
-  status = op.initialize(arguments, workspace, cuda_stream);
+  using GemmKernel = typename GroupGemmOp::GemmKernel;
+  status = GemmKernel::initialize_workspace(arguments, workspace, cuda_stream, nullptr);
   if (status == cutlass::Status::kSuccess) {
-    status = op.run(cuda_stream);
+    auto params = GemmKernel::to_underlying_arguments(arguments, workspace);
+    constexpr int kSmemSize = GemmKernel::SharedStorageSize;
+    if constexpr (kSmemSize >= (48 << 10)) {
+      static device::PerDeviceMaxSmem smem_cache;
+      if (smem_cache.Ensure(device, cutlass::device_kernel<GemmKernel>, kSmemSize) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -(static_cast<int>(cutlass::Status::kErrorInternal) + 1);
+      }
+    }
+    status = GroupGemmOp::run(params, cuda_stream);
   }
   return status == cutlass::Status::kSuccess ? 0 : -(static_cast<int>(status) + 1);
 }

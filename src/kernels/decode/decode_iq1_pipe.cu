@@ -19,6 +19,7 @@
 #include "kernels/decode/decoders.cuh"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/templates.cuh"
+#include "kernels/device/cuda_smem_cache.cuh"
 
 namespace llmp::kernels::decode {
 namespace {
@@ -340,10 +341,10 @@ __global__ void __launch_bounds__(kIq1PipeThreads, 1)
 template <int kBM, int kBN, int kStages, bool kBf16In>
 bool LaunchIq1DensePipeInst(const Args& a, cudaStream_t s) {
   const std::uint32_t smem = Iq1DensePipeSharedBytes<kBM, kBN, kStages>();
-  if (smem > 48U * 1024U) {
-    const cudaError_t attr_err =
-        cudaFuncSetAttribute(Iq1DensePipeKernel<kBM, kBN, kStages, kBf16In>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+  if constexpr (Iq1DensePipeSharedBytes<kBM, kBN, kStages>() > 48U * 1024U) {
+    static device::PerDeviceMaxSmem smem_cache;
+    const cudaError_t attr_err = smem_cache.EnsureCurrentDevice(
+        Iq1DensePipeKernel<kBM, kBN, kStages, kBf16In>, static_cast<int>(smem));
     if (attr_err != cudaSuccess) {
       (void)cudaGetLastError();
       return false;

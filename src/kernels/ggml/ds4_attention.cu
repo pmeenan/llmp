@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "kernels/ggml/ds4_attention.h"
 
 namespace llmp::kernels::ggml {
@@ -283,9 +284,9 @@ __global__ static void __launch_bounds__(512, 1) attention_tokentile_hmma_q16_ke
 }  // namespace
 
 int Ds4HcaCoreQ16Prepare() {
-  return static_cast<int>(cudaFuncSetAttribute(attention_tokentile_hmma_q16_kernel,
-                                               cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                               static_cast<int>(kTokentileSmem)));
+  static device::PerDeviceMaxSmem smem_cache;
+  return static_cast<int>(smem_cache.EnsureCurrentDevice(attention_tokentile_hmma_q16_kernel,
+                                                         static_cast<int>(kTokentileSmem)));
 }
 
 int Ds4HcaCoreQ16Launch(float* out, const float* sinks, const void* q, const void* raw,

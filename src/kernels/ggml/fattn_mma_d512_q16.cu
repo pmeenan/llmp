@@ -12,6 +12,7 @@
 #include <expected>
 #include <string>
 
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "kernels/ggml/fattn_mma.h"
 #include "kernels/ggml/fattn_mma_q16.cuh"
 

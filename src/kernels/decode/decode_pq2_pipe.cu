@@ -22,6 +22,7 @@
 #include "kernels/decode/decoders.cuh"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/templates.cuh"
+#include "kernels/device/cuda_smem_cache.cuh"
 
 namespace llmp::kernels::decode {
 namespace {
@@ -452,10 +453,10 @@ template <int kBM, int kBN, int kStages, int kMinBlocks = 1>
 bool LaunchPq2Int8PipeInst(const Args& a, const std::uint8_t* a_q8, const float* a_d,
                            cudaStream_t s) {
   const std::uint32_t smem = Pq2DenseInt8SharedBytes<kBM, kBN, kStages>();
-  if (smem > 48U * 1024U) {
-    const cudaError_t attr_err =
-        cudaFuncSetAttribute(Pq2_0DenseInt8PipeKernel<kBM, kBN, kStages, kMinBlocks>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+  if constexpr (Pq2DenseInt8SharedBytes<kBM, kBN, kStages>() > 48U * 1024U) {
+    static device::PerDeviceMaxSmem smem_cache;
+    const cudaError_t attr_err = smem_cache.EnsureCurrentDevice(
+        Pq2_0DenseInt8PipeKernel<kBM, kBN, kStages, kMinBlocks>, static_cast<int>(smem));
     if (attr_err != cudaSuccess) {
       (void)cudaGetLastError();
       return false;

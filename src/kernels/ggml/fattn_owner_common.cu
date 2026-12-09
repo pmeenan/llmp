@@ -10,6 +10,7 @@
 #include <numeric>
 
 #include "fattn-mma-f16.cuh"
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/fattn_owner_kernel.cuh"
 #include "kernels/ggml/fattn_owner_range.cuh"
@@ -87,8 +88,8 @@ std::expected<void, KernelFailure> Resources(int device, OwnerCommonPlan& plan) 
   plan.threads = threads;
   const auto kernel =
       flash_attn_owner_f16<DKQ, DV, Columns, Group, Softcap, false, false, Bounded, true>;
-  auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     static_cast<int>(plan.shared_bytes));
+  static device::PerDeviceMaxSmem smem_cache;
+  auto status = smem_cache.Ensure(device, kernel, static_cast<int>(plan.shared_bytes));
   if (status == cudaSuccess)
     status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&plan.blocks_per_sm, kernel, threads,
                                                            plan.shared_bytes);

@@ -37,6 +37,7 @@
 #include "kernels/decode/nvfp4_w4a8.h"
 #include "kernels/decode/nvfp4_w4a8_fp4.h"
 #include "kernels/decode/templates.cuh"
+#include "kernels/device/cuda_smem_cache.cuh"
 
 namespace llmp::kernels::decode {
 namespace {
@@ -822,8 +823,8 @@ Status LaunchOne(const KernelArgs& a, cudaStream_t s) {
   if constexpr (Staged) {
     shared = StagedBytes(a.w.k, Regions);
     if (shared > (48U << 10U)) {
-      const cudaError_t e = cudaFuncSetAttribute(
-          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared));
+      static device::PerDeviceMaxSmem smem_cache;
+      const cudaError_t e = smem_cache.EnsureCurrentDevice(kernel, static_cast<int>(shared));
       if (e != cudaSuccess)
         return std::unexpected(std::format("nvfp4 w4a8: shared bytes: {}", cudaGetErrorString(e)));
     }

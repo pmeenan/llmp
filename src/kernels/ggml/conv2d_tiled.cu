@@ -12,6 +12,7 @@
 #include "common.cuh"
 #include "cpy.cuh"
 #include "im2col.cuh"
+#include "kernels/device/cuda_smem_cache.cuh"
 #include "kernels/ggml/conv2d_tiled.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/ggml_support.h"
@@ -495,10 +496,11 @@ std::expected<std::uint64_t, KernelFailure> PlanConv2dTiledF32(const LaunchConte
       if (auto checked = CheckTile(tile); !checked) return std::unexpected(checked.error());
     }
   }
-  if (may_use_implicit &&
-      cudaFuncSetAttribute(Conv3x3ImplicitF32Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           kConv3x3Smem) != cudaSuccess) {
-    return Rejected("tiled convolution shared memory limit");
+  if (may_use_implicit) {
+    static device::PerDeviceMaxSmem smem_cache;
+    if (smem_cache.EnsureCurrentDevice(Conv3x3ImplicitF32Kernel, kConv3x3Smem) != cudaSuccess) {
+      return Rejected("tiled convolution shared memory limit");
+    }
   }
   return plan->scratch;
 }

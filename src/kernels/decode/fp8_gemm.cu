@@ -36,6 +36,7 @@
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 #include "cutlass/util/packed_stride.hpp"
 #include "kernels/decode/fp8_gemm.h"
+#include "kernels/device/cuda_smem_cache.cuh"
 
 namespace llmp::kernels::decode::fp8 {
 
@@ -324,14 +325,25 @@ std::size_t WorkspaceOf(const Gemm& g, const Device& dev) {
 template <class C>
 int RunOf(const Gemm& g, const Device& dev, cudaStream_t stream) {
   using G = typename C::Gemm;
+  using GemmKernel = typename G::GemmKernel;
   const auto arguments = ArgumentsOf<C>(g, dev);
-  G op;
-  cutlass::Status status = op.can_implement(arguments);
+  cutlass::Status status = G::can_implement(arguments);
   if (status != cutlass::Status::kSuccess) return static_cast<int>(status) + 1;
-  // initialize() may queue workspace setup and run() queues the kernel;
-  // either failing leaves queued work undetermined, so it is negative.
-  status = op.initialize(arguments, g.workspace, stream);
-  if (status == cutlass::Status::kSuccess) status = op.run(stream);
+  // initialize_workspace() may queue workspace setup and run() queues the
+  // kernel; either failing leaves queued work undetermined, so it is negative.
+  status = GemmKernel::initialize_workspace(arguments, g.workspace, stream, nullptr);
+  if (status == cutlass::Status::kSuccess) {
+    auto params = GemmKernel::to_underlying_arguments(arguments, g.workspace);
+    constexpr int kSmemSize = GemmKernel::SharedStorageSize;
+    if constexpr (kSmemSize >= (48 << 10)) {
+      static device::PerDeviceMaxSmem smem_cache;
+      if (smem_cache.Ensure(dev.id, cutlass::device_kernel<GemmKernel>, kSmemSize) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -(static_cast<int>(cutlass::Status::kErrorInternal) + 1);
+      }
+    }
+    status = G::run(params, stream);
+  }
   return status == cutlass::Status::kSuccess ? 0 : -(static_cast<int>(status) + 1);
 }
 
