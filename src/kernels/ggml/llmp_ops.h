@@ -1428,7 +1428,8 @@ std::expected<void, KernelFailure> RunGatedDeltaNetRect(LaunchContext& launch, g
 // store the extents (experts, experts used, tokens, n, k and offsets) in
 // the nodes' parameters, and the checks hold every operand to them.
 ggml_tensor* MoeRoute(ggml_context* context, ggml_tensor* ids, std::int64_t experts);
-ggml_tensor* MoeQuantize(ggml_context* context, ggml_tensor* x, ggml_tensor* route);
+ggml_tensor* MoeQuantize(ggml_context* context, ggml_tensor* x, ggml_tensor* route,
+                         std::int64_t ffn = 0);
 ggml_tensor* MoeGemm(ggml_context* context, ggml_tensor* a, ggml_tensor* route,
                      ggml_tensor* weights, std::int64_t n, std::uint64_t codes_offset,
                      std::uint64_t scales_offset, ggml_tensor* weight_scales = nullptr);

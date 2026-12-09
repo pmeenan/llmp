@@ -1222,12 +1222,13 @@ ggml_tensor* MoeRoute(ggml_context* context, ggml_tensor* ids, std::int64_t expe
       {r.experts, r.used, r.tokens});
 }
 
-ggml_tensor* MoeQuantize(ggml_context* context, ggml_tensor* x, ggml_tensor* route) {
+ggml_tensor* MoeQuantize(ggml_context* context, ggml_tensor* x, ggml_tensor* route,
+                         std::int64_t ffn) {
   const RouteExtents r = ExtentsOf(route);
   const std::int64_t k = x->ne[0];
   return WithInts(Custom(context, GGML_TYPE_I8, {QuantBytes(r, k), 1, 1, 1}, {x, route},
                          kTagMoeQuantize.data()),
-                  {r.experts, r.used, r.tokens, k});
+                  {r.experts, r.used, r.tokens, k, ffn});
 }
 
 ggml_tensor* MoeGemm(ggml_context* context, ggml_tensor* a, ggml_tensor* route,

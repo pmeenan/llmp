@@ -24,6 +24,7 @@
 #include <cstdint>
 
 #include "common.cuh"
+#include "kernels/ggml/moe_cutlass.h"
 #include "kernels/ggml/nvfp4_grouped_mma.cuh"
 
 namespace llmp::kernels::ggml::moe {
@@ -624,9 +625,10 @@ struct GluStageLayout {
 };
 
 template <bool kGated, int kBM>
-__launch_bounds__(kThreads, 2) __global__
+__launch_bounds__(kThreads, kBM >= 64 ? 1 : 2) __global__
     void Nvfp4GroupedGemmGluQuantKernel(
         const std::int32_t* __restrict__ total_m_tiles_ptr, const MTileDesc* __restrict__ worklist,
+        const std::int32_t* __restrict__ offsets, const std::int32_t* __restrict__ out_sf_rows,
         const std::int32_t* __restrict__ token, const std::int32_t* __restrict__ position, int used,
         const std::uint8_t* __restrict__ a_codes, const std::uint32_t* __restrict__ a_scales_u32,
         const float* __restrict__ in_row_scales, const std::uint8_t* __restrict__ weights,
@@ -641,7 +643,7 @@ __launch_bounds__(kThreads, 2) __global__
   constexpr int kBNHalf = Layout::kBNHalf;  // 64 (gated) or 128 (relu2)
   constexpr int kStages = 2;
   constexpr int kWarpsN = 4;
-  constexpr int kMSub = kBM / 16;          // 1 (BM=16) or 2 (BM=32)
+  constexpr int kMSub = kBM / 16;          // 1 (BM=16), 2 (BM=32), or 4 (BM=64)
   constexpr int kNSub = kGated ? 1 : 2;    // 1 m16 gate + 1 m16 up, or 2 m16 up
 
   extern __shared__ std::uint8_t smem_raw[];
@@ -814,10 +816,12 @@ __launch_bounds__(kThreads, 2) __global__
           }
         }
 
-        // Activation codes: kBM x 8 uint4 (128 for BM=16, 256 for BM=32).
-        if (tid < kBM * kBKU4) {
-          const int r = tid >> 3;
-          const int c = tid & 7;
+        // Activation codes: kBM x 8 uint4 (128 for BM=16, 256 for BM=32, 512 for BM=64).
+        constexpr int kAU4 = kBM * kBKU4;
+#pragma unroll
+        for (int idx = tid; idx < kAU4; idx += kThreads) {
+          const int r = idx >> 3;
+          const int c = idx & 7;
           const int c_swiz = c ^ (r & 7);
           std::uint8_t* const dst_s = smem_ac + (r * kBKBytes) + (c_swiz * 16);
           if (r < row_count && (c * 16) < valid_k_bytes) {
@@ -832,18 +836,20 @@ __launch_bounds__(kThreads, 2) __global__
           }
         }
 
-        // Linear activation scales: kBM x 4 uint32_t (64 for BM=16, 128 for BM=32).
-        if (tid < kBM * kKSteps) {
-          const int r = tid >> 2;
-          const int s = tid & 3;
+        // Linear activation scales: kBM x 4 uint32_t (64 for BM=16, 128 for BM=32, 256 for BM=64).
+        constexpr int kAScales = kBM * kKSteps;
+#pragma unroll
+        for (int idx = tid; idx < kAScales; idx += kThreads) {
+          const int r = idx >> 2;
+          const int s = idx & 3;
           if (r < row_count && s < valid_k_steps) {
             const std::uint32_t* const src_g =
                 a_scales_u32 +
                 (static_cast<std::uint64_t>(row_start + r) * static_cast<std::uint64_t>(k_atoms)) +
                 k_step0 + s;
-            CpAsyncCa4(&smem_as[tid], src_g);
+            CpAsyncCa4(&smem_as[idx], src_g);
           } else {
-            CpAsyncCa4Zero(&smem_as[tid], a_scales_u32);
+            CpAsyncCa4Zero(&smem_as[idx], a_scales_u32);
           }
         }
 
@@ -1008,12 +1014,18 @@ __launch_bounds__(kThreads, 2) __global__
     }
 
     // All n_tiles done for this M-tile: quantize each valid row directly into
-    // linear out_codes [slots, ffn/2], linear out_scales [slots, ffn/16], out_row_scales [slots].
+    // out_codes [slots, ffn/2], out_scales (linear [slots, ffn/16] or CUTLASS
+    // swizzled when out_sf_rows != nullptr), and out_row_scales [slots].
     if (tid < row_count) {
       out_row_scales[row_start + tid] = s_amax[tid] / (6.0f * 448.0f);
     }
     const int blocks_per_row = ffn / kSub;
     const int total_blocks = row_count * blocks_per_row;
+    const int e_start = out_sf_rows != nullptr ? offsets[e] : 0;
+    const int e_end = out_sf_rows != nullptr ? offsets[e + 1] : 0;
+    const std::uint64_t sf_base =
+        out_sf_rows != nullptr ? static_cast<std::uint64_t>(out_sf_rows[e]) : 0ULL;
+    const std::uint64_t blocks_u = static_cast<std::uint64_t>(blocks_per_row);
     for (int idx = tid; idx < total_blocks; idx += kThreads) {
       const int r = idx / blocks_per_row;
       const int b = idx % blocks_per_row;
@@ -1034,13 +1046,33 @@ __launch_bounds__(kThreads, 2) __global__
       const int out_row = row_start + r;
       *reinterpret_cast<uint2*>(out_codes +
                                 (static_cast<std::int64_t>(out_row) * (ffn / 2)) + (b * 8)) = codes;
-      out_scales[(static_cast<std::int64_t>(out_row) * blocks_per_row) + b] = scale;
+      if (out_sf_rows != nullptr) {
+        const auto sf_row = sf_base + static_cast<std::uint64_t>(out_row - e_start);
+        out_scales[SfOffset(sf_row, static_cast<std::uint64_t>(b), blocks_u)] = scale;
+      } else {
+        out_scales[(static_cast<std::int64_t>(out_row) * blocks_per_row) + b] = scale;
+      }
+    }
+    // Zero CUTLASS 128-row scale-atom padding on the last M-tile of each expert
+    // so downstream RunGroupedGemm never reads stale bytes (zero cudaMemsetAsync).
+    if (out_sf_rows != nullptr && (row_start + row_count) == e_end) {
+      const int m_e = e_end - e_start;
+      const int padded_m_e = out_sf_rows[e + 1] - out_sf_rows[e];
+      const int total_pad_blocks = (padded_m_e - m_e) * blocks_per_row;
+      for (int idx = tid; idx < total_pad_blocks; idx += kThreads) {
+        const int pr = idx / blocks_per_row;
+        const int pb = idx % blocks_per_row;
+        const auto sf_row = sf_base + static_cast<std::uint64_t>(m_e + pr);
+        out_scales[SfOffset(sf_row, static_cast<std::uint64_t>(pb), blocks_u)] = 0;
+      }
     }
     __syncthreads();
   }
 #else
   (void)total_m_tiles_ptr;
   (void)worklist;
+  (void)offsets;
+  (void)out_sf_rows;
   (void)token;
   (void)position;
   (void)used;
@@ -1109,6 +1141,22 @@ bool ActiveDeviceIsBlackwell() {
   return major >= 12;
 }
 
+int SelectGluQuantBm(int groups, int slots, int force_bm) {
+  if (force_bm == 16 || force_bm == 32 || force_bm == 64) {
+    return force_bm;
+  }
+  const int avg_m = groups > 0 ? ((slots + groups - 1) / groups) : 16;
+  // Measured GB10 crossover: BM=16 wins <=48, BM=32 wins 49..128 (2 CTAs/SM),
+  // BM=64 wins >128 (1 CTA/SM, halves weight-read traffic).
+  if (avg_m > 128) {
+    return 64;
+  }
+  if (avg_m > 48) {
+    return 32;
+  }
+  return 16;
+}
+
 }  // namespace
 
 bool Nvfp4GroupedMmaAvailable() { return ActiveDeviceIsBlackwell(); }
@@ -1119,15 +1167,18 @@ std::size_t Nvfp4GroupedGemmScratch(int groups, int slots) {
   return 256U + Round256(static_cast<std::size_t>(max_m_tiles) * sizeof(MTileDesc));
 }
 
-std::size_t Nvfp4GroupedGemmGluQuantScratch(int groups, int slots, int ffn, int sms) {
-  const int avg_m = groups > 0 ? ((slots + groups - 1) / groups) : 16;
-  const int bm = avg_m > 48 ? 32 : 16;
-  const int max_m_tiles = MaxMTiles(groups, slots, bm);
+std::size_t Nvfp4GroupedGemmGluQuantScratch(int groups, int slots, int ffn, int sms, int force_bm) {
+  (void)force_bm;
+  // Size worklist for the smallest BM (16) and y_tile for max(BM=32, BM=64) so
+  // scratch is strictly monotonic in slots and covers any auto/forced BM.
+  const int max_m_tiles_16 = MaxMTiles(groups, slots, 16);
   const std::size_t worklist_bytes =
-      256U + Round256(static_cast<std::size_t>(max_m_tiles) * sizeof(MTileDesc));
-  const int grid_x = std::min(max_m_tiles, std::max(1, sms * 2));
-  const std::size_t y_bytes = Round256(static_cast<std::size_t>(grid_x) *
-                                       static_cast<std::size_t>(bm) *
+      256U + Round256(static_cast<std::size_t>(max_m_tiles_16) * sizeof(MTileDesc));
+  const std::size_t y_rows_32 =
+      static_cast<std::size_t>(std::min(MaxMTiles(groups, slots, 32), std::max(1, sms * 2))) * 32U;
+  const std::size_t y_rows_64 =
+      static_cast<std::size_t>(std::min(MaxMTiles(groups, slots, 64), std::max(1, sms))) * 64U;
+  const std::size_t y_bytes = Round256(std::max(y_rows_32, y_rows_64) *
                                        static_cast<std::size_t>(std::max(1, ffn)) * sizeof(float));
   return worklist_bytes + y_bytes;
 }
@@ -1217,8 +1268,7 @@ int RunNvfp4GroupedGemmGluQuant(const Nvfp4GroupedGemmGluQuant& gemm, int sms, v
   }
 
   auto* const cuda_stream = static_cast<cudaStream_t>(stream);
-  const int avg_m = (gemm.slots + gemm.groups - 1) / gemm.groups;
-  const int bm = avg_m > 48 ? 32 : 16;
+  const int bm = SelectGluQuantBm(gemm.groups, gemm.slots, gemm.force_bm);
   auto* const base = static_cast<std::uint8_t*>(gemm.scratch);
   auto* const total_m_tiles = reinterpret_cast<std::int32_t*>(base);
   auto* const worklist = reinterpret_cast<MTileDesc*>(base + 256);
@@ -1233,7 +1283,7 @@ int RunNvfp4GroupedGemmGluQuant(const Nvfp4GroupedGemmGluQuant& gemm, int sms, v
     return -1;
   }
 
-  const int grid_x = std::min(max_m_tiles, std::max(1, sms * 2));
+  const int grid_x = std::min(max_m_tiles, std::max(1, sms * (bm >= 64 ? 1 : 2)));
   auto launch_glu = [&]<bool kG, int kB>() -> int {
     constexpr std::size_t kSmem = 2U * GluStageLayout<kG, kB>::kStageBytes;
     if constexpr (kSmem > 48U * 1024U) {
@@ -1245,8 +1295,8 @@ int RunNvfp4GroupedGemmGluQuant(const Nvfp4GroupedGemmGluQuant& gemm, int sms, v
     }
     Nvfp4GroupedGemmGluQuantKernel<kG, kB>
         <<<static_cast<unsigned>(grid_x), kThreads, kSmem, cuda_stream>>>(
-            total_m_tiles, worklist, gemm.token, gemm.position, gemm.used,
-            static_cast<const std::uint8_t*>(gemm.a),
+            total_m_tiles, worklist, gemm.offsets, gemm.out_sf_rows, gemm.token, gemm.position,
+            gemm.used, static_cast<const std::uint8_t*>(gemm.a),
             static_cast<const std::uint32_t*>(gemm.a_scales), gemm.in_row_scales,
             static_cast<const std::uint8_t*>(gemm.weights), gemm.expert_stride, gemm.codes_offset,
             gemm.scales_offset, static_cast<const std::uint8_t*>(gemm.b_scales),
@@ -1258,8 +1308,14 @@ int RunNvfp4GroupedGemmGluQuant(const Nvfp4GroupedGemmGluQuant& gemm, int sms, v
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
   };
   if (gated) {
+    if (bm == 64) {
+      return launch_glu.template operator()<true, 64>();
+    }
     return bm == 32 ? launch_glu.template operator()<true, 32>()
                     : launch_glu.template operator()<true, 16>();
+  }
+  if (bm == 64) {
+    return launch_glu.template operator()<false, 64>();
   }
   return bm == 32 ? launch_glu.template operator()<false, 32>()
                   : launch_glu.template operator()<false, 16>();

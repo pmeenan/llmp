@@ -18023,16 +18023,30 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
       {"relu2_f704_k320", moe::Nvfp4GluKind::kRelu2, 704, 320, 0.0f, 0.0f, false},
       {"relu2_f704_k320_weighted", moe::Nvfp4GluKind::kRelu2, 704, 320, 0.0f, 0.0f, true},
   };
-  const std::vector<int> m_counts_small = {0, 1, 3, 7, 16, 17, 0, 33};
-  const std::vector<int> m_counts_big = {0, 65, 97, 33};  // avg_m = 49 > 48 -> exercises kBM=32
+  struct MConfig {
+    const char* label;
+    std::vector<int> m_counts;
+    bool swizzled_out;
+  };
+  const std::vector<MConfig> m_configs = {
+      {"bm16", {0, 1, 3, 7, 16, 17, 0, 33}, false},
+      {"bm32", {0, 65, 97, 33}, false},                        // avg_m = 49 > 48 -> kBM=32 linear
+      {"bm32_swiz", {0, 65, 97, 33}, true},                    // avg_m = 49 > 48 -> kBM=32 swizzled
+      {"bm64_lin", {0, 65, 257, 193, 0, 255}, false},          // avg_m = 129 > 128 -> kBM=64 linear
+      {"bm64_swiz", {0, 64, 128, 257, 195, 0, 255}, true},     // avg_m = 129 > 128 -> kBM=64 swizzled
+  };
   std::mt19937 rng(20261203U);
-  for (const bool big_m : {false, true}) {
-    const std::vector<int>& m_counts = big_m ? m_counts_big : m_counts_small;
+  for (const MConfig& mc : m_configs) {
+    const std::vector<int>& m_counts = mc.m_counts;
+    const bool is_bm16 = std::string_view(mc.label) == "bm16";
     const int groups = static_cast<int>(m_counts.size());
     std::vector<std::int32_t> offsets(static_cast<std::size_t>(groups + 1), 0);
+    std::vector<std::int32_t> sf_rows(static_cast<std::size_t>(groups + 1), 0);
     for (int e = 0; e < groups; ++e) {
-      offsets[static_cast<std::size_t>(e + 1)] =
-          offsets[static_cast<std::size_t>(e)] + m_counts[static_cast<std::size_t>(e)];
+      const int m_e = m_counts[static_cast<std::size_t>(e)];
+      offsets[static_cast<std::size_t>(e + 1)] = offsets[static_cast<std::size_t>(e)] + m_e;
+      sf_rows[static_cast<std::size_t>(e + 1)] =
+          sf_rows[static_cast<std::size_t>(e)] + ((m_e + 127) / 128 * 128);
     }
     const int slots = offsets.back();
     constexpr int kUsed = 4;
@@ -18043,7 +18057,7 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
     std::vector<float> row_slot_weight(static_cast<std::size_t>(slots), 1.0f);
     for (int r = 0; r < slots; ++r) {
       // Non-trivial bijection between sorted rows and (token, slot) pairs.
-      // gcd(23, 77) = 1 and gcd(23, 195) = 1, so this is a bijection for both sizes.
+      // gcd(23, 77) = 1, gcd(23, 195) = 1, gcd(23, 770) = 1, gcd(23, 899) = 1.
       const int perm = (r * 23 + 7) % slots;
       const int t = perm / kUsed;
       const int j = perm % kUsed;
@@ -18055,8 +18069,8 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
     }
 
     for (const GluCase& tc : cases) {
-      if (big_m && tc.weighted) continue;  // weighted already covered across all 4 kinds in small_m
-      SCOPED_TRACE(std::string(tc.name) + (big_m ? "_bm32" : "_bm16"));
+      if (!is_bm16 && tc.weighted) continue;  // weighted already covered across all 4 kinds in bm16
+      SCOPED_TRACE(std::string(tc.name) + "_" + mc.label);
     const bool gated = tc.kind != moe::Nvfp4GluKind::kRelu2;
     const int n_rows = gated ? (2 * tc.ffn) : tc.ffn;
     const std::size_t k_blocks = static_cast<std::size_t>(tc.k / 16);
@@ -18094,11 +18108,13 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
 
     const std::size_t out_code_bytes =
         static_cast<std::size_t>(slots) * static_cast<std::size_t>(tc.ffn / 2);
-    const std::size_t out_scale_bytes = static_cast<std::size_t>(slots) * f_blocks;
+    const std::size_t out_scale_bytes =
+        static_cast<std::size_t>(mc.swizzled_out ? sf_rows.back() : slots) * f_blocks;
     const std::size_t scratch_bytes =
         moe::Nvfp4GroupedGemmGluQuantScratch(groups, slots, tc.ffn, sms);
 
     std::int32_t* d_offsets = nullptr;
+    std::int32_t* d_sf_rows = nullptr;
     std::int32_t* d_token = nullptr;
     std::int32_t* d_position = nullptr;
     float* d_slot_weights = nullptr;
@@ -18113,6 +18129,9 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
     float* d_ors = nullptr;
     std::uint8_t* d_scratch = nullptr;
     ASSERT_EQ(cudaMalloc(&d_offsets, offsets.size() * sizeof(std::int32_t)), cudaSuccess);
+    if (mc.swizzled_out) {
+      ASSERT_EQ(cudaMalloc(&d_sf_rows, sf_rows.size() * sizeof(std::int32_t)), cudaSuccess);
+    }
     if (tc.weighted) {
       ASSERT_EQ(cudaMalloc(&d_token, token_of_row.size() * sizeof(std::int32_t)), cudaSuccess);
       ASSERT_EQ(cudaMalloc(&d_position, position_of_slot.size() * sizeof(std::int32_t)),
@@ -18132,6 +18151,13 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
     ASSERT_EQ(cudaMemcpy(d_offsets, offsets.data(), offsets.size() * sizeof(std::int32_t),
                          cudaMemcpyHostToDevice),
               cudaSuccess);
+    if (mc.swizzled_out) {
+      ASSERT_EQ(cudaMemcpy(d_sf_rows, sf_rows.data(), sf_rows.size() * sizeof(std::int32_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      // Pre-fill with non-zero sentinel to verify kernel zeroes padded scale rows.
+      ASSERT_EQ(cudaMemset(d_os, 0xA5, out_scale_bytes), cudaSuccess);
+    }
     if (tc.weighted) {
       ASSERT_EQ(cudaMemcpy(d_token, token_of_row.data(),
                            token_of_row.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice),
@@ -18180,6 +18206,7 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
         .glu_kind = tc.kind,
         .out_codes = d_oc,
         .out_scales = d_os,
+        .out_sf_rows = d_sf_rows,
         .out_row_scales = d_ors,
         .scratch = d_scratch};
     ASSERT_EQ(moe::RunNvfp4GroupedGemmGluQuant(args, sms, nullptr), 0);
@@ -18263,14 +18290,30 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
               oc_h[(static_cast<std::size_t>(r) * static_cast<std::size_t>(tc.ffn / 2)) +
                    static_cast<std::size_t>(col / 2)];
           const std::uint8_t onib = (col & 1) == 0 ? (ob & 0xFU) : (ob >> 4U);
-          const double got =
-              DecodeE2m1(onib) *
-              DecodeUe4m3(os_h[(static_cast<std::size_t>(r) * f_blocks) +
-                               static_cast<std::size_t>(col / 16)]) *
-              rs;
+          const std::uint8_t oscale =
+              mc.swizzled_out
+                  ? os_h[moe::SfOffset(
+                        static_cast<std::uint64_t>(sf_rows[static_cast<std::size_t>(e)] + (r - r0)),
+                        static_cast<std::uint64_t>(col / 16), f_blocks)]
+                  : os_h[(static_cast<std::size_t>(r) * f_blocks) +
+                         static_cast<std::size_t>(col / 16)];
+          const double got = DecodeE2m1(onib) * DecodeUe4m3(oscale) * rs;
           const double diff = got - want;
           err_sq += diff * diff;
           ref_sq += want * want;
+        }
+      }
+      if (mc.swizzled_out) {
+        const int m_e = r1 - r0;
+        const int padded_m_e =
+            sf_rows[static_cast<std::size_t>(e + 1)] - sf_rows[static_cast<std::size_t>(e)];
+        for (int pr = m_e; pr < padded_m_e; ++pr) {
+          for (std::size_t b = 0; b < f_blocks; ++b) {
+            const std::uint8_t pad_byte = os_h[moe::SfOffset(
+                static_cast<std::uint64_t>(sf_rows[static_cast<std::size_t>(e)] + pr), b,
+                f_blocks)];
+            ASSERT_EQ(pad_byte, 0U) << "non-zero padded scale byte at e=" << e << " pr=" << pr;
+          }
         }
       }
     }
@@ -18278,6 +18321,7 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
     EXPECT_LT(nmse, 0.02) << tc.name << " NMSE=" << nmse;
 
     cudaFree(d_offsets);
+    cudaFree(d_sf_rows);
     cudaFree(d_token);
     cudaFree(d_position);
     cudaFree(d_slot_weights);
@@ -18464,11 +18508,12 @@ TEST_F(GgmlExtOpsTest, DISABLED_Nvfp4GroupedMmaFusedGluCrossoverBench) {
     moe::Nvfp4GluKind kind;
   };
   const std::vector<Shape> shapes = {
+      {"qwen4_gu_E256_F512_K2048", 256, 512, 2048, moe::Nvfp4GluKind::kSwiGlu},
       {"qwen38_gu_E512_F640_K2560", 512, 640, 2560, moe::Nvfp4GluKind::kSwiGlu},
       {"gemma4_gu_E128_F704_K2816", 128, 704, 2816, moe::Nvfp4GluKind::kGeGluTanh},
       {"nemotron_up_E128_F1856_K2688", 128, 1856, 2688, moe::Nvfp4GluKind::kRelu2},
   };
-  const std::vector<int> avg_ms = {16, 32, 48, 64, 96, 128, 160, 192, 256};
+  const std::vector<int> avg_ms = {32, 48, 64, 96, 128, 160, 192, 256};
 
   for (const Shape& sh : shapes) {
     const bool gated = sh.kind != moe::Nvfp4GluKind::kRelu2;
@@ -18493,7 +18538,7 @@ TEST_F(GgmlExtOpsTest, DISABLED_Nvfp4GroupedMmaFusedGluCrossoverBench) {
               cudaSuccess);
 
     std::cout << "\n=== FUSED GLU+QUANT: " << sh.name << " ===\n";
-    std::cout << "avg_m | cutlass_gemm_us | mma_gemm_us | fused_glu_us | cut/fused | mma/fused\n";
+    std::cout << "avg_m | cut_gemm_us | bm32_lin_us | bm64_lin_us | bm64_swz_us | cut/bm64swz\n";
 
     for (const int avg_m : avg_ms) {
       const int slots = sh.groups * avg_m;
@@ -18511,11 +18556,12 @@ TEST_F(GgmlExtOpsTest, DISABLED_Nvfp4GroupedMmaFusedGluCrossoverBench) {
           static_cast<std::size_t>(slots) * static_cast<std::size_t>(n_rows) * 2U;
       const std::size_t oc_bytes =
           static_cast<std::size_t>(slots) * static_cast<std::size_t>(sh.ffn / 2);
-      const std::size_t os_bytes = static_cast<std::size_t>(slots) * f_blocks;
+      const std::size_t os_bytes = static_cast<std::size_t>(sf_rows.back()) * f_blocks;
       const std::size_t cut_scratch = moe::GroupedGemmScratch(sh.groups, sms);
-      const std::size_t mma_scratch = moe::Nvfp4GroupedGemmScratch(sh.groups, slots);
-      const std::size_t fused_scratch =
-          moe::Nvfp4GroupedGemmGluQuantScratch(sh.groups, slots, sh.ffn, sms);
+      const std::size_t fused_scratch_32 =
+          moe::Nvfp4GroupedGemmGluQuantScratch(sh.groups, slots, sh.ffn, sms, 32);
+      const std::size_t fused_scratch_64 =
+          moe::Nvfp4GroupedGemmGluQuantScratch(sh.groups, slots, sh.ffn, sms, 64);
 
       std::int32_t* d_offsets = nullptr;
       std::int32_t* d_sf_rows = nullptr;
@@ -18536,7 +18582,7 @@ TEST_F(GgmlExtOpsTest, DISABLED_Nvfp4GroupedMmaFusedGluCrossoverBench) {
       ASSERT_EQ(cudaMalloc(&d_oc, oc_bytes), cudaSuccess);
       ASSERT_EQ(cudaMalloc(&d_os, os_bytes), cudaSuccess);
       ASSERT_EQ(cudaMalloc(&d_ors, static_cast<std::size_t>(slots) * sizeof(float)), cudaSuccess);
-      ASSERT_EQ(cudaMalloc(&d_scratch, std::max({cut_scratch, mma_scratch, fused_scratch})),
+      ASSERT_EQ(cudaMalloc(&d_scratch, std::max({cut_scratch, fused_scratch_32, fused_scratch_64})),
                 cudaSuccess);
       ASSERT_EQ(cudaMemcpy(d_offsets, offsets.data(), offsets.size() * sizeof(std::int32_t),
                            cudaMemcpyHostToDevice),
@@ -18584,49 +18630,39 @@ TEST_F(GgmlExtOpsTest, DISABLED_Nvfp4GroupedMmaFusedGluCrossoverBench) {
         ASSERT_EQ(moe::RunGroupedGemm(cut_args, sms, nullptr), 0);
       });
 
-      const moe::Nvfp4GroupedGemm mma_args{
-          .groups = sh.groups,
-          .slots = slots,
-          .n = n_rows,
-          .k = sh.k,
-          .offsets = d_offsets,
-          .a = d_a,
-          .a_scales = d_as,
-          .weights = d_w,
-          .expert_stride = w_stride,
-          .codes_offset = 0,
-          .scales_offset = static_cast<std::uint64_t>(w_codes_per_e),
-          .d = d_out,
-          .out_dtype = moe::Nvfp4OutputDtype::kBf16,
-          .scratch = d_scratch};
-      const double mma_us = bench([&] { ASSERT_EQ(moe::RunNvfp4GroupedGemm(mma_args, sms, nullptr), 0); });
+      auto bench_fused = [&](int force_bm, const std::int32_t* out_sf) {
+        const moe::Nvfp4GroupedGemmGluQuant fused_args{
+            .groups = sh.groups,
+            .slots = slots,
+            .ffn = sh.ffn,
+            .k = sh.k,
+            .offsets = d_offsets,
+            .a = d_a,
+            .a_scales = d_as,
+            .in_row_scales = d_in_rs,
+            .weights = d_w,
+            .expert_stride = w_stride,
+            .codes_offset = 0,
+            .scales_offset = static_cast<std::uint64_t>(w_codes_per_e),
+            .gate_scale = gated ? d_gs : nullptr,
+            .up_scale = d_us,
+            .glu_kind = sh.kind,
+            .out_codes = d_oc,
+            .out_scales = d_os,
+            .out_sf_rows = out_sf,
+            .out_row_scales = d_ors,
+            .scratch = d_scratch,
+            .force_bm = force_bm};
+        return bench([&] { ASSERT_EQ(moe::RunNvfp4GroupedGemmGluQuant(fused_args, sms, nullptr), 0); });
+      };
 
-      const moe::Nvfp4GroupedGemmGluQuant fused_args{
-          .groups = sh.groups,
-          .slots = slots,
-          .ffn = sh.ffn,
-          .k = sh.k,
-          .offsets = d_offsets,
-          .a = d_a,
-          .a_scales = d_as,
-          .in_row_scales = d_in_rs,
-          .weights = d_w,
-          .expert_stride = w_stride,
-          .codes_offset = 0,
-          .scales_offset = static_cast<std::uint64_t>(w_codes_per_e),
-          .gate_scale = gated ? d_gs : nullptr,
-          .up_scale = d_us,
-          .glu_kind = sh.kind,
-          .out_codes = d_oc,
-          .out_scales = d_os,
-          .out_row_scales = d_ors,
-          .scratch = d_scratch};
-      const double fused_us =
-          bench([&] { ASSERT_EQ(moe::RunNvfp4GroupedGemmGluQuant(fused_args, sms, nullptr), 0); });
+      const double bm32_us = bench_fused(32, nullptr);
+      const double bm64_lin_us = bench_fused(64, nullptr);
+      const double bm64_swz_us = bench_fused(64, d_sf_rows);
 
-      std::cout << std::format("{:5d} | {:15.1f} | {:11.1f} | {:12.1f} | {:8.3f}x | {:8.3f}x\n",
-                               avg_m, cut_us, mma_us, fused_us, cut_us / fused_us,
-                               mma_us / fused_us);
+      std::cout << std::format("{:5d} | {:11.1f} | {:11.1f} | {:11.1f} | {:11.1f} | {:10.3f}x\n",
+                               avg_m, cut_us, bm32_us, bm64_lin_us, bm64_swz_us,
+                               cut_us / bm64_swz_us);
 
       cudaEventDestroy(ev0);
       cudaEventDestroy(ev1);

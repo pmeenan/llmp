@@ -10735,7 +10735,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
           inner = {act, down};
         } else {
           ggml_tensor* route = MoeRoute(c_, src(3), e);
-          ggml_tensor* a1 = MoeQuantize(c_, src(2), route);
+          ggml_tensor* a1 = MoeQuantize(c_, src(2), route, f);
           ggml_tensor* d1 = MoeGemm(c_, a1, route, up_codes, f, 0, 0, up_scales);
           ggml_tensor* a2 = MoeGluQuantize(c_, d1, a1, route, src(8), src(8), slot_weights, 0.0f,
                                            0.0f, MoeGluKind::kRelu2);
@@ -10768,7 +10768,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
           inner = {act, down};
         } else {
           ggml_tensor* route = MoeRoute(c_, src(3), e);
-          ggml_tensor* a1 = MoeQuantize(c_, src(2), route);
+          ggml_tensor* a1 = MoeQuantize(c_, src(2), route, f);
           ggml_tensor* d1 = MoeGemm(c_, a1, route, experts, 2 * f,
                                     moe::ExpertLayout::gate_up_codes(), layout.gate_up_scales());
           ggml_tensor* a2 = MoeGluQuantize(c_, d1, a1, route, src(7), src(8), slot_weights,
@@ -12656,7 +12656,7 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
       add(down);
     } else {
       ggml_tensor* route = MoeRoute(c, ids, e);
-      ggml_tensor* a1 = MoeQuantize(c, x, route);
+      ggml_tensor* a1 = MoeQuantize(c, x, route, f);
       ggml_tensor* d1 = p.ungated_relu2
                             ? MoeGemm(c, a1, route, experts, f, 0, 0, experts)
                             : MoeGemm(c, a1, route, experts, 2 * f,

@@ -1600,4 +1600,132 @@ TEST_F(Qwen38MoeTest, FusedNvfp4GroupedMmaGluQuantEndToEnd) {
   }
 }
 
+// End-to-end verification of decoupled fused BM=64 gate+up+GLU+quant (writing
+// CUTLASS-swizzled a2 scales) feeding CUTLASS RunGroupedGemm for down_proj at
+// avg_m > 96 (with empty experts and M not a multiple of 64).
+TEST_F(Qwen38MoeTest, FusedNvfp4GroupedMmaGluQuantBm64DecoupledEndToEnd) {
+  int major = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  if (major < 12 || !moe::GroupedGemmAvailable()) {
+    GTEST_SKIP() << "NVFP4 grouped MMA requires Blackwell sm_121a";
+  }
+  constexpr std::int64_t kE = 32;
+  constexpr std::int64_t kT = 1088;  // slots = 4352, avg_m = 136 > 128 -> BM=64 + CUTLASS down
+  constexpr std::int64_t kU = 4;
+  const moe::ExpertLayout layout{.ffn = kFfn, .width = kWidth};
+  const std::uint64_t stride = (layout.bytes() + 15ULL) & ~15ULL;
+
+  std::vector<Weights> gate_w;
+  std::vector<Weights> up_w;
+  std::vector<Weights> down_w;
+  std::vector<std::uint8_t> slab(static_cast<std::size_t>(stride * kE), 0);
+  std::vector<float> gs_h(kE), us_h(kE), ds_h(kE);
+  for (std::int64_t e = 0; e < kE; ++e) {
+    gate_w.push_back(Random(1200 + (3 * e), kFfn, kWidth));
+    up_w.push_back(Random(1201 + (3 * e), kFfn, kWidth));
+    down_w.push_back(Random(1202 + (3 * e), kWidth, kFfn));
+    gs_h[U(e)] = 0.08f + (0.002f * static_cast<float>(e));
+    us_h[U(e)] = 0.09f - (0.001f * static_cast<float>(e));
+    ds_h[U(e)] = 0.11f + (0.001f * static_cast<float>(e % 7));
+    std::uint8_t* dst = slab.data() + (stride * U(e));
+    auto pack = [&](const Weights& w, std::uint64_t codes_off, std::uint64_t scales_off,
+                    std::int64_t row_base) {
+      std::memcpy(dst + codes_off + U(row_base * (w.k / 2)), w.codes.data(), w.codes.size());
+      const auto k_blocks = static_cast<std::uint64_t>(w.k / 16);
+      for (std::int64_t r = 0; r < w.n; ++r) {
+        for (std::uint64_t b = 0; b < k_blocks; ++b) {
+          dst[scales_off + moe::SfOffset(static_cast<std::uint64_t>(row_base + r), b, k_blocks)] =
+              w.scales[U((r * (w.k / 16)) + static_cast<std::int64_t>(b))];
+        }
+      }
+    };
+    pack(gate_w.back(), moe::ExpertLayout::gate_up_codes(), layout.gate_up_scales(), 0);
+    pack(up_w.back(), moe::ExpertLayout::gate_up_codes(), layout.gate_up_scales(), kFfn);
+    pack(down_w.back(), layout.down_codes(), layout.down_scales(), 0);
+  }
+
+  const std::vector<float> x_h = Normal(1250, U(kT * kWidth), 0.35f);
+  std::vector<std::int32_t> routes(U(kT * kU));
+  std::vector<float> w_h(U(kT * kU));
+  // Skewed routing: leave experts 0 and 15 empty, give others non-multiple-of-64 counts.
+  for (std::int64_t t = 0; t < kT; ++t) {
+    for (std::int64_t j = 0; j < kU; ++j) {
+      std::int64_t e = ((t * 5) + (j * 7) + 1) % (kE - 2);
+      if (e >= 0) e += 1;
+      if (e >= 15) e += 1;
+      routes[U((t * kU) + j)] = static_cast<std::int32_t>(e);
+      w_h[U((t * kU) + j)] = 0.25f + (0.15f * static_cast<float>((t + j) % 4));
+    }
+  }
+
+  ggml_tensor* experts =
+      Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(stride), kE), slab);
+  ggml_tensor* x = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, kT), x_h);
+  ggml_tensor* ids = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kU, kT), routes);
+  ggml_tensor* slot_w = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kU, kT), w_h);
+  ggml_tensor* gs = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kE), gs_h);
+  ggml_tensor* us = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kE), us_h);
+  ggml_tensor* ds = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kE), ds_h);
+
+  ggml_tensor* route = kg::MoeRoute(c(), ids, kE);
+  ggml_tensor* a1 = kg::MoeQuantize(c(), x, route, kFfn);
+  ggml_tensor* d1 = kg::MoeGemm(c(), a1, route, experts, 2 * kFfn,
+                                moe::ExpertLayout::gate_up_codes(), layout.gate_up_scales());
+  ggml_tensor* a2 = kg::MoeGluQuantize(c(), d1, a1, route, gs, us, nullptr);
+  ggml_tensor* d2 =
+      kg::MoeGemm(c(), a2, route, experts, kWidth, layout.down_codes(), layout.down_scales());
+  ggml_tensor* out = kg::MoeCombineSorted(c(), d2, a2, route, ds, slot_w, nullptr, nullptr);
+
+  // Pre-bind d1 with sentinel to verify fused BM=64 gate+up skips writing d1.
+  const std::vector<std::uint8_t> sentinel(ggml_nbytes(d1), 0xA5U);
+  TensorArena::Bind(d1, Allocate(ggml_nbytes(d1)));
+  ASSERT_EQ(cudaMemcpy(d1->data, sentinel.data(), sentinel.size(), cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  Run({out});
+
+  const auto d1_after = Download<std::uint8_t>(d1);
+  EXPECT_EQ(d1_after, sentinel) << "d1 should not be written when fused BM=64 GLU+quant is active";
+
+  const auto got = Download(out);
+  EXPECT_TRUE(std::ranges::all_of(got, [](float v) { return std::isfinite(v); }));
+  double err_sq = 0.0;
+  double ref_sq = 0.0;
+  for (std::int64_t t = 0; t < kT; t += 41) {
+    std::vector<double> xt(U(kWidth));
+    for (std::int64_t i = 0; i < kWidth; ++i) xt[U(i)] = x_h[U((t * kWidth) + i)];
+    std::vector<double> ref_t(U(kWidth), 0.0);
+    for (std::int64_t j = 0; j < kU; ++j) {
+      const std::int64_t e = routes[U((t * kU) + j)];
+      const double w = w_h[U((t * kU) + j)];
+      std::vector<double> act(U(kFfn));
+      for (std::int64_t f = 0; f < kFfn; ++f) {
+        double gv = 0.0;
+        double uv = 0.0;
+        for (std::int64_t i = 0; i < kWidth; ++i) {
+          gv += gate_w[U(e)].At(f, i) * xt[U(i)];
+          uv += up_w[U(e)].At(f, i) * xt[U(i)];
+        }
+        gv *= static_cast<double>(gs_h[U(e)]);
+        uv *= static_cast<double>(us_h[U(e)]);
+        act[U(f)] = (gv / (1.0 + std::exp(-gv))) * uv;
+      }
+      for (std::int64_t o = 0; o < kWidth; ++o) {
+        double sum = 0.0;
+        for (std::int64_t f = 0; f < kFfn; ++f) {
+          sum += down_w[U(e)].At(o, f) * act[U(f)];
+        }
+        ref_t[U(o)] += sum * static_cast<double>(ds_h[U(e)]) * w;
+      }
+    }
+    for (std::int64_t o = 0; o < kWidth; ++o) {
+      const double diff = static_cast<double>(got[U((t * kWidth) + o)]) - ref_t[U(o)];
+      err_sq += diff * diff;
+      ref_sq += ref_t[U(o)] * ref_t[U(o)];
+    }
+  }
+  const double nmse = ref_sq > 0.0 ? (err_sq / ref_sq) : err_sq;
+  EXPECT_LT(nmse, 3e-2) << "BM=64 decoupled NMSE=" << nmse;
+}
+
 }  // namespace
