@@ -8053,6 +8053,41 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       }
       return off;
     };
+    const auto range_in = [&](const ggml_tensor* t,
+                              const std::vector<std::pair<TensorId, std::uint64_t>>& offsets)
+        -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
+      if (t == nullptr) return std::nullopt;
+      const ggml_tensor* r = storage(t);
+      std::uint64_t extra_off = view_offset_from_root(t);
+      std::optional<TensorId> tid;
+      if (auto it = std::ranges::find_if(made_, [r](const ggml_tensor* m) { return m == r; });
+          it != made_.end()) {
+        tid = TensorId{static_cast<std::uint32_t>(it - made_.begin())};
+      } else if (auto pr = std::ranges::find_if(placed_root_,
+                                                [r](const auto& kv) { return kv.second == r; });
+                 pr != placed_root_.end()) {
+        tid = TensorId{pr->first};
+      } else if (auto in = std::ranges::find_if(inside_, [r](const auto& x) { return x.t == r; });
+                 in != inside_.end()) {
+        tid = in->root;
+        extra_off += in->offset;
+      }
+      if (!tid) return std::nullopt;
+      const auto off =
+          std::ranges::find_if(offsets, [id = *tid](const auto& p) { return p.first == id; });
+      if (off == offsets.end()) return std::nullopt;
+      return std::pair<std::uint64_t, std::uint64_t>{off->second + extra_off, ggml_nbytes(t)};
+    };
+    const auto overlaps_planned = [&](const ggml_tensor* x, const ggml_tensor* y) -> bool {
+      if (x == nullptr || y == nullptr) return false;
+      const auto check = [&](const std::vector<std::pair<TensorId, std::uint64_t>>& offsets) {
+        const auto rx = range_in(x, offsets);
+        const auto ry = range_in(y, offsets);
+        if (!rx || !ry) return storage(x) == storage(y);
+        return rx->first < ry->first + ry->second && ry->first < rx->first + rx->second;
+      };
+      return check(plan_.placement.offsets) || check(placement_.offsets);
+    };
     std::vector<bool> in_region(gp.steps.size(), false);
     for (const planner::Region& r : plan_.regions) {
       if (r.first > r.last || r.last >= plan_.steps.size()) continue;
@@ -8137,7 +8172,54 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       }
       std::vector<const ggml_tensor*> cnodes(corridor_nodes.begin(), corridor_nodes.end());
       if (!CheckHcCorridorTiled(cnodes, bf16_in, bf16_out)) continue;
+      const ggml_tensor* combine = has_combine ? st0.nodes[0] : nullptr;
       const ggml_tensor* prep = has_combine ? st0.nodes[1] : st0.nodes[0];
+      std::array<const ggml_tensor*, 5> corridor_outputs{};
+      std::size_t n_corridor_outputs = 0;
+      corridor_outputs[n_corridor_outputs++] = prep;
+      corridor_outputs[n_corridor_outputs++] = mm_down;
+      corridor_outputs[n_corridor_outputs++] = hc_lo;
+      const ggml_tensor* w_down = mm_down->src[0];
+      const ggml_tensor* w_up = nullptr;
+      if (tail_steps == 3) {
+        w_up = st3.nodes[0]->src[0];
+        corridor_outputs[n_corridor_outputs++] = st3.nodes[0];
+      } else {
+        w_up = mm_up->src[0];
+        corridor_outputs[n_corridor_outputs++] = mm_up;
+        corridor_outputs[n_corridor_outputs++] = gp.steps[si + 4].nodes[0];
+      }
+      bool corridor_overlaps = false;
+      for (std::size_t oi = 0; !corridor_overlaps && oi < n_corridor_outputs; ++oi) {
+        for (std::size_t oj = oi + 1; oj < n_corridor_outputs; ++oj) {
+          if (overlaps_planned(corridor_outputs[oi], corridor_outputs[oj])) {
+            corridor_overlaps = true;
+            break;
+          }
+        }
+        if (corridor_overlaps) break;
+        if (overlaps_planned(corridor_outputs[oi], w_down) ||
+            overlaps_planned(corridor_outputs[oi], w_up)) {
+          corridor_overlaps = true;
+          break;
+        }
+        for (const ggml_tensor* s_node : prep->src) {
+          if (s_node != nullptr && overlaps_planned(corridor_outputs[oi], s_node)) {
+            corridor_overlaps = true;
+            break;
+          }
+        }
+        if (corridor_overlaps) break;
+        if (combine != nullptr) {
+          for (const ggml_tensor* s_node : combine->src) {
+            if (s_node != nullptr && overlaps_planned(corridor_outputs[oi], s_node)) {
+              corridor_overlaps = true;
+              break;
+            }
+          }
+        }
+      }
+      if (corridor_overlaps) continue;
       const HcPrepLayout layout{.width = prep->src[0]->ne[0],
                                 .hc = prep->src[0]->ne[1],
                                 .t = prep->src[0]->ne[2],
@@ -8189,12 +8271,22 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         }
       }
       if (escaped) continue;
-      gp.steps[si].implementation =
+      const std::string_view tiled_name =
           bf16_in ? (bf16_out ? kHcCorridorTiledBf16Name : kHcCorridorTiledBf16InName)
                   : (bf16_out ? kHcCorridorTiledBf16OutName : kHcCorridorTiledName);
+      const auto tiled_idx = registry_.Find(tiled_name);
+      const auto elided_idx = registry_.Find(kHcCorridorElidedName);
+      if (!tiled_idx || !elided_idx) continue;
+      gp.steps[si].operation = registry_.at(*tiled_idx).operation;
+      gp.steps[si].implementation = tiled_name;
       gp.steps[si].nodes = std::move(corridor_nodes);
       for (std::size_t k = 1; k <= tail_steps; ++k) {
+        gp.steps[si + k].operation = registry_.at(*elided_idx).operation;
         gp.steps[si + k].implementation = kHcCorridorElidedName;
+        auto& src_nodes = physical_steps_[physical_prefix + si + k].nodes;
+        auto& dst_nodes = physical_steps_[physical_prefix + si].nodes;
+        dst_nodes.insert(dst_nodes.end(), src_nodes.begin(), src_nodes.end());
+        src_nodes.clear();
       }
       si += tail_steps;
     }

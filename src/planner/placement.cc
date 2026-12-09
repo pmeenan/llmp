@@ -427,15 +427,11 @@ std::expected<Placement, std::string> PlaceActivations(
     // 8. MoeCombine | MoeExperts -> Add | HcCombine | HcPrep ->
     // llmp.moe_combine_{add,hc,hc_prep}, plus L2-tiled HC corridor
     // (HcPrep -> hc_down -> hc_lo -> MatMulHcFold | hc_up -> HcFold).
-    const auto is_view_op = [](ir::OpKey k) {
-      return k == ir::Primitive(ir::Op::kView) || k == ir::Primitive(ir::Op::kReshape) ||
-             k == ir::Primitive(ir::Op::kPermute);
-    };
     const auto next_real_same_lane = [&](std::size_t from,
                                          std::uint32_t l) -> std::optional<std::size_t> {
       for (std::size_t k = from + 1; k < steps.size(); ++k) {
         if (steps[k].lane != l || steps[k].nodes.size() != 1) return std::nullopt;
-        if (is_view_op(graph.node(steps[k].nodes[0]).key)) continue;
+        if (LaunchesNothing(graph.node(steps[k].nodes[0]).key)) continue;
         return k;
       }
       return std::nullopt;

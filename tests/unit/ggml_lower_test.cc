@@ -5499,4 +5499,259 @@ TEST(GgmlLowerTest, BlockMixDualRmsNormConcatFusesAndRefusesInvalidShapes) {
   }
 }
 
+TEST(GgmlLowerTest, HcCorridorTiledLowersAndBindsWithMoeCombineAndTailVariants) {
+  const auto registry = PlanningRegistry();
+  const pl::PlanOptions aligned_opts{
+      .written = &kg::WrittenBytes,
+      .within = &kg::WithinRoot,
+      .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
+  constexpr std::uint64_t kWidth = 64;
+  constexpr std::uint32_t kStreams = 4;
+  constexpr std::uint64_t kRank = 32;
+  constexpr std::uint64_t kRows = 32;
+  constexpr std::uint64_t kUsed = 2;
+
+  for (const bool fused_fold : {false, true}) {
+    const std::uint64_t width = fused_fold ? kWidth : 72;
+    const std::uint64_t hw = width * kStreams;
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto down_in =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, kUsed, kRows})));
+    const auto ids =
+        b.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({kUsed, kRows})));
+    const auto probs =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kUsed, kRows})));
+    const auto shared =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, kRows})));
+    const auto shared_gate =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({1, kRows})));
+    const auto streams_in = b.Input(
+        ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, kStreams, kRows})));
+    const auto norm_w =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({hw})));
+    const auto inject_w =
+        b.Input(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({hw, kStreams})));
+    const auto logits =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kStreams, kRows})));
+
+    std::vector<co::StepWeight> weights;
+    const ir::WeightRef down_ref{.component = 1, .role = 0};
+    const auto w_down =
+        b.Weight(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({hw, kRank})), down_ref);
+    weights.push_back(co::StepWeight{
+        .tensor = w_down, .ref = down_ref, .parts = {{"w_down", llmp::format::PartRole::kData}}});
+    const ir::WeightRef up_ref{.component = 1, .role = 1};
+    const auto w_up =
+        b.Weight(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({kRank, hw})), up_ref);
+    weights.push_back(co::StepWeight{
+        .tensor = w_up, .ref = up_ref, .parts = {{"w_up", llmp::format::PartRole::kData}}});
+
+    // Make MoE combine's `down` input a live activation whose natural lifetime ends at combine.
+    const auto down_act = b.Scale(down_in, 1.0f);
+    const auto combined =
+        b.Fused(ir::FusedKind::kMoeCombine,
+                std::array{down_act, ids, probs, shared, shared_gate}, {})[0];
+    const std::array prep_enc{llmp::format::Encoding::kBF16, llmp::format::Encoding::kF32,
+                              llmp::format::Encoding::kF32};
+    const auto prep_outs =
+        b.Fused(ir::FusedKind::kHcPrep,
+                std::array{streams_in, norm_w, inject_w, combined, logits},
+                ir::HcNormPostParams{.eps = 1e-6f, .streams = kStreams}, prep_enc);
+    const auto xn = prep_outs[0];
+    const auto mm_down = b.MatMul(w_down, xn);
+    const std::array half_enc{llmp::format::Encoding::kBF16};
+    const auto hc_lo =
+        b.Fused(ir::FusedKind::kScaledUnary, std::array{mm_down},
+                ir::ScaledUnaryParams{.scale = 1.0f, .fn = ir::UnaryFn::kSilu}, half_enc)[0];
+    ir::TensorId folded{};
+    if (fused_fold) {
+      folded = b.Fused(ir::FusedKind::kMatMulHcFold, std::array{w_up, hc_lo, xn},
+                       ir::HcFoldParams{.streams = kStreams})[0];
+    } else {
+      ir::TensorDesc up_req;
+      up_req.format.encoding = llmp::format::Encoding::kBF16;
+      up_req.format.layout = llmp::format::Layout::kDense;
+      const auto mm_up = b.Emit(ir::Primitive(ir::Op::kMatMul), {}, std::array{w_up, hc_lo},
+                                std::span(&up_req, 1))[0];
+      folded = b.Fused(ir::FusedKind::kHcFold, std::array{xn, mm_up},
+                       ir::HcFoldParams{.streams = kStreams})[0];
+    }
+    b.Output(prep_outs[1]);
+    b.Output(prep_outs[2]);
+    b.Output(folded);
+
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    co::StepGraph step{
+        .graph = std::move(*built), .inputs = {}, .weights = weights, .state = {}};
+    std::vector<ir::TensorId> staged;
+    for (const auto input : step.graph.inputs()) {
+      staged.push_back(input);
+      step.inputs.push_back({.tensor = input, .kind = co::InputKind::kFeatures});
+    }
+    const pl::StepShape shape{.segments = {{.rows = kRows, .outputs = kRows}}};
+    pl::PlanOptions opts = aligned_opts;
+    opts.staged = staged;
+    opts.shape = &shape;
+    const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), {}, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 30U;
+    addr.activation_alignment = 256;
+    addr.weight = [down_ref](const ir::WeightRef& ref, llmp::format::PartRole) -> std::uint64_t {
+      return ref == down_ref ? 0x60000000ULL : 0x61000000ULL;
+    };
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+    ASSERT_TRUE(lowered) << "fused_fold=" << fused_fold << ": " << lowered.error().detail;
+
+    const auto tiled_count = std::ranges::count_if(lowered->plan.steps, [](const auto& s) {
+      return s.implementation == kg::kHcCorridorTiledName ||
+             s.implementation == kg::kHcCorridorTiledBf16OutName ||
+             s.implementation == kg::kHcCorridorTiledBf16Name ||
+             s.implementation == kg::kHcCorridorTiledBf16InName;
+    });
+    const auto elided_count = std::ranges::count_if(lowered->plan.steps, [](const auto& s) {
+      return s.implementation == kg::kHcCorridorElidedName;
+    });
+    EXPECT_EQ(tiled_count, 1) << "fused_fold=" << fused_fold;
+    EXPECT_EQ(elided_count, fused_fold ? 3 : 4) << "fused_fold=" << fused_fold;
+    const auto tiled_it = std::ranges::find_if(lowered->plan.steps, [](const auto& s) {
+      return s.implementation == kg::kHcCorridorTiledName ||
+             s.implementation == kg::kHcCorridorTiledBf16OutName ||
+             s.implementation == kg::kHcCorridorTiledBf16Name ||
+             s.implementation == kg::kHcCorridorTiledBf16InName;
+    });
+    ASSERT_NE(tiled_it, lowered->plan.steps.end());
+    EXPECT_EQ(tiled_it->nodes.size(), fused_fold ? 5U : 6U) << "fused_fold=" << fused_fold;
+
+    const auto built_plan = ex::Plan::Build(registry, lowered->plan.Choices());
+    ASSERT_TRUE(built_plan) << "fused_fold=" << fused_fold << ": " << built_plan.error().detail
+                            << " at step " << built_plan.error().operation;
+    const auto resolved = ex::Resolve(registry, *built_plan);
+    ASSERT_TRUE(resolved) << "fused_fold=" << fused_fold << ": " << resolved.error().detail;
+  }
+}
+
+TEST(GgmlLowerTest, HcCorridorTiledSkipsOnOverlappingPlannerOffsets) {
+  const auto registry = PlanningRegistry();
+  const pl::PlanOptions aligned_opts{
+      .written = &kg::WrittenBytes,
+      .within = &kg::WithinRoot,
+      .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
+  constexpr std::uint64_t kWidth = 64;
+  constexpr std::uint32_t kStreams = 4;
+  constexpr std::uint64_t kHw = kWidth * kStreams;
+  constexpr std::uint64_t kRank = 32;
+  constexpr std::uint64_t kRows = 32;
+  constexpr std::uint64_t kUsed = 2;
+
+  ir::Builder b;
+  b.SetOwner(0);
+  const auto down_in =
+      b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kWidth, kUsed, kRows})));
+  const auto ids = b.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({kUsed, kRows})));
+  const auto probs =
+      b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kUsed, kRows})));
+  const auto shared =
+      b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kWidth, kRows})));
+  const auto shared_gate =
+      b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({1, kRows})));
+  const auto streams_in =
+      b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kWidth, kStreams, kRows})));
+  const auto norm_w = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kHw})));
+  const auto inject_w =
+      b.Input(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({kHw, kStreams})));
+  const auto logits =
+      b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kStreams, kRows})));
+
+  std::vector<co::StepWeight> weights;
+  const ir::WeightRef down_ref{.component = 1, .role = 0};
+  const auto w_down =
+      b.Weight(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({kHw, kRank})), down_ref);
+  weights.push_back(co::StepWeight{
+      .tensor = w_down, .ref = down_ref, .parts = {{"w_down", llmp::format::PartRole::kData}}});
+  const ir::WeightRef up_ref{.component = 1, .role = 1};
+  const auto w_up =
+      b.Weight(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({kRank, kHw})), up_ref);
+  weights.push_back(co::StepWeight{
+      .tensor = w_up, .ref = up_ref, .parts = {{"w_up", llmp::format::PartRole::kData}}});
+
+  const auto down_act = b.Scale(down_in, 1.0f);
+  const auto combined =
+      b.Fused(ir::FusedKind::kMoeCombine,
+              std::array{down_act, ids, probs, shared, shared_gate}, {})[0];
+  const std::array prep_enc{llmp::format::Encoding::kBF16, llmp::format::Encoding::kF32,
+                            llmp::format::Encoding::kF32};
+  const auto prep_outs =
+      b.Fused(ir::FusedKind::kHcPrep, std::array{streams_in, norm_w, inject_w, combined, logits},
+              ir::HcNormPostParams{.eps = 1e-6f, .streams = kStreams}, prep_enc);
+  const auto xn = prep_outs[0];
+  const auto mm_down = b.MatMul(w_down, xn);
+  const std::array half_enc{llmp::format::Encoding::kBF16};
+  const auto hc_lo =
+      b.Fused(ir::FusedKind::kScaledUnary, std::array{mm_down},
+              ir::ScaledUnaryParams{.scale = 1.0f, .fn = ir::UnaryFn::kSilu}, half_enc)[0];
+  const auto folded = b.Fused(ir::FusedKind::kMatMulHcFold, std::array{w_up, hc_lo, xn},
+                              ir::HcFoldParams{.streams = kStreams})[0];
+  b.Output(prep_outs[1]);
+  b.Output(prep_outs[2]);
+  b.Output(folded);
+
+  auto built = std::move(b).Finish();
+  ASSERT_TRUE(built);
+  co::StepGraph step{.graph = std::move(*built), .inputs = {}, .weights = weights, .state = {}};
+  std::vector<ir::TensorId> staged;
+  for (const auto input : step.graph.inputs()) {
+    staged.push_back(input);
+    step.inputs.push_back({.tensor = input, .kind = co::InputKind::kFeatures});
+  }
+  const pl::StepShape shape{.segments = {{.rows = kRows, .outputs = kRows}}};
+  pl::PlanOptions opts = aligned_opts;
+  opts.staged = staged;
+  opts.shape = &shape;
+  auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), {}, opts);
+  ASSERT_TRUE(plan) << plan.error().detail;
+
+  // Force an overlapping planner byte offset between MoE combine's `down_act` input and `mm_down`.
+  const auto down_tid = plan->tensors[down_act.v];
+  const auto mm_down_tid = plan->tensors[mm_down.v];
+  auto down_off = std::ranges::find_if(plan->placement.offsets,
+                                       [down_tid](const auto& p) { return p.first == down_tid; });
+  auto mm_off = std::ranges::find_if(plan->placement.offsets,
+                                     [mm_down_tid](const auto& p) { return p.first == mm_down_tid; });
+  ASSERT_NE(down_off, plan->placement.offsets.end());
+  ASSERT_NE(mm_off, plan->placement.offsets.end());
+  mm_off->second = down_off->second;
+
+  kn::Addresses addr{};
+  addr.activations = 0x10000000ULL;
+  addr.activation_bytes = 1ULL << 30U;
+  addr.activation_alignment = 256;
+  addr.weight = [down_ref](const ir::WeightRef& ref, llmp::format::PartRole) -> std::uint64_t {
+    return ref == down_ref ? 0x60000000ULL : 0x61000000ULL;
+  };
+  auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+  ASSERT_TRUE(lowered) << lowered.error().detail;
+
+  std::string step_summary;
+  for (const auto& s : lowered->plan.steps) {
+    step_summary += std::format("{}({}) ", s.implementation, s.nodes.size());
+  }
+  EXPECT_EQ(std::ranges::count_if(lowered->plan.steps,
+                                  [](const auto& s) {
+                                    return s.implementation == kg::kHcCorridorTiledName ||
+                                           s.implementation == kg::kHcCorridorTiledBf16OutName ||
+                                           s.implementation == kg::kHcCorridorTiledBf16Name ||
+                                           s.implementation == kg::kHcCorridorTiledBf16InName ||
+                                           s.implementation == kg::kHcCorridorElidedName;
+                                  }),
+            0)
+      << step_summary;
+  const auto built_plan = ex::Plan::Build(registry, lowered->plan.Choices());
+  ASSERT_TRUE(built_plan) << built_plan.error().detail;
+}
+
 }  // namespace
