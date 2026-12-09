@@ -274,7 +274,8 @@ int HcPrepInjectArity(const ggml_tensor* prep) {
   if (prep == nullptr || LlmpOpInt(prep, 4) != 1) return 0;
   const auto raw_kind = static_cast<HcInjectKind>(LlmpOpInt(prep, 6));
   const HcInjectKind kind = raw_kind == HcInjectKind::kNone ? HcInjectKind::kBf16 : raw_kind;
-  if (kind == HcInjectKind::kBf16 || kind == HcInjectKind::kF16) return 1;
+  if (kind == HcInjectKind::kBf16 || kind == HcInjectKind::kF16 || kind == HcInjectKind::kQ8_0)
+    return 1;
   if (kind == HcInjectKind::kAffine) {
     const auto flags = static_cast<std::int32_t>(LlmpOpInt(prep, 7));
     return (flags & (1 << 23)) != 0 ? 3 : 2;
@@ -520,17 +521,49 @@ std::expected<void, KernelFailure> CheckHcCorridorTiled(std::span<const ggml_ten
   };
   const ggml_tensor* mm_down = nodes[base];
   const ggml_tensor* hc_lo = nodes[base + 1];
-  if (auto checked = CheckGemmBf16(mm_down); !checked) return checked;
-  if (mm_down->type != GGML_TYPE_F32 || mm_down->src[0]->type != half_type ||
-      !is_xn_view(mm_down->src[1])) {
-    return detail::Rejected("llmp.hc.corridor.tiled hc_down must read HcPrep normed into F32");
+  std::array<const ggml_tensor*, 8> weight_tensors{};
+  std::size_t n_weights = 0;
+  const auto add_weight = [&](const ggml_tensor* wt) {
+    if (wt != nullptr && n_weights < weight_tensors.size()) {
+      weight_tensors[n_weights++] = wt;
+    }
+  };
+  std::int64_t rank = 0;
+  if (const auto meta = TryReadHcAffineWeightMeta(mm_down)) {
+    if (mm_down->type != GGML_TYPE_F32 || static_cast<std::int64_t>(meta->k) != hw ||
+        mm_down->ne[0] != static_cast<std::int64_t>(meta->n) || mm_down->ne[1] != t ||
+        mm_down->ne[2] != 1 || mm_down->ne[3] != 1 || !detail::Packed(mm_down) ||
+        !detail::Aligned(mm_down, 16) || !is_xn_view(mm_down->src[meta->x_src]) || mm_down->src[meta->codes_src] == nullptr ||
+        mm_down->src[meta->scales_src] == nullptr ||
+        (meta->has_bias != 0 && mm_down->src[meta->bias_src] == nullptr)) {
+      return detail::Rejected(
+          "llmp.hc.corridor.tiled affine hc_down must read HcPrep normed into F32");
+    }
+    rank = static_cast<std::int64_t>(meta->n);
+    add_weight(mm_down->src[meta->codes_src]);
+    add_weight(mm_down->src[meta->scales_src]);
+    if (meta->has_bias != 0) add_weight(mm_down->src[meta->bias_src]);
+  } else if (LlmpOpOf(mm_down) == LlmpOp::kGemmBf16Quant) {
+    if (auto checked = CheckGemmBf16Quant(mm_down); !checked) return checked;
+    if (mm_down->type != GGML_TYPE_F32 || !is_xn_view(mm_down->src[1])) {
+      return detail::Rejected(
+          "llmp.hc.corridor.tiled quantized hc_down must read HcPrep normed into F32");
+    }
+    rank = mm_down->src[0]->ne[1];
+    add_weight(mm_down->src[0]);
+  } else {
+    if (auto checked = CheckGemmBf16(mm_down); !checked) return checked;
+    if (mm_down->type != GGML_TYPE_F32 || mm_down->src[0]->type != half_type ||
+        !is_xn_view(mm_down->src[1])) {
+      return detail::Rejected("llmp.hc.corridor.tiled hc_down must read HcPrep normed into F32");
+    }
+    rank = mm_down->src[0]->ne[1];
+    add_weight(mm_down->src[0]);
   }
   if (auto checked = CheckHcLo(hc_lo); !checked) return checked;
   if (hc_lo->src[0] != mm_down || hc_lo->type != half_type) {
     return detail::Rejected("llmp.hc.corridor.tiled hc_lo must read hc_down into corridor half");
   }
-  const ggml_tensor* w_down = mm_down->src[0];
-  const ggml_tensor* w_up = nullptr;
   std::array<const ggml_tensor*, 5> outputs{};
   std::size_t n_outputs = 0;
   outputs[n_outputs++] = prep;
@@ -538,20 +571,52 @@ std::expected<void, KernelFailure> CheckHcCorridorTiled(std::span<const ggml_ten
   outputs[n_outputs++] = hc_lo;
   if (tail == 3) {
     const ggml_tensor* fold = nodes[base + 2];
-    if (auto checked = CheckGemmBf16HcFold(fold); !checked) return checked;
-    if (fold->src[0]->type != half_type || fold->src[1] != hc_lo || !is_xn_view(fold->src[2])) {
-      return detail::Rejected(
-          "llmp.hc.corridor.tiled fold must read hc_lo and HcPrep normed with matching half type");
+    if (fold->src[0] != nullptr && IsGgmlHalfDequantType(fold->src[0]->type)) {
+      if (auto checked = CheckGemmBf16QuantHcFold(fold); !checked) return checked;
+      if (fold->src[1] != hc_lo || !is_xn_view(fold->src[2])) {
+        return detail::Rejected(
+            "llmp.hc.corridor.tiled quantized fold must read hc_lo and HcPrep normed");
+      }
+    } else {
+      if (auto checked = CheckGemmBf16HcFold(fold); !checked) return checked;
+      if (fold->src[0]->type != half_type || fold->src[1] != hc_lo || !is_xn_view(fold->src[2])) {
+        return detail::Rejected(
+            "llmp.hc.corridor.tiled fold must read hc_lo and HcPrep normed with matching half type");
+      }
     }
-    w_up = fold->src[0];
+    add_weight(fold->src[0]);
     outputs[n_outputs++] = fold;
   } else {
     const ggml_tensor* mm_up = nodes[base + 2];
     const ggml_tensor* mix = nodes[base + 3];
-    if (auto checked = CheckGemmBf16(mm_up); !checked) return checked;
-    if (mm_up->src[0]->type != half_type || mm_up->type != half_type || mm_up->src[1] != hc_lo ||
-        mm_up->ne[0] != hw || mm_up->ne[1] != t) {
-      return detail::Rejected("llmp.hc.corridor.tiled hc_up must read hc_lo into [hw, t] half");
+    if (const auto meta = TryReadHcAffineWeightMeta(mm_up)) {
+      if (mm_up->type != half_type || static_cast<std::int64_t>(meta->k) != rank ||
+          static_cast<std::int64_t>(meta->n) != hw || mm_up->ne[0] != hw || mm_up->ne[1] != t ||
+          mm_up->ne[2] != 1 || mm_up->ne[3] != 1 || !detail::Packed(mm_up) ||
+          !detail::Aligned(mm_up, 16) || mm_up->src[meta->x_src] != hc_lo || mm_up->src[meta->codes_src] == nullptr ||
+          mm_up->src[meta->scales_src] == nullptr ||
+          (meta->has_bias != 0 && mm_up->src[meta->bias_src] == nullptr)) {
+        return detail::Rejected(
+            "llmp.hc.corridor.tiled affine hc_up must read hc_lo into [hw, t] half");
+      }
+      add_weight(mm_up->src[meta->codes_src]);
+      add_weight(mm_up->src[meta->scales_src]);
+      if (meta->has_bias != 0) add_weight(mm_up->src[meta->bias_src]);
+    } else if (LlmpOpOf(mm_up) == LlmpOp::kGemmBf16Quant) {
+      if (auto checked = CheckGemmBf16Quant(mm_up); !checked) return checked;
+      if (mm_up->type != half_type || mm_up->src[1] != hc_lo || mm_up->ne[0] != hw ||
+          mm_up->ne[1] != t) {
+        return detail::Rejected(
+            "llmp.hc.corridor.tiled quantized hc_up must read hc_lo into [hw, t] half");
+      }
+      add_weight(mm_up->src[0]);
+    } else {
+      if (auto checked = CheckGemmBf16(mm_up); !checked) return checked;
+      if (mm_up->src[0]->type != half_type || mm_up->type != half_type || mm_up->src[1] != hc_lo ||
+          mm_up->ne[0] != hw || mm_up->ne[1] != t) {
+        return detail::Rejected("llmp.hc.corridor.tiled hc_up must read hc_lo into [hw, t] half");
+      }
+      add_weight(mm_up->src[0]);
     }
     if (auto checked = CheckHcMixBf16(mix); !checked) return checked;
     if (LlmpOpInt(mix, 0) != 4 || LlmpOpInt(mix, 3) != 0 || !is_xn_view(mix->src[0]) ||
@@ -560,21 +625,25 @@ std::expected<void, KernelFailure> CheckHcCorridorTiled(std::span<const ggml_ten
           "llmp.hc.corridor.tiled hc_mix must be 4-stream non-MXFP8 reading HcPrep normed and "
           "hc_up");
     }
-    w_up = mm_up->src[0];
     outputs[n_outputs++] = mm_up;
     outputs[n_outputs++] = mix;
   }
   // Every corridor output must be pairwise disjoint and disjoint from every
-  // input read across waves.
+  // input read across waves. Exception: in tail==4, mm_down (outputs[1]) is
+  // dead before mm_up (outputs[3]) is written within every wave, and neither is
+  // preserved across waves, so planner buffer reuse between mm_down and mm_up
+  // is safe.
   for (std::size_t i = 0; i < n_outputs; ++i) {
     for (std::size_t j = i + 1; j < n_outputs; ++j) {
+      if (tail == 4 && i == 1 && j == 3) continue;
       if (!detail::Disjoint(outputs[i], outputs[j], false)) {
         return detail::Rejected("llmp.hc.corridor.tiled outputs overlap each other");
       }
     }
-    if (!detail::Disjoint(outputs[i], w_down, false) ||
-        !detail::Disjoint(outputs[i], w_up, false)) {
-      return detail::Rejected("llmp.hc.corridor.tiled output overlaps HC projection weights");
+    for (std::size_t wi = 0; wi < n_weights; ++wi) {
+      if (!detail::Disjoint(outputs[i], weight_tensors[wi], false)) {
+        return detail::Rejected("llmp.hc.corridor.tiled output overlaps HC projection weights");
+      }
     }
     for (const ggml_tensor* s : prep->src) {
       if (s != nullptr && !detail::Disjoint(outputs[i], s, false)) {
@@ -590,6 +659,44 @@ std::expected<void, KernelFailure> CheckHcCorridorTiled(std::span<const ggml_ten
     }
   }
   return {};
+}
+
+std::expected<std::uint64_t, KernelFailure> PlanHcCorridorTiled(
+    std::span<const ggml_tensor* const> nodes, bool bf16_in, bool bf16_out) {
+  if (auto checked = CheckHcCorridorTiled(nodes, bf16_in, bf16_out); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const bool has_combine = LlmpOpOf(nodes[0]) != LlmpOp::kHcPrep;
+  const ggml_tensor* prep = has_combine ? nodes[1] : nodes[0];
+  const std::size_t base = has_combine ? 2 : 1;
+  const std::size_t tail = nodes.size() - base;
+  const ggml_tensor* mm_down = nodes[base];
+  const ggml_tensor* up_node = nodes[base + 2];
+  const auto align256 = [](std::uint64_t b) { return (b + 255U) & ~std::uint64_t{255}; };
+  const std::uint64_t hw =
+      static_cast<std::uint64_t>(prep->src[0]->ne[0]) * static_cast<std::uint64_t>(prep->src[0]->ne[1]);
+  std::uint64_t rank = 0;
+  std::uint64_t scratch = 0;
+  if (const auto meta = TryReadHcAffineWeightMeta(mm_down)) {
+    rank = meta->n;
+    scratch += align256(hw * rank * 2U);
+  } else if (LlmpOpOf(mm_down) == LlmpOp::kGemmBf16Quant) {
+    rank = static_cast<std::uint64_t>(mm_down->src[0]->ne[1]);
+    scratch += align256(hw * rank * 2U);
+  } else {
+    rank = static_cast<std::uint64_t>(mm_down->src[0]->ne[1]);
+  }
+  if (tail == 3) {
+    if (up_node->src[0] != nullptr && IsGgmlHalfDequantType(up_node->src[0]->type)) {
+      scratch += align256(rank * hw * 2U);
+    }
+  } else {
+    if (TryReadHcAffineWeightMeta(up_node).has_value() ||
+        LlmpOpOf(up_node) == LlmpOp::kGemmBf16Quant) {
+      scratch += align256(rank * hw * 2U);
+    }
+  }
+  return scratch;
 }
 
 }  // namespace llmp::kernels::ggml

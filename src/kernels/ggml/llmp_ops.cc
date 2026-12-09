@@ -111,6 +111,7 @@ constinit std::array kTagHcPrep = std::to_array("llmp.hc.prep");
 constinit std::array kTagHcLo = std::to_array("llmp.hc.lo");
 constinit std::array kTagHcMixBf16 = std::to_array("llmp.hc.mix_bf16");
 constinit std::array kTagGemmBf16HcFold = std::to_array("llmp.gemm.bf16.hc_fold");
+constinit std::array kTagGemmBf16Quant = std::to_array("llmp.gemm.bf16_q");
 constinit std::array kTagMoeRouter = std::to_array("llmp.moe.router");
 constinit std::array kTagGdnHistory = std::to_array("llmp.gdn.history");
 constinit std::array kTagQsaPrepStreaming = std::to_array("llmp.qsa.prep.streaming");
@@ -395,6 +396,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagHcLo.data(), LlmpOp::kHcLo},
       {kTagHcMixBf16.data(), LlmpOp::kHcMixBf16},
       {kTagGemmBf16HcFold.data(), LlmpOp::kGemmBf16HcFold},
+      {kTagGemmBf16Quant.data(), LlmpOp::kGemmBf16Quant},
       {kTagMxfp8Quantize.data(), LlmpOp::kMxfp8Quantize},
       {kTagMxfp8Swizzle.data(), LlmpOp::kMxfp8Swizzle},
       {kTagMxfp8Gemm.data(), LlmpOp::kMxfp8Gemm},
@@ -680,6 +682,71 @@ ggml_tensor* ToBf16(ggml_context* context, ggml_tensor* x) {
 
 ggml_tensor* GemmBf16(ggml_context* context, ggml_tensor* weights, ggml_tensor* x, ggml_type type) {
   return Custom(context, type, {weights->ne[1], x->ne[1], 1, 1}, {weights, x}, kTagGemmBf16.data());
+}
+
+ggml_tensor* GemmBf16Quant(ggml_context* context, ggml_tensor* weights, ggml_tensor* x,
+                           ggml_type type) {
+  return Custom(context, type, {weights->ne[1], x->ne[1], 1, 1}, {weights, x},
+                kTagGemmBf16Quant.data());
+}
+
+bool IsGgmlHalfDequantType(ggml_type type) {
+  switch (type) {
+    case GGML_TYPE_Q1_0:
+    case GGML_TYPE_Q2_0:
+    case GGML_TYPE_Q4_0:
+    case GGML_TYPE_Q4_1:
+    case GGML_TYPE_Q5_0:
+    case GGML_TYPE_Q5_1:
+    case GGML_TYPE_Q8_0:
+    case GGML_TYPE_Q2_K:
+    case GGML_TYPE_Q3_K:
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_K:
+    case GGML_TYPE_Q6_K:
+    case GGML_TYPE_IQ1_S:
+    case GGML_TYPE_IQ1_M:
+    case GGML_TYPE_IQ2_XXS:
+    case GGML_TYPE_IQ2_XS:
+    case GGML_TYPE_IQ2_S:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_IQ4_NL:
+    case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_MXFP4:
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::optional<HcAffineWeightMeta> TryReadHcAffineWeightMeta(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_CUSTOM) return std::nullopt;
+  HcAffineWeightMeta meta{};
+  std::memcpy(&meta, node->op_params, sizeof(meta));
+  if (meta.tag != kHcAffineWeightTag) return std::nullopt;
+  if (meta.k == 0 || meta.n == 0 || (meta.k % 16U) != 0 || meta.group < 16U ||
+      (meta.group % 16U) != 0 || (meta.k % meta.group) != 0) {
+    return std::nullopt;
+  }
+  const bool bits_ok = meta.bits == 2U || meta.bits == 3U || meta.bits == 4U ||
+                       meta.bits == 5U || meta.bits == 6U || meta.bits == 8U;
+  const bool scale_ok = meta.scale_elem >= 1U && meta.scale_elem <= 3U;
+  if (!bits_ok || !scale_ok || meta.codes_src >= GGML_MAX_SRC ||
+      meta.scales_src >= GGML_MAX_SRC || meta.x_src >= GGML_MAX_SRC ||
+      (meta.has_bias != 0 && meta.bias_src >= GGML_MAX_SRC)) {
+    return std::nullopt;
+  }
+  return meta;
+}
+
+void WriteHcAffineWeightMeta(ggml_tensor* node, const HcAffineWeightMeta& meta) {
+  std::memset(node->op_params, 0, sizeof(node->op_params));
+  std::memcpy(node->op_params, &meta, sizeof(meta));
+}
+
+void ClearHcAffineWeightMeta(ggml_tensor* node) {
+  std::memset(node->op_params, 0, sizeof(node->op_params));
 }
 
 ggml_tensor* GemvBf16(ggml_context* context, ggml_tensor* weights, ggml_tensor* x, ggml_type type) {
@@ -4867,6 +4934,47 @@ std::expected<void, KernelFailure> CheckGemmBf16(const ggml_tensor* node) {
   return CheckDense(node, {weights, x});
 }
 
+std::expected<void, KernelFailure> CheckGemmBf16Quant(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kGemmBf16Quant, 2); !checked) {
+    return checked;
+  }
+  const ggml_tensor* weights = node->src[0];
+  const ggml_tensor* x = node->src[1];
+  if (weights == nullptr || x == nullptr || !IsGgmlHalfDequantType(weights->type)) {
+    return Rejected("quantized BF16/F16 product requires supported block-quantized weights");
+  }
+  const std::int64_t k = weights->ne[0];
+  const std::int64_t n = weights->ne[1];
+  const std::int64_t t = x->ne[1];
+  const ggml_type half_type = x->type;
+  const bool half_ok =
+      (half_type == GGML_TYPE_BF16 &&
+       (node->type == GGML_TYPE_F32 || node->type == GGML_TYPE_BF16)) ||
+      (half_type == GGML_TYPE_F16 &&
+       (node->type == GGML_TYPE_F32 || node->type == GGML_TYPE_F16));
+  if (!half_ok || k <= 0 || n <= 0 || t <= 16 || !Shaped(weights, k, n, 1) ||
+      !Shaped(x, k, t, 1) || !Shaped(node, n, t, 1) || !ggml_is_contiguous(weights) ||
+      (k % ggml_blck_size(weights->type)) != 0) {
+    return Rejected(
+        "quantized BF16/F16 product requires contiguous 2D weights [k, n] and half x [k, t>16]");
+  }
+  if (std::cmp_greater(k, kInt32Max) || std::cmp_greater(n, kInt32Max) ||
+      std::cmp_greater(t, kInt32Max) || !Aligned(x, 16) || !Aligned(node, 16)) {
+    return Rejected("cuBLAS's int extents and 16-byte aligned activation/output operands");
+  }
+  return CheckDense(node, {weights, x});
+}
+
+std::expected<std::uint64_t, KernelFailure> PlanGemmBf16Quant(const ggml_tensor* node) {
+  if (auto checked = CheckGemmBf16Quant(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const std::uint64_t bytes =
+      static_cast<std::uint64_t>(node->src[0]->ne[0]) *
+      static_cast<std::uint64_t>(node->src[0]->ne[1]) * 2U;
+  return (bytes + 255U) & ~std::uint64_t{255};
+}
+
 std::expected<void, KernelFailure> CheckGemvBf16Vector(const ggml_tensor* node) {
   if (auto checked = CheckGemmBf16(node); !checked) return checked;
   if (!GemvBf16Wide(node) || !UsesGemvBf16Vector(node) || node->src[0]->op != GGML_OP_NONE ||
@@ -5148,7 +5256,9 @@ ggml_tensor* HcPrep(ggml_context* context, ggml_tensor* x, ggml_tensor* norm, gg
                     ggml_tensor* out, ggml_tensor* logits, float eps, bool xn_f16) {
   HcInjectSpec spec{};
   if (inject != nullptr) {
-    spec.kind = inject->type == GGML_TYPE_F16 ? HcInjectKind::kF16 : HcInjectKind::kBf16;
+    spec.kind = inject->type == GGML_TYPE_F16
+                    ? HcInjectKind::kF16
+                    : (inject->type == GGML_TYPE_Q8_0 ? HcInjectKind::kQ8_0 : HcInjectKind::kBf16);
     spec.codes = inject;
   }
   return HcPrepQuantized(context, x, norm, spec, out, logits, eps, xn_f16);
@@ -5173,7 +5283,8 @@ ggml_tensor* HcPrepQuantized(ggml_context* context, ggml_tensor* x, ggml_tensor*
   list[n++] = x;
   list[n++] = norm;
   std::int32_t affine_flags = 0;
-  if (inject.kind == HcInjectKind::kBf16 || inject.kind == HcInjectKind::kF16) {
+  if (inject.kind == HcInjectKind::kBf16 || inject.kind == HcInjectKind::kF16 ||
+      inject.kind == HcInjectKind::kQ8_0) {
     if (!inject.codes) return nullptr;
     list[n++] = inject.codes;
   } else if (inject.kind == HcInjectKind::kAffine) {
@@ -5263,7 +5374,7 @@ ggml_tensor* GemmBf16HcFold(ggml_context* context, ggml_tensor* w_up, ggml_tenso
   const std::int64_t width = w_up->ne[1] / hc;
   const std::int64_t t = lob->ne[1];
   const ggml_type out_type =
-      rounded ? (w_up->type == GGML_TYPE_F16 ? GGML_TYPE_F16 : GGML_TYPE_BF16) : GGML_TYPE_F32;
+      rounded ? (lob->type == GGML_TYPE_F16 ? GGML_TYPE_F16 : GGML_TYPE_BF16) : GGML_TYPE_F32;
   return WithInts(Custom(context, out_type, {width, t, 1, 1},
                          {w_up, lob, xn}, kTagGemmBf16HcFold.data()),
                   {hc, width, t, rounded ? 1 : 0});
@@ -5297,7 +5408,8 @@ std::expected<void, KernelFailure> CheckHcPrep(const ggml_tensor* node) {
   const std::int32_t affine_flags = static_cast<std::int32_t>(LlmpOpInt(node, 7));
   const bool affine_has_aux = (affine_flags & (1 << 23)) != 0;
   int inject_arity = 0;
-  if (inject_kind == HcInjectKind::kBf16 || inject_kind == HcInjectKind::kF16) {
+  if (inject_kind == HcInjectKind::kBf16 || inject_kind == HcInjectKind::kF16 ||
+      inject_kind == HcInjectKind::kQ8_0) {
     inject_arity = 1;
   } else if (inject_kind == HcInjectKind::kAffine) {
     inject_arity = affine_has_aux ? 3 : 2;
@@ -5336,6 +5448,12 @@ std::expected<void, KernelFailure> CheckHcPrep(const ggml_tensor* node) {
     if (inject->type != want || !Shaped(inject, wide, l.hc, 1) ||
         !Aligned(inject, vector ? 16 : 2))
       return Rejected("BF16/F16 injection matrix");
+    if (auto checked = CheckDense(node, {inject}); !checked) return checked;
+  } else if (inject_kind == HcInjectKind::kQ8_0) {
+    const ggml_tensor* inject = node->src[2];
+    if (inject->type != GGML_TYPE_Q8_0 || !Shaped(inject, wide, l.hc, 1) ||
+        !ggml_is_contiguous(inject) || (wide % 32) != 0)
+      return Rejected("Q8_0 injection matrix");
     if (auto checked = CheckDense(node, {inject}); !checked) return checked;
   } else if (inject_kind == HcInjectKind::kAffine) {
     const int bits = affine_flags & 0xFF;
@@ -5481,6 +5599,49 @@ std::expected<void, KernelFailure> CheckGemmBf16HcFold(const ggml_tensor* node) 
     return Rejected("packed BF16/F16/F32 output [W, T]");
   }
   return CheckDense(node, {w_up, lob, xn});
+}
+
+std::expected<void, KernelFailure> CheckGemmBf16QuantHcFold(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kGemmBf16HcFold, 3); !checked) {
+    return checked;
+  }
+  const ggml_tensor* w_up = node->src[0];
+  const ggml_tensor* lob = node->src[1];
+  const ggml_tensor* xn = node->src[2];
+  const std::int64_t hc = LlmpOpInt(node, 0);
+  const std::int64_t width = LlmpOpInt(node, 1);
+  const std::int64_t t = LlmpOpInt(node, 2);
+  const std::int64_t raw_rounded = LlmpOpInt(node, 3);
+  const bool rounded = raw_rounded == 1;
+  if (hc != 4 || width <= 0 || width % 32 != 0 || t <= 16 ||
+      (raw_rounded != 0 && !rounded) || w_up == nullptr || lob == nullptr || xn == nullptr ||
+      !IsGgmlHalfDequantType(w_up->type)) {
+    return Rejected("4-stream quantized hc_up + hc_fold requires t>16 and width%32==0");
+  }
+  const std::int64_t k = w_up->ne[0];
+  const std::int64_t n = width * hc;
+  const ggml_type half_type = lob->type;
+  if (k <= 0 || k % 32 != 0 || (k % ggml_blck_size(w_up->type)) != 0 ||
+      !Shaped(w_up, k, n, 1) || !ggml_is_contiguous(w_up) ||
+      (half_type != GGML_TYPE_BF16 && half_type != GGML_TYPE_F16) ||
+      !Rows(lob, half_type, k, t) || !Rows(xn, half_type, n, t)) {
+    return Rejected("quantized w_up [K, 4*W] and half lob/xn with K%32==0");
+  }
+  const ggml_type want_type = rounded ? half_type : GGML_TYPE_F32;
+  if (node->type != want_type || !Shaped(node, width, t, 1) || !Aligned(node, rounded ? 8 : 16)) {
+    return Rejected("packed BF16/F16/F32 output [W, T]");
+  }
+  return CheckDense(node, {w_up, lob, xn});
+}
+
+std::expected<std::uint64_t, KernelFailure> PlanGemmBf16QuantHcFold(const ggml_tensor* node) {
+  if (auto checked = CheckGemmBf16QuantHcFold(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const std::uint64_t bytes =
+      static_cast<std::uint64_t>(node->src[0]->ne[0]) *
+      static_cast<std::uint64_t>(node->src[0]->ne[1]) * 2U;
+  return (bytes + 255U) & ~std::uint64_t{255};
 }
 
 std::expected<void, KernelFailure> CheckGemvBf16HcLo(const ggml_tensor* mm,

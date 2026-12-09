@@ -340,6 +340,28 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {kNvfp4GemmName, &First<&PlanNvfp4Gemm>},
     {kQsaTopKName, &FirstNoLaunch<&PlanQsaTopK>},
     {kQsaAttnName, &FirstNoLaunch<&PlanQsaAttn>},
+    {kGemmBf16QuantName, &FirstNoLaunch<&PlanGemmBf16Quant>},
+    {kGemmBf16QuantHcFoldName, &FirstNoLaunch<&PlanGemmBf16QuantHcFold>},
+    {kHcCorridorTiledName,
+     [](const LaunchContext&, const PlanStep& step) -> Planned {
+       std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
+       return PlanHcCorridorTiled(cnodes, false, false);
+     }},
+    {kHcCorridorTiledBf16OutName,
+     [](const LaunchContext&, const PlanStep& step) -> Planned {
+       std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
+       return PlanHcCorridorTiled(cnodes, false, true);
+     }},
+    {kHcCorridorTiledBf16Name,
+     [](const LaunchContext&, const PlanStep& step) -> Planned {
+       std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
+       return PlanHcCorridorTiled(cnodes, true, true);
+     }},
+    {kHcCorridorTiledBf16InName,
+     [](const LaunchContext&, const PlanStep& step) -> Planned {
+       std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
+       return PlanHcCorridorTiled(cnodes, true, false);
+     }},
     {kDsv4HcaTokentileName, &First<&PlanDsv4HcaTokentile>},
     {kMulMatQPairDense,
      [](const LaunchContext& launch, const PlanStep& step) {

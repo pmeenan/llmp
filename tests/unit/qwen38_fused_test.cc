@@ -4016,4 +4016,262 @@ TEST_F(Qwen38FusedTest, HcDecodeRooflineSplitPrefetchAndFoldOddShapes) {
   }
 }
 
+TEST_F(Qwen38FusedTest, HcCorridorTiledQuantizedAndAffineMatchUnfused) {
+  constexpr std::int64_t kW = 512;
+  constexpr std::int64_t kStreams = 4;
+  constexpr std::int64_t kWide = kW * kStreams;
+  constexpr std::int64_t kRank = 64;
+  constexpr std::int64_t kT = 256;
+  constexpr float kNormEps = 1e-6f;
+  constexpr float kLoScale = 0.25f;
+
+  const auto to_bf16 = [](const std::vector<float>& v) {
+    std::vector<std::uint16_t> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) out[i] = ggml_fp32_to_bf16(v[i]).bits;
+    return out;
+  };
+  const auto from_bf16 = [](std::uint16_t bits) {
+    ggml_bf16_t b{};
+    b.bits = bits;
+    return ggml_bf16_to_fp32(b);
+  };
+
+  const auto norm_f = Normal(3301U, static_cast<std::size_t>(kWide), 0.3f, 1.0f);
+  const auto inject_f = Normal(3302U, static_cast<std::size_t>(kWide * kStreams), 0.05f);
+  const auto w_down_f = Normal(3303U, static_cast<std::size_t>(kWide * kRank), 0.05f);
+  const auto w_up_f = Normal(3304U, static_cast<std::size_t>(kRank * kWide), 0.05f);
+  const auto x_f = Normal(3305U, static_cast<std::size_t>(kWide * kT), 0.5f);
+  const auto out_f = Normal(3306U, static_cast<std::size_t>(kW * kT), 0.5f);
+  const auto lin_f = Normal(3307U, static_cast<std::size_t>(kStreams * kT), 0.5f);
+
+  ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kWide), norm_f);
+  ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kW, kStreams, kT), x_f);
+  ggml_tensor* out = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, kT), out_f);
+  ggml_tensor* lin = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kStreams, kT), lin_f);
+  ggml_tensor* inject =
+      Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kWide, kStreams), to_bf16(inject_f));
+
+  const kg::HcPrepLayout layout{
+      .width = kW, .hc = kStreams, .t = kT, .combine = true, .inject = true};
+  const auto make_xn_view = [&](ggml_tensor* prep) {
+    ggml_tensor* xn = ggml_view_2d(c(), prep, kWide, kT, static_cast<std::size_t>(kWide) * 2U,
+                                   layout.normed());
+    xn->type = GGML_TYPE_BF16;
+    xn->nb[0] = 2U;
+    xn->nb[1] = static_cast<std::size_t>(kWide) * 2U;
+    xn->nb[2] = xn->nb[1] * static_cast<std::size_t>(kT);
+    xn->nb[3] = xn->nb[2];
+    xn->data = static_cast<std::uint8_t*>(prep->data) + layout.normed();
+    return xn;
+  };
+
+  // Part 1: GGUF Q8_0 weights (both fused_fold=true and tail=4 inline-folded).
+  const auto quantize_q8_0 = [&](const std::vector<float>& src, std::int64_t k, std::int64_t n) {
+    std::vector<std::uint8_t> bytes(ggml_row_size(GGML_TYPE_Q8_0, k) * static_cast<std::size_t>(n));
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, src.data(), bytes.data(), 0, n, k, nullptr);
+    std::vector<float> deq(static_cast<std::size_t>(k * n));
+    ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(bytes.data(), deq.data(), k * n);
+    return std::pair{bytes, to_bf16(deq)};
+  };
+  const auto [q_down_bytes, q_down_bf16] = quantize_q8_0(w_down_f, kWide, kRank);
+  const auto [q_up_bytes, q_up_bf16] = quantize_q8_0(w_up_f, kRank, kWide);
+  ggml_tensor* w_down_q = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_Q8_0, kWide, kRank), q_down_bytes);
+  ggml_tensor* w_up_q = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_Q8_0, kRank, kWide), q_up_bytes);
+  ggml_tensor* w_down_ref = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kWide, kRank), q_down_bf16);
+  ggml_tensor* w_up_ref = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kRank, kWide), q_up_bf16);
+
+  for (const bool fused_fold : {true, false}) {
+    ggml_tensor* ref_prep = kg::HcPrep(c(), x, norm, inject, out, lin, kNormEps, false);
+    kg::TensorArena::Bind(ref_prep, Allocate(ggml_nbytes(ref_prep) + 256));
+    ggml_tensor* ref_xn = make_xn_view(ref_prep);
+    ggml_tensor* ref_down = kg::GemmBf16(c(), w_down_ref, ref_xn);
+    kg::TensorArena::Bind(ref_down, Allocate(ggml_nbytes(ref_down) + 256));
+    ggml_tensor* ref_lo = kg::ScaledSiluBf16(c(), ref_down, kLoScale, GGML_TYPE_BF16);
+    kg::TensorArena::Bind(ref_lo, Allocate(ggml_nbytes(ref_lo) + 256));
+    ggml_tensor* ref_fold = kg::GemmBf16HcFold(c(), w_up_ref, ref_lo, ref_xn, kStreams, false);
+    kg::TensorArena::Bind(ref_fold, Allocate(ggml_nbytes(ref_fold) + 256));
+
+    ASSERT_TRUE(kg::RunHcPrep(*launch_, ref_prep).has_value());
+    ASSERT_TRUE(kg::RunGemmBf16(*launch_, ref_down).has_value());
+    ASSERT_TRUE(kg::RunHcLo(*launch_, ref_lo).has_value());
+    ASSERT_TRUE(kg::RunGemmBf16HcFold(*launch_, ref_fold).has_value());
+
+    ggml_tensor* t_prep = kg::HcPrep(c(), x, norm, inject, out, lin, kNormEps, false);
+    kg::TensorArena::Bind(t_prep, Allocate(ggml_nbytes(t_prep) + 256));
+    ggml_tensor* t_xn = make_xn_view(t_prep);
+    ggml_tensor* t_down = kg::GemmBf16Quant(c(), w_down_q, t_xn);
+    kg::TensorArena::Bind(t_down, Allocate(ggml_nbytes(t_down) + 256));
+    ggml_tensor* t_lo = kg::ScaledSiluBf16(c(), t_down, kLoScale, GGML_TYPE_BF16);
+    kg::TensorArena::Bind(t_lo, Allocate(ggml_nbytes(t_lo) + 256));
+    ggml_tensor* t_out = nullptr;
+    if (fused_fold) {
+      ggml_tensor* t_fold = kg::GemmBf16HcFold(c(), w_up_q, t_lo, t_xn, kStreams, false);
+      kg::TensorArena::Bind(t_fold, Allocate(ggml_nbytes(t_fold) + 256));
+      std::array<ggml_tensor*, 4> tnodes{t_prep, t_down, t_lo, t_fold};
+      ASSERT_TRUE(kg::RunHcCorridorTiledEx(*launch_, tnodes, false, false).has_value());
+      t_out = t_fold;
+    } else {
+      ggml_tensor* t_up = kg::GemmBf16Quant(c(), w_up_q, t_lo, GGML_TYPE_BF16);
+      kg::TensorArena::Bind(t_up, Allocate(ggml_nbytes(t_up) + 256));
+      ggml_tensor* t_mix = kg::HcMixBf16(c(), t_xn, t_up, kStreams);
+      kg::TensorArena::Bind(t_mix, Allocate(ggml_nbytes(t_mix) + 256));
+      std::array<ggml_tensor*, 5> tnodes{t_prep, t_down, t_lo, t_up, t_mix};
+      ASSERT_TRUE(kg::RunHcCorridorTiledEx(*launch_, tnodes, false, false).has_value());
+      t_out = t_mix;
+    }
+    Finish();
+    const auto ref_y = Download<float>(ref_fold);
+    const auto tiled_y = Download<float>(t_out);
+    ASSERT_EQ(tiled_y.size(), ref_y.size());
+    for (std::size_t i = 0; i < ref_y.size(); ++i) {
+      EXPECT_NEAR(tiled_y[i], ref_y[i], 3e-3f) << "Q8_0 fused_fold=" << fused_fold << " i=" << i;
+    }
+  }
+
+  // Part 2: 8-bit and 4-bit Affine (bias mode, group=64, BF16 scales/biases) via
+  // HcAffineWeightMeta + RunHcCorridorTiledEx (inline-folded into Bf16GemmHcFoldKernel).
+  for (const std::uint8_t bits : {std::uint8_t{8}, std::uint8_t{4}}) {
+    constexpr std::uint32_t kGroup = 64;
+    const auto make_affine = [&](const std::vector<float>& src, std::uint32_t k, std::uint32_t n) {
+      const std::uint32_t groups = k / kGroup;
+      const std::uint32_t row_bytes = (k * bits) / 8U;
+      const std::uint32_t scale_row_bytes = groups * 2U;
+      std::vector<std::uint8_t> codes(static_cast<std::size_t>(n) * row_bytes, 0);
+      std::vector<std::uint16_t> scales(static_cast<std::size_t>(n) * groups, 0);
+      std::vector<std::uint16_t> biases(static_cast<std::size_t>(n) * groups, 0);
+      std::vector<std::uint16_t> deq_bf16(static_cast<std::size_t>(n) * k, 0);
+      const float qmax = static_cast<float>((1U << bits) - 1U);
+      for (std::uint32_t r = 0; r < n; ++r) {
+        for (std::uint32_t g = 0; g < groups; ++g) {
+          float lo = src[(r * k) + (g * kGroup)];
+          float hi = lo;
+          for (std::uint32_t j = 1; j < kGroup; ++j) {
+            const float v = src[(r * k) + (g * kGroup) + j];
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+          }
+          const float sf = (hi > lo) ? ((hi - lo) / qmax) : 1.0f;
+          const std::uint16_t sb = ggml_fp32_to_bf16(sf).bits;
+          const std::uint16_t bb = ggml_fp32_to_bf16(lo).bits;
+          scales[(r * groups) + g] = sb;
+          biases[(r * groups) + g] = bb;
+          const float s_eff = from_bf16(sb);
+          const float b_eff = from_bf16(bb);
+          for (std::uint32_t j = 0; j < kGroup; ++j) {
+            const float v = src[(r * k) + (g * kGroup) + j];
+            const std::uint32_t q =
+                static_cast<std::uint32_t>(std::clamp(std::round((v - b_eff) / s_eff), 0.0f, qmax));
+            const std::uint32_t col = (g * kGroup) + j;
+            if (bits == 8U) {
+              codes[(r * row_bytes) + col] = static_cast<std::uint8_t>(q);
+            } else {
+              auto& byte = codes[(r * row_bytes) + (col >> 1U)];
+              byte |= static_cast<std::uint8_t>((col & 1U) != 0U ? (q << 4U) : q);
+            }
+            deq_bf16[(r * k) + col] = ggml_fp32_to_bf16(std::fmaf(s_eff, static_cast<float>(q), b_eff)).bits;
+          }
+        }
+      }
+      struct AffinePack {
+        ggml_tensor* codes_t;
+        ggml_tensor* scales_t;
+        ggml_tensor* biases_t;
+        ggml_tensor* ref_bf16_t;
+        std::uint32_t row_bytes;
+        std::uint32_t scale_row_bytes;
+      };
+      return AffinePack{
+          .codes_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, row_bytes, n), codes),
+          .scales_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, scale_row_bytes, n), scales),
+          .biases_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, scale_row_bytes, n), biases),
+          .ref_bf16_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, k, n), deq_bf16),
+          .row_bytes = row_bytes,
+          .scale_row_bytes = scale_row_bytes,
+      };
+    };
+
+    const auto a_down = make_affine(w_down_f, static_cast<std::uint32_t>(kWide),
+                                    static_cast<std::uint32_t>(kRank));
+    const auto a_up = make_affine(w_up_f, static_cast<std::uint32_t>(kRank),
+                                  static_cast<std::uint32_t>(kWide));
+
+    ggml_tensor* ref_prep = kg::HcPrep(c(), x, norm, inject, out, lin, kNormEps, false);
+    kg::TensorArena::Bind(ref_prep, Allocate(ggml_nbytes(ref_prep) + 256));
+    ggml_tensor* ref_xn = make_xn_view(ref_prep);
+    ggml_tensor* ref_down = kg::GemmBf16(c(), a_down.ref_bf16_t, ref_xn);
+    kg::TensorArena::Bind(ref_down, Allocate(ggml_nbytes(ref_down) + 256));
+    ggml_tensor* ref_lo = kg::ScaledSiluBf16(c(), ref_down, kLoScale, GGML_TYPE_BF16);
+    kg::TensorArena::Bind(ref_lo, Allocate(ggml_nbytes(ref_lo) + 256));
+    ggml_tensor* ref_fold = kg::GemmBf16HcFold(c(), a_up.ref_bf16_t, ref_lo, ref_xn, kStreams, false);
+    kg::TensorArena::Bind(ref_fold, Allocate(ggml_nbytes(ref_fold) + 256));
+
+    ASSERT_TRUE(kg::RunHcPrep(*launch_, ref_prep).has_value());
+    ASSERT_TRUE(kg::RunGemmBf16(*launch_, ref_down).has_value());
+    ASSERT_TRUE(kg::RunHcLo(*launch_, ref_lo).has_value());
+    ASSERT_TRUE(kg::RunGemmBf16HcFold(*launch_, ref_fold).has_value());
+
+    ggml_tensor* t_prep = kg::HcPrep(c(), x, norm, inject, out, lin, kNormEps, false);
+    kg::TensorArena::Bind(t_prep, Allocate(ggml_nbytes(t_prep) + 256));
+    ggml_tensor* t_xn = make_xn_view(t_prep);
+    ggml_tensor* t_down = ggml_new_tensor_2d(c(), GGML_TYPE_F32, kRank, kT);
+    t_down->op = GGML_OP_CUSTOM;
+    t_down->src[0] = a_down.codes_t;
+    t_down->src[1] = a_down.scales_t;
+    t_down->src[2] = a_down.biases_t;
+    t_down->src[3] = t_xn;
+    kg::WriteHcAffineWeightMeta(t_down, {.tag = kg::kHcAffineWeightTag,
+                                         .k = static_cast<std::uint32_t>(kWide),
+                                         .n = static_cast<std::uint32_t>(kRank),
+                                         .bits = bits,
+                                         .scale_elem = 2U,
+                                         .zero_point = 0U,
+                                         .has_bias = 1U,
+                                         .group = kGroup,
+                                         .codes_src = 0U,
+                                         .scales_src = 1U,
+                                         .bias_src = 2U,
+                                         .x_src = 3U,
+                                         .row_bytes = a_down.row_bytes,
+                                         .scale_row_bytes = a_down.scale_row_bytes,
+                                         .bias_row_bytes = a_down.scale_row_bytes});
+    kg::TensorArena::Bind(t_down, Allocate(ggml_nbytes(t_down) + 256));
+    ggml_tensor* t_lo = kg::ScaledSiluBf16(c(), t_down, kLoScale, GGML_TYPE_BF16);
+    kg::TensorArena::Bind(t_lo, Allocate(ggml_nbytes(t_lo) + 256));
+    ggml_tensor* t_up = ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kWide, kT);
+    t_up->op = GGML_OP_CUSTOM;
+    t_up->src[0] = a_up.codes_t;
+    t_up->src[1] = a_up.scales_t;
+    t_up->src[2] = a_up.biases_t;
+    t_up->src[3] = t_lo;
+    kg::WriteHcAffineWeightMeta(t_up, {.tag = kg::kHcAffineWeightTag,
+                                       .k = static_cast<std::uint32_t>(kRank),
+                                       .n = static_cast<std::uint32_t>(kWide),
+                                       .bits = bits,
+                                       .scale_elem = 2U,
+                                       .zero_point = 0U,
+                                       .has_bias = 1U,
+                                       .group = kGroup,
+                                       .codes_src = 0U,
+                                       .scales_src = 1U,
+                                       .bias_src = 2U,
+                                       .x_src = 3U,
+                                       .row_bytes = a_up.row_bytes,
+                                       .scale_row_bytes = a_up.scale_row_bytes,
+                                       .bias_row_bytes = a_up.scale_row_bytes});
+    kg::TensorArena::Bind(t_up, Allocate(ggml_nbytes(t_up) + 256));
+    ggml_tensor* t_mix = kg::HcMixBf16(c(), t_xn, t_up, kStreams);
+    kg::TensorArena::Bind(t_mix, Allocate(ggml_nbytes(t_mix) + 256));
+    std::array<ggml_tensor*, 5> tnodes{t_prep, t_down, t_lo, t_up, t_mix};
+    ASSERT_TRUE(kg::RunHcCorridorTiledEx(*launch_, tnodes, false, false).has_value());
+    Finish();
+
+    const auto ref_y = Download<float>(ref_fold);
+    const auto tiled_y = Download<float>(t_mix);
+    ASSERT_EQ(tiled_y.size(), ref_y.size());
+    for (std::size_t i = 0; i < ref_y.size(); ++i) {
+      EXPECT_NEAR(tiled_y[i], ref_y[i], 2e-3f) << "affine bits=" << int(bits) << " i=" << i;
+    }
+  }
+}
+
 }  // namespace

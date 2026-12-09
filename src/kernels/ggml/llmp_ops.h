@@ -130,6 +130,7 @@ enum class LlmpOp : std::uint8_t {
   kHcLo,
   kHcMixBf16,
   kGemmBf16HcFold,
+  kGemmBf16Quant,
   kMoeRouter,
   kGdnHistory,
   kQsaPrep,
@@ -617,6 +618,37 @@ ggml_tensor* ToBf16(ggml_context* context, ggml_tensor* x);
 // path's hyper-connection gate) [n, t].
 ggml_tensor* GemmBf16(ggml_context* context, ggml_tensor* weights, ggml_tensor* x,
                       ggml_type type = GGML_TYPE_F32);
+// `weights` block-quantized [k, n], `x` BF16/F16 [k, t] (t > 16): `type`
+// (F32, or matching half) [n, t]. Dequantizes `weights` once to transient half
+// scratch, then runs cuBLAS.
+ggml_tensor* GemmBf16Quant(ggml_context* context, ggml_tensor* weights, ggml_tensor* x,
+                           ggml_type type = GGML_TYPE_F32);
+bool IsGgmlHalfDequantType(ggml_type type);
+
+// Compact metadata stamped into an affine SelectedNode's op_params when
+// lowering folds an affine hc_down / hc_up product into llmp.hc.corridor.tiled.
+inline constexpr std::uint32_t kHcAffineWeightTag = 0x48434146U;  // "HCAF"
+struct HcAffineWeightMeta {
+  std::uint32_t tag = 0;
+  std::uint32_t k = 0;
+  std::uint32_t n = 0;
+  std::uint8_t bits = 0;         // 2, 3, 4, 5, 6, 8
+  std::uint8_t scale_elem = 0;   // 1 = F16, 2 = BF16, 3 = F32
+  std::uint8_t zero_point = 0;   // 0 = bias mode, 1 = zero-point mode
+  std::uint8_t has_bias = 0;     // 1 if biases/zeros part is present
+  std::uint32_t group = 0;       // group size (>= 16, k % group == 0)
+  std::uint8_t codes_src = 0;    // index in node->src[]
+  std::uint8_t scales_src = 0;   // index in node->src[]
+  std::uint8_t bias_src = 0;     // index in node->src[] (valid iff has_bias)
+  std::uint8_t x_src = 0;        // index in node->src[] for activation input
+  std::uint32_t row_bytes = 0;
+  std::uint32_t scale_row_bytes = 0;
+  std::uint32_t bias_row_bytes = 0;
+};
+static_assert(sizeof(HcAffineWeightMeta) <= GGML_MAX_OP_PARAMS);
+std::optional<HcAffineWeightMeta> TryReadHcAffineWeightMeta(const ggml_tensor* node);
+void WriteHcAffineWeightMeta(ggml_tensor* node, const HcAffineWeightMeta& meta);
+void ClearHcAffineWeightMeta(ggml_tensor* node);
 // The same product, which up to kGemvBf16FastColumns columns (and k at most
 // kGemvBf16MaxK) runs llmpalooza's BF16 vector kernel instead of cuBLAS (the
 // fast graph's hyper-connection products; other sums' order than cuBLAS's).
@@ -771,10 +803,14 @@ std::int64_t HcCorridorTileRows(std::uint64_t l2_bytes, std::int64_t hw,
                                 std::int64_t total_t, bool fused_fold);
 std::expected<void, KernelFailure> CheckHcCorridorTiled(std::span<const ggml_tensor* const> nodes,
                                                         bool bf16_in, bool bf16_out);
+std::expected<std::uint64_t, KernelFailure> PlanHcCorridorTiled(
+    std::span<const ggml_tensor* const> nodes, bool bf16_in, bool bf16_out);
 std::expected<void, KernelFailure> CheckBf16(const ggml_tensor* node);
 // And the product's: cuBLAS's int extents, and both operands' rows k
 // elements apart (packed).
 std::expected<void, KernelFailure> CheckGemmBf16(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckGemmBf16Quant(const ggml_tensor* node);
+std::expected<std::uint64_t, KernelFailure> PlanGemmBf16Quant(const ggml_tensor* node);
 
 // llmp.gated_delta_net.columns: a second implementation of GGML's
 // gated_delta_net node (the GGML implementation is ggml.gated_delta_net,
@@ -1532,6 +1568,7 @@ std::expected<void, KernelFailure> RunHcCorridorTiledEx(LaunchContext& launch,
 std::expected<void, KernelFailure> RunHcCorridorElided(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunBf16(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunGemmBf16Quant(LaunchContext& launch, ggml_tensor* node);
 std::optional<std::expected<void, KernelFailure>> TryRunBf16CompactMma(LaunchContext& launch,
                                                                        ggml_tensor* node);
 std::expected<void, KernelFailure> RunGatedDeltaNetColumns(LaunchContext& launch,
@@ -1746,6 +1783,7 @@ enum class HcInjectKind : std::int32_t {
   kMxfp8Split = 3,
   kMxfp8Atoms = 4,
   kF16 = 5,
+  kQ8_0 = 6,
 };
 struct HcInjectSpec {
   HcInjectKind kind = HcInjectKind::kNone;
@@ -1804,6 +1842,8 @@ std::expected<void, KernelFailure> CheckHcPrepSchedule(const ggml_tensor* node, 
 std::expected<void, KernelFailure> CheckHcLo(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcMixBf16(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckGemmBf16HcFold(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckGemmBf16QuantHcFold(const ggml_tensor* node);
+std::expected<std::uint64_t, KernelFailure> PlanGemmBf16QuantHcFold(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckGemvBf16HcLo(const ggml_tensor* mm,
                                                      const ggml_tensor* hc_lo);
 std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor* node);
@@ -1812,6 +1852,7 @@ std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tenso
 std::expected<void, KernelFailure> RunHcLo(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcMixBf16(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGemmBf16HcFold(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunGemmBf16QuantHcFold(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGemvBf16HcLo(LaunchContext& launch, ggml_tensor* mm,
                                                    ggml_tensor* hc_lo);
 

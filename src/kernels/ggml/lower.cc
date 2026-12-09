@@ -107,6 +107,7 @@ void AssignLanes(GraphPlan& plan, const LaneTags& tags,
                            implementation == kQkvCublasF16Name ||
                            implementation == kBiasGeluMulMatBiasName ||
                            implementation == kMlpGeluF16Name || implementation == kGemmBf16Name ||
+                           implementation == kGemmBf16QuantName ||
                            implementation == kGemmBf16LtName;
   };
   std::unordered_map<const ggml_tensor*, LaneTag> tag;
@@ -8106,6 +8107,101 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         selected_hc_ ? made_.at(p_.node(selected_hc_->low).out[0].v) : nullptr;
     const ggml_tensor* sel_high =
         selected_hc_ ? made_.at(p_.node(selected_hc_->high).out[0].v) : nullptr;
+    const auto extract_affine_meta = [&](const PlanStep& st,
+                                         std::size_t gp_idx) -> std::optional<HcAffineWeightMeta> {
+      if (!options_.selected_source || !options_.selected_source->Owns(st.implementation) ||
+          st.nodes.size() != 1 || st.nodes[0] == nullptr || st.nodes[0]->op != GGML_OP_CUSTOM) {
+        return std::nullopt;
+      }
+      const auto& pnodes = physical_steps_[physical_prefix + gp_idx].nodes;
+      if (pnodes.size() != 1) return std::nullopt;
+      const ir::Node& irn = p_.node(pnodes[0]);
+      if (irn.key != ir::Primitive(Op::kMatMul) || irn.nsrc != 2 || irn.nout != 1) {
+        return std::nullopt;
+      }
+      const TensorId w_id = irn.src[0];
+      const TensorId x_id = irn.src[1];
+      const ir::TensorDesc& wd = p_.tensor(w_id);
+      const ir::TensorDesc& xd = p_.tensor(x_id);
+      if (wd.format.encoding != Encoding::kAffine || wd.format.layout != format::Layout::kSplit ||
+          wd.format.params.tensor_scale || wd.ne(2) != 1 || wd.ne(3) != 1 || xd.ne(2) != 1 ||
+          xd.ne(3) != 1 || wd.ne(0) == 0 || (wd.ne(0) % 16U) != 0 || wd.ne(1) == 0 ||
+          wd.ne(0) > UINT32_MAX || wd.ne(1) > UINT32_MAX || wd.format.params.group < 16U ||
+          (wd.format.params.group % 16U) != 0 || (wd.ne(0) % wd.format.params.group) != 0) {
+        return std::nullopt;
+      }
+      const std::uint8_t bits = wd.format.params.bits;
+      if (bits != 2U && bits != 3U && bits != 4U && bits != 5U && bits != 6U && bits != 8U) {
+        return std::nullopt;
+      }
+      std::uint8_t scale_elem = 0;
+      if (wd.format.params.scale == format::AffineScale::kF16) {
+        scale_elem = 1U;
+      } else if (wd.format.params.scale == format::AffineScale::kBF16) {
+        scale_elem = 2U;
+      } else if (wd.format.params.scale == format::AffineScale::kF32) {
+        scale_elem = 3U;
+      } else {
+        return std::nullopt;
+      }
+      auto pit = parts_.find(w_id.v);
+      if (pit == parts_.end()) pit = parts_.find(p_.root(w_id).v);
+      if (pit == parts_.end()) return std::nullopt;
+      const ggml_tensor* codes_t = nullptr;
+      const ggml_tensor* scales_t = nullptr;
+      const ggml_tensor* bias_t = nullptr;
+      const auto bias_role =
+          wd.format.params.zero_point ? format::PartRole::kZeros : format::PartRole::kBiases;
+      for (const auto& [role, part_t] : pit->second) {
+        if (role == format::PartRole::kCodes) codes_t = part_t;
+        if (role == format::PartRole::kBlockScales) scales_t = part_t;
+        if (role == bias_role) bias_t = part_t;
+      }
+      const ggml_tensor* x_t = made_.at(x_id.v);
+      if (codes_t == nullptr || scales_t == nullptr || x_t == nullptr) return std::nullopt;
+      const ggml_tensor* marker = st.nodes[0];
+      const auto find_src = [&](const ggml_tensor* target) -> std::optional<std::uint8_t> {
+        for (int idx = 0; idx < GGML_MAX_SRC; ++idx) {
+          if (marker->src[idx] == target) return static_cast<std::uint8_t>(idx);
+        }
+        return std::nullopt;
+      };
+      const auto codes_idx = find_src(codes_t);
+      const auto scales_idx = find_src(scales_t);
+      const auto x_idx = find_src(x_t);
+      std::optional<std::uint8_t> bias_idx;
+      if (bias_t != nullptr) {
+        bias_idx = find_src(bias_t);
+        if (!bias_idx) return std::nullopt;
+      }
+      if (!codes_idx || !scales_idx || !x_idx) return std::nullopt;
+      const auto rb = format::RowBytes(wd.format, format::PartRole::kCodes);
+      const auto srb = format::RowBytes(wd.format, format::PartRole::kBlockScales);
+      if (!rb || !srb || *rb > UINT32_MAX || *srb > UINT32_MAX) return std::nullopt;
+      std::uint32_t brb = 0;
+      if (bias_t != nullptr) {
+        const auto b = format::RowBytes(wd.format, bias_role);
+        if (!b || *b > UINT32_MAX) return std::nullopt;
+        brb = static_cast<std::uint32_t>(*b);
+      }
+      return HcAffineWeightMeta{
+          .tag = kHcAffineWeightTag,
+          .k = static_cast<std::uint32_t>(wd.ne(0)),
+          .n = static_cast<std::uint32_t>(wd.ne(1)),
+          .bits = bits,
+          .scale_elem = scale_elem,
+          .zero_point = static_cast<std::uint8_t>(wd.format.params.zero_point ? 1U : 0U),
+          .has_bias = static_cast<std::uint8_t>(bias_t != nullptr ? 1U : 0U),
+          .group = wd.format.params.group,
+          .codes_src = *codes_idx,
+          .scales_src = *scales_idx,
+          .bias_src = bias_idx.value_or(0),
+          .x_src = *x_idx,
+          .row_bytes = static_cast<std::uint32_t>(*rb),
+          .scale_row_bytes = static_cast<std::uint32_t>(*srb),
+          .bias_row_bytes = brb,
+      };
+    };
     for (std::size_t si = 0; si + 3 < gp.steps.size(); ++si) {
       const auto& st0 = gp.steps[si];
       if (st0.lane != 0 || in_region[si]) continue;
@@ -8140,11 +8236,14 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       const auto& st2 = gp.steps[si + 2];
       const auto& st3 = gp.steps[si + 3];
       if (st1.lane != 0 || st2.lane != 0 || st3.lane != 0 || in_region[si + 1] ||
-          in_region[si + 2] || in_region[si + 3] || st1.implementation != kGemmBf16Name ||
-          st1.nodes.size() != 1 || st2.implementation != kHcLoName || st2.nodes.size() != 1 ||
-          st3.nodes.size() != 1) {
+          in_region[si + 2] || in_region[si + 3] || st1.nodes.size() != 1 ||
+          st2.implementation != kHcLoName || st2.nodes.size() != 1 || st3.nodes.size() != 1) {
         continue;
       }
+      const bool st1_ggml =
+          st1.implementation == kGemmBf16Name || st1.implementation == kGemmBf16QuantName;
+      const auto meta_down = st1_ggml ? std::nullopt : extract_affine_meta(st1, si + 1);
+      if (!st1_ggml && !meta_down) continue;
       ggml_tensor* mm_down = st1.nodes[0];
       ggml_tensor* hc_lo = st2.nodes[0];
       if (mm_down == sel_low || mm_down == sel_high || owner_recipes_.contains(mm_down)) continue;
@@ -8155,14 +8254,19 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       corridor_nodes.push_back(mm_down);
       corridor_nodes.push_back(hc_lo);
       ggml_tensor* mm_up = nullptr;
-      if (st3.implementation == kGemmBf16HcFoldName) {
+      std::optional<HcAffineWeightMeta> meta_up;
+      if (st3.implementation == kGemmBf16HcFoldName ||
+          st3.implementation == kGemmBf16QuantHcFoldName) {
         if (owner_recipes_.contains(st3.nodes[0])) continue;
         corridor_nodes.push_back(st3.nodes[0]);
         tail_steps = 3;
-      } else if (si + 4 < gp.steps.size() && st3.implementation == kGemmBf16Name &&
-                 gp.steps[si + 4].lane == 0 && !in_region[si + 4] &&
+      } else if (si + 4 < gp.steps.size() && gp.steps[si + 4].lane == 0 && !in_region[si + 4] &&
                  gp.steps[si + 4].implementation == kHcMixBf16Name &&
                  gp.steps[si + 4].nodes.size() == 1) {
+        const bool st3_ggml =
+            st3.implementation == kGemmBf16Name || st3.implementation == kGemmBf16QuantName;
+        meta_up = st3_ggml ? std::nullopt : extract_affine_meta(st3, si + 3);
+        if (!st3_ggml && !meta_up) continue;
         mm_up = st3.nodes[0];
         if (mm_up == sel_low || mm_up == sel_high || owner_recipes_.contains(mm_up) ||
             owner_recipes_.contains(gp.steps[si + 4].nodes[0])) {
@@ -8174,8 +8278,17 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       } else {
         continue;
       }
+      if (meta_down) WriteHcAffineWeightMeta(mm_down, *meta_down);
+      if (meta_up) WriteHcAffineWeightMeta(mm_up, *meta_up);
+      const auto clear_affine_meta = [&]() {
+        if (meta_down) ClearHcAffineWeightMeta(mm_down);
+        if (meta_up) ClearHcAffineWeightMeta(mm_up);
+      };
       std::vector<const ggml_tensor*> cnodes(corridor_nodes.begin(), corridor_nodes.end());
-      if (!CheckHcCorridorTiled(cnodes, bf16_in, bf16_out)) continue;
+      if (!CheckHcCorridorTiled(cnodes, bf16_in, bf16_out)) {
+        clear_affine_meta();
+        continue;
+      }
       const ggml_tensor* combine = has_combine ? st0.nodes[0] : nullptr;
       const ggml_tensor* prep = has_combine ? st0.nodes[1] : st0.nodes[0];
       std::array<const ggml_tensor*, 5> corridor_outputs{};
@@ -8183,30 +8296,50 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       corridor_outputs[n_corridor_outputs++] = prep;
       corridor_outputs[n_corridor_outputs++] = mm_down;
       corridor_outputs[n_corridor_outputs++] = hc_lo;
-      const ggml_tensor* w_down = mm_down->src[0];
-      const ggml_tensor* w_up = nullptr;
+      std::array<const ggml_tensor*, 8> weight_srcs{};
+      std::size_t n_weight_srcs = 0;
+      const auto add_wsrc = [&](const ggml_tensor* t) {
+        if (t != nullptr && n_weight_srcs < weight_srcs.size()) weight_srcs[n_weight_srcs++] = t;
+      };
+      if (meta_down) {
+        add_wsrc(mm_down->src[meta_down->codes_src]);
+        add_wsrc(mm_down->src[meta_down->scales_src]);
+        if (meta_down->has_bias != 0) add_wsrc(mm_down->src[meta_down->bias_src]);
+      } else {
+        add_wsrc(mm_down->src[0]);
+      }
       if (tail_steps == 3) {
-        w_up = st3.nodes[0]->src[0];
+        add_wsrc(st3.nodes[0]->src[0]);
         corridor_outputs[n_corridor_outputs++] = st3.nodes[0];
       } else {
-        w_up = mm_up->src[0];
+        if (meta_up) {
+          add_wsrc(mm_up->src[meta_up->codes_src]);
+          add_wsrc(mm_up->src[meta_up->scales_src]);
+          if (meta_up->has_bias != 0) add_wsrc(mm_up->src[meta_up->bias_src]);
+        } else {
+          add_wsrc(mm_up->src[0]);
+        }
         corridor_outputs[n_corridor_outputs++] = mm_up;
         corridor_outputs[n_corridor_outputs++] = gp.steps[si + 4].nodes[0];
       }
       bool corridor_overlaps = false;
       for (std::size_t oi = 0; !corridor_overlaps && oi < n_corridor_outputs; ++oi) {
         for (std::size_t oj = oi + 1; oj < n_corridor_outputs; ++oj) {
+          // mm_down (1) dies at hc_lo before mm_up (3) is written in every wave.
+          if (tail_steps == 4 && oi == 1 && oj == 3) continue;
           if (overlaps_planned(corridor_outputs[oi], corridor_outputs[oj])) {
             corridor_overlaps = true;
             break;
           }
         }
         if (corridor_overlaps) break;
-        if (overlaps_planned(corridor_outputs[oi], w_down) ||
-            overlaps_planned(corridor_outputs[oi], w_up)) {
-          corridor_overlaps = true;
-          break;
+        for (std::size_t wi = 0; wi < n_weight_srcs; ++wi) {
+          if (overlaps_planned(corridor_outputs[oi], weight_srcs[wi])) {
+            corridor_overlaps = true;
+            break;
+          }
         }
+        if (corridor_overlaps) break;
         for (const ggml_tensor* s_node : prep->src) {
           if (s_node != nullptr && overlaps_planned(corridor_outputs[oi], s_node)) {
             corridor_overlaps = true;
@@ -8223,7 +8356,10 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           }
         }
       }
-      if (corridor_overlaps) continue;
+      if (corridor_overlaps) {
+        clear_affine_meta();
+        continue;
+      }
       const HcPrepLayout layout{.width = prep->src[0]->ne[0],
                                 .hc = prep->src[0]->ne[1],
                                 .t = prep->src[0]->ne[2],
@@ -8274,16 +8410,27 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           if (escaped) break;
         }
       }
-      if (escaped) continue;
+      if (escaped) {
+        clear_affine_meta();
+        continue;
+      }
       const std::string_view tiled_name =
           bf16_in ? (bf16_out ? kHcCorridorTiledBf16Name : kHcCorridorTiledBf16InName)
                   : (bf16_out ? kHcCorridorTiledBf16OutName : kHcCorridorTiledName);
       const auto tiled_idx = registry_.Find(tiled_name);
       const auto elided_idx = registry_.Find(kHcCorridorElidedName);
-      if (!tiled_idx || !elided_idx) continue;
+      if (!tiled_idx || !elided_idx) {
+        clear_affine_meta();
+        continue;
+      }
       gp.steps[si].operation = registry_.at(*tiled_idx).operation;
       gp.steps[si].implementation = tiled_name;
       gp.steps[si].nodes = std::move(corridor_nodes);
+      if (meta_down || meta_up) {
+        std::erase_if(out_.selected, [&](const SelectedNode& s) {
+          return (meta_down && s.tensor == mm_down) || (meta_up && s.tensor == mm_up);
+        });
+      }
       for (std::size_t k = 1; k <= tail_steps; ++k) {
         gp.steps[si + k].operation = registry_.at(*elided_idx).operation;
         gp.steps[si + k].implementation = kHcCorridorElidedName;
@@ -9188,6 +9335,25 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
           Node(t, id);
         }
         if (auto checked = Matches(p_.tensor(n.out[0]), t, "BF16 product output"); !checked)
+          return std::unexpected(checked.error());
+        made_.at(n.out[0].v) = t;
+        return {};
+      }
+      if (impl == kGemmBf16QuantName) {
+        ggml_tensor* weights = src(0);
+        ggml_tensor* values = src(1);
+        if (auto checked = Matches(w, weights, "quantized BF16 product weights"); !checked)
+          return std::unexpected(checked.error());
+        if (auto checked = Matches(x, values, "quantized BF16 product input"); !checked)
+          return std::unexpected(checked.error());
+        if (w.ne(0) > INT32_MAX || w.ne(1) > INT32_MAX || w.ne(2) != 1 || w.ne(3) != 1 ||
+            x.ne(2) != 1 || x.ne(3) != 1 || !ggml_is_contiguous(weights) ||
+            !ggml_is_contiguous(values))
+          return Refused("a quantized BF16 product requires 2D packed weights and packed input");
+        ggml_tensor* t = GemmBf16Quant(c_, weights, values, out_type);
+        Node(t, id);
+        if (auto checked = Matches(p_.tensor(n.out[0]), t, "quantized BF16 product output");
+            !checked)
           return std::unexpected(checked.error());
         made_.at(n.out[0].v) = t;
         return {};

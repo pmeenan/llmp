@@ -227,6 +227,7 @@ bool UsesCublas(std::string_view implementation) {
   // The declarations above whose launchers take the lent cuBLAS handle
   // (MulMatCublas, RunGemmBf16, RunHcCorridorTiledEx); a new one belongs here.
   return implementation == "ggml.mul_mat.cublas" || implementation == "llmp.gemm.bf16" ||
+         implementation == kGemmBf16QuantName ||
          implementation == kGemmBf16LtName || implementation == kConv2dTiledF32 ||
          implementation == kConv1x1Name || implementation == kHcCorridorTiledName ||
          implementation == kHcCorridorTiledBf16OutName ||

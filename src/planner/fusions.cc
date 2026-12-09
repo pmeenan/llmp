@@ -1120,8 +1120,9 @@ std::optional<Match> HcUpFoldMatch(const MatchContext& c, NodeId anchor) {
   }
   const TensorId w_up = c.node(mm_id).src[0];
   const TensorId lob = c.node(mm_id).src[1];
-  if (!Weight(c, w_up) || !lob.valid() || c.tensor(w_up).format.encoding != corridor ||
-      c.tensor(lob).format.encoding != corridor) {
+  const bool w_up_ok = c.tensor(w_up).format.encoding == corridor ||
+                       c.tensor(w_up).format.layout == format::Layout::kGgmlBlocks;
+  if (!Weight(c, w_up) || !lob.valid() || !w_up_ok || c.tensor(lob).format.encoding != corridor) {
     return std::nullopt;
   }
   const std::uint64_t rows = c.tensor(lob).ne(1);

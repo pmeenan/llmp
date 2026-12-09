@@ -480,6 +480,10 @@ constexpr std::array<Rule, 3> kBf16Product = {
     {{.operand = 0, .encodings = kBf16OrF16, .layouts = kDense},
      {.operand = 1, .encodings = kBf16OrF16, .layouts = kDense},
      {.operand = kOut, .encodings = kBf16OrF16OrF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kQuantBf16Product = {
+    {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
+     {.operand = 1, .encodings = kBf16OrF16, .layouts = kDense},
+     {.operand = kOut, .encodings = kBf16OrF16OrF32, .layouts = kDense}}};
 // Widening, narrowing to F16, and F32 to I32 (a graph's own integer
 // values: a spatial grid's positions, exact below 2^24; ggml_cpy truncates).
 constexpr std::array<Rule, 2> kFloatConvert = {
@@ -523,6 +527,10 @@ constexpr std::array<Rule, 2> kHcFoldRules = {
      {.operand = 1, .encodings = kBf16OrF16, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kGemmBf16HcFoldRules = {
     {{.operand = 0, .encodings = kBf16OrF16, .layouts = kDense},
+     {.operand = 1, .encodings = kBf16OrF16, .layouts = kDense},
+     {.operand = 2, .encodings = kBf16OrF16, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kGemmBf16QuantHcFoldRules = {
+    {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
      {.operand = 1, .encodings = kBf16OrF16, .layouts = kDense},
      {.operand = 2, .encodings = kBf16OrF16, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kHcCombineRules = {
@@ -1688,6 +1696,47 @@ bool AcceptsBf16MatrixProduct(const ex::CapabilityQuery& q) {
     return true;
   };
   return packed(w) && packed(x) && packed(out);
+}
+bool AcceptsBf16QuantMatrixProduct(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::ProductParams>(q);
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* out = Operand(q, kOut);
+  if (!Built(q) || q.row_invariant || !p || !w || !x || !out) return false;
+  const auto info = format::Info(w->encoding);
+  if (!info.ggml || w->layout != Layout::kGgmlBlocks) return false;
+  const bool half_ok = (x->encoding == Encoding::kBF16 &&
+                        (out->encoding == Encoding::kF32 || out->encoding == Encoding::kBF16)) ||
+                       (x->encoding == Encoding::kF16 &&
+                        (out->encoding == Encoding::kF32 || out->encoding == Encoding::kF16));
+  if (!half_ok) return false;
+  const auto need_mma = x->encoding == Encoding::kF16 ? ex::kF16Mma : ex::kBf16Mma;
+  if ((q.features & need_mma) == 0U) return false;
+  if ((p->accumulate != ir::Accumulate::kDefault && p->accumulate != ir::Accumulate::kF32) ||
+      p->hint != ir::ProductHint::kNone || p->reserved[0] || p->reserved[1]) {
+    return false;
+  }
+  if (w->ne[0] == 0 || x->ne[0] == 0) return true;  // shape-free probe
+  // Prefill only (rows > 16); decode rows <= 16 stay on quantized GEMV paths.
+  if (x->ne[1] <= 16 || w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 ||
+      w->ne[0] != x->ne[0] || w->ne[1] == 0 ||
+      out->ne != std::array<std::uint64_t, 4>{w->ne[1], x->ne[1], 1, 1}) {
+    return false;
+  }
+  constexpr auto max = static_cast<std::uint64_t>(INT32_MAX);
+  if (w->ne[0] > max || w->ne[1] > max || x->ne[1] > max) return false;
+  std::uint64_t w_elems = 0;
+  if (__builtin_mul_overflow(w->ne[0], w->ne[1], &w_elems)) return false;
+  const std::uint64_t bs = info.ggml->block_elements;
+  const std::uint64_t ts0 = info.ggml->block_bytes;
+  if (bs == 0 || (w->ne[0] % bs) != 0) return false;
+  if (w->memory) {
+    const std::uint64_t row_bytes = (w->ne[0] / bs) * ts0;
+    if (w->memory->nb[0] != ts0 || (w->ne[1] > 1 && w->memory->nb[1] != row_bytes)) return false;
+  }
+  const std::uint64_t out_elem = out->encoding == Encoding::kF32 ? 4U : 2U;
+  return x->layout == Layout::kDense && out->layout == Layout::kDense && NativePacked(*x, 2) &&
+         NativePacked(*out, out_elem) && KnownAligned(*x, 16) && KnownAligned(*out, 16);
 }
 bool AcceptsBf16LtProduct(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
@@ -3862,7 +3911,9 @@ bool AcceptsHcPrepSchedule(const ex::CapabilityQuery& q) {
                           (o->layout == Layout::kSplit || o->layout == Layout::kScaleAtoms) &&
                           wide % (o->layout == Layout::kScaleAtoms ? 128U : 32U) == 0 &&
                           (!o->memory || !o->memory->is_view);
-    if (!bf16_ok && !affine_ok && !mxfp8_ok) return false;
+    const bool q8_ok = o->encoding == Encoding::kQ8_0 && o->layout == Layout::kGgmlBlocks &&
+                       wide % 32U == 0 && (!o->memory || !o->memory->is_view);
+    if (!bf16_ok && !affine_ok && !mxfp8_ok && !q8_ok) return false;
   }
   if (combine &&
       (!ShapedOperand(q, 3, {width, rows, 1, 1}) || !ShapedOperand(q, 4, {hc, rows, 1, 1}) ||
@@ -3937,6 +3988,58 @@ bool AcceptsGemmBf16HcFold(const ex::CapabilityQuery& q) {
   if (x->encoding != enc || x->layout != Layout::kDense || !NativePacked(*x, 2) ||
       !KnownAligned(*x, 16) || x->ne[0] != w->ne[0] || rows == 0 || x->ne[2] != 1 ||
       x->ne[3] != 1) {
+    return false;
+  }
+  if (!xn || xn->ne[0] == 0 || xn->encoding != enc || xn->layout != Layout::kDense ||
+      !NativePacked(*xn, 2) || !KnownAligned(*xn, 16) || xn->ne[0] != w->ne[1] ||
+      xn->ne[1] != rows || xn->ne[2] != 1 || xn->ne[3] != 1) {
+    return false;
+  }
+  if (y && y->ne[0] != 0) {
+    const Encoding want_enc = p->rounded ? enc : Encoding::kF32;
+    if (y->encoding != want_enc || y->layout != Layout::kDense ||
+        !NativePacked(*y, p->rounded ? 2 : 4) || !KnownAligned(*y, p->rounded ? 8 : 16) ||
+        y->ne != std::array{w->ne[1] / 4, rows, std::uint64_t{1}, std::uint64_t{1}}) {
+      return false;
+    }
+  }
+  return true;
+}
+bool AcceptsGemmBf16QuantHcFold(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::HcFoldParams>(q);
+  if (!Built(q) || q.row_invariant || !p || p->streams != 4 || p->prepared) {
+    return false;
+  }
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* xn = Operand(q, 2);
+  const auto* y = Operand(q, ex::kOutputOperand);
+  if (!w) return false;
+  const auto info = format::Info(w->encoding);
+  if (!info.ggml || w->layout != Layout::kGgmlBlocks) return false;
+  if (!x || (x->encoding != Encoding::kBF16 && x->encoding != Encoding::kF16)) {
+    return false;
+  }
+  const Encoding enc = x->encoding;
+  const auto need_mma = enc == Encoding::kF16 ? ex::kF16Mma : ex::kBf16Mma;
+  if ((q.features & need_mma) == 0U) return false;
+  if (w->ne[0] == 0 || x->ne[0] == 0) return true;
+  const std::uint64_t rows = x->ne[1];
+  if (rows <= 16) return false;
+  const std::uint64_t bs = info.ggml->block_elements;
+  const std::uint64_t ts0 = info.ggml->block_bytes;
+  if (bs == 0 || (w->ne[0] % bs) != 0 || (w->ne[0] % 32) != 0 || w->ne[2] != 1 || w->ne[3] != 1 ||
+      w->ne[1] == 0 || (w->ne[1] % 128) != 0) {
+    return false;
+  }
+  std::uint64_t w_elems = 0;
+  if (__builtin_mul_overflow(w->ne[0], w->ne[1], &w_elems)) return false;
+  if (w->memory) {
+    const std::uint64_t row_bytes = (w->ne[0] / bs) * ts0;
+    if (w->memory->nb[0] != ts0 || (w->ne[1] > 1 && w->memory->nb[1] != row_bytes)) return false;
+  }
+  if (x->layout != Layout::kDense || !NativePacked(*x, 2) || !KnownAligned(*x, 16) ||
+      x->ne[0] != w->ne[0] || x->ne[2] != 1 || x->ne[3] != 1) {
     return false;
   }
   if (!xn || xn->ne[0] == 0 || xn->encoding != enc || xn->layout != Layout::kDense ||
@@ -7889,6 +7992,9 @@ const std::array kEntries = {
           "; selectable on sm_121: rows of whole 128 values"},
     Entry{kGemmBf16Name, Cap(P(Op::kMatMul), kBf16Product, &AcceptsBf16MatrixProduct, false, {}, 4),
           kBuilt},
+    Entry{kGemmBf16QuantName,
+          Cap(P(Op::kMatMul), kQuantBf16Product, &AcceptsBf16QuantMatrixProduct, false, {}, 4),
+          "; prefill (rows > 16) block-quantized weight dequant-to-half + cuBLAS GEMM"},
     Entry{kGemvBf16InvariantName,
           Cap(P(Op::kMatMul), kBf16Product, &AcceptsInvariantBf16Product, true, {}, 4),
           "; row-invariant BF16 vector recipe within checked vector resources; whole weight only"},
@@ -7931,6 +8037,11 @@ const std::array kEntries = {
           Cap(F(FusedKind::kMatMulHcFold), kGemmBf16HcFoldRules, &AcceptsGemmBf16HcFold, true),
           "; BF16 hc_up GEMM/GEMV fused with 4-stream HcMixBf16 epilogue (kBf16Mma; zero gate "
           "DRAM traffic)"},
+    Entry{kGemmBf16QuantHcFoldName,
+          Cap(F(FusedKind::kMatMulHcFold), kGemmBf16QuantHcFoldRules, &AcceptsGemmBf16QuantHcFold,
+              false),
+          "; prefill (rows > 16) block-quantized hc_up dequant-to-half + fused 4-stream "
+          "HcMixBf16 epilogue"},
     Entry{kHcCombineName, Cap(F(FusedKind::kHcCombine), kHcCombineRules, &AcceptsHcCombine, true),
           kBuilt},
     Entry{kPleMixName, Cap(F(FusedKind::kPleMix), kPleMixRules, &AcceptsPleMix, true), kBuilt},

@@ -1965,6 +1965,19 @@ LLMP_GGML_RECIPE(kGemmBf16HcFoldName, llmp::ir::Fused(llmp::ir::FusedKind::kMatM
                  1, ([](ConstNodes n) { return CheckGemmBf16HcFold(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGemmBf16HcFold(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kGemmBf16QuantName, llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                 "prefill (rows > 16) block-quantized weight dequant-to-half + cuBLAS GEMM", 1,
+                 ([](ConstNodes n) { return CheckGemmBf16Quant(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunGemmBf16Quant(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kGemmBf16QuantHcFoldName, llmp::ir::Fused(llmp::ir::FusedKind::kMatMulHcFold),
+                 "prefill (rows > 16) block-quantized hc_up dequant-to-half + fused 4-stream "
+                 "HcMixBf16 epilogue",
+                 1, ([](ConstNodes n) { return CheckGemmBf16QuantHcFold(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunGemmBf16QuantHcFold(launch, n[0]);
+                 }))
+
 LLMP_GGML_RECIPE("llmp.hc.mix_bf16", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
                  "HcMixBf16Kernel: eight columns of a token a thread, BF16 streams and logits", 1,
                  ([](ConstNodes n) { return CheckHcMixBf16(n[0]); }),
