@@ -729,7 +729,11 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
     return at == inputs_.end() ? nullptr : at->second;
   };
   const auto plain_cells = [](const co::CellKey& c, std::uint64_t capacity, std::uint32_t block) {
-    return c == co::CellKey{.capacity = capacity, .block = block};
+    if (block == 0) {
+      return c == co::CellKey{.capacity = capacity, .read_block = c.read_block};
+    }
+    const std::uint32_t cell_pad = std::max<std::uint32_t>(256U, std::bit_ceil(block));
+    return c == co::CellKey{.capacity = capacity, .block = block, .cell_pad = cell_pad};
   };
   // InputKind, not a tensor's name, is what ModelRunner stages using
   // InputValues: every row's position in each of four sections, in section
@@ -865,8 +869,9 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
           held->cells.capacity >
               static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
           held->read > held->cells.capacity ||
-          held->cells !=
-              co::CellKey{.capacity = held->cells.capacity, .frozen = held->cells.frozen} ||
+          held->cells != co::CellKey{.capacity = held->cells.capacity,
+                                     .frozen = held->cells.frozen,
+                                     .read_block = held->cells.read_block} ||
           p_.tensor(n.src[1]).format.encoding != Encoding::kI32 ||
           p_.tensor(n.src[1]).shape().ne != ir::ShapeOf({out.ne(0)}).ne ||
           !ir::IsContiguous(p_.tensor(n.src[1])) || !plain_positions(n.src[0], held->segment) ||
@@ -878,26 +883,10 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
           out.format.encoding != Encoding::kF16) {
         return Refused("an exact device mask requires typed joined positions for its owner");
       }
-      // Keep the original root if the staging interface contains several
-      // multi-section inputs, or its sole one does not prove equivalent.
-      // Unrelated declarations must never select a mask's positions. A
-      // multi-section input holds every row's cell in each section only
-      // where the engine refuses rotary maps (media grids, whose rows'
-      // rotary positions are not their cells): a step that reads block
-      // positions (QSA's; ModelRunner's staging). Elsewhere it may not.
-      TensorId candidate{};
-      std::size_t multi = 0;
-      const bool replicated = std::ranges::any_of(
-          in_.token->step.inputs,
-          [](const co::StepInput& in) { return in.kind == co::InputKind::kBlockPositions; });
-      for (const co::StepInput& in : in_.token->step.inputs) {
-        if (in.kind != co::InputKind::kPositions || in.sections <= 1) continue;
-        ++multi;
-        const TensorId t = plan_.tensors.at(in.tensor.v);
-        if (t.valid() && positions(t, ir::kJoinedSegment, true)) candidate = t;
-      }
-      exact_mask_positions_[n.out[0].v] =
-          replicated && multi == 1 && candidate.valid() ? candidate : p_.root(n.src[0]);
+      // Exact device masks always read the step's 1-section logical cache
+      // positions (never a 4-section rotary input, which holds media M-RoPE
+      // coordinates that diverge from logical cache offsets).
+      exact_mask_positions_[n.out[0].v] = p_.root(n.src[0]);
     }
     if (n.key == ir::Fused(FusedKind::kSoftmaxPoolCompress)) {
       const auto p = n.Params<ir::CompressorParams>();
@@ -938,7 +927,7 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
       };
       const TensorId block_root = p_.root(n.src[1]);
       const auto block_state = state_.find(primitive_.at(block_root.v).v);
-      if (!positions(n.source(5), segment, false) ||
+      if (!plain_positions(n.source(5), segment) ||
           !block_input(starts, co::InputKind::kBlockPositions) || starts->sections != 4 ||
           !block_input(cells, co::InputKind::kStoreCells) || n.src[3] != p_.root(n.src[3]) ||
           n.src[4] != p_.root(n.src[4]) || p_.tensor(n.src[4]).format.encoding != Encoding::kI64 ||
@@ -1000,7 +989,7 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
              rows.shape().ne == ir::ShapeOf({root.ne(0), blocks.ne(1)}).ne &&
              rows.format.encoding == Encoding::kBF16;
     };
-    if (!positions(n.source(8), segment, false) || (!native_pool && !indexed_blocks()) ||
+    if (!plain_positions(n.source(8), segment) || (!native_pool && !indexed_blocks()) ||
         blocks.view_offset != 0 || blocks.nb[0] != 2 || blocks.nb[1] != blocks.ne(0) * 2 ||
         blocks.ne(2) != 1 || blocks.ne(3) != 1 || cells != blocks.ne(1) * ap.ratio ||
         !canonical_cache(n.src[1]) || !canonical_cache(n.src[2]) ||
@@ -1026,18 +1015,10 @@ void Lowering::OwnersAlone(ggml_tensor* vecq) const {
   if (plan_.owner_row_invariant) SetVecQOneToken(vecq);
 }
 
-// The positions a QSA kernel reads (I32 [4 · t], the first t read): the
-// step's whole positions, or of one owner of several (the IR's view of
-// its rows of the joined positions) the 4 · t from its first row.
-ggml_tensor* Lowering::SegmentPositions(const ir::Node& n, std::size_t i, NodeId id) {
-  const ir::TensorDesc& d = p_.tensor(n.src.at(i));
-  ggml_tensor* made = made_.at(n.src.at(i).v);
-  if (!d.is_view()) return made;
-  ggml_tensor* root = made_.at(p_.root(n.src.at(i)).v);
-  const auto rows = static_cast<std::int64_t>(d.ne(0));
-  ggml_tensor* t = ggml_view_1d(c_, root, 4 * rows, d.view_offset);
-  Node(t, id);
-  return t;
+// The logical cache positions a QSA kernel reads (I32 [t]): the step's
+// 1-section positions root, or the IR's contiguous [rows] view for one owner.
+ggml_tensor* Lowering::SegmentPositions(const ir::Node& n, std::size_t i, NodeId /*id*/) {
+  return made_.at(n.src.at(i).v);
 }
 
 void Lowering::Node(ggml_tensor* t, NodeId planned, bool step) {
@@ -4654,6 +4635,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         const int ratio = LlmpOpInt(pool0, 1);
         const float eps = LlmpOpFloat(pool0, 3);
         const float theta_scale = LlmpOpFloat(pool0, 4);
+        const int sections = LlmpOpInt(pool0, 5);
         const ggml_tensor* weight0 = pool0->src[2];
         const ggml_tensor* weight0_root = storage(weight0);
         const std::size_t weight0_off = storage_offset(weight0);
@@ -4680,8 +4662,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
               st->src[1]->nb[0] != id_bytes || pl->op != GGML_OP_CUSTOM ||
               LlmpOpOf(pl) != LlmpOp::kQsaPool || LlmpOpInt(pl, 0) != d ||
               LlmpOpInt(pl, 1) != ratio || LlmpOpFloat(pl, 3) != eps ||
-              LlmpOpFloat(pl, 4) != theta_scale || pl->src[0] == nullptr ||
-              pl->src[1] == nullptr || pl->src[2] == nullptr || pl->src[3] == nullptr ||
+              LlmpOpFloat(pl, 4) != theta_scale || LlmpOpInt(pl, 5) != sections ||
+              pl->src[0] == nullptr || pl->src[1] == nullptr || pl->src[2] == nullptr ||
+              pl->src[3] == nullptr || pl->src[4] == nullptr ||
               storage(pl->src[0]) != storage(st) ||
               storage_offset(pl->src[0]) != storage_offset(st) || pl->src[0]->nb[1] != st->nb[1] ||
               storage(pl->src[2]) != weight0_root || storage_offset(pl->src[2]) != weight0_off) {
@@ -4705,8 +4688,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
             }
           }
           for (std::size_t b = 0; b < n && ok; ++b) {
-            for (const ggml_tensor* in_t :
-                 {chain[b]->src[0], chain[b]->src[1], chain[n + b]->src[2], chain[n + b]->src[3]}) {
+            for (const ggml_tensor* in_t : {chain[b]->src[0], chain[b]->src[1], chain[n + b]->src[2],
+                                            chain[n + b]->src[3], chain[n + b]->src[4]}) {
               if (overlaps(out_raw_a, in_t, false) || overlaps(out_blk_a, in_t, false) ||
                   overlaps(out_mrk_a, in_t, false)) {
                 ok = false;
@@ -9007,7 +8990,7 @@ void Lowering::Needed() {
         if (i == 4) need(p_.root(s));  // the block keys' leaf
         continue;
       }
-      if (n.key == ir::Fused(FusedKind::kMeanPoolNormRopeStore) && (i == 3 || i == 4)) continue;
+      if (n.key == ir::Fused(FusedKind::kMeanPoolNormRopeStore) && i == 4) continue;
       // Stage the exact mask's proved equivalent positions, which may be
       // the original plain root rather than a replicated input.
       if (n.key == ir::Primitive(Op::kMaskBuild) && i == 0 &&
@@ -9086,7 +9069,7 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
           if (j == 4) reads.push_back(p_.root(t));
           continue;
         }
-        if (n.key == ir::Fused(FusedKind::kMeanPoolNormRopeStore) && (j == 3 || j == 4)) continue;
+        if (n.key == ir::Fused(FusedKind::kMeanPoolNormRopeStore) && j == 4) continue;
         if (n.key == ir::Primitive(Op::kMaskBuild) && j == 0 &&
             n.Params<ir::MaskParams>().exact_rows &&
             n.Params<ir::MaskParams>().kind != ir::MaskKind::kBidirectional &&
@@ -9598,7 +9581,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     // (The sources its kernels do not read are made where needed.)
     if (n.src.at(i).valid() && made_.at(n.src.at(i).v) == nullptr &&
         (n.key != ir::Fused(FusedKind::kBlockSparseAttention) || i < 4 || i > 7) &&
-        (n.key != ir::Fused(FusedKind::kMeanPoolNormRopeStore) || (i != 3 && i != 4))) {
+        (n.key != ir::Fused(FusedKind::kMeanPoolNormRopeStore) || i != 4)) {
       return Refused(std::format("{}'s source {} was not made", ir::OpKeyName(n.key), i));
     }
   }
@@ -10416,21 +10399,26 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     case FusedKind::kMeanPoolNormRopeStore: {
       const auto p = n.Params<ir::BlockPoolParams>();
       ggml_tensor* blocks = src(1);
+      ggml_tensor* block_positions = src(3);
       ggml_tensor* positions = SegmentPositions(n, 5, id);
       ggml_tensor* raw_leaf = made_.at(p_.root(n.src[0]).v);
       ggml_tensor* raw = StoredInto(raw_leaf);
       if (raw == nullptr) return Refused("a block pool before its raw keys' store");
+      const auto sections = PackedSections(p.rope.sections);
+      if (!sections) return Refused("IMROPE sections past a byte each");
       const float theta = std::pow(p.rope.base, -2.0F / static_cast<float>(p.rope.dims));
       ggml_tensor* t = Selected(id) == kQsaPoolStreamingName
-                           ? QsaPoolStreaming(c_, raw, blocks, src(2), positions,
+                           ? QsaPoolStreaming(c_, raw, blocks, src(2), positions, block_positions,
                                               {.eps = p.eps,
                                                .theta_scale = theta,
                                                .frequency_scale = p.rope.scale,
                                                .attention = p.rope.attn_factor,
                                                .dims = p.rope.dims,
                                                .offset = p.rope.offset,
-                                               .step = p.ratio})
-                           : QsaPool(c_, raw, blocks, src(2), positions, p.ratio, p.eps, theta);
+                                               .step = p.ratio,
+                                               .sections = *sections})
+                           : QsaPool(c_, raw, blocks, src(2), positions, block_positions, p.ratio,
+                                     p.eps, theta, *sections);
       Node(t, id);
       // Its I32 [1] result is an ordering token (llmp.qsa.topk reads it),
       // never written, apart from every operand: past the positions' bytes

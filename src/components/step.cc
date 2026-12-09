@@ -755,7 +755,8 @@ std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
       if (o.borrowed_from_target || o.shared_in_stage || o.kind != c.kind ||
           o.encoding != c.encoding || o.cell_bytes != c.cell_bytes || o.cells != c.cells ||
           o.window != c.window || o.block_ratio != c.block_ratio ||
-          o.fixed_cells != c.fixed_cells || o.row_carry != c.row_carry) {
+          o.read_block != c.read_block || o.fixed_cells != c.fixed_cells ||
+          o.row_carry != c.row_carry) {
         return Refused(at + ": not the tensor of that name of the stage it reads");
       }
     }
@@ -1272,7 +1273,8 @@ ir::TensorId StepContext::Tokens() {
 ir::TensorId StepContext::Positions() {
   if (!positions_.valid()) {
     positions_ = Input(InputKind::kPositions, ir::kJoinedSegment,
-                       ir::Dense(format::Encoding::kI32, ir::ShapeOf({rows_})), {}, 0, "positions");
+                       ir::Dense(format::Encoding::kI32, ir::ShapeOf({rows_})), {}, 0, "positions",
+                       {.fact = ir::InputFact::kPositions, .sections = 1});
   }
   return positions_;
 }
@@ -1496,10 +1498,16 @@ std::uint64_t StepContext::ReadCells(std::size_t segment, const CellKey& cells) 
   // takes padded cells only (the absorbed-MLA attention) refuses, so the runtime did not start
   // (F5 review B1). Aligned reads below the capacity are multiples of the padding already, so
   // only the read at or just under the context's end changes, for any component.
-  if (!cells.ring && !cells.fixed && !cells.per_row && !cells.recent && cells.cell_pad != 0 &&
-      cells.capacity >= 2 * std::uint64_t{cells.cell_pad} && cap < cells.capacity &&
-      cells.capacity - cap < cells.cell_pad)
-    return cells.capacity;
+  if (!cells.ring && !cells.fixed && !cells.per_row && !cells.recent) {
+    if (cells.read_block != 0) {
+      const std::uint64_t rounded = Pad(cap, cells.read_block);
+      if (rounded <= cells.capacity) return rounded;
+    }
+    if (cells.cell_pad != 0 && cells.capacity >= 2 * std::uint64_t{cells.cell_pad} &&
+        cap < cells.capacity && cells.capacity - cap < cells.cell_pad) {
+      return cells.capacity;
+    }
+  }
   return cap;
 }
 
@@ -1845,6 +1853,7 @@ CellKey KeyOf(const model::StateTensorContract& c, std::uint64_t cells) {
       key.first_row = c.row_carry;
       break;
     case model::CellRule::kPerPosition:
+      key.read_block = c.read_block;
       break;
   }
   return key;

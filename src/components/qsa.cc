@@ -261,11 +261,13 @@ model::StateContract State(const Instance& in) {
   // indexer_k and KV capacities are always whole-block multiples of ratio
   // across speculative verify/rollback boundaries.
   const std::uint32_t align = QsaCellAlign(d.ratio);
+  const std::uint32_t read_block = static_cast<std::uint32_t>(d.ratio);
   return {.tensors = {{.name = "k",
                        .kind = model::StateKind::kKv,
                        .encoding = d.kv_encoding,
                        .cell_bytes = *kv,
                        .cell_pad = align,
+                       .read_block = read_block,
                        .rollback = rollback,
                        .replayable = d.replayable},
                       {.name = "v",
@@ -273,6 +275,7 @@ model::StateContract State(const Instance& in) {
                        .encoding = d.kv_encoding,
                        .cell_bytes = *kv,
                        .cell_pad = align,
+                       .read_block = read_block,
                        .rollback = rollback,
                        .replayable = d.replayable},
                       {.name = "indexer_k",
@@ -280,6 +283,7 @@ model::StateContract State(const Instance& in) {
                        .encoding = Encoding::kF32,
                        .cell_bytes = d.idim * 4,
                        .cell_pad = align,
+                       .read_block = read_block,
                        .rollback = rollback,
                        .replayable = d.replayable},
                       {.name = "indexer_blocks",
@@ -359,8 +363,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const bool one = segments.size() == 1;
   const ir::RopeParams rope = Rotation(d);
   const ir::TensorId positions = f.step.Positions(4);
-  const CellKey kv_cells{.capacity = Desc(b, f.State(0, kCacheK)).ne(1)};
-  const CellKey index_cells{.capacity = Desc(b, f.State(0, kCacheIndex)).ne(1)};
+  const std::uint32_t read_block = static_cast<std::uint32_t>(d.ratio);
+  const CellKey kv_cells{.capacity = Desc(b, f.State(0, kCacheK)).ne(1), .read_block = read_block};
+  const CellKey index_cells{.capacity = Desc(b, f.State(0, kCacheIndex)).ne(1),
+                            .read_block = read_block};
   // A segment's rows of a [width, rows] tensor: the tensor itself alone.
   const auto rows_of = [&](ir::TensorId t, std::size_t s) {
     if (one) return t;

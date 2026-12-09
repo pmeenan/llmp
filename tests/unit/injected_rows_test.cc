@@ -439,6 +439,61 @@ TEST(InjectedRowsTest, MultiSectionPositionsAndRotationsMatchTransformers) {
                                                  std::as_writable_bytes(std::span(staged))));
   }
 
+  // QSA block positions (kBlockPositions): each block b at logical cell
+  // b * ratio gets the actual per-axis M-RoPE rotary coordinates of cell
+  // b * ratio. For a 16x16 image occupying 256 cache rows, following text
+  // advances rotary position by 16 (not 256).
+  {
+    constexpr std::uint32_t ratio = 32;
+    constexpr std::uint64_t blocks = 12;
+    const kn::InputSlot bp_slot{.segment = 0,
+                                .kind = kn::InputKind::kBlockPositions,
+                                .cells = {.capacity = blocks, .block = ratio},
+                                .read = blocks,
+                                .sections = 4};
+    const pl::StepShape shape{.segments = {{.slot = 0, .rows = 32, .past = 256}}};
+    const std::array<en::RotaryGrid, 1> img16{{{.first = 0, .t = 1, .h = 16, .w = 16}}};
+    const std::array<std::span<const en::RotaryGrid>, 1> maps{std::span(img16)};
+    std::vector<std::int32_t> staged(4 * blocks, -1);
+    ASSERT_TRUE(en::step_inputs::WriteBlockPositions(bp_slot, shape, maps,
+                                                     std::as_writable_bytes(std::span(staged))));
+    for (std::uint64_t b = 0; b < 8; ++b) {
+      // Cell b * 32 inside 16x16 grid: t=0, h=2*b, w=0, sec3=0.
+      EXPECT_EQ(staged[(0 * blocks) + b], 0) << "b=" << b;
+      EXPECT_EQ(staged[(1 * blocks) + b], static_cast<std::int32_t>(2 * b)) << "b=" << b;
+      EXPECT_EQ(staged[(2 * blocks) + b], 0) << "b=" << b;
+      EXPECT_EQ(staged[(3 * blocks) + b], 0) << "b=" << b;
+    }
+    for (std::uint64_t b = 8; b < blocks; ++b) {
+      // Cell b * 32 is text after the 16x16 image: shift = 16 - 256 = -240.
+      const auto expected = static_cast<std::int32_t>((b * ratio) - 240);
+      for (std::size_t sec = 0; sec < 4; ++sec) {
+        EXPECT_EQ(staged[(sec * blocks) + b], expected) << "sec=" << sec << " b=" << b;
+      }
+    }
+    // Offset image (first=10, 16x16): block 0 is text (0), block 1 (cell 32 ->
+    // grid row 22 = y=1, x=6) is (10, 11, 16, 0), block 9 (cell 288) is text 48.
+    const std::array<en::RotaryGrid, 1> img_off{{{.first = 10, .t = 1, .h = 16, .w = 16}}};
+    const std::array<std::span<const en::RotaryGrid>, 1> maps_off{std::span(img_off)};
+    ASSERT_TRUE(en::step_inputs::WriteBlockPositions(bp_slot, shape, maps_off,
+                                                     std::as_writable_bytes(std::span(staged))));
+    for (std::size_t sec = 0; sec < 4; ++sec) EXPECT_EQ(staged[(sec * blocks) + 0], 0);
+    EXPECT_EQ(staged[(0 * blocks) + 1], 10);
+    EXPECT_EQ(staged[(1 * blocks) + 1], 11);
+    EXPECT_EQ(staged[(2 * blocks) + 1], 16);
+    EXPECT_EQ(staged[(3 * blocks) + 1], 0);
+    for (std::size_t sec = 0; sec < 4; ++sec) EXPECT_EQ(staged[(sec * blocks) + 9], 48);
+    // Text-only (empty rotary map): b * ratio in every section.
+    const std::array<std::span<const en::RotaryGrid>, 1> empty_maps{{}};
+    ASSERT_TRUE(en::step_inputs::WriteBlockPositions(bp_slot, shape, empty_maps,
+                                                     std::as_writable_bytes(std::span(staged))));
+    for (std::size_t sec = 0; sec < 4; ++sec) {
+      for (std::uint64_t b = 0; b < blocks; ++b) {
+        EXPECT_EQ(staged[(sec * blocks) + b], static_cast<std::int32_t>(b * ratio));
+      }
+    }
+  }
+
   // The rotations at those positions: kMulti (Qwen2-VL) and
   // kInterleavedMulti (Qwen3-VL's text) on the reference executor.
   for (std::size_t k = 1; k < cases->size(); ++k) {

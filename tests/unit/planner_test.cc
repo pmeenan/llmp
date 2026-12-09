@@ -2268,6 +2268,7 @@ TEST(PlannerPatternTest, GdnCommitMappedStateAllowsOnlyEliminatedReads) {
   }
 }
 
+constexpr ir::InputParams kPositions1{.fact = ir::InputFact::kPositions, .sections = 1};
 constexpr ir::InputParams kPositions4{.fact = ir::InputFact::kPositions, .sections = 4};
 
 TEST(PlannerPatternTest, QsaSelectionChecksItsFixedWeightsMasksAndBias) {
@@ -2280,7 +2281,7 @@ TEST(PlannerPatternTest, QsaSelectionChecksItsFixedWeightsMasksAndBias) {
   for (int mutation : {0, 1, 2, 3, 4, 5, 6}) {
     SCOPED_TRACE(mutation);
     ir::Builder b;
-    b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({4})), {}, kPositions4);
+    b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})), {}, kPositions1);
     const TensorId q = b.Input(F32({2, 2, 1}));
     const TensorId k = b.Input(F32({2, 4, 1}));
     const TensorId v = b.Input(F32({2, 4, 1}));
@@ -2322,7 +2323,7 @@ TEST(PlannerPatternTest, QsaPoolingDoesNotDropRotationFrequencyFactors) {
   for (bool frequencies : {false, true}) {
     SCOPED_TRACE(frequencies);
     ir::Builder b;
-    b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({4})), {}, kPositions4);
+    b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})), {}, kPositions1);
     const TensorId raw = b.Input(F32({2, 4}));
     const TensorId blocks =
         b.State(ir::Dense(Encoding::kBF16, ir::ShapeOf({2, 2})), ir::StateRef{});
@@ -2361,7 +2362,7 @@ TEST(PlannerPatternTest, QsaPositionsAreTheTypedInputNotANamedOne) {
   };
   const auto build = [](std::string_view name, ir::InputParams fact) {
     ir::Builder b;
-    b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({4})), name, fact);
+    b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})), name, fact);
     const TensorId raw = b.Input(F32({2, 4}));
     const TensorId blocks =
         b.State(ir::Dense(Encoding::kBF16, ir::ShapeOf({2, 2})), ir::StateRef{});
@@ -2381,19 +2382,19 @@ TEST(PlannerPatternTest, QsaPositionsAreTheTypedInputNotANamedOne) {
     const MatchContext c(built.graph, selection, nullptr);
     return fusions::MeanPoolNormRopeStoreMatch(c, built.graph.producer(built.stored)).has_value();
   };
-  const Built typed = build("", kPositions4);
-  const Built named = build("positions.4", {});
+  const Built typed = build("", kPositions1);
+  const Built named = build("positions", {});
   const Built other = build("anything", {});
-  const Built two = build("positions.4", {.fact = ir::InputFact::kPositions, .sections = 2});
+  const Built four = build("positions.4", kPositions4);
   EXPECT_TRUE(matches(typed));
-  EXPECT_TRUE(matches(build("renamed", kPositions4)));
+  EXPECT_TRUE(matches(build("renamed", kPositions1)));
   EXPECT_FALSE(matches(named));
-  EXPECT_FALSE(matches(two));
+  EXPECT_FALSE(matches(four));
   // Names stay out of the digest; the fact is in it.
   EXPECT_EQ(named.graph.Digest(), other.graph.Digest());
-  EXPECT_EQ(typed.graph.Digest(), build("renamed", kPositions4).graph.Digest());
+  EXPECT_EQ(typed.graph.Digest(), build("renamed", kPositions1).graph.Digest());
   EXPECT_NE(typed.graph.Digest(), named.graph.Digest());
-  EXPECT_NE(typed.graph.Digest(), two.graph.Digest());
+  EXPECT_NE(typed.graph.Digest(), four.graph.Digest());
 }
 
 TEST(PlannerIrTest, InputFactsAreChecked) {

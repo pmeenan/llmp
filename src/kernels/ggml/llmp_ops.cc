@@ -5689,8 +5689,9 @@ ggml_tensor* QsaPrepStreaming(ggml_context* context, ggml_tensor* x, ggml_tensor
 
 ggml_tensor* QsaPoolStreaming(ggml_context* context, ggml_tensor* raw, ggml_tensor* blocks,
                               ggml_tensor* weight, ggml_tensor* positions,
-                              const QsaStreamingParams& params) {
-  auto* node = Custom(context, GGML_TYPE_I32, {1, 1, 1, 1}, {raw, blocks, weight, positions},
+                              ggml_tensor* block_positions, const QsaStreamingParams& params) {
+  auto* node = Custom(context, GGML_TYPE_I32, {1, 1, 1, 1},
+                      {raw, blocks, weight, positions, block_positions},
                       kTagQsaPoolStreaming.data());
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset, &params, sizeof(params));
   return node;
@@ -5799,14 +5800,18 @@ std::expected<void, KernelFailure> CheckQsaGateQuantize(const ggml_tensor* node)
 }
 
 ggml_tensor* QsaPool(ggml_context* context, ggml_tensor* raw, ggml_tensor* blocks,
-                     ggml_tensor* weight, ggml_tensor* positions, std::int64_t ratio, float eps,
-                     float theta_scale) {
-  ggml_tensor* node = WithInts(Custom(context, GGML_TYPE_I32, {1, 1, 1, 1},
-                                      {raw, blocks, weight, positions}, kTagQsaPool.data()),
-                               {raw->ne[0], ratio, positions->ne[0] / 4});
+                     ggml_tensor* weight, ggml_tensor* positions, ggml_tensor* block_positions,
+                     std::int64_t ratio, float eps, float theta_scale, std::uint32_t sections) {
+  ggml_tensor* node = WithInts(
+      Custom(context, GGML_TYPE_I32, {1, 1, 1, 1},
+             {raw, blocks, weight, positions, block_positions}, kTagQsaPool.data()),
+      {raw->ne[0], ratio, positions->ne[0]});
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 12, &eps, sizeof(eps));
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 16, &theta_scale,
               sizeof(theta_scale));
+  static_assert(kEpsOffset + 24 <= GGML_MAX_OP_PARAMS);
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 20, &sections,
+              sizeof(sections));
   return node;
 }
 
@@ -5833,9 +5838,15 @@ ggml_tensor* QsaAttn(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml
 
 namespace {
 
-// The selection's and the pool's positions: I32 [4 · t], packed.
+// The prep's and block-positions' four-section rotary positions: I32 [4 · n], packed.
 bool Positions(const ggml_tensor* positions, std::int64_t t) {
   return positions->type == GGML_TYPE_I32 && Shaped(positions, 4 * t, 1, 1) && Packed(positions) &&
+         Aligned(positions, 4);
+}
+
+// The selection's and pool's logical cache positions: I32 [t], packed.
+bool LogicalPositions(const ggml_tensor* positions, std::int64_t t) {
+  return positions->type == GGML_TYPE_I32 && Shaped(positions, t, 1, 1) && Packed(positions) &&
          Aligned(positions, 4);
 }
 
@@ -5848,56 +5859,57 @@ bool Bf16Rows(const ggml_tensor* t, std::int64_t d) {
 }  // namespace
 
 std::expected<void, KernelFailure> CheckQsaPool(const ggml_tensor* node) {
-  if (auto checked = CheckCustom(node, LlmpOp::kQsaPool, 4); !checked) {
+  if (auto checked = CheckCustom(node, LlmpOp::kQsaPool, 5); !checked) {
     return checked;
   }
   const ggml_tensor* raw = node->src[0];
   const ggml_tensor* blocks = node->src[1];
   const ggml_tensor* weight = node->src[2];
   const ggml_tensor* positions = node->src[3];
+  const ggml_tensor* block_positions = node->src[4];
   const bool streaming = QsaStreaming(node);
   const auto p = QsaStreamingParamsOf(node);
   const std::int64_t d = streaming ? raw->ne[0] : LlmpOpInt(node, 0);
   const std::int64_t ratio = streaming ? p.step : LlmpOpInt(node, 1);
-  const std::int64_t t = streaming ? positions->ne[0] / 4 : LlmpOpInt(node, 2);
+  const std::int64_t t = streaming ? positions->ne[0] : LlmpOpInt(node, 2);
   const float eps = LlmpOpFloat(node, 3);
   const float theta_scale = LlmpOpFloat(node, 4);
-  // A block rotates at its first cell (text-only positions): no sections.
-  if (streaming && p.sections != 0) return Rejected("a QSA pool takes no IMROPE sections");
   if ((streaming ? !QsaStreamingScalars(p, static_cast<std::uint64_t>(d))
                  : d < 64 || d % 32 != 0 || d > 512 || ratio < 1 || ratio > 32 ||
                        !std::isfinite(eps) || eps < 0.0F || !std::isfinite(theta_scale)) ||
       t < 1 || t > INT32_MAX) {
     return Rejected("keys of 64 to 512 values (whole warps), blocks of 1 to 32 cells");
   }
+  const std::int64_t block_pos_count = block_positions->ne[0] / 4;
   if (!IsF32(raw) || raw->ne[0] != d || raw->ne[2] != 1 || raw->ne[3] != 1 || !Packed(raw) ||
       !Aligned(raw, 4) ||
       (streaming ? blocks->type != GGML_TYPE_BF16 || blocks->ne[0] != d || blocks->ne[2] != 1 ||
                        blocks->ne[3] != 1 || !Packed(blocks) || !Aligned(blocks, 2)
                  : !Bf16Rows(blocks, d)) ||
       blocks->ne[1] < raw->ne[1] / ratio || !Vector(weight, d) || (streaming && !Packed(weight)) ||
-      !Aligned(weight, 4) || !Positions(positions, t) || node->type != GGML_TYPE_I32 ||
-      !Shaped(node, 1, 1, 1)) {
+      !Aligned(weight, 4) || !LogicalPositions(positions, t) || block_pos_count < 1 ||
+      block_pos_count > blocks->ne[1] || !Positions(block_positions, block_pos_count) ||
+      node->type != GGML_TYPE_I32 || !Shaped(node, 1, 1, 1)) {
     return Rejected(
-        "F32 raw keys [d, cells], BF16 block keys [d, cells / ratio], an F32 weight [d] and "
-        "I32 positions [4 · t], into an I32 marker");
+        "F32 raw keys [d, cells], BF16 block keys [d, cells / ratio], an F32 weight [d], "
+        "I32 logical positions [t] and I32 block positions [4 · blocks], into an I32 marker");
   }
   if (std::cmp_greater(raw->ne[1], kInt32Max) || std::cmp_greater(blocks->ne[1], kInt32Max)) {
     return Rejected("caches within the kernel's 32-bit cells");
   }
   if (streaming) {
-    for (const auto* tensor : {node, raw, blocks, weight, positions})
+    for (const auto* tensor : {node, raw, blocks, weight, positions, block_positions})
       if (!WithinRoot(tensor) || !SinkhornBacking(tensor))
         return Rejected("QSA pool needs current views contained in every parent");
   }
-  if (AnyEmpty({node, raw, blocks, weight, positions}) ||
-      !AllSane({node, raw, blocks, weight, positions}) ||
-      !AllCurrent({node, raw, blocks, weight, positions})) {
+  if (AnyEmpty({node, raw, blocks, weight, positions, block_positions}) ||
+      !AllSane({node, raw, blocks, weight, positions, block_positions}) ||
+      !AllCurrent({node, raw, blocks, weight, positions, block_positions})) {
     return Rejected("llmp.qsa.pool on an empty, unmeasurable or stale tensor");
   }
   // The block keys are written in place: nothing the kernel reads shares
   // their bytes, and the marker is apart from everything.
-  for (const ggml_tensor* tensor : {raw, weight, positions}) {
+  for (const ggml_tensor* tensor : {raw, weight, positions, block_positions}) {
     if (!Disjoint(blocks, tensor, false) || !Disjoint(node, tensor, false)) {
       return Rejected("llmp.qsa.pool's block keys or marker overlap an operand");
     }
@@ -5925,6 +5937,7 @@ std::expected<void, KernelFailure> CheckQsaOwnersPoolStore(
   const int ratio = LlmpOpInt(pools[0], 1);
   const float eps = LlmpOpFloat(pools[0], 3);
   const float theta_scale = LlmpOpFloat(pools[0], 4);
+  const int sections = LlmpOpInt(pools[0], 5);
   const ggml_tensor* weight0 = pools[0]->src[2];
   for (std::size_t i = 0; i < n; ++i) {
     const ggml_tensor* st = stores[i];
@@ -5935,7 +5948,7 @@ std::expected<void, KernelFailure> CheckQsaOwnersPoolStore(
     const int t = LlmpOpInt(pl, 2);
     if (LlmpOpInt(pl, 0) != d || LlmpOpInt(pl, 1) != ratio || t < 1 || t > ratio ||
         LlmpOpFloat(pl, 3) != eps || LlmpOpFloat(pl, 4) != theta_scale ||
-        pl->src[2]->data != weight0->data) {
+        LlmpOpInt(pl, 5) != sections || pl->src[2]->data != weight0->data) {
       return Rejected(
           "llmp.qsa.owners_pool_store requires matching QsaPool parameters (1 <= t <= ratio) and "
           "weight");
@@ -5968,8 +5981,8 @@ std::expected<void, KernelFailure> CheckQsaOwnersPoolStore(
       }
     }
     for (std::size_t b = 0; b < n; ++b) {
-      for (const ggml_tensor* in_t :
-           {stores[b]->src[0], stores[b]->src[1], pools[b]->src[2], pools[b]->src[3]}) {
+      for (const ggml_tensor* in_t : {stores[b]->src[0], stores[b]->src[1], pools[b]->src[2],
+                                      pools[b]->src[3], pools[b]->src[4]}) {
         if (!Disjoint(out_raw_a, in_t, false) || !Disjoint(out_blk_a, in_t, false)) {
           return Rejected("llmp.qsa.owners_pool_store output overlaps an input");
         }
@@ -6029,7 +6042,7 @@ std::expected<void, KernelFailure> CheckQsaTopK(const ggml_tensor* node) {
       CheckSetRowsExt(pool).has_value() && pool->src[0]->ne[1] == n_blocks &&
       pool->src[0]->type == GGML_TYPE_BF16 && pool->src[1]->type == GGML_TYPE_I64;
   if (!IsF32(q) || !Shaped(q, layout.d, layout.heads, t) || !Packed(q) || !Aligned(q, 16) ||
-      !Bf16Rows(blocks, layout.d) || blocks->ne[1] < n_blocks || !Positions(positions, t) ||
+      !Bf16Rows(blocks, layout.d) || blocks->ne[1] < n_blocks || !LogicalPositions(positions, t) ||
       (!native_pool && !indexed_store) || node->type != GGML_TYPE_I32 ||
       !Shaped(node, QsaTopKRow(width), t, 1) || !Packed(node) || !Aligned(node, 16)) {
     return Rejected(

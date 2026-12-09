@@ -171,6 +171,24 @@ std::expected<void, std::string> WritePositions(
   return values.Finish();
 }
 
+std::expected<void, std::string> WriteBlockPositions(
+    const kn::InputSlot& in, const pl::StepShape& shape,
+    std::span<const std::span<const RotaryGrid>> rotary, std::span<std::byte> out) {
+  if (in.segment == ir::kJoinedSegment || in.segment >= shape.segments.size()) {
+    return Error("a block positions input names no segment");
+  }
+  if (rotary.size() != shape.segments.size()) return Error("rotary maps of other segments");
+  if (in.cells.block == 0) return Error("block positions of a tensor of no blocks");
+  const auto map = in.sections > 1 ? rotary[in.segment] : std::span<const RotaryGrid>{};
+  if (!ValidRotary(map)) return Error("a segment's rotary map is not sorted grids");
+  llmp::components::InputValueSink values(out, sizeof(std::int32_t), true);
+  for (std::uint32_t sec = 0; sec < std::max<std::uint32_t>(in.sections, 1); ++sec) {
+    RotaryBlockPositions(map, in.read, in.cells.block, sec,
+                         [&](std::int32_t v) { values.push_back(v); });
+  }
+  return values.Finish();
+}
+
 std::expected<void, std::string> WriteSequenceBounds(
     const pl::StepShape& shape, std::span<const std::span<const std::uint32_t>> packed_lengths,
     std::span<std::byte> out) {

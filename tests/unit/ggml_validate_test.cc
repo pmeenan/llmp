@@ -102,7 +102,7 @@ TEST_F(GgmlValidateTest, QsaSelectionAcceptsOnlyItsActualBf16IndexedUpdate) {
   auto* store = ggml_set_rows(context(), blocks, values, ids);
   ASSERT_TRUE(kg::CheckSetRowsExt(store));
   auto* q = Bound(ggml_new_tensor_3d(context(), GGML_TYPE_F32, 128, 4, 1));
-  auto* positions = Bound(ggml_new_tensor_1d(context(), GGML_TYPE_I32, 4));
+  auto* positions = Bound(ggml_new_tensor_1d(context(), GGML_TYPE_I32, 1));
   auto* top = Bound(kg::QsaTopK(context(), q, blocks, positions, store, 3, 4, 2));
   ASSERT_TRUE(kg::CheckQsaTopK(top));
   const ggml_tensor held = *store;

@@ -187,6 +187,41 @@ void RotaryPositions(std::span<const RotaryGrid> map, std::uint32_t past, std::u
   }
 }
 
+// Block starts {0, ratio, 2 * ratio, ..., (blocks - 1) * ratio}'s rotary
+// positions in `section` (0 to 3) under a valid `map`, each passed to `out`
+// in order. Without a map every section is the block's first cell itself.
+template <typename Out>
+void RotaryBlockPositions(std::span<const RotaryGrid> map, std::uint64_t blocks,
+                          std::uint32_t ratio, std::uint32_t section, Out&& out) {
+  std::int64_t shift = 0;
+  std::size_t at = 0;
+  for (std::uint64_t b = 0; b < blocks; ++b) {
+    const std::uint64_t c = b * ratio;
+    while (at < map.size() && c >= map[at].first + map[at].rows()) {
+      shift += static_cast<std::int64_t>(std::max({map[at].t, map[at].h, map[at].w})) -
+               static_cast<std::int64_t>(map[at].rows());
+      ++at;
+    }
+    if (at < map.size() && c >= map[at].first) {
+      const RotaryGrid& g = map[at];
+      const std::int64_t start = std::int64_t{g.first} + shift;
+      const std::uint64_t r = c - g.first;
+      const std::uint64_t hw = std::uint64_t{g.h} * g.w;
+      const std::uint64_t ti = r / hw;
+      const std::uint64_t rem = r % hw;
+      const std::int64_t value = [&]() -> std::int64_t {
+        if (section == 0) return start + static_cast<std::int64_t>(ti);
+        if (section == 1) return start + static_cast<std::int64_t>(rem / g.w);
+        if (section == 2) return start + static_cast<std::int64_t>(rem % g.w);
+        return 0;
+      }();
+      out(static_cast<std::int32_t>(value));
+    } else {
+      out(static_cast<std::int32_t>(static_cast<std::int64_t>(c) + shift));
+    }
+  }
+}
+
 }  // namespace llmp::engine
 
 #endif  // LLMP_ENGINE_INJECTED_ROWS_H_

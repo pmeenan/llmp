@@ -3351,16 +3351,16 @@ std::optional<Match> InterleavedNormRopeMatch(const MatchContext& c, NodeId anch
 
 namespace {
 
-// The step's positions in four sections (QSA's rotations'): the input
-// whose typed fact says so (ir::InputParams, which the digest holds; never
-// its name).
-TensorId Positions4(const MatchContext& c) {
+// The step's logical cache positions (1-section: each row's cell index, never
+// a media grid's rotary coordinates): the input whose typed fact says so
+// (ir::InputParams, which the digest holds; never its name).
+TensorId Positions1(const MatchContext& c) {
   const ir::Graph& g = c.graph();
-  constexpr ir::InputParams kFour{.fact = ir::InputFact::kPositions, .sections = 4};
+  constexpr ir::InputParams kOne{.fact = ir::InputFact::kPositions, .sections = 1};
   for (const TensorId t : g.inputs()) {
     const ir::Node& leaf = g.node(g.producer(t));
     if (g.tensor(t).role == ir::Role::kInput && leaf.key == Prim(Op::kInput) &&
-        leaf.Params<ir::InputParams>() == kFour) {
+        leaf.Params<ir::InputParams>() == kOne) {
       return t;
     }
   }
@@ -3911,7 +3911,7 @@ std::optional<Match> MeanPoolNormRopeStoreMatch(const MatchContext& c, NodeId an
   if (!b.Closed(outs)) {
     return std::nullopt;
   }
-  const TensorId positions = Positions4(c);
+  const TensorId positions = Positions1(c);
   if (!positions.valid()) {
     return std::nullopt;
   }
@@ -4033,7 +4033,7 @@ std::optional<Match> BlockSparseAttentionMatch(const MatchContext& c, NodeId anc
   if (!b.Closed(outs)) {
     return std::nullopt;
   }
-  const TensorId positions = Positions4(c);
+  const TensorId positions = Positions1(c);
   if (!positions.valid()) {
     return std::nullopt;
   }

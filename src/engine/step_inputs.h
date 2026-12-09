@@ -56,6 +56,14 @@ std::expected<void, std::string> WritePositions(
     std::span<const std::span<const RotaryGrid>> rotary, std::span<std::byte> out,
     std::span<const std::span<const std::uint32_t>> packed_lengths = {});
 
+// A block-positions input (kernels::InputKind::kBlockPositions): its `sections`
+// copies one after another, each the `read` blocks' first cells (b * block) at
+// their rotary positions under the segment's rotary map (`rotary`), or the
+// cell itself when the map is empty or `sections <= 1`.
+std::expected<void, std::string> WriteBlockPositions(
+    const kernels::InputSlot& input, const planner::StepShape& shape,
+    std::span<const std::span<const RotaryGrid>> rotary, std::span<std::byte> out);
+
 // Per-row sequence bounds (kernels::InputKind::kSequenceBounds, I32 [2, rows]):
 // writes [start, end) for every step row, splitting packed stateless segments
 // by `packed_lengths[s]` and using the full segment range otherwise.

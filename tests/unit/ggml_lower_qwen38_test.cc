@@ -2536,8 +2536,11 @@ TEST(GgmlLowerQwen38Test, QsaStreamingRefusesMalformedPhysicalNodesAndAliases) {
   *x = saved_x;
   auto* raw = bind(ggml_new_tensor_2d(c, GGML_TYPE_F32, d, 5 * ratio));
   auto* blocks = bind(ggml_new_tensor_2d(c, GGML_TYPE_BF16, d, 5));
+  auto* logical_positions = bind(ggml_new_tensor_1d(c, GGML_TYPE_I32, rows));
+  auto* block_positions = bind(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * 5));
   params.step = ratio;
-  auto* pool = bind(kg::QsaPoolStreaming(c, raw, blocks, weight, positions, params));
+  auto* pool = bind(
+      kg::QsaPoolStreaming(c, raw, blocks, weight, logical_positions, block_positions, params));
   ASSERT_TRUE(kg::CheckQsaPoolSchedule(pool, true));
   EXPECT_FALSE(kg::CheckQsaPoolSchedule(pool, false));
   const auto saved_weight = *weight;
@@ -2561,7 +2564,7 @@ TEST(GgmlLowerQwen38Test, QsaStreamingRefusesMalformedPhysicalNodesAndAliases) {
   EXPECT_FALSE(kg::CheckQsaPool(pool));
   *weight = saved_weight;
   const auto saved_blocks = *blocks;
-  for (const auto* operand : {raw, weight, positions, pool}) {
+  for (const auto* operand : {raw, weight, logical_positions, block_positions, pool}) {
     blocks->data = operand->data;
     EXPECT_FALSE(kg::CheckQsaPool(pool));
   }
@@ -4907,9 +4910,7 @@ TEST(GgmlLowerQwen38Test, QsaFp8KvLowersDenseAndSparseSteps) {
                               {.narrow = !pl::Disabled(im.policy, "narrow_final")});
     ASSERT_TRUE(step.has_value()) << step.error();
     std::vector<ir::TensorId> staged;
-    for (const co::StepInput& in : step->inputs) {
-      if (in.kind != co::InputKind::kCellPositions) staged.push_back(in.tensor);
-    }
+    for (const co::StepInput& in : step->inputs) staged.push_back(in.tensor);
     pl::PlanOptions opts{.capturable = true,
                          .staged = staged,
                          .written = &kg::WrittenBytes,
@@ -5301,5 +5302,71 @@ TEST(GgmlLowerQwen38Test, HcBf16ResidualCompactionGatedAndRespectsBoundaries) {
     EXPECT_EQ(bf16_out, 1);
     EXPECT_EQ(bf16_in, 1);
     EXPECT_EQ(plain_f32, 2);
+  }
+}
+
+TEST(GgmlLowerQwen38Test, FusedQsaAcceptsLargeAndNonPowerOfTwoPoolingRatios) {
+  const auto registry = PlanningRegistry();
+  const Import& imp = ImportOf(fx::Form::kGguf);
+  const std::array<std::span<const co::BoundTensor>, 1> artifacts{imp.source.tensors};
+  struct Case {
+    std::int64_t ratio;
+    std::int64_t budget;
+    std::uint32_t context;
+    std::uint32_t rows;
+    std::uint32_t past;
+    std::uint32_t read;
+  };
+  for (const Case c : {Case{.ratio = 512,
+                            .budget = 1024,
+                            .context = 4096,
+                            .rows = 1,
+                            .past = 2047,
+                            .read = 4096},
+                       Case{.ratio = 384,
+                            .budget = 256,
+                            .context = 750,
+                            .rows = 750,
+                            .past = 0,
+                            .read = 750}}) {
+    SCOPED_TRACE(std::format("ratio={} budget={} context={}", c.ratio, c.budget, c.context));
+    sp::ModelSpec spec = *imp.spec;
+    for (auto& layer : spec.stages[0].layers) {
+      for (auto& comp : layer.components) {
+        if (comp.kind == "attention.qsa") {
+          for (auto& p : comp.params) {
+            if (p.name == "ratio") p.value = sp::ParamValue(c.ratio);
+            if (p.name == "budget") p.value = sp::ParamValue(c.budget);
+          }
+        }
+      }
+    }
+    auto layout = co::StageLayout(spec, 0, c.context, c.rows);
+    ASSERT_TRUE(layout) << layout.error();
+    const pl::StepShape shape{
+        .segments = {{.slot = 0, .rows = c.rows, .past = c.past, .read_cells = c.read, .outputs = 1}}};
+    const co::Bindings bindings{.tensors = imp.source.tensors,
+                                .state = &*layout,
+                                .artifacts = artifacts};
+    auto step = co::BuildStep(spec, 0, shape, bindings);
+    ASSERT_TRUE(step) << step.error();
+    std::vector<ir::TensorId> staged;
+    for (const co::StepInput& in : step->inputs) {
+      if (in.kind != co::InputKind::kCellPositions) staged.push_back(in.tensor);
+    }
+    auto plan = pl::Plan(step->graph.Clone(), registry, Gb10(), imp.policy,
+                         {.staged = staged,
+                          .written = &kg::WrittenBytes,
+                          .within = &kg::WithinRoot,
+                          .shape = &shape});
+    ASSERT_TRUE(plan) << llmp::test_support::Failed(plan, &pl::PlanFailure::detail).value_or("");
+    const kn::Addresses addresses{};
+    auto lowered = kg::LowerStep({*plan, *step, shape, addresses}, registry, Device());
+    ASSERT_TRUE(lowered)
+        << llmp::test_support::Failed(lowered, &kg::KernelFailure::detail).value_or("");
+    const bool has_pool = std::ranges::any_of(lowered->plan.steps, [](const kg::PlanStep& s) {
+      return s.implementation == kg::kQsaPoolStreamingName;
+    });
+    EXPECT_TRUE(has_pool);
   }
 }

@@ -2178,7 +2178,7 @@ ggml_tensor* QsaPrepStreaming(ggml_context* context, ggml_tensor* x, ggml_tensor
                               const QsaStreamingParams& params);
 ggml_tensor* QsaPoolStreaming(ggml_context* context, ggml_tensor* raw, ggml_tensor* blocks,
                               ggml_tensor* weight, ggml_tensor* positions,
-                              const QsaStreamingParams& params);
+                              ggml_tensor* block_positions, const QsaStreamingParams& params);
 std::expected<void, KernelFailure> CheckQsaPrepSchedule(const ggml_tensor* node, bool streaming);
 std::expected<void, KernelFailure> CheckQsaPoolSchedule(const ggml_tensor* node, bool streaming);
 std::expected<void, KernelFailure> RunQsaPrepStreaming(LaunchContext& launch, ggml_tensor* node);
@@ -2229,11 +2229,13 @@ std::expected<void, KernelFailure> RunQsaGateQuantize(LaunchContext& launch, ggm
 //
 // `raw` F32 [d, cells] (the raw key cache, as its set_rows node),
 // `blocks` BF16 [d, cells / ratio] (the block keys, written in place),
-// `weight` F32 [d], `positions` I32 [4 · t] (the first t read): I32 [1]. d
-// a multiple of 32, at most 512, 64 rotated dimensions.
+// `weight` F32 [d], `positions` I32 [t] (logical cache offsets),
+// `block_positions` I32 [4 · block_count] (per-axis rotary positions of each
+// block's first cell, section-major): I32 [1]. d a multiple of 32, at most
+// 512, 64 rotated dimensions.
 ggml_tensor* QsaPool(ggml_context* context, ggml_tensor* raw, ggml_tensor* blocks,
-                     ggml_tensor* weight, ggml_tensor* positions, std::int64_t ratio, float eps,
-                     float theta_scale);
+                     ggml_tensor* weight, ggml_tensor* positions, ggml_tensor* block_positions,
+                     std::int64_t ratio, float eps, float theta_scale, std::uint32_t sections = 0);
 // `q` F32 [d, heads, t] (indexer queries), `blocks` BF16
 // [d, at least n_blocks] (the block keys), `positions` as the pool's,
 // `pool` its llmp.qsa.pool node: I32 [QsaTopKRow(width), t]. Draws scratch

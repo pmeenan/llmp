@@ -58,8 +58,13 @@ std::optional<std::uint64_t> CellsOf(const StateTensorContract& t, std::uint32_t
                                      std::uint32_t max_rows, std::uint32_t span_rows,
                                      bool reread = false) {
   switch (t.cells) {
-    case CellRule::kPerPosition:
-      return Pad(context, t.cell_pad);
+    case CellRule::kPerPosition: {
+      const auto padded = Pad(context, t.cell_pad);
+      if (!padded || t.read_block == 0) return padded;
+      const auto blocks = Pad(context, t.read_block);
+      if (!blocks) return std::nullopt;
+      return *blocks <= *padded ? padded : Pad(*blocks, t.cell_pad);
+    }
     case CellRule::kRing:
       // A chunked ring holds two chunks (ChunkReadOf), and always a chunk's
       // rows beside its window. A plain one holds its window and a bounded
@@ -82,7 +87,11 @@ std::optional<std::uint64_t> CellsOf(const StateTensorContract& t, std::uint32_t
       } else {
         const auto read = Pad(context, t.cell_pad);
         if (!read) return std::nullopt;
-        return CeilDiv(*read, t.block_ratio);
+        const auto blocks = Pad(context, t.block_ratio);
+        if (!blocks) return std::nullopt;
+        const auto span = *blocks <= *read ? read : Pad(*blocks, t.cell_pad);
+        if (!span) return std::nullopt;
+        return CeilDiv(*span, t.block_ratio);
       }
     case CellRule::kFixed:
       return t.fixed_cells;
@@ -134,6 +143,9 @@ std::optional<std::string> Invalid(const StateTensorContract& t) {
   if (t.block_ratio != 0 && t.cells != CellRule::kPerBlock) {
     return "only a block tensor declares a block ratio";
   }
+  if (t.read_block != 0 && t.cells != CellRule::kPerPosition) {
+    return "only a per-position tensor declares a read block";
+  }
   if (t.fixed_cells != 0 && t.cells != CellRule::kFixed && t.cells != CellRule::kPositionRing) {
     return "only fixed state or a position ring declares fixed cells";
   }
@@ -178,8 +190,11 @@ std::uint64_t UsedCells(const StateLayoutDerived& layout, const Item& item, std:
   // Read alignment cannot overflow 64 bits from 32-bit operands.
   const std::uint64_t aligned = CeilDiv(positions, align) * align;
   switch (t.cells) {
-    case CellRule::kPerPosition:
-      return std::min(item.cells, aligned);
+    case CellRule::kPerPosition: {
+      const std::uint64_t need =
+          t.read_block != 0 ? CeilDiv(aligned, t.read_block) * t.read_block : aligned;
+      return std::min(item.cells, need);
+    }
     case CellRule::kRing:
       return t.ring_reads_whole ? item.cells : std::min(item.cells, aligned);
     case CellRule::kPerBlock:
@@ -187,7 +202,10 @@ std::uint64_t UsedCells(const StateLayoutDerived& layout, const Item& item, std:
         const std::uint64_t blocks = std::max<std::uint64_t>(1, CeilDiv(positions, t.block_ratio));
         return std::min(item.cells, CeilDiv(blocks, t.cell_pad) * t.cell_pad);
       } else {
-        const std::uint64_t padded = CeilDiv(layout.context, t.cell_pad) * t.cell_pad;
+        const std::uint64_t base = CeilDiv(layout.context, t.cell_pad) * t.cell_pad;
+        const std::uint64_t need = CeilDiv(layout.context, t.block_ratio) * t.block_ratio;
+        const std::uint64_t padded =
+            need <= base ? base : CeilDiv(need, t.cell_pad) * t.cell_pad;
         return std::min(item.cells, CeilDiv(std::min(padded, aligned), t.block_ratio));
       }
     case CellRule::kFixed:
@@ -1010,6 +1028,7 @@ std::string KeptLayoutId(const base::Sha256Digest& spec,
       if (t.replayable) hash.Update("replayable\n");
       if (t.chunked) hash.Update("chunked\n");
       if (t.mla_fp8_split) hash.Update("mla_fp8_split\n");
+      if (t.read_block != 0) hash.Update(std::format("read_block {}\n", t.read_block));
     }
     for (const auto& b : s.borrowed) {
       hash.Update(std::format("borrowed {} {} {}:{} {} {}\n", b.layer, b.tensor,

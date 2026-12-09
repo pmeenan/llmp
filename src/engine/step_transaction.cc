@@ -1714,13 +1714,12 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
         std::fill(out.begin() + static_cast<std::ptrdiff_t>(request.step_bytes.size()), out.end(),
                   std::byte{0});
         return {};
-      case kn::InputKind::kBlockPositions:
-        // A block's rotation is at its first cell's position (QSA's block
-        // keys), which its kernels take as the cell (text-only rotation):
-        // a slot with media grids is refused until they take rotary maps.
-        if (!joined && !request.work[segment].rotary.empty())
-          return Error("block positions under a rotary map (media rows) are not implemented");
-        [[fallthrough]];
+      case kn::InputKind::kBlockPositions: {
+        std::array<std::span<const RotaryGrid>, Frame::kOwners> rotary{};
+        for (std::size_t i = 0; i < shape.segments.size(); ++i) rotary[i] = request.work[i].rotary;
+        return step_inputs::WriteBlockPositions(
+            in, shape, std::span(rotary).first(shape.segments.size()), out);
+      }
       case kn::InputKind::kOutputRows:
       case kn::InputKind::kStoreCells:
       case kn::InputKind::kMask:
@@ -3546,9 +3545,13 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
         case kn::InputKind::kStepBytes:
           std::fill(out.begin(), out.end(), std::byte{0});
           break;
-        case kn::InputKind::kBlockPositions:
-          if (!joined && !passes[p].work[segment].rotary.empty()) return fallback();
-          [[fallthrough]];
+        case kn::InputKind::kBlockPositions: {
+          std::array<std::span<const RotaryGrid>, Frame::kOwners> rotary{};
+          for (std::size_t i = 0; i < seg_count; ++i) rotary[i] = passes[p].work[i].rotary;
+          filled =
+              step_inputs::WriteBlockPositions(in, shape, std::span(rotary).first(seg_count), out);
+          break;
+        }
         case kn::InputKind::kOutputRows:
         case kn::InputKind::kStoreCells:
         case kn::InputKind::kMask:

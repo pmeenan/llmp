@@ -3408,6 +3408,36 @@ TEST(ComponentsQwen38Test, SideNgramHandlesMediaRowsAndStepAcceptsInjectedRows) 
       step->inputs, [](const StepInput& in) { return in.kind == InputKind::kSideRows; }));
 }
 
+TEST(ComponentsQwen38Test, QsaNonPowerOfTwoRatioFinalPrefill) {
+  auto spec = TargetSpec(Sources().gguf, fx::Form::kGguf);
+  ASSERT_TRUE(spec) << spec.error();
+  bool patched = false;
+  for (auto& layer : spec->stages[0].layers) {
+    for (auto& comp : layer.components) {
+      if (comp.kind == "attention.qsa") {
+        for (auto& p : comp.params) {
+          if (p.name == "ratio") p.value = I(384);
+          if (p.name == "budget") p.value = I(256);
+        }
+        patched = true;
+      }
+    }
+  }
+  ASSERT_TRUE(patched);
+  const std::array<std::span<const BoundTensor>, 1> artifacts{Sources().gguf.tensors};
+  for (const std::uint32_t context : {750U, 1000U}) {
+    SCOPED_TRACE(std::format("context={}", context));
+    auto layout = StageLayout(*spec, 0, context, context);
+    ASSERT_TRUE(layout) << layout.error();
+    const planner::StepShape shape{.segments = {Seg(0, context, 0, context, 1)}};
+    const Bindings bindings{.tensors = Sources().gguf.tensors,
+                            .state = &*layout,
+                            .artifacts = artifacts};
+    auto step = BuildStep(*spec, 0, shape, bindings);
+    ASSERT_TRUE(step) << step.error();
+  }
+}
+
 }  // namespace
 
 }  // namespace llmp::components

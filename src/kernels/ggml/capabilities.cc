@@ -5428,7 +5428,10 @@ bool AcceptsQsaPool(const ex::CapabilityQuery& q) {
 // The lowerer authenticates replicated text positions; no section is guessed.
 bool QsaStreamingRope(const ir::RopeParams& r, std::uint64_t d, float eps, std::uint64_t step) {
   std::uint64_t sections = 0;
-  for (const auto section : r.sections) sections += section;
+  for (const auto section : r.sections) {
+    if (section > 255U) return false;
+    sections += section;
+  }
   if (r.mode != ir::RopeMode::kInterleavedMulti || r.inverse || r.table || r.llama3 ||
       r.rotated_dims != UINT32_MAX || r.ext_factor != 0.0F || !std::isfinite(r.base) ||
       !(r.base > 0.0F) || !std::isfinite(r.beta_fast) || !std::isfinite(r.beta_slow) ||
@@ -5491,7 +5494,7 @@ bool AcceptsQsaPoolStreaming(const ex::CapabilityQuery& q) {
       norm->encoding != Encoding::kF32 || !HcNativeStorage(raw, 4) || !HcNativeStorage(blocks, 2) ||
       !HcNativeStorage(norm, 4) || !positions || positions->encoding != Encoding::kI32 ||
       positions->layout != Layout::kDense || positions->ne[0] == 0 ||
-      positions->ne[0] > 4ULL * INT32_MAX || positions->ne[1] != 1 || positions->ne[2] != 1 ||
+      positions->ne[0] > INT32_MAX || positions->ne[1] != 1 || positions->ne[2] != 1 ||
       positions->ne[3] != 1 || !KnownAligned(*positions, 4) ||
       (positions->memory && positions->memory->nb[0] != 4))
     return false;

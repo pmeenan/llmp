@@ -144,7 +144,8 @@ __global__ void __launch_bounds__(32)
     QsaPoolKernel(const float* __restrict__ raw, std::int64_t raw_row, int cells,
                   __nv_bfloat16* __restrict__ blocks, int n_blocks,
                   const float* __restrict__ weight, const std::int32_t* __restrict__ positions,
-                  int t, int d, int ratio, float eps, float theta_scale) {
+                  const std::int32_t* __restrict__ block_positions, int block_pos_stride, int t,
+                  int d, int ratio, float eps, float theta_scale, std::uint32_t sections) {
   ggml_cuda_pdl_sync();
   ggml_cuda_pdl_lc();
   const int lane = static_cast<int>(threadIdx.x);
@@ -155,7 +156,7 @@ __global__ void __launch_bounds__(32)
   }
   const int b = (first / ratio) + static_cast<int>(blockIdx.x);
   const std::int64_t end = static_cast<std::int64_t>(last) + 1;
-  if (b >= end / ratio || b >= n_blocks ||
+  if (b >= end / ratio || b >= n_blocks || b >= block_pos_stride ||
       (static_cast<std::int64_t>(b) + 1) * ratio > static_cast<std::int64_t>(cells)) {
     return;
   }
@@ -184,8 +185,11 @@ __global__ void __launch_bounds__(32)
       v[j] = (v[j] * s) * weight[(32 * j) + lane];
     }
   }
-  const float theta = static_cast<float>(static_cast<std::int64_t>(b) * ratio) *
-                      powf(theta_scale, static_cast<float>(lane));
+  const int rot_pos =
+      block_positions[(static_cast<std::int64_t>(ImropeSection(lane, sections)) *
+                       block_pos_stride) +
+                      b];
+  const float theta = static_cast<float>(rot_pos) * powf(theta_scale, static_cast<float>(lane));
   const float c = cosf(theta);
   const float sn = sinf(theta);
   const float x0 = v[0];
@@ -207,12 +211,14 @@ struct QsaOwnerPoolStoreEntry {
   float* raw_cache;
   __nv_bfloat16* blocks_cache;
   const std::int32_t* positions;
+  const std::int32_t* block_positions;
   std::int64_t values_row;
   std::int64_t raw_row;
   int t;
   int cells;
   int cache_rows;
   int n_blocks;
+  int block_pos_stride;
   bool ids_i32;
 };
 
@@ -223,6 +229,7 @@ struct QsaOwnersPoolStoreArgs {
   int ratio;
   float eps;
   float theta_scale;
+  std::uint32_t sections;
 };
 static_assert(sizeof(QsaOwnersPoolStoreArgs) <= 4096);
 
@@ -273,14 +280,19 @@ __global__ void __launch_bounds__(32)
   const std::int64_t end = static_cast<std::int64_t>(last) + 1;
   const int cells = args.entries[owner].cells;
   const int n_blocks = args.entries[owner].n_blocks;
-  if (b >= end / ratio || b >= n_blocks ||
+  const int block_pos_stride = args.entries[owner].block_pos_stride;
+  if (b >= end / ratio || b >= n_blocks || b >= block_pos_stride ||
       (static_cast<std::int64_t>(b) + 1) * ratio > static_cast<std::int64_t>(cells)) {
     ggml_cuda_pdl_lc();
     return;
   }
   const int slots = d / 32;
-  const float theta = static_cast<float>(static_cast<std::int64_t>(b) * ratio) *
-                      powf(args.theta_scale, static_cast<float>(lane));
+  const int rot_pos =
+      args.entries[owner]
+          .block_positions[(static_cast<std::int64_t>(ImropeSection(lane, args.sections)) *
+                            block_pos_stride) +
+                           b];
+  const float theta = static_cast<float>(rot_pos) * powf(args.theta_scale, static_cast<float>(lane));
   const float c = cosf(theta);
   const float sn = sinf(theta);
   const float inverse = 1.0f / static_cast<float>(ratio);
@@ -405,16 +417,22 @@ __global__ void __launch_bounds__(32)
 
 __global__ void __launch_bounds__(32)
     QsaPoolStreamingKernel(const float* raw, std::int64_t row, int cells, __nv_bfloat16* blocks,
-                           int n_blocks, const float* weight, const std::int32_t* positions, int t,
-                           int d, QsaStreamingParams p) {
+                           int n_blocks, const float* weight, const std::int32_t* positions,
+                           const std::int32_t* block_positions, int block_pos_stride, int t, int d,
+                           QsaStreamingParams p) {
   const std::int64_t first = positions[0], last = positions[t - 1];
   if (first < 0 || last < first) return;
   const std::int64_t b = first / p.step + blockIdx.x;
-  if (b >= (last + 1) / p.step || b >= n_blocks || (b + 1) * p.step > cells) return;
-  const std::int64_t at = b * p.step;
-  QsaNormalizeRotate(
-      QsaMeanRead{raw + b * p.step * row, row, static_cast<int>(p.step)}, weight, blocks + b * d, d,
-      [at](std::int64_t) { return at; }, p);
+  if (b >= (last + 1) / p.step || b >= n_blocks || b >= block_pos_stride ||
+      (b + 1) * p.step > cells)
+    return;
+  const auto pos = [&](std::int64_t pair) -> std::int64_t {
+    return block_positions[(static_cast<std::int64_t>(ImropeSection(pair, p.sections)) *
+                            block_pos_stride) +
+                           b];
+  };
+  QsaNormalizeRotate(QsaMeanRead{raw + b * p.step * row, row, static_cast<int>(p.step)}, weight,
+                     blocks + b * d, d, pos, p);
 }
 
 // ---------------------------------------------------------------- scores
@@ -2550,13 +2568,15 @@ std::expected<void, KernelFailure> RunQsaPoolStreaming(LaunchContext& launch, gg
     const auto p = QsaStreamingParamsOf(node);
     const auto* raw = node->src[0];
     const auto* blocks = node->src[1];
-    const auto t = node->src[3]->ne[0] / 4;
+    const auto t = node->src[3]->ne[0];
+    const auto block_pos_stride = static_cast<int>(node->src[4]->ne[0] / 4);
     QsaPoolStreamingKernel<<<static_cast<unsigned>((t + p.step - 1) / p.step), 32, 0,
                              context.stream()>>>(
         static_cast<const float*>(raw->data), static_cast<std::int64_t>(raw->nb[1] / sizeof(float)),
         static_cast<int>(raw->ne[1]), static_cast<__nv_bfloat16*>(blocks->data),
         static_cast<int>(blocks->ne[1]), static_cast<const float*>(node->src[2]->data),
-        static_cast<const std::int32_t*>(node->src[3]->data), static_cast<int>(t),
+        static_cast<const std::int32_t*>(node->src[3]->data),
+        static_cast<const std::int32_t*>(node->src[4]->data), block_pos_stride, static_cast<int>(t),
         static_cast<int>(raw->ne[0]), p);
   });
 }
@@ -2571,6 +2591,8 @@ std::expected<void, KernelFailure> RunQsaPool(LaunchContext& launch, ggml_tensor
     const int d = LlmpOpInt(node, 0);
     const int ratio = LlmpOpInt(node, 1);
     const int t = LlmpOpInt(node, 2);
+    const int block_pos_stride = static_cast<int>(node->src[4]->ne[0] / 4);
+    const auto sections = static_cast<std::uint32_t>(LlmpOpInt(node, 5));
     const ggml_cuda_kernel_launch_params params(
         dim3(static_cast<unsigned>((t + ratio - 1) / ratio)), dim3(32), 0, context.stream());
     ggml_cuda_kernel_launch(QsaPoolKernel, params, static_cast<const float*>(raw->data),
@@ -2578,8 +2600,9 @@ std::expected<void, KernelFailure> RunQsaPool(LaunchContext& launch, ggml_tensor
                             static_cast<int>(raw->ne[1]), static_cast<__nv_bfloat16*>(blocks->data),
                             static_cast<int>(blocks->ne[1]),
                             static_cast<const float*>(node->src[2]->data),
-                            static_cast<const std::int32_t*>(node->src[3]->data), t, d, ratio,
-                            LlmpOpFloat(node, 3), LlmpOpFloat(node, 4));
+                            static_cast<const std::int32_t*>(node->src[3]->data),
+                            static_cast<const std::int32_t*>(node->src[4]->data), block_pos_stride,
+                            t, d, ratio, LlmpOpFloat(node, 3), LlmpOpFloat(node, 4), sections);
   });
 }
 
@@ -2597,6 +2620,7 @@ std::expected<void, KernelFailure> RunQsaOwnersPoolStore(LaunchContext& launch,
   args.ratio = LlmpOpInt(pool0, 1);
   args.eps = LlmpOpFloat(pool0, 3);
   args.theta_scale = LlmpOpFloat(pool0, 4);
+  args.sections = static_cast<std::uint32_t>(LlmpOpInt(pool0, 5));
   for (std::size_t i = 0; i < n; ++i) {
     const ggml_tensor* st = nodes[i];
     const ggml_tensor* pl = nodes[n + i];
@@ -2608,12 +2632,14 @@ std::expected<void, KernelFailure> RunQsaOwnersPoolStore(LaunchContext& launch,
     e.raw_cache = static_cast<float*>(st->data);
     e.blocks_cache = static_cast<__nv_bfloat16*>(blocks->data);
     e.positions = static_cast<const std::int32_t*>(pl->src[3]->data);
+    e.block_positions = static_cast<const std::int32_t*>(pl->src[4]->data);
     e.values_row = static_cast<std::int64_t>(st->src[0]->nb[1] / sizeof(float));
     e.raw_row = static_cast<std::int64_t>(raw->nb[1] / sizeof(float));
     e.t = LlmpOpInt(pl, 2);
     e.cells = static_cast<int>(raw->ne[1]);
     e.cache_rows = static_cast<int>(st->ne[1]);
     e.n_blocks = static_cast<int>(blocks->ne[1]);
+    e.block_pos_stride = static_cast<int>(pl->src[4]->ne[0] / 4);
     e.ids_i32 = st->src[1]->type == GGML_TYPE_I32;
   }
   const unsigned owners = static_cast<unsigned>(n);

@@ -4190,10 +4190,10 @@ TEST_F(MediaPromptLlmTest, GridsPlaceMediaRowsAndShiftLaterSteps) {
   Close();
 }
 
-// P3b-1a (S1): a target whose steps read QSA's block positions (Qwen3.8
-// Flash Next) refuses a media prompt placed by grids before any work, and a
-// peer's text request on the same model is unaffected.
-TEST_F(MediaPromptLlmTest, BlockPositionModelsRefuseGridsUpFront) {
+// QSA models whose steps read block positions accept M-RoPE media grids and
+// rotate each block key by its first cell's actual per-axis rotary coordinates
+// without affecting a concurrent peer's text request.
+TEST_F(MediaPromptLlmTest, BlockPositionModelsAcceptGridsAndPreservePeer) {
   media_shapes_ = true;
   rotary_shapes_ = true;
   block_positions_ = true;
@@ -4216,10 +4216,11 @@ TEST_F(MediaPromptLlmTest, BlockPositionModelsRefuseGridsUpFront) {
                                               .owner = 0,
                                               .grid_w = 5,
                                               .grid_h = 4}};
-  auto refused = media_branch.BeginMediaPrompt(Prompt(40, 2), media);
-  ASSERT_FALSE(refused.has_value());
-  EXPECT_NE(refused.error().find("QSA"), std::string::npos) << refused.error();
-  EXPECT_FALSE(media_branch.HasRetainedState());
+  auto media_session = media_branch.BeginMediaPrompt(Prompt(40, 2), media);
+  ASSERT_TRUE(media_session.has_value()) << media_session.error();
+  const Ran media_ran = RunAlone(**media_session);
+  EXPECT_FALSE(media_ran.last.empty());
+  EXPECT_EQ(media_branch.history().size(), 40U);
   const Ran ran = RunAlone(**peer_session);
   EXPECT_FALSE(ran.last.empty());
   EXPECT_EQ(peer.history().size(), 90U);

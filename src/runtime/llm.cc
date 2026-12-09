@@ -430,10 +430,6 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
   const bool multi = model_.runner_->rotary_sections() > 1;
   std::vector<engine::RotaryGrid> rotary;
   engine::HostPayment rotary_paid;
-  if (multi && model_.runner_->reads_block_positions())
-    return Error(
-        "media rows placed by their grids are not implemented for this model: its steps place "
-        "block keys by cell (QSA)");
   if (multi) {
     // 2-D spatial media spans (images/video) carry a grid (grid_w x grid_h == rows).
     // Explicit 1-D sequential media spans (audio/embeddings: sequential == true,
