@@ -105,6 +105,10 @@ struct GluGeometry : ActivationGeometry {
   WeightGeometry gate;
   WeightGeometry up;
   ir::GluParams glu{};
+  TensorRef prepared;
+  std::array<std::int64_t, 4> p_ne{};
+  std::array<std::uint64_t, 4> p_nb{};
+  std::uint64_t p_bytes = 0;
   bool bf16_input_truncation = false;
   bool allow_fp8_inputs = false;
   bool require_fp8_inputs = false;
@@ -502,9 +506,15 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
 std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node,
                                              std::span<const SelectedOperand> inputs,
                                              std::span<const SelectedOperand> outputs) {
-  if (node.key != ir::Fused(ir::FusedKind::kMatMulGlu) || node.nsrc != 3 || node.nout != 1 ||
-      inputs.size() != 3 || outputs.size() != 1)
+  const bool prepared_i16 = tmpl == Template::kPreparedI16ProductGlu;
+  if (prepared_i16) {
+    if (node.key != ir::Fused(ir::FusedKind::kPreparedI16ProductGlu) || node.nsrc != 4 ||
+        node.nout != 1 || inputs.size() != 4 || outputs.size() != 1)
+      return Reject("selected prepared_i16_product_glu requires four inputs and one output");
+  } else if (node.key != ir::Fused(ir::FusedKind::kMatMulGlu) || node.nsrc != 3 || node.nout != 1 ||
+             inputs.size() != 3 || outputs.size() != 1) {
     return Reject("selected vector_glu requires one three-input MatMulGlu");
+  }
 
   auto glu = node.Params<ir::GluParams>();
   const auto& gate_in = glu.swapped ? inputs[1] : inputs[0];
@@ -550,6 +560,9 @@ std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node
       return Reject(
           "vector_glu BF16-F32 arithmetic requires 4-bit bias-mode BF16 affine, NVFP4, or FP8 dense GLU");
     g.bf16_input_truncation = affine_bf16;
+  } else if (prepared_i16) {
+    if (g.glu.arithmetic != ir::ProductArithmetic::kBlock32I16F32)
+      return Reject("prepared_i16_product_glu requires block32_i16_f32 arithmetic");
   } else if (g.glu.arithmetic != ir::ProductArithmetic::kImplementation) {
     return Reject("selected vector_glu does not implement requested product arithmetic");
   }
@@ -597,6 +610,24 @@ std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node
     return Reject("selected GLU activation dimensions or strides differ");
   if (x.desc.ne(2) % g.gate.format.shape.ne[2] || x.desc.ne(3) % g.gate.format.shape.ne[3])
     return Reject("selected GLU weight batches do not broadcast to input");
+  if (prepared_i16) {
+    if (g.batches2 != 1 || g.batches3 != 1 || g.k == 0 || g.k % 32 != 0)
+      return Reject("prepared_i16_product_glu requires 2D block-32 activation");
+    const auto& p_in = inputs[3];
+    g.prepared = p_in.tensor;
+    g.p_bytes = (g.k / 32) * ir::kI16PreparedBlockBytes * g.rows;
+    if (!g.prepared) return Reject("prepared_i16_product_glu payload is absent");
+    const auto pf = g.prepared.facts();
+    if (p_in.desc.format.encoding != format::Encoding::kU8 ||
+        p_in.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(p_in.desc) ||
+        p_in.desc.shape().ne !=
+            ir::ShapeOf({(g.k / 32) * ir::kI16PreparedBlockBytes, g.rows}).ne ||
+        pf.type != StorageType::kI8 || !pf.contiguous || !Matches(p_in.desc, pf) ||
+        pf.bytes < g.p_bytes)
+      return Reject("prepared_i16_product_glu payload physical geometry differs");
+    g.p_ne = pf.ne;
+    g.p_nb = pf.nb;
+  }
   return g;
 }
 
@@ -963,7 +994,16 @@ class BoundCall final : public BoundSelectedCall {
               .require_fp8_inputs = g.require_fp8_inputs,
           };
           Status status;
-          if (w4a8_) {
+          if (g.tmpl == Template::kPreparedI16ProductGlu) {
+            if (!g.prepared) return Reject("prepared_i16_product_glu payload is absent");
+            const auto pf = g.prepared.facts();
+            if (!pf.current || !pf.extent || pf.type != StorageType::kI8 || !pf.contiguous ||
+                pf.ne != g.p_ne || pf.nb != g.p_nb || pf.bytes < g.p_bytes ||
+                *pf.extent < g.p_bytes || AddressOf(pf) == 0 ||
+                AddressOf(pf) % alignof(i16::I16Block) != 0)
+              return Reject("prepared_i16_product_glu payload binding changed");
+            status = i16::RunPreparedGlu(p, pf.data, g.p_bytes, stream.handle);
+          } else if (w4a8_) {
             status = RunNvfp4W4A8Glu(p, *w4a8_, p.scratch, p.scratch_bytes, stream.handle);
           } else if (g.tmpl == Template::kDequantGemmGlu) {
             status = RunDequantGemmGlu(p, stream.handle);
@@ -1427,7 +1467,8 @@ class Source final : public SelectedSource {
       return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation));
     }
     if (bound->tmpl == Template::kVectorGlu || bound->tmpl == Template::kVectorGluQ8 ||
-        bound->tmpl == Template::kDequantGemmGlu) {
+        bound->tmpl == Template::kDequantGemmGlu ||
+        bound->tmpl == Template::kPreparedI16ProductGlu) {
       auto geom = ShapeGlu(bound->tmpl, node, inputs, outputs);
       if (!geom) return std::unexpected(geom.error());
       if (DecoderOf(geom->gate.format) != bound->gate || DecoderOf(geom->up.format) != bound->up)
@@ -1473,7 +1514,8 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Produ
   for (const auto& impl : implementations) {
     const auto bound = decode::Bind(impl);
     if (bound &&
-        (bound->tmpl == Template::kPreparedI16Product || bound->tmpl == Template::kVector ||
+        (bound->tmpl == Template::kPreparedI16Product ||
+         bound->tmpl == Template::kPreparedI16ProductGlu || bound->tmpl == Template::kVector ||
          bound->tmpl == Template::kVectorAdd || bound->tmpl == Template::kVectorRelu2 ||
          bound->tmpl == Template::kVectorQ8 || bound->tmpl == Template::kPreparedQ8Product ||
          bound->tmpl == Template::kVectorI16 || bound->tmpl == Template::kVectorGlu || bound->tmpl == Template::kVectorGluQ8 ||

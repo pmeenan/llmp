@@ -104,6 +104,7 @@ constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount
      "vector_i16",
      "prepare_i16",
      "prepared_i16_product",
+     "prepared_i16_product_glu",
      "dequant_gemm",
      "dequant_gemm_glu",
      "dequant_gemm_hc_mix",
@@ -1138,6 +1139,46 @@ bool AcceptsPreparedI16(const execution::CapabilityQuery& q) {
          p->ne == std::array{(q.k / 32) * ir::kI16PreparedBlockBytes, q.rows, std::uint64_t{1},
                              std::uint64_t{1}};
 }
+bool AcceptsPreparedI16Glu(const execution::CapabilityQuery& q) {
+  if (!CompiledFor(q.arch) || q.k == 0 || q.k >= (1ULL << 30) || q.k % 32 || q.n == 0 ||
+      q.n >= (1ULL << 31) || q.rows == 0 || q.rows > 16 ||
+      (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows))
+    return false;
+  if (q.params.size() < sizeof(ir::GluParams)) return false;
+  ir::GluParams glu{};
+  std::memcpy(&glu, q.params.data(), sizeof(glu));
+  const bool kind_ok = glu.kind == ir::GluKind::kSwiGlu || glu.kind == ir::GluKind::kGeGluErf ||
+                       glu.kind == ir::GluKind::kGeGluTanh ||
+                       (glu.kind == ir::GluKind::kSwiGluClamp && std::isfinite(glu.limit) &&
+                        glu.limit > 0.0F) ||
+                       (glu.kind == ir::GluKind::kSwiGluSoftcap && std::isfinite(glu.limit) &&
+                        glu.limit > 0.0F && std::isfinite(glu.up_limit) && glu.up_limit > 0.0F);
+  if (glu.swapped || !kind_ok || glu.arithmetic != ir::ProductArithmetic::kBlock32I16F32)
+    return false;
+  const auto* g = Operand(q, 0);
+  const auto* u = Operand(q, 1);
+  const auto* x = Operand(q, 2);
+  const auto* p = Operand(q, 3);
+  const auto* y = Operand(q, execution::kOutputOperand);
+  if (!g || !u || !x || !p || !y || !g->memory || !u->memory || !x->memory || !p->memory ||
+      !y->memory)
+    return false;
+  if (g->encoding != Encoding::kQ8_0 || u->encoding != Encoding::kQ8_0 ||
+      !format::IsSinglePartBlockOrDense(g->layout) ||
+      !format::IsSinglePartBlockOrDense(u->layout) || g->params.tensor_scale ||
+      u->params.tensor_scale || g->ne != u->ne || g->ne[0] != q.k || g->ne[1] != q.n ||
+      g->ne[2] != 1 || g->ne[3] != 1)
+    return false;
+  if (x->encoding != Encoding::kF32 || x->layout != Layout::kDense || !ProductRows(*x) ||
+      x->ne != std::array{q.k, q.rows, std::uint64_t{1}, std::uint64_t{1}})
+    return false;
+  if (y->encoding != Encoding::kF32 || y->layout != Layout::kDense || !Packed(*y, sizeof(float)) ||
+      y->ne != std::array{q.n, q.rows, std::uint64_t{1}, std::uint64_t{1}})
+    return false;
+  return p->encoding == Encoding::kU8 && p->layout == Layout::kDense && Packed(*p, 1) &&
+         p->ne == std::array{(q.k / 32) * ir::kI16PreparedBlockBytes, q.rows, std::uint64_t{1},
+                             std::uint64_t{1}};
+}
 
 bool AcceptsVectorMulti(const execution::CapabilityQuery& q) {
   if (!CompiledFor(q.arch) || q.arch < 80 || q.row_invariant || q.rows == 0 || q.rows > 4 ||
@@ -1541,6 +1582,10 @@ std::string TemplateText(Template t, std::string_view mma) {
              "schedule Dot<1>'s sums bit for bit); immutable explicit block72 payload plus live "
              "raw-X fallback dependency; same dual-DP4A/fixed four-warp F32 reduction as "
              "vector_i16, zero private workspace";
+    case Template::kPreparedI16ProductGlu:
+      return "I16 MultiDotGlu<rows a pass 1|2|4|8|16, outputs a block 1|2>: fused gate+up+GLU "
+             "over shared prepared I16 block72 payload plus live raw-X fallback; exact MultiDot "
+             "reduction order for gate and up followed by ir::GluKind's GLU in F32";
     case Template::kVectorI16:
       return "Prepare/ Dot<1>, MultiDot<rows a pass, outputs a block> or PackedDot<rows a pass>: "
              "block32 FP32 maxabs/32512 scale; signed16 activation codes split into signed int8 "
@@ -1854,6 +1899,10 @@ Declared Declare(const Bound& b) {
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), DenseRule(2, kU8)};
       d.rule_count = 3;
       break;
+    case Template::kPreparedI16ProductGlu:
+      d.rules = {WeightRule(0, b.gate), WeightRule(1, b.up), DenseRule(2, kF32), DenseRule(3, kU8)};
+      d.rule_count = 4;
+      break;
     case Template::kVectorGlu:
     case Template::kVectorGluQ8:
       d.rules = {WeightRule(0, b.gate), WeightRule(1, b.up), DenseRule(2, kF32)};
@@ -1953,7 +2002,8 @@ const std::vector<Declared>& Table() {
           continue;
         if ((static_cast<Template>(j) == Template::kVectorI16 ||
              static_cast<Template>(j) == Template::kPrepareI16 ||
-             static_cast<Template>(j) == Template::kPreparedI16Product) &&
+             static_cast<Template>(j) == Template::kPreparedI16Product ||
+             static_cast<Template>(j) == Template::kPreparedI16ProductGlu) &&
             id != DecoderId::kQ8_0Blocks)
           continue;
         if ((static_cast<Template>(j) == Template::kVectorQ8 ||
@@ -2129,6 +2179,13 @@ Implementation Declaration(const Declared& d) {
       c.shape.max_rows = kMaxVectorRows;
       c.shape.k_multiple = 32;
       c.accepts = &AcceptsPreparedI16;
+      c.product_arithmetic = &I16Arithmetic;
+      break;
+    case Template::kPreparedI16ProductGlu:
+      c.op = operation = ir::Fused(ir::FusedKind::kPreparedI16ProductGlu);
+      c.shape.max_rows = kMaxVectorRows;
+      c.shape.k_multiple = 32;
+      c.accepts = &AcceptsPreparedI16Glu;
       c.product_arithmetic = &I16Arithmetic;
       break;
     case Template::kMatrix:

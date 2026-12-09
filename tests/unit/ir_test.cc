@@ -1651,6 +1651,7 @@ TEST(IrTest, EveryFusedKindAndCompositeDecomposes) {
               static_cast<FusedKind>(k) != FusedKind::kGroupedStores &&
                   static_cast<FusedKind>(k) != FusedKind::kPrepareI16 &&
                   static_cast<FusedKind>(k) != FusedKind::kPreparedI16Product &&
+                  static_cast<FusedKind>(k) != FusedKind::kPreparedI16ProductGlu &&
                   static_cast<FusedKind>(k) != FusedKind::kPrepareFp8Rows &&
                   static_cast<FusedKind>(k) != FusedKind::kPreparedFp8Product &&
                   static_cast<FusedKind>(k) != FusedKind::kPrepareFp4Rows &&

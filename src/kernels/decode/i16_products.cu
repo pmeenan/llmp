@@ -325,6 +325,167 @@ __global__ __launch_bounds__(128, 1) void MultiDot(const DotArgs a) {
     }
   }
 }
+struct DotGluArgs {
+  Operand gate;
+  Operand up;
+  const float* x = nullptr;
+  const I16Block* prepared = nullptr;
+  float* y = nullptr;
+  std::uint64_t x_pitch = 0, y_pitch = 0;
+  unsigned gate_first = 0, up_first = 0, outputs = 0, rows = 0;
+  std::uint8_t glu_kind = 0;
+  float glu_limit = 0.0f;
+  float glu_up_limit = 0.0f;
+};
+__device__ __forceinline__ float ApplyGlu(std::uint8_t kind, float g, float u, float limit,
+                                          float up_limit) {
+  switch (static_cast<ir::GluKind>(kind)) {
+    case ir::GluKind::kGeGluErf:
+      return 0.5f * g * (1.0f + erff(g * 0.70710678118654752f)) * u;
+    case ir::GluKind::kGeGluTanh:
+      return 0.5f * g * (1.0f + tanhf(0.79788456080286536f * (g + (0.044715f * g * g * g)))) * u;
+    case ir::GluKind::kSwiGluClamp: {
+      const float gc = fminf(g, limit);
+      const float uc = fminf(fmaxf(u, -limit), limit);
+      return (gc / (1.0f + expf(-gc))) * uc;
+    }
+    case ir::GluKind::kSwiGluSoftcap: {
+      const float sig = 1.0f / (1.0f + expf(-g));
+      const float gc = limit * tanhf(g * (1.0f / limit));
+      const float uc = up_limit * tanhf(u * (1.0f / up_limit));
+      return (gc * sig) * uc;
+    }
+    default:
+      return (g / (1.0f + expf(-g))) * u;
+  }
+}
+__device__ __forceinline__ void PrefetchOperand(const Operand& w, unsigned row, unsigned kb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  const auto* at =
+      w.data + static_cast<std::uint64_t>(row) * w.row_bytes + static_cast<std::uint64_t>(kb) * 34U + 2U;
+  asm volatile("prefetch.global.L2 [%0];" : : "l"(at));
+#else
+  (void)w;
+  (void)row;
+  (void)kb;
+#endif
+}
+// Fused gate + up + GLU over shared prepared I16 rows: exact MultiDot
+// reduction order for both gate and up, reusing prepared/raw-X loads.
+template <int P, int Outs>
+__global__ __launch_bounds__(128, 1) void MultiDotGlu(const DotGluArgs a) {
+  const unsigned tid = threadIdx.x;
+  const unsigned lane = tid & 31U, warp = tid >> 5U;
+  const unsigned n = Outs * blockIdx.x;
+  if (n >= a.outputs) return;
+  const unsigned blocks = a.gate.k / 32U;
+  const unsigned word = 2U * (tid & 3U);
+#pragma unroll
+  for (unsigned output = 0; output < Outs; ++output) {
+    if (n + output < a.outputs && tid / 4U < blocks) {
+      PrefetchOperand(a.gate, a.gate_first + n + output, tid / 4U);
+      PrefetchOperand(a.up, a.up_first + n + output, tid / 4U);
+    }
+  }
+  Wait();
+  __shared__ float partial[3][2][P][Outs][32];
+  for (unsigned r0 = 0; r0 < a.rows; r0 += P) {
+    const unsigned rows = min(a.rows - r0, static_cast<unsigned>(P));
+    const bool last = r0 + P >= a.rows;
+    float acc_g[P][Outs] = {};
+    float acc_u[P][Outs] = {};
+    for (unsigned kb = tid / 4U; kb < blocks; kb += 32U) {
+      float dw_g[Outs] = {}, dw_u[Outs] = {};
+      int2 w_g[Outs] = {}, w_u[Outs] = {};
+#pragma unroll
+      for (unsigned output = 0; output < Outs; ++output) {
+        if (n + output < a.outputs) {
+          if (r0 == 0 && kb + 64U < blocks) {
+            PrefetchOperand(a.gate, a.gate_first + n + output, kb + 64U);
+            PrefetchOperand(a.up, a.up_first + n + output, kb + 64U);
+          }
+          const auto* gb =
+              a.gate.data +
+              static_cast<std::uint64_t>(a.gate_first + n + output) * a.gate.row_bytes +
+              static_cast<std::uint64_t>(kb) * 34U;
+          dw_g[output] = __half2float(
+              __ushort_as_half(LoadWeightU16(reinterpret_cast<const unsigned short*>(gb))));
+          w_g[output] = WeightWords(gb + 2U + 4U * word);
+          const auto* ub =
+              a.up.data +
+              static_cast<std::uint64_t>(a.up_first + n + output) * a.up.row_bytes +
+              static_cast<std::uint64_t>(kb) * 34U;
+          dw_u[output] = __half2float(
+              __ushort_as_half(LoadWeightU16(reinterpret_cast<const unsigned short*>(ub))));
+          w_u[output] = WeightWords(ub + 2U + 4U * word);
+        }
+      }
+      float ds[P] = {};
+      int2 highs[P] = {}, lows[P] = {};
+#pragma unroll
+      for (int t = 0; t < P; ++t) {
+        if (static_cast<unsigned>(t) < rows) {
+          const auto& b = a.prepared[static_cast<std::uint64_t>(r0 + t) * blocks + kb];
+          ds[t] = __ldg(&b.d);
+          highs[t] = __ldg(reinterpret_cast<const int2*>(b.hi + word));
+          lows[t] = __ldg(reinterpret_cast<const int2*>(b.lo + word));
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < P; ++t) {
+        if (static_cast<unsigned>(t) < rows) {
+          const float* x =
+              a.x + static_cast<std::uint64_t>(r0 + t) * a.x_pitch + kb * 32U + word * 4U;
+#pragma unroll
+          for (unsigned output = 0; output < Outs; ++output) {
+            if (n + output < a.outputs) {
+              acc_g[t][output] = BlockProduct(acc_g[t][output], dw_g[output], w_g[output], ds[t],
+                                              highs[t], lows[t], x);
+              acc_u[t][output] = BlockProduct(acc_u[t][output], dw_u[output], w_u[output], ds[t],
+                                              highs[t], lows[t], x);
+            }
+          }
+        }
+      }
+    }
+    if (last) Signal();           // Last W/prepared/raw-X read precedes this signal.
+    if (r0 > 0) __syncthreads();  // the previous pass's partials are read
+    if (warp > 0) {
+#pragma unroll
+      for (int t = 0; t < P; ++t) {
+#pragma unroll
+        for (unsigned output = 0; output < Outs; ++output) {
+          partial[warp - 1U][0][t][output][lane] = acc_g[t][output];
+          partial[warp - 1U][1][t][output][lane] = acc_u[t][output];
+        }
+      }
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+      for (int t = 0; t < P; ++t) {
+        if (static_cast<unsigned>(t) < rows) {
+#pragma unroll
+          for (unsigned output = 0; output < Outs; ++output) {
+            if (n + output < a.outputs) {
+#pragma unroll
+              for (int w = 0; w < 3; ++w) {
+                acc_g[t][output] += partial[w][0][t][output][lane];
+                acc_u[t][output] += partial[w][1][t][output][lane];
+              }
+              const float g_sum = WarpSum(acc_g[t][output]);
+              const float u_sum = WarpSum(acc_u[t][output]);
+              if (lane == 0) {
+                a.y[static_cast<std::uint64_t>(r0 + t) * a.y_pitch + n + output] =
+                    ApplyGlu(a.glu_kind, g_sum, u_sum, a.glu_limit, a.glu_up_limit);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
 // Short rows (K at most 1,024: one block per Dot<1> thread, so only 4 * K / 32
 // of its 128 threads work) packed: G outputs a block of 32 * ceil(G * 4 *
 // blocks / 32) threads, thread t computing Dot<1>'s thread v = t % (4 *
@@ -646,6 +807,84 @@ Status RunPrepared(const Product& p, const void* workspace, std::uint64_t bytes,
                   static_cast<unsigned>(p.outputs),
                   static_cast<unsigned>(p.rows)};
   return LaunchDot(a, p.rows, schedule, stream);
+}
+template <int P>
+Status LaunchGluPass(const DotGluArgs& a, unsigned outs, Stream stream) {
+  const auto grid = [&](unsigned per) { return dim3((a.outputs + per - 1U) / per); };
+  switch (outs) {
+    case 1:
+      return Launch(MultiDotGlu<P, 1>, grid(1), dim3(128), stream, a);
+    case 2:
+      if constexpr (P <= 8) return Launch(MultiDotGlu<P, 2>, grid(2), dim3(128), stream, a);
+      return Launch(MultiDotGlu<P, 1>, grid(1), dim3(128), stream, a);
+    default:
+      return std::unexpected("I16 GLU outputs per block must be 1 or 2");
+  }
+}
+Status RunPreparedGlu(const GluProduct& p, const void* workspace, std::uint64_t bytes,
+                      Stream stream, Schedule schedule) {
+  Product gate_p{};
+  gate_p.weight = p.gate;
+  gate_p.x = p.x;
+  gate_p.y = p.y;
+  gate_p.first = p.gate_first;
+  gate_p.outputs = p.outputs;
+  gate_p.rows = p.rows;
+  gate_p.x_stride = p.x_stride;
+  gate_p.y_stride = p.y_stride;
+  const auto wg = CheckedPrepared(gate_p, workspace, bytes);
+  if (!wg) return std::unexpected(wg.error());
+  Product up_p = gate_p;
+  up_p.weight = p.up;
+  up_p.first = p.up_first;
+  const auto wu = CheckedPrepared(up_p, workspace, bytes);
+  if (!wu) return std::unexpected(wu.error());
+  if (wg->k != wu->k) return std::unexpected("I16 GLU gate and up K mismatch");
+  const bool kind_ok =
+      p.glu.kind == ir::GluKind::kSwiGlu || p.glu.kind == ir::GluKind::kGeGluErf ||
+      p.glu.kind == ir::GluKind::kGeGluTanh ||
+      (p.glu.kind == ir::GluKind::kSwiGluClamp && std::isfinite(p.glu.limit) &&
+       p.glu.limit > 0.0f) ||
+      (p.glu.kind == ir::GluKind::kSwiGluSoftcap && std::isfinite(p.glu.limit) &&
+       p.glu.limit > 0.0f && std::isfinite(p.glu.up_limit) && p.glu.up_limit > 0.0f);
+  if (p.glu.swapped || !kind_ok) {
+    return std::unexpected("I16 GLU unsupported kind or invalid limit");
+  }
+  const auto* prepared = static_cast<const I16Block*>(workspace);
+  const DotGluArgs a{*wg,
+                     *wu,
+                     p.x,
+                     prepared,
+                     p.y,
+                     p.x_stride,
+                     p.y_stride,
+                     static_cast<unsigned>(p.gate_first),
+                     static_cast<unsigned>(p.up_first),
+                     static_cast<unsigned>(p.outputs),
+                     static_cast<unsigned>(p.rows),
+                     static_cast<std::uint8_t>(p.glu.kind),
+                     p.glu.limit,
+                     p.glu.up_limit};
+  const unsigned pass = schedule.rows_per_pass != 0 ? schedule.rows_per_pass
+                                                    : (p.rows <= 1 ? 1U : p.rows <= 2 ? 2U
+                                                       : p.rows <= 4 ? 4U
+                                                       : p.rows <= 8 ? 8U
+                                                                     : 16U);
+  const unsigned outs = schedule.outputs_per_block != 0 ? min(schedule.outputs_per_block, 2U) : 1U;
+  switch (pass) {
+    case 1:
+      return LaunchGluPass<1>(a, outs, stream);
+    case 2:
+      return LaunchGluPass<2>(a, outs, stream);
+    case 4:
+      return LaunchGluPass<4>(a, outs, stream);
+    case 8:
+      return LaunchGluPass<8>(a, outs, stream);
+    case 16:
+      return LaunchGluPass<16>(a, 1U, stream);
+    default:
+      return std::unexpected("I16 GLU rows per pass must be 1, 2, 4, 8 or 16");
+  }
 }
 Status Run(const Product& p, void* workspace, std::uint64_t bytes, Stream stream,
            Schedule schedule) {

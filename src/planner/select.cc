@@ -388,6 +388,7 @@ QueryShape ShapeOfNode(ir::OpKey key, std::span<const ir::TensorDesc* const> sou
       case FusedKind::kMatMulGlu:
       case FusedKind::kMatMulIdGlu:
       case FusedKind::kMoeExperts:
+      case FusedKind::kPreparedI16ProductGlu:
         return Product(s0, At(sources, 2));
       case FusedKind::kMatMulIdAdd:
       case FusedKind::kMatMulIdCombine: {
@@ -883,7 +884,10 @@ std::optional<NumericalQualification> SelectionView::Qualification(
     // The fused output has no independent authority for its second product.
     // Project each product's actual K/N from that operand, with the shared
     // input's real row count; use the original primitive product anchor.
-    anchor = ir::Primitive(node.key.fused == FusedKind::kMatMulGlu ? Op::kMatMul : Op::kMatMulId);
+    anchor = ir::Primitive((node.key.fused == FusedKind::kMatMulGlu ||
+                            node.key.fused == FusedKind::kPreparedI16ProductGlu)
+                               ? Op::kMatMul
+                               : Op::kMatMulId);
     const auto& weight = graph.tensor(node.source(weight_operand));
     shape.k = weight.ne(0);
     shape.n = weight.ne(1);

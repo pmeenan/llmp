@@ -522,15 +522,22 @@ std::optional<Mix> MixAt(const MatchContext& c, NodeId anchor) {
       return std::nullopt;
     }
     const auto s = OnlyOf(c, reader_node.out[0], Op::kScale);
-    if (!s) {
-      return std::nullopt;
+    if (s) {
+      const auto u = Only(c, c.node(*s).out[0]);
+      if (u && IsUnary(c, *u, ir::UnaryFn::kSilu) && !m.d.valid()) {
+        m.d = r;
+        m.s1 = *s;
+        m.u1 = *u;
+        continue;
+      }
     }
-    const auto u = Only(c, c.node(*s).out[0]);
-    if (u && IsUnary(c, *u, ir::UnaryFn::kSilu) && !m.d.valid()) {
-      m.d = r;
-      m.s1 = *s;
-      m.u1 = *u;
-    } else if (!m.inject.valid() && c.tensor(reader_node.out[0]).ne(0) == m.hc) {
+    // The inject product's kScale reader may already be taken by a subsequent
+    // hc_prep (which absorbs this block's hc_combine) when this mix is matched
+    // later by hc_mix; neither hc_prep nor hc_mix consumes that kScale.
+    const auto inj_readers = c.readers(reader_node.out[0]);
+    if (!m.inject.valid() && c.tensor(reader_node.out[0]).ne(0) == m.hc &&
+        !c.kept(reader_node.out[0]) && inj_readers.size() == 1 &&
+        Is(c, inj_readers.front(), Op::kScale)) {
       m.inject = r;
     } else {
       return std::nullopt;
@@ -924,7 +931,9 @@ std::optional<Match> HcBf16ResidualMatch(const MatchContext& c, NodeId anchor) {
       const ir::Node& rn = c.node(r);
       const bool ok =
           ((rn.key == ir::Fused(FusedKind::kHcPrep) && rn.nsrc == 5 && rn.src[0] == streams) ||
-           (rn.key == ir::Fused(FusedKind::kHcCombine) && rn.nsrc == 3 && rn.src[0] == streams));
+           (rn.key == ir::Fused(FusedKind::kHcCombine) && rn.nsrc == 3 && rn.src[0] == streams) ||
+           (rn.key == ir::Fused(FusedKind::kHcNorm) && rn.nsrc == 2 && rn.src[0] == streams) ||
+           (rn.key == ir::Fused(FusedKind::kHcFold) && rn.nsrc == 3 && rn.src[0] == streams));
       if (!ok) {
         return std::nullopt;
       }
@@ -977,7 +986,8 @@ std::optional<Match> HcBf16ResidualMatch(const MatchContext& c, NodeId anchor) {
       const bool ok =
           ((rn.key == ir::Fused(FusedKind::kHcNorm) && rn.nsrc == 2 && rn.src[0] == streams) ||
            (rn.key == ir::Fused(FusedKind::kHcFold) && rn.nsrc == 3 && rn.src[0] == streams) ||
-           (rn.key == ir::Fused(FusedKind::kHcCombine) && rn.nsrc == 3 && rn.src[0] == streams));
+           (rn.key == ir::Fused(FusedKind::kHcCombine) && rn.nsrc == 3 && rn.src[0] == streams) ||
+           (rn.key == ir::Fused(FusedKind::kHcPrep) && rn.nsrc == 5 && rn.src[0] == streams));
       if (!ok) {
         return std::nullopt;
       }

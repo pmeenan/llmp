@@ -41,6 +41,8 @@ struct Schedule {
 };
 Status RunPrepared(const Product& product, const void* prepared, std::uint64_t bytes, Stream stream,
                    Schedule schedule = {});
+Status RunPreparedGlu(const GluProduct& product, const void* prepared, std::uint64_t bytes,
+                      Stream stream, Schedule schedule = {});
 std::expected<std::uint64_t, std::string> WorkspaceBytes(const Product& product);
 // Y must be disjoint from X and every weight part. Workspace must be
 // eight-byte-aligned and disjoint from all operands through completion.

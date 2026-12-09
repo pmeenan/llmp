@@ -756,16 +756,16 @@ cudaError_t LaunchQ80Mode(const mmq_args& args, const float* gate_f32, ggml_glu_
                           float glu_limit, void* q8_dst, int q8_dst_layout, bool dst_bf16,
                           int dst_used, cudaStream_t stream) {
   if constexpr (!kIds) {
-    return DispatchQ80<128, 128, 256, 2, 4, 2, 1, false, kGlu>(
+    return DispatchQ80<128, 128, 256, 4, 2, 2, 1, false, kGlu>(
         args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, dst_used, stream);
   } else {
     const int64_t cols = static_cast<int64_t>(args.J_best);
     if (cols > 64) {
-      return DispatchQ80<128, 128, 256, 2, 4, 2, 1, true, kGlu>(
+      return DispatchQ80<128, 128, 256, 4, 2, 2, 1, true, kGlu>(
           args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, dst_used, stream);
     }
     if constexpr (kGlu) {
-      if (q8_dst != nullptr && q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+      if (cols > 32 || (q8_dst != nullptr && q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6)) {
         return DispatchQ80<128, 64, 256, 4, 2, 2, 1, true, true>(
             args, gate_f32, glu_op, glu_limit, q8_dst, q8_dst_layout, dst_bf16, dst_used, stream);
       }

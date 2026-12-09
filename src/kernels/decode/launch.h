@@ -33,7 +33,8 @@ enum class Template : std::uint8_t {
   kRows,                // rows gathered by index, decoded to F32
   kVectorI16,           // explicit block32 signed16 activation recipe, caller-owned scratch
   kPrepareI16,          // explicit graph activation, one launch
-  kPreparedI16Product,  // explicit sealed product reading raw X and prepared payload
+  kPreparedI16Product,     // explicit sealed product reading raw X and prepared payload
+  kPreparedI16ProductGlu,  // fused gate+up+GLU over shared prepared I16 payload
   kDequantGemm,      // prefill: weight slices decoded to F16/BF16, then cuBLAS (F11-2a; GGML NVFP4,
                      // Q35PF)
   kDequantGemmGlu,    // prefill: fused affine gate+up+SwiGLU dense MMA pipe (F12-MLX-SPEED)

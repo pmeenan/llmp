@@ -2750,7 +2750,9 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
            n.key == ir::Fused(FusedKind::kMatMulAdd) ||
            n.key == ir::Fused(FusedKind::kGluMatMul)) &&
           i == 0) ||
-         (n.key == ir::Fused(FusedKind::kMatMulGlu) && i < 2))) {
+         ((n.key == ir::Fused(FusedKind::kMatMulGlu) ||
+           n.key == ir::Fused(FusedKind::kPreparedI16ProductGlu)) &&
+          i < 2))) {
       if (const auto whole = WholeWeightReshape(tensor)) {
         ggml_tensor* whole_made = made_.at(whole->v);
         if (whole_made == nullptr) return Refused("a regrouped weight's leaf was not made");

@@ -231,7 +231,8 @@ class SelectionView {
   // are priced/qualified as primitive products, each with its own weight role.
   static std::uint8_t NumericalOperands(const ir::Node& node) {
     return node.key == ir::Fused(ir::FusedKind::kMatMulGlu) ||
-                   node.key == ir::Fused(ir::FusedKind::kMatMulIdGlu)
+                   node.key == ir::Fused(ir::FusedKind::kMatMulIdGlu) ||
+                   node.key == ir::Fused(ir::FusedKind::kPreparedI16ProductGlu)
                ? 2
                : 1;
   }

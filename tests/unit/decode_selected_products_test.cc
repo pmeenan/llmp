@@ -319,11 +319,13 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // W30C); + 2 pre-Ada FP8 prefill forms (kDequantGemm + kDequantGemmGlu, W30C);
   // + 2 W35B forms (kVectorAdd.rows and kDequantGemmGlu for affine.permuted_split);
   // + 2 declared W8A8 FP8 prefill forms (kDequantGemm.w8a8 + kDequantGemmGlu.w8a8);
-  // + 2 exact kBf16F32 NVFP4 prefill GLU forms (split + scale_atoms).
+  // + 2 exact kBf16F32 NVFP4 prefill GLU forms (split + scale_atoms);
+  // + 1 prepared I16 fused GLU form (kPreparedI16ProductGlu for q8_0.ggml_blocks).
   ASSERT_EQ(implementations.size(),
             product_decoders * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 +
-                2 + 1 + 9 + 1 + 8 + 2 + 2 + 2 + 2 - no_mma + (de::fp8::Available() ? 4 : 0) +
+                2 + 1 + 9 + 1 + 8 + 2 + 2 + 2 + 2 + 1 - no_mma + (de::fp8::Available() ? 4 : 0) +
                 (de::fp4::Available() ? 4 : 0));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.prepared_i16_product_glu.q8_0.ggml_blocks"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_hc_mix.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_add.affine.split.rows"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_add.affine.permuted_split.rows"));

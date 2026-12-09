@@ -2327,6 +2327,46 @@ void SharedI16Rewrite(RewriteContext& c, const Match& m, std::size_t index) {
         c.builder().FusedBytes(FusedKind::kPreparedI16Product, source, product.params, {})[0]);
 }
 
+// Round 3 (after shared_i16_inputs): fuse sibling prepared_i16_product
+// gate + up + kGlu into one prepared_i16_product_glu launch, preserving
+// exact MultiDot reduction order and sharing prepared/raw-X loads.
+std::optional<Match> PreparedI16GluMatch(const MatchContext& c, NodeId anchor) {
+  const auto& g = c.node(anchor);
+  if (c.taken(anchor) || g.key != Prim(Op::kGlu) || g.nsrc != 2 || g.nout != 1) return std::nullopt;
+  auto glu = g.Params<ir::GluParams>();
+  if (glu.swapped ||
+      (glu.kind != ir::GluKind::kSwiGlu && glu.kind != ir::GluKind::kGeGluErf &&
+       glu.kind != ir::GluKind::kGeGluTanh && glu.kind != ir::GluKind::kSwiGluClamp &&
+       glu.kind != ir::GluKind::kSwiGluSoftcap))
+    return std::nullopt;
+  const NodeId gate = c.graph().producer(g.src[0]);
+  const NodeId up = c.graph().producer(g.src[1]);
+  if (!gate.valid() || !up.valid() || gate == up || c.taken(gate) || c.taken(up))
+    return std::nullopt;
+  const auto& gn = c.node(gate);
+  const auto& un = c.node(up);
+  if (gn.key != ir::Fused(FusedKind::kPreparedI16Product) ||
+      un.key != ir::Fused(FusedKind::kPreparedI16Product) || gn.nsrc != 3 || un.nsrc != 3 ||
+      gn.src[1] != un.src[1] || gn.src[2] != un.src[2])
+    return std::nullopt;
+  if (c.OnlyReader(g.src[0]) != anchor || c.OnlyReader(g.src[1]) != anchor) return std::nullopt;
+  glu.arithmetic = ir::ProductArithmetic::kBlock32I16F32;
+  std::vector<NodeId> nodes{gate, up, anchor};
+  std::ranges::sort(nodes);
+  const std::array sources{gn.src[0], un.src[0], gn.src[1], gn.src[2]};
+  auto fused = Fusion(c, nodes, sources, glu);
+  if (!fused) return std::nullopt;
+  Match m = std::move(*fused);
+  const std::array<const ir::TensorDesc*, 4> src_descs{&c.tensor(sources[0]), &c.tensor(sources[1]),
+                                                       &c.tensor(sources[2]),
+                                                       &c.tensor(sources[3])};
+  const std::array<const ir::TensorDesc*, 1> out_descs{&c.tensor(g.out[0])};
+  if (!HasCandidateNoAllocation(c, ir::Fused(FusedKind::kPreparedI16ProductGlu), src_descs,
+                                out_descs, m.params))
+    return std::nullopt;
+  return m;
+}
+
 // XM1 (round 2, after every fusion that takes a product): the products of
 // one F32 input that a block-FP8 GEMM computes over that input's own
 // per-row quantization (a weight declaring FP8 inputs) share one: one
@@ -5432,6 +5472,12 @@ constexpr std::array kPatterns = {
             .rewrite = &SharedI16Rewrite,
             .numerical_change = NumericalChange::kBlock32I16ProductInput,
             .round = 2},
+    Pattern{.name = "prepared_i16_glu",
+            .result = ir::Fused(FusedKind::kPreparedI16ProductGlu),
+            .anchors = kGluAnchors,
+            .match = &PreparedI16GluMatch,
+            .rewrite = &Fused<FusedKind::kPreparedI16ProductGlu>,
+            .round = 3},
     Pattern{.name = "shared_fp8_inputs",
             .result = ir::Fused(FusedKind::kPreparedFp8Product),
             .anchors = kProductAnchors,

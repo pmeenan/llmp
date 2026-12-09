@@ -2281,6 +2281,38 @@ TEST_F(DecodeGpuTest, I16WorkspaceCaptureGuardsAndIndependentPrecision) {
       ASSERT_EQ(split_actual.size(), actual.size());
       EXPECT_EQ(std::memcmp(split_actual.data(), actual.data(), actual.size() * sizeof(float)), 0);
       EXPECT_EQ(separate.Get<std::byte>(), storage);
+      // Fused prepared I16 GLU over the same prepared payload matches
+      // silu(gate) * up from two separate RunPrepared calls, including
+      // distinct gate_first != up_first row offsets.
+      if (rows <= 4 && p.outputs >= 2) {
+        const Buffer glu_y(poison);
+        decode::GluProduct gp{};
+        gp.gate = p.weight;
+        gp.up = p.weight;
+        gp.gate_first = p.first;
+        gp.up_first = p.first + 1;
+        gp.outputs = p.outputs - 1;
+        gp.glu = {.kind = ir::GluKind::kSwiGlu};
+        gp.x = p.x;
+        gp.rows = p.rows;
+        gp.x_stride = p.x_stride;
+        gp.y = glu_y.as<float>() + 1;
+        gp.y_stride = p.y_stride;
+        const auto glu_st = decode::i16::RunPreparedGlu(gp, payload, *bytes, stream);
+        ASSERT_TRUE(glu_st) << glu_st.error();
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        const auto glu_actual = glu_y.Get<float>();
+        ASSERT_EQ(glu_actual.size(), split_actual.size());
+        for (std::uint64_t r = 0; r < rows; ++r) {
+          for (std::uint64_t o = 0; o < gp.outputs; ++o) {
+            const std::size_t idx = static_cast<std::size_t>(1 + r * p.y_stride + o);
+            const float g_val = split_actual[idx];
+            const float u_val = split_actual[idx + 1];
+            const float want = (g_val / (1.0f + std::exp(-g_val))) * u_val;
+            EXPECT_NEAR(glu_actual[idx], want, 1e-5f * std::max(1.0f, std::fabs(want)));
+          }
+        }
+      }
       // Each row independently pays a valid one-row workspace and keeps the
       // original input/output pitches. Both APIs must reproduce the batch's
       // exact activation planes and output bits, including untouched guards.

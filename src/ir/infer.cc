@@ -743,6 +743,40 @@ Out InferPreparedI16Product(const Ctx& c) {
       c, "prepared I16 product requires its sealed arithmetic and exact block72 payload"));
   return FloatResult(S(w.ne(1), x.ne(1)), Encoding::kF32);
 }
+Out InferPreparedI16ProductGlu(const Ctx& c) {
+  LLMP_TRY(FloatSrc(c, 0));
+  LLMP_TRY(FloatSrc(c, 1));
+  LLMP_TRY(FloatSrc(c, 2));
+  LLMP_TRY(Readable(c, 3));
+  const auto& g = *c.src(0);
+  const auto& u = *c.src(1);
+  const auto& x = *c.src(2);
+  const auto& p = *c.src(3);
+  const auto params = c.params<GluParams>();
+  const bool kind_ok = params.kind == GluKind::kSwiGlu || params.kind == GluKind::kGeGluErf ||
+                       params.kind == GluKind::kGeGluTanh ||
+                       (params.kind == GluKind::kSwiGluClamp && std::isfinite(params.limit) &&
+                        params.limit > 0.0F) ||
+                       (params.kind == GluKind::kSwiGluSoftcap && std::isfinite(params.limit) &&
+                        params.limit > 0.0F && std::isfinite(params.up_limit) &&
+                        params.up_limit > 0.0F);
+  LLMP_TRY(Want(
+      params.arithmetic == ProductArithmetic::kBlock32I16F32 && !params.swapped && kind_ok &&
+          g.format.encoding == Encoding::kQ8_0 && u.format.encoding == Encoding::kQ8_0 &&
+          format::IsSinglePartBlockOrDense(g.format.layout) &&
+          format::IsSinglePartBlockOrDense(u.format.layout) &&
+          g.shape().ne == u.shape().ne && x.format.encoding == Encoding::kF32 &&
+          x.format.layout == format::Layout::kDense && g.ne(0) > 0 && g.ne(0) < (1ULL << 30) &&
+          g.ne(0) % 32 == 0 && g.ne(1) > 0 && g.ne(1) < (1ULL << 31) && g.ne(2) == 1 &&
+          g.ne(3) == 1 && x.ne(0) == g.ne(0) && x.ne(1) > 0 && x.ne(1) <= 16 && x.ne(2) == 1 &&
+          x.ne(3) == 1 && p.format.encoding == Encoding::kU8 &&
+          p.format.layout == format::Layout::kDense &&
+          p.shape().ne == S((x.ne(0) / 32) * kI16PreparedBlockBytes, x.ne(1)).ne && IsContiguous(p),
+      c,
+      "prepared I16 GLU product requires sealed arithmetic, matching Q8_0 weights, and block72 "
+      "payload"));
+  return FloatResult(S(g.ne(1), x.ne(1)), Encoding::kF32);
+}
 
 Out InferPrepareFp8Rows(const Ctx& c) {
   LLMP_TRY(FloatSrc(c, 0));
@@ -2644,6 +2678,7 @@ Out InferFused(const Ctx& c) {
                 (ReferencePath::ref != ReferencePath::kNone ||                            \
                  FusedKind::kind == FusedKind::kPrepareI16 ||                             \
                  FusedKind::kind == FusedKind::kPreparedI16Product ||                     \
+                 FusedKind::kind == FusedKind::kPreparedI16ProductGlu ||                  \
                  FusedKind::kind == FusedKind::kPrepareFp8Rows ||                         \
                  FusedKind::kind == FusedKind::kPreparedFp8Product ||                     \
                  FusedKind::kind == FusedKind::kPrepareFp4Rows ||                         \
@@ -2705,7 +2740,8 @@ std::expected<Inferred, VerifyError> Infer(OpKey key,
   // Invalid-as-node fused keys keep their parameter error below. Valid keys
   // share static bounds; decompositions refine parameter-dependent arities.
   if (traits->reference != ReferencePath::kNone || key == Fused(FusedKind::kPrepareI16) ||
-      key == Fused(FusedKind::kPreparedI16Product) || key == Fused(FusedKind::kPrepareFp8Rows) ||
+      key == Fused(FusedKind::kPreparedI16Product) ||
+      key == Fused(FusedKind::kPreparedI16ProductGlu) || key == Fused(FusedKind::kPrepareFp8Rows) ||
       key == Fused(FusedKind::kPreparedFp8Product) || key == Fused(FusedKind::kPrepareFp4Rows) ||
       key == Fused(FusedKind::kPreparedFp4Product) || key == Fused(FusedKind::kPrepareQ8Rows) ||
       key == Fused(FusedKind::kPreparedQ8Product) || key == Fused(FusedKind::kRmsNormPrepareFp8) ||

@@ -395,6 +395,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"f16_attention_operands", kElidesNothing},
     {"tf32_attention", kElidesNothing},
     {"shared_i16_inputs", kElidesNothing},
+    {"prepared_i16_glu", kElidesNothing},
     {"shared_fp8_inputs", kElidesNothing},
     {"shared_fp4_inputs", kElidesNothing},
     {"shared_q8_inputs", kElidesNothing},
@@ -1937,6 +1938,80 @@ TEST(PlannerPatternTest, HyperConnectionMixChecksItsStreamViewsAndFinalScale) {
     CheckRegisteredRewrite("hc_mix", g, registry, mutation == 0);
     if (mutation == 0) CheckMatcherRewrites("hc_mix", g, registry);
   }
+}
+
+TEST(PlannerPatternTest, HyperConnectionMixMatchesWhenInjectScaleAlreadyTakenByNextPrep) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.hc_norm", Any(ir::Fused(FusedKind::kHcNorm))));
+  implementations.push_back(Fake("t.hc_fold", Any(ir::Fused(FusedKind::kHcFold))));
+  const auto registry = Registry(std::move(implementations));
+  const Policy policy{};
+  const SelectionView selection(registry, kDevice, policy, false, false);
+  ir::Builder b;
+  const TensorId x = b.Input(F32({4, 2, 3}));
+  const TensorId norm = b.Weight(F32({8}), W(0));
+  const TensorId down = b.Weight(F32({8, 2}), W(1));
+  const TensorId up = b.Weight(F32({2, 8}), W(2));
+  const TensorId inj_w = b.Weight(F32({8, 2}), W(3));
+  const TensorId rms = b.RmsNorm(x, 1e-6F);
+  const TensorId xn = b.Mul(b.Reshape(rms, ir::ShapeOf({8, 3})), norm);
+  const TensorId low = b.Unary(b.Scale(b.MatMul(down, xn), 0.5F), ir::UnaryFn::kSilu);
+  const TensorId gate = b.Unary(b.MatMul(up, low), ir::UnaryFn::kSigmoid);
+  const TensorId gated = b.Reshape(b.Mul(xn, gate), ir::ShapeOf({4, 2, 3}));
+  const auto first = b.View(gated, ir::ShapeOf({4, 3}), {4, 32, 96, 96}, 0);
+  const TensorId packed = b.Cont(first);
+  const TensorId second = b.View(gated, ir::ShapeOf({4, 3}), {4, 32, 96, 96}, 16);
+  const TensorId mixed = b.Scale(b.Add(packed, second), 0.5F, 0.0F);
+  // Inject product whose kScale reader is already taken by a subsequent hc_prep.
+  const TensorId inj_logits = b.MatMul(inj_w, xn);
+  const TensorId inj_scaled = b.Scale(inj_logits, 0.5F, 0.0F);
+  b.Output(mixed);
+  b.Output(inj_scaled);
+  const auto g = Finish(b);
+  MatchContext c(g, selection, nullptr);
+  const std::array taken_nodes{g.producer(inj_scaled)};
+  c.Take(taken_nodes);
+  EXPECT_TRUE(fusions::HcMixMatch(c, g.producer(rms)).has_value());
+}
+
+TEST(PlannerPatternCoverageTest, PreparedI16GluFusesSiblingPreparedProductsAndRefusesMismatch) {
+  auto implementations = Everything();
+  auto prepared = Any(ir::Fused(FusedKind::kPreparedI16Product));
+  prepared.product_arithmetic =
+      +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kBlock32I16F32; };
+  auto prepared_glu = Any(ir::Fused(FusedKind::kPreparedI16ProductGlu));
+  prepared_glu.product_arithmetic =
+      +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kBlock32I16F32; };
+  implementations.push_back(Fake("t.prepare", Any(ir::Fused(FusedKind::kPrepareI16))));
+  implementations.push_back(Fake("t.prepared", prepared));
+  implementations.push_back(Fake("t.prepared_glu", prepared_glu));
+  const auto registry = Registry(std::move(implementations));
+  const Policy policy{};
+  const auto make = [&](bool mismatch_payload) {
+    ir::Builder b;
+    const auto q8 = [](std::uint64_t k, std::uint64_t n) {
+      return format::TensorFormat{.encoding = Encoding::kQ8_0,
+                                  .layout = format::Layout::kGgmlBlocks,
+                                  .shape = ir::ShapeOf({k, n})};
+    };
+    const TensorId x = b.Input(F32({64, 1}));
+    const TensorId wg = b.Weight(q8(64, 32), W(0));
+    const TensorId wu = b.Weight(q8(64, 32), W(1));
+    const TensorId p1 = b.Fused(FusedKind::kPrepareI16, std::array{x})[0];
+    const TensorId p2 = mismatch_payload ? b.Fused(FusedKind::kPrepareI16, std::array{x})[0] : p1;
+    ir::ProductParams pp{};
+    pp.arithmetic = ir::ProductArithmetic::kBlock32I16F32;
+    const TensorId gate = b.Fused(FusedKind::kPreparedI16Product, std::array{wg, x, p1}, pp)[0];
+    const TensorId up = b.Fused(FusedKind::kPreparedI16Product, std::array{wu, x, p2}, pp)[0];
+    const TensorId out = b.Glu(gate, up, {.kind = ir::GluKind::kSwiGlu});
+    b.Output(out);
+    return Finish(b);
+  };
+  const auto good = make(false);
+  CheckRegisteredRewrite("prepared_i16_glu", good, registry, true);
+  CheckMatcherRewrites("prepared_i16_glu", good, registry, &policy);
+  const auto bad = make(true);
+  CheckRegisteredRewrite("prepared_i16_glu", bad, registry, false);
 }
 
 TEST(PlannerPatternTest, HyperConnectionCombineRejectsUnrepresentedScaleParameters) {
@@ -10287,6 +10362,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"shared_i16_inputs",
        "PlannerPatternCoverageTest.SharedI16RequiresMultipleUnwrittenIndividuallySealedProducts",
        "PlannerPatternCoverageTest.SharedI16RequiresMultipleUnwrittenIndividuallySealedProducts"},
+      {"prepared_i16_glu",
+       "PlannerPatternCoverageTest.PreparedI16GluFusesSiblingPreparedProductsAndRefusesMismatch",
+       "PlannerPatternCoverageTest.PreparedI16GluFusesSiblingPreparedProductsAndRefusesMismatch"},
       {"shared_fp8_inputs",
        "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates",
        "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates"},
