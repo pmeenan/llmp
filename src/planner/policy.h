@@ -17,7 +17,7 @@
 //   vector_rows <n>                     when set (1 to 65,536)
 //   row_invariant                       when set
 //   allow_lossy                         when set
-//   compact_expert_min_rows <n>         when not 2048 (1 to 65,536)
+//   compact_expert_min_rows <n>         when not 256 (1 to 65,536)
 //   product <choice>                    default-off product choices enabled, names ascending
 //   no_product <choice>                 default-on product choices disabled, names ascending
 //   candidate_numerics <change>         explicit diagnostic proposals, names ascending
@@ -101,7 +101,7 @@ struct StepRule {
 struct ProductPolicy {
   // Measured crossover, configurable per alias. Omitted from canonical text
   // at the canonical default.
-  std::uint32_t compact_expert_min_rows = 2048;
+  std::uint32_t compact_expert_min_rows = 256;
   bool compact_experts = true;
   bool d2r_experts = false;
   bool dense_pair = true;

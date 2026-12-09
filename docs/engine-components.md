@@ -598,8 +598,10 @@ primitive ids). It is deterministic. The steps:
   `d2r_experts` (non-bit-identical reduction order, rule 11) and `vector_floats`
   (measured slower on 2,560×512 routers) default off and take `product <choice>`.
   `compact_expert_min_rows <n>` sets an alias's
-  compact-expert crossover (1–65,536 rows). Its historical default is 2,048;
-  the directive is omitted at that default, preserving existing canonical
+  compact-expert crossover (1–65,536 rows). Its default is 256 (matching
+  `kDsv4StagePairMinRows` so `256..2047`-row prefill chunks use compact expert
+  scheduling and fused `pair_glu_q8`);
+  the directive is omitted at that default, preserving canonical
   policy bytes and digests. The planner resolves this bound against the step
   shape before lowering. DeepSeek and DSpark mappings select `product
   d2r_experts` and `product vector_floats` explicitly; Gemma 4 26B-A4B sets

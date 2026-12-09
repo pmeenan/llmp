@@ -27,7 +27,7 @@ constexpr std::array kAffine{Encoding::kAffine};
 // Encodings with executed down-result accuracy evidence in gguf-moe-bf16-down-qgate.md.
 constexpr std::array kGgufMoeBf16Down{Encoding::kQ4_K, Encoding::kQ6_K, Encoding::kIQ4_NL};
 // Encodings with executed down-result accuracy evidence in qwen4-bf16-moe-down-qgate.md.
-constexpr std::array kQwen4Bf16MoeDown{Encoding::kFp8Scaled, Encoding::kQ8_0};
+constexpr std::array kQwen4Bf16MoeDown{Encoding::kFp8Scaled, Encoding::kQ8_0, Encoding::kQ5_K};
 constexpr std::array kFp8Scaled{Encoding::kFp8Scaled};
 // Track 2 NVFP4 8K qualification: BF16 NVFP4 GDN qkv/gate into GdnChunkedKernel
 // on sm_121 (docs/experiments/m35-perf-audit/track2-qwen35-4b-nvfp4-qualify.md).
@@ -54,12 +54,12 @@ constexpr std::string_view kGgufMoeBf16DownReport =
     "docs/experiments/m37-roofline/gguf-moe-bf16-down-qgate.md";
 constexpr std::string_view kGgufMoeBf16DownDigest =
     "59dabf40fb8385641355f8bb9cb71380d199cbc1ccd130e8919e42e1ccac38c9";
-// M3.8 W2-9: BF16 FP8-scaled and Q8_0 expert down outputs into MoeCombineKernel
+// M3.8 W2-9 / W3-1: BF16 FP8-scaled, Q8_0, and Q5_K expert down outputs into MoeCombineKernel
 // (docs/experiments/m38-roofline/qwen4-bf16-moe-down-qgate.md).
 constexpr std::string_view kQwen4Bf16MoeDownReport =
     "docs/experiments/m38-roofline/qwen4-bf16-moe-down-qgate.md";
 constexpr std::string_view kQwen4Bf16MoeDownDigest =
-    "f40f42b91c12955a1852409ef018363e832ea8fd78757e9bf9b39d3ec77de64d";
+    "794c04dd4e642c772f721619627fde16c12f3bf9e6f152d95bfe073c8ef698e0";
 // F12-MLX-SPEED: 4-bit bias-mode BF16 MLX affine prefill BF16 intermediates
 // (GDN qkv/gate, FFN gate/up) and single-part BF16 vector decode on sm_121
 // (docs/experiments/m35-f12-mlx/README.md).

@@ -836,7 +836,7 @@ TEST(PlannerPolicyTest, CompactExpertCrossoverPreservesDefaultTextAndKeysOverrid
     policy.products.compact_expert_min_rows = bound;
     EXPECT_FALSE(Validate(policy));
   }
-  EXPECT_FALSE(ParsePolicy("max_decode_rows 16\ncompact_expert_min_rows 2048\n"));
+  EXPECT_FALSE(ParsePolicy("max_decode_rows 16\ncompact_expert_min_rows 256\n"));
   EXPECT_FALSE(ParsePolicy(
       "max_decode_rows 16\ncompact_expert_min_rows 512\ncompact_expert_min_rows 512\n"));
 }

@@ -17587,10 +17587,12 @@ TEST_F(GgmlExtOpsTest, MulMatIdQBf16DownAndPairGluQ8MatchReference) {
     kg::PairGluQ8Layout layout;
     std::int64_t inter;
   };
-  const std::array<Case, 3> cases{{
+  const std::array<Case, 5> cases{{
       {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, kg::PairGluQ8Layout::kD4, 256},
       {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, kg::PairGluQ8Layout::kDS4, 256},
       {GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, kg::PairGluQ8Layout::kD4, 384},
+      {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, kg::PairGluQ8Layout::kDS4, 512},
+      {GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, kg::PairGluQ8Layout::kDS4, 256},
   }};
   constexpr std::int64_t kInner = 512;
   constexpr std::int64_t kExperts = 16;

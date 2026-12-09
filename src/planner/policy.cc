@@ -313,7 +313,7 @@ std::string ToText(const Policy& policy) {
   if (policy.allow_lossy) {
     text += "allow_lossy\n";
   }
-  if (policy.products.compact_expert_min_rows != 2048)
+  if (policy.products.compact_expert_min_rows != 256)
     text += std::format("compact_expert_min_rows {}\n", policy.products.compact_expert_min_rows);
   for (const auto& entry : kProducts)
     if (!entry.default_on && policy.products.*(entry.member))
