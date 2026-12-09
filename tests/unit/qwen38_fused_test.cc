@@ -3895,4 +3895,125 @@ TEST_F(Qwen38FusedTest, HcCorridorTiledWithMoeCombineSortedMatchesUnfusedAcrossW
   }
 }
 
+// Verify GemvBf16Split (4-deep prefetch path for n < sms * 8 && k >= 2048),
+// GemvBf16HcFoldKernel (128-thread SMEM-coalesced epilogue), and odd shapes
+// (non-power-of-two width, odd n, M=1..8) for both BF16 and F16, including
+// D-092 row invariance (column 0 of t>1 bit-identical to t=1).
+TEST_F(Qwen38FusedTest, HcDecodeRooflineSplitPrefetchAndFoldOddShapes) {
+  const auto to_bf16 = [](const std::vector<float>& v) {
+    std::vector<std::uint16_t> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) out[i] = Bf16Bits(v[i]);
+    return out;
+  };
+  const auto to_f16 = [](const std::vector<float>& v) {
+    std::vector<std::uint16_t> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) out[i] = ggml_fp32_to_fp16(v[i]);
+    return out;
+  };
+
+  // 1. GemvBf16Split (kPrefetch4=true): odd n=253, k=2048 and n=256, k=8192, BF16 & F16.
+  for (const bool use_f16 : {false, true}) {
+    for (const auto& [k, n] :
+         {std::pair{std::int64_t{2048}, std::int64_t{253}},
+          std::pair{std::int64_t{8192}, std::int64_t{256}}}) {
+      SCOPED_TRACE((use_f16 ? "f16_" : "bf16_") + std::to_string(k) + "x" + std::to_string(n));
+      const ggml_type half_type = use_f16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+      const auto w_f = Normal(2401U + static_cast<std::uint64_t>(n),
+                              static_cast<std::size_t>(k * n), 0.04f);
+      const auto w_h = use_f16 ? to_f16(w_f) : to_bf16(w_f);
+      ggml_tensor* w = Leaf(ggml_new_tensor_2d(c(), half_type, k, n), w_h);
+
+      std::vector<float> col0_t1;
+      for (const std::int64_t t :
+           {std::int64_t{1}, std::int64_t{2}, std::int64_t{3}, std::int64_t{5}, std::int64_t{8}}) {
+        auto x_f = Normal(2410U, static_cast<std::size_t>(k * t), 0.5f);
+        const auto x_h = use_f16 ? to_f16(x_f) : to_bf16(x_f);
+        ggml_tensor* x = Leaf(ggml_new_tensor_2d(c(), half_type, k, t), x_h);
+        ggml_tensor* mm = kg::GemvBf16(c(), w, x, GGML_TYPE_F32);
+        kg::SetGemvBf16Wide(mm);
+        kg::TensorArena::Bind(mm, Allocate(ggml_nbytes(mm) + 64));
+        ASSERT_TRUE(kg::RunGemmBf16(*launch_, mm).has_value());
+        Finish();
+        const auto got = Download<float>(mm);
+        ASSERT_EQ(got.size(), static_cast<std::size_t>(n * t));
+        if (t == 1) {
+          col0_t1 = got;
+          std::vector<double> want(static_cast<std::size_t>(n), 0.0);
+          for (std::int64_t r = 0; r < n; ++r) {
+            double acc = 0.0;
+            for (std::int64_t i = 0; i < k; ++i) {
+              const double wv =
+                  use_f16 ? static_cast<double>(ggml_fp16_to_fp32(
+                                w_h[static_cast<std::size_t>((r * k) + i)]))
+                          : static_cast<double>(FromBf16(w_h[static_cast<std::size_t>((r * k) + i)]));
+              const double xv =
+                  use_f16 ? static_cast<double>(ggml_fp16_to_fp32(x_h[static_cast<std::size_t>(i)]))
+                          : static_cast<double>(FromBf16(x_h[static_cast<std::size_t>(i)]));
+              acc += wv * xv;
+            }
+            want[static_cast<std::size_t>(r)] = acc;
+          }
+          ExpectNear(got, want, "GemvBf16Split kPrefetch4 vs FP64");
+        } else {
+          // D-092 row invariance: column 0 of t>1 must be bit-identical to t=1.
+          const std::vector<float> col0(got.begin(), got.begin() + n);
+          ExpectSame(col0, col0_t1, "GemvBf16Split kPrefetch4 row invariance");
+        }
+      }
+    }
+  }
+
+  // 2. GemvBf16HcFoldKernel 128T with non-power-of-two width=288 (9*32 -> 72 CTAs,
+  // non-multiple of 48 SMs), BF16 & F16, t=1,3,7,8.
+  constexpr std::int64_t kOddW = 288;
+  constexpr std::int64_t kStreams = 4;
+  constexpr std::int64_t kOddN = kOddW * kStreams;
+  constexpr std::int64_t kRank = 256;
+  for (const bool use_f16 : {false, true}) {
+    const ggml_type half_type = use_f16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+    const auto w_f = Normal(2501U, static_cast<std::size_t>(kRank * kOddN), 0.1f);
+    const auto w_h = use_f16 ? to_f16(w_f) : to_bf16(w_f);
+    ggml_tensor* w_up = Leaf(ggml_new_tensor_2d(c(), half_type, kRank, kOddN), w_h);
+    for (const std::int64_t t :
+         {std::int64_t{1}, std::int64_t{3}, std::int64_t{7}, std::int64_t{8}}) {
+      SCOPED_TRACE((use_f16 ? "fold_f16_t" : "fold_bf16_t") + std::to_string(t));
+      const auto lob_f = Normal(2510U + static_cast<std::uint64_t>(t),
+                                static_cast<std::size_t>(kRank * t), 0.5f);
+      const auto xn_f = Normal(2520U + static_cast<std::uint64_t>(t),
+                               static_cast<std::size_t>(kOddN * t), 0.5f);
+      ggml_tensor* lob =
+          Leaf(ggml_new_tensor_2d(c(), half_type, kRank, t), use_f16 ? to_f16(lob_f) : to_bf16(lob_f));
+      ggml_tensor* xn =
+          Leaf(ggml_new_tensor_2d(c(), half_type, kOddN, t), use_f16 ? to_f16(xn_f) : to_bf16(xn_f));
+      ggml_tensor* gate = kg::GemvBf16(c(), w_up, lob, half_type);
+      ASSERT_NE(gate, nullptr);
+      kg::SetGemvBf16Wide(gate);
+      ggml_tensor* mix_ref = kg::HcMixBf16(c(), xn, gate, kStreams);
+      ggml_tensor* fused_f32 = kg::GemmBf16HcFold(c(), w_up, lob, xn, kStreams, false);
+      ggml_tensor* fused_half = kg::GemmBf16HcFold(c(), w_up, lob, xn, kStreams, true);
+      ASSERT_NE(mix_ref, nullptr);
+      ASSERT_NE(fused_f32, nullptr);
+      ASSERT_NE(fused_half, nullptr);
+      for (ggml_tensor* node : {gate, mix_ref, fused_f32, fused_half}) {
+        kg::TensorArena::Bind(node, Allocate(ggml_nbytes(node) + 64));
+      }
+      ASSERT_TRUE(kg::RunGemmBf16(*launch_, gate).has_value());
+      ASSERT_TRUE(kg::RunHcMixBf16(*launch_, mix_ref).has_value());
+      ASSERT_TRUE(kg::RunGemmBf16HcFold(*launch_, fused_f32).has_value());
+      ASSERT_TRUE(kg::RunGemmBf16HcFold(*launch_, fused_half).has_value());
+      Finish();
+      const auto got_f32 = Download<float>(fused_f32);
+      const auto ref_f32 = Download<float>(mix_ref);
+      const auto got_half = Download<std::uint16_t>(fused_half);
+      ExpectSame(got_f32, ref_f32, "GemvBf16HcFold 128T non-pow2 width F32 exact match");
+      ASSERT_EQ(got_half.size(), got_f32.size());
+      for (std::size_t i = 0; i < got_half.size(); ++i) {
+        const std::uint16_t want_half =
+            use_f16 ? ggml_fp32_to_fp16(got_f32[i]) : Bf16Bits(got_f32[i]);
+        EXPECT_EQ(got_half[i], want_half) << "t=" << t << " i=" << i;
+      }
+    }
+  }
+}
+
 }  // namespace

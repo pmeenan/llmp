@@ -3989,8 +3989,199 @@ __device__ __forceinline__ void HcLoadInject8(const HcInjectDevice& inject_q, in
                       fmaf(sc, static_cast<float>((packed >> 28U) & 15U), bi));
   } else {
     const int col0 = (k * width) + (c8 * 8);
+    if (inject_q.kind == HcInjectKind::kMxfp8Atoms || inject_q.kind == HcInjectKind::kMxfp8Split) {
+      const auto* p = inject_q.codes + (static_cast<std::int64_t>(m) * inject_q.wide) + col0;
+      if ((reinterpret_cast<std::uintptr_t>(p) & 7U) == 0U) {
+        const int g = col0 >> 5;
+        const std::uint64_t blocks = static_cast<std::uint64_t>(inject_q.wide >> 5);
+        const std::uint8_t sb =
+            inject_q.kind == HcInjectKind::kMxfp8Atoms
+                ? __ldg(inject_q.scales + moe::SfOffset(static_cast<std::uint64_t>(m),
+                                                        static_cast<std::uint64_t>(g), blocks))
+                : __ldg(inject_q.scales +
+                        (static_cast<std::int64_t>(m) * static_cast<std::int64_t>(blocks)) + g);
+        const float s = precision::E8m0(sb);
+        const uint2 packed = __ldg(reinterpret_cast<const uint2*>(p));
+        const float2 lo0 = precision::E4m3x2(static_cast<std::uint16_t>(packed.x & 0xFFFFU));
+        const float2 hi0 = precision::E4m3x2(static_cast<std::uint16_t>(packed.x >> 16U));
+        const float2 lo1 = precision::E4m3x2(static_cast<std::uint16_t>(packed.y & 0xFFFFU));
+        const float2 hi1 = precision::E4m3x2(static_cast<std::uint16_t>(packed.y >> 16U));
+        iw0 = make_float4(lo0.x * s, lo0.y * s, hi0.x * s, hi0.y * s);
+        iw1 = make_float4(lo1.x * s, lo1.y * s, hi1.x * s, hi1.y * s);
+        return;
+      }
+    }
+    if (inject_q.kind == HcInjectKind::kAffine && inject_q.group_shift >= 3) {
+      const auto* p = inject_q.codes +
+                      (static_cast<std::int64_t>(m) * inject_q.code_row_bytes) +
+                      (inject_q.bits == 4 ? (col0 >> 1) : col0);
+      const std::uintptr_t align_mask = inject_q.bits == 4 ? 3U : 7U;
+      if ((reinterpret_cast<std::uintptr_t>(p) & align_mask) == 0U) {
+        const int g = col0 >> inject_q.group_shift;
+        const std::int64_t sr = static_cast<std::int64_t>(m) * inject_q.scale_row_bytes;
+        const std::int64_t eb = inject_q.scale_elem == 3 ? 4 : 2;
+        const float s =
+            HcDecodeAffineElem(inject_q.scales, sr + (static_cast<std::int64_t>(g) * eb),
+                               inject_q.scale_elem);
+        float b = 0.0f;
+        std::int32_t z = 0;
+        if (inject_q.zero_point) {
+          if (inject_q.aux == nullptr) {
+            z = static_cast<std::int32_t>(1U << (inject_q.bits - 1));
+          } else {
+            const std::uint8_t* zb =
+                inject_q.aux + (static_cast<std::int64_t>(m) * inject_q.aux_row_bytes);
+            if (inject_q.bits == 4) {
+              const std::uint32_t byte = __ldg(zb + (g / 2));
+              z = static_cast<std::int32_t>((g & 1) != 0 ? ((byte >> 4U) & 15U) : (byte & 15U));
+            } else {
+              z = static_cast<std::int32_t>(__ldg(zb + g));
+            }
+          }
+        } else if (inject_q.aux != nullptr) {
+          b = HcDecodeAffineElem(inject_q.aux, sr + (static_cast<std::int64_t>(g) * eb),
+                                 inject_q.scale_elem);
+        }
+        if (inject_q.bits == 4) {
+          const std::uint32_t packed = __ldg(reinterpret_cast<const std::uint32_t*>(p));
+          if (inject_q.zero_point) {
+            iw0 = make_float4(
+                s * static_cast<float>(static_cast<std::int32_t>(packed & 15U) - z),
+                s * static_cast<float>(static_cast<std::int32_t>((packed >> 4U) & 15U) - z),
+                s * static_cast<float>(static_cast<std::int32_t>((packed >> 8U) & 15U) - z),
+                s * static_cast<float>(static_cast<std::int32_t>((packed >> 12U) & 15U) - z));
+            iw1 = make_float4(
+                s * static_cast<float>(static_cast<std::int32_t>((packed >> 16U) & 15U) - z),
+                s * static_cast<float>(static_cast<std::int32_t>((packed >> 20U) & 15U) - z),
+                s * static_cast<float>(static_cast<std::int32_t>((packed >> 24U) & 15U) - z),
+                s * static_cast<float>(static_cast<std::int32_t>((packed >> 28U) & 15U) - z));
+          } else {
+            iw0 = make_float4(fmaf(s, static_cast<float>(packed & 15U), b),
+                              fmaf(s, static_cast<float>((packed >> 4U) & 15U), b),
+                              fmaf(s, static_cast<float>((packed >> 8U) & 15U), b),
+                              fmaf(s, static_cast<float>((packed >> 12U) & 15U), b));
+            iw1 = make_float4(fmaf(s, static_cast<float>((packed >> 16U) & 15U), b),
+                              fmaf(s, static_cast<float>((packed >> 20U) & 15U), b),
+                              fmaf(s, static_cast<float>((packed >> 24U) & 15U), b),
+                              fmaf(s, static_cast<float>((packed >> 28U) & 15U), b));
+          }
+          return;
+        }
+        const uint2 packed = __ldg(reinterpret_cast<const uint2*>(p));
+        if (inject_q.zero_point) {
+          iw0 = make_float4(
+              s * static_cast<float>(static_cast<std::int32_t>(packed.x & 255U) - z),
+              s * static_cast<float>(static_cast<std::int32_t>((packed.x >> 8U) & 255U) - z),
+              s * static_cast<float>(static_cast<std::int32_t>((packed.x >> 16U) & 255U) - z),
+              s * static_cast<float>(static_cast<std::int32_t>((packed.x >> 24U) & 255U) - z));
+          iw1 = make_float4(
+              s * static_cast<float>(static_cast<std::int32_t>(packed.y & 255U) - z),
+              s * static_cast<float>(static_cast<std::int32_t>((packed.y >> 8U) & 255U) - z),
+              s * static_cast<float>(static_cast<std::int32_t>((packed.y >> 16U) & 255U) - z),
+              s * static_cast<float>(static_cast<std::int32_t>((packed.y >> 24U) & 255U) - z));
+        } else {
+          iw0 = make_float4(fmaf(s, static_cast<float>(packed.x & 255U), b),
+                            fmaf(s, static_cast<float>((packed.x >> 8U) & 255U), b),
+                            fmaf(s, static_cast<float>((packed.x >> 16U) & 255U), b),
+                            fmaf(s, static_cast<float>((packed.x >> 24U) & 255U), b));
+          iw1 = make_float4(fmaf(s, static_cast<float>(packed.y & 255U), b),
+                            fmaf(s, static_cast<float>((packed.y >> 8U) & 255U), b),
+                            fmaf(s, static_cast<float>((packed.y >> 16U) & 255U), b),
+                            fmaf(s, static_cast<float>((packed.y >> 24U) & 255U), b));
+        }
+        return;
+      }
+    }
     iw0 = HcLoadInject4(inject_q, m, col0);
     iw1 = HcLoadInject4(inject_q, m, col0 + 4);
+  }
+}
+
+// Pre-PDL-sync L2 prefetch for inject weights (8-element-per-thread kernels).
+// Uses only prefetch.global.L2 (no LDG before ACQBULK -> 0 PDL violations).
+template <HcFastInject kInjectMode>
+__device__ __forceinline__ void HcPrefetchInject8(const HcInjectDevice& inject_q, int c8, int w8,
+                                                  int width) {
+  constexpr int kHc = 4;
+  if constexpr (kInjectMode == HcFastInject::kBf16 || kInjectMode == HcFastInject::kF16) {
+    const auto* bf = reinterpret_cast<const uint4*>(inject_q.codes);
+#pragma unroll
+    for (int m = 0; m < kHc; ++m) {
+#pragma unroll
+      for (int k = 0; k < kHc; ++k) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(
+            bf + (static_cast<std::int64_t>(m) * kHc * w8) + (static_cast<std::int64_t>(k) * w8) +
+            c8));
+      }
+    }
+  } else if constexpr (kInjectMode == HcFastInject::kMlx4Bf16) {
+    const int col_base = c8 * 8;
+    const bool group_head = (col_base & (inject_q.group - 1)) == 0;
+#pragma unroll
+    for (int m = 0; m < kHc; ++m) {
+      const std::int64_t crow = static_cast<std::int64_t>(m) * inject_q.code_row_bytes;
+      const std::int64_t srow = static_cast<std::int64_t>(m) * inject_q.scale_row_bytes;
+#pragma unroll
+      for (int k = 0; k < kHc; ++k) {
+        const int col = (k * width) + col_base;
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.codes + crow + (col >> 1)));
+        if (group_head) {
+          const std::int64_t goff =
+              srow + (static_cast<std::int64_t>(col >> inject_q.group_shift) * 2);
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.scales + goff));
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.aux + goff));
+        }
+      }
+    }
+  } else if (inject_q.codes != nullptr) {
+    const int col_base = c8 * 8;
+    if (inject_q.kind == HcInjectKind::kMxfp8Atoms ||
+        inject_q.kind == HcInjectKind::kMxfp8Split) {
+      const std::uint64_t blocks = static_cast<std::uint64_t>(inject_q.wide >> 5);
+      const bool blk_head = (c8 & 3) == 0;
+#pragma unroll
+      for (int m = 0; m < kHc; ++m) {
+        const std::int64_t crow = static_cast<std::int64_t>(m) * inject_q.wide;
+#pragma unroll
+        for (int k = 0; k < kHc; ++k) {
+          const int col = (k * width) + col_base;
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.codes + crow + col));
+          if (blk_head && inject_q.scales != nullptr) {
+            const std::uint64_t g = static_cast<std::uint64_t>(col >> 5);
+            const std::uint64_t soff =
+                inject_q.kind == HcInjectKind::kMxfp8Atoms
+                    ? moe::SfOffset(static_cast<std::uint64_t>(m), g, blocks)
+                    : (static_cast<std::uint64_t>(m) * blocks) + g;
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.scales + soff));
+          }
+        }
+      }
+    } else if (inject_q.kind == HcInjectKind::kAffine) {
+      const int c_off_base = (inject_q.bits == 4) ? (col_base >> 1) : col_base;
+      const int c_stream_step = (inject_q.bits == 4) ? (width >> 1) : width;
+      const bool group_head =
+          inject_q.group_shift >= 0 && ((col_base & (inject_q.group - 1)) == 0);
+      const std::int64_t eb = inject_q.scale_elem == 3 ? 4 : 2;
+#pragma unroll
+      for (int m = 0; m < kHc; ++m) {
+        const std::int64_t crow = static_cast<std::int64_t>(m) * inject_q.code_row_bytes;
+        const std::int64_t srow = static_cast<std::int64_t>(m) * inject_q.scale_row_bytes;
+#pragma unroll
+        for (int k = 0; k < kHc; ++k) {
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(
+              inject_q.codes + crow + (static_cast<std::int64_t>(k) * c_stream_step) +
+              c_off_base));
+          if (group_head && inject_q.scales != nullptr) {
+            const int g = ((k * width) + col_base) >> inject_q.group_shift;
+            const std::int64_t goff = srow + (static_cast<std::int64_t>(g) * eb);
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.scales + goff));
+            if (inject_q.aux != nullptr && !inject_q.zero_point) {
+              asm volatile("prefetch.global.L2 [%0];" ::"l"(inject_q.aux + goff));
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -4021,18 +4212,7 @@ __global__ void __launch_bounds__(512, 2)
         asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + n2));
         asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + n2 + 1));
       }
-      if constexpr (kInjectMode == HcFastInject::kBf16 || kInjectMode == HcFastInject::kF16) {
-        const auto* bf = reinterpret_cast<const uint4*>(inject_q.codes);
-#pragma unroll
-        for (int m = 0; m < kHc; ++m) {
-#pragma unroll
-          for (int k = 0; k < kHc; ++k) {
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(
-                bf + (static_cast<std::int64_t>(m) * kHc * w8) +
-                (static_cast<std::int64_t>(k) * w8) + c8));
-          }
-        }
-      }
+      HcPrefetchInject8<kInjectMode>(inject_q, c8, w8, width);
     }
   }
   ggml_cuda_pdl_sync();
@@ -4198,18 +4378,7 @@ __global__ void __launch_bounds__(128)
       asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + n2));
       asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + n2 + 1));
     }
-    if constexpr (kInjectMode == HcFastInject::kBf16 || kInjectMode == HcFastInject::kF16) {
-      const auto* bf = reinterpret_cast<const uint4*>(inject_q.codes);
-#pragma unroll
-      for (int m = 0; m < kHc; ++m) {
-#pragma unroll
-        for (int k = 0; k < kHc; ++k) {
-          asm volatile("prefetch.global.L2 [%0];" ::"l"(
-              bf + (static_cast<std::int64_t>(m) * kHc * w8) +
-              (static_cast<std::int64_t>(k) * w8) + c8));
-        }
-      }
-    }
+    HcPrefetchInject8<kInjectMode>(inject_q, c8, w8, width);
   }
   ggml_cuda_pdl_sync();
   ggml_cuda_pdl_lc();
@@ -4680,18 +4849,7 @@ __global__ void __launch_bounds__(512, 2) MoeCombineHcPrepFast8Kernel(
         asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + n2));
         asm volatile("prefetch.global.L2 [%0];" ::"l"(norm + n2 + 1));
       }
-      if constexpr (kInjectMode == HcFastInject::kBf16 || kInjectMode == HcFastInject::kF16) {
-        const auto* bf = reinterpret_cast<const uint4*>(inject_q.codes);
-#pragma unroll
-        for (int m = 0; m < kHc; ++m) {
-#pragma unroll
-          for (int k = 0; k < kHc; ++k) {
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(
-                bf + (static_cast<std::int64_t>(m) * kHc * w8) +
-                (static_cast<std::int64_t>(k) * w8) + c8));
-          }
-        }
-      }
+      HcPrefetchInject8<kInjectMode>(inject_q, c8, w8, width);
     }
   }
   ggml_cuda_pdl_sync();
@@ -5072,6 +5230,25 @@ __device__ __forceinline__ uint4 LoadCoherentNoAllocEvictFirst128(const uint4* p
 #endif
 }
 
+// Coherent load without memory clobber for use after ggml_cuda_pdl_sync() and
+// an initial LoadCoherentNoAllocEvictFirst128 anchor, letting ptxas freely
+// pipeline LDG with FMA while keeping 0 PDL violations.
+__device__ __forceinline__ uint4 LoadNoClobberEvictFirst128(const uint4* ptr,
+                                                            std::uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  uint4 out;
+  asm volatile(
+      "ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.b32 "
+      "{%0, %1, %2, %3}, [%4], %5;"
+      : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+      : "l"(ptr), "l"(policy));
+  return out;
+#else
+  (void)policy;
+  return *ptr;
+#endif
+}
+
 // Both are programmatic dependents (PDL): the first two weight vectors per
 // thread are issued before the wait for the kernel before, which then only
 // gates coherent x loads.
@@ -5132,9 +5309,12 @@ __global__ void __launch_bounds__(256)
 
 // 1 row per 128-thread block (4 warps/row, exact same reduction order as the
 // prior 2-rows/256-thread form) for 2x finer grid granularity and balanced SM
-// utilization across arbitrary SM counts.
+// utilization across arbitrary SM counts. When kPrefetch4 is true (small-N,
+// deep-K decode shapes where n < sms * 8 && k >= 2048), widens the weight
+// prefetch ring from 2 to 4 uint4s (64 B/thread in flight) while keeping the
+// exact same per-thread accumulation order (D-092 row_invariant).
 constexpr int kGemvSplitThreads = 128;
-template <typename HalfT, int kCols, typename Out, bool kHcLo = false>
+template <typename HalfT, int kCols, typename Out, bool kHcLo = false, bool kPrefetch4 = false>
 __global__ void __launch_bounds__(kGemvSplitThreads)
     GemvBf16Split(const uint4* __restrict__ w, const uint4* x, Out* y, int n, int k, int t,
                   float inv_hc = 1.0f) {
@@ -5151,11 +5331,21 @@ __global__ void __launch_bounds__(kGemvSplitThreads)
   const std::uint64_t evict_policy = MakeL2EvictFirstPolicy();
   uint4 cur_q{};
   uint4 nxt_q{};
+  uint4 q2{};
+  uint4 q3{};
   if (sub < vectors) {
     cur_q = LoadNoAllocEvictFirst128(wr + sub, evict_policy);
   }
   if (sub + kPer < vectors) {
     nxt_q = LoadNoAllocEvictFirst128(wr + sub + kPer, evict_policy);
+  }
+  if constexpr (kPrefetch4) {
+    if (sub + (2 * kPer) < vectors) {
+      q2 = LoadNoAllocEvictFirst128(wr + sub + (2 * kPer), evict_policy);
+    }
+    if (sub + (3 * kPer) < vectors) {
+      q3 = LoadNoAllocEvictFirst128(wr + sub + (3 * kPer), evict_policy);
+    }
   }
   ggml_cuda_pdl_sync();
   float sum[kCols];
@@ -5165,9 +5355,9 @@ __global__ void __launch_bounds__(kGemvSplitThreads)
   }
   for (int v = sub; v < vectors; v += kPer) {
     uint4 prefetch_q{};
-    const int v_next2 = v + (2 * kPer);
-    if (v_next2 < vectors) {
-      prefetch_q = LoadNoAllocEvictFirst128(wr + v_next2, evict_policy);
+    const int v_next = v + ((kPrefetch4 ? 4 : 2) * kPer);
+    if (v_next < vectors) {
+      prefetch_q = LoadNoAllocEvictFirst128(wr + v_next, evict_policy);
     }
 #pragma unroll
     for (int c = 0; c < kCols; ++c) {
@@ -5176,8 +5366,15 @@ __global__ void __launch_bounds__(kGemvSplitThreads)
         sum[c] = DotHalfx8<HalfT>(cur_q, xv, sum[c]);
       }
     }
-    cur_q = nxt_q;
-    nxt_q = prefetch_q;
+    if constexpr (kPrefetch4) {
+      cur_q = nxt_q;
+      nxt_q = q2;
+      q2 = q3;
+      q3 = prefetch_q;
+    } else {
+      cur_q = nxt_q;
+      nxt_q = prefetch_q;
+    }
   }
   ggml_cuda_pdl_lc();
   const int warp = sub / 32;
@@ -5204,7 +5401,7 @@ __global__ void __launch_bounds__(kGemvSplitThreads)
 
 template <typename HalfT, int kCols, typename Out, bool kHcLo = false>
 void LaunchGemvBf16Cols(const uint4* w, const uint4* x, Out* y, int n, int k, int t, float inv_hc,
-                        cudaStream_t s) {
+                        int sms, cudaStream_t s) {
   const int vectors = k / 8;
   const auto rows_grid = static_cast<unsigned>((n + 7) / 8);
   const auto split_grid = static_cast<unsigned>(n);
@@ -5213,8 +5410,17 @@ void LaunchGemvBf16Cols(const uint4* w, const uint4* x, Out* y, int n, int k, in
                             ggml_cuda_kernel_launch_params(dim3(rows_grid), dim3(256), 0, s), w, x,
                             y, n, k, t, inv_hc);
   } else {
+    if constexpr (kCols <= 2) {
+      if (sms > 0 && n < sms * 8 && k >= 2048) {
+        ggml_cuda_kernel_launch(
+            GemvBf16Split<HalfT, kCols, Out, kHcLo, true>,
+            ggml_cuda_kernel_launch_params(dim3(split_grid), dim3(kGemvSplitThreads), 0, s), w, x,
+            y, n, k, t, inv_hc);
+        return;
+      }
+    }
     ggml_cuda_kernel_launch(
-        GemvBf16Split<HalfT, kCols, Out, kHcLo>,
+        GemvBf16Split<HalfT, kCols, Out, kHcLo, false>,
         ggml_cuda_kernel_launch_params(dim3(split_grid), dim3(kGemvSplitThreads), 0, s), w, x, y, n,
         k, t, inv_hc);
   }
@@ -5226,7 +5432,7 @@ void LaunchGemvBf16Cols(const uint4* w, const uint4* x, Out* y, int n, int k, in
 // the hyper-connections' products); anything else takes GemmBf16's other
 // paths.
 template <typename HalfT, typename Out, bool kHcLo = false>
-void LaunchGemvBf16As(const ggml_tensor* node, void* y_ptr, float inv_hc, cudaStream_t s) {
+void LaunchGemvBf16As(const ggml_tensor* node, void* y_ptr, float inv_hc, int sms, cudaStream_t s) {
   const auto* w = static_cast<const uint4*>(node->src[0]->data);
   const auto* x = static_cast<const uint4*>(node->src[1]->data);
   auto* y = static_cast<Out*>(y_ptr);
@@ -5234,40 +5440,44 @@ void LaunchGemvBf16As(const ggml_tensor* node, void* y_ptr, float inv_hc, cudaSt
   const int n = static_cast<int>(node->src[0]->ne[1]);
   const int t = static_cast<int>(node->src[1]->ne[1]);
   if (t <= 1) {
-    LaunchGemvBf16Cols<HalfT, 1, Out, kHcLo>(w, x, y, n, k, t, inv_hc, s);
+    LaunchGemvBf16Cols<HalfT, 1, Out, kHcLo>(w, x, y, n, k, t, inv_hc, sms, s);
   } else if (t == 2) {
-    LaunchGemvBf16Cols<HalfT, 2, Out, kHcLo>(w, x, y, n, k, t, inv_hc, s);
+    LaunchGemvBf16Cols<HalfT, 2, Out, kHcLo>(w, x, y, n, k, t, inv_hc, sms, s);
   } else if (t <= 4) {
-    LaunchGemvBf16Cols<HalfT, 4, Out, kHcLo>(w, x, y, n, k, t, inv_hc, s);
+    LaunchGemvBf16Cols<HalfT, 4, Out, kHcLo>(w, x, y, n, k, t, inv_hc, sms, s);
   } else {
-    LaunchGemvBf16Cols<HalfT, 8, Out, kHcLo>(w, x, y, n, k, t, inv_hc, s);
+    LaunchGemvBf16Cols<HalfT, 8, Out, kHcLo>(w, x, y, n, k, t, inv_hc, sms, s);
   }
 }
 
-void LaunchGemvBf16(const ggml_tensor* node, cudaStream_t s) {
+void LaunchGemvBf16(const ggml_tensor* node, int sms, cudaStream_t s) {
   if (node->src[0]->type == GGML_TYPE_F16) {
     if (node->type == GGML_TYPE_F16) {
-      LaunchGemvBf16As<__half, __half, false>(node, node->data, 1.0f, s);
+      LaunchGemvBf16As<__half, __half, false>(node, node->data, 1.0f, sms, s);
     } else {
-      LaunchGemvBf16As<__half, float, false>(node, node->data, 1.0f, s);
+      LaunchGemvBf16As<__half, float, false>(node, node->data, 1.0f, sms, s);
     }
   } else if (node->type == GGML_TYPE_BF16) {
-    LaunchGemvBf16As<__nv_bfloat16, __nv_bfloat16, false>(node, node->data, 1.0f, s);
+    LaunchGemvBf16As<__nv_bfloat16, __nv_bfloat16, false>(node, node->data, 1.0f, sms, s);
   } else {
-    LaunchGemvBf16As<__nv_bfloat16, float, false>(node, node->data, 1.0f, s);
+    LaunchGemvBf16As<__nv_bfloat16, float, false>(node, node->data, 1.0f, sms, s);
   }
 }
 
 // Fused decode/verify BF16/F16 hc_up GEMV + 4-stream HcMix epilogue (t <= 8).
-// One warp handles one output column across all 4 HC streams, reusing lob[k]
-// across all 4 streams and eliminating gate DRAM traffic + HcMix launches.
+// 128 threads/CTA (4 warps = 4 output columns/CTA) for balanced SM utilization
+// across arbitrary SM counts; one warp handles one output column across all 4
+// HC streams, reusing lob[k] and coalescing xn epilogue loads via 64 B SMEM.
+constexpr int kGemvHcFoldThreads = 128;
+constexpr int kGemvHcFoldWarps = kGemvHcFoldThreads / 32;
 template <typename HalfT, int kCols, bool kRoundedOut>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(kGemvHcFoldThreads)
     GemvBf16HcFoldKernel(const uint4* w, const uint4* x,
                          const HalfT* xn, void* __restrict__ y_raw, int width,
                          int k, int t) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int col = (static_cast<int>(blockIdx.x) * 8) + (static_cast<int>(threadIdx.x) >> 5);
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int col = (static_cast<int>(blockIdx.x) * kGemvHcFoldWarps) + warp;
   const int vectors = k / 8;
   const std::uint64_t evict_policy = MakeL2EvictFirstPolicy();
   const uint4* wr[4];
@@ -5281,14 +5491,13 @@ __global__ void __launch_bounds__(256)
     }
   }
   ggml_cuda_pdl_sync();
-  if (col >= width) {
-    return;
-  }
   uint4 cur_q[4];
 #pragma unroll
   for (int s = 0; s < 4; ++s) {
-    cur_q[s] = lane < vectors ? LoadCoherentNoAllocEvictFirst128(wr[s] + lane, evict_policy)
-                              : make_uint4(0U, 0U, 0U, 0U);
+    cur_q[s] = (col < width && lane < vectors)
+                   ? (s == 0 ? LoadCoherentNoAllocEvictFirst128(wr[s] + lane, evict_policy)
+                             : LoadNoClobberEvictFirst128(wr[s] + lane, evict_policy))
+                   : make_uint4(0U, 0U, 0U, 0U);
   }
   float sum[4][kCols];
 #pragma unroll
@@ -5298,33 +5507,36 @@ __global__ void __launch_bounds__(256)
       sum[s][c] = 0.0f;
     }
   }
-  for (int v = lane; v < vectors; v += 32) {
-    uint4 nxt_q[4];
-    const int v_next = v + 32;
-    if (v_next < vectors) {
-#pragma unroll
-      for (int s = 0; s < 4; ++s) {
-        nxt_q[s] = LoadCoherentNoAllocEvictFirst128(wr[s] + v_next, evict_policy);
-      }
-    }
-#pragma unroll
-    for (int c = 0; c < kCols; ++c) {
-      if (kCols <= 2 || c < t) {
-        const uint4 xv = x[(static_cast<std::int64_t>(c) * vectors) + v];
+  if (col < width) {
+    for (int v = lane; v < vectors; v += 32) {
+      uint4 nxt_q[4];
+      const int v_next = v + 32;
+      if (v_next < vectors) {
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
-          sum[s][c] = DotHalfx8<HalfT>(cur_q[s], xv, sum[s][c]);
+          nxt_q[s] = LoadNoClobberEvictFirst128(wr[s] + v_next, evict_policy);
         }
       }
-    }
-    if (v_next < vectors) {
 #pragma unroll
-      for (int s = 0; s < 4; ++s) {
-        cur_q[s] = nxt_q[s];
+      for (int c = 0; c < kCols; ++c) {
+        if (kCols <= 2 || c < t) {
+          const uint4 xv = x[(static_cast<std::int64_t>(c) * vectors) + v];
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            sum[s][c] = DotHalfx8<HalfT>(cur_q[s], xv, sum[s][c]);
+          }
+        }
+      }
+      if (v_next < vectors) {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          cur_q[s] = nxt_q[s];
+        }
       }
     }
   }
   ggml_cuda_pdl_lc();
+  __shared__ float xn_smem[4][kGemvHcFoldWarps];
 #pragma unroll
   for (int c = 0; c < kCols; ++c) {
     if (kCols <= 2 || c < t) {
@@ -5333,21 +5545,34 @@ __global__ void __launch_bounds__(256)
       for (int s = 0; s < 4; ++s) {
         g[s] = WarpSum(sum[s][c]);
       }
-      if (lane == 0) {
+      if (warp == 0 && lane < 4 * kGemvHcFoldWarps) {
+        const int s_idx = lane / kGemvHcFoldWarps;
+        const int w_idx = lane % kGemvHcFoldWarps;
+        const int c_col = (static_cast<int>(blockIdx.x) * kGemvHcFoldWarps) + w_idx;
+        float v_xn = 0.0f;
+        if (c_col < width) {
+          const std::int64_t idx =
+              ((static_cast<std::int64_t>(c) * 4 + s_idx) * width) + c_col;
+          if constexpr (std::is_same_v<HalfT, __half>) {
+            v_xn = __half2float(xn[idx]);
+          } else {
+            v_xn = __bfloat162float(xn[idx]);
+          }
+        }
+        xn_smem[s_idx][w_idx] = v_xn;
+      }
+      __syncthreads();
+      if (col < width && lane == 0) {
         float acc = 0.0f;
-        const std::int64_t xn_base = (static_cast<std::int64_t>(c) * 4 * width) + col;
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
           float g_half = 0.0f;
-          float xnv = 0.0f;
           if constexpr (std::is_same_v<HalfT, __half>) {
             g_half = __half2float(__float2half_rn(g[s]));
-            xnv = __half2float(xn[xn_base + (static_cast<std::int64_t>(s) * width)]);
           } else {
             g_half = __bfloat162float(__float2bfloat16(g[s]));
-            xnv = __bfloat162float(xn[xn_base + (static_cast<std::int64_t>(s) * width)]);
           }
-          acc = fmaf(xnv, Sigmoid(g_half), acc);
+          acc = fmaf(xn_smem[s][warp], Sigmoid(g_half), acc);
         }
         acc *= 0.25f;
         const std::int64_t out_idx = (static_cast<std::int64_t>(c) * width) + col;
@@ -5360,6 +5585,9 @@ __global__ void __launch_bounds__(256)
         } else {
           static_cast<float*>(y_raw)[out_idx] = acc;
         }
+      }
+      if constexpr (kCols > 1) {
+        __syncthreads();
       }
     }
   }
@@ -9859,8 +10087,9 @@ std::expected<void, KernelFailure> RunHcCorridorTiledEx(LaunchContext& launch,
               (static_cast<std::size_t>(t0) * static_cast<std::size_t>(width) * y_elem);
           const int wt = static_cast<int>(wave_t);
           if (wt <= static_cast<int>(kGemvBf16Columns)) {
-            const auto grid = static_cast<unsigned>((width + 7) / 8);
-            const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(256), 0, s);
+            const auto grid =
+                static_cast<unsigned>((width + kGemvHcFoldWarps - 1) / kGemvHcFoldWarps);
+            const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(kGemvHcFoldThreads), 0, s);
             const auto go = [&](auto kernel) {
               ggml_cuda_kernel_launch(kernel, params, reinterpret_cast<const uint4*>(w_up),
                                       reinterpret_cast<const uint4*>(lob), xn, y_slice, width, rank,
@@ -10005,11 +10234,12 @@ std::expected<void, KernelFailure> RunGemvBf16HcLo(LaunchContext& launch, ggml_t
     return checked;
   }
   const float inv_hc = LlmpOpEps(hc_lo);
-  return launch.Run(base::Bytes(0), [mm, hc_lo, inv_hc](ggml_backend_cuda_context& context) {
+  const int sms = ggml_cuda_info().devices[launch.device()].nsm;
+  return launch.Run(base::Bytes(0), [mm, hc_lo, inv_hc, sms](ggml_backend_cuda_context& context) {
     if (mm->src[0]->type == GGML_TYPE_F16) {
-      LaunchGemvBf16As<__half, __half, true>(mm, hc_lo->data, inv_hc, context.stream());
+      LaunchGemvBf16As<__half, __half, true>(mm, hc_lo->data, inv_hc, sms, context.stream());
     } else {
-      LaunchGemvBf16As<__nv_bfloat16, __nv_bfloat16, true>(mm, hc_lo->data, inv_hc,
+      LaunchGemvBf16As<__nv_bfloat16, __nv_bfloat16, true>(mm, hc_lo->data, inv_hc, sms,
                                                            context.stream());
     }
   });
@@ -10033,8 +10263,9 @@ std::expected<void, KernelFailure> RunGemmBf16HcFold(LaunchContext& launch, ggml
         const auto* x = static_cast<const uint4*>(node->src[1]->data);
         const auto* xn = static_cast<const HalfT*>(node->src[2]->data);
         void* y = node->data;
-        const auto grid = static_cast<unsigned>((width + 7) / 8);
-        const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(256), 0, s);
+        const auto grid =
+            static_cast<unsigned>((width + kGemvHcFoldWarps - 1) / kGemvHcFoldWarps);
+        const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(kGemvHcFoldThreads), 0, s);
         const auto go = [&](auto kernel) {
           ggml_cuda_kernel_launch(kernel, params, w, x, xn, y, width, k, t);
         };
@@ -10196,8 +10427,9 @@ std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tenso
     return checked;
   }
   if (UsesGemvBf16Vector(node)) {
-    return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
-      LaunchGemvBf16(node, context.stream());
+    const int sms = ggml_cuda_info().devices[launch.device()].nsm;
+    return launch.Run(base::Bytes(0), [node, sms](ggml_backend_cuda_context& context) {
+      LaunchGemvBf16(node, sms, context.stream());
     });
   }
   if (node->src[0]->type == GGML_TYPE_BF16 && !GemmBf16Pinned(node)) {
