@@ -3813,12 +3813,16 @@ TEST(PreTokenizer, Qwen4GgufPresetResolvesAndMatchesQwen35) {
   auto q35 = tok::ReadPreTokenizerPreset("qwen35");
   ASSERT_TRUE(q35.has_value()) << q35.error().ToString();
   EXPECT_EQ(preset->expressions, q35->expressions);
-  EXPECT_EQ(preset->ignore_merges, q35->ignore_merges);
+  EXPECT_TRUE(preset->ignore_merges);
+  EXPECT_FALSE(q35->ignore_merges);
   EXPECT_EQ(preset->add_bos, q35->add_bos);
   for (const auto& expr : preset->expressions) {
     EXPECT_TRUE(tok::Regex::Compile(expr, tok::RegexDialect::kGguf).has_value()) << expr;
   }
-  EXPECT_TRUE(tok::ReadGgufTokenizer(SmallGguf("qwen4").Bytes()).has_value());
+  auto gguf = tok::ReadGgufTokenizer(SmallGguf("qwen4").Bytes());
+  ASSERT_TRUE(gguf.has_value()) << gguf.error().ToString();
+  EXPECT_TRUE(gguf->spec.ignore_merges);
+  EXPECT_FALSE(gguf->spec.add_bos);
 
   const std::string_view samples[] = {
       "Hello, world!",
@@ -3830,6 +3834,28 @@ TEST(PreTokenizer, Qwen4GgufPresetResolvesAndMatchesQwen35) {
   for (const auto sample : samples) {
     EXPECT_EQ(Pieces("qwen4", sample), Pieces("qwen35", sample)) << sample;
   }
+
+  // Whole-piece lookup (ignore_merges) keeps a 3-character CJK vocab token intact
+  // when no intermediate 2-character merge joins its sub-tokens (e.g. 加拿大).
+  constexpr std::string_view kJia = "\xE5\x8A\xA0";
+  constexpr std::string_view kNa = "\xE6\x8B\xBF";
+  constexpr std::string_view kDa = "\xE5\xA4\xA7";
+  constexpr std::string_view kCanada = "\xE5\x8A\xA0\xE6\x8B\xBF\xE5\xA4\xA7";
+  Vocab v;
+  const auto add_char = [&](std::string_view utf8) -> TokenId {
+    v.Merge(utf8.substr(0, 1), utf8.substr(1, 1));
+    return v.Merge(utf8.substr(0, 2), utf8.substr(2, 1));
+  };
+  const TokenId jia_id = add_char(kJia);
+  const TokenId na_id = add_char(kNa);
+  const TokenId da_id = add_char(kDa);
+  const TokenId canada_id = v.Add(Alphabet(kCanada));
+  v.spec.split_expressions = preset->expressions;
+  v.spec.split_dialect = preset->dialect;
+  v.spec.ignore_merges = preset->ignore_merges;
+  EXPECT_EQ(Encode(v.Build(), kCanada), (std::vector<TokenId>{canada_id}));
+  v.spec.ignore_merges = q35->ignore_merges;
+  EXPECT_EQ(Encode(v.Build(), kCanada), (std::vector<TokenId>{jia_id, na_id, da_id}));
 }
 
 TEST(HfTokenizer, TiktokenModelLoadsReconstructsMergesAndRefusesMalformed) {
@@ -3873,6 +3899,7 @@ TEST(HfTokenizer, TiktokenModelLoadsReconstructsMergesAndRefusesMalformed) {
 
   auto spec = tok::ReadHfTiktokenTokenizer(tiktoken, kConfig);
   ASSERT_TRUE(spec.has_value()) << spec.error().ToString();
+  EXPECT_TRUE(spec->ignore_merges);
   EXPECT_EQ(spec->eos, 263);
   EXPECT_EQ(spec->tokens.size(), 265U);
   auto tokenizer = tok::Tokenizer::Create(std::move(*spec));
@@ -3940,4 +3967,63 @@ TEST(HfTokenizer, TiktokenModelLoadsReconstructsMergesAndRefusesMalformed) {
     ASSERT_TRUE(ctok->Decode(std::vector<tok::TokenId>{256}, {}, decoded));
     EXPECT_EQ(decoded, std::string_view("\x00\x01", 2));
   }
+}
+
+TEST(HfTokenizer, TiktokenModelWholePieceLookupSkipsMerges) {
+  std::string tiktoken;
+  for (unsigned b = 0; b < 256; ++b) {
+    const std::uint8_t byte = static_cast<std::uint8_t>(b);
+    tiktoken += llmp::base::Base64Encode(std::span<const std::uint8_t>(&byte, 1));
+    tiktoken += ' ';
+    tiktoken += std::to_string(b);
+    tiktoken += '\n';
+  }
+  unsigned next_rank = 256;
+  const auto push = [&](std::string_view bytes) -> tok::TokenId {
+    const tok::TokenId rank = static_cast<tok::TokenId>(next_rank++);
+    tiktoken += llmp::base::Base64Encode(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
+    tiktoken += ' ';
+    tiktoken += std::to_string(rank);
+    tiktoken += '\n';
+    return rank;
+  };
+  // Individual CJK characters formed from their UTF-8 bytes, plus the 3-character
+  // whole-piece token 加拿大 without any 2-character intermediate (加拿 / 拿大),
+  // so BPE merge reconstruction cannot emit a merge forming 加拿大.
+  constexpr std::string_view kJia = "\xE5\x8A\xA0";
+  constexpr std::string_view kNa = "\xE6\x8B\xBF";
+  constexpr std::string_view kDa = "\xE5\xA4\xA7";
+  constexpr std::string_view kCanada = "\xE5\x8A\xA0\xE6\x8B\xBF\xE5\xA4\xA7";
+  push(kJia.substr(0, 2));
+  const tok::TokenId jia_rank = push(kJia);
+  push(kNa.substr(0, 2));
+  const tok::TokenId na_rank = push(kNa);
+  push(kDa.substr(0, 2));
+  const tok::TokenId da_rank = push(kDa);
+  const tok::TokenId canada_rank = push(kCanada);
+
+  constexpr std::string_view kConfig = R"({
+    "tokenizer_class": "Qwen4Tokenizer",
+    "pretokenize_regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+  })";
+  auto spec = tok::ReadHfTiktokenTokenizer(tiktoken, kConfig);
+  ASSERT_TRUE(spec.has_value()) << spec.error().ToString();
+  EXPECT_TRUE(spec->ignore_merges);
+
+  // Sanity-check: disabling ignore_merges would split 加拿大 into [加, 拿, 大].
+  tok::TokenizerSpec split_spec = *spec;
+  split_spec.ignore_merges = false;
+  auto split_tok = tok::Tokenizer::Create(std::move(split_spec));
+  ASSERT_TRUE(split_tok.has_value()) << split_tok.error().ToString();
+  std::vector<tok::TokenId> split_ids;
+  ASSERT_TRUE(split_tok->Encode(kCanada, {}, split_ids));
+  EXPECT_EQ(split_ids, (std::vector<tok::TokenId>{jia_rank, na_rank, da_rank}));
+
+  // With ReadHfTiktokenTokenizer's ignore_merges == true, 加拿大 encodes as one token.
+  auto tokenizer = tok::Tokenizer::Create(std::move(*spec));
+  ASSERT_TRUE(tokenizer.has_value()) << tokenizer.error().ToString();
+  std::vector<tok::TokenId> ids;
+  ASSERT_TRUE(tokenizer->Encode(kCanada, {}, ids));
+  EXPECT_EQ(ids, (std::vector<tok::TokenId>{canada_rank}));
 }

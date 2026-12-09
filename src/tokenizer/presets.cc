@@ -152,7 +152,7 @@ constexpr auto kPresets = std::to_array<Preset>({
     {"hunyuan", kQWEN2},
     {"solar-open", kQWEN2},
     {"qwen35", kQWEN35},
-    {"qwen4", kQWEN35},
+    {"qwen4", kQWEN35, true, false},
     {"tekken", kTEKKEN, true, true},
     {"gpt-4o", kGPT4O},
     {"llama4", kGPT4O},

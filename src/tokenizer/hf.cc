@@ -947,6 +947,7 @@ std::expected<TokenizerSpec, Error> ReadHfTiktokenTokenizer(std::string_view tik
   TokenizerSpec spec;
   spec.pre_tokenizer = PreTokenizer::kByteBpe;
   spec.normalization = Normalization::kNone;
+  spec.ignore_merges = true;
   spec.split_expressions = {std::string(*regex)};
   spec.split_dialect = RegexDialect::kHuggingFace;
   spec.tokens.resize(count);
