@@ -21,6 +21,7 @@
 #include "kernels/decode/products.h"
 #include "kernels/decode/selected_grouped.h"
 #include "kernels/decode/selected_rows.h"
+#include "kernels/decode/sm86_kernels.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/step_program.h"
 #include "kernels/ggml/tensors.h"
@@ -906,6 +907,129 @@ TEST(DecodeSelectedGrouped, GroupedCombineAcceptsSingleExpertAndRefusesMultiExpe
     }
     EXPECT_EQ(used_grouped_combine, used == 1U);
     EXPECT_EQ(used_moe_combine, used > 1U);
+  }
+}
+
+TEST(DecodeSelectedGrouped, GroupedFp8W8A8RequiresPerWeightFp8Inputs) {
+  auto source = de::ResidentGroupedSelectedSource();
+  ASSERT_TRUE(source) << source.error();
+  const auto impls = (*source)->Implementations();
+  const auto find_impl = [&](std::string_view name) -> const ex::Implementation* {
+    const auto it = std::ranges::find(impls, name, &ex::Implementation::name);
+    return it == impls.end() ? nullptr : &*it;
+  };
+  const auto* grouped_w8a8 = find_impl("llmp.decode.grouped.fp8_scaled.split.w8a8");
+  const auto* glu_w8a8 = find_impl("llmp.decode.grouped_glu.fp8_scaled.split.w8a8");
+  const auto* combine_w8a8 = find_impl("llmp.decode.grouped_combine.fp8_scaled.split.w8a8");
+  ASSERT_NE(grouped_w8a8, nullptr);
+  ASSERT_NE(glu_w8a8, nullptr);
+  ASSERT_NE(combine_w8a8, nullptr);
+  ASSERT_TRUE(grouped_w8a8->capability.has_value());
+  ASSERT_TRUE(glu_w8a8->capability.has_value());
+  ASSERT_TRUE(combine_w8a8->capability.has_value());
+  ASSERT_NE(grouped_w8a8->capability->accepts, nullptr);
+  ASSERT_NE(glu_w8a8->capability->accepts, nullptr);
+  ASSERT_NE(combine_w8a8->capability->accepts, nullptr);
+
+  const bool image_ok = de::Fp8MmaImageSupported();
+  const std::array<std::string_view, 1> fp8_opt{ex::kDeclaredFp8Inputs};
+  const ex::SelectionPolicy policy{.options = fp8_opt};
+
+  const auto fp8_weight = [](std::uint64_t k, std::uint64_t n, std::uint64_t experts,
+                             bool fp8_inputs) {
+    ex::OperandFormat q{};
+    q.encoding = fmt::Encoding::kFp8Scaled;
+    q.layout = fmt::Layout::kSplit;
+    q.stacked = 1;
+    q.params = fmt::EncodingParams{.fp8_inputs = fp8_inputs, .block_rows = 128, .block_cols = 128};
+    q.ne = {k, n, experts, 1};
+    return q;
+  };
+  const auto dense_op = [](fmt::Encoding enc, std::array<std::uint64_t, 4> ne) {
+    ex::OperandFormat q{};
+    q.encoding = enc;
+    q.layout = fmt::Layout::kDense;
+    q.ne = ne;
+    return q;
+  };
+
+  // 1. AcceptsGroupedFp8W8A8 (both F32 and BF16 output paths).
+  for (const fmt::Encoding out_enc : {fmt::Encoding::kF32, fmt::Encoding::kBF16}) {
+    for (const bool fp8_inputs : {false, true}) {
+      SCOPED_TRACE(std::format("grouped out_bf16={} fp8_inputs={}", out_enc == fmt::Encoding::kBF16,
+                               fp8_inputs));
+      std::array<ex::OperandFormat, 4> ops = {
+          fp8_weight(128, 128, 4, fp8_inputs),
+          dense_op(fmt::Encoding::kF32, {128, 1, 32, 1}),
+          dense_op(fmt::Encoding::kI32, {2, 32, 1, 1}),
+          dense_op(out_enc, {128, 2, 32, 1}),
+      };
+      ops[0].operand = 0;
+      ops[1].operand = 1;
+      ops[2].operand = 2;
+      ops[3].operand = ex::kOutputOperand;
+      const ex::CapabilityQuery q{.op = ir::Primitive(ir::Op::kMatMulId),
+                                  .operands = ops,
+                                  .rows = 32,
+                                  .arch = 121,
+                                  .features = ex::kHwFp8,
+                                  .policy = policy};
+      EXPECT_EQ(grouped_w8a8->capability->accepts(q), image_ok && fp8_inputs);
+    }
+  }
+
+  // 2. AcceptsGroupedGluFp8W8A8: requires both gate and up to declare fp8_inputs.
+  ir::MoeExpertsParams glu_params{};
+  glu_params.glu.kind = ir::GluKind::kSwiGlu;
+  glu_params.hidden = 128;
+  const auto glu_param_bytes = std::as_bytes(std::span(&glu_params, 1));
+  for (const auto [gate_fp8, up_fp8] :
+       std::array<std::pair<bool, bool>, 4>{{{false, false}, {true, false}, {false, true}, {true, true}}}) {
+    SCOPED_TRACE(std::format("glu gate_fp8={} up_fp8={}", gate_fp8, up_fp8));
+    std::array<ex::OperandFormat, 5> ops = {
+        fp8_weight(128, 128, 4, gate_fp8),
+        fp8_weight(128, 128, 4, up_fp8),
+        dense_op(fmt::Encoding::kF32, {128, 32, 1, 1}),
+        dense_op(fmt::Encoding::kI32, {2, 32, 1, 1}),
+        dense_op(fmt::Encoding::kF32, {128, 2, 32, 1}),
+    };
+    ops[0].operand = 0;
+    ops[1].operand = 1;
+    ops[2].operand = 2;
+    ops[3].operand = 3;
+    ops[4].operand = ex::kOutputOperand;
+    const ex::CapabilityQuery q{.op = ir::Fused(ir::FusedKind::kMatMulIdGlu),
+                                .operands = ops,
+                                .rows = 32,
+                                .arch = 121,
+                                .features = ex::kHwFp8,
+                                .policy = policy,
+                                .params = glu_param_bytes};
+    EXPECT_EQ(glu_w8a8->capability->accepts(q), image_ok && gate_fp8 && up_fp8);
+  }
+
+  // 3. AcceptsGroupedCombineFp8W8A8: requires w->params.fp8_inputs.
+  for (const bool fp8_inputs : {false, true}) {
+    SCOPED_TRACE(std::format("combine fp8_inputs={}", fp8_inputs));
+    std::array<ex::OperandFormat, 5> ops = {
+        fp8_weight(128, 128, 4, fp8_inputs),
+        dense_op(fmt::Encoding::kF32, {128, 1, 32, 1}),
+        dense_op(fmt::Encoding::kI32, {1, 32, 1, 1}),
+        dense_op(fmt::Encoding::kF32, {1, 32, 1, 1}),
+        dense_op(fmt::Encoding::kF32, {128, 32, 1, 1}),
+    };
+    ops[0].operand = 0;
+    ops[1].operand = 1;
+    ops[2].operand = 2;
+    ops[3].operand = 3;
+    ops[4].operand = ex::kOutputOperand;
+    const ex::CapabilityQuery q{.op = ir::Fused(ir::FusedKind::kMatMulIdCombine),
+                                .operands = ops,
+                                .rows = 32,
+                                .arch = 121,
+                                .features = ex::kHwFp8,
+                                .policy = policy};
+    EXPECT_EQ(combine_w8a8->capability->accepts(q), image_ok && fp8_inputs);
   }
 }
 }  // namespace

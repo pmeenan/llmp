@@ -434,7 +434,11 @@ class Source final : public SelectedSource {
     if (!geometry) return std::unexpected(geometry.error());
     if (!CheckGroupedFormat(implementation, geometry->format))
       return Reject("grouped implementation and weight encoding differ");
-    if (const auto bound = decode::Bind(implementation)) geometry->fp8_w8a8 = bound->fp8_w8a8;
+    if (const auto bound = decode::Bind(implementation)) {
+      if (bound->fp8_w8a8 && !geometry->format.params.fp8_inputs)
+        return Reject("grouped w8a8 requires fp8_inputs");
+      geometry->fp8_w8a8 = bound->fp8_w8a8;
+    }
     return std::make_unique<Call>(this, *geometry, execution::IdentityOf(implementation));
   }
   std::expected<std::unique_ptr<SelectedLaunch>, Failure> Launch(
@@ -706,31 +710,49 @@ bool RangesOverlap(const void* a, std::uint64_t a_bytes, const void* b, std::uin
   const auto b0 = reinterpret_cast<std::uintptr_t>(b);
   return a0 < b0 + b_bytes && b0 < a0 + a_bytes;
 }
+bool EligibleForFp8SortedInput(const Geometry& g, const ResidentRoute& route, const void* x_buf) {
+  const bool aligned16 = (reinterpret_cast<std::uintptr_t>(x_buf) & 15U) == 0U;
+  return route.per_slot_input && g.fp8_w8a8 && g.tokens > 16 && g.lanes == g.used && !g.x_bf16 &&
+         x_buf != nullptr && aligned16 && !g.format.params.tensor_scale &&
+         (g.format.shape.ne[0] & 127U) == 0U &&
+         DecoderOf(g.format) == DecoderId::kFp8ScaledSplit;
+}
+ResidentRuntime::Fp8SortedKey MakeFp8SortedKey(const void* buf, const ResidentRoute& route,
+                                               std::uint64_t k) {
+  return {.buf = buf,
+          .ids = route.ids,
+          .ids_stride = route.ids_stride,
+          .used = route.used,
+          .tokens = route.tokens,
+          .experts = route.experts,
+          .groups = route.groups,
+          .tile_m = route.tile_m,
+          .offsets = route.offsets,
+          .active_experts = route.active_experts,
+          .pair_out = route.pair_out,
+          .tile_descs = route.tile_descs,
+          .tile_count = route.tile_count,
+          .k = k};
+}
+bool CanReuseCachedRoute(const ResidentRoute& run_route,
+                         const ResidentRuntime::CachedRoute& cached, void* stream_handle) {
+  return run_route.per_slot_input && cached.valid && cached.stream == stream_handle &&
+         cached.ids == run_route.ids && cached.ids_stride == run_route.ids_stride &&
+         cached.used == run_route.used && cached.tokens == run_route.tokens &&
+         cached.experts == run_route.experts && cached.groups == run_route.groups &&
+         cached.tile_m == run_route.tile_m && cached.offsets == run_route.offsets &&
+         cached.active_experts == run_route.active_experts &&
+         cached.pair_out == run_route.pair_out && cached.tile_descs == run_route.tile_descs &&
+         cached.tile_count == run_route.tile_count;
+}
 class ResidentBoundCall final : public BoundSelectedCall {
  public:
   ResidentBoundCall(ResidentRuntime& r, Geometry g, ResidentRoute route, void* gather,
                     std::uint64_t gather_bytes)
       : runtime_(r), geometry_(g), route_(route), gather_(gather), gather_bytes_(gather_bytes) {
     const void* const x_buf = DataOf(geometry_.x);
-    const bool aligned16 = (reinterpret_cast<std::uintptr_t>(x_buf) & 15U) == 0U;
-    if (geometry_.fp8_w8a8 && geometry_.tokens > 16 && geometry_.lanes == geometry_.used &&
-        !geometry_.x_bf16 && aligned16 && !geometry_.format.params.tensor_scale &&
-        (geometry_.format.shape.ne[0] & 127U) == 0U &&
-        DecoderOf(geometry_.format) == DecoderId::kFp8ScaledSplit) {
-      fp8_sorted_key_ = ResidentRuntime::Fp8SortedKey{.buf = x_buf,
-                                                      .ids = route_.ids,
-                                                      .ids_stride = route_.ids_stride,
-                                                      .used = route_.used,
-                                                      .tokens = route_.tokens,
-                                                      .experts = route_.experts,
-                                                      .groups = route_.groups,
-                                                      .tile_m = route_.tile_m,
-                                                      .offsets = route_.offsets,
-                                                      .active_experts = route_.active_experts,
-                                                      .pair_out = route_.pair_out,
-                                                      .tile_descs = route_.tile_descs,
-                                                      .tile_count = route_.tile_count,
-                                                      .k = geometry_.format.shape.ne[0]};
+    if (EligibleForFp8SortedInput(geometry_, route_, x_buf)) {
+      fp8_sorted_key_ = MakeFp8SortedKey(x_buf, route_, geometry_.format.shape.ne[0]);
       runtime_.RegisterFp8DownConsumer(*fp8_sorted_key_);
     } else if (route_.per_slot_input && x_buf != nullptr) {
       non_fp8_slot_buf_ = x_buf;
@@ -771,18 +793,12 @@ class ResidentBoundCall final : public BoundSelectedCall {
     };
     ResidentRoute run_route = route_;
     const auto& cached = runtime_.cached_route;
-    const bool reuse_route =
-        run_route.per_slot_input && cached.valid && cached.stream == stream.handle &&
-        cached.ids == run_route.ids && cached.ids_stride == run_route.ids_stride &&
-        cached.used == run_route.used && cached.tokens == run_route.tokens &&
-        cached.experts == run_route.experts && cached.groups == run_route.groups &&
-        cached.tile_m == run_route.tile_m && cached.offsets == run_route.offsets &&
-        cached.active_experts == run_route.active_experts &&
-        cached.pair_out == run_route.pair_out && cached.tile_descs == run_route.tile_descs &&
-        cached.tile_count == run_route.tile_count;
+    const bool reuse_route = CanReuseCachedRoute(run_route, cached, stream.handle);
+    const void* const x_buf = DataOf(g.x);
     const bool use_fp8_sorted =
-        reuse_route && g.fp8_w8a8 && !g.x_bf16 && cached.fp8_sorted_payload != nullptr &&
-        cached.fp8_sorted_payload == DataOf(g.x) && cached.fp8_sorted_k == g.format.shape.ne[0];
+        reuse_route && EligibleForFp8SortedInput(g, run_route, x_buf) &&
+        cached.fp8_sorted_payload != nullptr && cached.fp8_sorted_payload == x_buf &&
+        cached.fp8_sorted_k == g.format.shape.ne[0];
     const bool use_fused_down =
         reuse_route && cached.down_descriptors != nullptr && cached.down_owner == this;
     Operand* const fused_down_descriptors = use_fused_down ? cached.down_descriptors : nullptr;
@@ -1023,20 +1039,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
         (g.format.shape.ne[1] & 127U) == 0U &&
         DecoderOf(g.format) == DecoderId::kFp8ScaledSplit &&
         !runtime_.HasNonFp8SlotConsumer(y_buf) &&
-        runtime_.HasFp8DownConsumer({.buf = y_buf,
-                                     .ids = route_.ids,
-                                     .ids_stride = route_.ids_stride,
-                                     .used = route_.used,
-                                     .tokens = route_.tokens,
-                                     .experts = route_.experts,
-                                     .groups = route_.groups,
-                                     .tile_m = route_.tile_m,
-                                     .offsets = route_.offsets,
-                                     .active_experts = route_.active_experts,
-                                     .pair_out = route_.pair_out,
-                                     .tile_descs = route_.tile_descs,
-                                     .tile_count = route_.tile_count,
-                                     .k = g.format.shape.ne[1]});
+        runtime_.HasFp8DownConsumer(MakeFp8SortedKey(y_buf, route_, g.format.shape.ne[1]));
     ResidentRoute prep_route = route_;
     if (emit_fp8_sorted) prep_route.y = nullptr;
     Operand* fused_down_descriptors = nullptr;
@@ -1376,24 +1379,8 @@ class ResidentCombineBoundCall final : public BoundSelectedCall {
         x_bf16_bytes_(x_bf16_bytes) {
     const auto& b = geometry_.base;
     const void* const x_buf = DataOf(b.x);
-    const bool aligned16 = (reinterpret_cast<std::uintptr_t>(x_buf) & 15U) == 0U;
-    if (b.fp8_w8a8 && b.tokens > 16 && b.lanes == b.used && !b.x_bf16 && aligned16 &&
-        !b.format.params.tensor_scale && (b.format.shape.ne[0] & 127U) == 0U &&
-        DecoderOf(b.format) == DecoderId::kFp8ScaledSplit) {
-      fp8_sorted_key_ = ResidentRuntime::Fp8SortedKey{.buf = x_buf,
-                                                      .ids = route_.ids,
-                                                      .ids_stride = route_.ids_stride,
-                                                      .used = route_.used,
-                                                      .tokens = route_.tokens,
-                                                      .experts = route_.experts,
-                                                      .groups = route_.groups,
-                                                      .tile_m = route_.tile_m,
-                                                      .offsets = route_.offsets,
-                                                      .active_experts = route_.active_experts,
-                                                      .pair_out = route_.pair_out,
-                                                      .tile_descs = route_.tile_descs,
-                                                      .tile_count = route_.tile_count,
-                                                      .k = b.format.shape.ne[0]};
+    if (EligibleForFp8SortedInput(b, route_, x_buf)) {
+      fp8_sorted_key_ = MakeFp8SortedKey(x_buf, route_, b.format.shape.ne[0]);
       runtime_.RegisterFp8DownConsumer(*fp8_sorted_key_);
     } else if (route_.per_slot_input && x_buf != nullptr) {
       non_fp8_slot_buf_ = x_buf;
@@ -1435,18 +1422,12 @@ class ResidentCombineBoundCall final : public BoundSelectedCall {
     };
     ResidentRoute run_route = route_;
     const auto& cached = runtime_.cached_route;
-    const bool reuse_route =
-        run_route.per_slot_input && cached.valid && cached.stream == stream.handle &&
-        cached.ids == run_route.ids && cached.ids_stride == run_route.ids_stride &&
-        cached.used == run_route.used && cached.tokens == run_route.tokens &&
-        cached.experts == run_route.experts && cached.groups == run_route.groups &&
-        cached.tile_m == run_route.tile_m && cached.offsets == run_route.offsets &&
-        cached.active_experts == run_route.active_experts &&
-        cached.pair_out == run_route.pair_out && cached.tile_descs == run_route.tile_descs &&
-        cached.tile_count == run_route.tile_count;
+    const bool reuse_route = CanReuseCachedRoute(run_route, cached, stream.handle);
+    const void* const x_buf = DataOf(g.x);
     const bool use_fp8_sorted =
-        reuse_route && g.fp8_w8a8 && !g.x_bf16 && cached.fp8_sorted_payload != nullptr &&
-        cached.fp8_sorted_payload == DataOf(g.x) && cached.fp8_sorted_k == g.format.shape.ne[0];
+        reuse_route && EligibleForFp8SortedInput(g, run_route, x_buf) &&
+        cached.fp8_sorted_payload != nullptr && cached.fp8_sorted_payload == x_buf &&
+        cached.fp8_sorted_k == g.format.shape.ne[0];
     const bool use_fused_down =
         reuse_route && cached.down_descriptors != nullptr && cached.down_owner == this;
     Operand* const fused_down_descriptors = use_fused_down ? cached.down_descriptors : nullptr;
@@ -1697,6 +1678,9 @@ class ResidentSource final : public SelectedSource {
       if (!geometry) return std::unexpected(geometry.error());
       if (DecoderOf(geometry->gate.format) != bound->gate)
         return Reject("resident grouped GLU implementation and weight encoding differ");
+      if (bound->fp8_w8a8 &&
+          (!geometry->gate.format.params.fp8_inputs || !geometry->up.format.params.fp8_inputs))
+        return Reject("resident grouped GLU w8a8 requires fp8_inputs");
       geometry->gate.fp8_w8a8 = bound->fp8_w8a8;
       return std::make_unique<ResidentGluCall>(this, *geometry,
                                                execution::IdentityOf(implementation));
@@ -1705,6 +1689,8 @@ class ResidentSource final : public SelectedSource {
       if (!geometry) return std::unexpected(geometry.error());
       if (DecoderOf(geometry->base.format) != bound->gate)
         return Reject("resident grouped combine implementation and weight encoding differ");
+      if (bound->fp8_w8a8 && !geometry->base.format.params.fp8_inputs)
+        return Reject("resident grouped combine w8a8 requires fp8_inputs");
       geometry->base.fp8_w8a8 = bound->fp8_w8a8;
       return std::make_unique<ResidentCombineCall>(this, *geometry,
                                                    execution::IdentityOf(implementation));
@@ -1713,7 +1699,11 @@ class ResidentSource final : public SelectedSource {
     if (!geometry) return std::unexpected(geometry.error());
     if (!CheckGroupedFormat(implementation, geometry->format))
       return Reject("resident grouped implementation and weight encoding differ");
-    if (const auto bound = decode::Bind(implementation)) geometry->fp8_w8a8 = bound->fp8_w8a8;
+    if (const auto bound = decode::Bind(implementation)) {
+      if (bound->fp8_w8a8 && !geometry->format.params.fp8_inputs)
+        return Reject("resident grouped w8a8 requires fp8_inputs");
+      geometry->fp8_w8a8 = bound->fp8_w8a8;
+    }
     return std::make_unique<ResidentCall>(this, *geometry, execution::IdentityOf(implementation));
   }
   std::expected<std::unique_ptr<SelectedLaunch>, Failure> Launch(

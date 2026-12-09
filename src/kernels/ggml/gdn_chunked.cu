@@ -1840,6 +1840,15 @@ bool RaisedCluster(int device) {
   if (!DeviceSupportsClusters(device)) return false;
   static PerDeviceOnce once;
   return once.Ensure(device, [] {
+    cudaFuncAttributes func_attr{};
+    if (cudaFuncGetAttributes(&func_attr, GdnChunkedClusterKernel<kMode, kGate, kOutBf16>) !=
+        cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    const int effective_version =
+        func_attr.ptxVersion > 0 ? func_attr.ptxVersion : func_attr.binaryVersion;
+    if (effective_version < 90) return false;
     if (cudaFuncSetAttribute(GdnChunkedClusterKernel<kMode, kGate, kOutBf16>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
                              static_cast<int>(sizeof(ClusterSmem))) != cudaSuccess) {

@@ -1306,7 +1306,8 @@ bool AcceptsGroupedImpl(const execution::CapabilityQuery& q, bool allow_fp8_bf16
       allow_fp8_bf16_out && !bf16_x && bf16_out && (q.features & execution::kHwFp8) != 0U &&
       Fp8MmaImageSupported() && q.policy.options &&
       std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs) &&
-      Fp8Sm86DequantPipeFits(*w) && (w->ne[0] == 0 || (w->ne[0] & 127U) == 0U);
+      w->params.fp8_inputs && Fp8Sm86DequantPipeFits(*w) &&
+      (w->ne[0] == 0 || (w->ne[0] & 127U) == 0U);
   if ((bf16_x || bf16_out) && !AffineGroupedPipeFeatures(*w, q.features) &&
       !Nvfp4GroupedPipeFeatures(*w, q.features) && !fp8_bf16_out) {
     return false;
@@ -1422,7 +1423,7 @@ bool AcceptsGroupedFp8W8A8(const execution::CapabilityQuery& q) {
   if (!AcceptsGroupedImpl(q, true)) return false;
   const auto* w = Operand(q, 0);
   const auto* ids = Operand(q, 2);
-  if (!w || !ids || !Fp8Sm86DequantPipeFits(*w)) return false;
+  if (!w || !ids || !w->params.fp8_inputs || !Fp8Sm86DequantPipeFits(*w)) return false;
   if (w->ne[0] != 0 && (w->ne[0] & 127U) != 0U) return false;
   if (ids->ne[1] != 0 && ids->ne[1] < kGroupedGluMinRows) return false;
   return true;
@@ -1433,8 +1434,11 @@ bool AcceptsGroupedGluFp8W8A8(const execution::CapabilityQuery& q) {
     return false;
   if (!AcceptsGroupedGlu(q)) return false;
   const auto* gate = Operand(q, 0);
+  const auto* up = Operand(q, 1);
   const auto* ids = Operand(q, 3);
-  if (!gate || !ids || !Fp8Sm86DequantPipeFits(*gate)) return false;
+  if (!gate || !up || !ids || !gate->params.fp8_inputs || !up->params.fp8_inputs ||
+      !Fp8Sm86DequantPipeFits(*gate))
+    return false;
   if (gate->ne[0] != 0 && (gate->ne[0] & 127U) != 0U) return false;
   if (ids->ne[1] != 0 && ids->ne[1] < kGroupedGluMinRows) return false;
   return true;
@@ -1512,7 +1516,9 @@ bool AcceptsGroupedCombineFp8W8A8(const execution::CapabilityQuery& q) {
   const auto* shared_gate = Operand(q, 5);
   const auto* out = Operand(q, execution::kOutputOperand);
   if (!w || !x || !ids || !weights) return false;
-  if (!Fp8Sm86DequantPipeFits(*w) || (w->ne[0] != 0 && (w->ne[0] & 127U) != 0U)) return false;
+  if (!w->params.fp8_inputs || !Fp8Sm86DequantPipeFits(*w) ||
+      (w->ne[0] != 0 && (w->ne[0] & 127U) != 0U))
+    return false;
   if (x->encoding != Encoding::kF32) return false;
   if (weights->encoding != Encoding::kF32 || weights->layout != Layout::kDense ||
       !Packed(*weights, 4))

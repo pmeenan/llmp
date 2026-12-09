@@ -1388,7 +1388,8 @@ if(LLMP_CUDA)
   add_executable(fp8_moe_gpu_test fp8_moe_gpu_test.cc)
   target_include_directories(fp8_moe_gpu_test SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
-  target_link_libraries(fp8_moe_gpu_test PRIVATE llmp_decode_kernels)
+  target_link_libraries(fp8_moe_gpu_test PRIVATE llmp_decode_kernels llmp_decode_selected
+                                                 llmp_cuda_device_memory)
   llmp_cublas_runpath(fp8_moe_gpu_test)
   llmp_gpu_gtest(fp8_moe_gpu_test DISCRETE ALL)
 
