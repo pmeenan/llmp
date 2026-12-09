@@ -17580,6 +17580,81 @@ TEST_F(GgmlExtOpsTest, Int8MmaRoutedMoePairGluAndQ8DstMatchReference) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, Int8MmaRoutedMoePairGluJ128SkewedMatchesReference) {
+  struct Case {
+    ggml_type type;
+    ggml_type down_type;
+    kg::PairGluQ8Layout layout;
+  };
+  const std::array<Case, 4> cases = {{
+      {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, kg::PairGluQ8Layout::kDS4},
+      {GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, kg::PairGluQ8Layout::kDS4},
+      {GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, kg::PairGluQ8Layout::kD4},
+      {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, kg::PairGluQ8Layout::kD4},
+  }};
+  constexpr std::int64_t kInner = 512;
+  constexpr std::int64_t kInter = 512;
+  constexpr std::int64_t kExperts = 16;
+  constexpr std::int64_t kUsed = 4;
+  constexpr std::int64_t kTokens = 512;  // mean=128, cols_opt=192 -> PairListJ=128
+
+  // Skewed routing so experts span <64, 65..128, and >128 (multi-tile) columns.
+  std::vector<std::int32_t> ids_v;
+  ids_v.reserve(static_cast<std::size_t>(kUsed * kTokens));
+  for (std::int64_t t = 0; t < kTokens; ++t) {
+    const std::int32_t hot = static_cast<std::int32_t>(t % 4);
+    ids_v.push_back(hot);
+    ids_v.push_back(static_cast<std::int32_t>(4 + (t % 8)));
+    ids_v.push_back(static_cast<std::int32_t>(12 + (t % 4)));
+    ids_v.push_back(static_cast<std::int32_t>((t * 7 + 1) % kExperts));
+  }
+
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto& tc = cases[ci];
+    SCOPED_TRACE(std::format("case={} type={}", ci, ggml_type_name(tc.type)));
+    const Quantized w_gate =
+        Quantize(tc.type, kInner, kInter * kExperts, static_cast<std::uint32_t>(5100 + ci));
+    const Quantized w_up =
+        Quantize(tc.type, kInner, kInter * kExperts, static_cast<std::uint32_t>(5200 + ci));
+    const Quantized w_down =
+        Quantize(tc.down_type, kInter, kInner * kExperts, static_cast<std::uint32_t>(5300 + ci));
+    const auto x_v = Normal(static_cast<std::uint32_t>(5400 + ci),
+                            static_cast<std::size_t>(kInner * kTokens), 0.5f);
+    ggml_tensor* tw_gate =
+        Place(ggml_new_tensor_3d(c(), tc.type, kInner, kInter, kExperts), w_gate.bytes);
+    ggml_tensor* tw_up =
+        Place(ggml_new_tensor_3d(c(), tc.type, kInner, kInter, kExperts), w_up.bytes);
+    ggml_tensor* tw_down =
+        Place(ggml_new_tensor_3d(c(), tc.down_type, kInter, kInner, kExperts), w_down.bytes);
+    ggml_tensor* tx = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kInner, 1, kTokens), x_v);
+    ggml_tensor* tids = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids_v);
+
+    ggml_tensor* gate = Place(ggml_mul_mat_id(c(), tw_gate, tx, tids));
+    ggml_tensor* up = Place(ggml_mul_mat_id(c(), tw_up, tx, tids));
+    ggml_tensor* glu = Place(ggml_swiglu_split(c(), gate, up));
+    ggml_tensor* down = Place(ggml_mul_mat_id(c(), tw_down, glu, tids));
+
+    if (!kg::MulMatIdQPairGluSupported(launch(), up, gate)) {
+      GTEST_SKIP() << "MulMatIdQPairGluSupported is GB10-only";
+    }
+    Launched(kg::MulMatIdQPair(launch(), gate, up, true), "ref pair");
+    Launched(kg::SwiGlu(launch(), glu), "ref swiglu");
+    Launched(kg::MulMatIdQCompact(launch(), down), "ref compact down");
+    const auto to_dbl = [](const std::vector<float>& v) {
+      return std::vector<double>(v.begin(), v.end());
+    };
+    const auto want_glu = to_dbl(Download(glu));
+    const auto want_down = to_dbl(Download(down));
+
+    Launched(kg::MulMatIdQPairGlu(launch(), up, gate, glu), "fused pair glu j128");
+    ExpectNmse(Download(glu), want_glu, 1e-5, "fused pair glu j128");
+
+    Launched(kg::MulMatIdQPairGluQ8(launch(), up, gate, glu, tc.layout), "fused pair glu q8 j128");
+    Launched(kg::MulMatIdQCompactPrequant(launch(), down), "prequant down j128");
+    ExpectNmse(Download(down), want_down, 1e-4, "prequant down j128");
+  }
+}
+
 TEST_F(GgmlExtOpsTest, MulMatIdQBf16DownAndPairGluQ8MatchReference) {
   struct Case {
     ggml_type type;

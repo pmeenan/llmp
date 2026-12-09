@@ -367,7 +367,8 @@ std::int64_t ExpertColumnsOpt(std::int64_t rows, std::int64_t experts,
 // The tile width a pair's tile list is built for and its products launch
 // at, with or without the activation write-back (one plan serves both): a
 // write-back pair's (mul_mat_q_glu.cu: occupancy-two J64 for Q8_1 pairs on
-// GB10; MXFP4 F8 64 or 128 via mxfp4_mxfp8_mma.cu), the occupancy-two
+// GB10; MXFP4 F8 64 or 128 via mxfp4_mxfp8_mma.cu; Q4_K/Q5_K/Q6_K/Q8_0 64
+// or 128 via q4k_q80_int8_mma.cu / q5k_q6k_int8_mma.cu), the occupancy-two
 // IQ2_XXS product's 64, else upstream's choice (0).
 int PairListJ(const LaunchContext& launch, const ggml_tensor* first, const ggml_tensor* second) {
   if (second == nullptr) {
@@ -376,19 +377,54 @@ int PairListJ(const LaunchContext& launch, const ggml_tensor* first, const ggml_
   if (GluPair(launch, first, second, true)) {
     const auto& device = Device(launch);
     const ggml_type type = first->src[0]->type;
-    if (type == GGML_TYPE_MXFP4 && PackingPrecision(first, device.cc) == GGML_PREC_F8) {
-      const std::int64_t rows = first->src[1]->ne[2] * first->src[2]->ne[0];
-      const std::int64_t experts = first->src[0]->ne[2];
+    const ggml_prec precision = PackingPrecision(first, device.cc);
+    const std::int64_t rows = first->src[1]->ne[2] * first->src[2]->ne[0];
+    const std::int64_t experts = first->src[0]->ne[2];
+    const std::int64_t ntj128 = ((rows + 127) / 128) + experts;
+    const bool aligned_w =
+        (first->src[0]->data == nullptr ||
+         (reinterpret_cast<std::uintptr_t>(first->src[0]->data) & 15U) == 0) &&
+        (second->src[0]->data == nullptr ||
+         (reinterpret_cast<std::uintptr_t>(second->src[0]->data) & 15U) == 0);
+    if (type == GGML_TYPE_MXFP4 && precision == GGML_PREC_F8) {
       const std::int64_t cols_opt =
           ExpertColumnsOpt(rows, experts, type, GGML_PREC_F8);
-      const std::int64_t ntj128 = ((rows + 127) / 128) + experts;
-      const bool aligned_w =
-          (first->src[0]->data == nullptr ||
-           (reinterpret_cast<std::uintptr_t>(first->src[0]->data) & 15U) == 0) &&
-          (second->src[0]->data == nullptr ||
-           (reinterpret_cast<std::uintptr_t>(second->src[0]->data) & 15U) == 0);
       if (cols_opt > 64 && ntj128 <= 65535 && first->src[0]->ne[1] % 128 == 0 && aligned_w) {
         return 128;
+      }
+    } else if ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+                type == GGML_TYPE_Q8_0) &&
+               precision == GGML_PREC_Q8 && ggml_cuda_mmq_llmp_column_group_override == 0 &&
+               first->src[0]->nb[1] == second->src[0]->nb[1] &&
+               first->src[0]->nb[2] == second->src[0]->nb[2]) {
+      const std::int64_t cols_opt =
+          ExpertColumnsOpt(rows, experts, type, GGML_PREC_Q8);
+      const ggml_cuda_mmq_config cfg128 = ggml_cuda_mmq_get_config(
+          type, 128, first->src[0]->ne[1] % 128 != 0, device.cc, GGML_PREC_Q8);
+      if (cols_opt > 64 && ntj128 <= 65535 && first->src[0]->ne[1] % 128 == 0 && aligned_w &&
+          cfg128.type != GGML_TYPE_COUNT &&
+          mmq_get_nbytes_shared(cfg128, device.cc) <= device.smpbo) {
+        alignas(16) static constexpr std::int32_t kDummyId = 0;
+        static constexpr ggml_cuda_mm_id_tile_spec kDummyTile{};
+        mmq_args probe{};
+        probe.x = static_cast<const char*>(first->src[0]->data);
+        probe.type_x = type;
+        probe.y = &kDummyId;
+        probe.ids_dst = &kDummyId;
+        probe.tile_spec = &kDummyTile;
+        probe.ncols_x = first->src[0]->ne[0];
+        probe.nrows_x = first->src[0]->ne[1];
+        probe.ncols_dst = rows;
+        probe.nchannels_x = experts;
+        probe.nchannels_y = 1;
+        probe.nsamples_x = 1;
+        probe.nsamples_y = 1;
+        probe.ntj = ntj128;
+        probe.J_best = 128;
+        probe.fusion.gate = second->src[0]->data;
+        if (CanUseQ4KQ80Int8Mma(device.cc, probe)) {
+          return 128;
+        }
       }
     }
     return 64;
