@@ -63,7 +63,8 @@ void Run(bool pooled, std::uint32_t d, std::uint32_t heads, std::uint32_t rows,
   const std::size_t input_bytes = input_values * 4;
   const std::size_t weight_offset = align(input_bytes);
   const std::size_t position_offset = weight_offset + align(std::size_t{d} * 4);
-  const std::size_t output_offset = position_offset + align(std::size_t{4} * rows * 4);
+  const std::size_t block_pos_offset = position_offset + align(std::size_t{4} * rows * 4);
+  const std::size_t output_offset = block_pos_offset + align(std::size_t{4} * blocks * 4);
   const std::size_t output_bytes = output_values * (pooled ? 2 : 4);
   const std::size_t marker_offset = output_offset + align(output_bytes);
   const std::size_t fixture_bytes = marker_offset + 256;
@@ -74,28 +75,39 @@ void Run(bool pooled, std::uint32_t d, std::uint32_t heads, std::uint32_t rows,
   std::vector<std::int32_t> positions(std::size_t{4} * rows);
   for (std::size_t i = 0; i < positions.size(); ++i)
     positions[i] = static_cast<std::int32_t>(past + i % rows);
+  std::vector<std::int32_t> block_positions(std::size_t{4} * blocks);
+  for (std::size_t s = 0; s < 4; ++s) {
+    for (std::uint32_t b = 0; b < blocks; ++b) {
+      block_positions[s * blocks + b] = static_cast<std::int32_t>(b * ratio);
+    }
+  }
   Check(cudaMemcpy(allocation, input.data(), input_bytes, cudaMemcpyHostToDevice));
   Check(cudaMemcpy(reinterpret_cast<void*>(address + weight_offset), weights.data(), d * 4,
                    cudaMemcpyHostToDevice));
   Check(cudaMemcpy(reinterpret_cast<void*>(address + position_offset), positions.data(),
                    positions.size() * 4, cudaMemcpyHostToDevice));
+  Check(cudaMemcpy(reinterpret_cast<void*>(address + block_pos_offset), block_positions.data(),
+                   block_positions.size() * 4, cudaMemcpyHostToDevice));
   Check(cudaMemset(reinterpret_cast<void*>(address + output_offset), 0, output_bytes));
   Check(cudaDeviceSynchronize());
-  auto arena = Must(kg::TensorArena::Create(8));
+  auto arena = Must(kg::TensorArena::Create(16));
   auto* x = ggml_new_tensor_2d(arena.context(), GGML_TYPE_F32, pooled ? d : 2 * d * heads,
                                pooled ? cells : rows);
   auto* weight = ggml_new_tensor_1d(arena.context(), GGML_TYPE_F32, d);
   auto* pos = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, 4 * rows);
+  auto* block_pos = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, 4 * blocks);
   kg::TensorArena::Bind(x, address);
   kg::TensorArena::Bind(weight, address + weight_offset);
   kg::TensorArena::Bind(pos, address + position_offset);
+  kg::TensorArena::Bind(block_pos, address + block_pos_offset);
   const float theta_scale = std::pow(10000000.0F, -2.0F / 64.0F);
   ggml_tensor* output = nullptr;
   ggml_tensor* node = nullptr;
   if (pooled) {
     output = ggml_new_tensor_2d(arena.context(), GGML_TYPE_BF16, d, blocks);
     kg::TensorArena::Bind(output, address + output_offset);
-    node = kg::QsaPool(arena.context(), x, output, weight, pos, ratio, 1e-6F, theta_scale);
+    node = kg::QsaPool(arena.context(), x, output, weight, pos, block_pos, ratio, 1e-6F,
+                       theta_scale);
     kg::TensorArena::Bind(node, address + marker_offset);
   } else {
     node = kg::QsaPrep(arena.context(), x, weight, pos, d, heads, 2 * d, 1e-6F, theta_scale);

@@ -54,7 +54,8 @@ void Run(std::uint32_t rows, std::uint32_t blocks) {
   const auto query_bytes = static_cast<std::uint64_t>(rows * d * heads * 4);
   const auto key_offset = align(query_bytes);
   const auto position_offset = key_offset + align(blocks * d * 2);
-  const auto raw_offset = position_offset + align(rows * 4 * 4);
+  const auto block_pos_offset = position_offset + align(rows * 4 * 4);
+  const auto raw_offset = block_pos_offset + align(blocks * 4 * 4);
   const auto norm_offset = raw_offset + align(d * ratio * 4);
   const auto marker_offset = norm_offset + align(d * 4);
   const auto output_offset = marker_offset + 256;
@@ -68,20 +69,30 @@ void Run(std::uint32_t rows, std::uint32_t blocks) {
                                             static_cast<std::int32_t>(blocks * ratio - 1));
   Check(cudaMemcpy(static_cast<char*>(allocation) + position_offset, positions.data(),
                    positions.size() * 4, cudaMemcpyHostToDevice));
+  std::vector<std::int32_t> block_positions(std::size_t{4} * blocks);
+  for (std::size_t s = 0; s < 4; ++s) {
+    for (std::uint32_t b = 0; b < blocks; ++b) {
+      block_positions[s * blocks + b] = static_cast<std::int32_t>(b * ratio);
+    }
+  }
+  Check(cudaMemcpy(static_cast<char*>(allocation) + block_pos_offset, block_positions.data(),
+                   block_positions.size() * 4, cudaMemcpyHostToDevice));
   Check(cudaDeviceSynchronize());
   auto arena = Must(kg::TensorArena::Create(16));
   const auto address = reinterpret_cast<std::uintptr_t>(allocation);
   auto* query = ggml_new_tensor_3d(arena.context(), GGML_TYPE_F32, d, heads, rows);
   auto* keys = ggml_new_tensor_2d(arena.context(), GGML_TYPE_BF16, d, blocks);
   auto* pos = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, rows * 4);
+  auto* block_pos = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, blocks * 4);
   auto* raw = ggml_new_tensor_2d(arena.context(), GGML_TYPE_F32, d, ratio);
   auto* norm = ggml_new_tensor_1d(arena.context(), GGML_TYPE_F32, d);
   kg::TensorArena::Bind(query, address);
   kg::TensorArena::Bind(keys, address + key_offset);
   kg::TensorArena::Bind(pos, address + position_offset);
+  kg::TensorArena::Bind(block_pos, address + block_pos_offset);
   kg::TensorArena::Bind(raw, address + raw_offset);
   kg::TensorArena::Bind(norm, address + norm_offset);
-  auto* pool = kg::QsaPool(arena.context(), raw, keys, norm, pos, ratio, 1e-6F, 0.5F);
+  auto* pool = kg::QsaPool(arena.context(), raw, keys, norm, pos, block_pos, ratio, 1e-6F, 0.5F);
   kg::TensorArena::Bind(pool, address + marker_offset);
   auto* output = kg::QsaTopK(arena.context(), query, keys, pos, pool, blocks, width, ratio);
   kg::TensorArena::Bind(output, address + output_offset);
