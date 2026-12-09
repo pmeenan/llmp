@@ -71,19 +71,16 @@ std::array<void*, sizeof...(T)> Arguments(T&... values) {
 }
 
 // Eligibility for non-coop PDL 128-column GEMV (K = 6, 8; M = 1..8):
-// M == 1 covers all N up to sh_A <= 32 KiB; M = 2..8 is gated to narrow N
-// (<= 2048) and sh_A <= 16 KiB where eliminating cooperative grid.sync wins
-// over cooperative exl3_gemm/mgemm's 1x global A_had rotation.
-bool PdlGemv128Eligible(int m, int bits, bool half_bit, int k, int total_n) {
+// covers all N where CTA-local sh_A fits within 32 KiB (sustaining >= 2 CTAs/SM
+// on 99+ KiB SMEM GPUs, and >= 3 CTAs/SM when ksplit > 1 compacts sh_A to each
+// CTA's K-slice).
+bool PdlGemv128Eligible(int m, int bits, bool half_bit, int k) {
   if (half_bit || (bits != 8 && bits != 6) || m < 1 || m > 8) {
     return false;
   }
   const std::uint64_t sh_a_bytes =
       static_cast<std::uint64_t>(m) * static_cast<std::uint64_t>(k) * 2ULL;
-  if (m == 1) {
-    return sh_a_bytes <= 32768ULL;
-  }
-  return sh_a_bytes <= 16384ULL && total_n <= 2048;
+  return sh_a_bytes <= 32768ULL;
 }
 
 }  // namespace
@@ -375,7 +372,7 @@ std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,
   if (auto checked = CheckGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  if (PdlGemv128Eligible(o.m, o.weights.bits, o.weights.half_bit, o.weights.k, o.weights.n)) {
+  if (PdlGemv128Eligible(o.m, o.weights.bits, o.weights.half_bit, o.weights.k)) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
@@ -481,8 +478,7 @@ std::expected<void, KernelFailure> LaunchContext::MultiGemm(const MultiLinearOpe
   if (auto checked = CheckMultiGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  if (PdlGemv128Eligible(o.m, o.first.bits, o.first.half_bit, o.first.k,
-                         o.first.n + o.second.n)) {
+  if (PdlGemv128Eligible(o.m, o.first.bits, o.first.half_bit, o.first.k)) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
@@ -584,12 +580,7 @@ std::expected<void, KernelFailure> LaunchContext::SiblingGemm(const SiblingLinea
   if (auto checked = CheckSiblingGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  int sib_total_n = 0;
-  for (int s = 0; s < o.count; ++s) {
-    sib_total_n += o.weights[static_cast<std::size_t>(s)].n;
-  }
-  if (o.count >= 1 && o.count <= 4 &&
-      PdlGemv128Eligible(o.m, w0.bits, w0.half_bit, w0.k, sib_total_n)) {
+  if (o.count >= 1 && o.count <= 4 && PdlGemv128Eligible(o.m, w0.bits, w0.half_bit, w0.k)) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());

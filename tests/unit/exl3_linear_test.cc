@@ -1296,9 +1296,10 @@ TEST_F(Exl3LinearTest, Gemv128PdlK8SingleAndSiblingMatchReference) {
   for (const int bits : {8, 6}) {
     for (const Output output : {Output::kF16, Output::kF32}) {
       const std::uint64_t elem_bytes = output == Output::kF32 ? 4ULL : 2ULL;
-      // Narrow N (triggers ksplit > 1 on multi-SM GPUs) and wide N (ksplit == 1).
-      for (const std::pair<int, int> shape :
-           std::array<std::pair<int, int>, 3>{{{2048, 512}, {512, 2048}, {1024, 12288}}}) {
+      // Narrow N (triggers ksplit > 1 on multi-SM GPUs), wide N (ksplit == 1),
+      // and K = 4096 at M = 4 (32 KiB sh_A compacted per K-slice).
+      for (const std::pair<int, int> shape : std::array<std::pair<int, int>, 4>{
+               {{2048, 512}, {512, 2048}, {1024, 12288}, {4096, 2048}}}) {
         const int k = shape.first;
         const int n = shape.second;
         const auto w = Linear(Placement::kCudaMalloc,

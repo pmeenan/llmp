@@ -485,9 +485,13 @@
         {
           "path": "patches/exllamav3/0021-llmp-m38-exl3-m28-pdl-fused-gu.patch",
           "sha256": "3687dbe039c381d81334bd92f7b3a0a5f9c9f9ae8daa4990f1be3e184e1d0e26"
+        },
+        {
+          "path": "patches/exllamav3/0022-llmp-m38-exl3-pdl-partial-k-rot.patch",
+          "sha256": "055a69cd8f40c7691db32501909f897e7e420253196a26e654b61b391114b334"
         }
       ],
-      "tree_sha256": "38fbcc93af3f9155f1a6686d1c2c849e93d4fb12d9cb8b8cd3b85fffe8d0ea7b",
+      "tree_sha256": "fa838aa24fb0cdc56e2fdb4cdfb090602e8010dacb01fc5a28c637fb807d51c7",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

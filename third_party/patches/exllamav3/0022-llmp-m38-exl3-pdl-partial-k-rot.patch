@@ -1,0 +1,107 @@
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+@@ -220,37 +220,47 @@
+ 
+     const int m_rows = multi_row ? p.size_m : 1;
+ 
+-    // Rotate A[0..m_rows-1] with suh[sib] into CTA-local sh_A (zero A_had DRAM traffic).
++    const int c_begin = k_begin >> 3;
++    const int c_end = (k_end + 7) >> 3;
++    const int my_chunks = c_end - c_begin;
++    const int my_k = my_chunks << 7;
++    const int k_base = c_begin << 3;
++
++    // Rotate A[0..m_rows-1] for this CTA's [c_begin, c_end) K-slice into compact CTA-local sh_A.
+     {
+         const half* x_ptr = reinterpret_cast<const half*>(p.x);
+         const half* suh_ptr = reinterpret_cast<const half*>(sib_suh);
+-        const int chunks = p.size_k >> 7;
+         if constexpr (multi_row)
+         {
+-            const int total_chunks = m_rows * chunks;
++            const int total_chunks = m_rows * my_chunks;
+             for (int idx = warp; idx < total_chunks; idx += kWk)
+             {
+-                const int m = idx / chunks;
+-                const int c = idx % chunks;
++                const int m = idx / my_chunks;
++                const int lc = idx % my_chunks;
++                const int c = c_begin + lc;
+                 const int col = c * 128 + lane * 4;
+-                const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(p.size_k);
++                const int sh_col = lc * 128 + lane * 4;
++                const size_t x_row_off = static_cast<size_t>(m) * static_cast<size_t>(p.size_k);
++                const size_t sh_row_off = static_cast<size_t>(m) * static_cast<size_t>(my_k);
+                 float v0, v1, v2, v3;
+-                load_h4(x_ptr + row_off + col, v0, v1, v2, v3);
++                load_h4(x_ptr + x_row_off + col, v0, v1, v2, v3);
+                 scale_h4(suh_ptr + col, v0, v1, v2, v3);
+                 had128(v0, v1, v2, v3, lane);
+-                store_h4(sh_A + row_off + col, v0, v1, v2, v3);
++                store_h4(sh_A + sh_row_off + sh_col, v0, v1, v2, v3);
+             }
+         }
+         else
+         {
+-            for (int c = warp; c < chunks; c += kWk)
++            for (int lc = warp; lc < my_chunks; lc += kWk)
+             {
++                const int c = c_begin + lc;
+                 const int col = c * 128 + lane * 4;
++                const int sh_col = lc * 128 + lane * 4;
+                 float v0, v1, v2, v3;
+                 load_h4(x_ptr + col, v0, v1, v2, v3);
+                 scale_h4(suh_ptr + col, v0, v1, v2, v3);
+                 had128(v0, v1, v2, v3, lane);
+-                store_h4(sh_A + col, v0, v1, v2, v3);
++                store_h4(sh_A + sh_col, v0, v1, v2, v3);
+             }
+         }
+     }
+@@ -265,7 +275,7 @@
+     const half2 hzero = __half2half2(__ushort_as_half(0));
+     const int r0 = multi_row ? (lane >> 2) : 0;
+     const bool r0_ok = multi_row ? (r0 < m_rows) : (lane < 4);
+-    const size_t a_row0 = multi_row ? static_cast<size_t>(r0) * static_cast<size_t>(p.size_k >> 1) : 0;
++    const size_t a_row0 = multi_row ? static_cast<size_t>(r0) * static_cast<size_t>(my_k >> 1) : 0;
+ 
+     FragC_h ch[kWnt][2] = {};
+     float2 acc0[kWnt][2] = {};
+@@ -315,7 +325,7 @@
+                         pf[d][t] = ld_b2(i + kPf, t);
+                 }
+ 
+-                const size_t a_col = a_row0 + static_cast<size_t>((ks0 + i) * 8 + (lane & 3));
++                const size_t a_col = a_row0 + static_cast<size_t>((ks0 + i - k_base) * 8 + (lane & 3));
+                 FragB a01, a23;
+                 a01[0] = r0_ok ? sh_A2[a_col] : hzero;
+                 a23[0] = r0_ok ? sh_A2[a_col + 4] : hzero;
+@@ -401,7 +411,7 @@
+                 stage[lane + 64] = bw[2];
+                 __syncwarp();
+ 
+-                const size_t a_col = a_row0 + static_cast<size_t>((ks0 + i) * 8 + (lane & 3));
++                const size_t a_col = a_row0 + static_cast<size_t>((ks0 + i - k_base) * 8 + (lane & 3));
+                 FragB a01, a23;
+                 a01[0] = r0_ok ? sh_A2[a_col] : hzero;
+                 a23[0] = r0_ok ? sh_A2[a_col + 4] : hzero;
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -348,7 +348,16 @@
+     if (p.ksplit > 1 && p.locks == nullptr) p.ksplit = 1;
+ 
+     const unsigned grid = static_cast<unsigned>(total_groups * p.ksplit);
+-    const size_t smem_a = static_cast<size_t>(p.size_m) * static_cast<size_t>(p.size_k) * 2u;
++    int max_my_chunks = 0;
++    for (int ks = 0; ks < p.ksplit; ++ks) {
++        const int kb = (kslices * ks) / p.ksplit;
++        const int ke = (kslices * (ks + 1)) / p.ksplit;
++        const int cb = kb >> 3;
++        const int ce = (ke + 7) >> 3;
++        if (ce - cb > max_my_chunks) max_my_chunks = ce - cb;
++    }
++    const size_t smem_a =
++        static_cast<size_t>(p.size_m) * static_cast<size_t>(max_my_chunks) * 128u * 2u;
+     const size_t smem_red = static_cast<size_t>(exl3_gemv_128_pdl_ns::kWkk) *
+                             static_cast<size_t>(p.size_m) * 128u * sizeof(float);
+     const size_t smem = std::max(smem_a, smem_red);
