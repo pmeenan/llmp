@@ -132,9 +132,11 @@ struct DrafterSpec {
   // scaling gamma dynamically across [0 .. max_depth] (including beyond K=5)
   // based on per-slot acceptance rate.
   bool adaptive_ema = false;
-  // Adaptive target verify width (execution::VerifyWidthSelector): drafts at
-  // the drafter's full block/depth, then trims the verified target prefix to
-  // the bucket maximizing ExpectedTokens(w) / VerifyCost(w, C, context_band).
+  // Adaptive target verify width (execution::VerifyWidthSelector): chosen
+  // pre-draft so width == 0 skips running the drafter completely (plain
+  // 1-token target decode), while width > 0 runs the drafter at its trained
+  // block/depth and trims the verified target prefix to the bucket maximizing
+  // ExpectedTokens(w) / VerifyCost(w, C, context_band).
   bool adaptive_verify = false;
   double depth_cost = 1.16;
   // Alternatives: its unit's cost relative to the others' (the choice

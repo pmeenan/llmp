@@ -3818,6 +3818,8 @@ TEST_F(DecodingTest, AdaptiveVerifyWidthZeroAndTrimmedComplete) {
     EXPECT_EQ(runner_->slots().positions(0), pos_before + 1U);
     if (out.proposed.empty()) {
       saw_zero_width = true;
+      EXPECT_TRUE(out.drafts.empty());
+      EXPECT_FALSE(out.full);
       EXPECT_EQ(verify_rows_[0].size(), 1U);
     }
     if (out.proposed.size() < 7U) {
@@ -3828,6 +3830,79 @@ TEST_F(DecodingTest, AdaptiveVerifyWidthZeroAndTrimmedComplete) {
     }
   }
   EXPECT_TRUE(saw_zero_width);
+}
+
+TEST_F(DecodingTest4, AdaptiveVerifyWidthC4SkipsDrafterWhenPlainBeatsDraftAndRecovers) {
+  en::DrafterSpec block = Block(7);
+  block.anchor_row = true;
+  block.draft_before_limit = true;
+  block.adaptive_verify = true;
+  auto policy = Policy();
+  policy.propose =
+      [this](std::uint32_t slot, std::size_t drafter, std::span<const std::byte> out,
+             std::uint32_t want,
+             std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
+    const auto rows = Rows(out);
+    auto& kept = draft_rows_[{slot, drafter}];
+    kept.insert(kept.end(), rows.begin(), rows.end());
+    std::vector<std::int32_t> proposed;
+    for (const auto& row : rows) proposed.push_back(Truth(row.position));
+    if (proposed.size() > want) proposed.resize(want);
+    return proposed;
+  };
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .combine = en::DecodingMode::Drafters::kCascade,
+                 .row_invariant = false},
+                std::move(policy));
+  const std::array<std::uint32_t, 4> prompts = {40, 41, 42, 43};
+  Prefill(prompts, &o);
+
+  // Calibrate C=4 timings where plain decode (30 ms) beats draft+verify (48/54/60 ms)
+  // under low acceptance.
+  o.ObserveVerifyCost(4U, 43U, 0U, 30.0);
+  o.ObserveVerifyCost(4U, 43U, 1U, 48.0);
+  o.ObserveVerifyCost(4U, 43U, 2U, 54.0);
+  o.ObserveVerifyCost(4U, 43U, 3U, 60.0);
+
+  // Low acceptance phase: drafter must be skipped completely (out.drafts empty,
+  // 1-row plain target verify) once the profile reflects low acceptance.
+  accept_ = {0U, 0U, 0U, 0U};
+  int skipped_steps = 0;
+  for (int step = 0; step < 20; ++step) {
+    const auto rep = Unit(o, {0, 1, 2, 3});
+    bool all_skipped = true;
+    for (std::uint32_t slot = 0; slot < 4U; ++slot) {
+      const auto& out = rep.outcomes[slot];
+      ASSERT_FALSE(out.refusal) << out.refusal->what;
+      EXPECT_EQ(out.kept, 1U);
+      if (out.proposed.empty()) {
+        EXPECT_TRUE(out.drafts.empty()) << "step " << step << " slot " << slot;
+        EXPECT_FALSE(out.full) << "step " << step << " slot " << slot;
+        EXPECT_EQ(verify_rows_[slot].size(), 1U);
+      } else {
+        all_skipped = false;
+      }
+    }
+    if (all_skipped) ++skipped_steps;
+  }
+  EXPECT_GE(skipped_steps, 15);
+
+  // Regime shift to high-acceptance code: periodic probe re-enables drafting.
+  accept_ = {7U, 7U, 7U, 7U};
+  bool reenabled_drafting = false;
+  for (int step = 0; step < 120; ++step) {
+    const auto rep = Unit(o, {0, 1, 2, 3});
+    for (std::uint32_t slot = 0; slot < 4U; ++slot) {
+      ASSERT_FALSE(rep.outcomes[slot].refusal) << rep.outcomes[slot].refusal->what;
+    }
+    if (!rep.outcomes[0].drafts.empty() && rep.outcomes[0].proposed.size() >= 2U &&
+        rep.outcomes[0].kept >= 3U) {
+      reenabled_drafting = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(reenabled_drafting);
 }
 
 }  // namespace

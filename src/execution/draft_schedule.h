@@ -92,15 +92,17 @@ class DraftSchedule {
 //
 // Decouples a drafter's full draft width (e.g. a block drafter's trained
 // block) from the target verify prefix width w in [0, max_depth] (verifying
-// 1 + w target rows). Chooses
+// 1 + w target rows), chosen pre-draft so w == 0 skips running the drafter
+// completely (plain 1-token target decode). Chooses
 //
 //   w* = argmax_{w in buckets} ExpectedTokens(w) / VerifyCost(w, C, band)
 //
-// where ExpectedTokens(w) comes from AcceptanceProfile and VerifyCost(w, C,
-// band) uses a per-(wave_width, context_band) linear cost model c_0 + c_1 * w
-// calibrated via OLS once >= kMinOlsWidths distinct widths are observed,
-// falling back to a wave-width- and context-band-aware analytical prior before
-// then.
+// where ExpectedTokens(w) comes from AcceptanceProfile. VerifyCost(w, C, band)
+// prices w == 0 (drafter skipped) separately at `plain_ms`, and w >= 1 (fixed
+// drafter pass + target verify of 1 + w rows) via a per-(wave_width,
+// context_band) linear cost model c_0 + c_1 * w calibrated via OLS once >=
+// kMinOlsWidths distinct positive widths are observed, falling back to an
+// anchored wave-width- and context-band-aware analytical prior before then.
 //
 // Zero-regression guards:
 // - Cold-start / short-prompt guard: on C == 1 with past < kShortPromptLimit,
@@ -124,12 +126,17 @@ class VerifyWidthSelector {
   static constexpr std::uint32_t kMaxProbeInterval = 256;
   static constexpr std::uint32_t kCompactWaveCap = 3;
   static constexpr double kHighAcceptanceE3 = 3.4;
+  static constexpr std::uint8_t kMaxPlainProbeAttempts = 3;
 
   struct LinearCost {
-    double c0 = 1.0;
-    double c1 = 0.10;
-    bool calibrated = false;
-    double At(std::uint32_t w) const noexcept { return c0 + (c1 * static_cast<double>(w)); }
+    double plain_ms = 0.85;         // w == 0 cost (drafter skipped, plain 1-row target decode)
+    double c0 = 1.0;                // w >= 1 intercept (fixed drafter pass + base verify floor)
+    double c1 = 0.10;               // w >= 1 per-verify-row slope
+    bool calibrated = false;        // true when w >= 1 OLS is calibrated
+    bool plain_calibrated = false;  // true when w == 0 plain_ms is calibrated
+    double At(std::uint32_t w) const noexcept {
+      return w == 0U ? plain_ms : (c0 + (c1 * static_cast<double>(w)));
+    }
   };
 
   struct Selection {
@@ -175,6 +182,7 @@ class VerifyWidthSelector {
   };
   struct CostCell {
     std::array<WidthTiming, AcceptanceProfile::kMaxDepth + 1> timings{};
+    std::uint8_t plain_probe_attempts = 0;
   };
   struct ProbeState {
     std::uint32_t steps_since_probe = 0;

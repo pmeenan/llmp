@@ -381,4 +381,152 @@ TEST(VerifyWidthSelectorTest, EdgeCasesAndNumericalStability) {
   EXPECT_EQ(sel.Choose(ptrs, 256U, 0U).width, 0U);
 }
 
+TEST(VerifyWidthSelectorTest, PlainCostSeparatedFromPositiveWidthOls) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector sel(7U);
+
+  // Plain (w == 0, drafter skipped) is 30.0 ms, while w >= 1 follows 40.0 + 5.0 * w.
+  sel.ObserveCost(4U, 0U, 0U, 30.0);
+  sel.ObserveCost(4U, 0U, 0U, 30.0);
+  sel.ObserveCost(4U, 0U, 1U, 45.0);
+  sel.ObserveCost(4U, 0U, 2U, 50.0);
+  sel.ObserveCost(4U, 0U, 3U, 55.0);
+
+  const auto fit = sel.CostModel(4U, 0U);
+  ASSERT_TRUE(fit.calibrated);
+  ASSERT_TRUE(fit.plain_calibrated);
+  EXPECT_NEAR(fit.plain_ms, 30.0, 1e-6);
+  EXPECT_NEAR(fit.c0, 40.0, 1e-6);
+  EXPECT_NEAR(fit.c1, 5.0, 1e-6);
+  EXPECT_NEAR(sel.VerifyCost(0U, 4U, 0U), 30.0, 1e-6);
+  EXPECT_NEAR(sel.VerifyCost(1U, 4U, 0U), 45.0, 1e-6);
+  EXPECT_NEAR(sel.VerifyCost(2U, 4U, 0U), 50.0, 1e-6);
+  EXPECT_NEAR(sel.VerifyCost(3U, 4U, 0U), 55.0, 1e-6);
+
+  // Fast plain step (10 ms) must NOT reject a heavier w >= 1 observation (> 4x plain).
+  VerifyWidthSelector sep(7U);
+  sep.ObserveCost(1U, 0U, 0U, 10.0);
+  sep.ObserveCost(1U, 0U, 0U, 10.0);
+  sep.ObserveCost(1U, 0U, 1U, 45.0);
+  sep.ObserveCost(1U, 0U, 3U, 55.0);
+  sep.ObserveCost(1U, 0U, 7U, 75.0);
+  const auto sep_fit = sep.CostModel(1U, 0U);
+  ASSERT_TRUE(sep_fit.calibrated);
+  ASSERT_TRUE(sep_fit.plain_calibrated);
+  EXPECT_NEAR(sep_fit.plain_ms, 10.0, 1e-6);
+  EXPECT_NEAR(sep_fit.c0, 40.0, 1e-6);
+  EXPECT_NEAR(sep_fit.c1, 5.0, 1e-6);
+}
+
+TEST(VerifyWidthSelectorTest, PlainCostBeatsDraftPlusVerifyAndProbeReEnablesOnCode) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector sel(7U);
+
+  // C=4 calibrated timings: plain 30 ms (0.0333 tok/ms), draft+verify 42 + 6*w ms.
+  sel.ObserveCost(4U, 0U, 0U, 30.0);
+  sel.ObserveCost(4U, 0U, 1U, 48.0);
+  sel.ObserveCost(4U, 0U, 2U, 54.0);
+  sel.ObserveCost(4U, 0U, 3U, 60.0);
+
+  // Low acceptance (AL ~ 1.35): 1.35 / 48.0 = 0.0281 < 1.0 / 30.0 = 0.0333 -> w == 0 wins.
+  std::array<AcceptanceProfile, 4> profs;
+  for (auto& p : profs) {
+    for (int i = 0; i < 30; ++i) {
+      p.Observe(ProposalSource::kLearnedDrafter, 3U, (i % 3 == 0) ? 1U : 0U);
+    }
+  }
+  const std::array<const AcceptanceProfile*, 4> c4{&profs[0], &profs[1], &profs[2], &profs[3]};
+
+  const auto first = sel.Choose(c4, 256U, 7U);
+  EXPECT_EQ(first.width, 0U);
+  EXPECT_FALSE(first.probing);
+
+  // Sustained low acceptance: mostly w == 0, with bounded periodic probes that back off.
+  int zero_steps = 0;
+  int probe_steps = 0;
+  for (int step = 0; step < 80; ++step) {
+    const auto c = sel.Choose(c4, 256U, 7U);
+    if (c.probing) {
+      ++probe_steps;
+      EXPECT_GE(c.width, 1U);
+      for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, c.width, 0U);
+      sel.ObserveStep(c4, 256U, c, /*ceiling_clipped=*/false);
+    } else {
+      ++zero_steps;
+      EXPECT_EQ(c.width, 0U);
+      sel.ObserveStep(c4, 256U, c, /*ceiling_clipped=*/false);
+    }
+  }
+  EXPECT_GT(zero_steps, 70);
+  EXPECT_GE(probe_steps, 1);
+  EXPECT_LE(probe_steps, 4);
+
+  // Regime shift to high-acceptance code: periodic probe detects full acceptance
+  // and smoothly re-enables drafting (non-probing width > 0).
+  bool reenabled = false;
+  for (int step = 0; step < 300; ++step) {
+    const auto c = sel.Choose(c4, 256U, 7U);
+    if (c.width > 0U && !c.probing) {
+      reenabled = true;
+      break;
+    }
+    if (c.width > 0U) {
+      for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, c.width, c.width);
+      sel.ObserveStep(c4, 256U, c, /*ceiling_clipped=*/true);
+    } else {
+      sel.ObserveStep(c4, 256U, c, /*ceiling_clipped=*/false);
+    }
+  }
+  EXPECT_TRUE(reenabled);
+}
+
+TEST(VerifyWidthSelectorTest, PlainCalibrationProbeAndC1HighAcceptanceUnregressed) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector sel(7U);
+
+  // C=4 with moderate acceptance (E(2) ~ 1.65) where uncalibrated prior picks w > 0,
+  // but real timings have plain = 30 ms vs w=2 = 55 ms (1.65/55 = 0.030 < 1/30 = 0.0333).
+  std::array<AcceptanceProfile, 4> profs;
+  for (auto& p : profs) {
+    for (int i = 0; i < 20; ++i) {
+      p.Observe(ProposalSource::kLearnedDrafter, 3U, (i % 2 == 0) ? 1U : 0U);
+    }
+  }
+  const std::array<const AcceptanceProfile*, 4> c4{&profs[0], &profs[1], &profs[2], &profs[3]};
+
+  // Record 2 steady-state positive-width steps at w=2 (55 ms).
+  for (int step = 0; step < 2; ++step) {
+    const auto s = sel.Choose(c4, 256U, 7U);
+    EXPECT_GE(s.width, 1U) << step;
+    sel.ObserveStep(c4, 256U, s);
+    sel.ObserveCost(4U, 0U, 2U, 55.0);
+  }
+
+  // Next Choose() triggers the one-time plain calibration probe (w == 0, !probing).
+  const auto cal = sel.Choose(c4, 256U, 7U);
+  EXPECT_EQ(cal.width, 0U);
+  EXPECT_FALSE(cal.probing);
+  sel.ObserveStep(c4, 256U, cal);
+  sel.ObserveCost(4U, 0U, 0U, 30.0);
+
+  // Now plain_ms = 30 ms is calibrated against anchored w=2 = 55 ms: w == 0 wins.
+  EXPECT_TRUE(sel.CostModel(4U, 0U).plain_calibrated);
+  const auto after = sel.Choose(c4, 256U, 7U);
+  EXPECT_EQ(after.width, 0U);
+  EXPECT_FALSE(after.probing);
+
+  // High-acceptance C=1 code stays at w == 7 and does not trigger a plain probe.
+  AcceptanceProfile code;
+  for (int i = 0; i < 20; ++i) code.Observe(ProposalSource::kLearnedDrafter, 7U, 7U);
+  const std::array<const AcceptanceProfile*, 1> c1{&code};
+  sel.ObserveCost(1U, 0U, 7U, 35.0);
+  sel.ObserveCost(1U, 0U, 7U, 35.0);
+  for (int step = 0; step < 10; ++step) {
+    const auto c = sel.Choose(c1, 256U, 7U);
+    EXPECT_EQ(c.width, 7U) << step;
+    EXPECT_FALSE(c.probing);
+    sel.ObserveStep(c1, 256U, c, /*ceiling_clipped=*/true);
+  }
+}
+
 }  // namespace

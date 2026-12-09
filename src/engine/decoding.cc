@@ -913,6 +913,42 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     }
   }
 
+  // Adaptive target verify width (execution::VerifyWidthSelector): chosen
+  // BEFORE running the drafter so that width == 0 skips the drafter forward
+  // pass completely (plain 1-token target decode). When width > 0 or probing,
+  // the drafter runs at its trained full width and the verified target prefix
+  // is trimmed post-draft to the chosen bucket, harmonizing across active wave
+  // slots so verify plans/CUDA graphs stay uniform.
+  std::vector<std::size_t> verify_width_units;
+  std::vector<const execution::AcceptanceProfile*> verify_width_profiles;
+  std::uint32_t verify_width_max_past = 0;
+  std::optional<execution::VerifyWidthSelector::Selection> verify_width_sel;
+  if (drafters == 1 && mode_.drafters[0].adaptive_verify) {
+    std::uint32_t max_allowed = 0;
+    for (std::size_t i = 0; i < work.size(); ++i) {
+      const Unit& u = units[i];
+      if (!u.live || u.depth[0] == 0) continue;
+      const std::uint32_t slot = work[i].slot;
+      const execution::AcceptanceProfile* prof =
+          policy_.profile ? policy_.profile(slot, 0) : &adaptive_.at(At(slot, 0)).profile();
+      if (prof == nullptr) prof = &adaptive_.at(At(slot, 0)).profile();
+      verify_width_units.push_back(i);
+      verify_width_profiles.push_back(prof);
+      verify_width_max_past = std::max(verify_width_max_past, u.positions);
+      max_allowed = std::max(max_allowed, u.depth[0]);
+    }
+    if (!verify_width_units.empty()) {
+      verify_width_sel =
+          verify_width_.Choose(verify_width_profiles, verify_width_max_past, max_allowed);
+      if (verify_width_sel->width == 0U) {
+        for (const std::size_t i : verify_width_units) {
+          units[i].depth[0] = 0U;
+          units[i].full_cut = true;
+        }
+      }
+    }
+  }
+
   // Each drafter in order: a cascade's drafter extends what the ones
   // before it proposed.
   for (std::size_t d = 0; d < drafters; ++d) {
@@ -1362,39 +1398,15 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     }
   }
 
-  // Adaptive target verify width (execution::VerifyWidthSelector): keeps a
-  // block (or AR) drafter running at its trained full draft width, then trims
-  // the verified target prefix to the bucket maximizing ExpectedTokens / Cost
-  // and harmonizes across active wave slots so verify plans/CUDA graphs stay
-  // uniform.
-  std::vector<std::size_t> verify_width_units;
-  std::vector<const execution::AcceptanceProfile*> verify_width_profiles;
-  std::uint32_t verify_width_max_past = 0;
-  std::optional<execution::VerifyWidthSelector::Selection> verify_width_sel;
-  if (drafters == 1 && mode_.drafters[0].adaptive_verify) {
-    std::uint32_t max_allowed = 0;
-    for (std::size_t i = 0; i < work.size(); ++i) {
-      const Unit& u = units[i];
-      if (!u.live || u.depth[0] == 0 || u.proposed.empty()) continue;
-      const std::uint32_t slot = work[i].slot;
-      const execution::AcceptanceProfile* prof =
-          policy_.profile ? policy_.profile(slot, 0) : &adaptive_.at(At(slot, 0)).profile();
-      if (prof == nullptr) prof = &adaptive_.at(At(slot, 0)).profile();
-      verify_width_units.push_back(i);
-      verify_width_profiles.push_back(prof);
-      verify_width_max_past = std::max(verify_width_max_past, u.positions);
-      max_allowed = std::max(max_allowed, static_cast<std::uint32_t>(u.proposed.size()));
-    }
-    if (!verify_width_units.empty()) {
-      verify_width_sel =
-          verify_width_.Choose(verify_width_profiles, verify_width_max_past, max_allowed);
-      for (const std::size_t i : verify_width_units) {
-        Unit& u = units[i];
-        if (verify_width_sel->width < u.proposed.size()) {
-          const std::size_t cut = u.proposed.size() - verify_width_sel->width;
-          u.proposed.resize(verify_width_sel->width);
-          if (any_history) u.history.resize(u.history.size() - cut);
-        }
+  // Post-draft verify prefix truncation for adaptive_verify: when the drafter
+  // ran (width > 0 or probing), trim proposals to the chosen verify bucket.
+  if (verify_width_sel && verify_width_sel->width > 0U) {
+    for (const std::size_t i : verify_width_units) {
+      Unit& u = units[i];
+      if (verify_width_sel->width < u.proposed.size()) {
+        const std::size_t cut = u.proposed.size() - verify_width_sel->width;
+        u.proposed.resize(verify_width_sel->width);
+        if (any_history) u.history.resize(u.history.size() - cut);
       }
     }
   }
@@ -1616,7 +1628,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     std::size_t clipped_units = 0;
     for (const std::size_t i : verify_width_units) {
       const DecodeOutcome& out = report.outcomes[i];
-      if (out.refusal) continue;
+      const bool draft_refused =
+          std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
+      if (out.refusal || draft_refused) continue;
       ++verified_units;
       const auto verified_drafts = static_cast<std::uint32_t>(out.proposed.size());
       const std::uint32_t judged_drafts =

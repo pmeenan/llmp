@@ -179,46 +179,83 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
     std::uint32_t wave_width, std::size_t context_band) const noexcept {
   const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
   const std::size_t band = std::min(context_band, kContextBands - 1U);
-  // Both c_0 (fixed draft pass + base C-row verify floor) and c_1 scale with C,
-  // so c_1 / c_0 stays near ~0.11 across wave widths while context band adds
-  // KV-read slope; C >= 4's compact cap separately bounds C * (1 + w).
+  // For w >= 1, both c_0 (fixed draft pass + base C-row verify floor) and c_1
+  // scale with C, so c_1 / c_0 stays near ~0.11 across wave widths while
+  // context band adds KV-read slope; C >= 4's compact cap separately bounds
+  // C * (1 + w). For w == 0 (drafter skipped), plain_ms is strictly smaller
+  // than c_0 because no drafter forward pass runs.
   const double prior_c1 =
       (0.11 + (0.005 * static_cast<double>(c - 1U))) * (1.0 + (0.15 * static_cast<double>(band)));
-  const LinearCost prior{.c0 = 1.0, .c1 = prior_c1, .calibrated = false};
+  const double prior_plain_ratio = std::max(0.65, 0.85 - (0.015 * static_cast<double>(c - 1U)));
 
   const CostCell& cell = costs_[WaveIndex(c)][band];
-  std::size_t n = 0;
+  const bool has_plain = cell.timings[0].count > 0U && std::isfinite(cell.timings[0].mean_ms) &&
+                         cell.timings[0].mean_ms > 1e-6;
+
+  // Fit OLS strictly over positive widths w >= 1 (which include the fixed
+  // drafter pass); w == 0 is priced separately at plain_ms.
+  std::size_t n_pos = 0;
   double sum_w = 0.0;
   double sum_y = 0.0;
-  for (std::size_t w = 0; w < cell.timings.size(); ++w) {
-    if (cell.timings[w].count == 0) continue;
-    ++n;
+  double anchor_c0_sum = 0.0;
+  for (std::size_t w = 1; w < cell.timings.size(); ++w) {
+    if (cell.timings[w].count == 0U) continue;
+    ++n_pos;
     sum_w += static_cast<double>(w);
     sum_y += cell.timings[w].mean_ms;
+    anchor_c0_sum += cell.timings[w].mean_ms / (1.0 + (prior_c1 * static_cast<double>(w)));
   }
-  if (n < kMinOlsWidths) return prior;
 
-  const double mean_w = sum_w / static_cast<double>(n);
-  const double mean_y = sum_y / static_cast<double>(n);
-  double s_ww = 0.0;
-  double s_wy = 0.0;
-  for (std::size_t w = 0; w < cell.timings.size(); ++w) {
-    if (cell.timings[w].count == 0) continue;
-    const double dw = static_cast<double>(w) - mean_w;
-    const double dy = cell.timings[w].mean_ms - mean_y;
-    s_ww += dw * dw;
-    s_wy += dw * dy;
-  }
-  if (s_ww <= 1e-12) return prior;
+  double c0 = 1.0;
+  double c1 = prior_c1;
+  bool calibrated = false;
 
-  double c1 = s_wy / s_ww;
-  double c0 = mean_y - (c1 * mean_w);
-  if (c1 < 0.0) {
-    c1 = 0.0;
-    c0 = mean_y;
+  if (n_pos >= kMinOlsWidths) {
+    const double mean_w = sum_w / static_cast<double>(n_pos);
+    const double mean_y = sum_y / static_cast<double>(n_pos);
+    double s_ww = 0.0;
+    double s_wy = 0.0;
+    for (std::size_t w = 1; w < cell.timings.size(); ++w) {
+      if (cell.timings[w].count == 0U) continue;
+      const double dw = static_cast<double>(w) - mean_w;
+      const double dy = cell.timings[w].mean_ms - mean_y;
+      s_ww += dw * dw;
+      s_wy += dw * dy;
+    }
+    if (s_ww > 1e-12) {
+      double fit_c1 = s_wy / s_ww;
+      double fit_c0 = mean_y - (fit_c1 * mean_w);
+      if (fit_c1 < 0.0) {
+        fit_c1 = 0.0;
+        fit_c0 = mean_y;
+      }
+      if (std::isfinite(fit_c0) && std::isfinite(fit_c1) && fit_c0 > 1e-6) {
+        c0 = fit_c0;
+        c1 = fit_c1;
+        calibrated = true;
+      }
+    }
   }
-  if (!std::isfinite(c0) || !std::isfinite(c1) || c0 <= 1e-6) return prior;
-  return LinearCost{.c0 = c0, .c1 = c1, .calibrated = true};
+
+  if (!calibrated) {
+    if (n_pos > 0U) {
+      const double anchored_c0 = anchor_c0_sum / static_cast<double>(n_pos);
+      if (std::isfinite(anchored_c0) && anchored_c0 > 1e-6) {
+        c0 = anchored_c0;
+        c1 = anchored_c0 * prior_c1;
+      }
+    } else if (has_plain) {
+      c0 = cell.timings[0].mean_ms / prior_plain_ratio;
+      c1 = c0 * prior_c1;
+    }
+  }
+
+  const double plain_ms = has_plain ? cell.timings[0].mean_ms : (prior_plain_ratio * c0);
+  return LinearCost{.plain_ms = plain_ms,
+                    .c0 = c0,
+                    .c1 = c1,
+                    .calibrated = calibrated,
+                    .plain_calibrated = has_plain};
 }
 
 bool VerifyWidthSelector::IsHopeless(std::span<const AcceptanceProfile* const> profiles,
@@ -293,6 +330,25 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
 
   const std::uint32_t cap = EffectiveCap(profiles, wave_width, max_allowed_width);
   const std::uint32_t best_w = BestBucket(profiles, wave_width, band, cap);
+  const ProbeState& state = probes_[WaveIndex(wave_width)];
+
+  // One-time plain-decode calibration probe: once positive-width timings are
+  // being recorded in this cell, sample w == 0 (drafter skipped) to measure
+  // true plain_ms so multi-slot or low-acceptance waves never rely on the
+  // prior plain/draft ratio when deciding whether drafting beats plain decode.
+  if (best_w > 0U && state.steps_since_probe >= 1U &&
+      (wave_width >= 2U || AvgExpectedTokens(profiles, best_w) < 3.0)) {
+    const CostCell& cell = costs_[WaveIndex(wave_width)][band];
+    if (cell.timings[0].count == 0U && cell.plain_probe_attempts < kMaxPlainProbeAttempts) {
+      std::uint32_t total_pos_obs = 0;
+      for (std::size_t w = 1; w < cell.timings.size(); ++w) {
+        total_pos_obs += cell.timings[w].count;
+      }
+      if (total_pos_obs >= 2U) {
+        return Selection{.width = 0U, .probing = false, .cold_start = false};
+      }
+    }
+  }
 
   // Look for the next wider eligible non-hopeless bucket to probe on a
   // repayment-bound schedule.
@@ -306,7 +362,6 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
     }
   }
   if (probe_w) {
-    const ProbeState& state = probes_[WaveIndex(wave_width)];
     const LinearCost cost = CostModel(wave_width, band);
     const double cost_best = cost.At(best_w);
     const double cost_probe = cost.At(*probe_w);
@@ -335,6 +390,11 @@ void VerifyWidthSelector::ObserveStep(std::span<const AcceptanceProfile* const> 
   if (profiles.empty() || chosen.cold_start) return;
   const auto wave_width = static_cast<std::uint32_t>(profiles.size());
   const std::size_t band = ContextBand(max_past_positions);
+  CostCell& cell = costs_[WaveIndex(wave_width)][band];
+  if (chosen.width == 0U && !chosen.probing && cell.timings[0].count == 0U &&
+      cell.plain_probe_attempts < kMaxPlainProbeAttempts) {
+    ++cell.plain_probe_attempts;
+  }
   const std::uint32_t cap = EffectiveCap(profiles, wave_width, max_depth_);
   const std::uint32_t new_best = BestBucket(profiles, wave_width, band, cap);
   ProbeState& state = probes_[WaveIndex(wave_width)];
@@ -344,7 +404,7 @@ void VerifyWidthSelector::ObserveStep(std::span<const AcceptanceProfile* const> 
     if (new_best >= chosen.width) {
       state.backoff_interval = kBaseProbeInterval;
       state.ceiling_hits = ceiling_clipped ? 2U : 0U;
-    } else if (ceiling_clipped && chosen.width < cap) {
+    } else if (ceiling_clipped) {
       // Every verified draft at the probed width was accepted (regime shift
       // from prose to code): keep probing without exponential backoff.
       state.backoff_interval = kBaseProbeInterval;
@@ -375,18 +435,26 @@ void VerifyWidthSelector::ObserveStep(std::span<const AcceptanceProfile* const> 
 void VerifyWidthSelector::ObserveCost(std::uint32_t wave_width, std::size_t context_band,
                                       std::uint32_t width, double duration_ms) noexcept {
   if (width > AcceptanceProfile::kMaxDepth || context_band >= kContextBands ||
-      !std::isfinite(duration_ms) || duration_ms <= 0.0) {
+      !std::isfinite(duration_ms) || duration_ms <= 1e-6) {
     return;
   }
   CostCell& cell = costs_[WaveIndex(wave_width)][context_band];
-  // Reject obvious graph-capture / preemption outliers once any width is warm.
-  double min_warm = 0.0;
-  for (const WidthTiming& t : cell.timings) {
-    if (t.count >= 2U && (min_warm == 0.0 || t.mean_ms < min_warm)) {
-      min_warm = t.mean_ms;
+  // Reject obvious graph-capture / preemption outliers once warm. Keep w == 0
+  // (drafter skipped) separate from w >= 1 (drafter + verify) so a fast plain
+  // step never rejects a heavier draft+verify observation.
+  if (width == 0U) {
+    const WidthTiming& plain = cell.timings[0];
+    if (plain.count >= 2U && duration_ms > 4.0 * plain.mean_ms) return;
+  } else {
+    double min_warm = 0.0;
+    for (std::size_t w = 1; w < cell.timings.size(); ++w) {
+      const WidthTiming& t = cell.timings[w];
+      if (t.count >= 2U && (min_warm == 0.0 || t.mean_ms < min_warm)) {
+        min_warm = t.mean_ms;
+      }
     }
+    if (min_warm > 0.0 && duration_ms > 4.0 * min_warm) return;
   }
-  if (min_warm > 0.0 && duration_ms > 4.0 * min_warm) return;
 
   WidthTiming& t = cell.timings[width];
   ++t.count;
