@@ -470,8 +470,14 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
     p.hi = {pad_right, pad_bottom, 0, 0};
     conv_input = f.builder.Pad(conv_input, p);
   }
-  if (bias)
-    return SpatialValue{f.builder.Conv2d(kernel, conv_input, f.weights[1], conv_params), *out};
+  if (bias) {
+    if (f.builder.tensor(kernel).format.encoding == format::Encoding::kF16)
+      kernel = f.builder.Convert(kernel, format::Encoding::kF32);
+    ir::TensorId conv_bias = f.weights[1];
+    if (f.builder.tensor(conv_bias).format.encoding == format::Encoding::kF16)
+      conv_bias = f.builder.Convert(conv_bias, format::Encoding::kF32);
+    return SpatialValue{f.builder.Conv2d(kernel, conv_input, conv_bias, conv_params), *out};
+  }
   // Without a bias: a patch embedding (stride the kernel, no padding; a
   // ViT's, Gemma 4's), as the product it is (GGML's conv_2d is im2col and
   // a product too): each input channel's k x k patches gathered as rows

@@ -325,6 +325,8 @@ constexpr auto kParams =
                              FromKey("ngram", "heads_per_ngram", "ple.heads_per_ngram", kInt),
                              FromKey("ngram", "row", "embedding_length_per_layer_input", kInt),
                              FromKey("ngram", "eos", "ple.eos_token_id", kInt),
+                             FromKey("ngram", "media_token", "ple.image_token_id", kInt,
+                                     Transform::kNone, {}, true),
                              FromKey("ngram", "multipliers", "ple.layer_multipliers", kInts),
                              FromKey("ngram", "offsets", "ple.head_offsets", kInts),
                              FromKey("ngram", "vocab", "ple.head_vocab_sizes", kInts),
@@ -480,10 +482,6 @@ constexpr std::array kQwenAuxiliary{
     AuxiliaryNamespace{"qwen4exp.ssm.inner_size",
                        "linear value width stated by its output projection", "blk.0.ssm_out.weight",
                        0},
-    // The text-only PLE hashes use eos_token_id. This marks an image input
-    // placeholder in the checkpoint; no image input path is admitted here.
-    AuxiliaryNamespace{"qwen4exp.ple.image_token_id",
-                       "image input placeholder outside the text pipeline"},
     AuxiliaryNamespace{"qwen4exp.attention.recurrent_layers",
                        "layer types stated by attention.compress_ratios and full_attention_interval"}};
 constexpr std::array kQwenLists{
@@ -776,6 +774,7 @@ constexpr std::array kNativeKeyAliases = {
     KeyAlias{"ple_embed_dim", "ple.embed_dim"},
     KeyAlias{"text_config.eos_token_id", "ple.eos_token_id"},
     KeyAlias{"eos_token_id", "ple.eos_token_id", "text_config.eos_token_id"},
+    KeyAlias{"image_token_id", "ple.image_token_id"},
     KeyAlias{"ple_layer_ids", "ple.layer_ids"},
     keys::kLayerTypes,
     KeyAlias{"full_attention_interval", "full_attention_interval"},

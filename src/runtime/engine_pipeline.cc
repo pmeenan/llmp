@@ -91,7 +91,7 @@ struct TypedGeometryOwner {
   std::shared_ptr<const PipelineTypedSource> source;
   std::size_t first_stage = 0;  // the segment's first typed stage (graphs[0]'s)
   std::vector<std::shared_ptr<const components::SpatialGraph>> graphs;
-  std::vector<std::map<ir::WeightRef, std::string>> names;
+  std::vector<std::map<std::pair<ir::WeightRef, format::PartRole>, std::string>> names;
   // Each graph's numerical qualifications (null: its exact arithmetic).
   std::vector<std::shared_ptr<const planner::NumericalQualifications>> numerical;
   base::Sha256Digest layout{}, identity{};
@@ -374,11 +374,14 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
     }
     auto& names = held->names.emplace_back();
     for (const auto& weight : graph->weights()) {
-      if (weight.parts.size() != 1 || weight.parts[0].second != format::PartRole::kData)
-        return Error("a typed stage's weight is not one complete data part");
+      if (weight.parts.empty())
+        return Error("a typed stage's weight has no parts");
       if (weight.ref.stage != t && weight.ref.stage != kLentStage)
         return Error("a typed stage's weight belongs to no stage it reads");
-      names.emplace(weight.ref, weight.parts[0].first);
+      for (const auto& [name, part] : weight.parts) {
+        if (!names.emplace(std::pair{weight.ref, part}, name).second)
+          return Error("a typed stage's weight duplicates a part");
+      }
     }
     held->graphs.push_back(std::make_shared<const components::SpatialGraph>(std::move(*graph)));
     auto& numerical = held->numerical.emplace_back();
@@ -523,8 +526,8 @@ std::expected<engine::StagedGeometry, std::string> TypedGeometry(
     program.observe_all = t == last;
     program.addresses.weight = [held, t, global](const ir::WeightRef& ref, format::PartRole part) {
       const auto& names = held->names[t];
-      const auto at = names.find(ref);
-      if (part != format::PartRole::kData || at == names.end()) return std::uint64_t{0};
+      const auto at = names.find(std::pair{ref, part});
+      if (at == names.end()) return std::uint64_t{0};
       if (ref.stage == kLentStage)
         return held->source->lent_address ? held->source->lent_address(at->second)
                                           : std::uint64_t{0};
@@ -584,7 +587,7 @@ struct CombinedGeometryOwner {
   std::shared_ptr<const PipelineTypedSource> source;
   std::vector<std::size_t> global_stages;
   std::vector<std::shared_ptr<const components::SpatialGraph>> graphs;
-  std::vector<std::map<ir::WeightRef, std::string>> names;
+  std::vector<std::map<std::pair<ir::WeightRef, format::PartRole>, std::string>> names;
   std::vector<std::shared_ptr<const planner::NumericalQualifications>> numerical;
   std::vector<std::vector<std::optional<std::uint16_t>>> output_ports;
   base::Sha256Digest layout{}, identity{};
@@ -664,9 +667,12 @@ std::expected<std::shared_ptr<CombinedGeometryOwner>, std::string> CombinedGraph
       return Error(std::format("combined stage {} port counts differ from graph", si));
     auto& names = held->names.emplace_back();
     for (const auto& weight : graph->weights()) {
-      if (weight.parts.size() != 1 || weight.parts[0].second != format::PartRole::kData)
-        return Error("a combined stage's weight is not one complete data part");
-      names.emplace(weight.ref, weight.parts[0].first);
+      if (weight.parts.empty())
+        return Error("a combined stage's weight has no parts");
+      for (const auto& [name, part] : weight.parts) {
+        if (!names.emplace(std::pair{weight.ref, part}, name).second)
+          return Error("a combined stage's weight duplicates a part");
+      }
     }
     held->global_stages.push_back(global);
     held->graphs.push_back(std::make_shared<const components::SpatialGraph>(std::move(*graph)));
@@ -797,8 +803,8 @@ std::expected<engine::StagedGeometry, std::string> CombinedGeometry(
     program.observe_all = true;
     program.addresses.weight = [held, si, global](const ir::WeightRef& ref, format::PartRole part) {
       const auto& names = held->names[si];
-      const auto at = names.find(ref);
-      if (part != format::PartRole::kData || at == names.end()) return std::uint64_t{0};
+      const auto at = names.find(std::pair{ref, part});
+      if (at == names.end()) return std::uint64_t{0};
       if (ref.stage == kLentStage)
         return held->source->lent_address ? held->source->lent_address(at->second)
                                           : std::uint64_t{0};

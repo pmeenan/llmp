@@ -746,4 +746,76 @@ TEST_F(EnginePipelineTest, OneModelToTheNodeBothHalvesWeightsClosuresReclaimAndF
   ASSERT_TRUE(node_->EndRequest(0));
 }
 
+TEST(EnginePipelineTypedTest, MultiPartQuantizedWeightsResolveAllParts) {
+  // Typed encoder stage with an EXL3 Trellis projection weight (kCodes +
+  // kInputSigns + kOutputSigns + kCodebookMarker): BindPipelineTyped must
+  // accept multi-part weights and resolve each part's device address.
+  constexpr std::uint64_t kDim = 256;
+  fm::TensorFormat trellis{};
+  trellis.encoding = fm::Encoding::kExl3Trellis;
+  trellis.layout = fm::Layout::kExl3Tiles;
+  trellis.params.k_bits = 4;
+  trellis.params.codebook = fm::Codebook::kMul1;
+  trellis.shape = ir::ShapeOf({kDim, kDim});
+  llmp::spec::ComponentRef proj{
+      .kind = "projection.spatial",
+      .version = 1,
+      .params = {{.name = "in_channels", .value = static_cast<std::int64_t>(kDim)},
+                 {.name = "out_channels", .value = static_cast<std::int64_t>(kDim)}},
+      .weights = {
+          {.role = "weight", .tensor = "blk.0.proj.trellis", .part = fm::PartRole::kCodes},
+          {.role = "weight", .tensor = "blk.0.proj.suh", .part = fm::PartRole::kInputSigns},
+          {.role = "weight", .tensor = "blk.0.proj.svh", .part = fm::PartRole::kOutputSigns},
+          {.role = "weight", .tensor = "blk.0.proj.mul1", .part = fm::PartRole::kCodebookMarker},
+      }};
+  llmp::spec::ModelSpec stage{
+      .pipeline = llmp::spec::PipelineKind::kImage,
+      .stages = {{.name = "encoder",
+                  .role = llmp::spec::StageRole::kEncoder,
+                  .stream = {.width = kDim},
+                  .layers = {{.components = {proj}}}}}};
+
+  auto source = std::make_shared<rt::PipelineTypedSource>();
+  source->first = {.from = 0, .to = 0, .kind = llmp::spec::PipelineEdgeKind::kRequest};
+  source->stages = {stage};
+  source->tables = {{
+      {.name = "blk.0.proj.trellis", .format = trellis, .part = fm::PartRole::kCodes},
+      {.name = "blk.0.proj.suh", .format = trellis, .part = fm::PartRole::kInputSigns},
+      {.name = "blk.0.proj.svh", .format = trellis, .part = fm::PartRole::kOutputSigns},
+      {.name = "blk.0.proj.mul1", .format = trellis, .part = fm::PartRole::kCodebookMarker},
+  }};
+  const std::map<std::string, std::uint64_t, std::less<>> addrs{
+      {"blk.0.proj.trellis", 0x10000ULL},
+      {"blk.0.proj.suh", 0x20000ULL},
+      {"blk.0.proj.svh", 0x30000ULL},
+      {"blk.0.proj.mul1", 0x40000ULL},
+  };
+  source->address = [addrs](std::size_t s, std::string_view name) -> std::uint64_t {
+    if (s != 0) return 0;
+    const auto it = addrs.find(name);
+    return it == addrs.end() ? 0 : it->second;
+  };
+  source->charge = [](std::uint64_t) { return true; };
+  source->release = [](std::uint64_t) {};
+  source->identity = llmp::base::Sha256{}.Update("exl3-typed-test").Finish();
+
+  rt::EnginePipelineTyped typed;
+  rt::BindPipelineTyped(source, typed);
+
+  const std::vector<std::byte> zeros(kDim * sizeof(float));
+  const std::array owners{rt::PipelineOwner{.rows = 1, .staged = zeros}};
+  auto geometry = typed.batch_geometry(
+      owners, std::make_shared<std::vector<rt::PipelineOutput>>(owners.size()));
+  ASSERT_TRUE(geometry) << geometry.error();
+  ASSERT_EQ(geometry->stages.size(), 1U);
+  const auto& prog = geometry->stages[0];
+  ASSERT_EQ(prog.graph->weights().size(), 1U);
+  const auto ref = prog.graph->weights()[0].ref;
+  EXPECT_EQ(prog.addresses.weight(ref, fm::PartRole::kCodes), 0x10000ULL);
+  EXPECT_EQ(prog.addresses.weight(ref, fm::PartRole::kInputSigns), 0x20000ULL);
+  EXPECT_EQ(prog.addresses.weight(ref, fm::PartRole::kOutputSigns), 0x30000ULL);
+  EXPECT_EQ(prog.addresses.weight(ref, fm::PartRole::kCodebookMarker), 0x40000ULL);
+  EXPECT_EQ(prog.addresses.weight(ref, fm::PartRole::kData), 0ULL);
+}
+
 }  // namespace

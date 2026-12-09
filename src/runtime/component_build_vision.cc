@@ -75,7 +75,6 @@ VisionEncoderBuild ComponentVisionEncoderBuild(en::PagedNode& node, std::filesys
     held->artifact = artifact;
     for (std::uint32_t r = 0; r < artifact->resources().size(); ++r) {
       const auto& resource = artifact->resources()[r];
-      if (resource.part != format::PartRole::kData) continue;
       for (const auto& role : resource.roles) held->resources.emplace(role, r);
     }
     VisionEncoderParts out;

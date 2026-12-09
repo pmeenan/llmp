@@ -325,7 +325,6 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
         auto& resources = held->resources.emplace_back();
         for (std::uint32_t r = 0; r < artifact->resources().size(); ++r) {
           const auto& resource = artifact->resources()[r];
-          if (resource.part != format::PartRole::kData) continue;
           for (const auto& role : resource.roles) resources.emplace(role, r);
         }
         auto weights = std::make_unique<en::PagedWeights>();
@@ -368,7 +367,6 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
         std::map<std::string, std::uint32_t, std::less<>> lent;
         for (std::uint32_t r = 0; r < artifact->resources().size(); ++r) {
           const auto& resource = artifact->resources()[r];
-          if (resource.part != format::PartRole::kData) continue;
           for (const auto& role : resource.roles) lent.emplace(role, r);
         }
         source->lender = lender.name;

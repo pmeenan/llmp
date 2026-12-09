@@ -3352,6 +3352,62 @@ TEST(ComponentsQwen38Test, GgufMtpFoldClosureContainsOnlyNormPlusOne) {
   EXPECT_TRUE(gdn_closure->empty());
 }
 
+TEST(ComponentsQwen38Test, SideNgramHandlesMediaRowsAndStepAcceptsInjectedRows) {
+  // side.ngram maps media keys (< -1) to media_token (or EOS when absent),
+  // matching llama.cpp's llm_graph_input_ple, and refuses -1.
+  const auto make_ngram = [](std::optional<std::int64_t> media_token) {
+    std::vector<Param> p{P("ngram", I(3)),           P("heads_per_ngram", I(1)),
+                         P("row", I(32)),            P("eos", I(99)),
+                         P("multipliers", L({3, 5, 7})), P("offsets", L({0, 40})),
+                         P("vocab", L({40, 40}))};
+    if (media_token) p.push_back(P("media_token", I(*media_token)));
+    std::ranges::sort(p, {}, &Param::name);
+    return MakeInstance(C("side.ngram", std::move(p)), kHcFacts, Site::kSide, 0, 1);
+  };
+  const auto fallback = make_ngram(std::nullopt);
+  ASSERT_TRUE(fallback) << fallback.error();
+  EXPECT_TRUE(fallback->def->side_media_rows);
+  EXPECT_FALSE(fallback->def->side_reads_stream);
+  const auto marked = make_ngram(248056);
+  ASSERT_TRUE(marked) << marked.error();
+
+  // History: [text 5, media -2, media -9, text 11, missing -1].
+  const std::vector<std::int32_t> history{5, -2, -9, 11, -1};
+  const std::vector<std::int32_t> expected_eos{5, 99, 99, 11};
+  const std::vector<std::int32_t> expected_img{5, 248056, 248056, 11};
+  std::vector<std::int32_t> got(2), want(2);
+  for (std::uint32_t pos = 0; pos < 4; ++pos) {
+    ASSERT_TRUE(fallback->def->side_rows(*fallback, history, pos, got));
+    ASSERT_TRUE(fallback->def->side_rows(*fallback, expected_eos, pos, want));
+    EXPECT_EQ(got, want) << "fallback pos=" << pos;
+    ASSERT_TRUE(marked->def->side_rows(*marked, history, pos, got));
+    ASSERT_TRUE(marked->def->side_rows(*marked, expected_img, pos, want));
+    EXPECT_EQ(got, want) << "media_token pos=" << pos;
+  }
+  EXPECT_FALSE(fallback->def->side_rows(*fallback, history, 4, got));  // -1: no token
+  EXPECT_FALSE(fallback->def->side_rows(*fallback, history, 5, got));  // past history
+
+  // BuildStep accepts injected media rows (embeds=true) on a Qwen4 stage
+  // with side.ngram + residual.hc mixing.
+  auto spec = TargetSpec(Sources().gguf, fx::Form::kGguf);
+  ASSERT_TRUE(spec) << spec.error();
+  auto layout = StageLayout(*spec, 0, 64, 8);
+  ASSERT_TRUE(layout) << layout.error();
+  const std::array<std::span<const BoundTensor>, 1> artifacts{Sources().gguf.tensors};
+  planner::Segment seg = Seg(0, 4, 0, 64, 1);
+  seg.embeds = true;
+  const planner::StepShape shape{.segments = {seg}};
+  const Bindings bindings{.tensors = Sources().gguf.tensors,
+                          .state = &*layout,
+                          .artifacts = artifacts};
+  auto step = BuildStep(*spec, 0, shape, bindings);
+  ASSERT_TRUE(step) << step.error();
+  EXPECT_TRUE(std::ranges::any_of(step->inputs,
+                                  [](const StepInput& in) { return in.kind == InputKind::kEmbeds; }));
+  EXPECT_TRUE(std::ranges::any_of(
+      step->inputs, [](const StepInput& in) { return in.kind == InputKind::kSideRows; }));
+}
+
 }  // namespace
 
 }  // namespace llmp::components

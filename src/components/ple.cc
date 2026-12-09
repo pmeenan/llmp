@@ -86,6 +86,14 @@ constexpr std::array kNgramParams{
               .most = kInt64},
     // The token that cuts the context (EOS).
     ParamSpec{.name = "eos", .type = ParamType::kInt, .least = 0, .most = kInt64},
+    // The token ID hashed at an injected encoder row (a media row whose
+    // history key is below -1; absent or 0 falls back to EOS, matching
+    // llama.cpp's llm_graph_input_ple).
+    ParamSpec{.name = "media_token",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = kInt64},
     // The hash: a multiplier a context place, an offset and a vocabulary a head.
     ParamSpec{.name = "multipliers", .type = ParamType::kInts, .least = -kInt64, .most = kInt64},
     ParamSpec{.name = "offsets", .type = ParamType::kInts, .least = 0, .most = kInt64},
@@ -155,22 +163,32 @@ std::expected<void, std::string> NgramRows(const Instance& in,
   const auto n_gram = static_cast<std::uint32_t>(in.params.Int("ngram"));
   const auto per = static_cast<std::uint32_t>(in.params.Int("heads_per_ngram"));
   const auto eos = static_cast<std::uint64_t>(in.params.Int("eos"));
+  const auto media =
+      in.params.Given("media_token") && in.params.Int("media_token") != 0
+          ? static_cast<std::uint64_t>(in.params.Int("media_token"))
+          : eos;
   const auto mult = in.params.Ints("multipliers");
   const auto offsets = in.params.Ints("offsets");
   const auto vocab = in.params.Ints("vocab");
-  if (position >= history.size() || out.size() != NgramHeads(in) || n_gram > 16) {
+  if (position >= history.size() || out.size() != NgramHeads(in) || n_gram > 16 ||
+      history[position] == -1) {
     return std::unexpected("n-gram rows past the history, or of another count");
   }
   std::array<std::uint64_t, 16> ctx{};
-  ctx[0] = static_cast<std::uint64_t>(history[position]);
+  ctx[0] = history[position] < -1 ? media : static_cast<std::uint64_t>(history[position]);
   bool cut = false;
   for (std::uint32_t s = 1; s < n_gram; ++s) {
     // The predecessor s positions back; missing (before the sequence) or
     // an EOS cuts everything at or before it, which then reads as EOS.
+    // A media row (history key below -1) hashes as `media` (ple.image_token_id,
+    // or EOS when absent), matching llama.cpp's llm_graph_input_ple.
     const bool missing = s > position;
-    const std::int64_t t = missing ? -1 : history[static_cast<std::size_t>(position - s)];
-    cut = cut || t < 0 || std::cmp_equal(t, eos);
-    ctx[s] = cut ? eos : static_cast<std::uint64_t>(t);
+    const std::int64_t h = missing ? -1 : history[static_cast<std::size_t>(position - s)];
+    const bool is_media = h < -1;
+    const bool is_missing = h == -1;
+    const std::uint64_t tok = is_media ? media : (is_missing ? eos : static_cast<std::uint64_t>(h));
+    cut = cut || is_missing || tok == eos;
+    ctx[s] = cut ? eos : tok;
   }
   for (std::uint32_t n = 2; n <= n_gram; ++n) {
     std::uint64_t mixed = ctx[0] * static_cast<std::uint64_t>(mult[0]);
@@ -716,6 +734,7 @@ const ComponentDef& SideNgram() {
       .version = 1,
       .row_local = true,
       .side_source = true,
+      .side_media_rows = true,
       .params = kNgramParams,
       .roles = kNgramRoles,
       .shapes = NgramShapes,
