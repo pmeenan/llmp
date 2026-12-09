@@ -393,7 +393,7 @@ lands in shared components, patterns, or kernels (D-107). (Universal modalities,
 3D generation, and FITQ moved to M3.10 by owner direction on 2026-12-07 so M3.8
 focuses exclusively on Qwen4.)
 
-**Scope (progress as of `2026-12-09`, `HEAD 1eb8c5e1` — Wave 1 [15 slices] + Wave 2 [`03b885a3..ba7746a5`] + Wave 3 [`2a74b3cc..1eb8c5e1`] landed):**
+**Scope (progress as of `2026-12-09`, `HEAD 603c9c27` — Wave 1 [15 slices] + Wave 2 [`03b885a3..ba7746a5`] + Wave 3 [`2a74b3cc..1eb8c5e1`] + Wave 4 [`43c47ef6..603c9c27`] landed):**
 
 - [x] **1. Core `qwen4_moe` / `qwen4_moe_text` mapping, 128-part `0 B`-VRAM PLE & Safetensors/GGUF import (`ace5971f`, `e04735e3`):**
       - Mapped `qwen4_moe` / `qwen4_moe_text` (`Qwen4MoeForConditionalGeneration`)
@@ -430,27 +430,31 @@ focuses exclusively on Qwen4.)
         `exact_verify=false`, plain `M=1` vs `+MTP`/`+DFlash2` `M>1` can diverge
         on near-tie logits.)*
 - [x] **3. EXL3, MLX-4bit & ViT vision tower (`qwen4_moe_vision` / `qwen3vl_merger`):**
-      - **EXL3 (`9239f132`, `f377c83c`, `bc0cfcfe`, `30887869`, `97f33fcd`, `02acbd19`, `b4f21648`) — done:**
+      - **EXL3 (`9239f132`, `f377c83c`, `bc0cfcfe`, `30887869`, `97f33fcd`, `02acbd19`, `b4f21648`, `603c9c27`) — done:**
         `turboderp/Qwen4-35B-A3B-exl3` (`2.65`/`4.17`/`6.08` bpw) with
         `exl3_ngram_trellis` 128-shard PLE (`Exl3RingRowsKernel`), standalone
         `mtp{2,4,6}.safetensors`, `4.17 bpw` on GB10 **formally D-142
         `QUALIFIED`** (`n=3` ABBA `tools/parity_gate.py --equiv-bound 0.01`,
         `rc=0` vs `ExLlamaV3 v1.7.1`: `prefill_8k_warm` `1.0359×` [`3,844–3,882`
         vs `3,683–3,754`], `decode_c1_vs_ctx0` `1.0250×` [`62.11–62.29` vs
-        `59.62–61.26`], `decode_c1_vs_ctx256` `1.0238×`, `C4 Agg` `167.82
-        tok/s`), and `2.65 bpw` on `wsl` RTX 4080 Super (`sm_89`, 16 GB,
-        `budget_gib=0`, `0 B` VRAM PLE: `5,486.2 tok/s` 4K pf `+35.9%`,
-        `96.6–98.0 tok/s` C1 `+8.7–10.2%`, `ModelRunner::Setup()` passing at all
-        chunks `4096/2048/1024`, `max_slots=4`).
-      - **MLX-4bit (`9239f132`, `04fbc48d`, `e2b41a29`, `730b3468`, `1eb8c5e1`) — done:**
+        `59.62–61.26`], `decode_c1_vs_ctx256` `1.0238×` at `b4f21648`; lifted
+        to **`62.51–62.58 tok/s`** C1 [`1.032×` `ExLlamaV3 v1.7.1`] and
+        **`170.59 tok/s`** C4 Agg [`162.01` wall] in `603c9c27`), and `2.65 bpw`
+        on `wsl` RTX 4080 Super (`sm_89`, 16 GB, `budget_gib=0`, `0 B` VRAM PLE:
+        `5,486.2 tok/s` 4K pf `+35.9%`, `96.6–98.0 tok/s` C1 `+8.7–10.2%`,
+        `ModelRunner::Setup()` passing at all chunks `4096/2048/1024`,
+        `max_slots=4`).
+      - **MLX-4bit (`9239f132`, `04fbc48d`, `e2b41a29`, `730b3468`, `1eb8c5e1`, `ba8b9dae`) — done:**
         `unsloth/Qwen4-35B-A3B-MLX-4bit@ee9d2107` (`language_model.model.*`,
         general `{4,5,6,8}`-bit `AffineGroupedPipe` + zero-SMEM streaming warp &
-        intra-CTA Warp-K-Reduce 8-bit affine decode, 128-shard affine PLE,
-        `qwen4_moe` zero-centered norm fold, `model-mtp`) verified end-to-end on
-        GB10 (`4,608` warm 8K pf [`4,498`/`4,959` W2], **`58.98 tok/s`** plain
-        C1 [`+31.1%` vs `45.0`, `77.7–79.0%` of 235 GB/s overall; 8-bit dense
-        kernels `~92–94%` of 235 GB/s], `63.0 tok/s` `+MTP` code, `103.89 tok/s`
-        C4 Agg).
+        intra-CTA Warp-K-Reduce 8-bit affine decode `M=1..8` + `kWidth=8` 5-bit
+        MoE, 128-shard affine PLE, `qwen4_moe` zero-centered norm fold,
+        `model-mtp`) verified end-to-end on GB10 (`4,608` warm 8K pf
+        [`4,498`/`4,959` W2], **`58.98 tok/s`** plain C1 [`+31.1%` vs `45.0`,
+        `77.7–79.0%` of 235 GB/s overall; 8-bit dense kernels `~92–94%` of 235
+        GB/s], **`135.9` cold / `144.41 tok/s` warm** C4 Agg [`+39.0%` vs
+        `103.9`], `+MTP` **`75.21 tok/s`** code [`+19.4%` vs `63.0`], `66.33`
+        prose, `83.38` 8K decode).
       - **ViT vision tower (`4228be55`, `d334f38e`) — done:** wired across
         Safetensors, GGUF `mmproj`, MLX, and EXL3 (`14/14` `vision_mapping_test`,
         `32/32` `vision_blocks_test` on CPU); end-to-end GB10 GPU multimodal
@@ -490,14 +494,31 @@ focuses exclusively on Qwen4.)
         `exl3_moe_coop` (`b4f21648`, qualifying `EXL3 4.17 bpw`); zero-SMEM
         streaming warp + intra-CTA Warp-K-Reduce 8-bit affine decode (`1eb8c5e1`,
         lifting `MLX-4bit` C1 plain decode `+31.1%` to `58.98 tok/s`).
-      - **Verification (`1eb8c5e1`):** `spark-b` `-LE 'models|timing'` (`5,861`
-        passed, `0` failed, `5` verified skips), `tools/pdl_audit.py` on
-        `llmp-runtime` (`-arch sm_121a`: `14,609` functions, `0` violations),
-        `tools/llmp_boundaries.py` (`1,001` files, `0` problems); `wsl` `sm_89`
-        `AffineGrouped` `8/8 PASS`, `fp8_moe_gpu_test` **`9/9 PASS`**, and
-        `ModelRunner::Setup()` passing at all chunks `4096/2048/1024`
-        (`max_slots=4`, `budget_gib=0`). Full GB10 & `sm_89` numbers recorded in
-        [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-09-head-1eb8c5e1).
+      - **Wave 4 (`43c47ef6..603c9c27`):** pre-draft `VerifyWidthSelector` +
+        separate `plain_ms` cost model (`43c47ef6`, `Kenwaylabs +DFlash2` warm
+        C4 Agg `100.4 → 130.46 tok/s`, `99.4%` of plain `131.2`); PDL on all 5
+        grouped routing kernels (`0` violations) + fused `down_proj` descriptor
+        emission in `RouteKernel` eliminating `40`
+        `RouteDescriptorsOnlyKernel` launches/tok (`7c418142`); capability-gated
+        `PairListJ = 128` for custom `STACK:0` `128×128` INT8 MMA
+        `Q4K`/`Q5K`/`Q6K`/`Q80` routed MoE GLU (`c1dfea09`, ABBA `+0.67%`
+        `Q4_K_M`, `+0.97%` `UD-Q4_K_XL`, `+1.69%` `Q8_0`); zero-SMEM 8-bit
+        streaming warp + Warp-K-Reduce decode `M = 2..8` + `kWidth = 8` for
+        5-bit MoE `K <= 512` (`ba8b9dae`, `MLX-4bit` C4 Agg `+39.0%` to `135.9`
+        cold / `144.41` warm, `+MTP` code `+19.4%` to `75.21`); `exl3_gemv_128_pdl`
+        `K = 6/8` & narrow `M = 1..8` + `fused_gu` `ksplit_a >= 1` + 3× faster
+        partial `rotate_chunk` (`603c9c27`, `EXL3 4.17 bpw` C1 `62.51–62.58
+        tok/s` `1.032×` `ExLlamaV3 v1.7.1`, C4 Agg `170.59 tok/s` / `162.01`
+        wall).
+      - **Verification (`603c9c27`):** `spark-b` `-LE 'models|timing'` (`5,870`
+        passed [`4,900` CPU + `970` GPU], `0` failed, `5` verified skips),
+        `tools/pdl_audit.py` on `llmp-runtime` (`-arch sm_121a`: `14,779`
+        functions, `0` violations), `tools/llmp_boundaries.py` (`1,001` files,
+        `0` problems); `wsl` `sm_89` (`3781a01b`) `AffineGrouped` `8/8 PASS`,
+        `fp8_moe_gpu_test` **`9/9 PASS`**, and `ModelRunner::Setup()` passing
+        at all chunks `4096/2048/1024` (`max_slots=4`, `budget_gib=0`). Full
+        GB10 & `sm_89` numbers recorded in
+        [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-09-head-603c9c27).
 - [ ] **5. Opt-in quality-tradeoff modes (off by default, D-108/D-130), remaining follow-ups & D-142 qualification:**
       - `fp8` and `q8_0` QSA KV modes supported across the new QSA prefill/decode
         kernels (`ef984238`); **open:** `nvfp4` QSA KV cache mode (`7.1 GiB` for
@@ -509,9 +530,10 @@ focuses exclusively on Qwen4.)
         bpw` formally D-142 `QUALIFIED`** (`n = 3` interleaved ABBA
         `tools/parity_gate.py --equiv-bound 0.01`, `rc = 0` vs `ExLlamaV3
         v1.7.1`: `prefill_8k_warm` `1.0359×`, `decode_c1_vs_ctx0` `1.0250×`,
-        `decode_c1_vs_ctx256` `1.0238×`, `C4 Agg` `167.82 tok/s`); GB10 sweeps
-        completed across all 7 checkpoint formats (see
-        [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-09-head-1eb8c5e1)).
+        `decode_c1_vs_ctx256` `1.0238×` at `b4f21648`; lifted to `62.51–62.58`
+        C1 [`1.032×`] / `170.59` C4 Agg in `603c9c27`); GB10 sweeps completed
+        across all 7 checkpoint formats (see
+        [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-09-head-603c9c27)).
       - **Open:** formal `n >= 3` interleaved ABBA qualification for remaining
         formats, standing v1 store publication (`selfart-v1-artifacts` /
         `v1-ids.json`) and approval-table registration in
