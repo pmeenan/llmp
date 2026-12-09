@@ -2444,23 +2444,21 @@ TEST(Exl3SelectedTest, MoeFusedL2SubChunkAndShapeAwareHeavy) {
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(512, 8, 256, 2048, 512, 6, 256, kGb10L2), 512);
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 256, 2048, 512, 6, 256, 0), 4096);
 
-  // 2. Shape-aware HeavyExpertRowsForShape for BOTH MCG and mul1:
-  //    Qwen4 (H=2048, I=512 -> 4 MiB slab <= 12 MiB half-L2): 128 for both MCG and mul1.
+  // 2. HeavyExpertRowsForShape: MCG uses 512 rows, mul1 and 3INST stay off (0)
+  //    regardless of slab/L2 size so mul1's fused 64-row tiles avoid heavy-tier
+  //    reconstruction and cudaEventSynchronize stalls.
   EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::kMul1, 2048, 512, kGb10L2),
-            ex::kMoeHeavyRowsL2Fit);
+            ex::kMoeHeavyRowsMul1);
   EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::kMcg, 2048, 512, kGb10L2),
-            ex::kMoeHeavyRowsL2Fit);
-  //    Gemma 4 (H=2816, I=768 -> 8.25 MiB slab <= 12 MiB half-L2): 128 for both.
+            ex::kMoeHeavyRowsMcg);
   EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::kMul1, 2816, 768, kGb10L2),
-            ex::kMoeHeavyRowsL2Fit);
+            ex::kMoeHeavyRowsMul1);
   EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::kMcg, 2816, 768, kGb10L2),
-            ex::kMoeHeavyRowsL2Fit);
-  //    Mistral Small 4 (H=4096, I=2048 -> 32 MiB slab > 12 MiB half-L2): fallback policy.
+            ex::kMoeHeavyRowsMcg);
   EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::kMcg, 4096, 2048, kGb10L2),
             ex::kMoeHeavyRowsMcg);
   EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::kMul1, 4096, 2048, kGb10L2),
             ex::kMoeHeavyRowsMul1);
-  //    3INST stays off regardless of L2.
   EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::k3Inst, 2048, 512, kGb10L2), 0);
 }
 

@@ -2222,10 +2222,10 @@ class Source final : public kernels::SelectedSource {
               "GLU, down and rotation an expert, 64/32/16-row tiles (mul1), slots gathered in k "
               "order" +
               std::format(
-                  "; heavy-expert tier above {} rows (L2-fit), {} (MCG) or {} (mul1; 0 none): "
+                  "; heavy-expert tier above {} rows (MCG) or {} (mul1; 0 none): "
                   "llmp_reconstruct_live_kernel to F16 (rotated basis) and CUTLASS {} GemmGrouped "
                   "64/128x128x32x3 sm80 (gate/up and down F16 into F16 slots)",
-                  kMoeHeavyRowsL2Fit, kMoeHeavyRowsMcg, kMoeHeavyRowsMul1, LLMP_EXL3_CUTLASS_TREE);
+                  kMoeHeavyRowsMcg, kMoeHeavyRowsMul1, LLMP_EXL3_CUTLASS_TREE);
           fused_decl.capability->shape.min_rows =
               static_cast<std::uint64_t>(kMoeCoopMaxTokens) + 1U;
           fused_decl.capability->shape.max_rows =

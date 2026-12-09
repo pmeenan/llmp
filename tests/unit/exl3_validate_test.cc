@@ -1154,6 +1154,45 @@ TEST(Exl3ValidateTest, SiblingPlanCoversRepresentativeQkvAndGateUpShapes) {
   ASSERT_TRUE(p_mlp.has_value()) << p_mlp.error();
   EXPECT_EQ(p_mlp->slices, 2);
   EXPECT_EQ(p_mlp->blocks, 24);
+
+  // Narrow 8-bit shared expert pair (512 + 512): Shape 2 (4 col tiles) beats
+  // Shape 4 (1 col tile with 24-way split-K lock serialization).
+  const std::array<int, 2> shexp_512{512, 512};
+  const auto p_shexp = exl3::DefaultSiblingPlan(llmp::format::Codebook::kMul1, capacity, 1, 2048,
+                                                shexp_512, 8, Output::kF32);
+  ASSERT_TRUE(p_shexp.has_value()) << p_shexp.error();
+  EXPECT_EQ(p_shexp->shape, 2);
+  EXPECT_EQ(p_shexp->slices, 2);
+  EXPECT_EQ(p_shexp->blocks, 24);
+
+  // Unequal 8-bit GDN gate+qkv (4096 + 8192 -> 3 slices of 4096, 16 blocks/slice):
+  // Shape 3 (16 col tiles = 1 block/col, zero split-K) beats Shape 4 (8 col tiles).
+  const std::array<int, 2> gdn_gqkv{4096, 8192};
+  const auto p_gdn = exl3::DefaultSiblingPlan(llmp::format::Codebook::kMul1, capacity, 1, 2048,
+                                              gdn_gqkv, 8, Output::kF32);
+  ASSERT_TRUE(p_gdn.has_value()) << p_gdn.error();
+  EXPECT_EQ(p_gdn->shape, 3);
+  EXPECT_EQ(p_gdn->slices, 3);
+  EXPECT_EQ(p_gdn->blocks, 16);
+
+  // Wide 5-bit vocab head (n >= 65536) selects Shape 4 on area tie.
+  const auto p_lmhead = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, capacity, 1, 2048,
+                                              248320, 5, Output::kF16);
+  ASSERT_TRUE(p_lmhead.has_value()) << p_lmhead.error();
+  EXPECT_EQ(p_lmhead->shape, 4);
+  EXPECT_EQ(p_lmhead->blocks, 48);
+
+  // Narrow 8-bit decode GEMMs on kHwFp4 cap split-K blocks per column tile when col_tiles < 16.
+  const auto p_narrow =
+      exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, capacity, 1, 4096, 2048, 8, Output::kF32);
+  ASSERT_TRUE(p_narrow.has_value()) << p_narrow.error();
+  EXPECT_EQ(p_narrow->shape, 2);
+  EXPECT_EQ(p_narrow->blocks, 48);
+  const auto p_tiny =
+      exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, capacity, 1, 2048, 512, 8, Output::kF32);
+  ASSERT_TRUE(p_tiny.has_value()) << p_tiny.error();
+  EXPECT_EQ(p_tiny->shape, 2);
+  EXPECT_EQ(p_tiny->blocks, 16);
 }
 
 TEST(Exl3ValidateTest, CheckSiblingGemmValidatesOperandsAndRejectsInvalid) {

@@ -194,13 +194,14 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
     // 2-4 bpw (including 2.5/3.5 half-bit) at >= 24 column tiles (n >= 12,288),
     // 3 bpw mul1 large decode matrices (max(k, n) >= 10,240, n >= 5,120; e.g.
     // 17408x5120 and 5120x10240 where shape 4 beats shape 3 across rows 1..4 on
-    // GB10), and 6 bpw wide vocabulary heads (n >= 65,536, measured
-    // 1.017-1.019x faster non-overlapping on GB10).
+    // GB10), and 5-8 bpw wide vocabulary heads (n >= 65,536, measured
+    // 1.017-1.035x faster non-overlapping on GB10).
     const bool mul1_b3_wide = codebook == format::Codebook::kMul1 && !half_bit && bits == 3 &&
                               std::max(k, n) >= 10240 && n >= 5120;
     const int min_column_tiles = mul1_b3_wide ? 10 : kMinColumnTiles;
     const int wide_tie_column_tiles = mul1_b3_wide ? 10 : kWideTieColumnTiles;
-    const bool wider_on_tie = (bits >= 2 && bits <= 4) || (!half_bit && bits == 6 && n >= 65536);
+    const bool wider_on_tie =
+        (bits >= 2 && bits <= 4) || (!half_bit && bits >= 5 && bits <= 8 && n >= 65536);
     const auto better = [&](int a, int b) {  // is shape a preferred to shape b
       if (b == 0) return true;
       const auto ia = static_cast<std::size_t>(a);
@@ -255,7 +256,17 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
     const int max_resident =
         kTileM[at] == 16 ? std::min(counts[at - 1], capacity.sms) : counts[at - 1];
     const int concurrency = (multi && max_resident >= 2 && slices >= max_resident / 2) ? 2 : 1;
-    const int blocks = std::min({max_resident / concurrency, slices, INT32_MAX / slices});
+    int blocks = std::min({max_resident / concurrency, slices, INT32_MAX / slices});
+    // On high-bit (5-8 bpw) 16-row decode GEMMs with very few column tiles
+    // (col_tiles < 16, e.g. n=512..1024), capping split-K to 4 blocks per
+    // column tile avoids heavy lock contention (e.g. 12 blocks/col on n=512).
+    if (kTileM[at] == 16 && !multi && !half_bit && bits >= 5 &&
+        (features & execution::kHwFp4) != 0U) {
+      const int col_tiles = n / kTileN[at];
+      if (col_tiles > 0 && col_tiles < 16) {
+        blocks = std::min(blocks, col_tiles * 4);
+      }
+    }
     if (blocks <= 0) continue;
     // Every pass over the rows reads and decodes the whole weight matrix
     // again. A pass of a 32/48/64-row tile measured no slower than a 16-row
@@ -343,6 +354,9 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
   std::int64_t best_blocks = 0;
   int best_area = 0;
   int best_tile_n = 0;
+  int best_col_tiles = 0;
+  bool best_enough_cols = false;
+  const bool prefer_wider_on_tie = bits <= 4;
 
   // Evaluate all 16-row tile shapes (shapes 1..4).
   for (int shape = 1; shape <= kShapes; ++shape) {
@@ -407,13 +421,31 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
       if (blocks < 1) continue;
       // Minimize critical-path columns per block (max_slice_n / blocks), so
       // unequal-width siblings balance across SMs instead of leaving small
-      // slices idle; tie-break by larger tile area, wider tile_n, fewer slices.
+      // slices idle. On a tie, avoid severe split-K lock serialization by
+      // requiring at least min(blocks, 4) column tiles per slice before
+      // preferring larger tile area; on an area tie (Shape 3 vs Shape 4),
+      // prefer wider tile_n at <= 4 bpw and more column tiles (Shape 3) at
+      // >= 5 bpw, then fewer slices.
+      const int col_tiles = max_slice_n / kTileN[at];
+      const bool enough_cols = col_tiles >= std::min(blocks, 4);
       const std::int64_t lhs = static_cast<std::int64_t>(max_slice_n) * best_blocks;
       const std::int64_t rhs = best_max_n * static_cast<std::int64_t>(blocks);
-      const bool better = best.shape == 0 || lhs < rhs || (lhs == rhs && area > best_area) ||
-                          (lhs == rhs && area == best_area && kTileN[at] > best_tile_n) ||
-                          (lhs == rhs && area == best_area && kTileN[at] == best_tile_n &&
-                           total_slices < best.slices);
+      const bool tile_n_better =
+          prefer_wider_on_tie ? (kTileN[at] > best_tile_n) : (kTileN[at] < best_tile_n);
+      bool better = best.shape == 0 || lhs < rhs;
+      if (!better && lhs == rhs) {
+        if (enough_cols != best_enough_cols) {
+          better = enough_cols;
+        } else if (!enough_cols) {
+          better = col_tiles > best_col_tiles ||
+                   (col_tiles == best_col_tiles && area > best_area) ||
+                   (col_tiles == best_col_tiles && area == best_area &&
+                    total_slices < best.slices);
+        } else {
+          better = area > best_area || (area == best_area && tile_n_better) ||
+                   (area == best_area && kTileN[at] == best_tile_n && total_slices < best.slices);
+        }
+      }
       if (better) {
         cand.blocks = blocks;
         cand.slices = total_slices;
@@ -423,6 +455,8 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
         best_blocks = blocks;
         best_area = area;
         best_tile_n = kTileN[at];
+        best_col_tiles = col_tiles;
+        best_enough_cols = enough_cols;
       }
     }
   }
