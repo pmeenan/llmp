@@ -3075,9 +3075,11 @@ TEST_F(Qwen38FastTest, QsaStreamingSelectedPlansPreserveMeansRotationAndReplay) 
           } else if (found->kind == co::InputKind::kBlockPositions) {
             std::vector<std::int32_t> v(static_cast<std::size_t>(ggml_nelements(leaf.tensor)));
             const std::size_t blocks_n = v.size() / 4;
+            const std::size_t first_block = past / shape.ratio;
             for (std::size_t sec = 0; sec < 4; ++sec) {
               for (std::size_t bl = 0; bl < blocks_n; ++bl) {
-                v[(sec * blocks_n) + bl] = static_cast<std::int32_t>(bl * shape.ratio);
+                v[(sec * blocks_n) + bl] =
+                    static_cast<std::int32_t>((first_block + bl) * shape.ratio);
               }
             }
             upload(v);
@@ -3407,19 +3409,21 @@ TEST_F(Qwen38FastTest, QsaPoolWritesTheBlocksAChunkCompletes) {
     }
     return Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, t), pos);
   };
-  const auto block_positions_of = [&] {
-    std::vector<std::int32_t> bp(static_cast<std::size_t>(4 * n_blocks));
+  const auto block_positions_of = [&](std::int64_t n_past, std::int64_t t) {
+    const std::int64_t first_block = n_past / ratio;
+    const std::int64_t step_blocks = (t + ratio - 1) / ratio;
+    std::vector<std::int32_t> bp(static_cast<std::size_t>(4 * step_blocks));
     for (std::int64_t s = 0; s < 4; ++s) {
-      for (std::int64_t b = 0; b < n_blocks; ++b) {
-        bp[static_cast<std::size_t>((s * n_blocks) + b)] = static_cast<std::int32_t>(b * ratio);
+      for (std::int64_t lb = 0; lb < step_blocks; ++lb) {
+        bp[static_cast<std::size_t>((s * step_blocks) + lb)] =
+            static_cast<std::int32_t>((first_block + lb) * ratio);
       }
     }
-    return Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4 * n_blocks), bp);
+    return Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4 * step_blocks), bp);
   };
-  ggml_tensor* block_pos = block_positions_of();
   // Cells 5 .. 14: blocks 1 and 2 complete (block 3 is short of cell 15).
-  ggml_tensor* chunk =
-      kg::QsaPool(c(), raw, blocks, norm, positions_of(5, 10), block_pos, ratio, kEps, theta_scale);
+  ggml_tensor* chunk = kg::QsaPool(c(), raw, blocks, norm, positions_of(5, 10),
+                                   block_positions_of(5, 10), ratio, kEps, theta_scale);
   Run({chunk});
   EXPECT_EQ(PlannedFor(chunk), kg::kQsaPoolName);
   const auto want_block = [&](std::int64_t b) {
@@ -3465,8 +3469,8 @@ TEST_F(Qwen38FastTest, QsaPoolWritesTheBlocksAChunkCompletes) {
   };
   check({1, 2}, "a chunk");
   // A decode step at 15 completes block 3.
-  ggml_tensor* step =
-      kg::QsaPool(c(), raw, blocks, norm, positions_of(15, 1), block_pos, ratio, kEps, theta_scale);
+  ggml_tensor* step = kg::QsaPool(c(), raw, blocks, norm, positions_of(15, 1),
+                                  block_positions_of(15, 1), ratio, kEps, theta_scale);
   Run({step});
   check({1, 2, 3}, "a step");
 }
@@ -3545,11 +3549,22 @@ TEST_F(Qwen38FastTest, QsaPoolImageRotaryPositionsAndLogicalCompletion) {
         Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, n_blocks),
              std::vector<std::uint16_t>(static_cast<std::size_t>(d * n_blocks), kUntouched));
     ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, d), norm_h);
-    ggml_tensor* bp = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4 * n_blocks), bp_h);
     const auto make_pool = [&](std::int64_t past, std::int64_t t) {
       std::vector<std::int32_t> pos_h(static_cast<std::size_t>(t));
-      for (std::int64_t r = 0; r < t; ++r) pos_h[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(past + r);
+      for (std::int64_t r = 0; r < t; ++r) {
+        pos_h[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(past + r);
+      }
       ggml_tensor* pos = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, t), pos_h);
+      const std::int64_t first_block = past / ratio;
+      const std::int64_t step_blocks = (t + ratio - 1) / ratio;
+      std::vector<std::int32_t> win_bp(static_cast<std::size_t>(4 * step_blocks), 0);
+      for (std::int64_t s = 0; s < 4; ++s) {
+        for (std::int64_t lb = 0; lb < step_blocks; ++lb) {
+          win_bp[static_cast<std::size_t>((s * step_blocks) + lb)] =
+              bp_h[static_cast<std::size_t>((s * n_blocks) + first_block + lb)];
+        }
+      }
+      ggml_tensor* bp = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4 * step_blocks), win_bp);
       if (streaming) {
         return kg::QsaPoolStreaming(c(), raw, blocks, norm, pos, bp,
                                     {.eps = kEps,
@@ -3623,12 +3638,8 @@ TEST_F(Qwen38FastTest, QsaOwnersPoolStoreMatchesUnfusedBitForBit) {
       const std::int64_t p = pos_of[o];
       const std::vector<std::int64_t> id_h = {p};
       const std::vector<std::int32_t> pos_h = {static_cast<std::int32_t>(p)};
-      std::vector<std::int32_t> bp_h(static_cast<std::size_t>(4 * n_blocks));
-      for (std::int64_t s = 0; s < 4; ++s) {
-        for (std::int64_t b = 0; b < n_blocks; ++b) {
-          bp_h[static_cast<std::size_t>((s * n_blocks) + b)] = static_cast<std::int32_t>(b * ratio);
-        }
-      }
+      const std::int64_t first_block = p / ratio;
+      const std::vector<std::int32_t> bp_h(4, static_cast<std::int32_t>(first_block * ratio));
 
       ref_raw[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, cells), raw_init);
       ref_blk[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, n_blocks), blk_init);
@@ -3638,7 +3649,7 @@ TEST_F(Qwen38FastTest, QsaOwnersPoolStoreMatchesUnfusedBitForBit) {
       ggml_tensor* val = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, 1), val_h);
       ggml_tensor* id = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I64, 1), id_h);
       ggml_tensor* pos = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 1), pos_h);
-      ggml_tensor* bp = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4 * n_blocks), bp_h);
+      ggml_tensor* bp = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4), bp_h);
 
       // Reference: per-owner set_rows then QsaPool.
       ggml_tensor* ref_st = ggml_set_rows(c(), ref_raw[o], val, id);

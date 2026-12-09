@@ -109,8 +109,10 @@ struct StepFailure {
 //                        step row reads (components/step.h kSideRows: the
 //                        caller computes them from the token history);
 //   kBlockPositions      I32 [sections · read]: the first position of each
-//                        of the segment's first `read` blocks of
-//                        `cells.block` positions, in `sections` copies;
+//                        of `read` blocks of `cells.block` positions, in
+//                        `sections` copies (blocks [0, read), or when
+//                        `step_window` is set, the step's active window
+//                        [past / cells.block, past / cells.block + read));
 //   kEmbeds, kEmbedRows, kSpanEnds  injected rows (components/step.h's,
 //                        slice I3), from the segment's work: its injected
 //                        rows' values (F32 [width, rows], a segment's),
@@ -222,6 +224,9 @@ struct InputSlot {
   std::uint64_t visible_capacity = 0;  // kVisibleCells: excludes padded/dummy cells
   // NOLINTNEXTLINE(readability-redundant-member-init): kept for designated-initializer includers
   std::vector<std::uint8_t> sign_bits{};  // kHadamardSigns: packed +/-1 sign bits
+  // kBlockPositions: when true, stages only the step's O(chunk) block window
+  // [past / cells.block, past / cells.block + read) instead of [0, read).
+  bool step_window = false;
   // The same between consecutive runs (planner/plan.h PlanOptions::
   // invariant): a warm run (RunWarm) neither copies nor reads it anew.
   bool invariant = false;

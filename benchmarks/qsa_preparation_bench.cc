@@ -56,6 +56,8 @@ void Run(bool pooled, std::uint32_t d, std::uint32_t heads, std::uint32_t rows,
   const std::uint32_t past = pooled ? ratio - 1 : 137;
   const std::uint32_t cells = ((past + rows + ratio - 1) / ratio) * ratio;
   const std::uint32_t blocks = cells / ratio;
+  const std::uint32_t step_blocks = (rows + ratio - 1) / ratio;
+  const std::uint32_t first_block = past / ratio;
   const std::size_t input_values =
       pooled ? std::size_t{d} * cells : std::size_t{2} * d * heads * rows;
   const std::size_t output_values =
@@ -63,8 +65,9 @@ void Run(bool pooled, std::uint32_t d, std::uint32_t heads, std::uint32_t rows,
   const std::size_t input_bytes = input_values * 4;
   const std::size_t weight_offset = align(input_bytes);
   const std::size_t position_offset = weight_offset + align(std::size_t{d} * 4);
-  const std::size_t block_pos_offset = position_offset + align(std::size_t{4} * rows * 4);
-  const std::size_t output_offset = block_pos_offset + align(std::size_t{4} * blocks * 4);
+  const std::size_t pos_elems = pooled ? std::size_t{rows} : std::size_t{4} * rows;
+  const std::size_t block_pos_offset = position_offset + align(pos_elems * 4);
+  const std::size_t output_offset = block_pos_offset + align(std::size_t{4} * step_blocks * 4);
   const std::size_t output_bytes = output_values * (pooled ? 2 : 4);
   const std::size_t marker_offset = output_offset + align(output_bytes);
   const std::size_t fixture_bytes = marker_offset + 256;
@@ -72,13 +75,13 @@ void Run(bool pooled, std::uint32_t d, std::uint32_t heads, std::uint32_t rows,
   Check(cudaMalloc(&allocation, fixture_bytes));
   const auto address = reinterpret_cast<std::uintptr_t>(allocation);
   const std::vector<float> input(input_values, 0.25F), weights(d, 1.0F);
-  std::vector<std::int32_t> positions(std::size_t{4} * rows);
+  std::vector<std::int32_t> positions(pos_elems);
   for (std::size_t i = 0; i < positions.size(); ++i)
     positions[i] = static_cast<std::int32_t>(past + i % rows);
-  std::vector<std::int32_t> block_positions(std::size_t{4} * blocks);
+  std::vector<std::int32_t> block_positions(std::size_t{4} * step_blocks);
   for (std::size_t s = 0; s < 4; ++s) {
-    for (std::uint32_t b = 0; b < blocks; ++b) {
-      block_positions[s * blocks + b] = static_cast<std::int32_t>(b * ratio);
+    for (std::uint32_t lb = 0; lb < step_blocks; ++lb) {
+      block_positions[s * step_blocks + lb] = static_cast<std::int32_t>((first_block + lb) * ratio);
     }
   }
   Check(cudaMemcpy(allocation, input.data(), input_bytes, cudaMemcpyHostToDevice));
@@ -94,8 +97,8 @@ void Run(bool pooled, std::uint32_t d, std::uint32_t heads, std::uint32_t rows,
   auto* x = ggml_new_tensor_2d(arena.context(), GGML_TYPE_F32, pooled ? d : 2 * d * heads,
                                pooled ? cells : rows);
   auto* weight = ggml_new_tensor_1d(arena.context(), GGML_TYPE_F32, d);
-  auto* pos = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, 4 * rows);
-  auto* block_pos = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, 4 * blocks);
+  auto* pos = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, static_cast<std::int64_t>(pos_elems));
+  auto* block_pos = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, 4 * step_blocks);
   kg::TensorArena::Bind(x, address);
   kg::TensorArena::Bind(weight, address + weight_offset);
   kg::TensorArena::Bind(pos, address + position_offset);

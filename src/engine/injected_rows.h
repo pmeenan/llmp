@@ -187,16 +187,17 @@ void RotaryPositions(std::span<const RotaryGrid> map, std::uint32_t past, std::u
   }
 }
 
-// Block starts {0, ratio, 2 * ratio, ..., (blocks - 1) * ratio}'s rotary
+// Block starts {(first_block + i) * ratio : 0 <= i < blocks}'s rotary
 // positions in `section` (0 to 3) under a valid `map`, each passed to `out`
 // in order. Without a map every section is the block's first cell itself.
 template <typename Out>
 void RotaryBlockPositions(std::span<const RotaryGrid> map, std::uint64_t blocks,
-                          std::uint32_t ratio, std::uint32_t section, Out&& out) {
+                          std::uint32_t ratio, std::uint32_t section, Out&& out,
+                          std::uint64_t first_block = 0) {
   std::int64_t shift = 0;
   std::size_t at = 0;
-  for (std::uint64_t b = 0; b < blocks; ++b) {
-    const std::uint64_t c = b * ratio;
+  for (std::uint64_t i = 0; i < blocks; ++i) {
+    const std::uint64_t c = (first_block + i) * ratio;
     while (at < map.size() && c >= map[at].first + map[at].rows()) {
       shift += static_cast<std::int64_t>(std::max({map[at].t, map[at].h, map[at].w})) -
                static_cast<std::int64_t>(map[at].rows());

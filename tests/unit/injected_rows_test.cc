@@ -492,6 +492,61 @@ TEST(InjectedRowsTest, MultiSectionPositionsAndRotationsMatchTransformers) {
         EXPECT_EQ(staged[(sec * blocks) + b], static_cast<std::int32_t>(b * ratio));
       }
     }
+
+    // Step-windowed kBlockPositions (fused QSA pool): stages ONLY the O(chunk)
+    // block window [past / ratio, past / ratio + read) — 16 bytes on decode at
+    // 256K context instead of O(context).
+    {
+      const kn::InputSlot win_slot{.segment = 0,
+                                   .kind = kn::InputKind::kBlockPositions,
+                                   .cells = {.capacity = blocks, .block = ratio},
+                                   .read = 2,
+                                   .sections = 4,
+                                   .step_window = true};
+      // past = 256, ratio = 32 -> first_block = 8; blocks 8 and 9 are text
+      // after the 16x16 image (positions 16 and 48 in all 4 sections).
+      std::vector<std::int32_t> win(4 * 2, -1);
+      ASSERT_TRUE(en::step_inputs::WriteBlockPositions(win_slot, shape, maps,
+                                                       std::as_writable_bytes(std::span(win))));
+      for (std::size_t sec = 0; sec < 4; ++sec) {
+        EXPECT_EQ(win[(sec * 2) + 0], 16) << "sec=" << sec;
+        EXPECT_EQ(win[(sec * 2) + 1], 48) << "sec=" << sec;
+      }
+      // Inside the offset 16x16 image (first=10): past = 32 -> first_block = 1
+      // (cell 32 -> grid row 22 -> (10, 11, 16, 0)), block 2 (cell 64 -> row 54
+      // = y=3, x=6 -> (10, 13, 16, 0)).
+      const pl::StepShape img_shape{.segments = {{.slot = 0, .rows = 64, .past = 32}}};
+      ASSERT_TRUE(en::step_inputs::WriteBlockPositions(win_slot, img_shape, maps_off,
+                                                       std::as_writable_bytes(std::span(win))));
+      EXPECT_EQ(win[(0 * 2) + 0], 10);
+      EXPECT_EQ(win[(1 * 2) + 0], 11);
+      EXPECT_EQ(win[(2 * 2) + 0], 16);
+      EXPECT_EQ(win[(3 * 2) + 0], 0);
+      EXPECT_EQ(win[(0 * 2) + 1], 10);
+      EXPECT_EQ(win[(1 * 2) + 1], 13);
+      EXPECT_EQ(win[(2 * 2) + 1], 16);
+      EXPECT_EQ(win[(3 * 2) + 1], 0);
+
+      // 256K-context decode (past = 200000, rows = 1, ratio = 4): 1 block = 16 bytes,
+      // matching both WriteBlockPositions and WriteComputed (pipelined decode).
+      const kn::InputSlot decode_256k{.segment = 0,
+                                      .kind = kn::InputKind::kBlockPositions,
+                                      .cells = {.capacity = 65536, .block = 4},
+                                      .read = 1,
+                                      .sections = 4,
+                                      .step_window = true};
+      const pl::StepShape shape_256k{.segments = {{.slot = 0, .rows = 1, .past = 200000}}};
+      std::array<std::int32_t, 4> staged_bp{};
+      std::array<std::int32_t, 4> computed_bp{};
+      ASSERT_TRUE(en::step_inputs::WriteBlockPositions(
+          decode_256k, shape_256k, empty_maps, std::as_writable_bytes(std::span(staged_bp))));
+      ASSERT_TRUE(en::step_inputs::WriteComputed(
+          decode_256k, shape_256k, std::as_writable_bytes(std::span(computed_bp))));
+      for (std::size_t sec = 0; sec < 4; ++sec) {
+        EXPECT_EQ(staged_bp[sec], 200000);
+        EXPECT_EQ(computed_bp[sec], 200000);
+      }
+    }
   }
 
   // The rotations at those positions: kMulti (Qwen2-VL) and

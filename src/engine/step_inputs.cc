@@ -181,10 +181,13 @@ std::expected<void, std::string> WriteBlockPositions(
   if (in.cells.block == 0) return Error("block positions of a tensor of no blocks");
   const auto map = in.sections > 1 ? rotary[in.segment] : std::span<const RotaryGrid>{};
   if (!ValidRotary(map)) return Error("a segment's rotary map is not sorted grids");
+  const std::uint64_t first_block =
+      in.step_window ? std::uint64_t{shape.segments[in.segment].past} / in.cells.block : 0;
   llmp::components::InputValueSink values(out, sizeof(std::int32_t), true);
   for (std::uint32_t sec = 0; sec < std::max<std::uint32_t>(in.sections, 1); ++sec) {
-    RotaryBlockPositions(map, in.read, in.cells.block, sec,
-                         [&](std::int32_t v) { values.push_back(v); });
+    RotaryBlockPositions(
+        map, in.read, in.cells.block, sec, [&](std::int32_t v) { values.push_back(v); },
+        first_block);
   }
   return values.Finish();
 }
@@ -278,6 +281,21 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
       input.kind = co::InputKind::kOutputRows;
       break;
     case kn::InputKind::kBlockPositions:
+      if (in.step_window) {
+        if (in.segment == ir::kJoinedSegment || in.segment >= shape.segments.size()) {
+          return Error("a block positions input names no segment");
+        }
+        if (in.cells.block == 0) return Error("block positions of a tensor of no blocks");
+        const std::uint64_t first_block =
+            std::uint64_t{shape.segments[in.segment].past} / in.cells.block;
+        co::InputValueSink values(out, sizeof(std::int32_t), true);
+        for (std::uint32_t sec = 0; sec < std::max<std::uint32_t>(in.sections, 1); ++sec) {
+          RotaryBlockPositions(
+              {}, in.read, in.cells.block, sec, [&](std::int32_t v) { values.push_back(v); },
+              first_block);
+        }
+        return values.Finish();
+      }
       input.kind = co::InputKind::kBlockPositions;
       input.sections = static_cast<std::uint8_t>(in.sections);
       break;

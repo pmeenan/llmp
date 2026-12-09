@@ -663,6 +663,9 @@ class Lowering {
   std::set<const ggml_tensor*> bank_attentions_;
   // Host masks and staged inputs: the slot each takes.
   std::vector<std::pair<ggml_tensor*, InputSlot>> input_leaves_;
+  // kBlockPositions leaves scoped to their step's O(chunk) block window
+  // [first_block, first_block + step_blocks) for fused kMeanPoolNormRopeStore.
+  std::set<std::uint32_t> step_window_block_positions_;
   // A fused implementation's intermediates, which it never writes, and the
   // result whose place they take.
   struct Elided {
@@ -1283,12 +1286,40 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
         slot.count = input.read;
         slot.component = input.component;
         break;
-      case co::InputKind::kBlockPositions:
+      case co::InputKind::kBlockPositions: {
         slot.kind = InputKind::kBlockPositions;
         slot.cells = {.capacity = input.cells.capacity, .block = input.cells.block};
         slot.read = input.read;
         slot.sections = std::max<std::uint32_t>(input.sections, 1);
+        // When every needed consumer is a fused block pool (llmp.qsa.pool /
+        // llmp.qsa.pool.streaming), scope the staged tensor to the step's
+        // O(chunk) block window [first_block, first_block + step_blocks)
+        // instead of O(context) total_blocks.
+        const auto& readers = readers_.at(out.v);
+        bool fused_pool_only = !readers.empty() && input.cells.block != 0 &&
+                               input.segment < in_.token->shape.segments.size();
+        for (const NodeId reader : readers) {
+          if (!needed_.at(reader.v)) continue;
+          const ir::Node& rn = p_.node(reader);
+          if (rn.key != ir::Fused(FusedKind::kMeanPoolNormRopeStore) || rn.nsrc <= 3 ||
+              rn.src[3] != out) {
+            fused_pool_only = false;
+            break;
+          }
+        }
+        if (fused_pool_only) {
+          const std::uint64_t rows = in_.token->shape.segments[input.segment].rows;
+          const std::uint64_t ratio = input.cells.block;
+          const std::uint64_t step_blocks = (rows + ratio - 1) / ratio;
+          if (step_blocks >= 1 && step_blocks <= input.read) {
+            slot.read = step_blocks;
+            slot.step_window = true;
+            ne[0] = static_cast<std::int64_t>(std::uint64_t{slot.sections} * step_blocks);
+            step_window_block_positions_.insert(out.v);
+          }
+        }
         break;
+      }
       case co::InputKind::kCommitRows: {
         // A verify's save, which the caller keeps: bound at its address,
         // never staged.
@@ -10400,6 +10431,9 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto p = n.Params<ir::BlockPoolParams>();
       ggml_tensor* blocks = src(1);
       ggml_tensor* block_positions = src(3);
+      if (!step_window_block_positions_.contains(n.src[3].v)) {
+        return Refused("fused QSA pool requires step-windowed block positions");
+      }
       ggml_tensor* positions = SegmentPositions(n, 5, id);
       ggml_tensor* raw_leaf = made_.at(p_.root(n.src[0]).v);
       ggml_tensor* raw = StoredInto(raw_leaf);

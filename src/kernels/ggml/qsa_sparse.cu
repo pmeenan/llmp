@@ -154,9 +154,11 @@ __global__ void __launch_bounds__(32)
   if (first < 0 || last < first) {
     return;
   }
-  const int b = (first / ratio) + static_cast<int>(blockIdx.x);
+  const int first_block = first / ratio;
+  const int local_b = static_cast<int>(blockIdx.x);
+  const int b = first_block + local_b;
   const std::int64_t end = static_cast<std::int64_t>(last) + 1;
-  if (b >= end / ratio || b >= n_blocks || b >= block_pos_stride ||
+  if (b >= end / ratio || b >= n_blocks || local_b < 0 || local_b >= block_pos_stride ||
       (static_cast<std::int64_t>(b) + 1) * ratio > static_cast<std::int64_t>(cells)) {
     return;
   }
@@ -188,7 +190,7 @@ __global__ void __launch_bounds__(32)
   const int rot_pos =
       block_positions[(static_cast<std::int64_t>(ImropeSection(lane, sections)) *
                        block_pos_stride) +
-                      b];
+                      local_b];
   const float theta = static_cast<float>(rot_pos) * powf(theta_scale, static_cast<float>(lane));
   const float c = cosf(theta);
   const float sn = sinf(theta);
@@ -281,7 +283,7 @@ __global__ void __launch_bounds__(32)
   const int cells = args.entries[owner].cells;
   const int n_blocks = args.entries[owner].n_blocks;
   const int block_pos_stride = args.entries[owner].block_pos_stride;
-  if (b >= end / ratio || b >= n_blocks || b >= block_pos_stride ||
+  if (b >= end / ratio || b >= n_blocks || block_pos_stride < 1 ||
       (static_cast<std::int64_t>(b) + 1) * ratio > static_cast<std::int64_t>(cells)) {
     ggml_cuda_pdl_lc();
     return;
@@ -289,9 +291,8 @@ __global__ void __launch_bounds__(32)
   const int slots = d / 32;
   const int rot_pos =
       args.entries[owner]
-          .block_positions[(static_cast<std::int64_t>(ImropeSection(lane, args.sections)) *
-                            block_pos_stride) +
-                           b];
+          .block_positions[static_cast<std::int64_t>(ImropeSection(lane, args.sections)) *
+                           block_pos_stride];
   const float theta = static_cast<float>(rot_pos) * powf(args.theta_scale, static_cast<float>(lane));
   const float c = cosf(theta);
   const float sn = sinf(theta);
@@ -422,14 +423,15 @@ __global__ void __launch_bounds__(32)
                            QsaStreamingParams p) {
   const std::int64_t first = positions[0], last = positions[t - 1];
   if (first < 0 || last < first) return;
-  const std::int64_t b = first / p.step + blockIdx.x;
-  if (b >= (last + 1) / p.step || b >= n_blocks || b >= block_pos_stride ||
+  const std::int64_t local_b = static_cast<std::int64_t>(blockIdx.x);
+  const std::int64_t b = (first / p.step) + local_b;
+  if (b >= (last + 1) / p.step || b >= n_blocks || local_b < 0 || local_b >= block_pos_stride ||
       (b + 1) * p.step > cells)
     return;
   const auto pos = [&](std::int64_t pair) -> std::int64_t {
     return block_positions[(static_cast<std::int64_t>(ImropeSection(pair, p.sections)) *
                             block_pos_stride) +
-                           b];
+                           local_b];
   };
   QsaNormalizeRotate(QsaMeanRead{raw + b * p.step * row, row, static_cast<int>(p.step)}, weight,
                      blocks + b * d, d, pos, p);

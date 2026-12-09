@@ -5370,3 +5370,60 @@ TEST(GgmlLowerQwen38Test, FusedQsaAcceptsLargeAndNonPowerOfTwoPoolingRatios) {
     EXPECT_TRUE(has_pool);
   }
 }
+
+TEST(GgmlLowerQwen38Test, FusedQsaBlockPositionsWindowStaysOChunkAt256KContext) {
+  const auto registry = PlanningRegistry();
+  const Import& imp = ImportOf(fx::Form::kGguf);
+  const std::array<std::span<const co::BoundTensor>, 1> artifacts{imp.source.tensors};
+  constexpr std::uint32_t kLongContext = 262144;
+  constexpr std::uint32_t kRatio = 4;
+  struct Case {
+    std::uint32_t rows;
+    std::uint32_t past;
+    std::uint64_t expected_blocks;
+    std::uint64_t expected_bytes;
+  };
+  for (const Case c : {Case{.rows = 1, .past = 200000, .expected_blocks = 1, .expected_bytes = 16},
+                       Case{.rows = 512,
+                            .past = 196608,
+                            .expected_blocks = 512 / kRatio,
+                            .expected_bytes = 4ULL * (512 / kRatio) * sizeof(std::int32_t)}}) {
+    SCOPED_TRACE(std::format("rows={} past={}", c.rows, c.past));
+    auto layout = co::StageLayout(*imp.spec, 0, kLongContext, c.rows);
+    ASSERT_TRUE(layout) << layout.error();
+    const pl::StepShape shape{
+        .segments = {{.slot = 0,
+                      .rows = c.rows,
+                      .past = c.past,
+                      .read_cells = kLongContext,
+                      .outputs = 1}}};
+    const co::Bindings bindings{
+        .tensors = imp.source.tensors, .state = &*layout, .artifacts = artifacts};
+    auto step = co::BuildStep(*imp.spec, 0, shape, bindings);
+    ASSERT_TRUE(step) << step.error();
+    std::vector<ir::TensorId> staged;
+    for (const co::StepInput& in : step->inputs) {
+      if (in.kind != co::InputKind::kCellPositions) staged.push_back(in.tensor);
+    }
+    auto plan = pl::Plan(step->graph.Clone(), registry, Gb10(), imp.policy,
+                         {.staged = staged,
+                          .written = &kg::WrittenBytes,
+                          .within = &kg::WithinRoot,
+                          .shape = &shape});
+    ASSERT_TRUE(plan) << llmp::test_support::Failed(plan, &pl::PlanFailure::detail).value_or("");
+    const kn::Addresses addresses{};
+    auto lowered = kg::LowerStep({*plan, *step, shape, addresses}, registry, Device());
+    ASSERT_TRUE(lowered)
+        << llmp::test_support::Failed(lowered, &kg::KernelFailure::detail).value_or("");
+    std::size_t bp_slots = 0;
+    for (const kn::InputSlot& slot : lowered->inputs) {
+      if (slot.kind != kn::InputKind::kBlockPositions) continue;
+      ++bp_slots;
+      EXPECT_TRUE(slot.step_window);
+      EXPECT_EQ(slot.sections, 4U);
+      EXPECT_EQ(slot.read, c.expected_blocks);
+      EXPECT_EQ(slot.bytes, c.expected_bytes);
+    }
+    EXPECT_EQ(bp_slots, 1U);
+  }
+}
