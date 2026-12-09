@@ -86,6 +86,24 @@ struct ResidentRoute {
   // When populated by PrepareResidentRoute, PrepareResidentDescriptorsOnly
   // can rebuild another weight's descriptors over the same route in 1 launch.
   std::uint32_t* active_experts = nullptr;
+  // Optional third weight over the same route (e.g. a paired down_proj sharing
+  // gate_up's route): slot c's descriptor at third_descriptors[c], built from
+  // third_first and the third pitches in the same launch as the first/second
+  // weights; null: none.
+  Operand* third_descriptors = nullptr;
+  Operand third_first{};
+  std::uint64_t third_data_pitch = 0;
+  std::uint64_t third_scales_pitch = 0;
+  std::uint64_t third_tensor_scale_pitch = 0;
+  std::uint64_t third_biases_pitch = 0;
+  std::uint64_t third_input_order_pitch = 0;
+  // Optional dropped-row output zeroing for the third weight: pair p's row at
+  // third_y + p * third_y_stride (or third_y_bf16), its first third_y_outputs
+  // values; null: none.
+  float* third_y = nullptr;
+  void* third_y_bf16 = nullptr;
+  std::uint64_t third_y_stride = 0;
+  std::uint32_t third_y_outputs = 0;
 };
 
 // Queues the preparation on `stream`; refuses, with nothing queued, sizes the

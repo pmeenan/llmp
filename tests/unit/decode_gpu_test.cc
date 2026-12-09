@@ -9969,6 +9969,250 @@ TEST_F(DecodeGpuTest, ResidentRouteScratchCacheInvalidatesOnInterveningStep) {
   EXPECT_EQ(std::memcmp(y1.data(), y2.data(), y1.size() * sizeof(float)), 0);
 }
 
+TEST_F(DecodeGpuTest, GroupedRouteFusedThirdDescriptorsMatchDescriptorsOnly) {
+  constexpr std::uint32_t kExperts = 256;
+  constexpr std::uint32_t kRowOutputs = 32;
+  const auto make_op = [](std::uintptr_t base, std::uint32_t k, std::uint32_t rows) {
+    decode::Operand op{};
+    op.data = reinterpret_cast<const std::uint8_t*>(base);
+    op.scales = reinterpret_cast<const std::uint8_t*>(base + 0x100000U);
+    op.tensor_scale = reinterpret_cast<const float*>(base + 0x200000U);
+    op.biases = reinterpret_cast<const std::uint8_t*>(base + 0x300000U);
+    op.input_order = reinterpret_cast<const std::uint32_t*>(base + 0x400000U);
+    op.k = k;
+    op.rows = rows;
+    op.row_bytes = k;
+    op.scale_row_bytes = k / 32U;
+    op.group = 64U;
+    op.bits = 4U;
+    op.scale_type = 2U;
+    return op;
+  };
+  const decode::Operand gate_first = make_op(0x10000000U, 128, 64);
+  const decode::Operand up_first = make_op(0x20000000U, 128, 64);
+  const decode::Operand down_first = make_op(0x30000000U, 64, 128);
+
+  for (const std::uint32_t tokens : {1U, 4U}) {
+    for (std::uint32_t used = 1U; used <= 8U; ++used) {
+      const std::uint32_t pairs = used * tokens;
+      const std::uint32_t groups = std::min(kExperts, pairs);
+      std::vector<std::int32_t> ids(pairs);
+      for (std::uint32_t p = 0; p < pairs; ++p) {
+        if (used >= 4U && p == pairs - 1U) {
+          ids[p] = -1;  // dropped pair
+        } else if (used >= 6U && p == pairs - 2U) {
+          ids[p] = static_cast<std::int32_t>(kExperts);  // out-of-range dropped pair
+        } else if (used >= 3U && p == 1U) {
+          ids[p] = ids[0];  // duplicate expert (exercises unused trailing descriptor slots)
+        } else {
+          ids[p] = static_cast<std::int32_t>((p * 37U + 11U) % kExperts);
+        }
+      }
+      const Buffer d_ids(ids);
+      Buffer d_gate_desc(groups * sizeof(decode::Operand));
+      Buffer d_up_desc(groups * sizeof(decode::Operand));
+      Buffer d_third_desc(groups * sizeof(decode::Operand));
+      Buffer d_ref_desc(groups * sizeof(decode::Operand));
+      Buffer d_offsets((groups + 1U) * sizeof(std::int32_t));
+      Buffer d_pair_rows(pairs * sizeof(std::int32_t));
+      Buffer d_pair_out(pairs * sizeof(std::int32_t));
+      Buffer d_active(groups * sizeof(std::uint32_t));
+      const std::vector<float> sentinel(pairs * kRowOutputs, 7.25F);
+      Buffer d_third_y(sentinel);
+      Buffer d_ref_y(sentinel);
+
+      const decode::ResidentRoute fused_route{
+          .first = gate_first,
+          .data_pitch = 4096U,
+          .scales_pitch = 256U,
+          .tensor_scale_pitch = 4U,
+          .biases_pitch = 256U,
+          .input_order_pitch = 512U,
+          .experts = kExperts,
+          .ids = d_ids.as<const std::int32_t>(),
+          .ids_stride = used,
+          .used = used,
+          .tokens = tokens,
+          .per_slot_input = false,
+          .groups = groups,
+          .descriptors = d_gate_desc.as<decode::Operand>(),
+          .offsets = d_offsets.as<std::int32_t>(),
+          .pair_rows = d_pair_rows.as<std::int32_t>(),
+          .pair_out = d_pair_out.as<std::int32_t>(),
+          .second_descriptors = d_up_desc.as<decode::Operand>(),
+          .second_first = up_first,
+          .second_data_pitch = 4096U,
+          .second_scales_pitch = 256U,
+          .second_tensor_scale_pitch = 4U,
+          .second_biases_pitch = 256U,
+          .second_input_order_pitch = 512U,
+          .active_experts = d_active.as<std::uint32_t>(),
+          .third_descriptors = d_third_desc.as<decode::Operand>(),
+          .third_first = down_first,
+          .third_data_pitch = 8192U,
+          .third_scales_pitch = 512U,
+          .third_tensor_scale_pitch = 8U,
+          .third_biases_pitch = 512U,
+          .third_input_order_pitch = 256U,
+          .third_y = d_third_y.as<float>(),
+          .third_y_stride = kRowOutputs,
+          .third_y_outputs = kRowOutputs};
+      ASSERT_TRUE(decode::PrepareResidentRoute(fused_route, nullptr).has_value())
+          << "tokens=" << tokens << " used=" << used;
+
+      const decode::ResidentRoute ref_route{
+          .first = down_first,
+          .data_pitch = 8192U,
+          .scales_pitch = 512U,
+          .tensor_scale_pitch = 8U,
+          .biases_pitch = 512U,
+          .input_order_pitch = 256U,
+          .experts = kExperts,
+          .ids = d_ids.as<const std::int32_t>(),
+          .ids_stride = used,
+          .used = used,
+          .tokens = tokens,
+          .per_slot_input = true,
+          .groups = groups,
+          .descriptors = d_ref_desc.as<decode::Operand>(),
+          .offsets = d_offsets.as<std::int32_t>(),
+          .y = d_ref_y.as<float>(),
+          .y_stride = kRowOutputs,
+          .y_outputs = kRowOutputs,
+          .active_experts = d_active.as<std::uint32_t>()};
+      ASSERT_TRUE(decode::PrepareResidentDescriptorsOnly(ref_route, nullptr).has_value())
+          << "tokens=" << tokens << " used=" << used;
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto fused_desc = d_third_desc.Get<decode::Operand>();
+      const auto ref_desc = d_ref_desc.Get<decode::Operand>();
+      EXPECT_EQ(std::memcmp(fused_desc.data(), ref_desc.data(),
+                            fused_desc.size() * sizeof(decode::Operand)),
+                0)
+          << "descriptor mismatch at tokens=" << tokens << " used=" << used;
+
+      const auto fused_y = d_third_y.Get<float>();
+      const auto ref_y = d_ref_y.Get<float>();
+      EXPECT_EQ(std::memcmp(fused_y.data(), ref_y.data(), fused_y.size() * sizeof(float)), 0)
+          << "dropped-row zeroing mismatch at tokens=" << tokens << " used=" << used;
+    }
+  }
+}
+
+TEST_F(DecodeGpuTest, GroupedResidentFusedDownMatchesStandaloneFallback) {
+  namespace kg = llmp::kernels::ggml;
+  constexpr std::uint64_t kW = 128, kF = 64, kE = 16, kUsed = 8, kTokens = 1;
+  const auto gate = Upload(
+      MakeWeight(DecoderId::kAffineSplit, kW, kF, kE, rng_, false, 1, 128, 128, false, 32));
+  const auto up = Upload(
+      MakeWeight(DecoderId::kAffineSplit, kW, kF, kE, rng_, false, 1, 128, 128, false, 32));
+  const auto down = Upload(
+      MakeWeight(DecoderId::kAffineSplit, kF, kW, kE, rng_, false, 1, 128, 128, false, 32));
+  const Inputs x = MakeInputs(kTokens, kW, rng_);
+  std::vector<float> xs(kTokens * kW);
+  std::copy_n(x.row(0), kW, xs.begin());
+  const Buffer d_x(xs);
+  const std::vector<std::int32_t> ids = {0, 3, 5, 7, 9, 11, 13, 15};
+  const Buffer d_ids(ids);
+  Buffer d_glu(kTokens * kUsed * kF * sizeof(float));
+  Buffer d_out_fused(kTokens * kUsed * kW * sizeof(float));
+  Buffer d_out_desc_only(kTokens * kUsed * kW * sizeof(float));
+  Buffer d_out_standalone(kTokens * kUsed * kW * sizeof(float));
+
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  const auto native = execution->Submission(stream).value();
+  auto source = decode::DecodeResidentSelectedSource().value();
+  auto launch = source->Launch(0, *execution, stream, {}).value();
+  const auto impls = source->Implementations();
+  const auto glu_it = std::ranges::find(impls, "llmp.decode.grouped_glu.affine.split.rows",
+                                        &execution::Implementation::name);
+  const auto down_it = std::ranges::find(impls, "llmp.decode.grouped.affine.split.rows",
+                                         &execution::Implementation::name);
+  ASSERT_NE(glu_it, impls.end());
+  ASSERT_NE(down_it, impls.end());
+
+  auto arena = kg::TensorArena::Create(32).value();
+  auto make_w = [&](const auto& uw, std::uint16_t role) {
+    kg::SelectedOperand op{};
+    op.desc.format = uw.format;
+    op.desc.nb = ir::NaturalStrides(uw.format);
+    op.expert_weight = ir::WeightRef{.stage = 0, .component = 2, .role = role, .expert_array = true};
+    for (const auto& part : uw.parts) {
+      const auto pitch = static_cast<std::int64_t>(part.bytes / kE);
+      auto* t = ggml_new_tensor_2d(arena.context(), GGML_TYPE_I8, pitch, kE);
+      kg::TensorArena::Bind(t, reinterpret_cast<std::uintptr_t>(part.address));
+      op.parts.push_back({part.role, kg::Ref(t)});
+    }
+    op.tensor = op.parts.front().tensor;
+    return op;
+  };
+  const auto op_x = SelectedActivation(arena, ir::ShapeOf({kW, kTokens}), Encoding::kF32,
+                                       GGML_TYPE_F32, d_x.as<void>());
+  const auto op_ids = SelectedActivation(arena, ir::ShapeOf({kUsed, kTokens}), Encoding::kI32,
+                                         GGML_TYPE_I32, d_ids.as<void>());
+  const auto op_glu = SelectedActivation(arena, ir::ShapeOf({kF, kUsed, kTokens}), Encoding::kF32,
+                                         GGML_TYPE_F32, d_glu.as<void>());
+  const auto op_out_fused = SelectedActivation(arena, ir::ShapeOf({kW, kUsed, kTokens}),
+                                               Encoding::kF32, GGML_TYPE_F32, d_out_fused.as<void>());
+  const auto op_out_desc = SelectedActivation(arena, ir::ShapeOf({kW, kUsed, kTokens}),
+                                              Encoding::kF32, GGML_TYPE_F32, d_out_desc_only.as<void>());
+  const auto op_out_solo = SelectedActivation(arena, ir::ShapeOf({kW, kUsed, kTokens}),
+                                              Encoding::kF32, GGML_TYPE_F32, d_out_standalone.as<void>());
+
+  ir::Node glu_node;
+  glu_node.key = ir::Fused(ir::FusedKind::kMatMulIdGlu);
+  glu_node.nsrc = 4;
+  glu_node.nout = 1;
+  const ir::MoeExpertsParams glu_p{.glu = {.kind = ir::GluKind::kSwiGlu},
+                                   .hidden = static_cast<std::uint32_t>(kF)};
+  glu_node.params = ir::ToBytes(glu_p);
+  const std::array glu_in{make_w(*gate, 8), make_w(*up, 9), op_x, op_ids};
+  auto glu_call = source->Lower(*glu_it, glu_node, glu_in, std::array{op_glu}).value();
+
+  ir::Node down_node;
+  down_node.key = ir::Primitive(ir::Op::kMatMulId);
+  down_node.nsrc = 3;
+  down_node.nout = 1;
+  const std::array down_in{make_w(*down, 10), op_glu, op_ids};
+  auto down_fused = source->Lower(*down_it, down_node, down_in, std::array{op_out_fused}).value();
+  auto down_desc = source->Lower(*down_it, down_node, down_in, std::array{op_out_desc}).value();
+  auto down_solo = source->Lower(*down_it, down_node, down_in, std::array{op_out_solo}).value();
+
+  const std::uint64_t scratch = std::max(glu_call->scratch_bytes(), down_fused->scratch_bytes());
+  Buffer workspace(scratch + 256);
+  const std::uintptr_t base =
+      (reinterpret_cast<std::uintptr_t>(workspace.as<void>()) + 255U) & ~std::uintptr_t{255U};
+  const llmp::kernels::SelectedWorkspace ws{.base = base, .bytes = scratch};
+
+  // First down pairs with glu (uses fused RouteKernel descriptors);
+  // second down is unpaired (uses RouteDescriptorsOnly fallback);
+  // third down runs after InvalidateScratchCache (uses full RouteKernel fallback).
+  auto bound_glu = glu_call->Bind(*glu_it, *launch, ws).value();
+  auto bound_down_fused = down_fused->Bind(*down_it, *launch, ws).value();
+  auto bound_down_desc = down_desc->Bind(*down_it, *launch, ws).value();
+  auto bound_down_solo = down_solo->Bind(*down_it, *launch, ws).value();
+
+  const auto expect_ok = [](const auto& res, const char* label) {
+    ASSERT_TRUE(res.has_value()) << label << ": " << res.error().detail;
+  };
+  expect_ok(bound_glu->Run(native), "glu1");
+  expect_ok(bound_down_fused->Run(native), "down_fused");
+
+  expect_ok(bound_glu->Run(native), "glu2");
+  expect_ok(bound_down_desc->Run(native), "down_desc");
+
+  launch->InvalidateScratchCache();
+  expect_ok(bound_down_solo->Run(native), "down_solo");
+  ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+
+  const auto y_fused = d_out_fused.Get<float>();
+  const auto y_desc = d_out_desc_only.Get<float>();
+  const auto y_solo = d_out_standalone.Get<float>();
+  EXPECT_EQ(std::memcmp(y_fused.data(), y_desc.data(), y_fused.size() * sizeof(float)), 0);
+  EXPECT_EQ(std::memcmp(y_fused.data(), y_solo.data(), y_fused.size() * sizeof(float)), 0);
+}
+
 TEST_F(DecodeGpuTest, AffineDensePipeHcMixMatchesUnfusedReference) {
   if (decode::AffineDeviceArch() < 80U) GTEST_SKIP() << "requires sm_80+";
   constexpr std::uint64_t kK = 320;

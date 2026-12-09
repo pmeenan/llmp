@@ -590,6 +590,32 @@ class ResidentRuntime final : public SelectedLaunch {
     std::uint64_t k = 0;
     bool operator==(const Fp8SortedKey&) const = default;
   };
+  // Paired downstream down_proj (or down+combine) bound immediately after a
+  // gate_up over the same route: lets gate_up's RouteKernel emit down_proj's
+  // descriptors in the same single launch, eliminating RouteDescriptorsOnly.
+  struct PairedDownTarget {
+    const void* owner = nullptr;
+    Operand first{};
+    std::uint64_t data_pitch = 0;
+    std::uint64_t scales_pitch = 0;
+    std::uint64_t tensor_scale_pitch = 0;
+    std::uint64_t biases_pitch = 0;
+    std::uint64_t input_order_pitch = 0;
+    float* y = nullptr;
+    void* y_bf16 = nullptr;
+    std::uint64_t y_bytes = 0;
+    std::uint64_t y_stride = 0;
+    std::uint32_t y_outputs = 0;
+    const void* call_scratch = nullptr;
+    std::uint64_t call_scratch_bytes = 0;
+  };
+  using PairedDownSlot = std::shared_ptr<std::optional<PairedDownTarget>>;
+  struct PendingGlu {
+    const void* y_buf = nullptr;
+    ResidentRoute route{};
+    Operand* down_descriptors = nullptr;
+    PairedDownSlot target_slot;
+  };
   // Single-use route handoff across back-to-back (gate_up, down) calls sharing
   // the same router `ids` and workspace base (zero extra persistent memory).
   struct CachedRoute {
@@ -609,6 +635,8 @@ class ResidentRuntime final : public SelectedLaunch {
     std::uint32_t* tile_count = nullptr;
     const void* fp8_sorted_payload = nullptr;
     std::uint64_t fp8_sorted_k = 0;
+    Operand* down_descriptors = nullptr;
+    const void* down_owner = nullptr;
   };
   ResidentRuntime(const SelectedSource* owner, providers::NativeStream stream)
       : SelectedLaunch(owner, stream) {}
@@ -617,6 +645,36 @@ class ResidentRuntime final : public SelectedLaunch {
   void InvalidateScratchCache() override {
     cached_route.valid = false;
     cached_route.fp8_sorted_payload = nullptr;
+    cached_route.down_descriptors = nullptr;
+    cached_route.down_owner = nullptr;
+  }
+  void ClearDownOwner(const void* owner) {
+    if (cached_route.down_owner == owner) {
+      cached_route.down_descriptors = nullptr;
+      cached_route.down_owner = nullptr;
+    }
+  }
+  void SetPendingGlu(PendingGlu pending) { pending_glu_ = std::move(pending); }
+  void ClearPendingGlu(const std::optional<PairedDownTarget>* slot) {
+    if (pending_glu_ && pending_glu_->target_slot.get() == slot) pending_glu_.reset();
+  }
+  PairedDownSlot TryPairDown(const void* x_buf, const ResidentRoute& down_route,
+                             const PairedDownTarget& target) {
+    if (!pending_glu_ || !down_route.per_slot_input || x_buf == nullptr ||
+        pending_glu_->y_buf != x_buf || pending_glu_->down_descriptors == nullptr)
+      return {};
+    const auto& r = pending_glu_->route;
+    if (r.ids != down_route.ids || r.ids_stride != down_route.ids_stride ||
+        r.used != down_route.used || r.tokens != down_route.tokens ||
+        r.experts != down_route.experts || r.groups != down_route.groups ||
+        r.tile_m != down_route.tile_m || r.offsets != down_route.offsets ||
+        r.active_experts != down_route.active_experts || r.pair_out != down_route.pair_out ||
+        r.tile_descs != down_route.tile_descs || r.tile_count != down_route.tile_count)
+      return {};
+    auto slot = std::move(pending_glu_->target_slot);
+    pending_glu_.reset();
+    *slot = target;
+    return slot;
   }
   void RegisterFp8DownConsumer(const Fp8SortedKey& key) { fp8_down_consumers_.push_back(key); }
   void UnregisterFp8DownConsumer(const Fp8SortedKey& key) {
@@ -638,9 +696,16 @@ class ResidentRuntime final : public SelectedLaunch {
   mutable CachedRoute cached_route{};
 
  private:
+  std::optional<PendingGlu> pending_glu_;
   std::vector<Fp8SortedKey> fp8_down_consumers_;
   std::vector<const void*> non_fp8_slot_consumers_;
 };
+bool RangesOverlap(const void* a, std::uint64_t a_bytes, const void* b, std::uint64_t b_bytes) {
+  if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) return false;
+  const auto a0 = reinterpret_cast<std::uintptr_t>(a);
+  const auto b0 = reinterpret_cast<std::uintptr_t>(b);
+  return a0 < b0 + b_bytes && b0 < a0 + a_bytes;
+}
 class ResidentBoundCall final : public BoundSelectedCall {
  public:
   ResidentBoundCall(ResidentRuntime& r, Geometry g, ResidentRoute route, void* gather,
@@ -671,8 +736,26 @@ class ResidentBoundCall final : public BoundSelectedCall {
       non_fp8_slot_buf_ = x_buf;
       runtime_.RegisterNonFp8SlotConsumer(non_fp8_slot_buf_);
     }
+    paired_down_slot_ = runtime_.TryPairDown(
+        x_buf, route_,
+        ResidentRuntime::PairedDownTarget{.owner = this,
+                                          .first = route_.first,
+                                          .data_pitch = route_.data_pitch,
+                                          .scales_pitch = route_.scales_pitch,
+                                          .tensor_scale_pitch = route_.tensor_scale_pitch,
+                                          .biases_pitch = route_.biases_pitch,
+                                          .input_order_pitch = route_.input_order_pitch,
+                                          .y = route_.y,
+                                          .y_bf16 = route_.y_bf16,
+                                          .y_bytes = geometry_.y_bytes,
+                                          .y_stride = route_.y_stride,
+                                          .y_outputs = route_.y_outputs,
+                                          .call_scratch = gather_,
+                                          .call_scratch_bytes = gather_bytes_});
   }
   ~ResidentBoundCall() override {
+    runtime_.ClearDownOwner(this);
+    if (paired_down_slot_) paired_down_slot_->reset();
     if (fp8_sorted_key_) runtime_.UnregisterFp8DownConsumer(*fp8_sorted_key_);
     if (non_fp8_slot_buf_ != nullptr) runtime_.UnregisterNonFp8SlotConsumer(non_fp8_slot_buf_);
   }
@@ -700,10 +783,18 @@ class ResidentBoundCall final : public BoundSelectedCall {
     const bool use_fp8_sorted =
         reuse_route && g.fp8_w8a8 && !g.x_bf16 && cached.fp8_sorted_payload != nullptr &&
         cached.fp8_sorted_payload == DataOf(g.x) && cached.fp8_sorted_k == g.format.shape.ne[0];
+    const bool use_fused_down =
+        reuse_route && cached.down_descriptors != nullptr && cached.down_owner == this;
+    Operand* const fused_down_descriptors = use_fused_down ? cached.down_descriptors : nullptr;
     // Single-use handoff from gate_up -> down within one MoE layer.
     runtime_.cached_route.valid = false;
     runtime_.cached_route.fp8_sorted_payload = nullptr;
-    if (reuse_route) {
+    runtime_.cached_route.down_descriptors = nullptr;
+    runtime_.cached_route.down_owner = nullptr;
+    if (use_fused_down) {
+      run_route.descriptors = fused_down_descriptors;
+      run_route.pair_rows = run_route.pair_out;
+    } else if (reuse_route) {
       run_route.pair_rows = run_route.pair_out;
       if (auto prepared = PrepareResidentDescriptorsOnly(run_route, stream.handle); !prepared)
         return fail(prepared.error());
@@ -754,6 +845,7 @@ class ResidentBoundCall final : public BoundSelectedCall {
   std::uint64_t gather_bytes_ = 0;
   std::optional<ResidentRuntime::Fp8SortedKey> fp8_sorted_key_;
   const void* non_fp8_slot_buf_ = nullptr;
+  ResidentRuntime::PairedDownSlot paired_down_slot_;
 };
 class ResidentCall final : public SelectedCall {
  public:
@@ -891,13 +983,22 @@ std::expected<void, Failure> CheckUpScale(const GluGeometry& g) {
 class ResidentGluBoundCall final : public BoundSelectedCall {
  public:
   ResidentGluBoundCall(ResidentRuntime& r, GluGeometry g, ResidentRoute route,
-                       Operand* up_descriptors, void* x_bf16_scratch, std::uint64_t x_bf16_bytes)
+                       Operand* up_descriptors, Operand* down_descriptors, void* x_bf16_scratch,
+                       std::uint64_t x_bf16_bytes)
       : runtime_(r),
         geometry_(g),
         route_(route),
         up_(up_descriptors),
+        down_descriptors_(down_descriptors),
         x_bf16_scratch_(x_bf16_scratch),
-        x_bf16_bytes_(x_bf16_bytes) {}
+        x_bf16_bytes_(x_bf16_bytes),
+        paired_down_(std::make_shared<std::optional<ResidentRuntime::PairedDownTarget>>()) {
+    runtime_.SetPendingGlu({.y_buf = DataOf(geometry_.gate.y),
+                            .route = route_,
+                            .down_descriptors = down_descriptors_,
+                            .target_slot = paired_down_});
+  }
+  ~ResidentGluBoundCall() override { runtime_.ClearPendingGlu(paired_down_.get()); }
   bool PreservesScratchCache() const override { return true; }
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     const auto& g = geometry_.gate;
@@ -912,6 +1013,8 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
     };
     runtime_.cached_route.valid = false;
     runtime_.cached_route.fp8_sorted_payload = nullptr;
+    runtime_.cached_route.down_descriptors = nullptr;
+    runtime_.cached_route.down_owner = nullptr;
     const void* const y_buf = DataOf(g.y);
     const bool y_aligned16 = (reinterpret_cast<std::uintptr_t>(y_buf) & 15U) == 0U;
     const bool emit_fp8_sorted =
@@ -936,6 +1039,38 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
                                      .k = g.format.shape.ne[1]});
     ResidentRoute prep_route = route_;
     if (emit_fp8_sorted) prep_route.y = nullptr;
+    Operand* fused_down_descriptors = nullptr;
+    const void* fused_down_owner = nullptr;
+    if (paired_down_ && paired_down_->has_value() && down_descriptors_ != nullptr) {
+      const auto& pd = **paired_down_;
+      const std::uint64_t down_desc_bytes = static_cast<std::uint64_t>(route_.groups) * sizeof(Operand);
+      const bool scratch_overlaps =
+          RangesOverlap(down_descriptors_, down_desc_bytes, pd.call_scratch, pd.call_scratch_bytes);
+      const void* const down_y = pd.y != nullptr ? static_cast<const void*>(pd.y) : pd.y_bf16;
+      const bool y_overlaps =
+          down_y != nullptr &&
+          (RangesOverlap(down_y, pd.y_bytes, DataOf(g.x), g.x_bytes) ||
+           RangesOverlap(down_y, pd.y_bytes, y_buf, g.y_bytes) ||
+           RangesOverlap(down_y, pd.y_bytes, DataOf(g.ids), g.ids_bytes) ||
+           (geometry_.up_scale &&
+            RangesOverlap(down_y, pd.y_bytes, DataOf(geometry_.up_scale),
+                          geometry_.up_scale_bytes)));
+      if (!scratch_overlaps && !y_overlaps) {
+        prep_route.third_descriptors = down_descriptors_;
+        prep_route.third_first = pd.first;
+        prep_route.third_data_pitch = pd.data_pitch;
+        prep_route.third_scales_pitch = pd.scales_pitch;
+        prep_route.third_tensor_scale_pitch = pd.tensor_scale_pitch;
+        prep_route.third_biases_pitch = pd.biases_pitch;
+        prep_route.third_input_order_pitch = pd.input_order_pitch;
+        prep_route.third_y = pd.y;
+        prep_route.third_y_bf16 = pd.y_bf16;
+        prep_route.third_y_stride = pd.y_stride;
+        prep_route.third_y_outputs = pd.y_outputs;
+        fused_down_descriptors = down_descriptors_;
+        fused_down_owner = pd.owner;
+      }
+    }
     if (auto prepared = PrepareResidentRoute(prep_route, stream.handle); !prepared)
       return fail(prepared.error());
     auto one = g.format;
@@ -991,7 +1126,9 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
                              .tile_descs = route_.tile_descs,
                              .tile_count = route_.tile_count,
                              .fp8_sorted_payload = emit_fp8_sorted ? DataOf(g.y) : nullptr,
-                             .fp8_sorted_k = emit_fp8_sorted ? g.format.shape.ne[1] : 0U};
+                             .fp8_sorted_k = emit_fp8_sorted ? g.format.shape.ne[1] : 0U,
+                             .down_descriptors = fused_down_descriptors,
+                             .down_owner = fused_down_owner};
     return {};
   }
 
@@ -1000,23 +1137,28 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
   GluGeometry geometry_;
   ResidentRoute route_;
   Operand* up_ = nullptr;
+  Operand* down_descriptors_ = nullptr;
   void* x_bf16_scratch_ = nullptr;
   std::uint64_t x_bf16_bytes_ = 0;
+  ResidentRuntime::PairedDownSlot paired_down_;
 };
 class ResidentGluCall final : public SelectedCall {
  public:
   ResidentGluCall(const SelectedSource* owner, GluGeometry geometry, base::Sha256Digest identity)
       : SelectedCall(owner), geometry_(geometry), identity_(identity) {}
-  // ScratchOf's regions, then the up weight's compact descriptors, then
-  // optional compacted up_scale floats.
+  // ScratchOf's regions, then the up weight's compact descriptors, optional
+  // compacted up_scale floats, and prebuilt down_proj compact descriptors.
   ResidentScratch base_scratch() const { return ScratchOf(geometry_.gate, geometry_.glu == 0); }
   std::uint64_t up_offset() const { return base_scratch().bytes; }
   std::uint64_t up_scale_offset() const {
     return up_offset() + Align256(base_scratch().groups * sizeof(Operand));
   }
-  std::uint64_t scratch_bytes() const override {
+  std::uint64_t down_offset() const {
     return up_scale_offset() +
            (geometry_.up_scale ? Align256(base_scratch().groups * sizeof(float)) : 0U);
+  }
+  std::uint64_t scratch_bytes() const override {
+    return down_offset() + Align256(base_scratch().groups * sizeof(Operand));
   }
   std::uint64_t host_bytes() const override {
     return 8192 + (2 * geometry_.gate.format.shape.ne[2] * sizeof(Operand));
@@ -1048,6 +1190,8 @@ class ResidentGluCall final : public SelectedCall {
       return Reject("resident grouped GLU weights differ in experts");
     // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
     auto* up = reinterpret_cast<Operand*>(workspace.base + up_offset());
+    // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+    auto* down = reinterpret_cast<Operand*>(workspace.base + down_offset());
     ResidentRoute route{
         .first = t->first,
         .data_pitch = t->data,
@@ -1120,7 +1264,7 @@ class ResidentGluCall final : public SelectedCall {
     const std::uint64_t glu_scratch_bytes =
         scratch.x_bf16_bytes ? scratch.x_bf16_bytes : scratch.fp8_q_bytes;
     return std::make_unique<ResidentGluBoundCall>(static_cast<ResidentRuntime&>(launch),
-                                                  bound_geometry, route, up, glu_scratch,
+                                                  bound_geometry, route, up, down, glu_scratch,
                                                   glu_scratch_bytes);
   }
 
@@ -1255,8 +1399,26 @@ class ResidentCombineBoundCall final : public BoundSelectedCall {
       non_fp8_slot_buf_ = x_buf;
       runtime_.RegisterNonFp8SlotConsumer(non_fp8_slot_buf_);
     }
+    paired_down_slot_ = runtime_.TryPairDown(
+        x_buf, route_,
+        ResidentRuntime::PairedDownTarget{.owner = this,
+                                          .first = route_.first,
+                                          .data_pitch = route_.data_pitch,
+                                          .scales_pitch = route_.scales_pitch,
+                                          .tensor_scale_pitch = route_.tensor_scale_pitch,
+                                          .biases_pitch = route_.biases_pitch,
+                                          .input_order_pitch = route_.input_order_pitch,
+                                          .y = route_.y,
+                                          .y_bf16 = route_.y_bf16,
+                                          .y_bytes = 0,
+                                          .y_stride = route_.y_stride,
+                                          .y_outputs = route_.y_outputs,
+                                          .call_scratch = x_bf16_scratch_,
+                                          .call_scratch_bytes = x_bf16_bytes_});
   }
   ~ResidentCombineBoundCall() override {
+    runtime_.ClearDownOwner(this);
+    if (paired_down_slot_) paired_down_slot_->reset();
     if (fp8_sorted_key_) runtime_.UnregisterFp8DownConsumer(*fp8_sorted_key_);
     if (non_fp8_slot_buf_ != nullptr) runtime_.UnregisterNonFp8SlotConsumer(non_fp8_slot_buf_);
   }
@@ -1285,9 +1447,17 @@ class ResidentCombineBoundCall final : public BoundSelectedCall {
     const bool use_fp8_sorted =
         reuse_route && g.fp8_w8a8 && !g.x_bf16 && cached.fp8_sorted_payload != nullptr &&
         cached.fp8_sorted_payload == DataOf(g.x) && cached.fp8_sorted_k == g.format.shape.ne[0];
+    const bool use_fused_down =
+        reuse_route && cached.down_descriptors != nullptr && cached.down_owner == this;
+    Operand* const fused_down_descriptors = use_fused_down ? cached.down_descriptors : nullptr;
     runtime_.cached_route.valid = false;
     runtime_.cached_route.fp8_sorted_payload = nullptr;
-    if (reuse_route) {
+    runtime_.cached_route.down_descriptors = nullptr;
+    runtime_.cached_route.down_owner = nullptr;
+    if (use_fused_down) {
+      run_route.descriptors = fused_down_descriptors;
+      run_route.pair_rows = run_route.pair_out;
+    } else if (reuse_route) {
       run_route.pair_rows = run_route.pair_out;
       if (auto prepared = PrepareResidentDescriptorsOnly(run_route, stream.handle); !prepared)
         return fail(prepared.error());
@@ -1343,6 +1513,7 @@ class ResidentCombineBoundCall final : public BoundSelectedCall {
   std::uint64_t x_bf16_bytes_ = 0;
   std::optional<ResidentRuntime::Fp8SortedKey> fp8_sorted_key_;
   const void* non_fp8_slot_buf_ = nullptr;
+  ResidentRuntime::PairedDownSlot paired_down_slot_;
 };
 class ResidentCombineCall final : public SelectedCall {
  public:
@@ -1493,7 +1664,7 @@ class ResidentSource final : public SelectedSource {
         "direct-weight-parts;device-route-worklist;compact-active-experts;"
         "pitched-stacked-experts;token-or-original-slot;affine-and-nvfp4;fused-swiglu-pair;"
         "nvfp4-relu2-up-scale;mxfp8-glu-softcap;shared-persistent-route;fused-down-combine;"
-        "fp8-moe-w8a8");
+        "fp8-moe-w8a8;fused-down-descriptors");
     for (const auto& impl : implementations_) {
       const auto implementation = execution::IdentityOf(impl);
       hash.Update(std::as_bytes(std::span(implementation)));
