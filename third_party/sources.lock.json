@@ -477,9 +477,13 @@
         {
           "path": "patches/exllamav3/0019-llmp-m38-exl3-moe-prefill-overhaul.patch",
           "sha256": "05fc30f220403e3f9353163738ab25de1db1e11d79bddef1171ab1af40f2fb0a"
+        },
+        {
+          "path": "patches/exllamav3/0020-llmp-m38-exl3-decode-roofline.patch",
+          "sha256": "d1698bed5b0d4c6ff0bba2ab22abbbfee9988fd02204036ba215101448f0c04a"
         }
       ],
-      "tree_sha256": "ab2e80c2d7571efca1c4cf5b2a507767dabfc38b245eab9c4b143cdec4edf8dd",
+      "tree_sha256": "07b459866b6df8fb366a414edb39ef1d0291e2248cb234a48fcb6b9695ebf6a1",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
