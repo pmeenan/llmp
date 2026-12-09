@@ -491,8 +491,9 @@ ResidentScratch ScratchOf(const Geometry& g, bool allow_x_bf16 = true) {
       s.bytes = s.tile_count + Align256(sizeof(std::uint32_t));
     }
     if (dec == DecoderId::kAffineSplit && allow_x_bf16 && !g.x_bf16 &&
-        g.format.params.bits == 4 && !g.format.params.zero_point &&
-        !g.format.params.f16_activations &&
+        (g.format.params.bits == 4 || g.format.params.bits == 5 || g.format.params.bits == 6 ||
+         g.format.params.bits == 8) &&
+        !g.format.params.zero_point && !g.format.params.f16_activations &&
         (g.format.params.group == 32U ||
          (g.format.params.group >= 64U && (g.format.params.group % 64U) == 0U)) &&
         (g.format.shape.ne[0] % 64U) == 0U) {

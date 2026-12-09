@@ -456,6 +456,7 @@ Status LaunchAffineVectorMulti(const MultiArgs& args, Stream stream);
 
 // Q35-MLX-PF4: fused 4-bit bias-mode BF16 affine dense prefill MMA kernel
 // (128x128x64 tiles, cp.async raw codes and optional BF16 input).
+bool AffineGroupedPipeFits(const Operand& w);
 bool AffineDensePipeFits(const Operand& w);
 bool AffineDensePipeF16ZpFits(const Operand& w);
 std::uint32_t AffineDeviceArch();

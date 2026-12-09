@@ -17780,4 +17780,238 @@ TEST_F(DecodeGpuTest, AffineFiveBitAndGeneralBitWidthsMatchReference) {
     }
   }
 }
+
+TEST_F(DecodeGpuTest, AffineGroupedPipe4568BitMatchesReference) {
+  if (arch_ < 80) GTEST_SKIP() << "AffineGroupedPipeKernel requires sm_80+";
+  auto to_bf16 = [](float v) -> std::uint16_t {
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+    return static_cast<std::uint16_t>((bits + 0x7FFFU + ((bits >> 16U) & 1U)) >> 16U);
+  };
+  auto from_bf16 = [](std::uint16_t h) -> float {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16U);
+  };
+
+  struct Case {
+    std::uint8_t bits;
+    std::uint16_t group;
+    std::uint64_t k;
+    std::uint64_t n;
+    std::uint32_t experts;
+    std::uint64_t tokens;
+    bool bf16_io;
+  };
+  const std::array<Case, 9> cases{{
+      // 4-bit baseline (BM=64, group=64, F32 I/O)
+      {4, 64, 256, 130, 3, 64, false},
+      // 5-bit odd K (steps=3, row_bytes=120 -> 8 mod 16) + odd N (131, last-row bounds check!),
+      // group=64, BM=64, BF16 I/O
+      {5, 64, 192, 131, 3, 64, true},
+      // 5-bit Qwen4-35B-A3B down_proj shape (K=512, group=64, BM=128 via mean pairs >= 48), F32 I/O
+      {5, 64, 512, 192, 2, 128, false},
+      // 5-bit group=32, odd K=192, BF16 I/O
+      {5, 32, 192, 129, 2, 48, true},
+      // 6-bit group=64, BM=64, BF16 I/O
+      {6, 64, 256, 130, 3, 64, true},
+      // 6-bit group=32, BM=128, F32 I/O
+      {6, 32, 192, 128, 2, 120, false},
+      // 8-bit group=64, BM=64 (kStages=2 -> 2 CTAs/SM), BF16 I/O
+      {8, 64, 256, 130, 3, 64, true},
+      // 8-bit group=32, BM=128 (kStages=2), F32 I/O
+      {8, 32, 192, 129, 2, 120, false},
+      // 8-bit group=64, BM=64, F32 I/O
+      {8, 64, 128, 128, 2, 48, false},
+  }};
+
+  for (const auto& c : cases) {
+    SCOPED_TRACE(std::format("bits={} g={} K={} N={} E={} T={} bf16={}", c.bits, c.group, c.k, c.n,
+                             c.experts, c.tokens, c.bf16_io));
+    std::vector<std::unique_ptr<DeviceWeight>> ew;
+    std::vector<std::unique_ptr<DeviceWeight>> ew2;
+    std::vector<decode::Operand> ops;
+    std::vector<decode::Operand> ops2;
+    for (std::uint32_t e = 0; e < c.experts; ++e) {
+      ew.push_back(Upload(MakeWeight(DecoderId::kAffineSplit, c.k, c.n, 1, rng_, false, 2, 128, 128,
+                                     false, c.group, c.bits)));
+      ew2.push_back(Upload(MakeWeight(DecoderId::kAffineSplit, c.k, c.n, 1, rng_, false, 2, 128,
+                                      128, false, c.group, c.bits)));
+      auto op1 = decode::OperandOf(ew.back()->weight());
+      auto op2 = decode::OperandOf(ew2.back()->weight());
+      ASSERT_TRUE(op1.has_value() && op2.has_value());
+      // Verify AffineDensePipeFits stays strictly 4-bit.
+      EXPECT_EQ(decode::AffineDensePipeFits(*op1), c.bits == 4);
+      ops.push_back(*op1);
+      ops2.push_back(*op2);
+    }
+    const Buffer d_ops(ops);
+    const Buffer d_ops2(ops2);
+    const Inputs gx = MakeInputs(c.tokens, c.k, rng_);
+    std::vector<std::uint16_t> x_bf16_host(c.tokens * c.k, 0U);
+    for (std::uint64_t t = 0; t < c.tokens; ++t) {
+      for (std::uint64_t j = 0; j < c.k; ++j) {
+        x_bf16_host[(t * c.k) + j] = to_bf16(gx.row(t)[j]);
+      }
+    }
+    const Buffer d_x_bf16(x_bf16_host);
+
+    std::vector<std::int32_t> offsets(c.experts + 1, 0);
+    std::vector<std::int32_t> pair_rows;
+    for (std::uint32_t e = 0; e < c.experts; ++e) {
+      offsets[e] = static_cast<std::int32_t>(pair_rows.size());
+      for (std::uint64_t t = e; t < c.tokens; t += c.experts) {
+        pair_rows.push_back(static_cast<std::int32_t>(t));
+      }
+    }
+    offsets[c.experts] = static_cast<std::int32_t>(pair_rows.size());
+    const std::uint64_t pairs = pair_rows.size();
+    const Buffer d_offsets(offsets);
+    const Buffer d_rows(pair_rows);
+    const Buffer gy_f32(pairs * c.n * sizeof(float));
+    const Buffer gy_glu_f32(pairs * c.n * sizeof(float));
+    const Buffer gy_bf16(pairs * c.n * sizeof(std::uint16_t));
+    const Buffer gy_glu_bf16(pairs * c.n * sizeof(std::uint16_t));
+
+    decode::GroupedProduct gp{};
+    gp.format = ew[0]->weight().format;
+    gp.experts = d_ops.as<decode::Operand>();
+    gp.experts_count = c.experts;
+    gp.first = 0;
+    gp.outputs = c.n;
+    gp.offsets = d_offsets.as<std::int32_t>();
+    gp.pair_rows = d_rows.as<std::int32_t>();
+    gp.pairs = pairs;
+    gp.x = c.bf16_io ? nullptr : gx.device->as<float>();
+    gp.x_bf16 = c.bf16_io ? d_x_bf16.as<void>() : nullptr;
+    gp.x_rows = c.tokens;
+    gp.x_stride = c.bf16_io ? c.k : gx.stride;
+    gp.y = c.bf16_io ? nullptr : gy_f32.as<float>();
+    gp.y_bf16 = c.bf16_io ? gy_bf16.as<void>() : nullptr;
+    gp.y_rows = pairs;
+    gp.y_stride = c.n;
+    gp.rows_hint = c.tokens;
+    gp.tile_form = 2U;  // force AffineGroupedPipeKernel
+    const auto ran_plain = decode::RunGrouped(gp, nullptr);
+    ASSERT_TRUE(ran_plain.has_value()) << ran_plain.error();
+
+    auto ggp = gp;
+    ggp.y = c.bf16_io ? nullptr : gy_glu_f32.as<float>();
+    ggp.y_bf16 = c.bf16_io ? gy_glu_bf16.as<void>() : nullptr;
+    ggp.up_experts = d_ops2.as<decode::Operand>();
+    ggp.up_format = ew2[0]->weight().format;
+    ggp.glu = static_cast<std::uint8_t>(ir::GluKind::kSwiGlu);
+    const auto ran_glu = decode::RunGroupedGlu(ggp, nullptr);
+    ASSERT_TRUE(ran_glu.has_value()) << ran_glu.error();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<float> got_plain(pairs * c.n);
+    std::vector<float> got_glu(pairs * c.n);
+    if (c.bf16_io) {
+      const auto pb = gy_bf16.Get<std::uint16_t>();
+      const auto gb = gy_glu_bf16.Get<std::uint16_t>();
+      for (std::size_t i = 0; i < pb.size(); ++i) {
+        got_plain[i] = from_bf16(pb[i]);
+        got_glu[i] = from_bf16(gb[i]);
+      }
+    } else {
+      got_plain = gy_f32.Get<float>();
+      got_glu = gy_glu_f32.Get<float>();
+    }
+
+    const double tol = c.bf16_io ? 2.5e-2 : Tolerance(DecoderId::kAffineSplit, true, c.k);
+    for (std::uint32_t e = 0; e < c.experts; ++e) {
+      const DeviceWeight& w = *ew[e];
+      const DeviceWeight& w2 = *ew2[e];
+      for (std::int32_t p = offsets[e]; p < offsets[e + 1]; ++p) {
+        const std::uint64_t t = static_cast<std::uint64_t>(pair_rows[static_cast<std::size_t>(p)]);
+        const float* x_row = gx.row(t);
+        for (std::uint64_t j = 0; j < c.n; ++j) {
+          const Dot dg = DotOf(w.row(0, j), x_row, c.k);
+          const double got = got_plain[(static_cast<std::size_t>(p) * c.n) + j];
+          ASSERT_LE(std::abs(got - dg.sum), Bound(dg, tol))
+              << "plain e=" << e << " p=" << p << " j=" << j;
+          const Dot du = DotOf(w2.row(0, j), x_row, c.k);
+          const double want_glu = (dg.sum / (1.0 + std::exp(-dg.sum))) * du.sum;
+          const double got_g = got_glu[(static_cast<std::size_t>(p) * c.n) + j];
+          const double glu_bound =
+              (Bound(dg, tol) * (std::abs(du.sum) + 1.0)) +
+              (Bound(du, tol) * (std::abs(dg.sum) + 1.0)) +
+              (c.bf16_io ? (1.5e-2 * std::abs(want_glu) + 1e-3) : (1e-4 * std::abs(want_glu) + 1e-5));
+          ASSERT_LE(std::abs(got_g - want_glu), glu_bound)
+              << "glu e=" << e << " p=" << p << " j=" << j;
+        }
+      }
+    }
+  }
+
+  // Dedicated 8-bit exactness regression guard: codes in 128..255 with odd LSBs
+  // (129, 131, ..., 255) must NEVER lose their LSB via BF16 0x43004300 magic bias!
+  {
+    constexpr std::uint64_t kK8 = 64;
+    constexpr std::uint64_t kN8 = 128;
+    constexpr std::uint64_t kTokens8 = 32;
+    HostWeight hw = MakeWeight(DecoderId::kAffineSplit, kK8, kN8, 1, rng_, false, 2, 128, 128,
+                               false, 64, 8);
+    // Overwrite data with odd codes 129, 131, ..., 255 (all 64 odd values in [128..255]),
+    // scale = 1.0f (BF16 0x3F80), bias = 0.0f.
+    std::uint64_t expected_row_sum = 0;
+    for (std::uint64_t k = 0; k < kK8; ++k) {
+      expected_row_sum += 129ULL + (2ULL * k);
+    }
+    for (std::size_t pi = 0; pi < hw.roles.size(); ++pi) {
+      if (hw.roles[pi] == PartRole::kCodes) {
+        for (std::uint64_t r = 0; r < kN8; ++r) {
+          for (std::uint64_t k = 0; k < kK8; ++k) {
+            hw.bytes[pi][(r * kK8) + k] = B(static_cast<std::uint8_t>(129U + (2U * k)));
+          }
+        }
+      } else if (hw.roles[pi] == PartRole::kBlockScales) {
+        const std::uint16_t one_bf16 = 0x3F80U;
+        for (std::size_t off = 0; off < hw.bytes[pi].size(); off += 2) {
+          std::memcpy(hw.bytes[pi].data() + off, &one_bf16, 2);
+        }
+      } else if (hw.roles[pi] == PartRole::kBiases) {
+        std::memset(hw.bytes[pi].data(), 0, hw.bytes[pi].size());
+      }
+    }
+    const auto dw = Upload(std::move(hw));
+    const auto op = decode::OperandOf(dw->weight());
+    ASSERT_TRUE(op.has_value());
+    const std::vector<decode::Operand> ops{*op};
+    const Buffer d_ops(ops);
+
+    const std::vector<float> x_ones(kTokens8 * kK8, 1.0F);
+    const Buffer d_x(x_ones);
+    const std::vector<std::int32_t> offsets{0, static_cast<std::int32_t>(kTokens8)};
+    std::vector<std::int32_t> pair_rows(kTokens8);
+    std::iota(pair_rows.begin(), pair_rows.end(), 0);
+    const Buffer d_offsets(offsets);
+    const Buffer d_rows(pair_rows);
+    const Buffer d_y(kTokens8 * kN8 * sizeof(float));
+
+    decode::GroupedProduct gp{};
+    gp.format = dw->weight().format;
+    gp.experts = d_ops.as<decode::Operand>();
+    gp.experts_count = 1;
+    gp.first = 0;
+    gp.outputs = kN8;
+    gp.offsets = d_offsets.as<std::int32_t>();
+    gp.pair_rows = d_rows.as<std::int32_t>();
+    gp.pairs = kTokens8;
+    gp.x = d_x.as<float>();
+    gp.x_rows = kTokens8;
+    gp.x_stride = kK8;
+    gp.y = d_y.as<float>();
+    gp.y_rows = kTokens8;
+    gp.y_stride = kN8;
+    gp.rows_hint = kTokens8;
+    gp.tile_form = 2U;
+    ASSERT_TRUE(decode::RunGrouped(gp, nullptr).has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto got = d_y.Get<float>();
+    const float want = static_cast<float>(expected_row_sum);  // 12288.0f (exact in FP32)
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      ASSERT_EQ(got[i], want) << "8-bit odd-LSB exactness failed at i=" << i;
+    }
+  }
+}
 }  // namespace

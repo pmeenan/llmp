@@ -238,6 +238,7 @@ bool Accepts(const execution::CapabilityQuery& q, bool allow_bf16_out = false) {
 bool AcceptsProductImpl(const execution::CapabilityQuery& q, bool allow_bf16_out);
 bool AcceptsProduct(const execution::CapabilityQuery& q);
 bool AffineGroupedPipeFeatures(const execution::OperandFormat& w, std::uint32_t features);
+bool AffineDensePipeFeatures(const execution::OperandFormat& w, std::uint32_t features);
 // kDequantGemm: the GEMM's output is the plain sum, so only split NVFP4
 // (NB-Bolt-74B-SPEED, which folds per-row tensor_scale during BF16 dequant)
 // permits tensor-scaled weights; GGML NVFP4 and other decoders keep the tiles.
@@ -365,7 +366,7 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
            !w.params.f16_activations && (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
   };
   const bool is_bf16_pipe =
-      AffineGroupedPipeFeatures(*gate, q.features) && AffineGroupedPipeFeatures(*up, q.features);
+      AffineDensePipeFeatures(*gate, q.features) && AffineDensePipeFeatures(*up, q.features);
   const bool is_f16_zp_pipe = q.rows >= 64 && gate->layout == up->layout &&
                               f16_zp_pipe(*gate) && f16_zp_pipe(*up);
   const bool is_nvfp4_pipe =
@@ -893,7 +894,7 @@ bool AcceptsVector(const execution::CapabilityQuery& q) {
   const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
   if (bf16_x || bf16_y) {
     if (!bf16_x || q.op != ir::Primitive(ir::Op::kMatMul) || !w ||
-        !AffineGroupedPipeFeatures(*w, q.features) || (w->params.group != 32 && w->params.group != 64) ||
+        !AffineDensePipeFeatures(*w, q.features) || (w->params.group != 32 && w->params.group != 64) ||
         w->params.scale != format::AffineScale::kBF16 || q.rows < 1 || q.rows > 4 ||
         (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows)) {
       return false;
@@ -1222,9 +1223,12 @@ bool AcceptsRows(const execution::CapabilityQuery& q) {
 bool AffineGroupedPipeFeatures(const execution::OperandFormat& w, std::uint32_t features) {
   return (features & execution::kBf16Mma) != 0U && w.encoding == Encoding::kAffine &&
          w.layout == Layout::kSplit && !w.params.f16_activations && !w.params.zero_point &&
-         w.params.bits == 4 &&
+         (w.params.bits == 4 || w.params.bits == 5 || w.params.bits == 6 || w.params.bits == 8) &&
          (w.params.group == 32 || (w.params.group >= 64 && (w.params.group % 64) == 0)) &&
          (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
+}
+bool AffineDensePipeFeatures(const execution::OperandFormat& w, std::uint32_t features) {
+  return w.params.bits == 4 && AffineGroupedPipeFeatures(w, features);
 }
 bool Nvfp4GroupedPipeFeatures(const execution::OperandFormat& w, std::uint32_t features) {
   return (features & execution::kBf16Mma) != 0U && w.encoding == Encoding::kNvfp4 &&

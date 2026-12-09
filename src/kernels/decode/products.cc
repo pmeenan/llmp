@@ -2491,7 +2491,7 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
     use = DecoderId::kAffineSplit;
   }
   if (*id == DecoderId::kAffineSplit && !bf16_in && a.tile_rows == 64 && a.rows == 0 &&
-      PipeTaken(a.tile_form, true, AffineDeviceArch() == 121) && AffineDensePipeFits(a.w) &&
+      PipeTaken(a.tile_form, true, AffineDeviceArch() == 121) && AffineGroupedPipeFits(a.w) &&
       p.x_rows > 0 && p.x != nullptr && Aligned(p.x, 16) && (p.x_stride % 4U) == 0U &&
       p.x_stride >= k) {
     const std::uint64_t x_bf16_bytes = p.x_rows * k * 2U;
@@ -2699,8 +2699,9 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
     }
   }
   if (*id == DecoderId::kAffineSplit && !bf16_in && a.tile_rows == 64 && a.rows == 0 &&
-      a.glu == 0 && AffineDensePipeFits(a.w) && p.x_rows > 0 && p.x != nullptr &&
-      Aligned(p.x, 16) && (p.x_stride % 4U) == 0U && p.x_stride >= k) {
+      a.glu == 0 && AffineGroupedPipeFits(a.w) && AffineGroupedPipeFits(a.w2) &&
+      a.w2.bits == a.w.bits && p.x_rows > 0 && p.x != nullptr && Aligned(p.x, 16) &&
+      (p.x_stride % 4U) == 0U && p.x_stride >= k) {
     const std::uint64_t x_bf16_bytes = p.x_rows * k * 2U;
     const void* y_span = bf16_out ? p.y_bf16 : static_cast<const void*>(p.y);
     const std::uint64_t y_span_bytes =
@@ -2851,7 +2852,7 @@ Status RunGroupedCombine(const GroupedProduct& p, Stream stream) {
       a.prepared_bytes = p.scratch_bytes;
     }
   }
-  if (is_affine && !bf16_in && AffineDensePipeFits(a.w) && p.x_rows > 0 && p.x != nullptr &&
+  if (is_affine && !bf16_in && AffineGroupedPipeFits(a.w) && p.x_rows > 0 && p.x != nullptr &&
       Aligned(p.x, 16) && (p.x_stride % 4U) == 0U && p.x_stride >= k) {
     const std::uint64_t x_bf16_bytes = p.x_rows * k * 2U;
     const std::uint64_t y_span_bytes = RowSpanBytes(p.y_rows, p.y_stride, p.outputs, 4U);
