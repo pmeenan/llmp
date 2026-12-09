@@ -54,7 +54,7 @@ void Run(std::uint32_t rows, std::uint32_t blocks) {
   const auto query_bytes = static_cast<std::uint64_t>(rows * d * heads * 4);
   const auto key_offset = align(query_bytes);
   const auto position_offset = key_offset + align(blocks * d * 2);
-  const auto block_pos_offset = position_offset + align(rows * 4 * 4);
+  const auto block_pos_offset = position_offset + align(rows * 4);
   const auto raw_offset = block_pos_offset + align(blocks * 4 * 4);
   const auto norm_offset = raw_offset + align(d * ratio * 4);
   const auto marker_offset = norm_offset + align(d * 4);
@@ -65,7 +65,7 @@ void Run(std::uint32_t rows, std::uint32_t blocks) {
   void* allocation = nullptr;
   Check(cudaMalloc(&allocation, fixture_bytes));
   Check(cudaMemset(allocation, 0, fixture_bytes));
-  const std::vector<std::int32_t> positions(rows * 4,
+  const std::vector<std::int32_t> positions(rows,
                                             static_cast<std::int32_t>(blocks * ratio - 1));
   Check(cudaMemcpy(static_cast<char*>(allocation) + position_offset, positions.data(),
                    positions.size() * 4, cudaMemcpyHostToDevice));
@@ -82,7 +82,7 @@ void Run(std::uint32_t rows, std::uint32_t blocks) {
   const auto address = reinterpret_cast<std::uintptr_t>(allocation);
   auto* query = ggml_new_tensor_3d(arena.context(), GGML_TYPE_F32, d, heads, rows);
   auto* keys = ggml_new_tensor_2d(arena.context(), GGML_TYPE_BF16, d, blocks);
-  auto* pos = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, rows * 4);
+  auto* pos = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, rows);
   auto* block_pos = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I32, blocks * 4);
   auto* raw = ggml_new_tensor_2d(arena.context(), GGML_TYPE_F32, d, ratio);
   auto* norm = ggml_new_tensor_1d(arena.context(), GGML_TYPE_F32, d);
