@@ -1,0 +1,986 @@
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+@@ -4,15 +4,20 @@
+ 
+ #pragma once
+ 
+-// Non-cooperative, PDL-enabled 128-column decode GEMV kernel for K = 8 (8 bpw)
+-// single and sibling projections (M == 1, size_k <= 16384):
++// Non-cooperative, PDL-enabled 128-column decode GEMV kernel for K = 6 and K = 8
++// single, multi, and sibling projections (M = 1..8, M * size_k * 2 <= 32 KiB):
+ //
+ // - Each CTA owns one full 128-column Hadamard block (WN = 4 warps x 2 tiles x
+ //   16 cols = 128 cols; WKK = 2 warps along K -> 256 threads/CTA).
+-// - Zero SMEM weight staging: K = 8 (dq8_8bits) reads u0 = ptr[(2*lane+63)&63],
+-//   u1 = ptr[2*lane], u2 = ptr[2*lane+1]. Each lane issues one coalesced 64-bit
++// - K = 8 (zero SMEM weight staging): each lane issues one coalesced 64-bit
+ //   evict-first load (uint2 = {u1, u2}) and obtains u0 via a 1-instruction warp
+ //   shuffle from lane (lane + 31) & 31.
++// - K = 6 (3 KiB warp-private SMEM staging): 2 adjacent 16x16 tiles = 96 uint32
++//   = exactly 3 coalesced 32-bit loads per lane (0 idle lanes), decoded via
++//   hoisted DqLaneMeta<6>.
++// - M = 1..8 executes a single m16n8k16 MMA per 16x16 weight tile with 1x weight
++//   load across all M tokens (rows 0..M-1 live in lane >> 2, matching the native
++//   MMA operand layout with zero extra instructions or registers).
+ // - PDL-enabled (SM90+): prefetches initial weight cache lines via
+ //   prefetch.global.L2 before cudaGridDependencySynchronize() (zero LDG before
+ //   ACQBULK, RE-069 clean), rotates A into CTA-local sh_A (zero A_had DRAM
+@@ -20,10 +25,10 @@
+ //   register had128 + svh epilogue.
+ // - Up to 4 siblings passed by value in Gemv128PdlArgs (zero
+ //   PrepareSiblingTablesKernel launches).
+-// - Dynamic split-K (ksplit >= 1): ksplit == 1 applies had128 + svh in Warp 0
+-//   registers with zero DRAM partials or atomics; ksplit > 1 uses deterministic
+-//   arrive_last ordering in locks_ and zeroes all used lock/partial slots
+-//   before exit (preserving the launch_contract.h zero-locks invariant).
++// - Dynamic split-K (ksplit >= 1): ksplit == 1 applies had128 + svh in parallel
++//   across warps 0..M-1 with zero DRAM partials or atomics; ksplit > 1 uses
++//   deterministic arrive_last ordering in locks_ and zeroes all used lock/partial
++//   slots before exit (preserving the launch_contract.h zero-locks invariant).
+ 
+ #include <cuda_fp16.h>
+ #include <cstdint>
+@@ -44,6 +49,16 @@
+ constexpr int kThreads = kWk * 32;  // 256
+ constexpr float kRScale = 0.088388347648f;  // 1/sqrt(128)
+ 
++template <int bits>
++struct StageSmem {
++    uint32_t dummy[1];
++};
++
++template <>
++struct StageSmem<6> {
++    uint32_t data[kWk][96];  // 8 warps x 96 uint32 (2 tiles x 48 words) = 3 KiB
++};
++
+ template <int cb>
+ __device__ __forceinline__ void dq8_regs_8bits(uint32_t u0, uint32_t u1, uint32_t u2,
+                                                FragB& f0, FragB& f1)
+@@ -110,10 +125,13 @@
+     *reinterpret_cast<uint2*>(p) = u;
+ }
+ 
+-template <int cb, bool c_fp32>
++template <int bits, int cb, bool c_fp32, bool multi_row>
+ __global__ __launch_bounds__(kThreads, 2)
+ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+ {
++    static_assert(bits == 8 || bits == 6, "exl3_gemv_128_pdl_kernel supports K = 6 and K = 8");
++    constexpr int kMaxM = multi_row ? 8 : 1;
++
+     const int ks = blockIdx.x % p.ksplit;
+     const int global_group = blockIdx.x / p.ksplit;
+ 
+@@ -147,24 +165,47 @@
+     const int myn = max(0, min(chunk, k_end - ks0));
+ 
+     const int ntiles = sib_n >> 4;
+-    const size_t slice_stride2 = (size_t)ntiles * 32;  // 64 uint32 = 32 uint2 per 16x16 tile
+-    const uint2* bp = reinterpret_cast<const uint2*>(sib_trellis)
+-                    + (size_t)ks0 * slice_stride2
+-                    + (size_t)(group * 8 + wn * kWnt) * 32
+-                    + lane;
++    const size_t slice_stride2 = (size_t)ntiles * 32;   // K = 8: 32 uint2 per 16x16 tile
++    const size_t slice_stride32 = (size_t)ntiles * 48;  // K = 6: 48 uint32 per 16x16 tile
++    const uint2* bp2 = reinterpret_cast<const uint2*>(sib_trellis)
++                     + (size_t)ks0 * slice_stride2
++                     + (size_t)(group * 8 + wn * kWnt) * 32
++                     + lane;
++    const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(sib_trellis)
++                         + (size_t)ks0 * slice_stride32
++                         + (size_t)(group * 8 + wn * kWnt) * 48
++                         + lane;
+ 
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
+     // Prefetch initial weight cache lines (CCTL, not LDG -> 0 PDL violations) while predecessor finishes.
+-    if ((lane & 15) == 0)
++    if constexpr (bits == 8)
+     {
+-        #pragma unroll
+-        for (int d = 0; d < kPf; ++d)
++        if ((lane & 15) == 0)
+         {
+-            if (d < myn)
++            #pragma unroll
++            for (int d = 0; d < kPf; ++d)
++            {
++                if (d < myn)
++                {
++                    const uint2* p0 = bp2 + (size_t)d * slice_stride2;
++                    asm volatile("prefetch.global.L2 [%0];" : : "l"(p0));
++                    asm volatile("prefetch.global.L2 [%0];" : : "l"(p0 + 32));
++                }
++            }
++        }
++    }
++    else
++    {
++        if (lane < 3)
++        {
++            #pragma unroll
++            for (int d = 0; d < kPf; ++d)
+             {
+-                const uint2* p0 = bp + (size_t)d * slice_stride2;
+-                asm volatile("prefetch.global.L2 [%0];" : : "l"(p0));
+-                asm volatile("prefetch.global.L2 [%0];" : : "l"(p0 + 32));
++                if (d < myn)
++                {
++                    const uint32_t* p0 = bp32 + (size_t)d * slice_stride32;
++                    asm volatile("prefetch.global.L2 [%0];" : : "l"(p0 + lane * 32));
++                }
+             }
+         }
+     }
+@@ -174,21 +215,43 @@
+ 
+     extern __shared__ uint32_t smem_dyn[];
+     half* sh_A = reinterpret_cast<half*>(smem_dyn);
+-    __shared__ float sh_red[kWkk][128];
++    __shared__ StageSmem<bits> sh_stage_box;
++    __shared__ int sh_is_last;
+ 
+-    // Rotate A with suh[sib] into CTA-local sh_A (zero A_had DRAM traffic).
++    const int m_rows = multi_row ? p.size_m : 1;
++
++    // Rotate A[0..m_rows-1] with suh[sib] into CTA-local sh_A (zero A_had DRAM traffic).
+     {
+         const half* x_ptr = reinterpret_cast<const half*>(p.x);
+         const half* suh_ptr = reinterpret_cast<const half*>(sib_suh);
+         const int chunks = p.size_k >> 7;
+-        for (int c = warp; c < chunks; c += kWk)
++        if constexpr (multi_row)
+         {
+-            const int col = c * 128 + lane * 4;
+-            float v0, v1, v2, v3;
+-            load_h4(x_ptr + col, v0, v1, v2, v3);
+-            scale_h4(suh_ptr + col, v0, v1, v2, v3);
+-            had128(v0, v1, v2, v3, lane);
+-            store_h4(sh_A + col, v0, v1, v2, v3);
++            const int total_chunks = m_rows * chunks;
++            for (int idx = warp; idx < total_chunks; idx += kWk)
++            {
++                const int m = idx / chunks;
++                const int c = idx % chunks;
++                const int col = c * 128 + lane * 4;
++                const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(p.size_k);
++                float v0, v1, v2, v3;
++                load_h4(x_ptr + row_off + col, v0, v1, v2, v3);
++                scale_h4(suh_ptr + col, v0, v1, v2, v3);
++                had128(v0, v1, v2, v3, lane);
++                store_h4(sh_A + row_off + col, v0, v1, v2, v3);
++            }
++        }
++        else
++        {
++            for (int c = warp; c < chunks; c += kWk)
++            {
++                const int col = c * 128 + lane * 4;
++                float v0, v1, v2, v3;
++                load_h4(x_ptr + col, v0, v1, v2, v3);
++                scale_h4(suh_ptr + col, v0, v1, v2, v3);
++                had128(v0, v1, v2, v3, lane);
++                store_h4(sh_A + col, v0, v1, v2, v3);
++            }
+         }
+     }
+     __syncthreads();
+@@ -198,94 +261,188 @@
+     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(l2_evict_policy));
+ #endif
+ 
+-    auto ld_b2 = [&](int i, int t) -> uint2
+-    {
+-        const uint2* ptr = bp + (size_t)i * slice_stride2 + t * 32;
+-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
+-        uint2 v;
+-        asm volatile("ld.global.cs.L2::cache_hint.v2.b32 {%0, %1}, [%2], %3;\n"
+-                     : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(l2_evict_policy));
+-        return v;
+-#else
+-        return __ldcs(ptr);
+-#endif
+-    };
+-
+-    uint2 pf[kPf][kWnt];
+-    #pragma unroll
+-    for (int d = 0; d < kPf; ++d)
+-        if (d < myn)
+-            #pragma unroll
+-            for (int t = 0; t < kWnt; ++t)
+-                pf[d][t] = ld_b2(d, t);
+-
+     const half2* sh_A2 = reinterpret_cast<const half2*>(sh_A);
+     const half2 hzero = __half2half2(__ushort_as_half(0));
+-    const bool r0_ok = lane < 4;
+-    const int prev_lane = (lane + 31) & 31;
++    const int r0 = multi_row ? (lane >> 2) : 0;
++    const bool r0_ok = multi_row ? (r0 < m_rows) : (lane < 4);
++    const size_t a_row0 = multi_row ? static_cast<size_t>(r0) * static_cast<size_t>(p.size_k >> 1) : 0;
+ 
+     FragC_h ch[kWnt][2] = {};
+     float2 acc0[kWnt][2] = {};
+ 
+-    for (int ib = 0; ib < myn; ib += kPf)
++    if constexpr (bits == 8)
+     {
++        auto ld_b2 = [&](int i, int t) -> uint2
++        {
++            const uint2* ptr = bp2 + (size_t)i * slice_stride2 + t * 32;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
++            uint2 v;
++            asm volatile("ld.global.cs.L2::cache_hint.v2.b32 {%0, %1}, [%2], %3;\n"
++                         : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(l2_evict_policy));
++            return v;
++#else
++            return __ldcs(ptr);
++#endif
++        };
++
++        uint2 pf[kPf][kWnt];
+         #pragma unroll
+         for (int d = 0; d < kPf; ++d)
+-        {
+-            const int i = ib + d;
+-            if (i >= myn) break;
++            if (d < myn)
++                #pragma unroll
++                for (int t = 0; t < kWnt; ++t)
++                    pf[d][t] = ld_b2(d, t);
+ 
+-            uint2 bw[kWnt];
+-            #pragma unroll
+-            for (int t = 0; t < kWnt; ++t)
+-                bw[t] = pf[d][t];
++        const int prev_lane = (lane + 31) & 31;
+ 
+-            if (i + kPf < myn)
++        for (int ib = 0; ib < myn; ib += kPf)
++        {
++            #pragma unroll
++            for (int d = 0; d < kPf; ++d)
+             {
++                const int i = ib + d;
++                if (i >= myn) break;
++
++                uint2 bw[kWnt];
++                #pragma unroll
++                for (int t = 0; t < kWnt; ++t)
++                    bw[t] = pf[d][t];
++
++                if (i + kPf < myn)
++                {
++                    #pragma unroll
++                    for (int t = 0; t < kWnt; ++t)
++                        pf[d][t] = ld_b2(i + kPf, t);
++                }
++
++                const size_t a_col = a_row0 + static_cast<size_t>((ks0 + i) * 8 + (lane & 3));
++                FragB a01, a23;
++                a01[0] = r0_ok ? sh_A2[a_col] : hzero;
++                a23[0] = r0_ok ? sh_A2[a_col + 4] : hzero;
++                a01[1] = hzero;
++                a23[1] = hzero;
++
+                 #pragma unroll
+                 for (int t = 0; t < kWnt; ++t)
+-                    pf[d][t] = ld_b2(i + kPf, t);
++                {
++                    const uint32_t u1 = bw[t].x;
++                    const uint32_t u2 = bw[t].y;
++                    const uint32_t u0 = __shfl_sync(0xffffffffu, u2, prev_lane);
++                    FragB f0, f1;
++                    dq8_regs_8bits<cb>(u0, u1, u2, f0, f1);
++                    exl3_gemv_ns::mma_ab_h(a01, a23, f0, ch[t][0]);
++                    exl3_gemv_ns::mma_ab_h(a01, a23, f1, ch[t][1]);
++                }
++
++                if ((d + 1) % kFold == 0 || i + 1 == myn)
++                {
++                    #pragma unroll
++                    for (int t = 0; t < kWnt; ++t)
++                        #pragma unroll
++                        for (int f = 0; f < 2; ++f)
++                        {
++                            acc0[t][f].x += __low2float(ch[t][f][0]);
++                            acc0[t][f].y += __high2float(ch[t][f][0]);
++                            ch[t][f][0] = hzero;
++                        }
++                }
+             }
++        }
++    }
++    else  // bits == 6
++    {
++        auto ld_b32 = [&](int i, int l) -> uint32_t
++        {
++            const uint32_t* ptr = bp32 + (size_t)i * slice_stride32 + l * 32;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
++            uint32_t v;
++            asm volatile("ld.global.cs.L2::cache_hint.b32 %0, [%1], %2;\n"
++                         : "=r"(v) : "l"(ptr), "l"(l2_evict_policy));
++            return v;
++#else
++            return __ldcs(ptr);
++#endif
++        };
+ 
+-            const int a_col = (ks0 + i) * 8 + (lane & 3);
+-            FragB a01, a23;
+-            a01[0] = r0_ok ? sh_A2[a_col] : hzero;
+-            a23[0] = r0_ok ? sh_A2[a_col + 4] : hzero;
+-            a01[1] = hzero;
+-            a23[1] = hzero;
++        uint32_t pf[kPf][3];
++        #pragma unroll
++        for (int d = 0; d < kPf; ++d)
++            if (d < myn)
++                #pragma unroll
++                for (int l = 0; l < 3; ++l)
++                    pf[d][l] = ld_b32(d, l);
++
++        const DqLaneMeta<6, false> dq_meta(lane);
++        uint32_t* stage = sh_stage_box.data[warp];
+ 
++        for (int ib = 0; ib < myn; ib += kPf)
++        {
+             #pragma unroll
+-            for (int t = 0; t < kWnt; ++t)
++            for (int d = 0; d < kPf; ++d)
+             {
+-                const uint32_t u1 = bw[t].x;
+-                const uint32_t u2 = bw[t].y;
+-                const uint32_t u0 = __shfl_sync(0xffffffffu, u2, prev_lane);
+-                FragB f0, f1;
+-                dq8_regs_8bits<cb>(u0, u1, u2, f0, f1);
+-                exl3_gemv_ns::mma_ab_h(a01, a23, f0, ch[t][0]);
+-                exl3_gemv_ns::mma_ab_h(a01, a23, f1, ch[t][1]);
+-            }
++                const int i = ib + d;
++                if (i >= myn) break;
++
++                uint32_t bw[3];
++                #pragma unroll
++                for (int l = 0; l < 3; ++l)
++                    bw[l] = pf[d][l];
++
++                if (i + kPf < myn)
++                {
++                    #pragma unroll
++                    for (int l = 0; l < 3; ++l)
++                        pf[d][l] = ld_b32(i + kPf, l);
++                }
++
++                __syncwarp();
++                stage[lane] = bw[0];
++                stage[lane + 32] = bw[1];
++                stage[lane + 64] = bw[2];
++                __syncwarp();
++
++                const size_t a_col = a_row0 + static_cast<size_t>((ks0 + i) * 8 + (lane & 3));
++                FragB a01, a23;
++                a01[0] = r0_ok ? sh_A2[a_col] : hzero;
++                a23[0] = r0_ok ? sh_A2[a_col + 4] : hzero;
++                a01[1] = hzero;
++                a23[1] = hzero;
+ 
+-            if ((d + 1) % kFold == 0 || i + 1 == myn)
+-            {
+                 #pragma unroll
+                 for (int t = 0; t < kWnt; ++t)
++                {
++                    FragB f0, f1;
++                    dq_dispatch_pre<6, cb, false>(stage + t * 48, dq_meta, f0, f1);
++                    exl3_gemv_ns::mma_ab_h(a01, a23, f0, ch[t][0]);
++                    exl3_gemv_ns::mma_ab_h(a01, a23, f1, ch[t][1]);
++                }
++
++                if ((d + 1) % kFold == 0 || i + 1 == myn)
++                {
+                     #pragma unroll
+-                    for (int f = 0; f < 2; ++f)
+-                    {
+-                        acc0[t][f].x += __low2float(ch[t][f][0]);
+-                        acc0[t][f].y += __high2float(ch[t][f][0]);
+-                        ch[t][f][0] = hzero;
+-                    }
++                    for (int t = 0; t < kWnt; ++t)
++                        #pragma unroll
++                        for (int f = 0; f < 2; ++f)
++                        {
++                            acc0[t][f].x += __low2float(ch[t][f][0]);
++                            acc0[t][f].y += __high2float(ch[t][f][0]);
++                            ch[t][f][0] = hzero;
++                        }
++                }
+             }
+         }
+     }
+ 
+-    // Store row-0 accumulators to sh_red[wk][128].
++    // sh_A is dead after the K-loop; alias sh_red onto smem_dyn to save 8 KiB SMEM
++    // for multi_row (sustaining 2 CTAs/SM on 100 KiB SMEM GPUs up to M*K*2 = 32 KiB).
++    __syncthreads();
++    float* sh_red = reinterpret_cast<float*>(smem_dyn);
++
++    // Store per-row accumulators to sh_red[(wk * m_rows + r0) * 128 + col].
+     if (r0_ok)
+     {
+         const int c0 = 2 * (lane & 3);
+-        float* red = &sh_red[wk][wn * 32];
++        float* red = sh_red + (wk * m_rows + r0) * 128 + wn * 32;
+         #pragma unroll
+         for (int t = 0; t < kWnt; ++t)
+             #pragma unroll
+@@ -302,55 +459,129 @@
+     cudaTriggerProgrammaticLaunchCompletion();
+ #endif
+ 
+-    if (warp == 0)
++    if constexpr (!multi_row)
++    {
++        if (warp == 0)
++        {
++            const int c4 = lane * 4;
++            float v0 = sh_red[c4 + 0] + sh_red[128 + c4 + 0];
++            float v1 = sh_red[c4 + 1] + sh_red[128 + c4 + 1];
++            float v2 = sh_red[c4 + 2] + sh_red[128 + c4 + 2];
++            float v3 = sh_red[c4 + 3] + sh_red[128 + c4 + 3];
++
++            if (p.ksplit > 1)
++            {
++                const size_t ctr_bytes = (((size_t)p.total_groups * 4u) + 255u) & ~size_t(255);
++                int* counters = reinterpret_cast<int*>(p.locks);
++                float4* partials = reinterpret_cast<float4*>(reinterpret_cast<char*>(p.locks) + ctr_bytes);
++                partials[((size_t)ks * p.total_groups + global_group) * 32 + lane] =
++                    make_float4(v0, v1, v2, v3);
++                __threadfence();
++                int is_last = 0;
++                if (lane == 0) is_last = (atomicAdd(counters + global_group, 1) == p.ksplit - 1);
++                is_last = __shfl_sync(0xffffffffu, is_last, 0);
++                if (!is_last) return;
++                __threadfence();
++
++                v0 = v1 = v2 = v3 = 0.0f;
++                for (int q = 0; q < p.ksplit; ++q)
++                {
++                    float4* pp = partials + ((size_t)q * p.total_groups + global_group) * 32 + lane;
++                    const float4 t = __ldcg(pp);
++                    v0 += t.x;
++                    v1 += t.y;
++                    v2 += t.z;
++                    v3 += t.w;
++                    // Restore locks_ partial slot to zero for launch_contract.h compliance.
++                    *pp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++                }
++                if (lane == 0) counters[global_group] = 0;
++            }
++
++            const int out_col = group * 128 + c4;
++            had128(v0, v1, v2, v3, lane);
++            scale_h4(reinterpret_cast<const half*>(sib_svh) + out_col, v0, v1, v2, v3);
++            if constexpr (c_fp32)
++            {
++                float* dst = reinterpret_cast<float*>(sib_y) + out_col;
++                *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
++            }
++            else
++            {
++                half* dst = reinterpret_cast<half*>(sib_y) + out_col;
++                store_h4(dst, v0, v1, v2, v3);
++            }
++        }
++    }
++    else
+     {
+         const int c4 = lane * 4;
+-        float v0 = sh_red[0][c4 + 0] + sh_red[1][c4 + 0];
+-        float v1 = sh_red[0][c4 + 1] + sh_red[1][c4 + 1];
+-        float v2 = sh_red[0][c4 + 2] + sh_red[1][c4 + 2];
+-        float v3 = sh_red[0][c4 + 3] + sh_red[1][c4 + 3];
++        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
++        if (warp < m_rows)
++        {
++            const float* r0_ptr = sh_red + warp * 128 + c4;
++            const float* r1_ptr = sh_red + (m_rows + warp) * 128 + c4;
++            v0 = r0_ptr[0] + r1_ptr[0];
++            v1 = r0_ptr[1] + r1_ptr[1];
++            v2 = r0_ptr[2] + r1_ptr[2];
++            v3 = r0_ptr[3] + r1_ptr[3];
++        }
+ 
+         if (p.ksplit > 1)
+         {
+             const size_t ctr_bytes = (((size_t)p.total_groups * 4u) + 255u) & ~size_t(255);
+             int* counters = reinterpret_cast<int*>(p.locks);
+             float4* partials = reinterpret_cast<float4*>(reinterpret_cast<char*>(p.locks) + ctr_bytes);
+-            partials[((size_t)ks * p.total_groups + global_group) * 32 + lane] =
+-                make_float4(v0, v1, v2, v3);
++            if (warp < m_rows)
++            {
++                partials[(((size_t)ks * p.total_groups + global_group) * m_rows + warp) * 32 + lane] =
++                    make_float4(v0, v1, v2, v3);
++            }
+             __threadfence();
+-            int is_last = 0;
+-            if (lane == 0) is_last = (atomicAdd(counters + global_group, 1) == p.ksplit - 1);
+-            is_last = __shfl_sync(0xffffffffu, is_last, 0);
+-            if (!is_last) return;
++            __syncthreads();
++            if (threadIdx.x == 0)
++            {
++                sh_is_last = (atomicAdd(counters + global_group, 1) == p.ksplit - 1);
++            }
++            __syncthreads();
++            if (!sh_is_last) return;
+             __threadfence();
+ 
+-            v0 = v1 = v2 = v3 = 0.0f;
+-            for (int q = 0; q < p.ksplit; ++q)
++            if (warp < m_rows)
+             {
+-                float4* pp = partials + ((size_t)q * p.total_groups + global_group) * 32 + lane;
+-                const float4 t = __ldcg(pp);
+-                v0 += t.x;
+-                v1 += t.y;
+-                v2 += t.z;
+-                v3 += t.w;
+-                // Restore locks_ partial slot to zero for launch_contract.h compliance.
+-                *pp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++                v0 = v1 = v2 = v3 = 0.0f;
++                for (int q = 0; q < p.ksplit; ++q)
++                {
++                    float4* pp = partials +
++                        (((size_t)q * p.total_groups + global_group) * m_rows + warp) * 32 + lane;
++                    const float4 t = __ldcg(pp);
++                    v0 += t.x;
++                    v1 += t.y;
++                    v2 += t.z;
++                    v3 += t.w;
++                    // Restore locks_ partial slot to zero for launch_contract.h compliance.
++                    *pp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++                }
+             }
+-            if (lane == 0) counters[global_group] = 0;
++            if (threadIdx.x == 0) counters[global_group] = 0;
+         }
+ 
+-        const int out_col = group * 128 + c4;
+-        had128(v0, v1, v2, v3, lane);
+-        scale_h4(reinterpret_cast<const half*>(sib_svh) + out_col, v0, v1, v2, v3);
+-        if constexpr (c_fp32)
+-        {
+-            float* dst = reinterpret_cast<float*>(sib_y) + out_col;
+-            *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
+-        }
+-        else
++        if (warp < m_rows)
+         {
+-            half* dst = reinterpret_cast<half*>(sib_y) + out_col;
+-            store_h4(dst, v0, v1, v2, v3);
++            const int out_col = group * 128 + c4;
++            had128(v0, v1, v2, v3, lane);
++            scale_h4(reinterpret_cast<const half*>(sib_svh) + out_col, v0, v1, v2, v3);
++            const size_t row_off = static_cast<size_t>(warp) * static_cast<size_t>(sib_n);
++            if constexpr (c_fp32)
++            {
++                float* dst = reinterpret_cast<float*>(sib_y) + row_off + out_col;
++                *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
++            }
++            else
++            {
++                half* dst = reinterpret_cast<half*>(sib_y) + row_off + out_col;
++                store_h4(dst, v0, v1, v2, v3);
++            }
+         }
+     }
+ }
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -394,7 +394,8 @@
+     int ntiles,
+     int group,                          // block column group of tile_cols<WIDE>() columns
+     float* __restrict__ sh_red,         // [WKK][ROWS][TCOLS] (unused when WKK == 1)
+-    uint32_t* __restrict__ sh_stage     // [CTA_WK][STAGE_WORDS], staged widths only
++    uint32_t* __restrict__ sh_stage,    // [CTA_WK][STAGE_WORDS], staged widths only
++    float* sh_dst = nullptr             // non-null when TO_SMEM writes to SMEM instead of global C
+ )
+ {
+     constexpr bool REG = HALF ? false : tile_reg<bits>();
+@@ -577,7 +578,8 @@
+         {
+             const int c0 = 2 * (lane & 3);
+             const int base_col = group * TCOLS + wn * COLS;
+-            const size_t row_off = TO_SMEM ? (size_t) r0 * TCOLS : (size_t) rows[r0] * c_stride;
++            const bool to_smem_now = TO_SMEM && (sh_dst != nullptr);
++            const size_t row_off = to_smem_now ? (size_t) r0 * TCOLS : (size_t) rows[r0] * c_stride;
+             #pragma unroll
+             for (int t = 0; t < WNT; ++t)
+                 #pragma unroll
+@@ -586,8 +588,21 @@
+                     const int col = t * 16 + f * 8 + c0;
+                     if constexpr (TO_SMEM)
+                     {
+-                        ((float*) C)[row_off + wn * COLS + col + 0] = acc0[t][f].x;
+-                        ((float*) C)[row_off + wn * COLS + col + 1] = acc0[t][f].y;
++                        if (sh_dst != nullptr)
++                        {
++                            sh_dst[row_off + wn * COLS + col + 0] = acc0[t][f].x;
++                            sh_dst[row_off + wn * COLS + col + 1] = acc0[t][f].y;
++                        }
++                        else if (c_f32)
++                        {
++                            ((float*) C)[row_off + base_col + col + 0] = acc0[t][f].x;
++                            ((float*) C)[row_off + base_col + col + 1] = acc0[t][f].y;
++                        }
++                        else
++                        {
++                            ((half*) C)[row_off + base_col + col + 0] = __float2half_rn(acc0[t][f].x);
++                            ((half*) C)[row_off + base_col + col + 1] = __float2half_rn(acc0[t][f].y);
++                        }
+                     }
+                     else if (c_f32)
+                     {
+@@ -630,7 +645,16 @@
+                 sum += sh_red[(j * ROWS + r) * TCOLS + c];
+             if constexpr (TO_SMEM)
+             {
+-                ((float*) C)[r * TCOLS + c] = sum;
++                if (sh_dst != nullptr)
++                {
++                    sh_dst[r * TCOLS + c] = sum;
++                }
++                else
++                {
++                    const size_t idx = (size_t) rows[r] * c_stride + group * TCOLS + c;
++                    if (c_f32) ((float*) C)[idx] = sum;
++                    else       ((half*) C)[idx] = __float2half_rn(sum);
++                }
+             }
+             else
+             {
+@@ -821,12 +845,14 @@
+         if (p.fused_gu)
+         {
+             const int item = blockIdx.x;
+-            const int run_idx = item / ng;
+-            const int group = item % ng;
++            const int ks = item % p.ksplit_a;
++            const int rem = item / p.ksplit_a;
++            const int run_idx = rem / ng;
++            const int group = rem % ng;
+             int nrows = 0;
+             if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
+             {
+-                if (!p.a_global && run_idx < p.bsz * p.topk && run_idx % p.topk == 0)
++                if (!p.a_global && ks == 0 && run_idx < p.bsz * p.topk && run_idx % p.topk == 0)
+                 {
+                     const int row = run_idx / p.topk;
+                     if (token_active_slots(p, row) == 0)
+@@ -840,8 +866,14 @@
+             }
+             const int local = slot_info(p, sh_rows[0]).local;
+             const int kslices_all = p.Hi / 16;
++            const int k_begin = kslices_all * ks / p.ksplit_a;
++            const int k_end = kslices_all * (ks + 1) / p.ksplit_a;
++            const int c_begin = k_begin >> 3;
++            const int c_end = (k_end + 7) >> 3;
++            const bool ksplit_multi = p.ksplit_a > 1;
++            const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
+ 
+-            // Pass 1: gate -> sh_gate[ROWS][128]
++            // Pass 1: gate -> sh_gate[ROWS][128] (ksplit_a == 1) or p.gu_g + part (ksplit_a > 1)
+             {
+                 const half2* A2;
+                 size_t a_stride2;
+@@ -854,19 +886,21 @@
+                 {
+                     const SlotInfo si = slot_info(p, sh_rows[0]);
+                     const half* suh = (const half*) p.g_suh[local];
+-                    for (int c = warp; c < p.Hi / 128; c += WK)
++                    for (int c = c_begin + warp; c < c_end; c += WK)
+                         rotate_chunk(p, si.row, suh, c, sh_A, lane);
+                     __syncthreads();
+                     A2 = (const half2*) sh_A;
+                     a_stride2 = 0;
+                 }
+                 const uint32_t* B32 = (const uint32_t*) p.g_trellis[local];
+-                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, sh_gate, 128, true,
+-                                                      0, kslices_all, p.I / 16, group, sh_red, sh_stage);
++                void* C_g = (void*) (((char*) p.gu_g) + part);
++                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
++                                                      k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
++                                                      ksplit_multi ? nullptr : sh_gate);
+                 __syncthreads();
+             }
+ 
+-            // Pass 2: up -> sh_red[0 .. nrows * 128 - 1]
++            // Pass 2: up -> sh_red[0 .. nrows * 128 - 1] (ksplit_a == 1) or p.gu_u + part (ksplit_a > 1)
+             {
+                 const half2* A2;
+                 size_t a_stride2;
+@@ -879,33 +913,68 @@
+                 {
+                     const SlotInfo si = slot_info(p, sh_rows[0]);
+                     const half* suh = (const half*) p.u_suh[local];
+-                    for (int c = warp; c < p.Hi / 128; c += WK)
++                    for (int c = c_begin + warp; c < c_end; c += WK)
+                         rotate_chunk(p, si.row, suh, c, sh_A, lane);
+                     __syncthreads();
+                     A2 = (const half2*) sh_A;
+                     a_stride2 = 0;
+                 }
+                 const uint32_t* B32 = (const uint32_t*) p.u_trellis[local];
+-                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, sh_red, 128, true,
+-                                                      0, kslices_all, p.I / 16, group, sh_red, sh_stage);
+-                __syncthreads();
++                void* C_u = (void*) (((char*) p.gu_u) + part);
++                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
++                                                      k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
++                                                      ksplit_multi ? nullptr : sh_red);
++                if (!ksplit_multi) __syncthreads();
+             }
+ 
+-            // Parallel warp epilogue: one warp per row (nrows <= ROWS = 8 <= WK = 16), zero DRAM gu_g/gu_u, zero atomics
++            if (ksplit_multi)
++            {
++                if (!arrive_last(p.ctr_a + (size_t) sh_rows[0] * (p.I / 128) + group, p.ksplit_a, &sh_flag))
++                {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++                    cudaTriggerProgrammaticLaunchCompletion();
++#endif
++                    return;
++                }
++            }
++
++            // Parallel warp epilogue: one warp per row (nrows <= ROWS = 8 <= WK = 16)
+             if (!(p.dbg & 1) && warp < nrows)
+             {
+                 const int s = sh_rows[warp];
+                 const int col = group * 128 + lane * 4;
+                 const size_t off = (size_t) s * p.I + col;
+                 const int I_lim = p.I_logical > 0 ? p.I_logical : p.I;
+-                const float* ug = sh_red + warp * 128 + lane * 4;
+-                const float* gg = sh_gate + warp * 128 + lane * 4;
+-                float u0 = ug[0], u1 = ug[1], u2 = ug[2], u3 = ug[3];
++                float u0, u1, u2, u3;
++                float g0, g1, g2, g3;
++                if (ksplit_multi)
++                {
++                    const size_t pstride = (size_t) (p.bsz * p.topk) * p.I;
++                    auto load_sum = [&] (const void* buf, float& v0, float& v1, float& v2, float& v3)
++                    {
++                        v0 = v1 = v2 = v3 = 0.0f;
++                        for (int q = 0; q < p.ksplit_a; ++q)
++                        {
++                            float t0, t1, t2, t3;
++                            if (p.gu_f32) load_f4_cg(((const float*) buf) + q * pstride + off, t0, t1, t2, t3);
++                            else          load_h4_cg(((const half*) buf) + q * pstride + off, t0, t1, t2, t3);
++                            v0 += t0; v1 += t1; v2 += t2; v3 += t3;
++                        }
++                    };
++                    load_sum(p.gu_u, u0, u1, u2, u3);
++                    load_sum(p.gu_g, g0, g1, g2, g3);
++                }
++                else
++                {
++                    const float* ug = sh_red + warp * 128 + lane * 4;
++                    const float* gg = sh_gate + warp * 128 + lane * 4;
++                    u0 = ug[0]; u1 = ug[1]; u2 = ug[2]; u3 = ug[3];
++                    g0 = gg[0]; g1 = gg[1]; g2 = gg[2]; g3 = gg[3];
++                }
+                 had128(u0, u1, u2, u3, lane);
+                 scale_h4(((const half*) p.u_svh[local]) + col, u0, u1, u2, u3);
+                 if (p.u_bias) add_bias4_bounded((const void*) p.u_bias[local], p.bias_f32, col, I_lim, u0, u1, u2, u3);
+ 
+-                float g0 = gg[0], g1 = gg[1], g2 = gg[2], g3 = gg[3];
+                 had128(g0, g1, g2, g3, lane);
+                 scale_h4(((const half*) p.g_svh[local]) + col, g0, g1, g2, g3);
+                 if (p.g_bias) add_bias4_bounded((const void*) p.g_bias[local], p.bias_f32, col, I_lim, g0, g1, g2, g3);
+@@ -974,7 +1043,9 @@
+         // bsz 1: every run is a single slot; rotate its input into shared memory here. A zero
+         // row stride makes the tile read it whatever the slot index (which still selects the C row)
+         const SlotInfo si = slot_info(p, sh_rows[0]);
+-        for (int c = warp; c < p.Hi / 128; c += WK)
++        const int c_begin = k_begin >> 3;
++        const int c_end = (k_end + 7) >> 3;
++        for (int c = c_begin + warp; c < c_end; c += WK)
+             rotate_chunk(p, si.row, suh, c, sh_A, lane);
+         __syncthreads();
+         A2 = (const half2*) sh_A;
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -66,12 +66,13 @@
+ // (quant/exl3_gemv_kernel.cuh).
+ int GemvMaxRows();
+ 
+-// Non-cooperative, PDL-enabled 128-column K = 8 decode GEMV kernel
+-// (quant/exl3_gemv_128_pdl.cuh) for M == 1, size_k <= 16384, 1..4 siblings
++// Non-cooperative, PDL-enabled 128-column K = 6 and K = 8 decode GEMV kernel
++// (quant/exl3_gemv_128_pdl.cuh) for M = 1..8 (M * size_k * 2 <= 32768), 1..4 siblings
+ // passed by value (zero PrepareSiblingTablesKernel, zero A_had DRAM traffic).
+ struct Gemv128PdlArgs {
+   const void* x = nullptr;
+   void* locks = nullptr;
++  int size_m = 1;
+   int size_k = 0;
+   int count = 0;
+   int ksplit = 0;        // <= 0: auto-select from sms and shape; > 0: explicit
+@@ -83,9 +84,12 @@
+   int size_n[4] = {};
+   int group_offset[4] = {};
+ };
++// Configures preferred shared-memory carveout for multi-row PDL GEMV kernels
++// before any stream capture so 2 CTAs/SM fit up to M * size_k * 2 = 32 KiB.
++void Gemv128PdlPrepare();
+ // Launches exl3_gemv_128_pdl_kernel on `stream`. 0 when queued; 1 when
+-// arguments or codebook are unsupported (nothing queued); 2 on launch failure.
+-int Gemv128PdlLaunch(const Gemv128PdlArgs& args, int codebook, bool fp32, int sms,
++// arguments, rate or codebook are unsupported (nothing queued); 2 on launch failure.
++int Gemv128PdlLaunch(const Gemv128PdlArgs& args, int bits, int codebook, bool fp32, int sms,
+                      std::uint64_t lock_bytes, void* stream);
+ 
+ // The fused decode MoE of upstream's exl3_moe_coop (quant/exl3_moe_coop_kernel.cuh,
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -197,34 +197,48 @@
+ 
+ namespace {
+ 
+-const void* Gemv128PdlKernel(int codebook, bool fp32) {
++template <int bits, bool multi_row>
++const void* Gemv128PdlKernelInst(int codebook, bool fp32) {
+     using namespace exl3_gemv_128_pdl_ns;
+     if (fp32) {
+         switch (codebook) {
+-            case 0: return (const void*)exl3_gemv_128_pdl_kernel<0, true>;
+-            case 1: return (const void*)exl3_gemv_128_pdl_kernel<1, true>;
+-            case 2: return (const void*)exl3_gemv_128_pdl_kernel<2, true>;
++            case 0: return (const void*)exl3_gemv_128_pdl_kernel<bits, 0, true, multi_row>;
++            case 1: return (const void*)exl3_gemv_128_pdl_kernel<bits, 1, true, multi_row>;
++            case 2: return (const void*)exl3_gemv_128_pdl_kernel<bits, 2, true, multi_row>;
+             default: return nullptr;
+         }
+     }
+     switch (codebook) {
+-        case 0: return (const void*)exl3_gemv_128_pdl_kernel<0, false>;
+-        case 1: return (const void*)exl3_gemv_128_pdl_kernel<1, false>;
+-        case 2: return (const void*)exl3_gemv_128_pdl_kernel<2, false>;
++        case 0: return (const void*)exl3_gemv_128_pdl_kernel<bits, 0, false, multi_row>;
++        case 1: return (const void*)exl3_gemv_128_pdl_kernel<bits, 1, false, multi_row>;
++        case 2: return (const void*)exl3_gemv_128_pdl_kernel<bits, 2, false, multi_row>;
+         default: return nullptr;
+     }
+ }
+ 
+-int PickGemv128Ksplit(int total_groups, int kslices, int sms, std::uint64_t lock_bytes) {
+-    if (total_groups <= 0 || kslices <= 0 || sms <= 0) return 1;
++const void* Gemv128PdlKernel(int bits, int codebook, bool fp32, bool multi_row) {
++    if (bits == 8) {
++        return multi_row ? Gemv128PdlKernelInst<8, true>(codebook, fp32)
++                         : Gemv128PdlKernelInst<8, false>(codebook, fp32);
++    }
++    if (bits == 6) {
++        return multi_row ? Gemv128PdlKernelInst<6, true>(codebook, fp32)
++                         : Gemv128PdlKernelInst<6, false>(codebook, fp32);
++    }
++    return nullptr;
++}
++
++int PickGemv128Ksplit(int total_groups, int size_m, int kslices, int sms,
++                      std::uint64_t lock_bytes) {
++    if (total_groups <= 0 || size_m <= 0 || kslices <= 0 || sms <= 0) return 1;
+     if (total_groups >= 2 * sms) return 1;
+     const std::uint64_t ctr_bytes =
+         ((static_cast<std::uint64_t>(total_groups) * 4ULL) + 255ULL) & ~std::uint64_t(255);
++    const std::uint64_t group_partial_bytes =
++        static_cast<std::uint64_t>(total_groups) * static_cast<std::uint64_t>(size_m) * 512ULL;
+     const int max_ks_locks =
+-        lock_bytes > ctr_bytes
+-            ? static_cast<int>((lock_bytes - ctr_bytes) /
+-                               (static_cast<std::uint64_t>(total_groups) * 512ULL))
+-            : 1;
++        lock_bytes > ctr_bytes ? static_cast<int>((lock_bytes - ctr_bytes) / group_partial_bytes)
++                               : 1;
+     const int max_ks_k = std::max(1, kslices / 10);
+     const int max_ks = std::max(1, std::min(std::min(max_ks_k, max_ks_locks), 8));
+     int best_ks = 1;
+@@ -277,12 +291,33 @@
+ 
+ }  // namespace
+ 
+-int Gemv128PdlLaunch(const Gemv128PdlArgs& in_args, int codebook, bool fp32, int sms,
++void Gemv128PdlPrepare() {
++    for (const int bits : {6, 8}) {
++        for (const int cb : {0, 1, 2}) {
++            for (const bool fp32 : {false, true}) {
++                if (const void* k = Gemv128PdlKernel(bits, cb, fp32, true); k != nullptr) {
++                    (void)cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout,
++                                               cudaSharedmemCarveoutMaxShared);
++                }
++            }
++        }
++    }
++    (void)cudaGetLastError();
++}
++
++int Gemv128PdlLaunch(const Gemv128PdlArgs& in_args, int bits, int codebook, bool fp32, int sms,
+                      std::uint64_t lock_bytes, void* stream_handle) {
+-    const void* kernel = Gemv128PdlKernel(codebook, fp32);
+-    if (kernel == nullptr || in_args.x == nullptr || in_args.size_k < 128 ||
+-        in_args.size_k > 16384 || (in_args.size_k % 128) != 0 || in_args.count < 1 ||
+-        in_args.count > 4 || sms < 1) {
++    if (in_args.x == nullptr || in_args.size_m < 1 || in_args.size_m > 8 ||
++        in_args.size_k < 128 || (in_args.size_k % 128) != 0 ||
++        static_cast<std::uint64_t>(in_args.size_m) * static_cast<std::uint64_t>(in_args.size_k) *
++                2ULL >
++            32768ULL ||
++        in_args.count < 1 || in_args.count > 4 || sms < 1) {
++        return 1;
++    }
++    const bool multi_row = in_args.size_m > 1;
++    const void* kernel = Gemv128PdlKernel(bits, codebook, fp32, multi_row);
++    if (kernel == nullptr) {
+         return 1;
+     }
+     Gemv128PdlArgs p = in_args;
+@@ -298,13 +333,14 @@
+     p.total_groups = total_groups;
+     const int kslices = p.size_k / 16;
+     if (p.ksplit <= 0) {
+-        p.ksplit = PickGemv128Ksplit(total_groups, kslices, sms, lock_bytes);
++        p.ksplit = PickGemv128Ksplit(total_groups, p.size_m, kslices, sms, lock_bytes);
+     } else {
+         const std::uint64_t ctr_bytes =
+             ((static_cast<std::uint64_t>(total_groups) * 4ULL) + 255ULL) & ~std::uint64_t(255);
+         const std::uint64_t need_bytes =
+             ctr_bytes + static_cast<std::uint64_t>(p.ksplit) *
+-                            static_cast<std::uint64_t>(total_groups) * 512ULL;
++                            static_cast<std::uint64_t>(total_groups) *
++                            static_cast<std::uint64_t>(p.size_m) * 512ULL;
+         if (p.ksplit > kslices || (p.ksplit > 1 && (p.locks == nullptr || need_bytes > lock_bytes))) {
+             return 1;
+         }
+@@ -312,7 +348,10 @@
+     if (p.ksplit > 1 && p.locks == nullptr) p.ksplit = 1;
+ 
+     const unsigned grid = static_cast<unsigned>(total_groups * p.ksplit);
+-    const size_t smem = static_cast<size_t>(p.size_k) * 2u;
++    const size_t smem_a = static_cast<size_t>(p.size_m) * static_cast<size_t>(p.size_k) * 2u;
++    const size_t smem_red = static_cast<size_t>(exl3_gemv_128_pdl_ns::kWkk) *
++                            static_cast<size_t>(p.size_m) * 128u * sizeof(float);
++    const size_t smem = std::max(smem_a, smem_red);
+     const auto stream = static_cast<cudaStream_t>(stream_handle);
+     void* kargs[] = {static_cast<void*>(&p)};
+     cudaError_t err = cudaSuccess;
+--- a/llmp/llmp_exl3_moe.cu
++++ b/llmp/llmp_exl3_moe.cu
+@@ -216,7 +216,7 @@
+   const int base_a_fused = slots * (p.I / 128);
+   p.fused_gu = wide_a && p.gated && (base_a_fused > sms);
+   const int base_a = p.fused_gu ? base_a_fused : (slots * nproj * (p.I / (wide_a ? 128 : MOE_COOP_COLS)));
+-  p.ksplit_a = p.fused_gu ? 1 : PickKsplit(base_a, kslices_a, max_split, sms, 32);
++  p.ksplit_a = PickKsplit(base_a, kslices_a, max_split, sms, 32);
+   const int base_b = slots * (p.Ho / (wide_b ? 128 : MOE_COOP_COLS));
+   p.ksplit_b = PickKsplit(base_b, kslices_b, max_split, sms, short_k_b ? 10 : 32);
+   const MoeCoopKernel ka = KernelA(k_gu, codebook, p.Hi, wide_a);

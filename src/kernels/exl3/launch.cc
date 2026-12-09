@@ -70,6 +70,22 @@ std::array<void*, sizeof...(T)> Arguments(T&... values) {
   return {static_cast<void*>(&values)...};
 }
 
+// Eligibility for non-coop PDL 128-column GEMV (K = 6, 8; M = 1..8):
+// M == 1 covers all N up to sh_A <= 32 KiB; M = 2..8 is gated to narrow N
+// (<= 2048) and sh_A <= 16 KiB where eliminating cooperative grid.sync wins
+// over cooperative exl3_gemm/mgemm's 1x global A_had rotation.
+bool PdlGemv128Eligible(int m, int bits, bool half_bit, int k, int total_n) {
+  if (half_bit || (bits != 8 && bits != 6) || m < 1 || m > 8) {
+    return false;
+  }
+  const std::uint64_t sh_a_bytes =
+      static_cast<std::uint64_t>(m) * static_cast<std::uint64_t>(k) * 2ULL;
+  if (m == 1) {
+    return sh_a_bytes <= 32768ULL;
+  }
+  return sh_a_bytes <= 16384ULL && total_n <= 2048;
+}
+
 }  // namespace
 
 std::expected<void, KernelFailure> LaunchContext::ConvertInputF32(std::uint64_t source,
@@ -146,6 +162,7 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
       }
     }
   }
+  llmp_exl3::Gemv128PdlPrepare();
   {
     const std::scoped_lock lock(LockAreasMutex());
     std::vector<std::uint64_t>& areas = LockAreas();
@@ -358,7 +375,7 @@ std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,
   if (auto checked = CheckGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  if (o.m == 1 && o.weights.bits == 8 && !o.weights.half_bit && o.weights.k <= 16384) {
+  if (PdlGemv128Eligible(o.m, o.weights.bits, o.weights.half_bit, o.weights.k, o.weights.n)) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
@@ -366,6 +383,7 @@ std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,
     llmp_exl3::Gemv128PdlArgs args{};
     args.x = Pointer(o.x);
     args.locks = Pointer(locks_);
+    args.size_m = o.m;
     args.size_k = o.weights.k;
     args.count = 1;
     args.trellis[0] = Pointer(o.weights.trellis);
@@ -373,14 +391,15 @@ std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,
     args.svh[0] = Pointer(o.weights.svh);
     args.y[0] = Pointer(o.y);
     args.size_n[0] = o.weights.n;
-    const int status = llmp_exl3::Gemv128PdlLaunch(args, UpstreamCodebook(o.weights.codebook),
+    const int status = llmp_exl3::Gemv128PdlLaunch(args, o.weights.bits,
+                                                   UpstreamCodebook(o.weights.codebook),
                                                    o.output == Output::kF32, sm_count_, kLockBytes,
                                                    *stream);
     if (status == 0) {
       return End({});
     }
     if (status == 2) {
-      return End(Fault("the K=8 PDL GEMV launch failed"));
+      return End(Fault("the PDL GEMV launch failed"));
     }
   }
   const void* kernel =
@@ -462,16 +481,19 @@ std::expected<void, KernelFailure> LaunchContext::MultiGemm(const MultiLinearOpe
   if (auto checked = CheckMultiGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  if (o.m == 1 && o.first.bits == 8 && !o.first.half_bit && o.first.k <= 16384) {
+  if (PdlGemv128Eligible(o.m, o.first.bits, o.first.half_bit, o.first.k,
+                         o.first.n + o.second.n)) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
     }
-    const std::uint64_t row_bytes =
-        static_cast<std::uint64_t>(o.first.n) * static_cast<std::uint64_t>(OutputBytes(o.output));
+    const std::uint64_t matrix_bytes = static_cast<std::uint64_t>(o.m) *
+                                       static_cast<std::uint64_t>(o.first.n) *
+                                       static_cast<std::uint64_t>(OutputBytes(o.output));
     llmp_exl3::Gemv128PdlArgs args{};
     args.x = Pointer(o.x);
     args.locks = Pointer(locks_);
+    args.size_m = o.m;
     args.size_k = o.first.k;
     args.count = 2;
     args.trellis[0] = Pointer(o.first.trellis);
@@ -482,16 +504,17 @@ std::expected<void, KernelFailure> LaunchContext::MultiGemm(const MultiLinearOpe
     args.trellis[1] = Pointer(o.second.trellis);
     args.suh[1] = Pointer(o.second.suh);
     args.svh[1] = Pointer(o.second.svh);
-    args.y[1] = Pointer(o.y + row_bytes);
+    args.y[1] = Pointer(o.y + matrix_bytes);
     args.size_n[1] = o.second.n;
-    const int status = llmp_exl3::Gemv128PdlLaunch(args, UpstreamCodebook(o.first.codebook),
+    const int status = llmp_exl3::Gemv128PdlLaunch(args, o.first.bits,
+                                                   UpstreamCodebook(o.first.codebook),
                                                    o.output == Output::kF32, sm_count_, kLockBytes,
                                                    *stream);
     if (status == 0) {
       return End({});
     }
     if (status == 2) {
-      return End(Fault("the K=8 PDL multi-GEMV launch failed"));
+      return End(Fault("the PDL multi-GEMV launch failed"));
     }
   }
   const void* kernel =
@@ -561,7 +584,12 @@ std::expected<void, KernelFailure> LaunchContext::SiblingGemm(const SiblingLinea
   if (auto checked = CheckSiblingGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  if (o.m == 1 && w0.bits == 8 && !w0.half_bit && w0.k <= 16384 && o.count >= 1 && o.count <= 4) {
+  int sib_total_n = 0;
+  for (int s = 0; s < o.count; ++s) {
+    sib_total_n += o.weights[static_cast<std::size_t>(s)].n;
+  }
+  if (o.count >= 1 && o.count <= 4 &&
+      PdlGemv128Eligible(o.m, w0.bits, w0.half_bit, w0.k, sib_total_n)) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
@@ -569,6 +597,7 @@ std::expected<void, KernelFailure> LaunchContext::SiblingGemm(const SiblingLinea
     llmp_exl3::Gemv128PdlArgs args{};
     args.x = Pointer(o.x);
     args.locks = Pointer(locks_);
+    args.size_m = o.m;
     args.size_k = w0.k;
     args.count = o.count;
     for (int s = 0; s < o.count; ++s) {
@@ -579,14 +608,14 @@ std::expected<void, KernelFailure> LaunchContext::SiblingGemm(const SiblingLinea
       args.y[idx] = Pointer(o.y[idx]);
       args.size_n[idx] = o.weights[idx].n;
     }
-    const int status = llmp_exl3::Gemv128PdlLaunch(args, UpstreamCodebook(w0.codebook),
+    const int status = llmp_exl3::Gemv128PdlLaunch(args, w0.bits, UpstreamCodebook(w0.codebook),
                                                    o.output == Output::kF32, sm_count_, kLockBytes,
                                                    *stream);
     if (status == 0) {
       return End({});
     }
     if (status == 2) {
-      return End(Fault("the K=8 PDL sibling GEMV launch failed"));
+      return End(Fault("the PDL sibling GEMV launch failed"));
     }
   }
   const void* kernel = llmp_exl3::MultiGemmKernel(
