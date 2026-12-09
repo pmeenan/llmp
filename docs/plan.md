@@ -393,7 +393,7 @@ lands in shared components, patterns, or kernels (D-107). (Universal modalities,
 3D generation, and FITQ moved to M3.10 by owner direction on 2026-12-07 so M3.8
 focuses exclusively on Qwen4.)
 
-**Scope (progress as of `2026-12-08`, `HEAD 30887869` — 15 code slices landed):**
+**Scope (progress as of `2026-12-09`, `HEAD ba7746a5` — Wave 1 [15 slices] + Wave 2 [`03b885a3..ba7746a5`] landed):**
 
 - [x] **1. Core `qwen4_moe` / `qwen4_moe_text` mapping, 128-part `0 B`-VRAM PLE & Safetensors/GGUF import (`ace5971f`, `e04735e3`):**
       - Mapped `qwen4_moe` / `qwen4_moe_text` (`Qwen4MoeForConditionalGeneration`)
@@ -429,53 +429,78 @@ focuses exclusively on Qwen4.)
         bit-exact `exact_verify=true` mode remains gated to Gemma 3/4 GGUF; under
         `exact_verify=false`, plain `M=1` vs `+MTP`/`+DFlash2` `M>1` can diverge
         on near-tie logits.)*
-- [ ] **3. EXL3, MLX-4bit & ViT vision tower (`qwen4_moe_vision` / `qwen3vl_merger`):**
-      - **EXL3 (`9239f132`, `f377c83c`, `bc0cfcfe`, `30887869`) — done:**
+- [x] **3. EXL3, MLX-4bit & ViT vision tower (`qwen4_moe_vision` / `qwen3vl_merger`):**
+      - **EXL3 (`9239f132`, `f377c83c`, `bc0cfcfe`, `30887869`, `97f33fcd`, `02acbd19`) — done:**
         `turboderp/Qwen4-35B-A3B-exl3` (`2.65`/`4.17`/`6.08` bpw) with
         `exl3_ngram_trellis` 128-shard PLE (`Exl3RingRowsKernel`), standalone
-        `mtp{2,4,6}.safetensors`, and `4.17 bpw` verified end-to-end on GB10
-        (`3,339.0 tok/s` 8K prefill @ chunk=4096 / `3,942 tok/s` @ chunk=2048;
-        `59.62 tok/s` C1 decode).
-      - **MLX-4bit (`9239f132`, `04fbc48d`) — done:**
+        `mtp{2,4,6}.safetensors`, `4.17 bpw` on GB10 (`3,065` cold / `3,875–3,896`
+        warm 8K pf at default `chunk=4096` — **`1.044×` `[1.024, 1.065]`
+        QUALIFIED `faster`** vs `ExLlamaV3 v1.7.1` `3,712`; `60.34 tok/s` C1
+        `0.995×` `unresolved`; `167.7 tok/s` C4 Agg), and `2.65 bpw` on `wsl`
+        RTX 4080 Super (`sm_89`, 16 GB, `budget_gib=0`, `0 B` VRAM PLE:
+        `5,486.2 tok/s` 4K pf `+35.9%`, `96.6–98.0 tok/s` C1 `+8.7–10.2%`).
+      - **MLX-4bit (`9239f132`, `04fbc48d`, `e2b41a29`, `730b3468`) — done:**
         `unsloth/Qwen4-35B-A3B-MLX-4bit@ee9d2107` (`language_model.model.*`,
-        general `{2,3,4,5,6,8}`-bit affine decode for 5-bit `switch_mlp.down_proj`,
+        general `{4,5,6,8}`-bit `AffineGroupedPipe` + `AffineGroupedVector`/`M1`,
         128-shard affine PLE, `qwen4_moe` zero-centered norm fold, `model-mtp`)
-        verified end-to-end on GB10 (`3,606.7 tok/s` 8K prefill, `46.59 tok/s`
-        plain C1, `65.69 tok/s` 8K decode / `61.27 tok/s` C1 code `+MTP`).
-      - **ViT vision tower (`4228be55`) — partial:** wired across Safetensors,
-        GGUF `mmproj`, MLX, and EXL3 (`14/14` `vision_mapping_test`, `32/32`
-        `vision_blocks_test` on CPU); **open:** end-to-end Spark GB10 GPU golden
-        parity against an independent vision reference.
-- [x] **4. Shared lossless GB10 optimizations (default-on, D-107, `0` PDL / `0` `ARCH_GATING` violations):**
-      - `0 B`-VRAM SSD/page-cache 128-part n-gram PLE (`ace5971f`, `9239f132`);
-      - Exact FP32 2×16 block-recursive Schur-complement WY `GdnChunkedKernel`
-        (`kC=32`, `40.4 KiB` SMEM, `0 B` spills, NMSE `3.3e-11`) + 4-way
-        `QsaAttnPrefill4Kernel` (`1.33×` QSA prefill across `F16`/`FP8`/`Q8_0`)
-        + streaming `QsaSelectStreamKernel` (`ef984238`);
-      - Fused BF16 & F16 Hyper-Connection prefill/decode corridor (`HcPrepFast8`,
-        `GemvBf16Split kHcLo`, `GemvBf16HcFoldKernel`, `Bf16GemmHcFoldKernel`,
-        eliminating `HcMixBf16Kernel`/`HcLoKernel`; `5ba9a132`, `30887869`);
-      - Shared Block-FP8 MoE W8A8 TC prefill (`Fp8MmaGroupedPipeKernel`) &
-        streaming GEMV decode (`Fp8GroupedVectorKernel`, `1.71×` prefill /
-        `1.21×` decode on Official FP8; `96cc2e25`);
-      - Multi-row `M=1..8` BF16 streaming GEMV/siblings + NVFP4 MoE batch
-        crossover (`019d81be`);
-      - Shared `VerifyWidthSelector` adaptive `B=8` block-drafter verify width
-        trimming (`ecf2f050`).
-      - Full GB10 roofline and matched-reference numbers recorded in
-        [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-08-head-30887869).
-- [ ] **5. Opt-in quality-tradeoff modes (off by default, D-108/D-130) & D-142 qualification:**
+        verified end-to-end on GB10 (`4,498` cold / `4,959` warm 8K pf `+37.5%`,
+        `45.0–46.7 tok/s` plain C1, `63.0 tok/s` `+MTP` code, `103.7 tok/s` C4 Agg).
+      - **ViT vision tower (`4228be55`, `d334f38e`) — done:** wired across
+        Safetensors, GGUF `mmproj`, MLX, and EXL3 (`14/14` `vision_mapping_test`,
+        `32/32` `vision_blocks_test` on CPU); end-to-end GB10 GPU multimodal
+        parity verified against `llmp-llamacpp-reference:20261207` golden
+        reference (`shapes-a.png` + `photo-a.png`) across **GGUF (`mmproj`),
+        Official FP8, and EXL3 Trellis** (`side.ngram` media rows + multi-part
+        typed encoders + F16 `conv.spatial`).
+- [x] **4. Shared lossless GB10 & cross-GPU optimizations (default-on, D-107, `0` PDL / `0` `ARCH_GATING` violations):**
+      - **Wave 1 (`ace5971f..30887869`):** `0 B`-VRAM 128-part n-gram PLE;
+        exact FP32 2×16 Schur-complement WY `GdnChunkedKernel` + 4-way
+        `QsaAttnPrefill4Kernel` + `QsaSelectStreamKernel` (`ef984238`);
+        fused BF16/F16 Hyper-Connection corridor (`5ba9a132`, `30887869`);
+        Block-FP8 MoE W8A8 TC prefill & streaming GEMV decode (`96cc2e25`);
+        `M=1..8` BF16 streaming GEMV/siblings + NVFP4 batch crossover
+        (`019d81be`); shared `VerifyWidthSelector` (`ecf2f050`).
+      - **Wave 2 (`03b885a3..ba7746a5`):** overlapped paged-PLE prefetch +
+        discrete-GPU `StartupBudgetCap` (`03b885a3`); L2-resident HC corridor
+        strip-mining + 8-wide `MoeCombineSortedHcPrepFast8` (`52a7eca6`,
+        `e2211b60`, `d52ce415`); Block-FP8 MoE 2-CTA/SM pipelining + sorted
+        inline-quant corridor + `bf16_moe_down` (`a51d2214`, `cb3a5e64`);
+        EXL3 L2 sub-chunking, descending `order`, F16 scratch & high-bit decode
+        tuning (`97f33fcd`, `02acbd19`); GDN chunked SMEM staging (`1.16×`) +
+        capability-gated 2-CTA cluster split (`608eb073`); NVFP4 `BM=64` fused
+        GLU+quant with CUTLASS-swizzled scales + L2 gate (`d230aea0`); MLX
+        `{4,5,6,8}`-bit `AffineGroupedPipe` + `AffineGroupedVector`/`M1`
+        (`e2b41a29`, `730b3468`); mixed-quant `hc_attn` fusion (`-339 ms`) +
+        `Q80Int8MmaKernel` tuning + `kPreparedI16ProductGlu` (`ba7746a5`).
+      - **Verification (`ba7746a5`):** `spark-b` `-LE 'models|timing'` (`5,855`
+        passed, `0` failed, `5` verified skips), `tools/pdl_audit.py` on
+        `llmp-runtime` (`14,530` functions, `0` violations),
+        `tools/llmp_boundaries.py` (`1,001` files, `0` problems); `wsl` `sm_89`
+        `AffineGrouped` `8/8 PASS` and `fp8_moe_gpu_test` `8/9 PASS` (1 Ada
+        13–14b FP8 MMA accumulator tolerance note: `rel_rms 0.0019–0.0034` vs
+        `0.0015`). Full GB10 & `sm_89` numbers recorded in
+        [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-09-head-ba7746a5).
+- [ ] **5. Opt-in quality-tradeoff modes (off by default, D-108/D-130), remaining follow-ups & D-142 qualification:**
       - `fp8` and `q8_0` QSA KV modes supported across the new QSA prefill/decode
         kernels (`ef984238`); **open:** `nvfp4` QSA KV cache mode (`7.1 GiB` for
         1M ctx).
-      - Matched GB10 reference baselines (`Ferrite-Qwen4 v6`, `Mia TensorFold Zig`,
-        `llama.cpp b13043`, `ExLlamaV3 v1.7.1`) and post-optimization GB10 sweeps
+      - **Qualification progress:** **`ggml-org` GGUF `Q4_K_M` formally D-142
+        `QUALIFIED`** (`n = 3` interleaved ABBA `tools/parity_gate.py
+        --equiv-bound 0.01`, `rc = 0` vs `llama.cpp b13043`: `2.05×` `[2.01,
+        2.09]` pre-W2-12, `2.42×` pf / `1.13×` C1 post-W2-12); **`EXL3 4.17
+        bpw` prefill formally `QUALIFIED` `faster`** (`1.044×` `[1.024, 1.065]`
+        vs `ExLlamaV3 v1.7.1`, C1 `0.995×` `unresolved`); Wave 2 GB10 sweeps
         completed across all 7 checkpoint formats (see
-        [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-08-head-30887869));
-        **open:** formal `n >= 3` interleaved ABBA qualification reports
-        (`tools/parity_gate.py`) and approval-table registration in
-        `src/runtime/approvals.cc` (currently `0` Qwen4-35B-A3B rows pinned in
-        `approvals.cc`).
+        [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-09-head-ba7746a5)).
+      - **Open:** formal `n >= 3` interleaved ABBA qualification for remaining
+        formats and approval-table registration in `src/runtime/approvals.cc`
+        (`0` Qwen4-35B-A3B rows pinned yet); `EXL3 4.17 bpw` C1 decode
+        (`-0.09 ms/tok` `unresolved`); `MLX-4bit` C1 plain decode profiling
+        (`59.2–59.8%` BW); `UD-Q4_K_XL` `Q5_K` `bf16_moe_down` evidence +
+        unfused `Q4_K`/`Q5_K` routed `gate+up` GLU; discrete-GPU
+        `SetupRowTables()` charging host-pinned PLE landing buffers into the
+        VRAM startup cap when `prefill_chunk >= 2048`; full-model GB10 BF16
+        truth run.
 
 **Exit criteria:**
 

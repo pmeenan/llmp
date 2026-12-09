@@ -2357,13 +2357,13 @@ Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](exp
 - **Adaptive lossless speculative decoding (`AdaptiveDraftController`):** Dynamic draft-horizon control with overshoot probing beyond `K=5` and `C×K` concurrency/horizon harmonization delivers **`4.500×`** speedup on code/JSON workloads with **`0.0%`** overhead on prose.
 - **Unified live self-tuning:** `RuntimeTuningStore` + expanded `kernel_autotune` unify bounded runtime micro-tuning and device/shape-derived tuning parameters across kernels and architectures.
 
-## M3.8 Qwen4-35B-A3B Roofline & Shared Kernel Summary (2026-12-08, `HEAD 30887869`)
+## M3.8 Qwen4-35B-A3B Roofline & Shared Kernel Summary (2026-12-09, `HEAD ba7746a5`)
 
-All 15 M3.8 slices landed in shared components, patterns, and capability-gated kernels (D-107; `0` `ARCH_GATING` violations across `1,001` files; `0` PDL violations across `14,156` functions in `llmp-runtime -arch sm_121a`).
+All M3.8 Wave 1 (15 slices through `30887869`) and Wave 2 (`03b885a3..ba7746a5`) slices landed in shared components, patterns, and capability-gated kernels (D-107). Verification at `ba7746a5`: `0` `ARCH_GATING` / boundary violations across `1,001` files (`tools/llmp_boundaries.py`), `0` PDL violations across `14,530` functions in `llmp-runtime` (`tools/pdl_audit.py`), and full `spark-b` `-LE 'models|timing'` green (`5,855` passed, `0` failed, `5` verified skips).
 
 ### Shared Kernel & Scheduling Wins (M3.8)
 
-| Commit | Change (shared, capability-gated) | Measured GB10 Impact |
+| Commit | Change (shared, capability-gated) | Measured Impact |
 | --- | --- | --- |
 | `e71a56ac` | `TapPoint::kLayerMixed` (`attn_mix` output at `tap_layer + 1`) for HC drafters + `1207` MTP fold fixes | `RadixArk NVFP4 + DFlash2` code AL `2.54 → 4.506` (`+52%` tok/s vs `kStreamMean`); native/GGUF `1207` MTP enabled |
 | `5ba9a132` | Fuse BF16 `hc_up+hc_mix` (`Bf16GemmHcFoldKernel`, `GemvBf16HcFoldKernel`), decode `hc_down+hc_lo` (`GemvBf16Split kHcLo`), vectorized `HcPrepFast8` (`kBf16Mma`) | `Kenwaylabs` ABBA 8K prefill `5,610 → 5,917.5 tok/s` (**`+5.48%`**), 24-tok prefill **`+30.0%`**, `0` `HcMixBf16Kernel`/`HcLoKernel` launches |
@@ -2372,28 +2372,42 @@ All 15 M3.8 slices landed in shared components, patterns, and capability-gated k
 | `ef984238` | Exact FP32 2×16 Schur-complement WY `GdnChunkedKernel` (`kC=32`, `40.4 KiB` SMEM, `0 B` spills, NMSE `3.3e-11`) + 4-way `QsaAttnPrefill4Kernel` (`F16`/`FP8`/`Q8_0`) + streaming `QsaSelectStreamKernel` | QSA prefill `141.83 → 106.68 ms` (**`1.33×`**), GDN `113.80 → 108.15 ms` (`1.05×`), `Kenwaylabs` ABBA 8K prefill `5,077.0 → 5,237.7 tok/s` (**`+3.17%`**) |
 | `ecf2f050` | Shared `VerifyWidthSelector` decoupling block drafter (`B=8`) from bucketed target verify width `{0,1,2,3,5,7}` via `AcceptanceProfile` + OLS verify-cost fit | `Kenwaylabs + DFlash2` C1 prose `52.51 → 65.08 tok/s` (**`+23.9%`** vs fixed `K=7`, **`+17.6%`** vs plain), C1 code `74.57 → 75.03–84.19`, warm C4 `108.02 → 112.78` (`+4.4%`) |
 | `04fbc48d` | General `{2,3,4,5,6,8}`-bit affine decode + `qwen4_moe` MLX norm fold + multi-part `HeadEmit` slicing | `MLX-4bit` zero-override end-to-end on GB10 (`3,606.7` 8K pf, `46.59` plain C1, `65.69` 8K dec / `61.27` C1 code `+MTP`) |
-| `30887869` | Generalize Hyper-Connection prefill/decode fusion corridor to `F16` weights (`kF16Mma`) | `EXL3 4.17 bpw` 8K prefill `2,583 → 3,339.0 tok/s` (**`+29.3%`** @ `chunk=4096`) / **`3,942 tok/s`** (@ `chunk=2048`), C1 decode `57.6 → 59.62 tok/s` |
+| `30887869` | Generalize Hyper-Connection prefill/decode fusion corridor to `F16` weights (`kF16Mma`) | `EXL3 4.17 bpw` 8K prefill `2,583 → 3,339.0 tok/s` (**`+29.3%`** @ `chunk=4096`) / `3,942 tok/s` (@ `chunk=2048`), C1 decode `57.6 → 59.62 tok/s` |
+| `03b885a3` (W2-5) | Overlapped paged-PLE prefetch across chunks + discrete-GPU `StartupBudgetCap` | `wsl` RTX 4080 Super (`sm_89`, 16 GB) `EXL3 2.65 bpw` (`budget_gib=0`) auto-pages 20.8 GB PLE to `0 B` VRAM: 4K pf `4,037.8 → 5,486.2 tok/s` (**`+35.9%`**), C1 dec `88.89 → 96.6–98.0 tok/s` (**`+8.7–10.2%`**) |
+| `52a7eca6`, `e2211b60`, `d52ce415` (W2-1/1b) | L2-resident HC corridor strip-mining + 8-wide `MoeCombineSortedHcPrepFast8` + tiled `physical_steps` merging & F16 `HcNormPost` guard | Cuts HC/MoE DRAM traffic across all Qwen4 formats (contributes to `Kenwaylabs` `6,148`, `RadixArk` `5,772`, `Official FP8` `5,262` warm 8K pf) |
+| `a51d2214`, `cb3a5e64` (W2-2/9) | Block-FP8 MoE 2-CTA/SM pipelining + sorted inline-quant corridor + `bf16_moe_down` numerical evidence for `kFp8Scaled`/`kQ8_0` | `Official FP8` (100% lossless FP16 KV) 8K pf `4,866 cold / 5,262 warm tok/s` (beats Mia TensorFold Zig's lossy `5,198`), C1 `39.5 tok/s` (**`92.1%`** BW) |
+| `97f33fcd`, `02acbd19` (W2-3/11) | EXL3 MoE prefill L2 sub-chunking, descending `order`, F16 scratch + disable mul1 heavy MoE tier & high-bit EXL3 decode dispatch tuning | `EXL3 4.17 bpw` default `chunk=4096` 8K pf `3,065 cold / 3,875–3,896 warm tok/s` (**`1.044×` `[1.024, 1.065]` QUALIFIED `faster`** vs ExLlamaV3 v1.7.1 `3,712`), C1 `60.34 tok/s` (`0.995×`) |
+| `608eb073` (W2-4) | GDN chunked SMEM staging (**`1.16×`**) + capability-gated 2-CTA cluster split | Shared `1.16×` GDN chunked prefill speedup across all Qwen4 formats (`0 B` spills) |
+| `d230aea0` (W2-6) | NVFP4 `BM=64` fused GLU+quant with CUTLASS-swizzled scales + L2 gate | `Kenwaylabs` 8K pf `5,541 cold / 6,148 warm` (**`1.54×`** Ferrite v6), C1 `56.5` (`88.8%` BW); `RadixArk` `5,187 cold / 5,772 warm` (**`1.45×`** Ferrite v6), C1 `41.7` (`89.7%` BW) |
+| `e2b41a29`, `730b3468` (W2-7/10) | Generalize `AffineGroupedPipeKernel` + `AffineGroupedVector` / `AffineBf16OffsetM1` decode to `{4,5,6,8}`-bit | `MLX-4bit` 8K pf `3,607 → 4,498 cold / 4,959 warm tok/s` (**`+37.5%`**), C4 Agg **`103.7 tok/s`** (`+6.5%` from W2-10) |
+| `d334f38e` (W2-8) | Qwen4 multimodal `side.ngram` media rows, multi-part typed encoders, and F16 `conv.spatial` | End-to-end GB10 ViT GPU parity verified vs `llmp-llamacpp-reference:20261207` across GGUF (`mmproj`), Official FP8, and EXL3 Trellis |
+| `ba7746a5` (W2-12) | Mixed-quant `hc_attn` fusion (`-339 ms`) + `Q80Int8MmaKernel` tuning + `kPreparedI16ProductGlu` | `GGUF Q4_K_M` 8K pf `3,297 cold / 3,605 warm` (**`2.42×`** `llama.cpp`), C4 Agg `168.9`; `GGUF Q8_0` 8K pf `3,435 cold / 3,737 warm` (**`+19.0%`** vs pre-W2-12 `3,140`, **`+34.1%`** vs pre-W2 `2,786`), C1 `55.7` (`89.6%` BW) |
 
 ### Measured GB10 Throughput & Layer-1 Roofline Across All 7 Qwen4-35B-A3B Checkpoint Formats
 
-All runs below are zero-override native `llmp-runtime` executions on GB10 (`spark` / `spark-b`, ~7,904-token 8K prompt + 256-token prose/code). These are post-optimization sweeps and targeted A/B checks — formal `n >= 3` interleaved ABBA qualification (`tools/parity_gate.py`) and `src/runtime/approvals.cc` registration remain open.
+All runs below are 100% lossless, zero-override native `llmp-runtime` executions on GB10 (`spark` / `spark-b`, `cb3a5e64` / `ba7746a5`, FP16 KV, 7,903–7,911-token 8K prefill with `reused=0`, 256-token C1 prose/code, 4×128-token C4 HTTP batch). `GGUF Q4_K_M` is formally D-142 qualified (`n=3` interleaved ABBA, `tools/parity_gate.py --equiv-bound 0.01`, `rc=0` vs `llama.cpp b13043`); `EXL3 4.17 bpw` prefill is formally qualified `faster` (`1.044×` `[1.024, 1.065]`) while C1 decode is `unresolved` (`0.995×`, `-0.09 ms/tok`); formal `n >= 3` ABBA reports for the remaining formats and `src/runtime/approvals.cc` registration remain open.
 
-| Checkpoint Format & Mode | Commit / Host | 8K Prefill (tok/s) | C1 Prose (tok/s, Layer-1 BW %) | C1 Code (tok/s, Layer-1 BW %) | C4 HTTP Agg (tok/s, BW %) | Notes / Matched Reference Delta |
+| Checkpoint Format & Mode | Commit / Host | 8K Prefill Cold / Warm (tok/s) | C1 Prose (tok/s, BW %) | C1 Code (tok/s) | C4 HTTP Agg (tok/s) | Notes / Matched Reference Delta |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| **GGUF `Q4_K_M`** (plain) | `f377c83c` / `spark` | **2,891.6** | **63.18** (`85.5%`) | — | — | **`1.86×`** pf / **`1.17×`** dec vs `llama.cpp b13043` |
-| **GGUF `Q4_K_M` + `mtp-Q8_0`** | `f377c83c` / `spark` | — | **94.65** (`AL 2.19`) | **100.34** (`AL 2.82`) | — | **`1.76–1.86×`** vs `llama.cpp` plain |
-| **GGUF `Q8_0`** (plain) | `ef984238` / `spark-b` | **2,786.4** (`20.3%` BF16 TF) | **55.32** (`86.4%`) | **55.32** (`86.4%`) | **111.55** (`78.3%`) | 8K dec `53.42 tok/s` |
-| **GGUF `UD-Q4_K_XL`** (plain) | `f377c83c` / `spark` | **2,782.8** | **61.32** | — | — | Coherent, zero overrides |
-| **Official FP8** (plain, lossless) | `ef984238`/`f377c83c` | **3,765.2–4,236.2** (`15.5%` FP8 TF) | **38.83–39.21** (`90.6–91.5%`) | **38.84** (`90.6%`) | **97.32–107.05** (`85.3–93.9%`) | **`1.82×`** over `2,332` baseline; Band-A BW |
-| **Official FP8 + `1207` MTP** | `ef984238`/`f377c83c` | 3,983.6 | **55.83–58.01** (`AL 2.14`) | **62.16–67.31** (`AL 2.71`) | 76.30 | Beats Mia TensorFold Zig prose (`48.1–54.2`); 8K dec `71.42` |
-| **Official FP8 + `DFlash2`** (`kLayerMixed`) | `f377c83c` / `spark` | — | **48.62** | **63.68** | **126.11** | **`+15–25%`** C4 vs Mia TensorFold Zig (`100.3–109.2`) |
-| **RadixArk NVFP4** (plain) | `ef984238` / `spark-b` | **5,181.6** | **41.34** (`88.9%`) | **41.31** (`88.9%`) | **115.70** | **`+30.1%`** pf vs Ferrite v6 (`3,982`); C8 `173.77` (`019d81be`) |
-| **RadixArk NVFP4 + `1207` MTP** | `ef984238` / `spark-b` | 4,815.3 | **61.22** (`AL 2.16`) | **71.92** (`AL 2.60`) | **122.27** (`85.9%`) | 8K dec `79.55 tok/s` |
-| **RadixArk NVFP4 + `DFlash2`** (`kLayerMixed`) | `ef984238`/`019d81be` | 4,539.4 | **46.30–54.47** (`AL 1.96`) | **81.27** (`AL 3.45`) | 105.41 | `91.69 tok/s` code @ `AL 4.506` (`e71a56ac`) |
-| **Kenwaylabs NVFP4+FP8-Attn** (plain) | `ef984238` / `spark-b` | **5,427.1** (`5,917.5` warm ABBA) | **55.32** (`86.9%`) | **55.32** (`86.9%`) | **131.12** | Beats Ferrite plain pf (`3,982`) & C1 (`54.9`) |
-| **Kenwaylabs + `DFlash2`** (`kLayerMixed` + `VerifyWidthSelector`) | `ecf2f050` / `spark-b` | 4,822.2 | **65.08** (`+23.9%` vs fixed `K=7`) | **75.03–84.19** | **112.78** (warm) | Flips prose from `-4.8%` to **`+17.6%`** vs plain |
-| **EXL3 `4.17 bpw`** (plain) | `30887869` / `spark` | **3,339.0** (`chunk=4096`) / **3,942** (`chunk=2048`) | **59.62** | — | — | Matches/beats ExLlamaV3 v1.7.1 (`3,659` pf / `58.7–60.0` C1) |
-| **MLX-4bit** (plain / `+MTP`) | `04fbc48d` / `spark-b` | **3,606.7** | **46.59** (plain) | **46.58** (plain) / **61.27** (`+MTP`) | — | `+MTP` 8K dec `65.69` (`70.3%` accept); peak `36.7 GiB` |
+| **GGUF `Q4_K_M`** (plain) | `ba7746a5` / `spark` | **3,297 / 3,605** | **62.8** (`1.13×`) | **62.8** | **168.9** | **QUALIFIED** (`n=3` ABBA `rc=0` vs `llama.cpp b13043`: `2.05×` `[2.01, 2.09]` pre-W2-12, **`2.42×`** pf post-W2-12) |
+| **GGUF `Q4_K_M` + `mtp-Q8_0`** | `ba7746a5` / `spark` | — | `94.65` (W1) | **104.7** | — | **`1.94×`** vs `llama.cpp` plain code |
+| **GGUF `Q8_0`** (plain) | `ba7746a5` / `spark-b` | **3,435 / 3,737** | **55.7** (`89.6%`) | **55.7** | **110.1–113.5** | **`+19.0%`** over pre-W2-12 (`3,140`) / **`+34.1%`** over pre-W2 (`2,786`) |
+| **GGUF `UD-Q4_K_XL`** (plain) | `ba7746a5` / `spark` | **2,786 / 2,992** | **61.2** | **61.2** | **152.4–152.9** | Open follow-up: `Q5_K` `bf16_moe_down` evidence + unfused `Q4_K`/`Q5_K` routed `gate+up` GLU |
+| **Official FP8** (plain, lossless FP16 KV) | `cb3a5e64` / `spark` | **4,866 / 5,262** | **39.5** (`92.1%`) | **39.5** | **107.2–108.7** | **Beats Mia TensorFold Zig's lossy `5,198` pf**; matches Mia C4 (`100.3–109.2`) |
+| **Official FP8 + `1207` MTP** | `cb3a5e64` / `spark` | — | **64.4** | **66.0** | — | Beats Mia TensorFold Zig prose (`48.1–54.2`) |
+| **Official FP8 + `DFlash2`** (`kLayerMixed`) | `cb3a5e64` / `spark` | — | **51.0** | **62.4** | `126.1` (W1) | Lossless FP16 KV |
+| **RadixArk NVFP4** (plain) | `cb3a5e64` / `spark-b` | **5,187 / 5,772** | **41.7** (`89.7%`) | **41.7** | **114.6** | **`1.45×`** Ferrite-Qwen4 v6 (`3,982`) pf |
+| **RadixArk NVFP4 + `1207` MTP** | `cb3a5e64` / `spark-b` | — | **65.0** | **66.9** | **123.3** | `89.7%` plain BW base |
+| **Kenwaylabs NVFP4+FP8-Attn** (plain) | `cb3a5e64` / `spark-b` | **5,541 / 6,148** | **56.5** (`88.8%`) | **56.5** | **131.2** | **`1.54×`** Ferrite-Qwen4 v6 (`3,982`) pf; beats Ferrite plain C1 (`54.9`) |
+| **Kenwaylabs + `DFlash2`** (adaptive) | `cb3a5e64` / `spark-b` | — | **64.8** | **81.9** | **100.4** | Adaptive `VerifyWidthSelector` (`+14.7%` prose / `+45.0%` code vs plain) |
+| **EXL3 `4.17 bpw`** (plain, `chunk=4096`) | `02acbd19`/`ba7746a5` | **3,065 / 3,875–3,896** | **60.34** | **60.34** | **167.7** | Prefill **`1.044×` `[1.024, 1.065]` QUALIFIED `faster`** vs ExLlamaV3 v1.7.1 (`3,712`); C1 `0.995×` vs `60.63` (`-0.09 ms/tok`, `unresolved`) |
+| **MLX-4bit** (plain / `+MTP`) | `730b3468`/`ba7746a5` | **4,498 / 4,959** | **45.0–46.7** (`59.2–59.8%`) | **45.0–46.7** / **63.0** (`+MTP`) | **103.7** | **`+37.5%`** pf vs pre-W2 (`3,607`), **`+6.5%`** C4 from W2-10; open follow-up to profile C1 plain decode |
+
+### Cross-GPU Validation (`wsl` RTX 4080 Super `sm_89`, 16 GB, `cb3a5e64`) & Open Wave 2 Follow-Ups
+
+- **`EXL3 2.65 bpw` (`budget_gib = 0`):** `StartupBudgetCap` auto-paged the 20.8 GB PLE to `0 B` VRAM on the 16 GB discrete GPU, lifting 4K prefill **`4,037.8 → 5,486.2 tok/s` (`+35.9%`)** and C1 decode **`88.89 → 96.6–98.0 tok/s` (`+8.7–10.2%`)**.
+- **Focused `sm_89` GPU unit tests:** `decode_gpu_test --gtest_filter="*AffineGrouped*"` **`8/8 PASS`**; `fp8_moe_gpu_test` **`8/9 PASS`** (1 tolerance note: Ada's 13–14b FP8 MMA accumulator produces `rel_rms 0.0019–0.0034` vs the `0.0015` threshold).
+- **Open Wave 2 follow-ups:** (1) `EXL3 4.17 bpw` C1 decode (`-0.09 ms/tok`, `0.995×` `unresolved` on 1% parity bound); (2) `MLX-4bit` C1 plain decode profiling (`59.2–59.8%` BW); (3) `UD-Q4_K_XL` `Q5_K` `bf16_moe_down` numerical evidence + unfused `Q4_K`/`Q5_K` routed `gate+up` GLU; (4) discrete-GPU `SetupRowTables()` charging host-pinned PLE landing buffers into the VRAM startup cap when `prefill_chunk >= 2048`.
 
 ### Matched GB10 Reference Baselines (`spark`, same ~7,904-token prompt + 256-tok prose/code)
 
@@ -2403,4 +2417,4 @@ All runs below are zero-override native `llmp-runtime` executions on GB10 (`spar
 | **Ferrite-Qwen4 v6** (`+DFlash2`) | `RadixArk NVFP4` | 3,975 tok/s | 77.2–83.4 tok/s | 109.0–111.4 tok/s | 180.3–184.6 tok/s |
 | **Mia TensorFold Zig** (`+DFlash2`) | `Official FP8` | 5,198 tok/s | 48.1–54.2 tok/s | 66.9–73.2 tok/s | 100.3–109.2 tok/s |
 | **llama.cpp b13043** (plain) | `GGUF Q4_K_M` | 1,552 tok/s | 53.7 tok/s | 53.9 tok/s | — |
-| **ExLlamaV3 v1.7.1** (plain) | `EXL3 4.17 bpw` | 3,659 tok/s | 58.7–60.0 tok/s | — | — |
+| **ExLlamaV3 v1.7.1** (plain) | `EXL3 4.17 bpw` | 3,712 tok/s (ABBA; 3,659 W1) | 60.63 tok/s (ABBA; 58.7–60.0 W1) | — | — |
