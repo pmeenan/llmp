@@ -3551,7 +3551,8 @@ std::expected<void, KernelFailure> Lowering::CheckSelectedHc() {
       !planned.Dense(gather->src[0], Encoding::kF32, ir::ShapeOf({hw, rows})) ||
       !planned.Dense(gather->out[0], Encoding::kF32, ir::ShapeOf({hw, outputs})) ||
       !planned.Dense(gather->src[1], Encoding::kI32, ir::ShapeOf({outputs})) ||
-      !planned.Dense(prep->out[0], Encoding::kBF16, ir::ShapeOf({hw, outputs})))
+      (!planned.Dense(prep->out[0], Encoding::kBF16, ir::ShapeOf({hw, outputs})) &&
+       !planned.Dense(prep->out[0], Encoding::kF16, ir::ShapeOf({hw, outputs}))))
     return Refused("selected HC: selected layout or preparation differs");
   const co::StepInput* indices = nullptr;
   for (const auto& input : in_.token->step.inputs) {
@@ -3611,6 +3612,7 @@ std::expected<void, KernelFailure> Lowering::CheckSelectedHc() {
   const auto rank = p_.tensor(low->out[0]).ne(0);
   const Encoding hc_enc = p_.tensor(low->src[0]).format.encoding;
   if ((hc_enc != Encoding::kBF16 && hc_enc != Encoding::kF16) ||
+      p_.tensor(prep->out[0]).format.encoding != hc_enc ||
       !planned.Dense(low->src[0], hc_enc, ir::ShapeOf({hw, rank})) ||
       !planned.Dense(low->out[0], Encoding::kF32, ir::ShapeOf({rank, count})) ||
       !planned.Dense(activation->out[0], hc_enc, ir::ShapeOf({rank, count})) ||
