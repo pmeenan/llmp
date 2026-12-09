@@ -1866,6 +1866,7 @@ constexpr std::array kHfProvenance{
                        "media tokens of a component outside the import"},
     AuxiliaryNamespace{"mm_tokens_per_image", "media tokens of a component outside the import"},
     AuxiliaryNamespace{"generation_config.", "generation defaults (sampling, not the model)"},
+    AuxiliaryNamespace{"preprocessor_config.", "multimodal processor configuration"},
     // A media sub-config given as null: the component is absent (a present
     // one's keys are "<name>_config.<key>", which the mapping classifies).
     AuxiliaryNamespace{"audio_config", "an absent audio component"},

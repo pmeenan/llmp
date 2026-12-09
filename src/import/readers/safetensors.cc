@@ -811,6 +811,30 @@ std::expected<std::vector<MetaEntry>, Error> FlattenMetadata(
   return out;
 }
 
+// Merge flattened keys from a kept auxiliary JSON config document (e.g.
+// preprocessor_config.json) under `<prefix>.<key>` without overwriting keys
+// already present in config.json.
+void MergeAuxiliaryConfig(std::string_view prefix, std::string_view text,
+                          std::vector<MetaEntry>& metadata) {
+  if (text.size() > kMaxConfigBytes) return;
+  auto doc = ParseConfigDocument(text, {}, {});
+  if (!doc || !doc->root().is_object()) return;
+  std::map<std::string, MetaValue, std::less<>> flat;
+  if (!Flatten(doc->root(), std::string(prefix), /*at_root=*/false, {}, flat)) return;
+  if (flat.empty()) return;
+  std::map<std::string, MetaValue, std::less<>> merged;
+  for (auto& entry : metadata) merged.emplace(std::move(entry.key), std::move(entry.value));
+  for (auto& [key, value] : flat) {
+    if (merged.size() >= kMaxMetadata) break;
+    merged.try_emplace(std::move(key), std::move(value));
+  }
+  metadata.clear();
+  metadata.reserve(merged.size());
+  for (auto& [key, value] : merged) {
+    metadata.push_back({.key = key, .value = std::move(value)});
+  }
+}
+
 std::optional<json::Document> PeekConfig(const std::filesystem::path& directory) {
   auto f = OpenCheckpointFileIfPresent(directory / kConfigName, kNoItem);
   if (!f || !f->has_value()) {
@@ -936,6 +960,9 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
     }
     auto text = keep(name, **file, artifact::kMaxMetadataBytes);
     if (!text) return std::unexpected(text.error());
+    if (std::string_view(name) == "preprocessor_config.json") {
+      MergeAuxiliaryConfig("preprocessor_config", *text, config->metadata);
+    }
     kept_names.insert(name);
   }
   // Standard HF compatibility subfolder (e.g. Qwen4's `tokenizer-compat/`):

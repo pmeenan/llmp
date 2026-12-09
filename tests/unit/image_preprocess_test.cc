@@ -848,3 +848,19 @@ TEST(ImagePreprocess, ImagesFitTheContextTogetherDownToTheirLeast) {
   constexpr chat::ImageInputSpec gemma3{.width = 896, .height = 896};
   EXPECT_FALSE(chat::FitImagesToRows(gemma3, sources, most, 600, CellsAt).has_value());
 }
+
+TEST(ImagePreprocess, Qwen4ProcessorBoundsPreserve1600x1600Grid) {
+  constexpr chat::ImageInputSpec qwen4{.width = 512,
+                                       .height = 512,
+                                       .filter = chat::ResizeFilter::kBicubic,
+                                       .pad = chat::ResizePad::kCeil,
+                                       .align = 32,
+                                       .min_pixels = 64ULL * 32 * 32,
+                                       .max_pixels = 16384ULL * 32 * 32};
+  auto fit = chat::FitSizeOf(1600, 1600, qwen4);
+  ASSERT_TRUE(fit.has_value()) << fit.error();
+  EXPECT_EQ(fit->width, 1600U);
+  EXPECT_EQ(fit->height, 1600U);
+  EXPECT_EQ(fit->width / 32, 50U);
+  EXPECT_EQ(fit->height / 32, 50U);
+}

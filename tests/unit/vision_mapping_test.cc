@@ -592,7 +592,12 @@ TEST(VisionMapping, Qwen4SafetensorsMlxAndExl3PlanQwen3VlMergerStage) {
     const auto& input = stage.layers.front().components.front();
     ASSERT_EQ(input.kind, "image.input");
     EXPECT_EQ(std::get<std::int64_t>(input.Find("align")->value), 32);
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("min_pixels")->value), 64LL * 32 * 32);
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("max_pixels")->value), 16384LL * 32 * 32);
     EXPECT_EQ(std::get<std::string>(input.Find("span_layers")->value), "none");
+    auto grid_1600 = llmp::components::InferSpatialStage(plan->spec, {1600, 1600, 3, 1});
+    ASSERT_TRUE(grid_1600) << grid_1600.error();
+    EXPECT_EQ(*grid_1600, (llmp::components::SpatialShape{50, 50, 2048, 1}));
     std::uint64_t paid = 0;
     const llmp::components::SpatialPayment payment{[&](std::uint64_t n) {
                                                      paid += n;
@@ -915,6 +920,146 @@ TEST(VisionMapping, SyntheticQwen4MoeVisionSafetensorsMlxAndDeepstackRefusal) {
                        }),
         missing_svh.tensors.end());
     EXPECT_FALSE(im::PlanSpatialComponent(missing_svh, *exl3_mapping));
+  }
+}
+
+TEST(VisionMapping, Qwen4VisionResizeBoundsFromProcessorMetadataAndFallback) {
+  auto make_qwen4_source = [](std::vector<im::MetaEntry> extra_meta) {
+    im::Checkpoint c;
+    c.container = "safetensors";
+    c.architecture = "qwen4_moe";
+    c.files = {{.name = "model.safetensors", .path = "model.safetensors", .bytes = 1ULL << 24U}};
+    c.metadata = {
+        {"model_type", std::string("qwen4_moe")},
+        {"image_token_id", std::int64_t{248056}},
+        {"video_token_id", std::int64_t{248057}},
+        {"vision_start_token_id", std::int64_t{248053}},
+        {"vision_end_token_id", std::int64_t{248054}},
+        {"vision_config.model_type", std::string("qwen4_moe_vision")},
+        {"vision_config.depth", std::int64_t{1}},
+        {"vision_config.hidden_size", std::int64_t{64}},
+        {"vision_config.intermediate_size", std::int64_t{128}},
+        {"vision_config.num_heads", std::int64_t{4}},
+        {"vision_config.in_channels", std::int64_t{3}},
+        {"vision_config.patch_size", std::int64_t{16}},
+        {"vision_config.temporal_patch_size", std::int64_t{2}},
+        {"vision_config.spatial_merge_size", std::int64_t{2}},
+        {"vision_config.num_position_embeddings", std::int64_t{16}},
+        {"vision_config.out_hidden_size", std::int64_t{96}},
+        {"vision_config.hidden_act", std::string("gelu_pytorch_tanh")},
+    };
+    for (auto& e : extra_meta) c.metadata.push_back(std::move(e));
+    std::ranges::sort(c.metadata, {}, &im::MetaEntry::key);
+    std::uint64_t offset = 0;
+    auto add_bf16 = [&](std::string name, std::vector<std::uint64_t> dims) {
+      im::Tensor t;
+      t.name = std::move(name);
+      t.dtype = "BF16";
+      t.dims = dims;
+      t.format.encoding = llmp::format::Encoding::kBF16;
+      t.format.layout = llmp::format::Layout::kDense;
+      const std::size_t rank = dims.size();
+      t.format.shape.rank = static_cast<std::uint8_t>(std::min<std::size_t>(rank, 4U));
+      t.format.shape.ne = {1, 1, 1, 1};
+      std::uint64_t elems = 1;
+      for (std::size_t d = 0; d < rank; ++d) {
+        const std::uint64_t dim = dims[rank - 1 - d];
+        elems *= dim;
+        if (d < 4U)
+          t.format.shape.ne[d] = dim;
+        else
+          t.format.shape.ne[3] *= dim;
+      }
+      t.extent = {.file = 0, .offset = offset, .bytes = elems * 2U};
+      offset += t.extent.bytes;
+      c.tensors.push_back(std::move(t));
+    };
+    add_bf16("model.visual.patch_embed.proj.weight", {64, 3, 2, 16, 16});
+    add_bf16("model.visual.patch_embed.proj.bias", {64});
+    add_bf16("model.visual.pos_embed.weight", {16, 64});
+    add_bf16("model.visual.blocks.0.norm1.weight", {64});
+    add_bf16("model.visual.blocks.0.norm1.bias", {64});
+    add_bf16("model.visual.blocks.0.attn.qkv.weight", {192, 64});
+    add_bf16("model.visual.blocks.0.attn.qkv.bias", {192});
+    add_bf16("model.visual.blocks.0.attn.proj.weight", {64, 64});
+    add_bf16("model.visual.blocks.0.attn.proj.bias", {64});
+    add_bf16("model.visual.blocks.0.norm2.weight", {64});
+    add_bf16("model.visual.blocks.0.norm2.bias", {64});
+    add_bf16("model.visual.blocks.0.mlp.linear_fc1.weight", {128, 64});
+    add_bf16("model.visual.blocks.0.mlp.linear_fc1.bias", {128});
+    add_bf16("model.visual.blocks.0.mlp.linear_fc2.weight", {64, 128});
+    add_bf16("model.visual.blocks.0.mlp.linear_fc2.bias", {64});
+    add_bf16("model.visual.merger.norm.weight", {64});
+    add_bf16("model.visual.merger.norm.bias", {64});
+    add_bf16("model.visual.merger.linear_fc1.weight", {256, 256});
+    add_bf16("model.visual.merger.linear_fc1.bias", {256});
+    add_bf16("model.visual.merger.linear_fc2.weight", {96, 256});
+    add_bf16("model.visual.merger.linear_fc2.bias", {96});
+    return c;
+  };
+
+  const sp::Mapping* mapping = im::FindImportMapping("safetensors", "qwen4_moe", "vision");
+  ASSERT_NE(mapping, nullptr);
+
+  // 1. Qwen4-35B-A3B processor metadata (shortest_edge = 64*32^2, longest_edge = 16384*32^2):
+  //    a 1600x1600 image retains its 50x50 merged grid.
+  {
+    auto src = make_qwen4_source({
+        {"preprocessor_config.size.shortest_edge", std::int64_t{65536}},
+        {"preprocessor_config.size.longest_edge", std::int64_t{16777216}},
+        {"preprocessor_config.patch_size", std::int64_t{16}},
+        {"preprocessor_config.merge_size", std::int64_t{2}},
+        {"preprocessor_config.processor_class", std::string("Qwen4VLProcessor")},
+    });
+    auto plan = im::PlanSpatialComponent(src, *mapping);
+    ASSERT_TRUE(plan) << plan.error().reason;
+    const auto& input = plan->spec.stages.front().layers.front().components.front();
+    ASSERT_EQ(input.kind, "image.input");
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("align")->value), 32);
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("min_pixels")->value), 65536);
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("max_pixels")->value), 16777216);
+    auto out = llmp::components::InferSpatialStage(plan->spec, {1600, 1600, 3, 1});
+    ASSERT_TRUE(out) << out.error();
+    EXPECT_EQ(*out, (llmp::components::SpatialShape{50, 50, 96, 1}));
+  }
+
+  // 2. Custom processor size bounds override the fallback.
+  {
+    auto src = make_qwen4_source({
+        {"preprocessor_config.size.shortest_edge", std::int64_t{32768}},
+        {"preprocessor_config.size.longest_edge", std::int64_t{4194304}},
+    });
+    auto plan = im::PlanSpatialComponent(src, *mapping);
+    ASSERT_TRUE(plan) << plan.error().reason;
+    const auto& input = plan->spec.stages.front().layers.front().components.front();
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("min_pixels")->value), 32768);
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("max_pixels")->value), 4194304);
+  }
+
+  // 3. Legacy preprocessor_config.{min_pixels, max_pixels} keys are also honored.
+  {
+    auto src = make_qwen4_source({
+        {"preprocessor_config.min_pixels", std::int64_t{3136}},
+        {"preprocessor_config.max_pixels", std::int64_t{12845056}},
+    });
+    auto plan = im::PlanSpatialComponent(src, *mapping);
+    ASSERT_TRUE(plan) << plan.error().reason;
+    const auto& input = plan->spec.stages.front().layers.front().components.front();
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("min_pixels")->value), 3136);
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("max_pixels")->value), 12845056);
+  }
+
+  // 4. Fallback when processor metadata is absent resolves cleanly to 64..16384 cells.
+  {
+    auto src = make_qwen4_source({});
+    auto plan = im::PlanSpatialComponent(src, *mapping);
+    ASSERT_TRUE(plan) << plan.error().reason;
+    const auto& input = plan->spec.stages.front().layers.front().components.front();
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("min_pixels")->value), 64LL * 32 * 32);
+    EXPECT_EQ(std::get<std::int64_t>(input.Find("max_pixels")->value), 16384LL * 32 * 32);
+    auto out = llmp::components::InferSpatialStage(plan->spec, {1600, 1600, 3, 1});
+    ASSERT_TRUE(out) << out.error();
+    EXPECT_EQ(*out, (llmp::components::SpatialShape{50, 50, 96, 1}));
   }
 }
 

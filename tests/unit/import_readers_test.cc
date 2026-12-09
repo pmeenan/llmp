@@ -899,5 +899,30 @@ TEST_F(ScratchTest, SafetensorsDiscoversTokenizerCompatAndTiktokenFallback) {
   EXPECT_FALSE(kept3.contains("tokenizer.json"));
 }
 
+TEST_F(ScratchTest, SafetensorsFlattensPreprocessorConfigIntoMetadata) {
+  const auto model_dir = dir_ / "qwen4_proc";
+  Write(model_dir / "config.json", R"({"model_type":"qwen4_moe"})");
+  Write(model_dir / "model.safetensors", Shard({E("w", "F32", {4})}));
+  Write(
+      model_dir / "preprocessor_config.json",
+      R"({"size":{"shortest_edge":65536,"longest_edge":16777216},"patch_size":16,"merge_size":2})");
+
+  const auto c = ReadCheckpoint(model_dir);
+  ASSERT_TRUE(c.has_value()) << c.error().ToString();
+  auto find = [&](std::string_view key) -> const MetaValue* {
+    for (const auto& entry : c->metadata) {
+      if (entry.key == key) return &entry.value;
+    }
+    return nullptr;
+  };
+  const MetaValue* shortest = find("preprocessor_config.size.shortest_edge");
+  const MetaValue* longest = find("preprocessor_config.size.longest_edge");
+  ASSERT_NE(shortest, nullptr);
+  ASSERT_NE(longest, nullptr);
+  EXPECT_EQ(std::get<std::int64_t>(*shortest), 65536);
+  EXPECT_EQ(std::get<std::int64_t>(*longest), 16777216);
+  EXPECT_TRUE(std::ranges::is_sorted(c->metadata, {}, &MetaEntry::key));
+}
+
 }  // namespace
 }  // namespace llmp::import
