@@ -4,11 +4,12 @@
 // Standalone multi-row verify-equivalence and timing benchmark tool
 // (`llmp_verify_equiv_check`).
 //
-// Loads any v1 artifact through ModelRunner, runs teacher-forced 1-row decode
-// (`Phase::kDecode`, rows = 1) as the baseline, then runs multi-row verify
-// (`Phase::kVerify`, rows = w for each requested width in `--widths`) over the
-// same token sequence and compares logits row-by-row:
-//   - kl_mean, kl_max: KL(decode || verify) over the full vocabulary
+// Loads any v1 artifact through the production `ComponentLlmBuild` +
+// `ModelRunner` path, runs teacher-forced 1-row decode (`Phase::kDecode`,
+// rows = 1) as the baseline, then runs multi-row verify (`Phase::kVerify`,
+// rows = w for each requested width in `--widths`) over the same token
+// sequence and compares logits row-by-row:
+//   - kl_mean, kl_max: KL(decode || verify) over the active vocabulary
 //   - max_abs_dlogprob: max |log p_decode(j) - log p_verify(j)|
 //   - mean_abs_dnll: mean |log p_decode(t) - log p_verify(t)| on target tokens
 //   - argmax_match_rate: fraction of rows with matching top-1 token
@@ -23,6 +24,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -35,7 +37,6 @@
 #include <filesystem>
 #include <format>
 #include <iostream>
-#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -47,42 +48,28 @@
 #include "artifact/artifact.h"
 #include "base/bytes.h"
 #include "base/json.h"
-#include "components/step.h"
 #include "config/node_config.h"
-#include "engine/component_source.h"
-#include "engine/device_backend.h"
-#include "engine/execution_contract.h"
-#include "engine/expert_slab.h"
 #include "engine/model_runner.h"
 #include "engine/paged_node.h"
-#include "engine/paged_weights.h"
-#include "engine/support.h"
-#include "kernels/common/device_backend.h"
-#include "model/state_contract.h"
 #include "planner/step_shape.h"
-#include "platform/host_probe.h"
-#include "runtime/approvals.h"
-#include "runtime/component_admission.h"
+#include "runtime/component_build.h"
 #include "runtime/model_settings.h"
-#include "spec/mapping.h"
 #include "spec/stored.h"
 #include "tokenizer/tokenizer.h"
 
 namespace {
 
 namespace ar = llmp::artifact;
-namespace co = llmp::components;
 namespace en = llmp::engine;
 namespace fs = std::filesystem;
 namespace json = llmp::base::json;
-namespace kn = llmp::kernels;
-namespace md = llmp::model;
 namespace pl = llmp::planner;
 namespace rt = llmp::runtime;
 
 constexpr double kHardMarginNats = 0.5;
 constexpr std::uint32_t kDefaultReadAlign = 256;
 constexpr std::uint32_t kWarmupIters = 3;
+constexpr std::uint64_t kHostHeadroomBytes = 16ULL << 20U;
 
 constexpr std::string_view kDefaultCorpus =
     "In numerical linear algebra and large language model inference, floating-point "
@@ -202,39 +189,15 @@ bool ParseArgs(int argc, char** argv, Options& opts) {
   return true;
 }
 
-class BackendOwner final : public en::PagedModel {
- public:
-  explicit BackendOwner(std::unique_ptr<kn::DeviceBackend> backend)
-      : backend_(std::move(backend)) {}
-  std::uint32_t stream() const override { return 0; }
-  const llmp::catalog::Closure& fence_closure() const override { return nothing_; }
-  std::vector<llmp::catalog::ExtentId> managed_extents() const override { return {}; }
-  en::Status Release() override {
-    backend_.reset();
-    return {};
-  }
-  kn::DeviceBackend& backend() { return *backend_; }
-
- private:
-  std::unique_ptr<kn::DeviceBackend> backend_;
-  llmp::catalog::Closure nothing_;
-};
-
-std::uint32_t ArrayIndex(const ar::Artifact& a, std::string_view name) {
-  const auto arrays = a.expert_arrays();
-  return static_cast<std::uint32_t>(std::ranges::find(arrays, name, &ar::ExpertArray::name) -
-                                    arrays.begin());
-}
-
 pl::StepShape MakeShape(pl::Phase phase, std::uint32_t past, std::uint32_t rows,
-                        std::uint32_t context, bool exact) {
+                        std::uint32_t context, std::uint32_t read_align, bool exact) {
   pl::StepShape shape;
-  shape.read_align = kDefaultReadAlign;
+  shape.read_align = read_align;
   shape.phase = phase;
   shape.row_invariant = exact && phase == pl::Phase::kVerify && rows > 1U;
   const std::uint32_t end = past + rows;
   const std::uint32_t read_cells =
-      std::min(context, ((end + kDefaultReadAlign - 1U) / kDefaultReadAlign) * kDefaultReadAlign);
+      std::min(context, ((end + read_align - 1U) / read_align) * read_align);
   shape.segments.push_back({.slot = 0,
                             .rows = rows,
                             .past = past,
@@ -250,7 +213,7 @@ std::vector<std::int32_t> BuildTokenSequence(const ar::Artifact& ta, std::uint32
                                              std::uint32_t count) {
   std::vector<std::int32_t> ids;
   llmp::config::ModelEntry entry;
-  entry.name = "verify_equiv_check";
+  entry.name = "verify-equiv-check";
   if (auto assets = rt::ReadChatAssets(ta, entry)) {
     if (auto tok = llmp::tokenizer::Tokenizer::Create(std::move(assets->spec))) {
       std::vector<llmp::tokenizer::TokenId> encoded;
@@ -282,10 +245,15 @@ std::vector<std::int32_t> BuildTokenSequence(const ar::Artifact& ta, std::uint32
 }
 
 double LogSumExp(std::span<const float> v) {
-  double m = v[0];
-  for (const float x : v) m = std::max(m, static_cast<double>(x));
+  double m = -INFINITY;
+  for (const float x : v) {
+    if (std::isfinite(x)) m = std::max(m, static_cast<double>(x));
+  }
+  if (!std::isfinite(m)) return m;
   double s = 0.0;
-  for (const float x : v) s += std::exp(static_cast<double>(x) - m);
+  for (const float x : v) {
+    if (std::isfinite(x)) s += std::exp(static_cast<double>(x) - m);
+  }
   return m + std::log(s);
 }
 
@@ -303,30 +271,49 @@ struct WidthResult {
   std::string skipped;
 };
 
-void AccumulateRow(std::span<const float> single, std::span<const float> multi,
-                   std::optional<std::int32_t> target_token, double& kl_sum, double& kl_max,
-                   double& max_abs_dlogprob, double& dnll_sum, std::uint32_t& dnll_count,
-                   std::uint32_t& argmax_matches, std::uint32_t& hard_mismatches) {
+en::Status AccumulateRow(std::span<const float> single, std::span<const float> multi,
+                         std::optional<std::int32_t> target_token, double& kl_sum, double& kl_max,
+                         double& max_abs_dlogprob, double& dnll_sum, std::uint32_t& dnll_count,
+                         std::uint32_t& argmax_matches, std::uint32_t& hard_mismatches) {
+  for (std::size_t j = 0; j < single.size(); ++j) {
+    if (std::isnan(single[j]) || std::isnan(multi[j])) {
+      return std::unexpected(
+          std::format("non-finite NaN logit at vocab index {} (decode={}, verify={})", j,
+                      single[j], multi[j]));
+    }
+  }
   const double lb = LogSumExp(single);
   const double la = LogSumExp(multi);
+  if (!std::isfinite(lb) || !std::isfinite(la)) {
+    return std::unexpected(
+        std::format("non-finite LogSumExp (decode={}, verify={})", lb, la));
+  }
   double kl = 0.0;
   std::size_t ia = 0;
   std::size_t ib = 0;
   for (std::size_t j = 0; j < single.size(); ++j) {
-    const double lpb = static_cast<double>(single[j]) - lb;
-    const double lpa = static_cast<double>(multi[j]) - la;
-    kl += std::exp(lpb) * (lpb - lpa);
-    max_abs_dlogprob = std::max(max_abs_dlogprob, std::fabs(lpb - lpa));
     if (multi[j] > multi[ia]) ia = j;
     if (single[j] > single[ib]) ib = j;
+    if (!std::isfinite(single[j]) && !std::isfinite(multi[j])) continue;
+    const double lpb = static_cast<double>(single[j]) - lb;
+    const double lpa = static_cast<double>(multi[j]) - la;
+    const double p = std::exp(lpb);
+    if (p > 0.0 && std::isfinite(lpa)) {
+      kl += p * (lpb - lpa);
+    }
+    if (std::isfinite(lpb) && std::isfinite(lpa)) {
+      max_abs_dlogprob = std::max(max_abs_dlogprob, std::fabs(lpb - lpa));
+    }
   }
   if (target_token && *target_token >= 0 &&
       static_cast<std::size_t>(*target_token) < single.size()) {
     const auto idx = static_cast<std::size_t>(*target_token);
-    const double lpb = static_cast<double>(single[idx]) - lb;
-    const double lpa = static_cast<double>(multi[idx]) - la;
-    dnll_sum += std::fabs(lpb - lpa);
-    ++dnll_count;
+    if (std::isfinite(single[idx]) && std::isfinite(multi[idx])) {
+      const double lpb = static_cast<double>(single[idx]) - lb;
+      const double lpa = static_cast<double>(multi[idx]) - la;
+      dnll_sum += std::fabs(lpb - lpa);
+      ++dnll_count;
+    }
   }
   kl_sum += kl;
   kl_max = std::max(kl_max, kl);
@@ -335,11 +322,14 @@ void AccumulateRow(std::span<const float> single, std::span<const float> multi,
   } else {
     double second = -INFINITY;
     for (std::size_t j = 0; j < single.size(); ++j) {
-      if (j != ib) second = std::max(second, static_cast<double>(single[j]));
+      if (j != ib && std::isfinite(single[j])) {
+        second = std::max(second, static_cast<double>(single[j]));
+      }
     }
     const double margin = static_cast<double>(single[ib]) - second;
     if (margin > kHardMarginNats) ++hard_mismatches;
   }
+  return {};
 }
 
 void PrintJson(const Options& opts, std::string_view arch, std::string_view container,
@@ -398,126 +388,43 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  const fs::path artifact_dir(opts.artifact_path);
-  auto ta = ar::Artifact::Open(artifact_dir, {.expected_id = {}});
-  if (!ta) {
-    std::cerr << "open artifact failed: " << ta.error().ToString() << "\n";
-    return 1;
-  }
-  const std::string arch = ta->model().architecture;
-  const std::string container = ta->model().container;
-  const auto* mapping = llmp::spec::FindMapping(arch, container);
-  if (mapping == nullptr) mapping = llmp::spec::FindMapping(arch);
-  if (mapping == nullptr) {
-    std::cerr << "no mapping for architecture " << arch << " (" << container << ")\n";
-    return 1;
-  }
-  auto stored = llmp::spec::StoredSpec(*ta);
-  if (!stored) {
-    std::cerr << "stored spec failed: " << stored.error() << "\n";
-    return 1;
-  }
-  llmp::spec::ModelSpec spec = *stored;
-  auto ts = llmp::spec::SourceOf(*ta);
-  if (!ts) {
-    std::cerr << "source of artifact failed: " << ts.error() << "\n";
-    return 1;
-  }
-  auto vocab_exp = llmp::spec::Vocabulary(spec, *ts);
-  if (!vocab_exp) {
-    std::cerr << "vocabulary failed: " << vocab_exp.error() << "\n";
-    return 1;
-  }
-  const std::uint32_t vocab = *vocab_exp;
+  std::error_code path_ec;
+  fs::path artifact_dir = fs::weakly_canonical(opts.artifact_path, path_ec);
+  if (path_ec) artifact_dir = fs::path(opts.artifact_path).lexically_normal();
+  if (!artifact_dir.has_filename()) artifact_dir = artifact_dir.parent_path();
 
-  const std::uint32_t context =
-      std::min<std::uint32_t>(opts.context, spec.stages.front().context);
+  std::string arch;
+  std::string container;
+  std::uint32_t context = opts.context;
+  {
+    auto ta = ar::Artifact::Open(artifact_dir, {.expected_id = {}});
+    if (!ta) {
+      std::cerr << "open artifact failed: " << ta.error().ToString() << "\n";
+      return 1;
+    }
+    arch = ta->model().architecture;
+    container = ta->model().container;
+    auto stored = llmp::spec::StoredSpec(*ta);
+    if (!stored) {
+      std::cerr << "stored spec failed: " << stored.error() << "\n";
+      return 1;
+    }
+    context = std::min<std::uint32_t>(opts.context, stored->stages.front().context);
+  }
   if (opts.tokens > context) {
     std::cerr << "tokens (" << opts.tokens << ") exceeds context (" << context << ")\n";
     return 1;
   }
   const std::uint32_t requested_max_w = *std::ranges::max_element(opts.widths);
-  const std::uint32_t layout_max_rows = std::max<std::uint32_t>(128U, requested_max_w);
-  auto layout = co::StageLayout(spec, 0, context, layout_max_rows);
-  if (!layout) {
-    std::cerr << "stage layout failed: " << layout.error() << "\n";
-    return 1;
-  }
-  std::uint32_t effective_max_verify = layout->max_rows;
-  const auto subs = md::SubSegmentRows(*layout);
-  if (!subs.empty()) effective_max_verify = std::min(effective_max_verify, subs.front());
-  if (opts.exact) effective_max_verify = std::min<std::uint32_t>(effective_max_verify, 8U);
-
-  std::vector<std::uint32_t> runnable_widths;
-  for (const std::uint32_t w : opts.widths) {
-    if (w <= effective_max_verify && w <= opts.tokens) runnable_widths.push_back(w);
-  }
-  const std::uint32_t max_verify_rows =
-      runnable_widths.empty() ? 1U : *std::ranges::max_element(runnable_widths);
-
-  const std::vector<std::int32_t> ids = BuildTokenSequence(*ta, vocab, opts.tokens);
-
-  // Collect setup shapes: decode (rows=1) and each runnable verify width at past=0
-  // and at the highest read class reached by `tokens`.
-  std::vector<pl::StepShape> shapes;
-  const auto add_shape = [&](const pl::StepShape& s) {
-    if (std::ranges::find(shapes, s) == shapes.end()) shapes.push_back(s);
-  };
-  for (std::uint32_t p = 0; p <= opts.tokens; p += kDefaultReadAlign) {
-    if (p + 1U <= context) add_shape(MakeShape(pl::Phase::kDecode, p, 1U, context, opts.exact));
-    for (const std::uint32_t w : runnable_widths) {
-      if (p + w <= context) add_shape(MakeShape(pl::Phase::kVerify, p, w, context, opts.exact));
-    }
-  }
-
-  std::vector<const md::StateLayoutDerived*> stage_layouts{&*layout};
-  std::vector<std::span<const co::BoundTensor>> artifacts{ts->tensors};
-  std::map<llmp::ir::WeightRef, std::pair<bool, std::uint32_t>> place;
-  for (const pl::StepShape& shape : shapes) {
-    auto step = co::BuildStep(spec, 0, shape,
-                              {.tensors = ts->tensors,
-                               .state = &*layout,
-                               .stages = stage_layouts,
-                               .artifacts = artifacts});
-    if (!step) {
-      std::cerr << "BuildStep failed: " << step.error() << "\n";
-      return 1;
-    }
-    for (const co::StepWeight& w : step->weights) {
-      const std::string& name = w.parts.front().first;
-      if (w.ref.expert_array) {
-        place[w.ref] = {true, ArrayIndex(*ta, name)};
-      } else {
-        const auto found = ta->FindResource(name);
-        if (!found) {
-          std::cerr << "missing resource: " << name << "\n";
-          return 1;
-        }
-        place[w.ref] = {false, *found};
-      }
-    }
-  }
-  auto slabs = en::ExpertSlabsOf(*ta, 256);
-  if (!slabs) {
-    std::cerr << "ExpertSlabsOf failed: " << slabs.error() << "\n";
-    return 1;
-  }
-
-  std::vector<llmp::spec::SourceValue> values;
-  if (const auto* approval = rt::FindApproval(arch, ta->sources())) {
-    for (const std::string_view gate : approval->gates) {
-      values.push_back({.key = std::string(gate), .value = true});
-    }
-  } else {
-    values = llmp::spec::PolicyGates(*mapping, spec, container, ts->architecture);
-  }
+  const std::uint32_t wanted_max_verify =
+      opts.exact ? std::min<std::uint32_t>(requested_max_w, 8U) : requested_max_w;
 
   const fs::path scratch = fs::temp_directory_path() /
                            std::format("llmp-verify-equiv-{}", static_cast<long>(::getpid()));
   fs::create_directories(scratch);
 
   en::PagedNode node{{.slot_bytes = en::kSlabSlotBytes}};
-  std::unique_ptr<BackendOwner> backend_owner;
+  std::shared_ptr<void> keep;
   std::unique_ptr<en::ModelRunner> runner;
   std::vector<en::PagedModel*> entered;
 
@@ -530,100 +437,48 @@ int main(int argc, char** argv) {
 
   const auto run_all = [&]() -> en::Status {
     if (auto x = node.Open(); !x) return x;
-    const auto pitch = slabs->pitch;
-    const auto stride = [&place, pitch](const llmp::ir::WeightRef& ref) -> std::uint64_t {
-      const auto at = place.find(ref);
-      if (at == place.end() || !at->second.first || at->second.second >= pitch.size()) return 0;
-      return pitch[at->second.second];
-    };
-    auto made_backend = en::CreateDeviceBackend(node, 0, {.lower = {.expert_stride = stride}});
-    if (!made_backend) return std::unexpected(made_backend.error());
-    backend_owner = std::make_unique<BackendOwner>(std::move(*made_backend));
-    kn::DeviceBackend& backend = backend_owner->backend();
 
-    const auto available = llmp::platform::AvailableMemoryBytes();
-    if (!available) return std::unexpected("available memory is unknown");
-    auto paid = en::ExecutionMetadataAllowance::Admit(node.catalog(), node.domain(), 128ULL << 20U,
-                                                      *available, 6ULL << 30U);
-    if (!paid) return std::unexpected(paid.error());
-    if (auto funded = backend.FundConstruction(
-            [paid = *paid](std::uint64_t n) { return paid->Charge(n); },
-            [paid = *paid](std::uint64_t n) { paid->Release(n); });
-        !funded) {
-      return std::unexpected(funded.error());
-    }
+    llmp::config::ModelEntry entry;
+    entry.name = "verify-equiv-check";
+    entry.artifact = artifact_dir.filename().string();
 
-    auto target_weights = std::make_unique<en::PagedWeights>();
-    if (auto x = target_weights->Open(artifact_dir); !x) return x;
-    en::PagedWeights* tw = target_weights.get();
+    rt::ModelSettings settings;
+    settings.name = entry.name;
+    settings.architecture = arch;
+    settings.container = container;
+    settings.context.value = context;
+    settings.prefill_chunk.value = std::max<std::uint32_t>(128U, wanted_max_verify);
+    settings.prefill_chunk.source = rt::SettingSource::kOverride;
+    settings.max_slots.value = 1;
+    settings.speculation.value = false;
+    settings.draft_rows.value = 0;
+    settings.history_rows.value = wanted_max_verify > 1U ? (wanted_max_verify - 1U) : 0U;
+    settings.history_rows.source = rt::SettingSource::kDerived;
+    settings.exact_verify.value = opts.exact;
+    settings.wave_read_align.value = kDefaultReadAlign;
 
-    auto ordinary = llmp::spec::DefaultPolicy(*mapping, values, {.context = context, .slots = 1},
-                                              {.architecture = ts->architecture,
-                                               .container = container});
-    if (!ordinary) return std::unexpected(ordinary.error());
-    pl::Policy policy;
-    if (!ordinary->empty()) {
-      auto parsed = pl::ParsePolicy(*ordinary);
-      if (!parsed) return std::unexpected(parsed.error());
-      policy = std::move(*parsed);
-    }
-    auto numerical = rt::AdmittedNumerics(spec, *ts, ta->sources(), spec.Digest(),
-                                          {.context = context, .slots = 1}, 0, backend.Backend());
-    if (!numerical) return std::unexpected(numerical.error());
-    policy.numerical = std::move(*numerical);
-    policy.active_stage = 0;
+    const rt::LlmBuild build =
+        rt::ComponentLlmBuild(node, artifact_dir.parent_path(), entry, 0, {.chat_assets = true});
+    auto parts = build(settings);
+    if (!parts) return std::unexpected(parts.error());
+    keep = std::move(parts->keep);
+    parts->config.slots.spill_directory = scratch;
 
-    auto stage0 = en::ComponentStepSource::Create({.spec = &spec,
-                                                   .stage = 0,
-                                                   .bindings = {.tensors = ts->tensors,
-                                                                .state = &*layout,
-                                                                .stages = stage_layouts,
-                                                                .artifacts = artifacts},
-                                                   .bound_digest = spec.Digest(),
-                                                   .mapping = mapping,
-                                                   .values = values,
-                                                   .slots = 1,
-                                                   .policy = std::move(policy),
-                                                   .backend = backend.Backend()});
-    if (!stage0) return std::unexpected(stage0.error());
+    const std::uint32_t read_align =
+        parts->config.slots.read_align > 0U ? parts->config.slots.read_align : kDefaultReadAlign;
+    const std::uint32_t effective_max_verify =
+        std::min<std::uint32_t>(parts->config.max_verify_rows, wanted_max_verify);
+    const std::uint32_t vocab =
+        parts->choice_vocabulary > 0U ? parts->choice_vocabulary : parts->logit_width;
+    const std::vector<std::int32_t> ids = BuildTokenSequence(
+        *parts->target_artifact, vocab, opts.tokens + std::max<std::uint32_t>(1U, effective_max_verify));
 
-    en::RunnerConfig config;
-    config.slots = {.model = "verify-equiv-check",
-                    .slots = 1,
-                    .stages = {{.name = "target", .layout = *layout}},
-                    .spec = spec.Digest(),
-                    .read_align = kDefaultReadAlign,
-                    .spill_place = {},
-                    .spill_directory = scratch,
-                    .invalidate = {},
-                    .drop_plans = {}};
-    config.weights.push_back(
-        {.weights = std::move(target_weights), .places = slabs->places, .slabs = slabs->slabs});
-    config.max_verify_rows = max_verify_rows;
-    config.setup_shapes = shapes;
-    config.launch =
-        [&](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
-      return backend.Launch(
-          {.base = node.pool().base, .size = llmp::base::Bytes(node.pool().bytes)});
-    };
-    config.kernel_memory = en::BackendKernelMemory(backend, "verify-equiv-check");
-    config.prepare = [&backend](std::span<const std::uint64_t> bases) {
-      return backend.BindWorkspaces(bases);
-    };
-    config.retire = [&backend] { backend.ReleaseWorkspaces(); };
-    config.weight_address = [&place, tw](const llmp::ir::WeightRef& ref,
-                                         llmp::format::PartRole) -> std::uint64_t {
-      const auto at = place.find(ref);
-      if (at == place.end()) return 0;
-      const auto [array, index] = at->second;
-      return array ? tw->array_address(index) : tw->resource_address(index);
-    };
-
-    auto created = en::ModelRunner::Create(node, std::move(config), std::move(*stage0), 0, 0);
+    auto created =
+        en::ModelRunner::Create(node, std::move(parts->config), std::move(parts->source), 0, 0);
     if (!created) return std::unexpected(created.error());
     runner = std::move(*created);
     entered.push_back(runner.get());
-    entered.push_back(backend_owner.get());
+
     if (auto x = runner->Setup(); !x) return x;
     if (auto x =
             node.MapWorkspace(runner->activations_needed(),
@@ -632,16 +487,16 @@ int main(int argc, char** argv) {
       return x;
     }
     const auto fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
-    node.SetHostFloor(runner->host_input_bytes() + runner->plan_floor_bytes() + (16ULL << 20U));
-    if (auto x = node.Start(llmp::base::Bytes(fixed + (tw->extents().size() * en::kPagedExtent) +
-                                              (4 * node.StateCapacity())));
+    node.SetHostFloor(runner->host_input_bytes() + runner->plan_floor_bytes() + kHostHeadroomBytes);
+    if (auto x = node.Start(llmp::base::Bytes(fixed + (runner->weights().size() * en::kPagedExtent) +
+                                              (4 * node.StateCapacity()) + kHostHeadroomBytes));
         !x) {
       return x;
     }
     if (auto x = runner->Register(); !x) return x;
-    if (auto x = runner->Bind(); !x) return x;
     node.Run();
-    if (auto x = runner->slots().SelectSlots(std::vector<std::uint32_t>{0}); !x) return x;
+    if (auto x = runner->Bind(); !x) return x;
+    if (auto x = runner->slots().SelectSlots(std::array<std::uint32_t, 1>{0}); !x) return x;
 
     return node.WithRequest(0, runner->slots().execution(), "verify-equiv-check", [&]() -> en::Status {
       const auto extract_logits = [](const en::StepReport& res,
@@ -660,15 +515,21 @@ int main(int argc, char** argv) {
       std::vector<std::vector<float>> baseline(opts.tokens);
       for (std::uint32_t p = 0; p < opts.tokens; ++p) {
         const std::span<const std::int32_t> tok(ids.data() + p, 1U);
-        std::vector<en::SegmentWork> work{{.tokens = tok, .bytes = {}, .history = ids}};
-        auto ran = runner->RunStep({.shape = MakeShape(pl::Phase::kDecode, p, 1U, context, false),
-                                    .work = work,
-                                    .advance = true,
-                                    .ahead = {}});
+        const std::span<const std::int32_t> hist(ids.data(), p + 1U);
+        std::vector<en::SegmentWork> work{{.tokens = tok, .bytes = {}, .history = hist}};
+        auto ran = runner->RunStep(
+            {.shape = MakeShape(pl::Phase::kDecode, p, 1U, context, read_align, false),
+             .work = work,
+             .advance = true,
+             .ahead = {}});
         if (!ran) return std::unexpected(ran.error().what);
         if (auto ok = extract_logits(*ran, baseline[p]); !ok) return ok;
         if (baseline[p].empty()) return std::unexpected("decode step produced empty logits");
       }
+
+      const std::size_t row_vocab = baseline[0].size();
+      const std::size_t compare_vocab =
+          (vocab > 0U && vocab < row_vocab) ? static_cast<std::size_t>(vocab) : row_vocab;
 
       // 2. Multi-row verify equivalence for each requested width.
       for (const std::uint32_t w : opts.widths) {
@@ -701,22 +562,22 @@ int main(int argc, char** argv) {
           std::uint32_t step_rows = w;
           if (opts.exact) {
             while (step_rows > 1U &&
-                   (p + step_rows + kDefaultReadAlign - 1U) / kDefaultReadAlign !=
-                       (p + 1U + kDefaultReadAlign - 1U) / kDefaultReadAlign) {
+                   (p + step_rows + read_align - 1U) / read_align !=
+                       (p + 1U + read_align - 1U) / read_align) {
               --step_rows;
             }
           }
           const std::span<const std::int32_t> toks(ids.data() + p, step_rows);
-          std::vector<en::SegmentWork> work{{.tokens = toks, .bytes = {}, .history = ids}};
+          const std::span<const std::int32_t> hist(ids.data(), p + step_rows);
+          std::vector<en::SegmentWork> work{{.tokens = toks, .bytes = {}, .history = hist}};
           auto ran = runner->RunStep(
-              {.shape = MakeShape(pl::Phase::kVerify, p, step_rows, context, opts.exact),
+              {.shape = MakeShape(pl::Phase::kVerify, p, step_rows, context, read_align, opts.exact),
                .work = work,
                .advance = false,
                .ahead = {}});
           if (!ran) return std::unexpected(ran.error().what);
           if (auto acc = runner->slots().Accept(0, step_rows); !acc) return acc;
           if (auto ok = extract_logits(*ran, multi_logits); !ok) return ok;
-          const std::size_t row_vocab = baseline[p].size();
           if (multi_logits.size() != static_cast<std::size_t>(step_rows) * row_vocab) {
             return std::unexpected(std::format(
                 "verify step returned {} floats, expected {} ({} rows x {} vocab)",
@@ -728,10 +589,15 @@ int main(int argc, char** argv) {
             const std::optional<std::int32_t> target_tok =
                 (pos + 1U < opts.tokens) ? std::optional<std::int32_t>{ids[pos + 1U]}
                                          : std::nullopt;
-            AccumulateRow(baseline[pos],
-                          std::span<const float>(multi_logits).subspan(r * row_vocab, row_vocab),
-                          target_tok, kl_sum, kl_max, max_abs_dlogprob, dnll_sum, dnll_count,
-                          argmax_matches, hard_mismatches);
+            if (auto acc_ok = AccumulateRow(
+                    std::span<const float>(baseline[pos]).subspan(0, compare_vocab),
+                    std::span<const float>(multi_logits).subspan(r * row_vocab, compare_vocab),
+                    target_tok, kl_sum, kl_max, max_abs_dlogprob, dnll_sum, dnll_count,
+                    argmax_matches, hard_mismatches);
+                !acc_ok) {
+              return std::unexpected(
+                  std::format("width {} pos {}: {}", w, pos, acc_ok.error()));
+            }
             ++compared;
           }
           p += step_rows;
@@ -750,24 +616,30 @@ int main(int argc, char** argv) {
 
       // 3. Steady-state timing pass at fixed `past` to measure plain_ms, c0, c1.
       if (opts.iters > 0U) {
+        const std::uint32_t max_rows_needed = std::max<std::uint32_t>(1U, effective_max_verify);
         const std::uint32_t timing_past =
-            std::min<std::uint32_t>(runner->slots().positions(0), context - max_verify_rows);
+            std::min<std::uint32_t>(runner->slots().positions(0), context - max_rows_needed);
         if (runner->slots().positions(0) != timing_past) {
           if (auto cleared = runner->slots().Clear(0); !cleared) return cleared;
           for (std::uint32_t p = 0; p < timing_past; ++p) {
             const std::span<const std::int32_t> tok(ids.data() + p, 1U);
-            std::vector<en::SegmentWork> work{{.tokens = tok, .bytes = {}, .history = ids}};
-            auto ran = runner->RunStep({.shape = MakeShape(pl::Phase::kDecode, p, 1U, context, false),
-                                        .work = work,
-                                        .advance = true,
-                                        .ahead = {}});
+            const std::span<const std::int32_t> hist(ids.data(), p + 1U);
+            std::vector<en::SegmentWork> work{{.tokens = tok, .bytes = {}, .history = hist}};
+            auto ran = runner->RunStep(
+                {.shape = MakeShape(pl::Phase::kDecode, p, 1U, context, read_align, false),
+                 .work = work,
+                 .advance = true,
+                 .ahead = {}});
             if (!ran) return std::unexpected(ran.error().what);
           }
         }
-        const auto time_phase = [&](pl::Phase phase, std::uint32_t rows) -> std::expected<double, std::string> {
-          const std::span<const std::int32_t> toks(ids.data(), rows);
-          std::vector<en::SegmentWork> work{{.tokens = toks, .bytes = {}, .history = ids}};
-          const pl::StepShape shape = MakeShape(phase, timing_past, rows, context, opts.exact);
+        const auto time_phase = [&](pl::Phase phase,
+                                    std::uint32_t rows) -> std::expected<double, std::string> {
+          const std::span<const std::int32_t> toks(ids.data() + timing_past, rows);
+          const std::span<const std::int32_t> hist(ids.data(), timing_past + rows);
+          std::vector<en::SegmentWork> work{{.tokens = toks, .bytes = {}, .history = hist}};
+          const pl::StepShape shape =
+              MakeShape(phase, timing_past, rows, context, read_align, opts.exact);
           const auto one = [&]() -> en::Status {
             auto ran = runner->RunStep({.shape = shape, .work = work, .advance = false, .ahead = {}});
             if (!ran) return std::unexpected(ran.error().what);
@@ -831,10 +703,9 @@ int main(int argc, char** argv) {
   const auto retired = node.TearDown(entered);
   if (retired) {
     runner.reset();
-    backend_owner.reset();
+    keep.reset();
   } else {
     std::ignore = runner.release();
-    std::ignore = backend_owner.release();
     std::cerr << "teardown failed: " << retired.error() << "\n";
   }
   std::error_code ec;
