@@ -2242,6 +2242,7 @@ class Llm : public Served {
   void InitCrossHistoryMetadata();
   execution::CrossHistoryKey CrossHistoryKeyFor(const Branch& branch) const;
   void PublishCrossHistory(Branch& branch);
+  void PublishCrossHistory(Branch& branch, std::span<const std::int32_t> committed);
   bool SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch,
                       bool need_logits = false);
   // Whether a greedy drafterless unit of `branch` may have its verify filled

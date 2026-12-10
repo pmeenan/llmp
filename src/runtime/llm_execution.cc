@@ -1165,12 +1165,6 @@ en::DecodingPolicy Llm::Policy() {
                                           std::size_t want) -> en::HistoryProposal {
       const auto branch = this->branch(slot);
       if (!branch || anchor_only_[slot]) return {};
-      if (!drafted.empty() && draft_proposals_.at(slot).size() > drafted.size()) {
-        draft_proposals_.at(slot).resize(drafted.size());
-        if (draft_confidences_.at(slot).size() > drafted.size()) {
-          draft_confidences_.at(slot).resize(drafted.size());
-        }
-      }
       auto given = HistoryProposalsMatch(**branch, history, drafted, want);
       history_given_.at(slot) =
           static_cast<std::uint32_t>(std::min<std::size_t>(given.tokens.size(), want));
@@ -1178,6 +1172,14 @@ en::DecodingPolicy Llm::Policy() {
       return given;
     };
   }
+  policy.trim_drafts = [this](std::uint32_t slot, std::size_t keep) {
+    if (draft_proposals_.at(slot).size() > keep) {
+      draft_proposals_.at(slot).resize(keep);
+    }
+    if (draft_confidences_.at(slot).size() > keep) {
+      draft_confidences_.at(slot).resize(keep);
+    }
+  };
   // A drafter's proposal a row: its head's most likely token (or sampled draft
   // under stochastic sampling).
   // (A drafter that returns its next features has them after its logits.)
@@ -2203,13 +2205,14 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - verify_started)
             .count();
     bool uniform = true;
+    bool uniform_history = false;
     std::uint32_t width = 0;
     std::uint32_t max_past = 0;
     for (std::size_t i = 0; i < units.size(); ++i) {
       const en::DecodeOutcome& out = report.outcomes[i];
       const bool draft_refused =
           std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
-      if (out.refusal || draft_refused || out.history_proposed || out.history_chained > 0 ||
+      if (out.refusal || draft_refused || out.history_chained > 0 ||
           units[i].step.left <= out.proposed.size()) {
         uniform = false;
         break;
@@ -2217,15 +2220,21 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       const auto w = static_cast<std::uint32_t>(out.proposed.size());
       if (i == 0) {
         width = w;
-      } else if (w != width) {
+        uniform_history = out.history_proposed;
+      } else if (w != width || out.history_proposed != uniform_history) {
         uniform = false;
         break;
       }
       max_past = std::max(max_past, units[i].step.position);
     }
     if (uniform) {
-      speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(units.size()), max_past, width,
-                                      step_ms);
+      if (uniform_history) {
+        speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(units.size()), max_past,
+                                            width, step_ms);
+      } else {
+        speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(units.size()), max_past, width,
+                                        step_ms);
+      }
     }
   }
   std::uint32_t complete = 0;
@@ -3498,6 +3507,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - verify_started)
             .count();
     bool uniform = true;
+    bool uniform_history = false;
     std::uint32_t verified_width = 0;
     std::uint32_t max_past = 0;
     for (std::size_t k = 0; k < spec_work.size(); ++k) {
@@ -3505,7 +3515,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       const en::DecodeOutcome& out = report.outcomes[k];
       const bool draft_refused =
           std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
-      if (out.refusal || draft_refused || out.history_proposed || out.history_chained > 0 ||
+      if (out.refusal || draft_refused || out.history_chained > 0 ||
           unit.step.left <= out.proposed.size()) {
         uniform = false;
         break;
@@ -3513,15 +3523,21 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       const auto w = static_cast<std::uint32_t>(out.proposed.size());
       if (k == 0) {
         verified_width = w;
-      } else if (w != verified_width) {
+        uniform_history = out.history_proposed;
+      } else if (w != verified_width || out.history_proposed != uniform_history) {
         uniform = false;
         break;
       }
       max_past = std::max(max_past, unit.step.position);
     }
     if (uniform) {
-      speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
-                                      verified_width, step_ms);
+      if (uniform_history) {
+        speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
+                                            verified_width, step_ms);
+      } else {
+        speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
+                                        verified_width, step_ms);
+      }
     }
   }
   if (!verify_ran && (!prompts.empty() || spec_indices.size() < generations.size())) {

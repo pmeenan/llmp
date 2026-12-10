@@ -616,4 +616,44 @@ TEST(VerifyWidthSelectorTest, ExportAndSeedCostsWarmStartAndLiveOverride) {
   EXPECT_FALSE(uncal.plain_calibrated);
 }
 
+TEST(VerifyWidthSelectorTest, ObserveVerifyOnlyCostDerivesPlainMsWithoutW0) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector sel(7U);
+
+  // Calibrate w >= 1 OLS: c0 = 15.0 ms, c1 = 2.0 ms/row. Never observe w == 0.
+  sel.ObserveCost(1U, 0U, 1U, 17.0);
+  sel.ObserveCost(1U, 0U, 3U, 21.0);
+  sel.ObserveCost(1U, 0U, 7U, 29.0);
+  const auto before = sel.CostModel(1U, 0U);
+  ASSERT_TRUE(before.calibrated);
+  EXPECT_FALSE(before.plain_calibrated);
+  EXPECT_NEAR(before.c0, 15.0, 1e-6);
+  EXPECT_NEAR(before.c1, 2.0, 1e-6);
+
+  // Uniform history-preempted verify of 5 drafts takes 21.0 ms = 11.0 + 2.0 * 5.
+  sel.ObserveVerifyOnlyCost(1U, 0U, 5U, 21.0);
+  const auto after = sel.CostModel(1U, 0U);
+  EXPECT_TRUE(after.calibrated);
+  EXPECT_TRUE(after.plain_calibrated);
+  EXPECT_NEAR(after.plain_ms, 11.0, 1e-6);
+
+  // Small-width live update refines derived plain_ms via EMA.
+  sel.ObserveVerifyOnlyCost(1U, 0U, 2U, 13.0);  // derived = 13.0 - 4.0 = 9.0 -> avg = 10.0
+  const auto refined = sel.CostModel(1U, 0U);
+  EXPECT_TRUE(refined.plain_calibrated);
+  EXPECT_NEAR(refined.plain_ms, 10.0, 1e-6);
+
+  // Deferred derivation: verify-only observed before OLS calibrates c1 still
+  // unlocks plain_calibrated once OLS finishes.
+  sel.ObserveVerifyOnlyCost(2U, 0U, 4U, 28.0);
+  EXPECT_FALSE(sel.CostModel(2U, 0U).plain_calibrated);
+  sel.ObserveCost(2U, 0U, 1U, 26.0);
+  sel.ObserveCost(2U, 0U, 2U, 29.0);
+  sel.ObserveCost(2U, 0U, 3U, 32.0);  // c0 = 23.0, c1 = 3.0 -> plain = 28.0 - 12.0 = 16.0
+  const auto deferred = sel.CostModel(2U, 0U);
+  EXPECT_TRUE(deferred.calibrated);
+  EXPECT_TRUE(deferred.plain_calibrated);
+  EXPECT_NEAR(deferred.plain_ms, 16.0, 1e-6);
+}
+
 }  // namespace

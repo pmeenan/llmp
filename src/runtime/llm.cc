@@ -281,15 +281,16 @@ execution::CrossHistoryKey Llm::CrossHistoryKeyFor(const Branch& branch) const {
           .tokenizer_fingerprint = tokenizer_fingerprint_};
 }
 
-void Llm::PublishCrossHistory(Branch& branch) {
+void Llm::PublishCrossHistory(Branch& branch, std::span<const std::int32_t> committed) {
   if (!has_history_ || tokenizer_fingerprint_.empty()) return;
-  if (branch.history_.size() <= branch.cross_published_len_) return;
-  const auto delta =
-      std::span<const std::int32_t>(branch.history_).subspan(branch.cross_published_len_);
+  if (committed.size() <= branch.cross_published_len_) return;
+  const auto delta = committed.subspan(branch.cross_published_len_);
   cross_history_pool().AppendSegment(CrossHistoryKeyFor(branch), branch.conv_id_, delta,
                                      excluded_history_tokens_);
-  branch.cross_published_len_ = branch.history_.size();
+  branch.cross_published_len_ = committed.size();
 }
+
+void Llm::PublishCrossHistory(Branch& branch) { PublishCrossHistory(branch, branch.history_); }
 
 void Llm::Branch::set_principal_scope(std::string scope) {
   if (principal_scope_ == scope) return;

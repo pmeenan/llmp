@@ -1411,6 +1411,12 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
             "would overwrite its accepted rows' window)",
             verify_rows, subs.front()));
     }
+    const bool is_moe =
+        std::ranges::any_of(hold->spec.stages.front().layers, [](const spec::Layer& layer) {
+          return std::ranges::any_of(layer.components, [](const spec::ComponentRef& c) {
+            return c.kind == "ffn.moe" || ParamIntOr(c, "experts") > 1U;
+          });
+        });
     const std::uint32_t read_align = serving_policy->read_align();
     engine::DecodingMode mode;
     if (speculate)
@@ -1440,14 +1446,16 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
               .combine = engine::DecodingMode::Drafters::kCascade,
               .row_invariant = settings.exact_verify.value,
               .history_depth = history_rows,
-              .adaptive_history = true};
+              .adaptive_history = true,
+              .is_moe = is_moe};
     else if (history_rows != 0)
       mode = {.kind = engine::DecodingMode::Kind::kSpeculative,
               .drafters = {},
               .combine = engine::DecodingMode::Drafters::kCascade,
               .row_invariant = settings.exact_verify.value,
               .history_depth = history_rows,
-              .adaptive_history = true};
+              .adaptive_history = true,
+              .is_moe = is_moe};
     auto execution_domain = options.execution_domain;
     if (!execution_domain && !metadata) {
       auto admitted = admit_metadata();

@@ -1533,11 +1533,8 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   const bool hybrid_default = has_drafter && s.speculation.value;
   const bool by_default =
       hybrid_default || (!has_drafter && qualified_class && facts.container == "gguf");
-  const bool is_moe = facts.has_moe || facts.prefill_geometry.experts > 1U;
   const std::uint32_t default_history_rows =
-      by_default ? ((!is_moe && !s.exact_verify.value) ? kDefaultDenseHistoryRows
-                                                       : kDefaultHistoryRows)
-                 : 0U;
+      by_default ? (!s.exact_verify.value ? kDefaultDenseHistoryRows : kDefaultHistoryRows) : 0U;
   s.history_rows = Pick<std::uint32_t>(
       U32(entry.Integer("history_rows")), basis("history_rows"), {}, {}, {}, {},
       default_history_rows,

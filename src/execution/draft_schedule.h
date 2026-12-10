@@ -184,6 +184,14 @@ class VerifyWidthSelector {
   void ObserveCost(std::uint32_t wave_width, std::size_t context_band, std::uint32_t width,
                    double duration_ms) noexcept;
 
+  // Records a drafter-free verify-only step timing (e.g., uniform history-copy
+  // preemption verifying `1 + history_drafts` rows without running a drafter).
+  // When `c1` is calibrated, derives `plain_ms = max(0.01, step_ms - c1 * w_h)`
+  // (clamped `< c0` when `step_ms < c0`) and marks `plain_calibrated = true`
+  // without needing a dedicated `w == 0` plain-decode probe.
+  void ObserveVerifyOnlyCost(std::uint32_t wave_width, std::size_t context_band,
+                             std::uint32_t history_drafts, double step_ms) noexcept;
+
   // Exports calibrated cells (plain_calibrated || calibrated) for persistence
   // across restarts/swaps, and seeds cells from persisted cost models so model
   // swaps start warm with the measured hardware verify slope.
@@ -197,8 +205,15 @@ class VerifyWidthSelector {
     double mean_ms = 0.0;
     std::uint32_t count = 0;
   };
+  struct VerifyOnlyTiming {
+    double mean_ms = 0.0;
+    double mean_drafts = 0.0;
+    std::uint32_t count = 0;
+  };
   struct CostCell {
     std::array<WidthTiming, AcceptanceProfile::kMaxDepth + 1> timings{};
+    VerifyOnlyTiming verify_only{};
+    WidthTiming derived_plain{};
     std::uint8_t plain_probe_attempts = 0;
     double seeded_plain_ms = 0.0;
     double seeded_c0 = 0.0;

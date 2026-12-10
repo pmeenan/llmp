@@ -3180,11 +3180,17 @@ TEST_F(EngineLlmTest, DrafterlessWaveOfProposingAndNonProposingUnitsRunsOneVerif
   std::array<rt::GenerateOptions, 2> options;  // outlive the sessions
   std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
   for (std::size_t i = 0; i < 2; ++i) {
+    // Isolate each branch's principal scope so live cross-history publishing
+    // during BeginGeneration does not add cross-branch drafts compared to the
+    // isolated solo runs above.
+    const std::string scope = std::format("filled-verify-branch-{}", i);
+    BranchAt(i).set_principal_scope(scope);
     std::vector<float> head;
     std::uint32_t reused = 0;
     ASSERT_TRUE(BranchAt(i).PreparePrompt(*prompts[i], 0, head, reused));
     options[i].max_tokens = 24;
     options[i].stop = false;
+    options[i].principal_scope = scope;
     auto opened = BranchAt(i).BeginGeneration(head, options[i], outputs[i]);
     ASSERT_TRUE(opened);
     sessions[i].reset(opened->release());
@@ -3260,11 +3266,17 @@ TEST_F(EngineLlmTest, DrafterlessFilledVerifyKeepsTheGreedyChainAndCountsOnlyDra
   std::array<rt::GenerateOptions, 2> options;  // outlive the sessions
   std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
   for (std::size_t i = 0; i < 2; ++i) {
+    // Isolate each branch's principal scope so live cross-history publishing
+    // during BeginGeneration does not add cross-branch drafts compared to the
+    // isolated solo runs above.
+    const std::string scope = std::format("filled-verify-branch-{}", i);
+    BranchAt(i).set_principal_scope(scope);
     std::vector<float> head;
     std::uint32_t reused = 0;
     ASSERT_TRUE(BranchAt(i).PreparePrompt(*prompts[i], 0, head, reused));
     options[i].max_tokens = 24;
     options[i].stop = false;
+    options[i].principal_scope = scope;
     auto opened = BranchAt(i).BeginGeneration(head, options[i], outputs[i]);
     ASSERT_TRUE(opened);
     sessions[i].reset(opened->release());
@@ -3318,11 +3330,17 @@ TEST_F(EngineLlmTest, ExactVerifyFillStopsAtTheReadClassTheRealRowsStopBefore) {
   std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
   const std::size_t built_before = source_->built().size();
   for (std::size_t i = 0; i < 2; ++i) {
+    // Isolate each branch's principal scope so live cross-history publishing
+    // during BeginGeneration does not add cross-branch drafts compared to the
+    // isolated solo runs above.
+    const std::string scope = std::format("filled-verify-branch-{}", i);
+    BranchAt(i).set_principal_scope(scope);
     std::vector<float> head;
     std::uint32_t reused = 0;
     ASSERT_TRUE(BranchAt(i).PreparePrompt(*prompts[i], 0, head, reused));
     options[i].max_tokens = 24;
     options[i].stop = false;
+    options[i].principal_scope = scope;
     auto opened = BranchAt(i).BeginGeneration(head, options[i], outputs[i]);
     ASSERT_TRUE(opened);
     sessions[i].reset(opened->release());
@@ -3385,11 +3403,17 @@ TEST_F(EngineLlmTest, DrafterlessKeptFillerIsReplyNotAcceptedDrafts) {
   std::array<rt::GenerateOptions, 2> options;  // outlive the sessions
   std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
   for (std::size_t i = 0; i < 2; ++i) {
+    // Isolate each branch's principal scope so live cross-history publishing
+    // during BeginGeneration does not add cross-branch drafts compared to the
+    // isolated solo runs above.
+    const std::string scope = std::format("filled-verify-branch-{}", i);
+    BranchAt(i).set_principal_scope(scope);
     std::vector<float> head;
     std::uint32_t reused = 0;
     ASSERT_TRUE(BranchAt(i).PreparePrompt(*prompts[i], 0, head, reused));
     options[i].max_tokens = 24;
     options[i].stop = false;
+    options[i].principal_scope = scope;
     auto opened = BranchAt(i).BeginGeneration(head, options[i], outputs[i]);
     ASSERT_TRUE(opened);
     sessions[i].reset(opened->release());
@@ -5185,6 +5209,48 @@ TEST_F(EngineLlmTest, VerifyWidthSelectorCostsPersistAcrossModelRestart) {
   EXPECT_NEAR(after.plain_ms, 11.0, 1e-4);
   EXPECT_NEAR(after.c0, 15.0, 1e-4);
   EXPECT_NEAR(after.c1, 2.0, 1e-4);
+}
+
+TEST_F(EngineLlmTest, CrossHistoryLivePublishAfterPrefillBeforeGenerationFinishes) {
+  slot_count_ = 2;
+  StartHistoryOnly();
+  llmp::execution::CrossHistoryPool pool;
+  llm_->set_cross_history_pool(&pool);
+
+  const std::string scope = "live-publish-scope";
+  Open({&BranchAt(0), &BranchAt(1)});
+  BranchAt(0).set_principal_scope(scope);
+  BranchAt(1).set_principal_scope(scope);
+
+  const std::vector<std::int32_t> prompt_a{41, 42, 43, 44, 45, 46, 47, 48, 49, 50};
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_a, 0, head, reused));
+
+  // Verify live cross-history hit on Branch 1 while Branch 0 is STILL
+  // mid-generation (inside on_tokens, before Finish() runs).
+  bool checked_mid_flight = false;
+  rt::GenerateOptions opts;
+  opts.max_tokens = 8;
+  opts.stop = false;
+  opts.principal_scope = scope;
+  opts.on_tokens = [&](std::span<const std::int32_t>) -> bool {
+    if (!checked_mid_flight) {
+      checked_mid_flight = true;
+      const std::vector<std::int32_t> query{41, 42, 43, 44, 45, 46};
+      const auto hit =
+          rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), query, {}, 4);
+      EXPECT_EQ(hit.source, llmp::execution::ProposalSource::kCrossHistory);
+      EXPECT_EQ(hit.tokens, (std::vector<std::int32_t>{47, 48, 49, 50}));
+    }
+    return true;
+  };
+  rt::Generation out;
+  ASSERT_TRUE(BranchAt(0).Generate(head, opts, out));
+  EXPECT_TRUE(checked_mid_flight);
+
+  Close();
+  llm_->set_cross_history_pool(nullptr);
 }
 
 }  // namespace

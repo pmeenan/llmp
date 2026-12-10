@@ -97,7 +97,8 @@ void AdaptiveDraftController::Observe(std::uint32_t proposed, std::uint32_t acce
     ++full_accept_streak_;
     if (current_depth_ < config_.max_depth &&
         (ema_ >= config_.grow_threshold || full_accept_streak_ >= 2U)) {
-      const std::uint32_t step = (full_accept_streak_ >= 3U && ema_ >= 0.85) ? 2U : 1U;
+      const std::uint32_t step =
+          proposed >= 4U ? 4U : ((full_accept_streak_ >= 3U && ema_ >= 0.85) ? 2U : 1U);
       current_depth_ = std::min(config_.max_depth, current_depth_ + step);
       since_overshoot_ = 0;
     } else if (current_depth_ < config_.max_depth) {

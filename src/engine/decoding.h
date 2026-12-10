@@ -201,9 +201,13 @@ struct DecodingMode {
   // Hybrid mode (!drafters.empty() && history_depth > 0): minimum history
   // proposal length required on every live slot in a wave to opportunistically
   // preempt the GPU drafter pass and verify history proposals directly.
-  // Zero uses the default: max(drafter_max_rows + 1, 4) (capped to
-  // history_depth when history_depth >= max(drafter_max_rows, 4)).
+  // Zero uses the default: clamp(drafter_max_rows / 2 + 1, 4, history_depth)
+  // for block or wide (>= 5) drafters, and max(drafter_max_rows + 1, 4) for
+  // narrow autoregressive drafters.
   std::uint32_t history_preempt_min = 0;
+  // True when the target model contains Mixture-of-Experts layers; enables
+  // MoE-aware verify step-up guardrails above 8 rows.
+  bool is_moe = false;
   // A verify's most rows: the anchor and the wider of drafter proposals
   // (summed for cascade, maxed for alternatives) or history_depth.
   std::uint32_t verify_rows() const;
@@ -309,6 +313,10 @@ struct DecodingPolicy {
   // before it only). A unit cut this way teaches no adaptive depth. Unset:
   // every proposal is verified.
   std::function<void(std::span<const std::uint32_t> slots, std::span<std::uint32_t> keep)> admit;
+  // Optional notification when the orchestrator truncates a slot's neural
+  // drafter proposals before verification (e.g. adaptive verify-width trim or
+  // prefix-rollback tail splice) so policy-owned proposal metadata stays aligned.
+  std::function<void(std::uint32_t slot, std::size_t keep)> trim_drafts;
   // A drafterless speculative mode's proposals (DecodingMode::history_depth):
   // for the unit on `slot`, whose `history` is every token through its anchor
   // (generated tokens included), up to `want` tokens that may follow it
@@ -498,6 +506,8 @@ class DecodingOrchestrator {
   }
   void ObserveVerifyCost(std::uint32_t wave_width, std::uint32_t max_past_positions,
                          std::uint32_t verify_width, double duration_ms);
+  void ObserveVerifyOnlyCost(std::uint32_t wave_width, std::uint32_t max_past_positions,
+                             std::uint32_t history_drafts, double duration_ms);
   const DrafterChoice& choice(std::uint32_t slot) const { return choice_.at(slot); }
 
  private:

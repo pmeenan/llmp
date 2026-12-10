@@ -88,6 +88,10 @@ std::expected<std::unique_ptr<Llm::GenerationSession>, std::string> Llm::BeginGe
     branch.cross_published_len_ = 0;
     branch.conv_id_ = NextCrossHistoryConvId();
   }
+  // Publish the prompt tokens immediately after Prefill / ReusePrompt (once
+  // principal_scope is reconciled) so parallel sibling requests get live
+  // CrossHistoryPool hits before this generation finishes.
+  PublishCrossHistory(branch);
   branch.generation_active_ = true;
   auto session =
       std::unique_ptr<GenerationSession>(new GenerationSession(*this, branch, options, out));
@@ -542,6 +546,10 @@ Status Llm::GenerationSession::ApplyTokens(std::vector<std::int32_t> kept,
               "completed generation exceeded its funded token bound");
   position_ += static_cast<std::uint32_t>(kept.size());
   all_.insert(all_.end(), kept.begin(), kept.end());
+  constexpr std::size_t kLiveCrossPublishStride = 256U;
+  if (position_ >= branch_.cross_published_len_ + kLiveCrossPublishStride) {
+    model_.PublishCrossHistory(branch_, std::span<const std::int32_t>(all_).first(position_));
+  }
   for (std::size_t i = 0; i < kept.size() && out_.tokens.size() < options_.max_tokens; ++i) {
     std::int32_t token = kept[i];
     if (options_.tool_sampling && i + 1 == kept.size() &&

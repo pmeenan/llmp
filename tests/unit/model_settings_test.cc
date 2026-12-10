@@ -903,23 +903,23 @@ TEST(ModelSettings, DenseVsMoeAndExactVerifyHistoryRowsDefaults) {
     EXPECT_EQ(res->history_rows.value, llmp::runtime::kDefaultDenseHistoryRows);
     EXPECT_EQ(res->history_rows.value, 15U);
   }
-  // MoE (has_moe = true) drafterless qualified GGUF stays at kDefaultHistoryRows (7).
+  // MoE (has_moe = true) drafterless qualified GGUF also defaults to 15 (guarded in decoding).
   {
     auto moe_facts = dense_facts;
     moe_facts.has_moe = true;
     const auto res = ResolveSettings(Model("g4-moe"), moe_facts, nullptr, false);
     ASSERT_TRUE(res) << res.error();
-    EXPECT_EQ(res->history_rows.value, llmp::runtime::kDefaultHistoryRows);
-    EXPECT_EQ(res->history_rows.value, 7U);
+    EXPECT_EQ(res->history_rows.value, llmp::runtime::kDefaultDenseHistoryRows);
+    EXPECT_EQ(res->history_rows.value, 15U);
   }
-  // MoE via prefill_geometry.experts > 1 also stays at 7.
+  // MoE via prefill_geometry.experts > 1 also defaults to 15.
   {
     auto moe_geom = dense_facts;
     moe_geom.prefill_geometry.valid = true;
     moe_geom.prefill_geometry.experts = 16;
     const auto res = ResolveSettings(Model("g4-moe-geom"), moe_geom, nullptr, false);
     ASSERT_TRUE(res) << res.error();
-    EXPECT_EQ(res->history_rows.value, llmp::runtime::kDefaultHistoryRows);
+    EXPECT_EQ(res->history_rows.value, llmp::runtime::kDefaultDenseHistoryRows);
   }
   // Dense with exact_verify = true stays at 7 (within kExactVerifyRows = 8).
   {
@@ -930,7 +930,7 @@ TEST(ModelSettings, DenseVsMoeAndExactVerifyHistoryRowsDefaults) {
     EXPECT_TRUE(res->exact_verify.value);
     EXPECT_EQ(res->history_rows.value, llmp::runtime::kDefaultHistoryRows);
   }
-  // Hybrid with drafter: dense -> 15, MoE -> 7.
+  // Hybrid with drafter: both dense and MoE default to 15 when !exact_verify.
   {
     auto hybrid_entry = Model("hybrid", true);
     auto dense_hybrid = Facts("deepseek4", "dflash");
@@ -943,7 +943,7 @@ TEST(ModelSettings, DenseVsMoeAndExactVerifyHistoryRowsDefaults) {
     moe_hybrid.has_moe = true;
     const auto res_moe = ResolveSettings(hybrid_entry, moe_hybrid, nullptr, false);
     ASSERT_TRUE(res_moe) << res_moe.error();
-    EXPECT_EQ(res_moe->history_rows.value, llmp::runtime::kDefaultHistoryRows);
+    EXPECT_EQ(res_moe->history_rows.value, llmp::runtime::kDefaultDenseHistoryRows);
   }
 }
 

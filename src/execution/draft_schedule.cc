@@ -192,8 +192,13 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
   const bool has_live_plain = cell.timings[0].count > 0U &&
                               std::isfinite(cell.timings[0].mean_ms) &&
                               cell.timings[0].mean_ms > 1e-6;
-  const bool has_plain = has_live_plain || cell.seeded_plain;
-  const double observed_plain_ms = has_live_plain ? cell.timings[0].mean_ms : cell.seeded_plain_ms;
+  const bool has_derived_plain = cell.derived_plain.count > 0U &&
+                                 std::isfinite(cell.derived_plain.mean_ms) &&
+                                 cell.derived_plain.mean_ms > 1e-6;
+  bool has_plain = has_live_plain || has_derived_plain || cell.seeded_plain;
+  double observed_plain_ms =
+      has_live_plain ? cell.timings[0].mean_ms
+                     : (has_derived_plain ? cell.derived_plain.mean_ms : cell.seeded_plain_ms);
 
   // Fit OLS strictly over positive widths w >= 1 (which include the fixed
   // drafter pass); w == 0 is priced separately at plain_ms.
@@ -254,6 +259,18 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
     } else if (has_plain) {
       c0 = observed_plain_ms / prior_plain_ratio;
       c1 = c0 * prior_c1;
+    }
+  }
+
+  if (!has_plain && calibrated && cell.verify_only.count > 0U &&
+      std::isfinite(cell.verify_only.mean_ms) && cell.verify_only.mean_ms > 1e-6) {
+    double derived = std::max(0.01, cell.verify_only.mean_ms - (c1 * cell.verify_only.mean_drafts));
+    if (cell.verify_only.mean_ms < c0) {
+      derived = std::min(derived, std::nextafter(c0, 0.0));
+    }
+    if (std::isfinite(derived) && derived > 1e-6) {
+      observed_plain_ms = derived;
+      has_plain = true;
     }
   }
 
@@ -346,7 +363,7 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   if (best_w > 0U && state.steps_since_probe >= 1U &&
       (wave_width >= 2U || AvgExpectedTokens(profiles, best_w) < 3.0)) {
     const CostCell& cell = costs_[WaveIndex(wave_width)][band];
-    if (cell.timings[0].count == 0U && !cell.seeded_plain &&
+    if (!CostModel(wave_width, band).plain_calibrated &&
         cell.plain_probe_attempts < kMaxPlainProbeAttempts) {
       std::uint32_t total_pos_obs = 0;
       for (std::size_t w = 1; w < cell.timings.size(); ++w) {
@@ -468,6 +485,50 @@ void VerifyWidthSelector::ObserveCost(std::uint32_t wave_width, std::size_t cont
   ++t.count;
   const double alpha = std::max(1.0 / static_cast<double>(t.count), 1.0 / 32.0);
   t.mean_ms = (t.count == 1U) ? duration_ms : (t.mean_ms + (alpha * (duration_ms - t.mean_ms)));
+}
+
+void VerifyWidthSelector::ObserveVerifyOnlyCost(std::uint32_t wave_width, std::size_t context_band,
+                                                std::uint32_t history_drafts,
+                                                double step_ms) noexcept {
+  if (context_band >= kContextBands || !std::isfinite(step_ms) || step_ms <= 1e-6) {
+    return;
+  }
+  if (history_drafts == 0U) {
+    ObserveCost(wave_width, context_band, 0U, step_ms);
+    return;
+  }
+  CostCell& cell = costs_[WaveIndex(wave_width)][context_band];
+  if (cell.verify_only.count >= 2U && step_ms > 4.0 * cell.verify_only.mean_ms) return;
+  const bool had_plain =
+      cell.timings[0].count > 0U || cell.derived_plain.count > 0U || cell.seeded_plain;
+  ++cell.verify_only.count;
+  const double vo_alpha = std::max(1.0 / static_cast<double>(cell.verify_only.count), 1.0 / 32.0);
+  cell.verify_only.mean_ms =
+      (cell.verify_only.count == 1U)
+          ? step_ms
+          : (cell.verify_only.mean_ms + (vo_alpha * (step_ms - cell.verify_only.mean_ms)));
+  cell.verify_only.mean_drafts =
+      (cell.verify_only.count == 1U)
+          ? static_cast<double>(history_drafts)
+          : (cell.verify_only.mean_drafts +
+             (vo_alpha * (static_cast<double>(history_drafts) - cell.verify_only.mean_drafts)));
+
+  const LinearCost lc = CostModel(wave_width, context_band);
+  if (lc.calibrated && (!had_plain || history_drafts <= 4U)) {
+    double derived = std::max(0.01, step_ms - (lc.c1 * static_cast<double>(history_drafts)));
+    if (step_ms < lc.c0) {
+      derived = std::min(derived, std::nextafter(lc.c0, 0.0));
+    }
+    if (!std::isfinite(derived) || derived <= 1e-6) return;
+    if (cell.derived_plain.count >= 2U && derived > 4.0 * cell.derived_plain.mean_ms) return;
+    ++cell.derived_plain.count;
+    const double dp_alpha =
+        std::max(1.0 / static_cast<double>(cell.derived_plain.count), 1.0 / 32.0);
+    cell.derived_plain.mean_ms =
+        (cell.derived_plain.count == 1U)
+            ? derived
+            : (cell.derived_plain.mean_ms + (dp_alpha * (derived - cell.derived_plain.mean_ms)));
+  }
 }
 
 std::vector<VerifyWidthSelector::PersistedCostCell> VerifyWidthSelector::ExportCosts() const {
