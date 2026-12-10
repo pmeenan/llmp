@@ -13,7 +13,7 @@ scope, ordering, and implementation changes do not (AGENTS.md rule 1).
 Check a box only when the item is done and verified; partially done items stay
 unchecked, optionally with a note. When a milestone exits, its section shrinks
 to a short summary and its task-by-task history moves to a record beside this
-file ([M0](m0-record.md), [M1](m1-record.md), [M2](m2-record.md), [M3](m3-record.md), [M3.5](m35-record.md), [M3.6](m36-record.md), [M3.8](m38-record.md)).
+file ([M0](m0-record.md), [M1](m1-record.md), [M2](m2-record.md), [M3](m3-record.md), [M3.5](m35-record.md), [M3.6](m36-record.md), [M3.8](m38-record.md), [M3.9](m39-record.md)).
 
 **Status legend:** `pending` · `in progress` · `done` · `parked`
 
@@ -66,7 +66,7 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.6 Engine components | One engine of shared components over llmpalooza's own graph IR: the format layer, one runner and serving adapter, the native importer, every current model migrated within 1% of its current speed, and capability-driven optimization/normalization without checkpoint pins (D-107 to D-110, D-123); `done` (2026-10-17, R14–R19 completed 2026-10-20), see the [record](m36-record.md) | M3 |
 | M3.7 Hardware-roofline optimizations | Post-D-142 shared kernel, fusion, scheduling and byte-reduction optimizations driven by measured GB10, `sm_86`, and `sm_89` bandwidth and Tensor-Core roofline headroom (MoE prefill, EXL3 low-bpw/MoE, ultra-low-bit/C4+ scaling, dense NVFP4/GGUF prefill, quantized KV, adaptive speculative decoding, capability-gated dispatch, live self-tuning); `done` (2026-12-04, `6a670582`) | M3.5 |
 | M3.8 Qwen4-35B-A3B support & optimization | Full native support, quality verification, and GB10 roofline optimization for `Qwen4-35B-A3B` (`qwen4_moe` / `qwen4_moe_text`) across all checkpoint formats (GGUF, BF16, official FP8, RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3, MLX-4bit), 128-part `0 B`-VRAM SSD/page-cache n-gram PLE, ViT vision tower, native `1207` MTP and external DFlash2 drafters, and shared lossless optimizations across 5 waves + correctness hardening; `done` (2026-12-09, `353c8063`), see the [record](m38-record.md) | M3.7 |
-| M3.9 Hybrid drafter + history-copy adaptive speculation | Combine neural drafters (MTP / assistant / block) with adaptive history-copy speculation (`AdaptiveDraftController`) per slot: opportunistic history-first on strong exact n-gram hits and automatic fallback when drafter acceptance drops or $K$ shrinks, with bounded verify-row budgets, clean stateful-drafter catch-up, and verified throughput gains on code-editing and tool-calling workloads without regressing prose or exact verification | M3.8 |
+| M3.9 Hybrid drafter + history-copy adaptive speculation | Combine neural drafters (MTP / assistant / block) with adaptive history-copy speculation (`AdaptiveDraftController`) per slot: opportunistic history-first on strong exact n-gram hits and automatic fallback when drafter acceptance drops or $K$ shrinks, with bounded verify-row budgets, clean stateful-drafter catch-up, principal-isolated cross-conversation history pooling, canonical `H=15` buckets across all 7 qualified LLM/VLM formats & Whisper ASR, and verified throughput gains on code-editing and tool-calling workloads without regressing prose or exact verification; `done` (2026-12-10, `38ee23c5`), see the [record](m39-record.md) | M3.8 |
 | M3.10 Text LLM & drafter fleet | Bring-up, drafter pairing, D-142 qualification (`>= 1.000×`), and GB10 hardware-roofline optimization across the 37-checkpoint project-validated text LLM/drafter fleet (`LFM2.5-8B-A1B`, `MiniCPM5-2B`/`15B-A2.5B`, `Granite-4.2-8B`, `Mistral-Small-4-119B` NVFP4+EAGLE, `Nemotron-3.5-Bolt` GGUF+`LiLiCorr`, `Nemotron-3.5-Lightning` DSpark, `Inkling-2-Mini` GGUF+DSpark, `Ternary-Bonsai-27B` DSpark, `Clef`/`Clef-Flash` GGUF, `Gemma-4` remaining quants/MTPs, `Qwen4-35B-A3B` standing-store pins) — universal modalities, 3D generation, Ideogram 4.6 dev, and FITQ moved to M9.5 (D-144) | M3.9 |
 | M5 Single-node front door, importer & client acceptance | Productized importer/verifier, the three client protocols (`/v1/chat/completions`, `/v1/responses`, `/v1/messages` + `count_tokens`), `/v1/models` (OpenAI + Anthropic shapes), Gemini API (`v1beta`), FIM (`/infill`, `/v1/fim/completions`), read-only Ollama discovery (`/api/tags`, `/api/show`, `/api/version`), protocol reasoning & basic JSON-schema constrained output, TLS, service hardening, and unmodified Claude Code / Codex / OpenCode / Gemini CLI / FIM acceptance (moved ahead of M4, D-144) | M3.10 |
 | M6 Single-node concurrency, partial retention & switching | Multi-model concurrent execution (lifting single-resident/shared-workspace limits), A→B→A with partial eviction and bounded spill/restore, switching policies, `x-claude-code-context-compacted` release, `/healthz`, `/readyz`, and vLLM-compatible + `llmp_` Prometheus `/metrics` (moved ahead of M4, D-144) | M5 |
@@ -412,66 +412,24 @@ keep the full history, numbers, and verification; standing-store publication,
 `approvals.cc` registration, and remaining formats' formal `n >= 3` ABBA runs
 are tracked in M3.10.
 
-## M3.9 — Hybrid drafter + history-copy adaptive speculation  `pending`
+## M3.9 — Hybrid drafter + history-copy adaptive speculation  `done`
 
-Goal: allow models with a configured neural drafter (stored MTP layers,
-companion autoregressive drafters, or block drafters) to combine neural
-drafting with adaptive history-copy speculation (`ema_history_` /
-`AdaptiveDraftController`) per slot, capturing zero-drafter-compute speedups on
-code-editing, diff, verbatim-quote, and tool-calling workloads where prompt and
-recent-history matches outperform or complement the drafter.
-
-**Scope:**
-
-- [ ] **Lift the mutual-exclusion constraint cleanly (`src/engine/decoding.cc`,
-  `src/runtime/component_build.cc`, `src/runtime/llm_execution.cc`):**
-  - Allow `DecodingMode::history_depth > 0` alongside `!mode.drafters.empty()`
-    when configured as per-step **alternatives** (not concatenated), so
-    `DecodingMode::verify_rows()` sizes to `max(drafter_rows, history_depth) + 1`
-    rather than summing them and inflating verify graph shapes or workspace.
-  - Wire `DecodingPolicy::history_propose` on drafter-equipped `Llm` instances
-    and preserve D-092 exact-verify / greedy bit-for-bit guarantees and
-    stochastic rejection-sampling correctness.
-- [ ] **Dual trigger & adaptive arbitration (`AdaptiveDraftController` /
-  per-slot arbiter):**
-  - **Fallback on drafter drop:** when the drafter's adaptive controller
-    (`ema_draft_` or `DraftSchedule`) shrinks $K$ or pauses to $K = 0$, allow
-    `ema_history_` to supply proposals if a history match exists (backing off
-    automatically when history acceptance is also low).
-  - **Opportunistic history-first on strong exact matches:** when CPU history
-    lookup finds a match meeting a minimum match-length threshold (tuned so
-    stateful-drafter catch-up never outweighs the saved draft passes), let
-    history propose directly and skip the GPU drafter pass for that step.
-  - Keep `ema_draft_` / `DraftSchedule` and `ema_history_` accounting strictly
-    isolated so steps handled by one proposer never bias the other's EMA or
-    probe cadence; optionally extend `DrafterChoice`-style expected
-    accepted-tokens-per-ms arbitration when both are active.
-- [ ] **Stateful drafter KV / feature-tap catch-up:**
-  - Verify zero-overhead switching for `borrows_target` / `anchored` drafters
-    (no private drafter KV).
-  - For stateful autoregressive drafters (`catch_up = true`, e.g., Qwen3.8 MTP),
-    ensure committed tokens from history-handled steps advance/catch up
-    `cursor_` and drafter KV cleanly on the next drafter step without stale
-    state or extra full-prompt re-prefill, and measure the exact catch-up
-    break-even threshold.
-- [ ] **Unit tests & real-model ABBA qualification (GB10):**
-  - Unit tests covering hybrid mode validation, `verify_rows()` sizing,
-    isolated EMA updates, fallback on drafter collapse, opportunistic
-    preemption, stateful-drafter catch-up, greedy bit-for-bit parity (D-092),
-    and stochastic sampling (`temperature > 0`) under C1/C2/C4 batching.
-  - Interleaved ABBA benchmarks on GB10 with real drafter-equipped models
-    (e.g., Qwen3.8 MTP, DeepSeek V4 DSpark) across three workload classes:
-    code-editing / diff traces, structured tool-calling traces, and
-    high-entropy prose (no-regression check).
-
-**Exit criteria:**
-
-- Hybrid drafter + history-copy speculation is enabled by default for
-  compatible drafter-equipped models, passes all unit and D-092 exact-verify
-  correctness checks (greedy and sampled, C1/C2/C4), and achieves measured
-  ABBA throughput gains on code-editing and tool-calling traces on GB10 while
-  staying within the 1% parity bound (`>= 0.990×` 95% lower bound, `ci_high >= 1.000×`)
-  on high-entropy prose where history rarely matches.
+Ran 2026-12-10 and exited on `main` at `38ee23c5` across 12 slices
+(`30f92704..38ee23c5`) with joint frontier-agent sign-off. M3.9 lifted
+drafter/history mutual exclusion (`verify_rows() = max(drafter, history) + 1`)
+with wave-level preemption, drafter-drop fallback, post-drafter suffix chaining,
+Prefix-Rollback Tail Splice, stateful MTP `catch_up` preservation, and
+principal-isolated `CrossHistoryPool` (32-tok backward-suffix `HistoryIndex`,
+`CrossHistoryRing`, HMAC-SHA256 `principal_scope`), enabled canonical
+`{0, 1, 3, 7, 15}` multi-row verify defaults across all 7 qualified LLM/VLM
+formats (validated via `llmp_verify_equiv_check` on GB10) plus `VisionLlm` and
+Whisper ASR (`{1, 4, 8, 16}` single-pass verify), and qualified on GB10 in
+formal interleaved ABBA (`Qwen4-35B-A3B` GGUF+MTP `code_edit 1.917×` / `prose
+1.055×`; `Qwen4-35B-A3B` NVFP4+DFlash2 `code_edit 1.3310×` / `prose 1.0465×`;
+`Gemma-4-26B-A4B` GGUF+Assistant `code_edit 1.197×–2.63×` / D-092 100%
+bit-identical SHA; 7/7 drafterless formats `1.022×–2.64×` wall; `VisionLlm`
+`3.93×` decode; Whisper ASR `2.12×–2.55×`). The [M3.9 record](m39-record.md)
+keeps the full slice history, GB10 numbers, and verification summary.
 
 ## M3.10 — Text LLM & drafter fleet  `pending`
 

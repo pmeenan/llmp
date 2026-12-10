@@ -11,6 +11,8 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+**M3.9, hybrid drafter + history-copy adaptive speculation (2026-12-10).** Lifted drafter/history mutual exclusion across MTP, companion assistant, and block (DFlash2) drafters (`30f92704..38ee23c5`) with wave-level preemption, drafter-drop fallback, post-drafter suffix chaining, Prefix-Rollback Tail Splice, principal-isolated cross-conversation `CrossHistoryPool` (32-tok suffix index + `CrossHistoryRing`), canonical `H=15` multi-row verify defaults across all 7 qualified LLM/VLM formats (`llmp_verify_equiv_check`), `VisionLlm` media-token guards, and Whisper ASR single-pass bucket-16 verify (`2.12×–2.55×`); qualified in GB10 interleaved ABBA (`Qwen4-35B-A3B` GGUF+MTP `1.917×` code / `1.055×` prose, NVFP4+DFlash2 `1.3310×` code / `1.0465×` prose, `Gemma-4-26B` D-092 bit-identical); full record in [docs/m39-record.md](docs/m39-record.md).
+
 **M3.8, Qwen4-35B-A3B support & optimization (2026-12-09).** Added full native support, ViT vision (`qwen3vl_merger`), 128-part `0 B`-VRAM n-gram PLE, native `1207` MTP & external DFlash2 drafters, and five waves of shared lossless GB10/`sm_89` roofline optimizations (jointly `nsys` signed off at `52d11ae8`, hardened through `353c8063`) across GGUF, Official FP8, RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3, and MLX-4bit; full record in [docs/m38-record.md](docs/m38-record.md).
 
 **M3.5, model families (2026-11-30).** Completed M3.5 model-family serving, multimedia routes (`/v1/images/generations`, `/v1/videos`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/embeddings`, `/v1/systemone`), and D-142 performance qualification sweep; full record in [docs/m35-record.md](docs/m35-record.md).
