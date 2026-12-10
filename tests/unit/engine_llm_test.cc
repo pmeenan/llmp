@@ -3232,6 +3232,7 @@ TEST_F(EngineLlmTest, DrafterlessFilledVerifyKeepsTheGreedyChainAndCountsOnlyDra
   std::uint64_t solo_drafted = 0;
   std::uint64_t solo_accepted = 0;
   for (const auto* prompt : prompts) {
+    rt::Llm::SharedCrossHistoryPool().ClearAll();
     ASSERT_TRUE(BranchAt(0).Clear());
     const auto before = llm_->counts();
     Open({&BranchAt(0)});
@@ -3249,6 +3250,7 @@ TEST_F(EngineLlmTest, DrafterlessFilledVerifyKeepsTheGreedyChainAndCountsOnlyDra
     solo_accepted += llm_->counts().accepted - before.accepted;
   }
   ASSERT_GT(solo_drafted, 0U);
+  rt::Llm::SharedCrossHistoryPool().ClearAll();
   ASSERT_TRUE(BranchAt(0).Clear());
 
   const auto before = llm_->counts();
@@ -4963,4 +4965,199 @@ TEST(AdaptiveDraftPriorPersistenceTest, RoundTripSeedsNewSlotWarm) {
 
   std::filesystem::remove_all(dir, ec);
 }
+
+TEST_F(EngineLlmTest, CrossHistoryTurnOneHitAndPrincipalIsolation) {
+  slot_count_ = 3;
+  StartHistoryOnly();
+  llmp::execution::CrossHistoryPool pool;
+  llm_->set_cross_history_pool(&pool);
+
+  // Branch 0 completes a turn in the default local scope and publishes its
+  // committed tokens (including CycleAfter(10, 24)) into CrossHistoryPool.
+  const std::vector<std::int32_t> prompt0{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  Open({&BranchAt(0), &BranchAt(1), &BranchAt(2)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt0, 0, head, reused));
+  rt::GenerateOptions opts0;
+  opts0.max_tokens = 24;
+  opts0.stop = false;
+  rt::Generation out0;
+  ASSERT_TRUE(BranchAt(0).Generate(head, opts0, out0));
+  EXPECT_EQ(out0.tokens, CycleAfter(prompt0.size(), 24));
+
+  // Branch 1 is a fresh conversation whose prompt has NO internal n-gram
+  // repetition, but its suffix matches Branch 0's published cycle tokens.
+  // Verify it gets an immediate turn-1 cross-conversation hit!
+  const std::vector<std::int32_t> prompt1{50, 51, 52, 53, 54, 12, 13, 10, 11, 12};
+  const auto cross_hit = rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), prompt1, {}, 4);
+  EXPECT_EQ(cross_hit.source, llmp::execution::ProposalSource::kCrossHistory);
+  EXPECT_GE(cross_hit.match_len, 5U);
+  ASSERT_FALSE(cross_hit.tokens.empty());
+  EXPECT_EQ(cross_hit.tokens[0], 13);
+
+  const auto spec_before = llm_->counts().speculative_units;
+  const auto acc_before = llm_->counts().accepted;
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt1, 0, head, reused));
+  rt::GenerateOptions opts1;
+  opts1.max_tokens = 8;
+  opts1.stop = false;
+  rt::Generation out1;
+  ASSERT_TRUE(BranchAt(1).Generate(head, opts1, out1));
+  EXPECT_EQ(out1.tokens, CycleAfter(prompt1.size(), 8));
+  EXPECT_GT(llm_->counts().speculative_units, spec_before);
+  EXPECT_GT(llm_->counts().accepted, acc_before);
+
+  // Principal isolation: distinct API keys produce distinct keyed scopes and
+  // NEVER see each other's tokens.
+  const std::string scope_a = rt::Llm::PrincipalScopeForApiKey("api-key-alpha");
+  const std::string scope_b = rt::Llm::PrincipalScopeForApiKey("api-key-beta");
+  EXPECT_FALSE(scope_a.empty());
+  EXPECT_FALSE(scope_b.empty());
+  EXPECT_NE(scope_a, scope_b);
+  EXPECT_EQ(scope_a, rt::Llm::PrincipalScopeForApiKey("api-key-alpha"));
+  EXPECT_TRUE(rt::Llm::PrincipalScopeForApiKey("").empty());
+
+  const std::vector<std::int32_t> secret_span{21, 22, 23, 24, 25, 26, 27, 28, 29, 30};
+  BranchAt(0).set_principal_scope(scope_a);
+  pool.AppendSegment(rt::LlmTestAccess::KeyFor(*llm_, BranchAt(0)), BranchAt(0).conv_id(),
+                     secret_span);
+
+  // Same principal on a different branch sees the span.
+  BranchAt(1).set_principal_scope(scope_a);
+  const std::vector<std::int32_t> query_secret{21, 22, 23, 24, 25, 26};
+  const auto hit_a =
+      rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), query_secret, {}, 4);
+  EXPECT_EQ(hit_a.source, llmp::execution::ProposalSource::kCrossHistory);
+  EXPECT_EQ(hit_a.tokens, (std::vector<std::int32_t>{27, 28, 29, 30}));
+
+  // Different principal NEVER sees scope A's tokens.
+  BranchAt(2).set_principal_scope(scope_b);
+  const auto hit_b =
+      rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(2), query_secret, {}, 4);
+  EXPECT_TRUE(hit_b.tokens.empty());
+
+  Close();
+  llm_->set_cross_history_pool(nullptr);
+}
+
+TEST_F(EngineLlmTest, CrossHistoryLongestSuffixTieBreakAndMediaGuard) {
+  slot_count_ = 2;
+  StartHistoryOnly();
+  llmp::execution::CrossHistoryPool pool;
+  llm_->set_cross_history_pool(&pool);
+
+  // Longest-suffix tie-break: own history has an ambiguous 4-gram {20,21,22,23}
+  // followed by two different tokens (30 vs 31), while CrossHistoryPool has an
+  // unambiguous 10-token suffix match ending in {20,21,22,23} -> {40,41,42}.
+  const std::vector<std::int32_t> cross_span{14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 40, 41, 42};
+  pool.AppendSegment(rt::LlmTestAccess::KeyFor(*llm_, BranchAt(0)), BranchAt(0).conv_id(),
+                     cross_span);
+
+  const std::vector<std::int32_t> own_history{
+      20, 21, 22, 23, 30,  // occurrence 1 -> 30
+      20, 21, 22, 23, 31,  // occurrence 2 -> 31 (makes n=4 ambiguous!)
+      14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+  };
+  const auto tie_broken =
+      rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), own_history, {}, 3);
+  EXPECT_EQ(tie_broken.source, llmp::execution::ProposalSource::kCrossHistory);
+  EXPECT_EQ(tie_broken.match_len, 10U);
+  EXPECT_EQ(tie_broken.tokens, (std::vector<std::int32_t>{40, 41, 42}));
+
+  // Media-token guard: excluded placeholder tokens are never matched across or
+  // proposed by either own HistoryIndex or CrossHistoryPool.
+  constexpr std::int32_t kMediaPad = 29;
+  llm_->AddExcludedHistoryTokens(std::span(&kMediaPad, 1));
+  const std::vector<std::int32_t> media_span{1, 2, 3, 4, kMediaPad, 5, 6, 7, 8};
+  pool.AppendSegment(rt::LlmTestAccess::KeyFor(*llm_, BranchAt(0)), BranchAt(0).conv_id(),
+                     media_span, llm_->excluded_history_tokens());
+
+  // Querying across the media token must not match.
+  const std::vector<std::int32_t> media_query{1, 2, 3, 4, kMediaPad};
+  const auto across_media =
+      rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), media_query, {}, 4);
+  EXPECT_TRUE(across_media.tokens.empty());
+
+  // Querying right before the media token must never propose kMediaPad.
+  const std::vector<std::int32_t> before_media{1, 2, 3, 4};
+  const auto propose_media =
+      rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), before_media, {}, 4);
+  EXPECT_TRUE(propose_media.tokens.empty());
+
+  llm_->set_cross_history_pool(nullptr);
+}
+
+TEST_F(EngineLlmTest, CrossHistoryBranchReuseNeverLeaksAcrossPrincipals) {
+  slot_count_ = 2;
+  StartHistoryOnly();
+  llmp::execution::CrossHistoryPool pool;
+  llm_->set_cross_history_pool(&pool);
+  Open({&BranchAt(0), &BranchAt(1)});
+
+  const std::string scope_a = rt::Llm::PrincipalScopeForApiKey("tenant-alpha");
+  const std::string scope_b = rt::Llm::PrincipalScopeForApiKey("tenant-beta");
+  const std::vector<std::int32_t> prompt_a{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  const std::vector<std::int32_t> prompt_b{11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+  const std::vector<std::int32_t> prompt_b2{21, 22, 23, 24, 25, 26, 27, 28, 29, 30};
+
+  // Turn 1: Principal A runs on Branch 0.
+  BranchAt(0).set_principal_scope(scope_a);
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_a, 0, head, reused));
+  rt::GenerateOptions opts_a;
+  opts_a.max_tokens = 2;
+  opts_a.stop = false;
+  opts_a.principal_scope = scope_a;
+  rt::Generation out_a;
+  ASSERT_TRUE(BranchAt(0).Generate(head, opts_a, out_a));
+
+  // Turn 2: Principal B reuses Branch 0 WITHOUT calling set_principal_scope
+  // before PreparePrompt (only passes options.principal_scope to Generate).
+  // Principal B's prompt must NEVER be published under Principal A's scope!
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_b, 0, head, reused));
+  rt::GenerateOptions opts_b;
+  opts_b.max_tokens = 2;
+  opts_b.stop = false;
+  opts_b.principal_scope = scope_b;
+  rt::Generation out_b;
+  ASSERT_TRUE(BranchAt(0).Generate(head, opts_b, out_b));
+
+  // Turn 3: Principal A reuses Branch 0 WITH set_principal_scope before
+  // PreparePrompt (the HTTP ChatWork path). Principal B's retained history on
+  // Branch 0 must NEVER be published under Principal A's scope!
+  BranchAt(0).set_principal_scope(scope_a);
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_b2, 0, head, reused));
+  rt::Generation out_a2;
+  ASSERT_TRUE(BranchAt(0).Generate(head, opts_a, out_a2));
+
+  // Check from Branch 1 under scope_a: must NOT see prompt_b!
+  BranchAt(1).set_principal_scope(scope_a);
+  const std::vector<std::int32_t> query_b{11, 12, 13, 14, 15, 16};
+  const auto leak_b_to_a =
+      rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), query_b, {}, 4);
+  EXPECT_TRUE(leak_b_to_a.tokens.empty());
+
+  // Check from Branch 1 under scope_b: must NOT see prompt_a or prompt_b2!
+  BranchAt(1).set_principal_scope(scope_b);
+  const std::vector<std::int32_t> query_a{1, 2, 3, 4, 5, 6};
+  const auto leak_a_to_b =
+      rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), query_a, {}, 4);
+  EXPECT_TRUE(leak_a_to_b.tokens.empty());
+  const std::vector<std::int32_t> query_b2{21, 22, 23, 24, 25, 26};
+  const auto leak_b2_to_b =
+      rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), query_b2, {}, 4);
+  EXPECT_TRUE(leak_b2_to_b.tokens.empty());
+
+  // Sanity: scope_b DOES see its own prompt_b!
+  const auto own_b =
+      rt::LlmTestAccess::HistoryProposalsMatch(*llm_, BranchAt(1), query_b, {}, 4);
+  EXPECT_EQ(own_b.source, llmp::execution::ProposalSource::kCrossHistory);
+  EXPECT_EQ(own_b.tokens, (std::vector<std::int32_t>{17, 18, 19, 20}));
+
+  Close();
+  llm_->set_cross_history_pool(nullptr);
+}
+
 }  // namespace

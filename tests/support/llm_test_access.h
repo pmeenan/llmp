@@ -105,6 +105,15 @@ struct LlmTestAccess {
   static std::uint64_t HistoryIndexCharge(const Llm::Branch& branch) {
     return branch.history_index_charge_.bytes();
   }
+  static engine::HistoryProposal HistoryProposalsMatch(Llm& model, Llm::Branch& branch,
+                                                       std::span<const std::int32_t> history,
+                                                       std::span<const std::int32_t> drafted,
+                                                       std::size_t want) {
+    return model.HistoryProposalsMatch(branch, history, drafted, want);
+  }
+  static execution::CrossHistoryKey KeyFor(const Llm& model, const Llm::Branch& branch) {
+    return model.CrossHistoryKeyFor(branch);
+  }
   static void ObserveDepth(Llm& model, Llm::Branch& branch, std::uint32_t depth,
                            std::uint32_t kept) {
     model.BranchDecoding(branch).Observe(depth, kept);

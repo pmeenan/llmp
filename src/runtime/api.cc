@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -21,13 +22,51 @@
 
 #include "base/json.h"
 #include "base/media.h"
+#include "base/sha256.h"
 
 namespace llmp::runtime::api {
 namespace {
 
 namespace json = base::json;
 
+const std::array<std::uint8_t, 32>& EphemeralPrincipalSecret() {
+  static const std::array<std::uint8_t, 32> secret = [] {
+    std::array<std::uint8_t, 32> out{};
+    std::random_device rd;
+    for (std::size_t i = 0; i < out.size(); i += 4) {
+      const std::uint32_t word = rd();
+      out[i] = static_cast<std::uint8_t>(word & 0xFFU);
+      out[i + 1] = static_cast<std::uint8_t>((word >> 8U) & 0xFFU);
+      out[i + 2] = static_cast<std::uint8_t>((word >> 16U) & 0xFFU);
+      out[i + 3] = static_cast<std::uint8_t>((word >> 24U) & 0xFFU);
+    }
+    return out;
+  }();
+  return secret;
+}
+
 }  // namespace
+
+std::string PrincipalScopeForApiKey(std::string_view api_key) {
+  if (api_key.empty()) return {};
+  const auto& key = EphemeralPrincipalSecret();
+  std::array<std::byte, 64> ipad{};
+  std::array<std::byte, 64> opad{};
+  for (std::size_t i = 0; i < 64; ++i) {
+    const std::uint8_t kb = i < key.size() ? key[i] : 0U;
+    ipad[i] = static_cast<std::byte>(kb ^ 0x36U);
+    opad[i] = static_cast<std::byte>(kb ^ 0x5CU);
+  }
+  base::Sha256 inner;
+  inner.Update(ipad);
+  inner.Update(api_key);
+  const base::Sha256Digest inner_digest = inner.Finish();
+
+  base::Sha256 outer;
+  outer.Update(opad);
+  outer.Update(std::as_bytes(std::span(inner_digest)));
+  return base::ToHex(outer.Finish());
+}
 
 namespace detail {
 

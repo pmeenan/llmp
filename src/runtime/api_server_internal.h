@@ -542,6 +542,7 @@ struct Server::Parse {
   Route route = Route::kChat;
   std::string default_model;
   std::string content_type;
+  std::string principal_scope;
   std::string body;
   MemoryCharge body_charge;  // the body's buffer
   std::expected<ChatRequest, Error> parsed;
@@ -692,6 +693,8 @@ struct Server::Parse {
       return !parsed && parsed.error().code == "request_memory_busy" && may_wait && memory.grows();
     };
     if (parsed) {
+      parsed->principal_scope = principal_scope;
+      if (literal) literal->options.principal_scope = principal_scope;
       const std::uint64_t bytes = [&] {
         if (video_job) return RequestBytes(*video_job);
         if (audio_transcription) return RequestBytes(*audio_transcription);

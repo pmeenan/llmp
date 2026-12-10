@@ -211,7 +211,8 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
                           .keep_logits = false,
                           .sampling = std::nullopt,
                           .seed = 0,
-                          .on_tokens = {}};
+                          .on_tokens = {},
+                          .principal_scope = request.principal_scope};
   if (resume != nullptr) {
     options.sampling = resume->sampling;
     options.seed = resume->seed;
@@ -274,6 +275,7 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     if (!exchange.Continue()) {
       return so_far(0);
     }
+    l.default_branch().set_principal_scope(request.principal_scope);
   }
   // A vision LLM's images (D-129): fitted, then encoded before the request's
   // lease opens (an encoding takes its own), their rows its prompt's.
@@ -530,7 +532,8 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
                           .sampling = std::nullopt,
                           .seed = 0,
                           .on_tokens = {},
-                          .on_logits = {}};
+                          .on_logits = {},
+                          .principal_scope = request.options.principal_scope};
   if (auto sampling = SamplingOf(controls, llm)) {
     options.sampling = sampling;
     options.seed = controls.seed.value_or(RandomSeed());
@@ -592,6 +595,7 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
   auto ran = InRequestRelieving(
       llm,
       [&]() -> Status {
+        llm.default_branch().set_principal_scope(request.options.principal_scope);
         if (auto cleared = llm.Clear(); !cleared) {
           return cleared;
         }
@@ -2396,6 +2400,7 @@ std::expected<api::ReleaseReport, std::string> NodeBackend::ReleaseWorkingSet(
       return std::unexpected("busy");
     }
   }
+  Llm::SharedCrossHistoryPool().ClearAll();
   return server_.ReleaseWorkingSet(reason);
 }
 

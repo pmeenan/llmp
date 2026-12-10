@@ -276,6 +276,16 @@ struct Verdict {
 };
 // NOLINTEND(readability-redundant-member-init)
 
+// A history proposer's rich result: proposed tokens, actual backward suffix
+// match length (up to HistoryIndex::kMaxSuffixMatch), and proposal source
+// (kHistoryCopy for own history, kCrossHistory for CrossHistoryPool).
+struct HistoryProposal {
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::vector<std::int32_t> tokens{};
+  std::size_t match_len = 0;
+  execution::ProposalSource source = execution::ProposalSource::kHistoryCopy;
+};
+
 struct DecodingPolicy {
   // A drafter step's proposals from its segment's own outputs: at most
   // `want` (fewer stop the drafter for this unit). `confidences`: the step's
@@ -307,6 +317,14 @@ struct DecodingPolicy {
   std::function<std::vector<std::int32_t>(std::uint32_t slot, std::span<const std::int32_t> history,
                                           std::uint32_t want)>
       history_propose;
+  // Rich history proposal query supporting match length, proposal source
+  // (kHistoryCopy vs kCrossHistory), and non-mutating post-drafter suffix
+  // chaining when `drafted` is non-empty (`[..., anchor, d_1, ..., d_K]`).
+  // When set, preferred over `history_propose` (which remains supported as a
+  // fallback when `history_propose_match` is null).
+  std::function<HistoryProposal(std::uint32_t slot, std::span<const std::int32_t> history,
+                                std::span<const std::int32_t> drafted, std::size_t want)>
+      history_propose_match;
   // A diagnostic (HDraft-b's side measurement): shown every live unit's
   // history through its anchor before any proposal, whatever the mode.
   std::function<void(std::uint32_t slot, std::span<const std::int32_t> history)> history_probe;
@@ -374,7 +392,8 @@ struct DecodeOutcome {
   // given after a wave's shared cap, none was cut at the context's end or
   // by a mask width, and the verify took all its rows (filled ones too).
   bool full = false;
-  bool history_proposed = false;  // proposals came from history_propose (not a drafter)
+  bool history_proposed = false;    // proposals came from history_propose (not a drafter)
+  std::uint32_t history_chained = 0;  // bonus history tokens appended after drafter proposals
   std::vector<std::int32_t> tokens{};  // the verdict's
   bool discarded = false;              // the judge refused: the verify undone whole
   // The step's (plain, scored or the verify's) own outputs, its joined

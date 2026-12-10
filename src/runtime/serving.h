@@ -88,6 +88,7 @@
 #include "execution/acceptance_profile.h"
 #include "execution/adaptive_wave_mode.h"
 #include "execution/confidence_budget.h"
+#include "execution/cross_history.h"
 #include "execution/draft_schedule.h"
 #include "execution/history_drafts.h"
 #include "execution/sampling.h"
@@ -488,6 +489,10 @@ struct GenerateOptions {
   // tool sampling or drafts). Borrowed through Finish.
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const std::int32_t> teacher = {};
+  // Optional authenticated principal scope for cross-conversation history
+  // isolation (D-014, D-031, D-097). Unset keeps the branch's current scope;
+  // empty string means local/unauthenticated shared pool (D-019).
+  std::optional<std::string> principal_scope = std::nullopt;
 };
 
 // Llm::RenderChat's bounds and why it failed (D-102).
@@ -766,16 +771,23 @@ class Llm : public Served {
               sizeof(execution::SamplingCandidate)) +
              (draft_logits_scratch_.capacity() * sizeof(float));
     }
+    std::uint64_t conv_id() const noexcept { return conv_id_; }
+    const std::string& principal_scope() const noexcept { return principal_scope_; }
+    void set_principal_scope(std::string scope);
 
    private:
     friend class Llm;
     friend class PromptSession;
     friend class GenerationSession;
     friend struct LlmTestAccess;
-    explicit Branch(Llm& model, std::uint32_t slot = 0) : model_(model), slot_(slot) {}
+    explicit Branch(Llm& model, std::uint32_t slot = 0)
+        : model_(model), slot_(slot), conv_id_(Llm::NextCrossHistoryConvId()) {}
 
     Llm& model_;
     const std::uint32_t slot_;
+    std::uint64_t conv_id_ = 0;
+    std::size_t cross_published_len_ = 0;
+    std::string principal_scope_;
     MemoryCharge history_charge_;
     std::vector<std::int32_t> history_;
     // A drafterless model's whole-context history-copy index over its
@@ -1688,6 +1700,27 @@ class Llm : public Served {
   using BudgetCosts = std::array<std::vector<double>, kMaxBranches + 1>;
   void set_confidence_budget_costs(BudgetCosts costs) { budget_costs_ = std::move(costs); }
 
+  // Process-wide in-RAM cross-conversation / cross-model history pool
+  // (default 128 MiB, keyed by (principal_scope, tokenizer_fingerprint)).
+  static execution::CrossHistoryPool& SharedCrossHistoryPool();
+  // Keyed HMAC-SHA256 principal scope derived with a process-ephemeral 32-byte
+  // random secret; empty API key returns "" (local/unauthenticated scope).
+  static std::string PrincipalScopeForApiKey(std::string_view api_key);
+  // Monotonic non-zero conversation ID for CrossHistoryPool isolation.
+  static std::uint64_t NextCrossHistoryConvId() noexcept;
+  void set_cross_history_pool(execution::CrossHistoryPool* pool) noexcept {
+    cross_history_pool_ = pool;
+  }
+  execution::CrossHistoryPool& cross_history_pool() const noexcept;
+  const std::string& tokenizer_fingerprint() const noexcept { return tokenizer_fingerprint_; }
+  void set_tokenizer_fingerprint(std::string fingerprint) {
+    tokenizer_fingerprint_ = std::move(fingerprint);
+  }
+  std::span<const std::int32_t> excluded_history_tokens() const noexcept {
+    return excluded_history_tokens_;
+  }
+  void AddExcludedHistoryTokens(std::span<const std::int32_t> tokens);
+
  private:
   struct PreparedGeneration {
     GenerationSession* session = nullptr;
@@ -2143,6 +2176,11 @@ class Llm : public Served {
 
   RequestMemory local_token_memory_{std::numeric_limits<std::uint64_t>::max()};
   RequestMemory* token_memory_ = &local_token_memory_;
+  // Declared before `default_branch_` and `extra_branches_` so these remain
+  // live when `Branch::~Branch()` publishes any trailing cross-history segment.
+  execution::CrossHistoryPool* cross_history_pool_ = nullptr;
+  std::string tokenizer_fingerprint_;
+  std::vector<std::int32_t> excluded_history_tokens_;
   Branch default_branch_;
   CapacityReclaim capacity_reclaim_;
   RoomReclaim room_reclaim_;
@@ -2191,10 +2229,19 @@ class Llm : public Served {
   // after anything that changes its state from outside a unit.
   void ResetDrafters(std::uint32_t slot);
   void SyncDrafters(std::span<const engine::DecodeWork> work);
-  // A drafterless model's history-copy proposals for the position after
-  // `history`, from `branch`'s index (synced to `history` first).
+  // A model's history-copy proposals for the position after `history` (or
+  // `[...history, ...drafted]` for post-drafter suffix chaining), querying own
+  // HistoryIndex and CrossHistoryPool with longest-suffix tie-breaking and
+  // media-token boundary guards.
+  engine::HistoryProposal HistoryProposalsMatch(Branch& branch,
+                                                std::span<const std::int32_t> history,
+                                                std::span<const std::int32_t> drafted,
+                                                std::size_t want);
   std::vector<std::int32_t> HistoryProposals(Branch& branch, std::span<const std::int32_t> history,
                                              std::uint32_t want);
+  void InitCrossHistoryMetadata();
+  execution::CrossHistoryKey CrossHistoryKeyFor(const Branch& branch) const;
+  void PublishCrossHistory(Branch& branch);
   bool SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch,
                       bool need_logits = false);
   // Whether a greedy drafterless unit of `branch` may have its verify filled
@@ -2350,6 +2397,7 @@ class Llm : public Served {
   // A drafterless unit's history proposals this verify (the rest of a
   // filled verify's rows are filler, DecodeWork::fill_verify).
   std::array<std::uint32_t, kMaxBranches> history_given_{};
+  std::array<execution::ProposalSource, kMaxBranches> history_source_{};
   // The draft rows a verify of `rows` rows judged: a drafterless model's
   // proposals only, never its filler.
   std::size_t JudgedDrafts(std::uint32_t slot, std::size_t rows) const {

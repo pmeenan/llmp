@@ -53,6 +53,8 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
       }
       options.max_tokens = this->rendered.max_tokens;
       options.stop = this->literal == nullptr || !request.ignore_eos;
+      options.principal_scope = request.principal_scope;
+      this->branch.set_principal_scope(request.principal_scope);
       if (this->rendered.tools) options.tool_sampling = this->rendered.tools->sampling;
       if (this->literal == nullptr) options.extra_stops = model.ChatStops();
       options.sampling = SamplingOf(request, model);

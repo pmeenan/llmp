@@ -32,6 +32,7 @@
 
 #include "artifact/artifact.h"
 #include "base/check.h"
+#include "base/xxh3.h"
 #include "chat/chat.h"
 #include "engine/checkpoint_file.h"
 #include "engine/live_state.h"
@@ -170,6 +171,9 @@ void Llm::DropHistoryIndex(Branch& branch, bool settle) {
 }
 
 void Llm::ReleaseHistory(Branch& branch) {
+  PublishCrossHistory(branch);
+  branch.cross_published_len_ = 0;
+  branch.conv_id_ = NextCrossHistoryConvId();
   DropHistoryIndex(branch, /*settle=*/false);  // ReleaseTokens settles
   ReleaseTokens(branch.history_, branch.history_charge_);
 }
@@ -183,9 +187,119 @@ void Llm::PublishTokens(Branch& branch, std::vector<std::int32_t>& tokens, Memor
     return;
   }
   tokens.resize(size);
+  if (size < branch.cross_published_len_) {
+    PublishCrossHistory(branch);
+    branch.cross_published_len_ = 0;
+  }
   branch.history_.swap(tokens);
   std::swap(branch.history_charge_, charge);
   ReleaseTokens(tokens, charge);
+}
+
+execution::CrossHistoryPool& Llm::SharedCrossHistoryPool() {
+  static auto* pool = new execution::CrossHistoryPool();
+  return *pool;
+}
+
+std::string Llm::PrincipalScopeForApiKey(std::string_view api_key) {
+  return api::PrincipalScopeForApiKey(api_key);
+}
+
+std::uint64_t Llm::NextCrossHistoryConvId() noexcept {
+  static std::atomic<std::uint64_t> next_id{1};
+  std::uint64_t id = next_id.fetch_add(1, std::memory_order_relaxed);
+  if (id == 0) id = next_id.fetch_add(1, std::memory_order_relaxed);
+  return id;
+}
+
+execution::CrossHistoryPool& Llm::cross_history_pool() const noexcept {
+  return cross_history_pool_ != nullptr ? *cross_history_pool_ : SharedCrossHistoryPool();
+}
+
+void Llm::AddExcludedHistoryTokens(std::span<const std::int32_t> tokens) {
+  for (const std::int32_t tok : tokens) {
+    if (tok < 0) continue;
+    if (std::ranges::find(excluded_history_tokens_, tok) == excluded_history_tokens_.end()) {
+      excluded_history_tokens_.push_back(tok);
+    }
+  }
+  std::ranges::sort(excluded_history_tokens_);
+}
+
+void Llm::InitCrossHistoryMetadata() {
+  excluded_history_tokens_.clear();
+  if (tokenizer_ != nullptr) {
+    base::Xxh3 hasher;
+    const auto vocab_size = static_cast<std::uint64_t>(tokenizer_->size());
+    const auto pre_tok = static_cast<std::uint8_t>(tokenizer_->pre_tokenizer());
+    const auto norm = static_cast<std::uint8_t>(tokenizer_->normalization());
+    const std::int32_t bos = tokenizer_->bos().value_or(-1);
+    const std::int32_t eos = tokenizer_->eos().value_or(-1);
+    hasher.Update(std::as_bytes(std::span(&vocab_size, 1)));
+    hasher.Update(std::as_bytes(std::span(&pre_tok, 1)));
+    hasher.Update(std::as_bytes(std::span(&norm, 1)));
+    hasher.Update(std::as_bytes(std::span(&bos, 1)));
+    hasher.Update(std::as_bytes(std::span(&eos, 1)));
+    for (std::size_t id = 0; id < tokenizer_->size(); ++id) {
+      const auto tid = static_cast<tokenizer::TokenId>(id);
+      const auto kind = static_cast<std::uint8_t>(tokenizer_->Kind(tid));
+      const std::string_view text = tokenizer_->Text(tid);
+      const auto len = static_cast<std::uint32_t>(text.size());
+      hasher.Update(std::as_bytes(std::span(&kind, 1)));
+      hasher.Update(std::as_bytes(std::span(&len, 1)));
+      if (!text.empty()) hasher.Update(text);
+    }
+    tokenizer_fingerprint_ = base::ToHex(hasher.Finish());
+
+    // Media-token guard: collect known multimodal placeholder and wrap token
+    // IDs so `<image_pad>` and other media placeholders are never matched
+    // across or proposed by HistoryIndex or CrossHistoryPool.
+    static constexpr std::array<std::string_view, 28> kMediaTokenNames = {
+        "<|image_pad|>",     "<|video_pad|>",      "<|audio_pad|>",    "<|vision_pad|>",
+        "<|vision_start|>",  "<|vision_end|>",     "<|video_start|>",  "<|video_end|>",
+        "<|image|>",         "<|video|>",          "<|audio|>",        "<image>",
+        "<video>",           "<audio>",            "<image_soft_token>", "<video_soft_token>",
+        "<audio_soft_token>", "<start_of_image>",  "<end_of_image>",   "<start_of_audio>",
+        "<end_of_audio>",    "<boi>",              "<eoi>",            "<boa>",
+        "<eoa>",             "<|audio_bos|>",      "<|audio_eos|>",    "<|img_pad|>",
+    };
+    for (const std::string_view spelling : kMediaTokenNames) {
+      if (const auto id = tokenizer_->Find(spelling); id && *id >= 0) {
+        excluded_history_tokens_.push_back(*id);
+      }
+    }
+    std::ranges::sort(excluded_history_tokens_);
+    const auto dup = std::ranges::unique(excluded_history_tokens_);
+    excluded_history_tokens_.erase(dup.begin(), dup.end());
+  } else if (tokenizer_fingerprint_.empty()) {
+    tokenizer_fingerprint_ = std::format("vocab:{}", logit_width_);
+  }
+}
+
+execution::CrossHistoryKey Llm::CrossHistoryKeyFor(const Branch& branch) const {
+  return {.principal_scope = branch.principal_scope_,
+          .tokenizer_fingerprint = tokenizer_fingerprint_};
+}
+
+void Llm::PublishCrossHistory(Branch& branch) {
+  if (!has_history_ || tokenizer_fingerprint_.empty()) return;
+  if (branch.history_.size() <= branch.cross_published_len_) return;
+  const auto delta =
+      std::span<const std::int32_t>(branch.history_).subspan(branch.cross_published_len_);
+  cross_history_pool().AppendSegment(CrossHistoryKeyFor(branch), branch.conv_id_, delta,
+                                     excluded_history_tokens_);
+  branch.cross_published_len_ = branch.history_.size();
+}
+
+void Llm::Branch::set_principal_scope(std::string scope) {
+  if (principal_scope_ == scope) return;
+  model_.PublishCrossHistory(*this);
+  principal_scope_ = std::move(scope);
+  // Mark any retained tokens from the previous principal as already published
+  // so a subsequent ReleaseHistory/ReusePrompt/destructor never publishes them
+  // under the new principal's scope.
+  cross_published_len_ = history_.size();
+  conv_id_ = Llm::NextCrossHistoryConvId();
 }
 
 void Llm::Branch::InvalidateStateSnapshot() {
@@ -197,6 +311,7 @@ void Llm::Branch::InvalidateStateSnapshot() {
 }
 
 Llm::Branch::~Branch() {
+  model_.PublishCrossHistory(*this);
   snapshot_issuer_.reset();  // invalidate capabilities before releasing branch metadata
   base::Check(!generation_active_, "a branch with an active generation was destroyed");
   base::Check(prompt_session_ == nullptr, "a branch with an active prompt was destroyed");
@@ -2141,8 +2256,10 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
       Forget(branch, prompt);
       return completed;
     }
+    PublishCrossHistory(branch);
     DropHistoryIndex(branch);
     branch.history_.resize(position);
+    branch.cross_published_len_ = std::min(branch.cross_published_len_, branch.history_.size());
     RestoreTurnDecodingStateFor(branch, restored_decoding);
     if (restored_taps.stages != 0)
       std::ignore = runner_->RestoreTapRows(Slot(branch), restored_taps);
@@ -2483,8 +2600,11 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
           }
           c.last_used = now;
           c.reuses = hit->reuses;
+          PublishCrossHistory(branch);
           DropHistoryIndex(branch);
           branch.history_.assign(c.tokens.begin(), c.tokens.end());
+          branch.cross_published_len_ = 0;
+          branch.conv_id_ = NextCrossHistoryConvId();
           // The branch's adaptive draft depth stays as its Clear left it
           // (the default), as for an uncached prefill: another request's
           // acceptance statistics are not carried over (D-055, 2026-11-13).
@@ -2666,8 +2786,11 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                 if (!copy_ok) break;
               }
               if (copy_ok && CompletePositionRestoreFor(branch, position)) {
+                PublishCrossHistory(branch);
                 DropHistoryIndex(branch);
                 branch.history_.assign(peer.history_.begin(), peer.history_.end());
+                branch.cross_published_len_ = 0;
+                branch.conv_id_ = NextCrossHistoryConvId();
                 // The draft schedule stays the branch's (Clear's), as for an
                 // uncached prefill: the peer's statistics are its own.
                 if (restored_taps.stages != 0 && position == tokens.size())
@@ -3087,8 +3210,11 @@ Status Llm::RestoreState(Branch& branch, SnapshotStore& store, const StateSnapsh
     ReleaseHistory(branch);
     return restored;
   }
+  PublishCrossHistory(branch);
   DropHistoryIndex(branch);
   branch.history_.assign(captured->history.begin(), captured->history.end());
+  branch.cross_published_len_ = 0;
+  branch.conv_id_ = NextCrossHistoryConvId();
   branch.ReleaseRotary();  // the snapshot's conversation had none
   branch.score_rows_ = snapshot.score_rows_;
   branch.turn_checkpoints_.clear();

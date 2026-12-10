@@ -199,6 +199,7 @@ class ScoreBackend final : public kn::BackendOwner {
 class LlmFixture : public ::testing::Test {
  protected:
   void SetUp() override {
+    rt::Llm::SharedCrossHistoryPool().ClearAll();
     // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
     const char* scratch = std::getenv("LLMP_TEST_SCRATCH");
     ASSERT_NE(scratch, nullptr);
@@ -213,6 +214,7 @@ class LlmFixture : public ::testing::Test {
   }
   void TearDown() override {
     Stop();
+    rt::Llm::SharedCrossHistoryPool().ClearAll();
     fs::remove_all(root_);
   }
 

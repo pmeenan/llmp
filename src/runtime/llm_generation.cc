@@ -81,6 +81,13 @@ std::expected<std::unique_ptr<Llm::GenerationSession>, std::string> Llm::BeginGe
                  branch.history_.size() + 1 >= context_)) {
     return Error("a resumed generation needs an unfinished generation within the context");
   }
+  if (options.principal_scope && branch.principal_scope_ != *options.principal_scope) {
+    // `branch.history_` already holds the new request's prompt tokens; switch
+    // scope without publishing them under the previous principal's scope.
+    branch.principal_scope_ = *options.principal_scope;
+    branch.cross_published_len_ = 0;
+    branch.conv_id_ = NextCrossHistoryConvId();
+  }
   branch.generation_active_ = true;
   auto session =
       std::unique_ptr<GenerationSession>(new GenerationSession(*this, branch, options, out));
@@ -868,6 +875,7 @@ Status Llm::GenerationSession::Finish() {
         ran_ = Error(std::format("{}; settling failed: {}", ran_.error(), settled.error()));
       } else {
         model_.PublishTokens(branch_, all_, all_charge_, position_);
+        model_.PublishCrossHistory(branch_);
         branch_.needs_clear_ = false;
         Close();
         return ran_;
@@ -879,6 +887,7 @@ Status Llm::GenerationSession::Finish() {
     return ran_;
   }
   model_.PublishTokens(branch_, all_, all_charge_, position_);
+  model_.PublishCrossHistory(branch_);
   branch_.history_used_ = Clock::now();
   if (out_.tokens.size() > options_.max_tokens) {
     out_.tokens.resize(options_.max_tokens);

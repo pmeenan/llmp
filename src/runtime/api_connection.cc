@@ -786,6 +786,31 @@ void Server::OnRequest(Connection& c, http::Request request) {
   if (const std::string* ct = request.Find("content-type")) {
     parse->content_type = *ct;
   }
+  {
+    std::string_view api_key;
+    if (const std::string* auth = request.Find("authorization")) {
+      std::string_view sv = *auth;
+      while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+      if (sv.size() > 7 &&
+          std::ranges::equal(sv.substr(0, 7), std::string_view("bearer "), [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a)) == b;
+          })) {
+        sv.remove_prefix(7);
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+        api_key = sv;
+      }
+    }
+    if (api_key.empty()) {
+      if (const std::string* key = request.Find("x-api-key")) {
+        std::string_view sv = *key;
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+        api_key = sv;
+      }
+    }
+    if (!api_key.empty()) parse->principal_scope = PrincipalScopeForApiKey(api_key);
+  }
   parse->body = std::move(request.body);
   parse->body_charge = std::move(body_charge);
   parse->speech_inflight = std::move(speech_inflight);

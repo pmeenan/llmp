@@ -213,6 +213,9 @@ struct ChatRequest {
   // audio.input `transcribe`) follows the turn's clip. A model that states
   // none refuses it.
   bool transcribe = false;
+  // Keyed HMAC-SHA256 principal scope derived from the HTTP request's bearer
+  // token or x-api-key header (empty in local/unauthenticated mode, D-019).
+  std::string principal_scope;
 };
 
 // Literal /v1/completions, with one text prompt or one exact token-ID
@@ -1015,6 +1018,12 @@ std::expected<std::uint32_t, Error> ParseMaxTokens(const base::json::Value& v,
                                                    std::string_view name, std::int64_t least = 1);
 
 }  // namespace detail
+
+// Derives an opaque, process-ephemeral HMAC-SHA256 principal scope from a
+// bearer token / API key so distinct API keys never share cross-conversation
+// history (D-014, D-031, D-097). Empty `api_key` returns "" (local shared
+// scope, D-019).
+std::string PrincipalScopeForApiKey(std::string_view api_key);
 
 }  // namespace llmp::runtime::api
 

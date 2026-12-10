@@ -572,6 +572,22 @@ Status VisionLlm::Setup() {
   layout_ptr_->windowed_spans = windowed;
   layout_ptr_->bidirectional_spans = all || windowed;
   if (auto set = Llm::Setup(); !set) return set;
+  {
+    std::vector<std::int32_t> media_wrap_tokens;
+    for (const auto& parts : built) {
+      if (!parts.contract.begin.empty()) {
+        if (const auto id = tokenizer().Find(parts.contract.begin); id && *id >= 0) {
+          media_wrap_tokens.push_back(*id);
+        }
+      }
+      if (!parts.contract.end.empty()) {
+        if (const auto id = tokenizer().Find(parts.contract.end); id && *id >= 0) {
+          media_wrap_tokens.push_back(*id);
+        }
+      }
+    }
+    if (!media_wrap_tokens.empty()) AddExcludedHistoryTokens(media_wrap_tokens);
+  }
   // A media prompt runs on a target without drafters (its drafters read the
   // placeholder tokens): a vision LLM with one is refused rather than
   // served without its images' rows.

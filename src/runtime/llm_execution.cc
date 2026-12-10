@@ -158,6 +158,7 @@ Status Llm::Setup() {
         "tokenizer's {} tokens",
         name_, parts->logit_width, parts->choice_vocabulary, tokenizer_ ? tokenizer_->size() : 0));
   logit_width_ = parts->logit_width;
+  InitCrossHistoryMetadata();
   choice_vocabulary_ = parts->choice_vocabulary;
   caps_ = parts->caps;
   prefill_ = parts->prefill;
@@ -278,6 +279,7 @@ Status Llm::Setup() {
   auto plain_policy = Policy();
   plain_policy.propose = {};
   plain_policy.history_propose = {};
+  plain_policy.history_propose_match = {};
   plain_policy.judge = {};
   plain_policy.admit = {};
   plain_policy.depth = {};
@@ -987,37 +989,90 @@ std::expected<std::span<const float>, std::string> Llm::LogitsRow(
 
 // ------------------------------------------------------------- decoding
 
-// A drafterless model proposes the common continuation prefix across the
-// eight most recent earlier occurrences of its longest matching suffix (up to
-// eight tokens, at least four) anywhere in its context (HistoryIndex, HDraft-b).
-// The latest occurrence supplies tokens; disagreement truncates or refuses the
-// draft. History includes generated tokens through the anchor. The branch's
-// index follows the history lazily (extended as it grows, rebuilt when it
-// shrinks or diverges); an index the token pool cannot fund proposes nothing.
-std::vector<std::int32_t> Llm::HistoryProposals(Branch& branch,
-                                                std::span<const std::int32_t> history,
-                                                std::uint32_t want) {
-  std::vector<std::int32_t> tokens;
-  if (want == 0) return tokens;
-  if (!FundHistoryIndex(branch, history.size(), /*granted=*/true)) {
-    DropHistoryIndex(branch, /*settle=*/false);  // mid-unit: release only
-    return tokens;
-  }
+// Queries both the branch's own HistoryIndex and the process-wide
+// CrossHistoryPool using the last <= 32 tokens of `[...history, ...drafted]`,
+// enforcing `excluded_history_tokens_` (media-token guard) and longest-suffix
+// tie-breaking: own wins on `own.match_len >= cross.match_len` when
+// unambiguous; cross wins whenever unambiguous and `cross.match_len >
+// own.match_len` (even if own was ambiguous at a shorter match length).
+en::HistoryProposal Llm::HistoryProposalsMatch(Branch& branch,
+                                               std::span<const std::int32_t> history,
+                                               std::span<const std::int32_t> drafted,
+                                               std::size_t want) {
+  en::HistoryProposal result;
+  if (want == 0 || (history.empty() && drafted.empty())) return result;
   const auto started = std::chrono::steady_clock::now();
-  const auto synced = branch.history_index_.Sync(history);
-  const auto copied = branch.history_index_.Propose(history, want);
+
+  std::array<std::int32_t, execution::HistoryIndex::kMaxSuffixMatch> query_buf{};
+  std::span<const std::int32_t> query;
+  if (drafted.empty()) {
+    const std::size_t n = std::min(history.size(), execution::HistoryIndex::kMaxSuffixMatch);
+    query = history.last(n);
+  } else if (drafted.size() >= execution::HistoryIndex::kMaxSuffixMatch) {
+    query = drafted.last(execution::HistoryIndex::kMaxSuffixMatch);
+  } else {
+    const std::size_t h_take =
+        std::min(history.size(), execution::HistoryIndex::kMaxSuffixMatch - drafted.size());
+    if (h_take > 0) {
+      std::copy_n(history.end() - static_cast<std::ptrdiff_t>(h_take), h_take, query_buf.begin());
+    }
+    std::copy(drafted.begin(), drafted.end(),
+              query_buf.begin() + static_cast<std::ptrdiff_t>(h_take));
+    query = std::span<const std::int32_t>(query_buf.data(), h_take + drafted.size());
+  }
+
+  execution::HistoryMatch own;
+  if (!history.empty() && FundHistoryIndex(branch, history.size(), /*granted=*/true)) {
+    const auto synced = branch.history_index_.Sync(history);
+    own = branch.history_index_.ProposeMatch(
+        history, want,
+        {.query_suffix = drafted.empty() ? std::span<const std::int32_t>{} : query,
+         .excluded_tokens = excluded_history_tokens_});
+    counts_.history_extends += synced == execution::HistoryIndex::Synced::kExtended ? 1 : 0;
+    counts_.history_rebuilds += synced == execution::HistoryIndex::Synced::kRebuilt ? 1 : 0;
+  } else if (!history.empty()) {
+    DropHistoryIndex(branch, /*settle=*/false);  // mid-unit: release only
+  }
+
+  execution::HistoryMatch cross;
+  if (!tokenizer_fingerprint_.empty()) {
+    cross = cross_history_pool().ProposeMatch(CrossHistoryKeyFor(branch), branch.conv_id_, query,
+                                              want, {.excluded_tokens = excluded_history_tokens_});
+  }
+
   ++counts_.history_calls;
-  counts_.history_extends += synced == execution::HistoryIndex::Synced::kExtended ? 1 : 0;
-  counts_.history_rebuilds += synced == execution::HistoryIndex::Synced::kRebuilt ? 1 : 0;
   counts_.history_ns +=
       static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now() - started)
                                      .count());
-  for (const auto& p : copied) {
-    if (p.token < 0 || std::cmp_greater_equal(p.token, logit_width_)) break;
-    tokens.push_back(p.token);
+
+  const bool own_ok = !own.ambiguous && !own.proposals.empty();
+  const bool cross_ok = !cross.ambiguous && !cross.proposals.empty();
+  const execution::HistoryMatch* chosen = nullptr;
+  execution::ProposalSource source = execution::ProposalSource::kHistoryCopy;
+  if (own_ok && (!cross_ok || own.match_len >= cross.match_len)) {
+    chosen = &own;
+    source = execution::ProposalSource::kHistoryCopy;
+  } else if (cross_ok && cross.match_len > own.match_len) {
+    chosen = &cross;
+    source = execution::ProposalSource::kCrossHistory;
   }
-  return tokens;
+  if (chosen == nullptr) return result;
+
+  result.match_len = chosen->match_len;
+  result.source = source;
+  result.tokens.reserve(chosen->proposals.size());
+  for (const auto& p : chosen->proposals) {
+    if (p.token < 0 || std::cmp_greater_equal(p.token, logit_width_)) break;
+    result.tokens.push_back(p.token);
+  }
+  return result;
+}
+
+std::vector<std::int32_t> Llm::HistoryProposals(Branch& branch,
+                                                std::span<const std::int32_t> history,
+                                                std::uint32_t want) {
+  return HistoryProposalsMatch(branch, history, {}, want).tokens;
 }
 
 // Whether a unit with this history speculates: always with a drafter; without
@@ -1063,9 +1118,27 @@ en::DecodingPolicy Llm::Policy() {
       const auto branch = this->branch(slot);
       // A sampled owner's copies are point masses its verdict judges exactly.
       if (!branch || anchor_only_[slot]) return {};
-      auto given = HistoryProposals(**branch, history, want);
+      auto given = HistoryProposalsMatch(**branch, history, {}, want);
       history_given_.at(slot) =
-          static_cast<std::uint32_t>(std::min<std::size_t>(given.size(), want));
+          static_cast<std::uint32_t>(std::min<std::size_t>(given.tokens.size(), want));
+      history_source_.at(slot) = given.source;
+      return given.tokens;
+    };
+    policy.history_propose_match = [this](std::uint32_t slot, std::span<const std::int32_t> history,
+                                          std::span<const std::int32_t> drafted,
+                                          std::size_t want) -> en::HistoryProposal {
+      const auto branch = this->branch(slot);
+      if (!branch || anchor_only_[slot]) return {};
+      if (!drafted.empty() && draft_proposals_.at(slot).size() > drafted.size()) {
+        draft_proposals_.at(slot).resize(drafted.size());
+        if (draft_confidences_.at(slot).size() > drafted.size()) {
+          draft_confidences_.at(slot).resize(drafted.size());
+        }
+      }
+      auto given = HistoryProposalsMatch(**branch, history, drafted, want);
+      history_given_.at(slot) =
+          static_cast<std::uint32_t>(std::min<std::size_t>(given.tokens.size(), want));
+      history_source_.at(slot) = given.source;
       return given;
     };
   }
@@ -1405,13 +1478,30 @@ en::DecodingPolicy Llm::Policy() {
       if (verdict && !branch_depth_ && drafts > 0) {
         const std::size_t accepted_drafts =
             std::min<std::size_t>(verdict->keep > 0 ? verdict->keep - 1 : 0, drafts);
-        const bool history_step =
-            has_history_ && draft_proposals_.at(slot).empty() && history_given_.at(slot) > 0;
-        const auto source = history_step ? execution::ProposalSource::kHistoryCopy
-                                         : execution::ProposalSource::kLearnedDrafter;
-        BranchDecoding(**branch).ObserveDrafts(source, static_cast<std::uint32_t>(drafts),
-                                               static_cast<std::uint32_t>(accepted_drafts));
-        if (!history_step) record_calibration(drafts, accepted_drafts);
+        const std::size_t neural_k =
+            std::min<std::size_t>(draft_proposals_.at(slot).size(), drafts);
+        if (neural_k > 0) {
+          const std::size_t neural_acc = std::min(accepted_drafts, neural_k);
+          BranchDecoding(**branch).ObserveDrafts(execution::ProposalSource::kLearnedDrafter,
+                                                 static_cast<std::uint32_t>(neural_k),
+                                                 static_cast<std::uint32_t>(neural_acc));
+          record_calibration(neural_k, neural_acc);
+          const std::size_t chained_b = drafts - neural_k;
+          if (chained_b > 0 && accepted_drafts >= neural_k) {
+            BranchDecoding(**branch).ObserveDrafts(
+                history_source_.at(slot), static_cast<std::uint32_t>(chained_b),
+                static_cast<std::uint32_t>(std::min(accepted_drafts - neural_k, chained_b)));
+          }
+        } else {
+          const auto source = (has_history_ && history_given_.at(slot) > 0)
+                                  ? history_source_.at(slot)
+                                  : execution::ProposalSource::kLearnedDrafter;
+          BranchDecoding(**branch).ObserveDrafts(source, static_cast<std::uint32_t>(drafts),
+                                                 static_cast<std::uint32_t>(accepted_drafts));
+          if (source == execution::ProposalSource::kLearnedDrafter) {
+            record_calibration(drafts, accepted_drafts);
+          }
+        }
       }
       return verdict;
     }
@@ -1491,13 +1581,29 @@ en::DecodingPolicy Llm::Policy() {
     if (const std::size_t drafts = JudgedDrafts(slot, verified.size());
         !branch_depth_ && drafts > 0) {
       const auto accepted = std::min<std::size_t>(accepted_drafts, drafts);
-      const bool history_step =
-          has_history_ && slot_draft_proposals.empty() && history_given_.at(slot) > 0;
-      const auto source = history_step ? execution::ProposalSource::kHistoryCopy
-                                       : execution::ProposalSource::kLearnedDrafter;
-      BranchDecoding(**branch).ObserveDrafts(source, static_cast<std::uint32_t>(drafts),
-                                             static_cast<std::uint32_t>(accepted));
-      if (!history_step) record_calibration(drafts, accepted);
+      const std::size_t neural_k = std::min<std::size_t>(slot_draft_proposals.size(), drafts);
+      if (neural_k > 0) {
+        const std::size_t neural_acc = std::min(accepted, neural_k);
+        BranchDecoding(**branch).ObserveDrafts(execution::ProposalSource::kLearnedDrafter,
+                                               static_cast<std::uint32_t>(neural_k),
+                                               static_cast<std::uint32_t>(neural_acc));
+        record_calibration(neural_k, neural_acc);
+        const std::size_t chained_b = drafts - neural_k;
+        if (chained_b > 0 && accepted >= neural_k) {
+          BranchDecoding(**branch).ObserveDrafts(
+              history_source_.at(slot), static_cast<std::uint32_t>(chained_b),
+              static_cast<std::uint32_t>(std::min(accepted - neural_k, chained_b)));
+        }
+      } else {
+        const auto source = (has_history_ && history_given_.at(slot) > 0)
+                                ? history_source_.at(slot)
+                                : execution::ProposalSource::kLearnedDrafter;
+        BranchDecoding(**branch).ObserveDrafts(source, static_cast<std::uint32_t>(drafts),
+                                               static_cast<std::uint32_t>(accepted));
+        if (source == execution::ProposalSource::kLearnedDrafter) {
+          record_calibration(drafts, accepted);
+        }
+      }
     }
     draft_proposals_.at(slot).clear();
     draft_confidences_.at(slot).clear();
@@ -2067,7 +2173,7 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       const en::DecodeOutcome& out = report.outcomes[i];
       const bool draft_refused =
           std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
-      if (out.refusal || draft_refused || out.history_proposed ||
+      if (out.refusal || draft_refused || out.history_proposed || out.history_chained > 0 ||
           units[i].step.left <= out.proposed.size()) {
         uniform = false;
         break;
@@ -3363,7 +3469,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       const en::DecodeOutcome& out = report.outcomes[k];
       const bool draft_refused =
           std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
-      if (out.refusal || draft_refused || out.history_proposed ||
+      if (out.refusal || draft_refused || out.history_proposed || out.history_chained > 0 ||
           unit.step.left <= out.proposed.size()) {
         uniform = false;
         break;

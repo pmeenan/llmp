@@ -4548,4 +4548,315 @@ TEST_F(DecodingTest, HybridHistoryPauseTicksAndRecoversWhileDrafterRuns) {
   EXPECT_TRUE(recovered_preempt);
 }
 
+TEST_F(DecodingTest, HybridSuffixChainingExtendsDrafterWithHistory) {
+  auto mtp = Mtp(3);
+  mtp.adaptive_ema = true;
+  mtp.adaptive = false;
+
+  std::size_t verified_rows_seen = 0;
+  std::vector<std::int32_t> chained_drafted_seen;
+  auto policy = Policy();
+  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+                      std::span<const float>)
+      -> std::expected<std::vector<std::int32_t>, std::string> {
+    std::vector<std::int32_t> out;
+    for (std::uint32_t i = 0; i < want; ++i) out.push_back(100 + static_cast<std::int32_t>(i));
+    return out;
+  };
+  policy.history_propose_match =
+      [&](std::uint32_t, std::span<const std::int32_t>, std::span<const std::int32_t> drafted,
+          std::size_t want) -> en::HistoryProposal {
+    if (drafted.empty()) return {};  // no preemption at anchor
+    chained_drafted_seen.assign(drafted.begin(), drafted.end());
+    const std::size_t n = std::min<std::size_t>(4U, want);
+    std::vector<std::int32_t> bonus;
+    for (std::size_t i = 0; i < n; ++i) bonus.push_back(200 + static_cast<std::int32_t>(i));
+    return {.tokens = std::move(bonus),
+            .match_len = 5U,
+            .source = llmp::execution::ProposalSource::kHistoryCopy};
+  };
+  policy.judge = [&](std::uint32_t, std::span<const std::int32_t> verified,
+                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    verified_rows_seen = verified.size();
+    en::Verdict v;
+    v.keep = static_cast<std::uint32_t>(verified.size());
+    for (std::size_t r = 1; r < verified.size(); ++r) v.tokens.push_back(verified[r]);
+    v.tokens.push_back(300);
+    return v;
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {mtp},
+                 .history_depth = 7,
+                 .adaptive_history = true},
+                std::move(policy));
+  const std::array<std::uint32_t, 1> prompts{32};
+  Prefill(prompts, &o);
+
+  const std::array<en::DecodeWork, 1> work{
+      en::DecodeWork{.slot = 0, .history = history_[0], .left = 200, .greedy = true}};
+  const auto rep = o.Step(work);
+  ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
+  EXPECT_FALSE(rep.outcomes[0].history_proposed);
+  EXPECT_EQ(chained_drafted_seen.size(), 3U);
+  EXPECT_EQ(verified_rows_seen, 8U);  // 1 anchor + 3 drafted + 4 chained
+  EXPECT_EQ(rep.outcomes[0].proposed.size(), 7U);
+  EXPECT_EQ(rep.outcomes[0].history_chained, 4U);
+  EXPECT_EQ(rep.outcomes[0].kept, 8U);
+  EXPECT_EQ(rep.outcomes[0].tokens.size(), 8U);
+}
+
+TEST_F(DecodingTest, HybridSuffixChainingIsolatedAccountingOnEarlyReject) {
+  auto mtp = Mtp(3);
+  mtp.adaptive_ema = true;
+  mtp.adaptive = false;
+
+  std::uint32_t accept_count = 1U;  // step 1: reject inside drafter's K=3 (1/3 accepted)
+  auto policy = Policy();
+  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+                      std::span<const float>)
+      -> std::expected<std::vector<std::int32_t>, std::string> {
+    return std::vector<std::int32_t>(want, 41);
+  };
+  policy.history_propose_match = [](std::uint32_t, std::span<const std::int32_t>,
+                                    std::span<const std::int32_t> drafted,
+                                    std::size_t want) -> en::HistoryProposal {
+    if (drafted.empty()) return {};
+    const std::size_t n = std::min<std::size_t>(4U, want);
+    return {.tokens = std::vector<std::int32_t>(n, 82),
+            .match_len = 6U,
+            .source = llmp::execution::ProposalSource::kHistoryCopy};
+  };
+  policy.judge = [&](std::uint32_t, std::span<const std::int32_t> verified,
+                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    const std::uint32_t acc =
+        std::min<std::uint32_t>(accept_count, static_cast<std::uint32_t>(verified.size() - 1));
+    en::Verdict v;
+    v.keep = 1U + acc;
+    for (std::uint32_t r = 0; r < acc; ++r) v.tokens.push_back(verified[1 + r]);
+    v.tokens.push_back(99);
+    return v;
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {mtp},
+                 .history_depth = 7,
+                 .adaptive_history = true},
+                std::move(policy));
+  const std::array<std::uint32_t, 1> prompts{32};
+  Prefill(prompts, &o);
+
+  const auto step_one = [&]() {
+    const std::array<en::DecodeWork, 1> work{
+        en::DecodeWork{.slot = 0, .history = history_[0], .left = 200, .greedy = true}};
+    auto rep = o.Step(work);
+    EXPECT_FALSE(rep.outcomes[0].refusal);
+    for (const std::int32_t tok : rep.outcomes[0].tokens) history_[0].push_back(tok);
+    return rep;
+  };
+
+  // Step 1: accept 1 of 3 drafted tokens -> verifier never reached chained tail.
+  const auto r1 = step_one();
+  EXPECT_EQ(r1.outcomes[0].history_chained, 4U);
+  EXPECT_EQ(o.ema_draft(0, 0).samples(), 1U);
+  EXPECT_NEAR(o.ema_draft(0, 0).acceptance_ema(), 1.0 / 3.0, 1e-6);
+  EXPECT_EQ(o.ema_history(0).samples(), 0U);  // NOT penalized!
+
+  // Step 2: after step 1's 1/3 acceptance, ema_draft_ shrinks depth to 2.
+  // Accept all 2 drafted + 2 of 4 chained tokens -> isolated accounting.
+  accept_count = 4U;
+  const auto r2 = step_one();
+  EXPECT_EQ(r2.outcomes[0].drafts[0].proposed, 2U);
+  EXPECT_EQ(r2.outcomes[0].history_chained, 4U);
+  EXPECT_EQ(o.ema_draft(0, 0).samples(), 2U);
+  EXPECT_GT(o.ema_draft(0, 0).acceptance_ema(), 1.0 / 3.0);
+  EXPECT_EQ(o.ema_history(0).samples(), 1U);
+  EXPECT_NEAR(o.ema_history(0).acceptance_ema(), 2.0 / 4.0, 1e-6);
+}
+
+TEST_F(DecodingTest, HybridSuffixChainingRespectsMatchLenGate) {
+  auto mtp = Mtp(3);
+  mtp.adaptive_ema = false;
+  mtp.adaptive = false;
+
+  std::size_t returned_match_len = 4U;  // below min_chain_match_len = max(5, 3 + 2) = 5
+  auto policy = Policy();
+  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+                      std::span<const float>)
+      -> std::expected<std::vector<std::int32_t>, std::string> {
+    return std::vector<std::int32_t>(want, 12);
+  };
+  policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
+                                     std::span<const std::int32_t> drafted,
+                                     std::size_t want) -> en::HistoryProposal {
+    if (drafted.empty()) return {};
+    return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(4U, want), 77),
+            .match_len = returned_match_len,
+            .source = llmp::execution::ProposalSource::kHistoryCopy};
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {mtp},
+                 .history_depth = 7,
+                 .adaptive_history = false},
+                std::move(policy));
+  const std::array<std::uint32_t, 1> prompts{32};
+  Prefill(prompts, &o);
+
+  const auto r_short = Unit(o, {0});
+  ASSERT_FALSE(r_short.outcomes[0].refusal) << r_short.outcomes[0].refusal->what;
+  EXPECT_EQ(r_short.outcomes[0].proposed.size(), 3U);
+  EXPECT_EQ(r_short.outcomes[0].history_chained, 0U);
+
+  returned_match_len = 5U;
+  const auto r_long = Unit(o, {0});
+  ASSERT_FALSE(r_long.outcomes[0].refusal) << r_long.outcomes[0].refusal->what;
+  EXPECT_EQ(r_long.outcomes[0].proposed.size(), 7U);
+  EXPECT_EQ(r_long.outcomes[0].history_chained, 4U);
+}
+
+TEST_F(DecodingTest, HybridPreemptionMatchLenAndCrossThreshold) {
+  auto mtp = Mtp(3);
+  mtp.adaptive_ema = false;
+  mtp.adaptive = false;
+
+  std::size_t match_len = 5U;
+  auto source = llmp::execution::ProposalSource::kHistoryCopy;
+  auto policy = Policy();
+  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+                      std::span<const float>)
+      -> std::expected<std::vector<std::int32_t>, std::string> {
+    return std::vector<std::int32_t>(want, 15);
+  };
+  policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
+                                     std::span<const std::int32_t> drafted,
+                                     std::size_t want) -> en::HistoryProposal {
+    if (!drafted.empty()) return {};
+    return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(5U, want), 66),
+            .match_len = match_len,
+            .source = source};
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {mtp},
+                 .history_depth = 7,
+                 .adaptive_history = false,
+                 .history_preempt_min = 4},
+                std::move(policy));
+  const std::array<std::uint32_t, 1> prompts{32};
+  Prefill(prompts, &o);
+
+  // kHistoryCopy: match_len == 5 does NOT preempt; match_len == 6 DOES preempt.
+  match_len = 5U;
+  source = llmp::execution::ProposalSource::kHistoryCopy;
+  const auto r_own5 = Unit(o, {0});
+  ASSERT_FALSE(r_own5.outcomes[0].refusal);
+  EXPECT_FALSE(r_own5.outcomes[0].history_proposed);
+
+  match_len = 6U;
+  const auto r_own6 = Unit(o, {0});
+  ASSERT_FALSE(r_own6.outcomes[0].refusal);
+  EXPECT_TRUE(r_own6.outcomes[0].history_proposed);
+  EXPECT_TRUE(r_own6.outcomes[0].drafts.empty());
+
+  // kCrossHistory: match_len == 7 does NOT preempt; match_len == 8 DOES preempt.
+  match_len = 7U;
+  source = llmp::execution::ProposalSource::kCrossHistory;
+  const auto r_cross7 = Unit(o, {0});
+  ASSERT_FALSE(r_cross7.outcomes[0].refusal);
+  EXPECT_FALSE(r_cross7.outcomes[0].history_proposed);
+
+  match_len = 8U;
+  const auto r_cross8 = Unit(o, {0});
+  ASSERT_FALSE(r_cross8.outcomes[0].refusal);
+  EXPECT_TRUE(r_cross8.outcomes[0].history_proposed);
+  EXPECT_TRUE(r_cross8.outcomes[0].drafts.empty());
+}
+
+TEST_F(DecodingTest, HybridSuffixChainingStochasticAndGreedyParity) {
+  const auto target_tok = [](std::uint32_t pos) -> std::int32_t {
+    return 500 + static_cast<std::int32_t>((pos * 13U + 5U) % 41U);
+  };
+  for (const bool greedy : {true, false}) {
+    auto mtp = Mtp(3);
+    mtp.adaptive_ema = true;
+    mtp.adaptive = false;
+
+    std::uint32_t last_draft_base = 0;
+    std::uint32_t draft_pass_offset = 0;
+    auto policy = Policy();
+    policy.propose = [&](std::uint32_t slot, std::size_t, std::span<const std::byte>,
+                         std::uint32_t want, std::span<const float>)
+        -> std::expected<std::vector<std::int32_t>, std::string> {
+      const std::uint32_t base = slots().positions(slot) + 1;
+      if (base != last_draft_base) {
+        last_draft_base = base;
+        draft_pass_offset = 0;
+      }
+      std::vector<std::int32_t> out;
+      for (std::uint32_t i = 0; i < want; ++i) {
+        out.push_back(target_tok(base + draft_pass_offset++));
+      }
+      return out;
+    };
+    policy.history_propose_match =
+        [&](std::uint32_t, std::span<const std::int32_t> history,
+            std::span<const std::int32_t> drafted, std::size_t want) -> en::HistoryProposal {
+      if (drafted.empty()) return {};
+      const auto base = static_cast<std::uint32_t>(history.size() + drafted.size());
+      const std::size_t n = std::min<std::size_t>(4U, want);
+      std::vector<std::int32_t> bonus;
+      for (std::size_t i = 0; i < n; ++i) {
+        bonus.push_back(i < 2U ? target_tok(base + static_cast<std::uint32_t>(i)) : 9999);
+      }
+      return {.tokens = std::move(bonus),
+              .match_len = 6U,
+              .source = llmp::execution::ProposalSource::kHistoryCopy};
+    };
+    policy.judge = [&](std::uint32_t slot, std::span<const std::int32_t> verified,
+                       std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+      const std::uint32_t base = slots().positions(slot) + 1;
+      en::Verdict v;
+      v.keep = 1;
+      v.tokens.push_back(target_tok(base));
+      for (std::size_t r = 1; r < verified.size(); ++r) {
+        if (verified[r] != v.tokens.back()) break;
+        ++v.keep;
+        v.tokens.push_back(target_tok(base + static_cast<std::uint32_t>(r)));
+      }
+      return v;
+    };
+
+    auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                   .drafters = {mtp},
+                   .row_invariant = greedy,
+                   .history_depth = 7,
+                   .adaptive_history = true},
+                  std::move(policy));
+    const std::array<std::uint32_t, 1> prompts{24};
+    Prefill(prompts, &o);
+
+    std::vector<std::int32_t> emitted;
+    bool saw_chained = false;
+    for (int step = 0; step < 6; ++step) {
+      const std::array<en::DecodeWork, 1> work{
+          en::DecodeWork{.slot = 0, .history = history_[0], .left = 200, .greedy = greedy}};
+      const auto rep = o.Step(work);
+      ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
+      if (rep.outcomes[0].history_chained > 0) saw_chained = true;
+      for (const std::int32_t tok : rep.outcomes[0].tokens) {
+        history_[0].push_back(tok);
+        emitted.push_back(tok);
+      }
+    }
+    EXPECT_TRUE(saw_chained);
+    ASSERT_GE(emitted.size(), 18U);
+    for (std::size_t k = 0; k < emitted.size(); ++k) {
+      EXPECT_EQ(emitted[k], target_tok(prompts[0] + 1U + static_cast<std::uint32_t>(k)))
+          << "greedy=" << greedy << " k=" << k;
+    }
+    ASSERT_TRUE(slots().Clear(0));
+  }
+}
+
 }  // namespace
