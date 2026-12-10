@@ -538,11 +538,17 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     const auto shared_site = [](spec::Site s) {
       return s == spec::Site::kLayer || s == spec::Site::kEmbedding;
     };
-    if (left != nullptr && right != nullptr && left != right && shared_site(left->site) &&
-        shared_site(right->site) && left->layer_types.empty() && right->layer_types.empty() &&
-        !a.pattern.contains(spec::kLayerField) && a.fallback.empty() && b.fallback.empty() &&
-        !a.unbound && !b.unbound)
-      return true;
+    if (left != nullptr && right != nullptr && left != right) {
+      const bool shared_unlayered = !a.pattern.contains(spec::kLayerField) &&
+                                    shared_site(left->site) && shared_site(right->site);
+      const bool shared_layered = a.pattern.contains(spec::kLayerField) &&
+                                  left->site == spec::Site::kLayer &&
+                                  right->site == spec::Site::kLayer;
+      if ((shared_unlayered || shared_layered) && left->layer_types.empty() &&
+          right->layer_types.empty() && a.pattern == b.pattern && a.fallback.empty() &&
+          b.fallback.empty() && !a.unbound && !b.unbound)
+        return true;
+    }
     return left && right &&
            ((left->site == spec::Site::kLayer && right->site == spec::Site::kLayer &&
              !left->layer_types.empty() && !right->layer_types.empty() &&

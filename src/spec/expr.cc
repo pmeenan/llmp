@@ -373,8 +373,12 @@ class Evaluator {
         std::uint64_t index = *layer;
         if (size != *layers) {
           const auto trailing = env_.Index("trailing_layers");
+          const auto visits = env_.Index("visits");
+          const auto visit = env_.Index("visit");
           if (trailing && *trailing > 0 && size == *layers + *trailing) {
             index = *layer;
+          } else if (visits && visit && size == *visits) {
+            index = *visit;
           } else {
             const auto source_layers = env_.Index("source_layers");
             if (!source_layers || size != *source_layers || *source_layers < *layers) {

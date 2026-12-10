@@ -4709,5 +4709,84 @@ TEST(ImportGgufTest, Qwen4ExpFusedProjectionSplitValidatesOverflowAndConflicts) 
   EXPECT_EQ(RuleOf(ParseGguf(conflict_file)), Rule::kContainer);
 }
 
+TEST_F(ImportGgufFilesTest, ClaimsAndReadsGgufFileExtension) {
+  const auto bytes = Gguf("inkling2_loop")
+                         .U32("inkling2_loop.block_count", 24)
+                         .Tensor("token_embd.weight", kF32, {4, 2})
+                         .Build();
+  const auto file = dir_ / "Inkling-2-Mini-UD-Q8_K_XL.gguf_file";
+  Write(file, bytes);
+  const auto c = ReadCheckpoint(file);
+  ASSERT_TRUE(c.has_value()) << c.error().ToString();
+  EXPECT_EQ(c->container, "gguf");
+  EXPECT_EQ(c->architecture, "inkling2_loop");
+  ASSERT_EQ(c->files.size(), 1U);
+  EXPECT_EQ(c->files[0].name, "Inkling-2-Mini-UD-Q8_K_XL.gguf_file");
+  ASSERT_EQ(c->tensors.size(), 1U);
+  EXPECT_EQ(c->tensors[0].name, "token_embd.weight");
+
+  // Split .gguf_file shards must pair siblings with the same .gguf_file extension.
+  const auto s1 = dir_ / "split-00001-of-00002.gguf_file";
+  const auto s2 = dir_ / "split-00002-of-00002.gguf_file";
+  Write(s1, Gguf("inkling2_loop")
+                .U16("split.no", 0)
+                .U16("split.count", 2)
+                .U32("inkling2_loop.block_count", 24)
+                .Tensor("token_embd.weight", kF32, {4, 2})
+                .Build());
+  Write(s2, Gguf("inkling2_loop")
+                .U16("split.no", 1)
+                .U16("split.count", 2)
+                .Tensor("output.weight", kF32, {4, 2})
+                .Build());
+  const auto split = ReadCheckpoint(s1);
+  ASSERT_TRUE(split.has_value()) << split.error().ToString();
+  ASSERT_EQ(split->files.size(), 2U);
+  EXPECT_EQ(split->files[1].name, "split-00002-of-00002.gguf_file");
+
+  // A dotfile literally named ".gguf_file" (empty stem) is not claimed as a GGUF.
+  const auto dotfile = dir_ / ".gguf_file";
+  Write(dotfile, bytes);
+  const auto refused = ReadCheckpoint(dotfile);
+  EXPECT_FALSE(refused.has_value());
+}
+
+TEST(ImportRealArchivesTest, Inkling2MiniGgufBothRevisionsNormalizeAndValidate) {
+  struct Case {
+    std::string_view path;
+    std::string_view expected_arch;
+  };
+  const std::array<Case, 3> kCases = {{
+      {"/mnt/llm/checkpoints/hf/unsloth/"
+       "Inkling-2-Mini-GGUF@8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/"
+       "Inkling-2-Mini-UD-Q8_K_XL.gguf_file",
+       "inkling2_loop"},
+      {"/mnt/llm/checkpoints/hf/unsloth/"
+       "Inkling-2-Mini-GGUF@ea0c79b2ecd73669e774c8519b79bfabfddbc027/"
+       "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+       "inkling2"},
+      {"/mnt/llm/checkpoints/hf/unsloth/"
+       "Inkling-2-Mini-GGUF@ea0c79b2ecd73669e774c8519b79bfabfddbc027/"
+       "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+       "inkling2"},
+  }};
+  for (const Case& item : kCases) {
+    if (!std::filesystem::exists(item.path)) GTEST_SKIP() << "missing " << item.path;
+    const auto c = ReadCheckpoint(item.path);
+    ASSERT_TRUE(c.has_value()) << item.path << ": " << c.error().ToString();
+    EXPECT_EQ(c->container, "gguf");
+    EXPECT_EQ(c->architecture, item.expected_arch);
+    const auto bound = NormalizationBound(*c);
+    ASSERT_TRUE(bound.has_value()) << item.path << ": " << bound.error().ToString();
+    const auto plan = Normalize(*c, {bound->metadata_bytes, bound->work_units});
+    ASSERT_TRUE(plan.has_value()) << item.path << ": " << plan.error().ToString();
+    EXPECT_EQ(plan->spec().stages.size(), 1U);
+    EXPECT_EQ(plan->spec().stages[0].layers.size(), 48U);
+    const auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors,
+                                                components::ValidationPurpose::kImport);
+    ASSERT_TRUE(valid.has_value()) << item.path << ": " << valid.error();
+  }
+}
+
 }  // namespace
 }  // namespace llmp::import

@@ -318,6 +318,9 @@ struct LayerSchedule {
   std::string_view passes_key{};      // its passes (at least 1)
   // Or a list of each visit's stored layer (exclusive with the loop's keys).
   std::string_view visits_key{};
+  // When true, Mapping::layer_count_key states the visited layer count
+  // (stored + (passes - 1) * (loop_end - loop_start)), not the stored count.
+  bool count_is_visits = false;
   bool Empty() const {
     return loop_start_key.empty() && loop_end_key.empty() && passes_key.empty() &&
            visits_key.empty();
@@ -786,6 +789,7 @@ struct SourceDialect {
   std::span<const SemanticTensorRule> semantic_tensors{};
   std::span<const ValueRule> draft_values{};
   std::span<const ContextCause> context_causes{};
+  bool layer_count_is_visits = false;
 };
 // NOLINTEND(clang-analyzer-optin.performance.Padding)
 

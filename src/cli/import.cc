@@ -972,7 +972,8 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
                 .reason = "--decision-backbone does not name a readable artifact in --store"});
     // A release directory's joint head sidecar, or a Clef GGUF (its
     // decision tensors beside the backbone's).
-    const bool gguf = source.extension() == ".gguf";
+    const auto ext = source.extension();
+    const bool gguf = ext == ".gguf" || ext == ".gguf_file";
     if (!gguf && !import::HasDecisionHead(source))
       return Failure(err, {.rule = import::Rule::kFileType,
                            .reason = "the source holds no joint_head.safetensors and config"});

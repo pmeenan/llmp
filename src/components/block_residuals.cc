@@ -490,7 +490,7 @@ constexpr std::array kGateParams{
     Eps("eps", true),
     OptionalInt("layer", 4095),
     OptionalInt("loop_start", 4095),
-    ParamSpec{.name = "query_stride", .type = ParamType::kInt, .least = 1, .most = 64},
+    ParamSpec{.name = "query_stride", .type = ParamType::kInt, .least = 0, .most = 64},
     OptionalInt("query_offset", 63),
 };
 enum : std::uint16_t { kQueries, kDown, kForget, kGain };

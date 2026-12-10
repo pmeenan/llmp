@@ -42,12 +42,14 @@
 #include "spec/image_family.h"
 #include "spec/mapping.h"
 #include "spec/mappings/dense.h"
+#include "spec/mappings/drafters.h"
 #include "spec/mappings/dsv4.h"
 #include "spec/mappings/lfm2.h"
 #include "spec/mappings/frontier.h"
 #include "spec/mappings/gemma2.h"
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
+#include "spec/mappings/inkling.h"
 #include "spec/mappings/ming_transformer.h"
 #include "spec/mappings/mla.h"
 #include "spec/mappings/nemotron_h.h"
@@ -5590,6 +5592,312 @@ TEST(SpecTest, GraniteMiniCpm5MappingsSynthesizeAndValidate) {
             planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
     auto step = components::BuildStep(*spec, 0, shape, bindings);
     ASSERT_TRUE(step.has_value()) << step.error();
+  }
+}
+
+TEST(SpecMappingTest, Inkling2MiniGgufBothDialectsSynthesizeValidateAndTapIdentically) {
+  constexpr double kEpsF32 = static_cast<double>(1e-6f);
+  const auto add_tensor = [](Source& s, std::string name, std::vector<std::uint64_t> dims,
+                             format::Encoding enc, format::Layout layout = format::Layout::kDense,
+                             bool experts = false) {
+    const auto shape = format::ShapeOf(dims);
+    ASSERT_TRUE(shape.has_value());
+    s.tensors.push_back(SourceTensor{
+        .name = std::move(name),
+        .format = format::TensorFormat{.encoding = enc, .layout = layout, .shape = *shape},
+        .experts = experts});
+  };
+  const auto populate_common_tensors = [&](Source& s) {
+    add_tensor(s, "token_embd.weight", {2304, 201024}, format::Encoding::kBF16);
+    add_tensor(s, "token_embd_norm.weight", {2304}, format::Encoding::kF32);
+    add_tensor(s, "output_norm.weight", {2304}, format::Encoding::kF32);
+    add_tensor(s, "output_res_query.weight", {2304}, format::Encoding::kF32);
+    add_tensor(s, "output.weight", {2304, 201024}, format::Encoding::kBF16);
+    for (int l = 0; l < 24; ++l) {
+      const bool full = (l % 6) == 5;
+      const auto n = [&](std::string_view suffix) { return std::format("blk.{}.{}", l, suffix); };
+      if (l > 0) {
+        add_tensor(s, n("attn_res_query.weight"),
+                   full ? std::vector<std::uint64_t>{2304, 3} : std::vector<std::uint64_t>{2304},
+                   format::Encoding::kF32);
+      }
+      add_tensor(s, n("ffn_res_query.weight"), {2304}, format::Encoding::kF32);
+      if (full) {
+        add_tensor(s, n("attn_q_inp_norm.weight"), {2304}, format::Encoding::kF32);
+        add_tensor(s, n("attn_k_inp_norm.weight"), {2304}, format::Encoding::kF32);
+        add_tensor(s, n("attn_v_inp_norm.weight"), {2304}, format::Encoding::kF32);
+        add_tensor(s, n("attn_k_conv_proj.weight"), {2304, 32}, format::Encoding::kBF16);
+        add_tensor(s, n("attn_v_conv_proj.weight"), {2304, 32}, format::Encoding::kBF16);
+      } else {
+        add_tensor(s, n("attn_norm.weight"), {2304}, format::Encoding::kF32);
+      }
+      add_tensor(s, n("attn_q.weight"), {2304, 3072}, format::Encoding::kBF16);
+      add_tensor(s, n("attn_k.weight"), {2304, 1024}, format::Encoding::kBF16);
+      add_tensor(s, n("attn_v.weight"), {2304, 1024}, format::Encoding::kBF16);
+      add_tensor(s, n("attn_output.weight"), {3072, 2304}, format::Encoding::kBF16);
+      add_tensor(s, n("attn_gate.weight"), {2304, 3072}, format::Encoding::kBF16);
+      add_tensor(s, n("attn_q_clip.weight"), {128, 24}, format::Encoding::kF32);
+      add_tensor(s, n("attn_k_conv.weight"), {4, 1024}, format::Encoding::kF32);
+      add_tensor(s, n("attn_v_conv.weight"), {4, 1024}, format::Encoding::kF32);
+      add_tensor(s, n("attn_rel.weight"), {2304, 384}, format::Encoding::kBF16);
+      add_tensor(s, n("attn_rel_clip.weight"), {16, 24}, format::Encoding::kF32);
+      add_tensor(s, n("attn_rel_bias.weight"), {16, 1024}, format::Encoding::kF32);
+      add_tensor(s, n("attn_sink_proj.weight"), {2304, 24}, format::Encoding::kBF16);
+      add_tensor(s, n("attn_post_conv.weight"), {4, 2304}, format::Encoding::kF32);
+      add_tensor(s, n("ffn_norm.weight"), {2304}, format::Encoding::kF32);
+      add_tensor(s, n("ffn_gate_inp.weight"), {2304, 128}, format::Encoding::kF32);
+      add_tensor(s, n("exp_probs_b.bias"), {128}, format::Encoding::kF32);
+      const bool nvfp4 = l < 20;
+      const auto exp_enc = nvfp4 ? format::Encoding::kNvfp4 : format::Encoding::kBF16;
+      const auto exp_layout =
+          nvfp4 ? format::Layout::kGgmlNvfp4Blocks : format::Layout::kDense;
+      add_tensor(s, n("ffn_gate_up_exps.weight"), {2304, 2304, 128}, exp_enc, exp_layout, true);
+      add_tensor(s, n("ffn_down_exps.weight"), {1152, 2304, 128}, exp_enc, exp_layout, true);
+      if (nvfp4) {
+        add_tensor(s, n("ffn_gate_up_exps.scale"), {128}, format::Encoding::kF32);
+        add_tensor(s, n("ffn_down_exps.scale"), {128}, format::Encoding::kF32);
+      }
+      add_tensor(s, n("ffn_post_conv.weight"), {4, 2304}, format::Encoding::kF32);
+    }
+  };
+
+  const auto make_common_values = [&](std::string_view prefix, int list_len) {
+    const auto k = [&](std::string_view key) { return std::format("{}.{}", prefix, key); };
+    std::vector<std::int64_t> heads(static_cast<std::size_t>(list_len), 24);
+    std::vector<std::int64_t> kv_heads(static_cast<std::size_t>(list_len), 8);
+    std::vector<std::int64_t> swa_pattern;
+    swa_pattern.reserve(static_cast<std::size_t>(list_len));
+    for (int i = 0; i < list_len; ++i) swa_pattern.push_back((i % 6) != 5 ? 1 : 0);
+    return std::vector<SourceValue>{
+        {.key = k("block_count"), .value = std::int64_t{list_len}},
+        {.key = k("context_length"), .value = std::int64_t{1048576}},
+        {.key = k("embedding_length"), .value = std::int64_t{2304}},
+        {.key = k("feed_forward_length"), .value = std::int64_t{1152}},
+        {.key = k("expert_feed_forward_length"), .value = std::int64_t{1152}},
+        {.key = k("attention.head_count"), .value = std::move(heads)},
+        {.key = k("attention.head_count_kv"), .value = std::move(kv_heads)},
+        {.key = k("attention.layer_norm_rms_epsilon"), .value = kEpsF32},
+        {.key = k("expert_count"), .value = std::int64_t{128}},
+        {.key = k("expert_used_count"), .value = std::int64_t{8}},
+        {.key = k("attention.key_length"), .value = std::int64_t{128}},
+        {.key = k("attention.value_length"), .value = std::int64_t{128}},
+        {.key = k("attention.key_length_swa"), .value = std::int64_t{128}},
+        {.key = k("attention.value_length_swa"), .value = std::int64_t{128}},
+        {.key = k("loop.gate_rank"), .value = std::int64_t{64}},
+        {.key = k("vocab_size_unpadded"), .value = std::int64_t{200058}},
+        {.key = k("rope.dimension_count"), .value = std::int64_t{0}},
+        {.key = k("attention.sliding_window"), .value = std::int64_t{1024}},
+        {.key = k("attention.sliding_window_pattern"), .value = std::move(swa_pattern)},
+        {.key = k("shortconv.l_cache"), .value = std::int64_t{4}},
+        {.key = k("expert_weights_scale"), .value = 8.0},
+        {.key = k("activation.situ_beta"), .value = 4.0},
+        {.key = k("activation.situ_linear_beta"), .value = 25.0},
+        {.key = k("attn_res.block_size"), .value = std::int64_t{6}},
+        {.key = k("final_logit_softcapping"), .value = 30.0},
+        {.key = k("attention.relative_length"), .value = std::int64_t{16}},
+        {.key = k("attention.relative_extent"), .value = std::int64_t{1024}},
+        {.key = k("attention.qk_clip"), .value = static_cast<double>(22.627416610717773f)},
+        {.key = k("attention.relative_clip"), .value = 8.0},
+        {.key = k("attention.log_scale_floor"), .value = std::int64_t{8192}},
+        {.key = k("attention.log_scale_alpha"), .value = static_cast<double>(0.1f)},
+    };
+  };
+
+  // 1. @8078d149 (`inkling2_loop`, 24 stored blocks, per-block loop_msg_query).
+  Source loop_source{.architecture = "inkling2_loop", .container = "gguf"};
+  populate_common_tensors(loop_source);
+  for (int l = 6; l < 18; ++l) {
+    const auto n = [&](std::string_view suffix) { return std::format("blk.{}.{}", l, suffix); };
+    add_tensor(loop_source, n("loop_msg_query.weight"), {2304, 4}, format::Encoding::kF32);
+    for (std::string_view g : {"loop_q_ctrl", "loop_k_ctrl", "loop_v_ctrl", "loop_ffn_ctrl"}) {
+      add_tensor(loop_source, n(std::format("{}_down.weight", g)), {4608, 64},
+                 format::Encoding::kBF16);
+      add_tensor(loop_source, n(std::format("{}_forget.weight", g)), {64, 2304},
+                 format::Encoding::kBF16);
+      add_tensor(loop_source, n(std::format("{}_gain.weight", g)), {64, 2304},
+                 format::Encoding::kBF16);
+    }
+  }
+  auto loop_values = make_common_values("inkling2_loop", 24);
+  loop_values.push_back({.key = "inkling2_loop.loop.count", .value = std::int64_t{3}});
+  loop_values.push_back({.key = "inkling2_loop.loop.start", .value = std::int64_t{6}});
+  loop_values.push_back({.key = "inkling2_loop.loop.end", .value = std::int64_t{18}});
+  loop_values.push_back({.key = "inkling2_loop.loop.varying", .value = false});
+
+  const auto loop_resolved =
+      ResolveSourceMapping(mappings::InklingMapping(), "inkling2_loop", "gguf");
+  ASSERT_TRUE(loop_resolved.has_value()) << loop_resolved.error();
+  const auto loop_spec = Synthesize(loop_resolved->mapping, loop_source, loop_values);
+  ASSERT_TRUE(loop_spec.has_value()) << loop_spec.error();
+  ASSERT_TRUE(components::ValidateSpec(*loop_spec, loop_source.tensors,
+                                       components::ValidationPurpose::kImport))
+      << components::ValidateSpec(*loop_spec, loop_source.tensors,
+                                  components::ValidationPurpose::kImport)
+             .error();
+
+  // 2. @ea0c79b2 (`inkling2`, block_count=48 visits over 24 stored blocks).
+  Source unrolled_source{.architecture = "inkling2", .container = "gguf"};
+  populate_common_tensors(unrolled_source);
+  add_tensor(unrolled_source, "loop_res_query.weight", {2304, 24}, format::Encoding::kF32);
+  add_tensor(unrolled_source, "loop_kv_res_query.weight", {2304, 24}, format::Encoding::kF32);
+  for (int l = 6; l < 18; ++l) {
+    const auto n = [&](std::string_view suffix) { return std::format("blk.{}.{}", l, suffix); };
+    for (std::string_view g : {"loop_attn", "loop_k", "loop_v", "loop_mlp"}) {
+      add_tensor(unrolled_source, n(std::format("{}_down.weight", g)), {4608, 64},
+                 format::Encoding::kBF16);
+      add_tensor(unrolled_source, n(std::format("{}_forget.weight", g)), {64, 2304},
+                 format::Encoding::kBF16);
+      add_tensor(unrolled_source, n(std::format("{}_gain.weight", g)), {64, 2304},
+                 format::Encoding::kBF16);
+    }
+  }
+  auto unrolled_values = make_common_values("inkling2", 48);
+  unrolled_values.push_back({.key = "inkling2.num_loops", .value = std::int64_t{3}});
+  unrolled_values.push_back({.key = "inkling2.loop.core_start", .value = std::int64_t{6}});
+  unrolled_values.push_back({.key = "inkling2.loop.core_end", .value = std::int64_t{18}});
+
+  const auto unrolled_resolved =
+      ResolveSourceMapping(mappings::InklingMapping(), "inkling2", "gguf");
+  ASSERT_TRUE(unrolled_resolved.has_value()) << unrolled_resolved.error();
+  const auto unrolled_spec = Synthesize(unrolled_resolved->mapping, unrolled_source, unrolled_values);
+  ASSERT_TRUE(unrolled_spec.has_value()) << unrolled_spec.error();
+  ASSERT_TRUE(components::ValidateSpec(*unrolled_spec, unrolled_source.tensors,
+                                       components::ValidationPurpose::kImport))
+      << components::ValidateSpec(*unrolled_spec, unrolled_source.tensors,
+                                  components::ValidationPurpose::kImport)
+             .error();
+
+  // Both emit architecture "inkling2_loop" with 48 visits over 24 stored blocks.
+  EXPECT_EQ(loop_resolved->mapping.architecture, "inkling2_loop");
+  EXPECT_EQ(unrolled_resolved->mapping.architecture, "inkling2_loop");
+  ASSERT_EQ(loop_spec->stages[0].layers.size(), 48U);
+  ASSERT_EQ(unrolled_spec->stages[0].layers.size(), 48U);
+
+  // Visit 18 is stored layer 6 on pass 1 (has the 4 message gates).
+  const auto& loop_v18 = loop_spec->stages[0].layers[18].components;
+  const auto& un_v18 = unrolled_spec->stages[0].layers[18].components;
+  ASSERT_EQ(loop_v18.size(), un_v18.size());
+  for (std::size_t i = 0; i < loop_v18.size(); ++i) {
+    EXPECT_EQ(loop_v18[i].kind, un_v18[i].kind);
+  }
+  // Verify per-layer query_stride=0 offsets [k=1, v=2, q=0, mlp=3] vs stage-level stride=2.
+  EXPECT_EQ(std::get<std::int64_t>(loop_v18[1].Find("query_stride")->value), 0);
+  EXPECT_EQ(std::get<std::int64_t>(loop_v18[1].Find("query_offset")->value), 1);  // k_gate
+  EXPECT_EQ(std::get<std::int64_t>(loop_v18[2].Find("query_offset")->value), 2);  // v_gate
+  EXPECT_EQ(std::get<std::int64_t>(loop_v18[3].Find("query_offset")->value), 0);  // q_gate
+  EXPECT_EQ(std::get<std::int64_t>(loop_v18[7].Find("query_offset")->value), 3);  // mlp_gate
+
+  EXPECT_EQ(std::get<std::int64_t>(un_v18[1].Find("query_stride")->value), 2);
+  EXPECT_EQ(std::get<std::int64_t>(un_v18[1].Find("query_offset")->value), 0);  // k_gate
+  EXPECT_EQ(std::get<std::int64_t>(un_v18[2].Find("query_offset")->value), 1);  // v_gate
+  EXPECT_EQ(std::get<std::int64_t>(un_v18[3].Find("query_offset")->value), 0);  // q_gate
+  EXPECT_EQ(std::get<std::int64_t>(un_v18[7].Find("query_offset")->value), 1);  // mlp_gate
+
+  // Verify DSpark drafter composition resolves target_layers = [5, 23, 41, 48]
+  // identically on both looped (@8078d149) and unrolled (@ea0c79b2) targets.
+  Source dspark_source{.architecture = "inkling2_dspark", .container = "safetensors"};
+  add_tensor(dspark_source, "fuse_weight", {4, 4}, format::Encoding::kBF16);
+  add_tensor(dspark_source, "mask_embed", {2304}, format::Encoding::kBF16);
+  add_tensor(dspark_source, "norm.weight", {2304}, format::Encoding::kBF16);
+  for (int l = 0; l < 3; ++l) {
+    const auto n = [&](std::string_view s) { return std::format("layers.{}.{}", l, s); };
+    add_tensor(dspark_source, n("dflare_norm.weight"), {2304}, format::Encoding::kBF16);
+    add_tensor(dspark_source, n("input_layernorm.weight"), {2304}, format::Encoding::kBF16);
+    add_tensor(dspark_source, n("post_attention_layernorm.weight"), {2304},
+               format::Encoding::kBF16);
+    add_tensor(dspark_source, n("self_attn.q_proj.weight"), {2304, 3072}, format::Encoding::kBF16);
+    add_tensor(dspark_source, n("self_attn.k_proj.weight"), {2304, 1024}, format::Encoding::kBF16);
+    add_tensor(dspark_source, n("self_attn.v_proj.weight"), {2304, 1024}, format::Encoding::kBF16);
+    add_tensor(dspark_source, n("self_attn.o_proj.weight"), {3072, 2304}, format::Encoding::kBF16);
+    add_tensor(dspark_source, n("self_attn.q_norm.weight"), {128}, format::Encoding::kBF16);
+    add_tensor(dspark_source, n("self_attn.k_norm.weight"), {128}, format::Encoding::kBF16);
+    add_tensor(dspark_source, n("self_attn.k_proj_ctx.weight"), {2304, 1024},
+               format::Encoding::kBF16);
+    add_tensor(dspark_source, n("self_attn.v_proj_ctx.weight"), {2304, 1024},
+               format::Encoding::kBF16);
+    add_tensor(dspark_source, n("self_attn.k_norm_ctx.weight"), {128}, format::Encoding::kBF16);
+    add_tensor(dspark_source, n("mlp.gate_proj.weight"), {2304, 9216}, format::Encoding::kBF16);
+    add_tensor(dspark_source, n("mlp.up_proj.weight"), {2304, 9216}, format::Encoding::kBF16);
+    add_tensor(dspark_source, n("mlp.down_proj.weight"), {9216, 2304}, format::Encoding::kBF16);
+  }
+  add_tensor(dspark_source, "markov_head.dflare_norm.weight", {2304}, format::Encoding::kBF16);
+  add_tensor(dspark_source, "markov_head.markov_w1.weight", {256, 201024}, format::Encoding::kBF16);
+  add_tensor(dspark_source, "markov_head.rnn_proj.weight", {5120, 768}, format::Encoding::kBF16);
+  add_tensor(dspark_source, "markov_head.rnn_proj.bias", {768}, format::Encoding::kBF16);
+  add_tensor(dspark_source, "markov_head.hidden_out.weight", {256, 2304}, format::Encoding::kBF16);
+  add_tensor(dspark_source, "markov_head.hidden_out.bias", {2304}, format::Encoding::kBF16);
+
+  const std::vector<SourceValue> dspark_values{
+      {.key = "inkling2_dspark.block_count", .value = std::int64_t{3}},
+      {.key = "inkling2_dspark.context_length", .value = std::int64_t{1048576}},
+      {.key = "inkling2_dspark.embedding_length", .value = std::int64_t{2304}},
+      {.key = "inkling2_dspark.feed_forward_length", .value = std::int64_t{9216}},
+      {.key = "inkling2_dspark.attention.layer_norm_rms_epsilon", .value = kEpsF32},
+      {.key = "inkling2_dspark.attention.head_count", .value = std::int64_t{24}},
+      {.key = "inkling2_dspark.attention.head_count_kv", .value = std::int64_t{8}},
+      {.key = "inkling2_dspark.attention.key_length", .value = std::int64_t{128}},
+      {.key = "inkling2_dspark.rope.freq_base", .value = 1000000.0},
+      {.key = "inkling2_dspark.attention.sliding_window", .value = std::int64_t{1024}},
+      {.key = "inkling2_dspark.local_layer_ids", .value = std::vector<std::int64_t>{0, 2}},
+      {.key = "inkling2_dspark.dspark.block_size", .value = std::int64_t{8}},
+      {.key = "inkling2_dspark.target_layers", .value = std::vector<std::int64_t>{5, 23, 41, 48}},
+      {.key = "inkling2_dspark.markov_head_type", .value = std::string("rnn_hidden")},
+      {.key = "inkling2_dspark.q_bias", .value = false},
+      {.key = "inkling2_dspark.o_bias", .value = false},
+  };
+
+  // Remap target embedding/output anchor names to GGUF's token_embd/output for drafter borrow.
+  // Check tap resolution directly via ComposeDrafter on a clone of the drafter mapping whose
+  // target anchors point at GGUF's token_embd.weight / output.weight.
+  const Mapping& base_dspark = mappings::Inkling2DsparkMapping();
+  Mapping gguf_dspark = base_dspark;
+  std::vector<TensorRule> dspark_tensors(base_dspark.tensors.begin(), base_dspark.tensors.end());
+  for (auto& r : dspark_tensors) {
+    if (r.target && r.pattern == "embed.weight") r.pattern = "token_embd.weight";
+    if (r.target && r.pattern == "embed_norm.weight") r.pattern = "token_embd_norm.weight";
+    if (r.target && r.pattern == "unembed.weight") r.pattern = "output.weight";
+  }
+  gguf_dspark.tensors = dspark_tensors;
+
+  const auto composed_loop = ComposeDrafter(*loop_spec, loop_resolved->mapping, gguf_dspark,
+                                            dspark_source, dspark_values);
+  ASSERT_TRUE(composed_loop.has_value()) << composed_loop.error();
+  const auto composed_unrolled = ComposeDrafter(*unrolled_spec, unrolled_resolved->mapping,
+                                                gguf_dspark, dspark_source, dspark_values);
+  ASSERT_TRUE(composed_unrolled.has_value()) << composed_unrolled.error();
+
+  EXPECT_EQ(composed_loop->stages[0].taps, composed_unrolled->stages[0].taps);
+  ASSERT_EQ(composed_loop->stages[0].taps.size(), 4U);
+  EXPECT_EQ(composed_loop->stages[0].taps[0].layer, 4U);
+  EXPECT_EQ(composed_loop->stages[0].taps[0].point, TapPoint::kLayerOut);
+  EXPECT_EQ(composed_loop->stages[0].taps[1].layer, 22U);
+  EXPECT_EQ(composed_loop->stages[0].taps[1].point, TapPoint::kLayerOut);
+  EXPECT_EQ(composed_loop->stages[0].taps[2].layer, 40U);
+  EXPECT_EQ(composed_loop->stages[0].taps[2].point, TapPoint::kLayerOut);
+  EXPECT_EQ(composed_loop->stages[0].taps[3].layer, 0U);
+  EXPECT_EQ(composed_loop->stages[0].taps[3].point, TapPoint::kPostFinalNorm);
+
+  // Adversarial count_is_visits edge cases on the inkling2 unrolled dialect:
+  // wrong-typed layer_flags_key (must refuse cleanly, never dereference null),
+  // num_loops == 0, block_count < loop_end, and block_count - extra < loop_end.
+  {
+    auto bad_flags = unrolled_values;
+    for (auto& v : bad_flags) {
+      if (v.key == "inkling2.attention.sliding_window_pattern") v.value = std::int64_t{1};
+    }
+    EXPECT_FALSE(Synthesize(unrolled_resolved->mapping, unrolled_source, bad_flags).has_value());
+  }
+  for (const auto& [key, bad_val] : std::array<std::pair<std::string_view, std::int64_t>, 3>{{
+           {"inkling2.num_loops", 0},
+           {"inkling2.block_count", 12},
+           {"inkling2.block_count", 30},
+       }}) {
+    auto bad = unrolled_values;
+    for (auto& v : bad) {
+      if (v.key == key) v.value = bad_val;
+    }
+    EXPECT_FALSE(Synthesize(unrolled_resolved->mapping, unrolled_source, bad).has_value())
+        << key << "=" << bad_val;
   }
 }
 

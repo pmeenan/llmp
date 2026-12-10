@@ -1590,6 +1590,31 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       return Bad("a source trailing layer holds no NextN block tensor", ItemKind::kNone, kNoItem,
                  Rule::kContainer);
   }
+  std::uint64_t visited_layers = 0;
+  if (m.schedule.count_is_visits && layers > 0 && layers <= kLayerLimit) {
+    const auto int_val = [&](std::string_view key) -> std::optional<std::uint64_t> {
+      const auto* v = value_for(key);
+      const auto* i = v ? std::get_if<std::int64_t>(v) : nullptr;
+      if (!i || *i < 0) return std::nullopt;
+      return static_cast<std::uint64_t>(*i);
+    };
+    const auto first = int_val(m.schedule.loop_start_key);
+    const auto past = int_val(m.schedule.loop_end_key);
+    const auto passes = int_val(m.schedule.passes_key);
+    if (!first || !past || !passes || *passes == 0 || *first >= *past || *past > layers)
+      return Bad("visited layer count disagrees with its loop bounds", ItemKind::kNone, kNoItem,
+                 Rule::kBounds);
+    const std::uint64_t span = *past - *first;
+    if (*passes - 1 > layers / span)
+      return Bad("visited layer count disagrees with its loop bounds", ItemKind::kNone, kNoItem,
+                 Rule::kBounds);
+    const std::uint64_t extra = (*passes - 1) * span;
+    if (extra >= layers || layers - extra < *past)
+      return Bad("visited layer count disagrees with its loop bounds", ItemKind::kNone, kNoItem,
+                 Rule::kBounds);
+    visited_layers = layers;
+    layers -= extra;
+  }
   if (!architecture || layers == 0 || layers > kLayerLimit || width == 0 ||
       width > components::kMaxStreamWidth)
     return Bad("source layer count or width is outside component bounds", ItemKind::kNone, kNoItem,
@@ -1744,7 +1769,8 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       return rule.per_layer && spec::MatchesCanonicalKey(m, rule.key, key->canonical);
     });
     if (per_layer && !covered_by_list_rule && count != layers &&
-        (source_layers == 0 || count != source_layers))
+        (source_layers == 0 || count != source_layers) &&
+        (visited_layers == 0 || count != visited_layers))
       return Bad("selected layer list does not cover every layer", ItemKind::kKey, i);
     if (t.extended_components && !per_layer && std::ranges::none_of(t.lists, [&](const auto& rule) {
           return spec::MatchesCanonicalKey(m, rule.key, key->canonical);

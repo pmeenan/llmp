@@ -215,6 +215,10 @@ bool IsUnindexedSafetensorsSidecar(std::string_view path) {
   return file == "ngram_embedding.safetensors" ||
          (file.starts_with("mtp") && file.ends_with(".safetensors"));
 }
+bool IsGgufFilename(std::string_view name) {
+  return (name.size() > 5 && name.ends_with(".gguf")) ||
+         (name.size() > 10 && name.ends_with(".gguf_file"));
+}
 // Each safetensors index the import read, by its directory: the shards its
 // weight_map names, revision-relative.
 using Indexed = std::map<std::string, std::set<std::string>, std::less<>>;
@@ -252,7 +256,7 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
     std::set<std::string> members;
     bool intersects = false;
     for (const auto& name : variant.files) {
-      if (!name.ends_with(".gguf") && !name.ends_with(".safetensors")) continue;
+      if (!IsGgufFilename(name) && !name.ends_with(".safetensors")) continue;
       intersects |= weights.contains(name);
       const auto dir = Directory(name);
       if (diffusers_pipeline && !weight_dirs.contains(dir)) continue;
@@ -365,7 +369,7 @@ std::expected<fs::path, Error> SelectArchiveSource(const ArchiveInput& archive,
       if (std::ranges::any_of(variant.files, [&](const auto& name) {
             return name.starts_with(prefix) &&
                    (!direct || name.find('/', prefix.size()) == std::string::npos) &&
-                   (name.ends_with(".gguf") || name.ends_with(".safetensors") ||
+                   (IsGgufFilename(name) || name.ends_with(".safetensors") ||
                     name.ends_with(".pth"));
           }))
         candidates.push_back(&variant);
@@ -388,7 +392,7 @@ std::expected<fs::path, Error> SelectArchiveSource(const ArchiveInput& archive,
   std::vector<std::string_view> weights;
   bool dir_weights = false;
   for (const auto& name : candidates.front()->files)
-    if (name.ends_with(".gguf"))
+    if (IsGgufFilename(name))
       weights.push_back(name);
     else if (name.ends_with(".safetensors") || name.ends_with(".pth"))
       dir_weights = true;
@@ -434,7 +438,7 @@ std::expected<std::vector<std::optional<base::Sha256Digest>>, Error> ArchiveIden
   for (const auto& file : source.files) {
     auto path = Relative(archive, file);
     if (path &&
-        (path->ends_with(".gguf") || path->ends_with(".safetensors") || path->ends_with(".pth"))) {
+        (IsGgufFilename(*path) || path->ends_with(".safetensors") || path->ends_with(".pth"))) {
       weights.insert(std::move(*path));
     }
   }
@@ -563,7 +567,7 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
     source_names.insert(std::move(*relative));
   }
   std::erase_if(source_names, [](const auto& name) {
-    return !name.ends_with(".gguf") && !name.ends_with(".safetensors") && !name.ends_with(".pth");
+    return !IsGgufFilename(name) && !name.ends_with(".safetensors") && !name.ends_with(".pth");
   });
   Indexed indexes;
   if (auto added = AddIndexes(archive, source.files, indexes); !added)
@@ -583,7 +587,7 @@ std::expected<void, Error> RecordArchiveComponentImport(const ArchiveInput& arch
   for (const auto& file : source.files) {
     auto relative = Relative(archive, file);
     if (!relative) return std::unexpected(relative.error());
-    if (relative->ends_with(".gguf") || relative->ends_with(".safetensors") ||
+    if (IsGgufFilename(*relative) || relative->ends_with(".safetensors") ||
         relative->ends_with(".pth"))
       weights.insert(std::move(*relative));
   }

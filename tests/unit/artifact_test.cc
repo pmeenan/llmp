@@ -1067,4 +1067,14 @@ TEST_F(ArtifactFilesTest, HeterogeneousExpertCountBounds) {
   }
 }
 
+TEST_F(ArtifactFilesTest, GgufFileSourceAcceptsKeptKvGgufAndWeightIdentity) {
+  EXPECT_TRUE(artifact::IsWeightSourceName("Inkling-2-Mini-UD-Q8_K_XL.gguf_file"));
+  const fs::path root = Relist(root_, [&](J& m) {
+    m["source"].items[0]["name"] = J::Str("tiny.gguf_file");
+  });
+  const auto opened = Artifact::Open(root);
+  ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+  EXPECT_TRUE(opened->ReadMetadata("tiny.kv.gguf").has_value());
+}
+
 }  // namespace

@@ -954,11 +954,12 @@ class Synthesis {
       // A table the layers share that two layer slots read (Gemma 4's
       // rotation factors, its owning and its KV-shared layers'): bound to
       // each slot's rule.
-      std::vector<std::size_t> also;
+      std::vector<std::pair<std::size_t, std::uint32_t>> also;
       const auto shared_table = [&](std::size_t i) {
         const TensorRule& rule = m_.tensors[i];
         const Site s = FindSlot(m_, rule.slot)->site;
-        return !Layered(rule.pattern) && (s == Site::kLayer || s == Site::kEmbedding);
+        return (!Layered(rule.pattern) && (s == Site::kLayer || s == Site::kEmbedding)) ||
+               (Layered(rule.pattern) && s == Site::kLayer);
       };
       for (std::size_t i = 0; i < m_.tensors.size(); ++i) {
         const TensorRule& rule = m_.tensors[i];
@@ -974,27 +975,28 @@ class Synthesis {
             (!At(at, *layer) || !Applies(rule.layer_types, Type(*layer)))) {
           continue;
         }
+        const std::uint32_t bind_layer = Layered(rule.pattern) ? *layer : kShared;
         if (match) {
           if (shared_table(match->first) && shared_table(i) &&
-              m_.tensors[match->first].slot != rule.slot) {
-            also.push_back(i);
+              m_.tensors[match->first].slot != rule.slot && match->second == bind_layer) {
+            also.emplace_back(i, bind_layer);
             continue;
           }
           return Refuse(t.name, "matches two of the mapping's tensor rules");
         }
-        match = std::pair(i, Layered(rule.pattern) ? *layer : kShared);
+        match = std::pair(i, bind_layer);
       }
-      for (const std::size_t i : also) {
+      for (const auto& [i, bind_layer] : also) {
         const TensorRule& rule = m_.tensors[i];
         const SlotRule& slot = *FindSlot(m_, rule.slot);
         if ((!rule.any_part && t.part != rule.part) || t.experts != rule.experts ||
-            (slot.site == Site::kLayer &&
+            (bind_layer == kShared && slot.site == Site::kLayer &&
              !std::ranges::any_of(std::views::iota(std::uint32_t{0}, layers_), [&](auto layer) {
                return At(slot, layer) && Applies(rule.layer_types, Type(layer));
              }))) {
           continue;  // a slot with no layer that binds it here
         }
-        if (!bound_.emplace(std::pair(i, kShared), t.name).second) {
+        if (!bound_.emplace(std::pair(i, bind_layer), t.name).second) {
           return Refuse(t.name, "binds a role another tensor binds");
         }
       }
@@ -1313,7 +1315,8 @@ std::optional<std::string> InferLayerTypesFromTensors(const Mapping& m, const So
 // inferred from distinguishing per-layer tensors, or the mapping's repeating pattern.
 std::expected<std::string, std::string> LayerTypes(const Mapping& m, const Source& source,
                                                    const Values& values, std::uint64_t layers,
-                                                   std::uint64_t trailing = 0) {
+                                                   std::uint64_t trailing = 0,
+                                                   std::span<const std::uint32_t> visits = {}) {
   std::optional<std::uint64_t> interval;
   if (const auto* value = FindValue(m, values, m.layer_type_interval_key)) {
     const auto* integer = std::get_if<std::int64_t>(value);
@@ -1337,7 +1340,10 @@ std::expected<std::string, std::string> LayerTypes(const Mapping& m, const Sourc
   if (found == nullptr && !m.layer_flags_key.empty()) {
     if (const auto* value = FindValue(m, values, m.layer_flags_key)) {
       const auto* flags = std::get_if<std::vector<std::int64_t>>(value);
-      if (flags == nullptr || (flags->size() != layers && flags->size() != layers + trailing))
+      const bool by_visits = m.schedule.count_is_visits && !visits.empty() && flags != nullptr &&
+                             flags->size() == visits.size();
+      if (flags == nullptr ||
+          (flags->size() != layers && flags->size() != layers + trailing && !by_visits))
         return Refuse(m.layer_flags_key, "not a flag for each layer");
       char other = 0;
       for (const char type : m.layer_types) {
@@ -1347,10 +1353,19 @@ std::expected<std::string, std::string> LayerTypes(const Mapping& m, const Sourc
         other = type;
       }
       if (other == 0) return Refuse(m.layer_flags_key, "flags do not describe a two-type schedule");
-      std::string types;
-      types.reserve(static_cast<std::size_t>(layers));
-      for (std::uint64_t il = 0; il < layers; ++il)
-        types.push_back((*flags)[il] != 0 ? m.layer_flag_type : other);
+      std::string types(static_cast<std::size_t>(layers), '\0');
+      if (by_visits) {
+        for (std::size_t v = 0; v < visits.size(); ++v) {
+          const char t = (*flags)[v] != 0 ? m.layer_flag_type : other;
+          const std::uint32_t il = visits[v];
+          if (types[il] != '\0' && types[il] != t)
+            return Refuse(m.layer_flags_key, "looped layer has inconsistent flags across visits");
+          types[il] = t;
+        }
+      } else {
+        for (std::uint64_t il = 0; il < layers; ++il)
+          types[il] = (*flags)[il] != 0 ? m.layer_flag_type : other;
+      }
       return finish(std::move(types), true);
     }
   }
@@ -1463,7 +1478,8 @@ std::expected<void, std::string> CheckLayerValues(const Mapping& m, const Values
 // the layers of layer_flag_type.
 std::expected<void, std::string> CheckLayerFlags(const Mapping& m, const Values& values,
                                                  std::string_view types, std::uint64_t layers,
-                                                 std::uint64_t trailing = 0) {
+                                                 std::uint64_t trailing = 0,
+                                                 std::span<const std::uint32_t> visits = {}) {
   if (m.layer_flags_key.empty()) {
     return {};
   }
@@ -1472,8 +1488,23 @@ std::expected<void, std::string> CheckLayerFlags(const Mapping& m, const Values&
     return {};
   }
   const auto* flags = std::get_if<std::vector<std::int64_t>>(found);
-  if (flags == nullptr || (flags->size() != layers && flags->size() != layers + trailing)) {
+  const bool by_visits =
+      m.schedule.count_is_visits && !visits.empty() && flags != nullptr &&
+      flags->size() == visits.size();
+  if (flags == nullptr ||
+      (flags->size() != layers && flags->size() != layers + trailing && !by_visits)) {
     return Refuse(m.layer_flags_key, std::format("not a flag for each of {} layers", layers));
+  }
+  if (by_visits) {
+    for (std::size_t v = 0; v < visits.size(); ++v) {
+      const bool typed = types.at(visits[v] % types.size()) == m.layer_flag_type;
+      if (((*flags)[v] != 0) != typed) {
+        return Refuse(m.layer_flags_key,
+                      std::format("visit {} (layer {}) is not of the mapping's layer types (\"{}\")",
+                                  v, visits[v], m.layer_types));
+      }
+    }
+    return {};
   }
   for (std::uint64_t il = 0; il < layers; ++il) {
     const bool typed = types.at(il % types.size()) == m.layer_flag_type;
@@ -1548,12 +1579,37 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
       *layers -= trailing_layers;
     }
   }
+  if (mapping.schedule.count_is_visits) {
+    const ParamValue* start = FindValue(mapping, by_key, mapping.schedule.loop_start_key);
+    const ParamValue* end = FindValue(mapping, by_key, mapping.schedule.loop_end_key);
+    const ParamValue* passes = FindValue(mapping, by_key, mapping.schedule.passes_key);
+    if (start == nullptr || end == nullptr || passes == nullptr) {
+      return Refuse(mapping.schedule.passes_key, "a loop without its start, end and passes");
+    }
+    const auto first = Count(start, mapping.schedule.loop_start_key, 0, *layers);
+    const auto past = Count(end, mapping.schedule.loop_end_key, 0, *layers);
+    const auto n = Count(passes, mapping.schedule.passes_key, 1, kMaxLayers);
+    if (!first) return std::unexpected(first.error());
+    if (!past) return std::unexpected(past.error());
+    if (!n) return std::unexpected(n.error());
+    if (*first >= *past) {
+      return Refuse(mapping.schedule.loop_end_key,
+                    std::format("a loop [{}, {}) of no stored layer", *first, *past));
+    }
+    const std::uint64_t extra_visits = (*n - 1) * (*past - *first);
+    if (extra_visits >= *layers || *layers - extra_visits < *past) {
+      return Refuse(mapping.layer_count_key, "visited layer count disagrees with its loop bounds");
+    }
+    *layers -= extra_visits;
+  }
   if (auto ok = CheckRequirements(mapping, by_key); !ok) {
     return std::unexpected(ok.error());
   }
-  auto types = LayerTypes(mapping, source, by_key, *layers, trailing_layers);
+  auto visits = Visits(mapping, by_key, *layers);
+  if (!visits) return std::unexpected(visits.error());
+  auto types = LayerTypes(mapping, source, by_key, *layers, trailing_layers, *visits);
   if (!types) return std::unexpected(types.error());
-  if (auto ok = CheckLayerFlags(mapping, by_key, *types, *layers, trailing_layers); !ok) {
+  if (auto ok = CheckLayerFlags(mapping, by_key, *types, *layers, trailing_layers, *visits); !ok) {
     return std::unexpected(ok.error());
   }
   if (auto ok = CheckLayerValues(mapping, by_key, *types, *layers); !ok) {
@@ -1564,8 +1620,6 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
     if (!f.imported && f.container == source.container &&
         !std::ranges::contains(effective_folds, f.fold))
       effective_folds.emplace_back(f.fold);
-  auto visits = Visits(mapping, by_key, *layers);
-  if (!visits) return std::unexpected(visits.error());
   Synthesis syn(mapping, source, by_key, static_cast<std::uint32_t>(*layers), target_stage,
                 std::move(*types), effective_folds, std::move(*visits),
                 static_cast<std::uint32_t>(trailing_layers));
@@ -2087,7 +2141,11 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
       return Refuse(architecture, "invalid or duplicate source key spelling");
     const bool scalar = key.canonical == canonical.layer_count_key ||
                         key.canonical == canonical.context_key ||
-                        key.canonical == canonical.softcap_key;
+                        key.canonical == canonical.softcap_key ||
+                        key.canonical == canonical.schedule.loop_start_key ||
+                        key.canonical == canonical.schedule.loop_end_key ||
+                        key.canonical == canonical.schedule.passes_key ||
+                        key.canonical == canonical.schedule.visits_key;
     const bool parameter = std::ranges::any_of(canonical.params, [&](const auto& p) {
       return key.canonical == p.key || key.canonical == p.numerator_key ||
              key.canonical == p.divisor_key || key.canonical == p.when_key;
@@ -2130,6 +2188,7 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
   m.schedule.loop_end_key = key(m.schedule.loop_end_key);
   m.schedule.passes_key = key(m.schedule.passes_key);
   m.schedule.visits_key = key(m.schedule.visits_key);
+  m.schedule.count_is_visits = d->layer_count_is_visits;
   m.context_key = key(m.context_key);
   m.softcap_key = key(m.softcap_key);
   m.folds = d->folds;
@@ -2633,7 +2692,7 @@ Status ValidateMapping(const Mapping& m) {
                  keys[i] != m.source_layers_key && keys[i] != m.trailing_layers_key;
       for (std::size_t j = i + 1; j < keys.size(); ++j) distinct = distinct && keys[i] != keys[j];
     }
-    if ((loop && !whole) || !distinct)
+    if ((loop && !whole) || !distinct || (sc.count_is_visits && !whole))
       return Refuse(where,
                     "an invalid layer schedule (a loop's start, end and passes keys, or a "
                     "visit list key, each distinct)");
@@ -2861,11 +2920,16 @@ Status ValidateMapping(const Mapping& m) {
           std::ranges::none_of(prior_types, [&](char c) { return t.layer_types.contains(c); }))
         return true;
       // One stage-level table two slots read (a looped layer's message queries,
-      // or a drafter's tap-mixing fuse_weight read by embedding and attention):
-      // each slot binds it (Synthesis's shared tables, `also`).
+      // or a drafter's tap-mixing fuse_weight read by embedding and attention),
+      // or one per-layer table multiple layer slots share (inkling2_loop GGUF's
+      // blk.{layer}.loop_msg_query.weight): each slot binds it (`also`).
       const auto shared_site = [](Site s) { return s == Site::kLayer || s == Site::kEmbedding; };
-      if (prior != slot && shared_site(prior->site) && shared_site(slot->site) &&
-          prior->layer_types.empty() && slot->layer_types.empty() && !Layered(t.pattern) &&
+      const bool shared_unlayered =
+          !Layered(t.pattern) && shared_site(prior->site) && shared_site(slot->site);
+      const bool shared_layered =
+          Layered(t.pattern) && prior->site == Site::kLayer && slot->site == Site::kLayer;
+      if (prior != slot && (shared_unlayered || shared_layered) &&
+          prior->layer_types.empty() && slot->layer_types.empty() &&
           !t.target && t.fallback.empty() && !t.unbound)
         return true;
       if (!Exclusive(*prior, *slot)) return false;

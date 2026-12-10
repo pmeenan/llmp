@@ -776,21 +776,30 @@ std::expected<Checkpoint, Error> Assemble(
   return c;
 }
 
-std::string SplitName(std::string_view prefix, std::uint64_t no, std::uint64_t count) {
-  return std::format("{}-{:05}-of-{:05}.gguf", prefix, no, count);
+std::string_view GgufExtension(std::string_view name) {
+  if (name.size() > 5 && name.ends_with(".gguf")) return ".gguf";
+  if (name.size() > 10 && name.ends_with(".gguf_file")) return ".gguf_file";
+  return {};
+}
+
+std::string SplitName(std::string_view prefix, std::uint64_t no, std::uint64_t count,
+                      std::string_view ext = ".gguf") {
+  return std::format("{}-{:05}-of-{:05}{}", prefix, no, count, ext);
 }
 
 // NOLINTBEGIN(readability-redundant-member-init)
 struct SplitFilename {
   std::string_view prefix{};
+  std::string_view ext{};
   std::uint32_t no = 0;
   std::uint32_t count = 0;
 };
 // NOLINTEND(readability-redundant-member-init)
 
 std::optional<SplitFilename> ParseSplitFilename(std::string_view name) {
-  if (!name.ends_with(".gguf")) return std::nullopt;
-  name.remove_suffix(5);
+  const std::string_view ext = GgufExtension(name);
+  if (ext.empty()) return std::nullopt;
+  name.remove_suffix(ext.size());
   const auto of = name.rfind("-of-");
   if (of == std::string_view::npos || of < 6 || name.size() - of != 9) return std::nullopt;
   const auto dash = of - 6;
@@ -810,7 +819,7 @@ std::optional<SplitFilename> ParseSplitFilename(std::string_view name) {
       no_end != no_text.data() + no_text.size() ||
       count_end != count_text.data() + count_text.size() || no == 0 || count == 0 || no > count)
     return std::nullopt;
-  return SplitFilename{.prefix = name.substr(0, dash), .no = no, .count = count};
+  return SplitFilename{.prefix = name.substr(0, dash), .ext = ext, .no = no, .count = count};
 }
 
 struct ConfiguredGgufSelection {
@@ -831,14 +840,14 @@ std::expected<ConfiguredGgufSelection, Error> SelectConfiguredGguf(
       return Fail(Rule::kBounds,
                   "more entries in a configured GGUF directory than the reader's cap", 0);
     const auto name = it->path().filename().string();
-    if (!name.ends_with(".gguf") && !name.ends_with(".safetensors") &&
-        !name.ends_with(".safetensors.index.json"))
+    const bool is_gguf = !GgufExtension(name).empty();
+    if (!is_gguf && !name.ends_with(".safetensors") && !name.ends_with(".safetensors.index.json"))
       continue;
     std::error_code type_error;
     if (!it->is_regular_file(type_error) || type_error)
       return Fail(Rule::kFileType, "a configured component weight candidate is not a regular file",
                   0);
-    if (name.ends_with(".gguf")) {
+    if (is_gguf) {
       if (gguf_names.size() == kMaxGgufSplits)
         return Fail(Rule::kBounds, "more configured GGUF files than the reader's split bound", 0);
       gguf_names.push_back(name);
@@ -864,7 +873,7 @@ std::expected<ConfiguredGgufSelection, Error> SelectConfiguredGguf(
   if (!first || first->no != 1 || first->count != gguf_names.size())
     return Fail(Rule::kShards, "a configured component has ambiguous GGUF weight candidates", 0);
   for (std::uint32_t no = 1; no <= first->count; ++no) {
-    const auto expected = SplitName(first->prefix, no, first->count);
+    const auto expected = SplitName(first->prefix, no, first->count, first->ext);
     if (gguf_names[no - 1] != expected)
       return Fail(Rule::kShards, "a configured component has competing GGUF split sets", 0);
   }
@@ -916,14 +925,15 @@ std::expected<Checkpoint, Error> ReadGgufImpl(
   }
   if (split.count > 1) {
     const std::string name = sources[0].name;
-    const std::string suffix = SplitName("", 1, split.count);
-    if (!name.ends_with(suffix) || name.size() == suffix.size()) {
+    const std::string_view ext = GgufExtension(name);
+    const std::string suffix = SplitName("", 1, split.count, ext.empty() ? ".gguf" : ext);
+    if (ext.empty() || !name.ends_with(suffix) || name.size() == suffix.size()) {
       return Fail(Rule::kShards, "a split GGUF's first file is not named as its splits are", 0);
     }
     const std::string prefix = name.substr(0, name.size() - suffix.size());
     for (std::uint64_t i = 1; i < split.count; ++i) {
       const auto index = static_cast<std::uint32_t>(i);
-      std::string sibling = SplitName(prefix, i + 1, split.count);
+      std::string sibling = SplitName(prefix, i + 1, split.count, ext);
       const std::filesystem::path at = path.parent_path() / sibling;
       auto file = read(at, std::move(sibling), index);
       if (!file) {
@@ -1016,7 +1026,8 @@ bool ClaimsConfiguredGgufDirectory(const std::filesystem::path& path) {
   for (std::filesystem::directory_iterator it(path, error), end; !error && it != end;
        it.increment(error)) {
     if (++entries > artifact::kMaxDirectoryEntries) return false;
-    if (it->path().extension() == ".gguf") return true;
+    const auto ext = it->path().extension();
+    if (ext == ".gguf" || ext == ".gguf_file") return true;
   }
   return false;
 }

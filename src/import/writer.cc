@@ -1317,7 +1317,13 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   std::optional<std::uint32_t> output_shard;
   for (std::size_t f = 0; f < source.files.size(); ++f) {
     const auto& input = source.files[f];
-    const bool gguf = source.container == "gguf" && input.name.ends_with(".gguf");
+    const std::size_t gguf_ext =
+        source.container == "gguf"
+            ? ((input.name.size() > 5 && input.name.ends_with(".gguf"))
+                   ? 5
+                   : ((input.name.size() > 10 && input.name.ends_with(".gguf_file")) ? 10 : 0))
+            : 0;
+    const bool gguf = gguf_ext != 0;
     const bool keep = gguf || ((input.name.ends_with(".json") || input.name.ends_with(".jinja") ||
                                 input.name == "tokenizer.model" || input.name == "tiktoken.model" ||
                                 input.name == "README.md" ||
@@ -1450,7 +1456,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
         metadata.resize(static_cast<std::size_t>(header->metadata_end));
         std::fill(metadata.begin() + 8, metadata.begin() + 16, '\0');
         metadata[4] = '\3';  // Kept metadata uses GGUF v3; v2 has the same parsed fields.
-        name = input.name.substr(0, input.name.size() - 5) + ".kv.gguf";
+        name = input.name.substr(0, input.name.size() - gguf_ext) + ".kv.gguf";
       }
       if (metadata.size() > artifact::kMaxMetadataTotal - kept_bytes)
         return Bad("kept metadata total exceeds artifact cap", Rule::kBounds);

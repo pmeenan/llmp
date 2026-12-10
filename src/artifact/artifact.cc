@@ -761,8 +761,8 @@ class Opener {
   }
 
   // Kept metadata: within its caps, and each file a recorded source (or,
-  // for <stem>.kv.gguf, kept from a recorded <stem>.gguf). Contents are not
-  // read here (see artifact.h).
+  // for <stem>.kv.gguf, kept from a recorded <stem>.gguf or <stem>.gguf_file).
+  // Contents are not read here (see artifact.h).
   Step CheckMetadata() {
     std::uint64_t total = 0;
     const auto source = [&](std::string_view name) -> const Source* {
@@ -782,8 +782,9 @@ class Opener {
       const std::string_view name = std::string_view(f.path).substr(5);
       constexpr std::string_view kKv = ".kv.gguf";
       if (name.ends_with(kKv)) {
-        const std::string stem = std::string(name.substr(0, name.size() - kKv.size())) + ".gguf";
-        if (source(stem) == nullptr) {
+        const std::string_view stem = name.substr(0, name.size() - kKv.size());
+        if (source(std::string(stem) + ".gguf") == nullptr &&
+            source(std::string(stem) + ".gguf_file") == nullptr) {
           return Fail(Rule::kFileSet, "kept GGUF metadata without its GGUF source", i);
         }
       } else {

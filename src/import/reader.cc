@@ -27,9 +27,10 @@ bool IsDirectory(const std::filesystem::path& path) {
   return std::filesystem::is_directory(path, error);
 }
 
-// A file named *.gguf (a split GGUF by its first file).
+// A file named *.gguf or *.gguf_file (a split GGUF by its first file).
 bool ClaimsGguf(const std::filesystem::path& path) {
-  return !IsDirectory(path) && path.extension() == ".gguf";
+  const auto ext = path.extension();
+  return !IsDirectory(path) && (ext == ".gguf" || ext == ".gguf_file");
 }
 
 // A directory with model_index.json: a diffusers pipeline.
