@@ -498,7 +498,7 @@ TEST(ImportDrafterNormalizeTest, RefusedTargetDiagnosticOutlivesValidation) {
 }
 
 TEST(ImportDrafterNormalizeTest,
-     NativeTargetDialectDoesNotInferPeriodicLayerFactsForGgufAssistant) {
+     NativeTargetDialectResolvesActualTargetLayerFactsForGgufAssistant) {
   auto assistant = SyntheticAssistantCheckpoint(26);
   if (!assistant) GTEST_FAIL() << "no synthetic assistant fixture in " << TestDataDir();
   const auto cost = NormalizationBound(*assistant);
@@ -517,11 +517,24 @@ TEST(ImportDrafterNormalizeTest,
 
   const auto plan =
       Normalize(std::move(*assistant), {cost->metadata_bytes, cost->work_units}, &target);
-  // The native target dialect carries its explicit layer schedule. Until the
-  // importer stores those target-layer facts, composition must not guess them
-  // from Gemma4's canonical periodic fallback.
-  EXPECT_FALSE(plan);
-  if (!plan) EXPECT_EQ(plan.error().reason, "source does not satisfy the architecture mapping");
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  ASSERT_EQ(plan->spec().stages.size(), 2U);
+  const auto& draft_layers = plan->spec().stages[1].layers;
+  ASSERT_EQ(draft_layers.size(), 4U);
+  const auto target_layer_of = [&](std::size_t il) -> std::int64_t {
+    for (const auto& c : draft_layers[il].components) {
+      if (c.kind == "attention.borrowed") {
+        if (const auto* p = c.Find("target_layer")) {
+          if (const auto* v = std::get_if<std::int64_t>(&p->value)) return *v;
+        }
+      }
+    }
+    return -1;
+  };
+  EXPECT_EQ(target_layer_of(0), 28);
+  EXPECT_EQ(target_layer_of(1), 28);
+  EXPECT_EQ(target_layer_of(2), 28);
+  EXPECT_EQ(target_layer_of(3), 29);
 }
 
 // A supplied target must satisfy the assistant's parent dimensions. A new
@@ -759,6 +772,111 @@ TEST(ImportDrafterNormalizeTest, Qwen38MtpAllDialectsPassImportMappingValidation
   for (const std::string_view container : {"gguf", "safetensors", "mlx"}) {
     const auto ok = ValidateImportMapping(mtp, container);
     EXPECT_TRUE(ok) << container << ": " << (ok ? "" : ok.error().ToString());
+  }
+}
+
+TEST(ImportDrafterNormalizeTest, Gemma4AssistantAllDialectsPassImportMappingValidation) {
+  const auto& assistant = spec::mappings::Gemma4AssistantMapping();
+  for (const std::string_view container : {"gguf", "safetensors"}) {
+    const auto ok = ValidateImportMapping(assistant, container);
+    EXPECT_TRUE(ok) << container << ": " << (ok ? "" : ok.error().ToString());
+  }
+}
+
+TEST(ImportDrafterNormalizeTest, Gemma4AssistantRealArchiveE2bE4bNvfp4AndSafetensors) {
+  const std::filesystem::path archive("/mnt/llm/checkpoints/hf");
+  if (!std::filesystem::exists(archive)) {
+    GTEST_SKIP() << "NAS archive not mounted at " << archive;
+  }
+  const auto target_from_checkpoint = [&](const std::filesystem::path& path)
+      -> std::expected<NormalizationTarget, std::string> {
+    auto cp = ReadCheckpoint(path);
+    if (!cp) return std::unexpected("read target " + path.string() + ": " + cp.error().ToString());
+    auto bound = NormalizationBound(*cp);
+    if (!bound) return std::unexpected("bound target: " + bound.error().ToString());
+    auto plan = Normalize(std::move(*cp), {bound->metadata_bytes, bound->work_units});
+    if (!plan) return std::unexpected("normalize target: " + plan.error().ToString());
+    const auto* mapping = FindImportMapping(plan->source().container, plan->source().architecture);
+    if (mapping == nullptr) return std::unexpected("no target mapping");
+    spec::Source target_source = plan->canonical();
+    target_source.container = plan->source().container;
+    target_source.architecture = plan->source().architecture;
+    return NormalizationTarget{
+        .mapping = mapping, .model = plan->spec(), .source = std::move(target_source)};
+  };
+  const auto check_pair = [&](const std::filesystem::path& target_path,
+                              const std::filesystem::path& drafter_path,
+                              std::int64_t expected_l, std::int64_t expected_g) {
+    if (!std::filesystem::exists(target_path) || !std::filesystem::exists(drafter_path)) {
+      return;
+    }
+    SCOPED_TRACE(drafter_path.string() + " -> " + target_path.string());
+    auto target = target_from_checkpoint(target_path);
+    ASSERT_TRUE(target) << target.error();
+    auto cp = ReadCheckpoint(drafter_path);
+    ASSERT_TRUE(cp) << cp.error().ToString();
+    auto bound = NormalizationBound(*cp);
+    ASSERT_TRUE(bound) << bound.error().ToString();
+    auto plan = Normalize(std::move(*cp), {bound->metadata_bytes, bound->work_units}, &*target);
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    ASSERT_EQ(plan->spec().stages.size(), 2U);
+    const auto& draft_layers = plan->spec().stages[1].layers;
+    ASSERT_EQ(draft_layers.size(), 4U);
+    const auto target_layer_of = [&](std::size_t il) -> std::int64_t {
+      for (const auto& c : draft_layers[il].components) {
+        if (c.kind == "attention.borrowed") {
+          if (const auto* p = c.Find("target_layer")) {
+            if (const auto* v = std::get_if<std::int64_t>(&p->value)) return *v;
+          }
+        }
+      }
+      return -1;
+    };
+    EXPECT_EQ(target_layer_of(0), expected_l);
+    EXPECT_EQ(target_layer_of(1), expected_l);
+    EXPECT_EQ(target_layer_of(2), expected_l);
+    EXPECT_EQ(target_layer_of(3), expected_g);
+  };
+
+  // Bug 2: E4B & E2B MTP GGUF targeting targets with shared_kv_layers.
+  check_pair(
+      archive / "unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-Q8_0.gguf",
+      archive / "unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3/mtp-gemma-4-E4B-it.gguf",
+      22, 23);
+  check_pair(
+      archive / "unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2/gemma-4-E2B-it-Q8_0.gguf",
+      archive / "unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2/mtp-gemma-4-E2B-it.gguf",
+      13, 14);
+  // Bug 3b: GGUF MTP targeting NVFP4 safetensors target.
+  const auto nvfp4 = archive / "nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00be84568a6867111c9a68c9c44fdcffe6";
+  check_pair(
+      nvfp4,
+      archive / "unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841/mtp-gemma-4-26B-A4B-it.gguf",
+      28, 29);
+  // Bug 3a: Official Google HF safetensors assistants (26B-A4B, 31B, 12B).
+  check_pair(
+      nvfp4,
+      archive / "google/gemma-4-26B-A4B-it-assistant@6e5aaaf4c42b98394530b8fda2e95cadd65c151c",
+      28, 29);
+  check_pair(
+      archive / "unsloth/gemma-4-31B-it-GGUF@c1ac76e99d5513b141e8adde7288b85c3f9c32ec/gemma-4-31B-it-Q8_0.gguf",
+      archive / "google/gemma-4-31B-it-assistant@627c5ec1458b9086b841a91e0512fd31fd2fbbf1",
+      58, 59);
+  check_pair(
+      archive / "unsloth/gemma-4-12b-it-GGUF@fc034cfff751157913579611efad8462ac1be606/gemma-4-12b-it-Q8_0.gguf",
+      archive / "google/gemma-4-12B-it-assistant@46d4c6f13f0ac0ad827b915669b8df9b81c64c51",
+      46, 47);
+  // Ordered-embedding HF assistant (E4B) must be refused honestly rather than
+  // silently mis-indexing the reordered vocabulary.
+  const auto e4b_target_path =
+      archive / "unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-Q8_0.gguf";
+  const auto e4b_hf_assistant =
+      archive / "google/gemma-4-E4B-it-assistant@8d0031ea8c2109e2b1e86bb9368a4539b537f80a";
+  if (std::filesystem::exists(e4b_target_path) && std::filesystem::exists(e4b_hf_assistant)) {
+    auto cp = ReadCheckpoint(e4b_hf_assistant);
+    ASSERT_TRUE(cp) << cp.error().ToString();
+    auto bound = NormalizationBound(*cp);
+    EXPECT_FALSE(bound);
   }
 }
 

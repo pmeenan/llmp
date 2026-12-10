@@ -661,6 +661,9 @@ Status ModelRunner::Setup() {
   std::uint64_t c1_verify_plan_bytes = 0;
   std::uint64_t c4_verify_plan_bytes = 0;
   std::uint64_t c4_draft_plan_bytes = 0;
+  std::optional<pl::StepShape> lane_probe_base;
+  std::uint32_t max_target_rows = 0;
+  std::uint32_t measured_small_rows_mask = 0;
   for (const pl::StepShape& shape : config_.setup_shapes) {
     if (auto checked = CheckShape(shape); !checked) {
       return Error(std::format("a setup shape: {}", checked.error()));
@@ -675,6 +678,21 @@ Status ModelRunner::Setup() {
     activations = std::max(activations, measured->scratch);
     pool = std::max(pool, measured->pool);
     lanes = std::max(lanes, measured->lanes);
+    if (shape.stage == 0) {
+      const std::uint64_t total_rows = shape.rows();
+      if (total_rows <= 31U) {
+        measured_small_rows_mask |= (std::uint32_t{1} << total_rows);
+      }
+      if (shape.segments.size() == 1 && !shape.segments[0].hidden && !shape.segments[0].embeds &&
+          !shape.segments[0].packed &&
+          (shape.phase == pl::Phase::kPrefill || shape.phase == pl::Phase::kVerify)) {
+        max_target_rows = std::max(max_target_rows, shape.segments[0].rows);
+        if (!lane_probe_base ||
+            (lane_probe_base->phase != pl::Phase::kPrefill && shape.phase == pl::Phase::kPrefill)) {
+          lane_probe_base = shape;
+        }
+      }
+    }
     for (const kn::OutputSlot& slot : p.outputs()) {
       // A drafter's next features: what one segment's carry holds at most.
       if (slot.features() && shape.stage != 0) {
@@ -813,6 +831,37 @@ Status ModelRunner::Setup() {
         memory_.Pinned(commit_staging_stride_ * (std::size_t{slots_.slots()} + 1) * slots_.stages());
     if (!staging) return Error(staging.error());
     commit_staging_ = *staging;
+  }
+  // Lane scratch is non-monotonic in row count: small-batch lane-safe kernels
+  // (e.g. MMVQ up to 8 rows on parallel MoE+dense branches) scale linearly with
+  // rows, whereas larger verify/prefill shapes (16+, chunk) switch to lane-0
+  // GEMM/MMQ kernels with zero lane scratch. When any setup shape uses lanes,
+  // probe the intermediate small-batch row counts so multi-row decode/verify
+  // and short prefill never exceed the immutable launch lane size (or scratch).
+  if (config_.size_lanes && lanes != 0 && lane_probe_base.has_value() && max_target_rows > 1U) {
+    const std::uint32_t target_ctx = slots_.context(0);
+    const std::uint32_t target_max = std::min(max_target_rows, slots_.layout(0).max_rows);
+    for (const std::uint32_t r : {2U, 3U, 4U, 5U, 6U, 7U, 8U, 12U, 16U}) {
+      if (r > target_max || (r <= 31U && (measured_small_rows_mask & (std::uint32_t{1} << r)) != 0)) {
+        continue;
+      }
+      pl::StepShape probe = *lane_probe_base;
+      probe.row_invariant = false;
+      pl::Segment& seg = probe.segments[0];
+      seg.rows = r;
+      seg.outputs = std::min(seg.outputs, r);
+      seg.past = target_ctx >= r ? std::min(seg.past, target_ctx - r) : 0U;
+      seg.read_cells = LoneRead(0, seg.past, r);
+      probe.read_align = slots_.read_align(0);
+      if (!CheckShape(probe)) continue;
+      auto p = source_->Build(probe, AddressesFor(probe, true, activations));
+      if (!p) continue;
+      auto measured = ProgramEnvelope::Measure(**p);
+      if (!measured) continue;
+      activations = std::max(activations, measured->scratch);
+      pool = std::max(pool, measured->pool);
+      lanes = std::max(lanes, measured->lanes);
+    }
   }
   // A quarter's margin over the widest measured, as every family's.
   activations_needed_ =

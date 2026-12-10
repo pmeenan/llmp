@@ -1265,6 +1265,56 @@ TEST_F(LaneSizingTest, SizesLanesFromTheWidestMeasuredNeed) {
   ASSERT_FALSE(wider);
   EXPECT_NE(wider.error().find("lane scratch"), std::string::npos) << wider.error();
 }
+
+// Regression test for multi-row MoE decode/verify (e.g. Gemma 4 26B-A4B):
+// small-batch lane-safe kernels (rows <= 8) scale lane_scratch linearly with
+// rows (4752 * rows), while larger verify (rows = 16) and prefill (rows = 32)
+// shapes switch to lane-0 GEMM/MMQ kernels with zero lane scratch. Setup must
+// probe the non-monotonic small-batch regime so multi-row decode/verify never
+// exceeds the immutable launch lane size.
+class NonMonotonicLaneSizingTest : public ModelRunnerTest {
+ protected:
+  static constexpr std::uint64_t kPerRow = 4752;
+  std::vector<en::StageState> StateStages() const override {
+    const std::array<std::pair<std::uint32_t, md::StateContract>, 1> layers{
+        {{0, {.tensors = {{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 4096}}}}}};
+    return {{.name = "target", .layout = md::Layout(layers, kContext, 512).value()}};
+  }
+  std::vector<pl::StepShape> SetupShapes() override {
+    return {
+        Shape(pl::Phase::kPrefill, {Seg(0, 0, 32, 1)}),
+        Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)}),
+        Shape(pl::Phase::kVerify, {Seg(0, 0, 16, 16)}),
+    };
+  }
+  ts::FakeSourceOptions SourceOptions() override {
+    auto options = ModelRunnerTest::SourceOptions();
+    options.lane_bytes = [](const pl::StepShape& shape) -> std::uint64_t {
+      const std::uint64_t r = shape.rows();
+      return (r >= 1 && r <= 8) ? (kPerRow * r) : 0;
+    };
+    return options;
+  }
+  void Configure(en::RunnerConfig& config) override {
+    config.max_verify_rows = 16;
+    config.size_lanes =
+        [this](std::uint64_t per_lane) -> std::expected<std::uint64_t, std::string> {
+      sized_.push_back(per_lane);
+      return per_lane * 2;
+    };
+  }
+  std::vector<std::uint64_t> sized_;
+};
+TEST_F(NonMonotonicLaneSizingTest, CoversSmallBatchLaneScratchPeak) {
+  ASSERT_EQ(sized_.size(), 1U);
+  const std::uint64_t peak = kPerRow * 8U;
+  const std::uint64_t expected_lane = ((peak + (peak / 4)) + 255) / 256 * 256;
+  EXPECT_EQ(sized_.front(), expected_lane);
+  for (const std::uint32_t rows : {2U, 3U, 4U, 8U}) {
+    auto step = runner_->PrepareStep(Shape(pl::Phase::kVerify, {Seg(0, 0, rows, rows)}));
+    ASSERT_TRUE(step) << "rows=" << rows << ": " << step.error();
+  }
+}
 class ExpansionCoverageTest : public ModelRunnerTest {
  protected:
   ts::FakeSourceOptions SourceOptions() override {

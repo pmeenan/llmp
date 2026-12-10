@@ -429,6 +429,7 @@ constexpr ServingRecipe kServing{.family = "Gemma",
                                  .multirow_verify_qualified = true,
                                  .exact_verify_qualified = true,
                                  .exact_verify_head_dims = kExactVerifyHeads,
+                                 .default_wave_read_buckets = 4,
                                  .chat_thinking = false,
                                  .chat_tools = false,
                                  .chat_stops = kChatStops};
@@ -978,16 +979,239 @@ constexpr std::array kAssistantPolicies = {
 constexpr DraftRecipe kAssistantDraft{
     .shape = DraftRecipe::Shape::kAnchored, .depth = 3, .target_architecture = "gemma4"};
 
+constexpr std::array kAssistantNativeEdits = {
+    TensorEdit{.slot = "attention", .role = "rope_freqs", .optional = true},
+};
+constexpr std::array<TensorRule, 0> kAssistantNativeExtras{};
+constexpr auto kAssistantNativeTensors =
+    Overlay<kAssistantTensors, kAssistantNativeEdits, kAssistantNativeExtras>();
+
+constexpr auto Gemma4AssistantNativeParams(std::string_view text_model_type) {
+  return std::array{
+      FromKey(kStageSlot, "context", "context_length", kInt),
+      Int(kStageSlot, "context", 131072),
+      FromKey(kStreamSlot, "width", "embedding_length", kInt),
+      // The target's rows scaled by sqrt(the target's width), its feature beside them.
+      FromKey("embedding", "scale", kAOut, kReal, Transform::kSqrt),
+      FromKey("embedding", "feature", kAOut, kInt),
+      Name("embedding", "tap", "features"),
+      Name("attention", "placement", "sandwich"),
+      FromKey("attention", "eps", kAEps, kReal),
+      PerLayer("attention", "heads", "attention.head_count", kInt),
+      PerLayer("attention", "kv_heads", "attention.head_count_kv", kInt, "l"),
+      FromKey("attention", "kv_heads", "attention.head_count_kv_global", kInt, Transform::kNone,
+              "g"),
+      PerLayer("attention", "kv_heads", "attention.head_count_kv", kInt, "g"),
+      FromKey("attention", "key_dim", "attention.key_length_swa", kInt, Transform::kNone, "l"),
+      FromKey("attention", "key_dim", "attention.key_length", kInt, Transform::kNone, "g"),
+      FromKey("attention", "key_dim", "attention.key_length_swa", kInt, Transform::kNone, "g"),
+      FromKey("attention", "value_dim", "attention.value_length_swa", kInt, Transform::kNone, "l"),
+      FromKey("attention", "value_dim", "attention.key_length_swa", kInt, Transform::kNone, "l"),
+      FromKey("attention", "value_dim", "attention.value_length", kInt, Transform::kNone, "g"),
+      FromKey("attention", "value_dim", "attention.key_length", kInt, Transform::kNone, "g"),
+      FromKey("attention", "value_dim", "attention.key_length_swa", kInt, Transform::kNone, "g"),
+      Real("attention", "scale", 1.0),
+      Real("attention", "softcap", 0.0),
+      FromKey("attention", "window", "attention.sliding_window", kInt, Transform::kNone, "l"),
+      Int("attention", "window", 0, "g"),
+      Name("attention", "rotation", "neox"),
+      FromKey("attention", "rope_dims", "rope.dimension_count_swa", kInt, Transform::kNone, "l"),
+      FromKey("attention", "rope_dims", "attention.key_length_swa", kInt, Transform::kNone, "l"),
+      FromKey("attention", "rope_dims", "rope.dimension_count", kInt, Transform::kNone, "g"),
+      FromKey("attention", "rope_partial_factor", "rope.partial_rotary_factor", kReal,
+              Transform::kNone, "g", true),
+      FromKey("attention", "rope_dims", "attention.key_length", kInt, Transform::kNone, "g"),
+      FromKey("attention", "rope_base", "rope.freq_base_swa", kReal, Transform::kNone, "l"),
+      Real("attention", "rope_base", 10000.0, "l"),
+      FromKey("attention", "rope_base", "rope.freq_base", kReal, Transform::kNone, "g"),
+      Real("attention", "rope_base", 1000000.0, "g"),
+      Real("attention", "rope_scale", 1.0),
+      Flag("attention", "qk_norm", true),
+      Flag("attention", "rope_freqs", false, "l"),
+      FromTensor("attention", "rope_freqs", names::kRopeFreqs.gguf, "g"),
+      Flag("attention", "rope_freqs", false, "g"),
+      // Each layer reads its target's last KV-owning layer of its type.
+      FromKey("attention", "target_layer", "llmp.target.last_layer.l", kInt, Transform::kNone, "l"),
+      FromKey("attention", "target_layer", "llmp.target.last_layer.g", kInt, Transform::kNone, "g"),
+      Name("ffn", "placement", "sandwich"),
+      FromKey("ffn", "eps", kAEps, kReal),
+      Name("ffn", "activation", "gelu_tanh"),
+      FromTensorDim("ffn", "hidden", names::kFfnGate.gguf, 0),
+      PerLayer("ffn", "hidden", "feed_forward_length", kInt),
+      FromKey("final_norm", "eps", kAEps, kReal),
+      // Every row an output (a drafter's), projected back to the target's width.
+      Flag("output", "gather", false),
+      FromKey("output", "features", kAOut, kInt),
+      RequireInt("attention.shared_kv_layers", 4, true),
+      RequireInt("embedding_length_per_layer_input", 0, true),
+      Require("hidden_activation", "gelu_pytorch_tanh", true),
+      Require("hidden_act", "gelu_pytorch_tanh", true),
+      Require("rope.full.type", "proportional", true),
+      Require("rope.local.type", "default", true),
+      Require("text_model_type", text_model_type, true),
+      ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
+      ParamRule{
+          .key = "is_encoder_decoder", .type = kBool, .value = {.flag = false}, .optional = true},
+      ParamRule{.key = "use_bidirectional_attention",
+                .type = kBool,
+                .value = {.flag = false},
+                .flag_text = "vision",
+                .optional = true},
+      // Ordered-embedding shortlist tables (E2B/E4B HF assistants) reorder the
+      // vocabulary and are not yet implemented: refuse honestly if enabled.
+      ParamRule{.key = "use_ordered_embeddings",
+                .type = kBool,
+                .value = {.flag = false},
+                .optional = true},
+  };
+}
+
+constexpr auto kAssistantNativeParams = Gemma4AssistantNativeParams("gemma4_text");
+constexpr auto kAssistantUnifiedNativeParams = Gemma4AssistantNativeParams("gemma4_unified_text");
+
+constexpr std::array kAssistantKeyAliases = {
+    KeyAlias{"backbone_hidden_size", kAOut},
+    KeyAlias{"use_ordered_embeddings", "use_ordered_embeddings"},
+    KeyAlias{"hidden_activation", "hidden_activation"},
+    keys::kHiddenAct,
+    keys::kAttentionBias,
+    keys::kEncoderDecoder,
+    keys::kBidirectional,
+    KeyAlias{"text_config.model_type", "text_model_type"},
+    KeyAlias{"rope_parameters.full_attention.rope_type", "rope.full.type"},
+    KeyAlias{"rope_parameters.sliding_attention.rope_type", "rope.local.type"},
+    keys::kLayerCount,
+    keys::kContext,
+    keys::kWidth,
+    keys::kFfnWidth,
+    keys::kRmsEps,
+    keys::kHeads,
+    keys::kKvHeads,
+    KeyAlias{"num_global_key_value_heads", "attention.head_count_kv_global"},
+    KeyAlias{"head_dim", "attention.key_length_swa"},
+    KeyAlias{"global_head_dim", "attention.key_length"},
+    keys::kSlidingWindow,
+    KeyAlias{"rope_local_base_freq", "rope.freq_base_swa"},
+    KeyAlias{"rope_parameters.sliding_attention.rope_theta", "rope.freq_base_swa"},
+    keys::kRopeTheta,
+    KeyAlias{"rope_parameters.full_attention.rope_theta", "rope.freq_base"},
+    KeyAlias{"rope_parameters.full_attention.partial_rotary_factor", "rope.partial_rotary_factor"},
+    KeyAlias{"num_kv_shared_layers", "attention.shared_kv_layers"},
+    KeyAlias{"hidden_size_per_layer_input", "embedding_length_per_layer_input"},
+    keys::kLayerTypes,
+};
+
+constexpr auto kAssistantTensorAliases = Aliases(
+    names::kTokenEmbd, names::kOutputNorm,
+    TensorAlias{"pre_projection.weight", "nextn.pre_projection.weight"},
+    TensorAlias{"post_projection.weight", "nextn.post_projection.weight"}, names::kAttnNorm,
+    names::kAttnQ, names::kAttnQNorm, names::kAttnOutput, names::kAttnPostNorm, names::kFfnPreNorm,
+    names::kFfnGate, names::kFfnUp, names::kFfnDown, names::kFfnPostNorm,
+    TensorAlias{"model.layers.{layer}.layer_scalar", kLayerOutputScale},
+    TensorAlias{"model.layers.{layer}.layer_scalar.weight", kLayerOutputScale});
+
+constexpr std::array kAssistantExtraAuxiliary = {
+    AuxiliaryNamespace{"num_centroids", "optional shortlist centroid count (unused when unordered)"},
+    AuxiliaryNamespace{"centroid_intermediate_top_k",
+                       "optional shortlist top-k (unused when unordered)"},
+    AuxiliaryNamespace{"attention_k_eq_v",
+                       "inherited from target's borrowed KV cache (assistant has no K/V)"},
+    AuxiliaryNamespace{"enable_moe_block", "dense assistant flag"},
+    AuxiliaryNamespace{"use_double_wide_mlp", "dense assistant flag"},
+    AuxiliaryNamespace{"eoa_token_index", "audio encoder end token id"},
+    AuxiliaryNamespace{"eoa_token_id", "audio encoder end token id"},
+    AuxiliaryNamespace{"eoi_token_id", "vision encoder end token id"},
+    AuxiliaryNamespace{"boa_token_id", "audio encoder start token id"},
+    AuxiliaryNamespace{"boi_token_id", "vision encoder start token id"},
+    AuxiliaryNamespace{"image_token_id", "image placeholder token id"},
+    AuxiliaryNamespace{"audio_token_id", "audio placeholder token id"},
+};
+constexpr auto kAssistantNativeAuxiliary = Concat(kNativeAuxiliary, kAssistantExtraAuxiliary);
+
+constexpr std::array kAssistantNativeNulls{
+    std::string_view("rope_scaling"),
+    std::string_view("num_global_key_value_heads"),
+    std::string_view("rope_parameters"),
+    std::string_view("final_logit_softcapping"),
+    std::string_view("use_bidirectional_attention"),
+    std::string_view("expert_intermediate_size"),
+    std::string_view("moe_intermediate_size"),
+    std::string_view("num_experts"),
+    std::string_view("top_k_experts"),
+};
+
+constexpr std::array<std::string_view, 2> kAssistantContainers{"gguf", "safetensors"};
+constexpr std::array<std::string_view, 2> kAssistantNativeSourceAliases{
+    "gemma4_assistant", "gemma4_unified_assistant"};
+constexpr auto kAssistantAllTensors =
+    WithNewIdentities<kAssistantTensors, kAssistantNativeTensors>();
+constexpr auto kAssistantAllParams =
+    WithNewIdentities<kAssistantParams, kAssistantNativeParams>();
+
+constexpr SourceDialect Gemma4AssistantNativeDialect(std::string_view architecture,
+                                                     std::span<const ParamRule> params) {
+  return {.architecture = architecture,
+          .container = "safetensors",
+          .execution_architecture = "gemma4-assistant",
+          .source_architectures = kAssistantNativeSourceAliases,
+          .source_key_prefix = "text_config.",
+          .layer_count_key = "block_count",
+          .context_key = "context_length",
+          .layer_types = "lllg",
+          .layer_type_key = "layer_types",
+          .layer_flags_key = "attention.sliding_window_pattern",
+          .layer_flag_type = 'l',
+          .layer_type_codes = kGemma4LayerTypeCodes,
+          .explicit_layer_rules = true,
+          .complete_params = true,
+          .params = params,
+          .tensors = kAssistantNativeTensors,
+          .tensor_aliases = kAssistantTensorAliases,
+          .key_aliases = kAssistantKeyAliases,
+          .auxiliary = kAssistantNativeAuxiliary,
+          .semantic = kGemma4NativeSemantic,
+          .null_semantics = kAssistantNativeNulls,
+          .policies = kAssistantPolicies,
+          .extended_components = true,
+          .explicit_source_semantics = true};
+}
+
+constexpr std::array<SourceDialect, 4> kAssistantDialects = {
+    SourceDialect{.architecture = "gemma4-assistant",
+                  .container = "gguf",
+                  .execution_architecture = "gemma4-assistant",
+                  .source_architectures = {},
+                  .key_prefix = {},
+                  .layer_count_key = "block_count",
+                  .context_key = {},
+                  .layer_types = "lllg",
+                  .layer_flags_key = "attention.sliding_window_pattern",
+                  .layer_flag_type = 'l',
+                  .explicit_layer_rules = true,
+                  .complete_params = true,
+                  .params = kAssistantParams,
+                  .tensors = kAssistantTensors,
+                  .folds = {},
+                  .auxiliary = kGgufAuxiliary,
+                  .policies = kAssistantPolicies,
+                  .extended_components = true,
+                  .explicit_source_semantics = true},
+    Gemma4AssistantNativeDialect("gemma4-assistant", kAssistantNativeParams),
+    Gemma4AssistantNativeDialect("gemma4_assistant", kAssistantNativeParams),
+    Gemma4AssistantNativeDialect("gemma4_unified_assistant", kAssistantUnifiedNativeParams),
+};
+
 constexpr Mapping kAssistantMapping{
     .architecture = "gemma4-assistant",
+    .source_architectures = kAssistantNativeSourceAliases,
     .version = 1,
     .pipeline = PipelineKind::kLlm,
     .key_prefix = "gemma4-assistant",
     .layer_count_key = "block_count",
     .layer_types = "lllg",
     .slots = kAssistantSlots,
-    .tensors = kAssistantTensors,
-    .params = kAssistantParams,
+    .tensors = kAssistantAllTensors,
+    .params = kAssistantAllParams,
     .folds = {},
     .layer_flags_key = "attention.sliding_window_pattern",
     .layer_flag_type = 'l',
@@ -996,8 +1220,9 @@ constexpr Mapping kAssistantMapping{
     .reads = kAssistantReads,
     .policies = kAssistantPolicies,
     .draft = &kAssistantDraft,
-    .containers = kGgufContainers,
+    .containers = kAssistantContainers,
     .auxiliary = kGgufAuxiliary,
+    .dialects = kAssistantDialects,
 };
 
 }  // namespace

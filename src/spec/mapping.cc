@@ -2362,6 +2362,14 @@ const Mapping* FindMapping(std::string_view architecture) {
     if (result) return nullptr;
     result = m;
   }
+  if (result) return result;
+  for (const Mapping* m : Mappings()) {
+    if (m->role != StageRole::kDrafter || !MatchesArchitecture(*m, architecture) ||
+        m->version != 1)
+      continue;
+    if (result) return nullptr;
+    result = m;
+  }
   return result;
 }
 
@@ -2388,6 +2396,14 @@ const Mapping* FindMapping(std::span<const Mapping* const> mappings, std::string
                                  (m->role == StageRole::kDenoiser || m->role == StageRole::kVae));
     if (!alias_eligible || !MatchesArchitecture(*m, architecture) || m->version != version ||
         !SupportsSource(*m, architecture, container))
+      continue;
+    if (result != nullptr) return nullptr;
+    result = m;
+  }
+  if (result != nullptr) return result;
+  for (const Mapping* m : mappings) {
+    if (m->role != StageRole::kDrafter || !MatchesArchitecture(*m, architecture) ||
+        m->version != version || !SupportsSource(*m, architecture, container))
       continue;
     if (result != nullptr) return nullptr;
     result = m;
@@ -3317,25 +3333,70 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
     return Refuse(where, std::format("the target spec already has a stage {}", drafter.stage));
   }
   const Stage& head = target.stages.front();
-  // The target's facts: its last layer of each of its mapping's types (a
-  // repeating pattern's: types a key gives are the target's values', which
-  // the composition has not).
+  // The target's facts: its last KV-owning layer of each of its mapping's
+  // types. A layer with a `kv_layer` param shares another layer's KV cache
+  // (e.g. Gemma 4 E2B/E4B's trailing `shared_kv_layers`), so a drafter that
+  // borrows target KV must read the last KV-owning layer of its type. When the
+  // target's layers carry an attention `window` param and the mapping has a
+  // binary sliding/global type split (`layer_flag_type`), infer each layer's
+  // actual type from `window > 0` so both explicit per-layer `layer_type_key`
+  // dialects (HF/NVFP4/MLX/EXL3) and non-default sliding patterns (E2B's 4:1)
+  // resolve accurately.
   std::vector<SourceValue> facts;
   const auto layers = static_cast<std::uint32_t>(head.layers.size());
+  const auto layer_owns_kv = [](const Layer& layer) {
+    for (const ComponentRef& c : layer.components) {
+      if (c.Find("kv_layer") != nullptr) return false;
+    }
+    return true;
+  };
+  char other_flag_type = '\0';
+  if (target_mapping.layer_flag_type != '\0') {
+    for (const char ch : target_mapping.layer_types) {
+      if (ch == target_mapping.layer_flag_type) continue;
+      if (other_flag_type == '\0') {
+        other_flag_type = ch;
+      } else if (other_flag_type != ch) {
+        other_flag_type = '\0';
+        break;
+      }
+    }
+  }
+  const auto layer_type_of = [&](std::uint32_t il) -> char {
+    if (other_flag_type != '\0') {
+      for (const ComponentRef& c : head.layers[il].components) {
+        if (const Param* w = c.Find("window")) {
+          if (const auto* win = std::get_if<std::int64_t>(&w->value)) {
+            return *win > 0 ? target_mapping.layer_flag_type : other_flag_type;
+          }
+        }
+      }
+    }
+    if (target_mapping.layer_type_key.empty() && !target_mapping.layer_types.empty()) {
+      return target_mapping.layer_types.at(il % target_mapping.layer_types.size());
+    }
+    return '\0';
+  };
   // A scheduled target's stage layers are visits, not its pattern's layers:
   // no facts (a drafter rule reading one refuses).
-  for (const char t : target_mapping.layer_type_key.empty() && target_mapping.schedule.Empty()
-                          ? target_mapping.layer_types
-                          : std::string_view{}) {
+  for (const char t : target_mapping.schedule.Empty() ? target_mapping.layer_types
+                                                      : std::string_view{}) {
     const std::string key = std::format("{}{}", kTargetLastLayer, t);
     if (std::ranges::contains(facts, key, &SourceValue::key)) {
       continue;
     }
+    std::optional<std::uint32_t> fallback;
+    std::optional<std::uint32_t> owned;
     for (std::uint32_t il = layers; il-- > 0;) {
-      if (target_mapping.layer_types.at(il % target_mapping.layer_types.size()) == t) {
-        facts.push_back({.key = key, .value = ParamValue(std::int64_t{il})});
+      if (layer_type_of(il) != t) continue;
+      if (!fallback) fallback = il;
+      if (layer_owns_kv(head.layers[il])) {
+        owned = il;
         break;
       }
+    }
+    if (const auto picked = owned ? owned : fallback) {
+      facts.push_back({.key = key, .value = ParamValue(std::int64_t{*picked})});
     }
   }
   if (head.heads.softcap.has_value()) {

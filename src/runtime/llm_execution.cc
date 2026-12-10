@@ -582,6 +582,11 @@ Status Llm::Prewarm() {
         add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled, invariant,
                      en::ModelRunner::PrewarmItem::Capture::kFull);
       }
+      if (lo > 2U) {
+        const bool invariant = mode.row_invariant;
+        add_composed(0, planner::Phase::kVerify, w, 2U, 2U, device_greedy_, sampled, invariant,
+                     en::ModelRunner::PrewarmItem::Capture::kFull);
+      }
       if (mode.history_depth != 0) {
         add_canonical_history_verify(w, sampled);
       }
@@ -707,6 +712,10 @@ Status Llm::Prewarm() {
     for (const std::uint32_t w : kWidths) {
       add_composed(draft.stage, planner::Phase::kDraft, w, base_rows, base_outs, greedy, false,
                    false, capture);
+      if (capture == en::ModelRunner::PrewarmItem::Capture::kBody) {
+        add_composed(draft.stage, planner::Phase::kDraft, w, base_rows, base_outs, greedy, false,
+                     false, en::ModelRunner::PrewarmItem::Capture::kFull);
+      }
       if (draft.catch_up && !block) {
         for (std::uint32_t r = 2; r <= drafter_verify_rows_; ++r) {
           add_composed(draft.stage, planner::Phase::kDraft, w, r, 1U, greedy, false, false,
@@ -780,14 +789,16 @@ Status Llm::Prewarm() {
       }
     }
   }
-  // Drafterless history-only models alternate plain decode and verify waves:
-  // warm C=1/2/4 plain decode alongside the canonical verify buckets.
-  if (mode.drafters.empty()) {
-    for (const std::uint32_t w : kWidths) {
-      if (w <= slots_) {
-        add_composed(0, planner::Phase::kDecode, w, 1U, 1U, device_greedy_, false, false,
-                     en::ModelRunner::PrewarmItem::Capture::kFull);
-      }
+  // Warm full-chunk prefill (lowering only) and C=1/2/4 plain decode for all
+  // speculative models (first decode, adaptive_ema pause, or selector w=0).
+  if (max_rows_ > 0) {
+    add_composed(0, planner::Phase::kPrefill, 1U, max_rows_, 1U, device_greedy_, false, false,
+                 en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/0U);
+  }
+  for (const std::uint32_t w : kWidths) {
+    if (w <= slots_) {
+      add_composed(0, planner::Phase::kDecode, w, 1U, 1U, device_greedy_, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kFull);
     }
   }
   // 3. Canonical uniform kVerify (greedy all + sampled hi), then hybrid
@@ -823,6 +834,29 @@ Status Llm::Prewarm() {
   if (device_sampling_) {
     add_verify_uniform(/*sampled=*/true);
     add_verify_mixed(/*sampled=*/true);
+  }
+  // Long-context (8K) C=1 bucket when read_buckets is active so the first 8K
+  // decode request avoids cold lowering/capture.
+  if (runner_->slots().context(0) > 8192U && runner_->slots().read_buckets() != 0U) {
+    constexpr std::uint32_t kLongPast = 8192U;
+    add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
+                 en::ModelRunner::PrewarmItem::Capture::kFull, kLongPast);
+    for (const auto& draft : mode.drafters) {
+      const bool block = draft.shape == en::DrafterSpec::Shape::kBlock;
+      const bool greedy = draft.device_tokens && device_greedy_;
+      const auto capture = (!block && draft.max_depth >= 2 && greedy)
+                               ? en::ModelRunner::PrewarmItem::Capture::kBody
+                               : en::ModelRunner::PrewarmItem::Capture::kFull;
+      const std::uint32_t base_rows = block ? draft.max_depth + (draft.anchor_row ? 1U : 0U) : 1U;
+      const std::uint32_t base_outs = block ? draft.max_depth : 1U;
+      add_composed(draft.stage, planner::Phase::kDraft, 1U, base_rows, base_outs, greedy, false,
+                   false, capture, kLongPast);
+    }
+    for (const std::uint32_t rows : {hi, lo}) {
+      const bool invariant = mode.row_invariant && rows > 1U;
+      add_composed(0, planner::Phase::kVerify, 1U, rows, rows, device_greedy_, false, invariant,
+                   en::ModelRunner::PrewarmItem::Capture::kFull, kLongPast);
+    }
   }
   if (items.empty()) return {};
   const auto report = runner_->PrewarmHotPlans(items);

@@ -2501,6 +2501,7 @@ TEST(MappingTest, DeclarativeCompanionSynthesisViaSynthesize) {
   const auto assistant_m = mappings::Gemma4AssistantMapping();
   Mapping drafter_m = assistant_m;
   drafter_m.architecture = "gemma4-drafter";
+  drafter_m.dialects = {};
   std::vector<std::string> pattern_strings;
   std::vector<TensorRule> drafter_rules;
   for (const TensorRule& r : assistant_m.tensors) {
