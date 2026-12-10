@@ -270,6 +270,19 @@ bool Fp8NativeGemmTakes(const execution::CapabilityQuery& q) {
   return CompiledForBlockScaledMma(q.arch) && (q.features & kTmaFp8) == kTmaFp8 &&
          q.rows >= kFp8GemmMinRows;
 }
+bool Fp8DeclaredGemmTakes(const execution::CapabilityQuery& q, const execution::OperandFormat& w) {
+  if (!fp8::Available() || !Fp8NativeGemmTakes(q) || w.encoding != Encoding::kFp8Scaled ||
+      w.layout != Layout::kSplit || !w.params.fp8_inputs) {
+    return false;
+  }
+  if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
+    return false;
+  if (w.ne[0] == 0U) return true;
+  format::TensorFormat f{.encoding = w.encoding, .params = w.params, .layout = w.layout};
+  f.shape = ir::ShapeOf({w.ne[0], w.ne[1]});
+  f.stacked = w.stacked;
+  return Fp8GemmFits(f, 0U, w.ne[1]);
+}
 bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
@@ -927,6 +940,7 @@ bool AcceptsVector(const execution::CapabilityQuery& q) {
   // row-invariant: the GEMM is not, so a D-092 verify keeps the vector
   // kernels (each row the one-row step's arithmetic).
   if (!q.row_invariant && w != nullptr && Nvfp4DeclaredGemmTakes(q, *w)) return false;
+  if (!q.row_invariant && w != nullptr && Fp8DeclaredGemmTakes(q, *w)) return false;
   if (!q.row_invariant && w != nullptr && w->encoding == Encoding::kQ8_0 && q.rows > 4) {
     return false;
   }
@@ -2263,6 +2277,7 @@ Implementation Declaration(const Declared& d) {
       c.shape.n_multiple = 16;
       c.device.needs = execution::kHwFp8 | execution::kTma;
       c.expansion = execution::Expansion::kTransientWorkspace;
+      c.expands = +[](const execution::CapabilityQuery& q) { return q.rows > kMaxVectorRows; };
       c.row_invariant = false;
       c.priority = 5;
       break;
@@ -2284,6 +2299,7 @@ Implementation Declaration(const Declared& d) {
       c.shape.n_multiple = 16;
       c.device.needs = execution::kHwFp8 | execution::kTma;
       c.expansion = execution::Expansion::kTransientWorkspace;
+      c.expands = +[](const execution::CapabilityQuery& q) { return q.rows > kMaxVectorRows; };
       c.row_invariant = false;
       c.priority = 5;
       break;
@@ -2305,6 +2321,7 @@ Implementation Declaration(const Declared& d) {
         c.accepts = &AcceptsPreparedFp8;
         c.shape.n_multiple = 16;
         c.expansion = execution::Expansion::kTransientWorkspace;
+        c.expands = +[](const execution::CapabilityQuery& q) { return q.rows > kMaxVectorRows; };
       }
       c.splits = d.splits;
       c.shape.min_rows = kFp8GemmMinRows;

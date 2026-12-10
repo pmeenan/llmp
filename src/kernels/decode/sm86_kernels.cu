@@ -20,6 +20,7 @@
 #include <cstring>
 #include <limits>
 
+#include "execution/registry.h"
 #include "kernels/decode/decoders.cuh"
 #include "kernels/decode/operand.h"
 
@@ -51,6 +52,11 @@ inline int QueryDeviceArch() {
     arch[device].store(v, std::memory_order_relaxed);
   }
   return v > 0 ? v : 0;
+}
+
+inline std::uint32_t QueryDeviceFeatures() {
+  const int cc = QueryDeviceArch();
+  return cc > 0 ? execution::FeaturesForArch(static_cast<std::uint32_t>(cc)) : 0U;
 }
 
 inline std::uint64_t QueryBlockSharedBytes() {
@@ -5792,9 +5798,9 @@ std::optional<Status> TryLaunchNvfp4Bf16PipeGlu(const Args& a, bool atoms, Strea
 
 template <int Regions>
 std::optional<Status> LaunchFp8Sm86VectorCommon(const Args& a, Stream stream) {
-  const int arch = QueryDeviceArch();
-  if (arch < 80 || arch >= 90 || a.rows < 1U || a.rows > 16U || a.outputs == 0U ||
-      (a.w.k % kSegment) != 0U ||
+  const std::uint32_t features = QueryDeviceFeatures();
+  if ((features & (execution::kF16Mma | execution::kTma)) != execution::kF16Mma || a.rows < 1U ||
+      a.rows > 4U || a.outputs == 0U || (a.w.k % kSegment) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.k) & 15U) != 0U) {
     return std::nullopt;
   }
@@ -5842,27 +5848,14 @@ std::optional<Status> LaunchFp8Sm86VectorCommon(const Args& a, Stream stream) {
       Blocks(a.outputs, Regions == 1 ? 16U : 8U) < static_cast<std::uint32_t>(sms * 2);
   const bool mid_occ =
       Regions == 1 && Blocks(a.outputs, 16U) < static_cast<std::uint32_t>(sms * 4);
-  for (std::uint32_t r0 = 0; r0 < a.rows; r0 += 4U) {
-    Args chunk = a;
-    chunk.rows = std::min(4U, a.rows - r0);
-    chunk.x = a.x + (static_cast<std::uint64_t>(r0) * a.x_stride);
-    chunk.y = a.y + (static_cast<std::uint64_t>(r0) * a.y_stride);
-    if (a.c != nullptr) {
-      chunk.c = a.c + (static_cast<std::uint64_t>(r0) * a.c_stride);
-    }
-    Status st = [&]() -> Status {
-      if constexpr (Regions == 1) {
-        if (narrow) return launch_pt.template operator()<4, 2, 2>(chunk);
-        if (mid_occ) return launch_pt.template operator()<4, 2, 4>(chunk);
-        return launch_pt.template operator()<4, 4, 4>(chunk);
-      } else {
-        return narrow ? launch_pt.template operator()<4, 2, 2>(chunk)
-                      : launch_pt.template operator()<4, 2, 4>(chunk);
-      }
-    }();
-    if (!st) return st;
+  if constexpr (Regions == 1) {
+    if (narrow) return launch_pt.template operator()<4, 2, 2>(a);
+    if (mid_occ) return launch_pt.template operator()<4, 2, 4>(a);
+    return launch_pt.template operator()<4, 4, 4>(a);
+  } else {
+    return narrow ? launch_pt.template operator()<4, 2, 2>(a)
+                  : launch_pt.template operator()<4, 2, 4>(a);
   }
-  return Status{};
 }
 
 std::optional<Status> TryLaunchFp8Sm86Vector(const Args& a, Stream stream) {
@@ -5874,8 +5867,9 @@ std::optional<Status> TryLaunchFp8Sm86VectorGlu(const Args& a, Stream stream) {
 }
 
 std::optional<Status> TryLaunchFp8Sm86Matrix(const Args& a, Stream stream) {
-  const int arch = QueryDeviceArch();
-  if (arch < 80 || arch >= 90 || a.rows < 17U || a.outputs == 0U || a.c != nullptr || a.relu2 ||
+  const std::uint32_t features = QueryDeviceFeatures();
+  if ((features & (execution::kF16Mma | execution::kTma)) != execution::kF16Mma || a.rows < 17U ||
+      a.outputs == 0U || a.c != nullptr || a.relu2 ||
       a.x == nullptr || a.y == nullptr || (a.w.k % kFp8PipeBK) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.k) & 15U) != 0U) {
     return std::nullopt;
@@ -5919,9 +5913,9 @@ std::optional<Status> TryLaunchFp8Sm86Matrix(const Args& a, Stream stream) {
 }
 
 std::optional<Status> TryLaunchFp8Sm86DequantGemm(const Args& a, Stream stream) {
-  const int arch = QueryDeviceArch();
   const bool bf16_in = a.x_bf16 != nullptr;
-  if (arch < 80 || a.rows < 17U || a.outputs == 0U || a.c != nullptr || a.relu2 ||
+  if ((QueryDeviceFeatures() & execution::kBf16Mma) == 0U || a.rows < 17U || a.outputs == 0U ||
+      a.c != nullptr || a.relu2 ||
       a.y == nullptr || (a.w.k % kFp8PipeBK) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.k) & 15U) != 0U) {
     return std::nullopt;
@@ -5996,9 +5990,9 @@ std::optional<Status> TryLaunchFp8Sm86DequantGemm(const Args& a, Stream stream) 
 }
 
 std::optional<Status> TryLaunchFp8Sm86DequantGemmGlu(const Args& a, Stream stream) {
-  const int arch = QueryDeviceArch();
   const bool bf16_in = a.x_bf16 != nullptr;
-  if (arch < 80 || a.rows < 17U || a.outputs == 0U || a.y == nullptr || a.w2.data == nullptr ||
+  if ((QueryDeviceFeatures() & execution::kBf16Mma) == 0U || a.rows < 17U || a.outputs == 0U ||
+      a.y == nullptr || a.w2.data == nullptr ||
       a.w2.scales == nullptr || a.w2.k != a.w.k || a.glu > 3U || (a.w.k % kFp8PipeBK) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | reinterpret_cast<std::uintptr_t>(a.w2.data) |
         a.w.k) &
@@ -6061,7 +6055,7 @@ std::optional<Status> TryLaunchFp8Sm86DequantGemmGlu(const Args& a, Stream strea
 
 std::optional<Status> TryLaunchFp8MmaDequantGemm(const Args& a, Stream stream) {
   const bool bf16_in = a.x_bf16 != nullptr;
-  if (!Fp8MmaImageSupported() || a.rows < 17U || a.outputs == 0U || a.c != nullptr || a.relu2 ||
+  if (!Fp8MmaImageSupported() || a.rows < 16U || a.outputs == 0U || a.c != nullptr || a.relu2 ||
       a.y == nullptr || a.prepared == nullptr || (a.w.k & 127U) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | a.w.k) & 15U) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.prepared) & 15U) != 0U)) {
@@ -6146,7 +6140,7 @@ std::optional<Status> TryLaunchFp8MmaDequantGemm(const Args& a, Stream stream) {
 
 std::optional<Status> TryLaunchFp8MmaDequantGemmGlu(const Args& a, Stream stream) {
   const bool bf16_in = a.x_bf16 != nullptr;
-  if (!Fp8MmaImageSupported() || a.rows < 17U || a.outputs == 0U ||
+  if (!Fp8MmaImageSupported() || a.rows < 16U || a.outputs == 0U ||
       a.y == nullptr || a.prepared == nullptr || a.w2.data == nullptr || a.w2.scales == nullptr ||
       a.w2.k != a.w.k || a.glu > 3U || (a.w.k & 127U) != 0U ||
       ((reinterpret_cast<std::uintptr_t>(a.w.data) | reinterpret_cast<std::uintptr_t>(a.w2.data) |

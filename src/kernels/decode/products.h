@@ -277,13 +277,13 @@ Status RunDequantGemmHcMix(const Product& product, Stream stream);
 // (Template::kFp8GemmAdd, or the GLU's with a residual) is added in
 // CUTLASS's epilogue (the same F32 sums as the product then an add).
 // Fp8GemmScratch's `residual` sizes the workspace of that form.
-// The rows from which the planner prefers it to the tile template
+// The rows from which the planner prefers it to the vector/tile templates
 // (implementations.cc), measured on the GB10 (docs/experiments/m35-fp8p,
 // screen1): from 16 rows (the smallest measured) it is 1.6-11x the tiles with
 // disjoint ranges on all 14 shapes (Qwen3.8-27B's, MiMo-V2.6's, DeepSeek
-// V3's); 16 rows and fewer stay with the vector kernels, so it starts at the
-// next measured count, 32.
-inline constexpr std::uint32_t kFp8GemmMinRows = 32;
+// V3's); non-row-invariant plans enter at 16 rows, while D-092 row-invariant
+// verify plans stay on the vector kernels.
+inline constexpr std::uint32_t kFp8GemmMinRows = 16;
 // The XM4 GLU fused form (GLU into the input quantization) runs from here
 // (measured, docs/experiments/m35-xm4 screen, GB10): at 1024 rows and above
 // each form is 1.08-1.76x the separate operations with disjoint ranges on all

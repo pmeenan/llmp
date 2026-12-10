@@ -1006,7 +1006,8 @@ TEST(DecodeSelectedProducts, DeclaredFp8GemmFollowsThePolicyOption) {
     return "no product step";
   };
   const std::string gemm = "llmp.decode.fp8_gemm.fp8_scaled.split";
-  for (const std::uint64_t rows : {std::uint64_t{32}, std::uint64_t{512}, std::uint64_t{4096}}) {
+  for (const std::uint64_t rows :
+       {std::uint64_t{16}, std::uint64_t{32}, std::uint64_t{512}, std::uint64_t{4096}}) {
     SCOPED_TRACE(std::format("rows {}", rows));
     EXPECT_EQ(chosen(rows, true, true, false), gemm);
     // The alias's "bf16": no option, the tiles.
@@ -1016,7 +1017,7 @@ TEST(DecodeSelectedProducts, DeclaredFp8GemmFollowsThePolicyOption) {
     // A verify plan is row-invariant: the tiles.
     EXPECT_NE(chosen(rows, true, true, true), gemm);
   }
-  EXPECT_NE(chosen(16, true, true, false), gemm);
+  EXPECT_NE(chosen(8, true, true, false), gemm);
   // The option is canonical policy text (a plan's identity) only when set.
   pl::Policy off, on;
   on.products.declared_fp8_inputs = true;
@@ -1093,15 +1094,18 @@ TEST(DecodeSelectedProducts, Fp8GemmTakesTheGluAndTheResidual) {
     EXPECT_TRUE(fused(rows, false, false).empty());
     EXPECT_TRUE(fused(rows, true, true).empty());
   }
-  // At decode rows (<= 16), the zero-SMEM register vector_add epilogue fuses
-  // the residual; in the GEMM band below kFp8AddMinRows (32..256), the
-  // separate GLU, quantization, GEMM and add stay; from kFp8AddMinRows (512)
-  // below kFp8FusedMinRows (1024), fp8_gemm_add takes the residual adds while
-  // the GLU stays separate.
-  EXPECT_EQ(fused(16, true, false),
+  // Below kFp8GemmMinRows (<= 8, or row-invariant verify at <= 16), the
+  // zero-SMEM register vector_add epilogue fuses the residual; in the GEMM
+  // band below kFp8AddMinRows (16..256), the separate GLU, quantization, GEMM
+  // and add stay; from kFp8AddMinRows (512) below kFp8FusedMinRows (1024),
+  // fp8_gemm_add takes the residual adds while the GLU stays separate.
+  EXPECT_EQ(fused(8, true, false),
             (std::vector<std::string>{"mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split",
                                       "mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split"}));
-  for (const std::uint64_t rows : {std::uint64_t{32}, std::uint64_t{256}})
+  EXPECT_EQ(fused(16, true, true),
+            (std::vector<std::string>{"mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split",
+                                      "mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split"}));
+  for (const std::uint64_t rows : {std::uint64_t{16}, std::uint64_t{32}, std::uint64_t{256}})
     EXPECT_TRUE(fused(rows, true, false).empty()) << rows;
   EXPECT_EQ(fused(512, true, false),
             (std::vector<std::string>{"mul_mat_add/3 llmp.decode.fp8_gemm_add.fp8_scaled.split",
@@ -1194,7 +1198,10 @@ TEST(DecodeSelectedProducts, Fp8SiblingProductsShareOneQuantization) {
       EXPECT_EQ(std::ranges::count(none, prepared), 0);
     }
   }
-  const auto decode = steps(16, true, false);
+  const auto r16 = steps(16, true, false);
+  EXPECT_EQ(std::ranges::count(r16, prepare), 2);
+  EXPECT_EQ(std::ranges::count(r16, prepared), 5);
+  const auto decode = steps(8, true, false);
   EXPECT_EQ(std::ranges::count(decode, prepare), 0);
   EXPECT_EQ(std::ranges::count(decode, prepared), 0);
 }

@@ -19023,4 +19023,120 @@ TEST_F(DecodeGpuTest, AffineBf16OffsetMnBit8StreamAndSplitKMatchesReference) {
     }
   }
 }
+
+// M3.9.1 Slice 13: FP8 multi-row verify (rows = 1, 2, 3, 4, 5, 8, 9, 16) across
+// both Warps=2 (N <= 2048) and Warps=4 (N > 2048), block128 and per-tensor,
+// for RunVector (plain + residual add) and RunVectorGlu (SwiGLU).
+TEST_F(DecodeGpuTest, Fp8VectorAndGluMultiRowVerifyParity) {
+  struct Shape {
+    std::uint64_t k;
+    std::uint64_t n;
+    bool per_tensor;
+  };
+  constexpr double kTol = 1e-4;
+  for (const Shape s : {Shape{1024, 512, false}, Shape{1024, 512, true}, Shape{2048, 2560, false},
+                        Shape{2048, 2560, true}}) {
+    SCOPED_TRACE(std::format("K={} N={} per_tensor={}", s.k, s.n, s.per_tensor));
+    const std::uint32_t br = s.per_tensor ? static_cast<std::uint32_t>(s.n) : 128U;
+    const std::uint32_t bc = s.per_tensor ? static_cast<std::uint32_t>(s.k) : 128U;
+    const auto wg = Upload(
+        MakeWeight(DecoderId::kFp8ScaledSplit, s.k, s.n, 1, rng_, false, 1, br, bc));
+    const auto wu = Upload(
+        MakeWeight(DecoderId::kFp8ScaledSplit, s.k, s.n, 1, rng_, false, 1, br, bc));
+
+    constexpr std::uint64_t kMaxRows = 16;
+    const auto x_all = MakeInputs(kMaxRows, s.k, rng_);
+    std::vector<float> c_host(kMaxRows * s.n);
+    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+    for (float& v : c_host) v = dist(rng_);
+    const Buffer d_c(c_host);
+
+    std::vector<float> ref_vec_r8;
+    std::vector<float> ref_glu_r8;
+    for (const std::uint64_t rows : {1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 8ULL, 9ULL, 16ULL}) {
+      SCOPED_TRACE(std::format("rows={}", rows));
+      const Buffer d_y(rows * s.n * sizeof(float));
+
+      decode::Product p{};
+      p.weight = wg->weight();
+      p.outputs = s.n;
+      p.rows = rows;
+      p.x = x_all.device->as<float>();
+      p.x_stride = x_all.stride;
+      p.y = d_y.as<float>();
+      p.y_stride = s.n;
+      ASSERT_TRUE(decode::RunVector(p, nullptr).has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got_vec = d_y.Get<float>();
+
+      for (std::uint64_t m = 0; m < rows; ++m) {
+        const float* x_row = x_all.row(m);
+        for (std::uint64_t j = 0; j < s.n; j += 17) {
+          const Dot d = DotOf(wg->row(0, j), x_row, s.k);
+          ASSERT_LE(std::abs(static_cast<double>(got_vec[(m * s.n) + j]) - d.sum), Bound(d, kTol))
+              << "vec m=" << m << " j=" << j;
+        }
+      }
+      if (rows == 8ULL) {
+        ref_vec_r8 = got_vec;
+      } else if (rows == 16ULL) {
+        // rows=8 and rows=16 both take single-pass VectorOutsKernel on all GPUs;
+        // first 8 rows must match bit-for-bit.
+        for (std::size_t i = 0; i < ref_vec_r8.size(); ++i) {
+          ASSERT_EQ(got_vec[i], ref_vec_r8[i]) << "vec r8 vs r16 mismatch at i=" << i;
+        }
+      }
+
+      // Residual add path (vector_add).
+      p.c = d_c.as<float>();
+      p.c_stride = s.n;
+      ASSERT_TRUE(decode::RunVector(p, nullptr).has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got_add = d_y.Get<float>();
+      for (std::uint64_t m = 0; m < rows; ++m) {
+        for (std::uint64_t j = 0; j < s.n; j += 31) {
+          const std::size_t idx = (m * s.n) + j;
+          ASSERT_NEAR(got_add[idx], got_vec[idx] + c_host[idx], 1e-5F)
+              << "vec_add m=" << m << " j=" << j;
+        }
+      }
+
+      // Fused SwiGLU path (RunVectorGlu).
+      decode::GluProduct gp{};
+      gp.gate = wg->weight();
+      gp.up = wu->weight();
+      gp.outputs = s.n;
+      gp.rows = rows;
+      gp.x = x_all.device->as<float>();
+      gp.x_stride = x_all.stride;
+      gp.y = d_y.as<float>();
+      gp.y_stride = s.n;
+      gp.glu = ir::GluParams{.kind = ir::GluKind::kSwiGlu};
+      ASSERT_TRUE(decode::RunVectorGlu(gp, nullptr).has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got_glu = d_y.Get<float>();
+
+      for (std::uint64_t m = 0; m < rows; ++m) {
+        const float* x_row = x_all.row(m);
+        for (std::uint64_t j = 0; j < s.n; j += 19) {
+          const Dot dg = DotOf(wg->row(0, j), x_row, s.k);
+          const Dot du = DotOf(wu->row(0, j), x_row, s.k);
+          const double want = (dg.sum / (1.0 + std::exp(-dg.sum))) * du.sum;
+          const double bound = (Bound(dg, kTol) * (std::abs(du.sum) + 1.0)) +
+                               (Bound(du, kTol) * (std::abs(dg.sum) + 1.0)) +
+                               (1e-4 * std::abs(want) + 1e-5);
+          ASSERT_LE(std::abs(static_cast<double>(got_glu[(m * s.n) + j]) - want), bound)
+              << "glu m=" << m << " j=" << j;
+        }
+      }
+      if (rows == 8ULL) {
+        ref_glu_r8 = got_glu;
+      } else if (rows == 16ULL) {
+        for (std::size_t i = 0; i < ref_glu_r8.size(); ++i) {
+          ASSERT_EQ(got_glu[i], ref_glu_r8[i]) << "glu r8 vs r16 mismatch at i=" << i;
+        }
+      }
+    }
+  }
+}
 }  // namespace
