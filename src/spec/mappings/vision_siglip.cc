@@ -1128,6 +1128,7 @@ constexpr auto kNEps = U(K::kFloat32, kNEpsReal);
 
 constexpr auto kNCell = E(K::kMultiply, kNPatch, kNMerge);
 constexpr auto kNCellPixels = E(K::kMultiply, kNCell, kNCell);
+constexpr auto kNZero = I(0);
 constexpr auto kNLeastCells = I(64);
 constexpr auto kNMostCells = I(16384);
 constexpr auto kNDefaultMinPixels = E(K::kMultiply, kNLeastCells, kNCellPixels);
@@ -1140,7 +1141,24 @@ constexpr auto kNProcLongestEdge = Key("preprocessor_config.size.longest_edge");
 constexpr auto kNProcMaxPixels = Key("preprocessor_config.max_pixels");
 constexpr auto kNMaxPixelsFallback = ex::First(kNProcMaxPixels, kNDefaultMaxPixels);
 constexpr auto kNMaxPixels = ex::First(kNProcLongestEdge, kNMaxPixelsFallback);
-constexpr auto kNSide = E(K::kMultiply, kQSixteen, kNCell);
+// Derive the initial square grid side from [min_pixels, max_pixels] so checkpoints
+// with tighter max_pixels (e.g. longest_edge = 65536 -> 8x8 cells = 256x256) pass
+// image.input validation while official Qwen4 [65536, 16777216] stays 16x16 = 512x512.
+constexpr auto kNMinCellsReal = E(K::kRealDivide, kNMinPixels, kNCellPixels);
+constexpr auto kNMinSideReal = U(K::kSqrt, kNMinCellsReal);
+constexpr auto kNMinSideCells = U(K::kCeil, kNMinSideReal);
+constexpr auto kNMinExceedsDefault = E(K::kLess, kQSixteen, kNMinSideCells);
+constexpr auto kNTargetSideCells = ex::Select(kNMinExceedsDefault, kNMinSideCells, kQSixteen);
+constexpr auto kNHasMaxPixels = E(K::kLess, kNZero, kNMaxPixels);
+constexpr auto kNMaxCells = E(K::kDivideFloor, kNMaxPixels, kNCellPixels);
+constexpr auto kNMaxSideReal = U(K::kSqrt, kNMaxCells);
+constexpr auto kNMaxSideCells = U(K::kFloor, kNMaxSideReal);
+constexpr auto kNMaxBelowTarget = E(K::kLess, kNMaxSideCells, kNTargetSideCells);
+constexpr auto kNClampedToMax = ex::Select(kNMaxBelowTarget, kNMaxSideCells, kNTargetSideCells);
+constexpr auto kNCappedSideCells = ex::Select(kNHasMaxPixels, kNClampedToMax, kNTargetSideCells);
+constexpr auto kNBelowOneCell = E(K::kLess, kNCappedSideCells, kOne);
+constexpr auto kNSideCells = ex::Select(kNBelowOneCell, kOne, kNCappedSideCells);
+constexpr auto kNSide = E(K::kMultiply, kNSideCells, kNCell);
 constexpr auto kNOutSide = E(K::kDivideExact, kNSide, kNCell);
 constexpr auto kNQkvWidth = E(K::kMultiply, kThree, kNWidth);
 constexpr auto kNMergeArea = E(K::kMultiply, kNMerge, kNMerge);

@@ -5427,3 +5427,90 @@ TEST(GgmlLowerQwen38Test, FusedQsaBlockPositionsWindowStaysOChunkAt256KContext) 
     EXPECT_EQ(bp_slots, 1U);
   }
 }
+
+TEST(GgmlLowerQwen38Test, MixedFusedAndUnfusedQsaBlockPositionsLowersCleanly) {
+  const auto registry = PlanningRegistry();
+  const Import& imp = ImportOf(fx::Form::kGguf);
+  const std::array<std::span<const co::BoundTensor>, 1> artifacts{imp.source.tensors};
+  constexpr std::uint32_t kTestContext = 256;
+  constexpr std::uint32_t kRatio = 4;
+  auto layout = co::StageLayout(*imp.spec, 0, kTestContext, 1);
+  ASSERT_TRUE(layout) << layout.error();
+  const pl::StepShape shape{
+      .segments = {{.slot = 0, .rows = 1, .past = 15, .read_cells = kTestContext, .outputs = 1}}};
+  const co::Bindings bindings{
+      .tensors = imp.source.tensors, .state = &*layout, .artifacts = artifacts};
+  auto step = co::BuildStep(*imp.spec, 0, shape, bindings);
+  ASSERT_TRUE(step) << step.error();
+
+  // Add a non-fused consumer of the shared kBlockPositions leaf (mirroring a
+  // model with both fused kMeanPoolNormRopeStore and unfused QSA layers).
+  std::optional<ir::TensorId> bp_leaf;
+  for (const co::StepInput& in : step->inputs) {
+    if (in.kind == co::InputKind::kBlockPositions) {
+      bp_leaf = in.tensor;
+      break;
+    }
+  }
+  ASSERT_TRUE(bp_leaf.has_value());
+  ir::Builder b;
+  for (const ir::Node& n : step->graph.nodes()) {
+    b.SetComponent(n.component);
+    if (n.batch == ir::Batch::kPerOwner)
+      b.SetOwner(step->graph.tensor(n.out[0]).segment);
+    else
+      b.SetJoined();
+    std::array<ir::TensorDesc, ir::kMaxOutputs> requested{};
+    for (std::size_t i = 0; i < n.nout; ++i) requested[i] = step->graph.tensor(n.out[i]);
+    const auto made = b.Emit(n.key, n.params, n.sources(), std::span(requested).first(n.nout),
+                             step->graph.name(n.out[0]));
+    for (std::size_t i = 0; i < n.nout; ++i) ASSERT_EQ(made[i], n.out[i]);
+  }
+  for (const ir::TensorId t : step->graph.outputs()) b.Output(t);
+  for (const ir::TensorId t : step->graph.keep()) b.Keep(t);
+  b.SetOwner(0);
+  const ir::TensorId unfused_read = b.Cont(*bp_leaf);
+  b.Keep(unfused_read);
+  auto mixed = std::move(b).Finish();
+  ASSERT_TRUE(mixed.has_value()) << mixed.error().detail;
+  step->graph = std::move(*mixed);
+
+  std::vector<ir::TensorId> staged;
+  for (const co::StepInput& in : step->inputs) {
+    if (in.kind != co::InputKind::kCellPositions) staged.push_back(in.tensor);
+  }
+  auto plan = pl::Plan(step->graph.Clone(), registry, Gb10(), imp.policy,
+                       {.staged = staged,
+                        .written = &kg::WrittenBytes,
+                        .within = &kg::WithinRoot,
+                        .shape = &shape});
+  ASSERT_TRUE(plan) << llmp::test_support::Failed(plan, &pl::PlanFailure::detail).value_or("");
+  const kn::Addresses addresses{};
+  auto lowered = kg::LowerStep({*plan, *step, shape, addresses}, registry, Device());
+  ASSERT_TRUE(lowered) << llmp::test_support::Failed(lowered, &kg::KernelFailure::detail)
+                              .value_or("");
+
+  // Shared kBlockPositions leaf stays full [4 * total_blocks] (step_window = false).
+  std::size_t bp_slots = 0;
+  for (const kn::InputSlot& slot : lowered->inputs) {
+    if (slot.kind != kn::InputKind::kBlockPositions) continue;
+    ++bp_slots;
+    EXPECT_FALSE(slot.step_window);
+    EXPECT_EQ(slot.sections, 4U);
+    EXPECT_EQ(slot.read, kTestContext / kRatio);
+    EXPECT_EQ(slot.bytes, 4ULL * (kTestContext / kRatio) * sizeof(std::int32_t));
+  }
+  EXPECT_EQ(bp_slots, 1U);
+
+  // Every lowered fused QsaPool node marks block_positions_windowed = false.
+  std::size_t pool_nodes = 0;
+  for (const kg::PlanStep& s : lowered->plan.steps) {
+    if (s.implementation != kg::kQsaPoolName && s.implementation != kg::kQsaPoolStreamingName) {
+      continue;
+    }
+    ASSERT_EQ(s.nodes.size(), 1U);
+    ++pool_nodes;
+    EXPECT_FALSE(kg::QsaPoolBlockPositionsWindowed(s.nodes[0]));
+  }
+  EXPECT_GT(pool_nodes, 0U);
+}

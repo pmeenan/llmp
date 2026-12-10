@@ -116,6 +116,7 @@ constinit std::array kTagMoeRouter = std::to_array("llmp.moe.router");
 constinit std::array kTagGdnHistory = std::to_array("llmp.gdn.history");
 constinit std::array kTagQsaPrepStreaming = std::to_array("llmp.qsa.prep.streaming");
 constinit std::array kTagQsaPoolStreaming = std::to_array("llmp.qsa.pool.streaming");
+constinit std::array kTagQsaPoolStreamingFull = std::to_array("llmp.qsa.pool.streaming.full");
 constinit std::array kTagQsaPrep = std::to_array("llmp.qsa.prep");
 constinit std::array kTagQsaGateQuantize = std::to_array("llmp.qsa.gate_quantize");
 constinit std::array kTagQsaPool = std::to_array("llmp.qsa.pool");
@@ -312,6 +313,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
   const auto fused = std::to_array<std::pair<const char*, LlmpOp>>({
       {kTagQsaPrepStreaming.data(), LlmpOp::kQsaPrep},
       {kTagQsaPoolStreaming.data(), LlmpOp::kQsaPool},
+      {kTagQsaPoolStreamingFull.data(), LlmpOp::kQsaPool},
       {kTagDupUpAdd.data(), LlmpOp::kDupUpAdd},
       {kTagRelativeWindowAttn.data(), LlmpOp::kRelativeWindowAttn},
       {kTagConv1x1.data(), LlmpOp::kConv1x1},
@@ -5666,8 +5668,19 @@ bool QsaStreaming(const ggml_tensor* node) {
   if (node == nullptr || node->op != GGML_OP_CUSTOM) return false;
   LlmpCustomParams p{};
   std::memcpy(&p, node->op_params, sizeof(p));
-  return p.fun == &LlmpCustomTag &&
-         (p.userdata == kTagQsaPrepStreaming.data() || p.userdata == kTagQsaPoolStreaming.data());
+  return p.fun == &LlmpCustomTag && (p.userdata == kTagQsaPrepStreaming.data() ||
+                                     p.userdata == kTagQsaPoolStreaming.data() ||
+                                     p.userdata == kTagQsaPoolStreamingFull.data());
+}
+
+bool QsaPoolBlockPositionsWindowed(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_CUSTOM) return false;
+  if (QsaStreaming(node)) {
+    LlmpCustomParams p{};
+    std::memcpy(&p, node->op_params, sizeof(p));
+    return p.userdata == kTagQsaPoolStreaming.data();
+  }
+  return LlmpOpInt(node, 6) != 0;
 }
 
 bool QsaStreamingScalars(const QsaStreamingParams& p, std::uint64_t d) {
@@ -5689,10 +5702,11 @@ ggml_tensor* QsaPrepStreaming(ggml_context* context, ggml_tensor* x, ggml_tensor
 
 ggml_tensor* QsaPoolStreaming(ggml_context* context, ggml_tensor* raw, ggml_tensor* blocks,
                               ggml_tensor* weight, ggml_tensor* positions,
-                              ggml_tensor* block_positions, const QsaStreamingParams& params) {
-  auto* node = Custom(context, GGML_TYPE_I32, {1, 1, 1, 1},
-                      {raw, blocks, weight, positions, block_positions},
-                      kTagQsaPoolStreaming.data());
+                              ggml_tensor* block_positions, const QsaStreamingParams& params,
+                              bool block_positions_windowed) {
+  auto* node = Custom(
+      context, GGML_TYPE_I32, {1, 1, 1, 1}, {raw, blocks, weight, positions, block_positions},
+      block_positions_windowed ? kTagQsaPoolStreaming.data() : kTagQsaPoolStreamingFull.data());
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset, &params, sizeof(params));
   return node;
 }
@@ -5801,7 +5815,8 @@ std::expected<void, KernelFailure> CheckQsaGateQuantize(const ggml_tensor* node)
 
 ggml_tensor* QsaPool(ggml_context* context, ggml_tensor* raw, ggml_tensor* blocks,
                      ggml_tensor* weight, ggml_tensor* positions, ggml_tensor* block_positions,
-                     std::int64_t ratio, float eps, float theta_scale, std::uint32_t sections) {
+                     std::int64_t ratio, float eps, float theta_scale, std::uint32_t sections,
+                     bool block_positions_windowed) {
   ggml_tensor* node = WithInts(
       Custom(context, GGML_TYPE_I32, {1, 1, 1, 1},
              {raw, blocks, weight, positions, block_positions}, kTagQsaPool.data()),
@@ -5809,9 +5824,12 @@ ggml_tensor* QsaPool(ggml_context* context, ggml_tensor* raw, ggml_tensor* block
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 12, &eps, sizeof(eps));
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 16, &theta_scale,
               sizeof(theta_scale));
-  static_assert(kEpsOffset + 24 <= GGML_MAX_OP_PARAMS);
+  const std::int32_t windowed = block_positions_windowed ? 1 : 0;
+  static_assert(kEpsOffset + 28 <= GGML_MAX_OP_PARAMS);
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 20, &sections,
               sizeof(sections));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 24, &windowed,
+              sizeof(windowed));
   return node;
 }
 
@@ -5881,6 +5899,9 @@ std::expected<void, KernelFailure> CheckQsaPool(const ggml_tensor* node) {
     return Rejected("keys of 64 to 512 values (whole warps), blocks of 1 to 32 cells");
   }
   const std::int64_t step_blocks = (t + ratio - 1) / ratio;
+  const bool windowed = QsaPoolBlockPositionsWindowed(node);
+  const std::int64_t min_block_pos =
+      windowed ? step_blocks : std::max<std::int64_t>(1, raw->ne[1] / ratio);
   const std::int64_t block_pos_count = block_positions->ne[0] / 4;
   if (!IsF32(raw) || raw->ne[0] != d || raw->ne[2] != 1 || raw->ne[3] != 1 || !Packed(raw) ||
       !Aligned(raw, 4) ||
@@ -5888,7 +5909,7 @@ std::expected<void, KernelFailure> CheckQsaPool(const ggml_tensor* node) {
                        blocks->ne[3] != 1 || !Packed(blocks) || !Aligned(blocks, 2)
                  : !Bf16Rows(blocks, d)) ||
       blocks->ne[1] < raw->ne[1] / ratio || !Vector(weight, d) || (streaming && !Packed(weight)) ||
-      !Aligned(weight, 4) || !LogicalPositions(positions, t) || block_pos_count < step_blocks ||
+      !Aligned(weight, 4) || !LogicalPositions(positions, t) || block_pos_count < min_block_pos ||
       std::cmp_greater(block_pos_count, kInt32Max) ||
       !Positions(block_positions, block_pos_count) ||
       node->type != GGML_TYPE_I32 || !Shaped(node, 1, 1, 1)) {

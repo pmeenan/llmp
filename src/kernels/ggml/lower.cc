@@ -10431,9 +10431,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto p = n.Params<ir::BlockPoolParams>();
       ggml_tensor* blocks = src(1);
       ggml_tensor* block_positions = src(3);
-      if (!step_window_block_positions_.contains(n.src[3].v)) {
-        return Refused("fused QSA pool requires step-windowed block positions");
-      }
+      const bool block_positions_windowed = step_window_block_positions_.contains(n.src[3].v);
       ggml_tensor* positions = SegmentPositions(n, 5, id);
       ggml_tensor* raw_leaf = made_.at(p_.root(n.src[0]).v);
       ggml_tensor* raw = StoredInto(raw_leaf);
@@ -10450,9 +10448,10 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
                                                .dims = p.rope.dims,
                                                .offset = p.rope.offset,
                                                .step = p.ratio,
-                                               .sections = *sections})
+                                               .sections = *sections},
+                                              block_positions_windowed)
                            : QsaPool(c_, raw, blocks, src(2), positions, block_positions, p.ratio,
-                                     p.eps, theta, *sections);
+                                     p.eps, theta, *sections, block_positions_windowed);
       Node(t, id);
       // Its I32 [1] result is an ordering token (llmp.qsa.topk reads it),
       // never written, apart from every operand: past the positions' bytes

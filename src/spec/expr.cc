@@ -178,6 +178,8 @@ Arity ArityOf(ExprKind kind) {
     case ExprKind::kSqrt:
     case ExprKind::kRsqrt:
     case ExprKind::kReciprocal:
+    case ExprKind::kFloor:
+    case ExprKind::kCeil:
     case ExprKind::kFloat32:
     case ExprKind::kFinite:
     case ExprKind::kNot:
@@ -409,6 +411,17 @@ class Evaluator {
         std::vector<std::int64_t> padded(ints->begin(), ints->end());
         padded.push_back(*pad);
         return Value(std::move(padded));
+      }
+      case ExprKind::kFloor:
+      case ExprKind::kCeil: {
+        const auto x = Number(v);
+        if (!x) return Bad("a transform of a value that is not a number");
+        if (!std::isfinite(*x)) return Bad("a value outside its transform's domain");
+        const double y = e.kind == ExprKind::kFloor ? std::floor(*x) : std::ceil(*x);
+        constexpr double kMinI64 = -9223372036854775808.0;
+        constexpr double kMaxI64Plus1 = 9223372036854775808.0;
+        if (y < kMinI64 || y >= kMaxI64Plus1) return Bad("a value outside its transform's domain");
+        return Value(static_cast<std::int64_t>(y));
       }
       case ExprKind::kSqrt:
       case ExprKind::kRsqrt:

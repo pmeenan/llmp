@@ -2172,13 +2172,15 @@ struct QsaStreamingParams {
 };
 QsaStreamingParams QsaStreamingParamsOf(const ggml_tensor* node);
 bool QsaStreaming(const ggml_tensor* node);
+bool QsaPoolBlockPositionsWindowed(const ggml_tensor* node);
 bool QsaStreamingScalars(const QsaStreamingParams& p, std::uint64_t d);
 ggml_tensor* QsaPrepStreaming(ggml_context* context, ggml_tensor* x, ggml_tensor* weight,
                               ggml_tensor* positions, std::int64_t d, std::int64_t heads,
                               const QsaStreamingParams& params);
 ggml_tensor* QsaPoolStreaming(ggml_context* context, ggml_tensor* raw, ggml_tensor* blocks,
                               ggml_tensor* weight, ggml_tensor* positions,
-                              ggml_tensor* block_positions, const QsaStreamingParams& params);
+                              ggml_tensor* block_positions, const QsaStreamingParams& params,
+                              bool block_positions_windowed = true);
 std::expected<void, KernelFailure> CheckQsaPrepSchedule(const ggml_tensor* node, bool streaming);
 std::expected<void, KernelFailure> CheckQsaPoolSchedule(const ggml_tensor* node, bool streaming);
 std::expected<void, KernelFailure> RunQsaPrepStreaming(LaunchContext& launch, ggml_tensor* node);
@@ -2235,7 +2237,8 @@ std::expected<void, KernelFailure> RunQsaGateQuantize(LaunchContext& launch, ggm
 // 512, 64 rotated dimensions.
 ggml_tensor* QsaPool(ggml_context* context, ggml_tensor* raw, ggml_tensor* blocks,
                      ggml_tensor* weight, ggml_tensor* positions, ggml_tensor* block_positions,
-                     std::int64_t ratio, float eps, float theta_scale, std::uint32_t sections = 0);
+                     std::int64_t ratio, float eps, float theta_scale, std::uint32_t sections = 0,
+                     bool block_positions_windowed = true);
 // `q` F32 [d, heads, t] (indexer queries), `blocks` BF16
 // [d, at least n_blocks] (the block keys), `positions` as the pool's,
 // `pool` its llmp.qsa.pool node: I32 [QsaTopKRow(width), t]. Draws scratch

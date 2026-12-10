@@ -1061,6 +1061,46 @@ TEST(VisionMapping, Qwen4VisionResizeBoundsFromProcessorMetadataAndFallback) {
     ASSERT_TRUE(out) << out.error();
     EXPECT_EQ(*out, (llmp::components::SpatialShape{50, 50, 96, 1}));
   }
+
+  // 5. Tight max_pixels (longest_edge = 65536 = 8x8 cells = 256x256): initial
+  //    grid shrinks to 256x256 (8x8 output) so import succeeds, while official
+  //    Qwen4 [65536, 16777216] stays 512x512 (16x16 output).
+  {
+    auto official = make_qwen4_source({
+        {"preprocessor_config.size.shortest_edge", std::int64_t{65536}},
+        {"preprocessor_config.size.longest_edge", std::int64_t{16777216}},
+    });
+    auto official_plan = im::PlanSpatialComponent(official, *mapping);
+    ASSERT_TRUE(official_plan) << official_plan.error().reason;
+    const auto& official_in = official_plan->spec.stages.front().layers.front().components.front();
+    EXPECT_EQ(std::get<std::int64_t>(official_in.Find("width")->value), 512);
+    EXPECT_EQ(std::get<std::int64_t>(official_in.Find("height")->value), 512);
+
+    auto tight = make_qwen4_source({
+        {"preprocessor_config.size.shortest_edge", std::int64_t{65536}},
+        {"preprocessor_config.size.longest_edge", std::int64_t{65536}},
+    });
+    auto tight_plan = im::PlanSpatialComponent(tight, *mapping);
+    ASSERT_TRUE(tight_plan) << tight_plan.error().reason;
+    const auto& tight_in = tight_plan->spec.stages.front().layers.front().components.front();
+    EXPECT_EQ(std::get<std::int64_t>(tight_in.Find("width")->value), 256);
+    EXPECT_EQ(std::get<std::int64_t>(tight_in.Find("height")->value), 256);
+    auto tight_out = llmp::components::InferSpatialStage(tight_plan->spec, {256, 256, 3, 1});
+    ASSERT_TRUE(tight_out) << tight_out.error();
+    EXPECT_EQ(*tight_out, (llmp::components::SpatialShape{8, 8, 96, 1}));
+
+    // When min_pixels > 512x512 (e.g. 32x32 cells = 1048576), initial grid
+    // rises to 1024x1024.
+    auto raised = make_qwen4_source({
+        {"preprocessor_config.size.shortest_edge", std::int64_t{1048576}},
+        {"preprocessor_config.size.longest_edge", std::int64_t{16777216}},
+    });
+    auto raised_plan = im::PlanSpatialComponent(raised, *mapping);
+    ASSERT_TRUE(raised_plan) << raised_plan.error().reason;
+    const auto& raised_in = raised_plan->spec.stages.front().layers.front().components.front();
+    EXPECT_EQ(std::get<std::int64_t>(raised_in.Find("width")->value), 1024);
+    EXPECT_EQ(std::get<std::int64_t>(raised_in.Find("height")->value), 1024);
+  }
 }
 
 }  // namespace

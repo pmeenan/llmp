@@ -87,6 +87,8 @@ enum class ExprKind : std::uint8_t {
   kSqrt,          // reals: a result not finite refused
   kRsqrt,
   kReciprocal,
+  kFloor,    // an integer: floor of a number, non-finite or out-of-range refused
+  kCeil,     // an integer: ceiling of a number, non-finite or out-of-range refused
   kFloat32,  // the real rounded to float32 (one it cannot hold refused)
   kFinite,   // the real, finite, a negative zero as zero
   // Comparisons and logic.

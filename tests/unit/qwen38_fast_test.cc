@@ -3543,66 +3543,76 @@ TEST_F(Qwen38FastTest, QsaPoolImageRotaryPositionsAndLogicalCompletion) {
   };
 
   for (const bool streaming : {false, true}) {
-    SCOPED_TRACE(streaming ? "streaming" : "fast");
-    ggml_tensor* raw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, cells), raw_h);
-    ggml_tensor* blocks =
-        Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, n_blocks),
-             std::vector<std::uint16_t>(static_cast<std::size_t>(d * n_blocks), kUntouched));
-    ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, d), norm_h);
-    const auto make_pool = [&](std::int64_t past, std::int64_t t) {
-      std::vector<std::int32_t> pos_h(static_cast<std::size_t>(t));
-      for (std::int64_t r = 0; r < t; ++r) {
-        pos_h[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(past + r);
-      }
-      ggml_tensor* pos = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, t), pos_h);
-      const std::int64_t first_block = past / ratio;
-      const std::int64_t step_blocks = (t + ratio - 1) / ratio;
-      std::vector<std::int32_t> win_bp(static_cast<std::size_t>(4 * step_blocks), 0);
-      for (std::int64_t s = 0; s < 4; ++s) {
-        for (std::int64_t lb = 0; lb < step_blocks; ++lb) {
-          win_bp[static_cast<std::size_t>((s * step_blocks) + lb)] =
-              bp_h[static_cast<std::size_t>((s * n_blocks) + first_block + lb)];
+    for (const bool windowed : {true, false}) {
+      SCOPED_TRACE(std::format("{} {}", streaming ? "streaming" : "fast",
+                               windowed ? "windowed" : "full"));
+      ggml_tensor* raw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, cells), raw_h);
+      ggml_tensor* blocks =
+          Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, n_blocks),
+               std::vector<std::uint16_t>(static_cast<std::size_t>(d * n_blocks), kUntouched));
+      ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, d), norm_h);
+      const auto make_pool = [&](std::int64_t past, std::int64_t t) {
+        std::vector<std::int32_t> pos_h(static_cast<std::size_t>(t));
+        for (std::int64_t r = 0; r < t; ++r) {
+          pos_h[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(past + r);
+        }
+        ggml_tensor* pos = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, t), pos_h);
+        ggml_tensor* bp = nullptr;
+        if (windowed) {
+          const std::int64_t first_block = past / ratio;
+          const std::int64_t step_blocks = (t + ratio - 1) / ratio;
+          std::vector<std::int32_t> win_bp(static_cast<std::size_t>(4 * step_blocks), 0);
+          for (std::int64_t s = 0; s < 4; ++s) {
+            for (std::int64_t lb = 0; lb < step_blocks; ++lb) {
+              win_bp[static_cast<std::size_t>((s * step_blocks) + lb)] =
+                  bp_h[static_cast<std::size_t>((s * n_blocks) + first_block + lb)];
+            }
+          }
+          bp = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4 * step_blocks), win_bp);
+        } else {
+          bp = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4 * n_blocks), bp_h);
+        }
+        if (streaming) {
+          return kg::QsaPoolStreaming(c(), raw, blocks, norm, pos, bp,
+                                      {.eps = kEps,
+                                       .theta_scale = theta_scale,
+                                       .dims = 64,
+                                       .offset = 0,
+                                       .step = static_cast<std::uint32_t>(ratio),
+                                       .sections = packed_sections},
+                                      windowed);
+        }
+        return kg::QsaPool(c(), raw, blocks, norm, pos, bp, ratio, kEps, theta_scale,
+                           packed_sections, windowed);
+      };
+      // Step 1: 16x16 image prefill (logical cells 0..255) completes blocks 0..7.
+      Run({make_pool(0, 256)});
+      {
+        const auto got = Download<std::uint16_t>(blocks);
+        for (std::int64_t b = 0; b < n_blocks; ++b) {
+          const auto row =
+              std::span(got).subspan(static_cast<std::size_t>(b * d), static_cast<std::size_t>(d));
+          if (b >= 8) {
+            EXPECT_TRUE(std::ranges::all_of(row, [](std::uint16_t x) { return x == kUntouched; }))
+                << "block " << b;
+            continue;
+          }
+          std::vector<float> values(row.size());
+          std::ranges::transform(row, values.begin(), FromBf16);
+          ExpectNear(values, want_block(b), 1e-2, std::format("image block {}", b));
         }
       }
-      ggml_tensor* bp = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4 * step_blocks), win_bp);
-      if (streaming) {
-        return kg::QsaPoolStreaming(c(), raw, blocks, norm, pos, bp,
-                                    {.eps = kEps,
-                                     .theta_scale = theta_scale,
-                                     .dims = 64,
-                                     .offset = 0,
-                                     .step = static_cast<std::uint32_t>(ratio),
-                                     .sections = packed_sections});
-      }
-      return kg::QsaPool(c(), raw, blocks, norm, pos, bp, ratio, kEps, theta_scale, packed_sections);
-    };
-    // Step 1: 16x16 image prefill (logical cells 0..255) completes blocks 0..7.
-    Run({make_pool(0, 256)});
-    {
-      const auto got = Download<std::uint16_t>(blocks);
-      for (std::int64_t b = 0; b < n_blocks; ++b) {
-        const auto row =
-            std::span(got).subspan(static_cast<std::size_t>(b * d), static_cast<std::size_t>(d));
-        if (b >= 8) {
-          EXPECT_TRUE(std::ranges::all_of(row, [](std::uint16_t x) { return x == kUntouched; }))
-              << "block " << b;
-          continue;
+      // Step 2: 64 text tokens (logical cells 256..319) completes blocks 8..9.
+      Run({make_pool(256, 64)});
+      {
+        const auto got = Download<std::uint16_t>(blocks);
+        for (std::int64_t b = 0; b < n_blocks; ++b) {
+          const auto row =
+              std::span(got).subspan(static_cast<std::size_t>(b * d), static_cast<std::size_t>(d));
+          std::vector<float> values(row.size());
+          std::ranges::transform(row, values.begin(), FromBf16);
+          ExpectNear(values, want_block(b), 1e-2, std::format("all block {}", b));
         }
-        std::vector<float> values(row.size());
-        std::ranges::transform(row, values.begin(), FromBf16);
-        ExpectNear(values, want_block(b), 1e-2, std::format("image block {}", b));
-      }
-    }
-    // Step 2: 64 text tokens (logical cells 256..319) completes blocks 8..9.
-    Run({make_pool(256, 64)});
-    {
-      const auto got = Download<std::uint16_t>(blocks);
-      for (std::int64_t b = 0; b < n_blocks; ++b) {
-        const auto row =
-            std::span(got).subspan(static_cast<std::size_t>(b * d), static_cast<std::size_t>(d));
-        std::vector<float> values(row.size());
-        std::ranges::transform(row, values.begin(), FromBf16);
-        ExpectNear(values, want_block(b), 1e-2, std::format("all block {}", b));
       }
     }
   }
@@ -3622,75 +3632,91 @@ TEST_F(Qwen38FastTest, QsaOwnersPoolStoreMatchesUnfusedBitForBit) {
   ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, d), norm_h);
   constexpr std::uint16_t kUntouched = 0x1234;
 
-  for (const std::size_t owners : {2U, 4U}) {
-    SCOPED_TRACE(std::format("owners={}", owners));
-    // Mix non-completing (5, 10) and block-completing (15, 23) decode positions.
-    const std::array<std::int64_t, 4> pos_of = {15, 5, 23, 10};
-    std::vector<ggml_tensor*> ref_raw(owners), ref_blk(owners);
-    std::vector<ggml_tensor*> got_raw(owners), got_blk(owners);
-    std::vector<ggml_tensor*> stores(owners), pools(owners);
-    for (std::size_t o = 0; o < owners; ++o) {
-      const auto raw_init =
-          Normal(static_cast<std::uint32_t>(80 + o), static_cast<std::size_t>(d * cells), 2.0f);
-      const auto val_h =
-          Normal(static_cast<std::uint32_t>(90 + o), static_cast<std::size_t>(d), 2.0f);
-      const std::vector<std::uint16_t> blk_init(static_cast<std::size_t>(d * n_blocks), kUntouched);
-      const std::int64_t p = pos_of[o];
-      const std::vector<std::int64_t> id_h = {p};
-      const std::vector<std::int32_t> pos_h = {static_cast<std::int32_t>(p)};
-      const std::int64_t first_block = p / ratio;
-      const std::vector<std::int32_t> bp_h(4, static_cast<std::int32_t>(first_block * ratio));
+  for (const bool windowed : {true, false}) {
+    for (const std::size_t owners : {2U, 4U}) {
+      SCOPED_TRACE(std::format("windowed={} owners={}", windowed, owners));
+      // Mix non-completing (5, 10) and block-completing (15, 23) decode positions.
+      const std::array<std::int64_t, 4> pos_of = {15, 5, 23, 10};
+      std::vector<ggml_tensor*> ref_raw(owners), ref_blk(owners);
+      std::vector<ggml_tensor*> got_raw(owners), got_blk(owners);
+      std::vector<ggml_tensor*> stores(owners), pools(owners);
+      for (std::size_t o = 0; o < owners; ++o) {
+        const auto raw_init =
+            Normal(static_cast<std::uint32_t>(80 + o), static_cast<std::size_t>(d * cells), 2.0f);
+        const auto val_h =
+            Normal(static_cast<std::uint32_t>(90 + o), static_cast<std::size_t>(d), 2.0f);
+        const std::vector<std::uint16_t> blk_init(static_cast<std::size_t>(d * n_blocks),
+                                                  kUntouched);
+        const std::int64_t p = pos_of[o];
+        const std::vector<std::int64_t> id_h = {p};
+        const std::vector<std::int32_t> pos_h = {static_cast<std::int32_t>(p)};
+        const std::int64_t first_block = p / ratio;
+        std::vector<std::int32_t> bp_h;
+        if (windowed) {
+          bp_h.assign(4, static_cast<std::int32_t>(first_block * ratio));
+        } else {
+          bp_h.resize(static_cast<std::size_t>(4 * n_blocks));
+          for (std::int64_t s = 0; s < 4; ++s) {
+            for (std::int64_t b = 0; b < n_blocks; ++b) {
+              bp_h[static_cast<std::size_t>((s * n_blocks) + b)] =
+                  static_cast<std::int32_t>(b * ratio);
+            }
+          }
+        }
 
-      ref_raw[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, cells), raw_init);
-      ref_blk[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, n_blocks), blk_init);
-      got_raw[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, cells), raw_init);
-      got_blk[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, n_blocks), blk_init);
+        ref_raw[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, cells), raw_init);
+        ref_blk[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, n_blocks), blk_init);
+        got_raw[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, cells), raw_init);
+        got_blk[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, n_blocks), blk_init);
 
-      ggml_tensor* val = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, 1), val_h);
-      ggml_tensor* id = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I64, 1), id_h);
-      ggml_tensor* pos = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 1), pos_h);
-      ggml_tensor* bp = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4), bp_h);
+        ggml_tensor* val = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, 1), val_h);
+        ggml_tensor* id = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I64, 1), id_h);
+        ggml_tensor* pos = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 1), pos_h);
+        ggml_tensor* bp =
+            Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, static_cast<std::int64_t>(bp_h.size())),
+                 bp_h);
 
-      // Reference: per-owner set_rows then QsaPool.
-      ggml_tensor* ref_st = ggml_set_rows(c(), ref_raw[o], val, id);
-      ref_st->data = ref_raw[o]->data;
-      ggml_tensor* ref_pl =
-          kg::QsaPool(c(), ref_st, ref_blk[o], norm, pos, bp, ratio, kEps, theta_scale);
-      Run({ref_st, ref_pl});
+        // Reference: per-owner set_rows then QsaPool.
+        ggml_tensor* ref_st = ggml_set_rows(c(), ref_raw[o], val, id);
+        ref_st->data = ref_raw[o]->data;
+        ggml_tensor* ref_pl = kg::QsaPool(c(), ref_st, ref_blk[o], norm, pos, bp, ratio, kEps,
+                                          theta_scale, 0, windowed);
+        Run({ref_st, ref_pl});
 
-      // Batched: fused QsaOwnersPoolStore.
-      ggml_tensor* got_st = ggml_set_rows(c(), got_raw[o], val, id);
-      got_st->data = got_raw[o]->data;
-      ggml_tensor* got_pl =
-          kg::QsaPool(c(), got_st, got_blk[o], norm, pos, bp, ratio, kEps, theta_scale);
-      TensorArena::Bind(got_pl, Allocate(ggml_nbytes(got_pl)));
-      stores[o] = got_st;
-      pools[o] = got_pl;
-    }
-    std::vector<ggml_tensor*> fused_nodes;
-    fused_nodes.insert(fused_nodes.end(), stores.begin(), stores.end());
-    fused_nodes.insert(fused_nodes.end(), pools.begin(), pools.end());
-    std::vector<const ggml_tensor*> cnodes(fused_nodes.begin(), fused_nodes.end());
-    ASSERT_TRUE(kg::CheckQsaOwnersPoolStore(cnodes).has_value());
-    kg::GraphPlan plan;
-    const auto at = registry_->Find(kg::kQsaOwnersPoolStoreName);
-    ASSERT_TRUE(at.has_value());
-    plan.steps.push_back({.operation = registry_->at(*at).operation,
-                          .implementation = kg::kQsaOwnersPoolStoreName,
-                          .nodes = fused_nodes});
-    auto bound = kg::BoundGraph::Bind(*registry_, plan);
-    ASSERT_TRUE(bound.has_value()) << bound.error().detail;
-    ASSERT_TRUE(bound->Run(launch()).has_value());
+        // Batched: fused QsaOwnersPoolStore.
+        ggml_tensor* got_st = ggml_set_rows(c(), got_raw[o], val, id);
+        got_st->data = got_raw[o]->data;
+        ggml_tensor* got_pl = kg::QsaPool(c(), got_st, got_blk[o], norm, pos, bp, ratio, kEps,
+                                          theta_scale, 0, windowed);
+        TensorArena::Bind(got_pl, Allocate(ggml_nbytes(got_pl)));
+        stores[o] = got_st;
+        pools[o] = got_pl;
+      }
+      std::vector<ggml_tensor*> fused_nodes;
+      fused_nodes.insert(fused_nodes.end(), stores.begin(), stores.end());
+      fused_nodes.insert(fused_nodes.end(), pools.begin(), pools.end());
+      std::vector<const ggml_tensor*> cnodes(fused_nodes.begin(), fused_nodes.end());
+      ASSERT_TRUE(kg::CheckQsaOwnersPoolStore(cnodes).has_value());
+      kg::GraphPlan plan;
+      const auto at = registry_->Find(kg::kQsaOwnersPoolStoreName);
+      ASSERT_TRUE(at.has_value());
+      plan.steps.push_back({.operation = registry_->at(*at).operation,
+                            .implementation = kg::kQsaOwnersPoolStoreName,
+                            .nodes = fused_nodes});
+      auto bound = kg::BoundGraph::Bind(*registry_, plan);
+      ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+      ASSERT_TRUE(bound->Run(launch()).has_value());
 
-    for (std::size_t o = 0; o < owners; ++o) {
-      const auto ref_r = Download<std::uint32_t>(ref_raw[o]);
-      const auto got_r = Download<std::uint32_t>(got_raw[o]);
-      EXPECT_EQ(std::memcmp(ref_r.data(), got_r.data(), ref_r.size() * sizeof(std::uint32_t)), 0)
-          << "raw_cache mismatch for owner " << o;
-      const auto ref_b = Download<std::uint16_t>(ref_blk[o]);
-      const auto got_b = Download<std::uint16_t>(got_blk[o]);
-      EXPECT_EQ(std::memcmp(ref_b.data(), got_b.data(), ref_b.size() * sizeof(std::uint16_t)), 0)
-          << "blocks_cache mismatch for owner " << o;
+      for (std::size_t o = 0; o < owners; ++o) {
+        const auto ref_r = Download<std::uint32_t>(ref_raw[o]);
+        const auto got_r = Download<std::uint32_t>(got_raw[o]);
+        EXPECT_EQ(std::memcmp(ref_r.data(), got_r.data(), ref_r.size() * sizeof(std::uint32_t)), 0)
+            << "raw_cache mismatch for owner " << o;
+        const auto ref_b = Download<std::uint16_t>(ref_blk[o]);
+        const auto got_b = Download<std::uint16_t>(got_blk[o]);
+        EXPECT_EQ(std::memcmp(ref_b.data(), got_b.data(), ref_b.size() * sizeof(std::uint16_t)), 0)
+            << "blocks_cache mismatch for owner " << o;
+      }
     }
   }
 }
