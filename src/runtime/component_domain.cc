@@ -52,17 +52,20 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
         layouts[i].max_rows > layouts[i].context || batching[i].max_segments == 0 ||
         batching[i].max_segments > engine::kMaxRequestSlots)
       return Error("setup measurement lacks an actual component row capacity");
-  std::uint64_t verify =
-      (mode.drafters.empty() && mode.history_depth == 0) ? 0 : 1 + mode.history_depth;
+  std::uint64_t drafter_rows = 0;
   for (const auto& draft : mode.drafters) {
     if (draft.stage == 0 || draft.stage >= layouts.size() || draft.max_depth == 0)
       return Error("setup measurement has an invalid drafter stage");
     if (mode.combine == engine::DecodingMode::Drafters::kCascade)
-      verify += draft.max_depth;
+      drafter_rows += draft.max_depth;
     else
-      verify = std::max(verify, std::uint64_t{draft.max_depth} + 1);
-    if (verify > UINT32_MAX) return Error("setup verify rows overflow");
+      drafter_rows = std::max(drafter_rows, std::uint64_t{draft.max_depth});
+    if (drafter_rows > UINT32_MAX - 1) return Error("setup verify rows overflow");
   }
+  const std::uint64_t verify = (mode.drafters.empty() && mode.history_depth == 0)
+                                   ? 0
+                                   : std::max(drafter_rows, std::uint64_t{mode.history_depth}) + 1;
+  if (verify > UINT32_MAX) return Error("setup verify rows overflow");
   const auto has_indexed_attention = [](const model::StateLayoutDerived& state) {
     return std::ranges::any_of(state.items, [](const auto& item) {
       return item.contract.kind == model::StateKind::kIndex ||
@@ -408,19 +411,19 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
     const std::shared_ptr<engine::ExecutionMetadataAllowance>& allowance,
     const std::function<bool(std::uint64_t)>& charge_metadata) {
   const bool composed = model_spec.stages.size() > 1;
-  const bool history = !composed && mode.history_depth != 0;
-  std::uint64_t verify = [&]() -> std::uint64_t {
-    if (composed) return 1;
-    if (history) return 1 + std::uint64_t{mode.history_depth};
-    return 0;
-  }();
+  const bool history = mode.history_depth != 0;
+  std::uint64_t drafter_rows = 0;
   for (const auto& draft : mode.drafters) {
     if (mode.combine == engine::DecodingMode::Drafters::kCascade)
-      verify += draft.max_depth;
+      drafter_rows += draft.max_depth;
     else
-      verify = std::max(verify, std::uint64_t{draft.max_depth} + 1);
-    if (verify > UINT32_MAX) return Error("serving verify row bound overflows");
+      drafter_rows = std::max(drafter_rows, std::uint64_t{draft.max_depth});
+    if (drafter_rows > UINT32_MAX - 1) return Error("serving verify row bound overflows");
   }
+  const std::uint64_t verify = (composed || history)
+                                   ? std::max(drafter_rows, std::uint64_t{mode.history_depth}) + 1
+                                   : 0;
+  if (verify > UINT32_MAX) return Error("serving verify row bound overflows");
   const auto verify_rows = static_cast<std::uint32_t>(verify);
   const bool mode_ok = [&] {
     if (composed) {

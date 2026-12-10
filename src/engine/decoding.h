@@ -187,16 +187,25 @@ struct DecodingMode {
   // The verify's plan is row-invariant (D-092's exact mode): each owner
   // reads what it reads alone.
   bool row_invariant = false;
-  // Speculation with no drafter (kSpeculative, `drafters` empty): proposals
-  // come from DecodingPolicy::history_propose over the unit's own history,
-  // at most this many a verify, which then takes this many rows and the
-  // anchor. Zero is off; drafters and a history depth do not combine.
+  // History-copy speculation (kSpeculative, alone or hybrid alongside
+  // `drafters`): proposals come from DecodingPolicy::history_propose over the
+  // unit's own history, at most this many a verify. Zero is off. In hybrid
+  // mode (!drafters.empty() && history_depth > 0), history-copy acts as a
+  // per-step alternative (wave-level opportunistic preemption on strong
+  // history matches, or fallback when a drafter pauses/drops to depth 0),
+  // never summed into the same verify as drafter proposals.
   std::uint32_t history_depth = 0;
   // When history_depth > 0, gate history-copy draft length per slot using an
   // AdaptiveDraftController (EMA acceptance rate over [0 .. history_depth]).
   bool adaptive_history = true;
-  // A verify's most rows: the anchor and every drafter's depth (a
-  // cascade's), or the deepest's (alternatives'), then history_depth.
+  // Hybrid mode (!drafters.empty() && history_depth > 0): minimum history
+  // proposal length required on every live slot in a wave to opportunistically
+  // preempt the GPU drafter pass and verify history proposals directly.
+  // Zero uses the default: max(drafter_max_rows + 1, 4) (capped to
+  // history_depth when history_depth >= max(drafter_max_rows, 4)).
+  std::uint32_t history_preempt_min = 0;
+  // A verify's most rows: the anchor and the wider of drafter proposals
+  // (summed for cascade, maxed for alternatives) or history_depth.
   std::uint32_t verify_rows() const;
 };
 
@@ -365,6 +374,7 @@ struct DecodeOutcome {
   // given after a wave's shared cap, none was cut at the context's end or
   // by a mask width, and the verify took all its rows (filled ones too).
   bool full = false;
+  bool history_proposed = false;  // proposals came from history_propose (not a drafter)
   std::vector<std::int32_t> tokens{};  // the verdict's
   bool discarded = false;              // the judge refused: the verify undone whole
   // The step's (plain, scored or the verify's) own outputs, its joined
@@ -453,11 +463,15 @@ class DecodingOrchestrator {
   std::uint32_t HistoryDraftDepth(std::uint32_t slot) const;
   void TickHistoryPaused(std::uint32_t slot);
   // Reset a slot's adaptive controllers at a new-conversation boundary
-  // (optionally seeded from a persisted per-(model, drafter_kind) prior).
+  // (optionally seeded from persisted per-(model, drafter_kind) priors; in
+  // hybrid mode, `prior` seeds drafters only so drafter and history priors
+  // never conflate).
   void ResetAdaptive(std::uint32_t slot,
-                     const std::optional<AdaptiveDraftPrior>& prior = std::nullopt);
+                     const std::optional<AdaptiveDraftPrior>& prior = std::nullopt,
+                     const std::optional<AdaptiveDraftPrior>& history_prior = std::nullopt);
   // Seed every slot's adaptive controllers from a loaded prior on startup.
-  void SeedAdaptivePrior(const AdaptiveDraftPrior& prior);
+  void SeedAdaptivePrior(const AdaptiveDraftPrior& prior,
+                         const std::optional<AdaptiveDraftPrior>& history_prior = std::nullopt);
   const execution::VerifyWidthSelector& verify_width() const { return verify_width_; }
   void ObserveVerifyCost(std::uint32_t wave_width, std::uint32_t max_past_positions,
                          std::uint32_t verify_width, double duration_ms);

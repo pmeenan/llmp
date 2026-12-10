@@ -1533,16 +1533,19 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
                               return std::ranges::contains(recipe.multirow_verify_head_dims, head);
                             }))) &&
       !facts.unqualified_verify_components;
-  // History drafts are on wherever their verify is qualified (a capability,
-  // not a family's speed switch): whether a wave speculates is the speed
-  // policy's, by its measured cost at that width against the tokens history
-  // waves commit (execution/adaptive_wave_mode.h).
-  const bool by_default = !has_drafter && qualified_class && facts.container == "gguf";
+  // History drafts are on wherever multi-row verify is qualified (a capability,
+  // not a family's speed switch): with a drafter, multi-row verify is already
+  // proven on the model (hybrid mode); without one, on qualified GGUF models.
+  const bool hybrid_default = has_drafter && s.speculation.value;
+  const bool by_default =
+      hybrid_default || (!has_drafter && qualified_class && facts.container == "gguf");
   s.history_rows = Pick<std::uint32_t>(
       U32(entry.Integer("history_rows")), basis("history_rows"), {}, {}, {}, {},
       by_default ? kDefaultHistoryRows : 0U,
-      by_default ? "a qualified verify without a drafter (GGUF); waves by measured cost"
-                 : "off by default");
+      hybrid_default
+          ? "hybrid history-copy speculation alongside drafter"
+          : (by_default ? "a qualified verify without a drafter (GGUF); waves by measured cost"
+                        : "off by default"));
   if (!has_drafter && s.history_rows.value != 0 && !qualified_class &&
       facts.diagnostic_unqualified_verify) {
     s.history_rows.basis += " (diagnostic: an unqualified verify, for measurement)";
@@ -1556,10 +1559,6 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
             ? std::format(" for head sizes {} (measured: {})", HeadSizes(facts.attention_head_dims),
                           HeadSizes(recipe.multirow_verify_head_dims))
             : std::string()));
-  }
-  if (has_drafter && s.history_rows.value != 0) {
-    s.history_rows = {0U, SettingSource::kDerived, "a drafter speculates"};
-    s.ignored.emplace_back("history_rows (has a drafter)");
   }
   // D-092's exact verify holds where it was proved bit for bit (the
   // recipe's exact_verify_qualified on Gemma 3 4B and Gemma 4 26B-A4B/31B
@@ -1580,9 +1579,9 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
           "store is not",
           arch, facts.container));
     const std::uint32_t verify_rows = [&]() -> std::uint32_t {
-      if (has_drafter) return s.draft_rows.value + 1;
-      if (s.history_rows.value != 0) return s.history_rows.value + 1;
-      return 0U;
+      const std::uint32_t max_draft =
+          std::max(has_drafter ? s.draft_rows.value : 0U, s.history_rows.value);
+      return max_draft != 0 ? max_draft + 1 : 0U;
     }();
     if (verify_rows == 0)
       return Error("exact_verify needs speculation (a drafter or history_rows)");

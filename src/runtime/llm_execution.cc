@@ -224,10 +224,15 @@ Status Llm::Setup() {
   if (settings_.speculation.value && !drafters) {
     return Error(std::format("model {}: speculation is on but its parts have no drafter", name_));
   }
-  // No drafter: history copies alone may speculate (history_rows).
-  history_only_ = parts->mode.kind == en::DecodingMode::Kind::kSpeculative &&
-                  parts->mode.drafters.empty() && parts->mode.history_depth != 0;
+  // History-copy speculation: alone (history_only_) or hybrid alongside drafters.
+  has_history_ = parts->mode.kind == en::DecodingMode::Kind::kSpeculative &&
+                 parts->mode.history_depth != 0;
+  history_only_ = has_history_ && parts->mode.drafters.empty();
   const bool speculate = (drafters && settings_.speculation.value) || history_only_;
+  if (!speculate) {
+    has_history_ = false;
+    history_only_ = false;
+  }
   min_draft_confidence_ =
       std::clamp(static_cast<float>(settings_.min_draft_confidence.value), 0.0f, 1.0f);
   context_margin_ = 0;
@@ -487,10 +492,16 @@ Status Llm::Prewarm() {
     return {};
   }
   const auto& mode = speculative_->mode();
-  if (mode.drafters.empty()) return {};
+  if (mode.drafters.empty() && mode.history_depth == 0) return {};
   const bool adaptive_verify = mode.drafters.size() == 1 && mode.drafters[0].adaptive_verify;
-  const std::uint32_t hi = verify_rows_;
-  const std::uint32_t lo = verify_rows_ >= 3 ? verify_rows_ - 1 : verify_rows_;
+  std::uint32_t drafter_rows = 0;
+  for (const auto& d : mode.drafters) {
+    drafter_rows = mode.combine == en::DecodingMode::Drafters::kCascade
+                       ? drafter_rows + d.max_depth
+                       : std::max(drafter_rows, d.max_depth);
+  }
+  const std::uint32_t hi = mode.drafters.empty() ? verify_rows_ : drafter_rows + 1U;
+  const std::uint32_t lo = hi >= 3 ? hi - 1 : hi;
   const auto add_verify_uniform = [&](bool sampled) {
     if (adaptive_verify) {
       // Order by hit probability across all wave widths first so C=4's compact
@@ -522,6 +533,13 @@ Status Llm::Prewarm() {
           add_bucket(w, *it);
         }
       }
+      if (mode.history_depth != 0 && verify_rows_ > hi) {
+        for (const std::uint32_t w : kWidths) {
+          const bool invariant = mode.row_invariant && (verify_rows_ > 1 || w > 1);
+          add_composed(0, planner::Phase::kVerify, w, verify_rows_, verify_rows_, device_greedy_,
+                       sampled, invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
+        }
+      }
       return;
     }
     for (const std::uint32_t w : kWidths) {
@@ -529,6 +547,11 @@ Status Llm::Prewarm() {
         const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
         add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled, invariant,
                      en::ModelRunner::PrewarmItem::Capture::kFull);
+      }
+      if (mode.history_depth != 0 && verify_rows_ > hi) {
+        const bool invariant = mode.row_invariant && (verify_rows_ > 1 || w > 1);
+        add_composed(0, planner::Phase::kVerify, w, verify_rows_, verify_rows_, device_greedy_,
+                     sampled, invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
       }
     }
   };
@@ -1005,7 +1028,18 @@ std::vector<std::int32_t> Llm::HistoryProposals(Branch& branch,
 bool Llm::SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch, bool need_logits) {
   if (!speculate_) return false;
   if (sampling(branch) && sampled_spec_ == SampledSpeculation::kPlain) return false;
-  if (!history_only_) return true;
+  if (!history_only_) {
+    // Hybrid mode: fund the history index at Prepare time (where the token pool
+    // may grow its grant) so mid-unit HistoryProposals can use it; a refusal
+    // costs only history proposals, never the drafter.
+    if (has_history_ &&
+        !(branch.tool_sampling_ != nullptr && !branch.tool_sampling_->certain().empty())) {
+      if (!FundHistoryIndex(branch, history.size(), /*granted=*/false)) {
+        DropHistoryIndex(branch);
+      }
+    }
+    return true;
+  }
   // A forced span (a tool call's certain tokens) runs plain whatever its history
   // says, so it neither needs nor asks a wave to verify (the wave splits it off).
   if (branch.tool_sampling_ != nullptr && !branch.tool_sampling_->certain().empty()) return false;
@@ -1023,7 +1057,7 @@ bool Llm::SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch, 
 en::DecodingPolicy Llm::Policy() {
   en::DecodingPolicy policy;
   policy.confidence_early_stop = min_draft_confidence_ > 0.0f;
-  if (history_only_) {
+  if (has_history_) {
     policy.history_propose = [this](std::uint32_t slot, std::span<const std::int32_t> history,
                                     std::uint32_t want) -> std::vector<std::int32_t> {
       const auto branch = this->branch(slot);
@@ -1043,6 +1077,9 @@ en::DecodingPolicy Llm::Policy() {
                           std::span<const float> confidences)
       -> std::expected<std::vector<std::int32_t>, std::string> {
     if (drafter >= drafter_specs_.size()) return Error("unknown drafter output mode");
+    // A drafter is handling this slot (any earlier hybrid preemption probe did
+    // not fire), so clear history_given_ before judge classifies the source.
+    history_given_.at(slot) = 0;
     const auto b = this->branch(slot);
     // The drafter's per-row confidences of `rows` proposals, from the step's
     // typed confidence output (none: the drafter has no confidence head).
@@ -1368,10 +1405,13 @@ en::DecodingPolicy Llm::Policy() {
       if (verdict && !branch_depth_ && drafts > 0) {
         const std::size_t accepted_drafts =
             std::min<std::size_t>(verdict->keep > 0 ? verdict->keep - 1 : 0, drafts);
-        BranchDecoding(**branch).ObserveDrafts(execution::ProposalSource::kLearnedDrafter,
-                                               static_cast<std::uint32_t>(drafts),
+        const bool history_step =
+            has_history_ && draft_proposals_.at(slot).empty() && history_given_.at(slot) > 0;
+        const auto source = history_step ? execution::ProposalSource::kHistoryCopy
+                                         : execution::ProposalSource::kLearnedDrafter;
+        BranchDecoding(**branch).ObserveDrafts(source, static_cast<std::uint32_t>(drafts),
                                                static_cast<std::uint32_t>(accepted_drafts));
-        record_calibration(drafts, accepted_drafts);
+        if (!history_step) record_calibration(drafts, accepted_drafts);
       }
       return verdict;
     }
@@ -1451,10 +1491,13 @@ en::DecodingPolicy Llm::Policy() {
     if (const std::size_t drafts = JudgedDrafts(slot, verified.size());
         !branch_depth_ && drafts > 0) {
       const auto accepted = std::min<std::size_t>(accepted_drafts, drafts);
-      BranchDecoding(**branch).ObserveDrafts(execution::ProposalSource::kLearnedDrafter,
-                                             static_cast<std::uint32_t>(drafts),
+      const bool history_step =
+          has_history_ && slot_draft_proposals.empty() && history_given_.at(slot) > 0;
+      const auto source = history_step ? execution::ProposalSource::kHistoryCopy
+                                       : execution::ProposalSource::kLearnedDrafter;
+      BranchDecoding(**branch).ObserveDrafts(source, static_cast<std::uint32_t>(drafts),
                                              static_cast<std::uint32_t>(accepted));
-      record_calibration(drafts, accepted);
+      if (!history_step) record_calibration(drafts, accepted);
     }
     draft_proposals_.at(slot).clear();
     draft_confidences_.at(slot).clear();
@@ -2024,7 +2067,8 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       const en::DecodeOutcome& out = report.outcomes[i];
       const bool draft_refused =
           std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
-      if (out.refusal || draft_refused || units[i].step.left <= out.proposed.size()) {
+      if (out.refusal || draft_refused || out.history_proposed ||
+          units[i].step.left <= out.proposed.size()) {
         uniform = false;
         break;
       }
@@ -3319,7 +3363,8 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       const en::DecodeOutcome& out = report.outcomes[k];
       const bool draft_refused =
           std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
-      if (out.refusal || draft_refused || unit.step.left <= out.proposed.size()) {
+      if (out.refusal || draft_refused || out.history_proposed ||
+          unit.step.left <= out.proposed.size()) {
         uniform = false;
         break;
       }

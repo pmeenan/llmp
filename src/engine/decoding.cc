@@ -71,7 +71,7 @@ std::uint32_t DecodingMode::verify_rows() const {
   for (const DrafterSpec& d : drafters) {
     rows = combine == Drafters::kCascade ? rows + d.max_depth : std::max(rows, d.max_depth);
   }
-  return rows + history_depth + 1;
+  return std::max(rows, history_depth) + 1;
 }
 
 // --------------------------------------------------------------- the choice
@@ -108,6 +108,25 @@ void DrafterChoice::Observe(std::size_t drafter, std::uint32_t committed) {
   if (best != preferred_ && worth(best) > 1.03 * worth(preferred_)) preferred_ = best;
 }
 
+namespace {
+
+std::uint32_t EffectiveHistoryPreemptMin(const DecodingMode& mode) {
+  if (mode.history_preempt_min != 0U) return mode.history_preempt_min;
+  const bool cascade = mode.combine == DecodingMode::Drafters::kCascade;
+  std::uint32_t drafter_max_rows = 0;
+  for (const DrafterSpec& d : mode.drafters) {
+    drafter_max_rows =
+        cascade ? drafter_max_rows + d.max_depth : std::max(drafter_max_rows, d.max_depth);
+  }
+  std::uint32_t min_len = std::max<std::uint32_t>(drafter_max_rows + 1U, 4U);
+  if (mode.history_depth >= drafter_max_rows && mode.history_depth >= 4U) {
+    min_len = std::min(min_len, mode.history_depth);
+  }
+  return min_len;
+}
+
+}  // namespace
+
 // ------------------------------------------------------------- orchestrator
 
 DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveComposer& composer,
@@ -124,6 +143,9 @@ DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveCompos
   std::vector<double> costs;
   costs.reserve(mode_.drafters.size());
   for (const DrafterSpec& d : mode_.drafters) costs.push_back(d.unit_cost);
+  const bool hybrid_history = !mode_.drafters.empty() && mode_.history_depth != 0U;
+  const std::uint32_t hybrid_preempt =
+      hybrid_history ? std::min(mode_.history_depth, EffectiveHistoryPreemptMin(mode_)) : 0U;
   for (std::uint32_t slot = 0; slot < slots; ++slot) {
     for (const DrafterSpec& d : mode_.drafters) {
       adaptive_.emplace_back((d.adaptive || d.adaptive_verify) ? d.max_depth : 1, d.depth_cost);
@@ -136,7 +158,11 @@ DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveCompos
     ema_history_.emplace_back(AdaptiveDraftConfig{
         .max_depth = mode_.adaptive_history ? mode_.history_depth : 0U,
         .min_depth = 0U,
-        .initial_depth = mode_.adaptive_history ? std::min(mode_.history_depth, 4U) : 0U,
+        .initial_depth = mode_.adaptive_history
+                             ? (hybrid_history ? mode_.history_depth
+                                               : std::min(mode_.history_depth, 4U))
+                             : 0U,
+        .probe_depth = hybrid_history ? std::max<std::uint32_t>(2U, hybrid_preempt) : 2U,
     });
     choice_.emplace_back(costs);
   }
@@ -170,8 +196,6 @@ std::expected<DecodingOrchestrator, std::string> DecodingOrchestrator::Make(
   }
   if (mode.drafters.empty() && mode.history_depth == 0)
     return Error("speculation needs a drafter or a history depth");
-  if (mode.history_depth != 0 && !mode.drafters.empty())
-    return Error("a history depth does not combine with drafters");
   if (mode.history_depth != 0 && !policy.history_propose)
     return Error("a history depth needs a history proposer");
   if (!policy.judge || (!mode.drafters.empty() && !policy.propose))
@@ -344,8 +368,9 @@ void DecodingOrchestrator::TickHistoryPaused(std::uint32_t slot) {
   }
 }
 
-void DecodingOrchestrator::ResetAdaptive(std::uint32_t slot,
-                                         const std::optional<AdaptiveDraftPrior>& prior) {
+void DecodingOrchestrator::ResetAdaptive(
+    std::uint32_t slot, const std::optional<AdaptiveDraftPrior>& prior,
+    const std::optional<AdaptiveDraftPrior>& history_prior) {
   for (std::size_t d = 0; d < mode_.drafters.size(); ++d) {
     if (mode_.drafters[d].adaptive_verify) {
       adaptive_.at(At(slot, d)) =
@@ -359,17 +384,24 @@ void DecodingOrchestrator::ResetAdaptive(std::uint32_t slot,
   }
   verify_width_.ResetProbeState();
   if (slot < ema_history_.size()) {
-    if (prior) {
-      ema_history_[slot].SeedFromPrior(*prior);
+    const std::optional<AdaptiveDraftPrior>& hp =
+        history_prior ? history_prior : (mode_.drafters.empty() ? prior : std::nullopt);
+    if (hp) {
+      ema_history_[slot].SeedFromPrior(*hp);
     } else {
       ema_history_[slot].Reset();
     }
   }
 }
 
-void DecodingOrchestrator::SeedAdaptivePrior(const AdaptiveDraftPrior& prior) {
+void DecodingOrchestrator::SeedAdaptivePrior(
+    const AdaptiveDraftPrior& prior, const std::optional<AdaptiveDraftPrior>& history_prior) {
   for (auto& ctrl : ema_draft_) ctrl.SeedFromPrior(prior);
-  for (auto& ctrl : ema_history_) ctrl.SeedFromPrior(prior);
+  if (history_prior) {
+    for (auto& ctrl : ema_history_) ctrl.SeedFromPrior(*history_prior);
+  } else if (mode_.drafters.empty()) {
+    for (auto& ctrl : ema_history_) ctrl.SeedFromPrior(prior);
+  }
 }
 
 void DecodingOrchestrator::ObserveVerifyCost(std::uint32_t wave_width,
@@ -711,6 +743,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     std::optional<std::uint32_t> full_depth;  // checked before any replay unit begins
     bool full_cut = false;                    // full_depth was cut at the context's end
     bool history_paused = false;              // adaptive_history paused at gamma=0
+    bool history_used = false;                // this unit's proposals came from history_propose
     std::optional<std::size_t> alternative;   // the drafter chosen
     // The history through the proposals so far, copied once a unit, for
     // stages whose steps read it (ModelRunner::ReadsHistory); else empty.
@@ -826,7 +859,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       proposals += u.depth[d];
     }
     if (u.live && any_history) {
-      u.history.reserve(w.history.size() + proposals);
+      u.history.reserve(w.history.size() + std::max(proposals, mode_.history_depth));
       u.history.assign(w.history.begin(), w.history.end());
     }
   }
@@ -885,9 +918,20 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       if (units[i].live) policy_.history_probe(work[i].slot, work[i].history);
   }
 
-  // History proposals (no drafter, or beyond the drafters' rows): what the
-  // unit's own history says follows it, within the verify's rows.
-  if (mode_.history_depth != 0 && policy_.history_propose) {
+  // History proposals:
+  // - Drafterless mode (drafters == 0): history_propose supplies proposals for
+  //   every live slot directly.
+  // - Hybrid mode (drafters > 0 && history_depth > 0): history-copy acts as a
+  //   per-step alternative via (1) wave-level opportunistic preemption when ALL
+  //   live slots have a strong history match (>= effective_preempt_min), which
+  //   skips the GPU drafter pass completely, and (2) per-slot fallback when
+  //   the drafter's adaptive controller drops/pauses to depth == 0.
+  const bool hybrid_history =
+      drafters > 0 && mode_.history_depth != 0 && static_cast<bool>(policy_.history_propose);
+  std::vector<std::optional<std::vector<std::int32_t>>> history_cache;
+  std::vector<std::uint32_t> history_want_cache;
+  bool wave_preempted = false;
+  if (drafters == 0 && mode_.history_depth != 0 && policy_.history_propose) {
     for (std::size_t i = 0; i < work.size(); ++i) {
       Unit& u = units[i];
       if (!u.live) continue;
@@ -908,8 +952,63 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           static_cast<std::uint32_t>(std::min<std::uint64_t>(limit, room - 1 - used));
       auto given = policy_.history_propose(w.slot, w.history, want);
       const auto take = static_cast<std::ptrdiff_t>(std::min<std::size_t>(given.size(), want));
+      if (take > 0) u.history_used = true;
       u.proposed.insert(u.proposed.end(), given.begin(), given.begin() + take);
       if (any_history) u.history.insert(u.history.end(), given.begin(), given.begin() + take);
+    }
+  } else if (hybrid_history) {
+    history_cache.resize(work.size());
+    history_want_cache.assign(work.size(), 0U);
+    const std::uint32_t effective_preempt_min = EffectiveHistoryPreemptMin(mode_);
+    bool any_live = false;
+    bool all_can_preempt = true;
+    for (std::size_t i = 0; i < work.size(); ++i) {
+      Unit& u = units[i];
+      if (!u.live) continue;
+      any_live = true;
+      const DecodeWork& w = work[i];
+      const auto room =
+          std::min<std::uint64_t>({w.left, target_context - u.positions, mode_.verify_rows()});
+      const std::uint32_t limit =
+          mode_.adaptive_history ? ema_history_.at(w.slot).Choose() : mode_.history_depth;
+      if (mode_.adaptive_history && limit == 0U) {
+        u.history_paused = true;
+      }
+      const std::uint32_t want =
+          room > 1U ? static_cast<std::uint32_t>(std::min<std::uint64_t>(limit, room - 1U)) : 0U;
+      history_want_cache[i] = want;
+      if (want < effective_preempt_min) {
+        all_can_preempt = false;
+      }
+    }
+    if (any_live && all_can_preempt) {
+      wave_preempted = true;
+      for (std::size_t i = 0; i < work.size(); ++i) {
+        if (!units[i].live) continue;
+        auto given =
+            policy_.history_propose(work[i].slot, work[i].history, history_want_cache[i]);
+        const std::size_t avail = std::min<std::size_t>(given.size(), history_want_cache[i]);
+        history_cache[i] = std::move(given);
+        if (avail < effective_preempt_min) {
+          wave_preempted = false;
+          break;
+        }
+      }
+    }
+    if (wave_preempted) {
+      for (std::size_t i = 0; i < work.size(); ++i) {
+        Unit& u = units[i];
+        if (!u.live) continue;
+        u.history_used = true;
+        u.depth.assign(drafters, 0U);
+        u.ema_paused.assign(drafters, false);
+        u.alternative.reset();
+        const auto& given = *history_cache[i];
+        const auto take =
+            static_cast<std::ptrdiff_t>(std::min<std::size_t>(given.size(), history_want_cache[i]));
+        u.proposed.insert(u.proposed.end(), given.begin(), given.begin() + take);
+        if (any_history) u.history.insert(u.history.end(), given.begin(), given.begin() + take);
+      }
     }
   }
 
@@ -923,7 +1022,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   std::vector<const execution::AcceptanceProfile*> verify_width_profiles;
   std::uint32_t verify_width_max_past = 0;
   std::optional<execution::VerifyWidthSelector::Selection> verify_width_sel;
-  if (drafters == 1 && mode_.drafters[0].adaptive_verify) {
+  if (!wave_preempted && drafters == 1 && mode_.drafters[0].adaptive_verify) {
     std::uint32_t max_allowed = 0;
     for (std::size_t i = 0; i < work.size(); ++i) {
       const Unit& u = units[i];
@@ -945,6 +1044,44 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           units[i].depth[0] = 0U;
           units[i].full_cut = true;
         }
+      }
+    }
+  }
+
+  // Hybrid fallback on drafter drop: if any live slot's drafter(s) yielded
+  // depth == 0 (paused by ema_draft_ or dropped by VerifyWidthSelector), let
+  // history-copy supply proposals for that slot if a match exists.
+  if (hybrid_history && !wave_preempted) {
+    for (std::size_t i = 0; i < work.size(); ++i) {
+      Unit& u = units[i];
+      if (!u.live) continue;
+      if (std::ranges::any_of(u.depth, [](std::uint32_t d) { return d > 0U; })) continue;
+      const DecodeWork& w = work[i];
+      const auto room =
+          std::min<std::uint64_t>({w.left, target_context - u.positions, mode_.verify_rows()});
+      if (room <= 1U) continue;
+      std::uint32_t limit = mode_.history_depth;
+      if (mode_.adaptive_history) {
+        limit = ema_history_.at(w.slot).Choose();
+        if (limit == 0U) {
+          u.history_paused = true;
+          continue;
+        }
+      }
+      const auto want = static_cast<std::uint32_t>(std::min<std::uint64_t>(limit, room - 1U));
+      if (want == 0U) continue;
+      std::vector<std::int32_t> given;
+      if (history_cache[i] && history_want_cache[i] >= want) {
+        given = std::move(*history_cache[i]);
+      } else {
+        given = policy_.history_propose(w.slot, w.history, want);
+      }
+      const auto take = static_cast<std::ptrdiff_t>(std::min<std::size_t>(given.size(), want));
+      if (take > 0) {
+        u.history_used = true;
+        u.alternative.reset();
+        u.proposed.insert(u.proposed.end(), given.begin(), given.begin() + take);
+        if (any_history) u.history.insert(u.history.end(), given.begin(), given.begin() + take);
       }
     }
   }
@@ -1449,6 +1586,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                 u.proposed.begin() + static_cast<std::ptrdiff_t>(count));
     report.outcomes[i].proposed.assign(u.proposed.begin(),
                                        u.proposed.begin() + static_cast<std::ptrdiff_t>(count));
+    report.outcomes[i].history_proposed = u.history_used && count > 0;
     if (work[i].fill_verify && work[i].greedy && drafters == 0 && live_units > 1 &&
         !target_history) {
       // Up to 8,192 past positions, to the verify rows (one width, so one
@@ -1612,7 +1750,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     if (mode_.history_depth != 0 && mode_.adaptive_history) {
       if (u.history_paused) {
         ema_history_.at(slot).TickPaused();
-      } else if (!out.proposed.empty()) {
+      } else if (u.history_used && !out.proposed.empty()) {
         const auto proposed = static_cast<std::uint32_t>(out.proposed.size());
         const auto accepted_hist = std::min<std::uint32_t>(accepted, proposed);
         const bool hist_complete =
@@ -1632,7 +1770,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
       if (out.refusal || draft_refused) continue;
       ++verified_units;
-      const auto verified_drafts = static_cast<std::uint32_t>(out.proposed.size());
+      const auto verified_drafts =
+          units[i].history_used ? 0U : static_cast<std::uint32_t>(out.proposed.size());
       const std::uint32_t judged_drafts =
           std::min<std::uint32_t>(verified_drafts, work[i].left > 0 ? work[i].left - 1 : 0);
       const std::uint32_t accepted_drafts =

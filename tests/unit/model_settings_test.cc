@@ -708,13 +708,27 @@ TEST(ModelSettings, HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter) {
         << arch;
     EXPECT_THAT(refused.error(), HasSubstr(arch));
   }
-  // With a drafter the key does not apply: ignored with a warning, never a second mode.
+  // With a drafter, multi-row verify is already proven on the model: history_rows
+  // defaults to 7 (hybrid mode) and honors explicit overrides (including 0 to disable).
   auto with_drafter = Model("generic", true);
-  with_drafter.overrides["history_rows"] = std::int64_t{7};
-  const auto ignored = ResolveSettings(with_drafter, Facts("deepseek4", "dflash"), nullptr, false);
-  ASSERT_TRUE(ignored) << ignored.error();
-  EXPECT_EQ(ignored->history_rows.value, 0U);
-  EXPECT_THAT(ignored->ignored, ::testing::Contains("history_rows (has a drafter)"));
+  const auto hybrid_default =
+      ResolveSettings(with_drafter, Facts("deepseek4", "dflash"), nullptr, false);
+  ASSERT_TRUE(hybrid_default) << hybrid_default.error();
+  EXPECT_EQ(hybrid_default->history_rows.value, 7U);
+  EXPECT_NE(hybrid_default->history_rows.source, SettingSource::kOverride);
+  EXPECT_THAT(hybrid_default->ignored,
+              ::testing::Not(::testing::Contains("history_rows (has a drafter)")));
+  with_drafter.overrides["history_rows"] = std::int64_t{5};
+  const auto hybrid_custom =
+      ResolveSettings(with_drafter, Facts("deepseek4", "dflash"), nullptr, false);
+  ASSERT_TRUE(hybrid_custom) << hybrid_custom.error();
+  EXPECT_EQ(hybrid_custom->history_rows.value, 5U);
+  EXPECT_EQ(hybrid_custom->history_rows.source, SettingSource::kOverride);
+  with_drafter.overrides["history_rows"] = std::int64_t{0};
+  const auto hybrid_off =
+      ResolveSettings(with_drafter, Facts("deepseek4", "dflash"), nullptr, false);
+  ASSERT_TRUE(hybrid_off) << hybrid_off.error();
+  EXPECT_EQ(hybrid_off->history_rows.value, 0U);
 }
 
 // The Gemmas' multi-row verify is qualified on quality against llama.cpp

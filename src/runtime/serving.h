@@ -2340,6 +2340,7 @@ class Llm : public Served {
   std::uint32_t speculative_wave_width_ = 0;  // RunSpeculative's units, for the record
   std::uint64_t speculative_waves_ = 0;       // RunSpeculative's serial, for the record
   float min_draft_confidence_ = 0.0f;
+  bool has_history_ = false;   // history-copy speculation enabled (drafterless or hybrid)
   bool history_only_ = false;  // drafterless speculation from history copies
   // Per slot, for the wave in hand: its unit verifies its anchor alone (it was
   // promoted into a verify wave without a proposal), whatever its history says,

@@ -1365,16 +1365,27 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     if (!serving_policy) return Error(serving_policy.error());
     if (selector_head && !serving_policy->device_tokens())
       return Error("a candidate selector's walk needs its device tokens");
-    // A verify's rows: the anchor and every draft.
-    // Without a drafter, history copies may speculate (history_rows).
-    const std::uint32_t history_rows =
-        drafter_id.empty() && !speculate ? settings.history_rows.value : 0U;
+    // A verify's rows: the anchor and the wider of drafter or history proposals
+    // (hybrid mode runs one or the other per step, never summed in one verify).
+    std::uint32_t history_rows =
+        (speculate || drafter_id.empty()) ? settings.history_rows.value : 0U;
+    if (speculate && history_rows != 0 && settings.history_rows.source != SettingSource::kOverride) {
+      std::uint32_t max_verify = UINT32_MAX;
+      for (const auto& layout : hold->layouts) {
+        max_verify = std::min(max_verify, layout.max_rows);
+        const auto subs = model::SubSegmentRows(layout);
+        if (!subs.empty()) max_verify = std::min(max_verify, subs.front());
+      }
+      if (max_verify <= 1U) {
+        history_rows = 0U;
+      } else if (history_rows + 1U > max_verify) {
+        history_rows = max_verify - 1U;
+      }
+    }
     std::uint32_t verify_rows = 0;
     const double non_mtp_cost = draft != nullptr ? draft->default_depth_cost : 1.16;
-    if (speculate) {
-      verify_rows = depth + 1;
-    } else if (history_rows != 0) {
-      verify_rows = history_rows + 1;
+    if (speculate || history_rows != 0) {
+      verify_rows = std::max(speculate ? depth : 0U, history_rows) + 1;
     }
     if ((speculate || history_rows != 0) &&
         std::ranges::any_of(hold->layouts, [verify_rows](const auto& layout) {
@@ -1420,7 +1431,9 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                   .head_ids = hold->draft_head_ids,
                   .head_rows = hold->draft_head_rows}},
               .combine = engine::DecodingMode::Drafters::kCascade,
-              .row_invariant = settings.exact_verify.value};
+              .row_invariant = settings.exact_verify.value,
+              .history_depth = history_rows,
+              .adaptive_history = true};
     else if (history_rows != 0)
       mode = {.kind = engine::DecodingMode::Kind::kSpeculative,
               .drafters = {},

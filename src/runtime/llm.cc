@@ -148,7 +148,7 @@ void Llm::ReleaseTokens(std::vector<std::int32_t>& tokens, MemoryCharge& charge)
 }
 
 bool Llm::FundHistoryIndex(Branch& branch, std::size_t tokens, bool granted) {
-  if (!history_only_ || !speculate_) return false;
+  if (!has_history_ || !speculate_) return false;
   const std::uint64_t need = execution::HistoryIndex::BytesFor(tokens);
   MemoryCharge& charge = branch.history_index_charge_;
   if (need <= charge.bytes()) return true;

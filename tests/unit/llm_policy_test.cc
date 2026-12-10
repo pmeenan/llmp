@@ -362,6 +362,29 @@ TEST(ComponentSetupTest, TheHistoryVerifyFrontierIsMeasuredAndAbsentWithoutIt) {
   EXPECT_EQ(*base, *none);
   EXPECT_TRUE(std::ranges::none_of(
       *base, [](const auto& shape) { return shape.phase == pl::Phase::kVerify; }));
+  // Hybrid mode: verify_rows is max(drafter_depth, history_depth) + 1, not their sum.
+  {
+    std::array<md::StateLayoutDerived, 2> hybrid_layouts{};
+    for (auto& state : hybrid_layouts) {
+      state.context = 512;
+      state.max_rows = 8;
+    }
+    std::array hybrid_batching{Source().batching, Source().batching};
+    const en::DecodingMode hybrid{
+        .kind = en::DecodingMode::Kind::kSpeculative,
+        .drafters = {en::DrafterSpec{.stage = 1, .max_depth = 3}},
+        .combine = en::DecodingMode::Drafters::kCascade,
+        .row_invariant = false,
+        .history_depth = 7};
+    EXPECT_EQ(hybrid.verify_rows(), 8U);
+    const auto hybrid_shapes = rt::ComponentSetupShapes(hybrid_layouts, hybrid_batching, 4, 256,
+                                                        hybrid, nullptr, {}, true);
+    ASSERT_TRUE(hybrid_shapes) << hybrid_shapes.error();
+    EXPECT_TRUE(std::ranges::any_of(*hybrid_shapes, [](const auto& shape) {
+      return shape.stage == 0 && shape.phase == pl::Phase::kVerify && shape.segments.size() == 4 &&
+             shape.segments.front().rows == 8 && shape.segments.front().outputs == 8;
+    }));
+  }
   // A verify wider than the target's rows is refused.
   layouts[0].max_rows = 3;
   EXPECT_FALSE(rt::ComponentSetupShapes(layouts, batching, 4, 256, history));
