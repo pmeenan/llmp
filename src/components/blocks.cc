@@ -466,9 +466,17 @@ constexpr std::array kHeadParams{
               .least = 0,
               .most = 1 << 24,
               .fallback = 0.0},
-    // Confidence projection of pre-norm hidden states and Markov token embeddings;
-    // requires markov.
+    // Confidence projection of hidden states (optionally concatenated with
+    // Markov token embeddings when markov is enabled and conf_proj has width +
+    // markov_rank inputs).
     ParamSpec{.name = "confidence",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
+    // Optional scalar bias on conf_proj (role conf_proj_bias [1]).
+    ParamSpec{.name = "confidence_bias",
               .type = ParamType::kBool,
               .required = false,
               .least = 0,
@@ -512,6 +520,7 @@ enum : std::uint16_t {
   kMarkovW1,
   kMarkovW2,
   kConfProj,
+  kConfProjBias,
   kSelectorHidden,
   kSelectorPrev,
   kSelectorNext,
@@ -530,6 +539,7 @@ constexpr std::array kHeadRoles{
     WeightRole{.name = "markov_w1"},
     WeightRole{.name = "markov_w2"},
     WeightRole{.name = "conf_proj"},
+    WeightRole{.name = "conf_proj_bias", .encodings = kNormEncodings, .f32_read = true},
     WeightRole{.name = "selector_hidden"},
     WeightRole{.name = "selector_prev", .import_transform = {.row_table = true}},
     WeightRole{.name = "selector_next", .import_transform = {.row_table = true}},
@@ -568,19 +578,19 @@ std::expected<std::vector<RoleShape>, std::string> HeadShapes(const Instance& in
   }
   if (in.params.Flag("selected")) out.push_back(Role(kHeadIds, {1, 0}));
   if (in.params.Flag("markov")) {
-    if (in.params.Flag("gather") || in.params.Flag("selected") || in.params.Int("rows") != 0 ||
-        in.stage.softcap.has_value()) {
-      return std::unexpected(
-          "a Markov head reads every row and its full vocabulary, unselected and uncapped");
+    if (in.params.Flag("selected") || in.params.Int("rows") != 0) {
+      return std::unexpected("a Markov head requires the full, unselected vocabulary");
     }
     out.push_back(Role(kMarkovW1, {0, 0}));
     out.push_back(Role(kMarkovW2, {0, 0}));
   }
   if (in.params.Flag("confidence")) {
-    if (!in.params.Flag("markov")) {
-      return std::unexpected("a confidence head requires a Markov block head");
-    }
     out.push_back(Role(kConfProj, {0, 1}));
+    if (in.params.Flag("confidence_bias")) {
+      out.push_back(Role(kConfProjBias, {1}));
+    }
+  } else if (in.params.Flag("confidence_bias")) {
+    return std::unexpected("confidence_bias requires confidence");
   }
   if (in.params.Int("selector_top_k") != 0) {
     if (in.params.Flag("markov") || in.params.Flag("markov_rnn") || in.params.Flag("selected") ||
@@ -686,44 +696,96 @@ struct MarkovOut {
   ir::TensorId confidence{};
 };
 
-// The Markov head's bias of each segment's rows (in their order): row i's
-// logits plus w2 · w1[prev], prev the segment's first token, then the
-// previous row's highest biased logit. When confidence is enabled, computes
-// sigmoid(conf_proj · [h_i; w1[prev]]) per row into features.
+// The Markov head's bias of each segment's output rows (in their order):
+// column i's logits plus w2 · w1[prev], prev seeded from the segment's first
+// token (anchor), then the previous column's highest biased logit. Works with
+// both gather=false (every row is an output) and gather=true (anchor row is
+// skipped, outputs are rows 1..seg.rows-1). When confidence is enabled,
+// computes sigmoid(conf_proj · [h_i; w1[prev]] + bias) (or conf_proj · h_i +
+// bias when conf_proj has width inputs).
 std::expected<MarkovOut, std::string> Markov(Fragment& f, ir::TensorId logits, ir::TensorId rows) {
   ir::Builder& b = f.b;
+  const bool gather = f.instance.params.Flag("gather");
   const ir::TensorDesc ld = Desc(b, logits);
+  const std::uint64_t outputs = ld.ne(1);
   const format::Shape column = Shape({ld.ne(0), 1});
   const bool conf = f.instance.params.Flag("confidence");
+  const bool conf_bias = f.instance.params.Flag("confidence_bias");
+  bool conf_with_markov = false;
   ir::TensorId conf_inp{};
+  ir::TensorId conf_b{};
   ir::TensorDesc cd{};
   format::Shape conf_col{};
   if (conf) {
     const ir::TensorDesc cpd = Desc(b, f.Weight(kConfProj));
     const ir::TensorDesc w1d = Desc(b, f.Weight(kMarkovW1));
-    if (cpd.ne(0) != f.instance.stage.width + w1d.ne(0) || cpd.ne(1) != 1) {
-      return std::unexpected("conf_proj width must equal stage width plus Markov rank");
+    if (cpd.ne(1) != 1 ||
+        (cpd.ne(0) != f.instance.stage.width + w1d.ne(0) && cpd.ne(0) != f.instance.stage.width)) {
+      return std::unexpected(
+          "conf_proj width must equal stage width or stage width plus Markov rank");
     }
-    conf_inp = f.carry.valid() ? f.carry : rows;
+    conf_with_markov = cpd.ne(0) == f.instance.stage.width + w1d.ne(0);
+    if (f.carry.valid()) {
+      conf_inp = gather && !f.narrowed ? b.GetRows(f.carry, f.step.OutputRows()) : f.carry;
+    } else {
+      conf_inp = rows;
+    }
     cd = Desc(b, conf_inp);
-    if (cd.ne(0) != f.instance.stage.width || cd.ne(1) != f.step.rows()) {
-      return std::unexpected("conf_inp shape must match stage width and step rows");
+    if (cd.ne(0) != f.instance.stage.width || cd.ne(1) != outputs) {
+      return std::unexpected("conf_inp shape must match stage width and step outputs");
     }
     conf_col = Shape({cd.ne(0), 1});
+    if (conf_bias) conf_b = NormScale(b, f.Weight(kConfProjBias));
   }
+  struct ActiveSeg {
+    std::size_t seg_idx = 0;
+    std::uint32_t first_row = 0;
+    std::uint32_t steps = 0;
+    std::uint64_t col0 = 0;
+  };
+  std::vector<ActiveSeg> active;
+  std::uint64_t col_cursor = 0;
   const auto segs = f.step.segments();
-  const bool uniform =
-      segs.size() > 1 && segs[0].rows > 0 &&
-      std::ranges::all_of(segs, [&](const SegmentRows& s) { return s.rows == segs[0].rows; });
+  for (std::size_t s = 0; s < segs.size(); ++s) {
+    const SegmentRows& seg = segs[s];
+    const std::uint32_t steps = gather ? seg.outputs : seg.rows;
+    if (steps == 0) continue;
+    if (gather && seg.outputs >= seg.rows) {
+      return std::unexpected("a gathered Markov head's outputs must follow their block's anchor");
+    }
+    active.push_back(ActiveSeg{
+        .seg_idx = s, .first_row = seg.first_row, .steps = steps, .col0 = col_cursor});
+    col_cursor += steps;
+  }
+  if (col_cursor != outputs || active.empty()) {
+    return std::unexpected("a Markov head's outputs do not match its segments");
+  }
+  const auto apply_softcap = [&](ir::TensorId t) {
+    if (!f.instance.stage.softcap.has_value()) return t;
+    const float cap = F32(*f.instance.stage.softcap);
+    t = b.Scale(t, 1.0F / cap);
+    t = b.Unary(t, ir::UnaryFn::kTanh);
+    return b.Scale(t, cap);
+  };
+  const auto apply_conf = [&](ir::TensorId h_i, ir::TensorId row) {
+    const ir::TensorId feat = conf_with_markov ? b.Concat(h_i, row, 0) : h_i;
+    ir::TensorId c = b.MatMul(f.Weight(kConfProj), feat);
+    if (conf_bias) c = b.Add(c, conf_b);
+    return b.Unary(c, ir::UnaryFn::kSigmoid);
+  };
+  const bool uniform = active.size() > 1 &&
+                       std::ranges::all_of(active, [&](const ActiveSeg& a) {
+                         return a.steps == active[0].steps;
+                       });
   if (uniform) {
     // Batch each Markov step across all active segments so kMarkovW2 is read
     // once per draft position instead of once per (segment, position).
-    const std::uint64_t s_count = segs.size();
-    const std::uint32_t steps = segs[0].rows;
+    const std::uint64_t s_count = active.size();
+    const std::uint32_t steps = active[0].steps;
     ir::TensorId prev{};
-    for (std::uint64_t si = 0; si < s_count; ++si) {
+    for (const ActiveSeg& a : active) {
       const ir::TensorId p =
-          b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4}, std::uint64_t{segs[si].first_row} * 4);
+          b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4}, std::uint64_t{a.first_row} * 4);
       prev = prev.valid() ? b.Concat(prev, p, 0) : p;
     }
     std::vector<ir::TensorId> step_cols;
@@ -732,25 +794,24 @@ std::expected<MarkovOut, std::string> Markov(Fragment& f, ir::TensorId logits, i
     if (conf) step_confs.reserve(steps);
     for (std::uint32_t i = 0; i < steps; ++i) {
       ir::TensorId base_i{};
-      for (std::uint64_t si = 0; si < s_count; ++si) {
+      for (const ActiveSeg& a : active) {
         const ir::TensorId c = b.View(logits, column, ViewStrides(ld.nb[0], ld.nb[1], 0, column),
-                                      (std::uint64_t{segs[si].first_row} + i) * ld.nb[1]);
+                                      (a.col0 + i) * ld.nb[1]);
         base_i = base_i.valid() ? b.Concat(base_i, c, 1) : c;
       }
       const ir::TensorId row = b.GetRows(f.Weight(kMarkovW1), prev);
       const ir::TensorId bias = b.MatMul(f.Weight(kMarkovW2), row);
-      const ir::TensorId col = b.Add(base_i, bias);
+      const ir::TensorId col = apply_softcap(b.Add(base_i, bias));
       step_cols.push_back(col);
       if (conf) {
         ir::TensorId h_i{};
-        for (std::uint64_t si = 0; si < s_count; ++si) {
+        for (const ActiveSeg& a : active) {
           const ir::TensorId h =
               b.View(conf_inp, conf_col, ViewStrides(cd.nb[0], cd.nb[1], 0, conf_col),
-                     (std::uint64_t{segs[si].first_row} + i) * cd.nb[1]);
+                     (a.col0 + i) * cd.nb[1]);
           h_i = h_i.valid() ? b.Concat(h_i, h, 1) : h;
         }
-        const ir::TensorId feat = b.Concat(h_i, row, 0);
-        step_confs.push_back(b.Unary(b.MatMul(f.Weight(kConfProj), feat), ir::UnaryFn::kSigmoid));
+        step_confs.push_back(apply_conf(h_i, row));
       }
       if (i + 1 < steps) prev = b.Argmax(col);
     }
@@ -775,29 +836,26 @@ std::expected<MarkovOut, std::string> Markov(Fragment& f, ir::TensorId logits, i
   }
   ir::TensorId joined{};
   ir::TensorId joined_conf{};
-  for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
-    const SegmentRows& seg = f.step.segments()[s];
-    b.SetOwner(static_cast<std::uint8_t>(s));
+  for (const ActiveSeg& a : active) {
+    b.SetOwner(static_cast<std::uint8_t>(a.seg_idx));
     ir::TensorId prev =
-        b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4}, std::uint64_t{seg.first_row} * 4);
+        b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4}, std::uint64_t{a.first_row} * 4);
     ir::TensorId col{};
     ir::TensorId biased{};
     ir::TensorId seg_conf{};
-    for (std::uint32_t i = 0; i < seg.rows; ++i) {
+    for (std::uint32_t i = 0; i < a.steps; ++i) {
       const ir::TensorId base = b.View(logits, column, ViewStrides(ld.nb[0], ld.nb[1], 0, column),
-                                       (std::uint64_t{seg.first_row} + i) * ld.nb[1]);
+                                       (a.col0 + i) * ld.nb[1]);
       if (i > 0) prev = b.Argmax(col);
       const ir::TensorId row = b.GetRows(f.Weight(kMarkovW1), prev);
       const ir::TensorId bias = b.MatMul(f.Weight(kMarkovW2), row);
-      col = b.Add(base, bias);
+      col = apply_softcap(b.Add(base, bias));
       biased = biased.valid() ? b.Concat(biased, col, 1) : col;
       if (conf) {
         const ir::TensorId h_i =
             b.View(conf_inp, conf_col, ViewStrides(cd.nb[0], cd.nb[1], 0, conf_col),
-                   (std::uint64_t{seg.first_row} + i) * cd.nb[1]);
-        const ir::TensorId feat = b.Concat(h_i, row, 0);
-        const ir::TensorId c_i =
-            b.Unary(b.MatMul(f.Weight(kConfProj), feat), ir::UnaryFn::kSigmoid);
+                   (a.col0 + i) * cd.nb[1]);
+        const ir::TensorId c_i = apply_conf(h_i, row);
         seg_conf = seg_conf.valid() ? b.Concat(seg_conf, c_i, 1) : c_i;
       }
     }
@@ -1083,12 +1141,22 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
     logits = b.Cont(b.View(logits, shape, ViewStrides(ld.nb[0], ld.nb[1], 0, shape), 0));
   }
   if (scale != 1.0F) logits = b.Scale(logits, scale);
-  if (f.instance.stage.softcap.has_value()) {
+  const auto apply_softcap = [&](ir::TensorId t) {
+    if (!f.instance.stage.softcap.has_value()) return t;
     const float cap = F32(*f.instance.stage.softcap);
-    logits = b.Scale(logits, 1.0F / cap);
-    logits = b.Unary(logits, ir::UnaryFn::kTanh);
-    logits = b.Scale(logits, cap);
+    t = b.Scale(t, 1.0F / cap);
+    t = b.Unary(t, ir::UnaryFn::kTanh);
+    return b.Scale(t, cap);
+  };
+  if (f.instance.params.Flag("markov")) {
+    auto markov = Markov(f, logits, rows);
+    if (!markov) return std::unexpected(markov.error());
+    FragmentOut out{.stream = f.stream, .logits = markov->logits};
+    if (markov->confidence.valid()) out.confidence = markov->confidence;
+    if (f.step.greedy()) out.greedy = b.Argmax(markov->logits, ir::ArgmaxNan::kIgnore);
+    return out;
   }
+  logits = apply_softcap(logits);
   if (f.instance.params.Int("selector_top_k") != 0) {
     FragmentOut out{.stream = f.stream, .logits = logits};
     if (f.step.greedy()) {
@@ -1098,15 +1166,25 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
     }
     return out;
   }
-  if (f.instance.params.Flag("markov")) {
-    auto markov = Markov(f, logits, rows);
-    if (!markov) return std::unexpected(markov.error());
-    FragmentOut out{.stream = f.stream, .logits = markov->logits};
-    if (markov->confidence.valid()) out.confidence = markov->confidence;
-    if (f.step.greedy()) out.greedy = b.Argmax(markov->logits, ir::ArgmaxNan::kIgnore);
-    return out;
-  }
   FragmentOut out{.stream = f.stream, .logits = logits};
+  if (f.instance.params.Flag("confidence")) {
+    const ir::TensorDesc cpd = Desc(b, f.Weight(kConfProj));
+    if (cpd.ne(0) != f.instance.stage.width || cpd.ne(1) != 1) {
+      return std::unexpected("conf_proj width must equal stage width without markov");
+    }
+    const ir::TensorId conf_inp =
+        f.carry.valid() ? (gather && !f.narrowed ? b.GetRows(f.carry, f.step.OutputRows()) : f.carry)
+                        : rows;
+    const ir::TensorDesc cd = Desc(b, conf_inp);
+    if (cd.ne(0) != f.instance.stage.width || cd.ne(1) != Desc(b, logits).ne(1)) {
+      return std::unexpected("conf_inp shape must match stage width and step outputs");
+    }
+    ir::TensorId c = b.MatMul(f.Weight(kConfProj), conf_inp);
+    if (f.instance.params.Flag("confidence_bias")) {
+      c = b.Add(c, NormScale(b, f.Weight(kConfProjBias)));
+    }
+    out.confidence = b.Unary(c, ir::UnaryFn::kSigmoid);
+  }
   if (HeadFeatures(f.instance) != 0)
     out.features = Linear(b, f.Weight(kHeadProjection), rows, HeadFeatures(f.instance));
   if (f.step.greedy()) {
@@ -1290,6 +1368,100 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
   if (scale != 1.0) {
     for (double& l : io.logits) l *= scale;
   }
+  if (in.params.Flag("markov")) {
+    // Each segment's chain: its first token (anchor), then each output row's best.
+    const bool conf = in.params.Flag("confidence");
+    const bool conf_bias = in.params.Flag("confidence_bias");
+    const std::span<const float> w1 = io.weights.at(kMarkovW1);
+    const std::span<const float> w2 = io.weights.at(kMarkovW2);
+    const std::uint64_t rank = w1.size() / vocab;
+    const std::uint64_t n_out = selected.size() / width;
+    std::span<const float> conf_proj{};
+    double conf_b = 0.0;
+    bool conf_with_markov = false;
+    std::vector<double> conf_inp_vec;
+    std::span<const double> conf_inp{};
+    if (conf) {
+      conf_proj = io.weights.at(kConfProj);
+      if (conf_proj.size() != width + rank && conf_proj.size() != width) {
+        return std::unexpected("head reference: conf_proj size must equal width or width + rank");
+      }
+      conf_with_markov = conf_proj.size() == width + rank;
+      if (conf_bias) conf_b = static_cast<double>(io.weights.at(kConfProjBias).at(0));
+      if (!io.carry.empty()) {
+        if (gather) {
+          std::uint64_t f0 = 0;
+          for (const RefSegment& s : io.segments) {
+            for (std::uint64_t i = s.rows - s.outputs; i < s.rows; ++i) {
+              const auto row = std::span(io.carry).subspan((f0 + i) * width, width);
+              conf_inp_vec.insert(conf_inp_vec.end(), row.begin(), row.end());
+            }
+            f0 += s.rows;
+          }
+          conf_inp = conf_inp_vec;
+        } else {
+          conf_inp = io.carry;
+        }
+      } else {
+        conf_inp = selected;
+      }
+      if (conf_inp.size() != width * n_out) {
+        return std::unexpected("head reference: conf_inp size must equal width * outputs");
+      }
+    }
+    io.tokens_out.clear();
+    io.features_out.clear();
+    io.confidence_out.clear();
+    std::uint64_t row0 = 0;
+    std::uint64_t col = 0;
+    for (const RefSegment& s : io.segments) {
+      const std::uint32_t steps = gather ? s.outputs : s.rows;
+      if (steps == 0) {
+        row0 += s.rows;
+        continue;
+      }
+      if (gather && s.outputs >= s.rows) {
+        return std::unexpected("head reference: gathered Markov outputs must follow anchor row");
+      }
+      std::int64_t prev = io.tokens.at(row0);
+      for (std::uint32_t i = 0; i < steps; ++i, ++col) {
+        if (prev < 0 || std::cmp_greater_equal(prev, vocab)) {
+          return std::unexpected("head reference: a Markov token past the vocabulary");
+        }
+        if (conf) {
+          double dot = conf_b;
+          for (std::uint64_t j = 0; j < width; ++j) {
+            dot += static_cast<double>(conf_proj[j]) * conf_inp[(col * width) + j];
+          }
+          if (conf_with_markov) {
+            for (std::uint64_t k = 0; k < rank; ++k) {
+              dot += static_cast<double>(conf_proj[width + k]) *
+                     static_cast<double>(w1[(static_cast<std::uint64_t>(prev) * rank) + k]);
+            }
+          }
+          io.confidence_out.push_back(1.0 / (1.0 + std::exp(-dot)));
+        }
+        double* row = &io.logits[col * vocab];
+        for (std::uint64_t v = 0; v < vocab; ++v) {
+          double bias = 0.0;
+          for (std::uint64_t k = 0; k < rank; ++k) {
+            bias += static_cast<double>(w2[(v * rank) + k]) *
+                    static_cast<double>(w1[(static_cast<std::uint64_t>(prev) * rank) + k]);
+          }
+          row[v] += bias;
+          if (in.stage.softcap.has_value()) {
+            const double cap = *in.stage.softcap;
+            row[v] = cap * std::tanh(row[v] / cap);
+          }
+        }
+        const std::size_t best = pick({row, vocab}, ir::ArgmaxNan::kIgnore);
+        prev = static_cast<std::int64_t>(best);
+        if (io.greedy) io.tokens_out.push_back(static_cast<std::int32_t>(best));
+      }
+      row0 += s.rows;
+    }
+    return {};
+  }
   if (in.stage.softcap.has_value()) {
     const double cap = *in.stage.softcap;
     for (double& l : io.logits) l = cap * std::tanh(l / cap);
@@ -1349,63 +1521,46 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
     }
     return {};
   }
-  if (in.params.Flag("markov")) {
-    // Each segment's chain: its first token, then each row's best.
-    const bool conf = in.params.Flag("confidence");
-    const std::span<const float> w1 = io.weights.at(kMarkovW1);
-    const std::span<const float> w2 = io.weights.at(kMarkovW2);
-    const std::uint64_t rank = w1.size() / vocab;
-    std::span<const float> conf_proj{};
-    std::span<const double> conf_inp{};
-    if (conf) {
-      conf_proj = io.weights.at(kConfProj);
-      if (conf_proj.size() != width + rank) {
-        return std::unexpected("head reference: conf_proj size must equal width + rank");
-      }
-      conf_inp =
-          !io.carry.empty() ? std::span<const double>(io.carry) : std::span<const double>(selected);
-      if (conf_inp.size() != width * io.rows()) {
-        return std::unexpected("head reference: conf_inp size must equal width * rows");
-      }
-    }
-    io.tokens_out.clear();
-    io.features_out.clear();
-    io.confidence_out.clear();
-    std::uint64_t r = 0;
-    for (const RefSegment& s : io.segments) {
-      std::int64_t prev = io.tokens.at(r);
-      for (std::uint32_t i = 0; i < s.rows; ++i, ++r) {
-        if (prev < 0 || std::cmp_greater_equal(prev, vocab)) {
-          return std::unexpected("head reference: a Markov token past the vocabulary");
-        }
-        if (conf) {
-          double dot = 0.0;
-          for (std::uint64_t j = 0; j < width; ++j) {
-            dot += static_cast<double>(conf_proj[j]) * conf_inp[(r * width) + j];
-          }
-          for (std::uint64_t k = 0; k < rank; ++k) {
-            dot += static_cast<double>(conf_proj[width + k]) *
-                   static_cast<double>(w1[(static_cast<std::uint64_t>(prev) * rank) + k]);
-          }
-          io.confidence_out.push_back(1.0 / (1.0 + std::exp(-dot)));
-        }
-        double* row = &io.logits[r * vocab];
-        for (std::uint64_t v = 0; v < vocab; ++v) {
-          double bias = 0.0;
-          for (std::uint64_t k = 0; k < rank; ++k) {
-            bias += static_cast<double>(w2[(v * rank) + k]) *
-                    static_cast<double>(w1[(static_cast<std::uint64_t>(prev) * rank) + k]);
-          }
-          row[v] += bias;
-        }
-        const std::size_t best = pick({row, vocab}, ir::ArgmaxNan::kIgnore);
-        prev = static_cast<std::int64_t>(best);
-        if (io.greedy) io.tokens_out.push_back(static_cast<std::int32_t>(best));
-      }
-    }
-    return {};
-  }
   io.features_out.clear();
+  io.confidence_out.clear();
+  if (in.params.Flag("confidence")) {
+    const std::span<const float> conf_proj = io.weights.at(kConfProj);
+    if (conf_proj.size() != width) {
+      return std::unexpected("head reference: conf_proj size must equal width without markov");
+    }
+    const double conf_b =
+        in.params.Flag("confidence_bias") ? static_cast<double>(io.weights.at(kConfProjBias).at(0)) : 0.0;
+    std::vector<double> conf_inp_vec;
+    std::span<const double> conf_inp{};
+    if (!io.carry.empty()) {
+      if (gather) {
+        std::uint64_t f0 = 0;
+        for (const RefSegment& s : io.segments) {
+          for (std::uint64_t i = s.rows - s.outputs; i < s.rows; ++i) {
+            const auto row = std::span(io.carry).subspan((f0 + i) * width, width);
+            conf_inp_vec.insert(conf_inp_vec.end(), row.begin(), row.end());
+          }
+          f0 += s.rows;
+        }
+        conf_inp = conf_inp_vec;
+      } else {
+        conf_inp = io.carry;
+      }
+    } else {
+      conf_inp = selected;
+    }
+    const std::uint64_t n_out = selected.size() / width;
+    if (conf_inp.size() != width * n_out) {
+      return std::unexpected("head reference: conf_inp size must equal width * outputs");
+    }
+    for (std::uint64_t r = 0; r < n_out; ++r) {
+      double dot = conf_b;
+      for (std::uint64_t j = 0; j < width; ++j) {
+        dot += static_cast<double>(conf_proj[j]) * conf_inp[(r * width) + j];
+      }
+      io.confidence_out.push_back(1.0 / (1.0 + std::exp(-dot)));
+    }
+  }
   if (HeadFeatures(in) != 0) {
     io.features_out = Product(io.weights.at(kHeadProjection), width, HeadFeatures(in), selected);
   }

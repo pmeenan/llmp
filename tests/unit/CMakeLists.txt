@@ -2542,6 +2542,11 @@ add_executable(inkling_mapping_test inkling_mapping_test.cc)
 target_link_libraries(inkling_mapping_test PRIVATE llmp_import llmp_spec llmp_components llmp_model llmp_artifact llmp_json)
 llmp_gtest(inkling_mapping_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(dspark_unified_test dspark_unified_test.cc)
+target_link_libraries(dspark_unified_test PRIVATE llmp_import llmp_components llmp_reference_kernels
+                                                  llmp_execution llmp_spec llmp_format llmp_base)
+llmp_gtest(dspark_unified_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 # Wave 8 Slice 2: extended DeviceFacts, SM-saturation branch overlap, and
 # bounded in-memory startup micro-tuner.
 add_executable(kernel_autotune_test kernel_autotune_test.cc)

@@ -424,6 +424,10 @@ constexpr std::array kDflash2Tensors = {
     Dflash2Tensor(names::kAttnOutput.gguf, "attention", "output"),
     Dflash2Tensor("blk.{layer}.attn_q_norm.weight", "attention", "q_norm"),
     Dflash2Tensor("blk.{layer}.attn_k_norm.weight", "attention", "k_norm"),
+    TensorRule{.pattern = "blk.{layer}.attn_sinks.weight",
+               .slot = "attention",
+               .role = "sinks",
+               .optional = true},
     Dflash2Tensor("blk.{layer}.attn_conv_base", "attention", "conv_base"),
     Dflash2Tensor("blk.{layer}.attn_conv_proj.weight", "attention", "conv_proj"),
     Dflash2Tensor(names::kFfnNorm.gguf, "ffn", "norm"),
@@ -572,6 +576,7 @@ constexpr std::array kDflash2HfAliases = {
     TensorAlias{"layers.{layer}.self_attn.o_proj.weight", names::kAttnOutput.gguf},
     TensorAlias{"layers.{layer}.self_attn.q_norm.weight", "blk.{layer}.attn_q_norm.weight"},
     TensorAlias{"layers.{layer}.self_attn.k_norm.weight", "blk.{layer}.attn_k_norm.weight"},
+    TensorAlias{"layers.{layer}.self_attn.attention_sink_bias", "blk.{layer}.attn_sinks.weight"},
     TensorAlias{"layers.{layer}.attention_conv.base_kernel", "blk.{layer}.attn_conv_base"},
     TensorAlias{"layers.{layer}.attention_conv.kernel_projection.weight",
                 "blk.{layer}.attn_conv_proj.weight"},
@@ -611,8 +616,6 @@ constexpr std::array kDflash2HfKeys = {
     keys::kHiddenAct,
     keys::kAttentionBias,
     KeyAlias{"use_gemma_norm", "use_gemma_norm"},
-    KeyAlias{"attention_sink_bias", "attention_sink_bias"},
-    KeyAlias{"dflash_config.attention_sink_bias", "attention_sink_bias"},
     KeyAlias{"has_embed_tokens", "has_embed_tokens"},
     KeyAlias{"is_causal", "attention.causal"},
     KeyAlias{"use_sliding_window", "use_sliding_window"},
@@ -649,10 +652,8 @@ constexpr std::array kDflash2HfParams = Concat(
                          .type = kBool,
                          .value = {.flag = false},
                          .optional = true},
-               ParamRule{.key = "attention_sink_bias",
-                         .type = kBool,
-                         .value = {.flag = false},
-                         .optional = true},
+               FromTensor("attention", "sinks", "blk.{layer}.attn_sinks.weight"),
+               Flag("attention", "sinks", false),
                ParamRule{.key = "has_embed_tokens",
                          .type = kBool,
                          .value = {.flag = false},
@@ -710,6 +711,9 @@ constexpr std::array kDflash2HfAuxiliary{
     AuxiliaryNamespace{"dflash_config.attention_value_scale",
                        "attention value scale; null when disabled"},
     AuxiliaryNamespace{"specforge_artifact.", "SpecForge converter provenance"},
+    AuxiliaryNamespace{"attention_sink_bias", "per-head attention sinks, stated by sink weights"},
+    AuxiliaryNamespace{"dflash_config.attention_sink_bias",
+                       "per-head attention sinks, stated by sink weights"},
 };
 constexpr std::array<std::string_view, 8> kDflash2HfNulls{
     "bos_token_id",
@@ -747,6 +751,443 @@ constexpr Mapping kDflash2HfMapping = [] {
   m.null_semantics = kDflash2HfNulls;
   return m;
 }();
+
+// ---------------------------------------------------------- dspark (dense)
+//
+// Unified dense Qwen3-style DSpark drafters (D-107 "optimize once"):
+//   * DsparkDenseGgufMapping (`dspark_dense`, GGUF `general.architecture =
+//     dflash`, key_prefix `dflash`, entering taps): LiquidAI LFM2.5-8B-A1B,
+//     MiniCPM5-2.6B, MiniCPM5-15B-A2.5B.
+//   * DsparkHfMapping (`dspark`, HF safetensors `Qwen3DSparkModel`,
+//     exiting taps, NVFP4 multi-part weights, causal SWA + attention_sink_bias,
+//     dspark_bonus_anchor / sample_from_anchor): NVIDIA Nemotron-3.5-Lightning.
+//   * DsparkPrismGgufMapping (`dspark`, GGUF `general.architecture = dspark`,
+//     key_prefix `dspark`, exiting taps per PrismML gguf_dspark_to_dflash.py,
+//     GIDD log_snr_conditioning): PrismML Ternary-Bonsai-27B.
+
+constexpr std::array kDsparkDenseSlots = {
+    SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.inject"},
+    SlotRule{.slot = "attention", .site = Site::kLayer, .kind = "attention.dense"},
+    SlotRule{.slot = "ffn", .site = Site::kLayer, .kind = "ffn.glu"},
+    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
+    SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
+};
+
+constexpr std::array kDsparkDenseTensors = {
+    TensorRule{.pattern = names::kTokenEmbd.gguf,
+               .slot = "embedding",
+               .role = "table",
+               .any_part = true,
+               .target_fallback = true},
+    TensorRule{.pattern = "fc.weight", .slot = "embedding", .role = "fc", .any_part = true},
+    TensorRule{.pattern = "enc.output_norm.weight", .slot = "embedding", .role = "norm"},
+    TensorRule{.pattern = "log_snr_fc1.weight",
+               .slot = "embedding",
+               .role = "log_snr_fc1",
+               .optional = true},
+    TensorRule{.pattern = "log_snr_fc1.bias",
+               .slot = "embedding",
+               .role = "log_snr_fc1_bias",
+               .optional = true},
+    TensorRule{.pattern = "log_snr_fc2.weight",
+               .slot = "embedding",
+               .role = "log_snr_fc2",
+               .optional = true},
+    TensorRule{.pattern = "log_snr_fc2.bias",
+               .slot = "embedding",
+               .role = "log_snr_fc2_bias",
+               .optional = true},
+    TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm"},
+    TensorRule{.pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q", .any_part = true},
+    TensorRule{.pattern = names::kAttnK.gguf, .slot = "attention", .role = "k", .any_part = true},
+    TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v", .any_part = true},
+    TensorRule{
+        .pattern = names::kAttnOutput.gguf, .slot = "attention", .role = "output", .any_part = true},
+    TensorRule{.pattern = "blk.{layer}.attn_q_norm.weight", .slot = "attention", .role = "q_norm"},
+    TensorRule{.pattern = "blk.{layer}.attn_k_norm.weight", .slot = "attention", .role = "k_norm"},
+    TensorRule{.pattern = "blk.{layer}.attn_sinks.weight",
+               .slot = "attention",
+               .role = "sinks",
+               .optional = true},
+    TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "ffn", .role = "norm"},
+    TensorRule{.pattern = names::kFfnGate.gguf, .slot = "ffn", .role = "gate", .any_part = true},
+    TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn", .role = "up", .any_part = true},
+    TensorRule{.pattern = names::kFfnDown.gguf, .slot = "ffn", .role = "down", .any_part = true},
+    TensorRule{.pattern = names::kOutputNorm.gguf, .slot = "final_norm", .role = "weight"},
+    TensorRule{.pattern = names::kOutput.gguf,
+               .slot = "output",
+               .role = "weight",
+               .any_part = true,
+               .target_fallback = true},
+    TensorRule{.pattern = "markov_w1.weight",
+               .slot = "output",
+               .role = "markov_w1",
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = "markov_w2.weight",
+               .slot = "output",
+               .role = "markov_w2",
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = "conf_proj.weight",
+               .slot = "output",
+               .role = "conf_proj",
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = "conf_proj.bias",
+               .slot = "output",
+               .role = "conf_proj_bias",
+               .optional = true},
+};
+
+constexpr ParamRule DsparkOptionalRing(std::string_view slot) {
+  return {.slot = slot,
+          .param = "cells",
+          .key = "attention.sliding_window",
+          .type = ValueType::kInt,
+          .transform = Transform::kPlus,
+          .value = {.integer = kDflash2BlockCells},
+          .optional = true};
+}
+
+constexpr std::array kDsparkDenseBaseParams = {
+    FromKey(kStageSlot, "context", kContext, kInt),
+    FromKey(kStreamSlot, "width", kWidth, kInt),
+    FromKey("embedding", "eps", kEps, kReal),
+    Name("embedding", "tap", "features"),
+    FromKey("embedding", "taps", "target_layers", kInt, Transform::kListSize),
+    DsparkOptionalRing("embedding"),
+    Int("embedding", "cells", 0),
+    FromTensor("embedding", "log_snr", "log_snr_fc1.weight"),
+    Flag("embedding", "log_snr", false),
+    FromKey("embedding", "min_log_snr", "min_log_snr", kReal, Transform::kNone, {}, true),
+    FromKey("embedding", "max_log_snr", "max_log_snr", kReal, Transform::kNone, {}, true),
+    Name("attention", "placement", "pre"),
+    FromKey("attention", "eps", kEps, kReal),
+    FromKey("attention", "heads", kHeads, kInt),
+    FromKey("attention", "kv_heads", kKvHeads, kInt),
+    FromKey("attention", "key_dim", kKeyDim, kInt),
+    FromKey("attention", "value_dim", kValDim, kInt, Transform::kNone, {}, true),
+    FromKey("attention", "value_dim", kKeyDim, kInt),
+    FromKey("attention", "scale", kKeyDim, kReal, Transform::kRsqrt),
+    FromKey("attention", "window", "attention.sliding_window", kInt, Transform::kNone, {}, true),
+    Int("attention", "window", 0),
+    Name("attention", "rotation", "neox"),
+    FromKey("attention", "rope_dims", kRopeDims, kInt, Transform::kNone, {}, true),
+    FromKey("attention", "rope_dims", kKeyDim, kInt),
+    FromKey("attention", "rope_base", kRopeBase, kReal),
+    Real("attention", "rope_scale", 1.0),
+    Flag("attention", "qk_norm", true),
+    Name("attention", "cache", "injected"),
+    DsparkOptionalRing("attention"),
+    Int("attention", "cells", 0),
+    FromKey("attention", "injected_causal", "attention.causal", kBool, Transform::kNone, {}, true),
+    Flag("attention", "injected_causal", false),
+    FromTensor("attention", "sinks", "blk.{layer}.attn_sinks.weight"),
+    Flag("attention", "sinks", false),
+    Name("ffn", "placement", "pre"),
+    FromKey("ffn", "eps", kEps, kReal),
+    Name("ffn", "activation", "silu"),
+    FromKey("ffn", "hidden", kFfn, kInt),
+    FromKey("final_norm", "eps", kEps, kReal),
+    FromKey("output", "gather", "sample_from_anchor", kBool, Transform::kNot, {}, true),
+    Flag("output", "gather", false),
+    FromTensor("output", "markov", "markov_w1.weight"),
+    Flag("output", "markov", false),
+    FromTensor("output", "confidence", "conf_proj.weight"),
+    Flag("output", "confidence", false),
+    FromTensor("output", "confidence_bias", "conf_proj.bias"),
+    Flag("output", "confidence_bias", false),
+};
+
+constexpr std::array kDsparkEnteringReads = {
+    ReadRule{.kind = ReadKind::kTap,
+             .name = "features",
+             .point = TapPoint::kLayerOut,
+             .layers_key = "target_layers",
+             .entering = true,
+             .all_layers = true},
+};
+constexpr std::array kDsparkExitingReads = {
+    ReadRule{.kind = ReadKind::kTap,
+             .name = "features",
+             .point = TapPoint::kLayerOut,
+             .layers_key = "target_layers",
+             .entering = false,
+             .all_layers = true},
+};
+constexpr std::array kDsparkDenseLists = {
+    ListRequirement{.key = "target_layers", .size = 16, .min_size = 1},
+};
+constexpr std::array kDsparkDenseGgufReqs = {
+    ScalarRequirement{.key = "block_size", .positive = true},
+    ScalarRequirement{.key = "attention.value_length", .equals_key = "attention.key_length"},
+};
+constexpr auto kDsparkDenseGgufAuxiliary = Concat(
+    kGgufAuxiliary,
+    std::array{
+        AuxiliaryNamespace{"dflash.has_confidence_head",
+                           "confidence head presence, stated by conf_proj.weight"},
+        AuxiliaryNamespace{"dflash.dspark.markov_rank",
+                           "Markov head rank, stated by markov_w1.weight"},
+        AuxiliaryNamespace{"dflash.vocab_size", "vocabulary size, stated by markov/head weights"},
+    });
+constexpr std::array<std::string_view, 5> kDsparkDenseExtraTargets{
+    "llama", "minicpm5_moe", "qwen35", "qwen4exp", "nemotron_h"};
+constexpr DraftRecipe kDsparkDenseGgufDraft{
+    .shape = DraftRecipe::Shape::kBlock,
+    .depth_key = "dflash.block_size",
+    .fill_key = "tokenizer.ggml.mask_token_id",
+    .anchor_row = false,
+    .sample_from_anchor_key = "sample_from_anchor",
+    .target_architecture = "lfm2moe",
+    .target_architectures = kDsparkDenseExtraTargets,
+};
+
+constexpr Mapping kDsparkDenseGgufMapping{
+    .architecture = "dspark_dense",
+    .source_architectures = kDflash2SourceArchitectures,
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .key_prefix = "dflash",
+    .layer_count_key = "block_count",
+    .context_key = "context_length",
+    .layer_types = "a",
+    .slots = kDsparkDenseSlots,
+    .tensors = kDsparkDenseTensors,
+    .params = kDsparkDenseBaseParams,
+    .role = StageRole::kDrafter,
+    .stage = "dspark_dense",
+    .reads = kDsparkEnteringReads,
+    .policies = kDensePolicies,
+    .draft = &kDsparkDenseGgufDraft,
+    .containers = kGgufContainers,
+    .auxiliary = kDsparkDenseGgufAuxiliary,
+    .requirements = kDsparkDenseGgufReqs,
+    .lists = kDsparkDenseLists,
+    .extended_components = true,
+};
+
+// HF safetensors Qwen3DSparkModel (NVIDIA Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark).
+constexpr std::array kDsparkHfAliases = {
+    TensorAlias{"embed_tokens.weight", names::kTokenEmbd.gguf},
+    TensorAlias{"lm_head.weight", names::kOutput.gguf},
+    TensorAlias{"hidden_norm.weight", "enc.output_norm.weight"},
+    TensorAlias{"norm.weight", names::kOutputNorm.gguf},
+    TensorAlias{"layers.{layer}.input_layernorm.weight", names::kAttnNorm.gguf},
+    TensorAlias{"layers.{layer}.self_attn.q_proj.weight", names::kAttnQ.gguf},
+    TensorAlias{"layers.{layer}.self_attn.k_proj.weight", names::kAttnK.gguf},
+    TensorAlias{"layers.{layer}.self_attn.v_proj.weight", names::kAttnV.gguf},
+    TensorAlias{"layers.{layer}.self_attn.o_proj.weight", names::kAttnOutput.gguf},
+    TensorAlias{"layers.{layer}.self_attn.q_norm.weight", "blk.{layer}.attn_q_norm.weight"},
+    TensorAlias{"layers.{layer}.self_attn.k_norm.weight", "blk.{layer}.attn_k_norm.weight"},
+    TensorAlias{"layers.{layer}.self_attn.attention_sink_bias", "blk.{layer}.attn_sinks.weight"},
+    TensorAlias{"layers.{layer}.post_attention_layernorm.weight", names::kFfnNorm.gguf},
+    TensorAlias{"layers.{layer}.mlp.gate_proj.weight", names::kFfnGate.gguf},
+    TensorAlias{"layers.{layer}.mlp.up_proj.weight", names::kFfnUp.gguf},
+    TensorAlias{"layers.{layer}.mlp.down_proj.weight", names::kFfnDown.gguf},
+    TensorAlias{"markov_head.markov_w1.weight", "markov_w1.weight"},
+    TensorAlias{"markov_head.markov_w2.weight", "markov_w2.weight"},
+    TensorAlias{"confidence_head.proj.weight", "conf_proj.weight"},
+    TensorAlias{"confidence_head.proj.bias", "conf_proj.bias"},
+};
+constexpr std::array kDsparkHfKeys = {
+    keys::kLayerCount,
+    keys::kContext,
+    keys::kWidth,
+    keys::kFfnWidth,
+    keys::kRmsEps,
+    keys::kHeads,
+    keys::kKvHeads,
+    keys::kHeadDim,
+    keys::kRopeParametersTheta,
+    keys::kRopeTheta,
+    keys::kSlidingWindow,
+    KeyAlias{"dflash_config.swa_window_size", "attention.sliding_window", "sliding_window"},
+    keys::kHiddenAct,
+    keys::kAttentionBias,
+    KeyAlias{"dflash_config.causal", "attention.causal"},
+    KeyAlias{"dflash_query_causal", "attention.causal", "dflash_config.causal"},
+    KeyAlias{"is_causal", "attention.causal", "dflash_config.causal"},
+    KeyAlias{"block_size", "dflash.block_size"},
+    KeyAlias{"dflash_config.block_size", "dflash.block_size", "block_size"},
+    KeyAlias{"mask_token_id", "tokenizer.ggml.mask_token_id"},
+    KeyAlias{"dflash_config.mask_token_id", "tokenizer.ggml.mask_token_id", "mask_token_id"},
+    KeyAlias{"target_layer_ids", "target_layers"},
+    KeyAlias{"dflash_config.target_layer_ids", "target_layers", "target_layer_ids"},
+    KeyAlias{"sample_from_anchor", "sample_from_anchor"},
+    KeyAlias{"dflash_config.sample_from_anchor", "sample_from_anchor", "sample_from_anchor"},
+};
+constexpr auto kDsparkHfParams = Concat(
+    kDsparkDenseBaseParams,
+    std::array{
+        ParamRule{.key = "attention_bias",
+                  .type = kBool,
+                  .value = {.flag = false},
+                  .optional = true},
+        Require("hidden_act", "silu", true),
+    });
+constexpr std::array kDsparkHfRequirements = {
+    ScalarRequirement{.key = "dflash.block_size", .positive = true},
+};
+constexpr std::array kDsparkHfAuxiliary = {
+    AuxiliaryNamespace{"architectures", "transformers class provenance"},
+    AuxiliaryNamespace{"transformers_version", "transformers writer version provenance"},
+    AuxiliaryNamespace{"dtype", "checkpoint nominal dtype"},
+    AuxiliaryNamespace{"torch_dtype", "checkpoint nominal dtype"},
+    AuxiliaryNamespace{"use_cache", "transformers generation cache default"},
+    AuxiliaryNamespace{"vocab_size", "vocabulary size, stated by embedding/markov weights"},
+    AuxiliaryNamespace{"draft_vocab_size", "draft vocabulary size (null when full vocab)"},
+    AuxiliaryNamespace{"layer_types", "uniform sliding/full attention layer types"},
+    AuxiliaryNamespace{"attention_sink_bias", "per-head attention sinks, stated by sink weights"},
+    AuxiliaryNamespace{"dflash_config.attention_sink_bias",
+                       "per-head attention sinks, stated by sink weights"},
+    AuxiliaryNamespace{"dflash_config.use_swa", "sliding-window flag, stated by sliding_window"},
+    AuxiliaryNamespace{"dflash_config.swa_window_size", "repeated beside sliding_window"},
+    AuxiliaryNamespace{"dflash_config.mask_token_id", "repeated beside mask_token_id"},
+    AuxiliaryNamespace{"dflash_config.target_layer_ids", "repeated beside target_layer_ids"},
+    AuxiliaryNamespace{"dflash_config.sample_from_anchor", "repeated beside sample_from_anchor"},
+    AuxiliaryNamespace{"dflash_query_causal", "repeated beside dflash_config.causal"},
+    AuxiliaryNamespace{"eagle_aux_hidden_state_layer_ids",
+                       "entering-layer numbering (+1 of target_layer_ids)"},
+    AuxiliaryNamespace{"num_aux_layers", "tap count, stated by target_layer_ids"},
+    AuxiliaryNamespace{"pard_token", "mask token alias, repeated beside mask_token_id"},
+    AuxiliaryNamespace{"dspark_bonus_anchor", "negation of sample_from_anchor"},
+    AuxiliaryNamespace{"dspark_fixup_head_type", "Markov head type provenance"},
+    AuxiliaryNamespace{"dspark_markov_rank", "Markov rank, stated by markov_w1.weight"},
+    AuxiliaryNamespace{"markov_head_type", "Markov head variant provenance"},
+    AuxiliaryNamespace{"markov_rank", "Markov rank, stated by markov_w1.weight"},
+    AuxiliaryNamespace{"has_embed_tokens", "own embedding presence, stated by embed_tokens.weight"},
+    AuxiliaryNamespace{"has_lm_head", "own lm_head presence, stated by lm_head.weight"},
+    AuxiliaryNamespace{"train_embed_tokens", "training-time flag"},
+    AuxiliaryNamespace{"quantization_config.", "ModelOpt NVFP4 quantization metadata"},
+    AuxiliaryNamespace{"quantization.", "ModelOpt NVFP4 quantization metadata"},
+    AuxiliaryNamespace{"bos_token_id", "tokenizer bos token id"},
+    AuxiliaryNamespace{"eos_token_id", "tokenizer eos token id"},
+    AuxiliaryNamespace{"pad_token_id", "tokenizer pad token id"},
+    AuxiliaryNamespace{"num_target_layers", "target layer count provenance"},
+    AuxiliaryNamespace{"dflash_config.num_target_layers", "target layer count provenance"},
+};
+constexpr std::array<std::string_view, 9> kDsparkHfNulls{
+    "draft_vocab_size",
+    "rope_parameters",
+    "rope_scaling",
+    "sliding_window",
+    "bos_token_id",
+    "eos_token_id",
+    "pad_token_id",
+    "num_target_layers",
+    "dflash_config.num_target_layers",
+};
+constexpr std::array<std::string_view, 5> kDsparkHfExtraTargets{
+    "qwen35", "qwen4exp", "llama", "minicpm5_moe", "lfm2moe"};
+constexpr DraftRecipe kDsparkHfDraft{
+    .shape = DraftRecipe::Shape::kBlock,
+    .depth_key = "dflash.block_size",
+    .fill_key = "tokenizer.ggml.mask_token_id",
+    .anchor_row = false,
+    .sample_from_anchor_key = "sample_from_anchor",
+    .target_architecture = "nemotron_h",
+    .target_architectures = kDsparkHfExtraTargets,
+};
+
+constexpr Mapping kDsparkHfMapping{
+    .architecture = "dspark",
+    .source_architectures = kDflash2HfSourceArchitectures,
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .layer_count_key = "block_count",
+    .context_key = "context_length",
+    .layer_types = "a",
+    .slots = kDsparkDenseSlots,
+    .tensors = kDsparkDenseTensors,
+    .params = kDsparkHfParams,
+    .role = StageRole::kDrafter,
+    .stage = "dspark",
+    .reads = kDsparkExitingReads,
+    .policies = kDensePolicies,
+    .draft = &kDsparkHfDraft,
+    .containers = kDrafterContainers,
+    .tensor_aliases = kDsparkHfAliases,
+    .key_aliases = kDsparkHfKeys,
+    .auxiliary = kDsparkHfAuxiliary,
+    .requirements = kDsparkHfRequirements,
+    .lists = kDsparkDenseLists,
+    .extended_components = true,
+    .null_semantics = kDsparkHfNulls,
+};
+
+// PrismML legacy `general.architecture = dspark` GGUF (Ternary-Bonsai-27B-dspark-Q4_1.gguf):
+// exiting target_layers (PrismML gguf_dspark_to_dflash.py documents +1 shift to entering),
+// GIDD log-SNR conditioning, own token_embd/output, Markov + confidence head.
+constexpr std::array kDsparkPrismAliases = {
+    TensorAlias{"dspark.fc.weight", "fc.weight"},
+    TensorAlias{"dspark.hidden_norm.weight", "enc.output_norm.weight"},
+    TensorAlias{"dspark.markov_head_a.weight", "markov_w1.weight"},
+    TensorAlias{"dspark.markov_head_b.weight", "markov_w2.weight"},
+    TensorAlias{"dspark.confidence_head.weight", "conf_proj.weight"},
+    TensorAlias{"dspark.confidence_head.bias", "conf_proj.bias"},
+    TensorAlias{"dspark.log_snr_fc1.weight", "log_snr_fc1.weight"},
+    TensorAlias{"dspark.log_snr_fc1.bias", "log_snr_fc1.bias"},
+    TensorAlias{"dspark.log_snr_fc2.weight", "log_snr_fc2.weight"},
+    TensorAlias{"dspark.log_snr_fc2.bias", "log_snr_fc2.bias"},
+};
+constexpr std::array kDsparkPrismKeys = {
+    KeyAlias{"dspark.target_layers", "target_layers"},
+    KeyAlias{"dspark.min_log_snr", "min_log_snr"},
+    KeyAlias{"dspark.max_log_snr", "max_log_snr"},
+};
+constexpr auto kDsparkPrismAuxiliary = Concat(
+    kGgufAuxiliary,
+    std::array{
+        AuxiliaryNamespace{"dspark.dspark.markov_rank",
+                           "Markov head rank, stated by dspark.markov_head_a.weight"},
+        AuxiliaryNamespace{"dspark.dspark.confidence_head",
+                           "confidence head presence, stated by dspark.confidence_head.weight"},
+        AuxiliaryNamespace{"dspark.dspark.confidence_head_with_markov",
+                           "confidence head input width, stated by dspark.confidence_head.weight"},
+        AuxiliaryNamespace{"dspark.dspark.log_snr_conditioning",
+                           "log-SNR conditioning presence, stated by dspark.log_snr_fc1.weight"},
+        AuxiliaryNamespace{"dspark.vocab_size", "vocabulary size, stated by token_embd.weight"},
+    });
+constexpr std::array kDsparkPrismRequirements = {
+    ScalarRequirement{.key = "dspark.block_size", .positive = true},
+    ScalarRequirement{.key = "attention.value_length", .equals_key = "attention.key_length"},
+};
+constexpr std::array<std::string_view, 1> kDsparkPrismExtraTargets{"qwen35moe"};
+constexpr DraftRecipe kDsparkPrismDraft{
+    .shape = DraftRecipe::Shape::kBlock,
+    .depth_key = "dspark.dspark.block_size",
+    .fill_key = "dspark.dspark.mask_token_id",
+    .anchor_row = false,
+    .target_architecture = "qwen35",
+    .target_architectures = kDsparkPrismExtraTargets,
+};
+
+constexpr Mapping kDsparkPrismGgufMapping{
+    .architecture = "dspark",
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .key_prefix = "dspark",
+    .layer_count_key = "block_count",
+    .context_key = "context_length",
+    .layer_types = "a",
+    .slots = kDsparkDenseSlots,
+    .tensors = kDsparkDenseTensors,
+    .params = kDsparkDenseBaseParams,
+    .role = StageRole::kDrafter,
+    .stage = "dspark",
+    .reads = kDsparkExitingReads,
+    .policies = kDensePolicies,
+    .draft = &kDsparkPrismDraft,
+    .containers = kGgufContainers,
+    .tensor_aliases = kDsparkPrismAliases,
+    .key_aliases = kDsparkPrismKeys,
+    .auxiliary = kDsparkPrismAuxiliary,
+    .requirements = kDsparkPrismRequirements,
+    .lists = kDsparkDenseLists,
+    .extended_components = true,
+};
 
 // -------------------------------------------------------- inkling2_dspark
 //
@@ -996,11 +1437,195 @@ constexpr Mapping kInkling2DsparkMapping{
     .extended_components = true,
 };
 
+// GGUF dialect of Inkling 2 Mini DSpark (`unsloth/Inkling-2-Mini-GGUF`
+// `@ea0c79b2` unfolded `dspark_hidden_out` + shared `dspark_fuse`, and
+// `@8078d149` folded `markov_w2` + per-layer `ctx_mix`/`ctx_norm` + own
+// `token_embd_norm.weight`).
+constexpr std::array kInklingDsparkGgufTensors = {
+    TensorRule{.pattern = "embed.weight", .slot = "embedding", .role = "table", .target = true},
+    TensorRule{.pattern = "token_embd_norm.weight",
+               .slot = "embedding",
+               .role = "embed_norm",
+               .fallback = "embed_norm.weight",
+               .target_fallback = true},
+    TensorRule{.pattern = "mask_embd.weight", .slot = "embedding", .role = "mask_embed"},
+    TensorRule{.pattern = "dspark_fuse.weight",
+               .slot = "embedding",
+               .role = "fuse_weight",
+               .fallback = "markov_ctx_mix.weight"},
+    TensorRule{.pattern = "dspark_norm.weight",
+               .slot = "embedding",
+               .role = "rnn_norm",
+               .fallback = "markov_ctx_norm.weight"},
+    TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm"},
+    TensorRule{.pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q"},
+    TensorRule{.pattern = names::kAttnK.gguf, .slot = "attention", .role = "k"},
+    TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v"},
+    TensorRule{.pattern = names::kAttnOutput.gguf, .slot = "attention", .role = "output"},
+    TensorRule{.pattern = "blk.{layer}.attn_q_norm.weight", .slot = "attention", .role = "q_norm"},
+    TensorRule{.pattern = "blk.{layer}.attn_k_norm.weight", .slot = "attention", .role = "k_norm"},
+    TensorRule{.pattern = "blk.{layer}.attn_k_ctx.weight", .slot = "attention", .role = "k_ctx"},
+    TensorRule{.pattern = "blk.{layer}.attn_v_ctx.weight", .slot = "attention", .role = "v_ctx"},
+    TensorRule{
+        .pattern = "blk.{layer}.attn_k_ctx_norm.weight", .slot = "attention", .role = "k_norm_ctx"},
+    TensorRule{.pattern = "blk.{layer}.dflare_norm.weight",
+               .slot = "attention",
+               .role = "ctx_norm",
+               .fallback = "blk.{layer}.ctx_norm.weight"},
+    TensorRule{.pattern = "blk.{layer}.ctx_mix.weight",
+               .slot = "attention",
+               .role = "ctx_fuse",
+               .fallback = "dspark_fuse.weight"},
+    TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "ffn", .role = "norm"},
+    TensorRule{.pattern = names::kFfnGate.gguf, .slot = "ffn", .role = "gate"},
+    TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn", .role = "up"},
+    TensorRule{.pattern = names::kFfnDown.gguf, .slot = "ffn", .role = "down"},
+    TensorRule{.pattern = names::kOutputNorm.gguf, .slot = "final_norm", .role = "weight"},
+    TensorRule{.pattern = "unembed.weight", .slot = "output", .role = "weight", .target = true},
+    TensorRule{.pattern = "markov_w1.weight", .slot = "output", .role = "markov_w1"},
+    TensorRule{.pattern = "joint_proj.weight", .slot = "output", .role = "rnn_proj"},
+    TensorRule{.pattern = "joint_proj.bias", .slot = "output", .role = "rnn_bias"},
+    TensorRule{.pattern = "dspark_hidden_out.weight",
+               .slot = "output",
+               .role = "hidden_out",
+               .optional = true},
+    TensorRule{.pattern = "dspark_hidden_out.bias",
+               .slot = "output",
+               .role = "hidden_out_bias",
+               .optional = true},
+    TensorRule{.pattern = "markov_w2.weight",
+               .slot = "output",
+               .role = "markov_fold_weight",
+               .optional = true},
+    TensorRule{.pattern = "markov_w2.bias",
+               .slot = "output",
+               .role = "markov_fold_bias",
+               .optional = true},
+};
+
+constexpr std::array kInklingDsparkGgufParams = {
+    FromKey(kStageSlot, "context", kContext, kInt),
+    FromKey(kStreamSlot, "width", kWidth, kInt),
+    FromKey(kHeadsSlot, "softcap", "final_logit_softcapping", kReal, Transform::kNone, {}, true),
+    FromKey(kHeadsSlot, "softcap", "llmp.target.softcap", kReal),
+    FromKey("embedding", "eps", kEps, kReal),
+    Name("embedding", "tap", "features"),
+    Int("embedding", "taps", 4),
+    Int("embedding", "cells", 0),
+    Flag("embedding", "raw_taps", true),
+    Flag("embedding", "norm_weight", true),
+    Flag("embedding", "mask_embed", true),
+    Flag("embedding", "rnn_features", true),
+    Name("attention", "placement", "pre"),
+    FromKey("attention", "eps", kEps, kReal),
+    FromKey("attention", "heads", kHeads, kInt),
+    FromKey("attention", "kv_heads", kKvHeads, kInt),
+    FromKey("attention", "key_dim", kKeyDim, kInt),
+    FromKey("attention", "value_dim", kValDim, kInt, Transform::kNone, {}, true),
+    FromKey("attention", "value_dim", kKeyDim, kInt),
+    FromKey("attention", "scale", kKeyDim, kReal, Transform::kRsqrt),
+    FromKey("attention", "window", "attention.sliding_window", kInt, Transform::kNone, "l"),
+    Int("attention", "window", 0, "g"),
+    Name("attention", "rotation", "neox"),
+    FromKey("attention", "rope_dims", kRopeDims, kInt, Transform::kNone, {}, true),
+    FromKey("attention", "rope_dims", kKeyDim, kInt),
+    FromKey("attention", "rope_base", kRopeBase, kReal),
+    Real("attention", "rope_scale", 1.0),
+    Flag("attention", "qk_norm", true),
+    Name("attention", "cache", "injected"),
+    InklingDsparkRing(),
+    Int("attention", "cells", 0, "g"),
+    Flag("attention", "ctx_proj", true),
+    Int("attention", "ctx_taps", 4),
+    Name("ffn", "placement", "pre"),
+    FromKey("ffn", "eps", kEps, kReal),
+    Name("ffn", "activation", "silu"),
+    FromKey("ffn", "hidden", kFfn, kInt),
+    FromKey("final_norm", "eps", kEps, kReal),
+    Flag("output", "gather", true),
+    Flag("output", "markov_rnn", true),
+    FromTensor("output", "markov_folded", "markov_w2.weight"),
+    Flag("output", "markov_folded", false),
+    FromKey("output", "rows", "vocab_size_unpadded", kInt, Transform::kNone, {}, true),
+    FromKey("output", "rows", "llmp.target.vocab_rows", kInt),
+    RequireInt("block_count", 3, false),
+    ParamRule{
+        .key = "sample_from_anchor", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{
+        .key = "has_confidence_head", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{
+        .key = "attention.causal", .type = kBool, .value = {.flag = false}, .optional = true},
+};
+
+constexpr std::array kInklingDsparkGgufCodes = {
+    LayerTypeCode{.value = 1, .type = 'l'},
+    LayerTypeCode{.value = 0, .type = 'g'},
+};
+constexpr std::array kInklingDsparkGgufLists = {
+    ListRequirement{.key = "target_layers", .size = 4},
+};
+constexpr std::array kInklingDsparkGgufRequirements = {
+    ScalarRequirement{.key = "block_size", .positive = true},
+    ScalarRequirement{.key = "attention.value_length", .equals_key = "attention.key_length"},
+};
+constexpr auto kInklingDsparkGgufAuxiliary = Concat(
+    kGgufAuxiliary,
+    std::array{
+        AuxiliaryNamespace{"dflash.vocab_size", "padded vocabulary size, stated by markov_w1"},
+        AuxiliaryNamespace{"dflash.dspark.markov_rank", "Markov rank, stated by markov_w1"},
+        AuxiliaryNamespace{"dflash.has_markov_context",
+                           "Markov context mixing flag, stated by markov_ctx_mix"},
+    });
+constexpr DraftRecipe kInklingDsparkGgufDraft{
+    .shape = DraftRecipe::Shape::kBlock,
+    .depth_key = "dflash.block_size",
+    .fill_key = {},
+    .anchor_row = true,
+    .target_architecture = "inkling2_loop",
+};
+
+constexpr std::array kInklingDsparkGgufAliases = {
+    TensorAlias{"markov_ctx_mix.weight", "dspark_fuse.weight"},
+    TensorAlias{"markov_ctx_norm.weight", "dspark_norm.weight"},
+    TensorAlias{"blk.{layer}.ctx_norm.weight", "blk.{layer}.dflare_norm.weight"},
+};
+
+constexpr Mapping kInkling2DsparkGgufMapping{
+    .architecture = "inkling2_dspark",
+    .source_architectures = kDflash2SourceArchitectures,
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .key_prefix = "dflash",
+    .layer_count_key = "block_count",
+    .context_key = "context_length",
+    .layer_types = "lg",
+    .layer_type_key = "attention.sliding_window_pattern",
+    .layer_type_codes = kInklingDsparkGgufCodes,
+    .slots = kInklingDsparkSlots,
+    .tensors = kInklingDsparkGgufTensors,
+    .params = kInklingDsparkGgufParams,
+    .role = StageRole::kDrafter,
+    .stage = "inkling2_dspark",
+    .reads = kInklingDsparkReads,
+    .policies = kDensePolicies,
+    .draft = &kInklingDsparkGgufDraft,
+    .containers = kGgufContainers,
+    .tensor_aliases = kInklingDsparkGgufAliases,
+    .auxiliary = kInklingDsparkGgufAuxiliary,
+    .requirements = kInklingDsparkGgufRequirements,
+    .lists = kInklingDsparkGgufLists,
+    .extended_components = true,
+};
+
 }  // namespace
 
 const Mapping& Eagle3Mapping() { return kEagle3Mapping; }
 const Mapping& Dflash2GgufMapping() { return kDflash2GgufMapping; }
 const Mapping& Dflash2HfMapping() { return kDflash2HfMapping; }
+const Mapping& DsparkDenseGgufMapping() { return kDsparkDenseGgufMapping; }
+const Mapping& DsparkHfMapping() { return kDsparkHfMapping; }
+const Mapping& DsparkPrismGgufMapping() { return kDsparkPrismGgufMapping; }
 const Mapping& Inkling2DsparkMapping() { return kInkling2DsparkMapping; }
+const Mapping& Inkling2DsparkGgufMapping() { return kInkling2DsparkGgufMapping; }
 
 }  // namespace llmp::spec::mappings

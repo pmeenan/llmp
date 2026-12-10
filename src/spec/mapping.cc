@@ -378,6 +378,8 @@ class LoweredRule {
       case Transform::kPlus:
       case Transform::kLastOfTypeBefore:
       case Transform::kIndex:
+      case Transform::kNot:
+      case Transform::kListSize:
         break;
     }
     return Unary(ExprKind::kFinite, x);
@@ -477,6 +479,10 @@ class LoweredRule {
     if (r.per_layer) x = Unary(ExprKind::kPerLayer, x);
     switch (r.type) {
       case ValueType::kInt:
+        if (r.transform == Transform::kListSize) {
+          x = Unary(ExprKind::kSize, x);
+          break;
+        }
         x = Unary(ExprKind::kAsInt, x);
         if (r.transform == Transform::kPlus)
           x = Binary(ExprKind::kAdd, x, Add({.literal = r.value.integer}));
@@ -511,6 +517,7 @@ class LoweredRule {
                    .names = accepted_});
         } else {
           x = Unary(ExprKind::kAsBool, x);
+          if (r.transform == Transform::kNot) x = Unary(ExprKind::kNot, x);
         }
         break;
       case ValueType::kString:
@@ -1025,7 +1032,8 @@ class Synthesis {
           // when their own tensors are absent): the component binds it
           // through that fallback, at a layer the rule's slot is at.
           const bool fallback_target = std::ranges::any_of(m_.tensors, [&](const TensorRule& r) {
-            if (r.target || r.fallback.empty() || !Present(r.slot)) return false;
+            if (r.target || r.target_fallback || r.fallback.empty() || !Present(r.slot))
+              return false;
             const auto layer = Match(r.fallback, t.name, layers_);
             if (!layer) return false;
             const SlotRule& at = *FindSlot(m_, r.slot);
@@ -1122,6 +1130,14 @@ class Synthesis {
       std::string tensor;
       if (const auto found = bound_.find({i, key}); found != bound_.end()) {
         tensor = found->second;
+      } else if (rule.target_fallback && !target_stage_.empty()) {
+        c.weights.push_back(WeightBinding{
+            .role = std::string(rule.role),
+            .tensor = Expand(rule.fallback.empty() ? rule.pattern : rule.fallback, layer),
+            .part = rule.part,
+            .experts = rule.experts,
+            .stage = std::string(target_stage_)});
+        continue;
       } else if (!rule.fallback.empty()) {
         tensor = Expand(rule.fallback, layer);
         if (!names_.contains(tensor)) {
@@ -2019,7 +2035,11 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::Eagle3Mapping(),
                                  &mappings::Dflash2GgufMapping(),
                                  &mappings::Dflash2HfMapping(),
+                                 &mappings::DsparkDenseGgufMapping(),
+                                 &mappings::DsparkHfMapping(),
+                                 &mappings::DsparkPrismGgufMapping(),
                                  &mappings::Inkling2DsparkMapping(),
+                                 &mappings::Inkling2DsparkGgufMapping(),
                                  &mappings::Qwen35MtpMapping(),
                                  &mappings::Qwen35MoeMtpMapping(),
                                  &mappings::Qwen3TtsCodecMapping(),
@@ -2552,6 +2572,7 @@ std::vector<std::string> SourceKeys(const Mapping& m) {
   if (m.draft) {
     add(m.draft->depth_key);
     add(m.draft->fill_key);
+    add(m.draft->sample_from_anchor_key);
   }
   add(m.layer_count_key);
   add(m.source_layers_key);
@@ -2782,8 +2803,12 @@ Status ValidateMapping(const Mapping& m) {
       return Refuse(std::format("{} read {}", where, r.name),
                     "a layers key of a read other than a layer's tap");
     }
-    if (r.layers_key.empty() && (r.index != 0 || r.entering)) {
+    if (r.layers_key.empty() && (r.index != 0 || r.entering || r.all_layers)) {
       return Refuse(std::format("{} read {}", where, r.name), "an entry of no layers key");
+    }
+    if (r.all_layers &&
+        (r.index != 0 || r.kind != ReadKind::kTap || r.point == TapPoint::kPostFinalNorm)) {
+      return Refuse(std::format("{} read {}", where, r.name), "invalid all_layers read");
     }
   }
   // A policy's own rules are the planner's; here, printable lines.
@@ -2943,7 +2968,8 @@ Status ValidateMapping(const Mapping& m) {
       return Refuse(at, "not a pattern of its slot's site, or twice");
     }
     seen_slots.emplace_back(slot, t.layer_types);
-    if (!t.fallback.empty() && !IsPattern(t.fallback, Layered(t.pattern))) {
+    if (!t.fallback.empty() && !IsPattern(t.fallback, Layered(t.pattern)) &&
+        !(Layered(t.pattern) && IsPattern(t.fallback, false))) {
       return Refuse(at, "a fallback that is not a pattern of its rule's form");
     }
     if (t.layer_offset != 0 &&
@@ -2958,6 +2984,9 @@ Status ValidateMapping(const Mapping& m) {
     }
     if (t.target && (!drafter || !t.fallback.empty() || t.optional)) {
       return Refuse(at, "a target's tensor in a target's mapping, or with a fallback");
+    }
+    if (t.target_fallback && (!drafter || t.target || t.optional || t.unbound)) {
+      return Refuse(at, "target_fallback requires a required bound drafter tensor rule");
     }
     // A source relayout is one small dense parameter's (SourceRelayout):
     // never an expert array's, an unbound tensor's or a target's.
@@ -3012,11 +3041,17 @@ Status ValidateMapping(const Mapping& m) {
     }
     if (static_cast<std::uint8_t>(r.type) > static_cast<std::uint8_t>(ValueType::kInts) ||
         (r.type == ValueType::kInts && (r.key.empty() || r.per_layer)) ||
-        static_cast<std::uint8_t>(r.transform) >
-            static_cast<std::uint8_t>(Transform::kLastOfTypeBefore) ||
+        static_cast<std::uint8_t>(r.transform) > static_cast<std::uint8_t>(Transform::kListSize) ||
         (r.transform != Transform::kNone && r.transform != Transform::kProduct &&
          r.transform != Transform::kPlus && r.transform != Transform::kLastOfTypeBefore &&
+         r.transform != Transform::kNot && r.transform != Transform::kListSize &&
          r.type != ValueType::kReal) ||
+        (r.transform == Transform::kNot &&
+         (r.type != ValueType::kBool || r.slot.empty() || r.key.empty() ||
+          !r.numerator_key.empty() || !r.flag_text.empty() || !r.value.text.empty())) ||
+        (r.transform == Transform::kListSize &&
+         (r.type != ValueType::kInt || r.slot.empty() || r.key.empty() ||
+          !r.numerator_key.empty() || r.per_layer)) ||
         // Its result is a stored layer, which under a schedule is not the
         // stage layer a KV-sharing component reads (D-141).
         (r.transform == Transform::kLastOfTypeBefore && !m.schedule.Empty()) ||
@@ -3380,7 +3415,21 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
         stage.drafting = AnchoredDraft{};
         break;
       case DraftRecipe::Shape::kBlock: {
-        auto depth = integer(recipe.depth_key, recipe.anchor_row ? 2 : 1, UINT32_MAX - 1);
+        bool anchor_row = recipe.anchor_row;
+        if (!recipe.sample_from_anchor_key.empty()) {
+          const auto found = std::ranges::find_if(values, [&](const SourceValue& v) {
+            return MatchesCanonicalKey(drafter, recipe.sample_from_anchor_key, v.key);
+          });
+          if (found != values.end()) {
+            const auto* flag = std::get_if<bool>(&found->value);
+            if (flag == nullptr) {
+              return Refuse(
+                  where, std::format("{} must be a boolean", recipe.sample_from_anchor_key));
+            }
+            anchor_row = !*flag;
+          }
+        }
+        auto depth = integer(recipe.depth_key, anchor_row ? 2 : 1, UINT32_MAX - 1);
         if (!depth) return std::unexpected(depth.error());
         std::int32_t fill_token = 0;
         if (!recipe.fill_key.empty()) {
@@ -3388,9 +3437,8 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
           if (!fill) return std::unexpected(fill.error());
           fill_token = static_cast<std::int32_t>(*fill);
         }
-        stage.drafting =
-            BlockDraft{static_cast<std::uint32_t>(*depth - (recipe.anchor_row ? 1 : 0)), fill_token,
-                       recipe.anchor_row};
+        stage.drafting = BlockDraft{static_cast<std::uint32_t>(*depth - (anchor_row ? 1 : 0)),
+                                    fill_token, anchor_row};
         break;
       }
       case DraftRecipe::Shape::kMtp: {
@@ -3400,11 +3448,11 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
     }
   }
   Stage& target_stage = spec.stages.front();
-  for (const ReadRule& r : drafter.reads) {
-    stage.reads.push_back(
-        {.stage = target_stage.name, .kind = r.kind, .name = std::string(r.name)});
+  const auto emit_read = [&](const ReadRule& r, std::string read_name,
+                             std::uint32_t idx) -> std::expected<void, std::string> {
+    stage.reads.push_back({.stage = target_stage.name, .kind = r.kind, .name = read_name});
     if (r.kind != ReadKind::kTap) {
-      continue;
+      return {};
     }
     // A layer's tap is the target's last layer's, or the one the drafter's
     // source names (the streams entering it: after the layer before).
@@ -3419,25 +3467,25 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
           found == values.end() ? nullptr : std::get_if<std::vector<std::int64_t>>(&found->value);
       const auto count = static_cast<std::int64_t>(target_stage.layers.size());
       const std::int64_t entry =
-          list != nullptr && r.index < list->size() ? (*list)[r.index] : std::int64_t{-1};
+          list != nullptr && idx < list->size() ? (*list)[idx] : std::int64_t{-1};
       if (r.entering ? entry <= 0 || entry > count : entry < 0 || entry >= count) {
         return Refuse(where,
-                      std::format("read {}: {} names no layer of the target's {} ({})", r.name,
+                      std::format("read {}: {} names no layer of the target's {} ({})", read_name,
                                   r.layers_key, count, r.entering ? "entering" : "after"));
       }
       // A list out of order, or naming a layer twice: the references
       // disagree on what it means (vLLM sorts and dedups the layers,
       // model_executor/models/interfaces.py:1568; the trainers concatenate
       // the features in list order), so it is ambiguous and refused.
-      if (r.index > 0 && (*list)[r.index - 1] >= entry) {
+      if (idx > 0 && (*list)[idx - 1] >= entry) {
         return Refuse(where, std::format("read {}: {} does not name ascending distinct layers",
-                                         r.name, r.layers_key));
+                                         read_name, r.layers_key));
       }
       if (r.point == TapPoint::kPostFinalNorm) {
         if (entry != count) {
           return Refuse(
-              where, std::format("read {}: {} post-final-norm entry {} != target layers {}", r.name,
-                                 r.layers_key, entry, count));
+              where, std::format("read {}: {} post-final-norm entry {} != target layers {}",
+                                 read_name, r.layers_key, entry, count));
         }
         tap_layer = 0;
       } else {
@@ -3468,13 +3516,40 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
         point = TapPoint::kStreamMean;
       }
     }
-    const auto tap = std::ranges::find(target_stage.taps, r.name, &FeatureTap::name);
+    const auto tap = std::ranges::find(target_stage.taps, read_name, &FeatureTap::name);
     if (tap == target_stage.taps.end()) {
       target_stage.taps.push_back(
-          {.name = std::string(r.name), .layer = tap_layer, .point = point});
+          {.name = std::move(read_name), .layer = tap_layer, .point = point});
     } else if (tap->point != point || tap->layer != tap_layer) {
       return Refuse(where,
-                    std::format("the target's tap {} is not the one the drafter reads", r.name));
+                    std::format("the target's tap {} is not the one the drafter reads", read_name));
+    }
+    return {};
+  };
+  for (const ReadRule& r : drafter.reads) {
+    if (r.all_layers) {
+      if (r.layers_key.empty()) {
+        return Refuse(where, "all_layers read requires layers_key");
+      }
+      const auto found = std::ranges::find_if(values, [&](const SourceValue& v) {
+        return MatchesCanonicalKey(drafter, r.layers_key, v.key);
+      });
+      const auto* list =
+          found == values.end() ? nullptr : std::get_if<std::vector<std::int64_t>>(&found->value);
+      if (list == nullptr || list->empty() || list->size() > target_stage.layers.size()) {
+        return Refuse(
+            where, std::format("read {}: {} must be a non-empty layer list within target layers",
+                               r.name, r.layers_key));
+      }
+      for (std::uint32_t i = 0; i < list->size(); ++i) {
+        if (auto ok = emit_read(r, std::format("{}_{}", r.name, i), i); !ok) {
+          return std::unexpected(ok.error());
+        }
+      }
+      continue;
+    }
+    if (auto ok = emit_read(r, std::string(r.name), r.index); !ok) {
+      return std::unexpected(ok.error());
     }
   }
   // The drafter's folds are its own artifact's, never merged with the

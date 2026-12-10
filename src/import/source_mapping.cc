@@ -120,6 +120,7 @@ std::uint8_t KeyTypes(const spec::Mapping& m, std::string_view key, bool allow_u
                                                   : spec::IsCanonicalKey(m, rule_key, key));
   };
   if (m.draft && (matches(m.draft->depth_key) || matches(m.draft->fill_key))) add(kInteger);
+  if (m.draft && matches(m.draft->sample_from_anchor_key)) add(kFlag);
   if (matches(m.layer_count_key)) add(kInteger);
   if (matches(m.source_layers_key)) add(kInteger);
   if (matches(m.trailing_layers_key)) add(kInteger);
@@ -146,7 +147,11 @@ std::uint8_t KeyTypes(const spec::Mapping& m, std::string_view key, bool allow_u
     if (!matches(rule.key)) continue;
     switch (rule.type) {
       case spec::ValueType::kInt:
-        add(rule.per_layer ? kInteger | kIntegers : kInteger);
+        if (rule.transform == spec::Transform::kListSize) {
+          add(kIntegers);
+        } else {
+          add(rule.per_layer ? kInteger | kIntegers : kInteger);
+        }
         break;
       case spec::ValueType::kReal:
         add(rule.per_layer ? kInteger | kReal | kReals : kInteger | kReal);

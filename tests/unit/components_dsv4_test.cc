@@ -791,7 +791,8 @@ TEST(ComponentsDsv4Test, AMarkovHeadAndAnInjectedEmbeddingMatchTheirReferences) 
        .tokens = {3, 1}},
   };
   Compare(*head, hf, {}, blocks, kTolerance, kTolerance);
-  EXPECT_FALSE(MakeInstance(C("head.linear", {P("markov", B(true))}), kFacts, Site::kOutput, 0, 5));
+  EXPECT_FALSE(MakeInstance(C("head.linear", {P("markov", B(true)), P("selected", B(true))}),
+                            kFacts, Site::kOutput, 0, 5));
   auto embedding = MakeInstance(C("embedding.inject", {P("eps", R(1e-6)), P("tap", N("features")),
                                                        P("taps", I(3)), P("cells", I(32))}),
                                 kFacts, Site::kEmbedding, 0, 0);
@@ -806,9 +807,10 @@ TEST(ComponentsDsv4Test, AMarkovHeadAndAnInjectedEmbeddingMatchTheirReferences) 
 
 TEST(ComponentsDsv4Test, MarkovConfidenceHeadMatchesItsReference) {
   constexpr std::uint64_t kVocab = 40;
-  // A confidence head requires markov = true.
+  // confidence_bias requires confidence = true.
   EXPECT_FALSE(MakeInstance(
-      C("head.linear", {P("gather", B(false)), P("confidence", B(true)), P("markov", B(false))}),
+      C("head.linear", {P("gather", B(false)), P("confidence", B(false)),
+                        P("confidence_bias", B(true)), P("markov", B(false))}),
       kFacts, Site::kOutput, 0, 5));
 
   auto head = MakeInstance(

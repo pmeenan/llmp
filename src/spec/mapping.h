@@ -209,6 +209,10 @@ struct TensorRule {
   // The pattern's tensor's stored convention (SourceRelayout); kNone: the
   // role's own.
   SourceRelayout relayout = SourceRelayout::kNone;
+  // A drafter tensor that binds the drafter's own tensor when present in the
+  // drafter's source, and otherwise borrows from its target stage (using
+  // `fallback` if non-empty, else `pattern`).
+  bool target_fallback = false;
 };
 
 // kInts: a list of integers (from a key only: a GGUF array, the n-gram
@@ -240,6 +244,10 @@ enum class Transform : std::uint8_t {
   // layer the parameter is read at (kScheduleIndices: the stored layer, the
   // visit, its pass and their counts), a looped layer's pass as data.
   kIndex,
+  // A boolean key's logical negation (`!x`).
+  kNot,
+  // An integer list key's element count as kInt (`list.size()`).
+  kListSize,
 };
 
 // A rule's constant (when it has no key) or a requirement's value.
@@ -390,6 +398,9 @@ struct ReadRule {
   std::string_view layers_key{};
   std::uint32_t index = 0;
   bool entering = false;
+  // When true, expands every entry i in 0..list.size()-1 of `layers_key` as
+  // `<name>_<i>` (dynamic tap count for unified DSpark drafters).
+  bool all_layers = false;
 };
 
 struct Mapping;
@@ -569,6 +580,9 @@ struct DraftRecipe {
   // A block whose first row is its anchor (BlockDraft::anchor_row): depth_key
   // names the block's rows, its proposals one fewer.
   bool anchor_row = false;
+  // Optional boolean source key (`sample_from_anchor`): when present,
+  // `anchor_row = !sample_from_anchor`; when absent, falls back to `anchor_row`.
+  std::string_view sample_from_anchor_key{};
   std::string_view target_architecture{};
   // Additional target architectures this drafter may compose onto (e.g.
   // DFlash2 targets both qwen35 and qwen4exp).

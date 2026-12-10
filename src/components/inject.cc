@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <expected>
 #include <format>
@@ -84,8 +85,42 @@ constexpr std::array kParams{
               .least = 0,
               .most = 1,
               .fallback = 0.0},
+    // GIDD log-SNR conditioning (PrismML Bonsai DSpark: LogSnrEmbed, 128-dim
+    // sinusoidal features for anchor=max_log_snr and mask=min_log_snr mapped
+    // through log_snr_fc1 (+bias) -> SiLU -> log_snr_fc2 (+bias) and added to
+    // the draft token embeddings).
+    ParamSpec{.name = "log_snr",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
+    ParamSpec{.name = "min_log_snr",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = -1e6,
+              .most = 1e6,
+              .fallback = -9.0},
+    ParamSpec{.name = "max_log_snr",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = -1e6,
+              .most = 1e6,
+              .fallback = 9.0},
 };
-enum : std::uint16_t { kTable, kFc, kNorm, kEmbedNorm, kMaskEmbed, kFuseWeight, kRnnNorm };
+enum : std::uint16_t {
+  kTable,
+  kFc,
+  kNorm,
+  kEmbedNorm,
+  kMaskEmbed,
+  kFuseWeight,
+  kRnnNorm,
+  kLogSnrFc1,
+  kLogSnrFc1Bias,
+  kLogSnrFc2,
+  kLogSnrFc2Bias,
+};
 constexpr std::array kRoles{
     WeightRole{.name = "table", .import_transform = {.row_table = true}},
     WeightRole{.name = "fc"},
@@ -93,7 +128,13 @@ constexpr std::array kRoles{
     WeightRole{.name = "embed_norm", .encodings = kNormEncodings, .f32_read = true},
     WeightRole{.name = "mask_embed", .encodings = kNormEncodings, .f32_read = true},
     WeightRole{.name = "fuse_weight", .encodings = kNormEncodings, .f32_read = true},
-    WeightRole{.name = "rnn_norm", .encodings = kNormEncodings, .f32_read = true}};
+    WeightRole{.name = "rnn_norm", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "log_snr_fc1"},
+    WeightRole{.name = "log_snr_fc1_bias", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "log_snr_fc2"},
+    WeightRole{.name = "log_snr_fc2_bias", .encodings = kNormEncodings, .f32_read = true}};
+
+constexpr std::uint64_t kLogSnrFreqs = 128;
 
 std::uint64_t Taps(const Instance& in) { return static_cast<std::uint64_t>(in.params.Int("taps")); }
 
@@ -127,9 +168,6 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const std::uint64_t w = in.stage.width;
   const bool raw = in.params.Flag("raw_taps");
   const bool rnn = in.params.Flag("rnn_features");
-  if (!raw && Rows(in) == 0) {
-    return std::unexpected("embedding.inject requires positive cells unless raw_taps is set");
-  }
   if (rnn && !raw) {
     return std::unexpected("embedding.inject rnn_features requires raw_taps");
   }
@@ -139,10 +177,21 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     out.push_back(Role(kNorm, {w}));
   }
   if (in.params.Flag("norm_weight")) out.push_back(Role(kEmbedNorm, {w}));
-  if (in.params.Flag("mask_embed")) out.push_back(Role(kMaskEmbed, {w}));
+  if (in.params.Flag("mask_embed")) out.push_back(Role(kMaskEmbed, {w, 0}));
   if (rnn) {
     out.push_back(Role(kFuseWeight, {Taps(in), 0}));
     out.push_back(Role(kRnnNorm, {w}));
+  }
+  if (in.params.Flag("log_snr")) {
+    const double min_snr = in.params.Real("min_log_snr");
+    const double max_snr = in.params.Real("max_log_snr");
+    if (!std::isfinite(min_snr) || !std::isfinite(max_snr) || !(max_snr > min_snr)) {
+      return std::unexpected("embedding.inject log_snr requires finite max_log_snr > min_log_snr");
+    }
+    out.push_back(Role(kLogSnrFc1, {kLogSnrFreqs, w}));
+    out.push_back(Role(kLogSnrFc1Bias, {w}));
+    out.push_back(Role(kLogSnrFc2, {w, w}));
+    out.push_back(Role(kLogSnrFc2Bias, {w}));
   }
   return out;
 }
@@ -161,7 +210,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (norm_w) stream = b.Mul(b.RmsNorm(stream, eps), NormScale(b, f.Weight(kEmbedNorm)));
     if (scale != 1.0F) stream = b.Scale(stream, scale);
   } else {
-    const ir::TensorId mask_col = b.Reshape(NormScale(b, f.Weight(kMaskEmbed)), Shape({w, 1}));
+    const ir::TensorId me = NormScale(b, f.Weight(kMaskEmbed));
+    const ir::TensorDesc med = Desc(b, me);
+    const ir::TensorId mask_col = med.ne(1) > 1 ? ir::TensorId{} : b.Reshape(me, Shape({w, 1}));
     const ir::TensorId embed_norm = norm_w ? NormScale(b, f.Weight(kEmbedNorm)) : ir::TensorId{};
     for (const SegmentRows& seg : f.step.segments()) {
       const ir::TensorId tok0 = b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4},
@@ -171,12 +222,74 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       if (scale != 1.0F) anchor = b.Scale(anchor, scale);
       ir::TensorId seg_rows = anchor;
       if (seg.rows > 1) {
-        const ir::TensorId masks =
-            b.Add(b.Fill(Shape({w, static_cast<std::uint64_t>(seg.rows - 1)}), 0.0F), mask_col);
+        const std::uint64_t n_masks = static_cast<std::uint64_t>(seg.rows - 1);
+        ir::TensorId masks{};
+        if (med.ne(1) > 1) {
+          if (n_masks > med.ne(1)) {
+            return std::unexpected(
+                "embedding.inject 2D mask_embed has fewer rows than block mask positions");
+          }
+          const format::Shape msh = Shape({w, n_masks});
+          masks = b.View(me, msh, ViewStrides(med.nb[0], med.nb[1], 0, msh), 0);
+        } else {
+          masks = b.Add(b.Fill(Shape({w, n_masks}), 0.0F), mask_col);
+        }
         seg_rows = b.Concat(anchor, masks, 1);
       }
       stream = stream.valid() ? b.Concat(stream, seg_rows, 1) : seg_rows;
     }
+  }
+  if (in.params.Flag("log_snr")) {
+    // Anchor row: t = (max_snr - min_snr) / (max_snr - min_snr) * 1000 = 1000.
+    // Mask rows:  t = (min_snr - min_snr) / (max_snr - min_snr) * 1000 = 0
+    //   -> sin(0) = 0, cos(0) = 1.
+    constexpr std::uint64_t kHalf = kLogSnrFreqs / 2;
+    std::vector<ir::TensorId> anchor_angles;
+    anchor_angles.reserve(kHalf);
+    for (std::uint64_t i = 0; i < kHalf; ++i) {
+      const float freq =
+          std::exp(-std::log(10000.0F) * static_cast<float>(i) / static_cast<float>(kHalf));
+      anchor_angles.push_back(b.Fill(Shape({1, 1}), 1000.0F * freq));
+    }
+    while (anchor_angles.size() > 1) {
+      std::vector<ir::TensorId> next;
+      next.reserve((anchor_angles.size() + 1) / 2);
+      for (std::size_t i = 0; i < anchor_angles.size(); i += 2) {
+        if (i + 1 < anchor_angles.size()) {
+          next.push_back(b.Concat(anchor_angles[i], anchor_angles[i + 1], 0));
+        } else {
+          next.push_back(anchor_angles[i]);
+        }
+      }
+      anchor_angles = std::move(next);
+    }
+    const ir::TensorId anchor_feat = b.Concat(b.Unary(anchor_angles[0], ir::UnaryFn::kSin),
+                                              b.Unary(anchor_angles[0], ir::UnaryFn::kCos), 0);
+    const ir::TensorId mask_feat =
+        b.Concat(b.Fill(Shape({kHalf, 1}), 0.0F), b.Fill(Shape({kHalf, 1}), 1.0F), 0);
+    const ir::TensorId snr_feat = b.Concat(anchor_feat, mask_feat, 1);
+    const ir::TensorId snr_h = b.Unary(
+        b.Add(b.MatMul(f.Weight(kLogSnrFc1), snr_feat), NormScale(b, f.Weight(kLogSnrFc1Bias))),
+        ir::UnaryFn::kSilu);
+    const ir::TensorId snr_emb =
+        b.Add(b.MatMul(f.Weight(kLogSnrFc2), snr_h), NormScale(b, f.Weight(kLogSnrFc2Bias)));
+    const ir::TensorDesc sd = Desc(b, snr_emb);
+    const format::Shape col_shape = Shape({w, 1});
+    const ir::TensorId anchor_snr =
+        b.View(snr_emb, col_shape, ViewStrides(sd.nb[0], sd.nb[1], 0, col_shape), 0);
+    const ir::TensorId mask_snr =
+        b.View(snr_emb, col_shape, ViewStrides(sd.nb[0], sd.nb[1], 0, col_shape), sd.nb[1]);
+    ir::TensorId snr_all{};
+    for (const SegmentRows& seg : f.step.segments()) {
+      ir::TensorId seg_snr = anchor_snr;
+      if (seg.rows > 1) {
+        const ir::TensorId masks =
+            b.Add(b.Fill(Shape({w, static_cast<std::uint64_t>(seg.rows - 1)}), 0.0F), mask_snr);
+        seg_snr = b.Concat(anchor_snr, masks, 1);
+      }
+      snr_all = snr_all.valid() ? b.Concat(snr_all, seg_snr, 1) : seg_snr;
+    }
+    stream = b.Add(stream, snr_all);
   }
   ir::TensorId features{};
   if (in.params.Flag("rnn_features")) {
@@ -272,15 +385,92 @@ std::expected<void, std::string> Reference(RefIO& io) {
   const std::uint64_t w = in.stage.width;
   if (io.tokens.size() != io.rows()) return std::unexpected("inject embedding reference: tokens");
   const std::span<const float> table = io.weights.at(kTable);
+  const double eps = in.params.Real("eps");
   const double scale = F32(in.params.Real("scale"));
+  const bool norm_w = in.params.Flag("norm_weight");
+  const bool use_mask = in.params.Flag("mask_embed");
+  const std::span<const float> embed_norm = norm_w ? io.weights.at(kEmbedNorm) : std::span<const float>{};
+  const std::span<const float> mask_embed = use_mask ? io.weights.at(kMaskEmbed) : std::span<const float>{};
+  const std::uint64_t mask_rows = use_mask ? mask_embed.size() / w : 0;
+  if (use_mask && (mask_rows == 0 || mask_embed.size() != w * mask_rows)) {
+    return std::unexpected("inject embedding reference: mask_embed shape");
+  }
   io.stream.assign(w * io.rows(), 0.0);
-  for (std::size_t r = 0; r < io.tokens.size(); ++r) {
-    const auto t = static_cast<std::uint64_t>(io.tokens[r]);
-    if (io.tokens[r] < 0 || (t + 1) * w > table.size()) {
-      return std::unexpected("inject embedding reference: a token");
+  std::uint64_t row0 = 0;
+  for (const RefSegment& seg : io.segments) {
+    for (std::uint32_t i = 0; i < seg.rows; ++i) {
+      const std::uint64_t r = row0 + i;
+      if (use_mask && i > 0) {
+        const std::uint64_t mr = mask_rows > 1 ? static_cast<std::uint64_t>(i - 1) : 0;
+        if (mr >= mask_rows) {
+          return std::unexpected("inject embedding reference: 2D mask_embed too short for block");
+        }
+        for (std::uint64_t j = 0; j < w; ++j) {
+          io.stream[(r * w) + j] = static_cast<double>(mask_embed[(mr * w) + j]);
+        }
+        continue;
+      }
+      const auto t = static_cast<std::uint64_t>(io.tokens[r]);
+      if (io.tokens[r] < 0 || (t + 1) * w > table.size()) {
+        return std::unexpected("inject embedding reference: a token");
+      }
+      double sum_sq = 0.0;
+      for (std::uint64_t j = 0; j < w; ++j) {
+        const double v = static_cast<double>(table[(t * w) + j]);
+        io.stream[(r * w) + j] = v;
+        sum_sq += v * v;
+      }
+      if (norm_w) {
+        const double inv = 1.0 / std::sqrt((sum_sq / static_cast<double>(w)) + eps);
+        for (std::uint64_t j = 0; j < w; ++j) {
+          io.stream[(r * w) + j] *= inv * static_cast<double>(embed_norm[j]);
+        }
+      }
+      if (scale != 1.0) {
+        for (std::uint64_t j = 0; j < w; ++j) {
+          io.stream[(r * w) + j] *= scale;
+        }
+      }
     }
-    for (std::uint64_t i = 0; i < w; ++i) {
-      io.stream[(r * w) + i] = static_cast<double>(table[(t * w) + i]) * scale;
+    row0 += seg.rows;
+  }
+  if (in.params.Flag("log_snr")) {
+    constexpr std::uint64_t kHalf = kLogSnrFreqs / 2;
+    std::vector<double> snr_feat(2 * kLogSnrFreqs, 0.0);
+    for (std::uint64_t i = 0; i < kHalf; ++i) {
+      const double freq =
+          std::exp(-std::log(10000.0) * static_cast<double>(i) / static_cast<double>(kHalf));
+      const double angle = 1000.0 * freq;
+      snr_feat[i] = std::sin(angle);
+      snr_feat[kHalf + i] = std::cos(angle);
+      snr_feat[kLogSnrFreqs + i] = 0.0;
+      snr_feat[kLogSnrFreqs + kHalf + i] = 1.0;
+    }
+    std::vector<double> snr_h = Product(io.weights.at(kLogSnrFc1), kLogSnrFreqs, w, snr_feat);
+    const std::span<const float> b1 = io.weights.at(kLogSnrFc1Bias);
+    for (std::uint64_t row = 0; row < 2; ++row) {
+      for (std::uint64_t j = 0; j < w; ++j) {
+        const double v = snr_h[(row * w) + j] + static_cast<double>(b1[j]);
+        snr_h[(row * w) + j] = v / (1.0 + std::exp(-v));
+      }
+    }
+    std::vector<double> snr_emb = Product(io.weights.at(kLogSnrFc2), w, w, snr_h);
+    const std::span<const float> b2 = io.weights.at(kLogSnrFc2Bias);
+    for (std::uint64_t row = 0; row < 2; ++row) {
+      for (std::uint64_t j = 0; j < w; ++j) {
+        snr_emb[(row * w) + j] += static_cast<double>(b2[j]);
+      }
+    }
+    row0 = 0;
+    for (const RefSegment& seg : io.segments) {
+      for (std::uint32_t i = 0; i < seg.rows; ++i) {
+        const std::uint64_t r = row0 + i;
+        const std::uint64_t src = i == 0 ? 0 : 1;
+        for (std::uint64_t j = 0; j < w; ++j) {
+          io.stream[(r * w) + j] += snr_emb[(src * w) + j];
+        }
+      }
+      row0 += seg.rows;
     }
   }
   return {};

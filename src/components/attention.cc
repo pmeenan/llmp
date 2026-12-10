@@ -835,7 +835,7 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.injected &&
       ((d.window == 0 ? d.cells != 0 : d.cells <= d.window) || d.stateless || d.qkv_fused ||
        d.kv_tie || d.padded_v || d.v_norm || d.hidden_norm || d.parallel || d.longrope ||
-       d.sinks || d.chunked_attention || d.attn_temp_tuning || d.qkv_bias || d.output_gate ||
+       d.chunked_attention || d.attn_temp_tuning || d.qkv_bias || d.output_gate ||
        d.separate_output_gate || d.kv_encoding != Encoding::kF16)) {
     return std::unexpected(
         "an injected cache is a full F16 cache (window=0, cells=0) or a windowed F16 ring of more "
@@ -2143,7 +2143,8 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
     }
     const ir::TensorId fuse = parameters.Norm(kCtxFuse);
     const ir::TensorDesc fsd = Desc(b, fuse);
-    if (f.instance.layer >= fsd.ne(1)) {
+    const std::uint64_t fuse_row = fsd.ne(1) == 1 ? 0 : f.instance.layer;
+    if (fuse_row >= fsd.ne(1)) {
       return std::unexpected("ctx_fuse has fewer rows than layer index");
     }
     const ir::TensorId alpha = b.SoftMax(fuse, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
@@ -2157,9 +2158,8 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
           b.Cont(b.View(taps_3d, slice_shape, ViewStrides(t3d.nb[0], t3d.nb[1], t3d.nb[2], slice_shape),
                         std::uint64_t{t} * t3d.nb[1])),
           Shape({d.width, injected}));
-      const ir::TensorId a_t = b.View(alpha, Shape({1, 1}), {4, 4, 4, 4},
-                                      (std::uint64_t{f.instance.layer} * ad.nb[1]) +
-                                          (std::uint64_t{t} * 4));
+      const ir::TensorId a_t =
+          b.View(alpha, Shape({1, 1}), {4, 4, 4, 4}, (fuse_row * ad.nb[1]) + (std::uint64_t{t} * 4));
       const ir::TensorId term = b.Mul(tap_t, a_t);
       mixed = mixed.valid() ? b.Add(mixed, term) : term;
     }
