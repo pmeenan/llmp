@@ -651,6 +651,9 @@ struct AudioTranscriptionRequest {
   bool stream = false;
   double duration_seconds = 0.0;
   std::vector<std::string> ignored;
+  // Keyed HMAC-SHA256 principal scope derived from the HTTP request's bearer
+  // token or x-api-key header (empty in local/unauthenticated mode, D-019).
+  std::string principal_scope;
 };
 
 struct AudioTranscriptionResult {

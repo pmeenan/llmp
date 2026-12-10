@@ -81,9 +81,12 @@ std::expected<WhisperVerifyOutcome, std::string> VerifyWhisperGreedyRows(
     std::uint32_t max_target_positions, std::int32_t eos_token_id, bool is_first_token,
     std::span<const std::int32_t> proposed, const WhisperAllowedMask& mask);
 
-// Proposes up to `max_drafts` history-copy tokens from `local_index` over
-// `local_history`, falling back to `cross_pool` (when non-null) if local
-// history has no match. Truncates at any suppressed or out-of-range token.
+// Proposes up to `max_drafts` history-copy tokens by querying both
+// `local_index` over `local_history` and `cross_pool` (when non-null), picking
+// the winner by longest-suffix tie-break (own wins when unambiguous and
+// `own.match_len >= cross.match_len`; unambiguous cross wins whenever
+// `cross.match_len > own.match_len`, even if own was ambiguous at a shorter
+// length). Truncates at any suppressed or out-of-range token.
 std::vector<std::int32_t> ProposeWhisperHistoryDrafts(
     std::span<const std::int32_t> local_history, execution::HistoryIndex& local_index,
     execution::CrossHistoryPool* cross_pool, const execution::CrossHistoryKey* cross_key,

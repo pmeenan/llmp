@@ -339,7 +339,7 @@ std::uint64_t RequestBytes(const ImageGenerationRequest& request) {
 std::uint64_t RequestBytes(const AudioTranscriptionRequest& request) {
   std::uint64_t bytes = sizeof(AudioTranscriptionRequest) + request.model.capacity() +
                         (request.audio ? request.audio->capacity() : 0) +
-                        request.response_format.capacity();
+                        request.response_format.capacity() + request.principal_scope.capacity();
   if (request.language) {
     bytes += request.language->capacity();
   }

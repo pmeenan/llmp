@@ -118,6 +118,53 @@ TEST(CrossHistoryRing, SegmentAndMediaSentinelsStopContinuationsAndMatching) {
   EXPECT_EQ(after_neg.proposals[0].token, 80);
 }
 
+TEST(CrossHistoryRing, SameConvAppendsStitchAcrossBoundaryWhileDifferentConvSeparates) {
+  ex::CrossHistoryRing ring(1024);
+
+  // Two consecutive delta appends for the same conv_id stitch seamlessly with
+  // no sentinel between them, so n-grams spanning the append boundary match.
+  ring.AppendSegment(/*conv_id=*/1, std::vector<std::int32_t>{10, 11, 12});
+  ring.AppendSegment(/*conv_id=*/1, std::vector<std::int32_t>{13, 14, 15, 20, 21});
+  EXPECT_EQ(ring.live_tokens(), 8U);
+
+  // N-gram [11, 12, 13, 14] straddles the first and second append of conv 1.
+  const auto cross_boundary =
+      ring.ProposeMatch(/*exclude_conv_id=*/99, std::vector<std::int32_t>{11, 12, 13, 14}, 4);
+  EXPECT_FALSE(cross_boundary.ambiguous);
+  EXPECT_EQ(cross_boundary.match_len, 4U);
+  ASSERT_EQ(cross_boundary.proposals.size(), 3U);
+  EXPECT_EQ(cross_boundary.proposals[0].token, 15);
+  EXPECT_EQ(cross_boundary.proposals[1].token, 20);
+  EXPECT_EQ(cross_boundary.proposals[2].token, 21);
+
+  // Full 6-token suffix spanning both appends also matches; self is still excluded.
+  const auto full_span =
+      ring.ProposeMatch(/*exclude_conv_id=*/99, std::vector<std::int32_t>{10, 11, 12, 13, 14, 15},
+                        4);
+  EXPECT_EQ(full_span.match_len, 6U);
+  ASSERT_EQ(full_span.proposals.size(), 2U);
+  EXPECT_EQ(full_span.proposals[0].token, 20);
+  EXPECT_EQ(full_span.proposals[1].token, 21);
+  EXPECT_TRUE(
+      ring.ProposeMatch(/*exclude_conv_id=*/1, std::vector<std::int32_t>{11, 12, 13, 14}, 4)
+          .proposals.empty());
+
+  // Switching conv_id inserts a boundary sentinel: continuations stop and
+  // n-grams cannot bridge from conv 1 into conv 2.
+  ring.AppendSegment(/*conv_id=*/2, std::vector<std::int32_t>{30, 31, 32, 33, 40});
+  EXPECT_EQ(ring.live_tokens(), 14U);
+
+  const auto after_switch =
+      ring.ProposeMatch(/*exclude_conv_id=*/99, std::vector<std::int32_t>{12, 13, 14, 15}, 5);
+  ASSERT_EQ(after_switch.proposals.size(), 2U);
+  EXPECT_EQ(after_switch.proposals[0].token, 20);
+  EXPECT_EQ(after_switch.proposals[1].token, 21);
+
+  const auto bridge_attempt =
+      ring.ProposeMatch(/*exclude_conv_id=*/99, std::vector<std::int32_t>{20, 21, 30, 31}, 2);
+  EXPECT_TRUE(bridge_attempt.proposals.empty());
+}
+
 TEST(CrossHistoryRing, ThirtyTwoTokenBackwardSuffixDisambiguationAcrossConversations) {
   ex::CrossHistoryRing ring(1024);
 

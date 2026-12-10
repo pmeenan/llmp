@@ -115,6 +115,7 @@ void CrossHistoryRing::EvictOldest(std::size_t tokens) {
   const std::uint32_t live = (write_pos_ > oldest) ? (write_pos_ - oldest) : 0U;
   const auto drop = static_cast<std::uint32_t>(std::min<std::size_t>(tokens, live));
   floor_pos_ = oldest + drop;
+  valid_run_ = std::min<std::size_t>(valid_run_, live - drop);
   PruneSegmentsLocked();
 }
 
@@ -132,7 +133,8 @@ std::size_t CrossHistoryRing::live_tokens() const {
 void CrossHistoryRing::AppendSegment(std::uint64_t conv_id, std::span<const std::int32_t> tokens,
                                      std::span<const std::int32_t> excluded_tokens) {
   if (tokens.empty()) return;
-  if (tokens.size() > capacity_) {
+  const bool truncated = tokens.size() > capacity_;
+  if (truncated) {
     tokens = tokens.last(capacity_);
   }
 
@@ -143,15 +145,18 @@ void CrossHistoryRing::AppendSegment(std::uint64_t conv_id, std::span<const std:
     ClearLocked();
   }
 
-  // Separate consecutive segments with a boundary sentinel so continuations
-  // never bridge across distinct segments or conversations.
-  if (write_pos_ > 1U) {
-    tokens_[write_pos_ & mask_] = kBoundarySentinel;
-    ++write_pos_;
-    valid_run_ = 0;
-  }
-
-  if (segments_.empty() || segments_.back().conv_id != conv_id) {
+  // Separate distinct conversations with a boundary sentinel so continuations
+  // never bridge across conversations. Consecutive appends for the same
+  // conversation stitch seamlessly across turn/delta boundaries unless prefix
+  // tokens were truncated to fit capacity.
+  const bool same_conv =
+      !truncated && !segments_.empty() && segments_.back().conv_id == conv_id && write_pos_ > 1U;
+  if (!same_conv) {
+    if (write_pos_ > 1U) {
+      tokens_[write_pos_ & mask_] = kBoundarySentinel;
+      ++write_pos_;
+      valid_run_ = 0;
+    }
     segments_.push_back(SegmentEntry{.start_pos = write_pos_, .conv_id = conv_id});
   }
 

@@ -695,6 +695,7 @@ struct Server::Parse {
     if (parsed) {
       parsed->principal_scope = principal_scope;
       if (literal) literal->options.principal_scope = principal_scope;
+      if (audio_transcription) audio_transcription->principal_scope = principal_scope;
       const std::uint64_t bytes = [&] {
         if (video_job) return RequestBytes(*video_job);
         if (audio_transcription) return RequestBytes(*audio_transcription);

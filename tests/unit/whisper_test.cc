@@ -915,13 +915,16 @@ TEST(WhisperTest, MultiRowCausalMaskAndLayerPosLayout) {
     }
   }
 
-  // Verify ChooseWhisperStageRows canonical selection and bounds.
-  const std::array<std::uint32_t, 3> canonical{1U, 4U, 8U};
+  // Verify ChooseWhisperStageRows canonical selection and bounds (including bucket 16).
+  const std::array<std::uint32_t, 4> canonical{1U, 4U, 8U, 16U};
   EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 1U, 100U), 1U);
   EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 2U, 100U), 4U);
   EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 4U, 100U), 4U);
   EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 5U, 100U), 8U);
   EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 8U, 100U), 8U);
+  EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 9U, 100U), 16U);
+  EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 16U, 100U), 16U);
+  EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 16U, 15U), 8U);
   EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 8U, 5U), 4U);
   EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 4U, 3U), 1U);
 }
@@ -1331,6 +1334,168 @@ TEST(WhisperTest, GreedySpeculativeVerifyBitExactAndAdaptivePause) {
     EXPECT_EQ(verified->emitted, (std::vector<std::int32_t>{15, 3}));
     EXPECT_EQ(verified->accepted_drafts, 2U);
     EXPECT_TRUE(verified->hit_eos_or_limit);
+  }
+}
+
+TEST(WhisperTest, SinglePassVerifyMatchesPerRowReferenceAcrossBuckets) {
+  constexpr std::uint32_t kVocab = 256;
+  constexpr std::int32_t kEos = 240;
+  constexpr std::int32_t kNoTimestamps = 245;
+  constexpr std::uint32_t kMaxTgt = 64;
+  const std::array<std::int32_t, 3> suppress{1, 2, 200};
+  const std::array<std::int32_t, 2> begin_suppress{3, 4};
+  const auto mask =
+      runtime::WhisperAllowedMask::Build(kVocab, kNoTimestamps, suppress, begin_suppress);
+
+  // Reference per-row verification using SelectWhisperGreedyRow.
+  auto ref_verify = [&](std::span<const float> raw, std::uint32_t stage_rows, std::uint32_t cur_pos,
+                        bool is_first_token, std::span<const std::int32_t> proposed)
+      -> std::expected<runtime::WhisperVerifyOutcome, std::string> {
+    runtime::WhisperVerifyOutcome out;
+    std::uint32_t pos = cur_pos;
+    bool first = is_first_token;
+    for (std::size_t r = 0; r <= proposed.size(); ++r) {
+      const auto allowed = first ? std::span<const std::uint8_t>(mask.first)
+                                 : std::span<const std::uint8_t>(mask.normal);
+      auto picked = runtime::SelectWhisperGreedyRow(raw, stage_rows, static_cast<std::uint32_t>(r),
+                                                    mask.vocab_size, allowed);
+      if (!picked) return std::unexpected(std::move(picked.error()));
+      ++pos;
+      ++out.pos_advance;
+      if (*picked == kEos || pos >= kMaxTgt) {
+        out.hit_eos_or_limit = true;
+        break;
+      }
+      out.emitted.push_back(*picked);
+      out.next_token = *picked;
+      first = false;
+      if (r < proposed.size()) {
+        if (*picked == proposed[r]) {
+          ++out.accepted_drafts;
+        } else {
+          break;
+        }
+      }
+    }
+    return out;
+  };
+
+  for (const std::uint32_t stage_rows : {1U, 4U, 8U, 16U}) {
+    std::vector<float> raw(static_cast<std::size_t>(stage_rows) * kVocab, -5.0F);
+    std::vector<std::int32_t> expected_targets(stage_rows);
+    for (std::uint32_t r = 0; r < stage_rows; ++r) {
+      // Decoy suppressed tokens with huge logits.
+      raw[(1U * stage_rows) + r] = 999.0F;
+      raw[(3U * stage_rows) + r] = 50.0F;  // begin_suppress: blocked on row 0, allowed on rows >= 1
+      const std::int32_t tok = (r == 1U) ? 3 : static_cast<std::int32_t>(10 + (r * 3U));
+      // Add an equal-value tie at a higher token ID to verify strict `>` tie-break.
+      raw[(static_cast<std::size_t>(tok) * stage_rows) + r] = 20.0F;
+      if (tok != 3) raw[(static_cast<std::size_t>(tok + 1) * stage_rows) + r] = 20.0F;
+      expected_targets[r] = tok;
+    }
+
+    // All drafts match across the full stage (up to 15 drafts for stage_rows = 16).
+    const std::vector<std::int32_t> all_match(expected_targets.begin(),
+                                              expected_targets.begin() + (stage_rows - 1U));
+    for (const bool is_first : {true, false}) {
+      auto got = runtime::VerifyWhisperGreedyRows(raw, stage_rows, /*cur_pos=*/4U, kMaxTgt, kEos,
+                                                  is_first, all_match, mask);
+      auto ref = ref_verify(raw, stage_rows, /*cur_pos=*/4U, is_first, all_match);
+      ASSERT_TRUE(got.has_value()) << got.error();
+      ASSERT_TRUE(ref.has_value()) << ref.error();
+      EXPECT_EQ(got->emitted, ref->emitted);
+      EXPECT_EQ(got->pos_advance, ref->pos_advance);
+      EXPECT_EQ(got->accepted_drafts, ref->accepted_drafts);
+      EXPECT_EQ(got->hit_eos_or_limit, ref->hit_eos_or_limit);
+      EXPECT_EQ(got->next_token, ref->next_token);
+    }
+
+    // Non-finite detection: NaN on an active row must fail; NaN on an unvisited
+    // row after a mismatch must NOT fail (exact parity with per-row loop).
+    if (stage_rows >= 4U) {
+      auto raw_nan_active = raw;
+      raw_nan_active[(25U * stage_rows) + 1U] = std::numeric_limits<float>::quiet_NaN();
+      auto got_nan = runtime::VerifyWhisperGreedyRows(raw_nan_active, stage_rows, 4U, kMaxTgt, kEos,
+                                                      /*is_first_token=*/true, all_match, mask);
+      EXPECT_FALSE(got_nan.has_value());
+
+      // Force mismatch on row 0 so row 1 is never reached; NaN on row 1 must be ignored.
+      auto mismatched = all_match;
+      mismatched[0] = 99;
+      auto got_unreached = runtime::VerifyWhisperGreedyRows(
+          raw_nan_active, stage_rows, 4U, kMaxTgt, kEos, /*is_first_token=*/true, mismatched, mask);
+      auto ref_unreached =
+          ref_verify(raw_nan_active, stage_rows, 4U, /*is_first_token=*/true, mismatched);
+      ASSERT_TRUE(got_unreached.has_value()) << got_unreached.error();
+      ASSERT_TRUE(ref_unreached.has_value()) << ref_unreached.error();
+      EXPECT_EQ(got_unreached->emitted, ref_unreached->emitted);
+      EXPECT_EQ(got_unreached->accepted_drafts, 0U);
+    }
+  }
+}
+
+TEST(WhisperTest, ProposeWhisperHistoryDraftsLongestSuffixTieBreakAndPrincipalIsolation) {
+  std::vector<std::uint8_t> allowed(1000, 1U);
+  execution::CrossHistoryPool pool(
+      {.max_total_bytes = std::uint64_t{4} << 20U, .ring_capacity = 4096U});
+  const execution::CrossHistoryKey alice{.principal_scope = "alice",
+                                         .tokenizer_fingerprint = "whisper-tok"};
+  const execution::CrossHistoryKey bob{.principal_scope = "bob",
+                                       .tokenizer_fingerprint = "whisper-tok"};
+
+  // Cross history (alice, conv 1) has an 8-token match [10..17] -> [501, 502, 503].
+  pool.AppendSegment(alice, /*conv_id=*/1U,
+                     std::vector<std::int32_t>{10, 11, 12, 13, 14, 15, 16, 17, 501, 502, 503});
+
+  constexpr std::int32_t kSep = execution::HistoryIndex::kBoundarySentinel;
+
+  // 1. Cross wins when unambiguous and strictly longer than own's unambiguous match (8 > 4).
+  {
+    execution::HistoryIndex local_idx;
+    // Own history has a 4-token match [14..17] -> [601, 602], ending with [10..17].
+    const std::vector<std::int32_t> local_hist{14, 15, 16, 17, 601, 602, kSep,
+                                               10, 11, 12, 13, 14,  15,  16,  17};
+    const auto drafts = runtime::ProposeWhisperHistoryDrafts(local_hist, local_idx, &pool, &alice,
+                                                             /*conv_id=*/2U, 4U, allowed);
+    EXPECT_EQ(drafts, (std::vector<std::int32_t>{501, 502, 503}));
+
+    // Principal isolation: bob with the same tokenizer never sees alice's cross match
+    // and falls back to bob's own 4-token local match [601, 602].
+    execution::HistoryIndex bob_idx;
+    const auto bob_drafts = runtime::ProposeWhisperHistoryDrafts(local_hist, bob_idx, &pool, &bob,
+                                                                 /*conv_id=*/2U, 4U, allowed);
+    EXPECT_EQ(bob_drafts, (std::vector<std::int32_t>{601, 602}));
+  }
+
+  // 2. Own wins when unambiguous and own.match_len >= cross.match_len (8 == 8).
+  {
+    execution::HistoryIndex local_idx;
+    const std::vector<std::int32_t> local_hist{10, 11, 12, 13, 14, 15, 16, 17, 701, 702,
+                                               kSep, 10, 11, 12, 13, 14, 15, 16, 17};
+    const auto drafts = runtime::ProposeWhisperHistoryDrafts(local_hist, local_idx, &pool, &alice,
+                                                             /*conv_id=*/2U, 4U, allowed);
+    EXPECT_EQ(drafts, (std::vector<std::int32_t>{701, 702}));
+  }
+
+  // 3. Unambiguous cross wins when own is AMBIGUOUS at a shorter match_len (8 > 4).
+  {
+    execution::HistoryIndex local_idx;
+    const std::vector<std::int32_t> local_hist{14, 15, 16, 17, 801, kSep, 14, 15, 16, 17, 802,
+                                               kSep, 10, 11, 12, 13, 14, 15, 16, 17};
+    const auto drafts = runtime::ProposeWhisperHistoryDrafts(local_hist, local_idx, &pool, &alice,
+                                                             /*conv_id=*/2U, 4U, allowed);
+    EXPECT_EQ(drafts, (std::vector<std::int32_t>{501, 502, 503}));
+  }
+
+  // 4. Own ambiguous at the SAME match_len as cross (8 == 8) suppresses proposal.
+  {
+    execution::HistoryIndex local_idx;
+    const std::vector<std::int32_t> local_hist{
+        10, 11, 12, 13, 14, 15, 16, 17, 801, kSep, 10, 11, 12, 13, 14, 15, 16, 17, 802,
+        kSep, 10, 11, 12, 13, 14, 15, 16, 17};
+    const auto drafts = runtime::ProposeWhisperHistoryDrafts(local_hist, local_idx, &pool, &alice,
+                                                             /*conv_id=*/2U, 4U, allowed);
+    EXPECT_TRUE(drafts.empty());
   }
 }
 

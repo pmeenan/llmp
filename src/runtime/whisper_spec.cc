@@ -4,6 +4,7 @@
 #include "runtime/whisper_spec.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -151,36 +152,131 @@ std::expected<WhisperVerifyOutcome, std::string> VerifyWhisperGreedyRows(
     std::uint32_t max_target_positions, std::int32_t eos_token_id, bool is_first_token,
     std::span<const std::int32_t> proposed, const WhisperAllowedMask& mask) {
   const std::size_t w = proposed.size();
-  if (w + 1U > stage_rows)
+  const std::size_t num_rows = w + 1U;
+  if (stage_rows == 0U || num_rows > stage_rows)
     return std::unexpected("whisper verify proposed count exceeds stage_rows");
-  WhisperVerifyOutcome out;
-  out.emitted.reserve(w + 1U);
+  if (raw.size() < mask.vocab_size * static_cast<std::size_t>(stage_rows))
+    return std::unexpected("whisper decoder logits shorter than vocab_size * rows");
 
-  std::uint32_t pos = cur_pos;
-  bool first = is_first_token;
-  for (std::size_t r = 0; r <= w; ++r) {
-    const auto allowed = first ? std::span<const std::uint8_t>(mask.first)
-                               : std::span<const std::uint8_t>(mask.normal);
-    auto picked = SelectWhisperGreedyRow(raw, stage_rows, static_cast<std::uint32_t>(r),
-                                         mask.vocab_size, allowed);
-    if (!picked) return std::unexpected(std::move(picked.error()));
+  WhisperVerifyOutcome out;
+  out.emitted.reserve(num_rows);
+
+  const auto apply_row = [&](std::size_t r, std::int32_t target, std::uint32_t& pos) -> bool {
     ++pos;
     ++out.pos_advance;
-    const std::int32_t target = *picked;
     if (target == eos_token_id || pos >= max_target_positions) {
       out.hit_eos_or_limit = true;
-      break;
+      return false;
     }
     out.emitted.push_back(target);
     out.next_token = target;
-    first = false;
     if (r < w) {
       if (target == proposed[r]) {
         ++out.accepted_drafts;
       } else {
-        break;
+        return false;
       }
     }
+    return true;
+  };
+
+  std::uint32_t pos = cur_pos;
+  constexpr std::size_t kMaxFastRows = 16U;
+  if (num_rows == 1U || num_rows > kMaxFastRows) {
+    bool first = is_first_token;
+    for (std::size_t r = 0; r < num_rows; ++r) {
+      const auto allowed = first ? std::span<const std::uint8_t>(mask.first)
+                                 : std::span<const std::uint8_t>(mask.normal);
+      auto picked = SelectWhisperGreedyRow(raw, stage_rows, static_cast<std::uint32_t>(r),
+                                           mask.vocab_size, allowed);
+      if (!picked) return std::unexpected(std::move(picked.error()));
+      first = false;
+      if (!apply_row(r, *picked, pos)) break;
+    }
+    return out;
+  }
+
+  // Single-pass contiguous scan over WHCN [stage_rows, 1, vocab_size, 1]:
+  // token `id`'s logits for all rows 0..num_rows-1 lie contiguously at
+  // `logits + id * stage_rows`, avoiding `num_rows` strided passes over vocab.
+  const auto allow0 = is_first_token ? std::span<const std::uint8_t>(mask.first)
+                                     : std::span<const std::uint8_t>(mask.normal);
+  const auto allow_rest = std::span<const std::uint8_t>(mask.normal);
+  const std::size_t max_id0 = std::min(allow0.size(), mask.vocab_size);
+  const std::size_t max_id_rest = std::min(allow_rest.size(), mask.vocab_size);
+  const std::size_t max_id = std::max(max_id0, max_id_rest);
+
+  std::array<float, kMaxFastRows> best_val{};
+  best_val.fill(-std::numeric_limits<float>::infinity());
+  std::array<std::int32_t, kMaxFastRows> best_id{};
+  best_id.fill(-1);
+  std::array<bool, kMaxFastRows> non_finite{};
+
+  const float* logits = raw.data();
+  const std::size_t stride = stage_rows;
+  const std::uint8_t* a0_ptr = allow0.data();
+  const std::uint8_t* an_ptr = allow_rest.data();
+
+  if (max_id0 == max_id_rest) {
+    for (std::size_t id = 0; id < max_id; ++id) {
+      const std::uint8_t a0 = a0_ptr[id];
+      const std::uint8_t an = an_ptr[id];
+      if ((a0 | an) == 0U) continue;
+      const float* row_ptr = logits + (id * stride);
+      if (a0 != 0U) {
+        const float v = row_ptr[0];
+        if (!std::isfinite(v)) {
+          non_finite[0] = true;
+        } else if (v > best_val[0]) {
+          best_val[0] = v;
+          best_id[0] = static_cast<std::int32_t>(id);
+        }
+      }
+      if (an != 0U) {
+        for (std::size_t r = 1; r < num_rows; ++r) {
+          const float v = row_ptr[r];
+          if (!std::isfinite(v)) {
+            non_finite[r] = true;
+          } else if (v > best_val[r]) {
+            best_val[r] = v;
+            best_id[r] = static_cast<std::int32_t>(id);
+          }
+        }
+      }
+    }
+  } else {
+    for (std::size_t id = 0; id < max_id; ++id) {
+      const std::uint8_t a0 = id < max_id0 ? a0_ptr[id] : 0U;
+      const std::uint8_t an = id < max_id_rest ? an_ptr[id] : 0U;
+      if ((a0 | an) == 0U) continue;
+      const float* row_ptr = logits + (id * stride);
+      if (a0 != 0U) {
+        const float v = row_ptr[0];
+        if (!std::isfinite(v)) {
+          non_finite[0] = true;
+        } else if (v > best_val[0]) {
+          best_val[0] = v;
+          best_id[0] = static_cast<std::int32_t>(id);
+        }
+      }
+      if (an != 0U) {
+        for (std::size_t r = 1; r < num_rows; ++r) {
+          const float v = row_ptr[r];
+          if (!std::isfinite(v)) {
+            non_finite[r] = true;
+          } else if (v > best_val[r]) {
+            best_val[r] = v;
+            best_id[r] = static_cast<std::int32_t>(id);
+          }
+        }
+      }
+    }
+  }
+
+  for (std::size_t r = 0; r < num_rows; ++r) {
+    if (non_finite[r]) return std::unexpected("whisper decoder produced non-finite logits");
+    if (best_id[r] < 0) return std::unexpected("whisper decoder had no selectable token");
+    if (!apply_row(r, best_id[r], pos)) break;
   }
   return out;
 }
@@ -193,8 +289,10 @@ std::vector<std::int32_t> ProposeWhisperHistoryDrafts(
   if (max_drafts == 0 || local_history.size() < execution::HistoryIndex::kMinNgram) return out;
 
   local_index.Sync(local_history);
-  auto match = local_index.ProposeMatch(local_history, max_drafts);
-  if (match.proposals.empty() && cross_pool != nullptr && cross_key != nullptr) {
+  const auto own = local_index.ProposeMatch(local_history, max_drafts);
+
+  execution::HistoryMatch cross;
+  if (cross_pool != nullptr && cross_key != nullptr) {
     // Extract trailing contiguous non-sentinel suffix (up to kMaxSuffixMatch).
     std::size_t start = local_history.size();
     const std::size_t floor = local_history.size() > execution::HistoryIndex::kMaxSuffixMatch
@@ -203,12 +301,26 @@ std::vector<std::int32_t> ProposeWhisperHistoryDrafts(
     while (start > floor && local_history[start - 1U] >= 0) --start;
     const auto suffix = local_history.subspan(start);
     if (suffix.size() >= execution::HistoryIndex::kMinNgram) {
-      match = cross_pool->ProposeMatch(*cross_key, conv_id, suffix, max_drafts);
+      cross = cross_pool->ProposeMatch(*cross_key, conv_id, suffix, max_drafts);
     }
   }
 
-  out.reserve(match.proposals.size());
-  for (const auto& prop : match.proposals) {
+  // Longest-suffix tie-break matching Llm::HistoryProposalsMatch:
+  // own wins when unambiguous and own.match_len >= cross.match_len;
+  // unambiguous cross wins whenever cross.match_len > own.match_len
+  // (even if own was ambiguous at a shorter match_len).
+  const bool own_ok = !own.ambiguous && !own.proposals.empty();
+  const bool cross_ok = !cross.ambiguous && !cross.proposals.empty();
+  const execution::HistoryMatch* chosen = nullptr;
+  if (own_ok && (!cross_ok || own.match_len >= cross.match_len)) {
+    chosen = &own;
+  } else if (cross_ok && cross.match_len > own.match_len) {
+    chosen = &cross;
+  }
+  if (chosen == nullptr) return out;
+
+  out.reserve(chosen->proposals.size());
+  for (const auto& prop : chosen->proposals) {
     if (prop.token < 0 || std::cmp_greater_equal(prop.token, allowed_normal.size()) ||
         allowed_normal[static_cast<std::size_t>(prop.token)] == 0U) {
       break;

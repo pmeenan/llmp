@@ -1147,6 +1147,7 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
     std::optional<std::int32_t> forced_lang;
     std::vector<std::int32_t> prompt_tokens;
     std::vector<std::int32_t> history_tokens;
+    execution::CrossHistoryKey cross_key;
     std::uint64_t conv_id = 0;
     float temperature = 0.0F;
     std::uint64_t seed = 0;
@@ -1285,6 +1286,10 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
       reqs[r].history_tokens.assign(reqs[r].prompt_tokens.begin(), reqs[r].prompt_tokens.end());
       reqs[r].history_tokens.push_back(execution::HistoryIndex::kBoundarySentinel);
     }
+    reqs[r].cross_key = execution::CrossHistoryKey{
+        .principal_scope = req.principal_scope,
+        .tokenizer_fingerprint = whisper_tokenizer_fingerprint_,
+    };
     reqs[r].conv_id = whisper_next_conv_id_.fetch_add(1U, std::memory_order_relaxed);
     reqs[r].temperature = static_cast<float>(req.temperature);
     reqs[r].seed = service_detail::RandomSeed();
@@ -1302,17 +1307,14 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
   const auto allowed_mask = WhisperAllowedMask::Build(ctrl.vocab_size, ctrl.no_timestamps_token_id,
                                                       ctrl.suppress_tokens,
                                                       ctrl.begin_suppress_tokens);
-  const execution::CrossHistoryKey cross_key{
-      .principal_scope = "default",
-      .tokenizer_fingerprint = whisper_tokenizer_fingerprint_,
-  };
 
-  // Canonical decoder row counts ({1, 4, 8} capped to max_target_positions):
+  // Canonical decoder row counts ({1, 4, 8, 16} capped to max_target_positions):
   //   - rows = 1 keeps non-speculative 1-row decode 100% fast with CUDA graph replay;
-  //   - rows = 4, 8 accelerate batched prefix prefill and history-copy speculative verify.
+  //   - rows = 4, 8, 16 accelerate batched prefix prefill and history-copy speculative verify.
   std::vector<std::uint32_t> canonical_rows{1U};
   if (ctrl.max_target_positions >= 4U) canonical_rows.push_back(4U);
   if (ctrl.max_target_positions >= 8U) canonical_rows.push_back(8U);
+  if (ctrl.max_target_positions >= 16U) canonical_rows.push_back(16U);
   const std::uint32_t max_stage_rows = canonical_rows.back();
   const std::size_t num_dec_stages = canonical_rows.size();
   const std::uint32_t ports_per_owner =
@@ -1571,8 +1573,8 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
               const std::uint32_t max_drafts =
                   std::min<std::uint32_t>(gamma, std::min(max_stage_rows, avail) - 1U);
               cw.step_proposed = ProposeWhisperHistoryDrafts(
-                  cw.local_history, cw.history_index, whisper_cross_history_.get(), &cross_key,
-                  reqs[r].conv_id, max_drafts, allowed_mask.normal);
+                  cw.local_history, cw.history_index, whisper_cross_history_.get(),
+                  &reqs[r].cross_key, reqs[r].conv_id, max_drafts, allowed_mask.normal);
             }
           }
           cw.step_active_rows = 1U + static_cast<std::uint32_t>(cw.step_proposed.size());
@@ -1836,7 +1838,7 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
                                       cw.generated.end());
         reqs[r].history_tokens.push_back(execution::HistoryIndex::kBoundarySentinel);
         if (whisper_cross_history_) {
-          whisper_cross_history_->AppendSegment(cross_key, reqs[r].conv_id, cw.generated);
+          whisper_cross_history_->AppendSegment(reqs[r].cross_key, reqs[r].conv_id, cw.generated);
         }
       }
       std::vector<tokenizer::TokenId> gen;

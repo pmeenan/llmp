@@ -942,6 +942,7 @@ ChatRequest TranscriptionChat(const AudioTranscriptionRequest& request) {
   chat.sent = ChatRequest::kSentTemperature;
   chat.enable_thinking = false;
   chat.transcribe = true;
+  chat.principal_scope = request.principal_scope;
   std::vector<chat::MessagePart> parts;
   // The client's prompt (a vocabulary or style hint) as its own text,
   // before the clip; no phrasing of ours around it.

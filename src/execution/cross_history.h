@@ -67,9 +67,10 @@ class CrossHistoryRing {
   ~CrossHistoryRing() = default;
 
   // Appends a token segment belonging to `conv_id`. Inserts a boundary
-  // sentinel before the segment when the ring is non-empty, replaces any
-  // negative or `excluded_tokens` entries with `kBoundarySentinel`, and
-  // indexes valid n-grams into the monotonic hash chains.
+  // sentinel when switching from a different conversation (consecutive appends
+  // for the same `conv_id` stitch seamlessly), replaces any negative or
+  // `excluded_tokens` entries with `kBoundarySentinel`, and indexes valid
+  // n-grams into the monotonic hash chains.
   void AppendSegment(std::uint64_t conv_id, std::span<const std::int32_t> tokens,
                      std::span<const std::int32_t> excluded_tokens = {});
 
