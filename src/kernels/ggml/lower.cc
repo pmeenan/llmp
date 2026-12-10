@@ -2902,8 +2902,15 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
       for (std::size_t d = 0; d < 4; ++d) nei[d] = static_cast<std::int64_t>(di.ne(d));
       tensor = ggml_new_tensor(c_, *ti, std::max<int>(1, di.shape().rank), nei.data());
     }
-    outputs.push_back(
-        {.id = n.out[i], .desc = p_.tensor(n.out[i]), .tensor = Ref(tensor), .parts = {}});
+    const TensorId out_id = n.out[i];
+    const bool sole_consumer =
+        out_id.valid() && readers_.at(out_id.v).size() == 1U &&
+        !std::ranges::contains(p_.outputs(), out_id) && !std::ranges::contains(p_.keep(), out_id);
+    outputs.push_back({.id = out_id,
+                       .desc = p_.tensor(out_id),
+                       .tensor = Ref(tensor),
+                       .parts = {},
+                       .sole_consumer = sole_consumer});
   }
   auto call = options_.selected_source->Lower(implementation, n, inputs, outputs);
   if (!call) return std::unexpected(call.error());

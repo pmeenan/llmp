@@ -1642,6 +1642,8 @@ TEST(Fp8MoeGpuTest, ResidentTop1Fp8W8A8GluIntoDownAndCombineMatchesReference) {
   auto op_x = make_dense_op(fm::Encoding::kF32, {kW, kTokens}, f_x);
   auto op_ids = make_dense_op(fm::Encoding::kI32, {kUsed, kTokens}, f_ids);
   auto op_mid = make_dense_op(fm::Encoding::kF32, {kF, kUsed, kTokens}, f_mid);
+  op_mid.id = ir::TensorId{100};
+  op_mid.sole_consumer = true;
   auto op_down_out = make_dense_op(fm::Encoding::kF32, {kW, kUsed, kTokens}, f_down);
   auto op_wt = make_dense_op(fm::Encoding::kF32, {kUsed, kTokens}, f_wt);
   auto op_comb_out = make_dense_op(fm::Encoding::kF32, {kW, kTokens}, f_comb);
@@ -1952,6 +1954,12 @@ TEST(Fp8MoeGpuTest, ResidentTop2Fp8W8A8GluInvalidateScratchCacheMatchesReference
   auto op_x = make_dense_op(fm::Encoding::kF32, {kW, kTokens}, f_x);
   auto op_ids = make_dense_op(fm::Encoding::kI32, {kUsed, kTokens}, f_ids);
   auto op_mid = make_dense_op(fm::Encoding::kF32, {kF, kUsed, kTokens}, f_mid);
+  op_mid.id = ir::TensorId{100};
+  op_mid.sole_consumer = true;
+  auto op_mid_shared = op_mid;
+  op_mid_shared.sole_consumer = false;
+  auto op_mid_other = op_mid;
+  op_mid_other.id = ir::TensorId{200};
   auto op_down_out = make_dense_op(fm::Encoding::kF32, {kW, kUsed, kTokens}, f_down);
   auto op_wt = make_dense_op(fm::Encoding::kF32, {kUsed, kTokens}, f_wt);
   auto op_comb_out = make_dense_op(fm::Encoding::kF32, {kW, kTokens}, f_comb);
@@ -1980,10 +1988,18 @@ TEST(Fp8MoeGpuTest, ResidentTop2Fp8W8A8GluInvalidateScratchCacheMatchesReference
   auto glu_call = (*source)->Lower(*glu_impl, glu_node, glu_ins, glu_outs);
   ASSERT_TRUE(glu_call) << glu_call.error().detail;
 
+  const std::array<kn::SelectedOperand, 1> glu_shared_outs{op_mid_shared};
+  auto glu_shared_call = (*source)->Lower(*glu_impl, glu_node, glu_ins, glu_shared_outs);
+  ASSERT_TRUE(glu_shared_call) << glu_shared_call.error().detail;
+
   const std::array<kn::SelectedOperand, 3> down_ins{op_down_w, op_mid, op_ids};
   const std::array<kn::SelectedOperand, 1> down_outs{op_down_out};
   auto down_call = (*source)->Lower(*down_impl, down_node, down_ins, down_outs);
   ASSERT_TRUE(down_call) << down_call.error().detail;
+
+  const std::array<kn::SelectedOperand, 3> down_other_ins{op_down_w, op_mid_other, op_ids};
+  auto down_other_call = (*source)->Lower(*down_impl, down_node, down_other_ins, down_outs);
+  ASSERT_TRUE(down_other_call) << down_other_call.error().detail;
 
   const std::array<kn::SelectedOperand, 4> comb_ins{op_down_w, op_mid, op_ids, op_wt};
   const std::array<kn::SelectedOperand, 1> comb_outs{op_comb_out};
@@ -2127,6 +2143,65 @@ TEST(Fp8MoeGpuTest, ResidentTop2Fp8W8A8GluInvalidateScratchCacheMatchesReference
     }
     const auto err = Compare(got, ref_f32);
     EXPECT_LT(err.rel_rms, 1e-3) << "storage-reuse down2 mismatch max_abs=" << err.max_abs;
+  }
+
+  // Case F: Ordinary F32 reader alongside a paired down projection
+  // (sole_consumer == false) forces GLU to emit plain F32 into d_mid.
+  {
+    auto launch = (*source)->Launch(0, exec, *stream, {});
+    ASSERT_TRUE(launch) << launch.error().detail;
+    auto b_glu = (*glu_shared_call)->Bind(*glu_impl, **launch, ws);
+    ASSERT_TRUE(b_glu) << b_glu.error().detail;
+    auto b_down = (*down_call)->Bind(*down_impl, **launch, ws);
+    ASSERT_TRUE(b_down) << b_down.error().detail;
+    ASSERT_TRUE((*b_glu)->Run(*native)) << "glu_shared run failed";
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    const auto mid_got = d_mid.Download();
+    const auto mid_err = Compare(mid_got, ref_mid);
+    EXPECT_LT(mid_err.rel_rms, 1e-2) << "ordinary F32 reader saw corrupted d_mid max_abs="
+                                     << mid_err.max_abs;
+    ASSERT_TRUE((*b_down)->Run(*native)) << "down after glu_shared failed";
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    const auto down_got = d_down.Download();
+    EXPECT_LT(Compare(down_got, ref_down).rel_rms, 1e-3);
+  }
+
+  // Case G: Distinct logical TensorId (200 vs 100) reusing the same physical
+  // d_mid address must never pair with GLU_1 or inherit its packed FP8 marker.
+  {
+    auto launch = (*source)->Launch(0, exec, *stream, {});
+    ASSERT_TRUE(launch) << launch.error().detail;
+    auto b_glu = (*glu_call)->Bind(*glu_impl, **launch, ws);
+    ASSERT_TRUE(b_glu) << b_glu.error().detail;
+    auto b_down_other = (*down_other_call)->Bind(*down_impl, **launch, ws);
+    ASSERT_TRUE(b_down_other) << b_down_other.error().detail;
+    ASSERT_TRUE((*b_glu)->Run(*native)) << "glu1 run failed";
+    std::vector<float> f32_input(kPairs * kF, 0.5F);
+    ASSERT_EQ(cudaMemcpyAsync(d_mid.ptr, f32_input.data(), f32_input.size() * sizeof(float),
+                              cudaMemcpyHostToDevice, cuda_stream),
+              cudaSuccess);
+    ASSERT_TRUE((*b_down_other)->Run(*native)) << "down_other run failed";
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    const auto got = d_down.Download();
+    const auto f32_q = quantize_rows(f32_input, kPairs, kF);
+    std::vector<float> ref_f32(kPairs * kW, 0.0f);
+    for (std::uint64_t t = 0; t < kTokens; ++t) {
+      for (std::uint64_t r = 0; r < kW; ++r) {
+        for (std::uint64_t j = 0; j < kUsed; ++j) {
+          const std::uint64_t slot = (t * kUsed) + j;
+          const auto e = static_cast<std::uint64_t>(ids[slot]);
+          double acc = 0.0;
+          for (std::uint64_t c = 0; c < kF; ++c) {
+            acc += static_cast<double>(wd.Value(e, r, c)) *
+                   static_cast<double>(f32_q[(slot * kF) + c]);
+          }
+          ref_f32[(slot * kW) + r] = static_cast<float>(acc);
+        }
+      }
+    }
+    const auto err = Compare(got, ref_f32);
+    EXPECT_LT(err.rel_rms, 1e-3) << "distinct TensorId buffer-reuse mismatch max_abs="
+                                 << err.max_abs;
   }
 
   cudaFree(d_ws);

@@ -61,6 +61,10 @@ struct Geometry {
   bool y_bf16 = false;
   // M3.7 W16B: fused down + MoeCombine outputs [W, T] F32 instead of [W, U, T].
   bool combine_y = false;
+  // Logical IR tensor IDs and sole-consumer proof from lowering (zero runtime cost).
+  ir::TensorId x_id{};
+  ir::TensorId y_id{};
+  bool y_sole_consumer = false;
 };
 // One product's geometry: w [W, N, E], x [W, lanes, T] (flat_x: [W, T]),
 // ids [U, T], y [N, U, T] (combine_y: [N, T] F32).
@@ -131,7 +135,10 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
              .flat_x = flat_x,
              .x_bf16 = x_bf16,
              .y_bf16 = y_bf16,
-             .combine_y = combine_y};
+             .combine_y = combine_y,
+             .x_id = x_in.id,
+             .y_id = y.id,
+             .y_sole_consumer = y.sole_consumer};
   if (!g.ids) return Reject("missing grouped IDs descriptor");
   const auto ids_facts = g.ids.facts();
   for (std::size_t d = 0; d != g.ids_nb.size(); ++d) {
@@ -616,6 +623,7 @@ class ResidentRuntime final : public SelectedLaunch {
   using PairedDownSlot = std::shared_ptr<std::optional<PairedDownTarget>>;
   struct PendingGlu {
     const void* y_buf = nullptr;
+    ir::TensorId y_id{};
     ResidentRoute route{};
     Operand* down_descriptors = nullptr;
     PairedDownSlot target_slot;
@@ -648,6 +656,7 @@ class ResidentRuntime final : public SelectedLaunch {
     bool valid = false;
     void* stream = nullptr;
     const void* owner = nullptr;
+    ir::TensorId tensor_id{};
     const void* buf = nullptr;
     std::uint64_t k = 0;
     const std::int32_t* ids = nullptr;
@@ -684,7 +693,7 @@ class ResidentRuntime final : public SelectedLaunch {
     if (pending_glu_ && pending_glu_->target_slot.get() == slot) pending_glu_.reset();
     if (last_paired_glu_ && last_paired_glu_->target_slot.get() == slot) last_paired_glu_.reset();
   }
-  PairedDownSlot TryPairDown(const void* x_buf, const ResidentRoute& down_route,
+  PairedDownSlot TryPairDown(const void* x_buf, ir::TensorId x_id, const ResidentRoute& down_route,
                              const PairedDownTarget& target) {
     if (!pending_glu_) {
       // A second reader bound to the previous GLU's output before any new GLU
@@ -697,6 +706,7 @@ class ResidentRuntime final : public SelectedLaunch {
       return {};
     }
     if (!down_route.per_slot_input || x_buf == nullptr || pending_glu_->y_buf != x_buf ||
+        !pending_glu_->y_id.valid() || pending_glu_->y_id != x_id ||
         pending_glu_->down_descriptors == nullptr)
       return {};
     const auto& r = pending_glu_->route;
@@ -790,13 +800,13 @@ bool CanConsumePendingFp8Sorted(const Geometry& g, const ResidentRoute& run_rout
                                 const void* x_buf, const void* consumer_owner,
                                 const ResidentRuntime::PendingFp8Sorted& pending,
                                 void* stream_handle) {
-  return pending.valid && pending.owner == consumer_owner &&
-         EligibleForFp8SortedInput(g, run_route, x_buf) && pending.stream == stream_handle &&
-         pending.buf == x_buf && pending.k == g.format.shape.ne[0] &&
-         pending.ids == run_route.ids && pending.ids_stride == run_route.ids_stride &&
-         pending.used == run_route.used && pending.tokens == run_route.tokens &&
-         pending.experts == run_route.experts && pending.groups == run_route.groups &&
-         pending.tile_m == run_route.tile_m;
+  return pending.valid && pending.owner == consumer_owner && pending.tensor_id.valid() &&
+         pending.tensor_id == g.x_id && EligibleForFp8SortedInput(g, run_route, x_buf) &&
+         pending.stream == stream_handle && pending.buf == x_buf &&
+         pending.k == g.format.shape.ne[0] && pending.ids == run_route.ids &&
+         pending.ids_stride == run_route.ids_stride && pending.used == run_route.used &&
+         pending.tokens == run_route.tokens && pending.experts == run_route.experts &&
+         pending.groups == run_route.groups && pending.tile_m == run_route.tile_m;
 }
 class ResidentBoundCall final : public BoundSelectedCall {
  public:
@@ -812,7 +822,7 @@ class ResidentBoundCall final : public BoundSelectedCall {
       runtime_.RegisterNonFp8SlotConsumer(non_fp8_slot_buf_);
     }
     paired_down_slot_ = runtime_.TryPairDown(
-        x_buf, route_,
+        x_buf, geometry_.x_id, route_,
         ResidentRuntime::PairedDownTarget{.owner = this,
                                           .first = route_.first,
                                           .data_pitch = route_.data_pitch,
@@ -1080,6 +1090,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
         x_bf16_bytes_(x_bf16_bytes),
         paired_down_(std::make_shared<std::optional<ResidentRuntime::PairedDownTarget>>()) {
     runtime_.SetPendingGlu({.y_buf = DataOf(geometry_.gate.y),
+                            .y_id = geometry_.gate.y_id,
                             .route = route_,
                             .down_descriptors = down_descriptors_,
                             .target_slot = paired_down_});
@@ -1107,8 +1118,8 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
     const std::uint64_t sorted_need = Fp8SortedPayloadBytes(
         static_cast<std::uint64_t>(route_.tokens) * route_.used, g.format.shape.ne[1]);
     const bool emit_fp8_sorted =
-        paired_down_ && paired_down_->has_value() && g.fp8_w8a8 && g.tokens > 16 && !g.y_bf16 &&
-        y_aligned16 && sorted_need > 0U && g.y_bytes >= sorted_need &&
+        g.y_sole_consumer && paired_down_ && paired_down_->has_value() && g.fp8_w8a8 &&
+        g.tokens > 16 && !g.y_bf16 && y_aligned16 && sorted_need > 0U && g.y_bytes >= sorted_need &&
         !g.format.params.tensor_scale && !geometry_.up.format.params.tensor_scale &&
         (g.format.shape.ne[1] & 127U) == 0U &&
         DecoderOf(g.format) == DecoderId::kFp8ScaledSplit &&
@@ -1208,6 +1219,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
       runtime_.pending_fp8_sorted = {.valid = true,
                                      .stream = stream.handle,
                                      .owner = (**paired_down_).owner,
+                                     .tensor_id = g.y_id,
                                      .buf = DataOf(g.y),
                                      .k = g.format.shape.ne[1],
                                      .ids = route_.ids,
@@ -1473,7 +1485,7 @@ class ResidentCombineBoundCall final : public BoundSelectedCall {
       runtime_.RegisterNonFp8SlotConsumer(non_fp8_slot_buf_);
     }
     paired_down_slot_ = runtime_.TryPairDown(
-        x_buf, route_,
+        x_buf, b.x_id, route_,
         ResidentRuntime::PairedDownTarget{.owner = this,
                                           .first = route_.first,
                                           .data_pitch = route_.data_pitch,

@@ -61,6 +61,9 @@ struct SelectedOperand {
   std::optional<std::uint16_t> side_rows_component{};
   std::optional<ir::WeightRef> paged_weight{};
   std::optional<ir::WeightRef> expert_weight{};
+  // True when lowering proved this output tensor has a single direct reader in
+  // the IR graph (not kept, not a graph output, no view or extra readers).
+  bool sole_consumer = false;
 };
 // NOLINTEND(readability-redundant-member-init)
 struct SelectedWorkspace {
