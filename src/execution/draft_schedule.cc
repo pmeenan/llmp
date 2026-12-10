@@ -359,12 +359,13 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   // One-time plain-decode calibration probe: once positive-width timings are
   // being recorded in this cell, sample w == 0 (drafter skipped) to measure
   // true plain_ms so multi-slot or low-acceptance waves never rely on the
-  // prior plain/draft ratio when deciding whether drafting beats plain decode.
+  // prior plain/draft ratio (or verify-only derived plain_ms) when deciding
+  // whether drafting beats plain decode.
   if (best_w > 0U && state.steps_since_probe >= 1U &&
       (wave_width >= 2U || AvgExpectedTokens(profiles, best_w) < 3.0)) {
     const CostCell& cell = costs_[WaveIndex(wave_width)][band];
-    if (!CostModel(wave_width, band).plain_calibrated &&
-        cell.plain_probe_attempts < kMaxPlainProbeAttempts) {
+    const bool has_direct_plain = cell.timings[0].count > 0U || cell.seeded_plain;
+    if (!has_direct_plain && cell.plain_probe_attempts < kMaxPlainProbeAttempts) {
       std::uint32_t total_pos_obs = 0;
       for (std::size_t w = 1; w < cell.timings.size(); ++w) {
         total_pos_obs += cell.timings[w].count;
@@ -497,6 +498,10 @@ void VerifyWidthSelector::ObserveVerifyOnlyCost(std::uint32_t wave_width, std::s
     ObserveCost(wave_width, context_band, 0U, step_ms);
     return;
   }
+  // Ignore out-of-domain verify-only steps (e.g. 16-row MoE history steps when
+  // max_depth_ == 7) so nonlinear row-count regimes never skew [0..max_depth_]
+  // linear plain_ms estimation.
+  if (history_drafts > max_depth_) return;
   CostCell& cell = costs_[WaveIndex(wave_width)][context_band];
   if (cell.verify_only.count >= 2U && step_ms > 4.0 * cell.verify_only.mean_ms) return;
   const bool had_plain =

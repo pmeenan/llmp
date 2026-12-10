@@ -656,4 +656,85 @@ TEST(VerifyWidthSelectorTest, ObserveVerifyOnlyCostDerivesPlainMsWithoutW0) {
   EXPECT_NEAR(deferred.plain_ms, 16.0, 1e-6);
 }
 
+TEST(VerifyWidthSelectorTest, ObserveVerifyOnlyCostIgnoresOutOfDomainHistoryDrafts) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector sel(7U);
+
+  // Calibrate w >= 1 OLS on [1..7]: c0 = 15.0 ms, c1 = 2.0 ms/row.
+  sel.ObserveCost(1U, 0U, 1U, 17.0);
+  sel.ObserveCost(1U, 0U, 3U, 21.0);
+  sel.ObserveCost(1U, 0U, 7U, 29.0);
+  ASSERT_TRUE(sel.CostModel(1U, 0U).calibrated);
+  ASSERT_FALSE(sel.CostModel(1U, 0U).plain_calibrated);
+
+  // Out-of-domain 16-row MoE history step (history_drafts == 15 > max_depth_ == 7)
+  // must be ignored rather than deriving a distorted plain_ms.
+  sel.ObserveVerifyOnlyCost(1U, 0U, 15U, 95.0);
+  EXPECT_FALSE(sel.CostModel(1U, 0U).plain_calibrated);
+
+  // Valid in-domain observation derives plain_ms = 21.0 - 2.0 * 5 = 11.0, and a
+  // subsequent out-of-domain observation leaves plain_ms untouched.
+  sel.ObserveVerifyOnlyCost(1U, 0U, 5U, 21.0);
+  ASSERT_TRUE(sel.CostModel(1U, 0U).plain_calibrated);
+  EXPECT_NEAR(sel.CostModel(1U, 0U).plain_ms, 11.0, 1e-6);
+  sel.ObserveVerifyOnlyCost(1U, 0U, 15U, 95.0);
+  EXPECT_NEAR(sel.CostModel(1U, 0U).plain_ms, 11.0, 1e-6);
+
+  // Deferred path: out-of-domain verify-only observed before OLS calibrates must
+  // not populate verify_only or unlock plain_calibrated once OLS finishes.
+  sel.ObserveVerifyOnlyCost(2U, 0U, 15U, 95.0);
+  sel.ObserveCost(2U, 0U, 1U, 26.0);
+  sel.ObserveCost(2U, 0U, 2U, 29.0);
+  sel.ObserveCost(2U, 0U, 3U, 32.0);
+  EXPECT_TRUE(sel.CostModel(2U, 0U).calibrated);
+  EXPECT_FALSE(sel.CostModel(2U, 0U).plain_calibrated);
+}
+
+TEST(VerifyWidthSelectorTest, DirectPlainProbeRunsDespiteDerivedPlainOnLowAcceptance) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector sel(7U);
+
+  // Calibrate w >= 1 OLS: c0 = 15.0 ms, c1 = 2.0 ms/row, then derive plain_ms = 14.0 ms
+  // from an in-domain verify-only step (no direct w == 0 observation yet).
+  sel.ObserveCost(1U, 0U, 1U, 17.0);
+  sel.ObserveCost(1U, 0U, 3U, 21.0);
+  sel.ObserveCost(1U, 0U, 7U, 29.0);
+  sel.ObserveVerifyOnlyCost(1U, 0U, 5U, 24.0);
+  const auto derived_cost = sel.CostModel(1U, 0U);
+  ASSERT_TRUE(derived_cost.calibrated);
+  ASSERT_TRUE(derived_cost.plain_calibrated);
+  EXPECT_NEAR(derived_cost.plain_ms, 14.0, 1e-6);
+
+  // Low-acceptance prose (AvgExpectedTokens < 3.0) where best_w > 0 beats derived plain
+  // (E(1) ~ 1.6, 1.6 / 17.0 = 0.094 > 1.0 / 14.0 = 0.071).
+  AcceptanceProfile prose;
+  for (int i = 0; i < 40; ++i) {
+    prose.Observe(ProposalSource::kLearnedDrafter, 7U, (i % 5 < 3) ? 1U : 0U);
+  }
+  const std::array<const AcceptanceProfile*, 1> c1_prose{&prose};
+
+  // Two steady-state non-cold-start steps advance last_best_width and steps_since_probe >= 1.
+  for (int step = 0; step < 2; ++step) {
+    const auto warmup = sel.Choose(c1_prose, 256U, 7U);
+    ASSERT_GT(warmup.width, 0U) << step;
+    ASSERT_FALSE(warmup.cold_start) << step;
+    sel.ObserveStep(c1_prose, 256U, warmup);
+  }
+
+  // Next Choose() must still trigger the 1-time direct w == 0 plain calibration probe
+  // because only derived_plain (not live timings[0] or seeded_plain) is present.
+  const auto probe = sel.Choose(c1_prose, 256U, 7U);
+  EXPECT_EQ(probe.width, 0U);
+  EXPECT_FALSE(probe.probing);
+  sel.ObserveStep(c1_prose, 256U, probe);
+  sel.ObserveCost(1U, 0U, 0U, 14.0);
+
+  // Once live timings[0] is observed, plain calibration probing stops and drafting resumes.
+  for (int step = 0; step < 5; ++step) {
+    const auto after = sel.Choose(c1_prose, 256U, 7U);
+    EXPECT_GT(after.width, 0U) << step;
+    sel.ObserveStep(c1_prose, 256U, after);
+  }
+}
+
 }  // namespace
