@@ -915,6 +915,10 @@ add_executable(sampling_test sampling_test.cc)
 target_link_libraries(sampling_test PRIVATE llmp_sampling llmp_tripwire_metrics)
 llmp_gtest(sampling_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(cross_history_test cross_history_test.cc)
+target_link_libraries(cross_history_test PRIVATE llmp_sampling)
+llmp_gtest(cross_history_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 # The implementation registry and plans (D-053), on fake declarations, and
 # the capabilities selection reads (D-108).
 add_executable(execution_test execution_test.cc)

@@ -185,9 +185,9 @@ TEST_F(SnapshotStoreTest, EmptyPayloadChargesThePinnedMinimumAndBoundsItBeforeAl
   // The header: nine u64 (generation, payload and total bytes, three offset
   // and count pairs: 72), the cursor (4), the
   // optional execution identity (33, then 3 of padding) and the draft
-  // schedule's 37 words (296): 408 bytes, past the pinned minimum of 256.
-  static_assert(llmp::execution::DraftSchedule::kWords == 37);
-  EXPECT_EQ(minimum, 408U);
+  // schedule's 52 words (416): 528 bytes, past the pinned minimum of 256.
+  static_assert(llmp::execution::DraftSchedule::kWords == 52);
+  EXPECT_EQ(minimum, 528U);
   EXPECT_EQ(Occupancy(), before);
   rt::SnapshotStore too_small(*node_, minimum - 1);
   EXPECT_FALSE(Access::Prepare(too_small, issuer));

@@ -1138,11 +1138,13 @@ TEST(AcceptanceProfile, ExpectedTokensAndSerialization) {
   ex::AcceptanceProfile profile;
   EXPECT_EQ(profile.Steps(ex::ProposalSource::kLearnedDrafter), 0U);
   EXPECT_EQ(profile.Steps(ex::ProposalSource::kHistoryCopy), 0U);
+  EXPECT_EQ(profile.Steps(ex::ProposalSource::kCrossHistory), 0U);
 
   // Default conditional is 0.5 for all depths 1..7.
   for (std::size_t d = 1; d <= ex::AcceptanceProfile::kMaxDepth; ++d) {
     EXPECT_DOUBLE_EQ(profile.Conditional(ex::ProposalSource::kLearnedDrafter, d), 0.5);
     EXPECT_DOUBLE_EQ(profile.Conditional(ex::ProposalSource::kHistoryCopy, d), 0.5);
+    EXPECT_DOUBLE_EQ(profile.Conditional(ex::ProposalSource::kCrossHistory, d), 0.5);
   }
 
   // Expected tokens at width W: 1 + sum_{d=1}^W (0.5)^d.
@@ -1177,7 +1179,14 @@ TEST(AcceptanceProfile, ExpectedTokensAndSerialization) {
   EXPECT_EQ(profile.Seen(ex::ProposalSource::kLearnedDrafter, 3), 0U);
   EXPECT_DOUBLE_EQ(d3, 0.5);
 
-  // HistoryCopy source remains at prior.
+  // HistoryCopy and CrossHistory sources remain at prior.
+  EXPECT_DOUBLE_EQ(profile.Conditional(ex::ProposalSource::kHistoryCopy, 1), 0.5);
+  EXPECT_DOUBLE_EQ(profile.Conditional(ex::ProposalSource::kCrossHistory, 1), 0.5);
+
+  profile.Observe(ex::ProposalSource::kCrossHistory, 2, 2);
+  EXPECT_EQ(profile.Steps(ex::ProposalSource::kCrossHistory), 1U);
+  EXPECT_NEAR(profile.Conditional(ex::ProposalSource::kCrossHistory, 1), 0.75, 1e-9);
+  EXPECT_NEAR(profile.Conditional(ex::ProposalSource::kCrossHistory, 2), 0.75, 1e-9);
   EXPECT_DOUBLE_EQ(profile.Conditional(ex::ProposalSource::kHistoryCopy, 1), 0.5);
 
   // Save / Load round trip.
@@ -1368,7 +1377,8 @@ void ExpectIndexMatchesScan(const std::vector<std::int32_t>& sequence, std::size
     index.Sync(history);
     ASSERT_EQ(index.size(), pos);
     const auto got = index.Propose(history, want, std::numeric_limits<std::size_t>::max());
-    const auto expected = ex::ProposeHistoryCopyDrafts(history, want, pos + 1);
+    const auto expected =
+        ex::ProposeHistoryCopyDrafts(history, want, pos + 1, ex::HistoryIndex::kMaxSuffixMatch);
     ASSERT_EQ(got.size(), expected.size()) << "position " << pos;
     for (std::size_t k = 0; k < got.size(); ++k) {
       EXPECT_EQ(got[k].token, expected[k].token) << "position " << pos;
@@ -1424,20 +1434,25 @@ TEST(HistoryIndex, KeepsTheScansCases) {
 }
 
 TEST(HistoryIndex, AgreementIsAmongTheEightMostRecentOccurrences) {
-  // The oldest occurrence of (5 6 7 8 1 2 3 4) continues 7; the nine newer
-  // continue 8.
-  std::vector<std::int32_t> history = {5, 6, 7, 8, 1, 2, 3, 4, 7};
-  for (int k = 0; k < 9; ++k) history.insert(history.end(), {5, 6, 7, 8, 1, 2, 3, 4, 8});
-  history.insert(history.end(), {5, 6, 7, 8, 1, 2, 3, 4});
+  // Unique leading tokens ensure all ten occurrences tie at match_len == 8.
+  // The oldest occurrence of (5 6 7 8 1 2 3 4) continues (7, 9); the nine
+  // newer continue (8, 9).
+  std::vector<std::int32_t> history = {100, 5, 6, 7, 8, 1, 2, 3, 4, 7, 9};
+  for (int k = 1; k <= 9; ++k) {
+    history.insert(history.end(), {100 + k, 5, 6, 7, 8, 1, 2, 3, 4, 8, 9});
+  }
+  history.insert(history.end(), {200, 5, 6, 7, 8, 1, 2, 3, 4});
   ex::HistoryIndex index;
   index.Sync(history);
   // Every occurrence: ambiguous. The eight most recent: unanimous.
-  EXPECT_TRUE(ex::ProposeHistoryCopyDrafts(history, 2, history.size() + 1).empty());
+  EXPECT_TRUE(ex::ProposeHistoryCopyDrafts(history, 2, history.size() + 1,
+                                           ex::HistoryIndex::kMaxSuffixMatch)
+                  .empty());
   EXPECT_TRUE(index.Propose(history, 2, std::numeric_limits<std::size_t>::max()).empty());
   const auto recent = index.Propose(history, 2);
   ASSERT_EQ(recent.size(), 2U);
   EXPECT_EQ(recent[0].token, 8);
-  EXPECT_EQ(recent[1].token, 5);
+  EXPECT_EQ(recent[1].token, 9);
 }
 
 TEST(HistoryIndex, ReachesTheWholeContext) {
@@ -1504,6 +1519,132 @@ TEST(HistoryIndex, SyncExtendsAndRebuildsOnAShorterOrDivergingHistory) {
   EXPECT_EQ(index.size(), 0U);
   EXPECT_EQ(index.bytes(), 0U);
   EXPECT_TRUE(index.Propose({}, 2).empty());
+}
+
+TEST(HistoryIndex, SuffixVerificationDisambiguatesEditedCodeCopy) {
+  // Older pre-edit copy shares only an 8-token tail [201..208] and continues [901, 902, 903].
+  // Newer edited copy shares 20 tokens [101..112, 201..208] and continues [801, 802, 803].
+  std::vector<std::int32_t> history = {
+      500, 501, 502, 503, 201, 202, 203, 204, 205, 206, 207, 208, 901, 902, 903,
+      700, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 201, 202,
+      203, 204, 205, 206, 207, 208, 801, 802, 803, 701, 101, 102, 103, 104, 105,
+      106, 107, 108, 109, 110, 111, 112, 201, 202, 203, 204, 205, 206, 207, 208,
+  };
+  ex::HistoryIndex index;
+  index.Sync(history);
+
+  const auto match = index.ProposeMatch(history, 3);
+  EXPECT_FALSE(match.ambiguous);
+  EXPECT_EQ(match.match_len, 20U);
+  EXPECT_EQ(match.agreeing, 1U);
+  ASSERT_EQ(match.proposals.size(), 3U);
+  EXPECT_EQ(match.proposals[0].token, 801);
+  EXPECT_EQ(match.proposals[1].token, 802);
+  EXPECT_EQ(match.proposals[2].token, 803);
+
+  // Reverse order: 20-token match is older than the 8-token match, still wins.
+  std::vector<std::int32_t> reversed = {
+      101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 201, 202, 203,
+      204, 205, 206, 207, 208, 801, 802, 803, 701, 500, 501, 502, 503, 201, 202,
+      203, 204, 205, 206, 207, 208, 901, 902, 903, 700, 101, 102, 103, 104, 105,
+      106, 107, 108, 109, 110, 111, 112, 201, 202, 203, 204, 205, 206, 207, 208,
+  };
+  index.Sync(reversed);
+  const auto rev_match = index.ProposeMatch(reversed, 3);
+  EXPECT_FALSE(rev_match.ambiguous);
+  EXPECT_EQ(rev_match.match_len, 20U);
+  EXPECT_EQ(rev_match.agreeing, 1U);
+  ASSERT_EQ(rev_match.proposals.size(), 3U);
+  EXPECT_EQ(rev_match.proposals[0].token, 801);
+
+  // Tie at 20 tokens with disagreeing continuations reports ambiguous without falling back.
+  std::vector<std::int32_t> tied = {
+      101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 201, 202, 203, 204,
+      205, 206, 207, 208, 801, 701, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110,
+      111, 112, 201, 202, 203, 204, 205, 206, 207, 208, 901, 702, 101, 102, 103, 104,
+      105, 106, 107, 108, 109, 110, 111, 112, 201, 202, 203, 204, 205, 206, 207, 208,
+  };
+  index.Sync(tied);
+  const auto tied_match = index.ProposeMatch(tied, 3);
+  EXPECT_TRUE(tied_match.ambiguous);
+  EXPECT_EQ(tied_match.match_len, 20U);
+  EXPECT_EQ(tied_match.agreeing, 0U);
+  EXPECT_TRUE(tied_match.proposals.empty());
+
+  // Suffix longer than kMaxSuffixMatch (32) caps match_len at 32.
+  std::vector<std::int32_t> long_block;
+  for (std::int32_t t = 1000; t < 1040; ++t) long_block.push_back(t);
+  std::vector<std::int32_t> capped = long_block;
+  capped.push_back(42);
+  capped.push_back(43);
+  capped.insert(capped.end(), long_block.begin(), long_block.end());
+  index.Sync(capped);
+  const auto cap_match = index.ProposeMatch(capped, 2);
+  EXPECT_EQ(cap_match.match_len, ex::HistoryIndex::kMaxSuffixMatch);
+  ASSERT_EQ(cap_match.proposals.size(), 2U);
+  EXPECT_EQ(cap_match.proposals[0].token, 42);
+  EXPECT_EQ(cap_match.proposals[1].token, 43);
+}
+
+TEST(HistoryIndex, QuerySuffixChainsWithoutMutatingIndex) {
+  const std::vector<std::int32_t> history = {
+      10, 11, 12, 13, 14, 15, 16, 17, 50, 51, 52, 900, 901, 902, 903, 904,
+  };
+  ex::HistoryIndex index;
+  index.Sync(history);
+  const std::uint64_t rebuilds_before = index.rebuilds();
+  EXPECT_TRUE(index.Propose(history, 3).empty());
+
+  // Post-drafter suffix query: last tokens + drafted tokens without modifying index.
+  const std::vector<std::int32_t> drafted_suffix = {10, 11, 12, 13, 14, 15, 16, 17};
+  const auto chained =
+      index.ProposeMatch(history, 3, ex::HistoryQueryOptions{.query_suffix = drafted_suffix});
+  EXPECT_FALSE(chained.ambiguous);
+  EXPECT_EQ(chained.match_len, 8U);
+  EXPECT_EQ(chained.agreeing, 1U);
+  ASSERT_EQ(chained.proposals.size(), 3U);
+  EXPECT_EQ(chained.proposals[0].token, 50);
+  EXPECT_EQ(chained.proposals[1].token, 51);
+  EXPECT_EQ(chained.proposals[2].token, 52);
+
+  // Index state is untouched.
+  EXPECT_EQ(index.size(), history.size());
+  EXPECT_EQ(index.rebuilds(), rebuilds_before);
+  EXPECT_TRUE(index.Propose(history, 3).empty());
+}
+
+TEST(HistoryIndex, SentinelAndExcludedTokensActAsMatchBoundaries) {
+  constexpr std::int32_t kImagePad = 9999;
+  const std::array<std::int32_t, 1> excluded = {kImagePad};
+
+  // Continuation stops before kImagePad and negative sentinel; never proposed.
+  const std::vector<std::int32_t> history = {
+      10, 11, 12, 13, 20, kImagePad, 21, 30, 31, 32, 33, 40, -1, 41, 10, 11, 12, 13,
+  };
+  ex::HistoryIndex index;
+  index.Sync(history);
+
+  const auto pad_match =
+      index.ProposeMatch(history, 4, ex::HistoryQueryOptions{.excluded_tokens = excluded});
+  ASSERT_EQ(pad_match.proposals.size(), 1U);
+  EXPECT_EQ(pad_match.proposals[0].token, 20);
+
+  // Negative sentinel stops continuation even with no excluded_tokens.
+  const std::vector<std::int32_t> query_neg = {30, 31, 32, 33};
+  const auto neg_match =
+      index.ProposeMatch(history, 4, ex::HistoryQueryOptions{.query_suffix = query_neg});
+  ASSERT_EQ(neg_match.proposals.size(), 1U);
+  EXPECT_EQ(neg_match.proposals[0].token, 40);
+
+  // Excluded token inside the suffix prevents matching across it.
+  const std::vector<std::int32_t> across_pad = {
+      1, 2, 3, kImagePad, 4, 5, 6, 77, 88, 1, 2, 3, kImagePad, 4, 5, 6,
+  };
+  index.Sync(across_pad);
+  const auto blocked =
+      index.ProposeMatch(across_pad, 2, ex::HistoryQueryOptions{.excluded_tokens = excluded});
+  EXPECT_TRUE(blocked.proposals.empty());
+  EXPECT_EQ(blocked.match_len, 0U);
 }
 
 TEST(TripwireMetrics, KolmogorovSmirnovPValueAndBoundsJsonRoundTrip) {

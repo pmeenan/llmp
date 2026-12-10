@@ -16,6 +16,7 @@ namespace llmp::execution {
 enum class ProposalSource : std::uint8_t {
   kLearnedDrafter = 0,
   kHistoryCopy = 1,
+  kCrossHistory = 2,
 };
 
 // Tracks conditional acceptance probabilities per depth and per proposal source,
@@ -28,7 +29,7 @@ enum class ProposalSource : std::uint8_t {
 class AcceptanceProfile {
  public:
   static constexpr std::size_t kMaxDepth = 7;
-  static constexpr std::size_t kSourceCount = 2;
+  static constexpr std::size_t kSourceCount = 3;
   static constexpr double kDefaultConditional = 0.5;
   static constexpr double kMemory = 128.0;
 

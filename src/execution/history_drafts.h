@@ -33,23 +33,57 @@ std::vector<DraftProposal> ProposeHistoryCopyDrafts(std::span<const std::int32_t
                                                     std::size_t max_ngram = 8,
                                                     std::size_t min_ngram = 4);
 
+struct HistoryQueryOptions {
+  // Maximum number of matching n-gram occurrences inspected per table walk.
+  std::size_t recent = 8;
+  // Minimum n-gram length to consider (clamped to [kMinNgram, kMaxNgram]).
+  // HistoryIndex keeps n = 4..8 tables (40 B/tok, zero extra RAM), so 4 is the
+  // indexed floor; callers may raise min_ngram for stricter matches.
+  std::size_t min_ngram = 4;
+  // Optional suffix to query instead of `history`'s own suffix (e.g.
+  // `[..., anchor, d_1, ..., d_K]` for post-drafter suffix chaining) without
+  // mutating the index. When empty, `history`'s own suffix is queried.
+  std::span<const std::int32_t> query_suffix = {};
+  // Optional token IDs (e.g. vision `<image_pad>` placeholders) treated as
+  // match boundaries alongside negative sentinel tokens (`< 0`): never matched
+  // across and never proposed.
+  std::span<const std::int32_t> excluded_tokens = {};
+};
+
+struct HistoryMatch {
+  std::vector<DraftProposal> proposals;
+  // Actual backward suffix match length (0 when no match; up to kMaxSuffixMatch).
+  std::size_t match_len = 0;
+  // Number of candidates tied at `match_len` that unanimously agreed on the
+  // returned `proposals` prefix (0 when `proposals` is empty).
+  std::size_t agreeing = 0;
+  // True when candidates tied at `match_len` disagreed on the first continuation
+  // token (returning empty proposals without falling back to shorter n-grams).
+  bool ambiguous = false;
+};
+
 // ProposeHistoryCopyDrafts' rule over a whole context, as hash chains of
 // every n-gram (n = 4..8) ending at each position, newest first: the
 // longest suffix n-gram with an earlier occurrence proposes the most recent
 // occurrence's continuation, cut to the common prefix of the `recent` most
 // recent occurrences' (8 by default; HDraft-a,
 // docs/experiments/m35-hdraft/); an ambiguous longest n-gram proposes
-// nothing. The index holds positions only, never tokens: every comparison
-// and every proposed token is read from the history a call passes, so a
-// stale index can miss an occurrence but never propose a token that history
-// does not hold. Memory: 20 bytes a token of capacity (chains) plus as much
-// again in head tables, capacity a power of two >= the history (about
+// nothing. In the n = 8 chain, each matching candidate's actual backward
+// suffix match length is verified up to `kMaxSuffixMatch` (32 tokens) at zero
+// extra RAM, and continuation unanimity is required only among candidates tied
+// at `best_match_len`. The index holds positions only, never tokens: every
+// comparison and every proposed token is read from the history a call passes,
+// so a stale index can miss an occurrence but never propose a token that
+// history does not hold. Memory: 20 bytes a token of capacity (chains) plus as
+// much again in head tables, capacity a power of two >= the history (about
 // 10 MiB at 262,144 tokens).
 class HistoryIndex {
  public:
   static constexpr std::size_t kMinNgram = 4;
   static constexpr std::size_t kMaxNgram = 8;
+  static constexpr std::size_t kMaxSuffixMatch = 32;
   static constexpr std::size_t kRecent = 8;
+  static constexpr std::int32_t kBoundarySentinel = -1;
   // Chain entries one n's query may visit (a bound on adversarial bucket
   // collisions; HDraft-a hit it about once in 4x10^6 cross-scope queries).
   static constexpr std::size_t kScanLimit = std::size_t{1} << 16U;
@@ -82,6 +116,11 @@ class HistoryIndex {
   // which Sync must have indexed (size() == history.size(); otherwise none).
   std::vector<DraftProposal> Propose(std::span<const std::int32_t> history, std::size_t max_drafts,
                                      std::size_t recent = kRecent) const;
+  // Detailed proposal query supporting 32-token backward suffix metadata,
+  // non-mutating `opts.query_suffix` chaining, and `opts.excluded_tokens`
+  // boundary guards.
+  HistoryMatch ProposeMatch(std::span<const std::int32_t> history, std::size_t max_drafts,
+                            HistoryQueryOptions opts = {}) const;
 
  private:
   static constexpr std::size_t kNs = kMaxNgram - kMinNgram + 1;

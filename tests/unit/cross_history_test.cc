@@ -1,0 +1,285 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "execution/cross_history.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <thread>
+#include <vector>
+
+namespace {
+
+namespace ex = llmp::execution;
+
+TEST(CrossHistoryRing, MatchesOtherConversationAndExcludesSelf) {
+  ex::CrossHistoryRing ring(1024);
+  EXPECT_EQ(ring.capacity(), 1024U);
+  EXPECT_EQ(ring.live_tokens(), 0U);
+  EXPECT_EQ(ex::CrossHistoryRing::BytesFor(ex::CrossHistoryRing::kDefaultCapacity),
+            std::uint64_t{44} << 20U);
+
+  const std::vector<std::int32_t> conv1 = {10, 11, 12, 13, 14, 15, 20, 21, 22};
+  ring.AppendSegment(/*conv_id=*/100, conv1);
+  EXPECT_EQ(ring.live_tokens(), conv1.size());
+  EXPECT_GE(ring.BytesUsed(), ex::CrossHistoryRing::BytesFor(1024));
+
+  const std::vector<std::int32_t> query = {10, 11, 12, 13, 14, 15};
+
+  // Own conversation is strictly excluded.
+  const auto self_hit = ring.ProposeMatch(/*exclude_conv_id=*/100, query, 4);
+  EXPECT_TRUE(self_hit.proposals.empty());
+  EXPECT_EQ(self_hit.match_len, 0U);
+
+  // Another conversation matches and receives ProposalSource::kCrossHistory.
+  const auto cross_hit = ring.ProposeMatch(/*exclude_conv_id=*/200, query, 4);
+  EXPECT_FALSE(cross_hit.ambiguous);
+  EXPECT_EQ(cross_hit.match_len, 6U);
+  EXPECT_EQ(cross_hit.agreeing, 1U);
+  ASSERT_EQ(cross_hit.proposals.size(), 3U);
+  EXPECT_EQ(cross_hit.proposals[0].token, 20);
+  EXPECT_EQ(cross_hit.proposals[1].token, 21);
+  EXPECT_EQ(cross_hit.proposals[2].token, 22);
+  for (const auto& p : cross_hit.proposals) {
+    EXPECT_EQ(p.source, ex::ProposalSource::kCrossHistory);
+    EXPECT_FLOAT_EQ(p.confidence, 1.0F);
+  }
+}
+
+TEST(CrossHistoryRing, WraparoundSelfExpiresOldTokensAndMatchesAcrossPhysicalWrap) {
+  ex::CrossHistoryRing ring(64);
+  ASSERT_EQ(ring.capacity(), 64U);
+
+  // Write an early segment that will be overwritten once >64 tokens are appended.
+  const std::vector<std::int32_t> early = {1, 2, 3, 4, 5, 6, 90, 91, 92};
+  ring.AppendSegment(1, early);
+
+  const std::vector<std::int32_t> early_query = {1, 2, 3, 4, 5, 6};
+  ASSERT_EQ(ring.ProposeMatch(2, early_query, 3).proposals.size(), 3U);
+
+  // Push filler tokens so the ring wraps around past capacity 64, and write a
+  // segment that straddles the physical index 63 -> 0 boundary.
+  std::vector<std::int32_t> filler(52);
+  for (std::size_t i = 0; i < filler.size(); ++i) {
+    filler[i] = 1000 + static_cast<std::int32_t>(i);
+  }
+  ring.AppendSegment(3, filler);
+
+  // This segment crosses the physical wrap boundary of the 64-slot ring.
+  const std::vector<std::int32_t> straddle = {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 77, 78};
+  ring.AppendSegment(4, straddle);
+
+  EXPECT_EQ(ring.live_tokens(), 64U);
+
+  // Early segment must be expired (never returned or dereferenced).
+  const auto expired = ring.ProposeMatch(2, early_query, 3);
+  EXPECT_TRUE(expired.proposals.empty());
+  EXPECT_EQ(expired.match_len, 0U);
+
+  // Straddling segment must match cleanly across the physical wrap boundary.
+  const std::vector<std::int32_t> straddle_query = {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60};
+  const auto wrapped = ring.ProposeMatch(2, straddle_query, 4);
+  EXPECT_FALSE(wrapped.ambiguous);
+  EXPECT_EQ(wrapped.match_len, 11U);
+  ASSERT_EQ(wrapped.proposals.size(), 2U);
+  EXPECT_EQ(wrapped.proposals[0].token, 77);
+  EXPECT_EQ(wrapped.proposals[1].token, 78);
+}
+
+TEST(CrossHistoryRing, SegmentAndMediaSentinelsStopContinuationsAndMatching) {
+  constexpr std::int32_t kImagePad = 8888;
+  const std::array<std::int32_t, 1> excluded = {kImagePad};
+
+  ex::CrossHistoryRing ring(1024);
+  // Two consecutive segments: continuation from seg1 must never bleed into seg2.
+  ring.AppendSegment(1, std::vector<std::int32_t>{10, 11, 12, 13, 20});
+  ring.AppendSegment(2, std::vector<std::int32_t>{30, 31, 32, 33, 40});
+
+  const auto seg1_hit = ring.ProposeMatch(99, std::vector<std::int32_t>{10, 11, 12, 13}, 5);
+  ASSERT_EQ(seg1_hit.proposals.size(), 1U);
+  EXPECT_EQ(seg1_hit.proposals[0].token, 20);
+
+  // Media placeholder excluded on ingest stops continuation and blocks cross-media match.
+  ring.AppendSegment(3, std::vector<std::int32_t>{50, 51, 52, 53, 60, kImagePad, 61, 62}, excluded);
+  const auto media_hit = ring.ProposeMatch(99, std::vector<std::int32_t>{50, 51, 52, 53}, 4);
+  ASSERT_EQ(media_hit.proposals.size(), 1U);
+  EXPECT_EQ(media_hit.proposals[0].token, 60);
+
+  // Negative sentinel inside a segment acts as a boundary.
+  ring.AppendSegment(4, std::vector<std::int32_t>{70, 71, -1, 72, 73, 74, 75, 80});
+  const auto across_neg = ring.ProposeMatch(99, std::vector<std::int32_t>{70, 71, -1, 72, 73}, 2);
+  EXPECT_TRUE(across_neg.proposals.empty());
+  const auto after_neg = ring.ProposeMatch(99, std::vector<std::int32_t>{72, 73, 74, 75}, 2);
+  ASSERT_EQ(after_neg.proposals.size(), 1U);
+  EXPECT_EQ(after_neg.proposals[0].token, 80);
+}
+
+TEST(CrossHistoryRing, ThirtyTwoTokenBackwardSuffixDisambiguationAcrossConversations) {
+  ex::CrossHistoryRing ring(1024);
+
+  // Conv 1 matches only the 8-token tail [201..208] -> continues [901, 902].
+  ring.AppendSegment(
+      1, std::vector<std::int32_t>{500, 501, 201, 202, 203, 204, 205, 206, 207, 208, 901, 902});
+  // Conv 2 matches 20 tokens [101..112, 201..208] -> continues [801, 802].
+  ring.AppendSegment(
+      2, std::vector<std::int32_t>{101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+                                   112, 201, 202, 203, 204, 205, 206, 207, 208, 801, 802});
+
+  const std::vector<std::int32_t> query = {
+      101, 102, 103, 104, 105, 106, 107, 108, 109, 110,
+      111, 112, 201, 202, 203, 204, 205, 206, 207, 208,
+  };
+  const auto match = ring.ProposeMatch(/*exclude_conv_id=*/3, query, 4);
+  EXPECT_FALSE(match.ambiguous);
+  EXPECT_EQ(match.match_len, 20U);
+  EXPECT_EQ(match.agreeing, 1U);
+  ASSERT_EQ(match.proposals.size(), 2U);
+  EXPECT_EQ(match.proposals[0].token, 801);
+  EXPECT_EQ(match.proposals[1].token, 802);
+
+  // If conv 2 is excluded (the caller IS conv 2), falls back to conv 1's 8-token match.
+  const auto fallback = ring.ProposeMatch(/*exclude_conv_id=*/2, query, 4);
+  EXPECT_FALSE(fallback.ambiguous);
+  EXPECT_EQ(fallback.match_len, 8U);
+  ASSERT_EQ(fallback.proposals.size(), 2U);
+  EXPECT_EQ(fallback.proposals[0].token, 901);
+  EXPECT_EQ(fallback.proposals[1].token, 902);
+
+  // Adding a disagreeing 20-token match in conv 4 makes conv 3's query ambiguous at 20.
+  ring.AppendSegment(
+      4, std::vector<std::int32_t>{101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+                                   112, 201, 202, 203, 204, 205, 206, 207, 208, 777, 778});
+  const auto ambig = ring.ProposeMatch(/*exclude_conv_id=*/3, query, 4);
+  EXPECT_TRUE(ambig.ambiguous);
+  EXPECT_EQ(ambig.match_len, 20U);
+  EXPECT_EQ(ambig.agreeing, 0U);
+  EXPECT_TRUE(ambig.proposals.empty());
+}
+
+TEST(CrossHistoryRing, EvictOldestAndClearExpireEntriesInO1) {
+  ex::CrossHistoryRing ring(1024);
+  ring.AppendSegment(1, std::vector<std::int32_t>{10, 11, 12, 13, 20, 21});
+  ring.AppendSegment(2, std::vector<std::int32_t>{30, 31, 32, 33, 40, 41});
+
+  const std::vector<std::int32_t> q1 = {10, 11, 12, 13};
+  const std::vector<std::int32_t> q2 = {30, 31, 32, 33};
+  ASSERT_EQ(ring.ProposeMatch(9, q1, 2).proposals.size(), 2U);
+  ASSERT_EQ(ring.ProposeMatch(9, q2, 2).proposals.size(), 2U);
+
+  // Evict the first segment (6 tokens + 1 boundary sentinel = 7).
+  ring.EvictOldest(7);
+  EXPECT_TRUE(ring.ProposeMatch(9, q1, 2).proposals.empty());
+  ASSERT_EQ(ring.ProposeMatch(9, q2, 2).proposals.size(), 2U);
+
+  ring.Clear();
+  EXPECT_EQ(ring.live_tokens(), 0U);
+  EXPECT_TRUE(ring.ProposeMatch(9, q2, 2).proposals.empty());
+}
+
+TEST(CrossHistoryPool, PrincipalIsolationCrossModelSharingAndLruBudget) {
+  constexpr std::size_t kCap = 256;
+  const std::uint64_t one_ring = ex::CrossHistoryRing::BytesFor(kCap);
+
+  // Budget fits exactly 2 rings.
+  ex::CrossHistoryPool pool(ex::CrossHistoryPoolConfig{
+      .max_total_bytes = 2 * one_ring,
+      .ring_capacity = kCap,
+  });
+
+  const ex::CrossHistoryKey alice_tok1{"alice", "tok-sha-1"};
+  const ex::CrossHistoryKey bob_tok1{"bob", "tok-sha-1"};
+  const ex::CrossHistoryKey alice_tok2{"alice", "tok-sha-2"};
+
+  // Model A and Model B under alice sharing tok-sha-1 share one ring.
+  pool.AppendSegment(alice_tok1, /*conv_id=*/1,
+                     std::vector<std::int32_t>{10, 11, 12, 13, 14, 99, 100});
+  EXPECT_EQ(pool.RingCount(), 1U);
+  EXPECT_EQ(pool.TotalBytes(), one_ring);
+
+  const std::vector<std::int32_t> q_alice = {10, 11, 12, 13, 14};
+  const auto shared_hit = pool.ProposeMatch(alice_tok1, /*exclude_conv_id=*/2, q_alice, 2);
+  ASSERT_EQ(shared_hit.proposals.size(), 2U);
+  EXPECT_EQ(shared_hit.proposals[0].token, 99);
+
+  // Principal isolation: bob with the exact same tokenizer never sees alice's data.
+  EXPECT_TRUE(pool.ProposeMatch(bob_tok1, /*exclude_conv_id=*/2, q_alice, 2).proposals.empty());
+
+  pool.AppendSegment(bob_tok1, /*conv_id=*/10,
+                     std::vector<std::int32_t>{20, 21, 22, 23, 24, 88, 89});
+  EXPECT_EQ(pool.RingCount(), 2U);
+  EXPECT_EQ(pool.TotalBytes(), 2 * one_ring);
+
+  // Touch alice_tok1 so bob_tok1 becomes the LRU victim.
+  ASSERT_NE(pool.Find(alice_tok1), nullptr);
+
+  // Inserting alice_tok2 must evict bob_tok1 (LRU) to stay within budget.
+  pool.AppendSegment(alice_tok2, /*conv_id=*/3,
+                     std::vector<std::int32_t>{30, 31, 32, 33, 34, 77, 78});
+  EXPECT_EQ(pool.RingCount(), 2U);
+  EXPECT_LE(pool.TotalBytes(), 2 * one_ring);
+  EXPECT_EQ(pool.Find(bob_tok1), nullptr);
+  EXPECT_NE(pool.Find(alice_tok1), nullptr);
+  EXPECT_NE(pool.Find(alice_tok2), nullptr);
+
+  // ClearPrincipal removes all of alice's rings.
+  EXPECT_EQ(pool.ClearPrincipal("alice"), 2U);
+  EXPECT_EQ(pool.RingCount(), 0U);
+  EXPECT_EQ(pool.TotalBytes(), 0U);
+
+  // EvictOne on empty pool returns false; works when populated.
+  EXPECT_FALSE(pool.EvictOne());
+  pool.AppendSegment(bob_tok1, 1, std::vector<std::int32_t>{1, 2, 3, 4, 5});
+  EXPECT_TRUE(pool.EvictOne());
+  EXPECT_EQ(pool.RingCount(), 0U);
+
+  // ClearAll empties the pool.
+  pool.AppendSegment(alice_tok1, 1, std::vector<std::int32_t>{1, 2, 3, 4, 5});
+  pool.AppendSegment(bob_tok1, 2, std::vector<std::int32_t>{6, 7, 8, 9, 10});
+  pool.ClearAll();
+  EXPECT_EQ(pool.RingCount(), 0U);
+  EXPECT_EQ(pool.TotalBytes(), 0U);
+
+  // Pool whose budget is smaller than one ring returns nullptr without allocating.
+  ex::CrossHistoryPool tiny(ex::CrossHistoryPoolConfig{
+      .max_total_bytes = one_ring - 1,
+      .ring_capacity = kCap,
+  });
+  EXPECT_EQ(tiny.GetOrCreate(alice_tok1), nullptr);
+  EXPECT_EQ(tiny.RingCount(), 0U);
+  EXPECT_EQ(tiny.TotalBytes(), 0U);
+}
+
+TEST(CrossHistoryRing, ConcurrentReadersAndWriterStayConsistent) {
+  ex::CrossHistoryRing ring(1024);
+  ring.AppendSegment(1, std::vector<std::int32_t>{10, 11, 12, 13, 14, 15, 42, 43});
+
+  std::atomic<bool> stop{false};
+  std::thread writer([&] {
+    for (std::uint64_t iter = 0; iter < 200; ++iter) {
+      ring.AppendSegment(100 + iter, std::vector<std::int32_t>{10, 11, 12, 13, 14, 15, 42, 43});
+    }
+    stop.store(true, std::memory_order_release);
+  });
+
+  std::vector<std::thread> readers;
+  for (int r = 0; r < 4; ++r) {
+    readers.emplace_back([&] {
+      const std::vector<std::int32_t> q = {10, 11, 12, 13, 14, 15};
+      while (!stop.load(std::memory_order_acquire)) {
+        const auto m = ring.ProposeMatch(999999, q, 2);
+        if (!m.proposals.empty()) {
+          EXPECT_EQ(m.proposals[0].token, 42);
+        }
+      }
+    });
+  }
+
+  writer.join();
+  for (auto& t : readers) t.join();
+}
+
+}  // namespace

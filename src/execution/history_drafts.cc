@@ -92,6 +92,14 @@ std::size_t CapacityFor(std::size_t tokens) {
   return std::bit_ceil(std::max<std::size_t>(tokens, 1024));
 }
 
+bool IsBoundaryToken(std::int32_t token, std::span<const std::int32_t> excluded) {
+  if (token < 0) return true;
+  for (const std::int32_t ex : excluded) {
+    if (token == ex) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 std::uint64_t HistoryIndex::BytesFor(std::size_t tokens) {
@@ -169,17 +177,34 @@ HistoryIndex::Synced HistoryIndex::Sync(std::span<const std::int32_t> history) {
   return Synced::kExtended;
 }
 
-std::vector<DraftProposal> HistoryIndex::Propose(std::span<const std::int32_t> history,
-                                                 std::size_t max_drafts, std::size_t recent) const {
-  if (max_drafts == 0 || recent == 0 || history.size() != size_ || size_ <= kMinNgram) return {};
+HistoryMatch HistoryIndex::ProposeMatch(std::span<const std::int32_t> history,
+                                        std::size_t max_drafts, HistoryQueryOptions opts) const {
+  const std::size_t min_n = std::clamp(opts.min_ngram, kMinNgram, kMaxNgram);
+  if (max_drafts == 0 || opts.recent == 0 || history.size() != size_ || size_ <= min_n) return {};
+
+  const auto query = opts.query_suffix.empty() ? history : opts.query_suffix;
+  const std::size_t q_len = query.size();
+  const std::size_t max_check = std::min(q_len, kMaxSuffixMatch);
+  std::size_t valid_suffix_len = 0;
+  while (valid_suffix_len < max_check &&
+         !IsBoundaryToken(query[q_len - 1 - valid_suffix_len], opts.excluded_tokens)) {
+    ++valid_suffix_len;
+  }
+  if (valid_suffix_len < min_n) return {};
+
   const std::size_t stop = history.size();
-  const std::int32_t* last = history.data() + stop - 1;
-  for (std::size_t n = std::min(kMaxNgram, stop); n >= kMinNgram; --n) {
-    std::uint32_t link = head_[n - kMinNgram][HashGram(last, n) & mask_];
+  const std::int32_t* q_last = query.data() + q_len - 1;
+
+  for (std::size_t n = std::min(kMaxNgram, valid_suffix_len); n >= min_n; --n) {
+    std::uint32_t link = head_[n - kMinNgram][HashGram(q_last, n) & mask_];
     std::size_t visited = 0;
+    std::size_t matched = 0;
     std::optional<std::size_t> first;
+    std::size_t best_match_len = 0;
     std::size_t count = 0;
     std::size_t agreeing = 0;
+    bool ambiguous = false;
+
     while (link != 0) {
       const std::size_t end = link - 1;
       link = prev_[n - kMinNgram][end];
@@ -187,23 +212,68 @@ std::vector<DraftProposal> HistoryIndex::Propose(std::span<const std::int32_t> h
       // The suffix itself (and any n-gram ending at the last position) has no
       // continuation; an n-gram needs n tokens.
       if (end + 1 >= stop || end + 1 < n) continue;
-      if (!std::equal(last - (n - 1), last + 1, history.data() + end - (n - 1))) continue;
-      if (!first) {
-        // The most recent occurrence: its continuation, to the budget.
-        first = end;
-        count = std::min(max_drafts, stop - (end + 1));
-      } else {
-        // Older occurrences end earlier, so each has at least `count` tokens.
-        std::size_t common = 0;
-        while (common < count && history[end + 1 + common] == history[*first + 1 + common]) {
-          ++common;
-        }
-        count = common;
-        if (count == 0) return {};  // ambiguous longest n-gram: no shorter retry
+      if (!std::equal(q_last - (n - 1), q_last + 1, history.data() + end - (n - 1))) continue;
+
+      const std::size_t max_avail = std::min(max_drafts, stop - (end + 1));
+      std::size_t avail = 0;
+      while (avail < max_avail &&
+             !IsBoundaryToken(history[end + 1 + avail], opts.excluded_tokens)) {
+        ++avail;
       }
-      if (++agreeing >= recent) break;
+      if (avail == 0) continue;
+
+      std::size_t match_len = n;
+      if (n == kMaxNgram) {
+        const std::size_t max_back = std::min(valid_suffix_len, end + 1);
+        while (match_len < max_back && history[end - match_len] == query[q_len - 1 - match_len]) {
+          ++match_len;
+        }
+      }
+
+      if (!first || match_len > best_match_len) {
+        best_match_len = match_len;
+        first = end;
+        count = avail;
+        agreeing = 1;
+        ambiguous = false;
+      } else if (match_len == best_match_len) {
+        if (count > 0) {
+          const std::size_t limit = std::min(count, avail);
+          std::size_t common = 0;
+          while (common < limit && history[end + 1 + common] == history[*first + 1 + common]) {
+            ++common;
+          }
+          count = common;
+          if (count == 0) {
+            ambiguous = true;
+            agreeing = 0;
+            // Ambiguous longest possible match: stop walking without retrying shorter n-grams.
+            if (n < kMaxNgram || best_match_len == valid_suffix_len) {
+              return HistoryMatch{
+                  .proposals = {},
+                  .match_len = best_match_len,
+                  .agreeing = 0,
+                  .ambiguous = true,
+              };
+            }
+          } else {
+            ++agreeing;
+          }
+        }
+      }
+
+      if (++matched >= opts.recent) break;
     }
+
     if (first) {
+      if (count == 0) {
+        return HistoryMatch{
+            .proposals = {},
+            .match_len = best_match_len,
+            .agreeing = 0,
+            .ambiguous = ambiguous,
+        };
+      }
       std::vector<DraftProposal> proposals;
       proposals.reserve(count);
       for (std::size_t k = 0; k < count; ++k) {
@@ -213,10 +283,20 @@ std::vector<DraftProposal> HistoryIndex::Propose(std::span<const std::int32_t> h
             .confidence = 1.0F,
         });
       }
-      return proposals;
+      return HistoryMatch{
+          .proposals = std::move(proposals),
+          .match_len = best_match_len,
+          .agreeing = agreeing,
+          .ambiguous = false,
+      };
     }
   }
   return {};
+}
+
+std::vector<DraftProposal> HistoryIndex::Propose(std::span<const std::int32_t> history,
+                                                 std::size_t max_drafts, std::size_t recent) const {
+  return ProposeMatch(history, max_drafts, HistoryQueryOptions{.recent = recent}).proposals;
 }
 
 std::vector<DraftProposal> MergeDraftProposals(std::span<const DraftProposal> learned,
