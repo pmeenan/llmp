@@ -144,7 +144,9 @@ void Run(std::uint32_t rows, std::uint32_t blocks) {
           }
           return {};
         }));
-    if (graph.nodes() != kNodes * (layout.tiles() == 1 ? 3U : 4U))
+    const std::size_t per_select =
+        (rows <= kg::kQsaTopKVecRows ? 0U : 1U) + (layout.tiles() == 1 ? 2U : 3U);
+    if (graph.nodes() != kNodes * per_select)
       Fail("capture has the wrong paid kernel count");
     // Poison output before a replay proves the captured graph writes the output.
     Check(cudaMemset(output->data, 0x7b, output_bytes));
