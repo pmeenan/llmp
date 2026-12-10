@@ -823,4 +823,41 @@ TEST(VerifyBucketCostsTest, ExportSeedAndProbeBackoff) {
   EXPECT_TRUE(dst.ShouldProbe(2U, 0U, 3U));
 }
 
+TEST(VerifyWidthSelectorTest, MtpDepth3DropsToPlainAtC4WhenPlainBeatsMtp) {
+  using llmp::execution::AcceptanceProfile;
+  using llmp::execution::ProposalSource;
+  using llmp::execution::VerifyWidthSelector;
+
+  VerifyWidthSelector sel(3U, /*autoregressive=*/true);
+  AcceptanceProfile prose;
+  // ~50% per-token acceptance (E(1)~1.5, E(2)~1.75, E(3)~1.875)
+  for (int i = 0; i < 40; ++i) {
+    prose.Observe(ProposalSource::kLearnedDrafter, 3U, (i % 2 == 0) ? 1U : 0U);
+  }
+  const std::array<const AcceptanceProfile*, 4> c4{&prose, &prose, &prose, &prose};
+  const std::array<const AcceptanceProfile*, 1> c1{&prose};
+
+  // Autoregressive MTP must ignore history-only verify steps (history_drafts >= 1)
+  // for derived_plain estimation, relying only on direct w == 0 observations.
+  sel.ObserveCost(4U, 0U, 1U, 62.0);
+  sel.ObserveCost(4U, 0U, 2U, 73.0);
+  sel.ObserveCost(4U, 0U, 3U, 85.0);
+  sel.ObserveVerifyOnlyCost(4U, 0U, 3U, 42.0);
+  EXPECT_FALSE(sel.CostModel(4U, 0U).plain_calibrated);
+
+  // Direct plain observation via ObserveVerifyOnlyCost(..., 0U, ...) calibrates plain_ms
+  // and drops C=4 MTP to plain decode (w == 0) when plain beats MTP.
+  sel.ObserveVerifyOnlyCost(4U, 0U, 0U, 36.8);
+  EXPECT_TRUE(sel.CostModel(4U, 0U).plain_calibrated);
+  EXPECT_EQ(sel.Choose(c4, 256U, 3U).width, 0U);
+
+  // Meanwhile at C=1: plain is 25.3 ms (39.5 tok/s), MTP w=1..3 is 29..34 ms
+  // (faster per token than plain -> keeps drafting).
+  sel.ObserveCost(1U, 0U, 0U, 25.3);
+  sel.ObserveCost(1U, 0U, 1U, 29.0);
+  sel.ObserveCost(1U, 0U, 2U, 31.5);
+  sel.ObserveCost(1U, 0U, 3U, 34.0);
+  EXPECT_GT(sel.Choose(c1, 256U, 3U).width, 0U);
+}
+
 }  // namespace

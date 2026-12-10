@@ -156,7 +156,7 @@ class VerifyWidthSelector {
     bool cold_start = false;  // true when held at max_depth by the C=1 short-prompt guard
   };
 
-  explicit VerifyWidthSelector(std::uint32_t max_depth = 7);
+  explicit VerifyWidthSelector(std::uint32_t max_depth = 7, bool autoregressive = false);
 
   std::span<const std::uint32_t> buckets() const noexcept { return buckets_; }
   std::uint32_t max_depth() const noexcept { return max_depth_; }
@@ -236,6 +236,7 @@ class VerifyWidthSelector {
                            std::uint32_t cap) const noexcept;
 
   std::uint32_t max_depth_;
+  bool autoregressive_ = false;
   std::vector<std::uint32_t> buckets_;
   std::array<std::array<CostCell, kContextBands>, kMaxWaveWidth> costs_{};
   std::array<ProbeState, kMaxWaveWidth> probes_{};

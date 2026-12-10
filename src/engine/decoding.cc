@@ -160,7 +160,9 @@ DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveCompos
       policy_(std::move(policy)),
       verify_width_((mode_.drafters.size() == 1 && mode_.drafters[0].adaptive_verify)
                         ? mode_.drafters[0].max_depth
-                        : 1U) {
+                        : 1U,
+                    mode_.drafters.size() == 1 &&
+                        mode_.drafters[0].shape == DrafterSpec::Shape::kAutoregressive) {
   const std::uint32_t slots = runner.slots().slots();
   cursor_.assign(std::size_t{slots} * mode_.drafters.size(), 0);
   std::vector<double> costs;
@@ -1390,6 +1392,15 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         for (const std::size_t i : verify_width_units) {
           units[i].depth[0] = 0U;
           units[i].full_cut = true;
+        }
+      } else if (mode_.drafters[0].shape == DrafterSpec::Shape::kAutoregressive) {
+        // Autoregressive drafters (e.g. MTP) pay per draft step, so trim
+        // depth pre-draft rather than running max_depth steps and discarding.
+        for (const std::size_t i : verify_width_units) {
+          if (verify_width_sel->width < units[i].depth[0]) {
+            units[i].depth[0] = verify_width_sel->width;
+            if (units[i].full_depth) units[i].full_depth = units[i].depth[0];
+          }
         }
       }
     }

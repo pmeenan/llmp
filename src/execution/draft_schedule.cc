@@ -157,9 +157,10 @@ std::size_t WaveIndex(std::uint32_t wave_width) noexcept {
 
 }  // namespace
 
-VerifyWidthSelector::VerifyWidthSelector(std::uint32_t max_depth)
+VerifyWidthSelector::VerifyWidthSelector(std::uint32_t max_depth, bool autoregressive)
     : max_depth_(
-          std::clamp(max_depth, 1U, static_cast<std::uint32_t>(AcceptanceProfile::kMaxDepth))) {
+          std::clamp(max_depth, 1U, static_cast<std::uint32_t>(AcceptanceProfile::kMaxDepth))),
+      autoregressive_(autoregressive) {
   static constexpr std::array<std::uint32_t, 6> kCanonicalBuckets{0U, 1U, 2U, 3U, 5U, 7U};
   buckets_.reserve(kCanonicalBuckets.size());
   for (const std::uint32_t b : kCanonicalBuckets) {
@@ -262,7 +263,7 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
     }
   }
 
-  if (!has_plain && calibrated && cell.verify_only.count > 0U &&
+  if (!has_plain && !autoregressive_ && calibrated && cell.verify_only.count > 0U &&
       std::isfinite(cell.verify_only.mean_ms) && cell.verify_only.mean_ms > 1e-6) {
     double derived = std::max(0.01, cell.verify_only.mean_ms - (c1 * cell.verify_only.mean_drafts));
     if (cell.verify_only.mean_ms < c0) {
@@ -498,6 +499,11 @@ void VerifyWidthSelector::ObserveVerifyOnlyCost(std::uint32_t wave_width, std::s
     ObserveCost(wave_width, context_band, 0U, step_ms);
     return;
   }
+  // For autoregressive drafters (e.g. MTP), positive-width OLS slope c1
+  // includes per-step drafter latency as well as verify-row latency, so
+  // subtracting c1 * history_drafts from a drafter-free verify step would
+  // underestimate plain_ms. Rely on the direct w == 0 plain probe instead.
+  if (autoregressive_) return;
   // Ignore out-of-domain verify-only steps (e.g. 16-row MoE history steps when
   // max_depth_ == 7) so nonlinear row-count regimes never skew [0..max_depth_]
   // linear plain_ms estimation.

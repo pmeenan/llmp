@@ -541,15 +541,17 @@ Status Llm::Prewarm() {
       // buckets exhaust graph headroom.
       const auto buckets = speculative_->verify_width().buckets();
       const auto add_bucket = [&](std::uint32_t w, std::uint32_t b) {
-        if (b == 0U || std::ranges::find(buckets, b) == buckets.end()) return;
+        if (std::ranges::find(buckets, b) == buckets.end()) return;
         if (w >= 4U && b > execution::VerifyWidthSelector::kCompactWaveCap) return;
         const std::uint32_t rows = 1U + b;
         const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
         add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled, invariant,
                      en::ModelRunner::PrewarmItem::Capture::kFull);
       };
-      // Tier 1: primary operating widths across C=1,2,4.
+      // Tier 1: primary operating widths across C=1,2,4 (including b=0 plain
+      // 1-row verify so the one-time plain calibration probe runs steady-state).
       for (const std::uint32_t w : kWidths) {
+        add_bucket(w, 0U);
         if (w == 1U) {
           add_bucket(w, hi > 0U ? hi - 1U : 0U);  // cold-start / high-acceptance code (w=max)
           add_bucket(w, 3U);                      // prose/moderate sweet spot
@@ -3006,7 +3008,10 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       .speculate = speculate_ && verify_rows_ > 1,
       .row_invariant = speculative_ && speculative_->mode().row_invariant,
       .verify_rows = verify_rows_,
-      .min_verify_rows = branch_depth_ ? 1U : drafter_verify_rows_,
+      .min_verify_rows =
+          (branch_depth_ || (!drafter_specs_.empty() && drafter_specs_.front().adaptive_verify))
+              ? 1U
+              : drafter_verify_rows_,
       .plain =
           [&](std::uint32_t owners, bool sampled) {
             // A probe never runs in a wave joined with a prompt: a new
