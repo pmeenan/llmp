@@ -687,8 +687,8 @@ TEST(DsparkUnifiedMappingTest, BonsaiPrismGgufComposesWithExitingTapsAndLogSnr) 
 
 TEST(DsparkUnifiedMappingTest, Inkling2GgufBothUnfoldedAndFoldedComposeCleanly) {
   // 5. Inkling-2-Mini GGUF (@ea0c79b2 unfolded and @8078d149 folded)
-  auto target = MakeMinimalTarget("inkling2_loop", 48, 2304, 201024, "embed.weight",
-                                  "unembed.weight", 30.0, 200058, "embed_norm.weight");
+  auto target = MakeMinimalTarget("inkling2_loop", 48, 2304, 201024, "token_embd.weight",
+                                  "output.weight", 30.0, 200058, "token_embd_norm.weight");
   for (const bool folded : {false, true}) {
     sp::Source src{.architecture = "dflash", .container = "gguf"};
     if (folded) {
@@ -766,6 +766,22 @@ TEST(DsparkUnifiedMappingTest, Inkling2GgufBothUnfoldedAndFoldedComposeCleanly) 
     ASSERT_EQ(composed->stages.front().taps.size(), 4U);
     EXPECT_EQ(composed->stages.front().taps[0].layer, 4U);
     EXPECT_EQ(composed->stages.front().taps[3].point, sp::TapPoint::kPostFinalNorm);
+    const auto& ds = composed->stages.back();
+    const auto table_it =
+        std::ranges::find(ds.embedding->weights, "table", &sp::WeightBinding::role);
+    ASSERT_NE(table_it, ds.embedding->weights.end());
+    EXPECT_EQ(table_it->tensor, "token_embd.weight");
+    EXPECT_EQ(table_it->stage, "target");
+    const auto norm_it =
+        std::ranges::find(ds.embedding->weights, "embed_norm", &sp::WeightBinding::role);
+    ASSERT_NE(norm_it, ds.embedding->weights.end());
+    EXPECT_EQ(norm_it->tensor, "token_embd_norm.weight");
+    EXPECT_EQ(norm_it->stage, folded ? "" : "target");
+    const auto out_it =
+        std::ranges::find(ds.heads.output->weights, "weight", &sp::WeightBinding::role);
+    ASSERT_NE(out_it, ds.heads.output->weights.end());
+    EXPECT_EQ(out_it->tensor, "output.weight");
+    EXPECT_EQ(out_it->stage, "target");
   }
 }
 
@@ -877,6 +893,92 @@ TEST(DsparkUnifiedMappingTest, RealLfm25DsparkComposesOntoTiedTargetWhenPresent)
   ASSERT_NE(weight_it, drafter_stage.heads.output->weights.end());
   EXPECT_EQ(weight_it->tensor, "token_embd.weight");
   EXPECT_EQ(weight_it->stage, "target");
+}
+
+TEST(DsparkUnifiedMappingTest, RealInkling2GgufDsparkPairsComposeWhenPresent) {
+  struct Pair {
+    std::string_view label;
+    std::string_view target_path;
+    std::string_view drafter_path;
+    bool own_embed_norm;
+  };
+  constexpr std::array<Pair, 2> kPairs{{
+      {.label = "ea0c79b2_unfolded",
+       .target_path =
+           "/mnt/llm/checkpoints/hf/unsloth/"
+           "Inkling-2-Mini-GGUF@ea0c79b2ecd73669e774c8519b79bfabfddbc027/"
+           "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+       .drafter_path =
+           "/mnt/llm/checkpoints/hf/unsloth/"
+           "Inkling-2-Mini-GGUF@ea0c79b2ecd73669e774c8519b79bfabfddbc027/"
+           "dspark-Inkling-2-Mini-Q8_0.gguf",
+       .own_embed_norm = false},
+      {.label = "8078d149_folded",
+       .target_path =
+           "/mnt/llm/checkpoints/hf/unsloth/"
+           "Inkling-2-Mini-GGUF@8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/"
+           "Inkling-2-Mini-UD-Q8_K_XL.gguf_file",
+       .drafter_path =
+           "/mnt/llm/checkpoints/hf/unsloth/"
+           "Inkling-2-Mini-GGUF@8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/"
+           "dspark-Inkling-2-Mini-Q8_0.gguf_file",
+       .own_embed_norm = true},
+  }};
+  bool ran_any = false;
+  for (const Pair& pair : kPairs) {
+    if (!fs::exists(pair.target_path) || !fs::exists(pair.drafter_path)) continue;
+    ran_any = true;
+    SCOPED_TRACE(pair.label);
+    auto target_ckpt = import::ReadGguf(pair.target_path);
+    ASSERT_TRUE(target_ckpt.has_value()) << target_ckpt.error().ToString();
+    auto target_cost = import::NormalizationBound(*target_ckpt);
+    ASSERT_TRUE(target_cost.has_value()) << target_cost.error().ToString();
+    auto target_norm = import::Normalize(
+        *target_ckpt,
+        {.metadata_bytes = target_cost->metadata_bytes, .work_units = target_cost->work_units});
+    ASSERT_TRUE(target_norm.has_value()) << target_norm.error().ToString();
+
+    auto drafter_ckpt = import::ReadGguf(pair.drafter_path);
+    ASSERT_TRUE(drafter_ckpt.has_value()) << drafter_ckpt.error().ToString();
+    auto drafter_cost =
+        import::NormalizationBound(*drafter_ckpt, {.component = "inkling2_dspark"});
+    ASSERT_TRUE(drafter_cost.has_value()) << drafter_cost.error().ToString();
+
+    import::NormalizationTarget norm_target{
+        .mapping = &sp::mappings::InklingMapping(),
+        .model = target_norm->spec(),
+        .source = target_norm->canonical(),
+    };
+    auto drafter_norm = import::Normalize(
+        *drafter_ckpt,
+        {.metadata_bytes = drafter_cost->metadata_bytes, .work_units = drafter_cost->work_units},
+        &norm_target, {.component = "inkling2_dspark"});
+    ASSERT_TRUE(drafter_norm.has_value()) << drafter_norm.error().ToString();
+
+    const auto& ds = drafter_norm->spec().stages.back();
+    ASSERT_TRUE(ds.embedding.has_value());
+    const auto table_it =
+        std::ranges::find(ds.embedding->weights, "table", &sp::WeightBinding::role);
+    ASSERT_NE(table_it, ds.embedding->weights.end());
+    EXPECT_EQ(table_it->tensor, "token_embd.weight");
+    EXPECT_EQ(table_it->stage, "target");
+
+    const auto norm_it =
+        std::ranges::find(ds.embedding->weights, "embed_norm", &sp::WeightBinding::role);
+    ASSERT_NE(norm_it, ds.embedding->weights.end());
+    EXPECT_EQ(norm_it->tensor, "token_embd_norm.weight");
+    EXPECT_EQ(norm_it->stage, pair.own_embed_norm ? "" : "target");
+
+    ASSERT_TRUE(ds.heads.output.has_value());
+    const auto out_it =
+        std::ranges::find(ds.heads.output->weights, "weight", &sp::WeightBinding::role);
+    ASSERT_NE(out_it, ds.heads.output->weights.end());
+    EXPECT_EQ(out_it->tensor, "output.weight");
+    EXPECT_EQ(out_it->stage, "target");
+  }
+  if (!ran_any) {
+    GTEST_SKIP() << "NAS Inkling-2-Mini GGUF target or DSpark drafter not mounted";
+  }
 }
 
 }  // namespace

@@ -105,7 +105,8 @@ std::optional<Layout> LayoutByName(std::string_view name);
 
 // Whether `layout` is a single-part dense or block arrangement.
 constexpr bool IsSinglePartBlockOrDense(Layout layout) {
-  return layout == Layout::kDense || layout == Layout::kGgmlBlocks;
+  return layout == Layout::kDense || layout == Layout::kGgmlBlocks ||
+         layout == Layout::kGgmlNvfp4Blocks;
 }
 
 // Whether `layout` is one part of block structs (a row is K / block

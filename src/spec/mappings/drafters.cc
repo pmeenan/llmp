@@ -1645,11 +1645,11 @@ constexpr Mapping kInkling2DsparkMapping{
 // `@8078d149` folded `markov_w2` + per-layer `ctx_mix`/`ctx_norm` + own
 // `token_embd_norm.weight`).
 constexpr std::array kInklingDsparkGgufTensors = {
-    TensorRule{.pattern = "embed.weight", .slot = "embedding", .role = "table", .target = true},
+    TensorRule{
+        .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .target = true},
     TensorRule{.pattern = "token_embd_norm.weight",
                .slot = "embedding",
                .role = "embed_norm",
-               .fallback = "embed_norm.weight",
                .target_fallback = true},
     TensorRule{.pattern = "mask_embd.weight", .slot = "embedding", .role = "mask_embed"},
     TensorRule{.pattern = "dspark_fuse.weight",
@@ -1684,7 +1684,7 @@ constexpr std::array kInklingDsparkGgufTensors = {
     TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn", .role = "up"},
     TensorRule{.pattern = names::kFfnDown.gguf, .slot = "ffn", .role = "down"},
     TensorRule{.pattern = names::kOutputNorm.gguf, .slot = "final_norm", .role = "weight"},
-    TensorRule{.pattern = "unembed.weight", .slot = "output", .role = "weight", .target = true},
+    TensorRule{.pattern = names::kOutput.gguf, .slot = "output", .role = "weight", .target = true},
     TensorRule{.pattern = "markov_w1.weight", .slot = "output", .role = "markov_w1"},
     TensorRule{.pattern = "joint_proj.weight", .slot = "output", .role = "rnn_proj"},
     TensorRule{.pattern = "joint_proj.bias", .slot = "output", .role = "rnn_bias"},

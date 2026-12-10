@@ -588,7 +588,7 @@ Out InferConcat(const Ctx& c) {
   }
   if (a.format.layout == format::Layout::kDense) {
     // Any dimension is valid for dense tensors.
-  } else if (format::IsSinglePartBlockOrDense(a.format.layout)) {
+  } else if (format::IsBlockStructs(a.format.layout)) {
     if (p.dim == 0) {
       return Fail(GraphError::kFormat, c, "quantized concat requires a higher dimension");
     }

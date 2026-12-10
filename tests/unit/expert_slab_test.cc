@@ -221,4 +221,49 @@ TEST(NativeSplitExpertSlabTest, Exl3TrellisPartsShareOneAlignedSlab) {
   }
   std::filesystem::remove_all(scratch);
 }
+
+// Single-part GGML NVFP4 block experts (layout kGgmlNvfp4Blocks, 36-byte
+// block_nvfp4, as in Inkling-2-Mini UD-Q8_K_XL GGUF) use block-aligned pitch.
+TEST(NativeExpertSlabGgmlNvfp4Test, GgmlNvfp4BlocksAlignToBlockAndSlabAlignment) {
+  const char* root = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
+  const auto scratch =
+      std::filesystem::path(root ? root : testing::TempDir()) / "native-ggml-nvfp4-expert-slab";
+  std::filesystem::remove_all(scratch);
+  std::filesystem::create_directories(scratch);
+  const fm::TensorFormat gate_up{.encoding = fm::Encoding::kNvfp4,
+                                 .layout = fm::Layout::kGgmlNvfp4Blocks,
+                                 .shape = *fm::ShapeOf(std::array<std::uint64_t, 2>{2304, 1536})};
+  const fm::TensorFormat down{.encoding = fm::Encoding::kNvfp4,
+                              .layout = fm::Layout::kGgmlNvfp4Blocks,
+                              .shape = *fm::ShapeOf(std::array<std::uint64_t, 2>{768, 2304})};
+  ts::V1Plan plan{
+      .expert_count = 4,
+      .groups = {{.kind = ar::GroupKind::kExpert,
+                  .layer = 0,
+                  .arrays = {{.name = "blk.0.ffn_gate_up_exps.weight", .format = gate_up},
+                             {.name = "blk.0.ffn_down_exps.weight", .format = down}}}}};
+  auto artifact = ar::Artifact::Open(ts::Publish(scratch / "nvfp4", ts::Render(plan)));
+  ASSERT_TRUE(artifact) << (artifact ? "" : artifact.error().ToString());
+  const auto slabs = en::ExpertSlabsOf(*artifact, 256);
+  ASSERT_TRUE(slabs) << (slabs ? "" : slabs.error());
+  ASSERT_EQ(slabs->slabs.size(), 1U);
+  ASSERT_EQ(slabs->pitch.size(), 2U);
+  const auto& slab = slabs->slabs.front();
+  EXPECT_EQ(slab.count, 4U);
+  EXPECT_EQ(slab.alignment, 256U);
+  EXPECT_EQ(slab.stride % 256U, 0U);
+  EXPECT_EQ(slab.stride % 36U, 0U);
+  // lcm(256, 36) = 2304.
+  constexpr std::uint64_t kQuantum = 2304U;
+  const auto stored = artifact->groups()[slab.first_group].stored.value();
+  EXPECT_EQ(slab.stride, (stored + kQuantum - 1) / kQuantum * kQuantum);
+  for (std::uint32_t i = 0; i < 2; ++i) {
+    const auto& a = artifact->expert_arrays()[i];
+    EXPECT_EQ(slabs->pitch[i], slab.stride);
+    EXPECT_LE(a.group_offset.value() + a.readable.value(), slab.stride);
+    for (std::uint32_t e = 0; e < slab.count; ++e)
+      EXPECT_EQ(slabs->places[a.first_group + e], en::GroupPlace::kNone);
+  }
+  std::filesystem::remove_all(scratch);
+}
 }  // namespace

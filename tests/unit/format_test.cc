@@ -703,9 +703,10 @@ TEST(FormatTest, BlockBytesAndTypeLookups) {
   EXPECT_FALSE(format::BlockStructOf(format::Encoding::kMxfp8));
 
   // IsSinglePartBlockOrDense.
+  EXPECT_EQ(format::BlockBytes(Encoding::kNvfp4), 36U);
   EXPECT_TRUE(format::IsSinglePartBlockOrDense(Layout::kDense));
   EXPECT_TRUE(format::IsSinglePartBlockOrDense(Layout::kGgmlBlocks));
-  EXPECT_FALSE(format::IsSinglePartBlockOrDense(Layout::kGgmlNvfp4Blocks));
+  EXPECT_TRUE(format::IsSinglePartBlockOrDense(Layout::kGgmlNvfp4Blocks));
   EXPECT_FALSE(format::IsSinglePartBlockOrDense(Layout::kSplit));
   EXPECT_FALSE(format::IsSinglePartBlockOrDense(Layout::kRowInterleaved));
   EXPECT_FALSE(format::IsSinglePartBlockOrDense(Layout::kScaleAtoms));
