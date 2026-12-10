@@ -149,6 +149,9 @@ Follow-up pass replacing static M3.9 heuristics with runtime-measured self-tunin
   - `native-sm89` tests: **`254/254` passed** (incl. `4` GPU/`gpu-discrete`) + `15/15` `llm_policy_test`.
   - `Llama-3.2-1B-Instruct-Q4_K_M` (`h0` vs `default h15`, `verify_rows=16`, `kept=8.997`): `code_edit` **`2.760×`** decode (`533.8 → 1,473.1 tok/s`, exact SHA), `json_tool` **`5.600×`** decode (`534.0 → 2,990.2 tok/s`, exact SHA), `prose` `1.048×` wall / `0.996×` decode, `cross_conv` `1.185×` wall / `1.145×` decode.
   - `whisper-large-v3-turbo` (`garden.wav`): `0.1874s → 0.1016s` (**`1.844×`**, exact text parity).
-- **Workstation RTX 3080 Ti (`sm_86`, 12 GiB VRAM, `7a6c113d`):**
+- **Workstation RTX 3080 Ti (`sm_86`, 12 GiB VRAM, `7a6c113d` + `2c7a81b7`):**
   - `native` GPU + unit tests: **`448/448` passed (100%)** (`179` `gpu`, `176` `gpu-discrete`, `269` `unit`, incl. `Fp8VectorAndGluMultiRowVerifyParity` and `VerifyBucketCostsPersistAcrossModelRestart`; 23 expected `sm_89+`/`sm_120+` skips).
-  - **Pre-existing M3.8 discrete-GPU finding (`03b885a3`):** `llmp-runtime` full-server startup on 12 GiB discrete GPUs currently fails even with `history_rows = 0` (`discrete device: automatic startup cap 24.59 GiB -> 10.37 GiB` vs ~`10.41 GiB` host+device catalog occupancy -> `native GGML construction inventory was not funded`), tracked for discrete-GPU memory-cap follow-up.
+  - **Fixed pre-existing M3.8 12 GiB discrete-GPU bug (`2c7a81b7`, heavy-path reviewed):** separated `Server::startup_cap_` (host-RAM metadata/parser loan ceiling) from `Server::device_startup_cap_` (`ResolveStartupResidencyBudget`, discrete VRAM residency budget), passing `89/89` `MemoryModes|MemoryPolicy|Serving|ModelSettings` tests (`0` boundary issues).
+  - **End-to-end `llmp-runtime` A/B on RTX 3080 Ti (`2c7a81b7`):**
+    - `Llama-3.2-1B-Instruct-Q4_K_M` (`h0` vs `default h15`, 100% exact SHA-256 across all 4 workloads): `code_edit` **`1.959×`** (`531.3 → 1,040.9 tok/s`), `json_tool` **`2.567×`** (`556.4 → 1,428.6 tok/s`), `cross_conv` **`2.445×`** (`494.0 → 1,207.8 tok/s`), `prose` `0.977×` (single run, exact SHA).
+    - `whisper-large-v3-turbo` (`garden.wav`, 26.32 s, exact text parity): `0.854s` cold → `0.169s` cross-history → **`0.109s`** prompted.
