@@ -286,8 +286,12 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
               !result)
             return Error(result.error());
         if (draft.catch_up) {
-          for (const auto caught :
-               {static_cast<std::uint32_t>(verify), layouts[draft.stage].max_rows}) {
+          std::uint32_t draft_chunk = layouts[draft.stage].max_rows;
+          if (batching[draft.stage].max_segment_rows != 0)
+            draft_chunk = std::min(draft_chunk, batching[draft.stage].max_segment_rows);
+          if (batching[draft.stage].max_step_rows != 0)
+            draft_chunk = std::min(draft_chunk, batching[draft.stage].max_step_rows);
+          for (const auto caught : {static_cast<std::uint32_t>(verify), draft_chunk}) {
             for (const bool head : {false, true})
               if (auto result = add(draft.stage, planner::Phase::kDraft, width, caught,
                                     head ? 1U : 0U, head && draft.device_tokens);

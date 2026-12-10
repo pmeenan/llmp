@@ -1506,6 +1506,23 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     }
     auto setup_caps = hold->batching;
     setup_caps.front() = serving_policy->batching();
+    if (backend_capabilities.max_joined_rows != 0) {
+      for (std::size_t i = 1; i < setup_caps.size(); ++i) {
+        setup_caps[i].max_step_rows =
+            setup_caps[i].max_step_rows == 0
+                ? backend_capabilities.max_joined_rows
+                : std::min(setup_caps[i].max_step_rows, backend_capabilities.max_joined_rows);
+        setup_caps[i].max_prompt_step_rows =
+            setup_caps[i].max_prompt_step_rows == 0
+                ? backend_capabilities.max_joined_rows
+                : std::min(setup_caps[i].max_prompt_step_rows,
+                           backend_capabilities.max_joined_rows);
+        setup_caps[i].max_segment_rows =
+            setup_caps[i].max_segment_rows == 0
+                ? backend_capabilities.max_joined_rows
+                : std::min(setup_caps[i].max_segment_rows, backend_capabilities.max_joined_rows);
+      }
+    }
     auto measured = ComponentSetupShapes(
         hold->layouts, setup_caps, slots, read_align, mode, options.execution_domain.get(),
         options.diagnostic_setup_shapes, serving_policy->device_tokens(), options.hidden_prompts,

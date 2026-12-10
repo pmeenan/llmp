@@ -4315,7 +4315,7 @@ TEST_F(ServerTest, StreamsChunksThenDone) {
   EXPECT_THAT(response, HasSubstr("Content-Type: text/event-stream\r\n"));
   EXPECT_THAT(response, HasSubstr("Transfer-Encoding: chunked\r\n"));
   const std::string body = BodyOf(response);
-  EXPECT_THAT(body, StartsWith("data: {"));
+  EXPECT_THAT(body, StartsWith(": keepalive\n\ndata: {"));
   EXPECT_THAT(body, HasSubstr(R"("delta":{"role":"assistant","content":""})"));
   EXPECT_THAT(body, HasSubstr(R"("delta":{"reasoning":"hmm"})"));
   EXPECT_THAT(body, HasSubstr(R"("delta":{"content":"Hello"})"));
@@ -5952,8 +5952,8 @@ TEST_F(ServerTest, AStalledBackendTripsTheWatchdog) {
   WaitStarted();
   std::string s;
   const std::string heard = ReadResponse(streamed, s);
-  EXPECT_THAT(heard, AllOf(StartsWith("HTTP/1.1 200 OK"),
-                           HasSubstr(R"("delta":{"role":"assistant","content":"")"),
+  EXPECT_THAT(heard, AllOf(StartsWith("HTTP/1.1 200 OK"), HasSubstr(": keepalive\n\n"),
+                           Not(HasSubstr(R"("delta":{"role":"assistant","content":"")")),
                            HasSubstr(R"(data: {"error":)"), HasSubstr("backend_stalled"),
                            Not(HasSubstr("[DONE]"))));
   EXPECT_EQ(BackendHealth().stalls, 2U);

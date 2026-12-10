@@ -311,6 +311,7 @@ struct Server::Channel {
     }
   }
   void PutStart(std::optional<Usage> usage = {}) {
+    if (ended) return;
     if (!head_sent) {
       PutHead(200, "text/event-stream", std::nullopt);
     }

@@ -65,7 +65,18 @@ bool Server::Stream::Admit(const Admission& admission) {
   if (pending_.request.stream) {
     const std::scoped_lock lock(server_.mutex_);
     if (!channel_.gone && !channel_.stalled && !channel_.ended) {
-      channel_.PutStart(usage_);
+      if (pending_.route == Route::kMessages) {
+        channel_.PutStart(usage_);
+      } else {
+        // Open the SSE response on admission so keepalives, disconnect
+        // detection, and late SSE errors work during long prefills, while
+        // deferring the first OpenAI `data:` role chunk until the first
+        // generated token, tool call, or finish so TTFR reflects real prefill.
+        if (!channel_.head_sent) {
+          channel_.PutHead(200, "text/event-stream", std::nullopt);
+          channel_.PutKeepalive();
+        }
+      }
       Dirty();
     }
   }
@@ -370,9 +381,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       } else {
         const Finish finish = FinishReason(text_.stopped(), result->stopped, tool_count_);
         if (pending_.request.stream) {
-          if (!channel_.head_sent) {
-            channel_.PutStart();
-          }
+          channel_.PutStart();
           const std::optional<std::string_view> stop_seq_view =
               text_.stop_sequence() ? std::optional<std::string_view>(*text_.stop_sequence())
                                     : std::nullopt;
@@ -436,9 +445,7 @@ void Server::Stream::EmitLocked(const OutputText::Out& out, bool digested) {
       (out.reasoning.empty() && out.content.empty() && out.scores.empty())) {
     return;
   }
-  if (!channel_.head_sent) {
-    channel_.PutStart();
-  }
+  channel_.PutStart();
   if (!out.reasoning.empty()) {
     channel_.PutText(StreamText::kReasoning, out.reasoning);
   }
