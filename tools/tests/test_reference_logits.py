@@ -293,5 +293,96 @@ class Golden(unittest.TestCase):
                                         checkpoints=[], outputs=[])
 
 
+class KldAndDomains(unittest.TestCase):
+    def test_identical_dumps_have_zero_kld_and_domain_slices(self):
+        with tempfile.TemporaryDirectory() as d:
+            prompts = write_prompts(d, [("c0", [0, 1, 2], "code"), ("p0", [2, 1, 0], "prose")])
+            rows = [
+                [[3.0, 1.0, 0.5, 0.0], [0.0, 2.5, 1.0, 0.5]],
+                [[0.1, 2.0, 3.0, 0.0], [2.5, 0.5, 0.2, 0.1]],
+            ]
+            a = dump(d, "a.jsonl", prompts, rows, top_k=4)
+            b = dump(d, "b.jsonl", prompts, rows, top_k=4)
+            report_path = pathlib.Path(d) / "report.json"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = logits.main([
+                    "compare", "--candidate", a, "--reference", b,
+                    "--prompts", str(prompts),
+                    "--bounds", bounds(d, max_mean_kld_nats=1e-9, max_domain_kld_nats=1e-9,
+                                       max_domain_abs_ppl_delta_pct=0.0,
+                                       min_domain_top1_agreement=1.0),
+                    "--report", str(report_path),
+                ])
+            self.assertEqual(rc, 0)
+            rep = json.loads(report_path.read_text())
+            self.assertAlmostEqual(rep["result"]["mean_kld_nats"], 0.0, places=9)
+            self.assertAlmostEqual(rep["result"]["mean_kld_ref_mass"], 1.0, places=9)
+            self.assertEqual(sorted(rep["result"]["domains"]), ["code", "prose"])
+            self.assertAlmostEqual(rep["result"]["domains"]["code"]["mean_kld_nats"], 0.0, places=9)
+
+    def test_shifted_domain_fails_domain_kld_bound(self):
+        with tempfile.TemporaryDirectory() as d:
+            prompts = write_prompts(d, [("c0", [0, 1, 2], "code"), ("p0", [2, 1, 0], "prose")])
+            ref_rows = [
+                [[4.0, 0.0, 0.0, 0.0], [0.0, 4.0, 0.0, 0.0]],
+                [[0.0, 0.0, 4.0, 0.0], [4.0, 0.0, 0.0, 0.0]],
+            ]
+            cand_rows = [
+                [[4.0, 0.0, 0.0, 0.0], [0.0, 4.0, 0.0, 0.0]],  # code matches exactly
+                [[0.0, 4.0, 0.0, 0.0], [0.0, 0.0, 4.0, 0.0]],  # prose shifted hard
+            ]
+            a = dump(d, "a.jsonl", prompts, cand_rows, top_k=4)
+            b = dump(d, "b.jsonl", prompts, ref_rows, top_k=4)
+            report_path = pathlib.Path(d) / "report.json"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = logits.main([
+                    "compare", "--candidate", a, "--reference", b,
+                    "--prompts", str(prompts),
+                    "--bounds", bounds(d, max_domain_kld_nats=0.05),
+                    "--report", str(report_path),
+                ])
+            self.assertEqual(rc, 1)
+            rep = json.loads(report_path.read_text())
+            self.assertAlmostEqual(rep["result"]["domains"]["code"]["mean_kld_nats"], 0.0, places=9)
+            self.assertGreater(rep["result"]["domains"]["prose"]["mean_kld_nats"], 1.0)
+
+    def test_domain_bound_without_prompts_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            prompts = write_prompts(d, [("c0", [0, 1, 2], "code")])
+            rows = [[[3.0, 1.0, 0.5, 0.0], [0.0, 2.5, 1.0, 0.5]]]
+            a = dump(d, "a.jsonl", prompts, rows, top_k=4)
+            b = dump(d, "b.jsonl", prompts, rows, top_k=4)
+            rc, _ = run_compare(a, b, bounds(d, max_domain_kld_nats=0.1), d)
+            self.assertEqual(rc, 2)
+
+    def test_position_kld_preserves_tail_mass_when_cand_has_fewer_entries(self):
+        # ref has 0.5 + 0.3 = 0.8 (tail 0.2), cand has 0.9 (tail 0.1).
+        # Tail bucket must not collapse to 1e-12.
+        kld, mass = logits.position_kld(
+            [[1, math.log(0.5)], [2, math.log(0.3)]],
+            [[1, math.log(0.9)]],
+        )
+        self.assertAlmostEqual(mass, 0.8, places=9)
+        self.assertGreater(kld, 0.0)
+        self.assertLess(kld, 1.5)
+
+    def test_partial_domain_tagging_refused_under_domain_bound(self):
+        with tempfile.TemporaryDirectory() as d:
+            prompts = write_prompts(d, [("c0", [0, 1, 2], "code"), ("u0", [2, 1, 0])])
+            rows = [
+                [[3.0, 1.0, 0.5, 0.0], [0.0, 2.5, 1.0, 0.5]],
+                [[0.1, 2.0, 3.0, 0.0], [2.5, 0.5, 0.2, 0.1]],
+            ]
+            a = dump(d, "a.jsonl", prompts, rows, top_k=4)
+            b = dump(d, "b.jsonl", prompts, rows, top_k=4)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = logits.main([
+                    "compare", "--candidate", a, "--reference", b,
+                    "--prompts", str(prompts),
+                    "--bounds", bounds(d, max_domain_kld_nats=0.1),
+                ])
+            self.assertEqual(rc, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

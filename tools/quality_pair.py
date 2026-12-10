@@ -62,8 +62,8 @@ LOGITS_FORMAT = "llmp-logits/1"  # tools/reference/logits.py's teacher-forced du
 REPORT_FORMAT = "llmp-quality-pair/1"
 CAP = 256 << 20  # a response with every target loss is a few MiB; refuse an absurd file
 BOUNDS = ("expected_targets", "min_targets", "max_ppl_increase_pct", "max_abs_ppl_delta_pct",
-          "max_abs_nll_delta", "max_abs_doc_ppl_delta_pct", "max_mean_abs_diff",
-          "max_abs_diff", "min_agreement", "agreement_tolerance")
+          "max_abs_nll_delta", "max_abs_doc_ppl_delta_pct", "max_abs_domain_ppl_delta_pct",
+          "max_mean_abs_diff", "max_abs_diff", "min_agreement", "agreement_tolerance")
 
 
 class Refused(Exception):
@@ -275,7 +275,49 @@ def pct(ratio: float) -> float:
     return (ratio - 1.0) * 100.0
 
 
-def compare(rows: list, tolerance: float | None) -> dict:
+def load_prompt_domains(path_name: str) -> tuple[dict[int, str], list[list[int]], str]:
+    path = pathlib.Path(path_name)
+    raw = read_bounded(path)
+    try:
+        body = json.loads(raw)
+    except ValueError as e:
+        raise Refused(f"{path}: not JSON ({e})") from e
+    if not isinstance(body, dict) or body.get("format") != "llmp-logit-prompts/1":
+        raise Refused(f"{path}: not llmp-logit-prompts/1")
+    docs = body.get("documents")
+    if not isinstance(docs, list) or not docs:
+        raise Refused(f"{path}: no documents")
+    domains: dict[int, str] = {}
+    doc_ids: list[list[int]] = []
+    for idx, doc in enumerate(docs):
+        if not isinstance(doc, dict):
+            raise Refused(f"{path}: document {idx} is not an object")
+        ids = doc.get("ids")
+        if (not isinstance(ids, list) or len(ids) < 2
+                or not all(isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in ids)):
+            raise Refused(f"{path}: document {idx} needs two or more token IDs")
+        doc_ids.append(ids)
+        if "domain" in doc and doc["domain"] is not None:
+            if not isinstance(doc["domain"], str) or not doc["domain"].strip():
+                raise Refused(f"{path}: document {idx} has invalid domain")
+            domains[idx] = doc["domain"].strip()
+    return domains, doc_ids, sha256(raw)
+
+
+def verify_rows_against_prompts(rows: list, doc_ids: list[list[int]], path_name: str) -> None:
+    for (doc, pos), target, _, _ in rows:
+        if doc < 0 or doc >= len(doc_ids):
+            raise Refused(f"{path_name}: paired document {doc} out of range for prompts")
+        ids = doc_ids[doc]
+        if pos < 0 or pos >= len(ids):
+            raise Refused(f"{path_name}: position {pos} out of range for document {doc}")
+        if target is not None and ids[pos] != target:
+            raise Refused(f"{path_name}: document {doc} position {pos} target {target} "
+                          f"does not match prompt token ID {ids[pos]}")
+
+
+def compare(rows: list, tolerance: float | None,
+            domains: dict[int, str] | None = None) -> dict:
     cand = [r[2] for r in rows]
     ref = [r[3] for r in rows]
     diffs = [c - r for c, r in zip(cand, ref)]
@@ -307,6 +349,26 @@ def compare(rows: list, tolerance: float | None) -> dict:
         "identical": sum(d == 0 for d in diffs),
         "documents": documents,
     }
+    if domains:
+        by_dom: dict[str, list[tuple[float, float]]] = {}
+        for k, _, c, r in rows:
+            dom = domains.get(k[0])
+            if dom is not None:
+                by_dom.setdefault(dom, []).append((c, r))
+        if by_dom:
+            dom_summary = {}
+            for dom in sorted(by_dom):
+                mine = by_dom[dom]
+                dc, dr = aggregate([c for c, _ in mine]), aggregate([r for _, r in mine])
+                dom_summary[dom] = {
+                    "targets": len(mine),
+                    "candidate_nll": dc[0],
+                    "reference_nll": dr[0],
+                    "ppl_delta_pct": pct(dc[1] / dr[1]),
+                    "mean_abs_diff": math.fsum(abs(c - r) for c, r in mine) / len(mine),
+                }
+            result["domains"] = dom_summary
+            result["untagged_documents"] = sorted({k[0] for k, _, _, _ in rows if k[0] not in domains})
     if tolerance is not None:
         result["agreement"] = {"tolerance": tolerance,
                                "fraction": sum(abs(d) <= tolerance for d in diffs) / len(diffs)}
@@ -363,6 +425,16 @@ def check_bounds(result: dict, bounds: dict) -> list[dict]:
     if "max_abs_doc_ppl_delta_pct" in bounds:
         worst = max(abs(d["ppl_delta_pct"]) for d in result["documents"].values())
         check("max_abs_doc_ppl_delta_pct", worst, worst <= bounds["max_abs_doc_ppl_delta_pct"])
+    if "max_abs_domain_ppl_delta_pct" in bounds:
+        domains = result.get("domains")
+        if not domains:
+            raise Refused("bound max_abs_domain_ppl_delta_pct requires --prompts with domain labels")
+        if result.get("untagged_documents"):
+            raise Refused(f"bound max_abs_domain_ppl_delta_pct: untagged documents "
+                          f"{result['untagged_documents']} would be omitted")
+        worst = max(abs(d["ppl_delta_pct"]) for d in domains.values())
+        check("max_abs_domain_ppl_delta_pct", worst,
+              worst <= bounds["max_abs_domain_ppl_delta_pct"])
     if "max_mean_abs_diff" in bounds:
         check("max_mean_abs_diff", result["mean_abs_diff"],
               result["mean_abs_diff"] <= bounds["max_mean_abs_diff"])
@@ -375,7 +447,8 @@ def check_bounds(result: dict, bounds: dict) -> list[dict]:
     return checks
 
 
-def run_pair(candidate_path: str, reference_path: str, prereg_path: str) -> dict:
+def run_pair(candidate_path: str, reference_path: str, prereg_path: str,
+             prompts_path: str | None = None) -> dict:
     prereg, prereg_sha = load_prereg(prereg_path)
     candidate, candidate_sha = load(candidate_path)
     reference, reference_sha = load(reference_path)
@@ -383,17 +456,27 @@ def run_pair(candidate_path: str, reference_path: str, prereg_path: str) -> dict
     if expected is not None and expected != reference_sha:
         raise Refused(f"{reference_path}: SHA-256 {reference_sha} is not the pre-registered "
                       f"reference {expected}")
+    domains = None
+    prompts_info = None
+    if prompts_path:
+        domains, doc_ids, prompts_sha = load_prompt_domains(prompts_path)
+        prompts_info = {"file": prompts_path, "sha256": prompts_sha}
     bounds = prereg["bounds"]
     rows = pair(candidate, reference)
-    result = compare(rows, bounds.get("agreement_tolerance"))
+    if prompts_path:
+        verify_rows_against_prompts(rows, doc_ids, prompts_path)
+    result = compare(rows, bounds.get("agreement_tolerance"), domains=domains)
     checks = check_bounds(result, bounds)
-    return {"format": REPORT_FORMAT, "name": prereg.get("name"),
-            "prereg": {"file": prereg_path, "sha256": prereg_sha},
-            "candidate": {"file": candidate_path, "kind": candidate.kind,
-                          "sha256": candidate_sha},
-            "reference": {"file": reference_path, "kind": reference.kind,
-                          "sha256": reference_sha},
-            "result": result, "bounds": checks, "pass": all(c["ok"] for c in checks)}
+    report = {"format": REPORT_FORMAT, "name": prereg.get("name"),
+              "prereg": {"file": prereg_path, "sha256": prereg_sha},
+              "candidate": {"file": candidate_path, "kind": candidate.kind,
+                            "sha256": candidate_sha},
+              "reference": {"file": reference_path, "kind": reference.kind,
+                            "sha256": reference_sha},
+              "result": result, "bounds": checks, "pass": all(c["ok"] for c in checks)}
+    if prompts_info is not None:
+        report["prompts"] = prompts_info
+    return report
 
 
 def print_report(report: dict) -> None:
@@ -415,6 +498,10 @@ def print_report(report: dict) -> None:
     for document, d in r["documents"].items():
         print(f"  document {document}: {d['targets']} targets, PPL delta "
               f"{d['ppl_delta_pct']:+.4f}%")
+    if r.get("domains"):
+        for dom, d in r["domains"].items():
+            print(f"  domain[{dom}]: {d['targets']} targets, PPL delta "
+                  f"{d['ppl_delta_pct']:+.4f}%, mean |diff| {d['mean_abs_diff']:.6f}")
     for c in report["bounds"]:
         print(f"  bound {c['bound']:28} {'ok  ' if c['ok'] else 'FAIL'} observed "
               f"{c['observed']:.6g}, limit {c['limit']:.6g}")
@@ -423,7 +510,8 @@ def print_report(report: dict) -> None:
 
 def cmd_pair(args: argparse.Namespace) -> int:
     try:
-        report = run_pair(args.candidate, args.reference, args.prereg)
+        report = run_pair(args.candidate, args.reference, args.prereg,
+                          prompts_path=getattr(args, "prompts", None))
     except Refused as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
@@ -464,6 +552,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--candidate", required=True)
     p.add_argument("--reference", required=True)
     p.add_argument("--prereg", required=True)
+    p.add_argument("--prompts",
+                   help="optional llmp-logit-prompts/1 file for per-domain PPL slices")
     p.add_argument("--report", help="also write the full report as JSON")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_pair)

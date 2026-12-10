@@ -321,5 +321,39 @@ class Extract(Fixture):
                                        "--out", str(self.dir / "o.jsonl"))[0], 2)
 
 
+    def test_pair_reports_and_bounds_prompt_domains(self):
+        prompts = self.dir / "prompts.json"
+        prompts.write_text(json.dumps({
+            "format": "llmp-logit-prompts/1",
+            "source": "test",
+            "documents": [
+                {"id": "c0", "ids": [0, 1, 2], "domain": "code"},
+                {"id": "p0", "ids": [3, 4, 5], "domain": "prose"},
+            ],
+        }))
+        ref = self.dir / "ref.jsonl"
+        cand = self.dir / "cand.jsonl"
+        ref.write_text("\n".join(json.dumps(r) for r in [
+            {"document": 0, "position": 1, "target": 1, "nll": 1.0},
+            {"document": 1, "position": 1, "target": 4, "nll": 1.0},
+        ]) + "\n")
+        cand.write_text("\n".join(json.dumps(r) for r in [
+            {"document": 0, "position": 1, "target": 1, "nll": 1.0},
+            {"document": 1, "position": 1, "target": 4, "nll": 1.5},
+        ]) + "\n")
+        prereg = self.dir / "prereg.json"
+        prereg.write_text(json.dumps({
+            "format": "llmp-quality-prereg/1",
+            "name": "domain-test",
+            "bounds": {"max_abs_domain_ppl_delta_pct": 5.0},
+        }))
+        rc, out, _ = self.run_main("pair", "--candidate", str(cand), "--reference", str(ref),
+                                   "--prereg", str(prereg), "--prompts", str(prompts), "--json")
+        self.assertEqual(rc, 1)
+        rep = json.loads(out)
+        self.assertAlmostEqual(rep["result"]["domains"]["code"]["ppl_delta_pct"], 0.0, places=6)
+        self.assertGreater(rep["result"]["domains"]["prose"]["ppl_delta_pct"], 50.0)
+
+
 if __name__ == "__main__":
     unittest.main()

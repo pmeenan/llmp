@@ -79,7 +79,10 @@ REPORT_FORMAT = "llmp-logit-compare/1"
 CAP = 4 << 30  # an 8K-token dump with top 20 is tens of MiB; refuse an absurd file
 BOUNDS = ("expected_targets", "near_tie", "max_hard_mismatches", "min_top1_agreement",
           "max_ppl_increase_pct", "max_abs_ppl_delta_pct", "max_mean_abs_nll_diff",
-          "max_abs_nll_diff", "min_topk_overlap")
+          "max_abs_nll_diff", "min_topk_overlap", "max_mean_kld_nats", "max_domain_kld_nats",
+          "max_domain_abs_ppl_delta_pct", "min_domain_top1_agreement")
+DOMAIN_BOUNDS = ("max_domain_kld_nats", "max_domain_abs_ppl_delta_pct",
+                 "min_domain_top1_agreement")
 
 
 class Refused(Exception):
@@ -92,23 +95,46 @@ class Refused(Exception):
 def load_prompts(path: str | pathlib.Path) -> tuple[dict, str]:
     raw = pathlib.Path(path).read_bytes()
     prompts = json.loads(raw)
-    if prompts.get("format") != PROMPTS_FORMAT:
+    if not isinstance(prompts, dict) or prompts.get("format") != PROMPTS_FORMAT:
         raise Refused(f"{path}: not {PROMPTS_FORMAT}")
     docs = prompts.get("documents")
     if not isinstance(docs, list) or not docs:
         raise Refused(f"{path}: no documents")
     for doc in docs:
+        if not isinstance(doc, dict):
+            raise Refused(f"{path}: document entry must be an object")
         ids = doc.get("ids")
         if (not isinstance(ids, list) or len(ids) < 2
                 or not all(isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in ids)):
             raise Refused(f"{path}: document {doc.get('id')!r} needs two or more token IDs")
+        if "domain" in doc and doc["domain"] is not None:
+            if not isinstance(doc["domain"], str) or not doc["domain"].strip():
+                raise Refused(f"{path}: document {doc.get('id')!r} has invalid domain")
     return prompts, hashlib.sha256(raw).hexdigest()
 
 
-def write_prompts(out: str | pathlib.Path, documents: list[tuple[str, list[int]]],
+def prompt_domains(prompts: dict) -> dict[int, str]:
+    """Map document index -> domain name for prompts that carry domain labels."""
+    out: dict[int, str] = {}
+    for idx, doc in enumerate(prompts.get("documents", [])):
+        domain = doc.get("domain")
+        if isinstance(domain, str) and domain.strip():
+            out[idx] = domain.strip()
+    return out
+
+
+def write_prompts(out: str | pathlib.Path,
+                  documents: list[tuple[str, list[int]] | tuple[str, list[int], str]],
                   source: str) -> None:
-    body = {"format": PROMPTS_FORMAT, "source": source,
-            "documents": [{"id": name, "ids": ids} for name, ids in documents]}
+    docs = []
+    for item in documents:
+        if len(item) == 3:
+            name, ids, domain = item
+            docs.append({"id": name, "ids": ids, "domain": domain})
+        else:
+            name, ids = item
+            docs.append({"id": name, "ids": ids})
+    body = {"format": PROMPTS_FORMAT, "source": source, "documents": docs}
     pathlib.Path(out).write_text(json.dumps(body) + "\n")
 
 
@@ -191,6 +217,17 @@ class Dump:
                 raise Refused(f"{path}:{number}: NLL {nll!r} is not finite and nonnegative")
             if not row.get("top") or row["top"][0][0] != row["argmax"]:
                 raise Refused(f"{path}:{number}: argmax is not the top list's first")
+            seen_tids: set[int] = set()
+            for entry in row["top"]:
+                if (not isinstance(entry, list) or len(entry) != 2
+                        or isinstance(entry[0], bool) or not isinstance(entry[0], int)
+                        or entry[0] < 0 or isinstance(entry[1], bool)
+                        or not isinstance(entry[1], (int, float))
+                        or not math.isfinite(entry[1]) or entry[1] > 1e-6):
+                    raise Refused(f"{path}:{number}: invalid top-k entry {entry!r}")
+                if entry[0] in seen_tids:
+                    raise Refused(f"{path}:{number}: duplicate token ID {entry[0]} in top-k")
+                seen_tids.add(entry[0])
             self.rows[key] = row
 
 
@@ -202,7 +239,66 @@ def aggregate(nlls: list[float]) -> tuple[float, float]:
     return mean, math.exp(mean)
 
 
-def compare(candidate: Dump, reference: Dump, near_tie: float | None, score_from: int = 0) -> dict:
+def position_kld(ref_top: list[list[float | int]],
+                 cand_top: list[list[float | int]]) -> tuple[float, float]:
+    """Truncated forward KL divergence D_KL(P_ref || P_cand) in nats over ref's top-K support.
+
+    Returns (kld_nats, ref_covered_mass). Probabilities exceeding 1.0 due to
+    low-precision log-softmax rounding are renormalized. Residual candidate tail
+    mass is shared conservatively across missing ref top-K tokens and the
+    residual ref tail bucket so the tail bucket never collapses artificially.
+    """
+    eps = 1e-12
+    ref_probs = [(int(tid), math.exp(min(0.0, float(lp)))) for tid, lp in ref_top]
+    ref_raw_mass = math.fsum(p for _, p in ref_probs)
+    if ref_raw_mass > 1.0:
+        ref_probs = [(tid, p / ref_raw_mass) for tid, p in ref_probs]
+        ref_mass = 1.0
+    else:
+        ref_mass = ref_raw_mass
+
+    cand_probs = {int(tid): math.exp(min(0.0, float(lp))) for tid, lp in cand_top}
+    cand_raw_mass = math.fsum(cand_probs.values())
+    if cand_raw_mass > 1.0:
+        cand_probs = {tid: q / cand_raw_mass for tid, q in cand_probs.items()}
+        cand_mass = 1.0
+    else:
+        cand_mass = cand_raw_mass
+
+    ref_tail = max(0.0, 1.0 - ref_mass)
+    cand_min_p = min(cand_probs.values()) if cand_probs else eps
+    cand_tail = max(eps, 1.0 - cand_mass)
+
+    missing = [tid for tid, _ in ref_probs if tid not in cand_probs]
+    # Reserve at least one share of cand_tail for the residual ref_tail bucket
+    # whenever ref_tail is non-trivial so cand_tail_rem cannot collapse to eps.
+    shares = len(missing) + (1 if ref_tail > eps else 0)
+    missing_q = max(eps, min(cand_min_p, cand_tail / max(1, shares))) if missing else eps
+
+    kld = 0.0
+    matched_q_sum = 0.0
+    for tid, p in ref_probs:
+        q = max(eps, cand_probs.get(tid, missing_q))
+        matched_q_sum += q
+        if p > eps:
+            kld += p * math.log(p / q)
+
+    if ref_tail > eps:
+        cand_tail_rem = max(eps, 1.0 - min(1.0 - eps, matched_q_sum))
+        kld += ref_tail * math.log(ref_tail / cand_tail_rem)
+    return max(0.0, kld), ref_mass
+
+
+def percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, math.ceil(pct / 100.0 * len(ordered)) - 1))
+    return ordered[idx]
+
+
+def compare(candidate: Dump, reference: Dump, near_tie: float | None, score_from: int = 0,
+            domains: dict[int, str] | None = None) -> dict:
     if candidate.sha256 == reference.sha256:
         raise Refused("the candidate and the reference are the same dump")
     if str(reference.header.get("engine", "")).lower().startswith("llmp"):
@@ -218,11 +314,13 @@ def compare(candidate: Dump, reference: Dump, near_tie: float | None, score_from
     keys = sorted(k for k in candidate.rows if k[1] >= score_from)
     if not keys:
         raise Refused(f"no scored position at or after {score_from}")
-    c_nll, r_nll, diffs = [], [], []
+    c_nll, r_nll, diffs, klds, ref_masses = [], [], [], [], []
     agree = near = hard = 0
     overlap_sum = 0.0
     worst = None
+    worst_kld = None
     hard_examples = []
+    by_domain: dict[str, dict[str, list]] = {}
     for key in keys:
         c, r = candidate.rows[key], reference.rows[key]
         if c["target"] != r["target"]:
@@ -230,35 +328,58 @@ def compare(candidate: Dump, reference: Dump, near_tie: float | None, score_from
         c_nll.append(c["nll"])
         r_nll.append(r["nll"])
         d = c["nll"] - r["nll"]
-        diffs.append(abs(d))
-        if worst is None or abs(d) > worst[0]:
-            worst = (abs(d), key)
+        abs_d = abs(d)
+        diffs.append(abs_d)
+        if worst is None or abs_d > worst[0]:
+            worst = (abs_d, key)
         k = min(len(c["top"]), len(r["top"]))
-        overlap_sum += len({i for i, _ in c["top"][:k]} & {i for i, _ in r["top"][:k]}) / k
-        if c["argmax"] == r["argmax"]:
+        ov = len({i for i, _ in c["top"][:k]} & {i for i, _ in r["top"][:k]}) / k
+        overlap_sum += ov
+        kld_val, mass_val = position_kld(r["top"], c["top"])
+        klds.append(kld_val)
+        ref_masses.append(mass_val)
+        if worst_kld is None or kld_val > worst_kld[0]:
+            worst_kld = (kld_val, key)
+        is_agree = c["argmax"] == r["argmax"]
+        is_hard = False
+        if is_agree:
             agree += 1
-            continue
-        # A near tie both ways: each engine ranks the other's argmax within
-        # near_tie of its own top 1 (one engine confidently ahead is hard).
-        ref_lp = dict((i, v) for i, v in r["top"])
-        cand_lp = dict((i, v) for i, v in c["top"])
-        gap = r["top"][0][1] - ref_lp[c["argmax"]] if c["argmax"] in ref_lp else math.inf
-        cand_gap = (c["top"][0][1] - cand_lp[r["argmax"]] if r["argmax"] in cand_lp
-                    else math.inf)
-        if near_tie is not None and max(gap, cand_gap) <= near_tie:
-            near += 1
         else:
-            hard += 1
-            if len(hard_examples) < 10:
-                hard_examples.append({"document": key[0], "position": key[1],
-                                      "candidate_argmax": c["argmax"],
-                                      "reference_argmax": r["argmax"],
-                                      "reference_gap": None if math.isinf(gap) else gap,
-                                      "candidate_gap": None if math.isinf(cand_gap) else cand_gap})
+            # A near tie both ways: each engine ranks the other's argmax within
+            # near_tie of its own top 1 (one engine confidently ahead is hard).
+            ref_lp = dict((i, v) for i, v in r["top"])
+            cand_lp = dict((i, v) for i, v in c["top"])
+            gap = r["top"][0][1] - ref_lp[c["argmax"]] if c["argmax"] in ref_lp else math.inf
+            cand_gap = (c["top"][0][1] - cand_lp[r["argmax"]] if r["argmax"] in cand_lp
+                        else math.inf)
+            if near_tie is not None and max(gap, cand_gap) <= near_tie:
+                near += 1
+            else:
+                hard += 1
+                is_hard = True
+                if len(hard_examples) < 10:
+                    hard_examples.append({"document": key[0], "position": key[1],
+                                          "candidate_argmax": c["argmax"],
+                                          "reference_argmax": r["argmax"],
+                                          "reference_gap": None if math.isinf(gap) else gap,
+                                          "candidate_gap": None if math.isinf(cand_gap) else cand_gap})
+        if domains and key[0] in domains:
+            dom = domains[key[0]]
+            bucket = by_domain.setdefault(
+                dom, {"c_nll": [], "r_nll": [], "diffs": [], "klds": [], "masses": [],
+                      "overlaps": [], "agree": [], "hard": []})
+            bucket["c_nll"].append(c["nll"])
+            bucket["r_nll"].append(r["nll"])
+            bucket["diffs"].append(abs_d)
+            bucket["klds"].append(kld_val)
+            bucket["masses"].append(mass_val)
+            bucket["overlaps"].append(ov)
+            bucket["agree"].append(1 if is_agree else 0)
+            bucket["hard"].append(1 if is_hard else 0)
     n = len(keys)
     c_mean, c_ppl = aggregate(c_nll)
     r_mean, r_ppl = aggregate(r_nll)
-    return {
+    out = {
         "targets": n,
         "candidate": {"nll": c_mean, "ppl": c_ppl},
         "reference": {"nll": r_mean, "ppl": r_ppl},
@@ -272,13 +393,42 @@ def compare(candidate: Dump, reference: Dump, near_tie: float | None, score_from
         "hard_mismatches": hard,
         "hard_mismatch_examples": hard_examples,
         "topk_overlap": overlap_sum / n,
+        "mean_kld_nats": math.fsum(klds) / n,
+        "p99_kld_nats": percentile(klds, 99.0),
+        "max_kld_nats": worst_kld[0],
+        "max_kld_at": list(worst_kld[1]),
+        "mean_kld_ref_mass": math.fsum(ref_masses) / n,
     }
+    if by_domain:
+        domain_summary = {}
+        for dom in sorted(by_domain):
+            b = by_domain[dom]
+            dn = len(b["c_nll"])
+            _, dc_ppl = aggregate(b["c_nll"])
+            _, dr_ppl = aggregate(b["r_nll"])
+            domain_summary[dom] = {
+                "targets": dn,
+                "candidate_ppl": dc_ppl,
+                "reference_ppl": dr_ppl,
+                "ppl_delta_pct": (dc_ppl / dr_ppl - 1.0) * 100.0,
+                "mean_abs_nll_diff": math.fsum(b["diffs"]) / dn,
+                "top1_agreement": sum(b["agree"]) / dn,
+                "hard_mismatches": sum(b["hard"]),
+                "topk_overlap": math.fsum(b["overlaps"]) / dn,
+                "mean_kld_nats": math.fsum(b["klds"]) / dn,
+                "p99_kld_nats": percentile(b["klds"], 99.0),
+                "mean_kld_ref_mass": math.fsum(b["masses"]) / dn,
+            }
+        out["domains"] = domain_summary
+        out["untagged_documents"] = sorted({k[0] for k in keys if k[0] not in domains})
+        out["missing_domains"] = sorted(set(domains.values()) - set(domain_summary))
+    return out
 
 
 def load_bounds(path: str) -> tuple[dict, str]:
     raw = pathlib.Path(path).read_bytes()
     body = json.loads(raw)
-    if body.get("format") != BOUNDS_FORMAT:
+    if not isinstance(body, dict) or body.get("format") != BOUNDS_FORMAT:
         raise Refused(f"{path}: not {BOUNDS_FORMAT}")
     bounds = body.get("bounds")
     if not isinstance(bounds, dict) or not bounds:
@@ -289,6 +439,13 @@ def load_bounds(path: str) -> tuple[dict, str]:
     for key, value in bounds.items():
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise Refused(f"{path}: bound {key} is not a finite number")
+        if key in ("max_mean_kld_nats", "max_domain_kld_nats", "max_domain_abs_ppl_delta_pct",
+                   "max_abs_ppl_delta_pct", "max_mean_abs_nll_diff", "max_abs_nll_diff",
+                   "max_hard_mismatches", "expected_targets") and value < 0:
+            raise Refused(f"{path}: bound {key} must be nonnegative")
+        if key in ("min_top1_agreement", "min_domain_top1_agreement", "min_topk_overlap") and not (
+                0.0 <= value <= 1.0):
+            raise Refused(f"{path}: bound {key} must be in [0, 1]")
     if not set(bounds) - {"near_tie"}:
         raise Refused(f"{path}: near_tie alone checks nothing")
     if "near_tie" in bounds and (bounds["near_tie"] < 0 or "max_hard_mismatches" not in bounds):
@@ -322,6 +479,27 @@ def check_bounds(result: dict, bounds: dict) -> list[dict]:
             add(name, result["max_abs_nll_diff"], value, result["max_abs_nll_diff"] <= value)
         elif name == "min_topk_overlap":
             add(name, result["topk_overlap"], value, result["topk_overlap"] >= value)
+        elif name == "max_mean_kld_nats":
+            add(name, result["mean_kld_nats"], value, result["mean_kld_nats"] <= value)
+        elif name in DOMAIN_BOUNDS:
+            domains = result.get("domains")
+            if not domains:
+                raise Refused(f"bound {name} requires domain labels (--prompts with domain tags)")
+            if result.get("untagged_documents"):
+                raise Refused(f"bound {name}: untagged documents {result['untagged_documents']} "
+                              "would be omitted from domain checks")
+            if result.get("missing_domains"):
+                raise Refused(f"bound {name}: prompt domains {result['missing_domains']} have "
+                              "no scored positions (check --score-from)")
+            if name == "max_domain_kld_nats":
+                worst_val = max(d["mean_kld_nats"] for d in domains.values())
+                add(name, worst_val, value, worst_val <= value)
+            elif name == "max_domain_abs_ppl_delta_pct":
+                worst_val = max(abs(d["ppl_delta_pct"]) for d in domains.values())
+                add(name, worst_val, value, worst_val <= value)
+            elif name == "min_domain_top1_agreement":
+                worst_val = min(d["top1_agreement"] for d in domains.values())
+                add(name, worst_val, value, worst_val >= value)
     return checks
 
 
@@ -329,11 +507,20 @@ def cmd_compare(args: argparse.Namespace) -> int:
     try:
         bounds, bounds_sha = load_bounds(args.bounds)
         candidate, reference = Dump(args.candidate), Dump(args.reference)
-        result = compare(candidate, reference, bounds.get("near_tie"), args.score_from)
-    except (Refused, OSError, ValueError, KeyError, TypeError, IndexError) as e:
+        domains = None
+        prompts_info = None
+        if getattr(args, "prompts", None):
+            prompts, prompts_sha = load_prompts(args.prompts)
+            if prompts_sha != candidate.header.get("prompts_sha256"):
+                raise Refused("--prompts SHA-256 does not match the dumps' prompts_sha256")
+            domains = prompt_domains(prompts)
+            prompts_info = {"path": args.prompts, "sha256": prompts_sha}
+        result = compare(candidate, reference, bounds.get("near_tie"), args.score_from,
+                         domains=domains)
+        checks = check_bounds(result, bounds)
+    except (Refused, OSError, ValueError, KeyError, TypeError, IndexError, OverflowError) as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
-    checks = check_bounds(result, bounds)
     report = {"format": REPORT_FORMAT, "bounds": bounds, "bounds_sha256": bounds_sha,
               "driver_sha256": driver_hashes(),
               "candidate": {"path": args.candidate, "sha256": candidate.sha256,
@@ -341,6 +528,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
               "reference": {"path": args.reference, "sha256": reference.sha256,
                             "header": reference.header},
               "result": result, "checks": checks, "pass": all(c["pass"] for c in checks)}
+    if prompts_info is not None:
+        report["prompts"] = prompts_info
     if args.report:
         pathlib.Path(args.report).write_text(json.dumps(report, indent=1) + "\n")
     if args.json:
@@ -352,7 +541,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
               f"max {r['max_abs_nll_diff']:.4g} at {r['max_abs_nll_diff_at']}")
         print(f"top-1 agreement {r['top1_agreement']:.6f}: {r['greedy_mismatches']} mismatches, "
               f"{r['near_tie_mismatches']} near ties, {r['hard_mismatches']} hard; "
-              f"top-k overlap {r['topk_overlap']:.4f}")
+              f"top-k overlap {r['topk_overlap']:.4f}; "
+              f"KLD {r['mean_kld_nats']:.5f} nats (p99 {r['p99_kld_nats']:.5f}, "
+              f"ref mass {r['mean_kld_ref_mass']:.4f})")
+        if r.get("domains"):
+            for dom, ds in r["domains"].items():
+                print(f"  domain[{dom}]: {ds['targets']} targets, PPL {ds['ppl_delta_pct']:+.4f}%, "
+                      f"top-1 {ds['top1_agreement']:.4f}, KLD {ds['mean_kld_nats']:.5f} nats")
         for c in checks:
             print(f"  {'PASS' if c['pass'] else 'FAIL'} {c['bound']}: {c['value']} (limit {c['limit']})")
     return 0 if report["pass"] else 1
@@ -472,8 +667,13 @@ def cmd_llamacpp(args: argparse.Namespace) -> int:
 
 def cmd_prompts(args: argparse.Namespace) -> int:
     body = json.loads(pathlib.Path(args.ids_json).read_text())
-    documents = [(d["id"], d["ids"]) for d in body] if isinstance(body, list) else \
-        [(k, v) for k, v in body.items()]
+    if isinstance(body, list):
+        documents = [
+            (d["id"], d["ids"], d["domain"]) if d.get("domain") is not None else (d["id"], d["ids"])
+            for d in body
+        ]
+    else:
+        documents = [(k, v) for k, v in body.items()]
     write_prompts(args.out, documents, args.source)
     load_prompts(args.out)
     return 0
@@ -515,6 +715,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--candidate", required=True)
     p.add_argument("--reference", required=True)
     p.add_argument("--bounds", required=True)
+    p.add_argument("--prompts",
+                   help="optional llmp-logit-prompts/1 file for per-domain (code/prose/tool_json) slices")
     p.add_argument("--report")
     p.add_argument("--json", action="store_true")
     p.add_argument("--score-from", type=int, default=0,
