@@ -25,6 +25,18 @@ constexpr std::uint64_t Fp8GroupedW8A8ScratchBytes(std::uint64_t x_rows, std::ui
   return q_bytes + sc_bytes;
 }
 
+// Packed payload bytes written into the live intermediate F32 activation buffer
+// by fp8_sorted_out: a_q [pairs, k] + a_sc [pairs, k/128] + pair_out [pairs].
+// Preserving pair_out inside the live activation buffer allows a downstream
+// fp8_sorted_in consumer to recover the exact sorted-row -> output-slot mapping
+// even if an intervening op invalidates/clobbers route scratch and forces
+// RouteKernel to re-run (whose atomicAdd scatter order is non-deterministic).
+constexpr std::uint64_t Fp8SortedPayloadBytes(std::uint64_t pairs, std::uint64_t k) {
+  const std::uint64_t base = Fp8GroupedW8A8ScratchBytes(pairs, k);
+  if (base == 0U) return 0U;
+  return base + (pairs * sizeof(std::int32_t));
+}
+
 // Grouped MoE product (Template::kGrouped) for Fp8ScaledSplit:
 // - Decode (1..8 tokens via by_rows / force_vector): streaming warp-level GEMV.
 // - Prefill (tile_rows == 64, a.fp8_w8a8): native kHwFp8 m16n8k32 W8A8 grouped

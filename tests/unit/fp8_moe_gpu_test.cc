@@ -1732,4 +1732,337 @@ TEST(Fp8MoeGpuTest, ResidentTop1Fp8W8A8GluIntoDownAndCombineMatchesReference) {
   cudaFree(d_ws);
 }
 
+// Regression for P1: top-2 (lanes == used == 2) FP8 W8A8 resident grouped
+// GLU -> InvalidateScratchCache() (+ workspace clobber) -> down / combine must
+// preserve the packed FP8 handoff (and sorted pair_out mapping) instead of
+// misinterpreting packed FP8 bytes as F32 or scrambling per-expert slots.
+TEST(Fp8MoeGpuTest, ResidentTop2Fp8W8A8GluInvalidateScratchCacheMatchesReference) {
+  if (!DeviceHasHwFp8()) GTEST_SKIP() << "device lacks kHwFp8 or sm_89+ image";
+  namespace ir = llmp::ir;
+  namespace kn = llmp::kernels;
+  constexpr std::uint64_t kW = 128;
+  constexpr std::uint64_t kF = 128;
+  constexpr std::uint64_t kExperts = 4;
+  constexpr std::uint64_t kUsed = 2;
+  constexpr std::uint64_t kTokens = 32;
+  constexpr std::uint64_t kPairs = kTokens * kUsed;
+
+  const auto wg = Fp8ExpertWeights::Random(kW, kF, kExperts, 5101);
+  const auto wu = Fp8ExpertWeights::Random(kW, kF, kExperts, 5102);
+  const auto wd = Fp8ExpertWeights::Random(kF, kW, kExperts, 5103);
+
+  std::mt19937 rng(5104);
+  std::uniform_real_distribution<float> dist_x(-1.0f, 1.0f);
+  std::uniform_real_distribution<float> dist_wt(0.25f, 1.5f);
+  std::uniform_int_distribution<std::int32_t> dist_e(0, static_cast<std::int32_t>(kExperts - 1));
+
+  std::vector<float> x(kTokens * kW);
+  for (float& v : x) v = dist_x(rng);
+  std::vector<std::int32_t> ids(kPairs);
+  std::vector<float> weights(kPairs);
+  for (std::uint64_t t = 0; t < kTokens; ++t) {
+    const std::int32_t e0 = dist_e(rng);
+    std::int32_t e1 = dist_e(rng);
+    while (e1 == e0) e1 = dist_e(rng);
+    ids[(t * kUsed) + 0] = e0;
+    ids[(t * kUsed) + 1] = e1;
+    weights[(t * kUsed) + 0] = dist_wt(rng);
+    weights[(t * kUsed) + 1] = dist_wt(rng);
+  }
+
+  const auto quantize_rows = [](const std::vector<float>& in, std::uint64_t rows,
+                                std::uint64_t cols) {
+    std::vector<float> out(in.size(), 0.0f);
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      for (std::uint64_t g = 0; g < cols / 128; ++g) {
+        float m = 0.0f;
+        for (std::uint64_t c = 0; c < 128; ++c) {
+          m = std::max(m, std::abs(in[r * cols + g * 128 + c]));
+        }
+        const float s = std::max(m, 1e-10f) / 448.0f;
+        for (std::uint64_t c = 0; c < 128; ++c) {
+          const std::uint8_t q = EncodeE4m3(in[r * cols + g * 128 + c] / s);
+          out[r * cols + g * 128 + c] = DecodeE4m3(q) * s;
+        }
+      }
+    }
+    return out;
+  };
+
+  const auto x_q = quantize_rows(x, kTokens, kW);
+  std::vector<float> ref_mid(kPairs * kF, 0.0f);
+  for (std::uint64_t t = 0; t < kTokens; ++t) {
+    for (std::uint64_t j = 0; j < kUsed; ++j) {
+      const std::uint64_t slot = (t * kUsed) + j;
+      const auto e = static_cast<std::uint64_t>(ids[slot]);
+      for (std::uint64_t r = 0; r < kF; ++r) {
+        double g_acc = 0.0;
+        double u_acc = 0.0;
+        for (std::uint64_t c = 0; c < kW; ++c) {
+          const double xv = static_cast<double>(x_q[(t * kW) + c]);
+          g_acc += static_cast<double>(wg.Value(e, r, c)) * xv;
+          u_acc += static_cast<double>(wu.Value(e, r, c)) * xv;
+        }
+        ref_mid[(slot * kF) + r] = SwiGluRef(static_cast<float>(g_acc), static_cast<float>(u_acc));
+      }
+    }
+  }
+  const auto mid_q = quantize_rows(ref_mid, kPairs, kF);
+  std::vector<float> ref_down(kPairs * kW, 0.0f);
+  std::vector<float> ref_combine(kTokens * kW, 0.0f);
+  for (std::uint64_t t = 0; t < kTokens; ++t) {
+    for (std::uint64_t r = 0; r < kW; ++r) {
+      double comb_acc = 0.0;
+      for (std::uint64_t j = 0; j < kUsed; ++j) {
+        const std::uint64_t slot = (t * kUsed) + j;
+        const auto e = static_cast<std::uint64_t>(ids[slot]);
+        double acc = 0.0;
+        for (std::uint64_t c = 0; c < kF; ++c) {
+          acc += static_cast<double>(wd.Value(e, r, c)) * static_cast<double>(mid_q[(slot * kF) + c]);
+        }
+        ref_down[(slot * kW) + r] = static_cast<float>(acc);
+        comb_acc += acc * static_cast<double>(weights[slot]);
+      }
+      ref_combine[(t * kW) + r] = static_cast<float>(comb_acc);
+    }
+  }
+
+  DevBuf<std::uint8_t> d_gc(wg.codes.size()), d_uc(wu.codes.size()), d_dc(wd.codes.size());
+  DevBuf<float> d_gs(wg.scales.size()), d_us(wu.scales.size()), d_ds(wd.scales.size());
+  DevBuf<float> d_x(x.size()), d_mid(kPairs * kF), d_down(kPairs * kW), d_comb(kTokens * kW);
+  DevBuf<std::int32_t> d_ids(ids.size());
+  DevBuf<float> d_wt(weights.size());
+  d_gc.Upload(wg.codes);
+  d_uc.Upload(wu.codes);
+  d_dc.Upload(wd.codes);
+  d_gs.Upload(wg.scales);
+  d_us.Upload(wu.scales);
+  d_ds.Upload(wd.scales);
+  d_x.Upload(x);
+  d_ids.Upload(ids);
+  d_wt.Upload(weights);
+
+  auto source = kd::ResidentGroupedSelectedSource();
+  ASSERT_TRUE(source) << source.error();
+  const auto impls = (*source)->Implementations();
+  const auto find_impl = [&](std::string_view name) -> const ex::Implementation* {
+    const auto it = std::ranges::find(impls, name, &ex::Implementation::name);
+    return it == impls.end() ? nullptr : &*it;
+  };
+  const auto* glu_impl = find_impl("llmp.decode.grouped_glu.fp8_scaled.split.w8a8");
+  const auto* down_impl = find_impl("llmp.decode.grouped.fp8_scaled.split.w8a8");
+  const auto* comb_impl = find_impl("llmp.decode.grouped_combine.fp8_scaled.split.w8a8");
+  ASSERT_NE(glu_impl, nullptr);
+  ASSERT_NE(down_impl, nullptr);
+  ASSERT_NE(comb_impl, nullptr);
+
+  const auto read_facts = +[](const void* h) { return *static_cast<const kn::TensorFacts*>(h); };
+  const auto make_weight_facts = [&](std::uint64_t code_pitch, std::uint64_t scale_pitch,
+                                     void* codes_ptr, void* scales_ptr) {
+    kn::TensorFacts cf{};
+    cf.type = kn::StorageType::kI8;
+    cf.ne = {static_cast<std::int64_t>(code_pitch), static_cast<std::int64_t>(kExperts), 1, 1};
+    cf.nb = {1, code_pitch, code_pitch * kExperts, code_pitch * kExperts};
+    cf.data = codes_ptr;
+    cf.bytes = code_pitch * kExperts;
+    cf.contiguous = true;
+    cf.current = true;
+    cf.extent = cf.bytes;
+    kn::TensorFacts sf{};
+    sf.type = kn::StorageType::kI8;
+    sf.ne = {static_cast<std::int64_t>(scale_pitch), static_cast<std::int64_t>(kExperts), 1, 1};
+    sf.nb = {1, scale_pitch, scale_pitch * kExperts, scale_pitch * kExperts};
+    sf.data = scales_ptr;
+    sf.bytes = scale_pitch * kExperts;
+    sf.contiguous = true;
+    sf.current = true;
+    sf.extent = sf.bytes;
+    return std::pair{cf, sf};
+  };
+  const auto make_dense_facts = [](kn::StorageType st, std::uint64_t elem_bytes,
+                                   std::array<std::int64_t, 4> ne, void* ptr) {
+    kn::TensorFacts f{};
+    f.type = st;
+    f.ne = ne;
+    f.nb[0] = elem_bytes;
+    f.nb[1] = f.nb[0] * static_cast<std::uint64_t>(ne[0]);
+    f.nb[2] = f.nb[1] * static_cast<std::uint64_t>(ne[1]);
+    f.nb[3] = f.nb[2] * static_cast<std::uint64_t>(ne[2]);
+    f.data = ptr;
+    f.bytes = f.nb[3] * static_cast<std::uint64_t>(ne[3]);
+    f.contiguous = true;
+    f.current = true;
+    f.extent = f.bytes;
+    return f;
+  };
+
+  auto wf_gate =
+      make_weight_facts(kW * kF, wg.grid_rows * wg.grid_cols * sizeof(float), d_gc.ptr, d_gs.ptr);
+  auto wf_up =
+      make_weight_facts(kW * kF, wu.grid_rows * wu.grid_cols * sizeof(float), d_uc.ptr, d_us.ptr);
+  auto wf_down =
+      make_weight_facts(kF * kW, wd.grid_rows * wd.grid_cols * sizeof(float), d_dc.ptr, d_ds.ptr);
+
+  auto f_x = make_dense_facts(kn::StorageType::kF32, 4,
+                              {static_cast<std::int64_t>(kW), static_cast<std::int64_t>(kTokens), 1, 1},
+                              d_x.ptr);
+  auto f_ids = make_dense_facts(
+      kn::StorageType::kI32, 4,
+      {static_cast<std::int64_t>(kUsed), static_cast<std::int64_t>(kTokens), 1, 1}, d_ids.ptr);
+  auto f_mid = make_dense_facts(
+      kn::StorageType::kF32, 4,
+      {static_cast<std::int64_t>(kF), static_cast<std::int64_t>(kUsed),
+       static_cast<std::int64_t>(kTokens), 1},
+      d_mid.ptr);
+  auto f_down = make_dense_facts(
+      kn::StorageType::kF32, 4,
+      {static_cast<std::int64_t>(kW), static_cast<std::int64_t>(kUsed),
+       static_cast<std::int64_t>(kTokens), 1},
+      d_down.ptr);
+  auto f_wt = make_dense_facts(
+      kn::StorageType::kF32, 4,
+      {static_cast<std::int64_t>(kUsed), static_cast<std::int64_t>(kTokens), 1, 1}, d_wt.ptr);
+  auto f_comb = make_dense_facts(
+      kn::StorageType::kF32, 4,
+      {static_cast<std::int64_t>(kW), static_cast<std::int64_t>(kTokens), 1, 1}, d_comb.ptr);
+
+  const auto make_weight_op = [&](std::uint64_t k, std::uint64_t n, std::uint16_t role,
+                                  std::pair<kn::TensorFacts, kn::TensorFacts>& wf) {
+    kn::SelectedOperand op{};
+    op.desc.format = Block128ExpertFormat(k, n, kExperts);
+    op.desc.format.params.fp8_inputs = true;
+    op.expert_weight = ir::WeightRef{.stage = 0, .component = 2, .role = role, .expert_array = true};
+    op.parts = {{fm::PartRole::kCodes, kn::TensorRef(&wf.first, read_facts)},
+                {fm::PartRole::kBlockScales, kn::TensorRef(&wf.second, read_facts)}};
+    op.tensor = op.parts[0].tensor;
+    return op;
+  };
+  const auto make_dense_op = [&](fm::Encoding enc, std::initializer_list<std::uint64_t> shape,
+                                 kn::TensorFacts& facts) {
+    kn::SelectedOperand op{};
+    op.desc.format = ir::Dense(enc, ir::ShapeOf(shape));
+    op.desc.nb = ir::NaturalStrides(op.desc.format);
+    op.tensor = kn::TensorRef(&facts, read_facts);
+    return op;
+  };
+
+  auto op_gate = make_weight_op(kW, kF, 8, wf_gate);
+  auto op_up = make_weight_op(kW, kF, 9, wf_up);
+  auto op_down_w = make_weight_op(kF, kW, 10, wf_down);
+  auto op_x = make_dense_op(fm::Encoding::kF32, {kW, kTokens}, f_x);
+  auto op_ids = make_dense_op(fm::Encoding::kI32, {kUsed, kTokens}, f_ids);
+  auto op_mid = make_dense_op(fm::Encoding::kF32, {kF, kUsed, kTokens}, f_mid);
+  auto op_down_out = make_dense_op(fm::Encoding::kF32, {kW, kUsed, kTokens}, f_down);
+  auto op_wt = make_dense_op(fm::Encoding::kF32, {kUsed, kTokens}, f_wt);
+  auto op_comb_out = make_dense_op(fm::Encoding::kF32, {kW, kTokens}, f_comb);
+
+  ir::Node glu_node{};
+  glu_node.key = ir::Fused(ir::FusedKind::kMatMulIdGlu);
+  glu_node.nsrc = 4;
+  glu_node.nout = 1;
+  ir::MoeExpertsParams glu_params{};
+  glu_params.glu.kind = ir::GluKind::kSwiGlu;
+  glu_params.hidden = static_cast<std::uint32_t>(kF);
+  std::memcpy(glu_node.params.data(), &glu_params, sizeof(glu_params));
+
+  ir::Node down_node{};
+  down_node.key = ir::Primitive(ir::Op::kMatMulId);
+  down_node.nsrc = 3;
+  down_node.nout = 1;
+
+  ir::Node comb_node{};
+  comb_node.key = ir::Fused(ir::FusedKind::kMatMulIdCombine);
+  comb_node.nsrc = 4;
+  comb_node.nout = 1;
+
+  const std::array<kn::SelectedOperand, 4> glu_ins{op_gate, op_up, op_x, op_ids};
+  const std::array<kn::SelectedOperand, 1> glu_outs{op_mid};
+  auto glu_call = (*source)->Lower(*glu_impl, glu_node, glu_ins, glu_outs);
+  ASSERT_TRUE(glu_call) << glu_call.error().detail;
+
+  const std::array<kn::SelectedOperand, 3> down_ins{op_down_w, op_mid, op_ids};
+  const std::array<kn::SelectedOperand, 1> down_outs{op_down_out};
+  auto down_call = (*source)->Lower(*down_impl, down_node, down_ins, down_outs);
+  ASSERT_TRUE(down_call) << down_call.error().detail;
+
+  const std::array<kn::SelectedOperand, 4> comb_ins{op_down_w, op_mid, op_ids, op_wt};
+  const std::array<kn::SelectedOperand, 1> comb_outs{op_comb_out};
+  auto comb_call = (*source)->Lower(*comb_impl, comb_node, comb_ins, comb_outs);
+  ASSERT_TRUE(comb_call) << comb_call.error().detail;
+
+  auto dev = llmp::providers::OpenDevice(0);
+  ASSERT_TRUE(dev);
+  auto& exec = *dev->execution;
+  auto stream = exec.CreateStream();
+  ASSERT_TRUE(stream);
+  auto native = exec.Submission(*stream);
+  ASSERT_TRUE(native);
+  auto* const cuda_stream = static_cast<cudaStream_t>(native->handle);
+
+  const std::uint64_t ws_bytes =
+      std::max({(*glu_call)->scratch_bytes(), (*down_call)->scratch_bytes(),
+                (*comb_call)->scratch_bytes()});
+  void* d_ws = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_ws, ws_bytes + 256), cudaSuccess);
+  const auto aligned_ws =
+      (reinterpret_cast<std::uintptr_t>(d_ws) + 255U) & ~std::uintptr_t{255U};
+  const kn::SelectedWorkspace ws{.base = aligned_ws, .bytes = ws_bytes};
+
+  // Case A: GLU -> workspace clobber + InvalidateScratchCache() -> ResidentBoundCall.
+  {
+    auto launch = (*source)->Launch(0, exec, *stream, {});
+    ASSERT_TRUE(launch) << launch.error().detail;
+    auto b_glu = (*glu_call)->Bind(*glu_impl, **launch, ws);
+    ASSERT_TRUE(b_glu) << b_glu.error().detail;
+    auto b_down = (*down_call)->Bind(*down_impl, **launch, ws);
+    ASSERT_TRUE(b_down) << b_down.error().detail;
+    ASSERT_TRUE((*b_glu)->Run(*native)) << "glu run failed";
+    ASSERT_EQ(cudaMemsetAsync(d_ws, 0xA5, ws_bytes + 256, cuda_stream), cudaSuccess);
+    (*launch)->InvalidateScratchCache();
+    ASSERT_TRUE((*b_down)->Run(*native)) << "down run failed";
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    const auto got = d_down.Download();
+    const auto err = Compare(got, ref_down);
+    EXPECT_LT(err.rel_rms, 1e-3) << "top-2 GLU->InvalidateScratchCache->down max_abs="
+                                 << err.max_abs;
+  }
+
+  // Case B: GLU -> workspace clobber + InvalidateScratchCache() -> ResidentCombineBoundCall.
+  {
+    auto launch = (*source)->Launch(0, exec, *stream, {});
+    ASSERT_TRUE(launch) << launch.error().detail;
+    auto b_glu = (*glu_call)->Bind(*glu_impl, **launch, ws);
+    ASSERT_TRUE(b_glu) << b_glu.error().detail;
+    auto b_comb = (*comb_call)->Bind(*comb_impl, **launch, ws);
+    ASSERT_TRUE(b_comb) << b_comb.error().detail;
+    ASSERT_TRUE((*b_glu)->Run(*native)) << "glu run failed";
+    ASSERT_EQ(cudaMemsetAsync(d_ws, 0x5A, ws_bytes + 256, cuda_stream), cudaSuccess);
+    (*launch)->InvalidateScratchCache();
+    ASSERT_TRUE((*b_comb)->Run(*native)) << "combine run failed";
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    const auto got = d_comb.Download();
+    const auto err = Compare(got, ref_combine);
+    EXPECT_LT(err.rel_rms, 1e-3) << "top-2 GLU->InvalidateScratchCache->combine max_abs="
+                                 << err.max_abs;
+  }
+
+  // Case C: Adjacent fast path (no InvalidateScratchCache) still matches reference.
+  {
+    auto launch = (*source)->Launch(0, exec, *stream, {});
+    ASSERT_TRUE(launch) << launch.error().detail;
+    auto b_glu = (*glu_call)->Bind(*glu_impl, **launch, ws);
+    ASSERT_TRUE(b_glu) << b_glu.error().detail;
+    auto b_down = (*down_call)->Bind(*down_impl, **launch, ws);
+    ASSERT_TRUE(b_down) << b_down.error().detail;
+    ASSERT_TRUE((*b_glu)->Run(*native)) << "glu run failed";
+    ASSERT_TRUE((*b_down)->Run(*native)) << "down run failed";
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    const auto got = d_down.Download();
+    const auto err = Compare(got, ref_down);
+    EXPECT_LT(err.rel_rms, 1e-3) << "top-2 adjacent GLU->down max_abs=" << err.max_abs;
+  }
+
+  cudaFree(d_ws);
+}
+
 }  // namespace

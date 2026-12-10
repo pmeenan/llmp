@@ -2368,7 +2368,7 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
     return ok;
   }
   if (p.fp8_sorted_in) {
-    const std::uint64_t need_sorted = Fp8GroupedW8A8ScratchBytes(p.pairs, k);
+    const std::uint64_t need_sorted = Fp8SortedPayloadBytes(p.pairs, k);
     if (*id != DecoderId::kFp8ScaledSplit || !p.fp8_w8a8 || bf16_in || p.x == nullptr ||
         !Aligned(p.x, 16) || (k & 127U) != 0U || p.x_stride != k || p.x_rows < p.pairs ||
         need_sorted == 0U || (p.x_rows * k * sizeof(float)) < need_sorted)
@@ -2616,7 +2616,7 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
     return ok;
   }
   if (p.fp8_sorted_out) {
-    const std::uint64_t need_sorted = Fp8GroupedW8A8ScratchBytes(p.pairs, p.outputs);
+    const std::uint64_t need_sorted = Fp8SortedPayloadBytes(p.pairs, p.outputs);
     if (*id != DecoderId::kFp8ScaledSplit || !p.fp8_w8a8 || bf16_out || p.y == nullptr ||
         !Aligned(p.y, 16) || (p.outputs & 127U) != 0U || p.y_stride != p.outputs ||
         p.y_rows < p.pairs || need_sorted == 0U ||
@@ -2777,7 +2777,7 @@ Status RunGroupedCombine(const GroupedProduct& p, Stream stream) {
     return Refused("grouped combine: F32 input must be 16-byte aligned with x_stride % 4 == 0");
   }
   if (p.fp8_sorted_in) {
-    const std::uint64_t need_sorted = Fp8GroupedW8A8ScratchBytes(p.pairs, k);
+    const std::uint64_t need_sorted = Fp8SortedPayloadBytes(p.pairs, k);
     if (!is_fp8 || bf16_in || p.x == nullptr || !Aligned(p.x, 16) || (k & 127U) != 0U ||
         p.x_stride != k || p.x_rows < p.pairs || need_sorted == 0U ||
         (p.x_rows * k * sizeof(float)) < need_sorted)

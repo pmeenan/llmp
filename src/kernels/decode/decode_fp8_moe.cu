@@ -924,11 +924,16 @@ __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
       __syncthreads();
 
       // Inline per-128-col E4M3 quantization matching QuantizeFp8GroupedInputKernel,
-      // emitting coalesced 128B codes + FP32 scales in contiguous sorted order m = m0..m_end-1.
+      // emitting coalesced 128B codes + FP32 scales + pair_out in contiguous sorted
+      // order m = m0..m_end-1.
       const std::uint64_t out_q_bytes =
           ((static_cast<std::uint64_t>(a.pairs) * a.outputs) + 255ULL) & ~255ULL;
+      const std::uint64_t out_sc_bytes =
+          ((static_cast<std::uint64_t>(a.pairs) * (a.outputs >> 7U) * sizeof(float)) + 255ULL) &
+          ~255ULL;
       auto* const out_q = reinterpret_cast<std::uint8_t*>(a.y);
       auto* const out_sc = reinterpret_cast<float*>(out_q + out_q_bytes);
+      auto* const out_pair = reinterpret_cast<std::int32_t*>(out_q + out_q_bytes + out_sc_bytes);
       const std::uint32_t out_groups = a.outputs >> 7U;
       const std::uint32_t grp = n0 >> 7U;
 
@@ -958,6 +963,9 @@ __global__ void __launch_bounds__(kFp8MoePipeThreads, kBM == 64 ? 2 : 1)
             out_q + (static_cast<std::uint64_t>(m) * a.outputs) + n0 + (lane << 2U)) = word;
         if (lane == 0U) {
           out_sc[(static_cast<std::uint64_t>(m) * out_groups) + grp] = s;
+          if (grp == 0U && a.pair_out != nullptr) {
+            out_pair[m] = __ldg(a.pair_out + m);
+          }
         }
       }
       if (iter_idx + iter_step < iter_end) {
