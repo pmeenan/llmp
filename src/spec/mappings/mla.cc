@@ -268,6 +268,9 @@ constexpr std::array kDeepSeek2Tensors = {
     Experts(names::kFfnGateExps.gguf, "moe_ffn", "gate_experts"),
     Experts(names::kFfnUpExps.gguf, "moe_ffn", "up_experts"),
     Experts(names::kFfnDownExps.gguf, "moe_ffn", "down_experts"),
+    Plain("blk.{layer}.ffn_gate_exps.weight_scale_2", "moe_ffn", "gate_scale", {}, true),
+    Plain("blk.{layer}.ffn_up_exps.weight_scale_2", "moe_ffn", "up_scale", {}, true),
+    Plain("blk.{layer}.ffn_down_exps.weight_scale_2", "moe_ffn", "down_scale", {}, true),
     Plain(names::kFfnGateShexp.gguf, "moe_ffn", "gate", {}, true),
     Plain(names::kFfnUpShexp.gguf, "moe_ffn", "up", {}, true),
     Plain(names::kFfnDownShexp.gguf, "moe_ffn", "down", {}, true),
@@ -423,6 +426,9 @@ constexpr std::array kMistral4Tensors = {
     Experts(names::kFfnGateExps.gguf, "moe_ffn", "gate_experts", {}, true),
     Experts(names::kFfnUpExps.gguf, "moe_ffn", "up_experts", {}, true),
     Experts(names::kFfnDownExps.gguf, "moe_ffn", "down_experts"),
+    Plain("blk.{layer}.ffn_gate_exps.weight_scale_2", "moe_ffn", "gate_scale", {}, true),
+    Plain("blk.{layer}.ffn_up_exps.weight_scale_2", "moe_ffn", "up_scale", {}, true),
+    Plain("blk.{layer}.ffn_down_exps.weight_scale_2", "moe_ffn", "down_scale", {}, true),
     Plain(names::kFfnGateShexp.gguf, "moe_ffn", "gate", {}, true),
     Plain(names::kFfnUpShexp.gguf, "moe_ffn", "up", {}, true),
     Plain(names::kFfnDownShexp.gguf, "moe_ffn", "down", {}, true),
@@ -530,6 +536,12 @@ constexpr std::array kMistral4Params = {
     Flag("moe_ffn", "stacked", false),
     FromTensor("moe_ffn", "expert_scales", "blk.0.ffn_exp_scale.weight"),
     Flag("moe_ffn", "expert_scales", false),
+    FromTensor("moe_ffn", "gate_scale", "blk.{layer}.ffn_gate_exps.weight_scale_2"),
+    Flag("moe_ffn", "gate_scale", false),
+    FromTensor("moe_ffn", "up_scale", "blk.{layer}.ffn_up_exps.weight_scale_2"),
+    Flag("moe_ffn", "up_scale", false),
+    FromTensor("moe_ffn", "down_scale", "blk.{layer}.ffn_down_exps.weight_scale_2"),
+    Flag("moe_ffn", "down_scale", false),
     // final_norm
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
 };
@@ -592,7 +604,28 @@ constexpr auto kMistralHfTensors = Aliases(
     TensorAlias{"model.layers.{layer}.mlp.shared_experts.up_proj.weight", names::kFfnUpShexp.gguf},
     TensorAlias{"model.layers.{layer}.mlp.shared_experts.down_proj.weight",
                 names::kFfnDownShexp.gguf},
-    TensorAlias{"model.layers.{layer}.mlp.None", kMistralExpertScale});
+    TensorAlias{"model.layers.{layer}.mlp.None", kMistralExpertScale},
+    // Mistral consolidated safetensors (params.json + consolidated-*.safetensors,
+    // e.g. compressed-tensors NVFP4A16).
+    TensorAlias{"tok_embeddings.weight", names::kTokenEmbd.gguf},
+    TensorAlias{"norm.weight", names::kOutputNorm.gguf},
+    TensorAlias{"layers.{layer}.attention_norm.weight", names::kAttnNorm.gguf},
+    TensorAlias{"layers.{layer}.attention.wq_a.weight", "blk.{layer}.attn_q_a.weight"},
+    TensorAlias{"layers.{layer}.attention.q_a_norm.weight", "blk.{layer}.attn_q_a_norm.weight"},
+    TensorAlias{"layers.{layer}.attention.wq_b.weight", "blk.{layer}.attn_q_b.weight"},
+    TensorAlias{"layers.{layer}.attention.wkv_a_with_mqa.weight",
+                "blk.{layer}.attn_kv_a_mqa.weight"},
+    TensorAlias{"layers.{layer}.attention.kv_a_norm.weight", "blk.{layer}.attn_kv_a_norm.weight"},
+    TensorAlias{"layers.{layer}.attention.wkv_b.weight", "blk.{layer}.attn_kv_b.weight"},
+    TensorAlias{"layers.{layer}.attention.wo.weight", names::kAttnOutput.gguf},
+    TensorAlias{"layers.{layer}.ffn_norm.weight", names::kFfnNorm.gguf},
+    TensorAlias{"layers.{layer}.gate.weight", names::kFfnGateInp.gguf},
+    TensorAlias{"layers.{layer}.experts.{expert}.w1.weight", names::kFfnGateExps.gguf},
+    TensorAlias{"layers.{layer}.experts.{expert}.w3.weight", names::kFfnUpExps.gguf},
+    TensorAlias{"layers.{layer}.experts.{expert}.w2.weight", names::kFfnDownExps.gguf},
+    TensorAlias{"layers.{layer}.shared_experts.w1.weight", names::kFfnGateShexp.gguf},
+    TensorAlias{"layers.{layer}.shared_experts.w3.weight", names::kFfnUpShexp.gguf},
+    TensorAlias{"layers.{layer}.shared_experts.w2.weight", names::kFfnDownShexp.gguf});
 
 constexpr std::array kMistralHfKeys = {
     KeyAlias{"num_hidden_layers", "block_count"},
@@ -654,23 +687,68 @@ constexpr std::array kMistralHfKeys = {
     KeyAlias{"rope_parameters.mscale_all_dim", "rope.scaling.mscale", "rope_parameters.mscale"},
     KeyAlias{"text_config.rope_parameters.mscale_all_dim", "rope.scaling.mscale",
              "text_config.rope_parameters.mscale"},
+    // Mistral consolidated params.json keys.
+    KeyAlias{"n_layers", "block_count"},
+    KeyAlias{"dim", "embedding_length"},
+    KeyAlias{"n_heads", "attention.head_count"},
+    KeyAlias{"norm_eps", "attention.layer_norm_rms_epsilon"},
+    KeyAlias{"moe.num_experts", "expert_count"},
+    KeyAlias{"moe.num_experts_per_tok", "expert_used_count"},
+    KeyAlias{"moe.expert_hidden_dim", "expert_feed_forward_length"},
+    KeyAlias{"moe.routed_scale", "expert_weights_scale"},
+    KeyAlias{"moe.first_k_dense_replace", "first_k_dense_replace"},
+    KeyAlias{"moe.num_expert_groups", "expert_group_count"},
+    KeyAlias{"moe.num_expert_groups_per_tok", "expert_group_used_count"},
+    KeyAlias{"moe.num_shared_experts", "expert_shared_count"},
+    KeyAlias{"moe.route_every_n", "moe.route_every_n"},
+    KeyAlias{"tied_embeddings", "tie_word_embeddings"},
+    KeyAlias{"llama_4_scaling.beta", "attention.temperature_scale"},
+    KeyAlias{"llama_4_scaling.original_max_position_embeddings", "attention.temperature_length"},
+    KeyAlias{"yarn.factor", "rope.scaling.factor"},
+    KeyAlias{"yarn.original_max_position_embeddings", "rope.scaling.original_context_length"},
+    KeyAlias{"yarn.beta", "rope.scaling.yarn_beta_fast"},
+    KeyAlias{"yarn.alpha", "rope.scaling.yarn_beta_slow"},
+    KeyAlias{"yarn.apply_scale", "yarn.apply_scale"},
 };
 
 // The Pixtral tower and projector (P3b-2, not imported yet).
-constexpr std::array<std::string_view, 4> kMistralHfIgnoredPrefixes{
-    "vision_tower.", "multi_modal_projector.", "model.vision_tower.",
-    "model.multi_modal_projector."};
+constexpr std::array<std::string_view, 8> kMistralHfIgnoredPrefixes{
+    "vision_tower.",           "multi_modal_projector.",
+    "model.vision_tower.",     "model.multi_modal_projector.",
+    "vision_encoder.",         "vision_language_adapter.",
+    "patch_merger.",           "pre_mm_projector_norm."};
+
+constexpr std::array<std::string_view, 12> kMistralHfIgnoredTensors{
+    "layers.{layer}.experts.{expert}.w1.input_global_scale",
+    "layers.{layer}.experts.{expert}.w2.input_global_scale",
+    "layers.{layer}.experts.{expert}.w3.input_global_scale",
+    "layers.{layer}.shared_experts.w1.input_global_scale",
+    "layers.{layer}.shared_experts.w2.input_global_scale",
+    "layers.{layer}.shared_experts.w3.input_global_scale",
+    "model.layers.{layer}.mlp.experts.{expert}.gate_proj.input_global_scale",
+    "model.layers.{layer}.mlp.experts.{expert}.up_proj.input_global_scale",
+    "model.layers.{layer}.mlp.experts.{expert}.down_proj.input_global_scale",
+    "model.layers.{layer}.mlp.shared_experts.gate_proj.input_global_scale",
+    "model.layers.{layer}.mlp.shared_experts.up_proj.input_global_scale",
+    "model.layers.{layer}.mlp.shared_experts.down_proj.input_global_scale",
+};
 
 // The matrices a transformers-form or EXL3 checkpoint may hold as parts (an
 // EXL3 export's trellis codes, sign vectors and codebook marker): the
 // projections, the experts and the head; norms, the router and kv_b_proj stay
 // whole (turboderp's exports keep kv_b_proj F16).
 constexpr std::array kMistralMatrixParts{
-    TensorPartOverride{"attention", "q_a"},        TensorPartOverride{"attention", "q_b"},
-    TensorPartOverride{"attention", "kv_a"},       TensorPartOverride{"attention", "output"},
-    TensorPartOverride{"moe_ffn", "gate_experts"}, TensorPartOverride{"moe_ffn", "up_experts"},
-    TensorPartOverride{"moe_ffn", "down_experts"}, TensorPartOverride{"moe_ffn", "gate"},
-    TensorPartOverride{"moe_ffn", "up"},           TensorPartOverride{"moe_ffn", "down"},
+    TensorPartOverride{"attention", "q_a"},
+    TensorPartOverride{"attention", "q_b"},
+    TensorPartOverride{"attention", "kv_a"},
+    TensorPartOverride{"attention", "output"},
+    TensorPartOverride{"moe_ffn", "gate_up_experts"},
+    TensorPartOverride{"moe_ffn", "gate_experts"},
+    TensorPartOverride{"moe_ffn", "up_experts"},
+    TensorPartOverride{"moe_ffn", "down_experts"},
+    TensorPartOverride{"moe_ffn", "gate"},
+    TensorPartOverride{"moe_ffn", "up"},
+    TensorPartOverride{"moe_ffn", "down"},
     TensorPartOverride{"output", "weight"},
 };
 
@@ -678,19 +756,32 @@ constexpr std::array kMistralMatrixParts{
 // and its account of the other keys: the Pixtral tower's, the text config's
 // training and provenance keys, and widths MLA does not read.
 constexpr std::array kMistralHfExtras{
-    Require("hidden_act", "silu", false),
+    Require("hidden_act", "silu", true),
     Require("rope.scaling.type", "yarn", true),
     RequireInt("first_k_dense_replace", 0, true),
     RequireInt("n_group", 1, true),
     RequireInt("topk_group", 1, true),
     RequireInt("n_shared_experts", 1, true),
+    RequireInt("moe.route_every_n", 1, true),
     ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{.key = "rope_interleave", .type = kBool, .value = {.flag = true}, .optional = true},
     ParamRule{
         .key = "tie_word_embeddings", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{
+        .key = "yarn.apply_scale", .type = kBool, .value = {.flag = false}, .optional = true},
 };
+constexpr auto kMistralBaseAuxiliary = [] {
+  std::array<AuxiliaryNamespace, kSafetensorsAuxiliary.size()> out = kSafetensorsAuxiliary;
+  for (auto& rule : out) {
+    if (rule.prefix == "vocab_size") {
+      rule = AuxiliaryNamespace{"vocab_size", "vocabulary size stated by embedding table"};
+    }
+  }
+  return out;
+}();
+
 constexpr auto kMistralHfAuxiliary = Concat(
-    kSafetensorsAuxiliary,
+    kMistralBaseAuxiliary,
     std::array{
         AuxiliaryNamespace{"image_token_index",
                            "vision placeholder token outside this text-only import"},
@@ -722,6 +813,14 @@ constexpr auto kMistralHfAuxiliary = Concat(
         AuxiliaryNamespace{"text_config.num_key_value_heads",
                            "unread: MLA's latent K/V has no per-head key or value count"},
         AuxiliaryNamespace{"text_config.rope_parameters.type", "legacy spelling of rope_type"},
+        AuxiliaryNamespace{"head_dim", "unread: MLA's query/key width is qk_head_dim"},
+        AuxiliaryNamespace{"hidden_dim",
+                           "unread dense FFN width on all-MoE Mistral 4 (first_k_dense_replace 0)"},
+        AuxiliaryNamespace{"n_kv_heads",
+                           "unread: MLA's latent K/V has no per-head key or value count"},
+        AuxiliaryNamespace{"vision_encoder.", "vision tower outside this text-only import"},
+        AuxiliaryNamespace{"moe.expert_parallel", "training/serving parallelism hint"},
+        AuxiliaryNamespace{"moe.expert_model_parallel", "training/serving parallelism hint"},
     });
 
 // A GGUF without attention.temperature_scale: the model's arithmetic is known
@@ -810,8 +909,10 @@ constexpr SourceDialect Mistral4Dialect(std::string_view architecture, std::stri
   return SourceDialect{
       .architecture = architecture,
       .container = container,
-      .key_prefix = "text_config",
-      .tensor_prefix = "language_model.",
+      .key_prefix = architecture == "mistral3" ? std::string_view("text_config")
+                                               : std::string_view{},
+      .tensor_prefix = architecture == "mistral3" ? std::string_view("language_model.")
+                                                  : std::string_view{},
       .source_key_prefix = "text_config.",
       .layer_count_key = "block_count",
       .overrides = container == "exl3" ? std::span<const ParamOverride>(kMistralTrellisOverrides)
@@ -823,6 +924,7 @@ constexpr SourceDialect Mistral4Dialect(std::string_view architecture, std::stri
       .key_aliases = kMistralHfKeys,
       .auxiliary = kMistralHfAuxiliary,
       .requirements = kMistralGgufRequirements,
+      .ignored_tensors = kMistralHfIgnoredTensors,
       .null_semantics = kMistralHfNullSemantics,
       .ignored_tensor_prefixes = kMistralHfIgnoredPrefixes,
   };

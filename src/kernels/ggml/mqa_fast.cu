@@ -37,6 +37,7 @@ namespace {
 // ---------------------------------------------------------------- routing
 
 constexpr int kExperts = 256;
+constexpr int kMidExperts = 512;
 constexpr int kMaxExperts = 1024;
 constexpr int kRouteWarps = 4;
 
@@ -722,6 +723,10 @@ std::expected<void, KernelFailure> RunDsv4Route(LaunchContext& launch, ggml_tens
     if (a.experts <= kExperts) {
       ggml_cuda_kernel_launch(
           RouteKernel<kExperts>,
+          ggml_cuda_kernel_launch_params(grid, dim3(32, kRouteWarps), 0, context.stream()), a);
+    } else if (a.experts <= kMidExperts) {
+      ggml_cuda_kernel_launch(
+          RouteKernel<kMidExperts>,
           ggml_cuda_kernel_launch_params(grid, dim3(32, kRouteWarps), 0, context.stream()), a);
     } else {
       ggml_cuda_kernel_launch(

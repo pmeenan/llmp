@@ -729,6 +729,46 @@ std::expected<Checkpoint, Error> Assemble(
       c.tensors = std::move(expanded);
     }
   }
+  // Pair GGUF GGML_TYPE_NVFP4 2D matrices (`<stem>.weight`) with their
+  // companion per-tensor F32 global scale (`<stem>.scale`, 1 element), as
+  // emitted by NVIDIA's Nemotron-3.5-Bolt GGUF exporter.
+  {
+    std::map<std::string, std::size_t, std::less<>> by_name;
+    for (std::size_t i = 0; i < c.tensors.size(); ++i) {
+      by_name.emplace(c.tensors[i].name, i);
+    }
+    constexpr std::string_view kWeight = ".weight";
+    for (std::size_t i = 0; i < c.tensors.size(); ++i) {
+      Tensor& w = c.tensors[i];
+      if (w.format.encoding != format::Encoding::kNvfp4 ||
+          w.format.layout != format::Layout::kGgmlNvfp4Blocks || w.dims.size() != 2 ||
+          w.name.size() <= kWeight.size() || !w.name.ends_with(kWeight)) {
+        continue;
+      }
+      const std::string stem = w.name.substr(0, w.name.size() - kWeight.size());
+      const auto it = by_name.find(stem + ".scale");
+      if (it == by_name.end()) continue;
+      Tensor& s = c.tensors[it->second];
+      if (s.format.encoding != format::Encoding::kF32 || s.dims.size() != 1 || s.dims[0] != 1 ||
+          s.extent.bytes != 4) {
+        return Fail(Rule::kQuantization,
+                    "GGUF NVFP4 companion .scale tensor must be a 1-element F32 scalar",
+                    s.extent.file, ItemKind::kTensor, it->second);
+      }
+      const std::string canonical_scale = stem + ".weight_scale_2";
+      if (by_name.contains(canonical_scale)) {
+        return Fail(Rule::kContainer,
+                    "GGUF NVFP4 companion .scale collides with existing .weight_scale_2 tensor",
+                    s.extent.file, ItemKind::kTensor, it->second);
+      }
+      w.format.params.tensor_scale = true;
+      w.part = format::PartRole::kData;
+      s.name = canonical_scale;
+      s.format = w.format;
+      s.part = format::PartRole::kTensorScale;
+      s.experts = false;
+    }
+  }
   c.metadata.reserve(meta.size());
   for (auto& [key, value] : meta) {
     c.metadata.push_back({.key = key, .value = std::move(value)});

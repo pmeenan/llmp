@@ -49,9 +49,12 @@ namespace json = base::json;
 using format::Encoding;
 
 constexpr std::string_view kConfigName = "config.json";
+constexpr std::string_view kParamsName = "params.json";
 constexpr std::string_view kHfQuantName = "hf_quant_config.json";
-// The weights' base names: a transformers model's, a diffusers component's.
-constexpr std::array<std::string_view, 2> kWeightBases = {"model", "diffusion_pytorch_model"};
+// The weights' base names: a transformers model's, a diffusers component's,
+// and a Mistral consolidated checkpoint's.
+constexpr std::array<std::string_view, 3> kWeightBases = {"model", "diffusion_pytorch_model",
+                                                          "consolidated"};
 constexpr std::string_view kShardSuffix = ".safetensors";
 constexpr std::string_view kIndexSuffix = ".safetensors.index.json";
 constexpr std::size_t kMaxShardName = 255;
@@ -419,10 +422,22 @@ std::expected<Config, Error> ParseConfig(std::string_view text,
   // _class_name when it has none.
   const auto model_type = root.find("model_type");
   const auto name = model_type ? model_type : root.find("_class_name");
+  const auto positive_int = [&](std::string_view key) {
+    const auto v = root.find(key);
+    const auto n = v ? NonNegative(*v) : std::nullopt;
+    return n.has_value() && *n > 0;
+  };
+  bool synthesize_model_type = false;
   if (name && ArchitectureName(*name)) {
     c.architecture = std::string(name->string());
-  } else if (root.find("diffusion_c_input_dim") && root.find("use_vlm_directvlm_condition")) {
+  } else if (!name && root.find("diffusion_c_input_dim") &&
+             root.find("use_vlm_directvlm_condition")) {
     c.architecture = "MingConditionMlp";
+  } else if (!name && positive_int("dim") && positive_int("n_layers") &&
+             positive_int("kv_lora_rank") && positive_int("q_lora_rank") &&
+             root.find("moe") && root.find("moe")->is_object()) {
+    c.architecture = "mistral4";
+    synthesize_model_type = true;
   } else {
     return Fail(Rule::kConfig,
                 "config.json has no model_type (or _class_name) string of 1 to 200 bytes");
@@ -439,6 +454,10 @@ std::expected<Config, Error> ParseConfig(std::string_view text,
   auto metadata = FlattenMetadata(root, kQuantizationMembers);
   if (!metadata) {
     return std::unexpected(metadata.error());
+  }
+  if (synthesize_model_type) {
+    metadata->push_back({.key = "model_type", .value = c.architecture});
+    std::ranges::sort(*metadata, {}, &MetaEntry::key);
   }
   c.metadata = std::move(*metadata);
   return c;
@@ -740,7 +759,7 @@ std::expected<Weights, Error> FindWeights(const std::filesystem::path& root) {
       continue;
     }
     if (found) {
-      return Fail(Rule::kShards, "weights under both model and diffusion_pytorch_model");
+      return Fail(Rule::kShards, "weights under several base names");
     }
     found = std::move(*w);
   }
@@ -892,6 +911,12 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   auto config_text = document(kConfigName, kMaxConfigBytes);
   if (!config_text) {
     return std::unexpected(config_text.error());
+  }
+  if (!config_text->has_value()) {
+    config_text = document(kParamsName, kMaxConfigBytes);
+    if (!config_text) {
+      return std::unexpected(config_text.error());
+    }
   }
   if (!config_text->has_value()) {
     return Fail(Rule::kConfig, "the checkpoint has no config.json");

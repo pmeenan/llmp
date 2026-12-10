@@ -236,11 +236,12 @@ constexpr std::array kNemotronHParams = {
     Flag("moe", "ungated", true),
     FromKey("moe", "hidden", "expert_shared_feed_forward_length", kInt, Transform::kNone, {}, true),
     PerLayer("moe", "experts", "block_configs.n_routed_experts", kInt),
+    FromTensorDim("moe", "experts", names::kFfnGateInp.gguf, 0),
     FromKey("moe", "experts", "expert_count", kInt),
     PerLayer("moe", "used", "block_configs.num_experts_per_tok", kInt),
-    FromKey("moe", "used", "expert_used_count", kInt),
+    PerLayer("moe", "used", "expert_used_count", kInt),
     PerLayer("moe", "expert_hidden", "block_configs.moe_intermediate_size", kInt),
-    FromKey("moe", "expert_hidden", "expert_feed_forward_length", kInt),
+    PerLayer("moe", "expert_hidden", "expert_feed_forward_length", kInt),
     FromKey("moe", "latent_dim", "expert_latent_length", kInt, Transform::kNone, {}, true),
     Name("moe", "router", "sigmoid_topk"),
     Name("moe", "router_input", "stream"),
@@ -376,11 +377,13 @@ constexpr auto kNemotronHTensorAliases = Aliases(
     TensorAlias{"backbone.layers.{layer}.mixer.switch_mlp.fc2.weight", names::kFfnDownExps.gguf},
     TensorAlias{"backbone.layers.{layer}.mixer.fc1_latent_proj.weight",
                 "blk.{layer}.ffn_latent_in.weight"},
+    TensorAlias{"blk.{layer}.ffn_latent_down.weight", "blk.{layer}.ffn_latent_in.weight"},
     TensorAlias{"backbone.layers.{layer}.mixer.latent_in.weight",
                 "blk.{layer}.ffn_latent_in.weight"},
     TensorAlias{"model.layers.{layer}.mlp.latent_in.weight", "blk.{layer}.ffn_latent_in.weight"},
     TensorAlias{"backbone.layers.{layer}.mixer.fc2_latent_proj.weight",
                 "blk.{layer}.ffn_latent_out.weight"},
+    TensorAlias{"blk.{layer}.ffn_latent_up.weight", "blk.{layer}.ffn_latent_out.weight"},
     TensorAlias{"backbone.layers.{layer}.mixer.latent_out.weight",
                 "blk.{layer}.ffn_latent_out.weight"},
     TensorAlias{"model.layers.{layer}.mlp.latent_out.weight", "blk.{layer}.ffn_latent_out.weight"},
@@ -388,8 +391,13 @@ constexpr auto kNemotronHTensorAliases = Aliases(
     names::kFfnDown,
     TensorAlias{"backbone.layers.{layer}.mixer.down_proj.weight", names::kFfnDown.gguf});
 
+constexpr std::array kNemotronHRequirements = {
+    ScalarRequirement{
+        .key = "expert_gating_func", .reject_equal = 2, .require_equal = true, .optional = true},
+};
+
 constexpr auto kNemotronHAuxiliary = [] {
-  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 60> out{};
+  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 64> out{};
   std::ranges::copy(kNativeAuxiliary, out.begin());
   std::size_t next = kNativeAuxiliary.size();
   out[next++] = AuxiliaryNamespace{"nemotron_h.attention.layer_norm_epsilon",
@@ -399,6 +407,15 @@ constexpr auto kNemotronHAuxiliary = [] {
   out[next++] = AuxiliaryNamespace{"nemotron_h.rope.scaling.finetuned",
                                    "rotary finetuned flag for nope attention"};
   out[next++] = AuxiliaryNamespace{"nemotron_h.vocab_size",
+                                   "vocabulary size stated by the token embedding table",
+                                   names::kTokenEmbd.gguf, 1};
+  out[next++] = AuxiliaryNamespace{"nemotron_h_moe.attention.layer_norm_epsilon",
+                                   "duplicate layernorm epsilon beside rms epsilon"};
+  out[next++] = AuxiliaryNamespace{"nemotron_h_moe.rope.dimension_count",
+                                   "rotary dimension for nope attention"};
+  out[next++] = AuxiliaryNamespace{"nemotron_h_moe.rope.scaling.finetuned",
+                                   "rotary finetuned flag for nope attention"};
+  out[next++] = AuxiliaryNamespace{"nemotron_h_moe.vocab_size",
                                    "vocabulary size stated by the token embedding table",
                                    names::kTokenEmbd.gguf, 1};
   out[next++] = AuxiliaryNamespace{"auto_map.", "transformers custom modeling class provenance"};
@@ -511,12 +528,50 @@ constexpr std::array kNemotronHPolicies = {
     PolicyRule{.text = kDensePolicies[0].text, .prompts_alone = false, .joined_prompt_rows = 4096},
 };
 
+constexpr SourceDialect NemotronHDialect(std::string_view architecture,
+                                         std::string_view container) {
+  return SourceDialect{
+      .architecture = architecture,
+      .container = container,
+      .key_prefix = (container == "gguf" && architecture == "nemotron_h_moe")
+                        ? std::string_view("nemotron_h_moe")
+                        : std::string_view{},
+      .source_key_prefix = "llm_config.",
+      .layer_count_key = "block_count",
+      .tensor_aliases = kNemotronHTensorAliases,
+      .key_aliases = kNemotronHKeyAliases,
+      .auxiliary = kNemotronHAuxiliary,
+      .requirements = kNemotronHRequirements,
+      .semantic = kNemotronHSemantic,
+      .ignored_tensors = kNemotronHIgnoredTensors,
+      .null_semantics = kNemotronHNulls,
+      .ignored_tensor_prefixes = kNemotronHIgnoredPrefixes,
+  };
+}
+
+constexpr std::array kNemotronHDialects = {
+    NemotronHDialect("nemotron_h", "gguf"),
+    NemotronHDialect("nemotron_h", "safetensors"),
+    NemotronHDialect("nemotron_h", "mlx"),
+    NemotronHDialect("nemotron_h_moe", "gguf"),
+    NemotronHDialect("nemotron_h_moe", "safetensors"),
+    NemotronHDialect("nemotron_h_moe", "mlx"),
+    NemotronHDialect("nemotron_h_text", "gguf"),
+    NemotronHDialect("nemotron_h_text", "safetensors"),
+    NemotronHDialect("nemotron_h_text", "mlx"),
+    NemotronHDialect("nemotron_h_omni", "gguf"),
+    NemotronHDialect("nemotron_h_omni", "safetensors"),
+    NemotronHDialect("nemotron_h_omni", "mlx"),
+    NemotronHDialect("nemotron_h_puzzle", "gguf"),
+    NemotronHDialect("nemotron_h_puzzle", "safetensors"),
+    NemotronHDialect("nemotron_h_puzzle", "mlx"),
+};
+
 constexpr Mapping kNemotronHMapping{
     .architecture = "nemotron_h",
     .source_architectures = kNemotronHSourceArchitectures,
     .version = 1,
     .pipeline = PipelineKind::kLlm,
-    .source_key_prefix = "llm_config.",
     .layer_count_key = "block_count",
     .context_key = "context_length",
     .layer_types = "mememamemememamemememamemememamemememamemememamememe",
@@ -528,14 +583,8 @@ constexpr Mapping kNemotronHMapping{
     .folds = kNemotronHFolds,
     .policies = kNemotronHPolicies,
     .containers = kNemotronHContainers,
-    .tensor_aliases = kNemotronHTensorAliases,
-    .key_aliases = kNemotronHKeyAliases,
-    .auxiliary = kNemotronHAuxiliary,
     .extended_components = true,
-    .semantic = kNemotronHSemantic,
-    .ignored_tensors = kNemotronHIgnoredTensors,
-    .null_semantics = kNemotronHNulls,
-    .ignored_tensor_prefixes = kNemotronHIgnoredPrefixes,
+    .dialects = kNemotronHDialects,
 };
 
 }  // namespace

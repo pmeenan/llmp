@@ -570,12 +570,26 @@ bool IndexedSource(const Checkpoint& source, const spec::Mapping& table) {
   if (source.container == "exl3") {
     return std::ranges::any_of(table.tensors, &spec::TensorRule::any_part);
   }
+  if (source.container == "gguf") {
+    return std::ranges::any_of(
+        source.tensors, [](const Tensor& t) { return t.part != format::PartRole::kData; });
+  }
   return false;
 }
-bool SourceDescriptor(const Tensor& tensor) {
+bool SourceDescriptor(const Tensor& tensor, bool gguf_dims = false) {
   const auto bytes = SourcePartBytes(tensor);
+  if (!bytes) return false;
+  if (gguf_dims && tensor.part == format::PartRole::kData &&
+      format::Info(tensor.format.encoding).quantized) {
+    const auto& info = format::Info(tensor.format.encoding);
+    return (info.ggml || tensor.format.encoding == format::Encoding::kPq2_0) &&
+           tensor.dtype == info.name && tensor.dims.size() == tensor.format.shape.rank &&
+           std::ranges::equal(tensor.dims,
+                              std::span(tensor.format.shape.ne).first(tensor.dims.size())) &&
+           tensor.extent.bytes == *bytes;
+  }
   const auto physical = format::EncodingOfDtype(tensor.dtype);
-  if (!bytes || !physical || format::Info(*physical).quantized) return false;
+  if (!physical || format::Info(*physical).quantized) return false;
   const auto element = format::BlockBytes(*physical);
   if (!element) return false;
   std::uint64_t elements = 1;
@@ -667,7 +681,7 @@ bool SourceDescriptor(const Tensor& tensor) {
   std::array<std::uint64_t, format::kMaxDims> folded_ne{1, 1, 1, 1};
   for (std::size_t d = 0; d < tensor.dims.size(); ++d) {
     std::uint64_t& ne = folded_ne.at(std::min(d, format::kMaxDims - 1));
-    const std::uint64_t dim = tensor.dims[tensor.dims.size() - 1 - d];
+    const std::uint64_t dim = gguf_dims ? tensor.dims[d] : tensor.dims[tensor.dims.size() - 1 - d];
     if (d < format::kMaxDims) {
       ne = dim;
     } else if (__builtin_mul_overflow(ne, dim, &ne)) {
@@ -1888,7 +1902,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
           return Bad("EXL3 trellis part dtype or dimensions disagree", ItemKind::kTensor, i);
       }
     } else if (IndexedSource(s, t)) {
-      if (!SourceDescriptor(tensor))
+      if (!SourceDescriptor(tensor, s.container == "gguf"))
         return Bad("source physical descriptor disagrees with logical format", ItemKind::kTensor,
                    i);
     } else {

@@ -1913,6 +1913,51 @@ TEST_F(Dsv4FastTest, CombineIsTheWeightedSumPlusTheSharedExpert) {
   ExpectNear(got, want, 1e-12, "combine");
 }
 
+TEST_F(Dsv4FastTest, RouteKernel512Handles496ExpertsTop9) {
+  // Exercises RouteKernel<512> (256 < E <= 512, 16 floats/lane) on the
+  // Nemotron 3.5 Bolt shape (E=496, used=9, sigmoid + bias + norm + scale=5.0).
+  constexpr std::int64_t kE = 496;
+  constexpr std::int64_t kUsed = 9;
+  constexpr std::int64_t kTokens = 5;
+  constexpr float kClamp = 1e-20f;
+  constexpr float kScale = 5.0f;
+  const std::vector<float> logits = Normal(496, kE * kTokens);
+  const std::vector<float> bias = Normal(497, kE);
+  ggml_tensor* l = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kE, kTokens), logits);
+  ggml_tensor* b = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kE), bias);
+  ggml_tensor* route = Place(kg::RouteSigmoidTopK(c(), l, b, kUsed, true, kScale));
+  Launched(kg::RunDsv4Route(launch(), route), "route512");
+  const std::vector<std::int32_t> got = Download<std::int32_t>(route);
+  ASSERT_EQ(got.size(), static_cast<std::size_t>(2 * kUsed * kTokens));
+  for (std::int64_t t = 0; t < kTokens; ++t) {
+    std::vector<double> prob(kE);
+    std::vector<std::pair<double, int>> sel;
+    sel.reserve(kE);
+    for (std::int64_t e = 0; e < kE; ++e) {
+      const double v = logits[static_cast<std::size_t>((t * kE) + e)];
+      prob[static_cast<std::size_t>(e)] = 1.0 / (1.0 + std::exp(-v));
+      sel.emplace_back(prob[static_cast<std::size_t>(e)] + bias[static_cast<std::size_t>(e)],
+                       -static_cast<int>(e));
+    }
+    std::ranges::sort(sel, std::greater<>{});
+    double sum = 0.0;
+    for (std::int64_t k = 0; k < kUsed; ++k) {
+      sum += prob[static_cast<std::size_t>(-sel[static_cast<std::size_t>(k)].second)];
+    }
+    for (std::int64_t k = 0; k < kUsed; ++k) {
+      const int want_id = -sel[static_cast<std::size_t>(k)].second;
+      const auto at = static_cast<std::size_t>((t * kUsed) + k);
+      EXPECT_EQ(got[at], want_id) << "token " << t << " slot " << k;
+      float got_w = 0.0f;
+      std::memcpy(&got_w, &got[static_cast<std::size_t>(kTokens * kUsed) + at], sizeof(got_w));
+      const double want_w = prob[static_cast<std::size_t>(want_id)] /
+                            std::max<double>(sum, kClamp) * kScale;
+      EXPECT_NEAR(got_w, want_w, (1e-5 * std::abs(want_w)) + 1e-6)
+          << "token " << t << " slot " << k;
+    }
+  }
+}
+
 TEST_F(Dsv4FastTest, OrderedReductionMatchesSeparateGgmlProductsAndAdds) {
   // One token, the first wide chunk and the admitted maximum exercise
   // both grid dimensions. Compare the actual GPU primitives, including

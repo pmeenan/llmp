@@ -4575,6 +4575,349 @@ TEST(SpecTest, Mistral4TransformersFormStatesItsQueryScale) {
   EXPECT_FALSE(normalize(unscaled).has_value());
 }
 
+TEST(SpecTest, Mistral4ConsolidatedParamsJsonAndCompressedNvfp4A16) {
+  // Mistral-Small-4-119B-2603-NVFP4 contract: params.json + consolidated
+  // tensor names + compressed-tensors NVFP4A16 (group 16, F8_E4M3 scales,
+  // .weight_scale_2 reciprocal global scales, ignored .input_global_scale and
+  // vision_encoder/patch_merger/vision_language_adapter/pre_mm_projector_norm).
+  constexpr std::uint64_t kDim = 256;
+  constexpr std::uint64_t kVocab = 512;
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kQLora = 128;
+  constexpr std::uint64_t kKvLora = 64;
+  constexpr std::uint64_t kNope = 64;
+  constexpr std::uint64_t kRope = 64;
+  constexpr std::uint64_t kV = 128;
+  constexpr std::uint64_t kExpHidden = 128;
+  constexpr std::uint64_t kExperts = 4;
+
+  import::Checkpoint cp;
+  cp.container = "safetensors";
+  cp.architecture = "mistral4";
+  cp.quantization = "compressed-tensors nvfp4-pack-quantized";
+  cp.files = {{.name = "consolidated-00001-of-00001.safetensors", .bytes = 1ULL << 30}};
+  cp.metadata = {
+      {.key = "model_type", .value = std::string("mistral4")},
+      {.key = "dim", .value = static_cast<std::int64_t>(kDim)},
+      {.key = "head_dim", .value = std::int64_t{128}},
+      {.key = "hidden_dim", .value = std::int64_t{512}},
+      {.key = "kv_lora_rank", .value = static_cast<std::int64_t>(kKvLora)},
+      {.key = "llama_4_scaling.beta", .value = 0.1},
+      {.key = "llama_4_scaling.original_max_position_embeddings", .value = std::int64_t{8192}},
+      {.key = "max_position_embeddings", .value = std::int64_t{1048576}},
+      {.key = "moe.expert_hidden_dim", .value = static_cast<std::int64_t>(kExpHidden)},
+      {.key = "moe.expert_model_parallel", .value = std::int64_t{1}},
+      {.key = "moe.expert_parallel", .value = std::int64_t{1}},
+      {.key = "moe.first_k_dense_replace", .value = std::int64_t{0}},
+      {.key = "moe.num_expert_groups", .value = std::int64_t{1}},
+      {.key = "moe.num_expert_groups_per_tok", .value = std::int64_t{1}},
+      {.key = "moe.num_experts", .value = static_cast<std::int64_t>(kExperts)},
+      {.key = "moe.num_experts_per_tok", .value = std::int64_t{2}},
+      {.key = "moe.num_shared_experts", .value = std::int64_t{1}},
+      {.key = "moe.route_every_n", .value = std::int64_t{1}},
+      {.key = "moe.routed_scale", .value = 1.0},
+      {.key = "n_heads", .value = static_cast<std::int64_t>(kHeads)},
+      {.key = "n_kv_heads", .value = static_cast<std::int64_t>(kHeads)},
+      {.key = "n_layers", .value = std::int64_t{1}},
+      {.key = "norm_eps", .value = 1e-6},
+      {.key = "q_lora_rank", .value = static_cast<std::int64_t>(kQLora)},
+      {.key = "qk_nope_head_dim", .value = static_cast<std::int64_t>(kNope)},
+      {.key = "qk_rope_head_dim", .value = static_cast<std::int64_t>(kRope)},
+      {.key = "rope_theta", .value = 10000.0},
+      {.key = "tied_embeddings", .value = false},
+      {.key = "v_head_dim", .value = static_cast<std::int64_t>(kV)},
+      {.key = "vision_encoder.hidden_size", .value = std::int64_t{1024}},
+      {.key = "vocab_size", .value = static_cast<std::int64_t>(kVocab)},
+      {.key = "yarn.alpha", .value = std::int64_t{1}},
+      {.key = "yarn.apply_scale", .value = false},
+      {.key = "yarn.beta", .value = std::int64_t{32}},
+      {.key = "yarn.factor", .value = std::int64_t{128}},
+      {.key = "yarn.original_max_position_embeddings", .value = std::int64_t{8192}},
+  };
+
+  std::uint64_t cursor = 0;
+  const auto add_bf16 = [&](std::string name, std::initializer_list<std::uint64_t> py_dims) {
+    std::vector<std::uint64_t> dims(py_dims);
+    std::vector<std::uint64_t> ne(dims.rbegin(), dims.rend());
+    std::uint64_t elems = 1;
+    for (const auto d : dims) elems *= d;
+    const std::uint64_t bytes = elems * 2;
+    cp.tensors.push_back({.name = std::move(name),
+                          .format = ir::Dense(format::Encoding::kBF16, *format::ShapeOf(ne)),
+                          .extent = {.file = 0, .offset = cursor, .bytes = bytes},
+                          .dtype = "BF16",
+                          .dims = std::move(dims)});
+    cursor += bytes;
+  };
+  const auto add_f32_scalar = [&](std::string name) {
+    cp.tensors.push_back({.name = std::move(name),
+                          .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({1})),
+                          .extent = {.file = 0, .offset = cursor, .bytes = 4},
+                          .dtype = "F32",
+                          .dims = {1}});
+    cursor += 4;
+  };
+  const auto add_nvfp4 = [&](const std::string& stem, std::uint64_t n, std::uint64_t k) {
+    format::TensorFormat f{
+        .encoding = format::Encoding::kNvfp4,
+        .params = {.tensor_scale = true},
+        .layout = format::Layout::kSplit,
+        .shape = {.ne = {k, n, 1, 1}, .rank = 2},
+    };
+    const std::uint64_t code_bytes = n * (k / 2);
+    const std::uint64_t scale_bytes = n * (k / 16);
+    cp.tensors.push_back({.name = stem + ".weight",
+                          .format = f,
+                          .part = format::PartRole::kCodes,
+                          .extent = {.file = 0, .offset = cursor, .bytes = code_bytes},
+                          .dtype = "U8",
+                          .dims = {n, k / 2}});
+    cursor += code_bytes;
+    cp.tensors.push_back({.name = stem + ".weight_scale",
+                          .format = f,
+                          .part = format::PartRole::kBlockScales,
+                          .extent = {.file = 0, .offset = cursor, .bytes = scale_bytes},
+                          .dtype = "F8_E4M3",
+                          .dims = {n, k / 16}});
+    cursor += scale_bytes;
+    cp.tensors.push_back({.name = stem + ".weight_scale_2",
+                          .format = f,
+                          .part = format::PartRole::kTensorScale,
+                          .extent = {.file = 0, .offset = cursor, .bytes = 4},
+                          .dtype = "F32",
+                          .dims = {1},
+                          .scalar_storage = format::Encoding::kF32,
+                          .scalar_fold = import::ScalarFold::kReciprocal});
+    cursor += 4;
+    add_f32_scalar(stem + ".input_global_scale");
+  };
+
+  add_bf16("tok_embeddings.weight", {kVocab, kDim});
+  add_bf16("norm.weight", {kDim});
+  add_bf16("output.weight", {kVocab, kDim});
+  add_bf16("layers.0.attention_norm.weight", {kDim});
+  add_bf16("layers.0.attention.wq_a.weight", {kQLora, kDim});
+  add_bf16("layers.0.attention.q_a_norm.weight", {kQLora});
+  add_bf16("layers.0.attention.wq_b.weight", {kHeads * (kNope + kRope), kQLora});
+  add_bf16("layers.0.attention.wkv_a_with_mqa.weight", {kKvLora + kRope, kDim});
+  add_bf16("layers.0.attention.kv_a_norm.weight", {kKvLora});
+  add_bf16("layers.0.attention.wkv_b.weight", {kHeads * (kNope + kV), kKvLora});
+  add_bf16("layers.0.attention.wo.weight", {kDim, kHeads * kV});
+  add_bf16("layers.0.ffn_norm.weight", {kDim});
+  add_bf16("layers.0.gate.weight", {kExperts, kDim});
+  for (std::uint64_t e = 0; e < kExperts; ++e) {
+    const std::string ep = std::format("layers.0.experts.{}", e);
+    add_nvfp4(ep + ".w1", kExpHidden, kDim);
+    add_nvfp4(ep + ".w3", kExpHidden, kDim);
+    add_nvfp4(ep + ".w2", kDim, kExpHidden);
+  }
+  add_nvfp4("layers.0.shared_experts.w1", kExpHidden, kDim);
+  add_nvfp4("layers.0.shared_experts.w3", kExpHidden, kDim);
+  add_nvfp4("layers.0.shared_experts.w2", kDim, kExpHidden);
+  // Ignored vision & projector tensors.
+  add_bf16("vision_encoder.ln_pre.weight", {16});
+  add_bf16("vision_language_adapter.w_in.weight", {16, 16});
+  add_bf16("patch_merger.merging_layer.weight", {16, 16});
+  add_bf16("pre_mm_projector_norm.weight", {16});
+
+  std::ranges::sort(cp.metadata, {}, &import::MetaEntry::key);
+  const auto bound = import::NormalizationBound(cp);
+  ASSERT_TRUE(bound.has_value()) << bound.error().ToString();
+  const auto plan = import::Normalize(
+      cp, {.metadata_bytes = bound->metadata_bytes, .work_units = bound->work_units});
+  ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+  const auto& spec = plan->spec();
+  EXPECT_EQ(spec.stages[0].context, 1048576U);
+  const auto& mla = spec.stages[0].layers[0].components[0];
+  EXPECT_NEAR(std::get<double>(mla.Find("attn_temp_scale")->value), 0.1, 1e-12);
+  EXPECT_EQ(std::get<std::int64_t>(mla.Find("attn_temp_length")->value), 8192);
+  EXPECT_NEAR(std::get<double>(mla.Find("rope_factor")->value), 128.0, 1e-12);
+  EXPECT_EQ(std::get<std::int64_t>(mla.Find("yarn_context")->value), 8192);
+  const auto& moe = spec.stages[0].layers[0].components[1];
+  EXPECT_EQ(std::get<std::int64_t>(moe.Find("experts")->value), static_cast<std::int64_t>(kExperts));
+  EXPECT_EQ(std::get<std::int64_t>(moe.Find("used")->value), 2);
+  EXPECT_TRUE(std::get<bool>(moe.Find("gate_scale")->value));
+  EXPECT_TRUE(std::get<bool>(moe.Find("up_scale")->value));
+  EXPECT_TRUE(std::get<bool>(moe.Find("down_scale")->value));
+  const auto valid = components::ValidateSpec(spec, plan->canonical().tensors);
+  EXPECT_TRUE(valid.has_value()) << (valid ? "" : valid.error());
+}
+
+TEST(SpecTest, NemotronHBoltGgufLatentMoeHeterogeneousPuzzleBlocks) {
+  // NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF contract: nemotron_h_moe GGUF,
+  // heterogeneous M/E/A/E puzzle blocks without layer_types, per-layer
+  // expert_used_count and expert_feed_forward_length arrays, per-layer E
+  // inferred from ffn_gate_inp.weight (240 vs 496 while header expert_count=496),
+  // ffn_latent_down/up aliases (latent_dim=64), expert_gating_func=2, and
+  // GGML_TYPE_NVFP4 ssm_in/ssm_out with paired F32 tensor_scale.
+  constexpr std::uint64_t kDim = 128;
+  constexpr std::uint64_t kVocab = 256;
+  constexpr std::uint64_t kLatent = 64;
+  constexpr std::uint64_t kShHidden = 192;
+  constexpr std::uint64_t kExpHidden1 = 128;
+  constexpr std::uint64_t kExpHidden3 = 256;
+  constexpr std::uint64_t kE1 = 240;
+  constexpr std::uint64_t kE3 = 496;
+  constexpr std::uint64_t kInner = 128;
+  constexpr std::uint64_t kState = 16;
+  constexpr std::uint64_t kGroups = 2;
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kConv = 4;
+  constexpr std::uint64_t kConvCh = kInner + (2 * kGroups * kState);
+  constexpr std::uint64_t kInProjOut = (2 * kInner) + (2 * kGroups * kState) + kHeads;
+
+  import::Checkpoint cp;
+  cp.container = "gguf";
+  cp.architecture = "nemotron_h_moe";
+  cp.files = {{.name = "bolt.gguf", .bytes = 1ULL << 30}};
+  cp.metadata = {
+      {.key = "general.architecture", .value = std::string("nemotron_h_moe")},
+      {.key = "nemotron_h_moe.block_count", .value = std::int64_t{4}},
+      {.key = "nemotron_h_moe.context_length", .value = std::int64_t{262144}},
+      {.key = "nemotron_h_moe.embedding_length", .value = static_cast<std::int64_t>(kDim)},
+      {.key = "nemotron_h_moe.feed_forward_length",
+       .value = std::vector<std::int64_t>{0, kExpHidden1, 0, kExpHidden3}},
+      {.key = "nemotron_h_moe.attention.head_count", .value = std::int64_t{4}},
+      {.key = "nemotron_h_moe.attention.head_count_kv", .value = std::vector<std::int64_t>{0, 0, 2, 0}},
+      {.key = "nemotron_h_moe.attention.layer_norm_rms_epsilon", .value = 1e-5},
+      {.key = "nemotron_h_moe.attention.layer_norm_epsilon", .value = 1e-5},
+      {.key = "nemotron_h_moe.attention.key_length", .value = std::int64_t{32}},
+      {.key = "nemotron_h_moe.attention.value_length", .value = std::int64_t{32}},
+      {.key = "nemotron_h_moe.rope.dimension_count", .value = std::int64_t{32}},
+      {.key = "nemotron_h_moe.rope.scaling.finetuned", .value = false},
+      {.key = "nemotron_h_moe.vocab_size", .value = static_cast<std::int64_t>(kVocab)},
+      {.key = "nemotron_h_moe.ssm.conv_kernel", .value = static_cast<std::int64_t>(kConv)},
+      {.key = "nemotron_h_moe.ssm.state_size", .value = static_cast<std::int64_t>(kState)},
+      {.key = "nemotron_h_moe.ssm.group_count", .value = static_cast<std::int64_t>(kGroups)},
+      {.key = "nemotron_h_moe.ssm.inner_size", .value = static_cast<std::int64_t>(kInner)},
+      {.key = "nemotron_h_moe.ssm.time_step_rank", .value = static_cast<std::int64_t>(kHeads)},
+      {.key = "nemotron_h_moe.expert_count", .value = static_cast<std::int64_t>(kE3)},
+      {.key = "nemotron_h_moe.expert_used_count", .value = std::vector<std::int64_t>{0, 9, 0, 9}},
+      {.key = "nemotron_h_moe.expert_feed_forward_length",
+       .value = std::vector<std::int64_t>{0, kExpHidden1, 0, kExpHidden3}},
+      {.key = "nemotron_h_moe.expert_shared_feed_forward_length",
+       .value = static_cast<std::int64_t>(kShHidden)},
+      {.key = "nemotron_h_moe.expert_shared_count", .value = std::int64_t{1}},
+      {.key = "nemotron_h_moe.expert_group_count", .value = std::int64_t{1}},
+      {.key = "nemotron_h_moe.expert_group_used_count", .value = std::int64_t{1}},
+      {.key = "nemotron_h_moe.expert_gating_func", .value = std::int64_t{2}},
+      {.key = "nemotron_h_moe.expert_weights_norm", .value = true},
+      {.key = "nemotron_h_moe.expert_weights_scale", .value = 5.0},
+      {.key = "nemotron_h_moe.moe_latent_size", .value = static_cast<std::int64_t>(kLatent)},
+  };
+
+  std::uint64_t cursor = 0;
+  const auto add_f32 = [&](std::string name, std::initializer_list<std::uint64_t> ne,
+                           bool experts = false) {
+    std::vector<std::uint64_t> dims(ne);
+    std::uint64_t elems = 1;
+    for (const auto d : dims) elems *= d;
+    const std::uint64_t bytes = elems * 4;
+    cp.tensors.push_back({.name = std::move(name),
+                          .format = ir::Dense(format::Encoding::kF32, *format::ShapeOf(dims)),
+                          .experts = experts,
+                          .extent = {.file = 0, .offset = cursor, .bytes = bytes},
+                          .dtype = "F32",
+                          .dims = dims});
+    cursor += bytes;
+  };
+  const auto add_nvfp4_gguf = [&](const std::string& stem, std::uint64_t k, std::uint64_t n) {
+    format::TensorFormat f{
+        .encoding = format::Encoding::kNvfp4,
+        .params = {.tensor_scale = true},
+        .layout = format::Layout::kGgmlNvfp4Blocks,
+        .shape = {.ne = {k, n, 1, 1}, .rank = 2},
+    };
+    const auto parts = format::PartsOf(f);
+    ASSERT_TRUE(parts.has_value());
+    const std::uint64_t data_bytes = parts->Find(format::PartRole::kData)->bytes;
+    cp.tensors.push_back({.name = stem + ".weight",
+                          .format = f,
+                          .part = format::PartRole::kData,
+                          .extent = {.file = 0, .offset = cursor, .bytes = data_bytes},
+                          .dtype = "nvfp4",
+                          .dims = {k, n}});
+    cursor += data_bytes;
+    cp.tensors.push_back({.name = stem + ".weight_scale_2",
+                          .format = f,
+                          .part = format::PartRole::kTensorScale,
+                          .extent = {.file = 0, .offset = cursor, .bytes = 4},
+                          .dtype = "F32",
+                          .dims = {1}});
+    cursor += 4;
+  };
+
+  add_f32("token_embd.weight", {kDim, kVocab});
+  // Layer 0: Mamba2 with GGML_TYPE_NVFP4 ssm_in/ssm_out + paired tensor_scale
+  add_f32("blk.0.attn_norm.weight", {kDim});
+  add_nvfp4_gguf("blk.0.ssm_in", kDim, kInProjOut);
+  add_f32("blk.0.ssm_conv1d.weight", {kConv, kConvCh});
+  add_f32("blk.0.ssm_conv1d.bias", {kConvCh});
+  add_f32("blk.0.ssm_dt.bias", {kHeads});
+  add_f32("blk.0.ssm_a", {1, kHeads});
+  add_f32("blk.0.ssm_d", {1, kHeads});
+  add_f32("blk.0.ssm_norm.weight", {kInner});
+  add_nvfp4_gguf("blk.0.ssm_out", kInner, kDim);
+  // Layer 1: Latent MoE with E=240, expert_hidden=128
+  add_f32("blk.1.attn_norm.weight", {kDim});
+  add_f32("blk.1.ffn_gate_inp.weight", {kDim, kE1});
+  add_f32("blk.1.exp_probs_b.bias", {kE1});
+  add_f32("blk.1.ffn_latent_down.weight", {kDim, kLatent});
+  add_f32("blk.1.ffn_latent_up.weight", {kLatent, kDim});
+  add_f32("blk.1.ffn_up_exps.weight", {kLatent, kExpHidden1, kE1}, true);
+  add_f32("blk.1.ffn_down_exps.weight", {kExpHidden1, kLatent, kE1}, true);
+  add_f32("blk.1.ffn_up_shexp.weight", {kDim, kShHidden});
+  add_f32("blk.1.ffn_down_shexp.weight", {kShHidden, kDim});
+  // Layer 2: NoPE GQA Attention
+  add_f32("blk.2.attn_norm.weight", {kDim});
+  add_f32("blk.2.attn_q.weight", {kDim, kDim});
+  add_f32("blk.2.attn_k.weight", {kDim, 64});
+  add_f32("blk.2.attn_v.weight", {kDim, 64});
+  add_f32("blk.2.attn_output.weight", {kDim, kDim});
+  // Layer 3: Latent MoE with E=496, expert_hidden=256
+  add_f32("blk.3.attn_norm.weight", {kDim});
+  add_f32("blk.3.ffn_gate_inp.weight", {kDim, kE3});
+  add_f32("blk.3.exp_probs_b.bias", {kE3});
+  add_f32("blk.3.ffn_latent_down.weight", {kDim, kLatent});
+  add_f32("blk.3.ffn_latent_up.weight", {kLatent, kDim});
+  add_f32("blk.3.ffn_up_exps.weight", {kLatent, kExpHidden3, kE3}, true);
+  add_f32("blk.3.ffn_down_exps.weight", {kExpHidden3, kLatent, kE3}, true);
+  add_f32("blk.3.ffn_up_shexp.weight", {kDim, kShHidden});
+  add_f32("blk.3.ffn_down_shexp.weight", {kShHidden, kDim});
+  // Head
+  add_f32("output_norm.weight", {kDim});
+  add_f32("output.weight", {kDim, kVocab});
+
+  std::ranges::sort(cp.metadata, {}, &import::MetaEntry::key);
+  const auto bound = import::NormalizationBound(cp);
+  ASSERT_TRUE(bound.has_value()) << bound.error().ToString();
+  const auto plan = import::Normalize(
+      cp, {.metadata_bytes = bound->metadata_bytes, .work_units = bound->work_units});
+  ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+  const auto& layers = plan->spec().stages[0].layers;
+  ASSERT_EQ(layers.size(), 4U);
+  EXPECT_EQ(layers[0].components[0].kind, "attention.mamba2");
+  EXPECT_EQ(layers[1].components[0].kind, "ffn.moe");
+  EXPECT_EQ(layers[2].components[0].kind, "attention.dense");
+  EXPECT_EQ(layers[3].components[0].kind, "ffn.moe");
+  EXPECT_EQ(std::get<std::int64_t>(layers[1].components[0].Find("experts")->value),
+            static_cast<std::int64_t>(kE1));
+  EXPECT_EQ(std::get<std::int64_t>(layers[1].components[0].Find("used")->value), 9);
+  EXPECT_EQ(std::get<std::int64_t>(layers[1].components[0].Find("expert_hidden")->value),
+            static_cast<std::int64_t>(kExpHidden1));
+  EXPECT_EQ(std::get<std::int64_t>(layers[1].components[0].Find("latent_dim")->value),
+            static_cast<std::int64_t>(kLatent));
+  EXPECT_EQ(std::get<std::int64_t>(layers[3].components[0].Find("experts")->value),
+            static_cast<std::int64_t>(kE3));
+  EXPECT_EQ(std::get<std::int64_t>(layers[3].components[0].Find("used")->value), 9);
+  EXPECT_EQ(std::get<std::int64_t>(layers[3].components[0].Find("expert_hidden")->value),
+            static_cast<std::int64_t>(kExpHidden3));
+  EXPECT_EQ(std::get<std::int64_t>(layers[3].components[0].Find("latent_dim")->value),
+            static_cast<std::int64_t>(kLatent));
+  const auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
+  EXPECT_TRUE(valid.has_value()) << (valid ? "" : valid.error());
+}
+
 // A checkpoint's declared W4A4 is no mapping's: Llama 4 keeps the generic
 // decoder policy, and the runtime sets product declared_fp4_inputs from the
 // artifact (HoldsDeclaredFp4Matrices).
