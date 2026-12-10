@@ -2204,6 +2204,38 @@ TEST(Fp8MoeGpuTest, ResidentTop2Fp8W8A8GluInvalidateScratchCacheMatchesReference
                                  << err.max_abs;
   }
 
+  // Case H: Cross-graph binding on a shared launch — Graph A binds GLU_A
+  // (sole_consumer == true, consumed by an ordinary F32 op in Graph A), then
+  // Graph B binds DOWN_B on the same launch with a distinct TensorRef handle
+  // carrying the same numeric TensorId, device address, and routing geometry.
+  // Graph B must never pair with GLU_A or corrupt Graph A's F32 output.
+  {
+    kn::TensorFacts f_mid_graph_b = f_mid;
+    auto op_mid_graph_b = make_dense_op(fm::Encoding::kF32, {kF, kUsed, kTokens}, f_mid_graph_b);
+    op_mid_graph_b.id = op_mid.id;  // same numeric ID, distinct TensorRef handle
+    const std::array<kn::SelectedOperand, 3> down_b_ins{op_down_w, op_mid_graph_b, op_ids};
+    auto down_b_call = (*source)->Lower(*down_impl, down_node, down_b_ins, down_outs);
+    ASSERT_TRUE(down_b_call) << down_b_call.error().detail;
+
+    auto launch = (*source)->Launch(0, exec, *stream, {});
+    ASSERT_TRUE(launch) << launch.error().detail;
+    auto b_glu_a = (*glu_call)->Bind(*glu_impl, **launch, ws);
+    ASSERT_TRUE(b_glu_a) << b_glu_a.error().detail;
+    ASSERT_TRUE((*b_glu_a)->Run(*native)) << "graph A first run failed";
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    EXPECT_LT(Compare(d_mid.Download(), ref_mid).rel_rms, 1e-2) << "graph A initial F32 mismatch";
+
+    auto b_down_b = (*down_b_call)->Bind(*down_impl, **launch, ws);
+    ASSERT_TRUE(b_down_b) << b_down_b.error().detail;
+    // Graph B never runs; run Graph A again and verify d_mid stays plain F32.
+    ASSERT_TRUE((*b_glu_a)->Run(*native)) << "graph A second run failed";
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    const auto mid_after = d_mid.Download();
+    const auto mid_err = Compare(mid_after, ref_mid);
+    EXPECT_LT(mid_err.rel_rms, 1e-2) << "cross-graph bind corrupted graph A F32 output max_abs="
+                                     << mid_err.max_abs;
+  }
+
   cudaFree(d_ws);
 }
 
