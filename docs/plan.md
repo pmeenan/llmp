@@ -58,8 +58,9 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.7 Hardware-roofline optimizations | Post-D-142 shared kernel, fusion, scheduling and byte-reduction optimizations driven by measured GB10, `sm_86`, and `sm_89` bandwidth and Tensor-Core roofline headroom (MoE prefill, EXL3 low-bpw/MoE, ultra-low-bit/C4+ scaling, dense NVFP4/GGUF prefill, quantized KV, adaptive speculative decoding, capability-gated dispatch, live self-tuning); `done` (2026-12-04, `6a670582`) | M3.5 |
 | M3.8 Qwen4-35B-A3B support & optimization | Full native support, quality verification, and GB10 roofline optimization for `Qwen4-35B-A3B` (`qwen4_moe` / `qwen4_moe_text`) across all checkpoint formats (GGUF, BF16, official FP8, RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3, MLX-4bit), 128-part `0 B`-VRAM SSD/page-cache n-gram PLE, ViT vision tower, native `1207` MTP and external DFlash2 drafters, and shared lossless optimizations qualified against Ferrite-Qwen4 v6, Djordje 3-patch vLLM, Mia TensorFold Zig, llama.cpp, ExLlamaV3, vLLM, SGLang, and TensorFold v1.4.0 | M3.7 |
 | M3.9 Hybrid drafter + history-copy adaptive speculation | Combine neural drafters (MTP / assistant / block) with adaptive history-copy speculation (`AdaptiveDraftController`) per slot: opportunistic history-first on strong exact n-gram hits and automatic fallback when drafter acceptance drops or $K$ shrinks, with bounded verify-row budgets, clean stateful-drafter catch-up, and verified throughput gains on code-editing and tool-calling workloads without regressing prose or exact verification | M3.8 |
-| M3.10 Universal modalities & 3D generation | Universal engine coverage across every remaining modality, I/O format and transport: 3D generation (`sam-3d-objects`, SAM 3D Body, TRELLIS/Hunyuan3D), dense vision (SAM 2/3, depth, detection, pose), music/SFX & stem separation, V2V/ControlNet/upscaling, real-time duplex voice-to-voice (WebSocket), multimodal embeddings & rerankers, extended codecs/containers, time-series/tabular/VLA/molecular models, and FITQ audit — qualified at `>= 1.000×` reference floor and optimized toward GB10 hardware-roofline limits | M3.9 |
-| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash, sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs | M3.10 |
+| M3.10 Universal modalities, model additions & 3D generation | Large model-addition and optimization round extending the shared engine across every remaining modality, I/O format, transport, and the 37-checkpoint project-validated LLM/drafter fleet (`LFM2.5-8B-A1B`, `MiniCPM5-2B`/`15B-A2.5B`, `Granite-4.2-8B`, `Mistral-Small-4-119B` NVFP4+EAGLE, `Nemotron-3.5-Bolt` GGUF+`LiLiCorr`, `Nemotron-3.5-Lightning` DSpark, `Inkling-2-Mini` GGUF+DSpark, `Ternary-Bonsai-27B` DSpark, `Clef`/`Clef-Flash` GGUF, `Gemma-4` remaining quants/MTPs, `Qwen4-35B-A3B` standing-store pins), plus Ideogram 4.6 dev (`bf16`/`fp8`/`nf4` T2I, reference editing, shared `bitsandbytes` NF4 decode, shared dynamic LoRA for Magic Prompt), 3D generation (`sam-3d-objects`, SAM 3D Body, TRELLIS/Hunyuan3D), dense vision (SAM 2/3, depth, detection, pose), music/SFX & stem separation, V2V/ControlNet/upscaling, real-time duplex voice-to-voice (WebSocket), multimodal embeddings & rerankers, extended codecs/containers, time-series/tabular/VLA/molecular models, and FITQ audit — qualified at `>= 1.000×` reference floor and optimized toward GB10 hardware-roofline limits | M3.9 |
+| M3.11 Single-node CLI beta release | Beta-quality single-node CLI release for Debian/Ubuntu Linux (DGX Spark `arm64` primary, `amd64` discrete NVIDIA secondary): self-documenting CLI & shell completions, native model download/archive/import/manage commands, CLI-driven configuration (active models, ports, interfaces, Tailscale bind/TLS), multi-model concurrent execution & page-in/page-out switching, `llmp service` systemd lifecycle (install/start/stop/logs/update with graceful drain), signed Debian/Ubuntu `apt` repository, onboarding/observability (`llmp top` btop-style live console monitor, `/healthz`, `/readyz`, `/metrics`, `llmp chat`/`bench`), and clean-machine install verification | M3.10 |
+| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash, sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs | M3.11 |
 | M5 One resident model | Importer, verifier, the three client protocols plus the Gemini API and code completion, TLS and management on the small fixtures | M4 |
 | M6 First useful product | A→B→A with partial retention; switching policy chosen from measurement | M5 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M6 |
@@ -89,10 +90,12 @@ How to read the milestones below:
 - **Support is earned per checkpoint.** From M3 the
   [support matrix](model-support.md) records
   what each exit validated; a milestone exit names its configurations.
-- **Release.** The first tagged 0.x release (an owner-signed tag, D-062) is
-  cut at M10's exit, after every milestone has exited (owner, 2026-09-23). The
-  repository is already public (D-061); until then it carries only `-dev`
-  builds.
+- **Release.** The first single-node CLI beta (`0.x-beta`, owner-signed tag,
+  D-062) ships at M3.11's exit via the signed Debian/Ubuntu `apt` repository
+  (owner, 2026-12-09). The full 0.x GA release (two-Spark sharding, conductor,
+  demand-paged MoE, dashboard, remaining API surface) is cut at M10's exit,
+  after every milestone has exited (owner, 2026-09-23). The repository is
+  already public (D-061); before M3.11 it carries only `-dev` builds.
 
 ## M1 — Bootstrap  `done`
 
@@ -649,7 +652,7 @@ recent-history matches outperform or complement the drafter.
   staying within the 1% parity bound (`>= 0.990×` 95% lower bound, `ci_high >= 1.000×`)
   on high-entropy prose where history rarely matches.
 
-## M3.10 — Universal modalities and 3D generation  `pending`
+## M3.10 — Universal modalities, model additions, 3D generation & optimization  `pending`
 
 Goal: make llmpalooza's shared component engine, importers, routes, transports
 and MCP server genuinely universal across every remaining AI modality, input
@@ -666,9 +669,37 @@ per D-002/D-009).
 **Scope:**
 
 - [ ] **1. Media & perception modalities:** 3D generation & reconstruction (SAM 3D Objects, SAM 3D Body, TRELLIS/Hunyuan3D/TripoSG), dense vision prediction (SAM 2/3, Depth Anything V2, GroundingDINO, RT-DETR), music/SFX & stem separation (ACE-Step, Stable Audio, MusicGen, Demucs), V2V/ControlNet/LTX-2.5 audio+video/super-resolution (SeedVR2, ESRGAN, RIFE), real-time full-duplex speech-to-speech (Moshi, Qwen-Omni Talker, OpenAI Realtime), and multimodal embeddings & cross-encoder rerankers (`/v1/embeddings`, `/v1/rerank`).
+- [ ] **1b. Ideogram 4.6 dev (`ideogram-ai/Ideogram-4.6-dev@3293483f` `bf16`, `ideogram-ai/Ideogram-4.6-dev-fp8@ba43c51b` `fp8`, & `ideogram-ai/Ideogram-4.6-dev-nf4@9de727a4` `nf4`, `Ideogram46Pipeline`):** Full T2I + precise reference-image editing, shared `bitsandbytes` NF4 support, and shared runtime LoRA support (superseding the open `ideogram-4-fp8` carry-over; gated weights under `LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL`, imported as untrusted user-provided artifacts per D-002/D-009, Apache-2.0 reference code in `ideogram-oss/ideogram4.6`):
+  - 3-component no-CFG `Ideogram46Pipeline` mapping (12-step `V4_6_TURBO_12` flow-matching schedule, dropping `unconditional_transformer/`),
+  - `AutoencoderKLFlux2` VAE encoder import + 4×4 latent patch packing (`ref_in_channels=512`), `ref_latent_proj`, `INPUT_IMAGE_LATENT_INDICATOR`, multi-reference MRoPE grids, and optional `diff_snapback` pixel-preserving blend for `/v1/images/edits`,
+  - Shared dynamic LoRA adapter attach/toggle on the engine + enabling the `Qwen3-VL-8B-Instruct` vision tower in the Ideogram text encoder so the bundled `magic_prompt_lora/` (+ `lm_head.safetensors`) runs natively without loading a second LLM,
+  - Shared `bitsandbytes` 4-bit NF4 container import (`quant_state.bitsandbytes__nf4`, `absmax`, `quant_map`, optional double-quant `nested_absmax`/`nested_quant_map`, and mixed `bf16` keep lists like `nf4_keep_bf16.json`) + on-chip NF4 decode/GEMM kernels,
+  - D-142 quality & ABBA speed qualification + GB10 roofline optimization against `ideogram-oss/ideogram4.6` across all three quants (`bf16`, `fp8` `ideogram_fp8_weight_only`, and `nf4`).
 - [ ] **2. Extended input/output formats & transports:** MP3/Opus/FLAC/OGG/M4A codecs, WebP/AVIF/16-bit PNG/EXR/alpha-video containers, `.glb`/`.gltf`/`.ply`/point-cloud 3D inputs, and WebSocket bidirectional streaming.
 - [ ] **3. Specialized non-media domains:** Time-series forecasting (Chronos, TimesFM, Moirai), tabular foundation models (TabPFN), VLA/robotics (OpenVLA, π0), and scientific/molecular structure (ESM, Boltz).
 - [ ] **4. FITQ (`Morrowmake/fitq`):** Audit open spec, license (D-003/D-017), container layout, conformance vectors, and checkpoint ecosystem; if approved, add native import + branchless LUT-free decode kernels and qualify on GB10 and RTX 3080 Ti.
+- [ ] **5. Project-validated 37-checkpoint fleet bring-up, drafter pairing & GB10 roofline optimization:** Ensure full native support, `approvals.cc` qualification (`>= 1.000×` D-142 ABBA vs fastest reference), speculative drafter pairing, and GB10 hardware-roofline optimization across all 37 distinct checkpoint revisions validated for the owner's project (46 staged copies across `spark` and `spark-b`):
+  - **New model families (declarative mapping + native import + quality/speed qualification):**
+    - `LiquidAI/LFM2.5-8B-A1B-GGUF@49c14831` (`Q8_0`) + `LiquidAI/LFM2.5-8B-A1B-DSpark-GGUF@7ba04ee5` (`F16` DSpark drafter)
+    - `openbmb/MiniCPM5-2B-GGUF@8ad02b78` (`F16`, `Q8_0`) + `magnitudedev/MiniCPM5-2B-DSpark-GGUF@fbc306af` (DSpark drafter, archived as `MiniCPM5-2.6B-DSpark`)
+    - `openbmb/MiniCPM5-15B-A2.5B-GGUF@9f0e57b2` (`Q8_0`) + `openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF@fbb7871f` (DSpark drafter)
+    - `ibm-granite/granite-4.2-8b-GGUF@40810e10` (`Q8_0`)
+  - **New quants, drafters, and native/GGUF variants on existing families:**
+    - `mistralai/Mistral-Small-4-119B-2603-NVFP4@084d6258` (`NVFP4`) + `mistralai/Mistral-Small-4-119B-2603-eagle@9a8ea22d` (EAGLE drafter) + `unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721` (`MXFP4_MOE`, already approved; pair with EAGLE + roofline check)
+    - `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f` (native 24GB, already approved), `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF@e0fecb69` (24GB GGUF), `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr@abd47806` (native LiLiCorr), `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr-GGUF@182d2987` (LiLiCorr GGUF)
+    - `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee75962` (`NVFP4`, already approved) + `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark@8a017711` (DSpark drafter)
+    - `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f54` (`NVFP4`, already approved; verify roofline)
+    - `thinkingmachines/Inkling-2-Mini@ed40e7da` (native, already approved), `unsloth/Inkling-2-Mini-GGUF@8078d149` (`UD-Q8_K_XL` + DSpark `Q8_0`, `.gguf_file`), `unsloth/Inkling-2-Mini-GGUF@ea0c79b2` (`UD-Q8_K_XL` + DSpark `Q8_0`)
+    - `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34` (`PQ2_0`, `Q2_0`, already approved + `DSpark Q4_1` drafter pairing)
+    - `ggml-org/Clef-Flash-GGUF@4a192915` (`Q8_0`) and `ggml-org/Clef-GGUF@63840a1a` (`Q8_0`)
+    - `RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103` (`NVFP4`), `RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55` (DFlash2 drafter), `ggml-org/Qwen4-35B-A3B-GGUF@a13293c9` (`Q8_0` + `Q8_0` MTP) — standing-store `approvals.cc` pin & full D-142 qualification
+    - `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6` (`NVFP4`, verify parity/roofline against qualified ModelOpt NVFP4)
+    - **Gemma 4 fleet (remaining quants, QAT, and MTP/assistant drafter pairings; also resolve `mtp-gemma-4-26b-a4b-it` `kUnresolved`):**
+      - `nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00` (`NVFP4`, approved), `google/gemma-4-26B-A4B-it-assistant@6e5aaaf4` (MTP assistant, approved), `unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48` (`Q8_0` + MTP, `MXFP4_MOE`, `UD-Q4_K_M`)
+      - `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a` (`NVFP4`, approved), `google/gemma-4-31B-it-assistant@627c5ec1` (MTP assistant, approved), `unsloth/gemma-4-31B-it-GGUF@c1ac76e9` (`Q8_0`, `UD-Q4_K_XL`, MTP)
+      - `google/gemma-4-12B-it-qat-q4_0-gguf@29d09777` (`QAT Q4_0`), `unsloth/gemma-4-12b-it-GGUF@fc034cff` (`Q8_0` + `Q8_0` MTP)
+      - `unsloth/gemma-4-E4B-it-GGUF@bfc15c38` (`Q8_0` + `Q8_0` MTP)
+      - `unsloth/gemma-4-E2B-it-GGUF@0314792d` (`Q8_0` + `Q8_0` MTP)
 
 **Exit criteria:**
 
@@ -678,13 +709,68 @@ per D-002/D-009).
   pass end-to-end serving, batching, memory admission, spill, and cancellation
   tests on GB10.
 
+## M3.11 — Single-node CLI beta release (Debian / Spark)  `pending`
+
+Goal: ship a beta-quality, standalone single-node CLI release of `llmp` on
+Debian/Ubuntu Linux (DGX Spark `arm64` primary; `amd64` discrete NVIDIA
+secondary) that a user can install via `apt`, configure and manage entirely
+from the `llmp` CLI, and run as an always-on multi-model inference service
+ahead of M4's two-Spark work (owner direction, 2026-12-09). Pulls forward
+single-node CLI, installer, Tailscale TLS, concurrency/paging, and Debian
+packaging scope from M5, M6, and M10 so real-world single-node deployment
+starts immediately; M5/M6/M10 retain their remaining multi-client, retention
+policy, and dashboard/GA deliverables.
+
+**Entry:** M3.10 exit.
+
+**Scope:**
+
+- [ ] **1. Self-documenting CLI & ergonomics (`llmp`):**
+  - Comprehensive `llmp --help`, `llmp <subcommand> --help`, and `llmp help <topic>` covering every command, flag, config key, and example; `--version` (commit, build profile, CUDA/capability summary).
+  - Shell completion generators (`llmp completion bash|zsh|fish`), shipped man pages (`llmp(1)`), consistent exit codes, `--json` machine-readable output across inspection/list commands, and actionable error messages.
+  - Expanded `llmp doctor` pre-flight diagnostics (CUDA driver/VMM, unified vs discrete memory budget, direct-I/O store probe, port availability, cgroup/systemd permissions, and Tailscale status).
+- [ ] **2. Native model download, archive, import & management (`llmp model` / top-level aliases):**
+  - `llmp install <hf-repo>[@rev]` / `llmp download` / `llmp archive`: native resumable, SHA-256-verified Hugging Face Hub downloads (libcurl, archive writer protocol 2, D-114/D-115), variant/quant picker (interactive or `--quant`/`--include`), automatic `llmp import` into prepared v1 artifacts, and `llmp verify` standalone artifact verification.
+  - Credential handling: `llmp auth hf` (stores Hugging Face token in a mode-`0600` config/secret file or reads `HF_TOKEN` from env; never printed, logged, or passed on argv).
+  - Inventory & lifecycle: `llmp ls` / `llmp info <model>`, `llmp rm <model>` (quiescence-safe removal, disk-space pre-check with removal candidates), `llmp prune` (clean unused partials/spill/orphaned artifacts), and `llmp ps` (live resident vs paged-out models, active slots, VRAM/RAM breakdown, spill bytes, and recent swap times).
+- [ ] **3. CLI-based configuration (`llmp config` & `llmp models`):**
+  - Manage `/etc/llmp/llmp.toml` (or user config) without hand-editing TOML: `llmp config show|get|set|unset|check|reset`, with atomic write + schema validation before apply.
+  - Model routing & per-model settings: `llmp model enable|disable|set <alias> ...` (context length, max slots, KV cache encoding, drafter pairing, memory budget/pinning, default sampling/reasoning overrides).
+  - Networking & security: configure listener ports, bind interfaces (loopback default, explicit LAN/interface bindings, D-014), CORS, and optional bearer API keys (`llmp auth key create|revoke|list`).
+  - **Tailscale integration:** `llmp config tailscale enable|disable|status` — auto-detect `tailscale0` IP/MagicDNS name, bind inference to tailnet without exposing public LAN interfaces, optional `tailscale cert` HTTPS provisioning + reload-on-change (or `tailscale serve` helper).
+  - Live reload (`llmp service reload` / `SIGHUP`) to apply safe config/model changes without dropping in-flight requests.
+- [ ] **4. Single-node multi-model paging, concurrency & switching:**
+  - Lift the single-resident-model / shared-pageable-workspace restriction (`Server::resident_`, per-model workspace ranges & residency records, pulling forward the single-node part of M4/M6) so multiple models that fit in memory run **concurrently** without evicting each other.
+  - Reliable **page-in / page-out and model switching** when active models exceed physical memory: cheapest-restore-cost-first eviction (inactive weights → spilled state → graphs, Rule 11), spill/restore of KV/recurrent/indexer state with bounded retention (`retention_hours`), zero cross-slot/cross-model contamination, and verified A→B→A switching under real concurrent client traffic.
+- [ ] **5. Always-running service lifecycle (`llmp service`):**
+  - `llmp service install` (idempotent setup of `llmp.service` systemd unit, `llmp` system user/group via `sysusers`, `/var/lib/llmp` & `/etc/llmp` via `tmpfiles`, cgroup delegation, and optional `--user` systemd mode).
+  - `llmp service start | stop | restart | reload | status | enable | disable` and `llmp service logs` (`journalctl -u llmp` wrapper with `-f`, `-n`, `--since`).
+  - `llmp service update`: checks the apt repository/release channel, drains active requests gracefully (`SIGTERM` drain window), upgrades packages, restarts cleanly, and runs a post-upgrade `/readyz` health check (with clear rollback instructions on failure).
+- [ ] **6. Debian/Ubuntu packaging & `apt` distribution (Linux only; Spark `arm64` primary, `amd64` secondary):**
+  - Signed Debian/Ubuntu `apt` repository (GPG-signed `InRelease`/`Release`, `arm64` for DGX Spark Ubuntu 24.04 + `amd64` for Ubuntu 24.04/26.04 discrete NVIDIA GPUs), one-line repo setup snippet, and direct `.deb` download fallback.
+  - Production `.deb` packages via CPack: `llmp` + `llmp-runtime`, preserved `/etc/llmp/llmp.toml` `conffiles`, drain-before-restart `prerm`/`postinst`, clean `apt remove` and `apt purge` behavior, and complete license/NOTICE/SPDX compliance closure (D-017/D-080, default + copyleft-disabled build verification).
+- [ ] **7. Beta-release essentials (onboarding, observability, hardening & docs):**
+  - **First-run onboarding (`llmp init`):** guided or non-interactive setup that runs `llmp doctor`, configures storage paths (direct-I/O check), optional HF token & Tailscale, installs a starter model, and starts the service.
+  - **Built-in terminal smoke tools:** `llmp chat <model>` (interactive terminal chat / one-shot prompt) and `llmp bench <model>` (quick local prefill/decode sanity check) so users can verify installs immediately without external clients.
+  - **Live console monitor (`llmp top`):** interactive `btop`-style terminal TUI backed by the local management/metrics endpoint showing real-time GPU utilization/clocks/power/temperature, memory & VMM catalog breakdown (resident weights, KV/recurrent state, spill, reclaimable/free), loaded vs paged-out models and recent swap timings, active request queues/slots/batch widths, and live prefill/decode throughput & TTFT sparklines (with keyboard controls and a non-TTY `--once`/`--json` mode).
+  - **Health, metrics & privacy-safe logging:** `/healthz`, `/readyz`, `/metrics` (Prometheus counters for tok/s, TTFT, swap latency, resident/paged/spill bytes, active slots, queue depth), structured systemd journal logs with zero prompt/KV logging by default (D-014).
+  - **Front-door hardening:** graceful shutdown draining in-flight streams, explicit numeric/body intake limits, clean HTTP error codes & SSE cancellation across OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos/*`) and Anthropic (`/v1/messages`) routes, tested with unmodified real clients (Claude Code, Codex, OpenCode, Cursor, standard SDKs).
+  - **Beta release docs & checklist:** public quickstart `README.md`, CLI reference, troubleshooting guide, `CHANGELOG.md` entry, published support matrix snapshot, and signed `0.1.0-beta.1` (or `0.x-beta`) release tag.
+
+**Exit criteria:**
+
+- On a clean DGX Spark (`arm64` Ubuntu 24.04) and an `amd64` Ubuntu discrete-GPU host, adding the signed `apt` repo, running `apt install llmp`, and following only the checked-in quickstart + `llmp --help` reaches a running `llmp.service` serving real models over loopback and Tailscale without hand-editing TOML or running Python scripts.
+- Concurrent execution of multiple resident models and A→B→A page-in/page-out switching (with state spill/restore) pass under multi-client load with zero contamination, bounded memory, and clean cancellation/drain on `llmp service reload|restart|update`.
+- `apt upgrade`, `llmp service update`, `apt remove`, and `apt purge` all succeed cleanly with config preservation and no orphaned processes, broken systemd units, or leaked spill files.
+- All license/provenance checks (D-017/D-080, default and copyleft-disabled profiles) and release-gate tests pass.
+
 ## M4 — Two-Spark fast full swap  `pending`
 
 Goal: the same cycle for models too big for one Spark, sharded across both.
 Each node holds its shard on disk, and the conductor loads both shards at
 once.
 
-**Entry:** M3.9 exit (M3.8 exit before M3.9; M3.7 exit before 2026-11-30; M3.5 exit before 2026-11-28; M3 exit before 2026-09-29). By entry, model-parallel artifact partitioning is
+**Entry:** M3.11 exit (M3.10 exit before M3.11; M3.9 exit before M3.10; M3.8 exit before M3.9; M3.7 exit before 2026-11-30; M3.5 exit before 2026-11-28; M3 exit before 2026-09-29). By entry, model-parallel artifact partitioning is
 decided ([artifact-format.md](artifact-format.md#deliberately-open); moved
 from M8's entry), and each model's checkpoint, recipe and baselines are
 pinned and audited as in M3. That decision includes the partitioning
