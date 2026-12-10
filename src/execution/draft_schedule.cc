@@ -579,4 +579,237 @@ void VerifyWidthSelector::ResetProbeState() noexcept {
   for (ProbeState& s : probes_) s = ProbeState{};
 }
 
+void VerifyBucketCosts::Observe(std::uint32_t wave_width, std::size_t context_band,
+                                std::uint32_t drafts, double step_ms) noexcept {
+  if (context_band >= kContextBands || !std::isfinite(step_ms) || step_ms <= 1e-6) {
+    return;
+  }
+  const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
+  const std::size_t k = BucketIndex(drafts);
+  BucketStat& stat = cells_[WaveIndex(c)][context_band].buckets[k];
+  // Reject extreme preemption/graph-capture outliers once warm.
+  if (stat.count >= 2U && step_ms > 4.0 * stat.ema_ms) return;
+  if (stat.count == 0U) {
+    stat.ema_ms = step_ms;
+  } else {
+    stat.ema_ms = stat.ema_ms + (kEmaAlpha * (step_ms - stat.ema_ms));
+  }
+  ++stat.count;
+}
+
+double VerifyBucketCosts::EstimateFromCell(const Cell& cell, std::uint32_t wave_width,
+                                           std::size_t bucket) const noexcept {
+  const auto observed_monotone = [&](std::size_t idx) noexcept -> double {
+    double max_lower = 0.0;
+    for (std::size_t j = 0; j <= idx; ++j) {
+      if (cell.buckets[j].count > 0U && cell.buckets[j].ema_ms > max_lower) {
+        max_lower = cell.buckets[j].ema_ms;
+      }
+    }
+    return std::max(cell.buckets[idx].ema_ms, kMonotoneFloor * max_lower);
+  };
+
+  if (cell.buckets[bucket].count > 0U) {
+    return observed_monotone(bucket);
+  }
+
+  std::optional<std::size_t> lo;
+  std::optional<std::size_t> hi;
+  for (std::size_t j = bucket; j > 0U; --j) {
+    if (cell.buckets[j - 1U].count > 0U) {
+      lo = j - 1U;
+      break;
+    }
+  }
+  for (std::size_t j = bucket + 1U; j < kBuckets; ++j) {
+    if (cell.buckets[j].count > 0U) {
+      hi = j;
+      break;
+    }
+  }
+
+  const double c_d = static_cast<double>(wave_width);
+  if (lo && hi) {
+    const double t_lo = observed_monotone(*lo);
+    const double t_hi = std::max(observed_monotone(*hi), kMonotoneFloor * t_lo);
+    const double span = static_cast<double>(kBucketRows[*hi] - kBucketRows[*lo]);
+    const double frac =
+        span > 0.0 ? (static_cast<double>(kBucketRows[bucket] - kBucketRows[*lo]) / span) : 0.0;
+    return t_lo + (frac * (t_hi - t_lo));
+  }
+
+  if (lo) {
+    const double t_hi = observed_monotone(*lo);
+    // Find a second observed bucket below *lo for marginal slope extrapolation.
+    std::optional<std::size_t> prev;
+    for (std::size_t j = *lo; j > 0U; --j) {
+      if (cell.buckets[j - 1U].count > 0U) {
+        prev = j - 1U;
+        break;
+      }
+    }
+    const double delta_rows = static_cast<double>(kBucketRows[bucket] - kBucketRows[*lo]);
+    if (prev) {
+      const double t_prev = observed_monotone(*prev);
+      const double row_span = static_cast<double>(kBucketRows[*lo] - kBucketRows[*prev]);
+      const double slope =
+          row_span > 0.0 ? std::max(0.0, (t_hi - t_prev) / row_span) : 0.0;
+      return t_hi + (slope * delta_rows);
+    }
+    return t_hi * (1.0 + (kPriorSlopePerRow * c_d * delta_rows));
+  }
+
+  // Only observed buckets are above `bucket`.
+  const double t_lo = observed_monotone(*hi);
+  const double delta_rows = static_cast<double>(kBucketRows[*hi] - kBucketRows[bucket]);
+  return t_lo / (1.0 + (kPriorSlopePerRow * c_d * delta_rows));
+}
+
+double VerifyBucketCosts::EstimateMs(std::uint32_t wave_width, std::size_t context_band,
+                                     std::size_t bucket, double fallback_plain_ms,
+                                     double fallback_c1) const noexcept {
+  const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
+  const std::size_t band = std::min(context_band, kContextBands - 1U);
+  const std::size_t k = std::min(bucket, kBuckets - 1U);
+
+  const auto cell_has_any = [](const Cell& cell) noexcept {
+    for (const BucketStat& s : cell.buckets) {
+      if (s.count > 0U) return true;
+    }
+    return false;
+  };
+
+  const Cell& direct = cells_[WaveIndex(c)][band];
+  if (cell_has_any(direct)) {
+    return EstimateFromCell(direct, c, k);
+  }
+
+  // Fallback 1: nearest observed context band at the same wave width.
+  for (std::size_t delta = 1U; delta < kContextBands; ++delta) {
+    if (band >= delta && cell_has_any(cells_[WaveIndex(c)][band - delta])) {
+      return EstimateFromCell(cells_[WaveIndex(c)][band - delta], c, k);
+    }
+    if (band + delta < kContextBands && cell_has_any(cells_[WaveIndex(c)][band + delta])) {
+      return EstimateFromCell(cells_[WaveIndex(c)][band + delta], c, k);
+    }
+  }
+
+  // Fallback 2: calibrated linear fallback (plain_ms + c1 * drafts).
+  if (std::isfinite(fallback_plain_ms) && fallback_plain_ms > 1e-6 && std::isfinite(fallback_c1) &&
+      fallback_c1 >= 0.0) {
+    return fallback_plain_ms + (fallback_c1 * static_cast<double>(kBucketDrafts[k]));
+  }
+
+  // Fallback 3: analytical wave-scaled bandwidth prior.
+  return 1.0 + (kPriorSlopePerRow * static_cast<double>(c) *
+                static_cast<double>(kBucketRows[k] - 1U));
+}
+
+bool VerifyBucketCosts::IsObserved(std::uint32_t wave_width, std::size_t context_band,
+                                   std::size_t bucket) const noexcept {
+  if (context_band >= kContextBands || bucket >= kBuckets) return false;
+  const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
+  return cells_[WaveIndex(c)][context_band].buckets[bucket].count > 0U;
+}
+
+bool VerifyBucketCosts::HasAnyObserved(std::uint32_t wave_width,
+                                       std::size_t context_band) const noexcept {
+  if (context_band >= kContextBands) return false;
+  const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
+  for (const BucketStat& s : cells_[WaveIndex(c)][context_band].buckets) {
+    if (s.count > 0U) return true;
+  }
+  return false;
+}
+
+std::uint32_t VerifyBucketCosts::Count(std::uint32_t wave_width, std::size_t context_band,
+                                       std::size_t bucket) const noexcept {
+  if (context_band >= kContextBands || bucket >= kBuckets) return 0U;
+  const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
+  return cells_[WaveIndex(c)][context_band].buckets[bucket].count;
+}
+
+bool VerifyBucketCosts::ShouldProbe(std::uint32_t wave_width, std::size_t context_band,
+                                    std::size_t bucket) const noexcept {
+  if (context_band >= kContextBands || bucket >= kBuckets) return false;
+  const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
+  const BucketStat& s = cells_[WaveIndex(c)][context_band].buckets[bucket];
+  return s.steps_since_probe >= s.probe_interval;
+}
+
+void VerifyBucketCosts::RecordProbe(std::uint32_t wave_width, std::size_t context_band,
+                                    std::size_t bucket, bool won) noexcept {
+  if (context_band >= kContextBands || bucket >= kBuckets) return;
+  const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
+  BucketStat& s = cells_[WaveIndex(c)][context_band].buckets[bucket];
+  s.steps_since_probe = 0U;
+  if (won) {
+    s.probe_interval = 16U;
+  } else if (s.probe_interval <= 1U) {
+    s.probe_interval = 16U;
+  } else if (s.probe_interval < 64U) {
+    s.probe_interval = 64U;
+  } else {
+    s.probe_interval = 256U;
+  }
+}
+
+void VerifyBucketCosts::TickStep(std::uint32_t wave_width, std::size_t context_band) noexcept {
+  if (context_band >= kContextBands) return;
+  const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
+  for (BucketStat& s : cells_[WaveIndex(c)][context_band].buckets) {
+    if (s.steps_since_probe < 256U) ++s.steps_since_probe;
+  }
+}
+
+void VerifyBucketCosts::ResetProbeState() noexcept {
+  for (auto& wave : cells_) {
+    for (Cell& cell : wave) {
+      for (BucketStat& s : cell.buckets) {
+        s.probe_interval = 1U;
+        s.steps_since_probe = 1U;
+      }
+    }
+  }
+}
+
+std::vector<VerifyBucketCosts::PersistedCell> VerifyBucketCosts::ExportCosts() const {
+  std::vector<PersistedCell> out;
+  for (std::uint32_t c = 1U; c <= kMaxWaveWidth; ++c) {
+    for (std::size_t band = 0U; band < kContextBands; ++band) {
+      const Cell& cell = cells_[WaveIndex(c)][band];
+      PersistedCell pc{.wave_width = c, .context_band = static_cast<std::uint32_t>(band)};
+      for (std::size_t k = 0U; k < kBuckets; ++k) {
+        if (cell.buckets[k].count > 0U && std::isfinite(cell.buckets[k].ema_ms) &&
+            cell.buckets[k].ema_ms > 1e-6) {
+          pc.bucket_ms[k] = cell.buckets[k].ema_ms;
+          pc.observed_mask |= static_cast<std::uint8_t>(1U << k);
+        }
+      }
+      if (pc.observed_mask != 0U) {
+        out.push_back(pc);
+      }
+    }
+  }
+  return out;
+}
+
+void VerifyBucketCosts::SeedCosts(std::span<const PersistedCell> cells) noexcept {
+  for (const PersistedCell& in : cells) {
+    if (in.wave_width == 0U || in.wave_width > kMaxWaveWidth || in.context_band >= kContextBands) {
+      continue;
+    }
+    Cell& dst = cells_[WaveIndex(in.wave_width)][in.context_band];
+    for (std::size_t k = 0U; k < kBuckets; ++k) {
+      if ((in.observed_mask & static_cast<std::uint8_t>(1U << k)) == 0U) continue;
+      const double ms = in.bucket_ms[k];
+      if (!std::isfinite(ms) || ms <= 1e-6) continue;
+      if (dst.buckets[k].count == 0U) {
+        dst.buckets[k].ema_ms = ms;
+        dst.buckets[k].count = kSeededCount;
+      }
+    }
+  }
+}
+
 }  // namespace llmp::execution

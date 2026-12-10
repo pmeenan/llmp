@@ -192,6 +192,7 @@ DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveCompos
                              : 0U,
         .probe_depth = hybrid_history ? hybrid_probe_depth : 3U,
     });
+    history_profile_.emplace_back();
     choice_.emplace_back(costs);
   }
 }
@@ -411,6 +412,10 @@ void DecodingOrchestrator::ResetAdaptive(
     }
   }
   verify_width_.ResetProbeState();
+  verify_buckets_.ResetProbeState();
+  if (slot < history_profile_.size()) {
+    history_profile_[slot] = execution::AcceptanceProfile{};
+  }
   if (slot < ema_history_.size()) {
     const std::optional<AdaptiveDraftPrior>& hp =
         history_prior ? history_prior : (mode_.drafters.empty() ? prior : std::nullopt);
@@ -443,9 +448,9 @@ void DecodingOrchestrator::ObserveVerifyCost(std::uint32_t wave_width,
 void DecodingOrchestrator::ObserveVerifyOnlyCost(std::uint32_t wave_width,
                                                  std::uint32_t max_past_positions,
                                                  std::uint32_t history_drafts, double duration_ms) {
-  verify_width_.ObserveVerifyOnlyCost(
-      wave_width, execution::VerifyWidthSelector::ContextBand(max_past_positions), history_drafts,
-      duration_ms);
+  const std::size_t band = execution::VerifyWidthSelector::ContextBand(max_past_positions);
+  verify_buckets_.Observe(wave_width, band, history_drafts, duration_ms);
+  verify_width_.ObserveVerifyOnlyCost(wave_width, band, history_drafts, duration_ms);
 }
 
 DecodeReport DecodingOrchestrator::Step(std::span<const DecodeWork> work,
@@ -643,6 +648,7 @@ DecodeReport DecodingOrchestrator::Single(std::span<const DecodeWork> work, bool
         continue;
       }
       out.kept = pending[j].rows;
+      out.verified_rows = pending[j].rows;
       Place(out, ran);
     }
     return report;
@@ -781,6 +787,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     bool history_paused = false;              // adaptive_history paused at gamma=0
     bool history_used = false;                // this unit's proposals came from history_propose
     bool history_padded = false;              // verify rows padded to 16 (slice judge_limit)
+    execution::ProposalSource history_source = execution::ProposalSource::kHistoryCopy;
     std::uint32_t drafted_count = 0;          // neural-drafted proposals before chained tail
     std::uint32_t chained_count = 0;          // bonus history tokens appended post-drafter
     execution::ProposalSource chained_source = execution::ProposalSource::kHistoryCopy;
@@ -987,41 +994,65 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   };
   const auto live_units =
       static_cast<std::size_t>(std::ranges::count_if(units, [](const Unit& u) { return u.live; }));
+  std::uint32_t drafter_max_rows_all = 0U;
+  for (const auto& d : mode_.drafters) {
+    drafter_max_rows_all = cascade ? drafter_max_rows_all + d.max_depth
+                                   : std::max(drafter_max_rows_all, d.max_depth);
+  }
+  // Safety ceiling matching ComponentSetupShapes (`src/runtime/component_domain.cc`):
+  // multi-slot verify shapes are sized for `max(drafter_verify, 8)` rows at C=2
+  // and `max(drafter_verify, 4)` rows at C>=3 when `is_moe || history_depth > 7`,
+  // keeping fixed host staging bounded to 16 total output rows. VerifyBucketCosts
+  // self-tunes freely within this setup envelope.
+  const std::uint32_t multi_slot_setup_verify_rows = [&]() -> std::uint32_t {
+    if (live_units < 2U || (!mode_.is_moe && mode_.history_depth <= 7U)) {
+      return mode_.verify_rows();
+    }
+    const std::uint32_t drafter_verify =
+        drafter_max_rows_all > 0U ? drafter_max_rows_all + 1U : 0U;
+    const std::uint32_t cap = live_units == 2U ? std::max<std::uint32_t>(drafter_verify, 8U)
+                                               : std::max<std::uint32_t>(drafter_verify, 4U);
+    return std::min(mode_.verify_rows(), cap);
+  }();
   const std::uint32_t multi_slot_history_cap =
-      (live_units >= 2U && (mode_.is_moe || mode_.history_depth > 7U))
-          ? static_cast<std::uint32_t>(std::max<std::size_t>(3U, 15U / live_units))
-          : mode_.history_depth;
-  const auto moe_clamp_proposals = [&](std::uint32_t slot, std::size_t total_proposals,
-                                       std::size_t match_len,
-                                       execution::ProposalSource source) -> std::size_t {
-    if (!mode_.is_moe || total_proposals <= 7U) return total_proposals;
-    const std::size_t min_match = source == execution::ProposalSource::kCrossHistory ? 10U : 8U;
-    const bool ema_ok = [&]() {
-      if (!mode_.adaptive_history || slot >= ema_history_.size()) return match_len >= 10U;
-      const auto& ctrl = ema_history_[slot];
-      return ctrl.samples() == 0U ? (match_len >= 10U) : (ctrl.acceptance_ema() >= 0.65);
-    }();
-    if (total_proposals >= 10U && match_len >= min_match && ema_ok) {
-      return total_proposals;
-    }
-    return 7U;
-  };
-  const auto history_expected_prior = [](std::size_t avail, std::size_t match_len) -> double {
-    const double p = (match_len >= 12U) ? 0.85 : ((match_len >= 8U) ? 0.78 : 0.70);
-    double expected = 1.0;
+      multi_slot_setup_verify_rows > 1U
+          ? std::min(mode_.history_depth, multi_slot_setup_verify_rows - 1U)
+          : 0U;
+  const std::uint32_t wave_c =
+      static_cast<std::uint32_t>(std::max<std::size_t>(live_units, 1U));
+  std::uint32_t wave_max_past = 0U;
+  for (const Unit& u : units) {
+    if (u.live) wave_max_past = std::max(wave_max_past, u.positions);
+  }
+  const std::size_t wave_band = execution::VerifyWidthSelector::ContextBand(wave_max_past);
+  const auto expected_history_tokens = [&](std::uint32_t slot, std::size_t take,
+                                           std::size_t match_len,
+                                           execution::ProposalSource source) -> double {
+    if (take == 0U) return 1.0;
+    const double s0 = (source == execution::ProposalSource::kCrossHistory) ? 3.0 : 2.0;
+    const double m = (match_len == 0U && !policy_.history_propose_match)
+                         ? 8.0
+                         : static_cast<double>(match_len);
+    const double p_prior = std::clamp((m > s0) ? ((m - s0) / (m - s0 + 1.5)) : 0.50, 0.50, 0.90);
+    double e_prior = 1.0;
     double pk = 1.0;
-    for (std::size_t k = 1; k <= avail; ++k) {
-      pk *= p;
-      expected += pk;
+    for (std::size_t k = 1U; k <= take; ++k) {
+      pk *= p_prior;
+      e_prior += pk;
     }
-    return expected;
+    if (!mode_.adaptive_history || slot >= history_profile_.size()) return e_prior;
+    const std::uint64_t steps = history_profile_[slot].Steps(source);
+    if (steps == 0U) return e_prior;
+    const double w_obs = std::min(1.0, static_cast<double>(steps) / 4.0);
+    const double e_obs = ExpectedTokensExtended(history_profile_[slot], source, take);
+    return ((1.0 - w_obs) * e_prior) + (w_obs * e_obs);
   };
   const auto can_pad_16 = [&](std::size_t i, std::size_t avail) -> bool {
     if (avail < 10U || avail > 14U) return false;
     const DecodeWork& w = work[i];
     const Unit& u = units[i];
     if (!w.greedy || !w.sample.empty() || target_history || mode_.row_invariant) return false;
-    if (mode_.verify_rows() < 16U) return false;
+    if (multi_slot_setup_verify_rows < 16U) return false;
     return std::min<std::uint64_t>(w.left, target_context - u.positions) >= 16U;
   };
   const auto snap_history_take = [&](std::size_t i, std::size_t raw_avail) -> std::size_t {
@@ -1039,6 +1070,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   std::vector<std::uint32_t> history_want_cache;
   bool wave_preempted = false;
   if (drafters == 0 && mode_.history_depth != 0 && has_history_proposer) {
+    std::vector<HistoryProposal> drafterless_given(work.size());
+    std::vector<std::size_t> drafterless_avail(work.size(), 0U);
+    std::size_t max_avail = 0U;
     for (std::size_t i = 0; i < work.size(); ++i) {
       Unit& u = units[i];
       if (!u.live) continue;
@@ -1058,14 +1092,89 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       limit = std::min(limit, multi_slot_history_cap);
       const auto want =
           static_cast<std::uint32_t>(std::min<std::uint64_t>(limit, room - 1 - used));
-      auto given = query_history(w.slot, w.history, {}, want);
-      const std::size_t avail = std::min<std::size_t>(given.tokens.size(), want);
-      const auto take = static_cast<std::ptrdiff_t>(snap_history_take(
-          i, moe_clamp_proposals(w.slot, avail, given.match_len, given.source)));
-      if (take > 0) u.history_used = true;
-      u.proposed.insert(u.proposed.end(), given.tokens.begin(), given.tokens.begin() + take);
-      if (any_history)
-        u.history.insert(u.history.end(), given.tokens.begin(), given.tokens.begin() + take);
+      if (want == 0U) continue;
+      drafterless_given[i] = query_history(w.slot, w.history, {}, want);
+      drafterless_avail[i] = std::min<std::size_t>(drafterless_given[i].tokens.size(), want);
+      max_avail = std::max(max_avail, drafterless_avail[i]);
+    }
+    if (max_avail > 0U) {
+      const auto bucket_expected = [&](std::size_t k, bool optimistic) -> double {
+        const std::size_t k_drafts = execution::VerifyBucketCosts::kBucketDrafts[k];
+        double total = 0.0;
+        for (std::size_t i = 0; i < work.size(); ++i) {
+          if (!units[i].live) continue;
+          const std::size_t take = snap_history_take(i, std::min(drafterless_avail[i], k_drafts));
+          if (take == 0U) {
+            total += 1.0;
+            continue;
+          }
+          if (optimistic) {
+            constexpr double kOptP = 0.90;
+            double e_opt = 1.0;
+            double pk = 1.0;
+            for (std::size_t j = 1U; j <= take; ++j) {
+              pk *= kOptP;
+              e_opt += pk;
+            }
+            total += std::max(e_opt, expected_history_tokens(work[i].slot, take,
+                                                             drafterless_given[i].match_len,
+                                                             drafterless_given[i].source));
+          } else {
+            total += expected_history_tokens(work[i].slot, take, drafterless_given[i].match_len,
+                                             drafterless_given[i].source);
+          }
+        }
+        return total;
+      };
+      const double cost_0 = verify_buckets_.EstimateMs(wave_c, wave_band, 0U);
+      const double rate_0 =
+          cost_0 > 0.0 ? (static_cast<double>(wave_c) / cost_0) : 0.0;
+      std::size_t best_k = 0U;
+      double best_rate = rate_0;
+      std::size_t max_eligible_k = 0U;
+      for (std::size_t k = 1U; k < execution::VerifyBucketCosts::kBuckets; ++k) {
+        if (execution::VerifyBucketCosts::kBucketRows[k] > multi_slot_setup_verify_rows) break;
+        if (k > 1U && execution::VerifyBucketCosts::kBucketDrafts[k - 1U] >= max_avail) break;
+        max_eligible_k = k;
+        const double cost_k = verify_buckets_.EstimateMs(wave_c, wave_band, k);
+        if (cost_k <= 0.0) continue;
+        const double rate_k = bucket_expected(k, false) / cost_k;
+        if (rate_k > 1.02 * rate_0 && rate_k > best_rate) {
+          best_k = k;
+          best_rate = rate_k;
+        }
+      }
+      std::size_t chosen_k = best_k;
+      // 1-step exploration of the next unobserved wider bucket when its
+      // optimistic throughput could beat best_k by > 3%.
+      for (std::size_t k_wide = best_k + 1U; k_wide <= max_eligible_k; ++k_wide) {
+        if (verify_buckets_.IsObserved(wave_c, wave_band, k_wide)) continue;
+        if (!verify_buckets_.ShouldProbe(wave_c, wave_band, k_wide)) break;
+        const double cost_wide = verify_buckets_.EstimateMs(wave_c, wave_band, k_wide);
+        if (cost_wide > 0.0 && (bucket_expected(k_wide, true) / cost_wide) > 1.03 * best_rate) {
+          chosen_k = k_wide;
+          verify_buckets_.RecordProbe(wave_c, wave_band, k_wide, /*won=*/false);
+        }
+        break;
+      }
+      verify_buckets_.TickStep(wave_c, wave_band);
+      const std::size_t chosen_drafts = execution::VerifyBucketCosts::kBucketDrafts[chosen_k];
+      for (std::size_t i = 0; i < work.size(); ++i) {
+        Unit& u = units[i];
+        if (!u.live || drafterless_avail[i] == 0U || chosen_drafts == 0U) continue;
+        const auto take = static_cast<std::ptrdiff_t>(
+            snap_history_take(i, std::min(drafterless_avail[i], chosen_drafts)));
+        if (take > 0) {
+          u.history_used = true;
+          u.history_source = drafterless_given[i].source;
+          u.proposed.insert(u.proposed.end(), drafterless_given[i].tokens.begin(),
+                            drafterless_given[i].tokens.begin() + take);
+          if (any_history) {
+            u.history.insert(u.history.end(), drafterless_given[i].tokens.begin(),
+                             drafterless_given[i].tokens.begin() + take);
+          }
+        }
+      }
     }
   } else if (hybrid_history) {
     history_cache.resize(work.size());
@@ -1082,9 +1191,12 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     constexpr std::size_t kMinPreemptMatchCross = 8U;
     // Cost-aware preemption gate when VerifyWidthSelector is calibrated for
     // this wave's (width, context_band): history skips the drafter pass so its
-    // verify-only cost is `plain_ms + c1 * w_h`.
+    // verify-only cost comes from VerifyBucketCosts (falling back to
+    // plain_ms + c1 * w_h when unobserved).
     bool cost_calibrated = false;
     execution::VerifyWidthSelector::LinearCost preempt_cost{};
+    std::uint32_t preempt_wave_c = wave_c;
+    std::size_t preempt_band = wave_band;
     if (drafters == 1 && mode_.drafters[0].adaptive_verify) {
       std::uint32_t active_drafter_units = 0;
       std::uint32_t max_past = 0;
@@ -1094,8 +1206,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         max_past = std::max(max_past, units[i].positions);
       }
       if (active_drafter_units > 0) {
-        preempt_cost = verify_width_.CostModel(
-            active_drafter_units, execution::VerifyWidthSelector::ContextBand(max_past));
+        preempt_wave_c = active_drafter_units;
+        preempt_band = execution::VerifyWidthSelector::ContextBand(max_past);
+        preempt_cost = verify_width_.CostModel(preempt_wave_c, preempt_band);
         cost_calibrated = preempt_cost.calibrated && preempt_cost.plain_calibrated &&
                           preempt_cost.plain_ms > 0.0 && preempt_cost.c0 > 0.0;
       }
@@ -1138,8 +1251,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         const execution::ProposalSource source = given.source;
         const std::size_t raw_avail =
             std::min<std::size_t>(given.tokens.size(), history_want_cache[i]);
-        const std::size_t avail = snap_history_take(
-            i, moe_clamp_proposals(work[i].slot, raw_avail, match_len, source));
+        const std::size_t avail = snap_history_take(i, raw_avail);
         history_cache[i] = std::move(given);
         if (policy_.history_propose_match) {
           const std::size_t min_match = source == execution::ProposalSource::kCrossHistory
@@ -1181,11 +1293,14 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
             break;
           }
           const std::size_t verify_drafts = can_pad_16(i, avail) ? 15U : avail;
-          const double verify_only_ms =
-              preempt_cost.plain_ms + (preempt_cost.c1 * static_cast<double>(verify_drafts));
-          const double hist_expected = prof->Steps(source) >= 1U
-                                           ? ExpectedTokensExtended(*prof, source, avail)
-                                           : history_expected_prior(avail, match_len);
+          const std::size_t verify_bucket =
+              execution::VerifyBucketCosts::BucketIndex(static_cast<std::uint32_t>(verify_drafts));
+          const double verify_only_ms = verify_buckets_.EstimateMs(
+              preempt_wave_c, preempt_band, verify_bucket, preempt_cost.plain_ms, preempt_cost.c1);
+          const double hist_expected =
+              prof->Steps(source) >= 1U
+                  ? ExpectedTokensExtended(*prof, source, avail)
+                  : expected_history_tokens(slot, avail, match_len, source);
           if (!(verify_only_ms > 0.0 && best_drafter_rate > 0.0 &&
                 (hist_expected / verify_only_ms) > 1.05 * best_drafter_rate)) {
             wave_preempted = false;
@@ -1202,14 +1317,13 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         Unit& u = units[i];
         if (!u.live) continue;
         u.history_used = true;
+        u.history_source = history_cache[i]->source;
         u.depth.assign(drafters, 0U);
         u.ema_paused.assign(drafters, false);
         u.alternative.reset();
         const auto& given = history_cache[i]->tokens;
         const std::size_t raw_avail = std::min<std::size_t>(given.size(), history_want_cache[i]);
-        const auto take = static_cast<std::ptrdiff_t>(snap_history_take(
-            i, moe_clamp_proposals(work[i].slot, raw_avail, history_cache[i]->match_len,
-                                   history_cache[i]->source)));
+        const auto take = static_cast<std::ptrdiff_t>(snap_history_take(i, raw_avail));
         u.proposed.insert(u.proposed.end(), given.begin(), given.begin() + take);
         if (any_history) u.history.insert(u.history.end(), given.begin(), given.begin() + take);
       }
@@ -1228,10 +1342,10 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         const HistoryProposal& cached = *history_cache[i];
         const std::size_t raw_avail =
             std::min<std::size_t>(cached.tokens.size(), history_want_cache[i]);
-        const std::size_t avail = snap_history_take(
-            i, moe_clamp_proposals(work[i].slot, raw_avail, cached.match_len, cached.source));
+        const std::size_t avail = snap_history_take(i, raw_avail);
         if (cached.match_len >= 8U && avail > drafter_max_rows) {
           u.history_used = true;
+          u.history_source = cached.source;
           u.depth.assign(drafters, 0U);
           u.ema_paused.assign(drafters, false);
           u.alternative.reset();
@@ -1311,10 +1425,10 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         given = query_history(w.slot, w.history, {}, want, 4U, 4U);
       }
       const std::size_t raw_avail = std::min<std::size_t>(given.tokens.size(), want);
-      const auto take = static_cast<std::ptrdiff_t>(snap_history_take(
-          i, moe_clamp_proposals(w.slot, raw_avail, given.match_len, given.source)));
+      const auto take = static_cast<std::ptrdiff_t>(snap_history_take(i, raw_avail));
       if (take > 0) {
         u.history_used = true;
+        u.history_source = given.source;
         u.alternative.reset();
         u.proposed.insert(u.proposed.end(), given.tokens.begin(), given.tokens.begin() + take);
         if (any_history)
@@ -1805,6 +1919,67 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   if (hybrid_history && !wave_preempted && policy_.history_propose_match) {
     const bool all_point_mass =
         std::ranges::all_of(mode_.drafters, [](const DrafterSpec& d) { return d.point_mass; });
+    double fb_plain = 0.0;
+    double fb_c1 = 0.0;
+    double t_drafter = 0.25 * verify_buckets_.EstimateMs(wave_c, wave_band, 0U);
+    if (drafters == 1 && mode_.drafters[0].adaptive_verify) {
+      const auto lc = verify_width_.CostModel(wave_c, wave_band);
+      if (lc.calibrated && lc.plain_calibrated && lc.plain_ms > 0.0 && lc.c0 > 0.0) {
+        fb_plain = lc.plain_ms;
+        fb_c1 = lc.c1;
+        t_drafter = std::max(0.0, lc.c0 - lc.plain_ms);
+      }
+    }
+    const auto chain_profitable = [&](std::uint32_t slot, std::size_t orig_k, std::size_t base_k,
+                                      std::size_t chain_take, std::size_t match_len,
+                                      execution::ProposalSource source) -> bool {
+      const std::size_t k_base =
+          execution::VerifyBucketCosts::BucketIndex(static_cast<std::uint32_t>(orig_k));
+      const std::size_t k_chain = execution::VerifyBucketCosts::BucketIndex(
+          static_cast<std::uint32_t>(base_k + chain_take));
+      const double c_base =
+          t_drafter + verify_buckets_.EstimateMs(wave_c, wave_band, k_base, fb_plain, fb_c1);
+      const double c_chain =
+          t_drafter + verify_buckets_.EstimateMs(wave_c, wave_band, k_chain, fb_plain, fb_c1);
+      if (c_base <= 0.0 || c_chain <= 0.0) return false;
+      const execution::AcceptanceProfile* prof = nullptr;
+      if (drafters == 1) {
+        prof = policy_.profile ? policy_.profile(slot, 0) : &adaptive_.at(At(slot, 0)).profile();
+        if (prof == nullptr) prof = &adaptive_.at(At(slot, 0)).profile();
+      }
+      double e_base = 1.0;
+      double e_prefix = 1.0;
+      double surv = 1.0;
+      if (prof != nullptr && prof->Steps(execution::ProposalSource::kLearnedDrafter) >= 1U) {
+        e_base = ExpectedTokensExtended(*prof, execution::ProposalSource::kLearnedDrafter, orig_k);
+        e_prefix = (base_k == orig_k)
+                       ? e_base
+                       : ExpectedTokensExtended(*prof, execution::ProposalSource::kLearnedDrafter,
+                                                base_k);
+        for (std::size_t d = 1U; d <= base_k; ++d) {
+          surv *= prof->Conditional(
+              execution::ProposalSource::kLearnedDrafter,
+              std::min(d, execution::AcceptanceProfile::kMaxDepth));
+        }
+      } else {
+        constexpr double kDrafterPriorP = 0.75;
+        double pk = 1.0;
+        for (std::size_t d = 1U; d <= orig_k; ++d) {
+          pk *= kDrafterPriorP;
+          e_base += pk;
+        }
+        pk = 1.0;
+        for (std::size_t d = 1U; d <= base_k; ++d) {
+          pk *= kDrafterPriorP;
+          e_prefix += pk;
+        }
+        surv = pk;
+      }
+      const double e_hist_bonus =
+          expected_history_tokens(slot, chain_take, match_len, source) - 1.0;
+      const double e_total = e_prefix + (surv * e_hist_bonus);
+      return (e_total / c_chain) > 1.03 * (e_base / c_base);
+    };
     for (std::size_t i = 0; i < work.size(); ++i) {
       Unit& u = units[i];
       if (!u.live || u.history_used || u.proposed.empty()) continue;
@@ -1818,14 +1993,10 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         }
       }
       limit = std::min(limit, multi_slot_history_cap);
-      const auto room =
-          std::min<std::uint64_t>({w.left, target_context - u.positions, mode_.verify_rows()});
-      const std::uint32_t raw_verify_budget =
-          room > 1U ? static_cast<std::uint32_t>(room - 1U) : 0U;
+      const auto room = std::min<std::uint64_t>(
+          {w.left, target_context - u.positions, multi_slot_setup_verify_rows});
       const std::uint32_t verify_budget =
-          (live_units >= 2U && (mode_.is_moe || mode_.history_depth > 7U))
-              ? std::min(raw_verify_budget, multi_slot_history_cap)
-              : raw_verify_budget;
+          room > 1U ? static_cast<std::uint32_t>(room - 1U) : 0U;
       bool chained_applied = false;
       if (u.proposed.size() < verify_budget) {
         const std::uint32_t remaining = std::min<std::uint32_t>(
@@ -1835,22 +2006,31 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           auto chained = policy_.history_propose_match(w.slot, w.history, u.proposed, remaining,
                                                        min_chain_match_len, min_chain_match_len);
           if (!chained.tokens.empty() && chained.match_len >= min_chain_match_len) {
-            std::size_t take = std::min<std::size_t>(chained.tokens.size(), remaining);
-            if (mode_.is_moe && u.proposed.size() + take > 7U) {
-              const std::size_t clamped_total = moe_clamp_proposals(
-                  w.slot, u.proposed.size() + take, chained.match_len, chained.source);
-              take = clamped_total > u.proposed.size() ? clamped_total - u.proposed.size() : 0U;
+            const std::size_t raw_take = std::min<std::size_t>(chained.tokens.size(), remaining);
+            const std::size_t max_total = u.proposed.size() + raw_take;
+            // Pick the best profitable canonical bucket for the chained total.
+            std::size_t best_take = 0U;
+            for (std::size_t k = execution::VerifyBucketCosts::kBuckets; k > 0U; --k) {
+              const std::size_t cand_total =
+                  std::min(max_total, std::size_t{execution::VerifyBucketCosts::kBucketDrafts[k - 1U]});
+              const std::size_t snapped_total = SnapHistoryDrafts(cand_total);
+              if (snapped_total <= u.proposed.size()) continue;
+              const std::size_t cand_take = snapped_total - u.proposed.size();
+              if (cand_take < 2U) continue;
+              if (chain_profitable(w.slot, u.proposed.size(), u.proposed.size(), cand_take,
+                                   chained.match_len, chained.source)) {
+                best_take = cand_take;
+                break;
+              }
             }
-            const std::size_t snapped_total = SnapHistoryDrafts(u.proposed.size() + take);
-            take = snapped_total > u.proposed.size() ? snapped_total - u.proposed.size() : 0U;
-            if (take >= 2U) {
+            if (best_take >= 2U) {
               u.proposed.insert(u.proposed.end(), chained.tokens.begin(),
-                                chained.tokens.begin() + static_cast<std::ptrdiff_t>(take));
+                                chained.tokens.begin() + static_cast<std::ptrdiff_t>(best_take));
               if (any_history) {
                 u.history.insert(u.history.end(), chained.tokens.begin(),
-                                 chained.tokens.begin() + static_cast<std::ptrdiff_t>(take));
+                                 chained.tokens.begin() + static_cast<std::ptrdiff_t>(best_take));
               }
-              u.chained_count = static_cast<std::uint32_t>(take);
+              u.chained_count = static_cast<std::uint32_t>(best_take);
               u.chained_source = chained.source;
               chained_applied = true;
             }
@@ -1872,26 +2052,25 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           if (!prefix_chained.tokens.empty() && prefix_chained.match_len >= 8U) {
             std::size_t take =
                 std::min<std::size_t>(prefix_chained.tokens.size(), prefix_remaining);
-            if (mode_.is_moe && kPrefix + take > 7U) {
-              const std::size_t clamped_total = moe_clamp_proposals(
-                  w.slot, kPrefix + take, prefix_chained.match_len, prefix_chained.source);
-              take = clamped_total > kPrefix ? clamped_total - kPrefix : 0U;
-            }
             if (kPrefix + take >= kRollbackTargetTotal) {
               take = kRollbackTargetTotal - kPrefix;
-              const std::size_t cut = orig_k - kPrefix;
-              u.proposed.resize(kPrefix);
-              if (any_history) u.history.resize(u.history.size() - cut);
-              u.drafted_count = static_cast<std::uint32_t>(kPrefix);
-              if (policy_.trim_drafts) policy_.trim_drafts(w.slot, kPrefix);
-              u.proposed.insert(u.proposed.end(), prefix_chained.tokens.begin(),
-                                prefix_chained.tokens.begin() + static_cast<std::ptrdiff_t>(take));
-              if (any_history) {
-                u.history.insert(u.history.end(), prefix_chained.tokens.begin(),
-                                 prefix_chained.tokens.begin() + static_cast<std::ptrdiff_t>(take));
+              if (chain_profitable(w.slot, orig_k, kPrefix, take, prefix_chained.match_len,
+                                   prefix_chained.source)) {
+                const std::size_t cut = orig_k - kPrefix;
+                u.proposed.resize(kPrefix);
+                if (any_history) u.history.resize(u.history.size() - cut);
+                u.drafted_count = static_cast<std::uint32_t>(kPrefix);
+                if (policy_.trim_drafts) policy_.trim_drafts(w.slot, kPrefix);
+                u.proposed.insert(u.proposed.end(), prefix_chained.tokens.begin(),
+                                  prefix_chained.tokens.begin() + static_cast<std::ptrdiff_t>(take));
+                if (any_history) {
+                  u.history.insert(u.history.end(), prefix_chained.tokens.begin(),
+                                   prefix_chained.tokens.begin() +
+                                       static_cast<std::ptrdiff_t>(take));
+                }
+                u.chained_count = static_cast<std::uint32_t>(take);
+                u.chained_source = prefix_chained.source;
               }
-              u.chained_count = static_cast<std::uint32_t>(take);
-              u.chained_source = prefix_chained.source;
             }
           }
         }
@@ -1905,6 +2084,22 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       std::ranges::any_of(units, [](const Unit& u) {
         return u.live && (u.history_used || u.chained_count > 0U);
       });
+  // Precompute the wave's fill width for drafterless multi-slot greedy waves
+  // so slots pad to the wave's actual max row count (next power of two, clamped
+  // to mode_.verify_rows()) rather than unconditionally padding to 16 rows.
+  std::uint64_t wave_fill_width = 1U;
+  if (drafters == 0 && live_units > 1U && !target_history) {
+    std::uint64_t max_live_rows = 1U;
+    for (std::size_t i = 0; i < work.size(); ++i) {
+      const Unit& u = units[i];
+      if (!u.live) continue;
+      const std::size_t c = std::min<std::size_t>(
+          u.proposed.size(), std::min(work[i].left, target_context - u.positions) - 1U);
+      max_live_rows = std::max<std::uint64_t>(max_live_rows, 1U + c);
+    }
+    wave_fill_width =
+        std::min<std::uint64_t>(std::bit_ceil(max_live_rows), multi_slot_setup_verify_rows);
+  }
   std::vector<PendingWork> pending;
   std::vector<std::vector<std::int32_t>> verified;
   // A sampled verify's rows' parameters and keys (DecodeWork::sample),
@@ -1952,18 +2147,17 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
             : 0U;
     if (work[i].fill_verify && work[i].greedy && drafters == 0 && live_units > 1 &&
         !target_history) {
-      // Up to 8,192 past positions, to the verify rows (one width, so one
-      // composition a wave); beyond, where a filler row's attention costs
-      // more, to the next power of two of its own rows (an anchor alone stays
-      // one row): a few widths, filler always fewer rows than its own. An
-      // interim rule (HDraft-b's measured threshold) until verify plans are
-      // keyed by total rows (S1b-2a).
+      // Up to 8,192 past positions, pad every live slot to the wave's actual
+      // power-of-two width (`wave_fill_width`, clamped to `mode_.verify_rows()`)
+      // so the wave shares one uniform shape without inflating to 16 rows when
+      // slots only proposed <= 3 or <= 7 drafts. Beyond 8,192 past positions,
+      // pad each slot to the next power of two of its own rows.
       constexpr std::uint64_t kFullFillPast = 8192;
       const std::uint64_t width = u.positions <= kFullFillPast
-                                      ? std::uint64_t{mode_.verify_rows()}
+                                      ? wave_fill_width
                                       : std::bit_ceil(std::uint64_t{rows.size()});
       auto fill = std::min<std::uint64_t>(
-          {width, work[i].left, target_context - u.positions, mode_.verify_rows()});
+          {width, work[i].left, target_context - u.positions, multi_slot_setup_verify_rows});
       // Exact verify: filler rows must not take the composition across the
       // read class its real rows stopped before (the real rows' cells would
       // change), so the fill stops there too.
@@ -1976,7 +2170,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       // set of cached CUDA graphs instead of 16^C combinations.
       const std::uint64_t width = std::bit_ceil(std::uint64_t{rows.size()});
       const auto fill = std::min<std::uint64_t>(
-          {width, work[i].left, target_context - u.positions, mode_.verify_rows()});
+          {width, work[i].left, target_context - u.positions, multi_slot_setup_verify_rows});
       while (rows.size() < fill) rows.push_back(rows.back());
     } else if (u.history_used && can_pad_16(i, count)) {
       // Pad greedy 10..14 history drafts (11..15 rows) up to the prewarmed
@@ -2060,6 +2254,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       if (u.caught_up[d]) cursor_.at(At(slot, d)) = u.positions;
     }
     const auto rows = static_cast<std::uint32_t>(verified[j].size());
+    out.verified_rows = rows;
     // A full-block verify may hold rows past what the reply may still emit, and
     // a hybrid C > 1 power-of-two padded verify holds trailing filler rows past
     // `1 + out.proposed.size()`: only the real rows within `left` are judged
@@ -2136,6 +2331,21 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         ema_draft_.at(At(slot, d)).Observe(run.proposed, own, complete);
       else if (mode_.drafters[d].adaptive)
         adaptive_.at(At(slot, d)).Observe(u.depth[d], own + 1, complete);
+    }
+    if (mode_.history_depth != 0 && mode_.adaptive_history) {
+      if (u.history_used && !out.proposed.empty()) {
+        const auto proposed = static_cast<std::uint32_t>(out.proposed.size());
+        const auto accepted_hist = std::min<std::uint32_t>(accepted, proposed);
+        if (slot < history_profile_.size()) {
+          history_profile_[slot].Observe(u.history_source, proposed, accepted_hist);
+        }
+      } else if (u.chained_count > 0 && out.history_chained > 0 && accepted >= u.drafted_count) {
+        const std::uint32_t accepted_chained =
+            std::min<std::uint32_t>(accepted - u.drafted_count, out.history_chained);
+        if (slot < history_profile_.size()) {
+          history_profile_[slot].Observe(u.chained_source, out.history_chained, accepted_chained);
+        }
+      }
     }
     if (mode_.history_depth != 0 && mode_.adaptive_history) {
       if (u.history_paused) {

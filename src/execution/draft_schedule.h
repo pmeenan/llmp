@@ -241,6 +241,83 @@ class VerifyWidthSelector {
   std::array<ProbeState, kMaxWaveWidth> probes_{};
 };
 
+// Runtime-measured drafter-free verify cost table across canonical power-of-two
+// row buckets ({1, 2, 4, 8, 16} rows -> {0, 1, 3, 7, 15} drafts) indexed by
+// (wave_width, context_band).
+//
+// Calibrated online from steady plain-decode steps (bucket 0) and drafter-free
+// verify steps (history-only, uniform history preemption, or plain probes),
+// providing monotone cost estimation with linear interpolation for bracketed
+// unobserved buckets, slope or wave-scaled bandwidth-prior extrapolation for
+// wider/narrower unobserved buckets, and exponential probe backoff for
+// 1-step exploration of unobserved wider buckets.
+class VerifyBucketCosts {
+ public:
+  static constexpr std::uint32_t kMaxWaveWidth = VerifyWidthSelector::kMaxWaveWidth;
+  static constexpr std::size_t kContextBands = VerifyWidthSelector::kContextBands;
+  static constexpr std::size_t kBuckets = 5;
+  static constexpr std::array<std::uint32_t, kBuckets> kBucketDrafts{0U, 1U, 3U, 7U, 15U};
+  static constexpr std::array<std::uint32_t, kBuckets> kBucketRows{1U, 2U, 4U, 8U, 16U};
+  static constexpr double kEmaAlpha = 0.25;
+  static constexpr double kPriorSlopePerRow = 0.025;
+  static constexpr double kMonotoneFloor = 0.98;
+  static constexpr std::uint32_t kSeededCount = 2;
+
+  struct PersistedCell {
+    std::uint32_t wave_width = 0;    // 1..kMaxWaveWidth
+    std::uint32_t context_band = 0;  // 0..kContextBands - 1
+    std::array<double, kBuckets> bucket_ms{};
+    std::uint8_t observed_mask = 0;  // bit k set when bucket k is valid
+    bool operator==(const PersistedCell&) const = default;
+  };
+
+  static constexpr std::size_t BucketIndex(std::uint32_t drafts) noexcept {
+    if (drafts == 0U) return 0U;
+    if (drafts == 1U) return 1U;
+    if (drafts <= 3U) return 2U;
+    if (drafts <= 7U) return 3U;
+    return 4U;
+  }
+
+  void Observe(std::uint32_t wave_width, std::size_t context_band, std::uint32_t drafts,
+               double step_ms) noexcept;
+
+  double EstimateMs(std::uint32_t wave_width, std::size_t context_band, std::size_t bucket,
+                    double fallback_plain_ms = 0.0, double fallback_c1 = 0.0) const noexcept;
+
+  bool IsObserved(std::uint32_t wave_width, std::size_t context_band,
+                  std::size_t bucket) const noexcept;
+  bool HasAnyObserved(std::uint32_t wave_width, std::size_t context_band) const noexcept;
+  std::uint32_t Count(std::uint32_t wave_width, std::size_t context_band,
+                      std::size_t bucket) const noexcept;
+
+  bool ShouldProbe(std::uint32_t wave_width, std::size_t context_band,
+                   std::size_t bucket) const noexcept;
+  void RecordProbe(std::uint32_t wave_width, std::size_t context_band, std::size_t bucket,
+                   bool won) noexcept;
+  void TickStep(std::uint32_t wave_width, std::size_t context_band) noexcept;
+  void ResetProbeState() noexcept;
+
+  std::vector<PersistedCell> ExportCosts() const;
+  void SeedCosts(std::span<const PersistedCell> cells) noexcept;
+
+ private:
+  struct BucketStat {
+    double ema_ms = 0.0;
+    std::uint32_t count = 0;
+    std::uint32_t probe_interval = 1;
+    std::uint32_t steps_since_probe = 1;
+  };
+  struct Cell {
+    std::array<BucketStat, kBuckets> buckets{};
+  };
+
+  double EstimateFromCell(const Cell& cell, std::uint32_t wave_width,
+                          std::size_t bucket) const noexcept;
+
+  std::array<std::array<Cell, kContextBands>, kMaxWaveWidth> cells_{};
+};
+
 }  // namespace llmp::execution
 
 #endif  // LLMP_EXECUTION_DRAFT_SCHEDULE_H_

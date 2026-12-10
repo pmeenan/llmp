@@ -62,6 +62,9 @@ struct RuntimeTuningRecord {
   // Calibrated VerifyWidthSelector (plain_ms, c0, c1) per (wave_width, context_band).
   std::vector<execution::VerifyWidthSelector::PersistedCostCell> verify_width_costs;
 
+  // Measured VerifyBucketCosts per (wave_width, context_band, canonical row bucket).
+  std::vector<execution::VerifyBucketCosts::PersistedCell> verify_bucket_costs;
+
   bool empty() const;
 };
 
@@ -109,6 +112,9 @@ class RuntimeTuningTracker {
 
   // Updates persisted VerifyWidthSelector calibrated cost cells when changed.
   void SetVerifyWidthCosts(std::vector<execution::VerifyWidthSelector::PersistedCostCell> cells);
+
+  // Updates persisted VerifyBucketCosts cells when changed.
+  void SetVerifyBucketCosts(std::vector<execution::VerifyBucketCosts::PersistedCell> cells);
 
   const RuntimeTuningRecord& record() const { return record_; }
   bool dirty() const { return dirty_; }

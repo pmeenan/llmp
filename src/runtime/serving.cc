@@ -2013,12 +2013,16 @@ void Server::Maintain() {
   const platform::MemoryPressure pressure = platform::ReadMemoryPressure();
   const PressureTrim::Trim trim = pressure_.Observe(pressure, now);
   if (trim.now) {
-    std::uint64_t freed = 0;
+    // Opportunistic cross-history rings are lowest-priority host RAM: trim
+    // them immediately under memory pressure before touching GPU pools/weights.
+    std::uint64_t freed =
+        Llm::SharedCrossHistoryPool().TrimToAvailableHostBytes(pressure.available.value_or(0));
     if (policy_.pool) {
-      const std::uint64_t handles = (trim.needed + kExtent - 1) / kExtent;
+      const std::uint64_t remaining = trim.needed > freed ? (trim.needed - freed) : 0;
+      const std::uint64_t handles = (remaining + kExtent - 1) / kExtent;
       const std::size_t kept = node_.ReserveAvailable();
       const std::size_t keep = kept > handles ? kept - static_cast<std::size_t>(handles) : 0;
-      freed = std::uint64_t{node_.DrainPool(keep)} * kExtent;
+      freed += std::uint64_t{node_.DrainPool(keep)} * kExtent;
       pool_pressed_ = true;
     }
     if (freed < trim.needed) {

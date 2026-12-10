@@ -5,6 +5,7 @@
 #define LLMP_EXECUTION_CROSS_HISTORY_H_
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -52,14 +53,20 @@ class CrossHistoryRing {
 
   static constexpr std::size_t kMinCapacity = 64;
   static constexpr std::size_t kDefaultCapacity = std::size_t{1} << 20U;
-  static constexpr std::size_t kMaxCapacity = std::size_t{1} << 24U;
+  static constexpr std::size_t kMaxCapacity = std::size_t{1} << 26U;  // 64M tokens (~2.8 GiB)
+  static constexpr std::size_t kMinScanLimit = 8;
+  static constexpr double kDefaultTargetLookupUs = 50.0;
+  static constexpr double kLookupEmaAlpha = 0.125;
+  static constexpr double kGrowMinHitRate = 0.02;
+  static constexpr std::uint64_t kGrowMinLookups = 8;
 
   static std::size_t NormalizedCapacity(std::size_t capacity) noexcept;
   // Fixed ring-buffer allocation in bytes for `capacity` (excluding dynamic
   // per-run segment metadata).
   static std::uint64_t BytesFor(std::size_t capacity) noexcept;
 
-  explicit CrossHistoryRing(std::size_t capacity = kDefaultCapacity);
+  explicit CrossHistoryRing(std::size_t capacity = kDefaultCapacity,
+                            double target_lookup_us = kDefaultTargetLookupUs);
   CrossHistoryRing(const CrossHistoryRing&) = delete;
   CrossHistoryRing& operator=(const CrossHistoryRing&) = delete;
   CrossHistoryRing(CrossHistoryRing&&) = delete;
@@ -90,10 +97,33 @@ class CrossHistoryRing {
   // the live floor and pruning expired segment records.
   void EvictOldest(std::size_t tokens);
 
+  // Opportunistically grows or shrinks the ring to `NormalizedCapacity(new_capacity)`
+  // while preserving live tokens and segment boundaries. Returns true if resized.
+  bool GrowCapacity(std::size_t new_capacity);
+  bool ShrinkCapacity(std::size_t new_capacity);
+
+  // Records a lookup latency (µs) and hit/miss observation for time-budget and
+  // hit-rate autotuning (also called automatically by ProposeMatch).
+  void ObserveLookup(double elapsed_us, bool hit) const noexcept;
+
   // Exact allocated bytes (fixed ring buffers + live segment metadata).
   std::uint64_t BytesUsed() const;
-  std::size_t capacity() const noexcept { return capacity_; }
+  std::size_t capacity() const noexcept { return capacity_atomic_.load(std::memory_order_relaxed); }
   std::size_t live_tokens() const;
+  bool wrapped() const;
+
+  double lookup_ema_us() const noexcept { return lookup_ema_us_.load(std::memory_order_relaxed); }
+  double hit_rate_ema() const noexcept { return hit_rate_ema_.load(std::memory_order_relaxed); }
+  std::uint64_t lookup_count() const noexcept {
+    return lookup_count_.load(std::memory_order_relaxed);
+  }
+  std::size_t effective_scan_limit() const noexcept {
+    return effective_scan_limit_.load(std::memory_order_relaxed);
+  }
+  double target_lookup_us() const noexcept {
+    return target_lookup_us_.load(std::memory_order_relaxed);
+  }
+  void SetTargetLookupUs(double target_us) noexcept;
 
  private:
   static constexpr std::size_t kNs = kMaxNgram - kMinNgram + 1;
@@ -106,10 +136,18 @@ class CrossHistoryRing {
   std::uint32_t OldestLiveLocked() const noexcept;
   void PruneSegmentsLocked() noexcept;
   void ClearLocked() noexcept;
+  void ReindexLocked(std::size_t target_capacity, std::uint32_t keep_from);
   std::uint64_t ConvIdAtLocked(std::uint32_t pos) const noexcept;
 
   std::size_t capacity_ = 0;
   std::size_t mask_ = 0;
+  std::atomic<std::size_t> capacity_atomic_{0};
+
+  mutable std::atomic<double> lookup_ema_us_{0.0};
+  mutable std::atomic<double> hit_rate_ema_{0.0};
+  mutable std::atomic<std::uint64_t> lookup_count_{0};
+  mutable std::atomic<std::size_t> effective_scan_limit_{kScanLimit};
+  std::atomic<double> target_lookup_us_{kDefaultTargetLookupUs};
 
   mutable std::shared_mutex mu_;
   std::uint32_t write_pos_ = 1;
@@ -130,6 +168,8 @@ struct CrossHistoryKey {
 struct CrossHistoryPoolConfig {
   std::uint64_t max_total_bytes = std::uint64_t{128} << 20U;  // 128 MiB
   std::size_t ring_capacity = CrossHistoryRing::kDefaultCapacity;
+  std::size_t max_ring_capacity = std::size_t{1} << 24U;      // 16M tokens (~704 MiB)
+  double target_lookup_us = CrossHistoryRing::kDefaultTargetLookupUs;
 };
 
 // Bounded LRU pool of `CrossHistoryRing` instances keyed by
@@ -138,6 +178,12 @@ struct CrossHistoryPoolConfig {
 // different principals are strictly isolated.
 class CrossHistoryPool {
  public:
+  // Computes an opportunistic pool configuration from host total and available
+  // memory (pure arithmetic; no platform dependency). Leaves >= 87.5% of free
+  // RAM untouched and caps opportunistic memory at 4 GiB (32 MiB floor).
+  static CrossHistoryPoolConfig ConfigForHostBytes(std::uint64_t total_bytes,
+                                                   std::uint64_t avail_bytes) noexcept;
+
   explicit CrossHistoryPool(CrossHistoryPoolConfig config = {});
   CrossHistoryPool(const CrossHistoryPool&) = delete;
   CrossHistoryPool& operator=(const CrossHistoryPool&) = delete;
@@ -164,6 +210,13 @@ class CrossHistoryPool {
 
   // Evicts the least-recently-used ring. Returns true if a ring was evicted.
   bool EvictOne();
+  // Shrinks oversized rings first, then evicts LRU rings until retained bytes
+  // are <= `target_bytes`. Returns bytes freed.
+  std::uint64_t ShrinkOrEvictTo(std::uint64_t target_bytes);
+  // Opportunistic pressure trim: shrinks/evicts rings so retained bytes stay
+  // within `min(max_total_bytes, avail_bytes / 8)` (0 when free RAM < 256 MiB).
+  // Returns bytes freed.
+  std::uint64_t TrimToAvailableHostBytes(std::uint64_t avail_bytes);
   // Removes all rings belonging to `principal_scope`. Returns count removed.
   std::size_t ClearPrincipal(std::string_view principal_scope);
   // Removes all rings from the pool.
@@ -173,8 +226,11 @@ class CrossHistoryPool {
   std::uint64_t TotalBytes() const;
   std::size_t RingCount() const;
   std::uint64_t max_total_bytes() const noexcept { return config_.max_total_bytes; }
+  std::size_t ring_capacity() const noexcept { return config_.ring_capacity; }
+  std::size_t max_ring_capacity() const noexcept { return config_.max_ring_capacity; }
 
  private:
+  void MaybeGrowRing(const CrossHistoryKey& key, const std::shared_ptr<CrossHistoryRing>& ring);
   struct KeyHash {
     std::size_t operator()(const CrossHistoryKey& k) const noexcept;
   };

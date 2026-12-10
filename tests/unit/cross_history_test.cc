@@ -361,4 +361,93 @@ TEST(CrossHistoryRing, ConcurrentReadersAndWriterStayConsistent) {
   for (auto& t : readers) t.join();
 }
 
+TEST(CrossHistoryRing, TimeBudgetThrottlesEffectiveScanLimitAndRecovers) {
+  ex::CrossHistoryRing ring(1024, /*target_lookup_us=*/50.0);
+  EXPECT_EQ(ring.effective_scan_limit(), ex::CrossHistoryRing::kScanLimit);
+
+  // Slow lookups (> 50 µs) throttle effective_scan_limit down toward kMinScanLimit.
+  for (int i = 0; i < 32; ++i) {
+    ring.ObserveLookup(120.0, false);
+  }
+  EXPECT_LT(ring.effective_scan_limit(), ex::CrossHistoryRing::kScanLimit);
+  EXPECT_GE(ring.effective_scan_limit(), ex::CrossHistoryRing::kMinScanLimit);
+  const std::size_t throttled = ring.effective_scan_limit();
+
+  // Fast lookups (< 25 µs) allow effective_scan_limit to recover back upward.
+  for (int i = 0; i < 64; ++i) {
+    ring.ObserveLookup(5.0, true);
+  }
+  EXPECT_GT(ring.effective_scan_limit(), throttled);
+  EXPECT_GT(ring.hit_rate_ema(), 0.5);
+}
+
+TEST(CrossHistoryPool, OpportunisticGrowOnWrapAndShrinkOrEvictUnderPressure) {
+  constexpr std::size_t kInitCap = 64;
+  constexpr std::size_t kMaxCap = 256;
+  const std::uint64_t cap256_bytes = ex::CrossHistoryRing::BytesFor(kMaxCap);
+  ex::CrossHistoryPool pool(ex::CrossHistoryPoolConfig{
+      .max_total_bytes = cap256_bytes * 2U,
+      .ring_capacity = kInitCap,
+      .max_ring_capacity = kMaxCap,
+      .target_lookup_us = 50.0,
+  });
+
+  const ex::CrossHistoryKey key{"alice", "tok-grow"};
+  auto ring = pool.GetOrCreate(key);
+  ASSERT_NE(ring, nullptr);
+  EXPECT_EQ(ring->capacity(), kInitCap);
+
+  // Feed positive fast lookup observations so hit_rate_ema > 0.02 and lookup_ema_us <= 37.5 µs.
+  for (int i = 0; i < 12; ++i) {
+    ring->ObserveLookup(5.0, true);
+  }
+  // Append enough tokens to wrap the 64-token ring and trigger opportunistic growth to 128.
+  std::vector<std::int32_t> seg(70);
+  for (std::size_t i = 0; i < seg.size(); ++i) seg[i] = static_cast<std::int32_t>(100 + i);
+  pool.AppendSegment(key, /*conv_id=*/1U, seg);
+  EXPECT_EQ(ring->capacity(), 128U);
+  EXPECT_EQ(pool.TotalBytes(), ex::CrossHistoryRing::BytesFor(128U));
+
+  // Verify live tokens survived re-indexing after growth.
+  const std::vector<std::int32_t> query{160, 161, 162, 163, 164, 165};
+  const auto match = pool.ProposeMatch(key, /*exclude_conv_id=*/2U, query, 4);
+  ASSERT_FALSE(match.proposals.empty());
+  EXPECT_EQ(match.proposals[0].token, 166);
+
+  // ShrinkOrEvictTo shrinks the oversized ring back to ring_capacity (64) without evicting it.
+  const std::uint64_t cap64_bytes = ex::CrossHistoryRing::BytesFor(kInitCap);
+  const std::uint64_t freed_shrink = pool.ShrinkOrEvictTo(cap64_bytes);
+  EXPECT_GT(freed_shrink, 0U);
+  EXPECT_EQ(pool.RingCount(), 1U);
+  EXPECT_EQ(ring->capacity(), kInitCap);
+  EXPECT_EQ(pool.TotalBytes(), cap64_bytes);
+
+  // Under severe host memory pressure (< 256 MiB free), TrimToAvailableHostBytes evicts all rings.
+  const std::uint64_t freed_evict = pool.TrimToAvailableHostBytes(std::uint64_t{128} << 20U);
+  EXPECT_EQ(freed_evict, cap64_bytes);
+  EXPECT_EQ(pool.RingCount(), 0U);
+  EXPECT_EQ(pool.TotalBytes(), 0U);
+}
+
+TEST(CrossHistoryPool, ConfigForHostBytesScalesOpportunistically) {
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+
+  // 128 GiB Spark with 64 GiB available: capped at 4 GiB, 1M initial ring capacity.
+  const auto spark = ex::CrossHistoryPool::ConfigForHostBytes(128 * kGiB, 64 * kGiB);
+  EXPECT_EQ(spark.max_total_bytes, 4 * kGiB);
+  EXPECT_EQ(spark.ring_capacity, std::size_t{1} << 20U);
+  EXPECT_GE(spark.max_ring_capacity, std::size_t{1} << 24U);
+
+  // 64 GiB workstation with 16 GiB available: 16/8 = 2 GiB (<= 1/8 available).
+  const auto ws = ex::CrossHistoryPool::ConfigForHostBytes(64 * kGiB, 16 * kGiB);
+  EXPECT_EQ(ws.max_total_bytes, 2 * kGiB);
+  EXPECT_EQ(ws.ring_capacity, std::size_t{1} << 20U);
+
+  // Small 16 GiB host with 128 MiB available: floored at 32 MiB, 256K initial capacity.
+  const auto small = ex::CrossHistoryPool::ConfigForHostBytes(16 * kGiB, 128 * kMiB);
+  EXPECT_EQ(small.max_total_bytes, 32 * kMiB);
+  EXPECT_EQ(small.ring_capacity, std::size_t{1} << 18U);
+}
+
 }  // namespace

@@ -3318,7 +3318,7 @@ TEST_F(EngineLlmTest, ExactVerifyFillStopsAtTheReadClassTheRealRowsStopBefore) {
   row_invariant_mode_ = true;
   StartHistoryOnly();
   std::vector<std::int32_t> matching;
-  for (std::int32_t q = 0; q < 12; ++q) matching.push_back(10 + (q + 1) % 4);
+  for (std::int32_t q = 0; q < 12; ++q) matching.push_back(10 + q % 4);
   std::vector<std::int32_t> partial;
   for (std::int32_t q = 0; q < kPadding; ++q) partial.push_back(20 + q % 11);
   for (const std::int32_t t : {7, 8, 9, 10, 1, 6, 5, 2, 7, 8, 9, 10, 1, 6, 4, 3, 0, 7, 8, 9})
@@ -5319,6 +5319,30 @@ TEST_F(EngineLlmTest, HybridMtpDrafterVerifyRowsAndJudgedDraftsClampFiller) {
   EXPECT_EQ(rt::LlmTestAccess::PlainWaveSeconds(*llm_, 1U), 0.0);
   EXPECT_GT(llm_->counts().speculative_units, 0U);
   Close();
+}
+
+TEST_F(EngineLlmTest, VerifyBucketCostsPersistAcrossModelRestart) {
+  StartHistoryOnly();
+  auto* spec = rt::LlmTestAccess::Speculative(*llm_);
+  ASSERT_NE(spec, nullptr);
+  spec->ObserveVerifyOnlyCost(1U, 128U, 0U, 30.0);
+  spec->ObserveVerifyOnlyCost(1U, 128U, 3U, 126.0);
+  spec->ObserveVerifyOnlyCost(1U, 128U, 7U, 252.0);
+  spec->ObserveVerifyOnlyCost(1U, 128U, 15U, 483.0);
+  ASSERT_TRUE(spec->verify_buckets().IsObserved(1U, 0U, 2U));
+  rt::LlmTestAccess::PersistRuntimeTuning(*llm_);
+
+  Stop();
+  StartHistoryOnly();
+  auto* spec2 = rt::LlmTestAccess::Speculative(*llm_);
+  ASSERT_NE(spec2, nullptr);
+  EXPECT_TRUE(spec2->verify_buckets().IsObserved(1U, 0U, 0U));
+  EXPECT_TRUE(spec2->verify_buckets().IsObserved(1U, 0U, 2U));
+  EXPECT_TRUE(spec2->verify_buckets().IsObserved(1U, 0U, 3U));
+  EXPECT_TRUE(spec2->verify_buckets().IsObserved(1U, 0U, 4U));
+  EXPECT_NEAR(spec2->verify_buckets().EstimateMs(1U, 0U, 2U), 126.0, 1e-4);
+  EXPECT_NEAR(spec2->verify_buckets().EstimateMs(1U, 0U, 3U), 252.0, 1e-4);
+  EXPECT_NEAR(spec2->verify_buckets().EstimateMs(1U, 0U, 4U), 483.0, 1e-4);
 }
 
 }  // namespace

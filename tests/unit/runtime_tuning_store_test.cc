@@ -251,5 +251,65 @@ TEST(RuntimeTuningStoreTest, VerifyWidthSelectorCostsRoundTrip) {
   fs::remove_all(state);
 }
 
+TEST(RuntimeTuningStoreTest, VerifyBucketCostsRoundTrip) {
+  const fs::path state = MakeTempStateDir("verify-bucket-costs");
+  const RuntimeTuningKey key{.model_id = "model-vb", .device_fingerprint = "TestGPU"};
+
+  execution::VerifyBucketCosts costs;
+  costs.Observe(1U, 0U, 0U, 30.0);
+  costs.Observe(1U, 0U, 3U, 126.0);
+  costs.Observe(1U, 0U, 7U, 252.0);
+  costs.Observe(1U, 0U, 15U, 483.0);
+
+  RuntimeTuningTracker tracker;
+  tracker.SetVerifyBucketCosts(costs.ExportCosts());
+  EXPECT_TRUE(tracker.dirty());
+  ASSERT_FALSE(tracker.record().empty());
+  ASSERT_TRUE(SaveRuntimeTuning(state, key, tracker.record()).has_value());
+
+  const auto loaded = LoadRuntimeTuning(state, key);
+  ASSERT_TRUE(loaded.has_value());
+  ASSERT_EQ(loaded->verify_bucket_costs.size(), 1U);
+  const auto& cell = loaded->verify_bucket_costs[0];
+  EXPECT_EQ(cell.wave_width, 1U);
+  EXPECT_EQ(cell.context_band, 0U);
+  EXPECT_NEAR(cell.bucket_ms[0], 30.0, 1e-4);
+  EXPECT_NEAR(cell.bucket_ms[2], 126.0, 1e-4);
+  EXPECT_NEAR(cell.bucket_ms[3], 252.0, 1e-4);
+  EXPECT_NEAR(cell.bucket_ms[4], 483.0, 1e-4);
+
+  execution::VerifyBucketCosts restored;
+  restored.SeedCosts(loaded->verify_bucket_costs);
+  EXPECT_TRUE(restored.IsObserved(1U, 0U, 2U));
+  EXPECT_FALSE(restored.IsObserved(1U, 0U, 1U));
+  EXPECT_NEAR(restored.EstimateMs(1U, 0U, 2U), 126.0, 1e-4);
+  EXPECT_NEAR(restored.EstimateMs(1U, 0U, 3U), 252.0, 1e-4);
+  EXPECT_NEAR(restored.EstimateMs(1U, 0U, 4U), 483.0, 1e-4);
+
+  // Corrupt / out-of-range verify_bucket_costs payloads are rejected cleanly.
+  fs::path tuning_file;
+  for (const auto& entry : fs::directory_iterator(state / "tuning")) {
+    if (entry.path().extension() == ".json") {
+      tuning_file = entry.path();
+      break;
+    }
+  }
+  ASSERT_FALSE(tuning_file.empty());
+  const std::array<std::string_view, 4> bad_payloads{{
+      R"({"format":"llmp-runtime-tuning-v1","verify_bucket_costs":[{"w":0,"b":0,"mask":1,"ms":[10.0,0,0,0,0]}]})",
+      R"({"format":"llmp-runtime-tuning-v1","verify_bucket_costs":[{"w":1,"b":9,"mask":1,"ms":[10.0,0,0,0,0]}]})",
+      R"({"format":"llmp-runtime-tuning-v1","verify_bucket_costs":[{"w":1,"b":0,"mask":1,"ms":[0.0,0,0,0,0]}]})",
+      R"({"format":"llmp-runtime-tuning-v1","verify_bucket_costs":[{"w":1,"b":0,"mask":1,"ms":[10.0,0,0]}]})",
+  }};
+  for (const std::string_view payload : bad_payloads) {
+    std::ofstream out(tuning_file, std::ios::trunc);
+    out << payload;
+    out.close();
+    EXPECT_FALSE(LoadRuntimeTuning(state, key).has_value()) << payload;
+  }
+
+  fs::remove_all(state);
+}
+
 }  // namespace
 }  // namespace llmp::runtime

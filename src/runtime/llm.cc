@@ -40,6 +40,7 @@
 #include "execution/sampling.h"
 #include "memory/reclaim.h"
 #include "platform/files.h"
+#include "platform/host_probe.h"
 #include "platform/kept_files.h"
 #include "runtime/intake_limits.h"
 #include "runtime/kept_record.h"
@@ -197,7 +198,9 @@ void Llm::PublishTokens(Branch& branch, std::vector<std::int32_t>& tokens, Memor
 }
 
 execution::CrossHistoryPool& Llm::SharedCrossHistoryPool() {
-  static auto* pool = new execution::CrossHistoryPool();
+  static auto* pool = new execution::CrossHistoryPool(
+      execution::CrossHistoryPool::ConfigForHostBytes(
+          platform::TotalMemoryBytes().value_or(0), platform::AvailableMemoryBytes().value_or(0)));
   return *pool;
 }
 

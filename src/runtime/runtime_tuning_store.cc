@@ -213,12 +213,88 @@ bool ParseVerifyWidthCosts(
   return true;
 }
 
+std::string FormatVerifyBucketCosts(
+    const std::vector<execution::VerifyBucketCosts::PersistedCell>& cells) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < cells.size(); ++i) {
+    if (i != 0) out += ',';
+    const auto& c = cells[i];
+    out += std::format("{{\"w\":{},\"b\":{},\"mask\":{},\"ms\":[", c.wave_width, c.context_band,
+                       static_cast<unsigned>(c.observed_mask));
+    for (std::size_t k = 0; k < execution::VerifyBucketCosts::kBuckets; ++k) {
+      if (k != 0) out += ',';
+      out += std::format("{:.6f}", std::isfinite(c.bucket_ms[k]) ? c.bucket_ms[k] : 0.0);
+    }
+    out += "]}";
+  }
+  out += ']';
+  return out;
+}
+
+bool ParseVerifyBucketCosts(const json::Value& root,
+                            std::vector<execution::VerifyBucketCosts::PersistedCell>& out) {
+  const auto field = root.find("verify_bucket_costs");
+  if (!field) return true;  // optional for backward compatibility with older tuning records
+  if (!field->is_array()) return false;
+  constexpr std::size_t kMaxCells =
+      execution::VerifyBucketCosts::kMaxWaveWidth * execution::VerifyBucketCosts::kContextBands;
+  if (field->size() > kMaxCells) return false;
+  out.clear();
+  out.reserve(field->size());
+  constexpr std::uint8_t kFullMask =
+      static_cast<std::uint8_t>((1U << execution::VerifyBucketCosts::kBuckets) - 1U);
+  for (std::size_t i = 0; i < field->size(); ++i) {
+    const auto elem = field->at(i);
+    if (!elem.is_object()) return false;
+    const auto w = elem.find("w");
+    const auto b = elem.find("b");
+    const auto mask = elem.find("mask");
+    const auto ms = elem.find("ms");
+    if (!w || !w->is_integer() || !b || !b->is_integer() || !mask || !mask->is_integer() || !ms ||
+        !ms->is_array() || ms->size() != execution::VerifyBucketCosts::kBuckets) {
+      return false;
+    }
+    const auto wv = w->int64();
+    const auto bv = b->int64();
+    const auto mv = mask->int64();
+    if (!wv || !bv || !mv) return false;
+    if (*wv < 1 || *wv > static_cast<std::int64_t>(execution::VerifyBucketCosts::kMaxWaveWidth) ||
+        *bv < 0 || *bv >= static_cast<std::int64_t>(execution::VerifyBucketCosts::kContextBands) ||
+        *mv < 0 || *mv > static_cast<std::int64_t>(kFullMask)) {
+      return false;
+    }
+    execution::VerifyBucketCosts::PersistedCell cell{
+        .wave_width = static_cast<std::uint32_t>(*wv),
+        .context_band = static_cast<std::uint32_t>(*bv),
+        .observed_mask = static_cast<std::uint8_t>(*mv),
+    };
+    for (std::size_t k = 0; k < execution::VerifyBucketCosts::kBuckets; ++k) {
+      const auto val = ms->at(k);
+      if (!val.is_number()) return false;
+      const auto fv = val.float64();
+      if (!fv || !std::isfinite(*fv)) return false;
+      const bool obs = (cell.observed_mask & static_cast<std::uint8_t>(1U << k)) != 0U;
+      if (obs) {
+        if (*fv < kMinWaveMs || *fv > kMaxWaveMs) return false;
+        cell.bucket_ms[k] = *fv;
+      } else {
+        if (*fv < 0.0 || (*fv > 0.0 && (*fv < kMinWaveMs || *fv > kMaxWaveMs))) return false;
+        cell.bucket_ms[k] = 0.0;
+      }
+    }
+    if (cell.observed_mask != 0U) {
+      out.push_back(cell);
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 bool RuntimeTuningRecord::empty() const {
   if (recompute_samples != 0 || restore_samples != 0 || spill_samples != 0 ||
       weight_read_samples != 0 || depth_cost_samples != 0 || prefill_chunk != 0 ||
-      prefill_chunk_samples != 0 || !verify_width_costs.empty()) {
+      prefill_chunk_samples != 0 || !verify_width_costs.empty() || !verify_bucket_costs.empty()) {
     return false;
   }
   for (std::size_t i = 0; i < config::kMaxWaveCostWidths; ++i) {
@@ -381,6 +457,13 @@ void RuntimeTuningTracker::SetVerifyWidthCosts(
   dirty_ = true;
 }
 
+void RuntimeTuningTracker::SetVerifyBucketCosts(
+    std::vector<execution::VerifyBucketCosts::PersistedCell> cells) {
+  if (cells == record_.verify_bucket_costs) return;
+  record_.verify_bucket_costs = std::move(cells);
+  dirty_ = true;
+}
+
 std::string CurrentDeviceFingerprint() {
   static const std::string kFingerprint = [] {
     std::string id = providers::DeviceIdentity("/");
@@ -436,7 +519,8 @@ std::optional<RuntimeTuningRecord> LoadRuntimeTuning(const fs::path& state_dir,
       !ParseOptionalU64(root, "prefill_chunk_samples", rec.prefill_chunk_samples) ||
       !ParseOptionalU32(root, "prefill_chunk_probed_max", rec.prefill_chunk_probed_max,
                         kMaxPrefillChunk) ||
-      !ParseVerifyWidthCosts(root, rec.verify_width_costs)) {
+      !ParseVerifyWidthCosts(root, rec.verify_width_costs) ||
+      !ParseVerifyBucketCosts(root, rec.verify_bucket_costs)) {
     return std::nullopt;
   }
   if (rec.empty()) return std::nullopt;
@@ -476,7 +560,7 @@ std::expected<void, std::string> SaveRuntimeTuning(const fs::path& state_dir,
       "\"depth_cost_ratio\":{:.6f},\"depth_cost_samples\":{},"
       "\"prefill_chunk\":{},\"prefill_chunk_tok_s\":{:.3f},"
       "\"prefill_chunk_samples\":{},\"prefill_chunk_probed_max\":{},"
-      "\"verify_width_costs\":{}}}\n",
+      "\"verify_width_costs\":{},\"verify_bucket_costs\":{}}}\n",
       kTuningFormat, std::isfinite(record.recompute_ms_per_token) ? record.recompute_ms_per_token : 0.0,
       record.recompute_samples,
       std::isfinite(record.restore_bytes_per_sec) ? record.restore_bytes_per_sec : 0.0,
@@ -491,7 +575,8 @@ std::expected<void, std::string> SaveRuntimeTuning(const fs::path& state_dir,
       record.depth_cost_samples, record.prefill_chunk,
       std::isfinite(record.prefill_chunk_tok_s) ? record.prefill_chunk_tok_s : 0.0,
       record.prefill_chunk_samples, record.prefill_chunk_probed_max,
-      FormatVerifyWidthCosts(record.verify_width_costs));
+      FormatVerifyWidthCosts(record.verify_width_costs),
+      FormatVerifyBucketCosts(record.verify_bucket_costs));
 
   const std::string name = TuningFilename(key);
   const auto written = platform::ReplacePrivateFile(*dfd, name.c_str(), payload);

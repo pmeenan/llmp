@@ -159,6 +159,9 @@ Status Llm::Setup() {
         name_, parts->logit_width, parts->choice_vocabulary, tokenizer_ ? tokenizer_->size() : 0));
   logit_width_ = parts->logit_width;
   InitCrossHistoryMetadata();
+  if (const auto avail = platform::AvailableMemoryBytes()) {
+    cross_history_pool().TrimToAvailableHostBytes(*avail);
+  }
   choice_vocabulary_ = parts->choice_vocabulary;
   caps_ = parts->caps;
   prefill_ = parts->prefill;
@@ -297,6 +300,9 @@ Status Llm::Setup() {
     speculative_.emplace(std::move(*speculative));
     if (!tuning_tracker_.record().verify_width_costs.empty()) {
       speculative_->SeedVerifyCosts(tuning_tracker_.record().verify_width_costs);
+    }
+    if (!tuning_tracker_.record().verify_bucket_costs.empty()) {
+      speculative_->SeedVerifyBucketCosts(tuning_tracker_.record().verify_bucket_costs);
     }
     if (history_only_) {
       adaptive_drafter_kind_ = "history";
@@ -1976,7 +1982,39 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
                         owner_sampled ? std::span<const std::int32_t>(next_sample_rows[i])
                                       : std::span<const std::int32_t>{}});
   }
+  const bool track_plain_bucket =
+      speculative_.has_value() && !units.empty() &&
+      std::ranges::all_of(work, [](const en::DecodeWork& w) {
+        return w.certain.empty() && w.score.empty();
+      });
+  const auto steady_mark = [this]() -> std::array<std::uint64_t, 3> {
+    if (!runner_) return {};
+    const en::GraphStats& g = runner_->graph_stats();
+    return {g.captured + g.refused, g.recordings, runner_->plans().size()};
+  };
+  const auto plain_steady_before =
+      track_plain_bucket ? steady_mark() : std::array<std::uint64_t, 3>{};
+  const auto plain_started = track_plain_bucket ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
   const en::DecodeReport report = plain_->Step(work);
+  if (track_plain_bucket && report.steps == 1U && steady_mark() == plain_steady_before) {
+    const double plain_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - plain_started)
+            .count();
+    bool all_plain_ok = true;
+    std::uint32_t max_past = 0U;
+    for (std::size_t i = 0; i < units.size(); ++i) {
+      if (report.outcomes[i].refusal || report.outcomes[i].verified_rows != 1U) {
+        all_plain_ok = false;
+        break;
+      }
+      max_past = std::max(max_past, units[i].step.position);
+    }
+    if (all_plain_ok && plain_ms >= 0.5) {
+      speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(units.size()), max_past, 0U,
+                                          plain_ms);
+    }
+  }
   for (std::size_t i = 0; i < units.size(); ++i) {
     PreparedGeneration& unit = units[i];
     const en::DecodeOutcome& out = report.outcomes[i];
@@ -2208,8 +2246,11 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
   speculative_wave_width_ = static_cast<std::uint32_t>(units.size());
   ++speculative_waves_;
   if (!speculative_) return;
+  const bool track_adaptive_verify =
+      !drafter_specs_.empty() && drafter_specs_.front().adaptive_verify;
   const bool track_verify_cost =
-      !drafter_specs_.empty() && drafter_specs_.front().adaptive_verify && !units.empty();
+      (track_adaptive_verify || history_only_ || speculative_->mode().history_depth != 0U) &&
+      !units.empty();
   const auto steady_mark = [this]() -> std::array<std::uint64_t, 3> {
     if (!runner_) return {};
     const en::GraphStats& g = runner_->graph_stats();
@@ -2224,34 +2265,41 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     const double step_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - verify_started)
             .count();
-    bool uniform = true;
-    bool uniform_history = false;
-    std::uint32_t width = 0;
-    std::uint32_t max_past = 0;
+    bool all_ok = true;
+    bool all_drafter_free = true;
+    bool uniform_verified_rows = true;
+    bool uniform_drafted = true;
+    std::uint32_t verified_rows = 0U;
+    std::uint32_t width = 0U;
+    std::uint32_t max_past = 0U;
     for (std::size_t i = 0; i < units.size(); ++i) {
       const en::DecodeOutcome& out = report.outcomes[i];
       const bool draft_refused =
           std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
-      if (out.refusal || draft_refused || out.history_chained > 0 ||
-          units[i].step.left <= out.proposed.size()) {
-        uniform = false;
+      if (out.refusal || draft_refused || out.history_chained > 0U || out.verified_rows == 0U) {
+        all_ok = false;
         break;
       }
-      const auto w = static_cast<std::uint32_t>(out.proposed.size());
-      if (i == 0) {
-        width = w;
-        uniform_history = out.history_proposed;
-      } else if (w != width || out.history_proposed != uniform_history) {
-        uniform = false;
-        break;
+      if (!history_only_ && !out.drafts.empty()) {
+        all_drafter_free = false;
+      }
+      if (i == 0U) {
+        verified_rows = out.verified_rows;
+        width = static_cast<std::uint32_t>(out.proposed.size());
+      } else {
+        if (out.verified_rows != verified_rows) uniform_verified_rows = false;
+        if (out.proposed.size() != width) uniform_drafted = false;
+      }
+      if (out.history_proposed || units[i].step.left <= out.proposed.size()) {
+        uniform_drafted = false;
       }
       max_past = std::max(max_past, units[i].step.position);
     }
-    if (uniform) {
-      if (uniform_history) {
+    if (all_ok && step_ms >= 0.5) {
+      if (all_drafter_free && uniform_verified_rows && verified_rows >= 1U) {
         speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(units.size()), max_past,
-                                            width, step_ms);
-      } else {
+                                            verified_rows - 1U, step_ms);
+      } else if (track_adaptive_verify && uniform_drafted) {
         speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(units.size()), max_past, width,
                                         step_ms);
       }
@@ -3510,9 +3558,11 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     }
   } wave_draft_readback_guard{runner_ ? &*runner_ : nullptr, any_sampled_wave};
   if (!speculative_) return Error("speculative engine unavailable");
-  const bool track_verify_cost = !drafter_specs_.empty() &&
-                                 drafter_specs_.front().adaptive_verify && prompts.empty() &&
-                                 !spec_work.empty() && spec_indices.size() == generations.size();
+  const bool track_adaptive_verify =
+      !drafter_specs_.empty() && drafter_specs_.front().adaptive_verify;
+  const bool track_verify_cost =
+      (track_adaptive_verify || history_only_ || speculative_->mode().history_depth != 0U) &&
+      prompts.empty() && !spec_work.empty() && spec_indices.size() == generations.size();
   const auto steady_mark = [this]() -> std::array<std::uint64_t, 3> {
     if (!runner_) return {};
     const en::GraphStats& g = runner_->graph_stats();
@@ -3527,35 +3577,42 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     const double step_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - verify_started)
             .count();
-    bool uniform = true;
-    bool uniform_history = false;
-    std::uint32_t verified_width = 0;
-    std::uint32_t max_past = 0;
+    bool all_ok = true;
+    bool all_drafter_free = true;
+    bool uniform_verified_rows = true;
+    bool uniform_drafted = true;
+    std::uint32_t verified_rows = 0U;
+    std::uint32_t verified_width = 0U;
+    std::uint32_t max_past = 0U;
     for (std::size_t k = 0; k < spec_work.size(); ++k) {
       const PreparedGeneration& unit = generations[spec_indices[k]];
       const en::DecodeOutcome& out = report.outcomes[k];
       const bool draft_refused =
           std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
-      if (out.refusal || draft_refused || out.history_chained > 0 ||
-          unit.step.left <= out.proposed.size()) {
-        uniform = false;
+      if (out.refusal || draft_refused || out.history_chained > 0U || out.verified_rows == 0U) {
+        all_ok = false;
         break;
       }
-      const auto w = static_cast<std::uint32_t>(out.proposed.size());
-      if (k == 0) {
-        verified_width = w;
-        uniform_history = out.history_proposed;
-      } else if (w != verified_width || out.history_proposed != uniform_history) {
-        uniform = false;
-        break;
+      if (!history_only_ && !out.drafts.empty()) {
+        all_drafter_free = false;
+      }
+      if (k == 0U) {
+        verified_rows = out.verified_rows;
+        verified_width = static_cast<std::uint32_t>(out.proposed.size());
+      } else {
+        if (out.verified_rows != verified_rows) uniform_verified_rows = false;
+        if (out.proposed.size() != verified_width) uniform_drafted = false;
+      }
+      if (out.history_proposed || unit.step.left <= out.proposed.size()) {
+        uniform_drafted = false;
       }
       max_past = std::max(max_past, unit.step.position);
     }
-    if (uniform) {
-      if (uniform_history) {
+    if (all_ok && step_ms >= 0.5) {
+      if (all_drafter_free && uniform_verified_rows && verified_rows >= 1U) {
         speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
-                                            verified_width, step_ms);
-      } else {
+                                            verified_rows - 1U, step_ms);
+      } else if (track_adaptive_verify && uniform_drafted) {
         speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
                                         verified_width, step_ms);
       }
@@ -3848,6 +3905,10 @@ void Llm::PersistRuntimeTuning() {
     auto verify_costs = speculative_->verify_width().ExportCosts();
     if (!verify_costs.empty()) {
       tuning_tracker_.SetVerifyWidthCosts(std::move(verify_costs));
+    }
+    auto bucket_costs = speculative_->verify_buckets().ExportCosts();
+    if (!bucket_costs.empty()) {
+      tuning_tracker_.SetVerifyBucketCosts(std::move(bucket_costs));
     }
   }
   if (!tuning_tracker_.dirty()) return;

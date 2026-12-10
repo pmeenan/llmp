@@ -232,6 +232,14 @@ std::optional<std::uint64_t> PerCpuListPages(std::string_view zoneinfo) {
   return pages;
 }
 
+std::optional<std::uint64_t> TotalMemoryBytes() {
+  const auto meminfo = ReadSmallFile("/proc/meminfo");
+  if (!meminfo) {
+    return std::nullopt;
+  }
+  return MeminfoBytes(*meminfo, "MemTotal");
+}
+
 std::optional<std::uint64_t> AvailableMemoryBytes() {
   const auto meminfo = ReadSmallFile("/proc/meminfo");
   if (!meminfo) {

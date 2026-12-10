@@ -39,6 +39,10 @@ std::optional<std::uint64_t> MeminfoBytes(std::string_view meminfo, std::string_
 // pagesets' `count:` in /proc/zoneinfo text), or none if it lists none.
 std::optional<std::uint64_t> PerCpuListPages(std::string_view zoneinfo);
 
+// The total physical memory reported by the host in bytes (Linux: MemTotal
+// from /proc/meminfo). Unknown if the system does not say.
+std::optional<std::uint64_t> TotalMemoryBytes();
+
 // The memory this host could give a new allocation without swapping, in
 // bytes, now (Linux: MemAvailable plus the free pages its per-CPU lists
 // hold, which MemAvailable does not count (RE-024): after tens of GB were

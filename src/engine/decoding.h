@@ -398,6 +398,7 @@ struct DecodeOutcome {
   std::vector<DraftRun> drafts{};
   std::vector<std::int32_t> proposed{};  // what the verify checked after its anchor
   std::uint32_t kept = 0;                // positions committed
+  std::uint32_t verified_rows = 0;       // target rows executed (including any padding)
   // A verify not cut short (the speed policy's full verify, execution/
   // adaptive_wave_mode.h): every drafter proposed the whole depth it was
   // given after a wave's shared cap, none was cut at the context's end or
@@ -503,9 +504,14 @@ class DecodingOrchestrator {
   void SeedAdaptivePrior(const AdaptiveDraftPrior& prior,
                          const std::optional<AdaptiveDraftPrior>& history_prior = std::nullopt);
   const execution::VerifyWidthSelector& verify_width() const { return verify_width_; }
+  const execution::VerifyBucketCosts& verify_buckets() const { return verify_buckets_; }
   void SeedVerifyCosts(
       std::span<const execution::VerifyWidthSelector::PersistedCostCell> cells) noexcept {
     verify_width_.SeedCosts(cells);
+  }
+  void SeedVerifyBucketCosts(
+      std::span<const execution::VerifyBucketCosts::PersistedCell> cells) noexcept {
+    verify_buckets_.SeedCosts(cells);
   }
   void ObserveVerifyCost(std::uint32_t wave_width, std::uint32_t max_past_positions,
                          std::uint32_t verify_width, double duration_ms);
@@ -535,7 +541,9 @@ class DecodingOrchestrator {
   std::vector<execution::DraftSchedule> adaptive_;  // by slot, then drafter
   std::vector<AdaptiveDraftController> ema_draft_;    // by slot, then drafter
   std::vector<AdaptiveDraftController> ema_history_;  // by slot
+  std::vector<execution::AcceptanceProfile> history_profile_;  // by slot (unserialized)
   execution::VerifyWidthSelector verify_width_;
+  execution::VerifyBucketCosts verify_buckets_;
   std::vector<DrafterChoice> choice_;  // by slot
 };
 

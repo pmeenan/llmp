@@ -737,4 +737,90 @@ TEST(VerifyWidthSelectorTest, DirectPlainProbeRunsDespiteDerivedPlainOnLowAccept
   }
 }
 
+TEST(VerifyBucketCostsTest, BucketIndexMonotoneInterpolationAndExtrapolation) {
+  using llmp::execution::VerifyBucketCosts;
+  EXPECT_EQ(VerifyBucketCosts::BucketIndex(0U), 0U);
+  EXPECT_EQ(VerifyBucketCosts::BucketIndex(1U), 1U);
+  EXPECT_EQ(VerifyBucketCosts::BucketIndex(2U), 2U);
+  EXPECT_EQ(VerifyBucketCosts::BucketIndex(3U), 2U);
+  EXPECT_EQ(VerifyBucketCosts::BucketIndex(4U), 3U);
+  EXPECT_EQ(VerifyBucketCosts::BucketIndex(7U), 3U);
+  EXPECT_EQ(VerifyBucketCosts::BucketIndex(8U), 4U);
+  EXPECT_EQ(VerifyBucketCosts::BucketIndex(15U), 4U);
+
+  VerifyBucketCosts costs;
+  // Empty cell: analytical prior 1.0 + 0.025 * C * (rows - 1).
+  EXPECT_NEAR(costs.EstimateMs(1U, 0U, 0U), 1.0, 1e-6);
+  EXPECT_NEAR(costs.EstimateMs(1U, 0U, 2U), 1.0 + (0.025 * 3.0), 1e-6);
+  EXPECT_NEAR(costs.EstimateMs(4U, 0U, 4U), 1.0 + (0.025 * 4.0 * 15.0), 1e-6);
+  // Empty cell with linear fallback.
+  EXPECT_NEAR(costs.EstimateMs(1U, 0U, 3U, 10.0, 2.0), 10.0 + (2.0 * 7.0), 1e-6);
+
+  // Single observation at bucket 2 (rows = 4): extrapolates up and down via wave-scaled prior.
+  costs.Observe(1U, 0U, 3U, 100.0);
+  EXPECT_NEAR(costs.EstimateMs(1U, 0U, 2U), 100.0, 1e-6);
+  EXPECT_NEAR(costs.EstimateMs(1U, 0U, 3U), 100.0 * (1.0 + (0.025 * 4.0)), 1e-6);
+  EXPECT_NEAR(costs.EstimateMs(1U, 0U, 0U), 100.0 / (1.0 + (0.025 * 3.0)), 1e-6);
+
+  // Nearest-band fallback when band 1 is empty at same C.
+  EXPECT_NEAR(costs.EstimateMs(1U, 1U, 2U), 100.0, 1e-6);
+
+  // Observe bucket 0 (rows = 1) at 55.0 ms:
+  // - bucket 1 (rows = 2) is bracketed between rows=1 (55) and rows=4 (100): 55 + (1/3)*45 = 70.
+  // - bucket 3 (rows = 8) extrapolates above hi=2 using measured slope (45 / 3 = 15 ms/row):
+  //   100 + 15 * 4 = 160.
+  costs.Observe(1U, 0U, 0U, 55.0);
+  EXPECT_NEAR(costs.EstimateMs(1U, 0U, 1U), 70.0, 1e-6);
+  EXPECT_NEAR(costs.EstimateMs(1U, 0U, 3U), 160.0, 1e-6);
+
+  // Monotone floor: if bucket 3 is observed slightly below bucket 2 (e.g. 90 < 100),
+  // EstimateMs floors it to 0.98 * 100 = 98.0.
+  costs.Observe(1U, 0U, 7U, 90.0);
+  EXPECT_NEAR(costs.EstimateMs(1U, 0U, 3U), 98.0, 1e-6);
+}
+
+TEST(VerifyBucketCostsTest, ExportSeedAndProbeBackoff) {
+  using llmp::execution::VerifyBucketCosts;
+  VerifyBucketCosts src;
+  src.Observe(1U, 0U, 0U, 30.0);
+  src.Observe(1U, 0U, 3U, 126.0);
+  src.Observe(1U, 0U, 7U, 252.0);
+  src.Observe(1U, 0U, 15U, 483.0);
+
+  const auto exported = src.ExportCosts();
+  ASSERT_EQ(exported.size(), 1U);
+  EXPECT_EQ(exported[0].wave_width, 1U);
+  EXPECT_EQ(exported[0].context_band, 0U);
+  EXPECT_EQ(exported[0].observed_mask, static_cast<std::uint8_t>((1U << 0U) | (1U << 2U) |
+                                                                 (1U << 3U) | (1U << 4U)));
+
+  VerifyBucketCosts dst;
+  dst.SeedCosts(exported);
+  EXPECT_EQ(dst.Count(1U, 0U, 2U), VerifyBucketCosts::kSeededCount);
+  EXPECT_NEAR(dst.EstimateMs(1U, 0U, 2U), 126.0, 1e-6);
+  EXPECT_NEAR(dst.EstimateMs(1U, 0U, 3U), 252.0, 1e-6);
+  EXPECT_NEAR(dst.EstimateMs(1U, 0U, 4U), 483.0, 1e-6);
+
+  // Exponential probe backoff: 1 -> 16 -> 64 -> 256.
+  EXPECT_TRUE(dst.ShouldProbe(2U, 0U, 3U));
+  dst.RecordProbe(2U, 0U, 3U, /*won=*/false);
+  EXPECT_FALSE(dst.ShouldProbe(2U, 0U, 3U));
+  for (int i = 0; i < 15; ++i) dst.TickStep(2U, 0U);
+  EXPECT_FALSE(dst.ShouldProbe(2U, 0U, 3U));
+  dst.TickStep(2U, 0U);
+  EXPECT_TRUE(dst.ShouldProbe(2U, 0U, 3U));
+
+  dst.RecordProbe(2U, 0U, 3U, /*won=*/false);
+  for (int i = 0; i < 63; ++i) dst.TickStep(2U, 0U);
+  EXPECT_FALSE(dst.ShouldProbe(2U, 0U, 3U));
+  dst.TickStep(2U, 0U);
+  EXPECT_TRUE(dst.ShouldProbe(2U, 0U, 3U));
+
+  dst.RecordProbe(2U, 0U, 3U, /*won=*/false);
+  for (int i = 0; i < 255; ++i) dst.TickStep(2U, 0U);
+  EXPECT_FALSE(dst.ShouldProbe(2U, 0U, 3U));
+  dst.TickStep(2U, 0U);
+  EXPECT_TRUE(dst.ShouldProbe(2U, 0U, 3U));
+}
+
 }  // namespace
