@@ -109,10 +109,18 @@ std::uint64_t HistoryIndex::BytesFor(std::size_t tokens) {
   return std::uint64_t{CapacityFor(tokens)} * 2U * kNs * sizeof(std::uint32_t);
 }
 
+std::uint64_t HistoryIndex::allocated_bytes() const noexcept {
+  std::uint64_t total = 0;
+  for (std::size_t n = 0; n < kNs; ++n) {
+    total += std::uint64_t{head_[n].capacity() + prev_[n].capacity()} * sizeof(std::uint32_t);
+  }
+  return total;
+}
+
 void HistoryIndex::Reset() {
   for (std::size_t n = 0; n < kNs; ++n) {
-    head_[n] = {};
-    prev_[n] = {};
+    std::vector<std::uint32_t>().swap(head_[n]);
+    std::vector<std::uint32_t>().swap(prev_[n]);
   }
   capacity_ = 0;
   size_ = 0;

@@ -1917,8 +1917,6 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   // budget), probe ONE high-accuracy prefix K_pre = 3 (`match_len >= 8`) and
   // splice only when it reaches the canonical 15-draft (16-row) bucket.
   if (hybrid_history && !wave_preempted && policy_.history_propose_match) {
-    const bool all_point_mass =
-        std::ranges::all_of(mode_.drafters, [](const DrafterSpec& d) { return d.point_mass; });
     double fb_plain = 0.0;
     double fb_c1 = 0.0;
     double t_drafter = 0.25 * verify_buckets_.EstimateMs(wave_c, wave_band, 0U);
@@ -2039,7 +2037,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       }
       constexpr std::size_t kPrefix = 3U;
       constexpr std::size_t kRollbackTargetTotal = 15U;
-      if (!chained_applied && u.proposed.size() >= 4U && (w.sample.empty() || all_point_mass) &&
+      if (!chained_applied && u.proposed.size() >= 4U && w.greedy && w.sample.empty() &&
           verify_budget >= kRollbackTargetTotal && verify_budget > u.proposed.size()) {
         const std::size_t orig_k = u.proposed.size();
         const std::uint32_t prefix_remaining =

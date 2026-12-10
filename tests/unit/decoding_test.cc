@@ -5056,6 +5056,67 @@ TEST_F(DenseVerifyDecodingTest, PrefixRollbackTailSpliceRecoversWideBlockDrafter
   EXPECT_EQ(rep.outcomes[0].kept, 16U);
 }
 
+TEST_F(DenseVerifyDecodingTest, PrefixRollbackTailSpliceSkippedForHostSampledWave) {
+  auto block = Block(7);
+  block.anchor_row = true;
+  block.point_mass = true;
+  block.draft_before_limit = true;
+
+  std::size_t trimmed_to = 0U;
+  bool rollback_probed = false;
+  auto policy = Policy();
+  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+                      std::span<const float>)
+      -> std::expected<std::vector<std::int32_t>, std::string> {
+    std::vector<std::int32_t> out;
+    out.reserve(want);
+    for (std::uint32_t i = 0; i < want; ++i) {
+      out.push_back(i < 3U ? (100 + static_cast<std::int32_t>(i)) : 999);
+    }
+    return out;
+  };
+  policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t, std::size_t) -> en::HistoryProposal {
+    if (drafted.size() == 3U) {
+      rollback_probed = true;
+      return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(12U, want), 200),
+              .match_len = 8U,
+              .source = llmp::execution::ProposalSource::kHistoryCopy};
+    }
+    return {};
+  };
+  policy.trim_drafts = [&](std::uint32_t, std::size_t keep) { trimmed_to = keep; };
+  policy.judge = [](std::uint32_t, std::span<const std::int32_t> verified,
+                    std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    en::Verdict v;
+    v.keep = static_cast<std::uint32_t>(verified.size());
+    for (std::size_t r = 1; r < verified.size(); ++r) v.tokens.push_back(verified[r]);
+    v.tokens.push_back(250);
+    return v;
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .history_depth = 15,
+                 .adaptive_history = false},
+                std::move(policy));
+  const std::array<std::uint32_t, 1> prompts{32};
+  Prefill(prompts, &o);
+
+  // Host-sampled wave (!greedy && sample.empty()) must never condition tail
+  // replacement on whether the drafted tail matched history.
+  const std::array<en::DecodeWork, 1> work{
+      en::DecodeWork{.slot = 0, .history = history_[0], .left = 200, .greedy = false}};
+  const auto rep = o.Step(work);
+  ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
+  EXPECT_FALSE(rollback_probed);
+  EXPECT_EQ(trimmed_to, 0U);
+  EXPECT_EQ(rep.outcomes[0].proposed.size(), 7U);
+  EXPECT_EQ(rep.outcomes[0].history_chained, 0U);
+  EXPECT_EQ(rep.outcomes[0].proposed[3], 999);
+}
+
 TEST_F(DenseVerifyDecodingTest, MoeStepUpGateClampsMediumMatchesAndAllowsHighConfidence) {
   std::size_t avail = 9U;
   std::size_t match_len = 12U;
@@ -5409,9 +5470,13 @@ TEST_F(DenseVerifyDecodingTest, BlockDrafterPreemptRequiresMatchLen8AndStep1Prof
   o.ObserveVerifyOnlyCost(1U, 32U, 7U, 12.0);  // plain_ms = 5.0
 
   // kBlock requires match_len >= 8 on own-history preemption (7 is rejected).
+  // Use greedy=true so the greedy-only prefix-rollback probe is also exercised.
   match_len = 7U;
-  const auto r7 = Unit(o, {0});
+  const std::array<en::DecodeWork, 1> greedy_r7{
+      en::DecodeWork{.slot = 0, .history = history_[0], .left = kAll, .greedy = true}};
+  const auto r7 = o.Step(greedy_r7);
   ASSERT_FALSE(r7.outcomes[0].refusal);
+  for (const std::int32_t tok : r7.outcomes[0].tokens) history_[0].push_back(tok);
   EXPECT_FALSE(r7.outcomes[0].history_proposed);
   EXPECT_EQ(seen_preempt_min_own, 8U);
   EXPECT_EQ(seen_preempt_min_cross, 8U);

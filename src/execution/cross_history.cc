@@ -495,7 +495,8 @@ CrossHistoryPoolConfig CrossHistoryPool::ConfigForHostBytes(std::uint64_t total_
   };
 }
 
-CrossHistoryPool::CrossHistoryPool(CrossHistoryPoolConfig config) : config_(config) {
+CrossHistoryPool::CrossHistoryPool(CrossHistoryPoolConfig config)
+    : config_(config), effective_max_total_bytes_(config.max_total_bytes) {
   config_.ring_capacity = CrossHistoryRing::NormalizedCapacity(config_.ring_capacity);
   config_.max_ring_capacity =
       std::max(config_.ring_capacity, CrossHistoryRing::NormalizedCapacity(config_.max_ring_capacity));
@@ -512,11 +513,11 @@ std::shared_ptr<CrossHistoryRing> CrossHistoryPool::GetOrCreate(const CrossHisto
   }
 
   const std::uint64_t ring_bytes = CrossHistoryRing::BytesFor(config_.ring_capacity);
-  if (ring_bytes > config_.max_total_bytes) {
+  if (ring_bytes > effective_max_total_bytes_) {
     return nullptr;
   }
 
-  while (total_bytes_ + ring_bytes > config_.max_total_bytes && !lru_.empty()) {
+  while (total_bytes_ + ring_bytes > effective_max_total_bytes_ && !lru_.empty()) {
     const auto& victim = lru_.back();
     total_bytes_ -= victim.base_bytes;
     index_.erase(victim.key);
@@ -557,7 +558,7 @@ void CrossHistoryPool::MaybeGrowRing(const CrossHistoryKey& key,
     const std::uint64_t cur_bytes = it->second->base_bytes;
     if (next_bytes <= cur_bytes) return;
     const std::uint64_t delta = next_bytes - cur_bytes;
-    if (total_bytes_ + delta > config_.max_total_bytes) return;
+    if (total_bytes_ + delta > effective_max_total_bytes_) return;
     it->second->base_bytes = next_bytes;
     total_bytes_ += delta;
   }
@@ -606,38 +607,42 @@ std::uint64_t CrossHistoryPool::ShrinkOrEvictTo(std::uint64_t target_bytes) {
   std::uint64_t freed = 0;
   // Pass 1: opportunistically shrink any grown rings back down to base
   // `ring_capacity` from LRU back to front before evicting whole rings.
+  // Skip Pass 1 when `target_bytes < base_ring_bytes` (e.g. emergency trim
+  // to 0) so we evict directly in Pass 2 without allocating temporary memory.
   const std::uint64_t base_ring_bytes = CrossHistoryRing::BytesFor(config_.ring_capacity);
-  while (true) {
-    std::shared_ptr<CrossHistoryRing> to_shrink;
-    CrossHistoryKey shrink_key;
-    {
-      std::lock_guard lock(mu_);
-      if (total_bytes_ <= target_bytes) break;
-      for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
-        if (it->ring->capacity() > config_.ring_capacity || it->base_bytes > base_ring_bytes) {
-          to_shrink = it->ring;
-          shrink_key = it->key;
-          break;
+  if (target_bytes >= base_ring_bytes) {
+    while (true) {
+      std::shared_ptr<CrossHistoryRing> to_shrink;
+      CrossHistoryKey shrink_key;
+      {
+        std::lock_guard lock(mu_);
+        if (total_bytes_ <= target_bytes) break;
+        for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
+          if (it->ring->capacity() > config_.ring_capacity || it->base_bytes > base_ring_bytes) {
+            to_shrink = it->ring;
+            shrink_key = it->key;
+            break;
+          }
         }
       }
-    }
-    if (!to_shrink) break;
-    const bool shrunk = to_shrink->ShrinkCapacity(config_.ring_capacity);
-    const std::uint64_t new_bytes = CrossHistoryRing::BytesFor(to_shrink->capacity());
-    bool updated = false;
-    {
-      std::lock_guard lock(mu_);
-      if (auto it = index_.find(shrink_key); it != index_.end() && it->second->ring == to_shrink &&
-                                             it->second->base_bytes != new_bytes) {
-        if (it->second->base_bytes > new_bytes) {
-          freed += it->second->base_bytes - new_bytes;
+      if (!to_shrink) break;
+      const bool shrunk = to_shrink->ShrinkCapacity(config_.ring_capacity);
+      const std::uint64_t new_bytes = CrossHistoryRing::BytesFor(to_shrink->capacity());
+      bool updated = false;
+      {
+        std::lock_guard lock(mu_);
+        if (auto it = index_.find(shrink_key); it != index_.end() && it->second->ring == to_shrink &&
+                                               it->second->base_bytes != new_bytes) {
+          if (it->second->base_bytes > new_bytes) {
+            freed += it->second->base_bytes - new_bytes;
+          }
+          total_bytes_ = (total_bytes_ - it->second->base_bytes) + new_bytes;
+          it->second->base_bytes = new_bytes;
+          updated = true;
         }
-        total_bytes_ = (total_bytes_ - it->second->base_bytes) + new_bytes;
-        it->second->base_bytes = new_bytes;
-        updated = true;
       }
+      if (!shrunk && !updated) break;
     }
-    if (!shrunk && !updated) break;
   }
   // Pass 2: evict LRU rings until retained bytes <= target_bytes.
   std::lock_guard lock(mu_);
@@ -655,6 +660,10 @@ std::uint64_t CrossHistoryPool::TrimToAvailableHostBytes(std::uint64_t avail_byt
   constexpr std::uint64_t k256MiB = std::uint64_t{256} << 20U;
   const std::uint64_t target =
       avail_bytes < k256MiB ? 0U : std::min(config_.max_total_bytes, avail_bytes / 8U);
+  {
+    std::lock_guard lock(mu_);
+    effective_max_total_bytes_ = target;
+  }
   return ShrinkOrEvictTo(target);
 }
 

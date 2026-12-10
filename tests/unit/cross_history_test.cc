@@ -450,4 +450,78 @@ TEST(CrossHistoryPool, ConfigForHostBytesScalesOpportunistically) {
   EXPECT_EQ(small.ring_capacity, std::size_t{1} << 18U);
 }
 
+TEST(CrossHistoryPool, ShrinkOrEvictToZeroSkipsShrinkAndEvictsGrownRingDirectly) {
+  constexpr std::size_t kInitCap = 64;
+  constexpr std::size_t kMaxCap = 256;
+  const std::uint64_t cap256_bytes = ex::CrossHistoryRing::BytesFor(kMaxCap);
+  ex::CrossHistoryPool pool(ex::CrossHistoryPoolConfig{
+      .max_total_bytes = cap256_bytes * 2U,
+      .ring_capacity = kInitCap,
+      .max_ring_capacity = kMaxCap,
+      .target_lookup_us = 50.0,
+  });
+
+  const ex::CrossHistoryKey key{"alice", "tok-emergency"};
+  auto ring = pool.GetOrCreate(key);
+  ASSERT_NE(ring, nullptr);
+  ASSERT_EQ(ring->capacity(), kInitCap);
+
+  // Trigger opportunistic growth from 64 -> 128.
+  for (int i = 0; i < 12; ++i) {
+    ring->ObserveLookup(5.0, true);
+  }
+  std::vector<std::int32_t> seg(70);
+  for (std::size_t i = 0; i < seg.size(); ++i) seg[i] = static_cast<std::int32_t>(100 + i);
+  pool.AppendSegment(key, /*conv_id=*/1U, seg);
+  ASSERT_EQ(ring->capacity(), 128U);
+  const std::uint64_t cap128_bytes = ex::CrossHistoryRing::BytesFor(128U);
+  ASSERT_EQ(pool.TotalBytes(), cap128_bytes);
+
+  // Emergency eviction to target_bytes == 0 (< base_ring_bytes) must skip Pass 1
+  // (no ShrinkCapacity rebuild at base capacity) and evict directly in Pass 2.
+  const std::uint64_t freed = pool.ShrinkOrEvictTo(0U);
+  EXPECT_EQ(freed, cap128_bytes);
+  EXPECT_EQ(pool.RingCount(), 0U);
+  EXPECT_EQ(pool.TotalBytes(), 0U);
+  // Our external handle proves ShrinkCapacity was never called on the grown ring.
+  EXPECT_EQ(ring->capacity(), 128U);
+}
+
+TEST(CrossHistoryPool, TrimToAvailableHostBytesEnforcesCeilingUntilRecovery) {
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+  constexpr std::size_t kCap = 256;
+  const std::uint64_t one_ring = ex::CrossHistoryRing::BytesFor(kCap);
+
+  ex::CrossHistoryPool pool(ex::CrossHistoryPoolConfig{
+      .max_total_bytes = 2 * one_ring,
+      .ring_capacity = kCap,
+  });
+
+  const ex::CrossHistoryKey key{"alice", "tok-pressure"};
+  const std::vector<std::int32_t> tokens = {10, 11, 12, 13, 14, 15, 20, 21};
+  pool.AppendSegment(key, /*conv_id=*/1U, tokens);
+  ASSERT_EQ(pool.RingCount(), 1U);
+  ASSERT_EQ(pool.TotalBytes(), one_ring);
+
+  // Low available host RAM (20 MiB < 256 MiB) trims pool to 0 and holds
+  // effective_max_total_bytes_ at 0 until memory recovers.
+  const std::uint64_t freed = pool.TrimToAvailableHostBytes(20 * kMiB);
+  EXPECT_EQ(freed, one_ring);
+  EXPECT_EQ(pool.RingCount(), 0U);
+  EXPECT_EQ(pool.TotalBytes(), 0U);
+
+  // Subsequent AppendSegment must allocate 0 bytes while under pressure.
+  pool.AppendSegment(key, /*conv_id=*/2U, tokens);
+  EXPECT_EQ(pool.RingCount(), 0U);
+  EXPECT_EQ(pool.TotalBytes(), 0U);
+  EXPECT_EQ(pool.Find(key), nullptr);
+
+  // Once available host RAM recovers (>= 256 MiB), normal allocation resumes.
+  EXPECT_EQ(pool.TrimToAvailableHostBytes(256 * kMiB), 0U);
+  pool.AppendSegment(key, /*conv_id=*/3U, tokens);
+  EXPECT_EQ(pool.RingCount(), 1U);
+  EXPECT_EQ(pool.TotalBytes(), one_ring);
+  EXPECT_NE(pool.Find(key), nullptr);
+}
+
 }  // namespace

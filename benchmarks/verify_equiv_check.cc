@@ -298,6 +298,12 @@ en::Status AccumulateRow(std::span<const float> single, std::span<const float> m
     const double lpb = static_cast<double>(single[j]) - lb;
     const double lpa = static_cast<double>(multi[j]) - la;
     const double p = std::exp(lpb);
+    if (std::isfinite(single[j]) && !std::isfinite(multi[j]) && p > 0.0) {
+      return std::unexpected(
+          std::format("verify dropped decode probability support at vocab index {} "
+                      "(decode={}, verify={}, p={:.3e})",
+                      j, single[j], multi[j], p));
+    }
     if (p > 0.0 && std::isfinite(lpa)) {
       kl += p * (lpb - lpa);
     }
@@ -308,6 +314,12 @@ en::Status AccumulateRow(std::span<const float> single, std::span<const float> m
   if (target_token && *target_token >= 0 &&
       static_cast<std::size_t>(*target_token) < single.size()) {
     const auto idx = static_cast<std::size_t>(*target_token);
+    if (std::isfinite(single[idx]) && !std::isfinite(multi[idx])) {
+      return std::unexpected(
+          std::format("verify dropped decode probability support at target token {} "
+                      "(decode={}, verify={})",
+                      idx, single[idx], multi[idx]));
+    }
     if (std::isfinite(single[idx]) && std::isfinite(multi[idx])) {
       const double lpb = static_cast<double>(single[idx]) - lb;
       const double lpa = static_cast<double>(multi[idx]) - la;

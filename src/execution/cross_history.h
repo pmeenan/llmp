@@ -245,6 +245,7 @@ class CrossHistoryPool {
   std::list<Entry> lru_;
   std::unordered_map<CrossHistoryKey, std::list<Entry>::iterator, KeyHash> index_;
   std::uint64_t total_bytes_ = 0;
+  std::uint64_t effective_max_total_bytes_ = 0;
 };
 
 }  // namespace llmp::execution

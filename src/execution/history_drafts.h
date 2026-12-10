@@ -98,6 +98,8 @@ class HistoryIndex {
   // The bytes the index holds once synced to `tokens` tokens.
   static std::uint64_t BytesFor(std::size_t tokens);
   std::uint64_t bytes() const { return BytesFor(capacity_); }
+  // Actual heap bytes currently backed by internal hash-chain vector capacities.
+  std::uint64_t allocated_bytes() const noexcept;
   // Indexed tokens.
   std::size_t size() const { return size_; }
   // Rebuilds performed (tests and diagnostics).

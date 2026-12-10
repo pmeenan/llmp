@@ -1518,7 +1518,24 @@ TEST(HistoryIndex, SyncExtendsAndRebuildsOnAShorterOrDivergingHistory) {
   index.Reset();
   EXPECT_EQ(index.size(), 0U);
   EXPECT_EQ(index.bytes(), 0U);
+  EXPECT_EQ(index.allocated_bytes(), 0U);
   EXPECT_TRUE(index.Propose({}, 2).empty());
+}
+
+TEST(HistoryIndex, ResetReleasesBackingVectorCapacity) {
+  std::vector<std::int32_t> history(2048);
+  for (std::size_t i = 0; i < history.size(); ++i) {
+    history[i] = static_cast<std::int32_t>(i + 1);
+  }
+  ex::HistoryIndex index;
+  index.Sync(history);
+  EXPECT_EQ(index.bytes(), ex::HistoryIndex::BytesFor(2048));
+  EXPECT_GE(index.allocated_bytes(), ex::HistoryIndex::BytesFor(2048));
+
+  index.Reset();
+  EXPECT_EQ(index.size(), 0U);
+  EXPECT_EQ(index.bytes(), 0U);
+  EXPECT_EQ(index.allocated_bytes(), 0U);
 }
 
 TEST(HistoryIndex, SuffixVerificationDisambiguatesEditedCodeCopy) {
