@@ -78,6 +78,34 @@ std::uint64_t StartupBudgetCap(std::uint64_t host_cap, bool unified,
                                std::uint64_t device_reserve = kDeviceUncountedMargin,
                                std::uint64_t extent = std::uint64_t{2} << 20U);
 
+// Device-memory residency budget and fixed occupancy for startup sizing
+// decisions (PLE/Engram row-table auto-paging, adaptive prefill_chunk
+// headroom). On unified memory, host and device share one domain so catalog
+// occupancy (including host startup loans) shares the same budget. On a
+// discrete GPU during pre-Start setup (`node_budget == 0`), the residency
+// budget is bounded by free discrete VRAM less `device_reserve` (already net
+// of any live VRAM allocations), while pre-Start catalog occupancy holds
+// host-RAM parser/staging loans and does not consume VRAM.
+struct ResidencyBudget {
+  std::uint64_t budget = 0;
+  std::uint64_t fixed_bytes = 0;
+};
+
+struct ResidencyBudgetInputs {
+  std::uint64_t node_budget = 0;
+  std::uint64_t host_startup_cap = 0;
+  std::uint64_t device_startup_cap = 0;
+  std::uint64_t fixed_catalog_bytes = 0;
+  std::optional<std::uint64_t> host_available = std::nullopt;
+  std::uint64_t host_reserve = 0;
+  bool unified = true;
+  std::optional<std::uint64_t> device_free = std::nullopt;
+  std::uint64_t device_reserve = kDeviceUncountedMargin;
+  std::uint64_t extent = std::uint64_t{2} << 20U;
+};
+
+ResidencyBudget ResolveStartupResidencyBudget(const ResidencyBudgetInputs& inputs);
+
 }  // namespace llmp::runtime
 
 #endif  // LLMP_RUNTIME_MEMORY_POLICY_H_

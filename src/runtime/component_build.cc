@@ -1225,22 +1225,24 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
       if (candidate_chunk > wanted_chunk) {
         const std::uint64_t fixed_bytes =
             node.catalog().OccupancyOf(node.domain()).Total().value();
-        std::uint64_t avail_budget = node.budget().value();
-        if (avail_budget == 0) {
-          if (options.automatic_startup_cap != 0) {
-            avail_budget = options.automatic_startup_cap;
-          } else if (const auto avail = platform::AvailableMemoryBytes(); avail && *avail > 0) {
-            const std::uint64_t gross = AddSat(fixed_bytes, *avail);
-            avail_budget = gross > kUncountedMargin ? gross - kUncountedMargin : 0;
-            if (const auto facts = providers::QueryDeviceFacts(node.device_ordinal());
-                facts && !facts->unified) {
-              if (const auto info = providers::QueryDeviceMemory(); info) {
-                avail_budget = StartupBudgetCap(avail_budget, /*unified=*/false, info->free,
-                                                kDeviceUncountedMargin, kExtent);
-              }
-            }
-          }
+        const auto facts = providers::QueryDeviceFacts(node.device_ordinal());
+        const bool unified = !facts || facts->unified;
+        std::optional<std::uint64_t> device_free;
+        if (!unified && node.budget().value() == 0 && options.automatic_device_budget_cap == 0) {
+          if (const auto info = providers::QueryDeviceMemory(); info) device_free = info->free;
         }
+        const auto resolved_budget = ResolveStartupResidencyBudget(
+            {.node_budget = node.budget().value(),
+             .host_startup_cap = options.automatic_startup_cap,
+             .device_startup_cap = options.automatic_device_budget_cap,
+             .fixed_catalog_bytes = fixed_bytes,
+             .host_available = platform::AvailableMemoryBytes(),
+             .host_reserve = kUncountedMargin,
+             .unified = unified,
+             .device_free = device_free,
+             .device_reserve = kDeviceUncountedMargin,
+             .extent = kExtent});
+        const std::uint64_t avail_budget = resolved_budget.budget;
         const auto sum_art_bytes = [](const ja::Artifact& art) -> std::uint64_t {
           std::uint64_t bytes = 0;
           for (const auto& res : art.resources()) bytes = AddSat(bytes, res.bytes.value());
@@ -1250,7 +1252,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
           }
           return bytes;
         };
-        std::uint64_t committed = AddSat(fixed_bytes, sum_art_bytes(*artifact));
+        std::uint64_t committed = AddSat(resolved_budget.fixed_bytes, sum_art_bytes(*artifact));
         if (drafter) committed = AddSat(committed, sum_art_bytes(*drafter));
         const std::uint32_t est_slots = std::clamp<std::uint32_t>(
             settings.max_slots.value, 1, static_cast<std::uint32_t>(Llm::kMaxBranches));
@@ -1520,26 +1522,26 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     // unknown, never falling back to VRAM `row_table_budget`).
     const std::optional<std::uint64_t> row_table_host_budget =
         (avail && *avail > kUncountedMargin) ? (*avail - kUncountedMargin) : std::uint64_t{0};
-    std::uint64_t resident_budget = node.budget().value();
-    if (resident_budget == 0) {
-      if (options.automatic_startup_cap != 0) {
-        resident_budget = options.automatic_startup_cap;
-      } else if (avail && *avail > 0) {
-        // AvailableMemoryBytes() is measured AFTER fixed_catalog_bytes is
-        // already allocated; Server::Start computes budget_ = fixed_ +
-        // (available - kUncountedMargin - ...), so add fixed_catalog_bytes
-        // back before subtracting kUncountedMargin to avoid double-counting.
-        const std::uint64_t gross = AddSat(fixed_catalog_bytes, *avail);
-        resident_budget = gross > kUncountedMargin ? gross - kUncountedMargin : 0;
-        if (const auto facts = providers::QueryDeviceFacts(node.device_ordinal());
-            facts && !facts->unified) {
-          if (const auto info = providers::QueryDeviceMemory(); info) {
-            resident_budget = StartupBudgetCap(resident_budget, /*unified=*/false, info->free,
-                                               kDeviceUncountedMargin, kExtent);
-          }
-        }
+    const auto placement_facts = providers::QueryDeviceFacts(node.device_ordinal());
+    const bool placement_unified = !placement_facts || placement_facts->unified;
+    std::optional<std::uint64_t> placement_device_free;
+    if (!placement_unified && node.budget().value() == 0 &&
+        options.automatic_device_budget_cap == 0) {
+      if (const auto info = providers::QueryDeviceMemory(); info) {
+        placement_device_free = info->free;
       }
     }
+    const auto residency = ResolveStartupResidencyBudget(
+        {.node_budget = node.budget().value(),
+         .host_startup_cap = options.automatic_startup_cap,
+         .device_startup_cap = options.automatic_device_budget_cap,
+         .fixed_catalog_bytes = fixed_catalog_bytes,
+         .host_available = avail,
+         .host_reserve = kUncountedMargin,
+         .unified = placement_unified,
+         .device_free = placement_device_free,
+         .device_reserve = kDeviceUncountedMargin,
+         .extent = kExtent});
     std::uint64_t total_state_bytes = 0;
     for (const auto& layout : hold->layouts) {
       std::uint64_t stage_bytes = 0;
@@ -1552,7 +1554,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     auto placed = PrepareComponentPlacement(*hold, *artifact, drafter ? &*drafter : nullptr,
                                             *stored_bindings, setup,
                                             serving_policy->indexed_masks(), total_state_bytes,
-                                            fixed_catalog_bytes, resident_budget);
+                                            residency.fixed_bytes, residency.budget);
     if (!placed) return Error(placed.error());
     auto placements = std::move(placed->slabs);
     const auto logit_width = placed->logit_width;
@@ -1759,7 +1761,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                                          .logit_width = logit_width,
                                          .verify_rows = verify_rows,
                                          .branch_depth = (mtp && depth >= 3 && depth <= 7) ? depth : 0,
-                                         .row_table_budget = resident_budget,
+                                         .row_table_budget = residency.budget,
                                          .row_table_host_budget = row_table_host_budget,
                                          .target_artifact = artifact});
     if (!parts) return parts;

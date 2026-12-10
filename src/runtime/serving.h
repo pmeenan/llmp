@@ -2936,6 +2936,7 @@ class Server {
   StartupReaderLoan startup_reader_;
   std::uint64_t startup_parser_loan_ = 0;
   std::uint64_t startup_cap_ = 0;
+  std::uint64_t device_startup_cap_ = 0;
   std::FILE* log_;
   MemorySampler memory_;
   ResidentTimes times_;

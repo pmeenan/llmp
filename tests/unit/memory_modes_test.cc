@@ -31,6 +31,7 @@
 #include "providers/device_runtime.h"
 #include "providers/fake/fake_device_memory.h"
 #include "providers/fake/fake_device_runtime.h"
+#include "runtime/memory_guard.h"
 #include "runtime/memory_policy.h"
 #include "runtime/pressure_trim.h"
 #include "scheduler/services.h"
@@ -1604,6 +1605,151 @@ TEST(MemoryPolicy, StartupBudgetCapUsesDiscreteVramAndPreservesUnifiedHostCap) {
 
   // Free VRAM at or below kDeviceUncountedMargin yields 0.
   EXPECT_EQ(rt::StartupBudgetCap(kHostCap, /*unified=*/false, rt::kDeviceUncountedMargin), 0U);
+}
+
+TEST(MemoryPolicy, ResolveStartupResidencyBudgetSeparatesDiscreteVramFromHostStartupLoan) {
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  // 12 GiB discrete GPU (e.g. RTX 3080 Ti) with 11.37 GiB free VRAM and 32 GiB host RAM.
+  constexpr std::uint64_t kHostCap = (24ULL * kGiB) + (604ULL << 20U);
+  constexpr std::uint64_t kDiscreteFree = (11ULL * kGiB) + (379ULL << 20U);
+  const auto bootstrap = rt::StartupBootstrapBytes(1);
+  ASSERT_TRUE(bootstrap.has_value());
+  const std::uint64_t device_cap =
+      rt::StartupBudgetCap(kHostCap, /*unified=*/false, kDiscreteFree);
+  ASSERT_GT(device_cap, 10ULL * kGiB);
+  ASSERT_LT(device_cap, 11ULL * kGiB);
+
+  // Pre-Start discrete GPU: residency budget is net discrete VRAM and does NOT
+  // charge the host-RAM startup parser loan (`fixed_catalog_bytes`) against VRAM.
+  const auto discrete = rt::ResolveStartupResidencyBudget({
+      .node_budget = 0,
+      .host_startup_cap = kHostCap,
+      .device_startup_cap = device_cap,
+      .fixed_catalog_bytes = *bootstrap,
+      .unified = false,
+      .device_free = kDiscreteFree,
+  });
+  EXPECT_EQ(discrete.budget, device_cap);
+  EXPECT_EQ(discrete.fixed_bytes, 0U);
+
+  // Small 0.8 GiB model fits resident in discrete VRAM; oversized 12 GiB model does not.
+  EXPECT_TRUE(llmp::engine::RowTableFitsResident(800ULL << 20U, 256ULL << 20U, discrete.budget,
+                                                 discrete.fixed_bytes + (512ULL << 20U)));
+  EXPECT_FALSE(llmp::engine::RowTableFitsResident(12ULL * kGiB, 256ULL << 20U, discrete.budget,
+                                                  discrete.fixed_bytes + (512ULL << 20U)));
+
+  // Fallback when device_startup_cap is 0 on a discrete GPU still caps to VRAM
+  // and excludes host-RAM fixed_catalog_bytes.
+  const auto discrete_fallback = rt::ResolveStartupResidencyBudget({
+      .node_budget = 0,
+      .host_startup_cap = kHostCap,
+      .device_startup_cap = 0,
+      .fixed_catalog_bytes = *bootstrap,
+      .unified = false,
+      .device_free = kDiscreteFree,
+  });
+  EXPECT_EQ(discrete_fallback.budget, device_cap);
+  EXPECT_EQ(discrete_fallback.fixed_bytes, 0U);
+
+  // Unified memory (e.g. GB10 Spark): keeps host cap and fixed catalog occupancy,
+  // even if a caller passes a nonzero device_startup_cap.
+  const auto unified = rt::ResolveStartupResidencyBudget({
+      .node_budget = 0,
+      .host_startup_cap = 112ULL * kGiB,
+      .device_startup_cap = device_cap,
+      .fixed_catalog_bytes = *bootstrap,
+      .unified = true,
+      .device_free = kDiscreteFree,
+  });
+  EXPECT_EQ(unified.budget, 112ULL * kGiB);
+  EXPECT_EQ(unified.fixed_bytes, *bootstrap);
+
+  // Post-Start node (`node_budget != 0`): preserves node budget and fixed occupancy.
+  const auto post_start = rt::ResolveStartupResidencyBudget({
+      .node_budget = 10ULL * kGiB,
+      .host_startup_cap = kHostCap,
+      .device_startup_cap = device_cap,
+      .fixed_catalog_bytes = 64ULL << 20U,
+      .unified = false,
+      .device_free = kDiscreteFree,
+  });
+  EXPECT_EQ(post_start.budget, 10ULL * kGiB);
+  EXPECT_EQ(post_start.fixed_bytes, 64ULL << 20U);
+}
+
+TEST(MemoryPolicy, TwelveGiBDiscreteGpuFundsConstructionMetadataAndRefusesOversizedModel) {
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  constexpr std::uint64_t kHostAvailable = 30ULL * kGiB;
+  constexpr std::uint64_t kDiscreteFree = (11ULL * kGiB) + (379ULL << 20U);  // ~11.37 GiB
+  pr::fake::ConfigureFakeDevice(
+      {.capacity = Bytes(12ULL * kGiB), .unified = false, .free = Bytes(kDiscreteFree)});
+  struct Restore {
+    ~Restore() { pr::fake::ConfigureFakeDevice({}); }
+  } restore;
+
+  en::PagedNode node(en::NodeSettings{.compute_streams = 1, .slots = 1, .slot_bytes = kExtent});
+  ASSERT_TRUE(node.Open());
+  const std::uint64_t host_cap = rt::MeasuredStartupCeiling(kHostAvailable);
+  ASSERT_GT(host_cap, 20ULL * kGiB);
+  const auto info = pr::QueryDeviceMemory();
+  ASSERT_TRUE(info.has_value());
+  const std::uint64_t device_cap =
+      rt::StartupBudgetCap(host_cap, /*unified=*/false, info->free, rt::kDeviceUncountedMargin,
+                           kExtent);
+  ASSERT_GT(device_cap, 10ULL * kGiB);
+  ASSERT_LT(device_cap, 11ULL * kGiB);
+
+  // Admit the real host-RAM startup parser loan into the domain, matching Server::Start.
+  const auto bootstrap = rt::StartupBootstrapBytes(1);
+  ASSERT_TRUE(bootstrap.has_value());
+  auto loan = node.catalog().AddExtent({.domain = node.domain(),
+                                        .memory_class = llmp::catalog::MemoryClass::kRuntime,
+                                        .recovery = llmp::catalog::Recovery::kPinned,
+                                        .size = Bytes(*bootstrap),
+                                        .content = {}},
+                                       /*resident=*/true);
+  ASSERT_TRUE(loan.has_value());
+
+  // Reproduces the 03b885a3 bug: capping host-RAM execution metadata by discrete
+  // VRAM (`device_cap` ~ 10.37 GiB) while the host parser loan (~9-10 GiB) is held
+  // refuses compiler + GGML construction inventory (1 GiB) on a 12 GiB discrete GPU.
+  const std::uint64_t initial = en::ExecutionMetadataAllowance::OverheadBytes() + 1;
+  const std::uint64_t construction_bytes = 1ULL * kGiB;
+  if (auto bad = en::ExecutionMetadataAllowance::AdmitWithin(
+          node.catalog(), node.domain(), initial, device_cap, kHostAvailable, rt::kUncountedMargin);
+      bad.has_value()) {
+    EXPECT_FALSE((*bad)
+                     ->ChargeOrGrow(node.catalog(), node.domain(), construction_bytes, device_cap,
+                                    kHostAvailable, rt::kUncountedMargin)
+                     .has_value());
+  }
+
+  // With host startup cap preserved separately from discrete VRAM residency cap,
+  // construction metadata funds cleanly on a 12 GiB discrete GPU.
+  auto good = en::ExecutionMetadataAllowance::AdmitWithin(
+      node.catalog(), node.domain(), initial, host_cap, kHostAvailable, rt::kUncountedMargin);
+  ASSERT_TRUE(good.has_value()) << good.error();
+  auto charged = (*good)->ChargeOrGrow(node.catalog(), node.domain(), construction_bytes, host_cap,
+                                       kHostAvailable, rt::kUncountedMargin);
+  EXPECT_TRUE(charged.has_value()) << (charged ? "" : charged.error());
+
+  // Retire the parser loan (matching Server::Start after Setup) and verify that
+  // discrete VRAM headroom still admits a small model (0.8 GiB) and refuses an
+  // oversized model (12 GiB) that genuinely exceeds discrete VRAM.
+  ASSERT_TRUE(node.catalog().ReleasePinned(*loan).has_value());
+  ASSERT_TRUE(node.catalog().RemoveExtent(*loan).has_value());
+  const std::uint64_t fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+  const auto headroom = rt::BudgetHeadroom({.host_available = kHostAvailable,
+                                            .host_reserve = rt::kUncountedMargin,
+                                            .device_free = info->free,
+                                            .device_reserve = rt::kDeviceUncountedMargin,
+                                            .extent = kExtent});
+  ASSERT_TRUE(headroom.has_value());
+  const std::uint64_t budget = fixed + *headroom;
+  EXPECT_GE(budget, fixed + (800ULL << 20U));  // 0.8 GiB model fits
+  EXPECT_LT(budget, fixed + (12ULL * kGiB));   // 12 GiB model is refused
+
+  EXPECT_TRUE(node.TearDown({}));
 }
 
 TEST(PressureTrimModes, ObserveAndHysteresisRecovery) {

@@ -63,9 +63,16 @@ struct ComponentBuildOptions {
   // target policy's mla_expanded_prefill options; no CLI/settings activation.
   std::optional<std::string> mla_prefill{};  // NOLINT(readability-redundant-member-init)
   // Nonzero only under the Server's admitted metadata bootstrap loan (its
-  // default automatic startup): the node's startup execution cap. Derive and
-  // pin this source's construction budget before graph construction.
+  // default automatic startup): the node's host-RAM startup execution cap.
+  // Derive and pin this source's construction budget before graph construction.
   std::uint64_t automatic_startup_cap = 0;
+  // On discrete GPUs under automatic startup, the net discrete-VRAM residency
+  // cap (free VRAM less kDeviceUncountedMargin, bounded by automatic_startup_cap).
+  // Kept separate from automatic_startup_cap so host-RAM parser/construction
+  // loans are bounded by host RAM while device residency decisions (PLE paging,
+  // adaptive prefill_chunk headroom) reflect discrete VRAM. Zero on unified
+  // devices or when unset.
+  std::uint64_t automatic_device_budget_cap = 0;
   // One driver-owned transient compiler payment across automatic aliases.
   // Sources retain this owner; per-alias source/spec/chat storage stays separate.
   std::shared_ptr<engine::SharedCompilerAllowance>

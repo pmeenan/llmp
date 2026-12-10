@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 #include "config/node_config.h"
@@ -54,6 +55,29 @@ std::uint64_t StartupBudgetCap(std::uint64_t host_cap, bool unified,
   const std::uint64_t device_cap =
       *device_free > device_reserve ? ((*device_free - device_reserve) / step) * step : 0;
   return std::min(host_cap, device_cap);
+}
+
+ResidencyBudget ResolveStartupResidencyBudget(const ResidencyBudgetInputs& inputs) {
+  if (inputs.node_budget != 0) {
+    return {.budget = inputs.node_budget, .fixed_bytes = inputs.fixed_catalog_bytes};
+  }
+  if (!inputs.unified && inputs.device_startup_cap != 0) {
+    return {.budget = inputs.device_startup_cap, .fixed_bytes = 0};
+  }
+  std::uint64_t budget = inputs.host_startup_cap;
+  if (budget == 0 && inputs.host_available && *inputs.host_available > 0) {
+    std::uint64_t gross = 0;
+    if (__builtin_add_overflow(inputs.fixed_catalog_bytes, *inputs.host_available, &gross)) {
+      gross = std::numeric_limits<std::uint64_t>::max();
+    }
+    budget = gross > inputs.host_reserve ? gross - inputs.host_reserve : 0;
+  }
+  if (!inputs.unified && inputs.device_free) {
+    return {.budget = StartupBudgetCap(budget, /*unified=*/false, inputs.device_free,
+                                       inputs.device_reserve, inputs.extent),
+            .fixed_bytes = 0};
+  }
+  return {.budget = budget, .fixed_bytes = inputs.fixed_catalog_bytes};
 }
 
 }  // namespace llmp::runtime

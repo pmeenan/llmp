@@ -262,6 +262,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
             .joined_prompt_rows = options_.diagnostic_joined_prompt_rows,
             .mla_prefill = options_.diagnostic_mla_prefill,
             .automatic_startup_cap = AutomaticStartup() ? startup_cap_ : 0,
+            .automatic_device_budget_cap = AutomaticStartup() ? device_startup_cap_ : 0,
             .shared_compiler = compiler_,
             .prefill_lookahead = options_.prefill_lookahead,
             .prepare_state = options_.prepare_state,
@@ -366,6 +367,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
             .prompts_alone = false,
             .joined_prompt_rows = options_.diagnostic_joined_prompt_rows,
             .automatic_startup_cap = AutomaticStartup() ? startup_cap_ : 0,
+            .automatic_device_budget_cap = AutomaticStartup() ? device_startup_cap_ : 0,
             .shared_compiler = compiler_,
             .prefill_lookahead = false,
             .prepare_state = false,
@@ -414,6 +416,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
                        .joined_prompt_rows = options_.diagnostic_joined_prompt_rows,
                        .mla_prefill = options_.diagnostic_mla_prefill,
                        .automatic_startup_cap = AutomaticStartup() ? startup_cap_ : 0,
+                       .automatic_device_budget_cap = AutomaticStartup() ? device_startup_cap_ : 0,
                        .shared_compiler = compiler_,
                        .prefill_lookahead = options_.prefill_lookahead,
                        .prepare_state = options_.prepare_state,
@@ -715,20 +718,18 @@ Status Server::Start(bool snapshot) {
       if (const auto info = providers::QueryDeviceMemory(); info) {
         const auto capped =
             StartupBudgetCap(startup_cap_, unified_, info->free, kDeviceUncountedMargin, kExtent);
-        const auto held = node_.catalog().OccupancyOf(node_.domain()).Total().value();
-        if (capped == 0 || held > capped) {
-          return Error(
-              "startup needs discrete device memory past the uncounted margin and startup "
-              "allowance");
+        if (capped == 0) {
+          return Error("startup needs discrete device memory past the uncounted margin");
         }
         if (capped != startup_cap_) {
-          Log(std::format("discrete device: automatic startup cap {:.2f} GiB -> {:.2f} GiB "
-                          "({:.2f} GiB free VRAM)",
+          Log(std::format("discrete device: residency budget cap {:.2f} GiB -> {:.2f} GiB "
+                          "({:.2f} GiB free VRAM; host startup cap {:.2f} GiB)",
                           static_cast<double>(startup_cap_) / (1ULL << 30U),
                           static_cast<double>(capped) / (1ULL << 30U),
-                          static_cast<double>(info->free) / (1ULL << 30U)));
-          startup_cap_ = capped;
+                          static_cast<double>(info->free) / (1ULL << 30U),
+                          static_cast<double>(startup_cap_) / (1ULL << 30U)));
         }
+        device_startup_cap_ = capped;
       }
     }
     Log(std::format("memory: {} mode ({}; {} device memory)", policy_.name(),
