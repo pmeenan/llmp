@@ -86,6 +86,10 @@ DeviceChoices DeviceChoicesOf(const LaunchContext& launch) {
       .vector_fusible =
           [&launch](const ggml_tensor* node) { return MulMatVecFusible(launch, node); },
       .quant = [&launch](const ggml_tensor* node) { return SelectMulMatQ(launch, node); },
+      .mmvq_row_footprint_ok =
+          [&launch](const ggml_tensor* node) {
+            return CheckMmvqRowFootprint(node, MmvqRowsPerBlock(launch, node)).has_value();
+          },
       .dense_mmvq_shape =
           [&launch](ggml_type type, std::int64_t columns) {
             return DenseMmvqShapeSelected(launch, type, columns);

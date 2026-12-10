@@ -5936,4 +5936,104 @@ TEST(GgmlLowerTest, GatedShortConvVerifyLowersBothPlanes) {
   }
 }
 
+TEST(GgmlLowerTest, QuantizedSingleRowMatMulUsesGuardedRowPrimitive) {
+  const ex::Registry registry = PlanningRegistry(true, true, "llmp.vecq.dense");
+  const pl::DeviceFacts device =
+      kg::CompiledFor(kGb10) ? Gb10() : pl::DeviceFacts{.device_class = "sm_86", .arch = 86};
+  const pl::PlanOptions base_opts{
+      .written = &kg::WrittenBytes,
+      .within = &kg::WithinRoot,
+      .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
+
+  EXPECT_EQ(kg::MmvqRowsPerBlockFor(llmp::format::Encoding::kQ4_1, 5376, 1), 1);
+  EXPECT_EQ(kg::MmvqRowsPerBlockFor(llmp::format::Encoding::kQ4_1, 5376, 4), 2);
+
+  struct Case {
+    std::uint64_t rows;
+    bool row_invariant;
+    std::string_view want_plan_impl;
+    std::string_view want_lower_impl;
+  };
+  constexpr std::array<Case, 4> kCases{{
+      // Single column: Q4_1 [5376, 1] has rows_per_block == 1 -> prepared/ordinary MMVQ is valid.
+      {1, false, "llmp.mmvq.prepared", kg::kMmvqPreparedName},
+      // Multi-column in MMVQ band (e.g. C4 Markov conf_proj with 4 slots): rows_per_block == 2
+      // does not divide ne[1] == 1 -> neither ordinary MMVQ nor llmp.mmvq.prepared may be
+      // selected; must pick the guarded row primitive.
+      {4, false, "ggml.mul_mat.mmvq_rows", kg::kMulMatVecQRows},
+      // rows == 16 with row_invariant -> guarded row primitive.
+      {16, true, "ggml.mul_mat.mmvq_rows", kg::kMulMatVecQRows},
+      // rows == 16 ordinary -> MMQ tile path (never unguarded MMVQ).
+      {16, false, "ggml.mul_mat.mmq", kg::kMulMatQ},
+  }};
+
+  for (const Case& tc : kCases) {
+    SCOPED_TRACE(std::format("rows={} row_invariant={}", tc.rows, tc.row_invariant));
+    ir::Builder b;
+    const ir::WeightRef w_ref{.component = 0, .role = 0};
+    const auto w = b.Weight(
+        llmp::format::TensorFormat{.encoding = llmp::format::Encoding::kQ4_1,
+                                   .layout = llmp::format::Layout::kGgmlBlocks,
+                                   .shape = ir::ShapeOf({5376, 1})},
+        w_ref);
+    const auto x = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({5376, tc.rows})));
+    const auto y = b.MatMul(w, x);
+    b.Output(y);
+
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures}},
+        .weights = {{.tensor = w, .ref = w_ref, .parts = {{"conf_proj", llmp::format::PartRole::kData}}}},
+        .state = {},
+    };
+    const pl::StepShape shape{
+        .phase = pl::Phase::kDraft,
+        .segments = {{.rows = static_cast<std::uint32_t>(tc.rows),
+                      .outputs = static_cast<std::uint32_t>(tc.rows)}},
+        .row_invariant = tc.row_invariant,
+    };
+    pl::PlanOptions opts = base_opts;
+    opts.row_invariant = tc.row_invariant;
+    opts.staged = {x};
+    opts.shape = &shape;
+    const auto plan = pl::Plan(step.graph.Clone(), registry, device, {}, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    const auto plan_mm = std::ranges::find_if(plan->steps, [&](const pl::Selected& s) {
+      const auto& cap = registry.at(s.implementation).capability;
+      return cap.has_value() && cap->op == ir::Primitive(ir::Op::kMatMul);
+    });
+    ASSERT_NE(plan_mm, plan->steps.end());
+    EXPECT_EQ(registry.at(plan_mm->implementation).name, tc.want_plan_impl);
+
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 26U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef&, llmp::format::PartRole) -> std::uint64_t {
+      return 0x60000000ULL;
+    };
+    kg::DeviceChoices choices = Device();
+    choices.row_invariant = tc.row_invariant;
+    choices.mmvq_row_footprint_ok = [](const ggml_tensor* n) {
+      const auto e = EncodingOf(n->src[0]->type);
+      if (!e) return false;
+      const int rpb = kg::MmvqRowsPerBlockFor(
+          *e, static_cast<std::uint64_t>(n->src[0]->ne[0]),
+          static_cast<std::uint64_t>(n->src[1]->ne[1]));
+      return kg::CheckMmvqRowFootprint(n, rpb).has_value();
+    };
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, choices);
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+
+    const auto lower_mm = std::ranges::find_if(lowered->plan.steps, [](const auto& s) {
+      return s.operation == ir::Primitive(ir::Op::kMatMul);
+    });
+    ASSERT_NE(lower_mm, lowered->plan.steps.end());
+    EXPECT_EQ(lower_mm->implementation, tc.want_lower_impl);
+  }
+}
+
 }  // namespace

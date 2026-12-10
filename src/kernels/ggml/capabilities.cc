@@ -1042,16 +1042,39 @@ bool UsesWideQ6KMma(const ex::CapabilityQuery& q) {
          q.n >= 32768 && (q.n % 16) == 0 && q.k <= 8192;
 }
 
+bool MmvqRowFootprintOk(const ex::CapabilityQuery& q) {
+  if (q.n == 0) return true;
+  const ex::OperandFormat* w = Operand(q, 0);
+  if (w == nullptr) return false;
+  const int rows_per_block = MmvqRowsPerBlockFor(w->encoding, q.k, q.rows);
+  return rows_per_block >= 1 && (q.n % static_cast<std::uint64_t>(rows_per_block)) == 0;
+}
+
 bool AcceptsMmvq(const ex::CapabilityQuery& q) {
-  return Built(q) && (Routed(q) || (ex::HasMeasuredWinner(q, "ggml.mul_mat.mmvq") && q.rows <= 8));
+  return Built(q) && MmvqRowFootprintOk(q) &&
+         (Routed(q) || (ex::HasMeasuredWinner(q, "ggml.mul_mat.mmvq") && q.rows <= 8));
+}
+bool AcceptsMulMatIdVecQ(const ex::CapabilityQuery& q) {
+  return Built(q) && MmvqRowFootprintOk(q);
 }
 // A D-092 exact verify's products (lower.cc lowers them through
 // llmp.mul_mat*.mmvq_rows and llmp.mul_mat.mmvf_rows, each column with the
-// one-column launch's arithmetic): requested only by a row-invariant plan,
-// so ordinary selection is unchanged.
+// one-column launch's arithmetic): requested by a row-invariant plan, and
+// also used as the guarded row primitive when ordinary MMVQ's unguarded row
+// block does not divide q.n (ne[1] % rows_per_block != 0).
 bool AcceptsQuantRows(const ex::CapabilityQuery& q) {
-  return q.row_invariant && Built(q) && q.rows >= 1 &&
-         q.rows <= static_cast<std::uint64_t>(kRowInvariantColumns);
+  if (!Built(q) || q.rows < 1 || q.rows > static_cast<std::uint64_t>(kRowInvariantColumns)) {
+    return false;
+  }
+  if (q.row_invariant) return true;
+  if (MmvqRowFootprintOk(q)) return false;
+  return Routed(q) || (ex::HasMeasuredWinner(q, "ggml.mul_mat.mmvq") && q.rows <= 8);
+}
+bool AcceptsQuantIdRows(const ex::CapabilityQuery& q) {
+  if (!Built(q) || q.rows < 1 || q.rows > static_cast<std::uint64_t>(kRowInvariantColumns)) {
+    return false;
+  }
+  return q.row_invariant || !MmvqRowFootprintOk(q);
 }
 bool AcceptsMmq(const ex::CapabilityQuery& q) {
   return Built(q) && (!Routed(q) || ex::HasMeasuredWinner(q, "ggml.mul_mat.mmq"));
@@ -1061,7 +1084,8 @@ bool AcceptsFloatProduct(const ex::CapabilityQuery& q) {
   return Built(q) && (!p || p->hint == ir::ProductHint::kNone);
 }
 bool AcceptsFloatRows(const ex::CapabilityQuery& q) {
-  return AcceptsQuantRows(q) && AcceptsFloatProduct(q);
+  return q.row_invariant && Built(q) && q.rows >= 1 &&
+         q.rows <= static_cast<std::uint64_t>(kRowInvariantColumns) && AcceptsFloatProduct(q);
 }
 // A deliberately narrow, packed two-dimensional descriptor domain. The
 // physical column count comes from the actual operands, never owner counts.
@@ -1450,7 +1474,9 @@ std::uint64_t MmvqMmidMaxBatch(Encoding encoding, std::uint32_t arch) {
 }
 
 bool AcceptsMulMatIdVecQGlu(const ex::CapabilityQuery& q) {
-  if (!Built(q) || q.arch <= 60 || q.rows < 1 || q.rows > 8 || !Routed(q)) return false;
+  if (!Built(q) || q.arch <= 60 || q.rows < 1 || q.rows > 8 || !Routed(q) ||
+      !MmvqRowFootprintOk(q))
+    return false;
   const auto p = ParamsOf<ir::MoeExpertsParams>(q);
   if (!p || p->glu.swapped || p->scale_input || !std::isfinite(p->glu.limit)) return false;
   const bool glu_ok =
@@ -1484,7 +1510,9 @@ bool AcceptsMulMatIdVecQGlu(const ex::CapabilityQuery& q) {
 }
 
 bool AcceptsMulMatIdVecQAdd(const ex::CapabilityQuery& q) {
-  if (!Built(q) || q.arch <= 60 || q.rows < 1 || q.rows > 8 || !Routed(q)) return false;
+  if (!Built(q) || q.arch <= 60 || q.rows < 1 || q.rows > 8 || !Routed(q) ||
+      !MmvqRowFootprintOk(q))
+    return false;
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
   const auto* ids = Operand(q, 2);
@@ -6812,7 +6840,7 @@ bool AcceptsQuantExpertsOut(const ex::CapabilityQuery& q) {
   }
 }
 bool AcceptsPrepared(const ex::CapabilityQuery& q) {
-  if (!Built(q) || !Routed(q)) return false;
+  if (!Built(q) || !Routed(q) || !MmvqRowFootprintOk(q)) return false;
   if (UsesWideQ6KMma(q)) return false;
   return true;
 }
@@ -7407,7 +7435,8 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
   }
   if (op.op == Op::kMatMulId &&
       ((group == "ggml.mul_mat_id" &&
-        ((accepts == &AcceptsAny && priority == 1) || accepts == &AcceptsQuantRows)) ||
+        (((accepts == &AcceptsAny || accepts == &AcceptsMulMatIdVecQ) && priority == 1) ||
+         accepts == &AcceptsQuantRows || accepts == &AcceptsQuantIdRows)) ||
        accepts == &AcceptsVecQRouted)) {
     result.product_arithmetic = &Q8RoutedProductArithmetic;
   }
@@ -7731,7 +7760,8 @@ const std::array kEntries = {
     // MMQ, ggml_cuda_mul_mat_id), and Gemma's fused routing and scaled
     // reduce (gemma_moe_fusion.h).
     Entry{kMulMatIdVecQ,
-          Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsAny, false, kMulMatIdGroup, 1), kBuilt},
+          Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsMulMatIdVecQ, false, kMulMatIdGroup, 1),
+          kBuilt},
     Entry{kMulMatIdGluQFused,
           Cap(F(FusedKind::kMatMulIdGlu), kQuantExpertsGlu, &AcceptsMulMatIdVecQGlu, false, {}, 1),
           "; selectable past Pascal at 1..8 rows: routed gate+up+GLU with optional per-expert "
@@ -7745,7 +7775,7 @@ const std::array kEntries = {
               kMulMatIdGroup),
           kBuilt},
     Entry{"ggml.mul_mat_id.mmvq_rows",
-          Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsQuantRows, true, kMulMatIdGroup),
+          Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsQuantIdRows, true, kMulMatIdGroup),
           "; a D-092 exact verify's expert products of 1..32 tokens, each token's the one-token "
           "launch's (llmp.mul_mat_id.mmvq_rows)"},
     Entry{kMulMatIdQCompact,
@@ -8473,6 +8503,76 @@ bool MmvqRouted(format::Encoding weights, std::uint32_t arch, std::uint64_t colu
     }
   }();
   return columns <= bound;
+}
+
+int MmvqRowsPerBlockFor(format::Encoding weights, std::uint64_t k, std::uint64_t columns) {
+  const format::EncodingInfo& info = format::Info(weights);
+  if (!info.quantized || !info.ggml.has_value() || columns == 0) {
+    return 0;
+  }
+  if (columns > 1) {
+    // Mirrors mmvq_rows.cu MmvqRowsPerBlock on NVIDIA multi-column dense and
+    // routed launches: 2 rows per block.
+    return 2;
+  }
+  // (qk, blocks_per_iter_1warp = vdr * 32 / qi) matching ggml-common.h & vecdotq.cuh.
+  std::uint64_t qk = 0;
+  std::uint64_t per_warp = 0;
+  switch (weights) {
+    case Encoding::kQ4_0:
+    case Encoding::kQ4_1:
+    case Encoding::kQ5_0:
+    case Encoding::kQ5_1:
+    case Encoding::kIQ4_NL:
+    case Encoding::kMxfp4:
+      qk = 32;
+      per_warp = 16;
+      break;
+    case Encoding::kQ8_0:
+      qk = 32;
+      per_warp = 8;
+      break;
+    case Encoding::kNvfp4:
+    case Encoding::kQ2_0:
+      qk = 64;
+      per_warp = 16;
+      break;
+    case Encoding::kQ1_0:
+      qk = 128;
+      per_warp = 8;
+      break;
+    case Encoding::kQ2_K:
+    case Encoding::kQ3_K:
+    case Encoding::kIQ2_XXS:
+    case Encoding::kIQ2_XS:
+    case Encoding::kIQ2_S:
+    case Encoding::kIQ3_XXS:
+    case Encoding::kIQ3_S:
+    case Encoding::kIQ4_XS:
+    case Encoding::kIQ1_S:
+    case Encoding::kIQ1_M:
+      qk = 256;
+      per_warp = 4;
+      break;
+    case Encoding::kQ4_K:
+    case Encoding::kQ5_K:
+    case Encoding::kQ6_K:
+      qk = 256;
+      per_warp = 2;
+      break;
+    default:
+      return 0;
+  }
+  // Small-K single-column MMVQ launches can pack up to 4 rows per block (nwarps).
+  if (k > 0 && (k / qk) < 4U * per_warp) {
+    return 4;
+  }
+  // Low-bit single-column MMVQ launches can pack 2 rows per block.
+  const bool two_rows = weights == Encoding::kQ1_0 || weights == Encoding::kQ2_K ||
+                        weights == Encoding::kQ3_K || weights == Encoding::kIQ1_S ||
+                        weights == Encoding::kIQ1_M || weights == Encoding::kIQ2_S ||
+                        weights == Encoding::kIQ3_S;
+  return two_rows ? 2 : 1;
 }
 
 }  // namespace llmp::kernels::ggml

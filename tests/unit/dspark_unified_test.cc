@@ -42,6 +42,7 @@
 #include "spec/mappings/drafters.h"
 #include "spec/mappings/frontier.h"
 #include "spec/mappings/inkling.h"
+#include "spec/mappings/lfm2.h"
 #include "spec/mappings/nemotron_h.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/spec.h"
@@ -798,6 +799,84 @@ TEST(DsparkUnifiedMappingTest, RealArchivedCheckpointsBindCleanlyWhenPresent) {
     EXPECT_TRUE(bound.has_value()) << c.path << " (" << c.component
                                    << "): " << bound.error().ToString();
   }
+}
+
+TEST(DsparkUnifiedMappingTest, TiedEmbeddingTargetComposesDsparkOutputHead) {
+  auto target = MakeMinimalTarget("lfm2moe", 24, 2048, 65536);
+  // Tied embeddings: target has no output.weight; heads.output binds token_embd.weight.
+  target.stages.front().heads.output->weights = {
+      sp::WeightBinding{.role = "weight", .tensor = "token_embd.weight"},
+  };
+  auto src = MakeDenseDsparkGgufSource(5, 2048, 6144, 32, 8, 64, 5, 65536, 256, true, true);
+  std::vector<sp::SourceValue> vals{
+      {"dflash.block_count", I(5)},
+      {"dflash.context_length", I(128000)},
+      {"dflash.embedding_length", I(2048)},
+      {"dflash.feed_forward_length", I(6144)},
+      {"dflash.attention.head_count", I(32)},
+      {"dflash.attention.head_count_kv", I(8)},
+      {"dflash.attention.key_length", I(64)},
+      {"dflash.attention.value_length", I(64)},
+      {"dflash.rope.freq_base", R(5000000.0)},
+      {"dflash.attention.layer_norm_rms_epsilon", R(1e-5)},
+      {"dflash.block_size", I(9)},
+      {"dflash.target_layers", std::vector<std::int64_t>{3, 7, 11, 15, 19}},
+      {"tokenizer.ggml.mask_token_id", I(65000)},
+  };
+  auto composed = sp::ComposeDrafter(target, sp::mappings::Lfm2Mapping(),
+                                     sp::mappings::DsparkDenseGgufMapping(), src, vals);
+  ASSERT_TRUE(composed.has_value()) << composed.error();
+  const auto& drafter_out = composed->stages.back().heads.output;
+  ASSERT_TRUE(drafter_out.has_value());
+  const auto weight_it = std::ranges::find(drafter_out->weights, "weight", &sp::WeightBinding::role);
+  ASSERT_NE(weight_it, drafter_out->weights.end());
+  EXPECT_EQ(weight_it->tensor, "token_embd.weight");
+  EXPECT_EQ(weight_it->stage, "target");
+}
+
+TEST(DsparkUnifiedMappingTest, RealLfm25DsparkComposesOntoTiedTargetWhenPresent) {
+  constexpr std::string_view kTargetPath =
+      "/mnt/llm/checkpoints/hf/LiquidAI/LFM2.5-8B-A1B-GGUF@49c14831707011e64d70b2ebd8462ba08d608434/"
+      "LFM2.5-8B-A1B-Q8_0.gguf";
+  constexpr std::string_view kDrafterPath =
+      "/mnt/llm/checkpoints/hf/LiquidAI/"
+      "LFM2.5-8B-A1B-DSpark-GGUF@7ba04ee5ff05a4baf2681fe5ddda6d736581ccdf/"
+      "LFM2.5-8B-A1B-DSpark-F16.gguf";
+  if (!fs::exists(kTargetPath) || !fs::exists(kDrafterPath)) {
+    GTEST_SKIP() << "NAS LFM2.5-8B-A1B target or DSpark drafter not mounted";
+  }
+  auto target_ckpt = import::ReadGguf(kTargetPath);
+  ASSERT_TRUE(target_ckpt.has_value()) << target_ckpt.error().ToString();
+  auto target_cost = import::NormalizationBound(*target_ckpt);
+  ASSERT_TRUE(target_cost.has_value()) << target_cost.error().ToString();
+  auto target_norm = import::Normalize(
+      *target_ckpt,
+      {.metadata_bytes = target_cost->metadata_bytes, .work_units = target_cost->work_units});
+  ASSERT_TRUE(target_norm.has_value()) << target_norm.error().ToString();
+
+  auto drafter_ckpt = import::ReadGguf(kDrafterPath);
+  ASSERT_TRUE(drafter_ckpt.has_value()) << drafter_ckpt.error().ToString();
+  auto drafter_cost = import::NormalizationBound(*drafter_ckpt, {.component = "dspark_dense"});
+  ASSERT_TRUE(drafter_cost.has_value()) << drafter_cost.error().ToString();
+
+  import::NormalizationTarget norm_target{
+      .mapping = &sp::mappings::Lfm2MoeMapping(),
+      .model = target_norm->spec(),
+      .source = target_norm->canonical(),
+  };
+  auto drafter_norm = import::Normalize(
+      *drafter_ckpt,
+      {.metadata_bytes = drafter_cost->metadata_bytes, .work_units = drafter_cost->work_units},
+      &norm_target, {.component = "dspark_dense"});
+  ASSERT_TRUE(drafter_norm.has_value()) << drafter_norm.error().ToString();
+
+  const auto& drafter_stage = drafter_norm->spec().stages.back();
+  ASSERT_TRUE(drafter_stage.heads.output.has_value());
+  const auto weight_it =
+      std::ranges::find(drafter_stage.heads.output->weights, "weight", &sp::WeightBinding::role);
+  ASSERT_NE(weight_it, drafter_stage.heads.output->weights.end());
+  EXPECT_EQ(weight_it->tensor, "token_embd.weight");
+  EXPECT_EQ(weight_it->stage, "target");
 }
 
 }  // namespace

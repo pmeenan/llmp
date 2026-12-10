@@ -44,6 +44,11 @@ struct DeviceChoices {
   // ops_ext.h SelectMulMatQ: the family upstream routes a quantized
   // mul_mat or mul_mat_id to. Without it, quantized products are refused.
   std::function<std::expected<QuantMulMatPath, KernelFailure>(const ggml_tensor*)> quant;
+  // validate_ext.h CheckMmvqRowFootprint(node, MmvqRowsPerBlock(launch, node)):
+  // whether ordinary MMVQ's unguarded row block divides the weight's output
+  // rows (ne[1] % rows_per_block == 0). When false, lowering uses the guarded
+  // row primitive (llmp.mul_mat*.mmvq_rows) instead of ordinary MMVQ.
+  std::function<bool(const ggml_tensor*)> mmvq_row_footprint_ok = nullptr;
   // Shape/type-only original dense MMVQ selection, used transiently while
   // constructing graph descriptors. Empty means preserve ordinary products.
   std::function<bool(ggml_type, std::int64_t)> dense_mmvq_shape = nullptr;

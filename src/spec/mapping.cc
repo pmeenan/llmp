@@ -3419,7 +3419,7 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
   // A target rule names an anchor tensor, not a physical encoding part. Borrow
   // its complete logical role so split tables keep all of their source parts.
   Status borrowed;
-  EachComponent(made->stage, [&](ComponentRef& component, const std::string&) {
+  EachComponent(made->stage, [&](ComponentRef& component, const std::string& path) {
     if (!borrowed) return;
     std::vector<WeightBinding> bindings;
     for (const WeightBinding& requested : component.weights) {
@@ -3448,6 +3448,22 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
         }
       });
       if (!borrowed) return;
+      // Tied-embedding targets (e.g. lfm2moe, qwen3) bind heads.output's
+      // weight role to token_embd.weight rather than output.weight. When a
+      // drafter's output head falls back to the target and no tensor matches
+      // the anchor name literally, borrow the target's output-head role.
+      if (!found && path == "heads.output" && head.heads.output.has_value()) {
+        std::vector<WeightBinding> group;
+        for (const WeightBinding& part : head.heads.output->weights) {
+          if (part.role != requested.role || part.experts != requested.experts) continue;
+          auto binding = part;
+          if (binding.stage.empty()) binding.stage = head.name;
+          group.push_back(std::move(binding));
+        }
+        if (!group.empty()) {
+          found = std::move(group);
+        }
+      }
       if (!found) {
         borrowed = Refuse(requested.tensor, "no target weight role contains this anchor");
         return;

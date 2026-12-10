@@ -90,6 +90,13 @@ bool CompiledForBlockScaledMma(std::uint32_t arch);
 // within the device's and type's tuned bound.
 bool MmvqRouted(format::Encoding weights, std::uint32_t arch, std::uint64_t columns);
 
+// Conservative upper bound on upstream ordinary MMVQ's rows_per_block across
+// NVIDIA GPUs (architecture-agnostic). Returns 0 when `weights` is not a
+// quantized GGML type or `columns == 0`. Ordinary MMVQ requires whole output
+// row blocks (`n % rows_per_block == 0`); otherwise the guarded row primitive
+// (`llmp.mul_mat*.mmvq_rows`) must be used.
+int MmvqRowsPerBlockFor(format::Encoding weights, std::uint64_t k, std::uint64_t columns);
+
 }  // namespace llmp::kernels::ggml
 
 #endif  // LLMP_KERNELS_GGML_CAPABILITIES_H_

@@ -4150,9 +4150,29 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (!device_.quant) return Refused("a selected product group lacks device routing");
       const auto path = device_.quant(node);
       if (!path) return std::unexpected(path.error());
-      if (node->op == GGML_OP_MUL_MAT)
-        return *path == QuantMulMatPath::kVector ? kMulMatVecQ : kMulMatQ;
-      if (*path == QuantMulMatPath::kVector) return kMulMatIdVecQ;
+      if (node->op == GGML_OP_MUL_MAT) {
+        if (*path == QuantMulMatPath::kVector) {
+          const bool footprint_ok = device_.mmvq_row_footprint_ok
+                                        ? device_.mmvq_row_footprint_ok(node)
+                                        : (node->src[1] == nullptr || node->src[1]->ne[1] <= 1 ||
+                                           (node->src[0]->ne[1] % 2 == 0));
+          if (!footprint_ok && node->src[1] != nullptr &&
+              node->src[1]->ne[1] <= kRowInvariantColumns) {
+            return kMulMatVecQRows;
+          }
+          return kMulMatVecQ;
+        }
+        return kMulMatQ;
+      }
+      if (*path == QuantMulMatPath::kVector) {
+        const bool footprint_ok = device_.mmvq_row_footprint_ok
+                                      ? device_.mmvq_row_footprint_ok(node)
+                                      : (node->ne[2] <= 1 || (node->src[0]->ne[1] % 2 == 0));
+        if (!footprint_ok && node->ne[2] <= kRowInvariantColumns) {
+          return kMulMatIdVecQRows;
+        }
+        return kMulMatIdVecQ;
+      }
       if (products.d2r_experts && device_.q2_d2r_fits && device_.q2_d2r_fits(node))
         return kMulMatIdQ2D2r;
       return products.compact_experts && CheckMulMatIdQCompact(node) ? kMulMatIdQCompact
