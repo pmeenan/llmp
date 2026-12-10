@@ -87,7 +87,11 @@ inline constexpr std::uint32_t kDefaultSlots = 4;
 // History drafts a step proposes at most where a model's verify is qualified
 // for them without a drafter (history_rows; docs/experiments/
 // m35-history-copy-drafts); whether a wave speculates is the speed policy's.
+// MoE models and exact_verify stay at 7 (verify_rows = 8); dense models without
+// exact_verify default to 15 (verify_rows = 16) since dense multi-row verify is
+// compute-amortized with near-flat marginal row cost.
 inline constexpr std::uint32_t kDefaultHistoryRows = 7;
+inline constexpr std::uint32_t kDefaultDenseHistoryRows = 15;
 // The reclaim order's cost of dropped conversation state, recomputed by
 // prefill, a token of the conversation (Server::Reclaim): 1.4 ms measured
 // for DeepSeek's prefill (16,384 tokens in 22.9 s on a GB10), the slower of

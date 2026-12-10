@@ -492,6 +492,10 @@ class DecodingOrchestrator {
   void SeedAdaptivePrior(const AdaptiveDraftPrior& prior,
                          const std::optional<AdaptiveDraftPrior>& history_prior = std::nullopt);
   const execution::VerifyWidthSelector& verify_width() const { return verify_width_; }
+  void SeedVerifyCosts(
+      std::span<const execution::VerifyWidthSelector::PersistedCostCell> cells) noexcept {
+    verify_width_.SeedCosts(cells);
+  }
   void ObserveVerifyCost(std::uint32_t wave_width, std::uint32_t max_past_positions,
                          std::uint32_t verify_width, double duration_ms);
   const DrafterChoice& choice(std::uint32_t slot) const { return choice_.at(slot); }

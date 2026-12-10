@@ -81,13 +81,14 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   // The ordinary construction payment owns this schedule inventory. Explicit
   // diagnostic entries add exactly their separately prepaid vector capacity.
   const bool target_dense = wants_dense_qsa(0);
-  std::size_t capacity = 8 + ((mode.drafters.empty() && mode.history_depth == 0) ? 0U : 4U) +
-                         (injected_prompts ? 4U : 0U) +
+  const std::size_t verify_buckets = (verify == 0) ? 0U : (verify > 8U ? 4U : 1U);
+  std::size_t capacity = 8 + (4U * verify_buckets) + (injected_prompts ? 4U : 0U) +
                          (hidden_prompts && injected_prompts ? 2U : 0U) +
-                         (device_sampling ? 4U : 0U) + (side_steps ? 4U : 0U) +
+                         (device_sampling ? (2U + (2U * verify_buckets)) : 0U) +
+                         (side_steps ? 4U : 0U) +
                          (target_dense
-                              ? (4U + ((mode.drafters.empty() && mode.history_depth == 0) ? 0U : 4U) +
-                                 (device_sampling ? 4U : 0U))
+                              ? (4U + (4U * verify_buckets) +
+                                 (device_sampling ? (2U + (2U * verify_buckets)) : 0U))
                               : 0U);
   for (const auto& draft : mode.drafters) {
     const bool draft_dense = wants_dense_qsa(draft.stage);
@@ -239,25 +240,36 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
             return Error(result.error());
       }
       if (verify != 0) {
-        const auto rows = static_cast<std::uint32_t>(verify);
-        if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, greedy); !result)
-          return Error(result.error());
-        if (target_dense)
-          if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, greedy, false, false,
-                                false, false, false, true);
-              !result)
-            return Error(result.error());
-        // A sampled verify's draws (SampSpec).
-        if (greedy && device_sampling) {
-          if (auto result =
-                  add(0, planner::Phase::kVerify, width, rows, rows, true, false, false, true);
-              !result)
+        std::array<std::uint32_t, 4> verify_row_buckets{};
+        std::size_t verify_bucket_count = 0;
+        if (verify > 8U) {
+          verify_row_buckets = {2U, 4U, 8U, static_cast<std::uint32_t>(verify)};
+          verify_bucket_count = 4U;
+        } else {
+          verify_row_buckets[0] = static_cast<std::uint32_t>(verify);
+          verify_bucket_count = 1U;
+        }
+        for (std::size_t bi = 0; bi < verify_bucket_count; ++bi) {
+          const std::uint32_t rows = verify_row_buckets[bi];
+          if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, greedy); !result)
             return Error(result.error());
           if (target_dense)
-            if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, true, false, false,
-                                  true, false, false, true);
+            if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, greedy, false,
+                                  false, false, false, false, true);
                 !result)
               return Error(result.error());
+          // A sampled verify's draws (SampSpec).
+          if (greedy && device_sampling) {
+            if (auto result =
+                    add(0, planner::Phase::kVerify, width, rows, rows, true, false, false, true);
+                !result)
+              return Error(result.error());
+            if (target_dense)
+              if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, true, false,
+                                    false, true, false, false, true);
+                  !result)
+                return Error(result.error());
+          }
         }
       }
       for (const auto& draft : mode.drafters) {

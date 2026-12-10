@@ -294,6 +294,7 @@ class DecodingFixture : public ::testing::Test {
   virtual md::Rollback FixedRollback() const { return md::Rollback::kSnapshot; }
   // The runner's Setup refuses these stages (setup_refusal_ says why).
   virtual bool RefusesSetup() const { return false; }
+  virtual std::uint32_t MaxVerifyRows() const { return kVerifyRows; }
   std::string setup_refusal_;
 
   void SetUp() override {
@@ -326,15 +327,16 @@ class DecodingFixture : public ::testing::Test {
         segments.push_back(Seg(s, kContext - rows, rows, align));
       return Shape(stage, phase, std::move(segments), align);
     };
+    const std::uint32_t max_verify_rows = MaxVerifyRows();
     config.setup_shapes = {wide(0, pl::Phase::kPrefill, kChunk, 256),
-                           wide(0, pl::Phase::kVerify, kVerifyRows, 256),
+                           wide(0, pl::Phase::kVerify, max_verify_rows, 256),
                            wide(kMtp, pl::Phase::kDraft, kChunk, 512),
                            wide(kBlock, pl::Phase::kDraft, kVerifyRows, 256)};
     config.launch =
         [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return std::make_unique<kn::RecordingLaunch>();
     };
-    config.max_verify_rows = kVerifyRows;
+    config.max_verify_rows = max_verify_rows;
     // The target's commit: the fixed state, restored to its state before
     // the verify, folded over the kept rows' tokens.
     config.commit = [this](std::uint32_t slot, std::size_t stage) -> en::LiveState::Commit {
@@ -4857,6 +4859,57 @@ TEST_F(DecodingTest, HybridSuffixChainingStochasticAndGreedyParity) {
     }
     ASSERT_TRUE(slots().Clear(0));
   }
+}
+
+class DenseVerifyDecodingTest : public DecodingTest {
+ protected:
+  std::uint32_t MaxVerifyRows() const override { return 16; }
+};
+
+TEST_F(DenseVerifyDecodingTest, DenseHistoryDepth15RampsUpSmoothlyOnHighAcceptance) {
+  // Dense drafterless model with H = 15 (verify_rows = 16): cold start begins at
+  // depth 4 and ramps smoothly up to 15 when history acceptance is high.
+  en::DecodingPolicy policy = Policy();
+  policy.history_propose = [](std::uint32_t, std::span<const std::int32_t>,
+                              std::uint32_t want) -> std::vector<std::int32_t> {
+    std::vector<std::int32_t> out;
+    out.reserve(want);
+    for (std::uint32_t i = 0; i < want; ++i) out.push_back(50 + static_cast<std::int32_t>(i));
+    return out;
+  };
+  policy.judge = [](std::uint32_t, std::span<const std::int32_t> verified,
+                    std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    en::Verdict v;
+    v.keep = static_cast<std::uint32_t>(verified.size());
+    for (std::size_t r = 1; r < verified.size(); ++r) v.tokens.push_back(verified[r]);
+    v.tokens.push_back(99);
+    return v;
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {},
+                 .history_depth = 15,
+                 .adaptive_history = true},
+                std::move(policy));
+  EXPECT_EQ(o.mode().verify_rows(), 16U);
+  EXPECT_EQ(o.HistoryDraftDepth(0), 4U);  // cold-start depth preserved
+
+  const std::array<std::uint32_t, 1> prompts{16};
+  Prefill(prompts, &o);
+
+  std::uint32_t max_proposed = 0;
+  for (int step = 0; step < 12; ++step) {
+    const std::array<en::DecodeWork, 1> work{
+        en::DecodeWork{.slot = 0, .history = history_[0], .left = 400, .greedy = true}};
+    const auto rep = o.Step(work);
+    ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
+    EXPECT_TRUE(rep.outcomes[0].history_proposed);
+    max_proposed =
+        std::max(max_proposed, static_cast<std::uint32_t>(rep.outcomes[0].proposed.size()));
+    for (const std::int32_t tok : rep.outcomes[0].tokens) history_[0].push_back(tok);
+  }
+  EXPECT_EQ(o.HistoryDraftDepth(0), 15U);
+  EXPECT_EQ(max_proposed, 15U);
 }
 
 }  // namespace

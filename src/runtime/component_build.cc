@@ -1369,12 +1369,19 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     // (hybrid mode runs one or the other per step, never summed in one verify).
     std::uint32_t history_rows =
         (speculate || drafter_id.empty()) ? settings.history_rows.value : 0U;
-    if (speculate && history_rows != 0 && settings.history_rows.source != SettingSource::kOverride) {
+    if (history_rows != 0 && settings.history_rows.source != SettingSource::kOverride) {
       std::uint32_t max_verify = UINT32_MAX;
-      for (const auto& layout : hold->layouts) {
+      for (std::size_t stage = 0; stage < hold->layouts.size(); ++stage) {
+        const auto& layout = hold->layouts[stage];
         max_verify = std::min(max_verify, layout.max_rows);
         const auto subs = model::SubSegmentRows(layout);
         if (!subs.empty()) max_verify = std::min(max_verify, subs.front());
+        if (stage >= 1) {
+          if (const auto* tap = model::FeatureTap(layout); tap != nullptr) {
+            max_verify =
+                static_cast<std::uint32_t>(std::min<std::uint64_t>(max_verify, tap->cells));
+          }
+        }
       }
       if (max_verify <= 1U) {
         history_rows = 0U;

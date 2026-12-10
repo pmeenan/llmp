@@ -295,6 +295,9 @@ Status Llm::Setup() {
         en::DecodingOrchestrator::Make(*runner_, comp, std::move(parts->mode), Policy());
     if (!speculative) return Error(std::format("model {}: {}", name_, speculative.error()));
     speculative_.emplace(std::move(*speculative));
+    if (!tuning_tracker_.record().verify_width_costs.empty()) {
+      speculative_->SeedVerifyCosts(tuning_tracker_.record().verify_width_costs);
+    }
     if (history_only_) {
       adaptive_drafter_kind_ = "history";
     } else if (!drafter_specs_.empty() && drafter_specs_.front().adaptive_ema) {
@@ -468,7 +471,7 @@ Status Llm::Prewarm() {
   };
 
   constexpr std::array<std::uint32_t, 3> kWidths{1U, 2U, 4U};
-  if (!speculate_ || !drafted_ || !speculative_ || verify_rows_ <= 1) {
+  if (!speculate_ || (!drafted_ && !has_history_) || !speculative_ || verify_rows_ <= 1) {
     // Non-speculative models: lower the primary full-chunk prefill plan (so the
     // first long prefill pays no lazy lowering) and capture C=1/2/4 decode
     // graphs (warming CUDA modules and avoiding first-step capture stalls).
@@ -536,29 +539,52 @@ Status Llm::Prewarm() {
         }
       }
       if (mode.history_depth != 0 && verify_rows_ > hi) {
-        for (const std::uint32_t w : kWidths) {
-          const bool invariant = mode.row_invariant && (verify_rows_ > 1 || w > 1);
-          add_composed(0, planner::Phase::kVerify, w, verify_rows_, verify_rows_, device_greedy_,
-                       sampled, invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
+        const auto add_history_verify = [&](std::uint32_t rows) {
+          for (const std::uint32_t w : kWidths) {
+            const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
+            add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled,
+                         invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
+          }
+        };
+        if (verify_rows_ > 8U) {
+          for (const std::uint32_t rows : {2U, 4U, 8U, verify_rows_}) add_history_verify(rows);
+        } else {
+          add_history_verify(verify_rows_);
         }
       }
       return;
     }
     for (const std::uint32_t w : kWidths) {
+      if (verify_rows_ > 8U && mode.drafters.empty()) {
+        for (const std::uint32_t rows : {2U, 4U, 8U, verify_rows_}) {
+          const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
+          add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled,
+                       invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
+        }
+        continue;
+      }
       for (const std::uint32_t rows : {hi, lo}) {
         const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
         add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled, invariant,
                      en::ModelRunner::PrewarmItem::Capture::kFull);
       }
       if (mode.history_depth != 0 && verify_rows_ > hi) {
-        const bool invariant = mode.row_invariant && (verify_rows_ > 1 || w > 1);
-        add_composed(0, planner::Phase::kVerify, w, verify_rows_, verify_rows_, device_greedy_,
-                     sampled, invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
+        if (verify_rows_ > 8U) {
+          for (const std::uint32_t rows : {2U, 4U, 8U, verify_rows_}) {
+            const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
+            add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled,
+                         invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
+          }
+        } else {
+          const bool invariant = mode.row_invariant && (verify_rows_ > 1 || w > 1);
+          add_composed(0, planner::Phase::kVerify, w, verify_rows_, verify_rows_, device_greedy_,
+                       sampled, invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
+        }
       }
     }
   };
   const auto add_verify_mixed = [&](bool sampled) {
-    if (adaptive_verify || lo == hi) return;
+    if (adaptive_verify || lo == hi || mode.drafters.empty()) return;
     // C=2 mixed {hi, lo} pairs: [hi, lo] and [lo, hi].
     const bool inv2 = mode.row_invariant;
     const std::array<std::uint32_t, 2> p_hl{hi, lo};
@@ -747,6 +773,16 @@ Status Llm::Prewarm() {
             }
           }
         }
+      }
+    }
+  }
+  // Drafterless history-only models alternate plain decode and verify waves:
+  // warm C=1/2/4 plain decode alongside the canonical verify buckets.
+  if (mode.drafters.empty()) {
+    for (const std::uint32_t w : kWidths) {
+      if (w <= slots_) {
+        add_composed(0, planner::Phase::kDecode, w, 1U, 1U, device_greedy_, false, false,
+                     en::ModelRunner::PrewarmItem::Capture::kFull);
       }
     }
   }
@@ -3770,7 +3806,14 @@ RuntimeTuningKey Llm::TuningKey() const {
 }
 
 void Llm::PersistRuntimeTuning() {
-  if (state_dir_.empty() || !tuning_tracker_.dirty()) return;
+  if (state_dir_.empty()) return;
+  if (speculative_) {
+    auto verify_costs = speculative_->verify_width().ExportCosts();
+    if (!verify_costs.empty()) {
+      tuning_tracker_.SetVerifyWidthCosts(std::move(verify_costs));
+    }
+  }
+  if (!tuning_tracker_.dirty()) return;
   if (SaveRuntimeTuning(state_dir_, TuningKey(), tuning_tracker_.record()).has_value()) {
     tuning_tracker_.ClearDirty();
   }

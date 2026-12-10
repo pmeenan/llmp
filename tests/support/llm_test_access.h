@@ -121,6 +121,10 @@ struct LlmTestAccess {
   static const execution::DraftSchedule& Depth(const Llm& model, const Llm::Branch& branch) {
     return model.BranchDecoding(branch);
   }
+  static engine::DecodingOrchestrator* Speculative(Llm& model) {
+    return model.speculative_ ? &*model.speculative_ : nullptr;
+  }
+  static void PersistRuntimeTuning(Llm& model) { model.PersistRuntimeTuning(); }
   static Status UseChat(Llm& model, tokenizer::Tokenizer tokenizer, std::string_view text) {
     model.tokenizer_ = std::make_unique<tokenizer::Tokenizer>(std::move(tokenizer));
     return model.UseTemplate(text);

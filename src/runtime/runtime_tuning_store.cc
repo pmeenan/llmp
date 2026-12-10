@@ -139,12 +139,86 @@ bool ParseOptionalU32(const json::Value& root, std::string_view key, std::uint32
   return true;
 }
 
+std::string FormatVerifyWidthCosts(
+    const std::vector<execution::VerifyWidthSelector::PersistedCostCell>& cells) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < cells.size(); ++i) {
+    if (i != 0) out += ',';
+    const auto& c = cells[i];
+    out += std::format(
+        "{{\"w\":{},\"b\":{},\"plain_ms\":{:.6f},\"c0\":{:.6f},\"c1\":{:.6f},"
+        "\"cal\":{},\"plain_cal\":{}}}",
+        c.wave_width, c.context_band, std::isfinite(c.plain_ms) ? c.plain_ms : 0.0,
+        std::isfinite(c.c0) ? c.c0 : 0.0, std::isfinite(c.c1) ? c.c1 : 0.0,
+        c.calibrated ? "true" : "false", c.plain_calibrated ? "true" : "false");
+  }
+  out += ']';
+  return out;
+}
+
+bool ParseVerifyWidthCosts(
+    const json::Value& root,
+    std::vector<execution::VerifyWidthSelector::PersistedCostCell>& out) {
+  const auto field = root.find("verify_width_costs");
+  if (!field) return true;  // optional for backward compatibility with older tuning records
+  if (!field->is_array()) return false;
+  constexpr std::size_t kMaxCells =
+      execution::VerifyWidthSelector::kMaxWaveWidth * execution::VerifyWidthSelector::kContextBands;
+  if (field->size() > kMaxCells) return false;
+  out.clear();
+  out.reserve(field->size());
+  for (std::size_t i = 0; i < field->size(); ++i) {
+    const auto elem = field->at(i);
+    if (!elem.is_object()) return false;
+    const auto w = elem.find("w");
+    const auto b = elem.find("b");
+    const auto plain_ms = elem.find("plain_ms");
+    const auto c0 = elem.find("c0");
+    const auto c1 = elem.find("c1");
+    const auto cal = elem.find("cal");
+    const auto plain_cal = elem.find("plain_cal");
+    if (!w || !w->is_integer() || !b || !b->is_integer() || !plain_ms || !plain_ms->is_number() ||
+        !c0 || !c0->is_number() || !c1 || !c1->is_number() || !cal || !cal->is_bool() ||
+        !plain_cal || !plain_cal->is_bool()) {
+      return false;
+    }
+    const auto wv = w->int64();
+    const auto bv = b->int64();
+    const auto pv = plain_ms->float64();
+    const auto c0v = c0->float64();
+    const auto c1v = c1->float64();
+    if (!wv || !bv || !pv || !c0v || !c1v) return false;
+    if (*wv < 1 || *wv > static_cast<std::int64_t>(execution::VerifyWidthSelector::kMaxWaveWidth) ||
+        *bv < 0 || *bv >= static_cast<std::int64_t>(execution::VerifyWidthSelector::kContextBands)) {
+      return false;
+    }
+    if (!std::isfinite(*pv) || !std::isfinite(*c0v) || !std::isfinite(*c1v)) return false;
+    if (*pv < 0.0 || (*pv > 0.0 && (*pv < kMinWaveMs || *pv > kMaxWaveMs))) return false;
+    if (*c0v < 0.0 || (*c0v > 0.0 && (*c0v < kMinWaveMs || *c0v > kMaxWaveMs))) return false;
+    if (*c1v < 0.0 || *c1v > kMaxWaveMs) return false;
+    const bool is_cal = cal->boolean();
+    const bool is_plain = plain_cal->boolean();
+    if ((is_cal && *c0v <= 0.0) || (is_plain && *pv <= 0.0)) return false;
+    if (!is_cal && !is_plain) continue;
+    out.push_back(execution::VerifyWidthSelector::PersistedCostCell{
+        .wave_width = static_cast<std::uint32_t>(*wv),
+        .context_band = static_cast<std::uint32_t>(*bv),
+        .plain_ms = is_plain ? *pv : 0.0,
+        .c0 = is_cal ? *c0v : 0.0,
+        .c1 = is_cal ? *c1v : 0.0,
+        .calibrated = is_cal,
+        .plain_calibrated = is_plain,
+    });
+  }
+  return true;
+}
+
 }  // namespace
 
 bool RuntimeTuningRecord::empty() const {
   if (recompute_samples != 0 || restore_samples != 0 || spill_samples != 0 ||
       weight_read_samples != 0 || depth_cost_samples != 0 || prefill_chunk != 0 ||
-      prefill_chunk_samples != 0) {
+      prefill_chunk_samples != 0 || !verify_width_costs.empty()) {
     return false;
   }
   for (std::size_t i = 0; i < config::kMaxWaveCostWidths; ++i) {
@@ -300,6 +374,13 @@ std::optional<std::uint32_t> RuntimeTuningTracker::ObservePrefillChunk(
   return std::min(record_.prefill_chunk, max_allowed_chunk);
 }
 
+void RuntimeTuningTracker::SetVerifyWidthCosts(
+    std::vector<execution::VerifyWidthSelector::PersistedCostCell> cells) {
+  if (cells == record_.verify_width_costs) return;
+  record_.verify_width_costs = std::move(cells);
+  dirty_ = true;
+}
+
 std::string CurrentDeviceFingerprint() {
   static const std::string kFingerprint = [] {
     std::string id = providers::DeviceIdentity("/");
@@ -354,7 +435,8 @@ std::optional<RuntimeTuningRecord> LoadRuntimeTuning(const fs::path& state_dir,
       !ParseOptionalDouble(root, "prefill_chunk_tok_s", rec.prefill_chunk_tok_s, 1e-3, 1e9) ||
       !ParseOptionalU64(root, "prefill_chunk_samples", rec.prefill_chunk_samples) ||
       !ParseOptionalU32(root, "prefill_chunk_probed_max", rec.prefill_chunk_probed_max,
-                        kMaxPrefillChunk)) {
+                        kMaxPrefillChunk) ||
+      !ParseVerifyWidthCosts(root, rec.verify_width_costs)) {
     return std::nullopt;
   }
   if (rec.empty()) return std::nullopt;
@@ -393,7 +475,8 @@ std::expected<void, std::string> SaveRuntimeTuning(const fs::path& state_dir,
       "\"wave_costs\":{},"
       "\"depth_cost_ratio\":{:.6f},\"depth_cost_samples\":{},"
       "\"prefill_chunk\":{},\"prefill_chunk_tok_s\":{:.3f},"
-      "\"prefill_chunk_samples\":{},\"prefill_chunk_probed_max\":{}}}\n",
+      "\"prefill_chunk_samples\":{},\"prefill_chunk_probed_max\":{},"
+      "\"verify_width_costs\":{}}}\n",
       kTuningFormat, std::isfinite(record.recompute_ms_per_token) ? record.recompute_ms_per_token : 0.0,
       record.recompute_samples,
       std::isfinite(record.restore_bytes_per_sec) ? record.restore_bytes_per_sec : 0.0,
@@ -407,7 +490,8 @@ std::expected<void, std::string> SaveRuntimeTuning(const fs::path& state_dir,
       std::isfinite(record.depth_cost_ratio) ? record.depth_cost_ratio : 0.0,
       record.depth_cost_samples, record.prefill_chunk,
       std::isfinite(record.prefill_chunk_tok_s) ? record.prefill_chunk_tok_s : 0.0,
-      record.prefill_chunk_samples, record.prefill_chunk_probed_max);
+      record.prefill_chunk_samples, record.prefill_chunk_probed_max,
+      FormatVerifyWidthCosts(record.verify_width_costs));
 
   const std::string name = TuningFilename(key);
   const auto written = platform::ReplacePrivateFile(*dfd, name.c_str(), payload);

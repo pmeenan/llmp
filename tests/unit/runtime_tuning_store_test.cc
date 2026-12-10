@@ -5,10 +5,12 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 
 #include "runtime/model_settings.h"
 
@@ -183,6 +185,70 @@ TEST(RuntimeTuningStoreTest, AdaptivePrefillChunkProbeAndOverridePrecedence) {
   const auto clamped_out = clamped.ObservePrefillChunk(512, 2048, 0.2, 1024, false);
   EXPECT_FALSE(clamped_out.has_value());
   EXPECT_LE(clamped.record().prefill_chunk, 1024U);
+}
+
+TEST(RuntimeTuningStoreTest, VerifyWidthSelectorCostsRoundTrip) {
+  const fs::path state = MakeTempStateDir("verify-width-costs");
+  const RuntimeTuningKey key{.model_id = "model-vw", .device_fingerprint = "TestGPU"};
+
+  execution::VerifyWidthSelector sel(7U);
+  sel.ObserveCost(1U, 0U, 0U, 10.5);
+  sel.ObserveCost(1U, 0U, 1U, 16.0);
+  sel.ObserveCost(1U, 0U, 3U, 19.0);
+  sel.ObserveCost(1U, 0U, 7U, 25.0);
+
+  RuntimeTuningTracker tracker;
+  tracker.SetVerifyWidthCosts(sel.ExportCosts());
+  EXPECT_TRUE(tracker.dirty());
+  ASSERT_FALSE(tracker.record().empty());
+  ASSERT_TRUE(SaveRuntimeTuning(state, key, tracker.record()).has_value());
+
+  const auto loaded = LoadRuntimeTuning(state, key);
+  ASSERT_TRUE(loaded.has_value());
+  ASSERT_EQ(loaded->verify_width_costs.size(), 1U);
+  const auto& cell = loaded->verify_width_costs[0];
+  EXPECT_EQ(cell.wave_width, 1U);
+  EXPECT_EQ(cell.context_band, 0U);
+  EXPECT_TRUE(cell.calibrated);
+  EXPECT_TRUE(cell.plain_calibrated);
+  EXPECT_NEAR(cell.plain_ms, 10.5, 1e-4);
+  EXPECT_NEAR(cell.c0, 14.5, 1e-4);
+  EXPECT_NEAR(cell.c1, 1.5, 1e-4);
+
+  // Round-trip into a fresh VerifyWidthSelector.
+  execution::VerifyWidthSelector restored(7U);
+  restored.SeedCosts(loaded->verify_width_costs);
+  const auto fit = restored.CostModel(1U, 0U);
+  EXPECT_TRUE(fit.calibrated);
+  EXPECT_TRUE(fit.plain_calibrated);
+  EXPECT_NEAR(fit.plain_ms, 10.5, 1e-4);
+  EXPECT_NEAR(fit.c0, 14.5, 1e-4);
+  EXPECT_NEAR(fit.c1, 1.5, 1e-4);
+
+  // Corrupt / out-of-range verify_width_costs payloads are rejected cleanly.
+  fs::path tuning_file;
+  for (const auto& entry : fs::directory_iterator(state / "tuning")) {
+    if (entry.path().extension() == ".json") {
+      tuning_file = entry.path();
+      break;
+    }
+  }
+  ASSERT_FALSE(tuning_file.empty());
+  const std::array<std::string_view, 5> bad_payloads{{
+      R"({"format":"llmp-runtime-tuning-v1","verify_width_costs":[{"w":0,"b":0,"plain_ms":10.0,"c0":12.0,"c1":1.0,"cal":true,"plain_cal":true}]})",
+      R"({"format":"llmp-runtime-tuning-v1","verify_width_costs":[{"w":1,"b":99,"plain_ms":10.0,"c0":12.0,"c1":1.0,"cal":true,"plain_cal":true}]})",
+      R"({"format":"llmp-runtime-tuning-v1","verify_width_costs":[{"w":1,"b":0,"plain_ms":-1.0,"c0":12.0,"c1":1.0,"cal":true,"plain_cal":true}]})",
+      R"({"format":"llmp-runtime-tuning-v1","verify_width_costs":[{"w":1,"b":0,"plain_ms":10.0,"c0":0.0,"c1":1.0,"cal":true,"plain_cal":true}]})",
+      R"({"format":"llmp-runtime-tuning-v1","verify_width_costs":[{"w":1,"b":0,"plain_ms":10.0,"c0":12.0,"c1":-0.5,"cal":true,"plain_cal":true}]})",
+  }};
+  for (const std::string_view payload : bad_payloads) {
+    std::ofstream out(tuning_file, std::ios::trunc);
+    out << payload;
+    out.close();
+    EXPECT_FALSE(LoadRuntimeTuning(state, key).has_value()) << payload;
+  }
+
+  fs::remove_all(state);
 }
 
 }  // namespace

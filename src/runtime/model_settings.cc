@@ -436,9 +436,6 @@ bool KeyAppliesTo(std::string_view key, const ArtifactFacts& facts) {
   if (key == "draft_rows" || key == "min_draft_confidence") {
     return SupportsSpeculativeDrafting(facts);
   }
-  if (key == "history_rows") {
-    return facts.drafter_architecture.empty();
-  }
   if (key == "wave_form") {
     return SupportsWaveForm(facts);
   }
@@ -462,9 +459,6 @@ bool KeyAppliesTo(std::string_view key, const ModelSettings& settings) {
   }
   if (key == "draft_rows" || key == "min_draft_confidence") {
     return SupportsSpeculativeDrafting(settings);
-  }
-  if (key == "history_rows") {
-    return !settings.drafter;
   }
   if (key == "wave_form") {
     return SupportsWaveForm(settings);
@@ -1539,9 +1533,14 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   const bool hybrid_default = has_drafter && s.speculation.value;
   const bool by_default =
       hybrid_default || (!has_drafter && qualified_class && facts.container == "gguf");
+  const bool is_moe = facts.has_moe || facts.prefill_geometry.experts > 1U;
+  const std::uint32_t default_history_rows =
+      by_default ? ((!is_moe && !s.exact_verify.value) ? kDefaultDenseHistoryRows
+                                                       : kDefaultHistoryRows)
+                 : 0U;
   s.history_rows = Pick<std::uint32_t>(
       U32(entry.Integer("history_rows")), basis("history_rows"), {}, {}, {}, {},
-      by_default ? kDefaultHistoryRows : 0U,
+      default_history_rows,
       hybrid_default
           ? "hybrid history-copy speculation alongside drafter"
           : (by_default ? "a qualified verify without a drafter (GGUF); waves by measured cost"

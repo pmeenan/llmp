@@ -139,6 +139,17 @@ class VerifyWidthSelector {
     }
   };
 
+  struct PersistedCostCell {
+    std::uint32_t wave_width = 0;    // 1..kMaxWaveWidth
+    std::uint32_t context_band = 0;  // 0..kContextBands - 1
+    double plain_ms = 0.0;           // > 0 when plain_calibrated
+    double c0 = 0.0;                 // > 0 when calibrated
+    double c1 = 0.0;                 // >= 0 when calibrated
+    bool calibrated = false;
+    bool plain_calibrated = false;
+    bool operator==(const PersistedCostCell&) const = default;
+  };
+
   struct Selection {
     std::uint32_t width = 0;  // chosen draft prefix w (target verifies 1 + w rows)
     bool probing = false;     // true when probing a wider bucket than the argmax
@@ -173,6 +184,12 @@ class VerifyWidthSelector {
   void ObserveCost(std::uint32_t wave_width, std::size_t context_band, std::uint32_t width,
                    double duration_ms) noexcept;
 
+  // Exports calibrated cells (plain_calibrated || calibrated) for persistence
+  // across restarts/swaps, and seeds cells from persisted cost models so model
+  // swaps start warm with the measured hardware verify slope.
+  std::vector<PersistedCostCell> ExportCosts() const;
+  void SeedCosts(std::span<const PersistedCostCell> cells) noexcept;
+
   void ResetProbeState() noexcept;
 
  private:
@@ -183,6 +200,11 @@ class VerifyWidthSelector {
   struct CostCell {
     std::array<WidthTiming, AcceptanceProfile::kMaxDepth + 1> timings{};
     std::uint8_t plain_probe_attempts = 0;
+    double seeded_plain_ms = 0.0;
+    double seeded_c0 = 0.0;
+    double seeded_c1 = 0.0;
+    bool seeded_calibrated = false;
+    bool seeded_plain = false;
   };
   struct ProbeState {
     std::uint32_t steps_since_probe = 0;

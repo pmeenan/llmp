@@ -681,7 +681,7 @@ TEST(ModelSettings, HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter) {
   for (const char* arch : {"llama", "qwen2"}) {
     const auto by_default = ResolveSettings(entry, dense(arch), nullptr, false);
     ASSERT_TRUE(by_default) << arch << ": " << by_default.error();
-    EXPECT_EQ(by_default->history_rows.value, 7U) << arch;
+    EXPECT_EQ(by_default->history_rows.value, 15U) << arch;
     EXPECT_NE(by_default->history_rows.source, SettingSource::kOverride) << arch;
   }
   const auto off = ResolveSettings(Model("ds"), Facts("deepseek4"), nullptr, false);
@@ -709,12 +709,12 @@ TEST(ModelSettings, HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter) {
     EXPECT_THAT(refused.error(), HasSubstr(arch));
   }
   // With a drafter, multi-row verify is already proven on the model: history_rows
-  // defaults to 7 (hybrid mode) and honors explicit overrides (including 0 to disable).
+  // defaults to 15 on dense (7 on MoE) in hybrid mode and honors explicit overrides.
   auto with_drafter = Model("generic", true);
   const auto hybrid_default =
       ResolveSettings(with_drafter, Facts("deepseek4", "dflash"), nullptr, false);
   ASSERT_TRUE(hybrid_default) << hybrid_default.error();
-  EXPECT_EQ(hybrid_default->history_rows.value, 7U);
+  EXPECT_EQ(hybrid_default->history_rows.value, 15U);
   EXPECT_NE(hybrid_default->history_rows.source, SettingSource::kOverride);
   EXPECT_THAT(hybrid_default->ignored,
               ::testing::Not(::testing::Contains("history_rows (has a drafter)")));
@@ -724,6 +724,7 @@ TEST(ModelSettings, HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter) {
   ASSERT_TRUE(hybrid_custom) << hybrid_custom.error();
   EXPECT_EQ(hybrid_custom->history_rows.value, 5U);
   EXPECT_EQ(hybrid_custom->history_rows.source, SettingSource::kOverride);
+  EXPECT_TRUE(hybrid_custom->ignored.empty());
   with_drafter.overrides["history_rows"] = std::int64_t{0};
   const auto hybrid_off =
       ResolveSettings(with_drafter, Facts("deepseek4", "dflash"), nullptr, false);
@@ -750,7 +751,7 @@ TEST(ModelSettings, GemmaHistoryRowsAreQualifiedAndOnByDefaultAtTheirMeasuredHea
     facts.attention_head_dims = c.heads;
     const auto by_default = ResolveSettings(entry, facts, nullptr, false);
     ASSERT_TRUE(by_default) << by_default.error();
-    EXPECT_EQ(by_default->history_rows.value, 7U);
+    EXPECT_EQ(by_default->history_rows.value, 15U);
     auto off = entry;
     off.overrides["history_rows"] = std::int64_t{0};
     const auto zero = ResolveSettings(off, facts, nullptr, false);
@@ -887,6 +888,63 @@ TEST(ModelSettings, ExactVerifyIsOffByDefaultAndRefusedWhereUnproved) {
   const auto nine = ResolveSettings(entry, gemma("gemma3"), nullptr, false);
   ASSERT_FALSE(nine);
   EXPECT_THAT(nine.error(), HasSubstr("at most 8 verify rows"));
+}
+
+TEST(ModelSettings, DenseVsMoeAndExactVerifyHistoryRowsDefaults) {
+  auto dense_facts = Facts("gemma4");
+  dense_facts.container = "gguf";
+  dense_facts.attention_head_dims = {256, 512};
+  dense_facts.has_moe = false;
+
+  // Dense drafterless qualified GGUF defaults to kDefaultDenseHistoryRows (15).
+  {
+    const auto res = ResolveSettings(Model("g4-dense"), dense_facts, nullptr, false);
+    ASSERT_TRUE(res) << res.error();
+    EXPECT_EQ(res->history_rows.value, llmp::runtime::kDefaultDenseHistoryRows);
+    EXPECT_EQ(res->history_rows.value, 15U);
+  }
+  // MoE (has_moe = true) drafterless qualified GGUF stays at kDefaultHistoryRows (7).
+  {
+    auto moe_facts = dense_facts;
+    moe_facts.has_moe = true;
+    const auto res = ResolveSettings(Model("g4-moe"), moe_facts, nullptr, false);
+    ASSERT_TRUE(res) << res.error();
+    EXPECT_EQ(res->history_rows.value, llmp::runtime::kDefaultHistoryRows);
+    EXPECT_EQ(res->history_rows.value, 7U);
+  }
+  // MoE via prefill_geometry.experts > 1 also stays at 7.
+  {
+    auto moe_geom = dense_facts;
+    moe_geom.prefill_geometry.valid = true;
+    moe_geom.prefill_geometry.experts = 16;
+    const auto res = ResolveSettings(Model("g4-moe-geom"), moe_geom, nullptr, false);
+    ASSERT_TRUE(res) << res.error();
+    EXPECT_EQ(res->history_rows.value, llmp::runtime::kDefaultHistoryRows);
+  }
+  // Dense with exact_verify = true stays at 7 (within kExactVerifyRows = 8).
+  {
+    auto exact_entry = Model("g4-exact");
+    exact_entry.overrides["exact_verify"] = true;
+    const auto res = ResolveSettings(exact_entry, dense_facts, nullptr, false);
+    ASSERT_TRUE(res) << res.error();
+    EXPECT_TRUE(res->exact_verify.value);
+    EXPECT_EQ(res->history_rows.value, llmp::runtime::kDefaultHistoryRows);
+  }
+  // Hybrid with drafter: dense -> 15, MoE -> 7.
+  {
+    auto hybrid_entry = Model("hybrid", true);
+    auto dense_hybrid = Facts("deepseek4", "dflash");
+    dense_hybrid.has_moe = false;
+    const auto res_dense = ResolveSettings(hybrid_entry, dense_hybrid, nullptr, false);
+    ASSERT_TRUE(res_dense) << res_dense.error();
+    EXPECT_EQ(res_dense->history_rows.value, llmp::runtime::kDefaultDenseHistoryRows);
+
+    auto moe_hybrid = dense_hybrid;
+    moe_hybrid.has_moe = true;
+    const auto res_moe = ResolveSettings(hybrid_entry, moe_hybrid, nullptr, false);
+    ASSERT_TRUE(res_moe) << res_moe.error();
+    EXPECT_EQ(res_moe->history_rows.value, llmp::runtime::kDefaultHistoryRows);
+  }
 }
 
 // An approved checkpoint's envelope is its default (D-119), not a bound: a
@@ -1886,11 +1944,13 @@ TEST(ModelSettings, CapabilityPredicatesAndKeyApplicability) {
   ArtifactFacts gemma_drafted = Facts("gemma4", "gemma4-assistant");
   EXPECT_TRUE(SupportsSpeculativeDrafting(gemma_drafted));
   EXPECT_TRUE(KeyAppliesTo("draft_rows", gemma_drafted));
+  EXPECT_TRUE(KeyAppliesTo("history_rows", gemma_drafted));
   EXPECT_TRUE(KeyAppliesTo("min_draft_confidence", gemma_drafted));
   ModelEntry drafted_entry = Model("g-draft", true);
   drafted_entry.overrides["min_draft_confidence"] = 0.65;
   const ModelSettings drafted_settings = Resolved(drafted_entry, gemma_drafted);
   EXPECT_TRUE(KeyAppliesTo("min_draft_confidence", drafted_settings));
+  EXPECT_TRUE(KeyAppliesTo("history_rows", drafted_settings));
   EXPECT_THAT(drafted_settings.Summary(), HasSubstr("min_draft_confidence=0.65 (override)"));
   const ModelSettings plain_gemma_settings = Resolved(Model("g"), gemma_facts);
   EXPECT_FALSE(KeyAppliesTo("min_draft_confidence", plain_gemma_settings));
@@ -1902,6 +1962,7 @@ TEST(ModelSettings, CapabilityPredicatesAndKeyApplicability) {
   EXPECT_TRUE(KeyAppliesTo("image_steps", image_facts));
   EXPECT_FALSE(KeyAppliesTo("context", image_facts));
   EXPECT_FALSE(KeyAppliesTo("draft_rows", image_facts));
+  EXPECT_FALSE(KeyAppliesTo("history_rows", image_facts));
 }
 
 TEST(ModelSettings, DraftVocabularyUsesTheActualHeadRows) {

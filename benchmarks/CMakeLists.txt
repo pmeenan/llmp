@@ -600,4 +600,12 @@ if(LLMP_CUDA)
   target_link_libraries(llmp_encoder_bench PRIVATE llmp_runtime_serving llmp_chat
                                                    llmp_test_artifact_writer llmp_base llmp_warnings)
   target_link_options(llmp_encoder_bench PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
+
+  # Multi-row verify-equivalence (KL, max |dlogprob|, mean |dNLL|, argmax) and
+  # linear verify cost-curve (plain_ms, c0, c1) qualification tool (M3.9 Wave 4).
+  add_executable(llmp_verify_equiv_check verify_equiv_check.cc)
+  target_link_libraries(llmp_verify_equiv_check PRIVATE llmp_runtime_serving llmp_json
+                                                        llmp_base llmp_warnings)
+  target_link_options(llmp_verify_equiv_check PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
 endif()

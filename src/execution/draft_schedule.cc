@@ -189,8 +189,11 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
   const double prior_plain_ratio = std::max(0.65, 0.85 - (0.015 * static_cast<double>(c - 1U)));
 
   const CostCell& cell = costs_[WaveIndex(c)][band];
-  const bool has_plain = cell.timings[0].count > 0U && std::isfinite(cell.timings[0].mean_ms) &&
-                         cell.timings[0].mean_ms > 1e-6;
+  const bool has_live_plain = cell.timings[0].count > 0U &&
+                              std::isfinite(cell.timings[0].mean_ms) &&
+                              cell.timings[0].mean_ms > 1e-6;
+  const bool has_plain = has_live_plain || cell.seeded_plain;
+  const double observed_plain_ms = has_live_plain ? cell.timings[0].mean_ms : cell.seeded_plain_ms;
 
   // Fit OLS strictly over positive widths w >= 1 (which include the fixed
   // drafter pass); w == 0 is priced separately at plain_ms.
@@ -238,19 +241,23 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
   }
 
   if (!calibrated) {
-    if (n_pos > 0U) {
+    if (cell.seeded_calibrated) {
+      c0 = cell.seeded_c0;
+      c1 = cell.seeded_c1;
+      calibrated = true;
+    } else if (n_pos > 0U) {
       const double anchored_c0 = anchor_c0_sum / static_cast<double>(n_pos);
       if (std::isfinite(anchored_c0) && anchored_c0 > 1e-6) {
         c0 = anchored_c0;
         c1 = anchored_c0 * prior_c1;
       }
     } else if (has_plain) {
-      c0 = cell.timings[0].mean_ms / prior_plain_ratio;
+      c0 = observed_plain_ms / prior_plain_ratio;
       c1 = c0 * prior_c1;
     }
   }
 
-  const double plain_ms = has_plain ? cell.timings[0].mean_ms : (prior_plain_ratio * c0);
+  const double plain_ms = has_plain ? observed_plain_ms : (prior_plain_ratio * c0);
   return LinearCost{.plain_ms = plain_ms,
                     .c0 = c0,
                     .c1 = c1,
@@ -339,7 +346,8 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   if (best_w > 0U && state.steps_since_probe >= 1U &&
       (wave_width >= 2U || AvgExpectedTokens(profiles, best_w) < 3.0)) {
     const CostCell& cell = costs_[WaveIndex(wave_width)][band];
-    if (cell.timings[0].count == 0U && cell.plain_probe_attempts < kMaxPlainProbeAttempts) {
+    if (cell.timings[0].count == 0U && !cell.seeded_plain &&
+        cell.plain_probe_attempts < kMaxPlainProbeAttempts) {
       std::uint32_t total_pos_obs = 0;
       for (std::size_t w = 1; w < cell.timings.size(); ++w) {
         total_pos_obs += cell.timings[w].count;
@@ -460,6 +468,45 @@ void VerifyWidthSelector::ObserveCost(std::uint32_t wave_width, std::size_t cont
   ++t.count;
   const double alpha = std::max(1.0 / static_cast<double>(t.count), 1.0 / 32.0);
   t.mean_ms = (t.count == 1U) ? duration_ms : (t.mean_ms + (alpha * (duration_ms - t.mean_ms)));
+}
+
+std::vector<VerifyWidthSelector::PersistedCostCell> VerifyWidthSelector::ExportCosts() const {
+  std::vector<PersistedCostCell> out;
+  for (std::uint32_t c = 1; c <= kMaxWaveWidth; ++c) {
+    for (std::size_t band = 0; band < kContextBands; ++band) {
+      const LinearCost lc = CostModel(c, band);
+      if (!lc.calibrated && !lc.plain_calibrated) continue;
+      out.push_back(PersistedCostCell{
+          .wave_width = c,
+          .context_band = static_cast<std::uint32_t>(band),
+          .plain_ms = lc.plain_calibrated ? lc.plain_ms : 0.0,
+          .c0 = lc.calibrated ? lc.c0 : 0.0,
+          .c1 = lc.calibrated ? lc.c1 : 0.0,
+          .calibrated = lc.calibrated,
+          .plain_calibrated = lc.plain_calibrated,
+      });
+    }
+  }
+  return out;
+}
+
+void VerifyWidthSelector::SeedCosts(std::span<const PersistedCostCell> cells) noexcept {
+  for (const PersistedCostCell& in : cells) {
+    if (in.wave_width == 0U || in.wave_width > kMaxWaveWidth || in.context_band >= kContextBands) {
+      continue;
+    }
+    CostCell& dst = costs_[WaveIndex(in.wave_width)][in.context_band];
+    if (in.plain_calibrated && std::isfinite(in.plain_ms) && in.plain_ms > 1e-6) {
+      dst.seeded_plain_ms = in.plain_ms;
+      dst.seeded_plain = true;
+    }
+    if (in.calibrated && std::isfinite(in.c0) && in.c0 > 1e-6 && std::isfinite(in.c1) &&
+        in.c1 >= 0.0) {
+      dst.seeded_c0 = in.c0;
+      dst.seeded_c1 = in.c1;
+      dst.seeded_calibrated = true;
+    }
+  }
 }
 
 void VerifyWidthSelector::ResetProbeState() noexcept {

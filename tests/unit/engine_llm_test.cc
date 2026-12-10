@@ -5160,4 +5160,31 @@ TEST_F(EngineLlmTest, CrossHistoryBranchReuseNeverLeaksAcrossPrincipals) {
   llm_->set_cross_history_pool(nullptr);
 }
 
+TEST_F(EngineLlmTest, VerifyWidthSelectorCostsPersistAcrossModelRestart) {
+  Start(/*drafters=*/true, /*speculate=*/true);
+  auto* spec = rt::LlmTestAccess::Speculative(*llm_);
+  ASSERT_NE(spec, nullptr);
+  // Calibrate (C=1, band=0) on the live VerifyWidthSelector.
+  spec->ObserveVerifyCost(1U, 128U, 0U, 11.0);
+  spec->ObserveVerifyCost(1U, 128U, 1U, 17.0);
+  spec->ObserveVerifyCost(1U, 128U, 3U, 21.0);
+  spec->ObserveVerifyCost(1U, 128U, 7U, 29.0);
+  const auto before = spec->verify_width().CostModel(1U, 0U);
+  ASSERT_TRUE(before.calibrated);
+  ASSERT_TRUE(before.plain_calibrated);
+  rt::LlmTestAccess::PersistRuntimeTuning(*llm_);
+
+  // Tear down and restart Llm with the same state directory (simulating model swap).
+  Stop();
+  Start(/*drafters=*/true, /*speculate=*/true);
+  auto* spec2 = rt::LlmTestAccess::Speculative(*llm_);
+  ASSERT_NE(spec2, nullptr);
+  const auto after = spec2->verify_width().CostModel(1U, 0U);
+  EXPECT_TRUE(after.calibrated);
+  EXPECT_TRUE(after.plain_calibrated);
+  EXPECT_NEAR(after.plain_ms, 11.0, 1e-4);
+  EXPECT_NEAR(after.c0, 15.0, 1e-4);
+  EXPECT_NEAR(after.c1, 2.0, 1e-4);
+}
+
 }  // namespace

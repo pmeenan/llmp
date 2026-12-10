@@ -18,8 +18,10 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "config/node_config.h"
+#include "execution/draft_schedule.h"
 #include "runtime/model_settings.h"
 
 namespace llmp::runtime {
@@ -56,6 +58,9 @@ struct RuntimeTuningRecord {
   double prefill_chunk_tok_s = 0.0;
   std::uint64_t prefill_chunk_samples = 0;
   std::uint32_t prefill_chunk_probed_max = 0;
+
+  // Calibrated VerifyWidthSelector (plain_ms, c0, c1) per (wave_width, context_band).
+  std::vector<execution::VerifyWidthSelector::PersistedCostCell> verify_width_costs;
 
   bool empty() const;
 };
@@ -101,6 +106,9 @@ class RuntimeTuningTracker {
                                                    double elapsed_seconds,
                                                    std::uint32_t max_allowed_chunk,
                                                    bool free_vram_ok);
+
+  // Updates persisted VerifyWidthSelector calibrated cost cells when changed.
+  void SetVerifyWidthCosts(std::vector<execution::VerifyWidthSelector::PersistedCostCell> cells);
 
   const RuntimeTuningRecord& record() const { return record_; }
   bool dirty() const { return dirty_; }

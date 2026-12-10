@@ -385,6 +385,30 @@ TEST(ComponentSetupTest, TheHistoryVerifyFrontierIsMeasuredAndAbsentWithoutIt) {
              shape.segments.front().rows == 8 && shape.segments.front().outputs == 8;
     }));
   }
+  // Dense H = 15 (verify_rows = 16 > 8): emits compact canonical verify buckets
+  // {2, 4, 8, 16} (4 shapes per wave width/greedy), avoiding 15 separate graphs.
+  {
+    std::array<md::StateLayoutDerived, 1> dense_layouts{};
+    dense_layouts[0].context = 512;
+    dense_layouts[0].max_rows = 32;
+    const en::DecodingMode dense_history{.kind = en::DecodingMode::Kind::kSpeculative,
+                                         .drafters = {},
+                                         .combine = en::DecodingMode::Drafters::kCascade,
+                                         .row_invariant = false,
+                                         .history_depth = 15};
+    EXPECT_EQ(dense_history.verify_rows(), 16U);
+    const auto dense_shapes = rt::ComponentSetupShapes(dense_layouts, batching, 4, 256,
+                                                       dense_history, nullptr, {}, true);
+    ASSERT_TRUE(dense_shapes) << dense_shapes.error();
+    std::vector<std::uint32_t> verify_widths_c1_greedy;
+    for (const auto& shape : *dense_shapes) {
+      if (shape.stage == 0 && shape.phase == pl::Phase::kVerify && shape.segments.size() == 1 &&
+          shape.segments.front().greedy) {
+        verify_widths_c1_greedy.push_back(shape.segments.front().rows);
+      }
+    }
+    EXPECT_EQ(verify_widths_c1_greedy, (std::vector<std::uint32_t>{2U, 4U, 8U, 16U}));
+  }
   // A verify wider than the target's rows is refused.
   layouts[0].max_rows = 3;
   EXPECT_FALSE(rt::ComponentSetupShapes(layouts, batching, 4, 256, history));

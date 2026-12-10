@@ -529,4 +529,91 @@ TEST(VerifyWidthSelectorTest, PlainCalibrationProbeAndC1HighAcceptanceUnregresse
   }
 }
 
+TEST(VerifyWidthSelectorTest, ExportAndSeedCostsWarmStartAndLiveOverride) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector src(7U);
+
+  // Calibrate two cells: (C=1, band=0) and (C=4, band=1).
+  src.ObserveCost(1U, 0U, 0U, 12.0);
+  src.ObserveCost(1U, 0U, 1U, 18.0);
+  src.ObserveCost(1U, 0U, 3U, 22.0);
+  src.ObserveCost(1U, 0U, 7U, 30.0);
+
+  src.ObserveCost(4U, 1U, 0U, 30.0);
+  src.ObserveCost(4U, 1U, 1U, 45.0);
+  src.ObserveCost(4U, 1U, 2U, 50.0);
+  src.ObserveCost(4U, 1U, 3U, 55.0);
+
+  const auto exported = src.ExportCosts();
+  ASSERT_EQ(exported.size(), 2U);
+
+  // Seed a fresh selector: immediately starts warm without cold re-exploration.
+  VerifyWidthSelector dst(7U);
+  dst.SeedCosts(exported);
+
+  const auto c1 = dst.CostModel(1U, 0U);
+  EXPECT_TRUE(c1.calibrated);
+  EXPECT_TRUE(c1.plain_calibrated);
+  EXPECT_NEAR(c1.plain_ms, 12.0, 1e-6);
+  EXPECT_NEAR(c1.c0, 16.0, 1e-6);
+  EXPECT_NEAR(c1.c1, 2.0, 1e-6);
+
+  const auto c4 = dst.CostModel(4U, 1U);
+  EXPECT_TRUE(c4.calibrated);
+  EXPECT_TRUE(c4.plain_calibrated);
+  EXPECT_NEAR(c4.plain_ms, 30.0, 1e-6);
+  EXPECT_NEAR(c4.c0, 40.0, 1e-6);
+  EXPECT_NEAR(c4.c1, 5.0, 1e-6);
+
+  // Export from seeded selector without new observations is lossless.
+  EXPECT_EQ(dst.ExportCosts(), exported);
+
+  // Seeded plain_ms skips the cold one-time plain calibration probe on C=4.
+  std::array<AcceptanceProfile, 4> profs;
+  for (auto& p : profs) {
+    for (int i = 0; i < 20; ++i) {
+      p.Observe(ProposalSource::kLearnedDrafter, 3U, 3U);
+    }
+  }
+  const std::array<const AcceptanceProfile*, 4> c4_ptrs{&profs[0], &profs[1], &profs[2], &profs[3]};
+  dst.ObserveCost(4U, 1U, 3U, 55.0);
+  dst.ObserveCost(4U, 1U, 3U, 55.0);
+  const auto first = dst.Choose(c4_ptrs, 4096U, 7U);
+  EXPECT_GT(first.width, 0U);
+  dst.ObserveStep(c4_ptrs, 4096U, first);
+  const auto second = dst.Choose(c4_ptrs, 4096U, 7U);
+  EXPECT_GT(second.width, 0U);  // no cold w == 0 probe fired
+
+  // Live observations supersede seeded values once live OLS / live plain arrives.
+  dst.ObserveCost(1U, 0U, 0U, 15.0);
+  dst.ObserveCost(1U, 0U, 1U, 23.0);
+  dst.ObserveCost(1U, 0U, 3U, 29.0);
+  dst.ObserveCost(1U, 0U, 7U, 41.0);
+  const auto updated = dst.CostModel(1U, 0U);
+  EXPECT_TRUE(updated.calibrated);
+  EXPECT_TRUE(updated.plain_calibrated);
+  EXPECT_NEAR(updated.plain_ms, 15.0, 1e-6);
+  EXPECT_NEAR(updated.c0, 20.0, 1e-6);
+  EXPECT_NEAR(updated.c1, 3.0, 1e-6);
+
+  // Bad / corrupt seeded cells (out-of-range, NaN, Inf, negative, zero c0)
+  // are safely ignored without poisoning VerifyWidthSelector.
+  VerifyWidthSelector guarded(7U);
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::array<VerifyWidthSelector::PersistedCostCell, 6> bad_cells{{
+      {.wave_width = 0U, .context_band = 0U, .plain_ms = 5.0, .c0 = 6.0, .c1 = 1.0, .calibrated = true, .plain_calibrated = true},
+      {.wave_width = VerifyWidthSelector::kMaxWaveWidth + 1U, .context_band = 0U, .plain_ms = 5.0, .c0 = 6.0, .c1 = 1.0, .calibrated = true, .plain_calibrated = true},
+      {.wave_width = 1U, .context_band = static_cast<std::uint32_t>(VerifyWidthSelector::kContextBands), .plain_ms = 5.0, .c0 = 6.0, .c1 = 1.0, .calibrated = true, .plain_calibrated = true},
+      {.wave_width = 1U, .context_band = 0U, .plain_ms = nan, .c0 = inf, .c1 = 1.0, .calibrated = true, .plain_calibrated = true},
+      {.wave_width = 1U, .context_band = 0U, .plain_ms = -5.0, .c0 = 0.0, .c1 = -1.0, .calibrated = true, .plain_calibrated = true},
+      {.wave_width = 1U, .context_band = 0U, .plain_ms = 1e-9, .c0 = 10.0, .c1 = -0.1, .calibrated = true, .plain_calibrated = true},
+  }};
+  guarded.SeedCosts(bad_cells);
+  EXPECT_TRUE(guarded.ExportCosts().empty());
+  const auto uncal = guarded.CostModel(1U, 0U);
+  EXPECT_FALSE(uncal.calibrated);
+  EXPECT_FALSE(uncal.plain_calibrated);
+}
+
 }  // namespace
