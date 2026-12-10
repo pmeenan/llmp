@@ -56,6 +56,7 @@
 
 #include "components/component.h"
 #include "components/defs.h"
+#include "components/lilicorr_head.h"
 #include "components/spatial_stream.h"
 #include "components/step.h"
 #include "format/encoding.h"
@@ -415,7 +416,7 @@ std::expected<void, std::string> ProjectedReference(RefIO& io) {
 
 // --------------------------------------------------------------- head.linear
 
-constexpr std::array kHeadParams{
+constexpr std::array kHeadBaseParams{
     // The output rows gathered (each segment's last `outputs`); false: every
     // row is an output (a drafter's).
     ParamSpec{.name = "gather",
@@ -513,6 +514,14 @@ constexpr std::array kHeadParams{
               .most = 1,
               .fallback = 0.0},
 };
+constexpr auto kHeadParams = [] {
+  std::array<ParamSpec, kHeadBaseParams.size() + kLiLiCorrParams.size()> out{};
+  for (std::size_t i = 0; i < kHeadBaseParams.size(); ++i) out[i] = kHeadBaseParams[i];
+  for (std::size_t i = 0; i < kLiLiCorrParams.size(); ++i) {
+    out[kHeadBaseParams.size() + i] = kLiLiCorrParams[i];
+  }
+  return out;
+}();
 enum : std::uint16_t {
   kHeadWeight,
   kHeadProjection,
@@ -529,10 +538,11 @@ enum : std::uint16_t {
   kHiddenOut,
   kHiddenOutBias,
   kMarkovFoldWeight,
-  kMarkovFoldBias
+  kMarkovFoldBias,
+  kLiLiCorrBaseRole
 };
 constexpr std::array<format::Encoding, 1> kI32Only{format::Encoding::kI32};
-constexpr std::array kHeadRoles{
+constexpr std::array kHeadBaseRoles{
     WeightRole{.name = "weight"},
     WeightRole{.name = "projection"},
     WeightRole{.name = "ids", .encodings = kI32Only},
@@ -549,6 +559,14 @@ constexpr std::array kHeadRoles{
     WeightRole{.name = "hidden_out_bias", .encodings = kNormEncodings, .f32_read = true},
     WeightRole{.name = "markov_fold_weight"},
     WeightRole{.name = "markov_fold_bias", .encodings = kNormEncodings, .f32_read = true}};
+constexpr auto kHeadRoles = [] {
+  std::array<WeightRole, kHeadBaseRoles.size() + kLiLiCorrRoles.size()> out{};
+  for (std::size_t i = 0; i < kHeadBaseRoles.size(); ++i) out[i] = kHeadBaseRoles[i];
+  for (std::size_t i = 0; i < kLiLiCorrRoles.size(); ++i) {
+    out[kHeadBaseRoles.size() + i] = kLiLiCorrRoles[i];
+  }
+  return out;
+}();
 
 // By the vocabulary: the output matrix by its rows, the logits gathered
 // (each output row's logits, F32) where something needs them whole.
@@ -620,6 +638,17 @@ std::expected<std::vector<RoleShape>, std::string> HeadShapes(const Instance& in
     }
   } else if (in.params.Flag("markov_folded")) {
     return std::unexpected("markov_folded requires markov_rnn");
+  }
+  if (in.params.Int("lilicorr_topk") != 0) {
+    if (in.params.Flag("markov") || in.params.Flag("markov_rnn") || in.params.Flag("selected") ||
+        in.params.Int("selector_top_k") != 0 || in.params.Int("rows") != 0 ||
+        !in.params.Flag("gather") || HeadFeatures(in) != 0) {
+      return std::unexpected(
+          "a LiLiCorr head gathers its output rows of its full, unselected vocabulary");
+    }
+    if (auto ok = LiLiCorrShapes(in, kLiLiCorrBaseRole, out); !ok) {
+      return std::unexpected(ok.error());
+    }
   }
   return out;
 }
@@ -1157,6 +1186,15 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
     return out;
   }
   logits = apply_softcap(logits);
+  if (f.instance.params.Int("lilicorr_topk") != 0) {
+    FragmentOut out{.stream = f.stream, .logits = logits};
+    if (f.step.greedy()) {
+      auto walked = LiLiCorrWalk(f, logits, rows, kLiLiCorrBaseRole);
+      if (!walked) return std::unexpected(walked.error());
+      out.greedy = *walked;
+    }
+    return out;
+  }
   if (f.instance.params.Int("selector_top_k") != 0) {
     FragmentOut out{.stream = f.stream, .logits = logits};
     if (f.step.greedy()) {
@@ -1520,6 +1558,9 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
       row0 += s.rows;
     }
     return {};
+  }
+  if (in.params.Int("lilicorr_topk") != 0) {
+    return LiLiCorrReference(io, io.logits, selected, vocab, kLiLiCorrBaseRole);
   }
   io.features_out.clear();
   io.confidence_out.clear();

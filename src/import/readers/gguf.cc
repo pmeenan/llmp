@@ -16,6 +16,7 @@
 #include <format>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -767,6 +768,84 @@ std::expected<Checkpoint, Error> Assemble(
       s.format = w.format;
       s.part = format::PartRole::kTensorScale;
       s.experts = false;
+    }
+  }
+  // Remap NVIDIA's LiLiCorr GGUF exporter's trailing `blk.<B+k>.*` corrector
+  // layers (k=0..L-1) and `blk.<B+L>.*` feature MLP onto their canonical
+  // `lilicorr.*` tensor names so they never collide with trunk `blk.{layer}.*`.
+  if (c.architecture == "dflash") {
+    const auto bc_it = meta.find("dflash.block_count");
+    const auto lc_it = meta.find("lilicorr.num_layers");
+    const auto* bc = bc_it != meta.end() ? std::get_if<std::int64_t>(&bc_it->second) : nullptr;
+    const auto* lc = lc_it != meta.end() ? std::get_if<std::int64_t>(&lc_it->second) : nullptr;
+    if (bc != nullptr && *bc > 0 && lc != nullptr && *lc > 0) {
+      if (*lc > std::numeric_limits<std::int64_t>::max() - *bc) {
+        return Fail(Rule::kContainer,
+                    "LiLiCorr GGUF block_count + lilicorr.num_layers overflows int64", 0);
+      }
+      const std::int64_t feat_blk = *bc + *lc;
+      std::set<std::string, std::less<>> tensor_names;
+      for (const Tensor& t : c.tensors) {
+        tensor_names.insert(t.name);
+      }
+      static constexpr std::array<std::pair<std::string_view, std::string_view>, 11> kLayerMap{{
+          {"attn_norm.weight", "attn_norm.weight"},
+          {"attn_output.weight", "attn.out_proj.weight"},
+          {"attn_output.weight_scale_2", "attn.out_proj.weight_scale_2"},
+          {"attn_output.bias", "attn.out_proj.bias"},
+          {"ffn_norm.weight", "mlp_norm.weight"},
+          {"ffn_up.weight", "mlp.up_proj.weight"},
+          {"ffn_up.weight_scale_2", "mlp.up_proj.weight_scale_2"},
+          {"ffn_up.bias", "mlp.up_proj.bias"},
+          {"ffn_down.weight", "mlp.down_proj.weight"},
+          {"ffn_down.weight_scale_2", "mlp.down_proj.weight_scale_2"},
+          {"ffn_down.bias", "mlp.down_proj.bias"},
+      }};
+      static constexpr std::array<std::pair<std::string_view, std::string_view>, 6> kFeatMap{{
+          {"ffn_norm.weight", "lilicorr.feature_norm.weight"},
+          {"ffn_norm.bias", "lilicorr.feature_norm.bias"},
+          {"ffn_up.weight", "lilicorr.feature_mlp.up_proj.weight"},
+          {"ffn_up.bias", "lilicorr.feature_mlp.up_proj.bias"},
+          {"ffn_down.weight", "lilicorr.feature_mlp.down_proj.weight"},
+          {"ffn_down.bias", "lilicorr.feature_mlp.down_proj.bias"},
+      }};
+      for (std::size_t i = 0; i < c.tensors.size(); ++i) {
+        Tensor& t = c.tensors[i];
+        if (!t.name.starts_with("blk.")) continue;
+        const std::size_t dot = t.name.find('.', 4);
+        if (dot == std::string::npos) continue;
+        std::int64_t blk = -1;
+        const auto [ptr, ec] =
+            std::from_chars(t.name.data() + 4, t.name.data() + dot, blk);
+        if (ec != std::errc{} || ptr != t.name.data() + dot || blk < *bc) continue;
+        const std::string_view tail(t.name.data() + dot + 1, t.name.size() - dot - 1);
+        std::string renamed;
+        if (blk < feat_blk) {
+          for (const auto& [src, dst] : kLayerMap) {
+            if (tail == src) {
+              renamed = std::format("lilicorr.layers.{}.{}", blk - *bc, dst);
+              break;
+            }
+          }
+        } else if (blk == feat_blk) {
+          for (const auto& [src, dst] : kFeatMap) {
+            if (tail == src) {
+              renamed = std::string(dst);
+              break;
+            }
+          }
+        }
+        if (!renamed.empty()) {
+          if (tensor_names.contains(renamed)) {
+            return Fail(Rule::kContainer,
+                        "LiLiCorr GGUF trailing block remap collides with an existing tensor",
+                        t.extent.file, ItemKind::kTensor, i);
+          }
+          tensor_names.erase(t.name);
+          tensor_names.insert(renamed);
+          t.name = std::move(renamed);
+        }
+      }
     }
   }
   c.metadata.reserve(meta.size());

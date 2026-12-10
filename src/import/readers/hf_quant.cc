@@ -1280,7 +1280,22 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
 
 std::expected<std::optional<Quantization>, Error> RecognizeQuantization(json::Value config,
                                                                         const json::Value* hf) {
-  if (const auto mlx = config.find("quantization"); mlx && mlx->is_object()) {
+  if (const auto qobj = config.find("quantization"); qobj && qobj->is_object()) {
+    if (const auto qfmt = StringMember(*qobj, "qformat_weight")) {
+      const auto act_val = qobj->find("qscheme_act");
+      const bool bad_act =
+          act_val && !act_val->is_null() && (!act_val->is_string() || act_val->string() != "TENSOR");
+      if (*qfmt != "fp8_e4m3" || bad_act) {
+        return Refuse(Rule::kUnsupported, "an unsupported Mistral quantization format");
+      }
+      if (hf != nullptr) {
+        return Refuse(Rule::kConfig,
+                      "Mistral params.json quantization and hf_quant_config.json cannot both "
+                      "appear");
+      }
+      return Quantization{
+          .method = "mistral_fp8", .algorithm = "FP8", .scheme = QuantScheme::kFp8Tensor};
+    }
     return Refuse(Rule::kUnsupported, "an MLX quantization, which the MLX reader reads");
   }
   const auto qc = config.find("quantization_config");
@@ -1379,7 +1394,9 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     }
   }
   const std::string_view kScale =
-      q.scheme == QuantScheme::kFp8Scaled ? ".weight_scale_inv" : ".weight_scale";
+      q.method == "mistral_fp8"
+          ? ".qscale_weight"
+          : (q.scheme == QuantScheme::kFp8Scaled ? ".weight_scale_inv" : ".weight_scale");
   // A part recorded as empty (zero elements: skipped by the safetensors
   // reader) would read as absent, and change the pairing: an empty block
   // scale would leave its weight dense, an empty tensor scale would drop
@@ -1401,11 +1418,13 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       return Refuse(Rule::kQuantization, "a quantized weight with an empty part");
     }
     const bool scale = name.ends_with(kScale) || name.ends_with(".weight_scale") ||
-                       name.ends_with(".weight_scale_inv") || name.ends_with(".weight_scale_2");
+                       name.ends_with(".weight_scale_inv") || name.ends_with(".weight_scale_2") ||
+                       name.ends_with(".qscale_weight");
     const bool weight =
         name.ends_with(".weight") &&
         (find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale") ||
          find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale_inv") ||
+         find(std::string(name.substr(0, name.size() - 7)) + ".qscale_weight") ||
          find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale.nvfp4_csf_fixed") ||
          find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale.mxfp4_csf_fixed") ||
          find(std::string(name.substr(0, name.size() - 7)) + ".scale.mxfp4_csf_fixed") ||
@@ -2565,8 +2584,11 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
             q.scheme == QuantScheme::kFp8Scaled ? std::nullopt : find(module + ".weight_scale_2"),
         .block_rows = q.block_rows,
         .block_cols = q.block_cols,
-        .fp8_inputs = *scheme == QuantScheme::kFp8Tensor ? find(module + ".input_scale").has_value()
-                                                         : q.fp8_dynamic_inputs};
+        .fp8_inputs =
+            *scheme == QuantScheme::kFp8Tensor
+                ? find(module + (q.method == "mistral_fp8" ? ".qscale_act" : ".input_scale"))
+                      .has_value()
+                : q.fp8_dynamic_inputs};
     if (!pair.tensor_scale && *scheme == QuantScheme::kNvfp4) {
       pair.tensor_scale = inherited(module);
     }

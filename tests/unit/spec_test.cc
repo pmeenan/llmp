@@ -5901,5 +5901,303 @@ TEST(SpecMappingTest, Inkling2MiniGgufBothDialectsSynthesizeValidateAndTapIdenti
   }
 }
 
+TEST(MappingTest, Mistral4EagleMappingValidatesAndComposesOntoMistral4) {
+  ASSERT_TRUE(ValidateMapping(mappings::Mistral4EagleMapping()).has_value());
+  EXPECT_EQ(FindMapping("mistral4_eagle", "safetensors"), &mappings::Mistral4EagleMapping());
+
+  const auto f32 = [](std::initializer_list<std::uint64_t> ne) {
+    return ir::Dense(format::Encoding::kF32, *format::ShapeOf(ne));
+  };
+
+  // Minimal 2-layer mistral4 target stage.
+  ModelSpec target;
+  Stage& ts = target.stages.emplace_back();
+  ts.name = "target";
+  ts.context = 1048576;
+  ts.stream.width = 4096;
+  ts.embedding = ComponentRef{.kind = "embedding.token",
+                              .version = 1,
+                              .weights = {{.role = "table", .tensor = "token_embd.weight"}}};
+  ts.layers.resize(2);
+  ts.heads.final_norm = ComponentRef{
+      .kind = "norm.rms", .version = 1, .weights = {{.role = "weight", .tensor = "output_norm.weight"}}};
+  ts.heads.output = ComponentRef{
+      .kind = "head.linear", .version = 1, .weights = {{.role = "weight", .tensor = "output.weight"}}};
+
+  Source drafter;
+  drafter.architecture = "mistral4_eagle";
+  drafter.container = "safetensors";
+  drafter.tensors = {
+      {"eagle_linear.weight", f32({8192, 4096})},
+      {"blk.0.attn_norm.weight", f32({4096})},
+      {"blk.0.attn_q_a.weight", f32({4096, 1024})},
+      {"blk.0.attn_q_a_norm.weight", f32({1024})},
+      {"blk.0.attn_q_b.weight", f32({1024, 4096})},
+      {"blk.0.attn_kv_a_mqa.weight", f32({4096, 320})},
+      {"blk.0.attn_kv_a_norm.weight", f32({256})},
+      {"blk.0.attn_kv_b.weight", f32({256, 6144})},
+      {"blk.0.attn_output.weight", f32({4096, 4096})},
+      {"blk.0.ffn_norm.weight", f32({4096})},
+      {"blk.0.ffn_gate.weight", f32({4096, 12288})},
+      {"blk.0.ffn_up.weight", f32({4096, 12288})},
+      {"blk.0.ffn_down.weight", f32({12288, 4096})},
+      {"blk.1.attn_norm.weight", f32({4096})},
+      {"blk.1.attn_q_a.weight", f32({4096, 1024})},
+      {"blk.1.attn_q_a_norm.weight", f32({1024})},
+      {"blk.1.attn_q_b.weight", f32({1024, 4096})},
+      {"blk.1.attn_kv_a_mqa.weight", f32({4096, 320})},
+      {"blk.1.attn_kv_a_norm.weight", f32({256})},
+      {"blk.1.attn_kv_b.weight", f32({256, 6144})},
+      {"blk.1.attn_output.weight", f32({4096, 4096})},
+      {"blk.1.ffn_norm.weight", f32({4096})},
+      {"blk.1.ffn_gate.weight", f32({4096, 12288})},
+      {"blk.1.ffn_up.weight", f32({4096, 12288})},
+      {"blk.1.ffn_down.weight", f32({12288, 4096})},
+      {"output_norm.weight", f32({4096})},
+  };
+  const std::vector<SourceValue> values = {
+      {"block_count", std::int64_t{2}},
+      {"context_length", std::int64_t{1048576}},
+      {"embedding_length", std::int64_t{4096}},
+      {"feed_forward_length", std::int64_t{12288}},
+      {"attention.head_count", std::int64_t{32}},
+      {"attention.layer_norm_rms_epsilon", 1e-6},
+      {"attention.q_lora_rank", std::int64_t{1024}},
+      {"attention.kv_lora_rank", std::int64_t{256}},
+      {"attention.qk_nope_length", std::int64_t{64}},
+      {"rope.dimension_count", std::int64_t{64}},
+      {"attention.value_length_mla", std::int64_t{128}},
+      {"rope.freq_base", 10000.0},
+      {"rope.scaling.factor", 128.0},
+      {"rope.scaling.original_context_length", std::int64_t{8192}},
+      {"rope.scaling.yarn_beta_fast", 32.0},
+      {"rope.scaling.yarn_beta_slow", 1.0},
+      {"attention.temperature_scale", 0.1},
+      {"attention.temperature_length", std::int64_t{8192}},
+      {"tie_word_embeddings", false},
+      {"yarn.apply_scale", false},
+  };
+
+  auto composed = ComposeDrafter(target, mappings::Mistral4Mapping(),
+                                 mappings::Mistral4EagleMapping(), drafter, values);
+  ASSERT_TRUE(composed.has_value()) << composed.error();
+  ASSERT_EQ(composed->stages.size(), 2U);
+  const Stage& ds = composed->stages[1];
+  EXPECT_EQ(ds.name, "mistral4_eagle");
+  EXPECT_TRUE(ds.drafting.has_value() && std::holds_alternative<MtpDraft>(*ds.drafting));
+  ASSERT_TRUE(ds.embedding.has_value());
+  EXPECT_EQ(ds.embedding->kind, "embedding.eagle3");
+  EXPECT_TRUE(std::get<bool>(ds.embedding->Find("fuse_linear")->value));
+  EXPECT_EQ(std::get<std::int64_t>(ds.embedding->Find("taps")->value), 1);
+  ASSERT_EQ(ds.layers.size(), 2U);
+  const ComponentRef& mla0 = ds.layers[0].components[0];
+  EXPECT_EQ(mla0.kind, "attention.mla");
+  EXPECT_TRUE(std::get<bool>(mla0.Find("plain_softmax")->value));
+  EXPECT_DOUBLE_EQ(std::get<double>(mla0.Find("attn_temp_scale")->value), 0.1);
+  EXPECT_EQ(std::get<std::int64_t>(mla0.Find("attn_temp_length")->value), 8192);
+  ASSERT_TRUE(ds.heads.final_norm.has_value());
+  EXPECT_TRUE(std::get<bool>(ds.heads.final_norm->Find("features")->value));
+  EXPECT_FALSE(std::get<bool>(ds.heads.final_norm->Find("pre_norm_features")->value));
+  // Target tap must be TapPoint::kPostFinalNorm.
+  ASSERT_EQ(composed->stages[0].taps.size(), 1U);
+  EXPECT_EQ(composed->stages[0].taps[0].name, "features_0");
+  EXPECT_EQ(composed->stages[0].taps[0].point, TapPoint::kPostFinalNorm);
+}
+
+TEST(MappingTest, LiLiCorrNativeAndGgufMappingsValidateAndResolveIdenticalTargetTaps) {
+  ASSERT_TRUE(ValidateMapping(mappings::LiLiCorrHfMapping()).has_value());
+  ASSERT_TRUE(ValidateMapping(mappings::LiLiCorrGgufMapping()).has_value());
+  EXPECT_EQ(FindMapping("lilicorr", "safetensors"), &mappings::LiLiCorrHfMapping());
+  EXPECT_EQ(FindMapping("lilicorr", "gguf"), &mappings::LiLiCorrGgufMapping());
+
+  const auto f32 = [](std::initializer_list<std::uint64_t> ne) {
+    return ir::Dense(format::Encoding::kF32, *format::ShapeOf(ne));
+  };
+
+  // 88-layer nemotron_h target stage (matching Nemotron-3.5-Bolt-74B-A9B).
+  auto make_target = [] {
+    ModelSpec target;
+    Stage& ts = target.stages.emplace_back();
+    ts.name = "target";
+    ts.context = 262144;
+    ts.stream.width = 4096;
+    ts.embedding = ComponentRef{.kind = "embedding.token",
+                                .version = 1,
+                                .weights = {{.role = "table", .tensor = "token_embd.weight"}}};
+    ts.layers.resize(88);
+    ts.heads.final_norm = ComponentRef{
+        .kind = "norm.rms", .version = 1, .weights = {{.role = "weight", .tensor = "output_norm.weight"}}};
+    ts.heads.output = ComponentRef{
+        .kind = "head.linear", .version = 1, .weights = {{.role = "weight", .tensor = "output.weight"}}};
+    return target;
+  };
+
+  auto add_common_tensors = [&](Source& m, bool pre_attn_bias) {
+    m.tensors = {
+        {"fc.weight", f32({24576, 4096})},
+        {"enc.output_norm.weight", f32({4096})},
+        {"output_norm.weight", f32({4096})},
+        {"lilicorr.token_proj.weight", f32({4096, 1024})},
+        {"lilicorr.token_proj.bias", f32({1024})},
+        {"lilicorr.pass_hidden_proj.weight", f32({4096, 1024})},
+        {"lilicorr.pass_hidden_proj.bias", f32({1024})},
+        {"lilicorr.feature_norm.weight", f32({5})},
+        {"lilicorr.feature_norm.bias", f32({5})},
+        {"lilicorr.feature_mlp.up_proj.weight", f32({5, 1024})},
+        {"lilicorr.feature_mlp.up_proj.bias", f32({1024})},
+        {"lilicorr.feature_mlp.down_proj.weight", f32({1024, 1024})},
+        {"lilicorr.feature_mlp.down_proj.bias", f32({1024})},
+        {"lilicorr.slot_embedding.weight", f32({1024, 7})},
+        {"lilicorr.rank_embedding.weight", f32({1024, 8})},
+        {"lilicorr.context_proj.weight", f32({4096, 1024})},
+        {"lilicorr.context_proj.bias", f32({1024})},
+        {"lilicorr.output_norm.weight", f32({1024})},
+        {"lilicorr.anchor_norm.weight", f32({1024})},
+        {"lilicorr.factor_input_proj.weight", f32({3072, 1024})},
+        {"lilicorr.factor_input_proj.bias", f32({1024})},
+        {"lilicorr.out_head.weight", f32({1024, 1024})},
+        {"lilicorr.out_head.bias", f32({1024})},
+        {"lilicorr.in_head.weight", f32({1024, 1024})},
+        {"lilicorr.in_head.bias", f32({1024})},
+        {"lilicorr.anchor_out_head.weight", f32({1024, 1024})},
+        {"lilicorr.anchor_out_head.bias", f32({1024})},
+    };
+    if (pre_attn_bias) {
+      m.tensors.push_back({"lilicorr.attention_bias.bias", f32({56, 56, 8})});
+    } else {
+      m.tensors.push_back({"lilicorr.relative_slot_bias", f32({15, 8})});
+      m.tensors.push_back({"lilicorr.same_slot_bias", f32({8})});
+    }
+    for (int l = 0; l < 2; ++l) {
+      const std::string p = std::format("lilicorr.layers.{}", l);
+      m.tensors.push_back({p + ".attn_norm.weight", f32({1024})});
+      m.tensors.push_back({p + ".attn.in_proj.weight", f32({1024, 3072})});
+      m.tensors.push_back({p + ".attn.in_proj.bias", f32({3072})});
+      m.tensors.push_back({p + ".attn.out_proj.weight", f32({1024, 1024})});
+      m.tensors.push_back({p + ".attn.out_proj.bias", f32({1024})});
+      m.tensors.push_back({p + ".mlp_norm.weight", f32({1024})});
+      m.tensors.push_back({p + ".mlp.up_proj.weight", f32({1024, 2048})});
+      m.tensors.push_back({p + ".mlp.up_proj.bias", f32({2048})});
+      m.tensors.push_back({p + ".mlp.down_proj.weight", f32({2048, 1024})});
+      m.tensors.push_back({p + ".mlp.down_proj.bias", f32({1024})});
+    }
+    for (int i = 0; i < 5; ++i) {
+      const std::string b = std::format("blk.{}", i);
+      m.tensors.push_back({b + ".attn_norm.weight", f32({4096})});
+      m.tensors.push_back({b + ".attn_q.weight", f32({4096, 4096})});
+      m.tensors.push_back({b + ".attn_k.weight", f32({4096, 256})});
+      m.tensors.push_back({b + ".attn_v.weight", f32({4096, 256})});
+      m.tensors.push_back({b + ".attn_output.weight", f32({4096, 4096})});
+      m.tensors.push_back({b + ".attn_q_norm.weight", f32({128})});
+      m.tensors.push_back({b + ".attn_k_norm.weight", f32({128})});
+      m.tensors.push_back({b + ".attn_sinks.weight", f32({32})});
+      m.tensors.push_back({b + ".attn_conv_base", f32({4096, 2, 2})});
+      m.tensors.push_back({b + ".attn_conv_proj.weight", f32({4096, 1024})});
+      m.tensors.push_back({b + ".ffn_norm.weight", f32({4096})});
+      m.tensors.push_back({b + ".ffn_gate.weight", f32({4096, 12288})});
+      m.tensors.push_back({b + ".ffn_up.weight", f32({4096, 12288})});
+      m.tensors.push_back({b + ".ffn_down.weight", f32({12288, 4096})});
+      m.tensors.push_back({b + ".ffn_conv_base", f32({4096, 2, 2})});
+      m.tensors.push_back({b + ".ffn_conv_proj.weight", f32({4096, 1024})});
+    }
+  };
+
+  // Native (post-layer target_layer_ids = [1, 18, 35, 51, 68, 85]).
+  Source hf_src;
+  hf_src.architecture = "qwen3";
+  hf_src.container = "safetensors";
+  add_common_tensors(hf_src, /*pre_attn_bias=*/false);
+  const std::vector<SourceValue> hf_vals = {
+      {"block_count", std::int64_t{5}},
+      {"context_length", std::int64_t{262144}},
+      {"embedding_length", std::int64_t{4096}},
+      {"feed_forward_length", std::int64_t{12288}},
+      {"attention.head_count", std::int64_t{32}},
+      {"attention.head_count_kv", std::int64_t{2}},
+      {"attention.key_length", std::int64_t{128}},
+      {"attention.layer_norm_rms_epsilon", 1e-6},
+      {"rope.freq_base", 10000.0},
+      {"attention.sliding_window", std::int64_t{1024}},
+      {"attention.causal", false},
+      {"attention_sink_bias", true},
+      {"use_sliding_window", true},
+      {"use_swa", true},
+      {"tie_word_embeddings", false},
+      {"attention_bias", false},
+      {"hidden_act", std::string("silu")},
+      {"layer_types", std::vector<std::int64_t>{1, 1, 1, 1, 1}},
+      {"dflash.block_size", std::int64_t{8}},
+      {"tokenizer.ggml.mask_token_id", std::int64_t{990}},
+      {"conv_kernel_size", std::int64_t{2}},
+      {"conv_group_size", std::int64_t{16}},
+      {"target_layers", std::vector<std::int64_t>{1, 18, 35, 51, 68, 85}},
+      {"lilicorr.projector_type", std::string("lilicorr")},
+      {"lilicorr.enabled", true},
+      {"lilicorr_candidate_topk", std::int64_t{8}},
+      {"lilicorr_hidden_size", std::int64_t{1024}},
+      {"lilicorr_num_layers", std::int64_t{2}},
+      {"lilicorr_num_heads", std::int64_t{8}},
+      {"lilicorr_factor_dim", std::int64_t{1024}},
+      {"lilicorr_vector_eps", 1e-4},
+      {"lilicorr_logit_scale", 8.0},
+  };
+  auto hf_spec = ComposeDrafter(make_target(), mappings::NemotronHMapping(),
+                                mappings::LiLiCorrHfMapping(), hf_src, hf_vals);
+  ASSERT_TRUE(hf_spec.has_value()) << hf_spec.error();
+
+  // GGUF (entering dflash.target_layers = [2, 19, 36, 52, 69, 86]).
+  Source gguf_src;
+  gguf_src.architecture = "dflash";
+  gguf_src.container = "gguf";
+  add_common_tensors(gguf_src, /*pre_attn_bias=*/true);
+  const std::vector<SourceValue> gguf_vals = {
+      {"dflash.block_count", std::int64_t{5}},
+      {"dflash.context_length", std::int64_t{262144}},
+      {"dflash.embedding_length", std::int64_t{4096}},
+      {"dflash.feed_forward_length", std::int64_t{12288}},
+      {"dflash.attention.head_count", std::int64_t{32}},
+      {"dflash.attention.head_count_kv", std::int64_t{2}},
+      {"dflash.attention.key_length", std::int64_t{128}},
+      {"dflash.attention.value_length", std::int64_t{128}},
+      {"dflash.attention.layer_norm_rms_epsilon", 1e-6},
+      {"dflash.rope.freq_base", 10000.0},
+      {"dflash.attention.sliding_window", std::int64_t{1024}},
+      {"dflash.attention.sliding_window_pattern", std::vector<std::int64_t>{1, 1, 1, 1, 1}},
+      {"dflash.attention.causal", false},
+      {"dflash.block_size", std::int64_t{8}},
+      {"tokenizer.ggml.mask_token_id", std::int64_t{990}},
+      {"dflash.conv_kernel_size", std::int64_t{2}},
+      {"dflash.conv_group_size", std::int64_t{16}},
+      {"dflash.selector_rank", std::int64_t{0}},
+      {"dflash.selector_top_k", std::int64_t{0}},
+      {"dflash.target_layers", std::vector<std::int64_t>{2, 19, 36, 52, 69, 86}},
+      {"lilicorr_candidate_topk", std::int64_t{8}},
+      {"lilicorr_hidden_size", std::int64_t{1024}},
+      {"lilicorr_num_layers", std::int64_t{2}},
+      {"lilicorr_num_heads", std::int64_t{8}},
+      {"lilicorr_factor_dim", std::int64_t{1024}},
+      {"lilicorr_vector_eps", 1e-4},
+      {"lilicorr_logit_scale", 8.0},
+  };
+  auto gguf_spec = ComposeDrafter(make_target(), mappings::NemotronHMapping(),
+                                  mappings::LiLiCorrGgufMapping(), gguf_src, gguf_vals);
+  ASSERT_TRUE(gguf_spec.has_value()) << gguf_spec.error();
+
+  // Both native and GGUF must resolve to the EXACT same 6 target layer tap indices.
+  const std::array<std::uint32_t, 6> kExpectedTaps = {1, 18, 35, 51, 68, 85};
+  ASSERT_EQ(hf_spec->stages[0].taps.size(), 6U);
+  ASSERT_EQ(gguf_spec->stages[0].taps.size(), 6U);
+  for (std::size_t i = 0; i < 6; ++i) {
+    EXPECT_EQ(hf_spec->stages[0].taps[i].layer, kExpectedTaps[i]);
+    EXPECT_EQ(gguf_spec->stages[0].taps[i].layer, kExpectedTaps[i]);
+    EXPECT_EQ(hf_spec->stages[0].taps[i].point, TapPoint::kLayerOut);
+    EXPECT_EQ(gguf_spec->stages[0].taps[i].point, TapPoint::kLayerOut);
+  }
+  EXPECT_FALSE(std::get<bool>(hf_spec->stages[1].heads.output->Find("lilicorr_attn_bias")->value));
+  EXPECT_TRUE(std::get<bool>(gguf_spec->stages[1].heads.output->Find("lilicorr_attn_bias")->value));
+  EXPECT_TRUE(std::get<bool>(hf_spec->stages[1].layers[0].components[0].Find("sinks")->value));
+  EXPECT_TRUE(std::get<bool>(gguf_spec->stages[1].layers[0].components[0].Find("sinks")->value));
+}
+
 }  // namespace
 }  // namespace llmp::spec

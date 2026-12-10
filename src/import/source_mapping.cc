@@ -541,7 +541,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     // One stage-level table two slots read (spec::ValidateMapping's rule):
     // one physical tensor, bound by each.
     const auto shared_site = [](spec::Site s) {
-      return s == spec::Site::kLayer || s == spec::Site::kEmbedding;
+      return s == spec::Site::kLayer || s == spec::Site::kEmbedding || s == spec::Site::kOutput;
     };
     if (left != nullptr && right != nullptr && left != right) {
       const bool shared_unlayered = !a.pattern.contains(spec::kLayerField) &&

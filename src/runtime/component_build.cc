@@ -1303,6 +1303,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
       if (!output) return Error(output.error());
       if (const auto* p = (*output)->Find("selector_top_k"))
         if (const auto* k = std::get_if<std::int64_t>(&p->value)) selector_head = *k != 0;
+      if (const auto* p = (*output)->Find("lilicorr_topk"))
+        if (const auto* k = std::get_if<std::int64_t>(&p->value)) selector_head |= *k != 0;
       if (selector_head && !block)
         return Error("a candidate selector proposes a block drafter's rows only");
     }

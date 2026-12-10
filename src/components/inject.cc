@@ -168,9 +168,6 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const std::uint64_t w = in.stage.width;
   const bool raw = in.params.Flag("raw_taps");
   const bool rnn = in.params.Flag("rnn_features");
-  if (rnn && !raw) {
-    return std::unexpected("embedding.inject rnn_features requires raw_taps");
-  }
   std::vector<RoleShape> out{Role(kTable, {w, 0})};
   if (!raw) {
     out.push_back(Role(kFc, {w * Taps(in), w}));
@@ -178,7 +175,7 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   if (in.params.Flag("norm_weight")) out.push_back(Role(kEmbedNorm, {w}));
   if (in.params.Flag("mask_embed")) out.push_back(Role(kMaskEmbed, {w, 0}));
-  if (rnn) {
+  if (rnn && raw) {
     out.push_back(Role(kFuseWeight, {Taps(in), 0}));
     out.push_back(Role(kRnnNorm, {w}));
   }
@@ -339,8 +336,28 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
   const float eps = F32(in.params.Real("eps"));
   if (!in.params.Flag("raw_taps")) {
     // The norm's weight as F32 (a transformers checkpoint's is BF16).
-    return FragmentOut{
-        .stream = b.Mul(b.RmsNorm(b.MatMul(f.Weight(kFc), x), eps), NormScale(b, f.Weight(kNorm)))};
+    const ir::TensorId normed =
+        b.Mul(b.RmsNorm(b.MatMul(f.Weight(kFc), x), eps), NormScale(b, f.Weight(kNorm)));
+    ir::TensorId anchor_out{};
+    if (in.params.Flag("rnn_features")) {
+      // Per-anchor context feature ring (`f_rnn`): the last min(seg_in,
+      // kRnnFeatureCells) rows per segment of `hidden_norm(fc(taps))` (used by
+      // LiLiCorr's anchor_hidden).
+      const ir::TensorDesc nd = Desc(b, normed);
+      std::uint64_t col = 0;
+      for (const SegmentRows& seg : segments) {
+        const std::uint64_t seg_in =
+            cells == 0 ? seg.rows : std::min<std::uint64_t>(seg.rows, cells);
+        const std::uint64_t kept = std::min<std::uint64_t>(seg_in, kRnnFeatureCells);
+        const format::Shape shape = Shape({nd.ne(0), kept});
+        const ir::TensorId one =
+            b.View(normed, shape, ViewStrides(nd.nb[0], nd.nb[1], 0, shape),
+                   (col + seg_in - kept) * nd.nb[1]);
+        anchor_out = anchor_out.valid() ? b.Concat(anchor_out, one, 1) : one;
+        col += seg_in;
+      }
+    }
+    return FragmentOut{.stream = normed, .features = anchor_out};
   }
   ir::TensorId rnn_out{};
   if (in.params.Flag("rnn_features")) {
@@ -536,14 +553,31 @@ constexpr std::array kEagleParams{
               .least = 0,
               .most = 1,
               .fallback = 0.0},
+    // Mistral-4 EAGLE / EAGLE-1 fusion: pass the single target feature tap
+    // through on the target side and project [embed; hidden] by eagle_linear
+    // ([2*width, width]) on the drafter side without normalizing either input.
+    ParamSpec{.name = "fuse_linear",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
 };
-enum : std::uint16_t { kEagleTable, kEagleFc, kEagleInputNorm, kEagleNorm, kEagleFcBias };
+enum : std::uint16_t {
+  kEagleTable,
+  kEagleFc,
+  kEagleInputNorm,
+  kEagleNorm,
+  kEagleFcBias,
+  kEagleLinear,
+};
 constexpr std::array kEagleRoles{
     WeightRole{.name = "table", .import_transform = {.row_table = true}},
     WeightRole{.name = "fc"},
     WeightRole{.name = "input_norm", .encodings = kNormEncodings, .f32_read = true},
     WeightRole{.name = "norm", .encodings = kNormEncodings, .f32_read = true},
     WeightRole{.name = "fc_bias", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "eagle_linear"},
 };
 
 std::uint64_t EagleFeatureWidth(const Instance& in) {
@@ -563,6 +597,19 @@ std::expected<std::vector<RoleShape>, std::string> EagleShapes(const Instance& i
   }
   std::vector<RoleShape> out;
   out.push_back(Role(kEagleTable, {w, 0}));
+  if (in.params.Flag("fuse_linear")) {
+    if (in_w != w) {
+      return std::unexpected(
+          "embedding.eagle3 fuse_linear requires a single tap matching stage width");
+    }
+    if (in.params.Flag("norm_before_fc") || in.params.Flag("norm_after_fc") ||
+        in.params.Flag("fc_bias") || in.params.Flag("add_token")) {
+      return std::unexpected(
+          "embedding.eagle3 fuse_linear cannot combine with fc norms, fc_bias, or add_token");
+    }
+    out.push_back(Role(kEagleLinear, {2 * w, w}));
+    return out;
+  }
   out.push_back(Role(kEagleFc, {in_w, w}));
   if (in.params.Flag("norm_before_fc")) out.push_back(Role(kEagleInputNorm, {in_w}));
   if (in.params.Flag("norm_after_fc")) out.push_back(Role(kEagleNorm, {w}));
@@ -614,6 +661,9 @@ std::expected<FragmentOut, std::string> EagleInject(Fragment& f) {
         std::format("embedding.eagle3 joined tap width {} does not match feature_width {}",
                     Desc(b, feat).ne(0), in_w));
   }
+  if (in.params.Flag("fuse_linear")) {
+    return FragmentOut{.stream = feat};
+  }
   const float eps = F32(in.params.Real("eps"));
   if (in.params.Flag("norm_before_fc")) {
     feat = b.Mul(b.RmsNorm(feat, eps), NormScale(b, f.Weight(kEagleInputNorm)));
@@ -642,6 +692,10 @@ std::expected<FragmentOut, std::string> EagleEmit(Fragment& f) {
   ir::TensorId tok = b.GetRows(f.Weight(kEagleTable), f.step.Tokens());
   const float scale = F32(in.params.Real("scale"));
   if (scale != 1.0F) tok = b.Scale(tok, scale);
+  if (in.params.Flag("fuse_linear")) {
+    // EagleMistralLarge3Model.forward: self.fc(torch.cat((inputs_embeds, hidden_states), dim=-1))
+    return FragmentOut{.stream = b.MatMul(f.Weight(kEagleLinear), b.Concat(tok, h, 0))};
+  }
   if (in.params.Flag("add_token")) {
     return FragmentOut{.stream = b.Add(tok, h)};
   }
@@ -673,6 +727,29 @@ std::expected<void, std::string> EagleReference(RefIO& io) {
     for (std::uint64_t i = 0; i < w; ++i) {
       tok[(r * w) + i] = static_cast<double>(table[(t * w) + i]) * scale;
     }
+  }
+  if (in.params.Flag("fuse_linear")) {
+    const std::span<const float> lin = io.weights.at(kEagleLinear);
+    if (lin.size() != (2 * w) * w) {
+      return std::unexpected("embedding.eagle3 reference: eagle_linear shape mismatch");
+    }
+    std::vector<double> out(w * rows, 0.0);
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      for (std::uint64_t o = 0; o < w; ++o) {
+        double acc = 0.0;
+        const std::uint64_t w_off = o * (2 * w);
+        for (std::uint64_t i = 0; i < w; ++i) {
+          acc += static_cast<double>(lin[w_off + i]) * tok[(r * w) + i];
+        }
+        for (std::uint64_t i = 0; i < w; ++i) {
+          acc += static_cast<double>(lin[w_off + w + i]) * h[(r * w) + i];
+        }
+        out[(r * w) + o] = acc;
+      }
+    }
+    io.stream = std::move(out);
+    io.residual.clear();
+    return {};
   }
   if (in.params.Flag("add_token")) {
     for (std::size_t i = 0; i < h.size(); ++i) h[i] += tok[i];

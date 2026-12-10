@@ -712,10 +712,19 @@ TEST(DrafterPipelineTest, ArchivedDFlash2AndLiLiCorrCheckpointsAreRefused) {
     auto ckpt = import::ReadSafetensors(dir);
     ASSERT_TRUE(ckpt.has_value()) << dir << ": " << ckpt.error().ToString();
     EXPECT_EQ(ckpt->architecture, "qwen3") << dir;
-    for (const std::string_view component : {"", "lilicorr"}) {
-      auto bound = import::NormalizationBound(*ckpt, {.component = component});
-      ASSERT_FALSE(bound.has_value()) << dir << " " << component;
-      EXPECT_EQ(bound.error().rule, import::Rule::kUnsupported) << dir << " " << component;
+    {
+      auto bound = import::NormalizationBound(*ckpt, {.component = ""});
+      ASSERT_FALSE(bound.has_value()) << dir;
+      EXPECT_EQ(bound.error().rule, import::Rule::kUnsupported) << dir;
+    }
+    const bool is_lilicorr = dir.find("LiLiCorr") != std::string::npos;
+    {
+      auto bound = import::NormalizationBound(*ckpt, {.component = "lilicorr"});
+      if (is_lilicorr) {
+        EXPECT_TRUE(bound.has_value()) << dir << ": " << bound.error().ToString();
+      } else {
+        EXPECT_FALSE(bound.has_value()) << dir;
+      }
     }
     const bool dflash2 = dir.find("DFlash2") != std::string::npos;
     auto bound = import::NormalizationBound(*ckpt, {.component = "dflash2"});
@@ -1452,6 +1461,215 @@ TEST(DrafterPipelineTest, Qwen4Dflash2ArchivedCheckpointBoundsCleanly) {
   auto bound = import::NormalizationBound(*cp, {.component = "dflash2"});
   ASSERT_TRUE(bound.has_value()) << bound.error().ToString();
   EXPECT_EQ(bound->layers, 5U);
+}
+
+TEST(DrafterPipelineTest, Mistral4EagleArchivedCheckpointBoundsCleanly) {
+  constexpr std::string_view kMistral4Eagle =
+      "/mnt/llm/checkpoints/hf/mistralai/Mistral-Small-4-119B-2603-eagle@"
+      "9a8ea22dca0161ff7af7879f4a0000f65314797d";
+  if (!fs::exists(kMistral4Eagle)) {
+    GTEST_SKIP() << "mistralai/Mistral-Small-4-119B-2603-eagle not mounted";
+  }
+  auto cp = import::ReadSafetensors(kMistral4Eagle);
+  ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+  EXPECT_EQ(cp->architecture, "mistral4_eagle");
+  // Verify Mistral params.json FP8 weights were paired with qscale_weight.
+  bool saw_eagle_linear = false;
+  for (const auto& t : cp->tensors) {
+    if (t.name == "eagle_linear.weight") {
+      saw_eagle_linear = true;
+      EXPECT_EQ(t.format.encoding, format::Encoding::kFp8Scaled);
+      EXPECT_EQ(t.part, format::PartRole::kCodes);
+    }
+  }
+  EXPECT_TRUE(saw_eagle_linear);
+  auto bound = import::NormalizationBound(*cp, {.component = "mistral4_eagle"});
+  ASSERT_TRUE(bound.has_value()) << bound.error().ToString();
+  EXPECT_EQ(bound->layers, 2U);
+}
+
+TEST(DrafterPipelineTest, LiLiCorrNativeArchivedCheckpointBoundsCleanly) {
+  constexpr std::string_view kLiLiCorrHf =
+      "/mnt/llm/checkpoints/hf/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr@"
+      "abd478065678ee83a93821c4b3f512da24e4cecb";
+  if (!fs::exists(kLiLiCorrHf)) {
+    GTEST_SKIP() << "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr not mounted";
+  }
+  auto cp = import::ReadSafetensors(kLiLiCorrHf);
+  ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+  EXPECT_EQ(cp->architecture, "qwen3");
+  auto bound = import::NormalizationBound(*cp, {.component = "lilicorr"});
+  ASSERT_TRUE(bound.has_value()) << bound.error().ToString();
+  EXPECT_EQ(bound->layers, 5U);
+}
+
+TEST(DrafterPipelineTest, LiLiCorrGgufArchivedCheckpointBoundsCleanly) {
+  constexpr std::string_view kLiLiCorrGguf =
+      "/mnt/llm/checkpoints/hf/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr-GGUF@"
+      "182d2987939e12f458298b5d5f6ef98912f4ad6c/"
+      "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr.gguf";
+  if (!fs::exists(kLiLiCorrGguf)) {
+    GTEST_SKIP() << "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr-GGUF not mounted";
+  }
+  auto cp = import::ReadGguf(kLiLiCorrGguf);
+  ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+  EXPECT_EQ(cp->architecture, "dflash");
+  auto bound = import::NormalizationBound(*cp, {.component = "lilicorr"});
+  ASSERT_TRUE(bound.has_value()) << bound.error().ToString();
+  EXPECT_EQ(bound->layers, 5U);
+}
+
+TEST(DrafterPipelineTest, LiLiCorrHeadEmitMatchesReferenceBothBiasModes) {
+  using namespace llmp::components;
+  const ComponentDef* def = Find("head.linear", 1);
+  ASSERT_NE(def, nullptr);
+
+  constexpr std::uint64_t kWidth = 8;
+  constexpr std::uint64_t kVocab = 12;
+  constexpr std::uint64_t kTopK = 4;
+  constexpr std::uint64_t kHidden = 8;
+  constexpr std::uint64_t kHeads = 2;
+  constexpr std::uint64_t kMlp = 16;
+  constexpr std::uint64_t kFactor = 8;
+  constexpr std::uint64_t kBlockSize = 4;  // max_slots = 3
+
+  auto run_mode = [&](bool pre_attn_bias) {
+    spec::ComponentRef ref{
+        .kind = "head.linear",
+        .version = 1,
+        .params = {
+            {.name = "gather", .value = true},
+            {.name = "lilicorr_topk", .value = std::int64_t{kTopK}},
+            {.name = "lilicorr_hidden", .value = std::int64_t{kHidden}},
+            {.name = "lilicorr_heads", .value = std::int64_t{kHeads}},
+            {.name = "lilicorr_mlp_hidden", .value = std::int64_t{kMlp}},
+            {.name = "lilicorr_factor_dim", .value = std::int64_t{kFactor}},
+            {.name = "lilicorr_block_size", .value = std::int64_t{kBlockSize}},
+            {.name = "lilicorr_eps", .value = 1e-6},
+            {.name = "lilicorr_vector_eps", .value = 1e-4},
+            {.name = "lilicorr_logit_scale", .value = 8.0},
+            {.name = "lilicorr_attn_bias", .value = pre_attn_bias},
+        },
+    };
+    const StageFacts stage{.width = kWidth, .context = 256};
+    auto inst = MakeInstance(ref, stage, Site::kOutput, 0, 0);
+    ASSERT_TRUE(inst.has_value()) << inst.error();
+    auto shapes = def->shapes(*inst);
+    ASSERT_TRUE(shapes.has_value()) << shapes.error();
+
+    // Deterministic F32 weights for all roles.
+    std::vector<std::vector<float>> weights(def->roles.size());
+    std::vector<format::TensorFormat> formats(def->roles.size());
+    std::uint32_t seed = 0x12345678U;
+    auto next_f32 = [&]() {
+      seed = seed * 1664525U + 1013904223U;
+      return (static_cast<float>(seed & 0xFFFFU) / 32768.0F - 1.0F) * 0.25F;
+    };
+    for (const RoleShape& rs : *shapes) {
+      format::Shape sh{.ne = rs.ne, .rank = rs.rank};
+      if (rs.role == 0 || def->roles[rs.role].name == "lilicorr_table") {
+        sh.ne[1] = kVocab;
+        sh.rank = 2;
+      }
+      format::TensorFormat fmt{
+          .encoding = format::Encoding::kF32, .layout = format::Layout::kDense, .shape = sh};
+      formats[rs.role] = fmt;
+      const std::uint64_t elems = sh.ne[0] * sh.ne[1] * sh.ne[2] * sh.ne[3];
+      weights[rs.role].resize(elems);
+      for (float& v : weights[rs.role]) v = next_f32();
+      // Keep norms near 1.0 for realistic conditioning.
+      if (def->roles[rs.role].name.find("norm") != std::string_view::npos &&
+          def->roles[rs.role].name.find("_b") == std::string_view::npos) {
+        for (float& v : weights[rs.role]) v = 1.0F + 0.1F * v;
+      }
+      // Make attention bias large and asymmetric so head/slot permutation is load-bearing.
+      if (def->roles[rs.role].name == "lilicorr_rel_bias" ||
+          def->roles[rs.role].name == "lilicorr_same_bias" ||
+          def->roles[rs.role].name == "lilicorr_attn_bias") {
+        for (std::size_t idx = 0; idx < weights[rs.role].size(); ++idx) {
+          weights[rs.role][idx] = weights[rs.role][idx] * 24.0F + static_cast<float>(idx % 5) - 2.0F;
+        }
+      }
+    }
+
+    // Three joined segments: seg 0 inactive (0 outputs), seg 1 (anchor + 3 mask outputs),
+    // seg 2 (anchor + 2 mask outputs < block_size - 1).
+    const planner::StepShape step_shape{
+        .phase = planner::Phase::kDraft,
+        .segments = {
+            planner::Segment{
+                .slot = 0, .rows = 1, .past = 2, .read_cells = 64, .outputs = 0, .greedy = false},
+            planner::Segment{
+                .slot = 1, .rows = 4, .past = 5, .read_cells = 64, .outputs = 3, .greedy = true},
+            planner::Segment{
+                .slot = 2, .rows = 3, .past = 7, .read_cells = 64, .outputs = 2, .greedy = true},
+        },
+    };
+    const std::uint64_t total_rows = 8;
+    const std::uint64_t total_outputs = 5;
+
+    std::vector<float> stream_f32(total_rows * kWidth);
+    std::vector<double> stream_f64(total_rows * kWidth);
+    for (std::size_t i = 0; i < stream_f32.size(); ++i) {
+      stream_f32[i] = next_f32() * 2.0F;
+      stream_f64[i] = static_cast<double>(stream_f32[i]);
+    }
+    std::vector<float> side_f32(total_rows * kWidth, 0.0F);
+    std::vector<double> side_f64(step_shape.segments.size() * kWidth);
+    for (std::size_t i = 0; i < side_f64.size(); ++i) {
+      side_f32[i] = next_f32() * 2.0F;
+      side_f64[i] = static_cast<double>(side_f32[i]);
+    }
+
+    // Reference execution.
+    RefIO io{
+        .instance = &*inst,
+        .segments = {{.rows = 1, .past = 2, .outputs = 0},
+                     {.rows = 4, .past = 5, .outputs = 3},
+                     {.rows = 3, .past = 7, .outputs = 2}},
+        .stream = stream_f64,
+        .side = side_f64,
+        .weights = weights,
+        .greedy = true,
+    };
+    auto ref_ok = def->reference(io);
+    ASSERT_TRUE(ref_ok.has_value()) << ref_ok.error();
+    ASSERT_EQ(io.tokens_out.size(), total_outputs);
+
+    // Emit + CPU reference graph execution.
+    auto built = BuildComponent(*inst, step_shape, formats, {}, {.side = kWidth});
+    ASSERT_TRUE(built.has_value()) << built.error();
+    ASSERT_TRUE(built->step.greedy.valid());
+
+    auto exec = kernels::reference::Executor::Create(built->step.graph);
+    ASSERT_TRUE(exec.has_value()) << exec.error().detail;
+    ASSERT_TRUE(exec->BindValues(built->stream_in, stream_f32).has_value());
+    ASSERT_TRUE(exec->BindValues(built->side_in, side_f32).has_value());
+    const std::vector<std::int32_t> tokens(total_rows, 0);
+    for (const StepInput& inp : built->step.inputs) {
+      if (inp.tensor == built->stream_in || inp.tensor == built->side_in) continue;
+      auto vals = InputValues(inp, step_shape, tokens);
+      ASSERT_TRUE(vals.has_value()) << vals.error();
+      ASSERT_TRUE(exec->BindInts(inp.tensor, *vals).has_value());
+    }
+    for (std::size_t r = 0; r < weights.size(); ++r) {
+      if (built->weights[r].valid()) {
+        ASSERT_TRUE(exec->BindValues(built->weights[r], weights[r]).has_value());
+      }
+    }
+    auto ran = exec->Run();
+    ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+    auto got_tokens = exec->Ints(built->step.greedy);
+    ASSERT_TRUE(got_tokens.has_value()) << got_tokens.error().detail;
+    ASSERT_EQ(got_tokens->size(), total_outputs);
+    for (std::size_t i = 0; i < total_outputs; ++i) {
+      EXPECT_EQ((*got_tokens)[i], io.tokens_out[i])
+          << "pre_attn_bias=" << pre_attn_bias << " output[" << i << "]";
+    }
+  };
+
+  run_mode(/*pre_attn_bias=*/false);
+  run_mode(/*pre_attn_bias=*/true);
 }
 
 }  // namespace

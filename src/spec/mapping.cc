@@ -2033,6 +2033,7 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::MuseGlimmerMapping(),
                                  &mappings::MiniCpm5MoeMapping(),
                                  &mappings::Eagle3Mapping(),
+                                 &mappings::Mistral4EagleMapping(),
                                  &mappings::Dflash2GgufMapping(),
                                  &mappings::Dflash2HfMapping(),
                                  &mappings::DsparkDenseGgufMapping(),
@@ -2040,6 +2041,8 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::DsparkPrismGgufMapping(),
                                  &mappings::Inkling2DsparkMapping(),
                                  &mappings::Inkling2DsparkGgufMapping(),
+                                 &mappings::LiLiCorrGgufMapping(),
+                                 &mappings::LiLiCorrHfMapping(),
                                  &mappings::Qwen35MtpMapping(),
                                  &mappings::Qwen35MoeMtpMapping(),
                                  &mappings::Qwen3TtsCodecMapping(),
@@ -2945,17 +2948,21 @@ Status ValidateMapping(const Mapping& m) {
           std::ranges::none_of(prior_types, [&](char c) { return t.layer_types.contains(c); }))
         return true;
       // One stage-level table two slots read (a looped layer's message queries,
-      // or a drafter's tap-mixing fuse_weight read by embedding and attention),
-      // or one per-layer table multiple layer slots share (inkling2_loop GGUF's
+      // a drafter's tap-mixing fuse_weight read by embedding and attention, a
+      // target's token table read by a drafter's embedding and output head, or
+      // one per-layer table multiple layer slots share (inkling2_loop GGUF's
       // blk.{layer}.loop_msg_query.weight): each slot binds it (`also`).
-      const auto shared_site = [](Site s) { return s == Site::kLayer || s == Site::kEmbedding; };
+      const auto shared_site = [](Site s) {
+        return s == Site::kLayer || s == Site::kEmbedding || s == Site::kOutput;
+      };
       const bool shared_unlayered =
           !Layered(t.pattern) && shared_site(prior->site) && shared_site(slot->site);
       const bool shared_layered =
-          Layered(t.pattern) && prior->site == Site::kLayer && slot->site == Site::kLayer;
+          Layered(t.pattern) && prior->site == Site::kLayer && slot->site == Site::kLayer &&
+          !t.target;
       if (prior != slot && (shared_unlayered || shared_layered) &&
           prior->layer_types.empty() && slot->layer_types.empty() &&
-          !t.target && t.fallback.empty() && !t.unbound)
+          t.fallback.empty() && !t.unbound)
         return true;
       if (!Exclusive(*prior, *slot)) return false;
       if (prior->site == Site::kLayer && slot->site == Site::kLayer &&

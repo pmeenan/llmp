@@ -106,9 +106,9 @@ std::expected<Key, std::string_view> Classify(const spec::Mapping& t, std::strin
   auto canonical = key;
   bool aliased = false;
   for (const auto& alias : t.key_aliases) {
-    if ((m.key_prefix.empty() &&
-         (key == alias.source ||
-          (nested != key && alias.unless_present.empty() && nested == alias.source))) ||
+    if (key == alias.source ||
+        (m.key_prefix.empty() && nested != key && alias.unless_present.empty() &&
+         nested == alias.source) ||
         (has_key_prefix && stripped == alias.source)) {
       if (!alias.unless_present.empty() && source) {
         const auto* present = source->FindValue(alias.unless_present);
@@ -285,6 +285,21 @@ bool ApplyRoleSqueeze(format::TensorFormat& fmt, const components::ImportTransfo
       return true;
     }
   }
+  if (transform.squeeze_unit_axes && fmt.shape.rank > 2 && fmt.layout == format::Layout::kDense &&
+      part_count == 1) {
+    std::array<std::uint64_t, format::kMaxDims> kept = {fmt.shape.ne[0], 1, 1, 1};
+    std::uint8_t out_rank = 1;
+    for (std::uint8_t d = 1; d < fmt.shape.rank; ++d) {
+      if (fmt.shape.ne[d] != 1) {
+        kept[out_rank++] = fmt.shape.ne[d];
+      }
+    }
+    if (out_rank < fmt.shape.rank) {
+      fmt.shape.ne = kept;
+      fmt.shape.rank = out_rank;
+      return true;
+    }
+  }
   if (transform.squeeze_rank == 0 || fmt.shape.rank != transform.squeeze_rank) return false;
   auto& shape = fmt.shape;
   std::optional<std::size_t> axis;
@@ -404,8 +419,9 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
         stripped_name.remove_suffix(16);
       }
       for (std::string_view suffix :
-           {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
-            ".weight_input_order", ".scales", ".scale", ".biases", ".zeros"}) {
+           {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".qscale_weight",
+            ".weight_bias", ".weight_zero", ".weight_input_order", ".scales", ".scale", ".biases",
+            ".zeros"}) {
         if (!stripped_name.ends_with(suffix)) continue;
         const std::string base =
             std::string(stripped_name.substr(0, stripped_name.size() - suffix.size())) + ".weight";
@@ -556,9 +572,9 @@ std::string WeightName(std::string_view name, format::PartRole part) {
     stripped.remove_suffix(16);
   }
   for (std::string_view suffix :
-       {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
-        ".weight_input_order", ".scales", ".scale", ".biases", ".zeros", ".trellis", ".suh", ".svh",
-        ".mcg", ".mul1", ".signs"})
+       {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".qscale_weight", ".weight_bias",
+        ".weight_zero", ".weight_input_order", ".scales", ".scale", ".biases", ".zeros",
+        ".trellis", ".suh", ".svh", ".mcg", ".mul1", ".signs"})
     if (stripped.ends_with(suffix))
       return std::string(stripped.substr(0, stripped.size() - suffix.size())) + ".weight";
   return std::string(name);
@@ -588,7 +604,14 @@ bool SourceDescriptor(const Tensor& tensor, bool gguf_dims = false) {
                               std::span(tensor.format.shape.ne).first(tensor.dims.size())) &&
            tensor.extent.bytes == *bytes;
   }
-  const auto physical = format::EncodingOfDtype(tensor.dtype);
+  auto physical = format::EncodingOfDtype(tensor.dtype);
+  if (!physical && gguf_dims) {
+    if (const auto it = std::ranges::find_if(
+            format::Encodings(), [&](const auto& e) { return e.name == tensor.dtype; });
+        it != format::Encodings().end()) {
+      physical = it->id;
+    }
+  }
   if (!physical || format::Info(*physical).quantized) return false;
   const auto element = format::BlockBytes(*physical);
   if (!element) return false;

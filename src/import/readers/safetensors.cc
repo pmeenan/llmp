@@ -438,6 +438,11 @@ std::expected<Config, Error> ParseConfig(std::string_view text,
              root.find("moe") && root.find("moe")->is_object()) {
     c.architecture = "mistral4";
     synthesize_model_type = true;
+  } else if (!name && positive_int("dim") && positive_int("n_layers") &&
+             positive_int("kv_lora_rank") && positive_int("q_lora_rank") &&
+             root.find("moe") && root.find("moe")->is_null()) {
+    c.architecture = "mistral4_eagle";
+    synthesize_model_type = true;
   } else {
     return Fail(Rule::kConfig,
                 "config.json has no model_type (or _class_name) string of 1 to 200 bytes");

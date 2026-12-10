@@ -195,6 +195,10 @@ struct ImportTransform {
   // A dense rank-2 source flattened into a 1-D vector of the same bytes
   // (e.g. GGUF's grouped ssm_norm.weight [d_inner/groups, groups] -> [d_inner]).
   bool flatten_1d = false;
+  // A dense source of rank > 2 with unit axes past dim 0 compacted into its
+  // non-unit axes (e.g. LiLiCorr's 5D [1, 1, 7, 1, H] -> [H, 7] in ggml order),
+  // same bytes.
+  bool squeeze_unit_axes = false;
   // A row-gathered lookup table: a block-scaled table a device kernel reads
   // row-interleaved is relaid out so (import/expert_relayout.h
   // RelayoutRowTable).

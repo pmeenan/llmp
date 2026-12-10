@@ -363,6 +363,207 @@ constexpr Mapping kEagle3Mapping{
     .tensor_presence = kEagle3Presence,
 };
 
+// --------------------------------------------------------- mistral4_eagle
+//
+// Mistral Small 4 MLA EAGLE drafter (mistralai/Mistral-Small-4-119B-2603-eagle,
+// vLLM's EagleMistralLarge3ForCausalLM): `params.json` + `consolidated.safetensors`
+// in per-tensor FP8 (`qscale_weight` / `qscale_act`). Takes the target's single
+// post-final-norm hidden state (`TapPoint::kPostFinalNorm`), concatenates
+// `[embed; hidden]` without normalizing either input, projects by `eagle_linear`
+// (`[2*width, width]`), runs 2 unmodified `attention.mla` + `ffn.glu` layers
+// with `plain_softmax = true`, YaRN, and Llama-4 temperature scaling, then
+// `norm.rms` (carrying post-norm hidden states to the next autoregressive draft
+// step) and the target's `output.weight`. Pairs with both `Mistral-Small-4`
+// NVFP4 and GGUF (`mistral4`).
+
+constexpr std::array kMistral4EagleSlots = {
+    SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.eagle3"},
+    SlotRule{.slot = "attention", .site = Site::kLayer, .kind = "attention.mla"},
+    SlotRule{.slot = "ffn", .site = Site::kLayer, .kind = "ffn.glu"},
+    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
+    SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
+};
+
+constexpr std::array kMistral4EagleTensors = {
+    TensorRule{
+        .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .target = true},
+    TensorRule{
+        .pattern = "eagle_linear.weight", .slot = "embedding", .role = "eagle_linear", .any_part = true},
+    TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm"},
+    TensorRule{
+        .pattern = "blk.{layer}.attn_q_a.weight", .slot = "attention", .role = "q_a", .any_part = true},
+    TensorRule{
+        .pattern = "blk.{layer}.attn_q_a_norm.weight", .slot = "attention", .role = "q_a_norm"},
+    TensorRule{
+        .pattern = "blk.{layer}.attn_q_b.weight", .slot = "attention", .role = "q_b", .any_part = true},
+    TensorRule{.pattern = "blk.{layer}.attn_kv_a_mqa.weight",
+               .slot = "attention",
+               .role = "kv_a",
+               .any_part = true},
+    TensorRule{
+        .pattern = "blk.{layer}.attn_kv_a_norm.weight", .slot = "attention", .role = "kv_a_norm"},
+    TensorRule{.pattern = "blk.{layer}.attn_kv_b.weight",
+               .slot = "attention",
+               .role = "kv_b",
+               .any_part = true},
+    TensorRule{.pattern = names::kAttnOutput.gguf,
+               .slot = "attention",
+               .role = "output",
+               .any_part = true},
+    TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "ffn", .role = "norm"},
+    TensorRule{.pattern = names::kFfnGate.gguf, .slot = "ffn", .role = "gate", .any_part = true},
+    TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn", .role = "up", .any_part = true},
+    TensorRule{.pattern = names::kFfnDown.gguf, .slot = "ffn", .role = "down", .any_part = true},
+    TensorRule{.pattern = names::kOutputNorm.gguf, .slot = "final_norm", .role = "weight"},
+    TensorRule{.pattern = names::kOutput.gguf, .slot = "output", .role = "weight", .target = true},
+};
+
+constexpr std::array kMistral4EagleParams = {
+    FromKey(kStageSlot, "context", kContext, kInt),
+    FromKey(kStreamSlot, "width", kWidth, kInt),
+    FromKey("embedding", "eps", kEps, kReal),
+    Name("embedding", "tap", "features"),
+    Int("embedding", "taps", 1),
+    Flag("embedding", "has_table", true),
+    Flag("embedding", "fuse_linear", true),
+    Name("attention", "placement", "pre"),
+    FromKey("attention", "eps", kEps, kReal),
+    FromKey("attention", "heads", kHeads, kInt),
+    FromKey("attention", "q_lora_rank", "attention.q_lora_rank", kInt),
+    FromKey("attention", "kv_lora_rank", "attention.kv_lora_rank", kInt),
+    FromKey("attention", "qk_nope_dim", "attention.qk_nope_length", kInt),
+    FromKey("attention", "qk_rope_dim", kRopeDims, kInt),
+    FromKey("attention", "v_dim", "attention.value_length_mla", kInt),
+    FromKey("attention", "rope_base", kRopeBase, kReal, Transform::kNone, {}, true),
+    Real("attention", "rope_base", 10000.0),
+    FromKey("attention", "rope_factor", "rope.scaling.factor", kReal, Transform::kNone, {}, true),
+    Real("attention", "rope_factor", 1.0),
+    FromKey("attention", "yarn_context", "rope.scaling.original_context_length", kInt,
+            Transform::kNone, {}, true),
+    FromKey("attention", "yarn_context", kContext, kInt, Transform::kNone, {}, true),
+    FromKey("attention", "beta_fast", "rope.scaling.yarn_beta_fast", kReal, Transform::kNone, {},
+            true),
+    Real("attention", "beta_fast", 32.0),
+    FromKey("attention", "beta_slow", "rope.scaling.yarn_beta_slow", kReal, Transform::kNone, {},
+            true),
+    Real("attention", "beta_slow", 1.0),
+    Flag("attention", "plain_softmax", true),
+    Flag("attention", "split_kv_b", false),
+    Flag("attention", "nope", false),
+    FromTensorDim("attention", "kv_a_width", "blk.{layer}.attn_kv_a_mqa.weight", 0),
+    // Quantized merged wkv_b (F8_E4M3) runs directly through expanded KV cache.
+    Name("attention", "cache", "expanded"),
+    FromKey("attention", "attn_temp_scale", "attention.temperature_scale", kReal, Transform::kNone,
+            {}, true),
+    FromKey("attention", "attn_temp_length", "attention.temperature_length", kInt, Transform::kNone,
+            {}, true),
+    Name("ffn", "placement", "pre"),
+    FromKey("ffn", "eps", kEps, kReal),
+    Name("ffn", "activation", "silu"),
+    FromKey("ffn", "hidden", kFfn, kInt),
+    FromKey("final_norm", "eps", kEps, kReal),
+    // EagleMistralLarge3ForCausalLM.forward returns (hidden_states, hidden_states)
+    // after DeepseekV2Model's final norm.
+    Flag("final_norm", "features", true),
+    Flag("final_norm", "pre_norm_features", false),
+    Flag("output", "gather", true),
+    ParamRule{.key = "tie_word_embeddings", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{.key = "yarn.apply_scale", .type = kBool, .value = {.flag = false}, .optional = true},
+};
+
+constexpr std::array kMistral4EagleTensorAliases = {
+    TensorAlias{"layers.{layer}.attention_norm.weight", names::kAttnNorm.gguf},
+    TensorAlias{"layers.{layer}.attention.wq_a.weight", "blk.{layer}.attn_q_a.weight"},
+    TensorAlias{"layers.{layer}.attention.q_a_norm.weight", "blk.{layer}.attn_q_a_norm.weight"},
+    TensorAlias{"layers.{layer}.attention.wq_b.weight", "blk.{layer}.attn_q_b.weight"},
+    TensorAlias{"layers.{layer}.attention.wkv_a_with_mqa.weight",
+                "blk.{layer}.attn_kv_a_mqa.weight"},
+    TensorAlias{"layers.{layer}.attention.kv_a_norm.weight", "blk.{layer}.attn_kv_a_norm.weight"},
+    TensorAlias{"layers.{layer}.attention.wkv_b.weight", "blk.{layer}.attn_kv_b.weight"},
+    TensorAlias{"layers.{layer}.attention.wo.weight", names::kAttnOutput.gguf},
+    TensorAlias{"layers.{layer}.ffn_norm.weight", names::kFfnNorm.gguf},
+    TensorAlias{"layers.{layer}.feed_forward.w1.weight", names::kFfnGate.gguf},
+    TensorAlias{"layers.{layer}.feed_forward.w3.weight", names::kFfnUp.gguf},
+    TensorAlias{"layers.{layer}.feed_forward.w2.weight", names::kFfnDown.gguf},
+    TensorAlias{"norm.weight", names::kOutputNorm.gguf},
+};
+
+constexpr std::array<std::string_view, 10> kMistral4EagleIgnoredTensors = {
+    "eagle_linear.qscale_act",
+    "layers.{layer}.attention.wq_a.qscale_act",
+    "layers.{layer}.attention.wq_b.qscale_act",
+    "layers.{layer}.attention.wkv_a_with_mqa.qscale_act",
+    "layers.{layer}.attention.wkv_b.qscale_act",
+    "layers.{layer}.attention.wo.qscale_act",
+    "layers.{layer}.feed_forward.w1.qscale_act",
+    "layers.{layer}.feed_forward.w2.qscale_act",
+    "layers.{layer}.feed_forward.w3.qscale_act",
+    "model.fc.input_scale",
+};
+
+constexpr std::array kMistral4EagleKeyAliases = {
+    KeyAlias{"n_layers", "block_count"},
+    KeyAlias{"dim", kWidth},
+    KeyAlias{"hidden_dim", kFfn},
+    KeyAlias{"n_heads", kHeads},
+    KeyAlias{"norm_eps", kEps},
+    KeyAlias{"rope_theta", kRopeBase},
+    KeyAlias{"max_position_embeddings", kContext},
+    KeyAlias{"q_lora_rank", "attention.q_lora_rank"},
+    KeyAlias{"kv_lora_rank", "attention.kv_lora_rank"},
+    KeyAlias{"qk_rope_head_dim", kRopeDims},
+    KeyAlias{"qk_nope_head_dim", "attention.qk_nope_length"},
+    KeyAlias{"v_head_dim", "attention.value_length_mla"},
+    KeyAlias{"tied_embeddings", "tie_word_embeddings"},
+    KeyAlias{"llama_4_scaling.beta", "attention.temperature_scale"},
+    KeyAlias{"llama_4_scaling.original_max_position_embeddings", "attention.temperature_length"},
+    KeyAlias{"yarn.factor", "rope.scaling.factor"},
+    KeyAlias{"yarn.original_max_position_embeddings", "rope.scaling.original_context_length"},
+    KeyAlias{"yarn.beta", "rope.scaling.yarn_beta_fast"},
+    KeyAlias{"yarn.alpha", "rope.scaling.yarn_beta_slow"},
+    KeyAlias{"yarn.apply_scale", "yarn.apply_scale"},
+};
+
+constexpr std::array kMistral4EagleAuxiliary = {
+    AuxiliaryNamespace{"model_type", "synthesized params.json architecture tag"},
+    AuxiliaryNamespace{"vocab_size", "target vocabulary size (borrowed table and output head)"},
+    AuxiliaryNamespace{"head_dim", "nominal head dimension (qk_nope_head_dim + qk_rope_head_dim)"},
+    AuxiliaryNamespace{"n_kv_heads", "nominal MLA KV head count (kv_lora_rank states latent width)"},
+};
+
+constexpr std::array<std::string_view, 2> kMistral4EagleNulls{"moe", "vision_encoder"};
+
+constexpr std::array kMistral4EagleReads = {
+    ReadRule{.kind = ReadKind::kTap, .name = "features_0", .point = TapPoint::kPostFinalNorm},
+};
+
+constexpr DraftRecipe kMistral4EagleDraft{.shape = DraftRecipe::Shape::kMtp,
+                                          .target_architecture = "mistral4"};
+
+constexpr Mapping kMistral4EagleMapping{
+    .architecture = "mistral4_eagle",
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .layer_count_key = "block_count",
+    .context_key = "context_length",
+    .layer_types = "a",
+    .slots = kMistral4EagleSlots,
+    .tensors = kMistral4EagleTensors,
+    .params = kMistral4EagleParams,
+    .role = StageRole::kDrafter,
+    .stage = "mistral4_eagle",
+    .reads = kMistral4EagleReads,
+    .policies = kDensePolicies,
+    .draft = &kMistral4EagleDraft,
+    .containers = kDrafterContainers,
+    .tensor_aliases = kMistral4EagleTensorAliases,
+    .key_aliases = kMistral4EagleKeyAliases,
+    .auxiliary = kMistral4EagleAuxiliary,
+    .extended_components = true,
+    .ignored_tensors = kMistral4EagleIgnoredTensors,
+    .null_semantics = kMistral4EagleNulls,
+};
+
 // ---------------------------------------------------------------- dflash2
 //
 // DFlash2 drafters in llama.cpp's GGUF form (convert_hf_to_gguf.py's
@@ -1617,9 +1818,363 @@ constexpr Mapping kInkling2DsparkGgufMapping{
     .extended_components = true,
 };
 
+// ---------------------------------------------------------------- lilicorr
+//
+// LiLiCorr block drafter (nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr,
+// native W4A16_NVFP4 safetensors and GGUF Li5_SWA; vLLM's lilicorr.py): 5-layer
+// non-causal SWA trunk (window 1024, 32Q/2KV, head_dim 128, QK norms, learned
+// per-head attention sinks, dynamic conv taps=2 group=16, SiLU GLU FFN) fed by
+// 6 target layer taps projected via fc + hidden_norm, followed by a 2-layer
+// LiLiCorr candidate-lattice corrector head (hidden 1024, 8 heads, factor_dim
+// 1024, top-K 8, logit_scale 8.0) and greedy walk. Native target_layer_ids
+// [1,18,35,51,68,85] are post-layer (entering=false); GGUF dflash.target_layers
+// [2,19,36,52,69,86] are entering (entering=true), resolving to the exact same
+// 6 target layer outputs on `nemotron_h`.
+
+constexpr std::array kLiLiCorrSlots = {
+    SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.inject"},
+    SlotRule{.slot = "attention", .site = Site::kLayer, .kind = "attention.dense"},
+    SlotRule{.slot = "ffn", .site = Site::kLayer, .kind = "ffn.glu"},
+    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
+    SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
+};
+
+constexpr TensorRule LiLiCorrTensor(std::string_view pattern, std::string_view slot,
+                                    std::string_view role, bool any_part = false,
+                                    bool optional = false) {
+  return {.pattern = pattern, .slot = slot, .role = role, .optional = optional, .any_part = any_part};
+}
+
+constexpr std::array kLiLiCorrTensors = {
+    // Borrowed from target stage (`nemotron_h`): token table (embedding + head) and lm_head.
+    TensorRule{
+        .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .target = true},
+    LiLiCorrTensor("fc.weight", "embedding", "fc", true),
+    LiLiCorrTensor("enc.output_norm.weight", "embedding", "norm"),
+    LiLiCorrTensor(names::kAttnNorm.gguf, "attention", "norm"),
+    LiLiCorrTensor(names::kAttnQ.gguf, "attention", "q", true),
+    LiLiCorrTensor(names::kAttnK.gguf, "attention", "k", true),
+    LiLiCorrTensor(names::kAttnV.gguf, "attention", "v", true),
+    LiLiCorrTensor(names::kAttnOutput.gguf, "attention", "output", true),
+    LiLiCorrTensor("blk.{layer}.attn_q_norm.weight", "attention", "q_norm"),
+    LiLiCorrTensor("blk.{layer}.attn_k_norm.weight", "attention", "k_norm"),
+    LiLiCorrTensor("blk.{layer}.attn_sinks.weight", "attention", "sinks"),
+    LiLiCorrTensor("blk.{layer}.attn_conv_base", "attention", "conv_base"),
+    LiLiCorrTensor("blk.{layer}.attn_conv_proj.weight", "attention", "conv_proj"),
+    LiLiCorrTensor(names::kFfnNorm.gguf, "ffn", "norm"),
+    LiLiCorrTensor(names::kFfnGate.gguf, "ffn", "gate", true),
+    LiLiCorrTensor(names::kFfnUp.gguf, "ffn", "up", true),
+    LiLiCorrTensor(names::kFfnDown.gguf, "ffn", "down", true),
+    LiLiCorrTensor("blk.{layer}.ffn_conv_base", "ffn", "conv_base"),
+    LiLiCorrTensor("blk.{layer}.ffn_conv_proj.weight", "ffn", "conv_proj"),
+    LiLiCorrTensor(names::kOutputNorm.gguf, "final_norm", "weight"),
+    TensorRule{.pattern = names::kOutput.gguf, .slot = "output", .role = "weight", .target = true},
+    TensorRule{.pattern = names::kTokenEmbd.gguf,
+               .slot = "output",
+               .role = "lilicorr_table",
+               .target = true},
+    LiLiCorrTensor("lilicorr.token_proj.weight", "output", "lilicorr_token_proj", true),
+    LiLiCorrTensor("lilicorr.token_proj.bias", "output", "lilicorr_token_bias"),
+    LiLiCorrTensor("lilicorr.pass_hidden_proj.weight", "output", "lilicorr_pass_proj", true),
+    LiLiCorrTensor("lilicorr.pass_hidden_proj.bias", "output", "lilicorr_pass_bias"),
+    LiLiCorrTensor("lilicorr.feature_norm.weight", "output", "lilicorr_feat_norm_w"),
+    LiLiCorrTensor("lilicorr.feature_norm.bias", "output", "lilicorr_feat_norm_b"),
+    LiLiCorrTensor("lilicorr.feature_mlp.up_proj.weight", "output", "lilicorr_feat_up_w", true),
+    LiLiCorrTensor("lilicorr.feature_mlp.up_proj.bias", "output", "lilicorr_feat_up_b"),
+    LiLiCorrTensor("lilicorr.feature_mlp.down_proj.weight", "output", "lilicorr_feat_down_w", true),
+    LiLiCorrTensor("lilicorr.feature_mlp.down_proj.bias", "output", "lilicorr_feat_down_b"),
+    LiLiCorrTensor("lilicorr.slot_embedding.weight", "output", "lilicorr_slot_emb"),
+    LiLiCorrTensor("lilicorr.rank_embedding.weight", "output", "lilicorr_rank_emb"),
+    LiLiCorrTensor("lilicorr.relative_slot_bias", "output", "lilicorr_rel_bias", false, true),
+    LiLiCorrTensor("lilicorr.same_slot_bias", "output", "lilicorr_same_bias", false, true),
+    LiLiCorrTensor("lilicorr.attention_bias.bias", "output", "lilicorr_attn_bias", false, true),
+    LiLiCorrTensor("lilicorr.context_proj.weight", "output", "lilicorr_ctx_proj", true),
+    LiLiCorrTensor("lilicorr.context_proj.bias", "output", "lilicorr_ctx_bias"),
+    LiLiCorrTensor("lilicorr.layers.0.attn_norm.weight", "output", "lilicorr_l0_attn_norm"),
+    LiLiCorrTensor("lilicorr.layers.0.attn.in_proj.weight", "output", "lilicorr_l0_in_proj_w", true),
+    LiLiCorrTensor("lilicorr.layers.0.attn.in_proj.bias", "output", "lilicorr_l0_in_proj_b"),
+    LiLiCorrTensor("lilicorr.layers.0.attn.out_proj.weight", "output", "lilicorr_l0_out_proj_w",
+                   true),
+    LiLiCorrTensor("lilicorr.layers.0.attn.out_proj.bias", "output", "lilicorr_l0_out_proj_b"),
+    LiLiCorrTensor("lilicorr.layers.0.mlp_norm.weight", "output", "lilicorr_l0_mlp_norm"),
+    LiLiCorrTensor("lilicorr.layers.0.mlp.up_proj.weight", "output", "lilicorr_l0_mlp_up_w", true),
+    LiLiCorrTensor("lilicorr.layers.0.mlp.up_proj.bias", "output", "lilicorr_l0_mlp_up_b"),
+    LiLiCorrTensor("lilicorr.layers.0.mlp.down_proj.weight", "output", "lilicorr_l0_mlp_down_w",
+                   true),
+    LiLiCorrTensor("lilicorr.layers.0.mlp.down_proj.bias", "output", "lilicorr_l0_mlp_down_b"),
+    LiLiCorrTensor("lilicorr.layers.1.attn_norm.weight", "output", "lilicorr_l1_attn_norm"),
+    LiLiCorrTensor("lilicorr.layers.1.attn.in_proj.weight", "output", "lilicorr_l1_in_proj_w", true),
+    LiLiCorrTensor("lilicorr.layers.1.attn.in_proj.bias", "output", "lilicorr_l1_in_proj_b"),
+    LiLiCorrTensor("lilicorr.layers.1.attn.out_proj.weight", "output", "lilicorr_l1_out_proj_w",
+                   true),
+    LiLiCorrTensor("lilicorr.layers.1.attn.out_proj.bias", "output", "lilicorr_l1_out_proj_b"),
+    LiLiCorrTensor("lilicorr.layers.1.mlp_norm.weight", "output", "lilicorr_l1_mlp_norm"),
+    LiLiCorrTensor("lilicorr.layers.1.mlp.up_proj.weight", "output", "lilicorr_l1_mlp_up_w", true),
+    LiLiCorrTensor("lilicorr.layers.1.mlp.up_proj.bias", "output", "lilicorr_l1_mlp_up_b"),
+    LiLiCorrTensor("lilicorr.layers.1.mlp.down_proj.weight", "output", "lilicorr_l1_mlp_down_w",
+                   true),
+    LiLiCorrTensor("lilicorr.layers.1.mlp.down_proj.bias", "output", "lilicorr_l1_mlp_down_b"),
+    LiLiCorrTensor("lilicorr.output_norm.weight", "output", "lilicorr_out_norm"),
+    LiLiCorrTensor("lilicorr.anchor_norm.weight", "output", "lilicorr_anchor_norm"),
+    LiLiCorrTensor("lilicorr.factor_input_proj.weight", "output", "lilicorr_factor_w", true),
+    LiLiCorrTensor("lilicorr.factor_input_proj.bias", "output", "lilicorr_factor_b"),
+    LiLiCorrTensor("lilicorr.out_head.weight", "output", "lilicorr_out_head_w", true),
+    LiLiCorrTensor("lilicorr.out_head.bias", "output", "lilicorr_out_head_b"),
+    LiLiCorrTensor("lilicorr.in_head.weight", "output", "lilicorr_in_head_w", true),
+    LiLiCorrTensor("lilicorr.in_head.bias", "output", "lilicorr_in_head_b"),
+    LiLiCorrTensor("lilicorr.anchor_out_head.weight", "output", "lilicorr_anchor_out_w", true),
+    LiLiCorrTensor("lilicorr.anchor_out_head.bias", "output", "lilicorr_anchor_out_b"),
+};
+
+constexpr std::array kLiLiCorrBaseParams = {
+    FromKey(kStageSlot, "context", kContext, kInt),
+    FromKey(kStreamSlot, "width", kWidth, kInt),
+    FromKey("embedding", "eps", kEps, kReal),
+    Name("embedding", "tap", "features"),
+    Int("embedding", "taps", 6),
+    Dflash2Ring("embedding"),
+    Flag("embedding", "rnn_features", true),
+    Name("attention", "placement", "pre"),
+    FromKey("attention", "eps", kEps, kReal),
+    FromKey("attention", "heads", kHeads, kInt),
+    FromKey("attention", "kv_heads", kKvHeads, kInt),
+    FromKey("attention", "key_dim", kKeyDim, kInt),
+    FromKey("attention", "value_dim", kValDim, kInt, Transform::kNone, {}, true),
+    FromKey("attention", "value_dim", kKeyDim, kInt),
+    FromKey("attention", "scale", kKeyDim, kReal, Transform::kRsqrt),
+    FromKey("attention", "window", "attention.sliding_window", kInt),
+    Name("attention", "rotation", "neox"),
+    FromKey("attention", "rope_dims", kKeyDim, kInt),
+    FromKey("attention", "rope_base", kRopeBase, kReal),
+    Real("attention", "rope_scale", 1.0),
+    Flag("attention", "qk_norm", true),
+    Flag("attention", "sinks", true),
+    Name("attention", "cache", "injected"),
+    Dflash2Ring("attention"),
+    FromKey("attention", "conv_taps", "conv_kernel_size", kInt),
+    FromKey("attention", "conv_group", "conv_group_size", kInt),
+    Name("ffn", "placement", "pre"),
+    FromKey("ffn", "eps", kEps, kReal),
+    Name("ffn", "activation", "silu"),
+    FromKey("ffn", "hidden", kFfn, kInt),
+    FromKey("ffn", "conv_taps", "conv_kernel_size", kInt),
+    FromKey("ffn", "conv_group", "conv_group_size", kInt),
+    FromKey("final_norm", "eps", kEps, kReal),
+    Flag("output", "gather", true),
+    FromKey("output", "lilicorr_topk", "lilicorr_candidate_topk", kInt),
+    FromKey("output", "lilicorr_hidden", "lilicorr_hidden_size", kInt),
+    FromKey("output", "lilicorr_heads", "lilicorr_num_heads", kInt),
+    FromTensorDim("output", "lilicorr_mlp_hidden", "lilicorr.layers.0.mlp.up_proj.bias", 0),
+    FromKey("output", "lilicorr_factor_dim", "lilicorr_factor_dim", kInt),
+    FromKey("output", "lilicorr_block_size", "dflash.block_size", kInt),
+    FromKey("output", "lilicorr_eps", kEps, kReal),
+    FromKey("output", "lilicorr_vector_eps", "lilicorr_vector_eps", kReal),
+    FromKey("output", "lilicorr_logit_scale", "lilicorr_logit_scale", kReal),
+    FromTensor("output", "lilicorr_attn_bias", "lilicorr.attention_bias.bias"),
+    Flag("output", "lilicorr_attn_bias", false),
+    RequireInt("lilicorr_num_layers", 2, false),
+};
+
+constexpr auto kLiLiCorrGgufParams = Concat(
+    kLiLiCorrBaseParams,
+    std::array{
+        ParamRule{.key = "attention.causal", .type = kBool, .value = {.flag = false}},
+        RequireInt("selector_rank", 0, true),
+        RequireInt("selector_top_k", 0, true),
+    });
+
+constexpr std::array kLiLiCorrGgufReads = {
+    Dflash2Read("features_0", 0), Dflash2Read("features_1", 1), Dflash2Read("features_2", 2),
+    Dflash2Read("features_3", 3), Dflash2Read("features_4", 4), Dflash2Read("features_5", 5),
+};
+
+constexpr DraftRecipe kLiLiCorrDraft{
+    .shape = DraftRecipe::Shape::kBlock,
+    .depth_key = "dflash.block_size",
+    .fill_key = "tokenizer.ggml.mask_token_id",
+    .anchor_row = true,
+    .target_architecture = "nemotron_h",
+};
+
+constexpr std::array kLiLiCorrGgufLists = {ListRequirement{.key = "target_layers", .size = 6}};
+constexpr std::array kLiLiCorrGgufRequirements{
+    ScalarRequirement{.key = "block_size", .positive = true},
+    ScalarRequirement{.key = "attention.value_length", .equals_key = "attention.key_length"},
+};
+constexpr auto kLiLiCorrGgufAuxiliary = Concat(
+    kGgufAuxiliary,
+    std::array{AuxiliaryNamespace{"lilicorr.mlp_hidden_size",
+                                  "corrector MLP width, stated by blk.5.ffn_up.bias",
+                                  "lilicorr.layers.0.mlp.up_proj.bias", 0}});
+
+constexpr std::array kLiLiCorrGgufKeys = {
+    KeyAlias{"lilicorr.hidden_size", "lilicorr_hidden_size"},
+    KeyAlias{"lilicorr.candidate_topk", "lilicorr_candidate_topk"},
+    KeyAlias{"lilicorr.num_heads", "lilicorr_num_heads"},
+    KeyAlias{"lilicorr.num_layers", "lilicorr_num_layers"},
+    KeyAlias{"lilicorr.factor_dim", "lilicorr_factor_dim"},
+    KeyAlias{"lilicorr.vector_eps", "lilicorr_vector_eps"},
+    KeyAlias{"lilicorr.logit_scale", "lilicorr_logit_scale"},
+};
+
+constexpr Mapping kLiLiCorrGgufMapping{
+    .architecture = "lilicorr",
+    .source_architectures = kDflash2SourceArchitectures,
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .key_prefix = "dflash",
+    .layer_count_key = "block_count",
+    .context_key = "context_length",
+    .layer_types = "s",
+    .layer_type_key = "attention.sliding_window_pattern",
+    .layer_type_codes = kDflash2SlidingCodes,
+    .slots = kLiLiCorrSlots,
+    .tensors = kLiLiCorrTensors,
+    .params = kLiLiCorrGgufParams,
+    .role = StageRole::kDrafter,
+    .stage = "lilicorr",
+    .reads = kLiLiCorrGgufReads,
+    .policies = kDensePolicies,
+    .draft = &kLiLiCorrDraft,
+    .containers = kGgufContainers,
+    .key_aliases = kLiLiCorrGgufKeys,
+    .auxiliary = kLiLiCorrGgufAuxiliary,
+    .requirements = kLiLiCorrGgufRequirements,
+    .lists = kLiLiCorrGgufLists,
+    .extended_components = true,
+};
+
+constexpr std::array kLiLiCorrHfAliases = {
+    TensorAlias{"hidden_norm.weight", "enc.output_norm.weight"},
+    TensorAlias{"norm.weight", names::kOutputNorm.gguf},
+    TensorAlias{"layers.{layer}.input_layernorm.weight", names::kAttnNorm.gguf},
+    TensorAlias{"layers.{layer}.self_attn.q_proj.weight", names::kAttnQ.gguf},
+    TensorAlias{"layers.{layer}.self_attn.k_proj.weight", names::kAttnK.gguf},
+    TensorAlias{"layers.{layer}.self_attn.v_proj.weight", names::kAttnV.gguf},
+    TensorAlias{"layers.{layer}.self_attn.o_proj.weight", names::kAttnOutput.gguf},
+    TensorAlias{"layers.{layer}.self_attn.q_norm.weight", "blk.{layer}.attn_q_norm.weight"},
+    TensorAlias{"layers.{layer}.self_attn.k_norm.weight", "blk.{layer}.attn_k_norm.weight"},
+    TensorAlias{"layers.{layer}.self_attn.attention_sink_bias", "blk.{layer}.attn_sinks.weight"},
+    TensorAlias{"layers.{layer}.attention_conv.base_kernel", "blk.{layer}.attn_conv_base"},
+    TensorAlias{"layers.{layer}.attention_conv.kernel_projection.weight",
+                "blk.{layer}.attn_conv_proj.weight"},
+    TensorAlias{"layers.{layer}.post_attention_layernorm.weight", names::kFfnNorm.gguf},
+    TensorAlias{"layers.{layer}.mlp.gate_proj.weight", names::kFfnGate.gguf},
+    TensorAlias{"layers.{layer}.mlp.up_proj.weight", names::kFfnUp.gguf},
+    TensorAlias{"layers.{layer}.mlp.down_proj.weight", names::kFfnDown.gguf},
+    TensorAlias{"layers.{layer}.mlp_conv.base_kernel", "blk.{layer}.ffn_conv_base"},
+    TensorAlias{"layers.{layer}.mlp_conv.kernel_projection.weight",
+                "blk.{layer}.ffn_conv_proj.weight"},
+    TensorAlias{"lilicorr.slot_embedding", "lilicorr.slot_embedding.weight"},
+    TensorAlias{"lilicorr.rank_embedding", "lilicorr.rank_embedding.weight"},
+    TensorAlias{"lilicorr.layers.0.attn.in_proj_weight", "lilicorr.layers.0.attn.in_proj.weight"},
+    TensorAlias{"lilicorr.layers.0.attn.in_proj_bias", "lilicorr.layers.0.attn.in_proj.bias"},
+    TensorAlias{"lilicorr.layers.1.attn.in_proj_weight", "lilicorr.layers.1.attn.in_proj.weight"},
+    TensorAlias{"lilicorr.layers.1.attn.in_proj_bias", "lilicorr.layers.1.attn.in_proj.bias"},
+};
+
+constexpr std::array kLiLiCorrHfKeys = {
+    keys::kLayerCount,
+    keys::kContext,
+    keys::kWidth,
+    keys::kFfnWidth,
+    keys::kRmsEps,
+    keys::kHeads,
+    keys::kKvHeads,
+    keys::kHeadDim,
+    keys::kRopeTheta,
+    keys::kSlidingWindow,
+    KeyAlias{"dflash_config.swa_window_size", "attention.sliding_window", "sliding_window"},
+    keys::kHiddenAct,
+    keys::kAttentionBias,
+    KeyAlias{"attention_sink_bias", "attention_sink_bias"},
+    KeyAlias{"dflash_config.attention_sink_bias", "attention_sink_bias", "attention_sink_bias"},
+    KeyAlias{"dflash_config.causal", "attention.causal"},
+    KeyAlias{"dflash_config.use_swa", "use_swa"},
+    KeyAlias{"use_sliding_window", "use_sliding_window"},
+    KeyAlias{"tie_word_embeddings", "tie_word_embeddings"},
+    KeyAlias{"layer_types", "layer_types"},
+    KeyAlias{"block_size", "dflash.block_size"},
+    KeyAlias{"dflash_config.block_size", "dflash.block_size", "block_size"},
+    KeyAlias{"dflash_config.mask_token_id", "tokenizer.ggml.mask_token_id"},
+    KeyAlias{"dflash_config.conv_kernel_size", "conv_kernel_size"},
+    KeyAlias{"dflash_config.conv_group_size", "conv_group_size"},
+    KeyAlias{"dflash_config.target_layer_ids", "target_layers"},
+    KeyAlias{"dflash_config.projector_type", "lilicorr.projector_type"},
+    KeyAlias{"dflash_config.lilicorr_enabled", "lilicorr.enabled"},
+    KeyAlias{"dflash_config.lilicorr_candidate_topk", "lilicorr_candidate_topk"},
+    KeyAlias{"dflash_config.lilicorr_hidden_size", "lilicorr_hidden_size"},
+    KeyAlias{"dflash_config.lilicorr_num_layers", "lilicorr_num_layers"},
+    KeyAlias{"dflash_config.lilicorr_num_heads", "lilicorr_num_heads"},
+    KeyAlias{"dflash_config.lilicorr_factor_dim", "lilicorr_factor_dim"},
+    KeyAlias{"dflash_config.lilicorr_vector_eps", "lilicorr_vector_eps"},
+    KeyAlias{"dflash_config.lilicorr_logit_scale", "lilicorr_logit_scale"},
+};
+
+constexpr auto kLiLiCorrHfParams = Concat(
+    kLiLiCorrBaseParams,
+    std::array{
+        ParamRule{.key = "attention.causal", .type = kBool, .value = {.flag = false}},
+        ParamRule{.key = "attention_sink_bias", .type = kBool, .value = {.flag = true}},
+        ParamRule{.key = "use_sliding_window", .type = kBool, .value = {.flag = true}},
+        ParamRule{
+            .key = "use_swa", .type = kBool, .value = {.flag = true}, .optional = true},
+        ParamRule{.key = "tie_word_embeddings", .type = kBool, .value = {.flag = false}},
+        ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}},
+        Require("hidden_act", "silu", false),
+        Require("lilicorr.projector_type", "lilicorr", false),
+        ParamRule{.key = "lilicorr.enabled", .type = kBool, .value = {.flag = true}},
+    });
+
+constexpr std::array kLiLiCorrHfReads = {
+    Dflash2HfRead("features_0", 0), Dflash2HfRead("features_1", 1), Dflash2HfRead("features_2", 2),
+    Dflash2HfRead("features_3", 3), Dflash2HfRead("features_4", 4), Dflash2HfRead("features_5", 5),
+};
+
+constexpr std::array kLiLiCorrHfLists = {ListRequirement{.key = "target_layers", .size = 6}};
+constexpr std::array kLiLiCorrHfRequirements{
+    ScalarRequirement{.key = "dflash.block_size", .positive = true},
+};
+constexpr std::array kLiLiCorrHfAuxiliary{
+    AuxiliaryNamespace{"architectures", "transformers class provenance"},
+    AuxiliaryNamespace{"attention_dropout", "training dropout configuration"},
+    AuxiliaryNamespace{"initializer_range", "weight initializer scale"},
+    AuxiliaryNamespace{"torch_dtype", "checkpoint nominal dtype"},
+    AuxiliaryNamespace{"max_window_layers", "sliding layers, which layer_types states"},
+    AuxiliaryNamespace{"num_target_layers",
+                       "target layer count (0 in Bolt LiLiCorr; target_layer_ids name taps)"},
+    AuxiliaryNamespace{"vocab_size", "target vocabulary size (borrowed table and output head)"},
+    AuxiliaryNamespace{"dflash_config.lilicorr_mlp_ratio",
+                       "corrector MLP ratio, stated by lilicorr.layers.0.mlp.up_proj.bias"},
+    AuxiliaryNamespace{"dflash_config.swa_window_size",
+                       "sliding window size, repeated beside top-level sliding_window"},
+    AuxiliaryNamespace{"dflash_config.attention_sink_bias",
+                       "attention sink flag, repeated beside top-level attention_sink_bias"},
+};
+constexpr std::array<std::string_view, 1> kLiLiCorrHfNulls{"rope_scaling"};
+
+constexpr Mapping kLiLiCorrHfMapping = [] {
+  Mapping m = kLiLiCorrGgufMapping;
+  m.source_architectures = kDflash2HfSourceArchitectures;
+  m.key_prefix = {};
+  m.layer_type_key = "layer_types";
+  m.layer_type_codes = kDflash2HfLayerCodes;
+  m.params = kLiLiCorrHfParams;
+  m.reads = kLiLiCorrHfReads;
+  m.containers = kDflash2HfContainers;
+  m.tensor_aliases = kLiLiCorrHfAliases;
+  m.key_aliases = kLiLiCorrHfKeys;
+  m.auxiliary = kLiLiCorrHfAuxiliary;
+  m.requirements = kLiLiCorrHfRequirements;
+  m.lists = kLiLiCorrHfLists;
+  m.null_semantics = kLiLiCorrHfNulls;
+  return m;
+}();
+
 }  // namespace
 
 const Mapping& Eagle3Mapping() { return kEagle3Mapping; }
+const Mapping& Mistral4EagleMapping() { return kMistral4EagleMapping; }
 const Mapping& Dflash2GgufMapping() { return kDflash2GgufMapping; }
 const Mapping& Dflash2HfMapping() { return kDflash2HfMapping; }
 const Mapping& DsparkDenseGgufMapping() { return kDsparkDenseGgufMapping; }
@@ -1627,5 +2182,7 @@ const Mapping& DsparkHfMapping() { return kDsparkHfMapping; }
 const Mapping& DsparkPrismGgufMapping() { return kDsparkPrismGgufMapping; }
 const Mapping& Inkling2DsparkMapping() { return kInkling2DsparkMapping; }
 const Mapping& Inkling2DsparkGgufMapping() { return kInkling2DsparkGgufMapping; }
+const Mapping& LiLiCorrHfMapping() { return kLiLiCorrHfMapping; }
+const Mapping& LiLiCorrGgufMapping() { return kLiLiCorrGgufMapping; }
 
 }  // namespace llmp::spec::mappings
