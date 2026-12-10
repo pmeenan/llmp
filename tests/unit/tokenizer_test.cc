@@ -6,7 +6,6 @@
 // GGUF and tokenizer.json readers as untrusted input. The real vocabularies
 // and the references' outputs are tokenizer_models_test's.
 
-#include "base/media.h"
 #include "tokenizer/tokenizer.h"
 
 #include <gtest/gtest.h>
@@ -30,6 +29,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "base/media.h"
 #include "base/work_pulse.h"
 #include "expected_error.h"
 #include "tokenizer/error.h"
@@ -3856,6 +3856,39 @@ TEST(PreTokenizer, Qwen4GgufPresetResolvesAndMatchesQwen35) {
   EXPECT_EQ(Encode(v.Build(), kCanada), (std::vector<TokenId>{canada_id}));
   v.spec.ignore_merges = q35->ignore_merges;
   EXPECT_EQ(Encode(v.Build(), kCanada), (std::vector<TokenId>{jia_id, na_id, da_id}));
+}
+
+TEST(PreTokenizer, M310GgufPresetsMiniCpm5AndInkling2ResolveAndSplit) {
+  {
+    auto preset = tok::ReadPreTokenizerPreset("minicpm5");
+    ASSERT_TRUE(preset.has_value()) << preset.error().ToString();
+    EXPECT_EQ(preset->expressions.size(), 2U);
+    EXPECT_TRUE(preset->ignore_merges);
+    EXPECT_FALSE(preset->add_bos);
+    for (const auto& expr : preset->expressions) {
+      EXPECT_TRUE(tok::Regex::Compile(expr, tok::RegexDialect::kGguf).has_value()) << expr;
+    }
+    auto gguf = tok::ReadGgufTokenizer(SmallGguf("minicpm5").Bytes());
+    ASSERT_TRUE(gguf.has_value()) << gguf.error().ToString();
+    EXPECT_TRUE(gguf->spec.ignore_merges);
+    EXPECT_FALSE(gguf->spec.add_bos);
+    EXPECT_EQ(Pieces("minicpm5", "Hello's 12345 world!"),
+              (Strings{"Hello", "'s", " ", "123", "45", " world", "!"}));
+  }
+  {
+    auto preset = tok::ReadPreTokenizerPreset("inkling2");
+    ASSERT_TRUE(preset.has_value()) << preset.error().ToString();
+    auto gpt4o = tok::ReadPreTokenizerPreset("gpt-4o");
+    ASSERT_TRUE(gpt4o.has_value()) << gpt4o.error().ToString();
+    EXPECT_EQ(preset->expressions, gpt4o->expressions);
+    EXPECT_TRUE(preset->ignore_merges);
+    EXPECT_FALSE(preset->add_bos);
+    auto gguf = tok::ReadGgufTokenizer(SmallGguf("inkling2").Bytes());
+    ASSERT_TRUE(gguf.has_value()) << gguf.error().ToString();
+    EXPECT_TRUE(gguf->spec.ignore_merges);
+    EXPECT_FALSE(gguf->spec.add_bos);
+    EXPECT_EQ(Pieces("inkling2", "HelloWorld's 1234!"), Pieces("gpt-4o", "HelloWorld's 1234!"));
+  }
 }
 
 TEST(HfTokenizer, TiktokenModelLoadsReconstructsMergesAndRefusesMalformed) {

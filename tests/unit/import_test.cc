@@ -4657,10 +4657,10 @@ TEST(ImportTest, CompressedTensorsMixedPrecisionAndSharedFp8ScalarPleShards) {
                   "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
                 .format.encoding,
             Encoding::kFp8Scaled);
-  EXPECT_EQ(Named(*c_fp8,
-                  "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale")
-                .part,
-            PartRole::kBlockScales);
+  EXPECT_EQ(
+      Named(*c_fp8, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale")
+          .part,
+      PartRole::kBlockScales);
 }
 
 TEST(ImportGgufTest, Qwen4ExpFusedProjectionSplitValidatesOverflowAndConflicts) {
@@ -4785,6 +4785,82 @@ TEST(ImportRealArchivesTest, Inkling2MiniGgufBothRevisionsNormalizeAndValidate) 
     const auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors,
                                                 components::ValidationPurpose::kImport);
     ASSERT_TRUE(valid.has_value()) << item.path << ": " << valid.error();
+  }
+}
+
+TEST(ImportRealArchivesTest, M310RealCheckpointsValidateMappingAndNormalize) {
+  struct Case {
+    std::string_view path;
+    std::string_view expected_arch;
+    std::size_t expected_layers;
+    std::string_view target_path{};
+  };
+  const std::array<Case, 5> kCases = {{
+      {"/mnt/llm/checkpoints/hf/LiquidAI/"
+       "LFM2.5-8B-A1B-GGUF@49c14831707011e64d70b2ebd8462ba08d608434/LFM2.5-8B-A1B-Q8_0.gguf",
+       "lfm2moe", 24U},
+      {"/mnt/llm/checkpoints/hf/prism-ml/"
+       "Ternary-Bonsai-27B-gguf@86e89f34c93201c3dfd5e5880fedb0022fc7e34d/"
+       "Ternary-Bonsai-27B-dspark-Q4_1.gguf",
+       "dspark", 6U,
+       "/mnt/llm/checkpoints/hf/prism-ml/"
+       "Ternary-Bonsai-27B-gguf@86e89f34c93201c3dfd5e5880fedb0022fc7e34d/"
+       "Ternary-Bonsai-27B-Q2_0.gguf"},
+      {"/mnt/llm/checkpoints/hf/openbmb/"
+       "MiniCPM5-2B-GGUF@8ad02b786ab81e33d465e1c80562640c55ab2877/MiniCPM5-2B-Q8_0.gguf",
+       "llama", 42U},
+      {"/mnt/llm/checkpoints/hf/openbmb/"
+       "MiniCPM5-15B-A2.5B-GGUF@9f0e57b2c67d789c4d746ea10090653fa37886c9/"
+       "MiniCPM5-15B-A2.5B-Q8_0.gguf",
+       "minicpm5_moe", 28U},
+      {"/mnt/llm/checkpoints/hf/ibm-granite/"
+       "granite-4.2-8b-GGUF@40810e10af3567962da08f06a982d795f4238bd5/granite-4.2-8b-Q8_0.gguf",
+       "granite", 40U},
+  }};
+  for (const Case& item : kCases) {
+    if (!std::filesystem::exists(item.path)) GTEST_SKIP() << "missing " << item.path;
+    const auto c = ReadCheckpoint(item.path);
+    ASSERT_TRUE(c.has_value()) << item.path << ": " << c.error().ToString();
+    EXPECT_EQ(c->container, "gguf");
+    EXPECT_EQ(c->architecture, item.expected_arch);
+    const auto* mapping = spec::FindMapping(c->architecture, c->container);
+    ASSERT_NE(mapping, nullptr) << item.path << ": missing mapping for " << c->architecture;
+    const auto map_valid = ValidateImportMapping(*mapping, c->container);
+    ASSERT_TRUE(map_valid.has_value()) << item.path << ": " << map_valid.error().ToString();
+    const auto bound = NormalizationBound(*c);
+    ASSERT_TRUE(bound.has_value()) << item.path << ": " << bound.error().ToString();
+    if (item.target_path.empty()) {
+      const auto plan = Normalize(*c, {bound->metadata_bytes, bound->work_units});
+      ASSERT_TRUE(plan.has_value()) << item.path << ": " << plan.error().ToString();
+      ASSERT_EQ(plan->spec().stages.size(), 1U);
+      EXPECT_EQ(plan->spec().stages[0].layers.size(), item.expected_layers);
+      const auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors,
+                                                  components::ValidationPurpose::kImport);
+      ASSERT_TRUE(valid.has_value()) << item.path << ": " << valid.error();
+    } else {
+      if (!std::filesystem::exists(item.target_path))
+        GTEST_SKIP() << "missing " << item.target_path;
+      const auto tc = ReadCheckpoint(item.target_path);
+      ASSERT_TRUE(tc.has_value()) << item.target_path << ": " << tc.error().ToString();
+      const auto tbound = NormalizationBound(*tc);
+      ASSERT_TRUE(tbound.has_value()) << item.target_path << ": " << tbound.error().ToString();
+      const auto tplan = Normalize(*tc, {tbound->metadata_bytes, tbound->work_units});
+      ASSERT_TRUE(tplan.has_value()) << item.target_path << ": " << tplan.error().ToString();
+      const auto* tmap = spec::FindMapping(tc->architecture, tc->container);
+      ASSERT_NE(tmap, nullptr);
+      NormalizationTarget target{
+          .mapping = tmap, .model = tplan->spec(), .source = tplan->canonical()};
+      const auto plan = Normalize(*c, {bound->metadata_bytes, bound->work_units}, &target);
+      ASSERT_TRUE(plan.has_value()) << item.path << ": " << plan.error().ToString();
+      ASSERT_EQ(plan->spec().stages.size(), 2U);
+      const auto& ds = plan->spec().stages.back();
+      EXPECT_EQ(ds.layers.size(), item.expected_layers);
+      ASSERT_TRUE(ds.drafting.has_value());
+      const auto* blk = std::get_if<spec::BlockDraft>(&*ds.drafting);
+      ASSERT_NE(blk, nullptr);
+      EXPECT_EQ(blk->max_proposals, 4U);
+      EXPECT_EQ(blk->fill_token, 248319);
+    }
   }
 }
 

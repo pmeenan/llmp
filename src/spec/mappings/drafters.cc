@@ -1334,6 +1334,8 @@ constexpr std::array kDsparkPrismAliases = {
     TensorAlias{"dspark.log_snr_fc2.bias", "log_snr_fc2.bias"},
 };
 constexpr std::array kDsparkPrismKeys = {
+    KeyAlias{"dspark.block_size", "block_size"},
+    KeyAlias{"dspark.mask_token_id", "mask_token_id"},
     KeyAlias{"dspark.target_layers", "target_layers"},
     KeyAlias{"dspark.min_log_snr", "min_log_snr"},
     KeyAlias{"dspark.max_log_snr", "max_log_snr"},
@@ -1352,14 +1354,14 @@ constexpr auto kDsparkPrismAuxiliary = Concat(
         AuxiliaryNamespace{"dspark.vocab_size", "vocabulary size, stated by token_embd.weight"},
     });
 constexpr std::array kDsparkPrismRequirements = {
-    ScalarRequirement{.key = "dspark.block_size", .positive = true},
+    ScalarRequirement{.key = "block_size", .positive = true},
     ScalarRequirement{.key = "attention.value_length", .equals_key = "attention.key_length"},
 };
 constexpr std::array<std::string_view, 1> kDsparkPrismExtraTargets{"qwen35moe"};
 constexpr DraftRecipe kDsparkPrismDraft{
     .shape = DraftRecipe::Shape::kBlock,
-    .depth_key = "dspark.dspark.block_size",
-    .fill_key = "dspark.dspark.mask_token_id",
+    .depth_key = "block_size",
+    .fill_key = "mask_token_id",
     .anchor_row = false,
     .target_architecture = "qwen35",
     .target_architectures = kDsparkPrismExtraTargets,

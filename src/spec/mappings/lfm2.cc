@@ -276,9 +276,8 @@ constexpr std::array kLfm2KeyAliases = {
 
 constexpr auto kLfm2TensorAliases = Aliases(
     names::kTokenEmbd,
-    TensorAlias{"model.embed_tokens.weight", names::kTokenEmbd.gguf},
     TensorAlias{"model.embedding_norm.weight", "token_embd_norm.weight"},
-    names::kOutputNorm, names::kOutput, names::kAttnNorm,
+    TensorAlias{"model.norm.weight", "token_embd_norm.weight"}, names::kOutput, names::kAttnNorm,
     TensorAlias{"model.layers.{layer}.operator_norm.weight", names::kAttnNorm.gguf},
     TensorAlias{"model.layers.{layer}.conv.in_proj.weight", "blk.{layer}.shortconv.in_proj.weight"},
     TensorAlias{"model.layers.{layer}.conv.conv.weight", "blk.{layer}.shortconv.conv.weight"},
@@ -300,6 +299,8 @@ constexpr auto kLfm2TensorAliases = Aliases(
 
 constexpr std::array kLfm2Auxiliary = {
     AuxiliaryNamespace{"vocab_size", "tokenizer vocabulary size; table shape carries it"},
+    AuxiliaryNamespace{"lfm2.vocab_size", "tokenizer vocabulary size; table shape carries it"},
+    AuxiliaryNamespace{"lfm2moe.vocab_size", "tokenizer vocabulary size; table shape carries it"},
     AuxiliaryNamespace{"use_expert_bias", "exp_probs_b.bias presence carries router_bias"},
     AuxiliaryNamespace{"conv_bias", "LFM2 shortconv is bias-free"},
     AuxiliaryNamespace{"block_auto_adjust_ff_dim", "HF config derivation flag"},

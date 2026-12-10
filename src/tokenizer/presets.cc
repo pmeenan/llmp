@@ -4,7 +4,9 @@
 
 // Preset expression/alias data transcribed from llama.cpp v0.6.0,
 // d81235049384534c167caea52b85a694f6103d14, src/llama-vocab.cpp
-// (SHA256 18f624c7f5a64f6bd4458248d2cde0ba989cbd46c47b8007be1765e31486c938).
+// (SHA256 18f624c7f5a64f6bd4458248d2cde0ba989cbd46c47b8007be1765e31486c938),
+// plus M3.10 additions (minicpm5, inkling2) from llama.cpp b13046,
+// 90cbf22e99562f00938dfbc679994686301a49ed, src/llama-vocab.cpp.
 // These are the actual runtime expression strings, including ASCII
 // contraction classes and GPT4O/Tekken's category/class lookahead workaround.
 // HF inputs supply their original expressions directly and retain their full
@@ -94,6 +96,10 @@ constexpr auto kTINY_AYA = std::to_array<std::string_view>({
     R"rx(\d{1,3}(?=(?:\d{3})*\b))rx",
     kGPT4O[0],
 });
+constexpr auto kMINICPM5 = std::to_array<std::string_view>({
+    R"rx(\p{N}{1,3})rx",
+    R"rx((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
+});
 struct Preset {
   std::string_view name;
   std::span<const std::string_view> expressions;
@@ -173,6 +179,8 @@ constexpr auto kPresets = std::to_array<Preset>({
     {"cohere2moe", kTINY_AYA},
     {"afmoe", kTINY_AYA},
     {"grok-2", kQWEN2},
+    {"minicpm5", kMINICPM5, true, false},
+    {"inkling2", kGPT4O, true, false},
 });
 }  // namespace
 std::expected<PreTokenizerPreset, Error> ReadPreTokenizerPreset(std::string_view name) {
