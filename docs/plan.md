@@ -13,7 +13,7 @@ scope, ordering, and implementation changes do not (AGENTS.md rule 1).
 Check a box only when the item is done and verified; partially done items stay
 unchecked, optionally with a note. When a milestone exits, its section shrinks
 to a short summary and its task-by-task history moves to a record beside this
-file ([M0](m0-record.md), [M1](m1-record.md), [M2](m2-record.md), [M3](m3-record.md), [M3.5](m35-record.md), [M3.6](m36-record.md)).
+file ([M0](m0-record.md), [M1](m1-record.md), [M2](m2-record.md), [M3](m3-record.md), [M3.5](m35-record.md), [M3.6](m36-record.md), [M3.8](m38-record.md)).
 
 **Status legend:** `pending` · `in progress` · `done` · `parked`
 
@@ -65,7 +65,7 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.5 Model families | The core engine runs the major open model families, MoE and dense (Gemma, Llama, MiMo and the other top-tier families), each correct, as fast as its reference and flat with context, before the system is built around it; image, video and audio file inputs on the models that take them, decision models over the Jev API, and image, video and speech generation routes (D-101); `done` (2026-11-30), see the [record](m35-record.md) | M3; parked 2026-10-08, resumed on M3.6's exit |
 | M3.6 Engine components | One engine of shared components over llmpalooza's own graph IR: the format layer, one runner and serving adapter, the native importer, every current model migrated within 1% of its current speed, and capability-driven optimization/normalization without checkpoint pins (D-107 to D-110, D-123); `done` (2026-10-17, R14–R19 completed 2026-10-20), see the [record](m36-record.md) | M3 |
 | M3.7 Hardware-roofline optimizations | Post-D-142 shared kernel, fusion, scheduling and byte-reduction optimizations driven by measured GB10, `sm_86`, and `sm_89` bandwidth and Tensor-Core roofline headroom (MoE prefill, EXL3 low-bpw/MoE, ultra-low-bit/C4+ scaling, dense NVFP4/GGUF prefill, quantized KV, adaptive speculative decoding, capability-gated dispatch, live self-tuning); `done` (2026-12-04, `6a670582`) | M3.5 |
-| M3.8 Qwen4-35B-A3B support & optimization | Full native support, quality verification, and GB10 roofline optimization for `Qwen4-35B-A3B` (`qwen4_moe` / `qwen4_moe_text`) across all checkpoint formats (GGUF, BF16, official FP8, RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3, MLX-4bit), 128-part `0 B`-VRAM SSD/page-cache n-gram PLE, ViT vision tower, native `1207` MTP and external DFlash2 drafters, and shared lossless optimizations qualified against Ferrite-Qwen4 v6, Djordje 3-patch vLLM, Mia TensorFold Zig, llama.cpp, ExLlamaV3, vLLM, SGLang, and TensorFold v1.4.0 | M3.7 |
+| M3.8 Qwen4-35B-A3B support & optimization | Full native support, quality verification, and GB10 roofline optimization for `Qwen4-35B-A3B` (`qwen4_moe` / `qwen4_moe_text`) across all checkpoint formats (GGUF, BF16, official FP8, RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3, MLX-4bit), 128-part `0 B`-VRAM SSD/page-cache n-gram PLE, ViT vision tower, native `1207` MTP and external DFlash2 drafters, and shared lossless optimizations across 5 waves + correctness hardening; `done` (2026-12-09, `353c8063`), see the [record](m38-record.md) | M3.7 |
 | M3.9 Hybrid drafter + history-copy adaptive speculation | Combine neural drafters (MTP / assistant / block) with adaptive history-copy speculation (`AdaptiveDraftController`) per slot: opportunistic history-first on strong exact n-gram hits and automatic fallback when drafter acceptance drops or $K$ shrinks, with bounded verify-row budgets, clean stateful-drafter catch-up, and verified throughput gains on code-editing and tool-calling workloads without regressing prose or exact verification | M3.8 |
 | M3.10 Text LLM & drafter fleet | Bring-up, drafter pairing, D-142 qualification (`>= 1.000×`), and GB10 hardware-roofline optimization across the 37-checkpoint project-validated text LLM/drafter fleet (`LFM2.5-8B-A1B`, `MiniCPM5-2B`/`15B-A2.5B`, `Granite-4.2-8B`, `Mistral-Small-4-119B` NVFP4+EAGLE, `Nemotron-3.5-Bolt` GGUF+`LiLiCorr`, `Nemotron-3.5-Lightning` DSpark, `Inkling-2-Mini` GGUF+DSpark, `Ternary-Bonsai-27B` DSpark, `Clef`/`Clef-Flash` GGUF, `Gemma-4` remaining quants/MTPs, `Qwen4-35B-A3B` standing-store pins) — universal modalities, 3D generation, Ideogram 4.6 dev, and FITQ moved to M9.5 (D-144) | M3.9 |
 | M5 Single-node front door, importer & client acceptance | Productized importer/verifier, the three client protocols (`/v1/chat/completions`, `/v1/responses`, `/v1/messages` + `count_tokens`), `/v1/models` (OpenAI + Anthropic shapes), Gemini API (`v1beta`), FIM (`/infill`, `/v1/fim/completions`), read-only Ollama discovery (`/api/tags`, `/api/show`, `/api/version`), protocol reasoning & basic JSON-schema constrained output, TLS, service hardening, and unmodified Claude Code / Codex / OpenCode / Gemini CLI / FIM acceptance (moved ahead of M4, D-144) | M3.10 |
@@ -393,213 +393,24 @@ and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
 - [x] **Quantized KV (`q8_0`/`q4_0`/`fp8`), adaptive speculative decoding & live self-tuning:** On-chip MMA prefill/decode + warp-store fast paths for `q8_0`/`q4_0`/`fp8` KV caches, lossless `AdaptiveDraftController` (overshoot probing beyond `K=5`, `4.500×` code/JSON speedup, `0.0%` prose overhead, `C×K` harmonization), and unified live self-tuning (`RuntimeTuningStore` + expanded `kernel_autotune`).
 - [x] **Clean verification across all hosts & presets:** Binary-wide `tools/pdl_audit.py` (**`0`** production PDL violations across `13,617` functions), **`0`** ASan/UBSan/LSan/TSan bugs, **`0`** stack spills on hot kernels (`GdnChunkedKernel`/`SsmChunkedKernel`), `100%` green test suites across `native`, `native-gpu`, `cpu`, `spark-native` (CPU + GPU), `cross-asan`, and `cross-tsan`, plus updated [optimization-inventory.md](optimization-inventory.md) and [model-support.md](model-support.md).
 
-## M3.8 — Qwen4-35B-A3B support and optimization  `in progress`
+## M3.8 — Qwen4-35B-A3B support and optimization  `done`
 
-Goal: deliver first-class native support and GB10 hardware-roofline performance
-for **Qwen4-35B-A3B** (`Qwen/Qwen4-35B-A3B`, Apache-2.0) across every archived
-checkpoint format, vision tower, and speculative drafter (native `1207` MTP and
-external DFlash2), held to **both** the D-142 `>= 1.000×` fastest-reference
-qualification floor (against Ferrite-Qwen4 v6, Djordje 3-patch vLLM, Mia
-TensorFold Zig, llama.cpp, ExLlamaV3, vLLM, SGLang, and TensorFold v1.4.0)
-**and** M3.7's GB10 hardware-roofline optimization standard. Every optimization
-lands in shared components, patterns, or kernels (D-107). (Universal modalities,
-3D generation, and FITQ moved to M3.10 by owner direction on 2026-12-07 so M3.8
-focuses exclusively on Qwen4.)
-
-**Scope (progress as of `2026-12-09`, `HEAD 52d11ae8` — Wave 1 [15 slices] + Wave 2 [`03b885a3..ba7746a5`] + Wave 3 [`2a74b3cc..1eb8c5e1`] + Wave 4 [`43c47ef6..603c9c27`] + Wave 5 [`c9f674a7..52d11ae8`] landed, jointly `nsys` roofline-signed-off):**
-
-- [x] **1. Core `qwen4_moe` / `qwen4_moe_text` mapping, 128-part `0 B`-VRAM PLE & Safetensors/GGUF import (`ace5971f`, `e04735e3`):**
-      - Mapped `qwen4_moe` / `qwen4_moe_text` (`Qwen4MoeForConditionalGeneration`)
-        onto shared `qwen4exp`, normalized 1-based `ple_layer_ids: [2]` →
-        0-based `layers.1.ple.*`, and added 128-part split n-gram PLE (`0 B`
-        VRAM SSD/page-cache + resident, BF16 / scalar-scale FP8 / GGUF
-        `per_layer_token_embd`).
-      - Added native Qwen4 `tiktoken.model` / `tokenizer-compat/` discovery,
-        GGUF `"qwen4"` pre-tokenizer preset (`10/10` bit-exact vs `llama.cpp
-        b13043` and HF `transformers 5.27.0`), and all 3 archived chat template
-        SHA-256 hashes.
-      - Imported and verified end-to-end on GB10 with zero overrides:
-        `Qwen/Qwen4-35B-A3B-FP8@aeea6b31` (official block-FP8),
-        `RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103` (`modelopt` NVFP4 + FP8 PLE),
-        `kenwaylabs/Qwen4-35B-A3B-NVFP4-FP8-Attn@629eca16` (`compressed-tensors`
-        NVFP4 experts + block-FP8 dense/attn), `ggml-org/Qwen4-35B-A3B-GGUF@a13293c9`
-        (`Q4_K_M`, `Q8_0`), and `unsloth/Qwen4-35B-A3B-GGUF@252c8a4e` (`UD-Q4_K_XL`).
-        *(Note: `Qwen/Qwen4-35B-A3B@e45bb952` BF16 truth mapping, tokenizer, and
-        ViT tower are verified on CPU; full-model GB10 BF16 truth execution is
-        not yet run.)*
-- [x] **2. Native `1207` MTP, external DFlash2 (`K=7`/`B=8`) & QSA indexer ring fix (`53ecb2e5`, `e71a56ac`, `ecf2f050`):**
-      - Native 1-layer hybrid `full_attention` `1207` MTP across safetensors
-        (fused BF16 & split FP8), GGUF (standalone `mtp-*.gguf` & unsloth
-        `blk.40`), EXL3 (`mtp{2,4,6}.safetensors`), and MLX (`model-mtp.safetensors`),
-        with `kMtpFolds` / `kMtpNativeFolds` verified on GB10.
-      - External **DFlash2** (`RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55`,
-        Apache-2.0, `block_size=8`, `selector_top_k=16`) generalized to `qwen4exp`
-        with `TapPoint::kLayerMixed` (`attn_mix` output at `tap_layer + 1`,
-        lifting code greedy AL `2.54 → 4.506`) and shared `VerifyWidthSelector`
-        adaptive verify trimming (`+23.9%` C1 prose vs fixed `K=7`).
-      - **Power-of-2 QSA indexer ring alignment** (`QsaCellAlign(ratio)`) landed
-        and verified across unit and GB10 speculative runs. *(Note: D-092
-        bit-exact `exact_verify=true` mode remains gated to Gemma 3/4 GGUF; under
-        `exact_verify=false`, plain `M=1` vs `+MTP`/`+DFlash2` `M>1` can diverge
-        on near-tie logits.)*
-- [x] **3. EXL3, MLX-4bit & ViT vision tower (`qwen4_moe_vision` / `qwen3vl_merger`):**
-      - **EXL3 (`9239f132`, `f377c83c`, `bc0cfcfe`, `30887869`, `97f33fcd`, `02acbd19`, `b4f21648`, `603c9c27`, `c9f674a7`) — done:**
-        `turboderp/Qwen4-35B-A3B-exl3` (`2.65`/`4.17`/`6.08` bpw) with
-        `exl3_ngram_trellis` 128-shard PLE (`Exl3RingRowsKernel`), standalone
-        `mtp{2,4,6}.safetensors`, `4.17 bpw` on GB10 **formally D-142
-        `QUALIFIED`** (`n=3` ABBA `tools/parity_gate.py --equiv-bound 0.01`,
-        `rc=0` vs `ExLlamaV3 v1.7.1`: `prefill_8k_warm` `1.0359×` [`3,844–3,882`
-        vs `3,683–3,754`], `decode_c1_vs_ctx0` `1.0250×` [`62.11–62.29` vs
-        `59.62–61.26`], `decode_c1_vs_ctx256` `1.0238×` at `b4f21648`; lifted
-        in `c9f674a7` to **`63.17 tok/s`** C1 ABBA [`+1.30%` vs `62.36`,
-        `62.68` single-run] and **`172.92 tok/s`** C4 Agg ABBA [`+1.79%` vs
-        `169.88`, wall `+2.19%`, **`176.17`** decode-only], `190/190` 8-bit
-        projections at `M=4` on `exl3_gemv_128_pdl`, `0`
-        `exl3_mgemm<8>`/`exl3_gemm<8>`), and `2.65 bpw` on `wsl` RTX 4080 Super
-        (`sm_89`, 16 GB, `budget_gib=0`, `0 B` VRAM PLE: `5,486.2 tok/s` 4K pf
-        `+35.9%`, `96.6–98.0 tok/s` C1 `+8.7–10.2%`, `ModelRunner::Setup()`
-        passing at all chunks `4096/2048/1024`, `max_slots=4`).
-      - **MLX-4bit (`9239f132`, `04fbc48d`, `e2b41a29`, `730b3468`, `1eb8c5e1`, `ba8b9dae`, `52d11ae8`) — done:**
-        `unsloth/Qwen4-35B-A3B-MLX-4bit@ee9d2107` (`language_model.model.*`,
-        general `{4,5,6,8}`-bit `AffineGroupedPipe` + L2-tiled HC corridor
-        `DequantAffineToHalfKernel<HalfT>` + zero-SMEM streaming warp &
-        intra-CTA Warp-K-Reduce 8-bit affine decode `M=1..8` + `kWidth=8` 5-bit
-        MoE, 128-shard affine PLE, `qwen4_moe` zero-centered norm fold,
-        `model-mtp`) verified end-to-end on GB10 (**`4,278.7 tok/s`** warm 8K pf
-        on `7,904`-tok ABBA [`+1.5%` vs `4,213.9`], **`4,451.4 tok/s`** median
-        on `8,108`-tok bench prompt, `HcMixBf16` `158` calls `106.8 ms` → `4`
-        calls `1.21 ms`; **`58.98 tok/s`** plain C1 [`+31.1%` vs `45.0`,
-        `77.7–79.0%` of 235 GB/s overall; 8-bit dense kernels `~92–94%` of 235
-        GB/s], **`135.9` cold / `144.41 tok/s` warm** C4 Agg [`+39.0%` vs
-        `103.9`], `+MTP` **`75.21 tok/s`** code [`+19.4%` vs `63.0`], `66.33`
-        prose, `83.38` 8K decode).
-      - **ViT vision tower (`4228be55`, `d334f38e`) — done:** wired across
-        Safetensors, GGUF `mmproj`, MLX, and EXL3 (`14/14` `vision_mapping_test`,
-        `32/32` `vision_blocks_test` on CPU); end-to-end GB10 GPU multimodal
-        parity verified against `llmp-llamacpp-reference:20261207` golden
-        reference (`shapes-a.png` + `photo-a.png`) across **GGUF (`mmproj`),
-        Official FP8, and EXL3 Trellis** (`side.ngram` media rows + multi-part
-        typed encoders + F16 `conv.spatial`).
-- [x] **4. Shared lossless GB10 & cross-GPU optimizations (default-on, D-107, `0` PDL / `0` `ARCH_GATING` violations):**
-      - **Wave 1 (`ace5971f..30887869`):** `0 B`-VRAM 128-part n-gram PLE;
-        exact FP32 2×16 Schur-complement WY `GdnChunkedKernel` + 4-way
-        `QsaAttnPrefill4Kernel` + `QsaSelectStreamKernel` (`ef984238`);
-        fused BF16/F16 Hyper-Connection corridor (`5ba9a132`, `30887869`);
-        Block-FP8 MoE W8A8 TC prefill & streaming GEMV decode (`96cc2e25`);
-        `M=1..8` BF16 streaming GEMV/siblings + NVFP4 batch crossover
-        (`019d81be`); shared `VerifyWidthSelector` (`ecf2f050`).
-      - **Wave 2 (`03b885a3..ba7746a5`):** overlapped paged-PLE prefetch +
-        discrete-GPU `StartupBudgetCap` (`03b885a3`); L2-resident HC corridor
-        strip-mining + 8-wide `MoeCombineSortedHcPrepFast8` (`52a7eca6`,
-        `e2211b60`, `d52ce415`); Block-FP8 MoE 2-CTA/SM pipelining + sorted
-        inline-quant corridor + `bf16_moe_down` (`a51d2214`, `cb3a5e64`);
-        EXL3 L2 sub-chunking, descending `order`, F16 scratch & high-bit decode
-        tuning (`97f33fcd`, `02acbd19`); GDN chunked SMEM staging (`1.16×`) +
-        capability-gated 2-CTA cluster split (`608eb073`); NVFP4 `BM=64` fused
-        GLU+quant with CUTLASS-swizzled scales + L2 gate (`d230aea0`); MLX
-        `{4,5,6,8}`-bit `AffineGroupedPipe` + `AffineGroupedVector`/`M1`
-        (`e2b41a29`, `730b3468`); mixed-quant `hc_attn` fusion (`-339 ms`) +
-        `Q80Int8MmaKernel` tuning + `kPreparedI16ProductGlu` (`ba7746a5`).
-      - **Wave 3 (`2a74b3cc..1eb8c5e1`):** `ProductPolicy::compact_expert_min_rows`
-        `2048 → 256` + `Q5_K` `bf16_moe_down` evidence (`2a74b3cc`, `UD-Q4_K_XL`
-        8K warm pf `2,994 → 3,195 tok/s` `+6.7%`, `40/40` fused GLU); separate
-        discrete-GPU `"host"` catalog domain for host-pinned PLE landing/cache
-        buffers + capability-gated Ada `sm_89` FP8 corridor tolerance (`3781a01b`);
-        4-deep HC decode prefetch (`hc_down` `233.4 GB/s` = `99.3%` ceiling),
-        128-thread `GemvBf16HcFoldKernel` (`235.8 GB/s` at `t=1`, `+5.4%` at
-        `t=4`), vectorized `HcLoadInject8<kGeneric>` (`82a878ae`); non-coop PDL
-        `128`-col `K=8` `exl3_gemv_128_pdl` + wave-balanced `CTA_WK=4`
-        `exl3_moe_coop` (`b4f21648`, qualifying `EXL3 4.17 bpw`); zero-SMEM
-        streaming warp + intra-CTA Warp-K-Reduce 8-bit affine decode (`1eb8c5e1`,
-        lifting `MLX-4bit` C1 plain decode `+31.1%` to `58.98 tok/s`).
-      - **Wave 4 (`43c47ef6..603c9c27`):** pre-draft `VerifyWidthSelector` +
-        separate `plain_ms` cost model (`43c47ef6`, `Kenwaylabs +DFlash2` warm
-        C4 Agg `100.4 → 130.46 tok/s`, `99.4%` of plain `131.2`); PDL on all 5
-        grouped routing kernels (`0` violations) + fused `down_proj` descriptor
-        emission in `RouteKernel` eliminating `40`
-        `RouteDescriptorsOnlyKernel` launches/tok (`7c418142`); capability-gated
-        `PairListJ = 128` for custom `STACK:0` `128×128` INT8 MMA
-        `Q4K`/`Q5K`/`Q6K`/`Q80` routed MoE GLU (`c1dfea09`, ABBA `+0.67%`
-        `Q4_K_M`, `+0.97%` `UD-Q4_K_XL`, `+1.69%` `Q8_0`); zero-SMEM 8-bit
-        streaming warp + Warp-K-Reduce decode `M = 2..8` + `kWidth = 8` for
-        5-bit MoE `K <= 512` (`ba8b9dae`, `MLX-4bit` C4 Agg `+39.0%` to `135.9`
-        cold / `144.41` warm, `+MTP` code `+19.4%` to `75.21`); `exl3_gemv_128_pdl`
-        `K = 6/8` & narrow `M = 1..8` + `fused_gu` `ksplit_a >= 1` + 3× faster
-        partial `rotate_chunk` (`603c9c27`, `EXL3 4.17 bpw` C1 `62.51–62.58
-        tok/s` `1.032×` `ExLlamaV3 v1.7.1`, C4 Agg `170.59 tok/s` / `162.01`
-        wall).
-      - **Wave 5 (`c9f674a7..52d11ae8`):** EXL3 partial-K slice rotation in
-        `exl3_gemv_128_pdl` + compact per-CTA `sh_A` & full `M<=8` gate
-        (`c9f674a7`, `0022-llmp-m38-exl3-pdl-partial-k-rot.patch`, `190/190`
-        8-bit projs at `M=4` on `exl3_gemv_128_pdl`, `0`
-        `exl3_mgemm<8>`/`exl3_gemm<8>`, `EXL3 4.17 bpw` ABBA C1 `62.36 → 63.17
-        tok/s` `+1.30%` [`62.68` single-run], C4 Agg `169.88 → 172.92 tok/s`
-        `+1.79%`, wall `+2.19%`, `176.17` decode-only); memoize
-        `cudaFuncSetAttribute` via `PerDeviceMaxSmem` across 23 kernel & CUTLASS
-        3.x sites (`fd525c0f`, `src/kernels/device/cuda_smem_cache.cuh`, `0`
-        calls / `0 ms` across all warm 8K runs); L2-tiled HC corridor prefill
-        for quantized GGUF and affine weights (`52d11ae8`, `llmp.gemm.bf16_q`,
-        `llmp.gemm.bf16_q.hc_fold`, `HcInjectKind::kQ8_0`,
-        `DequantAffineToHalfKernel<HalfT>`: `GGUF UD-Q4_K_XL` `7,903–7,904`-tok
-        warm 8K pf `3,163.6 → 3,864.5 tok/s` `1.222×` `+22.2%` `-453 ms` TTFT
-        ABBA [`4,039.3` final `52d11ae8` run vs `3,293.9` at `603c9c27`,
-        `+22.6%`], `HcMixVec+HcNormBf16In` `275.4 → 2.15 ms`; `GGUF Q4_K_M`
-        `7,903–7,904`-tok warm 8K pf `3,761.8 → 4,203.1 tok/s` `1.117×` `+11.7%`
-        `-221 ms` TTFT ABBA [`4,336.7` final `52d11ae8` run vs `3,912.3` at
-        `603c9c27`, `+10.8%`], `HcMixVec+HcNormBf16In` `133.9 → 1.11 ms`;
-        `MLX-4bit` `7,904`-tok warm 8K pf `4,213.9 → 4,278.7 tok/s` `+1.5%`
-        ABBA [`4,451.4` median on `8,108`-tok bench prompt], `HcMixBf16` `158`
-        calls `106.8 ms` → `4` calls `1.21 ms`).
-      - **Verification & Joint `nsys` Sign-Off (`52d11ae8`):** `spark-b`
-        `-LE 'models|timing'` (**`5,872` passed [`4,901` CPU + `971` GPU], `0`
-        failed, `5` verified skips**), `tools/pdl_audit.py` on `llmp-runtime`
-        (`-arch sm_121a`: **`14,973` functions, `0` violations**),
-        `tools/llmp_boundaries.py` (`0` problems), fresh `52d11ae8` `nsys`
-        sanity re-profiles across all 6 Qwen4-35B-A3B formats on both Sparks
-        (`0` `*Synchronize`, `0` `cudaFuncSetAttribute`, `0`
-        `RouteDescriptorsOnlyKernel`, `0` `op_silu`, `0`
-        `exl3_mgemm<8>`/`exl3_gemm<8>` on decode) — **jointly signed off as
-        hardware-roofline complete**; `wsl` `sm_89` (`3781a01b`) `AffineGrouped`
-        `8/8 PASS`, `fp8_moe_gpu_test` **`9/9 PASS`**, and
-        `ModelRunner::Setup()` passing at all chunks `4096/2048/1024`
-        (`max_slots=4`, `budget_gib=0`). Full GB10 & `sm_89` numbers recorded in
-        [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-09-head-52d11ae8).
-- [ ] **5. Opt-in quality-tradeoff modes (off by default, D-108/D-130), remaining follow-ups & D-142 qualification:**
-      - `fp8` and `q8_0` QSA KV modes supported across the new QSA prefill/decode
-        kernels (`ef984238`); **open:** `nvfp4` QSA KV cache mode (`7.1 GiB` for
-        1M ctx).
-      - **Qualification progress:** **`ggml-org` GGUF `Q4_K_M` formally D-142
-        `QUALIFIED`** (`n = 3` interleaved ABBA `tools/parity_gate.py
-        --equiv-bound 0.01`, `rc = 0` vs `llama.cpp b13043`: `2.05×` `[2.01,
-        2.09]` pre-W2-12, `2.42×` pf / `1.13×` C1 post-W2-12, lifted further in
-        `52d11ae8` to `4,203.1` warm 8K pf ABBA [`+11.7%`] / `4,336.7` final
-        `52d11ae8` run); **`EXL3 4.17 bpw` formally D-142 `QUALIFIED`** (`n = 3`
-        interleaved ABBA `tools/parity_gate.py --equiv-bound 0.01`, `rc = 0` vs
-        `ExLlamaV3 v1.7.1`: `prefill_8k_warm` `1.0359×`, `decode_c1_vs_ctx0`
-        `1.0250×`, `decode_c1_vs_ctx256` `1.0238×` at `b4f21648`; lifted in
-        `c9f674a7` to `63.17` C1 ABBA [`+1.30%`] / `172.92` C4 Agg ABBA
-        [`176.17` decode-only]); GB10 sweeps and joint final `nsys` roofline
-        sign-off completed across all 6 GPU-profiled formats (see
-        [optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-09-head-52d11ae8)).
-      - **Open:** formal `n >= 3` interleaved ABBA qualification for remaining
-        formats, standing v1 store publication (`selfart-v1-artifacts` /
-        `v1-ids.json`) and approval-table registration in
-        `src/runtime/approvals.cc` (`0` Qwen4-35B-A3B rows pinned yet), and
-        full-model GB10 BF16 truth run.
-
-**Exit criteria:**
-
-- Every archived Qwen4-35B-A3B checkpoint format (GGUF, BF16, official FP8,
-  RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3, MLX-4bit), ViT vision tower,
-  native `1207` MTP, and external DFlash2 imports cleanly as a prepared artifact,
-  passes independent reference quality gates (and D-092 exact-verify parity for
-  drafters), and meets **both** the D-142 `>= 1.000×` fastest-reference floor
-  **and** M3.7's GB10 hardware-roofline efficiency standard (recorded Layer-1
-  bandwidth/TFLOPs roofline + Layer-2 telemetry in `docs/optimization-inventory.md`
-  and `src/runtime/approvals.cc`).
-- All checks (`check:full`, `smoke.boundaries`, `pdl_audit.py`, `spark-native`
-  on both Sparks, and Qwen4 model tests) pass with zero regressions on existing
-  models.
+Ran 2026-12-07 to 2026-12-09 and exited on `main` at `353c8063` on the owner's
+approval. M3.8 delivered full native support for `Qwen4-35B-A3B` (`qwen4_moe` /
+`qwen4_moe_text`) across GGUF, Official FP8, RadixArk NVFP4, Kenwaylabs
+NVFP4+FP8-Attn, EXL3 (`2.65`/`4.17`/`6.08` bpw), and MLX-4bit, with 128-part
+`0 B`-VRAM n-gram PLE, ViT vision (`qwen3vl_merger` with `preprocessor_config.json`
+resize bounds and GB10 GPU multimodal parity), native `1207` MTP and external
+DFlash2 drafters (`VerifyWidthSelector` + `TapPoint::kLayerMixed`), five waves
+of shared lossless GB10/`sm_89` roofline optimizations jointly `nsys` signed off
+at `52d11ae8` (`0` PDL violations across `14,783–14,973` functions, `5,880`
+shared tests passing, formal D-142 `QUALIFIED` on GGUF `Q4_K_M` and EXL3 `4.17
+bpw`), and post-review correctness hardening (`b1cdb5f8..353c8063`). The
+[M3.8 record](m38-record.md) and
+[optimization-inventory.md](optimization-inventory.md#m38-qwen4-35b-a3b-roofline--shared-kernel-summary-2026-12-09-head-52d11ae8)
+keep the full history, numbers, and verification; standing-store publication,
+`approvals.cc` registration, and remaining formats' formal `n >= 3` ABBA runs
+are tracked in M3.10.
 
 ## M3.9 — Hybrid drafter + history-copy adaptive speculation  `pending`
 

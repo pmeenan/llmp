@@ -11,6 +11,8 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+**M3.8, Qwen4-35B-A3B support & optimization (2026-12-09).** Added full native support, ViT vision (`qwen3vl_merger`), 128-part `0 B`-VRAM n-gram PLE, native `1207` MTP & external DFlash2 drafters, and five waves of shared lossless GB10/`sm_89` roofline optimizations (jointly `nsys` signed off at `52d11ae8`, hardened through `353c8063`) across GGUF, Official FP8, RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3, and MLX-4bit; full record in [docs/m38-record.md](docs/m38-record.md).
+
 **M3.5, model families (2026-11-30).** Completed M3.5 model-family serving, multimedia routes (`/v1/images/generations`, `/v1/videos`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/embeddings`, `/v1/systemone`), and D-142 performance qualification sweep; full record in [docs/m35-record.md](docs/m35-record.md).
 
 **M3.6, engine components (2026-10-17).** One engine of shared components
