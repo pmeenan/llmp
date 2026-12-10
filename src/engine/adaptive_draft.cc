@@ -4,6 +4,7 @@
 #include "engine/adaptive_draft.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 namespace llmp::engine {
@@ -93,13 +94,21 @@ void AdaptiveDraftController::Observe(std::uint32_t proposed, std::uint32_t acce
     return;
   }
 
-  if (clamped == proposed && proposed >= current_depth_) {
+  const std::uint32_t snapped_depth =
+      current_depth_ == 0U ? 0U : (std::bit_floor(current_depth_ + 1U) - 1U);
+  if (clamped == proposed && proposed >= snapped_depth) {
     ++full_accept_streak_;
     if (current_depth_ < config_.max_depth &&
         (ema_ >= config_.grow_threshold || full_accept_streak_ >= 2U)) {
-      const std::uint32_t step =
-          proposed >= 4U ? 4U : ((full_accept_streak_ >= 3U && ema_ >= 0.85) ? 2U : 1U);
-      current_depth_ = std::min(config_.max_depth, current_depth_ + step);
+      if (proposed >= 4U) {
+        // Jump directly to the next canonical bucket (e.g. 7 -> 15) so
+        // canonical-snapped callers never stall at intermediate depths like 11.
+        const std::uint32_t next_bucket = std::bit_ceil(current_depth_ + 2U) - 1U;
+        current_depth_ = std::min(config_.max_depth, std::max(current_depth_ + 1U, next_bucket));
+      } else {
+        const std::uint32_t step = (full_accept_streak_ >= 3U && ema_ >= 0.85) ? 2U : 1U;
+        current_depth_ = std::min(config_.max_depth, current_depth_ + step);
+      }
       since_overshoot_ = 0;
     } else if (current_depth_ < config_.max_depth) {
       ++since_overshoot_;

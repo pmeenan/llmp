@@ -1134,6 +1134,8 @@ class Llm : public Served {
   // Speculating with drafters: a decode unit then costs a verify's rows, and
   // prompts cannot join, run media or hidden rows.
   bool drafted() const { return drafted_; }
+  std::uint32_t verify_rows() const { return verify_rows_; }
+  std::uint32_t drafter_verify_rows() const { return drafter_verify_rows_; }
   // The throughput floors the chat route figures this model's work at
   // (watchdog.h), resolved once at registration (D-103).
   Floors floors() const {
@@ -2340,6 +2342,7 @@ class Llm : public Served {
   std::uint32_t slots_ = 1;
   std::vector<Branch*> active_branches_;
   std::uint32_t verify_rows_ = 1;
+  std::uint32_t drafter_verify_rows_ = 0;
   enum class DraftProposalKind : std::uint8_t {
     kPointMass,
     kSampledDistribution,
@@ -2399,10 +2402,14 @@ class Llm : public Served {
   // filled verify's rows are filler, DecodeWork::fill_verify).
   std::array<std::uint32_t, kMaxBranches> history_given_{};
   std::array<execution::ProposalSource, kMaxBranches> history_source_{};
-  // The draft rows a verify of `rows` rows judged: a drafterless model's
-  // proposals only, never its filler.
+  // The draft rows a verify of `rows` rows judged: real drafter + history
+  // proposals only, never trailing padded filler rows.
   std::size_t JudgedDrafts(std::uint32_t slot, std::size_t rows) const {
     if (rows < 2) return 0;
+    if (has_history_ && history_given_.at(slot) > 0) {
+      return std::min<std::size_t>(draft_proposals_.at(slot).size() + history_given_.at(slot),
+                                   rows - 1);
+    }
     return history_only_ ? std::min<std::size_t>(history_given_.at(slot), rows - 1) : rows - 1;
   }
   // The runner reads back refused device choices' head rows (Setup's

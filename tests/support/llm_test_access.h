@@ -121,6 +121,14 @@ struct LlmTestAccess {
   static const execution::DraftSchedule& Depth(const Llm& model, const Llm::Branch& branch) {
     return model.BranchDecoding(branch);
   }
+  static std::size_t JudgedDrafts(const Llm& model, std::uint32_t slot, std::size_t rows) {
+    return model.JudgedDrafts(slot, rows);
+  }
+  static void SetHybridProposalStateForTest(Llm& model, std::uint32_t slot,
+                                            std::size_t draft_count, std::uint32_t history_given) {
+    model.draft_proposals_.at(slot).assign(draft_count, {});
+    model.history_given_.at(slot) = history_given;
+  }
   static engine::DecodingOrchestrator* Speculative(Llm& model) {
     return model.speculative_ ? &*model.speculative_ : nullptr;
   }

@@ -5253,4 +5253,72 @@ TEST_F(EngineLlmTest, CrossHistoryLivePublishAfterPrefillBeforeGenerationFinishe
   llm_->set_cross_history_pool(nullptr);
 }
 
+TEST_F(EngineLlmTest, HybridMtpDrafterVerifyRowsAndJudgedDraftsClampFiller) {
+  wave_mode_ = llmp::execution::AdaptiveWaveMode{};
+  auto base_build = Build(/*drafters=*/true);
+  auto hybrid_build =
+      [base = std::move(base_build)](
+          const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
+    auto parts = base(settings);
+    if (!parts) return parts;
+    parts->mode.drafters.resize(1);
+    parts->mode.drafters[0].max_depth = 3;
+    parts->mode.history_depth = 15;
+    parts->mode.adaptive_history = true;
+    parts->config.max_verify_rows = 16;
+    parts->config.setup_shapes.push_back(
+        Wide(0, pl::Phase::kVerify, 16, 256, /*context=*/512, /*slots=*/2));
+    return parts;
+  };
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 2, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, Settings(/*speculate=*/true), roles_, 0,
+                                   std::move(hybrid_build));
+  ASSERT_TRUE(llm_->Setup());
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+
+  // Hybrid MTP (max_depth = 3, history_depth = 15): verify_rows_ == 16 while
+  // drafter_verify_rows_ == 4, keeping high_kept_shallow active!
+  EXPECT_EQ(llm_->verify_rows(), 16U);
+  EXPECT_EQ(llm_->drafter_verify_rows(), 4U);
+
+  // JudgedDrafts clamps padded filler rows for both pure-history and hybrid waves.
+  rt::LlmTestAccess::SetHybridProposalStateForTest(*llm_, 0U, /*draft_count=*/0U,
+                                                   /*history_given=*/12U);
+  EXPECT_EQ(rt::LlmTestAccess::JudgedDrafts(*llm_, 0U, 16U), 12U);
+
+  rt::LlmTestAccess::SetHybridProposalStateForTest(*llm_, 0U, /*draft_count=*/3U,
+                                                   /*history_given=*/4U);
+  EXPECT_EQ(rt::LlmTestAccess::JudgedDrafts(*llm_, 0U, 16U), 7U);
+
+  rt::LlmTestAccess::SetHybridProposalStateForTest(*llm_, 0U, /*draft_count=*/0U,
+                                                   /*history_given=*/0U);
+  EXPECT_EQ(rt::LlmTestAccess::JudgedDrafts(*llm_, 0U, 4U), 3U);
+
+  // Run enough speculative waves to exceed CalibrationSamples::kFewSamples:
+  // with drafter_verify_rows_ == 4 (<= 4) and high acceptance (kept >= 1.8),
+  // high_kept_shallow must suppress spurious plain-wave exploration!
+  Open({&BranchAt(0)});
+  const std::vector<std::int32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8};
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused));
+  rt::GenerateOptions opts;
+  opts.max_tokens = 40;
+  opts.stop = false;
+  rt::Generation out;
+  ASSERT_TRUE(BranchAt(0).Generate(head, opts, out));
+  EXPECT_EQ(out.tokens.size(), 40U);
+  EXPECT_EQ(rt::LlmTestAccess::PlainWaveSeconds(*llm_, 1U), 0.0);
+  EXPECT_GT(llm_->counts().speculative_units, 0U);
+  Close();
+}
+
 }  // namespace

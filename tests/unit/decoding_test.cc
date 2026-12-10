@@ -3993,9 +3993,9 @@ TEST_F(DecodingTest, HybridIsolatedEmaAccountingBetweenDrafterAndHistory) {
   const double draft_ema_before = o.ema_draft(0, 0).acceptance_ema();
   const std::uint64_t draft_steps_before = o.ema_draft(0, 0).samples();
 
-  // Phase 2: History-preempted steps (history returns 4 tokens >= min 4) must NOT perturb ema_draft_.
-  history_len = 4;
-  accept_[0] = 4U;
+  // Phase 2: History-preempted steps (history returns canonical 7 tokens >= min 4) must NOT perturb ema_draft_.
+  history_len = 7;
+  accept_[0] = 7U;
   for (int step = 0; step < 4; ++step) {
     const auto rep = Unit(o, {0});
     ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
@@ -4042,15 +4042,15 @@ TEST_F(DecodingTest, HybridFallbackOnEmaDrafterCollapse) {
   }
   ASSERT_EQ(o.ema_draft(0, 0).Choose(), 0U);
 
-  // Now supply a short 2-token history match (< preempt_min=6): fallback must use it!
-  history_len = 2;
-  accept_[0] = 2U;
+  // Now supply a short canonical 3-token history match (< preempt_min=6): fallback must use it!
+  history_len = 3;
+  accept_[0] = 3U;
   const auto fallback = Unit(o, {0});
   ASSERT_FALSE(fallback.outcomes[0].refusal) << fallback.outcomes[0].refusal->what;
   EXPECT_TRUE(fallback.outcomes[0].history_proposed);
   EXPECT_TRUE(fallback.outcomes[0].drafts.empty());
-  EXPECT_EQ(fallback.outcomes[0].proposed.size(), 2U);
-  EXPECT_EQ(fallback.outcomes[0].kept, 3U);
+  EXPECT_EQ(fallback.outcomes[0].proposed.size(), 3U);
+  EXPECT_EQ(fallback.outcomes[0].kept, 4U);
 }
 
 TEST_F(DecodingTest, HybridFallbackOnVerifyWidthDropDoesNotPolluteLearnedProfile) {
@@ -4135,23 +4135,23 @@ TEST_F(DecodingTest4, HybridWavePreemptionC1AndC4RequiresAllLiveSlots) {
   Prefill(prompts, &o);
   accept_ = {7U, 7U, 7U, 7U};
 
-  // C1: match of 3 (< 4) runs drafter; match of 5 (>= 4) preempts drafter.
+  // C1: match of 3 (< 4) runs drafter; canonical match of 7 (>= 4) preempts drafter.
   hist_len[0] = 3;
   const auto c1_draft = Unit(o, {0});
   ASSERT_FALSE(c1_draft.outcomes[0].refusal);
   EXPECT_FALSE(c1_draft.outcomes[0].history_proposed);
   EXPECT_FALSE(c1_draft.outcomes[0].drafts.empty());
 
-  hist_len[0] = 5;
+  hist_len[0] = 7;
   const auto c1_preempt = Unit(o, {0});
   ASSERT_FALSE(c1_preempt.outcomes[0].refusal);
   EXPECT_TRUE(c1_preempt.outcomes[0].history_proposed);
   EXPECT_TRUE(c1_preempt.outcomes[0].drafts.empty());
-  EXPECT_EQ(c1_preempt.outcomes[0].proposed.size(), 5U);
-  EXPECT_EQ(c1_preempt.outcomes[0].kept, 6U);
+  EXPECT_EQ(c1_preempt.outcomes[0].proposed.size(), 7U);
+  EXPECT_EQ(c1_preempt.outcomes[0].kept, 8U);
 
   // C4: 3 slots have >= 4, 1 slot has 2 -> wave must NOT preempt (runs drafter for all 4).
-  hist_len = {5, 6, 4, 2};
+  hist_len = {7, 7, 7, 2};
   const auto c4_mixed = Unit(o, {0, 1, 2, 3});
   for (std::uint32_t s = 0; s < 4; ++s) {
     ASSERT_FALSE(c4_mixed.outcomes[s].refusal);
@@ -4159,15 +4159,15 @@ TEST_F(DecodingTest4, HybridWavePreemptionC1AndC4RequiresAllLiveSlots) {
     EXPECT_FALSE(c4_mixed.outcomes[s].drafts.empty()) << "slot " << s;
   }
 
-  // C4: all 4 slots have >= 4 -> wave preempts drafter for all 4 slots!
-  hist_len = {4, 5, 6, 7};
+  // C4: all 4 slots have canonical 7 (>= 4) -> wave preempts drafter for all 4 slots!
+  hist_len = {7, 7, 7, 7};
   const auto c4_preempt = Unit(o, {0, 1, 2, 3});
   for (std::uint32_t s = 0; s < 4; ++s) {
     ASSERT_FALSE(c4_preempt.outcomes[s].refusal);
     EXPECT_TRUE(c4_preempt.outcomes[s].history_proposed) << "slot " << s;
     EXPECT_TRUE(c4_preempt.outcomes[s].drafts.empty()) << "slot " << s;
-    EXPECT_EQ(c4_preempt.outcomes[s].proposed.size(), hist_len[s]) << "slot " << s;
-    EXPECT_EQ(c4_preempt.outcomes[s].kept, hist_len[s] + 1U) << "slot " << s;
+    EXPECT_EQ(c4_preempt.outcomes[s].proposed.size(), 7U) << "slot " << s;
+    EXPECT_EQ(c4_preempt.outcomes[s].kept, 8U) << "slot " << s;
   }
 }
 
@@ -4201,9 +4201,9 @@ TEST_F(DecodingTest, HybridStatefulMtpCatchUpAfterHistorySkip) {
   EXPECT_EQ(slots().positions(0), 44U);
   EXPECT_EQ(o.cursor(0, 0), 40U);
 
-  // Step 2: History preempts for 3 consecutive steps (each commits 6 tokens -> +18 tokens,
+  // Step 2: History preempts for 3 consecutive steps (each commits 8 tokens -> +24 tokens,
   // exceeding tap window / chunk bound). cursor must stay at 40 throughout!
-  hist_len = 5;
+  hist_len = 7;
   for (int k = 0; k < 3; ++k) {
     const auto h = Unit(o, {0});
     ASSERT_FALSE(h.outcomes[0].refusal) << h.outcomes[0].refusal->what;
@@ -4212,7 +4212,7 @@ TEST_F(DecodingTest, HybridStatefulMtpCatchUpAfterHistorySkip) {
     EXPECT_EQ(o.cursor(0, 0), 40U);
   }
   const std::uint32_t pos_after_history = slots().positions(0);
-  EXPECT_EQ(pos_after_history, 44U + 18U);
+  EXPECT_EQ(pos_after_history, 44U + 24U);
 
   // Step 3: Back to MTP drafter. Must catch up cleanly in pass 0 (clamped to tap/chunk)
   // without refusal, and advance cursor to pos_after_history.
@@ -4236,7 +4236,7 @@ TEST_F(DecodingTest, HybridNonCatchUpDraftersZeroOverheadAfterHistorySkip) {
 
   for (std::uint32_t slot = 0; slot < 2; ++slot) {
     const en::DrafterSpec spec = (slot == 0) ? assistant : Block(4);
-    std::uint32_t hist_len = 5;
+    std::uint32_t hist_len = 7;
     auto policy = Policy();
     policy.history_propose = [&](std::uint32_t, std::span<const std::int32_t> history,
                                  std::uint32_t want) -> std::vector<std::int32_t> {
@@ -4574,7 +4574,7 @@ TEST_F(DecodingTest, HybridSuffixChainingExtendsDrafterWithHistory) {
     std::vector<std::int32_t> bonus;
     for (std::size_t i = 0; i < n; ++i) bonus.push_back(200 + static_cast<std::int32_t>(i));
     return {.tokens = std::move(bonus),
-            .match_len = 5U,
+            .match_len = 6U,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
   };
   policy.judge = [&](std::uint32_t, std::span<const std::int32_t> verified,
@@ -4624,7 +4624,7 @@ TEST_F(DecodingTest, HybridSuffixChainingIsolatedAccountingOnEarlyReject) {
                                     std::span<const std::int32_t> drafted,
                                     std::size_t want) -> en::HistoryProposal {
     if (drafted.empty()) return {};
-    const std::size_t n = std::min<std::size_t>(4U, want);
+    const std::size_t n = std::min<std::size_t>(5U, want);
     return {.tokens = std::vector<std::int32_t>(n, 82),
             .match_len = 6U,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
@@ -4665,15 +4665,15 @@ TEST_F(DecodingTest, HybridSuffixChainingIsolatedAccountingOnEarlyReject) {
   EXPECT_EQ(o.ema_history(0).samples(), 0U);  // NOT penalized!
 
   // Step 2: after step 1's 1/3 acceptance, ema_draft_ shrinks depth to 2.
-  // Accept all 2 drafted + 2 of 4 chained tokens -> isolated accounting.
+  // Accept all 2 drafted + 2 of 5 chained tokens (snapped total 7) -> isolated accounting.
   accept_count = 4U;
   const auto r2 = step_one();
   EXPECT_EQ(r2.outcomes[0].drafts[0].proposed, 2U);
-  EXPECT_EQ(r2.outcomes[0].history_chained, 4U);
+  EXPECT_EQ(r2.outcomes[0].history_chained, 5U);
   EXPECT_EQ(o.ema_draft(0, 0).samples(), 2U);
   EXPECT_GT(o.ema_draft(0, 0).acceptance_ema(), 1.0 / 3.0);
   EXPECT_EQ(o.ema_history(0).samples(), 1U);
-  EXPECT_NEAR(o.ema_history(0).acceptance_ema(), 2.0 / 4.0, 1e-6);
+  EXPECT_NEAR(o.ema_history(0).acceptance_ema(), 2.0 / 5.0, 1e-6);
 }
 
 TEST_F(DecodingTest, HybridSuffixChainingRespectsMatchLenGate) {
@@ -4681,7 +4681,7 @@ TEST_F(DecodingTest, HybridSuffixChainingRespectsMatchLenGate) {
   mtp.adaptive_ema = false;
   mtp.adaptive = false;
 
-  std::size_t returned_match_len = 4U;  // below min_chain_match_len = max(5, 3 + 2) = 5
+  std::size_t returned_match_len = 5U;  // below min_chain_match_len = max(6, 3 + 3) = 6
   auto policy = Policy();
   policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
                       std::span<const float>)
@@ -4710,7 +4710,7 @@ TEST_F(DecodingTest, HybridSuffixChainingRespectsMatchLenGate) {
   EXPECT_EQ(r_short.outcomes[0].proposed.size(), 3U);
   EXPECT_EQ(r_short.outcomes[0].history_chained, 0U);
 
-  returned_match_len = 5U;
+  returned_match_len = 6U;
   const auto r_long = Unit(o, {0});
   ASSERT_FALSE(r_long.outcomes[0].refusal) << r_long.outcomes[0].refusal->what;
   EXPECT_EQ(r_long.outcomes[0].proposed.size(), 7U);
@@ -4734,7 +4734,7 @@ TEST_F(DecodingTest, HybridPreemptionMatchLenAndCrossThreshold) {
                                      std::span<const std::int32_t> drafted,
                                      std::size_t want) -> en::HistoryProposal {
     if (!drafted.empty()) return {};
-    return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(5U, want), 66),
+    return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(7U, want), 66),
             .match_len = match_len,
             .source = source};
   };
@@ -4907,8 +4907,6 @@ TEST_F(DenseVerifyDecodingTest, DenseHistoryDepth15RampsUpSmoothlyOnHighAcceptan
     return rep.outcomes[0].proposed.size();
   };
   EXPECT_EQ(run_one(), 7U);
-  EXPECT_EQ(o.HistoryDraftDepth(0), 11U);
-  EXPECT_EQ(run_one(), 11U);
   EXPECT_EQ(o.HistoryDraftDepth(0), 15U);
   EXPECT_EQ(run_one(), 15U);
 }
@@ -4946,39 +4944,53 @@ TEST_F(DenseVerifyDecodingTest, ColdStartBlockDrafterPreemptsAtAvail4AndGeometri
   const std::array<std::uint32_t, 1> prompts{32};
   Prefill(prompts, &o);
 
-  // Cold-start kBlock (drafter_max_rows = 7): EffectiveHistoryPreemptMin == 4.
-  // avail = 3 does NOT preempt; avail = 4 DOES preempt immediately!
-  avail = 3U;
-  const auto r3 = Unit(o, {0});
-  ASSERT_FALSE(r3.outcomes[0].refusal);
-  EXPECT_FALSE(r3.outcomes[0].history_proposed);
-  EXPECT_FALSE(r3.outcomes[0].drafts.empty());
+  // Cold-start kBlock (drafter_max_rows = 7): EffectiveHistoryPreemptMin == 7.
+  // avail = 6 does NOT preempt; avail = 7 DOES preempt immediately!
+  avail = 6U;
+  const auto r6 = Unit(o, {0});
+  ASSERT_FALSE(r6.outcomes[0].refusal);
+  EXPECT_FALSE(r6.outcomes[0].history_proposed);
+  EXPECT_FALSE(r6.outcomes[0].drafts.empty());
 
-  avail = 4U;
-  const auto r4 = Unit(o, {0});
-  ASSERT_FALSE(r4.outcomes[0].refusal);
-  EXPECT_TRUE(r4.outcomes[0].history_proposed);
-  EXPECT_TRUE(r4.outcomes[0].drafts.empty());
-  EXPECT_EQ(r4.outcomes[0].proposed.size(), 4U);
+  avail = 7U;
+  const auto r7 = Unit(o, {0});
+  ASSERT_FALSE(r7.outcomes[0].refusal);
+  EXPECT_TRUE(r7.outcomes[0].history_proposed);
+  EXPECT_TRUE(r7.outcomes[0].drafts.empty());
+  EXPECT_EQ(r7.outcomes[0].proposed.size(), 7U);
 
-  // Calibrate VerifyWidthSelector using ObserveVerifyOnlyCost (no w == 0 needed!)
-  // with Steps(kHistoryCopy) == 0: geometric prior (p=0.85 for match_len=12)
-  // bootstraps cost-aware preemption immediately without deadlock.
+  // Train drafter profile with high acceptance so VerifyWidthSelector's best_w == 7 (> 3),
+  // then calibrate VerifyWidthSelector using ObserveVerifyOnlyCost (no w == 0 needed!).
+  llmp::execution::AcceptanceProfile strong_drafter;
+  for (int i = 0; i < 10; ++i) {
+    strong_drafter.Observe(llmp::execution::ProposalSource::kLearnedDrafter, 7U, 7U);
+  }
   o.ObserveVerifyCost(1U, 32U, 1U, 22.0);
   o.ObserveVerifyCost(1U, 32U, 3U, 24.0);
-  o.ObserveVerifyCost(1U, 32U, 7U, 28.0);  // c0 = 21.0, c1 = 1.0
-  o.ObserveVerifyOnlyCost(1U, 32U, 4U, 14.0);  // plain_ms = 10.0
+  o.ObserveVerifyCost(1U, 32U, 7U, 28.0);     // c0 = 21.0, c1 = 1.0
+  o.ObserveVerifyOnlyCost(1U, 32U, 7U, 17.0);  // plain_ms = 10.0
   ASSERT_TRUE(o.verify_width().CostModel(1U, 0U).calibrated);
   ASSERT_TRUE(o.verify_width().CostModel(1U, 0U).plain_calibrated);
   ASSERT_EQ(o.depth(0, 0).profile().Steps(llmp::execution::ProposalSource::kHistoryCopy), 0U);
 
+  // When best_w == 0 (untrained drafter worse than plain_ms = 10), avail = 5
+  // snaps to 3 (>= 3) and preempts via the geometric prior!
   avail = 5U;
+  match_len = 12U;
+  const auto r_low_best = Unit(o, {0});
+  ASSERT_FALSE(r_low_best.outcomes[0].refusal);
+  EXPECT_TRUE(r_low_best.outcomes[0].history_proposed);
+  EXPECT_EQ(r_low_best.outcomes[0].proposed.size(), 3U);
+
+  // With strong drafter acceptance (best_w == 7 > 3), avail = 7 preempts via
+  // geometric prior when verify_only_ms (17) beats drafter_ms (28).
+  avail = 7U;
   match_len = 12U;
   const auto r_geo = Unit(o, {0});
   ASSERT_FALSE(r_geo.outcomes[0].refusal);
   EXPECT_TRUE(r_geo.outcomes[0].history_proposed);
   EXPECT_TRUE(r_geo.outcomes[0].drafts.empty());
-  EXPECT_EQ(r_geo.outcomes[0].proposed.size(), 5U);
+  EXPECT_EQ(r_geo.outcomes[0].proposed.size(), 7U);
 }
 
 TEST_F(DenseVerifyDecodingTest, PrefixRollbackTailSpliceRecoversWideBlockDrafter) {
@@ -5082,12 +5094,16 @@ TEST_F(DenseVerifyDecodingTest, MoeStepUpGateClampsMediumMatchesAndAllowsHighCon
   ASSERT_FALSE(r9.outcomes[0].refusal);
   EXPECT_EQ(r9.outcomes[0].proposed.size(), 7U);
 
-  // avail = 12, match_len = 10 passes MoE step-up gate and verifies all 12.
+  // avail = 12, match_len = 10 with greedy=true passes MoE step-up gate and
+  // keeps all 12 proposals (padded to 16-row canonical verify graph).
   avail = 12U;
   match_len = 10U;
-  const auto r12 = Unit(o, {0});
+  const std::array<en::DecodeWork, 1> greedy_work{
+      en::DecodeWork{.slot = 0, .history = history_[0], .left = 200, .greedy = true}};
+  const auto r12 = o.Step(greedy_work);
   ASSERT_FALSE(r12.outcomes[0].refusal);
   EXPECT_EQ(r12.outcomes[0].proposed.size(), 12U);
+  for (const std::int32_t tok : r12.outcomes[0].tokens) history_[0].push_back(tok);
 
   // kCrossHistory with match_len = 9 (< 10) is clamped to 7.
   avail = 12U;
@@ -5116,7 +5132,7 @@ TEST_F(DenseVerifyDecodingTest, PerSlotPreemptionAtC2PreemptsStrongSlotWhilePeer
                                     std::size_t want) -> en::HistoryProposal {
     if (!drafted.empty()) return {};
     if (slot == 0U) {
-      return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(5U, want), 77),
+      return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(7U, want), 77),
               .match_len = 12U,
               .source = llmp::execution::ProposalSource::kHistoryCopy};
     }
@@ -5149,23 +5165,191 @@ TEST_F(DenseVerifyDecodingTest, PerSlotPreemptionAtC2PreemptsStrongSlotWhilePeer
   ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
   ASSERT_FALSE(rep.outcomes[1].refusal) << rep.outcomes[1].refusal->what;
 
-  // Slot 0 preempts with 5 history tokens (> drafter_max_rows=3, match_len=12 >= 8);
-  // Slot 1 runs the drafter for 3 tokens.
+  // Slot 0 preempts with 7 history tokens (canonical rows=8 > drafter_max_rows=3,
+  // match_len=12 >= 8); Slot 1 runs the drafter for 3 tokens.
   EXPECT_TRUE(rep.outcomes[0].history_proposed);
   EXPECT_TRUE(rep.outcomes[0].drafts.empty());
-  EXPECT_EQ(rep.outcomes[0].proposed.size(), 5U);
+  EXPECT_EQ(rep.outcomes[0].proposed.size(), 7U);
 
   EXPECT_FALSE(rep.outcomes[1].history_proposed);
   EXPECT_FALSE(rep.outcomes[1].drafts.empty());
   EXPECT_EQ(rep.outcomes[1].proposed.size(), 3U);
 
-  // Power-of-two verify padding in hybrid C > 1 pads the GPU verify wave
-  // (Slot 0: 1 + 5 = 6 -> 8; Slot 1: 1 + 3 = 4 -> 4), while `judge` ignores
-  // the trailing padded filler rows beyond `1 + proposed.size()`.
   EXPECT_EQ(verify_wave_rows[0], 8U);
   EXPECT_EQ(verify_wave_rows[1], 4U);
-  EXPECT_EQ(judged_row_counts[0], 6U);
+  EXPECT_EQ(judged_row_counts[0], 8U);
   EXPECT_EQ(judged_row_counts[1], 4U);
+}
+
+TEST_F(DenseVerifyDecodingTest, CanonicalHistorySnappingAndGreedyPad16) {
+  std::size_t avail = 0U;
+  std::uint32_t verify_wave_rows = 0U;
+  std::size_t judged_rows_seen = 0U;
+  auto policy = Policy();
+  policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
+                                     std::span<const std::int32_t> drafted,
+                                     std::size_t want) -> en::HistoryProposal {
+    if (!drafted.empty()) return {};
+    return {.tokens = std::vector<std::int32_t>(std::min(avail, want), 77),
+            .match_len = 12U,
+            .source = llmp::execution::ProposalSource::kHistoryCopy};
+  };
+  policy.judge = [&](std::uint32_t, std::span<const std::int32_t> verified,
+                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    judged_rows_seen = verified.size();
+    return en::Verdict{.keep = 1U, .tokens = {11}};
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {},
+                 .history_depth = 15,
+                 .adaptive_history = false},
+                std::move(policy));
+  const std::array<std::uint32_t, 1> prompts{16};
+  Prefill(prompts, &o);
+
+  const auto run_case = [&](std::size_t given_avail, std::uint32_t left, bool greedy) {
+    avail = given_avail;
+    verify_wave_rows = 0U;
+    judged_rows_seen = 0U;
+    const std::array<en::DecodeWork, 1> work{
+        en::DecodeWork{.slot = 0, .history = history_[0], .left = left, .greedy = greedy}};
+    const auto rep = o.Step(work, [&](std::span<const en::PendingWork> pending,
+                                      std::span<const en::SegmentWork> segments,
+                                      const en::WaveReadback& readback) {
+      verify_wave_rows = pending[0].rows;
+      return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
+                         readback);
+    });
+    EXPECT_FALSE(rep.outcomes[0].refusal);
+    for (const std::int32_t tok : rep.outcomes[0].tokens) history_[0].push_back(tok);
+    return rep.outcomes[0].proposed.size();
+  };
+
+  // Canonical down-snapping: 2 -> 1 (2 rows), 5 -> 3 (4 rows), 9 -> 7 (8 rows).
+  EXPECT_EQ(run_case(2U, 200U, true), 1U);
+  EXPECT_EQ(verify_wave_rows, 2U);
+  EXPECT_EQ(judged_rows_seen, 2U);
+
+  EXPECT_EQ(run_case(5U, 200U, true), 3U);
+  EXPECT_EQ(verify_wave_rows, 4U);
+  EXPECT_EQ(judged_rows_seen, 4U);
+
+  EXPECT_EQ(run_case(9U, 200U, true), 7U);
+  EXPECT_EQ(verify_wave_rows, 8U);
+  EXPECT_EQ(judged_rows_seen, 8U);
+
+  // Reply-end boundary: left = 11 caps avail to 10, cannot pad to 16 (left < 16),
+  // so it down-snaps to 7 drafts (8 rows, zero un-prewarmed 11-row verify!).
+  EXPECT_EQ(run_case(15U, 11U, true), 7U);
+  EXPECT_EQ(verify_wave_rows, 8U);
+  EXPECT_EQ(judged_rows_seen, 8U);
+
+  // C = 1 greedy 10..14 -> pad verify_wave_rows to 16, keep proposed unpadded,
+  // and slice judge_limit back to 1 + proposed.size()!
+  EXPECT_EQ(run_case(12U, 200U, true), 12U);
+  EXPECT_EQ(verify_wave_rows, 16U);
+  EXPECT_EQ(judged_rows_seen, 13U);
+
+  // Non-greedy 12 cannot pad to 16 -> down-snaps to 7 drafts (8 rows).
+  EXPECT_EQ(run_case(12U, 200U, false), 7U);
+  EXPECT_EQ(verify_wave_rows, 8U);
+  EXPECT_EQ(judged_rows_seen, 8U);
+}
+
+TEST_F(DenseVerifyDecodingTest, CostCalibratedPreemptionHysteresisAndSuffixBonusFloor) {
+  auto block = Block(7);
+  block.anchor_row = true;
+  block.point_mass = true;
+  block.draft_before_limit = true;
+  block.adaptive_verify = true;
+
+  std::size_t avail = 7U;
+  std::size_t chain_tokens = 1U;
+  std::size_t chain_match = 10U;
+  llmp::execution::AcceptanceProfile prof;
+  // Train drafter acceptance so best_w == 7 (full 7/7 acceptance).
+  for (int i = 0; i < 10; ++i) {
+    prof.Observe(llmp::execution::ProposalSource::kLearnedDrafter, 7U, 7U);
+    prof.Observe(llmp::execution::ProposalSource::kHistoryCopy, 7U, 7U);
+  }
+
+  auto policy = Policy();
+  policy.profile = [&](std::uint32_t, std::size_t) { return &prof; };
+  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+                      std::span<const float>)
+      -> std::expected<std::vector<std::int32_t>, std::string> {
+    return std::vector<std::int32_t>(want, 15);
+  };
+  policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
+                                     std::span<const std::int32_t> drafted,
+                                     std::size_t want) -> en::HistoryProposal {
+    if (drafted.empty()) {
+      return {.tokens = std::vector<std::int32_t>(std::min(avail, want), 77),
+              .match_len = 12U,
+              .source = llmp::execution::ProposalSource::kHistoryCopy};
+    }
+    return {.tokens = std::vector<std::int32_t>(std::min(chain_tokens, want), 88),
+            .match_len = chain_match,
+            .source = llmp::execution::ProposalSource::kHistoryCopy};
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .history_depth = 15,
+                 .adaptive_history = false,
+                 .history_preempt_min = 0},
+                std::move(policy));
+  const std::array<std::uint32_t, 1> prompts{32};
+  Prefill(prompts, &o);
+
+  // Calibrate costs so verify_only_ms (20.2 + 1*7 = 27.2) is only ~2.9% faster
+  // than drafter_ms (21.0 + 1*7 = 28.0) at equal expected tokens:
+  // within the 5% hysteresis margin -> must NOT preempt!
+  o.ObserveVerifyCost(1U, 32U, 1U, 22.0);
+  o.ObserveVerifyCost(1U, 32U, 3U, 24.0);
+  o.ObserveVerifyCost(1U, 32U, 7U, 28.0);        // c0 = 21.0, c1 = 1.0
+  o.ObserveVerifyOnlyCost(1U, 32U, 7U, 27.2);    // plain_ms = 20.2 (~2.9% faster)
+  ASSERT_TRUE(o.verify_width().CostModel(1U, 0U).calibrated);
+  ASSERT_TRUE(o.verify_width().CostModel(1U, 0U).plain_calibrated);
+
+  // With best_w == 7 (> 3), avail = 5 (< 7) must NOT preempt kBlock even when
+  // verify_only_ms is much faster!
+  avail = 5U;
+  chain_tokens = 0U;
+  const auto r_floor = Unit(o, {0});
+  ASSERT_FALSE(r_floor.outcomes[0].refusal);
+  EXPECT_FALSE(r_floor.outcomes[0].history_proposed);
+  EXPECT_FALSE(r_floor.outcomes[0].drafts.empty());
+
+  avail = 7U;
+  chain_tokens = 1U;  // B = 1 < 2 -> suffix chaining must NOT widen!
+  const auto r_hyst = Unit(o, {0});
+  ASSERT_FALSE(r_hyst.outcomes[0].refusal);
+  EXPECT_FALSE(r_hyst.outcomes[0].history_proposed);
+  EXPECT_FALSE(r_hyst.outcomes[0].drafts.empty());
+  EXPECT_EQ(r_hyst.outcomes[0].history_chained, 0U);
+
+  // Prefix-Rollback requires K_pre + B >= 15 (never trades 7-token DFlash2 for 8).
+  chain_tokens = 6U;  // K_pre(3) + 6 = 9 < 15 -> must NOT roll back!
+  const auto r_no_rb = Unit(o, {0});
+  ASSERT_FALSE(r_no_rb.outcomes[0].refusal);
+  EXPECT_EQ(r_no_rb.outcomes[0].proposed.size(), 7U);
+  EXPECT_EQ(r_no_rb.outcomes[0].history_chained, 0U);
+}
+
+TEST(AdaptiveDraftControllerTest, SnappedDepthDoesNotDeadlockAtIntermediateDepth) {
+  en::AdaptiveDraftController ctrl({.max_depth = 15, .min_depth = 0, .initial_depth = 7});
+  // 7/7 full accept jumps directly 7 -> 15 (skipping intermediate 11).
+  ctrl.Observe(7U, 7U, /*complete=*/true);
+  EXPECT_EQ(ctrl.current_depth(), 15U);
+
+  // Even if seeded at an intermediate depth (11), observing a canonical-snapped
+  // 7/7 full accept still advances to 15 without deadlocking!
+  ctrl.SeedFromPrior({.acceptance_ema = 0.85, .initial_depth = 11U, .samples = 4U});
+  EXPECT_EQ(ctrl.current_depth(), 11U);
+  ctrl.Observe(7U, 7U, /*complete=*/true);
+  EXPECT_EQ(ctrl.current_depth(), 15U);
 }
 
 }  // namespace
