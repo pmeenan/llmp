@@ -2062,6 +2062,59 @@ TEST(Fp8MoeGpuTest, ResidentTop2Fp8W8A8GluInvalidateScratchCacheMatchesReference
     EXPECT_LT(err.rel_rms, 1e-3) << "top-2 adjacent GLU->down max_abs=" << err.max_abs;
   }
 
+  // Case D: Two readers of the same GLU output both get exact F32 values (no
+  // second-reader corruption from a cleared FP8 format marker).
+  {
+    auto launch = (*source)->Launch(0, exec, *stream, {});
+    ASSERT_TRUE(launch) << launch.error().detail;
+    auto b_glu = (*glu_call)->Bind(*glu_impl, **launch, ws);
+    ASSERT_TRUE(b_glu) << b_glu.error().detail;
+    auto b_down1 = (*down_call)->Bind(*down_impl, **launch, ws);
+    ASSERT_TRUE(b_down1) << b_down1.error().detail;
+    auto b_down2 = (*down_call)->Bind(*down_impl, **launch, ws);
+    ASSERT_TRUE(b_down2) << b_down2.error().detail;
+    ASSERT_TRUE((*b_glu)->Run(*native)) << "glu run failed";
+    ASSERT_TRUE((*b_down1)->Run(*native)) << "down1 run failed";
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    const auto got1 = d_down.Download();
+    EXPECT_LT(Compare(got1, ref_down).rel_rms, 1e-3) << "two-reader down1 mismatch";
+    ASSERT_TRUE((*b_down2)->Run(*native)) << "down2 run failed";
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    const auto got2 = d_down.Download();
+    EXPECT_LT(Compare(got2, ref_down).rel_rms, 1e-3) << "two-reader down2 mismatch";
+  }
+
+  // Case E: Storage-reuse probe — GLU_1 runs (paired with down1), then an
+  // ordinary F32 write replaces y_buf before an unrelated down2 reads y_buf.
+  // down2 must NOT inherit GLU_1's stale FP8 marker.
+  {
+    auto launch = (*source)->Launch(0, exec, *stream, {});
+    ASSERT_TRUE(launch) << launch.error().detail;
+    auto b_glu = (*glu_call)->Bind(*glu_impl, **launch, ws);
+    ASSERT_TRUE(b_glu) << b_glu.error().detail;
+    auto b_down1 = (*down_call)->Bind(*down_impl, **launch, ws);
+    ASSERT_TRUE(b_down1) << b_down1.error().detail;
+    // Bind an unrelated second GLU+down pair so b_down2 has a distinct owner.
+    auto b_glu2 = (*glu_call)->Bind(*glu_impl, **launch, ws);
+    ASSERT_TRUE(b_glu2) << b_glu2.error().detail;
+    auto b_down2 = (*down_call)->Bind(*down_impl, **launch, ws);
+    ASSERT_TRUE(b_down2) << b_down2.error().detail;
+    ASSERT_TRUE((*b_glu)->Run(*native)) << "glu1 run failed";
+    // Overwrite y_buf with plain F32 values (simulating storage reuse by a
+    // distinct F32 tensor) and invoke b_down2 directly.
+    std::vector<float> f32_input(kPairs * kF, 0.5F);
+    ASSERT_EQ(cudaMemcpyAsync(d_y.ptr, f32_input.data(), f32_input.size() * sizeof(float),
+                              cudaMemcpyHostToDevice, cuda_stream),
+              cudaSuccess);
+    ASSERT_TRUE((*b_down2)->Run(*native)) << "down2 run failed";
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    const auto got = d_down.Download();
+    const auto ref_f32 = CpuGroupedRef(f32_input, ids, wd, kTokens, kUsed, kUsed, kF, kW,
+                                       /*w8a8=*/true);
+    const auto err = Compare(got, ref_f32);
+    EXPECT_LT(err.rel_rms, 1e-3) << "storage-reuse down2 mismatch max_abs=" << err.max_abs;
+  }
+
   cudaFree(d_ws);
 }
 

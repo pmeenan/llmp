@@ -5899,9 +5899,6 @@ std::expected<void, KernelFailure> CheckQsaPool(const ggml_tensor* node) {
     return Rejected("keys of 64 to 512 values (whole warps), blocks of 1 to 32 cells");
   }
   const std::int64_t step_blocks = (t + ratio - 1) / ratio;
-  const bool windowed = QsaPoolBlockPositionsWindowed(node);
-  const std::int64_t min_block_pos =
-      windowed ? step_blocks : std::max<std::int64_t>(1, raw->ne[1] / ratio);
   const std::int64_t block_pos_count = block_positions->ne[0] / 4;
   if (!IsF32(raw) || raw->ne[0] != d || raw->ne[2] != 1 || raw->ne[3] != 1 || !Packed(raw) ||
       !Aligned(raw, 4) ||
@@ -5909,7 +5906,7 @@ std::expected<void, KernelFailure> CheckQsaPool(const ggml_tensor* node) {
                        blocks->ne[3] != 1 || !Packed(blocks) || !Aligned(blocks, 2)
                  : !Bf16Rows(blocks, d)) ||
       blocks->ne[1] < raw->ne[1] / ratio || !Vector(weight, d) || (streaming && !Packed(weight)) ||
-      !Aligned(weight, 4) || !LogicalPositions(positions, t) || block_pos_count < min_block_pos ||
+      !Aligned(weight, 4) || !LogicalPositions(positions, t) || block_pos_count < step_blocks ||
       std::cmp_greater(block_pos_count, kInt32Max) ||
       !Positions(block_positions, block_pos_count) ||
       node->type != GGML_TYPE_I32 || !Shaped(node, 1, 1, 1)) {

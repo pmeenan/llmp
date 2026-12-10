@@ -647,6 +647,7 @@ class ResidentRuntime final : public SelectedLaunch {
   struct PendingFp8Sorted {
     bool valid = false;
     void* stream = nullptr;
+    const void* owner = nullptr;
     const void* buf = nullptr;
     std::uint64_t k = 0;
     const std::int32_t* ids = nullptr;
@@ -671,15 +672,32 @@ class ResidentRuntime final : public SelectedLaunch {
       cached_route.down_descriptors = nullptr;
       cached_route.down_owner = nullptr;
     }
+    if (pending_fp8_sorted.valid && pending_fp8_sorted.owner == owner) {
+      pending_fp8_sorted = {};
+    }
   }
-  void SetPendingGlu(PendingGlu pending) { pending_glu_ = std::move(pending); }
+  void SetPendingGlu(PendingGlu pending) {
+    last_paired_glu_.reset();
+    pending_glu_ = std::move(pending);
+  }
   void ClearPendingGlu(const std::optional<PairedDownTarget>* slot) {
     if (pending_glu_ && pending_glu_->target_slot.get() == slot) pending_glu_.reset();
+    if (last_paired_glu_ && last_paired_glu_->target_slot.get() == slot) last_paired_glu_.reset();
   }
   PairedDownSlot TryPairDown(const void* x_buf, const ResidentRoute& down_route,
                              const PairedDownTarget& target) {
-    if (!pending_glu_ || !down_route.per_slot_input || x_buf == nullptr ||
-        pending_glu_->y_buf != x_buf || pending_glu_->down_descriptors == nullptr)
+    if (!pending_glu_) {
+      // A second reader bound to the previous GLU's output before any new GLU
+      // writes that buffer: un-pair the previous GLU so it emits standard F32
+      // readable by all consumers.
+      if (last_paired_glu_ && x_buf != nullptr && last_paired_glu_->y_buf == x_buf) {
+        last_paired_glu_->target_slot->reset();
+        last_paired_glu_.reset();
+      }
+      return {};
+    }
+    if (!down_route.per_slot_input || x_buf == nullptr || pending_glu_->y_buf != x_buf ||
+        pending_glu_->down_descriptors == nullptr)
       return {};
     const auto& r = pending_glu_->route;
     if (r.ids != down_route.ids || r.ids_stride != down_route.ids_stride ||
@@ -692,6 +710,7 @@ class ResidentRuntime final : public SelectedLaunch {
     auto slot = std::move(pending_glu_->target_slot);
     pending_glu_.reset();
     *slot = target;
+    last_paired_glu_ = LastPairedGlu{.y_buf = x_buf, .target_slot = slot};
     return slot;
   }
   void RegisterFp8DownConsumer(const Fp8SortedKey& key) { fp8_down_consumers_.push_back(key); }
@@ -715,7 +734,12 @@ class ResidentRuntime final : public SelectedLaunch {
   mutable PendingFp8Sorted pending_fp8_sorted{};
 
  private:
+  struct LastPairedGlu {
+    const void* y_buf = nullptr;
+    PairedDownSlot target_slot;
+  };
   std::optional<PendingGlu> pending_glu_;
+  std::optional<LastPairedGlu> last_paired_glu_;
   std::vector<Fp8SortedKey> fp8_down_consumers_;
   std::vector<const void*> non_fp8_slot_consumers_;
 };
@@ -763,15 +787,16 @@ bool CanReuseCachedRoute(const ResidentRoute& run_route,
          cached.tile_count == run_route.tile_count;
 }
 bool CanConsumePendingFp8Sorted(const Geometry& g, const ResidentRoute& run_route,
-                                const void* x_buf,
+                                const void* x_buf, const void* consumer_owner,
                                 const ResidentRuntime::PendingFp8Sorted& pending,
                                 void* stream_handle) {
-  return pending.valid && EligibleForFp8SortedInput(g, run_route, x_buf) &&
-         pending.stream == stream_handle && pending.buf == x_buf &&
-         pending.k == g.format.shape.ne[0] && pending.ids == run_route.ids &&
-         pending.ids_stride == run_route.ids_stride && pending.used == run_route.used &&
-         pending.tokens == run_route.tokens && pending.experts == run_route.experts &&
-         pending.groups == run_route.groups && pending.tile_m == run_route.tile_m;
+  return pending.valid && pending.owner == consumer_owner &&
+         EligibleForFp8SortedInput(g, run_route, x_buf) && pending.stream == stream_handle &&
+         pending.buf == x_buf && pending.k == g.format.shape.ne[0] &&
+         pending.ids == run_route.ids && pending.ids_stride == run_route.ids_stride &&
+         pending.used == run_route.used && pending.tokens == run_route.tokens &&
+         pending.experts == run_route.experts && pending.groups == run_route.groups &&
+         pending.tile_m == run_route.tile_m;
 }
 class ResidentBoundCall final : public BoundSelectedCall {
  public:
@@ -824,7 +849,7 @@ class ResidentBoundCall final : public BoundSelectedCall {
     const auto& cached = runtime_.cached_route;
     const bool reuse_route = CanReuseCachedRoute(run_route, cached, stream.handle);
     const void* const x_buf = DataOf(g.x);
-    const bool use_fp8_sorted = CanConsumePendingFp8Sorted(g, run_route, x_buf,
+    const bool use_fp8_sorted = CanConsumePendingFp8Sorted(g, run_route, x_buf, this,
                                                            runtime_.pending_fp8_sorted,
                                                            stream.handle);
     const bool use_fused_down =
@@ -1082,9 +1107,10 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
     const std::uint64_t sorted_need = Fp8SortedPayloadBytes(
         static_cast<std::uint64_t>(route_.tokens) * route_.used, g.format.shape.ne[1]);
     const bool emit_fp8_sorted =
-        g.fp8_w8a8 && g.tokens > 16 && !g.y_bf16 && y_aligned16 && sorted_need > 0U &&
-        g.y_bytes >= sorted_need && !g.format.params.tensor_scale &&
-        !geometry_.up.format.params.tensor_scale && (g.format.shape.ne[1] & 127U) == 0U &&
+        paired_down_ && paired_down_->has_value() && g.fp8_w8a8 && g.tokens > 16 && !g.y_bf16 &&
+        y_aligned16 && sorted_need > 0U && g.y_bytes >= sorted_need &&
+        !g.format.params.tensor_scale && !geometry_.up.format.params.tensor_scale &&
+        (g.format.shape.ne[1] & 127U) == 0U &&
         DecoderOf(g.format) == DecoderId::kFp8ScaledSplit &&
         !runtime_.HasNonFp8SlotConsumer(y_buf) &&
         runtime_.HasFp8DownConsumer(MakeFp8SortedKey(y_buf, route_, g.format.shape.ne[1]));
@@ -1181,6 +1207,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
     if (emit_fp8_sorted) {
       runtime_.pending_fp8_sorted = {.valid = true,
                                      .stream = stream.handle,
+                                     .owner = (**paired_down_).owner,
                                      .buf = DataOf(g.y),
                                      .k = g.format.shape.ne[1],
                                      .ids = route_.ids,
@@ -1484,7 +1511,7 @@ class ResidentCombineBoundCall final : public BoundSelectedCall {
     const auto& cached = runtime_.cached_route;
     const bool reuse_route = CanReuseCachedRoute(run_route, cached, stream.handle);
     const void* const x_buf = DataOf(g.x);
-    const bool use_fp8_sorted = CanConsumePendingFp8Sorted(g, run_route, x_buf,
+    const bool use_fp8_sorted = CanConsumePendingFp8Sorted(g, run_route, x_buf, this,
                                                            runtime_.pending_fp8_sorted,
                                                            stream.handle);
     const bool use_fused_down =
