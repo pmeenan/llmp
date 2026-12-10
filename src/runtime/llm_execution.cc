@@ -1048,7 +1048,8 @@ std::expected<std::span<const float>, std::string> Llm::LogitsRow(
 en::HistoryProposal Llm::HistoryProposalsMatch(Branch& branch,
                                                std::span<const std::int32_t> history,
                                                std::span<const std::int32_t> drafted,
-                                               std::size_t want) {
+                                               std::size_t want, std::size_t min_match_own,
+                                               std::size_t min_match_cross) {
   en::HistoryProposal result;
   if (want == 0 || (history.empty() && drafted.empty())) return result;
   const auto started = std::chrono::steady_clock::now();
@@ -1076,7 +1077,8 @@ en::HistoryProposal Llm::HistoryProposalsMatch(Branch& branch,
     const auto synced = branch.history_index_.Sync(history);
     own = branch.history_index_.ProposeMatch(
         history, want,
-        {.query_suffix = drafted.empty() ? std::span<const std::int32_t>{} : query,
+        {.min_ngram = std::max<std::size_t>(min_match_own, execution::HistoryIndex::kMinNgram),
+         .query_suffix = drafted.empty() ? std::span<const std::int32_t>{} : query,
          .excluded_tokens = excluded_history_tokens_});
     counts_.history_extends += synced == execution::HistoryIndex::Synced::kExtended ? 1 : 0;
     counts_.history_rebuilds += synced == execution::HistoryIndex::Synced::kRebuilt ? 1 : 0;
@@ -1086,8 +1088,10 @@ en::HistoryProposal Llm::HistoryProposalsMatch(Branch& branch,
 
   execution::HistoryMatch cross;
   if (!tokenizer_fingerprint_.empty()) {
-    cross = cross_history_pool().ProposeMatch(CrossHistoryKeyFor(branch), branch.conv_id_, query,
-                                              want, {.excluded_tokens = excluded_history_tokens_});
+    cross = cross_history_pool().ProposeMatch(
+        CrossHistoryKeyFor(branch), branch.conv_id_, query, want,
+        {.min_ngram = std::max<std::size_t>(min_match_cross, execution::HistoryIndex::kMinNgram),
+         .excluded_tokens = excluded_history_tokens_});
   }
 
   ++counts_.history_calls;
@@ -1175,11 +1179,13 @@ en::DecodingPolicy Llm::Policy() {
       return given.tokens;
     };
     policy.history_propose_match = [this](std::uint32_t slot, std::span<const std::int32_t> history,
-                                          std::span<const std::int32_t> drafted,
-                                          std::size_t want) -> en::HistoryProposal {
+                                          std::span<const std::int32_t> drafted, std::size_t want,
+                                          std::size_t min_match_own,
+                                          std::size_t min_match_cross) -> en::HistoryProposal {
       const auto branch = this->branch(slot);
       if (!branch || anchor_only_[slot]) return {};
-      auto given = HistoryProposalsMatch(**branch, history, drafted, want);
+      auto given = HistoryProposalsMatch(**branch, history, drafted, want, min_match_own,
+                                         min_match_cross);
       history_given_.at(slot) =
           static_cast<std::uint32_t>(std::min<std::size_t>(given.tokens.size(), want));
       history_source_.at(slot) = given.source;

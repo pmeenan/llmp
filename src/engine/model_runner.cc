@@ -658,6 +658,7 @@ Status ModelRunner::Setup() {
   };
   std::vector<std::uint64_t> carry(slots_.stages(), 0);
   single_stage_plan_floor_bytes_.assign(slots_.stages(), 0);
+  std::uint64_t c1_verify_plan_bytes = 0;
   std::uint64_t c4_verify_plan_bytes = 0;
   std::uint64_t c4_draft_plan_bytes = 0;
   for (const pl::StepShape& shape : config_.setup_shapes) {
@@ -729,7 +730,9 @@ Status ModelRunner::Setup() {
     const std::uint64_t shape_plan_bytes =
         add_sat(measured->host, expected_graph_bytes(shape, p, measured->launches));
     working_set_plan_bytes_ = add_sat(working_set_plan_bytes_, shape_plan_bytes);
-    if (shape.segments.size() >= 4) {
+    if (shape.segments.size() == 1 && shape.stage == 0 && shape.phase == pl::Phase::kVerify) {
+      c1_verify_plan_bytes = std::max(c1_verify_plan_bytes, shape_plan_bytes);
+    } else if (shape.segments.size() >= 4) {
       if (shape.stage == 0 && shape.phase == pl::Phase::kVerify) {
         c4_verify_plan_bytes = std::max(c4_verify_plan_bytes, shape_plan_bytes);
       } else if (shape.stage > 0 && shape.phase == pl::Phase::kDraft &&
@@ -780,13 +783,13 @@ Status ModelRunner::Setup() {
   // mixed per-slot catch-up draft plans in the working-set floor so prewarm
   // and reclaim protection cover the actual C=4 hot set without re-measuring
   // every tuple during Setup.
+  const auto mul_sat = [](std::uint64_t a, std::uint64_t b) {
+    std::uint64_t out = 0;
+    return __builtin_mul_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
+  };
   if (slots_.slots() >= 4 && config_.max_verify_rows >= 3) {
     constexpr std::uint64_t kC4VerifyMixedFloor = 10;
     const std::uint64_t c4_draft_mixed_floor = config_.max_verify_rows >= 4 ? 200U : 80U;
-    const auto mul_sat = [](std::uint64_t a, std::uint64_t b) {
-      std::uint64_t out = 0;
-      return __builtin_mul_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
-    };
     if (c4_verify_plan_bytes != 0) {
       working_set_plan_bytes_ =
           add_sat(working_set_plan_bytes_, mul_sat(kC4VerifyMixedFloor, c4_verify_plan_bytes));
@@ -795,6 +798,10 @@ Status ModelRunner::Setup() {
       working_set_plan_bytes_ =
           add_sat(working_set_plan_bytes_, mul_sat(c4_draft_mixed_floor, c4_draft_plan_bytes));
     }
+  } else if (slots_.slots() < 4 && config_.max_verify_rows >= 4 && c1_verify_plan_bytes != 0) {
+    constexpr std::uint64_t kC1VerifyBucketFloor = 4;
+    working_set_plan_bytes_ =
+        add_sat(working_set_plan_bytes_, mul_sat(kC1VerifyBucketFloor, c1_verify_plan_bytes));
   }
   plan_floor_bytes_ = working_set_plan_bytes_;
   if (auto routed = FinishRoutingSetup(); !routed) return routed;

@@ -2238,7 +2238,8 @@ class Llm : public Served {
   engine::HistoryProposal HistoryProposalsMatch(Branch& branch,
                                                 std::span<const std::int32_t> history,
                                                 std::span<const std::int32_t> drafted,
-                                                std::size_t want);
+                                                std::size_t want, std::size_t min_match_own = 4,
+                                                std::size_t min_match_cross = 4);
   std::vector<std::int32_t> HistoryProposals(Branch& branch, std::span<const std::int32_t> history,
                                              std::uint32_t want);
   void InitCrossHistoryMetadata();

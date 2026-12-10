@@ -187,9 +187,10 @@ HistoryMatch CrossHistoryRing::ProposeMatch(std::uint64_t exclude_conv_id,
                                             std::span<const std::int32_t> query_suffix,
                                             std::size_t max_drafts,
                                             HistoryQueryOptions opts) const {
-  const std::size_t min_n = std::clamp(opts.min_ngram, kMinNgram, kMaxNgram);
+  const std::size_t min_match = std::max(opts.min_ngram, kMinNgram);
+  const std::size_t min_n = std::min(min_match, kMaxNgram);
   const auto query = query_suffix.empty() ? opts.query_suffix : query_suffix;
-  if (max_drafts == 0 || opts.recent == 0 || query.size() < min_n) return {};
+  if (max_drafts == 0 || opts.recent == 0 || query.size() < min_match) return {};
 
   const std::size_t q_len = query.size();
   const std::size_t max_check = std::min(q_len, kMaxSuffixMatch);
@@ -198,11 +199,11 @@ HistoryMatch CrossHistoryRing::ProposeMatch(std::uint64_t exclude_conv_id,
          !IsBoundaryToken(query[q_len - 1 - valid_suffix_len], opts.excluded_tokens)) {
     ++valid_suffix_len;
   }
-  if (valid_suffix_len < min_n) return {};
+  if (valid_suffix_len < min_match) return {};
 
   std::shared_lock lock(mu_);
   const std::uint32_t oldest = OldestLiveLocked();
-  if (write_pos_ <= oldest || static_cast<std::size_t>(write_pos_ - oldest) <= min_n) {
+  if (write_pos_ <= oldest || static_cast<std::size_t>(write_pos_ - oldest) <= min_match) {
     return {};
   }
 
@@ -265,6 +266,7 @@ HistoryMatch CrossHistoryRing::ProposeMatch(std::uint64_t exclude_conv_id,
           ++match_len;
         }
       }
+      if (match_len < min_match) continue;
 
       if (!first || match_len > best_match_len) {
         best_match_len = match_len;

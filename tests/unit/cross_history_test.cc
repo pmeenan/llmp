@@ -207,6 +207,38 @@ TEST(CrossHistoryRing, ThirtyTwoTokenBackwardSuffixDisambiguationAcrossConversat
   EXPECT_TRUE(ambig.proposals.empty());
 }
 
+TEST(CrossHistoryRing, MinNgramAboveMaxNgramRejectsShortMatchesWithoutProposals) {
+  ex::CrossHistoryRing ring(1024);
+  // Conv 1 has a 9-token match [201..209] -> [901, 902].
+  ring.AppendSegment(
+      1, std::vector<std::int32_t>{500, 201, 202, 203, 204, 205, 206, 207, 208, 209, 901, 902});
+
+  const std::vector<std::int32_t> query = {
+      100, 201, 202, 203, 204, 205, 206, 207, 208, 209,
+  };
+  const auto m8 = ring.ProposeMatch(/*exclude_conv_id=*/9, query, 2,
+                                    ex::HistoryQueryOptions{.min_ngram = 8});
+  EXPECT_EQ(m8.match_len, 9U);
+  ASSERT_EQ(m8.proposals.size(), 2U);
+  EXPECT_EQ(m8.proposals[0].token, 901);
+
+  const auto m10_reject = ring.ProposeMatch(/*exclude_conv_id=*/9, query, 2,
+                                            ex::HistoryQueryOptions{.min_ngram = 10});
+  EXPECT_TRUE(m10_reject.proposals.empty());
+  EXPECT_EQ(m10_reject.match_len, 0U);
+  EXPECT_FALSE(m10_reject.ambiguous);
+
+  // Conv 2 adds a 10-token match [100, 201..209] -> [801, 802].
+  ring.AppendSegment(
+      2, std::vector<std::int32_t>{100, 201, 202, 203, 204, 205, 206, 207, 208, 209, 801, 802});
+  const auto m10_accept = ring.ProposeMatch(/*exclude_conv_id=*/9, query, 2,
+                                            ex::HistoryQueryOptions{.min_ngram = 10});
+  EXPECT_EQ(m10_accept.match_len, 10U);
+  ASSERT_EQ(m10_accept.proposals.size(), 2U);
+  EXPECT_EQ(m10_accept.proposals[0].token, 801);
+  EXPECT_EQ(m10_accept.proposals[1].token, 802);
+}
+
 TEST(CrossHistoryRing, EvictOldestAndClearExpireEntriesInO1) {
   ex::CrossHistoryRing ring(1024);
   ring.AppendSegment(1, std::vector<std::int32_t>{10, 11, 12, 13, 20, 21});

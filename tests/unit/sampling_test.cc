@@ -1647,6 +1647,40 @@ TEST(HistoryIndex, SentinelAndExcludedTokensActAsMatchBoundaries) {
   EXPECT_EQ(blocked.match_len, 0U);
 }
 
+TEST(HistoryIndex, MinNgramAboveMaxNgramRejectsShortMatchesWithoutProposals) {
+  // History contains an earlier 9-token match [101..109] -> [501, 502] and no 10-token match.
+  const std::vector<std::int32_t> h9 = {
+      999, 101, 102, 103, 104, 105, 106, 107, 108, 109, 501, 502,
+      888, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+  };
+  ex::HistoryIndex index;
+  index.Sync(h9);
+
+  // At min_ngram = 8, the 9-token match succeeds.
+  const auto m8 = index.ProposeMatch(h9, 2, ex::HistoryQueryOptions{.min_ngram = 8});
+  EXPECT_EQ(m8.match_len, 9U);
+  ASSERT_EQ(m8.proposals.size(), 2U);
+  EXPECT_EQ(m8.proposals[0].token, 501);
+
+  // At min_ngram = 10 (> kMaxNgram = 8), the 9-token match is rejected with zero proposals.
+  const auto m10_reject = index.ProposeMatch(h9, 2, ex::HistoryQueryOptions{.min_ngram = 10});
+  EXPECT_TRUE(m10_reject.proposals.empty());
+  EXPECT_EQ(m10_reject.match_len, 0U);
+  EXPECT_FALSE(m10_reject.ambiguous);
+
+  // With a 10-token match [100..109] -> [601, 602], min_ngram = 10 accepts it.
+  const std::vector<std::int32_t> h10 = {
+      100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 601, 602,
+      888, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+  };
+  index.Sync(h10);
+  const auto m10_accept = index.ProposeMatch(h10, 2, ex::HistoryQueryOptions{.min_ngram = 10});
+  EXPECT_EQ(m10_accept.match_len, 10U);
+  ASSERT_EQ(m10_accept.proposals.size(), 2U);
+  EXPECT_EQ(m10_accept.proposals[0].token, 601);
+  EXPECT_EQ(m10_accept.proposals[1].token, 602);
+}
+
 TEST(TripwireMetrics, KolmogorovSmirnovPValueAndBoundsJsonRoundTrip) {
   // Boundary and monotonic sanity checks for asymptotic KS p-values.
   EXPECT_DOUBLE_EQ(ex::KolmogorovSmirnovPValue(0.0, 256), 1.0);

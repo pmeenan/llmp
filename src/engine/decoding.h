@@ -326,12 +326,15 @@ struct DecodingPolicy {
                                           std::uint32_t want)>
       history_propose;
   // Rich history proposal query supporting match length, proposal source
-  // (kHistoryCopy vs kCrossHistory), and non-mutating post-drafter suffix
-  // chaining when `drafted` is non-empty (`[..., anchor, d_1, ..., d_K]`).
-  // When set, preferred over `history_propose` (which remains supported as a
-  // fallback when `history_propose_match` is null).
+  // (kHistoryCopy vs kCrossHistory), minimum match floors (`min_match_own` and
+  // `min_match_cross`, passed down into `HistoryQueryOptions::min_ngram`), and
+  // non-mutating post-drafter suffix chaining when `drafted` is non-empty
+  // (`[..., anchor, d_1, ..., d_K]`). When set, preferred over
+  // `history_propose` (which remains supported as a fallback when
+  // `history_propose_match` is null).
   std::function<HistoryProposal(std::uint32_t slot, std::span<const std::int32_t> history,
-                                std::span<const std::int32_t> drafted, std::size_t want)>
+                                std::span<const std::int32_t> drafted, std::size_t want,
+                                std::size_t min_match_own, std::size_t min_match_cross)>
       history_propose_match;
   // A diagnostic (HDraft-b's side measurement): shown every live unit's
   // history through its anchor before any proposal, whatever the mode.

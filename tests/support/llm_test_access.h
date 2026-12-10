@@ -108,8 +108,11 @@ struct LlmTestAccess {
   static engine::HistoryProposal HistoryProposalsMatch(Llm& model, Llm::Branch& branch,
                                                        std::span<const std::int32_t> history,
                                                        std::span<const std::int32_t> drafted,
-                                                       std::size_t want) {
-    return model.HistoryProposalsMatch(branch, history, drafted, want);
+                                                       std::size_t want,
+                                                       std::size_t min_match_own = 4,
+                                                       std::size_t min_match_cross = 4) {
+    return model.HistoryProposalsMatch(branch, history, drafted, want, min_match_own,
+                                       min_match_cross);
   }
   static execution::CrossHistoryKey KeyFor(const Llm& model, const Llm::Branch& branch) {
     return model.CrossHistoryKeyFor(branch);

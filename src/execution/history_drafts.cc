@@ -179,8 +179,11 @@ HistoryIndex::Synced HistoryIndex::Sync(std::span<const std::int32_t> history) {
 
 HistoryMatch HistoryIndex::ProposeMatch(std::span<const std::int32_t> history,
                                         std::size_t max_drafts, HistoryQueryOptions opts) const {
-  const std::size_t min_n = std::clamp(opts.min_ngram, kMinNgram, kMaxNgram);
-  if (max_drafts == 0 || opts.recent == 0 || history.size() != size_ || size_ <= min_n) return {};
+  const std::size_t min_match = std::max(opts.min_ngram, kMinNgram);
+  const std::size_t min_n = std::min(min_match, kMaxNgram);
+  if (max_drafts == 0 || opts.recent == 0 || history.size() != size_ || size_ <= min_match) {
+    return {};
+  }
 
   const auto query = opts.query_suffix.empty() ? history : opts.query_suffix;
   const std::size_t q_len = query.size();
@@ -190,7 +193,7 @@ HistoryMatch HistoryIndex::ProposeMatch(std::span<const std::int32_t> history,
          !IsBoundaryToken(query[q_len - 1 - valid_suffix_len], opts.excluded_tokens)) {
     ++valid_suffix_len;
   }
-  if (valid_suffix_len < min_n) return {};
+  if (valid_suffix_len < min_match) return {};
 
   const std::size_t stop = history.size();
   const std::int32_t* q_last = query.data() + q_len - 1;
@@ -229,6 +232,7 @@ HistoryMatch HistoryIndex::ProposeMatch(std::span<const std::int32_t> history,
           ++match_len;
         }
       }
+      if (match_len < min_match) continue;
 
       if (!first || match_len > best_match_len) {
         best_match_len = match_len;

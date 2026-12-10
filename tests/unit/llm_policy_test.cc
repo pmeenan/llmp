@@ -381,12 +381,17 @@ TEST(ComponentSetupTest, TheHistoryVerifyFrontierIsMeasuredAndAbsentWithoutIt) {
                                                         hybrid, nullptr, {}, true);
     ASSERT_TRUE(hybrid_shapes) << hybrid_shapes.error();
     EXPECT_TRUE(std::ranges::any_of(*hybrid_shapes, [](const auto& shape) {
+      return shape.stage == 0 && shape.phase == pl::Phase::kVerify && shape.segments.size() == 1 &&
+             shape.segments.front().rows == 8 && shape.segments.front().outputs == 8;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(*hybrid_shapes, [](const auto& shape) {
       return shape.stage == 0 && shape.phase == pl::Phase::kVerify && shape.segments.size() == 4 &&
              shape.segments.front().rows == 8 && shape.segments.front().outputs == 8;
     }));
   }
-  // Dense H = 15 (verify_rows = 16 > 8): emits compact canonical verify buckets
-  // {2, 4, 8, 16} (4 shapes per wave width/greedy), avoiding 15 separate graphs.
+  // Dense H = 15 (verify_rows = 16): emits 1 upper-bound kVerify envelope
+  // frontier per width with width >= 2 capped to runtime bounds
+  // (rows = 16 at width = 1, rows = 8 at width = 2, rows = 4 at width = 4).
   {
     std::array<md::StateLayoutDerived, 1> dense_layouts{};
     dense_layouts[0].context = 512;
@@ -397,17 +402,44 @@ TEST(ComponentSetupTest, TheHistoryVerifyFrontierIsMeasuredAndAbsentWithoutIt) {
                                          .row_invariant = false,
                                          .history_depth = 15};
     EXPECT_EQ(dense_history.verify_rows(), 16U);
-    const auto dense_shapes = rt::ComponentSetupShapes(dense_layouts, batching, 4, 256,
-                                                       dense_history, nullptr, {}, true);
-    ASSERT_TRUE(dense_shapes) << dense_shapes.error();
-    std::vector<std::uint32_t> verify_widths_c1_greedy;
-    for (const auto& shape : *dense_shapes) {
-      if (shape.stage == 0 && shape.phase == pl::Phase::kVerify && shape.segments.size() == 1 &&
-          shape.segments.front().greedy) {
-        verify_widths_c1_greedy.push_back(shape.segments.front().rows);
+    const auto collect_verify_rows = [](const std::vector<pl::StepShape>& shapes,
+                                        std::size_t width) {
+      std::vector<std::uint32_t> out;
+      for (const auto& shape : shapes) {
+        if (shape.stage == 0 && shape.phase == pl::Phase::kVerify &&
+            shape.segments.size() == width && shape.segments.front().greedy) {
+          out.push_back(shape.segments.front().rows);
+        }
       }
-    }
-    EXPECT_EQ(verify_widths_c1_greedy, (std::vector<std::uint32_t>{2U, 4U, 8U, 16U}));
+      return out;
+    };
+    const auto dense_shapes_c4 = rt::ComponentSetupShapes(dense_layouts, batching, 4, 256,
+                                                          dense_history, nullptr, {}, true);
+    ASSERT_TRUE(dense_shapes_c4) << dense_shapes_c4.error();
+    EXPECT_EQ(collect_verify_rows(*dense_shapes_c4, 1U), (std::vector<std::uint32_t>{16U}));
+    EXPECT_EQ(collect_verify_rows(*dense_shapes_c4, 4U), (std::vector<std::uint32_t>{4U}));
+
+    const auto dense_shapes_c2 = rt::ComponentSetupShapes(dense_layouts, batching, 2, 256,
+                                                          dense_history, nullptr, {}, true);
+    ASSERT_TRUE(dense_shapes_c2) << dense_shapes_c2.error();
+    EXPECT_EQ(collect_verify_rows(*dense_shapes_c2, 1U), (std::vector<std::uint32_t>{16U}));
+    EXPECT_EQ(collect_verify_rows(*dense_shapes_c2, 2U), (std::vector<std::uint32_t>{8U}));
+
+    // Dense H = 7 (!is_moe) is not multi-slot capped in Speculate(), so C=4
+    // keeps the full 8-row envelope; MoE H = 7 is capped to 4 rows at C=4.
+    en::DecodingMode dense_h7 = dense_history;
+    dense_h7.history_depth = 7;
+    const auto dense_h7_c4 =
+        rt::ComponentSetupShapes(dense_layouts, batching, 4, 256, dense_h7, nullptr, {}, true);
+    ASSERT_TRUE(dense_h7_c4) << dense_h7_c4.error();
+    EXPECT_EQ(collect_verify_rows(*dense_h7_c4, 4U), (std::vector<std::uint32_t>{8U}));
+
+    en::DecodingMode moe_h7 = dense_h7;
+    moe_h7.is_moe = true;
+    const auto moe_h7_c4 =
+        rt::ComponentSetupShapes(dense_layouts, batching, 4, 256, moe_h7, nullptr, {}, true);
+    ASSERT_TRUE(moe_h7_c4) << moe_h7_c4.error();
+    EXPECT_EQ(collect_verify_rows(*moe_h7_c4, 4U), (std::vector<std::uint32_t>{4U}));
   }
   // A verify wider than the target's rows is refused.
   layouts[0].max_rows = 3;

@@ -4567,7 +4567,7 @@ TEST_F(DecodingTest, HybridSuffixChainingExtendsDrafterWithHistory) {
   };
   policy.history_propose_match =
       [&](std::uint32_t, std::span<const std::int32_t>, std::span<const std::int32_t> drafted,
-          std::size_t want) -> en::HistoryProposal {
+          std::size_t want, std::size_t, std::size_t) -> en::HistoryProposal {
     if (drafted.empty()) return {};  // no preemption at anchor
     chained_drafted_seen.assign(drafted.begin(), drafted.end());
     const std::size_t n = std::min<std::size_t>(4U, want);
@@ -4621,8 +4621,8 @@ TEST_F(DecodingTest, HybridSuffixChainingIsolatedAccountingOnEarlyReject) {
     return std::vector<std::int32_t>(want, 41);
   };
   policy.history_propose_match = [](std::uint32_t, std::span<const std::int32_t>,
-                                    std::span<const std::int32_t> drafted,
-                                    std::size_t want) -> en::HistoryProposal {
+                                    std::span<const std::int32_t> drafted, std::size_t want,
+                                    std::size_t, std::size_t) -> en::HistoryProposal {
     if (drafted.empty()) return {};
     const std::size_t n = std::min<std::size_t>(5U, want);
     return {.tokens = std::vector<std::int32_t>(n, 82),
@@ -4689,8 +4689,8 @@ TEST_F(DecodingTest, HybridSuffixChainingRespectsMatchLenGate) {
     return std::vector<std::int32_t>(want, 12);
   };
   policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
-                                     std::span<const std::int32_t> drafted,
-                                     std::size_t want) -> en::HistoryProposal {
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t, std::size_t) -> en::HistoryProposal {
     if (drafted.empty()) return {};
     return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(4U, want), 77),
             .match_len = returned_match_len,
@@ -4731,8 +4731,8 @@ TEST_F(DecodingTest, HybridPreemptionMatchLenAndCrossThreshold) {
     return std::vector<std::int32_t>(want, 15);
   };
   policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
-                                     std::span<const std::int32_t> drafted,
-                                     std::size_t want) -> en::HistoryProposal {
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t, std::size_t) -> en::HistoryProposal {
     if (!drafted.empty()) return {};
     return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(7U, want), 66),
             .match_len = match_len,
@@ -4803,7 +4803,8 @@ TEST_F(DecodingTest, HybridSuffixChainingStochasticAndGreedyParity) {
     };
     policy.history_propose_match =
         [&](std::uint32_t, std::span<const std::int32_t> history,
-            std::span<const std::int32_t> drafted, std::size_t want) -> en::HistoryProposal {
+            std::span<const std::int32_t> drafted, std::size_t want, std::size_t,
+            std::size_t) -> en::HistoryProposal {
       if (drafted.empty()) return {};
       const auto base = static_cast<std::uint32_t>(history.size() + drafted.size());
       const std::size_t n = std::min<std::size_t>(4U, want);
@@ -4927,8 +4928,8 @@ TEST_F(DenseVerifyDecodingTest, ColdStartBlockDrafterPreemptsAtAvail4AndGeometri
     return std::vector<std::int32_t>(want, 15);
   };
   policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
-                                     std::span<const std::int32_t> drafted,
-                                     std::size_t want) -> en::HistoryProposal {
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t, std::size_t) -> en::HistoryProposal {
     if (!drafted.empty()) return {};
     return {.tokens = std::vector<std::int32_t>(std::min(avail, want), 77),
             .match_len = match_len,
@@ -4968,7 +4969,7 @@ TEST_F(DenseVerifyDecodingTest, ColdStartBlockDrafterPreemptsAtAvail4AndGeometri
   o.ObserveVerifyCost(1U, 32U, 1U, 22.0);
   o.ObserveVerifyCost(1U, 32U, 3U, 24.0);
   o.ObserveVerifyCost(1U, 32U, 7U, 28.0);     // c0 = 21.0, c1 = 1.0
-  o.ObserveVerifyOnlyCost(1U, 32U, 7U, 17.0);  // plain_ms = 10.0
+  o.ObserveVerifyOnlyCost(1U, 32U, 7U, 12.0);  // plain_ms = 5.0
   ASSERT_TRUE(o.verify_width().CostModel(1U, 0U).calibrated);
   ASSERT_TRUE(o.verify_width().CostModel(1U, 0U).plain_calibrated);
   ASSERT_EQ(o.depth(0, 0).profile().Steps(llmp::execution::ProposalSource::kHistoryCopy), 0U);
@@ -5012,8 +5013,8 @@ TEST_F(DenseVerifyDecodingTest, PrefixRollbackTailSpliceRecoversWideBlockDrafter
     return out;
   };
   policy.history_propose_match = [](std::uint32_t, std::span<const std::int32_t>,
-                                    std::span<const std::int32_t> drafted,
-                                    std::size_t want) -> en::HistoryProposal {
+                                    std::span<const std::int32_t> drafted, std::size_t want,
+                                    std::size_t, std::size_t) -> en::HistoryProposal {
     // No anchor-only match and full 7-token noisy tail fails to match;
     // prefix K_pre = 3 matches with match_len = 8 (>= 7) and supplies 12 tokens.
     if (drafted.size() == 3U) {
@@ -5062,8 +5063,8 @@ TEST_F(DenseVerifyDecodingTest, MoeStepUpGateClampsMediumMatchesAndAllowsHighCon
 
   auto policy = Policy();
   policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
-                                     std::span<const std::int32_t> drafted,
-                                     std::size_t want) -> en::HistoryProposal {
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t, std::size_t) -> en::HistoryProposal {
     if (!drafted.empty()) return {};
     return {.tokens = std::vector<std::int32_t>(std::min(avail, want), 77),
             .match_len = match_len,
@@ -5128,8 +5129,8 @@ TEST_F(DenseVerifyDecodingTest, PerSlotPreemptionAtC2PreemptsStrongSlotWhilePeer
     return std::vector<std::int32_t>(want, 33);
   };
   policy.history_propose_match = [](std::uint32_t slot, std::span<const std::int32_t>,
-                                    std::span<const std::int32_t> drafted,
-                                    std::size_t want) -> en::HistoryProposal {
+                                    std::span<const std::int32_t> drafted, std::size_t want,
+                                    std::size_t, std::size_t) -> en::HistoryProposal {
     if (!drafted.empty()) return {};
     if (slot == 0U) {
       return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(7U, want), 77),
@@ -5187,8 +5188,8 @@ TEST_F(DenseVerifyDecodingTest, CanonicalHistorySnappingAndGreedyPad16) {
   std::size_t judged_rows_seen = 0U;
   auto policy = Policy();
   policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
-                                     std::span<const std::int32_t> drafted,
-                                     std::size_t want) -> en::HistoryProposal {
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t, std::size_t) -> en::HistoryProposal {
     if (!drafted.empty()) return {};
     return {.tokens = std::vector<std::int32_t>(std::min(avail, want), 77),
             .match_len = 12U,
@@ -5282,8 +5283,8 @@ TEST_F(DenseVerifyDecodingTest, CostCalibratedPreemptionHysteresisAndSuffixBonus
     return std::vector<std::int32_t>(want, 15);
   };
   policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
-                                     std::span<const std::int32_t> drafted,
-                                     std::size_t want) -> en::HistoryProposal {
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t, std::size_t) -> en::HistoryProposal {
     if (drafted.empty()) {
       return {.tokens = std::vector<std::int32_t>(std::min(avail, want), 77),
               .match_len = 12U,
@@ -5336,6 +5337,103 @@ TEST_F(DenseVerifyDecodingTest, CostCalibratedPreemptionHysteresisAndSuffixBonus
   ASSERT_FALSE(r_no_rb.outcomes[0].refusal);
   EXPECT_EQ(r_no_rb.outcomes[0].proposed.size(), 7U);
   EXPECT_EQ(r_no_rb.outcomes[0].history_chained, 0U);
+}
+
+TEST_F(DenseVerifyDecodingTest, BlockDrafterPreemptRequiresMatchLen8AndStep1ProfileTransition) {
+  auto block = Block(7);
+  block.anchor_row = true;
+  block.point_mass = true;
+  block.draft_before_limit = true;
+  block.adaptive_verify = true;
+
+  std::size_t match_len = 7U;
+  std::size_t seen_preempt_min_own = 0U;
+  std::size_t seen_preempt_min_cross = 0U;
+  std::size_t seen_chain_min_own = 0U;
+  std::size_t seen_rollback_min_own = 0U;
+  std::uint32_t judge_keep_tokens = 1U;  // 0 accepted drafts (only anchor kept)
+
+  llmp::execution::AcceptanceProfile prof;
+  for (int i = 0; i < 10; ++i) {
+    prof.Observe(llmp::execution::ProposalSource::kLearnedDrafter, 7U, 7U);
+  }
+
+  auto policy = Policy();
+  policy.profile = [&](std::uint32_t, std::size_t) { return &prof; };
+  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+                      std::span<const float>)
+      -> std::expected<std::vector<std::int32_t>, std::string> {
+    return std::vector<std::int32_t>(want, 15);
+  };
+  policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t min_match_own,
+                                     std::size_t min_match_cross) -> en::HistoryProposal {
+    if (drafted.empty()) {
+      seen_preempt_min_own = min_match_own;
+      seen_preempt_min_cross = min_match_cross;
+      return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(7U, want), 77),
+              .match_len = match_len,
+              .source = llmp::execution::ProposalSource::kHistoryCopy};
+    }
+    if (drafted.size() == 7U) {
+      seen_chain_min_own = min_match_own;
+    } else if (drafted.size() == 3U) {
+      seen_rollback_min_own = min_match_own;
+    }
+    return {};
+  };
+  policy.judge = [&](std::uint32_t, std::span<const std::int32_t> verified,
+                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    const std::uint32_t keep =
+        std::min<std::uint32_t>(judge_keep_tokens, static_cast<std::uint32_t>(verified.size()));
+    en::Verdict v;
+    v.keep = keep;
+    for (std::uint32_t r = 1; r < keep; ++r) v.tokens.push_back(verified[r]);
+    v.tokens.push_back(99);
+    return v;
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .history_depth = 15,
+                 .adaptive_history = false,
+                 .history_preempt_min = 0},
+                std::move(policy));
+  const std::array<std::uint32_t, 1> prompts{32};
+  Prefill(prompts, &o);
+
+  o.ObserveVerifyCost(1U, 32U, 1U, 22.0);
+  o.ObserveVerifyCost(1U, 32U, 3U, 24.0);
+  o.ObserveVerifyCost(1U, 32U, 7U, 28.0);     // c0 = 21.0, c1 = 1.0
+  o.ObserveVerifyOnlyCost(1U, 32U, 7U, 12.0);  // plain_ms = 5.0
+
+  // kBlock requires match_len >= 8 on own-history preemption (7 is rejected).
+  match_len = 7U;
+  const auto r7 = Unit(o, {0});
+  ASSERT_FALSE(r7.outcomes[0].refusal);
+  EXPECT_FALSE(r7.outcomes[0].history_proposed);
+  EXPECT_EQ(seen_preempt_min_own, 8U);
+  EXPECT_EQ(seen_preempt_min_cross, 8U);
+  EXPECT_EQ(seen_chain_min_own, 10U);     // max(6, 7 + 3)
+  EXPECT_EQ(seen_rollback_min_own, 8U);
+
+  // match_len == 8 preempts on Step 1 (Steps == 0 uses geometric prior).
+  match_len = 8U;
+  const auto r8_step1 = Unit(o, {0});
+  ASSERT_FALSE(r8_step1.outcomes[0].refusal);
+  EXPECT_TRUE(r8_step1.outcomes[0].history_proposed);
+
+  // Observe that Step 1 kept 0/7 drafts in the external profile (Steps == 1).
+  prof.Observe(llmp::execution::ProposalSource::kHistoryCopy, 7U, 0U);
+  ASSERT_EQ(prof.Steps(llmp::execution::ProposalSource::kHistoryCopy), 1U);
+
+  // Step 2 immediately uses the empirical profile (Steps >= 1U) instead of the
+  // geometric prior, so the low-keep history source stops preempting!
+  const auto r8_step2 = Unit(o, {0});
+  ASSERT_FALSE(r8_step2.outcomes[0].refusal);
+  EXPECT_FALSE(r8_step2.outcomes[0].history_proposed);
+  EXPECT_FALSE(r8_step2.outcomes[0].drafts.empty());
 }
 
 TEST(AdaptiveDraftControllerTest, SnappedDepthDoesNotDeadlockAtIntermediateDepth) {
