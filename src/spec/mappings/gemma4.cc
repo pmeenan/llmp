@@ -421,14 +421,14 @@ constexpr std::array kPolicies = {
 // m35-history-copy-drafts, section 10). With the assistant as drafter the
 // setting is ignored.
 constexpr auto kChatStops = std::to_array<std::string_view>({"<|channel>", "<|tool_call>"});
-constexpr std::array<std::uint32_t, 2> kVerifyHeads{256, 512};
+constexpr std::array<std::uint32_t, 2> kExactVerifyHeads{256, 512};
 
 constexpr ServingRecipe kServing{.family = "Gemma",
                                  .name = "Gemma4",
                                  .bounded = true,
                                  .multirow_verify_qualified = true,
-                                 .multirow_verify_head_dims = kVerifyHeads,
                                  .exact_verify_qualified = true,
+                                 .exact_verify_head_dims = kExactVerifyHeads,
                                  .chat_thinking = false,
                                  .chat_tools = false,
                                  .chat_stops = kChatStops};

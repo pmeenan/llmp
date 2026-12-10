@@ -424,8 +424,11 @@ constexpr std::array kLists{
 // 12 MiB of rel_states [16, 24, 8192] at 8,192 rows). Setting prefill_rows = 8192
 // lets an 8K prompt run in a single chunk instead of streaming the 48-visit
 // weights twice.
-constexpr ServingRecipe kServing{
-    .family = "Inkling", .name = "Inkling2Loop", .prefill_rows = 8192, .drafters = true};
+constexpr ServingRecipe kServing{.family = "Inkling",
+                                 .name = "Inkling2Loop",
+                                 .prefill_rows = 8192,
+                                 .drafters = true,
+                                 .multirow_verify_qualified = true};
 
 constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"architectures", "transformers class provenance"},

@@ -345,7 +345,7 @@ bool SupportsSpeculativeDrafting(const ArtifactFacts& facts) {
 // history-copy drafts' (a qualified verify without a drafter).
 bool SupportsWaveForm(const ArtifactFacts& facts) {
   return SupportsSpeculativeDrafting(facts) ||
-         (facts.drafter_architecture.empty() &&
+         (facts.drafter_architecture.empty() && facts.pipeline == spec::PipelineKind::kLlm &&
           Recipe(facts.architecture, facts.container).multirow_verify_qualified);
 }
 
@@ -620,11 +620,11 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
           facts.attention_head_dims.push_back(static_cast<std::uint32_t>(*value));
       if (const spec::Param* kv_layer = component.Find("kv_layer"))
         if (const auto* value = std::get_if<std::int64_t>(&kv_layer->value); value && *value >= 0)
-          facts.unqualified_verify_components = true;
+          facts.unproved_exact_verify_components = true;
     }
   }
   for (const spec::SideInput& side : target_stage.side)
-    if (side.source.kind == "side.per_layer") facts.unqualified_verify_components = true;
+    if (side.source.kind == "side.per_layer") facts.unproved_exact_verify_components = true;
   std::ranges::sort(facts.attention_head_dims);
   facts.attention_head_dims.erase(std::ranges::unique(facts.attention_head_dims).begin(),
                                   facts.attention_head_dims.end());
@@ -1516,10 +1516,8 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
       Pick<double>(entry.Real("min_draft_confidence"), basis("min_draft_confidence"), {}, {}, {},
                    {}, 0.0, "disabled by default");
   const bool has_drafter = entry.drafter || !facts.drafter_architecture.empty();
-  // The recipe's default holds for the container it was measured on (GGUF:
-  // Llama 3.2 1B Q4_K_M, Qwen2.5 0.5B FP16); EXL3 and safetensors need their own.
   const bool qualified_class =
-      recipe.multirow_verify_qualified &&
+      facts.pipeline == spec::PipelineKind::kLlm && recipe.multirow_verify_qualified &&
       (recipe.multirow_verify_head_dims.empty() ||
        (!facts.attention_head_dims.empty() &&
         std::ranges::all_of(facts.attention_head_dims,
@@ -1527,12 +1525,15 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
                               return std::ranges::contains(recipe.multirow_verify_head_dims, head);
                             }))) &&
       !facts.unqualified_verify_components;
+  const bool qualified_container = facts.container == "gguf" || facts.container == "safetensors" ||
+                                   facts.container == "exl3" || facts.container == "mlx";
   // History drafts are on wherever multi-row verify is qualified (a capability,
   // not a family's speed switch): with a drafter, multi-row verify is already
-  // proven on the model (hybrid mode); without one, on qualified GGUF models.
+  // proven on the model (hybrid mode); without one, on all qualified containers
+  // (GGUF, safetensors, EXL3, MLX) verified by llmp_verify_equiv_check.
   const bool hybrid_default = has_drafter && s.speculation.value;
   const bool by_default =
-      hybrid_default || (!has_drafter && qualified_class && facts.container == "gguf");
+      hybrid_default || (!has_drafter && qualified_class && qualified_container);
   const std::uint32_t default_history_rows =
       by_default ? (!s.exact_verify.value ? kDefaultDenseHistoryRows : kDefaultHistoryRows) : 0U;
   s.history_rows = Pick<std::uint32_t>(
@@ -1540,7 +1541,7 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
       default_history_rows,
       hybrid_default
           ? "hybrid history-copy speculation alongside drafter"
-          : (by_default ? "a qualified verify without a drafter (GGUF); waves by measured cost"
+          : (by_default ? "a qualified verify without a drafter; waves by measured cost"
                         : "off by default"));
   if (!has_drafter && s.history_rows.value != 0 && !qualified_class &&
       facts.diagnostic_unqualified_verify) {
@@ -1551,7 +1552,7 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
         "output's quality against an independent reference measured within that reference's "
         "own batch sensitivity; docs/experiments/m35-history-copy-drafts)",
         arch,
-        recipe.multirow_verify_qualified
+        (recipe.multirow_verify_qualified && !recipe.multirow_verify_head_dims.empty())
             ? std::format(" for head sizes {} (measured: {})", HeadSizes(facts.attention_head_dims),
                           HeadSizes(recipe.multirow_verify_head_dims))
             : std::string()));
@@ -1562,8 +1563,15 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   // m35-vq-verify-equivalence), needs a speculative verify, and its row
   // products take at most kExactVerifyRows columns (kernels/ggml's
   // kRowInvariantColumns).
-  s.exact_verify_qualified =
-      recipe.exact_verify_qualified && qualified_class && facts.container == "gguf";
+  const bool exact_verify_heads_ok =
+      recipe.exact_verify_head_dims.empty() ||
+      (!facts.attention_head_dims.empty() &&
+       std::ranges::all_of(facts.attention_head_dims, [&](std::uint32_t head) {
+         return std::ranges::contains(recipe.exact_verify_head_dims, head);
+       }));
+  s.exact_verify_qualified = recipe.exact_verify_qualified && qualified_class &&
+                             exact_verify_heads_ok && !facts.unproved_exact_verify_components &&
+                             facts.container == "gguf";
   if (s.exact_verify.value) {
     constexpr std::uint32_t kExactVerifyRows = 8;
     // qualified_class: the measured head sizes, and no per-layer side inputs

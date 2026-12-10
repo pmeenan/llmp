@@ -103,7 +103,11 @@ constexpr std::array kPolicies = {
 
 // Its serving defaults; actual component capabilities bound owners. No drafter.
 // Uses the engine's default prefill chunk (4,096 rows), not the retired runner's 128.
-constexpr ServingRecipe kServing{.family = "Gemma", .name = "Gemma2", .bounded = true, .drafters = false};
+constexpr ServingRecipe kServing{.family = "Gemma",
+                                 .name = "Gemma2",
+                                 .bounded = true,
+                                 .drafters = false,
+                                 .multirow_verify_qualified = true};
 
 constexpr std::array kGemma2Requirements{ScalarRequirement{
     .key = "block_count", .reject_equal = 46, .unless_present = "attention.scale"}};

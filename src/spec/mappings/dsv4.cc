@@ -234,6 +234,7 @@ constexpr ServingRecipe kServing{.family = "DeepSeek V4",
                                  // one row more), and the state a joined
                                  // wave reads rounded as Qwen3.8's.
                                  .default_draft_rows = 3,
+                                 .multirow_verify_qualified = true,
                                  .default_wave_lanes = true,
                                  .default_wave_read_align = 2048,
                                  .default_thinking = true,

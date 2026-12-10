@@ -641,49 +641,52 @@ TEST(ModelSettings, DraftDepthUsesStoredSourceAndRepresentableExecutionBounds) {
 }
 
 TEST(ModelSettings, HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter) {
-  // The dense recipe's measured default is 7 rows, and an explicit 0 turns it off;
-  // a family without the default (or without a qualified verify) is off.
+  // Qualified LLM recipes default to 15 history rows across all 4 qualified
+  // containers (gguf, safetensors, exl3, mlx) and all head sizes; an explicit
+  // 0 turns it off; unqualified pipelines/components refuse it.
   auto entry = Model("generic");
   const auto dense = [](const char* arch) {
     auto facts = Facts(arch);
     facts.context_ceiling = 8192;
     facts.container = "gguf";
-    facts.attention_head_dims = {64};  // the measured kernel class
+    facts.attention_head_dims = {64};
     return facts;
   };
-  // Another head size on a qualified mapping is refused, and off by default.
-  {
+  // Any head size on a qualified mapping gets default history_rows = 15.
+  for (const std::vector<std::uint32_t>& heads :
+       std::array<std::vector<std::uint32_t>, 3>{{{64}, {128}, {64, 128}}}) {
     auto wide = dense("llama");
-    wide.attention_head_dims = {128};
+    wide.attention_head_dims = heads;
     const auto unasked = ResolveSettings(entry, wide, nullptr, false);
     ASSERT_TRUE(unasked) << unasked.error();
-    EXPECT_EQ(unasked->history_rows.value, 0U);
-    auto asked = entry;
-    asked.overrides["history_rows"] = std::int64_t{7};
-    const auto refused = ResolveSettings(asked, wide, nullptr, false);
-    ASSERT_FALSE(refused);
-    EXPECT_THAT(refused.error(), HasSubstr("head sizes 128"));
-    EXPECT_THAT(refused.error(), HasSubstr("measured: 64"));
-    // Every head size must be measured, and a model without attention is not.
-    wide.attention_head_dims = {64, 128};
-    EXPECT_FALSE(ResolveSettings(asked, wide, nullptr, false));
-    wide.attention_head_dims = {};
-    EXPECT_FALSE(ResolveSettings(asked, wide, nullptr, false));
+    EXPECT_EQ(unasked->history_rows.value, 15U);
   }
-  // A container the default was not measured on (EXL3, safetensors) stays off.
-  for (const char* container : {"exl3", "safetensors"}) {
+  // All 4 qualified containers default to 15; an unknown/empty container stays off.
+  for (const char* container : {"gguf", "safetensors", "exl3", "mlx"}) {
     auto facts = dense("qwen2");
     facts.container = container;
-    const auto other = ResolveSettings(entry, facts, nullptr, false);
-    ASSERT_TRUE(other) << container << ": " << other.error();
-    EXPECT_EQ(other->history_rows.value, 0U) << container;
+    const auto qualified = ResolveSettings(entry, facts, nullptr, false);
+    ASSERT_TRUE(qualified) << container << ": " << qualified.error();
+    EXPECT_EQ(qualified->history_rows.value, 15U) << container;
+    EXPECT_NE(qualified->history_rows.source, SettingSource::kOverride) << container;
   }
-  for (const char* arch : {"llama", "qwen2"}) {
-    const auto by_default = ResolveSettings(entry, dense(arch), nullptr, false);
+  {
+    auto unknown_container = dense("qwen2");
+    unknown_container.container = "unknown";
+    const auto off_container = ResolveSettings(entry, unknown_container, nullptr, false);
+    ASSERT_TRUE(off_container) << off_container.error();
+    EXPECT_EQ(off_container->history_rows.value, 0U);
+  }
+  for (const char* arch : {"llama", "qwen2", "gemma2", "deepseek4", "qwen4exp", "qwen35",
+                           "inkling2_loop", "nemotron_h", "mistral"}) {
+    auto facts = dense(arch);
+    if (std::string_view(arch) == "inkling2_loop") facts.container = "safetensors";
+    const auto by_default = ResolveSettings(entry, facts, nullptr, false);
     ASSERT_TRUE(by_default) << arch << ": " << by_default.error();
     EXPECT_EQ(by_default->history_rows.value, 15U) << arch;
     EXPECT_NE(by_default->history_rows.source, SettingSource::kOverride) << arch;
   }
+  // Empty container (synthetic facts without a container) stays off by default.
   const auto off = ResolveSettings(Model("ds"), Facts("deepseek4"), nullptr, false);
   ASSERT_TRUE(off) << off.error();
   EXPECT_EQ(off->history_rows.value, 0U);
@@ -693,20 +696,26 @@ TEST(ModelSettings, HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter) {
   EXPECT_EQ(zero->history_rows.value, 0U);
   // An ask is taken on a qualified recipe.
   entry.overrides["history_rows"] = std::int64_t{3};
-  for (const char* arch : {"llama", "qwen2"}) {
+  for (const char* arch : {"llama", "qwen2", "gemma2", "deepseek4", "qwen4exp"}) {
     const auto on = ResolveSettings(entry, dense(arch), nullptr, false);
     ASSERT_TRUE(on) << arch << ": " << on.error();
     EXPECT_EQ(on->history_rows.value, 3U) << arch;
     EXPECT_EQ(on->history_rows.source, SettingSource::kOverride) << arch;
   }
-  // Every other family refuses it by name.
-  entry.overrides["history_rows"] = std::int64_t{7};
-  for (const char* arch : {"gemma2", "deepseek4", "qwen4exp"}) {
-    const auto refused = ResolveSettings(entry, Facts(arch), nullptr, false);
-    ASSERT_FALSE(refused) << arch;
-    EXPECT_THAT(refused.error(), HasSubstr("history_rows needs a qualified multi-row verify"))
-        << arch;
-    EXPECT_THAT(refused.error(), HasSubstr(arch));
+  // Non-LLM pipelines (e.g. embedding) refuse history_rows by name.
+  {
+    auto embed = Facts("embedding_gemma2");
+    embed.pipeline = llmp::spec::PipelineKind::kEmbedding;
+    embed.container = "safetensors";
+    embed.context_ceiling = 2048;
+    const auto embed_default = ResolveSettings(Model("embed"), embed, nullptr, false);
+    ASSERT_TRUE(embed_default) << embed_default.error();
+    EXPECT_EQ(embed_default->history_rows.value, 0U);
+    entry.overrides["history_rows"] = std::int64_t{7};
+    const auto refused = ResolveSettings(entry, embed, nullptr, false);
+    ASSERT_FALSE(refused);
+    EXPECT_THAT(refused.error(), HasSubstr("history_rows needs a qualified multi-row verify"));
+    EXPECT_THAT(refused.error(), HasSubstr("embedding_gemma2"));
   }
   // With a drafter, multi-row verify is already proven on the model: history_rows
   // defaults to 15 on dense (7 on MoE) in hybrid mode and honors explicit overrides.
@@ -732,15 +741,14 @@ TEST(ModelSettings, HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter) {
   EXPECT_EQ(hybrid_off->history_rows.value, 0U);
 }
 
-// The Gemmas' multi-row verify is qualified on quality against llama.cpp
-// (docs/experiments/m35-history-copy-drafts, section 10), with 7 rows by
-// default for GGUF: Gemma 3 for head size 256, Gemma 4 for its sliding layers'
-// 256 and its global layers' 512; another head size is not.
-TEST(ModelSettings, GemmaHistoryRowsAreQualifiedAndOnByDefaultAtTheirMeasuredHeadSizes) {
+// Gemma 3 and Gemma 4 multi-row verify is qualified across all 4 containers
+// (GGUF, safetensors, EXL3, MLX), all head sizes, and Gemma 4 E2B/E4B
+// (kv_layer + side.per_layer, verified post-X3 on Gemma-4-E4B-it).
+TEST(ModelSettings, GemmaHistoryRowsAreQualifiedAndOnByDefaultAcrossFormats) {
   struct Case {
     const char* arch;
     std::vector<std::uint32_t> heads;
-    std::vector<std::uint32_t> unmeasured;
+    std::vector<std::uint32_t> other_heads;
   };
   const std::array<Case, 2> cases{{{"gemma3", {256}, {128}}, {"gemma4", {256, 512}, {256, 1024}}}};
   for (const auto& c : cases) {
@@ -752,33 +760,40 @@ TEST(ModelSettings, GemmaHistoryRowsAreQualifiedAndOnByDefaultAtTheirMeasuredHea
     const auto by_default = ResolveSettings(entry, facts, nullptr, false);
     ASSERT_TRUE(by_default) << by_default.error();
     EXPECT_EQ(by_default->history_rows.value, 15U);
+    EXPECT_TRUE(by_default->exact_verify_qualified);
     auto off = entry;
     off.overrides["history_rows"] = std::int64_t{0};
     const auto zero = ResolveSettings(off, facts, nullptr, false);
     ASSERT_TRUE(zero) << zero.error();
     EXPECT_EQ(zero->history_rows.value, 0U);
-    for (const char* container : {"exl3", "safetensors"}) {
+    for (const char* container : {"safetensors", "exl3", "mlx"}) {
       auto other = facts;
       other.container = container;
       const auto resolved = ResolveSettings(entry, other, nullptr, false);
       ASSERT_TRUE(resolved) << container << ": " << resolved.error();
-      EXPECT_EQ(resolved->history_rows.value, 0U) << container;
+      EXPECT_EQ(resolved->history_rows.value, 15U) << container;
+      EXPECT_FALSE(resolved->exact_verify_qualified) << container;
     }
     auto wide = facts;
-    wide.attention_head_dims = c.unmeasured;
+    wide.attention_head_dims = c.other_heads;
     const auto unasked = ResolveSettings(entry, wide, nullptr, false);
     ASSERT_TRUE(unasked) << unasked.error();
-    EXPECT_EQ(unasked->history_rows.value, 0U);
-    auto asked = entry;
-    asked.overrides["history_rows"] = std::int64_t{7};
-    const auto refused = ResolveSettings(asked, wide, nullptr, false);
-    ASSERT_FALSE(refused);
-    EXPECT_THAT(refused.error(), HasSubstr("history_rows needs a qualified multi-row verify"));
+    EXPECT_EQ(unasked->history_rows.value, 15U);
+    EXPECT_FALSE(unasked->exact_verify_qualified);
   }
-  // Gemma 4 E2B and E4B (per-layer inputs, KV-shared layers; E2B's heads
-  // group 8, E4B's 4): no qualified multi-row verify (E4B's parted from
-  // decode, docs/experiments/m35-f16-gemma4-e4b): off by default, refused
-  // when asked.
+  // Gemma 4 E2B/E4B (per-layer side inputs + kv_layer): multi-row verify is
+  // qualified (default 15), while D-092 exact_verify remains unproved (false).
+  {
+    auto e4b = Facts("gemma4");
+    e4b.container = "safetensors";
+    e4b.attention_head_dims = {256, 512};
+    e4b.unproved_exact_verify_components = true;
+    const auto resolved = ResolveSettings(Model("gemma-e4b"), e4b, nullptr, false);
+    ASSERT_TRUE(resolved) << resolved.error();
+    EXPECT_EQ(resolved->history_rows.value, 15U);
+    EXPECT_FALSE(resolved->exact_verify_qualified);
+  }
+  // Unqualified verify components still stay off by default and are refused when asked.
   auto facts = Facts("gemma4");
   facts.container = "gguf";
   facts.attention_head_dims = {256, 512};
@@ -793,30 +808,27 @@ TEST(ModelSettings, GemmaHistoryRowsAreQualifiedAndOnByDefaultAtTheirMeasuredHea
   EXPECT_THAT(refused.error(), HasSubstr("history_rows needs a qualified multi-row verify"));
 }
 
-// An unqualified verify (Gemma 2's, which no quality gate has measured;
-// docs/experiments/m35-history-copy-drafts, section 10) refuses an explicit
-// history_rows, unless the server's measurement diagnostic is set; the
-// diagnostic never turns it on by default.
+// An unqualified verify refuses an explicit history_rows unless the server's
+// measurement diagnostic is set; the diagnostic never turns it on by default.
 TEST(ModelSettings, AnUnqualifiedVerifyTakesHistoryRowsOnlyUnderTheMeasurementDiagnostic) {
   auto entry = Model("gemma");
-  for (const char* arch : {"gemma2"}) {
-    auto facts = Facts(arch);
-    facts.container = "gguf";
-    facts.attention_head_dims = {256, 512};
-    auto asked = entry;
-    asked.overrides["history_rows"] = std::int64_t{7};
-    const auto refused = ResolveSettings(asked, facts, nullptr, false);
-    ASSERT_FALSE(refused) << arch;
-    EXPECT_THAT(refused.error(), HasSubstr("history_rows needs a qualified multi-row verify"));
-    facts.diagnostic_unqualified_verify = true;
-    const auto unasked = ResolveSettings(entry, facts, nullptr, false);
-    ASSERT_TRUE(unasked) << arch << ": " << unasked.error();
-    EXPECT_EQ(unasked->history_rows.value, 0U) << arch;
-    const auto measured = ResolveSettings(asked, facts, nullptr, false);
-    ASSERT_TRUE(measured) << arch << ": " << measured.error();
-    EXPECT_EQ(measured->history_rows.value, 7U) << arch;
-    EXPECT_THAT(measured->history_rows.basis, HasSubstr("diagnostic"));
-  }
+  auto facts = Facts("gemma4");
+  facts.container = "gguf";
+  facts.attention_head_dims = {256, 512};
+  facts.unqualified_verify_components = true;
+  auto asked = entry;
+  asked.overrides["history_rows"] = std::int64_t{7};
+  const auto refused = ResolveSettings(asked, facts, nullptr, false);
+  ASSERT_FALSE(refused);
+  EXPECT_THAT(refused.error(), HasSubstr("history_rows needs a qualified multi-row verify"));
+  facts.diagnostic_unqualified_verify = true;
+  const auto unasked = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(unasked) << unasked.error();
+  EXPECT_EQ(unasked->history_rows.value, 0U);
+  const auto measured = ResolveSettings(asked, facts, nullptr, false);
+  ASSERT_TRUE(measured) << measured.error();
+  EXPECT_EQ(measured->history_rows.value, 7U);
+  EXPECT_THAT(measured->history_rows.basis, HasSubstr("diagnostic"));
 }
 
 TEST(ModelSettings, DraftVocabularyIdentityRequiresFactsForTheSameOverride) {
@@ -862,11 +874,13 @@ TEST(ModelSettings, ExactVerifyIsOffByDefaultAndRefusedWhereUnproved) {
     EXPECT_EQ(on.exact_verify.source, SettingSource::kOverride) << arch;
   }
   // Another container or family is refused by name.
-  auto exl3 = gemma("gemma3");
-  exl3.container = "exl3";
-  const auto other = ResolveSettings(entry, exl3, nullptr, false);
-  ASSERT_FALSE(other);
-  EXPECT_THAT(other.error(), HasSubstr("exact_verify is qualified only"));
+  for (const char* container : {"exl3", "safetensors", "mlx"}) {
+    auto other_c = gemma("gemma3");
+    other_c.container = container;
+    const auto other = ResolveSettings(entry, other_c, nullptr, false);
+    ASSERT_FALSE(other) << container;
+    EXPECT_THAT(other.error(), HasSubstr("exact_verify is qualified only")) << container;
+  }
   for (const char* arch : {"gemma2", "deepseek4", "qwen4exp"}) {
     const auto refused = ResolveSettings(entry, Facts(arch), nullptr, false);
     ASSERT_FALSE(refused) << arch;
@@ -874,7 +888,7 @@ TEST(ModelSettings, ExactVerifyIsOffByDefaultAndRefusedWhereUnproved) {
   }
   // So is a Gemma 4 with per-layer side inputs (E2B/E4B) or another head size.
   auto side = gemma("gemma4");
-  side.unqualified_verify_components = true;
+  side.unproved_exact_verify_components = true;
   EXPECT_FALSE(ResolveSettings(entry, side, nullptr, false));
   auto wide = gemma("gemma3");
   wide.attention_head_dims = {128};
@@ -1935,9 +1949,14 @@ TEST(ModelSettings, CapabilityPredicatesAndKeyApplicability) {
   EXPECT_FALSE(KeyAppliesTo("min_draft_confidence", gemma_facts));
   EXPECT_TRUE(KeyAppliesTo("wave_form", gemma_facts));
   const ArtifactFacts gemma2_facts = Facts("gemma2");
-  EXPECT_FALSE(SupportsWaveForm(gemma2_facts));
-  EXPECT_FALSE(SupportsWaveCosts(gemma2_facts));
-  EXPECT_FALSE(KeyAppliesTo("wave_form", gemma2_facts));
+  EXPECT_TRUE(SupportsWaveForm(gemma2_facts));
+  EXPECT_TRUE(SupportsWaveCosts(gemma2_facts));
+  EXPECT_TRUE(KeyAppliesTo("wave_form", gemma2_facts));
+  ArtifactFacts embed_facts = Facts("embedding_gemma2");
+  embed_facts.pipeline = llmp::spec::PipelineKind::kEmbedding;
+  EXPECT_FALSE(SupportsWaveForm(embed_facts));
+  EXPECT_FALSE(SupportsWaveCosts(embed_facts));
+  EXPECT_FALSE(KeyAppliesTo("wave_form", embed_facts));
   EXPECT_FALSE(KeyAppliesTo("draft_vocab", gemma_facts));
   EXPECT_TRUE(KeyAppliesTo("context", gemma_facts));
 
@@ -1978,11 +1997,12 @@ TEST(ModelSettings, DraftVocabularyUsesTheActualHeadRows) {
   EXPECT_TRUE(ResolveSettings(entry, facts, nullptr, false));
 }
 
-// unqualified_verify_components as ArtifactFactsOf derives it from a stored
-// v1 spec (review R2-S2): a layer reading an earlier layer's K and V
-// (attention.dense kv_layer) or a per-layer side input (side.per_layer)
-// sets it, and the same stage without either does not.
-TEST(ModelSettings, ArtifactFactsMarkKvSharedAndPerLayerSpecsUnqualifiedForVerify) {
+// unqualified_verify_components vs unproved_exact_verify_components as
+// ArtifactFactsOf derives them from a stored v1 spec: post-X3 kv_layer and
+// side.per_layer are qualified for multi-row verify (unqualified_verify_components
+// is false), while D-092 bit-for-bit exact_verify stays gated
+// (unproved_exact_verify_components is true).
+TEST(ModelSettings, ArtifactFactsGateKvSharedAndPerLayerOnlyForExactVerify) {
   namespace sp = llmp::spec;
   namespace fm = llmp::format;
   const std::filesystem::path scratch =
@@ -2119,14 +2139,16 @@ TEST(ModelSettings, ArtifactFactsMarkKvSharedAndPerLayerSpecsUnqualifiedForVerif
         scratch / std::format("shape-{}", static_cast<int>(shape)), llmp::test::Render(plan));
     const auto opened = llmp::artifact::Artifact::Open(path);
     EXPECT_TRUE(opened.has_value()) << (opened ? "" : opened.error().ToString());
-    if (!opened) return std::optional<bool>();
+    if (!opened) return std::optional<std::pair<bool, bool>>();
     const auto facts = llmp::runtime::ArtifactFactsOf(*opened, nullptr);
     EXPECT_TRUE(facts.has_value()) << (facts ? "" : facts.error());
-    return facts ? std::optional(facts->unqualified_verify_components) : std::optional<bool>();
+    return facts ? std::optional(std::pair{facts->unqualified_verify_components,
+                                           facts->unproved_exact_verify_components})
+                 : std::nullopt;
   };
-  EXPECT_EQ(facts_of(Shape::kPlain), std::optional(false));
-  EXPECT_EQ(facts_of(Shape::kKvShared), std::optional(true));
-  EXPECT_EQ(facts_of(Shape::kPerLayer), std::optional(true));
+  EXPECT_EQ(facts_of(Shape::kPlain), std::optional(std::pair{false, false}));
+  EXPECT_EQ(facts_of(Shape::kKvShared), std::optional(std::pair{false, true}));
+  EXPECT_EQ(facts_of(Shape::kPerLayer), std::optional(std::pair{false, true}));
 }
 
 TEST(ModelSettings, DerivePrefillChunkCombinesMoeSaturationPlaneAndBudget) {
@@ -2282,6 +2304,45 @@ TEST(ModelSettings, DerivePrefillChunkCombinesMoeSaturationPlaneAndBudget) {
   ASSERT_TRUE(calibrated_l2.has_value());
   EXPECT_EQ(calibrated_l2->prefill_chunk.value, 4096U);
   EXPECT_EQ(calibrated_l2->prefill_chunk.source, SettingSource::kCalibrated);
+}
+
+TEST(ModelSettings, AllQualifiedContainersDefaultToHistoryRowsWhileExactVerifyStaysGgufOnly) {
+  for (const char* container : {"gguf", "safetensors", "exl3", "mlx"}) {
+    SCOPED_TRACE(container);
+    // Gemma 4 (exact-verify-capable recipe on GGUF only) across all 4 containers.
+    auto g4 = Facts("gemma4");
+    g4.container = container;
+    g4.attention_head_dims = {256, 512};
+    const auto g4_res = ResolveSettings(Model("g4"), g4, nullptr, false);
+    ASSERT_TRUE(g4_res) << g4_res.error();
+    EXPECT_EQ(g4_res->history_rows.value, 15U);
+    EXPECT_EQ(g4_res->exact_verify_qualified, std::string_view(container) == "gguf");
+
+    // exact_verify = true succeeds only on GGUF (dropping default history_rows to 7)
+    // and is refused on safetensors / exl3 / mlx.
+    ModelEntry exact_entry = Model("g4-exact");
+    exact_entry.overrides["exact_verify"] = true;
+    const auto g4_exact = ResolveSettings(exact_entry, g4, nullptr, false);
+    if (std::string_view(container) == "gguf") {
+      ASSERT_TRUE(g4_exact) << g4_exact.error();
+      EXPECT_TRUE(g4_exact->exact_verify.value);
+      EXPECT_TRUE(g4_exact->exact_verify_qualified);
+      EXPECT_EQ(g4_exact->history_rows.value, 7U);
+    } else {
+      ASSERT_FALSE(g4_exact);
+      EXPECT_THAT(g4_exact.error(), HasSubstr("exact_verify is qualified only"));
+    }
+
+    // Qwen3.5 (default recipe) across all 4 containers defaults to 15 and never exact_verify.
+    auto q35 = Facts("qwen35");
+    q35.container = container;
+    q35.context_ceiling = 32768;
+    q35.attention_head_dims = {256};
+    const auto q35_res = ResolveSettings(Model("q35"), q35, nullptr, false);
+    ASSERT_TRUE(q35_res) << q35_res.error();
+    EXPECT_EQ(q35_res->history_rows.value, 15U);
+    EXPECT_FALSE(q35_res->exact_verify_qualified);
+  }
 }
 
 }  // namespace

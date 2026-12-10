@@ -259,6 +259,12 @@ constexpr std::array<SourceDialect, 2> kDialects = {
     EmbeddingGemma2Dialect("embedding_gemma2_text"),
 };
 
+constexpr ServingRecipe kServing{.family = "Gemma",
+                                 .name = "EmbeddingGemma2",
+                                 .prefill_rows = 4096,
+                                 .drafters = false,
+                                 .multirow_verify_qualified = false};
+
 constexpr Mapping kMapping = {
     .architecture = "embedding_gemma2",
     .source_architectures = kSourceAliases,
@@ -274,6 +280,7 @@ constexpr Mapping kMapping = {
     .params = kParams,
     .role = StageRole::kTarget,
     .policies = kPolicies,
+    .serving = &kServing,
     .containers = kContainers,
     .tensor_aliases = kTensorAliases,
     .key_aliases = kKeyAliases,

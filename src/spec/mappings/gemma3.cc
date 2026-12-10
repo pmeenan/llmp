@@ -114,7 +114,7 @@ constexpr std::array kPolicies = {
 // gate against llama.cpp, and 7 rows decode 2.29 times plain (geomean over
 // C1/C2/C4) with uncached prefill within 0.3% (docs/experiments/
 // m35-history-copy-drafts, section 10).
-constexpr std::array<std::uint32_t, 1> kVerifyHeads{256};
+constexpr std::array<std::uint32_t, 1> kExactVerifyHeads{256};
 constexpr ServingRecipe kServing{.family = "Gemma",
                                  .name = "Gemma3",
                                  .bounded = true,
@@ -123,8 +123,8 @@ constexpr ServingRecipe kServing{.family = "Gemma",
                                  .default_context = 4096,
                                  .drafters = false,
                                  .multirow_verify_qualified = true,
-                                 .multirow_verify_head_dims = kVerifyHeads,
                                  .exact_verify_qualified = true,
+                                 .exact_verify_head_dims = kExactVerifyHeads,
                                  .wide_context = 4096};
 
 constexpr std::array kGemma3Requirements{ScalarRequirement{

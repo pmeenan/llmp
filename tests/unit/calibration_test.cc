@@ -577,19 +577,20 @@ TEST(Calibration, IgnoredWaveCostOverridesAreNotKeyedWhileSharedWaveCostsAre) {
   llmp::config::ModelEntry gemma_entry;
   gemma_entry.name = "gemma";
   gemma_entry.artifact = Key().artifact;
-  llmp::runtime::ArtifactFacts gemma_facts;
-  // Gemma 2: no drafter and no qualified verify for history drafts, so no
-  // speculative form and no wave keys.
-  gemma_facts.architecture = "gemma2";
-  gemma_facts.context_ceiling = 8192U;
-  const auto gemma_before =
-      llmp::runtime::ResolveSettings(gemma_entry, gemma_facts, nullptr, false);
-  ASSERT_TRUE(gemma_before.has_value());
+  llmp::runtime::ArtifactFacts embed_facts;
+  // Embedding model: no drafter and no multi-row verify for history drafts, so
+  // no speculative form and no wave keys.
+  embed_facts.architecture = "embedding_gemma2";
+  embed_facts.pipeline = llmp::spec::PipelineKind::kEmbedding;
+  embed_facts.context_ceiling = 2048U;
+  const auto embed_before =
+      llmp::runtime::ResolveSettings(gemma_entry, embed_facts, nullptr, false);
+  ASSERT_TRUE(embed_before.has_value());
   gemma_entry.overrides["wave_costs"] = std::vector<double>{3.0};
-  const auto gemma_after = llmp::runtime::ResolveSettings(gemma_entry, gemma_facts, nullptr, false);
-  ASSERT_TRUE(gemma_after.has_value());
-  EXPECT_FALSE(gemma_after->ignored.empty());
-  EXPECT_EQ(llmp::runtime::MeasuredWith(*gemma_before), llmp::runtime::MeasuredWith(*gemma_after));
+  const auto embed_after = llmp::runtime::ResolveSettings(gemma_entry, embed_facts, nullptr, false);
+  ASSERT_TRUE(embed_after.has_value());
+  EXPECT_FALSE(embed_after->ignored.empty());
+  EXPECT_EQ(llmp::runtime::MeasuredWith(*embed_before), llmp::runtime::MeasuredWith(*embed_after));
 
   llmp::config::ModelEntry qwen_entry;
   qwen_entry.name = "qwen";

@@ -480,6 +480,11 @@ struct ServingRecipe {
   // for bit (docs/experiments/m35-vq-verify-equivalence). A recipe that does
   // not mark it refuses the setting.
   bool exact_verify_qualified = false;
+  // ...and only for models whose every attention head size is listed (empty:
+  // any). Kept separate from multirow_verify_head_dims because multi-row
+  // verify equivalence holds across all head sizes while bit-for-bit D-092
+  // exact_verify is proved only on the measured Gemma 3/4 GGUF head sizes.
+  std::span<const std::uint32_t> exact_verify_head_dims{};
   std::uint32_t default_draft_vocab = 0;
   double default_depth_cost_ratio = 0;
   std::uint32_t default_shared_wave_depth = 0;
@@ -515,6 +520,7 @@ inline constexpr ServingRecipe kDefaultServingRecipe{
     .family = "generic",
     .name = "default",
     .prefill_rows = 4096,
+    .multirow_verify_qualified = true,
 };
 
 // How missing drafter metadata is extracted from the actual target spec and
