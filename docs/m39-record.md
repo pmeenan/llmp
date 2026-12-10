@@ -116,5 +116,39 @@ All 7 LLM/VLM formats passed `llmp_verify_equiv_check` on GB10 across widths
 
 - **Workstation `cpu` full suite:** `4,866` passed, `0` failed;
   `tools/llmp_boundaries.py` reported `0` problems across `1,006` files.
-- **`spark` (`spark-native`):** `237/237` passed.
-- **`spark-b` (`spark-native`):** `283/283` passed.
+- **`spark` (`spark-native`):** `237/237` passed (`053f1848`); `136/136` targeted (`7a6c113d`).
+- **`spark-b` (`spark-native`):** `283/283` passed (`3249e5fa`).
+
+---
+
+## M3.9.1 Polish: Runtime Self-Tuning, `nsys` Roofline & Cross-GPU Verification (`2b7b726c..7a6c113d`)
+
+Follow-up pass replacing static M3.9 heuristics with runtime-measured self-tuning, fixing the FP8 `w=8/16` kernel roofline cliff exposed by `nsys`, and verifying across all three NVIDIA targets (`sm_121a`, `sm_89`, `sm_86`):
+
+13. **`2b7b726c` — Runtime `VerifyBucketCosts` self-tuning, `fill_verify` fix & opportunistic `CrossHistoryPool`:**
+    - Replaced static `moe_clamp_proposals` and drafterless max-bucket caps with `execution::VerifyBucketCosts` (`8x4x5` canonical buckets `{0, 1, 3, 7, 15}`, monotone interpolation/extrapolation, 1-step exploration + backoff, `RuntimeTuningStore` persistence) wired into `Llm::RunPlain` and `Llm::RunSpeculative`.
+    - Fixed `C >= 2` drafterless `fill_verify` to pad live slots to `wave_fill_width = bit_ceil(max_live_rows)` (bounded by `ComponentSetupShapes` multi-slot ceiling) instead of unconditionally padding to `verify_rows()`.
+    - Upgraded `CrossHistoryPool` to opportunistic, lowest-priority host-RAM sizing (`ConfigForHostBytes`: up to `min(avail_ram / 8, 4 GiB)`, floored at `32 MiB`), dynamic `GrowCapacity`/`ShrinkCapacity` on wrap + positive hit rate, `50 µs` per-lookup latency-budget `effective_scan_limit_` throttling, and `TrimToAvailableHostBytes` on model load & memory pressure.
+14. **`7a6c113d` — FP8 `w=8/16` multi-row verify roofline fix & capability gating:**
+    - Extended `VectorOutsKernel` (`kCoopX` SMEM staging, `Outs=4`) to `Cols=8/16` and added `Fp8VectorGluOutsKernel` (`Cols=2..16`, `Outs=2`, bit-exact `fmaf` order).
+    - Removed `LaunchFp8Sm86VectorCommon`'s 4-row host re-launch loop (`rows=5..16` now single-pass on `sm_86`/`sm_89`), lowered `kFp8GemmMinRows` and `TryLaunchFp8MmaDequantGemm{,Glu}` to `16` rows (non-`row_invariant`), and migrated `VectorOutsDevice()` + `sm86_kernels.cu` to queried `DeviceCapabilities` / `Feature` flags (`0` `ARCH_GATING` violations).
+
+### GB10 `nsys` Roofline Verification (`spark`)
+
+- **`Qwen4-35B-A3B` GGUF + MTP hybrid (`4102979a`, `default h15`):** decode GPU active **`94.53%`** (`code_edit`) and **`94.65%`** (`prose`); true GPU-side graph-to-graph host bubble (incl. CPU `HistoryIndex` + `CrossHistoryPool` + scheduling) **`27.8 µs` median (`0.67%` of decode)** on `code_edit` and **`31.7 µs` median (`0.54%`)** on `prose`.
+- **`whisper-large-v3-turbo` (`4102979a`, `garden.wav`):** `prompted` burst **`88.25%`** GPU busy; `plain_2` cross-history **`67.41%`** GPU busy (`5.76 ms` / `4.7%` DtoD across stage switches).
+- **`Qwen3.8-27B-FP8` (`7a6c113d` post-Slice-13 vs `4102979a` pre-Slice-13):**
+  - Marginal verify slope `c1`: `29.075 ms/row` → **`1.336 ms/row`** (`21.8×` lower).
+  - `w=8`: `249.91 ms` → **`126.13 ms`** (**`1.98×` faster**, `kl_mean 2.83e-8`, `100%` argmax); `w=16`: `476.39 ms` → **`133.02 ms`** (**`3.58×` faster**, `8.31 ms/row`, `100%` argmax, `0` hard mismatches).
+  - End-to-end A/B (`h0` vs `default h15`): `code_edit` **`7.669×` wall / `9.634×` decode** (`8.61 → 82.90 tok/s`, exact SHA), `json_tool` **`6.652×` wall / `8.487×` decode** (`8.59 → 72.94 tok/s`, exact SHA), `prose` **`1.010×` wall / `1.009×` decode** (exact SHA).
+- **`Qwen4-35B-A3B` GGUF + MTP (`7a6c113d`, `VerifyBucketCosts` self-tuning):** `code_edit` **`2.210×`** decode (`322.0 tok/s`, exact SHA), `json_tool` **`2.029×`** decode (`299.1 tok/s`, exact SHA), `prose` **`0.999×`** decode (`87.6 tok/s`, exact SHA), `cross_conv` **`1.092×`**.
+
+### Cross-GPU Discrete Verification (`sm_89` & `sm_86`)
+
+- **WSL RTX 4080 SUPER (`sm_89`, 16 GiB VRAM, `4102979a`):**
+  - `native-sm89` tests: **`254/254` passed** (incl. `4` GPU/`gpu-discrete`) + `15/15` `llm_policy_test`.
+  - `Llama-3.2-1B-Instruct-Q4_K_M` (`h0` vs `default h15`, `verify_rows=16`, `kept=8.997`): `code_edit` **`2.760×`** decode (`533.8 → 1,473.1 tok/s`, exact SHA), `json_tool` **`5.600×`** decode (`534.0 → 2,990.2 tok/s`, exact SHA), `prose` `1.048×` wall / `0.996×` decode, `cross_conv` `1.185×` wall / `1.145×` decode.
+  - `whisper-large-v3-turbo` (`garden.wav`): `0.1874s → 0.1016s` (**`1.844×`**, exact text parity).
+- **Workstation RTX 3080 Ti (`sm_86`, 12 GiB VRAM, `7a6c113d`):**
+  - `native` GPU + unit tests: **`448/448` passed (100%)** (`179` `gpu`, `176` `gpu-discrete`, `269` `unit`, incl. `Fp8VectorAndGluMultiRowVerifyParity` and `VerifyBucketCostsPersistAcrossModelRestart`; 23 expected `sm_89+`/`sm_120+` skips).
+  - **Pre-existing M3.8 discrete-GPU finding (`03b885a3`):** `llmp-runtime` full-server startup on 12 GiB discrete GPUs currently fails even with `history_rows = 0` (`discrete device: automatic startup cap 24.59 GiB -> 10.37 GiB` vs ~`10.41 GiB` host+device catalog occupancy -> `native GGML construction inventory was not funded`), tracked for discrete-GPU memory-cap follow-up.
