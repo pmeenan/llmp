@@ -559,6 +559,9 @@ constexpr std::array kParams{
               .most = 32,
               .fallback = 0},
     Flag("dual_router"),
+    // Scales the MoE output before the residual add (uP / Granite
+    // residual_scale); 1.0 is a no-op (no node emitted).
+    Real("residual_scale", 1.0),
 };
 
 enum : std::uint16_t {
@@ -656,6 +659,7 @@ struct Dims {
   bool router_f32;
   float gate_softcap, up_softcap;
   std::uint8_t n_group, topk_group;
+  float residual_scale;
 };
 ir::GluKind GluKindOf(std::string_view name) {
   if (name == "swiglu_oai") return ir::GluKind::kSwiGluOai;
@@ -707,7 +711,8 @@ Dims DimsOf(const Instance& in) {
           .gate_softcap = F32(p.Real("gate_softcap")),
           .up_softcap = F32(p.Real("up_softcap")),
           .n_group = static_cast<std::uint8_t>(p.Int("n_group")),
-          .topk_group = static_cast<std::uint8_t>(p.Int("topk_group"))};
+          .topk_group = static_cast<std::uint8_t>(p.Int("topk_group")),
+          .residual_scale = F32(p.Real("residual_scale"))};
 }
 
 std::string_view HashInput(const Instance& in) {
@@ -1021,7 +1026,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       out = b.Add(reduced, shared);
     }
     if (d.pre && !d.normed) {
-      out = b.Add(out, x);
+      out = b.Add(d.residual_scale == 1.0F ? out : b.Scale(out, d.residual_scale), x);
     }
     return FragmentOut{.stream = out};
   }
@@ -1070,7 +1075,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   }
   const ir::TensorId sum =
       b.Add(shared, fuse_parallel_post_norm ? norm(reduced, kRoutedPostNorm) : routed_out);
-  return FragmentOut{.stream = b.Add(norm(sum, kPostNorm), x)};
+  const ir::TensorId post = norm(sum, kPostNorm);
+  return FragmentOut{
+      .stream = b.Add(d.residual_scale == 1.0F ? post : b.Scale(post, d.residual_scale), x)};
 }
 
 std::expected<void, std::string> Reference(RefIO& io) {
@@ -1245,7 +1252,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
       for (std::size_t i = 0; i < out.size(); ++i) out[i] += shared[i];
     }
     if (d.pre && !d.normed) {
-      for (std::size_t i = 0; i < out.size(); ++i) out[i] += io.stream[i];
+      const auto res_scale = static_cast<double>(d.residual_scale);
+      for (std::size_t i = 0; i < out.size(); ++i) out[i] = (out[i] * res_scale) + io.stream[i];
     }
     io.stream = std::move(out);
     return {};
@@ -1254,7 +1262,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
   std::vector<double> sum(shared.size());
   for (std::size_t i = 0; i < sum.size(); ++i) sum[i] = shared[i] + reduced[i];
   const std::vector<double> out = normed(sum, kPostNorm);
-  for (std::size_t i = 0; i < out.size(); ++i) io.stream[i] += out[i];
+  const auto res_scale = static_cast<double>(d.residual_scale);
+  for (std::size_t i = 0; i < out.size(); ++i) io.stream[i] += out[i] * res_scale;
   return {};
 }
 

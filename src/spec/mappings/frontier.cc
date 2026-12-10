@@ -1358,6 +1358,122 @@ constexpr std::array kMuseGlimmerDialects{
     MuseGlimmerDialect("exl3", "muse_glimmer"),
 };
 
+// ============================================================================
+// 5. MiniCPM5-MoE (MiniCPM5-15B-A2.5B)
+// ============================================================================
+// GGUF architecture `minicpm5_moe` (llama.cpp minicpm5-moe.cpp):
+// - LLAMA_ROPE_TYPE_NEOX ("neox")
+// - GQA with pre-o_proj sigmoid output gate (`blk.{layer}.attn_gate.weight`,
+//   shape [width, heads * head_dim] -> `attention.dense` `separate_output_gate`)
+// - `leading_dense_block_count` dense SwiGLU layers followed by sparse MoE
+//   layers (160 routed experts, top-16, sigmoid routing with `exp_probs_b.bias`,
+//   normalized & scaled by `expert_weights_scale`, plus 1 shared expert).
+
+constexpr std::array kMiniCpm5MoeSlots = {
+    SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.token"},
+    SlotRule{.slot = "attention", .site = Site::kLayer, .kind = "attention.dense"},
+    SlotRule{.slot = "ffn_dense",
+             .site = Site::kLayer,
+             .kind = "ffn.glu",
+             .count_key = "leading_dense_block_count"},
+    SlotRule{.slot = "moe",
+             .site = Site::kLayer,
+             .kind = "ffn.moe",
+             .count_key = "leading_dense_block_count",
+             .count_above = true},
+    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
+    SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
+};
+
+constexpr std::array kMiniCpm5MoeTensors = {
+    TensorRule{.pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table"},
+    TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm"},
+    TensorRule{.pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q"},
+    TensorRule{.pattern = names::kAttnK.gguf, .slot = "attention", .role = "k"},
+    TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v"},
+    TensorRule{.pattern = "blk.{layer}.attn_gate.weight", .slot = "attention", .role = "gate"},
+    TensorRule{.pattern = names::kAttnOutput.gguf, .slot = "attention", .role = "output"},
+    TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "ffn_dense", .role = "norm"},
+    TensorRule{.pattern = names::kFfnGate.gguf, .slot = "ffn_dense", .role = "gate"},
+    TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn_dense", .role = "up"},
+    TensorRule{.pattern = names::kFfnDown.gguf, .slot = "ffn_dense", .role = "down"},
+    TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "moe", .role = "norm"},
+    TensorRule{.pattern = names::kFfnGateInp.gguf, .slot = "moe", .role = "router"},
+    TensorRule{.pattern = "blk.{layer}.exp_probs_b.bias", .slot = "moe", .role = "router_bias"},
+    TensorRule{.pattern = names::kFfnGateExps.gguf,
+               .slot = "moe",
+               .role = "gate_experts",
+               .experts = true},
+    TensorRule{
+        .pattern = names::kFfnUpExps.gguf, .slot = "moe", .role = "up_experts", .experts = true},
+    TensorRule{.pattern = names::kFfnDownExps.gguf,
+               .slot = "moe",
+               .role = "down_experts",
+               .experts = true},
+    TensorRule{.pattern = names::kFfnGateShexp.gguf, .slot = "moe", .role = "gate"},
+    TensorRule{.pattern = names::kFfnUpShexp.gguf, .slot = "moe", .role = "up"},
+    TensorRule{.pattern = names::kFfnDownShexp.gguf, .slot = "moe", .role = "down"},
+    TensorRule{.pattern = names::kOutputNorm.gguf, .slot = "final_norm", .role = "weight"},
+    TensorRule{.pattern = names::kOutput.gguf,
+               .slot = "output",
+               .role = "weight",
+               .fallback = names::kTokenEmbd.gguf},
+};
+
+constexpr std::array kMiniCpm5MoeParams = {
+    FromKey(kStageSlot, "context", "context_length", kInt),
+    FromKey(kStreamSlot, "width", "embedding_length", kInt),
+    Name("attention", "placement", "pre"),
+    FromKey("attention", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    FromKey("attention", "heads", "attention.head_count", kInt),
+    FromKey("attention", "kv_heads", "attention.head_count_kv", kInt),
+    FromOrRatio("attention", "key_dim", "attention.key_length", "embedding_length",
+                "attention.head_count", kInt),
+    FromKey("attention", "value_dim", "attention.value_length", kInt),
+    FromOrRatio("attention", "value_dim", "attention.key_length", "embedding_length",
+                "attention.head_count", kInt),
+    FromOrRatio("attention", "scale", "attention.key_length", "embedding_length",
+                "attention.head_count", kReal, Transform::kRsqrt),
+    Int("attention", "window", 0),
+    Name("attention", "rotation", "neox"),
+    FromKey("attention", "rope_dims", "rope.dimension_count", kInt),
+    FromOrRatio("attention", "rope_dims", "attention.key_length", "embedding_length",
+                "attention.head_count", kInt),
+    FromKey("attention", "rope_base", "rope.freq_base", kReal),
+    Real("attention", "rope_base", 10000.0),
+    Real("attention", "rope_scale", 1.0),
+    Flag("attention", "separate_output_gate", true),
+    Flag("attention", "scale_scores", true),
+    Flag("attention", "explicit_scores", false),
+    Name("ffn_dense", "placement", "pre"),
+    FromKey("ffn_dense", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    Name("ffn_dense", "activation", "silu"),
+    FromKey("ffn_dense", "hidden", "feed_forward_length", kInt),
+    Name("moe", "placement", "pre"),
+    FromKey("moe", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    Name("moe", "activation", "silu"),
+    FromKey("moe", "hidden", "expert_feed_forward_length", kInt),
+    FromKey("moe", "experts", "expert_count", kInt),
+    FromKey("moe", "used", "expert_used_count", kInt),
+    FromKey("moe", "expert_hidden", "expert_feed_forward_length", kInt),
+    Name("moe", "router", "sigmoid_topk"),
+    Flag("moe", "router_bias", true),
+    Flag("moe", "router_f32", true),
+    FromKey("moe", "normalize", "expert_weights_norm", kBool, Transform::kNone, {}, true),
+    Flag("moe", "normalize", true),
+    FromKey("moe", "route_scale", "expert_weights_scale", kReal, Transform::kNone, {}, true),
+    Real("moe", "route_scale", 1.0),
+    Name("moe", "router_input", "stream"),
+    FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    RequireInt("expert_gating_func", 2, true),
+    RequireInt("expert_shared_count", 1, true),
+};
+
+constexpr std::array kMiniCpm5MoeDialects{
+    SourceDialect{
+        .architecture = "minicpm5_moe", .container = "gguf", .auxiliary = kGgufAuxiliary},
+};
+
 }  // namespace
 
 const Mapping& GptOssMapping() {
@@ -1460,6 +1576,24 @@ const Mapping& MuseGlimmerMapping() {
       .extended_components = true,
       .ignored_tensor_prefixes = kMuseGlimmerIgnoredPrefixes,
       .dialects = kMuseGlimmerDialects,
+  };
+  return mapping;
+}
+
+const Mapping& MiniCpm5MoeMapping() {
+  static const Mapping mapping{
+      .architecture = "minicpm5_moe",
+      .version = 1,
+      .pipeline = PipelineKind::kLlm,
+      .layer_count_key = "block_count",
+      .layer_types = "g",
+      .slots = kMiniCpm5MoeSlots,
+      .tensors = kMiniCpm5MoeTensors,
+      .params = kMiniCpm5MoeParams,
+      .policies = kDensePolicies,
+      .containers = kGgufContainers,
+      .extended_components = true,
+      .dialects = kMiniCpm5MoeDialects,
   };
   return mapping;
 }

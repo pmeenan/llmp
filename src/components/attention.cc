@@ -367,6 +367,14 @@ constexpr auto kParams = WithCommon(std::array{
     // Causal attention within a block drafter's own rows while still attending
     // its injected context KV ring (RadixArk Qwen4 DFlash2: is_causal=true).
     Flag("injected_causal"),
+    // Scales the attention output before the residual add (uP / Granite
+    // residual_scale); 1.0 is a no-op (no node emitted).
+    ParamSpec{.name = "residual_scale",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1e6,
+              .fallback = 1.0},
 });
 
 constexpr auto kBorrowedParams = WithCommon(std::array{
@@ -515,7 +523,7 @@ struct Dims {
   bool q_scale = false, kv_input_norms = false, normed = false, kv_streams = false,
        kv_conv_dynamic = false, kv_conv_residual = false, relative_bias = false, row_sinks = false;
   float q_clip = 0.0F, k_clip = 0.0F, log_floor = 0.0F, log_alpha = 0.0F, kv_conv_scale = 0.0F,
-        rel_clip = 0.0F;
+        rel_clip = 0.0F, residual_scale = 1.0F;
   std::uint32_t kv_conv = 0, rel_dim = 0, rel_extent = 0, ctx_taps = 0;
   [[nodiscard]] bool log_scaling() const { return log_floor > 0.0F; }
   // A block-quantized cache of 16 levels (Q4_0) stores Hadamard-rotated keys
@@ -643,6 +651,7 @@ Dims DimsOf(const Instance& in) {
           .log_alpha = dense ? F32(p.Real("log_scaling_alpha")) : 0.0F,
           .kv_conv_scale = dense ? F32(p.Real("kv_conv_scale")) : 1.0F,
           .rel_clip = dense ? F32(p.Real("rel_clip")) : 0.0F,
+          .residual_scale = dense ? F32(p.Real("residual_scale")) : 1.0F,
           .kv_conv = dense ? static_cast<std::uint32_t>(p.Int("kv_conv")) : 0U,
           .rel_dim = dense ? static_cast<std::uint32_t>(p.Int("rel_dim")) : 0U,
           .rel_extent = dense ? static_cast<std::uint32_t>(p.Int("rel_extent")) : 0U,
@@ -1454,10 +1463,13 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     ir::TensorId projected = Linear(b, w(kOutput), att_rows, d.width);
     if (d.output_bias) projected = b.Add(projected, w(kOutputBias));
     if (d.bare) return FragmentOut{.stream = projected};
-    if (!d.sandwich) return FragmentOut{.stream = b.Add(projected, x)};
+    const auto scale_res = [&](ir::TensorId t) {
+      return d.residual_scale == 1.0F ? t : b.Scale(t, d.residual_scale);
+    };
+    if (!d.sandwich) return FragmentOut{.stream = b.Add(scale_res(projected), x)};
     const ir::TensorId pw = w(kPostNorm);
     const ir::TensorId normed = b.Mul(b.RmsNorm(projected, d.post_eps), pw);
-    return FragmentOut{.stream = b.Add(normed, x)};
+    return FragmentOut{.stream = b.Add(scale_res(normed), x)};
   }
   // hidden_norm concatenates the normed token embedding with the normed
   // hidden state (EAGLE-3's first layer): without a token embedding wired to
@@ -2035,16 +2047,19 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     return f.narrow ? b.GetRows(t, f.step.OutputRows()) : t;
   };
   projected = narrowed(projected);
+  const auto scale_res = [&](ir::TensorId t) {
+    return d.residual_scale == 1.0F ? t : b.Scale(t, d.residual_scale);
+  };
   if (d.parallel) {
-    return FragmentOut{.stream = b.Add(projected, narrowed(x)),
+    return FragmentOut{.stream = b.Add(scale_res(projected), narrowed(x)),
                        .carry = f.carry_needed ? narrowed(normalized) : ir::TensorId{}};
   }
   if (d.normed) return FragmentOut{.stream = projected};
-  if (!d.sandwich) return FragmentOut{.stream = b.Add(projected, narrowed(x))};
+  if (!d.sandwich) return FragmentOut{.stream = b.Add(scale_res(projected), narrowed(x))};
   const ir::TensorId post_norm =
       d.layer_norm ? b.LayerNorm(projected, d.post_eps) : b.RmsNorm(projected, d.post_eps);
   const ir::TensorId normed = b.Mul(post_norm, w(kPostNorm));
-  return FragmentOut{.stream = b.Add(normed, narrowed(x))};
+  return FragmentOut{.stream = b.Add(scale_res(normed), narrowed(x))};
 }
 
 // A verify's kept rows into the K and V convolutions' histories (conv.short's
@@ -2561,7 +2576,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
     }
     if (d.sandwich)
       (d.layer_norm ? LayerRows : RmsRows)(projected, width, d.post_eps, weight(kPostNorm));
-    for (std::size_t i = 0; i < projected.size(); ++i) io.stream[i] += projected[i];
+    const auto res_scale = static_cast<double>(d.residual_scale);
+    for (std::size_t i = 0; i < projected.size(); ++i) io.stream[i] += projected[i] * res_scale;
     return {};
   }
   const auto apply_temp_tuning_row = [&](std::uint64_t r, std::int64_t pos) {
@@ -2773,7 +2789,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
   }
   if (d.sandwich)
     (d.layer_norm ? LayerRows : RmsRows)(projected, width, d.post_eps, weight(kPostNorm));
-  for (std::size_t i = 0; i < projected.size(); ++i) io.stream[i] += projected[i];
+  const auto res_scale = static_cast<double>(d.residual_scale);
+  for (std::size_t i = 0; i < projected.size(); ++i) io.stream[i] += projected[i] * res_scale;
   return {};
 }
 

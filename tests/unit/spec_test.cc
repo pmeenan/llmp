@@ -4879,5 +4879,207 @@ TEST(SpecTest, TapPointLayerMixedValidationAndRoundTrip) {
   EXPECT_FALSE(Validate(one_stream));
 }
 
+TEST(SpecTest, GraniteMiniCpm5MappingsSynthesizeAndValidate) {
+  const auto add_tensor = [](spec::Source& source, std::string name,
+                             std::initializer_list<std::uint64_t> dims, bool experts = false) {
+    source.tensors.push_back(SourceTensor{.name = std::move(name),
+                                          .format = ir::Dense(format::Encoding::kF32,
+                                                              ir::ShapeOf(dims)),
+                                          .experts = experts});
+  };
+
+  // 1. GraniteMapping (ibm-granite/granite-4.2-8b-GGUF + non-unit uP scales)
+  {
+    ASSERT_TRUE(ValidateMapping(mappings::GraniteMapping()).has_value());
+    EXPECT_EQ(FindMapping("granite", "gguf"), &mappings::GraniteMapping());
+
+    spec::Source source{.architecture = "granite", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {64, 256});
+    add_tensor(source, "blk.0.attn_norm.weight", {64});
+    add_tensor(source, "blk.0.attn_q.weight", {64, 64});
+    add_tensor(source, "blk.0.attn_k.weight", {64, 16});
+    add_tensor(source, "blk.0.attn_v.weight", {64, 16});
+    add_tensor(source, "blk.0.attn_output.weight", {64, 64});
+    add_tensor(source, "blk.0.ffn_norm.weight", {64});
+    add_tensor(source, "blk.0.ffn_gate.weight", {64, 128});
+    add_tensor(source, "blk.0.ffn_up.weight", {64, 128});
+    add_tensor(source, "blk.0.ffn_down.weight", {128, 64});
+    add_tensor(source, "output_norm.weight", {64});
+    add_tensor(source, "output.weight", {64, 256});
+
+    // Non-unit uP scales verify embedding_scale, residual_scale, attention.scale,
+    // and reciprocal logit_scale (logits = logits / logit_scale).
+    const std::vector<SourceValue> values{
+        {.key = "granite.context_length", .value = std::int64_t{131072}},
+        {.key = "granite.embedding_length", .value = std::int64_t{64}},
+        {.key = "granite.block_count", .value = std::int64_t{1}},
+        {.key = "granite.feed_forward_length", .value = std::int64_t{128}},
+        {.key = "granite.attention.head_count", .value = std::int64_t{8}},
+        {.key = "granite.attention.head_count_kv", .value = std::int64_t{2}},
+        {.key = "granite.rope.dimension_count", .value = std::int64_t{8}},
+        {.key = "granite.rope.freq_base", .value = 10000000.0},
+        {.key = "granite.attention.layer_norm_rms_epsilon", .value = 1e-5},
+        {.key = "granite.attention.scale", .value = 0.0078125},
+        {.key = "granite.embedding_scale", .value = 12.0},
+        {.key = "granite.residual_scale", .value = 0.22},
+        {.key = "granite.logit_scale", .value = 16.0},
+    };
+
+    const auto spec = Synthesize(mappings::GraniteMapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    const ComponentRef& emb = *spec->stages[0].embedding;
+    const ComponentRef& attn = spec->stages[0].layers[0].components[0];
+    const ComponentRef& ffn = spec->stages[0].layers[0].components[1];
+    const ComponentRef& output = *spec->stages[0].heads.output;
+
+    EXPECT_DOUBLE_EQ(std::get<double>(emb.Find("scale")->value), 12.0);
+    EXPECT_DOUBLE_EQ(std::get<double>(attn.Find("scale")->value), 0.0078125);
+    EXPECT_DOUBLE_EQ(std::get<double>(attn.Find("residual_scale")->value), 0.22);
+    EXPECT_EQ(std::get<std::string>(attn.Find("rotation")->value), "normal");
+    EXPECT_DOUBLE_EQ(std::get<double>(ffn.Find("residual_scale")->value), 0.22);
+    // granite.cpp: cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_logit_scale).
+    EXPECT_DOUBLE_EQ(std::get<double>(output.Find("scale")->value), 1.0 / 16.0);
+
+    const auto layout = components::StageLayout(*spec, 0, 131072, 64);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const components::Bindings bindings{.tensors = source.tensors, .state = &*layout};
+    const planner::StepShape shape{
+        .segments = {
+            planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
+    auto step = components::BuildStep(*spec, 0, shape, bindings);
+    ASSERT_TRUE(step.has_value()) << step.error();
+  }
+
+  // 2. MiniCPM5-2B GGUF (general.architecture = "llama", handled by LlamaMapping)
+  {
+    spec::Source source{.architecture = "llama", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {64, 256});
+    add_tensor(source, "blk.0.attn_norm.weight", {64});
+    add_tensor(source, "blk.0.attn_q.weight", {64, 64});
+    add_tensor(source, "blk.0.attn_k.weight", {64, 8});
+    add_tensor(source, "blk.0.attn_v.weight", {64, 8});
+    add_tensor(source, "blk.0.attn_output.weight", {64, 64});
+    add_tensor(source, "blk.0.ffn_norm.weight", {64});
+    add_tensor(source, "blk.0.ffn_gate.weight", {64, 192});
+    add_tensor(source, "blk.0.ffn_up.weight", {64, 192});
+    add_tensor(source, "blk.0.ffn_down.weight", {192, 64});
+    add_tensor(source, "output_norm.weight", {64});
+    add_tensor(source, "output.weight", {64, 256});
+
+    const std::vector<SourceValue> values{
+        {.key = "llama.context_length", .value = std::int64_t{131072}},
+        {.key = "llama.embedding_length", .value = std::int64_t{64}},
+        {.key = "llama.block_count", .value = std::int64_t{1}},
+        {.key = "llama.feed_forward_length", .value = std::int64_t{192}},
+        {.key = "llama.attention.head_count", .value = std::int64_t{16}},
+        {.key = "llama.attention.head_count_kv", .value = std::int64_t{2}},
+        {.key = "llama.attention.key_length", .value = std::int64_t{4}},
+        {.key = "llama.attention.value_length", .value = std::int64_t{4}},
+        {.key = "llama.rope.dimension_count", .value = std::int64_t{4}},
+        {.key = "llama.rope.freq_base", .value = 5000000.0},
+        {.key = "llama.attention.layer_norm_rms_epsilon", .value = 1e-6},
+    };
+
+    const auto spec = Synthesize(mappings::LlamaMapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    const ComponentRef& attn = spec->stages[0].layers[0].components[0];
+    EXPECT_EQ(std::get<std::string>(attn.Find("rotation")->value), "normal");
+    EXPECT_EQ(std::get<std::int64_t>(attn.Find("heads")->value), 16);
+    EXPECT_EQ(std::get<std::int64_t>(attn.Find("kv_heads")->value), 2);
+  }
+
+  // 3. MiniCpm5MoeMapping (openbmb/MiniCPM5-15B-A2.5B-GGUF)
+  {
+    ASSERT_TRUE(ValidateMapping(mappings::MiniCpm5MoeMapping()).has_value());
+    EXPECT_EQ(FindMapping("minicpm5_moe", "gguf"), &mappings::MiniCpm5MoeMapping());
+
+    spec::Source source{.architecture = "minicpm5_moe", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {64, 256});
+    // Layer 0: leading dense block with separate_output_gate (attn_gate)
+    add_tensor(source, "blk.0.attn_norm.weight", {64});
+    add_tensor(source, "blk.0.attn_q.weight", {64, 128});
+    add_tensor(source, "blk.0.attn_k.weight", {64, 8});
+    add_tensor(source, "blk.0.attn_v.weight", {64, 8});
+    add_tensor(source, "blk.0.attn_gate.weight", {64, 128});
+    add_tensor(source, "blk.0.attn_output.weight", {128, 64});
+    add_tensor(source, "blk.0.ffn_norm.weight", {64});
+    add_tensor(source, "blk.0.ffn_gate.weight", {64, 256});
+    add_tensor(source, "blk.0.ffn_up.weight", {64, 256});
+    add_tensor(source, "blk.0.ffn_down.weight", {256, 64});
+    // Layer 1: MoE block (160 experts, top-16, sigmoid + exp_probs_b.bias + 1 shared expert)
+    add_tensor(source, "blk.1.attn_norm.weight", {64});
+    add_tensor(source, "blk.1.attn_q.weight", {64, 128});
+    add_tensor(source, "blk.1.attn_k.weight", {64, 8});
+    add_tensor(source, "blk.1.attn_v.weight", {64, 8});
+    add_tensor(source, "blk.1.attn_gate.weight", {64, 128});
+    add_tensor(source, "blk.1.attn_output.weight", {128, 64});
+    add_tensor(source, "blk.1.ffn_norm.weight", {64});
+    add_tensor(source, "blk.1.ffn_gate_inp.weight", {64, 160});
+    add_tensor(source, "blk.1.exp_probs_b.bias", {160});
+    add_tensor(source, "blk.1.ffn_gate_exps.weight", {64, 32, 160}, true);
+    add_tensor(source, "blk.1.ffn_up_exps.weight", {64, 32, 160}, true);
+    add_tensor(source, "blk.1.ffn_down_exps.weight", {32, 64, 160}, true);
+    add_tensor(source, "blk.1.ffn_gate_shexp.weight", {64, 32});
+    add_tensor(source, "blk.1.ffn_up_shexp.weight", {64, 32});
+    add_tensor(source, "blk.1.ffn_down_shexp.weight", {32, 64});
+    add_tensor(source, "output_norm.weight", {64});
+    add_tensor(source, "output.weight", {64, 256});
+
+    const std::vector<SourceValue> values{
+        {.key = "minicpm5_moe.context_length", .value = std::int64_t{524288}},
+        {.key = "minicpm5_moe.embedding_length", .value = std::int64_t{64}},
+        {.key = "minicpm5_moe.block_count", .value = std::int64_t{2}},
+        {.key = "minicpm5_moe.leading_dense_block_count", .value = std::int64_t{1}},
+        {.key = "minicpm5_moe.feed_forward_length", .value = std::int64_t{256}},
+        {.key = "minicpm5_moe.expert_feed_forward_length", .value = std::int64_t{32}},
+        {.key = "minicpm5_moe.expert_count", .value = std::int64_t{160}},
+        {.key = "minicpm5_moe.expert_used_count", .value = std::int64_t{16}},
+        {.key = "minicpm5_moe.expert_shared_count", .value = std::int64_t{1}},
+        {.key = "minicpm5_moe.expert_weights_norm", .value = true},
+        {.key = "minicpm5_moe.expert_weights_scale", .value = 3.66},
+        {.key = "minicpm5_moe.expert_gating_func", .value = std::int64_t{2}},
+        {.key = "minicpm5_moe.attention.head_count", .value = std::int64_t{32}},
+        {.key = "minicpm5_moe.attention.head_count_kv", .value = std::int64_t{2}},
+        {.key = "minicpm5_moe.attention.key_length", .value = std::int64_t{4}},
+        {.key = "minicpm5_moe.attention.value_length", .value = std::int64_t{4}},
+        {.key = "minicpm5_moe.rope.dimension_count", .value = std::int64_t{4}},
+        {.key = "minicpm5_moe.rope.freq_base", .value = 5000000.0},
+        {.key = "minicpm5_moe.attention.layer_norm_rms_epsilon", .value = 1e-6},
+    };
+
+    const auto spec = Synthesize(mappings::MiniCpm5MoeMapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    ASSERT_EQ(spec->stages[0].layers.size(), 2U);
+
+    const ComponentRef& attn0 = spec->stages[0].layers[0].components[0];
+    const ComponentRef& ffn0 = spec->stages[0].layers[0].components[1];
+    EXPECT_EQ(attn0.kind, "attention.dense");
+    EXPECT_TRUE(std::get<bool>(attn0.Find("separate_output_gate")->value));
+    EXPECT_EQ(std::get<std::string>(attn0.Find("rotation")->value), "neox");
+    EXPECT_EQ(ffn0.kind, "ffn.glu");
+    EXPECT_EQ(std::get<std::int64_t>(ffn0.Find("hidden")->value), 256);
+
+    const ComponentRef& moe1 = spec->stages[0].layers[1].components[1];
+    EXPECT_EQ(moe1.kind, "ffn.moe");
+    EXPECT_EQ(std::get<std::int64_t>(moe1.Find("experts")->value), 160);
+    EXPECT_EQ(std::get<std::int64_t>(moe1.Find("used")->value), 16);
+    EXPECT_EQ(std::get<std::int64_t>(moe1.Find("expert_hidden")->value), 32);
+    EXPECT_EQ(std::get<std::int64_t>(moe1.Find("hidden")->value), 32);
+    EXPECT_EQ(std::get<std::string>(moe1.Find("router")->value), "sigmoid_topk");
+    EXPECT_TRUE(std::get<bool>(moe1.Find("router_bias")->value));
+    EXPECT_TRUE(std::get<bool>(moe1.Find("normalize")->value));
+    EXPECT_DOUBLE_EQ(std::get<double>(moe1.Find("route_scale")->value), 3.66);
+
+    const auto layout = components::StageLayout(*spec, 0, 524288, 64);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const components::Bindings bindings{.tensors = source.tensors, .state = &*layout};
+    const planner::StepShape shape{
+        .segments = {
+            planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
+    auto step = components::BuildStep(*spec, 0, shape, bindings);
+    ASSERT_TRUE(step.has_value()) << step.error();
+  }
+}
+
 }  // namespace
 }  // namespace llmp::spec

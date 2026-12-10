@@ -72,6 +72,14 @@ constexpr std::array kParams{
               .least = 0,
               .most = 65536,
               .fallback = 0},
+    // Scales the FFN output before the residual add (uP / Granite
+    // residual_scale); 1.0 is a no-op (no node emitted).
+    ParamSpec{.name = "residual_scale",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1e6,
+              .fallback = 1.0},
 };
 
 enum : std::uint16_t { kNorm, kGate, kUp, kDown, kPostNorm, kConvBase, kConvProj };
@@ -238,12 +246,16 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         EmitDynamicConvSide(b, f.step.segments(), conv, down, conv_coefficients, w(kConvBase), 1);
   }
   if (Bare(f.instance)) return FragmentOut{.stream = down};
-  if (parallel) return FragmentOut{.stream = b.Add(down, x)};
-  if (!Sandwich(f.instance)) return FragmentOut{.stream = b.Add(down, x)};
+  const float residual_scale = F32(f.instance.params.Real("residual_scale"));
+  const auto scale_res = [&](ir::TensorId t) {
+    return residual_scale == 1.0F ? t : b.Scale(t, residual_scale);
+  };
+  if (parallel) return FragmentOut{.stream = b.Add(scale_res(down), x)};
+  if (!Sandwich(f.instance)) return FragmentOut{.stream = b.Add(scale_res(down), x)};
   const float post_eps = PostEps(f.instance);
   const ir::TensorId normed_down =
       layer_norm ? b.LayerNorm(down, post_eps) : b.RmsNorm(down, post_eps);
-  return FragmentOut{.stream = b.Add(b.Mul(normed_down, w(kPostNorm)), x)};
+  return FragmentOut{.stream = b.Add(scale_res(b.Mul(normed_down, w(kPostNorm))), x)};
 }
 
 std::expected<void, std::string> Reference(RefIO& io) {
@@ -342,8 +354,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
     io.stream = std::move(down);
     return {};
   }
+  const auto residual_scale = static_cast<double>(F32(in.params.Real("residual_scale")));
   if (parallel) {
-    for (std::size_t i = 0; i < down.size(); ++i) io.stream[i] += down[i];
+    for (std::size_t i = 0; i < down.size(); ++i) io.stream[i] += down[i] * residual_scale;
     return {};
   }
   if (Sandwich(in)) {
@@ -353,7 +366,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
       RmsRows(down, width, PostEps(in), weight(kPostNorm));
     }
   }
-  for (std::size_t i = 0; i < down.size(); ++i) io.stream[i] += down[i];
+  for (std::size_t i = 0; i < down.size(); ++i) io.stream[i] += down[i] * residual_scale;
   return {};
 }
 

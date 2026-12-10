@@ -613,6 +613,76 @@ constexpr Mapping kCohere2Mapping{
     .containers = kGgufOnlyContainers,
     .dialects = kCohere2Dialects,
 };
+
+// IBM Granite dense decoder (granite.cpp: LLAMA_ROPE_TYPE_NORM, embedding
+// multiplier, explicit attention scale override, uP residual_scale before
+// residual adds, and logits divided by granite.logit_scale).
+constexpr std::array kGraniteParams{
+    FromKey(kStageSlot, "context", "context_length", kInt),
+    FromKey(kStreamSlot, "width", "embedding_length", kInt),
+    FromKey("embedding", "scale", "embedding_scale", kReal, Transform::kNone, {}, true),
+    Real("embedding", "scale", 1.0),
+    Name("attention", "placement", "pre"),
+    FromKey("attention", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    FromKey("attention", "heads", "attention.head_count", kInt),
+    FromKey("attention", "kv_heads", "attention.head_count_kv", kInt),
+    FromOrRatio("attention", "key_dim", "attention.key_length", "embedding_length",
+                "attention.head_count", kInt),
+    FromKey("attention", "value_dim", "attention.value_length", kInt),
+    FromOrRatio("attention", "value_dim", "attention.key_length", "embedding_length",
+                "attention.head_count", kInt),
+    FromKey("attention", "scale", "attention.scale", kReal, Transform::kNone, {}, true),
+    FromOrRatio("attention", "scale", "attention.key_length", "embedding_length",
+                "attention.head_count", kReal, Transform::kRsqrt),
+    FromKey("attention", "residual_scale", "residual_scale", kReal, Transform::kNone, {}, true),
+    Real("attention", "residual_scale", 1.0),
+    FromKey("attention", "window", "attention.sliding_window", kInt),
+    Int("attention", "window", 0),
+    Name("attention", "rotation", "normal"),
+    FromKey("attention", "rope_dims", "rope.dimension_count", kInt),
+    FromOrRatio("attention", "rope_dims", "attention.key_length", "embedding_length",
+                "attention.head_count", kInt),
+    FromKey("attention", "rope_base", "rope.freq_base", kReal),
+    Real("attention", "rope_base", 10000.0),
+    FromTensor("attention", "rope_freqs", names::kRopeFreqs.gguf),
+    Flag("attention", "scale_scores", true),
+    Flag("attention", "explicit_scores", false),
+    LLMP_DENSE_DECODER_ROPE_SCALING_PARAMS,
+    LLMP_DENSE_DECODER_OPTIONAL_QKV_BIAS,
+    Name("ffn", "placement", "pre"),
+    FromKey("ffn", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    Name("ffn", "activation", "silu"),
+    FromKey("ffn", "hidden", "feed_forward_length", kInt),
+    FromKey("ffn", "residual_scale", "residual_scale", kReal, Transform::kNone, {}, true),
+    Real("ffn", "residual_scale", 1.0),
+    FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    FromKey("output", "scale", "logit_scale", kReal, Transform::kReciprocal, {}, true),
+    Real("output", "scale", 1.0),
+};
+
+constexpr std::array kGraniteAuxiliary{
+    kGgufAuxiliary[0], kGgufAuxiliary[1], kGgufAuxiliary[2],
+    AuxiliaryNamespace{"granite.vocab_size", "the vocabulary the token table states",
+                       names::kTokenEmbd.gguf, 1}};
+
+constexpr std::array kGraniteDialects{
+    SourceDialect{.architecture = "granite", .container = "gguf", .auxiliary = kGraniteAuxiliary},
+};
+
+constexpr Mapping kGraniteMapping{
+    .architecture = "granite",
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .layer_count_key = "block_count",
+    .layer_types = "g",
+    .slots = kSlots,
+    .tensors = kDenseGgufTensors,
+    .params = kGraniteParams,
+    .policies = kDensePolicies,
+    .serving = &kDenseServing,
+    .containers = kGgufOnlyContainers,
+    .dialects = kGraniteDialects,
+};
 }  // namespace
 
 const Mapping& Qwen2Mapping() { return kQwen2Mapping; }
@@ -621,4 +691,5 @@ const Mapping& MistralMapping() { return kMistralMapping; }
 const Mapping& Phi3Mapping() { return kPhi3Mapping; }
 const Mapping& CommandRMapping() { return kCommandRMapping; }
 const Mapping& Cohere2Mapping() { return kCohere2Mapping; }
+const Mapping& GraniteMapping() { return kGraniteMapping; }
 }  // namespace llmp::spec::mappings

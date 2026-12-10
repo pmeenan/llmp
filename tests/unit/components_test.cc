@@ -6970,5 +6970,110 @@ TEST(ComponentsTest, DsparkMarkovMatchesReferenceAtSingleAndMultiSlot) {
   }
 }
 
+// uP residual_scale in attention.dense, ffn.glu, and ffn.moe: default 1.0 emits
+// zero extra kScale nodes; non-unit scale (e.g. 0.22) emits a kScale before the
+// residual add and matches the reference implementation.
+TEST(ComponentsTest, ResidualScaleMatchesReferenceAndIsNoOpAtOne) {
+  const std::vector<Step> rows{
+      {.shape = {.segments = {Seg(0, 3, 0, 256, 1), Seg(1, 2, 7, 256, 2)}},
+       .tokens = {4, 0, 19, 7, 3}},
+  };
+
+  // 1. attention.dense
+  {
+    const ComponentRef attn_default = Attention(0, 0.0, false, "normal", "pre");
+    ComponentRef attn_one = attn_default;
+    attn_one.params.push_back(P("residual_scale", R(1.0)));
+    ComponentRef attn_scaled = attn_default;
+    attn_scaled.params.push_back(P("residual_scale", R(0.22)));
+
+    auto in_default = MakeInstance(attn_default, kFacts, Site::kLayer, 0, 1);
+    auto in_one = MakeInstance(attn_one, kFacts, Site::kLayer, 0, 1);
+    auto in_scaled = MakeInstance(attn_scaled, kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in_default.has_value()) << in_default.error();
+    ASSERT_TRUE(in_one.has_value()) << in_one.error();
+    ASSERT_TRUE(in_scaled.has_value()) << in_scaled.error();
+
+    const std::array<std::uint64_t, 2> cells{32, 32};
+    const auto formats = AttentionFormats(Encoding::kF32);
+    auto g_default = BuildComponent(*in_default, AttentionSteps(32)[0].shape, formats, cells);
+    auto g_one = BuildComponent(*in_one, AttentionSteps(32)[0].shape, formats, cells);
+    auto g_scaled = BuildComponent(*in_scaled, AttentionSteps(32)[0].shape, formats, cells);
+    ASSERT_TRUE(g_default.has_value()) << g_default.error();
+    ASSERT_TRUE(g_one.has_value()) << g_one.error();
+    ASSERT_TRUE(g_scaled.has_value()) << g_scaled.error();
+    EXPECT_EQ(CountIn(g_one->step.graph, ir::Op::kScale),
+              CountIn(g_default->step.graph, ir::Op::kScale));
+    EXPECT_EQ(CountIn(g_scaled->step.graph, ir::Op::kScale),
+              CountIn(g_default->step.graph, ir::Op::kScale) + 1U);
+
+    Compare(*in_scaled, formats, cells, AttentionSteps(32), kOutputTolerance, kF16StateTolerance);
+  }
+
+  // 2. ffn.glu
+  {
+    const ComponentRef ffn_default =
+        C("ffn.glu", {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("silu")),
+                      P("hidden", I(96))});
+    ComponentRef ffn_one = ffn_default;
+    ffn_one.params.push_back(P("residual_scale", R(1.0)));
+    ComponentRef ffn_scaled = ffn_default;
+    ffn_scaled.params.push_back(P("residual_scale", R(0.22)));
+
+    auto in_default = MakeInstance(ffn_default, kFacts, Site::kLayer, 0, 2);
+    auto in_one = MakeInstance(ffn_one, kFacts, Site::kLayer, 0, 2);
+    auto in_scaled = MakeInstance(ffn_scaled, kFacts, Site::kLayer, 0, 2);
+    ASSERT_TRUE(in_default.has_value()) << in_default.error();
+    ASSERT_TRUE(in_one.has_value()) << in_one.error();
+    ASSERT_TRUE(in_scaled.has_value()) << in_scaled.error();
+
+    const std::vector<format::TensorFormat> f{Vector(kWidth), Matrix(Encoding::kF32, kWidth, 96),
+                                              Matrix(Encoding::kF32, kWidth, 96),
+                                              Matrix(Encoding::kF32, 96, kWidth), Vector(kWidth)};
+    auto g_default = BuildComponent(*in_default, rows[0].shape, f, {});
+    auto g_one = BuildComponent(*in_one, rows[0].shape, f, {});
+    auto g_scaled = BuildComponent(*in_scaled, rows[0].shape, f, {});
+    ASSERT_TRUE(g_default.has_value()) << g_default.error();
+    ASSERT_TRUE(g_one.has_value()) << g_one.error();
+    ASSERT_TRUE(g_scaled.has_value()) << g_scaled.error();
+    EXPECT_EQ(CountIn(g_one->step.graph, ir::Op::kScale),
+              CountIn(g_default->step.graph, ir::Op::kScale));
+    EXPECT_EQ(CountIn(g_scaled->step.graph, ir::Op::kScale),
+              CountIn(g_default->step.graph, ir::Op::kScale) + 1U);
+
+    Compare(*in_scaled, f, {}, rows, 1e-5);
+  }
+
+  // 3. ffn.moe
+  {
+    const ComponentRef moe_default = Moe(true, true, true);
+    ComponentRef moe_one = moe_default;
+    moe_one.params.push_back(P("residual_scale", R(1.0)));
+    ComponentRef moe_scaled = moe_default;
+    moe_scaled.params.push_back(P("residual_scale", R(0.22)));
+
+    auto in_default = MakeInstance(moe_default, kFacts, Site::kLayer, 0, 2);
+    auto in_one = MakeInstance(moe_one, kFacts, Site::kLayer, 0, 2);
+    auto in_scaled = MakeInstance(moe_scaled, kFacts, Site::kLayer, 0, 2);
+    ASSERT_TRUE(in_default.has_value()) << in_default.error();
+    ASSERT_TRUE(in_one.has_value()) << in_one.error();
+    ASSERT_TRUE(in_scaled.has_value()) << in_scaled.error();
+
+    const auto f = MoeFormats(Encoding::kF32, true);
+    auto g_default = BuildComponent(*in_default, rows[0].shape, f, {});
+    auto g_one = BuildComponent(*in_one, rows[0].shape, f, {});
+    auto g_scaled = BuildComponent(*in_scaled, rows[0].shape, f, {});
+    ASSERT_TRUE(g_default.has_value()) << g_default.error();
+    ASSERT_TRUE(g_one.has_value()) << g_one.error();
+    ASSERT_TRUE(g_scaled.has_value()) << g_scaled.error();
+    EXPECT_EQ(CountIn(g_one->step.graph, ir::Op::kScale),
+              CountIn(g_default->step.graph, ir::Op::kScale));
+    EXPECT_EQ(CountIn(g_scaled->step.graph, ir::Op::kScale),
+              CountIn(g_default->step.graph, ir::Op::kScale) + 1U);
+
+    Compare(*in_scaled, f, {}, rows, 1e-5);
+  }
+}
+
 }  // namespace
 }  // namespace llmp::components

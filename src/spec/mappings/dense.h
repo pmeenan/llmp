@@ -18,5 +18,6 @@ const Mapping& MistralMapping();
 const Mapping& Phi3Mapping();
 const Mapping& CommandRMapping();
 const Mapping& Cohere2Mapping();
+const Mapping& GraniteMapping();
 }  // namespace llmp::spec::mappings
 #endif  // LLMP_SPEC_MAPPINGS_DENSE_H_

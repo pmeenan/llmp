@@ -12,6 +12,7 @@ const Mapping& GptOssMapping();
 const Mapping& Mimo2Mapping();
 const Mapping& Llama4Mapping();
 const Mapping& MuseGlimmerMapping();
+const Mapping& MiniCpm5MoeMapping();
 
 }  // namespace llmp::spec::mappings
 
