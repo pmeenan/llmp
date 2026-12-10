@@ -39,6 +39,60 @@ one Spark and on two.
 
 ---
 
+## D-144: Single-Spark beta ahead of two-Spark M4; split M3.10 text fleet from universal modalities (2026-12-09, status: accepted — owner direction 2026-12-09; amends D-087)
+
+**Decision.** Re-sequence the milestone ladder so a usable single-Spark beta
+ships ahead of two-Spark sharding (`M4`) without renumbering existing milestone
+IDs:
+
+1. **Single-Spark beta track:** `M3.8` (Qwen4) → `M3.9` (hybrid drafter +
+   history-copy) → `M3.10` (narrowed to the 37-checkpoint project-validated
+   text LLM & drafter fleet) → `M5` (single-node front door, importer/verifier,
+   Gemini `v1beta`, FIM, read-only Ollama discovery, protocol reasoning & basic
+   JSON-schema constrained output, TLS, service hardening, unmodified client
+   acceptance) → `M6` (single-node multi-model concurrency lifting
+   `Server::resident_` and shared-workspace limits, partial eviction, bounded
+   spill/restore, switching policies, `/healthz`/`/readyz`/`/metrics`) →
+   `M3.11` (single-node CLI beta release, `llmp init`/`config`/`service`/`top`,
+   signed Debian/Ubuntu `apt` repository for `arm64` + `amd64`, clean-machine
+   install verification).
+2. **Pre-beta API pulls into `M5`:** Keep Gemini `v1beta` and FIM (`/infill`,
+   `/v1/fim/completions`, `suffix` on `/v1/completions`) in `M5`; pull
+   read-only Ollama discovery (`GET /api/tags`, `POST /api/show`,
+   `GET /api/version`, `GET`/`HEAD /`) from `M10` into `M5` so Ollama-aware
+   clients (Zed, Continue, Cline, Roo Code) auto-discover models; and pull
+   baseline protocol reasoning fields/streaming and basic `response_format`
+   JSON-schema / strict-tool constrained output (`xgrammar`) from `M7` into
+   `M5` (leaving speculative draft-step grammar rollback, budget-aware masking,
+   jump-forward forced spans, and demand-paged MoE validation in `M7`).
+3. **Post-beta track:** `M4` (two-Spark fast swap) moves behind `M3.11`,
+   followed by `M6a` → `M7` → `M8` → `M9`, with universal modalities, 3D
+   generation, Ideogram 4.6 dev, diffusion LLMs, and the FITQ audit split from
+   `M3.10` into `M9.5` (independent of the two-Spark track, required before
+   `M10` GA).
+
+**Context.** Under D-087, `M4` (two-Spark fast swap) sat ahead of `M5` and
+`M6`, even though `M5` and `M6` are entirely single-node and required for real
+client usage (e.g., Codex requires `M5`'s `POST /v1/responses`, multi-model
+concurrent serving and `/metrics` live in `M6`, and `M3.11` was duplicating
+their scope). Meanwhile, `M3.10` bundled daily-driver text LLMs with 3D
+generation and long-tail modalities that do not need to gate a single-Spark
+beta.
+
+**Consequences.**
+- Existing milestone IDs (`M4`, `M5`, `M6`, `M6a`, `M7`–`M10`) stay intact, so
+  cross-references across `docs/` remain valid.
+- `M3.11` sheds its duplicated runtime/front-door scope and becomes a clean
+  CLI, `apt` packaging, and clean-machine verification milestone on top of
+  `M5` + `M6`.
+- Every daily-driver text LLM/drafter checkpoint from `M3.10` ships in the
+  beta; non-text universal modalities and 3D generation move cleanly to `M9.5`.
+
+**Reopen if.** Two-Spark sharding becomes urgent before the single-Spark beta
+completes, or a specific `M9.5` modality is needed before beta.
+
+---
+
 ## D-143: CPU-specific, GPU-agnostic default builds with optional narrow dev override (2026-12-04, status: accepted — owner direction 2026-12-04; amends D-011, D-032, D-082)
 
 **Decision.** Every release and default build is **CPU-architecture-specific**

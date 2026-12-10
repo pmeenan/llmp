@@ -46,6 +46,15 @@ ahead of M3.5's remaining work, which was parked until M3.6 exited (done 2026-10
 On 2026-11-28 the owner inserted M3.7, hardware-roofline optimizations,
 between M3.5 and M4 to pursue post-D-142 performance headroom measured against
 GB10's physical bandwidth and compute ceilings before starting two-Spark work.
+On 2026-12-09 the owner re-sequenced the ladder for a single-Spark beta ahead
+of two-Spark work (D-144): M3.10 narrows to the project-validated text LLM &
+drafter fleet (moving 3D generation, universal modalities, Ideogram 4.6 dev,
+and FITQ to post-beta M9.5), M5 (single-node front door, importer, Gemini API,
+FIM, read-only Ollama discovery, protocol reasoning & basic JSON-schema
+constrained output, TLS, and client acceptance) and M6 (single-node concurrency,
+partial retention, switching, and `/metrics`) move ahead of M4, and M3.11 ships
+the single-node CLI beta release directly on top of M5 and M6. M4 (two-Spark
+fast swap) follows M3.11 into the post-beta multi-Spark track.
 Each milestone leaves a usable, testable result. None has a promised date.
 
 | Milestone | Result | Needs |
@@ -58,16 +67,17 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.7 Hardware-roofline optimizations | Post-D-142 shared kernel, fusion, scheduling and byte-reduction optimizations driven by measured GB10, `sm_86`, and `sm_89` bandwidth and Tensor-Core roofline headroom (MoE prefill, EXL3 low-bpw/MoE, ultra-low-bit/C4+ scaling, dense NVFP4/GGUF prefill, quantized KV, adaptive speculative decoding, capability-gated dispatch, live self-tuning); `done` (2026-12-04, `6a670582`) | M3.5 |
 | M3.8 Qwen4-35B-A3B support & optimization | Full native support, quality verification, and GB10 roofline optimization for `Qwen4-35B-A3B` (`qwen4_moe` / `qwen4_moe_text`) across all checkpoint formats (GGUF, BF16, official FP8, RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3, MLX-4bit), 128-part `0 B`-VRAM SSD/page-cache n-gram PLE, ViT vision tower, native `1207` MTP and external DFlash2 drafters, and shared lossless optimizations qualified against Ferrite-Qwen4 v6, Djordje 3-patch vLLM, Mia TensorFold Zig, llama.cpp, ExLlamaV3, vLLM, SGLang, and TensorFold v1.4.0 | M3.7 |
 | M3.9 Hybrid drafter + history-copy adaptive speculation | Combine neural drafters (MTP / assistant / block) with adaptive history-copy speculation (`AdaptiveDraftController`) per slot: opportunistic history-first on strong exact n-gram hits and automatic fallback when drafter acceptance drops or $K$ shrinks, with bounded verify-row budgets, clean stateful-drafter catch-up, and verified throughput gains on code-editing and tool-calling workloads without regressing prose or exact verification | M3.8 |
-| M3.10 Universal modalities, model additions & 3D generation | Large model-addition and optimization round extending the shared engine across every remaining modality, I/O format, transport, and the 37-checkpoint project-validated LLM/drafter fleet (`LFM2.5-8B-A1B`, `MiniCPM5-2B`/`15B-A2.5B`, `Granite-4.2-8B`, `Mistral-Small-4-119B` NVFP4+EAGLE, `Nemotron-3.5-Bolt` GGUF+`LiLiCorr`, `Nemotron-3.5-Lightning` DSpark, `Inkling-2-Mini` GGUF+DSpark, `Ternary-Bonsai-27B` DSpark, `Clef`/`Clef-Flash` GGUF, `Gemma-4` remaining quants/MTPs, `Qwen4-35B-A3B` standing-store pins), plus Ideogram 4.6 dev (`bf16`/`fp8`/`nf4` T2I, reference editing, shared `bitsandbytes` NF4 decode, shared dynamic LoRA for Magic Prompt), 3D generation (`sam-3d-objects`, SAM 3D Body, TRELLIS/TRELLIS.2, `facebook/grog3d`, Hunyuan3D), dense vision (SAM 2/3, depth, detection, pose), image-to-SVG/OCR (`baidu/Unlimited-SVG` / DeepEncoder, full-page document OCR & table/layout parsers), speaker diarization & streaming VAD, late-interaction multi-vector retrieval (`ColQwen2`/`ColPali` MaxSim), audio-driven talking-head/lip-sync video, interactive causal-chunk video world models, open masked/block-diffusion LLMs (`LLaDA`/`Dream`), high-res foreground matting (`BiRefNet`/`RMBG-2.0`), music/SFX & stem separation, V2V/ControlNet/upscaling, real-time duplex voice-to-voice (WebSocket), multimodal embeddings & rerankers, extended codecs/containers, time-series/tabular/VLA/molecular models, and FITQ audit — qualified at `>= 1.000×` reference floor and optimized toward GB10 hardware-roofline limits | M3.9 |
-| M3.11 Single-node CLI beta release | Beta-quality single-node CLI release for Debian/Ubuntu Linux (DGX Spark `arm64` primary, `amd64` discrete NVIDIA secondary): self-documenting CLI & shell completions, native model download/archive/import/manage commands, CLI-driven configuration (active models, ports, interfaces, Tailscale bind/TLS), multi-model concurrent execution & page-in/page-out switching, `llmp service` systemd lifecycle (install/start/stop/logs/update with graceful drain), signed Debian/Ubuntu `apt` repository, onboarding/observability (`llmp top` btop-style live console monitor, `/healthz`, `/readyz`, `/metrics`, `llmp chat`/`bench`), and clean-machine install verification | M3.10 |
-| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash, sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs | M3.11 |
-| M5 One resident model | Importer, verifier, the three client protocols plus the Gemini API and code completion, TLS and management on the small fixtures | M4 |
-| M6 First useful product | A→B→A with partial retention; switching policy chosen from measurement | M5 |
-| M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M6 |
-| M7 Demand-paged MoE | Exact expert paging; Gemma 4 and Ornith as daily drivers with reasoning and constrained output (their resident bring-up is M3.5's) | M6 |
-| M8 Sharding under pressure | Sharded execution correct under asymmetric pressure, cancellation and failure, with coordinated admission | M6a, M7 |
+| M3.10 Text LLM & drafter fleet | Bring-up, drafter pairing, D-142 qualification (`>= 1.000×`), and GB10 hardware-roofline optimization across the 37-checkpoint project-validated text LLM/drafter fleet (`LFM2.5-8B-A1B`, `MiniCPM5-2B`/`15B-A2.5B`, `Granite-4.2-8B`, `Mistral-Small-4-119B` NVFP4+EAGLE, `Nemotron-3.5-Bolt` GGUF+`LiLiCorr`, `Nemotron-3.5-Lightning` DSpark, `Inkling-2-Mini` GGUF+DSpark, `Ternary-Bonsai-27B` DSpark, `Clef`/`Clef-Flash` GGUF, `Gemma-4` remaining quants/MTPs, `Qwen4-35B-A3B` standing-store pins) — universal modalities, 3D generation, Ideogram 4.6 dev, and FITQ moved to M9.5 (D-144) | M3.9 |
+| M5 Single-node front door, importer & client acceptance | Productized importer/verifier, the three client protocols (`/v1/chat/completions`, `/v1/responses`, `/v1/messages` + `count_tokens`), `/v1/models` (OpenAI + Anthropic shapes), Gemini API (`v1beta`), FIM (`/infill`, `/v1/fim/completions`), read-only Ollama discovery (`/api/tags`, `/api/show`, `/api/version`), protocol reasoning & basic JSON-schema constrained output, TLS, service hardening, and unmodified Claude Code / Codex / OpenCode / Gemini CLI / FIM acceptance (moved ahead of M4, D-144) | M3.10 |
+| M6 Single-node concurrency, partial retention & switching | Multi-model concurrent execution (lifting single-resident/shared-workspace limits), A→B→A with partial eviction and bounded spill/restore, switching policies, `x-claude-code-context-compacted` release, `/healthz`, `/readyz`, and vLLM-compatible + `llmp_` Prometheus `/metrics` (moved ahead of M4, D-144) | M5 |
+| M3.11 Single-node CLI beta release | Beta-quality single-node CLI release for Debian/Ubuntu Linux (DGX Spark `arm64` primary, `amd64` discrete NVIDIA secondary) built on M5 + M6: self-documenting CLI & shell completions, `llmp init`/`config`/`model`/`service`/`chat`/`bench`, `llmp top` live console monitor, Tailscale bind/TLS CLI ergonomics, signed Debian/Ubuntu `apt` repository, and clean-machine install verification (`0.x-beta`) | M6 |
+| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | M3.11 |
+| M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M4, M6 |
+| M7 Demand-paged MoE | Exact expert paging; Gemma 4 and Ornith as daily drivers under demand misses, plus advanced grammar masking/jump-forward and discrete-GPU host-RAM MoE overflow | M6 |
+| M8 Sharding under pressure | Sharded execution correct under asymmetric pressure, cancellation and failure, with coordinated admission | M4, M6a, M7 |
 | M9 Performance | D-036's benefit target on a library larger than memory; the remaining speculative and diffusion decoding | M7; M8 before exit |
-| M10 Product and release | Dashboard, remaining API scope, signed apt repository, first tagged 0.x release | M9, for the release |
+| M9.5 Universal modalities, 3D generation & FITQ | Remaining non-beta modalities split from M3.10 (D-144): Ideogram 4.6 dev (`bf16`/`fp8`/`nf4` + NF4 + dynamic LoRA), 3D generation (`sam-3d-objects`, SAM 3D Body, TRELLIS/TRELLIS.2, `grog3d`, Hunyuan3D), dense vision (SAM 2/3, depth, detection, pose), SVG/OCR, diarization/VAD, `ColQwen2`/`ColPali` MaxSim, talking-head & world-model video, `LLaDA`/`Dream` diffusion LLMs, matting, music/SFX & stems, duplex voice WebSocket, extended codecs/containers, time-series/tabular/VLA/molecular, and FITQ audit | M3.11 (independent of two-Spark track; required before M10 GA) |
+| M10 Product and release | Dashboard, remaining API scope (full Ollama chat/generate profile, MCP management, embeddings/rerankers), OCI image, first tagged 0.x GA release | M9, M9.5 |
 
 How to read the milestones below:
 
@@ -652,41 +662,23 @@ recent-history matches outperform or complement the drafter.
   staying within the 1% parity bound (`>= 0.990×` 95% lower bound, `ci_high >= 1.000×`)
   on high-entropy prose where history rarely matches.
 
-## M3.10 — Universal modalities, model additions, 3D generation & optimization  `pending`
+## M3.10 — Text LLM & drafter fleet  `pending`
 
-Goal: make llmpalooza's shared component engine, importers, routes, transports
-and MCP server genuinely universal across every remaining AI modality, input
-and output format, running natively on GB10 without Python in the hot path,
-plus the FITQ trellis quantization audit (moved from M3.8 on 2026-12-07 so M3.8
-focuses exclusively on Qwen4-35B-A3B).
+Goal: deliver full native support, `approvals.cc` qualification (`>= 1.000×`
+D-142 ABBA vs fastest reference), speculative drafter pairing, and GB10
+hardware-roofline optimization across all 37 distinct project-validated text
+LLM and drafter checkpoint revisions (46 staged copies across `spark` and
+`spark-b`) ahead of the single-Spark beta. *(Owner direction, 2026-12-09,
+D-144: non-text universal modalities, 3D generation, Ideogram 4.6 dev,
+diffusion LLMs, and the FITQ audit moved to post-beta **M9.5** so the beta
+ships with the full daily-driver text LLM fleet without waiting on long-tail
+modalities.)*
 
-**Entry:** M3.9 exit. Checkpoints and licenses are audited at entry (note:
-`facebookresearch/sam-3d-objects` uses Meta's SAM License — never vendor or
-copy upstream code; implement the architecture cleanly in Apache-2.0
-components and import user-provided checkpoints as untrusted prepared artifacts
-per D-002/D-009).
+**Entry:** M3.9 exit. Checkpoints and licenses are audited at entry (D-002/D-009).
 
 **Scope:**
 
-- [ ] **1. Media & perception modalities:** 3D generation & reconstruction (SAM 3D Objects, SAM 3D Body, TRELLIS/TRELLIS.2/Hunyuan3D/TripoSG, and **Grog3D** [`facebook/grog3d@2ab6dfc7`]: multi-view VGGT-Ω point/camera reconstructor + DINOv3 ViT-L/16 + point-to-voxel local cross-attention + 3× 1.35B sparse-voxel flow-matching DiTs + TRELLIS.2 sparse-voxel shape/PBR VAEs + mesh repair & PBR `.ply`/`.glb` baking; `FAIR Noncommercial Research License` / `DINOv3 License` / `MIT`, imported as untrusted artifacts via safe `pytorch_zip`/safetensors readers per D-002/D-009), dense vision prediction (SAM 2/3, Depth Anything V2, GroundingDINO, RT-DETR), image-to-SVG / OCR (**Unlimited-SVG** [`baidu/Unlimited-SVG@b6398465`, MIT]: `UnlimitedSVGForCausalLM` / `DeepseekOCRForCausalLM` declarative mapping, `DeepEncoder` SAM ViT-B 16× conv downsampler + CLIP-L-14 vision tower + `2D` tile tags + `2048×2048` alpha-on-white pad preprocessor over existing `DeepseekV2` non-MLA MoE decoder; also unlocks DeepSeek-OCR), music/SFX & stem separation (ACE-Step, Stable Audio, MusicGen, Demucs), V2V/ControlNet/LTX-2.5 audio+video/super-resolution (SeedVR2, ESRGAN, RIFE), real-time full-duplex speech-to-speech (Moshi, Qwen-Omni Talker, OpenAI Realtime), and multimodal embeddings & cross-encoder rerankers (`/v1/embeddings`, `/v1/rerank`).
-- [ ] **1b. Ideogram 4.6 dev (`ideogram-ai/Ideogram-4.6-dev@3293483f` `bf16`, `ideogram-ai/Ideogram-4.6-dev-fp8@ba43c51b` `fp8`, & `ideogram-ai/Ideogram-4.6-dev-nf4@9de727a4` `nf4`, `Ideogram46Pipeline`):** Full T2I + precise reference-image editing, shared `bitsandbytes` NF4 support, and shared runtime LoRA support (superseding the open `ideogram-4-fp8` carry-over; gated weights under `LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL`, imported as untrusted user-provided artifacts per D-002/D-009, Apache-2.0 reference code in `ideogram-oss/ideogram4.6`):
-  - 3-component no-CFG `Ideogram46Pipeline` mapping (12-step `V4_6_TURBO_12` flow-matching schedule, dropping `unconditional_transformer/`),
-  - `AutoencoderKLFlux2` VAE encoder import + 4×4 latent patch packing (`ref_in_channels=512`), `ref_latent_proj`, `INPUT_IMAGE_LATENT_INDICATOR`, multi-reference MRoPE grids, and optional `diff_snapback` pixel-preserving blend for `/v1/images/edits`,
-  - Shared dynamic LoRA adapter attach/toggle on the engine + enabling the `Qwen3-VL-8B-Instruct` vision tower in the Ideogram text encoder so the bundled `magic_prompt_lora/` (+ `lm_head.safetensors`) runs natively without loading a second LLM,
-  - Shared `bitsandbytes` 4-bit NF4 container import (`quant_state.bitsandbytes__nf4`, `absmax`, `quant_map`, optional double-quant `nested_absmax`/`nested_quant_map`, and mixed `bf16` keep lists like `nf4_keep_bf16.json`) + on-chip NF4 decode/GEMM kernels,
-  - D-142 quality & ABBA speed qualification + GB10 roofline optimization against `ideogram-oss/ideogram4.6` across all three quants (`bf16`, `fp8` `ideogram_fp8_weight_only`, and `nf4`).
-- [ ] **1c. Additional high-impact capability models (audio diarization, visual RAG, document layout/OCR, talking-head & world-model video, diffusion LLMs, matting):**
-  - **Speaker diarization & streaming VAD:** `pyannote/speaker-diarization-3.1` / `community-1` and `Silero VAD` — stateful streaming VAD, sliding-window speaker segmentation + speaker-embedding clustering, and speaker-attributed `/v1/audio/transcriptions` output.
-  - **Full-page document OCR & dedicated table/layout parser:** `DeepSeek-OCR` (via `DeepEncoder`), `olmOCR` / `Unlimited-OCR-2`, and dedicated layout + table-structure parsing (`Granite-Docling` / `Docling` / `PaddleOCR-VL` / `PP-Structure`-class reading-order, bounding-box, formula, and HTML/Markdown table extraction).
-  - **Late-interaction multi-vector visual retrieval:** `ColQwen2` / `ColPali` — per-patch multi-vector document/page embeddings and fast GPU **MaxSim** late-interaction scoring on `/v1/embeddings` and `/v1/rerank`.
-  - **Audio-driven talking-head / lip-sync video:** `Wan2.2-S2V` / `Hallo3` / `LivePortrait` — frame-aligned audio cross-attention into temporal video DiTs, reference portrait identity preservation, and synchronized A/V muxing.
-  - **Interactive / causal-chunk video world models:** `Matrix-Game` / `HY-World` — causal / block-causal KV-cached streaming video diffusion over WebSocket conditioned on live per-chunk action/camera inputs.
-  - **Open masked / block-diffusion LLMs:** `LLaDA` / `Dream` — bidirectional non-causal iterative parallel unmasking, confidence-guided remasking, and block-diffusion KV caching on concrete open weights (exercising D-068's diffusion-decoding path ahead of M9).
-  - **High-res foreground matting & alpha extraction:** `BiRefNet` / `RMBG-2.0` — multi-scale high-resolution matting decoders producing 4-channel RGBA / alpha-matte outputs (paired with bucket 2's alpha-channel image/video containers).
-- [ ] **2. Extended input/output formats & transports:** MP3/Opus/FLAC/OGG/M4A codecs, WebP/AVIF/16-bit PNG/EXR/alpha-video containers, `.glb`/`.gltf`/`.ply`/point-cloud 3D inputs, and WebSocket bidirectional streaming.
-- [ ] **3. Specialized non-media domains:** Time-series forecasting (Chronos, TimesFM, Moirai), tabular foundation models (TabPFN), VLA/robotics (OpenVLA, π0), and scientific/molecular structure (ESM, Boltz).
-- [ ] **4. FITQ (`Morrowmake/fitq`):** Audit open spec, license (D-003/D-017), container layout, conformance vectors, and checkpoint ecosystem; if approved, add native import + branchless LUT-free decode kernels and qualify on GB10 and RTX 3080 Ti.
-- [ ] **5. Project-validated 37-checkpoint fleet bring-up, drafter pairing & GB10 roofline optimization:** Ensure full native support, `approvals.cc` qualification (`>= 1.000×` D-142 ABBA vs fastest reference), speculative drafter pairing, and GB10 hardware-roofline optimization across all 37 distinct checkpoint revisions validated for the owner's project (46 staged copies across `spark` and `spark-b`):
+- [ ] **Project-validated 37-checkpoint text LLM & drafter fleet bring-up, drafter pairing & GB10 roofline optimization:**
   - **New model families (declarative mapping + native import + quality/speed qualification):**
     - `LiquidAI/LFM2.5-8B-A1B-GGUF@49c14831` (`Q8_0`) + `LiquidAI/LFM2.5-8B-A1B-DSpark-GGUF@7ba04ee5` (`F16` DSpark drafter)
     - `openbmb/MiniCPM5-2B-GGUF@8ad02b78` (`F16`, `Q8_0`) + `magnitudedev/MiniCPM5-2B-DSpark-GGUF@fbc306af` (DSpark drafter, archived as `MiniCPM5-2.6B-DSpark`)
@@ -711,11 +703,10 @@ per D-002/D-009).
 
 **Exit criteria:**
 
-- Every M3.10 target model imports cleanly as a prepared artifact, passes
-  independent reference quality gates, and meets D-142 `>= 1.000×` and GB10
-  hardware-roofline targets; all new HTTP, async job, WebSocket, and MCP routes
-  pass end-to-end serving, batching, memory admission, spill, and cancellation
-  tests on GB10.
+- Every M3.10 text LLM and drafter checkpoint imports cleanly as a prepared
+  artifact, passes independent reference quality gates, and meets D-142
+  `>= 1.000×` and GB10 hardware-roofline targets (including resolving
+  `mtp-gemma-4-26b-a4b-it`).
 
 ## M3.11 — Single-node CLI beta release (Debian / Spark)  `pending`
 
@@ -723,13 +714,14 @@ Goal: ship a beta-quality, standalone single-node CLI release of `llmp` on
 Debian/Ubuntu Linux (DGX Spark `arm64` primary; `amd64` discrete NVIDIA
 secondary) that a user can install via `apt`, configure and manage entirely
 from the `llmp` CLI, and run as an always-on multi-model inference service
-ahead of M4's two-Spark work (owner direction, 2026-12-09). Pulls forward
-single-node CLI, installer, Tailscale TLS, concurrency/paging, and Debian
-packaging scope from M5, M6, and M10 so real-world single-node deployment
-starts immediately; M5/M6/M10 retain their remaining multi-client, retention
-policy, and dashboard/GA deliverables.
+ahead of M4's two-Spark work (owner direction, 2026-12-09; D-144). Builds
+directly on **M5** (front door, importer/verifier, TLS, client acceptance) and
+**M6** (multi-model concurrency, partial eviction, spill/restore, switching,
+`/metrics`), focusing here on CLI ergonomics, `llmp service`, `llmp top`,
+signed Debian/Ubuntu `apt` distribution, and clean-machine install
+verification.
 
-**Entry:** M3.10 exit.
+**Entry:** M6 exit (`M3.10 → M5 → M6 → M3.11`; D-144).
 
 **Scope:**
 
@@ -737,38 +729,32 @@ policy, and dashboard/GA deliverables.
   - Comprehensive `llmp --help`, `llmp <subcommand> --help`, and `llmp help <topic>` covering every command, flag, config key, and example; `--version` (commit, build profile, CUDA/capability summary).
   - Shell completion generators (`llmp completion bash|zsh|fish`), shipped man pages (`llmp(1)`), consistent exit codes, `--json` machine-readable output across inspection/list commands, and actionable error messages.
   - Expanded `llmp doctor` pre-flight diagnostics (CUDA driver/VMM, unified vs discrete memory budget, direct-I/O store probe, port availability, cgroup/systemd permissions, and Tailscale status).
-- [ ] **2. Native model download, archive, import & management (`llmp model` / top-level aliases):**
-  - `llmp install <hf-repo>[@rev]` / `llmp download` / `llmp archive`: native resumable, SHA-256-verified Hugging Face Hub downloads (libcurl, archive writer protocol 2, D-114/D-115), variant/quant picker (interactive or `--quant`/`--include`), automatic `llmp import` into prepared v1 artifacts, and `llmp verify` standalone artifact verification.
-  - Credential handling: `llmp auth hf` (stores Hugging Face token in a mode-`0600` config/secret file or reads `HF_TOKEN` from env; never printed, logged, or passed on argv).
-  - Inventory & lifecycle: `llmp ls` / `llmp info <model>`, `llmp rm <model>` (quiescence-safe removal, disk-space pre-check with removal candidates), `llmp prune` (clean unused partials/spill/orphaned artifacts), and `llmp ps` (live resident vs paged-out models, active slots, VRAM/RAM breakdown, spill bytes, and recent swap times).
-- [ ] **3. CLI-based configuration (`llmp config` & `llmp models`):**
+- [ ] **2. Native model management CLI ergonomics (`llmp model` / top-level aliases, over M5's importer & management API):**
+  - Interactive/flag-driven variant & quant picker on `llmp install <hf-repo>[@rev]` / `llmp download` / `llmp archive`, `llmp auth hf` (mode-`0600` secret file or `HF_TOKEN` env; never printed, logged, or passed on argv), and `llmp verify`.
+  - Inventory & lifecycle commands: `llmp ls` / `llmp info <model>`, `llmp rm <model>`, `llmp prune` (unused partials/spill/orphaned artifacts), and `llmp ps` (live resident vs paged-out models, active slots, VRAM/RAM breakdown, spill bytes, and recent swap times).
+- [ ] **3. CLI-based configuration (`llmp config` & `llmp model`):**
   - Manage `/etc/llmp/llmp.toml` (or user config) without hand-editing TOML: `llmp config show|get|set|unset|check|reset`, with atomic write + schema validation before apply.
   - Model routing & per-model settings: `llmp model enable|disable|set <alias> ...` (context length, max slots, KV cache encoding, drafter pairing, memory budget/pinning, default sampling/reasoning overrides).
-  - Networking & security: configure listener ports, bind interfaces (loopback default, explicit LAN/interface bindings, D-014), CORS, and optional bearer API keys (`llmp auth key create|revoke|list`).
-  - **Tailscale integration:** `llmp config tailscale enable|disable|status` — auto-detect `tailscale0` IP/MagicDNS name, bind inference to tailnet without exposing public LAN interfaces, optional `tailscale cert` HTTPS provisioning + reload-on-change (or `tailscale serve` helper).
+  - Networking & security CLI: configure listener ports, bind interfaces (loopback default, explicit LAN/interface bindings, D-014), CORS, and optional bearer API keys (`llmp auth key create|revoke|list`).
+  - **Tailscale CLI integration (over M5's TLS):** `llmp config tailscale enable|disable|status` — auto-detect `tailscale0` IP/MagicDNS name, bind inference to tailnet without exposing public LAN interfaces, optional `tailscale cert` HTTPS provisioning + reload-on-change (or `tailscale serve` helper).
   - Live reload (`llmp service reload` / `SIGHUP`) to apply safe config/model changes without dropping in-flight requests.
-- [ ] **4. Single-node multi-model paging, concurrency & switching:**
-  - Lift the single-resident-model / shared-pageable-workspace restriction (`Server::resident_`, per-model workspace ranges & residency records, pulling forward the single-node part of M4/M6) so multiple models that fit in memory run **concurrently** without evicting each other.
-  - Reliable **page-in / page-out and model switching** when active models exceed physical memory: cheapest-restore-cost-first eviction (inactive weights → spilled state → graphs, Rule 11), spill/restore of KV/recurrent/indexer state with bounded retention (`retention_hours`), zero cross-slot/cross-model contamination, and verified A→B→A switching under real concurrent client traffic.
-- [ ] **5. Always-running service lifecycle (`llmp service`):**
+- [ ] **4. Always-running service lifecycle (`llmp service`):**
   - `llmp service install` (idempotent setup of `llmp.service` systemd unit, `llmp` system user/group via `sysusers`, `/var/lib/llmp` & `/etc/llmp` via `tmpfiles`, cgroup delegation, and optional `--user` systemd mode).
   - `llmp service start | stop | restart | reload | status | enable | disable` and `llmp service logs` (`journalctl -u llmp` wrapper with `-f`, `-n`, `--since`).
   - `llmp service update`: checks the apt repository/release channel, drains active requests gracefully (`SIGTERM` drain window), upgrades packages, restarts cleanly, and runs a post-upgrade `/readyz` health check (with clear rollback instructions on failure).
-- [ ] **6. Debian/Ubuntu packaging & `apt` distribution (Linux only; Spark `arm64` primary, `amd64` secondary):**
+- [ ] **5. Debian/Ubuntu packaging & `apt` distribution (Linux only; Spark `arm64` primary, `amd64` secondary):**
   - Signed Debian/Ubuntu `apt` repository (GPG-signed `InRelease`/`Release`, `arm64` for DGX Spark Ubuntu 24.04 + `amd64` for Ubuntu 24.04/26.04 discrete NVIDIA GPUs), one-line repo setup snippet, and direct `.deb` download fallback.
   - Production `.deb` packages via CPack: `llmp` + `llmp-runtime`, preserved `/etc/llmp/llmp.toml` `conffiles`, drain-before-restart `prerm`/`postinst`, clean `apt remove` and `apt purge` behavior, and complete license/NOTICE/SPDX compliance closure (D-017/D-080, default + copyleft-disabled build verification).
-- [ ] **7. Beta-release essentials (onboarding, observability, hardening & docs):**
+- [ ] **6. Beta-release essentials (onboarding, TUI monitor & docs):**
   - **First-run onboarding (`llmp init`):** guided or non-interactive setup that runs `llmp doctor`, configures storage paths (direct-I/O check), optional HF token & Tailscale, installs a starter model, and starts the service.
   - **Built-in terminal smoke tools:** `llmp chat <model>` (interactive terminal chat / one-shot prompt) and `llmp bench <model>` (quick local prefill/decode sanity check) so users can verify installs immediately without external clients.
-  - **Live console monitor (`llmp top`):** interactive `btop`-style terminal TUI backed by the local management/metrics endpoint showing real-time GPU utilization/clocks/power/temperature, memory & VMM catalog breakdown (resident weights, KV/recurrent state, spill, reclaimable/free), loaded vs paged-out models and recent swap timings, active request queues/slots/batch widths, and live prefill/decode throughput & TTFT sparklines (with keyboard controls and a non-TTY `--once`/`--json` mode).
-  - **Health, metrics & privacy-safe logging:** `/healthz`, `/readyz`, `/metrics` (Prometheus counters for tok/s, TTFT, swap latency, resident/paged/spill bytes, active slots, queue depth), structured systemd journal logs with zero prompt/KV logging by default (D-014).
-  - **Front-door hardening:** graceful shutdown draining in-flight streams, explicit numeric/body intake limits, clean HTTP error codes & SSE cancellation across OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos/*`) and Anthropic (`/v1/messages`) routes, tested with unmodified real clients (Claude Code, Codex, OpenCode, Cursor, standard SDKs).
+  - **Live console monitor (`llmp top`):** interactive `btop`-style terminal TUI backed by M6's `/metrics` and management endpoints showing real-time GPU utilization/clocks/power/temperature, memory & VMM catalog breakdown (resident weights, KV/recurrent state, spill, reclaimable/free), loaded vs paged-out models and recent swap timings, active request queues/slots/batch widths, and live prefill/decode throughput & TTFT sparklines (with keyboard controls and a non-TTY `--once`/`--json` mode).
   - **Beta release docs & checklist:** public quickstart `README.md`, CLI reference, troubleshooting guide, `CHANGELOG.md` entry, published support matrix snapshot, and signed `0.1.0-beta.1` (or `0.x-beta`) release tag.
 
 **Exit criteria:**
 
 - On a clean DGX Spark (`arm64` Ubuntu 24.04) and an `amd64` Ubuntu discrete-GPU host, adding the signed `apt` repo, running `apt install llmp`, and following only the checked-in quickstart + `llmp --help` reaches a running `llmp.service` serving real models over loopback and Tailscale without hand-editing TOML or running Python scripts.
-- Concurrent execution of multiple resident models and A→B→A page-in/page-out switching (with state spill/restore) pass under multi-client load with zero contamination, bounded memory, and clean cancellation/drain on `llmp service reload|restart|update`.
+- Concurrent execution of multiple resident models and A→B→A page-in/page-out switching (with state spill/restore, from M6) plus unmodified client runs (Claude Code, Codex, OpenCode, Gemini CLI, FIM, Ollama-discovery clients, from M5) pass on the packaged service with clean cancellation/drain on `llmp service reload|restart|update`.
 - `apt upgrade`, `llmp service update`, `apt remove`, and `apt purge` all succeed cleanly with config preservation and no orphaned processes, broken systemd units, or leaked spill files.
 - All license/provenance checks (D-017/D-080, default and copyleft-disabled profiles) and release-gate tests pass.
 
@@ -778,7 +764,8 @@ Goal: the same cycle for models too big for one Spark, sharded across both.
 Each node holds its shard on disk, and the conductor loads both shards at
 once.
 
-**Entry:** M3.11 exit (M3.10 exit before M3.11; M3.9 exit before M3.10; M3.8 exit before M3.9; M3.7 exit before 2026-11-30; M3.5 exit before 2026-11-28; M3 exit before 2026-09-29). By entry, model-parallel artifact partitioning is
+**Entry:** M3.11 exit (`M3.8 → M3.9 → M3.10 → M5 → M6 → M3.11 → M4`; pushed
+behind the single-Spark beta on 2026-12-09, D-144). By entry, model-parallel artifact partitioning is
 decided ([artifact-format.md](artifact-format.md#deliberately-open); moved
 from M8's entry), and each model's checkpoint, recipe and baselines are
 pinned and audited as in M3. That decision includes the partitioning
@@ -1032,32 +1019,24 @@ requantization from optimizations at unchanged quality.
       on such hardware or use it as read-only reference code beside Mia's
       configuration, and say which.
 - [ ] The minimal `/v1/chat/completions` serves the sharded models.
-- [ ] **Concurrent models and the shared workspace** (deferred from M3.6,
-      [record](m36-record.md#deferred-items-from-the-reviews)): the node's
-      shared pageable workspace (activations and the GGML pool) pages with
-      the active model and every model draws on it from its base, so a shared
-      pageable workspace rules out two models executing concurrently on one
-      node. Revisit with placement: a workspace per executing model, or
-      disjoint ranges of one, before the conductor places two models' work on
-      one node at once (D-019 to D-025). Also from M3.6's partitioning: a TP
+- [ ] **Multi-node partitioning and U9** (deferred from M3.6,
+      [record](m36-record.md#deferred-items-from-the-reviews); note that the
+      single-node per-model residency and shared-workspace lift moved to M6
+      ahead of the M3.11 beta, D-144): from M3.6's partitioning, a TP
       stage never mixes split and replicated layers (lifted before entry,
       per Entry), the device cap is 16, no
       embedding split by vocabulary, expert parallelism is local experts plus
       a mask plus one all-reduce (no all-to-all, no DP-attention mode), and
       the lowering's per-runner backend and stream assumptions
       ([engine-components.md](engine-components.md#partitioning)). The
-      single-resident-model assumption is wider than the workspace
-      (`Server::resident_`, the cohort model, one swapped model and its parts,
-      `SwapBytes`, `SpillView`; the M3.6 review of 2026-10-20), and the
       partitioner is a CPU model nothing executes yet (no non-reference
       collectives; mqa, hc and ple declare no splits). M3.5's U9 (owner,
       2026-10-20) lands here before entry: `PlanKey::partition` as a digest
       of the assignment and device rank rather than a bare index,
       non-reference collectives, split declarations for `attention.mqa`,
-      `hc.*`, GDN and the routing and pooling ops, rewrite rules for the ops
+      `hc.*`, GDN and the routing and pooling ops, and rewrite rules for the ops
       `planner/partition.cc` cannot split today (`kGatedDeltaNet`,
-      `kSsmConv`, `kPool`, `kIndexScore`, `kHc*`, `kRoute`), and per-model
-      residency records replacing the single-model fields above.
+      `kSsmConv`, `kPool`, `kIndexScore`, `kHc*`, `kRoute`).
 
 **Exit criteria:**
 
@@ -1085,14 +1064,17 @@ requantization from optimizations at unchanged quality.
 - **Media inputs:** M3.5's media-input criterion holds for both models'
   modalities.
 
-## M5 — One resident model, end to end  `pending`
+## M5 — Single-node front door, importer & client acceptance  `pending`
 
-Goal: import the small fixtures, serve them resident through native GGML and
-EXL3 execution, and complete chats from named clients over the three
-baseline protocols, with bounded, explainable memory.
+Goal: productize the native importer/verifier and serve resident models through
+the full single-node client front door (OpenAI Chat Completions & Responses,
+Anthropic Messages, Gemini `v1beta`, FIM, read-only Ollama discovery, protocol
+reasoning & basic JSON-schema constrained output, TLS, and hardening) with
+bounded, explainable memory and unmodified client acceptance ahead of M6 and
+the M3.11 beta (moved ahead of M4 on 2026-12-09, D-144).
 
-**Entry:** M4 exit. The native tokenizer, stop rules and sampling come from
-M3.
+**Entry:** M3.10 exit (D-144). The native tokenizer, stop rules and sampling
+come from M3.
 
 **Scope:**
 
@@ -1154,6 +1136,28 @@ M3.
         the Ollama profile's `/api/generate` in M10), Mistral's
         `/v1/fim/completions` and llama.cpp's `/infill`, on models whose
         tokenizers carry FIM tokens, confirmed at entry.
+- [ ] **Read-only Ollama discovery** (pulled from M10, owner 2026-12-09,
+      D-144; D-041/D-045): `GET /api/tags`, `POST /api/show` (truthful
+      metadata/capabilities only, no invented Modelfile), `GET /api/version`,
+      and `GET`/`HEAD /` liveness so Ollama-aware clients (Zed, Continue,
+      Cline, Roo Code) auto-discover models without manual config. Full Ollama
+      `/api/chat`, `/api/generate` (`keep_alive`, `images`), and Ollama-native
+      inference acceptance stay in M10.
+- [ ] **Protocol reasoning & basic JSON-schema constrained output** (pulled
+      from M7, owner 2026-12-09, D-144; D-043, D-046, D-047):
+      - Protocol-specific reasoning fields and streaming (`thinking` on
+        Messages, `reasoning` / `reasoning_details` on Chat Completions &
+        Responses), model-supported thinking controls, signed thinking blocks,
+        and cached-token usage from real prefix reuse.
+      - Basic constrained output (`response_format` JSON object and JSON
+        schema, strict tool arguments, and vLLM's `structured_outputs.json`)
+        over a documented schema subset via `xgrammar`'s C++ core (Apache-2.0,
+        checked against D-066 `-fno-exceptions`, async compilation, byte-bounded
+        compile cache, trigger-sequence start so reasoning stays free, mask
+        filled while the step runs, explicit rejection of unsupported schema
+        constructs). Advanced grammar optimizations (budget-aware masking,
+        jump-forward forced spans, speculative draft-step rollback, and
+        demand-paged MoE validation) remain in M7.
 - [ ] **Local management API and CLI** (D-064): versioned routes for import,
       listing, representation inspection, removal, jobs and node health.
 - [ ] **Service hardening** (D-074; M1's hand-offs, moved from M2 by the
@@ -1291,9 +1295,14 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       load-then-run full swap (DeepSeek's page-in is about 8 s of a
       9.7 s worst swap,
       [fast-swap](experiments/fast-swap/swap.md)); keep what pays.
-- [ ] **Concurrency when it fits:** all-resident cohorts under
-      full-envelope checks, reporting whether requests ran concurrently or
-      time-sliced.
+- [ ] **Concurrency when it fits (lifting single-resident & shared-workspace
+      limits, D-144):** replace the single-resident-model fields
+      (`Server::resident_`, the cohort model, one swapped model and its parts,
+      `SwapBytes`, `SpillView`) with per-model residency records and per-model
+      (or disjoint-range) workspace backing so multiple models that fit in
+      memory run concurrently on one node without evicting each other;
+      all-resident cohorts run under full-envelope checks, reporting whether
+      requests ran concurrently or time-sliced.
 - [ ] **Switching policies** (D-069): the priority-aware default,
       run-to-completion and time-slicing with their guards, their
       configuration keys and per-alias overrides.
@@ -1397,7 +1406,8 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
 - [ ] **Storage scheduling:** demand reads mixed with spill write-back,
       inside the pinned write budget.
 - [ ] Add the A→B→A workload and its regression thresholds to `check:spark`.
-- [ ] **Discrete GPU, secondary** (D-082; after the two-Spark swap, D-087):
+- [ ] **Discrete GPU, secondary** (D-082; runs here on the single-node track
+      ahead of M4 per D-144):
       the A→B→A fast swap, one model
       active and partial retention within device memory, on the
       workstation's discrete GPU (`mise run test -- native --gpu`), with
@@ -1534,38 +1544,28 @@ sustained-use schedule and duration.
 - [ ] **Traces:** native routing-trace capture and policy replay, checked
       against the M0 reference experiment; captured traces stay outside Git
       and replay by verified hash in the gate.
-- [ ] **Reasoning** (D-043, D-046, D-047): protocol-specific reasoning,
-      final and tool fields and streaming, model-supported thinking
-      controls, signed blocks, `reasoning` and `reasoning_details`, and
-      cached-token usage from real prefix reuse.
-- [ ] **Constrained output** (D-043): `response_format` JSON object and
-      schema, strict tool arguments and vLLM's `structured_outputs.json`,
-      over a documented schema subset with explicit rejection of the rest.
-      Design from [DeepInfer](deepinfer-assessment.md#8-tool-calls-and-structured-output),
-      model-independent: xgrammar's C++ core as the first candidate
-      (Apache-2.0; checked against D-066's no-exceptions build);
-      asynchronous compilation that fails only its request; a compile cache
-      bounded by bytes; constraint starting at the chat format's trigger
-      sequence so reasoning stays free; the mask filled while the step
-      runs; and one mask per draft step with rollback, in the shared
-      sampler and verify path.
-      From [Locals](locals-assessment.md) (owner, 2026-10-22), generic
-      over the grammar engine: budget-aware masking, a per-grammar-state
-      minimum-completion table built when the grammar compiles (forced
-      spans and the pushdown stack included) that masks any token after
-      which no valid completion fits in the remaining `max_tokens`, so a
-      length finish always leaves valid JSON or a closed call (check
-      whether xgrammar exposes the table, else build it above it); and
-      canonical forced spans (jump-forward) as certain-acceptance
-      proposals in the speculation scheduler's verify rows, tokenized
-      canonically with the boundary rule and healing, generalizing M3.5's
-      forced begin sequence. Leads, measured after the above exist and
-      only if they pay: tree decoding of a small candidate set with its
-      forced spans in one pass (needs tree-masked attention rows; Locals
-      has no measurement), computing the output head only for the allowed
-      rows when few are allowed, and prompt-lookup drafts walked through
-      the automaton and cut at the first disallowed token (beside the
-      history-copy drafts above).
+- [ ] **Reasoning** (D-043, D-046, D-047): baseline protocol reasoning fields
+      and streaming moved to M5 (D-144); here validate them end-to-end under
+      demand-paged MoE on Gemma 4 and Ornith (acceptance case 7).
+- [ ] **Constrained output** (D-043): basic `response_format` JSON object/schema,
+      strict tool arguments, and `xgrammar` integration moved to M5 (D-144);
+      here extend to one mask per speculative draft step with rollback in the
+      shared sampler/verify path, and from [Locals](locals-assessment.md)
+      (owner, 2026-10-22), generic over the grammar engine: budget-aware
+      masking, a per-grammar-state minimum-completion table built when the
+      grammar compiles (forced spans and the pushdown stack included) that
+      masks any token after which no valid completion fits in the remaining
+      `max_tokens`, so a length finish always leaves valid JSON or a closed
+      call (check whether xgrammar exposes the table, else build it above it);
+      and canonical forced spans (jump-forward) as certain-acceptance proposals
+      in the speculation scheduler's verify rows, tokenized canonically with
+      the boundary rule and healing, generalizing M3.5's forced begin sequence.
+      Leads, measured after the above exist and only if they pay: tree decoding
+      of a small candidate set with its forced spans in one pass (needs
+      tree-masked attention rows; Locals has no measurement), computing the
+      output head only for the allowed rows when few are allowed, and
+      prompt-lookup drafts walked through the automaton and cut at the first
+      disallowed token (beside the history-copy drafts above).
 - [ ] **Sustained use:** a bounded multi-hour agent/subagent session on the
       pair with repeated switches, branches, cancellations (during I/O and
       while paused included), expiry by capacity and by test-shortened idle
@@ -1870,17 +1870,61 @@ partial-retention benefit workload are pinned before acceptance runs
   moved to M9 passes: repeated speculation keeps its full peak in `J` or
   the owning phase.
 
+## M9.5 — Universal modalities, 3D generation & FITQ  `pending`
+
+Goal: extend llmpalooza's shared component engine, importers, routes, and
+transports across every remaining AI modality, input and output format, running
+natively on GB10 without Python in the hot path, plus the FITQ trellis
+quantization audit (split from M3.10 on 2026-12-09 per D-144 so the single-Spark
+beta ships with the text LLM fleet without waiting on long-tail modalities).
+
+**Entry:** M3.11 exit (independent of the two-Spark M4/M6a/M8 track; required
+before M10 GA). Checkpoints and licenses are audited at entry (note:
+`facebookresearch/sam-3d-objects` uses Meta's SAM License — never vendor or
+copy upstream code; implement the architecture cleanly in Apache-2.0 components
+and import user-provided checkpoints as untrusted prepared artifacts per
+D-002/D-009).
+
+**Scope:**
+
+- [ ] **1. Media & perception modalities:** 3D generation & reconstruction (SAM 3D Objects, SAM 3D Body, TRELLIS/TRELLIS.2/Hunyuan3D/TripoSG, and **Grog3D** [`facebook/grog3d@2ab6dfc7`]: multi-view VGGT-Ω point/camera reconstructor + DINOv3 ViT-L/16 + point-to-voxel local cross-attention + 3× 1.35B sparse-voxel flow-matching DiTs + TRELLIS.2 sparse-voxel shape/PBR VAEs + mesh repair & PBR `.ply`/`.glb` baking; `FAIR Noncommercial Research License` / `DINOv3 License` / `MIT`, imported as untrusted artifacts via safe `pytorch_zip`/safetensors readers per D-002/D-009), dense vision prediction (SAM 2/3, Depth Anything V2, GroundingDINO, RT-DETR), image-to-SVG / OCR (**Unlimited-SVG** [`baidu/Unlimited-SVG@b6398465`, MIT]: `UnlimitedSVGForCausalLM` / `DeepseekOCRForCausalLM` declarative mapping, `DeepEncoder` SAM ViT-B 16× conv downsampler + CLIP-L-14 vision tower + `2D` tile tags + `2048×2048` alpha-on-white pad preprocessor over existing `DeepseekV2` non-MLA MoE decoder; also unlocks DeepSeek-OCR), music/SFX & stem separation (ACE-Step, Stable Audio, MusicGen, Demucs), V2V/ControlNet/LTX-2.5 audio+video/super-resolution (SeedVR2, ESRGAN, RIFE), real-time full-duplex speech-to-speech (Moshi, Qwen-Omni Talker, OpenAI Realtime), and multimodal embeddings & cross-encoder rerankers (`/v1/embeddings`, `/v1/rerank`).
+- [ ] **1b. Ideogram 4.6 dev (`ideogram-ai/Ideogram-4.6-dev@3293483f` `bf16`, `ideogram-ai/Ideogram-4.6-dev-fp8@ba43c51b` `fp8`, & `ideogram-ai/Ideogram-4.6-dev-nf4@9de727a4` `nf4`, `Ideogram46Pipeline`):** Full T2I + precise reference-image editing, shared `bitsandbytes` NF4 support, and shared runtime LoRA support (superseding the open `ideogram-4-fp8` carry-over; gated weights under `LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL`, imported as untrusted user-provided artifacts per D-002/D-009, Apache-2.0 reference code in `ideogram-oss/ideogram4.6`):
+  - 3-component no-CFG `Ideogram46Pipeline` mapping (12-step `V4_6_TURBO_12` flow-matching schedule, dropping `unconditional_transformer/`),
+  - `AutoencoderKLFlux2` VAE encoder import + 4×4 latent patch packing (`ref_in_channels=512`), `ref_latent_proj`, `INPUT_IMAGE_LATENT_INDICATOR`, multi-reference MRoPE grids, and optional `diff_snapback` pixel-preserving blend for `/v1/images/edits`,
+  - Shared dynamic LoRA adapter attach/toggle on the engine + enabling the `Qwen3-VL-8B-Instruct` vision tower in the Ideogram text encoder so the bundled `magic_prompt_lora/` (+ `lm_head.safetensors`) runs natively without loading a second LLM,
+  - Shared `bitsandbytes` 4-bit NF4 container import (`quant_state.bitsandbytes__nf4`, `absmax`, `quant_map`, optional double-quant `nested_absmax`/`nested_quant_map`, and mixed `bf16` keep lists like `nf4_keep_bf16.json`) + on-chip NF4 decode/GEMM kernels,
+  - D-142 quality & ABBA speed qualification + GB10 roofline optimization against `ideogram-oss/ideogram4.6` across all three quants (`bf16`, `fp8` `ideogram_fp8_weight_only`, and `nf4`).
+- [ ] **1c. Additional high-impact capability models (audio diarization, visual RAG, document layout/OCR, talking-head & world-model video, diffusion LLMs, matting):**
+  - **Speaker diarization & streaming VAD:** `pyannote/speaker-diarization-3.1` / `community-1` and `Silero VAD` — stateful streaming VAD, sliding-window speaker segmentation + speaker-embedding clustering, and speaker-attributed `/v1/audio/transcriptions` output.
+  - **Full-page document OCR & dedicated table/layout parser:** `DeepSeek-OCR` (via `DeepEncoder`), `olmOCR` / `Unlimited-OCR-2`, and dedicated layout + table-structure parsing (`Granite-Docling` / `Docling` / `PaddleOCR-VL` / `PP-Structure`-class reading-order, bounding-box, formula, and HTML/Markdown table extraction).
+  - **Late-interaction multi-vector visual retrieval:** `ColQwen2` / `ColPali` — per-patch multi-vector document/page embeddings and fast GPU **MaxSim** late-interaction scoring on `/v1/embeddings` and `/v1/rerank`.
+  - **Audio-driven talking-head / lip-sync video:** `Wan2.2-S2V` / `Hallo3` / `LivePortrait` — frame-aligned audio cross-attention into temporal video DiTs, reference portrait identity preservation, and synchronized A/V muxing.
+  - **Interactive / causal-chunk video world models:** `Matrix-Game` / `HY-World` — causal / block-causal KV-cached streaming video diffusion over WebSocket conditioned on live per-chunk action/camera inputs.
+  - **Open masked / block-diffusion LLMs:** `LLaDA` / `Dream` — bidirectional non-causal iterative parallel unmasking, confidence-guided remasking, and block-diffusion KV caching on concrete open weights (exercising D-068's diffusion-decoding path).
+  - **High-res foreground matting & alpha extraction:** `BiRefNet` / `RMBG-2.0` — multi-scale high-resolution matting decoders producing 4-channel RGBA / alpha-matte outputs (paired with bucket 2's alpha-channel image/video containers).
+- [ ] **2. Extended input/output formats & transports:** MP3/Opus/FLAC/OGG/M4A codecs, WebP/AVIF/16-bit PNG/EXR/alpha-video containers, `.glb`/`.gltf`/`.ply`/point-cloud 3D inputs, and WebSocket bidirectional streaming.
+- [ ] **3. Specialized non-media domains:** Time-series forecasting (Chronos, TimesFM, Moirai), tabular foundation models (TabPFN), VLA/robotics (OpenVLA, π0), and scientific/molecular structure (ESM, Boltz).
+- [ ] **4. FITQ (`Morrowmake/fitq`):** Audit open spec, license (D-003/D-017), container layout, conformance vectors, and checkpoint ecosystem; if approved, add native import + branchless LUT-free decode kernels and qualify on GB10 and RTX 3080 Ti.
+
+**Exit criteria:**
+
+- Every M9.5 target model imports cleanly as a prepared artifact, passes
+  independent reference quality gates, and meets D-142 `>= 1.000×` and GB10
+  hardware-roofline targets; all new HTTP, async job, WebSocket, and MCP routes
+  pass end-to-end serving, batching, memory admission, spill, and cancellation
+  tests on GB10.
+
 ## M10 — Product and first release  `pending`
 
-Goal: the remaining confirmed product scope, and a first tagged 0.x release
+Goal: the remaining confirmed product scope, and a first tagged 0.x GA release
 that a stranger can install from the project's package repository and run
 (owner, 2026-09-23).
 
-**Entry:** M9 exit. The owner may pull an item forward once its dependencies
-exist (for example the Ollama profile or tokenization endpoints after M5, or
-the dashboard after M6's management controls); the release itself waits for
-every earlier exit. Each model added for embeddings or reranking is
-named at entry with its pinned reference engine and numerical
+**Entry:** M9 and M9.5 exits. The owner may pull an item forward once its dependencies
+exist (for example the Ollama chat/generate profile or tokenization endpoints
+after M5, or the dashboard after M6's management controls); the GA release
+itself waits for every earlier exit. Each model added for embeddings or
+reranking is named at entry with its pinned reference engine and numerical
 bounds, declared before native evaluation.
 
 **Scope:**
@@ -1896,9 +1940,11 @@ bounds, declared before native evaluation.
       ID and release, client warm hints, and D-046's `session_id`, `user`
       and `metadata` hints. M5's front door already accepts them as
       advisory preferences, and M6 records `session_id` for release lookup.
-- [ ] **Ollama subset** (D-041, D-045): listing, details, chat and
-      generation with the `keep_alive` mapping, tested with a named
-      Ollama-native client including its load-time bound.
+- [ ] **Ollama subset (remaining inference routes)** (D-041, D-045): read-only
+      discovery (`GET /api/tags`, `POST /api/show`, `GET /api/version`, `GET /`)
+      already landed in M5 (D-144); here add `/api/chat` and `/api/generate`
+      with the `keep_alive` mapping, tested with a named Ollama-native client
+      including its load-time bound.
 - [ ] **Tokenization and diagnostics** (D-043, D-044): vLLM-compatible
       tokenize, detokenize, tokenizer information and prompt rendering; raw
       Completions with standard log-probabilities and bounded token
@@ -1911,12 +1957,12 @@ bounds, declared before native evaluation.
 - [ ] **File inputs** (D-042): text resources. Images, video and audio
       files moved to M3.5 and M4 with their families (D-101); here the
       Ollama profile carries `images` for the models validated there.
-- [ ] **Packaging** (D-027): the signed arm64 apt repository and its signing
-      keys, optional copyleft modules in the default install with a
-      build-time opt-out (D-080), and drain-before-restart upgrades; and,
-      secondary (D-098), an OCI image built from the release `.deb` with
-      its published io_uring seccomp profile and documented run flags,
-      checked by serving a request on a Spark.
+- [ ] **Packaging (GA promotion & OCI)** (D-027): promote the signed Debian/Ubuntu
+      `apt` repository (`arm64` + `amd64`, shipped for beta in M3.11) to GA with
+      optional copyleft modules in the default install + build-time opt-out
+      (D-080) and drain-before-restart upgrades; and, secondary (D-098), an OCI
+      image built from the release `.deb` with its published io_uring seccomp
+      profile and documented run flags, checked by serving a request on a Spark.
 - [ ] **Release readiness** (D-061, D-062): the release checklist, the
       published support matrix, notices and source obligations for every
       shipped profile, and user documentation.
