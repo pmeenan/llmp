@@ -1178,6 +1178,109 @@ Marlin's license is not recorded here yet. No reuse decision is made here.
 | Wider GGML closure (M3) | llama.cpp MIT at the locked pin; widened for DeepSeek V4 Flash and Qwen3.8 Flash on 2026-09-28: the added ggml-cuda units carry no header of their own, and cite only upstream PRs, CCCL issues and the stream-k paper (arXiv 2301.03598) by reference | Done for these models' operations (lock `license.scope`), the NVFP4 MMQ instance unit Qwen3.8's A/B chose included; audit again for the image pipeline's operations. CUTLASS 4.7.1's headers became a lock component of their own for Qwen3.8's prefill ([above](#what-builds-llmpalooza)) |
 | stable-diffusion.cpp graph code (M3) | MIT at `c92d73c4`; its GGML fork's patches are separate | Audit the ported code; audit the fork's patches before any is used |
 
+## M3.10 entry checkpoint license audit (D-002, D-009, D-087)
+
+Checked **2026-12-10** against the archived checkpoints under
+`/mnt/llm/checkpoints/hf/` (`llmp-archive.json`, `README.md` frontmatter and
+license sections, and every `LICENSE`, `LICENSE.txt` and `NOTICE.txt` file
+present) for the 37-checkpoint M3.10 text LLM and drafter fleet in
+[plan.md](plan.md).
+
+Under D-087 ([above](#fast-swap-models-and-baselines-m3-m4)), model weight
+licenses are recorded for information and block no import, execution, baseline
+or support: llmpalooza never distributes weights. Under D-009, llmpalooza's
+native importer reads weights and metadata only and never executes or
+incorporates checkpoint Python files (`*.py`, present in four repos noted
+below).
+
+- **Already audited (1):** `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6c14c6c9442ef83e8f05b5a3c39304f69`
+  is recorded in [M3 pins](#m3-pins); re-verified on 2026-12-10 (card
+  `apache-2.0`, README states it is a mirror of
+  `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`, base
+  `Qwen/Qwen3.8-Flash-Next` under Qwen Community License 1.0, no local license
+  file).
+- **Newly audited (36):** 26 declare `hub.license=apache-2.0` and 10 declare
+  `hub.license=other` (`lfm1.0` ×2, `openmdw-1.1` ×6,
+  `nvidia-nemotron-open-model-license` ×1, `apache-license-2.0` ×1). All 36 are
+  ungated (`hub.gated=false`).
+
+Notable terms and caveats across the 36 newly audited checkpoints:
+
+- **LFM Open License v1.0 (`lfm1.0`, 2 repos):** Apache-2.0-style license by
+  Liquid AI, Inc. with a **Section 5 Commercial Use Limitation** capping
+  commercial use at under USD 10 million annual revenue (qualified non-profit
+  organizations exempt for non-commercial/research use). Both repos ship
+  `LICENSE`; `4d28ca14…` (GGUF) and `9953509c…` (DSpark) differ by two blank
+  lines only.
+- **OpenMDW-1.1 (`openmdw-1.1`, 6 repos):** permissive model license
+  (`https://openmdw.ai/license/1-1/`): retain the agreement and notices on
+  redistribution, defensive patent/copyright termination, no restrictions on
+  outputs, user responsible for clearing third-party rights. Four repos ship
+  `LICENSE` locally (`8a0c5e23…` on both Bolt LiLiCorr repos and Lightning
+  DSpark; `d7c8a9e5…` on Lightning NVFP4 adds a one-line NVIDIA 2026 copyright
+  header and trailing newline).
+- **NVIDIA Nemotron Open Model License (1 repo):**
+  `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4` links the external NVIDIA
+  Nemotron Open Model License (`nvidia.com`) with no local `LICENSE` file; its
+  README notes separate NVIDIA Software License Agreement / AI Product-Specific
+  Terms only when used via NIM (llmpalooza does not use NIM).
+- **Ternary Bonsai (`prism-ml/Ternary-Bonsai-27B-gguf`):** ships Apache-2.0
+  `LICENSE.txt` (`69849221…`) and `NOTICE.txt` (`cef33f95…`, Copyright
+  2026-present Prism ML, Inc., requested attribution `"Created using Bonsai by
+  Prism ML."`, built from `Qwen/Qwen3.6-27B`, Copyright 2026 Alibaba Cloud,
+  Apache-2.0).
+- **Gemma 4 fleet (10 repos):** all 10 declare Apache-2.0 (`nvidia/Gemma-4-31B-IT-NVFP4`
+  tags `hub.license=other` with `license_name=apache-license-2.0`; the other 9
+  tag `hub.license=apache-2.0`), with no local license file. Both
+  `nvidia/Gemma-4-*-NVFP4` cards link `https://ai.google.dev/gemma/apache_2`;
+  all 8 `google/gemma-4-*` and `unsloth/gemma-4-*` cards link
+  `https://ai.google.dev/gemma/docs/gemma_4_license`.
+- **Checkpoint Python files (4 repos, never executed under D-009):**
+  `ibm-granite/granite-4.2-8b-GGUF` (1 parser file),
+  `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB` (12 files),
+  `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4` (4 files), and
+  `RadixArk/Qwen4-35B-A3B-NVFP4` (6 tokenizer/detector/test files). None are
+  executed or incorporated by llmpalooza.
+
+| Checkpoint (`repo@commit`) | Hub license (`license_name`) | Local license / notice files | Notes (base model, link, caveats) |
+| --- | --- | --- | --- |
+| `LiquidAI/LFM2.5-8B-A1B-GGUF@49c14831707011e64d70b2ebd8462ba08d608434` | `other` (`lfm1.0`) | `LICENSE` (`4d28ca14…`, 10,574 B) | LFM Open License v1.0 (Section 5: commercial use < USD 10M revenue); base `LiquidAI/LFM2.5-8B-A1B` |
+| `LiquidAI/LFM2.5-8B-A1B-DSpark-GGUF@7ba04ee5ff05a4baf2681fe5ddda6d736581ccdf` | `other` (`lfm1.0`) | `LICENSE` (`9953509c…`, 10,572 B) | LFM Open License v1.0 (same text as above, −2 blank lines); base `LiquidAI/LFM2.5-8B-A1B-DSpark` |
+| `openbmb/MiniCPM5-2B-GGUF@8ad02b786ab81e33d465e1c80562640c55ab2877` | `apache-2.0` | none | README links `OpenBMB/MiniCPM` Apache-2.0 `LICENSE` |
+| `magnitudedev/MiniCPM5-2B-DSpark-GGUF@fbc306afa97f19283820af3089f9306f7b2051cb` | `apache-2.0` | none | Base `openbmb/MiniCPM5-2B-DSpark-GGUF` |
+| `openbmb/MiniCPM5-15B-A2.5B-GGUF@9f0e57b2c67d789c4d746ea10090653fa37886c9` | `apache-2.0` | none | README links `OpenBMB/MiniCPM` Apache-2.0 `LICENSE` |
+| `openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF@fbb7871fae0a29ca526185497e6aafe15e024e99` | `apache-2.0` | none | README links `OpenBMB/MiniCPM` Apache-2.0 `LICENSE` |
+| `ibm-granite/granite-4.2-8b-GGUF@40810e10af3567962da08f06a982d795f4238bd5` | `apache-2.0` | none | Base `ibm-granite/granite-4.2-8b`; ships `granite_thinking_parser.py` (not executed, D-009) |
+| `mistralai/Mistral-Small-4-119B-2603-NVFP4@084d6258f872f17ebb2e0cd77bed0f1d5c1c1a73` | `apache-2.0` | none | Base `mistralai/Mistral-Small-4-119B-2603` |
+| `mistralai/Mistral-Small-4-119B-2603-eagle@9a8ea22dca0161ff7af7879f4a0000f65314797d` | `apache-2.0` | none | Base `mistralai/Mistral-Small-4-119B-2603` (EAGLE drafter) |
+| `unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721735aa32c035c0f19e738cb3371fd56ff` | `apache-2.0` | none | Base `mistralai/Mistral-Small-4-119B-2603` |
+| `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8ffa353403213d6b9b18aaf8eb684d705a` | `other` (`openmdw-1.1`) | none | Link `https://openmdw.ai/license/1-1/`; base `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16`; ships 12 `.py` files (not executed, D-009) |
+| `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF@e0fecb69cb3e5e4c5e8a056fa2aec98c78e91246` | `other` (`openmdw-1.1`) | none | Link `https://openmdw.ai/license/1-1/`; base `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16` |
+| `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr@abd478065678ee83a93821c4b3f512da24e4cecb` | `other` (`openmdw-1.1`) | `LICENSE` (`8a0c5e23…`, 2,618 B) | OpenMDW-1.1 text + link; base `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB` |
+| `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr-GGUF@182d2987939e12f458298b5d5f6ef98912f4ad6c` | `other` (`openmdw-1.1`) | `LICENSE` (`8a0c5e23…`, 2,618 B) | OpenMDW-1.1 text + link; base `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF` |
+| `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee7596271d1495f6992ae224aefde4410e816b8` | `other` (`openmdw-1.1`) | `LICENSE` (`d7c8a9e5…`, 2,693 B) | OpenMDW-1.1 text with NVIDIA 2026 copyright line + link |
+| `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark@8a0177116d138011e63103110f136ec0ca09ebbf` | `other` (`openmdw-1.1`) | `LICENSE` (`8a0c5e23…`, 2,618 B) | OpenMDW-1.1 text + link; base `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16` |
+| `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f5493e25d631c9f12b5d55c674229923d02` | `other` (`nvidia-nemotron-open-model-license`) | none | Link `https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-nemotron-open-model-license/`; ships 4 `.py` files (not executed, D-009) |
+| `thinkingmachines/Inkling-2-Mini@ed40e7da625f594fc9c4990f5f66be24873c22d7` | `apache-2.0` | none | Link `https://www.apache.org/licenses/LICENSE-2.0` |
+| `unsloth/Inkling-2-Mini-GGUF@8078d149286eec7193795413b9e0643da6d11fa1` | `apache-2.0` | none | Base `thinkingmachines/Inkling-2-Mini` |
+| `unsloth/Inkling-2-Mini-GGUF@ea0c79b2ecd73669e774c8519b79bfabfddbc027` | `apache-2.0` | none | Base `thinkingmachines/Inkling-2-Mini` |
+| `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34c93201c3dfd5e5880fedb0022fc7e34d` | `apache-2.0` | `LICENSE.txt` (`69849221…`, 10,174 B), `NOTICE.txt` (`cef33f95…`, 411 B) | Apache-2.0; `NOTICE.txt` names Prism ML, Inc. and base `Qwen/Qwen3.6-27B` (Alibaba Cloud, Apache-2.0) |
+| `ggml-org/Clef-Flash-GGUF@4a192915ef971886004b5b13294f2b4c7a7fc39d` | `apache-2.0` | none | Base `Cloudflare/clef-flash` |
+| `ggml-org/Clef-GGUF@63840a1a68cb7084c88610cffc328509356b04cb` | `apache-2.0` | none | Base `Cloudflare/clef` |
+| `RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103d0413640b83981af5b9cb932fd0e6d53` | `apache-2.0` | `LICENSE` (`bbedc3fd…`, 11,544 B) | Apache-2.0 (`Copyright 2026 Alibaba Cloud`); base `Qwen/Qwen4-35B-A3B`; ships 6 `.py` files (not executed, D-009) |
+| `RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55c9d0649a91eaf7d4514df15f6c5c95c8` | `apache-2.0` | `LICENSE` (`233865af…`, 11,539 B) | Apache-2.0 (`Copyright 2026 RadixArk`); base `Qwen/Qwen4-35B-A3B` (DFlash2 adapter) |
+| `ggml-org/Qwen4-35B-A3B-GGUF@a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11` | `apache-2.0` | none | Base `Qwen/Qwen4-35B-A3B` |
+| `nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00be84568a6867111c9a68c9c44fdcffe6` | `apache-2.0` (`apache-license-2.0`) | none | Link `https://ai.google.dev/gemma/apache_2`; base `google/gemma-4-26B-A4B-it` |
+| `google/gemma-4-26B-A4B-it-assistant@6e5aaaf4c42b98394530b8fda2e95cadd65c151c` | `apache-2.0` | none | Link `https://ai.google.dev/gemma/docs/gemma_4_license` (MTP assistant) |
+| `unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841` | `apache-2.0` | none | Link `https://ai.google.dev/gemma/docs/gemma_4_license`; base `google/gemma-4-26B-A4B-it` |
+| `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a9b728a548947683219633b25682223ac` | `other` (`apache-license-2.0`) | none | Link `https://ai.google.dev/gemma/apache_2`; card tags `license: other` despite Apache-2.0 name/link; base `google/gemma-4-31B-it` |
+| `google/gemma-4-31B-it-assistant@627c5ec1458b9086b841a91e0512fd31fd2fbbf1` | `apache-2.0` | none | Link `https://ai.google.dev/gemma/docs/gemma_4_license` (MTP assistant) |
+| `unsloth/gemma-4-31B-it-GGUF@c1ac76e99d5513b141e8adde7288b85c3f9c32ec` | `apache-2.0` | none | Link `https://ai.google.dev/gemma/docs/gemma_4_license`; base `google/gemma-4-31B-it` |
+| `google/gemma-4-12B-it-qat-q4_0-gguf@29d097773436b69ff9feafd636ab4cf873786537` | `apache-2.0` | none | Link `https://ai.google.dev/gemma/docs/gemma_4_license`; base `google/gemma-4-12B-it-qat-q4_0-unquantized` |
+| `unsloth/gemma-4-12b-it-GGUF@fc034cfff751157913579611efad8462ac1be606` | `apache-2.0` | none | Link `https://ai.google.dev/gemma/docs/gemma_4_license`; base `google/gemma-4-12B-it` |
+| `unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3` | `apache-2.0` | none | Link `https://ai.google.dev/gemma/docs/gemma_4_license`; base `google/gemma-4-E4B-it` |
+| `unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2` | `apache-2.0` | none | Link `https://ai.google.dev/gemma/docs/gemma_4_license`; base `google/gemma-4-E2B-it` |
+
 ## Audio test clips and decoders (slice P4)
 
 - **The clips.** P4's clips (`docs/experiments/m35-p4-audio/inputs/*.wav`)
