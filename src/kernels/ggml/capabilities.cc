@@ -2733,6 +2733,48 @@ bool AcceptsShortConv(const ex::CapabilityQuery& q) {
   return true;
 }
 
+bool AcceptsGatedShortConv(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::GatedShortConvParams>(q);
+  const auto* bcx = Operand(q, 0);
+  const auto* taps = Operand(q, 1);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || !bcx || !taps || !out || p->owners == 0 ||
+      p->owners > ir::kGatedShortConvOwnersMax || p->save_bx > 1)
+    return false;
+  const std::uint64_t width3 = bcx->ne[0];
+  const std::uint64_t total = bcx->ne[1];
+  const std::uint64_t kernel = taps->ne[0];
+  const std::uint64_t width = taps->ne[1];
+  const std::uint64_t rows_per_owner = total / p->owners;
+  const std::uint64_t prefill_tiles = (rows_per_owner + 15) / 16;
+  const std::array<std::uint64_t, 4> expected_out{width, total, 1, 1};
+  if (bcx->ne[2] != 1 || bcx->ne[3] != 1 || width3 != 3 * width || taps->ne[2] != 1 ||
+      taps->ne[3] != 1 || out->ne != expected_out || kernel < 2 || kernel > 8 ||
+      total % p->owners != 0 || width3 > static_cast<std::uint64_t>(INT32_MAX) ||
+      total > static_cast<std::uint64_t>(INT32_MAX) ||
+      width3 * total > static_cast<std::uint64_t>(INT32_MAX) ||
+      (p->save_bx != 0 && 2 * width * total > static_cast<std::uint64_t>(INT32_MAX)) ||
+      (rows_per_owner > 32 && prefill_tiles * p->owners > 65535))
+    return false;
+  if ((bcx->memory && !PackedOf(bcx, 4)) || (taps->memory && !PackedOf(taps, 4)) ||
+      (out->memory && !PackedOf(out, 4)))
+    return false;
+  if (p->save_bx != 0) {
+    const auto* bx_out = Operand(q, ex::kOutputOperand + 1);
+    if (!bx_out || bx_out->encoding != Encoding::kF32 || bx_out->layout != Layout::kDense ||
+        bx_out->ne != expected_out || (bx_out->memory && !PackedOf(bx_out, 4)))
+      return false;
+  }
+  const std::uint64_t hist_elems = (kernel - 1) * width;
+  for (std::uint8_t o = 0; o < p->owners; ++o) {
+    const auto* h = Operand(q, 3 + o);
+    if (!h || h->encoding != Encoding::kF32 || h->layout != Layout::kDense ||
+        h->ne[0] * h->ne[1] * h->ne[2] * h->ne[3] != hist_elems || (h->memory && !PackedOf(h, 4)))
+      return false;
+  }
+  return true;
+}
+
 bool AcceptsStatelessAttn(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::StatelessAttnParams>(q);
   const auto* queries = Operand(q, 0);
@@ -7749,6 +7791,10 @@ const std::array kEntries = {
     Entry{kShortConvName, Cap(F(FusedKind::kShortConv), kShortConvRules, &AcceptsShortConv, true),
           "; fused causal depthwise short convolution with optional dynamic per-head taps, "
           "residual add, scale, optional addend, and in-place history updates for 1..6 owners"},
+    Entry{kGatedShortConvName,
+          Cap(F(FusedKind::kGatedShortConv), kShortConvRules, &AcceptsGatedShortConv, true),
+          "; fused LFM2 gated causal depthwise short convolution (B*x -> conv1d -> C*y) "
+          "with in-place history update or read-only verify bx save for 1..6 owners"},
     Entry{kDynamicConvName,
           Cap(F(FusedKind::kDynamicConv), kDynamicConvRules, &AcceptsDynamicConv, true),
           "; fused grouped causal dynamic convolution side within uniform segments"},

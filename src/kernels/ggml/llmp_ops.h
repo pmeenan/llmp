@@ -175,6 +175,7 @@ enum class LlmpOp : std::uint8_t {
   kL2Clip,
   kRelu2,
   kShortConv,
+  kGatedShortConv,
   kDynamicConv,
   kBiasedAttn,
   kStatelessAttn,
@@ -324,6 +325,18 @@ ggml_tensor* ShortConv(ggml_context* context, ggml_tensor* x, ggml_tensor* taps,
                        ggml_tensor* addend = nullptr);
 std::expected<void, KernelFailure> CheckShortConv(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunShortConv(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.gated_short_conv (ir kGatedShortConv): LFM2 gated causal depthwise short
+// convolution over 1..6 equal-row owners' F32 [3 * C, O * n] projected (B, C, x)
+// rows with static taps [K, C]. Computes bx = B * x, causal depthwise conv1d
+// over [history, bx], and y = C * conv_out. When save_bx is false, updates each
+// owner's history [(K - 1) * C, 1] in place and outputs [C, O * n]; when save_bx
+// is true (kVerify), leaves histories read-only and outputs [C, O * n, 2] where
+// plane 0 is y and plane 1 is bx.
+ggml_tensor* GatedShortConv(ggml_context* context, ggml_tensor* bcx, ggml_tensor* taps,
+                            std::span<ggml_tensor* const> histories, bool save_bx);
+std::expected<void, KernelFailure> CheckGatedShortConv(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunGatedShortConv(LaunchContext& launch, ggml_tensor* node);
 
 // llmp.dynamic_conv (ir kDynamicConv): grouped causal dynamic convolution side
 // over F32 [W, R] values v, [2*taps*(W/group), R] dynamic coeffs d, and

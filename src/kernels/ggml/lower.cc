@@ -8943,6 +8943,8 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == kRelu2Name;
     case FusedKind::kShortConv:
       return Selected(id) == kShortConvName;
+    case FusedKind::kGatedShortConv:
+      return Selected(id) == kGatedShortConvName;
     case FusedKind::kDynamicConv:
       return Selected(id) == kDynamicConvName;
     case FusedKind::kBiasedAttention:
@@ -10793,6 +10795,40 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       for (std::uint8_t o = 0; o < p.owners; ++o) stores_[histories[o]] = t;
       return {};
     }
+    case FusedKind::kGatedShortConv: {
+      const auto p = n.Params<ir::GatedShortConvParams>();
+      std::array<ggml_tensor*, ir::kGatedShortConvOwnersMax> histories{};
+      if (p.owners == 0 || p.owners > histories.size() || n.nsrc != 3 + std::size_t{p.owners})
+        return Refused("gated_short_conv requires 1..6 owner histories");
+      for (std::uint8_t o = 0; o < p.owners; ++o) histories[o] = src(3 + o);
+      const bool save_bx = p.save_bx != 0;
+      ggml_tensor* t =
+          GatedShortConv(c_, src(0), src(1), std::span(histories).first(p.owners), save_bx);
+      if (t == nullptr) return Refused("gated_short_conv beyond its node");
+      Node(t, id);
+      if (!save_bx) {
+        if (auto valid = Matches(p_.tensor(n.out[0]), t, "gated short conv"); !valid) return valid;
+        set(0, t);
+        for (std::uint8_t o = 0; o < p.owners; ++o) stores_[histories[o]] = t;
+      } else {
+        const std::int64_t width = t->ne[0];
+        const std::int64_t total = t->ne[1];
+        const std::size_t row_bytes = ggml_row_size(t->type, width);
+        const std::size_t plane_bytes = row_bytes * static_cast<std::size_t>(total);
+        ggml_tensor* y_view = ggml_view_2d(c_, t, width, total, row_bytes, 0);
+        ggml_tensor* bx_view = ggml_view_2d(c_, t, width, total, row_bytes, plane_bytes);
+        Node(y_view, id);
+        Node(bx_view, id);
+        if (auto valid = Matches(p_.tensor(n.out[0]), y_view, "gated short conv y"); !valid)
+          return valid;
+        if (auto valid = Matches(p_.tensor(n.out[1]), bx_view, "gated short conv bx"); !valid)
+          return valid;
+        set(0, y_view);
+        set(1, bx_view);
+        placed_root_[n.out[0].v] = t;
+      }
+      return {};
+    }
     case FusedKind::kBiasedAttention: {
       const auto p = n.Params<ir::BiasedAttnParams>();
       auto opt = [&](std::size_t i) -> ggml_tensor* {
@@ -12076,6 +12112,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kShortConv:
             valid = CheckShortConv(node);
             break;
+          case LlmpOp::kGatedShortConv:
+            valid = CheckGatedShortConv(node);
+            break;
           case LlmpOp::kDynamicConv:
             valid = CheckDynamicConv(node);
             break;
@@ -12187,6 +12226,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kDualGateProjTanhMix) ||
           n.key == ir::Fused(FusedKind::kL2Clip) || n.key == ir::Fused(FusedKind::kRelu2) ||
           n.key == ir::Fused(FusedKind::kShortConv) ||
+          n.key == ir::Fused(FusedKind::kGatedShortConv) ||
           n.key == ir::Fused(FusedKind::kDynamicConv) ||
           n.key == ir::Fused(FusedKind::kBiasedAttention) ||
           n.key == ir::Fused(FusedKind::kOwnerBiasedAttention) ||
@@ -13048,6 +13088,7 @@ ir::TensorId WithinRoot(const ir::Graph& graph, ir::TensorId root) {
       n.key == ir::Fused(FusedKind::kHcPrep) || n.key == ir::Fused(FusedKind::kHcFold) ||
       n.key == ir::Fused(FusedKind::kMoeRouter) || n.key == ir::Fused(FusedKind::kGdnGates) ||
       n.key == ir::Fused(FusedKind::kGdnGateProducts) ||
+      n.key == ir::Fused(FusedKind::kGatedShortConv) ||
       n.key == ir::Primitive(Op::kGatedDeltaNet) || n.key == ir::Fused(FusedKind::kSsmScan) ||
       n.key == ir::Fused(FusedKind::kSsmChunk) || n.key == ir::Fused(FusedKind::kGdnChunk) ||
       n.key == ir::Fused(FusedKind::kBf16SiblingProducts) ||
@@ -13259,6 +13300,13 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
     }
     if (made.key == ir::Fused(FusedKind::kGdnGateProducts)) {
       return rows(1).ne(1) * rows(0).ne(1) * 2 * sizeof(float);
+    }
+    if (made.key == ir::Fused(FusedKind::kGatedShortConv) &&
+        made.Params<ir::GatedShortConvParams>().save_bx != 0) {
+      const auto own = planner::RootBytes(t);
+      if (!own || *own > std::numeric_limits<std::uint64_t>::max() / 2)
+        return std::numeric_limits<std::uint64_t>::max();
+      return *own * 2;
     }
     if (made.key == ir::Fused(FusedKind::kBf16SiblingProducts)) {
       const std::size_t count = made.nout;

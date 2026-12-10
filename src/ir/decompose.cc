@@ -1249,6 +1249,97 @@ Outputs DecomposeShortConv(D& d, const ParamBytes& params) {
   return One(out);
 }
 
+Outputs DecomposeGatedShortConv(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(4, kMaxSources)) {
+    return {};
+  }
+  const auto p = Get<GatedShortConvParams>(params);
+  const std::size_t owners = d.count() >= 3 ? d.count() - 3 : 0;
+  if (!d.check(d.count() >= 3 && p.owners == owners && owners >= 1 &&
+                   owners <= kGatedShortConvOwnersMax && p.save_bx <= 1,
+               GraphError::kParams, "gated_short_conv requires 1..6 owners and save_bx in {0, 1}")) {
+    return {};
+  }
+  const TensorDesc bcxt = d.t(d.s(0));
+  const TensorDesc wt = d.t(d.s(1));
+  const std::uint64_t width3 = bcxt.ne(0);
+  const std::uint64_t total = bcxt.ne(1);
+  const std::uint64_t kernel = wt.ne(0);
+  const std::uint64_t width = wt.ne(1);
+  if (!d.check(bcxt.format.encoding == format::Encoding::kF32 &&
+                   wt.format.encoding == format::Encoding::kF32 && bcxt.ne(2) == 1 &&
+                   bcxt.ne(3) == 1 && wt.ne(2) == 1 && wt.ne(3) == 1 && kernel >= 2 &&
+                   width3 == 3 * width && total % owners == 0,
+               GraphError::kShape,
+               "gated_short_conv expects F32 [3*C, O*n] bcx and [K, C] taps with K >= 2")) {
+    return {};
+  }
+  const std::uint64_t hist = kernel - 1;
+  const std::uint64_t n = total / owners;
+  const TensorId bcx_packed = d.Packed(d.s(0));
+  if (!b.ok()) return {};
+  const TensorDesc bd = d.t(bcx_packed);
+  const Nb slice_nb{bd.nb[0], bd.nb[1], bd.nb[2], bd.nb[3]};
+  const TensorId b_gate = b.Cont(b.View(bcx_packed, S(width, total), slice_nb, 0));
+  const TensorId c_gate =
+      b.Cont(b.View(bcx_packed, S(width, total), slice_nb, width * bd.nb[0]));
+  const TensorId x_in =
+      b.Cont(b.View(bcx_packed, S(width, total), slice_nb, 2 * width * bd.nb[0]));
+  const TensorId bx = b.Mul(b_gate, x_in);
+  const TensorId bx3 = b.Reshape(bx, S(width, total, 1));
+  const TensorId c3 = b.Reshape(c_gate, S(width, total, 1));
+  if (!b.ok()) return {};
+  const TensorDesc bx3d = d.t(bx3);
+  const TensorDesc c3d = d.t(c3);
+  std::vector<TensorId> histories(owners);
+  for (std::size_t o = 0; o < owners; ++o) {
+    const TensorDesc hd = d.t(d.s(3 + o));
+    if (!d.check(hd.format.encoding == format::Encoding::kF32 &&
+                     hd.ne(0) * hd.ne(1) * hd.ne(2) * hd.ne(3) == hist * width,
+                 GraphError::kShape,
+                 "gated_short_conv history must be F32 of (K-1)*C elements")) {
+      return {};
+    }
+    histories[o] = b.Reshape(d.Packed(d.s(3 + o)), S(hist, width, 1));
+  }
+  TensorId joined{};
+  for (std::size_t o = 0; o < owners; ++o) {
+    const TensorId mine_bx =
+        owners == 1
+            ? bx3
+            : b.View(bx3, S(width, n, 1),
+                     Nb{bx3d.nb[0], bx3d.nb[1], bx3d.nb[1] * n, bx3d.nb[1] * n},
+                     o * n * bx3d.nb[1]);
+    const TensorId mine_c =
+        owners == 1
+            ? c3
+            : b.View(c3, S(width, n, 1), Nb{c3d.nb[0], c3d.nb[1], c3d.nb[1] * n, c3d.nb[1] * n},
+                     o * n * c3d.nb[1]);
+    const TensorId input = b.Concat(histories[o], b.Cont(b.Transpose(mine_bx)), 0);
+    if (!b.ok()) return {};
+    if (p.save_bx == 0) {
+      const TensorDesc it = d.t(input);
+      const TensorId tail =
+          b.View(input, S(hist, width, 1), Nb{it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
+                 (it.ne(0) - hist) * it.nb[0]);
+      b.CacheStore(d.s(3 + o), b.Reshape(b.Cont(tail), S(hist * width, 1)), d.s(2));
+    }
+    const TensorId conv_out = b.SsmConv(input, d.s(1));
+    const TensorId y = b.Mul(mine_c, conv_out);
+    joined = joined.valid() ? b.Concat(joined, y, 1) : y;
+  }
+  const TensorId y_out = b.Reshape(joined, S(width, total));
+  if (p.save_bx != 0) {
+    Outputs o;
+    o.ids[0] = y_out;
+    o.ids[1] = bx;
+    o.n = (y_out.valid() && bx.valid()) ? 2 : 0;
+    return o;
+  }
+  return One(y_out);
+}
+
 Outputs DecomposeDualRmsNormConcat(D& d, const ParamBytes& params) {
   if (!d.need(2, 2)) {
     return {};

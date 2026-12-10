@@ -7878,6 +7878,273 @@ std::expected<void, KernelFailure> RunShortConv(LaunchContext& launch, ggml_tens
 
 namespace {
 
+// Decode / verify / short-sequence kernel (n <= 32): one launch computes all
+// owners' gated short-conv outputs (bx = B * x, y = C * conv1d(bx)) and either
+// updates histories in place (!kSaveBx) or writes bx to plane 1 (kSaveBx) with
+// histories read-only for speculative kCommit. Specialized for kKernel == 3
+// (LFM2 l_cache = 3, zero local-memory stack frame).
+template <bool kSaveBx, int kKernel>
+__global__ void __launch_bounds__(256)
+    GatedShortConvDecodeKernel(const float* bcx, const float* taps, ShortConvHistPtrs hists,
+                               float* __restrict__ out_y, float* __restrict__ out_bx, int width,
+                               int n, int kernel, bool preload_taps) {
+  ggml_cuda_pdl_lc();
+  const int c = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
+  if (c >= width) return;
+  const int o = static_cast<int>(blockIdx.y);
+  const std::int64_t base_t = static_cast<std::int64_t>(o) * n;
+  const std::int64_t stride3 = static_cast<std::int64_t>(width) * 3;
+
+  if constexpr (kKernel == 3) {
+    float* hist = SelectShortConvHist(hists, o) + (static_cast<std::int64_t>(c) * 2);
+    const float* tap_row = taps + (static_cast<std::int64_t>(c) * 3);
+    if (preload_taps && (threadIdx.x & 7U) == 0U) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(tap_row));
+    }
+    ggml_cuda_pdl_sync();
+    asm volatile("" : : : "memory");
+    const float w0 = tap_row[0];
+    const float w1 = tap_row[1];
+    const float w2 = tap_row[2];
+    float h0 = hist[0];
+    float h1 = hist[1];
+    for (int t = 0; t < n; ++t) {
+      const std::int64_t gt = base_t + t;
+      const float* row = bcx + (gt * stride3);
+      const float b = row[c];
+      const float cg = row[width + c];
+      const float xv = row[(2 * width) + c];
+      const float bx = __fmul_rn(b, xv);
+      if constexpr (kSaveBx) {
+        out_bx[(gt * width) + c] = bx;
+      }
+      float sum = fmaf(w0, h0, 0.0f);
+      sum = fmaf(w1, h1, sum);
+      sum = fmaf(w2, bx, sum);
+      out_y[(gt * width) + c] = __fmul_rn(cg, sum);
+      h0 = h1;
+      h1 = bx;
+    }
+    if constexpr (!kSaveBx) {
+      hist[0] = h0;
+      hist[1] = h1;
+    }
+    return;
+  }
+
+  ggml_cuda_pdl_sync();
+  const int hist_len = kernel - 1;
+  float* hist = SelectShortConvHist(hists, o) + (static_cast<std::int64_t>(c) * hist_len);
+  const float* tap_row = taps + (static_cast<std::int64_t>(c) * kernel);
+
+  float w[kShortConvMaxK];
+  for (int j = 0; j < kernel; ++j) w[j] = tap_row[j];
+  float win[kShortConvMaxK - 1];
+  for (int j = 0; j < hist_len; ++j) win[j] = hist[j];
+
+  for (int t = 0; t < n; ++t) {
+    const std::int64_t gt = base_t + t;
+    const float* row = bcx + (gt * stride3);
+    const float b = row[c];
+    const float cg = row[width + c];
+    const float xv = row[(2 * width) + c];
+    const float bx = __fmul_rn(b, xv);
+    if constexpr (kSaveBx) {
+      out_bx[(gt * width) + c] = bx;
+    }
+    float sum = 0.0f;
+    for (int j = 0; j < hist_len; ++j) {
+      sum = fmaf(w[j], win[j], sum);
+    }
+    sum = fmaf(w[hist_len], bx, sum);
+    out_y[(gt * width) + c] = __fmul_rn(cg, sum);
+    for (int j = 0; j < hist_len - 1; ++j) win[j] = win[j + 1];
+    win[hist_len - 1] = bx;
+  }
+  if constexpr (!kSaveBx) {
+    for (int j = 0; j < hist_len; ++j) hist[j] = win[j];
+  }
+}
+
+// Prefill / long-verify kernel (n > 32): tiled in time so all SMs stay
+// saturated; history is read-only here and (when !kSaveBx) updated afterward by
+// GatedShortConvHistoryTailKernel.
+template <bool kSaveBx, int kKernel>
+__global__ void __launch_bounds__(256)
+    GatedShortConvPrefillKernel(const float* bcx, const float* taps, ShortConvHistPtrs hists,
+                                float* __restrict__ out_y, float* __restrict__ out_bx, int width,
+                                int n, int tile_t, int tiles_per_owner, int kernel,
+                                bool preload_taps) {
+  ggml_cuda_pdl_lc();
+  const int c = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
+  if (c >= width) return;
+  const int o = static_cast<int>(blockIdx.y) / tiles_per_owner;
+  const int tile = static_cast<int>(blockIdx.y) % tiles_per_owner;
+  const int t0 = tile * tile_t;
+  const int t1 = min(t0 + tile_t, n);
+  const std::int64_t base_t = static_cast<std::int64_t>(o) * n;
+  const std::int64_t stride3 = static_cast<std::int64_t>(width) * 3;
+
+  if constexpr (kKernel == 3) {
+    const float* tap_row = taps + (static_cast<std::int64_t>(c) * 3);
+    if (preload_taps && (threadIdx.x & 7U) == 0U) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(tap_row));
+    }
+    ggml_cuda_pdl_sync();
+    asm volatile("" : : : "memory");
+    const float w0 = tap_row[0];
+    const float w1 = tap_row[1];
+    const float w2 = tap_row[2];
+    const float* hist = SelectShortConvHist(hists, o) + (static_cast<std::int64_t>(c) * 2);
+    const auto load_bx = [&](int t_idx) -> float {
+      if (t_idx < 0) return hist[t_idx + 2];
+      const float* prev = bcx + ((base_t + t_idx) * stride3);
+      return __fmul_rn(prev[c], prev[(2 * width) + c]);
+    };
+    float h0 = load_bx(t0 - 2);
+    float h1 = load_bx(t0 - 1);
+    for (int t = t0; t < t1; ++t) {
+      const std::int64_t gt = base_t + t;
+      const float* row = bcx + (gt * stride3);
+      const float b = row[c];
+      const float cg = row[width + c];
+      const float xv = row[(2 * width) + c];
+      const float bx = __fmul_rn(b, xv);
+      if constexpr (kSaveBx) {
+        out_bx[(gt * width) + c] = bx;
+      }
+      float sum = fmaf(w0, h0, 0.0f);
+      sum = fmaf(w1, h1, sum);
+      sum = fmaf(w2, bx, sum);
+      out_y[(gt * width) + c] = __fmul_rn(cg, sum);
+      h0 = h1;
+      h1 = bx;
+    }
+    return;
+  }
+
+  ggml_cuda_pdl_sync();
+  const int hist_len = kernel - 1;
+  const float* hist = SelectShortConvHist(hists, o) + (static_cast<std::int64_t>(c) * hist_len);
+  const float* tap_row = taps + (static_cast<std::int64_t>(c) * kernel);
+
+  float w[kShortConvMaxK];
+  for (int j = 0; j < kernel; ++j) w[j] = tap_row[j];
+  float win[kShortConvMaxK - 1];
+  for (int j = 0; j < hist_len; ++j) {
+    const int src_t = t0 - hist_len + j;
+    if (src_t < 0) {
+      win[j] = hist[src_t + hist_len];
+    } else {
+      const float* prev = bcx + ((base_t + src_t) * stride3);
+      win[j] = __fmul_rn(prev[c], prev[(2 * width) + c]);
+    }
+  }
+
+  for (int t = t0; t < t1; ++t) {
+    const std::int64_t gt = base_t + t;
+    const float* row = bcx + (gt * stride3);
+    const float b = row[c];
+    const float cg = row[width + c];
+    const float xv = row[(2 * width) + c];
+    const float bx = __fmul_rn(b, xv);
+    if constexpr (kSaveBx) {
+      out_bx[(gt * width) + c] = bx;
+    }
+    float sum = 0.0f;
+    for (int j = 0; j < hist_len; ++j) {
+      sum = fmaf(w[j], win[j], sum);
+    }
+    sum = fmaf(w[hist_len], bx, sum);
+    out_y[(gt * width) + c] = __fmul_rn(cg, sum);
+    for (int j = 0; j < hist_len - 1; ++j) win[j] = win[j + 1];
+    win[hist_len - 1] = bx;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    GatedShortConvHistoryTailKernel(const float* bcx, ShortConvHistPtrs hists, int width, int n,
+                                    int hist_len) {
+  ggml_cuda_pdl_lc();
+  const int c = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
+  if (c >= width) return;
+  const int o = static_cast<int>(blockIdx.y);
+  const std::int64_t base_t = static_cast<std::int64_t>(o) * n;
+  const std::int64_t stride3 = static_cast<std::int64_t>(width) * 3;
+  float* hist = SelectShortConvHist(hists, o) + (static_cast<std::int64_t>(c) * hist_len);
+  ggml_cuda_pdl_sync();
+  for (int j = 0; j < hist_len; ++j) {
+    const int src_t = n - hist_len + j;
+    const float* row = bcx + ((base_t + src_t) * stride3);
+    hist[j] = __fmul_rn(row[c], row[(2 * width) + c]);
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunGatedShortConv(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckGatedShortConv(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* bcx = node->src[0];
+    const ggml_tensor* taps = node->src[1];
+    const int owners = LlmpOpInt(node, 0);
+    const bool save_bx = LlmpOpInt(node, 1) != 0;
+    const int width = static_cast<int>(taps->ne[1]);
+    const int total = static_cast<int>(bcx->ne[1]);
+    const int n = total / owners;
+    const int kernel = static_cast<int>(taps->ne[0]);
+    ShortConvHistPtrs hists{};
+    for (int o = 0; o < owners; ++o) {
+      hists.ptr[o] = static_cast<float*>(node->src[2 + o]->data);
+    }
+    float* out_y = static_cast<float*>(node->data);
+    float* out_bx = save_bx ? (out_y + (static_cast<std::int64_t>(width) * total)) : nullptr;
+    const auto c_blocks = static_cast<unsigned>((width + 255) / 256);
+    const bool preload_taps = IsStaticWeightTensor(taps);
+    cudaStream_t stream = context.stream();
+    const auto launch_pair = [&]<bool kSave, int kK>() {
+      if (n <= 32) {
+        const auto lp = ggml_cuda_kernel_launch_params(
+            dim3(c_blocks, static_cast<unsigned>(owners)), dim3(256), 0, stream);
+        ggml_cuda_kernel_launch(GatedShortConvDecodeKernel<kSave, kK>, lp,
+                                static_cast<const float*>(bcx->data),
+                                static_cast<const float*>(taps->data), hists, out_y, out_bx, width,
+                                n, kernel, preload_taps);
+      } else {
+        const int tile_t = n >= 512 ? 128 : (n >= 256 ? 64 : kShortConvTileT);
+        const int tiles = (n + tile_t - 1) / tile_t;
+        const auto lp = ggml_cuda_kernel_launch_params(
+            dim3(c_blocks, static_cast<unsigned>(tiles * owners)), dim3(256), 0, stream);
+        ggml_cuda_kernel_launch(GatedShortConvPrefillKernel<kSave, kK>, lp,
+                                static_cast<const float*>(bcx->data),
+                                static_cast<const float*>(taps->data), hists, out_y, out_bx, width,
+                                n, tile_t, tiles, kernel, preload_taps);
+        if constexpr (!kSave) {
+          const auto tail_lp = ggml_cuda_kernel_launch_params(
+              dim3(c_blocks, static_cast<unsigned>(owners)), dim3(256), 0, stream);
+          ggml_cuda_kernel_launch(GatedShortConvHistoryTailKernel, tail_lp,
+                                  static_cast<const float*>(bcx->data), hists, width, n,
+                                  kernel - 1);
+        }
+      }
+    };
+    const auto dispatch_k = [&]<bool kSave>() {
+      if (kernel == 3) {
+        launch_pair.template operator()<kSave, 3>();
+      } else {
+        launch_pair.template operator()<kSave, 0>();
+      }
+    };
+    if (save_bx) {
+      dispatch_k.template operator()<true>();
+    } else {
+      dispatch_k.template operator()<false>();
+    }
+  });
+}
+
+namespace {
+
 struct ShortConvPrepSideArgs {
   const float* x = nullptr;
   const float* taps = nullptr;

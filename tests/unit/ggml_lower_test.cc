@@ -5870,4 +5870,70 @@ TEST(GgmlLowerTest, HcCorridorTiledLowersQuantizedWeightsForPrefillOnly) {
   }
 }
 
+TEST(GgmlLowerTest, GatedShortConvVerifyLowersBothPlanes) {
+  const ex::Registry registry = PlanningRegistry();
+  const pl::PlanOptions aligned_opts{
+      .written = &kg::WrittenBytes,
+      .within = &kg::WithinRoot,
+      .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
+  for (const std::uint8_t save_bx : {std::uint8_t{0}, std::uint8_t{1}}) {
+    SCOPED_TRACE(save_bx == 0 ? "update" : "verify_save_bx");
+    ir::Builder b;
+    const auto bcx = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({192, 6})));
+    const ir::WeightRef taps_ref{.component = 0, .role = 1};
+    const auto taps = b.Weight(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({3, 64})),
+                               taps_ref);
+    const auto idx = b.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({1})));
+    const ir::StateRef h0_ref{.tensor = 0, .layer = 0, .segment = 0};
+    const ir::StateRef h1_ref{.tensor = 0, .layer = 0, .segment = 1};
+    const auto h0 =
+        b.State(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({128, 1})), h0_ref);
+    const auto h1 =
+        b.State(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({128, 1})), h1_ref);
+    const auto outs = b.Fused(ir::FusedKind::kGatedShortConv, std::array{bcx, taps, idx, h0, h1},
+                              ir::GatedShortConvParams{.owners = 2, .save_bx = save_bx});
+    b.Output(outs[0]);
+    if (save_bx != 0) b.Output(outs[1]);
+
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = {{.tensor = bcx, .kind = co::InputKind::kFeatures},
+                   {.tensor = idx, .kind = co::InputKind::kStoreCells}},
+        .weights = {{.tensor = taps, .ref = taps_ref, .parts = {{"taps", llmp::format::PartRole::kData}}}},
+        .state = {{.tensor = h0, .ref = h0_ref, .read = true, .written = save_bx == 0},
+                  {.tensor = h1, .ref = h1_ref, .read = true, .written = save_bx == 0}},
+    };
+    const pl::StepShape shape{
+        .phase = save_bx != 0 ? pl::Phase::kVerify : pl::Phase::kPrefill,
+        .segments = {{.rows = 3, .outputs = 3}, {.rows = 3, .outputs = 3}},
+    };
+    pl::PlanOptions opts = aligned_opts;
+    opts.staged = {bcx, idx};
+    opts.shape = &shape;
+    const pl::DeviceFacts device =
+        kg::CompiledFor(kGb10) ? Gb10() : pl::DeviceFacts{.device_class = "sm_86", .arch = 86};
+    const auto plan = pl::Plan(step.graph.Clone(), registry, device, {}, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 26U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef&, llmp::format::PartRole) -> std::uint64_t {
+      return 0x60000000ULL;
+    };
+    addr.state = [](const ir::StateRef& ref) -> std::uint64_t {
+      return 0x70000000ULL + (static_cast<std::uint64_t>(ref.segment) * 0x10000ULL);
+    };
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    const auto it = std::ranges::find_if(lowered->plan.steps, [](const auto& s) {
+      return s.implementation == kg::kGatedShortConvName;
+    });
+    ASSERT_NE(it, lowered->plan.steps.end());
+  }
+}
+
 }  // namespace

@@ -43,6 +43,7 @@
 #include "spec/mapping.h"
 #include "spec/mappings/dense.h"
 #include "spec/mappings/dsv4.h"
+#include "spec/mappings/lfm2.h"
 #include "spec/mappings/frontier.h"
 #include "spec/mappings/gemma2.h"
 #include "spec/mappings/gemma3.h"
@@ -3108,6 +3109,174 @@ TEST(MappingTest, SynthesizeNemotronHWithMambaAttentionAndMoeLayers) {
     collide.layer_type_codes = kCollideSymbols;
     EXPECT_FALSE(ValidateMapping(collide).has_value());
   }
+}
+
+TEST(MappingTest, SynthesizeLfm2MoeAndDense) {
+  // Exact LiquidAI/LFM2.5-8B-A1B-GGUF@49c14831 hybrid layout:
+  // 24L: 6 GQA at [2, 6, 10, 14, 18, 21], 18 shortconv (l_cache = 3),
+  // 2 leading dense FFN + 22 MoE (32 experts, top_k = 4, sigmoid + exp_probs_b.bias),
+  // token_embd_norm.weight as final_norm, tied embeddings.
+  constexpr std::uint64_t kLayers = 24;
+  constexpr std::uint64_t kWidth = 2048;
+  constexpr std::uint64_t kFfn = 7168;
+  constexpr std::uint64_t kExpFfn = 1792;
+  constexpr std::uint64_t kVocab = 128000;
+  constexpr std::uint64_t kExperts = 32;
+  constexpr std::array<std::int64_t, kLayers> kKvHeads{
+      0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 8, 0, 0};
+
+  const auto add_t = [](Source& s, std::string name, format::Encoding enc,
+                        std::initializer_list<std::uint64_t> ne, bool experts = false) {
+    const auto layout =
+        (enc == format::Encoding::kF32 || enc == format::Encoding::kF16 ||
+         enc == format::Encoding::kBF16)
+            ? format::Layout::kDense
+            : format::Layout::kGgmlBlocks;
+    s.tensors.push_back({.name = std::move(name),
+                         .format = format::TensorFormat{
+                             .encoding = enc, .layout = layout, .shape = ir::ShapeOf(ne)},
+                         .experts = experts});
+  };
+
+  Source source{.architecture = "lfm2moe", .container = "gguf"};
+  add_t(source, "token_embd.weight", format::Encoding::kQ6_K, {kWidth, kVocab});
+  add_t(source, "token_embd_norm.weight", format::Encoding::kF32, {kWidth});
+  for (std::uint64_t i = 0; i < kLayers; ++i) {
+    const std::string p = std::format("blk.{}.", i);
+    add_t(source, p + "attn_norm.weight", format::Encoding::kF32, {kWidth});
+    if (kKvHeads[i] > 0) {
+      add_t(source, p + "attn_q.weight", format::Encoding::kQ4_K, {kWidth, kWidth});
+      add_t(source, p + "attn_k.weight", format::Encoding::kQ4_K, {kWidth, 512});
+      add_t(source, p + "attn_v.weight", format::Encoding::kQ4_K, {kWidth, 512});
+      add_t(source, p + "attn_output.weight", format::Encoding::kQ4_K, {kWidth, kWidth});
+      add_t(source, p + "attn_q_norm.weight", format::Encoding::kF32, {64});
+      add_t(source, p + "attn_k_norm.weight", format::Encoding::kF32, {64});
+    } else {
+      add_t(source, p + "shortconv.in_proj.weight", format::Encoding::kQ4_K, {kWidth, 3 * kWidth});
+      add_t(source, p + "shortconv.conv.weight", format::Encoding::kF32, {3, kWidth});
+      add_t(source, p + "shortconv.out_proj.weight", format::Encoding::kQ4_K, {kWidth, kWidth});
+    }
+    add_t(source, p + "ffn_norm.weight", format::Encoding::kF32, {kWidth});
+    if (i < 2) {
+      add_t(source, p + "ffn_gate.weight", format::Encoding::kQ4_K, {kWidth, kFfn});
+      add_t(source, p + "ffn_up.weight", format::Encoding::kQ4_K, {kWidth, kFfn});
+      add_t(source, p + "ffn_down.weight", format::Encoding::kQ6_K, {kFfn, kWidth});
+    } else {
+      add_t(source, p + "ffn_gate_inp.weight", format::Encoding::kF32, {kWidth, kExperts});
+      add_t(source, p + "exp_probs_b.bias", format::Encoding::kF32, {kExperts});
+      add_t(source, p + "ffn_gate_exps.weight", format::Encoding::kQ4_K,
+            {kWidth, kExpFfn, kExperts}, true);
+      add_t(source, p + "ffn_up_exps.weight", format::Encoding::kQ4_K,
+            {kWidth, kExpFfn, kExperts}, true);
+      add_t(source, p + "ffn_down_exps.weight", format::Encoding::kQ6_K,
+            {kExpFfn, kWidth, kExperts}, true);
+    }
+  }
+
+  const std::vector<SourceValue> values{
+      {.key = "lfm2moe.block_count", .value = std::int64_t{kLayers}},
+      {.key = "lfm2moe.context_length", .value = std::int64_t{128000}},
+      {.key = "lfm2moe.embedding_length", .value = std::int64_t{kWidth}},
+      {.key = "lfm2moe.feed_forward_length", .value = std::int64_t{kFfn}},
+      {.key = "lfm2moe.attention.head_count", .value = std::int64_t{32}},
+      {.key = "lfm2moe.attention.head_count_kv",
+       .value = std::vector<std::int64_t>(kKvHeads.begin(), kKvHeads.end())},
+      {.key = "lfm2moe.rope.freq_base", .value = 5000000.0},
+      {.key = "lfm2moe.attention.layer_norm_rms_epsilon", .value = 1e-5},
+      {.key = "lfm2moe.expert_count", .value = std::int64_t{kExperts}},
+      {.key = "lfm2moe.expert_used_count", .value = std::int64_t{4}},
+      {.key = "lfm2moe.expert_feed_forward_length", .value = std::int64_t{kExpFfn}},
+      {.key = "lfm2moe.leading_dense_block_count", .value = std::int64_t{2}},
+      {.key = "lfm2moe.expert_gating_func", .value = std::int64_t{2}},
+      {.key = "lfm2moe.vocab_size", .value = std::int64_t{kVocab}},
+      {.key = "lfm2moe.shortconv.l_cache", .value = std::int64_t{3}},
+  };
+
+  const auto* mapping = FindMapping("lfm2moe", "gguf");
+  ASSERT_NE(mapping, nullptr);
+  const auto spec = Synthesize(*mapping, source, values);
+  ASSERT_TRUE(spec.has_value()) << spec.error();
+  ASSERT_EQ(spec->stages.size(), 1U);
+  ASSERT_EQ(spec->stages[0].layers.size(), kLayers);
+  EXPECT_TRUE(Validate(*spec).has_value());
+  const auto comp_valid = components::ValidateSpec(*spec, source.tensors);
+  EXPECT_TRUE(comp_valid.has_value()) << (comp_valid ? "" : comp_valid.error());
+
+  std::size_t attn_count = 0;
+  std::size_t conv_count = 0;
+  std::size_t dense_count = 0;
+  std::size_t moe_count = 0;
+  for (std::uint64_t i = 0; i < kLayers; ++i) {
+    const auto& comps = spec->stages[0].layers[i].components;
+    ASSERT_EQ(comps.size(), 2U);
+    if (kKvHeads[i] > 0) {
+      ++attn_count;
+      EXPECT_EQ(comps[0].kind, "attention.dense");
+      EXPECT_EQ(std::get<std::string>(comps[0].Find("rotation")->value), "neox");
+      EXPECT_TRUE(std::get<bool>(comps[0].Find("qk_norm")->value));
+    } else {
+      ++conv_count;
+      EXPECT_EQ(comps[0].kind, "conv.gated_short");
+      EXPECT_EQ(std::get<std::int64_t>(comps[0].Find("kernel")->value), 3);
+    }
+    if (i < 2) {
+      ++dense_count;
+      EXPECT_EQ(comps[1].kind, "ffn.glu");
+    } else {
+      ++moe_count;
+      EXPECT_EQ(comps[1].kind, "ffn.moe");
+      EXPECT_EQ(std::get<std::string>(comps[1].Find("router")->value), "sigmoid_topk");
+      EXPECT_TRUE(std::get<bool>(comps[1].Find("router_bias")->value));
+    }
+  }
+  EXPECT_EQ(attn_count, 6U);
+  EXPECT_EQ(conv_count, 18U);
+  EXPECT_EQ(dense_count, 2U);
+  EXPECT_EQ(moe_count, 22U);
+
+  // Dense lfm2 (no experts): 2 layers (1 shortconv + 1 attention), both ffn.glu.
+  Source dense_src{.architecture = "lfm2", .container = "gguf"};
+  add_t(dense_src, "token_embd.weight", format::Encoding::kF16, {64, 256});
+  add_t(dense_src, "token_embd_norm.weight", format::Encoding::kF32, {64});
+  add_t(dense_src, "blk.0.attn_norm.weight", format::Encoding::kF32, {64});
+  add_t(dense_src, "blk.0.shortconv.in_proj.weight", format::Encoding::kF16, {64, 192});
+  add_t(dense_src, "blk.0.shortconv.conv.weight", format::Encoding::kF32, {3, 64});
+  add_t(dense_src, "blk.0.shortconv.out_proj.weight", format::Encoding::kF16, {64, 64});
+  add_t(dense_src, "blk.0.ffn_norm.weight", format::Encoding::kF32, {64});
+  add_t(dense_src, "blk.0.ffn_gate.weight", format::Encoding::kF16, {64, 128});
+  add_t(dense_src, "blk.0.ffn_up.weight", format::Encoding::kF16, {64, 128});
+  add_t(dense_src, "blk.0.ffn_down.weight", format::Encoding::kF16, {128, 64});
+  add_t(dense_src, "blk.1.attn_norm.weight", format::Encoding::kF32, {64});
+  add_t(dense_src, "blk.1.attn_q.weight", format::Encoding::kF16, {64, 64});
+  add_t(dense_src, "blk.1.attn_k.weight", format::Encoding::kF16, {64, 32});
+  add_t(dense_src, "blk.1.attn_v.weight", format::Encoding::kF16, {64, 32});
+  add_t(dense_src, "blk.1.attn_output.weight", format::Encoding::kF16, {64, 64});
+  add_t(dense_src, "blk.1.attn_q_norm.weight", format::Encoding::kF32, {16});
+  add_t(dense_src, "blk.1.attn_k_norm.weight", format::Encoding::kF32, {16});
+  add_t(dense_src, "blk.1.ffn_norm.weight", format::Encoding::kF32, {64});
+  add_t(dense_src, "blk.1.ffn_gate.weight", format::Encoding::kF16, {64, 128});
+  add_t(dense_src, "blk.1.ffn_up.weight", format::Encoding::kF16, {64, 128});
+  add_t(dense_src, "blk.1.ffn_down.weight", format::Encoding::kF16, {128, 64});
+  const std::vector<SourceValue> dense_vals{
+      {.key = "lfm2.block_count", .value = std::int64_t{2}},
+      {.key = "lfm2.context_length", .value = std::int64_t{4096}},
+      {.key = "lfm2.embedding_length", .value = std::int64_t{64}},
+      {.key = "lfm2.feed_forward_length", .value = std::int64_t{128}},
+      {.key = "lfm2.attention.head_count", .value = std::int64_t{4}},
+      {.key = "lfm2.attention.head_count_kv", .value = std::vector<std::int64_t>{0, 2}},
+      {.key = "lfm2.rope.freq_base", .value = 1000000.0},
+      {.key = "lfm2.attention.layer_norm_rms_epsilon", .value = 1e-5},
+      {.key = "lfm2.shortconv.l_cache", .value = std::int64_t{3}},
+  };
+  const auto dense_spec = Synthesize(mappings::Lfm2Mapping(), dense_src, dense_vals);
+  ASSERT_TRUE(dense_spec.has_value()) << dense_spec.error();
+  EXPECT_TRUE(Validate(*dense_spec).has_value());
+  const auto dense_comp = components::ValidateSpec(*dense_spec, dense_src.tensors);
+  EXPECT_TRUE(dense_comp.has_value()) << (dense_comp ? "" : dense_comp.error());
+  EXPECT_EQ(dense_spec->stages[0].layers[0].components[0].kind, "conv.gated_short");
+  EXPECT_EQ(dense_spec->stages[0].layers[0].components[1].kind, "ffn.glu");
+  EXPECT_EQ(dense_spec->stages[0].layers[1].components[0].kind, "attention.dense");
+  EXPECT_EQ(dense_spec->stages[0].layers[1].components[1].kind, "ffn.glu");
 }
 
 TEST(MappingTest, SynthesizeAndValidateKimiLinearDeepSeek2AndMistral4) {

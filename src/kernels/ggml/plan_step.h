@@ -389,6 +389,7 @@ inline constexpr std::string_view kDualGateProjTanhMixName = "llmp.dual_gate_pro
 inline constexpr std::string_view kL2ClipName = "llmp.l2_clip";
 inline constexpr std::string_view kRelu2Name = "llmp.relu2";
 inline constexpr std::string_view kShortConvName = "llmp.short_conv";
+inline constexpr std::string_view kGatedShortConvName = "llmp.gated_short_conv";
 inline constexpr std::string_view kDynamicConvName = "llmp.dynamic_conv";
 inline constexpr std::string_view kBiasedAttnName = "llmp.attn.biased";
 inline constexpr std::string_view kOwnerBiasedAttnName = "llmp.attn.biased.grouped";

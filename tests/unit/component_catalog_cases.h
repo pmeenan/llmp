@@ -488,6 +488,18 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
   add_joined("conv.short", 1, Site::kLayer, {.width = 64, .context = 4096}, {P("kernel", I(3))}, {},
              {1}, {Seg(0, 3, 2, 256, 3), Seg(1, 2, 0, 256, 2)}, {}, {}, true);
 
+  // conv.gated_short v1 (LFM2/LFM2.5 gated short convolution): prefill, decode,
+  // and two owners joined (equal and unequal segment lengths).
+  for (const auto phase : {planner::Phase::kPrefill, planner::Phase::kDecode}) {
+    const bool decode = phase == planner::Phase::kDecode;
+    add("conv.gated_short", 1, Site::kLayer, {.width = 64, .context = 4096},
+        {P("kernel", I(3)), P("placement", N("pre")), P("eps", R(1e-5))}, {}, {1},
+        decode ? Seg(0, 1, 7, 256, 1) : Seg(0, 5, 3, 256, 5), {}, {}, true, phase);
+  }
+  add_joined("conv.gated_short", 1, Site::kLayer, {.width = 64, .context = 4096},
+             {P("kernel", I(3)), P("placement", N("pre")), P("eps", R(1e-5))}, {}, {1},
+             {Seg(0, 3, 2, 256, 3), Seg(1, 2, 0, 256, 2)}, {}, {}, true);
+
   // attention.kda v1
   add("attention.kda", 1, Site::kLayer, {.width = 64, .context = 4096, .streams = 4},
       {P("conv", I(4)), P("eps", R(1e-6)), P("head_dim", I(16)), P("heads", I(4)),

@@ -2566,6 +2566,39 @@ TEST(IrTest, WriteSlotsDualRmsNormConcatAndTanhGateMixContracts) {
   }
   {
     Builder b;
+    const auto bcx = b.Input(F32({48, 4}));
+    const auto taps = b.Weight(F32({3, 16}), WeightRef{.role = 1});
+    const auto idx = b.Input(I32({1}));
+    const auto h0 = b.State(F32({32, 1}), StateRef{.tensor = 0});
+    const auto h1 = b.State(F32({32, 1}), StateRef{.tensor = 1});
+    const auto y = b.Fused(FusedKind::kGatedShortConv, std::array{bcx, taps, idx, h0, h1},
+                           GatedShortConvParams{.owners = 2, .save_bx = 0})[0];
+    EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({16, 4}).ne);
+    b.Output(y);
+    const auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    EXPECT_TRUE(HasDecomposition(Fused(FusedKind::kGatedShortConv)));
+    EXPECT_TRUE(Expand(*built, true));
+  }
+  {
+    Builder b;
+    const auto bcx = b.Input(F32({48, 6}));
+    const auto taps = b.Weight(F32({3, 16}), WeightRef{.role = 1});
+    const auto idx = b.Input(I32({1}));
+    const auto h0 = b.State(F32({32, 1}), StateRef{.tensor = 0});
+    const auto h1 = b.State(F32({32, 1}), StateRef{.tensor = 1});
+    const auto outs = b.Fused(FusedKind::kGatedShortConv, std::array{bcx, taps, idx, h0, h1},
+                              GatedShortConvParams{.owners = 2, .save_bx = 1});
+    EXPECT_EQ(b.tensor(outs[0]).shape().ne, ShapeOf({16, 6}).ne);
+    EXPECT_EQ(b.tensor(outs[1]).shape().ne, ShapeOf({16, 6}).ne);
+    b.Output(outs[0]);
+    b.Output(outs[1]);
+    const auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    EXPECT_TRUE(Expand(*built, true));
+  }
+  {
+    Builder b;
     const auto x = b.Input(F32({64, 2}));
     const auto m = b.Input(F32({64, 2}));
     const auto down = b.Input(F32({16, 2}));

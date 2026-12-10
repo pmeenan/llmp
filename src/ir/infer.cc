@@ -2200,6 +2200,21 @@ Checked ValidateShortConv(const Ctx& c) {
   }
   return {};
 }
+Checked ValidateGatedShortConv(const Ctx& c) {
+  LLMP_TRY(Bool(c, 1));
+  LLMP_TRY(Zero(c, 2, 2));
+  const auto p = c.params<GatedShortConvParams>();
+  if (p.owners == 0 || p.owners > kGatedShortConvOwnersMax ||
+      c.count() != 3 + std::size_t{p.owners}) {
+    return Fail(GraphError::kArity, c, "gated_short_conv requires 1..6 owner histories");
+  }
+  for (std::size_t o = 0; o < p.owners; ++o) {
+    if (c.src(3 + o) == nullptr) {
+      return Fail(GraphError::kArity, c, "gated_short_conv owner history must be present");
+    }
+  }
+  return {};
+}
 Checked ValidateDynamicConv(const Ctx& c) {
   const auto p = c.params<DynamicConvParams>();
   if (p.side > 1 || p.taps == 0 || p.group == 0 || p.seg_rows == 0) {

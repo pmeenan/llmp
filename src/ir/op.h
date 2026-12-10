@@ -1136,6 +1136,20 @@ struct ShortConvParams {
   std::array<std::uint8_t, 2> reserved{};
 };
 
+// fused.gated_short_conv's (op_traits.inc): LFM2 gated causal depthwise short
+// convolution over 1..6 equal-row owners' [3 * C, O * n] projected (B, C, x)
+// rows with static taps [K, C]. Computes bx = B * x, causal depthwise conv1d
+// over [history, bx], and y = C * conv_out. When save_bx == 0, updates each
+// owner's history [(K - 1) * C, 1] in place and returns 1 output (y [C, O * n]);
+// when save_bx == 1 (kVerify), leaves histories read-only and returns 2 outputs
+// (y [C, O * n], bx [C, O * n]) so kCommit can commit the accepted prefix.
+inline constexpr std::size_t kGatedShortConvOwnersMax = 6;
+struct GatedShortConvParams {
+  std::uint8_t owners = 1;   // 1..6
+  std::uint8_t save_bx = 0;  // 0 or 1
+  std::array<std::uint8_t, 2> reserved{};
+};
+
 // Dynamic grouped causal convolution side (components/dynamic_conv.cc):
 // inputs (v [W, R], d [2 * taps * (W / group), R], base [W, taps, 2]) F32.
 struct DynamicConvParams {

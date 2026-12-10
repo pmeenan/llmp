@@ -71,6 +71,10 @@ void ForEachWrittenSource(const Node& node, F&& f) {
       node.Params<GdnOwnersStepParams>().read_only) {
     return;
   }
+  if (node.key == Fused(FusedKind::kGatedShortConv) &&
+      node.Params<GatedShortConvParams>().save_bx != 0) {
+    return;
+  }
   for (std::size_t i = 0; i < node.nsrc; ++i) {
     if ((traits->written_sources & (std::uint16_t{1} << i)) != 0 && node.src.at(i).valid()) f(i);
   }

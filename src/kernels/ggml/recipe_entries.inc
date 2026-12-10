@@ -2393,6 +2393,12 @@ LLMP_GGML_RECIPE(kShortConvName, llmp::ir::Fused(llmp::ir::FusedKind::kShortConv
                  1, ([](ConstNodes n) { return CheckShortConv(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunShortConv(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kGatedShortConvName, llmp::ir::Fused(llmp::ir::FusedKind::kGatedShortConv),
+                 "fused LFM2 gated causal depthwise short convolution (B*x -> conv1d -> C*y) "
+                 "with in-place history update (decode/prefill) or read-only bx save (verify)",
+                 1, ([](ConstNodes n) { return CheckGatedShortConv(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunGatedShortConv(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kShortConvKvPrepName, llmp::ir::Fused(llmp::ir::FusedKind::kShortConv),
                  "fused decode K/V short_conv + optional l2_clip/rms_norm + set_rows cache store "
                  "in one launch with PDL; paired by lowering",

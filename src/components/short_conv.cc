@@ -269,4 +269,277 @@ const ComponentDef& ConvShort() {
   return def;
 }
 
+// ------------------------------------------------------------ conv.gated_short
+
+// conv.gated_short, version 1: LFM2/LFM2.5 gated causal depthwise short
+// convolution block (llama.cpp src/models/lfm-base.cpp build_lfm_shortconv):
+//
+//   h   = placement == "pre" ? RMSNorm(stream, input_norm, eps) : stream
+//   bcx = in_proj(h)                         // [3 * W, rows]
+//   (B, C, x) = split(bcx, 3)               // each [W, rows]
+//   bx  = B * x                              // pre-conv input; last K-1 kept in state
+//   y   = C * causal_conv1d(bx, conv_w)      // conv_w [K, W], F32
+//   out = out_proj(y) + (placement == "pre" ? stream : 0)
+//
+// Runs the split + B*x + causal_conv1d + C*conv_out + history update (or
+// read-only verify bx save for kCommit) in a single fused llmp.gated_short_conv
+// op across kDecode, kPrefill, and kVerify.
+namespace gated {
+
+constexpr std::array<std::string_view, 2> kPlacements{"pre", "none"};
+
+constexpr std::array kGatedParams{
+    ParamSpec{.name = "kernel", .type = ParamType::kInt, .least = 2, .most = 64},
+    ParamSpec{
+        .name = "placement", .type = ParamType::kName, .required = false, .choices = kPlacements},
+    ParamSpec{.name = "eps",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1.0,
+              .fallback = 1e-5},
+};
+
+enum : std::uint16_t { kGatedInProj, kGatedConv, kGatedOutProj, kGatedInputNorm };
+constexpr std::array kGatedRoles{
+    WeightRole{.name = "in_proj"},
+    WeightRole{.name = "conv",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .import_transform = {.squeeze_rank = 3, .squeeze_axes = 0b011}},
+    WeightRole{.name = "out_proj"},
+    WeightRole{.name = "input_norm", .encodings = kNormEncodings, .f32_read = true},
+};
+
+struct GatedDims {
+  std::uint64_t width, kernel;
+  float eps;
+  bool pre_norm;
+  [[nodiscard]] std::uint64_t history() const { return kernel - 1; }
+};
+
+GatedDims GatedDimsOf(const Instance& in) {
+  const Params& p = in.params;
+  const std::string_view placement = p.Name("placement");
+  return {.width = in.stage.width,
+          .kernel = static_cast<std::uint64_t>(p.Int("kernel")),
+          .eps = F32(p.Real("eps")),
+          .pre_norm = placement.empty() || placement == "pre"};
+}
+
+std::expected<std::vector<RoleShape>, std::string> GatedShapes(const Instance& in) {
+  const GatedDims d = GatedDimsOf(in);
+  if (d.pre_norm && d.eps <= 0.0F) {
+    return std::unexpected("conv.gated_short pre-norm placement requires eps > 0");
+  }
+  std::vector<RoleShape> out{
+      Role(kGatedInProj, {d.width, 3 * d.width}),
+      Role(kGatedConv, {d.kernel, d.width}),
+      Role(kGatedOutProj, {d.width, d.width}),
+  };
+  if (d.pre_norm) {
+    out.push_back(Role(kGatedInputNorm, {d.width}));
+  }
+  return out;
+}
+
+model::StateContract GatedState(const Instance& in) {
+  const GatedDims d = GatedDimsOf(in);
+  return {.tensors = {{.name = "conv",
+                       .kind = model::StateKind::kConvolution,
+                       .encoding = format::Encoding::kF32,
+                       .cell_bytes = d.history() * d.width * 4,
+                       .cells = model::CellRule::kFixed,
+                       .fixed_cells = 1,
+                       .rollback = model::Rollback::kCommit}}};
+}
+
+void StoreGatedHistory(Fragment& f, const GatedDims& d, std::size_t s, ir::TensorId input) {
+  ir::Builder& b = f.b;
+  const ir::TensorDesc it = Desc(b, input);
+  const std::uint64_t hist = d.history();
+  const ir::TensorId tail =
+      b.View(input, Shape({hist, d.width, 1}), {it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
+             (it.ne(0) - hist) * it.nb[0]);
+  b.CacheStore(f.State(s, 0), b.Reshape(b.Cont(tail), Shape({hist * d.width, 1})),
+               f.step.StateRow());
+}
+
+std::expected<FragmentOut, std::string> GatedEmit(Fragment& f) {
+  ir::Builder& b = f.b;
+  const Instance& in = f.instance;
+  const GatedDims d = GatedDimsOf(in);
+  F32Parameters<kGatedRoles.size()> parameters(f);
+  const ir::TensorId x = f.stream;
+  const ir::TensorId h =
+      d.pre_norm ? b.Mul(b.RmsNorm(x, d.eps), NormScale(b, parameters.Get(kGatedInputNorm))) : x;
+  const ir::TensorId bcx = Linear(b, f.Weight(kGatedInProj), h, 3 * d.width);
+  const ir::TensorId conv_w = parameters.Get(kGatedConv);
+  const auto segments = f.step.segments();
+  const bool step_verify = f.step.phase() == planner::Phase::kVerify;
+  const ir::TensorDesc bcx_desc = Desc(b, bcx);
+
+  ir::TensorId joined{};
+  std::size_t first = 0;
+  while (first < segments.size()) {
+    const std::uint64_t seg_rows = segments[first].rows;
+    const bool seg_verify = step_verify || segments[first].origin_phase == planner::Phase::kVerify;
+    std::size_t count = 1;
+    while (first + count < segments.size() && count < ir::kGatedShortConvOwnersMax &&
+           segments[first + count].rows == seg_rows &&
+           (step_verify || segments[first + count].origin_phase == planner::Phase::kVerify) ==
+               seg_verify) {
+      ++count;
+    }
+    ir::TensorId bcx_chunk = bcx;
+    if (first != 0 || count < segments.size()) {
+      const format::Shape shape = Shape({3 * d.width, count * seg_rows});
+      bcx_chunk =
+          b.View(bcx, shape,
+                 ViewStrides(bcx_desc.nb[0], bcx_desc.nb[1], bcx_desc.nb[1] * count * seg_rows,
+                             shape),
+                 segments[first].first_row * bcx_desc.nb[1]);
+    }
+    std::vector<ir::TensorId> srcs;
+    srcs.reserve(3 + count);
+    srcs.push_back(bcx_chunk);
+    srcs.push_back(conv_w);
+    srcs.push_back(f.step.StateRow());
+    for (std::size_t o = 0; o < count; ++o) {
+      srcs.push_back(f.State(first + o, 0));
+    }
+    const ir::GatedShortConvParams params{
+        .owners = static_cast<std::uint8_t>(count),
+        .save_bx = static_cast<std::uint8_t>(seg_verify ? 1 : 0),
+    };
+    if (count == 1) {
+      b.SetOwner(static_cast<std::uint8_t>(first));
+    } else {
+      b.SetJoined();
+    }
+    const auto outs = b.Fused(ir::FusedKind::kGatedShortConv, srcs, params);
+    const ir::TensorId y_chunk = outs[0];
+    if (seg_verify) {
+      const ir::TensorId bx_chunk = outs[1];
+      const ir::TensorDesc bx_desc = Desc(b, bx_chunk);
+      for (std::size_t o = 0; o < count; ++o) {
+        ir::TensorId owner_bx = bx_chunk;
+        if (count > 1) {
+          const format::Shape shape = Shape({d.width, seg_rows});
+          owner_bx = b.Cont(b.View(
+              bx_chunk, shape,
+              ViewStrides(bx_desc.nb[0], bx_desc.nb[1], bx_desc.nb[1] * seg_rows, shape),
+              o * seg_rows * bx_desc.nb[1]));
+        }
+        f.step.Save(in, "bx", owner_bx, static_cast<std::uint8_t>(first + o));
+      }
+    }
+    b.SetJoined();
+    joined = joined.valid() ? b.Concat(joined, y_chunk, 1) : y_chunk;
+    first += count;
+  }
+
+  ir::TensorId out = Linear(b, f.Weight(kGatedOutProj), joined, d.width);
+  if (d.pre_norm) {
+    out = b.Add(x, out);
+  }
+  return FragmentOut{.stream = out};
+}
+
+std::expected<void, std::string> GatedCommit(Fragment& f) {
+  ir::Builder& b = f.b;
+  const Instance& in = f.instance;
+  const GatedDims d = GatedDimsOf(in);
+  const auto segments = f.step.segments();
+  for (std::size_t s = 0; s < segments.size(); ++s) {
+    const std::uint64_t n = segments[s].rows;
+    b.SetOwner(static_cast<std::uint8_t>(s));
+    const ir::TensorId history = b.Reshape(f.State(s, 0), Shape({d.history(), d.width, 1}));
+    const ir::TensorId kept = b.Reshape(f.step.Saved(in, "bx", s, d.width), Shape({d.width, n, 1}));
+    StoreGatedHistory(f, d, s, b.Concat(history, b.Cont(b.Transpose(kept)), 0));
+    b.SetJoined();
+  }
+  return {};
+}
+
+std::expected<void, std::string> GatedReference(RefIO& io) {
+  const GatedDims d = GatedDimsOf(*io.instance);
+  const std::uint64_t w = d.width;
+  const std::uint64_t hist = d.history();
+  const std::uint64_t rows = io.rows();
+  if (io.stream.size() != w * rows || io.state.size() != io.segments.size()) {
+    return std::unexpected("conv.gated_short reference: a stream or state of another shape");
+  }
+  std::vector<double> h = io.stream;
+  if (d.pre_norm) {
+    RmsRows(h, w, d.eps, io.weights.at(kGatedInputNorm));
+  }
+  const std::vector<double> bcx = Product(io.weights.at(kGatedInProj), w, 3 * w, h);
+  const std::span<const float> taps = io.weights.at(kGatedConv);  // c * K + j
+  std::vector<double> y(w * rows);
+  std::uint64_t first = 0;
+  for (std::size_t si = 0; si < io.segments.size(); ++si) {
+    const RefSegment& seg = io.segments[si];
+    auto& history = io.state[si].at(0);  // [hist, w]: time fastest
+    std::vector<double> bx(seg.rows * w);
+    for (std::uint64_t t = 0; t < seg.rows; ++t) {
+      const std::uint64_t row = first + t;
+      for (std::uint64_t c = 0; c < w; ++c) {
+        const double b_val = bcx[(row * 3 * w) + c];
+        const double x_val = bcx[(row * 3 * w) + (2 * w) + c];
+        bx[(t * w) + c] = b_val * x_val;
+      }
+    }
+    const auto at = [&](std::uint64_t c, std::uint64_t t) {
+      return t < hist ? history[(c * hist) + t] : bx[((t - hist) * w) + c];
+    };
+    for (std::uint64_t t = 0; t < seg.rows; ++t) {
+      const std::uint64_t row = first + t;
+      for (std::uint64_t c = 0; c < w; ++c) {
+        double sum = 0.0;
+        for (std::uint64_t j = 0; j < d.kernel; ++j) {
+          sum += static_cast<double>(taps[(c * d.kernel) + j]) * at(c, t + j);
+        }
+        const double c_val = bcx[(row * 3 * w) + w + c];
+        y[(row * w) + c] = c_val * sum;
+      }
+    }
+    std::vector<double> next(hist * w);
+    for (std::uint64_t c = 0; c < w; ++c) {
+      for (std::uint64_t j = 0; j < hist; ++j) {
+        next[(c * hist) + j] = Stored(format::Encoding::kF32, at(c, seg.rows + j));
+      }
+    }
+    history = std::move(next);
+    first += seg.rows;
+  }
+  std::vector<double> out = Product(io.weights.at(kGatedOutProj), w, w, y);
+  if (d.pre_norm) {
+    for (std::size_t i = 0; i < out.size(); ++i) {
+      out[i] += io.stream[i];
+    }
+  }
+  io.stream = std::move(out);
+  return {};
+}
+
+}  // namespace gated
+
+const ComponentDef& ConvGatedShort() {
+  static const ComponentDef def{
+      .kind = "conv.gated_short",
+      .version = 1,
+      .params = gated::kGatedParams,
+      .roles = gated::kGatedRoles,
+      .shapes = gated::GatedShapes,
+      .state = gated::GatedState,
+      .max_state_tensors = 1,
+      .emit = gated::GatedEmit,
+      .reference = gated::GatedReference,
+      .commit = gated::GatedCommit,
+      .max_commit_saves = 1,
+  };
+  return def;
+}
+
 }  // namespace llmp::components::defs

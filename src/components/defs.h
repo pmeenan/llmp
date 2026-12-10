@@ -137,6 +137,7 @@ const ComponentDef& PadSequence();
 const ComponentDef& SampleRows();
 const ComponentDef& Conv1d();
 const ComponentDef& ConvCausal();
+const ComponentDef& ConvGatedShort();
 const ComponentDef& ConvShort();
 const ComponentDef& ConvTranspose();
 const ComponentDef& GatherSequence();

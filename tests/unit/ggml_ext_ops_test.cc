@@ -13706,6 +13706,92 @@ TEST_F(GgmlExtOpsTest, ShortConvDecodePrefillDynamicAndSigmoidMulBf16MatchRefere
   // Wide prefill >= 256 tokens (tile_t = 64 path)
   run_short_conv(64, 300, 1, 4, 0, true, 0.4472136f);
 
+  // GatedShortConv (llmp.gated_short_conv): LFM2 B*x -> conv1d -> C*y
+  auto run_gated_short_conv = [&](int width, int n, int owners, int kernel, bool save_bx) {
+    const int total = owners * n;
+    const int hist_len = kernel - 1;
+    const auto sz = [](int v) { return static_cast<std::size_t>(v); };
+    const std::vector<float> bcx = Normal(1250, sz(3 * width) * sz(total), 1.0f);
+    const std::vector<float> taps = Normal(1251, sz(kernel) * sz(width), 0.5f);
+    std::vector<std::vector<float>> hists_host(sz(owners));
+    for (int o = 0; o < owners; ++o) {
+      hists_host[sz(o)] =
+          Normal(static_cast<std::uint64_t>(1260 + o), sz(hist_len) * sz(width), 1.0f);
+    }
+    ggml_tensor* tbcx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 3 * width, total), bcx);
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kernel, width), taps);
+    std::vector<ggml_tensor*> th(sz(owners));
+    for (int o = 0; o < owners; ++o) {
+      th[sz(o)] =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist_len * width, 1), hists_host[sz(o)]);
+    }
+    ggml_tensor* out = Place(kg::GatedShortConv(c(), tbcx, tw, th, save_bx));
+    ASSERT_TRUE(kg::CheckGatedShortConv(out));
+    Launched(kg::RunGatedShortConv(launch(), out), "gated_short_conv");
+
+    std::vector<double> want_y(sz(width) * sz(total), 0.0);
+    std::vector<double> want_bx(sz(width) * sz(total), 0.0);
+    for (int o = 0; o < owners; ++o) {
+      const auto& h_in = hists_host[sz(o)];
+      auto bx_at = [&](int ch, int idx) -> double {
+        if (idx < hist_len) return h_in[sz((ch * hist_len) + idx)];
+        const int gt = (o * n) + (idx - hist_len);
+        const double bv = bcx[sz((gt * 3 * width) + ch)];
+        const double xv = bcx[sz((gt * 3 * width) + (2 * width) + ch)];
+        return bv * xv;
+      };
+      for (int t = 0; t < n; ++t) {
+        const int gt = (o * n) + t;
+        for (int ch = 0; ch < width; ++ch) {
+          const double bv = bcx[sz((gt * 3 * width) + ch)];
+          const double cv = bcx[sz((gt * 3 * width) + width + ch)];
+          const double xv = bcx[sz((gt * 3 * width) + (2 * width) + ch)];
+          want_bx[sz((gt * width) + ch)] = bv * xv;
+          double sum = 0.0;
+          for (int j = 0; j < kernel; ++j) {
+            sum += static_cast<double>(taps[sz((ch * kernel) + j)]) * bx_at(ch, t + j);
+          }
+          want_y[sz((gt * width) + ch)] = cv * sum;
+        }
+      }
+      if (!save_bx) {
+        std::vector<double> want_h(sz(hist_len) * sz(width));
+        for (int ch = 0; ch < width; ++ch) {
+          for (int j = 0; j < hist_len; ++j) {
+            want_h[sz((ch * hist_len) + j)] = bx_at(ch, n + j);
+          }
+        }
+        ExpectNmse(Download(th[sz(o)]), want_h, 1e-10, "gated_short_conv history");
+      } else {
+        std::vector<double> want_h(h_in.begin(), h_in.end());
+        ExpectNmse(Download(th[sz(o)]), want_h, 0.0, "gated_short_conv verify read-only history");
+      }
+    }
+    const std::vector<float> got_all = Download(out);
+    const std::size_t plane = sz(width) * sz(total);
+    std::vector<float> got_y(got_all.begin(), got_all.begin() + static_cast<std::ptrdiff_t>(plane));
+    ExpectNmse(got_y, want_y, 1e-10, "gated_short_conv y");
+    if (save_bx) {
+      ASSERT_EQ(got_all.size(), 2 * plane);
+      std::vector<float> got_bx(got_all.begin() + static_cast<std::ptrdiff_t>(plane),
+                                got_all.end());
+      ExpectNmse(got_bx, want_bx, 1e-10, "gated_short_conv bx");
+    }
+  };
+  // Decode (kKernel == 3 specialized, multi-owner)
+  run_gated_short_conv(64, 1, 4, 3, false);
+  // Multi-row verify (kKernel == 3 specialized, multi-owner, read-only history + saved bx)
+  run_gated_short_conv(64, 5, 3, 3, true);
+  // Prefill > 32 tokens (tiled prefill + history tail kernel)
+  run_gated_short_conv(64, 64, 2, 3, false);
+  // Wide prefill >= 256 tokens (tile_t = 64 path)
+  run_gated_short_conv(64, 300, 1, 3, false);
+  // Long verify > 32 tokens (tiled prefill, read-only history, saved bx)
+  run_gated_short_conv(64, 48, 2, 3, true);
+  // Generic kernel != 3 (k == 5, both decode and verify)
+  run_gated_short_conv(64, 4, 2, 5, false);
+  run_gated_short_conv(64, 4, 2, 5, true);
+
   // SigmoidMulBf16
   constexpr std::int64_t kN = 1024;
   const std::vector<float> xv = Normal(1240, kN, 1.5f);

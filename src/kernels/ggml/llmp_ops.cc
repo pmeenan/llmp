@@ -189,6 +189,7 @@ constinit std::array kTagDualGateProjTanhMix = std::to_array("llmp.dual_gate_pro
 constinit std::array kTagL2Clip = std::to_array("llmp.l2_clip");
 constinit std::array kTagRelu2 = std::to_array("llmp.relu2");
 constinit std::array kTagShortConv = std::to_array("llmp.short_conv");
+constinit std::array kTagGatedShortConv = std::to_array("llmp.gated_short_conv");
 constinit std::array kTagDynamicConv = std::to_array("llmp.dynamic_conv");
 constinit std::array kTagBiasedAttn = std::to_array("llmp.attn.biased");
 constinit std::array kTagStatelessAttn = std::to_array("llmp.attn.stateless");
@@ -376,6 +377,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagL2Clip.data(), LlmpOp::kL2Clip},
       {kTagRelu2.data(), LlmpOp::kRelu2},
       {kTagShortConv.data(), LlmpOp::kShortConv},
+      {kTagGatedShortConv.data(), LlmpOp::kGatedShortConv},
       {kTagDynamicConv.data(), LlmpOp::kDynamicConv},
       {kTagBiasedAttn.data(), LlmpOp::kBiasedAttn},
       {kTagStatelessAttn.data(), LlmpOp::kStatelessAttn},
@@ -8081,6 +8083,20 @@ ggml_tensor* ShortConv(ggml_context* context, ggml_tensor* x, ggml_tensor* taps,
   return WithFloat(node, 0, scale);
 }
 
+ggml_tensor* GatedShortConv(ggml_context* context, ggml_tensor* bcx, ggml_tensor* taps,
+                            std::span<ggml_tensor* const> histories, bool save_bx) {
+  if (bcx == nullptr || taps == nullptr || histories.empty() ||
+      2 + histories.size() > GGML_MAX_SRC || bcx->ne[0] % 3 != 0) {
+    return nullptr;
+  }
+  const std::int64_t width = bcx->ne[0] / 3;
+  const std::int64_t total = bcx->ne[1];
+  const std::int64_t planes = save_bx ? 2 : 1;
+  auto* node = CustomWith(context, GGML_TYPE_F32, {width, total, planes, 1}, {bcx, taps}, histories,
+                          kTagGatedShortConv.data());
+  return WithInts(node, {static_cast<std::int32_t>(histories.size()), save_bx ? 1 : 0});
+}
+
 ggml_tensor* DynamicConv(ggml_context* context, ggml_tensor* v, ggml_tensor* d, ggml_tensor* base,
                          std::uint32_t side, std::uint32_t taps, std::uint32_t group,
                          std::uint32_t seg_rows) {
@@ -8200,6 +8216,67 @@ std::expected<void, KernelFailure> CheckShortConv(const ggml_tensor* node) {
     for (int prev = 0; prev < o; ++prev) {
       if (!Disjoint(h, node->src[2 + prev], false)) {
         return Rejected("short_conv owner histories must be disjoint");
+      }
+    }
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckGatedShortConv(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kGatedShortConv || !Bound(node)) {
+    return Rejected("not a bound gated_short_conv node");
+  }
+  const int owners = LlmpOpInt(node, 0);
+  const int save_bx = LlmpOpInt(node, 1);
+  if (owners < 1 || owners > 6 || (save_bx != 0 && save_bx != 1)) {
+    return Rejected("gated_short_conv requires 1..6 owners and save_bx in {0, 1}");
+  }
+  const int expected_args = 2 + owners;
+  if (auto checked = CheckCustom(node, LlmpOp::kGatedShortConv, expected_args); !checked) {
+    return checked;
+  }
+  const ggml_tensor* bcx = node->src[0];
+  const ggml_tensor* taps = node->src[1];
+  if (AnyEmpty({node, bcx, taps}) || !AllSane({node, bcx, taps}) || !AllCurrent({node, bcx, taps})) {
+    return Rejected("empty, unmeasurable or stale gated_short_conv");
+  }
+  const std::int64_t width3 = bcx->ne[0];
+  const std::int64_t total = bcx->ne[1];
+  const std::int64_t kernel = taps->ne[0];
+  const std::int64_t width = taps->ne[1];
+  const std::int64_t planes = save_bx != 0 ? 2 : 1;
+  const std::int64_t rows_per_owner = total / owners;
+  const std::int64_t prefill_tiles = (rows_per_owner + 15) / 16;
+  if (!IsF32(bcx) || !IsF32(taps) || !IsF32(node) || width3 != 3 * width ||
+      !Shaped(bcx, width3, total, 1) || !Shaped(taps, kernel, width, 1) ||
+      !Shaped(node, width, total, planes) || kernel < 2 || kernel > 8 || total % owners != 0 ||
+      std::cmp_greater(width3, kInt32Max) || std::cmp_greater(total, kInt32Max) ||
+      std::cmp_greater(ggml_nelements(bcx), kInt32Max) ||
+      std::cmp_greater(ggml_nelements(node), kInt32Max) ||
+      (rows_per_owner > 32 && prefill_tiles * owners > 65535)) {
+    return Rejected(
+        "gated_short_conv expects F32 [3*C, O*n], [K, C] with 2 <= K <= 8 and grid.y <= 65535");
+  }
+  if (!Packed(bcx) || !Packed(taps) || !Packed(node) || !Aligned(bcx, 4) || !Aligned(taps, 4) ||
+      !Aligned(node, 4)) {
+    return Rejected("gated_short_conv requires packed aligned F32 operands");
+  }
+  if (!Disjoint(node, bcx, false) || !Disjoint(node, taps, false)) {
+    return Rejected("gated_short_conv output overlaps input or taps");
+  }
+  const std::int64_t hist_elems = (kernel - 1) * width;
+  for (int o = 0; o < owners; ++o) {
+    const ggml_tensor* h = node->src[2 + o];
+    if (AnyEmpty({h}) || !AllSane({h}) || !AllCurrent({h}) || !IsF32(h) || !Packed(h) ||
+        !Aligned(h, 4) || ggml_nelements(h) != hist_elems) {
+      return Rejected("gated_short_conv history must be packed F32 of (K-1)*C elements");
+    }
+    if (!Disjoint(node, h, false) || !Disjoint(bcx, h, false) || !Disjoint(taps, h, false)) {
+      return Rejected("gated_short_conv history overlaps another operand");
+    }
+    for (int prev = 0; prev < o; ++prev) {
+      if (!Disjoint(h, node->src[2 + prev], false)) {
+        return Rejected("gated_short_conv owner histories must be disjoint");
       }
     }
   }

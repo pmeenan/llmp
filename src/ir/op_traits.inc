@@ -734,6 +734,14 @@ LLMP_FUSED(kMatMulRelu2, "mul_mat_relu2", 0, 2, 2, InferFused, ValidateNone, kFi
 // updates for 1..6 equal-row owners: [C, O * n] F32.
 LLMP_FUSED(kShortConv, "short_conv", sizeof(ShortConvParams), 3, 11, InferFused, ValidateShortConv,
            kFixed, kWhole, true, DecomposeShortConv, kDecomposition, 0x7E0, -1, -1)
+// (bcx [3 * C, O * n], taps [K, C], idx [1], hist_0 .. hist_{O-1} [(K - 1) * C, 1]):
+// GatedShortConvParams: LFM2 gated causal depthwise short convolution (B, C_gate, x = split(bcx);
+// bx = B * x; y = C_gate * causal_conv1d(bx, taps)). When save_bx == 0, updates histories in place
+// and produces [C, O * n] F32; when save_bx == 1, leaves histories read-only and produces
+// (y [C, O * n], bx [C, O * n]) F32.
+LLMP_FUSED(kGatedShortConv, "gated_short_conv", sizeof(GatedShortConvParams), 4, 9, InferFused,
+           ValidateGatedShortConv, kFixed, kWhole, true, DecomposeGatedShortConv, kDecomposition,
+           0x1F8, -1, -1)
 // (v [W, R], d [2 * taps * (W/group), R], base [W, taps, 2]): DynamicConvParams:
 // grouped causal convolution within uniform segments of seg_rows rows: [W, R] F32.
 LLMP_FUSED(kDynamicConv, "dynamic_conv", sizeof(DynamicConvParams), 3, 3, InferFused,

@@ -40,6 +40,7 @@
 #include "spec/mappings/gemma4.h"
 #include "spec/mappings/inkling.h"
 #include "spec/mappings/kokoro.h"
+#include "spec/mappings/lfm2.h"
 #include "spec/mappings/ming_transformer.h"
 #include "spec/mappings/minimax_h3.h"
 #include "spec/mappings/mla.h"
@@ -1954,6 +1955,8 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::AudioGemma4Mapping(),
                                  &mappings::AudioQwenOmniMapping(),
                                  &mappings::NemotronHMapping(),
+                                 &mappings::Lfm2Mapping(),
+                                 &mappings::Lfm2MoeMapping(),
                                  &mappings::GptOssMapping(),
                                  &mappings::Mimo2Mapping(),
                                  &mappings::Llama4Mapping(),
