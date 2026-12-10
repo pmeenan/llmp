@@ -1511,8 +1511,9 @@ target_link_libraries(audio_pipeline_test PRIVATE llmp_test_audio)
 llmp_gtest(audio_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(whisper_test whisper_test.cc)
-target_link_libraries(whisper_test PRIVATE llmp_chat llmp_components llmp_import
-                                           llmp_reference_kernels llmp_spec)
+target_link_libraries(whisper_test PRIVATE llmp_chat llmp_components llmp_engine_core llmp_import
+                                           llmp_reference_kernels llmp_runtime_llm llmp_sampling
+                                           llmp_spec)
 llmp_gtest(whisper_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(image_pipeline_test image_pipeline_test.cc)

@@ -35,6 +35,7 @@
 #define LLMP_RUNTIME_ENGINE_PIPELINE_H_
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -59,6 +60,7 @@
 #include "engine/paged_node.h"
 #include "engine/prefill.h"
 #include "engine/staged_execution.h"
+#include "execution/cross_history.h"
 #include "execution/sampling.h"
 #include "memory/reclaim.h"
 #include "planner/policy.h"
@@ -583,6 +585,17 @@ class EnginePipeline : public Served {
                                std::vector<engine::StagedExecution::LoopPortUpdate>& next_ports)>&
           on_step,
       const std::function<bool()>& go_on = {});
+  // Multi-stage loop variant: runs `batch` (initial sequence ending in a loop
+  // stage), then repeatedly runs whichever stage `on_step` selects via
+  // `next_stage` under one held request lease (e.g. Whisper switching between
+  // 1-row, 4-row, and 8-row decoder stages without ReplaceGeometry).
+  Status RunCombinedLoopMulti(
+      const CombinedBatch& batch,
+      const std::function<bool(std::size_t current_stage,
+                               std::span<const std::span<const float>> owner_logits,
+                               std::vector<engine::StagedExecution::LoopPortUpdate>& next_ports,
+                               std::size_t& next_stage)>& on_step,
+      const std::function<bool()>& go_on = {});
   std::function<void(std::string_view)> log_;
   std::string token_config_, token_generation_, codec_config_;  // EnginePipelineParts'
   std::string decoder_tokenizer_, decoder_tokenizer_config_;
@@ -833,6 +846,9 @@ class EngineSpeech final : public EnginePipeline {
   std::optional<BreezeControls> breeze_;
   std::optional<WhisperControls> whisper_;
   std::unique_ptr<tokenizer::Tokenizer> whisper_tokenizer_;
+  std::string whisper_tokenizer_fingerprint_;
+  std::unique_ptr<execution::CrossHistoryPool> whisper_cross_history_;
+  std::atomic<std::uint64_t> whisper_next_conv_id_{1};
   std::optional<chat::KokoroVocab> kokoro_;
   std::mutex kokoro_voice_mutex_;
   std::unordered_map<std::string, std::vector<float>> kokoro_voice_cache_;

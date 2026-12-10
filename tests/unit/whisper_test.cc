@@ -32,6 +32,9 @@
 #include "components/component.h"
 #include "components/defs.h"
 #include "components/spatial.h"
+#include "engine/adaptive_draft.h"
+#include "execution/cross_history.h"
+#include "execution/history_drafts.h"
 #include "format/encoding.h"
 #include "format/tensor_format.h"
 #include "import/checkpoint.h"
@@ -39,6 +42,7 @@
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "kernels/reference/exec.h"
+#include "runtime/whisper_spec.h"
 #include "spec/mapping.h"
 #include "spec/spec.h"
 #include "spec/stored.h"
@@ -833,6 +837,500 @@ TEST(WhisperTest, IndexedPositionAndKvUpdateMatchReference) {
     for (std::size_t i = 0; i < got.size(); ++i) {
       EXPECT_FLOAT_EQ(got[i], static_cast<float>(io.output[i])) << "index " << i;
     }
+  }
+}
+
+// ----------------------------------------- M3.9 Wave 5a: Multi-Row & Speculative Verify
+
+TEST(WhisperTest, MultiRowCausalMaskAndLayerPosLayout) {
+  constexpr std::uint32_t kDecLayers = 4;
+  constexpr std::uint32_t kMaxTgt = 24;
+  constexpr std::int32_t kEos = 50257;
+
+  runtime::WhisperMaskCache one_row_cache;
+  std::vector<std::byte> tok_b, pos_b, mask_b;
+
+  // Verify port packing for rows = 1..8 across multiple cur_pos values.
+  for (std::uint32_t rows = 1; rows <= 8; ++rows) {
+    const std::uint32_t cur_pos = 3;
+    std::vector<std::int32_t> active_toks;
+    const std::uint32_t active_n = std::max<std::uint32_t>(1U, rows > 1U ? rows - 1U : 1U);
+    for (std::uint32_t r = 0; r < active_n; ++r) active_toks.push_back(100 + static_cast<int>(r));
+
+    runtime::FillWhisperDecoderPorts(rows, active_toks, kEos, cur_pos, kDecLayers, kMaxTgt, tok_b,
+                                     pos_b, mask_b, rows == 1U ? &one_row_cache : nullptr);
+
+    ASSERT_EQ(tok_b.size(), rows * sizeof(std::int32_t));
+    ASSERT_EQ(pos_b.size(), rows * kDecLayers * sizeof(std::int32_t));
+    ASSERT_EQ(mask_b.size(), rows * kMaxTgt * sizeof(float));
+
+    const auto* tok = reinterpret_cast<const std::int32_t*>(tok_b.data());
+    const auto* pos = reinterpret_cast<const std::int32_t*>(pos_b.data());
+    const auto* mask = reinterpret_cast<const float*>(mask_b.data());
+
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      EXPECT_EQ(tok[r], r < active_n ? active_toks[r] : kEos);
+      for (std::uint32_t l = 0; l < kDecLayers; ++l) {
+        EXPECT_EQ(pos[(l * rows) + r], static_cast<std::int32_t>((l * kMaxTgt) + cur_pos + r));
+      }
+      for (std::uint32_t k = 0; k < kMaxTgt; ++k) {
+        const float m = mask[(r * kMaxTgt) + k];
+        if (k <= cur_pos + r) {
+          EXPECT_FLOAT_EQ(m, 0.0F);
+        } else {
+          EXPECT_TRUE(std::isinf(m) && m < 0.0F);
+        }
+      }
+    }
+  }
+
+  // Verify WhisperMaskCache monotonic advance and backward reset match full mask.
+  one_row_cache.Reset(kMaxTgt);
+  for (const std::uint32_t p : {0U, 1U, 2U, 5U, 1U, 0U, 23U}) {
+    std::vector<std::byte> t1, p1, m1_cached, m1_full;
+    const std::array<std::int32_t, 1> tok{42};
+    runtime::FillWhisperDecoderPorts(1U, tok, kEos, p, kDecLayers, kMaxTgt, t1, p1, m1_cached,
+                                     &one_row_cache);
+    runtime::FillWhisperDecoderPorts(1U, tok, kEos, p, kDecLayers, kMaxTgt, t1, p1, m1_full,
+                                     nullptr);
+    EXPECT_EQ(m1_cached, m1_full) << "cached mask mismatch at pos=" << p;
+  }
+
+  // Verify FillWhisperDecoderPorts clamps layer_pos safely when cur_pos + rows > max_target_positions.
+  {
+    std::vector<std::byte> tc, pc, mc;
+    const std::array<std::int32_t, 2> tail_toks{11, 12};
+    runtime::FillWhisperDecoderPorts(4U, tail_toks, kEos, kMaxTgt - 2U, kDecLayers, kMaxTgt, tc, pc,
+                                     mc);
+    const auto* pos = reinterpret_cast<const std::int32_t*>(pc.data());
+    const auto* mask = reinterpret_cast<const float*>(mc.data());
+    for (std::uint32_t l = 0; l < kDecLayers; ++l) {
+      EXPECT_EQ(pos[(l * 4U) + 0U], static_cast<std::int32_t>((l * kMaxTgt) + kMaxTgt - 2U));
+      EXPECT_EQ(pos[(l * 4U) + 1U], static_cast<std::int32_t>((l * kMaxTgt) + kMaxTgt - 1U));
+      EXPECT_EQ(pos[(l * 4U) + 2U], static_cast<std::int32_t>((l * kMaxTgt) + kMaxTgt - 1U));
+      EXPECT_EQ(pos[(l * 4U) + 3U], static_cast<std::int32_t>((l * kMaxTgt) + kMaxTgt - 1U));
+    }
+    for (std::uint32_t k = 0; k < kMaxTgt; ++k) {
+      EXPECT_FLOAT_EQ(mask[(3U * kMaxTgt) + k], 0.0F);
+    }
+  }
+
+  // Verify ChooseWhisperStageRows canonical selection and bounds.
+  const std::array<std::uint32_t, 3> canonical{1U, 4U, 8U};
+  EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 1U, 100U), 1U);
+  EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 2U, 100U), 4U);
+  EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 4U, 100U), 4U);
+  EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 5U, 100U), 8U);
+  EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 8U, 100U), 8U);
+  EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 8U, 5U), 4U);
+  EXPECT_EQ(runtime::ChooseWhisperStageRows(canonical, 4U, 3U), 1U);
+}
+
+TEST(WhisperTest, BatchedPrefixPrefillMatchesOneRow) {
+  // Build a tiny Whisper decoder graph for rows = 1, 4, 8 and verify that
+  // batched prefix prefill (8 + 2 padded into 4-row) + next decode step
+  // matches 1-row-at-a-time prefix feeding + decode step bit-for-bit on argmax
+  // and within 1e-5F on all logits (proving rejected/padded KV slots never leak).
+  constexpr std::int64_t kD = 16;
+  constexpr std::int64_t kFfn = 32;
+  constexpr std::int64_t kHeads = 4;
+  constexpr std::int64_t kDecL = 2;
+  constexpr std::int64_t kMaxSrc = 4;
+  constexpr std::int64_t kMaxTgt = 16;
+  constexpr std::int64_t kVocab = 32;
+  constexpr std::uint64_t kHeadDim = static_cast<std::uint64_t>(kD / kHeads);
+  constexpr std::uint64_t kTotalSelfPos = static_cast<std::uint64_t>(kDecL * kMaxTgt);
+  constexpr std::uint64_t kTwoHeads = static_cast<std::uint64_t>(2 * kHeads);
+  constexpr std::uint64_t kAllCrossCh = static_cast<std::uint64_t>(2 * kD * kDecL);
+
+  std::vector<import::MetaEntry> meta{
+      {.key = "d_model", .value = kD},
+      {.key = "encoder_layers", .value = std::int64_t{1}},
+      {.key = "decoder_layers", .value = kDecL},
+      {.key = "encoder_attention_heads", .value = kHeads},
+      {.key = "decoder_attention_heads", .value = kHeads},
+      {.key = "encoder_ffn_dim", .value = kFfn},
+      {.key = "decoder_ffn_dim", .value = kFfn},
+      {.key = "num_mel_bins", .value = std::int64_t{8}},
+      {.key = "max_source_positions", .value = kMaxSrc},
+      {.key = "max_target_positions", .value = kMaxTgt},
+      {.key = "vocab_size", .value = kVocab},
+      {.key = "activation_function", .value = std::string("gelu")},
+      {.key = "scale_embedding", .value = false},
+  };
+  std::vector<import::Tensor> src_tensors;
+  std::vector<components::BoundTensor> bound_tensors;
+  auto add_t = [&](std::string name, std::initializer_list<std::uint64_t> ne) {
+    const auto fmt = DenseF32(ne);
+    src_tensors.push_back({.name = name, .format = fmt});
+    bound_tensors.push_back({.name = std::move(name), .format = fmt});
+  };
+  add_t("model.decoder.embed_tokens.weight", {kD, kVocab});
+  add_t("model.decoder.embed_positions.weight", {kD, kMaxTgt});
+  for (int i = 0; i < kDecL; ++i) {
+    const std::string p = "model.decoder.layers." + std::to_string(i) + ".";
+    add_t(p + "self_attn_layer_norm.weight", {kD});
+    add_t(p + "self_attn_layer_norm.bias", {kD});
+    add_t(p + "self_attn.q_proj.weight", {kD, kD});
+    add_t(p + "self_attn.q_proj.bias", {kD});
+    add_t(p + "self_attn.k_proj.weight", {kD, kD});
+    add_t(p + "self_attn.v_proj.weight", {kD, kD});
+    add_t(p + "self_attn.v_proj.bias", {kD});
+    add_t(p + "self_attn.out_proj.weight", {kD, kD});
+    add_t(p + "self_attn.out_proj.bias", {kD});
+    add_t(p + "encoder_attn_layer_norm.weight", {kD});
+    add_t(p + "encoder_attn_layer_norm.bias", {kD});
+    add_t(p + "encoder_attn.q_proj.weight", {kD, kD});
+    add_t(p + "encoder_attn.q_proj.bias", {kD});
+    add_t(p + "encoder_attn.out_proj.weight", {kD, kD});
+    add_t(p + "encoder_attn.out_proj.bias", {kD});
+    add_t(p + "final_layer_norm.weight", {kD});
+    add_t(p + "final_layer_norm.bias", {kD});
+    add_t(p + "fc1.weight", {kD, kFfn});
+    add_t(p + "fc1.bias", {kFfn});
+    add_t(p + "fc2.weight", {kFfn, kD});
+    add_t(p + "fc2.bias", {kD});
+  }
+  add_t("model.decoder.layer_norm.weight", {kD});
+  add_t("model.decoder.layer_norm.bias", {kD});
+
+  const spec::ModelSpec empty_family{.pipeline = spec::PipelineKind::kImage};
+  auto dec_exp = import::ExpandStageRecipe(*spec::mappings::WhisperDecoderMapping().stage_recipe,
+                                           empty_family, std::uint64_t{64} << 20U, meta,
+                                           src_tensors, "safetensors");
+  ASSERT_TRUE(dec_exp.has_value()) << dec_exp.error();
+  spec::ModelSpec dec_model{.pipeline = spec::PipelineKind::kImage, .stages = {dec_exp->stage}};
+  const std::array tables{std::span<const components::BoundTensor>(bound_tensors)};
+
+  auto build_dec = [&](std::uint64_t rows) {
+    const std::array owners{components::SpatialOwner{.owner = 0, .shape = {1, rows, 1, 1}}};
+    const std::array ports{
+        components::SpatialInput{
+            .owner = 0, .slot = 0, .shape = {rows, kDecL, 1, 1}, .encoding = Encoding::kI32},
+        components::SpatialInput{
+            .owner = 0, .slot = 1, .shape = {kMaxTgt, rows, 1, 1}, .encoding = Encoding::kF32},
+        components::SpatialInput{.owner = 0,
+                                 .slot = 2,
+                                 .shape = {kMaxSrc, 1, kAllCrossCh, 1},
+                                 .encoding = Encoding::kF32},
+        components::SpatialInput{.owner = 0,
+                                 .slot = 3,
+                                 .shape = {kHeadDim, kTotalSelfPos, kTwoHeads, 1},
+                                 .encoding = Encoding::kF32},
+    };
+    return components::BuildSpatialStep(dec_model, tables, owners, UnlimitedPayment(),
+                                        {.links = dec_exp->stage.links,
+                                         .input_encoding = Encoding::kI32,
+                                         .exports = dec_exp->stage.exports,
+                                         .inputs = ports});
+  };
+  auto dec1 = build_dec(1);
+  auto dec4 = build_dec(4);
+  auto dec8 = build_dec(8);
+  ASSERT_TRUE(dec1 && dec4 && dec8);
+
+  auto make_w = [&](const components::SpatialGraph& sg) {
+    std::vector<std::pair<ir::WeightRef, std::vector<std::byte>>> out;
+    for (std::size_t wi = 0; wi < sg.weights().size(); ++wi) {
+      const auto& sw = sg.weights()[wi];
+      const auto it =
+          std::ranges::find(bound_tensors, sw.parts[0].first, &components::BoundTensor::name);
+      EXPECT_NE(it, bound_tensors.end());
+      const std::size_t elems = static_cast<std::size_t>(
+          it->format.shape.ne[0] * it->format.shape.ne[1] * it->format.shape.ne[2] *
+          it->format.shape.ne[3]);
+      std::vector<float> vals(elems);
+      for (std::size_t i = 0; i < elems; ++i)
+        vals[i] = 0.03F * static_cast<float>(static_cast<int>((i + wi) % 11) - 5);
+      out.emplace_back(sw.ref, AsBytes<float>(vals));
+    }
+    return out;
+  };
+  const auto w1 = make_w(*dec1);
+  const auto w4 = make_w(*dec4);
+  const auto w8 = make_w(*dec8);
+
+  std::vector<float> cross_kv(static_cast<std::size_t>(kMaxSrc * kAllCrossCh), 0.1F);
+  for (std::size_t i = 0; i < cross_kv.size(); ++i)
+    cross_kv[i] = 0.05F * static_cast<float>(static_cast<int>(i % 7) - 3);
+  const auto cross_kv_b = AsBytes<float>(cross_kv);
+
+  auto run_step = [&](const components::SpatialGraph& sg,
+                      std::span<const std::pair<ir::WeightRef, std::vector<std::byte>>> weights,
+                      std::uint32_t stage_rows, std::span<const std::int32_t> toks,
+                      std::uint32_t cur_pos, std::vector<float>& kv) -> std::vector<float> {
+    std::vector<std::byte> tb, pb, mb;
+    runtime::FillWhisperDecoderPorts(stage_rows, toks, /*pad=*/31, cur_pos,
+                                     static_cast<std::uint32_t>(kDecL),
+                                     static_cast<std::uint32_t>(kMaxTgt), tb, pb, mb);
+    const auto kv_b = AsBytes<float>(kv);
+    const std::array ins{std::span<const std::byte>(tb), std::span<const std::byte>(pb),
+                         std::span<const std::byte>(mb), std::span<const std::byte>(cross_kv_b),
+                         std::span<const std::byte>(kv_b)};
+    const auto& g = sg.graph();
+    auto ex = kernels::reference::Executor::Create(g);
+    EXPECT_TRUE(ex.has_value());
+    for (std::size_t i = 0; i < g.inputs().size(); ++i) {
+      const std::array parts{
+          kernels::reference::PartView{.role = format::PartRole::kData, .bytes = ins[i]}};
+      EXPECT_TRUE(ex->Bind(g.inputs()[i], parts).has_value());
+    }
+    for (const auto& [ref, bytes] : weights) {
+      for (std::uint32_t tid = 0; tid < g.tensor_count(); ++tid) {
+        const auto& t = g.tensor(ir::TensorId{tid});
+        if (t.role == ir::Role::kWeight && std::holds_alternative<ir::WeightRef>(t.binding) &&
+            std::get<ir::WeightRef>(t.binding) == ref) {
+          const std::array parts{
+              kernels::reference::PartView{.role = format::PartRole::kData, .bytes = bytes}};
+          EXPECT_TRUE(ex->Bind(ir::TensorId{tid}, parts).has_value());
+        }
+      }
+    }
+    EXPECT_TRUE(ex->Run().has_value());
+    auto out0 = ex->Values(g.outputs()[0]);
+    auto out1 = ex->Values(g.outputs()[1]);
+    EXPECT_TRUE(out0 && out1);
+    kv = std::move(*out1);
+    return std::move(*out0);
+  };
+
+  // 10-token prefix (e.g. prompt + <|sot|> + lang + transcribe + notimestamps).
+  const std::array<std::int32_t, 10> prefix{2, 7, 11, 4, 9, 15, 20, 3, 8, 12};
+  const std::size_t self_kv_elems = static_cast<std::size_t>(kHeadDim * kTotalSelfPos * kTwoHeads);
+
+  // Path A: 1-row-at-a-time prefix feeding (10 steps), then 1 decode step.
+  std::vector<float> kv_1row(self_kv_elems, 77.0F);
+  std::vector<float> ref_first_logits;
+  for (std::uint32_t p = 0; p < 10U; ++p) {
+    const std::array<std::int32_t, 1> t{prefix[p]};
+    ref_first_logits = run_step(*dec1, w1, 1U, t, p, kv_1row);
+  }
+  const auto allowed = runtime::WhisperAllowedMask::Build(kVocab, 30, {}, {});
+  auto ref_tok0 = runtime::SelectWhisperGreedyRow(ref_first_logits, 1U, 0U, kVocab, allowed.first);
+  ASSERT_TRUE(ref_tok0.has_value());
+  const std::array<std::int32_t, 1> t_next{*ref_tok0};
+  const auto ref_second_logits = run_step(*dec1, w1, 1U, t_next, 10U, kv_1row);
+
+  // Path B: Batched prefix prefill (8 tokens in dec8, then 2 tokens padded in dec4),
+  // then 1 decode step at pos = 10 (overwriting the 2 padded KV slots at pos 10..11).
+  std::vector<float> kv_batched(self_kv_elems, -55.0F);
+  (void)run_step(*dec8, w8, 8U, std::span<const std::int32_t>(prefix).first(8), 0U, kv_batched);
+  const auto batch_last_logits =
+      run_step(*dec4, w4, 4U, std::span<const std::int32_t>(prefix).subspan(8, 2), 8U, kv_batched);
+  ASSERT_EQ(batch_last_logits.size(), static_cast<std::size_t>(4 * kVocab));
+  // Row 1 (0-based) of dec4 corresponds to prefix[9] (last prefix token).
+  for (std::size_t v = 0; v < static_cast<std::size_t>(kVocab); ++v) {
+    EXPECT_NEAR(batch_last_logits[(v * 4U) + 1U], ref_first_logits[v], 1e-5F)
+        << "batched vs 1-row prefix logit mismatch at vocab " << v;
+  }
+  auto batch_tok0 =
+      runtime::SelectWhisperGreedyRow(batch_last_logits, 4U, 1U, kVocab, allowed.first);
+  ASSERT_TRUE(batch_tok0.has_value());
+  EXPECT_EQ(*batch_tok0, *ref_tok0);
+
+  // Decode next token at pos = 10 (overwriting padded pos 10, masking padded pos 11).
+  const std::array<std::int32_t, 1> t_next_b{*batch_tok0};
+  const auto batch_second_logits = run_step(*dec1, w1, 1U, t_next_b, 10U, kv_batched);
+  for (std::size_t v = 0; v < static_cast<std::size_t>(kVocab); ++v) {
+    EXPECT_NEAR(batch_second_logits[v], ref_second_logits[v], 1e-5F)
+        << "post-batched-prefix decode mismatch at vocab " << v;
+  }
+}
+
+TEST(WhisperTest, GreedySpeculativeVerifyBitExactAndAdaptivePause) {
+  constexpr std::uint32_t kVocab = 128;
+  constexpr std::int32_t kEos = 120;
+  constexpr std::int32_t kNoTimestamps = 121;
+  constexpr std::uint32_t kMaxTgt = 256;
+  const std::array<std::int32_t, 2> suppress{1, 2};
+  const std::array<std::int32_t, 1> begin_suppress{3};
+  const auto mask = runtime::WhisperAllowedMask::Build(kVocab, kNoTimestamps, suppress,
+                                                       begin_suppress);
+  const std::array<std::uint32_t, 3> canonical{1U, 4U, 8U};
+
+  // Oracle producing WHCN [stage_rows, 1, kVocab, 1] logits for a target token
+  // sequence `truth` (including suppressed decoy logits that must be ignored).
+  auto make_logits = [&](std::span<const std::int32_t> truth, std::uint32_t gen_offset,
+                         std::uint32_t stage_rows, std::span<const std::int32_t> fed_tokens) {
+    std::vector<float> raw(static_cast<std::size_t>(stage_rows) * kVocab, -10.0F);
+    for (std::uint32_t r = 0; r < stage_rows; ++r) {
+      // Check whether prefix fed_tokens[0..r] matches truth up to gen_offset + r.
+      const std::size_t target_idx = gen_offset + r;
+      std::int32_t target = kEos;
+      if (target_idx < truth.size()) {
+        bool context_ok = true;
+        for (std::uint32_t prev = 1; prev <= r; ++prev) {
+          if (gen_offset + prev - 1U >= truth.size() ||
+              fed_tokens[prev] != truth[gen_offset + prev - 1U]) {
+            context_ok = false;
+            break;
+          }
+        }
+        target = context_ok ? truth[target_idx]
+                            : static_cast<std::int32_t>(10 + ((target_idx * 7U + r) % 80U));
+      }
+      // Put higher decoy logits on suppressed tokens to verify mask enforcement.
+      raw[(1U * stage_rows) + r] = 100.0F;
+      if (target_idx == 0U) raw[(3U * stage_rows) + r] = 90.0F;
+      raw[(static_cast<std::size_t>(target) * stage_rows) + r] = 10.0F;
+    }
+    return raw;
+  };
+
+  struct RunStats {
+    std::vector<std::int32_t> generated;
+    std::uint32_t steps = 0;
+    std::uint32_t total_accepted = 0;
+    std::uint32_t final_draft_depth = 0;
+  };
+
+  auto run_speculative = [&](std::span<const std::int32_t> truth,
+                             std::span<const std::int32_t> seed_history,
+                             execution::CrossHistoryPool* cross_pool,
+                             const execution::CrossHistoryKey* cross_key,
+                             std::uint64_t conv_id) -> RunStats {
+    RunStats stats;
+    std::vector<std::int32_t> local_history(seed_history.begin(), seed_history.end());
+    execution::HistoryIndex index;
+    engine::AdaptiveDraftController ctrl(
+        {.max_depth = 7U, .min_depth = 0U, .initial_depth = 3U});
+    std::uint32_t pos = 4U;  // after 4-token header
+    std::int32_t next_tok = 99;
+    bool done = false;
+
+    while (!done && pos < kMaxTgt) {
+      std::vector<std::int32_t> proposed;
+      const std::uint32_t avail = kMaxTgt - pos;
+      if (!stats.generated.empty() && avail > 1U) {
+        const std::uint32_t gamma = ctrl.Choose();
+        if (gamma == 0U) {
+          ctrl.TickPaused();
+        } else {
+          const std::uint32_t max_d = std::min<std::uint32_t>(gamma, std::min(8U, avail) - 1U);
+          proposed = runtime::ProposeWhisperHistoryDrafts(
+              local_history, index, cross_pool, cross_key, conv_id, max_d, mask.normal);
+        }
+      }
+      const std::uint32_t desired = 1U + static_cast<std::uint32_t>(proposed.size());
+      const std::uint32_t stage_rows = runtime::ChooseWhisperStageRows(canonical, desired, avail);
+      if (proposed.size() + 1U > stage_rows) proposed.resize(stage_rows - 1U);
+
+      std::vector<std::int32_t> fed;
+      fed.push_back(next_tok);
+      fed.insert(fed.end(), proposed.begin(), proposed.end());
+      while (fed.size() < stage_rows) fed.push_back(kEos);
+
+      const auto logits =
+          make_logits(truth, static_cast<std::uint32_t>(stats.generated.size()), stage_rows, fed);
+      auto verified = runtime::VerifyWhisperGreedyRows(
+          logits, stage_rows, pos, kMaxTgt, kEos, stats.generated.empty(), proposed, mask);
+      EXPECT_TRUE(verified.has_value()) << (verified ? "" : verified.error());
+      ++stats.steps;
+      pos += verified->pos_advance;
+      stats.total_accepted += verified->accepted_drafts;
+      for (const std::int32_t t : verified->emitted) {
+        stats.generated.push_back(t);
+        local_history.push_back(t);
+      }
+      if (!proposed.empty()) {
+        ctrl.Observe(static_cast<std::uint32_t>(proposed.size()), verified->accepted_drafts,
+                     !verified->hit_eos_or_limit);
+      }
+      if (verified->hit_eos_or_limit) {
+        done = true;
+      } else {
+        next_tok = verified->next_token;
+      }
+    }
+    stats.final_draft_depth = ctrl.current_depth();
+    return stats;
+  };
+
+  // 1. Repeated chorus: bit-exact match and substantial step reduction.
+  {
+    const std::vector<std::int32_t> phrase{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
+    std::vector<std::int32_t> truth;
+    for (int rep = 0; rep < 4; ++rep) truth.insert(truth.end(), phrase.begin(), phrase.end());
+    const auto stats = run_speculative(truth, {}, nullptr, nullptr, 1U);
+    EXPECT_EQ(stats.generated, truth);
+    EXPECT_GT(stats.total_accepted, 15U);
+    EXPECT_LT(stats.steps, truth.size());
+  }
+
+  // 2. Prompt-conditioned transcription: prompt tokens accelerate first pass.
+  {
+    const std::vector<std::int32_t> prompt{30, 31, 32, 33, 34, 35, 36, 37, 38, 39};
+    std::vector<std::int32_t> seed = prompt;
+    seed.push_back(execution::HistoryIndex::kBoundarySentinel);
+    const std::vector<std::int32_t> truth{30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41};
+    const auto stats = run_speculative(truth, seed, nullptr, nullptr, 2U);
+    EXPECT_EQ(stats.generated, truth);
+    EXPECT_GT(stats.total_accepted, 0U);
+    EXPECT_LT(stats.steps, truth.size());
+  }
+
+  // 3. Multi-chunk & cross-request history pool: chunk 0 seeds CrossHistoryPool,
+  // chunk 1 (different conv_id) copies repeated domain phrases bit-exactly.
+  {
+    execution::CrossHistoryPool pool(
+        {.max_total_bytes = std::uint64_t{4} << 20U, .ring_capacity = 4096U});
+    const execution::CrossHistoryKey key{.principal_scope = "default",
+                                         .tokenizer_fingerprint = "whisper-test"};
+    const std::vector<std::int32_t> chunk0{50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61};
+    pool.AppendSegment(key, /*conv_id=*/10U, chunk0);
+    const std::vector<std::int32_t> chunk1{50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62};
+    const auto stats = run_speculative(chunk1, {}, &pool, &key, /*conv_id=*/11U);
+    EXPECT_EQ(stats.generated, chunk1);
+    EXPECT_GT(stats.total_accepted, 0U);
+    EXPECT_LT(stats.steps, chunk1.size());
+  }
+
+  // 4a. Non-repetitive audio: zero proposals, zero wasted verify steps, bit-exact.
+  {
+    std::vector<std::int32_t> truth;
+    for (int i = 0; i < 40; ++i) truth.push_back(10 + i);
+    const auto stats = run_speculative(truth, {}, nullptr, nullptr, 3U);
+    EXPECT_EQ(stats.generated, truth);
+    EXPECT_EQ(stats.total_accepted, 0U);
+    EXPECT_EQ(stats.steps, truth.size() + 1U);  // 1 step per token + EOS step
+  }
+
+  // 4b. Adversarial unique 4-grams that each diverge on their second occurrence:
+  // AdaptiveDraftController pauses cleanly to depth 0 while staying bit-exact.
+  {
+    std::vector<std::int32_t> truth;
+    for (int g = 0; g < 5; ++g) {
+      const std::int32_t b = 10 + (g * 10);
+      // First occurrence of 4-gram {b, b+1, b+2, b+3} followed by b+4.
+      truth.insert(truth.end(), {b, b + 1, b + 2, b + 3, b + 4, b + 5});
+      // Second occurrence diverges immediately to b+6 (unique match -> proposed & rejected).
+      truth.insert(truth.end(), {b, b + 1, b + 2, b + 3, b + 6, b + 7});
+    }
+    const auto stats = run_speculative(truth, {}, nullptr, nullptr, 4U);
+    EXPECT_EQ(stats.generated, truth);
+    EXPECT_EQ(stats.total_accepted, 0U);
+    EXPECT_EQ(stats.final_draft_depth, 0U);
+  }
+
+  // 5. begin_suppress applies ONLY to row 0 (first generated token) and NOT to rows 1..w.
+  {
+    constexpr std::uint32_t kRows = 4U;
+    std::vector<float> raw(kRows * kVocab, -10.0F);
+    // Row 0: begin_suppress token (3) has highest logit, normal token (15) second highest.
+    raw[(3U * kRows) + 0U] = 90.0F;
+    raw[(15U * kRows) + 0U] = 10.0F;
+    // Row 1: begin_suppress token (3) has highest logit and MUST be selected (not suppressed).
+    raw[(3U * kRows) + 1U] = 90.0F;
+    raw[(16U * kRows) + 1U] = 10.0F;
+    // Row 2: EOS terminates.
+    raw[(static_cast<std::size_t>(kEos) * kRows) + 2U] = 10.0F;
+    const std::array<std::int32_t, 2> proposed{15, 3};
+    auto verified = runtime::VerifyWhisperGreedyRows(raw, kRows, /*cur_pos=*/4U, kMaxTgt, kEos,
+                                                     /*is_first_token=*/true, proposed, mask);
+    ASSERT_TRUE(verified.has_value()) << verified.error();
+    EXPECT_EQ(verified->emitted, (std::vector<std::int32_t>{15, 3}));
+    EXPECT_EQ(verified->accepted_drafts, 2U);
+    EXPECT_TRUE(verified->hit_eos_or_limit);
   }
 }
 

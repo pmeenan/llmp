@@ -2281,10 +2281,30 @@ Status EnginePipeline::RunCombinedLoop(
                              std::vector<engine::StagedExecution::LoopPortUpdate>& next_ports)>&
         on_step,
     const std::function<bool()>& go_on) {
+  if (batch.sequence.empty() || batch.sequence.back() != loop_stage || !on_step)
+    return Error("a combined loop batch has invalid owners, sequence, or callback");
+  return RunCombinedLoopMulti(
+      batch,
+      [&](std::size_t /*current_stage*/, std::span<const std::span<const float>> owner_logits,
+          std::vector<engine::StagedExecution::LoopPortUpdate>& next_ports,
+          std::size_t& next_stage) -> bool {
+        next_stage = loop_stage;
+        return on_step(owner_logits, next_ports);
+      },
+      go_on);
+}
+
+Status EnginePipeline::RunCombinedLoopMulti(
+    const CombinedBatch& batch,
+    const std::function<bool(std::size_t current_stage,
+                             std::span<const std::span<const float>> owner_logits,
+                             std::vector<engine::StagedExecution::LoopPortUpdate>& next_ports,
+                             std::size_t& next_stage)>& on_step,
+    const std::function<bool()>& go_on) {
   if (!bound_ || !typed_ || !combined_layout_ || !combined_request_ || !combined_geometry_)
     return Error("pipeline is not bound for combined execution");
   if (batch.owners == 0 || batch.owners > components::kMaxSpatialOwners || batch.sequence.empty() ||
-      batch.sequence.back() != loop_stage || !on_step)
+      !on_step)
     return Error("a combined loop batch has invalid owners, sequence, or callback");
   if (node_.InRequest(paged().stream()))
     return Error("a combined loop opens its own request lease");
@@ -2309,32 +2329,61 @@ Status EnginePipeline::RunCombinedLoop(
   }
   results_->assign(batch.owners, {});
   typed_->ClearCapacityRefusal();
-  auto observed_specs = typed_->StageObservedOutputs(loop_stage);
-  if (!observed_specs) return Error(observed_specs.error());
   const std::uint32_t n = batch.owners;
-  if (observed_specs->size() != n)
-    return Error("a combined loop stage must have exactly one host-observed F32 output per owner");
-  for (const auto& [bytes, enc] : *observed_specs) {
-    if (enc != format::Encoding::kF32 || bytes == 0 || bytes % sizeof(float) != 0)
-      return Error("a combined loop host-observed output must be non-empty F32");
-  }
+  using ObservedSpecs = std::vector<std::pair<std::uint64_t, format::Encoding>>;
+  std::vector<std::optional<ObservedSpecs>> stage_specs(batch.stages.size());
+  const auto ensure_specs = [&](std::size_t st) -> std::expected<const ObservedSpecs*, std::string> {
+    if (st >= stage_specs.size()) return Error("combined loop stage out of range");
+    if (stage_specs[st]) return &*stage_specs[st];
+    auto specs = typed_->StageObservedOutputs(st);
+    if (!specs) return Error(specs.error());
+    if (specs->size() != n)
+      return Error("a combined loop stage must have exactly one host-observed F32 output per owner");
+    for (const auto& [bytes, enc] : *specs) {
+      if (enc != format::Encoding::kF32 || bytes == 0 || bytes % sizeof(float) != 0)
+        return Error("a combined loop host-observed output must be non-empty F32");
+    }
+    stage_specs[st] = std::move(*specs);
+    return &*stage_specs[st];
+  };
+  const std::size_t initial_stage = batch.sequence.back();
+  if (auto ok = ensure_specs(initial_stage); !ok) return Error(ok.error());
   std::vector<std::span<const float>> views(n);
-  return typed_->RunLoop(
-      loop_stage,
-      [&, specs = std::move(*observed_specs)](
-          std::span<const std::byte> observed,
-          std::vector<engine::StagedExecution::LoopPortUpdate>& next_ports) -> bool {
+  std::string callback_error;
+  auto status = typed_->RunLoopMulti(
+      initial_stage,
+      [&](std::size_t current_stage, std::span<const std::byte> observed,
+          std::vector<engine::StagedExecution::LoopPortUpdate>& next_ports,
+          std::size_t& next_stage) -> bool {
+        auto specs = ensure_specs(current_stage);
+        if (!specs) {
+          callback_error = specs.error();
+          return false;
+        }
         std::size_t at = 0;
         for (std::size_t i = 0; i < n; ++i) {
-          const auto exact_bytes = static_cast<std::size_t>(specs[i].first);
-          if (at + exact_bytes > observed.size()) return false;
+          const auto exact_bytes = static_cast<std::size_t>((*specs)->at(i).first);
+          if (at + exact_bytes > observed.size()) {
+            callback_error = "combined loop observed output shorter than expected";
+            return false;
+          }
           const auto* ptr = reinterpret_cast<const float*>(observed.data() + at);
           views[i] = std::span<const float>(ptr, exact_bytes / sizeof(float));
           at += static_cast<std::size_t>(Rounded(exact_bytes));
         }
-        return on_step(views, next_ports);
+        const bool cont = on_step(current_stage, views, next_ports, next_stage);
+        if (cont) {
+          if (auto next_ok = ensure_specs(next_stage); !next_ok) {
+            callback_error = next_ok.error();
+            return false;
+          }
+        }
+        return cont;
       },
       go_on);
+  if (!status) return status;
+  if (!callback_error.empty()) return Error(std::move(callback_error));
+  return {};
 }
 
 namespace {
