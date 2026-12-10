@@ -2100,17 +2100,31 @@ TEST(Fp8MoeGpuTest, ResidentTop2Fp8W8A8GluInvalidateScratchCacheMatchesReference
     auto b_down2 = (*down_call)->Bind(*down_impl, **launch, ws);
     ASSERT_TRUE(b_down2) << b_down2.error().detail;
     ASSERT_TRUE((*b_glu)->Run(*native)) << "glu1 run failed";
-    // Overwrite y_buf with plain F32 values (simulating storage reuse by a
+    // Overwrite d_mid with plain F32 values (simulating storage reuse by a
     // distinct F32 tensor) and invoke b_down2 directly.
     std::vector<float> f32_input(kPairs * kF, 0.5F);
-    ASSERT_EQ(cudaMemcpyAsync(d_y.ptr, f32_input.data(), f32_input.size() * sizeof(float),
+    ASSERT_EQ(cudaMemcpyAsync(d_mid.ptr, f32_input.data(), f32_input.size() * sizeof(float),
                               cudaMemcpyHostToDevice, cuda_stream),
               cudaSuccess);
     ASSERT_TRUE((*b_down2)->Run(*native)) << "down2 run failed";
     ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
     const auto got = d_down.Download();
-    const auto ref_f32 = CpuGroupedRef(f32_input, ids, wd, kTokens, kUsed, kUsed, kF, kW,
-                                       /*w8a8=*/true);
+    const auto f32_q = quantize_rows(f32_input, kPairs, kF);
+    std::vector<float> ref_f32(kPairs * kW, 0.0f);
+    for (std::uint64_t t = 0; t < kTokens; ++t) {
+      for (std::uint64_t r = 0; r < kW; ++r) {
+        for (std::uint64_t j = 0; j < kUsed; ++j) {
+          const std::uint64_t slot = (t * kUsed) + j;
+          const auto e = static_cast<std::uint64_t>(ids[slot]);
+          double acc = 0.0;
+          for (std::uint64_t c = 0; c < kF; ++c) {
+            acc += static_cast<double>(wd.Value(e, r, c)) *
+                   static_cast<double>(f32_q[(slot * kF) + c]);
+          }
+          ref_f32[(slot * kW) + r] = static_cast<float>(acc);
+        }
+      }
+    }
     const auto err = Compare(got, ref_f32);
     EXPECT_LT(err.rel_rms, 1e-3) << "storage-reuse down2 mismatch max_abs=" << err.max_abs;
   }

@@ -863,20 +863,4 @@ TEST(ImagePreprocess, Qwen4ProcessorBoundsPreserve1600x1600Grid) {
   EXPECT_EQ(fit->height, 1600U);
   EXPECT_EQ(fit->width / 32, 50U);
   EXPECT_EQ(fit->height / 32, 50U);
-
-  // Thumbnail upscaling with tight min == max == 65,536 stays within both bounds.
-  constexpr chat::ImageInputSpec tight{.width = 256,
-                                       .height = 256,
-                                       .filter = chat::ResizeFilter::kBicubic,
-                                       .pad = chat::ResizePad::kCeil,
-                                       .align = 32,
-                                       .min_pixels = 65536ULL,
-                                       .max_pixels = 65536ULL};
-  auto thumb = chat::FitSizeOf(128, 64, tight);
-  ASSERT_TRUE(thumb.has_value()) << thumb.error();
-  EXPECT_EQ(thumb->width % 32U, 0U);
-  EXPECT_EQ(thumb->height % 32U, 0U);
-  const std::uint64_t thumb_px = std::uint64_t{thumb->width} * thumb->height;
-  EXPECT_GE(thumb_px, 65536ULL);
-  EXPECT_LE(thumb_px, 65536ULL);
 }

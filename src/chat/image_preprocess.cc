@@ -336,48 +336,6 @@ std::expected<FittedSize, std::string> FitSizeOf(std::uint32_t width, std::uint3
         std::sqrt(static_cast<float>(min_pixels) / (static_cast<float>(h) * static_cast<float>(w)));
     h_bar = by(static_cast<float>(h) * beta, ceil);
     w_bar = by(static_cast<float>(w) * beta, ceil);
-    // When min_pixels and max_pixels are tight (e.g. min == max == 65536),
-    // ceiling both sides can overshoot max_pixels. Pick the closest aligned
-    // geometry satisfying [min_pixels, max_pixels] when one exists.
-    if (max_pixels > 0 && h_bar * w_bar > max_pixels) {
-      const std::int64_t cell_px = f * f;
-      const std::int64_t min_cells = (min_pixels + cell_px - 1) / cell_px;
-      const std::int64_t max_cells = max_pixels / cell_px;
-      const double target_ar = static_cast<double>(w) / static_cast<double>(h);
-      bool found = false;
-      double best_err = 0.0;
-      std::int64_t best_w = w_bar, best_h = h_bar;
-      for (std::int64_t hc = 1; hc <= max_cells; ++hc) {
-        const std::int64_t wc_lo = std::max<std::int64_t>(1, (min_cells + hc - 1) / hc);
-        const std::int64_t wc_hi = max_cells / hc;
-        if (wc_lo > wc_hi) continue;
-        const std::int64_t ideal =
-            std::clamp<std::int64_t>(static_cast<std::int64_t>(std::llround(
-                                         static_cast<double>(hc) * target_ar)),
-                                     wc_lo, wc_hi);
-        for (const std::int64_t wc : {ideal, std::max(wc_lo, ideal - 1), std::min(wc_hi, ideal + 1)}) {
-          const double ar = static_cast<double>(wc) / static_cast<double>(hc);
-          const double err = std::abs(std::log(ar / target_ar));
-          if (!found || err < best_err) {
-            found = true;
-            best_err = err;
-            best_w = wc * f;
-            best_h = hc * f;
-          }
-        }
-      }
-      if (found) {
-        w_bar = best_w;
-        h_bar = best_h;
-      } else {
-        while (h_bar * w_bar > max_pixels && (w_bar > f || h_bar > f)) {
-          if (w_bar >= h_bar && w_bar > f)
-            w_bar -= f;
-          else
-            h_bar -= f;
-        }
-      }
-    }
   }
   if (w_bar <= 0 || h_bar <= 0 || w_bar > 65536 || h_bar > 65536)
     return std::unexpected("the image's fitted size is out of range");
