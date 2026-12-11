@@ -3280,6 +3280,11 @@ TEST(MappingTest, SynthesizeLfm2MoeAndDense) {
   EXPECT_EQ(dense_spec->stages[0].layers[0].components[1].kind, "ffn.glu");
   EXPECT_EQ(dense_spec->stages[0].layers[1].components[0].kind, "attention.dense");
   EXPECT_EQ(dense_spec->stages[0].layers[1].components[1].kind, "ffn.glu");
+
+  // Hugging Face safetensors checkpoints use model_type "lfm2_moe".
+  const auto* hf_moe_mapping = FindMapping("lfm2_moe", "safetensors");
+  ASSERT_NE(hf_moe_mapping, nullptr);
+  EXPECT_EQ(hf_moe_mapping->architecture, "lfm2moe");
 }
 
 TEST(MappingTest, SynthesizeAndValidateKimiLinearDeepSeek2AndMistral4) {

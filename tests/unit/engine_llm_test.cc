@@ -5272,7 +5272,34 @@ TEST_F(EngineLlmTest, CrossHistoryBranchReuseNeverLeaksAcrossPrincipals) {
 }
 
 TEST_F(EngineLlmTest, VerifyWidthSelectorCostsPersistAcrossModelRestart) {
-  Start(/*drafters=*/true, /*speculate=*/true);
+  auto make_adaptive = [this]() {
+    auto base_build = Build(/*drafters=*/true);
+    return [base = std::move(base_build)](
+               const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
+      auto parts = base(settings);
+      if (!parts) return parts;
+      parts->mode.drafters.resize(1);
+      parts->mode.drafters[0].max_depth = 7;
+      parts->mode.drafters[0].adaptive_verify = true;
+      return parts;
+    };
+  };
+  const auto start_adaptive = [&]() {
+    node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+        .compute_streams = compute_streams_, .slots = 2, .copy_lane = true, .slot_bytes = kExtent});
+    ASSERT_TRUE(node_->Open());
+    const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+    llm_ = std::make_unique<rt::Llm>(*node_, entry_, Settings(/*speculate=*/true), roles_, 0,
+                                     make_adaptive());
+    ASSERT_TRUE(llm_->Setup());
+    ASSERT_TRUE(
+        node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+    ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+    ASSERT_TRUE(llm_->Register());
+    node_->Run();
+    ASSERT_TRUE(llm_->Bind());
+  };
+  start_adaptive();
   auto* spec = rt::LlmTestAccess::Speculative(*llm_);
   ASSERT_NE(spec, nullptr);
   // Calibrate (C=1, band=0) on the live VerifyWidthSelector.
@@ -5287,7 +5314,7 @@ TEST_F(EngineLlmTest, VerifyWidthSelectorCostsPersistAcrossModelRestart) {
 
   // Tear down and restart Llm with the same state directory (simulating model swap).
   Stop();
-  Start(/*drafters=*/true, /*speculate=*/true);
+  start_adaptive();
   auto* spec2 = rt::LlmTestAccess::Speculative(*llm_);
   ASSERT_NE(spec2, nullptr);
   const auto after = spec2->verify_width().CostModel(1U, 0U);
@@ -5501,6 +5528,125 @@ TEST_F(EngineLlmTest, PrewarmLongContextCoversDecode8kReadBucketAndVerifyWidths)
   EXPECT_TRUE(saw_draft_8k);
   for (const std::uint32_t r : {1U, 2U, 3U, 4U, 8U, 16U}) {
     EXPECT_TRUE(verify_10k_rows.contains(r)) << "missing 10240-bucket kVerify rows=" << r;
+  }
+}
+
+TEST_F(EngineLlmTest, WidthZeroSpeculativeSamplingKeyAndRefusalPrefixConsistency) {
+  slot_count_ = 1;
+  auto make_spec_build = [this]() {
+    auto base_build = Build(/*drafters=*/true);
+    return [base = std::move(base_build)](
+               const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
+      auto parts = base(settings);
+      if (!parts) return parts;
+      parts->mode.drafters.resize(1);
+      parts->mode.drafters[0].adaptive_verify = true;
+      parts->mode.history_depth = 0;
+      parts->mode.adaptive_history = false;
+      return parts;
+    };
+  };
+
+  const auto prompt = Prompt(16, 3);
+  const llmp::execution::SamplingParams sampling_params{
+      .temperature = 1.0F, .top_k = 8, .top_p = 1.0F, .min_p = 0.0F};
+
+  // 1. Plain decode reference (speculate = false) with host sampling.
+  rt::Generation plain_out;
+  {
+    Start(/*drafters=*/false, /*speculate=*/false);
+    source_->options().transform_logits = [](pl::Phase, std::int32_t, std::int32_t,
+                                             std::span<float> row) {
+      std::ranges::fill(row, -100.0F);
+      for (std::size_t t = 1; t <= 6 && t < row.size(); ++t) row[t] = 1.0F;
+    };
+    Open({&BranchAt(0)});
+    ASSERT_TRUE(BranchAt(0).Clear().has_value());
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused, {}, nullptr, /*fresh=*/true));
+    rt::GenerateOptions options;
+    options.max_tokens = 20;
+    options.stop = false;
+    options.keep_logits = true;  // forces host-side sampling
+    options.seed = 4242;
+    options.sampling = sampling_params;
+    ASSERT_TRUE(BranchAt(0).Generate(head, options, plain_out));
+    ASSERT_EQ(plain_out.tokens.size(), 20U);
+    Stop();
+  }
+
+  // 2. Adaptive-verify speculative decode where the drafter always disagrees
+  // (proposing token 7, which has logit -100 in target), driving VerifyWidthSelector
+  // to width == 0 (plain_decode_wave). Sampled tokens must match plain decode
+  // bit-for-bit across every step including width-0 steps.
+  {
+    auto settings = Settings(/*speculate=*/true);
+    settings.max_slots.value = 1;
+    node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+        .compute_streams = compute_streams_, .slots = 1, .copy_lane = true, .slot_bytes = kExtent});
+    ASSERT_TRUE(node_->Open());
+    const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+    llm_ = std::make_unique<rt::Llm>(*node_, entry_, settings, roles_, 0, make_spec_build());
+    auto set = llm_->Setup();
+    ASSERT_TRUE(set) << Why(set);
+    ASSERT_TRUE(
+        node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+    ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+    ASSERT_TRUE(llm_->Register());
+    node_->Run();
+    ASSERT_TRUE(llm_->Bind());
+
+    bool saw_width_zero_decode = false;
+    std::optional<std::int32_t> inject_nan_at_pos;
+    source_->options().transform_logits = [&](pl::Phase phase, std::int32_t, std::int32_t pos,
+                                              std::span<float> row) {
+      std::ranges::fill(row, -100.0F);
+      if (phase == pl::Phase::kDraft) {
+        if (row.size() > 7) row[7] = 20.0F;
+        return;
+      }
+      if (phase == pl::Phase::kDecode) {
+        saw_width_zero_decode = true;
+        if (inject_nan_at_pos && pos == *inject_nan_at_pos) {
+          row[0] = std::numeric_limits<float>::quiet_NaN();
+          return;
+        }
+      }
+      for (std::size_t t = 1; t <= 6 && t < row.size(); ++t) row[t] = 1.0F;
+    };
+
+    Open({&BranchAt(0)});
+    ASSERT_TRUE(BranchAt(0).Clear().has_value());
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused, {}, nullptr, /*fresh=*/true));
+    rt::GenerateOptions options;
+    options.max_tokens = 20;
+    options.stop = false;
+    options.keep_logits = true;  // forces host-side judge sampling
+    options.seed = 4242;
+    options.sampling = sampling_params;
+    rt::Generation spec_out;
+    ASSERT_TRUE(BranchAt(0).Generate(head, options, spec_out));
+    EXPECT_TRUE(saw_width_zero_decode);
+    EXPECT_EQ(spec_out.tokens, plain_out.tokens);
+
+    // 3. Now trigger a judge refusal (NaN logits) on a width-0 plain_decode_wave
+    // step. Because RunWave(..., advance=true) already consumed the anchor into
+    // KV/state, session cleanup must publish the history through the consumed
+    // anchor so branch history length equals runner slot position (no stale prefix).
+    auto* runner = rt::LlmTestAccess::Runner(*llm_);
+    ASSERT_NE(runner, nullptr);
+    const std::uint32_t next_pos = runner->slots().positions(0);
+    inject_nan_at_pos = static_cast<std::int32_t>(next_pos);
+    saw_width_zero_decode = false;
+    rt::Generation failed_out;
+    const auto status = BranchAt(0).Generate(head, options, failed_out);
+    EXPECT_FALSE(status.has_value());
+    EXPECT_TRUE(saw_width_zero_decode);
+    EXPECT_EQ(runner->slots().positions(0), next_pos + 1U);
+    EXPECT_EQ(BranchAt(0).history().size(), runner->slots().positions(0));
   }
 }
 

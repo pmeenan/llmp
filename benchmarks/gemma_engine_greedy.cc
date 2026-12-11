@@ -262,7 +262,7 @@ class Screen {
       return std::vector<std::int32_t>{Argmax(row)};
     };
     policy.judge =
-        [this](std::uint32_t, std::span<const std::int32_t> verified,
+        [this](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                std::span<const std::byte> outputs) -> std::expected<en::Verdict, std::string> {
       if (outputs.size() != verified.size() * kVocab * sizeof(float)) {
         return Error("a verify without its heads");

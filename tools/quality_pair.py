@@ -355,20 +355,21 @@ def compare(rows: list, tolerance: float | None,
             dom = domains.get(k[0])
             if dom is not None:
                 by_dom.setdefault(dom, []).append((c, r))
-        if by_dom:
-            dom_summary = {}
-            for dom in sorted(by_dom):
-                mine = by_dom[dom]
-                dc, dr = aggregate([c for c, _ in mine]), aggregate([r for _, r in mine])
-                dom_summary[dom] = {
-                    "targets": len(mine),
-                    "candidate_nll": dc[0],
-                    "reference_nll": dr[0],
-                    "ppl_delta_pct": pct(dc[1] / dr[1]),
-                    "mean_abs_diff": math.fsum(abs(c - r) for c, r in mine) / len(mine),
-                }
-            result["domains"] = dom_summary
-            result["untagged_documents"] = sorted({k[0] for k, _, _, _ in rows if k[0] not in domains})
+        dom_summary = {}
+        for dom in sorted(by_dom):
+            mine = by_dom[dom]
+            dc, dr = aggregate([c for c, _ in mine]), aggregate([r for _, r in mine])
+            dom_summary[dom] = {
+                "targets": len(mine),
+                "candidate_nll": dc[0],
+                "reference_nll": dr[0],
+                "ppl_delta_pct": pct(dc[1] / dr[1]),
+                "mean_abs_diff": math.fsum(abs(c - r) for c, r in mine) / len(mine),
+            }
+        result["domains"] = dom_summary
+        result["declared_domains"] = sorted(set(domains.values()))
+        result["missing_domains"] = sorted(set(domains.values()) - set(by_dom))
+        result["untagged_documents"] = sorted({k[0] for k, _, _, _ in rows if k[0] not in domains})
     if tolerance is not None:
         result["agreement"] = {"tolerance": tolerance,
                                "fraction": sum(abs(d) <= tolerance for d in diffs) / len(diffs)}
@@ -427,14 +428,27 @@ def check_bounds(result: dict, bounds: dict) -> list[dict]:
         check("max_abs_doc_ppl_delta_pct", worst, worst <= bounds["max_abs_doc_ppl_delta_pct"])
     if "max_abs_domain_ppl_delta_pct" in bounds:
         domains = result.get("domains")
-        if not domains:
+        if domains is None:
             raise Refused("bound max_abs_domain_ppl_delta_pct requires --prompts with domain labels")
         if result.get("untagged_documents"):
             raise Refused(f"bound max_abs_domain_ppl_delta_pct: untagged documents "
                           f"{result['untagged_documents']} would be omitted")
-        worst = max(abs(d["ppl_delta_pct"]) for d in domains.values())
-        check("max_abs_domain_ppl_delta_pct", worst,
-              worst <= bounds["max_abs_domain_ppl_delta_pct"])
+        missing = result.get("missing_domains") or []
+        if missing:
+            checks.append({
+                "bound": "max_abs_domain_ppl_delta_pct",
+                "limit": bounds["max_abs_domain_ppl_delta_pct"],
+                "observed": None,
+                "ok": False,
+                "missing_domains": list(missing),
+                "reason": f"missing declared domains: {', '.join(missing)}",
+            })
+        elif not domains:
+            raise Refused("bound max_abs_domain_ppl_delta_pct requires --prompts with domain labels")
+        else:
+            worst = max(abs(d["ppl_delta_pct"]) for d in domains.values())
+            check("max_abs_domain_ppl_delta_pct", worst,
+                  worst <= bounds["max_abs_domain_ppl_delta_pct"])
     if "max_mean_abs_diff" in bounds:
         check("max_mean_abs_diff", result["mean_abs_diff"],
               result["mean_abs_diff"] <= bounds["max_mean_abs_diff"])
@@ -503,8 +517,11 @@ def print_report(report: dict) -> None:
             print(f"  domain[{dom}]: {d['targets']} targets, PPL delta "
                   f"{d['ppl_delta_pct']:+.4f}%, mean |diff| {d['mean_abs_diff']:.6f}")
     for c in report["bounds"]:
-        print(f"  bound {c['bound']:28} {'ok  ' if c['ok'] else 'FAIL'} observed "
-              f"{c['observed']:.6g}, limit {c['limit']:.6g}")
+        if not c["ok"] and c.get("reason"):
+            print(f"  bound {c['bound']:28} FAIL {c['reason']}")
+        else:
+            print(f"  bound {c['bound']:28} {'ok  ' if c['ok'] else 'FAIL'} observed "
+                  f"{c['observed']:.6g}, limit {c['limit']:.6g}")
     print("PASS" if report["pass"] else "FAIL")
 
 

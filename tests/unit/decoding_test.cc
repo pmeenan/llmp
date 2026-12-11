@@ -434,7 +434,7 @@ class DecodingFixture : public ::testing::Test {
       if (proposed.size() > want) proposed.resize(want);
       return proposed;
     };
-    p.judge = [this](std::uint32_t slot, std::span<const std::int32_t> verified,
+    p.judge = [this](std::uint32_t slot, std::uint32_t, std::span<const std::int32_t> verified,
                      std::span<const std::byte> out) -> std::expected<en::Verdict, std::string> {
       if (refuse_judge_) return std::unexpected(std::string("the judge refuses"));
       const auto rows = Rows(out);
@@ -2750,7 +2750,7 @@ struct ChainedHarness {
       }
       return tokens;
     };
-    p.judge = [this](std::uint32_t slot, std::span<const std::int32_t> verified,
+    p.judge = [this](std::uint32_t slot, std::uint32_t, std::span<const std::int32_t> verified,
                      std::span<const std::byte> out) -> std::expected<en::Verdict, std::string> {
       const std::size_t rows = verified.size();
       std::vector<std::int32_t> target_tokens(rows);
@@ -3233,7 +3233,7 @@ TEST(ChainedGreedyDraftTest, FallbackGuardsCleanlyUseUnchainedLoop) {
       std::memcpy(toks.data(), out.data(), want * sizeof(std::int32_t));
       return toks;
     };
-    pol.judge = [](std::uint32_t, std::span<const std::int32_t>,
+    pol.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t>,
                    std::span<const std::byte> out) -> std::expected<en::Verdict, std::string> {
       std::int32_t tok = 0;
       std::memcpy(&tok, out.data(), sizeof(tok));
@@ -3593,7 +3593,7 @@ TEST(ChainedGreedyDraftTest, AdaptiveHistoryRowsLosslessAndGatesOnAcceptance) {
     }
     return out;
   };
-  hist_policy.judge = [&](std::uint32_t slot, std::span<const std::int32_t> verified,
+  hist_policy.judge = [&](std::uint32_t slot, std::uint32_t, std::span<const std::int32_t> verified,
                           std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     const std::uint32_t base = hist_h.runner->slots().positions(slot) + 1;
     en::Verdict v;
@@ -3868,6 +3868,80 @@ TEST_F(DecodingTest, AdaptiveVerifyWidthZeroAndTrimmedComplete) {
     }
   }
   EXPECT_TRUE(saw_zero_width);
+}
+
+TEST_F(DecodingTest, WidthZeroPlainDecodePassesPreStepPositionAndMarksAnchorCommittedOnRefusal) {
+  en::DrafterSpec block = Block(7);
+  block.anchor_row = true;
+  block.adaptive_verify = true;
+  block.draft_before_limit = true;
+  std::uint32_t expected_pre_pos = 0;
+  std::uint32_t observed_judge_pos = std::numeric_limits<std::uint32_t>::max();
+  std::uint32_t observed_slot_pos_in_judge = std::numeric_limits<std::uint32_t>::max();
+  bool refuse_next_judge = false;
+  auto base_policy = Policy();
+  auto base_judge = std::move(base_policy.judge);
+  base_policy.propose = [this](std::uint32_t slot, std::size_t drafter,
+                               std::span<const std::byte> outputs, std::uint32_t want,
+                               std::span<const float>) -> std::expected<std::vector<std::int32_t>,
+                                                                        std::string> {
+    const auto rows = Rows(outputs);
+    auto& kept = draft_rows_[{slot, drafter}];
+    kept.insert(kept.end(), rows.begin(), rows.end());
+    std::vector<std::int32_t> proposed;
+    for (const auto& row : rows) proposed.push_back(Truth(row.position));
+    if (proposed.size() > want) proposed.resize(want);
+    return proposed;
+  };
+  base_policy.judge = [&](std::uint32_t slot, std::uint32_t position,
+                          std::span<const std::int32_t> verified,
+                          std::span<const std::byte> outputs) -> std::expected<en::Verdict,
+                                                                               std::string> {
+    observed_judge_pos = position;
+    observed_slot_pos_in_judge = runner_->slots().positions(slot);
+    if (refuse_next_judge) {
+      return std::unexpected(std::string("injected judge refusal"));
+    }
+    return base_judge(slot, position, verified, outputs);
+  };
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .combine = en::DecodingMode::Drafters::kCascade,
+                 .row_invariant = false},
+                std::move(base_policy));
+  const std::array<std::uint32_t, 1> prompts = {32};
+  Prefill(prompts, &o);
+
+  accept_ = {0U};
+  bool saw_zero_width = false;
+  for (int step = 0; step < 30; ++step) {
+    expected_pre_pos = runner_->slots().positions(0);
+    const auto rep = Unit(o, {0});
+    const auto& out = rep.outcomes[0];
+    ASSERT_FALSE(out.refusal) << out.refusal->what;
+    // Judge must always receive the pre-step position, even when plain_decode_wave
+    // already advanced runner_->slots().positions(0) to expected_pre_pos + 1.
+    EXPECT_EQ(observed_judge_pos, expected_pre_pos);
+    if (out.proposed.empty()) {
+      saw_zero_width = true;
+      EXPECT_EQ(observed_slot_pos_in_judge, expected_pre_pos + 1U);
+      break;
+    }
+  }
+  ASSERT_TRUE(saw_zero_width);
+
+  // Now refuse inside judge on a width-0 plain_decode_wave step:
+  // the anchor was already advanced in-place, so discarded must be false and
+  // anchor_committed must be true so callers account for the consumed anchor.
+  refuse_next_judge = true;
+  expected_pre_pos = runner_->slots().positions(0);
+  const auto refused_rep = Unit(o, {0});
+  const auto& refused_out = refused_rep.outcomes[0];
+  ASSERT_TRUE(refused_out.refusal.has_value());
+  EXPECT_EQ(observed_judge_pos, expected_pre_pos);
+  EXPECT_FALSE(refused_out.discarded);
+  EXPECT_TRUE(refused_out.anchor_committed);
+  EXPECT_EQ(runner_->slots().positions(0), expected_pre_pos + 1U);
 }
 
 TEST_F(DecodingTest4, AdaptiveVerifyWidthC4SkipsDrafterWhenPlainBeatsDraftAndRecovers) {
@@ -4338,7 +4412,7 @@ TEST_F(DecodingTest4, HybridGreedyD092ParityC4) {
     }
     return out;
   };
-  policy.judge = [&](std::uint32_t slot, std::span<const std::int32_t> verified,
+  policy.judge = [&](std::uint32_t slot, std::uint32_t, std::span<const std::int32_t> verified,
                      std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     const std::uint32_t base = slots().positions(slot) + 1;
     en::Verdict v;
@@ -4426,7 +4500,7 @@ TEST_F(DecodingTest4, HybridStochasticRejectionSamplingParityC4) {
     }
     return out;
   };
-  policy.judge = [&](std::uint32_t slot, std::span<const std::int32_t> verified,
+  policy.judge = [&](std::uint32_t slot, std::uint32_t, std::span<const std::int32_t> verified,
                      std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     const std::uint32_t base = slots().positions(slot) + 1;
     en::Verdict v;
@@ -4494,7 +4568,7 @@ TEST_F(DecodingTest, HybridColdStartWideDrafterPreemptsImmediately) {
                               std::uint32_t want) -> std::vector<std::int32_t> {
     return std::vector<std::int32_t>(want, 77);
   };
-  policy.judge = [&](std::uint32_t, std::span<const std::int32_t> verified,
+  policy.judge = [&](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                      std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     en::Verdict v;
     v.keep = static_cast<std::uint32_t>(verified.size());
@@ -4534,7 +4608,7 @@ TEST_F(DecodingTest, HybridHistoryPauseTicksAndRecoversWhileDrafterRuns) {
                               std::uint32_t want) -> std::vector<std::int32_t> {
     return std::vector<std::int32_t>(want, 77);
   };
-  policy.judge = [&](std::uint32_t, std::span<const std::int32_t> verified,
+  policy.judge = [&](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                      std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     const bool is_hist = verified.size() > 1 && verified[1] == 77;
     if (is_hist && !accept_history) {
@@ -4613,7 +4687,7 @@ TEST_F(DecodingTest, HybridSuffixChainingExtendsDrafterWithHistory) {
             .match_len = 12U,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
   };
-  policy.judge = [&](std::uint32_t, std::span<const std::int32_t> verified,
+  policy.judge = [&](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                      std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     verified_rows_seen = verified.size();
     en::Verdict v;
@@ -4665,7 +4739,7 @@ TEST_F(DecodingTest, HybridSuffixChainingIsolatedAccountingOnEarlyReject) {
             .match_len = 12U,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
   };
-  policy.judge = [&](std::uint32_t, std::span<const std::int32_t> verified,
+  policy.judge = [&](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                      std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     const std::uint32_t acc =
         std::min<std::uint32_t>(accept_count, static_cast<std::uint32_t>(verified.size() - 1));
@@ -4852,7 +4926,7 @@ TEST_F(DecodingTest, HybridSuffixChainingStochasticAndGreedyParity) {
               .match_len = 12U,
               .source = llmp::execution::ProposalSource::kHistoryCopy};
     };
-    policy.judge = [&](std::uint32_t slot, std::span<const std::int32_t> verified,
+    policy.judge = [&](std::uint32_t slot, std::uint32_t, std::span<const std::int32_t> verified,
                        std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
       const std::uint32_t base = slots().positions(slot) + 1;
       en::Verdict v;
@@ -4914,7 +4988,7 @@ TEST_F(DenseVerifyDecodingTest, DenseHistoryDepth15RampsUpSmoothlyOnHighAcceptan
     for (std::uint32_t i = 0; i < want; ++i) out.push_back(50 + static_cast<std::int32_t>(i));
     return out;
   };
-  policy.judge = [](std::uint32_t, std::span<const std::int32_t> verified,
+  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     en::Verdict v;
     v.keep = static_cast<std::uint32_t>(verified.size());
@@ -5061,7 +5135,7 @@ TEST_F(DenseVerifyDecodingTest, PrefixRollbackTailSpliceRecoversWideBlockDrafter
     return {};
   };
   policy.trim_drafts = [&](std::uint32_t, std::size_t keep) { trimmed_to = keep; };
-  policy.judge = [](std::uint32_t, std::span<const std::int32_t> verified,
+  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     en::Verdict v;
     v.keep = static_cast<std::uint32_t>(verified.size());
@@ -5123,7 +5197,7 @@ TEST_F(DenseVerifyDecodingTest, PrefixRollbackTailSpliceSkippedForHostSampledWav
     return {};
   };
   policy.trim_drafts = [&](std::uint32_t, std::size_t keep) { trimmed_to = keep; };
-  policy.judge = [](std::uint32_t, std::span<const std::int32_t> verified,
+  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     en::Verdict v;
     v.keep = static_cast<std::uint32_t>(verified.size());
@@ -5167,7 +5241,7 @@ TEST_F(DenseVerifyDecodingTest, MoeStepUpGateClampsMediumMatchesAndAllowsHighCon
             .match_len = match_len,
             .source = source};
   };
-  policy.judge = [](std::uint32_t, std::span<const std::int32_t> verified,
+  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     en::Verdict v;
     v.keep = static_cast<std::uint32_t>(verified.size());
@@ -5236,7 +5310,7 @@ TEST_F(DenseVerifyDecodingTest, PerSlotPreemptionAtC2PreemptsStrongSlotWhilePeer
     }
     return {};
   };
-  policy.judge = [&](std::uint32_t slot, std::span<const std::int32_t> verified,
+  policy.judge = [&](std::uint32_t slot, std::uint32_t, std::span<const std::int32_t> verified,
                      std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     judged_row_counts[slot] = verified.size();
     return en::Verdict{.keep = 1U, .tokens = {11}};
@@ -5292,7 +5366,7 @@ TEST_F(DenseVerifyDecodingTest, CanonicalHistorySnappingAndGreedyPad16) {
             .match_len = 12U,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
   };
-  policy.judge = [&](std::uint32_t, std::span<const std::int32_t> verified,
+  policy.judge = [&](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                      std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     judged_rows_seen = verified.size();
     return en::Verdict{.keep = 1U, .tokens = {11}};
@@ -5480,7 +5554,7 @@ TEST_F(DenseVerifyDecodingTest, BlockDrafterPreemptRequiresMatchLen8AndStep1Prof
     }
     return {};
   };
-  policy.judge = [&](std::uint32_t, std::span<const std::int32_t> verified,
+  policy.judge = [&](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                      std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     const std::uint32_t keep =
         std::min<std::uint32_t>(judge_keep_tokens, static_cast<std::uint32_t>(verified.size()));
@@ -5561,7 +5635,7 @@ TEST_F(DenseVerifyDecodingTest, VerifyBucketCostsSelfCapsOnSteepFp8Cliff) {
             .match_len = 16U,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
   };
-  policy.judge = [](std::uint32_t, std::span<const std::int32_t> verified,
+  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     en::Verdict v;
     v.keep = static_cast<std::uint32_t>(verified.size());
@@ -5617,7 +5691,7 @@ TEST_F(DenseVerifyDecodingTest4, FillVerifyC4PadsToWaveFillWidthNotMaxVerifyRows
             .match_len = n > 0U ? 12U : 0U,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
   };
-  policy.judge = [](std::uint32_t, std::span<const std::int32_t>,
+  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t>,
                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     return en::Verdict{.keep = 1U, .tokens = {11}};
   };
@@ -5659,7 +5733,7 @@ TEST_F(DenseVerifyDecodingTest4, VerifyBucketCostsRespectsComponentSetupMultiSlo
             .match_len = 16U,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
   };
-  policy.judge = [](std::uint32_t, std::span<const std::int32_t> verified,
+  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     en::Verdict v;
     v.keep = static_cast<std::uint32_t>(verified.size());
@@ -5713,7 +5787,7 @@ TEST_F(DenseVerifyDecodingTest4, DrafterlessC4SkipsB1AndUnifiesVerifyReadCells) 
             .match_len = n > 0U ? 12U : 0U,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
   };
-  policy.judge = [](std::uint32_t, std::span<const std::int32_t>,
+  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t>,
                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     return en::Verdict{.keep = 1U, .tokens = {11}};
   };
@@ -5821,7 +5895,7 @@ TEST_F(DenseVerifyDecodingTest4, DrafterlessC4MoECalibratesPlainBaselineAndDrops
             .match_len = current_match_len,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
   };
-  policy.judge = [&](std::uint32_t slot, std::span<const std::int32_t> tokens,
+  policy.judge = [&](std::uint32_t slot, std::uint32_t, std::span<const std::int32_t> tokens,
                      std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     if (tokens.size() <= 1U) {
       return en::Verdict{.keep = 1U, .tokens = {11}};
@@ -5911,7 +5985,7 @@ TEST_F(DenseVerifyDecodingTest4, HistoryPrefersPlainRoutesWeakMoEC4WavesToPlainD
             .match_len = current_match_len,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
   };
-  policy.judge = [&](std::uint32_t, std::span<const std::int32_t> tokens,
+  policy.judge = [&](std::uint32_t, std::uint32_t, std::span<const std::int32_t> tokens,
                      std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     return en::Verdict{.keep = 1U, .tokens = {static_cast<std::int32_t>(tokens.empty() ? 11 : 12)}};
   };
@@ -6039,7 +6113,7 @@ TEST_F(TargetHistoryDecodingTest, CanonicalPaddingKeepsHistoryInSyncAndClampsJud
             .source = llmp::execution::ProposalSource::kHistoryCopy};
   };
   std::array<std::size_t, 2> judged_rows_seen{0U, 0U};
-  policy.judge = [&](std::uint32_t slot, std::span<const std::int32_t> verified,
+  policy.judge = [&](std::uint32_t slot, std::uint32_t, std::span<const std::int32_t> verified,
                      std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
     judged_rows_seen[slot] = verified.size();
     en::Verdict v;
@@ -6183,6 +6257,96 @@ TEST_F(DecodingTest, Stage1CatchUpDrainsLargeBacklogInCanonicalPowerOfTwoHeadles
             (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0U, 4U}, {1U, 3U}}));
   EXPECT_EQ(o.cursor(0, 0), 47U);
   EXPECT_EQ(o.cursor(1, 0), 38U);
+}
+
+TEST_F(DecodingTest4, VerifyWidthPrefersPlainRoutesC4PlainProbeAndFallbackWithoutHistoryHijack) {
+  en::DrafterSpec block = Block(7);
+  block.anchor_row = true;
+  block.draft_before_limit = true;
+  block.adaptive_verify = true;
+
+  std::uint32_t history_len = 0;
+  auto policy = Policy();
+  policy.propose =
+      [this](std::uint32_t slot, std::size_t drafter, std::span<const std::byte> out,
+             std::uint32_t want,
+             std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
+    const auto rows = Rows(out);
+    auto& kept = draft_rows_[{slot, drafter}];
+    kept.insert(kept.end(), rows.begin(), rows.end());
+    std::vector<std::int32_t> proposed;
+    for (const auto& row : rows) proposed.push_back(Truth(row.position));
+    if (proposed.size() > want) proposed.resize(want);
+    return proposed;
+  };
+  policy.history_propose = [&](std::uint32_t, std::span<const std::int32_t> history,
+                               std::uint32_t want) -> std::vector<std::int32_t> {
+    const std::uint32_t n = std::min(history_len, want);
+    std::vector<std::int32_t> out;
+    out.reserve(n);
+    const auto base = static_cast<std::uint32_t>(history.size());
+    for (std::uint32_t i = 0; i < n; ++i) out.push_back(Truth(base + i));
+    return out;
+  };
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .history_depth = 7,
+                 .adaptive_history = true,
+                 .history_preempt_min = 7},
+                std::move(policy));
+  const std::array<std::uint32_t, 4> prompts{40, 40, 40, 40};
+  Prefill(prompts, &o);
+
+  const auto make_work = [&]() {
+    std::array<en::DecodeWork, 4> work{};
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      work[s] = en::DecodeWork{.slot = s, .history = history_[s], .left = 200, .greedy = true};
+    }
+    return work;
+  };
+
+  // Cold-start steps observe moderate acceptance (~1.9 tok/step) and record
+  // positive-width C=4 timings so the prior initially prefers w > 0.
+  for (std::uint32_t s = 0; s < 4U; ++s) accept_[s] = 1U;
+  for (std::uint64_t step = 0; step < llmp::execution::VerifyWidthSelector::kColdStartSteps; ++step) {
+    EXPECT_FALSE(o.VerifyWidthPrefersPlain(make_work()));
+    const auto rep = Unit(o, {0, 1, 2, 3});
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
+    }
+    o.ObserveVerifyCost(4U, 40U, 3U, 30.0);
+  }
+  // Two post-cold-start warm steps advance last_best_width and steps_since_probe >= 1.
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_FALSE(o.VerifyWidthPrefersPlain(make_work()));
+    const auto rep = Unit(o, {0, 1, 2, 3});
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
+    }
+  }
+
+  // With >= 2 positive-width C=4 observations and cold-start complete,
+  // VerifyWidthPrefersPlain returns true for the one-time w == 0 plain probe.
+  EXPECT_TRUE(o.VerifyWidthPrefersPlain(make_work()));
+
+  // Even with a 3-token history match available, Speculate must NOT let hybrid
+  // history fallback hijack a VerifyWidthSelector w == 0 wave.
+  history_len = 3;
+  const auto no_hijack = Unit(o, {0, 1, 2, 3});
+  for (std::uint32_t s = 0; s < 4U; ++s) {
+    ASSERT_FALSE(no_hijack.outcomes[s].refusal) << no_hijack.outcomes[s].refusal->what;
+    EXPECT_FALSE(no_hijack.outcomes[s].history_proposed);
+    EXPECT_TRUE(no_hijack.outcomes[s].drafts.empty());
+    EXPECT_TRUE(no_hijack.outcomes[s].proposed.empty());
+    EXPECT_EQ(no_hijack.outcomes[s].kept, 1U);
+  }
+
+  // Simulate RunPlain (Phase::kDecode) recording fast plain_ms (10 ms vs 30 ms
+  // draft+verify): VerifyWidthPrefersPlain stays true for calibrated fallback.
+  o.ObserveVerifyCost(4U, 40U, 0U, 10.0);
+  auto work = make_work();
+  o.ObserveVerifyPlainStep(work);
+  EXPECT_TRUE(o.VerifyWidthPrefersPlain(work));
 }
 
 }  // namespace

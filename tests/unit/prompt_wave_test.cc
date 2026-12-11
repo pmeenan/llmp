@@ -215,7 +215,7 @@ class PromptWaveTest : public ::testing::Test {
       EXPECT_NE(std::ranges::find(ids, drafts_[slot].back().token), ids.end());
       return std::vector<std::int32_t>{drafts_[slot].back().token + 1};
     };
-    policy.judge = [this](std::uint32_t, std::span<const std::int32_t>,
+    policy.judge = [this](std::uint32_t, std::uint32_t, std::span<const std::int32_t>,
                           std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
       if (discard_) return std::unexpected("discard test");
       return en::Verdict{.keep = keep_};

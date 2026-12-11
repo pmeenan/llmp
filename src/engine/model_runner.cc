@@ -2418,7 +2418,7 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
   // cache on tight discrete GPUs). On large-memory hosts (e.g. 128 GB GB10),
   // this lets all canonical hot MTP/speculative plans & graphs prewarm cleanly.
   constexpr std::uint64_t kPrewarmBudgetReserve = std::uint64_t{512} << 20U;
-  constexpr std::uint64_t kMaxPrewarmExtraBytes = std::uint64_t{2} << 30U;
+  constexpr std::uint64_t kMaxPrewarmExtraBytes = std::uint64_t{4} << 30U;
   std::uint64_t extra_budget = 0;
   if (const auto free = node_.FreeBytes(); free && *free > kPrewarmBudgetReserve) {
     const std::uint64_t above_reserve = *free - kPrewarmBudgetReserve;

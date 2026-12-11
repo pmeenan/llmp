@@ -3466,11 +3466,11 @@ Status LaunchGrouped(const Args& a, Stream stream) {
 // decoders are refused, with nothing queued.
 template <class D>
 Status LaunchGroupedGlu(const Args& a, Stream stream) {
-  if (a.rows >= 1 && a.rows <= 4 && a.experts2 != nullptr && SupportedGroupedGlu(a.glu) &&
+  if (a.rows >= 1 && a.rows <= 8 && a.experts2 != nullptr && SupportedGroupedGlu(a.glu) &&
       (a.grouped_vector || a.rows <= GroupedVectorRowsOf<D>(a.w.k))) {
     if (a.rows == 1) return LaunchGroupedVectorGluForm<D, 1>(a, stream);
     if (a.rows == 2) return LaunchGroupedVectorGluForm<D, 2>(a, stream);
-    if (a.rows <= 4) return LaunchGroupedVectorGluForm<D, 4>(a, stream);
+    return LaunchGroupedVectorGluForm<D, 4>(a, stream);
   }
   if constexpr (std::is_same_v<typename D::Mma, float>) {
     (void)a;

@@ -4352,6 +4352,27 @@ TEST_F(ImportSafetensorsFilesTest, RefusesDuplicateTensorNamesAcrossReadersAndNo
   }
 }
 
+TEST_F(ImportSafetensorsFilesTest, Lfm2MoeModelTypeResolvesToLfm2MoeMapping) {
+  const auto model_dir = dir_ / "lfm2_moe_hf";
+  Write(model_dir / "config.json", R"({
+    "model_type": "lfm2_moe",
+    "architectures": ["Lfm2MoeForCausalLM"],
+    "hidden_size": 64,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "vocab_size": 16
+  })");
+  Write(model_dir / "model.safetensors", Shard({E("model.embed_tokens.weight", "F16", {16, 64})}));
+  auto cp = ReadSafetensors(model_dir);
+  ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+  EXPECT_EQ(cp->architecture, "lfm2_moe");
+  EXPECT_EQ(cp->container, "safetensors");
+  const auto* mapping = spec::FindMapping(cp->architecture, cp->container);
+  ASSERT_NE(mapping, nullptr);
+  EXPECT_EQ(mapping->architecture, "lfm2moe");
+}
+
 TEST_F(ImportSafetensorsFilesTest, AnchoredRegexGroupSuffixArrayFlatteningAndKokoroVoiceNaming) {
   // 1. G9 & R4-N5: Compressed-tensors ignore regex is anchored at index 0 (re.match) and matches
   // suffix after parenthesized group `(a|b)suffix`.

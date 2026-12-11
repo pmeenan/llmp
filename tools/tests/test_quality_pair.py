@@ -354,6 +354,49 @@ class Extract(Fixture):
         self.assertAlmostEqual(rep["result"]["domains"]["code"]["ppl_delta_pct"], 0.0, places=6)
         self.assertGreater(rep["result"]["domains"]["prose"]["ppl_delta_pct"], 50.0)
 
+    def test_pair_refuses_missing_declared_domain(self):
+        prompts = self.dir / "prompts.json"
+        prompts.write_text(json.dumps({
+            "format": "llmp-logit-prompts/1",
+            "source": "test",
+            "documents": [
+                {"id": "p0", "ids": [0, 1, 2], "domain": "prose"},
+                {"id": "c0", "ids": [3, 4, 5], "domain": "code"},
+            ],
+        }))
+        ref = self.dir / "ref.jsonl"
+        cand = self.dir / "cand.jsonl"
+        # Only prose (document 0) is observed; code (document 1) is missing.
+        rows = [
+            {"document": 0, "position": 1, "target": 1, "nll": 1.0},
+            {"document": 0, "position": 2, "target": 2, "nll": 1.2},
+        ]
+        ref.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        cand.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        prereg = self.dir / "prereg.json"
+        prereg.write_text(json.dumps({
+            "format": "llmp-quality-prereg/1",
+            "name": "missing-domain-test",
+            "bounds": {"max_abs_domain_ppl_delta_pct": 5.0},
+        }))
+        rc, out, _ = self.run_main("pair", "--candidate", str(cand), "--reference", str(ref),
+                                   "--prereg", str(prereg), "--prompts", str(prompts), "--json")
+        self.assertEqual(rc, 1)
+        rep = json.loads(out)
+        self.assertFalse(rep["pass"])
+        self.assertEqual(rep["result"]["missing_domains"], ["code"])
+        bound = rep["bounds"][0]
+        self.assertEqual(bound["bound"], "max_abs_domain_ppl_delta_pct")
+        self.assertFalse(bound["ok"])
+        self.assertEqual(bound["missing_domains"], ["code"])
+        self.assertIn("code", bound["reason"])
+        # Plain-text report also renders cleanly without crashing on None observed.
+        rc_text, out_text, _ = self.run_main("pair", "--candidate", str(cand), "--reference", str(ref),
+                                             "--prereg", str(prereg), "--prompts", str(prompts))
+        self.assertEqual(rc_text, 1)
+        self.assertIn("missing declared domains: code", out_text)
+        self.assertIn("FAIL", out_text)
+
 
 if __name__ == "__main__":
     unittest.main()

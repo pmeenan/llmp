@@ -1925,10 +1925,12 @@ class Llm : public Served {
   // `prefix_kept`, when given, is set on a failure whose verify was undone
   // (a host judgement failing after the native verify completed): the
   // step's starting prefix still holds, as a wave's failed_prefix_valid.
+  // `anchor_processed`, when given, is set when a width-0 plain decode step
+  // already advanced the slot through the anchor before judge/validation refused.
   Status SpecStepFor(Branch& branch, std::span<const std::int32_t> all, std::uint32_t pos,
                      std::uint32_t left, std::vector<std::int32_t>& kept,
                      std::vector<std::vector<float>>* logits, std::uint64_t& drafted,
-                     bool* prefix_kept);
+                     bool* prefix_kept, bool* anchor_processed = nullptr);
   // Runs any pending restore or commit (the last verify's).
   Status SettleFor(Branch& branch);
   Status ClearStateFor(Branch& branch);

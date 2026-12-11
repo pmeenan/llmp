@@ -4708,5 +4708,41 @@ TEST_F(ImportWriterTest, ArchivedKokoroCompositionVerifiesConfigDigestAndRecords
   EXPECT_TRUE(saw_composition_event) << "kokoro composition omitted from archive catalog";
 }
 
+TEST_F(ImportWriterTest, GgufFileArchiveVariantSelectsAndIdentifies) {
+  const auto root = dir_ / "archive_gguf_file";
+  const auto revision = root / "hf/unsloth/Inkling-2-Mini-GGUF@8078d149286eec7193795413b9e0643da6d11fa1";
+  const auto bytes = Gguf(Tiny());
+  Write(root / "llmp-archive-root.json", R"({"format":"llmp-archive-root","format_version":1})");
+  const std::string rel = "Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file";
+  Write(revision / rel, bytes);
+  const std::string digest = base::ToHex(base::Sha256().Update(bytes).Finish());
+  const std::string manifest = std::format(
+      R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf",)"
+      R"("repo":"unsloth/Inkling-2-Mini-GGUF",)"
+      R"("commit":"8078d149286eec7193795413b9e0643da6d11fa1","hub":{{}},)"
+      R"("files":[{{"path":"{}","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}}],)"
+      R"("variants":[{{"id":"Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL","role":"weights","present":true,)"
+      R"("files":["{}"]}}]}})",
+      rel, bytes.size(), digest, rel);
+  Write(revision / "llmp-archive.json", manifest);
+
+  auto archive = FindArchiveInput(revision / "Mainline_Support");
+  ASSERT_TRUE(archive && *archive)
+      << test_support::Failed(archive, &Error::ToString).value_or("missing archive");
+  auto selected = SelectArchiveSource(**archive, revision / "Mainline_Support");
+  ASSERT_TRUE(selected) << test_support::Failed(selected, &Error::ToString).value_or("");
+  EXPECT_EQ(*selected, revision / rel);
+
+  Checkpoint source{.container = "gguf", .architecture = "lfm2moe"};
+  source.files.push_back({.name = "Inkling-2-Mini-UD-Q8_K_XL.gguf_file",
+                          .path = revision / rel,
+                          .bytes = bytes.size()});
+  auto identities = ArchiveIdentities(**archive, source);
+  ASSERT_TRUE(identities) << test_support::Failed(identities, &Error::ToString).value_or("");
+  ASSERT_EQ(identities->size(), 1U);
+  ASSERT_TRUE((*identities)[0].has_value());
+  EXPECT_EQ(base::ToHex(*(*identities)[0]), digest);
+}
+
 }  // namespace
 }  // namespace llmp::import

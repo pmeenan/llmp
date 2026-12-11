@@ -632,6 +632,87 @@ bool DecodingOrchestrator::HistoryPrefersPlain(std::span<const DecodeWork> work)
   return true;
 }
 
+bool DecodingOrchestrator::VerifyWidthPrefersPlain(std::span<const DecodeWork> work) const {
+  if (mode_.drafters.size() != 1U || !mode_.drafters[0].adaptive_verify || work.empty()) {
+    return false;
+  }
+  const DrafterSpec& spec = mode_.drafters[0];
+  const auto& slots = runner_->slots();
+  const std::uint32_t target_context = slots.context(0);
+  const std::uint32_t drafter_context = slots.context(spec.stage);
+  std::size_t live_units = 0U;
+  std::uint32_t max_past = 0U;
+  std::uint32_t max_allowed = 0U;
+  std::vector<const execution::AcceptanceProfile*> profiles;
+  profiles.reserve(work.size());
+  for (const DecodeWork& w : work) {
+    if (w.slot >= slots.slots()) return false;
+    const std::uint32_t pos = slots.positions(w.slot);
+    if (pos >= target_context || w.left == 0U) continue;
+    ++live_units;
+    const std::uint32_t budget =
+        static_cast<std::uint32_t>(
+            std::min<std::uint64_t>({w.left, target_context - pos, mode_.verify_rows()})) -
+        1U;
+    std::uint32_t want = [&]() -> std::uint32_t {
+      if (policy_.depth) return policy_.depth(w.slot, 0);
+      if (spec.adaptive_ema) return ema_draft_.at(At(w.slot, 0)).Choose();
+      if (spec.adaptive) return adaptive_.at(At(w.slot, 0)).Choose();
+      return spec.max_depth;
+    }();
+    if (want == 0U || want > spec.max_depth) continue;
+    if (work.size() > 1U && spec.shared_wave_depth != 0U) {
+      want = std::min(want, spec.shared_wave_depth);
+    }
+    const std::uint32_t room = pos < drafter_context ? drafter_context - pos : 0U;
+    const std::uint32_t depth = spec.draft_before_limit ? want : std::min({want, budget, room});
+    if (depth == 0U) continue;
+    const execution::AcceptanceProfile* prof =
+        policy_.profile ? policy_.profile(w.slot, 0) : &adaptive_.at(At(w.slot, 0)).profile();
+    if (prof == nullptr) prof = &adaptive_.at(At(w.slot, 0)).profile();
+    profiles.push_back(prof);
+    max_past = std::max(max_past, pos);
+    max_allowed = std::max(max_allowed, depth);
+  }
+  if (profiles.empty()) return false;
+  if (spec.shape == DrafterSpec::Shape::kBlock && spec.max_depth > 4U && live_units >= 4U) {
+    const std::uint32_t multi_slot_setup_verify_rows = [&]() -> std::uint32_t {
+      if (!mode_.is_moe && mode_.history_depth <= 7U) return mode_.verify_rows();
+      const std::uint32_t drafter_verify = spec.max_depth + 1U;
+      const std::uint32_t cap = std::max<std::uint32_t>(drafter_verify, 4U);
+      return std::min(mode_.verify_rows(), cap);
+    }();
+    const std::uint32_t cap = multi_slot_setup_verify_rows > 1U
+                                  ? std::min<std::uint32_t>(4U, multi_slot_setup_verify_rows - 1U)
+                                  : 4U;
+    max_allowed = std::min(max_allowed, cap);
+  }
+  const auto sel = verify_width_.Choose(profiles, max_past, max_allowed);
+  return sel.width == 0U;
+}
+
+void DecodingOrchestrator::ObserveVerifyPlainStep(std::span<const DecodeWork> work) {
+  if (mode_.drafters.size() != 1U || !mode_.drafters[0].adaptive_verify || work.empty()) return;
+  const auto& slots = runner_->slots();
+  std::uint32_t max_past = 0U;
+  std::vector<const execution::AcceptanceProfile*> profiles;
+  profiles.reserve(work.size());
+  for (const DecodeWork& w : work) {
+    if (w.slot >= slots.slots()) return;
+    const std::uint32_t pos = slots.positions(w.slot);
+    const execution::AcceptanceProfile* prof =
+        policy_.profile ? policy_.profile(w.slot, 0) : &adaptive_.at(At(w.slot, 0)).profile();
+    if (prof == nullptr) prof = &adaptive_.at(At(w.slot, 0)).profile();
+    profiles.push_back(prof);
+    max_past = std::max(max_past, pos);
+  }
+  if (profiles.empty()) return;
+  verify_width_.ObserveStep(
+      profiles, max_past,
+      execution::VerifyWidthSelector::Selection{.width = 0U, .probing = false, .cold_start = false},
+      false);
+}
+
 DecodeReport DecodingOrchestrator::Step(std::span<const DecodeWork> work,
                                         const VerifyWaveRunner& verify_runner) {
   const auto use = [&]() {
@@ -1699,9 +1780,10 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   }
 
   // Hybrid fallback on drafter drop: if any live slot's drafter(s) yielded
-  // depth == 0 (paused by ema_draft_ or dropped by VerifyWidthSelector), let
-  // history-copy supply proposals for that slot if a match exists.
-  if (hybrid_history && !wave_preempted) {
+  // depth == 0 (paused by ema_draft_), let history-copy supply proposals for
+  // that slot if a match exists. Never hijack a wave where VerifyWidthSelector
+  // explicitly chose width == 0 (plain calibration probe or plain fallback).
+  if (hybrid_history && !wave_preempted && !(verify_width_sel && verify_width_sel->width == 0U)) {
     for (std::size_t i = 0; i < work.size(); ++i) {
       Unit& u = units[i];
       if (!u.live || u.history_used) continue;
@@ -2777,7 +2859,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         judged_outputs = judged_outputs.first((out.outputs.size() / rows) * judge_limit);
       }
     }
-    auto verdict = policy_.judge(slot, judged_rows, judged_outputs);
+    auto verdict = policy_.judge(slot, u.positions, judged_rows, judged_outputs);
     if (verdict && judge_limit < rows && verdict->keep > judge_limit) {
       verdict->keep = judge_limit;
       if (verdict->tokens.size() > verdict->keep) verdict->tokens.resize(verdict->keep);
@@ -2793,8 +2875,11 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       }
     }
     if (!refused.empty()) {
-      // Nothing kept: the verify undone whole.
+      // Nothing kept: the verify undone whole. When a width-0 plain decode
+      // step already ran with advance = true, the anchor is now in state and
+      // cannot be undone by DiscardVerify; report it via anchor_committed.
       out.discarded = !plain_decode_wave;
+      out.anchor_committed = plain_decode_wave;
       if (!plain_decode_wave) {
         if (auto discarded = slots.DiscardVerify(slot); !discarded) {
           refused += "; " + discarded.error();

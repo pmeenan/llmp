@@ -786,16 +786,11 @@ Status Llm::Prewarm() {
       }
     }
   }
-  if (device_sampling_) {
-    add_verify_uniform(/*sampled=*/true);
-  }
-  add_verify_mixed(/*sampled=*/false);
-  if (device_sampling_) {
-    add_verify_mixed(/*sampled=*/true);
-  }
   // Long-context (8K) C=1 bucket(s) whenever ReadCellsFor diverges past 8192
   // (either via read_buckets or read_align stepping) so the first 8K decode
-  // request avoids cold lowering/capture.
+  // request avoids cold lowering/capture. Placed ahead of sampled/mixed verify
+  // shapes so greedy 8K plans land before secondary verify shapes exhaust
+  // prewarm headroom.
   if (const std::uint32_t ctx = runner_->slots().context(0); ctx > 8192U) {
     const std::uint32_t align0 = runner_->slots().read_align(0);
     const std::uint32_t buckets0 = runner_->slots().read_buckets();
@@ -830,11 +825,22 @@ Status Llm::Prewarm() {
           }
         }
         if (adaptive_verify) {
-          for (const std::uint32_t b : speculative_->verify_width().buckets()) {
+          const auto buckets = speculative_->verify_width().buckets();
+          const auto add_long_bucket = [&](std::uint32_t b) {
+            if (std::ranges::find(buckets, b) == buckets.end()) return;
             const std::uint32_t rows = 1U + b;
             const bool invariant = mode.row_invariant && rows > 1U;
             add_composed(0, planner::Phase::kVerify, 1U, rows, rows, device_greedy_, false,
                          invariant, en::ModelRunner::PrewarmItem::Capture::kFull, past_pos);
+          };
+          // Tier 1: primary 8K greedy verify buckets first.
+          add_long_bucket(0U);
+          add_long_bucket(hi > 0U ? hi - 1U : 0U);
+          add_long_bucket(3U);
+          add_long_bucket(2U);
+          // Tier 2: remaining buckets (e.g., w=5, w=1).
+          for (auto it = buckets.rbegin(); it != buckets.rend(); ++it) {
+            add_long_bucket(*it);
           }
         } else if (!mode.drafters.empty()) {
           for (const std::uint32_t rows : {hi, lo}) {
@@ -863,6 +869,13 @@ Status Llm::Prewarm() {
         }
       }
     }
+  }
+  if (device_sampling_) {
+    add_verify_uniform(/*sampled=*/true);
+  }
+  add_verify_mixed(/*sampled=*/false);
+  if (device_sampling_) {
+    add_verify_mixed(/*sampled=*/true);
   }
   // Secondary lowering-only plans (doubled adaptive prefill chunk and headless
   // autoregressive drafter catch-up/drain plans) are queued after hot captured
@@ -1526,7 +1539,7 @@ en::DecodingPolicy Llm::Policy() {
   // or speculative sampling seeded by its position), then the token in place
   // of the first one refused, or after the last.
   policy.judge =
-      [this](std::uint32_t slot, std::span<const std::int32_t> verified,
+      [this](std::uint32_t slot, std::uint32_t pos, std::span<const std::int32_t> verified,
              std::span<const std::byte> outputs) -> std::expected<en::Verdict, std::string> {
     struct ClearDraftProposalsGuard {
       Llm& self;
@@ -1563,7 +1576,7 @@ en::DecodingPolicy Llm::Policy() {
                                               std::chrono::steady_clock::now().time_since_epoch())
                                               .count()),
            .wave_width = speculative_wave_width_,
-           .position = runner_->slots().positions(slot),
+           .position = pos,
            .accepted = static_cast<std::uint32_t>(std::min(accepted, rows)),
            .sampled = sampling(**branch),
            .confidences = std::span<const float>(confs).first(confs.empty() ? 0 : rows),
@@ -1655,7 +1668,6 @@ en::DecodingPolicy Llm::Policy() {
       return Error(
           std::format("{}'s verify returned {} rows for {} tokens", name_, *rows, verified.size()));
     }
-    const std::uint32_t pos = runner_->slots().positions(slot);
     std::vector<std::vector<float>>& kept_rows = verified_rows_.at(slot);
     kept_rows.clear();
     std::optional<chat::ToolSampling> tentative;
@@ -2354,44 +2366,43 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
             .count();
     bool all_ok = true;
     bool all_drafter_free = true;
-    bool uniform_drafted = true;
+    bool any_history_chained = false;
     std::uint32_t max_verified_rows = 0U;
-    std::uint32_t width = 0U;
     std::uint32_t max_past = 0U;
     for (std::size_t i = 0; i < units.size(); ++i) {
       const en::DecodeOutcome& out = report.outcomes[i];
       const bool draft_refused =
           std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
-      if (out.refusal || draft_refused || out.history_chained > 0U || out.verified_rows == 0U) {
+      if (out.refusal || draft_refused || out.verified_rows == 0U) {
         all_ok = false;
         break;
       }
       if (!history_only_ && !out.drafts.empty()) {
         all_drafter_free = false;
       }
+      if (out.history_chained > 0U) {
+        any_history_chained = true;
+      }
       max_verified_rows = std::max(max_verified_rows, out.verified_rows);
-      if (i == 0U) {
-        width = static_cast<std::uint32_t>(out.proposed.size());
-      } else {
-        if (out.proposed.size() != width) uniform_drafted = false;
-      }
-      if (out.history_proposed || units[i].step.left <= out.proposed.size()) {
-        uniform_drafted = false;
-      }
       max_past = std::max(max_past, units[i].step.position);
     }
-    if (all_ok && step_ms >= 0.5) {
+    const bool autoregressive_drafter =
+        !drafter_specs_.empty() &&
+        drafter_specs_[0].shape == en::DrafterSpec::Shape::kAutoregressive;
+    if (all_ok && step_ms >= 0.5 && max_verified_rows >= 2U) {
       // Never observe bucket 0 (1-row anchor-only kVerify) here: bucket 0 must
       // come exclusively from RunPlain (Phase::kDecode) so plain vs verify
       // comparisons reflect real decode latency and plain baseline probes fire.
-      // Observe multi-row waves even when some slots are anchor-only so ragged
-      // C>=2 history waves still calibrate the multi-row bucket cost.
-      if (all_drafter_free && max_verified_rows >= 2U) {
+      // Observe multi-row waves using max_verified_rows - 1 so multi-slot
+      // VerifyWidthSelector never starves total_pos_obs at 0, except for
+      // autoregressive drafters when history chaining inflated verified_rows
+      // without running extra drafter passes.
+      if (all_drafter_free) {
         speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(units.size()), max_past,
                                             max_verified_rows - 1U, step_ms);
-      } else if (track_adaptive_verify && uniform_drafted) {
-        speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(units.size()), max_past, width,
-                                        step_ms);
+      } else if (track_adaptive_verify && !(autoregressive_drafter && any_history_chained)) {
+        speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(units.size()), max_past,
+                                        max_verified_rows - 1U, step_ms);
       }
     }
   }
@@ -2407,8 +2418,17 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     if (out.refusal) {
       counts_.discarded += out.discarded ? 1 : 0;
       unit.result = Error(out.refusal->what);
-      // Nothing was kept: the verify did not run or was undone whole.
-      unit.failed_prefix_valid = StateUsableFor(*unit.branch);
+      if (out.anchor_committed) {
+        // A width-0 plain decode step already advanced the slot through the
+        // anchor before judge/validation refused: account for the consumed
+        // anchor via FailAfterAnchor (and never mark the pre-anchor prefix
+        // valid for callers without a session).
+        unit.anchor_processed = true;
+        unit.failed_prefix_valid = false;
+      } else {
+        // Nothing was kept: the verify did not run or was undone whole.
+        unit.failed_prefix_valid = StateUsableFor(*unit.branch);
+      }
       verified_rows_.at(slot).clear();
       verified_scores_.at(slot).clear();
       draft_proposals_.at(slot).clear();
@@ -2629,6 +2649,23 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
         probe_deferred = true;
       }
     }
+    bool verify_width_plain = false;
+    std::array<en::DecodeWork, kMaxBranches> verify_plain_work{};
+    if (!last && verify_width_managed && !(wave_mode_ && wave_mode_->forced(width)) &&
+        mode == WaveMode::kSpeculative) {
+      for (std::size_t i = 0; i < prepared.size(); ++i) {
+        const PreparedGeneration& unit = prepared[i];
+        verify_plain_work[i] = en::DecodeWork{.slot = Slot(*unit.branch),
+                                              .history = unit.step.all,
+                                              .left = std::max<std::uint32_t>(unit.step.left, 1),
+                                              .greedy = !sampling(*unit.branch)};
+      }
+      if (speculative_->VerifyWidthPrefersPlain(
+              std::span<const en::DecodeWork>(verify_plain_work.data(), prepared.size()))) {
+        mode = WaveMode::kPlain;
+        verify_width_plain = true;
+      }
+    }
     // Each form's wave time at this width: its cost's calibration
     // (calibration.h). Only steady waves count, matched between the forms:
     // none that planned or captured a graph (a shape's first waves), at
@@ -2679,7 +2716,7 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
       if (!probe_deferred && mode != wave_mode_->Choose(width, sampled))
         ++(plain ? f.explored_plain : f.explored_speculative);
     }
-    if ((wave_mode_ && mode == execution::AdaptiveWaveMode::Mode::kPlain) || last) {
+    if (mode == execution::AdaptiveWaveMode::Mode::kPlain || last) {
       // Sessions still consume a speculative result, but this selected form
       // commits one target row. Its target step writes the drafters' taps as
       // any does, and their next catch-up starts from what the taps hold; no
@@ -2701,6 +2738,11 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
         } else if (unit.step.need_logits) {
           unit.logits.push_back(std::move(unit.row));
         }
+      }
+      if (verify_width_plain &&
+          std::ranges::all_of(prepared, [](const auto& unit) { return unit.result.has_value(); })) {
+        speculative_->ObserveVerifyPlainStep(
+            std::span<const en::DecodeWork>(verify_plain_work.data(), prepared.size()));
       }
       const bool steady_wave = steady() == before;
       if (wave_mode_ && !last) explore.Ran(width, mode, timed(false));
@@ -2796,7 +2838,7 @@ std::uint64_t Llm::PlansUsedSince(std::uint64_t mark) const {
 Status Llm::SpecStepFor(Branch& branch, std::span<const std::int32_t> all, std::uint32_t pos,
                         std::uint32_t left, std::vector<std::int32_t>& kept,
                         std::vector<std::vector<float>>* logits, std::uint64_t& drafted,
-                        bool* prefix_kept) {
+                        bool* prefix_kept, bool* anchor_processed) {
   if (auto built = Built(); !built) return built;
   if (!speculative_) return Error(std::format("{} has no drafter to speculate with", name_));
   PreparedGeneration unit{.session = nullptr,
@@ -2818,6 +2860,7 @@ Status Llm::SpecStepFor(Branch& branch, std::span<const std::int32_t> all, std::
   drafted += unit.drafted;
   if (!unit.result) {
     if (prefix_kept != nullptr) *prefix_kept = unit.failed_prefix_valid;
+    if (anchor_processed != nullptr) *anchor_processed = unit.anchor_processed;
     return unit.result;
   }
   kept = std::move(unit.kept);
@@ -3371,6 +3414,27 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
         (wave_mode_->Choose(width, sampled) == execution::AdaptiveWaveMode::Mode::kPlain ||
          wave_mode_->probing(width, sampled))) ||
        (generations.size() == 1 && generations[0].step.left == 1));
+  bool verify_width_plain = false;
+  std::array<en::DecodeWork, kMaxBranches> verify_plain_work{};
+  std::size_t verify_plain_count = 0;
+  if (any_speculative && !plain && verify_width_managed &&
+      !(wave_mode_ && wave_mode_->forced(width))) {
+    for (std::size_t i = 0; i < generations.size(); ++i) {
+      const PreparedGeneration& unit = generations[i];
+      if (!unit.step.speculative) continue;
+      verify_plain_work[verify_plain_count++] =
+          en::DecodeWork{.slot = Slot(*unit.branch),
+                         .history = unit.step.all,
+                         .left = std::max<std::uint32_t>(unit.step.left, 1),
+                         .greedy = !sampling(*unit.branch)};
+    }
+    if (verify_plain_count > 0 &&
+        speculative_->VerifyWidthPrefersPlain(
+            std::span<const en::DecodeWork>(verify_plain_work.data(), verify_plain_count))) {
+      plain = true;
+      verify_width_plain = true;
+    }
+  }
   if (any_speculative && !plain && history_only_ && speculative_ &&
       !(wave_mode_ && wave_mode_->forced(width))) {
     const auto gen_width = static_cast<std::uint32_t>(generations.size());
@@ -3398,6 +3462,17 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
   }
 
   if (!any_speculative || plain) {
+    const bool track_plain_cost = plain && prompts.empty() && !generations.empty() && speculative_;
+    const auto plain_steady_mark = [this]() -> std::array<std::uint64_t, 4> {
+      if (!runner_) return {};
+      const en::GraphStats& g = runner_->graph_stats();
+      return {g.captured + g.refused, g.recordings, runner_->plans().size(),
+              runner_->graphs() ? g.eager : 0U};
+    };
+    const auto plain_steady_before =
+        track_plain_cost ? plain_steady_mark() : std::array<std::uint64_t, 4>{};
+    const auto plain_started = track_plain_cost ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
     std::array<PreparedPrefill, kMaxBranches> storage{};
     std::array<std::size_t, kMaxBranches> source{};
     std::size_t count = 0;
@@ -3462,8 +3537,26 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
         }
       }
     }
-    if (plain && wave_mode_ &&
-        std::ranges::all_of(generations, [](const auto& unit) { return unit.result.has_value(); }))
+    const bool all_gen_ok =
+        std::ranges::all_of(generations, [](const auto& unit) { return unit.result.has_value(); });
+    if (track_plain_cost && all_gen_ok) {
+      std::uint32_t max_past = 0U;
+      for (const auto& unit : generations) max_past = std::max(max_past, unit.step.position);
+      if (plain_steady_mark() == plain_steady_before) {
+        const double step_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - plain_started)
+                                   .count();
+        if (step_ms >= 0.5) {
+          speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(generations.size()), max_past,
+                                          0U, step_ms);
+        }
+      }
+      if (verify_width_plain && verify_plain_count > 0) {
+        speculative_->ObserveVerifyPlainStep(
+            std::span<const en::DecodeWork>(verify_plain_work.data(), verify_plain_count));
+      }
+    }
+    if (plain && wave_mode_ && all_gen_ok)
       wave_mode_->Observe(width, execution::AdaptiveWaveMode::Mode::kPlain, 0, 0, sampled);
     return result;
   }
@@ -3747,40 +3840,37 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
             .count();
     bool all_ok = true;
     bool all_drafter_free = true;
-    bool uniform_drafted = true;
+    bool any_history_chained = false;
     std::uint32_t max_verified_rows = 0U;
-    std::uint32_t verified_width = 0U;
     std::uint32_t max_past = 0U;
     for (std::size_t k = 0; k < spec_work.size(); ++k) {
       const PreparedGeneration& unit = generations[spec_indices[k]];
       const en::DecodeOutcome& out = report.outcomes[k];
       const bool draft_refused =
           std::ranges::any_of(out.drafts, [](const auto& d) { return d.refusal.has_value(); });
-      if (out.refusal || draft_refused || out.history_chained > 0U || out.verified_rows == 0U) {
+      if (out.refusal || draft_refused || out.verified_rows == 0U) {
         all_ok = false;
         break;
       }
       if (!history_only_ && !out.drafts.empty()) {
         all_drafter_free = false;
       }
+      if (out.history_chained > 0U) {
+        any_history_chained = true;
+      }
       max_verified_rows = std::max(max_verified_rows, out.verified_rows);
-      if (k == 0U) {
-        verified_width = static_cast<std::uint32_t>(out.proposed.size());
-      } else {
-        if (out.proposed.size() != verified_width) uniform_drafted = false;
-      }
-      if (out.history_proposed || unit.step.left <= out.proposed.size()) {
-        uniform_drafted = false;
-      }
       max_past = std::max(max_past, unit.step.position);
     }
-    if (all_ok && step_ms >= 0.5) {
-      if (all_drafter_free && max_verified_rows >= 2U) {
+    const bool autoregressive_drafter =
+        !drafter_specs_.empty() &&
+        drafter_specs_[0].shape == en::DrafterSpec::Shape::kAutoregressive;
+    if (all_ok && step_ms >= 0.5 && max_verified_rows >= 2U) {
+      if (all_drafter_free) {
         speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
                                             max_verified_rows - 1U, step_ms);
-      } else if (track_adaptive_verify && uniform_drafted) {
+      } else if (track_adaptive_verify && !(autoregressive_drafter && any_history_chained)) {
         speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
-                                        verified_width, step_ms);
+                                        max_verified_rows - 1U, step_ms);
       }
     }
   }
@@ -3799,7 +3889,12 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     if (out.refusal) {
       counts_.discarded += out.discarded ? 1 : 0;
       unit.result = Error(out.refusal->what);
-      unit.failed_prefix_valid = StateUsableFor(*unit.branch);
+      if (out.anchor_committed) {
+        unit.anchor_processed = true;
+        unit.failed_prefix_valid = false;
+      } else {
+        unit.failed_prefix_valid = StateUsableFor(*unit.branch);
+      }
       verified_rows_.at(slot).clear();
       draft_proposals_.at(slot).clear();
       draft_confidences_.at(slot).clear();

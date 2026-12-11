@@ -1017,4 +1017,58 @@ TEST(VerifyBucketCostsTest, ReplacesColdFirstWaveSpike) {
   EXPECT_NEAR(buckets.EstimateMs(4U, 0U, 2U), 30.0, 1e-6);
 }
 
+TEST(VerifyWidthSelectorTest, MultiSlotC4PlainProbeAndObserveStepReEnablesWiderProbe) {
+  using llmp::execution::AcceptanceProfile;
+  using llmp::execution::ProposalSource;
+  using llmp::execution::VerifyWidthSelector;
+
+  VerifyWidthSelector sel(15U, /*autoregressive=*/false);
+  std::array<AcceptanceProfile, 4> profs{};
+  const std::array<const AcceptanceProfile*, 4> c4{&profs[0], &profs[1], &profs[2], &profs[3]};
+
+  // Observe moderate-low acceptance (~1.5 tok/step) across C=4 slots past cold
+  // start so the analytical prior initially prefers w > 0, then verify the
+  // one-time w == 0 plain calibration probe triggers once total_pos_obs >= 2.
+  for (std::uint64_t step = 0; step < VerifyWidthSelector::kColdStartSteps; ++step) {
+    for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 3U, 1U);
+  }
+  // Even when positive-width observations arrive at a non-canonical width (e.g.
+  // max_verified_rows - 1 == 5 from 1 slot history chaining), total_pos_obs >= 2
+  // must still trigger the one-time w == 0 plain calibration probe.
+  sel.ObserveCost(4U, 0U, 5U, 32.0);
+  sel.ObserveCost(4U, 0U, 5U, 32.0);
+  // Two warm steps advance last_best_width and steps_since_probe >= 1.
+  for (int i = 0; i < 2; ++i) {
+    const auto warm = sel.Choose(c4, 256U, 4U);
+    ASSERT_GT(warm.width, 0U);
+    sel.ObserveStep(c4, 256U, warm);
+  }
+
+  // Plain calibration probe fires and caps attempts at kMaxPlainProbeAttempts if
+  // plain_ms cannot be observed (e.g. unsteady waves).
+  for (std::uint8_t a = 0; a < VerifyWidthSelector::kMaxPlainProbeAttempts; ++a) {
+    const auto probe = sel.Choose(c4, 256U, 4U);
+    EXPECT_EQ(probe.width, 0U);
+    EXPECT_FALSE(probe.probing);
+    sel.ObserveStep(c4, 256U, probe);
+  }
+  EXPECT_GT(sel.Choose(c4, 256U, 4U).width, 0U);
+
+  // Once plain_ms is observed (10 ms vs 32 ms), calibrated plain wins at C=4
+  // and ObserveStep(w=0) advances steps_since_probe until a wider probe fires.
+  sel.ObserveCost(4U, 0U, 0U, 10.0);
+  EXPECT_EQ(sel.Choose(c4, 256U, 4U).width, 0U);
+  bool saw_wider_probe = false;
+  for (std::uint32_t step = 0; step <= VerifyWidthSelector::kMaxProbeInterval; ++step) {
+    const auto s = sel.Choose(c4, 256U, 4U);
+    if (s.probing && s.width > 0U) {
+      saw_wider_probe = true;
+      break;
+    }
+    EXPECT_EQ(s.width, 0U);
+    sel.ObserveStep(c4, 256U, s);
+  }
+  EXPECT_TRUE(saw_wider_probe);
+}
+
 }  // namespace

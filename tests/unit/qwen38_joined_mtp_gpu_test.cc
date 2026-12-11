@@ -589,7 +589,7 @@ en::Status Decoder(Lifetime& life) {
     if (!mapped) return std::unexpected(mapped.error());
     return std::vector<std::int32_t>{*mapped};
   };
-  policy.judge = [&](std::uint32_t slot, std::span<const std::int32_t> verified,
+  policy.judge = [&](std::uint32_t slot, std::uint32_t, std::span<const std::int32_t> verified,
                      std::span<const std::byte> bytes) -> std::expected<en::Verdict, std::string> {
     if (slot >= 2 || verified.size() != 3 || life.draft_pass[slot] != 2 ||
         bytes.size() != 3ULL * kVocabulary * sizeof(float))

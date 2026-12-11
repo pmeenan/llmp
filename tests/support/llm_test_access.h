@@ -189,7 +189,7 @@ struct LlmTestAccess {
                                                            std::span<const std::int32_t> verified,
                                                            std::span<const std::byte> outputs) {
     model.verify_tokens_.at(slot) = device;
-    return model.Policy().judge(slot, verified, outputs);
+    return model.Policy().judge(slot, model.runner_->slots().positions(slot), verified, outputs);
   }
   // The row a decoding policy's readback names after a greedy step of
   // `tokens` whose device choices are `chosen` (engine::DecodingPolicy::
@@ -390,10 +390,11 @@ struct LlmTestAccess {
       return result;
     };
     policy.judge = [&model, &observation, judge = std::move(judge)](
-                       std::uint32_t slot, std::span<const std::int32_t> verified,
+                       std::uint32_t slot, std::uint32_t position,
+                       std::span<const std::int32_t> verified,
                        std::span<const std::byte> outputs) mutable
         -> std::expected<engine::Verdict, std::string> {
-      auto result = judge(slot, verified, outputs);
+      auto result = judge(slot, position, verified, outputs);
       if (observation.count >= observation.limit || slot >= observation.ordinals.size() ||
           verified.size() > observation.token_limit) {
         observation.incomplete = true;

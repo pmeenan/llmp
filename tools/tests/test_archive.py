@@ -204,6 +204,56 @@ class DownloadTest(ArchiveCase):
         self.assertIn("--all-variants", self.out.getvalue())
         self.assertFalse((self.root / "hf").exists())
 
+    def test_gguf_file_suffix_grouped_as_gguf_variants(self):
+        self.assertTrue(arc.is_weight("Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file"))
+        variants = arc.group_variants([
+            "Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file",
+            "Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL-00001-of-00002.gguf_file",
+            "Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL-00002-of-00002.gguf_file",
+            "Old_Support/mmproj-BF16.gguf_file",
+            "README.md",
+        ])
+        self.assertEqual(set(variants), {
+            "Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL",
+            "Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL",
+            "Old_Support/mmproj-BF16",
+        })
+        self.assertEqual(variants["Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL"]["kind"], "gguf")
+        self.assertEqual(variants["Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL"]["role"], "weights")
+        self.assertEqual(
+            variants["Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL"]["files"],
+            [
+                "Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL-00001-of-00002.gguf_file",
+                "Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL-00002-of-00002.gguf_file",
+            ],
+        )
+        self.assertEqual(variants["Old_Support/mmproj-BF16"]["role"], "projector")
+
+        files = {
+            "README.md": b"# card\n",
+            "Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file": gguf_bytes(7),
+            "Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file": gguf_bytes(15),
+        }
+        hub = FakeHub(
+            "unsloth/Inkling-GGUF",
+            files,
+            ["Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file",
+             "Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file"],
+        )
+        # Multiple .gguf_file variants require an explicit --include or --all-variants.
+        self.assertEqual(self.archive(hub, "unsloth/Inkling-GGUF"), 2)
+        self.assertIn("--all-variants", self.out.getvalue())
+        # Selecting one records its variant in the manifest.
+        self.assertEqual(
+            self.archive(hub, "unsloth/Inkling-GGUF", "--include", "*UD-Q8_K_XL.gguf_file"),
+            0, self.out.getvalue(),
+        )
+        rev = self.root / "hf/unsloth" / f"Inkling-GGUF@{COMMIT}"
+        m = arc.read_manifest(rev)
+        v = next(v for v in m["variants"] if v["id"] == "Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL")
+        self.assertTrue(v["present"])
+        self.assertEqual(v["files"], ["Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file"])
+
     def test_a_hash_mismatch_leaves_nothing(self):
         hub = gguf_repo()
         hub.corrupt = {"M-Q4_K_M.gguf"}

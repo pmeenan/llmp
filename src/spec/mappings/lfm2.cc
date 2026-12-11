@@ -24,7 +24,10 @@ namespace {
 using enum ValueType;
 
 constexpr std::array<std::string_view, 1> kLfm2SourceArchitectures{"Lfm2ForCausalLM"};
-constexpr std::array<std::string_view, 1> kLfm2MoeSourceArchitectures{"Lfm2MoeForCausalLM"};
+constexpr std::array<std::string_view, 2> kLfm2MoeSourceArchitectures{
+    "lfm2_moe",
+    "Lfm2MoeForCausalLM",
+};
 constexpr std::array<std::string_view, 2> kLfm2Containers{"gguf", "safetensors"};
 
 constexpr std::array kLfm2LayerTypeCodes{

@@ -42,6 +42,7 @@ struct Q1_0Blocks {
 };
 
 struct Iq1MBlocks {
+  static constexpr DecoderId kId = DecoderId::kIq1MBlocks;
   // Finite decoded values can exceed F16 (d * 15 * 1.125). A float
   // arithmetic trait omits MMA and makes grouped tiles use F32 FMA too.
   using Mma = float;

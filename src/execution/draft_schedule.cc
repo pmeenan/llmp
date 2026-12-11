@@ -491,7 +491,7 @@ void VerifyWidthSelector::ObserveStep(std::span<const AcceptanceProfile* const> 
 void VerifyWidthSelector::ObserveCost(std::uint32_t wave_width, std::size_t context_band,
                                       std::uint32_t width, double duration_ms,
                                       bool steady) noexcept {
-  if (!steady || width > kMaxDepth || context_band >= kContextBands || !std::isfinite(duration_ms) ||
+  if (!steady || width > max_depth_ || context_band >= kContextBands || !std::isfinite(duration_ms) ||
       duration_ms <= 1e-6) {
     return;
   }

@@ -79,10 +79,10 @@ inline constexpr std::uint32_t kMaxVectorRows = 16;
 // won from 8 rows (6 failed once, on K 8192 N 5120 split; 7 unmeasured);
 // below (measured N 1024) only at 16. A device without a measurement keeps
 // kMaxVectorRows.
-inline constexpr std::uint64_t kNvfp4TilesWideOutputs = 2048;
+inline constexpr std::uint64_t kNvfp4TilesWideOutputs = 5120;
 constexpr std::uint32_t Nvfp4VectorRows(std::uint32_t features, std::uint64_t outputs) {
   if ((features & execution::kBlockScaledMma) == 0U) return kMaxVectorRows;
-  return outputs >= kNvfp4TilesWideOutputs ? 4U : 7U;
+  return outputs >= kNvfp4TilesWideOutputs ? 7U : 15U;
 }
 // The matrix templates' input rows: 65,535 tiles of 64 (CUDA's grid y).
 inline constexpr std::uint32_t kMaxMatrixRows = 65535U * 64U;
@@ -101,16 +101,19 @@ constexpr std::uint32_t GroupedVectorRows(DecoderId decoder, std::uint32_t k) {
   // MXFP8 routed experts (both split and scale_atoms) at 1 to 4 decode tokens:
   // warp-per-row F32 vector kernel avoids 16-row BF16 MMA tile padding.
   if (decoder == DecoderId::kMxfp8Split || decoder == DecoderId::kMxfp8Atoms) return 4U;
-  // NVFP4 routed experts (both split and scale_atoms) at 1 to 4 decode tokens:
+  // NVFP4 routed experts (both split and scale_atoms) at 1 to 8 decode tokens:
   // dedicated Nvfp4GroupedVectorKernel avoids 16-row MMA padding and early-exits
   // empty experts before touching the Operand table.
   if ((decoder == DecoderId::kNvfp4Split || decoder == DecoderId::kNvfp4Atoms) && k >= 64U &&
       (k % 64U) == 0U)
-    return 4U;
+    return 8U;
   // Block-FP8 (Fp8ScaledSplit) routed experts at 1 to 8 decode tokens:
   // streaming warp-level Fp8GroupedVectorKernel avoids 16-row MMA tile padding
   // and keeps L2 clean via ld.global.cs.v4.u32 loads.
   if (decoder == DecoderId::kFp8ScaledSplit && k >= 64U && (k % 16U) == 0U) return 8U;
+  // IQ1_M routed experts at 1 to 4 decode tokens: warp-per-row F32 vector
+  // kernel avoids 16-row FMA tile padding (256-value GGML super-blocks).
+  if (decoder == DecoderId::kIq1MBlocks && k >= 256U && (k % 256U) == 0U) return 4U;
   return 0U;
 }
 

@@ -509,13 +509,13 @@ TEST(DecodeSelectedProducts, Nvfp4VectorKernelsKeepTheirMeasuredRowBands) {
                             .row_invariant = row_invariant};
       return at->capability->accepts(q);
     };
-    EXPECT_TRUE(accepts(5120, 4, 121, false)) << name;
-    EXPECT_FALSE(accepts(5120, 5, 121, false)) << name;
-    EXPECT_TRUE(accepts(2048, 4, 121, false)) << name;
-    EXPECT_FALSE(accepts(2048, 5, 121, false)) << name;
+    EXPECT_TRUE(accepts(5120, 7, 121, false)) << name;
+    EXPECT_FALSE(accepts(5120, 8, 121, false)) << name;
+    EXPECT_TRUE(accepts(2048, 15, 121, false)) << name;
+    EXPECT_FALSE(accepts(2048, 16, 121, false)) << name;
     EXPECT_TRUE(accepts(5120, 16, 121, true)) << name;
-    EXPECT_TRUE(accepts(1024, 7, 121, false)) << name;
-    EXPECT_FALSE(accepts(1024, 8, 121, false)) << name;
+    EXPECT_TRUE(accepts(1024, 15, 121, false)) << name;
+    EXPECT_FALSE(accepts(1024, 16, 121, false)) << name;
     // The tiles take the rows the vector kernels give up.
     const std::string tiles = layout == fmt::Layout::kSplit
                                   ? "llmp.decode.matrix.nvfp4.split"
@@ -540,6 +540,8 @@ TEST(DecodeSelectedProducts, Nvfp4VectorKernelsKeepTheirMeasuredRowBands) {
   }
   EXPECT_EQ(de::Nvfp4VectorRows(ex::FeaturesForArch(86), std::uint64_t{1} << 30U),
             de::kMaxVectorRows);
+  EXPECT_EQ(de::GroupedVectorRows(de::DecoderId::kNvfp4Split, 2048U), 8U);
+  EXPECT_EQ(de::GroupedVectorRows(de::DecoderId::kNvfp4Atoms, 2048U), 8U);
 }
 
 // Q35PF/Q35-DQ: GGML NVFP4's dequant GEMM (re-gated on main's own spread, on) takes
@@ -709,7 +711,7 @@ TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
     const std::string tiles = "llmp.decode.matrix.nvfp4." + suffix;
     for (const std::uint64_t n : {std::uint64_t{1024}, std::uint64_t{5120}}) {
       const std::uint32_t band = de::Nvfp4VectorRows(ex::FeaturesForArch(121), n);
-      EXPECT_EQ(band, n == 5120 ? 4U : 7U);
+      EXPECT_EQ(band, n == 5120 ? 7U : 15U);
       for (std::uint64_t rows = 1; rows <= 18; ++rows) {
         SCOPED_TRACE(std::format("{} N {} rows {}", suffix, n, rows));
         const Choice plain = chosen(layout, n, rows, false, false);

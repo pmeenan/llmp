@@ -281,7 +281,7 @@ class AnchoredDrafterTest : public ::testing::Test {
       if (proposed.size() > want) proposed.resize(want);
       return proposed;
     };
-    policy.judge = [](std::uint32_t, std::span<const std::int32_t> verified,
+    policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
                       std::span<const std::byte> out) -> std::expected<en::Verdict, std::string> {
       const auto rows = Rows(out);
       if (rows.size() != verified.size()) return std::unexpected(std::string("rows differ"));

@@ -58,8 +58,8 @@ REPO_RE = re.compile(rf"^{REPO_PART}/{REPO_PART}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 BAD_NAME_CHARS = re.compile(r'[\x00-\x1f\x7f-\x9f:*?"<>|\\]')
-SPLIT_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf$")
-WEIGHT_SUFFIXES = (".gguf", ".safetensors")
+SPLIT_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf(?:_file)?$", re.IGNORECASE)
+WEIGHT_SUFFIXES = (".gguf", ".gguf_file", ".safetensors")
 FOREIGN_SUFFIXES = (".bin", ".pt", ".pth", ".ckpt", ".pkl", ".pickle", ".onnx", ".onnx_data", ".h5",
                     ".msgpack", ".npz", ".ot", ".tflite", ".mlmodel", ".nemo")
 RELATIONS = ("quantized", "finetune", "merge", "adapter")
@@ -541,8 +541,9 @@ def group_variants(paths: list[str]) -> dict[str, dict]:
     diffusers = "model_index.json" in paths
     for path in sorted(paths):
         lower = path.lower()
-        if lower.endswith(".gguf"):
-            vid = SPLIT_RE.sub("", path) if SPLIT_RE.search(path) else path[:-5]
+        if lower.endswith((".gguf", ".gguf_file")):
+            suffix_len = 10 if lower.endswith(".gguf_file") else 5
+            vid = SPLIT_RE.sub("", path) if SPLIT_RE.search(path) else path[:-suffix_len]
             role = "projector" if path.rsplit("/", 1)[-1].lower().startswith("mmproj") else "weights"
             variants.setdefault(vid, {"files": [], "role": role, "kind": "gguf"})["files"].append(path)
         elif lower.endswith(".safetensors"):

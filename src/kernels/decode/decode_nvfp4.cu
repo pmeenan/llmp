@@ -789,7 +789,7 @@ __global__ void __launch_bounds__(kNvPipeThreads) Nvfp4GroupedPipeKernel(const A
 }
 
 // High-bandwidth grouped vector decode for NVFP4 (split and scale_atoms) at
-// 1..4 decode tokens: early-exits empty experts before loading a.experts[e],
+// 1..8 decode tokens: early-exits empty experts before loading a.experts[e],
 // processes 4 output rows per warp (32 rows/CTA = 1 CUTLASS scale-atom tile),
 // hoists scale-row pointers out of the K loop, and double-buffers streaming
 // evict-first code loads (LoadStream64) with hardware E2M1/E4M3 decode.
@@ -1020,15 +1020,17 @@ Status LaunchNvfp4GroupedImpl(const Args& a, Stream stream) {
     }
     return Launched("llmp.decode.grouped");
   }
-  if (a.rows >= 1 && a.rows <= 4 && (a.w.k % kSegment) == 0 &&
-      (a.grouped_vector || (a.rows <= GroupedVectorRowsOf<D>(a.w.k) && VectorOutsDevice()))) {
+  const bool grouped_vec =
+      a.rows >= 1 && a.rows <= 8 && (a.w.k % kSegment) == 0 &&
+      (a.grouped_vector || (a.rows <= GroupedVectorRowsOf<D>(a.w.k) && VectorOutsDevice()));
+  if (grouped_vec) {
     if (a.rows == 1) return LaunchNvfp4GroupedVectorForm<kAtoms, 1>(a, s);
-    if (a.rows == 2) return LaunchNvfp4GroupedVectorForm<kAtoms, 2>(a, s);
+    if (a.rows == 2 || a.pairs <= a.experts_count) {
+      return LaunchNvfp4GroupedVectorForm<kAtoms, 2>(a, s);
+    }
     return LaunchNvfp4GroupedVectorForm<kAtoms, 4>(a, s);
   }
-  if (a.tile_rows == 64 && (a.w.k % kNvPipeBK) == 0 &&
-      !(a.rows >= 1 && a.rows <= 4 &&
-        (a.grouped_vector || (a.rows <= GroupedVectorRowsOf<D>(a.w.k) && VectorOutsDevice()))) &&
+  if (a.tile_rows == 64 && (a.w.k % kNvPipeBK) == 0 && !grouped_vec &&
       PipeTaken(a.tile_form, true, VectorOutsDevice())) {
     LaunchNvfp4GroupedPipeInst<kAtoms, false, false, Nvfp4Epilogue::kPlain>(a, s);
     return Launched("llmp.decode.grouped");

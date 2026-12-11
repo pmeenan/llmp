@@ -685,11 +685,12 @@ Status Llm::GenerationSession::RunScalarStep(bool defer_capacity) {
     std::vector<std::int32_t> kept;
     std::vector<std::vector<float>> logits;
     bool prefix_kept = false;
-    auto ran =
-        model_.SpecStepFor(branch_, step->all, step->position, step->left, kept,
-                           step->need_logits ? &logits : nullptr, out_.drafted, &prefix_kept);
+    bool anchor_processed = false;
+    auto ran = model_.SpecStepFor(branch_, step->all, step->position, step->left, kept,
+                                  step->need_logits ? &logits : nullptr, out_.drafted, &prefix_kept,
+                                  &anchor_processed);
     if (!ran) {
-      return FailStep(ran.error(), prefix_kept);
+      return anchor_processed ? FailAfterAnchor(ran.error()) : FailStep(ran.error(), prefix_kept);
     }
     if (model_.wave_mode_) {
       ++model_.wave_forms_[1].lone_speculative;

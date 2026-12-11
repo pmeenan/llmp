@@ -300,9 +300,11 @@ struct DecodingPolicy {
       std::uint32_t want, std::span<const float> confidences)>
       propose;
   // The verdict on a verify of `verified` (the anchor, then the proposals)
+  // at pre-step slot position `position` (before any plain-decode advance)
   // from its segment's own outputs (every row's); refused: the verify is
-  // discarded whole.
-  std::function<std::expected<Verdict, std::string>(std::uint32_t slot,
+  // discarded whole (unless a width-0 plain decode step already advanced the
+  // slot, reported via `DecodeOutcome::anchor_committed`).
+  std::function<std::expected<Verdict, std::string>(std::uint32_t slot, std::uint32_t position,
                                                     std::span<const std::int32_t> verified,
                                                     std::span<const std::byte> outputs)>
       judge;
@@ -408,6 +410,7 @@ struct DecodeOutcome {
   std::uint32_t history_chained = 0;  // bonus history tokens appended after drafter proposals
   std::vector<std::int32_t> tokens{};  // the verdict's
   bool discarded = false;              // the judge refused: the verify undone whole
+  bool anchor_committed = false;       // a width-0 plain decode step advanced state before refusal
   // The step's (plain, scored or the verify's) own outputs, its joined
   // outputs and where it sat in its step (WaveOutcome's).
   HostBuffer outputs{};
@@ -522,6 +525,15 @@ class DecodingOrchestrator {
   // and VerifyBucketCosts selects plain (chosen_k == 0, no wider probe due), so
   // the caller can dispatch RunPlain (Phase::kDecode) instead of 1-row kVerify.
   bool HistoryPrefersPlain(std::span<const DecodeWork> work) const;
+  // True when a single-drafter adaptive_verify wave's VerifyWidthSelector
+  // selects width == 0 (either for its one-time w == 0 plain calibration probe
+  // or because calibrated plain beats draft+verify), so the caller can dispatch
+  // true plain Phase::kDecode (skipping state saves and Phase::kCommit).
+  bool VerifyWidthPrefersPlain(std::span<const DecodeWork> work) const;
+  // Record completion of a plain Phase::kDecode wave dispatched via
+  // VerifyWidthPrefersPlain so VerifyWidthSelector advances plain probe
+  // attempts and repayment-bound probe spacing.
+  void ObserveVerifyPlainStep(std::span<const DecodeWork> work);
   const DrafterChoice& choice(std::uint32_t slot) const { return choice_.at(slot); }
 
  private:
