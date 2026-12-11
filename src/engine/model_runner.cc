@@ -2627,7 +2627,10 @@ std::expected<void, StepRefusal> ModelRunner::CheckAdmission(
     // committed position not among its rows or before them) re-runs
     // positions its state already holds and drafts from none.
     if (advance) return Refused("a drafter's step never commits positions", true, slot);
-    if (std::uint64_t{segment.past} + segment.rows < positions) {
+    // Headless catch-up chunks (want_head == false, outputs == 0) may drain a
+    // large catch-up backlog in canonical power-of-two chunks before pass 0
+    // reaches `positions`; headed draft steps must still reach `positions`.
+    if (segment.want_head && std::uint64_t{segment.past} + segment.rows < positions) {
       return Refused(std::format("slot {}'s draft rows end at {}, behind its {} committed "
                                  "positions",
                                  slot, std::uint64_t{segment.past} + segment.rows, positions),

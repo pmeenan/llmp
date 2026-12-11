@@ -295,6 +295,7 @@ class DecodingFixture : public ::testing::Test {
   // The runner's Setup refuses these stages (setup_refusal_ says why).
   virtual bool RefusesSetup() const { return false; }
   virtual std::uint32_t MaxVerifyRows() const { return kVerifyRows; }
+  virtual bool TargetUsesSideRows() const { return false; }
   std::string setup_refusal_;
 
   void SetUp() override {
@@ -307,6 +308,13 @@ class DecodingFixture : public ::testing::Test {
     const auto stages = StageStates(KvRollback(), TargetFixed(), TapRollback(), FixedRollback());
     ts::FakeSourceOptions o;
     for (const auto& s : stages) o.layouts.push_back(s.layout);
+    if (TargetUsesSideRows()) {
+      o.side_rows = [](std::uint16_t, std::uint16_t, std::span<const std::int32_t>,
+                       std::uint32_t, std::span<std::int32_t> out) -> en::Status {
+        std::ranges::fill(out, 0);
+        return {};
+      };
+    }
     auto source = std::make_unique<ts::FakeStepSource>(std::move(o));
     source_ = source.get();
     const std::uint32_t slots = Slots();
@@ -642,12 +650,17 @@ TEST_F(DecodingTest, ACascadeOfTwoDraftersExtendsOneProposalForOneVerify) {
     EXPECT_EQ(verify_rows_[slot].front().hash,
               Hash(std::span(history_[slot]).first(std::size_t{v} + 1)));
   }
-  bool caught_up = false;
+  bool drained_4 = false;
+  bool pass0_2 = false;
   for (const auto& b : source_->built()) {
-    caught_up = caught_up || (b.shape.phase == pl::Phase::kDraft && b.shape.stage == kMtp &&
-                              b.shape.segments.front().rows == 6);
+    if (b.shape.phase == pl::Phase::kDraft && b.shape.stage == kMtp) {
+      const auto& seg = b.shape.segments.front();
+      if (!seg.want_head && seg.rows == 4U) drained_4 = true;
+      if (seg.want_head && seg.rows == 2U) pass0_2 = true;
+    }
   }
-  EXPECT_TRUE(caught_up);
+  EXPECT_TRUE(drained_4);
+  EXPECT_TRUE(pass0_2);
   EXPECT_EQ(commits_, 3U);  // each slot's first Accept, run by the next unit's first job
 }
 
@@ -1570,7 +1583,8 @@ TEST_F(DecodingTest, AnAlternativeLeftBehindPastItsChunkCatchesUpItsLastChunk) {
   ASSERT_FALSE(mtp.empty());
   EXPECT_EQ(mtp.front().position, 110);
   EXPECT_EQ(mtp.front().tap, Truth(109));
-  // One pass of the chunk's rows, built now.
+  // Backlog of kChunk (64) rows drains in canonical power-of-two headless
+  // chunks {32, 16, 8, 4}, leaving pass 0 at 4 rows and pass 1 at 1 row.
   std::vector<std::uint32_t> passes;
   for (std::size_t i = from; i < source_->built().size(); ++i) {
     const auto& b = source_->built()[i];
@@ -1578,7 +1592,7 @@ TEST_F(DecodingTest, AnAlternativeLeftBehindPastItsChunkCatchesUpItsLastChunk) {
       passes.push_back(b.shape.segments.front().rows);
     }
   }
-  EXPECT_EQ(passes, (std::vector<std::uint32_t>{kChunk, 1}));
+  EXPECT_EQ(passes, (std::vector<std::uint32_t>{32, 16, 8, 4, 4, 1}));
 }
 
 // F15a: the prompt's rows of a catch-up drafter's own cache are written as
@@ -2877,10 +2891,19 @@ TEST(ChainedGreedyDraftTest, BitIdenticalWithUnchainedAcrossC1C2C4AndRollback) {
 
         const std::uint64_t jobs_c_delta = chained.node.TakeTimes(0).steps;
         const std::uint64_t jobs_u_delta = unchained.node.TakeTimes(0).steps;
-        // Chained draft: 1 job for all 3 draft passes + 1 verify job = 2 device jobs.
-        // Unchained draft: 3 separate draft jobs + 1 verify job = 4 device jobs.
-        EXPECT_EQ(jobs_c_delta, 2U) << "width=" << width << " round=" << round;
-        EXPECT_EQ(jobs_u_delta, 4U) << "width=" << width << " round=" << round;
+        // Chained draft: 1 job for all 3 draft passes + 1 verify job = 2 device jobs
+        // (+ 1 headless 4-row drain job when the prior round accepted all 4 rows,
+        // leaving backlog == 5 > 4).
+        // Unchained draft: 3 separate draft jobs + 1 verify job = 4 device jobs (+ drain).
+        bool prev_kept_all = false;
+        if (round > 0) {
+          for (std::uint32_t s = 0; s < width; ++s) {
+            prev_kept_all = prev_kept_all || accept_schedule[round - 1][s] >= 3U;
+          }
+        }
+        const std::uint64_t expected_drain = prev_kept_all ? 1U : 0U;
+        EXPECT_EQ(jobs_c_delta, 2U + expected_drain) << "width=" << width << " round=" << round;
+        EXPECT_EQ(jobs_u_delta, 4U + expected_drain) << "width=" << width << " round=" << round;
         EXPECT_EQ(rep_c.steps, rep_u.steps);
         EXPECT_EQ(chained.runner->chained_drafts(), round + 1);
         EXPECT_EQ(unchained.runner->chained_drafts(), 0U);
@@ -2971,10 +2994,20 @@ TEST(ChainedGreedyDraftTest, DraftWaveMaxChunksJoinedChainedSubWaves) {
       const auto rep_solo = dec_solo->Step(work_solo);
 
       // Both width=4 ([0,1]+[2,3]) and width=3 ([0,1]+[2]) execute 2 chained draft sub-waves
-      // + 1 joined verify = 3 device jobs per wave.
-      // Solo (draft_wave_max=1) executes `width` chained 1-owner drafts + 1 joined verify.
-      EXPECT_EQ(chunked.node.TakeTimes(0).steps, 3U) << "width=" << width << " round=" << round;
-      EXPECT_EQ(solo.node.TakeTimes(0).steps, width + 1U)
+      // + 1 joined verify = 3 device jobs per wave (+ 2 headless 4-row drain sub-waves when
+      // backlog == 5 > 4). Solo (draft_wave_max=1) executes `width` chained 1-owner drafts
+      // + 1 joined verify (+ `width` headless drain sub-waves when backlog > 4).
+      std::uint64_t drain_slots = 0U;
+      if (round > 0) {
+        for (std::uint32_t s = 0; s < width; ++s) {
+          if (accept_schedule[round - 1][s] >= 3U) ++drain_slots;
+        }
+      }
+      const std::uint64_t chunked_drain = (drain_slots + 1U) / 2U;
+      const std::uint64_t solo_drain = drain_slots;
+      EXPECT_EQ(chunked.node.TakeTimes(0).steps, 3U + chunked_drain)
+          << "width=" << width << " round=" << round;
+      EXPECT_EQ(solo.node.TakeTimes(0).steps, width + 1U + solo_drain)
           << "width=" << width << " round=" << round;
       EXPECT_EQ(chunked.runner->chained_drafts(), (round + 1) * 2U);
       EXPECT_EQ(solo.runner->chained_drafts(), (round + 1) * std::uint64_t{width});
@@ -3009,8 +3042,11 @@ TEST(ChainedGreedyDraftTest, DraftWaveMaxChunksJoinedChainedSubWaves) {
       if (b.measuring) continue;
       if (b.shape.phase == pl::Phase::kDraft && b.shape.stage == kMtp) {
         EXPECT_LE(b.shape.segments.size(), 2U);
-        if (b.shape.segments.size() == 1U) ++draft_w1;
-        if (b.shape.segments.size() == 2U) ++draft_w2;
+        if (std::ranges::any_of(b.shape.segments,
+                                [](const pl::Segment& s) { return s.want_head; })) {
+          if (b.shape.segments.size() == 1U) ++draft_w1;
+          if (b.shape.segments.size() == 2U) ++draft_w2;
+        }
       } else if (b.shape.phase == pl::Phase::kVerify && b.shape.stage == 0) {
         EXPECT_EQ(b.shape.segments.size(), width);
         ++verify_full;
@@ -5979,6 +6015,174 @@ TEST_F(DecodingTest, HybridSuffixChainingRespectsLowSurvivalAndPicksArgmaxBucket
   ASSERT_FALSE(r_high.outcomes[0].refusal) << r_high.outcomes[0].refusal->what;
   EXPECT_EQ(r_high.outcomes[0].history_chained, 4U);
   EXPECT_EQ(r_high.outcomes[0].verified_rows, 8U);
+}
+
+class TargetHistoryDecodingTest : public DenseVerifyDecodingTest {
+ protected:
+  bool TargetUsesSideRows() const override { return true; }
+};
+
+TEST_F(TargetHistoryDecodingTest, CanonicalPaddingKeepsHistoryInSyncAndClampsJudgeLimit) {
+  ASSERT_TRUE(runner_->ReadsHistory(0));
+  auto policy = Policy();
+  // Slot 0 proposes 3 history drafts (4 rows); slot 1 proposes 0 drafts (1 row).
+  // With fill_verify=true and target_history=true, wave_fill_width=4 pads slot 1
+  // from 1 -> 4 rows, keeps slot 1's history synchronized with the padded rows,
+  // and clamps slot 1's judge_limit back to 1.
+  policy.history_propose_match = [](std::uint32_t slot, std::span<const std::int32_t>,
+                                    std::span<const std::int32_t> drafted, std::size_t want,
+                                    std::size_t, std::size_t) -> en::HistoryProposal {
+    if (!drafted.empty() || slot != 0U) return {};
+    const std::size_t n = std::min<std::size_t>(want, 3U);
+    return {.tokens = std::vector<std::int32_t>(n, 77),
+            .match_len = 16U,
+            .source = llmp::execution::ProposalSource::kHistoryCopy};
+  };
+  std::array<std::size_t, 2> judged_rows_seen{0U, 0U};
+  policy.judge = [&](std::uint32_t slot, std::span<const std::int32_t> verified,
+                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    judged_rows_seen[slot] = verified.size();
+    en::Verdict v;
+    v.keep = static_cast<std::uint32_t>(verified.size());
+    for (std::size_t r = 1; r < verified.size(); ++r) v.tokens.push_back(verified[r]);
+    v.tokens.push_back(88);
+    return v;
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {},
+                 .row_invariant = false,
+                 .history_depth = 15,
+                 .adaptive_history = false},
+                std::move(policy));
+  const std::array<std::uint32_t, 2> prompts{32, 32};
+  Prefill(prompts, &o);
+
+  const std::size_t base_history_len_1 = history_[1].size();
+  std::uint32_t slot1_pending_rows = 0U;
+  std::size_t slot1_segment_history_len = 0U;
+  std::vector<std::int32_t> slot1_verify_tokens;
+  std::vector<std::int32_t> slot1_history_tail;
+  const en::DecodingOrchestrator::VerifyWaveRunner verify_spy =
+      [&](std::span<const en::PendingWork> pending, std::span<const en::SegmentWork> segments,
+          const en::WaveReadback& readback) -> en::WaveReport {
+    EXPECT_EQ(pending.size(), 2U);
+    EXPECT_EQ(segments.size(), 2U);
+    for (std::size_t j = 0; j < pending.size(); ++j) {
+      if (pending[j].slot != 1U) continue;
+      slot1_pending_rows = pending[j].rows;
+      slot1_segment_history_len = segments[j].history.size();
+      slot1_verify_tokens.assign(segments[j].tokens.begin(), segments[j].tokens.end());
+      if (segments[j].history.size() >= base_history_len_1) {
+        slot1_history_tail.assign(segments[j].history.begin() +
+                                      static_cast<std::ptrdiff_t>(base_history_len_1),
+                                  segments[j].history.end());
+      }
+    }
+    return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
+                       readback);
+  };
+
+  const std::array<en::DecodeWork, 2> work{
+      en::DecodeWork{
+          .slot = 0, .history = history_[0], .left = kAll, .greedy = true, .fill_verify = true},
+      en::DecodeWork{
+          .slot = 1, .history = history_[1], .left = kAll, .greedy = true, .fill_verify = true}};
+  const en::DecodeReport report = o.Step(work, verify_spy);
+  ASSERT_FALSE(report.outcomes[0].refusal) << report.outcomes[0].refusal->what;
+  ASSERT_FALSE(report.outcomes[1].refusal) << report.outcomes[1].refusal->what;
+  // Slot 1 had 0 drafts (1 row) -> padded to wave_fill_width == 4 rows.
+  EXPECT_EQ(slot1_pending_rows, 4U);
+  EXPECT_EQ(report.outcomes[1].verified_rows, 4U);
+  EXPECT_EQ(report.outcomes[1].proposed.size(), 0U);
+  // u.history must stay synchronized with padded rows (base_history_len_1 + 3).
+  EXPECT_EQ(slot1_segment_history_len, base_history_len_1 + 3U);
+  ASSERT_EQ(slot1_verify_tokens.size(), 4U);
+  EXPECT_EQ(slot1_history_tail,
+            std::vector<std::int32_t>(slot1_verify_tokens.begin() + 1, slot1_verify_tokens.end()));
+  // judge_limit must still clamp slot 1 back to 1 + proposed.size() == 1 (not 4).
+  EXPECT_EQ(judged_rows_seen[0], 4U);
+  EXPECT_EQ(judged_rows_seen[1], 1U);
+  EXPECT_EQ(report.outcomes[1].kept, 1U);
+}
+
+TEST_F(DecodingTest, Stage1CatchUpDrainsLargeBacklogInCanonicalPowerOfTwoHeadlessChunks) {
+  auto mtp = Mtp(2);
+  mtp.adaptive = false;
+  mtp.adaptive_ema = false;
+  mtp.adaptive_verify = false;
+
+  auto policy = Policy();
+  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+                      std::span<const float>)
+      -> std::expected<std::vector<std::int32_t>, std::string> {
+    return std::vector<std::int32_t>(want, 17);
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {mtp}},
+                std::move(policy));
+  const std::array<std::uint32_t, 2> prompts{32, 32};
+  Prefill(prompts, &o);
+
+  // Advance slot 0 by 15 plain tokens (backlog = 16 -> headless 8, headless 4, pass0 4)
+  // and slot 1 by 6 plain tokens (backlog = 7 -> headless 4, pass0 3) without catching up MTP.
+  auto plain = Make({.kind = en::DecodingMode::Kind::kPlain});
+  for (int step = 0; step < 15; ++step) {
+    const auto r = Unit(plain, {0});
+    ASSERT_FALSE(r.outcomes[0].refusal) << r.outcomes[0].refusal->what;
+    history_[0].push_back(Truth(slots().positions(0)));
+  }
+  for (int step = 0; step < 6; ++step) {
+    const auto r = Unit(plain, {1});
+    ASSERT_FALSE(r.outcomes[0].refusal) << r.outcomes[0].refusal->what;
+    history_[1].push_back(Truth(slots().positions(1)));
+  }
+  ASSERT_EQ(o.cursor(0, 0), 32U);
+  ASSERT_EQ(o.cursor(1, 0), 32U);
+  ASSERT_EQ(slots().positions(0), 47U);
+  ASSERT_EQ(slots().positions(1), 38U);
+
+  const std::size_t built_before = source_->built().size();
+  const auto report = Unit(o, {0, 1});
+  ASSERT_FALSE(report.outcomes[0].refusal) << report.outcomes[0].refusal->what;
+  ASSERT_FALSE(report.outcomes[1].refusal) << report.outcomes[1].refusal->what;
+
+  std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> headless_waves;
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> headed_pass0_rows;
+  for (std::size_t i = built_before; i < source_->built().size(); ++i) {
+    const pl::StepShape& shape = source_->built()[i].shape;
+    if (shape.stage != kMtp || shape.phase != pl::Phase::kDraft) continue;
+    const bool any_head = std::ranges::any_of(
+        shape.segments, [](const pl::Segment& seg) { return seg.want_head; });
+    if (!any_head) {
+      std::vector<std::pair<std::uint32_t, std::uint32_t>> wave;
+      for (const pl::Segment& seg : shape.segments) {
+        EXPECT_EQ(seg.outputs, 0U);
+        EXPECT_FALSE(seg.want_head);
+        EXPECT_TRUE(seg.rows == 4U || seg.rows == 8U || seg.rows == 16U || seg.rows == 32U ||
+                    seg.rows == 64U)
+            << "unexpected headless drain rows=" << seg.rows;
+        wave.emplace_back(seg.slot, seg.rows);
+      }
+      headless_waves.push_back(std::move(wave));
+    } else if (headed_pass0_rows.empty()) {
+      for (const pl::Segment& seg : shape.segments) {
+        EXPECT_LE(seg.rows, 4U);
+        headed_pass0_rows.emplace_back(seg.slot, seg.rows);
+      }
+    }
+  }
+  // Wave 1: slot 0 drains 8 rows (backlog 16 -> 8).
+  // Wave 2: slot 0 (backlog 8 -> 4) and slot 1 (backlog 7 -> 3) coalesce at 4 rows.
+  ASSERT_EQ(headless_waves.size(), 2U);
+  EXPECT_EQ(headless_waves[0], (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0U, 8U}}));
+  EXPECT_EQ(headless_waves[1],
+            (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0U, 4U}, {1U, 4U}}));
+  // Pass 0 enters with rows in {1, 2, 3, 4}: slot 0 has 4 rows, slot 1 has 3 rows.
+  EXPECT_EQ(headed_pass0_rows,
+            (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0U, 4U}, {1U, 3U}}));
+  EXPECT_EQ(o.cursor(0, 0), 47U);
+  EXPECT_EQ(o.cursor(1, 0), 38U);
 }
 
 }  // namespace

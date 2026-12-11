@@ -1532,12 +1532,18 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           const std::size_t verify_drafts = can_pad_16(i, avail) ? 15U : avail;
           const std::size_t verify_bucket =
               execution::VerifyBucketCosts::BucketIndex(static_cast<std::uint32_t>(verify_drafts));
-          const double verify_only_ms = verify_buckets_.EstimateMs(
+          double verify_only_ms = verify_buckets_.EstimateMs(
               preempt_wave_c, preempt_band, verify_bucket, preempt_cost.plain_ms, preempt_cost.c1);
           const double hist_expected =
               prof->Steps(source) >= 1U
                   ? ExpectedTokensExtended(*prof, source, avail)
                   : expected_history_tokens(slot, avail, match_len, source);
+          if (!mode_.drafters.empty() && mode_.drafters[0].catch_up &&
+              !mode_.drafters[0].anchored) {
+            const double catchup_per_tok =
+                std::max(0.0, (preempt_cost.c0 - preempt_cost.plain_ms) * 0.35);
+            verify_only_ms += catchup_per_tok * hist_expected;
+          }
           if (!(verify_only_ms > 0.0 && best_drafter_rate > 0.0 &&
                 (hist_expected / verify_only_ms) > 1.05 * best_drafter_rate)) {
             wave_preempted = false;
@@ -1583,6 +1589,41 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
             std::min<std::size_t>(cached.tokens.size(), history_want_cache[i]);
         const std::size_t avail = snap_history_take(i, raw_avail);
         if (cached.match_len >= min_slot_match && avail > drafter_max_rows) {
+          if (has_cost_model && u.depth[0] > 0 && !mode_.drafters.empty() &&
+              mode_.drafters[0].catch_up && !mode_.drafters[0].anchored) {
+            const std::uint32_t slot = work[i].slot;
+            const execution::AcceptanceProfile* prof =
+                policy_.profile ? policy_.profile(slot, 0) : &adaptive_.at(At(slot, 0)).profile();
+            if (prof == nullptr) prof = &adaptive_.at(At(slot, 0)).profile();
+            double best_drafter_rate = -1.0;
+            for (const std::uint32_t b : verify_width_.buckets()) {
+              if (b > u.depth[0]) break;
+              const double c = preempt_cost.At(b);
+              if (c <= 0.0) continue;
+              const double expected =
+                  b == 0U
+                      ? 1.0
+                      : ExpectedTokensExtended(*prof, execution::ProposalSource::kLearnedDrafter,
+                                               b);
+              best_drafter_rate = std::max(best_drafter_rate, expected / c);
+            }
+            const std::size_t verify_drafts = can_pad_16(i, avail) ? 15U : avail;
+            const std::size_t verify_bucket = execution::VerifyBucketCosts::BucketIndex(
+                static_cast<std::uint32_t>(verify_drafts));
+            double verify_only_ms = verify_buckets_.EstimateMs(
+                preempt_wave_c, preempt_band, verify_bucket, preempt_cost.plain_ms, preempt_cost.c1);
+            const double hist_expected =
+                prof->Steps(cached.source) >= 1U
+                    ? ExpectedTokensExtended(*prof, cached.source, avail)
+                    : expected_history_tokens(slot, avail, cached.match_len, cached.source);
+            const double catchup_per_tok =
+                std::max(0.0, (preempt_cost.c0 - preempt_cost.plain_ms) * 0.35);
+            verify_only_ms += catchup_per_tok * hist_expected;
+            if (!(verify_only_ms > 0.0 && best_drafter_rate > 0.0 &&
+                  (hist_expected / verify_only_ms) > 1.05 * best_drafter_rate)) {
+              continue;
+            }
+          }
           u.history_used = true;
           u.history_source = cached.source;
           u.depth.assign(drafters, 0U);
@@ -1726,6 +1767,126 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
 
       drafting[i] = true;
       passes = std::max(passes, block ? 1U : u.depth[d]);
+    }
+    // Drain decode-time catch-up backlogs > 4 in canonical power-of-two
+    // headless chunks ({64, 32, 16, 8, 4}) so pass 0 always enters with
+    // rows in {1, 2, 3, 4} (prewarmed CUDA graph shapes). Processing the
+    // largest step_rows bucket first keeps every multi-slot drain wave uniform
+    // and coalesces heterogeneous backlogs as they step down.
+    if (spec.catch_up && spec.shape == DrafterSpec::Shape::kAutoregressive && !spec.anchored &&
+        !spec.borrows_target) {
+      constexpr std::uint32_t kMaxCatchUpRowsAtPass0 = 4U;
+      constexpr std::uint32_t kMaxHeadlessDrainChunk = 64U;
+      const auto compute_catchup_past = [&](std::size_t i) -> std::uint32_t {
+        const Unit& u = units[i];
+        const DecodeWork& w = work[i];
+        const auto last_0 = static_cast<std::uint32_t>(u.positions + u.proposed.size());
+        std::uint32_t past = std::min(cursor_.at(At(w.slot, d)), last_0);
+        if (spec.features) {
+          if (const auto oldest = runner_->OldestTapFeature(w.slot, spec.stage);
+              oldest && past < *oldest + 1) {
+            past = std::min(*oldest + 1, last_0);
+          }
+        }
+        if (last_0 - past + 1 > chunk) past = last_0 + 1 - chunk;
+        return past;
+      };
+      for (;;) {
+        std::uint32_t target_step = 0U;
+        for (std::size_t i = 0; i < work.size(); ++i) {
+          if (!drafting[i]) continue;
+          const Unit& u = units[i];
+          const auto last_0 = static_cast<std::uint32_t>(u.positions + u.proposed.size());
+          const std::uint32_t past = compute_catchup_past(i);
+          const std::uint32_t backlog = last_0 - past + 1U;
+          if (backlog > kMaxCatchUpRowsAtPass0) {
+            const std::uint32_t step_rows =
+                std::min<std::uint32_t>(kMaxHeadlessDrainChunk, std::bit_floor(backlog - 1U));
+            target_step = std::max(target_step, step_rows);
+          }
+        }
+        if (target_step == 0U) break;
+        std::vector<PendingWork> drain_pending;
+        std::vector<std::vector<std::int32_t>> drain_tokens;
+        std::vector<std::span<const std::int32_t>> drain_histories;
+        std::vector<FeatureFrom> drain_features;
+        std::vector<std::size_t> drain_of;
+        std::vector<std::uint32_t> drain_ends;
+        drain_tokens.reserve(work.size());
+        for (std::size_t i = 0; i < work.size(); ++i) {
+          if (!drafting[i]) continue;
+          const Unit& u = units[i];
+          const DecodeWork& w = work[i];
+          const auto last_0 = static_cast<std::uint32_t>(u.positions + u.proposed.size());
+          const std::uint32_t past = compute_catchup_past(i);
+          const std::uint32_t backlog = last_0 - past + 1U;
+          if (backlog <= kMaxCatchUpRowsAtPass0) continue;
+          const std::uint32_t step_rows =
+              std::min<std::uint32_t>(kMaxHeadlessDrainChunk, std::bit_floor(backlog - 1U));
+          if (step_rows != target_step) continue;
+          const auto token = [&](std::uint32_t q) {
+            return q <= u.positions ? w.history[q] : u.proposed[q - u.positions - 1];
+          };
+          std::vector<std::int32_t> in;
+          in.reserve(step_rows);
+          for (std::uint32_t r = 0; r < step_rows; ++r) in.push_back(token(past + r));
+          const std::uint32_t feature_first = past == 0U ? 0U : past - 1U;
+          drain_features.push_back(
+              spec.features
+                  ? FeatureFrom{.kind = FeatureFrom::Kind::kTap, .position = feature_first}
+                  : FeatureFrom{});
+          drain_histories.push_back(runner_->ReadsHistory(spec.stage)
+                                        ? std::span<const std::int32_t>(u.history)
+                                        : std::span<const std::int32_t>{});
+          drain_tokens.push_back(std::move(in));
+          drain_pending.push_back({.slot = w.slot,
+                                   .stage = spec.stage,
+                                   .phase = pl::Phase::kDraft,
+                                   .past = past,
+                                   .rows = step_rows,
+                                   .outputs = 0U,
+                                   .want_head = false,
+                                   .greedy = false,
+                                   .row_invariant = false,
+                                   .alone = false});
+          drain_of.push_back(i);
+          drain_ends.push_back(past + step_rows);
+        }
+        if (drain_pending.empty()) break;
+        std::vector<SegmentWork> drain_segments;
+        drain_segments.reserve(drain_tokens.size());
+        for (std::size_t j = 0; j < drain_tokens.size(); ++j) {
+          drain_segments.push_back({.tokens = drain_tokens[j],
+                                    .bytes = {},
+                                    .feature = drain_features[j],
+                                    .history = drain_histories[j]});
+        }
+        const std::size_t drain_chunk_max =
+            (spec.draft_wave_max > 0 && drain_pending.size() > spec.draft_wave_max)
+                ? static_cast<std::size_t>(spec.draft_wave_max)
+                : drain_pending.size();
+        for (std::size_t start = 0; start < drain_pending.size(); start += drain_chunk_max) {
+          const std::size_t count = std::min(drain_chunk_max, drain_pending.size() - start);
+          WaveReport wave =
+              RunWave(*runner_, *composer_, std::span(drain_pending).subspan(start, count),
+                      std::span(drain_segments).subspan(start, count), /*advance=*/false);
+          report.steps += wave.steps;
+          for (std::size_t c = 0; c < count; ++c) {
+            const std::size_t j = start + c;
+            const std::size_t i = drain_of[j];
+            Unit& u = units[i];
+            DraftRun& run = report.outcomes[i].drafts[u.run[d]];
+            WaveOutcome& ran = wave.outcomes[c];
+            if (ran.refusal) {
+              run.refusal = std::move(ran.refusal);
+              drafting[i] = false;
+              continue;
+            }
+            cursor_.at(At(work[i].slot, d)) = drain_ends[j];
+            if (drain_ends[j] > u.positions) u.caught_up[d] = true;
+          }
+        }
+      }
     }
     bool can_chain = !block && passes >= 2 && spec.device_tokens && !spec.features_dynamic &&
                      !policy_.confidence_early_stop && !DraftLogitsReadbackEnabled(*runner_) &&
@@ -2123,6 +2284,13 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         }
       }
     }
+    // Keep cascaded drafter cursors bounded to committed target positions so
+    // an early verify/sample refusal cannot leak uncommitted drain progress.
+    for (std::size_t i = 0; i < work.size(); ++i) {
+      if (units[i].live && cursor_.at(At(work[i].slot, d)) > units[i].positions) {
+        cursor_.at(At(work[i].slot, d)) = units[i].positions;
+      }
+    }
   }
 
   // The wave's admission: the policy may verify fewer of each unit's
@@ -2364,7 +2532,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   // waves (drafterless or hybrid history at C >= 3) so slots pad to one uniform
   // shape instead of creating mixed per-slot compositions.
   std::uint64_t wave_fill_width = 1U;
-  if (live_units > 1U && !target_history &&
+  if (live_units > 1U &&
       (drafters == 0 || (hybrid_any_history && live_units >= 3U && !mode_.row_invariant))) {
     std::uint64_t max_live_rows = 1U;
     for (std::size_t i = 0; i < work.size(); ++i) {
@@ -2433,8 +2601,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         (u.chained_count > 0 && count > u.drafted_count)
             ? static_cast<std::uint32_t>(count - u.drafted_count)
             : 0U;
-    if (work[i].fill_verify && work[i].greedy && drafters == 0 && live_units > 1 &&
-        !target_history) {
+    if (work[i].fill_verify && work[i].greedy && drafters == 0 && live_units > 1) {
       // Up to 8,192 past positions, pad every live slot to the wave's actual
       // power-of-two width (`wave_fill_width`, clamped to `mode_.verify_rows()`)
       // so the wave shares one uniform shape without inflating to 16 rows when
@@ -2461,7 +2628,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         while (rows.size() < fill) rows.push_back(rows.back());
         u.slot_padded = true;
       }
-    } else if (hybrid_any_history && work[i].greedy && !target_history && !mode_.row_invariant) {
+    } else if (hybrid_any_history && work[i].greedy && !mode_.row_invariant) {
       // At C >= 3, pad hybrid waves to the wave's single uniform power-of-two
       // width (`wave_fill_width`, clamped to `multi_slot_setup_verify_rows` and
       // each slot's remaining context) so C4 waves reuse prewarmed uniform CUDA
@@ -2476,7 +2643,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         u.slot_padded = true;
       }
     } else if (live_units == 1U && (u.history_used || u.chained_count > 0U) &&
-               !mode_.row_invariant && work[i].greedy && !target_history) {
+               !mode_.row_invariant && work[i].greedy) {
       // At C == 1, pad greedy history/chained verify up to the next canonical
       // power-of-two width ({4, 8, 16}) within context and verify_rows bounds
       // so C == 1 never emits non-canonical rows = 5..15.
@@ -2536,8 +2703,11 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                        // row-invariant so peers batch into one step (up to 32 rows).
                        .row_invariant = mode_.row_invariant && (rows.size() > 1 || live_units > 1),
                        .alone = mode_.row_invariant && !(rows.size() > 1 || live_units > 1)});
-    histories.push_back(target_history ? std::span<const std::int32_t>(u.history).first(
-                                             work[i].history.size() + count)
+    if (target_history) {
+      u.history.assign(work[i].history.begin(), work[i].history.end());
+      if (rows.size() > 1U) u.history.insert(u.history.end(), rows.begin() + 1, rows.end());
+    }
+    histories.push_back(target_history ? std::span<const std::int32_t>(u.history)
                                        : std::span<const std::int32_t>{});
     verified.push_back(std::move(rows));
     of.push_back(i);

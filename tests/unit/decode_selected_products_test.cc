@@ -1098,14 +1098,15 @@ TEST(DecodeSelectedProducts, Fp8GemmTakesTheGluAndTheResidual) {
     EXPECT_TRUE(fused(rows, false, false).empty());
     EXPECT_TRUE(fused(rows, true, true).empty());
   }
-  // Below kFp8GemmMinRows (<= 8, or row-invariant verify at <= 16), the
+  // Below the FP8 vector row cap (<= 4, or row-invariant verify at <= 16), the
   // zero-SMEM register vector_add epilogue fuses the residual; in the GEMM
-  // band below kFp8AddMinRows (16..256), the separate GLU, quantization, GEMM
+  // band below kFp8AddMinRows (8..256), the separate GLU, quantization, GEMM
   // and add stay; from kFp8AddMinRows (512) below kFp8FusedMinRows (1024),
   // fp8_gemm_add takes the residual adds while the GLU stays separate.
-  EXPECT_EQ(fused(8, true, false),
+  EXPECT_EQ(fused(4, true, false),
             (std::vector<std::string>{"mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split",
                                       "mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split"}));
+  EXPECT_TRUE(fused(8, true, false).empty());
   EXPECT_EQ(fused(16, true, true),
             (std::vector<std::string>{"mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split",
                                       "mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split"}));

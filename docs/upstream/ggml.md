@@ -1698,3 +1698,17 @@ already gets F32 compute, by upcasting the weights).
   `1 / (1 + 0.1 ln 128)` beside `yarn_log_multiplier` 0.
 - **Proposed action:** report both: the converter should write `temperature_scale`/`length`
   from `llama_4_scaling_beta`, and Mistral 4 should not take DeepSeek's mscale^2.
+
+## `flash_attn_ext_f16_process_tile` skips `__syncthreads()` before the next Stream-K tile (patch 0030; candidate)
+
+- **Status:** llmpalooza patches; ready to propose.
+- **Found:** 2026-12-11 (M3.10 Wave 4G), pin b13046.
+- **Problem:** At the end of the `k00` combine loop in `flash_attn_ext_f16_process_tile`
+  (`ggml/src/ggml-cuda/fattn-mma-f16.cuh`), the barrier is guarded by
+  `if (np > 1 || nbatch_combine != DKQ/2) { __syncthreads(); }`. Under multi-tile Stream-K when
+  `np == 1 && nbatch_combine == DKQ/2` (e.g. `D = 256, GQA = 6, ncols = 64`), skipping the barrier
+  allows fast warps to enter the next Stream-K tile and overwrite shared memory (`tile_Q`) before
+  slower warps finish combining and writing out the current tile, intermittently producing
+  non-finite logits (observed on `Clef-Q8_0`).
+- **Change:** patch 0030 replaces the conditional barrier with an unconditional `__syncthreads()`.
+- **Links:** `third_party/patches/ggml/0030-llmp-fattn-process-tile-sync.patch`, `RE-096`.

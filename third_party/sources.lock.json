@@ -231,9 +231,13 @@
         {
           "path": "patches/ggml/0029-llmp-mmq-add-glu-q8.patch",
           "sha256": "d7c21c61a46ab5e7534a78962caeea1dbf2c2c4daa31e7ae6b3d7e1f80f4bd5e"
+        },
+        {
+          "path": "patches/ggml/0030-llmp-fattn-process-tile-sync.patch",
+          "sha256": "33edb27b7c96cf8fbffda76eee866e4a92ce18ec1d4d84f25a2f6eaf56122025"
         }
       ],
-      "tree_sha256": "770b6767726b0873a302cb123f30083cdbf166aca66b7e5a3a3fa2aac4718930",
+      "tree_sha256": "6527f4b69bf230f42cbd8c775a91b4f7f7a3f9afac071be49d1c88e8bf691f1c",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

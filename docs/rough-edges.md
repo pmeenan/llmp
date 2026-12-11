@@ -28,6 +28,12 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-096: GGML `flash_attn_ext_f16_process_tile` omits `__syncthreads()` at combine loop exit, causing multi-tile Stream-K shared-memory WAR race  (2026-12-11, status: worked-around)
+
+- **Environment:** DGX Spark GB10 (`sm_121`) and NVIDIA GPUs running GGML b13046 (`fattn-mma-f16.cuh`) or llmpalooza's `src/kernels/ggml/fattn_mma_q16.cuh`.
+- **Observed:** `Clef-Q8_0` (`D = 256`, `GQA = 6`, `ncols = 64`) intermittently produced `non-finite logit` during multi-tile Stream-K flash attention. At the end of the `k00` combine loop in `flash_attn_ext_f16_process_tile`, `if (np > 1 || nbatch_combine != DKQ/2) { __syncthreads(); }` skips the barrier when `np == 1 && nbatch_combine == DKQ/2`, allowing fast warps to advance to the next Stream-K tile and overwrite shared memory (`tile_Q`) before slower warps finish reading it.
+- **Expected / fix:** Unconditional `__syncthreads()` at the end of the `k00` combine loop in both `third_party/patches/ggml/0030-llmp-fattn-process-tile-sync.patch` and `src/kernels/ggml/fattn_mma_q16.cuh`. Logged in [docs/upstream/ggml.md](upstream/ggml.md).
+
 ## RE-095: Workstation agent daemon cgroup caps memory at 32 GiB and parallel CUDA builds OOM-kill the daemon  (2026-12-10, status: worked-around)
 
 - **Environment:** x86-64 Ubuntu 26.04 workstation (61 GiB physical RAM, 0 swap), running agents under `antigravity-cli-daemon.service` (user systemd unit with a 32 GiB cgroup `MemoryMax`), plus `/tmp` mounted on a 31 GiB `tmpfs`.

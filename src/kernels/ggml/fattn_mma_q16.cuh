@@ -2420,9 +2420,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 }
             }
         }
-        if (np > 1 || nbatch_combine != DKQ/2) {
-            __syncthreads();
-        }
+        // Unconditional barrier before the next Stream-K tile reuses shared
+        // memory: when np == 1 && nbatch_combine == DKQ/2 (e.g. D=256, GQA=6,
+        // ncols=64), omitting __syncthreads() creates a cross-tile shared-memory
+        // WAR race where fast warps overwrite tile_Q before slow warps finish.
+        __syncthreads();
     }
 #else
     GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dstk_fixup,
