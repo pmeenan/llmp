@@ -782,6 +782,29 @@ TEST(DsparkUnifiedMappingTest, Inkling2GgufBothUnfoldedAndFoldedComposeCleanly) 
     ASSERT_NE(out_it, ds.heads.output->weights.end());
     EXPECT_EQ(out_it->tensor, "output.weight");
     EXPECT_EQ(out_it->stage, "target");
+    // Injected sliding-window ring cells must be rounded up to a multiple of
+    // 256 (>= window + 256) so CausalMaskFits accepts odd windows like 1025 -> 1536.
+    ASSERT_EQ(ds.layers.size(), 3U);
+    const auto find_param = [](const std::vector<sp::Param>& params, std::string_view name) {
+      return std::ranges::find(params, name, &sp::Param::name);
+    };
+    const auto emb_norm_it = find_param(ds.embedding->params, "fuse_normalized");
+    ASSERT_NE(emb_norm_it, ds.embedding->params.end());
+    EXPECT_EQ(std::get<bool>(emb_norm_it->value), folded);
+    for (std::size_t layer = 0; layer < ds.layers.size(); ++layer) {
+      const auto attn_it =
+          std::ranges::find(ds.layers[layer].components, "attention.dense", &sp::ComponentRef::kind);
+      ASSERT_NE(attn_it, ds.layers[layer].components.end());
+      const auto cells_it = find_param(attn_it->params, "cells");
+      ASSERT_NE(cells_it, attn_it->params.end());
+      const std::int64_t expected_cells = (layer == 1U) ? 0 : (folded ? 1536 : 1280);
+      EXPECT_EQ(std::get<std::int64_t>(cells_it->value), expected_cells)
+          << "folded=" << folded << " layer=" << layer;
+      EXPECT_EQ(std::get<std::int64_t>(cells_it->value) % 256, 0);
+      const auto ctx_norm_it = find_param(attn_it->params, "ctx_fuse_normalized");
+      ASSERT_NE(ctx_norm_it, attn_it->params.end());
+      EXPECT_EQ(std::get<bool>(ctx_norm_it->value), folded);
+    }
   }
 }
 

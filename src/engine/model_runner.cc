@@ -663,7 +663,9 @@ Status ModelRunner::Setup() {
   std::uint64_t c4_draft_plan_bytes = 0;
   std::optional<pl::StepShape> lane_probe_base;
   std::uint32_t max_target_rows = 0;
-  std::uint32_t measured_small_rows_mask = 0;
+  std::uint32_t measured_lane_rows_mask = 0;
+  std::uint32_t measured_lane_rows_mask_ri = 0;
+  bool any_row_invariant = false;
   for (const pl::StepShape& shape : config_.setup_shapes) {
     if (auto checked = CheckShape(shape); !checked) {
       return Error(std::format("a setup shape: {}", checked.error()));
@@ -680,15 +682,30 @@ Status ModelRunner::Setup() {
     lanes = std::max(lanes, measured->lanes);
     if (shape.stage == 0) {
       const std::uint64_t total_rows = shape.rows();
-      if (total_rows <= 31U) {
-        measured_small_rows_mask |= (std::uint32_t{1} << total_rows);
+      const bool lane_phase = shape.phase == pl::Phase::kDecode ||
+                              shape.phase == pl::Phase::kVerify ||
+                              shape.phase == pl::Phase::kDraft;
+      if (shape.row_invariant) any_row_invariant = true;
+      if (lane_phase && total_rows <= 31U) {
+        if (shape.row_invariant) {
+          measured_lane_rows_mask_ri |= (std::uint32_t{1} << total_rows);
+        } else {
+          measured_lane_rows_mask |= (std::uint32_t{1} << total_rows);
+        }
+      }
+      if (total_rows <= std::numeric_limits<std::uint32_t>::max()) {
+        max_target_rows = std::max(max_target_rows, static_cast<std::uint32_t>(total_rows));
       }
       if (shape.segments.size() == 1 && !shape.segments[0].hidden && !shape.segments[0].embeds &&
           !shape.segments[0].packed &&
-          (shape.phase == pl::Phase::kPrefill || shape.phase == pl::Phase::kVerify)) {
-        max_target_rows = std::max(max_target_rows, shape.segments[0].rows);
-        if (!lane_probe_base ||
-            (lane_probe_base->phase != pl::Phase::kPrefill && shape.phase == pl::Phase::kPrefill)) {
+          (shape.phase == pl::Phase::kVerify || shape.phase == pl::Phase::kDecode ||
+           shape.phase == pl::Phase::kPrefill)) {
+        const auto priority = [](pl::Phase ph) {
+          if (ph == pl::Phase::kVerify) return 3;
+          if (ph == pl::Phase::kDecode) return 2;
+          return 1;
+        };
+        if (!lane_probe_base || priority(shape.phase) > priority(lane_probe_base->phase)) {
           lane_probe_base = shape;
         }
       }
@@ -834,33 +851,79 @@ Status ModelRunner::Setup() {
   }
   // Lane scratch is non-monotonic in row count: small-batch lane-safe kernels
   // (e.g. MMVQ up to 8 rows on parallel MoE+dense branches) scale linearly with
-  // rows, whereas larger verify/prefill shapes (16+, chunk) switch to lane-0
-  // GEMM/MMQ kernels with zero lane scratch. When any setup shape uses lanes,
-  // probe the intermediate small-batch row counts so multi-row decode/verify
-  // and short prefill never exceed the immutable launch lane size (or scratch).
+  // rows, whereas larger decode/verify shapes (e.g. C=4 or rows=16) drop back
+  // to lane-0 GEMM/MMQ kernels or fail branch-overlap SM headroom with zero
+  // lane scratch. ComponentStepSource only tags concurrent lanes on kDecode /
+  // kVerify / kDraft (never kPrefill), so probe intermediate row counts on
+  // kVerify (falling back to multi-segment kDecode if kVerify is outside an
+  // explicit execution domain) before sizing activations_needed_ and lanes.
   if (config_.size_lanes && lanes != 0 && lane_probe_base.has_value() && max_target_rows > 1U) {
     const std::uint32_t target_ctx = slots_.context(0);
     const std::uint32_t target_max = std::min(max_target_rows, slots_.layout(0).max_rows);
-    for (const std::uint32_t r : {2U, 3U, 4U, 5U, 6U, 7U, 8U, 12U, 16U}) {
-      if (r > target_max || (r <= 31U && (measured_small_rows_mask & (std::uint32_t{1} << r)) != 0)) {
-        continue;
+    std::uint64_t max_tap_outputs = std::numeric_limits<std::uint64_t>::max();
+    for (std::size_t stage = 1; stage < slots_.stages(); ++stage) {
+      if (const auto* tap = model::FeatureTap(slots_.layout(stage)); tap != nullptr) {
+        max_tap_outputs = std::min(max_tap_outputs, tap->cells);
       }
-      pl::StepShape probe = *lane_probe_base;
-      probe.row_invariant = false;
-      pl::Segment& seg = probe.segments[0];
-      seg.rows = r;
-      seg.outputs = std::min(seg.outputs, r);
-      seg.past = target_ctx >= r ? std::min(seg.past, target_ctx - r) : 0U;
-      seg.read_cells = LoneRead(0, seg.past, r);
-      probe.read_align = slots_.read_align(0);
-      if (!CheckShape(probe)) continue;
+    }
+    const auto try_probe = [&](const pl::StepShape& probe) -> bool {
+      if (!CheckShape(probe)) return false;
       auto p = source_->Build(probe, AddressesFor(probe, true, activations));
-      if (!p) continue;
+      if (!p) return false;
       auto measured = ProgramEnvelope::Measure(**p);
-      if (!measured) continue;
+      if (!measured) return false;
       activations = std::max(activations, measured->scratch);
       pool = std::max(pool, measured->pool);
       lanes = std::max(lanes, measured->lanes);
+      return true;
+    };
+    const auto build_verify_probe = [&](std::uint32_t r, bool row_invariant) {
+      pl::StepShape probe = *lane_probe_base;
+      probe.phase = pl::Phase::kVerify;
+      probe.row_invariant = row_invariant;
+      pl::Segment& seg = probe.segments[0];
+      seg.rows = r;
+      seg.outputs = seg.want_head
+                        ? static_cast<std::uint32_t>(std::min<std::uint64_t>(r, max_tap_outputs))
+                        : 0U;
+      if (seg.outputs != r) seg.sampled = false;
+      seg.past = row_invariant ? 0U : (target_ctx >= r ? std::min(seg.past, target_ctx - r) : 0U);
+      seg.read_cells = LoneRead(0, seg.past, r);
+      probe.read_align = slots_.read_align(0);
+      return probe;
+    };
+    const auto build_decode_probe = [&](std::uint32_t r) {
+      pl::StepShape probe = *lane_probe_base;
+      probe.phase = pl::Phase::kDecode;
+      probe.row_invariant = false;
+      const pl::Segment base_seg = probe.segments[0];
+      probe.segments.clear();
+      probe.segments.reserve(r);
+      const std::uint32_t past = target_ctx >= 1U ? std::min(base_seg.past, target_ctx - 1U) : 0U;
+      const std::uint32_t read_cells = LoneRead(0, past, 1U);
+      for (std::uint32_t s = 0; s < r; ++s) {
+        pl::Segment seg = base_seg;
+        seg.slot = static_cast<std::uint8_t>(s);
+        seg.rows = 1U;
+        seg.outputs = seg.want_head ? 1U : 0U;
+        seg.past = past;
+        seg.read_cells = read_cells;
+        probe.segments.push_back(seg);
+      }
+      probe.read_align = slots_.read_align(0);
+      return probe;
+    };
+    for (const std::uint32_t r : {2U, 3U, 4U, 5U, 6U, 7U, 8U, 12U, 16U}) {
+      if (r > target_max) continue;
+      const std::uint32_t bit = std::uint32_t{1} << r;
+      if ((measured_lane_rows_mask & bit) == 0) {
+        if (!try_probe(build_verify_probe(r, /*row_invariant=*/false)) && r <= slots_.slots()) {
+          (void)try_probe(build_decode_probe(r));
+        }
+      }
+      if (any_row_invariant && (measured_lane_rows_mask_ri & bit) == 0) {
+        (void)try_probe(build_verify_probe(r, /*row_invariant=*/true));
+      }
     }
   }
   // A quarter's margin over the widest measured, as every family's.

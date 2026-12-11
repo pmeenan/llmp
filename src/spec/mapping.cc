@@ -376,6 +376,7 @@ class LoweredRule {
       case Transform::kProduct:
       case Transform::kQuotientRoot:
       case Transform::kPlus:
+      case Transform::kPlusRoundUp:
       case Transform::kLastOfTypeBefore:
       case Transform::kIndex:
       case Transform::kNot:
@@ -486,6 +487,12 @@ class LoweredRule {
         x = Unary(ExprKind::kAsInt, x);
         if (r.transform == Transform::kPlus)
           x = Binary(ExprKind::kAdd, x, Add({.literal = r.value.integer}));
+        if (r.transform == Transform::kPlusRoundUp) {
+          const Expr* step = Add({.literal = r.value.integer});
+          const Expr* sum = Binary(ExprKind::kAdd, x, step);
+          const Expr* biased = Binary(ExprKind::kAdd, sum, Add({.literal = r.value.integer - 1}));
+          x = Binary(ExprKind::kMultiply, Binary(ExprKind::kDivideFloor, biased, step), step);
+        }
         if (r.transform == Transform::kLastOfTypeBefore)
           x = Unary(
               ExprKind::kLastOfType,
@@ -3066,7 +3073,8 @@ Status ValidateMapping(const Mapping& m) {
         (r.type == ValueType::kInts && (r.key.empty() || r.per_layer)) ||
         static_cast<std::uint8_t>(r.transform) > static_cast<std::uint8_t>(Transform::kListSize) ||
         (r.transform != Transform::kNone && r.transform != Transform::kProduct &&
-         r.transform != Transform::kPlus && r.transform != Transform::kLastOfTypeBefore &&
+         r.transform != Transform::kPlus && r.transform != Transform::kPlusRoundUp &&
+         r.transform != Transform::kLastOfTypeBefore &&
          r.transform != Transform::kNot && r.transform != Transform::kListSize &&
          r.type != ValueType::kReal) ||
         (r.transform == Transform::kNot &&
@@ -3084,6 +3092,9 @@ Status ValidateMapping(const Mapping& m) {
         (r.transform == Transform::kPlus &&
          (r.type != ValueType::kInt || r.slot.empty() || r.key.empty() ||
           !r.numerator_key.empty() || r.per_layer)) ||
+        (r.transform == Transform::kPlusRoundUp &&
+         (r.type != ValueType::kInt || r.slot.empty() || r.key.empty() ||
+          !r.numerator_key.empty() || r.per_layer || r.value.integer <= 0)) ||
         (r.transform == Transform::kScale &&
          (r.type != ValueType::kReal || r.slot.empty() || r.key.empty() ||
           !r.numerator_key.empty() || !std::isfinite(r.value.real))) ||

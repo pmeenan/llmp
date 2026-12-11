@@ -595,7 +595,7 @@ constexpr ParamRule Dflash2Ring(std::string_view slot) {
           .param = "cells",
           .key = "attention.sliding_window",
           .type = ValueType::kInt,
-          .transform = Transform::kPlus,
+          .transform = Transform::kPlusRoundUp,
           .value = {.integer = kDflash2BlockCells}};
 }
 
@@ -1046,7 +1046,7 @@ constexpr ParamRule DsparkOptionalRing(std::string_view slot) {
           .param = "cells",
           .key = "attention.sliding_window",
           .type = ValueType::kInt,
-          .transform = Transform::kPlus,
+          .transform = Transform::kPlusRoundUp,
           .value = {.integer = kDflash2BlockCells},
           .optional = true};
 }
@@ -1491,7 +1491,7 @@ constexpr ParamRule InklingDsparkRing() {
           .layer_types = "l",
           .key = "attention.sliding_window",
           .type = ValueType::kInt,
-          .transform = Transform::kPlus,
+          .transform = Transform::kPlusRoundUp,
           .value = {.integer = kDflash2BlockCells}};
 }
 
@@ -1719,6 +1719,8 @@ constexpr std::array kInklingDsparkGgufParams = {
     Flag("embedding", "norm_weight", true),
     Flag("embedding", "mask_embed", true),
     Flag("embedding", "rnn_features", true),
+    FromTensor("embedding", "fuse_normalized", "blk.0.ctx_mix.weight"),
+    Flag("embedding", "fuse_normalized", false),
     Name("attention", "placement", "pre"),
     FromKey("attention", "eps", kEps, kReal),
     FromKey("attention", "heads", kHeads, kInt),
@@ -1740,6 +1742,8 @@ constexpr std::array kInklingDsparkGgufParams = {
     Int("attention", "cells", 0, "g"),
     Flag("attention", "ctx_proj", true),
     Int("attention", "ctx_taps", 4),
+    FromTensor("attention", "ctx_fuse_normalized", "blk.{layer}.ctx_mix.weight"),
+    Flag("attention", "ctx_fuse_normalized", false),
     Name("ffn", "placement", "pre"),
     FromKey("ffn", "eps", kEps, kReal),
     Name("ffn", "activation", "silu"),

@@ -233,9 +233,13 @@ enum class Transform : std::uint8_t {
   // divisor key (Muse Glimmer's query scale: qk_scale_factor / sqrt(head_dim)).
   kQuotientRoot,
   // An integer key's value plus the rule's `value.integer` (checked): a
-  // size the source states less a fixed part (a block drafter's ring: its
-  // window and a 256-cell step of block rows).
+  // size the source states less a fixed part.
   kPlus,
+  // An integer key's value plus the rule's positive `value.integer`, rounded
+  // up to a multiple of `value.integer` (a block drafter's injected ring:
+  // its window and a 256-cell step of block rows, aligned to CausalMask's
+  // 256-cell requirement).
+  kPlusRoundUp,
   // An integer key's value K: the last layer below `layers - K` of the
   // layer's own type (a KV-shared layer's source: Gemma 4's
   // num_kv_shared_layers, llama.cpp's n_layer_kv_from_start).

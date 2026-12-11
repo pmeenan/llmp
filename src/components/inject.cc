@@ -85,6 +85,14 @@ constexpr std::array kParams{
               .least = 0,
               .most = 1,
               .fallback = 0.0},
+    // When true, fuse_weight already holds post-softmax mixing probabilities
+    // (e.g. GGUF @8078d149 markov_ctx_mix.weight) rather than pre-softmax logits.
+    ParamSpec{.name = "fuse_normalized",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
     // GIDD log-SNR conditioning (PrismML Bonsai DSpark: LogSnrEmbed, 128-dim
     // sinusoidal features for anchor=max_log_snr and mask=min_log_snr mapped
     // through log_snr_fc1 (+bias) -> SiLU -> log_snr_fc2 (+bias) and added to
@@ -366,7 +374,10 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
     const ir::TensorId fuse = NormScale(b, f.Weight(kFuseWeight));
     const ir::TensorDesc fsd = Desc(b, fuse);
     const std::uint64_t n_taps = taps.size();
-    const ir::TensorId alpha = b.SoftMax(fuse, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
+    const ir::TensorId alpha =
+        in.params.Flag("fuse_normalized")
+            ? fuse
+            : b.SoftMax(fuse, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
     const ir::TensorDesc ad = Desc(b, alpha);
     const std::uint64_t last_row = fsd.ne(1) - 1;
     ir::TensorId mixed{};

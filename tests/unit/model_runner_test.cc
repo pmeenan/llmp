@@ -1290,6 +1290,7 @@ class NonMonotonicLaneSizingTest : public ModelRunnerTest {
   ts::FakeSourceOptions SourceOptions() override {
     auto options = ModelRunnerTest::SourceOptions();
     options.lane_bytes = [](const pl::StepShape& shape) -> std::uint64_t {
+      if (shape.phase == pl::Phase::kPrefill) return 0;
       const std::uint64_t r = shape.rows();
       return (r >= 1 && r <= 8) ? (kPerRow * r) : 0;
     };
@@ -1314,6 +1315,61 @@ TEST_F(NonMonotonicLaneSizingTest, CoversSmallBatchLaneScratchPeak) {
     auto step = runner_->PrepareStep(Shape(pl::Phase::kVerify, {Seg(0, 0, rows, rows)}));
     ASSERT_TRUE(step) << "rows=" << rows << ": " << step.error();
   }
+}
+
+// Regression test for MiniCPM5-15B-A2.5B-Q8_0 (plain & DSpark):
+// ComponentStepSource never tags concurrent lanes on kPrefill, and MoE+shared
+// branch overlap drops off at C=4 / rows>=4 (returning 1152 * rows for 1..3
+// rows on kDecode/kVerify, 0 on kPrefill and rows>=4). Without probing on a
+// lane-eligible phase, Setup only saw rows=1 (1152 -> lane_scratch_=1536) and
+// failed at runtime when C=2 needed 2304 or C=3/verify-3 needed 3456.
+class Minicpm5PlainLaneSizingTest : public ModelRunnerTest {
+ protected:
+  static constexpr std::uint64_t kPerRow = 1152;
+  std::vector<en::StageState> StateStages() const override {
+    const std::array<std::pair<std::uint32_t, md::StateContract>, 1> layers{
+        {{0, {.tensors = {{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 4096}}}}}};
+    return {{.name = "target", .layout = md::Layout(layers, kContext, 512).value()}};
+  }
+  std::vector<pl::StepShape> SetupShapes() override {
+    return {
+        Shape(pl::Phase::kPrefill, {Seg(0, 0, 32, 1)}),
+        Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)}),
+        Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1), Seg(1, 0, 1, 1), Seg(2, 0, 1, 1),
+                                   Seg(3, 0, 1, 1)}),
+    };
+  }
+  ts::FakeSourceOptions SourceOptions() override {
+    auto options = ModelRunnerTest::SourceOptions();
+    options.lane_bytes = [](const pl::StepShape& shape) -> std::uint64_t {
+      if (shape.phase == pl::Phase::kPrefill) return 0;
+      const std::uint64_t r = shape.rows();
+      return (r >= 1 && r <= 3) ? (kPerRow * r) : 0;
+    };
+    return options;
+  }
+  void Configure(en::RunnerConfig& config) override {
+    config.slots.slots = 4;
+    config.size_lanes =
+        [this](std::uint64_t per_lane) -> std::expected<std::uint64_t, std::string> {
+      sized_.push_back(per_lane);
+      return per_lane * 2;
+    };
+  }
+  std::vector<std::uint64_t> sized_;
+};
+TEST_F(Minicpm5PlainLaneSizingTest, CoversC2AndC3DecodeAndVerifyLaneScratch) {
+  ASSERT_EQ(sized_.size(), 1U);
+  const std::uint64_t peak = kPerRow * 3U;  // 3456
+  const std::uint64_t expected_lane = ((peak + (peak / 4)) + 255) / 256 * 256;
+  EXPECT_EQ(sized_.front(), expected_lane);
+  auto c2 = runner_->PrepareStep(Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1), Seg(1, 0, 1, 1)}));
+  ASSERT_TRUE(c2) << c2.error();
+  auto c3 = runner_->PrepareStep(
+      Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1), Seg(1, 0, 1, 1), Seg(2, 0, 1, 1)}));
+  ASSERT_TRUE(c3) << c3.error();
+  auto v3 = runner_->PrepareStep(Shape(pl::Phase::kVerify, {Seg(0, 0, 3, 3)}));
+  ASSERT_TRUE(v3) << v3.error();
 }
 class ExpansionCoverageTest : public ModelRunnerTest {
  protected:

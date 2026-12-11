@@ -364,6 +364,9 @@ constexpr auto kParams = WithCommon(std::array{
     // cache (Inkling 2 DSpark: k_ctx, v_ctx, k_norm_ctx, ctx_norm, ctx_fuse).
     Flag("ctx_proj"),
     OptionalInt("ctx_taps", 16),
+    // When true, ctx_fuse already holds post-softmax mixing probabilities
+    // (e.g. GGUF @8078d149 blk.{layer}.ctx_mix.weight) rather than logits.
+    Flag("ctx_fuse_normalized"),
     // Causal attention within a block drafter's own rows while still attending
     // its injected context KV ring (RadixArk Qwen4 DFlash2: is_causal=true).
     Flag("injected_causal"),
@@ -518,7 +521,7 @@ struct Dims {
   bool parallel = false, longrope = false, qkv_fused = false, layer_norm = false,
        video_rope = false, output_bias = false, separate_output_gate = false, padded_v = false;
   bool chunked_attention = false, attn_temp_tuning = false, hidden_norm = false, injected = false,
-       injected_causal = false, ctx_proj = false;
+       injected_causal = false, ctx_proj = false, ctx_fuse_normalized = false;
   // Inkling 2's extras (the dense kind's parameters q_scale to row_sinks).
   bool q_scale = false, kv_input_norms = false, normed = false, kv_streams = false,
        kv_conv_dynamic = false, kv_conv_residual = false, relative_bias = false, row_sinks = false;
@@ -637,6 +640,7 @@ Dims DimsOf(const Instance& in) {
           .injected = !borrowed && p.Name("cache") == "injected",
           .injected_causal = dense && !borrowed && p.Flag("injected_causal"),
           .ctx_proj = dense && !borrowed && p.Flag("ctx_proj"),
+          .ctx_fuse_normalized = dense && !borrowed && p.Flag("ctx_fuse_normalized"),
           .q_scale = dense && p.Flag("q_scale"),
           .kv_input_norms = dense && p.Flag("kv_input_norms"),
           .normed = p.Name("placement") == "normed",
@@ -2147,7 +2151,8 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
     if (fuse_row >= fsd.ne(1)) {
       return std::unexpected("ctx_fuse has fewer rows than layer index");
     }
-    const ir::TensorId alpha = b.SoftMax(fuse, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
+    const ir::TensorId alpha =
+        d.ctx_fuse_normalized ? fuse : b.SoftMax(fuse, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
     const ir::TensorDesc ad = Desc(b, alpha);
     const ir::TensorId taps_3d = b.Reshape(input, Shape({d.width, d.ctx_taps, injected}));
     const ir::TensorDesc t3d = Desc(b, taps_3d);
