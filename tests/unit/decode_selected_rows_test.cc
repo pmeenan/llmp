@@ -1837,7 +1837,7 @@ TEST(DecodeSelectedRows, DenseQ8F32VectorPreferenceUsesRealBackendAndMeasuredRan
     EXPECT_TRUE(std::ranges::contains(batched, vector));
     operands[0].ne[dimension] = operands[1].ne[dimension] = operands[2].ne[dimension] = 1;
   }
-  query.features = ex::kNone;
+  query.features = 0U;
   EXPECT_EQ(implementation.capability->priority_for(query), 3U);
   query.features = ex::kBf16Mma | ex::kInt8Mma;
   query.l2_cache_bytes = 6ULL << 20U;  // small-L2 (< 16 MiB): rows >= 2 hands off to VecQ
