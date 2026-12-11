@@ -500,6 +500,12 @@ Status Llm::Prewarm() {
                      en::ModelRunner::PrewarmItem::Capture::kFull);
       }
     }
+    if (const std::uint32_t ctx = runner_->slots().context(0);
+        ctx > 8192U && runner_->slots().read_buckets() != 0U) {
+      const std::uint32_t long_past = std::min<std::uint32_t>(8192U + 256U, ctx - 1U);
+      add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kFull, long_past);
+    }
     if (items.empty()) return {};
     const auto report = runner_->PrewarmHotPlans(items);
     if (!report) return Error(report.error());
@@ -522,7 +528,8 @@ Status Llm::Prewarm() {
   }
   const std::uint32_t hi = mode.drafters.empty() ? verify_rows_ : drafter_rows + 1U;
   const std::uint32_t lo = hi >= 3 ? hi - 1 : hi;
-  const auto add_canonical_history_verify = [&](std::uint32_t w, bool sampled) {
+  const auto add_canonical_history_verify = [&](std::uint32_t w, bool sampled,
+                                                std::uint32_t past = 1U) {
     const std::uint32_t w_cap =
         (w == 1U) ? verify_rows_
                   : ((w == 2U) ? std::min<std::uint32_t>(verify_rows_, 8U)
@@ -532,7 +539,7 @@ Status Llm::Prewarm() {
       if (mode.drafters.empty() && w >= 2U && rows < 4U && w_cap >= 4U) continue;
       const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
       add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled, invariant,
-                   en::ModelRunner::PrewarmItem::Capture::kFull);
+                   en::ModelRunner::PrewarmItem::Capture::kFull, past);
     }
   };
   const auto add_verify_uniform = [&](bool sampled) {
@@ -832,11 +839,17 @@ Status Llm::Prewarm() {
     add_verify_mixed(/*sampled=*/true);
   }
   // Long-context (8K) C=1 bucket when read_buckets is active so the first 8K
-  // decode request avoids cold lowering/capture.
-  if (runner_->slots().context(0) > 8192U && runner_->slots().read_buckets() != 0U) {
-    constexpr std::uint32_t kLongPast = 8192U;
+  // decode request avoids cold lowering/capture. Use past = 8192 + 256
+  // (clamped to context - verify_rows_) so both non-frozen (end = past + rows)
+  // and frozen (end = past) stages land in the exact read_cells bucket used by
+  // decode_8k (past in (8192, 8192 + 256]).
+  if (const std::uint32_t ctx = runner_->slots().context(0);
+      ctx > 8192U && runner_->slots().read_buckets() != 0U) {
+    const std::uint32_t margin = std::max<std::uint32_t>(verify_rows_, 1U);
+    const std::uint32_t long_past =
+        ctx > margin ? std::min<std::uint32_t>(8192U + 256U, ctx - margin) : 1U;
     add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
-                 en::ModelRunner::PrewarmItem::Capture::kFull, kLongPast);
+                 en::ModelRunner::PrewarmItem::Capture::kFull, long_past);
     for (const auto& draft : mode.drafters) {
       const bool block = draft.shape == en::DrafterSpec::Shape::kBlock;
       const bool greedy = draft.device_tokens && device_greedy_;
@@ -846,12 +859,38 @@ Status Llm::Prewarm() {
       const std::uint32_t base_rows = block ? draft.max_depth + (draft.anchor_row ? 1U : 0U) : 1U;
       const std::uint32_t base_outs = block ? draft.max_depth : 1U;
       add_composed(draft.stage, planner::Phase::kDraft, 1U, base_rows, base_outs, greedy, false,
-                   false, capture, kLongPast);
+                   false, capture, long_past);
+      if (capture == en::ModelRunner::PrewarmItem::Capture::kBody) {
+        add_composed(draft.stage, planner::Phase::kDraft, 1U, base_rows, base_outs, greedy, false,
+                     false, en::ModelRunner::PrewarmItem::Capture::kFull, long_past);
+      }
+      if (draft.catch_up && !block) {
+        for (std::uint32_t r = 2; r <= drafter_verify_rows_; ++r) {
+          add_composed(draft.stage, planner::Phase::kDraft, 1U, r, 1U, greedy, false, false,
+                       capture, long_past);
+        }
+      }
     }
-    for (const std::uint32_t rows : {hi, lo}) {
-      const bool invariant = mode.row_invariant && rows > 1U;
-      add_composed(0, planner::Phase::kVerify, 1U, rows, rows, device_greedy_, false, invariant,
-                   en::ModelRunner::PrewarmItem::Capture::kFull, kLongPast);
+    if (adaptive_verify) {
+      for (const std::uint32_t b : speculative_->verify_width().buckets()) {
+        const std::uint32_t rows = 1U + b;
+        const bool invariant = mode.row_invariant && rows > 1U;
+        add_composed(0, planner::Phase::kVerify, 1U, rows, rows, device_greedy_, false, invariant,
+                     en::ModelRunner::PrewarmItem::Capture::kFull, long_past);
+      }
+    } else if (!mode.drafters.empty()) {
+      for (const std::uint32_t rows : {hi, lo}) {
+        const bool invariant = mode.row_invariant && rows > 1U;
+        add_composed(0, planner::Phase::kVerify, 1U, rows, rows, device_greedy_, false, invariant,
+                     en::ModelRunner::PrewarmItem::Capture::kFull, long_past);
+      }
+      if (lo > 2U) {
+        add_composed(0, planner::Phase::kVerify, 1U, 2U, 2U, device_greedy_, false,
+                     mode.row_invariant, en::ModelRunner::PrewarmItem::Capture::kFull, long_past);
+      }
+    }
+    if (mode.history_depth != 0) {
+      add_canonical_history_verify(1U, /*sampled=*/false, long_past);
     }
   }
   if (items.empty()) return {};
@@ -2026,13 +2065,14 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
       std::ranges::all_of(work, [](const en::DecodeWork& w) {
         return w.certain.empty() && w.score.empty();
       });
-  const auto steady_mark = [this]() -> std::array<std::uint64_t, 3> {
+  const auto steady_mark = [this]() -> std::array<std::uint64_t, 4> {
     if (!runner_) return {};
     const en::GraphStats& g = runner_->graph_stats();
-    return {g.captured + g.refused, g.recordings, runner_->plans().size()};
+    return {g.captured + g.refused, g.recordings, runner_->plans().size(),
+            runner_->graphs() ? g.eager : 0U};
   };
   const auto plain_steady_before =
-      track_plain_bucket ? steady_mark() : std::array<std::uint64_t, 3>{};
+      track_plain_bucket ? steady_mark() : std::array<std::uint64_t, 4>{};
   const auto plain_started = track_plain_bucket ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
   const en::DecodeReport report = plain_->Step(work);
@@ -2290,13 +2330,14 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
   const bool track_verify_cost =
       (track_adaptive_verify || history_only_ || speculative_->mode().history_depth != 0U) &&
       !units.empty();
-  const auto steady_mark = [this]() -> std::array<std::uint64_t, 3> {
+  const auto steady_mark = [this]() -> std::array<std::uint64_t, 4> {
     if (!runner_) return {};
     const en::GraphStats& g = runner_->graph_stats();
-    return {g.captured + g.refused, g.recordings, runner_->plans().size()};
+    return {g.captured + g.refused, g.recordings, runner_->plans().size(),
+            runner_->graphs() ? g.eager : 0U};
   };
   const auto verify_steady_before =
-      track_verify_cost ? steady_mark() : std::array<std::uint64_t, 3>{};
+      track_verify_cost ? steady_mark() : std::array<std::uint64_t, 4>{};
   const auto verify_started = track_verify_cost ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
   const en::DecodeReport report = speculative_->Step(work);
@@ -2558,8 +2599,9 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
     // ones (WaveCostExploration::Timeable).
     const auto steady = [this] {
       const en::GraphStats& g = runner_->graph_stats();
-      return std::array<std::uint64_t, 3>{g.captured + g.refused, g.recordings,
-                                          runner_->plans().size()};
+      return std::array<std::uint64_t, 4>{g.captured + g.refused, g.recordings,
+                                          runner_->plans().size(),
+                                          runner_->graphs() ? g.eager : 0U};
     };
     const auto before = steady();
     // The plans this wave uses (Shaped): those used from here on.
@@ -3618,13 +3660,14 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
   const bool track_verify_cost =
       (track_adaptive_verify || history_only_ || speculative_->mode().history_depth != 0U) &&
       prompts.empty() && !spec_work.empty() && spec_indices.size() == generations.size();
-  const auto steady_mark = [this]() -> std::array<std::uint64_t, 3> {
+  const auto steady_mark = [this]() -> std::array<std::uint64_t, 4> {
     if (!runner_) return {};
     const en::GraphStats& g = runner_->graph_stats();
-    return {g.captured + g.refused, g.recordings, runner_->plans().size()};
+    return {g.captured + g.refused, g.recordings, runner_->plans().size(),
+            runner_->graphs() ? g.eager : 0U};
   };
   const auto verify_steady_before =
-      track_verify_cost ? steady_mark() : std::array<std::uint64_t, 3>{};
+      track_verify_cost ? steady_mark() : std::array<std::uint64_t, 4>{};
   const auto verify_started = track_verify_cost ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
   const en::DecodeReport report = speculative_->Step(spec_work, verify_runner);

@@ -1227,11 +1227,13 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     }
     const std::size_t min_preempt_match_own = has_block ? 8U : 6U;
     constexpr std::size_t kMinPreemptMatchCross = 8U;
-    // Cost-aware preemption gate when VerifyWidthSelector is calibrated for
-    // this wave's (width, context_band): history skips the drafter pass so its
+    // Cost-aware preemption gate when VerifyWidthSelector is active for this
+    // wave's (width, context_band): history skips the drafter pass so its
     // verify-only cost comes from VerifyBucketCosts (falling back to
-    // plain_ms + c1 * w_h when unobserved).
+    // VerifyWidthSelector's wave-width and context-band cost model even before
+    // OLS calibration completes).
     bool cost_calibrated = false;
+    bool has_cost_model = false;
     execution::VerifyWidthSelector::LinearCost preempt_cost{};
     std::uint32_t preempt_wave_c = wave_c;
     std::size_t preempt_band = wave_band;
@@ -1247,8 +1249,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         preempt_wave_c = active_drafter_units;
         preempt_band = execution::VerifyWidthSelector::ContextBand(max_past);
         preempt_cost = verify_width_.CostModel(preempt_wave_c, preempt_band);
-        cost_calibrated = preempt_cost.calibrated && preempt_cost.plain_calibrated &&
-                          preempt_cost.plain_ms > 0.0 && preempt_cost.c0 > 0.0;
+        has_cost_model = preempt_cost.plain_ms > 0.0 && preempt_cost.c0 > 0.0;
+        cost_calibrated = preempt_cost.calibrated && preempt_cost.plain_calibrated && has_cost_model;
       }
     }
     const std::uint32_t min_want = cost_calibrated ? 3U : effective_preempt_min;
@@ -1302,7 +1304,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         }
         const std::uint32_t slot = work[i].slot;
         const execution::AcceptanceProfile* prof = nullptr;
-        if (cost_calibrated && units[i].depth[0] > 0) {
+        if (has_cost_model && units[i].depth[0] > 0) {
           prof =
               policy_.profile ? policy_.profile(slot, 0) : &adaptive_.at(At(slot, 0)).profile();
           if (prof == nullptr) prof = &adaptive_.at(At(slot, 0)).profile();
@@ -1325,7 +1327,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
             }
           }
           const std::size_t min_avail =
-              ((has_block || drafter_max_rows >= 5U) && best_w > 3U) ? 7U : 3U;
+              cost_calibrated
+                  ? (((has_block || drafter_max_rows >= 5U) && best_w > 3U) ? 7U : 3U)
+                  : effective_preempt_min;
           if (avail < min_avail) {
             wave_preempted = false;
             break;
@@ -1957,27 +1961,33 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   // Post-Drafter Suffix Chaining ("confirmed-trajectory tail extension"):
   // when a neural drafter produced K tokens and verify budget remains, query
   // history using `[..., anchor, d_1, ..., d_K]` without mutating the index.
-  // Append bonus tokens only when `match_len >= max(6, K + 3)` and canonical
-  // snapping yields at least 2 bonus tokens, so the drafter genuinely confirmed
-  // entry into a historical span. For wide drafters (K >= 4) whose tail tokens
-  // may be noisy, if full-tail chaining fails (or has 0 remaining verify
-  // budget), probe ONE high-accuracy prefix K_pre = 3 (`match_len >= 8`) and
-  // splice only when it reaches the canonical 15-draft (16-row) bucket.
-  if (hybrid_history && !wave_preempted && policy_.history_propose_match) {
+  // Append bonus tokens only when `match_len >= max(8, K + 3)`, the selector
+  // did not already trim verify width below the drafter's max depth, the
+  // neural prefix has solid survival probability, and the argmax canonical
+  // bucket beats the unchained token rate under the wave/context cost model.
+  const bool selector_trimmed =
+      verify_width_sel.has_value() && drafters == 1 &&
+      verify_width_sel->width < mode_.drafters[0].max_depth;
+  if (hybrid_history && !wave_preempted && !selector_trimmed && policy_.history_propose_match) {
     double fb_plain = 0.0;
     double fb_c1 = 0.0;
     double t_drafter = 0.25 * verify_buckets_.EstimateMs(wave_c, wave_band, 0U);
     if (drafters == 1 && mode_.drafters[0].adaptive_verify) {
       const auto lc = verify_width_.CostModel(wave_c, wave_band);
-      if (lc.calibrated && lc.plain_calibrated && lc.plain_ms > 0.0 && lc.c0 > 0.0) {
+      if (lc.plain_ms > 0.0 && lc.c0 > 0.0) {
         fb_plain = lc.plain_ms;
         fb_c1 = lc.c1;
         t_drafter = std::max(0.0, lc.c0 - lc.plain_ms);
       }
     }
-    const auto chain_profitable = [&](std::uint32_t slot, std::size_t orig_k, std::size_t base_k,
-                                      std::size_t chain_take, std::size_t match_len,
-                                      execution::ProposalSource source) -> bool {
+    const auto chain_rate_gain = [&](std::uint32_t slot, std::size_t orig_k, std::size_t base_k,
+                                     std::size_t chain_take, std::size_t match_len,
+                                     execution::ProposalSource source) -> double {
+      if (mode_.adaptive_history && slot < history_profile_.size() &&
+          history_profile_[slot].Steps(source) >= 2U &&
+          history_profile_[slot].Conditional(source, 1U) < 0.50) {
+        return 0.0;
+      }
       const std::size_t k_base =
           execution::VerifyBucketCosts::BucketIndex(static_cast<std::uint32_t>(orig_k));
       const std::size_t k_chain = execution::VerifyBucketCosts::BucketIndex(
@@ -1986,7 +1996,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           t_drafter + verify_buckets_.EstimateMs(wave_c, wave_band, k_base, fb_plain, fb_c1);
       const double c_chain =
           t_drafter + verify_buckets_.EstimateMs(wave_c, wave_band, k_chain, fb_plain, fb_c1);
-      if (c_base <= 0.0 || c_chain <= 0.0) return false;
+      if (c_base <= 0.0 || c_chain <= 0.0) return 0.0;
       const execution::AcceptanceProfile* prof = nullptr;
       if (drafters == 1) {
         prof = policy_.profile ? policy_.profile(slot, 0) : &adaptive_.at(At(slot, 0)).profile();
@@ -2020,10 +2030,13 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         }
         surv = pk;
       }
+      if (surv < 0.40) return 0.0;
       const double e_hist_bonus =
           expected_history_tokens(slot, chain_take, match_len, source) - 1.0;
       const double e_total = e_prefix + (surv * e_hist_bonus);
-      return (e_total / c_chain) > 1.03 * (e_base / c_base);
+      const double base_rate = e_base / c_base;
+      const double chain_rate = e_total / c_chain;
+      return (chain_rate > 1.03 * base_rate) ? chain_rate : 0.0;
     };
     for (std::size_t i = 0; i < work.size(); ++i) {
       Unit& u = units[i];
@@ -2047,25 +2060,29 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         const std::uint32_t remaining = std::min<std::uint32_t>(
             verify_budget - static_cast<std::uint32_t>(u.proposed.size()), limit);
         if (remaining > 0U) {
-          const std::size_t min_chain_match_len = std::max<std::size_t>(6U, u.proposed.size() + 3U);
+          const std::size_t min_chain_base = wave_band >= 2U ? 8U : 6U;
+          const std::size_t min_chain_match_len =
+              std::max<std::size_t>(min_chain_base, u.proposed.size() + 3U);
           auto chained = policy_.history_propose_match(w.slot, w.history, u.proposed, remaining,
                                                        min_chain_match_len, min_chain_match_len);
           if (!chained.tokens.empty() && chained.match_len >= min_chain_match_len) {
             const std::size_t raw_take = std::min<std::size_t>(chained.tokens.size(), remaining);
             const std::size_t max_total = u.proposed.size() + raw_take;
-            // Pick the best profitable canonical bucket for the chained total.
+            // Pick the argmax profitable canonical bucket for the chained total.
             std::size_t best_take = 0U;
-            for (std::size_t k = execution::VerifyBucketCosts::kBuckets; k > 0U; --k) {
+            double best_rate = 0.0;
+            for (std::size_t k = 1U; k <= execution::VerifyBucketCosts::kBuckets; ++k) {
               const std::size_t cand_total =
                   std::min(max_total, std::size_t{execution::VerifyBucketCosts::kBucketDrafts[k - 1U]});
               const std::size_t snapped_total = SnapHistoryDrafts(cand_total);
               if (snapped_total <= u.proposed.size()) continue;
               const std::size_t cand_take = snapped_total - u.proposed.size();
               if (cand_take < 2U) continue;
-              if (chain_profitable(w.slot, u.proposed.size(), u.proposed.size(), cand_take,
-                                   chained.match_len, chained.source)) {
+              const double rate = chain_rate_gain(w.slot, u.proposed.size(), u.proposed.size(),
+                                                  cand_take, chained.match_len, chained.source);
+              if (rate > best_rate) {
+                best_rate = rate;
                 best_take = cand_take;
-                break;
               }
             }
             if (best_take >= 2U) {
@@ -2099,8 +2116,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                 std::min<std::size_t>(prefix_chained.tokens.size(), prefix_remaining);
             if (kPrefix + take >= kRollbackTargetTotal) {
               take = kRollbackTargetTotal - kPrefix;
-              if (chain_profitable(w.slot, orig_k, kPrefix, take, prefix_chained.match_len,
-                                   prefix_chained.source)) {
+              if (chain_rate_gain(w.slot, orig_k, kPrefix, take, prefix_chained.match_len,
+                                  prefix_chained.source) > 0.0) {
                 const std::size_t cut = orig_k - kPrefix;
                 u.proposed.resize(kPrefix);
                 if (any_history) u.history.resize(u.history.size() - cut);

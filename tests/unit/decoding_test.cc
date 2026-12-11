@@ -5849,4 +5849,70 @@ TEST_F(DenseVerifyDecodingTest4, DrafterlessC4MoECalibratesPlainBaselineAndDrops
   }
 }
 
+TEST_F(DecodingTest, HybridSuffixChainingRespectsLowSurvivalAndPicksArgmaxBucket) {
+  auto mtp = Mtp(3);
+  mtp.adaptive = false;
+  mtp.adaptive_ema = false;
+  mtp.adaptive_verify = true;
+
+  llmp::execution::AcceptanceProfile prof;
+  // Low neural acceptance: p1=0.5, p2=0.5, p3=0.5 -> surv = 0.125 (< 0.40).
+  for (int i = 0; i < 16; ++i) {
+    prof.Observe(llmp::execution::ProposalSource::kLearnedDrafter, 3U, (i % 2 == 0) ? 1U : 0U);
+  }
+
+  std::size_t returned_match_len = 8U;
+  auto policy = Policy();
+  policy.profile = [&](std::uint32_t, std::size_t) -> const llmp::execution::AcceptanceProfile* {
+    return &prof;
+  };
+  policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+                      std::span<const float>)
+      -> std::expected<std::vector<std::int32_t>, std::string> {
+    return std::vector<std::int32_t>(want, 17);
+  };
+  policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t, std::size_t) -> en::HistoryProposal {
+    if (drafted.empty()) return {};
+    return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(12U, want), 77),
+            .match_len = returned_match_len,
+            .source = llmp::execution::ProposalSource::kHistoryCopy};
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {mtp},
+                 .history_depth = 7,
+                 .adaptive_history = true},
+                std::move(policy));
+  const std::array<std::uint32_t, 1> prompts{32};
+  Prefill(prompts, &o);
+
+  // With low neural survival (or selector-trimmed width), suffix chaining must
+  // NOT inflate verify_rows from 4 -> 8.
+  const auto r_low = Unit(o, {0});
+  ASSERT_FALSE(r_low.outcomes[0].refusal) << r_low.outcomes[0].refusal->what;
+  EXPECT_EQ(r_low.outcomes[0].history_chained, 0U);
+  EXPECT_LE(r_low.outcomes[0].verified_rows, 4U);
+
+  // With high neural survival and a strong match, suffix chaining respects the
+  // calibrated verify cost: skips when 8-row verify is too expensive, and
+  // chains to 8 rows when 8-row verify beats the unchained token rate.
+  prof = llmp::execution::AcceptanceProfile{};
+  for (int i = 0; i < 40; ++i) {
+    prof.Observe(llmp::execution::ProposalSource::kLearnedDrafter, 3U, 3U);
+  }
+  o.ObserveVerifyCost(1U, 32U, 0U, 10.0);
+  o.ObserveVerifyCost(1U, 32U, 1U, 12.0);
+  o.ObserveVerifyCost(1U, 32U, 2U, 14.0);
+  o.ObserveVerifyCost(1U, 32U, 3U, 16.0);
+  o.ObserveVerifyOnlyCost(1U, 32U, 3U, 12.0);
+  o.ObserveVerifyOnlyCost(1U, 32U, 7U, 15.0);
+
+  const auto r_high = Unit(o, {0});
+  ASSERT_FALSE(r_high.outcomes[0].refusal) << r_high.outcomes[0].refusal->what;
+  EXPECT_EQ(r_high.outcomes[0].history_chained, 4U);
+  EXPECT_EQ(r_high.outcomes[0].verified_rows, 8U);
+}
+
 }  // namespace

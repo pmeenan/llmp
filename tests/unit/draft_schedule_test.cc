@@ -916,4 +916,26 @@ TEST(VerifyWidthSelectorTest, BlockDepth15CanonicalBucketsProbesPlainAtC4AndDrop
   EXPECT_EQ(sel.Choose(c4, 256U, 15U).width, 0U);
 }
 
+TEST(VerifyWidthSelectorTest, UnsteadyAndColdSpikeDoNotPoisonObserveCost) {
+  using llmp::execution::VerifyWidthSelector;
+
+  VerifyWidthSelector sel(3U, /*autoregressive=*/true);
+
+  // Unsteady observations (e.g. graph capture / eager run) must be ignored.
+  sel.ObserveCost(4U, 0U, 3U, 250.0, /*steady=*/false);
+  sel.ObserveCost(4U, 0U, 0U, 120.0, /*steady=*/false);
+  EXPECT_FALSE(sel.CostModel(4U, 0U).plain_calibrated);
+  EXPECT_FALSE(sel.CostModel(4U, 0U).calibrated);
+
+  // A cold first-sample spike (>2.5x slower than sample #2) is replaced when
+  // the steady second sample arrives instead of poisoning the mean.
+  sel.ObserveCost(4U, 0U, 3U, 95.0, /*steady=*/true);
+  sel.ObserveCost(4U, 0U, 3U, 30.0, /*steady=*/true);
+  sel.ObserveCost(4U, 0U, 0U, 18.0, /*steady=*/true);
+  const auto lc = sel.CostModel(4U, 0U);
+  EXPECT_TRUE(lc.plain_calibrated);
+  EXPECT_NEAR(lc.plain_ms, 18.0, 1e-6);
+  EXPECT_NEAR(lc.At(3U), 30.0, 1e-3);
+}
+
 }  // namespace

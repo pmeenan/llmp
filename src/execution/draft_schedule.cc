@@ -476,8 +476,9 @@ void VerifyWidthSelector::ObserveStep(std::span<const AcceptanceProfile* const> 
 }
 
 void VerifyWidthSelector::ObserveCost(std::uint32_t wave_width, std::size_t context_band,
-                                      std::uint32_t width, double duration_ms) noexcept {
-  if (width > kMaxDepth || context_band >= kContextBands || !std::isfinite(duration_ms) ||
+                                      std::uint32_t width, double duration_ms,
+                                      bool steady) noexcept {
+  if (!steady || width > kMaxDepth || context_band >= kContextBands || !std::isfinite(duration_ms) ||
       duration_ms <= 1e-6) {
     return;
   }
@@ -500,6 +501,12 @@ void VerifyWidthSelector::ObserveCost(std::uint32_t wave_width, std::size_t cont
   }
 
   WidthTiming& t = cell.timings[width];
+  // If sample #1 was a cold/unsteady spike (>2.5x slower than sample #2),
+  // replace it rather than averaging the spike into the steady mean.
+  if (t.count == 1U && duration_ms * 2.5 < t.mean_ms) {
+    t.mean_ms = duration_ms;
+    return;
+  }
   ++t.count;
   const double alpha = std::max(1.0 / static_cast<double>(t.count), 1.0 / 32.0);
   t.mean_ms = (t.count == 1U) ? duration_ms : (t.mean_ms + (alpha * (duration_ms - t.mean_ms)));

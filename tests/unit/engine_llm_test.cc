@@ -5422,4 +5422,74 @@ TEST_F(EngineLlmTest, VerifyBucketCostsPersistAcrossModelRestart) {
   EXPECT_NEAR(spec2->verify_buckets().EstimateMs(1U, 0U, 4U), 483.0, 1e-4);
 }
 
+TEST_F(EngineLlmTest, PrewarmLongContextCoversDecode8kReadBucketAndVerifyWidths) {
+  context_rows_ = 16384;
+  auto base_build = Build(/*drafters=*/true);
+  auto long_build =
+      [base = std::move(base_build)](
+          const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
+    auto parts = base(settings);
+    if (!parts) return parts;
+    parts->mode.drafters.resize(1);
+    parts->mode.drafters[0].max_depth = 3;
+    parts->mode.drafters[0].adaptive_verify = true;
+    parts->mode.history_depth = 15;
+    parts->mode.adaptive_history = true;
+    parts->config.max_verify_rows = 16;
+    parts->config.slots.read_buckets = 4;
+    for (auto& st : parts->config.slots.stages) {
+      st.layout.context = 16384;
+    }
+    parts->config.setup_shapes.clear();
+    parts->config.setup_shapes.push_back(
+        Wide(0, pl::Phase::kVerify, 16, 256, /*context=*/16384, /*slots=*/1));
+    return parts;
+  };
+  auto settings = Settings(/*speculate=*/true);
+  settings.context.value = 16384;
+  settings.max_slots.value = 1;
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 1, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, settings, roles_, 0, std::move(long_build));
+  ASSERT_TRUE(llm_->Setup());
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (256 * kExtent))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+
+  ASSERT_TRUE(llm_->Prewarm());
+
+  // decode_8k runs at past in (8192, 8192 + 256], which with align=256 and
+  // read_buckets=4 maps to read_cells == 10240 for both stage 0 and stage 1.
+  bool saw_decode_10k = false;
+  bool saw_draft_10k = false;
+  bool saw_draft_8k = false;
+  std::set<std::uint32_t> verify_10k_rows;
+  auto* runner = rt::LlmTestAccess::Runner(*llm_);
+  ASSERT_NE(runner, nullptr);
+  runner->plans().ForEach([&](const en::ModelRunner::Plans::Entry& entry) {
+    const pl::StepShape& s = entry.key.shape;
+    if (s.segments.size() != 1U) return;
+    const std::uint32_t rc = s.segments[0].read_cells;
+    if (s.stage == 0 && s.phase == pl::Phase::kDecode && rc == 10240U) saw_decode_10k = true;
+    if (s.stage == 1 && s.phase == pl::Phase::kDraft) {
+      if (rc == 10240U) saw_draft_10k = true;
+      if (rc == 8192U) saw_draft_8k = true;
+    }
+    if (s.stage == 0 && s.phase == pl::Phase::kVerify && rc == 10240U) {
+      verify_10k_rows.insert(s.segments[0].rows);
+    }
+  });
+  EXPECT_TRUE(saw_decode_10k);
+  EXPECT_TRUE(saw_draft_10k);
+  EXPECT_FALSE(saw_draft_8k);
+  for (const std::uint32_t r : {1U, 2U, 3U, 4U, 8U, 16U}) {
+    EXPECT_TRUE(verify_10k_rows.contains(r)) << "missing 10240-bucket kVerify rows=" << r;
+  }
+}
+
 }  // namespace

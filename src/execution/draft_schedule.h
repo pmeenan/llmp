@@ -183,7 +183,7 @@ class VerifyWidthSelector {
                    bool ceiling_clipped = false);
 
   void ObserveCost(std::uint32_t wave_width, std::size_t context_band, std::uint32_t width,
-                   double duration_ms) noexcept;
+                   double duration_ms, bool steady = true) noexcept;
 
   // Records a drafter-free verify-only step timing (e.g., uniform history-copy
   // preemption verifying `1 + history_drafts` rows without running a drafter).
