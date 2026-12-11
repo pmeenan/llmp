@@ -2486,9 +2486,11 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
     // verify) their own, in this service.
     WaveCostExploration& explore = sampled ? sampled_exploration_ : wave_exploration_;
     std::uint32_t at = UINT32_MAX;
+    std::uint32_t max_past = 0;
     std::uint64_t context = 0;
     for (const auto& unit : prepared) {
       at = std::min(at, unit.step.position);
+      max_past = std::max(max_past, unit.step.position);
       context += unit.step.position;
     }
     // The wave's requests (their sessions: a slot's branch is reused by
@@ -2511,8 +2513,19 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
           drafter_verify_rows_ <= 4 && selected == WaveMode::kSpeculative &&
           wave_mode_->seen(width, sampled) >= CalibrationSamples::kFewSamples &&
           wave_mode_->kept(width, sampled) >= 1.8;
-      if (history_only_ || at >= CalibrationSamples::kShortContext || wave_mode_->forced(width) ||
-          high_kept_shallow) {
+      const std::size_t verify_band = execution::VerifyWidthSelector::ContextBand(max_past);
+      const bool need_history_plain_baseline =
+          history_only_ && !wave_mode_->forced(width) && width >= 1U &&
+          width <= execution::AdaptiveWaveMode::kMaxWidth &&
+          verify_band < execution::VerifyBucketCosts::kContextBands &&
+          speculative_->verify_buckets().HasAnyObserved(width, verify_band) &&
+          !speculative_->verify_buckets().IsObserved(width, verify_band, 0U) &&
+          history_plain_probes_[width][verify_band] < 2U;
+      if (need_history_plain_baseline) {
+        mode = WaveMode::kPlain;
+        ++history_plain_probes_[width][verify_band];
+      } else if (history_only_ || at >= CalibrationSamples::kShortContext ||
+                 wave_mode_->forced(width) || high_kept_shallow) {
         mode = selected;
       } else {
         mode = sampled

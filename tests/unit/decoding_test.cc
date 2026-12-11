@@ -5754,4 +5754,99 @@ TEST_F(DenseVerifyDecodingTest4, BlockDrafterAdaptiveVerifyAllowsDepth15AndRejec
   EXPECT_FALSE(bad.has_value());
 }
 
+TEST_F(DenseVerifyDecodingTest4, DrafterlessC4MoECalibratesPlainBaselineAndDropsWeakMatches) {
+  // Reproduce C=4 drafterless MoE over-speculation: 4-row verify costs 2.5x
+  // plain (25 ms vs 10 ms) while weak history matches keep ~1.45 tokens.
+  // Without probing b=0, VerifyBucketCosts extrapolates plain downward by the
+  // dense 1.3x prior (19.23 ms) and stays stuck on 4-row verify forever.
+  std::size_t current_match_len = 4U;
+  std::uint32_t step_idx = 0U;
+  auto policy = Policy();
+  policy.history_propose_match = [&](std::uint32_t, std::span<const std::int32_t>,
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t, std::size_t) -> en::HistoryProposal {
+    if (!drafted.empty()) return {};
+    return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(3U, want), 77),
+            .match_len = current_match_len,
+            .source = llmp::execution::ProposalSource::kHistoryCopy};
+  };
+  policy.judge = [&](std::uint32_t slot, std::span<const std::int32_t> tokens,
+                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    if (tokens.size() <= 1U) {
+      return en::Verdict{.keep = 1U, .tokens = {11}};
+    }
+    if (current_match_len >= 12U) {
+      return en::Verdict{.keep = static_cast<std::uint32_t>(tokens.size()),
+                         .tokens = std::vector<std::int32_t>(tokens.size(), 77)};
+    }
+    // Weak match: average ~1.5 kept tokens across 4 slots (< 2.5x MoE verify cost).
+    const std::uint32_t keep = ((slot + step_idx) % 2U == 0U) ? 2U : 1U;
+    return en::Verdict{.keep = keep, .tokens = std::vector<std::int32_t>(keep, 11)};
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {},
+                 .history_depth = 15,
+                 .adaptive_history = true,
+                 .is_moe = true},
+                std::move(policy));
+  const std::array<std::uint32_t, 4> prompts{32, 32, 32, 32};
+  Prefill(prompts, &o);
+
+  auto run_wave = [&]() {
+    std::array<en::DecodeWork, 4> work;
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      work[s] = en::DecodeWork{
+          .slot = s, .history = history_[s], .left = 200, .greedy = true, .fill_verify = true};
+    }
+    const auto rep = o.Step(work);
+    std::uint32_t max_past = 0U;
+    std::uint32_t verified_rows = rep.outcomes[0].verified_rows;
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      EXPECT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
+      for (const std::int32_t tok : rep.outcomes[s].tokens) history_[s].push_back(tok);
+      max_past = std::max(max_past, static_cast<std::uint32_t>(history_[s].size()));
+    }
+    // Simulate MoE C=4 timing: plain (1 row) = 10 ms, 4-row verify = 25 ms (2.5x).
+    const double step_ms = verified_rows == 1U ? 10.0 : 25.0;
+    o.ObserveVerifyOnlyCost(4U, max_past, verified_rows - 1U, step_ms);
+    ++step_idx;
+    return rep;
+  };
+
+  // Step 1 (cold): runs 4-row verify and observes b=3 (25 ms), leaving b=0 unobserved.
+  const auto r1 = run_wave();
+  EXPECT_EQ(r1.outcomes[0].verified_rows, 4U);
+  EXPECT_EQ(r1.outcomes[0].proposed.size(), 3U);
+  EXPECT_FALSE(o.verify_buckets().IsObserved(4U, 0U, 0U));
+  EXPECT_TRUE(o.verify_buckets().IsObserved(4U, 0U, 2U));
+
+  // Step 2: b=3 is observed while b=0 is unobserved -> probes b=0 (plain, 10 ms).
+  const auto r2 = run_wave();
+  for (std::uint32_t s = 0; s < 4U; ++s) {
+    EXPECT_EQ(r2.outcomes[s].verified_rows, 1U) << "slot " << s;
+    EXPECT_TRUE(r2.outcomes[s].proposed.empty()) << "slot " << s;
+  }
+  EXPECT_TRUE(o.verify_buckets().IsObserved(4U, 0U, 0U));
+
+  // Steps 3..8: both b=0 (10 ms) and b=3 (25 ms) are calibrated -> weak matches
+  // stay on plain (1 row) instead of paying 2.5x MoE verify cost for ~1.45 kept.
+  for (int iter = 0; iter < 6; ++iter) {
+    const auto r = run_wave();
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      EXPECT_EQ(r.outcomes[s].verified_rows, 1U) << "iter " << iter << " slot " << s;
+      EXPECT_TRUE(r.outcomes[s].proposed.empty()) << "iter " << iter << " slot " << s;
+    }
+  }
+
+  // Strong code/edit match (match_len = 16 -> expected_kept > 2.55) automatically
+  // re-enables 4-row verify to capture the speedup.
+  current_match_len = 16U;
+  const auto r_strong = run_wave();
+  for (std::uint32_t s = 0; s < 4U; ++s) {
+    EXPECT_EQ(r_strong.outcomes[s].verified_rows, 4U) << "strong slot " << s;
+    EXPECT_EQ(r_strong.outcomes[s].proposed.size(), 3U) << "strong slot " << s;
+  }
+}
+
 }  // namespace

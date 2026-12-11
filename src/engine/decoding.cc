@@ -1168,21 +1168,32 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         }
       }
       std::size_t chosen_k = best_k;
-      // 1-step exploration of the next unobserved wider bucket when its
-      // optimistic throughput could beat best_k by > 3%.
-      for (std::size_t k_wide = best_k + 1U; k_wide <= max_eligible_k; ++k_wide) {
-        const std::uint32_t rows_w = execution::VerifyBucketCosts::kBucketRows[k_wide];
-        if (rows_w < drafterless_min_rows && drafterless_max_rows >= drafterless_min_rows) {
-          continue;
+      if (chosen_k > 0U && !verify_buckets_.IsObserved(wave_c, wave_band, 0U) &&
+          verify_buckets_.IsObserved(wave_c, wave_band, chosen_k) &&
+          verify_buckets_.ShouldProbe(wave_c, wave_band, 0U)) {
+        // Measure the b = 0 (plain 1-row) baseline before trusting a prior-
+        // extrapolated ratio for an observed b > 0 bucket: on MoE models at
+        // C >= 2, rows = 4 can cost ~2.5x plain while the unobserved downward
+        // prior assumes ~1.3x.
+        chosen_k = 0U;
+        verify_buckets_.RecordProbe(wave_c, wave_band, 0U, /*won=*/false);
+      } else {
+        // 1-step exploration of the next unobserved wider bucket when its
+        // optimistic throughput could beat best_k by > 3%.
+        for (std::size_t k_wide = best_k + 1U; k_wide <= max_eligible_k; ++k_wide) {
+          const std::uint32_t rows_w = execution::VerifyBucketCosts::kBucketRows[k_wide];
+          if (rows_w < drafterless_min_rows && drafterless_max_rows >= drafterless_min_rows) {
+            continue;
+          }
+          if (verify_buckets_.IsObserved(wave_c, wave_band, k_wide)) continue;
+          if (!verify_buckets_.ShouldProbe(wave_c, wave_band, k_wide)) break;
+          const double cost_wide = verify_buckets_.EstimateMs(wave_c, wave_band, k_wide);
+          if (cost_wide > 0.0 && (bucket_expected(k_wide, true) / cost_wide) > 1.03 * best_rate) {
+            chosen_k = k_wide;
+            verify_buckets_.RecordProbe(wave_c, wave_band, k_wide, /*won=*/false);
+          }
+          break;
         }
-        if (verify_buckets_.IsObserved(wave_c, wave_band, k_wide)) continue;
-        if (!verify_buckets_.ShouldProbe(wave_c, wave_band, k_wide)) break;
-        const double cost_wide = verify_buckets_.EstimateMs(wave_c, wave_band, k_wide);
-        if (cost_wide > 0.0 && (bucket_expected(k_wide, true) / cost_wide) > 1.03 * best_rate) {
-          chosen_k = k_wide;
-          verify_buckets_.RecordProbe(wave_c, wave_band, k_wide, /*won=*/false);
-        }
-        break;
       }
       verify_buckets_.TickStep(wave_c, wave_band);
       const std::size_t chosen_drafts = execution::VerifyBucketCosts::kBucketDrafts[chosen_k];

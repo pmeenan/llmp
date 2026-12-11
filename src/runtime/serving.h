@@ -2322,6 +2322,12 @@ class Llm : public Served {
   // seconds (what a probe's time is charged against).
   std::array<std::array<double, execution::AdaptiveWaveMode::kMaxWidth + 1>, 2>
       plain_wave_seconds_{};
+  // Bounded per-(width, context_band) plain-baseline probes for history_only_
+  // so VerifyBucketCosts measures bucket 0 on the prewarmed plain decode plan
+  // once a b > 0 verify bucket is observed.
+  std::array<std::array<std::uint8_t, execution::VerifyBucketCosts::kContextBands>,
+             execution::AdaptiveWaveMode::kMaxWidth + 1>
+      history_plain_probes_{};
   std::uint64_t complete_waves_ = 0;  // draft-verify waves whose every verify was full
   // An identity of the plans used since `mark` (engine::NextPlanUse; 1
   // when none): a wave's shape for the speed policy's probes
