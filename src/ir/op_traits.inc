@@ -618,12 +618,17 @@ LLMP_FUSED(kGatedResidualSplit, "gated_residual_split", sizeof(SplitModulatePara
 LLMP_FUSED(kGatedResidualModulateSplit, "gated_residual_modulate_split",
            sizeof(SplitModulateParams), 4, 6, InferFused, ValidateNone, kFixed, kWhole, true,
            DecomposeGatedResidualModulateSplit, kDecomposition, 0, -1, -1)
-// (c [Sk, H, T, B], b [Sk, H, T, B], x [Sv, H, T, B], g [1 or Sk, H, T, B],
-// dt [1, H, T, B], state [Sk, Sv, H, B]): Mamba2 SSD recurrence:
-// state = state · exp(g) + outer(b · dt, x), out = state^T · c: [Sv, H, T, B],
+// (c [Sk, H, T, B], b [Sk, H, T, B], x [Sv, H, T, B],
+//  g [1 or Sk, H, T, B] or a_head [1, H, 1, 1] when SsmScanParams::mul_a,
+//  dt [1, H, T, B], state [Sk, Sv, H, B]): Mamba2 SSD recurrence:
+// state = state · exp(gate) + outer(b · dt, x), out = state^T · c: [Sv, H, T, B],
 // and the updated state [Sk, Sv, H, B].
-LLMP_FUSED(kSsmScan, "ssm_scan", 0, 6, 6, InferGatedDeltaNet, ValidateNone, kFixed, kAttention,
-           true, DecomposeSsmScan, kDecomposition, 0, -1, -1)
+LLMP_FUSED(kSsmScan, "ssm_scan", sizeof(SsmScanParams), 6, 6, InferSsmScan, ValidateSsmScan,
+           kFixed, kAttention, true, DecomposeSsmScan, kDecomposition, 0, -1, -1)
+// (dt_raw [H, T, 1] (strided dim-1 allowed), dt_bias [H]): SsmDtParams:
+// clamp(softplus(dt_raw + dt_bias), dt_min, dt_max): [H, T, 1] F32.
+LLMP_FUSED(kSsmDt, "ssm_dt", sizeof(SsmDtParams), 2, 2, InferFused, ValidateSsmDt, kFixed,
+           kWhole, true, DecomposeSsmDt, kDecomposition, 0, -1, -1)
 // (y [D, T], z [D, T] (strided view allowed), norm_w [D]): SsmGateNormParams:
 // grouped or ungrouped rms_norm(y · silu(z), eps) · norm_w: [D, T] F32.
 LLMP_FUSED(kSsmGateNorm, "ssm_gate_norm", sizeof(SsmGateNormParams), 3, 3, InferFused,

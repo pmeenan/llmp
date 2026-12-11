@@ -16,6 +16,7 @@
 #include <expected>
 #include <string>
 
+#include "execution/registry.h"
 #include "kernels/decode/operand.h"
 
 namespace llmp::kernels::decode {
@@ -78,10 +79,10 @@ inline constexpr std::uint32_t kMaxVectorRows = 16;
 // won from 8 rows (6 failed once, on K 8192 N 5120 split; 7 unmeasured);
 // below (measured N 1024) only at 16. A device without a measurement keeps
 // kMaxVectorRows.
-inline constexpr std::uint64_t kNvfp4TilesWideOutputsSm121 = 5120;
-constexpr std::uint32_t Nvfp4VectorRows(std::uint32_t arch, std::uint64_t outputs) {
-  if (arch < 120) return kMaxVectorRows;
-  return outputs >= kNvfp4TilesWideOutputsSm121 ? 7U : 15U;
+inline constexpr std::uint64_t kNvfp4TilesWideOutputs = 2048;
+constexpr std::uint32_t Nvfp4VectorRows(std::uint32_t features, std::uint64_t outputs) {
+  if ((features & execution::kBlockScaledMma) == 0U) return kMaxVectorRows;
+  return outputs >= kNvfp4TilesWideOutputs ? 4U : 7U;
 }
 // The matrix templates' input rows: 65,535 tiles of 64 (CUDA's grid y).
 inline constexpr std::uint32_t kMaxMatrixRows = 65535U * 64U;

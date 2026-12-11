@@ -2073,9 +2073,14 @@ LLMP_GGML_RECIPE(kMlaKvPrepName, llmp::ir::Fused(llmp::ir::FusedKind::kMlaKvPrep
                  ([](LaunchContext& launch, Nodes n) { return RunMlaKvPrep(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.ssm.scan", llmp::ir::Fused(llmp::ir::FusedKind::kSsmScan),
-                 "SsmScan recurrence over [sk, sv] state per head", 1,
+                 "SsmScan recurrence over [sk, sv] state per head (optional fused dt * A)", 1,
                  ([](ConstNodes n) { return CheckSsmScan(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunSsmScan(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.ssm.dt", llmp::ir::Fused(llmp::ir::FusedKind::kSsmDt),
+                 "SsmDtKernel: fused Mamba2 clamp(softplus(dt_raw + dt_bias)) with PDL ordering", 1,
+                 ([](ConstNodes n) { return CheckSsmDt(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunSsmDt(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(
     "llmp.ssm.gate_norm", llmp::ir::Fused(llmp::ir::FusedKind::kSsmGateNorm),

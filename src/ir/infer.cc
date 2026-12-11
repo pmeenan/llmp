@@ -1500,6 +1500,39 @@ Out InferGatedDeltaNet(const Ctx& c) {
   return r;
 }
 
+Out InferSsmScan(const Ctx& c) {
+  for (std::size_t i = 0; i < 6; ++i) {
+    LLMP_TRY(FloatSrc(c, i));
+  }
+  const auto p = c.params<SsmScanParams>();
+  const TensorDesc& q = *c.src(0);
+  const TensorDesc& k = *c.src(1);
+  const TensorDesc& v = *c.src(2);
+  const TensorDesc& g = *c.src(3);
+  const TensorDesc& beta = *c.src(4);
+  const TensorDesc& state = *c.src(5);
+  const std::uint64_t sk = q.ne(0);
+  const std::uint64_t sv = v.ne(0);
+  const std::uint64_t h = v.ne(1);
+  const std::uint64_t t = v.ne(2);
+  const std::uint64_t b = v.ne(3);
+  const bool g_ok = p.mul_a ? (g.shape().ne == S(1, h, 1, 1).ne)
+                            : ((g.ne(0) == 1 || g.ne(0) == sk) && g.ne(1) == h && g.ne(2) == t &&
+                               g.ne(3) == b);
+  LLMP_TRY(Want(k.shape().ne == q.shape().ne && q.ne(2) == t && h % q.ne(1) == 0 &&
+                    b % q.ne(3) == 0 && g_ok && beta.shape().ne == S(1, h, t, b).ne &&
+                    state.shape().ne == S(sk, sv, h, b).ne,
+                c,
+                std::format("q {}, v {}, g {}, beta {}, state {}", Text(q.shape()), Text(v.shape()),
+                            Text(g.shape()), Text(beta.shape()), Text(state.shape()))));
+  Inferred r;
+  r.out[0] = Fresh(S(sv, h, t, b), Encoding::kF32);
+  r.out[1] = Fresh(S(sk, sv, h, b), Encoding::kF32);
+  r.nout = 2;
+  r.float_result = {true, true, false, false};
+  return r;
+}
+
 Out InferConv2d(const Ctx& c) {
   for (std::size_t i = 0; i < 3; ++i) {
     LLMP_TRY(FloatSrc(c, i));
@@ -2034,6 +2067,19 @@ Checked ValidateGdnConv(const Ctx& c) {
   const auto p = c.params<GdnConvParams>();
   if (!(p.eps > 0.0f) || !Finite(p.eps) || !Finite(p.scale)) {
     return Fail(GraphError::kParams, c, "positive finite eps and finite scale");
+  }
+  return {};
+}
+Checked ValidateSsmScan(const Ctx& c) {
+  LLMP_TRY(Bool(c, 0));
+  return Zero(c, 1, 3);
+}
+Checked ValidateSsmDt(const Ctx& c) {
+  LLMP_TRY(Bool(c, 8));
+  LLMP_TRY(Zero(c, 9, 3));
+  const auto p = c.params<SsmDtParams>();
+  if (p.has_clamp && (!Finite(p.dt_min) || !Finite(p.dt_max) || !(p.dt_min <= p.dt_max))) {
+    return Fail(GraphError::kParams, c, "finite dt_min <= dt_max when has_clamp");
   }
   return {};
 }

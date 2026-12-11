@@ -1698,10 +1698,11 @@ Outputs DecomposeOwnerBiasedAttention(D& d, const ParamBytes& params) {
   return One(joined);
 }
 
-Outputs DecomposeSsmScan(D& d, const ParamBytes& /*params*/) {
+Outputs DecomposeSsmScan(D& d, const ParamBytes& params) {
   if (!d.need(6, 6)) {
     return {};
   }
+  const auto p = Get<SsmScanParams>(params);
   Builder& b = d.b();
   const TensorDesc& q = d.t(d.s(0));
   const TensorDesc& v = d.t(d.s(2));
@@ -1735,7 +1736,8 @@ Outputs DecomposeSsmScan(D& d, const ParamBytes& /*params*/) {
   const TensorId q_all = spread_all(d.s(0));
   const TensorId k_all = spread_all(d.s(1));
   const TensorId kb_all = b.Mul(k_all, d.s(4));
-  const TensorId decay_all = b.Unary(d.s(3), UnaryFn::kExp);
+  const TensorId gate_all = p.mul_a ? b.Mul(d.s(4), d.s(3)) : d.s(3);
+  const TensorId decay_all = b.Unary(gate_all, UnaryFn::kExp);
   const TensorDesc& kbt = d.t(kb_all);
   TensorId state = d.s(5);
   std::vector<TensorId> outs;
@@ -1773,6 +1775,28 @@ Outputs Many(std::initializer_list<TensorId> ids) {
     o.ids.at(o.n++) = id;
   }
   return o;
+}
+
+Outputs DecomposeSsmDt(D& d, const ParamBytes& params) {
+  if (!d.need(2, 2)) {
+    return {};
+  }
+  const auto p = Get<SsmDtParams>(params);
+  const TensorDesc& raw = d.t(d.s(0));
+  const TensorDesc& bias = d.t(d.s(1));
+  if (!d.check(raw.format.encoding == format::Encoding::kF32 &&
+                   bias.format.encoding == format::Encoding::kF32 && raw.ne(0) > 0 &&
+                   raw.ne(1) > 0 && raw.ne(2) == 1 && raw.ne(3) == 1 &&
+                   bias.shape().ne == S(raw.ne(0)).ne,
+               GraphError::kShape, "F32 [H, T, 1] dt_raw and [H] dt_bias")) {
+    return {};
+  }
+  Builder& b = d.b();
+  TensorId dt = b.Unary(b.Add(d.s(0), d.s(1)), UnaryFn::kSoftplus);
+  if (p.has_clamp) {
+    dt = b.Clamp(dt, p.dt_min, p.dt_max);
+  }
+  return One(dt);
 }
 
 Outputs DecomposeSsmGateNorm(D& d, const ParamBytes& params) {
@@ -1872,9 +1896,10 @@ Outputs DecomposeSsmChunk(D& d, const ParamBytes& params) {
       sd.format.encoding == format::Encoding::kQ16_0) {
     state_in = b.Convert(state_in, format::Encoding::kF32);
   }
-  const Outputs ran = b.Fused(FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm),
-                                                              b.Cont(x_ssm), gate_t, dt_t,
-                                                              state_in});
+  const Outputs ran = b.Fused(
+      FusedKind::kSsmScan,
+      std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate_t, dt_t, state_in},
+      SsmScanParams{});
   if (!b.ok()) {
     return {};
   }
@@ -2002,8 +2027,10 @@ Outputs DecomposeSsmOwnersScan(D& d, const ParamBytes& params) {
       state = b.Convert(state, format::Encoding::kF32);
     }
     const Outputs ran = b.Fused(
-        FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm),
-                                        slice_gate(gate_root, o), slice_gate(dt_root, o), state});
+        FusedKind::kSsmScan,
+        std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), slice_gate(gate_root, o),
+                   slice_gate(dt_root, o), state},
+        SsmScanParams{});
     if (!b.ok()) {
       return {};
     }

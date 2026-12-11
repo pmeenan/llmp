@@ -354,6 +354,7 @@ inline constexpr std::string_view kQ16_0DecodeName = "llmp.q16_0.decode";
 inline constexpr std::string_view kQ16_0StoreName = "llmp.q16_0.store";
 inline constexpr std::string_view kMlaKvPrepName = "llmp.mla.kv_prep";
 inline constexpr std::string_view kSsmScanName = "llmp.ssm.scan";
+inline constexpr std::string_view kSsmDtName = "llmp.ssm.dt";
 inline constexpr std::string_view kSsmGateNormName = "llmp.ssm.gate_norm";
 inline constexpr std::string_view kSsmChunkName = "llmp.ssm.chunk";
 inline constexpr std::string_view kSsmOwnersConvName = "llmp.ssm.owners_conv";

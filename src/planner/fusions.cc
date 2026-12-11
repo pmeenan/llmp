@@ -8103,7 +8103,9 @@ std::optional<Match> SsmScanStateMatch(const MatchContext& c, NodeId anchor) {
   std::array<const ir::TensorDesc*, 6> src_descs{};
   for (std::size_t i = 0; i < 6; ++i) src_descs[i] = &c.tensor(srcs[i]);
   const std::array<const ir::TensorDesc*, 2> out_descs{&c.tensor(sn.out[0]), &c.tensor(sn.out[1])};
-  if (!c.view().HasCandidate(ir::Fused(FusedKind::kSsmScan), src_descs, out_descs, {})) {
+  const auto scan_params = sn.Params<ir::SsmScanParams>();
+  if (!c.view().HasCandidate(ir::Fused(FusedKind::kSsmScan), src_descs, out_descs,
+                             ir::ToBytes(scan_params))) {
     return std::nullopt;
   }
   const std::array<TensorId, 2> outs{sn.out[0], sn.out[1]};
@@ -8113,7 +8115,142 @@ std::optional<Match> SsmScanStateMatch(const MatchContext& c, NodeId anchor) {
     ContextOf(r, gr.node(anchor));
     std::array<TensorId, 6> mapped{};
     for (std::size_t i = 0; i < 6; ++i) mapped[i] = r.Map(srcs[i]);
-    const ir::Outputs ran = r.builder().Fused(FusedKind::kSsmScan, mapped);
+    const ir::Outputs ran = r.builder().Fused(FusedKind::kSsmScan, mapped, scan_params);
+    r.Set(gr.node(anchor).out[0], ran[0]);
+    r.Set(gr.node(anchor).out[1], ran[1]);
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit));
+}
+
+// Round 2: fuse Mamba2 Add(dt_raw, dt_bias) -> Softplus -> [Clamp] into
+// kSsmDt (runs after Round 1 SsmChunkMatch/SsmOwnersMatch).
+std::optional<Match> SsmDtMatch(const MatchContext& c, NodeId anchor) {
+  if (!anchor.valid() || c.taken(anchor)) return std::nullopt;
+  NodeId clamp{};
+  NodeId softplus{};
+  bool has_clamp = false;
+  float dt_min = 0.0f;
+  float dt_max = 0.0f;
+  if (Is(c, anchor, Op::kClamp)) {
+    clamp = anchor;
+    const auto cp = c.node(clamp).Params<ir::ClampParams>();
+    has_clamp = true;
+    dt_min = cp.min;
+    dt_max = cp.max;
+    const TensorId sp_t = c.node(clamp).src[0];
+    softplus = Made(c, sp_t);
+    if (!IsUnary(c, softplus, ir::UnaryFn::kSoftplus) || c.taken(softplus) ||
+        Only(c, sp_t) != clamp) {
+      return std::nullopt;
+    }
+  } else if (IsUnary(c, anchor, ir::UnaryFn::kSoftplus)) {
+    if (const auto only = Only(c, c.node(anchor).out[0]);
+        only && Is(c, *only, Op::kClamp) && !c.taken(*only)) {
+      return std::nullopt;
+    }
+    softplus = anchor;
+  } else {
+    return std::nullopt;
+  }
+  const TensorId add_t = c.node(softplus).src[0];
+  const NodeId add = Made(c, add_t);
+  if (!Is(c, add, Op::kAdd) || c.taken(add) || Only(c, add_t) != softplus) {
+    return std::nullopt;
+  }
+  const TensorId s0 = c.node(add).src[0];
+  const TensorId s1 = c.node(add).src[1];
+  const auto is_raw = [&](TensorId t) {
+    const ir::TensorDesc& td = c.tensor(t);
+    return td.format.encoding == Encoding::kF32 && td.ne(0) > 0 && td.ne(1) > 0 && td.ne(2) == 1 &&
+           td.ne(3) == 1 && td.nb[0] == 4 && td.nb[1] >= td.ne(0) * 4 && td.nb[1] % 4 == 0;
+  };
+  const auto is_bias = [&](TensorId t, std::uint64_t heads) {
+    const ir::TensorDesc& td = c.tensor(t);
+    return td.format.encoding == Encoding::kF32 && td.shape().ne == ir::ShapeOf({heads}).ne;
+  };
+  TensorId dt_raw{};
+  TensorId dt_bias{};
+  const bool fwd = is_raw(s0) && is_bias(s1, c.tensor(s0).ne(0));
+  const bool rev = is_raw(s1) && is_bias(s0, c.tensor(s1).ne(0));
+  if (fwd && (!rev || Weight(c, s1) || !Weight(c, s0))) {
+    dt_raw = s0;
+    dt_bias = s1;
+  } else if (rev) {
+    dt_raw = s1;
+    dt_bias = s0;
+  } else {
+    return std::nullopt;
+  }
+  const TensorId out = c.node(anchor).out[0];
+  const ir::SsmDtParams params{.dt_min = dt_min, .dt_max = dt_max, .has_clamp = has_clamp};
+  const std::array<const ir::TensorDesc*, 2> src_descs{&c.tensor(dt_raw), &c.tensor(dt_bias)};
+  const std::array<const ir::TensorDesc*, 1> out_descs{&c.tensor(out)};
+  if (!Has(c, ir::Fused(FusedKind::kSsmDt), src_descs, out_descs, ir::ToBytes(params))) {
+    return std::nullopt;
+  }
+  Building b(c);
+  const std::array<TensorId, 1> outs{out};
+  if (!b.Add({add, softplus}) || (clamp.valid() && !b.Add(clamp)) || !b.Closed(outs)) {
+    return std::nullopt;
+  }
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    ContextOf(r, gr.node(anchor));
+    const TensorId fused =
+        r.builder().Fused(FusedKind::kSsmDt, std::array{r.Map(dt_raw), r.Map(dt_bias)}, params)[0];
+    r.Set(gr.node(anchor).out[0], fused);
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit));
+}
+
+// Round 3: fold single-reader Mul(dt_heads, a_head) into kSsmScan (mul_a=true)
+// for verify/commit scans (tokens < 64) after Round 2 SsmScanStateMatch.
+std::optional<Match> SsmScanMulAMatch(const MatchContext& c, NodeId anchor) {
+  if (!anchor.valid() || c.node(anchor).key != ir::Fused(FusedKind::kSsmScan) || c.taken(anchor)) {
+    return std::nullopt;
+  }
+  const ir::Node& sn = c.node(anchor);
+  if (sn.nsrc != 6 || sn.nout != 2 || sn.Params<ir::SsmScanParams>().mul_a) return std::nullopt;
+  // Keep tokens >= 64 on precomputed gate so TryLaunchSsmScanChunked is not bypassed.
+  if (c.tensor(sn.src[0]).ne(2) >= 64) return std::nullopt;
+  const TensorId gate = sn.src[3];
+  const TensorId dt_heads = sn.src[4];
+  const NodeId mul = Made(c, gate);
+  if (!Is(c, mul, Op::kMul) || c.taken(mul) || Only(c, gate) != anchor) {
+    return std::nullopt;
+  }
+  TensorId a_r{};
+  if (c.node(mul).src[0] == dt_heads) {
+    a_r = c.node(mul).src[1];
+  } else if (c.node(mul).src[1] == dt_heads) {
+    a_r = c.node(mul).src[0];
+  } else {
+    return std::nullopt;
+  }
+  const std::uint64_t heads = c.tensor(sn.src[2]).ne(1);
+  const ir::TensorDesc& ad = c.tensor(a_r);
+  if (ad.format.encoding != Encoding::kF32 || ad.shape().ne != ir::ShapeOf({1, heads, 1, 1}).ne) {
+    return std::nullopt;
+  }
+  Building b(c);
+  if (!b.Add({mul, anchor})) return std::nullopt;
+  const ir::SsmScanParams params{.mul_a = true};
+  std::array<TensorId, 6> srcs{sn.src[0], sn.src[1], sn.src[2], a_r, dt_heads, sn.src[5]};
+  std::array<const ir::TensorDesc*, 6> src_descs{};
+  for (std::size_t i = 0; i < 6; ++i) src_descs[i] = &c.tensor(srcs[i]);
+  const std::array<const ir::TensorDesc*, 2> out_descs{&c.tensor(sn.out[0]), &c.tensor(sn.out[1])};
+  if (!c.view().HasCandidate(ir::Fused(FusedKind::kSsmScan), src_descs, out_descs,
+                             ir::ToBytes(params))) {
+    return std::nullopt;
+  }
+  const std::array<TensorId, 2> outs{sn.out[0], sn.out[1]};
+  if (!b.Closed(outs)) return std::nullopt;
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    ContextOf(r, gr.node(anchor));
+    std::array<TensorId, 6> mapped{};
+    for (std::size_t i = 0; i < 6; ++i) mapped[i] = r.Map(srcs[i]);
+    const ir::Outputs ran = r.builder().Fused(FusedKind::kSsmScan, mapped, params);
     r.Set(gr.node(anchor).out[0], ran[0]);
     r.Set(gr.node(anchor).out[1], ran[1]);
   };

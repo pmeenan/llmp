@@ -505,14 +505,17 @@ TEST(DecodeSelectedProducts, Nvfp4VectorKernelsKeepTheirMeasuredRowBands) {
                             .k = 5120,
                             .n = n,
                             .arch = arch,
+                            .features = ex::FeaturesForArch(arch),
                             .row_invariant = row_invariant};
       return at->capability->accepts(q);
     };
-    EXPECT_TRUE(accepts(5120, 7, 121, false)) << name;
-    EXPECT_FALSE(accepts(5120, 8, 121, false)) << name;
+    EXPECT_TRUE(accepts(5120, 4, 121, false)) << name;
+    EXPECT_FALSE(accepts(5120, 5, 121, false)) << name;
+    EXPECT_TRUE(accepts(2048, 4, 121, false)) << name;
+    EXPECT_FALSE(accepts(2048, 5, 121, false)) << name;
     EXPECT_TRUE(accepts(5120, 16, 121, true)) << name;
-    EXPECT_TRUE(accepts(1024, 15, 121, false)) << name;
-    EXPECT_FALSE(accepts(1024, 16, 121, false)) << name;
+    EXPECT_TRUE(accepts(1024, 7, 121, false)) << name;
+    EXPECT_FALSE(accepts(1024, 8, 121, false)) << name;
     // The tiles take the rows the vector kernels give up.
     const std::string tiles = layout == fmt::Layout::kSplit
                                   ? "llmp.decode.matrix.nvfp4.split"
@@ -535,7 +538,8 @@ TEST(DecodeSelectedProducts, Nvfp4VectorKernelsKeepTheirMeasuredRowBands) {
     EXPECT_TRUE(tiles_at->capability->accepts == nullptr || tiles_at->capability->accepts(q))
         << tiles;
   }
-  EXPECT_EQ(de::Nvfp4VectorRows(86, std::uint64_t{1} << 30U), de::kMaxVectorRows);
+  EXPECT_EQ(de::Nvfp4VectorRows(ex::FeaturesForArch(86), std::uint64_t{1} << 30U),
+            de::kMaxVectorRows);
 }
 
 // Q35PF/Q35-DQ: GGML NVFP4's dequant GEMM (re-gated on main's own spread, on) takes
@@ -704,8 +708,8 @@ TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
     const std::string vector = "llmp.decode.vector.nvfp4." + suffix;
     const std::string tiles = "llmp.decode.matrix.nvfp4." + suffix;
     for (const std::uint64_t n : {std::uint64_t{1024}, std::uint64_t{5120}}) {
-      const std::uint32_t band = de::Nvfp4VectorRows(121, n);
-      EXPECT_EQ(band, n == 5120 ? 7U : 15U);
+      const std::uint32_t band = de::Nvfp4VectorRows(ex::FeaturesForArch(121), n);
+      EXPECT_EQ(band, n == 5120 ? 4U : 7U);
       for (std::uint64_t rows = 1; rows <= 18; ++rows) {
         SCOPED_TRACE(std::format("{} N {} rows {}", suffix, n, rows));
         const Choice plain = chosen(layout, n, rows, false, false);

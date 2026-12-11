@@ -947,14 +947,14 @@ bool AcceptsVector(const execution::CapabilityQuery& q) {
   // kernels (each row the one-row step's arithmetic).
   if (!q.row_invariant && w != nullptr && Nvfp4DeclaredGemmTakes(q, *w)) return false;
   if (!q.row_invariant && w != nullptr && Fp8DeclaredGemmTakes(q, *w)) return false;
-  if (!q.row_invariant && w != nullptr && w->encoding == Encoding::kFp8Scaled && q.rows > 8) {
+  if (!q.row_invariant && w != nullptr && w->encoding == Encoding::kFp8Scaled && q.rows > 4) {
     return false;
   }
   if (!q.row_invariant && w != nullptr && w->encoding == Encoding::kQ8_0 && q.rows > 4) {
     return false;
   }
   return q.row_invariant || w == nullptr || w->encoding != Encoding::kNvfp4 ||
-         q.rows <= Nvfp4VectorRows(q.arch, w->ne[1]);
+         q.rows <= Nvfp4VectorRows(q.features, w->ne[1]);
 }
 bool AcceptsVectorQ8(const execution::CapabilityQuery& q) {
   if (!AcceptsVector(q)) return false;
@@ -1022,7 +1022,7 @@ bool AcceptsW4A8(const execution::CapabilityQuery& q) {
     if (w == nullptr || w->ne[0] == 0) return true;  // shape-only query
     // The declared GEMM keeps its band (int8 against it is unmeasured).
     return w->layout == Layout::kSplit && q.rows >= 3 &&
-           q.rows <= Nvfp4VectorRows(q.arch, w->ne[1]) && !Nvfp4DeclaredGemmTakes(q, *w);
+           q.rows <= Nvfp4VectorRows(q.features, w->ne[1]) && !Nvfp4DeclaredGemmTakes(q, *w);
   } else {
     if (!std::ranges::contains(options, execution::kDeclaredFp4Inputs)) return false;
     if (q.row_invariant && std::ranges::contains(options, execution::kDeclaredFp4Decode)) {

@@ -329,12 +329,16 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     eff_dt_max = 1.0e30F;
   }
   const bool has_dt_clamp = eff_dt_max > d.dt_min && eff_dt_max > 0.0F;
-  const auto emit_dt_gate = [&](ir::TensorId raw, std::uint64_t n_rows) {
+  const auto emit_dt = [&](ir::TensorId raw, std::uint64_t n_rows) {
     ir::TensorId dt_t = b.Unary(b.Add(raw, w(kDtBias)), ir::UnaryFn::kSoftplus);
     if (has_dt_clamp) {
       dt_t = b.Clamp(dt_t, d.dt_min, eff_dt_max);
     }
     const ir::TensorId dt_h = b.Reshape(dt_t, Shape({1, d.heads, n_rows, 1}));
+    return std::pair{dt_t, dt_h};
+  };
+  const auto emit_dt_gate = [&](ir::TensorId raw, std::uint64_t n_rows) {
+    const auto [dt_t, dt_h] = emit_dt(raw, n_rows);
     const ir::TensorId a_h = b.Reshape(w(kA), Shape({1, d.heads, 1, 1}));
     const ir::TensorId g = b.Mul(dt_h, a_h);
     return std::tuple{dt_t, dt_h, g};
@@ -342,16 +346,26 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
 
   // Single-segment graphs and all-single-row decode cohorts (matched by
   // SsmOwnersMatch) compute dt/gate once across all rows. Multi-segment
-  // joined_prefill computes dt/gate per segment from zero-copy dt_raw slices
-  // so SsmChunkMatch fuses dt+gate (fused_dt=true) on every prefill segment.
+  // verify cohorts share one dt computation across all rows (fused by
+  // SsmDtMatch) and emit per-segment gate = Mul(seg_dt_heads, a_h) (fused into
+  // each segment's kSsmScan by SsmScanMulAMatch). Multi-segment joined_prefill
+  // computes dt/gate per segment from zero-copy dt_raw slices so SsmChunkMatch
+  // fuses dt+gate (fused_dt=true) on every prefill segment.
   const bool all_single_row =
       std::ranges::all_of(segments, [](const auto& seg) { return seg.rows == 1; });
+  const bool all_verify =
+      verify || std::ranges::all_of(segments, [](const auto& seg) {
+        return seg.origin_phase == planner::Phase::kVerify;
+      });
   const bool shared_dt_gate = one || all_single_row;
+  const bool shared_dt_only = !shared_dt_gate && all_verify;
   ir::TensorId dt{};
   ir::TensorId dt_heads{};
   ir::TensorId gate{};
   if (shared_dt_gate) {
     std::tie(dt, dt_heads, gate) = emit_dt_gate(dt_raw, rows);
+  } else if (shared_dt_only) {
+    std::tie(dt, dt_heads) = emit_dt(dt_raw, rows);
   }
 
   std::vector<ir::TensorId> inputs(segments.size());
@@ -430,6 +444,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       seg_dt = rows_of(dt, s, 1);
       seg_dt_heads = rows_of(dt_heads, s, 2);
       seg_gate = rows_of(gate, s, 2);
+    } else if (shared_dt_only) {
+      seg_dt = rows_of(dt, s, 1);
+      seg_dt_heads = rows_of(dt_heads, s, 2);
+      const ir::TensorId a_h = b.Reshape(w(kA), Shape({1, d.heads, 1, 1}));
+      seg_gate = b.Mul(seg_dt_heads, a_h);
     } else {
       std::tie(seg_dt, seg_dt_heads, seg_gate) = emit_dt_gate(rows_of(dt_raw, s, 1), n);
     }
@@ -441,11 +460,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     }
 
     const ir::TensorId state = Widened(b, f.State(s, 1), d);
-    const ir::Outputs ran =
-        b.Fused(ir::FusedKind::kSsmScan,
-                std::array{seg_verify_one ? c_ssm : b.Cont(c_ssm),
-                           seg_verify_one ? b_ssm : b.Cont(b_ssm),
-                           seg_verify_one ? x_ssm : b.Cont(x_ssm), seg_gate, seg_dt_heads, state});
+    const ir::Outputs ran = b.Fused(
+        ir::FusedKind::kSsmScan,
+        std::array{seg_verify_one ? c_ssm : b.Cont(c_ssm), seg_verify_one ? b_ssm : b.Cont(b_ssm),
+                   seg_verify_one ? x_ssm : b.Cont(x_ssm), seg_gate, seg_dt_heads, state},
+        ir::SsmScanParams{});
     const bool tag_post_scan = one && f.stream_needed && !seg_verify;
     const std::uint8_t prev_branch = b.branch();
     if (!seg_verify) {
@@ -555,7 +574,8 @@ std::expected<void, std::string> Commit(Fragment& f) {
     const ir::TensorId state = Widened(b, f.State(s, 1), d);
     const ir::Outputs ran =
         b.Fused(ir::FusedKind::kSsmScan,
-                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt_heads, state});
+                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt_heads, state},
+                ir::SsmScanParams{});
     const ir::TensorId recurrent =
         b.Reshape(ran[1], Shape({d.state_size * d.head_dim * d.heads, 1}));
     b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());

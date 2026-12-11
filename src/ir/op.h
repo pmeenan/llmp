@@ -989,6 +989,18 @@ struct MlaKvPrepParams {
 // when kSsmOwnersScan carries its optional fused-dt A parameter at slot 5).
 inline constexpr std::uint32_t kSsmOwnersMax = 5;
 
+struct SsmScanParams {
+  bool mul_a = false;
+  std::array<std::uint8_t, 3> reserved{};
+};
+
+struct SsmDtParams {
+  float dt_min = 0.0f;
+  float dt_max = 0.0f;
+  bool has_clamp = false;
+  std::array<std::uint8_t, 3> reserved{};
+};
+
 struct SsmGateNormParams {
   float eps = 0.0f;
   std::uint32_t groups = 1;
@@ -1205,7 +1217,8 @@ static_assert(
     kIsParams<PadParams> && kIsParams<LstmParams> && kIsParams<InstanceNormAffineParams> &&
     kIsParams<BlockMixParams> && kIsParams<BiasedAttnParams> && kIsParams<WriteSlotsParams> &&
     kIsParams<L2ClipParams> && kIsParams<ShortConvParams> && kIsParams<DynamicConvParams> &&
-    kIsParams<SsmGateNormParams> && kIsParams<SsmChunkParams> && kIsParams<SsmOwnersConvParams> &&
+    kIsParams<SsmScanParams> && kIsParams<SsmDtParams> && kIsParams<SsmGateNormParams> &&
+    kIsParams<SsmChunkParams> && kIsParams<SsmOwnersConvParams> &&
     kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);
 static_assert(sizeof(DynamicConvParams) == 16);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
@@ -1213,7 +1226,8 @@ static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(GdnConvParams) == 16 && sizeof(GdnStepParams) == 4 &&
               sizeof(GdnOwnersConvParams) == 24 && sizeof(GdnOwnersStepParams) == 16 &&
               sizeof(GdnOwnersCommitHistParams) == 16 && sizeof(GdnOwnersCommitStepParams) == 24 &&
-              sizeof(GdnChunkParams) == 24 && sizeof(SsmGateNormParams) == 8 &&
+              sizeof(GdnChunkParams) == 24 && sizeof(SsmScanParams) == 4 &&
+              sizeof(SsmDtParams) == 12 && sizeof(SsmGateNormParams) == 8 &&
               sizeof(SsmChunkParams) == 32 && sizeof(SsmOwnersConvParams) == 8 &&
               sizeof(SsmOwnersScanParams) == 32 &&
               sizeof(BlockPoolParams) == 8 + sizeof(RopeParams) &&

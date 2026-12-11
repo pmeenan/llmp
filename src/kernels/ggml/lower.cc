@@ -8924,6 +8924,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kGatedResidualSplit:
     case FusedKind::kGatedResidualModulateSplit:
     case FusedKind::kSsmScan:
+    case FusedKind::kSsmDt:
     case FusedKind::kSsmGateNorm:
     case FusedKind::kSsmChunk:
     case FusedKind::kSsmOwnersConv:
@@ -10207,7 +10208,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       return {};
     }
     case FusedKind::kSsmScan: {
-      ggml_tensor* result = SsmScan(c_, src(0), src(1), src(2), src(3), src(4), src(5));
+      const auto p = n.Params<ir::SsmScanParams>();
+      ggml_tensor* result = SsmScan(c_, src(0), src(1), src(2), src(3), src(4), src(5), p.mul_a);
       Node(result, id);
       const ir::TensorDesc& v = desc(2);
       const auto sv = static_cast<std::int64_t>(v.ne(0));
@@ -10231,6 +10233,13 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       made_.at(n.out[0].v) = attn;
       made_.at(n.out[1].v) = state;
       placed_root_[n.out[0].v] = result;
+      return {};
+    }
+    case FusedKind::kSsmDt: {
+      const auto p = n.Params<ir::SsmDtParams>();
+      ggml_tensor* t = SsmDt(c_, src(0), src(1), p.has_clamp, p.dt_min, p.dt_max);
+      Node(t, id);
+      set(0, t);
       return {};
     }
     case FusedKind::kSsmGateNorm: {
@@ -12072,6 +12081,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kSsmScan:
             valid = CheckSsmScan(node);
             break;
+          case LlmpOp::kSsmDt:
+            valid = CheckSsmDt(node);
+            break;
           case LlmpOp::kSsmGateNorm:
             valid = CheckSsmGateNorm(node);
             break;
@@ -12232,7 +12244,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kLayerNormModulateSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualModulateSplit) ||
-          n.key == ir::Fused(FusedKind::kSsmScan) || n.key == ir::Fused(FusedKind::kSsmGateNorm) ||
+          n.key == ir::Fused(FusedKind::kSsmScan) || n.key == ir::Fused(FusedKind::kSsmDt) ||
+          n.key == ir::Fused(FusedKind::kSsmGateNorm) ||
           n.key == ir::Fused(FusedKind::kSsmChunk) || n.key == ir::Fused(FusedKind::kLstm) ||
           n.key == ir::Fused(FusedKind::kInstanceNormAffine) ||
           n.key == ir::Fused(FusedKind::kSnakeAlpha) || n.key == ir::Fused(FusedKind::kSnakeBeta) ||

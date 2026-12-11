@@ -463,7 +463,7 @@ void RunScanGpuCase(std::uint64_t sk, std::uint64_t sv, std::uint64_t qk_heads, 
   ir::Outputs scan_out{};
   if (ssd) {
     const std::array<ir::TensorId, 6> srcs{q_id, k_id, v_id, g_id, beta_id, state_id};
-    scan_out = b.Fused(ir::FusedKind::kSsmScan, srcs);
+    scan_out = b.Fused(ir::FusedKind::kSsmScan, srcs, ir::SsmScanParams{});
   } else {
     scan_out = b.GatedDeltaNet(q_id, k_id, v_id, g_id, beta_id, state_id);
   }

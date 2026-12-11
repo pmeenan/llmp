@@ -1521,7 +1521,7 @@ TEST(M35KernelInternalConsistencyTest, Operation3AttentionMamba2) {
   const ir::TensorId dt_id = b.Input(f32({1, kMultiHeads, kMultiRows}));
   const ir::TensorId st_id = b.Input(f32({kMultiSk, kMultiSv, kMultiHeads}));
   const std::array<ir::TensorId, 6> srcs{q_id, k_id, v_id, g_id, dt_id, st_id};
-  const ir::Outputs out = b.Fused(ir::FusedKind::kSsmScan, srcs);
+  const ir::Outputs out = b.Fused(ir::FusedKind::kSsmScan, srcs, ir::SsmScanParams{});
   b.Output(out[0]);
   b.Output(out[1]);
   auto graph = std::move(b).Finish();

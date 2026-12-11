@@ -200,6 +200,7 @@ enum class LlmpOp : std::uint8_t {
   kConv1x1,
   kConv2dStrided,
   kSsmScan,
+  kSsmDt,
   kGatedDeltaNetRect,
   kConv1dDirect,
   kConvTranspose1d,
@@ -1449,9 +1450,13 @@ std::expected<void, KernelFailure> RunRmsNormMulMoeQuantize(LaunchContext& launc
 inline constexpr std::string_view kRmsNormMulMoeQuantizeName = "llmp.rms_norm_mul_moe_quantize";
 
 ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
-                     ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state);
+                     ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state, bool mul_a = false);
 std::expected<void, KernelFailure> CheckSsmScan(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunSsmScan(LaunchContext& launch, ggml_tensor* node);
+ggml_tensor* SsmDt(ggml_context* context, ggml_tensor* dt_raw, ggml_tensor* dt_bias,
+                   bool has_clamp = false, float dt_min = 0.0f, float dt_max = 0.0f);
+std::expected<void, KernelFailure> CheckSsmDt(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunSsmDt(LaunchContext& launch, ggml_tensor* node);
 // Chunked Tensor Core Mamba2 SSD scan launcher (ssm_chunked.cu): returns true
 // when the shape is eligible (tokens >= 64, sk == 128, sv % 64 == 0,
 // g_channels == 1) and the chunked kernel was launched.

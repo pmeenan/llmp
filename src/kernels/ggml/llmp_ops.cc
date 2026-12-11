@@ -198,6 +198,7 @@ constinit std::array kTagDsv4LidTopK = std::to_array("llmp.mqa.lid_topk");
 constinit std::array kTagCausalMask = std::to_array("llmp.causal.mask");
 constinit std::array kTagFlashAttnOwners = std::to_array("llmp.flash_attn.owner_roots");
 constinit std::array kTagSsmScan = std::to_array("llmp.ssm.scan");
+constinit std::array kTagSsmDt = std::to_array("llmp.ssm.dt");
 constinit std::array kTagSsmGateNorm = std::to_array("llmp.ssm.gate_norm");
 constinit std::array kTagSsmChunk = std::to_array("llmp.ssm.chunk");
 constinit std::array kTagSsmOwnersConv = std::to_array("llmp.ssm.owners_conv");
@@ -347,6 +348,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagDsv4OutA.data(), LlmpOp::kDsv4OutA},
       {kTagGdnStep.data(), LlmpOp::kGdnStep},
       {kTagSsmScan.data(), LlmpOp::kSsmScan},
+      {kTagSsmDt.data(), LlmpOp::kSsmDt},
       {kTagSsmGateNorm.data(), LlmpOp::kSsmGateNorm},
       {kTagSsmChunk.data(), LlmpOp::kSsmChunk},
       {kTagSsmOwnersConv.data(), LlmpOp::kSsmOwnersConv},
@@ -1148,15 +1150,27 @@ ggml_tensor* GdnOwnersCommitStep(ggml_context* context, ggml_tensor* positions,
 }
 
 ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
-                     ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state) {
+                     ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state, bool mul_a) {
   const std::int64_t sk = q->ne[0];
   const std::int64_t sv = v->ne[0];
   const std::int64_t hv = v->ne[1];
   const std::int64_t nt = v->ne[2];
   const std::int64_t b = v->ne[3];
   const std::int64_t total = (sv * hv * nt * b) + (sk * sv * hv * b);
-  return Custom(context, GGML_TYPE_F32, {total, 1, 1, 1}, {q, k, v, g, beta, state},
-                kTagSsmScan.data());
+  return WithInts(Custom(context, GGML_TYPE_F32, {total, 1, 1, 1}, {q, k, v, g, beta, state},
+                         kTagSsmScan.data()),
+                  {mul_a ? 1 : 0});
+}
+
+ggml_tensor* SsmDt(ggml_context* context, ggml_tensor* dt_raw, ggml_tensor* dt_bias,
+                   bool has_clamp, float dt_min, float dt_max) {
+  ggml_tensor* node =
+      WithInts(Custom(context, GGML_TYPE_F32, {dt_raw->ne[0], dt_raw->ne[1], 1, 1},
+                      {dt_raw, dt_bias}, kTagSsmDt.data()),
+               {has_clamp ? 1 : 0});
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 4, &dt_min, sizeof(dt_min));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 8, &dt_max, sizeof(dt_max));
+  return node;
 }
 
 ggml_tensor* SsmGateNorm(ggml_context* context, ggml_tensor* y, ggml_tensor* z, ggml_tensor* w,
@@ -4412,9 +4426,13 @@ std::expected<void, KernelFailure> CheckScanNode(const ggml_tensor* node, LlmpOp
   }
   const std::int64_t expected_state_ne0 =
       state->type == GGML_TYPE_I16 ? kQ16_0BlockI16 : sk;
+  const bool mul_a = op == LlmpOp::kSsmScan && LlmpOpInt(node, 0) != 0;
+  const bool g_shape_ok = mul_a ? (g->ne[0] == 1 && g->ne[1] == heads && g->ne[2] == 1 &&
+                                   g->ne[3] == 1)
+                                : ((g->ne[0] == 1 || g->ne[0] == sk) && g->ne[1] == heads &&
+                                   g->ne[2] == tokens && g->ne[3] == b);
   if (!ggml_are_same_shape(q, k) || q->ne[2] != tokens || q->ne[1] <= 0 || heads % q->ne[1] != 0 ||
-      (g->ne[0] != 1 && g->ne[0] != sk) || g->ne[1] != heads || g->ne[2] != tokens ||
-      g->ne[3] != b || beta->ne[0] != 1 || beta->ne[1] != heads || beta->ne[2] != tokens ||
+      !g_shape_ok || beta->ne[0] != 1 || beta->ne[1] != heads || beta->ne[2] != tokens ||
       beta->ne[3] != b || state->ne[0] != expected_state_ne0 || state->ne[1] != sv ||
       state->ne[2] != heads || state->ne[3] != b) {
     return Rejected(std::string(name) + " shape mismatch");
@@ -4449,6 +4467,50 @@ std::expected<void, KernelFailure> CheckScanNode(const ggml_tensor* node, LlmpOp
 
 std::expected<void, KernelFailure> CheckSsmScan(const ggml_tensor* node) {
   return CheckScanNode(node, LlmpOp::kSsmScan, "llmp.ssm.scan", /*allow_packed_state=*/true);
+}
+
+std::expected<void, KernelFailure> CheckSsmDt(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kSsmDt, 2); !checked) {
+    return checked;
+  }
+  const ggml_tensor* dt_raw = node->src[0];
+  const ggml_tensor* dt_bias = node->src[1];
+  const std::int32_t has_clamp = LlmpOpInt(node, 0);
+  float dt_min = 0.0f;
+  float dt_max = 0.0f;
+  std::memcpy(&dt_min, reinterpret_cast<const char*>(node->op_params) + kEpsOffset + 4,
+              sizeof(dt_min));
+  std::memcpy(&dt_max, reinterpret_cast<const char*>(node->op_params) + kEpsOffset + 8,
+              sizeof(dt_max));
+  if (!IsF32(node) || !IsF32(dt_raw) || !IsF32(dt_bias) || !Packed(node) || !Packed(dt_bias)) {
+    return Rejected("llmp.ssm.dt requires F32 dt_raw, packed F32 dt_bias and dst");
+  }
+  if ((has_clamp != 0 && has_clamp != 1) ||
+      (has_clamp != 0 && (!std::isfinite(dt_min) || !std::isfinite(dt_max) || !(dt_min <= dt_max)))) {
+    return Rejected("llmp.ssm.dt invalid clamp parameters");
+  }
+  const std::int64_t heads = dt_raw->ne[0];
+  const std::int64_t rows = dt_raw->ne[1];
+  if (heads <= 0 || rows <= 0 || std::cmp_greater(heads, kInt32Max) ||
+      std::cmp_greater(rows, kInt32Max) || dt_raw->ne[2] != 1 || dt_raw->ne[3] != 1 ||
+      dt_bias->ne[0] != heads || dt_bias->ne[1] != 1 || dt_bias->ne[2] != 1 ||
+      dt_bias->ne[3] != 1 || node->ne[0] != heads || node->ne[1] != rows || node->ne[2] != 1 ||
+      node->ne[3] != 1) {
+    return Rejected("llmp.ssm.dt shape mismatch");
+  }
+  if (dt_raw->nb[0] != sizeof(float) || dt_raw->nb[1] < static_cast<std::size_t>(heads) * 4U ||
+      dt_raw->nb[1] % sizeof(float) != 0) {
+    return Rejected("llmp.ssm.dt invalid dt_raw strides");
+  }
+  for (const ggml_tensor* tensor : {dt_raw, dt_bias, node}) {
+    if (!Bound(tensor) || !Aligned(tensor, sizeof(float))) {
+      return Rejected("llmp.ssm.dt requires bound 4B-aligned operands");
+    }
+  }
+  if (!Disjoint(node, dt_raw, false) || !Disjoint(node, dt_bias, false)) {
+    return Rejected("llmp.ssm.dt destination must not alias inputs");
+  }
+  return CheckDense(node, {dt_bias}, dt_raw);
 }
 
 std::expected<void, KernelFailure> CheckSsmGateNorm(const ggml_tensor* node) {

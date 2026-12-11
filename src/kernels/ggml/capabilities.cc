@@ -689,6 +689,10 @@ constexpr std::array<Rule, 8> kSsmScanRules = {
      {.operand = 5, .encodings = kF32F16Q16_0, .layouts = kDenseOrGgml},
      {.operand = kOut, .encodings = kF32, .layouts = kDense},
      {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kSsmDtRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 4> kSsmGateNormRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -5144,7 +5148,8 @@ bool AcceptsGatedDeltaChunked(const ex::CapabilityQuery& q) {
          Operand(q, 2)->ne[2] >= static_cast<std::uint64_t>(kGatedDeltaNetChunkedTokens);
 }
 
-bool AcceptsScanOperands(const ex::CapabilityQuery& q, bool allow_packed_state = false) {
+bool AcceptsScanOperands(const ex::CapabilityQuery& q, bool allow_packed_state = false,
+                         bool mul_a = false) {
   if (!Built(q)) return false;
   const auto* q_op = Operand(q, 0);
   const auto* k_op = Operand(q, 1);
@@ -5183,8 +5188,10 @@ bool AcceptsScanOperands(const ex::CapabilityQuery& q, bool allow_packed_state =
   if (v_op->ne[2] != tokens || v_op->ne[3] != seqs || k_op->ne != q_op->ne || heads % hk != 0) {
     return false;
   }
-  if ((g_op->ne[0] != 1 && g_op->ne[0] != sk) || g_op->ne[1] != heads || g_op->ne[2] != tokens ||
-      g_op->ne[3] != seqs) {
+  if (mul_a) {
+    if (g_op->ne != std::array<std::uint64_t, 4>{1, heads, 1, 1}) return false;
+  } else if ((g_op->ne[0] != 1 && g_op->ne[0] != sk) || g_op->ne[1] != heads ||
+             g_op->ne[2] != tokens || g_op->ne[3] != seqs) {
     return false;
   }
   if (!ShapedOperand(q, 4, {1, heads, tokens, seqs})) {
@@ -5260,7 +5267,51 @@ bool AcceptsScanOperands(const ex::CapabilityQuery& q, bool allow_packed_state =
 
 bool AcceptsGatedDeltaRect(const ex::CapabilityQuery& q) { return AcceptsScanOperands(q); }
 
-bool AcceptsSsmScan(const ex::CapabilityQuery& q) { return AcceptsScanOperands(q, true); }
+bool AcceptsSsmScan(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::SsmScanParams>(q);
+  if (!p) return false;
+  return AcceptsScanOperands(q, true, p->mul_a);
+}
+
+bool AcceptsSsmDt(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::SsmDtParams>(q);
+  const auto* raw = Operand(q, 0);
+  const auto* bias = Operand(q, 1);
+  const auto* out = Operand(q, kOut);
+  if (!p || !raw || !bias || !out || Has(q, 2) || Has(q, kOut + 1)) return false;
+  if (p->has_clamp &&
+      (!std::isfinite(p->dt_min) || !std::isfinite(p->dt_max) || !(p->dt_min <= p->dt_max))) {
+    return false;
+  }
+  for (const auto* op : {raw, bias, out}) {
+    if (op->encoding != Encoding::kF32 || op->layout != Layout::kDense) return false;
+  }
+  const std::uint64_t heads = raw->ne[0];
+  const std::uint64_t rows = raw->ne[1];
+  if (heads == 0 || rows == 0 || heads > static_cast<std::uint64_t>(INT32_MAX) ||
+      rows > static_cast<std::uint64_t>(INT32_MAX) || raw->ne[2] != 1 || raw->ne[3] != 1 ||
+      bias->ne != std::array<std::uint64_t, 4>{heads, 1, 1, 1} ||
+      out->ne != std::array<std::uint64_t, 4>{heads, rows, 1, 1}) {
+    return false;
+  }
+  if (raw->memory) {
+    const auto& m = *raw->memory;
+    if (m.nb[0] != 4 || m.nb[1] < heads * 4 || m.nb[1] % 4 != 0 || m.view_offset % 4 != 0 ||
+        (m.root_alignment != 0 && m.root_alignment % 4 != 0)) {
+      return false;
+    }
+  }
+  for (const auto* op : {bias, out}) {
+    if (!op->memory) continue;
+    const auto& m = *op->memory;
+    if (!PackedOf(op, 4) || m.view_offset % 4 != 0 ||
+        (m.root_alignment != 0 && m.root_alignment % 4 != 0)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 bool AcceptsSsmGateNorm(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
@@ -8220,6 +8271,9 @@ const std::array kEntries = {
     Entry{kSsmScanName, Cap(F(FusedKind::kSsmScan), kSsmScanRules, &AcceptsSsmScan, false),
           "; selectable for the build's SASS architectures: Mamba2 SSD recurrence over [sk, sv] "
           "state"},
+    Entry{kSsmDtName, Cap(F(FusedKind::kSsmDt), kSsmDtRules, &AcceptsSsmDt, true),
+          "; selectable for the build's SASS architectures: fused Mamba2 clamp(softplus(dt_raw + "
+          "dt_bias))"},
     Entry{kSsmGateNormName,
           Cap(F(FusedKind::kSsmGateNorm), kSsmGateNormRules, &AcceptsSsmGateNorm, true),
           "; selectable for the build's SASS architectures: fused y * silu(z) + grouped RMSNorm * "
