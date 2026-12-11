@@ -293,7 +293,7 @@ std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
     return Rejected("llmp.mul_mat.bf16_vec takes BF16/F16/F32 weights and F32 activations/output");
   }
   const bool is_3d = weights->ne[2] > 1;
-  const bool k_ok = is_3d ? (weights->ne[0] >= 128 && (weights->ne[0] % 16) == 0)
+  const bool k_ok = is_3d ? (weights->ne[0] >= 64 && (weights->ne[0] % 16) == 0)
                           : ((weights->ne[0] % 8) == 0);
   if (input->ne[1] < 1 || input->ne[1] > kFloatVectorMaxColumns || !k_ok ||
       weights->ne[2] < 1 || weights->ne[3] != 1 || input->ne[2] != weights->ne[2] ||
@@ -301,7 +301,7 @@ std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
       !ggml_is_contiguous(node)) {
     return Rejected(
         "llmp.mul_mat.bf16_vec requires 2D/3D tensors with matching ne[2], contiguous output, "
-        "K%8==0 (K>=128 && K%16==0 for 3D) and 1..32 rows");
+        "K%8==0 (K>=64 && K%16==0 for 3D) and 1..32 rows");
   }
   if (weights->nb[0] != ggml_type_size(weights->type) || input->nb[0] != sizeof(float) ||
       (reinterpret_cast<std::uintptr_t>(weights->data) % 16) != 0 ||
@@ -686,7 +686,10 @@ std::expected<void, KernelFailure> CheckMulMatCublasQOperands(const ggml_tensor*
 
   if ((weights->type != GGML_TYPE_Q1_0 && weights->type != GGML_TYPE_IQ1_M &&
        weights->type != GGML_TYPE_TQ1_0 && weights->type != GGML_TYPE_TQ2_0 &&
-       weights->type != GGML_TYPE_Q8_1 && weights->type != GGML_TYPE_Q8_K) ||
+       weights->type != GGML_TYPE_Q8_1 && weights->type != GGML_TYPE_Q8_K &&
+       weights->type != GGML_TYPE_IQ1_S && weights->type != GGML_TYPE_IQ2_XXS &&
+       weights->type != GGML_TYPE_IQ2_XS && weights->type != GGML_TYPE_IQ2_S &&
+       weights->type != GGML_TYPE_IQ3_XXS && weights->type != GGML_TYPE_IQ3_S) ||
       !IsF32(input) || !IsF32(node)) {
     return Rejected("supported quantized weights with F32 activations and output");
   }

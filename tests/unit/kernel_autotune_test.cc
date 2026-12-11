@@ -279,7 +279,13 @@ TEST(KernelAutotuneTest, PeakRooflineEstimationAndFakeDeviceTiming) {
   EXPECT_GT(rtx_bw, 900.0);
   const auto rtx_tops = providers::EstimatePeakTops(8, 6, 80, 1665000);
   EXPECT_GT(rtx_tops.bf16, 60.0);
+  EXPECT_NEAR(rtx_tops.int8, 4.0 * rtx_tops.bf16, 1.0e-6);
   EXPECT_DOUBLE_EQ(rtx_tops.fp4, 0.0);
+
+  // GeForce sm_89 also keeps full 2048 INT8 OPS/clk/SM while throttling BF16->FP32 to 512.
+  const auto ada_tops = providers::EstimatePeakTops(8, 9, 76, 2505000);
+  EXPECT_NEAR(ada_tops.int8, 4.0 * ada_tops.bf16, 1.0e-6);
+  EXPECT_NEAR(ada_tops.fp8, 2.0 * ada_tops.bf16, 1.0e-6);
 
   auto dev = providers::OpenDevice(0);
   ASSERT_TRUE(dev.has_value());

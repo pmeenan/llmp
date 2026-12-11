@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Shared device helpers and epilogue for sm_80+ INT8 MMA GGUF
-// kernels (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS).
+// kernels (Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS).
 
 #ifndef LLMP_KERNELS_GGML_Q4K_Q80_INT8_MMA_COMMON_CUH_
 #define LLMP_KERNELS_GGML_Q4K_Q80_INT8_MMA_COMMON_CUH_
@@ -26,6 +26,10 @@ namespace llmp::kernels::ggml::int8_mma_detail {
 // distinctly from older sm_120-only object files.
 inline constexpr int kInt8MmaMinCudaArch = 800;
 
+constexpr int kQ40BlockBytes = sizeof(block_q4_0);      // 18 B (8 blocks = 144 B = 9 x 16 B)
+constexpr int kQ41BlockBytes = sizeof(block_q4_1);      // 20 B (8 blocks = 160 B = 10 x 16 B)
+constexpr int kQ50BlockBytes = sizeof(block_q5_0);      // 22 B (8 blocks = 176 B = 11 x 16 B)
+constexpr int kQ51BlockBytes = sizeof(block_q5_1);      // 24 B (8 blocks = 192 B = 12 x 16 B)
 constexpr int kQ2KBlockBytes = sizeof(block_q2_K);    // 84 B
 constexpr int kQ3KBlockBytes = sizeof(block_q3_K);    // 110 B
 constexpr int kQ4KBlockBytes = sizeof(block_q4_K);    // 144 B = 9 x 16 B
@@ -36,6 +40,10 @@ constexpr int kIq4NlBlockBytes = sizeof(block_iq4_nl);  // 18 B
 constexpr int kIq4XsBlockBytes = sizeof(block_iq4_xs);  // 136 B
 constexpr int kColYBytes = sizeof(block_q8_1_mmq);    // 144 B = 9 x 16 B
 
+static_assert(kQ40BlockBytes == 18);
+static_assert(kQ41BlockBytes == 20);
+static_assert(kQ50BlockBytes == 22);
+static_assert(kQ51BlockBytes == 24);
 static_assert(kQ2KBlockBytes == 84);
 static_assert(kQ3KBlockBytes == 110);
 static_assert(kQ4KBlockBytes == 144);
@@ -47,9 +55,10 @@ static_assert(kIq4XsBlockBytes == 136);
 static_assert(kColYBytes == 144);
 
 constexpr bool IsSupportedInt8MmaType(ggml_type t) {
-  return t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K || t == GGML_TYPE_Q4_K ||
-         t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q8_0 ||
-         t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS;
+  return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q5_0 ||
+         t == GGML_TYPE_Q5_1 || t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K ||
+         t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
+         t == GGML_TYPE_Q8_0 || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS;
 }
 
 constexpr int BlockElementsOf(ggml_type t) {

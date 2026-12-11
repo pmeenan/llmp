@@ -782,6 +782,20 @@ TEST_F(GgmlValidateTest, CublasQAcceptsContiguousQ1AndIq1WithExactScratchAndScal
     EXPECT_EQ(plan_f32->compute, GGML_TYPE_F32);
     EXPECT_TRUE(plan_f32->f32_output);
   }
+  // Codebook IQ quants (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S) with FP32 output.
+  for (const ggml_type iq_type :
+       {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
+        GGML_TYPE_IQ3_S}) {
+    ggml_tensor* w = Bound(ggml_new_tensor_2d(context(), iq_type, 256, 64));
+    ggml_tensor* x = F32(256, 512);
+    ggml_tensor* node = Bound(ggml_mul_mat(context(), w, x));
+    auto operands_ok = CheckMulMatCublasQOperands(node);
+    ASSERT_TRUE(operands_ok.has_value()) << operands_ok.error().detail;
+    auto plan_f16 = CheckMulMatCublasQ(node, GGML_TYPE_F16, /*f32_output=*/true);
+    ASSERT_TRUE(plan_f16.has_value()) << plan_f16.error().detail;
+    EXPECT_TRUE(plan_f16->f32_output);
+    EXPECT_EQ(plan_f16->compute, GGML_TYPE_F16);
+  }
 }
 
 TEST_F(GgmlValidateTest, CublasQRejectsNonContiguousUnsupportedTypesAndBf16Compute) {

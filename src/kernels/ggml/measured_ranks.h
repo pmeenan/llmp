@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "execution/rank_data.h"
+#include "execution/registry.h"
 
 namespace llmp::kernels::ggml {
 
@@ -189,29 +190,46 @@ inline std::vector<execution::FusionRank> MeasuredFusionRanks() {
 // end to end: Gemma 4 31B's C1 decode; docs/experiments/vecq-columns.) Encodings llmp.mmvq.prepared
 // does not take (the IQ2/IQ3 types, Q2_K, Q3_K, IQ4_XS, MXFP4) keep llmp.vecq, whose shared
 // preparation they would otherwise lose.
-// A row names the measured device: the GB10 (sm_121, 48 SMs) by default, or
-// the RTX 3080 Ti (sm_86, 80 SMs), whose bands come from the same sweep and
-// rule (DevThresh, docs/experiments/m35-devthresh/README.md: MMVQ 0.67 to
-// 0.89 of llmp.vecq's time at two columns on both shapes, 0.37 to 0.57 at
-// eight). Another device keeps llmp.vecq.
+// Capability and SM-budget tiers for MeasuredMmvqRanks (never SKU/arch
+// whitelists; calibrated via DevThresh, docs/experiments/m35-devthresh/README.md):
+//  - Compact tier (1..64 SMs with kInt8Mma; calibrated on GB10, 48 SMs):
+//    Q4_0 4..8, Q4_1 6..8, Q5_0/Q5_1/Q8_0 5..8, Q6_K 2..8, IQ4_NL 4..8, plus
+//    C4+ (17..32) speculative verify of K-quants on 8-row-chunked prepared MMVQ.
+//  - Wide tier (>= 65 SMs with kInt8Mma; calibrated on RTX 3080 Ti, 80 SMs,
+//    and inherited by RTX 4080 76 SMs, RTX 3090/4090/5090, and future wide GPUs):
+//    Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL 2..8, Q8_0 5..8; Q4_K/Q5_K/Q6_K stay on
+//    llmp.vecq.dense (VecQMmaKernel) across 2..8 rows.
+struct MmvqTier {
+  std::uint32_t min_features = 0;
+  std::uint32_t min_multiprocessors = 0;
+  std::uint32_t max_multiprocessors = 0;
+};
+inline constexpr MmvqTier kMmvqCompactTier{
+    .min_features = execution::kInt8Mma,
+    .min_multiprocessors = 1,
+    .max_multiprocessors = 64,
+};
+inline constexpr MmvqTier kMmvqWideTier{
+    .min_features = execution::kInt8Mma,
+    .min_multiprocessors = 65,
+    .max_multiprocessors = 0,
+};
 struct MmvqDevice {
   std::string_view device_class, device_model;
   std::uint32_t arch, multiprocessors;
 };
 inline constexpr MmvqDevice kMmvqGb10{"sm_121", "NVIDIA GB10", 121, 48};
-inline constexpr MmvqDevice kMmvqRtx3080Ti{"sm_86", "NVIDIA GeForce RTX 3080 Ti", 86, 80};
 inline void AddMmvqRows(std::vector<execution::DeviceMeasuredRank>& out, format::Encoding encoding,
                         std::uint64_t rows_min, std::uint64_t rows_max,
-                        const MmvqDevice& device = kMmvqGb10) {
+                        const MmvqTier& tier = kMmvqCompactTier) {
   for (const std::string_view name : {"ggml.mul_mat.mmvq", "llmp.mmvq.prepared"}) {
     // Retire only the dense F32-input Q8_0 rank: v0.9.0 activation
     // requantization fails existing quality gates. Already-prepared Q8_1
     // products keep their measured rank; no new timing is inferred here.
     if (encoding == format::Encoding::kQ8_0 && name == "ggml.mul_mat.mmvq") continue;
-    out.push_back({.device_class = std::string(device.device_class),
-                   .device_model = std::string(device.device_model),
-                   .arch = device.arch,
-                   .multiprocessors = device.multiprocessors,
+    out.push_back({.min_features = tier.min_features,
+                   .min_multiprocessors = tier.min_multiprocessors,
+                   .max_multiprocessors = tier.max_multiprocessors,
                    .op = ir::Primitive(ir::Op::kMatMul),
                    .encoding = encoding,
                    .layout = format::Layout::kGgmlBlocks,
@@ -231,15 +249,14 @@ inline std::vector<execution::DeviceMeasuredRank> MeasuredMmvqRanks() {
   AddMmvqRows(out, format::Encoding::kQ8_0, 5, 8);
   // Q4_K and Q5_K at 2..8 rows use llmp.vecq.dense (VecQMmaKernel on wide shapes).
   AddMmvqRows(out, format::Encoding::kQ6_K, 2, 8);
-  // Keep C4+ (17..32) speculative verify of K-quants on GB10 on 8-row-chunked
-  // dp4a prepared MMVQ; 9..16 rows use single-pass llmp.vecq.dense /
-  // llmp.vecq.glu (VecQMmaKernel / VecQMmaQ6KKernel / block r1 w4 p16).
+  // Keep C4+ (17..32) speculative verify of K-quants on compact GPUs on
+  // 8-row-chunked dp4a prepared MMVQ; 9..16 rows use single-pass
+  // llmp.vecq.dense / llmp.vecq.glu (VecQMmaKernel / VecQMmaQ6KKernel / block r1 w4 p16).
   for (const auto encoding :
        {format::Encoding::kQ4_K, format::Encoding::kQ5_K, format::Encoding::kQ6_K}) {
-    out.push_back({.device_class = std::string(kMmvqGb10.device_class),
-                   .device_model = std::string(kMmvqGb10.device_model),
-                   .arch = kMmvqGb10.arch,
-                   .multiprocessors = kMmvqGb10.multiprocessors,
+    out.push_back({.min_features = kMmvqCompactTier.min_features,
+                   .min_multiprocessors = kMmvqCompactTier.min_multiprocessors,
+                   .max_multiprocessors = kMmvqCompactTier.max_multiprocessors,
                    .op = ir::Primitive(ir::Op::kMatMul),
                    .encoding = encoding,
                    .layout = format::Layout::kGgmlBlocks,
@@ -250,14 +267,15 @@ inline std::vector<execution::DeviceMeasuredRank> MeasuredMmvqRanks() {
                    .params = {}});
   }
   AddMmvqRows(out, format::Encoding::kIQ4_NL, 4, 8);
-  // Q4_K, Q5_K and Q6_K on sm_86 now use VecQMmaKernel (variant 16) / unpredicated
-  // warp r2 w4 p4 (variant 8) + VecQSiblings, beating llmp.mmvq.prepared across
-  // 2..8 rows (Q8_0 beats or matches through 4 rows and hands off at 5..8).
+  // Q4_K, Q5_K and Q6_K on wide GPUs use VecQMmaKernel (variant 16) /
+  // unpredicated warp r2 w4 p4 (variant 8) + VecQSiblings, beating
+  // llmp.mmvq.prepared across 2..8 rows (Q8_0 beats or matches through 4 rows
+  // and hands off at 5..8).
   for (const auto encoding :
        {format::Encoding::kQ4_0, format::Encoding::kQ4_1, format::Encoding::kQ5_0,
         format::Encoding::kQ5_1, format::Encoding::kIQ4_NL})
-    AddMmvqRows(out, encoding, 2, 8, kMmvqRtx3080Ti);
-  AddMmvqRows(out, format::Encoding::kQ8_0, 5, 8, kMmvqRtx3080Ti);
+    AddMmvqRows(out, encoding, 2, 8, kMmvqWideTier);
+  AddMmvqRows(out, format::Encoding::kQ8_0, 5, 8, kMmvqWideTier);
   return out;
 }
 

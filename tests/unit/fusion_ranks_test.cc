@@ -328,4 +328,126 @@ TEST(FusionRanksTest, NoShippedRowNamesAMissingOrStaleImplementation) {
   EXPECT_TRUE(ex::Registry::Create(declared, data));
 }
 
+TEST(FusionRanksTest, Attention256DefersToMmaOnMultiRowPrefill) {
+  auto reg = ex::Registry::Create(llmp::kernels::ggml::PlanningImplementations(),
+                                  llmp::kernels::ggml::MeasuredRanks());
+  ASSERT_TRUE(reg.has_value()) << reg.error().detail;
+
+  const auto select = [&](std::uint64_t rows, std::uint64_t heads, std::uint64_t kv_heads) {
+    const std::array operands{
+        ex::OperandFormat{.operand = 0,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {256, rows, heads, 1}},
+        ex::OperandFormat{.operand = 1,
+                          .encoding = Encoding::kF16,
+                          .layout = Layout::kDense,
+                          .ne = {256, 1024, kv_heads, 1}},
+        ex::OperandFormat{.operand = 2,
+                          .encoding = Encoding::kF16,
+                          .layout = Layout::kDense,
+                          .ne = {256, 1024, kv_heads, 1}},
+        ex::OperandFormat{.operand = 3,
+                          .encoding = Encoding::kF16,
+                          .layout = Layout::kDense,
+                          .ne = {1024, rows, 1, 1}},
+    };
+    const ir::AttnParams params{.scale = 1.0f};
+    std::uint32_t test_arch = 121;
+    for (const std::uint32_t a : {121U, 86U, 89U, 80U, 90U, 120U}) {
+      if (llmp::kernels::ggml::CompiledFor(a)) {
+        test_arch = a;
+        break;
+      }
+    }
+    const ex::CapabilityQuery query{
+        .op = ir::Primitive(ir::Op::kAttention),
+        .operands = operands,
+        .rows = rows,
+        .k = 256,
+        .n = 256,
+        .arch = test_arch,
+        .features = ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma,
+        .params = std::as_bytes(std::span(&params, 1)),
+    };
+    const auto best = ex::BestCandidate(*reg, query);
+    return best ? std::string(reg->at(*best).name) : std::string();
+  };
+
+  EXPECT_EQ(select(/*rows=*/1, /*heads=*/16, /*kv_heads=*/8), "ggml.flash_attn_ext.vec_d256");
+  EXPECT_EQ(select(/*rows=*/512, /*heads=*/16, /*kv_heads=*/8), "ggml.flash_attn_ext.mma_gqa2");
+  EXPECT_EQ(select(/*rows=*/512, /*heads=*/16, /*kv_heads=*/4), "ggml.flash_attn_ext.mma");
+  EXPECT_EQ(select(/*rows=*/512, /*heads=*/16, /*kv_heads=*/2), "ggml.flash_attn_ext.mma");
+}
+
+TEST(FusionRanksTest, CodebookCublasQRooflineCrossoverIsCapabilityGated) {
+  auto reg = ex::Registry::Create(llmp::kernels::ggml::PlanningImplementations(),
+                                  llmp::kernels::ggml::MeasuredRanks());
+  ASSERT_TRUE(reg.has_value()) << reg.error().detail;
+
+  const auto select = [&](Encoding enc, std::uint64_t rows, std::uint64_t k, std::uint64_t n,
+                          float bw_gbps, float bf16_tops, float int8_tops,
+                          std::uint32_t features = ex::kF16Mma | ex::kBf16Mma | ex::kInt8Mma) {
+    const std::array operands{
+        ex::OperandFormat{.operand = 0,
+                          .encoding = enc,
+                          .layout = Layout::kGgmlBlocks,
+                          .ne = {k, n, 1, 1}},
+        ex::OperandFormat{.operand = 1,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {k, rows, 1, 1}},
+        ex::OperandFormat{.operand = ex::kOutputOperand,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {n, rows, 1, 1}},
+    };
+    std::uint32_t test_arch = 121;
+    for (const std::uint32_t a : {121U, 86U, 89U, 80U, 90U, 120U}) {
+      if (llmp::kernels::ggml::CompiledFor(a)) {
+        test_arch = a;
+        break;
+      }
+    }
+    const ex::CapabilityQuery query{
+        .op = ir::Primitive(ir::Op::kMatMul),
+        .operands = operands,
+        .rows = rows,
+        .k = k,
+        .n = n,
+        .arch = test_arch,
+        .features = features,
+        .peak_bw_gbps = bw_gbps,
+        .peak_bf16_tops = bf16_tops,
+        .peak_int8_tops = int8_tops,
+    };
+    const auto best = ex::BestCandidate(*reg, query);
+    return best ? std::string(reg->at(*best).name) : std::string();
+  };
+
+  // High-BW discrete GPUs switch codebook IQ quants to cublas_q at prefill.
+  EXPECT_EQ(select(Encoding::kIQ2_XS, 512, 4096, 4096, 912.0f, 68.2f, 272.8f),
+            "ggml.mul_mat.cublas_q");
+  EXPECT_EQ(select(Encoding::kIQ3_XXS, 512, 4096, 14336, 1792.0f, 419.0f, 838.0f),
+            "ggml.mul_mat.cublas_q");
+  EXPECT_EQ(select(Encoding::kIQ2_S, 1024, 4096, 4096, 717.0f, 97.5f, 389.9f),
+            "ggml.mul_mat.cublas_q");
+
+  // GB10 (242-273 GB/s) stays on mmq at M=512.
+  EXPECT_EQ(select(Encoding::kIQ2_XS, 512, 4096, 4096, 242.0f, 118.0f, 235.9f),
+            "ggml.mul_mat.mmq");
+  EXPECT_EQ(select(Encoding::kIQ2_XS, 512, 4096, 4096, 273.0f, 118.0f, 235.9f),
+            "ggml.mul_mat.mmq");
+
+  // Small M (< 64), missing kF16Mma, >512 MiB weight scratch, and linear block quants stay on mmq.
+  EXPECT_EQ(select(Encoding::kIQ2_XS, 32, 4096, 4096, 912.0f, 68.2f, 272.8f),
+            "ggml.mul_mat.mmq");
+  EXPECT_EQ(select(Encoding::kIQ2_XS, 512, 4096, 4096, 912.0f, 68.2f, 272.8f, 0U),
+            "ggml.mul_mat.mmq");
+  EXPECT_EQ(select(Encoding::kIQ2_XS, 512, 8192, 65536, 912.0f, 68.2f, 272.8f),
+            "ggml.mul_mat.mmq");
+  EXPECT_EQ(select(Encoding::kQ4_K, 512, 4096, 4096, 912.0f, 68.2f, 272.8f),
+            "ggml.mul_mat.mmq");
+}
+
 }  // namespace

@@ -332,8 +332,10 @@ constexpr std::array<Rule, 4> kFp8Attention = {
      {.operand = 2, .encodings = kFp8, .layouts = kDense},
      {.operand = 3, .encodings = kF16, .layouts = kDense}}};
 // Products (w, x).
-constexpr std::array kCublasQWeights = {Encoding::kQ1_0,  Encoding::kIQ1_M, Encoding::kTQ1_0,
-                                        Encoding::kTQ2_0, Encoding::kQ8_1,  Encoding::kQ8_K};
+constexpr std::array kCublasQWeights = {
+    Encoding::kQ1_0,    Encoding::kIQ1_M,   Encoding::kTQ1_0,  Encoding::kTQ2_0,
+    Encoding::kQ8_1,    Encoding::kQ8_K,    Encoding::kIQ1_S,  Encoding::kIQ2_XXS,
+    Encoding::kIQ2_XS,  Encoding::kIQ2_S,   Encoding::kIQ3_XXS, Encoding::kIQ3_S};
 constexpr std::array<Rule, 3> kCublasQProduct = {
     {{.operand = 0, .encodings = kCublasQWeights, .layouts = kGgml},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -366,9 +368,10 @@ constexpr std::array<Rule, 3> kQuantGlu = {
     {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
      {.operand = 1, .encodings = kQuantized, .layouts = kGgml},
      {.operand = 2, .encodings = kF32, .layouts = kDense}}};
-constexpr std::array<Encoding, 6> kQuantMmqGluWeights = {Encoding::kQ4_K,   Encoding::kQ5_K,
-                                                         Encoding::kQ6_K,   Encoding::kQ8_0,
-                                                         Encoding::kIQ4_XS, Encoding::kNvfp4};
+constexpr std::array<Encoding, 13> kQuantMmqGluWeights = {
+    Encoding::kQ4_0,  Encoding::kQ4_1,   Encoding::kQ5_0,   Encoding::kQ5_1, Encoding::kQ2_K,
+    Encoding::kQ3_K,  Encoding::kQ4_K,   Encoding::kQ5_K,   Encoding::kQ6_K, Encoding::kQ8_0,
+    Encoding::kIQ4_NL, Encoding::kIQ4_XS, Encoding::kNvfp4};
 constexpr std::array<Rule, 4> kQuantMmqGlu = {
     {{.operand = 0, .encodings = kQuantMmqGluWeights, .layouts = kGgml},
      {.operand = 1, .encodings = kQuantMmqGluWeights, .layouts = kGgml},
@@ -1148,7 +1151,7 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
   const std::uint64_t max_rows =
       q.row_invariant ? static_cast<std::uint64_t>(kRowInvariantColumns) : 8ULL;
   if (!Built(q) || !p || (q.features & ex::kBf16Mma) == 0U || q.rows < 1 || q.rows > max_rows ||
-      q.k < 128 || (q.k < 256 && (q.k % 16) != 0) || (q.k % 8) != 0 || q.n == 0 ||
+      q.k < 64 || (q.k < 256 && (q.k % 16) != 0) || (q.k % 8) != 0 || q.n == 0 ||
       q.params.size() > ir::kMaxParamBytes ||
       !std::ranges::all_of(
           q.params.subspan(sizeof(*p)), [](std::byte value) { return value == std::byte{0}; }) ||
@@ -1162,6 +1165,7 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
     return false;
   const std::uint64_t batches = w->ne[2];
   if (batches < 1 || batches > 65535 || w->ne[3] != 1) return false;
+  if (batches == 1 && q.k < 128) return false;
   if (batches > 1 && (q.k % 16) != 0) return false;
   if (!q.row_invariant && w->encoding != Encoding::kF32 && q.rows > 8) return false;
   if (!q.row_invariant && batches == 1 && w->encoding == Encoding::kBF16 &&
@@ -1395,17 +1399,35 @@ bool AcceptsQuantGeGlu(const ex::CapabilityQuery& q) {
   return QuantGlu(q, ir::GluKind::kGeGluTanh);
 }
 bool AcceptsQuantSwiGlu(const ex::CapabilityQuery& q) { return QuantGlu(q, ir::GluKind::kSwiGlu); }
-// MulMatQGluFusible (mul_mat_q.cu): Turing+ MMA, whole-tile output rows
-// (n % 128 == 0), MMQ selected (!Routed), gate and up weights of one
-// MMQ-fusion-supported type, and the GLU it fuses.
+// MulMatQGluFusible (mul_mat_q.cu): Turing+ MMA for upstream-fused types,
+// Ampere+ INT8 MMA (kInt8Mma | kBf16Mma) for INT8-MMA-fused types, whole-tile
+// output rows (n % 128 == 0), MMQ selected (!Routed), gate and up weights of
+// one MMQ-fusion-supported type, and the GLU it fuses.
 bool QuantMmqGlu(const ex::CapabilityQuery& q, ir::GluKind kind) {
   const auto g = ParamsOf<ir::GluParams>(q);
   const ex::OperandFormat* gate = Operand(q, 0);
   const ex::OperandFormat* up = Operand(q, 1);
-  return Built(q) && !q.row_invariant && g && g->kind == kind && !g->swapped && q.rows > 1 &&
-         q.n > 0 && q.n % 128 == 0 && (q.features & ex::kInt8Mma) != 0U && gate != nullptr &&
-         up != nullptr &&
-         gate->encoding == up->encoding && !Routed(q);
+  if (!Built(q) || q.row_invariant || !g || g->kind != kind || g->swapped || q.rows <= 1 ||
+      q.n == 0 || q.n % 128 != 0 || (q.features & ex::kInt8Mma) == 0U || gate == nullptr ||
+      up == nullptr || gate->encoding != up->encoding || Routed(q)) {
+    return false;
+  }
+  const Encoding enc = gate->encoding;
+  const bool int8_mma_only = enc == Encoding::kQ4_0 || enc == Encoding::kQ4_1 ||
+                             enc == Encoding::kQ5_0 || enc == Encoding::kQ5_1 ||
+                             enc == Encoding::kQ2_K || enc == Encoding::kQ3_K ||
+                             enc == Encoding::kIQ4_NL;
+  if (int8_mma_only) {
+    if ((q.features & ex::kBf16Mma) == 0U) {
+      return false;
+    }
+    if ((enc == Encoding::kQ4_0 || enc == Encoding::kQ4_1 || enc == Encoding::kQ5_0 ||
+         enc == Encoding::kQ5_1) &&
+        (q.k == 0 || q.k % 256 != 0)) {
+      return false;
+    }
+  }
+  return true;
 }
 bool AcceptsQuantMmqGeGlu(const ex::CapabilityQuery& q) {
   return QuantMmqGlu(q, ir::GluKind::kGeGluTanh);
@@ -1420,7 +1442,7 @@ bool MmqGluProduct(const ex::CapabilityQuery& q, bool with_add) {
   const auto g = ParamsOf<ir::GluParams>(q);
   const auto* w = Operand(q, 0);
   if (!Built(q) || q.row_invariant || q.rows <= 1 || Routed(q) || !g || g->swapped ||
-      q.operands.size() != (with_add ? 4U : 3U) || q.k == 0 || q.k % 4 != 0 || w == nullptr ||
+      q.operands.size() != (with_add ? 5U : 4U) || q.k == 0 || q.k % 4 != 0 || w == nullptr ||
       w->encoding == Encoding::kMxfp4 || w->encoding == Encoding::kNvfp4) {
     return false;
   }
@@ -1647,6 +1669,50 @@ bool PackedOf(const ex::OperandFormat* operand, std::uint64_t bytes) {
   return true;
 }
 
+constexpr bool IsAlwaysCublasQWeight(Encoding e) {
+  return e == Encoding::kQ1_0 || e == Encoding::kIQ1_M || e == Encoding::kTQ1_0 ||
+         e == Encoding::kTQ2_0 || e == Encoding::kQ8_1 || e == Encoding::kQ8_K;
+}
+
+constexpr bool IsCodebookCublasQWeight(Encoding e) {
+  return e == Encoding::kIQ1_S || e == Encoding::kIQ2_XXS || e == Encoding::kIQ2_XS ||
+         e == Encoding::kIQ2_S || e == Encoding::kIQ3_XXS || e == Encoding::kIQ3_S;
+}
+
+// Analytical capability-gated roofline crossover for codebook quants
+// (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S): compares dequant-to-FP16 +
+// cuBLAS FP32-accumulate GEMM against MMQ's LUT dequantization + INT8 MMA.
+// Units: bytes / (GB/s) = ns; FLOPs / (TOPS * 1e3) = ns.
+bool CublasQCodebookFaster(const ex::CapabilityQuery& q, const ex::OperandFormat& w,
+                           const ex::OperandFormat& x, const format::EncodingInfo& info,
+                           std::uint64_t w_elements) {
+  if ((q.features & ex::kF16Mma) == 0U || q.rows < 64) return false;
+  if (q.peak_bw_gbps <= 0.0f || q.peak_bf16_tops <= 0.0f || q.peak_int8_tops <= 0.0f) {
+    return false;
+  }
+  // Cap transient FP16 weight scratch (2 * K * N * batches) at 512 MiB so huge
+  // output heads do not blow up prefill workspace.
+  constexpr std::uint64_t kMaxCublasQCodebookScratchBytes = 512ULL << 20U;
+  if (w_elements > kMaxCublasQCodebookScratchBytes / 2U) return false;
+
+  const std::uint64_t bs = info.ggml->block_elements;
+  const std::uint64_t ts0 = info.ggml->block_bytes;
+  const double weight_bytes = static_cast<double>(w_elements / bs) * static_cast<double>(ts0);
+  const double fp16_bytes = 2.0 * static_cast<double>(w_elements);
+  const double flops = 2.0 * static_cast<double>(q.rows) * static_cast<double>(w.ne[0]) *
+                       static_cast<double>(w.ne[1]) * static_cast<double>(x.ne[2]) *
+                       static_cast<double>(x.ne[3]);
+  constexpr double kEffBw = 0.78;
+  constexpr double kEffBf16 = 0.78;
+  constexpr double kEtaIq = 0.15;
+  const double bw_denom = kEffBw * static_cast<double>(q.peak_bw_gbps);
+  const double t_cublas_q = (weight_bytes + (2.0 * fp16_bytes)) / bw_denom +
+                            flops / (kEffBf16 * static_cast<double>(q.peak_bf16_tops) * 1.0e3);
+  const double t_mmq_iq =
+      weight_bytes / bw_denom + flops / (kEtaIq * static_cast<double>(q.peak_int8_tops) * 1.0e3);
+  return t_cublas_q < t_mmq_iq;
+}
+
 bool AcceptsMulMatCublasQ(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
   const auto p = ParamsOf<ir::ProductParams>(q);
@@ -1660,12 +1726,12 @@ bool AcceptsMulMatCublasQ(const ex::CapabilityQuery& q) {
   if (!w) return false;
   const auto info = format::Info(w->encoding);
   if (!info.ggml || w->layout != Layout::kGgmlBlocks) return false;
-  if (w->encoding != Encoding::kQ1_0 && w->encoding != Encoding::kIQ1_M &&
-      w->encoding != Encoding::kTQ1_0 && w->encoding != Encoding::kTQ2_0 &&
-      w->encoding != Encoding::kQ8_1 && w->encoding != Encoding::kQ8_K) {
+  const bool always_cublas = IsAlwaysCublasQWeight(w->encoding);
+  const bool codebook_cublas = IsCodebookCublasQWeight(w->encoding);
+  if (!always_cublas && !codebook_cublas) {
     return false;
   }
-  if (w->ne[0] == 0) return true;  // shape-free probe
+  if (w->ne[0] == 0) return always_cublas;  // shape-free probe
   if (!x || !out) return false;
 
   if (w->ne[0] == 0 || w->ne[1] == 0 || w->ne[2] == 0 || w->ne[3] == 0) return false;
@@ -1685,6 +1751,9 @@ bool AcceptsMulMatCublasQ(const ex::CapabilityQuery& q) {
 
   std::uint64_t w_elements = 0;
   if (__builtin_mul_overflow(w->ne[0] * w->ne[1], w->ne[2] * w->ne[3], &w_elements)) return false;
+  if (codebook_cublas && !CublasQCodebookFaster(q, *w, *x, info, w_elements)) {
+    return false;
+  }
   if (w->encoding == Encoding::kQ1_0) {
     if ((w_elements + 511) / 512 > INT32_MAX) return false;
   } else if (w->encoding == Encoding::kQ8_1) {
@@ -2231,7 +2300,7 @@ bool AcceptsCommonVectorAttention(const ex::CapabilityQuery& q) {
   // At head size 128 the vector kernel takes only what upstream gives it.
   return q.k != 128 || PrefersVectorDecode128(q) || Operand(q, 0)->ne[2] == Operand(q, 1)->ne[2];
 }
-bool AcceptsAttention256(const ex::CapabilityQuery& q) {
+bool AcceptsAttention256Base(const ex::CapabilityQuery& q) {
   return Built(q) && q.k == 256 && q.n == 256;
 }
 // The query heads a KV head serves, when the query names both operands
@@ -2257,7 +2326,14 @@ bool AcceptsAttentionMma(const ex::CapabilityQuery& q) {
 }
 bool AcceptsAttentionGqa2(const ex::CapabilityQuery& q) {
   const auto group = QueryHeadGroup(q);
-  return AcceptsAttention256(q) && (group == 0 || group == 2);
+  return AcceptsAttention256Base(q) && (group == 0 || group == 2);
+}
+bool AcceptsAttention256(const ex::CapabilityQuery& q) {
+  if (!AcceptsAttention256Base(q)) return false;
+  // On multi-row prefill, defer to .mma / .mma_gqa2 whenever they accept the
+  // shape (lowering still overrides both with FA2 when rows >= BandMinRows).
+  if (q.rows > 1 && (AcceptsAttentionMma(q) || AcceptsAttentionGqa2(q))) return false;
+  return true;
 }
 
 // llmp.causal.mask (llmp_ops.h CausalMask): a causal or window mask; its
@@ -7638,11 +7714,21 @@ constexpr ex::Capability Mxfp8ScheduleCapability() {
 constexpr ex::Capability CublasQProduct() {
   auto cap = Cap(P(Op::kMatMul), kCublasQProduct, &AcceptsMulMatCublasQ, false);
   cap.rung = ex::Rung::kOnChipDecode;
+  cap.rung_for = +[](const ex::CapabilityQuery& q) -> ex::Rung {
+    const auto* w = Operand(q, 0);
+    if (w != nullptr && IsCodebookCublasQWeight(w->encoding)) {
+      return ex::Rung::kNative;
+    }
+    return ex::Rung::kOnChipDecode;
+  };
   cap.expansion = ex::Expansion::kTransientWorkspace;
   cap.expands = +[](const ex::CapabilityQuery& q) { return q.rows > 0; };
   cap.priority = 1;
   cap.priority_for = +[](const ex::CapabilityQuery& q) -> std::uint16_t {
     const auto* w = Operand(q, 0);
+    if (w != nullptr && IsCodebookCublasQWeight(w->encoding)) {
+      return kNativeProductPriority + 1;
+    }
     if (w != nullptr && (w->encoding == Encoding::kIQ1_M || w->encoding == Encoding::kQ8_K)) {
       return 2;
     }

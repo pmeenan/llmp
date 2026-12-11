@@ -1083,9 +1083,8 @@ TEST(GgmlLowerTest, VectorRowsBoundTheVectorForms) {
 
 // llmp.vecq takes every column count it computes; which of it and GGML's
 // MMVQ runs a dense product, and whether its fused GLU is a candidate, is
-// the GB10's measured rank data, keyed by device, encoding and column
-// count. Another device, or an encoding or count outside the bands, keeps
-// the ordinary order.
+// determined by the capability/SM-budget rank tiers (compact <= 64 SMs vs
+// wide >= 65 SMs with kInt8Mma), keyed by encoding and column count.
 TEST(GgmlLowerTest, MeasuredRanksChooseBetweenVecQAndMmvq) {
   using llmp::format::Encoding;
   using llmp::format::Layout;
@@ -1134,7 +1133,8 @@ TEST(GgmlLowerTest, MeasuredRanksChooseBetweenVecQAndMmvq) {
           EXPECT_FALSE(has("llmp.mmvq.prepared"));
           continue;
         }
-        const bool mmvq = gb10 && MmvqBand(encoding, rows);
+        const bool mmvq =
+            gb10 ? MmvqBand(encoding, rows) : (encoding == Encoding::kQ8_0 && rows >= 5 && rows <= 8);
         ASSERT_FALSE(candidates().empty());
         EXPECT_EQ(registry.at(candidates().front()).name == "llmp.mmvq.prepared", mmvq);
         if (!mmvq) EXPECT_EQ(registry.at(candidates().front()).name, "llmp.vecq.dense");

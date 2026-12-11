@@ -813,4 +813,157 @@ TEST(GgmlLowerGemma4Test, TargetStepsLowerTheirDraftersTaps) {
   EXPECT_EQ(taps, (std::vector<std::uint32_t>{1, 3}));
 }
 
+TEST(GgmlLowerGemma4Test, MmqGluAndGluProductCapabilitiesMatchExpandedWeights) {
+  const ex::Registry reg = PlanningRegistry();
+  const auto match_names = [&](const ex::CapabilityQuery& q) {
+    std::vector<std::string> names;
+    for (const auto id : ex::Candidates(reg, q)) {
+      names.emplace_back(reg.at(id).name);
+    }
+    return names;
+  };
+  const auto contains = [](const std::vector<std::string>& v, std::string_view name) {
+    return std::ranges::find(v, name) != v.end();
+  };
+  std::uint32_t test_arch = 86;
+  for (const std::uint32_t a : {86U, 121U, 89U, 80U, 90U, 120U}) {
+    if (llmp::kernels::ggml::CompiledFor(a)) {
+      test_arch = a;
+      break;
+    }
+  }
+  const std::uint32_t test_features = ex::FeaturesForArch(test_arch);
+
+  // 1. MmqGluProduct: operand counts include kOutputOperand (4 without add, 5 with add).
+  {
+    const ir::GluParams glu{.kind = ir::GluKind::kGeGluTanh};
+    ir::ParamBytes params{};
+    std::memcpy(params.data(), &glu, sizeof(glu));
+    const std::array<ex::OperandFormat, 4> ops_no_add = {{
+        {.operand = 0, .encoding = llmp::format::Encoding::kQ4_0,
+         .layout = llmp::format::Layout::kGgmlBlocks},
+        {.operand = 1, .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense},
+        {.operand = 2, .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense},
+        {.operand = ex::kOutputOperand, .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense},
+    }};
+    const ex::CapabilityQuery q_no_add{
+        .op = ir::Fused(ir::FusedKind::kGluMatMul),
+        .operands = ops_no_add,
+        .rows = 64,
+        .k = 512,
+        .n = 512,
+        .arch = test_arch,
+        .features = test_features,
+        .params = params,
+    };
+    EXPECT_TRUE(contains(match_names(q_no_add), "ggml.glu_mul_mat.mmq"));
+    EXPECT_FALSE(contains(match_names(q_no_add), "ggml.glu_mul_mat_add.mmq"));
+
+    const std::array<ex::OperandFormat, 5> ops_with_add = {{
+        {.operand = 0, .encoding = llmp::format::Encoding::kQ4_0,
+         .layout = llmp::format::Layout::kGgmlBlocks},
+        {.operand = 1, .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense},
+        {.operand = 2, .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense},
+        {.operand = 3, .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense},
+        {.operand = ex::kOutputOperand, .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense},
+    }};
+    const ex::CapabilityQuery q_with_add{
+        .op = ir::Fused(ir::FusedKind::kGluMatMul),
+        .operands = ops_with_add,
+        .rows = 64,
+        .k = 512,
+        .n = 512,
+        .arch = test_arch,
+        .features = test_features,
+        .params = params,
+    };
+    EXPECT_TRUE(contains(match_names(q_with_add), "ggml.glu_mul_mat_add.mmq"));
+    EXPECT_FALSE(contains(match_names(q_with_add), "ggml.glu_mul_mat.mmq"));
+  }
+
+  // 2. Expanded kQuantMmqGluWeights selects fused MMQ GeGLU and SwiGLU on Ampere+
+  //    for Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, and IQ4_NL.
+  const std::array<llmp::format::Encoding, 7> expanded = {
+      llmp::format::Encoding::kQ4_0,  llmp::format::Encoding::kQ4_1,
+      llmp::format::Encoding::kQ5_0,  llmp::format::Encoding::kQ5_1,
+      llmp::format::Encoding::kQ2_K,  llmp::format::Encoding::kQ3_K,
+      llmp::format::Encoding::kIQ4_NL,
+  };
+  for (const auto enc : expanded) {
+    const std::array<ex::OperandFormat, 4> ops = {{
+        {.operand = 0, .encoding = enc, .layout = llmp::format::Layout::kGgmlBlocks},
+        {.operand = 1, .encoding = enc, .layout = llmp::format::Layout::kGgmlBlocks},
+        {.operand = 2, .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense},
+        {.operand = ex::kOutputOperand, .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense},
+    }};
+    for (const auto [kind, expected_name] :
+         std::array<std::pair<ir::GluKind, std::string_view>, 2>{
+             {{ir::GluKind::kGeGluTanh, "ggml.mul_mat_geglu.mmq_fused"},
+              {ir::GluKind::kSwiGlu, "ggml.mul_mat_glu.mmq_fused"}}}) {
+      const ir::GluParams glu{.kind = kind};
+      ir::ParamBytes params{};
+      std::memcpy(params.data(), &glu, sizeof(glu));
+      const ex::CapabilityQuery q{
+          .op = ir::Fused(ir::FusedKind::kMatMulGlu),
+          .operands = ops,
+          .rows = 64,
+          .k = 512,
+          .n = 512,
+          .arch = test_arch,
+          .features = test_features,
+          .params = params,
+      };
+      EXPECT_TRUE(contains(match_names(q), expected_name)) << expected_name;
+    }
+  }
+
+  // 3. Turing (no kBf16Mma) rejects INT8-MMA-only fused GLU (Q4_0) and Q4_0 with K%256!=0.
+  {
+    const ir::GluParams glu{.kind = ir::GluKind::kGeGluTanh};
+    ir::ParamBytes params{};
+    std::memcpy(params.data(), &glu, sizeof(glu));
+    const std::array<ex::OperandFormat, 4> ops = {{
+        {.operand = 0, .encoding = llmp::format::Encoding::kQ4_0,
+         .layout = llmp::format::Layout::kGgmlBlocks},
+        {.operand = 1, .encoding = llmp::format::Encoding::kQ4_0,
+         .layout = llmp::format::Layout::kGgmlBlocks},
+        {.operand = 2, .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense},
+        {.operand = ex::kOutputOperand, .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense},
+    }};
+    const ex::CapabilityQuery q_turing{
+        .op = ir::Fused(ir::FusedKind::kMatMulGlu),
+        .operands = ops,
+        .rows = 64,
+        .k = 512,
+        .n = 512,
+        .arch = 75,
+        .features = ex::FeaturesForArch(75),
+        .params = params,
+    };
+    EXPECT_FALSE(contains(match_names(q_turing), "ggml.mul_mat_geglu.mmq_fused"));
+    const ex::CapabilityQuery q_bad_k{
+        .op = ir::Fused(ir::FusedKind::kMatMulGlu),
+        .operands = ops,
+        .rows = 64,
+        .k = 128,
+        .n = 512,
+        .arch = test_arch,
+        .features = test_features,
+        .params = params,
+    };
+    EXPECT_FALSE(contains(match_names(q_bad_k), "ggml.mul_mat_geglu.mmq_fused"));
+  }
+}
+
 }  // namespace

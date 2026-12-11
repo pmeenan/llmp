@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "execution/registry.h"
+#include "kernels/ggml/fa2_prefill.h"
 #include "kernels/ggml/measured_ranks.h"
 
 namespace {
@@ -54,19 +55,23 @@ TEST(GgmlMeasuredRanksTest, DeviceRanksRequireEveryMeasuredFactAndUnbatchedOpera
                           .layout = Layout::kDense,
                           .ne = {product ? record.n : record.k, record.rows_min, 1, 1}},
     };
+    const std::uint32_t query_sms =
+        record.multiprocessors != 0 ? record.multiprocessors : record.min_multiprocessors;
     ex::CapabilityQuery query{.op = record.op,
                               .operands = operands,
                               .rows = record.rows_min,
                               .k = record.k,
                               .n = record.n,
                               .arch = record.arch,
+                              .features = record.min_features,
                               .device_class = record.device_class,
                               .device_model = record.device_model,
-                              .multiprocessors = record.multiprocessors};
-    ASSERT_EQ(ex::DeviceRank(query, record.implementation, data.records, record.version), 0U);
-    EXPECT_FALSE(ex::DeviceRank(query, "fake.unmeasured", data.records));
+                              .multiprocessors = query_sms};
+    const std::span<const ex::DeviceMeasuredRank> single_record(&record, 1);
+    ASSERT_EQ(ex::DeviceRank(query, record.implementation, single_record, record.version), 0U);
+    EXPECT_FALSE(ex::DeviceRank(query, "fake.unmeasured", single_record));
     EXPECT_FALSE(
-        ex::DeviceRank(query, record.implementation, data.records, record.version == 1 ? 2U : 1U));
+        ex::DeviceRank(query, record.implementation, single_record, record.version == 1 ? 2U : 1U));
     auto registry =
         Registry::Create(
             {Capable(std::string(record.implementation), {.op = record.op}, record.version),
@@ -83,18 +88,38 @@ TEST(GgmlMeasuredRanksTest, DeviceRanksRequireEveryMeasuredFactAndUnbatchedOpera
     const auto original = query;
     const auto original_operands = operands;
     const auto misses = [&] {
-      EXPECT_FALSE(ex::DeviceRank(query, record.implementation, data.records, record.version));
+      EXPECT_FALSE(ex::DeviceRank(query, record.implementation, single_record, record.version));
       query = original;
       operands = original_operands;
     };
-    query.device_class = "sm_89";
-    misses();
-    query.device_model = "another device";
-    misses();
-    --query.arch;
-    misses();
-    --query.multiprocessors;
-    misses();
+    if (!record.device_class.empty()) {
+      query.device_class = "sm_89";
+      misses();
+    }
+    if (!record.device_model.empty()) {
+      query.device_model = "another device";
+      misses();
+    }
+    if (record.arch != 0) {
+      --query.arch;
+      misses();
+    }
+    if (record.multiprocessors != 0) {
+      --query.multiprocessors;
+      misses();
+    }
+    if (record.min_features != 0) {
+      query.features = 0;
+      misses();
+    }
+    if (record.min_multiprocessors > 0) {
+      query.multiprocessors = record.min_multiprocessors - 1;
+      misses();
+    }
+    if (record.max_multiprocessors > 0) {
+      query.multiprocessors = record.max_multiprocessors + 1;
+      misses();
+    }
     query.op = ir::Primitive(ir::Op::kAdd);
     misses();
     operands[0].encoding = Encoding::kBF16;
@@ -146,7 +171,7 @@ TEST(GgmlMeasuredRanksTest, DeviceRanksRequireEveryMeasuredFactAndUnbatchedOpera
     }
     query.rows = record.rows_max;
     if (product) operands[1].ne[1] = record.rows_max;
-    EXPECT_EQ(ex::DeviceRank(query, record.implementation, data.records, record.version), 0U);
+    EXPECT_EQ(ex::DeviceRank(query, record.implementation, single_record, record.version), 0U);
     query = original;
     operands = original_operands;
     ++query.k;
@@ -193,6 +218,7 @@ TEST(GgmlMeasuredRanksTest, RetiringDenseQ8MmvqPreservesPreparedAndOtherEncoding
                                       .k = 256,
                                       .n = 128,
                                       .arch = 121,
+                                      .features = ex::kInt8Mma,
                                       .device_class = "sm_121",
                                       .device_model = "NVIDIA GB10",
                                       .multiprocessors = 48};
@@ -217,6 +243,7 @@ TEST(GgmlMeasuredRanksTest, RetiringDenseQ8MmvqPreservesPreparedAndOtherEncoding
                                     .k = 256,
                                     .n = 128,
                                     .arch = 121,
+                                    .features = ex::kInt8Mma,
                                     .device_class = "sm_121",
                                     .device_model = "NVIDIA GB10",
                                     .multiprocessors = 48};
@@ -252,11 +279,11 @@ TEST(GgmlMeasuredRanksTest, ConvGemmGatesInheritCapabilityDefaultsForUnlistedCud
   EXPECT_EQ(sm89->min_group_inputs, 32U);
   EXPECT_EQ(ConvGemmGateFor(75), nullptr);
 }
-// The RTX 3080 Ti's MMVQ bands (DevThresh, updated in M3.7): 2 to 8 columns on
-// exactly that device's facts for the encodings that still rank MMVQ (Q4_0,
-// IQ4_NL, etc.); Q4_K/Q6_K stay on llmp.vecq across 1..8 rows, and another
-// sm_86 model keeps llmp.vecq.
-TEST(GgmlMeasuredRanksTest, Rtx3080TiMmvqBandsMatchOnlyItsFacts) {
+// Wide-GPU MMVQ bands are capability- and SM-budget-gated (kInt8Mma, >= 65 SMs)
+// so RTX 3080 Ti (80 SMs), RTX 4080 (sm_89, 76 SMs), and future wide GPUs
+// inherit the same 2..8-row crossover, while Q4_K/Q6_K stay on llmp.vecq.dense
+// and devices without kInt8Mma do not match.
+TEST(GgmlMeasuredRanksTest, WideGpuMmvqBandsMatchByCapabilityAndSmBudget) {
   const auto ranks = llmp::kernels::ggml::MeasuredMmvqRanks();
   for (const auto encoding : {Encoding::kQ4_0, Encoding::kIQ4_NL}) {
     for (const std::uint64_t rows : std::array<std::uint64_t, 4>{1, 2, 4, 8}) {
@@ -274,12 +301,25 @@ TEST(GgmlMeasuredRanksTest, Rtx3080TiMmvqBandsMatchOnlyItsFacts) {
                                 .k = 256,
                                 .n = 128,
                                 .arch = 86,
+                                .features = ex::kInt8Mma,
                                 .device_class = "sm_86",
                                 .device_model = "NVIDIA GeForce RTX 3080 Ti",
                                 .multiprocessors = 80};
       EXPECT_EQ(ex::DeviceRank(query, "ggml.mul_mat.mmvq", ranks).has_value(), rows >= 2) << rows;
-      query.device_model = "NVIDIA GeForce RTX 3090";
-      query.multiprocessors = 82;
+      // RTX 4080 (sm_89, 76 SMs) inherits the wide-GPU tier automatically.
+      query.arch = 89;
+      query.device_class = "sm_89";
+      query.device_model = "NVIDIA GeForce RTX 4080";
+      query.multiprocessors = 76;
+      EXPECT_EQ(ex::DeviceRank(query, "ggml.mul_mat.mmvq", ranks).has_value(), rows >= 2) << rows;
+      // Future wide GPU (170 SMs) also inherits the wide-GPU tier.
+      query.arch = 120;
+      query.device_class = "sm_120";
+      query.device_model = "Future Wide GPU";
+      query.multiprocessors = 170;
+      EXPECT_EQ(ex::DeviceRank(query, "ggml.mul_mat.mmvq", ranks).has_value(), rows >= 2) << rows;
+      // Missing kInt8Mma capability does not match.
+      query.features = 0;
       EXPECT_FALSE(ex::DeviceRank(query, "ggml.mul_mat.mmvq", ranks).has_value()) << rows;
     }
   }
@@ -298,12 +338,23 @@ TEST(GgmlMeasuredRanksTest, Rtx3080TiMmvqBandsMatchOnlyItsFacts) {
                                       .rows = rows,
                                       .k = 256,
                                       .n = 128,
-                                      .arch = 86,
-                                      .device_class = "sm_86",
-                                      .device_model = "NVIDIA GeForce RTX 3080 Ti",
-                                      .multiprocessors = 80};
+                                      .arch = 89,
+                                      .features = ex::kInt8Mma,
+                                      .device_class = "sm_89",
+                                      .device_model = "NVIDIA GeForce RTX 4080",
+                                      .multiprocessors = 76};
       EXPECT_FALSE(ex::DeviceRank(query, "ggml.mul_mat.mmvq", ranks).has_value()) << rows;
     }
+  }
+}
+
+TEST(GgmlMeasuredRanksTest, Fa2BandMinRowsPopulatesBaseTierD256AndD512) {
+  using llmp::kernels::ggml::fa2::BandMinRows;
+  EXPECT_EQ(BandMinRows(/*has_f16_mma=*/true, /*has_tma=*/false, 256, 4), 256);
+  EXPECT_EQ(BandMinRows(/*has_f16_mma=*/true, /*has_tma=*/false, 256, 8), 256);
+  for (const std::int64_t ratio : {1, 2, 4, 8}) {
+    EXPECT_EQ(BandMinRows(/*has_f16_mma=*/true, /*has_tma=*/false, 512, ratio), 128) << ratio;
+    EXPECT_EQ(BandMinRows(/*has_f16_mma=*/false, /*has_tma=*/false, 512, ratio), 0) << ratio;
   }
 }
 

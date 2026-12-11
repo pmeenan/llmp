@@ -1132,7 +1132,14 @@ std::expected<CublasMulMat, KernelFailure> PlanMulMatCublasQ(const LaunchContext
       node->op_params[0] == GGML_PREC_F32
           ? GGML_TYPE_F32
           : (fast_fp16_hardware_available(device.cc) ? GGML_TYPE_F16 : GGML_TYPE_F32);
-  return CheckMulMatCublasQ(node, compute, F32Output(compute, device.cc));
+  const ggml_type wtype = node->src[0]->type;
+  const bool codebook_iq = wtype == GGML_TYPE_IQ1_S || wtype == GGML_TYPE_IQ2_XXS ||
+                           wtype == GGML_TYPE_IQ2_XS || wtype == GGML_TYPE_IQ2_S ||
+                           wtype == GGML_TYPE_IQ3_XXS || wtype == GGML_TYPE_IQ3_S;
+  // Codebook IQ weights use FP32 accumulation (CUBLAS_COMPUTE_32F) for numerical
+  // safety on large K reductions and direct F32 output without an F16 round-trip.
+  const bool f32_out = codebook_iq || F32Output(compute, device.cc);
+  return CheckMulMatCublasQ(node, compute, f32_out);
 }
 
 std::expected<void, KernelFailure> MulMatCublasQ(LaunchContext& launch, ggml_tensor* target) {

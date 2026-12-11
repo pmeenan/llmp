@@ -2485,6 +2485,169 @@ TEST_F(GgmlExtOpsTest, BlackwellQ4KQ80Int8MmaMatchesReferenceAndTailShapes) {
   EXPECT_FALSE(launch().faulted());
 }
 
+TEST_F(GgmlExtOpsTest, Q40Q51Int8MmaMatchesReferenceAndFusedGluQ8) {
+  const int cc = ComputeCapability();
+  int smpbo = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&smpbo, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0),
+            cudaSuccess);
+  if (cc < 800 || smpbo < 96 * 1024 + 512) {
+    GTEST_SKIP() << "Q4_0..Q5_1 INT8 MMA requires Ampere+ with >= 96.5 KiB opt-in SMEM";
+  }
+  struct Restore {
+    ~Restore() { kg::SetMmqColumnGroupOverride(0); }
+  } restore;
+  const std::array<ggml_type, 4> types = {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0,
+                                          GGML_TYPE_Q5_1};
+
+  // 1. Plain MulMatQ vs CPU FP64 reference (NMSE) and upstream GGML MMQ at M = 64, 128, 512.
+  for (const ggml_type type : types) {
+    constexpr std::int64_t kK = 512;
+    constexpr std::int64_t kN = 256;
+    const auto w_q = Quantize(type, kK, kN, 101);
+    for (const std::int64_t m : {std::int64_t{64}, std::int64_t{128}, std::int64_t{512}}) {
+      const std::string what =
+          std::string(ggml_type_name(type)) + " M=" + std::to_string(m);
+      const auto x = Normal(102, static_cast<std::size_t>(kK * m));
+      std::vector<double> want(static_cast<std::size_t>(kN * m));
+      for (std::int64_t col = 0; col < m; ++col) {
+        for (std::int64_t row = 0; row < kN; ++row) {
+          double sum = 0.0;
+          for (std::int64_t i = 0; i < kK; ++i) {
+            sum += w_q.values[static_cast<std::size_t>(row * kK + i)] *
+                   x[static_cast<std::size_t>(col * kK + i)];
+          }
+          want[static_cast<std::size_t>(col * kN + row)] = sum;
+        }
+      }
+      const std::vector<float> nan(want.size(), std::numeric_limits<float>::quiet_NaN());
+      auto* w = Place(ggml_new_tensor_2d(c(), type, kK, kN), w_q.bytes);
+      auto* inp = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, m), x);
+      auto* out = Place(ggml_mul_mat(c(), w, inp), nan);
+      auto* out_ref = Place(ggml_mul_mat(c(), w, inp), nan);
+
+      kg::SetMmqColumnGroupOverride(0);
+      Launched(kg::MulMatQ(launch(), out), what + " mma");
+      const auto got = Download(out);
+      ExpectNmse(got, want, QuantizedBound(type, QuantMulMatPath::kTile, cc, GGML_PREC_Q8),
+                 what + " mma");
+
+      kg::SetMmqColumnGroupOverride(-1);
+      Launched(kg::MulMatQ(launch(), out_ref), what + " upstream");
+      const auto ref = Download(out_ref);
+      kg::SetMmqColumnGroupOverride(0);
+      ASSERT_EQ(got.size(), ref.size());
+      float max_abs = 0.0F;
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(got[i]) && std::isfinite(ref[i])) << what;
+        max_abs = std::max(max_abs, std::abs(got[i] - ref[i]));
+      }
+      EXPECT_LE(max_abs, 1e-3F) << what;
+    }
+  }
+
+  // 2. Gemma-4-12B FFN shapes [3840, 15360] and [15360, 3840] for Q4_0 vs upstream MMQ.
+  for (const auto [k_dim, n_dim] :
+       std::array<std::pair<std::int64_t, std::int64_t>, 2>{{{3840, 15360}, {15360, 3840}}}) {
+    constexpr std::int64_t kM = 64;
+    const std::string what = "Q4_0 [" + std::to_string(k_dim) + "," + std::to_string(n_dim) + "]";
+    const auto w_q = Quantize(GGML_TYPE_Q4_0, k_dim, n_dim, 111);
+    const auto x = Normal(112, static_cast<std::size_t>(k_dim * kM));
+    const std::vector<float> nan(static_cast<std::size_t>(n_dim * kM),
+                                 std::numeric_limits<float>::quiet_NaN());
+    auto* w = Place(ggml_new_tensor_2d(c(), GGML_TYPE_Q4_0, k_dim, n_dim), w_q.bytes);
+    kg::MarkRowPaddingReadable(w);
+    auto* inp = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k_dim, kM), x);
+    auto* out = Place(ggml_mul_mat(c(), w, inp), nan);
+    auto* out_ref = Place(ggml_mul_mat(c(), w, inp), nan);
+
+    kg::SetMmqColumnGroupOverride(0);
+    Launched(kg::MulMatQ(launch(), out), what + " mma");
+    const auto got = Download(out);
+    kg::SetMmqColumnGroupOverride(-1);
+    Launched(kg::MulMatQ(launch(), out_ref), what + " upstream");
+    const auto ref = Download(out_ref);
+    kg::SetMmqColumnGroupOverride(0);
+    ASSERT_EQ(got.size(), ref.size());
+    float max_abs = 0.0F;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(got[i]) && std::isfinite(ref[i])) << what;
+      max_abs = std::max(max_abs, std::abs(got[i] - ref[i]));
+    }
+    EXPECT_LE(max_abs, 2e-3F) << what;
+  }
+
+  // 3. Fused MulMatQGlu (GeGLU & SwiGLU) -> q8_dst -> MulMatQPrequant for Q4_0..Q5_1
+  //    at M = 64, 128, 512.
+  for (const ggml_type type : types) {
+    constexpr std::int64_t kK = 512;
+    constexpr std::int64_t kMid = 512;
+    constexpr std::int64_t kOut = 256;
+    const auto wg_q = Quantize(type, kK, kMid, 121);
+    const auto wu_q = Quantize(type, kK, kMid, 122);
+    const auto wd_q = Quantize(type, kMid, kOut, 123);
+    for (const bool geglu : {true, false}) {
+      for (const std::int64_t m : {std::int64_t{64}, std::int64_t{128}, std::int64_t{512}}) {
+        const std::string what = std::string(ggml_type_name(type)) +
+                                 (geglu ? " GeGLU" : " SwiGLU") + " M=" + std::to_string(m);
+        const auto x = Normal(124, static_cast<std::size_t>(kK * m));
+        auto* wg = Place(ggml_new_tensor_2d(c(), type, kK, kMid), wg_q.bytes);
+        auto* wu = Place(ggml_new_tensor_2d(c(), type, kK, kMid), wu_q.bytes);
+        auto* wd = Place(ggml_new_tensor_2d(c(), type, kMid, kOut), wd_q.bytes);
+        auto* inp = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, m), x);
+        auto* gate = Place(ggml_mul_mat(c(), wg, inp));
+        auto* up = Place(ggml_mul_mat(c(), wu, inp));
+        auto* glu =
+            Place(geglu ? ggml_geglu_split(c(), gate, up) : ggml_swiglu_split(c(), gate, up));
+        auto* down = Place(ggml_mul_mat(c(), wd, glu));
+
+        kg::SetMmqColumnGroupOverride(0);
+        ASSERT_TRUE(kg::MulMatQGluFusible(launch(), gate, up, glu)) << what;
+        ASSERT_TRUE(kg::MulMatQGluQ8Fits(gate, up, glu, down)) << what;
+        const int layout = kg::MulMatQGluQ8Layout(down);
+        ASSERT_GE(layout, 0) << what;
+
+        // Separate reference: MulMatQ(gate) + MulMatQ(up) + GeGLU/SwiGLU + MulMatQ(down).
+        Launched(kg::MulMatQ(launch(), gate), what + " sep gate");
+        Launched(kg::MulMatQ(launch(), up), what + " sep up");
+        Launched(geglu ? kg::GeGlu(launch(), glu) : kg::SwiGlu(launch(), glu), what + " sep glu");
+        const auto sep_glu = Download(glu);
+        Launched(kg::MulMatQ(launch(), down), what + " sep down");
+        const auto sep_down = Download(down);
+
+        // Fused MulMatQGlu (F32 output) -> separate MulMatQ(down).
+        Launched(kg::MulMatQGlu(launch(), gate, up, glu), what + " fused glu");
+        const auto fused_glu = Download(glu);
+        ASSERT_EQ(fused_glu.size(), sep_glu.size());
+        float max_glu = 0.0F;
+        for (std::size_t i = 0; i < fused_glu.size(); ++i) {
+          ASSERT_TRUE(std::isfinite(fused_glu[i]) && std::isfinite(sep_glu[i])) << what;
+          max_glu = std::max(max_glu, std::abs(fused_glu[i] - sep_glu[i]));
+        }
+        EXPECT_LE(max_glu, 2e-3F) << what << " fused glu";
+        Launched(kg::MulMatQ(launch(), down), what + " fused_glu sep down");
+        const auto fused_glu_sep_down = Download(down);
+
+        // Fused MulMatQGluQ8 -> MulMatQPrequant.
+        Launched(kg::MulMatQGluQ8(launch(), gate, up, glu, layout), what + " fused q8");
+        Launched(kg::MulMatQPrequant(launch(), down, nullptr), what + " prequant down");
+        const auto fused_down = Download(down);
+        ASSERT_EQ(fused_down.size(), sep_down.size());
+        float max_down_vs_fused_glu = 0.0F;
+        std::vector<double> sep_down_f64(sep_down.size());
+        for (std::size_t i = 0; i < fused_down.size(); ++i) {
+          ASSERT_TRUE(std::isfinite(fused_down[i]) && std::isfinite(sep_down[i])) << what;
+          max_down_vs_fused_glu =
+              std::max(max_down_vs_fused_glu, std::abs(fused_down[i] - fused_glu_sep_down[i]));
+          sep_down_f64[i] = static_cast<double>(sep_down[i]);
+        }
+        EXPECT_LE(max_down_vs_fused_glu, 1e-4F) << what << " prequant vs fused_glu+down";
+        ExpectNmse(fused_down, sep_down_f64, 1e-6, what + " prequant vs separate");
+      }
+    }
+  }
+  EXPECT_FALSE(launch().faulted());
+}
+
 // Patch 0016's expert rule: about one expert's list entries per group,
 // upstream's order when that is every tile or unknown, and the override
 // replaces it. The group is the seam entries' mean per expert, rounded up.
@@ -15493,6 +15656,12 @@ TEST_F(GgmlExtOpsTest, MulMatBf16Vec3DStridedMatchesReferenceAndIsRowInvariant) 
     std::size_t w_offset_bytes;
   };
   const std::array cases{
+      // Mistral-Small-4 MLA attn_k_b [64, 256, 32] with permuted q_nope (nb[1] > nb[2]).
+      Case{64, 256, 1, 32, false, true, 0},
+      Case{64, 256, 2, 32, false, true, 0},
+      Case{64, 256, 4, 32, false, true, 0},
+      Case{64, 256, 8, 32, false, true, 0},
+      Case{64, 256, 16, 32, false, true, 0},
       // Mistral-Small-4 MLA w_kb [128, 256, 32] with permuted q_nope (nb[1] > nb[2]).
       Case{128, 256, 1, 32, false, true, 0},
       Case{128, 256, 2, 32, false, true, 0},
@@ -15508,6 +15677,7 @@ TEST_F(GgmlExtOpsTest, MulMatBf16Vec3DStridedMatchesReferenceAndIsRowInvariant) 
       // General 3D K=512 (Float16Vec256WarpPdlKernel) with odd N tail.
       Case{512, 67, 4, 8, true, true, 0},
       // 16-byte-only aligned weights (exercises 128-bit 3D strided fallback).
+      Case{64, 33, 4, 4, false, true, 16},
       Case{128, 33, 4, 4, false, true, 16},
       Case{256, 33, 4, 4, true, false, 16},
   };

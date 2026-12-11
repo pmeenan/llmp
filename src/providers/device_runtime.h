@@ -141,15 +141,17 @@ inline PeakTops EstimatePeakTops(int major, int minor, int multiprocessors, int 
     fp8_ops = 4096.0;
     int8_ops = 4096.0;
   } else if (arch == 89) {
+    // GeForce sm_89 throttles FP16/BF16 -> FP32 (512 FLOPs/clk/SM), not INT8 -> INT32 (2048).
     bf16_ops = 512.0;
     fp8_ops = 1024.0;
-    int8_ops = 1024.0;
+    int8_ops = 2048.0;
   } else if (arch == 80) {
     bf16_ops = 1024.0;
     int8_ops = 2048.0;
   } else if (arch >= 86) {
+    // GeForce sm_86/sm_87 throttle FP16/BF16 -> FP32 (512 FLOPs/clk/SM), not INT8 -> INT32 (2048).
     bf16_ops = 512.0;
-    int8_ops = 1024.0;
+    int8_ops = 2048.0;
   } else if (arch >= 75) {
     int8_ops = 1024.0;
   }

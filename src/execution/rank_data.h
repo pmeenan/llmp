@@ -21,14 +21,22 @@ struct CapabilityQuery;
 // registry construction can consume temporary or assembled rank data safely.
 // Bounds are inclusive; zero K/N and an empty model are explicit wildcards.
 // Unmeasured formats/devices/batches retain the ordinary ladder.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct DeviceMeasuredRank {
-  std::string device_class, device_model;
+  std::string device_class{}, device_model{};
   std::uint32_t arch = 0, multiprocessors = 0;
+  // Optional capability and SM-budget matchers (0 = unbounded/unconstrained):
+  // when device_class is empty and arch/multiprocessors are 0, these select
+  // devices by queried hardware capabilities and SM count instead of SKU pins.
+  std::uint32_t min_features = 0;
+  std::uint32_t forbids_features = 0;
+  std::uint32_t min_multiprocessors = 0;
+  std::uint32_t max_multiprocessors = 0;
   ir::OpKey op{};
   format::Encoding encoding = format::Encoding::kF32;
   format::Layout layout = format::Layout::kDense;
   std::uint64_t rows_min = 1, rows_max = 1, k = 0, n = 0;
-  std::string implementation;
+  std::string implementation{};
   std::uint32_t rank = 0;
   format::EncodingParams params{};
   std::uint8_t stacked = 1;
@@ -36,6 +44,7 @@ struct DeviceMeasuredRank {
   // measured; another version leaves the row inert.
   std::uint32_t version = 1;
 };
+// NOLINTEND(readability-redundant-member-init)
 // A fused implementation measured against the planner's own decomposition of
 // the same node (benchmarks/fusion_ranks.cc: one graph planned with and
 // without `disable <pattern>`, lowered normally, both timed), as a coarse

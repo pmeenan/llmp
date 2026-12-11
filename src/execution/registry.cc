@@ -397,20 +397,38 @@ std::expected<Registry, PlanRejection> Registry::Create(std::vector<Implementati
   for (const auto& rank : ranks.records) {
     const auto implementation =
         std::ranges::find(implementations, rank.implementation, &Implementation::name);
-    if (rank.device_class.empty() || rank.rows_min > rank.rows_max || rank.stacked == 0 ||
-        implementation == implementations.end() || implementation->operation != rank.op ||
+    const bool has_device_selector = !rank.device_class.empty() || rank.min_features != 0 ||
+                                     rank.min_multiprocessors != 0 || rank.max_multiprocessors != 0;
+    const bool sm_range_valid =
+        rank.max_multiprocessors == 0 || rank.min_multiprocessors <= rank.max_multiprocessors;
+    if (!has_device_selector || !sm_range_valid || rank.rows_min > rank.rows_max ||
+        rank.stacked == 0 || implementation == implementations.end() ||
+        implementation->operation != rank.op ||
         static_cast<std::size_t>(rank.encoding) >= format::Encodings().size() ||
         static_cast<std::size_t>(rank.layout) >= format::Layouts().size())
       return Rejected(PlanError::kInvalid, 0, "malformed or unbound backend rank record");
   }
+  const auto sm_bounds = [](const DeviceMeasuredRank& r) -> std::pair<std::uint32_t, std::uint32_t> {
+    if (r.multiprocessors != 0) return {r.multiprocessors, r.multiprocessors};
+    return {r.min_multiprocessors,
+            r.max_multiprocessors == 0 ? std::numeric_limits<std::uint32_t>::max()
+                                       : r.max_multiprocessors};
+  };
   for (std::size_t i = 0; i < ranks.records.size(); ++i) {
     const auto& a = ranks.records[i];
+    const auto [a_sm_lo, a_sm_hi] = sm_bounds(a);
     for (std::size_t j = i + 1; j < ranks.records.size(); ++j) {
       const auto& b = ranks.records[j];
-      if (a.implementation == b.implementation && a.op == b.op &&
-          a.device_class == b.device_class &&
+      const auto [b_sm_lo, b_sm_hi] = sm_bounds(b);
+      const bool class_overlap =
+          a.device_class.empty() || b.device_class.empty() || a.device_class == b.device_class;
+      const bool arch_overlap = a.arch == 0 || b.arch == 0 || a.arch == b.arch;
+      const bool sm_overlap = a_sm_lo <= b_sm_hi && b_sm_lo <= a_sm_hi;
+      const bool feat_overlap = (a.min_features & b.forbids_features) == 0U &&
+                                (b.min_features & a.forbids_features) == 0U;
+      if (a.implementation == b.implementation && a.op == b.op && class_overlap &&
           (a.device_model.empty() || b.device_model.empty() || a.device_model == b.device_model) &&
-          a.arch == b.arch && a.multiprocessors == b.multiprocessors && a.encoding == b.encoding &&
+          arch_overlap && sm_overlap && feat_overlap && a.encoding == b.encoding &&
           a.layout == b.layout && a.params == b.params && a.stacked == b.stacked &&
           a.rows_min <= b.rows_max && b.rows_min <= a.rows_max &&
           (a.k == 0 || b.k == 0 || a.k == b.k) && (a.n == 0 || b.n == 0 || a.n == b.n))
@@ -527,10 +545,18 @@ std::optional<std::uint32_t> DeviceRank(const CapabilityQuery& query,
     for (const auto& operand : query.operands)
       if (operand.ne[2] != 1 || operand.ne[3] != 1) return {};
   for (const auto& record : table) {
+    const bool class_ok = record.device_class.empty() || record.device_class == query.device_class;
+    const bool model_ok = record.device_model.empty() || record.device_model == query.device_model;
+    const bool arch_ok = record.arch == 0 || record.arch == query.arch;
+    const bool sm_ok =
+        (record.multiprocessors == 0 || record.multiprocessors == query.multiprocessors) &&
+        (record.min_multiprocessors == 0 || query.multiprocessors >= record.min_multiprocessors) &&
+        (record.max_multiprocessors == 0 ||
+         (query.multiprocessors > 0 && query.multiprocessors <= record.max_multiprocessors));
+    const bool features_ok = (query.features & record.min_features) == record.min_features &&
+                             (query.features & record.forbids_features) == 0U;
     if (record.implementation == implementation && record.version == version &&
-        record.op == query.op && record.device_class == query.device_class &&
-        (record.device_model.empty() || record.device_model == query.device_model) &&
-        record.arch == query.arch && record.multiprocessors == query.multiprocessors &&
+        record.op == query.op && class_ok && model_ok && arch_ok && sm_ok && features_ok &&
         record.encoding == weight->encoding && record.layout == weight->layout &&
         record.params == weight->params && record.stacked == weight->stacked &&
         query.rows >= record.rows_min && query.rows <= record.rows_max &&
@@ -560,6 +586,11 @@ base::Sha256Digest RankDataDigest(const RankData& data) {
     Field(hash, std::format("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", r.arch, r.multiprocessors,
                             static_cast<unsigned>(r.encoding), static_cast<unsigned>(r.layout),
                             r.rows_min, r.rows_max, r.k, r.n, r.rank, r.version));
+    if (r.min_features != 0 || r.forbids_features != 0 || r.min_multiprocessors != 0 ||
+        r.max_multiprocessors != 0) {
+      Field(hash, std::format("caps:{}:{}:{}:{}", r.min_features, r.forbids_features,
+                              r.min_multiprocessors, r.max_multiprocessors));
+    }
     records.push_back(hash.Finish());
   }
   std::ranges::sort(records);

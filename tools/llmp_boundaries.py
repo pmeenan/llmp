@@ -306,8 +306,15 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         176: "Q8_0/Q5_K SMEM row stride (11 x 16 B = 44 uint32s): 0 bank conflicts",
         210: "sizeof(block_q6_K) exact on-disk block size in bytes",
     },
+    "src/kernels/ggml/q4k_q80_int8_mma.cuh": {
+        98816: "Minimum opt-in SMEM per block (96 KiB + 512 B) for 128x128 INT8 MMA kernels",
+    },
     "src/kernels/ggml/q4k_q80_int8_mma.cu": {
-        0x0F0F0F0F: "GGML Q4_K packed 4-byte low-nibble bitmask for m16n8k32 INT8 MMA",
+        0x08080808: "GGML Q4_0 packed 4-byte unsigned-to-signed offset (-8) for m16n8k32 INT8 MMA",
+        0x0F0F0F0F: "GGML Q4_0/Q4_1/Q5_0/Q5_1/Q4_K packed 4-byte low-nibble bitmask for m16n8k32 INT8 MMA",
+        0x00100000: "GGML Q5_0/Q5_1 byte-2 5th-bit mask (bit 20) in UnpackQ5Lo/UnpackQ5Hi",
+        0x10000000: "GGML Q5_0/Q5_1 byte-3 5th-bit mask (bit 28) in UnpackQ5Lo/UnpackQ5Hi",
+        0x10101010: "GGML Q5_0 packed 4-byte unsigned-to-signed offset (-16) for m16n8k32 INT8 MMA",
         176: "Q8_0 SMEM row stride (11 x 16 B = 44 uint32s): 0 bank conflicts for 4 x 34 B + alignment shift",
         4096: "Measured GB10 Q3_K/IQ4_XS dense MMA crossover (Q3_K wins +1.4..21.9% at M>=4096; IQ4_XS wins +1..48% at M>=4096)",
         6144: "Measured GB10 IQ4_NL dense MMA crossover (wins +29..39% at M>=6144 without regressing M<=4096)",

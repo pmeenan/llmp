@@ -143,18 +143,42 @@ void MmqCase(ggml_type type, ggml_prec precision, ggml_backend_cuda_context& con
       }
       break;
     }
-    case GGML_TYPE_Q4_1:
-      mul_mat_q_case<GGML_TYPE_Q4_1, GGML_PREC_Q8>(context, args, stream);
+    case GGML_TYPE_Q4_1: {
+      const int cc = ggml_cuda_info().devices[context.device].cc;
+      if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, false, dst_used));
+      } else {
+        mul_mat_q_case<GGML_TYPE_Q4_1, GGML_PREC_Q8>(context, args, stream);
+      }
       break;
-    case GGML_TYPE_Q5_0:
-      mul_mat_q_case<GGML_TYPE_Q5_0, GGML_PREC_Q8>(context, args, stream);
+    }
+    case GGML_TYPE_Q5_0: {
+      const int cc = ggml_cuda_info().devices[context.device].cc;
+      if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, false, dst_used));
+      } else {
+        mul_mat_q_case<GGML_TYPE_Q5_0, GGML_PREC_Q8>(context, args, stream);
+      }
       break;
-    case GGML_TYPE_Q5_1:
-      mul_mat_q_case<GGML_TYPE_Q5_1, GGML_PREC_Q8>(context, args, stream);
+    }
+    case GGML_TYPE_Q5_1: {
+      const int cc = ggml_cuda_info().devices[context.device].cc;
+      if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, false, dst_used));
+      } else {
+        mul_mat_q_case<GGML_TYPE_Q5_1, GGML_PREC_Q8>(context, args, stream);
+      }
       break;
-    case GGML_TYPE_Q4_0:
-      mul_mat_q_case<GGML_TYPE_Q4_0, GGML_PREC_Q8>(context, args, stream);
+    }
+    case GGML_TYPE_Q4_0: {
+      const int cc = ggml_cuda_info().devices[context.device].cc;
+      if (ggml_cuda_mmq_llmp_column_group_override == 0 && CanUseQ4KQ80Int8Mma(cc, args)) {
+        CUDA_CHECK(LaunchQ4KQ80Int8Mma(args, stream, false, dst_used));
+      } else {
+        mul_mat_q_case<GGML_TYPE_Q4_0, GGML_PREC_Q8>(context, args, stream);
+      }
       break;
+    }
     case GGML_TYPE_Q2_0:
       mul_mat_q_case<GGML_TYPE_Q2_0, GGML_PREC_Q8>(context, args, stream);
       break;
@@ -392,8 +416,9 @@ int PairListJ(const LaunchContext& launch, const ggml_tensor* first, const ggml_
       if (cols_opt > 64 && ntj128 <= 65535 && first->src[0]->ne[1] % 128 == 0 && aligned_w) {
         return 128;
       }
-    } else if ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
-                type == GGML_TYPE_Q8_0) &&
+    } else if ((type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 ||
+                type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+                type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0) &&
                precision == GGML_PREC_Q8 && ggml_cuda_mmq_llmp_column_group_override == 0 &&
                first->src[0]->nb[1] == second->src[0]->nb[1] &&
                first->src[0]->nb[2] == second->src[0]->nb[2]) {
@@ -921,9 +946,10 @@ std::expected<void, KernelFailure> MulMatQ(LaunchContext& launch, ggml_tensor* n
   const bool use_mxfp4_f8 = w_type == GGML_TYPE_MXFP4 && w_prec == GGML_PREC_F8;
   const bool use_q4k_q80_mma =
       ampere_mma_available(cc) &&
-      (w_type == GGML_TYPE_Q2_K || w_type == GGML_TYPE_Q3_K || w_type == GGML_TYPE_Q4_K ||
-       w_type == GGML_TYPE_Q5_K || w_type == GGML_TYPE_Q6_K || w_type == GGML_TYPE_Q8_0 ||
-       w_type == GGML_TYPE_IQ4_NL || w_type == GGML_TYPE_IQ4_XS);
+      (w_type == GGML_TYPE_Q4_0 || w_type == GGML_TYPE_Q4_1 || w_type == GGML_TYPE_Q5_0 ||
+       w_type == GGML_TYPE_Q5_1 || w_type == GGML_TYPE_Q2_K || w_type == GGML_TYPE_Q3_K ||
+       w_type == GGML_TYPE_Q4_K || w_type == GGML_TYPE_Q5_K || w_type == GGML_TYPE_Q6_K ||
+       w_type == GGML_TYPE_Q8_0 || w_type == GGML_TYPE_IQ4_NL || w_type == GGML_TYPE_IQ4_XS);
   const bool prec_fallback_q8 =
       (node->op_params[3] == GGML_PREC_F8 || node->op_params[3] == GGML_PREC_Q4) &&
       w_prec == GGML_PREC_Q8 && (w_type == GGML_TYPE_MXFP4 || w_type == GGML_TYPE_NVFP4);
@@ -1163,7 +1189,6 @@ bool MulMatQGluFusible(const LaunchContext& launch, const ggml_tensor* gate, con
   if (gate == nullptr || up == nullptr || glu == nullptr || up->op != GGML_OP_MUL_MAT ||
       gate->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU || glu->src[0] != gate ||
       glu->src[1] != up || glu->op_params[1] != 0 ||
-      !ggml_cuda_mmq_fusion_supported(up->src[0]->type) ||
       ggml_cuda_mmq_needs_fallback(up->src[0]->ne[1]) || up->src[0]->type != gate->src[0]->type ||
       !ggml_are_same_shape(up->src[0], gate->src[0]) ||
       !ggml_are_same_stride(up->src[0], gate->src[0]) || up->src[1] != gate->src[1] ||
@@ -1171,6 +1196,30 @@ bool MulMatQGluFusible(const LaunchContext& launch, const ggml_tensor* gate, con
       glu->type != GGML_TYPE_F32 || !ggml_are_same_shape(up, glu) || !ggml_is_contiguous(glu) ||
       up->op_params[3] != gate->op_params[3]) {
     return false;
+  }
+  const ggml_type type = up->src[0]->type;
+  const auto& dev = Device(launch);
+  const bool upstream_fusion = ggml_cuda_mmq_fusion_supported(type);
+  const bool int8_mma_fusion_type =
+      type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 ||
+      type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K ||
+      type == GGML_TYPE_IQ4_NL;
+  if (!upstream_fusion) {
+    if (!int8_mma_fusion_type || ggml_cuda_mmq_llmp_column_group_override != 0 ||
+        !ampere_mma_available(dev.cc) || dev.smpbo < kInt8MmaMinSmemBytes ||
+        (up->src[0]->data != nullptr &&
+         (reinterpret_cast<std::uintptr_t>(up->src[0]->data) & 15U) != 0) ||
+        (gate->src[0]->data != nullptr &&
+         (reinterpret_cast<std::uintptr_t>(gate->src[0]->data) & 15U) != 0)) {
+      return false;
+    }
+    if ((type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 ||
+         type == GGML_TYPE_Q5_1) &&
+        (up->src[0]->ne[0] % QK_K != 0 || (up->src[0]->nb[1] & 15U) != 0 ||
+         (up->src[0]->ne[2] > 1 && (up->src[0]->nb[2] & 15U) != 0) ||
+         (up->src[0]->ne[3] > 1 && (up->src[0]->nb[3] & 15U) != 0))) {
+      return false;
+    }
   }
   switch (ggml_get_glu_op(glu)) {
     case GGML_GLU_OP_SWIGLU:
@@ -1185,7 +1234,7 @@ bool MulMatQGluFusible(const LaunchContext& launch, const ggml_tensor* gate, con
     default:
       return false;
   }
-  if (!turing_mma_available(Device(launch).cc) || !CheckMulMatQ(gate) || !CheckMulMatQ(up)) {
+  if (!turing_mma_available(dev.cc) || !CheckMulMatQ(gate) || !CheckMulMatQ(up)) {
     return false;
   }
   auto path = SelectMulMatQ(launch, up);
@@ -1240,9 +1289,10 @@ std::expected<void, KernelFailure> MulMatQGlu(LaunchContext& launch, ggml_tensor
   const ggml_prec prec_src1 = PackingPrecision(up, cc);
   const ggml_type type = up->src[0]->type;
   if (ggml_cuda_mmq_llmp_column_group_override == 0 && ampere_mma_available(cc) &&
-      (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ||
-       type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
-       type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS)) {
+      (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 ||
+       type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K ||
+       type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+       type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS)) {
     const auto chosen = ChosenTile(launch, type, prec_src1, up->src[0]->ne[1], up->ne[1]);
     if (!chosen) return std::unexpected(chosen.error());
     const int j_best = chosen->J;
