@@ -2626,7 +2626,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       }
       if (fill > rows.size()) {
         while (rows.size() < fill) rows.push_back(rows.back());
-        u.slot_padded = true;
+        if (target_history) u.slot_padded = true;
       }
     } else if (hybrid_any_history && work[i].greedy && !mode_.row_invariant) {
       // At C >= 3, pad hybrid waves to the wave's single uniform power-of-two

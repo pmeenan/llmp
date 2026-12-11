@@ -1186,9 +1186,8 @@ TEST_F(Qwen38MoeTest, TheChecksRefuseWhatTheKernelsCannotRun) {
     TensorArena::Bind(node, Allocate(ggml_nbytes(node)));
     return node;
   };
-  // Sixteen tokens for the vector product (a wave's shared product), and not
-  // seventeen.
-  constexpr std::int64_t kMost = kg::kMoeGemvWaveTokens;
+  // Up to kMoeGemvSparseMaxTokens (64) for the vector product, and not one more.
+  constexpr std::int64_t kMost = kg::kMoeGemvSparseMaxTokens;
   ggml_tensor* x17 = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, 1, kMost + 1),
                           std::vector<float>(static_cast<std::size_t>(kWidth * (kMost + 1)), 1.0f));
   ggml_tensor* ids17 =

@@ -361,7 +361,12 @@ TEST_F(AnchoredDrafterTest, PassesSitAtTheAnchorReadingTheTapThenTheirCarry) {
       }
     }
     // The drafts' shapes: one joined step a pass, each owner at its anchor,
-    // reading the target's cells before it.
+    // reading the target's cells before it; multi-slot non-row-invariant kDraft
+    // unifies read_cells to the wave maximum (WaveComposer::Finish).
+    std::uint32_t widest_read = 0;
+    for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+      widest_read = std::max(widest_read, (past[slot] + 255) / 256 * 256);
+    }
     std::size_t drafts = 0;
     for (std::size_t i = built; i < source_->built().size(); ++i) {
       const auto& b = source_->built()[i];
@@ -371,7 +376,7 @@ TEST_F(AnchoredDrafterTest, PassesSitAtTheAnchorReadingTheTapThenTheirCarry) {
       for (const pl::Segment& s : b.shape.segments) {
         EXPECT_EQ(s.past, past[s.slot]);
         EXPECT_EQ(s.rows, 1U);
-        EXPECT_EQ(s.read_cells, (past[s.slot] + 255) / 256 * 256);
+        EXPECT_EQ(s.read_cells, widest_read);
       }
     }
     // Built once a unit at most: its shape repeats in every pass.

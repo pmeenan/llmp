@@ -485,10 +485,13 @@ Status Llm::Prewarm() {
                       sampled, row_invariant, capture, past);
   };
 
-  const auto add_prefill_chunks = [&]() -> std::uint32_t {
-    if (max_rows_ == 0) return 0U;
+  const auto add_primary_prefill = [&]() {
+    if (max_rows_ == 0) return;
     add_composed(0, planner::Phase::kPrefill, 1U, max_rows_, 1U, device_greedy_, false, false,
                  en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/0U);
+  };
+  const auto add_doubled_prefill = [&]() -> std::uint32_t {
+    if (max_rows_ == 0) return 0U;
     if (settings_.prefill_chunk.source == SettingSource::kOverride) return max_rows_;
     std::uint32_t layout_max = std::min(context_, runner_->slots().layout(0).max_rows);
     if (caps_.max_segment_rows != 0) {
@@ -509,7 +512,8 @@ Status Llm::Prewarm() {
     // Non-speculative models: lower the primary full-chunk prefill plan (and
     // its doubled adaptive chunk when not overridden, so long prefills pay no
     // lazy lowering) and capture C=1/2/4 decode graphs.
-    add_prefill_chunks();
+    add_primary_prefill();
+    (void)add_doubled_prefill();
     for (const std::uint32_t w : {1U, 2U, 3U, 4U}) {
       if (w <= slots_) {
         add_composed(0, planner::Phase::kDecode, w, 1U, 1U, device_greedy_, false, false,
@@ -752,36 +756,9 @@ Status Llm::Prewarm() {
       }
     }
   }
-  // Warm full-chunk prefill (and doubled adaptive chunk when not overridden),
-  // headless autoregressive drafter catch-up/drain plans (lowering only), and
-  // C=1/2/3/4 plain decode for all speculative models.
-  const std::uint32_t prewarmed_chunk = add_prefill_chunks();
-  for (const auto& draft : mode.drafters) {
-    if (!draft.catch_up || draft.shape != en::DrafterSpec::Shape::kAutoregressive ||
-        draft.anchored || draft.borrows_target) {
-      continue;
-    }
-    if (draft.stage >= runner_->slots().stages()) continue;
-    const std::uint32_t draft_ctx = runner_->slots().context(draft.stage);
-    const std::uint32_t draft_cap = std::min(runner_->slots().layout(draft.stage).max_rows,
-                                             draft_ctx > 1U ? draft_ctx - 1U : 0U);
-    if (draft_cap == 0U) continue;
-    if (max_rows_ > 1U) {
-      add_composed(draft.stage, planner::Phase::kDraft, 1U, std::min(max_rows_ - 1U, draft_cap),
-                   0U, false, false, false, en::ModelRunner::PrewarmItem::Capture::kNone);
-    }
-    if (prewarmed_chunk > max_rows_ && prewarmed_chunk > 1U) {
-      add_composed(draft.stage, planner::Phase::kDraft, 1U,
-                   std::min(prewarmed_chunk - 1U, draft_cap), 0U, false, false, false,
-                   en::ModelRunner::PrewarmItem::Capture::kNone);
-    }
-    for (const std::uint32_t drain_rows : {4U, 8U, 16U}) {
-      if (drain_rows <= draft_cap) {
-        add_composed(draft.stage, planner::Phase::kDraft, 1U, drain_rows, 0U, false, false, false,
-                     en::ModelRunner::PrewarmItem::Capture::kNone);
-      }
-    }
-  }
+  // Warm full-chunk prefill (lowering only) and C=1/2/3/4 plain decode for all
+  // speculative models (first decode, adaptive_ema pause, or selector w=0).
+  add_primary_prefill();
   for (const std::uint32_t w : {1U, 2U, 3U, 4U}) {
     if (w <= slots_) {
       add_composed(0, planner::Phase::kDecode, w, 1U, 1U, device_greedy_, false, false,
@@ -884,6 +861,37 @@ Status Llm::Prewarm() {
         if (below_cells != base_cells && below_cells != long_cells) {
           add_long_context(below_past);
         }
+      }
+    }
+  }
+  // Secondary lowering-only plans (doubled adaptive prefill chunk and headless
+  // autoregressive drafter catch-up/drain plans) are queued after hot captured
+  // decode/verify/long-context plans so they never starve captured plans under
+  // tight plan_floor_bytes headroom.
+  const std::uint32_t prewarmed_chunk = add_doubled_prefill();
+  for (const auto& draft : mode.drafters) {
+    if (!draft.catch_up || draft.shape != en::DrafterSpec::Shape::kAutoregressive ||
+        draft.anchored || draft.borrows_target) {
+      continue;
+    }
+    if (draft.stage >= runner_->slots().stages()) continue;
+    const std::uint32_t draft_ctx = runner_->slots().context(draft.stage);
+    const std::uint32_t draft_cap = std::min(runner_->slots().layout(draft.stage).max_rows,
+                                             draft_ctx > 1U ? draft_ctx - 1U : 0U);
+    if (draft_cap == 0U) continue;
+    if (max_rows_ > 1U) {
+      add_composed(draft.stage, planner::Phase::kDraft, 1U, std::min(max_rows_ - 1U, draft_cap),
+                   0U, false, false, false, en::ModelRunner::PrewarmItem::Capture::kNone);
+    }
+    if (prewarmed_chunk > max_rows_ && prewarmed_chunk > 1U) {
+      add_composed(draft.stage, planner::Phase::kDraft, 1U,
+                   std::min(prewarmed_chunk - 1U, draft_cap), 0U, false, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kNone);
+    }
+    for (const std::uint32_t drain_rows : {4U, 8U, 16U}) {
+      if (drain_rows <= draft_cap) {
+        add_composed(draft.stage, planner::Phase::kDraft, 1U, drain_rows, 0U, false, false, false,
+                     en::ModelRunner::PrewarmItem::Capture::kNone);
       }
     }
   }

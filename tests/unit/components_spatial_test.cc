@@ -2271,11 +2271,12 @@ TEST(SpatialComponentsTest, SourceAxesUseNormalOffsetsAndIndependentNegativePosi
   const auto* definition = Find(rotate.kind, rotate.version);
   ASSERT_NE(definition, nullptr);
   // Every parameter given explicitly but INK-3c's Inkling extras, INK-4a's
-  // kv_streams, EMB's bidirectional, and DFlash2's injected_causal (off by
+  // kv_streams, EMB's bidirectional, DFlash2's injected_causal, Inkling's
+  // ctx_fuse_normalized, and uP/Granite's residual_scale (off/1.0 by
   // default): attention.dense declares more than a spec may give
   // (spec::kMaxParams).
   ASSERT_LE(rotate.params.size(), spec::kMaxParams);
-  ASSERT_EQ(rotate.params.size(), definition->params.size() - 20);
+  ASSERT_EQ(rotate.params.size(), definition->params.size() - 22);
   for (const auto& given : rotate.params)
     EXPECT_TRUE(std::ranges::any_of(definition->params, [&](const auto& declared) {
       return declared.name == given.name;

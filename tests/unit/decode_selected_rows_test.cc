@@ -1807,7 +1807,7 @@ TEST(DecodeSelectedRows, DenseQ8F32VectorPreferenceUsesRealBackendAndMeasuredRan
                             .k = 256,
                             .n = 128,
                             .arch = 121,
-                            .features = ex::kBf16Mma,
+                            .features = ex::kBf16Mma | ex::kInt8Mma,
                             .capturable = true,
                             .device_class = "sm_121",
                             .device_model = "NVIDIA GB10",
@@ -1837,11 +1837,17 @@ TEST(DecodeSelectedRows, DenseQ8F32VectorPreferenceUsesRealBackendAndMeasuredRan
     EXPECT_TRUE(std::ranges::contains(batched, vector));
     operands[0].ne[dimension] = operands[1].ne[dimension] = operands[2].ne[dimension] = 1;
   }
-  query.arch = 75;
+  query.features = ex::kNone;
   EXPECT_EQ(implementation.capability->priority_for(query), 3U);
-  query.arch = 86;
+  query.features = ex::kBf16Mma | ex::kInt8Mma;
+  query.l2_cache_bytes = 6ULL << 20U;  // small-L2 (< 16 MiB): rows >= 2 hands off to VecQ
+  EXPECT_EQ(implementation.capability->priority_for(query), 3U);
+  query.rows = operands[1].ne[1] = operands[2].ne[1] = 1;
   EXPECT_EQ(implementation.capability->priority_for(query), 16U);
-  query.arch = 121;
+  query.rows = operands[1].ne[1] = operands[2].ne[1] = 2;
+  query.l2_cache_bytes = 24ULL << 20U;  // >= 16 MiB L2: keeps F32 vector preference
+  EXPECT_EQ(implementation.capability->priority_for(query), 16U);
+  query.l2_cache_bytes = 0;
   query.policy.vector_rows = 1;
   EXPECT_FALSE(std::ranges::contains(ex::Candidates(registry, query), vector));
   query.policy.vector_rows = 0;
@@ -1864,7 +1870,7 @@ TEST(DecodeSelectedRows, AdmittedDenseQ8UsesI16WithoutRestoringVecQ) {
   auto model = sp::Synthesize(sp::mappings::Gemma2Mapping(), weights, values).value();
   const pl::DeviceFacts device{.device_class = "sm_121",
                                .arch = 121,
-                               .features = llmp::execution::kBf16Mma,
+                               .features = llmp::execution::kBf16Mma | llmp::execution::kInt8Mma,
                                .device_model = "NVIDIA GB10",
                                .multiprocessors = 48};
   llmp::base::Sha256Digest digest{};
@@ -2184,7 +2190,8 @@ TEST(DecodeSelectedRows, I16NumericalProofRejectsWrongChangeRoleShapeAndStage) {
   const auto graph = std::move(builder).Finish().value();
   const auto source_hash = llmp::base::Sha256{}.Update("synthetic unit source").Finish();
   const auto semantic = llmp::base::Sha256{}.Update("synthetic unit spec").Finish();
-  const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
+  const pl::DeviceFacts device{
+      .device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma | ex::kInt8Mma};
   for (unsigned wrong = 0; wrong < 7; ++wrong) {
     pl::NumericalQualification grant{
         .change = pl::NumericalChange::kBlock32I16ProductInput,
@@ -2251,7 +2258,8 @@ TEST(DecodeSelectedRows, I16CandidateLeavesRoutedAndOrdinaryGluContractsUnchange
   implementations.insert(implementations.end(), decoded.begin(), decoded.end());
   const auto registry =
       ex::Registry::Create(std::move(implementations), kg::MeasuredRanks()).value();
-  const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
+  const pl::DeviceFacts device{
+      .device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma | ex::kInt8Mma};
   for (const bool routed : {false, true}) {
     ir::Builder builder;
     builder.SetOwner(0);
@@ -2297,7 +2305,8 @@ TEST(DecodeSelectedRows, SharedI16RealRegistryPreservesEveryProductsQualificatio
   implementations.insert(implementations.end(), decoded.begin(), decoded.end());
   const auto registry =
       ex::Registry::Create(std::move(implementations), kg::MeasuredRanks()).value();
-  const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
+  const pl::DeviceFacts device{
+      .device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma | ex::kInt8Mma};
   ir::Builder b;
   b.SetOwner(0);
   b.SetComponent(kWeight.component);

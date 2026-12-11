@@ -697,6 +697,30 @@ inline void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = 
     const auto it = input_bytes.find(slot.tensor.v);
     ASSERT_NE(it, input_bytes.end())
         << tc.ref.kind << " (" << tc.label << ") missing input tensor " << slot.tensor.v;
+    if (slot.kind == kn::InputKind::kBlockPositions && slot.step_window) {
+      // Lowering scopes fused QSA kBlockPositions to the O(chunk) step window
+      // [first_block, first_block + slot.read) per section; slice from the
+      // full-context reference input_bytes using the same first_block offset.
+      ASSERT_LT(slot.segment, tc.shape.segments.size());
+      ASSERT_GT(slot.cells.block, 0U);
+      const std::uint32_t sections = std::max<std::uint32_t>(slot.sections, 1U);
+      const std::size_t section_bytes = it->second.size() / sections;
+      ASSERT_EQ(section_bytes * sections, it->second.size());
+      const std::size_t total_blocks = section_bytes / sizeof(std::int32_t);
+      const std::uint64_t first_block =
+          std::uint64_t{tc.shape.segments[slot.segment].past} / slot.cells.block;
+      ASSERT_LE(first_block + slot.read, total_blocks);
+      const std::size_t window_section_bytes = slot.read * sizeof(std::int32_t);
+      std::vector<std::byte> window(sections * window_section_bytes);
+      for (std::uint32_t sec = 0; sec < sections; ++sec) {
+        const std::size_t src_off = sec * section_bytes + first_block * sizeof(std::int32_t);
+        std::memcpy(window.data() + sec * window_section_bytes, it->second.data() + src_off,
+                    window_section_bytes);
+      }
+      ASSERT_EQ(window.size(), slot.bytes)
+          << tc.ref.kind << " (" << tc.label << ") input size mismatch";
+      it->second = std::move(window);
+    }
     ASSERT_EQ(it->second.size(), slot.bytes)
         << tc.ref.kind << " (" << tc.label << ") input size mismatch";
     mem.Upload(slot.device_address, it->second);

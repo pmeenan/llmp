@@ -3304,8 +3304,17 @@ TEST_F(EngineLlmTest, DrafterlessFilledVerifyKeepsTheGreedyChainAndCountsOnlyDra
       built, [&](const auto& b) { return wave(b) && b.shape.segments[1].rows == 3; }));
   EXPECT_TRUE(std::ranges::any_of(
       built, [&](const auto& b) { return wave(b) && b.shape.segments[1].rows == 4; }));
-  EXPECT_EQ(llm_->counts().drafted - before.drafted, solo_drafted);
-  EXPECT_EQ(llm_->counts().accepted - before.accepted, solo_accepted);
+  // Filler rows are never counted as drafts; at C >= 2, drafterless history
+  // also skips 1-2 draft tail waves (min_avail = 3), so C = 2 drafts/accepts
+  // no more than the isolated solo runs and matches per-request totals.
+  const auto drafted = llm_->counts().drafted - before.drafted;
+  const auto accepted = llm_->counts().accepted - before.accepted;
+  EXPECT_GT(drafted, 0U);
+  EXPECT_EQ(drafted, outputs[0].drafted + outputs[1].drafted);
+  EXPECT_EQ(accepted, outputs[0].accepted + outputs[1].accepted);
+  EXPECT_LE(drafted, solo_drafted);
+  EXPECT_LE(accepted, solo_accepted);
+  EXPECT_LE(accepted, drafted);
 }
 
 // Exact verify (D-092, mode.row_invariant) with a filled verify: the real rows
@@ -3390,10 +3399,11 @@ TEST_F(EngineLlmTest, DrafterlessKeptFillerIsReplyNotAcceptedDrafts) {
   };
   source_->options().transform_native_token = [](pl::Phase, std::int32_t, std::int32_t,
                                                  std::int32_t) { return 10; };
-  // The first proposes three drafts from its first step; the second, after
-  // its first token (10), finds 5 6 7 10 continuing 10 10 1 and 10 10 2: it
-  // proposes 10 10 (three rows), filled to four with a 10 the head keeps.
-  const std::vector<std::int32_t> repeating{10, 10, 10, 10, 10, 10};
+  // The first proposes three drafts (10, 10, 10) from its first step; the
+  // second, after its first token (10), finds 5 6 7 10 continuing 10 10 1 and
+  // 10 10 2: it proposes 10 10 (three rows), filled to four with a 10 the head
+  // keeps.
+  const std::vector<std::int32_t> repeating{1, 2, 3, 10, 10, 10, 10, 1, 2, 3};
   const std::vector<std::int32_t> partial{5, 6,  7,  10, 10, 10, 1, 5, 6,
                                           7, 10, 10, 10, 2,  0,  5, 6, 7};
   const std::array<const std::vector<std::int32_t>*, 2> prompts{&repeating, &partial};
@@ -3471,7 +3481,7 @@ TEST_F(EngineLlmTest, DrafterlessSampledFillVerifyNeverAcceptsTrailingFiller) {
   // Branch 0 proposes 3 drafts (4 rows); branch 1 is a sampled branch whose
   // prompt has no repeating 4-gram at all, so it proposes 0 drafts on its
   // first step and is filled to 4 rows with filler token 10.
-  const std::vector<std::int32_t> repeating{10, 10, 10, 10, 10, 10};
+  const std::vector<std::int32_t> repeating{1, 2, 3, 10, 10, 10, 10, 1, 2, 3};
   const std::vector<std::int32_t> unique{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
   const std::array<const std::vector<std::int32_t>*, 2> prompts{&repeating, &unique};
   Open({&BranchAt(0), &BranchAt(1)});
@@ -5486,7 +5496,9 @@ TEST_F(EngineLlmTest, PrewarmLongContextCoversDecode8kReadBucketAndVerifyWidths)
   });
   EXPECT_TRUE(saw_decode_10k);
   EXPECT_TRUE(saw_draft_10k);
-  EXPECT_FALSE(saw_draft_8k);
+  // Wave 4F-1 also prewarms the below-8K bucket (below_past = 8192 - 256 -> 8192)
+  // when align0 < 8192 so ~8K prompts avoid cold lowering on both sides of 8192.
+  EXPECT_TRUE(saw_draft_8k);
   for (const std::uint32_t r : {1U, 2U, 3U, 4U, 8U, 16U}) {
     EXPECT_TRUE(verify_10k_rows.contains(r)) << "missing 10240-bucket kVerify rows=" << r;
   }
