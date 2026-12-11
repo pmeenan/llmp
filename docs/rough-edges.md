@@ -28,6 +28,12 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-095: Workstation agent daemon cgroup caps memory at 32 GiB and parallel CUDA builds OOM-kill the daemon  (2026-12-10, status: worked-around)
+
+- **Environment:** x86-64 Ubuntu 26.04 workstation (61 GiB physical RAM, 0 swap), running agents under `antigravity-cli-daemon.service` (user systemd unit with a 32 GiB cgroup `MemoryMax`), plus `/tmp` mounted on a 31 GiB `tmpfs`.
+- **Observed:** Running two parallel `nvcc`/`clang++` CUDA builds (`cicc`/`ptxas` at unconstrained `-j`) inside the daemon's cgroup spiked unit memory to `31.9G` and triggered the kernel OOM killer (`antigravity-cli-daemon.service: Failed with result 'oom-kill'`, killing and restarting the daemon and all active subagent background tasks), even while the host had 28+ GiB RAM free. Separately, killed/aborted `nvcc` runs left ~25 GiB of orphaned `tmpxft_*` files in `/tmp` (`tmpfs`), causing subsequent `nvcc` runs to fail with `Disk quota exceeded` and eating host RAM.
+- **Workaround / rule:** On the workstation, run at most **one** heavy CUDA build at a time, cap build parallelism (`CMAKE_BUILD_PARALLEL_LEVEL=6` / `-j6`), pass `TMPDIR=~/llmp-scratch/tmp` for CUDA builds (keeping `tmpxft_*` off `/tmp` tmpfs), and periodically clear stale `tmpxft_*` files from `/tmp` (`find /tmp -maxdepth 1 -user "$USER" -name 'tmpxft_*' -mmin +5 -delete`).
+
 ## RE-094: A de-interleaved NVFP4 gate/up table's block scales were written in row order under a scale-atom layout  (2026-11-21, status: fixed, slice INK-4b)
 Environment: the ModelOpt parameter-group reader (INK-4a) relays out an interleaved w13 with `AffinePackKind::kDeinterleavePlanes`; the expert relayout then declares the stacked table `scale_atoms`.
 Observed: `indexed_parts.cc` set `scale_atoms` only on `kTransposePlanes` packs, so the de-interleave route wrote plain row-ordered block scales that the grouped GEMM read as 128 x 4 atoms: every NVFP4 gate/up product ran with permuted scales. Coherent greedy text, but Inkling's teacher-forced NLL 0.24 nats from the truth (2.5x vLLM's), flat from position 1. INK-3b's MoE gate missed it because its golden test relays out the checkpoint itself, not through the importer.
