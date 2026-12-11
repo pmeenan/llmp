@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 
 namespace llmp::execution {
 
@@ -356,13 +357,23 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   const auto wave_width = static_cast<std::uint32_t>(profiles.size());
   const std::size_t band = ContextBand(max_past_positions);
 
-  // Cold-start / short-prompt guard: on C == 1 short prompts, stay at
-  // max_depth (snapped to allowed cap) until enough steps have been observed so
-  // high-acceptance code prompts are never penalized during warm-up.
-  if (wave_width == 1U && max_past_positions < kShortPromptLimit && profiles[0] != nullptr &&
-      profiles[0]->Steps(ProposalSource::kLearnedDrafter) < kColdStartSteps) {
+  std::uint64_t min_profile_steps = std::numeric_limits<std::uint64_t>::max();
+  bool has_profile = false;
+  for (const AcceptanceProfile* p : profiles) {
+    if (p == nullptr) continue;
+    has_profile = true;
+    min_profile_steps = std::min(min_profile_steps, p->Steps(ProposalSource::kLearnedDrafter));
+  }
+  if (!has_profile) min_profile_steps = 0U;
+
+  // Cold-start guard: hold at full width through band <= 2 (< 32K) for C <= 2
+  // so 8K prompts observe true acceptance instead of collapsing on the 0.50
+  // prior; cap to <= 3 for wider waves (C >= 3) or >= 32K context (band >= 3).
+  if (has_profile && min_profile_steps < kColdStartSteps) {
+    const std::uint32_t cap = (wave_width <= 2U && band <= 2U)
+                                  ? std::min(max_depth_, max_allowed_width)
+                                  : std::min({max_depth_, max_allowed_width, 3U});
     std::uint32_t w = 0U;
-    const std::uint32_t cap = std::min(max_depth_, max_allowed_width);
     for (const std::uint32_t b : buckets_) {
       if (b <= cap) w = b;
     }
@@ -377,8 +388,10 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   // being recorded in this cell, sample w == 0 (drafter skipped) to measure
   // true plain_ms so multi-slot or low-acceptance waves never rely on the
   // prior plain/draft ratio (or verify-only derived plain_ms) when deciding
-  // whether drafting beats plain decode.
-  if (best_w > 0U && state.steps_since_probe >= 1U &&
+  // whether drafting beats plain decode. Guarded on min_profile_steps >=
+  // kColdStartSteps so it never fires before cold-start has observed the actual
+  // acceptance profile.
+  if (best_w > 0U && state.steps_since_probe >= 1U && min_profile_steps >= kColdStartSteps &&
       (wave_width >= 2U || AvgExpectedTokens(profiles, best_w) < 3.0)) {
     const CostCell& cell = costs_[WaveIndex(wave_width)][band];
     const bool has_direct_plain = cell.timings[0].count > 0U || cell.seeded_plain;

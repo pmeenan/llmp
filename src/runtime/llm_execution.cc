@@ -485,15 +485,31 @@ Status Llm::Prewarm() {
                       sampled, row_invariant, capture, past);
   };
 
+  const auto add_prefill_chunks = [&]() -> std::uint32_t {
+    if (max_rows_ == 0) return 0U;
+    add_composed(0, planner::Phase::kPrefill, 1U, max_rows_, 1U, device_greedy_, false, false,
+                 en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/0U);
+    if (settings_.prefill_chunk.source == SettingSource::kOverride) return max_rows_;
+    std::uint32_t layout_max = std::min(context_, runner_->slots().layout(0).max_rows);
+    if (caps_.max_segment_rows != 0) {
+      layout_max = std::min(layout_max, caps_.max_segment_rows);
+    }
+    const std::uint32_t doubled =
+        max_rows_ <= layout_max / 2U ? max_rows_ * 2U : layout_max;
+    if (doubled > max_rows_) {
+      add_composed(0, planner::Phase::kPrefill, 1U, doubled, 1U, device_greedy_, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/0U);
+      return doubled;
+    }
+    return max_rows_;
+  };
+
   constexpr std::array<std::uint32_t, 3> kWidths{1U, 2U, 4U};
   if (!speculate_ || (!drafted_ && !has_history_) || !speculative_ || verify_rows_ <= 1) {
-    // Non-speculative models: lower the primary full-chunk prefill plan (so the
-    // first long prefill pays no lazy lowering) and capture C=1/2/4 decode
-    // graphs (warming CUDA modules and avoiding first-step capture stalls).
-    if (max_rows_ > 0) {
-      add_composed(0, planner::Phase::kPrefill, 1U, max_rows_, 1U, device_greedy_, false, false,
-                   en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/0U);
-    }
+    // Non-speculative models: lower the primary full-chunk prefill plan (and
+    // its doubled adaptive chunk when not overridden, so long prefills pay no
+    // lazy lowering) and capture C=1/2/4 decode graphs.
+    add_prefill_chunks();
     for (const std::uint32_t w : {1U, 2U, 3U, 4U}) {
       if (w <= slots_) {
         add_composed(0, planner::Phase::kDecode, w, 1U, 1U, device_greedy_, false, false,
@@ -736,11 +752,35 @@ Status Llm::Prewarm() {
       }
     }
   }
-  // Warm full-chunk prefill (lowering only) and C=1/2/3/4 plain decode for all
-  // speculative models (first decode, adaptive_ema pause, or selector w=0).
-  if (max_rows_ > 0) {
-    add_composed(0, planner::Phase::kPrefill, 1U, max_rows_, 1U, device_greedy_, false, false,
-                 en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/0U);
+  // Warm full-chunk prefill (and doubled adaptive chunk when not overridden),
+  // headless autoregressive drafter catch-up/drain plans (lowering only), and
+  // C=1/2/3/4 plain decode for all speculative models.
+  const std::uint32_t prewarmed_chunk = add_prefill_chunks();
+  for (const auto& draft : mode.drafters) {
+    if (!draft.catch_up || draft.shape != en::DrafterSpec::Shape::kAutoregressive ||
+        draft.anchored || draft.borrows_target) {
+      continue;
+    }
+    if (draft.stage >= runner_->slots().stages()) continue;
+    const std::uint32_t draft_ctx = runner_->slots().context(draft.stage);
+    const std::uint32_t draft_cap = std::min(runner_->slots().layout(draft.stage).max_rows,
+                                             draft_ctx > 1U ? draft_ctx - 1U : 0U);
+    if (draft_cap == 0U) continue;
+    if (max_rows_ > 1U) {
+      add_composed(draft.stage, planner::Phase::kDraft, 1U, std::min(max_rows_ - 1U, draft_cap),
+                   0U, false, false, false, en::ModelRunner::PrewarmItem::Capture::kNone);
+    }
+    if (prewarmed_chunk > max_rows_ && prewarmed_chunk > 1U) {
+      add_composed(draft.stage, planner::Phase::kDraft, 1U,
+                   std::min(prewarmed_chunk - 1U, draft_cap), 0U, false, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kNone);
+    }
+    for (const std::uint32_t drain_rows : {4U, 8U, 16U}) {
+      if (drain_rows <= draft_cap) {
+        add_composed(draft.stage, planner::Phase::kDraft, 1U, drain_rows, 0U, false, false, false,
+                     en::ModelRunner::PrewarmItem::Capture::kNone);
+      }
+    }
   }
   for (const std::uint32_t w : {1U, 2U, 3U, 4U}) {
     if (w <= slots_) {
@@ -3093,6 +3133,7 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
           (branch_depth_ || (!drafter_specs_.empty() && drafter_specs_.front().adaptive_verify))
               ? 1U
               : drafter_verify_rows_,
+      .drafter_verify_rows = drafted_ ? drafter_verify_rows_ : 0U,
       .plain =
           [&](std::uint32_t owners, bool sampled) {
             // A probe never runs in a wave joined with a prompt: a new

@@ -4478,7 +4478,8 @@ TEST_F(PrefillTest, PredictionPreservesDepthAlternativesBeyondEightWithoutSpecia
                                                .prompt_end = 64,
                                                .remaining = 64,
                                                .generation_expected = true}}};
-  en::PrefillContinuation continuation{.speculate = true, .verify_rows = 12, .min_verify_rows = 1};
+  en::PrefillContinuation continuation{
+      .speculate = true, .row_invariant = true, .verify_rows = 12, .min_verify_rows = 1};
   auto ahead = prefill.Predict(units, {}, continuation, std::array<std::size_t, 1>{0});
   ASSERT_TRUE(ahead) << ts::Failed(ahead).value_or("");
   ASSERT_EQ(ahead->shapes().size(), 12U);
@@ -4488,6 +4489,46 @@ TEST_F(PrefillTest, PredictionPreservesDepthAlternativesBeyondEightWithoutSpecia
     EXPECT_EQ(shape.segments[0].rows, 12U - i);
     EXPECT_EQ(shape.segments[0].past, 64U);  // Unknown provider supplies no invented boundary.
   }
+}
+
+TEST_F(PrefillTest, PredictionRestrictsNonRowInvariantVerifyWidthsToCanonicalAndDrafter) {
+  auto caps = Caps();
+  caps.max_step_rows = 512;
+  auto composer = en::WaveComposer::Make(caps, kContext, 256);
+  ASSERT_TRUE(composer);
+  en::PrefillOrchestrator prefill(*runner_, *composer, {});
+  const std::array<en::PrefillUnit, 1> units{{{.current = ::Prefill(0, 60, 4),
+                                               .work = {},
+                                               .next = {},
+                                               .prompt_end = 64,
+                                               .remaining = 64,
+                                               .generation_expected = true}}};
+  const auto collect_rows = [&](std::uint32_t drafter_verify_rows) {
+    en::PrefillContinuation continuation{.speculate = true,
+                                         .row_invariant = false,
+                                         .verify_rows = 16,
+                                         .min_verify_rows = 1,
+                                         .drafter_verify_rows = drafter_verify_rows};
+    auto ahead = prefill.Predict(units, {}, continuation, std::array<std::size_t, 1>{0});
+    EXPECT_TRUE(ahead) << ts::Failed(ahead).value_or("");
+    std::vector<std::uint32_t> rows;
+    if (ahead) {
+      for (const auto& shape : ahead->shapes()) {
+        EXPECT_EQ(shape->phase, pl::Phase::kVerify);
+        rows.push_back(shape->segments[0].rows);
+      }
+    }
+    return rows;
+  };
+
+  // Drafterless: canonical powers of two only ({16, 8, 4, 2, 1}).
+  EXPECT_EQ(collect_rows(0U), (std::vector<std::uint32_t>{16U, 8U, 4U, 2U, 1U}));
+  // MTP (max_depth = 3 -> drafter_verify_rows = 4): canonical + {4, 3}.
+  EXPECT_EQ(collect_rows(4U), (std::vector<std::uint32_t>{16U, 8U, 4U, 3U, 2U, 1U}));
+  // Block drafter (max_depth = 7 -> drafter_verify_rows = 8): canonical + {8, 7}.
+  EXPECT_EQ(collect_rows(8U), (std::vector<std::uint32_t>{16U, 8U, 7U, 4U, 2U, 1U}));
+  // Non-power-of-two drafter width (6): canonical + {6, 5}.
+  EXPECT_EQ(collect_rows(6U), (std::vector<std::uint32_t>{16U, 8U, 6U, 5U, 4U, 2U, 1U}));
 }
 
 TEST_F(PrefillTest, KnownPeerBudgetsProduceTheActualExitOrderAndUnknownPeersStay) {

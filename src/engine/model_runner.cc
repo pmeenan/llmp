@@ -1927,7 +1927,11 @@ bool ModelRunner::CanPipelineConditional(const pl::StepShape& shape) const noexc
   if (shape.stage != 0 || shape.phase != pl::Phase::kDecode) return false;
   if (pipe_dev_ctrl_.base == 0 || pipe_host_ctrl_ == nullptr) return false;
   if (!providers::SupportsConditionalReplay()) return false;
-  if (slots_.stages() != 1 || !row_tables_.empty()) return false;
+  const bool uses_side_rows = shape.stage < stage_facts_.size()
+                                  ? stage_facts_[shape.stage].uses_side_rows
+                                  : (source_ != nullptr &&
+                                     source_->StageFacts(shape.stage).uses_side_rows);
+  if (slots_.stages() != 1 || !row_tables_.empty() || uses_side_rows) return false;
   const std::size_t seg_count = shape.segments.size();
   if (seg_count == 0 || seg_count > providers::ConditionalRelayParams::kMaxSegments) return false;
   if (seg_count > 1 && StageHasInPlaceState(shape.stage)) return false;

@@ -152,6 +152,11 @@ struct PrefillPeer {
 struct PrefillContinuation {
   bool speculate = false, row_invariant = false;
   std::uint32_t verify_rows = 1, min_verify_rows = 1;
+  // Drafter's natural verify width (max_depth + 1; 0 for drafterless): when
+  // !row_invariant, Predict restricts verify widths to canonical powers of two
+  // plus drafter_verify_rows and drafter_verify_rows - 1 (clamped to
+  // [min_verify_rows, verify_rows]).
+  std::uint32_t drafter_verify_rows = 0;
   // Pure choice from the same configured adaptive policy used for decoding.
   // Empty means plain unless speculation is requested.
   std::function<bool(std::uint32_t, bool)> plain{};

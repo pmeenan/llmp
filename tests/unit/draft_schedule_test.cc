@@ -172,31 +172,89 @@ TEST(VerifyWidthSelectorTest, BucketsAndContextBands) {
   EXPECT_EQ(VerifyWidthSelector::ContextBand(32768U), 3U);
 }
 
-TEST(VerifyWidthSelectorTest, ColdStartShortPromptGuardProtectsC1ShortPromptsOnly) {
+TEST(VerifyWidthSelectorTest, ColdStartGuardCoversThrough8KAndCapsWideOr32K) {
   using llmp::execution::VerifyWidthSelector;
   VerifyWidthSelector sel(7);
   AcceptanceProfile prof;
   const std::array<const AcceptanceProfile*, 1> c1{&prof};
 
-  // C=1, short prompt (< 2048), < 4 steps: held at max_depth (7).
+  // C=1, short prompt (band 0) and 8K prompt (band 2, < 32768), < 4 steps:
+  // held at max_depth (7).
   for (std::uint64_t step = 0; step < VerifyWidthSelector::kColdStartSteps; ++step) {
-    const auto choice = sel.Choose(c1, /*max_past_positions=*/512U, 7U);
-    EXPECT_EQ(choice.width, 7U) << step;
-    EXPECT_TRUE(choice.cold_start) << step;
-    EXPECT_FALSE(choice.probing);
+    const auto short_choice = sel.Choose(c1, /*max_past_positions=*/512U, 7U);
+    EXPECT_EQ(short_choice.width, 7U) << step;
+    EXPECT_TRUE(short_choice.cold_start) << step;
+    EXPECT_FALSE(short_choice.probing);
+
+    const auto band2_choice = sel.Choose(c1, /*max_past_positions=*/8192U, 7U);
+    EXPECT_EQ(band2_choice.width, 7U) << step;
+    EXPECT_TRUE(band2_choice.cold_start) << step;
+    EXPECT_FALSE(band2_choice.probing);
     prof.Observe(ProposalSource::kLearnedDrafter, 7, 1);
   }
   // After 4 low-acceptance steps, cold start ends and width shrinks.
-  const auto after = sel.Choose(c1, /*max_past_positions=*/512U, 7U);
+  const auto after = sel.Choose(c1, /*max_past_positions=*/8192U, 7U);
   EXPECT_FALSE(after.cold_start);
   EXPECT_LT(after.width, 7U);
 
-  // Long prompt (>= 2048) does NOT hold at max_depth during cold start.
+  // C=2 at 8K (band 2) also holds at max_depth (7) during cold start.
+  AcceptanceProfile fresh_a;
+  AcceptanceProfile fresh_b;
+  const std::array<const AcceptanceProfile*, 2> c2{&fresh_a, &fresh_b};
+  const auto c2_8k = sel.Choose(c2, /*max_past_positions=*/8192U, 7U);
+  EXPECT_TRUE(c2_8k.cold_start);
+  EXPECT_EQ(c2_8k.width, 7U);
+
+  // C=1 at 32K (band 3) caps cold-start width to 3.
+  const std::array<const AcceptanceProfile*, 1> c1_fresh{&fresh_a};
+  const auto c1_32k = sel.Choose(c1_fresh, /*max_past_positions=*/32768U, 7U);
+  EXPECT_TRUE(c1_32k.cold_start);
+  EXPECT_EQ(c1_32k.width, 3U);
+
+  // C=4 at short/8K (wave_width >= 3) caps cold-start width to 3.
+  AcceptanceProfile fresh_c;
+  AcceptanceProfile fresh_d;
+  const std::array<const AcceptanceProfile*, 4> c4{&fresh_a, &fresh_b, &fresh_c, &fresh_d};
+  const auto c4_8k = sel.Choose(c4, /*max_past_positions=*/8192U, 7U);
+  EXPECT_TRUE(c4_8k.cold_start);
+  EXPECT_EQ(c4_8k.width, 3U);
+}
+
+TEST(VerifyWidthSelectorTest, PlainCalibrationProbeWaitsForColdStartSteps) {
+  using llmp::execution::VerifyWidthSelector;
+  VerifyWidthSelector sel(7U);
+
+  // Two steady-state warm steps advance last_best_width and steps_since_probe >= 1,
+  // and record >= 2 positive-width timings in (C=1, band=2), so only the
+  // min_profile_steps guard stands between a fresh session and a w == 0 plain probe.
+  AcceptanceProfile warm;
+  for (int i = 0; i < 20; ++i) warm.Observe(ProposalSource::kLearnedDrafter, 7U, 1U);
+  const std::array<const AcceptanceProfile*, 1> c1_warm{&warm};
+  for (int step = 0; step < 2; ++step) {
+    const auto warm_choice = sel.Choose(c1_warm, /*max_past_positions=*/8192U, 7U);
+    ASSERT_FALSE(warm_choice.cold_start) << step;
+    ASSERT_GT(warm_choice.width, 0U) << step;
+    sel.ObserveStep(c1_warm, /*max_past_positions=*/8192U, warm_choice);
+    sel.ObserveCost(1U, 2U, warm_choice.width, 30.0);
+  }
+
+  // Fresh 8K session: during its first kColdStartSteps, Choose() stays in cold
+  // start at w = 7 and never fires a premature w == 0 plain probe.
   AcceptanceProfile fresh;
   const std::array<const AcceptanceProfile*, 1> c1_fresh{&fresh};
-  const auto long_prompt = sel.Choose(c1_fresh, /*max_past_positions=*/4096U, 7U);
-  EXPECT_FALSE(long_prompt.cold_start);
-  EXPECT_LT(long_prompt.width, 7U);
+  for (std::uint64_t step = 0; step < VerifyWidthSelector::kColdStartSteps; ++step) {
+    const auto c = sel.Choose(c1_fresh, /*max_past_positions=*/8192U, 7U);
+    EXPECT_TRUE(c.cold_start) << step;
+    EXPECT_EQ(c.width, 7U) << step;
+    fresh.Observe(ProposalSource::kLearnedDrafter, 7U, 1U);
+  }
+
+  // Once min_profile_steps reaches kColdStartSteps with low acceptance, the
+  // w == 0 plain calibration probe is now allowed to fire.
+  const auto probe = sel.Choose(c1_fresh, /*max_past_positions=*/8192U, 7U);
+  EXPECT_FALSE(probe.cold_start);
+  EXPECT_EQ(probe.width, 0U);
+  EXPECT_FALSE(probe.probing);
 }
 
 TEST(VerifyWidthSelectorTest, ProseShrinksAndCodeStaysAtMaxDepth) {

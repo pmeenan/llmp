@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <format>
 #include <limits>
 #include <utility>
@@ -432,7 +433,21 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
         (continuation.plain && continuation.plain(static_cast<std::uint32_t>(survivors), sampled));
     const std::uint32_t first_rows = plain ? 1 : max_verify;
     const std::uint32_t last_rows = plain ? 1 : min_verify;
+    const auto admissible_verify_rows = [&](std::uint32_t rows) -> bool {
+      if (plain || continuation.row_invariant || min_verify == max_verify) return true;
+      if (std::has_single_bit(rows)) return true;
+      if (continuation.drafter_verify_rows > 0 &&
+          (rows == continuation.drafter_verify_rows ||
+           rows == continuation.drafter_verify_rows - 1U)) {
+        return true;
+      }
+      return false;
+    };
     for (std::uint32_t rows = first_rows;; --rows) {
+      if (!admissible_verify_rows(rows)) {
+        if (rows == last_rows) break;
+        continue;
+      }
       pending.clear();
       for (const auto& peer : cohort) {
         if ((peer.remaining && *peer.remaining <= elapsed) ||

@@ -154,7 +154,7 @@ class VerifyWidthSelector {
   struct Selection {
     std::uint32_t width = 0;  // chosen draft prefix w (target verifies 1 + w rows)
     bool probing = false;     // true when probing a wider bucket than the argmax
-    bool cold_start = false;  // true when held at max_depth by the C=1 short-prompt guard
+    bool cold_start = false;  // true when held by the cold-start guard
   };
 
   explicit VerifyWidthSelector(std::uint32_t max_depth = 7, bool autoregressive = false);
