@@ -1475,14 +1475,26 @@ TEST(DrafterPipelineTest, Mistral4EagleArchivedCheckpointBoundsCleanly) {
   EXPECT_EQ(cp->architecture, "mistral4_eagle");
   // Verify Mistral params.json FP8 weights were paired with qscale_weight.
   bool saw_eagle_linear = false;
+  bool saw_eagle_scale = false;
   for (const auto& t : cp->tensors) {
     if (t.name == "eagle_linear.weight") {
       saw_eagle_linear = true;
       EXPECT_EQ(t.format.encoding, format::Encoding::kFp8Scaled);
       EXPECT_EQ(t.part, format::PartRole::kCodes);
+      EXPECT_TRUE(t.format.params.fp8_inputs);
+      EXPECT_EQ(t.format.params.block_rows, 4096U);
+      EXPECT_EQ(t.format.params.block_cols, 8192U);
+    }
+    if (t.name == "eagle_linear.qscale_weight") {
+      saw_eagle_scale = true;
+      EXPECT_EQ(t.format.encoding, format::Encoding::kFp8Scaled);
+      EXPECT_EQ(t.part, format::PartRole::kBlockScales);
+      EXPECT_EQ(t.scalar_storage, format::Encoding::kBF16);
+      EXPECT_FALSE(t.scalar_fold.has_value());
     }
   }
   EXPECT_TRUE(saw_eagle_linear);
+  EXPECT_TRUE(saw_eagle_scale);
   auto bound = import::NormalizationBound(*cp, {.component = "mistral4_eagle"});
   ASSERT_TRUE(bound.has_value()) << bound.error().ToString();
   EXPECT_EQ(bound->layers, 2U);

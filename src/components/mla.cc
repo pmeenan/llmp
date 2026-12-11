@@ -88,10 +88,10 @@ constexpr std::array kParams{
     Flag("split_kv_b"),
     Flag("nope"),
     // The YaRN mscale^2 (yarn_log_multiplier) stays out of the softmax scale,
-    // which is plain 1/sqrt(qk_dim); the RoPE magnitude it cancels is
-    // unchanged. Mistral 4's own arithmetic (its transformers contribution
-    // sets scaling = qk_head_dim ** -0.5; params.json yarn apply_scale false);
-    // DeepSeek's folds it.
+    // which is plain 1/sqrt(qk_dim); YaRN's internal RoPE magnitude scaling is
+    // cancelled to 1.0 even when yarn_log_multiplier is omitted (Mistral 4's
+    // params.json sets yarn.apply_scale false without mscale/mscale_all_dim).
+    // DeepSeek's folds mscale^2 into the softmax scale instead.
     Flag("plain_softmax"),
     ParamSpec{.name = "rope_factor",
               .type = ParamType::kReal,
@@ -366,7 +366,7 @@ ir::RopeParams MakeRopeParams(const Dims& d) {
       .context = d.yarn_context,
       .beta_fast = d.beta_fast,
       .beta_slow = d.beta_slow,
-      .inverse_attn_scale = d.yarn_log_multiplier > 0.0F,
+      .inverse_attn_scale = d.yarn_log_multiplier > 0.0F || d.plain_softmax,
   };
   const auto mode = d.rope_style == "neox" ? ir::RopeMode::kNeox : ir::RopeMode::kNormal;
   return MakeRopeParams(mode, static_cast<std::uint32_t>(d.qk_rope_dim), 0, d.yarn_context,

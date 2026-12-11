@@ -5577,6 +5577,64 @@ TEST(ComponentsTest, MlaPlainSoftmaxKeepsRopeMagnitudeAndPlainScale) {
   Compare(*in, formats, cells, steps, 1e-4);
 }
 
+// Mistral 4 consolidated params.json (NVFP4 and EAGLE) sets yarn.apply_scale: false with no
+// mscale/mscale_all_dim key, so yarn_log_multiplier is omitted (0). plain_softmax must still
+// cancel YaRN's internal 1 + 0.1*ln(factor) RoPE magnitude scaling to 1.0 in both latent and
+// expanded cache modes.
+TEST(ComponentsTest, MlaPlainSoftmaxCancelsYarnRopeMagnitudeWithoutLogMultiplier) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kRank = 16;
+  constexpr std::uint64_t kDim = 16;
+  constexpr double kRopeFactor = 128.0;
+  const float expected_attn_factor =
+      static_cast<float>(1.0 / (0.1 * std::log(kRopeFactor) + 1.0));
+  const float expected_scale =
+      static_cast<float>(1.0 / std::sqrt(static_cast<double>(2 * kDim)));
+
+  for (const bool expanded : {false, true}) {
+    SCOPED_TRACE(expanded ? "expanded" : "latent");
+    auto in = MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+           P("q_lora_rank", I(kRank)), P("kv_lora_rank", I(kRank)), P("qk_nope_dim", I(kDim)),
+           P("qk_rope_dim", I(kDim)), P("v_dim", I(kDim)), P("rope_base", R(10000.0)),
+           P("rope_factor", R(kRopeFactor)), P("yarn_context", I(64)),
+           P("plain_softmax", ParamValue(true)), P("split_kv_b", ParamValue(false)),
+           P("cache", N(expanded ? "expanded" : "latent"))}),
+        kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    std::vector<format::TensorFormat> formats(12);
+    formats[1] = Matrix(Encoding::kF32, kWidth, kRank);
+    formats[2] = Vector(kRank);
+    formats[3] = Matrix(Encoding::kF32, kRank, kHeads * 2 * kDim);
+    formats[4] = Matrix(Encoding::kF32, kWidth, kRank + kDim);
+    formats[5] = Vector(kRank);
+    formats[6] = Matrix(Encoding::kF32, kRank, kHeads * 2 * kDim);
+    formats[7] = Matrix(Encoding::kF32, kHeads * kDim, kWidth);
+    formats[8] = Vector(kWidth);
+    const std::vector<Step> steps{{.shape = {.segments = {Seg(0, 3, 0, 256, 3)}}}};
+    const std::vector<std::uint64_t> cells =
+        expanded ? std::vector<std::uint64_t>{256, 256} : std::vector<std::uint64_t>{256};
+    auto g = BuildComponent(*in, steps[0].shape, formats, cells);
+    ASSERT_TRUE(g.has_value()) << g.error();
+    bool found_attn = false;
+    int found_rope = 0;
+    for (const ir::Node& n : g->step.graph.nodes()) {
+      if (n.key.op == ir::Op::kAttention) {
+        EXPECT_NEAR(n.Params<ir::AttnParams>().scale, expected_scale, 1e-7F);
+        found_attn = true;
+      }
+      if (n.key.op == ir::Op::kRope) {
+        EXPECT_NEAR(n.Params<ir::RopeParams>().attn_factor, expected_attn_factor, 1e-6F);
+        ++found_rope;
+      }
+    }
+    EXPECT_TRUE(found_attn);
+    EXPECT_GE(found_rope, 1);
+    Compare(*in, formats, cells, steps, 1e-4);
+  }
+}
+
 TEST(ComponentsTest, MlaQ80InvalidGeometryRejected) {
   // Expanded mode: heads * qk_dim is not a multiple of 32
   {
