@@ -1007,4 +1007,91 @@ TEST(ChatTemplate, Qwen4TemplateToolCallsAndThinkingEffortRender) {
             "<|im_start|>assistant\n<think>");
 }
 
+// Gemma 4's template aliases `messages` via `{% set loop_messages = messages %}`
+// and `messages[1:]`. Both the Jinja interpreter and the native renderer must
+// omit `kPrefixEnd` on a single-turn user prompt without system/tools (never
+// falling back to `generation_prompt_offset_` after the user message) and place
+// `kPrefixEnd` right after the system turn when a system prompt is present.
+TEST(ChatTemplates, Gemma4AliasedMessagesPrefixEndBoundary) {
+  auto program = chat::jinja::Template::Parse(Template("gemma-4"));
+  ASSERT_TRUE(program.has_value()) << program.error().ToString();
+  auto native = chat::ChatTemplate::ForText(Template("gemma-4"), GemmaFacts());
+  ASSERT_TRUE(native.has_value()) << native.error();
+  ASSERT_NE(native->how(), chat::ChatTemplate::How::kInterpreted);
+
+  const auto find_prefix_end =
+      [](const std::vector<chat::Boundary>& boundaries) -> std::optional<std::size_t> {
+    for (const auto& b : boundaries) {
+      if (b.kind == chat::BoundaryKind::kPrefixEnd) {
+        return b.offset;
+      }
+    }
+    return std::nullopt;
+  };
+
+  // Single-turn user prompt (no system message, no tools, thinking disabled).
+  {
+    const auto user_msgs =
+        json::Parse(R"([{"role": "user", "content": "Explain prefix boundaries."}])");
+    ASSERT_TRUE(user_msgs.has_value());
+    const std::vector<std::pair<std::string, chat::jinja::Input>> vars = {
+        {"bos_token", chat::jinja::Input::String("<bos>", true)},
+        {"messages", chat::jinja::Input::Json(user_msgs->root())},
+        {"add_generation_prompt", chat::jinja::Input::Bool(true)},
+        {"enable_thinking", chat::jinja::Input::Bool(false)},
+    };
+    const auto interp = program->Render(vars);
+    ASSERT_TRUE(interp.has_value()) << interp.error().ToString();
+    EXPECT_FALSE(find_prefix_end(interp->boundaries).has_value());
+    ASSERT_EQ(interp->boundaries.size(), 2U);
+    EXPECT_EQ(interp->boundaries[0].kind, chat::BoundaryKind::kMessageEnd);
+    EXPECT_EQ(interp->boundaries[1].kind, chat::BoundaryKind::kGenerationPrompt);
+    EXPECT_EQ(interp->boundaries[0].offset, interp->boundaries[1].offset);
+    EXPECT_TRUE(std::string_view(interp->text)
+                    .substr(interp->boundaries[1].offset)
+                    .starts_with("<|turn>model\n"));
+
+    chat::Conversation conv;
+    conv.messages.push_back({chat::Role::kUser, "Explain prefix boundaries.", std::nullopt, {}});
+    conv.enable_thinking = false;
+    const auto nat = native->Render(conv);
+    ASSERT_TRUE(nat.has_value()) << nat.error().ToString();
+    EXPECT_EQ(nat->text, interp->text);
+    EXPECT_FALSE(find_prefix_end(nat->boundaries).has_value());
+  }
+
+  // System prompt + user message: kPrefixEnd must land right after the system turn.
+  {
+    const auto sys_user_msgs = json::Parse(
+        R"([{"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Explain prefix boundaries."}])");
+    ASSERT_TRUE(sys_user_msgs.has_value());
+    const std::vector<std::pair<std::string, chat::jinja::Input>> vars = {
+        {"bos_token", chat::jinja::Input::String("<bos>", true)},
+        {"messages", chat::jinja::Input::Json(sys_user_msgs->root())},
+        {"add_generation_prompt", chat::jinja::Input::Bool(true)},
+        {"enable_thinking", chat::jinja::Input::Bool(false)},
+    };
+    const auto interp = program->Render(vars);
+    ASSERT_TRUE(interp.has_value()) << interp.error().ToString();
+    const auto interp_prefix = find_prefix_end(interp->boundaries);
+    ASSERT_TRUE(interp_prefix.has_value());
+    EXPECT_EQ(std::string_view(interp->text).substr(0, *interp_prefix),
+              "<bos><|turn>system\nYou are a helpful assistant.<turn|>\n");
+    EXPECT_TRUE(std::string_view(interp->text).substr(*interp_prefix).starts_with("<|turn>user\n"));
+
+    chat::Conversation conv;
+    conv.messages.push_back(
+        {chat::Role::kSystem, "You are a helpful assistant.", std::nullopt, {}});
+    conv.messages.push_back({chat::Role::kUser, "Explain prefix boundaries.", std::nullopt, {}});
+    conv.enable_thinking = false;
+    const auto nat = native->Render(conv);
+    ASSERT_TRUE(nat.has_value()) << nat.error().ToString();
+    EXPECT_EQ(nat->text, interp->text);
+    const auto nat_prefix = find_prefix_end(nat->boundaries);
+    ASSERT_TRUE(nat_prefix.has_value());
+    EXPECT_EQ(*nat_prefix, *interp_prefix);
+  }
+}
+
 }  // namespace

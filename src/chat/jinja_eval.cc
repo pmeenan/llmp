@@ -24,6 +24,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -207,20 +208,44 @@ class Renderer {
     if (!globals->Charge(&arena_, 64)) {
       return Bound();
     }
+    bos_token_.clear();
+    has_non_system_message_ = false;
     for (const auto& [name, input] : variables) {
       auto v = FromInput(input, 1);
       if (!v) {
         return std::unexpected(v.error());
+      }
+      if (name == "bos_token" && v->is_string()) {
+        bos_token_ = v->str().text;
+      } else if (name == "messages" && v->is_list()) {
+        for (const Value& item : v->list().items) {
+          std::string_view role;
+          if (item.is_dict()) {
+            for (const auto& [k, mv] : item.dict().members) {
+              if (k == "role" && mv.is_string()) {
+                role = mv.str().text;
+                break;
+              }
+            }
+          }
+          if (role != "system" && role != "developer") {
+            has_non_system_message_ = true;
+            break;
+          }
+        }
       }
       if (!globals->Set(name, std::move(*v), arena_)) {
         return Bound();
       }
     }
     StrBuilder out(arena_.limits().max_output_bytes);
+    globals_ = globals.get();
     top_level_out_ = &out;
     prefix_end_set_ = false;
     generation_prompt_offset_.reset();
     boundaries_.clear();
+    messages_vars_.clear();
+    messages_vars_.emplace("messages");
 
     std::shared_ptr<Scope> scope = globals;
     auto flow = Exec(program_.body, scope, out);
@@ -234,13 +259,15 @@ class Renderer {
       return Fail(Code::kLimit, "the rendering is longer than its bound");
     }
 
-    if (!prefix_end_set_) {
+    if (!prefix_end_set_ && !has_non_system_message_) {
       const std::size_t prefix_offset = generation_prompt_offset_.value_or(out.raw().text.size());
-      auto it = boundaries_.begin();
-      while (it != boundaries_.end() && it->kind != BoundaryKind::kGenerationPrompt) {
-        ++it;
+      if (prefix_offset > 0 && out.raw().text.substr(0, prefix_offset) != bos_token_) {
+        auto it = boundaries_.begin();
+        while (it != boundaries_.end() && it->kind != BoundaryKind::kGenerationPrompt) {
+          ++it;
+        }
+        boundaries_.insert(it, {BoundaryKind::kPrefixEnd, prefix_offset});
       }
-      boundaries_.insert(it, {BoundaryKind::kPrefixEnd, prefix_offset});
       prefix_end_set_ = true;
     }
 
@@ -561,8 +588,22 @@ class Renderer {
         if (!v) {
           return std::unexpected(v.error());
         }
+        const bool is_list = v->is_list();
         if (auto r = Assign(s, std::move(*v), *scope); !r) {
           return std::unexpected(r.error());
+        }
+        if (scope.get() == globals_ && !s.attribute_target) {
+          if (!s.tuple_target && !s.targets.empty()) {
+            if (is_list && s.expr && IsMessagesExpr(*s.expr)) {
+              messages_vars_.insert(s.targets[0]);
+            } else {
+              messages_vars_.erase(s.targets[0]);
+            }
+          } else {
+            for (const std::string& target : s.targets) {
+              messages_vars_.erase(target);
+            }
+          }
         }
         return Flow::kNormal;
       }
@@ -587,6 +628,9 @@ class Renderer {
         if (!scope->Set(s.targets[0], std::move(*v), arena_)) {
           return Bound();
         }
+        if (scope.get() == globals_ && !s.targets.empty()) {
+          messages_vars_.erase(s.targets[0]);
+        }
         return Flow::kNormal;
       }
       case StmtKind::kMacro: {
@@ -601,6 +645,9 @@ class Renderer {
         }
         if (!scope->Set(s.name, Value::MakeCallable(std::move(c)), arena_)) {
           return Bound();
+        }
+        if (scope.get() == globals_) {
+          messages_vars_.erase(s.name);
         }
         return Flow::kNormal;
       }
@@ -782,11 +829,8 @@ class Renderer {
       return Exec(s.else_body, scope, out);
     }
     bool is_messages_loop = false;
-    if (&out == top_level_out_ && s.expr) {
-      is_messages_loop =
-          (s.expr->kind == ExprKind::kName && s.expr->name == "messages") ||
-          (s.expr->kind == ExprKind::kFilter && !s.expr->args.empty() && s.expr->args[0] &&
-           s.expr->args[0]->kind == ExprKind::kName && s.expr->args[0]->name == "messages");
+    if (&out == top_level_out_ && s.expr && iterable->is_list()) {
+      is_messages_loop = IsMessagesExpr(*s.expr);
     }
     for (std::size_t i = 0; i < items.size(); ++i) {
       if (!arena_.Step()) {
@@ -815,21 +859,6 @@ class Renderer {
       if (!iteration->Set("loop", Value::MakeLoop(std::move(loop)), arena_)) {
         return Bound();
       }
-      if (is_messages_loop) {
-        std::string_view role;
-        if (items[i].is_dict()) {
-          for (const auto& [k, v] : items[i].dict().members) {
-            if (k == "role" && v.is_string()) {
-              role = v.str().text;
-              break;
-            }
-          }
-        }
-        if (role != "system" && !prefix_end_set_) {
-          boundaries_.push_back({BoundaryKind::kPrefixEnd, out.raw().text.size()});
-          prefix_end_set_ = true;
-        }
-      }
       const std::size_t iter_start = out.raw().text.size();
       std::shared_ptr<Scope> inner = iteration;
       auto flow = Exec(s.body, inner, out);
@@ -837,8 +866,27 @@ class Renderer {
         return flow;
       }
       const std::size_t iter_end = out.raw().text.size();
-      if (is_messages_loop && prefix_end_set_ && iter_end > iter_start) {
-        boundaries_.push_back({BoundaryKind::kMessageEnd, iter_end});
+      if (is_messages_loop && iter_end > iter_start) {
+        if (!prefix_end_set_) {
+          std::string_view role;
+          if (items[i].is_dict()) {
+            for (const auto& [k, v] : items[i].dict().members) {
+              if (k == "role" && v.is_string()) {
+                role = v.str().text;
+                break;
+              }
+            }
+          }
+          if (role != "system" && role != "developer") {
+            if (iter_start > 0 && out.raw().text.substr(0, iter_start) != bos_token_) {
+              boundaries_.push_back({BoundaryKind::kPrefixEnd, iter_start});
+            }
+            prefix_end_set_ = true;
+          }
+        }
+        if (prefix_end_set_) {
+          boundaries_.push_back({BoundaryKind::kMessageEnd, iter_end});
+        }
       }
       if (*flow == Flow::kBreak) {
         break;
@@ -3906,6 +3954,25 @@ class Renderer {
     return Compare(op, v, **a);
   }
 
+  bool IsMessagesExpr(const Expr& e) const {
+    switch (e.kind) {
+      case ExprKind::kName:
+        return messages_vars_.contains(e.name);
+      case ExprKind::kSlice:
+      case ExprKind::kFilter:
+        return !e.args.empty() && e.args[0] && IsMessagesExpr(*e.args[0]);
+      case ExprKind::kCondition:
+        return (!e.args.empty() && e.args[0] && IsMessagesExpr(*e.args[0])) ||
+               (e.args.size() > 2 && e.args[2] && IsMessagesExpr(*e.args[2]));
+      case ExprKind::kBinary:
+        return e.op == Op::kAdd && e.args.size() >= 2 &&
+               ((e.args[0] && IsMessagesExpr(*e.args[0])) ||
+                (e.args[1] && IsMessagesExpr(*e.args[1])));
+      default:
+        return false;
+    }
+  }
+
   static bool ReadsName(const Expr& e, std::string_view target_name) {
     if (e.kind == ExprKind::kName && e.name == target_name) return true;
     if (std::ranges::any_of(e.args,
@@ -3927,10 +3994,14 @@ class Renderer {
   std::vector<std::weak_ptr<Namespace>> namespaces_;
   std::size_t depth_ = 0;
   std::size_t macro_depth_ = 0;
+  const Scope* globals_ = nullptr;
   const StrBuilder* top_level_out_ = nullptr;
+  std::string bos_token_;
+  bool has_non_system_message_ = false;
   bool prefix_end_set_ = false;
   std::optional<std::size_t> generation_prompt_offset_;
   std::vector<Boundary> boundaries_;
+  std::unordered_set<std::string> messages_vars_;
 };
 
 std::expected<Value, Error> Renderer::FromInput(const Input& in, std::size_t depth) {

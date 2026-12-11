@@ -729,8 +729,10 @@ std::expected<Rendered, Error> RenderGemma4Variant(const Conversation& c,
     }
     w.Special(kTurnEnd);
     w.Text("\n");
+    if (system_first || !c.tools.empty()) {
+      w.Mark(BoundaryKind::kPrefixEnd);
+    }
   }
-  w.Mark(BoundaryKind::kPrefixEnd);
 
   // The last user message, and for each message the next one that is not
   // a tool result (the templates scan for both, per message).
