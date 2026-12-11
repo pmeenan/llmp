@@ -28,6 +28,14 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-097: `llama-server b13043` emits `[0, 0, ...]` on `Mistral-Small-4-119B-2603-MXFP4_MOE` and crashes at `mmq.cuh:1496` on `Inkling-2-Mini-GGUF` 8K prefill and `Bolt-24GB-GGUF`  (2026-12-11, status: open)
+
+- **Environment:** DGX Spark GB10 (`sm_121`) running reference `llama-server b13043` (`llmp-llamacpp-reference:20261207`) during M3.10 ABBA qualification.
+- **Observed:**
+  1. On `unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721` (`MXFP4_MOE`), `llama-server b13043` completes requests without error but emits degenerate `[0, 0, ...]` token sequences (invalidating it as a reference for `MXFP4_MOE` in b13043; `mistral-small-4-119b-mxfp4_moe` stays qualified against `llama.cpp v1.0.0`).
+  2. On `unsloth/Inkling-2-Mini-GGUF` (`@8078d149` and `@ea0c79b2`, `UD-Q8_K_XL`) 8K prefill and on `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF@e0fecb69`, `llama-server b13043` aborts with a CUDA kernel assertion / illegal memory access at `ggml/src/ggml-cuda/mmq.cuh:1496`.
+- **Expected / impact:** Reference `llama-server b13043` cannot serve as an ABBA comparator for `Inkling-2-Mini-GGUF` or `Bolt-24GB-GGUF` (so those GGUF checkpoints are tracked as `SCREEN_ONLY` / llmp-only measurements until an upstream GGML/llama.cpp fix lands), and `Mistral-Small-4-119B-2603-MXFP4_MOE` retains its prior `llama.cpp v1.0.0` qualification. Logged in [docs/upstream/ggml.md](upstream/ggml.md).
+
 ## RE-096: GGML `flash_attn_ext_f16_process_tile` omits `__syncthreads()` at combine loop exit, causing multi-tile Stream-K shared-memory WAR race  (2026-12-11, status: worked-around)
 
 - **Environment:** DGX Spark GB10 (`sm_121`) and NVIDIA GPUs running GGML b13046 (`fattn-mma-f16.cuh`) or llmpalooza's `src/kernels/ggml/fattn_mma_q16.cuh`.

@@ -431,7 +431,7 @@ bit-identical SHA; 7/7 drafterless formats `1.022×–2.64×` wall; `VisionLlm`
 `3.93×` decode; Whisper ASR `2.12×–2.55×`). The [M3.9 record](m39-record.md)
 keeps the full slice history, GB10 numbers, and verification summary.
 
-## M3.10 — Text LLM & drafter fleet  `pending`
+## M3.10 — Text LLM & drafter fleet  `in progress`
 
 Goal: deliver full native support, `approvals.cc` qualification (`>= 1.000×`
 D-142 ABBA vs fastest reference), speculative drafter pairing, and GB10
@@ -445,37 +445,39 @@ modalities.)*
 
 **Entry:** M3.9 exit. Checkpoints and licenses are audited at entry (D-002/D-009).
 
-**Scope:**
+**Completed & formally D-142 `QUALIFIED` (registered in `src/runtime/approvals.cc`, Waves 4A–4H, 2026-12-10..12-11):**
 
-- [ ] **Project-validated 37-checkpoint text LLM & drafter fleet bring-up, drafter pairing & GB10 roofline optimization:**
-  - **New model families (declarative mapping + native import + quality/speed qualification):**
-    - `LiquidAI/LFM2.5-8B-A1B-GGUF@49c14831` (`Q8_0`) + `LiquidAI/LFM2.5-8B-A1B-DSpark-GGUF@7ba04ee5` (`F16` DSpark drafter)
-    - `openbmb/MiniCPM5-2B-GGUF@8ad02b78` (`F16`, `Q8_0`) + `magnitudedev/MiniCPM5-2B-DSpark-GGUF@fbc306af` (DSpark drafter, archived as `MiniCPM5-2.6B-DSpark`)
-    - `openbmb/MiniCPM5-15B-A2.5B-GGUF@9f0e57b2` (`Q8_0`) + `openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF@fbb7871f` (DSpark drafter)
-    - `ibm-granite/granite-4.2-8b-GGUF@40810e10` (`Q8_0`)
-  - **New quants, drafters, and native/GGUF variants on existing families:**
-    - `mistralai/Mistral-Small-4-119B-2603-NVFP4@084d6258` (`NVFP4`) + `mistralai/Mistral-Small-4-119B-2603-eagle@9a8ea22d` (EAGLE drafter) + `unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721` (`MXFP4_MOE`, already approved; pair with EAGLE + roofline check)
-    - `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f` (native 24GB, already approved), `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF@e0fecb69` (24GB GGUF), `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr@abd47806` (native LiLiCorr), `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr-GGUF@182d2987` (LiLiCorr GGUF)
-    - `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee75962` (`NVFP4`, already approved) + `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark@8a017711` (DSpark drafter)
-    - `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f54` (`NVFP4`, already approved; verify roofline)
-    - `thinkingmachines/Inkling-2-Mini@ed40e7da` (native, already approved), `unsloth/Inkling-2-Mini-GGUF@8078d149` (`UD-Q8_K_XL` + DSpark `Q8_0`, `.gguf_file`), `unsloth/Inkling-2-Mini-GGUF@ea0c79b2` (`UD-Q8_K_XL` + DSpark `Q8_0`)
-    - `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34` (`PQ2_0`, `Q2_0`, already approved + `DSpark Q4_1` drafter pairing)
-    - `ggml-org/Clef-Flash-GGUF@4a192915` (`Q8_0`) and `ggml-org/Clef-GGUF@63840a1a` (`Q8_0`)
-    - `RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103` (`NVFP4`), `RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55` (DFlash2 drafter), `ggml-org/Qwen4-35B-A3B-GGUF@a13293c9` (`Q8_0` + `Q8_0` MTP) — standing-store `approvals.cc` pin & full D-142 qualification
-    - `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6` (`NVFP4`, verify parity/roofline against qualified ModelOpt NVFP4)
-    - **Gemma 4 fleet (remaining quants, QAT, and MTP/assistant drafter pairings; also resolve `mtp-gemma-4-26b-a4b-it` `kUnresolved`):**
-      - `nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00` (`NVFP4`, approved), `google/gemma-4-26B-A4B-it-assistant@6e5aaaf4` (MTP assistant, approved), `unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48` (`Q8_0` + MTP, `MXFP4_MOE`, `UD-Q4_K_M`)
-      - `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a` (`NVFP4`, approved), `google/gemma-4-31B-it-assistant@627c5ec1` (MTP assistant, approved), `unsloth/gemma-4-31B-it-GGUF@c1ac76e9` (`Q8_0`, `UD-Q4_K_XL`, MTP)
-      - `google/gemma-4-12B-it-qat-q4_0-gguf@29d09777` (`QAT Q4_0`), `unsloth/gemma-4-12b-it-GGUF@fc034cff` (`Q8_0` + `Q8_0` MTP)
-      - `unsloth/gemma-4-E4B-it-GGUF@bfc15c38` (`Q8_0` + `Q8_0` MTP)
-      - `unsloth/gemma-4-E2B-it-GGUF@0314792d` (`Q8_0` + `Q8_0` MTP)
+- [x] **New model families (4/4 targets + 3/3 DSpark drafters `QUALIFIED`):**
+  - `LiquidAI/LFM2.5-8B-A1B-GGUF@49c14831` (`Q8_0`: `1.871×` pf8k, `1.334×` dec8k, `1.786×/1.451×/1.229×` C1/C2/C4) + `DSpark` (`F16`: `1.990×` pf8k, `1.834×` dec8k, `1.516×/1.520×/1.445×`)
+  - `openbmb/MiniCPM5-2B-GGUF@8ad02b78` (`Q8_0`: `1.252×` pf8k, `4.927×` dec8k, `4.144×/4.066×/1.646×`) + `DSpark` (`1.409×` pf8k, `2.873×` dec8k, `2.800×/2.479×/2.293×`)
+  - `openbmb/MiniCPM5-15B-A2.5B-GGUF@9f0e57b2` (`Q8_0`: `2.215×` pf8k, `1.353×` dec8k, `1.847×/1.816×/1.243×`) + `DSpark` (`2.302×` pf8k, `1.953×` dec8k, `1.696×/2.190×/1.338×`)
+  - `ibm-granite/granite-4.2-8b-GGUF@40810e10` (`Q8_0`: `1.452×` pf8k, `1.238×` dec8k, `2.224×/1.867×/1.438×`)
+- [x] **Gemma 4 fleet (13/13 `QUALIFIED`, including resolving `mtp-gemma-4-26b-a4b-it` `kUnresolved -> kQualified`):**
+  - `26b-nvfp4`, `31b-nvfp4`, `26b-q8_0`, `mtp-26b` (`5/5` blocks, `8/8` `faster`: `1.778×` pf8k, `1.067×` dec8k, `1.680×/1.564×/1.138×` C1/C2/C4), `31b-q8_0`, `mtp-31b`, `12b-qat-q4_0`, `12b-q8_0`, `mtp-12b`, `e4b-q8_0`, `mtp-e4b`, `e2b-q8_0`, `mtp-e2b`
+- [x] **Clef decision fleet (2/2 `QUALIFIED` on `/v1/systemone`):**
+  - `ggml-org/Clef-Flash-GGUF@4a192915` (`Q8_0`: `1.179×/1.115×/1.083×` C1/C2/C4) and `ggml-org/Clef-GGUF@63840a1a` (`Q8_0`: `n=5` ABBA `1.025×/1.093×/1.086×` after `RE-096` fix)
+- [x] **Ternary-Bonsai-27B (`Q2_0` + `PQ2_0 + DSpark Q4_1` `QUALIFIED`):**
+  - `Q2_0` (`1.191×` pf8k, `3.497×` dec8k, `7.019×/3.585×/1.887×`) and `PQ2_0 + DSpark Q4_1` (`1.185×` pf8k, `4.197×` dec8k, `7.336×/4.875×/2.284×`)
+- [x] **Qwen4-35B-A3B standing-store pins (`Q8_0` `h=15`, `Q8_0 + MTP`, `NVFP4`, `NVFP4 + DFlash2` `QUALIFIED`):**
+  - `Q8_0` (`h=15`: `3.454×` pf8k, `1.093×` dec8k, `1.215×/1.377×/1.169×`), `Q8_0 + MTP` (`3.556×` pf8k, `1.320×` dec8k, `1.132×/1.535×/1.830×`), `NVFP4` (`h=0`: `1.185×` pf8k, `1.246×` dec8k, `1.217×/1.071×/1.052×`), `NVFP4 + DFlash2` (`1.133×` pf8k, `1.572×` dec8k, `1.622×/1.280×/1.088×`)
+- [x] **Mistral-Small-4-119B `NVFP4 + EAGLE` `QUALIFIED`** (`1.145×` pf8k, `1.285×` dec8k, `1.400×/1.384×/1.176×` C1/C2/C4; `approvals.cc` drafter pin awaits target `Mistral-4-NVFP4` qualifying; `MXFP4_MOE` retains `kQualified` vs `llama.cpp v1.0.0`, `RE-097`) and **roofline checks** on `Nemotron-3-Super-120B-NVFP4` (`2,469.9` pf8k / `41.0` C4) & `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4` (`3,524.2` pf8k / `71.2` C4).
+
+**Open M3.10 carry-over items (NOT registered in `src/runtime/approvals.cc`, Rule 11):**
+
+- [ ] **`VerifyWidthSelector` multi-slot `w == 0` fallback for `Bolt + LiLiCorr` & `Lightning + DSpark`:**
+  - `Nemotron-3.5-Bolt-74B-A9B-24GB + LiLiCorr`: `NOT_QUALIFIED` (`1.110×` pf8k, `0.797×` dec8k, `1.105×` C1, `0.871×` C2, `0.925×` C4).
+  - `Nemotron-3.5-Lightning-30B-A3B-NVFP4 + DSpark`: `NOT_QUALIFIED` (`1.029×` pf8k, `0.974×` dec8k, `1.387×` C1, `1.103×` C2, `0.978×` C4; C4 wall `0.900×`).
+- [ ] **`Mistral-Small-4-119B-2603-NVFP4` plain `h=15` C4 MLA BF16:** `NOT_QUALIFIED` (`1.178×` pf8k, `1.067×` dec8k, `1.090×` C1, `1.097×` C2, `0.964×` C4; C4 wall `0.982×`); once qualified, register both `mistral-small-4-119b-nvfp4` and its already-qualified `eagle` drafter in `approvals.cc`.
+- [ ] **`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF@5ad37d06` (`IQ3_XXS`) & `kIq1MBlocks` `GroupedVectorRows`:** `--split-phases --unique-prompts` run beat `llama.cpp` on all 8 cells (`2.447×` pf8k, `1.154×` dec8k, `1.641×` C1, `1.576×` C2, `1.055×` C4; C4 wall `1.418×`), `unresolved` on C2/C4 from `llama-server` GDN slot-eviction outliers; `kIq1MBlocks` `GroupedVectorRows` follow-up tracked.
+- [ ] **`Inkling-2-Mini-GGUF` (`@8078d149`, `@ea0c79b2`) + `DSpark` & `Bolt-24GB-GGUF` comparator unblock:** Reference `llama-server b13043` crashes at `mmq.cuh:1496` (`RE-097`); llmp-only GB10 throughput verified (`@ea0c79b2`: `1,964.9` pf8k / `68.6` C4 plain; `1,935.5` pf8k / `55.5` C4 `+DSpark`), awaiting upstream GGML/llama.cpp fix for paired ABBA.
 
 **Exit criteria:**
 
 - Every M3.10 text LLM and drafter checkpoint imports cleanly as a prepared
   artifact, passes independent reference quality gates, and meets D-142
   `>= 1.000×` and GB10 hardware-roofline targets (including resolving
-  `mtp-gemma-4-26b-a4b-it`).
+  `mtp-gemma-4-26b-a4b-it`, done; remaining 4 open carry-over items above
+  tracked explicitly per Rule 11).
 
 ## M3.11 — Single-node CLI beta release (Debian / Spark)  `pending`
 

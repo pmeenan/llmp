@@ -1712,3 +1712,10 @@ already gets F32 compute, by upcasting the weights).
   non-finite logits (observed on `Clef-Q8_0`).
 - **Change:** patch 0030 replaces the conditional barrier with an unconditional `__syncthreads()`.
 - **Links:** `third_party/patches/ggml/0030-llmp-fattn-process-tile-sync.patch`, `RE-096`.
+
+## `llama-server b13043` emits `[0, 0, ...]` on `Mistral-Small-4-119B-2603-MXFP4_MOE` and crashes at `mmq.cuh:1496` on `Inkling-2-Mini-GGUF` / `Bolt-24GB-GGUF`
+
+- **Status:** open upstream bug in reference `llama-server b13043` (`llmp-llamacpp-reference:20261207`).
+- **Found:** 2026-12-11 (M3.10 ABBA qualification), pin b13043.
+- **Problem:** On GB10 (`sm_121`), `llama-server b13043` emits degenerate `[0, 0, ...]` output on `Mistral-Small-4-119B-2603-MXFP4_MOE`, and aborts at `ggml/src/ggml-cuda/mmq.cuh:1496` during 8K prefill on `Inkling-2-Mini-GGUF` (`UD-Q8_K_XL`) and on `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF`.
+- **Impact / links:** Blocks `llama-server b13043` as an ABBA comparator for `Inkling-2-Mini-GGUF` and `Bolt-24GB-GGUF` (`RE-097`).

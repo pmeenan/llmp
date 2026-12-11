@@ -3094,6 +3094,52 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
     `/v1/audio/transcriptions`, and `/v1/videos` routes (image edits remain refused)
     ([MCP report](experiments/m35-mcp-media-server/README.md)).
 
+## M3.10 Text LLM & Drafter Fleet Qualification Summary (2026-12-11)
+
+M3.10 brought up, paired, optimized (Waves 4A–4H, `14075e61..67cb55f0`), and ran interleaved D-142 ABBA qualification (`>= 1.000×` prefill and decode separately, `--equiv-bound 0.01`) across the project-validated text LLM & drafter fleet on GB10 (`spark`, `spark-b`), with cross-GPU roofline verification on `sm_86` (RTX 3080 Ti) and `sm_89` (RTX 4080 Super). All 22 newly qualified checkpoints/drafters plus `mtp-gemma-4-26b-a4b-it` (`kUnresolved -> kQualified`) are registered in `src/runtime/approvals.cc` (`0` non-qualified rows added; Rule 11).
+
+### Formally D-142 `QUALIFIED` (registered in `src/runtime/approvals.cc`)
+
+| Family / Checkpoint | Approval Name | Host / Wave | pf8k | dec8k | C1 dec | C2 dec | C4 dec | Notes |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `LiquidAI/LFM2.5-8B-A1B-GGUF@49c14831` (`Q8_0`) | `lfm2.5-8b-a1b-q8_0` | `spark` W4A | `1.871×` | `1.334×` | `1.786×` | `1.451×` | `1.229×` | `sm_86` plain: `325.8` C1 / `693.5` C4 (`79.6%` BW) |
+| `LiquidAI/LFM2.5-8B-A1B-DSpark-GGUF@7ba04ee5` (`F16`) | `dspark-lfm2.5-8b-a1b-f16` | `spark` W1 | `1.990×` | `1.834×` | `1.516×` | `1.520×` | `1.445×` | `sm_86` `+DSpark`: `442.0` C1 / `891.9` C4 (`102.4%` eff. BW) |
+| `openbmb/MiniCPM5-2B-GGUF@8ad02b78` (`Q8_0`) | `minicpm5-2b-q8_0` | `spark` W1 | `1.252×` | `4.927×` | `4.144×` | `4.066×` | `1.646×` | `sm_86` plain: `221.8` C1 / `674.0` C4 |
+| `magnitudedev/MiniCPM5-2B-DSpark-GGUF@fbc306af` | `dspark-minicpm5-2b` | `spark` W0R | `1.409×` | `2.873×` | `2.800×` | `2.479×` | `2.293×` | `sm_86` `+DSpark`: `517.2` C1 / `1,151.2` C4 |
+| `openbmb/MiniCPM5-15B-A2.5B-GGUF@9f0e57b2` (`Q8_0`) | `minicpm5-15b-a2.5b-q8_0` | `spark` W4B | `2.215×` | `1.353×` | `1.847×` | `1.816×` | `1.243×` | New family |
+| `openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF@fbb7871f` | `dspark-minicpm5-15b-a2.5b` | `spark` W4A | `2.302×` | `1.953×` | `1.696×` | `2.190×` | `1.338×` | Paired with `minicpm5-15b-a2.5b-q8_0` |
+| `ibm-granite/granite-4.2-8b-GGUF@40810e10` (`Q8_0`) | `granite-4.2-8b-q8_0` | `spark` W0R | `1.452×` | `1.238×` | `2.224×` | `1.867×` | `1.438×` | `sm_86`: `2,528.6` pf / `81.4` C1 (`85.5%` BW) / `264.9` C4 (`70.1%` BW) |
+| `nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00` | `gemma-4-26b-a4b-nvfp4` | `spark` W4E | `1.147×` | `2.621×` | `3.112×` | `2.350×` | `1.407×` | Already in `approvals.cc`; re-qualified in M3.10 |
+| `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a` | `gemma-4-31b-it-nvfp4` | `spark` W4E | `1.308×` | `1.895×` | `2.532×` | `3.193×` | `2.245×` | Already in `approvals.cc`; re-qualified in M3.10 |
+| `unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48` (`Q8_0`) | `gemma-4-26b-a4b-it-q8_0` | `spark` W4A | `2.099×` | `1.997×` | `1.763×` | `1.778×` | `1.217×` | Gemma 4 fleet (13/13 `QUALIFIED`) |
+| `google/gemma-4-26B-A4B-it-assistant@6e5aaaf4` | `mtp-gemma-4-26b-a4b-it` | `spark` `98cc8ae2` | `1.778×` | `1.067×` | `1.680×` | `1.564×` | `1.138×` | **Resolved M3.7 `kUnresolved -> kQualified`** (5/5 blocks, 8/8 `faster`) |
+| `unsloth/gemma-4-31B-it-GGUF@c1ac76e9` (`Q8_0`) | `gemma-4-31b-it-q8_0` | `spark` W0 | `1.620×` | `2.300×` | `5.235×` | `5.274×` | `2.503×` | Gemma 4 fleet |
+| `unsloth/gemma-4-31B-it-GGUF@c1ac76e9` (`MTP Q8_0`) | `mtp-gemma-4-31b-it-q8_0` | `spark` W4G | `1.611×` | `1.174×` | `1.797×` | `1.790×` | `1.144×` | Paired with `gemma-4-31b-it-q8_0` |
+| `google/gemma-4-12B-it-qat-q4_0-gguf@29d09777` | `gemma-4-12b-it-qat-q4_0` | `spark` W0 | `1.107×` | `3.548×` | `3.040×` | `4.097×` | `2.174×` | Gemma 4 fleet |
+| `unsloth/gemma-4-12b-it-GGUF@fc034cff` (`Q8_0` + `MTP`) | `gemma-4-12b-it-q8_0` / `mtp-gemma-4-12b-it-q8_0` | `spark` W4E/W4F | `1.416×` / `1.398×` | `2.140×` / `1.500×` | `1.661×` / `1.193×` | `2.365×` / `1.293×` | `1.664×` / `1.250×` | Target + MTP qualified |
+| `unsloth/gemma-4-E4B-it-GGUF@bfc15c38` (`Q8_0` + `MTP`) | `gemma-4-e4b-it-q8_0` / `mtp-gemma-4-e4b-it-q8_0` | `spark` W4F/W4G | `1.314×` / `1.384×` | `2.934×` / `1.808×` | `5.807×` / `2.254×` | `5.196×` / `2.312×` | `2.025×` / `1.192×` | Target + MTP qualified |
+| `unsloth/gemma-4-E2B-it-GGUF@0314792d` (`Q8_0` + `MTP`) | `gemma-4-e2b-it-q8_0` / `mtp-gemma-4-e2b-it-q8_0` | `spark` W4F | `1.190×` / `1.318×` | `2.337×` / `1.202×` | `8.337×` / `2.888×` | `5.043×` / `2.437×` | `1.458×` / `1.216×` | Target + MTP qualified |
+| `ggml-org/Clef-Flash-GGUF@4a192915` (`Q8_0`) | `clef-flash-q8_0` | `spark-b` W4B | — | — | `1.179×` | `1.115×` | `1.083×` | `/v1/systemone` ABBA vs `llama.cpp b13043` |
+| `ggml-org/Clef-GGUF@63840a1a` (`Q8_0`) | `clef-q8_0` | `spark-b` W4G | — | — | `1.025×` | `1.093×` | `1.086×` | `/v1/systemone` `n=5` ABBA (after RE-096 fix) |
+| `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34` (`Q2_0`) | `ternary-bonsai-27b-q2_0` | `spark-b` W0 | `1.191×` | `3.497×` | `7.019×` | `3.585×` | `1.887×` | `sm_86` `PQ2_0` plain: `1,073.0` pf / `78.8` C1 / `240.7` C4 |
+| `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34` (`PQ2_0 + DSpark Q4_1`) | `dspark-ternary-bonsai-27b-q4_1` | `spark-b` W4A | `1.185×` | `4.197×` | `7.336×` | `4.875×` | `2.284×` | `sm_86` `+DSpark`: `158.2` C1 (`127.0%` eff. BW) |
+| `ggml-org/Qwen4-35B-A3B-GGUF@a13293c9` (`Q8_0` `h=15`) | `qwen4-35b-a3b-q8_0` | `spark-b` W4H | `3.454×` | `1.093×` | `1.215×` | `1.377×` | `1.169×` | `h=15` default qualified |
+| `ggml-org/Qwen4-35B-A3B-GGUF@a13293c9` (`Q8_0 + MTP`) | `mtp-qwen4-35b-a3b-q8_0` | `spark-b` W4H | `3.556×` | `1.320×` | `1.132×` | `1.535×` | `1.830×` | Paired with `qwen4-35b-a3b-q8_0` |
+| `RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103` (`NVFP4` `h=0`) | `qwen4-35b-a3b-nvfp4` | `spark-b` W0 | `1.185×` | `1.246×` | `1.217×` | `1.071×` | `1.052×` | Plain `h=0` qualified (`h=15` C4 wall `0.984×`) |
+| `RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55` (`NVFP4 + DFlash2`) | `dflash2-qwen4-35b-a3b` | `spark-b` W4H | `1.133×` | `1.572×` | `1.622×` | `1.280×` | `1.088×` | Paired with `qwen4-35b-a3b-nvfp4` |
+| `mistralai/Mistral-Small-4-119B-2603-NVFP4@084d6258` + `eagle@9a8ea22d` | *(drafter pin awaits target `NVFP4`)* | `spark-b` W4C (`98cc8ae2`) | `1.145×` | `1.285×` | `1.400×` | `1.384×` | `1.176×` | `QUALIFIED` (8/8 `faster`, C4 wall `1.041×`); `approvals.cc` drafter pin held until target `Mistral-4-NVFP4` qualifies (`approvals_test` target invariant); `MXFP4_MOE` remains `kQualified` vs `llama.cpp v1.0.0` (RE-097) |
+
+### Roofline Checks & Open M3.10 Carry-Over Items (NOT registered in `approvals.cc`, Rule 11)
+
+- **Roofline checks (`SCREEN_ONLY`, already approved targets):**
+  - `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f54` (`h=15`, `spark` W4F): `2,469.9` pf8k, `16.8` dec8k, `16.9` C1, `27.0` C2, `41.0` C4 (`35.7` C4 wall).
+  - `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6` (`h=15`, `spark` W4G): `3,524.2` pf8k, `28.5` dec8k, `30.0` C1, `46.5` C2, `71.2` C4 (`59.9` C4 wall).
+- **`open` — `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB` + `LiLiCorr` (`spark-b` W4H):** `NOT_QUALIFIED` (`1.110×` pf8k, `0.797×` dec8k, `1.105×` C1, `0.871×` C2, `0.925×` C4; C1/C2/C4 wall `1.072×/0.887×/0.927×`). GGUF `Bolt-24GB-GGUF` blocked on upstream comparator crash `mmq.cuh:1496` (RE-097). Needs `VerifyWidthSelector` multi-slot `w == 0` fallback when `LiLiCorr` verify overhead exceeds plain decode.
+- **`open` — `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4` + `DSpark` (`spark-b` W4F):** `NOT_QUALIFIED` (`1.029×` pf8k, `0.974×` dec8k, `1.387×` C1, `1.103×` C2, `0.978×` C4; C1/C2/C4 wall `1.294×/1.020×/0.900×`). Needs `VerifyWidthSelector` multi-slot `w == 0` fallback at C4/8K.
+- **`open` — `mistralai/Mistral-Small-4-119B-2603-NVFP4@084d6258` plain `h=15` (`spark-b` W4F):** `NOT_QUALIFIED` (`1.178×` pf8k, `1.067×` dec8k, `1.090×` C1, `1.097×` C2, `0.964×` C4; C4 wall `0.982×`). Open bottleneck: C4 MLA BF16 throughput under `h=15`.
+- **`open` — `unsloth/Inkling-2-Mini-GGUF` (`@8078d149`, `@ea0c79b2`) + `DSpark` (`spark` W4E):** `SCREEN_ONLY` — reference `llama-server b13043` crashes at `mmq.cuh:1496` on 8K prefill (RE-097). Measured llmp-only GB10 throughput on `@ea0c79b2`: plain `1,964.9` pf8k / `29.4` dec8k / `31.7` C1 / `47.9` C2 / `68.6` C4; `+DSpark` `1,935.5` pf8k / `23.5` dec8k / `33.5` C1 / `39.4` C2 / `55.5` C4 (`@8078d149 +DSpark`: `1,938.9` pf8k / `25.1` dec8k / `19.8` C1 / `36.4` C2 / `54.5` C4).
+- **`open` — `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF@5ad37d06` (`IQ3_XXS`, `spark-b` W4H):** `NOT_QUALIFIED` in `--split-phases --unique-prompts` run (`2.447×` pf8k, `1.154×` dec8k, `1.641×` C1, `1.576×` C2, `1.055×` C4; C1/C2/C4 wall `1.743×/1.670×/1.418×`; C2/C4 `unresolved` due to `llama-server` GDN slot-eviction outliers; `kIq1MBlocks` `GroupedVectorRows` follow-up tracked). Also runs on 16 GB `sm_89` (`141.5` tok/s C1, `2,795` tok/s `pp1950`) via untied `embedding.token` `rows_on_demand` (`882c0771`).
+
 ## Pinned, not run by llmpalooza
 
 Comparators only, for speed and swap time

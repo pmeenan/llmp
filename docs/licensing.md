@@ -1183,7 +1183,7 @@ Marlin's license is not recorded here yet. No reuse decision is made here.
 Checked **2026-12-10** against the archived checkpoints under
 `/mnt/llm/checkpoints/hf/` (`llmp-archive.json`, `README.md` frontmatter and
 license sections, and every `LICENSE`, `LICENSE.txt` and `NOTICE.txt` file
-present) for the 37-checkpoint M3.10 text LLM and drafter fleet in
+present) for the 38-checkpoint M3.10 text LLM and drafter fleet in
 [plan.md](plan.md).
 
 Under D-087 ([above](#fast-swap-models-and-baselines-m3-m4)), model weight
@@ -1199,12 +1199,12 @@ below).
   `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`, base
   `Qwen/Qwen3.8-Flash-Next` under Qwen Community License 1.0, no local license
   file).
-- **Newly audited (36):** 26 declare `hub.license=apache-2.0` and 10 declare
+- **Newly audited (37):** 27 declare `hub.license=apache-2.0` and 10 declare
   `hub.license=other` (`lfm1.0` ×2, `openmdw-1.1` ×6,
-  `nvidia-nemotron-open-model-license` ×1, `apache-license-2.0` ×1). All 36 are
+  `nvidia-nemotron-open-model-license` ×1, `apache-license-2.0` ×1). All 37 are
   ungated (`hub.gated=false`).
 
-Notable terms and caveats across the 36 newly audited checkpoints:
+Notable terms and caveats across the 37 newly audited checkpoints:
 
 - **LFM Open License v1.0 (`lfm1.0`, 2 repos):** Apache-2.0-style license by
   Liquid AI, Inc. with a **Section 5 Commercial Use Limitation** capping
@@ -1270,6 +1270,7 @@ Notable terms and caveats across the 36 newly audited checkpoints:
 | `RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103d0413640b83981af5b9cb932fd0e6d53` | `apache-2.0` | `LICENSE` (`bbedc3fd…`, 11,544 B) | Apache-2.0 (`Copyright 2026 Alibaba Cloud`); base `Qwen/Qwen4-35B-A3B`; ships 6 `.py` files (not executed, D-009) |
 | `RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55c9d0649a91eaf7d4514df15f6c5c95c8` | `apache-2.0` | `LICENSE` (`233865af…`, 11,539 B) | Apache-2.0 (`Copyright 2026 RadixArk`); base `Qwen/Qwen4-35B-A3B` (DFlash2 adapter) |
 | `ggml-org/Qwen4-35B-A3B-GGUF@a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11` | `apache-2.0` | none | Base `Qwen/Qwen4-35B-A3B` |
+| `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF@5ad37d0645bfce69cab202c1077fad1243e25bed` | `apache-2.0` | none | Base `Qwen/Qwen4-35B-A3B` (GSQ-RCO `IQ3_XXS` quant) |
 | `nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00be84568a6867111c9a68c9c44fdcffe6` | `apache-2.0` (`apache-license-2.0`) | none | Link `https://ai.google.dev/gemma/apache_2`; base `google/gemma-4-26B-A4B-it` |
 | `google/gemma-4-26B-A4B-it-assistant@6e5aaaf4c42b98394530b8fda2e95cadd65c151c` | `apache-2.0` | none | Link `https://ai.google.dev/gemma/docs/gemma_4_license` (MTP assistant) |
 | `unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841` | `apache-2.0` | none | Link `https://ai.google.dev/gemma/docs/gemma_4_license`; base `google/gemma-4-26B-A4B-it` |

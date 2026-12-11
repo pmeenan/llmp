@@ -288,9 +288,10 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
 
   const rt::Approval* mtp_gemma4_26b = rt::FindApprovalNamed("mtp-gemma-4-26b-a4b-it");
   ASSERT_NE(mtp_gemma4_26b, nullptr);
-  EXPECT_EQ(mtp_gemma4_26b->performance, rt::PerformanceStatus::kUnresolved);
+  EXPECT_EQ(mtp_gemma4_26b->performance, rt::PerformanceStatus::kQualified);
 
-  EXPECT_EQ(qualified + unresolved, total);
+  EXPECT_EQ(qualified, total);
+  EXPECT_EQ(unresolved, 0U);
   EXPECT_EQ(slower, 0U);
   EXPECT_EQ(unmeasured, 0U);
 

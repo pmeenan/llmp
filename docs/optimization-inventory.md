@@ -2431,3 +2431,20 @@ All runs below are 100% lossless, zero-override native `llmp-runtime` executions
 | **Mia TensorFold Zig** (`+DFlash2`) | `Official FP8` | 5,198 tok/s | 48.1–54.2 tok/s | 66.9–73.2 tok/s | 100.3–109.2 tok/s |
 | **llama.cpp b13043** (plain) | `GGUF Q4_K_M` | 1,552 tok/s | 53.7 tok/s | 53.9 tok/s | — |
 | **ExLlamaV3 v1.7.1** (plain) | `EXL3 4.17 bpw` | 3,712 tok/s (ABBA; 3,659 W1) | 60.63 tok/s (ABBA; 58.7–60.0 W1) | — | — |
+
+## M3.10 Text LLM & Drafter Fleet — Waves 4A–4H & Untied Embedding Paging (2026-12-10 – 2026-12-11)
+
+Shared kernel, scheduler, and memory-paging improvements landed across M3.10 Waves 4A–4H (`14075e61..67cb55f0`), qualifying 22 new checkpoints/drafters plus `mtp-gemma-4-26b-a4b-it` (`kUnresolved -> kQualified`) on GB10 (`spark`, `spark-b`) and lifting discrete-GPU (`sm_86`, `sm_89`) utilization:
+
+| Wave / Commit | Shared Mechanism | Measured Impact |
+| --- | --- | --- |
+| **Wave 4A** (`14075e61`) | Fix sampled `fill_verify` storm, batched `shortconv` commit, and DSpark `adaptive_verify`; `kVerify` `lane_scratch` probing + 256-aligned ring cells (`cae5171c`) | Qualifies `LFM2.5-8B-A1B`, `MiniCPM5-15B-A2.5B + DSpark`, `Gemma-4-26B Q8_0`, and `Ternary-Bonsai-27B PQ2_0 + DSpark` (`7.336×` C1 / `2.284×` C4) |
+| **Wave 4B** (`6ebe614d`) | Fix FA2 OOB NaN, Clef C4 retention/coalescing, and `sm_86`/`sm_89` `PQ2`/`Q8` decode roofline; YaRN RoPE magnitude cancellation for `plain_softmax` MLA (`9963d20a`) | Qualifies `Clef-Flash Q8_0` (`1.179×/1.115×/1.083×` C1/C2/C4) & `MiniCPM5-15B-A2.5B Q8_0`; `sm_86` `Granite-4.2-8B` `85.5%` BW (`81.4` C1), `Bonsai PQ2 + DSpark` `158.2` C1, `LFM2.5 + DSpark` `442.0` C1 / `891.9` C4 |
+| **Wave 4C** (`5d805959`, `98cc8ae2`) | NVFP4/MoE/BF16/VecQ occupancy tuning + MLA split-KV; 8K long-context prewarm bucket, hybrid suffix-chaining, eager `steady_mark`, and drafterless `history_only` plain calibration (`66baa06f`) | Qualifies **`mtp-gemma-4-26b-a4b-it`** (`5/5` blocks, `8/8` `faster`: `1.778×` pf8k, `1.067×` dec8k, `1.680×/1.564×/1.138×` C1/C2/C4) and **`Mistral-Small-4-119B NVFP4 + EAGLE`** (`1.145×` pf8k, `1.285×` dec8k, `1.400×/1.384×/1.176×` C1/C2/C4) |
+| **Wave 4D** (`734dd46b`) | Fix `LiLiCorr` 131K `SoftMax`/`TopK`, Mamba-2 verify `Cont`, and `history_only` plain calibration | Unblocks `Bolt + LiLiCorr` 131K vocabulary correctness and stabilizes hybrid Mamba-2 verification |
+| **Wave 4E** (`f1f3aa24`) | `Q16_0` `ScanColumns`, BF16 split-K/`HcFold`, `Fp8Scaled`/NVFP4 MoE tuning, and prewarm/uniform verify | Re-qualifies `Gemma-4-26B/31B NVFP4` and `Gemma-4-12B Q8_0` on GB10 |
+| **Wave 4F** (`8f129ce4`, `64ecd113`) | Gate conditional graphs, fix prewarm/hybrid/history scheduling & Clef SMEM zero-fills; fuse Mamba-2 verify/commit `dt+gate`, fix `RunMoeGemv` `pair_tokens` & `Fp8`/`Nvfp4` row thresholds | Qualifies `Gemma-4-E2B/E4B Q8_0`, `MTP-12B`, and `MTP-E2B` |
+| **Wave 4G** (`7d540168`) | Fix GGML `flash_attn_ext_f16_process_tile` tile-end `__syncthreads()` WAR race (`RE-096`, patch 0030), `target_history` verify padding, and Stage-1 catch-up chunking | Eliminates intermittent `Clef-Q8_0` non-finite logits and qualifies **`Clef-Q8_0`** (`n=5` ABBA, `1.025×/1.093×/1.086×`), **`MTP-31B`**, and **`MTP-E4B`** (Gemma 4 fleet `13/13` `QUALIFIED`) |
+| **Untied `embedding.token` `rows_on_demand`** (`882c0771`) | Budget-aware `rows_on_demand` host-VMM paging for untied `embedding.token` tables (generalizing the PLE row-table pager) | Keeps large untied embedding tables off VRAM when GPU budget is tight (`0 B` VRAM for paged rows) without affecting resident-budget performance |
+| **Wave 4H** (`579ff62e`, `ec520575`) | Restrict `Predict` verify widths, prewarm doubled prefill/catch-up, 8K cold-start & `uses_side_rows` conditional guard; fix greedy `fill_verify` kept-filler & prewarm priority | Qualifies **`Qwen4-35B-A3B Q8_0` (`h=15`)** (`3.454×` pf8k, `1.215×/1.377×/1.169×` C1/C2/C4), **`Q8_0 + MTP`** (`3.556×` pf8k, `1.132×/1.535×/1.830×`), and **`NVFP4 + DFlash2`** (`1.133×` pf8k, `1.622×/1.280×/1.088×`) |
+

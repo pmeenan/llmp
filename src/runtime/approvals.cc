@@ -2205,6 +2205,107 @@ constexpr std::array kInkling2MiniRelayouts{
 constexpr std::uint32_t kInkling2MiniContext = 10240;
 constexpr std::uint32_t kInkling2MiniOwners = 4;
 
+// M3.10 qualified text LLM & drafter fleet (2026-12-11).
+constexpr std::array kLfm258bA1bQ8Sources{
+    SourceReceipt{"LFM2.5-8B-A1B-Q8_0.gguf", "33ab3b8ce6a964fb8ebac89360c9b3cf72c4fa418d5e4c0a94d46883124d5c02", 9010195680ULL},
+};
+constexpr std::array kLfm258bA1bDsparkF16Sources{
+    SourceReceipt{"LFM2.5-8B-A1B-DSpark-F16.gguf", "a73be221783d3e832016c73945640fd81376f5de7a250025fd67a536435ce4b6", 663691104ULL},
+};
+constexpr std::array kMiniCpm52bQ8Sources{
+    SourceReceipt{"MiniCPM5-2B-Q8_0.gguf", "c5415f8989bf88a8288f1b55a3cc371af53c07b0faa220a63bd7a990cfaba078", 2679710688ULL},
+};
+constexpr std::array kMiniCpm52bDsparkSources{
+    SourceReceipt{"MiniCPM5-2.6B-DSpark.gguf", "5bc6303d2171984a8e00823cb5c74e91629e7c39a419b10125a6c2f1d4fa9f84", 652730272ULL},
+};
+constexpr std::array kMiniCpm515bQ8Sources{
+    SourceReceipt{"MiniCPM5-15B-A2.5B-Q8_0.gguf", "ae49af3be3980a40dd8761b9674e73b1324ff1e51afe25044ae3480eb2180f03", 15971711008ULL},
+};
+constexpr std::array kMiniCpm515bDsparkSources{
+    SourceReceipt{"MiniCPM5-15B-A2.5B-DSpark.gguf", "13841d58795d722acfe260b30f8ef2bcd7dfa83709309287d399bb7ecd46df9e", 862445472ULL},
+};
+constexpr std::array kGranite428bQ8Sources{
+    SourceReceipt{"granite-4.2-8b-Q8_0.gguf", "fb66ad5750680c77c76b9dc095961375f14fc88ba15fd5fc084ef6e6701bad77", 9345613952ULL},
+};
+constexpr std::array kGemma426bQ8Sources{
+    SourceReceipt{"gemma-4-26B-A4B-it-Q8_0.gguf", "5f7cbd0f4564e84342fc34321a09acb54b1a3da9215124e5bf444baa6dda152c", 26859861728ULL},
+};
+constexpr std::array kGemma431bQ8Sources{
+    SourceReceipt{"gemma-4-31B-it-Q8_0.gguf", "d5808e5874e660a85ab45b2da00c9e3b4a003621249a333772232d1a703e4d67", 32635677632ULL},
+};
+constexpr std::array kGemma431bMtpQ8Sources{
+    SourceReceipt{"mtp-gemma-4-31B-it-Q8_0.gguf", "5ae8b0117bed601e8924c6305bd5b0585de361d51f0e77091bcb4252cf1f27de", 514687104ULL},
+};
+constexpr std::array kGemma412bQatQ40Sources{
+    SourceReceipt{"gemma-4-12b-it-qat-q4_0.gguf", "93567e57a8fe10b23569b9d9ec38cd005deedf71e29477c421a4b83f418a538b", 6975879296ULL},
+};
+constexpr std::array kGemma412bMtpQ8Sources{
+    SourceReceipt{"mtp-gemma-4-12b-it-Q8_0.gguf", "145db9094bc0f85f1701e255a2ed216dcc9800fc8bc8631ad00905b456bd451b", 465109248ULL},
+};
+constexpr std::array kGemma4E4bMtpQ8Sources{
+    SourceReceipt{"mtp-gemma-4-E4B-it-Q8_0.gguf", "b6a723115efa510d3b3215db1e26790dae84cd08c2134a764f3d194f1f0c3376", 98653248ULL},
+};
+constexpr std::array kGemma4E2bMtpQ8Sources{
+    SourceReceipt{"mtp-gemma-4-E2B-it-Q8_0.gguf", "9eba819938efccfd6044f8af84e3bbfddc639a2bcf32ebc36420e6a649191919", 97817664ULL},
+};
+constexpr std::array kClefFlashQ8Sources{
+    SourceReceipt{"Clef-Flash-Q8_0.gguf", "d7c352faf1bdd9ea24d0b9347e8eb1eb4bbadeff6c02383bf750215a74f2f1f1", 9657260192ULL},
+};
+constexpr std::array kClefQ8Sources{
+    SourceReceipt{"Clef-Q8_0.gguf", "07c6410af7011e0e56873a3b0b3f4ad9e31fb176f0ca80d6fd1525fe6f036548", 28732215360ULL},
+};
+constexpr std::array kTernaryBonsaiQ2Sources{
+    SourceReceipt{"Ternary-Bonsai-27B-Q2_0.gguf", "868c11714cf8fe47f5ec9eeb2be0ab1a337112886f92ee0ede6b855c4fa31757", 7165121600ULL},
+};
+constexpr std::array kTernaryBonsaiDsparkQ41Sources{
+    SourceReceipt{"Ternary-Bonsai-27B-dspark-Q4_1.gguf", "c4810091d244eddc61a0cc4966e584b0959f141e3c66c0d371a6652d9f647da9", 1946393568ULL},
+};
+constexpr std::array kQwen435bQ8Sources{
+    SourceReceipt{"Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf", "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97", 10948032ULL},
+    SourceReceipt{"Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf", "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7", 42619392576ULL},
+    SourceReceipt{"Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf", "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d", 6373625248ULL},
+};
+constexpr std::array kQwen435bMtpQ8Sources{
+    SourceReceipt{"mtp-Qwen4-35B-A3B-Q8_0.gguf", "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2", 2006806176ULL},
+};
+constexpr std::array kQwen435bNvfp4Sources{
+    SourceReceipt{"chat_template.jinja", "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0", 11897ULL},
+    SourceReceipt{"config.json", "a8ef46632c62dbc4a69372d806da844df0a7add1da899a8c9d4b973666f684e7", 26083ULL},
+    SourceReceipt{"generation_config.json", "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc", 201ULL},
+    SourceReceipt{"hf_quant_config.json", "dacf3dea8f63a9bc102a4b87368266b19af6a5d1a15284921ce8e1f2902fe228", 19278ULL},
+    SourceReceipt{"model-00001-of-00011.safetensors", "566336d97ebfd9aeb83093cf024d40a73240790201dc6c4010e3aa442f189f63", 4320101152ULL},
+    SourceReceipt{"model-00002-of-00011.safetensors", "8cb0444328c504137fca8ade50c3b4a9f6220cdd94c4a41e25a0bd77d30d5ab5", 4320101160ULL},
+    SourceReceipt{"model-00003-of-00011.safetensors", "af172e98b6e71431dcaf0ce3c54c418af3b5771703d15d6bb11c19e52de9d35a", 4320101160ULL},
+    SourceReceipt{"model-00004-of-00011.safetensors", "082608a9178ef1ef898637e4efcdf538db94a22257f704cc9d359254e13950f3", 4320101168ULL},
+    SourceReceipt{"model-00005-of-00011.safetensors", "8fbb9547980711d6650a4711561d72df9495c657912726d5c567cf24070a970b", 3200074952ULL},
+    SourceReceipt{"model-00006-of-00011.safetensors", "ffb28872f4e6b7ded5d607543b3efe7a2e4227997cd6688b8d3a22da18c4899f", 5001858732ULL},
+    SourceReceipt{"model-00007-of-00011.safetensors", "a9c6ee89bdf9226257a667c6dde66d8a9ae981f1ae8282a8c8937439642b5bd3", 5003655704ULL},
+    SourceReceipt{"model-00008-of-00011.safetensors", "44312db528b88f06f84f33a2b18a5c8635ecbfa9d56fbfb10ab4474d2564239d", 4985053736ULL},
+    SourceReceipt{"model-00009-of-00011.safetensors", "268bd47f06b70c160ecd70a151e2ed5cc18c30af3c3b3f939b7841445fc8a307", 5003360472ULL},
+    SourceReceipt{"model-00010-of-00011.safetensors", "090252248c2837f16c172572f091256ec74f6af20f6911c111b66f9273f3168e", 4783456968ULL},
+    SourceReceipt{"model-00011-of-00011.safetensors", "367f88bb517355a26207ba4414cec3eca215340f5c0816bf7f2e21a9f29dade5", 1620050576ULL},
+    SourceReceipt{"model.safetensors.index.json", "d9a3a102b669ec1be69fb9fd532e4f8dab63a6505240c677ae3a276ab215294c", 13708825ULL},
+    SourceReceipt{"preprocessor_config.json", "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b", 476ULL},
+    SourceReceipt{"processor_config.json", "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af", 132ULL},
+    SourceReceipt{"tokenizer.json", "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e", 13305274ULL},
+    SourceReceipt{"tokenizer_config.json", "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15", 7334ULL},
+    SourceReceipt{"video_preprocessor_config.json", "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a", 471ULL},
+};
+constexpr std::array<std::string_view, 3> kQwen435bNvfp4Folds{"gdn.value_heads_tiled", "norm.plus_one", "ssm.a_neg_exp"};
+constexpr std::array kQwen435bNvfp4FoldTensors{
+    ApprovedTransform{"gdn.value_heads_tiled", 240, "ac9edc080ec4042c3c44671794030ca7b039ce7b54f13bc10b0e68ba7ff52c71"},
+    ApprovedTransform{"norm.plus_one", 124, "ec0940b6c00967febb2fb3ae75162da67b38dad2537fa4aba2041ae6a21b4434"},
+    ApprovedTransform{"ssm.a_neg_exp", 30, "3b4c64643cae4497e11ba1a0791630caba7e88be082547f7e1b378741990fd86"},
+};
+constexpr std::array kQwen435bNvfp4Relayouts{
+    ApprovedTransform{"split", 160, "ff5fe3ff169e1e0eb13269fc7fb768582826b4e07f1c06a832f3a8ad8d8a029d"},
+};
+constexpr std::array kQwen435bDflash2Sources{
+    SourceReceipt{"README.md", "326c15966794cc99291f2d9236fdd29912b8cea5ef6c1b1098c8bac00447ce13", 3950ULL},
+    SourceReceipt{"config.json", "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f", 2072ULL},
+    SourceReceipt{"model.safetensors", "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d", 790326352ULL},
+};
+
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
 constexpr std::array kApprovals{
@@ -2791,12 +2892,10 @@ constexpr std::array kApprovals{
              .max_context = kGemma412bContext,
              .max_slots = kGemma412bOwners,
              .performance = PerformanceStatus::kQualified},
-    // M3.7 D-142 n=3 full 8-cell interleaved ABBA vs llama.cpp v1.0.0 (--spec-type draft-mtp
-    // --spec-draft-n-max 3) @ b55b3c84 (w40d-mtp-gemma4-abba3b on spark-b,
-    // docs/experiments/m37-roofline/mtp-gemma4-abba-qualify.md): NOT_QUALIFIED (kUnresolved;
-    // 4/8 faster, 1/8 parity, 3/8 unresolved, 0 slower, cache_n_violations=0: prefill_8k 1.5387x
-    // [1.5082, 1.5698] faster, decode_8k 1.2759x [1.2519, 1.3004] faster, c1/c2/c4_wall_tok_s
-    // 1.1157x/1.1860x/1.1087x; c1/c2/c4_decode 1.0379x/1.1156x/0.9660x unresolved).
+    // M3.10 D-142 n=5 full 8-cell interleaved ABBA vs llama.cpp b13043 (--spec-type draft-mtp)
+    // @ 98cc8ae2 (m310-98cc8ae2-spark): QUALIFIED (5/5 blocks, 8/8 faster, 0 failing:
+    // prefill_8k 1.778x, decode_8k 1.067x, c1/c2/c4_decode 1.680x/1.564x/1.138x,
+    // c1/c2/c4_wall_tok_s 1.712x/1.601x/1.270x; resolves M3.7 kUnresolved).
     Approval{.name = "mtp-gemma-4-26b-a4b-it",
              .label = "Gemma26 assistant",
              .architecture = "gemma4-assistant",
@@ -2810,7 +2909,7 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .policy = ApprovedPolicy::kNone,
              .target = "gemma-4-26b-a4b-it-ud-q4_k_m",
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // M3.7 D-142 n=3 full 8-cell interleaved ABBA vs llama.cpp v1.0.0 (--spec-type draft-mtp
     // --spec-draft-n-max 3) @ b55b3c84 (w40d-mtp-gemma4-abba3b on spark-b,
     // docs/experiments/m37-roofline/mtp-gemma4-abba-qualify.md): QUALIFIED (7/8 faster,
@@ -3730,6 +3829,321 @@ constexpr std::array kApprovals{
              .spec = "16de729af5f6b735c5ac7eacf37cf9af1430e4a605938414b9ef5fd553b66e17",
              .max_context = 2048,
              .max_slots = 16,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w4a-spark): QUALIFIED (pf8k 1.871x, dec8k 1.334x, C1/C2/C4 1.786x/1.451x/1.229x).
+    Approval{.name = "lfm2.5-8b-a1b-q8_0",
+             .label = "LFM2.5 8B-A1B Q8_0",
+             .architecture = "lfm2moe",
+             .container = "gguf",
+             .sources = kLfm258bA1bQ8Sources,
+             .tensors = 256,
+             .arrays = 66,
+             .inventory = "91010b672f9fe069dac47c471a058799e52d9184860246b2fa64a5e5e86f2e96",
+             .spec = "50a1f095b67c4b23c087cc590b0faee02f000ed48343ac850b6d8c13af780f8e",
+             .tied_output = true,
+             .max_context = 32768,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w1-spark): QUALIFIED (pf8k 1.990x, dec8k 1.834x, C1/C2/C4 1.516x/1.520x/1.445x).
+    Approval{.name = "dspark-lfm2.5-8b-a1b-f16",
+             .label = "LFM2.5 8B-A1B DSpark",
+             .architecture = "dspark_dense",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kLfm258bA1bDsparkF16Sources,
+             .tensors = 62,
+             .inventory = "a8324afa7cd49739a1f3f3ebe19fe1e9e5e532995e6004a7db27e66a780cba65",
+             .spec = "30c1491ef055b52800b7831911a890b12f75c810852b0a98039f373817139ffe",
+             .max_context = 32768,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kNone,
+             .target = "lfm2.5-8b-a1b-q8_0",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w1-spark): QUALIFIED (pf8k 1.252x, dec8k 4.927x, C1/C2/C4 4.144x/4.066x/1.646x).
+    Approval{.name = "minicpm5-2b-q8_0",
+             .label = "MiniCPM5 2B Q8_0",
+             .architecture = "llama",
+             .container = "gguf",
+             .sources = kMiniCpm52bQ8Sources,
+             .tensors = 381,
+             .inventory = "8d6a7b8c226740f449e1af18ce226f21b672636f1c1558928a4dcacffd108c18",
+             .spec = "d5a1fffccf8dfad8857df0b866a0baee776a88865c1e83a3519f9e86b4048d24",
+             .max_context = 32768,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w0r-spark): QUALIFIED (pf8k 1.409x, dec8k 2.873x, C1/C2/C4 2.800x/2.479x/2.293x).
+    Approval{.name = "dspark-minicpm5-2b",
+             .label = "MiniCPM5 2B DSpark",
+             .architecture = "dspark_dense",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kMiniCpm52bDsparkSources,
+             .tensors = 62,
+             .inventory = "044e4594e4ad93b3271df961a13bfb097b64a693759b9f62db1143557e15fd03",
+             .spec = "aad0c1b8d385503ec2be919b0ec29220ba8ce718e032370167659ff6eefabc70",
+             .max_context = 32768,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kNone,
+             .target = "minicpm5-2b-q8_0",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w4b-spark): QUALIFIED (pf8k 2.215x, dec8k 1.353x, C1/C2/C4 1.847x/1.816x/1.243x).
+    Approval{.name = "minicpm5-15b-a2.5b-q8_0",
+             .label = "MiniCPM5 15B-A2.5B Q8_0",
+             .architecture = "minicpm5_moe",
+             .container = "gguf",
+             .sources = kMiniCpm515bQ8Sources,
+             .tensors = 418,
+             .arrays = 81,
+             .inventory = "60bee47a976a455a4b7fa085baca83fc1c91ad8e292098f234f60eb7c13d37fb",
+             .spec = "97535e297713bb433127de79080f105224908120de67fd49c8eaca10ee5b2955",
+             .max_context = 32768,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w4a-spark): QUALIFIED (pf8k 2.302x, dec8k 1.953x, C1/C2/C4 1.696x/2.190x/1.338x).
+    Approval{.name = "dspark-minicpm5-15b-a2.5b",
+             .label = "MiniCPM5 15B-A2.5B DSpark",
+             .architecture = "dspark_dense",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kMiniCpm515bDsparkSources,
+             .tensors = 62,
+             .inventory = "eed9ed9fecd94efebbf8550efe0c48306df635895a1f736744a65a2b2c713026",
+             .spec = "c5501c3baa351acc0c312aa8d0f090a6814132431265e9edcef846cb742871cb",
+             .max_context = 32768,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kNone,
+             .target = "minicpm5-15b-a2.5b-q8_0",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w0r-spark): QUALIFIED (pf8k 1.452x, dec8k 1.238x, C1/C2/C4 2.224x/1.867x/1.438x).
+    Approval{.name = "granite-4.2-8b-q8_0",
+             .label = "Granite 4.2 8B Q8_0",
+             .architecture = "granite",
+             .container = "gguf",
+             .sources = kGranite428bQ8Sources,
+             .tensors = 363,
+             .inventory = "65234550ef931dc6aa90ec53b587abcf6c86ef72b6f8f1008462f38179d18e38",
+             .spec = "fb30bcc756600fd4b25cd33a4df73513e9707743e7ee2f1f861e992341fe13de",
+             .max_context = 32768,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w4a-spark): QUALIFIED (pf8k 2.099x, dec8k 1.997x, C1/C2/C4 1.763x/1.778x/1.217x).
+    Approval{.name = "gemma-4-26b-a4b-it-q8_0",
+             .label = "Gemma26 Q8_0",
+             .architecture = "gemma4",
+             .container = "gguf",
+             .sources = kGemma426bQ8Sources,
+             .tensors = 658,
+             .arrays = 60,
+             .inventory = "e727e1634a3502c44d18642665541eab14d25cff366907549bcbe8d749e86988",
+             .spec = "192b6aabb06a3aed27642931b9a34a446ec1ad131b4b5c4734584d36aadbcb05",
+             .tied_output = true,
+             .max_context = 262144,
+             .max_slots = 4,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w0-spark): QUALIFIED (pf8k 1.620x, dec8k 2.300x, C1/C2/C4 5.235x/5.274x/2.503x).
+    Approval{.name = "gemma-4-31b-it-q8_0",
+             .label = "Gemma31 Q8_0",
+             .architecture = "gemma4",
+             .container = "gguf",
+             .sources = kGemma431bQ8Sources,
+             .tensors = 833,
+             .inventory = "0ec1322271d8ba0c2c440f1daaecf25397ab3e70972e3cc2caa850c5282d7bac",
+             .spec = "c0f37f67eb41ae311aa5ccbc700c4bd2a33921a7725ba6737a0e0873afd4705d",
+             .tied_output = true,
+             .max_context = 262144,
+             .max_slots = 4,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w4g-spark): QUALIFIED (pf8k 1.611x, dec8k 1.174x, C1/C2/C4 1.797x/1.790x/1.144x).
+    Approval{.name = "mtp-gemma-4-31b-it-q8_0",
+             .label = "Gemma31 Q8_0 assistant",
+             .architecture = "gemma4-assistant",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kGemma431bMtpQ8Sources,
+             .tensors = 49,
+             .inventory = "a87c724f9a0afb06f38abb486981111b7693d6c598ad876067fe9f12b3abef64",
+             .spec = "95baca720b7d34edfab6fba8ee275aa2e64f94652748ed15819fdbee4bcdd591",
+             .max_context = 262144,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kNone,
+             .target = "gemma-4-31b-it-q8_0",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w0-spark): QUALIFIED (pf8k 1.107x, dec8k 3.548x, C1/C2/C4 3.040x/4.097x/2.174x).
+    Approval{.name = "gemma-4-12b-it-qat-q4_0",
+             .label = "Gemma4 12B QAT Q4_0",
+             .architecture = "gemma4",
+             .container = "gguf",
+             .sources = kGemma412bQatQ40Sources,
+             .tensors = 667,
+             .inventory = "56c98a3b774ca470ad5e650e79bbf73ddbcc60c13efbfed2f42ab825a9bcd947",
+             .spec = "2905d2e538605499ca7e1bb7740fa1eb2c10f10df5294d34cd109e7b6eb6d402",
+             .tied_output = true,
+             .max_context = kGemma412bContext,
+             .max_slots = kGemma412bOwners,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w4f-spark): QUALIFIED (pf8k 1.398x, dec8k 1.500x, C1/C2/C4 1.193x/1.293x/1.250x).
+    Approval{.name = "mtp-gemma-4-12b-it-q8_0",
+             .label = "Gemma4 12B assistant",
+             .architecture = "gemma4-assistant",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kGemma412bMtpQ8Sources,
+             .tensors = 49,
+             .inventory = "a00e6e30540c3448c0f310d2f4850ac23e8086219fbfcb7ac20c3f92cc2e120e",
+             .spec = "17be9ab9b6c934b2da8bd6ed6852d4398b5ec128fbde0ac856a224170babe675",
+             .max_context = kGemma412bContext,
+             .max_slots = kGemma412bOwners,
+             .policy = ApprovedPolicy::kNone,
+             .target = "gemma-4-12b-it-q8_0",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w4g-spark): QUALIFIED (pf8k 1.384x, dec8k 1.808x, C1/C2/C4 2.254x/2.312x/1.192x).
+    Approval{.name = "mtp-gemma-4-e4b-it-q8_0",
+             .label = "Gemma4 E4B assistant",
+             .architecture = "gemma4-assistant",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kGemma4E4bMtpQ8Sources,
+             .tensors = 49,
+             .inventory = "5828042902f7ab48f5f84f56b9aae37a94b483b1f81c22f5b2bdf66570448cfd",
+             .spec = "f340bb81dcdf6ea37c395fc5f51e02402ef438fcb68a705a28db085cf52ac7df",
+             .max_context = kGemma4E4bContext,
+             .max_slots = kGemma4E4bOwners,
+             .policy = ApprovedPolicy::kNone,
+             .target = "gemma-4-e4b-it-q8_0",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark m310-w4f-spark): QUALIFIED (pf8k 1.318x, dec8k 1.202x, C1/C2/C4 2.888x/2.437x/1.216x).
+    Approval{.name = "mtp-gemma-4-e2b-it-q8_0",
+             .label = "Gemma4 E2B assistant",
+             .architecture = "gemma4-assistant",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kGemma4E2bMtpQ8Sources,
+             .tensors = 49,
+             .inventory = "be2b028e56415850a20af78aaa90ea29a22f6d9ec305a797c6fb46aaf10d66cb",
+             .spec = "b7bf266f61ec4929b341e1ae087da307d4856b3886eee9c56c8c2045f4e7fa89",
+             .max_context = kGemma4E4bContext,
+             .max_slots = kGemma4E4bOwners,
+             .policy = ApprovedPolicy::kNone,
+             .target = "gemma-4-e2b-it-q8_0",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 /v1/systemone (spark-b m310-w4b-sparkb): QUALIFIED (C1/C2/C4 1.179x/1.115x/1.083x).
+    Approval{.name = "clef-flash-q8_0",
+             .label = "Clef-Flash Q8_0",
+             .architecture = "clef",
+             .container = "gguf",
+             .sources = kClefFlashQ8Sources,
+             .tensors = 427,
+             .inventory = "e025c753482471c517a3bc46f330c6ab0a0ff79eaf27583ae14fb7ea7392e3c1",
+             .spec = "b8dd455b5c7c6a211bfbb36e36fd6a121e83bae7e327bcdcd08bbcf8135a6d31",
+             .max_context = 32768,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA n=5 vs llama.cpp b13043 /v1/systemone (spark-b m310-w4g-sparkb): QUALIFIED (C1/C2/C4 1.025x/1.093x/1.086x).
+    Approval{.name = "clef-q8_0",
+             .label = "Clef Q8_0",
+             .architecture = "clef",
+             .container = "gguf",
+             .sources = kClefQ8Sources,
+             .tensors = 851,
+             .inventory = "5fa103e68a983798ce51b977957289e20f9a8ca06529b949549571e7acb06d7b",
+             .spec = "d4e40a07b426a5cfda5c812adcb8a3f960cd4500110186c72699f0e83bafaf19",
+             .max_context = 32768,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp (spark-b m310-w0-sparkb): QUALIFIED (pf8k 1.191x, dec8k 3.497x, C1/C2/C4 7.019x/3.585x/1.887x).
+    Approval{.name = "ternary-bonsai-27b-q2_0",
+             .label = "Ternary Bonsai 27B Q2_0",
+             .architecture = "qwen35",
+             .container = "gguf",
+             .sources = kTernaryBonsaiQ2Sources,
+             .tensors = 851,
+             .inventory = "9a4d2cbb6ff668b5ff93f88e6df169210da98399bdf85c410f4b3fbc89cc7302",
+             .spec = "d4e40a07b426a5cfda5c812adcb8a3f960cd4500110186c72699f0e83bafaf19",
+             .max_context = 10240,
+             .max_slots = 4,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp (spark-b m310-w4a-sparkb): QUALIFIED (pf8k 1.185x, dec8k 4.197x, C1/C2/C4 7.336x/4.875x/2.284x).
+    Approval{.name = "dspark-ternary-bonsai-27b-q4_1",
+             .label = "Ternary Bonsai 27B DSpark Q4_1",
+             .architecture = "dspark",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kTernaryBonsaiDsparkQ41Sources,
+             .tensors = 79,
+             .inventory = "e8323b86a341d9fe4004e683a52d17c86212d498fde45a59f47ffb596f35c0df",
+             .spec = "1fe774c204520d6bae7e4ec0069b5cc4ea154c3b62adee8fdf930fdb01320531",
+             .max_context = 10240,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kNone,
+             .target = "ternary-bonsai-27b-pq2_0",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA (h=15) vs llama.cpp b13043 (spark-b m310-w4h-sparkb): QUALIFIED (pf8k 3.454x, dec8k 1.093x, C1/C2/C4 1.215x/1.377x/1.169x).
+    Approval{.name = "qwen4-35b-a3b-q8_0",
+             .label = "Qwen4 35B-A3B Q8_0",
+             .architecture = "qwen4exp",
+             .container = "gguf",
+             .sources = kQwen435bQ8Sources,
+             .tensors = 1022,
+             .arrays = 120,
+             .inventory = "3a2a4b803298b9ac8764c3b2e6e475d5a85fcda07ef6d9532426dae75226f37e",
+             .spec = "a5739faceadc1e2e7af71f7df526fcee321caef9cd01d3b8c66b20bc866262eb",
+             .max_context = 262144,
+             .max_slots = kAnyOwners,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp b13043 (spark-b m310-w4h-sparkb): QUALIFIED (pf8k 3.556x, dec8k 1.320x, C1/C2/C4 1.132x/1.535x/1.830x).
+    Approval{.name = "mtp-qwen4-35b-a3b-q8_0",
+             .label = "Qwen4 35B-A3B MTP Q8_0",
+             .architecture = "qwen4exp-mtp",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kQwen435bMtpQ8Sources,
+             .tensors = 32,
+             .arrays = 3,
+             .inventory = "835155319dc0fe920f90ce0179e1b6593a59e00e8e1e05759a574f4bfba0dba8",
+             .spec = "e8da038bb0abf2f5e3f182d528c601ee4a27ffabd697de9d6d35cdcef7525e39",
+             .max_context = 262144,
+             .max_slots = kAnyOwners,
+             .policy = ApprovedPolicy::kNone,
+             .target = "qwen4-35b-a3b-q8_0",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA (h=0) vs vLLM (spark-b m310-w0-sparkb): QUALIFIED (pf8k 1.185x, dec8k 1.246x, C1/C2/C4 1.217x/1.071x/1.052x).
+    Approval{.name = "qwen4-35b-a3b-nvfp4",
+             .label = "Qwen4 35B-A3B NVFP4",
+             .architecture = "qwen4exp",
+             .container = "safetensors",
+             .folds = kQwen435bNvfp4Folds,
+             .sources = kQwen435bNvfp4Sources,
+             .fold_tensors = kQwen435bNvfp4FoldTensors,
+             .relayouts = kQwen435bNvfp4Relayouts,
+             .tensors = 1173,
+             .arrays = 160,
+             .inventory = "c5b64f95e85778c143761322bcb5490c7f81ae3a45ffb570858fb5f92b47bfd9",
+             .spec = "c58dd958a8f4070c6b2f9312f1652f08879ee08ea34cb04bb8478fc04bdd19b6",
+             .max_context = 262144,
+             .max_slots = kAnyOwners,
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .mapping = &spec::mappings::Qwen38Mapping,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs vLLM (spark-b m310-w4h-sparkb): QUALIFIED (pf8k 1.133x, dec8k 1.572x, C1/C2/C4 1.622x/1.280x/1.088x).
+    Approval{.name = "dflash2-qwen4-35b-a3b",
+             .label = "Qwen4 35B-A3B DFlash2",
+             .architecture = "dflash2",
+             .drafter = true,
+             .container = "safetensors",
+             .sources = kQwen435bDflash2Sources,
+             .tensors = 81,
+             .inventory = "3419cff90b17656caf8981157320f37cdc3e697a8588598dad6a2e425beb7838",
+             .spec = "7cfd9926729270157adaf6ee359acdc6cd2199345b5c3af95d5510590c3ee603",
+             .max_context = 262144,
+             .max_slots = kAnyOwners,
+             .policy = ApprovedPolicy::kNone,
+             .target = "qwen4-35b-a3b-nvfp4",
              .performance = PerformanceStatus::kQualified},
 };
 
