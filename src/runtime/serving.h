@@ -2248,12 +2248,14 @@ class Llm : public Served {
   void PublishCrossHistory(Branch& branch, std::span<const std::int32_t> committed);
   bool SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch,
                       bool need_logits = false);
-  // Whether a greedy drafterless unit of `branch` may have its verify filled
-  // to the verify rows (DecodeWork::fill_verify) in a wave of several: its
-  // Prepare then reserves a verify's state and tokens even when it proposes
-  // nothing, since a wave may promote it to verify its anchor (filled).
+  // Whether a drafterless unit of `branch` (greedy, or sampled on the device)
+  // may have its verify filled to the verify rows (DecodeWork::fill_verify) in
+  // a wave of several: its Prepare then reserves a verify's state and tokens
+  // even when it proposes nothing, since a wave may promote it to verify its
+  // anchor (filled).
   bool FillsVerifyFor(const Branch& branch) const {
-    return speculate_ && history_only_ && slots_ > 1 && !sampling(branch);
+    return speculate_ && history_only_ && slots_ > 1 &&
+           (!sampling(branch) || samples_on_device());
   }
   // Funds `branch`'s history index for `tokens` tokens: `granted` within the
   // token pool's grant only (mid-unit, where the driver must not reclaim).

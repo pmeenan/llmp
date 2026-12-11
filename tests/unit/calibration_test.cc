@@ -1438,16 +1438,48 @@ TEST(Calibration, ExactVerifyQualifiedGreedySkipsPlainWaveInjection) {
 
   WaveMode counted = CountedWaveMode(*resolved);
   WaveExploration explore;
-  // Greedy speculative cohorts at C1/C2/C4 must never have kPlain injected
-  // mid-request on an uncalibrated exact-verify-qualified GGUF model.
-  for (const std::uint32_t width : {1U, 2U, 4U}) {
+  // C1 greedy speculative cohorts stay uniform on an uncalibrated
+  // exact-verify-qualified GGUF model, while width >= 2 allows initial kPlain
+  // calibration so multi-slot waves can calibrate cost ratios.
+  for (std::size_t i = 0; i < 2 * CalibrationSamples::kSamples; ++i) {
+    const auto chosen =
+        explore.Choose(counted.Choose(1U), 1U, /*sampled=*/false, *resolved, Calibration{});
+    EXPECT_EQ(chosen, WaveChoice::kSpeculative) << "width=1 wave=" << i;
+    explore.Ran(1U, chosen, true);
+  }
+  for (const std::uint32_t width : {2U, 4U}) {
+    bool saw_plain = false;
     for (std::size_t i = 0; i < 2 * CalibrationSamples::kSamples; ++i) {
       const auto chosen =
           explore.Choose(counted.Choose(width), width, /*sampled=*/false, *resolved, Calibration{});
-      EXPECT_EQ(chosen, WaveChoice::kSpeculative) << "width=" << width << " wave=" << i;
+      if (chosen == WaveChoice::kPlain) saw_plain = true;
       explore.Ran(width, chosen, true);
     }
+    EXPECT_TRUE(saw_plain) << "width=" << width;
   }
+}
+
+TEST(CalibrationTest, WaveCostExplorationSampledUsesMeasuredFlag) {
+  CalibrationSamples sampled_samples;
+  WaveExploration explore;
+  constexpr std::uint32_t kWidth = 4U;
+  ASSERT_FALSE(sampled_samples.measured(kWidth));
+
+  bool saw_plain = false;
+  for (std::size_t i = 0; i < WaveExploration::kMostWaves && !sampled_samples.measured(kWidth);
+       ++i) {
+    const auto chosen =
+        explore.Choose(WaveChoice::kSpeculative, kWidth, !sampled_samples.measured(kWidth));
+    if (chosen == WaveChoice::kPlain) saw_plain = true;
+    explore.Ran(kWidth, chosen, /*timed=*/true);
+    sampled_samples.Wave(kWidth, chosen == WaveChoice::kSpeculative,
+                         chosen == WaveChoice::kPlain ? 0.010 : 0.025);
+    (void)sampled_samples.SettleWave(kWidth, 1.5);
+  }
+  EXPECT_TRUE(saw_plain);
+  EXPECT_TRUE(sampled_samples.measured(kWidth));
+  EXPECT_EQ(explore.Choose(WaveChoice::kSpeculative, kWidth, !sampled_samples.measured(kWidth)),
+            WaveChoice::kSpeculative);
 }
 
 }  // namespace

@@ -241,10 +241,16 @@ std::expected<DecodingOrchestrator, std::string> DecodingOrchestrator::Make(
       return Error("complete passes before verify truncation need one drafter");
     seen[d.stage] = true;
     const model::StateLayoutDerived& layout = slots.layout(d.stage);
-    const bool bounded_profile = (d.adaptive && !d.adaptive_ema) || d.adaptive_verify;
-    if (d.max_depth == 0 || (bounded_profile && d.max_depth > 7)) {
-      return Error(std::format("stage {} drafts 1 to {} rows", d.stage,
-                               bounded_profile ? 7 : 1U << 31U));
+    const std::uint32_t max_allowed_depth =
+        (d.adaptive && !d.adaptive_ema)
+            ? 7U
+            : (d.adaptive_verify
+                   ? (d.shape == DrafterSpec::Shape::kBlock
+                          ? execution::VerifyWidthSelector::kMaxDepth
+                          : static_cast<std::uint32_t>(execution::AcceptanceProfile::kMaxDepth))
+                   : (1U << 31U));
+    if (d.max_depth == 0 || d.max_depth > max_allowed_depth) {
+      return Error(std::format("stage {} drafts 1 to {} rows", d.stage, max_allowed_depth));
     }
     if (d.shared_wave_depth > d.max_depth ||
         (d.shared_wave_depth != 0 && d.shape != DrafterSpec::Shape::kAutoregressive)) {
@@ -1131,12 +1137,27 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       const double cost_0 = verify_buckets_.EstimateMs(wave_c, wave_band, 0U);
       const double rate_0 =
           cost_0 > 0.0 ? (static_cast<double>(wave_c) / cost_0) : 0.0;
+      // For drafterless multi-slot waves (C >= 2), skip b = 1 (rows = 2) and
+      // restrict C >= 4 to the single canonical uniform bucket rows = 4 (b = 3)
+      // ({4, 8} at C = 2, 3), avoiding ragged C >= 2 verify graph-key explosion.
+      const std::uint32_t drafterless_min_rows = (live_units >= 2U) ? 4U : 2U;
+      const std::uint32_t drafterless_max_rows =
+          (live_units >= 4U) ? std::min<std::uint32_t>(multi_slot_setup_verify_rows, 4U)
+                             : ((live_units >= 2U)
+                                    ? std::min<std::uint32_t>(multi_slot_setup_verify_rows, 8U)
+                                    : multi_slot_setup_verify_rows);
       std::size_t best_k = 0U;
       double best_rate = rate_0;
       std::size_t max_eligible_k = 0U;
+      bool saw_eligible = false;
       for (std::size_t k = 1U; k < execution::VerifyBucketCosts::kBuckets; ++k) {
-        if (execution::VerifyBucketCosts::kBucketRows[k] > multi_slot_setup_verify_rows) break;
-        if (k > 1U && execution::VerifyBucketCosts::kBucketDrafts[k - 1U] >= max_avail) break;
+        const std::uint32_t rows_k = execution::VerifyBucketCosts::kBucketRows[k];
+        if (rows_k > drafterless_max_rows) break;
+        if (rows_k < drafterless_min_rows && drafterless_max_rows >= drafterless_min_rows) {
+          continue;
+        }
+        if (saw_eligible && execution::VerifyBucketCosts::kBucketDrafts[k - 1U] >= max_avail) break;
+        saw_eligible = true;
         max_eligible_k = k;
         const double cost_k = verify_buckets_.EstimateMs(wave_c, wave_band, k);
         if (cost_k <= 0.0) continue;
@@ -1150,6 +1171,10 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       // 1-step exploration of the next unobserved wider bucket when its
       // optimistic throughput could beat best_k by > 3%.
       for (std::size_t k_wide = best_k + 1U; k_wide <= max_eligible_k; ++k_wide) {
+        const std::uint32_t rows_w = execution::VerifyBucketCosts::kBucketRows[k_wide];
+        if (rows_w < drafterless_min_rows && drafterless_max_rows >= drafterless_min_rows) {
+          continue;
+        }
         if (verify_buckets_.IsObserved(wave_c, wave_band, k_wide)) continue;
         if (!verify_buckets_.ShouldProbe(wave_c, wave_band, k_wide)) break;
         const double cost_wide = verify_buckets_.EstimateMs(wave_c, wave_band, k_wide);
@@ -2106,8 +2131,14 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           u.proposed.size(), std::min(work[i].left, target_context - u.positions) - 1U);
       max_live_rows = std::max<std::uint64_t>(max_live_rows, 1U + c);
     }
-    wave_fill_width =
-        std::min<std::uint64_t>(std::bit_ceil(max_live_rows), multi_slot_setup_verify_rows);
+    if (max_live_rows > 1U) {
+      const std::uint64_t max_cap =
+          live_units >= 4U ? std::min<std::uint64_t>(multi_slot_setup_verify_rows, 4U)
+                           : std::min<std::uint64_t>(multi_slot_setup_verify_rows, 8U);
+      const std::uint64_t min_cap = std::min<std::uint64_t>(max_cap, 4U);
+      wave_fill_width =
+          std::clamp<std::uint64_t>(std::bit_ceil(max_live_rows), min_cap, max_cap);
+    }
   }
   std::vector<PendingWork> pending;
   std::vector<std::vector<std::int32_t>> verified;

@@ -3447,6 +3447,83 @@ TEST_F(EngineLlmTest, DrafterlessKeptFillerIsReplyNotAcceptedDrafts) {
   EXPECT_LE(accepted, drafted);
 }
 
+// SampSpec + fill_verify guard: a device-sampled branch in a drafterless C=2
+// wave gets filled to the uniform 4-row verify shape, but trailing filler
+// drafts are sliced away before DeviceVerdict so they are NEVER accepted on
+// the sampled branch (even when the sampler repeatedly draws the filler token).
+TEST_F(EngineLlmTest, DrafterlessSampledFillVerifyNeverAcceptsTrailingFiller) {
+  native_outputs_ = true;
+  device_sampling_ = true;
+  std::uint32_t sampled_verify_4row_waves = 0;
+  sample_ = [&sampled_verify_4row_waves](pl::Phase phase, std::int32_t, std::int32_t,
+                                         std::span<const std::int32_t>, std::int32_t) {
+    if (phase == pl::Phase::kVerify) ++sampled_verify_4row_waves;
+    return llmp::execution::SampleRecord{.token = 10};
+  };
+  StartHistoryOnly();
+  source_->options().transform_logits = [](pl::Phase, std::int32_t, std::int32_t,
+                                           std::span<float> row) {
+    std::ranges::fill(row, -100.0F);
+    row[10] = 20.0F;
+  };
+  source_->options().transform_native_token = [](pl::Phase, std::int32_t, std::int32_t,
+                                                 std::int32_t) { return 10; };
+  // Branch 0 proposes 3 drafts (4 rows); branch 1 is a sampled branch whose
+  // prompt has no repeating 4-gram at all, so it proposes 0 drafts on its
+  // first step and is filled to 4 rows with filler token 10.
+  const std::vector<std::int32_t> repeating{10, 10, 10, 10, 10, 10};
+  const std::vector<std::int32_t> unique{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  const std::array<const std::vector<std::int32_t>*, 2> prompts{&repeating, &unique};
+  Open({&BranchAt(0), &BranchAt(1)});
+  std::array<rt::Generation, 2> outputs;
+  std::array<rt::GenerateOptions, 2> options;
+  std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
+  for (std::size_t i = 0; i < 2; ++i) {
+    const std::string scope = std::format("sampled-fill-verify-{}", i);
+    BranchAt(i).set_principal_scope(scope);
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(i).PreparePrompt(*prompts[i], 0, head, reused));
+    options[i].max_tokens = 12;
+    options[i].stop = false;
+    options[i].principal_scope = scope;
+    if (i == 1) {
+      options[i].sampling = llmp::execution::SamplingParams{.temperature = 0.8F, .top_k = 40};
+      options[i].seed = 0x1234ULL;
+    }
+    auto opened = BranchAt(i).BeginGeneration(head, options[i], outputs[i]);
+    ASSERT_TRUE(opened);
+    sessions[i].reset(opened->release());
+  }
+  // Run the first wave: branch 0 proposes 3 drafts (4 rows); branch 1 proposes
+  // 0 drafts (anchor-only, filled to 4 rows with filler 10). On branch 1, the
+  // SampSpec guard must slice to real_rows == 1 so it emits ONLY 1 token (not 4!).
+  {
+    std::vector<rt::Llm::GenerationSession*> active{sessions[0].get(), sessions[1].get()};
+    ASSERT_TRUE(llm_->RunGenerationWave(active));
+    // Prompt head gave 1 token + first wave must give EXACTLY 1 token on
+    // sampled branch 1 (0 real drafts, filler never accepted!).
+    EXPECT_EQ(outputs[1].tokens.size(), 2U);
+    EXPECT_EQ(outputs[1].accepted, 0U);
+    // And verify DID pad branch 1 to 4 rows (4 sample records drawn on kVerify).
+    EXPECT_EQ(sampled_verify_4row_waves, 4U);
+  }
+  for (unsigned guard = 0; guard < 64; ++guard) {
+    std::vector<rt::Llm::GenerationSession*> active;
+    for (auto& session : sessions)
+      if (!session->done()) active.push_back(session.get());
+    if (active.empty()) break;
+    ASSERT_TRUE(llm_->RunGenerationWave(active));
+  }
+  for (std::size_t i = 0; i < 2; ++i) {
+    ASSERT_TRUE(sessions[i]->done());
+    ASSERT_TRUE(sessions[i]->Finish());
+    EXPECT_EQ(outputs[i].tokens, std::vector<std::int32_t>(12, 10));
+    EXPECT_LE(outputs[i].accepted, outputs[i].drafted);
+  }
+  Close();
+}
+
 // A sampled unit (top_k 1, so its chain is the head's) beside a proposing greedy unit:
 // the sampled one is promoted into the verify wave and Choose runs through the verify
 // judge. Both outputs are their plain chains.

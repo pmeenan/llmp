@@ -5662,4 +5662,96 @@ TEST_F(DenseVerifyDecodingTest4, VerifyBucketCostsRespectsComponentSetupMultiSlo
   }
 }
 
+TEST_F(DenseVerifyDecodingTest4, DrafterlessC4SkipsB1AndUnifiesVerifyReadCells) {
+  // 1) When only 1 draft is available at C=4, drafterless multi-slot skips b=1
+  // (rows=2) and pads to the single canonical uniform bucket rows=4 (b=3).
+  std::array<std::uint32_t, 4> verify_wave_rows{0U, 0U, 0U, 0U};
+  auto policy = Policy();
+  policy.history_propose_match = [](std::uint32_t slot, std::span<const std::int32_t>,
+                                    std::span<const std::int32_t> drafted, std::size_t want,
+                                    std::size_t, std::size_t) -> en::HistoryProposal {
+    if (!drafted.empty()) return {};
+    const std::size_t n = slot == 0U ? 1U : 0U;
+    return {.tokens = std::vector<std::int32_t>(std::min(n, want), 77),
+            .match_len = n > 0U ? 12U : 0U,
+            .source = llmp::execution::ProposalSource::kHistoryCopy};
+  };
+  policy.judge = [](std::uint32_t, std::span<const std::int32_t>,
+                    std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    return en::Verdict{.keep = 1U, .tokens = {11}};
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {},
+                 .history_depth = 15,
+                 .adaptive_history = false},
+                std::move(policy));
+  for (std::uint32_t d : {0U, 1U, 3U}) o.ObserveVerifyOnlyCost(4U, 32U, d, 10.0);
+  const std::array<std::uint32_t, 4> prompts{32, 32, 32, 32};
+  Prefill(prompts, &o);
+
+  std::array<en::DecodeWork, 4> work;
+  for (std::uint32_t s = 0; s < 4U; ++s) {
+    work[s] = en::DecodeWork{
+        .slot = s, .history = history_[s], .left = 200, .greedy = true, .fill_verify = true};
+  }
+  const auto rep = o.Step(work, [&](std::span<const en::PendingWork> pending,
+                                    std::span<const en::SegmentWork> segments,
+                                    const en::WaveReadback& readback) {
+    for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
+    return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
+                       readback);
+  });
+  for (std::uint32_t s = 0; s < 4U; ++s) {
+    ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
+    EXPECT_EQ(verify_wave_rows[s], 4U) << "slot " << s;
+  }
+
+  // 2) Multi-slot Phase::kVerify unifies read_cells to the wave maximum even
+  // when Batching::common_read is false (except when row_invariant is true).
+  llmp::model::Batching caps;
+  caps.max_segments = 4;
+  caps.common_read = false;
+  auto comp = en::WaveComposer::Make(caps, {{.context = 4096, .read_align = 256}});
+  ASSERT_TRUE(comp.has_value()) << comp.error();
+  const std::array<en::PendingWork, 4> pending_verify{
+      en::PendingWork{.slot = 0, .stage = 0, .phase = llmp::planner::Phase::kVerify, .past = 32, .rows = 4, .outputs = 4, .want_head = true},
+      en::PendingWork{.slot = 1, .stage = 0, .phase = llmp::planner::Phase::kVerify, .past = 300, .rows = 4, .outputs = 4, .want_head = true},
+      en::PendingWork{.slot = 2, .stage = 0, .phase = llmp::planner::Phase::kVerify, .past = 700, .rows = 4, .outputs = 4, .want_head = true},
+      en::PendingWork{.slot = 3, .stage = 0, .phase = llmp::planner::Phase::kVerify, .past = 1100, .rows = 4, .outputs = 4, .want_head = true},
+  };
+  const auto composed = comp->Compose(pending_verify);
+  ASSERT_EQ(composed.steps.size(), 1U);
+  const auto& verify_shape = composed.steps[0].shape;
+  ASSERT_EQ(verify_shape.segments.size(), 4U);
+  const std::uint32_t widest = verify_shape.segments[3].read_cells;
+  EXPECT_EQ(widest, 1280U);
+  for (std::size_t i = 0; i < 4U; ++i) {
+    EXPECT_EQ(verify_shape.segments[i].read_cells, widest) << "slot " << i;
+  }
+  auto pending_inv = pending_verify;
+  for (auto& p : pending_inv) p.row_invariant = true;
+  const auto composed_inv = comp->Compose(pending_inv);
+  ASSERT_EQ(composed_inv.steps.size(), 1U);
+  const auto& invariant_shape = composed_inv.steps[0].shape;
+  EXPECT_EQ(invariant_shape.segments[0].read_cells, 256U);
+  EXPECT_EQ(invariant_shape.segments[3].read_cells, 1280U);
+}
+
+TEST_F(DenseVerifyDecodingTest4, BlockDrafterAdaptiveVerifyAllowsDepth15AndRejects17) {
+  auto make_mode = [](std::uint32_t depth) {
+    return en::DecodingMode{
+        .kind = en::DecodingMode::Kind::kSpeculative,
+        .drafters = {en::DrafterSpec{.stage = 1,
+                                     .shape = en::DrafterSpec::Shape::kBlock,
+                                     .max_depth = depth,
+                                     .adaptive_verify = true}},
+    };
+  };
+  auto ok = en::DecodingOrchestrator::Make(*runner_, *composer_, make_mode(15U), Policy());
+  EXPECT_TRUE(ok.has_value()) << ok.error();
+  auto bad = en::DecodingOrchestrator::Make(*runner_, *composer_, make_mode(17U), Policy());
+  EXPECT_FALSE(bad.has_value());
+}
+
 }  // namespace

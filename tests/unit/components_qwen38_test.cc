@@ -1025,6 +1025,53 @@ TEST(ShortConvCommitTest, GatedShortConvVerifyAndCommitMatchPlainStep) {
   EXPECT_EQ(committed_one.state, want_one.state);
 }
 
+TEST(ShortConvCommitTest, RuntimeKeepBatchedCommitEmitsOwnersCommitHist) {
+  for (const std::string_view kind : {"conv.short", "conv.gated_short"}) {
+    std::vector<spec::Param> params{P("kernel", I(4))};
+    if (kind == "conv.gated_short") {
+      params.push_back(P("placement", N("none")));
+    }
+    const ComponentRef ref = C(std::string(kind), std::move(params));
+    spec::ModelSpec spec{.stages = {{.name = "target",
+                                     .embedding = C("embedding.token", {}),
+                                     .stream = {.width = 128},
+                                     .layers = {{.components = {ref}}}}}};
+    const auto layout = StageLayout(spec, 0, 256, 16);
+    ASSERT_TRUE(layout.has_value()) << kind << ": " << layout.error();
+    const planner::StepShape kept{
+        .phase = planner::Phase::kCommit,
+        .segments = {Seg(0, 4, 1, 256, 0), Seg(1, 4, 1, 256, 0)},
+        .row_invariant = true,
+    };
+    auto commit = BuildCommit(spec, 0, kept, {.state = &*layout});
+    ASSERT_TRUE(commit.has_value()) << kind << ": " << commit.error();
+    bool saw_owners_hist = false;
+    ASSERT_EQ(commit->state.size(), 2U) << kind;
+    for (const StepState& st : commit->state) EXPECT_TRUE(st.written) << kind;
+    for (const ir::Node& node : commit->graph.nodes()) {
+      if (node.key == ir::Fused(ir::FusedKind::kGdnOwnersCommitHist)) {
+        saw_owners_hist = true;
+        const auto p = node.Params<ir::GdnOwnersCommitHistParams>();
+        EXPECT_EQ(p.owners, 2U) << kind;
+        EXPECT_EQ(p.max_rows, 4U) << kind;
+        EXPECT_EQ(p.first_owner, 0U) << kind;
+        EXPECT_EQ(p.taps, 3U) << kind;
+        ASSERT_EQ(node.nsrc, 5U) << kind;
+        for (std::uint32_t o = 0; o < p.owners; ++o) {
+          const auto& hist_t = commit->graph.tensor(node.src[1 + (2 * o)]);
+          const auto& saved_t = commit->graph.tensor(node.src[2 + (2 * o)]);
+          EXPECT_EQ(hist_t.format.encoding, format::Encoding::kF32) << kind;
+          EXPECT_EQ(hist_t.ne(0), 3U * 128U) << kind;
+          EXPECT_EQ(saved_t.format.encoding, format::Encoding::kF32) << kind;
+          EXPECT_EQ(saved_t.ne(0), 128U) << kind;
+          EXPECT_EQ(saved_t.ne(1), 4U) << kind;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_owners_hist) << kind;
+  }
+}
+
 // attention.dense's K and V convolutions (Inkling 2's, INK-3c) through a
 // verify and its commit, as conv.short's: a verify writes neither history
 // (tensors 2 and 3, k_conv and v_conv) and saves its K and V products; the
@@ -2444,7 +2491,8 @@ TEST(ComponentsQwen38Test, TheTargetWritesItsMtpDraftersFinalNormEveryRow) {
 TEST(ComponentsQwen38Test, ATargetsStepInjectsItsDflash2DraftersRing) {
   constexpr std::uint64_t kW = 64, kFf = 96, kVocab = 40;
   constexpr std::uint64_t kHeads = 2, kKvHeads = 1, kKd = 128, kRank = 8;
-  constexpr std::uint64_t kWindow = 16, kCells = kWindow + 256;
+  // Dflash2Ring uses Transform::kPlusRoundUp with step 256: round_up(kWindow + 256, 256).
+  constexpr std::uint64_t kWindow = 16, kCells = ((kWindow + 256 + 255) / 256) * 256;
   constexpr std::uint32_t kTargetLayers = 6;
   const auto add = [](spec::Source& source, std::string name, std::vector<std::uint64_t> ne) {
     source.tensors.push_back({.name = std::move(name),

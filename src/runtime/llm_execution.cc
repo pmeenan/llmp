@@ -529,6 +529,7 @@ Status Llm::Prewarm() {
                                : std::min<std::uint32_t>(verify_rows_, 4U));
     for (const std::uint32_t rows : {2U, 4U, 8U, 16U}) {
       if (rows > w_cap) continue;
+      if (mode.drafters.empty() && w >= 2U && rows < 4U && w_cap >= 4U) continue;
       const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
       add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled, invariant,
                    en::ModelRunner::PrewarmItem::Capture::kFull);
@@ -823,16 +824,11 @@ Status Llm::Prewarm() {
     }
   }
   if (device_sampling_) {
-    for (const std::uint32_t w : kWidths) {
-      const bool invariant = mode.row_invariant && (hi > 1 || w > 1);
-      add_composed(0, planner::Phase::kVerify, w, hi, hi, device_greedy_, true, invariant,
-                   en::ModelRunner::PrewarmItem::Capture::kFull);
-    }
+    add_verify_uniform(/*sampled=*/true);
   }
   add_verify_mixed(/*sampled=*/false);
   add_draft_tail();
   if (device_sampling_) {
-    add_verify_uniform(/*sampled=*/true);
     add_verify_mixed(/*sampled=*/true);
   }
   // Long-context (8K) C=1 bucket when read_buckets is active so the first 8K
@@ -1565,8 +1561,16 @@ en::DecodingPolicy Llm::Policy() {
       for (const auto token : tokens)
         if (token < 0 || std::cmp_greater_equal(token, logit_width_))
           return Error("a verify returned a token outside the target vocabulary");
+      const std::size_t drafts = JudgedDrafts(slot, verified.size());
+      // SampSpec correctness guard: when fill_verify pads trailing filler
+      // tokens onto a sampled branch, slice verified and tokens down to the
+      // anchor + real judged drafts so trailing filler drafts are never
+      // judged or accepted on a non-greedy branch.
+      const std::size_t real_rows = sampling(**branch) ? (1U + drafts) : verified.size();
       const auto& read = read_rows_.at(slot);
-      auto verdict = DeviceVerdict(**branch, verified, tokens, read ? &*read : nullptr, nullptr);
+      auto verdict = DeviceVerdict(**branch, verified.first(real_rows),
+                                   std::span<const std::int32_t>(tokens).first(real_rows),
+                                   read ? &*read : nullptr, nullptr);
       if (verdict && scored) {
         auto& kept_scores = verified_scores_.at(slot);
         kept_scores.clear();
@@ -1574,7 +1578,6 @@ en::DecodingPolicy Llm::Policy() {
         kept_scores.reserve(n);
         for (std::size_t r = 0; r < n; ++r) kept_scores.push_back(std::move(row_scores[r]));
       }
-      const std::size_t drafts = JudgedDrafts(slot, verified.size());
       if (verdict && !branch_depth_ && drafts > 0) {
         const std::size_t accepted_drafts =
             std::min<std::size_t>(verdict->keep > 0 ? verdict->keep - 1 : 0, drafts);
@@ -2508,14 +2511,14 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
           drafter_verify_rows_ <= 4 && selected == WaveMode::kSpeculative &&
           wave_mode_->seen(width, sampled) >= CalibrationSamples::kFewSamples &&
           wave_mode_->kept(width, sampled) >= 1.8;
-      if (at >= CalibrationSamples::kShortContext || wave_mode_->forced(width) ||
+      if (history_only_ || at >= CalibrationSamples::kShortContext || wave_mode_->forced(width) ||
           high_kept_shallow) {
         mode = selected;
       } else {
         mode = sampled
                    ? explore.Choose(selected, width,
                                     settings_.wave_form.value == config::WaveForm::kAuto &&
-                                        wave_mode_->cost(width, true) <= 0)
+                                        !sampled_samples_.measured(width))
                    : explore.Choose(selected, width, false, settings_, calibration_record_.known);
       }
       // A probe waits for a wave whose every member can fill its verify:

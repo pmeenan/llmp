@@ -860,4 +860,60 @@ TEST(VerifyWidthSelectorTest, MtpDepth3DropsToPlainAtC4WhenPlainBeatsMtp) {
   EXPECT_GT(sel.Choose(c1, 256U, 3U).width, 0U);
 }
 
+TEST(VerifyWidthSelectorTest, BlockDepth15CanonicalBucketsProbesPlainAtC4AndDropsWhenPlainWins) {
+  using llmp::execution::AcceptanceProfile;
+  using llmp::execution::ProposalSource;
+  using llmp::execution::VerifyWidthSelector;
+
+  VerifyWidthSelector sel(15U, /*autoregressive=*/false);
+  EXPECT_EQ(sel.max_depth(), 15U);
+  const std::vector<std::uint32_t> expected15{0U, 1U, 2U, 3U, 7U, 15U};
+  EXPECT_EQ(std::vector<std::uint32_t>(sel.buckets().begin(), sel.buckets().end()), expected15);
+
+  // High-acceptance profile at C=1 with cheap per-row slope picks w = 15 via
+  // ExpectedTokensExtended beyond AcceptanceProfile::kMaxDepth (7).
+  AcceptanceProfile high_acc;
+  for (int i = 0; i < 40; ++i) {
+    high_acc.Observe(ProposalSource::kLearnedDrafter, 7U, 7U);
+  }
+  const std::array<const AcceptanceProfile*, 1> c1{&high_acc};
+  sel.ObserveCost(1U, 0U, 0U, 10.0);
+  sel.ObserveCost(1U, 0U, 3U, 12.0);
+  sel.ObserveCost(1U, 0U, 7U, 13.0);
+  sel.ObserveCost(1U, 0U, 15U, 15.0);
+  EXPECT_TRUE(sel.CostModel(1U, 0U).calibrated);
+  EXPECT_EQ(sel.Choose(c1, 256U, 15U).width, 15U);
+
+  // Moderate-acceptance profile at C=4: uncalibrated plain_ms probes w = 0 early
+  // after positive-width observations (including w = 15), and switches to plain
+  // once measured plain_ms beats draft+verify.
+  AcceptanceProfile mod_acc;
+  for (int i = 0; i < 40; ++i) {
+    mod_acc.Observe(ProposalSource::kLearnedDrafter, 7U, (i % 2 == 0) ? 1U : 0U);
+  }
+  const std::array<const AcceptanceProfile*, 4> c4{&mod_acc, &mod_acc, &mod_acc, &mod_acc};
+  EXPECT_FALSE(sel.CostModel(4U, 0U).plain_calibrated);
+  const auto s1 = sel.Choose(c4, 256U, 15U);
+  EXPECT_GT(s1.width, 0U);
+  sel.ObserveCost(4U, 0U, s1.width, 30.0);
+  sel.ObserveStep(c4, 256U, s1);
+
+  const auto s2 = sel.Choose(c4, 256U, 15U);
+  EXPECT_GT(s2.width, 0U);
+  sel.ObserveCost(4U, 0U, 15U, 45.0);
+  sel.ObserveStep(c4, 256U, s2);
+
+  // Next choice probes w == 0 (drafter skipped) to calibrate plain_ms at C=4.
+  const auto probe_plain = sel.Choose(c4, 256U, 15U);
+  EXPECT_EQ(probe_plain.width, 0U);
+  EXPECT_FALSE(probe_plain.probing);
+
+  // Record fast plain decode (12 ms vs ~30 ms draft+verify for ~1.5 tok/step):
+  // selector stays at w == 0.
+  sel.ObserveCost(4U, 0U, 0U, 12.0);
+  sel.ObserveStep(c4, 256U, probe_plain);
+  EXPECT_TRUE(sel.CostModel(4U, 0U).plain_calibrated);
+  EXPECT_EQ(sel.Choose(c4, 256U, 15U).width, 0U);
+}
+
 }  // namespace

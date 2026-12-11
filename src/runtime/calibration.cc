@@ -459,7 +459,8 @@ std::optional<double> CalibrationSamples::SettleWave(std::uint32_t width, double
         fresh_ = true;
       }
     } else if (!bounded_[w]) {
-      if (const auto followed = ratio(plain); followed && *followed != settled_[w]) {
+      if (const auto followed = ratio(plain);
+          followed && (!measured_[w] || *followed != settled_[w])) {
         settled_[w] = *followed;
         measured_[w] = true;
         fresh_ = true;
@@ -694,9 +695,9 @@ execution::AdaptiveWaveMode::Mode WaveCostExploration::Choose(
   }
   // On exact-verify-qualified GGUF models (Gemma 3/4), rows == 1 (kPlain) runs
   // Split-K FlashDecoding whereas rows == 2..8 (kSpeculative) runs Tensor-Core
-  // MMA; injecting kPlain mid-request into a greedy speculative cohort breaks
-  // C1..C4 greedy determinism (greedy_ok). Keep speculative waves uniform.
-  if (settings.exact_verify_qualified && selected == Mode::kSpeculative) {
+  // MMA; keep C=1 greedy speculative waves uniform for C=1 greedy_ok while
+  // allowing initial kPlain calibration at width >= 2.
+  if (settings.exact_verify_qualified && width == 1 && selected == Mode::kSpeculative) {
     return selected;
   }
   const std::size_t cost = width - 1;

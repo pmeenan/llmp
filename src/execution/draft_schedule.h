@@ -117,6 +117,7 @@ class DraftSchedule {
 //   cost overhead.
 class VerifyWidthSelector {
  public:
+  static constexpr std::uint32_t kMaxDepth = 16;
   static constexpr std::uint32_t kMaxWaveWidth = 8;
   static constexpr std::size_t kContextBands = 4;
   static constexpr std::uint32_t kShortPromptLimit = 2048;
@@ -211,7 +212,7 @@ class VerifyWidthSelector {
     std::uint32_t count = 0;
   };
   struct CostCell {
-    std::array<WidthTiming, AcceptanceProfile::kMaxDepth + 1> timings{};
+    std::array<WidthTiming, kMaxDepth + 1> timings{};
     VerifyOnlyTiming verify_only{};
     WidthTiming derived_plain{};
     std::uint8_t plain_probe_attempts = 0;

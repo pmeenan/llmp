@@ -104,6 +104,14 @@ void WaveComposer::Finish(pl::StepShape& shape) const {
     }
   }
   Finish(shape.stage, shape.row_invariant, shape.segments, shape.read_align);
+  // Multi-slot Phase::kVerify: unify read_cells to the wave maximum when not
+  // row-invariant so concurrent slots at different context lengths collapse
+  // B^C verify graph keys to B even when the model's mapping omits common_read.
+  if (shape.phase == pl::Phase::kVerify && shape.segments.size() > 1 && !shape.row_invariant) {
+    std::uint32_t widest = 0;
+    for (const pl::Segment& s : shape.segments) widest = std::max(widest, s.read_cells);
+    for (pl::Segment& s : shape.segments) s.read_cells = widest;
+  }
 }
 
 void WaveComposer::Finish(std::uint16_t stage, bool row_invariant, std::span<pl::Segment> segments,

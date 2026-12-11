@@ -121,13 +121,26 @@ std::optional<DraftSchedule> DraftSchedule::Load(std::span<const std::uint64_t> 
 
 namespace {
 
+double ExpectedTokensExtended(const AcceptanceProfile& profile, ProposalSource source,
+                              std::size_t width) noexcept {
+  constexpr std::size_t kMax = AcceptanceProfile::kMaxDepth;
+  if (width <= kMax) return profile.ExpectedTokens(source, width);
+  double expected = 1.0;
+  double product = 1.0;
+  for (std::size_t d = 1; d <= width; ++d) {
+    product *= profile.Conditional(source, std::min(d, kMax));
+    expected += product;
+  }
+  return expected;
+}
+
 double AvgExpectedTokens(std::span<const AcceptanceProfile* const> profiles,
                          std::uint32_t width) noexcept {
   double sum = 0.0;
   std::size_t n = 0;
   for (const AcceptanceProfile* p : profiles) {
     if (p == nullptr) continue;
-    sum += p->ExpectedTokens(ProposalSource::kLearnedDrafter, width);
+    sum += ExpectedTokensExtended(*p, ProposalSource::kLearnedDrafter, width);
     ++n;
   }
   return n > 0 ? sum / static_cast<double>(n) : 1.0;
@@ -141,7 +154,8 @@ double AvgPrefixSurvival(std::span<const AcceptanceProfile* const> profiles,
     if (p == nullptr) continue;
     double surv = 1.0;
     for (std::uint32_t d = 1; d <= width; ++d) {
-      surv *= p->Conditional(ProposalSource::kLearnedDrafter, d);
+      surv *= p->Conditional(ProposalSource::kLearnedDrafter,
+                             std::min<std::size_t>(d, AcceptanceProfile::kMaxDepth));
     }
     sum += surv;
     ++n;
@@ -158,15 +172,17 @@ std::size_t WaveIndex(std::uint32_t wave_width) noexcept {
 }  // namespace
 
 VerifyWidthSelector::VerifyWidthSelector(std::uint32_t max_depth, bool autoregressive)
-    : max_depth_(
-          std::clamp(max_depth, 1U, static_cast<std::uint32_t>(AcceptanceProfile::kMaxDepth))),
-      autoregressive_(autoregressive) {
-  static constexpr std::array<std::uint32_t, 6> kCanonicalBuckets{0U, 1U, 2U, 3U, 5U, 7U};
-  buckets_.reserve(kCanonicalBuckets.size());
-  for (const std::uint32_t b : kCanonicalBuckets) {
-    if (b <= max_depth_) buckets_.push_back(b);
+    : max_depth_(std::clamp(max_depth, 1U, kMaxDepth)), autoregressive_(autoregressive) {
+  if (max_depth_ > static_cast<std::uint32_t>(AcceptanceProfile::kMaxDepth)) {
+    buckets_ = {0U, 1U, 2U, 3U, 7U, max_depth_};
+  } else {
+    static constexpr std::array<std::uint32_t, 6> kCanonicalBuckets{0U, 1U, 2U, 3U, 5U, 7U};
+    buckets_.reserve(kCanonicalBuckets.size());
+    for (const std::uint32_t b : kCanonicalBuckets) {
+      if (b <= max_depth_) buckets_.push_back(b);
+    }
+    if (buckets_.empty() || buckets_.back() != max_depth_) buckets_.push_back(max_depth_);
   }
-  if (buckets_.empty() || buckets_.back() != max_depth_) buckets_.push_back(max_depth_);
 }
 
 std::size_t VerifyWidthSelector::ContextBand(std::uint32_t past_positions) noexcept {
@@ -461,8 +477,8 @@ void VerifyWidthSelector::ObserveStep(std::span<const AcceptanceProfile* const> 
 
 void VerifyWidthSelector::ObserveCost(std::uint32_t wave_width, std::size_t context_band,
                                       std::uint32_t width, double duration_ms) noexcept {
-  if (width > AcceptanceProfile::kMaxDepth || context_band >= kContextBands ||
-      !std::isfinite(duration_ms) || duration_ms <= 1e-6) {
+  if (width > kMaxDepth || context_band >= kContextBands || !std::isfinite(duration_ms) ||
+      duration_ms <= 1e-6) {
     return;
   }
   CostCell& cell = costs_[WaveIndex(wave_width)][context_band];
