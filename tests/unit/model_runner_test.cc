@@ -3887,6 +3887,29 @@ TEST_F(ComponentCommitTest, PrewarmHotPlansRespectsHostFloorHeadroom) {
   EXPECT_GE(report->skipped, 1U);
 }
 
+class LargeBudgetComponentCommitTest : public ComponentCommitTest {
+ protected:
+  std::uint64_t BudgetExtents() const override { return 512; }  // 1 GiB > 512 MiB reserve
+};
+
+TEST_F(LargeBudgetComponentCommitTest, PrewarmHotPlansUsesFreeBudgetHeadroomBeyondHostFloor) {
+  node_.SetHostFloor(0);
+  const pl::StepShape verify_shape =
+      Shape(pl::Phase::kVerify, {Seg(0, 0, 3, 3), Seg(1, 0, 3, 3)});
+  const pl::StepShape decode_shape = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)});
+  const std::array<en::ModelRunner::PrewarmItem, 2> items{{
+      {.shape = verify_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kFull},
+      {.shape = decode_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kBody},
+  }};
+  const auto report = runner_->PrewarmHotPlans(items);
+  ASSERT_TRUE(report) << report.error();
+  EXPECT_EQ(report->planned, 2U);
+  EXPECT_EQ(report->captured, 2U);
+  EXPECT_EQ(report->skipped, 0U);
+  EXPECT_EQ(runner_->plans().reclaimed_plans(), 0U);
+  EXPECT_EQ(runner_->plans().reclaimed_graphs(), 0U);
+}
+
 TEST_F(ComponentCommitTest, PrewarmHotPlansPropagatesHardCaptureErrorAndFaultsRunner) {
   source_->options().fail_record = kn::StepError::kUnknown;
   const pl::StepShape decode_shape = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)});

@@ -1440,9 +1440,9 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                   .anchored = !mtp && !block,
                   .features = !block,
                   .adaptive = false,
-                  .adaptive_ema = !block && depth >= 2 && !(mtp && depth <= 7),
+                  .adaptive_ema = !block && depth > 7,
                   .adaptive_verify =
-                      (block && depth >= 2 && depth <= 16) || (mtp && depth >= 2 && depth <= 7),
+                      (block && depth >= 2 && depth <= 16) || (!block && depth >= 2 && depth <= 7),
                   .depth_cost = mtp ? settings.depth_cost_ratio.value : non_mtp_cost,
                   .device_tokens = serving_policy->device_tokens(),
                   .draft_before_limit = true,

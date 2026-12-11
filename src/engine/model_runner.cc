@@ -2391,10 +2391,32 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
     return report;
   }
   const auto started = std::chrono::steady_clock::now();
+  // Allow prewarm to spill beyond `plan_floor_bytes_` / `host_floor_` into
+  // genuinely free node budget (without triggering reclaims or starving KV
+  // cache on tight discrete GPUs). On large-memory hosts (e.g. 128 GB GB10),
+  // this lets all canonical hot MTP/speculative plans & graphs prewarm cleanly.
+  constexpr std::uint64_t kPrewarmBudgetReserve = std::uint64_t{512} << 20U;
+  constexpr std::uint64_t kMaxPrewarmExtraBytes = std::uint64_t{2} << 30U;
+  std::uint64_t extra_budget = 0;
+  if (const auto free = node_.FreeBytes(); free && *free > kPrewarmBudgetReserve) {
+    const std::uint64_t above_reserve = *free - kPrewarmBudgetReserve;
+    extra_budget = std::min({above_reserve, *free / 4U, kMaxPrewarmExtraBytes});
+  }
+  const std::uint64_t host_floor = node_.host_floor();
+  const std::uint64_t host_start = node_.host_counted();
+  const std::uint64_t over_floor_start = host_start > host_floor ? host_start - host_floor : 0;
   const auto headroom = [&]() -> std::uint64_t {
     const std::uint64_t used = plans_.host_bytes() + plans_.graph_bytes();
     const std::uint64_t own = plan_floor_bytes_ > used ? plan_floor_bytes_ - used : 0;
-    return std::min(own, node_.host_floor_headroom());
+    const std::uint64_t floor_room = std::min(own, node_.host_floor_headroom());
+    const std::uint64_t host_now = node_.host_counted();
+    const std::uint64_t over_floor_now = host_now > host_floor ? host_now - host_floor : 0;
+    const std::uint64_t extra_spent =
+        over_floor_now > over_floor_start ? over_floor_now - over_floor_start : 0;
+    const std::uint64_t extra_room = extra_budget > extra_spent ? extra_budget - extra_spent : 0;
+    // ChargeHost rounds bytes past host_floor_ up to whole kPagedExtent extents.
+    const std::uint64_t aligned_extra = extra_room > kPagedExtent ? extra_room - kPagedExtent : 0;
+    return floor_room + aligned_extra;
   };
   const bool graphs_on = programs_.runs().graphs() && programs_.launch() != nullptr;
   std::optional<providers::NativeStream> native;

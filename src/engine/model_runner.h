@@ -719,11 +719,11 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     double seconds = 0;
     std::string first_skip;
   };
-  // Post-bind startup prewarm: lowers and optionally pre-captures a small set
-  // of canonical hot shapes within plan_floor_bytes_ and the node's host floor
-  // headroom (never triggering reclaims or touching device memory). Returns an
-  // error and faults the runner if a hard capture error leaves the launch
-  // context in an unknown state.
+  // Post-bind startup prewarm: lowers and optionally pre-captures canonical
+  // hot shapes within plan_floor_bytes_ / host floor headroom plus a bounded
+  // slice of free node budget headroom (never triggering reclaims or starving
+  // tight discrete GPUs). Returns an error and faults the runner if a hard
+  // capture error leaves the launch context in an unknown state.
   std::expected<PrewarmReport, std::string> PrewarmHotPlans(std::span<const PrewarmItem> items);
   // After Setup: every greedy target step it measured keeps the head logits
   // its device choices came from, so a step's HeadRowReadback can read any
