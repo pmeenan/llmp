@@ -260,34 +260,43 @@ std::expected<ir::TensorId, std::string> LiLiCorrWalk(Fragment& f, ir::TensorId 
   const std::uint64_t hd = cfg.head_dim;
   const std::uint64_t fdim = cfg.factor_dim;
 
-  // 1. Top-K candidates and exact log-softmax probabilities across all output rows:
-  //    log_softmax(z)[c] = (z[c] - z[top1]) + log(softmax(z)[top1]).
-  const ir::TensorId candidates = b.Cont(b.TopK(logits, static_cast<std::uint32_t>(k)));
-  const ir::TensorId top_logits = b.Reshape(
-      b.GetRows(b.Reshape(logits, Shape({1, vocab, outputs})), candidates), Shape({k, outputs}));
-  const ir::TensorId probs = b.SoftMax(logits, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
-  const ir::TensorId top1_id = b.Cont(b.View(candidates, Shape({1, outputs}),
-                                             {4, k * 4, 4 * k * outputs, 4 * k * outputs}, 0));
-  const ir::TensorId top1_prob = b.Reshape(
-      b.GetRows(b.Reshape(probs, Shape({1, vocab, outputs})), top1_id), Shape({1, outputs}));
-  const ir::TensorId top1_logp = b.Unary(top1_prob, ir::UnaryFn::kLog);
+  // 1. Top-K candidates sorted by descending logit (lower ID wins ties, matching
+  //    LiLiCorrReference) and exact log-softmax probabilities without an
+  //    unmasked vocab-wide SoftMax (whose row exceeds shared memory at 131K+):
+  //    log_softmax(z)[c] = (z[c] - z[top1]) - log(sum_v exp(z[v] - z[top1])).
+  const ir::TensorId raw_candidates = b.Cont(b.TopK(logits, static_cast<std::uint32_t>(k)));
+  const ir::TensorId raw_top_logits = b.Reshape(
+      b.GetRows(b.Reshape(logits, Shape({1, vocab, outputs})), raw_candidates), Shape({k, outputs}));
+  ir::TensorId candidates = raw_candidates;
+  ir::TensorId top_logits = raw_top_logits;
+  if (k > 1) {
+    // llmp.top_k.stable emits indices in ascending token-ID order; descending
+    // argsort puts rank 0 = top1 by descending logit.
+    const ir::TensorId order = b.Argsort(raw_top_logits, /*descending=*/true);
+    candidates = b.Reshape(
+        b.GetRows(b.Reshape(raw_candidates, Shape({1, k, outputs})), order), Shape({k, outputs}));
+    top_logits = b.Reshape(
+        b.GetRows(b.Reshape(raw_top_logits, Shape({1, k, outputs})), order), Shape({k, outputs}));
+  }
   const ir::TensorId top1_logit = b.Cont(b.View(top_logits, Shape({1, outputs}),
                                                 {4, k * 4, 4 * k * outputs, 4 * k * outputs}, 0));
+  const ir::TensorId shifted = b.Sub(logits, top1_logit);
+  const ir::TensorId sum_exp = b.SumRows(b.Unary(shifted, ir::UnaryFn::kExp));
+  const ir::TensorId lse_delta = b.Unary(sum_exp, ir::UnaryFn::kLog);
   const ir::TensorId delta_logits = b.Sub(top_logits, top1_logit);
-  const ir::TensorId log_probs = b.Add(delta_logits, top1_logp);
+  const ir::TensorId log_probs = b.Sub(delta_logits, lse_delta);
   const ir::TensorId cand_probs = b.Unary(log_probs, ir::UnaryFn::kExp);
 
   // 2. Five candidate features: [log_probs, exp(log_probs), log_probs - max, rank_frac, is_top1].
   ir::TensorId rank_frac_col{};
-  ir::TensorId is_top1_col{};
   for (std::uint64_t j = 0; j < k; ++j) {
     const float rf = k > 1 ? static_cast<float>(j) / static_cast<float>(k - 1) : 0.0F;
-    const float top1 = j == 0 ? 1.0F : 0.0F;
     const ir::TensorId rf_j = b.Fill(Shape({1, 1}), rf);
-    const ir::TensorId t1_j = b.Fill(Shape({1, 1}), top1);
     rank_frac_col = rank_frac_col.valid() ? b.Concat(rank_frac_col, rf_j, 0) : rf_j;
-    is_top1_col = is_top1_col.valid() ? b.Concat(is_top1_col, t1_j, 0) : t1_j;
   }
+  const ir::TensorId is_top1_col =
+      k > 1 ? b.Concat(b.Fill(Shape({1, 1}), 1.0F), b.Fill(Shape({k - 1, 1}), 0.0F), 0)
+            : b.Fill(Shape({1, 1}), 1.0F);
   const ir::TensorId rank_frac = b.Repeat(rank_frac_col, Shape({k, outputs}));
   const ir::TensorId is_top1 = b.Repeat(is_top1_col, Shape({k, outputs}));
 

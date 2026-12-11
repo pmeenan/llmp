@@ -279,5 +279,48 @@ TEST(SoftMaxGpuTest, AMaskedRowWiderThanSharedMemoryMatchesTheReference) {
   EXPECT_LE(Nmse(ran->values, want), 1e-8);
 }
 
+// An unmasked soft_max row wider than the device's shared memory (e.g.
+// LiLiCorr vocab-wide softmax at 131K): runs the zero-scratch, CUDA-graph-
+// capturable global-memory kernel instead of refusing.
+TEST(SoftMaxGpuTest, AnUnmaskedRowWiderThanSharedMemoryMatchesTheReference) {
+  constexpr std::uint64_t kCols = 131072, kRows = 2;
+  cudaDeviceProp prop{};
+  ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
+  ASSERT_GT((kCols + 32) * sizeof(float), prop.sharedMemPerBlockOptin);
+  ir::Builder b;
+  b.SetOwner(0);
+  const ir::TensorId x = b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kCols, kRows})));
+  b.Output(b.SoftMax(x, {}, {}, {.scale = 1.0F}));
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph.has_value());
+  std::mt19937 rng(17);
+  std::uniform_real_distribution<float> u(-10.0F, 10.0F);
+  std::vector<float> xs(kCols * kRows);
+  for (float& v : xs) v = u(rng);
+  xs[42] = 25.0F;
+  xs[kCols + 90000] = 24.5F;
+  Bindings bind;
+  bind.values = {{x, xs}};
+  auto ran = RunOnGpu(*graph, bind);
+  ASSERT_TRUE(ran.has_value()) << ran.error();
+  EXPECT_TRUE(ran->implementations.contains("ggml.soft_max"));
+  std::vector<double> want(kCols * kRows);
+  for (std::uint64_t r = 0; r < kRows; ++r) {
+    double top = -INFINITY;
+    for (std::uint64_t c = 0; c < kCols; ++c) {
+      top = std::max(top, static_cast<double>(xs[(r * kCols) + c]));
+    }
+    double sum = 0.0;
+    for (std::uint64_t c = 0; c < kCols; ++c) {
+      sum += std::exp(static_cast<double>(xs[(r * kCols) + c]) - top);
+    }
+    for (std::uint64_t c = 0; c < kCols; ++c) {
+      want[(r * kCols) + c] = std::exp(static_cast<double>(xs[(r * kCols) + c]) - top) / sum;
+    }
+  }
+  EXPECT_LE(WorstGap(ran->values, want), 1e-6);
+  EXPECT_LE(Nmse(ran->values, want), 1e-8);
+}
+
 }  // namespace
 }  // namespace llmp

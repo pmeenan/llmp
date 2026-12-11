@@ -2347,9 +2347,8 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
             .count();
     bool all_ok = true;
     bool all_drafter_free = true;
-    bool uniform_verified_rows = true;
     bool uniform_drafted = true;
-    std::uint32_t verified_rows = 0U;
+    std::uint32_t max_verified_rows = 0U;
     std::uint32_t width = 0U;
     std::uint32_t max_past = 0U;
     for (std::size_t i = 0; i < units.size(); ++i) {
@@ -2363,11 +2362,10 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       if (!history_only_ && !out.drafts.empty()) {
         all_drafter_free = false;
       }
+      max_verified_rows = std::max(max_verified_rows, out.verified_rows);
       if (i == 0U) {
-        verified_rows = out.verified_rows;
         width = static_cast<std::uint32_t>(out.proposed.size());
       } else {
-        if (out.verified_rows != verified_rows) uniform_verified_rows = false;
         if (out.proposed.size() != width) uniform_drafted = false;
       }
       if (out.history_proposed || units[i].step.left <= out.proposed.size()) {
@@ -2376,9 +2374,14 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       max_past = std::max(max_past, units[i].step.position);
     }
     if (all_ok && step_ms >= 0.5) {
-      if (all_drafter_free && uniform_verified_rows && verified_rows >= 1U) {
+      // Never observe bucket 0 (1-row anchor-only kVerify) here: bucket 0 must
+      // come exclusively from RunPlain (Phase::kDecode) so plain vs verify
+      // comparisons reflect real decode latency and plain baseline probes fire.
+      // Observe multi-row waves even when some slots are anchor-only so ragged
+      // C>=2 history waves still calibrate the multi-row bucket cost.
+      if (all_drafter_free && max_verified_rows >= 2U) {
         speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(units.size()), max_past,
-                                            verified_rows - 1U, step_ms);
+                                            max_verified_rows - 1U, step_ms);
       } else if (track_adaptive_verify && uniform_drafted) {
         speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(units.size()), max_past, width,
                                         step_ms);
@@ -2561,13 +2564,32 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
           verify_band < execution::VerifyBucketCosts::kContextBands &&
           speculative_->verify_buckets().HasAnyObserved(width, verify_band) &&
           !speculative_->verify_buckets().IsObserved(width, verify_band, 0U) &&
-          history_plain_probes_[width][verify_band] < 2U;
+          history_plain_probes_[width][verify_band] < 3U;
       if (need_history_plain_baseline) {
         mode = WaveMode::kPlain;
         ++history_plain_probes_[width][verify_band];
       } else if (history_only_ || at >= CalibrationSamples::kShortContext ||
                  wave_mode_->forced(width) || high_kept_shallow) {
         mode = selected;
+        if (history_only_ && mode == WaveMode::kSpeculative && !wave_mode_->forced(width) &&
+            width >= 1U && width <= execution::AdaptiveWaveMode::kMaxWidth &&
+            verify_band < execution::VerifyBucketCosts::kContextBands &&
+            speculative_->verify_buckets().IsObserved(width, verify_band, 0U)) {
+          std::array<en::DecodeWork, kMaxBranches> probe_work{};
+          for (std::size_t i = 0; i < prepared.size(); ++i) {
+            const PreparedGeneration& unit = prepared[i];
+            const std::uint32_t slot = Slot(*unit.branch);
+            anchor_only_[slot] = unit.anchor_only;
+            probe_work[i] = en::DecodeWork{.slot = slot,
+                                           .history = unit.step.all,
+                                           .left = std::max<std::uint32_t>(unit.step.left, 1),
+                                           .greedy = !sampling(*unit.branch)};
+          }
+          if (speculative_->HistoryPrefersPlain(
+                  std::span<const en::DecodeWork>(probe_work.data(), prepared.size()))) {
+            mode = WaveMode::kPlain;
+          }
+        }
       } else {
         mode = sampled
                    ? explore.Choose(selected, width,
@@ -3677,9 +3699,8 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
             .count();
     bool all_ok = true;
     bool all_drafter_free = true;
-    bool uniform_verified_rows = true;
     bool uniform_drafted = true;
-    std::uint32_t verified_rows = 0U;
+    std::uint32_t max_verified_rows = 0U;
     std::uint32_t verified_width = 0U;
     std::uint32_t max_past = 0U;
     for (std::size_t k = 0; k < spec_work.size(); ++k) {
@@ -3694,11 +3715,10 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       if (!history_only_ && !out.drafts.empty()) {
         all_drafter_free = false;
       }
+      max_verified_rows = std::max(max_verified_rows, out.verified_rows);
       if (k == 0U) {
-        verified_rows = out.verified_rows;
         verified_width = static_cast<std::uint32_t>(out.proposed.size());
       } else {
-        if (out.verified_rows != verified_rows) uniform_verified_rows = false;
         if (out.proposed.size() != verified_width) uniform_drafted = false;
       }
       if (out.history_proposed || unit.step.left <= out.proposed.size()) {
@@ -3707,9 +3727,9 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       max_past = std::max(max_past, unit.step.position);
     }
     if (all_ok && step_ms >= 0.5) {
-      if (all_drafter_free && uniform_verified_rows && verified_rows >= 1U) {
+      if (all_drafter_free && max_verified_rows >= 2U) {
         speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
-                                            verified_rows - 1U, step_ms);
+                                            max_verified_rows - 1U, step_ms);
       } else if (track_adaptive_verify && uniform_drafted) {
         speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
                                         verified_width, step_ms);

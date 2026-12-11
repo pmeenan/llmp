@@ -358,12 +358,23 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   for (std::size_t s = 0; s < segments.size(); ++s) {
     b.SetOwner(static_cast<std::uint8_t>(s));
     const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
+    const bool seg_verify_one = seg_verify && segments[s].rows == 1;
     if (seg_verify) {
-      f.step.Save(in, "xbc",
-                  b.Reshape(b.Cont(rows_of(xbc, s, 1)), Shape({conv_ch, segments[s].rows})),
-                  static_cast<std::uint8_t>(s));
+      const ir::TensorId xbc_save =
+          seg_verify_one
+              ? b.View(proj, Shape({conv_ch, 1}), {el, conv_ch * el, conv_ch * el, conv_ch * el},
+                       ((segments[s].first_row * tot) + d_inner) * el)
+              : b.Reshape(b.Cont(rows_of(xbc, s, 1)), Shape({conv_ch, segments[s].rows}));
+      f.step.Save(in, "xbc", xbc_save, static_cast<std::uint8_t>(s));
     }
-    const ir::TensorId cols = b.Cont(b.Transpose(rows_of(xbc, s, 1)));
+    // ParseMamba2Segment (fusions.cc) matches !seg_verify graphs via
+    // Cont(Transpose(rows_of(xbc))); for seg_verify with rows == 1 (anchor-only
+    // or 1-row verify), a 1-row transpose is already contiguous in memory.
+    const ir::TensorId cols =
+        seg_verify_one
+            ? b.View(proj, Shape({1, conv_ch, 1}), {el, el, conv_ch * el, conv_ch * el},
+                     ((segments[s].first_row * tot) + d_inner) * el)
+            : b.Cont(b.Transpose(rows_of(xbc, s, 1)));
     inputs[s] = b.Concat(history[s], cols, 0);
     if (!seg_verify) {
       const ir::TensorDesc it = Desc(b, inputs[s]);
@@ -386,14 +397,31 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId conv = b.Unary(conv_raw, ir::UnaryFn::kSilu);
     const std::uint64_t n = segments[s].rows;
 
-    const ir::TensorId x_ssm = b.View(conv, Shape({d.head_dim, d.heads, n, 1}),
-                                      {el, d.head_dim * el, conv_ch * el, conv_ch * n * el}, 0);
+    const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
+    const bool seg_verify_one = seg_verify && n == 1;
+    const ir::TensorId x_ssm =
+        seg_verify_one
+            ? b.View(conv, Shape({d.head_dim, d.heads, 1, 1}),
+                     {el, d.head_dim * el, d_inner * el, d_inner * el}, 0)
+            : b.View(conv, Shape({d.head_dim, d.heads, n, 1}),
+                     {el, d.head_dim * el, conv_ch * el, conv_ch * n * el}, 0);
     const ir::TensorId b_ssm =
-        b.View(conv, Shape({d.state_size, d.groups, n, 1}),
-               {el, d.state_size * el, conv_ch * el, conv_ch * n * el}, d_inner * el);
-    const ir::TensorId c_ssm = b.View(conv, Shape({d.state_size, d.groups, n, 1}),
-                                      {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
-                                      (d_inner + (d.groups * d.state_size)) * el);
+        seg_verify_one
+            ? b.View(conv, Shape({d.state_size, d.groups, 1, 1}),
+                     {el, d.state_size * el, d.groups * d.state_size * el,
+                      d.groups * d.state_size * el},
+                     d_inner * el)
+            : b.View(conv, Shape({d.state_size, d.groups, n, 1}),
+                     {el, d.state_size * el, conv_ch * el, conv_ch * n * el}, d_inner * el);
+    const ir::TensorId c_ssm =
+        seg_verify_one
+            ? b.View(conv, Shape({d.state_size, d.groups, 1, 1}),
+                     {el, d.state_size * el, d.groups * d.state_size * el,
+                      d.groups * d.state_size * el},
+                     (d_inner + (d.groups * d.state_size)) * el)
+            : b.View(conv, Shape({d.state_size, d.groups, n, 1}),
+                     {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
+                     (d_inner + (d.groups * d.state_size)) * el);
 
     ir::TensorId seg_dt{};
     ir::TensorId seg_dt_heads{};
@@ -406,18 +434,18 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       std::tie(seg_dt, seg_dt_heads, seg_gate) = emit_dt_gate(rows_of(dt_raw, s, 1), n);
     }
 
-    const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
     if (seg_verify) {
-      f.step.Save(in, "conv", b.Reshape(b.Cont(conv), Shape({conv_ch, n})),
-                  static_cast<std::uint8_t>(s));
+      // conv (output of Unary(kSilu)) is already contiguous.
+      f.step.Save(in, "conv", b.Reshape(conv, Shape({conv_ch, n})), static_cast<std::uint8_t>(s));
       f.step.Save(in, "dt", b.Reshape(seg_dt, Shape({d.heads, n})), static_cast<std::uint8_t>(s));
     }
 
     const ir::TensorId state = Widened(b, f.State(s, 1), d);
     const ir::Outputs ran =
         b.Fused(ir::FusedKind::kSsmScan,
-                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), seg_gate, seg_dt_heads,
-                           state});
+                std::array{seg_verify_one ? c_ssm : b.Cont(c_ssm),
+                           seg_verify_one ? b_ssm : b.Cont(b_ssm),
+                           seg_verify_one ? x_ssm : b.Cont(x_ssm), seg_gate, seg_dt_heads, state});
     const bool tag_post_scan = one && f.stream_needed && !seg_verify;
     const std::uint8_t prev_branch = b.branch();
     if (!seg_verify) {

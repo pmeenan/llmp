@@ -478,17 +478,99 @@ std::expected<void, KernelFailure> RopeSetRows(LaunchContext& launch, ggml_tenso
   });
 }
 
+__global__ void SoftMaxGlobalF32Kernel(const float* src,
+                                       const float* __restrict__ sinks, float* dst,
+                                       int cols, float scale) {
+  constexpr int kThreads = 256;
+  constexpr int kWarps = kThreads / 32;
+  const std::int64_t row =
+      ((static_cast<std::int64_t>(blockIdx.z) * static_cast<std::int64_t>(gridDim.y)) +
+       static_cast<std::int64_t>(blockIdx.y)) *
+          static_cast<std::int64_t>(gridDim.x) +
+      static_cast<std::int64_t>(blockIdx.x);
+  const float* const x = src + (row * cols);
+  float* const y = dst + (row * cols);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  __shared__ float smem[kWarps];
+
+  float local_max = -INFINITY;
+  for (int c = tid; c < cols; c += kThreads) {
+    local_max = fmaxf(local_max, x[c] * scale);
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffU, local_max, offset));
+  }
+  if (lane == 0) smem[warp] = local_max;
+  __syncthreads();
+  float row_max = -INFINITY;
+  if (warp == 0) {
+    row_max = (lane < kWarps) ? smem[lane] : -INFINITY;
+#pragma unroll
+    for (int offset = kWarps / 2; offset > 0; offset >>= 1) {
+      row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffU, row_max, offset));
+    }
+    if (lane == 0) {
+      if (sinks != nullptr) row_max = fmaxf(row_max, sinks[blockIdx.y]);
+      smem[0] = row_max;
+    }
+  }
+  __syncthreads();
+  row_max = smem[0];
+  __syncthreads();
+
+  float local_sum = 0.0f;
+  for (int c = tid; c < cols; c += kThreads) {
+    local_sum += expf((x[c] * scale) - row_max);
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    local_sum += __shfl_xor_sync(0xffffffffU, local_sum, offset);
+  }
+  if (lane == 0) smem[warp] = local_sum;
+  __syncthreads();
+  if (warp == 0) {
+    float sum = (lane < kWarps) ? smem[lane] : 0.0f;
+#pragma unroll
+    for (int offset = kWarps / 2; offset > 0; offset >>= 1) {
+      sum += __shfl_xor_sync(0xffffffffU, sum, offset);
+    }
+    if (lane == 0) {
+      if (sinks != nullptr) sum += expf(sinks[blockIdx.y] - row_max);
+      smem[0] = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    }
+  }
+  __syncthreads();
+  const float inv_sum = smem[0];
+
+  for (int c = tid; c < cols; c += kThreads) {
+    y[c] = expf((x[c] * scale) - row_max) * inv_sum;
+  }
+}
+
 std::expected<void, KernelFailure> SoftMax(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckSoftMax(node); !checked) {
     return checked;
   }
-  // Beyond the opt-in limit upstream takes other kernels (softmax.cu:349-375):
-  // with a mask (attention's scores), soft_max_f32<false> over global memory
-  // with a warp's shared memory, drawing no scratch (a long context's
-  // decomposed attention: Gemma 4 E4B's at 32K); without one, a cooperative
-  // kernel may draw pool scratch, which is not offered here.
+  // Beyond the opt-in limit upstream's unmasked path may draw pool scratch via
+  // a cooperative kernel. Run a zero-scratch, CUDA-graph-capturable global-
+  // memory 3-pass kernel instead (e.g. LiLiCorr vocab-wide softmax at 131K+).
   if (SoftMaxSharedBytes(node) > Device(launch).smpbo && node->src[1] == nullptr) {
-    return Rejected("a soft_max row larger than the device's shared memory, without a mask");
+    float scale = 1.0f;
+    std::memcpy(&scale, node->op_params, sizeof(float));
+    return launch.Run(base::Bytes(0), [node, scale](ggml_backend_cuda_context& context) {
+      const ggml_tensor* x = node->src[0];
+      const ggml_tensor* sinks = node->src[2];
+      const dim3 grid(static_cast<unsigned>(x->ne[1]), static_cast<unsigned>(x->ne[2]),
+                      static_cast<unsigned>(x->ne[3]));
+      SoftMaxGlobalF32Kernel<<<grid, 256, 0, context.stream()>>>(
+          static_cast<const float*>(x->data),
+          sinks != nullptr ? static_cast<const float*>(sinks->data) : nullptr,
+          static_cast<float*>(node->data), static_cast<int>(x->ne[0]), scale);
+      CUDA_CHECK(cudaGetLastError());
+    });
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     ggml_cuda_op_soft_max(context, node);

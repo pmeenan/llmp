@@ -938,4 +938,25 @@ TEST(VerifyWidthSelectorTest, UnsteadyAndColdSpikeDoNotPoisonObserveCost) {
   EXPECT_NEAR(lc.At(3U), 30.0, 1e-3);
 }
 
+TEST(VerifyBucketCostsTest, ReplacesColdFirstWaveSpike) {
+  using llmp::execution::VerifyBucketCosts;
+
+  VerifyBucketCosts buckets;
+  // Cold first-wave spike (100 ms) followed by warm steady wave (30 ms):
+  // 30 * 2.5 = 75 < 100 -> replaces ema_ms cleanly instead of EMA-poisoning.
+  buckets.Observe(4U, 0U, 3U, 100.0);
+  EXPECT_TRUE(buckets.IsObserved(4U, 0U, 2U));
+  EXPECT_EQ(buckets.Count(4U, 0U, 2U), 1U);
+  EXPECT_NEAR(buckets.EstimateMs(4U, 0U, 2U), 100.0, 1e-6);
+
+  buckets.Observe(4U, 0U, 3U, 30.0);
+  EXPECT_EQ(buckets.Count(4U, 0U, 2U), 1U);
+  EXPECT_NEAR(buckets.EstimateMs(4U, 0U, 2U), 30.0, 1e-6);
+
+  // Subsequent warm sample updates normally via EMA and increments count.
+  buckets.Observe(4U, 0U, 3U, 30.0);
+  EXPECT_EQ(buckets.Count(4U, 0U, 2U), 2U);
+  EXPECT_NEAR(buckets.EstimateMs(4U, 0U, 2U), 30.0, 1e-6);
+}
+
 }  // namespace

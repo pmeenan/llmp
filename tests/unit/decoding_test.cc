@@ -5849,6 +5849,57 @@ TEST_F(DenseVerifyDecodingTest4, DrafterlessC4MoECalibratesPlainBaselineAndDrops
   }
 }
 
+TEST_F(DenseVerifyDecodingTest4, HistoryPrefersPlainRoutesWeakMoEC4WavesToPlainDecode) {
+  std::size_t current_match_len = 4U;
+  auto policy = Policy();
+  policy.history_propose_match = [&](std::uint32_t slot, std::span<const std::int32_t>,
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t, std::size_t) -> en::HistoryProposal {
+    if (!drafted.empty() || slot > 1U) return {};
+    return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(3U, want), 77),
+            .match_len = current_match_len,
+            .source = llmp::execution::ProposalSource::kHistoryCopy};
+  };
+  policy.judge = [&](std::uint32_t, std::span<const std::int32_t> tokens,
+                     std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    return en::Verdict{.keep = 1U, .tokens = {static_cast<std::int32_t>(tokens.empty() ? 11 : 12)}};
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {},
+                 .history_depth = 15,
+                 .adaptive_history = true,
+                 .is_moe = true},
+                std::move(policy));
+  const std::array<std::uint32_t, 4> prompts{32, 32, 32, 32};
+  Prefill(prompts, &o);
+
+  std::array<en::DecodeWork, 4> work;
+  for (std::uint32_t s = 0; s < 4U; ++s) {
+    work[s] = en::DecodeWork{
+        .slot = s, .history = history_[s], .left = 200, .greedy = true, .fill_verify = true};
+  }
+
+  // Before bucket[0] is observed, HistoryPrefersPlain is false so baseline calibration runs.
+  EXPECT_FALSE(o.HistoryPrefersPlain(work));
+  o.ObserveVerifyOnlyCost(4U, 32U, 3U, 25.0);
+  EXPECT_FALSE(o.HistoryPrefersPlain(work));
+
+  // Once bucket[0] is observed from RunPlain (10 ms vs 25 ms for 4-row MoE verify),
+  // weak ragged matches (only 2 of 4 slots proposing) prefer plain decode.
+  o.ObserveVerifyOnlyCost(4U, 32U, 0U, 10.0);
+  EXPECT_TRUE(o.HistoryPrefersPlain(work));
+
+  // Even if all 4 slots have strong matches (match_len=16), if expected rate beats plain,
+  // HistoryPrefersPlain returns false so 4-row verify runs.
+  current_match_len = 16U;
+  o.ObserveVerifyOnlyCost(4U, 32U, 3U, 12.0);
+  o.ObserveVerifyOnlyCost(4U, 32U, 3U, 12.0);
+  o.ObserveVerifyOnlyCost(4U, 32U, 3U, 12.0);
+  o.ObserveVerifyOnlyCost(4U, 32U, 3U, 12.0);
+  EXPECT_FALSE(o.HistoryPrefersPlain(work));
+}
+
 TEST_F(DecodingTest, HybridSuffixChainingRespectsLowSurvivalAndPicksArgmaxBucket) {
   auto mtp = Mtp(3);
   mtp.adaptive = false;

@@ -1846,6 +1846,139 @@ TEST(DrafterPipelineTest, LiLiCorrHeadEmitMatchesReferenceBothBiasModes) {
   run_mode(/*pre_attn_bias=*/true);
 }
 
+TEST(DrafterPipelineTest, LiLiCorrHeadLargeVocabNoVocabSoftmaxAndDescendingRankOrder) {
+  using namespace llmp::components;
+  const ComponentDef* def = Find("head.linear", 1);
+  ASSERT_NE(def, nullptr);
+
+  constexpr std::uint64_t kWidth = 4;
+  constexpr std::uint64_t kVocab = 65536;  // > 32768 (exceeds GPU opt-in SMEM for SoftMax)
+  constexpr std::uint64_t kTopK = 4;
+  constexpr std::uint64_t kHidden = 4;
+  constexpr std::uint64_t kHeads = 2;
+  constexpr std::uint64_t kMlp = 8;
+  constexpr std::uint64_t kFactor = 4;
+  constexpr std::uint64_t kBlockSize = 3;  // max_slots = 2
+
+  spec::ComponentRef ref{
+      .kind = "head.linear",
+      .version = 1,
+      .params = {
+          {.name = "gather", .value = true},
+          {.name = "lilicorr_topk", .value = std::int64_t{kTopK}},
+          {.name = "lilicorr_hidden", .value = std::int64_t{kHidden}},
+          {.name = "lilicorr_heads", .value = std::int64_t{kHeads}},
+          {.name = "lilicorr_mlp_hidden", .value = std::int64_t{kMlp}},
+          {.name = "lilicorr_factor_dim", .value = std::int64_t{kFactor}},
+          {.name = "lilicorr_block_size", .value = std::int64_t{kBlockSize}},
+          {.name = "lilicorr_eps", .value = 1e-6},
+          {.name = "lilicorr_vector_eps", .value = 1e-4},
+          {.name = "lilicorr_logit_scale", .value = 8.0},
+          {.name = "lilicorr_attn_bias", .value = false},
+      },
+  };
+  const StageFacts stage{.width = kWidth, .context = 64};
+  auto inst = MakeInstance(ref, stage, Site::kOutput, 0, 0);
+  ASSERT_TRUE(inst.has_value()) << inst.error();
+  auto shapes = def->shapes(*inst);
+  ASSERT_TRUE(shapes.has_value()) << shapes.error();
+
+  std::vector<std::vector<float>> weights(def->roles.size());
+  std::vector<format::TensorFormat> formats(def->roles.size());
+  std::uint32_t seed = 0x55AA1234U;
+  auto next_f32 = [&]() {
+    seed = seed * 1664525U + 1013904223U;
+    return (static_cast<float>(seed & 0xFFFFU) / 32768.0F - 1.0F) * 0.2F;
+  };
+  for (const RoleShape& rs : *shapes) {
+    format::Shape sh{.ne = rs.ne, .rank = rs.rank};
+    if (rs.role == 0 || def->roles[rs.role].name == "lilicorr_table") {
+      sh.ne[1] = kVocab;
+      sh.rank = 2;
+    }
+    format::TensorFormat fmt{
+        .encoding = format::Encoding::kF32, .layout = format::Layout::kDense, .shape = sh};
+    formats[rs.role] = fmt;
+    const std::uint64_t elems = sh.ne[0] * sh.ne[1] * sh.ne[2] * sh.ne[3];
+    weights[rs.role].resize(elems);
+    for (float& v : weights[rs.role]) v = next_f32();
+    if (def->roles[rs.role].name.find("norm") != std::string_view::npos &&
+        def->roles[rs.role].name.find("_b") == std::string_view::npos) {
+      for (float& v : weights[rs.role]) v = 1.0F + 0.1F * v;
+    }
+  }
+  // Force non-monotonic top-K token IDs on the output rows:
+  // highest logit at ID 50000, 2nd at ID 1000, 3rd at ID 60000, 4th at ID 2000.
+  auto& lm_head = weights[0];
+  std::fill(lm_head.begin(), lm_head.end(), 0.0F);
+  lm_head[50000U * kWidth + 0U] = 10.0F;
+  lm_head[1000U * kWidth + 0U] = 8.0F;
+  lm_head[60000U * kWidth + 0U] = 6.0F;
+  lm_head[2000U * kWidth + 0U] = 4.0F;
+
+  const planner::StepShape step_shape{
+      .phase = planner::Phase::kDraft,
+      .segments = {planner::Segment{
+          .slot = 0, .rows = 3, .past = 2, .read_cells = 32, .outputs = 2, .greedy = true}},
+  };
+  std::vector<float> stream_f32(3U * kWidth, 0.0F);
+  stream_f32[1U * kWidth + 0U] = 1.0F;
+  stream_f32[2U * kWidth + 0U] = 1.0F;
+  std::vector<double> stream_f64(stream_f32.begin(), stream_f32.end());
+  std::vector<float> side_f32(3U * kWidth, 0.25F);
+  std::vector<double> side_f64(kWidth, 0.25);
+
+  RefIO io{
+      .instance = &*inst,
+      .segments = {{.rows = 3, .past = 2, .outputs = 2}},
+      .stream = stream_f64,
+      .side = side_f64,
+      .weights = weights,
+      .greedy = true,
+  };
+  ASSERT_TRUE(def->reference(io).has_value());
+  ASSERT_EQ(io.tokens_out.size(), 2U);
+
+  auto built = BuildComponent(*inst, step_shape, formats, {}, {.side = kWidth});
+  ASSERT_TRUE(built.has_value()) << built.error();
+  bool has_argsort = false;
+  bool has_sum_rows = false;
+  for (const ir::Node& node : built->step.graph.nodes()) {
+    if (node.key.op == ir::Op::kSoftMax) {
+      EXPECT_LT(built->step.graph.tensor(node.src[0]).ne(0), kVocab)
+          << "LiLiCorr must not emit a vocab-wide SoftMax";
+    }
+    if (node.key.op == ir::Op::kArgsort) has_argsort = true;
+    if (node.key.op == ir::Op::kSumRows) has_sum_rows = true;
+  }
+  EXPECT_TRUE(has_argsort);
+  EXPECT_TRUE(has_sum_rows);
+
+  auto exec = kernels::reference::Executor::Create(built->step.graph);
+  ASSERT_TRUE(exec.has_value()) << exec.error().detail;
+  ASSERT_TRUE(exec->BindValues(built->stream_in, stream_f32).has_value());
+  ASSERT_TRUE(exec->BindValues(built->side_in, side_f32).has_value());
+  const std::vector<std::int32_t> tokens(3U, 0);
+  for (const StepInput& inp : built->step.inputs) {
+    if (inp.tensor == built->stream_in || inp.tensor == built->side_in) continue;
+    auto vals = InputValues(inp, step_shape, tokens);
+    ASSERT_TRUE(vals.has_value()) << vals.error();
+    ASSERT_TRUE(exec->BindInts(inp.tensor, *vals).has_value());
+  }
+  for (std::size_t r = 0; r < weights.size(); ++r) {
+    if (built->weights[r].valid()) {
+      ASSERT_TRUE(exec->BindValues(built->weights[r], weights[r]).has_value());
+    }
+  }
+  auto ran = exec->Run();
+  ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+  auto got_tokens = exec->Ints(built->step.greedy);
+  ASSERT_TRUE(got_tokens.has_value()) << got_tokens.error().detail;
+  ASSERT_EQ(got_tokens->size(), 2U);
+  EXPECT_EQ((*got_tokens)[0], io.tokens_out[0]);
+  EXPECT_EQ((*got_tokens)[1], io.tokens_out[1]);
+}
+
 TEST(DrafterPipelineTest, BoltGgufVsNativeSpecParity) {
   const fs::path kBoltGguf =
       "/mnt/llm/checkpoints/hf/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF@"

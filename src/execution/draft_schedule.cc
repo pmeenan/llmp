@@ -616,6 +616,11 @@ void VerifyBucketCosts::Observe(std::uint32_t wave_width, std::size_t context_ba
   const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
   const std::size_t k = BucketIndex(drafts);
   BucketStat& stat = cells_[WaveIndex(c)][context_band].buckets[k];
+  // Replace a cold first-wave warmup spike if the second sample is > 2.5x faster.
+  if (stat.count == 1U && step_ms * 2.5 < stat.ema_ms) {
+    stat.ema_ms = step_ms;
+    return;
+  }
   // Reject extreme preemption/graph-capture outliers once warm.
   if (stat.count >= 2U && step_ms > 4.0 * stat.ema_ms) return;
   if (stat.count == 0U) {
