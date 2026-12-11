@@ -683,6 +683,49 @@ TEST(ImportIndexedPartsTest, RefusesAliasesMutationOverflowAndUnfundedConstructi
   f.outputs[0].parts[0].kind = PartAssemblyKind::kDenseReshape;
   f.outputs[0].format = Fmt(Encoding::kBF16, {2, 4});
   EXPECT_FALSE(f.Build());
+  // 2D -> 1D dense flatten preserves contiguous element order (e.g. Mamba2 ssm_norm);
+  // 3D -> 1D and quantized 2D -> 1D remain refused.
+  {
+    Fixture flat;
+    const auto id = flat.Add("norm", Fmt(Encoding::kF32, {1024, 8}), PartRole::kData, 5);
+    flat.outputs.push_back(
+        {.name = "norm",
+         .format = Fmt(Encoding::kF32, {8192}),
+         .parts = {{.part = PartRole::kData,
+                    .kind = PartAssemblyKind::kDenseReshape,
+                    .sources = {id}}}});
+    auto plan = flat.Build();
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    Payloads expected{{{0, PartRole::kData}, flat.payloads[id]}};
+    Reconstruct(*plan, flat, expected);
+  }
+  {
+    Fixture bad3d;
+    const auto id = bad3d.Add("bad3d", Fmt(Encoding::kF32, {4, 2, 2}), PartRole::kData, 5);
+    bad3d.outputs.push_back(
+        {.name = "bad3d",
+         .format = Fmt(Encoding::kF32, {16}),
+         .parts = {{.part = PartRole::kData,
+                    .kind = PartAssemblyKind::kDenseReshape,
+                    .sources = {id}}}});
+    EXPECT_FALSE(bad3d.Build());
+  }
+  {
+    Fixture bad_quant;
+    const auto qfmt = Fmt(Encoding::kMxfp8, {64, 2});
+    const auto codes = bad_quant.Add("q.codes", qfmt, PartRole::kCodes, 5);
+    const auto scales = bad_quant.Add("q.scales", qfmt, PartRole::kBlockScales, 6);
+    bad_quant.outputs.push_back(
+        {.name = "q",
+         .format = Fmt(Encoding::kMxfp8, {128}),
+         .parts = {{.part = PartRole::kCodes,
+                    .kind = PartAssemblyKind::kDenseReshape,
+                    .sources = {codes}},
+                   {.part = PartRole::kBlockScales,
+                    .kind = PartAssemblyKind::kDenseReshape,
+                    .sources = {scales}}}});
+    EXPECT_FALSE(bad_quant.Build());
+  }
   f = Dense();
   f.outputs[0].format.encoding = Encoding::kF16;
   EXPECT_FALSE(f.Build());

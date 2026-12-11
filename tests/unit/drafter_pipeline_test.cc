@@ -1519,6 +1519,168 @@ TEST(DrafterPipelineTest, LiLiCorrGgufArchivedCheckpointBoundsCleanly) {
   EXPECT_EQ(bound->layers, 5U);
 }
 
+TEST(DrafterPipelineTest, BoltGgufNormalizesAndComposesWithLiLiCorrGguf) {
+  const fs::path kBoltGguf =
+      "/mnt/llm/checkpoints/hf/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF@"
+      "e0fecb69cb3e5e4c5e8a056fa2aec98c78e91246/"
+      "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf";
+  const fs::path kLiLiCorrGguf =
+      "/mnt/llm/checkpoints/hf/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr-GGUF@"
+      "182d2987939e12f458298b5d5f6ef98912f4ad6c/"
+      "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr.gguf";
+  std::error_code ec;
+  if (!fs::exists(kBoltGguf, ec) || !fs::exists(kLiLiCorrGguf, ec)) {
+    GTEST_SKIP() << "Archived Nemotron-3.5-Bolt GGUF / LiLiCorr GGUF not mounted";
+  }
+
+  auto target_cp = import::ReadCheckpoint(kBoltGguf);
+  ASSERT_TRUE(target_cp) << target_cp.error().ToString();
+  EXPECT_EQ(target_cp->architecture, "nemotron_h_moe");
+  auto target_bound = import::NormalizationBound(*target_cp);
+  ASSERT_TRUE(target_bound) << target_bound.error().ToString();
+  auto target_plan = import::Normalize(std::move(*target_cp),
+                                       {target_bound->metadata_bytes, target_bound->work_units});
+  ASSERT_TRUE(target_plan) << target_plan.error().ToString();
+  EXPECT_EQ(target_plan->spec().stages[0].layers.size(), 88U);
+
+  const import::NormalizationTarget target{spec::FindMapping("nemotron_h_moe", "gguf"),
+                                           target_plan->spec(), target_plan->canonical()};
+  ASSERT_NE(target.mapping, nullptr);
+
+  auto drafter_cp = import::ReadCheckpoint(kLiLiCorrGguf);
+  ASSERT_TRUE(drafter_cp) << drafter_cp.error().ToString();
+  EXPECT_EQ(drafter_cp->architecture, "dflash");
+  const import::NormalizeOptions opts{.component = "lilicorr"};
+  auto drafter_bound = import::NormalizationBound(*drafter_cp, {.component = "lilicorr"});
+  ASSERT_TRUE(drafter_bound) << drafter_bound.error().ToString();
+  auto drafter_plan = import::Normalize(
+      std::move(*drafter_cp), {drafter_bound->metadata_bytes, drafter_bound->work_units}, &target,
+      opts);
+  ASSERT_TRUE(drafter_plan) << drafter_plan.error().ToString();
+
+  const spec::ModelSpec& composed = drafter_plan->spec();
+  ASSERT_EQ(composed.stages.size(), 2U);
+  EXPECT_EQ(composed.stages[1].name, "lilicorr");
+  EXPECT_EQ(composed.stages[1].layers.size(), 5U);
+
+  const std::array<std::span<const spec::SourceTensor>, 2> tables{
+      target_plan->canonical().tensors, drafter_plan->canonical().tensors};
+  auto validated =
+      components::ValidateSpec(composed, tables, components::ValidationPurpose::kImport);
+  ASSERT_TRUE(validated) << validated.error();
+
+  auto t_layout = components::StageLayout(composed, 0, 4096, 1);
+  ASSERT_TRUE(t_layout) << t_layout.error();
+  const components::Bindings commit_bindings{
+      .tensors = target_plan->canonical().tensors, .state = &*t_layout};
+  const planner::StepShape kept{
+      .stage = 0,
+      .phase = planner::Phase::kCommit,
+      .segments = {{.slot = 0, .rows = 2, .past = 0, .read_cells = 4096, .want_head = false}}};
+  auto commit = components::BuildCommit(composed, 0, kept, commit_bindings);
+  ASSERT_TRUE(commit) << commit.error();
+  EXPECT_EQ(commit->weights.size(), 40U);
+}
+
+TEST(DrafterPipelineTest, BuildCommitBindsWeightsForMamba2Stage) {
+  auto f32 = [](std::initializer_list<std::uint64_t> ne) {
+    format::TensorFormat fmt{.encoding = format::Encoding::kF32};
+    fmt.shape.rank = static_cast<std::uint8_t>(ne.size());
+    std::size_t i = 0;
+    for (const auto d : ne) fmt.shape.ne[i++] = d;
+    return fmt;
+  };
+  constexpr std::uint64_t kWidth = 32;
+  constexpr std::uint64_t kVocab = 64;
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kHeadDim = 8;
+  constexpr std::uint64_t kStateSize = 8;
+  constexpr std::uint64_t kGroups = 2;
+  constexpr std::uint64_t kConv = 4;
+  constexpr std::uint64_t kInner = kHeads * kHeadDim;
+  constexpr std::uint64_t kConvCh = kInner + (2 * kGroups * kStateSize);
+  constexpr std::uint64_t kInProj = (2 * kInner) + (2 * kGroups * kStateSize) + kHeads;
+
+  spec::ModelSpec model;
+  spec::Stage stage;
+  stage.name = "target";
+  stage.role = spec::StageRole::kTarget;
+  stage.stream.width = kWidth;
+  stage.embedding = spec::ComponentRef{
+      .kind = "embedding.token",
+      .version = 1,
+      .weights = {{.role = "table", .tensor = "token_embd.weight"}}};
+  spec::Layer layer;
+  layer.components.push_back(spec::ComponentRef{
+      .kind = "attention.mamba2",
+      .version = 1,
+      .params = {{"heads", std::int64_t{kHeads}},
+                 {"head_dim", std::int64_t{kHeadDim}},
+                 {"state_size", std::int64_t{kStateSize}},
+                 {"groups", std::int64_t{kGroups}},
+                 {"conv", std::int64_t{kConv}},
+                 {"eps", 1e-5},
+                 {"a_log", false},
+                 {"conv_bias", true},
+                 {"placement", std::string("pre")}},
+      .weights = {{.role = "input_norm", .tensor = "blk.0.attn_norm.weight"},
+                  {.role = "in_proj", .tensor = "blk.0.ssm_in.weight"},
+                  {.role = "conv", .tensor = "blk.0.ssm_conv1d.weight"},
+                  {.role = "conv_bias", .tensor = "blk.0.ssm_conv1d.bias"},
+                  {.role = "dt_bias", .tensor = "blk.0.ssm_dt.bias"},
+                  {.role = "a", .tensor = "blk.0.ssm_a"},
+                  {.role = "d", .tensor = "blk.0.ssm_d"},
+                  {.role = "norm", .tensor = "blk.0.ssm_norm.weight"},
+                  {.role = "output", .tensor = "blk.0.ssm_out.weight"}}});
+  stage.layers.push_back(std::move(layer));
+  stage.heads.final_norm = spec::ComponentRef{
+      .kind = "norm.rms",
+      .version = 1,
+      .params = {{"eps", 1e-5}},
+      .weights = {{.role = "weight", .tensor = "output_norm.weight"}}};
+  stage.heads.output = spec::ComponentRef{
+      .kind = "head.linear",
+      .version = 1,
+      .weights = {{.role = "weight", .tensor = "output.weight"}}};
+  model.stages.push_back(std::move(stage));
+
+  const std::vector<spec::SourceTensor> tensors{
+      {"token_embd.weight", f32({kWidth, kVocab})},
+      {"blk.0.attn_norm.weight", f32({kWidth})},
+      {"blk.0.ssm_in.weight", f32({kWidth, kInProj})},
+      {"blk.0.ssm_conv1d.weight", f32({kConv, kConvCh})},
+      {"blk.0.ssm_conv1d.bias", f32({kConvCh})},
+      {"blk.0.ssm_dt.bias", f32({kHeads})},
+      {"blk.0.ssm_a", f32({kHeads})},
+      {"blk.0.ssm_d", f32({kHeads})},
+      {"blk.0.ssm_norm.weight", f32({kInner})},
+      {"blk.0.ssm_out.weight", f32({kInner, kWidth})},
+      {"output_norm.weight", f32({kWidth})},
+      {"output.weight", f32({kWidth, kVocab})},
+  };
+
+  auto layout = components::StageLayout(model, 0, 128, 2);
+  ASSERT_TRUE(layout) << layout.error();
+  const components::Bindings bindings{.tensors = tensors, .state = &*layout};
+
+  // Single-owner and multi-owner commits both bind blk.0.ssm_a cleanly.
+  for (const std::size_t n_seg : {std::size_t{1}, std::size_t{2}}) {
+    planner::StepShape kept{.stage = 0, .phase = planner::Phase::kCommit, .segments = {}};
+    for (std::size_t s = 0; s < n_seg; ++s) {
+      kept.segments.push_back({.slot = static_cast<std::uint8_t>(s),
+                               .rows = 3,
+                               .past = 0,
+                               .read_cells = 128,
+                               .want_head = false});
+    }
+    auto commit = components::BuildCommit(model, 0, kept, bindings);
+    ASSERT_TRUE(commit) << commit.error();
+    ASSERT_EQ(commit->weights.size(), 1U);
+    ASSERT_EQ(commit->weights[0].parts.size(), 1U);
+    EXPECT_EQ(commit->weights[0].parts[0].first, "blk.0.ssm_a");
+  }
+}
+
 TEST(DrafterPipelineTest, LiLiCorrHeadEmitMatchesReferenceBothBiasModes) {
   using namespace llmp::components;
   const ComponentDef* def = Find("head.linear", 1);

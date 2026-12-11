@@ -51,6 +51,15 @@ bool DenseReshape(const format::TensorFormat& a, const format::TensorFormat& b) 
       (a.encoding == format::Encoding::kAffine || a.encoding == format::Encoding::kMxfp8 ||
        a.encoding == format::Encoding::kMxfp4 || a.encoding == format::Encoding::kNvfp4);
   if (!ok_dense && !ok_split) return false;
+  // A role-declared 2D -> 1D dense flatten (e.g. Mamba2 ssm_norm [d, g] -> [d*g])
+  // keeps contiguous element order and byte layout without permitting 2D reshapes.
+  if (ok_dense && a.shape.rank == 2 && b.shape.rank == 1 && a.shape.ne[2] == 1 &&
+      a.shape.ne[3] == 1 && b.shape.ne[1] == 1 && b.shape.ne[2] == 1 && b.shape.ne[3] == 1) {
+    std::uint64_t flat = 0;
+    if (!__builtin_mul_overflow(a.shape.ne[0], a.shape.ne[1], &flat) && flat > 0 &&
+        flat == b.shape.ne[0])
+      return true;
+  }
   // Only remove/insert singleton axes, retaining the order of actual axes.
   std::array<std::uint64_t, 4> left{};
   std::array<std::uint64_t, 4> right{};

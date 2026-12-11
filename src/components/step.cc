@@ -3266,6 +3266,13 @@ std::expected<StepGraph, std::string> BuildCommit(const spec::ModelSpec& spec, s
   auto instances = InstancesOf(spec, stage);
   if (!instances) return std::unexpected(instances.error());
   if (bindings.state == nullptr) return Refused("a commit without its state layout");
+  TensorTables tables{.own = bindings.tensors, .stages = {}};
+  for (std::size_t i = 0; i < spec.stages.size(); ++i) {
+    if (i != stage && spec.stages[i].artifact < bindings.artifacts.size()) {
+      tables.stages.emplace(spec.stages[i].name, bindings.artifacts[spec.stages[i].artifact]);
+    }
+  }
+  const bool have_tensors = !tables.own.empty() || !tables.stages.empty();
   StepBuilder sb(stage, kept);
   StepContext& ctx = sb.ctx();
   bool any = false;
@@ -3284,6 +3291,23 @@ std::expected<StepGraph, std::string> BuildCommit(const spec::ModelSpec& spec, s
           std::ranges::any_of(contract.tensors, [](const model::StateTensorContract& t) {
             return t.rollback == model::Rollback::kCommit;
           })) {
+        std::vector<std::optional<RoleFormat>> formats;
+        std::vector<bool> used(in.def->roles.size(), false);
+        std::vector<std::optional<ir::WeightRef>> owners(in.def->roles.size());
+        if (have_tensors) {
+          auto checked = CheckedRoleFormats(in, tables);
+          if (!checked) return std::unexpected(checked.error());
+          formats = std::move(*checked);
+          for (std::size_t role = 0; role != formats.size(); ++role) {
+            if (!formats[role]) continue;
+            used[role] = true;
+            auto ref = ResolvedWeightRef(spec, stage, in, static_cast<std::uint16_t>(role),
+                                         *formats[role]);
+            if (!ref) return std::unexpected(ref.error());
+            owners[role] = *ref;
+          }
+        }
+        std::vector<ir::TensorId> leaves(in.def->roles.size());
         std::vector<std::uint64_t> cells;
         std::vector<std::size_t> items;
         for (std::size_t t = 0; t < contract.tensors.size(); ++t) {
@@ -3301,9 +3325,15 @@ std::expected<StepGraph, std::string> BuildCommit(const spec::ModelSpec& spec, s
                    .instance = in,
                    .step = ctx,
                    .stream = {},
-                   .weight = [](std::uint16_t) -> ir::TensorId {
-                     base::Check(false, "a commit reads no weights");
-                     return {};
+                   .weight = [&](std::uint16_t role) -> ir::TensorId {
+                     base::Check(have_tensors, "a commit that reads weights needs tensor bindings");
+                     base::Check(role < used.size() && used[role], "a fragment uses its roles");
+                     if (!leaves[role].valid()) {
+                       const auto& rf = *formats[role];
+                       leaves[role] =
+                           sb.Weight(in, role, rf.format, rf.parts, owners[role], rf.experts);
+                     }
+                     return leaves[role];
                    },
                    .state = state,
                    .state_tensors = contract.tensors.size(),
