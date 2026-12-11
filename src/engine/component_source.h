@@ -109,6 +109,8 @@ struct ComponentSourceOptions {
   // encoder states so, D-129); its plans' key and execution identity name
   // it.
   bool windowed_spans = false;
+  // Route embedding.token through kSideRows when its table is row-paged off GPU.
+  bool paged_embedding = false;
   // The architecture's mapping, whose default policy for the source's
   // `values` (spec/mapping.h DefaultPolicy; read only by Create) plans the
   // steps, and a policy that replaces it (an alias's); one of the two.

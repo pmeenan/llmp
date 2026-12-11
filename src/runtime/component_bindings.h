@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -79,5 +80,17 @@ struct StoredComponentBindings {
 std::expected<StoredComponentBindings, std::string> ReadStoredComponents(
     const artifact::Artifact& artifact, std::unique_ptr<StoredBindingPayment> payment,
     std::optional<std::pair<spec::ModelSpec, spec::Source>> pre_read = std::nullopt);
+
+// Greedy per-logical-table VMM residency decision: returns the subset of
+// `candidates` that must be paged on demand because keeping them resident
+// would exceed `node_budget` after `total_state_bytes` and `required_headroom`.
+// Tables where paging does not save memory (`!engine::RowPagingPays`) always
+// stay resident.
+std::vector<engine::RunnerConfig::RowTable> SelectPagedRowTables(
+    const spec::ModelSpec& spec, const artifact::Artifact& artifact,
+    const artifact::Artifact* draft_artifact,
+    std::span<const engine::RunnerConfig::RowTable> candidates,
+    std::span<const planner::StepShape> setup, std::uint64_t total_state_bytes,
+    std::uint64_t required_headroom, std::uint64_t node_budget);
 }  // namespace llmp::runtime
 #endif  // LLMP_RUNTIME_COMPONENT_BINDINGS_H_

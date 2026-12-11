@@ -127,6 +127,7 @@ struct WeightBindingView {
   format::TensorFormat format;
   std::span<const std::pair<std::string, format::PartRole>> parts;
   std::uint64_t rows_per_token = 0;  // row-paged role; zero: ordinary residency
+  bool optional_row_table = false;   // opportunistic row paging (embedding.token); stays resident if shared/unbacked
   std::uint64_t head_rows = 0;       // actual output head's selected vocabulary
   std::uint16_t use_stage = 0;
   std::uint32_t use_component = 0;
@@ -534,6 +535,9 @@ class StepContext {
   std::uint32_t device_features() const { return execution::FeaturesForArch(device_arch_); }
   // Bidirectional spans on windowed masks only (StepOptions::windowed_spans).
   void SetWindowedSpans(bool windowed) { windowed_spans_ = windowed; }
+  // Row-paged token embedding (StepOptions::paged_embedding).
+  void SetPagedEmbedding(bool paged) { paged_embedding_ = paged; }
+  bool paged_embedding() const { return paged_embedding_; }
   // Whether a segment's bidirectional spans reach a mask of `key`: every
   // plain or windowed causal mask, or with windowed spans only the
   // windowed ones (a block drafter's ahead mask sees later rows already).
@@ -663,6 +667,7 @@ class StepContext {
   MlaPrefill mla_prefill_ = MlaPrefill::kAbsorbed;
   std::uint32_t device_arch_ = 0;
   bool windowed_spans_ = false;
+  bool paged_embedding_ = false;
   planner::Phase phase_ = planner::Phase::kPrefill;
   bool row_invariant_ = false;
   std::uint32_t read_align_ = 256;
@@ -828,6 +833,9 @@ struct StepOptions {
   // "vision"). False: every plain and windowed mask (Gemma 3's
   // LLAMA_NON_CAUSAL_TYPE_ALL).
   bool windowed_spans = false;
+  // Route embedding.token's table lookup through kSideRows so ModelRunner can
+  // page its rows on demand when VRAM headroom is tight; false keeps kTokens.
+  bool paged_embedding = false;
   // Internal compiler experiment, not execution qualification.
   bool owner_products = false;
   bool rounded_indexer = false;

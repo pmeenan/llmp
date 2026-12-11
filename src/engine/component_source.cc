@@ -208,6 +208,12 @@ std::expected<std::unique_ptr<ComponentStepSource>, std::string> ComponentStepSo
     patterns.Update("windowed-spans;");
     key.patterns = patterns.Finish();
   }
+  if (source->o_.paged_embedding) {
+    base::Sha256 patterns;
+    patterns.Update(std::as_bytes(std::span(key.patterns)));
+    patterns.Update("paged-embedding;");
+    key.patterns = patterns.Finish();
+  }
   const auto& source_backend =
       source->o_.backend.owner ? source->o_.backend.owner->backend() : source->o_.backend;
   key.registry = source_backend.registry->Digest();
@@ -247,7 +253,9 @@ std::expected<std::unique_ptr<ComponentStepSource>, std::string> ComponentStepSo
       source->shaped_.push_back({.def = in.def, .geometry = in.def->shape_geometry(in)});
     }
     if (in.def->side_rows != nullptr &&
-        (in.def->side_count == nullptr || in.def->side_count(in) > 0)) {
+        (in.def->side_count == nullptr || in.def->side_count(in) > 0) &&
+        (in.site != components::Site::kEmbedding || in.def->side_caller ||
+         source->o_.paged_embedding)) {
       source->side_.push_back(in);
     }
   };
@@ -365,6 +373,7 @@ ComponentStepSource::SealExecution(std::span<ComponentStepSource* const> stages)
         std::format("{}:{}:{};", stage->o_.stage, stage->o_.slots, stage->o_.require_capture));
     if (stage->o_.vocabulary != 0) hash.Update(std::format("vocabulary:{};", stage->o_.vocabulary));
     if (stage->o_.windowed_spans) hash.Update("windowed-spans;");
+    if (stage->o_.paged_embedding) hash.Update("paged-embedding;");
   }
   state->identity = hash.Finish();
   return state;
@@ -628,9 +637,10 @@ std::expected<std::vector<CommitBuffer>, std::string> ComponentStepSource::Commi
       .stage = stage,
       .phase = planner::Phase::kVerify,
       .segments = {{.rows = rows, .read_cells = o_.bindings.state->context, .outputs = rows}}};
-  auto step =
-      components::BuildStep(*o_.spec, stage, shape, o_.bindings,
-                            {.vocabulary = o_.vocabulary, .windowed_spans = o_.windowed_spans});
+  auto step = components::BuildStep(*o_.spec, stage, shape, o_.bindings,
+                                    {.vocabulary = o_.vocabulary,
+                                     .windowed_spans = o_.windowed_spans,
+                                     .paged_embedding = o_.paged_embedding});
   if (!step) return std::unexpected(step.error());
   std::vector<CommitBuffer> buffers;
   for (const components::CommitSave& save : step->saves) {
@@ -683,6 +693,7 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
                         {.narrow = !planner::Disabled(policy_, "narrow_final"),
                          .vocabulary = o_.vocabulary,
                          .windowed_spans = o_.windowed_spans,
+                         .paged_embedding = o_.paged_embedding,
                          .rounded_indexer = !planner::Disabled(policy_, "rounded_indexer"),
                          .rounded_index_mask = !planner::Disabled(policy_, "rounded_index_mask"),
                          .mla_prefill = MlaPrefillOf(policy_),

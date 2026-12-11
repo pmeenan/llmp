@@ -2296,6 +2296,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   StepContext& ctx = sb.ctx();
   ctx.EnableOwnerProducts(options.owner_products);
   ctx.SetWindowedSpans(options.windowed_spans);
+  ctx.SetPagedEmbedding(options.paged_embedding);
   ctx.SetMlaPrefill(options.mla_prefill, options.device_arch);
   if (options.rounded_indexer ||
       (options.rounded_index_mask && has_indexer && bindings.state != nullptr)) {
@@ -3758,7 +3759,8 @@ std::expected<void, std::string> VisitWeightBindings(
         if (!f) continue;
         auto ref = ResolvedWeightRef(spec, stage, *in, static_cast<std::uint16_t>(role), *f);
         if (!ref) return std::unexpected(ref.error());
-        const bool rows = in->def->roles[role].rows_on_demand;
+        const bool rows = in->def->roles[role].rows_on_demand &&
+                          (in->site == Site::kSide || in->site == Site::kEmbedding);
         if (rows && !in->def->side_count) return Refused("row-paged role has no row count");
         const auto selected_rows =
             in->def->kind == "head.linear" && in->def->roles[role].name == "weight"
@@ -3773,6 +3775,7 @@ std::expected<void, std::string> VisitWeightBindings(
                                         .format = f->format,
                                         .parts = f->parts,
                                         .rows_per_token = rows ? in->def->side_count(*in) : 0,
+                                        .optional_row_table = rows && in->site == Site::kEmbedding,
                                         .head_rows = head_rows,
                                         .use_stage = stage,
                                         .use_component = in->index,

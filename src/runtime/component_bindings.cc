@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "components/step.h"
+#include "engine/ple_rows.h"
 #include "format/tensor_format.h"
 #include "spec/stored.h"
 
@@ -55,6 +56,8 @@ std::expected<StoredComponentBindings, std::string> ReadStoredComponents(
   if (out.model.stages.size() != 1 || out.model.stages[0].artifact != 0)
     return Refuse("stored runtime binding requires one target artifact stage");
   const std::array<std::span<const components::BoundTensor>, 1> tables{out.source.tensors};
+  std::vector<bool> non_paged_resources(artifact.resources().size(), false);
+  std::vector<ir::WeightRef> blocked_row_weights;
   auto visited = components::VisitWeightBindings(
       out.model, tables,
       [&](const components::WeightBindingView& weight) -> std::expected<void, std::string> {
@@ -100,14 +103,34 @@ std::expected<StoredComponentBindings, std::string> ReadStoredComponents(
           const auto [old, inserted] = out.places.emplace(std::pair{weight.ref, role}, place);
           if (!inserted && old->second != place)
             return Refuse("stored weight role has conflicting aliases");
+          if (!place.array && !weight.rows_per_token) non_paged_resources[*index] = true;
           if (!weight.rows_per_token || !format::RowBytes(weight.format, role)) continue;
-          if (place.array) return Refuse("stored row table cannot be an expert array");
+          if (place.array) {
+            if (weight.optional_row_table) {
+              blocked_row_weights.push_back(weight.ref);
+              continue;
+            }
+            return Refuse("stored row table cannot be an expert array");
+          }
           const auto& resource = artifact.resources()[*index];
-          if (!resource.rows)
-            return Refuse("stored row role lacks row-addressable source placement");
-          for (std::size_t i = 0; i < artifact.resources().size(); ++i)
-            if (i != *index && artifact.resources()[i].group == resource.group)
+          bool shares_group = false;
+          for (std::size_t i = 0; i < artifact.resources().size(); ++i) {
+            if (i != *index && artifact.resources()[i].group == resource.group) {
+              shares_group = true;
+              break;
+            }
+          }
+          if (weight.optional_row_table) {
+            if (!resource.rows || shares_group) {
+              blocked_row_weights.push_back(weight.ref);
+              continue;
+            }
+          } else {
+            if (!resource.rows)
+              return Refuse("stored row role lacks row-addressable source placement");
+            if (shares_group)
               return Refuse("stored row table shares its group with another resource");
+          }
           if (std::ranges::any_of(out.rows, [&](const auto& row) {
                 return row.weight == weight.ref && row.part == role;
               }))
@@ -121,7 +144,119 @@ std::expected<StoredComponentBindings, std::string> ReadStoredComponents(
         return {};
       });
   if (!visited) return std::unexpected(visited.error());
+  // Any resource also referenced by a non-rows_on_demand role (e.g. tied
+  // embedding + lm_head) must stay resident on GPU, never paged off-GPU.
+  for (const auto& row : out.rows) {
+    if (row.resource < non_paged_resources.size() && non_paged_resources[row.resource])
+      blocked_row_weights.push_back(row.weight);
+  }
+  if (!blocked_row_weights.empty()) {
+    std::erase_if(out.rows, [&](const auto& row) {
+      return std::ranges::contains(blocked_row_weights, row.weight);
+    });
+  }
   if (!out.logit_width) return Refuse("stored target has no bound output head");
   return out;
+}
+
+std::vector<engine::RunnerConfig::RowTable> SelectPagedRowTables(
+    const spec::ModelSpec& spec, const artifact::Artifact& artifact,
+    const artifact::Artifact* draft_artifact,
+    std::span<const engine::RunnerConfig::RowTable> candidates,
+    std::span<const planner::StepShape> setup, std::uint64_t total_state_bytes,
+    std::uint64_t required_headroom, std::uint64_t node_budget) {
+  if (candidates.empty()) return {};
+  const auto add_sat = [](std::uint64_t a, std::uint64_t b) {
+    std::uint64_t out = 0;
+    return __builtin_add_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
+  };
+  const auto mul_sat = [](std::uint64_t a, std::uint64_t b) {
+    std::uint64_t out = 0;
+    return __builtin_mul_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
+  };
+  const auto artifact_bytes = [&](const artifact::Artifact& art) -> std::uint64_t {
+    std::uint64_t bytes = 0;
+    for (const auto& res : art.resources()) {
+      bytes = add_sat(bytes, res.bytes.value());
+    }
+    for (const auto& arr : art.expert_arrays()) {
+      bytes = add_sat(bytes, mul_sat(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value()));
+    }
+    return bytes;
+  };
+  std::uint64_t total_artifact_bytes = artifact_bytes(artifact);
+  if (draft_artifact != nullptr) {
+    total_artifact_bytes = add_sat(total_artifact_bytes, artifact_bytes(*draft_artifact));
+  }
+
+  struct LogicalRowGroup {
+    ir::WeightRef weight;
+    std::uint64_t table_bytes = 0;
+    std::uint64_t slot_row_bytes = 0;
+    std::uint64_t max_lookups = 0;
+    std::uint64_t lookups_per_step = 0;
+    std::vector<std::size_t> part_indices;
+  };
+  std::map<ir::WeightRef, LogicalRowGroup> by_weight;
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    const auto& row = candidates[i];
+    const artifact::Artifact& owner =
+        spec.stages.at(row.weight.stage).artifact == 0 ? artifact : *draft_artifact;
+    auto& group = by_weight[row.weight];
+    if (group.part_indices.empty()) {
+      group.weight = row.weight;
+      group.lookups_per_step = std::max<std::uint64_t>(1U, row.rows_per_token);
+      for (const planner::StepShape& s : setup) {
+        if (s.stage == row.weight.stage) {
+          group.max_lookups =
+              std::max(group.max_lookups, mul_sat(std::uint64_t{s.rows()}, row.rows_per_token));
+        }
+      }
+    }
+    group.table_bytes = add_sat(group.table_bytes, owner.resources()[row.resource].bytes.value());
+    group.slot_row_bytes =
+        add_sat(group.slot_row_bytes, format::RowBytes(row.format, row.part).value_or(0));
+    group.part_indices.push_back(i);
+  }
+
+  std::uint64_t all_row_tables_bytes = 0;
+  std::uint64_t kept_tables = 0;
+  std::vector<LogicalRowGroup*> pageable;
+  pageable.reserve(by_weight.size());
+  for (auto& [weight, group] : by_weight) {
+    all_row_tables_bytes = add_sat(all_row_tables_bytes, group.table_bytes);
+    if (!engine::RowPagingPays(group.table_bytes, group.max_lookups, group.slot_row_bytes)) {
+      kept_tables = add_sat(kept_tables, group.table_bytes);
+    } else {
+      pageable.push_back(&group);
+    }
+  }
+  const std::uint64_t base_weights =
+      total_artifact_bytes >= all_row_tables_bytes ? total_artifact_bytes - all_row_tables_bytes : 0;
+
+  // Sort pageable logical tables by `lookups_per_step / table_bytes` descending.
+  std::ranges::sort(pageable, [](const LogicalRowGroup* a, const LogicalRowGroup* b) {
+    const auto lhs =
+        static_cast<unsigned __int128>(a->lookups_per_step) * static_cast<unsigned __int128>(b->table_bytes);
+    const auto rhs =
+        static_cast<unsigned __int128>(b->lookups_per_step) * static_cast<unsigned __int128>(a->table_bytes);
+    if (lhs != rhs) return lhs > rhs;
+    return a->weight < b->weight;
+  });
+
+  std::vector<engine::RunnerConfig::RowTable> paged;
+  for (const LogicalRowGroup* group : pageable) {
+    const std::uint64_t candidate_weights =
+        add_sat(base_weights, add_sat(kept_tables, group->table_bytes));
+    if (engine::RowTableFitsResident(candidate_weights, total_state_bytes, node_budget,
+                                     required_headroom)) {
+      kept_tables = add_sat(kept_tables, group->table_bytes);
+    } else {
+      for (const std::size_t idx : group->part_indices) {
+        paged.push_back(candidates[idx]);
+      }
+    }
+  }
+  return paged;
 }
 }  // namespace llmp::runtime

@@ -902,7 +902,26 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
       const auto [first, last] = std::ranges::unique(layer_tensors[i]);
       layer_tensors[i].erase(first, last);
     }
-    if (const auto& emb = stage.embedding) bind(*emb, {0, 0});
+    if (const auto& emb = stage.embedding) {
+      const auto* def = components::Find(emb->kind, emb->version);
+      const bool rows =
+          def && std::ranges::any_of(def->roles, &components::WeightRole::rows_on_demand);
+      if (!rows) {
+        bind(*emb, {0U, 0U});
+      } else {
+        spec::ComponentRef table = *emb;
+        spec::ComponentRef others = *emb;
+        const auto paged = [&](const spec::WeightBinding& w) {
+          return std::ranges::any_of(def->roles, [&](const components::WeightRole& r) {
+            return r.rows_on_demand && r.name == w.role;
+          });
+        };
+        std::erase_if(table.weights, [&](const auto& w) { return !paged(w); });
+        std::erase_if(others.weights, paged);
+        bind(table, {0U, 0U});
+        bind(others, {1U, 0U});
+      }
+    }
     if (const auto& mix = stage.stream.mixing) bind(*mix, {1, 0});
     for (std::size_t i = 0; i < stage.side.size(); ++i) {
       const auto& side = stage.side[i];

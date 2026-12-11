@@ -7134,5 +7134,178 @@ TEST(ComponentsTest, ResidualScaleMatchesReferenceAndIsNoOpAtOne) {
   }
 }
 
+TEST(ComponentsTest, EmbeddingTokenPagedMatchesResidentAndReferenceBitForBit) {
+  const ComponentDef* def = Find("embedding.token", 1);
+  ASSERT_NE(def, nullptr);
+  ASSERT_FALSE(def->roles.empty());
+  EXPECT_TRUE(def->roles[0].rows_on_demand);
+  EXPECT_TRUE(def->roles[0].import_transform.row_table);
+  EXPECT_TRUE(def->side_media_rows);
+  ASSERT_NE(def->side_rows, nullptr);
+  ASSERT_NE(def->side_count, nullptr);
+
+  // Verify EmbeddingRows mapping (ordinary tokens, media keys -> 0, -1 / OOB refused).
+  {
+    auto inst = MakeInstance(C("embedding.token", {}), kFacts, Site::kEmbedding, 0, 0);
+    ASSERT_TRUE(inst.has_value()) << inst.error();
+    EXPECT_EQ(def->side_count(*inst), 1U);
+    const std::array<std::int32_t, 4> history{5, -42, 11, -1};
+    std::int32_t out = -99;
+    ASSERT_TRUE(def->side_rows(*inst, history, 0, std::span(&out, 1)).has_value());
+    EXPECT_EQ(out, 5);
+    ASSERT_TRUE(def->side_rows(*inst, history, 1, std::span(&out, 1)).has_value());
+    EXPECT_EQ(out, 0);
+    ASSERT_TRUE(def->side_rows(*inst, history, 2, std::span(&out, 1)).has_value());
+    EXPECT_EQ(out, 11);
+    EXPECT_FALSE(def->side_rows(*inst, history, 3, std::span(&out, 1)).has_value());
+    EXPECT_FALSE(def->side_rows(*inst, history, 4, std::span(&out, 1)).has_value());
+  }
+
+  // Test both plain scaled embedding (Gemma-style sqrt(d)) and scaled + RMS-normed
+  // embedding (Inkling-2 style norm_eps + norm_weight) in a full StepGraph.
+  constexpr std::uint64_t kVocab = 16;
+  constexpr std::uint64_t kEmbWidth = 8;
+  const std::vector<std::int32_t> tokens{3, 11, 3, 7, 11};
+  const std::vector<std::int32_t> distinct{3, 7, 11};
+  const std::vector<std::int32_t> remapped_slots{0, 2, 0, 1, 2};
+
+  std::mt19937 rng(4242);
+  std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+  std::vector<float> table_vals(kVocab * kEmbWidth);
+  for (float& v : table_vals) v = 0.5F * dist(rng);
+  std::vector<float> norm_vals(kEmbWidth);
+  for (float& v : norm_vals) v = 1.0F + 0.25F * dist(rng);
+  std::vector<float> head_vals(kVocab * kEmbWidth);
+  for (float& v : head_vals) v = 0.25F * dist(rng);
+
+  // Build compacted slot table matching the deduplicated distinct rows (as PleRowPlan stages).
+  std::vector<float> paged_table_vals(kVocab * kEmbWidth, 0.0F);
+  for (std::size_t slot = 0; slot < distinct.size(); ++slot) {
+    const auto tok = static_cast<std::size_t>(distinct[slot]);
+    std::copy_n(table_vals.data() + (tok * kEmbWidth), kEmbWidth,
+                paged_table_vals.data() + (slot * kEmbWidth));
+  }
+
+  for (const bool with_norm : {false, true}) {
+    SCOPED_TRACE(with_norm ? "scaled+norm" : "scaled-only");
+    spec::Stage stage{
+        .name = "target", .role = spec::StageRole::kTarget, .artifact = 0, .context = 64};
+    stage.stream.width = kEmbWidth;
+    if (with_norm) {
+      stage.embedding = C("embedding.token",
+                          {P("scale", R(std::sqrt(static_cast<double>(kEmbWidth)))),
+                           P("norm_eps", R(1e-5)), P("norm_weight", ParamValue(true))});
+      stage.embedding->weights = {{.role = "table", .tensor = "emb.weight"},
+                                  {.role = "norm", .tensor = "emb.norm"}};
+    } else {
+      stage.embedding =
+          C("embedding.token", {P("scale", R(std::sqrt(static_cast<double>(kEmbWidth))))});
+      stage.embedding->weights = {{.role = "table", .tensor = "emb.weight"}};
+    }
+    stage.heads.output = C("head.linear", {});
+    stage.heads.output->weights = {{.role = "weight", .tensor = "lm_head.weight"}};
+    spec::ModelSpec model{.pipeline = spec::PipelineKind::kLlm, .stages = {stage}};
+
+    std::vector<BoundTensor> tensors{
+        {.name = "emb.weight",
+         .format = ir::Dense(Encoding::kF32, ir::ShapeOf({kEmbWidth, kVocab}))},
+        {.name = "lm_head.weight",
+         .format = ir::Dense(Encoding::kF32, ir::ShapeOf({kEmbWidth, kVocab}))},
+    };
+    if (with_norm) {
+      tensors.push_back(
+          {.name = "emb.norm", .format = ir::Dense(Encoding::kF32, ir::ShapeOf({kEmbWidth}))});
+    }
+    auto layout = StageLayout(model, 0, 64, 16);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const Bindings bindings{.tensors = tensors, .state = &*layout};
+    const planner::StepShape shape{
+        .stage = 0,
+        .segments = {Seg(0, static_cast<std::uint32_t>(tokens.size()), 0, 64,
+                         static_cast<std::uint32_t>(tokens.size()))}};
+
+    auto resident_step =
+        BuildStep(model, 0, shape, bindings, {.narrow = false, .paged_embedding = false});
+    ASSERT_TRUE(resident_step.has_value()) << resident_step.error();
+    auto paged_step =
+        BuildStep(model, 0, shape, bindings, {.narrow = false, .paged_embedding = true});
+    ASSERT_TRUE(paged_step.has_value()) << paged_step.error();
+
+    // Resident uses kTokens; paged uses kSideRows(component=0) and no kTokens.
+    EXPECT_TRUE(std::ranges::any_of(resident_step->inputs,
+                                    [](const StepInput& in) { return in.kind == InputKind::kTokens; }));
+    EXPECT_TRUE(std::ranges::none_of(
+        resident_step->inputs,
+        [](const StepInput& in) { return in.kind == InputKind::kSideRows; }));
+    EXPECT_TRUE(std::ranges::none_of(
+        paged_step->inputs, [](const StepInput& in) { return in.kind == InputKind::kTokens; }));
+    const auto side_it = std::ranges::find_if(paged_step->inputs, [](const StepInput& in) {
+      return in.kind == InputKind::kSideRows && in.component == 0;
+    });
+    ASSERT_NE(side_it, paged_step->inputs.end());
+
+    const auto run_step = [&](const StepGraph& step, const std::vector<float>& emb_table,
+                              const std::vector<std::int32_t>& ids) -> std::vector<float> {
+      auto exec = ref::Executor::Create(step.graph);
+      EXPECT_TRUE(exec.has_value());
+      for (const StepWeight& w : step.weights) {
+        if (w.ref.component == 0 && w.ref.role == 0) {
+          EXPECT_TRUE(exec->BindValues(w.tensor, emb_table));
+        } else if (w.ref.component == 0 && w.ref.role == 1) {
+          EXPECT_TRUE(exec->BindValues(w.tensor, norm_vals));
+        } else {
+          EXPECT_TRUE(exec->BindValues(w.tensor, head_vals));
+        }
+      }
+      for (const StepInput& in : step.inputs) {
+        if (in.kind == InputKind::kTokens || in.kind == InputKind::kSideRows) {
+          std::vector<std::int64_t> wide(ids.begin(), ids.end());
+          EXPECT_TRUE(exec->BindInts(in.tensor, wide));
+        } else {
+          auto vals = InputValues(in, shape, tokens);
+          EXPECT_TRUE(vals.has_value());
+          EXPECT_TRUE(exec->BindInts(in.tensor, *vals));
+        }
+      }
+      auto ran = exec->Run();
+      EXPECT_TRUE(ran.has_value());
+      auto out = exec->Values(step.logits);
+      EXPECT_TRUE(out.has_value());
+      return *out;
+    };
+
+    const auto resident_logits = run_step(*resident_step, table_vals, tokens);
+    const auto paged_logits = run_step(*paged_step, paged_table_vals, remapped_slots);
+    ASSERT_EQ(resident_logits.size(), paged_logits.size());
+    // Bit-for-bit match between resident and paged execution.
+    for (std::size_t i = 0; i < resident_logits.size(); ++i) {
+      EXPECT_EQ(resident_logits[i], paged_logits[i]) << "mismatch at index " << i;
+    }
+
+    // Also verify against EmbeddingReference + linear head.
+    auto emb_inst = MakeInstance(*stage.embedding,
+                                 StageFacts{.width = kEmbWidth, .context = 64}, Site::kEmbedding, 0, 0);
+    ASSERT_TRUE(emb_inst.has_value()) << emb_inst.error();
+    RefIO ref_io{.instance = &*emb_inst};
+    ref_io.segments = {{.rows = static_cast<std::uint32_t>(tokens.size()),
+                        .past = 0,
+                        .read_cells = 64,
+                        .outputs = static_cast<std::uint32_t>(tokens.size())}};
+    ref_io.tokens = tokens;
+    ref_io.weights = {table_vals, norm_vals};
+    ASSERT_TRUE(def->reference(ref_io).has_value());
+    for (std::size_t r = 0; r < tokens.size(); ++r) {
+      for (std::uint64_t v = 0; v < kVocab; ++v) {
+        double dot = 0.0;
+        for (std::uint64_t k = 0; k < kEmbWidth; ++k) {
+          dot += ref_io.stream[(r * kEmbWidth) + k] *
+                 static_cast<double>(head_vals[(v * kEmbWidth) + k]);
+        }
+        EXPECT_NEAR(paged_logits[(r * kVocab) + v], static_cast<float>(dot), 1e-5F);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace llmp::components

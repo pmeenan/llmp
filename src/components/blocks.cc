@@ -279,7 +279,7 @@ constexpr std::array kEmbeddingParams{
               .fallback = 0.0},
 };
 constexpr std::array kEmbeddingRoles{
-    WeightRole{.name = "table", .import_transform = {.row_table = true}},
+    WeightRole{.name = "table", .rows_on_demand = true, .import_transform = {.row_table = true}},
     WeightRole{.name = "norm", .encodings = kNormEncodings, .f32_read = true}};
 
 std::expected<std::vector<RoleShape>, std::string> EmbeddingShapes(const Instance& in) {
@@ -295,7 +295,9 @@ std::expected<std::vector<RoleShape>, std::string> EmbeddingShapes(const Instanc
 std::expected<FragmentOut, std::string> EmbeddingEmit(Fragment& f) {
   const ir::TensorId table = f.Weight(0);
   const ir::TensorId tokens =
-      f.stream.valid() ? f.b.Reshape(f.stream, Shape({f.step.rows()})) : f.step.Tokens();
+      f.stream.valid()
+          ? f.b.Reshape(f.stream, Shape({f.step.rows()}))
+          : (f.step.paged_embedding() ? f.step.SideRows(f.instance.index, 1) : f.step.Tokens());
   const ir::TensorId rows = f.b.GetRows(table, tokens);
   // A scale of 1 is no node (Qwen3.8's rows are the stream as they are).
   const float scale = F32(f.instance.params.Real("scale"));
@@ -324,6 +326,21 @@ std::expected<std::vector<double>, std::string> TableRows(std::span<const float>
   }
   return out;
 }
+
+std::expected<void, std::string> EmbeddingRows(const Instance& /*in*/,
+                                               std::span<const std::int32_t> history,
+                                               std::uint32_t position,
+                                               std::span<std::int32_t> out) {
+  if (position >= history.size() || out.size() != 1 || history[position] == -1) {
+    return std::unexpected("embedding rows past the history, or of another count");
+  }
+  // Injected media rows carry negative media keys (< -1); their embedding
+  // stream is overwritten right after EmbeddingEmit, so row 0 is safe.
+  out[0] = history[position] < -1 ? 0 : history[position];
+  return {};
+}
+
+std::uint64_t EmbeddingCount(const Instance& /*in*/) { return 1; }
 
 std::expected<void, std::string> EmbeddingReference(RefIO& io) {
   const Instance& in = *io.instance;
@@ -1734,6 +1751,7 @@ const ComponentDef& EmbeddingToken() {
       .kind = "embedding.token",
       .version = 1,
       .row_local = true,
+      .side_media_rows = true,
       .params = kEmbeddingParams,
       .roles = kEmbeddingRoles,
       .shapes = EmbeddingShapes,
@@ -1741,6 +1759,8 @@ const ComponentDef& EmbeddingToken() {
       .spatial = &kEmbeddingTokenSpatial,
       .emit = EmbeddingEmit,
       .reference = EmbeddingReference,
+      .side_rows = EmbeddingRows,
+      .side_count = EmbeddingCount,
   };
   return def;
 }

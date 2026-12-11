@@ -693,4 +693,153 @@ TEST_F(ComponentBindingsTest, ActualStoredSourcePlansLowersAndBindsWithoutDevice
   EXPECT_TRUE(identity->has_value());  // test-owned declaration only; no prepared CUDA backend
 }
 #endif
+
+TEST_F(ComponentBindingsTest, UntiedEmbeddingTokenIsRowTableCandidateWhileTiedAndLegacyStayResident) {
+  // 1. Untied embedding.token with exclusive kTable group (.rows = true) and
+  //    optional norm in kGlobal -> admitted as row-table candidate.
+  {
+    auto model = Tiny();
+    auto& stage = model.stages[0];
+    stage.embedding = C("embedding.token", {W("table", "table"), W("norm", "emb_norm")},
+                        {{"scale", 1.0}, {"norm_eps", 1e-5}, {"norm_weight", true}});
+    sp::Canonicalize(model);
+    V1Plan plan;
+    plan.spec = sp::ToJson(model);
+    plan.groups = {
+        {.kind = llmp::artifact::GroupKind::kTable,
+         .resources = {{.name = "table", .format = F({32, 32}), .rows = true}}},
+        {.kind = llmp::artifact::GroupKind::kGlobal,
+         .resources = {{.name = "emb_norm", .format = F({32})},
+                       {.name = "norm", .format = F({32})}}},
+        {.kind = llmp::artifact::GroupKind::kHead,
+         .resources = {{.name = "head", .format = F({32, 32})}}},
+    };
+    auto artifact = Open(plan);
+    ASSERT_TRUE(artifact);
+    auto payment = Pay(*artifact);
+    ASSERT_TRUE(payment);
+    auto binding = rt::ReadStoredComponents(*artifact, std::move(*payment));
+    ASSERT_TRUE(binding) << Failed(binding).value_or("");
+    ASSERT_EQ(binding->rows.size(), 1U);
+    EXPECT_EQ(binding->rows[0].weight.stage, 0U);
+    EXPECT_EQ(binding->rows[0].weight.component, 0U);
+    EXPECT_EQ(binding->rows[0].rows_per_token, 1U);
+  }
+
+  // 2. Legacy untied artifact where embedding table lacks .rows = true or shares
+  //    its group with another resource -> accepted (never refused), stays resident.
+  for (const bool shared_group : {false, true}) {
+    auto model = Tiny();
+    sp::Canonicalize(model);
+    V1Plan plan;
+    plan.spec = sp::ToJson(model);
+    if (shared_group) {
+      plan.groups = {
+          {.kind = llmp::artifact::GroupKind::kTable,
+           .resources = {{.name = "table", .format = F({32, 32}), .rows = true},
+                         {.name = "norm", .format = F({32})}}},
+          {.kind = llmp::artifact::GroupKind::kHead,
+           .resources = {{.name = "head", .format = F({32, 32})}}},
+      };
+    } else {
+      plan.groups = {
+          {.kind = llmp::artifact::GroupKind::kTable,
+           .resources = {{.name = "table", .format = F({32, 32}), .rows = false}}},
+          {.kind = llmp::artifact::GroupKind::kGlobal,
+           .resources = {{.name = "norm", .format = F({32})}}},
+          {.kind = llmp::artifact::GroupKind::kHead,
+           .resources = {{.name = "head", .format = F({32, 32})}}},
+      };
+    }
+    auto artifact = Open(plan);
+    ASSERT_TRUE(artifact);
+    auto payment = Pay(*artifact);
+    ASSERT_TRUE(payment);
+    auto binding = rt::ReadStoredComponents(*artifact, std::move(*payment));
+    ASSERT_TRUE(binding) << Failed(binding).value_or("");
+    EXPECT_TRUE(binding->rows.empty());
+  }
+
+  // 3. Tied embedding.token + head.linear (even with .rows = true in an exclusive
+  //    kTable group!) -> NEVER added to binding->rows; stays resident on GPU.
+  {
+    auto model = Tiny();
+    model.stages[0].heads.output =
+        C("head.linear", {W("weight", "table")}, {{"rows", std::int64_t{17}}});
+    sp::Canonicalize(model);
+    V1Plan plan;
+    plan.spec = sp::ToJson(model);
+    plan.groups = {
+        {.kind = llmp::artifact::GroupKind::kTable,
+         .resources = {{.name = "table", .format = F({32, 32}), .rows = true}}},
+        {.kind = llmp::artifact::GroupKind::kGlobal,
+         .resources = {{.name = "norm", .format = F({32})}}},
+    };
+    auto artifact = Open(plan);
+    ASSERT_TRUE(artifact);
+    auto payment = Pay(*artifact);
+    ASSERT_TRUE(payment);
+    auto binding = rt::ReadStoredComponents(*artifact, std::move(*payment));
+    ASSERT_TRUE(binding) << Failed(binding).value_or("");
+    EXPECT_TRUE(binding->rows.empty());
+  }
+}
+
+TEST_F(ComponentBindingsTest, BudgetAwareResidencyOffloadsUntiedEmbeddingOnlyWhenTight) {
+  // Large enough untied embedding (4096 x 64 F32 = 1 MiB) so RowPagingPays == true
+  // for setup max_lookups = 4 (cost = 4 * (8 KiB + 256 B) = 33 KiB << 1 MiB).
+  constexpr std::uint64_t kWidth = 64;
+  constexpr std::uint64_t kVocab = 4096;
+  sp::Stage stage{.name = "target", .role = sp::StageRole::kTarget, .artifact = 0, .context = 256};
+  stage.embedding = C("embedding.token", {W("table", "table")}, {{"scale", 1.0}});
+  stage.stream.width = kWidth;
+  stage.layers = {{{C("norm.rms", {W("weight", "norm")}, {{"eps", 0.00001}})}}};
+  stage.heads.output = C("head.linear", {W("weight", "head")}, {});
+  sp::ModelSpec model{.pipeline = sp::PipelineKind::kLlm, .stages = {std::move(stage)}};
+  sp::Canonicalize(model);
+
+  V1Plan plan;
+  plan.spec = sp::ToJson(model);
+  plan.groups = {
+      {.kind = llmp::artifact::GroupKind::kTable,
+       .resources = {{.name = "table", .format = F({kWidth, kVocab}), .rows = true}}},
+      {.kind = llmp::artifact::GroupKind::kGlobal,
+       .resources = {{.name = "norm", .format = F({kWidth})}}},
+      {.kind = llmp::artifact::GroupKind::kHead,
+       .resources = {{.name = "head", .format = F({kWidth, kVocab})}}},
+  };
+  auto artifact = Open(plan);
+  ASSERT_TRUE(artifact);
+  auto payment = Pay(*artifact);
+  ASSERT_TRUE(payment);
+  auto binding = rt::ReadStoredComponents(*artifact, std::move(*payment));
+  ASSERT_TRUE(binding) << Failed(binding).value_or("");
+  ASSERT_EQ(binding->rows.size(), 1U);
+
+  const std::uint64_t table_bytes = kWidth * kVocab * sizeof(float);  // 1 MiB
+  const std::uint64_t base_weights = (kWidth * kVocab + kWidth) * sizeof(float);
+  const std::uint64_t state_bytes = std::uint64_t{256} << 10U;
+  const std::uint64_t headroom = std::uint64_t{256} << 10U;
+  const std::array<pl::StepShape, 1> setup{
+      pl::StepShape{.stage = 0,
+                    .phase = pl::Phase::kPrefill,
+                    .segments = {{.slot = 0, .rows = 4, .read_cells = 256, .outputs = 1}}}};
+
+  // 1. Generous budget (headroom allows keeping embedding resident on GPU).
+  const std::uint64_t generous_budget = base_weights + table_bytes + state_bytes + headroom;
+  const auto kept_when_generous =
+      rt::SelectPagedRowTables(binding->model, *artifact, nullptr, binding->rows, setup,
+                               state_bytes, headroom, generous_budget);
+  EXPECT_TRUE(kept_when_generous.empty());
+
+  // 2. Tight budget (base_weights + state + headroom fits, adding embedding exceeds budget).
+  const std::uint64_t tight_budget = base_weights + state_bytes + headroom + (table_bytes / 2U);
+  const auto paged_when_tight =
+      rt::SelectPagedRowTables(binding->model, *artifact, nullptr, binding->rows, setup,
+                               state_bytes, headroom, tight_budget);
+  ASSERT_EQ(paged_when_tight.size(), 1U);
+  EXPECT_EQ(paged_when_tight[0].weight.stage, 0U);
+  EXPECT_EQ(paged_when_tight[0].weight.component, 0U);
+  EXPECT_EQ(paged_when_tight[0].rows_per_token, 1U);
+}
 }  // namespace

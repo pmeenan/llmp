@@ -345,28 +345,38 @@ std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
     if (!slabs) return Error(slabs.error());
     placements.push_back(std::move(*slabs));
   }
-  // Greedy per-logical-table VMM residency: group `bindings.rows` by logical
-  // `row.weight` (keeping multi-part MLX codes+scales+biases atomic while
-  // treating distinct Engram/PLE tables separately). Tables where paging does
-  // not save memory (`!RowPagingPays`) stay resident first; remaining tables
-  // are sorted by `lookups_per_step / table_bytes` descending and admitted into
-  // evictable VMM residency while `base_weights + kept_tables + total_state_bytes
-  // + required_headroom <= node_budget`.
-  {
-    const auto artifact_bytes = [](const ja::Artifact& art) -> std::uint64_t {
-      std::uint64_t bytes = 0;
-      for (const auto& res : art.resources()) {
-        bytes = AddSat(bytes, res.bytes.value());
-      }
-      for (const auto& arr : art.expert_arrays()) {
-        bytes = AddSat(bytes, MulSat(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value()));
-      }
-      return bytes;
-    };
-    std::uint64_t total_artifact_bytes = artifact_bytes(artifact);
-    if (draft_artifact != nullptr) {
-      total_artifact_bytes = AddSat(total_artifact_bytes, artifact_bytes(*draft_artifact));
+  // A multi-stage composition's drafter may borrow a stage-0 resource (e.g.
+  // token_embd.weight in embedding.projected / embedding.mtp) without
+  // rows_on_demand; keep any such shared resource resident on GPU.
+  if (draft_artifact != nullptr && !bindings.rows.empty()) {
+    std::vector<ir::WeightRef> shared_with_drafter;
+    auto checked = components::VisitWeightBindings(
+        hold.spec, hold.tables,
+        [&](const components::WeightBindingView& weight) -> std::expected<void, std::string> {
+          if (weight.use_stage == 0 || weight.artifact != 0 || weight.ref.expert_array) {
+            return {};
+          }
+          for (const auto& [name, role] : weight.parts) {
+            const auto found = artifact.FindResource(name);
+            if (!found) continue;
+            for (const auto& row : bindings.rows) {
+              if (hold.spec.stages.at(row.weight.stage).artifact == 0 && row.resource == *found) {
+                shared_with_drafter.push_back(row.weight);
+              }
+            }
+          }
+          return {};
+        });
+    if (!checked) return Error(checked.error());
+    if (!shared_with_drafter.empty()) {
+      std::erase_if(bindings.rows, [&](const auto& row) {
+        return std::ranges::contains(shared_with_drafter, row.weight);
+      });
     }
+  }
+  // Greedy per-logical-table VMM residency: keep tables resident whenever
+  // `base_weights + kept_tables + total_state_bytes + required_headroom <= node_budget`.
+  {
     const std::uint64_t setup_workspace_bound = AnalyticalSetupWorkspaceBound(hold.spec, setup);
     const std::uint64_t working_set_plan_bytes = AnalyticalWorkingSetPlanBytes(hold.spec, setup);
     // `resident_budget` already excludes `kUncountedMargin` (when estimated
@@ -375,76 +385,8 @@ std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
     // top of `kUncountedMargin`.
     const std::uint64_t required_headroom = engine::RowTableRequiredHeadroom(
         fixed_catalog_bytes, setup_workspace_bound, working_set_plan_bytes, 0);
-
-    struct LogicalRowGroup {
-      ir::WeightRef weight;
-      std::uint64_t table_bytes = 0;
-      std::uint64_t slot_row_bytes = 0;
-      std::uint64_t max_lookups = 0;
-      std::uint64_t lookups_per_step = 0;
-      std::vector<std::size_t> part_indices;
-    };
-    std::map<ir::WeightRef, LogicalRowGroup> by_weight;
-    for (std::size_t i = 0; i < bindings.rows.size(); ++i) {
-      const auto& row = bindings.rows[i];
-      const ja::Artifact& owner =
-          hold.spec.stages.at(row.weight.stage).artifact == 0 ? artifact : *draft_artifact;
-      auto& group = by_weight[row.weight];
-      if (group.part_indices.empty()) {
-        group.weight = row.weight;
-        group.lookups_per_step = std::max<std::uint64_t>(1U, row.rows_per_token);
-        for (const planner::StepShape& s : setup) {
-          if (s.stage == row.weight.stage) {
-            group.max_lookups =
-                std::max(group.max_lookups, MulSat(std::uint64_t{s.rows()}, row.rows_per_token));
-          }
-        }
-      }
-      group.table_bytes = AddSat(group.table_bytes, owner.resources()[row.resource].bytes.value());
-      group.slot_row_bytes =
-          AddSat(group.slot_row_bytes, format::RowBytes(row.format, row.part).value_or(0));
-      group.part_indices.push_back(i);
-    }
-
-    std::uint64_t all_row_tables_bytes = 0;
-    std::uint64_t kept_tables = 0;
-    std::vector<LogicalRowGroup*> pageable;
-    pageable.reserve(by_weight.size());
-    for (auto& [weight, group] : by_weight) {
-      all_row_tables_bytes = AddSat(all_row_tables_bytes, group.table_bytes);
-      if (!engine::RowPagingPays(group.table_bytes, group.max_lookups, group.slot_row_bytes)) {
-        kept_tables = AddSat(kept_tables, group.table_bytes);
-      } else {
-        pageable.push_back(&group);
-      }
-    }
-    const std::uint64_t base_weights =
-        total_artifact_bytes >= all_row_tables_bytes ? total_artifact_bytes - all_row_tables_bytes : 0;
-
-    // Sort pageable logical tables by `lookups_per_step / table_bytes` descending.
-    std::ranges::sort(pageable, [](const LogicalRowGroup* a, const LogicalRowGroup* b) {
-      const auto lhs =
-          static_cast<unsigned __int128>(a->lookups_per_step) * static_cast<unsigned __int128>(b->table_bytes);
-      const auto rhs =
-          static_cast<unsigned __int128>(b->lookups_per_step) * static_cast<unsigned __int128>(a->table_bytes);
-      if (lhs != rhs) return lhs > rhs;
-      return a->weight < b->weight;
-    });
-
-    std::vector<engine::RunnerConfig::RowTable> paged;
-    for (const LogicalRowGroup* group : pageable) {
-      const std::uint64_t candidate_weights =
-          AddSat(base_weights, AddSat(kept_tables, group->table_bytes));
-      if (engine::RowTableFitsResident(candidate_weights, total_state_bytes, node_budget,
-                                       required_headroom)) {
-        kept_tables = AddSat(kept_tables, group->table_bytes);
-      } else {
-        for (const std::size_t idx : group->part_indices) {
-          paged.push_back(bindings.rows[idx]);
-        }
-      }
-    }
-    bindings.rows = std::move(paged);
+    bindings.rows = SelectPagedRowTables(hold.spec, artifact, draft_artifact, bindings.rows, setup,
+                                         total_state_bytes, required_headroom, node_budget);
   }
   std::uint32_t logit_width = 0;
   {
@@ -503,7 +445,8 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     const std::shared_ptr<const engine::NumericalDomain>& execution_domain,
     const ja::Artifact& artifact, const ja::Artifact* drafter,
     const Setting<std::string>& fp4_activation_encoding,
-    const Setting<std::string>& fp8_activation_encoding) {
+    const Setting<std::string>& fp8_activation_encoding,
+    std::span<const engine::RunnerConfig::RowTable> paged_rows) {
   // The target's policy: a harness's matched recipe or the rule admission
   // chose (AdmittedPolicy); where it chose none
   // (an approval's kNone, or no rule holds), the engine's default. Its
@@ -644,6 +587,11 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
       stage_policy->injected_numerical = stage_numerics[0];
       stage_policy->injected_stage = 0;
     }
+    const bool paged_embedding =
+        stage == 0 && hold.spec.stages[0].embedding.has_value() &&
+        std::ranges::any_of(paged_rows, [](const engine::RunnerConfig::RowTable& row) {
+          return row.weight.stage == 0 && row.weight.component == 0;
+        });
     auto made = engine::ComponentStepSource::Create(
         {.spec = &hold.spec,
          .stage = static_cast<std::uint16_t>(stage),
@@ -654,6 +602,7 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
          .bound_digest = bound,
          .vocabulary = hold.choice_vocabulary,
          .windowed_spans = stage == 0 && options.injected_prompts && options.windowed_spans,
+         .paged_embedding = paged_embedding,
          .mapping = stage == 0 ? nullptr : drafter_mapping,
          .policy_context = {hold.sources.at(artifact_index).architecture,
                             hold.sources.at(artifact_index).container},
@@ -1764,7 +1713,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     auto sealed = SealComponentSources(
         *hold, options, composition, forced, speculate, drafter_mapping, *bound, slots, context,
         execution_domain, *artifact, drafter ? &*drafter : nullptr,
-        settings.fp4_activation_encoding, settings.fp8_activation_encoding);
+        settings.fp4_activation_encoding, settings.fp8_activation_encoding, stored_bindings->rows);
     if (!sealed) return Error(sealed.error());
     auto step_source = std::move(*sealed);
     const auto choice_vocabulary = hold->choice_vocabulary;
