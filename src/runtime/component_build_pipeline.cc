@@ -229,6 +229,8 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       auto settings = ResolveSettings(token, *facts, nullptr, options.plain,
                                       options.trained_max_context, dev_l2_bytes);
       if (!settings) return Error(std::format("the token stage: {}", settings.error()));
+      if (admission->stages.kind == spec::PipelineKind::kDecision)
+        settings->pipeline = spec::PipelineKind::kDecision;
       // A tap edge reads the token stage's hidden rows: its hidden prompt
       // chunks are measured at setup.
       auto token_options = options.token;
