@@ -69,7 +69,7 @@ std::expected<Checkpoint, Error> ReadDecisionHead(const std::filesystem::path& d
   }
   const std::string digest = base::ToHex(base::Sha256().Update(text).Finish());
   std::string_view architecture;
-  if (digest == spec::mappings::kClefScriptSha256)
+  if (digest == spec::mappings::kClefScriptSha256 || digest == spec::mappings::kClef2ScriptSha256)
     architecture = kArchitecture;
   else if (digest == spec::mappings::kClefOmniScriptSha256)
     architecture = kOmniArchitecture;

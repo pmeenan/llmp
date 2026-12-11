@@ -70,11 +70,15 @@ inline constexpr std::string_view kClefOmniDecisionArchitecture = "clef_omni_dec
 // The SHA-256 of the joint_schema_model.py each template and head follow:
 // - kClefScriptSha256: Cloudflare/clef@2f3de3dd and clef-flash@17f0b0ad
 //   (max_length 16,384; trailing newline once after all image placeholders).
+// - kClef2ScriptSha256: Cloudflare/clef-2@0fe0dd34
+//   (same JointSchemaHead math and 16,384 record template; Qwen4MoE backbone).
 // - kClefOmniScriptSha256: Cloudflare/clef-omni@0db1cd26
 //   (max_length 64,000; newline after each image placeholder).
 // Any other joint_schema_model.py is refused at import.
 inline constexpr std::string_view kClefScriptSha256 =
     "0e304cf7c6500e8bb59bef7e2afd2c6373f82596dfb3b57d1aa93c175e2dc3a3";
+inline constexpr std::string_view kClef2ScriptSha256 =
+    "3f701277df6448ab0dcbd927488e1b87edaf3275ca2353d2a5938a8b9540145e";
 inline constexpr std::string_view kClefOmniScriptSha256 =
     "21d05ebb8cbea26a26af65eca3d16cf4b69bf80a320e2d5b203e86f0d632a670";
 const DecisionTemplate& ClefRecordTemplate();
