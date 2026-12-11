@@ -181,7 +181,7 @@ review → commit loop, the heavy path, the ground rules in brief.
 | [optimization-inventory.md](docs/optimization-inventory.md) | Measured techniques and limits; read before a kernel experiment |
 | [tokenizer.md](docs/tokenizer.md), [tool-calls.md](docs/tool-calls.md) | Tokenizer, renderers, sampling; tool calls |
 | [client-api-baseline.md](docs/client-api-baseline.md) | M5 API contract and client assessments |
-| [deepinfer](docs/deepinfer-assessment.md), [flare](docs/flare-assessment.md), [flashstates](docs/flashstates-assessment.md), [foundry-local](docs/foundry-local-assessment.md), [humming](docs/humming-assessment.md), [hyperkernel](docs/hyperkernel-assessment.md), [locals](docs/locals-assessment.md), [tensorfold](docs/tensorfold-assessment.md) | Engine and kernel-source assessments |
+| [deepinfer](docs/deepinfer-assessment.md), [flare](docs/flare-assessment.md), [flashstates](docs/flashstates-assessment.md), [foundry-local](docs/foundry-local-assessment.md), [humming](docs/humming-assessment.md), [hyperkernel](docs/hyperkernel-assessment.md), [litert](docs/litert-assessment.md), [locals](docs/locals-assessment.md), [tensorfold](docs/tensorfold-assessment.md) | Engine and kernel-source assessments |
 | [xgrammar](docs/xgrammar-audit.md), [tilekernels](docs/tilekernels-audit.md) audits, [licensing.md](docs/licensing.md) | License and source audits |
 | [ideation.md](docs/ideation.md) | Original reasoning; read one section |
 
