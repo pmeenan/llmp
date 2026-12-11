@@ -6743,6 +6743,8 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
       {.k = 5120, .n = 4112, .first = 8, .outputs = 4097, .rows_list = {1, 2, 3, 4, 8}},
       // Exercise 128/64-chunk burst + 32-chunk remainder + scalar tail at rows=3,4.
       {.k = 5376, .n = 260, .first = 4, .outputs = 250, .rows_list = {1, 2, 3, 4, 5, 8}},
+      // Exercise k > 8192 (Bonsai-27B down_proj regime) WarpMulti Outs=2 and C1 warp-per-row.
+      {.k = 10240, .n = 1040, .first = 8, .outputs = 1024, .rows_list = {1, 2, 3, 4, 5}},
   };
   for (const DecoderId id : {DecoderId::kQ1_0Blocks, DecoderId::kPq2_0Blocks}) {
     for (const auto& sc : cases) {
@@ -19138,5 +19140,65 @@ TEST_F(DecodeGpuTest, Fp8VectorAndGluMultiRowVerifyParity) {
       }
     }
   }
+}
+
+TEST(DecodeCapabilitiesTest, Q8VectorPriorityHandsOffRows2To4OnSmallL2Gpus) {
+  const auto impls = decode::Implementations();
+  const llmp::execution::Capability* q8_vec = nullptr;
+  for (const auto& impl : impls) {
+    if (impl.name == "llmp.decode.vector.q8_0.ggml_blocks" && impl.capability.has_value()) {
+      q8_vec = &*impl.capability;
+      break;
+    }
+  }
+  ASSERT_NE(q8_vec, nullptr);
+  ASSERT_NE(q8_vec->priority_for, nullptr);
+
+  const std::array<llmp::execution::OperandFormat, 2> ops{{
+      {.operand = 0,
+       .encoding = format::Encoding::kQ8_0,
+       .layout = format::Layout::kGgmlBlocks,
+       .ne = {4096, 4096, 1, 1}},
+      {.operand = 1,
+       .encoding = format::Encoding::kF32,
+       .layout = format::Layout::kDense,
+       .ne = {4096, 4, 1, 1}},
+  }};
+
+  llmp::execution::CapabilityQuery q{};
+  q.op = llmp::ir::Primitive(llmp::ir::Op::kMatMul);
+  q.operands = ops;
+  q.k = 4096;
+  q.n = 4096;
+  q.arch = 86;
+  q.features = llmp::execution::kInt8Mma;
+
+  // Small L2 (< 16 MiB, e.g. 6 MiB on sm_86): C1 stays at priority 16,
+  // non-row-invariant rows >= 2 hand off (priority 3) to Q8_1 INT8 dp4a,
+  // row-invariant plans keep priority 16.
+  q.l2_cache_bytes = 6ULL << 20;
+  q.rows = 1;
+  EXPECT_EQ(q8_vec->priority_for(q), 16U);
+  q.rows = 2;
+  EXPECT_EQ(q8_vec->priority_for(q), 3U);
+  q.rows = 4;
+  EXPECT_EQ(q8_vec->priority_for(q), 3U);
+  q.row_invariant = true;
+  EXPECT_EQ(q8_vec->priority_for(q), 16U);
+  q.row_invariant = false;
+
+  // Large L2 (>= 16 MiB, e.g. 24 MiB on GB10 / 48 MiB on sm_89): rows 1..4 stay at 16.
+  q.l2_cache_bytes = 24ULL << 20;
+  for (const std::uint64_t r : {1ULL, 2ULL, 4ULL}) {
+    q.rows = r;
+    EXPECT_EQ(q8_vec->priority_for(q), 16U);
+  }
+  q.rows = 5;
+  EXPECT_EQ(q8_vec->priority_for(q), 3U);
+
+  // Without kInt8Mma feature, priority drops to 3.
+  q.features = 0;
+  q.rows = 1;
+  EXPECT_EQ(q8_vec->priority_for(q), 3U);
 }
 }  // namespace

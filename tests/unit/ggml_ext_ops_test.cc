@@ -4649,6 +4649,262 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillRunsImagesApart) {
   }
 }
 
+// Regression: masked FA2 prefill with non-tile-multiple `cells` (e.g. cells=223,
+// D=256) must zero-fill OOB K/V lanes (`Clear_OOB_MN=true`) so 0.0 * OOB_NaN
+// never produces NaN, and explicit -inf mask entries must assign -inf directly
+// rather than adding -inf to scores.
+TEST_F(GgmlExtOpsTest, Fa2PrefillMaskedNonTileMultipleIgnoresOobNaN) {
+  constexpr int d = 256;
+  constexpr int heads = 4;
+  constexpr int kv_heads = 2;
+  constexpr int rows = 223;
+  constexpr int cells = 223;
+  constexpr int padded_cells = 256;
+  int sms = 0, major = 0, minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const int cc = (10 * major) + minor;
+  ASSERT_TRUE(kg::fa2::Prepare(d, cc));
+  const auto tile = kg::fa2::TileFor(d, cc, sms, rows, heads, true);
+  ASSERT_GT(tile.block_m, 0);
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+
+  const std::vector<float> q = Normal(911, n(d * heads * rows));
+  const std::vector<ggml_fp16_t> k_valid = Halves(Normal(912, n(d * kv_heads * cells)));
+  const std::vector<ggml_fp16_t> v_valid = Halves(Normal(913, n(d * kv_heads * cells)));
+  // Fill scratch memory immediately past K/V with 0xffff (FP16 NaN; 0xffffffff per 32-bit word).
+  std::vector<ggml_fp16_t> k_padded(n(d * kv_heads * padded_cells),
+                                    static_cast<ggml_fp16_t>(0xFFFFU));
+  std::vector<ggml_fp16_t> v_padded(n(d * kv_heads * padded_cells),
+                                    static_cast<ggml_fp16_t>(0xFFFFU));
+  std::copy(k_valid.begin(), k_valid.end(), k_padded.begin());
+  std::copy(v_valid.begin(), v_valid.end(), v_padded.begin());
+
+  std::vector<std::int32_t> pos(n(cells));
+  std::iota(pos.begin(), pos.end(), 0);
+  const int mask_rows = (rows + 31) / 32 * 32;
+  std::vector<float> maskf(n(padded_cells * mask_rows), -std::numeric_limits<float>::infinity());
+  for (int r = 0; r < rows; ++r) {
+    for (int col = 0; col <= r; ++col) {
+      maskf[n((static_cast<std::int64_t>(r) * padded_cells) + col)] = 0.0F;
+    }
+  }
+  const std::vector<ggml_fp16_t> mask16 = Halves(maskf);
+
+  const float scale = 1.0F / std::sqrt(static_cast<float>(d));
+  std::vector<double> want(n(d * heads * rows));
+  std::vector<double> logits(n(cells));
+  const int ratio = heads / kv_heads;
+  for (int h = 0; h < heads; ++h) {
+    const int kvh = h / ratio;
+    for (int r = 0; r < rows; ++r) {
+      double max_l = -std::numeric_limits<double>::infinity();
+      for (int col = 0; col <= r; ++col) {
+        double dot = 0.0;
+        for (int j = 0; j < d; ++j) {
+          dot += static_cast<double>(q[n((((r * heads) + h) * d) + j)]) *
+                 ggml_fp16_to_fp32(k_valid[n((((col * kv_heads) + kvh) * d) + j)]);
+        }
+        logits[n(col)] = dot * scale;
+        max_l = std::max(max_l, logits[n(col)]);
+      }
+      double sum = 0.0;
+      std::vector<double> out(n(d), 0.0);
+      for (int col = 0; col <= r; ++col) {
+        const double p = std::exp(logits[n(col)] - max_l);
+        sum += p;
+        for (int j = 0; j < d; ++j) {
+          out[n(j)] += p * ggml_fp16_to_fp32(v_valid[n((((col * kv_heads) + kvh) * d) + j)]);
+        }
+      }
+      for (int j = 0; j < d; ++j) {
+        want[n((((r * heads) + h) * d) + j)] = out[n(j)] / sum;
+      }
+    }
+  }
+
+  ggml_tensor* tq = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, heads, rows), q);
+  ggml_tensor* tk = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, kv_heads, padded_cells),
+                          k_padded);
+  ggml_tensor* tv = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, kv_heads, padded_cells),
+                          v_padded);
+  ggml_tensor* tpos = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, cells), pos);
+  ggml_tensor* tm = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, padded_cells, mask_rows), mask16);
+  ggml_tensor* to = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, heads, rows));
+  const std::size_t class_bytes = kg::fa2::TileClassBytes(tile, rows, cells, 1);
+  ggml_tensor* tcls = Place(ggml_new_tensor_1d(
+      c(), GGML_TYPE_I32, static_cast<std::int64_t>(std::max<std::size_t>(class_bytes / 4, 1))));
+
+  for (const bool use_explicit_mask : {false, true}) {
+    SCOPED_TRACE(use_explicit_mask ? "explicit_mask" : "analytical_mask");
+    ASSERT_EQ(cudaMemset(to->data, 0xFF, ggml_nbytes(to)), cudaSuccess);
+    kg::fa2::Args args{};
+    args.q = tq->data;
+    args.k = tk->data;
+    args.v = tv->data;
+    args.o = to->data;
+    args.classes = static_cast<std::uint32_t*>(tcls->data);
+    args.q_row = static_cast<std::int64_t>(heads) * d;
+    args.q_head = d;
+    args.k_row = static_cast<std::int64_t>(kv_heads) * d;
+    args.k_head = d;
+    args.v_row = static_cast<std::int64_t>(kv_heads) * d;
+    args.v_head = d;
+    args.o_row = static_cast<std::int64_t>(heads) * d;
+    args.o_head = d;
+    args.rows = rows;
+    args.cells = cells;
+    args.heads = heads;
+    args.kv_heads = kv_heads;
+    args.scale = scale;
+    if (use_explicit_mask) {
+      args.mask = tm->data;
+      args.mask_row = padded_cells;
+    } else {
+      args.analytical_mask.kind = kg::fa2::AnalyticalMaskKind::kPositions;
+      args.analytical_mask.mode = kg::fa2::PositionMaskMode::kCausal;
+      args.analytical_mask.q_pos = static_cast<const std::int32_t*>(tpos->data);
+      args.analytical_mask.cell_pos = static_cast<const std::int32_t*>(tpos->data);
+      args.analytical_mask.rows = rows;
+    }
+    ASSERT_TRUE(kg::fa2::Launch(args, d, cc, sms, nullptr));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const std::vector<float> got = Download(to);
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(got[i])) << "non-finite output at index " << i;
+    }
+    ExpectNmse(got, want, kFlashAttnNmse, "FA2 masked non-tile-multiple OOB NaN");
+  }
+}
+
+// Regression: non-tile-multiple `cells` with a kMixed explicit mask (non-zero
+// finite bias + OOB NaN in mask/K/V past `cells`) across both Forward (D=256)
+// and ForwardSplitD (D=512).
+TEST_F(GgmlExtOpsTest, Fa2PrefillMixedAndSplitDNonTileMultipleIgnoresOobNaN) {
+  int sms = 0, major = 0, minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const int cc = (10 * major) + minor;
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+
+  for (const int d : {256, 512}) {
+    SCOPED_TRACE(d == 512 ? "D512_SplitD" : "D256_Forward");
+    constexpr int heads = 2;
+    constexpr int kv_heads = 1;
+    constexpr int rows = 71;
+    constexpr int cells = 71;
+    constexpr int padded_cells = 128;
+    ASSERT_TRUE(kg::fa2::Prepare(d, cc));
+    const auto tile = kg::fa2::TileFor(d, cc, sms, rows, heads, true);
+    ASSERT_GT(tile.block_m, 0);
+
+    const std::vector<float> q = Normal(static_cast<std::uint64_t>(921 + d), n(d * heads * rows));
+    const std::vector<ggml_fp16_t> k_valid =
+        Halves(Normal(static_cast<std::uint64_t>(922 + d), n(d * kv_heads * cells)));
+    const std::vector<ggml_fp16_t> v_valid =
+        Halves(Normal(static_cast<std::uint64_t>(923 + d), n(d * kv_heads * cells)));
+    std::vector<ggml_fp16_t> k_padded(n(d * kv_heads * padded_cells),
+                                      static_cast<ggml_fp16_t>(0xFFFFU));
+    std::vector<ggml_fp16_t> v_padded(n(d * kv_heads * padded_cells),
+                                      static_cast<ggml_fp16_t>(0xFFFFU));
+    std::copy(k_valid.begin(), k_valid.end(), k_padded.begin());
+    std::copy(v_valid.begin(), v_valid.end(), v_padded.begin());
+
+    // Explicit mask with finite non-zero bias on valid entries (forces kMixed)
+    // and 0xFFFF (FP16 NaN) in columns >= cells so any OOB mask read fails.
+    const int mask_rows = (rows + 31) / 32 * 32;
+    std::vector<ggml_fp16_t> mask16(n(padded_cells * mask_rows), static_cast<ggml_fp16_t>(0xFFFFU));
+    std::vector<float> mask_ref(n(cells * rows), -std::numeric_limits<float>::infinity());
+    for (int r = 0; r < rows; ++r) {
+      for (int col = 0; col < cells; ++col) {
+        const float v = (col <= r) ? (((r + col) % 7 == 0) ? -0.25F : 0.0F)
+                                   : -std::numeric_limits<float>::infinity();
+        mask_ref[n((static_cast<std::int64_t>(r) * cells) + col)] = v;
+        mask16[n((static_cast<std::int64_t>(r) * padded_cells) + col)] = ggml_fp32_to_fp16(v);
+      }
+    }
+
+    const float scale = 1.0F / std::sqrt(static_cast<float>(d));
+    std::vector<double> want(n(d * heads * rows));
+    std::vector<double> logits(n(cells));
+    const int ratio = heads / kv_heads;
+    for (int h = 0; h < heads; ++h) {
+      const int kvh = h / ratio;
+      for (int r = 0; r < rows; ++r) {
+        double max_l = -std::numeric_limits<double>::infinity();
+        for (int col = 0; col <= r; ++col) {
+          double dot = 0.0;
+          for (int j = 0; j < d; ++j) {
+            dot += static_cast<double>(q[n((((r * heads) + h) * d) + j)]) *
+                   ggml_fp16_to_fp32(k_valid[n((((col * kv_heads) + kvh) * d) + j)]);
+          }
+          logits[n(col)] =
+              (dot * scale) +
+              static_cast<double>(mask_ref[n((static_cast<std::int64_t>(r) * cells) + col)]);
+          max_l = std::max(max_l, logits[n(col)]);
+        }
+        double sum = 0.0;
+        std::vector<double> out(n(d), 0.0);
+        for (int col = 0; col <= r; ++col) {
+          const double p = std::exp(logits[n(col)] - max_l);
+          sum += p;
+          for (int j = 0; j < d; ++j) {
+            out[n(j)] += p * ggml_fp16_to_fp32(v_valid[n((((col * kv_heads) + kvh) * d) + j)]);
+          }
+        }
+        for (int j = 0; j < d; ++j) {
+          want[n((((r * heads) + h) * d) + j)] = out[n(j)] / sum;
+        }
+      }
+    }
+
+    ggml_tensor* tq = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, heads, rows), q);
+    ggml_tensor* tk = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, kv_heads, padded_cells),
+                            k_padded);
+    ggml_tensor* tv = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, kv_heads, padded_cells),
+                            v_padded);
+    ggml_tensor* tm = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, padded_cells, mask_rows),
+                            mask16);
+    ggml_tensor* to = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, heads, rows));
+    const std::size_t class_bytes = kg::fa2::TileClassBytes(tile, rows, cells, 1);
+    ggml_tensor* tcls = Place(ggml_new_tensor_1d(
+        c(), GGML_TYPE_I32, static_cast<std::int64_t>(std::max<std::size_t>(class_bytes / 4, 1))));
+    ASSERT_EQ(cudaMemset(to->data, 0xFF, ggml_nbytes(to)), cudaSuccess);
+
+    kg::fa2::Args args{};
+    args.q = tq->data;
+    args.k = tk->data;
+    args.v = tv->data;
+    args.o = to->data;
+    args.mask = tm->data;
+    args.mask_row = padded_cells;
+    args.classes = static_cast<std::uint32_t*>(tcls->data);
+    args.q_row = static_cast<std::int64_t>(heads) * d;
+    args.q_head = d;
+    args.k_row = static_cast<std::int64_t>(kv_heads) * d;
+    args.k_head = d;
+    args.v_row = static_cast<std::int64_t>(kv_heads) * d;
+    args.v_head = d;
+    args.o_row = static_cast<std::int64_t>(heads) * d;
+    args.o_head = d;
+    args.rows = rows;
+    args.cells = cells;
+    args.heads = heads;
+    args.kv_heads = kv_heads;
+    args.scale = scale;
+
+    ASSERT_TRUE(kg::fa2::Launch(args, d, cc, sms, nullptr));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const std::vector<float> got = Download(to);
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(got[i])) << "non-finite output at index " << i;
+    }
+    ExpectNmse(got, want, kFlashAttnNmse, "FA2 mixed/SplitD non-tile-multiple OOB NaN");
+  }
+}
+
 // XM2c: FA2 nodes on one mask share its tile classification for a run
 // (executor.h PlanStepScoped): two masks interleaved as Gemma's local and
 // global layers are, and a third read once. The shared run, and a captured

@@ -8457,6 +8457,61 @@ TEST_F(ServerTest, QueuedSystemOneDecisionsToOneModelRunAsOneBatch) {
   EXPECT_EQ(backend_.decide_calls.load(), 4U);
 }
 
+TEST_F(ServerTest, SystemOneCoalescesConcurrentRequestsIntoOneBatch) {
+  Stop();
+  backend_.decision_capacity.store(4);
+  api::ServerOptions options;
+  options.systemone_coalesce_window = std::chrono::milliseconds(100);
+  Start(options);
+
+  const std::string body = R"({"model":"alpha","state":"x","questions":{"q":{"type":"noul"}}})";
+  const std::string req = PostSystemOne(body);
+  const std::size_t split = req.find("\r\n\r\n") + 4 + 12;
+
+  std::array<int, 4> fds{-1, -1, -1, -1};
+  for (int& fd : fds) {
+    fd = Connect(std::string_view(req).substr(0, split));
+    ASSERT_GE(fd, 0);
+  }
+  // Let the I/O thread read all 4 heads and arm SystemOneInflightGuard.
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  for (int fd : fds) {
+    EXPECT_TRUE(llmp::runtime::http::WriteAll(fd, std::string_view(req).substr(split)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+  }
+
+  for (int fd : fds) {
+    std::string pending;
+    const std::string raw = ReadResponse(fd, pending);
+    (void)::close(fd);
+    EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 OK\r\n")) << raw;
+  }
+
+  const std::scoped_lock lock(backend_.batch_mutex);
+  EXPECT_EQ(backend_.decision_batches, (std::vector<std::size_t>{4}));
+  EXPECT_EQ(backend_.decide_calls.load(), 4U);
+}
+
+TEST_F(ServerTest, SystemOneSingleRequestDoesNotWaitForCoalesceWindow) {
+  Stop();
+  backend_.decision_capacity.store(4);
+  api::ServerOptions options;
+  options.systemone_coalesce_window = std::chrono::milliseconds(500);
+  Start(options);
+
+  const std::string body = R"({"model":"alpha","state":"x","questions":{"q":{"type":"noul"}}})";
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string raw = Exchange(PostSystemOne(body));
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0);
+
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 OK\r\n")) << raw;
+  EXPECT_LT(elapsed.count(), 250) << "C1 request should not wait for systemone_coalesce_window";
+  const std::scoped_lock lock(backend_.batch_mutex);
+  EXPECT_EQ(backend_.decision_batches, (std::vector<std::size_t>{1}));
+}
+
 TEST_F(ServerTest, EmbeddingsRouteServesFloatBase64DimensionsBatchesAndRefusesWrongModel) {
   // Single string, float format.
   const std::string single =

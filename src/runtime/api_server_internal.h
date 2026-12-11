@@ -410,6 +410,42 @@ struct Server::SpeechInflightGuard {
   explicit operator bool() const { return server != nullptr; }
 };
 
+struct Server::SystemOneInflightGuard {
+  Server* server = nullptr;
+  SystemOneInflightGuard() = default;
+  explicit SystemOneInflightGuard(Server* s) : server(s) {
+    if (server != nullptr) {
+      server->AdjustSystemOneInflight(1);
+    }
+  }
+  SystemOneInflightGuard(const SystemOneInflightGuard&) = delete;
+  SystemOneInflightGuard& operator=(const SystemOneInflightGuard&) = delete;
+  SystemOneInflightGuard(SystemOneInflightGuard&& other) noexcept
+      : server(std::exchange(other.server, nullptr)) {}
+  SystemOneInflightGuard& operator=(SystemOneInflightGuard&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      server = std::exchange(other.server, nullptr);
+    }
+    return *this;
+  }
+  ~SystemOneInflightGuard() { Reset(); }
+  void Reset() {
+    if (server != nullptr) {
+      server->AdjustSystemOneInflight(-1);
+      server = nullptr;
+    }
+  }
+  // Caller holds Server::mutex_.
+  void ReleaseLocked() {
+    if (server != nullptr) {
+      server->ReleaseSystemOneInflightLocked();
+      server = nullptr;
+    }
+  }
+  explicit operator bool() const { return server != nullptr; }
+};
+
 struct Server::CoopInflightGuard {
   Server* server = nullptr;
   CoopInflightGuard() = default;
@@ -518,6 +554,7 @@ struct Server::Connection {
   bool dead = false;
   HeadReadingGuard head_reading;
   SpeechInflightGuard speech_inflight;
+  SystemOneInflightGuard systemone_inflight;
   CoopInflightGuard coop_inflight;
 
   std::size_t wbuf_size() const {
@@ -558,6 +595,7 @@ struct Server::Parse {
   Clock::time_point count_tokens_started;
   MemoryCharge request_charge;  // the parsed request's bytes
   SpeechInflightGuard speech_inflight;
+  SystemOneInflightGuard systemone_inflight;
   CoopInflightGuard coop_inflight;
   std::uint64_t denials = 0;    // the request memory's when it began to wait
   bool large = false;           // its body was large (the heap is trimmed after it)

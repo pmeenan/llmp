@@ -165,7 +165,7 @@ constexpr std::uint32_t BandEntry(int lo, int hi) {
 template <int kBlockM, int kBlockN>
 __global__ void __launch_bounds__(256)
     ClassifyTiles(const half* __restrict__ mask, std::int64_t mask_row, std::int64_t mask_image,
-                  int rows, int n_blocks, std::uint32_t* __restrict__ classes) {
+                  int rows, int cells, int n_blocks, std::uint32_t* __restrict__ classes) {
   static_assert(kBlockM <= 128 && kBlockN <= 128, "diagonals fit a signed byte");
   const int nb = blockIdx.x;
   const int mb = blockIdx.y;
@@ -173,23 +173,32 @@ __global__ void __launch_bounds__(256)
   mask += static_cast<std::int64_t>(blockIdx.z) * mask_image;
   classes += static_cast<std::int64_t>(blockIdx.z) * gridDim.y * n_blocks;
   const int r_end = min(kBlockM, rows - mb * kBlockM);
+  const int col0 = nb * kBlockN;
   constexpr int kVectors = kBlockN / 8;
   int finite = 0;
   int zero = 1;
   int general = 0;  // a value neither 0 nor -inf
   int lo = kBlockN;
   int hi = -kBlockM;
-  const half* base = mask + static_cast<std::int64_t>(mb) * kBlockM * mask_row + nb * kBlockN;
+  const half* base = mask + static_cast<std::int64_t>(mb) * kBlockM * mask_row + col0;
   const auto values = [&](int i, float (&f)[8]) {
     const int r = i / kVectors;
     const int c = (i % kVectors) * 8;
-    const uint4 raw = *reinterpret_cast<const uint4*>(base + r * mask_row + c);
-    const half2* h = reinterpret_cast<const half2*>(&raw);
+    if (col0 + c + 8 <= cells) {
+      const uint4 raw = *reinterpret_cast<const uint4*>(base + r * mask_row + c);
+      const half2* h = reinterpret_cast<const half2*>(&raw);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const float2 v = __half22float2(h[j]);
-      f[2 * j] = v.x;
-      f[2 * j + 1] = v.y;
+      for (int j = 0; j < 4; ++j) {
+        const float2 v = __half22float2(h[j]);
+        f[2 * j] = v.x;
+        f[2 * j + 1] = v.y;
+      }
+    } else {
+      const half* row_ptr = base + r * mask_row + c;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        f[j] = (col0 + c + j < cells) ? __half2float(row_ptr[j]) : -INFINITY;
+      }
     }
     return c - r;  // the first value's diagonal
   };
@@ -250,8 +259,8 @@ __global__ void __launch_bounds__(256)
 // kHidden / kOpen / BandEntry(lo, hi) / kMixed words as ClassifyTiles.
 template <int kBlockM, int kBlockN>
 __global__ void __launch_bounds__(256)
-    ClassifyMaskFromPositions(const __grid_constant__ AnalyticalMask am, int rows, int n_blocks,
-                              std::uint32_t* __restrict__ classes) {
+    ClassifyMaskFromPositions(const __grid_constant__ AnalyticalMask am, int rows, int cells,
+                              int n_blocks, std::uint32_t* __restrict__ classes) {
   static_assert(kBlockM <= 128 && kBlockN <= 128, "diagonals fit a signed byte");
   const int nb = blockIdx.x;
   const int mb = blockIdx.y;
@@ -286,7 +295,7 @@ __global__ void __launch_bounds__(256)
   }
   if (am.kind == AnalyticalMaskKind::kPositions) {
     for (int c = threadIdx.x; c < kBlockN; c += blockDim.x) {
-      s_cpos[c] = am.cell_pos[col0 + c];
+      s_cpos[c] = (col0 + c < cells) ? am.cell_pos[col0 + c] : -1;
     }
   }
   __syncthreads();
@@ -304,6 +313,7 @@ __global__ void __launch_bounds__(256)
     const int qe = am.kind == AnalyticalMaskKind::kPositions ? s_qend[r] : qp;
     const int cp = am.kind == AnalyticalMaskKind::kPositions ? s_cpos[c] : (col0 + c);
     const bool vis =
+        (col0 + c < cells) &&
         AnalyticalMaskVisibleFromVals(am, row0 + r, col0 + c, qp, qe, cp, start_pos);
     finite |= static_cast<int>(vis);
     zero &= static_cast<int>(vis);
@@ -337,6 +347,7 @@ __global__ void __launch_bounds__(256)
       const int qe = am.kind == AnalyticalMaskKind::kPositions ? s_qend[r] : qp;
       const int cp = am.kind == AnalyticalMaskKind::kPositions ? s_cpos[c] : (col0 + c);
       const bool vis =
+          (col0 + c < cells) &&
           AnalyticalMaskVisibleFromVals(am, row0 + r, col0 + c, qp, qe, cp, start_pos);
       hole |= static_cast<int>(!vis);
     }
@@ -577,22 +588,32 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
     if constexpr (kMaskSmem) {
       if (p.mask == nullptr || klass(tile_n) != kMixed) return;
       constexpr int kChunks = kBlockN / 8;  // 16-byte copies a row
-      const half* src = mask + tile_n * kBlockN;
+      const int col0 = tile_n * kBlockN;
+      const half* src = mask + col0;
 #pragma unroll
       for (int i = tidx; i < kBlockM * kChunks; i += kNThreads) {
         const int r = i / kChunks;
         const int c = (i % kChunks) * 8;
         if (row0 + r < p.rows) {
-          const auto dst =
-              static_cast<unsigned>(__cvta_generic_to_shared(s_mask + r * kMaskStride + c));
-          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst),
-                       "l"(src + static_cast<std::int64_t>(row0 + r) * p.mask_row + c));
+          if (col0 + c + 8 <= p.cells) {
+            const auto dst =
+                static_cast<unsigned>(__cvta_generic_to_shared(s_mask + r * kMaskStride + c));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst),
+                         "l"(src + static_cast<std::int64_t>(row0 + r) * p.mask_row + c));
+          } else {
+            const half* row_src = src + static_cast<std::int64_t>(row0 + r) * p.mask_row + c;
+            half* row_dst = s_mask + r * kMaskStride + c;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              row_dst[j] = (col0 + c + j < p.cells) ? row_src[j] : __float2half(-INFINITY);
+            }
+          }
         }
       }
     }
   };
   const int tail_n = p.cells - n * kBlockN;
-  const bool partial_first = (!kMasked) && (tail_n < kBlockN);
+  const bool partial_first = (tail_n < kBlockN);
   const auto copy_first_k = [&] {
     if (partial_first) {
       FLASH_NAMESPACE::copy</*Is_even_MN=*/false, /*Is_even_K=*/true, /*Clear_OOB_MN=*/true>(
@@ -718,7 +739,14 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
       if constexpr (kMaskSmem) {
         return *reinterpret_cast<const half2*>(s_mask + r * kMaskStride + c);
       } else {
-        return *reinterpret_cast<const half2*>(tile + (row0 + r) * p.mask_row + c);
+        const int col = n * kBlockN + c;
+        if (col + 2 <= p.cells) {
+          return *reinterpret_cast<const half2*>(tile + (row0 + r) * p.mask_row + c);
+        }
+        const half* row_src = tile + (row0 + r) * p.mask_row + c;
+        const half lo = (col < p.cells) ? row_src[0] : __float2half(-INFINITY);
+        const half hi = (col + 1 < p.cells) ? row_src[1] : __float2half(-INFINITY);
+        return __halves2half2(lo, hi);
       }
     };
     [[maybe_unused]] half2 bias[kPrefetch ? decltype(size(acc_s))::value / 2 : 1];
@@ -765,8 +793,8 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
               b = bias_at(i);
             }
             const float2 m = __half22float2(b);
-            acc_s(i) += m.x * inv_scale;
-            acc_s(i + 1) += m.y * inv_scale;
+            acc_s(i) = (m.x == -INFINITY) ? -INFINITY : (acc_s(i) + m.x * inv_scale);
+            acc_s(i + 1) = (m.y == -INFINITY) ? -INFINITY : (acc_s(i + 1) + m.y * inv_scale);
           }
         } else {
           const int col0 = n * kBlockN;
@@ -774,7 +802,8 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
           for (int i = 0; i < size(acc_s); ++i) {
             const int row = row0 + get<0>(taccScS(i));
             const int col = col0 + get<1>(taccScS(i));
-            if (row < p.rows && !AnalyticalMaskVisibleInline(p.analytical_mask, row, col)) {
+            if (row < p.rows &&
+                (col >= p.cells || !AnalyticalMaskVisibleInline(p.analytical_mask, row, col))) {
               acc_s(i) = -INFINITY;
             }
           }
@@ -1095,7 +1124,7 @@ __global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_c
   const int tidx_m = tidx & 127;  // 0..127 within each 4-warp M-group
   const int m_block = gridDim.x - 1 - blockIdx.x;
   const int bidh = blockIdx.y;
-  const int n_blocks = p.cells / kBlockN;
+  const int n_blocks = (p.cells + kBlockN - 1) / kBlockN;
   const auto image = static_cast<std::int64_t>(blockIdx.z);
   const std::uint32_t* cls =
       kMasked && p.classes != nullptr
@@ -1236,8 +1265,15 @@ __global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_c
     cute::copy(smem_tiled_copy_Q, tSsQ, tSrQ_copy_view);
   }
   __syncthreads();
-  FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
-      gmem_tiled_copy_QKV, tKgK(_, _, _, n), tKsK, tKVcKV, tKVpKV);
+  const int tail_n = p.cells - n * kBlockN;
+  const bool partial_first = (tail_n < kBlockN);
+  if (partial_first) {
+    FLASH_NAMESPACE::copy</*Is_even_MN=*/false, /*Is_even_K=*/true, /*Clear_OOB_MN=*/true>(
+        gmem_tiled_copy_QKV, tKgK(_, _, _, n), tKsK, tKVcKV, tKVpKV, tail_n);
+  } else {
+    FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
+        gmem_tiled_copy_QKV, tKgK(_, _, _, n), tKsK, tKVcKV, tKVpKV);
+  }
   cute::cp_async_fence();
 
   FLASH_NAMESPACE::Softmax<2 * size<1>(acc_o)> softmax;
@@ -1255,8 +1291,13 @@ __global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_c
     FLASH_NAMESPACE::cp_async_wait<0>();
     __syncthreads();
     // Overlap sV(n) cp.async with QK^T(n) + Split-K reduction + masking.
-    FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
-        gmem_tiled_copy_QKV, tVgV(_, _, _, n), tVsV, tKVcKV, tKVpKV);
+    if (kEdge && partial_first && first) {
+      FLASH_NAMESPACE::copy</*Is_even_MN=*/false, /*Is_even_K=*/true, /*Clear_OOB_MN=*/true>(
+          gmem_tiled_copy_QKV, tVgV(_, _, _, n), tVsV, tKVcKV, tKVpKV, tail_n);
+    } else {
+      FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
+          gmem_tiled_copy_QKV, tVgV(_, _, _, n), tVsV, tKVcKV, tKVpKV);
+    }
     cute::cp_async_fence();
 
     int next = n - 1;
@@ -1268,14 +1309,22 @@ __global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_c
     half2 bias[decltype(size(acc_s))::value / 2];
     if constexpr (kEdge) {
       if (mixed && p.mask != nullptr) {
-        const half* tile = mask + n * kBlockN;
+        const int col0 = n * kBlockN;
+        const half* tile = mask + col0;
 #pragma unroll
         for (int i = 0; i < size(acc_s); i += 2) {
           const int r = get<0>(taccScS(i));
           const int c = get<1>(taccScS(i));
-          bias[i / 2] = row0 + r < p.rows
-                            ? *reinterpret_cast<const half2*>(tile + (row0 + r) * p.mask_row + c)
-                            : __float2half2_rn(0.0f);
+          if (row0 + r >= p.rows) {
+            bias[i / 2] = __float2half2_rn(0.0f);
+          } else if (col0 + c + 2 <= p.cells) {
+            bias[i / 2] = *reinterpret_cast<const half2*>(tile + (row0 + r) * p.mask_row + c);
+          } else {
+            const half* row_src = tile + (row0 + r) * p.mask_row + c;
+            const half lo = (col0 + c < p.cells) ? row_src[0] : __float2half(-INFINITY);
+            const half hi = (col0 + c + 1 < p.cells) ? row_src[1] : __float2half(-INFINITY);
+            bias[i / 2] = __halves2half2(lo, hi);
+          }
         }
       }
     }
@@ -1309,6 +1358,14 @@ __global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_c
     if (has_softcap) {
       FLASH_NAMESPACE::apply_softcap(acc_s, softcap_inv);
     }
+    if constexpr (kEdge && !kMasked) {
+      if (partial_first && first) {
+#pragma unroll
+        for (int i = 0; i < size(acc_s); ++i) {
+          if (get<1>(taccScS(i)) >= tail_n) acc_s(i) = -INFINITY;
+        }
+      }
+    }
     if (band) {
       Tensor scores =
           make_tensor(acc_s.data(), FLASH_NAMESPACE::convert_layout_acc_rowcol(acc_s.layout()));
@@ -1323,8 +1380,8 @@ __global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_c
 #pragma unroll
           for (int i = 0; i < size(acc_s); i += 2) {
             const float2 m = __half22float2(bias[i / 2]);
-            acc_s(i) += m.x * inv_scale;
-            acc_s(i + 1) += m.y * inv_scale;
+            acc_s(i) = (m.x == -INFINITY) ? -INFINITY : (acc_s(i) + m.x * inv_scale);
+            acc_s(i + 1) = (m.y == -INFINITY) ? -INFINITY : (acc_s(i + 1) + m.y * inv_scale);
           }
         } else {
           const int col0 = n * kBlockN;
@@ -1332,7 +1389,8 @@ __global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_c
           for (int i = 0; i < size(acc_s); ++i) {
             const int row = row0 + get<0>(taccScS(i));
             const int col = col0 + get<1>(taccScS(i));
-            if (row < p.rows && !AnalyticalMaskVisibleInline(p.analytical_mask, row, col)) {
+            if (row < p.rows &&
+                (col >= p.cells || !AnalyticalMaskVisibleInline(p.analytical_mask, row, col))) {
               acc_s(i) = -INFINITY;
             }
           }
@@ -1420,17 +1478,17 @@ bool RaiseSplitD512() {
 void QueueSplitD512(const Args& args, cudaStream_t stream) {
   const int m_blocks = (args.rows + SplitD512Traits::kBlockM - 1) / SplitD512Traits::kBlockM;
   if (args.classes != nullptr && !args.classes_ready) {
-    const int n_blocks = args.cells / SplitD512Traits::kBlockN;
+    const int n_blocks = (args.cells + SplitD512Traits::kBlockN - 1) / SplitD512Traits::kBlockN;
     if (args.analytical_mask.kind != AnalyticalMaskKind::kNone) {
       ClassifyMaskFromPositions<SplitD512Traits::kBlockM, SplitD512Traits::kBlockN>
           <<<dim3(static_cast<unsigned>(n_blocks), static_cast<unsigned>(m_blocks), 1U), 256, 0,
-             stream>>>(args.analytical_mask, args.rows, n_blocks, args.classes);
+             stream>>>(args.analytical_mask, args.rows, args.cells, n_blocks, args.classes);
     } else {
       ClassifyTiles<SplitD512Traits::kBlockM, SplitD512Traits::kBlockN>
           <<<dim3(static_cast<unsigned>(n_blocks), static_cast<unsigned>(m_blocks),
                   static_cast<unsigned>(args.mask_image != 0 ? args.images : 1)),
              256, 0, stream>>>(static_cast<const half*>(args.mask), args.mask_row, args.mask_image,
-                               args.rows, n_blocks, args.classes);
+                               args.rows, args.cells, n_blocks, args.classes);
     }
   }
   const dim3 grid(static_cast<unsigned>(m_blocks), static_cast<unsigned>(args.heads),
@@ -1487,17 +1545,17 @@ template <typename KT, bool kBiased = false>
 void Queue(const Args& args, cudaStream_t stream) {
   const int m_blocks = (args.rows + KT::kBlockM - 1) / KT::kBlockM;
   if (args.classes != nullptr && !args.classes_ready) {
-    const int n_blocks = args.cells / KT::kBlockN;
+    const int n_blocks = (args.cells + KT::kBlockN - 1) / KT::kBlockN;
     if (args.analytical_mask.kind != AnalyticalMaskKind::kNone) {
       ClassifyMaskFromPositions<KT::kBlockM, KT::kBlockN>
           <<<dim3(static_cast<unsigned>(n_blocks), static_cast<unsigned>(m_blocks), 1U), 256, 0,
-             stream>>>(args.analytical_mask, args.rows, n_blocks, args.classes);
+             stream>>>(args.analytical_mask, args.rows, args.cells, n_blocks, args.classes);
     } else {
       ClassifyTiles<KT::kBlockM, KT::kBlockN>
           <<<dim3(static_cast<unsigned>(n_blocks), static_cast<unsigned>(m_blocks),
                   static_cast<unsigned>(args.mask_image != 0 ? args.images : 1)),
              256, 0, stream>>>(static_cast<const half*>(args.mask), args.mask_row, args.mask_image,
-                               args.rows, n_blocks, args.classes);
+                               args.rows, args.cells, n_blocks, args.classes);
     }
   }
   const dim3 grid(static_cast<unsigned>(m_blocks), static_cast<unsigned>(args.heads),
@@ -1597,8 +1655,8 @@ Tile TileFor(int d, int cc, int sms, int rows, int heads, bool masked) {
 std::size_t TileClassBytes(const Tile& tile, int rows, int cells, int images) {
   if (tile.block_m == 0) return 0;
   return static_cast<std::size_t>((rows + tile.block_m - 1) / tile.block_m) *
-         static_cast<std::size_t>(cells / tile.block_n) * static_cast<std::size_t>(images) *
-         sizeof(std::uint32_t);
+         static_cast<std::size_t>((cells + tile.block_n - 1) / tile.block_n) *
+         static_cast<std::size_t>(images) * sizeof(std::uint32_t);
 }
 
 bool Prepare(int d, int cc) {

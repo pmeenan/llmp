@@ -54,6 +54,23 @@ void Server::ReleaseSpeechInflightLocked() {
   }
 }
 
+void Server::AdjustSystemOneInflight(int delta) {
+  const std::scoped_lock lock(mutex_);
+  if (delta > 0) {
+    systemone_inflight_ += static_cast<std::size_t>(delta);
+  } else if (delta < 0) {
+    const auto dec = static_cast<std::size_t>(-delta);
+    systemone_inflight_ = systemone_inflight_ > dec ? systemone_inflight_ - dec : 0;
+  }
+  drained_.notify_all();
+}
+
+void Server::ReleaseSystemOneInflightLocked() {
+  if (systemone_inflight_ > 0) {
+    --systemone_inflight_;
+  }
+}
+
 void Server::AdjustCoopInflight(int delta) {
   const std::scoped_lock lock(mutex_);
   if (delta > 0) {
@@ -215,24 +232,45 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     // request's model join it, up to what the backend joins in one batch.
     // A decision is single-shot (one prefill and the head), so the batch
     // needs no cohort: it runs once and every member is answered.
+    // When concurrent /v1/systemone requests are still reading their HTTP
+    // head/body or parsing off-thread, wait up to systemone_coalesce_window
+    // for them to land in queue_ so they coalesce into one DecideBatch.
+    // When no other systemone request or HTTP head is in flight, this does
+    // not wait (zero C1 penalty).
     std::deque<Pending> peers;
     const auto capacity = backend_.DecisionBatchCapacity(pending.systemone->model);
     std::vector<std::optional<std::string>> peer_recovered;
     {
-      const std::scoped_lock lock(mutex_);
-      for (auto at = queue_.begin(); at != queue_.end() && 1 + peers.size() < capacity;) {
-        if (at->systemone && at->systemone->model == pending.systemone->model &&
-            !at->channel->gone) {
-          at->channel->queued = false;
-          running_.push_back(at->channel);
-          // Each peer taken up now: its own start (its deadline and its
-          // logged time) and its starting beat, as the first member's.
-          at->started = Clock::now();
-          peer_recovered.push_back(BeatLocked(Phase::kStarting, 0));
-          peers.push_back(std::move(*at));
-          at = queue_.erase(at);
-        } else {
-          ++at;
+      std::unique_lock lock(mutex_);
+      const auto collect_peers = [&] {
+        for (auto at = queue_.begin(); at != queue_.end() && 1 + peers.size() < capacity;) {
+          if (at->systemone && at->systemone->model == pending.systemone->model &&
+              !at->channel->gone) {
+            at->channel->queued = false;
+            running_.push_back(at->channel);
+            // Each peer taken up now: its own start (its deadline and its
+            // logged time) and its starting beat, as the first member's.
+            at->started = Clock::now();
+            peer_recovered.push_back(BeatLocked(Phase::kStarting, 0));
+            peers.push_back(std::move(*at));
+            at = queue_.erase(at);
+          } else {
+            ++at;
+          }
+        }
+      };
+      collect_peers();
+      if (capacity > 1 && 1 + peers.size() < capacity &&
+          options_.systemone_coalesce_window > std::chrono::milliseconds::zero() &&
+          (systemone_inflight_ > 0 || reading_head_ > 0)) {
+        const auto deadline = Clock::now() + options_.systemone_coalesce_window;
+        while (!stopping_ && !pending.channel->gone && 1 + peers.size() < capacity &&
+               (systemone_inflight_ > 0 || reading_head_ > 0)) {
+          if (Clock::now() >= deadline) {
+            break;
+          }
+          drained_.wait_until(lock, deadline);
+          collect_peers();
         }
       }
     }

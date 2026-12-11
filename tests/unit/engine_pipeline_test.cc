@@ -746,6 +746,37 @@ TEST_F(EnginePipelineTest, OneModelToTheNodeBothHalvesWeightsClosuresReclaimAndF
   ASSERT_TRUE(node_->EndRequest(0));
 }
 
+TEST_F(EnginePipelineTest, SingleTypedStageRetainsGeometriesWhenBatchCapacityExceedsOne) {
+  ASSERT_NO_FATAL_FAILURE(StartPipeline(sp::PipelineEdgeKind::kTokens, {}));
+  ASSERT_GT(pipeline_->batch_capacity(), 1U);
+
+  std::vector<rt::PipelineInput> one(1);
+  one[0].tokens = Prompt(12, 2);
+  one[0].max_tokens = 3;
+
+  std::vector<rt::PipelineInput> two(2);
+  two[0].tokens = Prompt(12, 2);
+  two[0].max_tokens = 3;
+  two[1].tokens = Prompt(12, 4);
+  two[1].max_tokens = 3;
+
+  const auto built0 = typed_trace_->built;
+  ASSERT_TRUE(pipeline_->Run(one));
+  const auto built1 = typed_trace_->built;
+  EXPECT_GT(built1, built0);
+
+  ASSERT_TRUE(pipeline_->Run(two));
+  const auto built2 = typed_trace_->built;
+  EXPECT_GT(built2, built1);
+
+  // Switching back and forth between batch-1 and batch-2 geometries must reuse
+  // the retained plans instead of wiping and rebuilding on every transition.
+  ASSERT_TRUE(pipeline_->Run(one));
+  EXPECT_EQ(typed_trace_->built, built2);
+  ASSERT_TRUE(pipeline_->Run(two));
+  EXPECT_EQ(typed_trace_->built, built2);
+}
+
 TEST(EnginePipelineTypedTest, MultiPartQuantizedWeightsResolveAllParts) {
   // Typed encoder stage with an EXL3 Trellis projection weight (kCodes +
   // kInputSigns + kOutputSigns + kCodebookMarker): BindPipelineTyped must

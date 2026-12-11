@@ -148,15 +148,21 @@ const execution::OperandFormat* Operand(const execution::CapabilityQuery& q, std
   return at == q.operands.end() ? nullptr : &*at;
 }
 // Preference only: ordinary capability checks still decide admission.
-// Keep F32 vector activations for 1..4 rows of Q8_0 products on sm_80+ (past
-// 4 rows, tensor-core ggml.mul_mat.mmq is 2.98x faster than 4-row-tiled
-// VectorKernel<Q8_0Blocks>; Phase::kScore 5..8-row likelihood scoring uses
-// explicitly sealed kBlock32I16F32 via AcceptsI16). Row-invariant plans
-// (D-092 exact verify) keep it through 16 rows.
+// Keep F32 vector activations for 1..4 rows of Q8_0 products on INT8-MMA GPUs
+// with >= 16 MiB L2 (past 4 rows, tensor-core ggml.mul_mat.mmq is 2.98x faster
+// than 4-row-tiled VectorKernel<Q8_0Blocks>; Phase::kScore 5..8-row likelihood
+// scoring uses explicitly sealed kBlock32I16F32 via AcceptsI16). On small-L2
+// GPUs (< 16 MiB), streaming 2..4 uncompressed F32 activation rows thrashes L2,
+// so hand non-row-invariant rows >= 2 off to quantized-Q8_1 INT8 __dp4a
+// (VecQ/VecQGlu). Row-invariant plans (D-092 exact verify) keep it through 16
+// rows.
 std::uint16_t Q8VectorPriority(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
-  return q.arch >= 80 && (q.rows <= 4 || q.row_invariant) && w && x && w->ne[2] == 1 &&
+  constexpr std::uint64_t kSmallL2ThresholdBytes = 16ULL << 20;
+  const bool small_l2 = q.l2_cache_bytes > 0U && q.l2_cache_bytes < kSmallL2ThresholdBytes;
+  const bool row_ok = q.row_invariant || (small_l2 ? q.rows <= 1 : q.rows <= 4);
+  return (q.features & execution::kInt8Mma) != 0U && row_ok && w && x && w->ne[2] == 1 &&
                  w->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1
              ? 16
              : 3;

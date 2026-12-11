@@ -1218,7 +1218,7 @@ Status EnginePipeline::SetupOnce() {
   typed_ = std::move(*owner);
   typed_->SetPlanReportSink(plan_report_sink_);
   typed->log = log_;
-  if (stages_.typed.size() > 1)
+  if (stages_.typed.size() > 1 || batch_capacity() > 1)
     typed->retained_geometries = engine::StagedExecutionParts::kRetainAllGeometries;
   return typed_->Setup(static_cast<engine::StagedExecutionParts&&>(*typed));
 }
