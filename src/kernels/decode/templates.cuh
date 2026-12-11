@@ -916,7 +916,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
 // segments' weights are loaded before any is summed (VectorOutsOf picks it).
 template <class D, int Cols, int Outs, int Depth, int Warps = kVectorWarps>
 __global__ void __launch_bounds__(
-    Warps * 32, (Cols >= 16) ? 2 : (Warps == 4 ? 4 : (Warps == 2 ? 6 : 2)))
+    Warps * 32, (Cols >= 16) ? 4 : (Warps == 4 ? 4 : (Warps == 2 ? 6 : 2)))
     VectorOutsKernel(const Args a) {
   static_assert(Outs >= 1 && Cols > 1 && Depth >= 1);
   static_assert(Warps == 2 || Warps == 4 || Warps == kVectorWarps);
@@ -2972,7 +2972,7 @@ constexpr VectorOutsForm VectorOutsOf(int cols, bool long_k) {
     if (cols == 4) return long_k ? VectorOutsForm{2, 2} : VectorOutsForm{4, 1};
   } else if constexpr (std::is_same_v<D, Fp8ScaledSplit>) {
     if (cols == 2) return {2, 1};
-    if (cols == 4 || cols == 8 || cols == 16) return {4, 1};
+    if (cols == 4 || cols == 8) return {4, 1};
   } else if constexpr (std::is_same_v<D, Mxfp8Split> || std::is_same_v<D, Mxfp8Atoms>) {
     if (cols == 2 || cols == 4) {
       return {4, 1};
@@ -3260,8 +3260,7 @@ Status LaunchVectorColumns(const Args& a, Stream stream) {
     if (auto staged = LaunchAtomsVector<D, Cols>(a, stream)) return *staged;
   }
   if constexpr ((!Schedule::kProgrammatic || std::is_same_v<D, Q8_0Blocks>) &&
-                (Cols == 2 || Cols == 4 ||
-                 (std::is_same_v<D, Fp8ScaledSplit> && (Cols == 8 || Cols == 16)))) {
+                (Cols == 2 || Cols == 4 || (std::is_same_v<D, Fp8ScaledSplit> && Cols == 8))) {
     constexpr VectorOutsForm kShort = VectorOutsOf<D>(Cols, false);
     constexpr VectorOutsForm kLong = VectorOutsOf<D>(Cols, true);
     constexpr std::uint32_t kMinBlocks =

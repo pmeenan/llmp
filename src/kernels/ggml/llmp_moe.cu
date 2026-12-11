@@ -793,7 +793,8 @@ __global__ void __launch_bounds__(256)
 // ------------------------------------------------------------------ decode
 
 constexpr int kMatched = 8;
-constexpr int kMaxGemvSlots = 1024;  // CheckMoeGemv: used <= 64, t <= 16
+constexpr int kMaxGemvSlots = kMoeGemvMaxSlots;  // CheckMoeGemv: t * used <= kMoeGemvMaxSlots
+static_assert(kMaxGemvSlots > 0 && (kMaxGemvSlots % 32) == 0);
 constexpr int kGemvVec4MinBlocks = 112;
 
 struct MoeExpertGroup {

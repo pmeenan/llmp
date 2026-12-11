@@ -680,6 +680,15 @@ constexpr std::array<Rule, 8> kGatedDeltaRules = {
      {.operand = 5, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense},
      {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 8> kSsmScanRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense},
+     {.operand = 4, .encodings = kF32, .layouts = kDense},
+     {.operand = 5, .encodings = kF32F16Q16_0, .layouts = kDenseOrGgml},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 4> kSsmGateNormRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -5135,7 +5144,7 @@ bool AcceptsGatedDeltaChunked(const ex::CapabilityQuery& q) {
          Operand(q, 2)->ne[2] >= static_cast<std::uint64_t>(kGatedDeltaNetChunkedTokens);
 }
 
-bool AcceptsScanOperands(const ex::CapabilityQuery& q) {
+bool AcceptsScanOperands(const ex::CapabilityQuery& q, bool allow_packed_state = false) {
   if (!Built(q)) return false;
   const auto* q_op = Operand(q, 0);
   const auto* k_op = Operand(q, 1);
@@ -5149,10 +5158,17 @@ bool AcceptsScanOperands(const ex::CapabilityQuery& q) {
       Has(q, kOut + 2)) {
     return false;
   }
-  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
+  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, out0, out1}) {
     if (op->encoding != Encoding::kF32 || op->layout != Layout::kDense) return false;
   }
+  const bool state_q16 = allow_packed_state && s_op->encoding == Encoding::kQ16_0 &&
+                         s_op->layout == Layout::kGgmlBlocks;
+  const bool state_f16 =
+      allow_packed_state && s_op->encoding == Encoding::kF16 && s_op->layout == Layout::kDense;
+  const bool state_f32 = s_op->encoding == Encoding::kF32 && s_op->layout == Layout::kDense;
+  if (!state_f32 && !state_f16 && !state_q16) return false;
   const std::uint64_t sk = q_op->ne[0];
+  if (state_q16 && sk != 128U) return false;
   const std::uint64_t sv = v_op->ne[0];
   const std::uint64_t hk = q_op->ne[1];
   const std::uint64_t tokens = q_op->ne[2];
@@ -5203,7 +5219,19 @@ bool AcceptsScanOperands(const ex::CapabilityQuery& q) {
       return false;
     }
   }
-  for (const auto* op : {s_op, out0, out1}) {
+  if (s_op->memory) {
+    if (state_q16) {
+      if (!PackedQ16_0(s_op)) return false;
+    } else {
+      const std::uint64_t s_el = state_f16 ? 2 : 4;
+      const auto& m = *s_op->memory;
+      if (!PackedOf(s_op, s_el) || m.view_offset % s_el != 0 ||
+          (m.root_alignment != 0 && m.root_alignment % s_el != 0)) {
+        return false;
+      }
+    }
+  }
+  for (const auto* op : {out0, out1}) {
     if (!op->memory) continue;
     const auto& m = *op->memory;
     if (!PackedOf(op, 4) || m.view_offset % 4 != 0 ||
@@ -5211,7 +5239,7 @@ bool AcceptsScanOperands(const ex::CapabilityQuery& q) {
       return false;
     }
   }
-  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
+  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, out0, out1}) {
     if (!op || !op->memory) continue;
     const auto& m = *op->memory;
     std::uint64_t extent = 4;
@@ -5232,7 +5260,7 @@ bool AcceptsScanOperands(const ex::CapabilityQuery& q) {
 
 bool AcceptsGatedDeltaRect(const ex::CapabilityQuery& q) { return AcceptsScanOperands(q); }
 
-bool AcceptsSsmScan(const ex::CapabilityQuery& q) { return AcceptsScanOperands(q); }
+bool AcceptsSsmScan(const ex::CapabilityQuery& q) { return AcceptsScanOperands(q, true); }
 
 bool AcceptsSsmGateNorm(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
@@ -5807,20 +5835,18 @@ bool AcceptsMoeExperts(const ex::CapabilityQuery& q) {
   const auto* down = Operand(q, 1);
   if (gate_up == nullptr || down == nullptr) return false;
   if (p->ungated_relu2) {
-    // Decode runs W4A16 MoeGemvRelu2 + MoeGemv + MoeCombine (no FP4 activation
-    // quantization): up to kMoeGemvTokens always, and up to kMoeGemvWaveTokens
-    // for split-scale layouts or sparse waves (slots * 2 <= experts); denser
-    // scale-atoms waves above kMoeGemvTokens run W4A4 grouped MMA when
-    // declared_fp4_inputs is set.
+    // Decode/verify runs W4A16 MoeGemvRelu2 + MoeGemv + MoeCombine (no FP4
+    // activation quantization) whenever MoeGemvEligible holds (always <= 8
+    // tokens, <= 16 for split-scale layouts, or <= 64 when avg_m <= 4.0 and
+    // slots <= kMoeGemvMaxSlots); denser scale-atoms waves run W4A4 grouped MMA
+    // when declared_fp4_inputs is set.
     const bool split_scales =
         gate_up->layout == Layout::kSplit || down->layout == Layout::kSplit;
     const auto* x = Operand(q, 2);
     const auto* ids = Operand(q, 3);
-    const bool sparse_wave = x != nullptr && ids != nullptr && gate_up->ne[2] > 0 &&
-                             (x->ne[1] * ids->ne[0] * 2U) <= gate_up->ne[2];
-    const auto gemv_limit = static_cast<std::uint64_t>(
-        (split_scales || sparse_wave) ? kMoeGemvWaveTokens : kMoeGemvTokens);
-    if (x != nullptr && x->ne[1] > 0 && x->ne[1] <= gemv_limit) {
+    if (x != nullptr && ids != nullptr &&
+        MoeGemvEligible(static_cast<std::int64_t>(x->ne[1]), static_cast<std::int64_t>(ids->ne[0]),
+                        static_cast<std::int64_t>(gate_up->ne[2]), split_scales)) {
       return true;
     }
     if (gate_up->layout != Layout::kScaleAtoms || down->layout != Layout::kScaleAtoms) return false;
@@ -8191,7 +8217,7 @@ const std::array kEntries = {
     Entry{
         kGdnRectName, Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDeltaRect, false),
         "; selectable for the build's SASS architectures: rectangular state, heads within bounds"},
-    Entry{kSsmScanName, Cap(F(FusedKind::kSsmScan), kGatedDeltaRules, &AcceptsSsmScan, false),
+    Entry{kSsmScanName, Cap(F(FusedKind::kSsmScan), kSsmScanRules, &AcceptsSsmScan, false),
           "; selectable for the build's SASS architectures: Mamba2 SSD recurrence over [sk, sv] "
           "state"},
     Entry{kSsmGateNormName,

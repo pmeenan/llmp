@@ -947,6 +947,9 @@ bool AcceptsVector(const execution::CapabilityQuery& q) {
   // kernels (each row the one-row step's arithmetic).
   if (!q.row_invariant && w != nullptr && Nvfp4DeclaredGemmTakes(q, *w)) return false;
   if (!q.row_invariant && w != nullptr && Fp8DeclaredGemmTakes(q, *w)) return false;
+  if (!q.row_invariant && w != nullptr && w->encoding == Encoding::kFp8Scaled && q.rows > 8) {
+    return false;
+  }
   if (!q.row_invariant && w != nullptr && w->encoding == Encoding::kQ8_0 && q.rows > 4) {
     return false;
   }

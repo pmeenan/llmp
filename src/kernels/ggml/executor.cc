@@ -344,6 +344,16 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {kNvfp4GemmName, &First<&PlanNvfp4Gemm>},
     {kQsaTopKName, &FirstNoLaunch<&PlanQsaTopK>},
     {kQsaAttnName, &FirstNoLaunch<&PlanQsaAttn>},
+    {kGemmBf16Name, &First<&PlanGemmBf16>},
+    {kGemvBf16InvariantName, &First<&PlanGemmBf16>},
+    {kGemmBf16LtName, &First<&PlanGemmBf16>},
+    {kGemvBf16HcLoName,
+     [](const LaunchContext& launch, const PlanStep& step) -> Planned {
+       if (step.nodes.size() != 2) {
+         return Rejected("a GemvBf16/hc_lo pair without its two nodes");
+       }
+       return PlanGemvBf16HcLo(launch, step.nodes[0], step.nodes[1]);
+     }},
     {kGemmBf16QuantName, &FirstNoLaunch<&PlanGemmBf16Quant>},
     {kGemmBf16QuantHcFoldName, &FirstNoLaunch<&PlanGemmBf16QuantHcFold>},
     {kHcCorridorTiledName,

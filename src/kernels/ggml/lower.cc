@@ -11066,9 +11066,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         }
         const bool up_split = desc(0).format.layout == format::Layout::kSplit;
         const bool down_split = desc(1).format.layout == format::Layout::kSplit;
-        const bool use_gemv =
-            nt <= kMoeGemvTokens ||
-            (nt <= kMoeGemvWaveTokens && (up_split || down_split || (nt * used * 2 <= e)));
+        const bool use_gemv = MoeGemvEligible(nt, used, e, up_split || down_split);
         if (use_gemv) {
           const bool prequant = nt >= 2 && f >= 32 && (f % 16) == 0;
           ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
@@ -11098,8 +11096,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         const float up_cap = p.glu.kind == ir::GluKind::kSwiGluSoftcap ? p.glu.up_limit : 0.0f;
         const MoeGluKind glu_kind =
             p.glu.kind == ir::GluKind::kGeGluTanh ? MoeGluKind::kGeGluTanh : MoeGluKind::kSwiGlu;
-        const bool use_gemv =
-            nt <= kMoeGemvTokens || (nt <= kMoeGemvWaveTokens && (nt * used * 2 <= e));
+        const bool use_gemv = MoeGemvEligible(nt, used, e, /*split_scales=*/false);
         if (use_gemv) {
           const bool prequant = nt >= 2 && f >= 32 && (f % 16) == 0;
           ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
@@ -12988,9 +12985,7 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
     const bool split_scales = p.ungated_relu2 &&
                               (graph.tensor(n.src[0]).format.layout == format::Layout::kSplit ||
                                graph.tensor(n.src[1]).format.layout == format::Layout::kSplit);
-    const bool use_gemv =
-        nt <= kMoeGemvTokens ||
-        (nt <= kMoeGemvWaveTokens && (split_scales || (nt * used * 2 <= e)));
+    const bool use_gemv = MoeGemvEligible(nt, used, e, split_scales);
     if (use_gemv) {
       ggml_tensor* x3 = ggml_reshape_3d(c, x, width, 1, nt);
       ggml_tensor* act = p.ungated_relu2 ? MoeGemvRelu2(c, experts, experts, x3, ids, f, scale)

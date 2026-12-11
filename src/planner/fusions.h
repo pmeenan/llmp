@@ -66,6 +66,7 @@ std::optional<Match> DualGateProjTanhMixMatch(const MatchContext& c, ir::NodeId 
 std::optional<Match> ShortConvAddMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> SsmChunkMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> SsmOwnersMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> SsmScanStateMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> OwnerBiasedAttentionMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> InterleavedNormRopeMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> MeanPoolNormRopeStoreMatch(const MatchContext& c, ir::NodeId anchor);

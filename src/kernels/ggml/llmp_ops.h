@@ -79,6 +79,7 @@
 #ifndef LLMP_KERNELS_GGML_LLMP_OPS_H_
 #define LLMP_KERNELS_GGML_LLMP_OPS_H_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -689,6 +690,34 @@ bool UsesGemvBf16Vector(const ggml_tensor* node);
 // Actual vector schedule resource bounds, shared by capability and binding.
 bool GemvBf16VectorExtents(std::uint64_t k, std::uint64_t columns);
 std::expected<void, KernelFailure> CheckGemvBf16Vector(const ggml_tensor* node);
+
+// Split-K factor for GemvBf16SplitKPartKernel (1 when split-K is not used).
+inline constexpr int GemvBf16SplitK(int n, int k, int sms) {
+  const int vectors = k / 8;
+  if (vectors <= 32 * 12 || sms <= 0 || n <= 0 || n >= sms || vectors < 256) {
+    return 1;
+  }
+  return std::min(16, std::min(std::max(1, sms / n), std::max(1, vectors / 64)));
+}
+
+// Column template bucket chosen by LaunchGemvBf16As for `t` columns.
+inline constexpr int GemvBf16ColsBucket(int t) {
+  if (t <= 1) return 1;
+  if (t == 2) return 2;
+  if (t <= 4) return 4;
+  return 8;
+}
+
+// 256-byte-aligned pool scratch bytes required by LaunchGemvBf16Cols's
+// split-K partial buffer (0 when split-K is not used).
+inline constexpr std::uint64_t GemvBf16SplitKScratchBytes(int n, int k, int t, int sms) {
+  const int split_k = GemvBf16SplitK(n, k, sms);
+  if (split_k <= 1) return 0;
+  const std::uint64_t cols = static_cast<std::uint64_t>(GemvBf16ColsBucket(t));
+  const std::uint64_t raw_bytes =
+      static_cast<std::uint64_t>(n) * static_cast<std::uint64_t>(split_k) * cols * sizeof(float);
+  return (raw_bytes + 255ULL) & ~std::uint64_t{255};
+}
 
 // The host checks: operands bound, typed and shaped as above, packed where
 // the kernels read them with vector loads (codes and x rows 16-byte
@@ -1533,6 +1562,23 @@ bool IsMoeGemvPreQuantIn(const ggml_tensor* node);
 // grouped GEMM), and the most the kernel takes: a wave's shared products.
 inline constexpr std::int64_t kMoeGemvTokens = 8;
 inline constexpr std::int64_t kMoeGemvWaveTokens = 16;
+inline constexpr std::int64_t kMoeGemvSparseMaxTokens = 64;
+inline constexpr std::int64_t kMoeGemvMaxSlots = 1024;
+
+// Whether NVFP4 MoE stays on expert-major GemvExperts rather than crossing into
+// grouped MMA: always up to kMoeGemvTokens, up to kMoeGemvWaveTokens for
+// split-scale layouts, and up to kMoeGemvSparseMaxTokens whenever average
+// tokens per expert avg_m = (tokens * used) / experts <= 4.0 and total slots
+// fit within QuantizeMoeGemvInputsKernel's kMoeGemvMaxSlots table.
+constexpr bool MoeGemvEligible(std::int64_t tokens, std::int64_t used, std::int64_t experts,
+                               bool split_scales) noexcept {
+  if (tokens <= 0 || used <= 0 || used > 64 || tokens * used > kMoeGemvMaxSlots) {
+    return false;
+  }
+  if (tokens <= kMoeGemvTokens) return true;
+  if (split_scales && tokens <= kMoeGemvWaveTokens) return true;
+  return tokens <= kMoeGemvSparseMaxTokens && experts > 0 && (tokens * used) <= (4 * experts);
+}
 
 std::expected<void, KernelFailure> CheckMoeRoute(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMoeQuantize(const ggml_tensor* node);
@@ -1580,6 +1626,8 @@ std::expected<void, KernelFailure> RunHcCorridorTiledEx(LaunchContext& launch,
                                                         bool bf16_in, bool bf16_out);
 std::expected<void, KernelFailure> RunHcCorridorElided(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunBf16(LaunchContext& launch, ggml_tensor* node);
+std::expected<std::uint64_t, KernelFailure> PlanGemmBf16(const LaunchContext& launch,
+                                                         const ggml_tensor* node);
 std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGemmBf16Quant(LaunchContext& launch, ggml_tensor* node);
 std::optional<std::expected<void, KernelFailure>> TryRunBf16CompactMma(LaunchContext& launch,
@@ -1859,6 +1907,9 @@ std::expected<void, KernelFailure> CheckGemmBf16QuantHcFold(const ggml_tensor* n
 std::expected<std::uint64_t, KernelFailure> PlanGemmBf16QuantHcFold(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckGemvBf16HcLo(const ggml_tensor* mm,
                                                      const ggml_tensor* hc_lo);
+std::expected<std::uint64_t, KernelFailure> PlanGemvBf16HcLo(const LaunchContext& launch,
+                                                             const ggml_tensor* mm,
+                                                             const ggml_tensor* hc_lo);
 std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcPrepEx(LaunchContext& launch, ggml_tensor* node,
                                                bool bf16_in, bool bf16_out);

@@ -957,6 +957,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     bool history_paused = false;              // adaptive_history paused at gamma=0
     bool history_used = false;                // this unit's proposals came from history_propose
     bool history_padded = false;              // verify rows padded to 16 (slice judge_limit)
+    bool slot_padded = false;                 // verify rows padded to wave_fill_width
+    bool verify_width_managed = false;        // governed by VerifyWidthSelector this wave
     execution::ProposalSource history_source = execution::ProposalSource::kHistoryCopy;
     std::uint32_t drafted_count = 0;          // neural-drafted proposals before chained tail
     std::uint32_t chained_count = 0;          // bonus history tokens appended post-drafter
@@ -1588,8 +1590,22 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       max_allowed = std::max(max_allowed, u.depth[0]);
     }
     if (!verify_width_units.empty()) {
+      if (mode_.drafters[0].shape == DrafterSpec::Shape::kBlock &&
+          mode_.drafters[0].max_depth > 4U && live_units >= 4U) {
+        // Cap multi-slot block-drafter verify width at C >= 4 to match
+        // multi_slot_setup_verify_rows so a 64-row (4x16) full-block probe
+        // never triggers a MoE GEMM cliff or poisons AdaptiveWaveMode.
+        const std::uint32_t cap =
+            multi_slot_setup_verify_rows > 1U
+                ? std::min<std::uint32_t>(4U, multi_slot_setup_verify_rows - 1U)
+                : 4U;
+        max_allowed = std::min(max_allowed, cap);
+      }
       verify_width_sel =
           verify_width_.Choose(verify_width_profiles, verify_width_max_past, max_allowed);
+      for (const std::size_t i : verify_width_units) {
+        units[i].verify_width_managed = true;
+      }
       if (verify_width_sel->width == 0U) {
         for (const std::size_t i : verify_width_units) {
           units[i].depth[0] = 0U;
@@ -2308,11 +2324,12 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       std::ranges::any_of(units, [](const Unit& u) {
         return u.live && (u.history_used || u.chained_count > 0U);
       });
-  // Precompute the wave's fill width for drafterless multi-slot greedy waves
-  // so slots pad to the wave's actual max row count (next power of two, clamped
-  // to mode_.verify_rows()) rather than unconditionally padding to 16 rows.
+  // Precompute the wave's uniform power-of-two fill width for multi-slot greedy
+  // waves (drafterless or hybrid history at C >= 3) so slots pad to one uniform
+  // shape instead of creating mixed per-slot compositions.
   std::uint64_t wave_fill_width = 1U;
-  if (drafters == 0 && live_units > 1U && !target_history) {
+  if (live_units > 1U && !target_history &&
+      (drafters == 0 || (hybrid_any_history && live_units >= 3U && !mode_.row_invariant))) {
     std::uint64_t max_live_rows = 1U;
     for (std::size_t i = 0; i < work.size(); ++i) {
       const Unit& u = units[i];
@@ -2322,12 +2339,17 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       max_live_rows = std::max<std::uint64_t>(max_live_rows, 1U + c);
     }
     if (max_live_rows > 1U) {
-      const std::uint64_t max_cap =
-          live_units >= 4U ? std::min<std::uint64_t>(multi_slot_setup_verify_rows, 4U)
-                           : std::min<std::uint64_t>(multi_slot_setup_verify_rows, 8U);
-      const std::uint64_t min_cap = std::min<std::uint64_t>(max_cap, 4U);
-      wave_fill_width =
-          std::clamp<std::uint64_t>(std::bit_ceil(max_live_rows), min_cap, max_cap);
+      if (drafters == 0) {
+        const std::uint64_t max_cap =
+            live_units >= 4U ? std::min<std::uint64_t>(multi_slot_setup_verify_rows, 4U)
+                             : std::min<std::uint64_t>(multi_slot_setup_verify_rows, 8U);
+        const std::uint64_t min_cap = std::min<std::uint64_t>(max_cap, 4U);
+        wave_fill_width =
+            std::clamp<std::uint64_t>(std::bit_ceil(max_live_rows), min_cap, max_cap);
+      } else {
+        wave_fill_width =
+            std::min<std::uint64_t>(std::bit_ceil(max_live_rows), multi_slot_setup_verify_rows);
+      }
     }
   }
   std::vector<PendingWork> pending;
@@ -2395,13 +2417,20 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         while (fill > rows.size() && read_class(fill) != read_class(1)) --fill;
       while (rows.size() < fill) rows.push_back(rows.back());
     } else if (hybrid_any_history && work[i].greedy && !target_history && !mode_.row_invariant) {
-      // Pad hybrid C > 1 waves to canonical power-of-two verify widths
-      // ({1, 2, 4, 8, 16}) so mixed history/drafter compositions reuse a small
-      // set of cached CUDA graphs instead of 16^C combinations.
-      const std::uint64_t width = std::bit_ceil(std::uint64_t{rows.size()});
-      const auto fill = std::min<std::uint64_t>(
-          {width, work[i].left, target_context - u.positions, multi_slot_setup_verify_rows});
-      while (rows.size() < fill) rows.push_back(rows.back());
+      // At C >= 3, pad hybrid waves to the wave's single uniform power-of-two
+      // width (`wave_fill_width`, clamped to `multi_slot_setup_verify_rows` and
+      // each slot's remaining context/reply window) so C4 waves reuse prewarmed
+      // uniform CUDA graphs instead of mixed per-slot compositions. At C == 2,
+      // keep per-slot canonical power-of-two widths.
+      const std::uint64_t target_width =
+          live_units >= 3U ? wave_fill_width : std::bit_ceil(std::uint64_t{rows.size()});
+      const auto fill = std::min<std::uint64_t>({target_width, work[i].left,
+                                                 target_context - u.positions,
+                                                 multi_slot_setup_verify_rows});
+      if (fill > rows.size()) {
+        while (rows.size() < fill) rows.push_back(rows.back());
+        u.slot_padded = true;
+      }
     } else if (u.history_used && can_pad_16(i, count)) {
       // Pad greedy 10..14 history drafts (11..15 rows) up to the prewarmed
       // canonical 16-row verify graph, slicing judge_limit back to 1 + count.
@@ -2463,9 +2492,24 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                         .history = histories[i],
                         .rotary = work[of[i]].rotary,
                         .sample = sample_rows[i]});
-  WaveReport wave = verify_runner ? verify_runner(pending, segments, Readback(pending))
-                                  : RunWave(*runner_, *composer_, pending, segments,
-                                            /*advance=*/false, {}, {}, {}, Readback(pending));
+  // When VerifyWidthSelector chose width == 0 and every live unit has zero
+  // proposals (no history fallback fired), run Stage 0 in Phase::kDecode with
+  // advance = true rather than Phase::kVerify + Phase::kCommit.
+  const bool plain_decode_wave =
+      verify_width_sel.has_value() && verify_width_sel->width == 0U && !mode_.row_invariant &&
+      !verify_runner && !pending.empty() &&
+      std::ranges::all_of(pending, [](const PendingWork& p) { return p.rows == 1U; });
+  if (plain_decode_wave) {
+    for (PendingWork& p : pending) {
+      p.phase = pl::Phase::kDecode;
+      p.row_invariant = false;
+      p.alone = false;
+    }
+  }
+  WaveReport wave = verify_runner
+                        ? verify_runner(pending, segments, Readback(pending))
+                        : RunWave(*runner_, *composer_, pending, segments,
+                                  /*advance=*/plain_decode_wave, {}, {}, {}, Readback(pending));
   report.steps += wave.steps;
   for (std::size_t j = 0; j < pending.size(); ++j) {
     const std::size_t i = of[j];
@@ -2492,7 +2536,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     std::span<const std::int32_t> judged_rows = verified[j];
     std::span<const std::byte> judged_outputs = out.outputs;
     std::uint32_t judge_limit = rows;
-    if (hybrid_any_history || u.history_padded) {
+    if (hybrid_any_history || u.history_padded || u.slot_padded) {
       judge_limit = std::min<std::uint32_t>(judge_limit,
                                             static_cast<std::uint32_t>(1U + out.proposed.size()));
     }
@@ -2515,14 +2559,18 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       refused = verdict.error();
     } else if (verdict->keep == 0 || verdict->keep > rows) {
       refused = std::format("a verdict keeps {} of {} rows", verdict->keep, rows);
-    } else if (auto accepted = slots.Accept(slot, verdict->keep); !accepted) {
-      refused = accepted.error();
+    } else if (!plain_decode_wave) {
+      if (auto accepted = slots.Accept(slot, verdict->keep); !accepted) {
+        refused = accepted.error();
+      }
     }
     if (!refused.empty()) {
       // Nothing kept: the verify undone whole.
-      out.discarded = true;
-      if (auto discarded = slots.DiscardVerify(slot); !discarded) {
-        refused += "; " + discarded.error();
+      out.discarded = !plain_decode_wave;
+      if (!plain_decode_wave) {
+        if (auto discarded = slots.DiscardVerify(slot); !discarded) {
+          refused += "; " + discarded.error();
+        }
       }
       out.refusal = Refusal(std::move(refused), slot);
       continue;
@@ -2530,10 +2578,22 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     out.kept = verdict->keep;
     out.tokens = std::move(verdict->tokens);
     out.full = !u.full_cut && judged_rows.size() >= u.proposed.size() + 1;
-    for (std::size_t d = 0; d < drafters; ++d)
-      if (u.depth[d] != 0 && (!u.full[d] || out.drafts[u.run[d]].refusal ||
-                              out.drafts[u.run[d]].proposed != u.depth[d]))
+    if (verify_width_sel && u.verify_width_managed && verify_width_sel->width > 0U) {
+      // VerifyWidthSelector waves at the chosen positive width count as full
+      // once the drafter produced at least the chosen width (even if an earlier
+      // admission/trim reduced the full block), so AdaptiveWaveMode and
+      // WaveCostExploration measure the actual chosen width instead of stalling
+      // waiting for max_depth.
+      if (u.depth[0] == 0 || out.drafts[u.run[0]].refusal ||
+          u.proposed.size() < verify_width_sel->width) {
         out.full = false;
+      }
+    } else {
+      for (std::size_t d = 0; d < drafters; ++d)
+        if (u.depth[d] != 0 && (!u.full[d] || out.drafts[u.run[d]].refusal ||
+                                out.drafts[u.run[d]].proposed != u.depth[d]))
+          out.full = false;
+    }
     // What each drafter's proposals earned: a cascade's drafter counts only
     // when every proposal before its own was accepted (else its own were
     // never judged), and only a complete step teaches its depth.

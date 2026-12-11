@@ -8077,6 +8077,49 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
   return b.Finish({{final_node, 0}}, std::move(emit));
 }
 
+// Round 2: fold a single-reader F16/Q16_0 -> F32 state widening Convert into
+// kSsmScan so verify/commit scans read packed F16/Q16_0 state directly in
+// registers without running Q16_0DecodeKernel into global memory.
+std::optional<Match> SsmScanStateMatch(const MatchContext& c, NodeId anchor) {
+  if (!anchor.valid() || c.node(anchor).key != ir::Fused(FusedKind::kSsmScan) || c.taken(anchor)) {
+    return std::nullopt;
+  }
+  const ir::Node& sn = c.node(anchor);
+  if (sn.nsrc != 6 || sn.nout != 2) return std::nullopt;
+  // Keep tokens >= 64 on F32 state so TryLaunchSsmScanChunked is not bypassed.
+  if (c.tensor(sn.src[0]).ne(2) >= 64) return std::nullopt;
+  const NodeId widen = Made(c, sn.src[5]);
+  if (!Is(c, widen, Op::kConvert) || c.taken(widen) || Only(c, sn.src[5]) != anchor) {
+    return std::nullopt;
+  }
+  const TensorId packed_state = c.node(widen).src[0];
+  const Encoding state_enc = c.tensor(packed_state).format.encoding;
+  if (state_enc != Encoding::kF16 && state_enc != Encoding::kQ16_0) {
+    return std::nullopt;
+  }
+  Building b(c);
+  if (!b.Add({widen, anchor})) return std::nullopt;
+  std::array<TensorId, 6> srcs{sn.src[0], sn.src[1], sn.src[2], sn.src[3], sn.src[4], packed_state};
+  std::array<const ir::TensorDesc*, 6> src_descs{};
+  for (std::size_t i = 0; i < 6; ++i) src_descs[i] = &c.tensor(srcs[i]);
+  const std::array<const ir::TensorDesc*, 2> out_descs{&c.tensor(sn.out[0]), &c.tensor(sn.out[1])};
+  if (!c.view().HasCandidate(ir::Fused(FusedKind::kSsmScan), src_descs, out_descs, {})) {
+    return std::nullopt;
+  }
+  const std::array<TensorId, 2> outs{sn.out[0], sn.out[1]};
+  if (!b.Closed(outs)) return std::nullopt;
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    ContextOf(r, gr.node(anchor));
+    std::array<TensorId, 6> mapped{};
+    for (std::size_t i = 0; i < 6; ++i) mapped[i] = r.Map(srcs[i]);
+    const ir::Outputs ran = r.builder().Fused(FusedKind::kSsmScan, mapped);
+    r.Set(gr.node(anchor).out[0], ran[0]);
+    r.Set(gr.node(anchor).out[1], ran[1]);
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit));
+}
+
 std::optional<Match> OwnerBiasedAttentionMatch(const MatchContext& c, NodeId anchor) {
   if (!anchor.valid() || c.node(anchor).key != ir::Fused(FusedKind::kBiasedAttention) ||
       c.taken(anchor)) {

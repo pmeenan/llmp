@@ -9563,6 +9563,32 @@ TEST(PlannerPatternCoverageTest, Relu2FusesUnaryReluAndSelfMulAndRefusesObserved
   }
 }
 
+TEST(PlannerPatternCoverageTest, SsmScanStateFoldsPackedStateAndRefusesObserved) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.ssm_scan", Any(ir::Fused(FusedKind::kSsmScan))));
+  const auto registry = Registry(std::move(implementations));
+  for (unsigned mutation = 0; mutation != 3; ++mutation) {
+    ir::Builder b;
+    const auto q = b.Input(F32({128, 2, 4, 1}));
+    const auto k = b.Input(F32({128, 2, 4, 1}));
+    const auto v = b.Input(F32({64, 4, 4, 1}));
+    const auto g = b.Input(F32({1, 4, 4, 1}));
+    const auto beta = b.Input(F32({1, 4, 4, 1}));
+    const auto state_raw = b.Input(
+        format::TensorFormat{.encoding = mutation == 1 ? Encoding::kBF16 : Encoding::kF16,
+                             .layout = format::Layout::kDense,
+                             .shape = ir::ShapeOf({128, 64, 4, 1})});
+    const auto widened = b.Convert(state_raw, Encoding::kF32);
+    const auto ran = b.Fused(FusedKind::kSsmScan, std::array{q, k, v, g, beta, widened});
+    b.Output(ran[0]);
+    b.Output(ran[1]);
+    if (mutation == 2) b.Output(widened);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("ssm_scan_state", graph, registry, mutation == 0);
+    if (mutation == 0) CheckMatcherRewrites("ssm_scan_state", graph, registry);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, SsmGateNormPreservesSiluGateAndNormReaders) {
   auto implementations = Everything();
   implementations.push_back(Fake("test.ssm_gate_norm", Any(ir::Fused(FusedKind::kSsmGateNorm))));
@@ -10602,6 +10628,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.SsmChunkFoldsMamba2PrefillAndRefusesObservedConv"},
       {"ssm_owners", "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains",
        "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains"},
+      {"ssm_scan_state", "PlannerPatternCoverageTest.SsmScanStateFoldsPackedStateAndRefusesObserved",
+       "PlannerPatternCoverageTest.SsmScanStateFoldsPackedStateAndRefusesObserved"},
       {"matmul_relu2",
        "PlannerPatternCoverageTest."
        "MatMulRelu2FusesProductAndSquaredReluAndRefusesObservedOrNonDefault",
@@ -10715,6 +10743,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"ssm_gate_norm", "PlannerPatternCoverageTest.SsmGateNormPreservesSiluGateAndNormReaders"},
       {"ssm_chunk", "PlannerPatternCoverageTest.SsmChunkFoldsMamba2PrefillAndRefusesObservedConv"},
       {"ssm_owners", "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains"},
+      {"ssm_scan_state",
+       "PlannerPatternCoverageTest.SsmScanStateFoldsPackedStateAndRefusesObserved"},
       {"matmul_relu2",
        "PlannerPatternCoverageTest."
        "MatMulRelu2FusesProductAndSquaredReluAndRefusesObservedOrNonDefault"},

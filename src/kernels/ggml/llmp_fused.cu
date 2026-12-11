@@ -2499,10 +2499,10 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-template <int kColumns, int kMaxSk, bool kSsd>
+template <int kColumns, int kMaxSk, bool kSsd, typename TState = float>
 __global__ void __launch_bounds__(128)
     ScanColumnsKernel(const float* q, const float* k, const float* v, const float* g,
-                      const float* beta, const float* state_in, float* __restrict__ dst,
+                      const float* beta, const TState* state_in, float* __restrict__ dst,
                       float* state_out, int heads, int qk_heads, int tokens, int sk, int sv,
                       int g_channels, std::int64_t sq1, std::int64_t sq2, std::int64_t sv1,
                       std::int64_t sv2, std::int64_t sg1, std::int64_t sg2, std::int64_t sb1,
@@ -2516,19 +2516,42 @@ __global__ void __launch_bounds__(128)
       ((static_cast<int>(blockIdx.y) * blockDim.y) + static_cast<int>(threadIdx.y)) * kColumns;
   const int hq = kSsd ? (h / (heads / qk_heads)) : (h % qk_heads);
   float s[kColumns][kRows];
-  const float* s0 = state_in + (static_cast<std::int64_t>(h) * sk * sv);
+  if constexpr (std::is_same_v<TState, GdnBlockQ16_0>) {
+    static_assert(kMaxSk == 128);
+    const GdnBlockQ16_0* head_blks = state_in + (static_cast<std::int64_t>(h) * sv);
 #pragma unroll
-  for (int c = 0; c < kColumns; ++c) {
-    if (col0 + c < sv) {
+    for (int c = 0; c < kColumns; ++c) {
+      if (col0 + c < sv) {
+        const float sc = __ldcs(&head_blks[col0 + c].scale);
 #pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-        const int row = (r * 32) + lane;
-        s[c][r] = (row < sk) ? s0[(static_cast<std::int64_t>(col0 + c) * sk) + row] : 0.0f;
+        for (int r = 0; r < kRows; ++r) {
+          const int row = (r * 32) + lane;
+          s[c][r] = static_cast<float>(__ldcs(&head_blks[col0 + c].qs[row])) * sc;
+        }
+      } else {
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          s[c][r] = 0.0f;
+        }
       }
-    } else {
+    }
+  } else {
+    const TState* s0 = state_in + (static_cast<std::int64_t>(h) * sk * sv);
 #pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-        s[c][r] = 0.0f;
+    for (int c = 0; c < kColumns; ++c) {
+      if (col0 + c < sv) {
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          const int row = (r * 32) + lane;
+          s[c][r] = (row < sk)
+                        ? GdnStateLoad(s0 + (static_cast<std::int64_t>(col0 + c) * sk) + row)
+                        : 0.0f;
+        }
+      } else {
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          s[c][r] = 0.0f;
+        }
       }
     }
   }
@@ -2668,9 +2691,9 @@ __global__ void __launch_bounds__(128)
   }
 }
 
-template <bool kSsd>
+template <bool kSsd, typename TState = float>
 void LaunchScanKernel(cudaStream_t stream, const float* q, const float* k, const float* v,
-                      const float* g, const float* beta, const float* state_in, float* dst,
+                      const float* g, const float* beta, const TState* state_in, float* dst,
                       float* state_out, int heads, int qk_heads, int tokens, int sk, int sv,
                       int g_channels, std::int64_t sq1, std::int64_t sq2, std::int64_t sv1,
                       std::int64_t sv2, std::int64_t sg1, std::int64_t sg2, std::int64_t sb1,
@@ -2678,26 +2701,32 @@ void LaunchScanKernel(cudaStream_t stream, const float* q, const float* k, const
   const dim3 block(32, 4);
   const dim3 grid(static_cast<unsigned>(heads),
                   static_cast<unsigned>((sv + 4 * kGdnColumns - 1) / (4 * kGdnColumns)));
-  if (sk <= 32) {
-    ScanColumnsKernel<kGdnColumns, 32, kSsd><<<grid, block, 0, stream>>>(
+  if constexpr (std::is_same_v<TState, GdnBlockQ16_0>) {
+    ScanColumnsKernel<kGdnColumns, 128, kSsd, GdnBlockQ16_0><<<grid, block, 0, stream>>>(
         q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
         sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
-  } else if (sk <= 64) {
-    ScanColumnsKernel<kGdnColumns, 64, kSsd><<<grid, block, 0, stream>>>(
-        q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
-        sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
-  } else if (sk <= 128) {
-    ScanColumnsKernel<kGdnColumns, 128, kSsd><<<grid, block, 0, stream>>>(
-        q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
-        sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
-  } else if (sk <= 256) {
-    ScanColumnsKernel<kGdnColumns, 256, kSsd><<<grid, block, 0, stream>>>(
-        q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
-        sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
-  } else if (sk <= 512) {
-    ScanColumnsKernel<kGdnColumns, 512, kSsd><<<grid, block, 0, stream>>>(
-        q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
-        sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
+  } else {
+    if (sk <= 32) {
+      ScanColumnsKernel<kGdnColumns, 32, kSsd, TState><<<grid, block, 0, stream>>>(
+          q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
+          sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
+    } else if (sk <= 64) {
+      ScanColumnsKernel<kGdnColumns, 64, kSsd, TState><<<grid, block, 0, stream>>>(
+          q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
+          sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
+    } else if (sk <= 128) {
+      ScanColumnsKernel<kGdnColumns, 128, kSsd, TState><<<grid, block, 0, stream>>>(
+          q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
+          sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
+    } else if (sk <= 256) {
+      ScanColumnsKernel<kGdnColumns, 256, kSsd, TState><<<grid, block, 0, stream>>>(
+          q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
+          sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
+    } else if (sk <= 512) {
+      ScanColumnsKernel<kGdnColumns, 512, kSsd, TState><<<grid, block, 0, stream>>>(
+          q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
+          sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
+    }
   }
 }
 
@@ -5419,9 +5448,107 @@ __global__ void __launch_bounds__(kGemvSplitThreads)
   }
 }
 
+// Split-K partial reduction for tiny-N BF16/F16 GEMVs (n < sms): splits the
+// K-vector range across `split_k` CTAs per output row so small matrices
+// saturate all device SMs (queried from DeviceCapabilities / nsm).
+template <typename HalfT, int kCols>
+__global__ void __launch_bounds__(kGemvSplitThreads)
+    GemvBf16SplitKPartKernel(const uint4* __restrict__ w, const uint4* x, float* __restrict__ part,
+                             int n, int k, int t, int split_k) {
+  constexpr int kPer = kGemvSplitThreads;
+  constexpr int kWarpsPer = kPer / 32;
+  __shared__ float sh_part[kCols][kWarpsPer];
+  const int sub = static_cast<int>(threadIdx.x);
+  const int row = static_cast<int>(blockIdx.x);
+  const int sk = static_cast<int>(blockIdx.y);
+  if (row >= n || sk >= split_k) {
+    return;
+  }
+  const int vectors = k / 8;
+  const int v_beg = (vectors * sk) / split_k;
+  const int v_end = (vectors * (sk + 1)) / split_k;
+  const uint4* wr = w + (static_cast<std::int64_t>(row) * vectors);
+  const std::uint64_t evict_policy = MakeL2EvictFirstPolicy();
+  uint4 cur_q{};
+  uint4 nxt_q{};
+  if (v_beg + sub < v_end) {
+    cur_q = LoadNoAllocEvictFirst128(wr + v_beg + sub, evict_policy);
+  }
+  if (v_beg + sub + kPer < v_end) {
+    nxt_q = LoadNoAllocEvictFirst128(wr + v_beg + sub + kPer, evict_policy);
+  }
+  ggml_cuda_pdl_sync();
+  float sum[kCols];
+#pragma unroll
+  for (int c = 0; c < kCols; ++c) {
+    sum[c] = 0.0f;
+  }
+  for (int v = v_beg + sub; v < v_end; v += kPer) {
+    uint4 prefetch_q{};
+    const int v_next = v + (2 * kPer);
+    if (v_next < v_end) {
+      prefetch_q = LoadNoAllocEvictFirst128(wr + v_next, evict_policy);
+    }
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+      if (kCols <= 2 || c < t) {
+        const uint4 xv = x[(static_cast<std::int64_t>(c) * vectors) + v];
+        sum[c] = DotHalfx8<HalfT>(cur_q, xv, sum[c]);
+      }
+    }
+    cur_q = nxt_q;
+    nxt_q = prefetch_q;
+  }
+  ggml_cuda_pdl_lc();
+  const int warp = sub / 32;
+#pragma unroll
+  for (int c = 0; c < kCols; ++c) {
+    if (kCols <= 2 || c < t) {
+      sum[c] = WarpSum(sum[c]);
+      if ((sub & 31) == 0) {
+        sh_part[c][warp] = sum[c];
+      }
+    }
+  }
+  __syncthreads();
+  if (sub < t) {
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kWarpsPer; ++i) {
+      total += sh_part[sub][i];
+    }
+    part[(((static_cast<std::int64_t>(row) * split_k) + sk) * kCols) + sub] = total;
+  }
+}
+
+template <int kCols, typename Out, bool kHcLo = false>
+__global__ void __launch_bounds__(32)
+    GemvBf16SplitKReduceKernel(const float* part, Out* y, int n, int t, int split_k,
+                               float inv_hc = 1.0f) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int lane = static_cast<int>(threadIdx.x);
+  if (row >= n) {
+    return;
+  }
+  ggml_cuda_pdl_sync();
+  const float* row_part = part + (static_cast<std::int64_t>(row) * split_k * kCols);
+  float total = 0.0f;
+  if (lane < t) {
+    for (int sk = 0; sk < split_k; ++sk) {
+      total += row_part[(sk * kCols) + lane];
+    }
+  }
+  ggml_cuda_pdl_lc();
+  if (lane < t) {
+    const float val = kHcLo ? Silu(total * inv_hc) : total;
+    StoreOut(y, (static_cast<std::int64_t>(lane) * n) + row, val);
+  }
+}
+
 template <typename HalfT, int kCols, typename Out, bool kHcLo = false>
 void LaunchGemvBf16Cols(const uint4* w, const uint4* x, Out* y, int n, int k, int t, float inv_hc,
-                        int sms, cudaStream_t s) {
+                        int sms, ggml_backend_cuda_context& context) {
+  cudaStream_t s = context.stream();
   const int vectors = k / 8;
   const auto rows_grid = static_cast<unsigned>((n + 7) / 8);
   const auto split_grid = static_cast<unsigned>(n);
@@ -5430,6 +5557,22 @@ void LaunchGemvBf16Cols(const uint4* w, const uint4* x, Out* y, int n, int k, in
                             ggml_cuda_kernel_launch_params(dim3(rows_grid), dim3(256), 0, s), w, x,
                             y, n, k, t, inv_hc);
   } else {
+    const int split_k = GemvBf16SplitK(n, k, sms);
+    if (split_k > 1) {
+      ggml_cuda_pool_alloc<float> partial(
+          context.pool(),
+          static_cast<std::size_t>(n) * static_cast<std::size_t>(split_k) * kCols);
+      ggml_cuda_kernel_launch(
+          GemvBf16SplitKPartKernel<HalfT, kCols>,
+          ggml_cuda_kernel_launch_params(dim3(split_grid, static_cast<unsigned>(split_k)),
+                                         dim3(kGemvSplitThreads), 0, s),
+          w, x, partial.get(), n, k, t, split_k);
+      ggml_cuda_kernel_launch(
+          GemvBf16SplitKReduceKernel<kCols, Out, kHcLo>,
+          ggml_cuda_kernel_launch_params(dim3(split_grid), dim3(32), 0, s), partial.get(), y, n, t,
+          split_k, inv_hc);
+      return;
+    }
     if constexpr (kCols <= 2) {
       if (sms > 0 && n < sms * 8 && k >= 2048) {
         ggml_cuda_kernel_launch(
@@ -5452,7 +5595,8 @@ void LaunchGemvBf16Cols(const uint4* w, const uint4* x, Out* y, int n, int k, in
 // the hyper-connections' products); anything else takes GemmBf16's other
 // paths.
 template <typename HalfT, typename Out, bool kHcLo = false>
-void LaunchGemvBf16As(const ggml_tensor* node, void* y_ptr, float inv_hc, int sms, cudaStream_t s) {
+void LaunchGemvBf16As(const ggml_tensor* node, void* y_ptr, float inv_hc, int sms,
+                      ggml_backend_cuda_context& context) {
   const auto* w = static_cast<const uint4*>(node->src[0]->data);
   const auto* x = static_cast<const uint4*>(node->src[1]->data);
   auto* y = static_cast<Out*>(y_ptr);
@@ -5460,155 +5604,122 @@ void LaunchGemvBf16As(const ggml_tensor* node, void* y_ptr, float inv_hc, int sm
   const int n = static_cast<int>(node->src[0]->ne[1]);
   const int t = static_cast<int>(node->src[1]->ne[1]);
   if (t <= 1) {
-    LaunchGemvBf16Cols<HalfT, 1, Out, kHcLo>(w, x, y, n, k, t, inv_hc, sms, s);
+    LaunchGemvBf16Cols<HalfT, 1, Out, kHcLo>(w, x, y, n, k, t, inv_hc, sms, context);
   } else if (t == 2) {
-    LaunchGemvBf16Cols<HalfT, 2, Out, kHcLo>(w, x, y, n, k, t, inv_hc, sms, s);
+    LaunchGemvBf16Cols<HalfT, 2, Out, kHcLo>(w, x, y, n, k, t, inv_hc, sms, context);
   } else if (t <= 4) {
-    LaunchGemvBf16Cols<HalfT, 4, Out, kHcLo>(w, x, y, n, k, t, inv_hc, sms, s);
+    LaunchGemvBf16Cols<HalfT, 4, Out, kHcLo>(w, x, y, n, k, t, inv_hc, sms, context);
   } else {
-    LaunchGemvBf16Cols<HalfT, 8, Out, kHcLo>(w, x, y, n, k, t, inv_hc, sms, s);
+    LaunchGemvBf16Cols<HalfT, 8, Out, kHcLo>(w, x, y, n, k, t, inv_hc, sms, context);
   }
 }
 
-void LaunchGemvBf16(const ggml_tensor* node, int sms, cudaStream_t s) {
+void LaunchGemvBf16(const ggml_tensor* node, int sms, ggml_backend_cuda_context& context) {
   if (node->src[0]->type == GGML_TYPE_F16) {
     if (node->type == GGML_TYPE_F16) {
-      LaunchGemvBf16As<__half, __half, false>(node, node->data, 1.0f, sms, s);
+      LaunchGemvBf16As<__half, __half, false>(node, node->data, 1.0f, sms, context);
     } else {
-      LaunchGemvBf16As<__half, float, false>(node, node->data, 1.0f, sms, s);
+      LaunchGemvBf16As<__half, float, false>(node, node->data, 1.0f, sms, context);
     }
   } else if (node->type == GGML_TYPE_BF16) {
-    LaunchGemvBf16As<__nv_bfloat16, __nv_bfloat16, false>(node, node->data, 1.0f, sms, s);
+    LaunchGemvBf16As<__nv_bfloat16, __nv_bfloat16, false>(node, node->data, 1.0f, sms, context);
   } else {
-    LaunchGemvBf16As<__nv_bfloat16, float, false>(node, node->data, 1.0f, sms, s);
+    LaunchGemvBf16As<__nv_bfloat16, float, false>(node, node->data, 1.0f, sms, context);
   }
 }
 
 // Fused decode/verify BF16/F16 hc_up GEMV + 4-stream HcMix epilogue (t <= 8).
-// 128 threads/CTA (4 warps = 4 output columns/CTA) for balanced SM utilization
-// across arbitrary SM counts; one warp handles one output column across all 4
-// HC streams, reusing lob[k] and coalescing xn epilogue loads via 64 B SMEM.
+// 128 threads/CTA (4 warps = 4 HC streams for 1 output column per CTA) so
+// grid = width saturates device SMs (e.g. width=64 -> 64 CTAs on 48 SMs) with
+// 4x lower per-warp register pressure and 1 warp per (stream, col).
 constexpr int kGemvHcFoldThreads = 128;
-constexpr int kGemvHcFoldWarps = kGemvHcFoldThreads / 32;
 template <typename HalfT, int kCols, bool kRoundedOut>
 __global__ void __launch_bounds__(kGemvHcFoldThreads)
     GemvBf16HcFoldKernel(const uint4* w, const uint4* x,
                          const HalfT* xn, void* __restrict__ y_raw, int width,
                          int k, int t) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int warp = static_cast<int>(threadIdx.x) >> 5;
-  const int col = (static_cast<int>(blockIdx.x) * kGemvHcFoldWarps) + warp;
+  const int stream_id = static_cast<int>(threadIdx.x) >> 5;  // 0..3 = HC stream
+  const int col = static_cast<int>(blockIdx.x);
   const int vectors = k / 8;
   const std::uint64_t evict_policy = MakeL2EvictFirstPolicy();
-  const uint4* wr[4];
-  if (col < width) {
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      wr[s] = w + (static_cast<std::int64_t>((s * width) + col) * vectors);
-      if (lane < vectors) {
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[s] + lane));
-      }
-    }
+  const uint4* wr = w + (static_cast<std::int64_t>((stream_id * width) + col) * vectors);
+  if (col < width && lane < vectors) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(wr + lane));
   }
   ggml_cuda_pdl_sync();
-  uint4 cur_q[4];
+  uint4 cur_q = (col < width && lane < vectors)
+                    ? (stream_id == 0 ? LoadCoherentNoAllocEvictFirst128(wr + lane, evict_policy)
+                                      : LoadNoClobberEvictFirst128(wr + lane, evict_policy))
+                    : make_uint4(0U, 0U, 0U, 0U);
+  float sum[kCols];
 #pragma unroll
-  for (int s = 0; s < 4; ++s) {
-    cur_q[s] = (col < width && lane < vectors)
-                   ? (s == 0 ? LoadCoherentNoAllocEvictFirst128(wr[s] + lane, evict_policy)
-                             : LoadNoClobberEvictFirst128(wr[s] + lane, evict_policy))
-                   : make_uint4(0U, 0U, 0U, 0U);
-  }
-  float sum[4][kCols];
-#pragma unroll
-  for (int s = 0; s < 4; ++s) {
-#pragma unroll
-    for (int c = 0; c < kCols; ++c) {
-      sum[s][c] = 0.0f;
-    }
+  for (int c = 0; c < kCols; ++c) {
+    sum[c] = 0.0f;
   }
   if (col < width) {
     for (int v = lane; v < vectors; v += 32) {
-      uint4 nxt_q[4];
+      uint4 nxt_q{};
       const int v_next = v + 32;
       if (v_next < vectors) {
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-          nxt_q[s] = LoadNoClobberEvictFirst128(wr[s] + v_next, evict_policy);
-        }
+        nxt_q = LoadNoClobberEvictFirst128(wr + v_next, evict_policy);
       }
 #pragma unroll
       for (int c = 0; c < kCols; ++c) {
         if (kCols <= 2 || c < t) {
           const uint4 xv = x[(static_cast<std::int64_t>(c) * vectors) + v];
-#pragma unroll
-          for (int s = 0; s < 4; ++s) {
-            sum[s][c] = DotHalfx8<HalfT>(cur_q[s], xv, sum[s][c]);
-          }
+          sum[c] = DotHalfx8<HalfT>(cur_q, xv, sum[c]);
         }
       }
       if (v_next < vectors) {
+        cur_q = nxt_q;
+      }
+    }
+  }
+  __shared__ float g_smem[kCols][4];
+  __shared__ float xn_smem[kCols][4];
 #pragma unroll
-        for (int s = 0; s < 4; ++s) {
-          cur_q[s] = nxt_q[s];
+  for (int c = 0; c < kCols; ++c) {
+    if (kCols <= 2 || c < t) {
+      const float g = WarpSum(sum[c]);
+      if (col < width && lane == 0) {
+        float g_half = 0.0f;
+        if constexpr (std::is_same_v<HalfT, __half>) {
+          g_half = __half2float(__float2half_rn(g));
+        } else {
+          g_half = __bfloat162float(__float2bfloat16(g));
         }
+        const std::int64_t idx =
+            ((static_cast<std::int64_t>(c) * 4 + stream_id) * width) + col;
+        float v_xn = 0.0f;
+        if constexpr (std::is_same_v<HalfT, __half>) {
+          v_xn = __half2float(xn[idx]);
+        } else {
+          v_xn = __bfloat162float(xn[idx]);
+        }
+        g_smem[c][stream_id] = g_half;
+        xn_smem[c][stream_id] = v_xn;
       }
     }
   }
   ggml_cuda_pdl_lc();
-  __shared__ float xn_smem[4][kGemvHcFoldWarps];
+  __syncthreads();
+  if (col < width && stream_id == 0 && lane < t) {
+    float acc = 0.0f;
 #pragma unroll
-  for (int c = 0; c < kCols; ++c) {
-    if (kCols <= 2 || c < t) {
-      float g[4];
-#pragma unroll
-      for (int s = 0; s < 4; ++s) {
-        g[s] = WarpSum(sum[s][c]);
+    for (int s = 0; s < 4; ++s) {
+      acc = fmaf(xn_smem[lane][s], Sigmoid(g_smem[lane][s]), acc);
+    }
+    acc *= 0.25f;
+    const std::int64_t out_idx = (static_cast<std::int64_t>(lane) * width) + col;
+    if constexpr (kRoundedOut) {
+      if constexpr (std::is_same_v<HalfT, __half>) {
+        static_cast<__half*>(y_raw)[out_idx] = __float2half_rn(acc);
+      } else {
+        static_cast<__nv_bfloat16*>(y_raw)[out_idx] = __float2bfloat16(acc);
       }
-      if (warp == 0 && lane < 4 * kGemvHcFoldWarps) {
-        const int s_idx = lane / kGemvHcFoldWarps;
-        const int w_idx = lane % kGemvHcFoldWarps;
-        const int c_col = (static_cast<int>(blockIdx.x) * kGemvHcFoldWarps) + w_idx;
-        float v_xn = 0.0f;
-        if (c_col < width) {
-          const std::int64_t idx =
-              ((static_cast<std::int64_t>(c) * 4 + s_idx) * width) + c_col;
-          if constexpr (std::is_same_v<HalfT, __half>) {
-            v_xn = __half2float(xn[idx]);
-          } else {
-            v_xn = __bfloat162float(xn[idx]);
-          }
-        }
-        xn_smem[s_idx][w_idx] = v_xn;
-      }
-      __syncthreads();
-      if (col < width && lane == 0) {
-        float acc = 0.0f;
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-          float g_half = 0.0f;
-          if constexpr (std::is_same_v<HalfT, __half>) {
-            g_half = __half2float(__float2half_rn(g[s]));
-          } else {
-            g_half = __bfloat162float(__float2bfloat16(g[s]));
-          }
-          acc = fmaf(xn_smem[s][warp], Sigmoid(g_half), acc);
-        }
-        acc *= 0.25f;
-        const std::int64_t out_idx = (static_cast<std::int64_t>(c) * width) + col;
-        if constexpr (kRoundedOut) {
-          if constexpr (std::is_same_v<HalfT, __half>) {
-            static_cast<__half*>(y_raw)[out_idx] = __float2half_rn(acc);
-          } else {
-            static_cast<__nv_bfloat16*>(y_raw)[out_idx] = __float2bfloat16(acc);
-          }
-        } else {
-          static_cast<float*>(y_raw)[out_idx] = acc;
-        }
-      }
-      if constexpr (kCols > 1) {
-        __syncthreads();
-      }
+    } else {
+      static_cast<float*>(y_raw)[out_idx] = acc;
     }
   }
 }
@@ -8537,20 +8648,43 @@ std::expected<void, KernelFailure> RunSsmScan(LaunchContext& launch, ggml_tensor
     };
     auto* dst = static_cast<float*>(node->data);
     float* state_out = dst + (static_cast<std::int64_t>(sv) * heads * tokens);
+    const ggml_tensor* state = node->src[5];
+    if (state->type == GGML_TYPE_I16) {
+      LaunchScanKernel<true, GdnBlockQ16_0>(
+          context.stream(), static_cast<const float*>(q->data),
+          static_cast<const float*>(node->src[1]->data), static_cast<const float*>(v->data),
+          static_cast<const float*>(g->data), static_cast<const float*>(beta->data),
+          static_cast<const GdnBlockQ16_0*>(state->data), dst, state_out, heads,
+          static_cast<int>(q->ne[1]), tokens, sk, sv, g_channels, f(q->nb[1]), f(q->nb[2]),
+          f(v->nb[1]), f(v->nb[2]), f(g->nb[1]), f(g->nb[2]), f(beta->nb[1]), f(beta->nb[2]),
+          1.0f);
+      return;
+    }
+    if (state->type == GGML_TYPE_F16) {
+      LaunchScanKernel<true, __half>(
+          context.stream(), static_cast<const float*>(q->data),
+          static_cast<const float*>(node->src[1]->data), static_cast<const float*>(v->data),
+          static_cast<const float*>(g->data), static_cast<const float*>(beta->data),
+          static_cast<const __half*>(state->data), dst, state_out, heads,
+          static_cast<int>(q->ne[1]), tokens, sk, sv, g_channels, f(q->nb[1]), f(q->nb[2]),
+          f(v->nb[1]), f(v->nb[2]), f(g->nb[1]), f(g->nb[2]), f(beta->nb[1]), f(beta->nb[2]),
+          1.0f);
+      return;
+    }
     if (TryLaunchSsmScanChunked(
             context.stream(), static_cast<const float*>(q->data),
             static_cast<const float*>(node->src[1]->data), static_cast<const float*>(v->data),
             static_cast<const float*>(g->data), static_cast<const float*>(beta->data),
-            static_cast<const float*>(node->src[5]->data), dst, state_out, heads,
+            static_cast<const float*>(state->data), dst, state_out, heads,
             static_cast<int>(q->ne[1]), tokens, sk, sv, g_channels, f(q->nb[1]), f(q->nb[2]),
             f(v->nb[1]), f(v->nb[2]), f(g->nb[1]), f(g->nb[2]), f(beta->nb[1]), f(beta->nb[2]))) {
       return;
     }
-    LaunchScanKernel<true>(
+    LaunchScanKernel<true, float>(
         context.stream(), static_cast<const float*>(q->data),
         static_cast<const float*>(node->src[1]->data), static_cast<const float*>(v->data),
         static_cast<const float*>(g->data), static_cast<const float*>(beta->data),
-        static_cast<const float*>(node->src[5]->data), dst, state_out, heads,
+        static_cast<const float*>(state->data), dst, state_out, heads,
         static_cast<int>(q->ne[1]), tokens, sk, sv, g_channels, f(q->nb[1]), f(q->nb[2]),
         f(v->nb[1]), f(v->nb[2]), f(g->nb[1]), f(g->nb[2]), f(beta->nb[1]), f(beta->nb[2]), 1.0f);
   });
@@ -10502,8 +10636,7 @@ std::expected<void, KernelFailure> RunHcCorridorTiledEx(LaunchContext& launch,
               (static_cast<std::size_t>(t0) * static_cast<std::size_t>(width) * y_elem);
           const int wt = static_cast<int>(wave_t);
           if (wt <= static_cast<int>(kGemvBf16Columns)) {
-            const auto grid =
-                static_cast<unsigned>((width + kGemvHcFoldWarps - 1) / kGemvHcFoldWarps);
+            const auto grid = static_cast<unsigned>(width);
             const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(kGemvHcFoldThreads), 0, s);
             const auto go = [&](auto kernel) {
               ggml_cuda_kernel_launch(kernel, params, reinterpret_cast<const uint4*>(w_up),
@@ -10659,6 +10792,18 @@ std::expected<void, KernelFailure> RunHcLo(LaunchContext& launch, ggml_tensor* n
   });
 }
 
+std::expected<std::uint64_t, KernelFailure> PlanGemvBf16HcLo(const LaunchContext& launch,
+                                                             const ggml_tensor* mm,
+                                                             const ggml_tensor* hc_lo) {
+  if (auto checked = CheckGemvBf16HcLo(mm, hc_lo); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const int sms = ggml_cuda_info().devices[launch.device()].nsm;
+  return GemvBf16SplitKScratchBytes(static_cast<int>(mm->src[0]->ne[1]),
+                                    static_cast<int>(mm->src[0]->ne[0]),
+                                    static_cast<int>(mm->src[1]->ne[1]), sms);
+}
+
 std::expected<void, KernelFailure> RunGemvBf16HcLo(LaunchContext& launch, ggml_tensor* mm,
                                                    ggml_tensor* hc_lo) {
   if (auto checked = CheckGemvBf16HcLo(mm, hc_lo); !checked) {
@@ -10666,14 +10811,19 @@ std::expected<void, KernelFailure> RunGemvBf16HcLo(LaunchContext& launch, ggml_t
   }
   const float inv_hc = LlmpOpEps(hc_lo);
   const int sms = ggml_cuda_info().devices[launch.device()].nsm;
-  return launch.Run(base::Bytes(0), [mm, hc_lo, inv_hc, sms](ggml_backend_cuda_context& context) {
-    if (mm->src[0]->type == GGML_TYPE_F16) {
-      LaunchGemvBf16As<__half, __half, true>(mm, hc_lo->data, inv_hc, sms, context.stream());
-    } else {
-      LaunchGemvBf16As<__nv_bfloat16, __nv_bfloat16, true>(mm, hc_lo->data, inv_hc, sms,
-                                                           context.stream());
-    }
-  });
+  const std::uint64_t scratch = GemvBf16SplitKScratchBytes(
+      static_cast<int>(mm->src[0]->ne[1]), static_cast<int>(mm->src[0]->ne[0]),
+      static_cast<int>(mm->src[1]->ne[1]), sms);
+  return launch.Run(base::Bytes(scratch),
+                    [mm, hc_lo, inv_hc, sms](ggml_backend_cuda_context& context) {
+                      if (mm->src[0]->type == GGML_TYPE_F16) {
+                        LaunchGemvBf16As<__half, __half, true>(mm, hc_lo->data, inv_hc, sms,
+                                                               context);
+                      } else {
+                        LaunchGemvBf16As<__nv_bfloat16, __nv_bfloat16, true>(mm, hc_lo->data,
+                                                                             inv_hc, sms, context);
+                      }
+                    });
 }
 
 std::expected<void, KernelFailure> RunGemmBf16HcFold(LaunchContext& launch, ggml_tensor* node) {
@@ -10694,8 +10844,7 @@ std::expected<void, KernelFailure> RunGemmBf16HcFold(LaunchContext& launch, ggml
         const auto* x = static_cast<const uint4*>(node->src[1]->data);
         const auto* xn = static_cast<const HalfT*>(node->src[2]->data);
         void* y = node->data;
-        const auto grid =
-            static_cast<unsigned>((width + kGemvHcFoldWarps - 1) / kGemvHcFoldWarps);
+        const auto grid = static_cast<unsigned>(width);
         const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(kGemvHcFoldThreads), 0, s);
         const auto go = [&](auto kernel) {
           ggml_cuda_kernel_launch(kernel, params, w, x, xn, y, width, k, t);
@@ -10853,14 +11002,31 @@ std::expected<void, KernelFailure> RunMoeRouter(LaunchContext& launch, ggml_tens
   });
 }
 
+std::expected<std::uint64_t, KernelFailure> PlanGemmBf16(const LaunchContext& launch,
+                                                         const ggml_tensor* node) {
+  if (auto checked = CheckGemmBf16(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (!UsesGemvBf16Vector(node)) {
+    return std::uint64_t{0};
+  }
+  const int sms = ggml_cuda_info().devices[launch.device()].nsm;
+  return GemvBf16SplitKScratchBytes(static_cast<int>(node->src[0]->ne[1]),
+                                    static_cast<int>(node->src[0]->ne[0]),
+                                    static_cast<int>(node->src[1]->ne[1]), sms);
+}
+
 std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckGemmBf16(node); !checked) {
     return checked;
   }
   if (UsesGemvBf16Vector(node)) {
     const int sms = ggml_cuda_info().devices[launch.device()].nsm;
-    return launch.Run(base::Bytes(0), [node, sms](ggml_backend_cuda_context& context) {
-      LaunchGemvBf16(node, sms, context.stream());
+    const std::uint64_t scratch = GemvBf16SplitKScratchBytes(
+        static_cast<int>(node->src[0]->ne[1]), static_cast<int>(node->src[0]->ne[0]),
+        static_cast<int>(node->src[1]->ne[1]), sms);
+    return launch.Run(base::Bytes(scratch), [node, sms](ggml_backend_cuda_context& context) {
+      LaunchGemvBf16(node, sms, context);
     });
   }
   if (node->src[0]->type == GGML_TYPE_BF16 && !GemmBf16Pinned(node)) {

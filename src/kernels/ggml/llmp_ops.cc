@@ -3653,7 +3653,8 @@ std::expected<void, KernelFailure> CheckMoeGemv(const ggml_tensor* node) {
     if (!SeparateExpertSlots(codes, scales, codes->ne[1], rows, k, LlmpOpInt(node, 2),
                              LlmpOpInt(node, 3), split_scales) ||
         row0 < 0 || n <= 0 || row0 + n > rows || !ExpertIds(ids, used, t) ||
-        t > kMoeGemvWaveTokens || used > 64 || !IsF32(x) || (x->ne[1] != 1 && x->ne[1] != used) ||
+        t > kMoeGemvSparseMaxTokens || used > 64 || t * used > kMoeGemvMaxSlots || !IsF32(x) ||
+        (x->ne[1] != 1 && x->ne[1] != used) ||
         x->ne[2] != t || x->ne[3] != 1 || !Aligned(x, 16) || !IsF32(node) ||
         !Shaped(node, n, used, t) || !Aligned(node, sizeof(float)) ||
         std::cmp_greater(codes->ne[1], kInt32Max)) {
@@ -3711,8 +3712,9 @@ std::expected<void, KernelFailure> CheckMoeGemv(const ggml_tensor* node) {
   const std::int64_t row0 = LlmpOpInt(node, 0);
   const std::int64_t rows = LlmpOpInt(node, 1);
   if (!ExpertSlots(w, w->ne[1], rows, k, LlmpOpInt(node, 2), LlmpOpInt(node, 3)) || row0 < 0 ||
-      n <= 0 || row0 + n > rows || !ExpertIds(ids, used, t) || t > kMoeGemvWaveTokens ||
-      used > 64 || !IsF32(x) || (x->ne[1] != 1 && x->ne[1] != used) || x->ne[2] != t ||
+      n <= 0 || row0 + n > rows || !ExpertIds(ids, used, t) || t > kMoeGemvSparseMaxTokens ||
+      used > 64 || t * used > kMoeGemvMaxSlots || !IsF32(x) ||
+      (x->ne[1] != 1 && x->ne[1] != used) || x->ne[2] != t ||
       x->ne[3] != 1 || !Aligned(x, 16) || !IsF32(node) || !Shaped(node, n, used, t) ||
       !Aligned(node, sizeof(float)) || std::cmp_greater(w->ne[1], kInt32Max)) {
     return Rejected(
@@ -4367,7 +4369,8 @@ std::expected<void, KernelFailure> CheckMlaKvPrep(const ggml_tensor* node) {
 namespace {
 
 std::expected<void, KernelFailure> CheckScanNode(const ggml_tensor* node, LlmpOp op,
-                                                 std::string_view name) {
+                                                 std::string_view name,
+                                                 bool allow_packed_state = false) {
   if (auto checked = CheckCustom(node, op, 6); !checked) {
     return checked;
   }
@@ -4377,10 +4380,16 @@ std::expected<void, KernelFailure> CheckScanNode(const ggml_tensor* node, LlmpOp
   const ggml_tensor* g = node->src[3];
   const ggml_tensor* beta = node->src[4];
   const ggml_tensor* state = node->src[5];
-  for (const ggml_tensor* tensor : {q, k, v, g, beta, state}) {
+  for (const ggml_tensor* tensor : {q, k, v, g, beta}) {
     if (!IsF32(tensor)) {
       return Rejected(std::string(name) + " takes F32 operands");
     }
+  }
+  const bool state_ok = IsF32(state) ||
+                        (allow_packed_state &&
+                         (state->type == GGML_TYPE_F16 || state->type == GGML_TYPE_I16));
+  if (!state_ok) {
+    return Rejected(std::string(name) + " invalid state type");
   }
   if (!IsF32(node) || AnyEmpty({node, q, k, v, g, beta, state}) ||
       !AllSane({node, q, k, v, g, beta, state}) || !AllCurrent({q, k, v, g, beta, state, node})) {
@@ -4398,11 +4407,16 @@ std::expected<void, KernelFailure> CheckScanNode(const ggml_tensor* node, LlmpOp
       b != 1 || q->ne[3] != 1) {
     return Rejected(std::string(name) + " extents outside kernel bounds");
   }
+  if (state->type == GGML_TYPE_I16 && sk != kQ16_0BlockElements) {
+    return Rejected(std::string(name) + " Q16_0 state requires sk == 128");
+  }
+  const std::int64_t expected_state_ne0 =
+      state->type == GGML_TYPE_I16 ? kQ16_0BlockI16 : sk;
   if (!ggml_are_same_shape(q, k) || q->ne[2] != tokens || q->ne[1] <= 0 || heads % q->ne[1] != 0 ||
       (g->ne[0] != 1 && g->ne[0] != sk) || g->ne[1] != heads || g->ne[2] != tokens ||
       g->ne[3] != b || beta->ne[0] != 1 || beta->ne[1] != heads || beta->ne[2] != tokens ||
-      beta->ne[3] != b || state->ne[0] != sk || state->ne[1] != sv || state->ne[2] != heads ||
-      state->ne[3] != b) {
+      beta->ne[3] != b || state->ne[0] != expected_state_ne0 || state->ne[1] != sv ||
+      state->ne[2] != heads || state->ne[3] != b) {
     return Rejected(std::string(name) + " shape mismatch");
   }
   const std::int64_t total = (sv * heads * tokens * b) + (sk * sv * heads * b);
@@ -4414,10 +4428,14 @@ std::expected<void, KernelFailure> CheckScanNode(const ggml_tensor* node, LlmpOp
       !detail::ElementStrides(v) || !detail::ElementStrides(g) || !detail::ElementStrides(beta)) {
     return Rejected(std::string(name) + " strides mismatch");
   }
-  for (const ggml_tensor* tensor : {q, k, v, g, beta, state, node}) {
+  for (const ggml_tensor* tensor : {q, k, v, g, beta, node}) {
     if (!Aligned(tensor, sizeof(float))) {
       return Rejected(std::string(name) + " operands at misaligned addresses");
     }
+  }
+  const std::size_t state_align = state->type == GGML_TYPE_F16 ? sizeof(std::uint16_t) : sizeof(float);
+  if (!Aligned(state, state_align)) {
+    return Rejected(std::string(name) + " state at misaligned address");
   }
   for (const ggml_tensor* tensor : {q, k, v, g, beta, state}) {
     if (!Disjoint(node, tensor, false)) {
@@ -4430,7 +4448,7 @@ std::expected<void, KernelFailure> CheckScanNode(const ggml_tensor* node, LlmpOp
 }  // namespace
 
 std::expected<void, KernelFailure> CheckSsmScan(const ggml_tensor* node) {
-  return CheckScanNode(node, LlmpOp::kSsmScan, "llmp.ssm.scan");
+  return CheckScanNode(node, LlmpOp::kSsmScan, "llmp.ssm.scan", /*allow_packed_state=*/true);
 }
 
 std::expected<void, KernelFailure> CheckSsmGateNorm(const ggml_tensor* node) {
