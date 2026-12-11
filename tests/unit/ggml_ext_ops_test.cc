@@ -15482,6 +15482,119 @@ TEST_F(GgmlExtOpsTest, MulMatBf16VecBf16MatchesReferenceAndIsRowInvariant) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, MulMatBf16Vec3DStridedMatchesReferenceAndIsRowInvariant) {
+  struct Case {
+    std::int64_t k;
+    std::int64_t n;
+    std::int64_t rows;
+    std::int64_t ne2;
+    bool strided_w;
+    bool permuted_x;
+    std::size_t w_offset_bytes;
+  };
+  const std::array cases{
+      // Mistral-Small-4 MLA w_kb [128, 256, 32] with permuted q_nope (nb[1] > nb[2]).
+      Case{128, 256, 1, 32, false, true, 0},
+      Case{128, 256, 2, 32, false, true, 0},
+      Case{128, 256, 4, 32, false, true, 0},
+      Case{128, 256, 8, 32, false, true, 0},
+      Case{128, 256, 16, 32, false, true, 0},
+      // Mistral-Small-4 MLA strided w_vb [256, 128, 32] (nb[2] = 2*n*nb[1]) + permuted input.
+      Case{256, 128, 1, 32, true, true, 0},
+      Case{256, 128, 2, 32, true, true, 0},
+      Case{256, 128, 4, 32, true, true, 0},
+      Case{256, 128, 8, 32, true, true, 0},
+      Case{256, 128, 16, 32, true, true, 0},
+      // General 3D K=512 (Float16Vec256WarpPdlKernel) with odd N tail.
+      Case{512, 67, 4, 8, true, true, 0},
+      // 16-byte-only aligned weights (exercises 128-bit 3D strided fallback).
+      Case{128, 33, 4, 4, false, true, 16},
+      Case{256, 33, 4, 4, true, false, 16},
+  };
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(std::format("BF16 3D K{} N{} M{} B{} sw{} px{} off{}", tc.k, tc.n, tc.rows, tc.ne2,
+                             tc.strided_w, tc.permuted_x, tc.w_offset_bytes));
+    const std::int64_t w_plane_rows = tc.strided_w ? (2 * tc.n) : tc.n;
+    const std::size_t w_pad_elems = tc.w_offset_bytes / sizeof(ggml_bf16_t);
+    const std::size_t w_total =
+        w_pad_elems + static_cast<std::size_t>(tc.k * w_plane_rows * tc.ne2);
+    const auto w_f32 =
+        Normal(static_cast<std::uint64_t>(2100 + tc.k + tc.rows) + tc.w_offset_bytes, w_total);
+    std::vector<ggml_bf16_t> w_bf16(w_total);
+    for (std::size_t i = 0; i < w_total; ++i) w_bf16[i] = ggml_fp32_to_bf16(w_f32[i]);
+
+    ggml_tensor* w_base =
+        Place(ggml_new_tensor_1d(c(), GGML_TYPE_BF16, static_cast<std::int64_t>(w_total)), w_bf16);
+    const std::size_t w_nb1 = static_cast<std::size_t>(tc.k) * sizeof(ggml_bf16_t);
+    const std::size_t w_nb2 = static_cast<std::size_t>(w_plane_rows) * w_nb1;
+    ggml_tensor* tw = ggml_view_3d(c(), w_base, tc.k, tc.n, tc.ne2, w_nb1, w_nb2, tc.w_offset_bytes);
+
+    const std::size_t x_total = static_cast<std::size_t>(tc.k * tc.rows * tc.ne2);
+    const auto x_f32 = Normal(static_cast<std::uint64_t>(2200 + tc.k + tc.rows), x_total);
+    ggml_tensor* tx = nullptr;
+    if (tc.permuted_x) {
+      // Base layout [K, B, M] -> Permute({0, 2, 1, 3}) gives [K, M, B] with nb[1] = B*K*4 > nb[2] = K*4.
+      ggml_tensor* x_base =
+          Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.k, tc.ne2, tc.rows), x_f32);
+      tx = ggml_permute(c(), x_base, 0, 2, 1, 3);
+    } else {
+      tx = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.k, tc.rows, tc.ne2), x_f32);
+    }
+
+    ggml_tensor* dst = Place(ggml_mul_mat(c(), tw, tx));
+    ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst).has_value());
+    Launched(kg::MulMatBf16Vec(launch(), dst), "bf16 3d vec");
+    const auto got = Download(dst);
+
+    std::vector<double> want(static_cast<std::size_t>(tc.n * tc.rows * tc.ne2), 0.0);
+    for (std::int64_t b = 0; b < tc.ne2; ++b) {
+      for (std::int64_t r = 0; r < tc.rows; ++r) {
+        for (std::int64_t col = 0; col < tc.n; ++col) {
+          double acc = 0.0;
+          const std::size_t w_row_idx =
+              w_pad_elems + static_cast<std::size_t>((b * w_plane_rows + col) * tc.k);
+          const std::size_t x_row_idx =
+              tc.permuted_x ? static_cast<std::size_t>((r * tc.ne2 + b) * tc.k)
+                            : static_cast<std::size_t>((b * tc.rows + r) * tc.k);
+          for (std::int64_t i = 0; i < tc.k; ++i) {
+            const auto ui = static_cast<std::size_t>(i);
+            acc += static_cast<double>(ggml_bf16_to_fp32(w_bf16[w_row_idx + ui])) *
+                   static_cast<double>(x_f32[x_row_idx + ui]);
+          }
+          want[static_cast<std::size_t>((b * tc.rows + r) * tc.n + col)] = acc;
+        }
+      }
+    }
+    ExpectNmse(got, want, 1e-10, "bf16 3d vec vs fp64");
+
+    // Verify bit-exact C1 vs C4 row invariance for 3D batched launches.
+    if (tc.rows == 4 && tc.w_offset_bytes == 0) {
+      for (std::int64_t r = 0; r < tc.rows; ++r) {
+        std::vector<float> x_single(static_cast<std::size_t>(tc.k * tc.ne2));
+        for (std::int64_t b = 0; b < tc.ne2; ++b) {
+          const std::size_t src_off =
+              tc.permuted_x ? static_cast<std::size_t>((r * tc.ne2 + b) * tc.k)
+                            : static_cast<std::size_t>((b * tc.rows + r) * tc.k);
+          std::copy_n(x_f32.begin() + static_cast<std::ptrdiff_t>(src_off), tc.k,
+                      x_single.begin() + static_cast<std::ptrdiff_t>(b * tc.k));
+        }
+        ggml_tensor* tx1 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.k, 1, tc.ne2), x_single);
+        ggml_tensor* dst1 = Place(ggml_mul_mat(c(), tw, tx1));
+        ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst1).has_value());
+        Launched(kg::MulMatBf16Vec(launch(), dst1), "bf16 3d vec single");
+        const auto got1 = Download(dst1);
+        for (std::int64_t b = 0; b < tc.ne2; ++b) {
+          for (std::int64_t col = 0; col < tc.n; ++col) {
+            EXPECT_EQ(got[static_cast<std::size_t>((b * tc.rows + r) * tc.n + col)],
+                      got1[static_cast<std::size_t>(b * tc.n + col)])
+                << "bit mismatch at b=" << b << " row=" << r << " col=" << col;
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_F(GgmlExtOpsTest, SsmOwnersScanFusedDtMatchesUnfusedAndPdlChain) {
   constexpr std::int64_t kHeads = 8;
   constexpr std::int64_t kHeadDim = 64;

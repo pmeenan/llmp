@@ -496,6 +496,9 @@ template <int kDv>
 __global__ void __launch_bounds__(256)
     MlaDecodeCombineKernel(const __grid_constant__ MlaCombineArgs args) {
   ggml_cuda_pdl_sync();
+#if defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+  asm volatile("" : : : "memory");
+#endif
 
   const int head = static_cast<int>(blockIdx.x);
   const int row = static_cast<int>(blockIdx.y);
@@ -539,22 +542,41 @@ __global__ void __launch_bounds__(256)
           static_cast<std::size_t>(kDv));
 
   constexpr int kDvH2Total = kDv / 2;
-  for (int d = tid; d < kDvH2Total; d += 256) {
+  if constexpr (kDvH2Total <= 256) {
     float2 acc = make_float2(0.0f, 0.0f);
-    for (int s = 0; s < args.splits; ++s) {
-      const float w = s_weights[s];
-      if (w > 0.0f) {
-        const auto* po_h2 = reinterpret_cast<const half2*>(
-            args.partial_o + (base_slot + s) * static_cast<std::size_t>(kDv));
-        const float2 v = __half22float2(po_h2[d]);
-        acc.x = fmaf(w, v.x, acc.x);
-        acc.y = fmaf(w, v.y, acc.y);
+    if (tid < kDvH2Total) {
+      for (int s = 0; s < args.splits; ++s) {
+        const float w = s_weights[s];
+        if (w > 0.0f) {
+          const auto* po_h2 = reinterpret_cast<const half2*>(
+              args.partial_o + (base_slot + s) * static_cast<std::size_t>(kDv));
+          const float2 v = __half22float2(po_h2[tid]);
+          acc.x = fmaf(w, v.x, acc.x);
+          acc.y = fmaf(w, v.y, acc.y);
+        }
       }
     }
-    out_f2[d] = acc;
+    ggml_cuda_pdl_lc();
+    if (tid < kDvH2Total) {
+      out_f2[tid] = acc;
+    }
+  } else {
+    for (int d = tid; d < kDvH2Total; d += 256) {
+      float2 acc = make_float2(0.0f, 0.0f);
+      for (int s = 0; s < args.splits; ++s) {
+        const float w = s_weights[s];
+        if (w > 0.0f) {
+          const auto* po_h2 = reinterpret_cast<const half2*>(
+              args.partial_o + (base_slot + s) * static_cast<std::size_t>(kDv));
+          const float2 v = __half22float2(po_h2[d]);
+          acc.x = fmaf(w, v.x, acc.x);
+          acc.y = fmaf(w, v.y, acc.y);
+        }
+      }
+      out_f2[d] = acc;
+    }
+    ggml_cuda_pdl_lc();
   }
-
-  ggml_cuda_pdl_lc();
 }
 
 struct MlaSplitConfig {

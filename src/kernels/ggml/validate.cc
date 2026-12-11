@@ -292,15 +292,24 @@ std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
       input->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32) {
     return Rejected("llmp.mul_mat.bf16_vec takes BF16/F16/F32 weights and F32 activations/output");
   }
-  if (input->ne[1] < 1 || input->ne[1] > kFloatVectorMaxColumns || weights->ne[0] % 8 != 0 ||
-      weights->ne[2] != 1 || weights->ne[3] != 1 || input->ne[2] != 1 || input->ne[3] != 1 ||
-      !ggml_is_contiguous(weights) || !ggml_is_contiguous(input) || !ggml_is_contiguous(node)) {
+  const bool is_3d = weights->ne[2] > 1;
+  const bool k_ok = is_3d ? (weights->ne[0] >= 128 && (weights->ne[0] % 16) == 0)
+                          : ((weights->ne[0] % 8) == 0);
+  if (input->ne[1] < 1 || input->ne[1] > kFloatVectorMaxColumns || !k_ok ||
+      weights->ne[2] < 1 || weights->ne[3] != 1 || input->ne[2] != weights->ne[2] ||
+      input->ne[3] != 1 || node->ne[2] != weights->ne[2] || node->ne[3] != 1 ||
+      !ggml_is_contiguous(node)) {
     return Rejected(
-        "llmp.mul_mat.bf16_vec requires 2D contiguous tensors with K%8==0 and 1..32 rows");
+        "llmp.mul_mat.bf16_vec requires 2D/3D tensors with matching ne[2], contiguous output, "
+        "K%8==0 (K>=128 && K%16==0 for 3D) and 1..32 rows");
   }
-  if ((reinterpret_cast<std::uintptr_t>(weights->data) % 16) != 0 ||
-      (reinterpret_cast<std::uintptr_t>(input->data) % 16) != 0) {
-    return Rejected("llmp.mul_mat.bf16_vec requires 16-byte aligned weights and input");
+  if (weights->nb[0] != ggml_type_size(weights->type) || input->nb[0] != sizeof(float) ||
+      (reinterpret_cast<std::uintptr_t>(weights->data) % 16) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(input->data) % 16) != 0 || (weights->nb[1] % 16) != 0 ||
+      (input->nb[1] % 16) != 0 ||
+      (is_3d && ((weights->nb[2] % 16) != 0 || (input->nb[2] % 16) != 0))) {
+    return Rejected(
+        "llmp.mul_mat.bf16_vec requires 16-byte aligned weights/input data and strides");
   }
   return {};
 }

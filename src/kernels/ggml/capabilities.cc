@@ -1148,45 +1148,68 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
   const std::uint64_t max_rows =
       q.row_invariant ? static_cast<std::uint64_t>(kRowInvariantColumns) : 8ULL;
   if (!Built(q) || !p || (q.features & ex::kBf16Mma) == 0U || q.rows < 1 || q.rows > max_rows ||
-      q.k < 256 ||
-      (q.k % 8) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
+      q.k < 128 || (q.k < 256 && (q.k % 16) != 0) || (q.k % 8) != 0 || q.n == 0 ||
+      q.params.size() > ir::kMaxParamBytes ||
       !std::ranges::all_of(
           q.params.subspan(sizeof(*p)), [](std::byte value) { return value == std::byte{0}; }) ||
       (p->accumulate != ir::Accumulate::kDefault && p->accumulate != ir::Accumulate::kF32) ||
       p->hint != ir::ProductHint::kNone || p->arithmetic == ir::ProductArithmetic::kTf32F32 ||
       p->reserved[0] || p->reserved[1])
     return false;
-  const auto packed64 = [&](std::uint8_t index, Encoding encoding, std::uint64_t columns,
-                            std::uint64_t rows, std::uint64_t element, std::uint64_t align) {
-    const auto* op = Operand(q, index);
-    if (!op || op->encoding != encoding || op->layout != Layout::kDense || !op->memory ||
-        op->ne != std::array<std::uint64_t, 4>{columns, rows, 1, 1})
-      return false;
-    std::uint64_t pitch = 0;
-    std::uint64_t bytes = 0;
-    if (__builtin_mul_overflow(columns, element, &pitch) ||
-        __builtin_mul_overflow(pitch, rows, &bytes))
-      return false;
-    const auto& m = *op->memory;
-    return m.nb == std::array<std::uint64_t, 4>{element, pitch, bytes, bytes} &&
-           m.root_alignment >= align && m.root_alignment % align == 0 && m.view_offset % align == 0;
-  };
   const auto* w = Operand(q, 0);
   if (!w || (w->encoding != Encoding::kBF16 && w->encoding != Encoding::kF16 &&
              w->encoding != Encoding::kF32))
     return false;
+  const std::uint64_t batches = w->ne[2];
+  if (batches < 1 || batches > 65535 || w->ne[3] != 1) return false;
+  if (batches > 1 && (q.k % 16) != 0) return false;
   if (!q.row_invariant && w->encoding != Encoding::kF32 && q.rows > 8) return false;
-  if (!q.row_invariant && w->encoding == Encoding::kBF16 &&
+  if (!q.row_invariant && batches == 1 && w->encoding == Encoding::kBF16 &&
       std::ranges::any_of(q.tuned, [&](const ex::TunedShape& t) {
         return t.implementation == kMulMatVecFRows && t.rows == q.rows && t.k == q.k &&
                t.n == q.n && t.output_encoding == Encoding::kF32;
       })) {
     return false;
   }
+  const auto strided3d = [&](std::uint8_t index, Encoding encoding, std::uint64_t columns,
+                             std::uint64_t rows, std::uint64_t batch, std::uint64_t element,
+                             std::uint64_t align) {
+    const auto* op = Operand(q, index);
+    if (!op || op->encoding != encoding || op->layout != Layout::kDense || !op->memory ||
+        op->ne != std::array<std::uint64_t, 4>{columns, rows, batch, 1})
+      return false;
+    std::uint64_t pitch = 0;
+    if (__builtin_mul_overflow(columns, element, &pitch)) return false;
+    const auto& m = *op->memory;
+    // Do not require nb[2] >= rows * nb[1]: Permute(q_nope, {0, 2, 1, 3}) has
+    // nb[1] (token stride) larger than nb[2] (head stride).
+    return m.nb[0] == element && m.nb[1] >= pitch && (m.nb[1] % align) == 0 &&
+           (batch == 1 || (m.nb[2] % align) == 0) && m.root_alignment >= align &&
+           (m.root_alignment % align) == 0 && (m.view_offset % align) == 0;
+  };
+  const auto packed_out = [&](std::uint8_t index, Encoding encoding, std::uint64_t columns,
+                              std::uint64_t rows, std::uint64_t batch, std::uint64_t element,
+                              std::uint64_t align) {
+    const auto* op = Operand(q, index);
+    if (!op || op->encoding != encoding || op->layout != Layout::kDense || !op->memory ||
+        op->ne != std::array<std::uint64_t, 4>{columns, rows, batch, 1})
+      return false;
+    std::uint64_t pitch = 0;
+    std::uint64_t plane = 0;
+    std::uint64_t bytes = 0;
+    if (__builtin_mul_overflow(columns, element, &pitch) ||
+        __builtin_mul_overflow(pitch, rows, &plane) ||
+        __builtin_mul_overflow(plane, batch, &bytes))
+      return false;
+    const auto& m = *op->memory;
+    return m.nb == std::array<std::uint64_t, 4>{element, pitch, plane, bytes} &&
+           m.root_alignment >= align && (m.root_alignment % align) == 0 &&
+           (m.view_offset % align) == 0;
+  };
   const std::uint64_t w_elem = w->encoding == Encoding::kF32 ? 4 : 2;
-  return packed64(0, w->encoding, q.k, q.n, w_elem, 16) &&
-         packed64(1, Encoding::kF32, q.k, q.rows, 4, 16) &&
-         packed64(ex::kOutputOperand, Encoding::kF32, q.n, q.rows, 4, 4);
+  return strided3d(0, w->encoding, q.k, q.n, batches, w_elem, 16) &&
+         strided3d(1, Encoding::kF32, q.k, q.rows, batches, 4, 16) &&
+         packed_out(ex::kOutputOperand, Encoding::kF32, q.n, q.rows, batches, 4, 4);
 }
 
 bool AcceptsBf16Siblings(const ex::CapabilityQuery& q) {
