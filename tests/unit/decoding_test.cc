@@ -3717,7 +3717,7 @@ TEST_F(DecodingTest, AdaptiveVerifyWidthBlockDrafterDraftsFullBlockAndTrimsVerif
     EXPECT_EQ(out.drafts[0].depth, 7U);
     EXPECT_EQ(out.drafts[0].proposed, 7U);
     EXPECT_EQ(verify_rows_[1].size(), out.proposed.size() + 1U);
-    EXPECT_TRUE(out.full);
+    EXPECT_EQ(out.full, out.proposed.size() == 7U);
     if (step < static_cast<int>(llmp::execution::VerifyWidthSelector::kColdStartSteps)) {
       EXPECT_EQ(out.proposed.size(), 7U) << "cold start step " << step;
     } else {
@@ -3770,7 +3770,7 @@ TEST_F(DecodingTest4, AdaptiveVerifyWidthC4HarmonizesToCompactWidth) {
       EXPECT_EQ(out.drafts[0].proposed, 7U);
       EXPECT_EQ(out.proposed.size(), expected_w) << "slot " << slot;
       EXPECT_EQ(verify_rows_[slot].size(), expected_w + 1U) << "slot " << slot;
-      EXPECT_TRUE(out.full);
+      EXPECT_FALSE(out.full);
     }
   }
 }
@@ -4574,7 +4574,7 @@ TEST_F(DecodingTest, HybridSuffixChainingExtendsDrafterWithHistory) {
     std::vector<std::int32_t> bonus;
     for (std::size_t i = 0; i < n; ++i) bonus.push_back(200 + static_cast<std::int32_t>(i));
     return {.tokens = std::move(bonus),
-            .match_len = 6U,
+            .match_len = 12U,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
   };
   policy.judge = [&](std::uint32_t, std::span<const std::int32_t> verified,
@@ -4626,7 +4626,7 @@ TEST_F(DecodingTest, HybridSuffixChainingIsolatedAccountingOnEarlyReject) {
     if (drafted.empty()) return {};
     const std::size_t n = std::min<std::size_t>(5U, want);
     return {.tokens = std::vector<std::int32_t>(n, 82),
-            .match_len = 6U,
+            .match_len = 12U,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
   };
   policy.judge = [&](std::uint32_t, std::span<const std::int32_t> verified,
@@ -4681,7 +4681,7 @@ TEST_F(DecodingTest, HybridSuffixChainingRespectsMatchLenGate) {
   mtp.adaptive_ema = false;
   mtp.adaptive = false;
 
-  std::size_t returned_match_len = 5U;  // below min_chain_match_len = max(6, 3 + 3) = 6
+  std::size_t returned_match_len = 11U;  // below high-acceptance / uncalibrated min_chain_match_len = 12
   auto policy = Policy();
   policy.propose = [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
                       std::span<const float>)
@@ -4710,7 +4710,7 @@ TEST_F(DecodingTest, HybridSuffixChainingRespectsMatchLenGate) {
   EXPECT_EQ(r_short.outcomes[0].proposed.size(), 3U);
   EXPECT_EQ(r_short.outcomes[0].history_chained, 0U);
 
-  returned_match_len = 6U;
+  returned_match_len = 12U;
   const auto r_long = Unit(o, {0});
   ASSERT_FALSE(r_long.outcomes[0].refusal) << r_long.outcomes[0].refusal->what;
   EXPECT_EQ(r_long.outcomes[0].proposed.size(), 7U);
@@ -4748,27 +4748,27 @@ TEST_F(DecodingTest, HybridPreemptionMatchLenAndCrossThreshold) {
   const std::array<std::uint32_t, 1> prompts{32};
   Prefill(prompts, &o);
 
-  // kHistoryCopy: match_len == 5 does NOT preempt; match_len == 6 DOES preempt.
-  match_len = 5U;
+  // Uncalibrated / high-acceptance drafter requires match_len >= 12 for both
+  // own and cross history preemption.
+  match_len = 11U;
   source = llmp::execution::ProposalSource::kHistoryCopy;
   const auto r_own5 = Unit(o, {0});
   ASSERT_FALSE(r_own5.outcomes[0].refusal);
   EXPECT_FALSE(r_own5.outcomes[0].history_proposed);
 
-  match_len = 6U;
+  match_len = 12U;
   const auto r_own6 = Unit(o, {0});
   ASSERT_FALSE(r_own6.outcomes[0].refusal);
   EXPECT_TRUE(r_own6.outcomes[0].history_proposed);
   EXPECT_TRUE(r_own6.outcomes[0].drafts.empty());
 
-  // kCrossHistory: match_len == 7 does NOT preempt; match_len == 8 DOES preempt.
-  match_len = 7U;
+  match_len = 11U;
   source = llmp::execution::ProposalSource::kCrossHistory;
   const auto r_cross7 = Unit(o, {0});
   ASSERT_FALSE(r_cross7.outcomes[0].refusal);
   EXPECT_FALSE(r_cross7.outcomes[0].history_proposed);
 
-  match_len = 8U;
+  match_len = 12U;
   const auto r_cross8 = Unit(o, {0});
   ASSERT_FALSE(r_cross8.outcomes[0].refusal);
   EXPECT_TRUE(r_cross8.outcomes[0].history_proposed);
@@ -4813,7 +4813,7 @@ TEST_F(DecodingTest, HybridSuffixChainingStochasticAndGreedyParity) {
         bonus.push_back(i < 2U ? target_tok(base + static_cast<std::uint32_t>(i)) : 9999);
       }
       return {.tokens = std::move(bonus),
-              .match_len = 6U,
+              .match_len = 12U,
               .source = llmp::execution::ProposalSource::kHistoryCopy};
     };
     policy.judge = [&](std::uint32_t slot, std::span<const std::int32_t> verified,
@@ -5016,10 +5016,10 @@ TEST_F(DenseVerifyDecodingTest, PrefixRollbackTailSpliceRecoversWideBlockDrafter
                                     std::span<const std::int32_t> drafted, std::size_t want,
                                     std::size_t, std::size_t) -> en::HistoryProposal {
     // No anchor-only match and full 7-token noisy tail fails to match;
-    // prefix K_pre = 3 matches with match_len = 8 (>= 7) and supplies 12 tokens.
+    // prefix K_pre = 3 matches with match_len = 12 and supplies 12 tokens.
     if (drafted.size() == 3U) {
       return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(12U, want), 200),
-              .match_len = 8U,
+              .match_len = 12U,
               .source = llmp::execution::ProposalSource::kHistoryCopy};
     }
     return {};
@@ -5469,22 +5469,22 @@ TEST_F(DenseVerifyDecodingTest, BlockDrafterPreemptRequiresMatchLen8AndStep1Prof
   o.ObserveVerifyCost(1U, 32U, 7U, 28.0);     // c0 = 21.0, c1 = 1.0
   o.ObserveVerifyOnlyCost(1U, 32U, 7U, 12.0);  // plain_ms = 5.0
 
-  // kBlock requires match_len >= 8 on own-history preemption (7 is rejected).
+  // Uncalibrated / high-acceptance kBlock requires match_len >= 12 (11 is rejected).
   // Use greedy=true so the greedy-only prefix-rollback probe is also exercised.
-  match_len = 7U;
+  match_len = 11U;
   const std::array<en::DecodeWork, 1> greedy_r7{
       en::DecodeWork{.slot = 0, .history = history_[0], .left = kAll, .greedy = true}};
   const auto r7 = o.Step(greedy_r7);
   ASSERT_FALSE(r7.outcomes[0].refusal);
   for (const std::int32_t tok : r7.outcomes[0].tokens) history_[0].push_back(tok);
   EXPECT_FALSE(r7.outcomes[0].history_proposed);
-  EXPECT_EQ(seen_preempt_min_own, 8U);
-  EXPECT_EQ(seen_preempt_min_cross, 8U);
-  EXPECT_EQ(seen_chain_min_own, 10U);     // max(6, 7 + 3)
-  EXPECT_EQ(seen_rollback_min_own, 8U);
+  EXPECT_EQ(seen_preempt_min_own, 12U);
+  EXPECT_EQ(seen_preempt_min_cross, 12U);
+  EXPECT_EQ(seen_chain_min_own, 12U);
+  EXPECT_EQ(seen_rollback_min_own, 12U);
 
-  // match_len == 8 preempts on Step 1 (Steps == 0 uses geometric prior).
-  match_len = 8U;
+  // match_len == 12 preempts on Step 1 (Steps == 0 uses geometric prior).
+  match_len = 12U;
   const auto r8_step1 = Unit(o, {0});
   ASSERT_FALSE(r8_step1.outcomes[0].refusal);
   EXPECT_TRUE(r8_step1.outcomes[0].history_proposed);
@@ -5663,15 +5663,16 @@ TEST_F(DenseVerifyDecodingTest4, VerifyBucketCostsRespectsComponentSetupMultiSlo
 }
 
 TEST_F(DenseVerifyDecodingTest4, DrafterlessC4SkipsB1AndUnifiesVerifyReadCells) {
-  // 1) When only 1 draft is available at C=4, drafterless multi-slot skips b=1
-  // (rows=2) and pads to the single canonical uniform bucket rows=4 (b=3).
+  // 1) At C=4, drafterless multi-slot requires max_avail >= 3 (drops n=1 to
+  // 1-row verify) and pads n=3 to the canonical uniform bucket rows=4 (b=3).
+  std::size_t slot0_drafts = 1U;
   std::array<std::uint32_t, 4> verify_wave_rows{0U, 0U, 0U, 0U};
   auto policy = Policy();
-  policy.history_propose_match = [](std::uint32_t slot, std::span<const std::int32_t>,
-                                    std::span<const std::int32_t> drafted, std::size_t want,
-                                    std::size_t, std::size_t) -> en::HistoryProposal {
+  policy.history_propose_match = [&](std::uint32_t slot, std::span<const std::int32_t>,
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t, std::size_t) -> en::HistoryProposal {
     if (!drafted.empty()) return {};
-    const std::size_t n = slot == 0U ? 1U : 0U;
+    const std::size_t n = slot == 0U ? slot0_drafts : 0U;
     return {.tokens = std::vector<std::int32_t>(std::min(n, want), 77),
             .match_len = n > 0U ? 12U : 0U,
             .source = llmp::execution::ProposalSource::kHistoryCopy};
@@ -5695,6 +5696,20 @@ TEST_F(DenseVerifyDecodingTest4, DrafterlessC4SkipsB1AndUnifiesVerifyReadCells) 
     work[s] = en::DecodeWork{
         .slot = s, .history = history_[s], .left = 200, .greedy = true, .fill_verify = true};
   }
+  const auto rep_short = o.Step(work, [&](std::span<const en::PendingWork> pending,
+                                          std::span<const en::SegmentWork> segments,
+                                          const en::WaveReadback& readback) {
+    for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
+    return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
+                       readback);
+  });
+  for (std::uint32_t s = 0; s < 4U; ++s) {
+    ASSERT_FALSE(rep_short.outcomes[s].refusal) << rep_short.outcomes[s].refusal->what;
+    EXPECT_EQ(verify_wave_rows[s], 1U) << "slot " << s;
+    for (const std::int32_t tok : rep_short.outcomes[s].tokens) history_[s].push_back(tok);
+    work[s].history = history_[s];
+  }
+  slot0_drafts = 3U;
   const auto rep = o.Step(work, [&](std::span<const en::PendingWork> pending,
                                     std::span<const en::SegmentWork> segments,
                                     const en::WaveReadback& readback) {
@@ -5912,7 +5927,7 @@ TEST_F(DecodingTest, HybridSuffixChainingRespectsLowSurvivalAndPicksArgmaxBucket
     prof.Observe(llmp::execution::ProposalSource::kLearnedDrafter, 3U, (i % 2 == 0) ? 1U : 0U);
   }
 
-  std::size_t returned_match_len = 8U;
+  std::size_t returned_match_len = 12U;
   auto policy = Policy();
   policy.profile = [&](std::uint32_t, std::size_t) -> const llmp::execution::AcceptanceProfile* {
     return &prof;

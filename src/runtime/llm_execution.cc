@@ -494,7 +494,7 @@ Status Llm::Prewarm() {
       add_composed(0, planner::Phase::kPrefill, 1U, max_rows_, 1U, device_greedy_, false, false,
                    en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/0U);
     }
-    for (const std::uint32_t w : kWidths) {
+    for (const std::uint32_t w : {1U, 2U, 3U, 4U}) {
       if (w <= slots_) {
         add_composed(0, planner::Phase::kDecode, w, 1U, 1U, device_greedy_, false, false,
                      en::ModelRunner::PrewarmItem::Capture::kFull);
@@ -510,7 +510,7 @@ Status Llm::Prewarm() {
       if (execution::ReadCellsFor(8193U, align0, buckets0, ctx) != base_cells) {
         add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
                      en::ModelRunner::PrewarmItem::Capture::kFull, long_past);
-        if (buckets0 == 0U && align0 < 8192U) {
+        if (align0 < 8192U) {
           const std::uint32_t below_past = 8192U - 256U;
           const std::uint32_t below_cells =
               execution::ReadCellsFor(below_past + 1U, align0, buckets0, ctx);
@@ -593,6 +593,10 @@ Status Llm::Prewarm() {
       if (mode.history_depth != 0) {
         for (const std::uint32_t w : kWidths) add_canonical_history_verify(w, sampled);
       }
+      if (slots_ >= 3U && verify_rows_ >= 4U) {
+        add_composed(0, planner::Phase::kVerify, 3U, 4U, 4U, device_greedy_, sampled,
+                     mode.row_invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
+      }
       return;
     }
     for (const std::uint32_t w : kWidths) {
@@ -613,6 +617,10 @@ Status Llm::Prewarm() {
       if (mode.history_depth != 0) {
         add_canonical_history_verify(w, sampled);
       }
+    }
+    if (slots_ >= 3U && verify_rows_ >= 4U) {
+      add_composed(0, planner::Phase::kVerify, 3U, 4U, 4U, device_greedy_, sampled,
+                   mode.row_invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
     }
   };
   const auto add_verify_mixed = [&](bool sampled) {
@@ -659,8 +667,8 @@ Status Llm::Prewarm() {
       push_unique(std::move(shape), en::ModelRunner::PrewarmItem::Capture::kFull);
     }
     if (runtime_keep) {
-      for (const std::uint32_t w : kWidths) {
-        if (w <= 1U || w > slots_) continue;
+      for (const std::uint32_t w : {2U, 3U, 4U}) {
+        if (w > slots_) continue;
         planner::StepShape shape{
             .stage = 0, .phase = planner::Phase::kCommit, .segments = {}, .row_invariant = true};
         shape.segments.reserve(w);
@@ -675,57 +683,8 @@ Status Llm::Prewarm() {
       }
     }
   }
-  // 2. Canonical uniform and high-frequency mixed kDraft shapes (Tiers A-C).
-  const auto add_draft_tail = [&]() {
-    for (const auto& draft : mode.drafters) {
-      const bool block = draft.shape == en::DrafterSpec::Shape::kBlock;
-      const bool greedy = draft.device_tokens && device_greedy_;
-      const auto capture = (!block && draft.max_depth >= 2 && greedy)
-                               ? en::ModelRunner::PrewarmItem::Capture::kBody
-                               : en::ModelRunner::PrewarmItem::Capture::kFull;
-      if (!draft.catch_up || block || !greedy) continue;
-      const std::uint32_t max_r = std::min<std::uint32_t>(verify_rows_, 4U);
-      const std::uint32_t top_lo = max_r >= 3 ? max_r - 2U : 1U;
-      const std::uint32_t mid = max_r - 1U;
-      if (slots_ >= 4 && top_lo > 1U) {
-        // Tier D: single-slot 1-row catch-up with remaining 3 slots in {top_lo, mid, max_r}.
-        for (std::size_t pos = 0; pos < 4; ++pos) {
-          for (std::uint32_t x = max_r; x >= top_lo; --x) {
-            for (std::uint32_t y = max_r; y >= top_lo; --y) {
-              for (std::uint32_t z = max_r; z >= top_lo; --z) {
-                if (x >= mid && y >= mid && z >= mid) continue;
-                std::array<std::uint32_t, 4> quad{};
-                std::array<std::uint32_t, 3> others{x, y, z};
-                std::size_t oi = 0;
-                for (std::size_t k = 0; k < 4; ++k) {
-                  quad[k] = (k == pos) ? 1U : others[oi++];
-                }
-                add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy,
-                                  false, false, capture);
-              }
-            }
-          }
-        }
-        // Tier E: two-slot 1-row catch-up with the other two slots in {mid, max_r}.
-        for (std::size_t p0 = 0; p0 < 4; ++p0) {
-          for (std::size_t p1 = p0 + 1; p1 < 4; ++p1) {
-            for (std::uint32_t x : {max_r, mid}) {
-              for (std::uint32_t y : {max_r, mid}) {
-                std::array<std::uint32_t, 4> quad{};
-                std::array<std::uint32_t, 2> others{x, y};
-                std::size_t oi = 0;
-                for (std::size_t k = 0; k < 4; ++k) {
-                  quad[k] = (k == p0 || k == p1) ? 1U : others[oi++];
-                }
-                add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy,
-                                  false, false, capture);
-              }
-            }
-          }
-        }
-      }
-    }
-  };
+  // 2. Canonical uniform and 1-slot catch-up kDraft shapes (keeping uniform
+  // peers without prewarming ~250 cold 4-slot mixed Stage-1 permutations).
   for (const auto& draft : mode.drafters) {
     const bool block = draft.shape == en::DrafterSpec::Shape::kBlock;
     const bool greedy = draft.device_tokens && device_greedy_;
@@ -761,66 +720,29 @@ Status Llm::Prewarm() {
         }
       }
       if (slots_ >= 4 && max_r >= 2) {
-        const std::uint32_t top_lo = max_r >= 3 ? max_r - 2U : 1U;
         const std::uint32_t mid = max_r - 1U;
-        // Tier A: {mid, max_r}^4 (highest probability around kept ~ max_r - 1).
-        for (std::uint32_t a : {max_r, mid}) {
-          for (std::uint32_t b : {max_r, mid}) {
-            for (std::uint32_t c : {max_r, mid}) {
-              for (std::uint32_t d : {max_r, mid}) {
-                if (a == b && b == c && c == d) continue;
-                const std::array<std::uint32_t, 4> quad{a, b, c, d};
-                add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy,
-                                  false, false, capture);
-              }
-            }
-          }
-        }
-        // Tier B: remaining {top_lo, mid, max_r}^4 quads.
-        if (top_lo < mid) {
-          for (std::uint32_t a = max_r; a >= top_lo; --a) {
-            for (std::uint32_t b = max_r; b >= top_lo; --b) {
-              for (std::uint32_t c = max_r; c >= top_lo; --c) {
-                for (std::uint32_t d = max_r; d >= top_lo; --d) {
-                  if (a >= mid && b >= mid && c >= mid && d >= mid) continue;
-                  if (a == b && b == c && c == d) continue;
-                  const std::array<std::uint32_t, 4> quad{a, b, c, d};
-                  add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy,
-                                    false, false, capture);
-                }
-              }
-            }
-          }
-        }
-        // Tier C: single-slot 1-row catch-up with the other 3 slots in {mid, max_r}.
-        if (top_lo > 1U) {
-          for (std::size_t pos = 0; pos < 4; ++pos) {
-            for (std::uint32_t x : {max_r, mid}) {
-              for (std::uint32_t y : {max_r, mid}) {
-                for (std::uint32_t z : {max_r, mid}) {
-                  std::array<std::uint32_t, 4> quad{};
-                  std::array<std::uint32_t, 3> others{x, y, z};
-                  std::size_t oi = 0;
-                  for (std::size_t k = 0; k < 4; ++k) {
-                    quad[k] = (k == pos) ? 1U : others[oi++];
-                  }
-                  add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy,
-                                    false, false, capture);
-                }
-              }
+        // Single-slot catch-up with 3 uniform peers in {max_r, mid, 1}.
+        for (const std::uint32_t peer : {max_r, mid, 1U}) {
+          for (std::uint32_t other = max_r; other >= 1; --other) {
+            if (other == peer) continue;
+            for (std::size_t pos = 0; pos < 4; ++pos) {
+              std::array<std::uint32_t, 4> quad{peer, peer, peer, peer};
+              quad[pos] = other;
+              add_composed_rows(draft.stage, planner::Phase::kDraft, quad, false, 1U, greedy, false,
+                                false, capture);
             }
           }
         }
       }
     }
   }
-  // Warm full-chunk prefill (lowering only) and C=1/2/4 plain decode for all
+  // Warm full-chunk prefill (lowering only) and C=1/2/3/4 plain decode for all
   // speculative models (first decode, adaptive_ema pause, or selector w=0).
   if (max_rows_ > 0) {
     add_composed(0, planner::Phase::kPrefill, 1U, max_rows_, 1U, device_greedy_, false, false,
                  en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/0U);
   }
-  for (const std::uint32_t w : kWidths) {
+  for (const std::uint32_t w : {1U, 2U, 3U, 4U}) {
     if (w <= slots_) {
       add_composed(0, planner::Phase::kDecode, w, 1U, 1U, device_greedy_, false, false,
                    en::ModelRunner::PrewarmItem::Capture::kFull);
@@ -828,7 +750,7 @@ Status Llm::Prewarm() {
   }
   // 3. Canonical uniform kVerify (greedy all + sampled hi), then hybrid
   // history catch-up kDraft rows (r > drafter_verify_rows_), then greedy mixed
-  // {hi, lo} kVerify, then kDraft Tiers D-E, then sampled lo/mixed kVerify.
+  // {hi, lo} kVerify, then sampled lo/mixed kVerify.
   add_verify_uniform(/*sampled=*/false);
   if (verify_rows_ > drafter_verify_rows_) {
     for (const auto& draft : mode.drafters) {
@@ -851,7 +773,6 @@ Status Llm::Prewarm() {
     add_verify_uniform(/*sampled=*/true);
   }
   add_verify_mixed(/*sampled=*/false);
-  add_draft_tail();
   if (device_sampling_) {
     add_verify_mixed(/*sampled=*/true);
   }
@@ -914,7 +835,7 @@ Status Llm::Prewarm() {
         }
       };
       add_long_context(long_past);
-      if (buckets0 == 0U && align0 < 8192U) {
+      if (align0 < 8192U) {
         const std::uint32_t below_past = 8192U - 256U;
         const std::uint32_t long_cells =
             execution::ReadCellsFor(long_past + 1U, align0, buckets0, ctx);
@@ -2109,10 +2030,7 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
   const auto plain_started = track_plain_bucket ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
   const en::DecodeReport report = plain_->Step(work);
-  if (track_plain_bucket && report.steps == 1U && steady_mark() == plain_steady_before) {
-    const double plain_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - plain_started)
-            .count();
+  if (track_plain_bucket && report.steps == 1U) {
     bool all_plain_ok = true;
     std::uint32_t max_past = 0U;
     for (std::size_t i = 0; i < units.size(); ++i) {
@@ -2122,9 +2040,17 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
       }
       max_past = std::max(max_past, units[i].step.position);
     }
-    if (all_plain_ok && plain_ms >= 0.5) {
-      speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(units.size()), max_past, 0U,
-                                          plain_ms);
+    if (all_plain_ok) {
+      speculative_->TickVerifyBuckets(static_cast<std::uint32_t>(units.size()), max_past);
+      if (steady_mark() == plain_steady_before) {
+        const double plain_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - plain_started)
+                                    .count();
+        if (plain_ms >= 0.5) {
+          speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(units.size()), max_past,
+                                              0U, plain_ms);
+        }
+      }
     }
   }
   for (std::size_t i = 0; i < units.size(); ++i) {
@@ -2577,6 +2503,8 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
       members += execution::AdaptiveWaveMode::Identity(unit.session->policy_serial_);
     WaveMode mode = WaveMode::kSpeculative;
     bool probe_deferred = false;
+    const bool verify_width_managed = speculative_ && speculative_->mode().drafters.size() == 1 &&
+                                      speculative_->mode().drafters[0].adaptive_verify;
     if (wave_mode_ && !last) {
       const WaveMode selected = wave_mode_->Choose(width, sampled);
       // A wave that could not be timed (long context) does not explore,
@@ -2598,7 +2526,12 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
           speculative_->verify_buckets().HasAnyObserved(width, verify_band) &&
           !speculative_->verify_buckets().IsObserved(width, verify_band, 0U) &&
           history_plain_probes_[width][verify_band] < 3U;
-      if (need_history_plain_baseline) {
+      if (verify_width_managed && !wave_mode_->forced(width)) {
+        // VerifyWidthSelector owns per-(wave_width, context_band) cost
+        // calibration and w == 0 plain fallback; never let context-blind
+        // single-depth AdaptiveWaveMode override it to kPlain.
+        mode = WaveMode::kSpeculative;
+      } else if (need_history_plain_baseline) {
         mode = WaveMode::kPlain;
         ++history_plain_probes_[width][verify_band];
       } else if (history_only_ || at >= CalibrationSamples::kShortContext ||
@@ -2638,7 +2571,8 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
       // yet (AdaptiveWaveMode::ProbeReady): planning and capture are
       // warm-up, not speculation's cost (DeepSeek V4's C4 probe at a new
       // turn's shape took 0.63 s + 0.28 s for 26 tokens, SpeedPolicy-1).
-      if (mode == WaveMode::kSpeculative && wave_mode_->probing(width, sampled) &&
+      if (!verify_width_managed && mode == WaveMode::kSpeculative &&
+          wave_mode_->probing(width, sampled) &&
           (!wave_mode_->ProbeReady(width, members, sampled) ||
            std::ranges::any_of(prepared, [this](const auto& unit) {
              return unit.step.left < drafter_verify_rows_;
@@ -3163,10 +3097,14 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
           [&](std::uint32_t owners, bool sampled) {
             // A probe never runs in a wave joined with a prompt: a new
             // composition, whose graphs are warm-up (ProbeReady).
+            const bool verify_width_managed =
+                speculative_ && speculative_->mode().drafters.size() == 1 &&
+                speculative_->mode().drafters[0].adaptive_verify;
             return !speculate_ || history_only_ ||
-                   (wave_mode_ && (wave_mode_->Choose(owners, sampled) ==
-                                       execution::AdaptiveWaveMode::Mode::kPlain ||
-                                   wave_mode_->probing(owners, sampled)));
+                   (wave_mode_ && !(verify_width_managed && !wave_mode_->forced(owners)) &&
+                    (wave_mode_->Choose(owners, sampled) ==
+                         execution::AdaptiveWaveMode::Mode::kPlain ||
+                     wave_mode_->probing(owners, sampled)));
           },
       .catch_up_stage = catch_up_stage};
   struct ClearScheduledPlePrefetch {
@@ -3376,11 +3314,39 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
   const auto width = static_cast<std::uint32_t>(prompts.size() + generations.size());
   const bool sampled =
       std::ranges::any_of(generations, [this](const auto& unit) { return sampling(*unit.branch); });
-  const bool plain =
-      any_speculative && ((wave_mode_ && (wave_mode_->Choose(width, sampled) ==
-                                              execution::AdaptiveWaveMode::Mode::kPlain ||
-                                          wave_mode_->probing(width, sampled))) ||
-                          (generations.size() == 1 && generations[0].step.left == 1));
+  const bool verify_width_managed = speculative_ && speculative_->mode().drafters.size() == 1 &&
+                                    speculative_->mode().drafters[0].adaptive_verify;
+  bool plain =
+      any_speculative &&
+      ((wave_mode_ && !(verify_width_managed && !wave_mode_->forced(width)) &&
+        (wave_mode_->Choose(width, sampled) == execution::AdaptiveWaveMode::Mode::kPlain ||
+         wave_mode_->probing(width, sampled))) ||
+       (generations.size() == 1 && generations[0].step.left == 1));
+  if (any_speculative && !plain && history_only_ && speculative_ &&
+      !(wave_mode_ && wave_mode_->forced(width))) {
+    const auto gen_width = static_cast<std::uint32_t>(generations.size());
+    std::uint32_t max_past = 0U;
+    for (const auto& unit : generations) max_past = std::max(max_past, unit.step.position);
+    const std::size_t verify_band = execution::VerifyWidthSelector::ContextBand(max_past);
+    if (gen_width >= 1U && gen_width <= execution::AdaptiveWaveMode::kMaxWidth &&
+        verify_band < execution::VerifyBucketCosts::kContextBands &&
+        speculative_->verify_buckets().IsObserved(gen_width, verify_band, 0U)) {
+      std::array<en::DecodeWork, kMaxBranches> probe_work{};
+      for (std::size_t i = 0; i < generations.size(); ++i) {
+        const PreparedGeneration& unit = generations[i];
+        const std::uint32_t slot = Slot(*unit.branch);
+        anchor_only_[slot] = unit.anchor_only;
+        probe_work[i] = en::DecodeWork{.slot = slot,
+                                       .history = unit.step.all,
+                                       .left = std::max<std::uint32_t>(unit.step.left, 1),
+                                       .greedy = !sampling(*unit.branch)};
+      }
+      if (speculative_->HistoryPrefersPlain(
+              std::span<const en::DecodeWork>(probe_work.data(), generations.size()))) {
+        plain = true;
+      }
+    }
+  }
 
   if (!any_speculative || plain) {
     std::array<PreparedPrefill, kMaxBranches> storage{};

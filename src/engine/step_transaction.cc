@@ -2666,8 +2666,7 @@ void StepTransaction::Queue(Frame& frame) {
         }
         const GraphStats graphs_before = runner_.graph_stats_;
         const providers::ConditionalRelayParams* cond_params_dev =
-            (!frame.batch && shape.stage == 0 && shape.phase == pl::Phase::kDecode &&
-             runner_.pipe_dev_ctrl_.base != 0 && providers::SupportsConditionalReplay())
+            (!frame.batch && runner_.CanPipelineConditional(shape))
                 ? reinterpret_cast<const providers::ConditionalRelayParams*>(
                       support::Pointer(runner_.pipe_dev_ctrl_.base))
                 : nullptr;
@@ -2722,8 +2721,7 @@ void StepTransaction::Queue(Frame& frame) {
         if (upcoming != nullptr) {
           const GraphStats ahead_before = runner_.graph_stats_;
           const providers::ConditionalRelayParams* ahead_cond_params_dev =
-              (upcoming->key.shape.stage == 0 && upcoming->key.shape.phase == pl::Phase::kDecode &&
-               runner_.pipe_dev_ctrl_.base != 0 && providers::SupportsConditionalReplay())
+              runner_.CanPipelineConditional(upcoming->key.shape)
                   ? reinterpret_cast<const providers::ConditionalRelayParams*>(
                         support::Pointer(runner_.pipe_dev_ctrl_.base))
                   : nullptr;

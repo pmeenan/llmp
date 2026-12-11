@@ -517,6 +517,7 @@ class DecodingOrchestrator {
                          std::uint32_t verify_width, double duration_ms);
   void ObserveVerifyOnlyCost(std::uint32_t wave_width, std::uint32_t max_past_positions,
                              std::uint32_t history_drafts, double duration_ms);
+  void TickVerifyBuckets(std::uint32_t wave_width, std::uint32_t max_past_positions);
   // True when a drafterless history-only wave has bucket 0 (plain) calibrated
   // and VerifyBucketCosts selects plain (chosen_k == 0, no wider probe due), so
   // the caller can dispatch RunPlain (Phase::kDecode) instead of 1-row kVerify.

@@ -1923,6 +1923,24 @@ bool ModelRunner::StageHasInPlaceState(std::size_t stage) const noexcept {
   return false;
 }
 
+bool ModelRunner::CanPipelineConditional(const pl::StepShape& shape) const noexcept {
+  if (shape.stage != 0 || shape.phase != pl::Phase::kDecode) return false;
+  if (pipe_dev_ctrl_.base == 0 || pipe_host_ctrl_ == nullptr) return false;
+  if (!providers::SupportsConditionalReplay()) return false;
+  if (slots_.stages() != 1 || !row_tables_.empty()) return false;
+  const std::size_t seg_count = shape.segments.size();
+  if (seg_count == 0 || seg_count > providers::ConditionalRelayParams::kMaxSegments) return false;
+  if (seg_count > 1 && StageHasInPlaceState(shape.stage)) return false;
+  for (const pl::Segment& seg : shape.segments) {
+    if (seg.rows != 1 || seg.outputs != 1 || !seg.want_head || !seg.greedy || seg.hidden ||
+        seg.hidden_logits || seg.embeds || seg.spans || seg.packed ||
+        seg.origin_phase.has_value()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void ModelRunner::QuarantinePipelineShape(const pl::StepShape& shape) {
   if (shape.segments.empty()) return;
   std::array<std::uint32_t, 16> owners{};
@@ -2530,9 +2548,7 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
       auto outputs = OutputCopies(program);
       if (layout && outputs) {
         const providers::ConditionalRelayParams* cond_params_dev =
-            (shape.stage == 0 && shape.phase == pl::Phase::kDecode &&
-             pipe_dev_ctrl_.base != 0 && pipe_host_ctrl_ != nullptr &&
-             providers::SupportsConditionalReplay())
+            CanPipelineConditional(shape)
                 ? reinterpret_cast<const providers::ConditionalRelayParams*>(
                       support::Pointer(pipe_dev_ctrl_.base))
                 : nullptr;

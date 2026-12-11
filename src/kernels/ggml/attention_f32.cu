@@ -1209,6 +1209,12 @@ __global__ void FlashForwardF32D64Kernel(
         for (int i = 0; i < 8; ++i)
           s_v[load_kv][load_d + i] = LoadF32Strided(v_head, load_d + i, kv_idx, v_nb0, v_nb1);
       }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        s_k[load_kv][load_d + i] = 0.0f;
+        s_v[load_kv][load_d + i] = 0.0f;
+      }
     }
     __syncthreads();
 
@@ -1466,6 +1472,9 @@ __global__ void FlashForwardF32D64ExactKernel(
         for (int i = 0; i < 8; ++i)
           s_k[ld_r][ld_c8 + i] = LoadF32Strided(k_head, ld_c8 + i, kv_base + ld_r, k_nb0, k_nb1);
       }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) s_k[ld_r][ld_c8 + i] = 0.0f;
     }
     if (v_vec4) {
       if (ld_r < tile_len) {
@@ -1482,6 +1491,9 @@ __global__ void FlashForwardF32D64ExactKernel(
         s_v[ld_r][ld_c8 + 5] = v1.y;
         s_v[ld_r][ld_c8 + 6] = v1.z;
         s_v[ld_r][ld_c8 + 7] = v1.w;
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s_v[ld_r][ld_c8 + i] = 0.0f;
       }
     } else if (v_transposed) {
       // 8 warps x 32 lanes: each warp loads 8 dims x 32 contiguous kv -> 100% coalesced!
@@ -1494,6 +1506,9 @@ __global__ void FlashForwardF32D64ExactKernel(
 #pragma unroll
       for (int i = 0; i < 8; ++i)
         s_v[ld_r][ld_c8 + i] = LoadF32Strided(v_head, ld_c8 + i, kv_base + ld_r, v_nb0, v_nb1);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) s_v[ld_r][ld_c8 + i] = 0.0f;
     }
     __syncthreads();
 

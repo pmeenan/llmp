@@ -652,6 +652,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   void CancelPipelined();
   Status DrainPipelined(bool discard_if_ran = false);
   bool StageHasInPlaceState(std::size_t stage = 0) const noexcept;
+  bool CanPipelineConditional(const planner::StepShape& shape) const noexcept;
   bool HasPendingPipeline() const {
     return pipelined_.has_value() || completed_pipelined_.has_value();
   }

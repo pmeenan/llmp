@@ -2671,10 +2671,13 @@ std::expected<std::vector<api::SystemOneResult>, api::Error> EngineDecision::Dec
     if (values.size() < needs[i].options)
       return std::unexpected(DecisionFailure(500, "the decision head returned too few logits"));
     std::vector<double> logits(values.begin(), values.begin() + needs[i].options);
-    for (const double v : logits)
-      if (!std::isfinite(v))
-        return std::unexpected(
-            DecisionFailure(500, "the decision head returned a non-finite logit"));
+    for (std::size_t option_idx = 0; option_idx < logits.size(); ++option_idx)
+      if (!std::isfinite(logits[option_idx]))
+        return std::unexpected(DecisionFailure(
+            500, std::format("the decision head returned a non-finite logit (option_idx={}, "
+                             "need_rows={}, geom_rows={}, questions={}, options={})",
+                             option_idx, needs[i].rows, geometry_[i].rows, needs[i].questions,
+                             needs[i].options)));
     auto result = DecisionAnswers(*requests[i], prepared[i]->record, logits);
     result.model = requests[i]->model;
     out.push_back(std::move(result));

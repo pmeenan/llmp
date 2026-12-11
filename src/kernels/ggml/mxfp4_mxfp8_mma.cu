@@ -175,18 +175,24 @@ __launch_bounds__(kThreads, kMinBlocks) __global__
   const int64_t x_blk1 = base_block_x + static_cast<int64_t>(x_r1) * stride_row_x;
 
   auto issue_x_one = [&](uint8_t* sx, int r, int v, int64_t row_blk, int kb0) {
+    uint8_t* dst_s = sx + static_cast<size_t>(r) * kRowXBytes + static_cast<size_t>(v) * 16;
     if (r < valid_rows) {
       const int64_t g_off = (row_blk + kb0) * kBlockBytes;
       const uint32_t shift = static_cast<uint32_t>(g_off & 15LL);
       if (v < 5 || shift > 12U) {
         const int64_t g_addr = (g_off & ~15LL) + static_cast<int64_t>(v) * 16LL;
-        uint8_t* dst_s = sx + static_cast<size_t>(r) * kRowXBytes + static_cast<size_t>(v) * 16;
         if (g_addr + 16LL <= total_x_bytes) {
           CpAsyncCg16(dst_s, x + g_addr);
         } else if (g_addr < total_x_bytes) {
           CpAsyncCg16Partial(dst_s, x + g_addr, static_cast<int>(total_x_bytes - g_addr));
+        } else {
+          CpAsyncCg16Partial(dst_s, x, 0);
         }
+      } else {
+        CpAsyncCg16Partial(dst_s, x, 0);
       }
+    } else {
+      CpAsyncCg16Partial(dst_s, x, 0);
     }
   };
 
@@ -451,18 +457,24 @@ __launch_bounds__(kThreads, kMinBlocks) __global__
     for (int step = 0; step < 5; ++step) {
       const int r = x_r[step];
       const int v = x_v[step];
+      uint8_t* dst_s = sx + static_cast<size_t>(r) * kRowXBytes + static_cast<size_t>(v) * 16;
       if (r < valid_rows) {
         const int64_t g_off = (x_blk[step] + kb0) * kBlockBytes;
         const uint32_t shift = static_cast<uint32_t>(g_off & 15LL);
         if (v < 9 || shift > 8U) {
           const int64_t g_addr = (g_off & ~15LL) + static_cast<int64_t>(v) * 16LL;
-          uint8_t* dst_s = sx + static_cast<size_t>(r) * kRowXBytes + static_cast<size_t>(v) * 16;
           if (g_addr + 16LL <= total_x_bytes) {
             CpAsyncCg16(dst_s, x + g_addr);
           } else if (g_addr < total_x_bytes) {
             CpAsyncCg16Partial(dst_s, x + g_addr, static_cast<int>(total_x_bytes - g_addr));
+          } else {
+            CpAsyncCg16Partial(dst_s, x, 0);
           }
+        } else {
+          CpAsyncCg16Partial(dst_s, x, 0);
         }
+      } else {
+        CpAsyncCg16Partial(dst_s, x, 0);
       }
     }
   };

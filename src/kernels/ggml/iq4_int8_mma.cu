@@ -121,18 +121,22 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
       const int r = idx / kRowXU4;
       const int v = idx % kRowXU4;
       const int local_r = kGlu ? (r & (kOutRows - 1)) : r;
+      uint8_t* dst_s = sx + static_cast<size_t>(r) * kRowXBytes + static_cast<size_t>(v) * 16;
       if (local_r < valid_rows) {
         const char* src_ptr = (kGlu && r >= kOutRows) ? x_gate : x;
         const int64_t g_off =
             (base_block_x + static_cast<int64_t>(local_r) * stride_row_x + x_stage) *
             kIq4XsBlockBytes;
         const int64_t g_addr = (g_off & ~15LL) + static_cast<int64_t>(v) * 16LL;
-        uint8_t* dst_s = sx + static_cast<size_t>(r) * kRowXBytes + static_cast<size_t>(v) * 16;
         if (g_addr + 16LL <= total_x_bytes) {
           CpAsyncCg16(dst_s, src_ptr + g_addr);
         } else if (g_addr < total_x_bytes) {
           CpAsyncCg16Partial(dst_s, src_ptr + g_addr, static_cast<int>(total_x_bytes - g_addr));
+        } else {
+          CpAsyncCg16Partial(dst_s, src_ptr, 0);
         }
+      } else {
+        CpAsyncCg16Partial(dst_s, x, 0);
       }
     }
   };
@@ -482,6 +486,7 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
       const int r = idx / kActiveXU4;
       const int v = idx % kActiveXU4;
       const int local_r = kGlu ? (r & (kOutRows - 1)) : r;
+      uint8_t* dst_s = sx + static_cast<size_t>(r) * kRowXBytes + static_cast<size_t>(v) * 16;
       if (local_r < valid_rows) {
         const char* src_ptr = (kGlu && r >= kOutRows) ? x_gate : x;
         const int64_t row_blk = base_block_x + static_cast<int64_t>(local_r) * stride_row_x;
@@ -489,13 +494,18 @@ __launch_bounds__(kNumThreads, kMinBlocks) __global__
         const uint32_t shift = static_cast<uint32_t>(g_off & 15LL);
         if (v < 5 || shift > 8U) {
           const int64_t g_addr = (g_off & ~15LL) + static_cast<int64_t>(v) * 16LL;
-          uint8_t* dst_s = sx + static_cast<size_t>(r) * kRowXBytes + static_cast<size_t>(v) * 16;
           if (g_addr + 16LL <= total_x_bytes) {
             CpAsyncCg16(dst_s, src_ptr + g_addr);
           } else if (g_addr < total_x_bytes) {
             CpAsyncCg16Partial(dst_s, src_ptr + g_addr, static_cast<int>(total_x_bytes - g_addr));
+          } else {
+            CpAsyncCg16Partial(dst_s, src_ptr, 0);
           }
+        } else {
+          CpAsyncCg16Partial(dst_s, src_ptr, 0);
         }
+      } else {
+        CpAsyncCg16Partial(dst_s, x, 0);
       }
     }
 
