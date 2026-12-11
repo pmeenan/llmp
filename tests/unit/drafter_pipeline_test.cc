@@ -1846,5 +1846,70 @@ TEST(DrafterPipelineTest, LiLiCorrHeadEmitMatchesReferenceBothBiasModes) {
   run_mode(/*pre_attn_bias=*/true);
 }
 
+TEST(DrafterPipelineTest, BoltGgufVsNativeSpecParity) {
+  const fs::path kBoltGguf =
+      "/mnt/llm/checkpoints/hf/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF@"
+      "e0fecb69cb3e5e4c5e8a056fa2aec98c78e91246/"
+      "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf";
+  const fs::path kBoltNative =
+      "/mnt/llm/checkpoints/hf/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@"
+      "c6cc2e8ffa353403213d6b9b18aaf8eb684d705a";
+  std::error_code ec;
+  if (!fs::exists(kBoltGguf, ec) || !fs::exists(kBoltNative, ec)) {
+    GTEST_SKIP() << "Archived Nemotron-3.5-Bolt checkpoints not mounted";
+  }
+
+  auto norm = [](const fs::path& p) {
+    auto cp = import::ReadCheckpoint(p);
+    EXPECT_TRUE(cp) << (cp ? "" : cp.error().ToString());
+    auto b = import::NormalizationBound(*cp);
+    EXPECT_TRUE(b) << (b ? "" : b.error().ToString());
+    auto pl = import::Normalize(std::move(*cp), {b->metadata_bytes, b->work_units});
+    EXPECT_TRUE(pl) << (pl ? "" : pl.error().ToString());
+    return std::move(*pl);
+  };
+  auto gguf = norm(kBoltGguf);
+  auto native = norm(kBoltNative);
+
+  const auto& gs = gguf.spec().stages[0];
+  const auto& ns = native.spec().stages[0];
+  ASSERT_EQ(gs.layers.size(), 88U);
+  ASSERT_EQ(gs.layers.size(), ns.layers.size());
+  EXPECT_EQ(gs.folds, ns.folds);
+  EXPECT_TRUE(std::ranges::contains(gs.folds, "ssm.a_neg_exp"));
+
+  for (std::size_t l = 0; l < gs.layers.size(); ++l) {
+    ASSERT_EQ(gs.layers[l].components.size(), ns.layers[l].components.size());
+    const auto& gc = gs.layers[l].components[0];
+    const auto& nc = ns.layers[l].components[0];
+    EXPECT_EQ(gc.kind, nc.kind) << "layer " << l;
+    if (gc.kind == "attention.mamba2") {
+      const auto* g_alog = gc.Find("a_log");
+      EXPECT_TRUE(g_alog == nullptr || !std::get<bool>(g_alog->value))
+          << "layer " << l << " must not double-apply -exp(a) on GGUF ssm_a";
+    }
+    for (const auto& [k, nv] : nc.params) {
+      if (k == "dt_min") continue;  // native explicitly records default 0.0
+      const auto* gp = gc.Find(k);
+      ASSERT_NE(gp, nullptr) << "layer " << l << " missing param " << k;
+      if (const auto* nd = std::get_if<double>(&nv)) {
+        const auto* gd = std::get_if<double>(&gp->value);
+        ASSERT_NE(gd, nullptr) << "layer " << l << " param " << k;
+        EXPECT_FLOAT_EQ(static_cast<float>(*gd), static_cast<float>(*nd))
+            << "layer " << l << " param " << k;
+      } else {
+        EXPECT_EQ(gp->value, nv) << "layer " << l << " param " << k;
+      }
+    }
+    for (const auto& [k, gv] : gc.params) {
+      const auto* np = nc.Find(k);
+      ASSERT_NE(np, nullptr) << "layer " << l << " extra param " << k;
+      if (!std::holds_alternative<double>(gv)) {
+        EXPECT_EQ(gv, np->value) << "layer " << l << " param " << k;
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace llmp::model

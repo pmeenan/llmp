@@ -6036,4 +6036,81 @@ TEST(GgmlLowerTest, QuantizedSingleRowMatMulUsesGuardedRowPrimitive) {
   }
 }
 
+// Regression (LiLiCorr kLcFeatUpW: K=5, N=1024): F16/BF16 mul_mat + 1D F32 bias
+// whose K produces a non-16-byte-aligned row stride (nb[1] = 10 for F16, 20 for F32)
+// must NOT fuse into llmp.mul_mat_cublas_bias (which requires 16-byte aligned operands
+// and strides), falling back cleanly to separate mul_mat + add that pass Validate.
+TEST(GgmlLowerTest, MulMatCublasBiasSkipsUnalignedStride) {
+  const ex::Registry registry = PlanningRegistry(true, true, "llmp.vecq.dense");
+  const pl::DeviceFacts device =
+      kg::CompiledFor(kGb10) ? Gb10() : pl::DeviceFacts{.device_class = "sm_86", .arch = 86};
+  const pl::PlanOptions base_opts{
+      .written = &kg::WrittenBytes,
+      .within = &kg::WithinRoot,
+      .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
+  constexpr std::uint64_t kK = 5;
+  constexpr std::uint64_t kN = 1024;
+  constexpr std::uint64_t kM = 32;
+
+  for (const auto w_enc : {llmp::format::Encoding::kF16, llmp::format::Encoding::kBF16}) {
+    ir::Builder b;
+    const ir::WeightRef w_ref{.component = 0, .role = 1};
+    const ir::WeightRef b_ref{.component = 0, .role = 2};
+    const auto w = b.Weight(ir::Dense(w_enc, ir::ShapeOf({kK, kN})), w_ref);
+    const auto bias = b.Weight(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kN})), b_ref);
+    const auto x = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kK, kM})));
+    const auto mm = b.MatMul(w, x);
+    const auto y = b.Add(mm, bias);
+    b.Output(y);
+
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures}},
+        .weights = {{.tensor = w,
+                     .ref = w_ref,
+                     .parts = {{"feat_up_w", llmp::format::PartRole::kData}}},
+                    {.tensor = bias,
+                     .ref = b_ref,
+                     .parts = {{"feat_up_b", llmp::format::PartRole::kData}}}},
+        .state = {},
+    };
+    const pl::StepShape shape{
+        .phase = pl::Phase::kDraft,
+        .segments = {{.rows = static_cast<std::uint32_t>(kM),
+                      .outputs = static_cast<std::uint32_t>(kM)}},
+    };
+    pl::PlanOptions opts = base_opts;
+    opts.staged = {x};
+    opts.shape = &shape;
+    const auto plan = pl::Plan(step.graph.Clone(), registry, device, {}, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 26U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef& ref, llmp::format::PartRole) -> std::uint64_t {
+      return ref.role == 1 ? 0x60000000ULL : 0x60100000ULL;
+    };
+    // LowerStep validates every lowered step (including CheckMulMatCublasBias);
+    // before the fix this failed with "llmp.mul_mat_cublas_bias requires 16-byte aligned operands".
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+
+    bool saw_fused = false;
+    bool saw_mm = false;
+    bool saw_add = false;
+    for (const auto& s : lowered->plan.steps) {
+      if (s.implementation == kg::kMulMatCublasBiasName) saw_fused = true;
+      if (s.operation == ir::Primitive(ir::Op::kMatMul)) saw_mm = true;
+      if (s.operation == ir::Primitive(ir::Op::kAdd)) saw_add = true;
+    }
+    EXPECT_FALSE(saw_fused) << "unaligned K=5 must not fuse into llmp.mul_mat_cublas_bias";
+    EXPECT_TRUE(saw_mm);
+    EXPECT_TRUE(saw_add);
+  }
+}
+
 }  // namespace

@@ -3752,7 +3752,9 @@ bool MulMatCublasBiasPairs(const ggml_tensor* mm, const ggml_tensor* add) {
   return m > 0 && (m & 3) == 0 && n >= 16 && k > 0 && x->ne[0] == k && mm->ne[0] == m &&
          mm->ne[1] == n && add->ne[0] == m && add->ne[1] == n && b->ne[0] == m &&
          ggml_nelements(b) == m && ggml_is_contiguous(w) && ggml_is_contiguous(x) &&
-         ggml_is_contiguous(b) && ggml_is_contiguous(add);
+         ggml_is_contiguous(b) && ggml_is_contiguous(add) && detail::AlignedEverywhere(w, 16) &&
+         detail::AlignedEverywhere(x, 16) && detail::AlignedEverywhere(add, 16) &&
+         detail::Aligned(b, 16);
 }
 
 std::expected<void, KernelFailure> CheckMulMatCublasBias(const ggml_tensor* mm,

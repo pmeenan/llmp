@@ -4917,6 +4917,12 @@ TEST(SpecTest, NemotronHBoltGgufLatentMoeHeterogeneousPuzzleBlocks) {
             static_cast<std::int64_t>(kExpHidden3));
   EXPECT_EQ(std::get<std::int64_t>(layers[3].components[0].Find("latent_dim")->value),
             static_cast<std::int64_t>(kLatent));
+  // Regression: GGUF blk.*.ssm_a already stores -exp(A_log), so NemotronHDialect
+  // must preserve kNemotronHFolds (ssm.a_neg_exp) and leave mamba.a_log false.
+  const auto& stage_folds = plan->spec().stages[0].folds;
+  EXPECT_TRUE(std::ranges::contains(stage_folds, "ssm.a_neg_exp"));
+  const auto* a_log = layers[0].components[0].Find("a_log");
+  EXPECT_TRUE(a_log == nullptr || !std::get<bool>(a_log->value));
   const auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
   EXPECT_TRUE(valid.has_value()) << (valid ? "" : valid.error());
 }

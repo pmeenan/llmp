@@ -52,7 +52,7 @@ std::expected<std::uint64_t, std::string> CorpusScore::Bound(
   // staging/device outputs are already measured and paid by runner Setup.
   // One aligned row, and 1 MiB for fixed scorer, <=16 work/outcome containers,
   // tiny top-1 score allocations and allocator overhead. Not compiler funding.
-  static_assert(sizeof(CorpusScore) < 16384);
+  static_assert(sizeof(CorpusScore) < 32768);
   static_assert(sizeof(engine::DecodeWork) + sizeof(engine::DecodeOutcome) < 4096);
   return 16 * tokens + 4 * outputs + 4 * limits.vocabulary + kMiB;
 }

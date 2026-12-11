@@ -2649,6 +2649,9 @@ std::vector<std::string> SourceKeys(const Mapping& m) {
 Status ValidateMapping(const Mapping& m) {
   const std::string where = std::format("mapping {}", m.architecture);
   if (m.dialects.size() > kMaxMappingRules) return Refuse(where, "too many source dialects");
+  if (!m.dialects.empty() && !m.folds.empty() &&
+      std::ranges::all_of(m.dialects, [](const SourceDialect& d) { return d.folds.empty(); }))
+    return Refuse(where, "mapping with source dialects must declare folds on its dialects");
   for (const auto& d : m.dialects) {
     if (!MatchesArchitecture(m, d.architecture) ||
         !std::ranges::contains(m.containers, d.container))
