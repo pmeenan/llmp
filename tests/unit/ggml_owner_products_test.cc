@@ -1251,6 +1251,39 @@ TEST(GgmlBf16VectorSelectionTest, Bf16Vec128Accepts3DStridedMlaWeightsAndPermute
   ir::ProductParams params{};
   constexpr std::uint64_t kHeads = 32;
 
+  // Mistral-Small-4 MLA attn_k_b [64, 256, 32] with Permute(q_nope, {0, 2, 1, 3}) where nb[1] > nb[2].
+  for (const std::uint64_t rows : {1ULL, 2ULL, 4ULL, 8ULL}) {
+    const std::uint64_t x_nb2 = 64ULL * 4ULL;
+    const std::uint64_t x_nb1 = kHeads * x_nb2;
+    std::array operands{
+        ex::OperandFormat{
+            .operand = 0,
+            .encoding = Encoding::kBF16,
+            .ne = {64, 256, kHeads, 1},
+            .memory = ex::OperandMemory{{2, 128, 128 * 256, 128 * 256 * kHeads}, 0, 256}},
+        ex::OperandFormat{
+            .operand = 1,
+            .encoding = Encoding::kF32,
+            .ne = {64, rows, kHeads, 1},
+            .memory = ex::OperandMemory{{4, x_nb1, x_nb2, x_nb1 * rows}, 0, 256}},
+        ex::OperandFormat{
+            .operand = ex::kOutputOperand,
+            .encoding = Encoding::kF32,
+            .ne = {256, rows, kHeads, 1},
+            .memory = ex::OperandMemory{
+                {4, 256 * 4, 256 * 4 * rows, 256 * 4 * rows * kHeads}, 0, 256}}};
+    const ex::CapabilityQuery query{.op = ir::Primitive(ir::Op::kMatMul),
+                                    .operands = operands,
+                                    .rows = rows,
+                                    .k = 64,
+                                    .n = 256,
+                                    .arch = 121,
+                                    .features = ex::FeaturesForArch(121),
+                                    .tuned = {},
+                                    .params = std::as_bytes(std::span(&params, 1))};
+    EXPECT_TRUE(capability->accepts(query)) << "attn_k_b rows=" << rows;
+  }
+
   // Mistral-Small-4 MLA w_kb [128, 256, 32] with Permute(q_nope, {0, 2, 1, 3}) where nb[1] > nb[2].
   for (const std::uint64_t rows : {1ULL, 2ULL, 4ULL, 8ULL}) {
     const std::uint64_t x_nb2 = 128ULL * 4ULL;
@@ -1319,8 +1352,35 @@ TEST(GgmlBf16VectorSelectionTest, Bf16Vec128Accepts3DStridedMlaWeightsAndPermute
     EXPECT_TRUE(capability->accepts(query)) << "w_vb rows=" << rows;
   }
 
-  // Reject 3D with K < 128, K % 16 != 0, or unaligned nb[2].
+  // Reject 3D with K < 64, K % 16 != 0, or unaligned nb[2].
   {
+    std::array small_k_ops{
+        ex::OperandFormat{.operand = 0,
+                          .encoding = Encoding::kBF16,
+                          .ne = {48, 128, kHeads, 1},
+                          .memory = ex::OperandMemory{{2, 96, 96 * 128, 96 * 128 * kHeads},
+                                                      0, 256}},
+        ex::OperandFormat{.operand = 1,
+                          .encoding = Encoding::kF32,
+                          .ne = {48, 4, kHeads, 1},
+                          .memory = ex::OperandMemory{{4, 192, 192 * 4, 192 * 4 * kHeads},
+                                                      0, 256}},
+        ex::OperandFormat{.operand = ex::kOutputOperand,
+                          .encoding = Encoding::kF32,
+                          .ne = {128, 4, kHeads, 1},
+                          .memory = ex::OperandMemory{{4, 512, 512 * 4, 512 * 4 * kHeads},
+                                                      0, 256}}};
+    const ex::CapabilityQuery small_k{.op = ir::Primitive(ir::Op::kMatMul),
+                                      .operands = small_k_ops,
+                                      .rows = 4,
+                                      .k = 48,
+                                      .n = 128,
+                                      .arch = 121,
+                                      .features = ex::FeaturesForArch(121),
+                                      .tuned = {},
+                                      .params = std::as_bytes(std::span(&params, 1))};
+    EXPECT_FALSE(capability->accepts(small_k));
+
     std::array bad_k_ops{
         ex::OperandFormat{.operand = 0,
                           .encoding = Encoding::kBF16,

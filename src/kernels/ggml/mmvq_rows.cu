@@ -1818,20 +1818,22 @@ __global__ void __launch_bounds__(kWarps * 32, (kRows <= 4 ? (24 / kWarps) : (16
   }
 }
 
-// Sub-warp 256-bit streaming BF16/F16 GEMV with PDL for exact K=128 (quarter-warp,
-// 8 lanes/row, 4 rows/warp) and K=256 (half-warp, 16 lanes/row, 2 rows/warp),
-// supporting 3D strided batches (e.g. MLA w_kb [128, 256, 32] and strided w_vb
-// [256, 128, 32] with permuted q_nope/out_4d). Every kRows uses the identical
-// sub-warp K-partition and xor-shuffle reduction tree, keeping C1..C32 bit-exact.
+// Sub-warp 256-bit streaming BF16/F16 GEMV with PDL for exact K=64 (eighth-warp,
+// 4 lanes/row, 8 rows/warp), K=128 (quarter-warp, 8 lanes/row, 4 rows/warp),
+// and K=256 (half-warp, 16 lanes/row, 2 rows/warp), supporting 3D strided
+// batches (e.g. MLA attn_k_b [64, 256, 32], w_kb [128, 256, 32], and strided
+// w_vb [256, 128, 32] with permuted q_nope/out_4d). Every kRows uses the
+// identical sub-warp K-partition and xor-shuffle reduction tree, keeping
+// C1..C32 bit-exact.
 template <typename WeightT, int kRows, int kSubWarpLanes, int kWarps>
 __global__ void __launch_bounds__(kWarps * 32, (kRows <= 4 ? (24 / kWarps) : (16 / kWarps)))
     Float16Vec256SubWarpPdlKernel(const WeightT* weights, const float* input,
                                   float* __restrict__ dst, int k, int n, std::size_t w_nb1,
                                   std::size_t w_nb2, std::size_t in_nb1, std::size_t in_nb2,
                                   std::int64_t dst_stride_b) {
-  static_assert(kSubWarpLanes == 8 || kSubWarpLanes == 16);
+  static_assert(kSubWarpLanes == 4 || kSubWarpLanes == 8 || kSubWarpLanes == 16);
   constexpr int kRowsPerWarp = 32 / kSubWarpLanes;
-  constexpr int kShift = (kSubWarpLanes == 8) ? 3 : 4;
+  constexpr int kShift = (kSubWarpLanes == 4) ? 2 : ((kSubWarpLanes == 8) ? 3 : 4);
   constexpr int kMask = kSubWarpLanes - 1;
   (void)k;
 
@@ -1976,6 +1978,17 @@ void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
   const bool w_aligned32 = (reinterpret_cast<std::uintptr_t>(weights) % 32U) == 0U &&
                            (w_nb1 % 32U) == 0U && (ne2 == 1 || (w_nb2 % 32U) == 0U);
   if (w_aligned32 && (k & 15) == 0) {
+    if (k == 64) {
+      constexpr int kSubWarpLanes = 4;
+      constexpr int kWarps = 2;
+      constexpr int kRowsPerBlock = kWarps * (32 / kSubWarpLanes);
+      const dim3 grid(static_cast<unsigned int>((n + kRowsPerBlock - 1) / kRowsPerBlock),
+                      static_cast<unsigned int>(ne2));
+      LaunchFloat16Vec256Pdl(Float16Vec256SubWarpPdlKernel<WeightT, kRows, kSubWarpLanes, kWarps>,
+                             grid, kWarps * 32, device, stream, allow_pdl, weights, input, dst, k,
+                             n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
+      return;
+    }
     if (k == 128) {
       constexpr int kSubWarpLanes = 8;
       constexpr int kWarps = 2;
