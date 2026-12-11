@@ -962,7 +962,11 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
 // the same arithmetic whatever else the block computes.
 template <ggml_type type, int R, int W, int P, bool kGlu, bool kWarpRows, bool kBias = false,
           bool kColdWeights = false>
-__launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
+__launch_bounds__(W * 32,
+                  (kWarpRows && W == 4 && P == 2 && !kGlu)
+                      ? 6
+                      : ((kWarpRows && W == 4 && P == 4 && !kGlu) ? 5 : 1))
+    __global__ void VecQKernel(const VecQDesc a) {
   constexpr int qk = ggml_cuda_type_traits<type>::qk;
   constexpr int qi = ggml_cuda_type_traits<type>::qi;
   constexpr int vdr = VdrOf(type);
@@ -2388,6 +2392,7 @@ constexpr Variant kVariants[] = {
     {"warp r4 w2 p4", 4, 2, 4, true},       {"block r4 w4 p4", 4, 4, 4, false},
     {"block r2 w2 p4", 2, 2, 4, false},     {"block r1 w2 p4", 1, 2, 4, false},
     {"mma m16n8 w4 p16", 16, 4, 16, false}, {"block r1 w4 p16", 1, 4, 16, false},
+    {"warp r2 w4 p2", 2, 4, 2, true},
 };
 
 // The four-token sibling of each one-token configuration: the same rows,
@@ -2415,6 +2420,17 @@ int FourTokenSibling(int variant) {
     default:
       return variant;  // already four tokens a pass
   }
+}
+
+// The two-token sibling of a one-token warp-rows configuration for sparse
+// routed MoE (tokens * used * 4 <= n_experts): halves the accumulator register
+// footprint so P=2 fits at 6 blocks/SM (24 warps/SM, <=85 regs) while any rare
+// expert with n > 2 cleanly takes ceil(n / 2) passes with identical arithmetic.
+int TwoTokenSibling(int variant) {
+  if (variant == 4) {
+    return 18;
+  }
+  return FourTokenSibling(variant);
 }
 constexpr int kVariantCount = static_cast<int>(sizeof(kVariants) / sizeof(kVariants[0]));
 
@@ -2550,6 +2566,9 @@ void LaunchVariant(const VecQDesc& d, int variant, cudaStream_t stream) {
                     type == GGML_TYPE_Q8_0) {
         Launch<type, 1, 4, 16, false>(d, stream);
       }
+      break;
+    case 18:
+      Launch<type, 2, 4, 2, true>(d, stream);
       break;
     default:
       return;
@@ -2962,6 +2981,10 @@ int DefaultVariant(ggml_type type, const VecQDesc& d) {
     } else if (r.device == SchedDevice::kAmperePlus) {
       if (!OnAmperePlus()) continue;
     }
+    if (r.variant == 8 && routed && d.tokens >= 2 && !has_bias && d.n_experts > 0 &&
+        (static_cast<std::int64_t>(d.tokens) * d.used * 4) <= d.n_experts) {
+      return 18;
+    }
     return r.variant == kScalarMmvq ? ScalarMmvqVariant(type, d) : r.variant;
   }
   return 0;
@@ -3302,10 +3325,15 @@ std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* n
            w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q4_1 || w->type == GGML_TYPE_Q5_0 ||
            w->type == GGML_TYPE_Q5_1 || w->type == GGML_TYPE_IQ4_NL);
       if ((!routed && a.w_bias == nullptr && a.g_bias == nullptr) || routed_p4) {
+        const bool routed_sparse_p2 =
+            routed_p4 && a.n_experts > 0 &&
+            (static_cast<std::int64_t>(a.tokens) * a.used * 4) <= a.n_experts;
         if (!routed && !grouped && gate == nullptr && a.tokens >= 9 && variant == 0 &&
             (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K ||
              w->type == GGML_TYPE_Q8_0)) {
           variant = 17;
+        } else if (routed_sparse_p2) {
+          variant = TwoTokenSibling(variant);
         } else {
           variant = FourTokenSibling(variant);
         }

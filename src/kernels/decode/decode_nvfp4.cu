@@ -2374,6 +2374,27 @@ Status LaunchNvfp4StagedAtomsSafeDepth(const Args& a, Stream stream) {
   return LaunchNvfp4StagedAtomsSafe<Cols, Outs, Regions, 1>(a, stream);
 }
 
+std::uint32_t Nvfp4DeviceSmCount() {
+  static std::array<std::atomic<std::uint32_t>, 16> cached{};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return 0U;
+  if (static_cast<std::size_t>(dev) < cached.size()) {
+    const std::uint32_t v = cached[static_cast<std::size_t>(dev)].load(std::memory_order_acquire);
+    if (v != 0U) return v;
+  }
+  int sms = 0;
+  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+      sms <= 0) {
+    (void)cudaGetLastError();
+    return 0U;
+  }
+  const auto count = static_cast<std::uint32_t>(sms);
+  if (static_cast<std::size_t>(dev) < cached.size()) {
+    cached[static_cast<std::size_t>(dev)].store(count, std::memory_order_release);
+  }
+  return count;
+}
+
 template <int Cols, int Regions>
 std::optional<Status> TryLaunchNvfp4StagedAtomsSafe(const Args& a, Stream stream) {
   const int forced = AtomOutsDiagnostic();
@@ -2388,6 +2409,13 @@ std::optional<Status> TryLaunchNvfp4StagedAtomsSafe(const Args& a, Stream stream
     if (narrow_outs4) outs = 2;
     while (outs > 1 && !StagedAtomsFit<Nvfp4Atoms>(a, 2 * outs, Regions, staged_scales)) outs /= 2;
     if (Regions == 2 && Cols <= 2 && outs == 1) return std::nullopt;
+    if (outs == 2) {
+      const std::uint32_t nsm = Nvfp4DeviceSmCount();
+      if (nsm > 0U && ((a.outputs / kStagedRows) * (32U / 4U)) < (4U * nsm) &&
+          StagedAtomsFit<Nvfp4Atoms>(a, 2, Regions, staged_scales)) {
+        outs = 1;
+      }
+    }
   }
   if (outs <= 0 || a.rows == 0 ||
       !StagedAtomsFit<Nvfp4Atoms>(a, 2 * outs, Regions, staged_scales)) {

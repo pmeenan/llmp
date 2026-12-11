@@ -1700,7 +1700,7 @@ __global__ void __launch_bounds__(kBlockSize)
 // pipelining (u_nxt) for kRows <= 4. Dispatch depends strictly on (k, n), never
 // on kRows, so C1..C32 share the exact same 32-lane K-reduction tree.
 template <typename WeightT, int kRows, int kOutRows, int kWarps>
-__global__ void __launch_bounds__(kWarps * 32, (kRows <= 4 ? 4 : 2))
+__global__ void __launch_bounds__(kWarps * 32, (kRows <= 4 ? (24 / kWarps) : (16 / kWarps)))
     Float16Vec256WarpPdlKernel(const WeightT* weights, const float* input, float* __restrict__ dst,
                                int k, int n) {
   const int tid = static_cast<int>(threadIdx.x);
@@ -2412,7 +2412,7 @@ void LaunchFloat16Vec256PdlSiblings(KernelFn fn, unsigned int blocks, unsigned i
 // __syncthreads(), and warp-0 reduction) and uses the exact same 32-lane
 // K-reduction tree as Float16Vec256WarpPdlKernel (bit-exact C1..C8).
 template <typename WeightT, int kRows, int kOutRows, int kWarps>
-__global__ void __launch_bounds__(kWarps * 32, (kRows <= 4 ? 4 : 2))
+__global__ void __launch_bounds__(kWarps * 32, (kRows <= 4 ? (24 / kWarps) : (16 / kWarps)))
     Float16Vec256WarpPdlSiblingsKernel(__grid_constant__ const Bf16SiblingsKernelParams params,
                                        const float* input, int k) {
   const int bid = static_cast<int>(blockIdx.x);

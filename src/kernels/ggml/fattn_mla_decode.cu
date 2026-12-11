@@ -50,7 +50,7 @@ namespace llmp::kernels::ggml {
 namespace {
 
 constexpr int kTileKv = 16;
-constexpr int kMinCellsPerSplit = 32;
+constexpr int kMinCellsPerSplit = 64;
 constexpr int kMaxSplits = 48;
 constexpr std::uint64_t kAlign = 256;
 
