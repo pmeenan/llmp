@@ -110,10 +110,21 @@ class ArtifactLeaseTracker {
   std::uint64_t NextGeneration();
   void EnsureGenerationAtLeast(std::uint64_t min_gen);
 
+  // Attaches a durable JSON file for removal generations, loading any existing
+  // entries and advancing `next_generation_` past the highest stored
+  // generation. Subsequent `RecordRemoval` / `RecordRemovalDurable` calls
+  // atomically persist the updated map to this file.
+  std::expected<void, std::string> AttachRemovalGenerationFile(
+      const std::filesystem::path& path);
+
   // Records that `artifact_id` was removed at a fresh generation. Call while
   // holding the removal gate before `FinishRemoval` so subsequent grants from
   // earlier-submitted imports observe the removal generation.
   std::uint64_t RecordRemoval(std::string_view artifact_id);
+
+  // Like `RecordRemoval`, but surfaces any persistence error when a removal
+  // generation file is attached.
+  std::expected<std::uint64_t, std::string> RecordRemovalDurable(std::string_view artifact_id);
 
   // Returns the latest removal generation for `artifact_id`, or 0 if never removed.
   std::uint64_t RemovalGeneration(std::string_view artifact_id) const;
@@ -130,6 +141,7 @@ class ArtifactLeaseTracker {
   std::set<std::string, std::less<>> removing_;
   std::uint64_t next_generation_ = 1;
   std::map<std::string, std::uint64_t, std::less<>> removal_generation_;
+  std::filesystem::path removal_generation_file_;
 };
 
 // Checks whether any other artifact or composition manifest in `installed_store`

@@ -17,6 +17,7 @@
 #include <cstring>
 #include <ctime>
 #include <format>
+#include <limits>
 #include <queue>
 #include <random>
 #include <sstream>
@@ -32,6 +33,7 @@
 #include "import/checkpoint.h"
 #include "import/files.h"
 #include "import/reader.h"
+#include "import/writer.h"
 #include "platform/confine.h"
 #include "platform/files.h"
 #include "platform/job.h"
@@ -161,6 +163,75 @@ std::expected<void, std::string> AtomicWriteFile(const std::filesystem::path& pa
     ::close(dfd);
   }
   return {};
+}
+
+constexpr std::string_view kRemovalGenerationsFilename = "removal_generations.json";
+
+std::string SerializeRemovalGenerations(
+    const std::map<std::string, std::uint64_t, std::less<>>& gens) {
+  std::ostringstream out;
+  out << '{';
+  bool first = true;
+  for (const auto& [id, gen] : gens) {
+    if (!first) out << ',';
+    first = false;
+    out << JsonEscape(id) << ':' << gen;
+  }
+  out << "}\n";
+  return out.str();
+}
+
+std::expected<void, std::string> LoadRemovalGenerationsFromFile(
+    const std::filesystem::path& path,
+    std::map<std::string, std::uint64_t, std::less<>>& out, std::uint64_t& next_generation) {
+  if (path.empty()) return {};
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(path, ec);
+  if (ec == std::errc::no_such_file_or_directory) {
+    return {};
+  }
+  if (ec) {
+    return std::unexpected(std::format("cannot inspect removal generations '{}': {}", path.string(),
+                                       ec.message()));
+  }
+  if (std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st)) {
+    return std::unexpected(
+        std::format("removal generations '{}' is not a regular file", path.string()));
+  }
+  auto text = platform::ReadSmallFile(path, std::size_t{4} << 20U);
+  if (!text) {
+    return std::unexpected(std::format("cannot read removal generations '{}': {}", path.string(),
+                                       text.error().message()));
+  }
+  auto doc = base::json::Parse(*text);
+  if (!doc || !doc->root().is_object()) {
+    return std::unexpected(std::format("corrupt removal generations '{}'", path.string()));
+  }
+  const base::json::Value& root = doc->root();
+  for (std::size_t i = 0; i < root.size(); ++i) {
+    const std::string_view key = root.key(i);
+    const auto val = root.member(i).uint64();
+    if (key.empty() || !val) continue;
+    auto& slot = out[std::string(key)];
+    if (*val > slot) slot = *val;
+    if (*val >= next_generation) {
+      next_generation = *val < std::numeric_limits<std::uint64_t>::max() ? *val + 1 : *val;
+    }
+  }
+  return {};
+}
+
+// Reconciles any interrupted fallback replacement (`replace-backup-*`) left in
+// `<installed_store>/.staging` by acquiring and immediately releasing
+// `StoreLock`. Best-effort when another active import holds `StoreLock` (that
+// importer already reconciled orphaned backups on lock acquisition).
+void ReconcileInterruptedReplacementsIfPresent(const std::filesystem::path& installed_store) {
+  if (installed_store.empty()) return;
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(installed_store / ".staging", ec);
+  if (!ec && !std::filesystem::is_symlink(st) && std::filesystem::is_directory(st)) {
+    (void)import::StoreLock::Acquire(installed_store);
+  }
 }
 
 std::filesystem::path StripTrailingEmpty(std::filesystem::path p) {
@@ -545,11 +616,34 @@ void ArtifactLeaseTracker::EnsureGenerationAtLeast(std::uint64_t min_gen) {
   }
 }
 
-std::uint64_t ArtifactLeaseTracker::RecordRemoval(std::string_view artifact_id) {
+std::expected<void, std::string> ArtifactLeaseTracker::AttachRemovalGenerationFile(
+    const std::filesystem::path& path) {
+  std::lock_guard<std::mutex> lock(mu_);
+  removal_generation_file_ = path;
+  return LoadRemovalGenerationsFromFile(removal_generation_file_, removal_generation_,
+                                        next_generation_);
+}
+
+std::expected<std::uint64_t, std::string> ArtifactLeaseTracker::RecordRemovalDurable(
+    std::string_view artifact_id) {
   std::lock_guard<std::mutex> lock(mu_);
   const std::uint64_t gen = next_generation_++;
   removal_generation_[std::string(artifact_id)] = gen;
+  if (!removal_generation_file_.empty()) {
+    if (auto saved = AtomicWriteFile(removal_generation_file_,
+                                     SerializeRemovalGenerations(removal_generation_));
+        !saved) {
+      return std::unexpected(saved.error());
+    }
+  }
   return gen;
+}
+
+std::uint64_t ArtifactLeaseTracker::RecordRemoval(std::string_view artifact_id) {
+  if (auto recorded = RecordRemovalDurable(artifact_id); recorded) {
+    return *recorded;
+  }
+  return RemovalGeneration(artifact_id);
 }
 
 std::uint64_t ArtifactLeaseTracker::RemovalGeneration(std::string_view artifact_id) const {
@@ -654,6 +748,16 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
   if (!IsValidArtifactId(artifact_id)) {
     return std::unexpected(std::format("invalid artifact ID '{}'", artifact_id));
   }
+
+  // Reconcile any interrupted fallback replacement (`replace-backup-*`) left
+  // in `.staging` before checking presence or dependents so:
+  // 1) a composition temporarily sitting in `.staging` is restored first and
+  //    cannot have its referenced components deleted out from under it; and
+  // 2) deleting an artifact that was itself interrupted mid-replacement
+  //    restores and deletes it cleanly instead of returning not-found and
+  //    letting a later `StoreLock::Acquire` resurrect it.
+  ReconcileInterruptedReplacementsIfPresent(installed_store);
+
   const std::filesystem::path target = installed_store / artifact_id;
   std::error_code ec;
   const auto st = std::filesystem::symlink_status(target, ec);
@@ -684,7 +788,8 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
     ~RemovalGuard() { tracker.FinishRemoval(id); }
   } guard{leases, std::string(artifact_id)};
 
-  // Re-check dependents after acquiring exclusive removal gate.
+  // Reconcile again and re-check dependents after acquiring exclusive removal gate.
+  ReconcileInterruptedReplacementsIfPresent(installed_store);
   auto dep2 = FindDependentArtifact(installed_store, artifact_id);
   if (!dep2) {
     return std::unexpected(std::format("cannot verify dependents of artifact '{}': {}",
@@ -760,9 +865,14 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
     return std::unexpected(std::format("cannot move artifact '{}' to staging: {}", artifact_id,
                                        std::strerror(errno)));
   }
-  // Linearization point: record the removal generation while still holding the
-  // exclusive removal gate so earlier-submitted imports cannot undo this DELETE.
-  (void)leases.RecordRemoval(artifact_id);
+  // Linearization point: record and durably persist the removal generation
+  // while still holding the exclusive removal gate so earlier-submitted
+  // imports cannot undo this DELETE (even across restarts).
+  if (auto recorded = leases.RecordRemovalDurable(artifact_id); !recorded) {
+    return std::unexpected(std::format(
+        "artifact '{}' moved to staging, failed to persist removal generation: {}", artifact_id,
+        recorded.error()));
+  }
   std::filesystem::remove_all(tomb, ec);
   if (ec) {
     return std::unexpected(
@@ -777,7 +887,16 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
 JobManager::JobManager(JobRunnerConfig config, JobExecutor executor)
     : config_(std::move(config)),
       executor_(std::move(executor)),
-      jobs_dir_(config_.state_dir / "jobs") {}
+      jobs_dir_(config_.state_dir / "jobs") {
+  if (!config_.state_dir.empty()) {
+    const std::filesystem::path gen_file = jobs_dir_ / kRemovalGenerationsFilename;
+    if (config_.leases != nullptr) {
+      (void)config_.leases->AttachRemovalGenerationFile(gen_file);
+    } else {
+      (void)LoadRemovalGenerationsFromFile(gen_file, removal_generation_, next_generation_);
+    }
+  }
+}
 
 JobManager::~JobManager() {
   {
@@ -817,6 +936,10 @@ std::uint64_t JobManager::RecordArtifactRemoval(std::string_view artifact_id) {
     next_generation_ = gen + 1;
   }
   removal_generation_[std::string(artifact_id)] = gen;
+  if (config_.leases == nullptr && !config_.state_dir.empty()) {
+    (void)AtomicWriteFile(jobs_dir_ / kRemovalGenerationsFilename,
+                          SerializeRemovalGenerations(removal_generation_));
+  }
   return gen;
 }
 
@@ -842,12 +965,26 @@ std::expected<std::size_t, std::string> JobManager::RecoverOnStartup() {
     return 0;
   }
 
+  const std::filesystem::path gen_file = jobs_dir_ / kRemovalGenerationsFilename;
+  if (config_.leases != nullptr) {
+    if (auto attached = config_.leases->AttachRemovalGenerationFile(gen_file); !attached) {
+      return std::unexpected(attached.error());
+    }
+  } else {
+    if (auto loaded =
+            LoadRemovalGenerationsFromFile(gen_file, removal_generation_, next_generation_);
+        !loaded) {
+      return std::unexpected(loaded.error());
+    }
+  }
+
   std::size_t settled = 0;
   std::set<std::string> queued_keys;
   for (const auto& entry : std::filesystem::directory_iterator(jobs_dir_, ec)) {
     if (ec) break;
     if (!entry.is_regular_file(ec) || ec) continue;
     if (entry.path().extension() != ".json") continue;
+    if (entry.path().filename() == kRemovalGenerationsFilename) continue;
     auto text = platform::ReadSmallFile(entry.path(), std::size_t{1} << 20U);
     if (!text) continue;
     auto parsed = ParseJobRecord(*text);
@@ -1177,6 +1314,8 @@ void JobManager::MonitorRecoveredJob(std::string job_id, std::shared_ptr<ActiveR
     (void)platform::RemoveCgroup(cgroup_path);
   }
 
+  const bool should_reconcile_store =
+      !stopping && pub_granted && !config_.installed_dir.empty();
   std::vector<ArtifactLeaseTracker::Lease> leases_to_release;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1213,6 +1352,12 @@ void JobManager::MonitorRecoveredJob(std::string job_id, std::shared_ptr<ActiveR
       }
     }
     cv_.notify_all();
+  }
+  if (should_reconcile_store) {
+    // Reconcile any interrupted fallback replacement (`replace-backup-*`)
+    // before releasing dependency leases so a restored composition is visible
+    // in `installed_dir` before any DELETE on its referenced components.
+    ReconcileInterruptedReplacementsIfPresent(config_.installed_dir);
   }
   leases_to_release.clear();
 }
@@ -1610,6 +1755,7 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
     }
   }
 
+  bool should_reconcile_store = false;
   std::vector<ArtifactLeaseTracker::Lease> leases_to_release;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1617,6 +1763,7 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
     if (it != jobs_.end()) {
       JobRecord& rec = it->second;
       const std::string conflict_key = rec.conflict_key;
+      should_reconcile_store = rec.publication_granted && !config_.installed_dir.empty();
       if (rec.status == JobStatus::kRunning) {
         if (outcome && (!run->cancel_requested.load() || rec.publication_granted)) {
           rec.status = JobStatus::kSucceeded;
@@ -1652,6 +1799,12 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
       ScheduleNextLocked(conflict_key);
     }
     cv_.notify_all();
+  }
+  if (should_reconcile_store) {
+    // Reconcile any interrupted fallback replacement (`replace-backup-*`)
+    // before releasing publication/dependency leases so a restored composition
+    // is visible in `installed_dir` before any DELETE on its components.
+    ReconcileInterruptedReplacementsIfPresent(config_.installed_dir);
   }
   leases_to_release.clear();
 }

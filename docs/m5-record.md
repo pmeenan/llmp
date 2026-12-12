@@ -192,13 +192,25 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     UTF-16 surrogate pairs as 1 decoded character while rejecting lone surrogates
     (`cpu`: `59/59`; `spark` `m5-r14-merge-check`: `59/59`, `sources.lock` valid,
     `llmp-runtime` curl-free, `rc=0`).
-  - M5-R13 (#1, #2 & #5): Renamed completed fallback backups to `retired-backup-*`
+  - `13249f4b` (M5-R13, #1, #2 & #5): Renamed completed fallback backups to `retired-backup-*`
     (and retired leftover backups in `RemoveArtifactQuiesced`) so deleted models
     can never reappear, persisted `leased_artifact_ids` (including reused
     dependencies) and re-acquired them on startup recovery, and separated
     `stop_monitors_` from graceful shutdown draining so queued import jobs finish
     cleanly (`cpu`: `54/54`; `spark` `m5-r13-merge-check`: `54/54`, `llmp-runtime`
     curl-free, `rc=0`).
+- **Post-closeout external correctness review round 6 (all 3 findings fixed & verified):**
+  - `70dd2d99` (M5-R16, #3): Shared the surrogate-aware Unicode escape rule in
+    `kBasicEscape` (`0002-llmp-json-string-escapes.patch`) so plain strings,
+    `minLength: 0`, and bounded strings all reject isolated surrogates and
+    accept valid surrogate pairs (`cpu`: `59/59`; `spark` `m5-r16-merge-check`:
+    `59/59`, `sources.lock` valid, `llmp-runtime` curl-free, `rc=0`).
+  - M5-R15 (#1 & #2): Persisted per-artifact `removal_generations.json` across
+    restarts (reloaded in `RecoverOnStartup` before scheduling queued jobs) and
+    reconciled interrupted `replace-backup-*` entries via non-blocking
+    `StoreLock::Acquire` before releasing publish leases and before `DELETE`
+    existence/dependency checks (`cpu`: `6/6` + `26/26` + `19/19`; `spark`
+    `m5-r15-merge-check`: `56/56`, `llmp-runtime` curl-free, `rc=0`).
 
 ---
 

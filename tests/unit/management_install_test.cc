@@ -2924,4 +2924,211 @@ TEST(ManagementInstallTest, GracefulShutdownDrainsQueuedJobsWithoutLosingWork) {
   EXPECT_EQ(restarted.GetJob(j2_id)->status, llmp::management::JobStatus::kSucceeded);
 }
 
+TEST(ManagementInstallTest, PersistedRemovalGenerationBlocksStaleQueuedImportAfterRestart) {
+  TempDir tmp("persisted-removal-gen-r15");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path jobs_dir = state_dir / "jobs";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(jobs_dir);
+  fs::create_directories(installed_dir);
+  fs::create_directories(ckpt_dir / "src");
+
+  const std::string art_id(64, '5');
+  WriteFile(installed_dir / art_id / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", art_id));
+
+  std::string j2_id;
+  std::uint64_t j2_submit_gen = 0;
+  std::string j2_queued_json;
+
+  // Phase 1: submit j1 (running) and j2 (queued at gen N), then DELETE art_id
+  // at gen N+1 before a simulated crash/restart.
+  {
+    std::atomic<bool> j1_started{false};
+    std::atomic<bool> release_j1{false};
+    llmp::management::ArtifactLeaseTracker leases1;
+    llmp::management::JobManager mgr1(
+        {.state_dir = state_dir,
+         .installed_dir = installed_dir,
+         .checkpoints_dir = ckpt_dir,
+         .long_term_dir = std::nullopt,
+         .jobs_cgroup_root = std::nullopt,
+         .enforce_source_confinement = true,
+         .leases = &leases1},
+        [&](llmp::management::JobExecutionContext& ctx)
+            -> std::expected<llmp::management::JobExecutionResult, std::string> {
+          if (!j1_started.exchange(true)) {
+            while (!release_j1.load()) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return std::unexpected("simulated crash before completion");
+          }
+          if (auto g = ctx.request_publish_grant(art_id, {}); !g) {
+            return std::unexpected(g.error());
+          }
+          WriteFile(installed_dir / art_id / "manifest.json",
+                    std::format("{{\"id\":\"{}\",\"format_version\":1}}", art_id));
+          return llmp::management::JobExecutionResult{.result_artifact_id = art_id};
+        });
+
+    auto j1 = mgr1.SubmitImportJob(ckpt_dir / "src", "same-key");
+    ASSERT_TRUE(j1.has_value()) << j1.error();
+    while (!j1_started.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    auto j2 = mgr1.SubmitImportJob(ckpt_dir / "src", "same-key");
+    ASSERT_TRUE(j2.has_value()) << j2.error();
+    EXPECT_EQ(j2->status, llmp::management::JobStatus::kQueued);
+    j2_id = j2->id;
+    j2_submit_gen = j2->submit_generation;
+    j2_queued_json = ReadFile(jobs_dir / (j2_id + ".json"));
+
+    auto rm = llmp::management::RemoveArtifactQuiesced(installed_dir, art_id, leases1,
+                                                       std::chrono::seconds(1));
+    ASSERT_TRUE(rm.has_value()) << rm.error();
+    EXPECT_FALSE(fs::exists(installed_dir / art_id));
+    EXPECT_GT(leases1.RemovalGeneration(art_id), j2_submit_gen);
+    EXPECT_TRUE(fs::is_regular_file(jobs_dir / "removal_generations.json"));
+
+    release_j1.store(true);
+    mgr1.WaitAll();
+  }
+
+  // Restore j2's persisted `kQueued` record on disk to simulate a hard crash
+  // right after DELETE succeeded (before j2 ever ran).
+  WriteFile(jobs_dir / (j2_id + ".json"), j2_queued_json);
+
+  // Phase 2: recover into a fresh ArtifactLeaseTracker + JobManager. The stale
+  // queued import must be denied its publication grant and cannot undo DELETE.
+  llmp::management::ArtifactLeaseTracker leases2;
+  llmp::management::JobManager mgr2(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true,
+       .leases = &leases2},
+      [&](llmp::management::JobExecutionContext& ctx)
+          -> std::expected<llmp::management::JobExecutionResult, std::string> {
+        if (auto g = ctx.request_publish_grant(art_id, {}); !g) {
+          return std::unexpected(g.error());
+        }
+        WriteFile(installed_dir / art_id / "manifest.json",
+                  std::format("{{\"id\":\"{}\",\"format_version\":1}}", art_id));
+        return llmp::management::JobExecutionResult{.result_artifact_id = art_id};
+      });
+
+  auto settled = mgr2.RecoverOnStartup();
+  ASSERT_TRUE(settled.has_value()) << settled.error();
+  mgr2.WaitAll();
+
+  EXPECT_GT(leases2.RemovalGeneration(art_id), j2_submit_gen);
+  auto j2_after = mgr2.GetJob(j2_id);
+  ASSERT_TRUE(j2_after.has_value());
+  EXPECT_EQ(j2_after->status, llmp::management::JobStatus::kFailed);
+  EXPECT_NE(j2_after->error.find("removed"), std::string::npos);
+  EXPECT_FALSE(fs::exists(installed_dir / art_id));
+
+  // Phase 3: a fresh explicit retry gets a generation > removal_generation and succeeds.
+  auto retried = mgr2.RetryJob(j2_id);
+  ASSERT_TRUE(retried.has_value()) << retried.error();
+  EXPECT_GT(retried->submit_generation, leases2.RemovalGeneration(art_id));
+  mgr2.WaitAll();
+
+  auto j2_retried = mgr2.GetJob(j2_id);
+  ASSERT_TRUE(j2_retried.has_value());
+  EXPECT_EQ(j2_retried->status, llmp::management::JobStatus::kSucceeded) << j2_retried->error;
+  EXPECT_TRUE(fs::is_directory(installed_dir / art_id));
+}
+
+TEST(ManagementInstallTest, InterruptedReplacementReconciledBeforeDeleteAndBeforeLeaseRelease) {
+  TempDir tmp("reconcile-replace-backup-r15");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path staging = installed_dir / ".staging";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(installed_dir);
+  fs::create_directories(ckpt_dir / "src");
+
+  // Part A: RemoveArtifactQuiesced reconciles an orphaned replace-backup-*
+  // composition before checking dependents, refusing to delete its component.
+  const std::string dep_a(64, 'a');
+  const std::string comp_a(64, 'b');
+  WriteFile(installed_dir / dep_a / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", dep_a));
+  WriteFile(staging / ("replace-backup-" + comp_a + "-job-r15a") / "composition.json",
+            std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
+                        comp_a, dep_a));
+  ASSERT_FALSE(fs::exists(installed_dir / comp_a));
+
+  llmp::management::ArtifactLeaseTracker leases;
+  auto blocked_a = llmp::management::RemoveArtifactQuiesced(installed_dir, dep_a, leases,
+                                                            std::chrono::milliseconds(50));
+  ASSERT_FALSE(blocked_a.has_value());
+  EXPECT_NE(blocked_a.error().find(comp_a), std::string::npos);
+  EXPECT_TRUE(fs::is_directory(installed_dir / comp_a));
+  EXPECT_TRUE(fs::is_directory(installed_dir / dep_a));
+
+  // Part B: A granted job that fails/cancels mid-replacement reconciles
+  // `replace-backup-*` BEFORE releasing its dependency leases.
+  const std::string dep_b(64, 'c');
+  const std::string comp_b(64, 'd');
+  WriteFile(installed_dir / dep_b / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", dep_b));
+
+  llmp::management::JobManager mgr(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true,
+       .leases = &leases},
+      [&](llmp::management::JobExecutionContext& ctx)
+          -> std::expected<llmp::management::JobExecutionResult, std::string> {
+        const std::vector<std::string> deps = {dep_b};
+        if (auto g = ctx.request_publish_grant(comp_b, deps); !g) {
+          return std::unexpected(g.error());
+        }
+        // Simulate fallback replacement crash: old composition moved into
+        // `.staging/replace-backup-<comp_b>-*`, `store/<comp_b>` absent.
+        WriteFile(
+            staging / ("replace-backup-" + comp_b + "-job-r15b") / "composition.json",
+            std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
+                        comp_b, dep_b));
+        return std::unexpected("interrupted mid-replacement");
+      });
+
+  auto job = mgr.SubmitImportJob(ckpt_dir / "src", "interrupted-comp");
+  ASSERT_TRUE(job.has_value()) << job.error();
+  mgr.WaitAll();
+
+  // The interrupted replacement must already be restored on disk before leases
+  // were released, and DELETE on the referenced component must be refused.
+  EXPECT_TRUE(fs::is_directory(installed_dir / comp_b));
+  EXPECT_EQ(leases.ActiveLeases(dep_b), 0U);
+  auto blocked_b = llmp::management::RemoveArtifactQuiesced(installed_dir, dep_b, leases,
+                                                            std::chrono::milliseconds(50));
+  ASSERT_FALSE(blocked_b.has_value());
+  EXPECT_NE(blocked_b.error().find(comp_b), std::string::npos);
+  EXPECT_TRUE(fs::is_directory(installed_dir / dep_b));
+
+  // Part C: Deleting an artifact whose own `replace-backup-<id>-*` is sitting
+  // in `.staging` (with `store/<id>` absent) reconciles and deletes it cleanly
+  // rather than returning not-found and leaving it to resurrect later.
+  const std::string target_c(64, 'e');
+  const fs::path backup_c = staging / ("replace-backup-" + target_c + "-job-r15c");
+  WriteFile(backup_c / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", target_c));
+  ASSERT_FALSE(fs::exists(installed_dir / target_c));
+  auto deleted_c = llmp::management::RemoveArtifactQuiesced(installed_dir, target_c, leases,
+                                                            std::chrono::milliseconds(50));
+  ASSERT_TRUE(deleted_c.has_value()) << deleted_c.error();
+  EXPECT_FALSE(fs::exists(installed_dir / target_c));
+  EXPECT_FALSE(fs::exists(backup_c));
+}
+
 }  // namespace
