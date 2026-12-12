@@ -3879,4 +3879,92 @@ TEST(QuiescenceRemovalTest, DirectorySyncFailuresFailClosedAndPreserveTombstone)
   server.Stop();
 }
 
+TEST(JobManagerTest, FailedSubmitAndRetryPersistLeaveNoQueuedJobOrMutatedRecord) {
+  TempDir tmp("failed-submit-retry-persist-r20");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path jobs_dir = state_dir / "jobs";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(jobs_dir);
+  fs::create_directories(installed_dir);
+  fs::create_directories(ckpt_dir / "src");
+
+  std::atomic<int> exec_calls{0};
+  llmp::management::JobManager mgr(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true},
+      [&](llmp::management::JobExecutionContext&)
+          -> std::expected<llmp::management::JobExecutionResult, std::string> {
+        ++exec_calls;
+        return std::unexpected("intentional failure");
+      });
+
+  // 1. Submit fails on parent-dir sync after rename: rejected SubmitImportJob
+  //    must unlink the brand-new job file so restart recovery does not run it.
+  {
+    llmp::management::detail::ScopedDirSyncHookForTesting hook(
+        [&](const fs::path& dir) -> std::optional<std::string> {
+          if (dir == jobs_dir) return std::string("injected EIO on jobs_dir");
+          return std::nullopt;
+        });
+    auto sub = mgr.SubmitImportJob(ckpt_dir / "src", "conflict-a");
+    ASSERT_FALSE(sub.has_value());
+    EXPECT_TRUE(mgr.ListJobs().empty());
+  }
+  for (const auto& entry : fs::directory_iterator(jobs_dir)) {
+    EXPECT_NE(entry.path().extension(), ".json")
+        << "unexpected leftover job file: " << entry.path();
+  }
+
+  // 2. Submit a real failing job, then inject a sync failure on RetryJob:
+  //    both the live record and on-disk record must stay kFailed.
+  auto failed_job = mgr.SubmitImportJob(ckpt_dir / "src", "conflict-b");
+  ASSERT_TRUE(failed_job.has_value()) << failed_job.error();
+  mgr.WaitAll();
+  ASSERT_EQ(exec_calls.load(), 1);
+  auto before_retry = mgr.GetJob(failed_job->id);
+  ASSERT_TRUE(before_retry.has_value());
+  ASSERT_EQ(before_retry->status, llmp::management::JobStatus::kFailed);
+
+  {
+    llmp::management::detail::ScopedDirSyncHookForTesting hook(
+        [&](const fs::path& dir) -> std::optional<std::string> {
+          if (dir == jobs_dir) return std::string("injected EIO on jobs_dir");
+          return std::nullopt;
+        });
+    auto retried = mgr.RetryJob(failed_job->id);
+    ASSERT_FALSE(retried.has_value());
+  }
+  auto after_failed_retry = mgr.GetJob(failed_job->id);
+  ASSERT_TRUE(after_failed_retry.has_value());
+  EXPECT_EQ(after_failed_retry->status, llmp::management::JobStatus::kFailed);
+  EXPECT_EQ(after_failed_retry->retries, before_retry->retries);
+
+  // Restart into a fresh JobManager: neither the rejected submit nor the
+  // rejected retry should run on startup recovery.
+  llmp::management::JobManager mgr2(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true},
+      [&](llmp::management::JobExecutionContext&)
+          -> std::expected<llmp::management::JobExecutionResult, std::string> {
+        ++exec_calls;
+        return llmp::management::JobExecutionResult{.result_artifact_id = std::string(64, 'b')};
+      });
+  ASSERT_TRUE(mgr2.RecoverOnStartup().has_value());
+  mgr2.WaitAll();
+  EXPECT_EQ(exec_calls.load(), 1);
+  EXPECT_EQ(mgr2.ListJobs().size(), 1U);
+  auto recovered = mgr2.GetJob(failed_job->id);
+  ASSERT_TRUE(recovered.has_value());
+  EXPECT_EQ(recovered->status, llmp::management::JobStatus::kFailed);
+}
+
 }  // namespace

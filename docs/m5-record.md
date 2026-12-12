@@ -230,7 +230,7 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     `target` to `.staging/removed-*` (`cpu`: `64/64`; `spark` `m5-r18-merge-check`:
     `64/64`, `llmp-runtime` curl-free, `rc=0`).
 - **Post-closeout external correctness review round 9 (both findings fixed & verified):**
-  - M5-R19 (#1 & #2): Checked directory `open`/`fsync`/`close` errors in
+  - `e8b83680` (M5-R19, #1 & #2): Checked directory `open`/`fsync`/`close` errors in
     `SyncDirectory`, `AtomicWriteFile`, and `RemoveArtifactQuiesced` (failing
     closed on state-dir, installed-store, and `.staging` sync failures while
     preserving `.staging/removed-*` tombstones), and added
@@ -238,6 +238,12 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     in memory and on disk if `RenameNoReplace(target, tomb)` fails so queued
     replacements are not invalidated (`cpu`: `6/6` + `36/36` + `19/19`; `spark`
     `m5-r19-merge-check`: `66/66`, `llmp-runtime` curl-free, `rc=0`).
+  - M5-R20 (round 10 #1): Unlinked brand-new job JSON files if `SubmitImportJob`
+    persistence fails after rename and rolled back `RetryJob` (`rec = prev` +
+    best-effort persist) on persistence failure so rejected requests never leave
+    runnable `queued` records on disk or mutated live records in memory (`cpu`:
+    `37/37` non-archive-lock tests; `spark` `m5-r20-merge-check2`: `42/42`,
+    `llmp-runtime` curl-free, `rc=0`).
 
 ---
 

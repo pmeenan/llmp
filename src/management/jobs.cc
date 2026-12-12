@@ -1266,6 +1266,9 @@ std::expected<JobRecord, std::string> JobManager::SubmitImportJob(
     rec.lock_file = (jobs_dir_ / (rec.id + ".lock")).string();
 
     if (auto saved = PersistLocked(rec); !saved) {
+      std::error_code rm_ec;
+      std::filesystem::remove(jobs_dir_ / (rec.id + ".json"), rm_ec);
+      (void)SyncDirectory(jobs_dir_);
       return std::unexpected(saved.error());
     }
     jobs_[rec.id] = rec;
@@ -2084,6 +2087,7 @@ std::expected<JobRecord, std::string> JobManager::RetryJob(std::string_view job_
     return std::unexpected(std::format(
         "import source '{}' is outside configured checkpoints/long_term store", rec.target));
   }
+  const JobRecord prev = rec;
   rec.status = JobStatus::kQueued;
   rec.error.clear();
   rec.completed_at.clear();
@@ -2099,6 +2103,8 @@ std::expected<JobRecord, std::string> JobManager::RetryJob(std::string_view job_
   ++rec.retries;
   rec.updated_at = UtcNowIso();
   if (auto saved = PersistLocked(rec); !saved) {
+    rec = prev;
+    (void)PersistLocked(rec);
     return std::unexpected(saved.error());
   }
   if (!active_by_key_.contains(rec.conflict_key)) {
