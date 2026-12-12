@@ -154,6 +154,7 @@ bool IsLowercase(char32_t cp) { return InRanges(data::kLowercase, cp); }
 bool IsUppercase(char32_t cp) { return InRanges(data::kUppercase, cp); }
 bool IsCased(char32_t cp) { return InRanges(data::kCased, cp); }
 bool IsCaseIgnorable(char32_t cp) { return InRanges(data::kCaseIgnorable, cp); }
+bool IsHan(char32_t cp) { return InRanges(data::kHan, cp); }
 
 namespace {
 

@@ -51,13 +51,13 @@ ToolSampling::ToolSampling(const tokenizer::Tokenizer& tokenizer, ToolCallFormat
     if (!f.block_begin.empty()) context->prefix += spelling.inner;
     if (trigger.name) {
       if (!f.block_begin.empty()) marker(f.call_begin);
-      if (f.bare_envelope) {
+      if (f.bare_envelope && f.arguments == ToolArguments::kJsonEnvelope) {
         std::string key;
         base::json::AppendQuoted(f.name_key, key);
         marker(key + ":");
         base::json::AppendQuoted(*trigger.name, context->prefix);
         marker(",");
-      } else if (f.arguments != ToolArguments::kJsonEnvelope) {
+      } else if (f.arguments != ToolArguments::kJsonEnvelope || !f.name_end.empty()) {
         context->prefix += *trigger.name;
         marker(f.name_end);
         context->prefix += spelling.after_name;
@@ -96,7 +96,7 @@ bool ToolSampling::Preserves(const ToolCallFormat& f, const tokenizer::Tokenizer
   const auto text = tokenizer.Text(token);
   for (const auto* marker :
        {&f.call_begin, &f.call_end, &f.block_begin, &f.block_end, &f.name_end, &f.reasoning_end,
-        &f.reasoning_begin, &f.quote, &f.parameter_begin, &f.parameter_end})
+        &f.reasoning_begin, &f.quote, &f.parameter_begin, &f.parameter_end, &f.call_separator})
     if (!text.empty() && marker->contains(text)) return true;
   for (const auto& marker : f.call_begin_aliases)
     if (!text.empty() && marker.contains(text)) return true;

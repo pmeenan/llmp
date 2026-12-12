@@ -10,6 +10,7 @@
 // SpecialCasing.txt SHA-256 55a477efd933a52cd27e6a9bf70265bb2d8814af31aab07767abc8eb421f27ef
 // DerivedCoreProperties.txt SHA-256 f55d0db69123431a7317868725b1fcbf1eab6b265d756d1bd7f0f6d9f9ee108b
 // CaseFolding.txt SHA-256 4e55acfdc32825a22e87670e9056a3bf94ad7c5400065778e9e10f8314372bcf
+// Scripts.txt SHA-256 0eacb65169ae6eb1d399cd70826b3da15fff19f6f586eecf819b70c83b1d9b32
 
 #include "tokenizer/unicode_data.h"
 
@@ -9503,6 +9504,15 @@ constexpr std::array<CodePointRange, 437> kCaseIgnorableData = {{
     CodePointRange{0xE0100, 0xE01EF},
 }};
 
+constexpr std::array<CodePointRange, 22> kHanData = {{
+    CodePointRange{0x02E80, 0x02E99}, CodePointRange{0x02E9B, 0x02EF3}, CodePointRange{0x02F00, 0x02FD5}, CodePointRange{0x03005, 0x03005},
+    CodePointRange{0x03007, 0x03007}, CodePointRange{0x03021, 0x03029}, CodePointRange{0x03038, 0x0303B}, CodePointRange{0x03400, 0x04DBF},
+    CodePointRange{0x04E00, 0x09FFF}, CodePointRange{0x0F900, 0x0FA6D}, CodePointRange{0x0FA70, 0x0FAD9}, CodePointRange{0x16FE2, 0x16FE3},
+    CodePointRange{0x16FF0, 0x16FF1}, CodePointRange{0x20000, 0x2A6DF}, CodePointRange{0x2A700, 0x2B739}, CodePointRange{0x2B740, 0x2B81D},
+    CodePointRange{0x2B820, 0x2CEA1}, CodePointRange{0x2CEB0, 0x2EBE0}, CodePointRange{0x2EBF0, 0x2EE5D}, CodePointRange{0x2F800, 0x2FA1D},
+    CodePointRange{0x30000, 0x3134A}, CodePointRange{0x31350, 0x323AF},
+}};
+
 }  // namespace
 
 const std::string_view kVersion = "15.1.0";
@@ -9522,6 +9532,7 @@ const std::span<const CodePointRange> kLowercase(kLowercaseData);
 const std::span<const CodePointRange> kUppercase(kUppercaseData);
 const std::span<const CodePointRange> kCased(kCasedData);
 const std::span<const CodePointRange> kCaseIgnorable(kCaseIgnorableData);
+const std::span<const CodePointRange> kHan(kHanData);
 
 }  // namespace llmp::tokenizer::unicode_data
 // clang-format on

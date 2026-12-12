@@ -115,7 +115,7 @@ IN_TREE_UNITS = {
         "notice": "unicode",
         "enters": "The tokenizer's tables, src/tokenizer/unicode_data.cc, which tools/gen-unicode-tables generates "
                   "from UnicodeData.txt, PropList.txt, DerivedNormalizationProps.txt, SpecialCasing.txt, "
-                  "DerivedCoreProperties.txt and CaseFolding.txt (D-088)",
+                  "DerivedCoreProperties.txt, CaseFolding.txt and Scripts.txt (D-088)",
     },
     "pillow-resample": {
         "files": ("src/chat/image_preprocess.cc",),
@@ -176,7 +176,7 @@ CORE_LOCK_HOLDERS: dict[str, tuple[str, ...]] = {
     "libjpeg-turbo": ("D. R. Commander", "libjpeg-turbo", "Thomas G. Lane"),
 }
 # Third-party holders whose contributions enter only under Apache-2.0 (covered by LICENSE and NOTICE).
-APACHE_NOTICE_HOLDERS = ("Alibaba Cloud", "contributors to the vLLM project")
+APACHE_NOTICE_HOLDERS = ("Alibaba Cloud", "contributors to the vLLM project", "hexgrad (misaki)")
 
 
 class PackageError(Exception):

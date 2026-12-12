@@ -74,12 +74,13 @@ extern const std::span<const CaseMapping> kTitleFull;
 // Default full folding from CaseFolding.txt, C/F records only.
 extern const std::span<const CaseMapping> kCaseFold;
 extern const std::span<const char32_t> kCaseParts;
-// The Lowercase, Uppercase, Cased and Case_Ignorable properties: sorted,
-// disjoint, not adjacent.
+// The Lowercase, Uppercase, Cased, Case_Ignorable, and Script=Han properties:
+// sorted, disjoint, not adjacent.
 extern const std::span<const CodePointRange> kLowercase;
 extern const std::span<const CodePointRange> kUppercase;
 extern const std::span<const CodePointRange> kCased;
 extern const std::span<const CodePointRange> kCaseIgnorable;
+extern const std::span<const CodePointRange> kHan;
 
 }  // namespace llmp::tokenizer::unicode_data
 

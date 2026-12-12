@@ -9,8 +9,20 @@
 # arguments.
 # The model layer (docs/architecture.md#layers-and-dependency-rules), after
 # the tokenizer.
+set(kokoro_lexicon_cc "${CMAKE_CURRENT_BINARY_DIR}/kokoro_g2p_data.cc")
+add_custom_command(
+  OUTPUT "${kokoro_lexicon_cc}"
+  COMMAND python3 "${PROJECT_SOURCE_DIR}/tools/gen-kokoro-lexicon"
+          --tsv-us "${CMAKE_CURRENT_SOURCE_DIR}/kokoro_g2p_us.tsv"
+          --tsv-gb "${CMAKE_CURRENT_SOURCE_DIR}/kokoro_g2p_gb.tsv"
+          --output "${kokoro_lexicon_cc}"
+  DEPENDS "${PROJECT_SOURCE_DIR}/tools/gen-kokoro-lexicon"
+          "${CMAKE_CURRENT_SOURCE_DIR}/kokoro_g2p_us.tsv"
+          "${CMAKE_CURRENT_SOURCE_DIR}/kokoro_g2p_gb.tsv"
+  COMMENT "Generating Kokoro English IPA lexicon tables"
+  VERBATIM)
 add_library(llmp_chat STATIC chat.cc deepseek_v4.cc gemma.cc jinja_eval.cc jinja_parse.cc jinja_vars.cc
-                               audio.cc document_intake.cc image_decode.cc image_preprocess.cc jinja_value.cc kokoro_g2p.cc media_intake.cc media_sniff.cc mp4_encode.cc pycase.cc pyjson.cc qwen.cc speech_prompt.cc template.cc tool_calls.cc tool_sampling.cc video_sample.cc)
+                               audio.cc document_intake.cc image_decode.cc image_preprocess.cc jinja_value.cc kokoro_g2p.cc "${kokoro_lexicon_cc}" media_intake.cc media_sniff.cc mp4_encode.cc pycase.cc pyjson.cc qwen.cc speech_prompt.cc template.cc tool_calls.cc tool_sampling.cc video_sample.cc)
 target_include_directories(llmp_chat PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_chat PUBLIC llmp_json llmp_tokenizer PRIVATE llmp_base
                       llmp_stb_image llmp_libjpeg llmp_warnings)

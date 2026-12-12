@@ -466,14 +466,29 @@ TEST(Regex, HanScriptPropertyMatchesCjkIdeographsAndInverts) {
                         tok::RegexDialect::kHuggingFace),
             (Strings{"你好世界", "HelloWorld"}));
 
-  // CJK Unified / Compatibility ranges:
-  // Extension A: U+3400..U+4DBF
-  // Unified CJK: U+4E00..U+9FFF
-  // Compatibility: U+F900..U+FAFF
-  // Extension B: U+20000..U+2A6DF
+  // CJK Unified / Compatibility ranges + Extensions G, H, I and Kangxi Radicals (UCD Scripts.txt):
+  // Extension A: U+3400..U+4DBF, Unified: U+4E00..U+9FFF, Compatibility: U+F900..U+FA6D,
+  // Extension B: U+20000..U+2A6DF, Extension G: U+30000..U+3134A, Extension H: U+31350..U+323AF,
+  // Extension I: U+2EBF0..U+2EE5D, Kangxi Radicals: U+2F00..U+2FD5.
   EXPECT_EQ(RegexPieces(R"(\p{Han}+)", U"\u3400\u4E00\uF900\U00020000"),
             (Strings{"\u3400\u4E00\uF900\U00020000"}));
+  EXPECT_EQ(RegexPieces(R"(\p{Han}+)", U"\u2F00\U0002EBF0\U00030000\U0003134A\U00031350\U000323AF"),
+            (Strings{"\u2F00\U0002EBF0\U00030000\U0003134A\U00031350\U000323AF"}));
   EXPECT_EQ(RegexPieces(R"(\P{Han}+)", U"abc\u4E00xyz"), (Strings{"abc", "\u4E00", "xyz"}));
+  EXPECT_EQ(RegexPieces(R"(\p{Han}+|\P{Han}+)", U"a\U00030000\U0003134B\U00031350b"),
+            (Strings{"a", "\U00030000", "\U0003134B", "\U00031350", "b"}));
+
+  // Direct unicode::IsHan checks for boundaries (including unassigned gap between Ext G and Ext H).
+  EXPECT_TRUE(tok::unicode::IsHan(U'\u4E00'));
+  EXPECT_TRUE(tok::unicode::IsHan(U'\U00030000'));  // Extension G start
+  EXPECT_TRUE(tok::unicode::IsHan(U'\U0003134A'));  // Extension G end
+  EXPECT_FALSE(tok::unicode::IsHan(U'\U0003134B')); // Unassigned gap
+  EXPECT_TRUE(tok::unicode::IsHan(U'\U00031350'));  // Extension H start
+  EXPECT_TRUE(tok::unicode::IsHan(U'\U000323AF'));  // Extension H end
+  EXPECT_FALSE(tok::unicode::IsHan(U'\U000323B0')); // After Extension H
+  EXPECT_FALSE(tok::unicode::IsHan(U'A'));
+  EXPECT_FALSE(tok::unicode::IsHan(U'\u3042'));     // Hiragana
+  EXPECT_FALSE(tok::unicode::IsHan(U'\uAC00'));     // Hangul
 }
 
 TEST(Regex, DigitGroupingAssertionSplitsRightAlignedThreeDigitGroups) {
@@ -490,6 +505,17 @@ TEST(Regex, DigitGroupingAssertionSplitsRightAlignedThreeDigitGroups) {
   // Standalone \d and \D:
   EXPECT_EQ(RegexPieces(R"(\d+|\D+)", U"hello123world456"),
             (Strings{"hello", "123", "world", "456"}));
+
+  // Non-ASCII Unicode decimal digits (Category::kNd) for \d and \D:
+  // Arabic-Indic (U+0660..U+0669), Devanagari (U+0966..U+096F), Fullwidth (U+FF10..U+FF19).
+  EXPECT_EQ(RegexPieces(R"(\d+|\D+)", U"a\u0660\u0669b\u0966\u096Fc\uFF10\uFF19d"),
+            (Strings{"a", "\u0660\u0669", "b", "\u0966\u096F", "c", "\uFF10\uFF19", "d"}));
+  // Non-Nd numeric characters (Roman numeral Nl U+2160, superscript No U+00B2) match \D, not \d.
+  EXPECT_EQ(RegexPieces(R"(\d+|\D+)", U"\u2160\u00B2\u0661\u0968"),
+            (Strings{"\u2160\u00B2", "\u0661\u0968"}));
+  // Digit grouping assertion with non-ASCII Unicode decimal digits:
+  EXPECT_EQ(RegexPieces(expr, U"\u0661\u0662\u0663\u0664\u0665"),
+            (Strings{"\u0661\u0662", "\u0663\u0664\u0665"}));
 }
 
 TEST(Regex, ParserLimitsUnsupportedSyntaxAndCompactCounts) {

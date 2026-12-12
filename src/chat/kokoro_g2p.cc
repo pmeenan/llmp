@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "chat/kokoro_g2p_data.h"
 
 namespace llmp::chat {
 namespace {
@@ -51,541 +52,65 @@ std::string_view NextUtf8(std::string_view s, std::size_t& pos) {
   return s.substr(start, pos - start);
 }
 
-// Curated high-frequency & irregular English lexicon in Kokoro/misaki IPA.
-// Sorted lexicographically by lowercase key for binary search.
-struct LexEntry {
-  std::string_view word;
-  std::string_view ipa;
-};
+// Full Kokoro/misaki US & GB English IPA lexicons (kokoro_g2p_data.cc).
+// Each block holds sorted "word\tipa\n" records; binary-search blocks by
+// their first word, then scan within the matching block.
+std::string_view BlockFirstWord(std::string_view block) {
+  const std::size_t tab = block.find('\t');
+  return tab == std::string_view::npos ? block : block.substr(0, tab);
+}
 
-constexpr auto kUsLexicon = std::to_array<LexEntry>({
-    {"a", "ə"},
-    {"about", "əbˈWt"},
-    {"above", "əbˈʌv"},
-    {"across", "əkɹˈɔs"},
-    {"after", "ˈæftɚ"},
-    {"again", "əɡˈɛn"},
-    {"against", "əɡˈɛnst"},
-    {"age", "ˈAʤ"},
-    {"ago", "əɡˈO"},
-    {"air", "ˈɛɹ"},
-    {"all", "ˈɔl"},
-    {"almost", "ˈɔlmOst"},
-    {"alone", "əlˈOn"},
-    {"along", "əlˈɔŋ"},
-    {"already", "ɔlɹˈɛdi"},
-    {"also", "ˈɔlsO"},
-    {"always", "ˈɔlwAz"},
-    {"am", "æm"},
-    {"american", "əmˈɛɹəkən"},
-    {"among", "əmˈʌŋ"},
-    {"an", "æn"},
-    {"and", "ænd"},
-    {"animal", "ˈænəməl"},
-    {"another", "ənˈʌðɚ"},
-    {"answer", "ˈænsɚ"},
-    {"any", "ˈɛni"},
-    {"anything", "ˈɛniθˌɪŋ"},
-    {"are", "ɑɹ"},
-    {"area", "ˈɛɹiə"},
-    {"aren't", "ˈɑɹnt"},
-    {"around", "əɹˈWnd"},
-    {"as", "æz"},
-    {"ask", "ˈæsk"},
-    {"at", "æt"},
-    {"audio", "ˈɔdiO"},
-    {"away", "əwˈA"},
-    {"back", "bˈæk"},
-    {"bad", "bˈæd"},
-    {"be", "bi"},
-    {"beautiful", "bjˈuɾəfəl"},
-    {"because", "bɪkˈʌz"},
-    {"become", "bɪkˈʌm"},
-    {"been", "bˈɪn"},
-    {"before", "bɪfˈɔɹ"},
-    {"begin", "bɪɡˈɪn"},
-    {"behind", "bɪhˈInd"},
-    {"being", "bˈiɪŋ"},
-    {"believe", "bəlˈiv"},
-    {"below", "bəlˈO"},
-    {"best", "bˈɛst"},
-    {"better", "bˈɛɾɚ"},
-    {"between", "bɪtwˈin"},
-    {"big", "bˈɪɡ"},
-    {"black", "blˈæk"},
-    {"blue", "blˈu"},
-    {"body", "bˈɑdi"},
-    {"book", "bˈʊk"},
-    {"both", "bˈOθ"},
-    {"boy", "bˈY"},
-    {"bring", "bɹˈɪŋ"},
-    {"british", "bɹˈɪɾɪʃ"},
-    {"brown", "bɹˈWn"},
-    {"build", "bˈɪld"},
-    {"built", "bˈɪlt"},
-    {"business", "bˈɪznəs"},
-    {"but", "bʌt"},
-    {"buy", "bˈI"},
-    {"by", "bˈI"},
-    {"call", "kˈɔl"},
-    {"came", "kˈAm"},
-    {"can", "kæn"},
-    {"can't", "kˈænt"},
-    {"cannot", "kˈænɑt"},
-    {"car", "kˈɑɹ"},
-    {"care", "kˈɛɹ"},
-    {"carry", "kˈɛɹi"},
-    {"case", "kˈAs"},
-    {"cat", "kˈæt"},
-    {"change", "ʧˈAnʤ"},
-    {"channel", "ʧˈænəl"},
-    {"check", "ʧˈɛk"},
-    {"child", "ʧˈIld"},
-    {"children", "ʧˈɪldɹən"},
-    {"city", "sˈɪɾi"},
-    {"clear", "klˈɪɹ"},
-    {"close", "klˈOz"},
-    {"code", "kˈOd"},
-    {"cold", "kˈOld"},
-    {"color", "kˈʌlɚ"},
-    {"come", "kˈʌm"},
-    {"computer", "kəmpjˈuɾɚ"},
-    {"could", "kˈʊd"},
-    {"couldn't", "kˈʊdənt"},
-    {"country", "kˈʌntɹi"},
-    {"course", "kˈɔɹs"},
-    {"create", "kɹiˈAt"},
-    {"cut", "kˈʌt"},
-    {"dark", "dˈɑɹk"},
-    {"data", "dˈAɾə"},
-    {"day", "dˈA"},
-    {"dead", "dˈɛd"},
-    {"did", "dˈɪd"},
-    {"didn't", "dˈɪdənt"},
-    {"different", "dˈɪfɚənt"},
-    {"do", "du"},
-    {"does", "dˈʌz"},
-    {"doesn't", "dˈʌzənt"},
-    {"dog", "dˈɔɡ"},
-    {"doing", "dˈuɪŋ"},
-    {"don't", "dˈOnt"},
-    {"done", "dˈʌn"},
-    {"door", "dˈɔɹ"},
-    {"down", "dˈWn"},
-    {"each", "ˈiʧ"},
-    {"early", "ˈɜɹli"},
-    {"earth", "ˈɜɹθ"},
-    {"easy", "ˈizi"},
-    {"eat", "ˈit"},
-    {"eight", "ˈAt"},
-    {"eighteen", "Atˈin"},
-    {"eighty", "ˈAɾi"},
-    {"either", "ˈiðɚ"},
-    {"eleven", "ɪlˈɛvən"},
-    {"else", "ˈɛls"},
-    {"end", "ˈɛnd"},
-    {"engine", "ˈɛnʤən"},
-    {"english", "ˈɪŋɡlɪʃ"},
-    {"enough", "ɪnˈʌf"},
-    {"even", "ˈivən"},
-    {"evening", "ˈivnɪŋ"},
-    {"ever", "ˈɛvɚ"},
-    {"every", "ˈɛvɹi"},
-    {"everyone", "ˈɛvɹiwˌʌn"},
-    {"everything", "ˈɛvɹiθˌɪŋ"},
-    {"example", "ɪɡzˈæmpəl"},
-    {"eye", "ˈI"},
-    {"face", "fˈAs"},
-    {"fact", "fˈækt"},
-    {"family", "fˈæməli"},
-    {"far", "fˈɑɹ"},
-    {"fast", "fˈæst"},
-    {"father", "fˈɑðɚ"},
-    {"feel", "fˈil"},
-    {"few", "fjˈu"},
-    {"fifteen", "fɪftˈin"},
-    {"fifty", "fˈɪfti"},
-    {"file", "fˈIl"},
-    {"find", "fˈInd"},
-    {"fine", "fˈIn"},
-    {"fire", "fˈIɚ"},
-    {"first", "fˈɜɹst"},
-    {"five", "fˈIv"},
-    {"follow", "fˈɑlO"},
-    {"food", "fˈud"},
-    {"for", "fɔɹ"},
-    {"force", "fˈɔɹs"},
-    {"form", "fˈɔɹm"},
-    {"forty", "fˈɔɹɾi"},
-    {"found", "fˈWnd"},
-    {"four", "fˈɔɹ"},
-    {"fourteen", "fɔɹtˈin"},
-    {"fox", "fˈɑks"},
-    {"free", "fɹˈi"},
-    {"friend", "fɹˈɛnd"},
-    {"from", "fɹʌm"},
-    {"full", "fˈʊl"},
-    {"future", "fjˈuʧɚ"},
-    {"game", "ɡˈAm"},
-    {"gave", "ɡˈAv"},
-    {"general", "ʤˈɛnɚəl"},
-    {"get", "ɡˈɛt"},
-    {"girl", "ɡˈɜɹl"},
-    {"give", "ɡˈɪv"},
-    {"given", "ɡˈɪvən"},
-    {"go", "ɡˈO"},
-    {"going", "ɡˈOɪŋ"},
-    {"good", "ɡˈʊd"},
-    {"got", "ɡˈɑt"},
-    {"great", "ɡɹˈAt"},
-    {"green", "ɡɹˈin"},
-    {"group", "ɡɹˈup"},
-    {"grow", "ɡɹˈO"},
-    {"had", "hæd"},
-    {"half", "hˈæf"},
-    {"hand", "hˈænd"},
-    {"happen", "hˈæpən"},
-    {"happy", "hˈæpi"},
-    {"hard", "hˈɑɹd"},
-    {"has", "hæz"},
-    {"hasn't", "hˈæzənt"},
-    {"have", "hæv"},
-    {"haven't", "hˈævənt"},
-    {"he", "hi"},
-    {"he's", "hˈiz"},
-    {"head", "hˈɛd"},
-    {"hear", "hˈɪɹ"},
-    {"heard", "hˈɜɹd"},
-    {"heart", "hˈɑɹt"},
-    {"hello", "həlˈO"},
-    {"help", "hˈɛlp"},
-    {"her", "hɚ"},
-    {"here", "hˈɪɹ"},
-    {"high", "hˈI"},
-    {"him", "hɪm"},
-    {"his", "hɪz"},
-    {"history", "hˈɪstɚi"},
-    {"hold", "hˈOld"},
-    {"home", "hˈOm"},
-    {"hour", "ˈWɚ"},
-    {"house", "hˈWs"},
-    {"how", "hˈW"},
-    {"however", "hWˈɛvɚ"},
-    {"human", "hjˈumən"},
-    {"hundred", "hˈʌndɹəd"},
-    {"i", "ˈI"},
-    {"i'd", "ˈId"},
-    {"i'll", "ˈIl"},
-    {"i'm", "ˈIm"},
-    {"i've", "ˈIv"},
-    {"idea", "Idˈiə"},
-    {"if", "ɪf"},
-    {"important", "ɪmpˈɔɹtənt"},
-    {"in", "ɪn"},
-    {"include", "ɪnklˈud"},
-    {"information", "ˌɪnfɚmˈAʃən"},
-    {"into", "ˈɪntu"},
-    {"is", "ɪz"},
-    {"isn't", "ˈɪzənt"},
-    {"it", "ɪt"},
-    {"it's", "ˈɪts"},
-    {"its", "ɪts"},
-    {"jump", "ʤˈʌmp"},
-    {"jumps", "ʤˈʌmps"},
-    {"just", "ʤˈʌst"},
-    {"keep", "kˈip"},
-    {"kind", "kˈInd"},
-    {"knew", "njˈu"},
-    {"know", "nˈO"},
-    {"known", "nˈOn"},
-    {"kokoro", "kOkˈɔɹO"},
-    {"language", "lˈæŋɡwɪʤ"},
-    {"large", "lˈɑɹʤ"},
-    {"last", "lˈæst"},
-    {"late", "lˈAt"},
-    {"later", "lˈAɾɚ"},
-    {"lazy", "lˈAzi"},
-    {"learn", "lˈɜɹn"},
-    {"leave", "lˈiv"},
-    {"left", "lˈɛft"},
-    {"less", "lˈɛs"},
-    {"let", "lˈɛt"},
-    {"let's", "lˈɛts"},
-    {"letter", "lˈɛɾɚ"},
-    {"life", "lˈIf"},
-    {"light", "lˈIt"},
-    {"like", "lˈIk"},
-    {"line", "lˈIn"},
-    {"listen", "lˈɪsən"},
-    {"little", "lˈɪɾəl"},
-    {"live", "lˈɪv"},
-    {"local", "lˈOkəl"},
-    {"long", "lˈɔŋ"},
-    {"look", "lˈʊk"},
-    {"love", "lˈʌv"},
-    {"machine", "məʃˈin"},
-    {"made", "mˈAd"},
-    {"make", "mˈAk"},
-    {"man", "mˈæn"},
-    {"many", "mˈɛni"},
-    {"may", "mˈA"},
-    {"maybe", "mˈAbi"},
-    {"me", "mi"},
-    {"mean", "mˈin"},
-    {"memory", "mˈɛmɚi"},
-    {"men", "mˈɛn"},
-    {"message", "mˈɛsɪʤ"},
-    {"might", "mˈIt"},
-    {"million", "mˈɪljən"},
-    {"mind", "mˈInd"},
-    {"minute", "mˈɪnət"},
-    {"model", "mˈɑdəl"},
-    {"moment", "mˈOmənt"},
-    {"money", "mˈʌni"},
-    {"month", "mˈʌnθ"},
-    {"more", "mˈɔɹ"},
-    {"morning", "mˈɔɹnɪŋ"},
-    {"most", "mˈOst"},
-    {"mother", "mˈʌðɚ"},
-    {"move", "mˈuv"},
-    {"much", "mˈʌʧ"},
-    {"music", "mjˈuzɪk"},
-    {"must", "mˈʌst"},
-    {"my", "mˈI"},
-    {"name", "nˈAm"},
-    {"natural", "nˈæʧɚəl"},
-    {"near", "nˈɪɹ"},
-    {"need", "nˈid"},
-    {"never", "nˈɛvɚ"},
-    {"new", "njˈu"},
-    {"next", "nˈɛkst"},
-    {"nice", "nˈIs"},
-    {"night", "nˈIt"},
-    {"nine", "nˈIn"},
-    {"nineteen", "nIntˈin"},
-    {"ninety", "nˈInɾi"},
-    {"no", "nˈO"},
-    {"not", "nˈɑt"},
-    {"nothing", "nˈʌθɪŋ"},
-    {"now", "nˈW"},
-    {"number", "nˈʌmbɚ"},
-    {"of", "ʌv"},
-    {"off", "ˈɔf"},
-    {"often", "ˈɔfən"},
-    {"old", "ˈOld"},
-    {"on", "ɑn"},
-    {"once", "wˈʌns"},
-    {"one", "wˈʌn"},
-    {"only", "ˈOnli"},
-    {"open", "ˈOpən"},
-    {"or", "ɔɹ"},
-    {"order", "ˈɔɹdɚ"},
-    {"other", "ˈʌðɚ"},
-    {"our", "ˈWɚ"},
-    {"out", "ˈWt"},
-    {"over", "ˈOvɚ"},
-    {"own", "ˈOn"},
-    {"part", "pˈɑɹt"},
-    {"people", "pˈipəl"},
-    {"person", "pˈɜɹsən"},
-    {"place", "pˈlAs"},
-    {"plan", "plˈæn"},
-    {"play", "plˈA"},
-    {"please", "plˈiz"},
-    {"point", "pˈYnt"},
-    {"port", "pˈɔɹt"},
-    {"possible", "pˈɑsəbəl"},
-    {"power", "pˈWɚ"},
-    {"present", "pɹˈɛzənt"},
-    {"problem", "pɹˈɑbləm"},
-    {"program", "pɹˈOɡɹæm"},
-    {"public", "pˈʌblɪk"},
-    {"put", "pˈʊt"},
-    {"question", "kwˈɛsʧən"},
-    {"quick", "kwˈɪk"},
-    {"quite", "kwˈIt"},
-    {"read", "ɹˈid"},
-    {"ready", "ɹˈɛdi"},
-    {"real", "ɹˈil"},
-    {"really", "ɹˈɪli"},
-    {"reason", "ɹˈizən"},
-    {"red", "ɹˈɛd"},
-    {"remember", "ɹɪmˈɛmbɚ"},
-    {"right", "ɹˈIt"},
-    {"room", "ɹˈum"},
-    {"run", "ɹˈʌn"},
-    {"runtime", "ɹˈʌntIm"},
-    {"said", "sˈɛd"},
-    {"same", "sˈAm"},
-    {"saw", "sˈɔ"},
-    {"say", "sˈA"},
-    {"says", "sˈɛz"},
-    {"school", "skˈul"},
-    {"science", "sˈIəns"},
-    {"second", "sˈɛkənd"},
-    {"see", "sˈi"},
-    {"seem", "sˈim"},
-    {"seen", "sˈin"},
-    {"sentence", "sˈɛntəns"},
-    {"service", "sˈɜɹvəs"},
-    {"set", "sˈɛt"},
-    {"seven", "sˈɛvən"},
-    {"seventeen", "sɛvəntˈin"},
-    {"seventy", "sˈɛvənti"},
-    {"several", "sˈɛvɚəl"},
-    {"she", "ʃi"},
-    {"she's", "ʃˈiz"},
-    {"short", "ʃˈɔɹt"},
-    {"should", "ʃˈʊd"},
-    {"shouldn't", "ʃˈʊdənt"},
-    {"show", "ʃˈO"},
-    {"side", "sˈId"},
-    {"simple", "sˈɪmpəl"},
-    {"since", "sˈɪns"},
-    {"six", "sˈɪks"},
-    {"sixteen", "sɪkstˈin"},
-    {"sixty", "sˈɪksti"},
-    {"sky", "skˈI"},
-    {"small", "smˈɔl"},
-    {"so", "sˈO"},
-    {"some", "sˈʌm"},
-    {"someone", "sˈʌmwʌn"},
-    {"something", "sˈʌmθɪŋ"},
-    {"sometimes", "sˈʌmtImz"},
-    {"sound", "sˈWnd"},
-    {"speak", "spˈik"},
-    {"speech", "spˈiʧ"},
-    {"speed", "spˈid"},
-    {"start", "stˈɑɹt"},
-    {"state", "stˈAt"},
-    {"still", "stˈɪl"},
-    {"stop", "stˈɑp"},
-    {"story", "stˈɔɹi"},
-    {"study", "stˈʌdi"},
-    {"such", "sˈʌʧ"},
-    {"sure", "ʃˈʊɹ"},
-    {"synthesis", "sˈɪnθəsəs"},
-    {"system", "sˈɪstəm"},
-    {"take", "tˈAk"},
-    {"talk", "tˈɔk"},
-    {"television", "tˈɛləvˌɪʒən"},
-    {"tell", "tˈɛl"},
-    {"ten", "tˈɛn"},
-    {"test", "tˈɛst"},
-    {"testing", "tˈɛstɪŋ"},
-    {"text", "tˈɛkst"},
-    {"than", "ðæn"},
-    {"thank", "θˈæŋk"},
-    {"thanks", "θˈæŋks"},
-    {"that", "ðæt"},
-    {"that's", "ðˈæts"},
-    {"the", "ðə"},
-    {"their", "ðˈɛɹ"},
-    {"them", "ðɛm"},
-    {"then", "ðˈɛn"},
-    {"there", "ðˈɛɹ"},
-    {"there's", "ðˈɛɹz"},
-    {"these", "ðˈiz"},
-    {"they", "ðˈA"},
-    {"they're", "ðˈɛɹ"},
-    {"thing", "θˈɪŋ"},
-    {"think", "θˈɪŋk"},
-    {"thirteen", "θɜɹtˈin"},
-    {"thirty", "θˈɜɹɾi"},
-    {"this", "ðˈɪs"},
-    {"those", "ðˈOz"},
-    {"though", "ðˈO"},
-    {"thought", "θˈɔt"},
-    {"thousand", "θˈWzənd"},
-    {"three", "θɹˈi"},
-    {"through", "θɹˈu"},
-    {"time", "tˈIm"},
-    {"to", "tu"},
-    {"today", "tədˈA"},
-    {"together", "təɡˈɛðɚ"},
-    {"told", "tˈOld"},
-    {"too", "tˈu"},
-    {"took", "tˈʊk"},
-    {"top", "tˈɑp"},
-    {"toward", "tˈɔɹd"},
-    {"true", "tɹˈu"},
-    {"try", "tɹˈI"},
-    {"tuned", "tˈund"},
-    {"turn", "tˈɜɹn"},
-    {"twelve", "twˈɛlv"},
-    {"twenty", "twˈɛnti"},
-    {"two", "tˈu"},
-    {"under", "ˈʌndɚ"},
-    {"understand", "ˌʌndɚstˈænd"},
-    {"until", "əntˈɪl"},
-    {"up", "ˈʌp"},
-    {"us", "ʌs"},
-    {"use", "jˈuz"},
-    {"used", "jˈuzd"},
-    {"user", "jˈuzɚ"},
-    {"using", "jˈuzɪŋ"},
-    {"very", "vˈɛɹi"},
-    {"voice", "vˈYs"},
-    {"wait", "wˈAt"},
-    {"walk", "wˈɔk"},
-    {"want", "wˈɑnt"},
-    {"war", "wˈɔɹ"},
-    {"was", "wʌz"},
-    {"wasn't", "wˈʌzənt"},
-    {"watch", "wˈɑʧ"},
-    {"water", "wˈɔɾɚ"},
-    {"way", "wˈA"},
-    {"we", "wi"},
-    {"we're", "wˈɪɹ"},
-    {"we've", "wˈiv"},
-    {"weather", "wˈɛðɚ"},
-    {"week", "wˈik"},
-    {"welcome", "wˈɛlkəm"},
-    {"well", "wˈɛl"},
-    {"went", "wˈɛnt"},
-    {"were", "wɚ"},
-    {"what", "wˈʌt"},
-    {"what's", "wˈʌts"},
-    {"when", "wˈɛn"},
-    {"where", "wˈɛɹ"},
-    {"which", "wˈɪʧ"},
-    {"while", "wˈIl"},
-    {"white", "wˈIt"},
-    {"who", "hˈu"},
-    {"whole", "hˈOl"},
-    {"why", "wˈI"},
-    {"will", "wɪl"},
-    {"with", "wɪð"},
-    {"without", "wɪðˈWt"},
-    {"woman", "wˈʊmən"},
-    {"women", "wˈɪmən"},
-    {"won't", "wˈOnt"},
-    {"word", "wˈɜɹd"},
-    {"work", "wˈɜɹk"},
-    {"world", "wˈɜɹld"},
-    {"would", "wˈʊd"},
-    {"wouldn't", "wˈʊdənt"},
-    {"write", "ɹˈIt"},
-    {"year", "jˈɪɹ"},
-    {"yes", "jˈɛs"},
-    {"yet", "jˈɛt"},
-    {"you", "ju"},
-    {"you'll", "jˈul"},
-    {"you're", "jˈʊɹ"},
-    {"you've", "jˈuv"},
-    {"young", "jˈʌŋ"},
-    {"your", "jˈɔɹ"},
-    {"zero", "zˈɪɹO"},
-});
+std::optional<std::string_view> LookupBlocks(std::span<const std::string_view> blocks,
+                                             std::string_view word) {
+  if (blocks.empty() || word.empty()) return std::nullopt;
+  auto it = std::upper_bound(blocks.begin(), blocks.end(), word,
+                             [](std::string_view key, std::string_view blk) {
+                               return key < BlockFirstWord(blk);
+                             });
+  if (it == blocks.begin()) return std::nullopt;
+  --it;
+  const std::string_view blk = *it;
+  std::size_t pos = 0;
+  while (pos < blk.size()) {
+    const std::size_t tab = blk.find('\t', pos);
+    if (tab == std::string_view::npos) break;
+    const std::size_t nl = blk.find('\n', tab + 1);
+    const std::size_t end = nl == std::string_view::npos ? blk.size() : nl;
+    const std::string_view key = blk.substr(pos, tab - pos);
+    if (key == word) return blk.substr(tab + 1, end - (tab + 1));
+    if (key > word) return std::nullopt;
+    pos = nl == std::string_view::npos ? blk.size() : nl + 1;
+  }
+  return std::nullopt;
+}
 
-static_assert(std::ranges::is_sorted(kUsLexicon, {}, &LexEntry::word),
-              "kUsLexicon must remain sorted for std::lower_bound");
-
-const LexEntry* LookupLexicon(std::string_view word) {
-  auto it = std::lower_bound(kUsLexicon.begin(), kUsLexicon.end(), word,
-                             [](const LexEntry& e, std::string_view key) { return e.word < key; });
-  if (it != kUsLexicon.end() && it->word == word) return &*it;
-  return nullptr;
+std::optional<std::string> LookupLexicon(std::string_view word, bool british) {
+  if (british) {
+    if (auto gb = LookupBlocks(kokoro_data::kGbLexiconBlocks, word)) {
+      return std::string(*gb);
+    }
+    if (auto us = LookupBlocks(kokoro_data::kUsLexiconBlocks, word)) {
+      // Fallback US -> GB vowel/flap adaptation for US-only entries.
+      std::string adapted;
+      adapted.reserve(us->size());
+      for (std::size_t i = 0; i < us->size();) {
+        const auto ch = NextUtf8(*us, i);
+        if (ch == "O") {
+          adapted.append("Q");
+        } else if (ch == "ɾ") {
+          adapted.append("t");
+        } else {
+          adapted.append(ch);
+        }
+      }
+      return adapted;
+    }
+    return std::nullopt;
+  }
+  if (auto us = LookupBlocks(kokoro_data::kUsLexiconBlocks, word)) {
+    return std::string(*us);
+  }
+  return std::nullopt;
 }
 
 bool IsVowelChar(char c) {
@@ -899,7 +424,7 @@ std::string G2pWord(std::string_view raw, bool british) {
     return ipa;
   };
 
-  if (const auto* e = LookupLexicon(w)) return adapt(std::string(e->ipa));
+  if (auto e = LookupLexicon(w, british)) return *e;
 
   // Possessive 's.
   if (w.size() > 2 && w.ends_with("'s")) {
@@ -908,44 +433,39 @@ std::string G2pWord(std::string_view raw, bool british) {
   }
   // Regular morphological inflections over lexicon stems.
   if (w.size() > 3 && w.ends_with("ies")) {
-    if (const auto* e = LookupLexicon(w.substr(0, w.size() - 3) + "y")) {
-      std::string s = adapt(std::string(e->ipa));
-      return s + "z";
+    if (auto e = LookupLexicon(w.substr(0, w.size() - 3) + "y", british)) {
+      return *e + "z";
     }
   }
   if (w.size() > 2 && w.ends_with("es")) {
-    if (const auto* e = LookupLexicon(w.substr(0, w.size() - 2))) {
-      std::string s = adapt(std::string(e->ipa));
-      return s + PluralSuffix(s);
+    if (auto e = LookupLexicon(w.substr(0, w.size() - 2), british)) {
+      return *e + PluralSuffix(*e);
     }
   }
   if (w.size() > 2 && w.ends_with("s") && !w.ends_with("ss")) {
-    if (const auto* e = LookupLexicon(w.substr(0, w.size() - 1))) {
-      std::string s = adapt(std::string(e->ipa));
-      return s + PluralSuffix(s);
+    if (auto e = LookupLexicon(w.substr(0, w.size() - 1), british)) {
+      return *e + PluralSuffix(*e);
     }
   }
   if (w.size() > 3 && w.ends_with("ed")) {
-    if (const auto* e = LookupLexicon(w.substr(0, w.size() - 2))) {
-      std::string s = adapt(std::string(e->ipa));
-      return s + PastSuffix(s);
+    if (auto e = LookupLexicon(w.substr(0, w.size() - 2), british)) {
+      return *e + PastSuffix(*e);
     }
-    if (const auto* e = LookupLexicon(w.substr(0, w.size() - 1))) {
-      std::string s = adapt(std::string(e->ipa));
-      return s + PastSuffix(s);
+    if (auto e = LookupLexicon(w.substr(0, w.size() - 1), british)) {
+      return *e + PastSuffix(*e);
     }
   }
   if (w.size() > 4 && w.ends_with("ing")) {
-    if (const auto* e = LookupLexicon(w.substr(0, w.size() - 3))) {
-      return adapt(std::string(e->ipa)) + "ɪŋ";
+    if (auto e = LookupLexicon(w.substr(0, w.size() - 3), british)) {
+      return *e + "ɪŋ";
     }
-    if (const auto* e = LookupLexicon(w.substr(0, w.size() - 3) + "e")) {
-      return adapt(std::string(e->ipa)) + "ɪŋ";
+    if (auto e = LookupLexicon(w.substr(0, w.size() - 3) + "e", british)) {
+      return *e + "ɪŋ";
     }
   }
   if (w.size() > 3 && w.ends_with("ly")) {
-    if (const auto* e = LookupLexicon(w.substr(0, w.size() - 2))) {
-      return adapt(std::string(e->ipa)) + "li";
+    if (auto e = LookupLexicon(w.substr(0, w.size() - 2), british)) {
+      return *e + "li";
     }
   }
   return adapt(RuleBasedEnglishWord(w));

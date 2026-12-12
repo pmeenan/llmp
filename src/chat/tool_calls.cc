@@ -305,11 +305,13 @@ EnvelopeInfo Envelope(Text text, const ToolCallFormat& format, const ToolRequest
   };
   const auto previous_trim = scan.trim_end;
   const auto previous_phase = scan.phase;
+  const bool inside_braces =
+      format.bare_envelope || (format.call_begin == "{" && format.call_end == "}");
   while (scan.at < text.size() && scan.phase != Phase::kStopped) {
     const char ch = text[scan.at];
     switch (scan.phase) {
       case Phase::kBetween:
-        if (format.bare_envelope) {
+        if (inside_braces) {
           if (Space(ch) || ch == ',') {
             ++scan.at;
           } else if (ch == '"') {
@@ -1006,6 +1008,336 @@ NameBoundaryMatch FindNameBoundary(const Text& body, const ToolCallFormat& forma
   return best;
 }
 
+// ---- Pythonic function-call list (`[fn(k=v, ...), ...]`, Llama 4) ----
+
+bool IsPythonIdentChar(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+         c == '-' || c == '.';
+}
+
+// Scans a Pythonic call list body (after '[') for its matching top-level ']'.
+// Respects both double- and single-quoted strings with backslash escapes and
+// nested (), [], {}.
+template <class Text>
+std::expected<std::optional<std::size_t>, std::string> PythonicListEnd(Text text, ToolScan& scan) {
+  // Use scan.alias_bytes to record active quote char ('"' or '\'').
+  while (scan.at < text.size()) {
+    const char ch = text[scan.at];
+    if (scan.quoted) {
+      if (scan.escaped) {
+        scan.escaped = false;
+      } else if (ch == '\\') {
+        scan.escaped = true;
+      } else if (static_cast<std::size_t>(static_cast<unsigned char>(ch)) == scan.alias_bytes) {
+        scan.quoted = false;
+        scan.alias_bytes = 0;
+      }
+      ++scan.at;
+      continue;
+    }
+    if (ch == ']' && scan.depth == 0) return scan.at;
+    if (ch == '"' || ch == '\'') {
+      scan.quoted = true;
+      scan.escaped = false;
+      scan.alias_bytes = static_cast<unsigned char>(ch);
+    } else if (ch == '(' || ch == '[' || ch == '{') {
+      ++scan.depth;
+    } else if (ch == ')' || ch == ']' || ch == '}') {
+      if (scan.depth == 0) return Bad("unbalanced delimiter in pythonic tool call");
+      --scan.depth;
+    }
+    ++scan.at;
+  }
+  return std::nullopt;
+}
+
+// Lightweight recursive-descent parser (depth-bounded by limits.max_depth) for
+// Pythonic argument literals -> canonical JSON.
+class PythonicParser {
+ public:
+  PythonicParser(std::string_view input, const j::Limits& limits)
+      : input_(input), limits_(limits) {}
+
+  void SkipWs() {
+    while (at_ < input_.size() && Space(input_[at_])) ++at_;
+  }
+  std::size_t pos() const { return at_; }
+  bool eof() const { return at_ >= input_.size(); }
+  char peek() const { return at_ < input_.size() ? input_[at_] : '\0'; }
+  void Advance() {
+    if (at_ < input_.size()) ++at_;
+  }
+
+  std::expected<ParsedCall, std::string> ParseOneCall() {
+    SkipWs();
+    const std::size_t name_start = at_;
+    while (at_ < input_.size() && IsPythonIdentChar(input_[at_])) ++at_;
+    const std::string_view name = input_.substr(name_start, at_ - name_start);
+    if (name.empty()) return Bad("pythonic tool call has empty name");
+    SkipWs();
+    if (peek() != '(') return Bad("pythonic tool call missing '('");
+    ++at_;
+    std::string args = "{";
+    std::unordered_set<std::string_view> keys;
+    bool first = true;
+    SkipWs();
+    if (peek() != ')') {
+      for (;;) {
+        SkipWs();
+        const std::size_t key_start = at_;
+        while (at_ < input_.size() && IsPythonIdentChar(input_[at_])) ++at_;
+        const std::string_view key = input_.substr(key_start, at_ - key_start);
+        if (key.empty()) return Bad("pythonic tool call parameter name is empty");
+        if (!keys.insert(key).second) return Bad("duplicate tool parameter");
+        SkipWs();
+        if (peek() != '=') return Bad("pythonic tool call parameter missing '='");
+        ++at_;
+        SkipWs();
+        if (!first) args.push_back(',');
+        first = false;
+        j::AppendQuoted(key, args);
+        args.push_back(':');
+        if (auto st = ParseValue(args, 1); !st) return std::unexpected(st.error());
+        SkipWs();
+        if (peek() == ',') {
+          ++at_;
+          SkipWs();
+          if (peek() == ')') break;  // allow trailing comma
+          continue;
+        }
+        break;
+      }
+    }
+    if (peek() != ')') return Bad("pythonic tool call missing ')'");
+    ++at_;
+    args.push_back('}');
+    ParsedCall call;
+    call.name = std::string(name);
+    call.arguments = std::move(args);
+    if (j::FirstInvalidUtf8(call.name)) return Bad("tool name is not UTF-8");
+    if (j::FirstInvalidUtf8(call.arguments)) return Bad("tool arguments are not UTF-8");
+    if (j::MaxValues(call.arguments) > limits_.max_values)
+      return Bad("tool arguments exceed their value bound");
+    return call;
+  }
+
+ private:
+  ToolStatus ParseString(std::string& out) {
+    const char q = peek();
+    if (q != '"' && q != '\'') return Bad("expected string literal");
+    ++at_;
+    std::string decoded;
+    while (at_ < input_.size()) {
+      const char ch = input_[at_++];
+      if (ch == q) {
+        j::AppendQuoted(decoded, out);
+        return {};
+      }
+      if (ch == '\\') {
+        if (at_ >= input_.size()) return Bad("unterminated escape in pythonic string");
+        const char esc = input_[at_++];
+        switch (esc) {
+          case '"':
+          case '\'':
+          case '\\':
+          case '/':
+            decoded.push_back(esc);
+            break;
+          case 'b':
+            decoded.push_back('\b');
+            break;
+          case 'f':
+            decoded.push_back('\f');
+            break;
+          case 'n':
+            decoded.push_back('\n');
+            break;
+          case 'r':
+            decoded.push_back('\r');
+            break;
+          case 't':
+            decoded.push_back('\t');
+            break;
+          case 'u': {
+            if (at_ + 4 > input_.size()) return Bad("truncated \\u escape in pythonic string");
+            std::string json_esc = "\"\\u";
+            json_esc.append(input_.substr(at_, 4));
+            at_ += 4;
+            if (at_ + 6 <= input_.size() && input_[at_] == '\\' && input_[at_ + 1] == 'u') {
+              // Handle UTF-16 surrogate pair if present.
+              auto hi = j::Parse(json_esc + "\"", SmallLimits(16));
+              if (!hi) {
+                json_esc.append(input_.substr(at_, 6));
+                at_ += 6;
+              }
+            }
+            json_esc.push_back('"');
+            auto parsed = j::Parse(json_esc, SmallLimits(32));
+            if (!parsed || !parsed->root().is_string())
+              return Bad("invalid \\u escape in pythonic string");
+            decoded.append(parsed->root().string());
+            break;
+          }
+          default:
+            return Bad("unsupported escape in pythonic string");
+        }
+      } else if (static_cast<unsigned char>(ch) < 0x20U) {
+        return Bad("unescaped control character in pythonic string");
+      } else {
+        decoded.push_back(ch);
+      }
+      if (decoded.size() > limits_.max_string_bytes) return Bad("tool string exceeds byte bound");
+    }
+    return Bad("unterminated pythonic string");
+  }
+
+  ToolStatus ParseValue(std::string& out, std::size_t depth) {
+    if (depth > limits_.max_depth) return Bad("tool arguments exceed depth bound");
+    SkipWs();
+    if (eof()) return Bad("missing pythonic value");
+    const char ch = peek();
+    if (ch == '"' || ch == '\'') return ParseString(out);
+    if (ch == '[') {
+      ++at_;
+      out.push_back('[');
+      bool first = true;
+      SkipWs();
+      if (peek() != ']') {
+        for (;;) {
+          if (!first) out.push_back(',');
+          first = false;
+          if (auto st = ParseValue(out, depth + 1); !st) return st;
+          SkipWs();
+          if (peek() == ',') {
+            ++at_;
+            SkipWs();
+            if (peek() == ']') break;
+            continue;
+          }
+          break;
+        }
+      }
+      if (peek() != ']') return Bad("unterminated pythonic list");
+      ++at_;
+      out.push_back(']');
+      return {};
+    }
+    if (ch == '{') {
+      ++at_;
+      out.push_back('{');
+      bool first = true;
+      SkipWs();
+      if (peek() != '}') {
+        for (;;) {
+          SkipWs();
+          if (!first) out.push_back(',');
+          first = false;
+          if (auto st = ParseString(out); !st) return st;
+          SkipWs();
+          if (peek() != ':') return Bad("pythonic dict missing ':'");
+          ++at_;
+          out.push_back(':');
+          if (auto st = ParseValue(out, depth + 1); !st) return st;
+          SkipWs();
+          if (peek() == ',') {
+            ++at_;
+            SkipWs();
+            if (peek() == '}') break;
+            continue;
+          }
+          break;
+        }
+      }
+      if (peek() != '}') return Bad("unterminated pythonic dict");
+      ++at_;
+      out.push_back('}');
+      return {};
+    }
+    const auto rest = input_.substr(at_);
+    auto word = [&](std::string_view lit, std::string_view json_lit) -> bool {
+      if (!rest.starts_with(lit)) return false;
+      if (rest.size() > lit.size() && IsPythonIdentChar(rest[lit.size()])) return false;
+      at_ += lit.size();
+      out.append(json_lit);
+      return true;
+    };
+    if (word("True", "true") || word("true", "true") || word("False", "false") ||
+        word("false", "false") || word("None", "null") || word("null", "null"))
+      return {};
+    // Number.
+    const std::size_t start = at_;
+    if (peek() == '-') ++at_;
+    if (eof() || peek() < '0' || peek() > '9') return Bad("invalid pythonic value");
+    if (peek() == '0') {
+      ++at_;
+    } else {
+      while (at_ < input_.size() && input_[at_] >= '0' && input_[at_] <= '9') ++at_;
+    }
+    if (peek() == '.') {
+      ++at_;
+      if (eof() || peek() < '0' || peek() > '9') return Bad("invalid pythonic number");
+      while (at_ < input_.size() && input_[at_] >= '0' && input_[at_] <= '9') ++at_;
+    }
+    if (peek() == 'e' || peek() == 'E') {
+      ++at_;
+      if (peek() == '+' || peek() == '-') ++at_;
+      if (eof() || peek() < '0' || peek() > '9') return Bad("invalid pythonic number");
+      while (at_ < input_.size() && input_[at_] >= '0' && input_[at_] <= '9') ++at_;
+    }
+    out.append(input_.substr(start, at_ - start));
+    return {};
+  }
+
+  std::string_view input_;
+  const j::Limits& limits_;
+  std::size_t at_ = 0;
+};
+
+// Parses the first call in `body` (up to matching `)`), validates the remainder
+// of the list up to end-of-body, and returns the first call + offset of the
+// next call (or body.size() if this was the last call).
+struct PythonicStepResult {
+  ParsedCall call;
+  std::size_t next_offset = 0;
+  bool has_more = false;
+};
+
+std::expected<PythonicStepResult, std::string> ParsePythonicStep(std::string_view body,
+                                                                 const j::Limits& limits,
+                                                                 bool validate_tail) {
+  PythonicParser parser(body, limits);
+  auto first = parser.ParseOneCall();
+  if (!first) return std::unexpected(first.error());
+  parser.SkipWs();
+  std::size_t next_offset = body.size();
+  bool has_more = false;
+  if (parser.peek() == ',') {
+    const std::size_t comma = parser.pos();
+    PythonicParser tail(body.substr(comma + 1), limits);
+    tail.SkipWs();
+    if (tail.eof()) return Bad("trailing comma in pythonic tool call list");
+    next_offset = comma + 1 + tail.pos();
+    has_more = true;
+    if (validate_tail) {
+      // Validate remaining calls once up-front so malformed tails demote
+      // before emitting anything.
+      for (;;) {
+        auto next_call = tail.ParseOneCall();
+        if (!next_call) return std::unexpected(next_call.error());
+        tail.SkipWs();
+        if (tail.eof()) break;
+        if (tail.peek() != ',') return Bad("unexpected token in pythonic tool call list");
+        tail.Advance();
+        tail.SkipWs();
+        if (tail.eof()) return Bad("trailing comma in pythonic tool call list");
+      }
+    }
+  } else if (!parser.eof()) {
+    return Bad("unexpected token after pythonic tool call");
+  }
+  return PythonicStepResult{std::move(*first), next_offset, has_more};
+}
+
 std::expected<ParsedCall, std::string> ParseCall(std::string_view body,
                                                  const ToolCallFormat& format,
                                                  const ToolRequest& request,
@@ -1015,7 +1347,17 @@ std::expected<ParsedCall, std::string> ParseCall(std::string_view body,
   auto value_limits = limits;
   value_limits.max_depth = limits.max_depth != 0 ? limits.max_depth - 1 : 0;
   if (format.arguments == ToolArguments::kJsonEnvelope) {
-    const auto envelope = format.bare_envelope ? "{" + std::string(body) + "}" : std::string(body);
+    std::string_view prefix_name;
+    if (!format.name_end.empty()) {
+      const auto sep = body.find(format.name_end);
+      if (sep == std::string_view::npos) return Bad("tool call has no name boundary");
+      prefix_name = Strip(body.substr(0, sep));
+      if (prefix_name.empty()) return Bad("tool name is empty");
+      body.remove_prefix(sep + format.name_end.size());
+    }
+    const bool wrap_braces =
+        format.bare_envelope || (format.call_begin == "{" && format.call_end == "}");
+    const auto envelope = wrap_braces ? "{" + std::string(body) + "}" : std::string(body);
     auto doc = j::Parse(envelope, limits);
     if (!doc || !doc->root().is_object()) return Bad("tool call must contain a JSON object");
     const auto name = doc->root().find(format.name_key);
@@ -1023,6 +1365,8 @@ std::expected<ParsedCall, std::string> ParseCall(std::string_view body,
     if (!name || !name->is_string() || !args)
       return Bad("tool call needs a name and argument object");
     call.name = name->string();
+    if (!prefix_name.empty() && call.name != prefix_name)
+      return Bad("tool call prefix name does not match JSON name");
     if (args->is_object()) {
       call.arguments = Json(*args);
     } else if (args->is_string()) {
@@ -1278,14 +1622,34 @@ class Grammar {
   template <class Out>
   Stepped CallStep(ToolCursor& s, JoinedText all, bool final, Out& out) const {
     const auto body = all.substr(s.start);
+    if (s.in_stray_call) {
+      if (const auto at = Outside(body, format_.call_end, format_.quote, s.scan)) {
+        s.start += *at + format_.call_end.size();
+        s.in_call = false;
+        s.in_stray_call = false;
+        s.started = true;
+        ResetCall(s);
+        return Next::kAgain;
+      }
+      if (final) {
+        s.start = all.size();
+        s.in_call = false;
+        s.in_stray_call = false;
+        s.started = true;
+        ResetCall(s);
+      }
+      return Next::kMore;
+    }
     const bool bare_auto = format_.bare_envelope && request_.choice().kind == ToolChoiceKind::kAuto;
     // Once the name has ended (and passed), no later byte can change this
     // check's answer: it reads only the name and its end.
     const bool name_open = format_.arguments == ToolArguments::kTaggedParameters
                                ? s.tag_phase == 0
                                : s.tag_name_end == std::string::npos;
-    if (Constrained(request_) && !format_.bare_envelope &&
-        format_.arguments != ToolArguments::kJsonEnvelope && name_open) {
+    if (Constrained(request_) &&
+        (!format_.bare_envelope || format_.arguments == ToolArguments::kPythonicCalls) &&
+        (format_.arguments != ToolArguments::kJsonEnvelope || !format_.name_end.empty()) &&
+        name_open) {
       if (format_.arguments == ToolArguments::kTaggedParameters && format_.name_end.empty()) {
         const auto allowed = [&](std::string_view name) {
           const auto first = body.substr(0, std::min(body.size(), name.size()));
@@ -1330,12 +1694,16 @@ class Grammar {
                             : std::ranges::any_of(request_.ExposedNames(), allowed);
         if (!ok) return Bad("generated tool name violates tool choice");
       } else {
+        auto name_body = body;
+        if (format_.arguments == ToolArguments::kPythonicCalls) {
+          while (!name_body.empty() && Space(name_body.front())) name_body.remove_prefix(1);
+        }
         std::size_t max_name_end = format_.name_end.size();
         for (const auto& alias : format_.name_end_aliases) {
           max_name_end = std::max(max_name_end, alias.size());
         }
         const auto header = static_cast<std::string>(
-            body.substr(0, std::min(body.size(), request_.NameBytes() + max_name_end)));
+            name_body.substr(0, std::min(name_body.size(), request_.NameBytes() + max_name_end)));
         bool ok = request_.NamePrefix(header, format_.name_end);
         for (const auto& alias : format_.name_end_aliases) {
           if (ok) break;
@@ -1363,21 +1731,41 @@ class Grammar {
         break;
       }
       case ToolArguments::kJsonEnvelope: {
-        if (const auto at = Outside(body, format_.call_end, format_.quote, s.scan))
-          end = TaggedBoundary{*at, format_.call_end.size()};
-        Envelope(body.substr(0, end ? end->at : s.scan.at), format_, request_, s.envelope);
+        if (!format_.name_end.empty() && s.tag_name_end == std::string::npos) {
+          const auto name_at = body.find(format_.name_end, s.scan.at);
+          const auto end_at = body.find(format_.call_end, s.scan.at);
+          if (end_at != std::string_view::npos && end_at < name_at) {
+            end = TaggedBoundary{end_at, format_.call_end.size()};
+            break;
+          }
+          if (name_at == std::string_view::npos) {
+            const auto longest = std::max(format_.name_end.size(), format_.call_end.size());
+            if (body.size() >= longest) s.scan.at = std::max(s.scan.at, body.size() - longest + 1);
+            return Next::kMore;
+          }
+          s.tag_name_end = name_at + format_.name_end.size();
+          s.scan = {};
+          s.envelope = {};
+        }
+        const std::size_t json_off =
+            s.tag_name_end == std::string::npos ? 0 : s.tag_name_end;
+        const auto json_body = body.substr(json_off);
+        if (const auto at = Outside(json_body, format_.call_end, format_.quote, s.scan))
+          end = TaggedBoundary{json_off + *at, format_.call_end.size()};
+        Envelope(json_body.substr(0, end ? end->at - json_off : s.scan.at), format_, request_,
+                 s.envelope);
         if (bare_auto && s.envelope.phase == ToolEnvelopeCursor::Phase::kStopped)
           return Demote(s, out);  // not a JSON object with string keys
         if (!format_.bare_envelope && s.envelope.phase == ToolEnvelopeCursor::Phase::kStopped)
           return Bad("invalid tool call JSON envelope");
         if (!end || final) {
           auto whole = s.envelope;
-          const auto info = Envelope(body, format_, request_, whole);
+          const auto info = Envelope(json_body, format_, request_, whole);
           if (!format_.bare_envelope && final && whole.phase == ToolEnvelopeCursor::Phase::kStopped)
             return Bad("invalid tool call JSON envelope");
           if (Constrained(request_)) {
             if (info.name && !info.allowed) return Bad("generated tool name violates tool choice");
-            if (auto partial = OpenName(body, whole, s.envelope); !partial)
+            if (auto partial = OpenName(json_body, whole, s.envelope); !partial)
               return Bad("generated tool name violates tool choice");
           }
           if (format_.bare_envelope && !end && final && bare_auto &&
@@ -1386,9 +1774,67 @@ class Grammar {
         }
         break;
       }
+      case ToolArguments::kPythonicCalls: {
+        // Early-demote in bare_auto mode if the opening cannot be `ident(`.
+        if (!s.in_list_tail && bare_auto && !body.empty()) {
+          std::size_t k = 0;
+          while (k < body.size() && Space(body[k])) ++k;
+          if (k < body.size()) {
+            if (!IsPythonIdentChar(body[k])) return Demote(s, out);
+            while (k < body.size() && IsPythonIdentChar(body[k])) ++k;
+            while (k < body.size() && Space(body[k])) ++k;
+            if (k < body.size() && body[k] != '(') return Demote(s, out);
+          }
+        }
+        auto found = PythonicListEnd(body, s.scan);
+        if (!found) {
+          if (bare_auto && !s.in_list_tail) return Demote(s, out);
+          return std::unexpected(found.error());
+        }
+        if (*found) {
+          end = TaggedBoundary{**found, format_.call_end.size()};
+        } else if (final && bare_auto && !s.in_list_tail) {
+          return Demote(s, out);
+        }
+        break;
+      }
     }
     if (!end) return Next::kMore;
     const auto content = body.substr(0, end->at);
+    if (format_.arguments == ToolArguments::kPythonicCalls) {
+      std::string copied;
+      std::string_view view;
+      if (const auto piece = content.contiguous()) {
+        view = *piece;
+      } else {
+        copied = static_cast<std::string>(content);
+        view = copied;
+      }
+      auto parsed = ParsePythonicStep(view, limits_, !s.in_list_tail);
+      if (!parsed) {
+        if (bare_auto && !s.in_list_tail) return Demote(s, out);
+        return Emitted(out.Closed(std::move(parsed.error())));
+      }
+      const auto kind = request_.choice().kind;
+      if ((kind == ToolChoiceKind::kRequired && !request_.Declared(parsed->call.name)) ||
+          (kind == ToolChoiceKind::kNamed && parsed->call.name != request_.choice().name))
+        return Bad("generated tool name violates tool choice");
+      if (!request_.parallel() && s.calls != 0)
+        return Emitted(out.Closed("parallel tool calls are disabled"));
+      ++s.calls;
+      s.started = true;
+      if (parsed->has_more) {
+        s.start += parsed->next_offset;
+        s.in_call = true;
+        s.in_list_tail = true;
+      } else {
+        s.start += end->at + end->bytes;
+        s.in_call = false;
+        s.in_list_tail = false;
+      }
+      ResetCall(s);
+      return Emitted(out.Call(std::move(parsed->call)));
+    }
     if (bare_auto) {
       const auto info = s.envelope.projected;
       if (!info.name || !info.arguments) return Demote(s, out);
@@ -1523,7 +1969,8 @@ class Grammar {
     const bool none = request_.choice().kind == ToolChoiceKind::kNone;
     const bool opens_reasoning =
         !s.started && !s.reasoning_active && !s.reasoning_ended && !format_.reasoning_begin.empty();
-    const bool allow_call_opener = allow_openers && !(format_.bare_envelope && (s.content || none));
+    const bool allow_call_opener = allow_openers && (!format_.require_block || s.in_block) &&
+                                   !(format_.bare_envelope && (s.content || none));
     // Markers: 0 call, 1 block, 2 block end, 3 reasoning end, 4 reasoning begin.
     const std::array<std::string_view, 5> markers{
         allow_call_opener ? std::string_view(format_.call_begin) : std::string_view{},
@@ -1582,6 +2029,50 @@ class Grammar {
         }
       }
     }
+    // If a matched marker at `found` is a strict prefix of a longer active
+    // marker that could still complete with more input, wait before deciding
+    // (streaming disambiguation, e.g. `<|message_model|>` vs
+    // `<|message_model|><|content_text|>`).
+    if (found != std::string::npos && !final) {
+      const auto tail = rest.substr(found);
+      auto could_extend = [&](std::string_view token) {
+        return token.size() > found_len && tail.size() < token.size() && PrefixOf(tail, token);
+      };
+      bool ambiguous = false;
+      for (std::size_t i = 0; i < markers.size(); ++i) {
+        if (i == 4 && found != 0) continue;
+        if (could_extend(markers[i])) ambiguous = true;
+      }
+      if (!ambiguous && allow_call_opener) {
+        for (const auto& alias : format_.call_begin_aliases) {
+          if (could_extend(alias)) ambiguous = true;
+        }
+      }
+      if (!ambiguous && !s.reasoning_active && !s.in_block) {
+        for (const auto& header : format_.silent_headers) {
+          if (could_extend(header)) ambiguous = true;
+        }
+      }
+      if (ambiguous) {
+        if (found == 0) return Next::kMore;
+        const auto prefix = rest.substr(0, found);
+        if (s.in_block) return Next::kMore;
+        if (auto bytes = TextBytes(prefix, true); !bytes) return std::unexpected(bytes.error());
+        s.start += found;
+        Answered(s, prefix);
+        return Emitted(out.Text(prefix));
+      }
+    }
+    const auto block_gap_ok = [&](JoinedText gap, bool allow_sep, bool allow_partial) -> bool {
+      const auto trimmed = Strip(gap);
+      if (trimmed.empty()) return true;
+      if (!allow_sep || format_.call_separator.empty()) return false;
+      if (trimmed.size() == format_.call_separator.size() &&
+          trimmed.starts_with(format_.call_separator))
+        return true;
+      return allow_partial && trimmed.size() < format_.call_separator.size() &&
+             PrefixOf(trimmed, format_.call_separator);
+    };
     if (found == std::string::npos) {
       std::size_t held = 0;
       // The reasoning opener counts only at the output's start, which waited
@@ -1615,8 +2106,16 @@ class Grammar {
         const auto bytes = TextBytes(rest.substr(0, size), final);
         if (!bytes) return std::unexpected(bytes.error());
         size = *bytes;
-      } else if (HasText(rest.substr(0, size))) {
-        return Bad("unrecognized text inside a tool calls block");
+      } else {
+        const bool sep_ok = s.calls > s.block_calls && !format_.call_separator.empty();
+        if (sep_ok) {
+          if (!block_gap_ok(rest.substr(0, size), true, !final))
+            return Bad("unrecognized text inside a tool calls block");
+          // Hold separator until the following call_begin arrives.
+          if (HasText(rest.substr(0, size))) return Next::kMore;
+        } else if (HasText(rest.substr(0, size))) {
+          return Bad("unrecognized text inside a tool calls block");
+        }
       }
       const auto text = rest.substr(0, size);
       s.start += size;
@@ -1627,7 +2126,11 @@ class Grammar {
       return Next::kMore;
     }
     const auto prefix = rest.substr(0, found);
-    if (s.in_block && HasText(prefix)) return Bad("unrecognized text inside a tool calls block");
+    if (s.in_block) {
+      const bool allow_sep = marker == 0 && s.calls > s.block_calls;
+      if (!block_gap_ok(prefix, allow_sep, false))
+        return Bad("unrecognized text inside a tool calls block");
+    }
     if (!s.in_block && !prefix.empty()) {
       if (auto bytes = TextBytes(prefix, true); !bytes) return std::unexpected(bytes.error());
       s.start += found;
@@ -1657,7 +2160,15 @@ class Grammar {
         s.block_calls = s.calls;
         break;
       default:
-        if (none) return Bad("tool_choice none refuses tool calls");
+        if (none) {
+          if (format_.rescue_stray_calls && request_.size() == 0) {
+            s.in_call = true;
+            s.in_stray_call = true;
+            ResetCall(s);
+            break;
+          }
+          return Bad("tool_choice none refuses tool calls");
+        }
         if (!format_.bare_envelope && !request_.parallel() && s.calls != 0)
           return Bad("parallel tool calls are disabled");
         s.in_call = true;
@@ -1711,7 +2222,7 @@ std::optional<std::size_t> ToolOutputBytes(const ToolCallFormat& format, std::si
         &format.name_end, &format.name_key, &format.arguments_key, &format.parameter_begin,
         &format.parameter_name_end, &format.parameter_end, &format.string_suffix,
         &format.json_suffix, &format.quote, &format.null_word, &format.reasoning_end,
-        &format.reasoning_begin}) {
+        &format.reasoning_begin, &format.call_separator}) {
     std::size_t owned = 0;
     if (__builtin_mul_overflow(field->size(), std::size_t{2}, &owned) ||
         __builtin_add_overflow(total, owned, &total))
@@ -1864,7 +2375,8 @@ std::vector<std::string_view> ToolRequest::ExposedNames() const {
   return names;
 }
 ToolStatus ToolRequest::ValidateNames(const ToolCallFormat& format) const {
-  if (choice().kind == ToolChoiceKind::kNone || format.arguments == ToolArguments::kJsonEnvelope)
+  if (choice().kind == ToolChoiceKind::kNone ||
+      (format.arguments == ToolArguments::kJsonEnvelope && format.name_end.empty()))
     return {};
   for (const auto name : ExposedNames()) {
     if (format.arguments == ToolArguments::kTaggedParameters && format.name_end.empty()) {
@@ -2079,6 +2591,47 @@ const ToolCallFormat& KimiToolCalls() {
                                      .strip_call_index = true};
   return format;
 }
+const ToolCallFormat& InklingToolCalls() {
+  static const ToolCallFormat format{
+      .call_begin = "<|message_model|>",
+      .call_end = "<|end_message|>",
+      .name_end = "<|content_invoke_tool_json|>",
+      .name_key = "name",
+      .arguments_key = "args",
+      .arguments = ToolArguments::kJsonEnvelope,
+      .opener_ends_reasoning = true,
+      .reasoning_end = "<|end_message|>",
+      .reasoning_begin = "<|message_model|><|content_thinking|>",
+      .silent_headers = {"<|message_model|><|content_text|>", "<|end_message|>",
+                         "<|content_model_end_sampling|>"},
+      .channel_reasoning = true,
+      .rescue_stray_calls = true};
+  return format;
+}
+const ToolCallFormat& CommandRToolCalls() {
+  static const ToolCallFormat format{.block_begin = "<|START_ACTION|>[",
+                                     .block_end = "]<|END_ACTION|>",
+                                     .call_begin = "{",
+                                     .call_end = "}",
+                                     .name_key = "tool_name",
+                                     .arguments_key = "parameters",
+                                     .arguments = ToolArguments::kJsonEnvelope,
+                                     .opener_ends_reasoning = true,
+                                     .reasoning_end = "<|END_THINKING|>",
+                                     .reasoning_begin = "<|START_THINKING|>",
+                                     .silent_headers = {"<|START_RESPONSE|>", "<|END_RESPONSE|>"},
+                                     .call_separator = ",",
+                                     .require_block = true};
+  return format;
+}
+const ToolCallFormat& Llama4ToolCalls() {
+  static const ToolCallFormat format{.call_begin = "[",
+                                     .call_end = "]",
+                                     .name_end = "(",
+                                     .arguments = ToolArguments::kPythonicCalls,
+                                     .bare_envelope = true};
+  return format;
+}
 const ToolCallFormat* NoToolsReasoningFormat(const ToolCallFormat* format) {
   return format != nullptr && format->channel_reasoning && !format->reasoning_begin.empty() &&
                  !format->reasoning_end.empty()
@@ -2242,6 +2795,24 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
       sha256 == "39e8c195b474c1a4148046f41fedd177b2ff8f420fa376e52fcdddb829e8f0c5")
     return &KimiToolCalls();
 
+  // Inkling 2 Mini
+  // (`<|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>`):
+  // - 53a9035f...: thinkingmachines/Inkling-2-Mini@ed40e7da (chat_template.jinja; also
+  //   unsloth/Inkling-2-Mini-GGUF@ea0c79b2, alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF@2b15984a)
+  if (sha256 == "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc")
+    return &InklingToolCalls();
+
+  // Command-R 7B (`<|START_ACTION|>[{"tool_name": ..., "parameters": ...}]<|END_ACTION|>`):
+  // - 3732db8c...: bartowski/c4ai-command-r7b-12-2024-GGUF@bfc7a934 (GGUF tokenizer.chat_template)
+  if (sha256 == "3732db8c378e5817a7b03183b0d80baaebce13a59b3a947336fd70572ce94ef3")
+    return &CommandRToolCalls();
+
+  // Llama 4 Scout (`[func_name(param="value"), ...]`):
+  // - 93c6a232...: unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF@72a6853f (GGUF
+  //   tokenizer.chat_template; also unsloth/Llama-4-Scout-17B-16E-Instruct@afd8e498)
+  if (sha256 == "93c6a232af67e2b3bc9218179ec3fea5176ec88b2a4a4fb66e51feb2ef63c0bd")
+    return &Llama4ToolCalls();
+
   return nullptr;
 }
 ToolTrigger ToolTriggerFor(const ToolCallFormat& format, const ToolRequest& request) {
@@ -2385,7 +2956,7 @@ ToolInterpreter::ToolInterpreter(ToolCallFormat format, ToolRequest request, j::
        {&format_.block_begin, &format_.block_end, &format_.call_begin, &format_.call_end,
         &format_.name_end, &format_.parameter_begin, &format_.parameter_name_end,
         &format_.parameter_end, &format_.string_suffix, &format_.json_suffix,
-        &format_.reasoning_end, &format_.reasoning_begin, &format_.quote})
+        &format_.reasoning_end, &format_.reasoning_begin, &format_.quote, &format_.call_separator})
     attend(*text);
   for (const auto& alias : format_.call_begin_aliases) attend(alias);
   for (const auto& alias : format_.name_end_aliases) attend(alias);
@@ -2398,7 +2969,8 @@ ToolInterpreter::ToolInterpreter(ToolCallFormat format, ToolRequest request, j::
   // Structural JSON; space matters only where PlainVerdict has no verdict
   // (a block, a name, between parameters, a scalar). Tab, CR and LF are
   // control characters, which attend (JSON strings refuse them raw).
-  for (const char c : std::string_view("{}[]\",:\\")) attention_.set(static_cast<unsigned char>(c));
+  for (const char c : std::string_view("{}[]\",:\\'()="))
+    attention_.set(static_cast<unsigned char>(c));
   for (unsigned c = 0; c < 0x20; ++c) attention_.set(c);
   attention_.set(0x7F);
 }
@@ -2444,6 +3016,7 @@ std::optional<bool> ToolInterpreter::PlainVerdict() const {
       return std::nullopt;
     }
     case ToolArguments::kJsonEnvelope:
+    case ToolArguments::kPythonicCalls:
       return std::nullopt;
   }
   return std::nullopt;

@@ -2186,14 +2186,16 @@ TEST(ToolSampling, M35AllTenGrammarsAndSpeculativeDraftVerification) {
 // (ToolCallFormat::channel_reasoning): Gemma 4's thought channel and
 // Mistral's [THINK] markers declare reasoning too, and their no-tools chats
 // keep the plain path unchanged (the route's branch is this predicate).
-TEST(ToolCalls, OnlyHarmonyInterpretsAChatWithoutTools) {
-  const std::array<const c::ToolCallFormat*, 10> formats{
-      &c::QwenToolCalls(), &c::DsmlToolCalls(), &c::GemmaToolCalls(),   &c::QwenJsonToolCalls(),
-      &c::JsonToolCalls(), &c::GlmToolCalls(),  &c::MistralToolCalls(), &c::HarmonyToolCalls(),
-      &c::AtemToolCalls(), &c::KimiToolCalls()};
+TEST(ToolCalls, OnlyChannelReasoningFormatsInterpretAChatWithoutTools) {
+  const std::array<const c::ToolCallFormat*, 13> formats{
+      &c::QwenToolCalls(),     &c::DsmlToolCalls(),    &c::GemmaToolCalls(),
+      &c::QwenJsonToolCalls(), &c::JsonToolCalls(),    &c::GlmToolCalls(),
+      &c::MistralToolCalls(),  &c::HarmonyToolCalls(), &c::AtemToolCalls(),
+      &c::KimiToolCalls(),     &c::InklingToolCalls(), &c::CommandRToolCalls(),
+      &c::Llama4ToolCalls()};
   for (const auto* format : formats) {
-    const bool harmony = format == &c::HarmonyToolCalls();
-    EXPECT_EQ(c::NoToolsReasoningFormat(format), harmony ? format : nullptr);
+    const bool channel = format == &c::HarmonyToolCalls() || format == &c::InklingToolCalls();
+    EXPECT_EQ(c::NoToolsReasoningFormat(format), channel ? format : nullptr);
   }
   EXPECT_EQ(c::NoToolsReasoningFormat(nullptr), nullptr);
   // Gemma 4's format declares a reasoning channel, which the earlier
@@ -2201,7 +2203,12 @@ TEST(ToolCalls, OnlyHarmonyInterpretsAChatWithoutTools) {
   EXPECT_FALSE(c::GemmaToolCalls().reasoning_begin.empty());
   EXPECT_FALSE(c::GemmaToolCalls().channel_reasoning);
   EXPECT_FALSE(c::MistralToolCalls().channel_reasoning);
+  EXPECT_FALSE(c::CommandRToolCalls().channel_reasoning);
+  EXPECT_FALSE(c::Llama4ToolCalls().channel_reasoning);
   EXPECT_TRUE(c::HarmonyToolCalls().channel_reasoning);
+  EXPECT_TRUE(c::InklingToolCalls().channel_reasoning);
+  EXPECT_TRUE(c::InklingToolCalls().rescue_stray_calls);
+  EXPECT_FALSE(c::HarmonyToolCalls().rescue_stray_calls);
 }
 
 TEST(ToolCalls, HarmonyHeadersAreStructureAndReasoningIsTheAnalysisChannel) {
@@ -2531,6 +2538,334 @@ TEST(ToolCalls, A2UnforcedAutoExhaustionAndMalformedCallsFailExplicitly) {
     } else {
       EXPECT_FALSE(pushed.has_value());
     }
+    EXPECT_TRUE(out.calls.empty()) << bad;
+  }
+}
+
+TEST(ToolCalls, Inkling2MiniFormatStreamingAndStrayCallRescue) {
+  EXPECT_EQ(c::ToolCallsForTemplate(
+                "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"),
+            &c::InklingToolCalls());
+
+  struct Split {
+    std::string reasoning, content;
+    std::vector<c::ToolUsePart> calls;
+    bool thinking = false;
+    c::ToolInterpreter::Sink Sink() {
+      return [this](c::ToolEvent event) {
+        if (auto* t = std::get_if<c::TextPart>(&event))
+          (thinking ? reasoning : content) += t->text;
+        else if (auto* call = std::get_if<c::ToolUsePart>(&event))
+          calls.push_back(std::move(*call));
+        else
+          thinking = std::holds_alternative<c::ToolReasoningBegin>(event);
+        return true;
+      };
+    }
+  };
+
+  // Reasoning + parallel tool calls, non-streaming and byte-by-byte streaming.
+  const std::string reply =
+      "<|message_model|><|content_thinking|>Need weather and time.<|end_message|>"
+      "<|message_model|>lookup<|content_invoke_tool_json|>"
+      R"({"name":"lookup","args":{"s":"NYC"}})"
+      "<|end_message|>"
+      "<|message_model|>lookup<|content_invoke_tool_json|>"
+      R"({"name":"lookup","args":{"s":"BOS"}})"
+      "<|end_message|><|content_model_end_sampling|>";
+  for (const std::size_t chunk : {std::size_t{1}, std::size_t{5}, reply.size()}) {
+    c::ToolInterpreter parser(c::InklingToolCalls(), Request(), Limits());
+    Split out;
+    for (std::size_t at = 0; at < reply.size(); at += chunk) {
+      auto st = parser.Push(std::string_view(reply).substr(at, chunk), out.Sink());
+      ASSERT_TRUE(st.has_value()) << st.error() << " chunk=" << chunk;
+    }
+    auto fin = parser.Finish(c::ToolFinish::kStop, out.Sink());
+    ASSERT_TRUE(fin.has_value()) << fin.error() << " chunk=" << chunk;
+    EXPECT_EQ(out.reasoning, "Need weather and time.") << chunk;
+    EXPECT_TRUE(out.content.empty()) << out.content;
+    ASSERT_EQ(out.calls.size(), 2U) << chunk;
+    EXPECT_EQ(out.calls[0].name, "lookup");
+    EXPECT_EQ(out.calls[0].input_json, R"({"s":"NYC"})");
+    EXPECT_EQ(out.calls[1].name, "lookup");
+    EXPECT_EQ(out.calls[1].input_json, R"({"s":"BOS"})");
+  }
+
+  // Reasoning + direct text answer (disambiguates <|message_model|> vs <|message_model|><|content_text|>).
+  const std::string text_reply =
+      "<|message_model|><|content_thinking|>Simple.<|end_message|>"
+      "<|message_model|><|content_text|>The answer is 42.<|end_message|>"
+      "<|content_model_end_sampling|>";
+  for (const std::size_t chunk : {std::size_t{1}, std::size_t{17}, text_reply.size()}) {
+    c::ToolInterpreter parser(c::InklingToolCalls(), Request(), Limits());
+    Split out;
+    for (std::size_t at = 0; at < text_reply.size(); at += chunk) {
+      auto st = parser.Push(std::string_view(text_reply).substr(at, chunk), out.Sink());
+      ASSERT_TRUE(st.has_value()) << st.error() << " chunk=" << chunk;
+    }
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    EXPECT_EQ(out.reasoning, "Simple.") << chunk;
+    EXPECT_EQ(out.content, "The answer is 42.") << chunk;
+    EXPECT_TRUE(out.calls.empty());
+  }
+
+  // Mismatched prefix name vs JSON name fails explicitly.
+  {
+    c::ToolInterpreter parser(c::InklingToolCalls(), Request(), Limits());
+    Split out;
+    auto st = parser.Push(
+        "<|message_model|>lookup<|content_invoke_tool_json|>"
+        R"({"name":"other","args":{"s":"x"}}<|end_message|>)",
+        out.Sink());
+    EXPECT_FALSE(st.has_value());
+  }
+
+  // No-tools request (empty definitions + kNone): stray tool-call markup is rescued cleanly.
+  auto no_tools = c::ToolRequest::Create({}, {c::ToolChoiceKind::kNone, {}}, false, Limits());
+  ASSERT_TRUE(no_tools.has_value());
+  const std::string stray_reply =
+      "<|message_model|><|content_thinking|>Let me check.<|end_message|>"
+      "<|message_model|>python<|content_invoke_tool_json|>"
+      R"({"name":"python","args":{"code":"1+1"}})"
+      "<|end_message|>"
+      "<|message_model|><|content_text|>The sum is 2.<|end_message|>"
+      "<|content_model_end_sampling|>";
+  for (const std::size_t chunk : {std::size_t{1}, std::size_t{7}, stray_reply.size()}) {
+    c::ToolInterpreter parser(c::InklingToolCalls(), *no_tools, Limits());
+    Split out;
+    for (std::size_t at = 0; at < stray_reply.size(); at += chunk) {
+      auto st = parser.Push(std::string_view(stray_reply).substr(at, chunk), out.Sink());
+      ASSERT_TRUE(st.has_value()) << st.error() << " chunk=" << chunk;
+    }
+    auto fin = parser.Finish(c::ToolFinish::kStop, out.Sink());
+    ASSERT_TRUE(fin.has_value()) << fin.error() << " chunk=" << chunk;
+    EXPECT_EQ(out.reasoning, "Let me check.") << chunk;
+    EXPECT_EQ(out.content, "The sum is 2.") << chunk;
+    EXPECT_TRUE(out.calls.empty());
+  }
+
+  // Unclosed stray call on a no-tools request drops cleanly at Finish(kStop).
+  {
+    c::ToolInterpreter parser(c::InklingToolCalls(), *no_tools, Limits());
+    Split out;
+    ASSERT_TRUE(parser.Push(
+        "<|message_model|><|content_text|>Hello<|end_message|>"
+        "<|message_model|>search<|content_invoke_tool_json|>{\"name\":\"search\"",
+        out.Sink()));
+    EXPECT_TRUE(parser.CanStop());
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    EXPECT_EQ(out.content, "Hello");
+    EXPECT_TRUE(out.calls.empty());
+  }
+
+  // When tools ARE declared and tool_choice is kNone, tool calls are still refused.
+  {
+    c::ToolInterpreter parser(c::InklingToolCalls(), Request({c::ToolChoiceKind::kNone, {}}),
+                              Limits());
+    Split out;
+    auto st = parser.Push(
+        "<|message_model|>lookup<|content_invoke_tool_json|>"
+        R"({"name":"lookup","args":{"s":"x"}}<|end_message|>)",
+        out.Sink());
+    EXPECT_FALSE(st.has_value());
+  }
+}
+
+TEST(ToolCalls, CommandR7bFormatStreamingAndBlockScoping) {
+  EXPECT_EQ(c::ToolCallsForTemplate(
+                "3732db8c378e5817a7b03183b0d80baaebce13a59b3a947336fd70572ce94ef3"),
+            &c::CommandRToolCalls());
+
+  struct Split {
+    std::string reasoning, content;
+    std::vector<c::ToolUsePart> calls;
+    bool thinking = false;
+    c::ToolInterpreter::Sink Sink() {
+      return [this](c::ToolEvent event) {
+        if (auto* t = std::get_if<c::TextPart>(&event))
+          (thinking ? reasoning : content) += t->text;
+        else if (auto* call = std::get_if<c::ToolUsePart>(&event))
+          calls.push_back(std::move(*call));
+        else
+          thinking = std::holds_alternative<c::ToolReasoningBegin>(event);
+        return true;
+      };
+    }
+  };
+
+  // Reasoning + parallel JSON array action block, streaming and non-streaming.
+  const std::string reply =
+      "<|START_THINKING|>Plan two lookups.<|END_THINKING|>"
+      "<|START_ACTION|>[\n"
+      R"(    {"tool_call_id": "0", "tool_name": "lookup", "parameters": {"s": "paris"}},)"
+      "\n"
+      R"(    {"tool_call_id": "1", "tool_name": "lookup", "parameters": {"s": "london"}})"
+      "\n]<|END_ACTION|>";
+  for (const std::size_t chunk : {std::size_t{1}, std::size_t{7}, reply.size()}) {
+    c::ToolInterpreter parser(c::CommandRToolCalls(), Request(), Limits());
+    Split out;
+    for (std::size_t at = 0; at < reply.size(); at += chunk) {
+      auto st = parser.Push(std::string_view(reply).substr(at, chunk), out.Sink());
+      ASSERT_TRUE(st.has_value()) << st.error() << " chunk=" << chunk;
+    }
+    auto fin = parser.Finish(c::ToolFinish::kStop, out.Sink());
+    ASSERT_TRUE(fin.has_value()) << fin.error() << " chunk=" << chunk;
+    EXPECT_EQ(out.reasoning, "Plan two lookups.") << chunk;
+    EXPECT_TRUE(out.content.empty());
+    ASSERT_EQ(out.calls.size(), 2U);
+    EXPECT_EQ(out.calls[0].name, "lookup");
+    EXPECT_EQ(out.calls[0].input_json, R"({"s":"paris"})");
+    EXPECT_EQ(out.calls[1].name, "lookup");
+    EXPECT_EQ(out.calls[1].input_json, R"({"s":"london"})");
+  }
+
+  // Direct response with curly braces in answer text: require_block keeps '{' as ordinary text.
+  {
+    c::ToolInterpreter parser(c::CommandRToolCalls(), Request(), Limits());
+    Split out;
+    const std::string text = "<|START_RESPONSE|>Use {\"key\": 1} in JSON.<|END_RESPONSE|>";
+    ASSERT_TRUE(parser.Push(text, out.Sink()));
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    EXPECT_EQ(out.content, "Use {\"key\": 1} in JSON.");
+    EXPECT_TRUE(out.calls.empty());
+  }
+
+  // Constrained named choice rejects undeclared tool names.
+  {
+    c::ToolInterpreter parser(c::CommandRToolCalls(), Request({c::ToolChoiceKind::kNamed, "lookup"}),
+                              Limits());
+    Split out;
+    auto st = parser.Push(
+        R"(<|START_ACTION|>[{"tool_name": "wrong", "parameters": {"s": "x"}}]<|END_ACTION|>)",
+        out.Sink());
+    EXPECT_FALSE(st.has_value());
+  }
+}
+
+TEST(ToolCalls, Llama4ScoutPythonicCallsStreamingAndProseDemotion) {
+  EXPECT_EQ(c::ToolCallsForTemplate(
+                "93c6a232af67e2b3bc9218179ec3fea5176ec88b2a4a4fb66e51feb2ef63c0bd"),
+            &c::Llama4ToolCalls());
+
+  // Parallel Pythonic calls with strings (double & single quotes), numbers, bools, None, lists, dicts.
+  const std::string reply =
+      R"([lookup(s="Vancouver", n=3, flag=True, empty=None, tags=['a', "b"], meta={'k': 1.5}), )"
+      R"(lookup(s='Boston'))";
+  const std::string full_reply = reply + "]";
+  for (const std::size_t chunk : {std::size_t{1}, std::size_t{4}, full_reply.size()}) {
+    c::ToolInterpreter parser(c::Llama4ToolCalls(), Request(), Limits());
+    Output out;
+    for (std::size_t at = 0; at < full_reply.size(); at += chunk) {
+      auto st = parser.Push(std::string_view(full_reply).substr(at, chunk), out.Sink());
+      ASSERT_TRUE(st.has_value()) << st.error() << " chunk=" << chunk;
+    }
+    auto fin = parser.Finish(c::ToolFinish::kStop, out.Sink());
+    ASSERT_TRUE(fin.has_value()) << fin.error() << " chunk=" << chunk;
+    EXPECT_TRUE(out.text.empty());
+    ASSERT_EQ(out.calls.size(), 2U) << chunk;
+    EXPECT_EQ(out.calls[0].name, "lookup");
+    EXPECT_EQ(out.calls[0].input_json,
+              R"({"s":"Vancouver","n":3,"flag":true,"empty":null,"tags":["a","b"],"meta":{"k":1.5}})");
+    EXPECT_EQ(out.calls[1].name, "lookup");
+    EXPECT_EQ(out.calls[1].input_json, R"({"s":"Boston"})");
+  }
+
+  // Zero-argument call.
+  {
+    c::ToolInterpreter parser(c::Llama4ToolCalls(), Request(), Limits());
+    Output out;
+    ASSERT_TRUE(parser.Push("[lookup()]", out.Sink()));
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    ASSERT_EQ(out.calls.size(), 1U);
+    EXPECT_EQ(out.calls[0].name, "lookup");
+    EXPECT_EQ(out.calls[0].input_json, "{}");
+  }
+
+  // Prose starting with '[' or containing '[' demotes cleanly in auto mode.
+  for (const std::string_view prose :
+       {"[Note] Here is the answer.", "See [1] for details.", "[1, 2, 3]"}) {
+    c::ToolInterpreter parser(c::Llama4ToolCalls(), Request(), Limits());
+    Output out;
+    ASSERT_TRUE(parser.Push(prose, out.Sink())) << prose;
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink())) << prose;
+    EXPECT_EQ(out.text, prose);
+    EXPECT_TRUE(out.calls.empty()) << prose;
+  }
+
+  // Parallel=false rejects a second call in the list.
+  {
+    c::ToolInterpreter parser(c::Llama4ToolCalls(), Request({c::ToolChoiceKind::kAuto, {}}, false),
+                              Limits());
+    Output out;
+    auto st = parser.Push(R"([lookup(s="a"), lookup(s="b")])", out.Sink());
+    EXPECT_FALSE(st.has_value());
+  }
+
+  // Constrained named choice enforces tool name, including multi-call lists and leading whitespace.
+  {
+    c::ToolInterpreter parser(c::Llama4ToolCalls(), Request({c::ToolChoiceKind::kNamed, "lookup"}),
+                              Limits());
+    EXPECT_FALSE(parser.Allows(R"([wrong(s="a")])"));
+    EXPECT_TRUE(parser.Allows(R"([lookup(s="a")])"));
+    EXPECT_TRUE(parser.Allows(R"([ lookup(s="a")])"));
+    EXPECT_FALSE(parser.Allows(R"raw([lookup(s="a")))raw"));
+    Output out;
+    const std::string multi = R"([lookup(s="a"), lookup(s="b")])";
+    for (std::size_t at = 0; at < multi.size(); ++at) {
+      auto st = parser.Push(std::string_view(multi).substr(at, 1), out.Sink());
+      ASSERT_TRUE(st.has_value()) << st.error() << " at=" << at;
+    }
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    ASSERT_EQ(out.calls.size(), 2U);
+    EXPECT_EQ(out.calls[0].input_json, R"({"s":"a"})");
+    EXPECT_EQ(out.calls[1].input_json, R"({"s":"b"})");
+  }
+
+  // Adversarial Pythonic cases: escaped backslashes before quotes, Unicode escapes,
+  // trailing arg comma, unbalanced delimiters, malformed numbers, and deep nesting.
+  {
+    const std::string adv =
+        R"([lookup(s="a\"b\\c", t='x\'y\\', u="\u0041\uD83D\uDE00", n=-1.25e+2,)])";
+    c::ToolInterpreter parser(c::Llama4ToolCalls(), Request(), Limits());
+    Output out;
+    for (std::size_t at = 0; at < adv.size(); ++at) {
+      auto st = parser.Push(std::string_view(adv).substr(at, 1), out.Sink());
+      ASSERT_TRUE(st.has_value()) << st.error() << " at=" << at;
+    }
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    ASSERT_EQ(out.calls.size(), 1U);
+    EXPECT_EQ(out.calls[0].input_json,
+              "{\"s\":\"a\\\"b\\\\c\",\"t\":\"x'y\\\\\",\"u\":\"A\xF0\x9F\x98\x80\",\"n\":-1.25e+2}");
+  }
+
+  // Unbalanced delimiter demotes immediately in auto mode without buffering the rest of the reply.
+  {
+    c::ToolInterpreter parser(c::Llama4ToolCalls(), Request(), Limits());
+    Output out;
+    ASSERT_TRUE(parser.Push(R"([lookup(s="a")) trailing text)", out.Sink()));
+    EXPECT_FALSE(out.text.empty());
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    EXPECT_EQ(out.text, R"([lookup(s="a")) trailing text)");
+    EXPECT_TRUE(out.calls.empty());
+  }
+
+  // Malformed Pythonic calls and prose starting with [ident(...)] demote cleanly in auto mode.
+  for (const std::string_view bad : {
+           "[something(not_a_call)]",
+           "[lookup(s=01)]",
+           "[lookup(s=1.)]",
+           "[lookup(s=1e)]",
+           "[lookup(s=\"unterminated)]",
+           "[lookup(s=\"a\"),]",
+           "[lookup(s=[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]])]",
+       }) {
+    auto lim = Limits();
+    lim.max_depth = 16;
+    c::ToolInterpreter parser(c::Llama4ToolCalls(), Request(), lim);
+    Output out;
+    ASSERT_TRUE(parser.Push(bad, out.Sink())) << bad;
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink())) << bad;
+    EXPECT_EQ(out.text, bad);
     EXPECT_TRUE(out.calls.empty()) << bad;
   }
 }

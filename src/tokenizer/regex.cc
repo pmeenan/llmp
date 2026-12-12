@@ -32,13 +32,6 @@ std::optional<std::uint32_t> CategoryMask(std::u32string_view name) {
   if (mask == 0) return std::nullopt;
   return mask;
 }
-bool IsHan(char32_t cp) {
-  return (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) ||
-         (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x20000 && cp <= 0x2A6DF) ||
-         (cp >= 0x2A700 && cp <= 0x2B73F) || (cp >= 0x2B740 && cp <= 0x2B81F) ||
-         (cp >= 0x2B820 && cp <= 0x2CEAF) || (cp >= 0x2CEB0 && cp <= 0x2EBEF) ||
-         (cp >= 0x2F800 && cp <= 0x2FA1F);
-}
 bool IsWordChar(char32_t cp) {
   if ((cp >= U'a' && cp <= U'z') || (cp >= U'A' && cp <= U'Z') || (cp >= U'0' && cp <= U'9') ||
       cp == U'_') {
@@ -120,7 +113,9 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
     if (at >= input.size()) return error();
     const char32_t c = input[at++];
     if (c == U's' || c == U'S') return Term{0, 0, 0, true, false, c == U'S'};
-    if (c == U'd' || c == U'D') return Term{U'0', U'9', 0, false, false, c == U'D'};
+    if (c == U'd' || c == U'D')
+      return Term{0, 0, std::uint32_t{1} << static_cast<unsigned>(unicode::Category::kNd), false,
+                  false, c == U'D'};
     if (c == U'p' || c == U'P') {
       if (caseless) return Fail(Rule::kUnsupported, "caseless Unicode category", at);
       if (at == input.size()) return error();
@@ -597,7 +592,7 @@ std::expected<bool, Error> Regex::TestClass(std::uint32_t index, char32_t cp, Re
       } else if (term.whitespace) {
         hit = unicode::IsWhiteSpace(cp);
       } else if (term.han) {
-        hit = IsHan(cp);
+        hit = unicode::IsHan(cp);
       } else if (!cls.caseless) {
         hit = cp >= term.first && cp <= term.last;
       } else if (folded.length == 1) {
@@ -806,7 +801,7 @@ std::expected<std::size_t, Error> Regex::Match(std::span<const char32_t> text, s
         break;
       case Op::kDigitGroupBoundary: {
         std::size_t p = pos;
-        while (p < text.size() && text[p] >= U'0' && text[p] <= U'9') {
+        while (p < text.size() && unicode::GetCategory(text[p]) == unicode::Category::kNd) {
           if (auto paid = budget.Pay(); !paid) return std::unexpected(paid.error());
           ++p;
         }

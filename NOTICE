@@ -58,6 +58,11 @@ src/tokenizer/unicode_data.cc holds data generated from the Unicode
 Character Database 15.1.0, Copyright (c) 1991-2023 Unicode, Inc., under the
 Unicode License V3 (LICENSES/Unicode-3.0.txt).
 
+src/chat/kokoro_g2p_us.tsv and src/chat/kokoro_g2p_gb.tsv hold American and
+British English IPA lexicon tables generated from hexgrad/misaki
+(fba1236595f2d2bf21d414ba6e57d25256afada3), Copyright (c) 2025 hexgrad (misaki),
+under the Apache License, Version 2.0 (LICENSES/Apache-2.0.txt).
+
 src/chat/image_preprocess.cc ports llama.cpp's image resize (The ggml
 authors, 2023-2026, MIT), itself adapted from Pillow's resampling:
 Copyright (c) 1997-2011 by Secret Labs AB, Copyright (c) 1995-2011 by

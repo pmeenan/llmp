@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 llmpalooza contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Generates the tokenizer's Unicode tables from pinned Unicode Character Database files (D-088).
+r"""Generates the tokenizer's Unicode tables from pinned Unicode Character Database files (D-088).
 
     tools/gen-unicode-tables --ucd DIR [--download] [--output FILE | --check FILE]
 
 Reads UnicodeData.txt, PropList.txt, DerivedNormalizationProps.txt,
-SpecialCasing.txt, DerivedCoreProperties.txt and CaseFolding.txt of UCD 15.1.0 from DIR,
+SpecialCasing.txt, DerivedCoreProperties.txt, CaseFolding.txt and Scripts.txt
+of UCD 15.1.0 from DIR,
 after checking each against the SHA-256 pinned below, and writes
 src/tokenizer/unicode_data.cc: the data behind src/tokenizer/unicode_data.h.
-`--download` first fetches the six files from
+`--download` first fetches the seven files from
 unicode.org into DIR (and still checks them). `--check FILE` regenerates in
 memory and fails unless FILE holds exactly those bytes.
 
@@ -37,7 +38,8 @@ notice the package already ships):
   properties as code point ranges. UCD 15.1.0 and Python 3.12's 15.0.0 have
   the same case data (docs/tokenizer.md);
 - default full folds from CaseFolding.txt C/F records, excluding simple-only
-  and Turkic variants, used by regex literal runs independently of Python.
+  and Turkic variants, used by regex literal runs independently of Python;
+- the Han script ranges from Scripts.txt (`Script=Han`), used by `\p{Han}`.
 """
 
 import sys
@@ -58,6 +60,7 @@ FILES = {
     "SpecialCasing.txt": "55a477efd933a52cd27e6a9bf70265bb2d8814af31aab07767abc8eb421f27ef",
     "DerivedCoreProperties.txt": "f55d0db69123431a7317868725b1fcbf1eab6b265d756d1bd7f0f6d9f9ee108b",
     "CaseFolding.txt": "4e55acfdc32825a22e87670e9056a3bf94ad7c5400065778e9e10f8314372bcf",
+    "Scripts.txt": "0eacb65169ae6eb1d399cd70826b3da15fff19f6f586eecf819b70c83b1d9b32",
 }
 
 MAX_CODE_POINT = 0x110000
@@ -245,6 +248,16 @@ def generate(ucd: pathlib.Path) -> str:
             raise Error(f"DerivedCoreProperties.txt: no {name}")
         case_properties[name] = merged
 
+    han_spans = sorted((first, last) for first, last, f in ranges(texts["Scripts.txt"]) if f[0] == "Han")
+    han_ranges: list[tuple[int, int]] = []
+    for first, last in han_spans:
+        if han_ranges and first <= han_ranges[-1][1] + 1:
+            han_ranges[-1] = (han_ranges[-1][0], max(han_ranges[-1][1], last))
+        else:
+            han_ranges.append((first, last))
+    if not han_ranges:
+        raise Error("Scripts.txt: no Han script ranges")
+
     prop_index, prop_blocks = two_stage(props)
     ccc_index, ccc_blocks = two_stage(ccc)
     flat: list[int] = []
@@ -308,6 +321,8 @@ def generate(ucd: pathlib.Path) -> str:
                          ("Case_Ignorable", "kCaseIgnorable")):
         array("CodePointRange", f"{symbol}Data",
               [f"CodePointRange{{0x{a:05X}, 0x{b:05X}}}" for a, b in case_properties[name]], 4)
+    array("CodePointRange", "kHanData",
+          [f"CodePointRange{{0x{a:05X}, 0x{b:05X}}}" for a, b in han_ranges], 4)
     w("}  // namespace")
     w("")
     w(f'const std::string_view kVersion = "{VERSION}";')
@@ -321,7 +336,7 @@ def generate(ucd: pathlib.Path) -> str:
     for symbol in ("kLowerFull", "kUpperFull", "kTitleFull", "kCaseFold"):
         w(f"const std::span<const CaseMapping> {symbol}({symbol}Data);")
     w("const std::span<const char32_t> kCaseParts(kCasePartData);")
-    for symbol in ("kLowercase", "kUppercase", "kCased", "kCaseIgnorable"):
+    for symbol in ("kLowercase", "kUppercase", "kCased", "kCaseIgnorable", "kHan"):
         w(f"const std::span<const CodePointRange> {symbol}({symbol}Data);")
     w("")
     w("}  // namespace llmp::tokenizer::unicode_data")

@@ -82,6 +82,16 @@ TEST(KokoroG2pTest, LargeNumbersAndSortedLexiconLookup) {
   // "television" must be found in the sorted lexicon (previously after "tell").
   EXPECT_EQ(KokoroEnglishG2p("television"), "tˈɛləvˌɪʒən");
   EXPECT_EQ(KokoroEnglishG2p("tell"), "tˈɛl");
+
+  // Broad vocabulary coverage from the full misaki US & GB IPA dictionaries
+  // (words absent from the old ~520-word table).
+  EXPECT_EQ(KokoroEnglishG2p("serendipity"), "sˌɛɹəndˈɪpəɾi");
+  EXPECT_EQ(KokoroEnglishG2p("algorithm"), "ˈælɡəɹˌɪðəm");
+  EXPECT_EQ(KokoroEnglishG2p("quantum"), "kwˈɑntəm");
+  EXPECT_EQ(KokoroEnglishG2p("schedule", /*british=*/false), "skˈɛʤˌul");
+  EXPECT_EQ(KokoroEnglishG2p("schedule", /*british=*/true), "ʃˈɛdjuːl");
+  EXPECT_EQ(KokoroEnglishG2p("world", /*british=*/true), "wˈɜːld");
+  EXPECT_EQ(KokoroEnglishG2p("aluminium", /*british=*/true), "ˌaljʊmˈɪnɪəm");
 }
 
 std::string MakeStoredZip(const std::vector<std::pair<std::string, std::string>>& files) {

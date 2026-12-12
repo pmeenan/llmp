@@ -111,7 +111,7 @@ class ToolRequest {
   std::shared_ptr<const Data> data_;
 };
 
-enum class ToolArguments { kJsonEnvelope, kTaggedParameters, kObjectNotation };
+enum class ToolArguments { kJsonEnvelope, kTaggedParameters, kObjectNotation, kPythonicCalls };
 struct ToolParameterHeader {
   std::string begin, name_end;
 };
@@ -170,11 +170,18 @@ struct ToolCallFormat {
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<std::string> silent_headers = {};
   // Reasoning is a channel the chat route splits even without tools
-  // (harmony's analysis channel): a request with no tools still runs this
-  // format's interpreter, tool calls refused and sampling unconstrained.
-  // Only HarmonyToolCalls sets it; every other format's no-tools output
-  // stays the plain path's.
+  // (harmony's analysis channel, Inkling 2's thinking/text channels): a request
+  // with no tools still runs this format's interpreter, tool calls refused (or
+  // rescued if rescue_stray_calls is set) and sampling unconstrained.
   bool channel_reasoning = false;
+  // Optional separator between calls inside a block (e.g. "," for Command-R 7B).
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string call_separator = {};
+  // When true, call_begin only opens a call while inside block_begin/block_end.
+  bool require_block = false;
+  // When true on a no-tools request (tool_choice none with no declared tools),
+  // stray tool-call markup is cleanly stripped instead of failing the reply.
+  bool rescue_stray_calls = false;
 };
 
 // Declarations from the checked-in renderers and pinned templates, shared by
@@ -189,6 +196,9 @@ const ToolCallFormat& MistralToolCalls();
 const ToolCallFormat& HarmonyToolCalls();
 const ToolCallFormat& AtemToolCalls();
 const ToolCallFormat& KimiToolCalls();
+const ToolCallFormat& InklingToolCalls();
+const ToolCallFormat& CommandRToolCalls();
+const ToolCallFormat& Llama4ToolCalls();
 const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256);
 // The format a chat request without tools still interprets (its reasoning
 // a channel the route splits: ToolCallFormat::channel_reasoning with both
@@ -288,6 +298,7 @@ struct ToolCursor {
   std::size_t start = 0;
   std::size_t calls = 0, block_calls = 0;
   bool in_call = false, in_block = false;
+  bool in_stray_call = false, in_list_tail = false;
   bool reasoning_active = false, reasoning_ended = false;
   bool started = false;  // any output beyond a reasoning opener was consumed
   bool content = false;  // non-space answer text was emitted

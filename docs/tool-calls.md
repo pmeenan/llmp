@@ -126,9 +126,8 @@ objects, tagged parameters and object notation are generic syntax encodings:
   text. The `analysis` channel is reasoning; without tools the chat route runs
   the same interpreter with `tool_choice` none and no sampler (the
   reasoning-only parser, `service_request.cc`), so `reasoning_content` and
-  `content` split as with tools. That no-tools branch is harmony's alone
-  (`ToolCallFormat::channel_reasoning`, set only here; `NoToolsReasoningFormat`):
-  every other format's chat without tools keeps the plain path.
+  `content` split as with tools (`ToolCallFormat::channel_reasoning`,
+  `NoToolsReasoningFormat`).
 - **ATEM (`AtemToolCalls`, `<atem:function_calls><atem:invoke name="NAME"><atem:parameter name="KEY">…</atem:parameter></atem:invoke></atem:function_calls>`):**
   `114f55eb…` (`nvidia/Muse-Glimmer-30B-NVFP4@47818374`,
   `turboderp/Muse-Glimmer-30B-exl3@cbe266d6`) and
@@ -136,6 +135,24 @@ objects, tagged parameters and object notation are generic syntax encodings:
 - **Kimi (`KimiToolCalls`, `<|tool_calls_section_begin|><|tool_call_begin|>functions.NAME:0<|tool_call_argument_begin|>{…}<|tool_call_end|><|tool_calls_section_end|>`):**
   `75e3cd76…` (`moonshotai/Kimi-Linear-48B-A3B-Instruct@e1df551a`) and
   `39e8c195…` (`moonshotai/Kimi-K2-Instruct@fd1984e2`).
+- **Inkling 2 Mini (`InklingToolCalls`, `<|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{…}}<|end_message|>`):**
+  `53a9035f…` (`thinkingmachines/Inkling-2-Mini@ed40e7da`,
+  `unsloth/Inkling-2-Mini-GGUF@ea0c79b2`,
+  `alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF@2b15984a`).
+  Uses `channel_reasoning` (`<|message_model|><|content_thinking|>…<|end_message|>`
+  and `<|message_model|><|content_text|>…<|end_message|>`) and `rescue_stray_calls`
+  so stray tool-call markup on no-tools requests is stripped cleanly instead of
+  failing the reply (declared-tools `tool_choice: none` still refuses calls).
+- **Command-R 7B (`CommandRToolCalls`, `<|START_ACTION|>[{"tool_name":…, "parameters":{…}}, …]<|END_ACTION|>`):**
+  `3732db8c…` (`bartowski/c4ai-command-r7b-12-2024-GGUF@bfc7a934`).
+  Block-scoped JSON envelope list (`require_block`, `call_separator = ","`) with
+  `<|START_THINKING|>`/`<|END_THINKING|>` reasoning and `<|START_RESPONSE|>`/`<|END_RESPONSE|>`
+  silent headers.
+- **Llama 4 Scout (`Llama4ToolCalls`, `[func_name(param="value"), …]`):**
+  `93c6a232…` (`unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF@72a6853f`,
+  `unsloth/Llama-4-Scout-17B-16E-Instruct@afd8e498`).
+  Pythonic function-call list (`ToolArguments::kPythonicCalls`, `bare_envelope`):
+  prose starting with `[` demotes cleanly to answer text in `auto` mode.
 
 An interpreted template with unknown output syntax exposes no grammar.
 

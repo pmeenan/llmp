@@ -92,6 +92,7 @@ bool IsLowercase(char32_t cp);      // Lowercase
 bool IsUppercase(char32_t cp);      // Uppercase
 bool IsCased(char32_t cp);          // Cased
 bool IsCaseIgnorable(char32_t cp);  // Case_Ignorable
+bool IsHan(char32_t cp);            // Script=Han (Scripts.txt)
 
 // Strict UTF-8 (Unicode table 3-7): decodes all of `text`, appending its
 // code points, or refuses with kInvalidUtf8 at the first ill-formed
