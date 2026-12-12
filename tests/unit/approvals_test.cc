@@ -290,10 +290,39 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
   ASSERT_NE(mtp_gemma4_26b, nullptr);
   EXPECT_EQ(mtp_gemma4_26b->performance, rt::PerformanceStatus::kQualified);
 
-  EXPECT_EQ(qualified, total);
+  // M3.10 closeout: every approved entry is kQualified except dspark-nemotron-3.5-lightning-30b-a3b-nvfp4
+  // (honestly recorded as kSlower on c4_decode: 0.940x due to DSpark tap-injection overhead on plain C4).
+  EXPECT_EQ(qualified, total - 1U);
   EXPECT_EQ(unresolved, 0U);
-  EXPECT_EQ(slower, 0U);
+  EXPECT_EQ(slower, 1U);
   EXPECT_EQ(unmeasured, 0U);
+
+  const rt::Approval* lightning_plain = rt::FindApprovalNamed("nemotron-3.5-lightning-30b-a3b-nvfp4");
+  ASSERT_NE(lightning_plain, nullptr);
+  EXPECT_EQ(lightning_plain->performance, rt::PerformanceStatus::kQualified);
+
+  const rt::Approval* lightning_dspark =
+      rt::FindApprovalNamed("dspark-nemotron-3.5-lightning-30b-a3b-nvfp4");
+  ASSERT_NE(lightning_dspark, nullptr);
+  EXPECT_EQ(lightning_dspark->performance, rt::PerformanceStatus::kSlower);
+
+  for (const std::string_view name : {
+           "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+           "mistral-small-4-119b-nvfp4",
+           "eagle-mistral-small-4-119b",
+           "lilicorr-nemotron-3.5-bolt-74b-a9b-24gb",
+           "inkling-2-mini-gguf-ea0c79b2",
+           "dspark-inkling-2-mini-gguf-ea0c79b2",
+           "inkling-2-mini-gguf-8078d149",
+           "dspark-inkling-2-mini-gguf-8078d149",
+           "nemotron-3.5-bolt-74b-a9b-24gb-gguf",
+           "lilicorr-nemotron-3.5-bolt-74b-a9b-24gb-gguf",
+           "clef-2",
+       }) {
+    const rt::Approval* entry = rt::FindApprovalNamed(name);
+    ASSERT_NE(entry, nullptr) << name;
+    EXPECT_EQ(entry->performance, rt::PerformanceStatus::kQualified) << name;
+  }
 
   const rt::Approval* llama70_awq = rt::FindApprovalNamed("llama-3.3-70b-instruct-awq");
   ASSERT_NE(llama70_awq, nullptr);

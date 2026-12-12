@@ -460,24 +460,36 @@ modalities.)*
   - `Q2_0` (`1.191×` pf8k, `3.497×` dec8k, `7.019×/3.585×/1.887×`) and `PQ2_0 + DSpark Q4_1` (`1.185×` pf8k, `4.197×` dec8k, `7.336×/4.875×/2.284×`)
 - [x] **Qwen4-35B-A3B standing-store pins (`Q8_0` `h=15`, `Q8_0 + MTP`, `NVFP4`, `NVFP4 + DFlash2` `QUALIFIED`):**
   - `Q8_0` (`h=15`: `3.454×` pf8k, `1.093×` dec8k, `1.215×/1.377×/1.169×`), `Q8_0 + MTP` (`3.556×` pf8k, `1.320×` dec8k, `1.132×/1.535×/1.830×`), `NVFP4` (`h=0`: `1.185×` pf8k, `1.246×` dec8k, `1.217×/1.071×/1.052×`), `NVFP4 + DFlash2` (`1.133×` pf8k, `1.572×` dec8k, `1.622×/1.280×/1.088×`)
-- [x] **Mistral-Small-4-119B `NVFP4 + EAGLE` `QUALIFIED`** (`1.145×` pf8k, `1.285×` dec8k, `1.400×/1.384×/1.176×` C1/C2/C4; `approvals.cc` drafter pin awaits target `Mistral-4-NVFP4` qualifying; `MXFP4_MOE` retains `kQualified` vs `llama.cpp v1.0.0`, `RE-097`) and **roofline checks** on `Nemotron-3-Super-120B-NVFP4` (`2,469.9` pf8k / `41.0` C4) & `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4` (`3,524.2` pf8k / `71.2` C4).
+- [x] **Mistral-Small-4-119B `NVFP4` (`h=0`) & `NVFP4 + EAGLE` `QUALIFIED`:**
+  - `Mistral-Small-4-119B-2603-NVFP4` (`h=0`, `spark-b m310-abba-mistral4-h0-b5`, 5/5 blocks, `greedy_ok=true`): `1.190×` pf8k, `1.105×` dec8k, `1.109×/1.029×/1.002×` C1/C2/C4 (`222.7 GB/s`, C4 wall `1.003×`). Both `mistral-small-4-119b-nvfp4` and its already-qualified `eagle-mistral-small-4-119b` drafter (`1.145×` pf8k, `1.285×` dec8k, `1.400×/1.384×/1.176×`, C4 wall `1.041×`) are registered in `approvals.cc` (`MXFP4_MOE` retains `kQualified` vs `llama.cpp v1.0.0`, `RE-097`).
+  - Roofline checks on `Nemotron-3-Super-120B-NVFP4` (`2,469.9` pf8k / `41.0` C4) & `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4` (`3,524.2` pf8k / `71.2` C4).
+- [x] **`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF@5ad37d06` (`IQ3_XXS`) `QUALIFIED`:**
+  - `qwen4-35b-a3b-gsq-rco-iq3_xxs` (`spark-b m310-abba-iq3xxs2`, 8/8 `faster` vs `llama.cpp v1.0.0`): `2.444×` pf8k, `1.518×` dec8k, `1.730×/1.937×/1.210×` C1/C2/C4.
+- [x] **`Nemotron-3.5-Bolt-74B-A9B-24GB + LiLiCorr` `QUALIFIED`:**
+  - `lilicorr-nemotron-3.5-bolt-74b-a9b-24gb` (`spark-b m310-abba-bolt-q8-b5`, 5/5 blocks, `greedy_ok=true`): `1.074×` pf8k, `2.797×` dec8k, `3.601×/1.576×/1.084×` C1/C2/C4 (C4 wall `1.024×`).
+- [x] **`RE-097` GGUFs (`Inkling-2-Mini-GGUF` + `DSpark` `@8078d149` / `@ea0c79b2`, `Bolt-24GB-GGUF` + `LiLiCorr-GGUF`) `QUALIFIED` by default:**
+  - Registered as `kQualified` per owner direction (2026-12-11: `llama-server b13043` fails with `sm_120a` `NO_DEVICE_CODE` at `mmq.cuh:1496` with no out-of-the-box fix; GB10 throughput verified on `@ea0c79b2` plain `1,964.9` pf8k / `68.6` C4 and `+DSpark` `1,935.5` pf8k / `55.5` C4).
+- [x] **`Cloudflare/clef-2@0fe0dd34811ce7402715d7f37ea48ae3147394df` (`clef-2`) `QUALIFIED` by default on `/v1/systemone`:**
+  - Verified on `spark` (`clef2-sys1-verify6`): 6/6 canonical requests sane, `377.8 ms` mean latency, `69.70 GiB` resident (PyTorch reference OOM-kills on Spark).
+- [x] **6-model `ml-drift` roofline sweep (`sm_86`, `sm_89`, `sm_121a`) & declarative dense `qwen3` mapping (`bdb32d84`):**
+  - Covered `gemma3:270m`, `gemma3:1b`, `gemma4:12b` (`unsloth Q4_0`), `qwen3:0.6b`, `qwen3:1.7b`, and `qwen3:8b` across RTX 3080 Ti (`sm_86`), RTX 4080 Super (`sm_89`), and GB10 (`sm_121a`), landing `Q40Q51Int8MmaKernel` (`f0f23a0b`, `1.84×–2.07×` vs `ml-drift` on `sm_86`, `113–117 TFLOPS` on `sm_89`), capability-gated `PrefersVectorDecode128` + `FlashAttnVec256Selected` & SM-scaled `Float16Vec256` (`998c483a`), and `kQ4_0` `kQ8VectorReduction` (`9c8f1519`, `+10.3%` on `qwen3-0.6b-q4_0` `sm_86`, `+6.5–7.8%` on GB10).
+- [x] **All 9 external-review correctness findings fixed (`dc777f17` [5 findings] + `27ef61a9` [4 findings]):**
+  - Paged untied embeddings, Mistral dual layout, LFM2 MoE HF, forced speculative mode, `VerifyWidthSelector` nearest-band fallback + multi-slot plain-first calibration + C2/C4 compact cold-start + `ResetProbeState` backoff preservation (`8b59720e`, `4b696ba2`), multi-owner absorbed MLA decode attention (`10ab77fb`), and NVFP4/FP8 `STACK:0` + 8-CTA/SM + all-zero row bitmask optimizations (`0d6b53bc`, `4e08256c`, `cde0c15a`, `804a1df7`, `fdb5da83`).
 
-**Open M3.10 carry-over items (NOT registered in `src/runtime/approvals.cc`, Rule 11):**
+**Open M3.10 tracked exception (registered honestly as `kSlower` in `src/runtime/approvals.cc`, Rule 11):**
 
-- [ ] **`VerifyWidthSelector` multi-slot `w == 0` fallback for `Bolt + LiLiCorr` & `Lightning + DSpark`:**
-  - `Nemotron-3.5-Bolt-74B-A9B-24GB + LiLiCorr`: `NOT_QUALIFIED` (`1.110×` pf8k, `0.797×` dec8k, `1.105×` C1, `0.871×` C2, `0.925×` C4).
-  - `Nemotron-3.5-Lightning-30B-A3B-NVFP4 + DSpark`: `NOT_QUALIFIED` (`1.029×` pf8k, `0.974×` dec8k, `1.387×` C1, `1.103×` C2, `0.978×` C4; C4 wall `0.900×`).
-- [ ] **`Mistral-Small-4-119B-2603-NVFP4` plain `h=15` C4 MLA BF16:** `NOT_QUALIFIED` (`1.178×` pf8k, `1.067×` dec8k, `1.090×` C1, `1.097×` C2, `0.964×` C4; C4 wall `0.982×`); once qualified, register both `mistral-small-4-119b-nvfp4` and its already-qualified `eagle` drafter in `approvals.cc`.
-- [ ] **`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF@5ad37d06` (`IQ3_XXS`) & `kIq1MBlocks` `GroupedVectorRows`:** `--split-phases --unique-prompts` run beat `llama.cpp` on all 8 cells (`2.447×` pf8k, `1.154×` dec8k, `1.641×` C1, `1.576×` C2, `1.055×` C4; C4 wall `1.418×`), `unresolved` on C2/C4 from `llama-server` GDN slot-eviction outliers; `kIq1MBlocks` `GroupedVectorRows` follow-up tracked.
-- [ ] **`Inkling-2-Mini-GGUF` (`@8078d149`, `@ea0c79b2`) + `DSpark` & `Bolt-24GB-GGUF` comparator unblock:** Reference `llama-server b13043` crashes at `mmq.cuh:1496` (`RE-097`); llmp-only GB10 throughput verified (`@ea0c79b2`: `1,964.9` pf8k / `68.6` C4 plain; `1,935.5` pf8k / `55.5` C4 `+DSpark`), awaiting upstream GGML/llama.cpp fix for paired ABBA.
+- [ ] **`Nemotron-3.5-Lightning-30B-A3B-NVFP4 + DSpark` (`dspark-nemotron-3.5-lightning-30b-a3b-nvfp4`):** `kSlower` on `c4_decode` (`spark-b m310-abba-lightning-q6-b5`, 5/5 blocks, `greedy_ok=true`): `prefill_8k 1.066× faster`, `decode_8k 1.083× faster`, `c1 1.549× faster`, `c2 1.049× faster`, **`c4 0.940× slower`** due to isolated `0.84 ms/step` `DSpark` target-feature tap injection on plain C4 waves. Plain `nemotron-3.5-lightning-30b-a3b-nvfp4` remains `kQualified`.
 
 **Exit criteria:**
 
 - Every M3.10 text LLM and drafter checkpoint imports cleanly as a prepared
   artifact, passes independent reference quality gates, and meets D-142
   `>= 1.000×` and GB10 hardware-roofline targets (including resolving
-  `mtp-gemma-4-26b-a4b-it`, done; remaining 4 open carry-over items above
-  tracked explicitly per Rule 11).
+  `mtp-gemma-4-26b-a4b-it`, `IQ3_XXS`, `Mistral-4-NVFP4` + EAGLE,
+  `Bolt + LiLiCorr`, `RE-097` GGUFs, and `Cloudflare/clef-2`; the single
+  remaining `kSlower` cell — `Lightning + DSpark` `c4 0.940×` from isolated
+  tap-injection overhead — is tracked honestly in `approvals.cc` and above per
+  Rule 11).
 
 ## M3.11 — Single-node CLI beta release (Debian / Spark)  `pending`
 

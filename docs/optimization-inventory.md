@@ -2448,3 +2448,14 @@ Shared kernel, scheduler, and memory-paging improvements landed across M3.10 Wav
 | **Untied `embedding.token` `rows_on_demand`** (`882c0771`) | Budget-aware `rows_on_demand` host-VMM paging for untied `embedding.token` tables (generalizing the PLE row-table pager) | Keeps large untied embedding tables off VRAM when GPU budget is tight (`0 B` VRAM for paged rows) without affecting resident-budget performance |
 | **Wave 4H** (`579ff62e`, `ec520575`) | Restrict `Predict` verify widths, prewarm doubled prefill/catch-up, 8K cold-start & `uses_side_rows` conditional guard; fix greedy `fill_verify` kept-filler & prewarm priority | Qualifies **`Qwen4-35B-A3B Q8_0` (`h=15`)** (`3.454×` pf8k, `1.215×/1.377×/1.169×` C1/C2/C4), **`Q8_0 + MTP`** (`3.556×` pf8k, `1.132×/1.535×/1.830×`), and **`NVFP4 + DFlash2`** (`1.133×` pf8k, `1.622×/1.280×/1.088×`) |
 
+### M3.10 Closeout Roofline & Multi-Slot Speculation Entries (2026-12-12)
+
+| Commit(s) | Shared Mechanism (capability-gated) | Measured Impact |
+| --- | --- | --- |
+| `f0f23a0b` | `Q4_0–Q5_1` on-chip 3-stage `cp.async` INT8 MMA prefill (`Q40Q51Int8MmaKernel`), expanded fused MMQ GLU, `MmqGluProduct` & prefill cap fixes | **`1.84×–2.07×`** vs `ml-drift` on `sm_86`, **`113–117 TFLOPS`** on `sm_89` |
+| `998c483a`, `0d6b53bc` | Capability-gated `PrefersVectorDecode128` + `FlashAttnVec256Selected` and SM-scaled `Float16Vec256` | Closes small-model & mid-N decode headroom across `sm_86`, `sm_89`, and GB10 without architecture hardcoding |
+| `9c8f1519` | `Encoding::kQ4_0` `kQ8VectorReduction` numerical evidence receipt | **`+10.3%`** on `qwen3-0.6b-q4_0` (`sm_86`), **`+6.5–7.8%`** on GB10 |
+| `10ab77fb` | Multi-owner absorbed MLA decode attention (`MlaMmaSplit` + `Combine`) | **`-252`** kernel launches/step, **`-1.34 ms/step`** on `Mistral-4` C4 |
+| `0d6b53bc`, `4e08256c`, `cde0c15a`, `804a1df7`, `fdb5da83` | NVFP4 `vector_glu` `Regions=2`, `Nvfp4SplitOutsSafeKernel` `STACK:0`, all-zero row bitmask (skipping false FP64 fallback), `8` CTAs/SM (`6` CTAs/SM for `Cols=4` `STACK:0`), `Fp8PerTensorSplitOutsKernel` `8` CTAs/SM, and `GemvExperts` 2-pass `3` CTAs/SM | Qualifies **`Mistral-Small-4-119B-NVFP4` (`h=0`)** (`1.002×` C4 at **`222.7 GB/s`**, `1.190×` pf8k, `1.105×` dec8k, `1.109×/1.029×` C1/C2, C4 wall `1.003×`) |
+| `8b59720e`, `4b696ba2` | `VerifyWidthSelector` nearest-band fallback, multi-slot plain-first calibration, C2/C4 compact cold-start, and `ResetProbeState` backoff preservation | Qualifies **`Nemotron-3.5-Bolt-24GB + LiLiCorr`** (`1.074×` pf8k, `2.797×` dec8k, `3.601×/1.576×/1.084×` C1/C2/C4, C4 wall `1.024×`) and lifts `Lightning + DSpark` to `faster` on `pf8k`/`dec8k`/`c1`/`c2` (`c4 0.940×` `kSlower` isolated to `0.84 ms/step` tap injection) |
+

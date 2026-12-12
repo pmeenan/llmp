@@ -2306,6 +2306,119 @@ constexpr std::array kQwen435bDflash2Sources{
     SourceReceipt{"model.safetensors", "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d", 790326352ULL},
 };
 
+// M3.10 closeout checkpoints & drafters (2026-12-12).
+constexpr std::array kQwen435bGsqRcoIq3XxsSources{
+    SourceReceipt{"Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033", 15537914144ULL},
+    SourceReceipt{"Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e", 21760487616ULL},
+};
+constexpr std::array kMistral4Nvfp4Sources{
+    SourceReceipt{"README.md", "4ac7da1b14ee8461ab1d9f25610744bcf15d89fb1fc637d42694ccd10bc70182", 12454ULL},
+    SourceReceipt{"chat_template.jinja", "e1ac482f1ae320e20974c60a8b09f7cd6477366f189ba81459789154961eb6cb", 18124ULL},
+    SourceReceipt{"consolidated-00001-of-00013.safetensors", "75ea0955c40d5502c80776f670143c92aec8ad8001c659a9432e24ff9a3c8eea", 5781786100ULL},
+    SourceReceipt{"consolidated-00002-of-00013.safetensors", "e6202ca0e47111c140bd1a64bc5b7442996685c701fab13728976511dd4ca60e", 5744553748ULL},
+    SourceReceipt{"consolidated-00003-of-00013.safetensors", "ac52a967905d42ddf73e030d0aabaec92c307e7604feac86a356ee1ba41ab578", 5749272664ULL},
+    SourceReceipt{"consolidated-00004-of-00013.safetensors", "ce7a571f059e911de8816b9a566aa9061660bbbe74474f0c4d807be85191fe06", 5739834568ULL},
+    SourceReceipt{"consolidated-00005-of-00013.safetensors", "33e891ff5afab973ea62beda27b270583c870bb24e87cbe54e8b14589e4d5eec", 5744552812ULL},
+    SourceReceipt{"consolidated-00006-of-00013.safetensors", "05b3b78aff7b5ead0308d22f250eba45eda970713651862d08241bbfd89419b8", 5749272624ULL},
+    SourceReceipt{"consolidated-00007-of-00013.safetensors", "d127ea291869069d304a71624f683aa0cb738e25ab75ff9a63e4366d296433a8", 5739834752ULL},
+    SourceReceipt{"consolidated-00008-of-00013.safetensors", "d4b7d69cc76325f5391d724485ba698e988e7764787e8a656f579fed62bf2aae", 5744552508ULL},
+    SourceReceipt{"consolidated-00009-of-00013.safetensors", "ad51ab8eac12a725b160c709dc2342fc3c52231667eeb4c63159a71fa56e76a7", 5749272616ULL},
+    SourceReceipt{"consolidated-00010-of-00013.safetensors", "3b471b37e77f8b4f397a81c23f626aa19212e3c305f881fea0032045dea51733", 5739834152ULL},
+    SourceReceipt{"consolidated-00011-of-00013.safetensors", "3100bb5bb5f6c5ddeab837632b1035d200a7d9cd841e45ac2fe3b5789f72e25a", 5744550116ULL},
+    SourceReceipt{"consolidated-00012-of-00013.safetensors", "7f8478328445f5dad3f758f157c754254b86383e614da8dd2f78baa4d9fd3804", 7579242060ULL},
+    SourceReceipt{"consolidated-00013-of-00013.safetensors", "1501202f4457691aaec4a60875b019d01a9db3a9400211f6a35846cfdad4283a", 1469648ULL},
+    SourceReceipt{"consolidated.safetensors.index.json", "237ec5663a58cd81e2e5fc65792f17f900cd69d37a11745aa0a136dca64f106a", 5090861ULL},
+    SourceReceipt{"params.json", "45eabcec1cfb3c2dc1e90f93a2395008ec82f7dd458d12b0b8c9e0aadb6c503d", 2969ULL},
+    SourceReceipt{"processor_config.json", "75fd59fef06dfa512cda2a8db466816f65dce0577d767088e1cac60335051da6", 701ULL},
+    SourceReceipt{"tokenizer.json", "2ba5b3330fd84d5376fcca797cfb3b42eee6241ce23e3271e6fb2a115a8751bd", 17077420ULL},
+    SourceReceipt{"tokenizer_config.json", "98e7ddc8beb9776d8735be0e1d15ab8a903d279a0d0ccf917b494a81cde51ffb", 22000ULL},
+};
+constexpr std::array kMistral4Nvfp4FoldTensors{
+    ApprovedTransform{"mla.kv_b_split", 72, "70ac2a79e261d1dd2ec20cb792d1e0971d13a22396e803451b6e1486d97fa027"},
+};
+constexpr std::array kMistral4Nvfp4Relayouts{
+    ApprovedTransform{"split", 468, "0af51e571fe8b5c9c470ff244fa4e8d22c8e1572602bb6e23f3b3aa357de1336"},
+};
+constexpr std::array kMistral4EagleSources{
+    SourceReceipt{"README.md", "320248f2d312481711c37c87ee8b90d0a7546e8a753b93e78d6b20624a15b5ba", 11767ULL},
+    SourceReceipt{"chat_template.jinja", "de56319deee1deb2b88cf576cf20bdc57a8789723f7ff75f9c54acd740d15ecb", 15168ULL},
+    SourceReceipt{"consolidated.safetensors", "fe26a882ffbafe23c72d7f043db436934696ed3a1a6ee4b1768cdd13261b3f7e", 391695220ULL},
+    SourceReceipt{"params.json", "0d209156458dcede321bf14eda60107059d21cacbb9e66fc95453eaef7036d74", 725ULL},
+};
+constexpr std::array kBolt24gbLiLiCorrSources{
+    SourceReceipt{"README.md", "4b36173d5c94e63a38128a2470483b11f4bf51a63469dee645f220eaebdacc2e", 14482ULL},
+    SourceReceipt{"config.json", "006c3f02f39cbaa10b6b6cabff88d64a9e40ff56b57d5aec9b452abe9dbc10e0", 2389ULL},
+    SourceReceipt{"hf_quant_config.json", "848259a76e0dce8e4dd48102c049a2b854b6fcea203068c329ffeee76f12633d", 5594ULL},
+    SourceReceipt{"model.safetensors", "850c121c5fa444dfdebbc15d8f23a1ab2beda55863460ab44203e3cb63808562", 962485872ULL},
+};
+constexpr std::array kLightning30bDsparkSources{
+    SourceReceipt{"README.md", "a615131355756d411f712678c0c7f58f713b6fa7dd235adeeff52c40da1bb388", 13979ULL},
+    SourceReceipt{"config.json", "e390ae49aaf2137b4bf3009c229cba852c44032163bb151b20bbc2376d3a6125", 1995ULL},
+    SourceReceipt{"hf_quant_config.json", "5b4eea93e73f8b14ac5a8ec98369c8100fb9911e25fe030afe87a82d44e68887", 280ULL},
+    SourceReceipt{"model.safetensors", "27e3225376a7d65e2b602a3909c8526217bdc7ad29a2310f5f8b66f7d5343d13", 1349057504ULL},
+};
+constexpr std::array kInkling2MiniGgufEa0c79b2Sources{
+    SourceReceipt{"Inkling-2-Mini-UD-Q8_K_XL.gguf", "dfb04bf37bee457f98800989dedf93ec442ede8636dbea9433992f1e527e9a41", 22867451616ULL},
+};
+constexpr std::array kInkling2MiniDsparkEa0c79b2Sources{
+    SourceReceipt{"dspark-Inkling-2-Mini-Q8_0.gguf", "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773", 402278560ULL},
+};
+constexpr std::array kInkling2MiniGguf8078d149Sources{
+    SourceReceipt{"Inkling-2-Mini-UD-Q8_K_XL.gguf_file", "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68", 22867452896ULL},
+};
+constexpr std::array kInkling2MiniDspark8078d149Sources{
+    SourceReceipt{"dspark-Inkling-2-Mini-Q8_0.gguf_file", "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0", 503889952ULL},
+};
+constexpr std::array kBolt24gbGgufSources{
+    SourceReceipt{"NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf", "91d63363e782c8a3d5f4be42816eba8e0d42dd2530bd07a7d0d2dc440599af75", 22018326528ULL},
+};
+constexpr std::array kBolt24gbLiLiCorrGgufSources{
+    SourceReceipt{"NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr.gguf", "080e1ea41c9562a7804dbf30c6fbd4d17e216c6b8ff666f88e6edb1816010194", 998242560ULL},
+};
+constexpr std::array kClef2Sources{
+    SourceReceipt{"config.json", "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba", 3831ULL},
+    SourceReceipt{"generation_config.json", "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc", 201ULL},
+    SourceReceipt{"model-00001-of-00033.safetensors", "8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980", 3840087952ULL},
+    SourceReceipt{"model-00002-of-00033.safetensors", "d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb", 3840087968ULL},
+    SourceReceipt{"model-00003-of-00033.safetensors", "cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71", 3840087968ULL},
+    SourceReceipt{"model-00004-of-00033.safetensors", "04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be", 3840087968ULL},
+    SourceReceipt{"model-00005-of-00033.safetensors", "41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044", 3840087968ULL},
+    SourceReceipt{"model-00006-of-00033.safetensors", "d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce", 3840087968ULL},
+    SourceReceipt{"model-00007-of-00033.safetensors", "0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751", 3840087968ULL},
+    SourceReceipt{"model-00008-of-00033.safetensors", "c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779", 3840087968ULL},
+    SourceReceipt{"model-00009-of-00033.safetensors", "e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640", 3840087976ULL},
+    SourceReceipt{"model-00010-of-00033.safetensors", "5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017", 3840087976ULL},
+    SourceReceipt{"model-00011-of-00033.safetensors", "fa0c3f0f4ffd4cb61d86518e4b2eb5138a08927a28c52faeadd26f5e880afbad", 3657863056ULL},
+    SourceReceipt{"model-00012-of-00033.safetensors", "6536563909b67c81b6605ecf0a32585a59333e8165510c2162411424d7612bdd", 3758097088ULL},
+    SourceReceipt{"model-00013-of-00033.safetensors", "b100394fbb5c9151c01f696d31be13d7c69cadd408233ac8edd28cfd2a9ad2c1", 3221226048ULL},
+    SourceReceipt{"model-00014-of-00033.safetensors", "bb5e24b1956a0b8874dae3532381888c5014c44511e214e3f9a339c9735455d3", 3221226048ULL},
+    SourceReceipt{"model-00015-of-00033.safetensors", "a24697f8b31751e8a6272221467c5a08539bfe867e1b37f30862183b3b29434d", 3221226048ULL},
+    SourceReceipt{"model-00016-of-00033.safetensors", "7d70c9285f39fca53734bbe81a4c6f40958ff3e400383fed1a1ea6fc6688a523", 3221226048ULL},
+    SourceReceipt{"model-00017-of-00033.safetensors", "74f7d615c419e819d34af5d482864a200ec3dfe6198fcb6cd5f5ad0943a202c1", 3221291720ULL},
+    SourceReceipt{"model-00018-of-00033.safetensors", "5aa62117c56f3649a74cc752bc18f21258b14f8fb551969f03400ffec224351b", 3221226048ULL},
+    SourceReceipt{"model-00019-of-00033.safetensors", "1d7cb1eab8023181c3863a982a4603bff8da31a07ef02a8d948be4e5ac3149fe", 3238003400ULL},
+    SourceReceipt{"model-00020-of-00033.safetensors", "0dbeb83ec10a295a577d0d9b6462531e2c9d9c5c52584aea22119d016903f921", 3223389032ULL},
+    SourceReceipt{"model-00021-of-00033.safetensors", "4931a23f62156467ce60ff8e28a6cd747336c29ff7ef75f6a61d006cfa2d582a", 3225420512ULL},
+    SourceReceipt{"model-00022-of-00033.safetensors", "2b9b27ee8627534b84872a50fa296f5b9f405625421cfdc2ab8672c6864a4617", 3221226048ULL},
+    SourceReceipt{"model-00023-of-00033.safetensors", "ea9b88e66c69f91c62c82bb74f834f04e560dea0d85e597065f6f7a3ea7871b5", 3221242576ULL},
+    SourceReceipt{"model-00024-of-00033.safetensors", "073489def242bcf7bd852e757eaa15abbcd7c9a4f0872a3ffb9956f273a6a7aa", 3221226048ULL},
+    SourceReceipt{"model-00025-of-00033.safetensors", "ced7a3bad9207d1db11b8003525d401477b8fa63b36516ac4832f79581ad3fb4", 3222274752ULL},
+    SourceReceipt{"model-00026-of-00033.safetensors", "4e596140b404314bd65f1fe2b1881e8a2a52df2567054a3babea4d93a8140d05", 3221226048ULL},
+    SourceReceipt{"model-00027-of-00033.safetensors", "a733829cab64f2645b0a8afca7c98f72c1ed7664b4a03b0e3a36f3959088d0f4", 3292529656ULL},
+    SourceReceipt{"model-00028-of-00033.safetensors", "343eee254c78265efb5bac7cacfede9679323d7f295d99d2546c91939f8ae504", 3223323344ULL},
+    SourceReceipt{"model-00029-of-00033.safetensors", "37b458a7ee1931d7a82d00d9f547d19d3ba623e0759ffc7b8306170c57d6e62a", 3221291736ULL},
+    SourceReceipt{"model-00030-of-00033.safetensors", "6618adc7aa5ac08cf01f6673367d71ae31c7321f661032c9542e86f42bb00876", 3221242576ULL},
+    SourceReceipt{"model-00031-of-00033.safetensors", "3afa2e1904ac8df657c1a45dd4807d28bcd522c411c80ab8b94f70da62409e65", 3990681344ULL},
+    SourceReceipt{"model-00032-of-00033.safetensors", "033727700273969d7b4f5f28c700bdbfa1b13ec4b4ab9fe35518580ac90b6003", 3983571640ULL},
+    SourceReceipt{"model-00033-of-00033.safetensors", "db0738d0a1a1571e3ef02f155b4f6b4f9eb3fa2abf60e78e77c63f889971ab55", 1775812056ULL},
+    SourceReceipt{"model.safetensors.index.json", "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947", 150088ULL},
+    SourceReceipt{"preprocessor_config.json", "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b", 476ULL},
+    SourceReceipt{"processor_config.json", "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af", 132ULL},
+    SourceReceipt{"tiktoken.model", "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315", 4827458ULL},
+    SourceReceipt{"tokenizer_config.json", "530726b89874b5718007a8d85e36a05616c370ce236a90dc5c6fcf7d3d7fb589", 7645ULL},
+    SourceReceipt{"video_preprocessor_config.json", "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a", 471ULL},
+};
+
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
 constexpr std::array kApprovals{
@@ -4144,6 +4257,207 @@ constexpr std::array kApprovals{
              .max_slots = kAnyOwners,
              .policy = ApprovedPolicy::kNone,
              .target = "qwen4-35b-a3b-nvfp4",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA vs llama.cpp v1.0.0 (spark-b m310-abba-iq3xxs2): QUALIFIED 8/8 faster
+    // (prefill_8k 2.444x, decode_8k 1.518x, C1/C2/C4 1.730x/1.937x/1.210x).
+    Approval{.name = "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+             .label = "Qwen4 35B-A3B GSQ-RCO IQ3_XXS",
+             .architecture = "qwen4exp",
+             .container = "gguf",
+             .sources = kQwen435bGsqRcoIq3XxsSources,
+             .tensors = 1022,
+             .arrays = 120,
+             .inventory = "0343c66bf954d4d48f0289610ffa969e7a985200bf51a5a91814a6d8d06d1ff7",
+             .spec = "a5739faceadc1e2e7af71f7df526fcee321caef9cd01d3b8c66b20bc866262eb",
+             .max_context = 262144,
+             .max_slots = kAnyOwners,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA (h=0, spark-b m310-abba-mistral4-h0-b5, 5/5 blocks, greedy_ok=true):
+    // QUALIFIED (prefill_8k 1.190x, decode_8k 1.105x, C1/C2/C4 1.109x/1.029x/1.002x at 222.7 GB/s,
+    // c4_wall 1.003x).
+    Approval{.name = "mistral-small-4-119b-nvfp4",
+             .label = "Mistral Small 4 NVFP4",
+             .architecture = "mistral4",
+             .container = "safetensors",
+             .folds = kMistral4TrellisFolds,
+             .sources = kMistral4Nvfp4Sources,
+             .fold_tensors = kMistral4Nvfp4FoldTensors,
+             .relayouts = kMistral4Nvfp4Relayouts,
+             .tensors = 975,
+             .arrays = 144,
+             .inventory = "48c262a43840cbdebeaee6c6424e430e2cad6ccecc16f1c2e615fec53df316a5",
+             .spec = "856a3760780d62c3ea96d5ac41f2e478b128fe353bb4c481a2a6d68777e1c3bc",
+             .max_context = 8192,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA (spark-b W4C 98cc8ae2, 8/8 faster): QUALIFIED (prefill_8k 1.145x,
+    // decode_8k 1.285x, C1/C2/C4 1.400x/1.384x/1.176x, c4_wall 1.041x).
+    Approval{.name = "eagle-mistral-small-4-119b",
+             .label = "Mistral Small 4 EAGLE",
+             .architecture = "mistral4_eagle",
+             .drafter = true,
+             .container = "safetensors",
+             .sources = kMistral4EagleSources,
+             .tensors = 43,
+             .inventory = "4149f1b710990d71d8a8367eaa44668a1aa1f0d40bc1456c9f420e4b4951d87e",
+             .spec = "99f7f997145bddc4e1b29e85a0d67b9abc98d2af5d7316afd8df5a732f5029a9",
+             .max_context = 8192,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kNone,
+             .target = "mistral-small-4-119b-nvfp4",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA (spark-b m310-abba-bolt-q8-b5, 5/5 blocks, greedy_ok=true): QUALIFIED
+    // (prefill_8k 1.074x, decode_8k 2.797x, C1/C2/C4 3.601x/1.576x/1.084x, c4_wall 1.024x).
+    Approval{.name = "lilicorr-nemotron-3.5-bolt-74b-a9b-24gb",
+             .label = "Nemotron 3.5 Bolt 74B LiLiCorr",
+             .architecture = "lilicorr",
+             .drafter = true,
+             .container = "safetensors",
+             .sources = kBolt24gbLiLiCorrSources,
+             .tensors = 179,
+             .inventory = "999584f71d7195faa4027445e4bbb1b3bc10521bad619c111bd1288c7a402a25",
+             .spec = "6b5f4fc07f324d710643a298e78babce8754f938e523397a8d0e800dd647f7b2",
+             .max_context = kNemotron35Bolt74bContext,
+             .max_slots = kNemotron35Bolt74bOwners,
+             .policy = ApprovedPolicy::kNone,
+             .target = "nemotron-3.5-bolt-74b-a9b-24gb",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 D-142 ABBA (spark-b m310-abba-lightning-q6-b5, 5/5 blocks, greedy_ok=true): kSlower on
+    // c4_decode (prefill_8k 1.066x faster, decode_8k 1.083x faster, c1 1.549x faster, c2 1.049x
+    // faster, c4 0.940x slower due to 0.84 ms/step DSpark target-feature tap injection on plain C4
+    // waves; plain nemotron-3.5-lightning-30b-a3b-nvfp4 remains kQualified).
+    Approval{.name = "dspark-nemotron-3.5-lightning-30b-a3b-nvfp4",
+             .label = "Nemotron 3.5 Lightning 30B DSpark",
+             .architecture = "dspark",
+             .drafter = true,
+             .container = "safetensors",
+             .sources = kLightning30bDsparkSources,
+             .tensors = 118,
+             .inventory = "e3e83fd2602a0a7f5a814392210e19fc7da43b1da6bccf5b454cbfb6798aa3c4",
+             .spec = "f65511786b8253fac95a0766e2051ada61e62f1408e6a84e4cb360380af81ed5",
+             .max_context = kNemotron35Lightning30bContext,
+             .max_slots = kNemotron35Lightning30bOwners,
+             .policy = ApprovedPolicy::kNone,
+             .target = "nemotron-3.5-lightning-30b-a3b-nvfp4",
+             .performance = PerformanceStatus::kSlower},
+    // M3.10 RE-097 GGUF (unsloth/Inkling-2-Mini-GGUF@ea0c79b2): kQualified by default per owner
+    // direction (2026-12-11: llama-server b13043 fails with sm_120a NO_DEVICE_CODE at
+    // mmq.cuh:1496 with no out-of-the-box fix; GB10 verified 1,964.9 pf8k / 68.6 C4).
+    Approval{.name = "inkling-2-mini-gguf-ea0c79b2",
+             .label = "Inkling 2 Mini GGUF",
+             .architecture = "inkling2_loop",
+             .container = "gguf",
+             .sources = kInkling2MiniGgufEa0c79b2Sources,
+             .tensors = 734,
+             .arrays = 48,
+             .inventory = "c0c421f485fe891dfcb68cb5dd8b8ba0825c508da7fc5b70a7bbc2f4ca227e55",
+             .spec = "f340fd44a251c70f995dfffdc6f472fbd67bc569aa2cd298e518e5e48f81e4ff",
+             .max_context = kInkling2MiniContext,
+             .max_slots = kInkling2MiniOwners,
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .mapping = &spec::mappings::InklingMapping,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 RE-097 GGUF drafter (unsloth/Inkling-2-Mini-GGUF@ea0c79b2 DSpark): kQualified by
+    // default per owner direction (2026-12-11, RE-097; GB10 verified 1,935.5 pf8k / 55.5 C4).
+    Approval{.name = "dspark-inkling-2-mini-gguf-ea0c79b2",
+             .label = "Inkling 2 Mini GGUF DSpark",
+             .architecture = "inkling2_dspark",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kInkling2MiniDsparkEa0c79b2Sources,
+             .tensors = 54,
+             .inventory = "67bb4cdb39cc1ccd3cf627d5285512e9931fb8f9627cde060bb1fd4abf0b9541",
+             .spec = "b772ab2183eab5a8517215ca3e3b3edee22819ef8225aaf5ea2b570f8c0a11e0",
+             .max_context = kInkling2MiniContext,
+             .max_slots = kInkling2MiniOwners,
+             .policy = ApprovedPolicy::kNone,
+             .target = "inkling-2-mini-gguf-ea0c79b2",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 RE-097 GGUF (unsloth/Inkling-2-Mini-GGUF@8078d149): kQualified by default per owner
+    // direction (2026-12-11: llama-server b13043 fails with sm_120a NO_DEVICE_CODE at
+    // mmq.cuh:1496 with no out-of-the-box fix).
+    Approval{.name = "inkling-2-mini-gguf-8078d149",
+             .label = "Inkling 2 Mini GGUF (8078d149)",
+             .architecture = "inkling2_loop",
+             .container = "gguf",
+             .sources = kInkling2MiniGguf8078d149Sources,
+             .tensors = 744,
+             .arrays = 48,
+             .inventory = "798d38111f997b4dc45c17073ed24170e405137dd576073ea8fe3f0802267637",
+             .spec = "a4bc23c2af8775b0dea30578708eaadf145c6bae3d06ac391a099f401f336f86",
+             .max_context = kInkling2MiniContext,
+             .max_slots = kInkling2MiniOwners,
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .mapping = &spec::mappings::InklingMapping,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 RE-097 GGUF drafter (unsloth/Inkling-2-Mini-GGUF@8078d149 DSpark): kQualified by
+    // default per owner direction (2026-12-11, RE-097; GB10 verified 1,938.9 pf8k / 54.5 C4).
+    Approval{.name = "dspark-inkling-2-mini-gguf-8078d149",
+             .label = "Inkling 2 Mini GGUF DSpark (8078d149)",
+             .architecture = "inkling2_dspark",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kInkling2MiniDspark8078d149Sources,
+             .tensors = 58,
+             .inventory = "b726df83d0e7c0d6916c10805bd5e0c08d0da5472c5ab55b8ad5525ff732a2bf",
+             .spec = "5044698557e3c9a7e2c522045c0ac32c207fc89d76677111f2e0bab9de1474d9",
+             .max_context = kInkling2MiniContext,
+             .max_slots = kInkling2MiniOwners,
+             .policy = ApprovedPolicy::kNone,
+             .target = "inkling-2-mini-gguf-8078d149",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 RE-097 GGUF (Nemotron-3.5-Bolt-74B-A9B-24GB GGUF): kQualified by default per owner
+    // direction (2026-12-11: llama-server b13043 fails with sm_120a NO_DEVICE_CODE at
+    // mmq.cuh:1496 with no out-of-the-box fix).
+    Approval{.name = "nemotron-3.5-bolt-74b-a9b-24gb-gguf",
+             .label = "Nemotron 3.5 Bolt 74B GGUF",
+             .architecture = "nemotron_h",
+             .container = "gguf",
+             .sources = kBolt24gbGgufSources,
+             .tensors = 843,
+             .arrays = 80,
+             .inventory = "96cb90c82696c6aa7aebfeb7e19a3b00055236f67b4bf7c439381293fb9cf1d7",
+             .spec = "19ded0b10d6690704a8d994d03928b74fba497a3d3247e0777546ba919844cc2",
+             .max_context = kNemotron35Bolt74bContext,
+             .max_slots = kNemotron35Bolt74bOwners,
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .mapping = &spec::mappings::NemotronHMapping,
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 RE-097 GGUF drafter (Nemotron-3.5-Bolt-74B-A9B-24GB LiLiCorr GGUF): kQualified by
+    // default per owner direction (2026-12-11, RE-097).
+    Approval{.name = "lilicorr-nemotron-3.5-bolt-74b-a9b-24gb-gguf",
+             .label = "Nemotron 3.5 Bolt 74B LiLiCorr GGUF",
+             .architecture = "lilicorr",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kBolt24gbLiLiCorrGgufSources,
+             .tensors = 153,
+             .inventory = "c2ca9fed7fb7902ef862266f8165c2c946345dee8cf26442bd0236447f35d5c7",
+             .spec = "3b508f57ab8c2d7c159608116a7384b95125e0cc74890a2d1b26735f240c4d2f",
+             .max_context = kNemotron35Bolt74bContext,
+             .max_slots = kNemotron35Bolt74bOwners,
+             .policy = ApprovedPolicy::kNone,
+             .target = "nemotron-3.5-bolt-74b-a9b-24gb-gguf",
+             .performance = PerformanceStatus::kQualified},
+    // M3.10 /v1/systemone (Cloudflare/clef-2@0fe0dd34811ce7402715d7f37ea48ae3147394df,
+    // spark clef2-sys1-verify6): QUALIFIED by default (6/6 canonical requests sane, 377.8 ms mean,
+    // 69.70 GiB resident; PyTorch reference OOM-kills on Spark).
+    Approval{.name = "clef-2",
+             .label = "Clef 2",
+             .architecture = "qwen4exp",
+             .container = "safetensors",
+             .folds = kQwen435bNvfp4Folds,
+             .sources = kClef2Sources,
+             .fold_tensors = kQwen435bNvfp4FoldTensors,
+             .tensors = 972,
+             .arrays = 80,
+             .inventory = "a6753eb81bccb1c6c4086cac76d06d15e8e3c9bfea2d5dade106aee589e176fa",
+             .spec = "e9578f71c4fa5c99285f8cd6ff9f4702b245e04aa355a4be230571d7c060408a",
+             .max_context = 32768,
+             .max_slots = 4,
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .mapping = &spec::mappings::Qwen38Mapping,
              .performance = PerformanceStatus::kQualified},
 };
 
