@@ -520,25 +520,169 @@ std::string UsageChunkJson(std::string_view id, std::int64_t created, std::strin
       Quoted(id), created, Quoted(model), UsageJson(usage));
 }
 
-std::string ModelJson(const ModelInfo& model, std::int64_t created) {
-  // A chat model's modalities (D-046's OpenRouter `architecture`), and the
-  // llmp routes beyond chat it serves (the `llmp` object, D-062).
-  std::string extra;
-  if (model.chat) {
-    std::string inputs = R"("text")";
-    if (model.vision) inputs += R"(,"image")";
-    if (model.audio) inputs += R"(,"audio")";
-    extra = std::format(
-        R"(,"architecture":{{"input_modalities":[{}],"output_modalities":["text"]}})", inputs);
-    if (model.transcription) extra += R"(,"llmp":{"transcription":true})";
-  } else if (model.speech) {
-    // A served speech pipeline (P6a-2g): text in, audio out, on
-    // /v1/audio/speech.
-    extra = R"(,"architecture":{"input_modalities":["text"],"output_modalities":["audio"]},)"
-            R"("llmp":{"speech":true})";
+std::string CompletionChunkJson(std::string_view id, std::int64_t created, std::string_view model,
+                                std::string_view text, std::optional<Finish> finish) {
+  return std::format(
+      R"({{"id":{},"object":"text_completion","created":{},"model":{},"choices":[{{)"
+      R"("text":{},"index":0,"logprobs":null,"finish_reason":{}}}]}})",
+      Quoted(id), created, Quoted(model), Quoted(text),
+      finish ? Quoted(FinishName(*finish)) : std::string("null"));
+}
+
+std::string CompletionUsageChunkJson(std::string_view id, std::int64_t created,
+                                     std::string_view model, const Usage& usage) {
+  return std::format(
+      R"({{"id":{},"object":"text_completion","created":{},"model":{},"choices":[],)"
+      R"("usage":{}}})",
+      Quoted(id), created, Quoted(model), UsageJson(usage));
+}
+
+namespace {
+std::string FormatRfc3339(std::int64_t created) {
+  auto t = static_cast<std::time_t>(created);
+  std::tm tm{};
+  gmtime_r(&t, &tm);
+  std::array<char, 32> buf{};
+  const std::size_t n = std::strftime(buf.data(), buf.size(), "%Y-%m-%dT%H:%M:%SZ", &tm);
+  return std::string(buf.data(), n);
+}
+
+std::string JsonStringArray(std::span<const std::string_view> items) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (i != 0) out += ',';
+    json::AppendQuoted(items[i], out);
   }
-  return std::format(R"({{"id":{},"object":"model","created":{},"owned_by":"llmp"{}}})",
-                     Quoted(model.name), created, extra);
+  out += ']';
+  return out;
+}
+}  // namespace
+
+std::string ModelJson(const ModelInfo& model, std::int64_t created) {
+  // D-046 OpenRouter metadata fields + D-062 `llmp` extension object.
+  // Pricing and uptime are omitted, never fabricated.
+  std::vector<std::string_view> inputs;
+  std::vector<std::string_view> outputs;
+  if (model.chat) {
+    inputs.push_back("text");
+    if (model.vision) inputs.push_back("image");
+    if (model.audio) inputs.push_back("audio");
+    outputs.push_back("text");
+  } else if (model.speech) {
+    inputs.push_back("text");
+    outputs.push_back("audio");
+  } else if (model.image) {
+    inputs.push_back("text");
+    outputs.push_back("image");
+  } else if (model.video) {
+    inputs.push_back("text");
+    outputs.push_back("video");
+  } else if (model.embedding) {
+    inputs.push_back("text");
+    outputs.push_back("embeddings");
+  } else if (model.decision) {
+    inputs.push_back("text");
+    if (model.vision) inputs.push_back("image");
+    if (model.audio) inputs.push_back("audio");
+    outputs.push_back("text");
+  } else {
+    inputs.push_back("text");
+    outputs.push_back("text");
+  }
+
+  std::string modality;
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    if (i != 0) modality += '+';
+    modality += inputs[i];
+  }
+  modality += "->";
+  for (std::size_t i = 0; i < outputs.size(); ++i) {
+    if (i != 0) modality += '+';
+    modality += outputs[i];
+  }
+
+  const std::string tokenizer_json =
+      model.tokenizer.empty() ? std::string("null") : Quoted(model.tokenizer);
+  const std::string instruct_json =
+      model.instruct_type.empty() ? std::string("null") : Quoted(model.instruct_type);
+  const std::string context_json =
+      model.context > 0 ? std::to_string(model.context) : std::string("null");
+  const std::uint32_t max_comp =
+      model.max_completion_tokens > 0 ? model.max_completion_tokens : model.context;
+  const std::string max_comp_json =
+      (model.chat && max_comp > 0) ? std::to_string(max_comp) : std::string("null");
+
+  std::vector<std::string_view> supported_params;
+  if (model.chat) {
+    supported_params = {"max_tokens",          "max_completion_tokens", "temperature",
+                        "top_p",               "top_k",                 "min_p",
+                        "stop",                "seed",                  "stream",
+                        "stream_options",      "logprobs",              "top_logprobs",
+                        "chat_template_kwargs"};
+    if (model.tools) {
+      supported_params.push_back("tools");
+      supported_params.push_back("tool_choice");
+    }
+    if (model.thinking) {
+      supported_params.push_back("reasoning");
+      supported_params.push_back("include_reasoning");
+    }
+  } else if (model.speech) {
+    supported_params = {"voice", "instructions", "response_format", "speed",
+                        "language", "seed", "temperature", "top_k", "top_p"};
+  } else if (model.embedding) {
+    supported_params = {"encoding_format", "dimensions"};
+  } else if (model.image) {
+    supported_params = {"prompt", "size", "n", "response_format", "seed"};
+  } else if (model.video) {
+    supported_params = {"prompt", "size", "seconds", "seed"};
+  }
+
+  std::string default_params_json = "{}";
+  if (model.has_default_parameters || model.chat) {
+    const SamplingDefaults& d = model.default_parameters;
+    default_params_json = std::format(
+        R"({{"temperature":{:.6g},"top_p":{:.6g},"top_k":{},"min_p":{:.6g}}})", d.temperature,
+        d.top_p, d.top_k, d.min_p);
+  }
+
+  std::string out = std::format(
+      R"({{"id":{},"object":"model","created":{},"owned_by":"llmp","display_name":{})",
+      Quoted(model.name), created,
+      Quoted(model.display_name.empty() ? model.name : model.display_name));
+  if (!model.description.empty()) {
+    out += ",\"description\":" + Quoted(model.description);
+  }
+  out += std::format(
+      R"(,"context_length":{},"architecture":{{"modality":{},"input_modalities":{},)"
+      R"("output_modalities":{},"tokenizer":{},"instruct_type":{}}},)"
+      R"("top_provider":{{"context_length":{},"max_completion_tokens":{},"is_moderated":false}},)"
+      R"("supported_parameters":{},"default_parameters":{},"per_request_limits":null)",
+      context_json, Quoted(modality), JsonStringArray(inputs), JsonStringArray(outputs),
+      tokenizer_json, instruct_json, context_json, max_comp_json,
+      JsonStringArray(supported_params), default_params_json);
+  if (!model.hugging_face_id.empty()) {
+    out += ",\"hugging_face_id\":" + Quoted(model.hugging_face_id);
+  }
+  out += std::format(R"(,"tools":{},"thinking":{})", model.tools ? "true" : "false",
+                     model.thinking ? "true" : "false");
+
+  // D-062 `llmp` extension object.
+  std::string llmp_members;
+  const auto add_llmp = [&](std::string_view member) {
+    if (!llmp_members.empty()) llmp_members += ',';
+    llmp_members += member;
+  };
+  if (model.transcription) add_llmp(R"("transcription":true)");
+  if (model.speech) add_llmp(R"("speech":true)");
+  if (!model.artifact_id.empty()) {
+    add_llmp("\"artifact_id\":" + Quoted(model.artifact_id));
+  }
+  if (!llmp_members.empty()) {
+    out += ",\"llmp\":{" + llmp_members + "}";
+  }
+  out += '}';
+  return out;
 }
 
 std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t created) {
@@ -550,12 +694,7 @@ std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t create
 }
 
 std::string AnthropicModelJson(const ModelInfo& model, std::int64_t created) {
-  auto t = static_cast<std::time_t>(created);
-  std::tm tm{};
-  gmtime_r(&t, &tm);
-  std::array<char, 32> buf{};
-  const std::size_t n = std::strftime(buf.data(), buf.size(), "%Y-%m-%dT%H:%M:%SZ", &tm);
-  const std::string_view rfc3339(buf.data(), n);
+  const std::string rfc3339 = FormatRfc3339(created);
 
   std::string out;
   out.reserve(256 + model.name.size() + model.display_name.size() + model.description.size());
@@ -573,23 +712,164 @@ std::string AnthropicModelJson(const ModelInfo& model, std::int64_t created) {
   return out;
 }
 
-std::string AnthropicModelsJson(const std::vector<ModelInfo>& models, std::int64_t created) {
+std::string AnthropicModelsJson(const std::vector<ModelInfo>& models, std::int64_t created,
+                                std::optional<std::size_t> limit) {
+  const std::size_t count = limit ? std::min(models.size(), *limit) : models.size();
+  const bool has_more = count < models.size();
   std::string data = "[";
-  for (std::size_t i = 0; i < models.size(); ++i) {
+  for (std::size_t i = 0; i < count; ++i) {
     if (i != 0) data += ',';
     data += AnthropicModelJson(models[i], created);
   }
   data += ']';
   std::string first_id = "null";
   std::string last_id = "null";
-  if (!models.empty()) {
+  if (count > 0) {
     first_id.clear();
     json::AppendQuoted(models.front().name, first_id);
     last_id.clear();
-    json::AppendQuoted(models.back().name, last_id);
+    json::AppendQuoted(models[count - 1].name, last_id);
   }
-  return std::format(R"({{"data":{},"has_more":false,"first_id":{},"last_id":{}}})", data, first_id,
-                     last_id);
+  return std::format(R"({{"data":{},"has_more":{},"first_id":{},"last_id":{}}})", data,
+                     has_more ? "true" : "false", first_id, last_id);
+}
+
+std::string OllamaVersionJson(std::string_view version) {
+  return std::format(R"({{"version":{}}})", Quoted(version));
+}
+
+std::string OllamaTagsJson(const std::vector<ModelInfo>& models, std::int64_t created) {
+  const std::string modified_at = FormatRfc3339(created);
+  std::string items;
+  for (std::size_t i = 0; i < models.size(); ++i) {
+    if (i != 0) items += ',';
+    const ModelInfo& m = models[i];
+    const std::string families =
+        m.architecture.empty() ? std::string("[]") : ("[" + Quoted(m.architecture) + "]");
+    items += std::format(
+        R"({{"name":{},"model":{},"modified_at":{},"size":{},"digest":{},)"
+        R"("details":{{"parent_model":"","format":{},"family":{},"families":{},)"
+        R"("parameter_size":{},"quantization_level":{}}}}})",
+        Quoted(m.name), Quoted(m.name), Quoted(modified_at), m.size_bytes, Quoted(m.artifact_id),
+        Quoted(m.format.empty() ? std::string_view("llmp") : std::string_view(m.format)),
+        Quoted(m.architecture), families, Quoted(m.parameter_size), Quoted(m.quantization));
+  }
+  return std::format(R"({{"models":[{}]}})", items);
+}
+
+std::string OllamaShowJson(const ModelInfo& model) {
+  const std::string families =
+      model.architecture.empty() ? std::string("[]") : ("[" + Quoted(model.architecture) + "]");
+  std::vector<std::string_view> caps;
+  if (model.chat) {
+    caps.push_back("completion");
+    if (model.tools) caps.push_back("tools");
+    if (model.vision) caps.push_back("vision");
+    if (model.thinking) caps.push_back("thinking");
+  }
+  if (model.embedding) {
+    caps.push_back("embedding");
+  }
+  std::string info = "{";
+  bool first = true;
+  const auto add_kv = [&](std::string_view k, std::string_view raw_val) {
+    if (!first) info += ',';
+    first = false;
+    info += Quoted(k);
+    info += ':';
+    info += raw_val;
+  };
+  if (!model.architecture.empty()) {
+    add_kv("general.architecture", Quoted(model.architecture));
+  }
+  if (model.context > 0) {
+    const std::string key = model.architecture.empty()
+                                ? std::string("context_length")
+                                : (model.architecture + ".context_length");
+    add_kv(key, std::to_string(model.context));
+  }
+  if (!model.artifact_id.empty()) {
+    add_kv("llmp.artifact_id", Quoted(model.artifact_id));
+  }
+  info += '}';
+  return std::format(
+      R"({{"details":{{"parent_model":"","format":{},"family":{},"families":{},)"
+      R"("parameter_size":{},"quantization_level":{}}},"capabilities":{},"model_info":{}}})",
+      Quoted(model.format.empty() ? std::string_view("llmp") : std::string_view(model.format)),
+      Quoted(model.architecture), families, Quoted(model.parameter_size),
+      Quoted(model.quantization), JsonStringArray(caps), info);
+}
+
+std::string OllamaErrorJson(std::string_view message) {
+  return std::format(R"({{"error":{}}})", Quoted(message));
+}
+
+std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo>& models) {
+  bool any_vision = false;
+  bool any_audio = false;
+  bool any_speech = false;
+  bool any_transcription = false;
+  bool any_image = false;
+  bool any_video = false;
+  bool any_embedding = false;
+  bool any_decision = false;
+  bool any_thinking = false;
+  for (const ModelInfo& m : models) {
+    any_vision |= m.vision;
+    any_audio |= m.audio;
+    any_speech |= m.speech;
+    any_transcription |= m.transcription;
+    any_image |= m.image;
+    any_video |= m.video;
+    any_embedding |= m.embedding;
+    any_decision |= m.decision;
+    any_thinking |= m.thinking;
+  }
+  static constexpr std::array<std::string_view, 4> kProtocols = {
+      "openai", "anthropic", "ollama_discovery", "llmp"};
+  static constexpr std::array<std::string_view, 18> kRoutes = {
+      "GET /",
+      "HEAD /",
+      "GET /api/version",
+      "GET /api/tags",
+      "POST /api/show",
+      "GET /llmp/v1/discovery",
+      "GET /v1/models",
+      "GET /v1/models/{id}",
+      "POST /v1/chat/completions",
+      "POST /v1/completions",
+      "POST /v1/messages",
+      "POST /v1/messages/count_tokens",
+      "POST /v1/embeddings",
+      "POST /v1/images/generations",
+      "POST /v1/images/edits",
+      "POST /v1/audio/speech",
+      "POST /v1/audio/transcriptions",
+      "POST /v1/videos",
+  };
+  const std::string max_queued_json =
+      info.max_queued ? std::to_string(*info.max_queued) : std::string("null");
+  const std::string write_inactivity_json = info.write_inactivity_seconds
+                                                ? std::to_string(*info.write_inactivity_seconds)
+                                                : std::string("null");
+  return std::format(
+      R"({{"object":"llmp.discovery","product_version":{},"api_versions":{{"inference":{},)"
+      R"("reasoning_signature":{}}},"auth_required":{},"protocols":{},"routes":{},)"
+      R"("limits":{{"max_body_bytes":{},"max_header_bytes":{},"max_connections":{},)"
+      R"("max_queued":{},"request_inactivity_seconds":{},"write_inactivity_seconds":{},)"
+      R"("idle_timeout_seconds":{},"keepalive_ms":{}}},)"
+      R"("capabilities":{{"streaming":true,"tools":true,"thinking":{},"vision":{},"audio":{},)"
+      R"("speech":{},"transcription":{},"image_generation":{},"video_generation":{},)"
+      R"("embeddings":{},"decision":{}}},"model_count":{}}})",
+      Quoted(info.product_version), info.inference_version, info.reasoning_signature_version,
+      info.auth_required ? "true" : "false", JsonStringArray(kProtocols), JsonStringArray(kRoutes),
+      info.max_body_bytes, info.max_header_bytes, info.max_connections, max_queued_json,
+      info.request_inactivity_seconds, write_inactivity_json, info.idle_timeout_seconds,
+      info.keepalive_ms, any_thinking ? "true" : "false", any_vision ? "true" : "false",
+      any_audio ? "true" : "false", any_speech ? "true" : "false",
+      any_transcription ? "true" : "false", any_image ? "true" : "false",
+      any_video ? "true" : "false", any_embedding ? "true" : "false",
+      any_decision ? "true" : "false", models.size());
 }
 
 }  // namespace llmp::runtime::api

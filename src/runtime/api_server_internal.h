@@ -93,7 +93,7 @@ inline constexpr std::array<RouteDescriptor, 14> kRouteDescriptors = {{
      .is_image_edit = false},
     {.route = Route::kCompletion,
      .id_prefix = "cmpl-",
-     .stream_route = StreamRoute::kChatCompletions,
+     .stream_route = StreamRoute::kCompletions,
      .cooperative = true,
      .needs_dispatcher_slot = true,
      .requires_text_model = true,
@@ -243,6 +243,8 @@ struct Server::Channel {
   std::uint64_t connection = 0;  // the Connection's ID
   std::string id;                // the request's opaque ID
   std::string model;
+  std::string artifact_id;       // immutable artifact/composition ID (D-045/D-062)
+  std::string cors_origin;       // Access-Control-Allow-Origin value to emit (empty: none)
   std::int64_t created = 0;
   bool stream = false;    // SSE
   StreamEncoder encoder;  // selected by the route before admission
@@ -275,6 +277,16 @@ struct Server::Channel {
   void PutHead(int status, std::string_view type, std::optional<std::size_t> length,
                std::vector<std::string> extra = {}) {
     extra.push_back(std::format("llmp-inference-version: {}", surface::kInferenceVersion));
+    if (!artifact_id.empty() && std::ranges::all_of(artifact_id, [](char c) {
+          const auto b = static_cast<unsigned char>(c);
+          return b >= 0x21 && b <= 0x7E;
+        })) {
+      extra.push_back(std::format("llmp-artifact-id: {}", artifact_id));
+    }
+    if (!cors_origin.empty()) {
+      extra.push_back(std::format("Access-Control-Allow-Origin: {}", cors_origin));
+      extra.push_back("Vary: Origin");
+    }
     chunked = !length && !http10;
     if (!length && http10) {
       keep_alive = false;  // the body ends with the connection
@@ -581,6 +593,11 @@ struct Server::Parse {
   std::string default_model;
   std::string content_type;
   std::string principal_scope;
+  bool background_priority = false;
+  bool context_compacted = false;
+  std::string claude_session_id;
+  std::string claude_agent_id;
+  std::vector<std::string> anthropic_betas;
   std::string body;
   MemoryCharge body_charge;  // the body's buffer
   std::expected<ChatRequest, Error> parsed;
@@ -733,6 +750,11 @@ struct Server::Parse {
     };
     if (parsed) {
       parsed->principal_scope = principal_scope;
+      parsed->background_priority = background_priority;
+      parsed->context_compacted = context_compacted;
+      parsed->claude_session_id = claude_session_id;
+      parsed->claude_agent_id = claude_agent_id;
+      parsed->anthropic_betas = anthropic_betas;
       if (literal) literal->options.principal_scope = principal_scope;
       if (audio_transcription) audio_transcription->principal_scope = principal_scope;
       const std::uint64_t bytes = [&] {

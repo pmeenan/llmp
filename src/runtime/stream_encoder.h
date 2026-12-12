@@ -21,7 +21,7 @@
 
 namespace llmp::runtime::api {
 
-enum class StreamRoute : std::uint8_t { kChatCompletions, kMessages };
+enum class StreamRoute : std::uint8_t { kChatCompletions, kCompletions, kMessages };
 enum class StreamText : std::uint8_t { kContent, kReasoning };
 enum class StreamStop : std::uint8_t { kStop, kLength, kToolUse, kStopSequence };
 

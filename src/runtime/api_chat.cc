@@ -1140,7 +1140,19 @@ std::expected<CompletionRequest, Error> ParseCompletionRequest(std::string_view 
     return std::unexpected(options.error());
   }
   if (options->stream) {
-    return Bad("literal completions currently support stream=false only", "stream");
+    if (literal.prompt_logprobs) {
+      return Bad("prompt_logprobs is supported with stream=false only", "prompt_logprobs");
+    }
+    if (literal.logprobs) {
+      return Bad("logprobs is supported with stream=false only", "logprobs");
+    }
+    if (literal.echo) {
+      return Bad("echo is supported with stream=false only", "echo");
+    }
+    if (literal.return_tokens_as_token_ids) {
+      return Bad("return_tokens_as_token_ids is supported with stream=false only",
+                 "return_tokens_as_token_ids");
+    }
   }
   if (!options->max_tokens) {
     options->max_tokens = 16;  // legacy OpenAI completion default

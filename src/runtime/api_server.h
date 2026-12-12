@@ -566,9 +566,11 @@ struct ServerOptions {
   // A request's head or body with no byte arriving for this long: a 408.
   std::chrono::milliseconds request_inactivity{
       std::chrono::seconds(config::kDefaultRequestInactivitySeconds)};
-  // A client that takes no output for this long is dropped; none: never
-  // (it gets backpressure only).
-  std::optional<std::chrono::milliseconds> write_inactivity;
+  // A client that takes no output for this long is dropped so stalled clients
+  // cannot hold an execution slot forever (D-050); none disables (backpressure
+  // only).
+  std::optional<std::chrono::milliseconds> write_inactivity{
+      std::chrono::seconds(config::kDefaultWriteInactivitySeconds)};
   std::chrono::milliseconds idle_timeout{std::chrono::seconds(config::kDefaultIdleSeconds)};
   std::chrono::milliseconds keepalive{kKeepaliveMs};
   // A non-streaming request's most time in the queue; none: no limit.
@@ -579,7 +581,9 @@ struct ServerOptions {
   std::chrono::milliseconds stall{std::chrono::seconds(config::kDefaultStallSeconds)};
   bool stall_fails = false;
   std::optional<std::chrono::milliseconds> deadline_cap;
-  std::optional<std::size_t> max_queued;                                  // none: no count
+  std::optional<std::size_t> max_queued{config::kDefaultMaxQueued};
+  // Optional inference API keys (D-045, D-014); empty = anonymous access.
+  std::vector<std::string> api_keys;
   std::size_t max_connections = std::numeric_limits<std::size_t>::max();  // the process's limit
   // The request memory and what follows from it (intake_limits.h): the
   // pool every request's host memory is charged to, a body's most and a

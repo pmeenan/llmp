@@ -898,7 +898,7 @@ TEST(LiteralRequest, RefusesMalformedIdsAndUnimplementedSemanticFields) {
   }
   for (const std::string_view field :
        {R"("logprobs":true)", R"("logprobs":-1)", R"("prompt_logprobs":4194305)", R"("echo":1)",
-        R"("stream":true)", R"("best_of":2)", R"("suffix":"x")", R"("truncate_prompt_tokens":1)",
+        R"("stream":true,"prompt_logprobs":1)", R"("best_of":2)", R"("suffix":"x")", R"("truncate_prompt_tokens":1)",
         R"("allowed_token_ids":[1])", R"("ignore_eos":1)", R"("use_beam_search":true)",
         R"("min_tokens":1)", R"("skip_special_tokens":false)", R"("messages":[])",
         R"("max_tokens":-1)", R"("max_tokens":0,"max_completion_tokens":1)"}) {
@@ -1733,7 +1733,7 @@ TEST(ModelsJson, ASpeechModelListsAudioOut) {
       << json;
   EXPECT_NE(json.find(R"("llmp":{"speech":true})"), std::string::npos) << json;
   tts.speech = false;
-  EXPECT_EQ(api::ModelJson(tts, 1).find("architecture"), std::string::npos);
+  EXPECT_EQ(api::ModelJson(tts, 1).find(R"("speech":true)"), std::string::npos);
 }
 
 TEST(AnthropicModelsJson, ShapesParseBack) {
@@ -3011,7 +3011,9 @@ TEST(ApiServerTest, PeerIsLoopbackIdentifiesLoopbackAddresses) {
 // two pieces. Each is admitted with `admission`.
 class FakeBackend final : public api::Backend {
  public:
+  std::optional<std::vector<api::ModelInfo>> custom_models;
   std::vector<api::ModelInfo> Models() const override {
+    if (custom_models) return *custom_models;
     return {{.name = "alpha",
              .chat = true,
              .context = 100,
@@ -4229,7 +4231,8 @@ TEST_F(ServerTest, ServesLegacyEchoAndVllmPureScoringOnTheLiteralRoute) {
 TEST_F(ServerTest, LiteralParserRefusesBeforeBackendAndAdmissionChecksVocabulary) {
   for (const std::string_view body :
        {R"({"model":"alpha","prompt":[-1]})", R"({"model":"alpha","prompt":[true]})",
-        R"({"model":"alpha","prompt":[[1]]})", R"({"model":"alpha","prompt":"x","stream":true})",
+        R"({"model":"alpha","prompt":[[1]]})",
+        R"({"model":"alpha","prompt":"x","stream":true,"prompt_logprobs":1})",
         R"({"model":"image","prompt":"x"})"}) {
     EXPECT_THAT(Exchange(Literal(body)), StartsWith("HTTP/1.1 400 "));
   }
@@ -4317,7 +4320,7 @@ TEST_F(ServerTest, StreamsChunksThenDone) {
   EXPECT_THAT(response, HasSubstr("Content-Type: text/event-stream\r\n"));
   EXPECT_THAT(response, HasSubstr("Transfer-Encoding: chunked\r\n"));
   const std::string body = BodyOf(response);
-  EXPECT_THAT(body, StartsWith(": keepalive\n\ndata: {"));
+  EXPECT_THAT(body, StartsWith("data: {"));
   EXPECT_THAT(body, HasSubstr(R"("delta":{"role":"assistant","content":""})"));
   EXPECT_THAT(body, HasSubstr(R"("delta":{"reasoning":"hmm"})"));
   EXPECT_THAT(body, HasSubstr(R"("delta":{"content":"Hello"})"));
@@ -5211,6 +5214,7 @@ TEST_F(ServerTest, SlowReadersGetBackpressureNotACutOff) {
   api::ServerOptions options;
   options.intake.stream_buffer = std::size_t{64} << 10U;
   options.stall = std::chrono::milliseconds(200);
+  options.write_inactivity = std::nullopt;  // explicitly disable default D-050 cut-off
   Start(options);
   const int stalled = Connect("POST /v1/chat/completions HTTP/1.1\r\nHost: loc");
   const auto t0 = std::chrono::steady_clock::now();
@@ -5743,9 +5747,7 @@ TEST_F(ServerTest, LargeHalfClosedStreamsValidateBeforeSendingTheirStart) {
       }
       (void)::close(fd);
       if (response.starts_with(kInterim)) response.erase(0, kInterim.size());
-      if (literal) {
-        EXPECT_THAT(response, AllOf(StartsWith("HTTP/1.1 400 "), HasSubstr("stream=false")));
-      } else if (std::string_view(model) == "alpha") {
+      if (std::string_view(model) == "alpha") {
         EXPECT_THAT(response, AllOf(StartsWith("HTTP/1.1 200 "), HasSubstr(R"("model":"alpha")"),
                                     HasSubstr("data: [DONE]")));
         EXPECT_THAT(response, ::testing::Not(HasSubstr(R"("model":"")")));
@@ -5954,8 +5956,8 @@ TEST_F(ServerTest, AStalledBackendTripsTheWatchdog) {
   WaitStarted();
   std::string s;
   const std::string heard = ReadResponse(streamed, s);
-  EXPECT_THAT(heard, AllOf(StartsWith("HTTP/1.1 200 OK"), HasSubstr(": keepalive\n\n"),
-                           Not(HasSubstr(R"("delta":{"role":"assistant","content":"")")),
+  EXPECT_THAT(heard, AllOf(StartsWith("HTTP/1.1 200 OK"),
+                           HasSubstr(R"("delta":{"role":"assistant","content":""})"),
                            HasSubstr(R"(data: {"error":)"), HasSubstr("backend_stalled"),
                            Not(HasSubstr("[DONE]"))));
   EXPECT_EQ(BackendHealth().stalls, 2U);
@@ -9756,4 +9758,373 @@ TEST_F(ServerTest, PdfParseQueueFullReturns503AndRecovers) {
   second_thread.join();
   EXPECT_THAT(first_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(second_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+}
+
+// M5-04: Inference API-key authentication (D-045) and CORS preflight / headers.
+TEST_F(ServerTest, InferenceAuthAndCorsPreflight) {
+  Stop();
+  api::ServerOptions options;
+  options.api_keys = {"sk-primary-key", "sk-secondary-key"};
+  options.hosts.AddCorsOrigin("https://console.example");
+  Start(options);
+
+  // Missing API key -> 401 with WWW-Authenticate: Bearer.
+  const std::string no_auth = Exchange(Post(Chat("hi")));
+  EXPECT_THAT(no_auth, StartsWith("HTTP/1.1 401 "));
+  EXPECT_THAT(no_auth, HasSubstr("WWW-Authenticate: Bearer\r\n"));
+
+  // Wrong API key -> 401.
+  const std::string bad_auth =
+      Exchange(Post(Chat("hi"), "Authorization: Bearer sk-wrong\r\n"));
+  EXPECT_THAT(bad_auth, StartsWith("HTTP/1.1 401 "));
+
+  // Valid Bearer token -> 200.
+  const std::string ok_bearer =
+      Exchange(Post(Chat("hi"), "Authorization: Bearer sk-primary-key\r\n"));
+  EXPECT_THAT(ok_bearer, StartsWith("HTTP/1.1 200 OK\r\n"));
+
+  // Valid x-api-key -> 200.
+  const std::string ok_xkey = Exchange(Post(Chat("hi"), "x-api-key: sk-secondary-key\r\n"));
+  EXPECT_THAT(ok_xkey, StartsWith("HTTP/1.1 200 OK\r\n"));
+
+  // Matching dual headers -> 200.
+  const std::string ok_dual = Exchange(
+      Post(Chat("hi"), "Authorization: Bearer sk-primary-key\r\nx-api-key: sk-primary-key\r\n"));
+  EXPECT_THAT(ok_dual, StartsWith("HTTP/1.1 200 OK\r\n"));
+
+  // Mismatched dual headers -> 401.
+  const std::string bad_dual = Exchange(
+      Post(Chat("hi"), "Authorization: Bearer sk-primary-key\r\nx-api-key: sk-secondary-key\r\n"));
+  EXPECT_THAT(bad_dual, StartsWith("HTTP/1.1 401 "));
+
+  // Unauthenticated liveness & discovery routes remain accessible.
+  EXPECT_THAT(Exchange("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(Exchange("GET /api/version HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(Exchange("GET /llmp/v1/discovery HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+
+  // CORS preflight OPTIONS requires no credentials and returns 204 + CORS headers.
+  const std::string preflight = Exchange(
+      "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+      "Origin: https://console.example\r\nSec-Fetch-Site: cross-site\r\n\r\n");
+  EXPECT_THAT(preflight, StartsWith("HTTP/1.1 204 No Content\r\n"));
+  EXPECT_THAT(preflight, HasSubstr("Access-Control-Allow-Origin: https://console.example\r\n"));
+  EXPECT_THAT(preflight, HasSubstr("Access-Control-Allow-Methods: "));
+  EXPECT_THAT(preflight, HasSubstr("Access-Control-Allow-Headers: "));
+  EXPECT_THAT(preflight, HasSubstr("Access-Control-Max-Age: 600\r\n"));
+
+  // Allowed cross-origin POST emits Access-Control-Allow-Origin and Vary: Origin.
+  const std::string cors_post = Exchange(
+      Post(Chat("cors-ok"),
+           "Authorization: Bearer sk-primary-key\r\nOrigin: https://console.example\r\n"
+           "Sec-Fetch-Site: cross-site\r\n"));
+  EXPECT_THAT(cors_post, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(cors_post, HasSubstr("Access-Control-Allow-Origin: https://console.example\r\n"));
+  EXPECT_THAT(cors_post, HasSubstr("Vary: Origin\r\n"));
+
+  // Disallowed origin is refused with 403.
+  const std::string bad_origin = Exchange(
+      "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+      "Origin: https://evil.example\r\n\r\n");
+  EXPECT_THAT(bad_origin, StartsWith("HTTP/1.1 403 "));
+
+  // Wildcard "*" is honored on loopback binding with auth configured (D-045).
+  Stop();
+  api::ServerOptions wild_opts;
+  wild_opts.api_keys = {"sk-wild"};
+  wild_opts.hosts.AddCorsOrigin("*");
+  Start(wild_opts);
+  const std::string wild_resp = Exchange(
+      "OPTIONS /v1/models HTTP/1.1\r\nHost: localhost\r\nOrigin: https://any.example\r\n\r\n");
+  EXPECT_THAT(wild_resp, StartsWith("HTTP/1.1 204 No Content\r\n"));
+  EXPECT_THAT(wild_resp, HasSubstr("Access-Control-Allow-Origin: *\r\n"));
+}
+
+// M5-04: D-046 /v1/models metadata, Anthropic ?limit pagination, llmp-artifact-id,
+// D-041 /llmp/v1/discovery, and read-only Ollama discovery routes.
+TEST_F(ServerTest, ModelsMetadataDiscoveryAndOllamaRoutes) {
+  Stop();
+  api::ModelInfo m1;
+  m1.name = "alpha";
+  m1.display_name = "Alpha 8B";
+  m1.description = "Alpha test model";
+  m1.context = 32768;
+  m1.max_completion_tokens = 8192;
+  m1.artifact_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  m1.architecture = "qwen3";
+  m1.tokenizer = "BPE";
+  m1.instruct_type = "chatml";
+  m1.hugging_face_id = "Qwen/Qwen3-8B";
+  m1.format = "llmp";
+  m1.parameter_size = "8B";
+  m1.quantization = "Q4_K_M";
+  m1.size_bytes = 5'000'000'000ULL;
+  m1.tools = true;
+  m1.thinking = true;
+  m1.has_default_parameters = true;
+  api::ModelInfo m2;
+  m2.name = "beta";
+  m2.context = 8192;
+  backend_.custom_models = {m1, m2};
+  Start({});
+
+  // D-046 OpenAI /v1/models metadata (pricing/uptime omitted).
+  const std::string models_resp = Exchange("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_THAT(models_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  const std::string models_body = BodyOf(models_resp);
+  EXPECT_THAT(models_body, HasSubstr(R"("context_length":32768)"));
+  EXPECT_THAT(models_body, HasSubstr(R"("tokenizer":"BPE")"));
+  EXPECT_THAT(models_body, HasSubstr(R"("instruct_type":"chatml")"));
+  EXPECT_THAT(models_body, HasSubstr(R"("max_completion_tokens":8192)"));
+  EXPECT_THAT(models_body, HasSubstr(R"("supported_parameters":[)"));
+  EXPECT_THAT(models_body, HasSubstr(R"("default_parameters":{)"));
+  EXPECT_THAT(models_body, HasSubstr(R"("per_request_limits":null)"));
+  EXPECT_THAT(models_body, HasSubstr(R"("hugging_face_id":"Qwen/Qwen3-8B")"));
+  EXPECT_THAT(models_body, HasSubstr(R"("display_name":"Alpha 8B")"));
+  EXPECT_THAT(models_body, HasSubstr(R"("description":"Alpha test model")"));
+  EXPECT_THAT(models_body, HasSubstr(R"("tools":true,"thinking":true)"));
+  EXPECT_THAT(models_body, Not(HasSubstr(R"("pricing")")));
+
+  // Anthropic ?limit=1 pagination on GET /v1/models.
+  const std::string anth_page = Exchange(
+      "GET /v1/models?limit=1 HTTP/1.1\r\nHost: localhost\r\nanthropic-version: 2023-06-01\r\n\r\n");
+  EXPECT_THAT(anth_page, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(BodyOf(anth_page), HasSubstr(R"("has_more":true)"));
+  EXPECT_THAT(BodyOf(anth_page), HasSubstr(R"("first_id":"alpha","last_id":"alpha")"));
+  EXPECT_THAT(
+      Exchange("GET /v1/models?limit=0 HTTP/1.1\r\nHost: localhost\r\n"
+               "anthropic-version: 2023-06-01\r\n\r\n"),
+      StartsWith("HTTP/1.1 400 "));
+
+  // llmp-artifact-id response header on model inference.
+  const std::string inf = Exchange(Post(Chat("hello")));
+  EXPECT_THAT(inf, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(inf, HasSubstr("llmp-artifact-id: " + m1.artifact_id + "\r\n"));
+
+  // D-041 native discovery document.
+  const std::string disc =
+      Exchange("GET /llmp/v1/discovery HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_THAT(disc, StartsWith("HTTP/1.1 200 OK\r\n"));
+  const std::string disc_body = BodyOf(disc);
+  EXPECT_THAT(disc_body, HasSubstr(R"("object":"llmp.discovery")"));
+  EXPECT_THAT(disc_body, HasSubstr(R"("api_versions":{"inference":1)"));
+  EXPECT_THAT(disc_body, HasSubstr(R"("protocols":["openai","anthropic","ollama_discovery","llmp"])"));
+  EXPECT_THAT(disc_body, HasSubstr(R"("model_count":2)"));
+
+  // Read-only Ollama discovery routes.
+  const std::string root_get = Exchange("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_THAT(root_get, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(BodyOf(root_get), "llmpalooza is running");
+  const std::string root_head = Exchange("HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_THAT(root_head, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(root_head, HasSubstr("Content-Length: 21\r\n"));
+  EXPECT_TRUE(BodyOf(root_head).empty());
+
+  const std::string ver = Exchange("GET /api/version HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_THAT(ver, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(BodyOf(ver), HasSubstr(R"({"version":")"));
+
+  const std::string tags = Exchange("GET /api/tags HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_THAT(tags, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(BodyOf(tags), HasSubstr(R"("name":"alpha")"));
+  EXPECT_THAT(BodyOf(tags), HasSubstr(R"("quantization_level":"Q4_K_M")"));
+  EXPECT_THAT(BodyOf(tags), HasSubstr(R"("size":5000000000)"));
+
+  const std::string show_ok = Exchange(PostPath("/api/show", R"({"model":"alpha"})"));
+  EXPECT_THAT(show_ok, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(BodyOf(show_ok), HasSubstr(R"("capabilities":["completion","tools","thinking"])"));
+  EXPECT_THAT(BodyOf(show_ok), HasSubstr(R"("qwen3.context_length":32768)"));
+  EXPECT_THAT(BodyOf(show_ok), Not(HasSubstr("modelfile")));
+
+  const std::string show_404 = Exchange(PostPath("/api/show", R"({"model":"missing"})"));
+  EXPECT_THAT(show_404, StartsWith("HTTP/1.1 404 "));
+  EXPECT_THAT(BodyOf(show_404), HasSubstr("model 'missing' not found"));
+}
+
+// M5-04: Anthropic headers, prompt-too-long wording, and /v1/completions streaming.
+TEST_F(ServerTest, AnthropicHeadersAndCompletionsStreaming) {
+  const std::string msg_body =
+      R"({"model":"alpha","max_tokens":16,"messages":[{"role":"user","content":"hello"}]})";
+  // Invalid anthropic-version -> 400 in Anthropic error shape.
+  const std::string bad_ver =
+      Exchange(PostPath("/v1/messages", msg_body, "anthropic-version: not-a-date\r\n"));
+  EXPECT_THAT(bad_ver, StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(BodyOf(bad_ver), HasSubstr(R"("type":"error")"));
+
+  // Invalid empty token in anthropic-beta -> 400.
+  const std::string bad_beta = Exchange(PostPath(
+      "/v1/messages", msg_body, "anthropic-version: 2023-06-01\r\nanthropic-beta: a,,b\r\n"));
+  EXPECT_THAT(bad_beta, StartsWith("HTTP/1.1 400 "));
+
+  // Valid Claude Code headers + ?beta=true query succeed.
+  const std::string ok_claude = Exchange(PostPath(
+      "/v1/messages?beta=true", msg_body,
+      "anthropic-version: 2023-06-01\r\n"
+      "anthropic-beta: prompt-caching-2024-07-31, interleaved-thinking-2025-05-14\r\n"
+      "x-claude-code-request-class: auxiliary\r\n"
+      "x-claude-code-context-compacted: true\r\n"
+      "x-claude-code-session-id: sess-1\r\n"
+      "x-claude-code-agent-id: agent-1\r\n"));
+  EXPECT_THAT(ok_claude, StartsWith("HTTP/1.1 200 OK\r\n"));
+
+  // Context exhaustion on /v1/messages includes "prompt is too long".
+  Stop();
+  api::ModelInfo tight;
+  tight.name = "alpha";
+  tight.context = 100;
+  tight.render_bytes = 32;
+  backend_.custom_models = {tight};
+  Start({});
+  const std::string too_long = Exchange(PostPath(
+      "/v1/messages",
+      R"({"model":"alpha","max_tokens":16,"messages":[{"role":"user","content":")" +
+          std::string(64, 'a') + R"("}]})"));
+  EXPECT_THAT(too_long, StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(BodyOf(too_long), HasSubstr("prompt is too long"));
+
+  // POST /v1/completions with stream=true streams text_completion chunks + usage + [DONE].
+  Stop();
+  backend_.custom_models = {api::ModelInfo{.name = "alpha"}};
+  Start({});
+  const std::string cmpl_stream = Exchange(PostPath(
+      "/v1/completions",
+      R"({"model":"alpha","prompt":"hello","max_tokens":16,"stream":true,"stream_options":{"include_usage":true}})"));
+  EXPECT_THAT(cmpl_stream, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(cmpl_stream, HasSubstr("Content-Type: text/event-stream\r\n"));
+  EXPECT_THAT(cmpl_stream, HasSubstr(R"("object":"text_completion")"));
+  EXPECT_THAT(cmpl_stream, HasSubstr(R"("finish_reason":"length")"));
+  EXPECT_THAT(cmpl_stream, HasSubstr(R"("usage":)"));
+  EXPECT_THAT(cmpl_stream, HasSubstr("data: [DONE]\n\n"));
+}
+
+// M5-04 / D-050: Fill HTTP intake, parse, server queue, active execution slot,
+// and stream output buffer simultaneously, then cancel and verify clean drain.
+TEST_F(ServerTest, EveryQueueFullAtOnceDrainsCleanlyOnCancel) {
+  Stop();
+  api::ServerOptions options;
+  options.max_queued = 2;
+  options.max_connections = 8;
+  options.intake.stream_buffer = std::size_t{64} << 10U;
+  options.write_inactivity = std::chrono::milliseconds(500);
+  Start(options);
+
+  // 1. Fill the active slot and its output buffer with a slow reader.
+  const int active = Open(4096);
+  EXPECT_TRUE(llmp::runtime::http::WriteAll(active, Post(Chat("pour", R"(,"stream":true)"))));
+  WaitStarted();
+  ASSERT_TRUE(WaitFor([&] { return BackendHealth().phase == llmp::runtime::Phase::kPaused; }));
+
+  // 2. Fill the server request queue (max_queued = 2).
+  const int q1 = Open();
+  const int q2 = Open();
+  EXPECT_TRUE(llmp::runtime::http::WriteAll(q1, Post(Chat("q1"))));
+  EXPECT_TRUE(llmp::runtime::http::WriteAll(q2, Post(Chat("q2"))));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  // 3. A 3rd queued arrival hits max_queued and receives 429 immediately.
+  const std::string overflow = Exchange(Post(Chat("q3")));
+  EXPECT_THAT(overflow, StartsWith("HTTP/1.1 429 "));
+
+  // 4. Submit a large body (>= kParseOffThreadBytes) to exercise the off-thread parser too.
+  const int large_fd = Open();
+  const std::string large_body =
+      std::format(R"({{"model":"alpha","messages":[{{"role":"user","content":"{}"}}]}})",
+                  std::string(70000, 'z'));
+  EXPECT_TRUE(llmp::runtime::http::WriteAll(large_fd, Post(large_body)));
+
+  // 5. Cancel by closing all client sockets simultaneously.
+  for (const int fd : {active, q1, q2, large_fd}) {
+    (void)::close(fd);
+  }
+  ASSERT_TRUE(WaitFor([&] { return backend_.cancelled.load(); }));
+  // Server remains healthy and drains all memory charges back to zero.
+  EXPECT_THAT(Exchange(Post(Chat("recovered"))), HasSubstr("recovered"));
+  ASSERT_TRUE(WaitFor([&] { return server_->request_memory().used() == 0; }));
+}
+
+// Adversarial review regression tests for M5-04 front-door hardening.
+TEST_F(ServerTest, AdversarialFrontDoorHardening) {
+  Stop();
+  api::ModelInfo injected;
+  injected.name = "alpha";
+  injected.artifact_id = "bad\r\nX-Injected: pwned";
+  backend_.custom_models = {injected};
+  api::ServerOptions options;
+  options.api_keys = {"sk-secret-1"};
+  options.hosts.AddCorsOrigin("*");
+  Start(options);
+
+  // 1. /llmp/v1/memory/release and /llmp/v1/ignored-fields require auth when api_keys is set.
+  EXPECT_THAT(Exchange("POST /llmp/v1/memory/release HTTP/1.1\r\nHost: localhost\r\n"
+                       "Origin: https://evil.example\r\nContent-Length: 0\r\n\r\n"),
+              StartsWith("HTTP/1.1 401 "));
+  EXPECT_THAT(Exchange("GET /llmp/v1/ignored-fields HTTP/1.1\r\nHost: localhost\r\n"
+                       "Origin: https://evil.example\r\n\r\n"),
+              StartsWith("HTTP/1.1 401 "));
+
+  // 2. Duplicate Authorization, x-api-key, and Origin headers are rejected.
+  EXPECT_THAT(Exchange("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                       "Authorization: Bearer sk-secret-1\r\n"
+                       "Authorization: Bearer bogus\r\n\r\n"),
+              StartsWith("HTTP/1.1 401 "));
+  EXPECT_THAT(Exchange("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                       "x-api-key: sk-secret-1\r\n"
+                       "x-api-key: bogus\r\n\r\n"),
+              StartsWith("HTTP/1.1 401 "));
+  const std::string dup_origin =
+      Exchange("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer sk-secret-1\r\n"
+               "Origin: https://good.example\r\n"
+               "Origin: https://evil.example\r\n\r\n");
+  EXPECT_THAT(dup_origin, StartsWith("HTTP/1.1 403 "));
+  EXPECT_THAT(dup_origin, Not(HasSubstr("Access-Control-Allow-Origin")));
+
+  // 3. Malformed Origin with path does not match wildcard CORS.
+  EXPECT_THAT(Exchange("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                       "Authorization: Bearer sk-secret-1\r\n"
+                       "Origin: https://evil.example/path\r\n\r\n"),
+              StartsWith("HTTP/1.1 403 "));
+
+  // 4. llmp-artifact-id with CRLF is sanitized (never injected into response headers).
+  const std::string inf =
+      Exchange(PostPath("/v1/chat/completions", Chat("hi"), "Authorization: Bearer sk-secret-1\r\n"));
+  EXPECT_THAT(inf, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(inf, Not(HasSubstr("X-Injected:")));
+  EXPECT_THAT(inf, Not(HasSubstr("llmp-artifact-id:")));
+
+  // 5. Trailing comma / empty anthropic-beta and impossible anthropic-version dates are rejected.
+  const std::string msg_body =
+      R"({"model":"alpha","max_tokens":16,"messages":[{"role":"user","content":"hi"}]})";
+  EXPECT_THAT(Exchange(PostPath("/v1/messages", msg_body,
+                                "Authorization: Bearer sk-secret-1\r\n"
+                                "anthropic-version: 2023-13-45\r\n")),
+              StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(Exchange(PostPath("/v1/messages", msg_body,
+                                "Authorization: Bearer sk-secret-1\r\n"
+                                "anthropic-version: 2023-06-01\r\n"
+                                "anthropic-beta: prompt-caching-2024-07-31,\r\n")),
+              StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(Exchange(PostPath("/v1/messages", msg_body,
+                                "Authorization: Bearer sk-secret-1\r\n"
+                                "anthropic-version: 2023-06-01\r\n"
+                                "anthropic-beta: \r\n")),
+              StartsWith("HTTP/1.1 400 "));
+
+  // 6. /v1/completions with stream=true explicitly rejects echo, logprobs, and return_tokens_as_token_ids.
+  EXPECT_THAT(Exchange(PostPath("/v1/completions",
+                                R"({"model":"alpha","prompt":"hi","stream":true,"echo":true})",
+                                "Authorization: Bearer sk-secret-1\r\n")),
+              StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(Exchange(PostPath("/v1/completions",
+                                R"({"model":"alpha","prompt":"hi","stream":true,"logprobs":1})",
+                                "Authorization: Bearer sk-secret-1\r\n")),
+              StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(
+      Exchange(PostPath(
+          "/v1/completions",
+          R"({"model":"alpha","prompt":"hi","stream":true,"return_tokens_as_token_ids":true})",
+          "Authorization: Bearer sk-secret-1\r\n")),
+      StartsWith("HTTP/1.1 400 "));
 }

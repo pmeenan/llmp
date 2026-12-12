@@ -43,23 +43,39 @@ api::CooperativeBackend* NodeBackend::cooperative() { return this; }
 std::vector<api::ModelInfo> NodeBackend::Models() const {
   std::vector<api::ModelInfo> models;
   for (const config::ModelEntry& entry : config_.models) {
+    const std::string artifact_id =
+        entry.artifact ? *entry.artifact : (entry.composition ? *entry.composition : std::string());
     Served* m = server_.Find(entry.name);
     if (m != nullptr && m->llm()) {
       const auto& l = static_cast<Llm&>(*m);
-      models.push_back({.name = entry.name,
-                        .chat = true,
-                        .context = l.usable_context(),
-                        .render_bytes = l.render_bytes(),
-                        .image = false});
+      api::ModelInfo info;
+      info.name = entry.name;
+      info.chat = true;
+      info.context = l.usable_context();
+      info.render_bytes = l.render_bytes();
+      info.display_name = entry.name;
+      info.artifact_id = artifact_id;
+      info.architecture = l.architecture();
+      info.format = "llmp";
+      info.size_bytes = l.weight_read_bytes();
+      info.max_completion_tokens = l.usable_context();
+      info.default_parameters = l.sampling_defaults();
+      info.has_default_parameters = true;
+      info.tools = l.tool_format() != nullptr;
+      info.thinking = l.think_start().has_value();
+      if (!info.architecture.empty()) {
+        info.description = std::format("{} ({})", entry.name, info.architecture);
+      }
       // D-129: a vision LLM takes chat images (its image encoder set up with
       // it); P4: an audio encoder's takes chat audio, and transcribes when
       // its encoder states the model's instruction; a model with both
       // (AUDIO-3) takes both.
       const auto* vision = dynamic_cast<const VisionLlm*>(&l);
       const auto* audio = vision != nullptr ? vision->audio() : nullptr;
-      models.back().vision = vision != nullptr && vision->image() != nullptr;
-      models.back().audio = audio != nullptr;
-      models.back().transcription = audio != nullptr && !audio->audio_input.transcribe.empty();
+      info.vision = vision != nullptr && vision->image() != nullptr;
+      info.audio = audio != nullptr;
+      info.transcription = audio != nullptr && !audio->audio_input.transcribe.empty();
+      models.push_back(std::move(info));
       continue;
     }
     const auto* img_served = m != nullptr ? dynamic_cast<const Image*>(m) : nullptr;
@@ -69,18 +85,28 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
     const bool is_image =
         m != nullptr ? (img_served != nullptr && !is_video) : static_cast<bool>(entry.composition);
     if (m != nullptr || entry.composition) {
-      models.push_back(
-          {.name = entry.name, .chat = false, .context = 0, .render_bytes = 0, .image = is_image});
-      models.back().video = is_video;
-      models.back().decision = m != nullptr && dynamic_cast<const EngineDecision*>(m) != nullptr;
+      api::ModelInfo info;
+      info.name = entry.name;
+      info.display_name = entry.name;
+      info.artifact_id = artifact_id;
+      info.format = "llmp";
+      info.chat = false;
+      info.tools = false;
+      info.image = is_image;
+      info.video = is_video;
+      info.decision = m != nullptr && dynamic_cast<const EngineDecision*>(m) != nullptr;
       const auto* speech = m != nullptr ? dynamic_cast<const EngineSpeech*>(m) : nullptr;
-      models.back().speech = speech != nullptr && speech->serves();
+      info.speech = speech != nullptr && speech->serves();
       const auto* emb = m != nullptr ? dynamic_cast<const EmbeddingModel*>(m) : nullptr;
       if (emb != nullptr) {
-        models.back().embedding = true;
-        models.back().context = emb->max_input_tokens();
+        info.embedding = true;
+        info.context = emb->max_input_tokens();
       }
-      models.back().transcription = speech != nullptr && speech->serves_transcription();
+      info.transcription = speech != nullptr && speech->serves_transcription();
+      if (m != nullptr) {
+        info.size_bytes = m->weight_read_bytes();
+      }
+      models.push_back(std::move(info));
     }
   }
   return models;

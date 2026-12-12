@@ -161,6 +161,63 @@ void HostGuard::AddPort(std::uint16_t port) {
   }
 }
 
+namespace {
+bool IsValidHttpOrigin(std::string_view origin) {
+  const std::size_t sep = origin.find("://");
+  if (sep == std::string_view::npos) {
+    return false;
+  }
+  const std::string scheme = Lowered(origin.substr(0, sep));
+  if (scheme != "http" && scheme != "https") {
+    return false;
+  }
+  const std::string_view rest = origin.substr(sep + 3);
+  if (rest.empty() || !SplitAuthority(rest)) {
+    return false;
+  }
+  return std::ranges::all_of(rest, [](char c) {
+    const auto b = static_cast<unsigned char>(c);
+    return b > 0x20 && b < 0x7F && c != '/' && c != '?' && c != '#';
+  });
+}
+}  // namespace
+
+void HostGuard::AddCorsOrigin(std::string_view origin) {
+  if (origin == "*") {
+    cors_wildcard_configured_ = true;
+    return;
+  }
+  if (!IsValidHttpOrigin(origin)) {
+    return;
+  }
+  const std::size_t sep = origin.find("://");
+  std::string normalized = Lowered(origin.substr(0, sep)) + "://" + Lowered(origin.substr(sep + 3));
+  if (std::ranges::find(cors_origins_, normalized) == cors_origins_.end()) {
+    cors_origins_.push_back(std::move(normalized));
+  }
+}
+
+bool HostGuard::MatchesConfiguredCorsOrigin(std::string_view origin) const {
+  if (!IsValidHttpOrigin(origin)) {
+    return false;
+  }
+  if (cors_wildcard_configured_ && allow_wildcard_origin_) {
+    return true;
+  }
+  const std::string normalized = Lowered(origin);
+  return std::ranges::find(cors_origins_, normalized) != cors_origins_.end();
+}
+
+std::optional<std::string> HostGuard::CorsAllowOrigin(std::string_view origin) const {
+  if (cors_wildcard_configured_ && allow_wildcard_origin_ && IsValidHttpOrigin(origin)) {
+    return std::string("*");
+  }
+  if (AllowsOrigin(origin)) {
+    return std::string(origin);
+  }
+  return std::nullopt;
+}
+
 bool HostGuard::AllowsHost(std::string_view host) const {
   if (IsLoopbackHost(host)) {
     return true;
@@ -183,6 +240,9 @@ bool HostGuard::AllowsHost(std::string_view host) const {
 }
 
 bool HostGuard::AllowsOrigin(std::string_view origin) const {
+  if (MatchesConfiguredCorsOrigin(origin)) {
+    return true;
+  }
   std::uint16_t default_port = 0;
   std::string_view rest;
   const std::size_t separator = origin.find("://");

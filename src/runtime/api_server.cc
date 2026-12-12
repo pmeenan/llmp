@@ -214,8 +214,12 @@ std::expected<std::vector<std::uint16_t>, std::string> Server::Listen() {
   if (options_.bind.empty()) {
     return std::unexpected("there is nothing to listen on");
   }
+  bool loopback_only = true;
   std::vector<std::uint16_t> ports;
   for (const config::ClientEndpoint& endpoint : options_.bind) {
+    if (endpoint.address != "127.0.0.1" && endpoint.address != "::1") {
+      loopback_only = false;
+    }
     auto listener = http::Listen(endpoint);
     if (!listener) {
       listeners_.clear();
@@ -225,6 +229,7 @@ std::expected<std::vector<std::uint16_t>, std::string> Server::Listen() {
     ports.push_back(listener->port);
     options_.hosts.AddPort(listener->port);
   }
+  options_.hosts.SetAllowWildcardOrigin(loopback_only && !options_.api_keys.empty());
   return ports;
 }
 

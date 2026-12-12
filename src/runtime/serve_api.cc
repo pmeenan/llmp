@@ -12,6 +12,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -294,6 +295,52 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       options.request_inactivity = std::chrono::seconds(client.request_inactivity_seconds);
       options.write_inactivity = seconds(client.write_inactivity_seconds);
       options.model_turn = std::chrono::seconds(client.model_turn_seconds);
+      options.api_keys = client.api_keys;
+      if (started && client.api_key_file) {
+        std::ifstream kf(*client.api_key_file);
+        if (!kf) {
+          started = std::unexpected(
+              std::format("could not open [client] api_key_file {}", client.api_key_file->string()));
+        } else {
+          std::size_t loaded = 0;
+          std::string line;
+          while (std::getline(kf, line)) {
+            while (!line.empty() &&
+                   (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+              line.pop_back();
+            }
+            std::size_t start = 0;
+            while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) {
+              ++start;
+            }
+            const std::string_view trimmed = std::string_view(line).substr(start);
+            if (!trimmed.empty() && trimmed.front() != '#') {
+              if (trimmed.size() > config::kMaxApiKeyBytes || base::Printable(trimmed) != trimmed) {
+                started = std::unexpected(std::format(
+                    "[client] api_key_file {} contains an invalid key",
+                    client.api_key_file->string()));
+                break;
+              }
+              if (options.api_keys.size() >= config::kMaxApiKeys) {
+                started = std::unexpected(std::format(
+                    "[client] api_key_file {} exceeds maximum of {} API keys",
+                    client.api_key_file->string(), config::kMaxApiKeys));
+                break;
+              }
+              options.api_keys.emplace_back(trimmed);
+              ++loaded;
+            }
+          }
+          if (started && loaded == 0) {
+            started = std::unexpected(
+                std::format("[client] api_key_file {} contains no API keys",
+                            client.api_key_file->string()));
+          }
+        }
+      }
+      for (const std::string& origin : client.cors_allowed_origins) {
+        options.hosts.AddCorsOrigin(origin);
+      }
       options.video_job_retention = std::chrono::hours(config.memory.retention_hours);
       if (config.memory.spill_budget_gib > 0 && !config.storage.spill.empty()) {
         options.video_job_spill_dir = config.storage.spill / "videos";

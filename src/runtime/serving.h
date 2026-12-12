@@ -1048,6 +1048,7 @@ class Llm : public Served {
   // empty when unknown: a kept record binds to it, since the configured ID
   // stays the same when a re-import replaces the content.
   const std::string& artifact_content() const { return artifact_content_; }
+  const std::string& architecture() const { return architecture_; }
   // The runner's execution seal, when its source supplies one. Snapshot
   // capture and restore compare it before any native effects.
   std::expected<std::optional<base::Sha256Digest>, std::string> ExecutionIdentity() const;

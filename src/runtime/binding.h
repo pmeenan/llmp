@@ -52,12 +52,26 @@ class HostGuard {
   void AddName(std::string_view name);
   void AddAddress(bool ipv6, const std::array<std::uint8_t, 16>& bytes);
   void AddPort(std::uint16_t port);
+  // Explicit CORS allowed origin ("http(s)://host[:port]" or "*").
+  // Wildcard "*" is honored only when SetAllowWildcardOrigin(true) is set
+  // (loopback-only binding with API-key auth configured, D-045).
+  void AddCorsOrigin(std::string_view origin);
+  void SetAllowWildcardOrigin(bool allow) { allow_wildcard_origin_ = allow; }
 
   // "name", "name:port", "1.2.3.4:port", "[::1]:port".
   bool AllowsHost(std::string_view host) const;
   // "http://host[:port]" or "https://..." naming an allowed host and one of
-  // the listening ports (80 and 443 when none is written).
+  // the listening ports (80 and 443 when none is written), or an explicitly
+  // configured CORS origin.
   bool AllowsOrigin(std::string_view origin) const;
+  // Returns the Access-Control-Allow-Origin header value to emit for `origin`
+  // if it is permitted by configured CORS origins or same-host listening ports;
+  // std::nullopt if refused.
+  std::optional<std::string> CorsAllowOrigin(std::string_view origin) const;
+  // True if `origin` is permitted specifically by configured CORS origins
+  // (including gated wildcard), which may legitimately carry cross-site
+  // Sec-Fetch-Site headers.
+  bool MatchesConfiguredCorsOrigin(std::string_view origin) const;
 
   const std::vector<std::string>& names() const { return names_; }
 
@@ -69,6 +83,9 @@ class HostGuard {
   std::vector<std::string> names_;
   std::vector<Address> addresses_;
   std::vector<std::uint16_t> ports_;
+  std::vector<std::string> cors_origins_;
+  bool cors_wildcard_configured_ = false;
+  bool allow_wildcard_origin_ = false;
 };
 
 // What the service listens on, and what to say about it at startup.

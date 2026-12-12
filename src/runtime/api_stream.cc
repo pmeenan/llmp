@@ -68,14 +68,10 @@ bool Server::Stream::Admit(const Admission& admission) {
       if (pending_.route == Route::kMessages) {
         channel_.PutStart(usage_);
       } else {
-        // Open the SSE response on admission so keepalives, disconnect
-        // detection, and late SSE errors work during long prefills, while
-        // deferring the first OpenAI `data:` role chunk until the first
-        // generated token, tool call, or finish so TTFR reflects real prefill.
-        if (!channel_.head_sent) {
-          channel_.PutHead(200, "text/event-stream", std::nullopt);
-          channel_.PutKeepalive();
-        }
+        // Send SSE headers and the initial protocol start event (role delta
+        // chunk for Chat Completions) immediately on admission (D-045,
+        // client-api-baseline.md).
+        channel_.PutStart();
       }
       Dirty();
     }

@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -35,7 +36,10 @@
 #include <utility>
 #include <vector>
 
+#include "base/build_info.h"
+#include "base/json.h"
 #include "base/report.h"
+#include "base/sha256.h"
 #include "base/surface_versions.h"
 #include "base/work_pulse.h"
 #include "platform/crash_policy.h"
@@ -65,6 +69,180 @@ using server_detail::Refusal;
 using server_detail::Release;
 using server_detail::RequestId;
 using server_detail::Unresponsive;
+
+namespace {
+
+std::string_view TrimOws(std::string_view sv) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+  return sv;
+}
+
+bool ConstantTimeDigestEqual(const base::Sha256Digest& a, const base::Sha256Digest& b) {
+  std::uint8_t diff = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    diff |= static_cast<std::uint8_t>(a[i] ^ b[i]);
+  }
+  return diff == 0;
+}
+
+bool ConstantTimeKeyValid(std::string_view candidate, std::span<const std::string> api_keys) {
+  if (candidate.empty()) return false;
+  const base::Sha256Digest cand_digest = base::Sha256().Update(candidate).Finish();
+  bool matched = false;
+  for (const std::string& key : api_keys) {
+    const base::Sha256Digest key_digest = base::Sha256().Update(key).Finish();
+    if (ConstantTimeDigestEqual(cand_digest, key_digest)) {
+      matched = true;
+    }
+  }
+  return matched;
+}
+
+std::optional<std::string_view> ExtractBearerToken(const http::Request& request) {
+  const std::string* auth = request.Find("authorization");
+  if (auth == nullptr) return std::nullopt;
+  std::string_view sv = TrimOws(*auth);
+  if (sv.size() <= 7) return std::string_view{};
+  if (!std::ranges::equal(sv.substr(0, 7), std::string_view("bearer "), [](char a, char b) {
+        return std::tolower(static_cast<unsigned char>(a)) == b;
+      })) {
+    return std::string_view{};
+  }
+  return TrimOws(sv.substr(7));
+}
+
+std::optional<std::string_view> ExtractXApiKey(const http::Request& request) {
+  const std::string* key = request.Find("x-api-key");
+  if (key == nullptr) return std::nullopt;
+  return TrimOws(*key);
+}
+
+std::size_t CountHeader(const http::Request& request, std::string_view lowercase) {
+  std::size_t count = 0;
+  for (const http::Header& h : request.headers) {
+    if (h.name == lowercase) ++count;
+  }
+  return count;
+}
+
+// Validates inference API-key credentials when configured (D-045).
+// Constant-time comparison; never logs or echoes credentials.
+std::optional<Error> ValidateInferenceAuth(const http::Request& request,
+                                           std::span<const std::string> api_keys) {
+  if (api_keys.empty()) return std::nullopt;
+  const auto unauthorized = [](std::string msg) {
+    return Error{.status = 401,
+                 .type = "authentication_error",
+                 .message = std::move(msg),
+                 .param = {},
+                 .code = "invalid_api_key"};
+  };
+  if (CountHeader(request, "authorization") > 1 || CountHeader(request, "x-api-key") > 1) {
+    return unauthorized("duplicate authentication headers are not allowed");
+  }
+  const auto bearer = ExtractBearerToken(request);
+  const auto x_key = ExtractXApiKey(request);
+  if (!bearer && !x_key) {
+    return unauthorized("missing API key");
+  }
+  if (bearer && x_key) {
+    const bool bearer_ok = ConstantTimeKeyValid(*bearer, api_keys);
+    const bool x_key_ok = ConstantTimeKeyValid(*x_key, api_keys);
+    const base::Sha256Digest b_dig = base::Sha256().Update(*bearer).Finish();
+    const base::Sha256Digest x_dig = base::Sha256().Update(*x_key).Finish();
+    if (!bearer_ok || !x_key_ok || !ConstantTimeDigestEqual(b_dig, x_dig)) {
+      return unauthorized("invalid or mismatched API credentials");
+    }
+    return std::nullopt;
+  }
+  const std::string_view presented = bearer ? *bearer : *x_key;
+  if (!ConstantTimeKeyValid(presented, api_keys)) {
+    return unauthorized("invalid API key");
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string_view> QueryParam(std::string_view target, std::string_view key) {
+  const std::size_t q = target.find('?');
+  if (q == std::string_view::npos) return std::nullopt;
+  std::string_view query = target.substr(q + 1);
+  while (!query.empty()) {
+    const std::size_t amp = query.find('&');
+    const std::string_view pair = amp == std::string_view::npos ? query : query.substr(0, amp);
+    const std::size_t eq = pair.find('=');
+    if (eq != std::string_view::npos && pair.substr(0, eq) == key) {
+      return pair.substr(eq + 1);
+    }
+    if (amp == std::string_view::npos) break;
+    query.remove_prefix(amp + 1);
+  }
+  return std::nullopt;
+}
+
+bool IsValidAnthropicVersion(std::string_view v) {
+  // Standard Anthropic date version: YYYY-MM-DD (e.g. 2023-06-01).
+  if (v.size() != 10) return false;
+  for (std::size_t i = 0; i < 10; ++i) {
+    if (i == 4 || i == 7) {
+      if (v[i] != '-') return false;
+    } else if (v[i] < '0' || v[i] > '9') {
+      return false;
+    }
+  }
+  const int month = (v[5] - '0') * 10 + (v[6] - '0');
+  const int day = (v[8] - '0') * 10 + (v[9] - '0');
+  return month >= 1 && month <= 12 && day >= 1 && day <= 31;
+}
+
+inline constexpr std::size_t kMaxAnthropicBetaBytes = 1024;
+inline constexpr std::size_t kMaxAnthropicBetaTokens = 32;
+
+std::expected<std::vector<std::string>, Error> ParseAnthropicBetaHeaders(
+    const http::Request& request) {
+  std::vector<std::string> betas;
+  std::size_t total_bytes = 0;
+  for (const http::Header& h : request.headers) {
+    if (h.name != "anthropic-beta") continue;
+    total_bytes += h.value.size();
+    if (total_bytes > kMaxAnthropicBetaBytes) {
+      return std::unexpected(
+          Refusal(400, "anthropic-beta header exceeds maximum length", "invalid_header"));
+    }
+    std::string_view rest = h.value;
+    for (;;) {
+      const std::size_t comma = rest.find(',');
+      const std::string_view tok =
+          TrimOws(comma == std::string_view::npos ? rest : rest.substr(0, comma));
+      if (tok.empty()) {
+        return std::unexpected(
+            Refusal(400, "anthropic-beta header contains an empty beta value", "invalid_header"));
+      }
+      if (betas.size() >= kMaxAnthropicBetaTokens) {
+        return std::unexpected(
+            Refusal(400, "anthropic-beta header exceeds maximum token count", "invalid_header"));
+      }
+      betas.emplace_back(tok);
+      if (comma == std::string_view::npos) break;
+      rest.remove_prefix(comma + 1);
+    }
+  }
+  return betas;
+}
+
+std::string LowercaseMediaType(const std::string* type) {
+  std::string media;
+  if (type != nullptr) {
+    for (const char ch : std::string_view(*type).substr(0, type->find(';'))) {
+      if (ch != ' ' && ch != '\t') {
+        media += ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch;
+      }
+    }
+  }
+  return media;
+}
+
+}  // namespace
 void Server::Watch(Connection& c) {
   if (c.dead) {
     return;
@@ -232,6 +410,13 @@ void Server::Refuse(Connection& c, const Error& error, std::vector<std::string> 
     channel->connection = c.id;
     if (c.request.path == "/v1/messages" || c.request.path == "/v1/messages/count_tokens") {
       channel->encoder = StreamEncoder(StreamRoute::kMessages);
+    }
+    if (CountHeader(c.request, "origin") == 1) {
+      if (const std::string* origin = c.request.Find("origin")) {
+        if (auto allowed = options_.hosts.CorsAllowOrigin(*origin)) {
+          channel->cors_origin = std::move(*allowed);
+        }
+      }
     }
     channel->http10 = c.request.http10;
     channel->idle_timeout = std::chrono::duration_cast<std::chrono::seconds>(options_.idle_timeout);
@@ -518,15 +703,43 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
   if (host == nullptr || !options_.hosts.AllowsHost(*host)) {
     return refuse(Refusal(403, "the Host header must name this node as the chat route listens"));
   }
+  const std::size_t origin_count = CountHeader(request, "origin");
+  if (origin_count > 1) {
+    return refuse(Refusal(403, "requests with duplicate Origin headers are refused on this route"));
+  }
   const std::string* origin = request.Find("origin");
   const std::string* site = request.Find("sec-fetch-site");
+  const bool explicit_cors =
+      origin != nullptr && options_.hosts.MatchesConfiguredCorsOrigin(*origin);
   if ((origin != nullptr && !options_.hosts.AllowsOrigin(*origin)) ||
-      (site != nullptr && *site != "none" && *site != "same-origin")) {
+      (!explicit_cors && site != nullptr && *site != "none" && *site != "same-origin")) {
     return refuse(Refusal(403, "requests from other sites' web pages are refused on this route"));
   }
   const auto method_not_allowed = [&](std::string_view allow) {
     return refuse(Refusal(405, std::format("use {}", allow)), {std::format("Allow: {}", allow)});
   };
+  // CORS preflight (D-045): browsers send OPTIONS without credentials.
+  if (request.method == "OPTIONS") {
+    return std::nullopt;
+  }
+  // Unauthenticated liveness & discovery routes (D-041, D-045, D-144).
+  if (request.path == "/") {
+    if (request.method != "GET" && request.method != "HEAD") {
+      return method_not_allowed("GET, HEAD");
+    }
+    return std::nullopt;
+  }
+  if (request.path == "/api/version" || request.path == "/llmp/v1/discovery") {
+    if (request.method != "GET") {
+      return method_not_allowed("GET");
+    }
+    return std::nullopt;
+  }
+  // Inference API-key auth (D-045, D-014): optional by default; enforced when
+  // configured on all inference, catalog, and local control routes.
+  if (auto auth_err = ValidateInferenceAuth(request, options_.api_keys)) {
+    return refuse(std::move(*auth_err), {"WWW-Authenticate: Bearer"});
+  }
   if (request.path == "/llmp/v1/memory/release") {
     if (!c.peer_loopback) {
       return refuse(Refusal(403, "/llmp/v1/memory/release is restricted to loopback"));
@@ -536,10 +749,25 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     }
     return std::nullopt;
   }
-  if ((request.path == "/llmp/v1/ignored-fields" && c.peer_loopback) ||
-      request.path == "/v1/models" || request.path.starts_with("/v1/models/")) {
+  if (request.path == "/llmp/v1/ignored-fields" && c.peer_loopback) {
     if (request.method != "GET") {
       return method_not_allowed("GET");
+    }
+    return std::nullopt;
+  }
+  if (request.path == "/v1/models" || request.path.starts_with("/v1/models/") ||
+      request.path == "/api/tags") {
+    if (request.method != "GET") {
+      return method_not_allowed("GET");
+    }
+    return std::nullopt;
+  }
+  if (request.path == "/api/show") {
+    if (request.method != "POST") {
+      return method_not_allowed("POST");
+    }
+    if (LowercaseMediaType(request.Find("content-type")) != kJson) {
+      return refuse(Refusal(415, "the body must be Content-Type: application/json"));
     }
     return std::nullopt;
   }
@@ -583,9 +811,20 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     return std::nullopt;
   }
   if (request.path == "/v1/messages" || request.path == "/v1/messages/count_tokens") {
-    if (const std::string* version = request.Find("anthropic-version");
-        version != nullptr && version->empty()) {
-      return refuse(Refusal(400, "anthropic-version header must not be empty"));
+    if (const std::string* version = request.Find("anthropic-version")) {
+      const std::string_view v = TrimOws(*version);
+      if (v.empty()) {
+        return refuse(Refusal(400, "anthropic-version header must not be empty"));
+      }
+      if (!IsValidAnthropicVersion(v)) {
+        return refuse(Refusal(400, "anthropic-version header must be a valid YYYY-MM-DD version",
+                              "invalid_header"));
+      }
+    }
+    if (request.Find("anthropic-beta") != nullptr) {
+      if (auto parsed_betas = ParseAnthropicBetaHeaders(request); !parsed_betas) {
+        return refuse(parsed_betas.error());
+      }
     }
   }
   if (request.path != "/v1/chat/completions" && request.path != "/v1/completions" &&
@@ -639,6 +878,16 @@ void Server::OnRequest(Connection& c, http::Request request) {
   channel->http10 = request.http10;
   channel->idle_timeout = std::chrono::duration_cast<std::chrono::seconds>(options_.idle_timeout);
   channel->keep_alive = request.KeepAlive() && !c.close_after;
+  if (request.path == "/v1/messages" || request.path == "/v1/messages/count_tokens") {
+    channel->encoder = StreamEncoder(StreamRoute::kMessages);
+  }
+  if (CountHeader(request, "origin") == 1) {
+    if (const std::string* origin = request.Find("origin")) {
+      if (auto allowed = options_.hosts.CorsAllowOrigin(*origin)) {
+        channel->cors_origin = std::move(*allowed);
+      }
+    }
+  }
   c.channel = channel;
   c.state = Connection::State::kBusy;
 
@@ -646,6 +895,22 @@ void Server::OnRequest(Connection& c, http::Request request) {
   // others were screened before their bodies were read).
   if (std::optional<HeadRefusal> refused = Screen(c, request)) {
     Refuse(c, refused->error, std::move(refused->extra));
+    return;
+  }
+  if (request.method == "OPTIONS") {
+    {
+      const std::scoped_lock lock(mutex_);
+      channel->PutHead(
+          204, {}, std::size_t{0},
+          {"Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS",
+           "Access-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, "
+           "Anthropic-Version, Anthropic-Beta, X-Claude-Code-Session-Id, "
+           "X-Claude-Code-Agent-Id, X-Claude-Code-Request-Class, "
+           "X-Claude-Code-Context-Compacted",
+           "Access-Control-Max-Age: 600"});
+      channel->PutEnd();
+    }
+    Flush(c);
     return;
   }
   const auto answer = [&](const std::string& body) {
@@ -657,6 +922,79 @@ void Server::OnRequest(Connection& c, http::Request request) {
     }
     Flush(c);
   };
+  if (request.path == "/") {
+    constexpr std::string_view kRunning = "llmpalooza is running";
+    {
+      const std::scoped_lock lock(mutex_);
+      channel->PutHead(200, "text/plain; charset=utf-8", kRunning.size());
+      if (request.method != "HEAD") {
+        channel->PutBody(kRunning);
+      }
+      channel->PutEnd();
+    }
+    Flush(c);
+    return;
+  }
+  if (request.path == "/api/version") {
+    answer(OllamaVersionJson(base::GetBuildInfo().version));
+    return;
+  }
+  if (request.path == "/api/tags") {
+    answer(OllamaTagsJson(models_, created_));
+    return;
+  }
+  if (request.path == "/api/show") {
+    auto doc = base::json::Parse(request.body, {.max_depth = kMaxJsonDepth});
+    if (!doc || !doc->root().is_object()) {
+      Refuse(c, Refusal(400, "request body must be a JSON object"));
+      return;
+    }
+    std::string_view name;
+    if (auto m = doc->root().find("model"); m && m->is_string() && !m->string().empty()) {
+      name = m->string();
+    } else if (auto n = doc->root().find("name"); n && n->is_string() && !n->string().empty()) {
+      name = n->string();
+    } else {
+      Refuse(c, Refusal(400, "model is required"));
+      return;
+    }
+    const auto it = std::ranges::find(models_, name, &ModelInfo::name);
+    if (it == models_.end()) {
+      const std::string err_body = OllamaErrorJson(std::format("model '{}' not found", name));
+      {
+        const std::scoped_lock lock(mutex_);
+        channel->PutHead(404, kJson, err_body.size());
+        channel->PutBody(err_body);
+        channel->PutEnd();
+      }
+      Flush(c);
+      return;
+    }
+    answer(OllamaShowJson(*it));
+    return;
+  }
+  if (request.path == "/llmp/v1/discovery") {
+    DiscoveryInfo info;
+    info.product_version = base::GetBuildInfo().version;
+    info.inference_version = surface::kInferenceVersion;
+    info.reasoning_signature_version = surface::kReasoningSignatureVersion;
+    info.auth_required = !options_.api_keys.empty();
+    info.max_body_bytes = options_.intake.max_body;
+    info.max_header_bytes = kMaxHeaderBytes;
+    info.max_connections = options_.max_connections;
+    info.max_queued = options_.max_queued;
+    info.request_inactivity_seconds = static_cast<std::uint32_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(options_.request_inactivity).count());
+    if (options_.write_inactivity) {
+      info.write_inactivity_seconds = static_cast<std::uint32_t>(
+          std::chrono::duration_cast<std::chrono::seconds>(*options_.write_inactivity).count());
+    }
+    info.idle_timeout_seconds = static_cast<std::uint32_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(options_.idle_timeout).count());
+    info.keepalive_ms = static_cast<std::uint32_t>(options_.keepalive.count());
+    answer(DiscoveryJson(info, models_));
+    return;
+  }
   if (request.path == "/llmp/v1/memory/release") {
     // Answered by the driver where the running work or turn ends, not
     // refused at once while requests run (ProcessPendingRelease).
@@ -696,7 +1034,19 @@ void Server::OnRequest(Connection& c, http::Request request) {
     }
   }
   if (request.path == "/v1/models") {
-    answer(anthropic_client ? AnthropicModelsJson(models_, created_)
+    std::optional<std::size_t> limit;
+    if (auto lim_str = QueryParam(request.target, "limit")) {
+      std::size_t val = 0;
+      const auto [ptr, ec] =
+          std::from_chars(lim_str->data(), lim_str->data() + lim_str->size(), val);
+      if (ec != std::errc{} || ptr != lim_str->data() + lim_str->size() || val == 0 ||
+          val > 1000) {
+        Refuse(c, Refusal(400, "limit must be an integer between 1 and 1000", "invalid_param"));
+        return;
+      }
+      limit = val;
+    }
+    answer(anthropic_client ? AnthropicModelsJson(models_, created_, limit)
                             : ModelsJson(models_, created_));
     return;
   }
@@ -815,6 +1165,30 @@ void Server::OnRequest(Connection& c, http::Request request) {
       }
     }
     if (!api_key.empty()) parse->principal_scope = PrincipalScopeForApiKey(api_key);
+  }
+  if (const std::string* req_class = request.Find("x-claude-code-request-class")) {
+    const std::string_view cls = TrimOws(*req_class);
+    if (cls == "auxiliary") {
+      parse->background_priority = true;
+    }
+  }
+  if (const std::string* compacted = request.Find("x-claude-code-context-compacted")) {
+    const std::string_view val = TrimOws(*compacted);
+    if (!val.empty() && val != "0" && val != "false") {
+      parse->context_compacted = true;
+      Log(std::format("request {} received x-claude-code-context-compacted hint", channel->id));
+    }
+  }
+  if (const std::string* sid = request.Find("x-claude-code-session-id")) {
+    parse->claude_session_id = std::string(TrimOws(*sid).substr(0, 128));
+  }
+  if (const std::string* aid = request.Find("x-claude-code-agent-id")) {
+    parse->claude_agent_id = std::string(TrimOws(*aid).substr(0, 128));
+  }
+  if (request.Find("anthropic-beta") != nullptr) {
+    if (auto betas = ParseAnthropicBetaHeaders(request)) {
+      parse->anthropic_betas = std::move(*betas);
+    }
   }
   parse->body = std::move(request.body);
   parse->body_charge = std::move(body_charge);
@@ -1295,17 +1669,23 @@ void Server::OnParsed(Connection& c, Parse& parse) {
       if (systemone) return "state";
       return literal ? "prompt" : "messages";
     }();
-    Error error = Refusal(
-        400,
-        std::format("This model's maximum context length is {} tokens. However, your {} resulted "
-                    "in more than {} tokens. Please reduce the length of the {}.",
-                    model->context, subject, model->context, subject),
-        "context_length_exceeded");
+    const std::string msg =
+        (parse.route == Route::kMessages || parse.route == Route::kCountTokens)
+            ? std::format("prompt is too long: this model's maximum context length is {} tokens; "
+                          "reduce the length of the {}.",
+                          model->context, subject)
+            : std::format("This model's maximum context length is {} tokens. However, your {} "
+                          "resulted in more than {} tokens. Please reduce the length of the {}.",
+                          model->context, subject, model->context, subject);
+    Error error = Refusal(400, msg, "context_length_exceeded");
     error.param = std::string(subject);
     Refuse(c, error);
     return;
   }
   channel->model = parsed->model;
+  if (model != models_.end() && !model->artifact_id.empty()) {
+    channel->artifact_id = model->artifact_id;
+  }
   channel->stream = desc.allows_stream ? parsed->stream : false;
   channel->queued_at = Clock::now();
   bool stopping = false;

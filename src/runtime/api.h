@@ -216,6 +216,15 @@ struct ChatRequest {
   // Keyed HMAC-SHA256 principal scope derived from the HTTP request's bearer
   // token or x-api-key header (empty in local/unauthenticated mode, D-019).
   std::string principal_scope;
+  // Advisory client priority (D-042, D-045): false = interactive (default),
+  // true = background (e.g., x-claude-code-request-class: auxiliary).
+  bool background_priority = false;
+  // Advisory Claude Code gateway hint headers (D-045; M6 continuation release).
+  bool context_compacted = false;
+  std::string claude_session_id;
+  std::string claude_agent_id;
+  // Parsed anthropic-beta header tokens (bounded, D-045).
+  std::vector<std::string> anthropic_betas;
 };
 
 // Literal /v1/completions, with one text prompt or one exact token-ID
@@ -653,6 +662,15 @@ struct AudioTranscriptionRequest {
   // Keyed HMAC-SHA256 principal scope derived from the HTTP request's bearer
   // token or x-api-key header (empty in local/unauthenticated mode, D-019).
   std::string principal_scope;
+  // Advisory client priority (D-042, D-045): false = interactive (default),
+  // true = background (e.g., x-claude-code-request-class: auxiliary).
+  bool background_priority = false;
+  // Advisory Claude Code gateway hint headers (D-045; M6 continuation release).
+  bool context_compacted = false;
+  std::string claude_session_id;
+  std::string claude_agent_id;
+  // Parsed anthropic-beta header tokens (bounded, D-045).
+  std::vector<std::string> anthropic_betas;
 };
 
 struct AudioTranscriptionResult {
@@ -872,7 +890,7 @@ std::string ImageChunkJson(std::string_view id, std::int64_t created, std::strin
 std::string UsageChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                            const Usage& usage);
 
-// A model on the route's list (GET /v1/models).
+// A model on the route's list (GET /v1/models, GET /api/tags, POST /api/show).
 struct ModelInfo {
   std::string name;
   bool chat = true;  // false: a pipeline that is not a chat model
@@ -886,7 +904,19 @@ struct ModelInfo {
   // includers.
   std::string display_name = {};
   std::string description = {};
+  std::string artifact_id = {};      // immutable 64-hex artifact/composition ID (D-045/D-062)
+  std::string architecture = {};     // e.g. "qwen3", "llama"
+  std::string tokenizer = {};        // e.g. "BPE", "SentencePiece"
+  std::string instruct_type = {};    // chat template family if known
+  std::string hugging_face_id = {};  // upstream HF repo ID when known (D-046)
+  std::string format = {};           // artifact container/format (e.g. "llmp", "gguf")
+  std::string parameter_size = {};   // e.g. "8B" when known
+  std::string quantization = {};     // e.g. "Q4_K_M", "BF16" when known
   // NOLINTEND(readability-redundant-member-init)
+  std::uint64_t size_bytes = 0;             // artifact weight size in bytes (0: unknown)
+  std::uint32_t max_completion_tokens = 0;  // 0: defaults to context for chat models
+  SamplingDefaults default_parameters = {};
+  bool has_default_parameters = false;
   bool image = false;          // true: an image generation pipeline
   bool audio = false;          // true: a chat model that takes audio (P4)
   bool speech = false;         // true: a speech synthesis pipeline
@@ -901,7 +931,34 @@ struct ModelInfo {
 std::string ModelJson(const ModelInfo& model, std::int64_t created);
 std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t created);
 std::string AnthropicModelJson(const ModelInfo& model, std::int64_t created);
-std::string AnthropicModelsJson(const std::vector<ModelInfo>& models, std::int64_t created);
+std::string AnthropicModelsJson(const std::vector<ModelInfo>& models, std::int64_t created,
+                                std::optional<std::size_t> limit = std::nullopt);
+// Read-only Ollama discovery payloads (D-144, D-041/D-045).
+std::string OllamaVersionJson(std::string_view version);
+std::string OllamaTagsJson(const std::vector<ModelInfo>& models, std::int64_t created);
+std::string OllamaShowJson(const ModelInfo& model);
+std::string OllamaErrorJson(std::string_view message);
+// Native D-041 machine-readable discovery document.
+struct DiscoveryInfo {
+  std::string_view product_version;
+  std::uint32_t inference_version = 0;
+  std::uint32_t reasoning_signature_version = 0;
+  bool auth_required = false;
+  std::uint64_t max_body_bytes = 0;
+  std::size_t max_header_bytes = 0;
+  std::size_t max_connections = 0;
+  std::optional<std::size_t> max_queued;
+  std::uint32_t request_inactivity_seconds = 0;
+  std::optional<std::uint32_t> write_inactivity_seconds;
+  std::uint32_t idle_timeout_seconds = 0;
+  std::uint32_t keepalive_ms = 0;
+};
+std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo>& models);
+// Streamed literal /v1/completions chunk and usage chunk (text_completion).
+std::string CompletionChunkJson(std::string_view id, std::int64_t created, std::string_view model,
+                                std::string_view text, std::optional<Finish> finish = std::nullopt);
+std::string CompletionUsageChunkJson(std::string_view id, std::int64_t created,
+                                     std::string_view model, const Usage& usage);
 std::string FormatSdModelsJson(std::span<const ModelInfo> models);
 std::string FormatSdOptionsJson(std::string_view current_checkpoint);
 std::expected<std::optional<std::string>, Error> ParseSdOptionsRequest(

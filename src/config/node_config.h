@@ -247,8 +247,18 @@ struct ModelEntry {
 //   idle_seconds     a kept-alive connection idle between requests: 60
 //   request_inactivity_seconds  a request's head or body with no byte
 //                    arriving for this long gets a 408: default 60
-//   write_inactivity_seconds  set, a client that takes no output for this
-//                    long is dropped; absent, it gets backpressure only
+//   write_inactivity_seconds  a client that takes no output for this long is
+//                    dropped so stalled clients cannot hold an execution
+//                    slot forever (D-050): default 60; 0 disables (backpressure
+//                    only)
+//   api_keys         optional array of inference API keys (D-045, D-014);
+//                    empty by default (anonymous access). Never logged.
+//   api_key_file     optional absolute path to a file of newline-separated
+//                    inference API keys (blank lines and '#' comments ignored).
+//   cors_allowed_origins  optional array of allowed cross-origin browser
+//                    origins ("http(s)://host[:port]" or "*"); wildcard "*"
+//                    is allowed only on a loopback-only binding with API-key
+//                    auth configured (D-045).
 //   hang_seconds     no progress of any kind (a unit's end, a lane's
 //                    completion: a fence, a read or write, a VMM
 //                    operation) while work is under way for this long,
@@ -277,7 +287,13 @@ inline constexpr std::uint16_t kDefaultClientPort = 8114;
 inline constexpr std::uint32_t kDefaultStallSeconds = 120;
 inline constexpr std::uint32_t kDefaultIdleSeconds = 60;
 inline constexpr std::uint32_t kDefaultRequestInactivitySeconds = 60;
+inline constexpr std::uint32_t kDefaultWriteInactivitySeconds = 60;
+inline constexpr std::uint32_t kDefaultMaxQueued = 256;
 inline constexpr std::uint32_t kDefaultStarvationBoundSeconds = 60;
+inline constexpr std::size_t kMaxApiKeys = 64;
+inline constexpr std::size_t kMaxApiKeyBytes = 1024;
+inline constexpr std::size_t kMaxCorsOrigins = 64;
+inline constexpr std::size_t kMaxCorsOriginBytes = 256;
 // A confirmed hang's least time: under it, a slow but healthy unit (a swap
 // from a slow disk) could pass for one.
 inline constexpr std::uint32_t kMinHangSeconds = 60;
@@ -309,7 +325,7 @@ struct ClientConfig {
                                  {.kind = BindEntry::Kind::kTailscale, .endpoint = {}}};
   std::uint16_t port = kDefaultClientPort;
   std::optional<std::uint32_t> max_connections;
-  std::optional<std::uint32_t> max_queued;
+  std::optional<std::uint32_t> max_queued = kDefaultMaxQueued;
   std::optional<std::uint32_t> queue_wait_seconds;
   std::uint32_t stall_seconds = kDefaultStallSeconds;
   StallAction stall_action = StallAction::kReport;
@@ -318,7 +334,7 @@ struct ClientConfig {
   std::optional<std::uint32_t> deadline_cap_seconds;
   std::uint32_t idle_seconds = kDefaultIdleSeconds;
   std::uint32_t request_inactivity_seconds = kDefaultRequestInactivitySeconds;
-  std::optional<std::uint32_t> write_inactivity_seconds;
+  std::optional<std::uint32_t> write_inactivity_seconds = kDefaultWriteInactivitySeconds;
   std::optional<std::uint32_t> hang_seconds;
   std::uint32_t model_turn_seconds = 30;
   // Calibrated unit time (seconds) concurrent requests wait on a resident
@@ -327,6 +343,12 @@ struct ClientConfig {
   std::optional<std::uint64_t> request_memory_bytes;
   std::optional<std::uint64_t> max_body_bytes;
   std::optional<std::uint64_t> stream_buffer_bytes;
+  // Optional inference API keys and key file (D-045, D-014); empty = anonymous.
+  std::vector<std::string> api_keys;
+  std::optional<std::filesystem::path> api_key_file;
+  // Optional CORS allowed origins (D-045); loopback origins on listening ports
+  // are always allowed by default.
+  std::vector<std::string> cors_allowed_origins;
 };
 
 // Physical-memory mode for a node (features.md): dedicated node pool vs shared-machine mode.

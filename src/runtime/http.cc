@@ -243,8 +243,12 @@ std::string_view Reason(int status) {
       return "Continue";
     case 200:
       return "OK";
+    case 204:
+      return "No Content";
     case 400:
       return "Bad Request";
+    case 401:
+      return "Unauthorized";
     case 403:
       return "Forbidden";
     case 404:
@@ -281,8 +285,11 @@ std::string_view Reason(int status) {
 }
 
 std::string Head(const HeadOptions& options) {
-  std::string head = std::format("HTTP/1.1 {} {}\r\nContent-Type: {}\r\n", options.status,
-                                 Reason(options.status), options.content_type);
+  std::string head =
+      std::format("HTTP/1.1 {} {}\r\n", options.status, Reason(options.status));
+  if (!options.content_type.empty()) {
+    head += std::format("Content-Type: {}\r\n", options.content_type);
+  }
   if (options.length) {
     head += std::format("Content-Length: {}\r\n", *options.length);
   } else if (options.chunked) {

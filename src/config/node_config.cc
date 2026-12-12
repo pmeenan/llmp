@@ -153,7 +153,9 @@ enum class Kind : std::uint8_t {
   kClientInteger,                      // [client]'s counts, seconds and bytes (kClientIntegers)
   kClientStallAction,                  // [client] stall_action
   kClientMidConversationSystemPolicy,  // [client] mid_conversation_system_policy
-  kMemoryHours,         // [memory] retention_hours
+  kClientApiKeys,                      // [client] api_keys
+  kClientCorsOrigins,                  // [client] cors_allowed_origins
+  kMemoryHours,                        // [memory] retention_hours
   kMemoryGib,           // [memory] spill_budget_gib
   kMemoryKeep,          // [memory] keep_across_restart
   kMemoryMode,          // [memory] mode
@@ -211,7 +213,7 @@ constexpr std::array<ClientInteger, 14> kClientIntegers = {{
     {"deadline_cap_seconds", 1, kSeconds, " seconds"},
     {"idle_seconds", 1, kSeconds, " seconds"},
     {"request_inactivity_seconds", 1, kSeconds, " seconds"},
-    {"write_inactivity_seconds", 1, kSeconds, " seconds"},
+    {"write_inactivity_seconds", 0, kSeconds, " seconds"},
     {"hang_seconds", kMinHangSeconds, kSeconds, " seconds"},
     {"model_turn_seconds", 1, kSeconds, " seconds"},
     {"request_memory_bytes", std::int64_t{1} << 24, kBytes, " bytes"},
@@ -271,6 +273,11 @@ const std::vector<KeySpec>& Schema() {
       {.path = {"client", "request_memory_bytes"}, .kind = Kind::kClientInteger, .member = false},
       {.path = {"client", "max_body_bytes"}, .kind = Kind::kClientInteger, .member = false},
       {.path = {"client", "stream_buffer_bytes"}, .kind = Kind::kClientInteger, .member = false},
+      {.path = {"client", "api_keys"}, .kind = Kind::kClientApiKeys, .member = false},
+      {.path = {"client", "api_key_file"}, .kind = Kind::kAbsolutePath, .member = false},
+      {.path = {"client", "cors_allowed_origins"},
+       .kind = Kind::kClientCorsOrigins,
+       .member = false},
       {.path = {"memory", "retention_hours"}, .kind = Kind::kMemoryHours, .member = false},
       {.path = {"memory", "spill_budget_gib"}, .kind = Kind::kMemoryGib, .member = false},
       {.path = {"memory", "keep_across_restart"}, .kind = Kind::kMemoryKeep, .member = false},
@@ -560,6 +567,10 @@ class Validator {
         return R"("report" or "fail")";
       case Kind::kClientMidConversationSystemPolicy:
         return R"("rewrite" or "refuse")";
+      case Kind::kClientApiKeys:
+        return "an array of API key strings";
+      case Kind::kClientCorsOrigins:
+        return "an array of allowed origin strings";
       case Kind::kMemoryHours:
         return "an integer of hours";
       case Kind::kMemoryGib:
@@ -723,6 +734,104 @@ class Validator {
           mid_conversation_system_policy_ = text->get() == "refuse"
                                                 ? MidConversationSystemPolicy::kRefuse
                                                 : MidConversationSystemPolicy::kRewrite;
+        }
+        break;
+      }
+      case Kind::kClientApiKeys: {
+        const auto* array = node.as_array();
+        if (array == nullptr) {
+          out_.At(leaf, std::format("{} must be an array of strings, not {}", key, TypeName(node)));
+          break;
+        }
+        if (array->size() > kMaxApiKeys) {
+          out_.At(leaf,
+                  std::format("{} must hold at most {} keys, not {}", key, kMaxApiKeys,
+                              array->size()));
+          break;
+        }
+        std::vector<std::string> keys;
+        keys.reserve(array->size());
+        bool ok = true;
+        for (std::size_t i = 0; i < array->size(); ++i) {
+          const auto* text = (*array)[i].as_string();
+          if (text == nullptr) {
+            out_.At(leaf, std::format("{}[{}] must be a string, not {}", key, i,
+                                      TypeName((*array)[i])));
+            ok = false;
+            continue;
+          }
+          const std::string& s = text->get();
+          if (s.empty() || s.size() > kMaxApiKeyBytes) {
+            out_.At(leaf, std::format("{}[{}] must be 1 to {} bytes", key, i, kMaxApiKeyBytes));
+            ok = false;
+            continue;
+          }
+          if (base::Printable(s) != s) {
+            out_.At(leaf, std::format("{}[{}] must not contain control characters", key, i));
+            ok = false;
+            continue;
+          }
+          keys.push_back(s);
+        }
+        if (ok) {
+          api_keys_ = std::move(keys);
+        }
+        break;
+      }
+      case Kind::kClientCorsOrigins: {
+        const auto* array = node.as_array();
+        if (array == nullptr) {
+          out_.At(leaf, std::format("{} must be an array of strings, not {}", key, TypeName(node)));
+          break;
+        }
+        if (array->size() > kMaxCorsOrigins) {
+          out_.At(leaf, std::format("{} must hold at most {} origins, not {}", key, kMaxCorsOrigins,
+                                    array->size()));
+          break;
+        }
+        std::vector<std::string> origins;
+        origins.reserve(array->size());
+        bool ok = true;
+        for (std::size_t i = 0; i < array->size(); ++i) {
+          const auto* text = (*array)[i].as_string();
+          if (text == nullptr) {
+            out_.At(leaf, std::format("{}[{}] must be a string, not {}", key, i,
+                                      TypeName((*array)[i])));
+            ok = false;
+            continue;
+          }
+          const std::string& s = text->get();
+          if (s.empty() || s.size() > kMaxCorsOriginBytes || base::Printable(s) != s) {
+            out_.At(leaf, std::format("{}[{}] must be a valid origin string", key, i));
+            ok = false;
+            continue;
+          }
+          const bool valid_origin = [&]() {
+            if (s == "*") return true;
+            const std::size_t sep = s.find("://");
+            if (sep == std::string::npos) return false;
+            const std::string_view scheme(s.data(), sep);
+            if (scheme != "http" && scheme != "https" && scheme != "HTTP" && scheme != "HTTPS") {
+              return false;
+            }
+            const std::string_view rest = std::string_view(s).substr(sep + 3);
+            if (rest.empty()) return false;
+            return rest.find('/') == std::string_view::npos &&
+                   rest.find('?') == std::string_view::npos &&
+                   rest.find('#') == std::string_view::npos &&
+                   rest.find(' ') == std::string_view::npos;
+          }();
+          if (!valid_origin) {
+            out_.At(leaf,
+                    std::format(R"({}[{}] must be "*" or an http(s)://host[:port] origin)", key,
+                                i));
+            ok = false;
+            continue;
+          }
+          origins.push_back(s);
+        }
+        if (ok) {
+          cors_allowed_origins_ = std::move(origins);
         }
         break;
       }
@@ -1294,7 +1403,7 @@ class Validator {
       return v ? std::optional(static_cast<std::uint32_t>(*v)) : std::nullopt;
     };
     client.max_connections = u32("max_connections");
-    client.max_queued = u32("max_queued");
+    client.max_queued = u32("max_queued").value_or(kDefaultMaxQueued);
     client.queue_wait_seconds = u32("queue_wait_seconds");
     client.stall_seconds = u32("stall_seconds").value_or(kDefaultStallSeconds);
     client.starvation_bound_seconds =
@@ -1305,12 +1414,32 @@ class Validator {
     client.idle_seconds = u32("idle_seconds").value_or(kDefaultIdleSeconds);
     client.request_inactivity_seconds =
         u32("request_inactivity_seconds").value_or(kDefaultRequestInactivitySeconds);
-    client.write_inactivity_seconds = u32("write_inactivity_seconds");
+    if (const auto w = u32("write_inactivity_seconds")) {
+      client.write_inactivity_seconds = *w == 0 ? std::nullopt : std::optional(*w);
+    } else {
+      client.write_inactivity_seconds = kDefaultWriteInactivitySeconds;
+    }
     client.hang_seconds = u32("hang_seconds");
     client.model_turn_seconds = u32("model_turn_seconds").value_or(30);
     client.request_memory_bytes = get("request_memory_bytes");
     client.max_body_bytes = get("max_body_bytes");
     client.stream_buffer_bytes = get("stream_buffer_bytes");
+    client.api_keys = api_keys_;
+    client.api_key_file = PathValue({"client", "api_key_file"});
+    client.cors_allowed_origins = cors_allowed_origins_;
+    if (std::ranges::find(client.cors_allowed_origins, "*") != client.cors_allowed_origins.end()) {
+      const bool has_auth = !client.api_keys.empty() || client.api_key_file.has_value();
+      const bool loopback_only = std::ranges::all_of(client.bind, [](const BindEntry& b) {
+        return b.kind == BindEntry::Kind::kLoopback ||
+               (b.kind == BindEntry::Kind::kAddress &&
+                (b.endpoint.address == "127.0.0.1" || b.endpoint.address == "::1"));
+      });
+      if (!has_auth || !loopback_only) {
+        KeyProblem({"client", "cors_allowed_origins"},
+                   "client.cors_allowed_origins wildcard \"*\" is allowed only on a loopback-only "
+                   "binding with client.api_keys or client.api_key_file configured (D-045)");
+      }
+    }
     if (client.max_body_bytes && client.request_memory_bytes &&
         *client.request_memory_bytes < *client.max_body_bytes) {
       KeyProblem({"client", "max_body_bytes"},
@@ -1429,6 +1558,8 @@ class Validator {
   StallAction stall_action_ = StallAction::kReport;
   MidConversationSystemPolicy mid_conversation_system_policy_ =
       MidConversationSystemPolicy::kRewrite;
+  std::vector<std::string> api_keys_;
+  std::vector<std::string> cors_allowed_origins_;
   std::optional<std::uint32_t> retention_hours_;
   std::optional<std::uint32_t> spill_budget_gib_;
   std::optional<bool> keep_across_restart_;

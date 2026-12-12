@@ -118,7 +118,7 @@ TEST(NodeConfigTest, VersionAloneIsTheDefaults) {
   // Every limit permissive by default (D-102): no count, wait or deadline,
   // the byte limits derived from memory, a stall reported only.
   EXPECT_FALSE(config.client.max_connections.has_value());
-  EXPECT_FALSE(config.client.max_queued.has_value());
+  EXPECT_EQ(config.client.max_queued, llmp::config::kDefaultMaxQueued);
   EXPECT_FALSE(config.client.queue_wait_seconds.has_value());
   EXPECT_EQ(config.client.stall_seconds, 120U);
   EXPECT_EQ(config.client.stall_action, llmp::config::StallAction::kReport);
@@ -127,13 +127,16 @@ TEST(NodeConfigTest, VersionAloneIsTheDefaults) {
   EXPECT_FALSE(config.client.deadline_cap_seconds.has_value());
   EXPECT_EQ(config.client.idle_seconds, 60U);
   EXPECT_EQ(config.client.request_inactivity_seconds, 60U);
-  EXPECT_FALSE(config.client.write_inactivity_seconds.has_value());
+  EXPECT_EQ(config.client.write_inactivity_seconds, llmp::config::kDefaultWriteInactivitySeconds);
   EXPECT_FALSE(config.client.hang_seconds.has_value());
   EXPECT_EQ(config.client.model_turn_seconds, 30U);
   EXPECT_EQ(config.client.starvation_bound_seconds, 60U);
   EXPECT_FALSE(config.client.request_memory_bytes.has_value());
   EXPECT_FALSE(config.client.max_body_bytes.has_value());
   EXPECT_FALSE(config.client.stream_buffer_bytes.has_value());
+  EXPECT_TRUE(config.client.api_keys.empty());
+  EXPECT_FALSE(config.client.api_key_file.has_value());
+  EXPECT_TRUE(config.client.cors_allowed_origins.empty());
 }
 
 // The chat route's listener (D-097 as amended 2026-09-28): symbolic
@@ -1677,6 +1680,48 @@ TEST(NodeConfigTest, EncoderTakesAnArrayOfEncoders) {
                                  "encoder = \"{}\"\n",
                                  a, b, c, std::string(64, 'd'), c))
                    .has_value());
+}
+
+TEST(NodeConfigTest, ClientAuthCorsAndWriteInactivityZero) {
+  // write_inactivity_seconds = 0 explicitly disables write timeout.
+  const NodeConfig disabled =
+      Parsed("schema_version = 2\n[client]\nwrite_inactivity_seconds = 0\n");
+  EXPECT_FALSE(disabled.client.write_inactivity_seconds.has_value());
+
+  // Valid api_keys, api_key_file, and cors_allowed_origins.
+  const NodeConfig auth = Parsed(
+      "schema_version = 2\n[client]\nbind = \"loopback\"\n"
+      "api_keys = [\"sk-test-1\", \"sk-test-2\"]\n"
+      "api_key_file = \"/etc/llmp/keys.txt\"\n"
+      "cors_allowed_origins = [\"http://localhost:3000\", \"https://app.example\"]\n");
+  EXPECT_THAT(auth.client.api_keys, ElementsAre("sk-test-1", "sk-test-2"));
+  EXPECT_EQ(auth.client.api_key_file, std::filesystem::path("/etc/llmp/keys.txt"));
+  EXPECT_THAT(auth.client.cors_allowed_origins,
+              ElementsAre("http://localhost:3000", "https://app.example"));
+
+  // Wildcard "*" is allowed on loopback-only binding with auth configured (D-045).
+  const NodeConfig wildcard_ok = Parsed(
+      "schema_version = 2\n[client]\nbind = \"loopback\"\n"
+      "api_keys = [\"sk-secret\"]\n"
+      "cors_allowed_origins = [\"*\"]\n");
+  EXPECT_THAT(wildcard_ok.client.cors_allowed_origins, ElementsAre("*"));
+
+  // Wildcard "*" without auth is refused (D-045).
+  EXPECT_THAT(
+      Failures("schema_version = 2\n[client]\nbind = \"loopback\"\ncors_allowed_origins = [\"*\"]\n"),
+      ElementsAre(HasSubstr("wildcard \"*\" is allowed only")));
+
+  // Wildcard "*" on non-loopback binding (default includes tailscale) is refused (D-045).
+  EXPECT_THAT(
+      Failures("schema_version = 2\n[client]\napi_keys = [\"sk-secret\"]\n"
+               "cors_allowed_origins = [\"*\"]\n"),
+      ElementsAre(HasSubstr("wildcard \"*\" is allowed only")));
+
+  // Invalid origin and empty API key are refused.
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\napi_keys = [\"\"]\n"),
+              ElementsAre(HasSubstr("client.api_keys[0]")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\ncors_allowed_origins = [\"ftp://a.example\"]\n"),
+              ElementsAre(HasSubstr("client.cors_allowed_origins[0]")));
 }
 
 }  // namespace

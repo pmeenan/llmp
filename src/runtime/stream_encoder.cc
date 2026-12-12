@@ -37,6 +37,9 @@ StreamEncoder::Status StreamEncoder::Start(const StreamIdentity& identity,
   }
   if (route_ == StreamRoute::kChatCompletions) {
     Event({}, ChunkJson(identity.id, identity.created, identity.model, Delta::kRole, {}), sink);
+  } else if (route_ == StreamRoute::kCompletions) {
+    // Legacy text_completion streams carry no role delta chunk; start marks
+    // the stream active after headers are sent.
   } else {
     if (!usage) {
       Keepalive(sink);
@@ -86,6 +89,12 @@ StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, Stream
                       kind == StreamText::kContent ? Delta::kContent : Delta::kReasoning, text,
                       Finish::kStop, scores),
             sink);
+    }
+    return {};
+  }
+  if (route_ == StreamRoute::kCompletions) {
+    if (!text.empty()) {
+      Event({}, CompletionChunkJson(identity.id, identity.created, identity.model, text), sink);
     }
     return {};
   }
@@ -263,6 +272,19 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
       Event({}, UsageChunkJson(identity.id, identity.created, identity.model, usage), sink);
     }
     sink("data: [DONE]\n\n");
+  } else if (route_ == StreamRoute::kCompletions) {
+    const Finish reason = (stop == StreamStop::kStop || stop == StreamStop::kStopSequence)
+                              ? Finish::kStop
+                              : Finish::kLength;
+    std::string finish = CompletionChunkJson(identity.id, identity.created, identity.model, {},
+                                             reason);
+    AppendLlmp(finish, usage.llmp);
+    Event({}, finish, sink);
+    if (include_usage) {
+      Event({}, CompletionUsageChunkJson(identity.id, identity.created, identity.model, usage),
+            sink);
+    }
+    sink("data: [DONE]\n\n");
   } else {
     const std::string_view reason = [&]() -> std::string_view {
       if (stop == StreamStop::kToolUse) return "tool_use";
@@ -297,7 +319,7 @@ void StreamEncoder::Keepalive(const Sink& sink) const {
 }
 
 std::string StreamEncoder::ErrorBody(const Error& error) const {
-  if (route_ == StreamRoute::kChatCompletions) {
+  if (route_ == StreamRoute::kChatCompletions || route_ == StreamRoute::kCompletions) {
     return ErrorJson(error);
   }
   const std::string_view type = [&]() -> std::string_view {
@@ -310,8 +332,13 @@ std::string StreamEncoder::ErrorBody(const Error& error) const {
     if (error.status >= 500) return "api_error";
     return "invalid_request_error";
   }();
+  std::string message = error.message;
+  if (error.code == "context_length_exceeded" &&
+      message.find("prompt is too long") == std::string::npos) {
+    message = "prompt is too long: " + message;
+  }
   return std::format(R"({{"type":"error","error":{{"type":{},"message":{}}}}})", Quote(type),
-                     Quote(error.message));
+                     Quote(message));
 }
 
 void StreamEncoder::Fail(const Error& error, const Sink& sink) {
