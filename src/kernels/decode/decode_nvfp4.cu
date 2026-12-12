@@ -1297,7 +1297,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4VectorSafeKernel(const
 
 template <int Cols, int Outs, int Warps, int Regions = 1>
 __global__ void __launch_bounds__(
-    Warps * 32, (Warps == 4 && Cols == 4 && Outs == 4 && Regions == 1)
+    Warps * 32, (Warps == 4 && Cols == 4 && Outs <= 2 && Regions == 1)
                     ? 6
                     : (Warps == 4 ? 4 : (Warps == 2 ? 6 : 2)))
     Nvfp4SplitOutsSafeKernel(const Args a) {
@@ -1305,7 +1305,7 @@ __global__ void __launch_bounds__(
   static_assert(Regions == 1 || Regions == 2);
   static_assert(Warps == 2 || Warps == 4 || Warps == kVectorWarps);
   constexpr bool kCoopX = (Cols == 4 || Cols == 8);
-  constexpr std::uint32_t kTileSegs = (Cols == 8) ? 32U : static_cast<std::uint32_t>(kCoopXTileSegs);
+  constexpr std::uint32_t kTileSegs = 32U;
   constexpr std::uint32_t kTileVec4 = kTileSegs * 4U;
   constexpr int kTilePasses = static_cast<int>(kTileSegs / 32U);
   __shared__ __align__(16) float4 smem_x[kCoopX ? (Cols * kTileVec4) : 1];
@@ -1328,21 +1328,24 @@ __global__ void __launch_bounds__(
   const bool cold =
       (static_cast<std::uint64_t>(a.outputs) * a.w.row_bytes * Regions) > kColdWeightBytes;
   const std::uint32_t segs = a.w.k / kSegment;
-  std::uint32_t row[Regions][Outs];
-  const std::uint8_t* wdata[Regions][Outs];
-  const std::uint8_t* wscale[Regions][Outs];
+  const std::uint32_t last_o =
+      active ? min(static_cast<std::uint32_t>(Outs - 1), a.outputs - 1U - n0) : 0U;
+  const std::uint32_t base_n = min(n0, a.outputs - 1U);
+  const std::uint8_t* wdata_base[Regions];
+  const std::uint8_t* wscale_base[Regions];
   float rscale[Regions][Outs];
   const std::uint64_t nblocks = a.w.k / kNvfp4Block;
 #pragma unroll
   for (int r = 0; r < Regions; ++r) {
     const Operand& p = (r == 0) ? a.w : a.w2;
     const std::uint32_t first = (r == 0) ? a.first : a.first2;
+    const std::uint32_t base_row = first + base_n;
+    wdata_base[r] = p.data + (static_cast<std::uint64_t>(base_row) * p.row_bytes);
+    wscale_base[r] = p.scales + (static_cast<std::uint64_t>(base_row) * nblocks);
 #pragma unroll
     for (int o = 0; o < Outs; ++o) {
-      row[r][o] = first + min(n0 + static_cast<std::uint32_t>(o), a.outputs - 1U);
-      wdata[r][o] = p.data + (static_cast<std::uint64_t>(row[r][o]) * p.row_bytes);
-      wscale[r][o] = p.scales + (static_cast<std::uint64_t>(row[r][o]) * nblocks);
-      rscale[r][o] = RowScale(p, row[r][o]);
+      const std::uint32_t row_o = base_row + min(static_cast<std::uint32_t>(o), last_o);
+      rscale[r][o] = RowScale(p, row_o);
     }
   }
   float acc[Regions][Outs][Cols];
@@ -1393,51 +1396,39 @@ __global__ void __launch_bounds__(
     }
   };
 
+  const auto fetch_seg = [&](std::uint32_t seg, uint2 (&c)[Regions][Outs],
+                             std::uint32_t (&sp)[Regions]) {
+#pragma unroll
+    for (int r = 0; r < Regions; ++r) {
+      const Operand& p = (r == 0) ? a.w : a.w2;
+      sp[r] = 0U;
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) {
+        const std::uint64_t eff_o = min(static_cast<std::uint32_t>(o), last_o);
+        const std::uint8_t* const ptr = wdata_base[r] + (eff_o * p.row_bytes) + (seg * 8U);
+        const std::uint8_t* const sptr = wscale_base[r] + (eff_o * nblocks) + seg;
+        c[r][o] = cold ? LoadStream64(ptr) : __ldg(reinterpret_cast<const uint2*>(ptr));
+        sp[r] |= (cold ? LoadStream8(sptr) : Byte(sptr)) << (8 * o);
+      }
+    }
+  };
+
   uint2 cur_c[Regions][Outs];
   std::uint32_t cur_sp[Regions];
-  uint2 nxt1_c[Regions][Outs];
-  std::uint32_t nxt1_sp[Regions];
 #pragma unroll
   for (int r = 0; r < Regions; ++r) {
     cur_sp[r] = 0U;
-    nxt1_sp[r] = 0U;
   }
   if (active && lane < segs) {
-#pragma unroll
-    for (int r = 0; r < Regions; ++r) {
-#pragma unroll
-      for (int o = 0; o < Outs; ++o) {
-        const std::uint8_t* ptr = wdata[r][o] + (lane * 8U);
-        cur_c[r][o] = cold ? LoadStream64(ptr) : __ldg(reinterpret_cast<const uint2*>(ptr));
-        cur_sp[r] |= Byte(wscale[r][o] + lane) << (8 * o);
-      }
-      if (lane + 32U < segs) {
-#pragma unroll
-        for (int o = 0; o < Outs; ++o) {
-          const std::uint8_t* ptr = wdata[r][o] + ((lane + 32U) * 8U);
-          nxt1_c[r][o] = cold ? LoadStream64(ptr) : __ldg(reinterpret_cast<const uint2*>(ptr));
-          nxt1_sp[r] |= Byte(wscale[r][o] + lane + 32U) << (8 * o);
-        }
-      }
-    }
+    fetch_seg(lane, cur_c, cur_sp);
   }
 
   auto step = [&](std::uint32_t seg, std::uint32_t local_seg) {
-    const std::uint32_t pref_seg = seg + 64U;
-    uint2 nxt2_c[Regions][Outs];
-    std::uint32_t nxt2_sp[Regions];
-#pragma unroll
-    for (int r = 0; r < Regions; ++r) nxt2_sp[r] = 0U;
+    const std::uint32_t pref_seg = seg + 32U;
+    uint2 nxt_c[Regions][Outs];
+    std::uint32_t nxt_sp[Regions];
     if (pref_seg < segs) {
-#pragma unroll
-      for (int r = 0; r < Regions; ++r) {
-#pragma unroll
-        for (int o = 0; o < Outs; ++o) {
-          const std::uint8_t* ptr = wdata[r][o] + (pref_seg * 8U);
-          nxt2_c[r][o] = cold ? LoadStream64(ptr) : __ldg(reinterpret_cast<const uint2*>(ptr));
-          nxt2_sp[r] |= Byte(wscale[r][o] + pref_seg) << (8 * o);
-        }
-      }
+      fetch_seg(pref_seg, nxt_c, nxt_sp);
     }
 #if defined(LLMP_PRECISION_E2M1_CVT)
     __half2 sc[Regions][Outs];
@@ -1502,20 +1493,12 @@ __global__ void __launch_bounds__(
         }
       }
     }
-    if (seg + 32U < segs) {
-#pragma unroll
-      for (int r = 0; r < Regions; ++r) {
-#pragma unroll
-        for (int o = 0; o < Outs; ++o) cur_c[r][o] = nxt1_c[r][o];
-        cur_sp[r] = nxt1_sp[r];
-      }
-    }
     if (pref_seg < segs) {
 #pragma unroll
       for (int r = 0; r < Regions; ++r) {
 #pragma unroll
-        for (int o = 0; o < Outs; ++o) nxt1_c[r][o] = nxt2_c[r][o];
-        nxt1_sp[r] = nxt2_sp[r];
+        for (int o = 0; o < Outs; ++o) cur_c[r][o] = nxt_c[r][o];
+        cur_sp[r] = nxt_sp[r];
       }
     }
   };
@@ -1524,12 +1507,19 @@ __global__ void __launch_bounds__(
     for (std::uint32_t tile_seg0 = 0; tile_seg0 < segs; tile_seg0 += kTileSegs) {
       if (tile_seg0 > 0U) __syncthreads();
       load_x_tile(tile_seg0);
-#pragma unroll
-      for (int pass = 0; pass < kTilePasses; ++pass) {
-        const std::uint32_t local_seg = (static_cast<std::uint32_t>(pass) * 32U) + lane;
-        const std::uint32_t s = tile_seg0 + local_seg;
+      if constexpr (kTilePasses == 1) {
+        const std::uint32_t s = tile_seg0 + lane;
         if (active && s < segs) {
-          step(s, local_seg);
+          step(s, lane);
+        }
+      } else {
+#pragma unroll 1
+        for (int pass = 0; pass < kTilePasses; ++pass) {
+          const std::uint32_t local_seg = (static_cast<std::uint32_t>(pass) * 32U) + lane;
+          const std::uint32_t s = tile_seg0 + local_seg;
+          if (active && s < segs) {
+            step(s, local_seg);
+          }
         }
       }
     }

@@ -2969,7 +2969,7 @@ template <class D>
 constexpr VectorOutsForm VectorOutsOf(int cols, bool long_k) {
   if constexpr (std::is_same_v<D, Nvfp4Split>) {
     if (cols == 2) return {2, 2};
-    if (cols == 4) return long_k ? VectorOutsForm{2, 2} : VectorOutsForm{4, 1};
+    if (cols == 4) return long_k ? VectorOutsForm{2, 2} : VectorOutsForm{2, 1};
   } else if constexpr (std::is_same_v<D, Fp8ScaledSplit>) {
     if (cols == 2) return {2, 1};
     if (cols == 4 || cols == 8) return {4, 1};
