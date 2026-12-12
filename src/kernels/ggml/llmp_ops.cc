@@ -4993,6 +4993,57 @@ std::expected<void, KernelFailure> CheckGatedDeltaNetChunked(const ggml_tensor* 
   return CheckGatedDeltaNetLanes(node);
 }
 
+bool KdaStepFits(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_GATED_DELTA_NET) {
+    return false;
+  }
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* g = node->src[3];
+  if (q == nullptr || v == nullptr || g == nullptr || node->op_params[0] != 1) {
+    return false;
+  }
+  const std::int64_t s = v->ne[0];
+  return (s == 32 || s == 64 || s == 128) && g->ne[0] == s;
+}
+
+std::expected<void, KernelFailure> CheckKdaStep(const ggml_tensor* node) {
+  if (auto checked = CheckGatedDeltaNet(node); !checked) {
+    return checked;
+  }
+  if (!KdaStepFits(node) || std::cmp_greater(node->src[2]->ne[2], kInt32Max) ||
+      std::cmp_greater(node->src[2]->ne[1], 65535)) {
+    return Rejected(
+        "llmp.kda.step takes 32-, 64-, or 128-wide heads, a vector gate g[d,h,t,b] and no "
+        "snapshots");
+  }
+  return {};
+}
+
+bool KdaChunkFits(const ggml_tensor* node) {
+  if (!KdaStepFits(node)) return false;
+  const std::int64_t s = node->src[2]->ne[0];
+  return (s == 64 || s == 128) && node->src[2]->ne[2] >= kKdaChunkTokens;
+}
+
+std::expected<void, KernelFailure> CheckKdaChunk(const ggml_tensor* node) {
+  if (auto checked = CheckKdaStep(node); !checked) {
+    return checked;
+  }
+  const std::int64_t s = node->src[2]->ne[0];
+  if (s != 64 && s != 128) {
+    return Rejected("llmp.kda.chunk takes 64- or 128-wide heads");
+  }
+  for (const ggml_tensor* t : std::initializer_list<const ggml_tensor*>{
+           node->src[0], node->src[1], node->src[2], node->src[3], node->src[5], node}) {
+    if (!AlignedEverywhere(t, 16)) {
+      return Rejected(
+          "llmp.kda.chunk requires 16-byte aligned q, k, v, g, state and output operands");
+    }
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckGemmBf16(const ggml_tensor* node) {
   if (auto checked = CheckCustom(node, LlmpOp::kGemmBf16, 2); !checked) {
     return checked;

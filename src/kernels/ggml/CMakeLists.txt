@@ -120,7 +120,7 @@ if(LLMP_CUDA)
                                          fattn.cu ops_ext.cu mul_mat_q.cu mul_mat_q2_d2r.cu hca_tokentile.cu mmvq_rows.cu fattn_mma.cu
                                          fattn_mma_common.cu fattn_mma_d128.cu fattn_mma_d192.cu fattn_mma_d256_gqa2.cu fattn_mma_d256.cu fattn_mma_d512.cu fattn_mma_d512_q16.cu fattn_mma_group4.cu fattn_mma_mla.cu fattn_mla_decode.cu mla_kv_prep.cu
                                          llmp_ops.cu llmp_fused.cu llmp_moe.cu vecq.cu mqa_fast.cu mqa_sparse.cu
-                                         qsa_sparse.cu gdn_chunked.cu ssm_chunked.cu
+                                         qsa_sparse.cu gdn_chunked.cu kda.cu ssm_chunked.cu
                                          cublas.cc executor.cc implementations.cc
                                          step_program.cc)
   target_include_directories(llmp_ggml_objects PUBLIC "${PROJECT_SOURCE_DIR}/src")
@@ -245,7 +245,7 @@ if(LLMP_CUDA)
                    fattn_mma.h fattn_mma_common.cu fattn_mma_d128.cu fattn_mma_d192.cu fattn_mma_d256_gqa2.cu fattn_mma_d256.cu fattn_mma_d512.cu fattn_mma_d512_q16.cu fattn_mma_group4.cu fattn_mma_mla.cu fattn_mla_decode.h fattn_mla_decode.cu mla_kv_prep.cu fattn_mma_q16.cuh
                    fattn_mma_shape.cuh fattn_mma_shape_body.cuh fattn_owner.h fattn_owner.cc fattn_owner.cu fattn_owner_common.h fattn_owner_common.cc fattn_owner_common.cu fattn_owner_kernel.cuh fattn_owner_partial_kernel.cuh fattn_owner_range.cuh fusion.cc
                    fusion.h ggml_support.cu ggml_support.h plan_step.h implementations.cc legacy_row_geometry.h
-                   implementations.h llmp_fused.cu gdn_chunked.cu ssm_chunked.cu llmp_moe.cu llmp_ops.cc llmp_ops.cu
+                   implementations.h llmp_fused.cu gdn_chunked.cu kda.cu ssm_chunked.cu llmp_moe.cu llmp_ops.cc llmp_ops.cu
                    llmp_ops.h rounded_index_score.h launch.cu launch.h scratch_stack.h
                    mmvq_rows.cu module_digest.cmake imrope_section.cuh rms_norm_order.cuh moe_cutlass.cu moe_cutlass.h moe_layout.h
                    nvfp4_grouped_mma.cuh nvfp4_grouped_mma.cu
@@ -310,7 +310,7 @@ if(LLMP_CUDA)
   # (llmp_fused.cu) build with the same flags, so that their arithmetic
   # compiles as the nodes' does.
   set_source_files_properties(fattn_owner.cu fattn_owner_common.cu fattn_mma.cu fattn_mma_common.cu fattn_mma_d128.cu fattn_mma_d192.cu fattn_mma_d256_gqa2.cu fattn_mma_d256.cu fattn_mma_d512.cu fattn_mma_d512_q16.cu fattn_mma_group4.cu fattn_mma_mla.cu fattn_mla_decode.cu
-                              mul_mat_q.cu mul_mat_q_glu.cu mxfp4_mxfp8_mma.cu q4k_q80_int8_mma.cu q5k_q6k_int8_mma.cu q2k_q3k_int8_mma.cu iq4_int8_mma.cu nvfp4_grouped_mma.cu mul_mat_q2_d2r.cu mmvq_rows.cu ops_ext.cu llmp_fused.cu gdn_chunked.cu ssm_chunked.cu llmp_moe.cu
+                              mul_mat_q.cu mul_mat_q_glu.cu mxfp4_mxfp8_mma.cu q4k_q80_int8_mma.cu q5k_q6k_int8_mma.cu q2k_q3k_int8_mma.cu iq4_int8_mma.cu nvfp4_grouped_mma.cu mul_mat_q2_d2r.cu mmvq_rows.cu ops_ext.cu llmp_fused.cu gdn_chunked.cu kda.cu ssm_chunked.cu llmp_moe.cu
                               vecq.cu mqa_fast.cu mqa_sparse.cu weighted_reduce.cu topk_moe.cu qhead.cu outa.cu hc_norm.cu sinkhorn.cu PROPERTIES COMPILE_OPTIONS
                               "-use_fast_math;-extended-lambda")
 

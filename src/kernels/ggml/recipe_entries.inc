@@ -1702,6 +1702,18 @@ LLMP_GGML_RECIPE("llmp.gated_delta_net.chunked", llmp::ir::Primitive(llmp::ir::O
                    return RunGatedDeltaNetChunked(launch, n[0]);
                  }))
 
+LLMP_GGML_RECIPE("llmp.kda.step", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaNet),
+                 "KdaStepKernel: vector-gate KDA register-tiled F32 state recurrence with "
+                 "coalesced float4/float2 state loads across all tokens",
+                 1, ([](ConstNodes n) { return CheckKdaStep(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunKdaStep(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.kda.chunk", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaNet),
+                 "KdaChunkKernel: vector-gate KDA 32-token WY/UT chunked prefill on BF16-pair "
+                 "mma.sync tensor cores, F32 state in accumulators",
+                 1, ([](ConstNodes n) { return CheckKdaChunk(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunKdaChunk(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.gdn.chunk", llmp::ir::Fused(llmp::ir::FusedKind::kGdnChunk),
                  "GdnChunkedKernel<8, F32 or BF16 rows>: llmp.gdn.conv's convolution, SiLU and "
                  "L2 norms in the chunked recurrence's loads, key heads read in place",

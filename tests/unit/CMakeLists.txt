@@ -1455,6 +1455,12 @@ if(LLMP_CUDA)
   target_link_libraries(qwen38_fused_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory)
   llmp_gpu_gtest(qwen38_fused_test)
 
+  add_executable(kda_gpu_test kda_gpu_test.cc)
+  target_include_directories(kda_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(kda_gpu_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory)
+  llmp_gpu_gtest(kda_gpu_test)
+
   # Qwen3.8's fast path (kernels/ggml/llmp_ops.h, D-085): the MXFP8
   # tensor-core products, the fused hyper-connections, routing, Gated
   # DeltaNet and QSA kernels, against FP64 references and exact host

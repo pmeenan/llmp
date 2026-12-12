@@ -12014,6 +12014,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         valid = CheckGatedDeltaNetChunked(node);
       } else if (!measuring && step.implementation == kGatedDeltaNetColumnsName) {
         valid = CheckGatedDeltaNetColumns(node);
+      } else if (!measuring && step.implementation == kKdaStepName) {
+        valid = CheckKdaStep(node);
+      } else if (!measuring && step.implementation == kKdaChunkName) {
+        valid = CheckKdaChunk(node);
       } else if (!measuring && step.implementation == kGatedDeltaNetName) {
         valid = CheckGatedDeltaNet(node);
       } else if (!measuring && step.implementation == kGdnRectName) {
@@ -12288,7 +12292,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         if (&graph == &g_) return true;
         const auto selected = planned_implementation(graph, n);
         return selected == kGatedDeltaNetLanesName || selected == kGatedDeltaNetChunkedName ||
-               selected == kGatedDeltaNetColumnsName || selected == kGatedDeltaNetName ||
+               selected == kGatedDeltaNetColumnsName || selected == kKdaStepName ||
+               selected == kKdaChunkName || selected == kGatedDeltaNetName ||
                selected == kGdnRectName;
       }
       if (n.key == ir::Fused(FusedKind::kHcNormPost))

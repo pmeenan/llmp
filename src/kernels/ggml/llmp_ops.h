@@ -888,6 +888,16 @@ inline constexpr std::int64_t kGatedDeltaNetChunkedTokens = 64;
 bool GatedDeltaNetChunkedFits(const ggml_tensor* node);
 std::size_t GatedDeltaNetChunkedSharedBytes();
 std::expected<void, KernelFailure> CheckGatedDeltaNetChunked(const ggml_tensor* node);
+// llmp.kda.step and llmp.kda.chunk (kda.cu): vector-gate KDA implementations
+// of GGML_OP_GATED_DELTA_NET when g->ne[0] == head_dim. llmp.kda.step keeps
+// the F32 state in registers across tokens (decode and short sequences);
+// llmp.kda.chunk runs 32-token WY/UT chunks on BF16-pair tensor cores for
+// prefill from kKdaChunkTokens tokens.
+inline constexpr std::int64_t kKdaChunkTokens = 32;
+bool KdaStepFits(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckKdaStep(const ggml_tensor* node);
+bool KdaChunkFits(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckKdaChunk(const ggml_tensor* node);
 // llmp.gdn.chunk (ir kGdnChunk; gdn_chunked.cu): llmp.gdn.conv folded into
 // the chunked recurrence's loads. x F32 or BF16 [channels, t] (the qkv rows
 // before the convolution), its history F32 [3 · channels] and weight F32
@@ -1648,6 +1658,8 @@ enum class GdnClusterPolicy {
 std::expected<void, KernelFailure> RunGatedDeltaNetChunked(
     LaunchContext& launch, ggml_tensor* node,
     GdnClusterPolicy cluster_policy = GdnClusterPolicy::kAuto);
+std::expected<void, KernelFailure> RunKdaStep(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunKdaChunk(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnConv(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnChunk(
     LaunchContext& launch, ggml_tensor* node,

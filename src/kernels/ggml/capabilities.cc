@@ -5318,6 +5318,44 @@ bool AcceptsGatedDeltaChunked(const ex::CapabilityQuery& q) {
          Operand(q, 2)->ne[2] >= static_cast<std::uint64_t>(kGatedDeltaNetChunkedTokens);
 }
 
+bool AcceptsKdaStep(const ex::CapabilityQuery& q) {
+  if (!AcceptsGatedDelta(q)) return false;
+  const auto* q_op = Operand(q, 0);
+  const auto* v_op = Operand(q, 2);
+  const auto* g_op = Operand(q, 3);
+  const std::uint64_t s = q_op->ne[0];
+  return (s == 32 || s == 64 || s == 128) && g_op->ne[0] == s && v_op->ne[1] <= 65535 &&
+         q_op->ne[2] <= static_cast<std::uint64_t>(INT32_MAX);
+}
+
+bool AcceptsKdaChunk(const ex::CapabilityQuery& q) {
+  if ((q.features & ex::kBf16Mma) == 0U || !AcceptsKdaStep(q)) return false;
+  const auto* q_op = Operand(q, 0);
+  const auto* k_op = Operand(q, 1);
+  const auto* v_op = Operand(q, 2);
+  const auto* g_op = Operand(q, 3);
+  const auto* s_op = Operand(q, 5);
+  const auto* out0 = Operand(q, kOut);
+  const auto* out1 = Operand(q, kOut + 1);
+  if ((q_op->ne[0] != 64 && q_op->ne[0] != 128) ||
+      v_op->ne[2] < static_cast<std::uint64_t>(kKdaChunkTokens)) {
+    return false;
+  }
+  for (const auto* op : {q_op, k_op, v_op}) {
+    if (op->memory && (op->memory->nb[1] % 16 != 0 || op->memory->nb[2] % 16 != 0 ||
+                       op->memory->nb[3] % 16 != 0)) {
+      return false;
+    }
+  }
+  return std::ranges::all_of(std::array{q_op, k_op, v_op, g_op, s_op, out0, out1},
+                             [](const auto* op) {
+                               if (!op->memory) return true;
+                               const auto& m = *op->memory;
+                               return m.view_offset % 16 == 0 &&
+                                      (m.root_alignment == 0 || m.root_alignment % 16 == 0);
+                             });
+}
+
 bool AcceptsScanOperands(const ex::CapabilityQuery& q, bool allow_packed_state = false,
                          bool mul_a = false) {
   if (!Built(q)) return false;
@@ -8451,6 +8489,14 @@ const std::array kEntries = {
           Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDeltaChunked, false, {}, 3),
           "; selectable for the build's SASS architectures: the lanes kernel's operands, from 64 "
           "tokens, in 64-token chunks on BF16-pair tensor cores"},
+    Entry{kKdaStepName,
+          Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsKdaStep, false, {}, 1),
+          "; selectable for the build's SASS architectures: vector-gate KDA (g[d,h,t,b]) for 32-, "
+          "64-, or 128-wide heads with register-tiled F32 state"},
+    Entry{kKdaChunkName,
+          Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsKdaChunk, false, {}, 2),
+          "; selectable for kBf16Mma devices: vector-gate KDA for 64- or 128-wide heads from 32 "
+          "tokens in 32-token WY chunks on BF16-pair tensor cores"},
     Entry{
         kGdnRectName, Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDeltaRect, false),
         "; selectable for the build's SASS architectures: rectangular state, heads within bounds"},

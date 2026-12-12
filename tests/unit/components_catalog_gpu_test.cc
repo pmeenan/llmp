@@ -602,7 +602,8 @@ void RunScanGpuCase(std::uint64_t sk, std::uint64_t sv, std::uint64_t qk_heads, 
     const std::string_view impl = ps.implementation;
     if (impl == kg::kSsmScanName || impl == kg::kGdnRectName ||
         impl == kg::kGatedDeltaNetColumnsName || impl == kg::kGatedDeltaNetLanesName ||
-        impl == kg::kGatedDeltaNetChunkedName) {
+        impl == kg::kGatedDeltaNetChunkedName || impl == kg::kKdaStepName ||
+        impl == kg::kKdaChunkName) {
       found_fused = true;
     }
   }
@@ -907,8 +908,9 @@ TEST(ComponentsCatalogGpuTest, KdaProductionHeadDimAndMlaNoPeMatchFp64OnGpu) {
     }
     std::vector<std::string> implementations;
     RunCatalogTokenGpuCase(tc, false, &implementations);
-    EXPECT_TRUE(std::ranges::any_of(
-        implementations, [](const std::string& i) { return i == "ggml.gated_delta_net"; }));
+    EXPECT_TRUE(std::ranges::any_of(implementations, [](const std::string& i) {
+      return i == kg::kKdaStepName || i == kg::kKdaChunkName || i == "ggml.gated_delta_net";
+    }));
   }
 
   // 2. attention.mla v1 at Kimi-Linear's NoPE split-k_b/v_b geometry (q_lora_rank = 0,

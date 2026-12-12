@@ -3928,10 +3928,40 @@ TEST(GgmlLowerQwen38Test, GatedDeltaNetCapabilitiesSelectLanesColumnsUpstreamOrD
     EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kGatedDeltaNetName);
   }
 
-  // 5. s = 128, tokens = 24, vector gate [128, heads, tokens, 1] -> selects upstream
-  // ggml.gated_delta_net
+  // 5. s = 128, tokens = 24, vector gate [128, heads, tokens, 1] -> selects llmp.kda.step
   {
     auto [graph, q] = build_graph(128, 24, 4, 128);
+    const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
+    const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_GE(plan->steps.size(), 1U);
+    EXPECT_EQ(registry.at(plan->steps[0].implementation).name, kg::kKdaStepName);
+    EXPECT_TRUE(plan->steps[0].group.empty());
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    ASSERT_FALSE(lowered->plan.steps.empty());
+    EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kKdaStepName);
+  }
+
+  // 5b. s = 128, tokens = 32, vector gate [128, heads, tokens, 1] -> selects llmp.kda.chunk
+  {
+    auto [graph, q] = build_graph(128, 32, 4, 128);
+    const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
+    const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_GE(plan->steps.size(), 1U);
+    EXPECT_EQ(registry.at(plan->steps[0].implementation).name, kg::kKdaChunkName);
+    EXPECT_TRUE(plan->steps[0].group.empty());
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    ASSERT_FALSE(lowered->plan.steps.empty());
+    EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kKdaChunkName);
+  }
+
+  // 5c. s = 16, tokens = 24, vector gate [16, heads, tokens, 1] -> selects upstream
+  // ggml.gated_delta_net
+  {
+    auto [graph, q] = build_graph(16, 24, 4, 16);
     const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
     const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {});
     ASSERT_TRUE(plan) << plan.error().detail;
