@@ -31,7 +31,7 @@ namespace llmp::components::defs {
 namespace {
 
 constexpr std::array<std::string_view, 3> kPlacements{"sandwich", "pre", "bare"};
-constexpr std::array<std::string_view, 3> kActivations{"gelu_tanh", "silu", "relu2"};
+constexpr std::array<std::string_view, 4> kActivations{"gelu_tanh", "silu", "silu_clamp", "relu2"};
 
 constexpr ParamSpec Flag(std::string_view name, double fallback = 0.0) {
   return {.name = name,
@@ -80,6 +80,13 @@ constexpr std::array kParams{
               .least = 0.0,
               .most = 1e6,
               .fallback = 1.0},
+    // SwiGLU clamp bound (silu_clamp: min(gate, limit), clamp(up, -limit, limit)).
+    ParamSpec{.name = "limit",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1e6,
+              .fallback = 0.0},
 };
 
 enum : std::uint16_t { kNorm, kGate, kUp, kDown, kPostNorm, kConvBase, kConvProj };
@@ -123,6 +130,12 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const std::string_view act = in.params.Name("activation");
   if (ungated && act != "relu2") {
     return std::unexpected("ungated FFN requires relu2 activation");
+  }
+  if (act == "silu_clamp" && in.params.Real("limit") <= 0.0) {
+    return std::unexpected("silu_clamp FFN requires limit > 0");
+  }
+  if (act != "silu_clamp" && in.params.Given("limit")) {
+    return std::unexpected("limit applies to silu_clamp FFN only");
   }
   const std::uint64_t w = in.stage.width;
   const std::uint64_t h = Hidden(in);
@@ -177,7 +190,10 @@ constexpr std::array kSplits{SplitOption{.kind = SplitKind::kColumns,
                                          .state = {}}};
 
 ir::GluKind Kind(const Instance& in) {
-  return in.params.Name("activation") == "silu" ? ir::GluKind::kSwiGlu : ir::GluKind::kGeGluTanh;
+  const std::string_view act = in.params.Name("activation");
+  if (act == "silu") return ir::GluKind::kSwiGlu;
+  if (act == "silu_clamp") return ir::GluKind::kSwiGluClamp;
+  return ir::GluKind::kGeGluTanh;
 }
 
 std::expected<FragmentOut, std::string> Emit(Fragment& f) {
@@ -239,7 +255,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     }
   } else {
     const ir::TensorId gate = gated ? w(kGate) : ir::TensorId{};
-    down = moe::EmitGlu(b, h, gate, w(kUp), w(kDown), Kind(f.instance), 0.0F, Hidden(f.instance));
+    const float limit = F32(f.instance.params.Real("limit"));
+    down = moe::EmitGlu(b, h, gate, w(kUp), w(kDown), Kind(f.instance), limit, Hidden(f.instance));
   }
   if (conv.enabled()) {
     down =
@@ -344,8 +361,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
     }
   } else {
     std::span<const float> gate_w = gated ? io.weights.at(kGate) : std::span<const float>{};
+    const float limit = F32(in.params.Real("limit"));
     down = moe::GluReference(h, gate_w, io.weights.at(kUp), io.weights.at(kDown), width, hidden,
-                             Kind(in));
+                             Kind(in), limit);
   }
   if (conv.enabled()) {
     down = DynamicConvSide(conv, io.segments, down, conv_coefficients, io.weights.at(kConvBase), 1);

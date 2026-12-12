@@ -517,10 +517,12 @@ struct PinnedStops {
 // probe would join into one unfindable stop. The one stop is <|END_OF_TURN_TOKEN|>, the GGUF's
 // eos_token_id 255001 (llama.cpp lists it as an end-of-generation token). 3732db8c...:
 // bartowski/c4ai-command-r7b-12-2024-GGUF@bfc7a934 default tokenizer.chat_template.
-constexpr std::array<PinnedStops, 3> kPinnedStops{{
+constexpr std::array<PinnedStops, 4> kPinnedStops{{
     {"a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146",
      {"<|return|>", "<|call|>", "<|endoftext|>"}},
     {"d63ad536c3c81880043e22ec7fd08db42b4d8fb7c89c7138bc562bfa25281375",
+     {"<|endoftext|>", "<|user|>", "<|observation|>"}},
+    {"2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4",
      {"<|endoftext|>", "<|user|>", "<|observation|>"}},
     {"3732db8c378e5817a7b03183b0d80baaebce13a59b3a947336fd70572ce94ef3", {"<|END_OF_TURN_TOKEN|>"}},
 }};

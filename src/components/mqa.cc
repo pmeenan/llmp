@@ -1566,6 +1566,30 @@ std::expected<void, std::string> EmitBlockStarts(const StepInput& input,
                         std::numeric_limits<std::uint32_t>::max(), nullptr, nullptr, &out);
 }
 
+std::uint64_t CountTailCells(const HostInputSpec& spec, std::span<const SegmentRows> segments,
+                             std::uint8_t segment, const CellKey& /*cells*/) {
+  return std::uint64_t{segments[segment].rows} * (spec.ratio > 1 ? spec.ratio - 1 : 0);
+}
+
+std::expected<void, std::string> EmitTailCells(const StepInput& input,
+                                               const planner::StepShape& shape,
+                                               InputValueSink& out) {
+  if (input.segment >= shape.segments.size() || input.ratio < 2) {
+    return std::unexpected("tail cells of an invalid segment or ratio");
+  }
+  const planner::Segment& s = shape.segments[input.segment];
+  const std::uint64_t ratio = input.ratio;
+  for (std::uint32_t r = 0; r < s.rows; ++r) {
+    const std::uint64_t pos = std::uint64_t{s.past} + r;
+    const std::uint64_t base = ((pos + 1) / ratio) * ratio;
+    for (std::uint64_t j = 0; j + 1 < ratio; ++j) {
+      const std::uint64_t t = base + j;
+      out.push_back(t <= pos ? static_cast<std::int64_t>(t + 1) : std::int64_t{0});
+    }
+  }
+  return out.Finish();
+}
+
 std::expected<void, std::string> ValidateCompressorInput(const StepInput& input,
                                                          const planner::StepShape& shape) {
   const HostInputDef* def = input.host.def;
@@ -1573,13 +1597,16 @@ std::expected<void, std::string> ValidateCompressorInput(const StepInput& input,
   const bool kept = def == &CompressorKeptRowsInput() || def == &CompressorKeptCellsInput();
   const bool pool = def == &CompressorPoolReadsInput();
   const bool block_cells = def == &CompressorBlockCellsInput();
+  const bool tail = def == &CompressorTailCellsInput();
   const auto& cells = input.cells;
   constexpr auto max = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
   if (input.read != 0 || input.sections != 1 ||
       (phases ? input.segment != ir::kJoinedSegment : input.segment >= shape.segments.size()) ||
       cells.capacity > max || input.ring != cells.capacity || cells.frozen || cells.fixed ||
       cells.per_row || cells.first_row != 0 ||
-      (kept ? input.ratio != 0 || input.overlap : input.ratio == 0 || input.ratio > max) ||
+      (kept ? input.ratio != 0 || input.overlap
+            : (tail ? input.ratio < 2 || input.ratio > max || input.overlap
+                    : input.ratio == 0 || input.ratio > max)) ||
       (kept || pool
            ? !cells.ring || !cells.recent || cells.positions || cells.block != 0 ||
                  cells.capacity == 0
@@ -1665,6 +1692,17 @@ const HostInputDef& CompressorBlockStartsInput() {
       .count = CountCompressorBlocks,
       .validate = ValidateCompressorInput,
       .emit = EmitBlockStarts,
+  };
+  return kDef;
+}
+
+const HostInputDef& CompressorTailCellsInput() {
+  static constexpr HostInputDef kDef{
+      .name = "tail_cells",
+      .encoding = format::Encoding::kI32,
+      .count = CountTailCells,
+      .validate = ValidateCompressorInput,
+      .emit = EmitTailCells,
   };
   return kDef;
 }

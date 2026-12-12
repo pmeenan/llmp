@@ -340,6 +340,10 @@ const HostInputDef& CompressorKeptCellsInput();
 const HostInputDef& CompressorPoolReadsInput();
 const HostInputDef& CompressorBlockCellsInput();
 const HostInputDef& CompressorBlockStartsInput();
+// For each row r of a segment (position p = past + r), the (ratio - 1) tail
+// positions [base, base + ratio - 2] where base = ((p + 1) / ratio) * ratio,
+// shifted by +1 (so valid tail pos t maps to t + 1, and t > p maps to dummy 0).
+const HostInputDef& CompressorTailCellsInput();
 // A segment's last committed position in a position ring: `(past - 1) % capacity`
 // (0 when past == 0), one I32 element per segment.
 const HostInputDef& AnchorCellInput();

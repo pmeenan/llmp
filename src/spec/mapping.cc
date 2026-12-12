@@ -38,6 +38,7 @@
 #include "spec/mappings/gemma2.h"
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
+#include "spec/mappings/glm5.h"
 #include "spec/mappings/inkling.h"
 #include "spec/mappings/kokoro.h"
 #include "spec/mappings/lfm2.h"
@@ -2020,6 +2021,7 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::KimiLinearMapping(),
                                  &mappings::DeepSeek2Mapping(),
                                  &mappings::Mistral4Mapping(),
+                                 &mappings::Glm5NextMapping(),
                                  &mappings::QwenImageVaeMapping(),
                                  &mappings::MiniMaxH3VaeEncoderMapping(),
                                  &mappings::MingTransformerMapping(),

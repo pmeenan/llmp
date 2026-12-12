@@ -2754,11 +2754,13 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
   // - 41cff9af...: brandonmusic/GLM-5.3-Flash-tr3-4bpw@5ab363a8 (chat_template.jinja)
   // - 0c4099f3...: local-inference-lab/GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD@dec48abd
   //   (chat_template.jinja)
+  // - 2614a3c8...: Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw@f286c77a (chat_template.jinja)
   // - d63ad536...: unsloth/GLM-4.7-Flash-GGUF@0d32489e (GGUF tokenizer.chat_template; also
   //   zai-org/GLM-4.7-Flash@7dd20894)
   if (sha256 == "34d5ee66b12fa6446cdae131c352b8f68cd85369e0e6fda115583805fada3891" ||
       sha256 == "41cff9af7b3a86c96751b107a8444f245fbda0bd5320b636a5bb1f7f4ba1a5c3" ||
       sha256 == "0c4099f3382d6c92700dfb99725025360966fd73032f0ecf32377c0d9e6309c5" ||
+      sha256 == "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4" ||
       sha256 == "d63ad536c3c81880043e22ec7fd08db42b4d8fb7c89c7138bc562bfa25281375")
     return &GlmToolCalls();
 

@@ -13,9 +13,11 @@
 #include <cmath>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "base/check.h"
@@ -149,6 +151,37 @@ constexpr std::array kParams{
               .least = 0,
               .most = 1LL << 30,
               .fallback = 0.0},
+    // DeepSeek Sparse Attention (DSA) learned kpool indexer (GLM-5.3-Flash):
+    // compresses non-overlapping groups of `index_kpool` tokens into one key,
+    // scores complete causal groups with `index_heads` queries of width
+    // `index_dim`, selects top `index_topk / index_kpool` groups expanded to
+    // token positions, and optionally always selects the incomplete tail.
+    Flag("indexer"),
+    ParamSpec{.name = "index_heads",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1024,
+              .fallback = 0.0},
+    ParamSpec{.name = "index_dim",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1024,
+              .fallback = 0.0},
+    ParamSpec{.name = "index_topk",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1LL << 20,
+              .fallback = 0.0},
+    ParamSpec{.name = "index_kpool",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 64,
+              .fallback = 0.0},
+    Flag("index_select_tail"),
 };
 
 enum : std::uint16_t {
@@ -164,6 +197,13 @@ enum : std::uint16_t {
   kPostNorm,
   kKB,
   kVB,
+  kIdxQ,
+  kIdxK,
+  kIdxKNorm,
+  kIdxKNormBias,
+  kIdxWeights,
+  kIdxGate,
+  kIdxApe,
 };
 
 constexpr std::array kRoles{
@@ -191,6 +231,13 @@ constexpr std::array kRoles{
                .derived = kZeroCenteredNorm},
     WeightRole{.name = "k_b", .ordering_fold = "mla.kv_b_split"},
     WeightRole{.name = "v_b", .ordering_fold = "mla.kv_b_split"},
+    WeightRole{.name = "idx_q"},
+    WeightRole{.name = "idx_k"},
+    WeightRole{.name = "idx_k_norm", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "idx_k_norm_bias", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "idx_weights"},
+    WeightRole{.name = "idx_gate"},
+    WeightRole{.name = "idx_ape", .encodings = kNormEncodings, .f32_read = true},
 };
 
 struct Dims {
@@ -220,6 +267,12 @@ struct Dims {
   bool split_kv_b = false;
   bool nope = false;
   bool plain_softmax = false;
+  bool indexer = false;
+  std::uint64_t index_heads = 0;
+  std::uint64_t index_dim = 0;
+  std::uint64_t index_topk = 0;
+  std::uint32_t index_kpool = 0;
+  bool index_select_tail = false;
   std::uint64_t qk_dim() const { return qk_nope_dim + qk_rope_dim; }
 };
 
@@ -257,6 +310,12 @@ Dims DimsOf(const Instance& in) {
       .split_kv_b = p.Flag("split_kv_b"),
       .nope = p.Flag("nope"),
       .plain_softmax = p.Flag("plain_softmax"),
+      .indexer = p.Flag("indexer"),
+      .index_heads = static_cast<std::uint64_t>(p.Int("index_heads")),
+      .index_dim = static_cast<std::uint64_t>(p.Int("index_dim")),
+      .index_topk = static_cast<std::uint64_t>(p.Int("index_topk")),
+      .index_kpool = static_cast<std::uint32_t>(p.Int("index_kpool")),
+      .index_select_tail = p.Flag("index_select_tail"),
   };
 }
 
@@ -385,6 +444,18 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.attn_temp_scale > 0.0F && d.attn_temp_length == 0) {
     return std::unexpected("attention.mla attn_temp_scale needs a positive attn_temp_length");
   }
+  if (d.indexer) {
+    if (d.q_lora_rank == 0 || d.index_heads == 0 || d.index_dim == 0 || d.index_topk == 0 ||
+        d.index_kpool < 2 || d.index_topk % d.index_kpool != 0) {
+      return std::unexpected(
+          "attention.mla indexer requires q_lora_rank > 0, index_heads > 0, index_dim > 0, "
+          "index_kpool >= 2, and index_topk a positive multiple of index_kpool");
+    }
+  } else if (in.params.Given("index_heads") || in.params.Given("index_dim") ||
+             in.params.Given("index_topk") || in.params.Given("index_kpool") ||
+             in.params.Given("index_select_tail")) {
+    return std::unexpected("attention.mla indexer parameters require indexer=true");
+  }
   if (const std::uint64_t used = d.kv_lora_rank + d.qk_rope_dim;
       d.kv_a_width != used && d.kv_a_width != (used + 127) / 128 * 128) {
     return std::unexpected(
@@ -445,80 +516,134 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     out.push_back(Role(kKvB, {d.kv_lora_rank, d.heads * (d.qk_nope_dim + d.v_dim)}));
   }
   out.push_back(Role(kOutput, {d.heads * d.v_dim, w}));
+  if (d.indexer) {
+    out.push_back(Role(kIdxQ, {d.q_lora_rank, d.index_heads * d.index_dim}));
+    out.push_back(Role(kIdxK, {w, d.index_dim}));
+    out.push_back(Role(kIdxKNorm, {d.index_dim}));
+    out.push_back(Role(kIdxKNormBias, {d.index_dim}));
+    out.push_back(Role(kIdxWeights, {w, d.index_heads}));
+    out.push_back(Role(kIdxGate, {w, d.index_dim}));
+    out.push_back(Role(kIdxApe, {d.index_dim, d.index_kpool}));
+  }
   if (d.placement == "sandwich") {
     out.push_back(Role(kPostNorm, {w}));
   }
   return out;
 }
 
+std::uint32_t IndexStateBase(const Dims& d) { return IsLatentCache(d) ? 1U : 2U; }
+
+std::uint32_t IndexCellPad() { return model::StateTensorContract{}.cell_pad; }
+
 model::StateContract State(const Instance& in) {
   const Dims d = DimsOf(in);
   const auto enc = KvEncodingOf(d.kv_encoding);
   const auto rollback =
       d.rollback == "snapshot" ? model::Rollback::kSnapshot : model::Rollback::kTruncate;
+  model::StateContract c;
   if (IsLatentCache(d)) {
     const std::uint64_t row_elems = enc == format::Encoding::kF8E4M3
                                         ? MlaFp8CellBytes(d.kv_lora_rank, d.qk_rope_dim)
                                         : (d.kv_lora_rank + d.qk_rope_dim);
     const auto k_cells = model::CellBytes(enc, row_elems);
     base::Check(k_cells.has_value(), "validated mla latent cell geometry");
-    return {
-        .tensors =
-            {
-                model::StateTensorContract{
-                    .name = "k",
-                    .kind = model::StateKind::kKv,
-                    .encoding = enc,
-                    .cell_bytes = *k_cells,
-                    .cells = model::CellRule::kPerPosition,
-                    .rollback = rollback,
-                    .replayable = d.replayable,
-                    .mla_fp8_split = (enc == format::Encoding::kF8E4M3),
-                },
-            },
-    };
+    c.tensors.push_back(model::StateTensorContract{
+        .name = "k",
+        .kind = model::StateKind::kKv,
+        .encoding = enc,
+        .cell_bytes = *k_cells,
+        .cells = model::CellRule::kPerPosition,
+        .rollback = rollback,
+        .replayable = d.replayable,
+        .mla_fp8_split = (enc == format::Encoding::kF8E4M3),
+    });
+  } else {
+    const auto k_cells = model::CellBytes(enc, d.heads * d.qk_dim());
+    const auto v_cells = model::CellBytes(enc, d.heads * d.v_dim);
+    base::Check(k_cells.has_value() && v_cells.has_value(),
+                "validated mla expanded cell geometry");
+    c.tensors.push_back(model::StateTensorContract{
+        .name = "k",
+        .kind = model::StateKind::kKv,
+        .encoding = enc,
+        .cell_bytes = *k_cells,
+        .cells = model::CellRule::kPerPosition,
+        .rollback = rollback,
+        .replayable = d.replayable,
+    });
+    c.tensors.push_back(model::StateTensorContract{
+        .name = "v",
+        .kind = model::StateKind::kKv,
+        .encoding = enc,
+        .cell_bytes = *v_cells,
+        .cells = model::CellRule::kPerPosition,
+        .rollback = rollback,
+        .replayable = d.replayable,
+    });
   }
-  const auto k_cells = model::CellBytes(enc, d.heads * d.qk_dim());
-  const auto v_cells = model::CellBytes(enc, d.heads * d.v_dim);
-  base::Check(k_cells.has_value() && v_cells.has_value(), "validated mla expanded cell geometry");
-  return {
-      .tensors =
-          {
-              model::StateTensorContract{
-                  .name = "k",
-                  .kind = model::StateKind::kKv,
-                  .encoding = enc,
-                  .cell_bytes = *k_cells,
-                  .cells = model::CellRule::kPerPosition,
-                  .rollback = rollback,
-                  .replayable = d.replayable,
-              },
-              model::StateTensorContract{
-                  .name = "v",
-                  .kind = model::StateKind::kKv,
-                  .encoding = enc,
-                  .cell_bytes = *v_cells,
-                  .cells = model::CellRule::kPerPosition,
-                  .rollback = rollback,
-                  .replayable = d.replayable,
-              },
-          },
-  };
+  if (d.indexer) {
+    const auto idx_bytes = model::CellBytes(format::Encoding::kF16, d.index_dim);
+    base::Check(idx_bytes.has_value(), "validated mla indexer cell geometry");
+    c.tensors.push_back(model::StateTensorContract{
+        .name = "index",
+        .kind = model::StateKind::kIndex,
+        .encoding = format::Encoding::kF16,
+        .cell_bytes = *idx_bytes,
+        .cells = model::CellRule::kPerBlock,
+        .block_ratio = d.index_kpool,
+        .cell_pad = IndexCellPad(),
+        .basis = model::BlockBasis::kPositions,
+        .dummy_last = true,
+        .rollback = model::Rollback::kSnapshot,
+    });
+    for (const char* part : {"index_kv", "index_score"}) {
+      c.tensors.push_back(model::StateTensorContract{
+          .name = part,
+          .kind = model::StateKind::kCompressor,
+          .encoding = format::Encoding::kF32,
+          .cell_bytes = d.index_dim * 4,
+          .cells = model::CellRule::kPositionRing,
+          .fixed_cells = d.index_kpool,
+          .rollback = model::Rollback::kSnapshot,
+      });
+    }
+  }
+  return c;
 }
 
-std::vector<MaskUse> Masks(const Instance& /*in*/) { return {{.tensor = 0, .window = 0}}; }
+std::vector<MaskUse> Masks(const Instance& in) {
+  const Dims d = DimsOf(in);
+  std::vector<MaskUse> out{{.tensor = 0, .window = 0}};
+  if (d.indexer) {
+    out.push_back({.tensor = static_cast<std::uint16_t>(IndexStateBase(d)), .window = 0});
+  }
+  return out;
+}
 
 CellKey CellsOf(const Fragment& f, std::size_t tensor) {
   return {.capacity = f.b.tensor(f.State(0, tensor)).ne(1), .ring = false, .frozen = false};
 }
 
 constexpr std::array kHeadRoles{
-    RoleSplit{.role = kQ, .dim = 1},         RoleSplit{.role = kQa, .dim = 0xFF},
-    RoleSplit{.role = kQaNorm, .dim = 0xFF}, RoleSplit{.role = kQb, .dim = 1},
-    RoleSplit{.role = kKvA, .dim = 0xFF},    RoleSplit{.role = kKvANorm, .dim = 0xFF},
-    RoleSplit{.role = kKvB, .dim = 1},       RoleSplit{.role = kOutput, .dim = 0},
-    RoleSplit{.role = kNorm, .dim = 0xFF},   RoleSplit{.role = kPostNorm, .dim = 0xFF},
-    RoleSplit{.role = kKB, .dim = 2},        RoleSplit{.role = kVB, .dim = 2},
+    RoleSplit{.role = kQ, .dim = 1},
+    RoleSplit{.role = kQa, .dim = 0xFF},
+    RoleSplit{.role = kQaNorm, .dim = 0xFF},
+    RoleSplit{.role = kQb, .dim = 1},
+    RoleSplit{.role = kKvA, .dim = 0xFF},
+    RoleSplit{.role = kKvANorm, .dim = 0xFF},
+    RoleSplit{.role = kKvB, .dim = 1},
+    RoleSplit{.role = kOutput, .dim = 0},
+    RoleSplit{.role = kNorm, .dim = 0xFF},
+    RoleSplit{.role = kPostNorm, .dim = 0xFF},
+    RoleSplit{.role = kKB, .dim = 2},
+    RoleSplit{.role = kVB, .dim = 2},
+    RoleSplit{.role = kIdxQ, .dim = 0xFF},
+    RoleSplit{.role = kIdxK, .dim = 0xFF},
+    RoleSplit{.role = kIdxKNorm, .dim = 0xFF},
+    RoleSplit{.role = kIdxKNormBias, .dim = 0xFF},
+    RoleSplit{.role = kIdxWeights, .dim = 0xFF},
+    RoleSplit{.role = kIdxGate, .dim = 0xFF},
+    RoleSplit{.role = kIdxApe, .dim = 0xFF},
 };
 constexpr std::array kExpandedHeadState{StateSplit{.tensor = 0, .dim = 0},
                                         StateSplit{.tensor = 1, .dim = 0}};
@@ -727,6 +852,312 @@ void BoundMixedStep(const Dims& d, const StepContext& step, const CellKey& cells
   groups = fits(single) ? std::move(single) : std::vector<std::uint64_t>(groups.size(), 0);
 }
 
+void EmitIndexerCompressor(Fragment& f, const Dims& d, F32Parameters<kRoles.size()>& parameters,
+                           ir::TensorId in_stream) {
+  ir::Builder& b = f.b;
+  const std::uint32_t idx_base = IndexStateBase(d);
+  const std::uint32_t idx_cache = idx_base;
+  const std::uint32_t idx_ring_kv = idx_base + 1;
+  const std::uint32_t idx_ring_score = idx_base + 2;
+  const std::uint32_t ratio = d.index_kpool;
+  const std::uint64_t dim = d.index_dim;
+
+  b.SetJoined();
+  const ir::TensorId k_raw = b.MatMul(f.Weight(kIdxK), in_stream);
+  const ir::TensorId idx_kv =
+      b.Add(b.Mul(b.LayerNorm(k_raw, 1e-6F), parameters.Get(kIdxKNorm, false)),
+            parameters.Get(kIdxKNormBias, false));
+  const ir::TensorId idx_gate = b.MatMul(f.Weight(kIdxGate), in_stream);
+  const ir::TensorId idx_ape =
+      b.GetRows(parameters.Get(kIdxApe, false),
+                f.step.HostInput({.def = &CompressorPhasesInput(), .ratio = ratio}));
+  const ir::TensorId idx_score = b.Add(idx_gate, idx_ape);
+
+  const auto seg_slice = [&](ir::TensorId t, const SegmentRows& seg) {
+    const ir::TensorDesc td = Desc(b, t);
+    const format::Shape sh = Shape({dim, seg.rows});
+    return b.View(t, sh, ViewStrides(td.nb[0], td.nb[1], 0, sh),
+                  std::uint64_t{seg.first_row} * td.nb[1]);
+  };
+
+  for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
+    const SegmentRows& seg = f.step.segments()[s];
+    b.SetOwner(static_cast<std::uint8_t>(s));
+    const CellKey ring_key{
+        .capacity = b.tensor(f.State(s, idx_ring_kv)).ne(1), .ring = true, .recent = true};
+    const CellKey cache_key{.capacity = b.tensor(f.State(s, idx_cache)).ne(1),
+                            .block = ratio,
+                            .positions = true,
+                            .cell_pad = IndexCellPad()};
+    const std::uint64_t blocks = CompressorBlocks(seg.rows, seg.past, ratio, /*overlap=*/false);
+    const auto pool_input = [&](std::uint32_t ring_tensor, ir::TensorId seg_rows) {
+      const ir::TensorId state = f.State(s, ring_tensor);
+      const ir::TensorDesc sd = Desc(b, state);
+      const format::Shape whole_sh = Shape({sd.ne(0), sd.ne(1)});
+      const ir::TensorId whole =
+          b.View(state, whole_sh, ViewStrides(sd.nb[0], sd.nb[1], 0, whole_sh), 0);
+      const ir::TensorId joined = b.Concat(whole, seg_rows, 1);
+      const ir::TensorId picked = b.GetRows(
+          joined,
+          f.step.HostInput(
+              {.def = &CompressorPoolReadsInput(), .ratio = ratio, .overlap = false}, s, ring_key));
+      return b.Reshape(picked, Shape({dim, ratio, blocks}));
+    };
+    const ir::TensorId seg_kv = seg_slice(idx_kv, seg);
+    const ir::TensorId seg_score = seg_slice(idx_score, seg);
+    const ir::TensorId pooled =
+        b.Pool(pool_input(idx_ring_kv, seg_kv), pool_input(idx_ring_score, seg_score),
+               {.ratio = ratio, .kind = ir::PoolKind::kSoftmax});
+    const ir::TensorId stored = b.Reshape(pooled, Shape({dim, blocks}));
+    EmitKvCacheStore(
+        b, f.State(s, idx_cache), stored,
+        f.step.HostInput({.def = &CompressorBlockCellsInput(), .ratio = ratio, .overlap = false}, s,
+                         cache_key),
+        format::Encoding::kF16);
+    const ir::TensorId kept_rows = f.step.HostInput({.def = &CompressorKeptRowsInput()}, s, ring_key);
+    const ir::TensorId kept_cells =
+        f.step.HostInput({.def = &CompressorKeptCellsInput()}, s, ring_key);
+    b.CacheStore(f.State(s, idx_ring_kv), b.GetRows(seg_kv, kept_rows), kept_cells);
+    b.CacheStore(f.State(s, idx_ring_score), b.GetRows(seg_score, kept_rows), kept_cells);
+    b.SetJoined();
+  }
+}
+
+std::expected<ir::TensorId, std::string> EmitIndexerSparseMask(
+    Fragment& f, const Dims& d, std::size_t s, std::uint64_t read, ir::TensorId causal_mask,
+    ir::TensorId idx_q, ir::TensorId idx_w) {
+  ir::Builder& b = f.b;
+  const SegmentRows& seg = f.step.segments()[s];
+  const std::uint32_t idx_cache = IndexStateBase(d);
+  const std::uint32_t ratio = d.index_kpool;
+  const CellKey cache_key{.capacity = b.tensor(f.State(s, idx_cache)).ne(1),
+                          .block = ratio,
+                          .positions = true,
+                          .cell_pad = IndexCellPad()};
+  const std::uint64_t read_groups = f.step.ReadCells(s, cache_key);
+  auto group_mask_res = f.step.Mask(s, cache_key, 0);
+  if (!group_mask_res) return std::unexpected(group_mask_res.error());
+  const ir::TensorDesc gmd = Desc(b, *group_mask_res);
+  const format::Shape gm_sh = Shape({gmd.ne(0), seg.rows});
+  const ir::TensorId gmask =
+      b.View(*group_mask_res, gm_sh, ViewStrides(gmd.nb[0], gmd.nb[1], 0, gm_sh), 0);
+
+  const ir::TensorId cache = f.State(s, idx_cache);
+  const ir::TensorDesc cd = Desc(b, cache);
+  const ir::TensorId keys = b.View(cache, Shape({cd.ne(0), 1, read_groups, 1}),
+                                   {cd.nb[0], cd.nb[1], cd.nb[1], cd.nb[1] * cd.ne(1)}, 0);
+
+  const ir::TensorDesc qd = Desc(b, idx_q);
+  const ir::TensorId q_seg =
+      b.View(idx_q, Shape({d.index_dim, d.index_heads, seg.rows, 1}),
+             {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2] * seg.rows},
+             std::uint64_t{seg.first_row} * qd.nb[2]);
+  const ir::TensorDesc wd = Desc(b, idx_w);
+  const format::Shape w_sh = Shape({d.index_heads, seg.rows, 1, 1});
+  const ir::TensorId w_seg = b.View(idx_w, w_sh, ViewStrides(wd.nb[0], wd.nb[1], 0, w_sh),
+                                    std::uint64_t{seg.first_row} * wd.nb[1]);
+
+  const ir::TensorId scores = b.IndexScore(q_seg, keys, w_seg, gmask);
+  const std::uint64_t top_groups = std::min(read_groups, d.index_topk / ratio);
+  const ir::TensorId best = b.Cont(b.TopK(scores, static_cast<std::uint32_t>(top_groups)));
+  const ir::TensorDesc bd = Desc(b, best);
+  const ir::TensorId best3 = b.View(best, Shape({top_groups, seg.rows, 1, 1}),
+                                    {bd.nb[0], bd.nb[1], bd.nb[2], bd.nb[3]}, 0);
+
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  const ir::TensorId zeros =
+      b.Fill(Shape({1, top_groups, seg.rows, 1}), 0.0F, format::Encoding::kF16);
+  const ir::TensorId all = b.Fill(Shape({read_groups, seg.rows}), neg_inf, format::Encoding::kF16);
+  const ir::TensorDesc ad = Desc(b, all);
+  const ir::TensorId all4 = b.View(all, Shape({1, read_groups, seg.rows, 1}),
+                                   {ad.nb[0], ad.nb[0], ad.nb[1], ad.nb[2]}, 0);
+  const ir::TensorId masked = b.CacheStore(all4, zeros, best3);
+  const ir::TensorDesc md = Desc(b, masked);
+  const ir::TensorId group_rows = b.View(masked, Shape({read_groups, seg.rows, 1, 1}),
+                                         {md.nb[0], md.nb[2], md.nb[3], md.nb[3]}, 0);
+  const ir::TensorId group_sel = b.Add(group_rows, gmask);
+
+  // Expand each group selection into `ratio` contiguous token positions.
+  const ir::TensorId g3 = b.Reshape(group_sel, Shape({1, read_groups, seg.rows, 1}));
+  const ir::TensorId rep = b.Repeat(g3, Shape({ratio, read_groups, seg.rows, 1}));
+  const std::uint64_t exp_cols = read_groups * ratio;
+  const ir::TensorId exp2 = b.Reshape(rep, Shape({exp_cols, seg.rows}));
+
+  ir::TensorId tok = exp2;
+  if (exp_cols < read) {
+    tok = b.Concat(
+        exp2, b.Fill(Shape({read - exp_cols, seg.rows}), neg_inf, format::Encoding::kF16), 0);
+  } else if (exp_cols > read) {
+    const ir::TensorDesc ed = Desc(b, exp2);
+    const format::Shape sh = Shape({read, seg.rows});
+    tok = b.Cont(b.View(exp2, sh, ViewStrides(ed.nb[0], ed.nb[1], 0, sh), 0));
+  }
+
+  if (d.index_select_tail) {
+    const ir::TensorId padded =
+        b.Concat(b.Fill(Shape({1, seg.rows}), neg_inf, format::Encoding::kF16), tok, 0);
+    const ir::TensorDesc pd = Desc(b, padded);
+    const ir::TensorId pad4 = b.View(padded, Shape({1, 1 + read, seg.rows, 1}),
+                                     {pd.nb[0], pd.nb[0], pd.nb[1], pd.nb[2]}, 0);
+    const ir::TensorId tail_zeros =
+        b.Fill(Shape({1, ratio - 1, seg.rows, 1}), 0.0F, format::Encoding::kF16);
+    const ir::TensorId tail_ids = b.Reshape(
+        f.step.HostInput({.def = &CompressorTailCellsInput(), .ratio = ratio}, s),
+        Shape({ratio - 1, seg.rows, 1, 1}));
+    const ir::TensorId with_tail = b.CacheStore(pad4, tail_zeros, tail_ids);
+    const ir::TensorDesc wt_d = Desc(b, with_tail);
+    tok = b.Cont(b.View(with_tail, Shape({read, seg.rows, 1, 1}),
+                        {wt_d.nb[1], wt_d.nb[2], wt_d.nb[3], wt_d.nb[3]}, wt_d.nb[1]));
+  }
+
+  const ir::TensorDesc cm_d = Desc(b, causal_mask);
+  const format::Shape cm_sh = Shape({cm_d.ne(0), seg.rows});
+  const ir::TensorId cm_rows =
+      b.View(causal_mask, cm_sh, ViewStrides(cm_d.nb[0], cm_d.nb[1], 0, cm_sh), 0);
+  return b.Add(tok, cm_rows);
+}
+
+// Reference DSA kpool indexer: updates compressed index cache and rings for
+// each segment, and populates `visible_per_row` (1 = attended, 0 = masked).
+void RunIndexerReference(const RefIO& io, const Dims& d,
+                         const std::vector<double>& in_stream, const std::vector<double>& q_resid,
+                         std::span<const float> w_idx_q, std::span<const float> w_idx_k,
+                         std::span<const float> w_idx_knorm,
+                         std::span<const float> w_idx_knorm_bias,
+                         std::span<const float> w_idx_weights, std::span<const float> w_idx_gate,
+                         std::span<const float> w_idx_ape,
+                         std::vector<std::vector<std::uint8_t>>& visible_per_row) {
+  const std::uint64_t rows = io.rows();
+  const std::uint64_t dim = d.index_dim;
+  const std::uint32_t ratio = d.index_kpool;
+  const std::uint32_t idx_base = IndexStateBase(d);
+
+  std::vector<double> k_all = Product(w_idx_k, d.width, dim, in_stream);
+  LayerRows(k_all, dim, 1e-6, w_idx_knorm);
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    for (std::uint64_t i = 0; i < dim; ++i) {
+      k_all[(r * dim) + i] += static_cast<double>(w_idx_knorm_bias[i]);
+    }
+  }
+  const std::vector<double> gate_all = Product(w_idx_gate, d.width, dim, in_stream);
+  const std::vector<double> q_all = Product(w_idx_q, d.q_lora_rank, d.index_heads * dim, q_resid);
+  const std::vector<double> w_all = Product(w_idx_weights, d.width, d.index_heads, in_stream);
+  const double score_scale = 1.0 / std::sqrt(static_cast<double>(dim * d.index_heads));
+
+  visible_per_row.resize(rows);
+  std::uint64_t cur_row = 0;
+  for (std::size_t si = 0; si < io.segments.size(); ++si) {
+    const RefSegment& seg = io.segments[si];
+    auto& idx_cache = const_cast<RefIO&>(io).state[si].at(idx_base);
+    auto& ring_kv = const_cast<RefIO&>(io).state[si].at(idx_base + 1);
+    auto& ring_score = const_cast<RefIO&>(io).state[si].at(idx_base + 2);
+
+    const std::uint64_t end = seg.past + seg.rows;
+    // Build score = gate + ape[pos % ratio] and update rings + completed blocks.
+    std::vector<double> seg_scores(seg.rows * dim);
+    for (std::uint64_t t = 0; t < seg.rows; ++t) {
+      const std::uint64_t r = cur_row + t;
+      const std::uint64_t phase = (seg.past + t) % ratio;
+      for (std::uint64_t i = 0; i < dim; ++i) {
+        seg_scores[(t * dim) + i] =
+            gate_all[(r * dim) + i] + static_cast<double>(w_idx_ape[(phase * dim) + i]);
+      }
+    }
+    const auto kv_at = [&](std::uint64_t pos, std::uint64_t i) -> double {
+      if (pos >= seg.past && pos < end) {
+        return k_all[((cur_row + (pos - seg.past)) * dim) + i];
+      }
+      return ring_kv[((pos % ratio) * dim) + i];
+    };
+    const auto sc_at = [&](std::uint64_t pos, std::uint64_t i) -> double {
+      if (pos >= seg.past && pos < end) {
+        return seg_scores[((pos - seg.past) * dim) + i];
+      }
+      return ring_score[((pos % ratio) * dim) + i];
+    };
+    for (std::uint64_t blk = seg.past / ratio; blk < end / ratio; ++blk) {
+      const std::uint64_t start = blk * ratio;
+      for (std::uint64_t i = 0; i < dim; ++i) {
+        double mx = -std::numeric_limits<double>::infinity();
+        for (std::uint32_t j = 0; j < ratio; ++j) mx = std::max(mx, sc_at(start + j, i));
+        double denom = 0.0;
+        std::array<double, 64> wts{};
+        for (std::uint32_t j = 0; j < ratio; ++j) {
+          wts[j] = std::exp(sc_at(start + j, i) - mx);
+          denom += wts[j];
+        }
+        double acc = 0.0;
+        for (std::uint32_t j = 0; j < ratio; ++j) {
+          acc += (wts[j] / denom) * kv_at(start + j, i);
+        }
+        idx_cache[(blk * dim) + i] = Stored(format::Encoding::kF16, acc);
+      }
+    }
+    const std::uint64_t completed = (end / ratio) - (seg.past / ratio);
+    const std::uint64_t want = CompressorBlocks(seg.rows, seg.past, ratio, /*overlap=*/false);
+    if (completed + 1 == want) {
+      const std::uint64_t dummy_cell = (idx_cache.size() / dim) - 1;
+      for (std::uint64_t i = 0; i < dim; ++i) {
+        idx_cache[(dummy_cell * dim) + i] = Stored(format::Encoding::kF16, kv_at(seg.past, i));
+      }
+    }
+    const std::uint64_t kept = std::min<std::uint64_t>(seg.rows, ratio);
+    for (std::uint64_t t = seg.rows - kept; t < seg.rows; ++t) {
+      const std::uint64_t slot = (seg.past + t) % ratio;
+      for (std::uint64_t i = 0; i < dim; ++i) {
+        ring_kv[(slot * dim) + i] =
+            Stored(format::Encoding::kF32, k_all[((cur_row + t) * dim) + i]);
+        ring_score[(slot * dim) + i] =
+            Stored(format::Encoding::kF32, seg_scores[(t * dim) + i]);
+      }
+    }
+
+    const std::uint64_t group_budget = d.index_topk / ratio;
+    for (std::uint64_t t = 0; t < seg.rows; ++t) {
+      const std::uint64_t r = cur_row + t;
+      const std::uint64_t pos = seg.past + t;
+      const std::uint64_t read_cells = pos + 1;
+      const std::uint64_t complete_groups = read_cells / ratio;
+      if (d.index_select_tail && read_cells <= d.index_topk) {
+        visible_per_row[r].assign(read_cells, 1);
+        continue;
+      }
+      visible_per_row[r].assign(read_cells, 0);
+      if (complete_groups <= group_budget) {
+        for (std::uint64_t p = 0; p < complete_groups * ratio; ++p) visible_per_row[r][p] = 1;
+      } else {
+        std::vector<std::pair<double, std::uint64_t>> scored;
+        scored.reserve(complete_groups);
+        for (std::uint64_t g = 0; g < complete_groups; ++g) {
+          double total = 0.0;
+          for (std::uint64_t h = 0; h < d.index_heads; ++h) {
+            double dot = 0.0;
+            for (std::uint64_t i = 0; i < dim; ++i) {
+              dot += q_all[(r * d.index_heads * dim) + (h * dim) + i] * idx_cache[(g * dim) + i];
+            }
+            if (dot > 0.0) {
+              total += (w_all[(r * d.index_heads) + h] * score_scale) * dot;
+            }
+          }
+          scored.emplace_back(total, g);
+        }
+        std::ranges::stable_sort(scored,
+                                 [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (std::uint64_t k = 0; k < group_budget; ++k) {
+          const std::uint64_t g = scored[k].second;
+          for (std::uint32_t j = 0; j < ratio; ++j) visible_per_row[r][(g * ratio) + j] = 1;
+        }
+      }
+      if (d.index_select_tail) {
+        for (std::uint64_t p = complete_groups * ratio; p < read_cells; ++p) {
+          visible_per_row[r][p] = 1;
+        }
+      }
+    }
+    cur_row += seg.rows;
+  }
+}
+
 std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::Builder& b = f.b;
   const Instance& in = f.instance;
@@ -802,12 +1233,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId kva = b.MatMul(w(kKvA), in_stream);
     ir::TensorId q_lat{};
     ir::TensorId q_full{};
+    ir::TensorId q_resid{};
     if (f.stream_needed) {
       ir::TensorId q_raw{};
       if (d.q_lora_rank > 0) {
-        const ir::TensorId q_lat_in =
-            b.Mul(b.RmsNorm(b.MatMul(w(kQa), in_stream), d.eps), parameters.Norm(kQaNorm));
-        q_raw = b.MatMul(w(kQb), q_lat_in);
+        q_resid = b.Mul(b.RmsNorm(b.MatMul(w(kQa), in_stream), d.eps), parameters.Norm(kQaNorm));
+        q_raw = b.MatMul(w(kQb), q_resid);
       } else {
         q_raw = b.MatMul(w(kQ), in_stream);
       }
@@ -939,6 +1370,28 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     }
 
     // 3. KV Cache Store and Attention per segment
+    ir::TensorId idx_q{};
+    ir::TensorId idx_w{};
+    if (d.indexer) {
+      EmitIndexerCompressor(f, d, parameters, in_stream);
+      if (f.stream_needed) {
+        bool any_sparse = !d.index_select_tail;
+        if (!any_sparse) {
+          for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
+            if (f.step.ReadCells(s, cells) > d.index_topk) {
+              any_sparse = true;
+              break;
+            }
+          }
+        }
+        if (any_sparse) {
+          idx_q = b.Reshape(b.MatMul(w(kIdxQ), q_resid),
+                            Shape({d.index_dim, d.index_heads, rows, 1}));
+          idx_w = b.Scale(b.MatMul(w(kIdxWeights), in_stream),
+                          1.0F / std::sqrt(static_cast<float>(d.index_dim * d.index_heads)));
+        }
+      }
+    }
 
     // The expanded form's kv_b operands, once a step: merged kv_b's rows
     // (a head's qk_nope K columns then its v_dim V columns); split, k_b
@@ -1063,8 +1516,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       if (!mask) return std::unexpected(mask.error());
 
       b.SetOwner(static_cast<std::uint8_t>(s));
+      ir::TensorId attn_mask = *mask;
+      if (d.indexer && (read > d.index_topk || !d.index_select_tail)) {
+        auto sparse = EmitIndexerSparseMask(f, d, s, read, *mask, idx_q, idx_w);
+        if (!sparse) return std::unexpected(sparse.error());
+        attn_mask = *sparse;
+      }
       if (groups[s] != 0) {
-        outputs.push_back(expanded_attention(s, groups[s], read, *mask, attn_params));
+        outputs.push_back(expanded_attention(s, groups[s], read, attn_mask, attn_params));
         b.SetJoined();
         continue;
       }
@@ -1124,8 +1583,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       };
       const format::Shape v_shape = Shape({vd, 1, read, 1});
       const ir::TensorId values = b.Permute(b.View(latents, v_shape, v_nb, 0), {0, 2, 1, 3});
-      ir::TensorId att = EmitSegmentAttention(b, queries, keys, values, *mask, {}, attn_params, vd,
-                                              d.heads, seg.rows);
+      ir::TensorId att = EmitSegmentAttention(b, queries, keys, values, attn_mask, {}, attn_params,
+                                              vd, d.heads, seg.rows);
       if (any_expanded) att = project_latent(att, seg.rows);
       outputs.push_back(att);
       b.SetJoined();
@@ -1156,12 +1615,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
 
   // 1. Query projection
   ir::TensorId q{};
+  ir::TensorId q_resid{};
   if (f.stream_needed) {
     ir::TensorId q_raw{};
     if (d.q_lora_rank > 0) {
-      const ir::TensorId q_lat =
-          b.Mul(b.RmsNorm(b.MatMul(w(kQa), in_stream), d.eps), parameters.Norm(kQaNorm));
-      q_raw = b.MatMul(w(kQb), q_lat);
+      q_resid = b.Mul(b.RmsNorm(b.MatMul(w(kQa), in_stream), d.eps), parameters.Norm(kQaNorm));
+      q_raw = b.MatMul(w(kQb), q_resid);
     } else {
       q_raw = b.MatMul(w(kQ), in_stream);
     }
@@ -1238,6 +1697,29 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const CellKey cells = CellsOf(f, 0);
   const auto kv_enc = KvEncodingOf(d.kv_encoding);
 
+  ir::TensorId idx_q{};
+  ir::TensorId idx_w{};
+  if (d.indexer) {
+    EmitIndexerCompressor(f, d, parameters, in_stream);
+    if (f.stream_needed) {
+      bool any_sparse = !d.index_select_tail;
+      if (!any_sparse) {
+        for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
+          if (f.step.ReadCells(s, cells) > d.index_topk) {
+            any_sparse = true;
+            break;
+          }
+        }
+      }
+      if (any_sparse) {
+        idx_q = b.Reshape(b.MatMul(w(kIdxQ), q_resid),
+                          Shape({d.index_dim, d.index_heads, rows, 1}));
+        idx_w = b.Scale(b.MatMul(w(kIdxWeights), in_stream),
+                        1.0F / std::sqrt(static_cast<float>(d.index_dim * d.index_heads)));
+      }
+    }
+  }
+
   std::vector<ir::TensorId> outputs;
   for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
     const SegmentRows& seg = f.step.segments()[s];
@@ -1259,6 +1741,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (!mask) return std::unexpected(mask.error());
 
     b.SetOwner(static_cast<std::uint8_t>(s));
+    ir::TensorId attn_mask = *mask;
+    if (d.indexer && (read > d.index_topk || !d.index_select_tail)) {
+      auto sparse = EmitIndexerSparseMask(f, d, s, read, *mask, idx_q, idx_w);
+      if (!sparse) return std::unexpected(sparse.error());
+      attn_mask = *sparse;
+    }
     const ir::TensorId queries = EmitSegmentQueries(b, q, qk_dim, d.heads, seg, false, true);
     const bool direct_fp8_vec =
         kv_enc == format::Encoding::kF8E4M3 && seg.rows == 1 && qk_dim == d.v_dim &&
@@ -1268,7 +1756,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         EmitKvCacheView(b, f.State(s, 0), qk_dim, d.heads, read, false, 0, decode_f16);
     const ir::TensorId values =
         EmitKvCacheView(b, f.State(s, 1), d.v_dim, d.heads, read, false, 0, decode_f16);
-    outputs.push_back(EmitSegmentAttention(b, queries, keys, values, *mask, {}, attn_params,
+    outputs.push_back(EmitSegmentAttention(b, queries, keys, values, attn_mask, {}, attn_params,
                                            d.v_dim, d.heads, seg.rows));
     b.SetJoined();
   }
@@ -1317,12 +1805,20 @@ std::expected<void, std::string> Reference(RefIO& io) {
 
   // 1. Query
   std::vector<double> q_raw;
+  std::vector<double> q_resid_ref;
   if (d.q_lora_rank > 0) {
-    std::vector<double> q_lat = Product(weight(kQa), w, d.q_lora_rank, in_stream);
-    RmsRows(q_lat, d.q_lora_rank, d.eps, weight(kQaNorm));
-    q_raw = Product(weight(kQb), d.q_lora_rank, d.heads * qk_dim, q_lat);
+    q_resid_ref = Product(weight(kQa), w, d.q_lora_rank, in_stream);
+    RmsRows(q_resid_ref, d.q_lora_rank, d.eps, weight(kQaNorm));
+    q_raw = Product(weight(kQb), d.q_lora_rank, d.heads * qk_dim, q_resid_ref);
   } else {
     q_raw = Product(weight(kQ), w, d.heads * qk_dim, in_stream);
+  }
+
+  std::vector<std::vector<std::uint8_t>> idx_visible;
+  if (d.indexer) {
+    RunIndexerReference(io, d, in_stream, q_resid_ref, weight(kIdxQ), weight(kIdxK),
+                        weight(kIdxKNorm), weight(kIdxKNormBias), weight(kIdxWeights),
+                        weight(kIdxGate), weight(kIdxApe), idx_visible);
   }
 
   // 2. Key/Value
@@ -1452,7 +1948,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
       for (std::uint64_t t = 0; t < seg.rows; ++t) {
         const std::uint64_t r = cur_row + t;
         const std::uint64_t read_cells = seg.past + t + 1;
-        std::vector<std::uint8_t> visible(read_cells, 1);
+        std::vector<std::uint8_t> visible =
+            d.indexer ? idx_visible[r] : std::vector<std::uint8_t>(read_cells, 1);
         std::span<const double> q_row(q_lat.data() + (r * d.heads * kd), d.heads * kd);
         std::span<double> out_row(attended.data() + (r * d.heads * vd), d.heads * vd);
         std::vector<double> v_cache_view(read_cells * vd);
@@ -1583,7 +2080,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
     for (std::uint64_t t = 0; t < seg.rows; ++t) {
       const std::uint64_t r = cur_row + t;
       const std::uint64_t read_cells = seg.past + t + 1;
-      std::vector<std::uint8_t> visible(read_cells, 1);
+      std::vector<std::uint8_t> visible =
+          d.indexer ? idx_visible[r] : std::vector<std::uint8_t>(read_cells, 1);
       std::span<const double> q_row(q.data() + (r * d.heads * qk_dim), d.heads * qk_dim);
       std::span<double> out_row(attended.data() + (r * d.heads * d.v_dim), d.heads * d.v_dim);
       AttendCacheRow(q_row, k_cache, v_cache, read_cells, visible, d.heads, d.heads, qk_dim,
@@ -1606,12 +2104,18 @@ std::expected<void, std::string> Reference(RefIO& io) {
   return {};
 }
 
-// ShapeParameters' geometry (ComponentDef::shape_geometry): word 0 the
-// temperature length (0: no position-dependent query scale).
+// ShapeParameters' geometry (ComponentDef::shape_geometry):
+// - word 0: temperature length (0: no position-dependent query scale).
+// - word 1: indexer kpool ratio (0: no indexer).
+// - word 2: low 32 bits = index_topk, bit 32 = index_select_tail.
 ShapeGeometry ShapeGeometryOf(const Instance& instance) {
   const Dims d = DimsOf(instance);
   ShapeGeometry g{};
   if (TemperatureScaled(d)) g[0] = d.attn_temp_length;
+  if (d.indexer) {
+    g[1] = d.index_kpool;
+    g[2] = d.index_topk | (d.index_select_tail ? (1ULL << 32) : 0ULL);
+  }
   return g;
 }
 
@@ -1620,21 +2124,43 @@ ShapeGeometry ShapeGeometryOf(const Instance& instance) {
 // every row shares it (changing once the last row reaches the next bucket),
 // otherwise the segment's start (each crossing its own graph).
 void ShapeParameters(const ShapeGeometry& g, std::uint32_t rows, std::uint32_t past,
-                     std::uint32_t /*read_align*/, model::ShapeParameterSink& out) {
+                     std::uint32_t read_align, model::ShapeParameterSink& out) {
   const std::uint64_t length = g[0];
-  if (length == 0) return;
-  if (rows == 0) {
-    out.push_back(model::ShapeParameterFact{.value = 0});
-    return;
+  if (length != 0) {
+    if (rows == 0) {
+      out.push_back(model::ShapeParameterFact{.value = 0});
+    } else {
+      const std::uint64_t first = std::uint64_t{past} / length;
+      const std::uint64_t last = (std::uint64_t{past} + rows - 1) / length;
+      if (first == last) {
+        out.push_back(model::ShapeParameterFact{.value = first << 1U,
+                                                .next = ((first + 1) * length) - (rows - 1)});
+      } else {
+        out.push_back(model::ShapeParameterFact{.value = (std::uint64_t{past} << 1U) | 1ULL,
+                                                .next = std::uint64_t{past} + 1ULL});
+      }
+    }
   }
-  const std::uint64_t first = std::uint64_t{past} / length;
-  const std::uint64_t last = (std::uint64_t{past} + rows - 1) / length;
-  if (first == last) {
-    out.push_back(model::ShapeParameterFact{.value = first << 1U,
-                                            .next = ((first + 1) * length) - (rows - 1)});
-  } else {
-    out.push_back(model::ShapeParameterFact{.value = (std::uint64_t{past} << 1U) | 1ULL,
-                                            .next = std::uint64_t{past} + 1ULL});
+  const auto ratio = static_cast<std::uint32_t>(g[1]);
+  if (ratio != 0) {
+    out.push_back(CompressorBlockParameter(rows, past, ratio, /*overlap=*/false));
+    auto read = CompressedReadParameter(std::uint64_t{past} + rows, ratio, IndexCellPad());
+    if (read.next) *read.next -= rows;
+    out.push_back(read);
+    const std::uint64_t topk = g[2] & 0xFFFFFFFFULL;
+    const bool select_tail = (g[2] >> 32) != 0;
+    if (select_tail) {
+      const std::uint64_t align = std::max<std::uint64_t>(read_align, 1U);
+      const std::uint64_t end = std::uint64_t{past} + rows;
+      const std::uint64_t padded = ((end + align - 1) / align) * align;
+      const bool sparse = padded > topk;
+      model::ShapeParameterFact fact{.value = sparse ? 1U : 0U};
+      if (!sparse) {
+        const std::uint64_t cutoff_end = ((topk / align) * align) + 1;
+        if (cutoff_end > rows) fact.next = cutoff_end - rows;
+      }
+      out.push_back(fact);
+    }
   }
 }
 
@@ -1648,7 +2174,7 @@ const ComponentDef& AttentionMla() {
       .roles = kRoles,
       .shapes = Shapes,
       .state = State,
-      .max_state_tensors = 2,
+      .max_state_tensors = 5,
       .splits = kSplits,
       .masks = Masks,
       .emit = Emit,

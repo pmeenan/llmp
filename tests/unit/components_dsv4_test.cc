@@ -393,6 +393,19 @@ TEST(ComponentsDsv4Test, SinkhornHyperConnectionsMatchTheirReferences) {
     }
     Compare(*head, hf, {}, steps, kTolerance, kTolerance, {.inputs = {.residual = true}});
   }
+  // Unweighted mean head (GLM-5.3-Flash: no fn/base/scale, mean across streams -> post_norm).
+  {
+    auto mean_head = MakeInstance(
+        C("hc.mix", {P("mix", N("sinkhorn")), P("eps", R(1e-5)), P("inject", B(false)),
+                     P("head_mean", B(true)), P("gather", B(true))}),
+        kHcFacts, Site::kFinalNorm, 0, 3);
+    ASSERT_TRUE(mean_head.has_value()) << mean_head.error();
+    const auto shapes = mean_head->def->shapes(*mean_head);
+    ASSERT_TRUE(shapes.has_value()) << shapes.error();
+    EXPECT_EQ(shapes->size(), 1U);
+    Compare(*mean_head, hf, {}, RowSteps(), kTolerance, kTolerance,
+            {.inputs = {.residual = true}});
+  }
   // The combine, from the mix's carries.
   auto combine =
       MakeInstance(C("hc.combine", {P("mix", N("sinkhorn"))}), kHcFacts, Site::kLayer, 0, 4);

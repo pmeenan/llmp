@@ -49,6 +49,7 @@
 #include "spec/mappings/gemma2.h"
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
+#include "spec/mappings/glm5.h"
 #include "spec/mappings/inkling.h"
 #include "spec/mappings/ming_transformer.h"
 #include "spec/mappings/mla.h"
@@ -6291,6 +6292,248 @@ TEST(MappingTest, LiLiCorrNativeAndGgufMappingsValidateAndResolveIdenticalTarget
   EXPECT_TRUE(std::get<bool>(gguf_spec->stages[1].heads.output->Find("lilicorr_attn_bias")->value));
   EXPECT_TRUE(std::get<bool>(hf_spec->stages[1].layers[0].components[0].Find("sinks")->value));
   EXPECT_TRUE(std::get<bool>(gguf_spec->stages[1].layers[0].components[0].Find("sinks")->value));
+}
+
+TEST(SpecTest, Glm5NextExl3MappingProducesValidSpec) {
+  ASSERT_TRUE(ValidateMapping(mappings::Glm5NextMapping()).has_value());
+  constexpr std::uint64_t kWidth = 256;
+  constexpr std::uint64_t kVocab = 512;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kHcMixes = (2 + kHc) * kHc;
+  constexpr std::uint64_t kKdaHeads = 4;
+  constexpr std::uint64_t kKdaDim = 32;
+  constexpr std::uint64_t kKdaHd = kKdaHeads * kKdaDim;
+  constexpr std::uint64_t kConv = 4;
+  constexpr std::uint64_t kMlaHeads = 4;
+  constexpr std::uint64_t kQLora = 128;
+  constexpr std::uint64_t kKvLora = 128;
+  constexpr std::uint64_t kQkNope = 32;
+  constexpr std::uint64_t kVDim = 32;
+  constexpr std::uint64_t kIdxHeads = 4;
+  constexpr std::uint64_t kIdxDim = 32;
+  constexpr std::uint64_t kIdxKpool = 4;
+  constexpr std::uint64_t kDenseHidden = 512;
+  constexpr std::uint64_t kMoeHidden = 128;
+  constexpr std::uint64_t kExperts = 4;
+
+  import::Checkpoint ckpt;
+  ckpt.container = "exl3";
+  ckpt.architecture = "glm5_next";
+  ckpt.quantization = "exl3";
+  ckpt.files.push_back(import::SourceFile{.name = "model.safetensors", .bytes = 1ULL << 40});
+  ckpt.metadata = {
+      {"model_type", std::string("glm5_next")},
+      {"tie_word_embeddings", false},
+      {"image_token_id", std::int64_t{154854}},
+      {"vision_config.hidden_size", std::int64_t{1024}},
+      {"text_config.model_type", std::string("glm5_next_text")},
+      {"text_config.dtype", std::string("bfloat16")},
+      {"text_config.num_hidden_layers", std::int64_t{2}},
+      {"text_config.hidden_size", static_cast<std::int64_t>(kWidth)},
+      {"text_config.vocab_size", static_cast<std::int64_t>(kVocab)},
+      {"text_config.max_position_embeddings", std::int64_t{1048576}},
+      {"text_config.rms_norm_eps", 1e-5},
+      {"text_config.first_k_dense_replace", std::int64_t{1}},
+      {"text_config.intermediate_size", static_cast<std::int64_t>(kDenseHidden)},
+      {"text_config.hidden_act", std::string("silu")},
+      {"text_config.attention_bias", false},
+      {"text_config.tie_word_embeddings", false},
+      {"text_config.mhc", true},
+      {"text_config.hc_mult", static_cast<std::int64_t>(kHc)},
+      {"text_config.hc_eps", 1e-6},
+      {"text_config.hc_sinkhorn_iters", std::int64_t{20}},
+      {"text_config.layer_types",
+       std::vector<std::string>{"linear_attention", "deepseek_sparse_attention"}},
+      {"text_config.mlp_layer_types", std::vector<std::string>{"dense", "sparse"}},
+      {"text_config.linear_attn_config.num_heads", static_cast<std::int64_t>(kKdaHeads)},
+      {"text_config.linear_attn_config.head_dim", static_cast<std::int64_t>(kKdaDim)},
+      {"text_config.linear_attn_config.short_conv_kernel_size", static_cast<std::int64_t>(kConv)},
+      {"text_config.linear_attn_config.gate_lower_bound", -5.0},
+      {"text_config.num_attention_heads", static_cast<std::int64_t>(kMlaHeads)},
+      {"text_config.num_key_value_heads", static_cast<std::int64_t>(kMlaHeads)},
+      {"text_config.q_lora_rank", static_cast<std::int64_t>(kQLora)},
+      {"text_config.kv_lora_rank", static_cast<std::int64_t>(kKvLora)},
+      {"text_config.qk_nope_head_dim", static_cast<std::int64_t>(kQkNope)},
+      {"text_config.qk_rope_head_dim", std::int64_t{0}},
+      {"text_config.qk_head_dim", static_cast<std::int64_t>(kQkNope)},
+      {"text_config.v_head_dim", static_cast<std::int64_t>(kVDim)},
+      {"text_config.mla_use_nope", true},
+      {"text_config.index_n_heads", static_cast<std::int64_t>(kIdxHeads)},
+      {"text_config.index_head_dim", static_cast<std::int64_t>(kIdxDim)},
+      {"text_config.index_topk", std::int64_t{2048}},
+      {"text_config.index_kpool", static_cast<std::int64_t>(kIdxKpool)},
+      {"text_config.index_kpool_compress", true},
+      {"text_config.index_kpool_always_select_tail", true},
+      {"text_config.n_routed_experts", static_cast<std::int64_t>(kExperts)},
+      {"text_config.n_shared_experts", std::int64_t{1}},
+      {"text_config.num_experts_per_tok", std::int64_t{2}},
+      {"text_config.moe_intermediate_size", static_cast<std::int64_t>(kMoeHidden)},
+      {"text_config.norm_topk_prob", true},
+      {"text_config.routed_scaling_factor", 2.5},
+      {"text_config.scoring_func", std::string("sigmoid")},
+      {"text_config.topk_method", std::string("noaux_tc")},
+      {"text_config.moe_router_dtype", std::string("float32")},
+      {"text_config.n_group", std::int64_t{1}},
+      {"text_config.topk_group", std::int64_t{1}},
+      {"text_config.swiglu_limit", 10.0},
+      {"text_config.num_nextn_predict_layers", std::int64_t{0}},
+  };
+
+  std::uint64_t next_offset = 0;
+  auto add_dense = [&](std::string name, format::Encoding enc, std::vector<std::uint64_t> ne) {
+    format::Shape sh{};
+    sh.rank = static_cast<std::uint8_t>(ne.size());
+    for (std::size_t i = 0; i < ne.size(); ++i) sh.ne[i] = ne[i];
+    format::TensorFormat f{.encoding = enc, .shape = sh};
+    const auto parts = format::PartsOf(f);
+    ASSERT_TRUE(parts.has_value());
+    std::string_view dt = "F32";
+    if (enc == format::Encoding::kBF16) dt = "BF16";
+    if (enc == format::Encoding::kF16) dt = "F16";
+    std::vector<std::uint64_t> dims(ne.rbegin(), ne.rend());
+    const std::uint64_t off = next_offset;
+    next_offset += (*parts)[0].bytes;
+    ckpt.tensors.push_back(import::Tensor{
+        .name = std::move(name),
+        .format = f,
+        .part = format::PartRole::kData,
+        .extent = {.file = 0, .offset = off, .bytes = (*parts)[0].bytes},
+        .dtype = dt,
+        .dims = std::move(dims),
+    });
+  };
+  auto add_exl3 = [&](std::string prefix, std::uint64_t k, std::uint64_t n, std::uint8_t k_bits,
+                      bool half_bit) {
+    format::TensorFormat f{.encoding = format::Encoding::kExl3Trellis,
+                           .params = {.k_bits = k_bits,
+                                      .codebook = format::Codebook::kMul1,
+                                      .half_bit = half_bit},
+                           .layout = format::Layout::kExl3Tiles,
+                           .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
+    const auto parts = format::PartsOf(f);
+    ASSERT_TRUE(parts.has_value());
+    auto push = [&](std::string suffix, std::string_view dt, std::vector<std::uint64_t> dims,
+                    format::PartRole role) {
+      const auto p = parts->Find(role);
+      ASSERT_TRUE(p.has_value());
+      const std::uint64_t off = next_offset;
+      next_offset += p->bytes;
+      ckpt.tensors.push_back(import::Tensor{
+          .name = prefix + suffix,
+          .format = f,
+          .part = role,
+          .extent = {.file = 0, .offset = off, .bytes = p->bytes},
+          .dtype = dt,
+          .dims = std::move(dims),
+      });
+    };
+    const std::uint64_t last = (std::uint64_t{k_bits} * 16U) + (half_bit ? 8U : 0U);
+    push(".trellis", "I16", {k / 16U, n / 16U, last}, format::PartRole::kCodes);
+    push(".suh", "F16", {k}, format::PartRole::kInputSigns);
+    push(".svh", "F16", {n}, format::PartRole::kOutputSigns);
+    push(".mul1", "I32", {}, format::PartRole::kCodebookMarker);
+  };
+
+  // Ignored vision tensor (filtered by ignored_tensor_prefixes)
+  add_dense("model.visual.blocks.0.norm1.weight", format::Encoding::kBF16, {1024});
+
+  // Embedding + final norm + 6bpw lm_head
+  add_dense("model.language_model.embed_tokens.weight", format::Encoding::kBF16, {kWidth, kVocab});
+  add_dense("model.language_model.norm.weight", format::Encoding::kBF16, {kWidth});
+  add_exl3("lm_head", kWidth, kVocab, 6, false);
+
+  for (int layer = 0; layer < 2; ++layer) {
+    const std::string p = "model.language_model.layers." + std::to_string(layer) + ".";
+    add_dense(p + "hc_attn_fn", format::Encoding::kF32, {kWidth * kHc, kHcMixes});
+    add_dense(p + "hc_attn_base", format::Encoding::kF32, {kHcMixes});
+    add_dense(p + "hc_attn_scale", format::Encoding::kF32, {3});
+    add_dense(p + "input_layernorm.weight", format::Encoding::kBF16, {kWidth});
+    add_dense(p + "hc_ffn_fn", format::Encoding::kF32, {kWidth * kHc, kHcMixes});
+    add_dense(p + "hc_ffn_base", format::Encoding::kF32, {kHcMixes});
+    add_dense(p + "hc_ffn_scale", format::Encoding::kF32, {3});
+    add_dense(p + "post_attention_layernorm.weight", format::Encoding::kBF16, {kWidth});
+
+    if (layer == 0) {
+      // KDA + Dense MLP (5bpw)
+      add_exl3(p + "self_attn.qkv_proj", kWidth, 3 * kKdaHd, 5, false);
+      add_dense(p + "self_attn.conv1d.weight", format::Encoding::kBF16, {kConv, 1, 3 * kKdaHd});
+      add_dense(p + "self_attn.f_a_proj.weight", format::Encoding::kF16, {kWidth, kKdaDim});
+      add_dense(p + "self_attn.f_b_proj.weight", format::Encoding::kF16, {kKdaDim, kKdaHd});
+      add_dense(p + "self_attn.dt_bias", format::Encoding::kF32, {kKdaHd});
+      add_dense(p + "self_attn.A_log", format::Encoding::kF32, {kKdaHeads});
+      add_dense(p + "self_attn.b_proj.weight", format::Encoding::kF16, {kWidth, kKdaHeads});
+      add_dense(p + "self_attn.g_a_proj.weight", format::Encoding::kF16, {kWidth, kKdaDim});
+      add_dense(p + "self_attn.g_b_proj.weight", format::Encoding::kF16, {kKdaDim, kKdaHd});
+      add_dense(p + "self_attn.o_norm.weight", format::Encoding::kBF16, {kKdaDim});
+      add_exl3(p + "self_attn.o_proj", kKdaHd, kWidth, 5, false);
+
+      add_exl3(p + "mlp.gate_proj", kWidth, kDenseHidden, 5, false);
+      add_exl3(p + "mlp.up_proj", kWidth, kDenseHidden, 5, false);
+      add_exl3(p + "mlp.down_proj", kDenseHidden, kWidth, 5, false);
+    } else {
+      // DSA (5bpw + 6bpw indexer.wq_b) + MoE (5bpw shared, 2.5bpw routed experts)
+      add_exl3(p + "self_attn.q_a_proj", kWidth, kQLora, 5, false);
+      add_dense(p + "self_attn.q_a_layernorm.weight", format::Encoding::kBF16, {kQLora});
+      add_exl3(p + "self_attn.q_b_proj", kQLora, kMlaHeads * kQkNope, 5, false);
+      add_exl3(p + "self_attn.kv_a_proj_with_mqa", kWidth, kKvLora, 5, false);
+      add_dense(p + "self_attn.kv_a_layernorm.weight", format::Encoding::kBF16, {kKvLora});
+      add_dense(p + "self_attn.kv_b_proj.weight", format::Encoding::kF16,
+                {kKvLora, kMlaHeads * (kQkNope + kVDim)});
+      add_exl3(p + "self_attn.o_proj", kMlaHeads * kVDim, kWidth, 5, false);
+      add_exl3(p + "self_attn.indexer.wq_b", kQLora, kIdxHeads * kIdxDim, 6, false);
+      add_dense(p + "self_attn.indexer.wk.weight", format::Encoding::kF16, {kWidth, kIdxDim});
+      add_dense(p + "self_attn.indexer.k_norm.weight", format::Encoding::kF16, {kIdxDim});
+      add_dense(p + "self_attn.indexer.k_norm.bias", format::Encoding::kF16, {kIdxDim});
+      add_dense(p + "self_attn.indexer.weights_proj.weight", format::Encoding::kF16,
+                {kWidth, kIdxHeads});
+      add_dense(p + "self_attn.indexer.index_kpool_compress_gate", format::Encoding::kF16,
+                {kWidth, kIdxDim});
+      add_dense(p + "self_attn.indexer.index_kpool_compress_ape", format::Encoding::kF32,
+                {kIdxDim, kIdxKpool});
+
+      add_dense(p + "mlp.gate.weight", format::Encoding::kF16, {kWidth, kExperts});
+      add_dense(p + "mlp.gate.e_score_correction_bias", format::Encoding::kF32, {kExperts});
+      add_exl3(p + "mlp.shared_experts.gate_proj", kWidth, kMoeHidden, 5, false);
+      add_exl3(p + "mlp.shared_experts.up_proj", kWidth, kMoeHidden, 5, false);
+      add_exl3(p + "mlp.shared_experts.down_proj", kMoeHidden, kWidth, 5, false);
+      for (std::uint64_t e = 0; e < kExperts; ++e) {
+        const std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
+        add_exl3(ep + "gate_proj", kWidth, kMoeHidden, 2, true);
+        add_exl3(ep + "up_proj", kWidth, kMoeHidden, 2, true);
+        add_exl3(ep + "down_proj", kMoeHidden, kWidth, 2, true);
+      }
+    }
+  }
+
+  std::ranges::sort(ckpt.metadata, {}, &import::MetaEntry::key);
+  std::ranges::sort(ckpt.tensors, {}, &import::Tensor::name);
+  auto plan = import::Normalize(std::move(ckpt), {4ULL << 30U, 1ULL << 48U});
+  ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+  auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
+  ASSERT_TRUE(valid.has_value()) << valid.error();
+  const Stage& stage = plan->spec().stages.at(0);
+  EXPECT_EQ(stage.stream.streams, kHc);
+  EXPECT_EQ(stage.layers.size(), 2U);
+  EXPECT_EQ(stage.layers[0].components[1].kind, "attention.kda");
+  EXPECT_EQ(stage.layers[0].components[4].kind, "ffn.glu");
+  EXPECT_EQ(stage.layers[1].components[1].kind, "attention.mla");
+  EXPECT_EQ(stage.layers[1].components[4].kind, "ffn.moe");
+  EXPECT_TRUE(std::get<bool>(stage.heads.final_norm->Find("head_mean")->value));
+}
+
+TEST(SpecTest, Glm5NextRealNasCheckpointNormalizes) {
+  const std::filesystem::path kMiaCkpt =
+      "/mnt/llm/checkpoints/hf/Mia-AiLab/"
+      "GLM-5.3-Flash-EXL3-2.5bpw@f286c77acef9b5bfe7db601b137a4c496afd6bd8";
+  if (!std::filesystem::exists(kMiaCkpt)) GTEST_SKIP() << "NAS checkpoint not mounted";
+  auto real_ckpt = import::ReadCheckpoint(kMiaCkpt);
+  ASSERT_TRUE(real_ckpt.has_value()) << real_ckpt.error().ToString();
+  auto real_plan = import::Normalize(std::move(*real_ckpt), {4ULL << 30U, 1ULL << 48U});
+  ASSERT_TRUE(real_plan.has_value()) << real_plan.error().ToString();
+  auto real_valid = components::ValidateSpec(real_plan->spec(), real_plan->canonical().tensors);
+  ASSERT_TRUE(real_valid.has_value()) << real_valid.error();
+  ASSERT_EQ(real_plan->spec().stages.size(), 1U);
+  EXPECT_EQ(real_plan->spec().stages[0].layers.size(), 45U);
 }
 
 }  // namespace

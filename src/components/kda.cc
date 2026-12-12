@@ -56,11 +56,21 @@ constexpr std::array kParams{
     ParamSpec{.name = "f_rank", .type = ParamType::kInt, .least = 1, .most = 4096},
     ParamSpec{.name = "g_rank", .type = ParamType::kInt, .least = 1, .most = 4096},
     Flag("a_log"),
+    Flag("fused_qkv"),
     ParamSpec{.name = "gate_lower_bound",
               .type = ParamType::kReal,
               .required = false,
               .least = -1e6,
               .most = 0.0,
+              .fallback = 0.0},
+    // Separate epsilon for Q/K L2 normalization when it differs from o_norm's
+    // rms_norm_eps (GLM-5.3-Flash uses 1e-6 for L2 norm and 1e-5 for o_norm);
+    // 0 falls back to eps.
+    ParamSpec{.name = "qk_eps",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1.0,
               .fallback = 0.0},
 };
 
@@ -82,6 +92,8 @@ enum : std::uint16_t {
   kOutput,
   kInputNorm,
   kPostNorm,
+  kQkv,
+  kConv,
 };
 
 constexpr std::array kRoles{
@@ -121,6 +133,11 @@ constexpr std::array kRoles{
                .encodings = kNormEncodings,
                .f32_read = true,
                .derived = kZeroCenteredNorm},
+    WeightRole{.name = "qkv"},
+    WeightRole{.name = "conv",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .import_transform = {.squeeze_rank = 3, .squeeze_axes = 0b011}},
 };
 
 struct Dims {
@@ -131,16 +148,20 @@ struct Dims {
   std::uint64_t f_rank = 0;
   std::uint64_t g_rank = 0;
   float eps = 1e-6F;
+  float qk_eps = 1e-6F;
   float gate_lower_bound = 0.0F;
   std::string_view placement;
   std::string_view output_gate;
   bool a_log = false;
+  bool fused_qkv = false;
   std::uint64_t hd() const { return heads * head_dim; }
   std::uint64_t channels() const { return 3 * hd(); }
 };
 
 Dims DimsOf(const Instance& in) {
   const Params& p = in.params;
+  const float eps = F32(p.Real("eps"));
+  const float qk_eps_raw = F32(p.Real("qk_eps"));
   return {
       .width = in.stage.width,
       .heads = static_cast<std::uint64_t>(p.Int("heads")),
@@ -148,11 +169,13 @@ Dims DimsOf(const Instance& in) {
       .conv = static_cast<std::uint64_t>(p.Int("conv")),
       .f_rank = static_cast<std::uint64_t>(p.Int("f_rank")),
       .g_rank = static_cast<std::uint64_t>(p.Int("g_rank")),
-      .eps = F32(p.Real("eps")),
+      .eps = eps,
+      .qk_eps = qk_eps_raw > 0.0F ? qk_eps_raw : eps,
       .gate_lower_bound = F32(p.Real("gate_lower_bound")),
       .placement = p.Name("placement"),
       .output_gate = p.Name("output_gate"),
       .a_log = p.Flag("a_log"),
+      .fused_qkv = p.Flag("fused_qkv"),
   };
 }
 
@@ -171,13 +194,27 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   const std::uint64_t w = d.width;
   const std::uint64_t hd = d.hd();
-  std::vector<RoleShape> out{
-      Role(kQ, {w, hd}),          Role(kK, {w, hd}),          Role(kV, {w, hd}),
-      Role(kQConv, {d.conv, hd}), Role(kKConv, {d.conv, hd}), Role(kVConv, {d.conv, hd}),
-      Role(kFa, {w, d.f_rank}),   Role(kFb, {d.f_rank, hd}),  Role(kDtBias, {hd}),
-      Role(kA, {d.heads}),        Role(kBeta, {w, d.heads}),  Role(kGa, {w, d.g_rank}),
-      Role(kGb, {d.g_rank, hd}),  Role(kNorm, {d.head_dim}),  Role(kOutput, {hd, w}),
-  };
+  std::vector<RoleShape> out;
+  if (d.fused_qkv) {
+    out.push_back(Role(kQkv, {w, d.channels()}));
+    out.push_back(Role(kConv, {d.conv, d.channels()}));
+  } else {
+    out.push_back(Role(kQ, {w, hd}));
+    out.push_back(Role(kK, {w, hd}));
+    out.push_back(Role(kV, {w, hd}));
+    out.push_back(Role(kQConv, {d.conv, hd}));
+    out.push_back(Role(kKConv, {d.conv, hd}));
+    out.push_back(Role(kVConv, {d.conv, hd}));
+  }
+  out.push_back(Role(kFa, {w, d.f_rank}));
+  out.push_back(Role(kFb, {d.f_rank, hd}));
+  out.push_back(Role(kDtBias, {hd}));
+  out.push_back(Role(kA, {d.heads}));
+  out.push_back(Role(kBeta, {w, d.heads}));
+  out.push_back(Role(kGa, {w, d.g_rank}));
+  out.push_back(Role(kGb, {d.g_rank, hd}));
+  out.push_back(Role(kNorm, {d.head_dim}));
+  out.push_back(Role(kOutput, {hd, w}));
   if (d.placement == "pre" || d.placement == "sandwich") {
     out.push_back(Role(kInputNorm, {w}));
   }
@@ -211,8 +248,9 @@ model::StateContract State(const Instance& in) {
 
 constexpr std::array kHeadRoles{
     RoleSplit{.role = kQ, .dim = 1},           RoleSplit{.role = kK, .dim = 1},
-    RoleSplit{.role = kV, .dim = 1},           RoleSplit{.role = kQConv, .dim = 1},
-    RoleSplit{.role = kKConv, .dim = 1},       RoleSplit{.role = kVConv, .dim = 1},
+    RoleSplit{.role = kV, .dim = 1},           RoleSplit{.role = kQkv, .dim = 0xFF},
+    RoleSplit{.role = kQConv, .dim = 1},       RoleSplit{.role = kKConv, .dim = 1},
+    RoleSplit{.role = kVConv, .dim = 1},       RoleSplit{.role = kConv, .dim = 0xFF},
     RoleSplit{.role = kFa, .dim = 0xFF},       RoleSplit{.role = kFb, .dim = 1},
     RoleSplit{.role = kDtBias, .dim = 0},      RoleSplit{.role = kA, .dim = 0},
     RoleSplit{.role = kBeta, .dim = 1},        RoleSplit{.role = kGa, .dim = 0xFF},
@@ -225,6 +263,7 @@ constexpr std::uint32_t kState = 1;
 constexpr std::array kHeadState{StateSplit{.tensor = kConvState, .dim = 0},
                                 StateSplit{.tensor = kState, .dim = 2}};
 std::uint32_t HeadUnits(const Instance& in) {
+  if (in.params.Flag("fused_qkv")) return 0;
   return static_cast<std::uint32_t>(in.params.Int("heads"));
 }
 std::uint64_t StreamBytes(const SplitStep& s) { return s.instance->stage.width * s.rows * 4; }
@@ -243,7 +282,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const auto w = [&](std::uint16_t role) {
     if (role == kInputNorm || role == kPostNorm) return parameters.Norm(role);
     if (role == kA) return parameters.Get(role, in.params.Flag("a_log"));
-    if (role == kQConv || role == kKConv || role == kVConv || role == kDtBias || role == kNorm) {
+    if (role == kQConv || role == kKConv || role == kVConv || role == kConv || role == kDtBias ||
+        role == kNorm) {
       return parameters.Get(role, false);
     }
     return f.Weight(role);
@@ -280,11 +320,26 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     b.SetJoined();
   }
 
-  const ir::TensorId q_proj = b.Reshape(b.MatMul(w(kQ), in_stream), Shape({hd, rows, 1}));
-  const ir::TensorId k_proj = b.Reshape(b.MatMul(w(kK), in_stream), Shape({hd, rows, 1}));
-  const ir::TensorId v_proj = b.Reshape(b.MatMul(w(kV), in_stream), Shape({hd, rows, 1}));
-
   const std::uint64_t el = 4;
+  ir::TensorId q_proj{};
+  ir::TensorId k_proj{};
+  ir::TensorId v_proj{};
+  if (d.fused_qkv) {
+    const ir::TensorId qkv = b.MatMul(w(kQkv), in_stream);
+    const ir::TensorDesc qd = Desc(b, qkv);
+    const auto qkv_slice = [&](std::uint64_t idx) {
+      return b.Cont(b.View(qkv, Shape({hd, rows, 1}),
+                           {qd.nb[0], qd.nb[1], qd.nb[1] * rows, qd.nb[1] * rows},
+                           idx * hd * qd.nb[0]));
+    };
+    q_proj = qkv_slice(0);
+    k_proj = qkv_slice(1);
+    v_proj = qkv_slice(2);
+  } else {
+    q_proj = b.Reshape(b.MatMul(w(kQ), in_stream), Shape({hd, rows, 1}));
+    k_proj = b.Reshape(b.MatMul(w(kK), in_stream), Shape({hd, rows, 1}));
+    v_proj = b.Reshape(b.MatMul(w(kV), in_stream), Shape({hd, rows, 1}));
+  }
   const auto hist_part = [&](std::size_t s, std::uint64_t idx) {
     return b.Reshape(
         b.Cont(b.View(history[s], Shape({hist, 1, hd, 1}),
@@ -344,16 +399,35 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const ir::TensorId beta =
       b.Unary(b.Reshape(beta_raw, Shape({1, d.heads, rows, 1})), ir::UnaryFn::kSigmoid);
 
+  ir::TensorId q_conv_w{};
+  ir::TensorId k_conv_w{};
+  ir::TensorId v_conv_w{};
+  if (d.fused_qkv) {
+    const ir::TensorId cw = w(kConv);
+    const ir::TensorDesc cd = Desc(b, cw);
+    const auto conv_slice = [&](std::uint64_t idx) {
+      const format::Shape sh = Shape({d.conv, hd});
+      return b.View(cw, sh, ViewStrides(cd.nb[0], cd.nb[1], 0, sh), idx * hd * cd.nb[1]);
+    };
+    q_conv_w = conv_slice(0);
+    k_conv_w = conv_slice(1);
+    v_conv_w = conv_slice(2);
+  } else {
+    q_conv_w = w(kQConv);
+    k_conv_w = w(kKConv);
+    v_conv_w = w(kVConv);
+  }
+
   std::vector<ir::TensorId> outputs;
   for (std::size_t s = 0; s < segments.size(); ++s) {
     b.SetOwner(static_cast<std::uint8_t>(s));
-    const ir::TensorId conv_q = b.Unary(b.SsmConv(in_q[s], w(kQConv)), ir::UnaryFn::kSilu);
-    const ir::TensorId conv_k = b.Unary(b.SsmConv(in_k[s], w(kKConv)), ir::UnaryFn::kSilu);
-    const ir::TensorId conv_v = b.Unary(b.SsmConv(in_v[s], w(kVConv)), ir::UnaryFn::kSilu);
+    const ir::TensorId conv_q = b.Unary(b.SsmConv(in_q[s], q_conv_w), ir::UnaryFn::kSilu);
+    const ir::TensorId conv_k = b.Unary(b.SsmConv(in_k[s], k_conv_w), ir::UnaryFn::kSilu);
+    const ir::TensorId conv_v = b.Unary(b.SsmConv(in_v[s], v_conv_w), ir::UnaryFn::kSilu);
     const std::uint64_t n = segments[s].rows;
     const auto l2 = [&](ir::TensorId t) {
       const auto dims = static_cast<float>(d.head_dim);
-      return b.Scale(b.RmsNorm(t, d.eps / dims), 1.0F / std::sqrt(dims));
+      return b.Scale(b.RmsNorm(t, d.qk_eps / dims), 1.0F / std::sqrt(dims));
     };
     const ir::TensorId q = l2(b.Reshape(conv_q, Shape({d.head_dim, d.heads, n, 1})));
     const ir::TensorId k = l2(b.Reshape(conv_k, Shape({d.head_dim, d.heads, n, 1})));
@@ -500,15 +574,20 @@ std::expected<void, std::string> Reference(RefIO& io) {
     RmsRows(in_stream, w, d.eps, weight(kInputNorm));
   }
 
-  const std::vector<double> q_proj = Product(weight(kQ), w, hd, in_stream);
-  const std::vector<double> k_proj = Product(weight(kK), w, hd, in_stream);
-  const std::vector<double> v_proj = Product(weight(kV), w, hd, in_stream);
+  std::vector<double> qkv;
+  if (d.fused_qkv) {
+    qkv = Product(weight(kQkv), w, ch, in_stream);
+  } else {
+    const std::vector<double> q_proj = Product(weight(kQ), w, hd, in_stream);
+    const std::vector<double> k_proj = Product(weight(kK), w, hd, in_stream);
+    const std::vector<double> v_proj = Product(weight(kV), w, hd, in_stream);
 
-  std::vector<double> qkv(rows * ch);
-  for (std::uint64_t r = 0; r < rows; ++r) {
-    std::copy_n(&q_proj[r * hd], hd, &qkv[r * ch]);
-    std::copy_n(&k_proj[r * hd], hd, &qkv[(r * ch) + hd]);
-    std::copy_n(&v_proj[r * hd], hd, &qkv[(r * ch) + (2 * hd)]);
+    qkv.resize(rows * ch);
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      std::copy_n(&q_proj[r * hd], hd, &qkv[r * ch]);
+      std::copy_n(&k_proj[r * hd], hd, &qkv[(r * ch) + hd]);
+      std::copy_n(&v_proj[r * hd], hd, &qkv[(r * ch) + (2 * hd)]);
+    }
   }
 
   // Decay projections: f_a -> f_b
@@ -522,11 +601,16 @@ std::expected<void, std::string> Reference(RefIO& io) {
 
   // Combined conv weight
   std::vector<float> conv_w(d.conv * ch);
-  for (std::uint64_t c = 0; c < hd; ++c) {
-    for (std::uint64_t j = 0; j < d.conv; ++j) {
-      conv_w[(c * d.conv) + j] = weight(kQConv)[(c * d.conv) + j];
-      conv_w[((hd + c) * d.conv) + j] = weight(kKConv)[(c * d.conv) + j];
-      conv_w[(((2 * hd) + c) * d.conv) + j] = weight(kVConv)[(c * d.conv) + j];
+  if (d.fused_qkv) {
+    const auto cw = weight(kConv);
+    std::copy(cw.begin(), cw.end(), conv_w.begin());
+  } else {
+    for (std::uint64_t c = 0; c < hd; ++c) {
+      for (std::uint64_t j = 0; j < d.conv; ++j) {
+        conv_w[(c * d.conv) + j] = weight(kQConv)[(c * d.conv) + j];
+        conv_w[((hd + c) * d.conv) + j] = weight(kKConv)[(c * d.conv) + j];
+        conv_w[(((2 * hd) + c) * d.conv) + j] = weight(kVConv)[(c * d.conv) + j];
+      }
     }
   }
 
@@ -569,7 +653,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
       const auto l2 = [&](std::uint64_t at) {
         double ss = 0.0;
         for (std::uint64_t i = 0; i < d.head_dim; ++i) ss += conv[at + i] * conv[at + i];
-        const double inv = 1.0 / std::sqrt(ss + static_cast<double>(d.eps));
+        const double inv = 1.0 / std::sqrt(ss + static_cast<double>(d.qk_eps));
         for (std::uint64_t i = 0; i < d.head_dim; ++i) conv[at + i] *= inv;
       };
       for (std::uint64_t h = 0; h < 2 * d.heads; ++h) l2(h * d.head_dim);

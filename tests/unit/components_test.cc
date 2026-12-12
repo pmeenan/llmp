@@ -7307,5 +7307,128 @@ TEST(ComponentsTest, EmbeddingTokenPagedMatchesResidentAndReferenceBitForBit) {
   }
 }
 
+TEST(ComponentsTest, FfnGluSiluClampMatchesReference) {
+  constexpr std::uint64_t kHidden = 32;
+  auto in = MakeInstance(
+      C("ffn.glu", {P("placement", N("bare")), P("eps", R(1e-5)),
+                    P("activation", N("silu_clamp")), P("hidden", I(kHidden)),
+                    P("limit", R(0.5))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value()) << shapes.error();
+  std::vector<format::TensorFormat> formats(7);
+  formats[1] = Matrix(Encoding::kF32, kWidth, kHidden);
+  formats[2] = Matrix(Encoding::kF32, kWidth, kHidden);
+  formats[3] = Matrix(Encoding::kF32, kHidden, kWidth);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 4, 0, 0, 4)}}},
+  };
+  Compare(*in, formats, {}, steps, 1e-4);
+}
+
+TEST(ComponentsTest, KdaFusedQkvAndQkEpsMatchReference) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kHeadDim = 16;
+  constexpr std::uint64_t kConv = 4;
+  constexpr std::uint64_t kFRank = 8;
+  constexpr std::uint64_t kGRank = 8;
+  constexpr std::uint64_t kHd = kHeads * kHeadDim;
+  auto in = MakeInstance(
+      C("attention.kda",
+        {P("placement", N("none")), P("output_gate", N("sigmoid")), P("conv", I(kConv)),
+         P("eps", R(1e-5)), P("qk_eps", R(1e-6)), P("head_dim", I(kHeadDim)),
+         P("heads", I(kHeads)), P("f_rank", I(kFRank)), P("g_rank", I(kGRank)),
+         P("a_log", ParamValue(true)), P("fused_qkv", ParamValue(true)),
+         P("gate_lower_bound", R(-5.0))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value()) << shapes.error();
+  std::vector<format::TensorFormat> formats(19);
+  formats[6] = Matrix(Encoding::kF32, kWidth, kFRank);
+  formats[7] = Matrix(Encoding::kF32, kFRank, kHd);
+  formats[8] = Vector(kHd);
+  formats[9] = Vector(kHeads);
+  formats[10] = Matrix(Encoding::kF32, kWidth, kHeads);
+  formats[11] = Matrix(Encoding::kF32, kWidth, kGRank);
+  formats[12] = Matrix(Encoding::kF32, kGRank, kHd);
+  formats[13] = Vector(kHeadDim);
+  formats[14] = Matrix(Encoding::kF32, kHd, kWidth);
+  formats[17] = Matrix(Encoding::kF32, kWidth, 3 * kHd);
+  formats[18] = Matrix(Encoding::kF32, kConv, 3 * kHd);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 0, 3)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 0, 1)}}},
+      {.shape = {.segments = {Seg(0, 2, 4, 0, 2), Seg(1, 3, 0, 0, 3)}}},
+  };
+  const std::array<std::uint64_t, 2> fixed_cells{1, 1};
+  Compare(*in, formats, fixed_cells, steps, 1e-4);
+}
+
+TEST(ComponentsTest, MlaDsaKpoolIndexerShortAndLongSparseMatchReference) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kQLoraRank = 16;
+  constexpr std::uint64_t kKvLoraRank = 16;
+  constexpr std::uint64_t kQkNopeDim = 8;
+  constexpr std::uint64_t kVDim = 8;
+  constexpr std::uint64_t kIdxHeads = 2;
+  constexpr std::uint64_t kIdxDim = 8;
+  constexpr std::uint64_t kIdxKpool = 4;
+  constexpr std::uint64_t kIdxTopK = 8;  // 2 groups of 4 tokens + up to 3 tail tokens
+  auto in = MakeInstance(
+      C("attention.mla",
+        {P("placement", N("none")), P("eps", R(1e-5)), P("heads", I(kHeads)),
+         P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+         P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(0)), P("v_dim", I(kVDim)),
+         P("split_kv_b", ParamValue(false)), P("nope", ParamValue(true)), P("cache", N("latent")),
+         P("indexer", ParamValue(true)), P("index_heads", I(kIdxHeads)),
+         P("index_dim", I(kIdxDim)), P("index_topk", I(kIdxTopK)), P("index_kpool", I(kIdxKpool)),
+         P("index_select_tail", ParamValue(true))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value()) << shapes.error();
+  std::vector<format::TensorFormat> formats(19);
+  formats[1] = Matrix(Encoding::kF32, kWidth, kQLoraRank);
+  formats[2] = Vector(kQLoraRank);
+  formats[3] = Matrix(Encoding::kF32, kQLoraRank, kHeads * kQkNopeDim);
+  formats[4] = Matrix(Encoding::kF32, kWidth, kKvLoraRank);
+  formats[5] = Vector(kKvLoraRank);
+  formats[6] = Matrix(Encoding::kF32, kKvLoraRank, kHeads * (kQkNopeDim + kVDim));
+  formats[7] = Matrix(Encoding::kF32, kHeads * kVDim, kWidth);
+  formats[12] = Matrix(Encoding::kF32, kQLoraRank, kIdxHeads * kIdxDim);
+  formats[13] = Matrix(Encoding::kF32, kWidth, kIdxDim);
+  formats[14] = Vector(kIdxDim);
+  formats[15] = Vector(kIdxDim);
+  formats[16] = Matrix(Encoding::kF32, kWidth, kIdxHeads);
+  formats[17] = Matrix(Encoding::kF32, kWidth, kIdxDim);
+  formats[18] = Matrix(Encoding::kF32, kIdxDim, kIdxKpool);
+  // Step 0: 3 tokens (read=8 <= index_topk=8 -> short-circuit path, ring only, 0 complete groups)
+  // Step 1: 1 decode token -> pos 3 (read=8 <= 8 -> short-circuit, flushes group 0 from ring+row)
+  // Step 2: 2 decode tokens -> pos 4..5 (read=8 <= 8 -> short-circuit, 2 tokens in ring)
+  // Step 3: 7 tokens -> 13 total (read=64 > 8 -> sparse: 3 complete groups > 2 budget + 1 tail)
+  // Step 4: 1 decode token -> 14 total (read=64 > 8 -> sparse: 3 complete groups + 2 tail)
+  // Step 5: 1 decode token -> 15 total (read=64 > 8 -> sparse: 3 complete groups + 3 tail)
+  // Step 6: 1 decode token -> 16 total (read=64 > 8 -> sparse: flushes group 3, 4 groups, 0 tail)
+  // Step 7: 1 decode token -> 17 total (read=64 > 8 -> sparse: 4 complete groups + 1 tail)
+  // Step 8: batched B=2: seg 0 sparse (pos 17, 2 tail) + seg 1 short-circuit (pos 0..2, read=8)
+  // Step 9: batched B=2: seg 0 sparse (pos 18, 3 tail) + seg 1 sparse (pos 3..12, 13 total, 1 tail)
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 8, 3)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 8, 1)}}},
+      {.shape = {.segments = {Seg(0, 2, 4, 8, 2)}}},
+      {.shape = {.segments = {Seg(0, 7, 6, 64, 7)}}},
+      {.shape = {.segments = {Seg(0, 1, 13, 64, 1)}}},
+      {.shape = {.segments = {Seg(0, 1, 14, 64, 1)}}},
+      {.shape = {.segments = {Seg(0, 1, 15, 64, 1)}}},
+      {.shape = {.segments = {Seg(0, 1, 16, 64, 1)}}},
+      {.shape = {.segments = {Seg(0, 1, 17, 64, 1), Seg(1, 3, 0, 8, 3)}}},
+      {.shape = {.segments = {Seg(0, 1, 18, 64, 1), Seg(1, 10, 3, 64, 10)}}},
+  };
+  const std::array<std::uint64_t, 4> cells{64, 32, kIdxKpool, kIdxKpool};
+  Compare(*in, formats, cells, steps, 2e-3);
+}
+
 }  // namespace
 }  // namespace llmp::components

@@ -12,7 +12,7 @@ add_library(llmp_spec STATIC spec.cc expr.cc mapping.cc stored.cc image_spatial.
                              mappings/gemma2.cc mappings/gemma3.cc
                              mappings/gemma4.cc mappings/embedding_gemma2.cc mappings/qwen38.cc mappings/dsv4.cc mappings/dense.cc
                              mappings/qwen35.cc mappings/clef.cc mappings/nemotron_h.cc mappings/lfm2.cc mappings/mla.cc
-                             mappings/frontier.cc mappings/drafters.cc
+                             mappings/glm5.cc mappings/frontier.cc mappings/drafters.cc
                              mappings/qwen_image.cc mappings/qwen_image_vae.cc
                              mappings/flux2_klein.cc mappings/flux2_vae.cc
                              mappings/ideogram4.cc mappings/ltx25.cc mappings/minimax_h3.cc

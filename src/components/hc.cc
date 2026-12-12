@@ -163,6 +163,9 @@ constexpr std::array kMixParams{
     // Fused down + inject projection (GGUF hc_*_down_inject.weight [hw, rank + hc]):
     // first `rank` rows drive the gate, last `hc` rows carry pre-projected inject logits.
     MixFlag("fused_inject", 0.0),
+    // Unweighted mean collapse across streams for a Sinkhorn head mix (GLM-5.3-Flash's
+    // Glm5NextTextHyperHead: hidden_streams.mean(dim=2) then post_norm, no fn/base/scale).
+    MixFlag("head_mean", 0.0),
 };
 enum : std::uint16_t { kMixNorm, kMixDown, kMixUp, kMixFn, kMixBase, kMixScale, kMixPostNorm };
 constexpr std::array kMixRoles{
@@ -197,12 +200,19 @@ std::expected<std::vector<RoleShape>, std::string> MixShapes(const Instance& in)
     return std::unexpected("features from a mix that is no head's");
   }
   if (!in.params.Flag("gather") && !head) return std::unexpected("a gather off a head's mix");
+  const bool head_mean = in.params.Flag("head_mean");
+  if (head_mean && (!head || !Sinkhorn(in))) {
+    return std::unexpected("head_mean applies to a Sinkhorn head's mix only");
+  }
   if (Sinkhorn(in)) {
     if (in.params.Given("rank") || in.params.Flag("features")) {
       return std::unexpected("a Sinkhorn mix has no gate rank or features");
     }
     if (!head && in.params.Int("iterations") < 1) {
       return std::unexpected("a Sinkhorn mix's iterations");
+    }
+    if (head_mean) {
+      return std::vector<RoleShape>{Role(kMixPostNorm, {in.stage.width})};
     }
     // A block's: pre, post and the combination; a head's: its weights.
     const std::uint64_t mixes = head ? hc : (2 + hc) * hc;
@@ -262,6 +272,16 @@ std::expected<FragmentOut, std::string> SinkhornEmit(Fragment& f) {
     const auto stream = [&](std::uint64_t h) {
       return b.View(x, one, ViewStrides(xd.nb[0], xd.nb[2], 0, one), h * xd.nb[1]);
     };
+    if (in.params.Flag("head_mean")) {
+      ir::TensorId sum = b.Cont(stream(0));
+      for (std::uint64_t h = 1; h < hc; ++h) {
+        sum = b.Add(sum, stream(h));
+      }
+      const ir::TensorId mean = b.Scale(sum, 1.0F / static_cast<float>(hc));
+      return FragmentOut{.stream = b.Mul(b.RmsNorm(mean, eps), parameters.Norm(kMixPostNorm)),
+                         .carry = f.carry_needed ? mean : ir::TensorId{},
+                         .narrowed = in.params.Flag("gather")};
+    }
     // Stream 0's view, then the weights, then each stream's product.
     const ir::TensorId first = stream(0);
     const ir::TensorId flat = b.Reshape(x, Shape({w * hc, rows}));
@@ -448,9 +468,8 @@ std::expected<void, std::string> SinkhornReference(RefIO& io) {
   const double eps = F32(in.params.Real("eps"));
   const double hc_eps = F32(in.params.Real("hc_eps"));
   if (io.residual.size() != hw * io.rows()) return std::unexpected("hc.mix reference: streams");
-  const std::span<const float> scale = io.weights.at(kMixScale);
-  const std::span<const float> base = io.weights.at(kMixBase);
   const bool head = in.site == Site::kFinalNorm;
+  const bool head_mean = in.params.Flag("head_mean");
   std::vector<double> x;
   if (head && in.params.Flag("gather")) {
     std::uint64_t first = 0;
@@ -465,31 +484,46 @@ std::expected<void, std::string> SinkhornReference(RefIO& io) {
     x = io.residual;
   }
   const std::uint64_t rows = x.size() / hw;
-  const std::uint64_t mixes = head ? hc : (2 + hc) * hc;
-  std::vector<double> normed = x;
-  RmsRows(normed, hw, eps, {});
-  const std::vector<double> m = Product(io.weights.at(kMixFn), hw, mixes, normed);
   io.stream.assign(w * rows, 0.0);
-  if (!head) {
-    io.carry.assign(hc * rows, 0.0);
-    io.carry2.assign(hc * hc * rows, 0.0);
-  }
-  for (std::uint64_t t = 0; t < rows; ++t) {
-    const auto row = std::span(m).subspan(t * mixes, mixes);
-    for (std::uint64_t h = 0; h < hc; ++h) {
-      const double pre =
-          Sigmoid((row[h] * static_cast<double>(scale[0])) + static_cast<double>(base[h])) + hc_eps;
-      for (std::uint64_t i = 0; i < w; ++i)
-        io.stream[(t * w) + i] += x[(t * hw) + (h * w) + i] * pre;
-      if (!head) {
-        io.carry[(t * hc) + h] = 2.0 * Sigmoid((row[hc + h] * static_cast<double>(scale[1])) +
-                                               static_cast<double>(base[hc + h]));
+  if (head_mean) {
+    const double inv = 1.0 / static_cast<double>(hc);
+    for (std::uint64_t t = 0; t < rows; ++t) {
+      for (std::uint64_t h = 0; h < hc; ++h) {
+        for (std::uint64_t i = 0; i < w; ++i) {
+          io.stream[(t * w) + i] += x[(t * hw) + (h * w) + i];
+        }
       }
+      for (std::uint64_t i = 0; i < w; ++i) io.stream[(t * w) + i] *= inv;
     }
+  } else {
+    const std::span<const float> scale = io.weights.at(kMixScale);
+    const std::span<const float> base = io.weights.at(kMixBase);
+    const std::uint64_t mixes = head ? hc : (2 + hc) * hc;
+    std::vector<double> normed = x;
+    RmsRows(normed, hw, eps, {});
+    const std::vector<double> m = Product(io.weights.at(kMixFn), hw, mixes, normed);
     if (!head) {
-      const std::vector<double> c =
-          SinkhornOf(row, scale, base, hc, hc_eps, in.params.Int("iterations"));
-      std::ranges::copy(c, io.carry2.begin() + static_cast<std::ptrdiff_t>(t * hc * hc));
+      io.carry.assign(hc * rows, 0.0);
+      io.carry2.assign(hc * hc * rows, 0.0);
+    }
+    for (std::uint64_t t = 0; t < rows; ++t) {
+      const auto row = std::span(m).subspan(t * mixes, mixes);
+      for (std::uint64_t h = 0; h < hc; ++h) {
+        const double pre =
+            Sigmoid((row[h] * static_cast<double>(scale[0])) + static_cast<double>(base[h])) +
+            hc_eps;
+        for (std::uint64_t i = 0; i < w; ++i)
+          io.stream[(t * w) + i] += x[(t * hw) + (h * w) + i] * pre;
+        if (!head) {
+          io.carry[(t * hc) + h] = 2.0 * Sigmoid((row[hc + h] * static_cast<double>(scale[1])) +
+                                                 static_cast<double>(base[hc + h]));
+        }
+      }
+      if (!head) {
+        const std::vector<double> c =
+            SinkhornOf(row, scale, base, hc, hc_eps, in.params.Int("iterations"));
+        std::ranges::copy(c, io.carry2.begin() + static_cast<std::ptrdiff_t>(t * hc * hc));
+      }
     }
   }
   std::vector<float> post_norm = io.weights.at(kMixPostNorm);

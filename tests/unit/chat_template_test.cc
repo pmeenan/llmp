@@ -1092,6 +1092,9 @@ TEST(ChatTemplates, Gemma4AliasedMessagesPrefixEndBoundary) {
     ASSERT_TRUE(nat_prefix.has_value());
     EXPECT_EQ(*nat_prefix, *interp_prefix);
   }
+  EXPECT_EQ(chat::ToolCallsForTemplate(
+                "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4"),
+            &chat::GlmToolCalls());
 }
 
 }  // namespace
