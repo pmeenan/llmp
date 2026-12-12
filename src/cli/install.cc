@@ -164,35 +164,12 @@ int Install(std::span<const std::string_view> args, std::FILE* out, std::FILE* e
   const std::string store_str = store_dir.string();
   std::vector<std::string_view> import_args = {rev_str, "--store", store_str, "--strict-links"};
 
-  std::FILE* capture = std::tmpfile();
-  if (capture == nullptr) {
-    return Import(import_args, out, err);
-  }
-  const int import_rc = Import(import_args, capture, err);
-  std::rewind(capture);
-  std::string import_out;
-  char buf[512];
-  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), capture)) {
-    import_out.append(buf, n);
-  }
-  std::fclose(capture);
-  WriteText(out, import_out);
-
-  if (import_rc == kExitOk) {
-    // Parse "<published|verified> <artifact_id>" and emit catalog install event.
-    const std::size_t sp = import_out.find(' ');
-    if (sp != std::string::npos) {
-      std::size_t end = import_out.find_first_of("\r\n ", sp + 1);
-      const std::string_view artifact_id =
-          end == std::string::npos ? std::string_view(import_out).substr(sp + 1)
-                                   : std::string_view(import_out).substr(sp + 1, end - (sp + 1));
-      if (!artifact_id.empty()) {
-        if (auto ev = install::WriteInstallCatalogEvent(archive_root, artifact_id, store_dir);
-            !ev) {
-          WriteText(err, std::format("llmp install: warning: catalog install event failed: {}\n",
-                                     ev.error()));
-        }
-      }
+  std::string artifact_id;
+  const int import_rc = Import(import_args, out, err, &artifact_id);
+  if (import_rc == kExitOk && !artifact_id.empty()) {
+    if (auto ev = install::WriteInstallCatalogEvent(archive_root, artifact_id, store_dir); !ev) {
+      WriteText(err, std::format("llmp install: warning: catalog install event failed: {}\n",
+                                 ev.error()));
     }
   }
   return import_rc;

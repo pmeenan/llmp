@@ -559,8 +559,9 @@ int ImportKokoro(const std::filesystem::path& source, const std::filesystem::pat
   return kExitOk;
 }
 }  // namespace
-int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) {
-  return ImportImpl(args, out, err, true);
+int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* err,
+           std::string* result_artifact_id) {
+  return ImportImpl(args, out, err, true, result_artifact_id);
 }
 
 namespace {

@@ -1205,13 +1205,19 @@ runtime's back:
   lock (artifact-format.md).
 - **Grants.** A job renames into or out of the published namespace only
   after the runtime grants it. Each grant names the model's current install
-  generation and advances it. The runtime records the grant durably, with
-  its artifact ID, before sending it, grants at most once per job, and never
-  grants after recording the job's cancellation. A grant also rechecks the
-  artifact's manifest references, which an import learns only at the end,
-  against removals in progress. A job that has not received
-  its grant never renames. A cancel that arrives after the grant takes the
-  job's reaped outcome.
+  generation and advances it. The runtime records each grant durably, with
+  its artifact ID (in `granted_artifact_ids`), before sending it, holds
+  publication leases on all granted and referenced artifacts until the job
+  exits, and never grants after cancellation is requested. Multi-component
+  imports request one grant per published component and one for the final
+  composition. Each grant also rechecks the artifact's manifest references,
+  which an import learns only at the end, against removals in progress. A
+  job that has not received a grant for an artifact never renames it. A
+  cancel that arrives after one or more grants returns immediately without
+  blocking the management server, denies all further grants, preserves
+  already-granted artifact IDs, and lets the worker settle the job's final
+  outcome on reap (`succeeded` if the already-granted final publication
+  finishes without further grants, or `cancelled` otherwise).
 - **Registration** follows the reap, not the job's report. After a cancelled
   removal, the model is registered again only once that job has been reaped,
   and only if its artifact is still published.

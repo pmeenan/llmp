@@ -1021,11 +1021,13 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
         .record = snapshot,
         .cancel_requested = run->cancel_requested,
         .report_progress =
-            [this, job_id](const JobProgress& prog) {
+            [this, job_id, run](const JobProgress& prog) {
               std::lock_guard<std::mutex> lock(mu_);
               if (auto it = jobs_.find(job_id);
                   it != jobs_.end() && it->second.status == JobStatus::kRunning) {
+                const bool cancelling = run->cancel_requested.load();
                 it->second.progress = prog;
+                if (cancelling) it->second.progress.phase = "cancelling";
                 it->second.updated_at = UtcNowIso();
                 (void)PersistLocked(it->second);
               }
@@ -1265,15 +1267,39 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
         if (run->cancel_requested.load()) {
           if (!started->cgroup.empty()) {
             (void)platform::KillCgroup(started->cgroup);
-          } else if (started->pid > 0) {
+          } else if (!reaped && started->pid > 0) {
             (void)::kill(started->pid, SIGKILL);
           }
-          close_out();
           if (!reaped && started->pid > 0) {
             while (::waitpid(started->pid, &wstatus, 0) < 0 && errno == EINTR) {}
             reaped = true;
           }
-          outcome = std::unexpected("cancelled");
+          bool pub_granted = false;
+          {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (const auto it = jobs_.find(job_id); it != jobs_.end()) {
+              pub_granted = it->second.publication_granted;
+            }
+          }
+          if (pub_granted && reaped && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) {
+            // The child completed its already-granted final publication and
+            // exited cleanly before cancellation terminated it; settle as
+            // succeeded with its published artifact ID.
+            while (out_fd >= 0) {
+              struct pollfd pfd {.fd = out_fd, .events = POLLIN, .revents = 0};
+              const int pr = ::poll(&pfd, 1, 50);
+              if (pr <= 0) break;
+              read_available();
+            }
+            close_out();
+            const auto parsed_id = ParsePublishedArtifactId(captured_output);
+            const std::string art_id = parsed_id.value_or("");
+            RecordParentArchiveImportEvent(snapshot.target, config_.installed_dir, art_id);
+            outcome = JobExecutionResult{.result_artifact_id = art_id};
+          } else {
+            close_out();
+            outcome = std::unexpected("cancelled");
+          }
         } else {
           // Drain any remaining output bytes after the child exited.
           while (out_fd >= 0) {
@@ -1341,17 +1367,18 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
       JobRecord& rec = it->second;
       const std::string conflict_key = rec.conflict_key;
       if (rec.status == JobStatus::kRunning) {
-        if (run->cancel_requested.load() && !rec.publication_granted) {
-          rec.status = JobStatus::kCancelled;
-          rec.error = "cancelled";
-          rec.progress.phase = "cancelled";
-        } else if (outcome) {
+        if (outcome && (!run->cancel_requested.load() || rec.publication_granted)) {
           rec.status = JobStatus::kSucceeded;
           if (!outcome->result_artifact_id.empty()) {
             rec.result_artifact_id = outcome->result_artifact_id;
           }
           rec.error.clear();
           rec.progress.phase = "completed";
+        } else if (run->cancel_requested.load()) {
+          rec.status = JobStatus::kCancelled;
+          rec.result_artifact_id.clear();
+          rec.error = "cancelled";
+          rec.progress.phase = "cancelled";
         } else {
           rec.status = JobStatus::kFailed;
           rec.error = outcome.error();
@@ -1411,6 +1438,7 @@ std::expected<JobRecord, std::string> JobManager::CancelJob(std::string_view job
         std::format("job '{}' is already terminal ({})", job_id, ToString(rec.status)));
   }
 
+  const JobRecord prev = rec;
   if (rec.status == JobStatus::kQueued) {
     rec.status = JobStatus::kCancelled;
     rec.error = "cancelled";
@@ -1418,33 +1446,40 @@ std::expected<JobRecord, std::string> JobManager::CancelJob(std::string_view job
     rec.updated_at = UtcNowIso();
     rec.completed_at = rec.updated_at;
     if (auto saved = PersistLocked(rec); !saved) {
+      rec = prev;
       return std::unexpected(saved.error());
     }
     return rec;
   }
 
-  // Running job after publication grant: per docs/architecture.md:1213-1214,
-  // a cancel arriving after the grant takes the job's reaped outcome.
+  // Running job: persist the cancellation state first (while holding `mu_`,
+  // which also serializes against RequestPublishGrant) so a persistence error
+  // rolls back cleanly without signalling the worker or killing its cgroup.
   if (rec.publication_granted) {
-    const std::string id_copy = rec.id;
-    cv_.wait(lock, [&]() { return !runs_.contains(id_copy); });
-    return jobs_.at(id_copy);
+    // At least one component grant has already been issued. Preserve
+    // `granted_artifact_ids` and keep status `running` (phase `cancelling`) so
+    // the worker settles the final outcome on reap without blocking here.
+    rec.progress.phase = "cancelling";
+    rec.updated_at = UtcNowIso();
+  } else {
+    rec.status = JobStatus::kCancelled;
+    rec.error = "cancelled";
+    rec.progress.phase = "cancelled";
+    rec.updated_at = UtcNowIso();
+    rec.completed_at = rec.updated_at;
   }
-
-  // Running job before publication grant: request cancellation and kill cgroup if present.
+  if (auto saved = PersistLocked(rec); !saved) {
+    rec = prev;
+    return std::unexpected(saved.error());
+  }
+  // Signal cancellation immediately so no further publication grants can be
+  // issued and the worker/subprocess terminates promptly without blocking the
+  // caller (or ManagementServer's single HTTP loop).
   if (const auto rit = runs_.find(rec.id); rit != runs_.end()) {
     rit->second->cancel_requested.store(true);
   }
   if (!rec.cgroup_path.empty()) {
     (void)platform::KillCgroup(rec.cgroup_path);
-  }
-  rec.status = JobStatus::kCancelled;
-  rec.error = "cancelled";
-  rec.progress.phase = "cancelled";
-  rec.updated_at = UtcNowIso();
-  rec.completed_at = rec.updated_at;
-  if (auto saved = PersistLocked(rec); !saved) {
-    return std::unexpected(saved.error());
   }
   return rec;
 }

@@ -1353,7 +1353,9 @@ TEST(JobManagerTest, PublicationGrantSerializesCancelAndDelete) {
     EXPECT_FALSE(fs::exists(installed_dir / art_before));
   }
 
-  // 2. Cancel AFTER grant -> CancelJob waits for reap and returns completed with artifact ID.
+  // 2. Cancel AFTER grant -> CancelJob returns immediately without blocking
+  //    (phase `cancelling`) and the worker settles to `succeeded` once its
+  //    already-granted final artifact finishes without needing further grants.
   {
     worker_at_barrier.store(false);
     release_barrier.store(false);
@@ -1365,17 +1367,18 @@ TEST(JobManagerTest, PublicationGrantSerializesCancelAndDelete) {
     }
     EXPECT_TRUE(second_grant_succeeded.load());
 
-    std::expected<llmp::management::JobRecord, std::string> cancel_result =
-        std::unexpected("not run");
-    std::thread canceller([&]() { cancel_result = mgr.CancelJob(j->id); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    auto cancel_result = mgr.CancelJob(j->id);
+    ASSERT_TRUE(cancel_result.has_value()) << cancel_result.error();
+    EXPECT_EQ(cancel_result->status, llmp::management::JobStatus::kRunning);
+    EXPECT_EQ(cancel_result->progress.phase, "cancelling");
+
     release_barrier.store(true);
-    canceller.join();
     mgr.WaitAll();
 
-    ASSERT_TRUE(cancel_result.has_value()) << cancel_result.error();
-    EXPECT_EQ(cancel_result->status, llmp::management::JobStatus::kSucceeded);
-    EXPECT_EQ(cancel_result->result_artifact_id, art_after);
+    auto final_rec = mgr.GetJob(j->id);
+    ASSERT_TRUE(final_rec.has_value());
+    EXPECT_EQ(final_rec->status, llmp::management::JobStatus::kSucceeded);
+    EXPECT_EQ(final_rec->result_artifact_id, art_after);
     EXPECT_TRUE(fs::is_directory(installed_dir / art_after));
   }
 
@@ -2233,6 +2236,300 @@ TEST(ManagementInstallTest, ConfinedManagedWhisperArchiveImportEndToEnd) {
   EXPECT_EQ(j2_done->status, llmp::management::JobStatus::kSucceeded) << j2_done->error;
   EXPECT_EQ(j2_done->result_artifact_id, j1_done->result_artifact_id);
   EXPECT_TRUE(j2_done->granted_artifact_ids.empty());
+}
+
+// -----------------------------------------------------------------------------
+// 8. Round-3 Regressions (#3 non-blocking post-grant cancel, #7 CLI install ID)
+// -----------------------------------------------------------------------------
+
+TEST(ManagementServerTest, CancelBetweenComponentGrantsDoesNotBlockHttpAndDeniesNextGrant) {
+  TempDir tmp("cancel-between-grants-r9");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(state_dir);
+  fs::create_directories(installed_dir);
+  fs::create_directories(ckpt_dir / "src");
+
+  const std::string comp1_id(64, '1');
+  const std::string comp2_id(64, '2');
+
+  llmp::management::ArtifactLeaseTracker leases;
+  std::atomic<bool> paused_after_first_grant{false};
+  std::atomic<bool> release_executor{false};
+  std::atomic<bool> second_grant_attempted{false};
+  std::atomic<bool> second_grant_succeeded{true};
+
+  llmp::management::JobManager jobs(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true,
+       .leases = &leases},
+      [&](llmp::management::JobExecutionContext& ctx)
+          -> std::expected<llmp::management::JobExecutionResult, std::string> {
+        if (auto g1 = ctx.request_publish_grant(comp1_id, {}); !g1) {
+          return std::unexpected(g1.error());
+        }
+        WriteFile(installed_dir / comp1_id / "manifest.json",
+                  std::format("{{\"id\":\"{}\",\"format_version\":1}}", comp1_id));
+        paused_after_first_grant.store(true);
+        while (!release_executor.load()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        second_grant_attempted.store(true);
+        auto g2 = ctx.request_publish_grant(comp2_id, {});
+        second_grant_succeeded.store(g2.has_value());
+        if (!g2) {
+          return std::unexpected(g2.error());
+        }
+        WriteFile(installed_dir / comp2_id / "manifest.json",
+                  std::format("{{\"id\":\"{}\",\"format_version\":1}}", comp2_id));
+        return llmp::management::JobExecutionResult{.result_artifact_id = comp2_id};
+      });
+
+  llmp::management::ManagementServer server(
+      {.bind_address = "127.0.0.1",
+       .port = 0,
+       .endpoints = {},
+       .installed_dir = installed_dir,
+       .bearer_token = std::nullopt,
+       .allowed_hosts = {},
+       .quiescence_timeout = std::chrono::seconds(1),
+       .health_provider = {}},
+      jobs, leases);
+  ASSERT_TRUE(server.Start().has_value());
+  const std::uint16_t port = server.port();
+  ASSERT_GT(port, 0);
+
+  auto submitted = jobs.SubmitImportJob(ckpt_dir / "src", "multi-comp-cancel");
+  ASSERT_TRUE(submitted.has_value()) << submitted.error();
+  while (!paused_after_first_grant.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  // Send cancellation over loopback HTTP while the executor is paused after its
+  // first component grant. Must return immediately without blocking the server.
+  const std::string cancel_resp = RawHttpExchange(
+      port,
+      std::format("POST /llmp/v1/jobs/{}/cancel HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                  "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+                  submitted->id, port));
+  EXPECT_EQ(ParseStatusCode(cancel_resp), 202) << cancel_resp;
+  EXPECT_NE(cancel_resp.find("\"status\":\"running\""), std::string::npos) << cancel_resp;
+  EXPECT_NE(cancel_resp.find("\"phase\":\"cancelling\""), std::string::npos) << cancel_resp;
+  EXPECT_NE(cancel_resp.find(comp1_id), std::string::npos) << cancel_resp;
+
+  // Immediately query /llmp/v1/health while the executor is STILL paused.
+  const std::string health_resp = RawHttpExchange(
+      port, std::format("GET /llmp/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port));
+  EXPECT_EQ(ParseStatusCode(health_resp), 200) << health_resp;
+  EXPECT_NE(health_resp.find("\"status\":\"ok\""), std::string::npos) << health_resp;
+
+  // Idempotent second cancel while cancelling must also return 202 and preserve
+  // active publication leases until the worker exits.
+  const std::string cancel_resp_2 = RawHttpExchange(
+      port,
+      std::format("POST /llmp/v1/jobs/{}/cancel HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                  "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+                  submitted->id, port));
+  EXPECT_EQ(ParseStatusCode(cancel_resp_2), 202) << cancel_resp_2;
+  EXPECT_GT(leases.ActiveLeases(comp1_id), 0U);
+
+  // Release the executor and verify the second grant is denied, the first
+  // published component is preserved, and the job settles to cancelled.
+  release_executor.store(true);
+  jobs.WaitAll();
+  EXPECT_EQ(leases.ActiveLeases(comp1_id), 0U);
+
+  EXPECT_TRUE(second_grant_attempted.load());
+  EXPECT_FALSE(second_grant_succeeded.load());
+  EXPECT_TRUE(fs::is_directory(installed_dir / comp1_id));
+  EXPECT_FALSE(fs::exists(installed_dir / comp2_id));
+
+  auto final_rec = jobs.GetJob(submitted->id);
+  ASSERT_TRUE(final_rec.has_value());
+  EXPECT_EQ(final_rec->status, llmp::management::JobStatus::kCancelled);
+  EXPECT_TRUE(final_rec->result_artifact_id.empty());
+  ASSERT_EQ(final_rec->granted_artifact_ids.size(), 1U);
+  EXPECT_EQ(final_rec->granted_artifact_ids[0], comp1_id);
+
+  server.Stop();
+}
+
+TEST(ManagementInstallTest, CliInstallWhisperRecordsCompositionIdOnFirstAndReuse) {
+  TempDir tmp("cli-install-whisper-r9");
+  const fs::path archive_root = tmp.path / "archive";
+  const fs::path installed_dir = tmp.path / "installed";
+  fs::create_directories(archive_root);
+  fs::create_directories(installed_dir);
+
+  // Build a minimal valid Whisper safetensors checkpoint.
+  constexpr std::uint64_t kMel = 4;
+  constexpr std::uint64_t kD = 8;
+  constexpr std::uint64_t kFfn = 16;
+  constexpr std::uint64_t kVocab = 16;
+  constexpr std::uint64_t kMaxSrc = 4;
+  constexpr std::uint64_t kMaxTgt = 20;
+  const std::string cfg = std::format(
+      R"({{"model_type":"whisper","architectures":["WhisperForConditionalGeneration"],"activation_function":"gelu","scale_embedding":false,"d_model":{},"encoder_layers":1,"decoder_layers":1,"encoder_attention_heads":2,"decoder_attention_heads":2,"encoder_ffn_dim":{},"decoder_ffn_dim":{},"num_mel_bins":{},"max_source_positions":{},"max_target_positions":{},"vocab_size":{},"is_encoder_decoder":true}})",
+      kD, kFfn, kFfn, kMel, kMaxSrc, kMaxTgt, kVocab);
+
+  struct TensorSpec {
+    std::string name;
+    std::vector<std::uint64_t> shape;
+  };
+  const std::vector<TensorSpec> tensors = {
+      {"model.encoder.conv1.weight", {kD, kMel, 3}},
+      {"model.encoder.conv1.bias", {kD}},
+      {"model.encoder.conv2.weight", {kD, kD, 3}},
+      {"model.encoder.conv2.bias", {kD}},
+      {"model.encoder.embed_positions.weight", {kMaxSrc, kD}},
+      {"model.encoder.layers.0.self_attn_layer_norm.weight", {kD}},
+      {"model.encoder.layers.0.self_attn_layer_norm.bias", {kD}},
+      {"model.encoder.layers.0.self_attn.q_proj.weight", {kD, kD}},
+      {"model.encoder.layers.0.self_attn.q_proj.bias", {kD}},
+      {"model.encoder.layers.0.self_attn.k_proj.weight", {kD, kD}},
+      {"model.encoder.layers.0.self_attn.v_proj.weight", {kD, kD}},
+      {"model.encoder.layers.0.self_attn.v_proj.bias", {kD}},
+      {"model.encoder.layers.0.self_attn.out_proj.weight", {kD, kD}},
+      {"model.encoder.layers.0.self_attn.out_proj.bias", {kD}},
+      {"model.encoder.layers.0.final_layer_norm.weight", {kD}},
+      {"model.encoder.layers.0.final_layer_norm.bias", {kD}},
+      {"model.encoder.layers.0.fc1.weight", {kFfn, kD}},
+      {"model.encoder.layers.0.fc1.bias", {kFfn}},
+      {"model.encoder.layers.0.fc2.weight", {kD, kFfn}},
+      {"model.encoder.layers.0.fc2.bias", {kD}},
+      {"model.encoder.layer_norm.weight", {kD}},
+      {"model.encoder.layer_norm.bias", {kD}},
+      {"model.decoder.embed_tokens.weight", {kVocab, kD}},
+      {"model.decoder.embed_positions.weight", {kMaxTgt, kD}},
+      {"model.decoder.layers.0.self_attn_layer_norm.weight", {kD}},
+      {"model.decoder.layers.0.self_attn_layer_norm.bias", {kD}},
+      {"model.decoder.layers.0.self_attn.q_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.self_attn.q_proj.bias", {kD}},
+      {"model.decoder.layers.0.self_attn.k_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.self_attn.v_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.self_attn.v_proj.bias", {kD}},
+      {"model.decoder.layers.0.self_attn.out_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.self_attn.out_proj.bias", {kD}},
+      {"model.decoder.layers.0.encoder_attn_layer_norm.weight", {kD}},
+      {"model.decoder.layers.0.encoder_attn_layer_norm.bias", {kD}},
+      {"model.decoder.layers.0.encoder_attn.q_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.encoder_attn.q_proj.bias", {kD}},
+      {"model.decoder.layers.0.encoder_attn.k_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.encoder_attn.v_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.encoder_attn.v_proj.bias", {kD}},
+      {"model.decoder.layers.0.encoder_attn.out_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.encoder_attn.out_proj.bias", {kD}},
+      {"model.decoder.layers.0.final_layer_norm.weight", {kD}},
+      {"model.decoder.layers.0.final_layer_norm.bias", {kD}},
+      {"model.decoder.layers.0.fc1.weight", {kFfn, kD}},
+      {"model.decoder.layers.0.fc1.bias", {kFfn}},
+      {"model.decoder.layers.0.fc2.weight", {kD, kFfn}},
+      {"model.decoder.layers.0.fc2.bias", {kD}},
+      {"model.decoder.layer_norm.weight", {kD}},
+      {"model.decoder.layer_norm.bias", {kD}},
+  };
+  std::string header = "{";
+  std::uint64_t offset = 0;
+  for (std::size_t i = 0; i < tensors.size(); ++i) {
+    if (i > 0) header += ',';
+    std::uint64_t elems = 1;
+    std::string shape_json = "[";
+    for (std::size_t j = 0; j < tensors[i].shape.size(); ++j) {
+      if (j > 0) shape_json += ',';
+      shape_json += std::to_string(tensors[i].shape[j]);
+      elems *= tensors[i].shape[j];
+    }
+    shape_json += ']';
+    const std::uint64_t bytes = elems * 4U;
+    header += std::format(R"("{}":{{"dtype":"F32","shape":{},"data_offsets":[{},{}]}})",
+                          tensors[i].name, shape_json, offset, offset + bytes);
+    offset += bytes;
+  }
+  header += '}';
+  std::string shard;
+  const std::uint64_t hlen = header.size();
+  shard.resize(8U);
+  std::memcpy(shard.data(), &hlen, 8U);
+  shard += header;
+  shard.append(static_cast<std::size_t>(offset), '\0');
+
+  const std::string repo = "owner/whisper-cli-test";
+  const std::string commit(40, 'a');
+  MockHubServer hub(
+      repo, commit,
+      {{"config.json",
+        {.content = cfg, .lfs = false, .advertised_sha256 = {}, .send_corrupt_body = false}},
+       {"model.safetensors",
+        {.content = shard, .lfs = true, .advertised_sha256 = {}, .send_corrupt_body = false}}});
+  const std::uint16_t port = hub.Start();
+
+  const std::string endpoint = std::format("http://127.0.0.1:{}", port);
+  const std::string store_str = installed_dir.string();
+  const std::string archive_str = archive_root.string();
+
+  auto run_install = [&]() {
+    std::FILE* out = std::tmpfile();
+    std::FILE* err = std::tmpfile();
+    const std::vector<std::string_view> argv = {"install",     repo,      "--store",    store_str,
+                                                "--archive",   archive_str, "--endpoint", endpoint,
+                                                "--init-root"};
+    const int rc = llmp::cli::Run(argv, out, err);
+    std::rewind(err);
+    std::string err_text;
+    char buf[512];
+    while (const std::size_t n = std::fread(buf, 1, sizeof(buf), err)) {
+      err_text.append(buf, n);
+    }
+    std::fclose(out);
+    std::fclose(err);
+    EXPECT_EQ(rc, llmp::cli::kExitOk) << err_text;
+  };
+
+  auto collect_install_event_ids = [&]() {
+    std::vector<std::string> ids;
+    const fs::path events_dir = archive_root / "catalog" / "events";
+    for (const auto& entry : fs::directory_iterator(events_dir)) {
+      if (entry.path().extension() != ".json") continue;
+      auto doc = llmp::base::json::Parse(ReadFile(entry.path()));
+      if (!doc) continue;
+      const auto kind = doc->root().find("kind");
+      if (!kind || kind->string() != "install") continue;
+      const auto body = doc->root().find("body");
+      if (!body || !body->is_object()) continue;
+      const auto art = body->find("artifact_id");
+      if (art && art->is_string()) {
+        ids.emplace_back(art->string());
+      }
+    }
+    return ids;
+  };
+
+  // 1. First install: must record the Whisper composition ID (not encoder).
+  run_install();
+  const auto first_ids = collect_install_event_ids();
+  ASSERT_EQ(first_ids.size(), 1U);
+  const std::string comp_id = first_ids[0];
+  ASSERT_EQ(comp_id.size(), 64U);
+  auto opened_comp = llmp::artifact::OpenComposition(installed_dir / comp_id);
+  ASSERT_TRUE(opened_comp.has_value()) << opened_comp.error().ToString();
+  ASSERT_EQ(opened_comp->components().size(), 3U);
+  for (const auto& component : opened_comp->components()) {
+    EXPECT_NE(comp_id, component.artifact);
+  }
+
+  // 2. Archive reuse install: must again record the same composition ID.
+  run_install();
+  const auto second_ids = collect_install_event_ids();
+  ASSERT_EQ(second_ids.size(), 2U);
+  EXPECT_EQ(second_ids[0], comp_id);
+  EXPECT_EQ(second_ids[1], comp_id);
+
+  hub.Stop();
 }
 
 }  // namespace

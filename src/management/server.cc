@@ -831,7 +831,8 @@ void ManagementServer::HandleConnection(int client_fd) {
         SendError(client_fd, code, cancelled.error());
         return;
       }
-      SendResponse(client_fd, 200, SerializeJobRecord(*cancelled));
+      const int code = cancelled->status == JobStatus::kRunning ? 202 : 200;
+      SendResponse(client_fd, code, SerializeJobRecord(*cancelled));
       return;
     }
     if (action == "retry") {
