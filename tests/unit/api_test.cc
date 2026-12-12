@@ -10346,3 +10346,191 @@ TEST(ResponsesStreamEncoder, PeakLiveSerializationBytesStayWithinAdmittedGrant) 
     EXPECT_EQ(output->size(), 1U);
   }
 }
+
+TEST(ResponsesStreamEncoder, QueuedOutputGrowthAndFinishStayWithinFundedGrant) {
+  const api::StreamIdentity identity{
+      .id = "resp_0123456789abcdef01234567",
+      .model = "alpha",
+      .created = 1700000000,
+      .principal_scope = "user",
+      .session_id = "sess",
+  };
+  constexpr std::string_view kDelta = "aaaa";
+
+  auto run_queued = [&](int queued_deltas, bool finish_after) {
+    const std::size_t heap_base = ::mallinfo2().uordblks;
+    api::StreamEncoder encoder(api::StreamRoute::kResponses);
+    api::server_detail::OutputQueue out;
+    auto noop_sink = [](std::string_view) {};
+    ASSERT_TRUE(encoder.Start(identity, std::nullopt, noop_sink).has_value());
+
+    // Queue `queued_deltas` four-byte deltas as HTTP chunks in OutputQueue,
+    // funding each step the same way Server::Stream::EmitLocked does.
+    for (int i = 0; i < queued_deltas; ++i) {
+      const auto est = encoder.EstimateTextMemory(api::StreamText::kContent, kDelta);
+      ASSERT_GT(est.output_bytes, 0U);
+      const std::uint64_t out_growth = out.GrowthBytes(est.output_bytes);
+      const std::uint64_t admitted =
+          encoder.RetainedBytes() + out.capacity() + out_growth +
+          est.retained_delta + est.scratch_bytes;
+
+      std::uint64_t peak_tracked = encoder.RetainedBytes() + out.capacity();
+      std::uint64_t peak_heap = 0;
+      const auto sample = [&](std::uint64_t extra_live) {
+        peak_tracked = std::max<std::uint64_t>(
+            peak_tracked, encoder.RetainedBytes() + out.capacity() + extra_live);
+        const std::size_t now = ::mallinfo2().uordblks;
+        if (now > heap_base) {
+          peak_heap = std::max<std::uint64_t>(peak_heap, now - heap_base);
+        }
+      };
+
+      out.ReserveNext(static_cast<std::size_t>(est.output_bytes));
+      const std::size_t cap_after_reserve = out.capacity();
+      sample(0);
+      auto tracked_sink = [&](std::string_view event) {
+        sample(event.size());
+        out.AppendChunked(event);
+        sample(event.size());
+      };
+      ASSERT_TRUE(encoder.Text(identity, api::StreamText::kContent, kDelta, tracked_sink).has_value());
+      sample(0);
+      ASSERT_EQ(out.capacity(), cap_after_reserve)
+          << "delta " << i << " reallocated past ReserveNext";
+      ASSERT_LE(peak_tracked, admitted) << "delta " << i << " exceeded tracked grant";
+      ASSERT_LE(peak_heap, admitted) << "delta " << i << " exceeded heap grant";
+    }
+
+    const std::size_t queued_bytes_before = out.size();
+    const std::size_t queued_cap_before = out.capacity();
+    ASSERT_GT(queued_bytes_before, 25000U);
+
+    if (!finish_after) {
+      // (a) Append deltas until at least one forces a new chunk allocation
+      // while >30 KiB is already queued, verifying no 2x doubling spike.
+      bool grew_chunk = false;
+      for (int extra = 0; extra < 32; ++extra) {
+        const auto est = encoder.EstimateTextMemory(api::StreamText::kContent, kDelta);
+        ASSERT_GT(est.output_bytes, 0U);
+        const std::uint64_t out_growth = out.GrowthBytes(est.output_bytes);
+        const std::uint64_t cap_before = out.capacity();
+        const std::uint64_t admitted =
+            encoder.RetainedBytes() + cap_before + out_growth +
+            est.retained_delta + est.scratch_bytes;
+
+        std::uint64_t peak_tracked = encoder.RetainedBytes() + cap_before;
+        std::uint64_t peak_heap = 0;
+        const auto sample = [&](std::uint64_t extra_live) {
+          peak_tracked = std::max<std::uint64_t>(
+              peak_tracked, encoder.RetainedBytes() + out.capacity() + extra_live);
+          const std::size_t now = ::mallinfo2().uordblks;
+          if (now > heap_base) {
+            peak_heap = std::max<std::uint64_t>(peak_heap, now - heap_base);
+          }
+        };
+
+        out.ReserveNext(static_cast<std::size_t>(est.output_bytes));
+        const std::size_t cap_after_reserve = out.capacity();
+        if (out_growth > 0) {
+          grew_chunk = true;
+          EXPECT_EQ(cap_after_reserve - cap_before, out_growth);
+          EXPECT_LT(cap_after_reserve, cap_before * 2U)
+              << "queued output must grow by one chunk, not double";
+        }
+        sample(0);
+        auto tracked_sink = [&](std::string_view event) {
+          sample(event.size());
+          out.AppendChunked(event);
+          sample(event.size());
+        };
+        ASSERT_TRUE(
+            encoder.Text(identity, api::StreamText::kContent, kDelta, tracked_sink).has_value());
+        sample(0);
+        EXPECT_EQ(out.capacity(), cap_after_reserve);
+        EXPECT_LE(peak_tracked, admitted);
+        EXPECT_LE(peak_heap, admitted);
+        if (grew_chunk) break;
+      }
+      EXPECT_TRUE(grew_chunk);
+    } else {
+      // (b) Finish the stream while 130 deltas are still queued.
+      api::Usage usage;
+      usage.prompt_tokens = 12;
+      usage.completion_tokens = static_cast<std::uint32_t>(queued_deltas);
+
+      const auto est = encoder.EstimateEndMemory(identity, usage);
+      const std::uint64_t out_growth = out.GrowthBytes(est.output_bytes);
+      const std::uint64_t admitted =
+          encoder.RetainedBytes() + queued_cap_before + out_growth +
+          est.retained_delta + est.scratch_bytes;
+
+      std::uint64_t peak_tracked = encoder.RetainedBytes() + queued_cap_before;
+      std::uint64_t peak_heap = 0;
+      const std::size_t heap_before_finish = ::mallinfo2().uordblks;
+      const auto sample = [&](std::uint64_t extra_live) {
+        peak_tracked = std::max<std::uint64_t>(
+            peak_tracked, encoder.RetainedBytes() + out.capacity() + extra_live);
+        const std::size_t now = ::mallinfo2().uordblks;
+        if (now > heap_base) {
+          peak_heap = std::max<std::uint64_t>(peak_heap, now - heap_base);
+        }
+      };
+
+      out.ReserveNext(static_cast<std::size_t>(est.output_bytes));
+      const std::size_t heap_after_reserve = ::mallinfo2().uordblks;
+      const std::size_t cap_after_reserve = out.capacity();
+      EXPECT_LT(cap_after_reserve, queued_cap_before * 2U)
+          << "finish must not double already-queued output";
+      if (heap_after_reserve > heap_before_finish) {
+        EXPECT_LE(heap_after_reserve - heap_before_finish, out_growth)
+            << "ReserveNext must allocate only the new chunk, never old+new";
+      }
+      sample(0);
+      auto tracked_sink = [&](std::string_view event) {
+        sample(event.size());
+        out.AppendChunked(event);
+        sample(event.size());
+      };
+      ASSERT_TRUE(
+          encoder.End(identity, api::StreamStop::kStop, usage, true, tracked_sink).has_value());
+      const std::size_t heap_after_end = ::mallinfo2().uordblks;
+      out.Append("0\r\n\r\n");
+      sample(0);
+
+      EXPECT_EQ(out.capacity(), cap_after_reserve)
+          << "finish output reallocated past ReserveNext";
+      EXPECT_EQ(encoder.RetainedBytes(), 0U);
+      EXPECT_LE(peak_tracked, admitted);
+      // glibc's mallinfo2().uordblks counts freed <=1 KiB buffers retained in
+      // per-thread tcache bins. Since encoder.RetainedBytes() == 0 and out did
+      // not grow after ReserveNext, any excess in heap_after_end over
+      // heap_after_reserve is freed tcache memory, not live allocations.
+      const std::uint64_t tcache_freed =
+          heap_after_end > heap_after_reserve ? heap_after_end - heap_after_reserve : 0;
+      const std::uint64_t live_peak_heap =
+          peak_heap > tcache_freed ? peak_heap - tcache_freed : 0;
+      EXPECT_LE(live_peak_heap, admitted);
+
+      const std::string wire = out.Flatten();
+      EXPECT_THAT(wire, HasSubstr("event: response.completed\n"));
+      EXPECT_TRUE(wire.ends_with("0\r\n\r\n"));
+    }
+
+    // Drain chunk-by-chunk as Server::Flush does and verify clean emptiness.
+    std::size_t drained = 0;
+    while (!out.empty()) {
+      ASSERT_FALSE(out.front().empty());
+      drained += out.front().size();
+      out.PopFront();
+    }
+    EXPECT_GT(drained, queued_bytes_before);
+    EXPECT_EQ(out.size(), 0U);
+    EXPECT_EQ(out.capacity(), 0U);
+  };
+
+  // Exact round-4 scenarios:
+  // 1) Finish after 130 four-byte "aaaa" deltas queued.
+  run_queued(/*queued_deltas=*/130, /*finish_after=*/true);
+  // 2) Append more deltas (forcing chunk growth) after 150 four-byte "aaaa" deltas queued.
+  run_queued(/*queued_deltas=*/150, /*finish_after=*/false);
+}

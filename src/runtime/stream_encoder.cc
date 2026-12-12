@@ -981,9 +981,15 @@ StreamEncoder::MemoryEstimate StreamEncoder::EstimateTextMemory(StreamText kind,
   }
   if (route_ == StreamRoute::kResponses) {
     const std::uint64_t q_delta = QuotedBytes(text);
+    const std::uint64_t resp_id_len = extra_ ? extra_->response_id.size() : 64;
+    const std::uint64_t q_active_id =
+        extra_ ? std::max<std::uint64_t>(QuotedBytes(extra_->active_item_id),
+                                         SatAdd(SatMul(resp_id_len, 6), 32))
+               : 64;
     const std::uint64_t delta_event =
-        SatAdd(q_delta, SatAdd(extra_ ? QuotedBytes(extra_->active_item_id) : 64,
-                               260 + kStringReserveSlack));
+        SatAdd(q_delta, SatAdd(q_active_id, 260 + kStringReserveSlack));
+    const std::uint64_t new_block_out =
+        SatAdd(delta_event, SatAdd(SatMul(resp_id_len, 12), 640 + (3 * kHttpChunkOverhead)));
     const bool switching = (kind == StreamText::kReasoning && block_ == Block::kText) ||
                            (kind == StreamText::kContent && block_ == Block::kThinking);
     if (switching && extra_) {
@@ -1002,27 +1008,34 @@ StreamEncoder::MemoryEstimate StreamEncoder::EstimateTextMemory(StreamText kind,
               : 0;
       const std::uint64_t max_close_event =
           SatAdd(SatAdd(per_event, model_scope), kStringReserveSlack);
-      const std::uint64_t new_block_out =
-          SatAdd(delta_event, SatAdd(SatMul(extra_->response_id.size(), 12), 640 + (3 * kHttpChunkOverhead)));
       est.output_bytes = SatAdd(SatMul(3, per_event), SatAdd(new_block_out, 64));
       est.retained_delta = SatAdd(SatAdd(open_item, vec_growth), SatAdd(text.size(), 128));
       est.scratch_bytes = SatAdd(std::max(max_close_event, delta_event), 128);
       return est;
     }
     if (!extra_) {
+      est.output_bytes = new_block_out;
       est.retained_delta = SatAdd(sizeof(Extra) + 256, text.size());
-      est.scratch_bytes = delta_event;
+      est.scratch_bytes = SatAdd(new_block_out, 128);
       return est;
     }
     const std::size_t cur_size = (block_ == Block::kNone) ? 0U : extra_->active_text.size();
     const std::size_t cur_cap = extra_->active_text.capacity();
     const std::uint64_t need = SatAdd(cur_size, text.size());
+    const std::uint64_t item_id_delta =
+        (block_ == Block::kNone) ? SatAdd(resp_id_len, 32) : 0;
+    est.output_bytes = (block_ == Block::kNone)
+                           ? new_block_out
+                           : SatAdd(delta_event, kHttpChunkOverhead);
+    const std::uint64_t event_scratch =
+        (block_ == Block::kNone) ? SatAdd(new_block_out, 128) : delta_event;
     if (need > cur_cap) {
       const std::uint64_t new_cap = std::max<std::uint64_t>(need, SatMul(cur_cap, 2));
-      est.retained_delta = new_cap - cur_cap;
-      est.scratch_bytes = SatAdd(cur_cap, delta_event);
+      est.retained_delta = SatAdd(new_cap - cur_cap, item_id_delta);
+      est.scratch_bytes = SatAdd(cur_cap, event_scratch);
     } else {
-      est.scratch_bytes = delta_event;
+      est.retained_delta = item_id_delta;
+      est.scratch_bytes = event_scratch;
     }
     return est;
   }

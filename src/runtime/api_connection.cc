@@ -397,10 +397,11 @@ void Server::Drop(Connection& c) {
       c.channel->shared_raw_body.reset();
       c.channel->response.Reset();
       c.channel->shared_response.reset();
-      std::string().swap(c.channel->out);
+      c.channel->out.Clear();
       c.channel->unread.Reset();
     }
     Release(c.wbuf);
+    c.wchunks.Clear();
     std::vector<std::byte>().swap(c.raw_wbuf);
     c.shared_raw_wbuf.reset();
     c.response.Reset();
@@ -472,10 +473,23 @@ void Server::Refuse(Connection& c, const Error& error, std::vector<std::string> 
 void Server::Flush(Connection& c) {
   while (!c.dead) {
     if (!c.pending_output()) {
-      Release(c.wbuf);
-      std::vector<std::byte>().swap(c.raw_wbuf);
-      c.shared_raw_wbuf.reset();
-      c.woff = 0;
+      if (!c.wbuf.empty()) {
+        Release(c.wbuf);
+        c.woff = 0;
+        if (c.pending_output()) {
+          continue;
+        }
+      } else if (!c.wchunks.empty()) {
+        c.wchunks.PopFront();
+        c.woff = 0;
+        if (c.pending_output()) {
+          continue;
+        }
+      } else {
+        std::vector<std::byte>().swap(c.raw_wbuf);
+        c.shared_raw_wbuf.reset();
+        c.woff = 0;
+      }
       bool ended = false;
       bool gone = false;
       bool keep_alive = false;
@@ -486,7 +500,7 @@ void Server::Flush(Connection& c) {
         if (c.channel) {
           if (!c.channel->out.empty()) {
             // Its allocation's charge follows it to the socket.
-            c.wbuf.swap(c.channel->out);
+            c.wchunks.Swap(c.channel->out);
             c.response = std::move(c.channel->unread);
             if (c.channel->paused) {
               // The client took what was sent before: its request goes on,
@@ -2142,7 +2156,7 @@ void Server::InputClosed(Connection& c) {
         } else if (ch.stream) {
           ch.PutKeepalive();
         } else if (!ch.head_sent && !ch.http10) {
-          ch.out += kProcessing;
+          ch.out.Append(kProcessing);
         }
       }
     }
@@ -2293,8 +2307,8 @@ Clock::time_point Server::Sweep(Clock::time_point now) {
   std::size_t output = 0;
   for (const auto& [id, c] : connections_) {
     if (!c->dead) {
-      held += c->in.capacity() + c->wbuf.capacity() + c->raw_wbuf.capacity();
-      output += c->wbuf_size() - c->woff;
+      held += c->in.capacity() + c->wbuf.capacity() + c->wchunks.capacity() + c->raw_wbuf.capacity();
+      output += c->pending_output_bytes();
       const std::scoped_lock lock(mutex_);
       if (c->channel) {
         output += c->channel->out.size() + c->channel->body.size() + c->channel->raw_body.size();

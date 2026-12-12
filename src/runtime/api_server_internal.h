@@ -65,6 +65,176 @@ std::string RequestId();
 double Seconds(Clock::duration duration);
 bool PeerIsLoopback(const sockaddr_storage& peer);
 
+// Segmented output queue for Server::Channel and Server::Connection.
+// Appending or reserving new capacity adds a fresh chunk instead of doubling
+// and copying already-queued bytes, so queued output never causes an old+new
+// reallocation spike.
+class OutputQueue {
+ public:
+  static constexpr std::size_t kMinChunkCapacity = 4096;
+  // Upper bound on allocator metadata + NUL terminator rounding per new chunk.
+  static constexpr std::uint64_t kChunkAllocOverhead = 64;
+
+  OutputQueue() = default;
+  OutputQueue(const OutputQueue&) = delete;
+  OutputQueue& operator=(const OutputQueue&) = delete;
+  OutputQueue(OutputQueue&& other) noexcept
+      : head_(std::move(other.head_)),
+        tail_(std::exchange(other.tail_, nullptr)),
+        size_(std::exchange(other.size_, 0)),
+        capacity_(std::exchange(other.capacity_, 0)) {}
+  OutputQueue& operator=(OutputQueue&& other) noexcept {
+    if (this != &other) {
+      Clear();
+      head_ = std::move(other.head_);
+      tail_ = std::exchange(other.tail_, nullptr);
+      size_ = std::exchange(other.size_, 0);
+      capacity_ = std::exchange(other.capacity_, 0);
+    }
+    return *this;
+  }
+  ~OutputQueue() { Clear(); }
+
+  bool empty() const { return size_ == 0; }
+  std::size_t size() const { return size_; }
+  std::size_t capacity() const { return capacity_; }
+  std::size_t TailAvailable() const {
+    return tail_ != nullptr ? (tail_->data.capacity() - tail_->data.size()) : 0;
+  }
+  std::string_view front() const {
+    return head_ != nullptr ? std::string_view(head_->data) : std::string_view{};
+  }
+
+  // Exact capacity increase needed to fit `extra_bytes` in the tail chunk
+  // without reallocating any existing chunk.
+  std::uint64_t GrowthBytes(std::uint64_t extra_bytes) const {
+    if (extra_bytes == 0 || TailAvailable() >= extra_bytes) {
+      return 0;
+    }
+    const std::uint64_t chunk_cap =
+        std::max<std::uint64_t>(extra_bytes, kMinChunkCapacity);
+    std::uint64_t total = 0;
+    constexpr std::uint64_t kPerChunkMeta =
+        static_cast<std::uint64_t>(sizeof(Node)) + kChunkAllocOverhead;
+    if (__builtin_add_overflow(chunk_cap, kPerChunkMeta, &total)) {
+      return std::numeric_limits<std::uint64_t>::max();
+    }
+    return total;
+  }
+
+  void ReserveNext(std::size_t extra_bytes) {
+    if (extra_bytes == 0 || TailAvailable() >= extra_bytes) {
+      return;
+    }
+    const std::size_t chunk_cap = std::max<std::size_t>(extra_bytes, kMinChunkCapacity);
+    if (tail_ != nullptr && tail_->data.empty()) {
+      capacity_ -= ChunkMemory(*tail_);
+      std::string().swap(tail_->data);
+      tail_->data.reserve(chunk_cap);
+      capacity_ += ChunkMemory(*tail_);
+      return;
+    }
+    auto node = std::make_unique<Node>();
+    node->data.reserve(chunk_cap);
+    capacity_ += ChunkMemory(*node);
+    if (tail_ != nullptr) {
+      tail_->next = std::move(node);
+      tail_ = tail_->next.get();
+    } else {
+      head_ = std::move(node);
+      tail_ = head_.get();
+    }
+  }
+
+  void Append(std::string_view data) {
+    if (data.empty()) {
+      return;
+    }
+    EnsureTail(data.size());
+    tail_->data.append(data);
+    size_ += data.size();
+  }
+
+  void AppendChunked(std::string_view data) {
+    if (data.empty()) {
+      return;
+    }
+    std::array<char, 24> prefix{};
+    auto [ptr, ec] =
+        std::to_chars(prefix.data(), prefix.data() + prefix.size() - 2, data.size(), 16);
+    if (ec != std::errc{}) {
+      return;
+    }
+    *ptr++ = '\r';
+    *ptr++ = '\n';
+    const std::size_t prefix_len = static_cast<std::size_t>(ptr - prefix.data());
+    const std::size_t total_len = prefix_len + data.size() + 2;
+    EnsureTail(total_len);
+    tail_->data.append(prefix.data(), prefix_len);
+    tail_->data.append(data);
+    tail_->data.append("\r\n");
+    size_ += total_len;
+  }
+
+  void PopFront() {
+    while (head_ != nullptr) {
+      auto next = std::move(head_->next);
+      capacity_ -= ChunkMemory(*head_);
+      size_ -= head_->data.size();
+      head_ = std::move(next);
+      if (head_ == nullptr) {
+        tail_ = nullptr;
+        break;
+      }
+      if (!head_->data.empty()) {
+        break;
+      }
+    }
+  }
+
+  void Clear() noexcept {
+    while (head_ != nullptr) {
+      head_ = std::move(head_->next);
+    }
+    tail_ = nullptr;
+    size_ = 0;
+    capacity_ = 0;
+  }
+
+  void Swap(OutputQueue& other) noexcept {
+    std::swap(head_, other.head_);
+    std::swap(tail_, other.tail_);
+    std::swap(size_, other.size_);
+    std::swap(capacity_, other.capacity_);
+  }
+
+  std::string Flatten() const {
+    std::string out;
+    out.reserve(size_);
+    for (const Node* n = head_.get(); n != nullptr; n = n->next.get()) {
+      out.append(n->data);
+    }
+    return out;
+  }
+
+ private:
+  struct Node {
+    std::string data;
+    std::unique_ptr<Node> next;
+  };
+
+  static std::size_t ChunkMemory(const Node& node) {
+    return node.data.capacity() + sizeof(Node) + static_cast<std::size_t>(kChunkAllocOverhead);
+  }
+
+  void EnsureTail(std::size_t needed) { ReserveNext(needed); }
+
+  std::unique_ptr<Node> head_;
+  Node* tail_ = nullptr;
+  std::size_t size_ = 0;
+  std::size_t capacity_ = 0;
+};
+
 struct RouteDescriptor {
   Route route;
   std::string_view id_prefix;
@@ -333,7 +503,7 @@ struct Server::Channel {
   Clock::time_point queued_at;
   std::chrono::seconds idle_timeout{0};
 
-  std::string out;                  // bytes the I/O thread has not taken yet
+  server_detail::OutputQueue out;   // bytes the I/O thread has not taken yet
   std::string body;                 // a non-streaming body, kept apart so it is moved, never copied
   std::vector<std::byte> raw_body;  // a non-streaming binary body (e.g., MP4), moved without copy
   std::shared_ptr<const std::vector<std::byte>> shared_raw_body;
@@ -372,13 +542,13 @@ struct Server::Channel {
     if (!length && http10) {
       keep_alive = false;  // the body ends with the connection
     }
-    out += http::Head({.status = status,
-                       .content_type = type,
-                       .length = length,
-                       .chunked = chunked,
-                       .keep_alive = keep_alive,
-                       .idle_timeout = idle_timeout,
-                       .extra = std::move(extra)});
+    out.Append(http::Head({.status = status,
+                           .content_type = type,
+                           .length = length,
+                           .chunked = chunked,
+                           .keep_alive = keep_alive,
+                           .idle_timeout = idle_timeout,
+                           .extra = std::move(extra)}));
     head_sent = true;
     last_out = Clock::now();
   }
@@ -387,18 +557,9 @@ struct Server::Channel {
       return;
     }
     if (chunked) {
-      std::array<char, 24> prefix{};
-      auto [ptr, ec] =
-          std::to_chars(prefix.data(), prefix.data() + prefix.size() - 2, data.size(), 16);
-      if (ec == std::errc{}) {
-        *ptr++ = '\r';
-        *ptr++ = '\n';
-        out.append(prefix.data(), static_cast<std::size_t>(ptr - prefix.data()));
-        out.append(data);
-        out.append("\r\n");
-      }
+      out.AppendChunked(data);
     } else {
-      out.append(data);
+      out.Append(data);
     }
     last_out = Clock::now();
   }
@@ -455,7 +616,7 @@ struct Server::Channel {
   void PutKeepalive() { encoder.Keepalive(sink()); }
   void PutEnd() {
     if (chunked) {
-      out.append("0\r\n\r\n");
+      out.Append("0\r\n\r\n");
     }
     ended = true;
   }
@@ -654,10 +815,11 @@ struct Server::Connection {
   Clock::time_point linger_by;
   Clock::time_point progress_at;  // the last write that went out, or when output became pending
   std::string wbuf;
+  server_detail::OutputQueue wchunks;
   std::vector<std::byte> raw_wbuf;
   std::shared_ptr<const std::vector<std::byte>> shared_raw_wbuf;
   std::size_t woff = 0;
-  MemoryCharge response;  // a non-streaming body's allocation, in `wbuf`/`raw_wbuf`
+  MemoryCharge response;  // a non-streaming body's allocation, in `wbuf`/`wchunks`/`raw_wbuf`
   std::shared_ptr<MemoryCharge> shared_response;
   std::shared_ptr<Channel> channel;
   bool close_after = false;   // pipelined, refused mid-request, or input closed: no reuse
@@ -673,13 +835,29 @@ struct Server::Connection {
 
   std::size_t wbuf_size() const {
     if (!wbuf.empty()) return wbuf.size();
+    if (!wchunks.empty()) return wchunks.front().size();
     if (!raw_wbuf.empty()) return raw_wbuf.size();
     return shared_raw_wbuf ? shared_raw_wbuf->size() : 0;
   }
   const char* wbuf_data() const {
     if (!wbuf.empty()) return wbuf.data();
+    if (!wchunks.empty()) return wchunks.front().data();
     if (!raw_wbuf.empty()) return reinterpret_cast<const char*>(raw_wbuf.data());
     return shared_raw_wbuf ? reinterpret_cast<const char*>(shared_raw_wbuf->data()) : nullptr;
+  }
+  std::size_t pending_output_bytes() const {
+    std::size_t total = 0;
+    if (!wbuf.empty()) {
+      total += wbuf.size() - woff;
+      total += wchunks.size();
+    } else if (!wchunks.empty()) {
+      total += wchunks.size() - woff;
+    } else if (!raw_wbuf.empty()) {
+      total += raw_wbuf.size() - woff;
+    } else if (shared_raw_wbuf) {
+      total += shared_raw_wbuf->size() - woff;
+    }
+    return total;
   }
   bool pending_output() const { return woff < wbuf_size(); }
 };

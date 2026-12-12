@@ -181,17 +181,20 @@ bool Server::Stream::ToolCall(const chat::ToolUsePart& call) {
       MemoryCharge tool_scratch;
       bool funded = false;
       bool overflow = false;
-      std::uint64_t needed_out = 0;
+      std::uint64_t out_bytes = 0;
       std::uint64_t want = 0;
       for (int attempt = 0; attempt < 2; ++attempt) {
         const auto est = channel_.encoder.EstimateToolStartMemory(id, call.name);
-        const std::uint64_t out_bytes = sat_add(wire, est.output_bytes);
-        overflow = (wire > maximum - est.output_bytes) || (channel_.out.size() > maximum - out_bytes);
-        needed_out = overflow ? maximum : channel_.out.size() + out_bytes;
+        overflow = wire > maximum - est.output_bytes;
+        out_bytes = overflow ? maximum : wire + est.output_bytes;
+        const std::uint64_t out_growth =
+            overflow ? maximum : channel_.out.GrowthBytes(out_bytes);
+        overflow = overflow || (out_growth == maximum) ||
+                   (channel_.out.capacity() > maximum - out_growth);
+        const std::uint64_t target_cap =
+            overflow ? maximum : channel_.out.capacity() + out_growth;
         const std::uint64_t out_more =
-            needed_out > channel_.unread.bytes() ? needed_out - channel_.unread.bytes() : 0;
-        const std::uint64_t old_cap =
-            needed_out > channel_.out.capacity() ? channel_.out.capacity() : 0;
+            target_cap > channel_.unread.bytes() ? target_cap - channel_.unread.bytes() : 0;
         const std::uint64_t tool_retained =
             pending_.route == Route::kResponses ? sat_add(payload * 6, sat_add(identity, 256)) : 0;
         const std::uint64_t retained_delta = sat_add(est.retained_delta, tool_retained);
@@ -201,10 +204,9 @@ bool Server::Stream::ToolCall(const chat::ToolUsePart& call) {
                                                 ? est_retained - channel_.encoder_charge.bytes()
                                                 : 0;
         const std::uint64_t scratch_a = sat_add(wire, est.scratch_bytes);
-        const std::uint64_t scratch_b = sat_add(retained_more, old_cap);
         overflow = overflow || (wire > maximum - est.scratch_bytes) ||
-                   (retained_more > maximum - old_cap) || (scratch_a > maximum - scratch_b);
-        const std::uint64_t scratch_need = overflow ? maximum : scratch_a + scratch_b;
+                   (scratch_a > maximum - retained_more);
+        const std::uint64_t scratch_need = overflow ? maximum : scratch_a + retained_more;
         overflow = overflow || (out_more > maximum - scratch_need);
         want = overflow ? maximum : out_more + scratch_need;
         tool_scratch.Reset();
@@ -228,9 +230,7 @@ bool Server::Stream::ToolCall(const chat::ToolUsePart& call) {
         Dirty();
         failed = true;
       } else {
-        if (needed_out > channel_.out.capacity()) {
-          channel_.out.reserve(needed_out);
-        }
+        channel_.out.ReserveNext(static_cast<std::size_t>(out_bytes));
         channel_.Encoded(
             channel_.encoder.ToolStart(channel_.identity(), id, call.name, channel_.sink()));
         if (!channel_.ended) {
@@ -550,24 +550,23 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
           MemoryCharge finish_scratch;
           bool funded = false;
           bool overflow = false;
-          std::uint64_t needed_out = 0;
+          std::uint64_t est_out_bytes = 0;
           std::uint64_t want = 0;
           for (int attempt = 0; attempt < 2; ++attempt) {
             const auto est = channel_.encoder.EstimateEndMemory(channel_.identity(), usage_);
-            overflow = channel_.out.size() > maximum - est.output_bytes;
-            needed_out = overflow ? maximum : channel_.out.size() + est.output_bytes;
+            est_out_bytes = est.output_bytes;
+            const std::uint64_t out_growth = channel_.out.GrowthBytes(est.output_bytes);
+            overflow = (out_growth == maximum) || (channel_.out.capacity() > maximum - out_growth);
+            const std::uint64_t target_cap =
+                overflow ? maximum : channel_.out.capacity() + out_growth;
             const std::uint64_t out_more =
-                needed_out > channel_.unread.bytes() ? needed_out - channel_.unread.bytes() : 0;
-            const std::uint64_t old_cap =
-                needed_out > channel_.out.capacity() ? channel_.out.capacity() : 0;
-            const std::uint64_t scratch_a =
+                target_cap > channel_.unread.bytes() ? target_cap - channel_.unread.bytes() : 0;
+            const std::uint64_t scratch_need =
                 est.scratch_bytes > maximum - est.retained_delta
                     ? maximum
                     : est.scratch_bytes + est.retained_delta;
-            const std::uint64_t scratch_need =
-                scratch_a > maximum - old_cap ? maximum : scratch_a + old_cap;
             overflow = overflow || (est.scratch_bytes > maximum - est.retained_delta) ||
-                       (scratch_a > maximum - old_cap) || (out_more > maximum - scratch_need);
+                       (out_more > maximum - scratch_need);
             want = overflow ? maximum : out_more + scratch_need;
             finish_scratch.Reset();
             funded = !overflow &&
@@ -599,9 +598,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
             }
             status = channel_.encoding_error->status;
           } else {
-            if (needed_out > channel_.out.capacity()) {
-              channel_.out.reserve(needed_out);
-            }
+            channel_.out.ReserveNext(static_cast<std::size_t>(est_out_bytes));
             const std::optional<std::string_view> stop_seq_view =
                 text_.stop_sequence() ? std::optional<std::string_view>(*text_.stop_sequence())
                                       : std::nullopt;
@@ -718,21 +715,27 @@ bool Server::Stream::EmitLocked(const OutputText::Out& out, bool digested, bool 
   const std::uint64_t est_retained = sat_add(channel_.encoder.RetainedBytes(), est.retained_delta);
   const std::uint64_t retained_more =
       est_retained > channel_.encoder_charge.bytes() ? est_retained - channel_.encoder_charge.bytes() : 0;
-  const std::uint64_t needed_close_out =
-      est.output_bytes > 0 ? sat_add(channel_.out.size(), est.output_bytes) : 0;
+  const std::uint64_t out_growth =
+      est.output_bytes > 0 ? channel_.out.GrowthBytes(est.output_bytes) : 0;
+  const bool out_overflow =
+      (out_growth == maximum) || (channel_.out.capacity() > maximum - out_growth);
+  const std::uint64_t target_cap =
+      out_overflow ? maximum : channel_.out.capacity() + out_growth;
   const std::uint64_t close_out_more =
-      needed_close_out > channel_.unread.bytes() ? needed_close_out - channel_.unread.bytes() : 0;
-  const std::uint64_t old_cap =
-      needed_close_out > channel_.out.capacity() ? channel_.out.capacity() : 0;
-  const std::uint64_t scratch_plus_old = sat_add(est.scratch_bytes, old_cap);
-  const bool sum_overflow = (est.scratch_bytes > maximum - old_cap) ||
-                            (scratch_plus_old > maximum - close_out_more) ||
-                            ((scratch_plus_old + close_out_more) > maximum - retained_more);
+      est.output_bytes > 0 && target_cap > channel_.unread.bytes()
+          ? target_cap - channel_.unread.bytes()
+          : 0;
+  const bool sum_overflow = out_overflow || (est.scratch_bytes > maximum - retained_more) ||
+                            ((est.scratch_bytes + retained_more) > maximum - close_out_more);
+  const std::uint64_t hold_need =
+      sum_overflow ? maximum : est.scratch_bytes + retained_more;
   const std::uint64_t total_need =
-      sum_overflow ? maximum : scratch_plus_old + close_out_more + retained_more;
+      sum_overflow ? maximum : hold_need + close_out_more;
   MemoryCharge text_hold;
   const bool funded =
-      !sum_overflow && (total_need == 0 || text_hold.Add(*server_.memory_, total_need, true));
+      !sum_overflow &&
+      (hold_need == 0 || text_hold.Add(*server_.memory_, hold_need, true)) &&
+      (close_out_more == 0 || channel_.unread.Add(*server_.memory_, close_out_more, true));
   if (!funded) {
     if (allow_settle && !sum_overflow) {
       return true;
@@ -750,8 +753,8 @@ bool Server::Stream::EmitLocked(const OutputText::Out& out, bool digested, bool 
     Dirty();
     return false;
   }
-  if (needed_close_out > channel_.out.capacity()) {
-    channel_.out.reserve(needed_close_out);
+  if (est.output_bytes > 0) {
+    channel_.out.ReserveNext(static_cast<std::size_t>(est.output_bytes));
   }
   if (emit_reasoning) {
     channel_.PutText(StreamText::kReasoning, out.reasoning);

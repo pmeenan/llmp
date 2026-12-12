@@ -156,7 +156,7 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     `StreamEncoder` Responses serialization copies and accounted for peak live
     buffers including chunk framing and capacity growth (`cpu`: `18/18` +
     `263/263`; `spark` `m5-r8-merge-check`: `18/18` + `263/263`, `rc=0`).
-  - M5-R7 (#1, #4, #5, #6): Rejected `pattern`/`format` + `minLength`/`maxLength`
+  - `bc5516b1` (M5-R7, #1, #4, #5, #6): Rejected `pattern`/`format` + `minLength`/`maxLength`
     and non-disjoint `oneOf` branches, shared a single `std::shared_ptr<const std::string>`
     canonical schema across grammar cache and handle, added JSON Schema
     unanchored/anchor `pattern` normalization for both grammar compilation and
@@ -165,6 +165,26 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     `api_responses_grammar_test` `18/18`, `tool_grammar_test` `19/19`,
     `unit.fake.LlmTools.*` `32/32`; `spark` `m5-r7-merge-check`: `86/86`,
     `llmp-runtime` curl-free, `rc=0`).
+- **Post-closeout external correctness review round 4 (all 6 findings fixed & verified):**
+  - `ef103de4` (M5-R12, #1 & #5): Crash-safe `RenameNoReplace` fallback backup
+    (`replace-backup-<64-hex>-<job>`) recovered in `StoreLock::Acquire` before
+    staging sweeps, bounded 2 s post-grant cancel grace window in `RunWorker`,
+    and monitor threads for startup-recovered running jobs holding locks/cgroups
+    (`cpu`: `50/50`; `spark` `m5-r12-merge-check`: `50/50`, `llmp-runtime`
+    curl-free, `rc=0`).
+  - `196ae627` (M5-R10, #2, #3 & #6): Patched `xgrammar` (`0002-llmp-json-string-escapes.patch`)
+    so bounded strings and `json_string` regexes forbid raw control bytes
+    `0x00`–`0x1f` while allowing valid RFC 8259 JSON escapes, rejected
+    unsatisfiable `required` + `additionalProperties: false`, and materialized
+    missing `required` properties into `properties` in `PrepareSchemaForXGrammar`
+    (`cpu`: `89/89`; `spark` `m5-r10-merge-check`: `89/89`, `sources.lock` valid,
+    `llmp-runtime` curl-free, `rc=0`).
+  - M5-R11 (#4): Replaced single `std::string` in `Server::Channel::out` with
+    segmented `server_detail::OutputQueue` (coalescing into 4 KiB chunks, zero
+    2× capacity doubling on queued output) and funded `est.output_bytes` across
+    all Responses deltas, tool calls, and `End` (`cpu`: `api_responses_grammar_test`
+    `18/18`, `api_test` `264/264`; `spark` `m5-r11-merge-check`: `18/18` +
+    `264/264`, `llmp-runtime` curl-free, `rc=0`).
 
 ---
 
