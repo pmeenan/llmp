@@ -1,9 +1,13 @@
-Fix RFC 8259 JSON string escaping in XGrammar for length-bounded strings and regex patterns (M5-R10):
-1. GenerateString minLength/maxLength now forbids raw control characters (0x00-0x1f), unescaped '"', and unescaped '\\', and allows valid JSON escape sequences via kBasicEscape (counting one decoded character per escape).
-2. Add RegexFSMBuilder::BuildForJsonString and use it for json_string=true regexes so matched control characters, '"', '\\', and '/' are rewritten to valid JSON escape sequences instead of being dropped.
+Fix RFC 8259 JSON string escaping in XGrammar for length-bounded strings and regex patterns (M5-R10, M5-R14):
+1. GenerateString minLength/maxLength forbids raw control characters (0x00-0x1f), unescaped '"', and unescaped '\\',
+   allows valid simple escapes, non-surrogate BMP \uXXXX escapes, and valid UTF-16 surrogate pairs (counting as 1 decoded
+   character while rejecting isolated surrogates).
+2. Add RegexFSMBuilder::BuildForJsonString and use it for json_string=true regexes so matched control characters, '"',
+   '\\', and '/' are rewritten to valid JSON escape sequences instead of being dropped, and propagate json_string=true
+   into nested repeat subrules created for large bounded repetitions (> 128).
 
 diff --git a/cpp/fsm_builder.cc b/cpp/fsm_builder.cc
-index 45869c2..080dc45 100644
+index 45869c2..b990f8d 100644
 --- a/cpp/fsm_builder.cc
 +++ b/cpp/fsm_builder.cc
 @@ -14,6 +14,7 @@
@@ -14,14 +18,44 @@ index 45869c2..080dc45 100644
  #include <unordered_set>
  #include <utility>
  #include <variant>
-@@ -1615,6 +1616,141 @@ Result<FSMWithStartEnd> RegexFSMBuilder::BuildWithForbiddenChars(
+@@ -1223,9 +1224,14 @@ size_t SkipCharacterClass(const std::string& regex, size_t pos) {
+  * \param builder If not null, large bounded repetitions are compiled into subrules added through
+  * this builder; see RegexFSMBuilder::Build.
+  * \param rule_hint Name hint for the created subrules.
++ * \param json_string Whether the regex matches the body of a JSON string literal. Propagated to
++ * any repeat subrules created for large bounded repetitions.
+  */
+ Result<RegexIR> ParseRegexToIR(
+-    const std::string& regex_with_flags, GrammarBuilder* builder, const std::string& rule_hint
++    const std::string& regex_with_flags,
++    GrammarBuilder* builder,
++    const std::string& rule_hint,
++    bool json_string = false
+ ) {
+   RegexIR ir;
+   std::string regex = regex_with_flags;
+@@ -1468,7 +1474,8 @@ Result<RegexIR> ParseRegexToIR(
+           lower_bound = 0;
+         }
+         std::string name_hint = (rule_hint.empty() ? "regex" : rule_hint) + "_repeat";
+-        int32_t inner_rule_id = builder->AddRuleWithHint(name_hint, builder->AddRegex(inner_regex));
++        int32_t inner_rule_id =
++            builder->AddRuleWithHint(name_hint, builder->AddRegex(inner_regex, json_string));
+         builder->UpdateLookaheadExact(inner_rule_id, true);
+         if (upper_bound == RegexIR::kRepeatNoUpperBound) {
+           // {n,} == {n}{0,}: a repeat edge for the mandatory part, then a starred rule
+@@ -1615,6 +1622,145 @@ Result<FSMWithStartEnd> RegexFSMBuilder::BuildWithForbiddenChars(
    return ResultOk(FSMWithStartEnd(new_fsm, fsm_wse.GetStart(), fsm_wse.GetEnds()));
  }
  
 +Result<FSMWithStartEnd> RegexFSMBuilder::BuildForJsonString(
 +    const std::string& regex, GrammarBuilder* builder, const std::string& rule_hint
 +) {
-+  auto build_result = Build(regex, builder, rule_hint);
++  auto ir_result = ParseRegexToIR(regex, builder, rule_hint, /*json_string=*/true);
++  if (ir_result.IsErr()) {
++    return ResultErr(std::move(ir_result).UnwrapErr());
++  }
++  auto build_result = std::move(ir_result).Unwrap().Build();
 +  if (build_result.IsErr()) {
 +    return build_result;
 +  }
@@ -209,18 +243,56 @@ index b6459ff..e5a0270 100644
      return build_result;
    }
 diff --git a/cpp/json_schema_converter.cc b/cpp/json_schema_converter.cc
-index 2dd5fe4..e3bcd39 100644
+index 2dd5fe4..0f5d3eb 100644
 --- a/cpp/json_schema_converter.cc
 +++ b/cpp/json_schema_converter.cc
-@@ -2785,8 +2785,10 @@ int32_t JSONSchemaConverter::GenerateString(const StringSpec& spec, const std::s
+@@ -2785,8 +2785,47 @@ int32_t JSONSchemaConverter::GenerateString(const StringSpec& spec, const std::s
      if (!excludes_.empty()) {
        WarnDroppedLengthConstraints(spec, rule_name);
      } else {
+-      int32_t character =
+-          builder_.AddCharacterClass({{'"', '"'}, {'\\', '\\'}, {'\r', '\r'}, {'\n', '\n'}}, true);
 +      int32_t normal_character =
 +          builder_.AddCharacterClass({{0, 0x1f}, {'"', '"'}, {'\\', '\\'}}, true);
-       int32_t character =
--          builder_.AddCharacterClass({{'"', '"'}, {'\\', '\\'}, {'\r', '\r'}, {'\n', '\n'}}, true);
-+          Choice({normal_character, Sequence({ByteString("\\"), RuleRef(kBasicEscape)})});
++      int32_t simple_escape = builder_.AddCharacterClass(
++          {{'"', '"'},
++           {'\\', '\\'},
++           {'/', '/'},
++           {'b', 'b'},
++           {'f', 'f'},
++           {'n', 'n'},
++           {'r', 'r'},
++           {'t', 't'}}
++      );
++      int32_t hex = builder_.AddCharacterClass({{'0', '9'}, {'a', 'f'}, {'A', 'F'}});
++      int32_t non_d_hex =
++          builder_.AddCharacterClass({{'0', '9'}, {'a', 'c'}, {'A', 'C'}, {'e', 'f'}, {'E', 'F'}});
++      int32_t d_hex = builder_.AddCharacterClass({{'d', 'd'}, {'D', 'D'}});
++      int32_t low_bmp_d = builder_.AddCharacterClass({{'0', '7'}});
++      int32_t high_surr = builder_.AddCharacterClass({{'8', '9'}, {'a', 'b'}, {'A', 'B'}});
++      int32_t low_surr = builder_.AddCharacterClass({{'c', 'f'}, {'C', 'F'}});
++      int32_t bmp_unicode_escape = Sequence(
++          {ByteString("u"),
++           Choice(
++               {Sequence({non_d_hex, hex, hex, hex}), Sequence({d_hex, low_bmp_d, hex, hex})}
++           )}
++      );
++      int32_t surrogate_pair_escape = Sequence(
++          {ByteString("u"),
++           d_hex,
++           high_surr,
++           hex,
++           hex,
++           ByteString("\\u"),
++           d_hex,
++           low_surr,
++           hex,
++           hex}
++      );
++      int32_t escape = Sequence(
++          {ByteString("\\"), Choice({simple_escape, bmp_unicode_escape, surrogate_pair_escape})}
++      );
++      int32_t character = Choice({normal_character, escape});
        int32_t body = Repeat(rule_name + "_characters", character, spec.min_length, spec.max_length);
        return Sequence({ByteString("\""), body, ByteString("\"")});
      }

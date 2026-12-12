@@ -1548,5 +1548,209 @@ TEST(GrammarEngineTest, PatternAllowsValidJsonEscapedStringsInBothMaskAndValidat
   }
 }
 
+TEST(GrammarEngineTest, LargeRegexRepetitionsPropagateJsonStringEscaping) {
+  auto vocab = MakeTestVocabulary();
+  GrammarCompiler compiler;
+
+  // Test across the 128/129 large-repeat subrule boundary ({1,128}, {1,129}, {1,255})
+  // for both kJsonSchema and kStrictToolArguments.
+  for (const int upper : {128, 129, 255}) {
+    const std::string no_newline_schema =
+        R"({"type":"object","properties":{"code":{"type":"string","pattern":"^[^\\n\\r]{1,)" +
+        std::to_string(upper) +
+        R"(}$"}},"required":["code"],"additionalProperties":false})";
+    ASSERT_TRUE(ValidateJsonSchema(no_newline_schema).has_value()) << no_newline_schema;
+
+    for (const GrammarKind kind : {GrammarKind::kJsonSchema, GrammarKind::kStrictToolArguments}) {
+      GrammarSpec spec;
+      spec.kind = kind;
+      spec.schema_json = no_newline_schema;
+      auto compiled = compiler.Compile(vocab, spec);
+      ASSERT_TRUE(compiled.has_value()) << no_newline_schema << ": " << compiled.error().message;
+
+      // Valid escaped quotes inside the repeated character class must be accepted.
+      const std::string ok_doc = R"({"code":"foo \"bar\" baz"})";
+      EXPECT_TRUE(AcceptJsonTokenByTokenWithEos(vocab, *compiled, ok_doc))
+          << "upper=" << upper << " rejected valid doc: " << ok_doc;
+      EXPECT_TRUE(
+          ValidateJsonValueAgainstSchema(ok_doc, no_newline_schema, /*strict_mode=*/true)
+              .has_value())
+          << "upper=" << upper << " validator rejected valid doc: " << ok_doc;
+
+      // Escaped newline, raw newline, and raw quote breaking out to extra property must be
+      // rejected in both grammar mask and strict validator.
+      const std::vector<std::string> bad_docs = {
+          R"({"code":"foo\nbar"})",
+          std::string("{\"code\":\"foo\nbar\"}"),
+          R"({"code":"hi","extra":"yes"})",
+      };
+      for (const auto& bad_doc : bad_docs) {
+        EXPECT_FALSE(AcceptJsonTokenByTokenWithEos(vocab, *compiled, bad_doc))
+            << "upper=" << upper << " grammar accepted invalid doc: " << bad_doc;
+        EXPECT_FALSE(
+            ValidateJsonValueAgainstSchema(bad_doc, no_newline_schema, /*strict_mode=*/true)
+                .has_value())
+            << "upper=" << upper << " validator accepted invalid doc: " << bad_doc;
+      }
+    }
+
+    const std::string dot_schema =
+        R"({"type":"object","properties":{"code":{"type":"string","pattern":"^.{1,)" +
+        std::to_string(upper) +
+        R"(}$"}},"required":["code"],"additionalProperties":false})";
+    ASSERT_TRUE(ValidateJsonSchema(dot_schema).has_value()) << dot_schema;
+
+    for (const GrammarKind kind : {GrammarKind::kJsonSchema, GrammarKind::kStrictToolArguments}) {
+      GrammarSpec spec;
+      spec.kind = kind;
+      spec.schema_json = dot_schema;
+      auto compiled = compiler.Compile(vocab, spec);
+      ASSERT_TRUE(compiled.has_value()) << dot_schema << ": " << compiled.error().message;
+
+      for (const std::string& ok_doc : {
+               std::string(R"({"code":"foo\"bar"})"),
+               std::string(R"({"code":"foo\tbar"})"),
+           }) {
+        EXPECT_TRUE(AcceptJsonTokenByTokenWithEos(vocab, *compiled, ok_doc))
+            << "upper=" << upper << " grammar rejected valid doc: " << ok_doc;
+        EXPECT_TRUE(
+            ValidateJsonValueAgainstSchema(ok_doc, dot_schema, /*strict_mode=*/true).has_value())
+            << "upper=" << upper << " validator rejected valid doc: " << ok_doc;
+      }
+
+      // Malformed unescaped quote and raw tab (0x09) must be rejected in both grammar and
+      // strict validator.
+      for (const std::string& bad_doc : {
+               std::string(R"({"code":"foo"bar"})"),
+               std::string("{\"code\":\"foo\tbar\"}"),
+           }) {
+        EXPECT_FALSE(AcceptJsonTokenByTokenWithEos(vocab, *compiled, bad_doc))
+            << "upper=" << upper << " grammar accepted invalid doc: " << bad_doc;
+        EXPECT_FALSE(
+            ValidateJsonValueAgainstSchema(bad_doc, dot_schema, /*strict_mode=*/true).has_value())
+            << "upper=" << upper << " validator accepted invalid doc: " << bad_doc;
+      }
+    }
+  }
+}
+
+TEST(GrammarEngineTest, BoundedStringCountsSurrogatePairsAsOneCharAndRejectsLoneSurrogates) {
+  RawVocabularySpec raw;
+  raw.encoding = VocabEncoding::kRaw;
+  raw.tokens.push_back("<eos>");  // id 0
+  for (int c = 32; c <= 126; ++c) {
+    raw.tokens.emplace_back(1, static_cast<char>(c));
+  }
+  raw.tokens.push_back("\xF0\x9F\x98\x80");  // U+1F600 😀
+  raw.stop_token_ids = {0};
+  auto vocab_res = VocabularyAdapter::FromRaw(raw);
+  ASSERT_TRUE(vocab_res.has_value()) << vocab_res.error().message;
+  const auto& vocab = *vocab_res;
+
+  auto accept_tokens_with_eos = [&](const CompiledGrammarHandle& compiled,
+                                    const std::vector<std::string_view>& pieces) {
+    auto matcher = GrammarMatcher::Create(compiled);
+    if (!matcher) return false;
+    BitmaskBuffer bitmask(vocab.vocab_size());
+    for (const std::string_view piece : pieces) {
+      const std::int32_t tok = FindToken(vocab, piece);
+      if (tok < 0) return false;
+      const bool needs_mask = matcher->FillNextTokenBitmask(bitmask);
+      if (needs_mask && !bitmask.IsTokenAllowed(tok)) return false;
+      if (!matcher->AcceptToken(tok)) return false;
+    }
+    const std::int32_t eos_id = vocab.stop_token_ids().front();
+    const bool needs_mask = matcher->FillNextTokenBitmask(bitmask);
+    if (needs_mask && !bitmask.IsTokenAllowed(eos_id)) return false;
+    return matcher->AcceptToken(eos_id) && matcher->IsTerminated();
+  };
+
+  auto make_schema = [](int min_len, int max_len) {
+    return R"({"type":"object","properties":{"s":{"type":"string","minLength":)" +
+           std::to_string(min_len) + R"(,"maxLength":)" + std::to_string(max_len) +
+           R"(}},"required":["s"],"additionalProperties":false})";
+  };
+
+  GrammarCompiler compiler;
+  const std::string schema_1_1 = make_schema(1, 1);
+  const std::string schema_2_2 = make_schema(2, 2);
+  const std::string schema_1_2 = make_schema(1, 2);
+
+  auto compile_strict = [&](const std::string& schema) {
+    GrammarSpec spec;
+    spec.kind = GrammarKind::kStrictToolArguments;
+    spec.schema_json = schema;
+    auto compiled = compiler.Compile(vocab, spec);
+    EXPECT_TRUE(compiled.has_value()) << (compiled ? "" : compiled.error().message);
+    return std::move(*compiled);
+  };
+
+  const auto compiled_1_1 = compile_strict(schema_1_1);
+  const auto compiled_2_2 = compile_strict(schema_2_2);
+  const auto compiled_1_2 = compile_strict(schema_1_2);
+
+  // Surrogate pair "\uD83D\uDE00" (😀) counts as 1 decoded character: accepted for [1,1],
+  // rejected for [2,2].
+  for (const std::string& pair_doc : {
+           std::string(R"({"s":"\uD83D\uDE00"})"),
+           std::string(R"({"s":"\ud83d\ude00"})"),
+       }) {
+    EXPECT_TRUE(AcceptJsonTokenByTokenWithEos(vocab, compiled_1_1, pair_doc)) << pair_doc;
+    EXPECT_TRUE(
+        ValidateJsonValueAgainstSchema(pair_doc, schema_1_1, /*strict_mode=*/true).has_value())
+        << pair_doc;
+    EXPECT_FALSE(AcceptJsonTokenByTokenWithEos(vocab, compiled_2_2, pair_doc)) << pair_doc;
+    EXPECT_FALSE(
+        ValidateJsonValueAgainstSchema(pair_doc, schema_2_2, /*strict_mode=*/true).has_value())
+        << pair_doc;
+  }
+
+  // Raw UTF-8 "😀" counts as 1 decoded character: accepted for [1,1], rejected for [2,2].
+  const std::vector<std::string_view> emoji_tokens = {
+      "{", "\"", "s", "\"", ":", "\"", "\xF0\x9F\x98\x80", "\"", "}"};
+  const std::string emoji_doc = "{\"s\":\"\xF0\x9F\x98\x80\"}";
+  EXPECT_TRUE(accept_tokens_with_eos(compiled_1_1, emoji_tokens));
+  EXPECT_TRUE(
+      ValidateJsonValueAgainstSchema(emoji_doc, schema_1_1, /*strict_mode=*/true).has_value());
+  EXPECT_FALSE(accept_tokens_with_eos(compiled_2_2, emoji_tokens));
+  EXPECT_FALSE(
+      ValidateJsonValueAgainstSchema(emoji_doc, schema_2_2, /*strict_mode=*/true).has_value());
+
+  // Isolated high surrogate "\uD83D" and isolated low surrogate "\uDE00" must be rejected for
+  // both [1,1] and [1,2].
+  for (const std::string& lone_doc : {
+           std::string(R"({"s":"\uD83D"})"),
+           std::string(R"({"s":"\uDE00"})"),
+           std::string(R"({"s":"\ud83d"})"),
+           std::string(R"({"s":"\ude00"})"),
+       }) {
+    EXPECT_FALSE(AcceptJsonTokenByTokenWithEos(vocab, compiled_1_1, lone_doc)) << lone_doc;
+    EXPECT_FALSE(
+        ValidateJsonValueAgainstSchema(lone_doc, schema_1_1, /*strict_mode=*/true).has_value())
+        << lone_doc;
+    EXPECT_FALSE(AcceptJsonTokenByTokenWithEos(vocab, compiled_1_2, lone_doc)) << lone_doc;
+    EXPECT_FALSE(
+        ValidateJsonValueAgainstSchema(lone_doc, schema_1_2, /*strict_mode=*/true).has_value())
+        << lone_doc;
+  }
+
+  // Normal BMP escapes "\u0041" ('A'), boundary BMP "\uD7FF", "\uE000" count as 1 character,
+  // and surrogate pair + BMP escape counts as 2 characters.
+  for (const std::string& bmp_doc : {
+           std::string(R"({"s":"\u0041"})"),
+           std::string(R"({"s":"\uD7FF"})"),
+           std::string(R"({"s":"\uE000"})"),
+       }) {
+    EXPECT_TRUE(AcceptJsonTokenByTokenWithEos(vocab, compiled_1_1, bmp_doc)) << bmp_doc;
+    EXPECT_TRUE(
+        ValidateJsonValueAgainstSchema(bmp_doc, schema_1_1, /*strict_mode=*/true).has_value())
+        << bmp_doc;
+  }
+  const std::string two_char_doc = R"({"s":"\uD83D\uDE00\u0041"})";
+  EXPECT_TRUE(AcceptJsonTokenByTokenWithEos(vocab, compiled_2_2, two_char_doc));
+  EXPECT_TRUE(
+      ValidateJsonValueAgainstSchema(two_char_doc, schema_2_2, /*strict_mode=*/true).has_value());
+}
+
 }  // namespace
 }  // namespace llmp::grammar

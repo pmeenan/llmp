@@ -2032,10 +2032,10 @@
         },
         {
           "path": "patches/xgrammar/0002-llmp-json-string-escapes.patch",
-          "sha256": "d08f0823e37f4f0a2976da38d0dfa554c492feaaacc1f5e64fde623fdcf084c1"
+          "sha256": "82f3c778b9032d59f035427dfeb71a126a91b66e003e55c1029e7606e6439104"
         }
       ],
-      "tree_sha256": "69c29677fd4188d9aeb0216664100f3dd2ab22fd97c84c2554424c805c5c29f4",
+      "tree_sha256": "dfe7ec815cd0bf0df81c6c81f733ce7fb22fa8ef2c5b39b286b41faacb0a8ca2",
       "depends": [
         "dlpack"
       ],
