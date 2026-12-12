@@ -19201,4 +19201,118 @@ TEST(DecodeCapabilitiesTest, Q8VectorPriorityHandsOffRows2To4OnSmallL2Gpus) {
   q.rows = 1;
   EXPECT_EQ(q8_vec->priority_for(q), 3U);
 }
+
+TEST_F(DecodeGpuTest, Nvfp4SplitOutsAllZeroRowAndCancellationExact) {
+  constexpr std::uint64_t kK = 256;
+  // Wide enough (320 blocks at Warps=4, Outs=2) to hit Nvfp4SplitOutsSafeKernel.
+  constexpr std::uint64_t kNOut = 2560;
+  const float kV = 127.0F * std::ldexp(1.0F, 120);
+
+  HostWeight host =
+      MakeWeight(DecoderId::kNvfp4Split, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+  const std::uint64_t code_row_bytes = kK / 2U;
+  const std::uint64_t scale_row_bytes = kK / 16U;
+  for (std::size_t i = 0; i < host.roles.size(); ++i) {
+    if (host.roles[i] == PartRole::kCodes) {
+      std::fill(host.bytes[i].begin(), host.bytes[i].end(), std::byte{0});
+      // Row 1: all -0.0 nibbles (0x88).
+      std::fill_n(host.bytes[i].data() + (1U * code_row_bytes), code_row_bytes,
+                  static_cast<std::byte>(0x88U));
+      // Row 2: nonzero nibbles (0x22) with zero block scales below.
+      std::fill_n(host.bytes[i].data() + (2U * code_row_bytes), code_row_bytes,
+                  static_cast<std::byte>(0x22U));
+      // Row 4: nonzero overflow-before-cancellation row (w=2.0 at k=0, 16, 17).
+      auto set_nib = [&](std::uint64_t row, std::uint64_t k_pos, std::uint8_t nib) {
+        const std::uint64_t off = (row * code_row_bytes) + (k_pos / 2U);
+        auto cur = static_cast<std::uint8_t>(host.bytes[i][off]);
+        if ((k_pos & 1U) == 0U) {
+          cur = static_cast<std::uint8_t>((cur & 0xF0U) | (nib & 0x0FU));
+        } else {
+          cur = static_cast<std::uint8_t>((cur & 0x0FU) | ((nib & 0x0FU) << 4U));
+        }
+        host.bytes[i][off] = static_cast<std::byte>(cur);
+      };
+      set_nib(4U, 0U, 0x04U);
+      set_nib(4U, 16U, 0x04U);
+      set_nib(4U, 17U, 0x04U);
+    } else if (host.roles[i] == PartRole::kBlockScales) {
+      // Default UE4M3 0x38 == 1.0.
+      std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x38U));
+      // Row 2: all-zero block scales (0x00).
+      std::fill_n(host.bytes[i].data() + (2U * scale_row_bytes), scale_row_bytes, std::byte{0});
+      // Row 3: UE4M3 NaN scale (0x80) at seg 0 with all-zero codes -> must stay NaN.
+      host.bytes[i][3U * scale_row_bytes] = static_cast<std::byte>(0x80U);
+    } else if (host.roles[i] == PartRole::kTensorScale) {
+      const float ts = 1.0F;
+      for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
+           off += sizeof(float)) {
+        std::memcpy(host.bytes[i].data() + off, &ts, sizeof(float));
+      }
+    }
+  }
+  const auto w = Upload(host);
+
+  for (const std::uint64_t rows : {std::uint64_t{2}, std::uint64_t{4}}) {
+    SCOPED_TRACE(std::format("rows={}", rows));
+    // Case A: Finite x with extreme magnitudes (tests all-zero skip + cancellation F64).
+    {
+      std::vector<float> x_h(rows * kK, 0.0F);
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        x_h[(r * kK) + 0U] = -kV;
+        x_h[(r * kK) + 16U] = kV;
+        x_h[(r * kK) + 17U] = kV;
+        x_h[(r * kK) + 32U] = 1.0F;
+      }
+      const Buffer x_dev(x_h);
+      const Buffer y_dev(rows * kNOut * sizeof(float));
+      ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                     .first = 0,
+                                     .outputs = kNOut,
+                                     .x = x_dev.as<float>(),
+                                     .rows = rows,
+                                     .x_stride = kK,
+                                     .y = y_dev.as<float>(),
+                                     .y_stride = kNOut,
+                                     .vector_path = decode::VectorPath::kF32},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got = y_dev.Get<float>();
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        EXPECT_EQ(got[(r * kNOut) + 0U], 0.0F) << "r=" << r << " row0";
+        EXPECT_EQ(got[(r * kNOut) + 1U], 0.0F) << "r=" << r << " row1(-0)";
+        EXPECT_EQ(got[(r * kNOut) + 2U], 0.0F) << "r=" << r << " row2(zero_scale)";
+        EXPECT_TRUE(std::isnan(got[(r * kNOut) + 3U])) << "r=" << r << " row3(nan_scale)";
+        EXPECT_FLOAT_EQ(got[(r * kNOut) + 4U], 2.0F * kV) << "r=" << r << " row4(cancel)";
+      }
+    }
+
+    // Case B: Inf and NaN in x -> all-zero rows must still produce NaN.
+    {
+      std::vector<float> x_h(rows * kK, 1.0F);
+      x_h[(0U * kK) + 5U] = std::numeric_limits<float>::infinity();
+      x_h[(1U * kK) + 5U] = std::numeric_limits<float>::quiet_NaN();
+      const Buffer x_dev(x_h);
+      const Buffer y_dev(rows * kNOut * sizeof(float));
+      ASSERT_TRUE(decode::RunVector({.weight = w->weight(),
+                                     .first = 0,
+                                     .outputs = kNOut,
+                                     .x = x_dev.as<float>(),
+                                     .rows = rows,
+                                     .x_stride = kK,
+                                     .y = y_dev.as<float>(),
+                                     .y_stride = kNOut,
+                                     .vector_path = decode::VectorPath::kF32},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto got = y_dev.Get<float>();
+      for (const std::uint64_t r : {std::uint64_t{0}, std::uint64_t{1}}) {
+        EXPECT_TRUE(std::isnan(got[(r * kNOut) + 0U])) << "r=" << r << " row0";
+        EXPECT_TRUE(std::isnan(got[(r * kNOut) + 1U])) << "r=" << r << " row1";
+        EXPECT_TRUE(std::isnan(got[(r * kNOut) + 2U])) << "r=" << r << " row2";
+      }
+    }
+  }
+}
 }  // namespace

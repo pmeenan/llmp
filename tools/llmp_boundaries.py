@@ -283,6 +283,9 @@ COMPILED_HEADS_ABOVE_512 = frozenset({576})
 # here is allowed in that file only, and an entry the file no longer needs is
 # itself a problem (check()), so the table stays exact.
 FILE_CONSTANTS: dict[str, dict[int, str]] = {
+    "src/kernels/decode/decode_nvfp4.cu": {
+        0x77777777: "NVFP4 packed 8-nibble E2M1 magnitude bitmask (strips nibble sign bits for all-zero row detection)",
+    },
     # FA2's retained traits header keeps its upstream __CUDA_ARCH__ >= 750 guard.
     "src/kernels/ggml/fa2_kernel_traits.h": {750: "upstream FA2's __CUDA_ARCH__ >= 750 ldmatrix guard"},
     "src/kernels/ggml/mxfp4_mxfp8_mma.cu": {

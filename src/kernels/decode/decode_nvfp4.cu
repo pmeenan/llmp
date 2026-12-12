@@ -1093,13 +1093,13 @@ __device__ __forceinline__ double WarpSumF64(double v) {
 }
 
 template <bool kAtoms>
-__device__ __forceinline__ float Nvfp4WarpExactDotF64(const std::uint8_t* data,
-                                                      const std::uint8_t* scales,
-                                                      const float* tensor_scale, std::uint32_t k,
-                                                      std::uint64_t row_bytes,
-                                                      std::uint32_t rows_per_scale,
-                                                      std::uint32_t row, const float* x_row,
-                                                      std::uint32_t lane) {
+__device__ __noinline__ float Nvfp4WarpExactDotF64(const std::uint8_t* data,
+                                                   const std::uint8_t* scales,
+                                                   const float* tensor_scale, std::uint32_t k,
+                                                   std::uint64_t row_bytes,
+                                                   std::uint32_t rows_per_scale,
+                                                   std::uint32_t row, const float* x_row,
+                                                   std::uint32_t lane) {
   const std::uint32_t segs = k / kSegment;
   const std::uint32_t k_blocks = k / kNvfp4Block;
   const std::uint8_t* const row_data = data + (static_cast<std::uint64_t>(row) * row_bytes);
@@ -1297,11 +1297,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4VectorSafeKernel(const
 
 template <int Cols, int Outs, int Warps, int Regions = 1>
 __global__ void __launch_bounds__(
-    Warps * 32, (Warps == 4 && Cols == 2 && Outs <= 2 && Regions == 1)
+    Warps * 32, (Warps == 4 && (Cols == 2 || Cols == 4) && Outs <= 2 && Regions == 1)
                     ? 8
-                    : ((Warps == 4 && Cols == 4 && Outs <= 2 && Regions == 1)
-                           ? 6
-                           : (Warps == 4 ? 4 : (Warps == 2 ? 6 : 2))))
+                    : (Warps == 4 ? 4 : (Warps == 2 ? 6 : 2)))
     Nvfp4SplitOutsSafeKernel(const Args a) {
   static_assert(Outs >= 1 && Outs <= 4 && Cols > 1);
   static_assert(Regions == 1 || Regions == 2);
@@ -1362,6 +1360,7 @@ __global__ void __launch_bounds__(
   float max_x[Cols];
 #pragma unroll
   for (int t = 0; t < Cols; ++t) max_x[t] = 0.0f;
+  std::uint32_t nz_w = 0U;
 
   const auto load_x_tile = [&](std::uint32_t tile_seg0) {
     if constexpr (kCoopX) {
@@ -1437,14 +1436,26 @@ __global__ void __launch_bounds__(
 #pragma unroll
     for (int r = 0; r < Regions; ++r) {
 #pragma unroll
-      for (int o = 0; o < Outs; ++o) sc[r][o] = Ue4m3Half2((cur_sp[r] >> (8 * o)) & 0xFFU);
+      for (int o = 0; o < Outs; ++o) {
+        const std::uint32_t sb = (cur_sp[r] >> (8 * o)) & 0xFFU;
+        if (sb >= 0x7FU || (sb != 0U && (((cur_c[r][o].x | cur_c[r][o].y) & 0x77777777U) != 0U))) {
+          nz_w |= 1U << static_cast<std::uint32_t>((r * Outs) + o);
+        }
+        sc[r][o] = Ue4m3Half2(sb);
+      }
     }
 #else
     float sc[Regions][Outs];
 #pragma unroll
     for (int r = 0; r < Regions; ++r) {
 #pragma unroll
-      for (int o = 0; o < Outs; ++o) sc[r][o] = Ue4m3((cur_sp[r] >> (8 * o)) & 0xFFU);
+      for (int o = 0; o < Outs; ++o) {
+        const std::uint32_t sb = (cur_sp[r] >> (8 * o)) & 0xFFU;
+        if (sb >= 0x7FU || (sb != 0U && (((cur_c[r][o].x | cur_c[r][o].y) & 0x77777777U) != 0U))) {
+          nz_w |= 1U << static_cast<std::uint32_t>((r * Outs) + o);
+        }
+        sc[r][o] = Ue4m3(sb);
+      }
     }
 #endif
     constexpr bool kStreamX = (Regions == 1 && Outs <= 2 && (Cols == 2 || Cols == 4));
@@ -1609,12 +1620,22 @@ __global__ void __launch_bounds__(
     const bool ts0_bad = (n < a.outputs) && NvIsExtremeTs(rscale[0][o]);
     const bool ts1_bad =
         (Regions == 2) && (n < a.outputs) && NvIsExtremeTs(rscale[Regions == 2 ? 1 : 0][o]);
+    const bool nz0 =
+        __any_sync(0xFFFFFFFFU, (nz_w & (1U << static_cast<std::uint32_t>(o))) != 0U);
+    const bool nz1 =
+        (Regions == 2) &&
+        __any_sync(0xFFFFFFFFU, (nz_w & (1U << static_cast<std::uint32_t>(Outs + o))) != 0U);
+    const bool zero_w0 = !nz0 && isfinite(rscale[0][o]);
+    const bool zero_w1 =
+        (Regions == 2) && !nz1 && isfinite(rscale[Regions == 2 ? 1 : 0][o]);
 #pragma unroll
     for (int t = 0; t < Cols; ++t) {
       if (n < a.outputs && static_cast<std::uint32_t>(t) < a.rows) {
         const std::uint32_t shift = static_cast<std::uint32_t>((o * Cols) + t);
         const float s0 = WarpSum(acc[0][o][t]);
-        const bool need_dd0 = NvRowNeedsF64(ts0_bad, warp_mx[t], s0);
+        const bool need_dd0 =
+            !(zero_w0 && isfinite(warp_mx[t]) && s0 == 0.0f) &&
+            NvRowNeedsF64(ts0_bad, warp_mx[t], s0);
         if (need_dd0) dd_bits0 |= 1ULL << shift;
         if constexpr (Regions == 1) {
           if (!need_dd0 && lane == 0) {
@@ -1629,7 +1650,9 @@ __global__ void __launch_bounds__(
           }
         } else {
           const float s1 = WarpSum(acc[1][o][t]);
-          const bool need_dd1 = NvRowNeedsF64(ts1_bad, warp_mx[t], s1);
+          const bool need_dd1 =
+              !(zero_w1 && isfinite(warp_mx[t]) && s1 == 0.0f) &&
+              NvRowNeedsF64(ts1_bad, warp_mx[t], s1);
           if (need_dd1) dd_bits1 |= 1ULL << shift;
           if (lane == 0) {
             if (!need_dd0 && !need_dd1) {
