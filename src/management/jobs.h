@@ -235,7 +235,9 @@ class JobManager {
       std::string_view artifact_id, std::span<const std::string> referenced_artifacts);
   void ScheduleNextLocked(const std::string& conflict_key);
   void LaunchLocked(const std::string& job_id);
+  void SpawnRecoveredMonitorLocked(const JobRecord& rec);
   void RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run);
+  void MonitorRecoveredJob(std::string job_id, std::shared_ptr<ActiveRun> run);
   bool IsSourceConfined(const std::filesystem::path& source) const;
 
   JobRunnerConfig config_;
@@ -244,6 +246,7 @@ class JobManager {
 
   mutable std::mutex mu_;
   std::condition_variable cv_;
+  std::atomic<bool> shutting_down_{false};
   std::map<std::string, JobRecord, std::less<>> jobs_;
   std::map<std::string, std::string, std::less<>> active_by_key_;  // conflict_key -> job_id
   std::map<std::string, std::shared_ptr<ActiveRun>, std::less<>> runs_;

@@ -33,6 +33,7 @@
 #include "import/reader.h"
 #include "import/sampling_defaults.h"
 #include "import/space_check.h"
+#include "import/writer.h"
 #include "spec/spec.h"
 
 namespace {
@@ -321,6 +322,78 @@ TEST(ImportHardeningTest, SamplingDefaultsModelCardFallbackIsExplicitlyControlla
   ASSERT_TRUE(enabled->top_p.has_value());
   EXPECT_DOUBLE_EQ(*enabled->temperature, 0.7);
   EXPECT_DOUBLE_EQ(*enabled->top_p, 0.9);
+}
+
+TEST(ImportHardeningTest, StoreLockAcquireRecoversInterruptedReplacementBackup) {
+  const fs::path dir = Scratch("replace-backup-recovery");
+  const fs::path store = dir / "store";
+  fs::create_directories(store);
+
+  // Publish a real valid artifact into `store/<id>`.
+  llmp::test::V1Plan plan;
+  format::TensorFormat weight_fmt{.encoding = format::Encoding::kBF16,
+                                  .layout = format::Layout::kDense};
+  weight_fmt.shape = *format::ShapeOf(std::vector<std::uint64_t>{2, 3});
+  plan.groups = {
+      llmp::test::V1Group{
+          .kind = llmp::artifact::GroupKind::kHead,
+          .resources = {llmp::test::V1Resource{.name = "unembed.weight", .format = weight_fmt}},
+      },
+  };
+  auto rendered = llmp::test::Render(plan);
+  const fs::path published_dir = llmp::test::Publish(store, rendered);
+  const std::string art_id = published_dir.filename().string();
+  ASSERT_EQ(art_id.size(), 64U);
+  ASSERT_TRUE(llmp::artifact::Artifact::Open(published_dir).has_value());
+
+  // 1. Simulate a crash/SIGKILL between `old -> replace-backup-<id>-<job>` and
+  //    `staged -> final`, leaving `store/<id>` absent with both the backup and
+  //    the staged replacement still in `.staging`.
+  const fs::path staging = store / ".staging";
+  fs::create_directories(staging);
+  const fs::path backup = staging / ("replace-backup-" + art_id + "-job-1111");
+  fs::rename(published_dir, backup);
+  ASSERT_FALSE(fs::exists(published_dir));
+
+  const fs::path staged_job = staging / "job-1111";
+  fs::create_directories(staged_job);
+  WriteBytes(staged_job / "partial.bin", "incomplete-replacement");
+
+  // Malformed backup names must be ignored and never traverse paths.
+  const fs::path malformed_backup = staging / "replace-backup-not-a-valid-hex-id";
+  fs::create_directories(malformed_backup);
+  WriteBytes(malformed_backup / "junk", "x");
+
+  {
+    auto lock = import::StoreLock::Acquire(store);
+    ASSERT_TRUE(lock.has_value()) << lock.error().ToString();
+
+    // Working installation must be restored and readable, and the orphaned job swept.
+    EXPECT_TRUE(fs::is_directory(published_dir));
+    EXPECT_FALSE(fs::exists(backup));
+    EXPECT_FALSE(fs::exists(staged_job));
+    EXPECT_TRUE(fs::is_directory(malformed_backup));
+    auto reopened = llmp::artifact::Artifact::Open(published_dir);
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().ToString();
+    EXPECT_EQ(reopened->id(), art_id);
+  }
+
+  // 2. When `store/<id>` already exists (replacement succeeded, only backup
+  //    cleanup was interrupted), StoreLock::Acquire must clean up the obsolete
+  //    backup without touching the live installation.
+  const fs::path obsolete_backup = staging / ("replace-backup-" + art_id + "-job-2222");
+  fs::create_directories(obsolete_backup);
+  WriteBytes(obsolete_backup / "old-copy", "obsolete");
+  {
+    auto lock = import::StoreLock::Acquire(store);
+    ASSERT_TRUE(lock.has_value()) << lock.error().ToString();
+
+    EXPECT_TRUE(fs::is_directory(published_dir));
+    EXPECT_FALSE(fs::exists(obsolete_backup));
+    auto reopened = llmp::artifact::Artifact::Open(published_dir);
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().ToString();
+    EXPECT_EQ(reopened->id(), art_id);
+  }
 }
 
 }  // namespace

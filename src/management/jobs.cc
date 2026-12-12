@@ -715,7 +715,14 @@ JobManager::JobManager(JobRunnerConfig config, JobExecutor executor)
       executor_(std::move(executor)),
       jobs_dir_(config_.state_dir / "jobs") {}
 
-JobManager::~JobManager() { WaitAll(); }
+JobManager::~JobManager() {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    shutting_down_.store(true);
+  }
+  cv_.notify_all();
+  WaitAll();
+}
 
 std::uint64_t JobManager::NextGenerationLocked() {
   if (config_.leases != nullptr) {
@@ -789,6 +796,7 @@ std::expected<std::size_t, std::string> JobManager::RecoverOnStartup() {
       next_generation_ = rec.submit_generation + 1;
     }
 
+    bool monitor_running = false;
     if (rec.status == JobStatus::kRunning || rec.status == JobStatus::kQueued) {
       bool ended = true;
       if (!rec.cgroup_path.empty() || !rec.lock_file.empty()) {
@@ -816,9 +824,22 @@ std::expected<std::size_t, std::string> JobManager::RecoverOnStartup() {
           return std::unexpected(saved.error());
         }
         ++settled;
+      } else {
+        if (rec.status == JobStatus::kQueued) {
+          rec.status = JobStatus::kRunning;
+          rec.updated_at = UtcNowIso();
+          if (auto saved = PersistLocked(rec); !saved) {
+            return std::unexpected(saved.error());
+          }
+        }
+        monitor_running = true;
       }
     }
-    jobs_[rec.id] = std::move(rec);
+    const std::string rec_id = rec.id;
+    jobs_[rec_id] = std::move(rec);
+    if (monitor_running) {
+      SpawnRecoveredMonitorLocked(jobs_.at(rec_id));
+    }
   }
   if (config_.leases != nullptr) {
     config_.leases->EnsureGenerationAtLeast(next_generation_);
@@ -989,7 +1010,135 @@ void JobManager::LaunchLocked(const std::string& job_id) {
   run->worker = std::thread([this, id = rec.id, run]() { RunWorker(id, run); });
 }
 
+void JobManager::SpawnRecoveredMonitorLocked(const JobRecord& rec) {
+  if (runs_.contains(rec.id)) return;
+  auto run = std::make_shared<ActiveRun>();
+  if (rec.progress.phase == "cancelling") {
+    run->cancel_requested.store(true);
+  }
+  if (config_.leases != nullptr) {
+    auto try_lease = [&](std::string_view aid) {
+      if (!IsValidArtifactId(aid) || run->leased_ids.contains(aid)) return;
+      if (auto lease = config_.leases->Acquire(aid); lease) {
+        run->publish_leases.push_back(std::move(*lease));
+        run->leased_ids.emplace(aid);
+      }
+    };
+    for (const std::string& aid : rec.granted_artifact_ids) {
+      try_lease(aid);
+    }
+    if (!rec.result_artifact_id.empty()) {
+      try_lease(rec.result_artifact_id);
+    }
+  }
+  active_by_key_[rec.conflict_key] = rec.id;
+  runs_[rec.id] = run;
+  run->worker = std::thread([this, id = rec.id, run]() { MonitorRecoveredJob(id, run); });
+}
+
+void JobManager::MonitorRecoveredJob(std::string job_id, std::shared_ptr<ActiveRun> run) {
+  std::string cgroup_path;
+  std::string lock_file;
+  bool pub_granted = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = jobs_.find(job_id);
+    if (it == jobs_.end()) return;
+    cgroup_path = it->second.cgroup_path;
+    lock_file = it->second.lock_file;
+    pub_granted = it->second.publication_granted;
+  }
+
+  auto external_job_ended = [&]() -> bool {
+    if (!cgroup_path.empty() && !lock_file.empty()) {
+      auto check = platform::JobEnded(cgroup_path, lock_file);
+      return !check || *check;
+    }
+    if (!lock_file.empty()) {
+      auto check = platform::LockIsFree(lock_file);
+      return !check || *check;
+    }
+    return true;
+  };
+
+  constexpr auto kPostGrantCancelGrace = std::chrono::seconds(2);
+  std::optional<std::chrono::steady_clock::time_point> cancel_grace_deadline;
+  bool killed_cgroup = false;
+  while (!shutting_down_.load()) {
+    if (external_job_ended()) {
+      break;
+    }
+    if (run->cancel_requested.load() && !cgroup_path.empty() && !killed_cgroup) {
+      if (!pub_granted) {
+        killed_cgroup = true;
+        (void)platform::KillCgroup(cgroup_path);
+      } else if (!cancel_grace_deadline) {
+        cancel_grace_deadline = std::chrono::steady_clock::now() + kPostGrantCancelGrace;
+      } else if (std::chrono::steady_clock::now() >= *cancel_grace_deadline) {
+        killed_cgroup = true;
+        (void)platform::KillCgroup(cgroup_path);
+      }
+    }
+    std::unique_lock<std::mutex> lock(mu_);
+    const bool watch_cancel =
+        !cgroup_path.empty() && !killed_cgroup && !cancel_grace_deadline.has_value();
+    cv_.wait_for(lock, std::chrono::milliseconds(25), [&]() {
+      return shutting_down_.load() || (watch_cancel && run->cancel_requested.load());
+    });
+    if (shutting_down_.load()) {
+      break;
+    }
+  }
+
+  const bool shutting_down = shutting_down_.load();
+  if (!shutting_down && !cgroup_path.empty() && config_.jobs_cgroup_root &&
+      PathWithinRoot(*config_.jobs_cgroup_root, cgroup_path) &&
+      cgroup_path != config_.jobs_cgroup_root->string()) {
+    (void)platform::RemoveCgroup(cgroup_path);
+  }
+
+  std::vector<ArtifactLeaseTracker::Lease> leases_to_release;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = jobs_.find(job_id);
+    if (it != jobs_.end()) {
+      JobRecord& rec = it->second;
+      const std::string conflict_key = rec.conflict_key;
+      if (!shutting_down && rec.status == JobStatus::kRunning) {
+        if (run->cancel_requested.load() || rec.progress.phase == "cancelling") {
+          rec.status = JobStatus::kCancelled;
+          rec.result_artifact_id.clear();
+          rec.error = "cancelled";
+          rec.progress.phase = "cancelled";
+        } else {
+          rec.status = JobStatus::kFailed;
+          rec.error = "recovered import exited without reporting result";
+          rec.progress.phase = "failed";
+        }
+        rec.updated_at = UtcNowIso();
+        rec.completed_at = rec.updated_at;
+        (void)PersistLocked(rec);
+      }
+      if (const auto ait = active_by_key_.find(conflict_key);
+          ait != active_by_key_.end() && ait->second == job_id) {
+        active_by_key_.erase(ait);
+      }
+      if (const auto rit = runs_.find(job_id); rit != runs_.end()) {
+        leases_to_release = std::move(rit->second->publish_leases);
+        finished_workers_.push_back(std::move(rit->second->worker));
+        runs_.erase(rit);
+      }
+      if (!shutting_down) {
+        ScheduleNextLocked(conflict_key);
+      }
+    }
+    cv_.notify_all();
+  }
+  leases_to_release.clear();
+}
+
 void JobManager::ScheduleNextLocked(const std::string& conflict_key) {
+  if (shutting_down_.load()) return;
   if (active_by_key_.contains(conflict_key)) return;
   // Pick the queued job for this conflict_key with the smallest install_generation.
   std::string next_id;
@@ -1220,7 +1369,30 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
 
         int wstatus = 0;
         bool reaped = false;
-        while (!run->cancel_requested.load()) {
+        constexpr auto kPostGrantCancelGrace = std::chrono::seconds(2);
+        std::optional<std::chrono::steady_clock::time_point> cancel_grace_deadline;
+        while (true) {
+          if (run->cancel_requested.load()) {
+            bool pub_granted = false;
+            {
+              std::lock_guard<std::mutex> lock(mu_);
+              if (const auto it = jobs_.find(job_id); it != jobs_.end()) {
+                pub_granted = it->second.publication_granted;
+              }
+            }
+            if (!pub_granted) {
+              break;
+            }
+            // A publication grant was already issued: keep servicing the grant
+            // pipe (so any subsequent component grant is cleanly denied) and
+            // give the in-flight rename a brief grace window to finish cleanly
+            // before escalating to SIGKILL / KillCgroup.
+            if (!cancel_grace_deadline) {
+              cancel_grace_deadline = std::chrono::steady_clock::now() + kPostGrantCancelGrace;
+            } else if (std::chrono::steady_clock::now() >= *cancel_grace_deadline) {
+              break;
+            }
+          }
           std::array<struct pollfd, 2> pfds{};
           nfds_t nfds = 0;
           int out_idx = -1;
@@ -1474,11 +1646,15 @@ std::expected<JobRecord, std::string> JobManager::CancelJob(std::string_view job
   }
   // Signal cancellation immediately so no further publication grants can be
   // issued and the worker/subprocess terminates promptly without blocking the
-  // caller (or ManagementServer's single HTTP loop).
+  // caller (or ManagementServer's single HTTP loop). When a publication grant
+  // is already in flight, avoid killing the cgroup mid-rename from the HTTP
+  // thread; the worker/monitor denies further grants and escalates after a
+  // brief grace window if the subprocess does not exit on its own.
   if (const auto rit = runs_.find(rec.id); rit != runs_.end()) {
     rit->second->cancel_requested.store(true);
   }
-  if (!rec.cgroup_path.empty()) {
+  cv_.notify_all();
+  if (!rec.publication_granted && !rec.cgroup_path.empty()) {
     (void)platform::KillCgroup(rec.cgroup_path);
   }
   return rec;

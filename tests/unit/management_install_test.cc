@@ -39,6 +39,7 @@
 #include "management/server.h"
 #include "platform/files.h"
 #include "platform/job.h"
+#include "platform/lock_file.h"
 #include "platform/process.h"
 
 namespace {
@@ -2530,6 +2531,158 @@ TEST(ManagementInstallTest, CliInstallWhisperRecordsCompositionIdOnFirstAndReuse
   EXPECT_EQ(second_ids[1], comp_id);
 
   hub.Stop();
+}
+
+// -----------------------------------------------------------------------------
+// 9. Round-4 Regressions (#5 recovered running job monitor & cancellation)
+// -----------------------------------------------------------------------------
+
+TEST(ManagementInstallTest, RecoveredRunningJobCancelSettlesOnLockReleaseAndAllowsRetry) {
+  TempDir tmp("recovered-cancel-r12");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path jobs_dir = state_dir / "jobs";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(jobs_dir);
+  fs::create_directories(installed_dir);
+  fs::create_directories(ckpt_dir / "src");
+
+  const std::string art_id(64, 'c');
+  const fs::path lock_path = jobs_dir / "job-recovered01.lock";
+  auto acquired_lock = llmp::platform::LockFile::Acquire(lock_path);
+  ASSERT_TRUE(acquired_lock.has_value());
+  std::optional<llmp::platform::LockFile> held_lock(std::move(*acquired_lock));
+
+  llmp::management::JobRecord persisted;
+  persisted.id = "job-recovered01";
+  persisted.kind = "import";
+  persisted.status = llmp::management::JobStatus::kRunning;
+  persisted.target = (ckpt_dir / "src").string();
+  persisted.conflict_key = "recovered-model";
+  persisted.submit_generation = 10;
+  persisted.install_generation = 11;
+  persisted.progress = {.bytes_done = 0, .bytes_total = 0, .phase = "publishing"};
+  persisted.created_at = "2026-12-12T00:00:00Z";
+  persisted.updated_at = "2026-12-12T00:00:01Z";
+  persisted.result_artifact_id = art_id;
+  persisted.granted_artifact_ids = {art_id};
+  persisted.publication_granted = true;
+  persisted.lock_file = lock_path.string();
+  WriteFile(jobs_dir / (persisted.id + ".json"),
+            llmp::management::SerializeJobRecord(persisted));
+
+  llmp::management::ArtifactLeaseTracker leases;
+  std::atomic<int> retry_runs{0};
+  llmp::management::JobManager mgr(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true,
+       .leases = &leases},
+      [&](llmp::management::JobExecutionContext& ctx)
+          -> std::expected<llmp::management::JobExecutionResult, std::string> {
+        retry_runs.fetch_add(1);
+        if (auto g = ctx.request_publish_grant(art_id, {}); !g) {
+          return std::unexpected(g.error());
+        }
+        return llmp::management::JobExecutionResult{.result_artifact_id = art_id};
+      });
+
+  // Startup recovery must detect the held lock, leave the job running, and
+  // spawn a monitor thread that holds the granted artifact's lease.
+  auto settled = mgr.RecoverOnStartup();
+  ASSERT_TRUE(settled.has_value()) << settled.error();
+  EXPECT_EQ(*settled, 0U);
+
+  auto recovered = mgr.GetJob(persisted.id);
+  ASSERT_TRUE(recovered.has_value());
+  EXPECT_EQ(recovered->status, llmp::management::JobStatus::kRunning);
+  EXPECT_GT(leases.ActiveLeases(art_id), 0U);
+
+  // Request cancellation while the external process still holds the lock.
+  auto cancelled = mgr.CancelJob(persisted.id);
+  ASSERT_TRUE(cancelled.has_value()) << cancelled.error();
+  EXPECT_EQ(cancelled->status, llmp::management::JobStatus::kRunning);
+  EXPECT_EQ(cancelled->progress.phase, "cancelling");
+
+  // Retry must be refused while the recovered process still holds its lock.
+  EXPECT_FALSE(mgr.RetryJob(persisted.id).has_value());
+
+  // Release the external lock (simulating external process exit) and wait.
+  held_lock.reset();
+  mgr.WaitAll();
+
+  // Monitor must settle the job to terminal `cancelled` and release its lease.
+  auto settled_rec = mgr.GetJob(persisted.id);
+  ASSERT_TRUE(settled_rec.has_value());
+  EXPECT_EQ(settled_rec->status, llmp::management::JobStatus::kCancelled);
+  EXPECT_EQ(settled_rec->progress.phase, "cancelled");
+  EXPECT_TRUE(settled_rec->result_artifact_id.empty());
+  EXPECT_EQ(leases.ActiveLeases(art_id), 0U);
+
+  // Retry must now succeed without restarting JobManager.
+  auto retried = mgr.RetryJob(persisted.id);
+  ASSERT_TRUE(retried.has_value()) << retried.error();
+  EXPECT_EQ(retried->retries, 1U);
+  mgr.WaitAll();
+
+  auto retried_done = mgr.GetJob(persisted.id);
+  ASSERT_TRUE(retried_done.has_value());
+  EXPECT_EQ(retried_done->status, llmp::management::JobStatus::kSucceeded) << retried_done->error;
+  EXPECT_EQ(retried_done->result_artifact_id, art_id);
+  EXPECT_EQ(retry_runs.load(), 1);
+}
+
+TEST(ManagementInstallTest, RecoveredRunningJobDestructorDoesNotHangWhileLockHeld) {
+  TempDir tmp("recovered-dtor-r12");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path jobs_dir = state_dir / "jobs";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(jobs_dir);
+  fs::create_directories(installed_dir);
+  fs::create_directories(ckpt_dir / "src");
+
+  const fs::path lock_path = jobs_dir / "job-recovered02.lock";
+  auto held_lock = llmp::platform::LockFile::Acquire(lock_path);
+  ASSERT_TRUE(held_lock.has_value());
+
+  llmp::management::JobRecord persisted;
+  persisted.id = "job-recovered02";
+  persisted.kind = "import";
+  persisted.status = llmp::management::JobStatus::kRunning;
+  persisted.target = (ckpt_dir / "src").string();
+  persisted.conflict_key = "recovered-dtor";
+  persisted.submit_generation = 5;
+  persisted.install_generation = 5;
+  persisted.progress = {.bytes_done = 0, .bytes_total = 0, .phase = "running"};
+  persisted.created_at = "2026-12-12T00:00:00Z";
+  persisted.updated_at = "2026-12-12T00:00:01Z";
+  persisted.lock_file = lock_path.string();
+  WriteFile(jobs_dir / (persisted.id + ".json"),
+            llmp::management::SerializeJobRecord(persisted));
+
+  {
+    llmp::management::JobManager mgr(
+        {.state_dir = state_dir,
+         .installed_dir = installed_dir,
+         .checkpoints_dir = ckpt_dir,
+         .long_term_dir = std::nullopt,
+         .jobs_cgroup_root = std::nullopt,
+         .enforce_source_confinement = true,
+         .leases = nullptr});
+    auto settled = mgr.RecoverOnStartup();
+    ASSERT_TRUE(settled.has_value()) << settled.error();
+    EXPECT_EQ(*settled, 0U);
+    // Destroy `mgr` while `held_lock` is STILL held; must return promptly and
+    // leave the persisted record untouched as `running`.
+  }
+
+  auto after = llmp::management::ParseJobRecord(ReadFile(jobs_dir / (persisted.id + ".json")));
+  ASSERT_TRUE(after.has_value()) << after.error();
+  EXPECT_EQ(after->status, llmp::management::JobStatus::kRunning);
 }
 
 }  // namespace

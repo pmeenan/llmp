@@ -139,19 +139,92 @@ std::set<std::string> HeldStagingEntries(const fs::path& staging) {
   }
   return held;
 }
+constexpr std::string_view kReplaceBackupPrefix = "replace-backup-";
+
+bool IsHexId64(std::string_view sv) {
+  if (sv.size() != 64U) return false;
+  return std::ranges::all_of(sv, [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+  });
+}
+
+std::optional<std::string> ParseReplaceBackupId(std::string_view name) {
+  if (!name.starts_with(kReplaceBackupPrefix)) return std::nullopt;
+  const std::string_view rest = name.substr(kReplaceBackupPrefix.size());
+  if (rest.size() == 64U) {
+    return IsHexId64(rest) ? std::optional<std::string>(std::string(rest)) : std::nullopt;
+  }
+  if (rest.size() > 64U && (rest[64] == '-' || rest[64] == '.') &&
+      IsHexId64(rest.substr(0, 64U))) {
+    return std::string(rest.substr(0, 64U));
+  }
+  return std::nullopt;
+}
+
+std::expected<void, Error> Sync(const fs::path& path) {
+  FD file(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  if (!file.valid() || ::fsync(file.get()) != 0) return Bad("cannot sync an artifact directory");
+  return {};
+}
+
+// Restores any interrupted non-RENAME_EXCHANGE replacement backup
+// (`replace-backup-<64-hex>*`) back into `store/<id>` if `store/<id>` is
+// missing. Must run before `SweepOrphanedStagingJobs` under the store lock so
+// a crash or SIGKILL between `old -> backup` and `staged -> final` never
+// destroys a working installation.
+void RecoverInterruptedReplacements(const fs::path& store, const fs::path& staging) {
+  std::error_code error;
+  std::vector<std::pair<std::string, fs::path>> backups;
+  for (fs::directory_iterator entry(staging, error), end; !error && entry != end;
+       entry.increment(error)) {
+    std::error_code st_err;
+    const auto st = fs::symlink_status(entry->path(), st_err);
+    if (st_err || fs::is_symlink(st) || !fs::is_directory(st)) continue;
+    const auto name = entry->path().filename().string();
+    if (auto id = ParseReplaceBackupId(name); id) {
+      backups.emplace_back(std::move(*id), entry->path());
+    }
+  }
+  if (backups.empty()) return;
+  std::ranges::sort(backups, [](const auto& a, const auto& b) {
+    return a.second.filename().string() < b.second.filename().string();
+  });
+  for (const auto& [id, backup_path] : backups) {
+    const fs::path dest = store / id;
+    std::error_code dest_err;
+    (void)fs::symlink_status(dest, dest_err);
+    if (dest_err != std::errc::no_such_file_or_directory) continue;
+    if (platform::RenameNoReplace(backup_path, dest)) {
+      (void)Sync(store);
+      (void)Sync(staging);
+    }
+  }
+}
+
 // Abandoned jobs and replaced artifacts moved aside (D-138), unless a
 // process still holds them: a runtime that opened the replaced artifact
 // keeps reading it (it reopens shards beneath its directory descriptor).
-void SweepOrphanedStagingJobs(const fs::path& staging) {
+void SweepOrphanedStagingJobs(const fs::path& store, const fs::path& staging) {
   std::error_code error;
   std::vector<fs::path> candidates;
   for (fs::directory_iterator entry(staging, error), end; !error && entry != end;
        entry.increment(error)) {
     const auto name = entry->path().filename().string();
     std::error_code kind_error;
-    if (entry->is_directory(kind_error) &&
-        (name.starts_with("job-") || name.starts_with("replaced-")))
+    const auto st = fs::symlink_status(entry->path(), kind_error);
+    if (kind_error || fs::is_symlink(st) || !fs::is_directory(st)) continue;
+    if (name.starts_with("job-") || name.starts_with("replaced-")) {
       candidates.push_back(entry->path());
+    } else if (auto id = ParseReplaceBackupId(name); id) {
+      // Only remove a replacement backup when the published destination
+      // already exists (meaning replacement succeeded and only backup cleanup
+      // was interrupted). Never delete a backup while `store/<id>` is absent.
+      std::error_code dest_err;
+      (void)fs::symlink_status(store / *id, dest_err);
+      if (!dest_err) {
+        candidates.push_back(entry->path());
+      }
+    }
   }
   if (candidates.empty()) return;
   const auto held = HeldStagingEntries(staging);
@@ -172,11 +245,6 @@ std::expected<void, Error> Save(const fs::path& path, std::string_view text) {
   if (!file) return std::unexpected(file.error());
   if (auto ok = Write(file->get(), 0, std::as_bytes(std::span(text))); !ok) return ok;
   if (::fsync(file->get()) != 0) return Bad("cannot sync an artifact file");
-  return {};
-}
-std::expected<void, Error> Sync(const fs::path& path) {
-  FD file(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-  if (!file.valid() || ::fsync(file.get()) != 0) return Bad("cannot sync an artifact directory");
   return {};
 }
 struct Cleanup {
@@ -298,11 +366,11 @@ std::expected<WriteResult, Error> PublishStaged(const fs::path& store, const fs:
     result.reused = true;
     return result;
   }
-  const fs::path aside = staging / ("replaced-" + id + "-" + job.filename().string());
+  fs::path moved_aside = staging / ("replaced-" + id + "-" + job.filename().string());
   if (auto exchanged = platform::RenameExchange(job, destination); exchanged) {
     // `job` now names the previous directory; nothing below may delete the
     // new one.
-    if (::rename(job.c_str(), aside.c_str()) != 0) {
+    if (::rename(job.c_str(), moved_aside.c_str()) != 0) {
       // The previous one stays as a job directory the next sweep removes.
       cleanup.path.clear();
       result.replaced = true;
@@ -312,27 +380,36 @@ std::expected<WriteResult, Error> PublishStaged(const fs::path& store, const fs:
   } else if (exchanged.error() == std::errc::invalid_argument ||
              exchanged.error() == std::errc::function_not_supported ||
              exchanged.error() == std::errc::operation_not_supported) {
-    // No atomic exchange: move the previous one aside, then rename the new
-    // one in; a crash between leaves the ID absent until re-imported.
-    if (::rename(destination.c_str(), aside.c_str()) != 0)
+    // No atomic exchange: move the previous installation to a crash-recoverable
+    // backup path in staging and sync parent directories before renaming the
+    // new one in. If the process is killed between the two renames, the next
+    // `StoreLock::Acquire` restores `backup` back to `destination`.
+    const fs::path backup =
+        staging / (std::string(kReplaceBackupPrefix) + id + "-" + job.filename().string());
+    if (!platform::RenameNoReplace(destination, backup))
       return Bad(std::format("cannot move the previous {} aside", what));
+    (void)Sync(staging);
+    (void)Sync(store);
     if (!platform::RenameNoReplace(job, destination)) {
-      if (::rename(aside.c_str(), destination.c_str()) != 0) {
+      if (platform::RenameNoReplace(backup, destination)) {
+        (void)Sync(store);
+        (void)Sync(staging);
       }
       return Bad(std::format("cannot publish {}", what));
     }
     cleanup.path.clear();
+    moved_aside = backup;
   } else {
     return Bad(std::format("cannot replace the previous {}", what));
   }
   result.replaced = true;
   auto published = durable();
   if (!published) return published;
-  if (HeldStagingEntries(staging).contains(aside.filename().string())) {
+  if (HeldStagingEntries(staging).contains(moved_aside.filename().string())) {
     result.previous_in_use = true;
   } else {
     std::error_code remove_err;
-    fs::remove_all(aside, remove_err);
+    fs::remove_all(moved_aside, remove_err);
   }
   return result;
 }
@@ -1814,7 +1891,8 @@ std::expected<StoreLock, Error> StoreLock::Acquire(const fs::path& store) {
   if (auto ok = CreateImportDirectory(staging, false); !ok) return std::unexpected(ok.error());
   auto lock = platform::LockFile::Acquire(staging / "native-import.lock");
   if (!lock) return Bad("another import owns this store or its lock cannot be opened");
-  SweepOrphanedStagingJobs(staging);
+  RecoverInterruptedReplacements(store, staging);
+  SweepOrphanedStagingJobs(store, staging);
   return StoreLock(store, std::move(*lock));
 }
 
