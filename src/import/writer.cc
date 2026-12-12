@@ -140,6 +140,7 @@ std::set<std::string> HeldStagingEntries(const fs::path& staging) {
   return held;
 }
 constexpr std::string_view kReplaceBackupPrefix = "replace-backup-";
+constexpr std::string_view kRetiredBackupPrefix = "retired-backup-";
 
 bool IsHexId64(std::string_view sv) {
   if (sv.size() != 64U) return false;
@@ -213,7 +214,8 @@ void SweepOrphanedStagingJobs(const fs::path& store, const fs::path& staging) {
     std::error_code kind_error;
     const auto st = fs::symlink_status(entry->path(), kind_error);
     if (kind_error || fs::is_symlink(st) || !fs::is_directory(st)) continue;
-    if (name.starts_with("job-") || name.starts_with("replaced-")) {
+    if (name.starts_with("job-") || name.starts_with("replaced-") ||
+        name.starts_with(kRetiredBackupPrefix)) {
       candidates.push_back(entry->path());
     } else if (auto id = ParseReplaceBackupId(name); id) {
       // Only remove a replacement backup when the published destination
@@ -366,7 +368,8 @@ std::expected<WriteResult, Error> PublishStaged(const fs::path& store, const fs:
     result.reused = true;
     return result;
   }
-  fs::path moved_aside = staging / ("replaced-" + id + "-" + job.filename().string());
+  const std::string job_name = job.filename().string();
+  fs::path moved_aside = staging / ("replaced-" + id + "-" + job_name);
   if (auto exchanged = platform::RenameExchange(job, destination); exchanged) {
     // `job` now names the previous directory; nothing below may delete the
     // new one.
@@ -385,7 +388,7 @@ std::expected<WriteResult, Error> PublishStaged(const fs::path& store, const fs:
     // new one in. If the process is killed between the two renames, the next
     // `StoreLock::Acquire` restores `backup` back to `destination`.
     const fs::path backup =
-        staging / (std::string(kReplaceBackupPrefix) + id + "-" + job.filename().string());
+        staging / (std::string(kReplaceBackupPrefix) + id + "-" + job_name);
     if (!platform::RenameNoReplace(destination, backup))
       return Bad(std::format("cannot move the previous {} aside", what));
     (void)Sync(staging);
@@ -398,7 +401,18 @@ std::expected<WriteResult, Error> PublishStaged(const fs::path& store, const fs:
       return Bad(std::format("cannot publish {}", what));
     }
     cleanup.path.clear();
-    moved_aside = backup;
+    // Replacement is complete in `store/<id>`. Sync `store` first, then retire
+    // the backup name before checking open readers or deleting so a later
+    // removal of `store/<id>` can never resurrect the previous version.
+    (void)Sync(store);
+    const fs::path retired =
+        staging / (std::string(kRetiredBackupPrefix) + id + "-" + job_name);
+    if (platform::RenameNoReplace(backup, retired)) {
+      (void)Sync(staging);
+      moved_aside = retired;
+    } else {
+      moved_aside = backup;
+    }
   } else {
     return Bad(std::format("cannot replace the previous {}", what));
   }

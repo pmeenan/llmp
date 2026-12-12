@@ -179,12 +179,26 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     missing `required` properties into `properties` in `PrepareSchemaForXGrammar`
     (`cpu`: `89/89`; `spark` `m5-r10-merge-check`: `89/89`, `sources.lock` valid,
     `llmp-runtime` curl-free, `rc=0`).
-  - M5-R11 (#4): Replaced single `std::string` in `Server::Channel::out` with
+  - `73a3c82f` (M5-R11, #4): Replaced single `std::string` in `Server::Channel::out` with
     segmented `server_detail::OutputQueue` (coalescing into 4 KiB chunks, zero
     2× capacity doubling on queued output) and funded `est.output_bytes` across
     all Responses deltas, tool calls, and `End` (`cpu`: `api_responses_grammar_test`
     `18/18`, `api_test` `264/264`; `spark` `m5-r11-merge-check`: `18/18` +
     `264/264`, `llmp-runtime` curl-free, `rc=0`).
+- **Post-closeout external correctness review round 5 (all 5 findings fixed & verified):**
+  - `ea84f2c7` (M5-R14, #3 & #4): Extended `0002-llmp-json-string-escapes.patch`
+    so `ParseRegexToIR` propagates `json_string=true` into nested repeat subrules
+    (`> 128` repetitions) and `JSONSchemaConverter::GenerateString` counts valid
+    UTF-16 surrogate pairs as 1 decoded character while rejecting lone surrogates
+    (`cpu`: `59/59`; `spark` `m5-r14-merge-check`: `59/59`, `sources.lock` valid,
+    `llmp-runtime` curl-free, `rc=0`).
+  - M5-R13 (#1, #2 & #5): Renamed completed fallback backups to `retired-backup-*`
+    (and retired leftover backups in `RemoveArtifactQuiesced`) so deleted models
+    can never reappear, persisted `leased_artifact_ids` (including reused
+    dependencies) and re-acquired them on startup recovery, and separated
+    `stop_monitors_` from graceful shutdown draining so queued import jobs finish
+    cleanly (`cpu`: `54/54`; `spark` `m5-r13-merge-check`: `54/54`, `llmp-runtime`
+    curl-free, `rc=0`).
 
 ---
 

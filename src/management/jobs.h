@@ -61,6 +61,7 @@ struct JobRecord {
   std::string error;
   std::string result_artifact_id;
   std::vector<std::string> granted_artifact_ids;
+  std::vector<std::string> leased_artifact_ids;
   bool publication_granted = false;
   std::string cgroup_path;
   std::string lock_file;
@@ -246,7 +247,7 @@ class JobManager {
 
   mutable std::mutex mu_;
   std::condition_variable cv_;
-  std::atomic<bool> shutting_down_{false};
+  std::atomic<bool> stop_monitors_{false};
   std::map<std::string, JobRecord, std::less<>> jobs_;
   std::map<std::string, std::string, std::less<>> active_by_key_;  // conflict_key -> job_id
   std::map<std::string, std::shared_ptr<ActiveRun>, std::less<>> runs_;

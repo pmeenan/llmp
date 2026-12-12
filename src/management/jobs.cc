@@ -359,7 +359,12 @@ std::string SerializeJobRecord(const JobRecord& rec) {
     out << JsonEscape(rec.granted_artifact_ids[i]);
   }
   out << "],\"id\":" << JsonEscape(rec.id) << ",\"install_generation\":" << rec.install_generation
-      << ",\"kind\":" << JsonEscape(rec.kind) << ",\"lock_file\":" << JsonEscape(rec.lock_file)
+      << ",\"kind\":" << JsonEscape(rec.kind) << ",\"leased_artifact_ids\":[";
+  for (std::size_t i = 0; i < rec.leased_artifact_ids.size(); ++i) {
+    if (i > 0) out << ',';
+    out << JsonEscape(rec.leased_artifact_ids[i]);
+  }
+  out << "],\"lock_file\":" << JsonEscape(rec.lock_file)
       << ",\"progress\":{\"bytes_done\":" << rec.progress.bytes_done
       << ",\"bytes_total\":" << rec.progress.bytes_total
       << ",\"phase\":" << JsonEscape(rec.progress.phase) << "}"
@@ -408,6 +413,13 @@ std::expected<JobRecord, std::string> ParseJobRecord(std::string_view json_text)
     for (std::size_t i = 0; i < granted->size(); ++i) {
       if (const auto elem = granted->at(i); elem.is_string()) {
         rec.granted_artifact_ids.emplace_back(elem.string());
+      }
+    }
+  }
+  if (const auto leased = root.find("leased_artifact_ids"); leased && leased->is_array()) {
+    for (std::size_t i = 0; i < leased->size(); ++i) {
+      if (const auto elem = leased->at(i); elem.is_string()) {
+        rec.leased_artifact_ids.emplace_back(elem.string());
       }
     }
   }
@@ -690,6 +702,58 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
     return std::unexpected(
         std::format("cannot create staging dir '{}': {}", staging.string(), ec.message()));
   }
+  // Retire any leftover `replace-backup-<artifact_id>*` entry before removing
+  // `target` (e.g. if an earlier non-RENAME_EXCHANGE replacement crashed after
+  // publishing `store/<artifact_id>` but before retiring its backup) so a
+  // subsequent `StoreLock::Acquire` cannot resurrect the old version.
+  {
+    constexpr std::string_view kReplacePrefix = "replace-backup-";
+    const std::string backup_prefix = std::string(kReplacePrefix) + std::string(artifact_id);
+    std::vector<std::filesystem::path> stale_backups;
+    std::error_code scan_ec;
+    for (std::filesystem::directory_iterator it(staging, scan_ec), end; !scan_ec && it != end;
+         it.increment(scan_ec)) {
+      const std::string name = it->path().filename().string();
+      if (!name.starts_with(backup_prefix)) continue;
+      if (name.size() > backup_prefix.size() && name[backup_prefix.size()] != '-' &&
+          name[backup_prefix.size()] != '.') {
+        continue;
+      }
+      std::error_code st_ec;
+      const auto bst = std::filesystem::symlink_status(it->path(), st_ec);
+      if (st_ec || std::filesystem::is_symlink(bst) || !std::filesystem::is_directory(bst)) {
+        continue;
+      }
+      stale_backups.push_back(it->path());
+    }
+    if (scan_ec) {
+      return std::unexpected(std::format("cannot scan staging dir '{}' before removing '{}': {}",
+                                         staging.string(), artifact_id, scan_ec.message()));
+    }
+    bool retired_any = false;
+    for (const auto& backup_path : stale_backups) {
+      const std::string name = backup_path.filename().string();
+      const std::filesystem::path retired =
+          staging / ("retired-backup-" + name.substr(kReplacePrefix.size()) + "-" + RandomHex12());
+      auto renamed = platform::RenameNoReplace(backup_path, retired);
+      if (!renamed) {
+        if (renamed.error() == std::errc::no_such_file_or_directory) {
+          continue;
+        }
+        return std::unexpected(
+            std::format("cannot retire replacement backup '{}' before removing '{}': {}",
+                        backup_path.string(), artifact_id, renamed.error().message()));
+      }
+      retired_any = true;
+    }
+    if (retired_any) {
+      const int dfd = ::open(staging.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (dfd >= 0) {
+        (void)::fsync(dfd);
+        ::close(dfd);
+      }
+    }
+  }
   const std::filesystem::path tomb =
       staging / ("removed-" + std::string(artifact_id) + "-" + RandomHex12());
   if (::rename(target.c_str(), tomb.c_str()) != 0) {
@@ -718,7 +782,7 @@ JobManager::JobManager(JobRunnerConfig config, JobExecutor executor)
 JobManager::~JobManager() {
   {
     std::lock_guard<std::mutex> lock(mu_);
-    shutting_down_.store(true);
+    stop_monitors_.store(true);
   }
   cv_.notify_all();
   WaitAll();
@@ -779,6 +843,7 @@ std::expected<std::size_t, std::string> JobManager::RecoverOnStartup() {
   }
 
   std::size_t settled = 0;
+  std::set<std::string> queued_keys;
   for (const auto& entry : std::filesystem::directory_iterator(jobs_dir_, ec)) {
     if (ec) break;
     if (!entry.is_regular_file(ec) || ec) continue;
@@ -811,19 +876,23 @@ std::expected<std::size_t, std::string> JobManager::RecoverOnStartup() {
         }
       }
       if (ended) {
-        if (!rec.cgroup_path.empty() && config_.jobs_cgroup_root &&
-            PathWithinRoot(*config_.jobs_cgroup_root, rec.cgroup_path) &&
-            rec.cgroup_path != config_.jobs_cgroup_root->string()) {
-          (void)platform::RemoveCgroup(rec.cgroup_path);
+        if (rec.status == JobStatus::kQueued) {
+          queued_keys.insert(rec.conflict_key);
+        } else {
+          if (!rec.cgroup_path.empty() && config_.jobs_cgroup_root &&
+              PathWithinRoot(*config_.jobs_cgroup_root, rec.cgroup_path) &&
+              rec.cgroup_path != config_.jobs_cgroup_root->string()) {
+            (void)platform::RemoveCgroup(rec.cgroup_path);
+          }
+          rec.status = JobStatus::kFailed;
+          rec.error = "job process exited unexpectedly (settled on startup recovery)";
+          rec.updated_at = UtcNowIso();
+          rec.completed_at = rec.updated_at;
+          if (auto saved = PersistLocked(rec); !saved) {
+            return std::unexpected(saved.error());
+          }
+          ++settled;
         }
-        rec.status = JobStatus::kFailed;
-        rec.error = "job process exited unexpectedly (settled on startup recovery)";
-        rec.updated_at = UtcNowIso();
-        rec.completed_at = rec.updated_at;
-        if (auto saved = PersistLocked(rec); !saved) {
-          return std::unexpected(saved.error());
-        }
-        ++settled;
       } else {
         if (rec.status == JobStatus::kQueued) {
           rec.status = JobStatus::kRunning;
@@ -843,6 +912,9 @@ std::expected<std::size_t, std::string> JobManager::RecoverOnStartup() {
   }
   if (config_.leases != nullptr) {
     config_.leases->EnsureGenerationAtLeast(next_generation_);
+  }
+  for (const std::string& key : queued_keys) {
+    ScheduleNextLocked(key);
   }
   return settled;
 }
@@ -980,6 +1052,11 @@ std::expected<void, std::string> JobManager::RequestPublishGrant(
   if (std::ranges::find(rec.granted_artifact_ids, artifact_id) == rec.granted_artifact_ids.end()) {
     rec.granted_artifact_ids.emplace_back(artifact_id);
   }
+  for (const std::string& lid : lease_ids) {
+    if (std::ranges::find(rec.leased_artifact_ids, lid) == rec.leased_artifact_ids.end()) {
+      rec.leased_artifact_ids.push_back(lid);
+    }
+  }
   rec.progress.phase = "publishing";
   rec.updated_at = UtcNowIso();
   if (auto saved = PersistLocked(rec); !saved) {
@@ -1024,6 +1101,9 @@ void JobManager::SpawnRecoveredMonitorLocked(const JobRecord& rec) {
         run->leased_ids.emplace(aid);
       }
     };
+    for (const std::string& aid : rec.leased_artifact_ids) {
+      try_lease(aid);
+    }
     for (const std::string& aid : rec.granted_artifact_ids) {
       try_lease(aid);
     }
@@ -1064,7 +1144,7 @@ void JobManager::MonitorRecoveredJob(std::string job_id, std::shared_ptr<ActiveR
   constexpr auto kPostGrantCancelGrace = std::chrono::seconds(2);
   std::optional<std::chrono::steady_clock::time_point> cancel_grace_deadline;
   bool killed_cgroup = false;
-  while (!shutting_down_.load()) {
+  while (!stop_monitors_.load()) {
     if (external_job_ended()) {
       break;
     }
@@ -1083,15 +1163,15 @@ void JobManager::MonitorRecoveredJob(std::string job_id, std::shared_ptr<ActiveR
     const bool watch_cancel =
         !cgroup_path.empty() && !killed_cgroup && !cancel_grace_deadline.has_value();
     cv_.wait_for(lock, std::chrono::milliseconds(25), [&]() {
-      return shutting_down_.load() || (watch_cancel && run->cancel_requested.load());
+      return stop_monitors_.load() || (watch_cancel && run->cancel_requested.load());
     });
-    if (shutting_down_.load()) {
+    if (stop_monitors_.load()) {
       break;
     }
   }
 
-  const bool shutting_down = shutting_down_.load();
-  if (!shutting_down && !cgroup_path.empty() && config_.jobs_cgroup_root &&
+  const bool stopping = stop_monitors_.load();
+  if (!stopping && !cgroup_path.empty() && config_.jobs_cgroup_root &&
       PathWithinRoot(*config_.jobs_cgroup_root, cgroup_path) &&
       cgroup_path != config_.jobs_cgroup_root->string()) {
     (void)platform::RemoveCgroup(cgroup_path);
@@ -1104,7 +1184,7 @@ void JobManager::MonitorRecoveredJob(std::string job_id, std::shared_ptr<ActiveR
     if (it != jobs_.end()) {
       JobRecord& rec = it->second;
       const std::string conflict_key = rec.conflict_key;
-      if (!shutting_down && rec.status == JobStatus::kRunning) {
+      if (!stopping && rec.status == JobStatus::kRunning) {
         if (run->cancel_requested.load() || rec.progress.phase == "cancelling") {
           rec.status = JobStatus::kCancelled;
           rec.result_artifact_id.clear();
@@ -1128,7 +1208,7 @@ void JobManager::MonitorRecoveredJob(std::string job_id, std::shared_ptr<ActiveR
         finished_workers_.push_back(std::move(rit->second->worker));
         runs_.erase(rit);
       }
-      if (!shutting_down) {
+      if (!stopping) {
         ScheduleNextLocked(conflict_key);
       }
     }
@@ -1138,7 +1218,6 @@ void JobManager::MonitorRecoveredJob(std::string job_id, std::shared_ptr<ActiveR
 }
 
 void JobManager::ScheduleNextLocked(const std::string& conflict_key) {
-  if (shutting_down_.load()) return;
   if (active_by_key_.contains(conflict_key)) return;
   // Pick the queued job for this conflict_key with the smallest install_generation.
   std::string next_id;
@@ -1685,6 +1764,7 @@ std::expected<JobRecord, std::string> JobManager::RetryJob(std::string_view job_
   rec.cgroup_path.clear();
   rec.result_artifact_id.clear();
   rec.granted_artifact_ids.clear();
+  rec.leased_artifact_ids.clear();
   rec.publication_granted = false;
   rec.progress = JobProgress{.bytes_done = 0, .bytes_total = 0, .phase = "queued"};
   const std::uint64_t gen = NextGenerationLocked();

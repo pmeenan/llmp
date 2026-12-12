@@ -6,7 +6,9 @@
 // removable artifacts, moved FoldDsparkMarkovHead, and explicit
 // SamplingDefaultsOptions model-card fallback control.
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <bit>
 #include <cmath>
@@ -393,6 +395,62 @@ TEST(ImportHardeningTest, StoreLockAcquireRecoversInterruptedReplacementBackup) 
     auto reopened = llmp::artifact::Artifact::Open(published_dir);
     ASSERT_TRUE(reopened.has_value()) << reopened.error().ToString();
     EXPECT_EQ(reopened->id(), art_id);
+  }
+}
+
+TEST(ImportHardeningTest, RetiredBackupNeverResurrectsDeletedArtifactAndSweepsWhenClosed) {
+  const fs::path dir = Scratch("retired-backup-no-resurrect");
+  const fs::path store = dir / "store";
+  fs::create_directories(store);
+
+  // Publish a real valid artifact into `store/<id>`.
+  llmp::test::V1Plan plan;
+  format::TensorFormat weight_fmt{.encoding = format::Encoding::kBF16,
+                                  .layout = format::Layout::kDense};
+  weight_fmt.shape = *format::ShapeOf(std::vector<std::uint64_t>{2, 3});
+  plan.groups = {
+      llmp::test::V1Group{
+          .kind = llmp::artifact::GroupKind::kHead,
+          .resources = {llmp::test::V1Resource{.name = "unembed.weight", .format = weight_fmt}},
+      },
+  };
+  auto rendered = llmp::test::Render(plan);
+  const fs::path published_dir = llmp::test::Publish(store, rendered);
+  const std::string art_id = published_dir.filename().string();
+  ASSERT_EQ(art_id.size(), 64U);
+
+  // Move the old version into `.staging/retired-backup-<id>-job-3333` (as
+  // PublishStaged does immediately after replacement completes) and hold a file
+  // inside it open so it cannot be swept yet. Meanwhile `store/<id>` is deleted.
+  const fs::path staging = store / ".staging";
+  fs::create_directories(staging);
+  const fs::path retired = staging / ("retired-backup-" + art_id + "-job-3333");
+  fs::rename(published_dir, retired);
+  ASSERT_FALSE(fs::exists(published_dir));
+
+  const int held_fd = ::open((retired / "manifest.json").c_str(), O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(held_fd, 0);
+
+  {
+    auto lock = import::StoreLock::Acquire(store);
+    ASSERT_TRUE(lock.has_value()) << lock.error().ToString();
+
+    // Deleted artifact must NOT reappear from the retired backup, and the
+    // retired backup stays intact while a reader holds it open.
+    EXPECT_FALSE(fs::exists(published_dir));
+    EXPECT_TRUE(fs::is_directory(retired));
+  }
+
+  ::close(held_fd);
+
+  {
+    auto lock = import::StoreLock::Acquire(store);
+    ASSERT_TRUE(lock.has_value()) << lock.error().ToString();
+
+    // Once the reader closes, the retired backup is swept and the deleted
+    // artifact still does not reappear.
+    EXPECT_FALSE(fs::exists(published_dir));
+    EXPECT_FALSE(fs::exists(retired));
   }
 }
 

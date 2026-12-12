@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <openssl/evp.h>
 #include <poll.h>
@@ -2683,6 +2684,244 @@ TEST(ManagementInstallTest, RecoveredRunningJobDestructorDoesNotHangWhileLockHel
   auto after = llmp::management::ParseJobRecord(ReadFile(jobs_dir / (persisted.id + ".json")));
   ASSERT_TRUE(after.has_value()) << after.error();
   EXPECT_EQ(after->status, llmp::management::JobStatus::kRunning);
+}
+
+TEST(ManagementInstallTest, DeletedModelDoesNotReappearFromRetiredOrStaleBackup) {
+  TempDir tmp("retired-backup-r13");
+  const fs::path store = tmp.path / "installed";
+  const fs::path staging = store / ".staging";
+  const std::string art_id(64, '7');
+
+  // Install a live artifact directory plus:
+  // 1) a retired backup still held open by a reader, and
+  // 2) a stale replace-backup from an earlier crash right after rename.
+  WriteFile(store / art_id / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", art_id));
+  const fs::path retired_backup = staging / ("retired-backup-" + art_id + "-job-r13a");
+  WriteFile(retired_backup / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1,\"version\":\"old1\"}}", art_id));
+  const fs::path stale_backup = staging / ("replace-backup-" + art_id + "-job-r13b");
+  WriteFile(stale_backup / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1,\"version\":\"old2\"}}", art_id));
+
+  const int reader_fd = ::open((retired_backup / "manifest.json").c_str(), O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(reader_fd, 0);
+
+  llmp::management::ArtifactLeaseTracker leases;
+  auto removed = llmp::management::RemoveArtifactQuiesced(store, art_id, leases);
+  ASSERT_TRUE(removed.has_value()) << removed.error();
+  EXPECT_FALSE(fs::exists(store / art_id));
+
+  {
+    auto lock = llmp::import::StoreLock::Acquire(store);
+    ASSERT_TRUE(lock.has_value()) << lock.error().ToString();
+    // Deleted model must NOT reappear, stale backup is retired and swept, and
+    // held retired backup stays until the reader closes.
+    EXPECT_FALSE(fs::exists(store / art_id));
+    EXPECT_FALSE(fs::exists(stale_backup));
+    EXPECT_TRUE(fs::is_directory(retired_backup));
+  }
+
+  ::close(reader_fd);
+
+  {
+    auto lock = llmp::import::StoreLock::Acquire(store);
+    ASSERT_TRUE(lock.has_value()) << lock.error().ToString();
+    EXPECT_FALSE(fs::exists(store / art_id));
+    EXPECT_FALSE(fs::exists(retired_backup));
+  }
+}
+
+TEST(ManagementInstallTest, RecoveredImportHoldsLeasesOnReusedCompositionDependencies) {
+  TempDir tmp("recovered-leased-deps-r13");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path jobs_dir = state_dir / "jobs";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(jobs_dir);
+  fs::create_directories(installed_dir);
+  fs::create_directories(ckpt_dir / "src");
+
+  const std::string reused_comp_id(64, 'd');
+  const std::string composition_id(64, 'e');
+  WriteFile(installed_dir / reused_comp_id / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", reused_comp_id));
+
+  // 1. Verify RequestPublishGrant persists both artifact_id and referenced
+  //    depends_on IDs into `leased_artifact_ids` on disk.
+  {
+    llmp::management::ArtifactLeaseTracker live_leases;
+    llmp::management::JobManager live_mgr(
+        {.state_dir = state_dir,
+         .installed_dir = installed_dir,
+         .checkpoints_dir = ckpt_dir,
+         .long_term_dir = std::nullopt,
+         .jobs_cgroup_root = std::nullopt,
+         .enforce_source_confinement = true,
+         .leases = &live_leases},
+        [&](llmp::management::JobExecutionContext& ctx)
+            -> std::expected<llmp::management::JobExecutionResult, std::string> {
+          const std::vector<std::string> deps = {reused_comp_id};
+          if (auto g = ctx.request_publish_grant(composition_id, deps); !g) {
+            return std::unexpected(g.error());
+          }
+          return llmp::management::JobExecutionResult{.result_artifact_id = composition_id};
+        });
+    auto submitted = live_mgr.SubmitImportJob(ckpt_dir / "src", "comp-grant-persist");
+    ASSERT_TRUE(submitted.has_value()) << submitted.error();
+    live_mgr.WaitAll();
+    auto parsed =
+        llmp::management::ParseJobRecord(ReadFile(jobs_dir / (submitted->id + ".json")));
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+    EXPECT_EQ(parsed->granted_artifact_ids, std::vector<std::string>{composition_id});
+    EXPECT_EQ(parsed->leased_artifact_ids.size(), 2U);
+    EXPECT_NE(std::ranges::find(parsed->leased_artifact_ids, composition_id),
+              parsed->leased_artifact_ids.end());
+    EXPECT_NE(std::ranges::find(parsed->leased_artifact_ids, reused_comp_id),
+              parsed->leased_artifact_ids.end());
+  }
+
+  // 2. Simulate a restart while an external importer still holds its lock after
+  //    receiving a publish grant for `composition_id` referencing `reused_comp_id`.
+  const fs::path lock_path = jobs_dir / "job-recovered-deps.lock";
+  auto acquired_lock = llmp::platform::LockFile::Acquire(lock_path);
+  ASSERT_TRUE(acquired_lock.has_value());
+  std::optional<llmp::platform::LockFile> held_lock(std::move(*acquired_lock));
+
+  llmp::management::JobRecord persisted;
+  persisted.id = "job-recovered-deps";
+  persisted.kind = "import";
+  persisted.status = llmp::management::JobStatus::kRunning;
+  persisted.target = (ckpt_dir / "src").string();
+  persisted.conflict_key = "recovered-comp";
+  persisted.submit_generation = 20;
+  persisted.install_generation = 21;
+  persisted.progress = {.bytes_done = 0, .bytes_total = 0, .phase = "publishing"};
+  persisted.created_at = "2026-12-12T00:00:00Z";
+  persisted.updated_at = "2026-12-12T00:00:01Z";
+  persisted.result_artifact_id = composition_id;
+  persisted.granted_artifact_ids = {composition_id};
+  persisted.leased_artifact_ids = {composition_id, reused_comp_id};
+  persisted.publication_granted = true;
+  persisted.lock_file = lock_path.string();
+  WriteFile(jobs_dir / (persisted.id + ".json"),
+            llmp::management::SerializeJobRecord(persisted));
+
+  llmp::management::ArtifactLeaseTracker leases;
+  llmp::management::JobManager mgr({.state_dir = state_dir,
+                                    .installed_dir = installed_dir,
+                                    .checkpoints_dir = ckpt_dir,
+                                    .long_term_dir = std::nullopt,
+                                    .jobs_cgroup_root = std::nullopt,
+                                    .enforce_source_confinement = true,
+                                    .leases = &leases});
+  auto settled = mgr.RecoverOnStartup();
+  ASSERT_TRUE(settled.has_value()) << settled.error();
+  EXPECT_EQ(*settled, 0U);
+
+  // Both the composition and its reused component must have active leases,
+  // blocking RemoveArtifactQuiesced on the reused component.
+  EXPECT_GT(leases.ActiveLeases(composition_id), 0U);
+  EXPECT_GT(leases.ActiveLeases(reused_comp_id), 0U);
+  auto blocked = llmp::management::RemoveArtifactQuiesced(
+      installed_dir, reused_comp_id, leases, std::chrono::milliseconds(50));
+  EXPECT_FALSE(blocked.has_value());
+  EXPECT_TRUE(fs::is_directory(installed_dir / reused_comp_id));
+
+  // Once the recovered importer releases its lock and settles, both leases
+  // must be released and removal of the unused component can proceed.
+  held_lock.reset();
+  mgr.WaitAll();
+
+  EXPECT_EQ(leases.ActiveLeases(composition_id), 0U);
+  EXPECT_EQ(leases.ActiveLeases(reused_comp_id), 0U);
+  auto removed = llmp::management::RemoveArtifactQuiesced(
+      installed_dir, reused_comp_id, leases, std::chrono::milliseconds(50));
+  ASSERT_TRUE(removed.has_value()) << removed.error();
+  EXPECT_FALSE(fs::exists(installed_dir / reused_comp_id));
+}
+
+TEST(ManagementInstallTest, GracefulShutdownDrainsQueuedJobsWithoutLosingWork) {
+  TempDir tmp("graceful-shutdown-drain-r13");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path jobs_dir = state_dir / "jobs";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(jobs_dir);
+  fs::create_directories(installed_dir);
+  fs::create_directories(ckpt_dir / "src");
+
+  std::atomic<int> runs_completed{0};
+  std::atomic<bool> first_started{false};
+  std::atomic<bool> second_submitted{false};
+  std::string j1_id;
+  std::string j2_id;
+
+  {
+    llmp::management::JobManager mgr(
+        {.state_dir = state_dir,
+         .installed_dir = installed_dir,
+         .checkpoints_dir = ckpt_dir,
+         .long_term_dir = std::nullopt,
+         .jobs_cgroup_root = std::nullopt,
+         .enforce_source_confinement = true,
+         .leases = nullptr},
+        [&](llmp::management::JobExecutionContext&)
+            -> std::expected<llmp::management::JobExecutionResult, std::string> {
+          if (!first_started.exchange(true)) {
+            while (!second_submitted.load()) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            // Hold the first job briefly so ~JobManager() begins while j1 is
+            // still running and j2 is queued.
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+          }
+          runs_completed.fetch_add(1);
+          return llmp::management::JobExecutionResult{.result_artifact_id = std::string(64, 'f')};
+        });
+
+    auto j1 = mgr.SubmitImportJob(ckpt_dir / "src", "same-key");
+    ASSERT_TRUE(j1.has_value()) << j1.error();
+    EXPECT_EQ(j1->status, llmp::management::JobStatus::kRunning);
+    j1_id = j1->id;
+
+    while (!first_started.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    auto j2 = mgr.SubmitImportJob(ckpt_dir / "src", "same-key");
+    ASSERT_TRUE(j2.has_value()) << j2.error();
+    EXPECT_EQ(j2->status, llmp::management::JobStatus::kQueued);
+    j2_id = j2->id;
+
+    second_submitted.store(true);
+    // Destroy `mgr` immediately while j1 is running and j2 is queued.
+  }
+
+  // Both jobs must have run to completion during graceful shutdown.
+  EXPECT_EQ(runs_completed.load(), 2);
+
+  auto j1_disk = llmp::management::ParseJobRecord(ReadFile(jobs_dir / (j1_id + ".json")));
+  ASSERT_TRUE(j1_disk.has_value()) << j1_disk.error();
+  EXPECT_EQ(j1_disk->status, llmp::management::JobStatus::kSucceeded);
+
+  auto j2_disk = llmp::management::ParseJobRecord(ReadFile(jobs_dir / (j2_id + ".json")));
+  ASSERT_TRUE(j2_disk.has_value()) << j2_disk.error();
+  EXPECT_EQ(j2_disk->status, llmp::management::JobStatus::kSucceeded);
+
+  // Restarting and running RecoverOnStartup must not fail either job.
+  llmp::management::JobManager restarted({.state_dir = state_dir,
+                                          .installed_dir = installed_dir,
+                                          .checkpoints_dir = ckpt_dir,
+                                          .long_term_dir = std::nullopt,
+                                          .jobs_cgroup_root = std::nullopt,
+                                          .enforce_source_confinement = true,
+                                          .leases = nullptr});
+  auto settled = restarted.RecoverOnStartup();
+  ASSERT_TRUE(settled.has_value()) << settled.error();
+  EXPECT_EQ(*settled, 0U);
+  EXPECT_EQ(restarted.GetJob(j1_id)->status, llmp::management::JobStatus::kSucceeded);
+  EXPECT_EQ(restarted.GetJob(j2_id)->status, llmp::management::JobStatus::kSucceeded);
 }
 
 }  // namespace
