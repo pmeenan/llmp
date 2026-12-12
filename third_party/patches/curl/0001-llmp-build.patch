@@ -10,7 +10,7 @@ new file mode 100644
 index 0000000..0000001
 --- /dev/null
 +++ b/llmp/CMakeLists.txt
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,138 @@
 +# SPDX-FileCopyrightText: 2026 llmpalooza contributors
 +# SPDX-License-Identifier: Apache-2.0
 +
@@ -43,12 +43,11 @@ index 0000000..0000001
 +string(REGEX REPLACE "'--gcc-install-dir=[^']*'" "" cflags "${CMAKE_C_FLAGS}")
 +string(APPEND cflags " -fPIC")
 +set(ldflags "${CMAKE_EXE_LINKER_FLAGS}")
++set(cc_bin "${CMAKE_C_COMPILER}")
 +if(LLMP_GCC_INSTALL_DIR)
-+  if(LLMP_GCC_INSTALL_DIR MATCHES " ")
-+    message(FATAL_ERROR "llmp_curl cannot take a GCC install directory with spaces: ${LLMP_GCC_INSTALL_DIR}")
-+  endif()
-+  string(APPEND cflags " --gcc-install-dir=${LLMP_GCC_INSTALL_DIR}")
-+  string(APPEND ldflags " --gcc-install-dir=${LLMP_GCC_INSTALL_DIR}")
++  set(cc_bin "${CMAKE_CURRENT_BINARY_DIR}/cc-wrapper.sh")
++  file(WRITE "${cc_bin}" "#!/bin/sh\nexec \"${CMAKE_C_COMPILER}\" \"--gcc-install-dir=${LLMP_GCC_INSTALL_DIR}\" \"\$@\"\n")
++  file(CHMOD "${cc_bin}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
 +endif()
 +if(CMAKE_C_COMPILER_TARGET)
 +  string(APPEND cflags " --target=${CMAKE_C_COMPILER_TARGET}")
@@ -63,7 +62,7 @@ index 0000000..0000001
 +  "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
 +  "-DCMAKE_SYSTEM_NAME=Linux"
 +  "-DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}"
-+  "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
++  "-DCMAKE_C_COMPILER=${cc_bin}"
 +  "-DCMAKE_AR=${CMAKE_AR}"
 +  "-DCMAKE_RANLIB=${CMAKE_RANLIB}"
 +  "-DCMAKE_C_FLAGS=${cflags}"
@@ -107,6 +106,8 @@ index 0000000..0000001
 +  "-DCURL_BROTLI=OFF"
 +  "-DCURL_ZSTD=OFF"
 +  "-DCURL_USE_LIBPSL=OFF"
++  "-DUSE_LIBIDN2=OFF"
++  "-DUSE_LIBRTMP=OFF"
 +  "-DCURL_USE_LIBSSH=OFF"
 +  "-DCURL_USE_LIBSSH2=OFF"
 +  "-DCURL_USE_GSSAPI=OFF"
@@ -138,12 +139,13 @@ index 0000000..0000001
 +  USES_TERMINAL_BUILD ON)
 +
 +file(MAKE_DIRECTORY "${curl_prefix}/include")
++add_library(llmp_curl_static STATIC IMPORTED GLOBAL)
++set_target_properties(llmp_curl_static PROPERTIES
++  IMPORTED_LOCATION "${curl_prefix}/lib/libcurl.a"
++  INTERFACE_LINK_LIBRARIES "llmp_openssl;llmp_zlib;pthread;dl")
++add_dependencies(llmp_curl_static llmp_curl_build)
 +add_library(llmp_curl INTERFACE)
 +add_dependencies(llmp_curl llmp_curl_build)
 +target_compile_definitions(llmp_curl INTERFACE CURL_STATICLIB)
 +target_include_directories(llmp_curl SYSTEM INTERFACE "${curl_prefix}/include")
-+target_link_libraries(llmp_curl INTERFACE
-+  "${curl_prefix}/lib/libcurl.a"
-+  llmp_openssl
-+  llmp_zlib
-+  pthread dl)
++target_link_libraries(llmp_curl INTERFACE llmp_curl_static)

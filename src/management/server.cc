@@ -49,7 +49,8 @@ std::string JsonEscape(std::string_view s) {
   std::string out;
   out.reserve(s.size() + 2);
   out.push_back('"');
-  for (unsigned char c : s) {
+  for (const char ch : s) {
+    const auto c = static_cast<unsigned char>(ch);
     switch (c) {
       case '"':
         out.append("\\\"");
@@ -108,7 +109,8 @@ bool IsValidPortString(std::string_view pstr) {
 }
 
 bool HasControlOrNul(std::string_view s) {
-  for (unsigned char c : s) {
+  for (const char ch : s) {
+    const auto c = static_cast<unsigned char>(ch);
     if (c < 0x20 || c == 0x7F) return true;
   }
   return false;

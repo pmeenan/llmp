@@ -27,7 +27,8 @@ std::string_view Trim(std::string_view s) {
 }
 
 bool IsSafeToken(std::string_view tok) {
-  for (unsigned char c : tok) {
+  for (const char ch : tok) {
+    const auto c = static_cast<unsigned char>(ch);
     if (c == '\r' || c == '\n' || c == '\0') return false;
   }
   return true;

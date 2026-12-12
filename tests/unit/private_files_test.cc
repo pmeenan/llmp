@@ -96,6 +96,8 @@ class PrivateFileRace : public ::testing::Test {
 
 extern "C" int __real_openat(int dir, const char* name, int flags, ...);
 extern "C" int __real_open(const char* name, int flags, ...);
+extern "C" int __real___openat_2(int dir, const char* name, int flags);
+extern "C" int __real___open_2(const char* name, int flags);
 
 // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg)
 extern "C" int __wrap_openat(int dir, const char* name, int flags, ...) {
@@ -114,6 +116,15 @@ extern "C" int __wrap_openat(int dir, const char* name, int flags, ...) {
   errno = error;
   return fd;
 }
+extern "C" int __wrap___openat_2(int dir, const char* name, int flags) {
+  InterceptOpen(name, flags, true);
+  const int fd = __real___openat_2(dir, name, flags);
+  const int error = errno;
+  if (fd >= 0) InterceptOpen(name, flags, false);
+  ObserveOpen(fd, flags);
+  errno = error;
+  return fd;
+}
 extern "C" int __wrap_open(const char* name, int flags, ...) {
   mode_t mode = 0;
   if ((flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE) {
@@ -123,6 +134,11 @@ extern "C" int __wrap_open(const char* name, int flags, ...) {
     va_end(args);
   }
   const int fd = __real_open(name, flags, mode);
+  ObserveOpen(fd, flags);
+  return fd;
+}
+extern "C" int __wrap___open_2(const char* name, int flags) {
+  const int fd = __real___open_2(name, flags);
   ObserveOpen(fd, flags);
   return fd;
 }

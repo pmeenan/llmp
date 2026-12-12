@@ -107,7 +107,7 @@ llmp_gtest(platform_test TEST_PREFIX unit. PROPERTIES LABELS unit
 # Deterministic replacement races around the production filesystem opens.
 add_executable(private_files_test private_files_test.cc)
 target_link_libraries(private_files_test PRIVATE llmp_platform)
-target_link_options(private_files_test PRIVATE "LINKER:--wrap=openat,--wrap=open")
+target_link_options(private_files_test PRIVATE "LINKER:--wrap=openat,--wrap=open,--wrap=__openat_2,--wrap=__open_2")
 llmp_gtest(private_files_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # The CUDA provider, apart from its device queries, which need a GPU

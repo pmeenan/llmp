@@ -104,6 +104,7 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
                           .reasoning = false,
                           .may_reason = false,
                           .tools = nullptr,
+                          .grammar = nullptr,
                           .output_charge = nullptr,
                           .validated_media = {}};
   } else {

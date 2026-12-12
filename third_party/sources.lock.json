@@ -2085,10 +2085,10 @@
       "patches": [
         {
           "path": "patches/openssl/0001-llmp-build.patch",
-          "sha256": "abf8ec5b7e9833611739f8aaccd729b2e5eaee4a01db0e99b1b337b4ae95b1bc"
+          "sha256": "24b6a6e3ab06cd6e3f5c687310a7f54d92143bbe24db41da6f7f107caa062473"
         }
       ],
-      "tree_sha256": "e214f4c7ed3beaefb7859541b04d64c1620038a91b379668d8d3f7048485d5f0",
+      "tree_sha256": "4fd26419e985d8cd426818c46642280d163733a884a3c9a4d6e7e25e922efc15",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
@@ -2136,10 +2136,10 @@
       "patches": [
         {
           "path": "patches/curl/0001-llmp-build.patch",
-          "sha256": "caed3e10943ef1936496e2dc8f7cfa4016e30dd01f09e7f7b72e433f3b0edeef"
+          "sha256": "69ef058fe762c2e28e905649f047dce0fa83835318d29a7edc0f75ed2c1f215c"
         }
       ],
-      "tree_sha256": "fdaa76661686c7f0acfaa9363725910f59d0bac3b7ffd35325ca12d36e104b8e",
+      "tree_sha256": "a032ffc56c9a16ad8adac3f153e63c89065d2614883e0002d6a2e69ccc1784e0",
       "depends": [
         "openssl",
         "zlib"

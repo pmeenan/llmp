@@ -10,7 +10,7 @@ new file mode 100644
 index 0000000..0000001
 --- /dev/null
 +++ b/llmp/CMakeLists.txt
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,86 @@
 +# SPDX-FileCopyrightText: 2026 llmpalooza contributors
 +# SPDX-License-Identifier: Apache-2.0
 +
@@ -47,12 +47,11 @@ index 0000000..0000001
 +string(REGEX REPLACE "'--gcc-install-dir=[^']*'" "" cflags "${CMAKE_C_FLAGS}")
 +string(APPEND cflags " -fPIC")
 +set(ldflags "")
++set(cc_bin "${CMAKE_C_COMPILER}")
 +if(CMAKE_SYSROOT AND LLMP_GCC_INSTALL_DIR)
-+  if(LLMP_GCC_INSTALL_DIR MATCHES " ")
-+    message(FATAL_ERROR "OpenSSL's Configure cannot take a GCC install directory with spaces: ${LLMP_GCC_INSTALL_DIR}")
-+  endif()
-+  string(APPEND cflags " --gcc-install-dir=${LLMP_GCC_INSTALL_DIR}")
-+  string(APPEND ldflags " --gcc-install-dir=${LLMP_GCC_INSTALL_DIR}")
++  set(cc_bin "${CMAKE_CURRENT_BINARY_DIR}/cc-wrapper.sh")
++  file(WRITE "${cc_bin}" "#!/bin/sh\nexec \"${CMAKE_C_COMPILER}\" \"--gcc-install-dir=${LLMP_GCC_INSTALL_DIR}\" \"\$@\"\n")
++  file(CHMOD "${cc_bin}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
 +endif()
 +if(CMAKE_C_COMPILER_TARGET)
 +  string(APPEND cflags " --target=${CMAKE_C_COMPILER_TARGET}")
@@ -72,7 +71,7 @@ index 0000000..0000001
 +  UPDATE_COMMAND ""
 +  CONFIGURE_COMMAND
 +    ${CMAKE_COMMAND} -E env
-+    "CC=${CMAKE_C_COMPILER}"
++    "CC=${cc_bin}"
 +    "AR=${CMAKE_AR}"
 +    "RANLIB=${CMAKE_RANLIB}"
 +    "CFLAGS=${cflags}"
