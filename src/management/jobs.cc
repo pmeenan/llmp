@@ -4,12 +4,15 @@
 #include "management/jobs.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <format>
@@ -658,19 +661,62 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
     };
     outcome = executor_(ctx);
   } else {
-    // Default confined execution via `llmp import --strict-links` in delegated cgroup if available.
-    auto exe = platform::RunningExecutablePath();
+    // Default confined execution via `llmp import --strict-links`:
+    // uses delegated cgroup if available, otherwise Landlock + seccomp
+    // confinement (D-074) for non-systemd runs.
+    auto exe = ResolveCliExecutable();
     if (!exe) {
-      outcome = std::unexpected("cannot resolve llmp executable path for confined import job");
-    } else if (config_.jobs_cgroup_root) {
+      outcome = std::unexpected(exe.error());
+    } else {
       const std::vector<std::string> argv = {exe->string(), "import", snapshot.target, "--store",
                                              config_.installed_dir.string(), "--strict-links"};
-      auto started =
-          platform::StartJob(*config_.jobs_cgroup_root, snapshot.id, snapshot.lock_file, argv);
+      platform::StartJobOptions start_opts{
+          .claim_pid = true,
+          .capture_output = true,
+          .confinement = std::nullopt,
+      };
+      std::expected<platform::ManagedJob, std::string> started;
+      if (config_.jobs_cgroup_root) {
+        started = platform::StartManagedJob(*config_.jobs_cgroup_root, snapshot.id,
+                                            snapshot.lock_file, argv, start_opts);
+      } else {
+        std::error_code ec;
+        std::filesystem::create_directories(config_.installed_dir, ec);
+        std::vector<std::filesystem::path> read_roots;
+        auto add_read_if_exists = [&](const std::filesystem::path& p) {
+          if (p.empty()) return;
+          std::error_code check_ec;
+          if (std::filesystem::exists(p, check_ec) && !check_ec) {
+            if (std::ranges::find(read_roots, p) == read_roots.end()) {
+              read_roots.push_back(p);
+            }
+          }
+        };
+        const std::filesystem::path target_path(snapshot.target);
+        if (std::filesystem::is_regular_file(target_path, ec) && !ec) {
+          add_read_if_exists(target_path.parent_path());
+        } else {
+          add_read_if_exists(target_path);
+        }
+        add_read_if_exists(config_.checkpoints_dir);
+        if (config_.long_term_dir) add_read_if_exists(*config_.long_term_dir);
+        add_read_if_exists(exe->parent_path());
+        for (const char* sys_dir : {"/usr", "/lib", "/lib64", "/etc", "/bin"}) {
+          add_read_if_exists(sys_dir);
+        }
+        const std::vector<std::filesystem::path> write_roots = {config_.installed_dir};
+        start_opts.confinement = platform::Confinement{
+            .read = read_roots,
+            .write = write_roots,
+            .allow_fd_reopen = true,
+        };
+        started = platform::StartManagedJob(std::nullopt, snapshot.id, snapshot.lock_file, argv,
+                                            start_opts);
+      }
       if (!started) {
         outcome = std::unexpected(started.error());
       } else {
-        {
+        if (!started->cgroup.empty()) {
           std::lock_guard<std::mutex> lock(mu_);
           if (auto it = jobs_.find(job_id); it != jobs_.end()) {
             it->second.cgroup_path = started->cgroup.string();
@@ -678,37 +724,104 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
             (void)PersistLocked(it->second);
           }
         }
+        constexpr std::size_t kMaxCapturedOutput = std::size_t{256} << 10U;
+        std::string captured_output;
+        int out_fd = started->output_fd;
+        auto close_out = [&]() {
+          if (out_fd >= 0) {
+            (void)::close(out_fd);
+            out_fd = -1;
+          }
+        };
+        auto read_available = [&]() {
+          if (out_fd < 0) return;
+          std::array<char, 4096> buf{};
+          const ssize_t n = ::read(out_fd, buf.data(), buf.size());
+          if (n > 0) {
+            const auto count = static_cast<std::size_t>(n);
+            // Retain the trailing kMaxCapturedOutput bytes so `published <id>`
+            // and final error messages at the end of verbose imports are never
+            // lost while still draining the pipe without deadlock.
+            captured_output.append(buf.data(), count);
+            if (captured_output.size() > kMaxCapturedOutput * 2) {
+              captured_output.erase(0, captured_output.size() - kMaxCapturedOutput);
+            }
+          } else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+            close_out();
+          }
+        };
+
         int wstatus = 0;
         bool reaped = false;
         while (!run->cancel_requested.load()) {
+          if (out_fd >= 0) {
+            struct pollfd pfd {.fd = out_fd, .events = POLLIN, .revents = 0};
+            const int pr = ::poll(&pfd, 1, 50);
+            if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+              read_available();
+            }
+          } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          }
           if (!reaped && started->pid > 0) {
             const pid_t wr = ::waitpid(started->pid, &wstatus, WNOHANG);
             if (wr == started->pid) {
               reaped = true;
             }
           }
-          auto ended = platform::JobEnded(started->cgroup, snapshot.lock_file);
-          if (!ended || *ended) break;
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          if (!started->cgroup.empty()) {
+            auto ended = platform::JobEnded(started->cgroup, snapshot.lock_file);
+            if ((!ended || *ended) && out_fd < 0) break;
+          } else if (reaped && out_fd < 0) {
+            break;
+          }
         }
         if (run->cancel_requested.load()) {
-          (void)platform::KillCgroup(started->cgroup);
+          if (!started->cgroup.empty()) {
+            (void)platform::KillCgroup(started->cgroup);
+          } else if (started->pid > 0) {
+            (void)::kill(started->pid, SIGKILL);
+          }
+          close_out();
           if (!reaped && started->pid > 0) {
-            (void)::waitpid(started->pid, &wstatus, 0);
+            while (::waitpid(started->pid, &wstatus, 0) < 0 && errno == EINTR) {}
+            reaped = true;
           }
           outcome = std::unexpected("cancelled");
         } else {
+          // Drain any remaining output bytes after the child exited.
+          while (out_fd >= 0) {
+            struct pollfd pfd {.fd = out_fd, .events = POLLIN, .revents = 0};
+            const int pr = ::poll(&pfd, 1, 50);
+            if (pr <= 0) break;
+            read_available();
+          }
+          close_out();
           if (!reaped && started->pid > 0) {
-            const pid_t wr = ::waitpid(started->pid, &wstatus, WNOHANG);
+            pid_t wr = -1;
+            do {
+              wr = ::waitpid(started->pid, &wstatus, 0);
+            } while (wr < 0 && errno == EINTR);
             if (wr == started->pid) {
               reaped = true;
             }
           }
           if (reaped && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) {
-            outcome = JobExecutionResult{};
+            const auto parsed_id = ParsePublishedArtifactId(captured_output);
+            outcome = JobExecutionResult{.result_artifact_id = parsed_id.value_or("")};
           } else if (reaped && WIFEXITED(wstatus)) {
-            outcome = std::unexpected(
-                std::format("import job exited with status {}", WEXITSTATUS(wstatus)));
+            std::string msg =
+                std::format("import job exited with status {}", WEXITSTATUS(wstatus));
+            if (!captured_output.empty()) {
+              std::string_view excerpt(captured_output);
+              while (!excerpt.empty() &&
+                     (excerpt.back() == '\n' || excerpt.back() == '\r' || excerpt.back() == ' ')) {
+                excerpt.remove_suffix(1);
+              }
+              if (excerpt.size() > 256) excerpt = excerpt.substr(excerpt.size() - 256);
+              if (!excerpt.empty()) msg += std::format(": {}", excerpt);
+            }
+            outcome = std::unexpected(std::move(msg));
           } else if (reaped && WIFSIGNALED(wstatus)) {
             outcome = std::unexpected(
                 std::format("import job terminated by signal {}", WTERMSIG(wstatus)));
@@ -716,10 +829,8 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
             outcome = std::unexpected("import job ended without a verified exit status");
           }
         }
+        started->claim.Release();
       }
-    } else {
-      outcome = std::unexpected(
-          "no delegated jobs cgroup root or custom executor configured for import job");
     }
   }
 
@@ -881,6 +992,113 @@ std::expected<void, std::string> ApplyImportConfinement(
       .allow_fd_reopen = true,
   };
   return platform::ConfineSelf(conf);
+}
+
+std::expected<std::filesystem::path, std::string> ResolveCliExecutable() {
+  auto is_executable_file = [](const std::filesystem::path& p) -> bool {
+    std::error_code ec;
+    return p.is_absolute() && std::filesystem::is_regular_file(p, ec) && !ec &&
+           ::access(p.c_str(), X_OK) == 0;
+  };
+
+  // 1. Explicit environment override (tests and custom deployments).
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): read-only lookup of process environment
+  if (const char* override_env = std::getenv("LLMP_CLI_PROGRAM");
+      override_env != nullptr && override_env[0] != '\0') {
+    std::filesystem::path p(override_env);
+    std::error_code ec;
+    auto canon = std::filesystem::weakly_canonical(p, ec);
+    if (!ec && !canon.empty()) p = std::move(canon);
+    if (!is_executable_file(p)) {
+      return std::unexpected(
+          std::format("LLMP_CLI_PROGRAM '{}' is not an executable absolute path", override_env));
+    }
+    return p;
+  }
+
+  // 2. Sibling paths relative to the running executable (never llmp-runtime).
+  std::vector<std::filesystem::path> candidates;
+  if (auto self = platform::RunningExecutablePath(); self) {
+    if (self->filename() == "llmp") {
+      candidates.push_back(*self);
+    }
+    const std::filesystem::path dir = self->parent_path();
+    candidates.push_back(dir / "llmp");
+    candidates.push_back(dir / ".." / "cli" / "llmp");
+    candidates.push_back(dir / ".." / ".." / "bin" / "llmp");
+  }
+  candidates.emplace_back("/usr/bin/llmp");
+  candidates.emplace_back("/usr/local/bin/llmp");
+
+  for (const auto& cand : candidates) {
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(cand, ec);
+    if (ec || canon.empty()) continue;
+    if (canon.filename() == "llmp-runtime") continue;
+    if (is_executable_file(canon)) {
+      return canon;
+    }
+  }
+  return std::unexpected(
+      "cannot resolve llmp CLI executable (checked sibling ../cli/llmp, /usr/bin/llmp; "
+      "set LLMP_CLI_PROGRAM to override)");
+}
+
+std::optional<std::string> ParsePublishedArtifactId(std::string_view output) {
+  std::optional<std::string> found;
+  std::size_t pos = 0;
+  while (pos < output.size()) {
+    const std::size_t nl = output.find('\n', pos);
+    std::string_view line =
+        nl == std::string_view::npos ? output.substr(pos) : output.substr(pos, nl - pos);
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+      line.remove_suffix(1);
+    }
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+      line.remove_prefix(1);
+    }
+    for (const std::string_view prefix : {"published ", "verified "}) {
+      if (line.starts_with(prefix)) {
+        std::string_view rest = line.substr(prefix.size());
+        while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+          rest.remove_prefix(1);
+        }
+        const std::size_t sp = rest.find_first_of(" \t");
+        const std::string_view token =
+            sp == std::string_view::npos ? rest : rest.substr(0, sp);
+        if (IsValidArtifactId(token)) {
+          found = std::string(token);
+        }
+      }
+    }
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1;
+  }
+  return found;
+}
+
+std::expected<std::vector<ArtifactLeaseTracker::Lease>, std::string>
+AcquireConfiguredArtifactLeases(std::span<const config::ModelEntry> models,
+                                ArtifactLeaseTracker& leases) {
+  std::set<std::string> ids;
+  for (const config::ModelEntry& entry : models) {
+    if (entry.artifact && !entry.artifact->empty()) ids.insert(*entry.artifact);
+    if (entry.composition && !entry.composition->empty()) ids.insert(*entry.composition);
+    if (entry.drafter && !entry.drafter->empty()) ids.insert(*entry.drafter);
+    for (const std::string& enc : entry.encoders) {
+      if (!enc.empty()) ids.insert(enc);
+    }
+  }
+  std::vector<ArtifactLeaseTracker::Lease> held;
+  held.reserve(ids.size());
+  for (const std::string& id : ids) {
+    auto lease = leases.Acquire(id);
+    if (!lease) {
+      return std::unexpected(lease.error());
+    }
+    held.push_back(std::move(*lease));
+  }
+  return held;
 }
 
 }  // namespace llmp::management

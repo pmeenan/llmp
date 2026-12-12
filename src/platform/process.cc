@@ -17,6 +17,7 @@
 #include <format>
 #include <mutex>
 #include <set>
+#include <utility>
 #include <vector>
 
 #include "platform/job.h"
@@ -63,6 +64,49 @@ void ReleaseClaim(pid_t pid) {
 }
 
 }  // namespace reaper_detail
+
+void ClaimPid(pid_t pid) {
+  if (pid <= 0) return;
+  const std::scoped_lock lock(g_claims_mutex);
+  g_claims.insert(pid);
+}
+
+void ReleasePid(pid_t pid) {
+  if (pid <= 0) return;
+  const std::scoped_lock lock(g_claims_mutex);
+  g_claims.erase(pid);
+}
+
+ScopedChildClaim::ScopedChildClaim(pid_t pid) : pid_(pid) {
+  if (pid_ > 0) {
+    ClaimPid(pid_);
+  }
+}
+
+ScopedChildClaim::ScopedChildClaim(ScopedChildClaim&& other) noexcept
+    : pid_(std::exchange(other.pid_, -1)) {}
+
+ScopedChildClaim& ScopedChildClaim::operator=(ScopedChildClaim&& other) noexcept {
+  if (this != &other) {
+    Release();
+    pid_ = std::exchange(other.pid_, -1);
+  }
+  return *this;
+}
+
+ScopedChildClaim::~ScopedChildClaim() { Release(); }
+
+ScopedChildClaim ScopedChildClaim::AdoptClaimed(pid_t pid) noexcept {
+  return ScopedChildClaim(pid, AlreadyClaimedTag{});
+}
+
+void ScopedChildClaim::Release() {
+  if (pid_ > 0) {
+    const pid_t released = std::exchange(pid_, -1);
+    ReleasePid(released);
+    (void)ReapExited();
+  }
+}
 
 int ReapExited() {
   int reaped = 0;

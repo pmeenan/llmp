@@ -19,10 +19,13 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#include "config/node_config.h"
 
 namespace llmp::management {
 
@@ -212,6 +215,22 @@ class JobManager {
 std::expected<void, std::string> ApplyImportConfinement(
     const std::vector<std::filesystem::path>& read_roots,
     const std::filesystem::path& staging_dir);
+
+// Resolves the `llmp` CLI executable for import jobs: honors `LLMP_CLI_PROGRAM`,
+// then checks sibling `llmp`, `../cli/llmp`, `../../bin/llmp`, `/usr/bin/llmp`,
+// and `/usr/local/bin/llmp`. Never returns `llmp-runtime`.
+std::expected<std::filesystem::path, std::string> ResolveCliExecutable();
+
+// Parses a `published <64-hex>` or `verified <64-hex>` line from `llmp import`
+// output and returns the 64-hex artifact ID, if present.
+std::optional<std::string> ParsePublishedArtifactId(std::string_view output);
+
+// Acquires active leases in `leases` for every artifact, composition, drafter,
+// and encoder ID referenced by `models` so `RemoveArtifactQuiesced` refuses or
+// waits while the runtime holds those artifacts open.
+std::expected<std::vector<ArtifactLeaseTracker::Lease>, std::string>
+AcquireConfiguredArtifactLeases(std::span<const config::ModelEntry> models,
+                                ArtifactLeaseTracker& leases);
 
 }  // namespace llmp::management
 

@@ -19,23 +19,40 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
+#include "config/node_config.h"
 #include "management/jobs.h"
 
 namespace llmp::management {
 
+// Live runtime health reported on GET /llmp/v1/health.
+struct ManagementHealth {
+  bool healthy = true;
+  std::string phase = "idle";
+  std::size_t models_served = 0;
+  std::size_t models_registered = 0;
+  std::size_t models_pending = 0;
+  std::size_t models_failed = 0;
+};
+
 struct ManagementServerConfig {
   std::string bind_address = "127.0.0.1";
   std::uint16_t port = 8115;  // 0 picks an ephemeral loopback port
+  // Optional resolved multi-bind endpoints (D-064). When non-empty, overrides
+  // bind_address/port and listens on every endpoint.
+  std::vector<config::ClientEndpoint> endpoints;
   std::filesystem::path installed_dir;
   std::optional<std::string> bearer_token;  // optional; required for non-loopback
   std::vector<std::string> allowed_hosts;
   std::chrono::milliseconds quiescence_timeout{std::chrono::seconds(5)};
+  // Optional live health provider wired to runtime::Server / watchdog Health.
+  std::function<ManagementHealth()> health_provider;
 };
 
 class ManagementServer {
@@ -50,6 +67,7 @@ class ManagementServer {
   void Stop();
 
   std::uint16_t port() const { return bound_port_; }
+  const std::vector<std::uint16_t>& ports() const { return bound_ports_; }
   const std::string& bind_address() const { return config_.bind_address; }
 
  private:
@@ -61,7 +79,8 @@ class ManagementServer {
   ManagementServerConfig config_;
   JobManager& jobs_;
   ArtifactLeaseTracker& leases_;
-  int listen_fd_ = -1;
+  std::vector<int> listen_fds_;
+  std::vector<std::uint16_t> bound_ports_;
   std::uint16_t bound_port_ = 0;
   std::atomic<bool> stop_{false};
   std::thread accept_thread_;

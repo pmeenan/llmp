@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <format>
 #include <string>
+#include <utility>
 
 #include "platform/crash_policy.h"
 
@@ -58,14 +59,21 @@ class Fd {
   explicit Fd(int fd) : fd_(fd) {}
   Fd(const Fd&) = delete;
   Fd& operator=(const Fd&) = delete;
-  Fd(Fd&&) = delete;
-  Fd& operator=(Fd&&) = delete;
+  Fd(Fd&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+  Fd& operator=(Fd&& other) noexcept {
+    if (this != &other) {
+      if (fd_ >= 0) (void)::close(fd_);
+      fd_ = std::exchange(other.fd_, -1);
+    }
+    return *this;
+  }
   ~Fd() {
     if (fd_ >= 0) {
       (void)::close(fd_);  // a ruleset or a path: nothing to flush
     }
   }
   int get() const { return fd_; }
+  int release() noexcept { return std::exchange(fd_, -1); }
 
  private:
   int fd_;
@@ -89,8 +97,8 @@ std::expected<void, std::string> AddTree(int ruleset, const std::filesystem::pat
 // A seccomp filter: the calls that make or reach sockets fail with EACCES
 // (socket and socketpair, and io_uring, whose operations create sockets
 // without system calls); a system call of another architecture, or an
-// x32 one, kills the process; everything else runs.
-std::expected<void, std::string> DenySockets() {
+// x32 one, kills the process; everything else runs. Async-signal-safe.
+int InstallSocketSeccompFilter() noexcept {
   constexpr std::uint32_t kErrno = SECCOMP_RET_ERRNO | (EACCES & SECCOMP_RET_DATA);
   constexpr std::uint32_t kX32Bit = 0x40000000;
   std::array<sock_filter, 14> program = {{
@@ -112,14 +120,20 @@ std::expected<void, std::string> DenySockets() {
   const sock_fprog filter{.len = static_cast<unsigned short>(program.size()),
                           .filter = program.data()};
   if (::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &filter) != 0) {
-    return std::unexpected("cannot install the seccomp filter: " + Errno(errno));
+    return errno != 0 ? errno : EPERM;
+  }
+  return 0;
+}
+
+std::expected<void, std::string> DenySockets() {
+  if (const int err = InstallSocketSeccompFilter(); err != 0) {
+    return std::unexpected("cannot install the seccomp filter: " + Errno(err));
   }
   return {};
 }
 
-}  // namespace
-
-std::expected<void, std::string> ConfineSelf(const Confinement& confinement) {
+std::expected<Fd, std::string> BuildRuleset(const Confinement& confinement,
+                                            bool include_proc_self_fd) {
   const long abi =
       ::syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
   if (abi < kLandlockAbi) {
@@ -142,26 +156,93 @@ std::expected<void, std::string> ConfineSelf(const Confinement& confinement) {
       .handled_access_fs = handled,
       .handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP,
       .scoped = kScopeAbstractUnixSocket | kScopeSignal};
-  const Fd ruleset(static_cast<int>(::syscall(SYS_landlock_create_ruleset, &attr, sizeof attr, 0)));
+  Fd ruleset(static_cast<int>(::syscall(SYS_landlock_create_ruleset, &attr, sizeof attr, 0)));
   if (ruleset.get() < 0) {
     return std::unexpected("cannot create a Landlock ruleset: " + Errno(errno));
   }
   for (const std::filesystem::path& tree : confinement.read) {
     if (auto added = AddTree(ruleset.get(), tree, kReadAccess); !added) {
-      return added;
+      return std::unexpected(std::move(added.error()));
     }
   }
-  if (confinement.allow_fd_reopen) {
+  if (include_proc_self_fd && confinement.allow_fd_reopen) {
     if (auto added = AddTree(ruleset.get(), "/proc/self/fd", kReadAccess); !added) {
-      return added;
+      return std::unexpected(std::move(added.error()));
     }
   }
   const std::uint64_t write_access =
       handled & ~(LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_BLOCK | kAccessIoctlDev);
   for (const std::filesystem::path& tree : confinement.write) {
     if (auto added = AddTree(ruleset.get(), tree, write_access); !added) {
-      return added;
+      return std::unexpected(std::move(added.error()));
     }
+  }
+  return ruleset;
+}
+
+}  // namespace
+
+PreparedConfinement::PreparedConfinement(PreparedConfinement&& other) noexcept
+    : ruleset_fd_(std::exchange(other.ruleset_fd_, -1)),
+      allow_fd_reopen_(other.allow_fd_reopen_) {}
+
+PreparedConfinement& PreparedConfinement::operator=(PreparedConfinement&& other) noexcept {
+  if (this != &other) {
+    if (ruleset_fd_ >= 0) (void)::close(ruleset_fd_);
+    ruleset_fd_ = std::exchange(other.ruleset_fd_, -1);
+    allow_fd_reopen_ = other.allow_fd_reopen_;
+  }
+  return *this;
+}
+
+PreparedConfinement::~PreparedConfinement() {
+  if (ruleset_fd_ >= 0) {
+    (void)::close(ruleset_fd_);
+  }
+}
+
+int PreparedConfinement::ApplyInChild() const noexcept {
+  if (ruleset_fd_ < 0) return EINVAL;
+  if (allow_fd_reopen_) {
+    const int fd = ::open("/proc/self/fd", O_PATH | O_CLOEXEC);
+    if (fd < 0) return errno != 0 ? errno : EACCES;
+    landlock_path_beneath_attr rule{};
+    rule.allowed_access = kReadAccess;
+    rule.parent_fd = fd;
+    const long r =
+        ::syscall(SYS_landlock_add_rule, ruleset_fd_, LANDLOCK_RULE_PATH_BENEATH, &rule, 0);
+    const int err = errno;
+    (void)::close(fd);
+    if (r != 0) return err != 0 ? err : EPERM;
+  }
+  if (::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
+    return errno != 0 ? errno : EPERM;
+  }
+  if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+    return errno != 0 ? errno : EPERM;
+  }
+  if (const int err = InstallSocketSeccompFilter(); err != 0) {
+    return err;
+  }
+  if (::syscall(SYS_landlock_restrict_self, ruleset_fd_, 0) != 0) {
+    return errno != 0 ? errno : EPERM;
+  }
+  return 0;
+}
+
+std::expected<PreparedConfinement, std::string> PrepareConfinement(const Confinement& confinement) {
+  // Defer /proc/self/fd to ApplyInChild() so it opens the child's own procfs fd dir.
+  auto ruleset = BuildRuleset(confinement, /*include_proc_self_fd=*/false);
+  if (!ruleset) {
+    return std::unexpected(std::move(ruleset.error()));
+  }
+  return PreparedConfinement(ruleset->release(), confinement.allow_fd_reopen);
+}
+
+std::expected<void, std::string> ConfineSelf(const Confinement& confinement) {
+  auto ruleset = BuildRuleset(confinement, /*include_proc_self_fd=*/true);
+  if (!ruleset) {
+    return std::unexpected(std::move(ruleset.error()));
   }
   // A stage is its own program (exec makes a process dumpable again): its
   // crash leaves no memory image either (D-014).
@@ -175,7 +256,7 @@ std::expected<void, std::string> ConfineSelf(const Confinement& confinement) {
   if (auto sockets = DenySockets(); !sockets) {
     return sockets;
   }
-  if (::syscall(SYS_landlock_restrict_self, ruleset.get(), 0) != 0) {
+  if (::syscall(SYS_landlock_restrict_self, ruleset->get(), 0) != 0) {
     return std::unexpected("cannot apply the Landlock ruleset: " + Errno(errno));
   }
   return {};

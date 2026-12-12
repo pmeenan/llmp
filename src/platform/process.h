@@ -9,6 +9,8 @@
 #ifndef LLMP_PLATFORM_PROCESS_H_
 #define LLMP_PLATFORM_PROCESS_H_
 
+#include <sys/types.h>
+
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -18,6 +20,41 @@
 #include <string_view>
 
 namespace llmp::platform {
+
+// Claims `pid` so ReapExited() leaves it for its spawner's own waitpid().
+void ClaimPid(pid_t pid);
+
+// Releases a previously claimed `pid` so ReapExited() may reap it (or after
+// the spawner has already reaped it).
+void ReleasePid(pid_t pid);
+
+// RAII owner for a child PID claim. While active, ReapExited() will not reap
+// `pid_`. Releasing (or destroying) drops the claim and calls ReapExited() to
+// reap any other unclaimed exited children.
+class ScopedChildClaim {
+ public:
+  ScopedChildClaim() = default;
+  explicit ScopedChildClaim(pid_t pid);
+  ScopedChildClaim(const ScopedChildClaim&) = delete;
+  ScopedChildClaim& operator=(const ScopedChildClaim&) = delete;
+  ScopedChildClaim(ScopedChildClaim&& other) noexcept;
+  ScopedChildClaim& operator=(ScopedChildClaim&& other) noexcept;
+  ~ScopedChildClaim();
+
+  // Adopts a PID that is already recorded in the claim set (e.g. claimed
+  // atomically under ScopedClaimLock during fork()).
+  static ScopedChildClaim AdoptClaimed(pid_t pid) noexcept;
+
+  void Release();
+  pid_t pid() const { return pid_; }
+  bool active() const { return pid_ > 0; }
+
+ private:
+  struct AlreadyClaimedTag {};
+  ScopedChildClaim(pid_t pid, AlreadyClaimedTag) noexcept : pid_(pid) {}
+
+  pid_t pid_ = -1;
+};
 
 struct CapturedProcess {
   int exit_code = -1;       // the exit status, when it exited

@@ -1727,6 +1727,14 @@ void Server::OnParsed(Connection& c, Parse& parse) {
                     "GET /llmp/v1/ignored-fields counts them)",
                     base::Printable(name)));
   }
+  if (auto refusal = backend_.CheckRegistrationReady(parsed->model)) {
+    if (refusal->retry_after_seconds > 0) {
+      Refuse(c, refusal->error, {std::format("Retry-After: {}", refusal->retry_after_seconds)});
+    } else {
+      Refuse(c, refusal->error);
+    }
+    return;
+  }
   const auto model = std::ranges::find(models_, parsed->model, &ModelInfo::name);
   if (model == models_.end()) {
     Error error = Refusal(404, "The model does not exist or is not configured on this node",

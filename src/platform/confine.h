@@ -46,6 +46,34 @@ struct Confinement {
 // in a single-threaded job process before it touches untrusted input.
 std::expected<void, std::string> ConfineSelf(const Confinement& confinement);
 
+// Pre-built Landlock ruleset prepared before fork(), so a multi-threaded
+// parent can apply confinement in the forked child using only
+// async-signal-safe syscalls (no heap allocations after fork()).
+class PreparedConfinement {
+ public:
+  PreparedConfinement() = default;
+  PreparedConfinement(const PreparedConfinement&) = delete;
+  PreparedConfinement& operator=(const PreparedConfinement&) = delete;
+  PreparedConfinement(PreparedConfinement&& other) noexcept;
+  PreparedConfinement& operator=(PreparedConfinement&& other) noexcept;
+  ~PreparedConfinement();
+
+  // Async-signal-safe: call only in a forked child before execve().
+  // Returns 0 on success, or a positive errno on failure.
+  int ApplyInChild() const noexcept;
+
+ private:
+  friend std::expected<PreparedConfinement, std::string> PrepareConfinement(
+      const Confinement& confinement);
+  PreparedConfinement(int ruleset_fd, bool allow_fd_reopen) noexcept
+      : ruleset_fd_(ruleset_fd), allow_fd_reopen_(allow_fd_reopen) {}
+
+  int ruleset_fd_ = -1;
+  bool allow_fd_reopen_ = false;
+};
+
+std::expected<PreparedConfinement, std::string> PrepareConfinement(const Confinement& confinement);
+
 }  // namespace llmp::platform
 
 #endif  // LLMP_PLATFORM_CONFINE_H_

@@ -26,9 +26,13 @@
 
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+
+#include "platform/confine.h"
+#include "platform/process.h"
 
 namespace llmp::platform {
 
@@ -54,6 +58,24 @@ struct StartedJob {
   std::filesystem::path cgroup;
 };
 
+struct StartJobOptions {
+  // Keep `ManagedJob::pid` claimed in `ManagedJob::claim` so ReapExited()
+  // does not steal its exit status before the caller calls waitpid().
+  bool claim_pid = false;
+  // Redirect child stdout and stderr into a pipe returned via
+  // `ManagedJob::output_fd` (caller owns and closes the descriptor).
+  bool capture_output = false;
+  // Optional Landlock + seccomp confinement applied in the child before execve.
+  std::optional<Confinement> confinement;
+};
+
+struct ManagedJob {
+  pid_t pid = -1;
+  std::filesystem::path cgroup;
+  ScopedChildClaim claim;
+  int output_fd = -1;
+};
+
 // Starts argv[0] (an absolute path) with argv as a job: a new cgroup
 // jobs_root/<id>, and the lock file (created 0600 if missing), locked
 // before the job starts and inherited by it on the descriptor that
@@ -63,6 +85,14 @@ std::expected<StartedJob, std::string> StartJob(const std::filesystem::path& job
                                                 std::string_view id,
                                                 const std::filesystem::path& lock_file,
                                                 std::span<const std::string> argv);
+
+// Starts argv[0] (an absolute path) with argv as a managed job with optional
+// delegated cgroup (`jobs_root`), PID claim (`claim_pid`), output capture
+// (`capture_output`), and Landlock+seccomp confinement (`confinement`).
+std::expected<ManagedJob, std::string> StartManagedJob(
+    const std::optional<std::filesystem::path>& jobs_root, std::string_view id,
+    const std::filesystem::path& lock_file, std::span<const std::string> argv,
+    StartJobOptions options = {});
 
 // Whether any process remains in a job's cgroup (cgroup.events).
 std::expected<bool, std::string> CgroupPopulated(const std::filesystem::path& cgroup);

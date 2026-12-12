@@ -247,6 +247,7 @@ Status Server::ActivateFiles(const Served& m) {
         return Error(
             std::format("model {}: its weights cannot be read: {}", m.name(), opened.error()));
       }
+      lifecycle_.SetResidentChunks(m.name(), true);
     }
   }
   return {};
@@ -257,6 +258,10 @@ void Server::DeactivateIdleModels() {
     if (models_[i].get() != resident_) {
       // Never refused: a file a read still uses closes at a later sync.
       std::ignore = node_.SetActive(static_cast<int>(i), false);
+      // Release any revocable lifecycle detail F reservation for idle models
+      // (M5-10) once weight files are deactivated.
+      lifecycle_.SetResidentChunks(models_[i]->name(), false);
+      (void)lifecycle_.DropIdleDetail(models_[i]->name());
     }
   }
 }

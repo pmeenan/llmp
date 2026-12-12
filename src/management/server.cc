@@ -4,6 +4,7 @@
 #include "management/server.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -149,6 +150,8 @@ std::string_view StatusReason(int status) {
       return "Content Too Large";
     case 415:
       return "Unsupported Media Type";
+    case 503:
+      return "Service Unavailable";
     default:
       return "Internal Server Error";
   }
@@ -344,69 +347,106 @@ ManagementServer::ManagementServer(ManagementServerConfig config, JobManager& jo
 ManagementServer::~ManagementServer() { Stop(); }
 
 std::expected<void, std::string> ManagementServer::Start() {
-  if (!IsLoopbackAddress(config_.bind_address) &&
-      (!config_.bearer_token || config_.bearer_token->empty())) {
-    return std::unexpected(
-        "non-loopback management bind requires bearer token authentication (D-014, D-064)");
+  std::vector<config::ClientEndpoint> endpoints = config_.endpoints;
+  if (endpoints.empty()) {
+    endpoints.push_back(config::ClientEndpoint{
+        .address = config_.bind_address,
+        .ipv6 = config_.bind_address.find(':') != std::string::npos,
+        .port = config_.port,
+    });
   }
 
-  const bool is_v6 = config_.bind_address.find(':') != std::string::npos;
-  const int fd = ::socket(is_v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) {
-    return std::unexpected(std::format("socket() failed: {}", std::strerror(errno)));
-  }
-  int reuse = 1;
-  (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-
-  if (is_v6) {
-    int v6only = 1;
-    (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
-    sockaddr_in6 addr{};
-    addr.sin6_family = AF_INET6;
-    addr.sin6_port = htons(config_.port);
-    if (::inet_pton(AF_INET6, config_.bind_address.c_str(), &addr.sin6_addr) != 1) {
-      ::close(fd);
+  for (const auto& ep : endpoints) {
+    if (!IsLoopbackAddress(ep.address) &&
+        (!config_.bearer_token || config_.bearer_token->empty())) {
       return std::unexpected(
-          std::format("invalid IPv6 bind address '{}'", config_.bind_address));
+          "non-loopback management bind requires bearer token authentication (D-014, D-064)");
     }
-    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+  }
+
+  std::vector<int> opened_fds;
+  std::vector<std::uint16_t> opened_ports;
+  opened_fds.reserve(endpoints.size());
+  opened_ports.reserve(endpoints.size());
+
+  auto cleanup = [&]() {
+    for (int fd : opened_fds) {
+      ::close(fd);
+    }
+    opened_fds.clear();
+    opened_ports.clear();
+  };
+
+  for (const auto& ep : endpoints) {
+    const bool is_v6 = ep.ipv6 || ep.address.find(':') != std::string::npos;
+    const int fd = ::socket(is_v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+      const int err = errno;
+      cleanup();
+      return std::unexpected(std::format("socket() failed: {}", std::strerror(err)));
+    }
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    int reuse = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    std::uint16_t port_out = ep.port;
+    if (is_v6) {
+      int v6only = 1;
+      (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+      sockaddr_in6 addr{};
+      addr.sin6_family = AF_INET6;
+      addr.sin6_port = htons(ep.port);
+      if (::inet_pton(AF_INET6, ep.address.c_str(), &addr.sin6_addr) != 1) {
+        ::close(fd);
+        cleanup();
+        return std::unexpected(std::format("invalid IPv6 bind address '{}'", ep.address));
+      }
+      if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        const int err = errno;
+        ::close(fd);
+        cleanup();
+        return std::unexpected(
+            std::format("bind([{}]:{}) failed: {}", ep.address, ep.port, std::strerror(err)));
+      }
+      socklen_t len = sizeof(addr);
+      if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+        port_out = ntohs(addr.sin6_port);
+      }
+    } else {
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(ep.port);
+      if (::inet_pton(AF_INET, ep.address.c_str(), &addr.sin_addr) != 1) {
+        ::close(fd);
+        cleanup();
+        return std::unexpected(std::format("invalid IPv4 bind address '{}'", ep.address));
+      }
+      if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        const int err = errno;
+        ::close(fd);
+        cleanup();
+        return std::unexpected(
+            std::format("bind({}:{}) failed: {}", ep.address, ep.port, std::strerror(err)));
+      }
+      socklen_t len = sizeof(addr);
+      if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+        port_out = ntohs(addr.sin_port);
+      }
+    }
+
+    if (::listen(fd, 64) != 0) {
       const int err = errno;
       ::close(fd);
-      return std::unexpected(std::format("bind([{}]:{}) failed: {}", config_.bind_address,
-                                         config_.port, std::strerror(err)));
+      cleanup();
+      return std::unexpected(std::format("listen() failed: {}", std::strerror(err)));
     }
-    socklen_t len = sizeof(addr);
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
-      bound_port_ = ntohs(addr.sin6_port);
-    }
-  } else {
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(config_.port);
-    if (::inet_pton(AF_INET, config_.bind_address.c_str(), &addr.sin_addr) != 1) {
-      ::close(fd);
-      return std::unexpected(
-          std::format("invalid IPv4 bind address '{}'", config_.bind_address));
-    }
-    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-      const int err = errno;
-      ::close(fd);
-      return std::unexpected(std::format("bind({}:{}) failed: {}", config_.bind_address,
-                                         config_.port, std::strerror(err)));
-    }
-    socklen_t len = sizeof(addr);
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
-      bound_port_ = ntohs(addr.sin_port);
-    }
+    opened_fds.push_back(fd);
+    opened_ports.push_back(port_out);
   }
 
-  if (::listen(fd, 64) != 0) {
-    const int err = errno;
-    ::close(fd);
-    return std::unexpected(std::format("listen() failed: {}", std::strerror(err)));
-  }
-
-  listen_fd_ = fd;
+  listen_fds_ = std::move(opened_fds);
+  bound_ports_ = std::move(opened_ports);
+  bound_port_ = bound_ports_.empty() ? 0 : bound_ports_.front();
   stop_.store(false);
   accept_thread_ = std::thread([this]() { AcceptLoop(); });
   return {};
@@ -414,27 +454,48 @@ std::expected<void, std::string> ManagementServer::Start() {
 
 void ManagementServer::Stop() {
   stop_.store(true);
-  if (listen_fd_ >= 0) {
-    ::shutdown(listen_fd_, SHUT_RDWR);
-    ::close(listen_fd_);
-    listen_fd_ = -1;
+  // Wake poll()/accept4() without mutating listen_fds_ or closing fds while
+  // accept_thread_ is still reading them.
+  for (int fd : listen_fds_) {
+    if (fd >= 0) {
+      ::shutdown(fd, SHUT_RDWR);
+    }
   }
   if (accept_thread_.joinable()) {
     accept_thread_.join();
   }
+  for (int fd : listen_fds_) {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+  listen_fds_.clear();
 }
 
 void ManagementServer::AcceptLoop() {
+  std::vector<struct pollfd> pfds;
   while (!stop_.load()) {
-    struct pollfd pfd {.fd = listen_fd_, .events = POLLIN, .revents = 0};
-    const int pr = ::poll(&pfd, 1, 100);
+    pfds.clear();
+    pfds.reserve(listen_fds_.size());
+    for (int fd : listen_fds_) {
+      if (fd >= 0) {
+        pfds.push_back(pollfd{.fd = fd, .events = POLLIN, .revents = 0});
+      }
+    }
+    if (pfds.empty()) break;
+    const int pr = ::poll(pfds.data(), pfds.size(), 100);
     if (pr <= 0) continue;
-    const int cfd = ::accept(listen_fd_, nullptr, nullptr);
-    if (cfd < 0) continue;
-    timeval snd_tv{.tv_sec = 5, .tv_usec = 0};
-    (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
-    HandleConnection(cfd);
-    ::close(cfd);
+    for (const auto& pfd : pfds) {
+      if (stop_.load()) break;
+      if (!(pfd.revents & POLLIN)) continue;
+      const int cfd = ::accept(pfd.fd, nullptr, nullptr);
+      if (cfd < 0) continue;
+      (void)::fcntl(cfd, F_SETFD, FD_CLOEXEC);
+      timeval snd_tv{.tv_sec = 5, .tv_usec = 0};
+      (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+      HandleConnection(cfd);
+      ::close(cfd);
+    }
   }
 }
 
@@ -465,6 +526,11 @@ bool ManagementServer::CheckHostAllowed(std::string_view host_header) const {
   }
   for (const std::string& allowed : config_.allowed_hosts) {
     const std::string low = LowerAscii(allowed);
+    if (host == low || host == "[" + low + "]") return true;
+  }
+  for (const auto& ep : config_.endpoints) {
+    if (ep.address == "0.0.0.0" || ep.address == "::") continue;
+    const std::string low = LowerAscii(ep.address);
     if (host == low || host == "[" + low + "]") return true;
   }
   return false;
@@ -573,10 +639,18 @@ void ManagementServer::HandleConnection(int client_fd) {
         ++active_jobs;
       }
     }
+    const ManagementHealth health =
+        config_.health_provider ? config_.health_provider() : ManagementHealth{};
+    const int status_code = health.healthy ? 200 : 503;
+    const std::string_view status_str = health.healthy ? "ok" : "degraded";
     const std::string body = std::format(
-        "{{\"api_version\":\"v1\",\"jobs_active\":{},\"models_installed\":{},\"status\":\"ok\"}}\n",
-        active_jobs, installed_count);
-    SendResponse(client_fd, 200, body);
+        "{{\"api_version\":\"v1\",\"healthy\":{},\"jobs_active\":{},\"models_failed\":{},"
+        "\"models_installed\":{},\"models_pending\":{},\"models_registered\":{},"
+        "\"models_served\":{},\"phase\":{},\"status\":{}}}\n",
+        health.healthy ? "true" : "false", active_jobs, health.models_failed, installed_count,
+        health.models_pending, health.models_registered, health.models_served,
+        JsonEscape(health.phase), JsonEscape(status_str));
+    SendResponse(client_fd, status_code, body);
     return;
   }
 

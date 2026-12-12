@@ -247,6 +247,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   api::CooperativeBackend::Retirement Retire(api::CooperativeBackend::Work& work) override;
 
   std::vector<api::ModelInfo> Models() const override;
+  std::optional<RegistrationRefusal> CheckRegistrationReady(std::string_view model) const override;
 
   std::expected<api::Completion, api::Error> Complete(const api::ChatRequest& request,
                                                       api::Exchange& exchange) override;

@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -33,6 +34,8 @@
 #include "install/token.h"
 #include "management/jobs.h"
 #include "management/server.h"
+#include "platform/job.h"
+#include "platform/process.h"
 
 namespace {
 
@@ -557,10 +560,12 @@ TEST(ManagementServerTest, BrowserGuardsRoutesAndCliWrappers) {
   llmp::management::ManagementServer server(
       {.bind_address = "127.0.0.1",
        .port = 0,
+       .endpoints = {},
        .installed_dir = installed_dir,
        .bearer_token = std::nullopt,
        .allowed_hosts = {},
-       .quiescence_timeout = std::chrono::seconds(1)},
+       .quiescence_timeout = std::chrono::seconds(1),
+       .health_provider = {}},
       jobs, leases);
   ASSERT_TRUE(server.Start().has_value());
   const std::uint16_t port = server.port();
@@ -850,6 +855,274 @@ TEST(HfInstallTest, DownloadResumeMismatchTokenAndSpaceCheck) {
     auto res = client.DownloadFile(rev, lfs_no_sha, tmp.path / "p.part", tmp.path / "p.final");
     ASSERT_FALSE(res.has_value());
     EXPECT_NE(res.error().find("SHA-256"), std::string::npos);
+  }
+}
+
+TEST(ManagementInstallTest, CliResolutionAndPublishedIdParsing) {
+  TempDir tmp("cli-resolve");
+  const fs::path fake_cli = tmp.path / "fake-llmp";
+  WriteFile(fake_cli, "#!/bin/sh\necho ok\n");
+  ASSERT_EQ(::chmod(fake_cli.c_str(), 0755), 0);
+
+  // Scoped env helper for LLMP_CLI_PROGRAM.
+  struct EnvGuard {
+    std::optional<std::string> prev;
+    explicit EnvGuard(const char* val) {
+      if (const char* old = std::getenv("LLMP_CLI_PROGRAM")) prev = old;
+      if (val) {
+        ::setenv("LLMP_CLI_PROGRAM", val, 1);
+      } else {
+        ::unsetenv("LLMP_CLI_PROGRAM");
+      }
+    }
+    ~EnvGuard() {
+      if (prev) {
+        ::setenv("LLMP_CLI_PROGRAM", prev->c_str(), 1);
+      } else {
+        ::unsetenv("LLMP_CLI_PROGRAM");
+      }
+    }
+  };
+
+  {
+    EnvGuard g(fake_cli.c_str());
+    auto resolved = llmp::management::ResolveCliExecutable();
+    ASSERT_TRUE(resolved.has_value()) << resolved.error();
+    EXPECT_EQ(*resolved, fs::weakly_canonical(fake_cli));
+  }
+  {
+    const fs::path missing = tmp.path / "does-not-exist";
+    EnvGuard g(missing.c_str());
+    auto resolved = llmp::management::ResolveCliExecutable();
+    EXPECT_FALSE(resolved.has_value());
+  }
+  {
+    // Auto-discovery must never return llmp-runtime.
+    EnvGuard g(nullptr);
+    auto resolved = llmp::management::ResolveCliExecutable();
+    if (resolved) {
+      EXPECT_NE(resolved->filename().string(), "llmp-runtime");
+    }
+  }
+
+  // Parse `published <64-hex>` and `verified <64-hex>`.
+  const std::string art_a(64, 'a');
+  const std::string art_b(64, 'b');
+  EXPECT_EQ(llmp::management::ParsePublishedArtifactId(
+                std::format("llmp import: warning\npublished {}\n", art_a)),
+            art_a);
+  EXPECT_EQ(llmp::management::ParsePublishedArtifactId(std::format("verified {}\r\n", art_b)),
+            art_b);
+  EXPECT_EQ(llmp::management::ParsePublishedArtifactId("published not-64-hex\n"), std::nullopt);
+  EXPECT_EQ(llmp::management::ParsePublishedArtifactId("no match here\n"), std::nullopt);
+}
+
+TEST(ManagementInstallTest, ScopedChildClaimPreventsReapExitedStealing) {
+  // Spawn a child that exits immediately with status 42. Claim it before
+  // ReapExited() runs so waitpid() does not fail with ECHILD.
+  std::array<int, 2> gate{-1, -1};
+  ASSERT_EQ(::pipe(gate.data()), 0);
+  const pid_t pid = ::fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    ::close(gate[1]);
+    char b = 0;
+    (void)::read(gate[0], &b, 1);
+    ::close(gate[0]);
+    ::_exit(42);
+  }
+  ::close(gate[0]);
+  llmp::platform::ScopedChildClaim claim(pid);
+  ASSERT_TRUE(claim.active());
+  // Unblock child so it exits and becomes a zombie.
+  const char go = 'x';
+  ASSERT_EQ(::write(gate[1], &go, 1), 1);
+  ::close(gate[1]);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  // ReapExited() must NOT steal the claimed child.
+  EXPECT_EQ(llmp::platform::ReapExited(), 0);
+  EXPECT_EQ(llmp::platform::ReapExited(), 0);
+
+  // Our own waitpid() must still observe exit status 42.
+  int wstatus = 0;
+  const pid_t wr = ::waitpid(pid, &wstatus, 0);
+  EXPECT_EQ(wr, pid);
+  ASSERT_TRUE(WIFEXITED(wstatus));
+  EXPECT_EQ(WEXITSTATUS(wstatus), 42);
+  claim.Release();
+  EXPECT_FALSE(claim.active());
+}
+
+TEST(ManagementInstallTest, NonCgroupConfinedImportFallbackCapturesPublishedId) {
+  TempDir tmp("non-cgroup-import");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path checkpoints_dir = tmp.path / "checkpoints";
+  fs::create_directories(state_dir);
+  fs::create_directories(installed_dir);
+  fs::create_directories(checkpoints_dir);
+
+  const fs::path src = checkpoints_dir / "model.gguf";
+  WriteFile(src, "fake-gguf");
+
+  const std::string expected_id(64, 'c');
+  const fs::path helper = tmp.path / "mock-llmp";
+  WriteFile(helper, std::format("#!/bin/sh\necho \"published {}\"\nexit 0\n", expected_id));
+  ASSERT_EQ(::chmod(helper.c_str(), 0755), 0);
+
+  std::optional<std::string> prev_env;
+  if (const char* old = std::getenv("LLMP_CLI_PROGRAM")) prev_env = old;
+  ::setenv("LLMP_CLI_PROGRAM", helper.c_str(), 1);
+  struct RestoreEnv {
+    std::optional<std::string> prev;
+    ~RestoreEnv() {
+      if (prev) {
+        ::setenv("LLMP_CLI_PROGRAM", prev->c_str(), 1);
+      } else {
+        ::unsetenv("LLMP_CLI_PROGRAM");
+      }
+    }
+  } restore{prev_env};
+
+  llmp::management::JobRunnerConfig cfg;
+  cfg.state_dir = state_dir;
+  cfg.installed_dir = installed_dir;
+  cfg.checkpoints_dir = checkpoints_dir;
+  cfg.jobs_cgroup_root = std::nullopt;  // non-systemd run -> Landlock+seccomp fallback
+
+  llmp::management::JobManager mgr(cfg);  // default executor (nullptr)
+  auto submitted = mgr.SubmitImportJob(src);
+  ASSERT_TRUE(submitted.has_value()) << submitted.error();
+  mgr.WaitAll();
+
+  auto done = mgr.GetJob(submitted->id);
+  ASSERT_TRUE(done.has_value());
+  EXPECT_EQ(done->status, llmp::management::JobStatus::kSucceeded) << done->error;
+  EXPECT_EQ(done->result_artifact_id, expected_id);
+}
+
+TEST(ManagementInstallTest, LiveHealthCallbackAndMultiBindEndpoints) {
+  TempDir tmp("live-health");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  fs::create_directories(state_dir);
+  fs::create_directories(installed_dir);
+
+  llmp::management::JobRunnerConfig jcfg;
+  jcfg.state_dir = state_dir;
+  jcfg.installed_dir = installed_dir;
+  jcfg.checkpoints_dir = tmp.path / "checkpoints";
+  llmp::management::JobManager mgr(jcfg);
+  llmp::management::ArtifactLeaseTracker leases;
+
+  std::atomic<bool> is_healthy{true};
+  llmp::management::ManagementServerConfig scfg;
+  scfg.endpoints = {
+      {.address = "127.0.0.1", .ipv6 = false, .port = 0},
+      {.address = "127.0.0.1", .ipv6 = false, .port = 0},
+  };
+  scfg.installed_dir = installed_dir;
+  scfg.health_provider = [&]() {
+    if (is_healthy.load()) {
+      return llmp::management::ManagementHealth{
+          .healthy = true,
+          .phase = "idle",
+          .models_served = 3,
+          .models_registered = 4,
+          .models_pending = 0,
+          .models_failed = 0,
+      };
+    }
+    return llmp::management::ManagementHealth{
+        .healthy = false,
+        .phase = "prefill",
+        .models_served = 3,
+        .models_registered = 2,
+        .models_pending = 2,
+        .models_failed = 1,
+    };
+  };
+
+  llmp::management::ManagementServer server(std::move(scfg), mgr, leases);
+  ASSERT_TRUE(server.Start().has_value());
+  ASSERT_EQ(server.ports().size(), 2U);
+  const std::uint16_t p1 = server.ports()[0];
+  const std::uint16_t p2 = server.ports()[1];
+  EXPECT_NE(p1, p2);
+
+  // Healthy state on first listener -> 200 OK with live metrics.
+  {
+    const std::string resp = RawHttpExchange(
+        p1, std::format("GET /llmp/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", p1));
+    EXPECT_EQ(ParseStatusCode(resp), 200);
+    EXPECT_NE(resp.find("\"healthy\":true"), std::string::npos);
+    EXPECT_NE(resp.find("\"status\":\"ok\""), std::string::npos);
+    EXPECT_NE(resp.find("\"models_served\":3"), std::string::npos);
+    EXPECT_NE(resp.find("\"models_registered\":4"), std::string::npos);
+  }
+
+  // Degraded state on second listener -> 503 Service Unavailable with degraded JSON.
+  is_healthy.store(false);
+  {
+    const std::string resp = RawHttpExchange(
+        p2, std::format("GET /llmp/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", p2));
+    EXPECT_EQ(ParseStatusCode(resp), 503);
+    EXPECT_NE(resp.find("\"healthy\":false"), std::string::npos);
+    EXPECT_NE(resp.find("\"status\":\"degraded\""), std::string::npos);
+    EXPECT_NE(resp.find("\"phase\":\"prefill\""), std::string::npos);
+    EXPECT_NE(resp.find("\"models_pending\":2"), std::string::npos);
+    EXPECT_NE(resp.find("\"models_failed\":1"), std::string::npos);
+  }
+
+  server.Stop();
+}
+
+TEST(ManagementInstallTest, ConfiguredArtifactLeasesBlockRemoval) {
+  TempDir tmp("configured-leases");
+  const fs::path installed_dir = tmp.path / "installed";
+  const std::string target_id(64, '1');
+  const std::string drafter_id(64, '2');
+  const std::string encoder_id(64, '3');
+  const std::string comp_id(64, '4');
+
+  for (const auto& id : {target_id, drafter_id, encoder_id, comp_id}) {
+    WriteFile(installed_dir / id / "manifest.json", std::format("{{\"id\":\"{}\"}}", id));
+  }
+
+  llmp::config::ModelEntry m1;
+  m1.name = "chat-model";
+  m1.artifact = target_id;
+  m1.drafter = drafter_id;
+  m1.encoders = {encoder_id};
+
+  llmp::config::ModelEntry m2;
+  m2.name = "image-model";
+  m2.composition = comp_id;
+
+  std::vector<llmp::config::ModelEntry> models = {m1, m2};
+  llmp::management::ArtifactLeaseTracker leases;
+  auto held = llmp::management::AcquireConfiguredArtifactLeases(models, leases);
+  ASSERT_TRUE(held.has_value()) << held.error();
+  EXPECT_EQ(held->size(), 4U);
+
+  for (const auto& id : {target_id, drafter_id, encoder_id, comp_id}) {
+    EXPECT_EQ(leases.ActiveLeases(id), 1U);
+    auto removed = llmp::management::RemoveArtifactQuiesced(installed_dir, id, leases,
+                                                            std::chrono::milliseconds(50));
+    EXPECT_FALSE(removed.has_value());
+    EXPECT_NE(removed.error().find("quiescence"), std::string::npos);
+    EXPECT_TRUE(fs::is_directory(installed_dir / id));
+  }
+
+  // Releasing leases unblocks removal.
+  held->clear();
+  for (const auto& id : {target_id, drafter_id, encoder_id, comp_id}) {
+    EXPECT_EQ(leases.ActiveLeases(id), 0U);
+    auto removed = llmp::management::RemoveArtifactQuiesced(installed_dir, id, leases,
+                                                            std::chrono::milliseconds(50));
+    EXPECT_TRUE(removed.has_value()) << removed.error();
+    EXPECT_FALSE(fs::exists(installed_dir / id));
   }
 }
 

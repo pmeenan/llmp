@@ -634,10 +634,35 @@ Status Server::Start(bool snapshot) {
   }
   lifecycle_env_ = CurrentModelIndexEnvironment("default");
   std::vector<ModelLifecycleRegistry::ArtifactTarget> lifecycle_targets;
+  std::set<std::string> seen_lifecycle_ids;
   for (const config::ModelEntry& entry : config_.models) {
     if (entry.artifact) {
-      lifecycle_targets.push_back(
-          ModelLifecycleRegistry::ArtifactTarget{.alias = entry.name, .artifact_id = *entry.artifact});
+      lifecycle_targets.push_back(ModelLifecycleRegistry::ArtifactTarget{
+          .alias = entry.name, .artifact_id = *entry.artifact});
+      seen_lifecycle_ids.insert(*entry.artifact);
+    }
+  }
+  // Discover additional installed artifacts not eagerly configured so their
+  // compact index entries warm-load from cache or register in the background
+  // post-readiness (M5-10).
+  {
+    std::error_code ec;
+    if (std::filesystem::is_directory(roles_.installed, ec) && !ec) {
+      for (const auto& dir_entry : std::filesystem::directory_iterator(roles_.installed, ec)) {
+        if (ec) break;
+        if (!dir_entry.is_directory(ec) || ec) continue;
+        const std::string id = dir_entry.path().filename().string();
+        if (id.size() != 64 || seen_lifecycle_ids.contains(id)) continue;
+        const bool is_hex = std::ranges::all_of(
+            id, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+        if (!is_hex) continue;
+        if (!std::filesystem::is_regular_file(dir_entry.path() / "manifest.json", ec) || ec) {
+          continue;
+        }
+        lifecycle_targets.push_back(
+            ModelLifecycleRegistry::ArtifactTarget{.alias = id, .artifact_id = id});
+        seen_lifecycle_ids.insert(id);
+      }
     }
   }
   if (!lifecycle_targets.empty()) {
@@ -666,7 +691,8 @@ Status Server::Start(bool snapshot) {
     if (!facts) {
       return Error(std::format("model {}: {}", entry.name, facts.error()));
     }
-    if (entry.artifact && opened->target) {
+    if (entry.artifact && opened->target &&
+        lifecycle_.StateOf(entry.name) != ModelRegistrationState::kRegistered) {
       ModelIndexFingerprint fp;
       if (const auto shallow = lifecycle_.ShallowOf(entry.name); shallow) {
         fp = shallow->fingerprint;
@@ -722,6 +748,22 @@ Status Server::Start(bool snapshot) {
     if (auto saved = lifecycle_.SaveCache(); !saved) {
       Log(std::format("model lifecycle: warning: could not save model index cache: {}",
                       saved.error()));
+    }
+    if (const std::size_t pending = lifecycle_.PendingCount(); pending > 0) {
+      Log(std::format(
+          "model lifecycle: starting post-readiness background registration for {} uncached "
+          "artifact(s)",
+          pending));
+      lifecycle_.StartBackgroundRegistration(
+          [](const std::string& /*alias*/, const std::filesystem::path& artifact_path,
+             const ShallowArtifactSummary& shallow,
+             const ModelIndexEnvironment& env) -> std::expected<ModelIndexEntry, std::string> {
+            auto opened = artifact::Artifact::Open(artifact_path);
+            if (!opened) {
+              return std::unexpected(opened.error().ToString());
+            }
+            return BuildModelIndexEntry(*opened, env, shallow.fingerprint);
+          });
     }
   }
   if (!prepaid) {

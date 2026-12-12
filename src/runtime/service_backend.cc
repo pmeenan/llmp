@@ -114,6 +114,14 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
   return models;
 }
 
+std::optional<RegistrationRefusal> NodeBackend::CheckRegistrationReady(
+    std::string_view model) const {
+  if (server_.lifecycle().Contains(model)) {
+    return server_.CheckRegistrationReady(model);
+  }
+  return std::nullopt;
+}
+
 namespace {
 class DummyExchange final : public api::Exchange {
  public:

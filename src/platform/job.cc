@@ -91,44 +91,57 @@ std::expected<void, std::string> BecomeSubreaper() {
   return {};
 }
 
-std::expected<StartedJob, std::string> StartJob(const fs::path& jobs_root, std::string_view id,
-                                                const fs::path& lock_file,
-                                                std::span<const std::string> argv) {
+std::expected<ManagedJob, std::string> StartManagedJob(const std::optional<fs::path>& jobs_root,
+                                                       std::string_view id,
+                                                       const fs::path& lock_file,
+                                                       std::span<const std::string> argv,
+                                                       StartJobOptions options) {
   if (argv.empty() || !fs::path(argv.front()).is_absolute()) {
     return std::unexpected("a job needs an absolute program path");
   }
   if (id.empty() || id.contains('/') || id.starts_with('.')) {
     return std::unexpected(std::format("'{}' is not a job id", id));
   }
-  const fs::path cgroup = jobs_root / id;
-  if (::mkdir(cgroup.c_str(), 0755) != 0) {
-    return std::unexpected(
-        std::format("cannot create the job's cgroup {}: {}", cgroup.string(), Errno(errno)));
+  fs::path cgroup;
+  if (jobs_root) {
+    cgroup = *jobs_root / id;
+    if (::mkdir(cgroup.c_str(), 0755) != 0) {
+      return std::unexpected(
+          std::format("cannot create the job's cgroup {}: {}", cgroup.string(), Errno(errno)));
+    }
   }
+  auto cleanup_cgroup = [&]() {
+    if (!cgroup.empty()) {
+      (void)::rmdir(cgroup.c_str());
+    }
+  };
   // Close-on-exec until the job's own child clears it, so no other job
   // started meanwhile, by any thread, inherits this lock.
   const int lock = ::open(lock_file.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (lock < 0) {
-    (void)::rmdir(cgroup.c_str());
+    cleanup_cgroup();
     return std::unexpected(
         std::format("cannot open the job lock {}: {}", lock_file.string(), Errno(errno)));
   }
   if (::flock(lock, LOCK_EX | LOCK_NB) != 0) {
     const int error = errno;
     (void)::close(lock);
-    (void)::rmdir(cgroup.c_str());
+    cleanup_cgroup();
     return std::unexpected(
         error == EWOULDBLOCK
             ? std::format("the job lock {} is held: that job has not ended", lock_file.string())
             : std::format("cannot lock {}: {}", lock_file.string(), Errno(error)));
   }
-  const int procs = ::open((cgroup / "cgroup.procs").c_str(), O_WRONLY | O_CLOEXEC);
-  if (procs < 0) {
-    const int error = errno;
-    (void)::close(lock);
-    (void)::rmdir(cgroup.c_str());
-    return std::unexpected(
-        std::format("cannot open {}/cgroup.procs: {}", cgroup.string(), Errno(error)));
+  int procs = -1;
+  if (!cgroup.empty()) {
+    procs = ::open((cgroup / "cgroup.procs").c_str(), O_WRONLY | O_CLOEXEC);
+    if (procs < 0) {
+      const int error = errno;
+      (void)::close(lock);
+      cleanup_cgroup();
+      return std::unexpected(
+          std::format("cannot open {}/cgroup.procs: {}", cgroup.string(), Errno(error)));
+    }
   }
   // Everything the child needs, prepared before fork().
   std::vector<std::string> args(argv.begin(), argv.end());
@@ -152,16 +165,38 @@ std::expected<StartedJob, std::string> StartJob(const fs::path& jobs_root, std::
   }
   env_c.push_back(nullptr);
 
+  std::optional<PreparedConfinement> prepared_confinement;
+  if (options.confinement) {
+    auto prepared = PrepareConfinement(*options.confinement);
+    if (!prepared) {
+      if (procs >= 0) (void)::close(procs);
+      (void)::close(lock);
+      cleanup_cgroup();
+      return std::unexpected(
+          std::format("the job could not confine {}: {}", args.front(), prepared.error()));
+    }
+    prepared_confinement = std::move(*prepared);
+  }
   // The child reports a failure on this pipe; its end closes on exec, so
-  // end of file means the job runs its program inside its cgroup, and
-  // StartJob returns only then: a kill right after cannot miss it.
+  // end of file means the job runs its program inside its cgroup/confinement,
+  // and StartJob returns only then: a kill right after cannot miss it.
   std::array<int, 2> report{-1, -1};
   if (::pipe2(report.data(), O_CLOEXEC) != 0) {
     const int error = errno;
-    (void)::close(procs);
+    if (procs >= 0) (void)::close(procs);
     (void)::close(lock);
-    (void)::rmdir(cgroup.c_str());
+    cleanup_cgroup();
     return std::unexpected("cannot start the job: " + Errno(error));
+  }
+  std::array<int, 2> output_pipe{-1, -1};
+  if (options.capture_output && ::pipe2(output_pipe.data(), O_CLOEXEC) != 0) {
+    const int error = errno;
+    (void)::close(report[0]);
+    (void)::close(report[1]);
+    if (procs >= 0) (void)::close(procs);
+    (void)::close(lock);
+    cleanup_cgroup();
+    return std::unexpected("cannot create job output pipe: " + Errno(error));
   }
   pid_t pid = -1;
   int fork_error = 0;
@@ -169,25 +204,45 @@ std::expected<StartedJob, std::string> StartJob(const fs::path& jobs_root, std::
     reaper_detail::ScopedClaimLock claim_lock;
     pid = ::fork();
     if (pid == 0) {
-      // In the child, async-signal-safe calls only: the default signal
-      // mask and SIGPIPE (the runtime blocks its stop signals and ignores
-      // SIGPIPE, which exec would pass on), into the job's cgroup, keep the
-      // lock across exec, exec. The child never touches claim_lock.
+      // In the child: the default signal mask and SIGPIPE (the runtime blocks
+      // its stop signals and ignores SIGPIPE, which exec would pass on),
+      // redirect output if requested, into the job's cgroup (if any), keep the
+      // lock across exec, apply confinement (if any), exec. The child never
+      // touches claim_lock.
       sigset_t none;
       (void)::sigemptyset(&none);
       // The forked child has one thread.
       (void)::sigprocmask(SIG_SETMASK, &none, nullptr);  // NOLINT(concurrency-mt-unsafe)
       (void)::signal(SIGPIPE, SIG_DFL);
       char stage = 'e';
-      if (::write(procs, "0\n", 2) != 2) {
+      int child_error = 0;
+      if (output_pipe[1] >= 0) {
+        if ((output_pipe[1] == STDOUT_FILENO ? ::fcntl(STDOUT_FILENO, F_SETFD, 0) < 0
+                                             : ::dup2(output_pipe[1], STDOUT_FILENO) < 0) ||
+            (output_pipe[1] == STDERR_FILENO ? ::fcntl(STDERR_FILENO, F_SETFD, 0) < 0
+                                             : ::dup2(output_pipe[1], STDERR_FILENO) < 0)) {
+          stage = 'o';
+          child_error = errno;
+        }
+      }
+      if (stage == 'e' && procs >= 0 && ::write(procs, "0\n", 2) != 2) {
         stage = 'c';
-      } else if (::fcntl(lock, F_SETFD, 0) != 0) {
+        child_error = errno;
+      }
+      if (stage == 'e' && ::fcntl(lock, F_SETFD, 0) != 0) {
         stage = 'l';
+        child_error = errno;
+      }
+      if (stage == 'e' && prepared_confinement) {
+        if (const int err = prepared_confinement->ApplyInChild(); err != 0) {
+          stage = 's';
+          child_error = err;
+        }
       }
       if (stage == 'e') {
         ::execve(args_c.front(), args_c.data(), env_c.data());
+        child_error = errno;
       }
-      const int child_error = errno;
       const std::array<char, 1 + sizeof child_error> message = [&] {
         std::array<char, 1 + sizeof child_error> m{stage};
         std::memcpy(m.data() + 1, &child_error, sizeof child_error);
@@ -202,11 +257,14 @@ std::expected<StartedJob, std::string> StartJob(const fs::path& jobs_root, std::
     }
   }
   (void)::close(report[1]);
-  (void)::close(procs);
+  if (output_pipe[1] >= 0) (void)::close(output_pipe[1]);
+  prepared_confinement.reset();
+  if (procs >= 0) (void)::close(procs);
   (void)::close(lock);  // the job holds it now
   if (pid < 0) {
     (void)::close(report[0]);
-    (void)::rmdir(cgroup.c_str());
+    if (output_pipe[0] >= 0) (void)::close(output_pipe[0]);
+    cleanup_cgroup();
     return std::unexpected("cannot start the job: " + Errno(fork_error));
   }
   std::array<char, 1 + sizeof(int)> message{};
@@ -218,13 +276,14 @@ std::expected<StartedJob, std::string> StartJob(const fs::path& jobs_root, std::
   (void)::close(report[0]);
   if (got < 0) {
     // Whether the job runs is unknown: end it rather than hand back a job
-    // that may not be in its cgroup.
+    // that may not be in its cgroup/confinement.
     (void)::kill(pid, SIGKILL);
     int status = 0;
     while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     reaper_detail::ReleaseClaim(pid);
     (void)ReapExited();
-    (void)::rmdir(cgroup.c_str());
+    if (output_pipe[0] >= 0) (void)::close(output_pipe[0]);
+    cleanup_cgroup();
     return std::unexpected("cannot learn whether the job started: " + Errno(read_error));
   }
   if (got > 0) {
@@ -234,20 +293,42 @@ std::expected<StartedJob, std::string> StartJob(const fs::path& jobs_root, std::
     while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     reaper_detail::ReleaseClaim(pid);
     (void)ReapExited();
-    (void)::rmdir(cgroup.c_str());
+    if (output_pipe[0] >= 0) (void)::close(output_pipe[0]);
+    cleanup_cgroup();
     const char* what = "run";
     if (message[0] == 'c') {
       what = "join its cgroup";
     } else if (message[0] == 'l') {
       what = "keep its lock";
+    } else if (message[0] == 's') {
+      what = "confine";
+    } else if (message[0] == 'o') {
+      what = "redirect output for";
     }
     return std::unexpected(
         std::format("the job could not {} {}: {}", what, args.front(), Errno(child_error)));
   }
+  if (options.claim_pid) {
+    return ManagedJob{.pid = pid,
+                      .cgroup = std::move(cgroup),
+                      .claim = ScopedChildClaim::AdoptClaimed(pid),
+                      .output_fd = output_pipe[0]};
+  }
   // The child has exec'd inside its cgroup: transfer reaping to ReapExited().
   reaper_detail::ReleaseClaim(pid);
   (void)ReapExited();
-  return StartedJob{.pid = pid, .cgroup = cgroup};
+  return ManagedJob{
+      .pid = pid, .cgroup = std::move(cgroup), .claim = {}, .output_fd = output_pipe[0]};
+}
+
+std::expected<StartedJob, std::string> StartJob(const fs::path& jobs_root, std::string_view id,
+                                                const fs::path& lock_file,
+                                                std::span<const std::string> argv) {
+  auto managed = StartManagedJob(jobs_root, id, lock_file, argv, {});
+  if (!managed) {
+    return std::unexpected(std::move(managed.error()));
+  }
+  return StartedJob{.pid = managed->pid, .cgroup = std::move(managed->cgroup)};
 }
 
 std::expected<bool, std::string> CgroupPopulated(const fs::path& cgroup) {

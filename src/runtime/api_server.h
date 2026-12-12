@@ -134,6 +134,7 @@
 #include "runtime/hang_ladder.h"
 #include "runtime/http.h"
 #include "runtime/intake_limits.h"
+#include "runtime/model_index_cache.h"
 #include "runtime/watchdog.h"
 #include "tls/context.h"
 
@@ -363,6 +364,13 @@ class Backend {
 
   // The models, once, when the server is made.
   virtual std::vector<ModelInfo> Models() const = 0;
+  // Optional model lifecycle readiness check (M5-10): returns a structured
+  // refusal (e.g. 503 + Retry-After for kPendingRegistration) if `model` is
+  // tracked by the lifecycle registry and not yet ready; nullopt otherwise.
+  virtual std::optional<RegistrationRefusal> CheckRegistrationReady(std::string_view model) const {
+    (void)model;
+    return std::nullopt;
+  }
   // Runs one request on Run's thread: an Error before Admit refuses it (a
   // 4xx, or a 5xx); after Admit, an Error is a failure mid-response.
   virtual std::expected<Completion, Error> Complete(const ChatRequest& request,

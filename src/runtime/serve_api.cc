@@ -32,6 +32,8 @@
 #include "base/work_pulse.h"
 #include "chat/chat.h"
 #include "config/node_config.h"
+#include "management/jobs.h"
+#include "management/server.h"
 #include "platform/event_loop.h"
 #include "platform/host_probe.h"
 #include "platform/interfaces.h"
@@ -139,6 +141,68 @@ std::string HostNames(const api::HostGuard& hosts) {
     names += (names.empty() ? "" : ", ") + name;
   }
   return names.empty() ? "(none)" : names;
+}
+
+std::expected<api::Listening, std::string> ResolveManagementBind(
+    const config::ManagementConfig& mgmt, std::FILE* log) {
+  auto addresses = platform::ReadInterfaceAddresses();
+  if (!addresses) {
+    return std::unexpected("the management route cannot read the node's addresses: " +
+                           addresses.error());
+  }
+  config::ClientConfig synthetic;
+  synthetic.bind = mgmt.bind;
+  synthetic.port = mgmt.port;
+  const auto by = std::chrono::steady_clock::now() + kLookupBudget;
+  const api::ReverseLookup reverse =
+      [by](const platform::InterfaceAddress& a) -> std::optional<std::string> {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        by - std::chrono::steady_clock::now());
+    if (left.count() <= 0) {
+      return std::nullopt;
+    }
+    return platform::ReverseName(a, left);
+  };
+  api::Listening listening =
+      api::ResolveListening(synthetic, *addresses, platform::HostName(), reverse);
+  for (const std::string& note : listening.notes) {
+    Say(log, "management: " + note);
+  }
+  if (listening.endpoints.empty()) {
+    return std::unexpected("[management] bind resolves to no address to listen on");
+  }
+  return listening;
+}
+
+std::expected<std::string, std::string> ReadManagementAuthToken(
+    const std::filesystem::path& path) {
+  std::ifstream tf(path);
+  if (!tf) {
+    return std::unexpected(
+        std::format("could not open [management] auth_token_file {}", path.string()));
+  }
+  std::string line;
+  while (std::getline(tf, line)) {
+    while (!line.empty() &&
+           (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+      line.pop_back();
+    }
+    std::size_t start = 0;
+    while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) {
+      ++start;
+    }
+    const std::string_view trimmed = std::string_view(line).substr(start);
+    if (!trimmed.empty() && trimmed.front() != '#') {
+      if (trimmed.size() > config::kMaxApiKeyBytes || base::Printable(trimmed) != trimmed) {
+        return std::unexpected(
+            std::format("[management] auth_token_file {} contains an invalid token",
+                        path.string()));
+      }
+      return std::string(trimmed);
+    }
+  }
+  return std::unexpected(
+      std::format("[management] auth_token_file {} contains no bearer token", path.string()));
 }
 
 }  // namespace
@@ -255,6 +319,10 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
     ladder.set_operations([&server] { return server.node().oldest_io(); });
     std::optional<NodeBackend> backend;
     std::optional<api::Server> http;
+    std::optional<management::ArtifactLeaseTracker> mgmt_leases;
+    std::vector<management::ArtifactLeaseTracker::Lease> active_artifact_leases;
+    std::optional<management::JobManager> mgmt_jobs;
+    std::optional<management::ManagementServer> mgmt_server;
     if (started) {
       // The limits that follow memory (D-102), or what [client] sets: the
       // request memory the start reserved beside the guard's margin, a
@@ -451,6 +519,99 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
           }
         }
       }
+      if (started && !config.management.bind.empty()) {
+        mgmt_leases.emplace();
+        if (auto leases = management::AcquireConfiguredArtifactLeases(config.models, *mgmt_leases);
+            !leases) {
+          started = std::unexpected(
+              std::format("management artifact lease setup failed: {}", leases.error()));
+        } else {
+          active_artifact_leases = std::move(*leases);
+        }
+      }
+      if (started && !config.management.bind.empty()) {
+        management::JobRunnerConfig job_cfg;
+        job_cfg.state_dir = roles.state;
+        job_cfg.installed_dir = roles.installed;
+        job_cfg.checkpoints_dir = config.storage.checkpoints;
+        job_cfg.long_term_dir = config.storage.long_term;
+        if (auto cg = platform::JobsCgroupRoot(); cg) {
+          job_cfg.jobs_cgroup_root = *cg;
+        }
+        mgmt_jobs.emplace(std::move(job_cfg));
+        if (auto recovered = mgmt_jobs->RecoverOnStartup(); !recovered) {
+          started = std::unexpected(
+              std::format("management job recovery failed: {}", recovered.error()));
+        } else if (*recovered > 0) {
+          Say(log, std::format("management: settled {} crashed job(s) on startup recovery",
+                               *recovered));
+        }
+      }
+      if (started && !config.management.bind.empty()) {
+        auto mgmt_listening = ResolveManagementBind(config.management, log);
+        if (!mgmt_listening) {
+          started = std::unexpected(mgmt_listening.error());
+        } else {
+          management::ManagementServerConfig mgmt_cfg;
+          mgmt_cfg.endpoints = mgmt_listening->endpoints;
+          if (!mgmt_cfg.endpoints.empty()) {
+            mgmt_cfg.bind_address = mgmt_cfg.endpoints.front().address;
+            mgmt_cfg.port = mgmt_cfg.endpoints.front().port;
+          }
+          mgmt_cfg.installed_dir = roles.installed;
+          if (config.management.auth_token_file) {
+            auto token = ReadManagementAuthToken(*config.management.auth_token_file);
+            if (!token) {
+              started = std::unexpected(token.error());
+            } else {
+              mgmt_cfg.bearer_token = std::move(*token);
+            }
+          }
+          for (const std::string& host_name : mgmt_listening->hosts.names()) {
+            mgmt_cfg.allowed_hosts.push_back(host_name);
+          }
+          for (const std::string& host_name : config.management.allowed_hosts) {
+            mgmt_cfg.allowed_hosts.push_back(host_name);
+          }
+          mgmt_cfg.health_provider = [&http, &server, served]() -> management::ManagementHealth {
+            const Health h = http->health();
+            const ModelLifecycleTelemetry t = server.lifecycle_telemetry();
+            const std::size_t pending = server.lifecycle().PendingCount();
+            const std::size_t failed =
+                static_cast<std::size_t>(t.shallow_failures + t.background_failed);
+            const std::size_t registered =
+                static_cast<std::size_t>(t.cache_hits + t.background_registered);
+            return management::ManagementHealth{
+                .healthy = h.healthy,
+                .phase = std::string(PhaseName(h.phase)),
+                .models_served = served,
+                .models_registered = std::max(registered, served),
+                .models_pending = pending,
+                .models_failed = failed,
+            };
+          };
+          if (started) {
+            mgmt_server.emplace(std::move(mgmt_cfg), *mgmt_jobs, *mgmt_leases);
+            if (auto ms = mgmt_server->Start(); !ms) {
+              started = std::unexpected(
+                  std::format("the management route cannot listen: {}", ms.error()));
+              mgmt_server.reset();
+            } else {
+              std::string where;
+              const auto& eps = mgmt_listening->endpoints;
+              const auto& ports = mgmt_server->ports();
+              for (std::size_t i = 0; i < eps.size() && i < ports.size(); ++i) {
+                const config::ClientEndpoint& e = eps[i];
+                where += std::format("{}{}{}{}:{}", where.empty() ? "" : ", ", e.ipv6 ? "[" : "",
+                                     e.address, e.ipv6 ? "]" : "", ports[i]);
+              }
+              Say(log, std::format("the management route listens on {} (/llmp/v1/health, "
+                                   "/llmp/v1/models, /llmp/v1/jobs)",
+                                   where));
+            }
+          }
+        }
+      }
     }
     if (!started) {
       Say(log, "refusing to serve: " + started.error());
@@ -487,6 +648,12 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
           return stop;
         };
         auto ran = http->Run(signals.descriptor(), on_wake);
+        if (mgmt_server) {
+          mgmt_server->Stop();
+          mgmt_server.reset();
+        }
+        mgmt_jobs.reset();
+        active_artifact_leases.clear();
         if (auto notified = platform::NotifyServiceManager("STOPPING=1"); !notified) {
           Say(log, notified.error());
         }
@@ -509,6 +676,12 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         }
       }
     }
+    if (mgmt_server) {
+      mgmt_server->Stop();
+      mgmt_server.reset();
+    }
+    mgmt_jobs.reset();
+    active_artifact_leases.clear();
     http.reset();
     for (const auto& model : server.models())
       if (model->llm())
