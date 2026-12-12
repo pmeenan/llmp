@@ -25,16 +25,19 @@
 #include <thread>
 #include <vector>
 
+#include "artifact/composition.h"
 #include "base/json.h"
 #include "base/sha256.h"
 #include "cli/cli.h"
 #include "config/node_config.h"
 #include "import/archive_input.h"
+#include "import/writer.h"
 #include "install/archive_writer.h"
 #include "install/hf_client.h"
 #include "install/token.h"
 #include "management/jobs.h"
 #include "management/server.h"
+#include "platform/files.h"
 #include "platform/job.h"
 #include "platform/process.h"
 
@@ -1277,7 +1280,7 @@ TEST(JobManagerTest, PublicationGrantSerializesCancelAndDelete) {
   llmp::management::ArtifactLeaseTracker leases;
   std::atomic<bool> worker_at_barrier{false};
   std::atomic<bool> release_barrier{false};
-  std::atomic<bool> second_grant_denied{false};
+  std::atomic<bool> second_grant_succeeded{false};
 
   llmp::management::JobManager mgr(
       {.state_dir = state_dir,
@@ -1305,9 +1308,9 @@ TEST(JobManagerTest, PublicationGrantSerializesCancelAndDelete) {
         if (ctx.record.conflict_key == "cancel-after-grant") {
           auto granted = ctx.request_publish_grant(art_after, {});
           if (!granted) return std::unexpected(granted.error());
-          // Second grant for the same job must be denied (at most once per job).
+          // Multi-component jobs may acquire additional grants within the same job.
           auto second = ctx.request_publish_grant(art_after, {});
-          second_grant_denied.store(!second.has_value());
+          second_grant_succeeded.store(second.has_value());
           worker_at_barrier.store(true);
           while (!release_barrier.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -1354,13 +1357,13 @@ TEST(JobManagerTest, PublicationGrantSerializesCancelAndDelete) {
   {
     worker_at_barrier.store(false);
     release_barrier.store(false);
-    second_grant_denied.store(false);
+    second_grant_succeeded.store(false);
     auto j = mgr.SubmitImportJob(ckpt_dir / "src", "cancel-after-grant");
     ASSERT_TRUE(j.has_value());
     while (!worker_at_barrier.load()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    EXPECT_TRUE(second_grant_denied.load());
+    EXPECT_TRUE(second_grant_succeeded.load());
 
     std::expected<llmp::management::JobRecord, std::string> cancel_result =
         std::unexpected("not run");
@@ -1662,6 +1665,574 @@ TEST(ManagementInstallTest, NonSystemdArchiveImportPassesNoArchiveEventAndPreser
   EXPECT_EQ(done->status, llmp::management::JobStatus::kSucceeded) << done->error;
   EXPECT_EQ(done->result_artifact_id, expected_id);
   EXPECT_TRUE(done->publication_granted);
+}
+
+// -----------------------------------------------------------------------------
+// 7. Re-Review Regressions (#2, #3, #6, #7)
+// -----------------------------------------------------------------------------
+
+TEST(JobManagerTest, MultiComponentGrantFirstInstallAndReuse) {
+  TempDir tmp("multi-grant-r4");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(ckpt_dir / "src");
+
+  const std::string comp1_id(64, '1');
+  const std::string comp2_id(64, '2');
+
+  llmp::management::ArtifactLeaseTracker leases;
+  std::atomic<bool> comp1_granted{false};
+  std::atomic<bool> release_comp2{false};
+  std::atomic<int> reuse_grant_calls{0};
+  std::string first_comp_id;
+
+  llmp::management::JobManager mgr(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true,
+       .leases = &leases},
+      [&](llmp::management::JobExecutionContext& ctx)
+          -> std::expected<llmp::management::JobExecutionResult, std::string> {
+        if (ctx.record.conflict_key == "first-install") {
+          // 1. Grant + publish component 1.
+          if (auto g1 = ctx.request_publish_grant(comp1_id, {}); !g1) {
+            return std::unexpected(g1.error());
+          }
+          WriteFile(installed_dir / comp1_id / "manifest.json",
+                    std::format("{{\"id\":\"{}\",\"format_version\":1}}", comp1_id));
+          comp1_granted.store(true);
+          while (!release_comp2.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+
+          // 2. Grant + publish component 2 in the SAME job.
+          if (auto g2 = ctx.request_publish_grant(comp2_id, {}); !g2) {
+            return std::unexpected(g2.error());
+          }
+          WriteFile(installed_dir / comp2_id / "manifest.json",
+                    std::format("{{\"id\":\"{}\",\"format_version\":1}}", comp2_id));
+
+          // 3. Publish final composition via WriteComposition with the job's grant hook.
+          auto comp = llmp::import::WriteComposition({
+              .store = installed_dir,
+              .lock = nullptr,
+              .build = "test",
+              .architecture = "DemoPipeline",
+              .components =
+                  {{.role = "decoder", .artifact = comp2_id, .architecture = "Dec"},
+                   {.role = "encoder", .artifact = comp1_id, .architecture = "Enc"}},
+              .files = {},
+              .expected = {},
+              .spec = std::nullopt,
+              .variant = "",
+              .publish_grant =
+                  [&](std::string_view id, std::span<const std::string> refs)
+                      -> std::expected<void, llmp::import::Error> {
+                    if (auto g = ctx.request_publish_grant(id, refs); !g) {
+                      return std::unexpected(llmp::import::Error{
+                          .rule = llmp::import::Rule::kIo, .reason = g.error()});
+                    }
+                    return {};
+                  },
+          });
+          if (!comp) return std::unexpected(comp.error().ToString());
+          first_comp_id = comp->id;
+          return llmp::management::JobExecutionResult{.result_artifact_id = comp->id};
+        }
+
+        // Reuse run: WriteComposition should detect identical existing composition
+        // and reuse it without invoking publish_grant.
+        auto comp = llmp::import::WriteComposition({
+            .store = installed_dir,
+            .lock = nullptr,
+            .build = "test",
+            .architecture = "DemoPipeline",
+            .components =
+                {{.role = "decoder", .artifact = comp2_id, .architecture = "Dec"},
+                 {.role = "encoder", .artifact = comp1_id, .architecture = "Enc"}},
+            .files = {},
+            .expected = {},
+            .spec = std::nullopt,
+            .variant = "",
+            .publish_grant =
+                [&](std::string_view, std::span<const std::string>)
+                    -> std::expected<void, llmp::import::Error> {
+                  reuse_grant_calls.fetch_add(1);
+                  return {};
+                },
+        });
+        if (!comp) return std::unexpected(comp.error().ToString());
+        EXPECT_TRUE(comp->reused);
+        return llmp::management::JobExecutionResult{.result_artifact_id = comp->id};
+      });
+
+  auto j1 = mgr.SubmitImportJob(ckpt_dir / "src", "first-install");
+  ASSERT_TRUE(j1.has_value()) << j1.error();
+  while (!comp1_granted.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  // Component 1's publish lease MUST stay held until the whole job finishes,
+  // blocking any concurrent DELETE while the composition is still being built.
+  EXPECT_EQ(leases.ActiveLeases(comp1_id), 1U);
+  auto rm_blocked = llmp::management::RemoveArtifactQuiesced(
+      installed_dir, comp1_id, leases, std::chrono::milliseconds(40));
+  EXPECT_FALSE(rm_blocked.has_value());
+  EXPECT_TRUE(fs::is_directory(installed_dir / comp1_id));
+
+  release_comp2.store(true);
+  mgr.WaitAll();
+
+  auto j1_done = mgr.GetJob(j1->id);
+  ASSERT_TRUE(j1_done.has_value());
+  EXPECT_EQ(j1_done->status, llmp::management::JobStatus::kSucceeded) << j1_done->error;
+  EXPECT_FALSE(first_comp_id.empty());
+  EXPECT_EQ(j1_done->result_artifact_id, first_comp_id);
+  ASSERT_EQ(j1_done->granted_artifact_ids.size(), 3U);
+  EXPECT_EQ(j1_done->granted_artifact_ids[0], comp1_id);
+  EXPECT_EQ(j1_done->granted_artifact_ids[1], comp2_id);
+  EXPECT_EQ(j1_done->granted_artifact_ids[2], first_comp_id);
+  // Leases released once job completes.
+  EXPECT_EQ(leases.ActiveLeases(comp1_id), 0U);
+  EXPECT_EQ(leases.ActiveLeases(comp2_id), 0U);
+  EXPECT_EQ(leases.ActiveLeases(first_comp_id), 0U);
+
+  // Verify durable persistence of granted_artifact_ids + submit_generation.
+  const std::string saved_json = ReadFile(state_dir / "jobs" / (j1->id + ".json"));
+  auto parsed = llmp::management::ParseJobRecord(saved_json);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error();
+  EXPECT_EQ(parsed->granted_artifact_ids, j1_done->granted_artifact_ids);
+  EXPECT_EQ(parsed->submit_generation, j1_done->submit_generation);
+
+  // Reuse run skips requesting a publication grant.
+  auto j2 = mgr.SubmitImportJob(ckpt_dir / "src", "reuse-install");
+  ASSERT_TRUE(j2.has_value()) << j2.error();
+  mgr.WaitAll();
+  auto j2_done = mgr.GetJob(j2->id);
+  ASSERT_TRUE(j2_done.has_value());
+  EXPECT_EQ(j2_done->status, llmp::management::JobStatus::kSucceeded) << j2_done->error;
+  EXPECT_EQ(j2_done->result_artifact_id, first_comp_id);
+  EXPECT_EQ(reuse_grant_calls.load(), 0);
+}
+
+TEST(JobManagerTest, StaleDeleteGenerationAndMissingDependencyDenied) {
+  TempDir tmp("stale-del-r4");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(ckpt_dir / "src");
+
+  const std::string art_target(64, 'a');
+  const std::string comp_dep(64, 'b');
+  const std::string comp_out(64, 'c');
+
+  llmp::management::ArtifactLeaseTracker leases;
+  std::atomic<bool> at_barrier{false};
+  std::atomic<bool> release_barrier{false};
+
+  llmp::management::JobManager mgr(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true,
+       .leases = &leases},
+      [&](llmp::management::JobExecutionContext& ctx)
+          -> std::expected<llmp::management::JobExecutionResult, std::string> {
+        if (ctx.record.conflict_key == "reimport-vs-delete") {
+          at_barrier.store(true);
+          while (!release_barrier.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          auto g = ctx.request_publish_grant(art_target, {});
+          if (!g) return std::unexpected(g.error());
+          WriteFile(installed_dir / art_target / "manifest.json",
+                    std::format("{{\"id\":\"{}\",\"format_version\":1}}", art_target));
+          return llmp::management::JobExecutionResult{.result_artifact_id = art_target};
+        }
+        if (ctx.record.conflict_key == "comp-vs-delete-dep") {
+          at_barrier.store(true);
+          while (!release_barrier.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          const std::vector<std::string> refs = {comp_dep};
+          auto g = ctx.request_publish_grant(comp_out, refs);
+          if (!g) return std::unexpected(g.error());
+          WriteFile(installed_dir / comp_out / "composition.json",
+                    std::format("{{\"id\":\"{}\"}}", comp_out));
+          return llmp::management::JobExecutionResult{.result_artifact_id = comp_out};
+        }
+        return std::unexpected("unexpected key");
+      });
+
+  // (a) DELETE completes after job submission/staging and before grant ->
+  //     grant MUST be DENIED and artifact MUST NOT reappear.
+  WriteFile(installed_dir / art_target / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", art_target));
+  at_barrier.store(false);
+  release_barrier.store(false);
+  auto j1 = mgr.SubmitImportJob(ckpt_dir / "src", "reimport-vs-delete");
+  ASSERT_TRUE(j1.has_value()) << j1.error();
+  while (!at_barrier.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  auto rm1 = llmp::management::RemoveArtifactQuiesced(installed_dir, art_target, leases,
+                                                      std::chrono::seconds(1));
+  ASSERT_TRUE(rm1.has_value()) << rm1.error();
+  EXPECT_FALSE(fs::exists(installed_dir / art_target));
+
+  release_barrier.store(true);
+  mgr.WaitAll();
+
+  auto j1_done = mgr.GetJob(j1->id);
+  ASSERT_TRUE(j1_done.has_value());
+  EXPECT_EQ(j1_done->status, llmp::management::JobStatus::kFailed);
+  EXPECT_NE(j1_done->error.find("removed"), std::string::npos);
+  EXPECT_FALSE(fs::exists(installed_dir / art_target));
+
+  // A subsequent retry (fresh submit_generation > removal_generation) succeeds.
+  release_barrier.store(true);
+  auto j1_retry = mgr.RetryJob(j1->id);
+  ASSERT_TRUE(j1_retry.has_value()) << j1_retry.error();
+  mgr.WaitAll();
+  auto j1_retry_done = mgr.GetJob(j1->id);
+  ASSERT_TRUE(j1_retry_done.has_value());
+  EXPECT_EQ(j1_retry_done->status, llmp::management::JobStatus::kSucceeded)
+      << j1_retry_done->error;
+  EXPECT_TRUE(fs::is_directory(installed_dir / art_target));
+
+  // (b) DELETE component completes before composition grant ->
+  //     composition grant MUST be DENIED.
+  WriteFile(installed_dir / comp_dep / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", comp_dep));
+  at_barrier.store(false);
+  release_barrier.store(false);
+  auto j2 = mgr.SubmitImportJob(ckpt_dir / "src", "comp-vs-delete-dep");
+  ASSERT_TRUE(j2.has_value()) << j2.error();
+  while (!at_barrier.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  auto rm2 = llmp::management::RemoveArtifactQuiesced(installed_dir, comp_dep, leases,
+                                                      std::chrono::seconds(1));
+  ASSERT_TRUE(rm2.has_value()) << rm2.error();
+  EXPECT_FALSE(fs::exists(installed_dir / comp_dep));
+
+  release_barrier.store(true);
+  mgr.WaitAll();
+
+  auto j2_done = mgr.GetJob(j2->id);
+  ASSERT_TRUE(j2_done.has_value());
+  EXPECT_EQ(j2_done->status, llmp::management::JobStatus::kFailed);
+  EXPECT_NE(j2_done->error.find("does not exist"), std::string::npos);
+  EXPECT_FALSE(fs::exists(installed_dir / comp_out));
+}
+
+TEST(HfInstallTest, DiffusersArchiveOnlyRerunPreservesSingleStarVariant) {
+  TempDir tmp("diffusers-prov-r4");
+  const fs::path archive_root = tmp.path / "archive";
+  const fs::path installed_dir = tmp.path / "installed";
+  fs::create_directories(archive_root);
+  fs::create_directories(installed_dir);
+
+  const std::string repo = "org/qwen-image-demo";
+  const std::string commit(40, 'd');
+  const std::string idx_bytes = "{\"_class_name\":\"QwenImagePipeline\"}\n";
+  const std::string te_bytes(512, 'T');
+  const std::string tr_bytes(1024, 'M');
+  const std::string vae_bytes(256, 'V');
+
+  MockHubServer hub(
+      repo, commit,
+      {{"model_index.json",
+        {.content = idx_bytes,
+         .lfs = false,
+         .advertised_sha256 = {},
+         .send_corrupt_body = false,
+         .fail_503_once = 0,
+         .ignore_range = false}},
+       {"text_encoder/model.safetensors",
+        {.content = te_bytes,
+         .lfs = true,
+         .advertised_sha256 = {},
+         .send_corrupt_body = false,
+         .fail_503_once = 0,
+         .ignore_range = false}},
+       {"transformer/model.safetensors",
+        {.content = tr_bytes,
+         .lfs = true,
+         .advertised_sha256 = {},
+         .send_corrupt_body = false,
+         .fail_503_once = 0,
+         .ignore_range = false}},
+       {"vae/model.safetensors",
+        {.content = vae_bytes,
+         .lfs = true,
+         .advertised_sha256 = {},
+         .send_corrupt_body = false,
+         .fail_503_once = 0,
+         .ignore_range = false}}});
+  const std::uint16_t port = hub.Start();
+
+  WriteFile(archive_root / "llmp-archive-root.json",
+            "{\"format\":\"llmp-archive-root\",\"format_version\":1}\n");
+  const fs::path rev_dir = archive_root / "hf" / (repo + "@" + commit);
+  WriteFile(rev_dir / "model_index.json", idx_bytes);
+  WriteFile(rev_dir / "text_encoder/model.safetensors", te_bytes);
+  WriteFile(rev_dir / "transformer/model.safetensors", tr_bytes);
+  WriteFile(rev_dir / "vae/model.safetensors", vae_bytes);
+
+  const std::uint64_t total_wt = te_bytes.size() + tr_bytes.size() + vae_bytes.size();
+  const std::string seeded_manifest = std::format(
+      "{{\"archived\":\"2026-01-01T00:00:00Z\",\"commit\":\"{}\","
+      "\"files\":["
+      "{{\"git_oid\":\"{}\",\"lfs\":false,\"path\":\"model_index.json\",\"present\":true,"
+      "\"sha256\":\"{}\",\"size\":{}}},"
+      "{{\"git_oid\":\"{}\",\"lfs\":true,\"path\":\"text_encoder/model.safetensors\","
+      "\"present\":true,\"sha256\":\"{}\",\"size\":{}}},"
+      "{{\"git_oid\":\"{}\",\"lfs\":true,\"path\":\"transformer/model.safetensors\","
+      "\"present\":true,\"sha256\":\"{}\",\"size\":{}}},"
+      "{{\"git_oid\":\"{}\",\"lfs\":true,\"path\":\"vae/model.safetensors\","
+      "\"present\":true,\"sha256\":\"{}\",\"size\":{}}}"
+      "],"
+      "\"format\":\"llmp-archive-checkpoint\",\"format_version\":1,"
+      "\"hub\":{{\"base_models\":[],\"gated\":false,\"last_modified\":null,"
+      "\"library_name\":\"diffusers\",\"license\":null,\"pipeline_tag\":null,"
+      "\"private\":false,\"requested\":\"main\",\"tags\":[]}},"
+      "\"origin\":\"hf\",\"repo\":\"{}\",\"updated\":\"2026-01-01T00:00:00Z\","
+      "\"variants\":[{{\"bytes\":{},\"detected\":{{\"arch\":\"qwen_image\",\"kind\":\"diffusers\"}},"
+      "\"files\":[\"text_encoder/model.safetensors\",\"transformer/model.safetensors\","
+      "\"vae/model.safetensors\"],\"id\":\"*\",\"present\":true,\"role\":\"weights\"}}]}}\n",
+      commit, GitBlobOidHex(idx_bytes), Sha256Hex(idx_bytes), idx_bytes.size(),
+      GitBlobOidHex(te_bytes), Sha256Hex(te_bytes), te_bytes.size(), GitBlobOidHex(tr_bytes),
+      Sha256Hex(tr_bytes), tr_bytes.size(), GitBlobOidHex(vae_bytes), Sha256Hex(vae_bytes),
+      vae_bytes.size(), repo, total_wt);
+  WriteFile(rev_dir / "llmp-archive.json", seeded_manifest);
+
+  llmp::install::ArchiveInstallRequest req;
+  req.repo = repo;
+  req.revision = "main";
+  req.archive_root = archive_root;
+  req.installed_store = installed_dir;
+  req.client_options.endpoint = std::format("http://127.0.0.1:{}", port);
+
+  auto res = llmp::install::InstallToArchive(req);
+  ASSERT_TRUE(res.has_value()) << res.error();
+  EXPECT_EQ(res->files_downloaded, 0U);
+  EXPECT_EQ(res->files_reused, 4U);
+
+  const std::string updated = ReadFile(rev_dir / "llmp-archive.json");
+  auto doc = llmp::base::json::Parse(updated);
+  ASSERT_TRUE(doc.has_value());
+  const auto vars = doc->root().find("variants");
+  ASSERT_TRUE(vars && vars->is_array());
+  ASSERT_EQ(vars->size(), 1U);
+  ASSERT_TRUE(vars->at(0).find("id") && vars->at(0).find("id")->string() == "*");
+  const auto files = vars->at(0).find("files");
+  ASSERT_TRUE(files && files->is_array() && files->size() == 3U);
+  const auto det = vars->at(0).find("detected");
+  ASSERT_TRUE(det && det->is_object());
+  ASSERT_TRUE(det->find("arch") && det->find("arch")->string() == "qwen_image");
+  ASSERT_TRUE(det->find("kind") && det->find("kind")->string() == "diffusers");
+
+  // Importer must still cleanly select the Diffusers revision directory.
+  auto arch = llmp::import::FindArchiveInput(rev_dir);
+  ASSERT_TRUE(arch.has_value() && arch->has_value());
+  auto sel = llmp::import::SelectArchiveSource(**arch, rev_dir);
+  ASSERT_TRUE(sel.has_value()) << sel.error().ToString();
+  EXPECT_EQ(*sel, rev_dir);
+
+  hub.Stop();
+}
+
+TEST(ManagementInstallTest, ConfinedManagedWhisperArchiveImportEndToEnd) {
+  // Locate the real `llmp` CLI binary in the build tree.
+  auto self = llmp::platform::RunningExecutablePath();
+  ASSERT_TRUE(self.has_value());
+  std::error_code ec;
+  const fs::path real_cli =
+      fs::weakly_canonical(self->parent_path() / ".." / ".." / "src" / "cli" / "llmp", ec);
+  if (ec || !fs::is_regular_file(real_cli, ec) || ::access(real_cli.c_str(), X_OK) != 0) {
+    GTEST_SKIP() << "llmp CLI binary not built at " << real_cli;
+  }
+
+  TempDir tmp("confined-whisper-r4");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path archive_root = tmp.path / "archive";
+  const std::string commit(40, 'a');
+  const fs::path rev_dir = archive_root / "hf" / ("owner/whisper@" + commit);
+  fs::create_directories(state_dir);
+  fs::create_directories(installed_dir);
+  fs::create_directories(rev_dir);
+
+  // Build a minimal valid Whisper safetensors checkpoint.
+  constexpr std::uint64_t kMel = 4;
+  constexpr std::uint64_t kD = 8;
+  constexpr std::uint64_t kFfn = 16;
+  constexpr std::uint64_t kVocab = 16;
+  constexpr std::uint64_t kMaxSrc = 4;
+  constexpr std::uint64_t kMaxTgt = 20;
+  const std::string cfg = std::format(
+      R"({{"model_type":"whisper","architectures":["WhisperForConditionalGeneration"],"activation_function":"gelu","scale_embedding":false,"d_model":{},"encoder_layers":1,"decoder_layers":1,"encoder_attention_heads":2,"decoder_attention_heads":2,"encoder_ffn_dim":{},"decoder_ffn_dim":{},"num_mel_bins":{},"max_source_positions":{},"max_target_positions":{},"vocab_size":{},"is_encoder_decoder":true}})",
+      kD, kFfn, kFfn, kMel, kMaxSrc, kMaxTgt, kVocab);
+
+  struct TensorSpec {
+    std::string name;
+    std::vector<std::uint64_t> shape;
+  };
+  const std::vector<TensorSpec> tensors = {
+      {"model.encoder.conv1.weight", {kD, kMel, 3}},
+      {"model.encoder.conv1.bias", {kD}},
+      {"model.encoder.conv2.weight", {kD, kD, 3}},
+      {"model.encoder.conv2.bias", {kD}},
+      {"model.encoder.embed_positions.weight", {kMaxSrc, kD}},
+      {"model.encoder.layers.0.self_attn_layer_norm.weight", {kD}},
+      {"model.encoder.layers.0.self_attn_layer_norm.bias", {kD}},
+      {"model.encoder.layers.0.self_attn.q_proj.weight", {kD, kD}},
+      {"model.encoder.layers.0.self_attn.q_proj.bias", {kD}},
+      {"model.encoder.layers.0.self_attn.k_proj.weight", {kD, kD}},
+      {"model.encoder.layers.0.self_attn.v_proj.weight", {kD, kD}},
+      {"model.encoder.layers.0.self_attn.v_proj.bias", {kD}},
+      {"model.encoder.layers.0.self_attn.out_proj.weight", {kD, kD}},
+      {"model.encoder.layers.0.self_attn.out_proj.bias", {kD}},
+      {"model.encoder.layers.0.final_layer_norm.weight", {kD}},
+      {"model.encoder.layers.0.final_layer_norm.bias", {kD}},
+      {"model.encoder.layers.0.fc1.weight", {kFfn, kD}},
+      {"model.encoder.layers.0.fc1.bias", {kFfn}},
+      {"model.encoder.layers.0.fc2.weight", {kD, kFfn}},
+      {"model.encoder.layers.0.fc2.bias", {kD}},
+      {"model.encoder.layer_norm.weight", {kD}},
+      {"model.encoder.layer_norm.bias", {kD}},
+      {"model.decoder.embed_tokens.weight", {kVocab, kD}},
+      {"model.decoder.embed_positions.weight", {kMaxTgt, kD}},
+      {"model.decoder.layers.0.self_attn_layer_norm.weight", {kD}},
+      {"model.decoder.layers.0.self_attn_layer_norm.bias", {kD}},
+      {"model.decoder.layers.0.self_attn.q_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.self_attn.q_proj.bias", {kD}},
+      {"model.decoder.layers.0.self_attn.k_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.self_attn.v_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.self_attn.v_proj.bias", {kD}},
+      {"model.decoder.layers.0.self_attn.out_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.self_attn.out_proj.bias", {kD}},
+      {"model.decoder.layers.0.encoder_attn_layer_norm.weight", {kD}},
+      {"model.decoder.layers.0.encoder_attn_layer_norm.bias", {kD}},
+      {"model.decoder.layers.0.encoder_attn.q_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.encoder_attn.q_proj.bias", {kD}},
+      {"model.decoder.layers.0.encoder_attn.k_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.encoder_attn.v_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.encoder_attn.v_proj.bias", {kD}},
+      {"model.decoder.layers.0.encoder_attn.out_proj.weight", {kD, kD}},
+      {"model.decoder.layers.0.encoder_attn.out_proj.bias", {kD}},
+      {"model.decoder.layers.0.final_layer_norm.weight", {kD}},
+      {"model.decoder.layers.0.final_layer_norm.bias", {kD}},
+      {"model.decoder.layers.0.fc1.weight", {kFfn, kD}},
+      {"model.decoder.layers.0.fc1.bias", {kFfn}},
+      {"model.decoder.layers.0.fc2.weight", {kD, kFfn}},
+      {"model.decoder.layers.0.fc2.bias", {kD}},
+      {"model.decoder.layer_norm.weight", {kD}},
+      {"model.decoder.layer_norm.bias", {kD}},
+  };
+  std::string header = "{";
+  std::uint64_t offset = 0;
+  for (std::size_t i = 0; i < tensors.size(); ++i) {
+    if (i > 0) header += ',';
+    std::uint64_t elems = 1;
+    std::string shape_json = "[";
+    for (std::size_t j = 0; j < tensors[i].shape.size(); ++j) {
+      if (j > 0) shape_json += ',';
+      shape_json += std::to_string(tensors[i].shape[j]);
+      elems *= tensors[i].shape[j];
+    }
+    shape_json += ']';
+    const std::uint64_t bytes = elems * 4U;
+    header += std::format(R"("{}":{{"dtype":"F32","shape":{},"data_offsets":[{},{}]}})",
+                          tensors[i].name, shape_json, offset, offset + bytes);
+    offset += bytes;
+  }
+  header += '}';
+  std::string shard;
+  const std::uint64_t hlen = header.size();
+  shard.resize(8U);
+  std::memcpy(shard.data(), &hlen, 8U);
+  shard += header;
+  shard.append(static_cast<std::size_t>(offset), '\0');
+
+  WriteFile(archive_root / "llmp-archive-root.json",
+            "{\"format\":\"llmp-archive-root\",\"format_version\":1}\n");
+  WriteFile(rev_dir / "config.json", cfg);
+  WriteFile(rev_dir / "model.safetensors", shard);
+  WriteFile(rev_dir / "llmp-archive.json",
+            std::format(
+                R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf","repo":"owner/whisper","commit":"{}","hub":{{}},"files":[{{"path":"config.json","size":{},"git_oid":null,"lfs":false,"sha256":"{}","present":true}},{{"path":"model.safetensors","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}}],"variants":[{{"id":"*","files":["model.safetensors"]}}]}})",
+                commit, cfg.size(), Sha256Hex(cfg), shard.size(), Sha256Hex(shard)));
+
+  std::optional<std::string> prev_env;
+  if (const char* old = std::getenv("LLMP_CLI_PROGRAM")) prev_env = old;
+  ::setenv("LLMP_CLI_PROGRAM", real_cli.c_str(), 1);
+  struct RestoreEnv {
+    std::optional<std::string> prev;
+    ~RestoreEnv() {
+      if (prev) {
+        ::setenv("LLMP_CLI_PROGRAM", prev->c_str(), 1);
+      } else {
+        ::unsetenv("LLMP_CLI_PROGRAM");
+      }
+    }
+  } restore{prev_env};
+
+  llmp::management::ArtifactLeaseTracker leases;
+  llmp::management::JobRunnerConfig cfg_runner;
+  cfg_runner.state_dir = state_dir;
+  cfg_runner.installed_dir = installed_dir;
+  cfg_runner.checkpoints_dir = archive_root;
+  cfg_runner.jobs_cgroup_root = std::nullopt;  // non-systemd Landlock + seccomp confinement
+  cfg_runner.leases = &leases;
+
+  llmp::management::JobManager mgr(cfg_runner);  // real `llmp import` child
+
+  // 1. First install under confinement: publishes 3 components + composition
+  //    through real grant pipes and records parent-side archive catalog event.
+  auto j1 = mgr.SubmitImportJob(rev_dir, "whisper-1");
+  ASSERT_TRUE(j1.has_value()) << j1.error();
+  mgr.WaitAll();
+
+  auto j1_done = mgr.GetJob(j1->id);
+  ASSERT_TRUE(j1_done.has_value());
+  EXPECT_EQ(j1_done->status, llmp::management::JobStatus::kSucceeded) << j1_done->error;
+  EXPECT_EQ(j1_done->result_artifact_id.size(), 64U);
+  EXPECT_EQ(j1_done->granted_artifact_ids.size(), 4U);  // encoder, cross_kv, decoder, composition
+
+  auto opened_comp = llmp::artifact::OpenComposition(installed_dir / j1_done->result_artifact_id);
+  ASSERT_TRUE(opened_comp.has_value()) << opened_comp.error().ToString();
+  EXPECT_EQ(opened_comp->components().size(), 3U);
+
+  // Verify parent-side archive catalog `import` event was written cleanly.
+  const fs::path events_dir = archive_root / "catalog" / "events";
+  ASSERT_TRUE(fs::is_directory(events_dir));
+  std::size_t import_events = 0;
+  for (const auto& entry : fs::directory_iterator(events_dir)) {
+    if (entry.path().extension() != ".json") continue;
+    const std::string body = ReadFile(entry.path());
+    if (body.find(j1_done->result_artifact_id) != std::string::npos) {
+      ++import_events;
+    }
+  }
+  EXPECT_EQ(import_events, 1U);
+
+  // 2. Second install (reuse of all existing components + composition) under confinement.
+  auto j2 = mgr.SubmitImportJob(rev_dir, "whisper-2");
+  ASSERT_TRUE(j2.has_value()) << j2.error();
+  mgr.WaitAll();
+
+  auto j2_done = mgr.GetJob(j2->id);
+  ASSERT_TRUE(j2_done.has_value());
+  EXPECT_EQ(j2_done->status, llmp::management::JobStatus::kSucceeded) << j2_done->error;
+  EXPECT_EQ(j2_done->result_artifact_id, j1_done->result_artifact_id);
+  EXPECT_TRUE(j2_done->granted_artifact_ids.empty());
 }
 
 }  // namespace

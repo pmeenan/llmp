@@ -52,6 +52,7 @@ struct JobRecord {
   JobStatus status = JobStatus::kQueued;
   std::string target;        // source path or artifact ID
   std::string conflict_key;  // serializes conflicting jobs per model/artifact
+  std::uint64_t submit_generation = 0;
   std::uint64_t install_generation = 0;
   JobProgress progress;
   std::string created_at;
@@ -59,6 +60,7 @@ struct JobRecord {
   std::string completed_at;
   std::string error;
   std::string result_artifact_id;
+  std::vector<std::string> granted_artifact_ids;
   bool publication_granted = false;
   std::string cgroup_path;
   std::string lock_file;
@@ -102,6 +104,19 @@ class ArtifactLeaseTracker {
   // Clears the draining/removing mark after removal finishes or aborts.
   void FinishRemoval(std::string_view artifact_id);
 
+  // Advances and returns the shared monotonic generation counter used to order
+  // job submissions, publication grants, and artifact removals.
+  std::uint64_t NextGeneration();
+  void EnsureGenerationAtLeast(std::uint64_t min_gen);
+
+  // Records that `artifact_id` was removed at a fresh generation. Call while
+  // holding the removal gate before `FinishRemoval` so subsequent grants from
+  // earlier-submitted imports observe the removal generation.
+  std::uint64_t RecordRemoval(std::string_view artifact_id);
+
+  // Returns the latest removal generation for `artifact_id`, or 0 if never removed.
+  std::uint64_t RemovalGeneration(std::string_view artifact_id) const;
+
   std::size_t ActiveLeases(std::string_view artifact_id) const;
 
  private:
@@ -112,6 +127,8 @@ class ArtifactLeaseTracker {
   std::condition_variable cv_;
   std::map<std::string, std::size_t, std::less<>> active_;
   std::set<std::string, std::less<>> removing_;
+  std::uint64_t next_generation_ = 1;
+  std::map<std::string, std::uint64_t, std::less<>> removal_generation_;
 };
 
 // Checks whether any other artifact or composition manifest in `installed_store`
@@ -196,6 +213,10 @@ class JobManager {
   // Waits until no jobs are queued or running (useful for clean shutdown & tests).
   void WaitAll();
 
+  // Records a completed removal of `artifact_id` so earlier-submitted imports
+  // cannot undo it with a stale publication grant.
+  std::uint64_t RecordArtifactRemoval(std::string_view artifact_id);
+
   const JobRunnerConfig& config() const { return config_; }
 
  private:
@@ -203,8 +224,11 @@ class JobManager {
     std::atomic<bool> cancel_requested{false};
     std::thread worker;
     std::vector<ArtifactLeaseTracker::Lease> publish_leases;
+    std::set<std::string, std::less<>> leased_ids;
   };
 
+  std::uint64_t NextGenerationLocked();
+  std::uint64_t RemovalGenerationLocked(std::string_view artifact_id) const;
   std::expected<void, std::string> PersistLocked(const JobRecord& rec);
   std::expected<void, std::string> RequestPublishGrant(
       const std::string& job_id, const std::shared_ptr<ActiveRun>& run,
@@ -225,6 +249,7 @@ class JobManager {
   std::map<std::string, std::shared_ptr<ActiveRun>, std::less<>> runs_;
   std::vector<std::thread> finished_workers_;
   std::uint64_t next_generation_ = 1;
+  std::map<std::string, std::uint64_t, std::less<>> removal_generation_;
 };
 
 // Applies Landlock + seccomp confinement (read-only on `read_roots`, write on

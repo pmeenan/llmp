@@ -725,7 +725,11 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
     }
   }
 
-  // Build variants list (GGUF per-variant, or safetensors root `*`).
+  // Build variants list matching tools/llmp_archive.py:group_variants:
+  // GGUF per-variant, safetensors under `*` when Diffusers (`model_index.json`
+  // at revision root) or at revision root, otherwise grouped by parent directory.
+  const bool is_diffusers = std::ranges::any_of(
+      rev->files, [](const HfFileEntry& f) { return f.path == "model_index.json"; });
   struct VariantAgg {
     std::string id;
     std::string role = "weights";
@@ -748,13 +752,16 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
       if (present_files.contains(f.path)) ++v.present_count;
     } else if (EndsWithInsensitive(f.path, ".safetensors")) {
       const std::filesystem::path parent = std::filesystem::path(f.path).parent_path();
-      const std::string vid = parent.empty() ? "*" : parent.generic_string();
+      const std::string vid = (is_diffusers || parent.empty()) ? "*" : parent.generic_string();
       auto& v = variants[vid];
       v.id = vid;
       v.files.push_back(f.path);
       v.bytes += f.size;
       if (present_files.contains(f.path)) ++v.present_count;
     }
+  }
+  for (auto& [vid, v] : variants) {
+    std::ranges::sort(v.files);
   }
 
   // Serialize llmp-archive.json (format_version 1, sorted keys).

@@ -257,6 +257,16 @@ std::expected<WriteResult, Error> PublishStaged(const fs::path& store, const fs:
                                                 std::string_view what,
                                                 const PublishGrantHook& publish_grant = {},
                                                 std::span<const std::string> referenced = {}) {
+  const fs::path& job = cleanup.path;
+  const auto destination = store / id;
+  WriteResult result{.id = id, .path = destination, .content = content};
+  if (same(destination)) {
+    std::error_code remove_err;
+    fs::remove_all(job, remove_err);
+    cleanup.path.clear();
+    result.reused = true;
+    return result;
+  }
   if (publish_grant) {
     if (auto granted = publish_grant(id, referenced); !granted) {
       return std::unexpected(granted.error());
@@ -266,9 +276,6 @@ std::expected<WriteResult, Error> PublishStaged(const fs::path& store, const fs:
       return std::unexpected(granted.error());
     }
   }
-  const fs::path& job = cleanup.path;
-  const auto destination = store / id;
-  WriteResult result{.id = id, .path = destination, .content = content};
   const auto durable = [&]() -> std::expected<WriteResult, Error> {
     if (auto ok = Sync(staging); !ok)
       return Bad(std::format("{} published; staging directory durability sync failed", what));

@@ -260,7 +260,50 @@ void RecordParentArchiveImportEvent(const std::filesystem::path& source_target,
   if (auto opened = artifact::Artifact::Open(art_path); opened) {
     recorded = import::RecordArchiveImport(**archive, *checkpoint, *opened);
   } else if (auto comp = artifact::OpenComposition(art_path); comp) {
-    recorded = import::RecordArchiveImport(**archive, *checkpoint, *comp);
+    if (!checkpoint->components.empty()) {
+      recorded = import::RecordArchiveImport(**archive, *checkpoint, *comp);
+    } else {
+      // Single-checkpoint multi-stage compositions (Whisper, Kokoro, Breeze)
+      // group weight files under `components` and list only kept composition
+      // files in `files`, matching `src/cli/import.cc`.
+      import::Checkpoint catalog_source{};
+      for (const auto& src : comp->sources()) {
+        const std::filesystem::path src_path = ckpt_path / src.name;
+        if (import::ResolvesInside(ckpt_path, src_path)) {
+          catalog_source.files.push_back({
+              .name = src.name,
+              .path = src_path,
+              .bytes = src.bytes.value(),
+          });
+        }
+      }
+      import::Checkpoint weights_part{};
+      weights_part.files = checkpoint->files;
+      catalog_source.components.push_back(std::move(weights_part));
+      if (checkpoint->architecture == "breeze") {
+        const std::filesystem::path codec_dir = ckpt_path / "audio_tokenizer";
+        if (import::ResolvesInside((*archive)->revision, codec_dir)) {
+          if (auto codec_source = import::SelectArchiveSource(**archive, codec_dir); codec_source) {
+            if (auto codec_ckpt = import::ReadCheckpoint(*codec_source); codec_ckpt) {
+              std::error_code ec;
+              const bool in_variant =
+                  std::ranges::any_of(codec_ckpt->files, [&](const auto& f) {
+                    const auto resolved = std::filesystem::canonical(f.path, ec);
+                    if (ec) return false;
+                    const auto rel =
+                        resolved.lexically_relative((*archive)->revision).generic_string();
+                    return rel.ends_with(".safetensors") &&
+                           std::ranges::any_of((*archive)->variants, [&](const auto& v) {
+                             return std::ranges::contains(v.files, rel);
+                           });
+                  });
+              if (in_variant) catalog_source.components.push_back(std::move(*codec_ckpt));
+            }
+          }
+        }
+      }
+      recorded = import::RecordArchiveImport(**archive, catalog_source, *comp);
+    }
   } else {
     std::fprintf(
         stderr,
@@ -310,7 +353,12 @@ std::string SerializeJobRecord(const JobRecord& rec) {
       << ",\"completed_at\":" << JsonEscape(rec.completed_at)
       << ",\"conflict_key\":" << JsonEscape(rec.conflict_key)
       << ",\"created_at\":" << JsonEscape(rec.created_at) << ",\"error\":" << JsonEscape(rec.error)
-      << ",\"id\":" << JsonEscape(rec.id) << ",\"install_generation\":" << rec.install_generation
+      << ",\"granted_artifact_ids\":[";
+  for (std::size_t i = 0; i < rec.granted_artifact_ids.size(); ++i) {
+    if (i > 0) out << ',';
+    out << JsonEscape(rec.granted_artifact_ids[i]);
+  }
+  out << "],\"id\":" << JsonEscape(rec.id) << ",\"install_generation\":" << rec.install_generation
       << ",\"kind\":" << JsonEscape(rec.kind) << ",\"lock_file\":" << JsonEscape(rec.lock_file)
       << ",\"progress\":{\"bytes_done\":" << rec.progress.bytes_done
       << ",\"bytes_total\":" << rec.progress.bytes_total
@@ -318,6 +366,7 @@ std::string SerializeJobRecord(const JobRecord& rec) {
       << ",\"publication_granted\":" << (rec.publication_granted ? "true" : "false")
       << ",\"result_artifact_id\":" << JsonEscape(rec.result_artifact_id)
       << ",\"retries\":" << rec.retries << ",\"status\":" << JsonEscape(ToString(rec.status))
+      << ",\"submit_generation\":" << rec.submit_generation
       << ",\"target\":" << JsonEscape(rec.target) << ",\"updated_at\":" << JsonEscape(rec.updated_at)
       << "}\n";
   return out.str();
@@ -351,6 +400,16 @@ std::expected<JobRecord, std::string> ParseJobRecord(std::string_view json_text)
   rec.conflict_key = get_str("conflict_key");
   if (const auto gen = root.find("install_generation"); gen) {
     if (const auto v = gen->uint64()) rec.install_generation = *v;
+  }
+  if (const auto sgen = root.find("submit_generation"); sgen) {
+    if (const auto v = sgen->uint64()) rec.submit_generation = *v;
+  }
+  if (const auto granted = root.find("granted_artifact_ids"); granted && granted->is_array()) {
+    for (std::size_t i = 0; i < granted->size(); ++i) {
+      if (const auto elem = granted->at(i); elem.is_string()) {
+        rec.granted_artifact_ids.emplace_back(elem.string());
+      }
+    }
   }
   if (const auto retries = root.find("retries"); retries) {
     if (const auto v = retries->uint64()) rec.retries = static_cast<std::uint32_t>(*v);
@@ -460,6 +519,31 @@ void ArtifactLeaseTracker::FinishRemoval(std::string_view artifact_id) {
     removing_.erase(it);
   }
   cv_.notify_all();
+}
+
+std::uint64_t ArtifactLeaseTracker::NextGeneration() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return next_generation_++;
+}
+
+void ArtifactLeaseTracker::EnsureGenerationAtLeast(std::uint64_t min_gen) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (next_generation_ < min_gen) {
+    next_generation_ = min_gen;
+  }
+}
+
+std::uint64_t ArtifactLeaseTracker::RecordRemoval(std::string_view artifact_id) {
+  std::lock_guard<std::mutex> lock(mu_);
+  const std::uint64_t gen = next_generation_++;
+  removal_generation_[std::string(artifact_id)] = gen;
+  return gen;
+}
+
+std::uint64_t ArtifactLeaseTracker::RemovalGeneration(std::string_view artifact_id) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  const auto it = removal_generation_.find(artifact_id);
+  return it == removal_generation_.end() ? 0 : it->second;
 }
 
 std::size_t ArtifactLeaseTracker::ActiveLeases(std::string_view artifact_id) const {
@@ -612,6 +696,9 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
     return std::unexpected(std::format("cannot move artifact '{}' to staging: {}", artifact_id,
                                        std::strerror(errno)));
   }
+  // Linearization point: record the removal generation while still holding the
+  // exclusive removal gate so earlier-submitted imports cannot undo this DELETE.
+  (void)leases.RecordRemoval(artifact_id);
   std::filesystem::remove_all(tomb, ec);
   if (ec) {
     return std::unexpected(
@@ -629,6 +716,38 @@ JobManager::JobManager(JobRunnerConfig config, JobExecutor executor)
       jobs_dir_(config_.state_dir / "jobs") {}
 
 JobManager::~JobManager() { WaitAll(); }
+
+std::uint64_t JobManager::NextGenerationLocked() {
+  if (config_.leases != nullptr) {
+    config_.leases->EnsureGenerationAtLeast(next_generation_);
+    const std::uint64_t gen = config_.leases->NextGeneration();
+    next_generation_ = gen + 1;
+    return gen;
+  }
+  return next_generation_++;
+}
+
+std::uint64_t JobManager::RemovalGenerationLocked(std::string_view artifact_id) const {
+  std::uint64_t gen = 0;
+  if (config_.leases != nullptr) {
+    gen = std::max(gen, config_.leases->RemovalGeneration(artifact_id));
+  }
+  if (const auto it = removal_generation_.find(artifact_id); it != removal_generation_.end()) {
+    gen = std::max(gen, it->second);
+  }
+  return gen;
+}
+
+std::uint64_t JobManager::RecordArtifactRemoval(std::string_view artifact_id) {
+  std::lock_guard<std::mutex> lock(mu_);
+  const std::uint64_t gen =
+      config_.leases != nullptr ? config_.leases->RecordRemoval(artifact_id) : next_generation_++;
+  if (gen >= next_generation_) {
+    next_generation_ = gen + 1;
+  }
+  removal_generation_[std::string(artifact_id)] = gen;
+  return gen;
+}
 
 std::expected<void, std::string> JobManager::PersistLocked(const JobRecord& rec) {
   return AtomicWriteFile(jobs_dir_ / (rec.id + ".json"), SerializeJobRecord(rec));
@@ -666,6 +785,9 @@ std::expected<std::size_t, std::string> JobManager::RecoverOnStartup() {
     if (rec.install_generation >= next_generation_) {
       next_generation_ = rec.install_generation + 1;
     }
+    if (rec.submit_generation >= next_generation_) {
+      next_generation_ = rec.submit_generation + 1;
+    }
 
     if (rec.status == JobStatus::kRunning || rec.status == JobStatus::kQueued) {
       bool ended = true;
@@ -697,6 +819,9 @@ std::expected<std::size_t, std::string> JobManager::RecoverOnStartup() {
       }
     }
     jobs_[rec.id] = std::move(rec);
+  }
+  if (config_.leases != nullptr) {
+    config_.leases->EnsureGenerationAtLeast(next_generation_);
   }
   return settled;
 }
@@ -741,7 +866,9 @@ std::expected<JobRecord, std::string> JobManager::SubmitImportJob(
     rec.status = JobStatus::kQueued;
     rec.target = stored_source.string();
     rec.conflict_key = conflict_key.empty() ? rec.target : std::move(conflict_key);
-    rec.install_generation = next_generation_++;
+    const std::uint64_t gen = NextGenerationLocked();
+    rec.submit_generation = gen;
+    rec.install_generation = gen;
     rec.created_at = UtcNowIso();
     rec.updated_at = rec.created_at;
     rec.progress.phase = "queued";
@@ -787,33 +914,63 @@ std::expected<void, std::string> JobManager::RequestPublishGrant(
   if (rec.status != JobStatus::kRunning || run->cancel_requested.load()) {
     return std::unexpected(std::format("job '{}' is not running or was cancelled", job_id));
   }
-  if (rec.publication_granted) {
-    return std::unexpected(std::format("publication already granted for job '{}'", job_id));
-  }
 
   std::vector<ArtifactLeaseTracker::Lease> held;
+  std::vector<std::string> newly_leased;
   if (config_.leases != nullptr) {
     held.reserve(lease_ids.size());
+    newly_leased.reserve(lease_ids.size());
     for (const std::string& lid : lease_ids) {
+      if (run->leased_ids.contains(lid)) continue;
       auto lease = config_.leases->Acquire(lid);
       if (!lease) {
         return std::unexpected(lease.error());
       }
       held.push_back(std::move(*lease));
+      newly_leased.push_back(lid);
+    }
+  }
+
+  // Check stale-DELETE generation AFTER acquiring the target lease so a
+  // concurrent removal that finished just before Acquire is guaranteed visible.
+  if (RemovalGenerationLocked(artifact_id) > rec.submit_generation) {
+    return std::unexpected(std::format(
+        "artifact '{}' was removed after job '{}' was submitted", artifact_id, job_id));
+  }
+
+  // While holding leases on every referenced artifact, verify each referenced
+  // component actually exists on disk in the installed store so a composition
+  // cannot publish with a deleted dependency.
+  if (!config_.installed_dir.empty()) {
+    for (const std::string& ref : referenced_artifacts) {
+      std::error_code ec;
+      const auto st = std::filesystem::symlink_status(config_.installed_dir / ref, ec);
+      if (ec || std::filesystem::is_symlink(st) || !std::filesystem::is_directory(st)) {
+        return std::unexpected(std::format(
+            "referenced artifact '{}' does not exist in installed store", ref));
+      }
     }
   }
 
   const JobRecord prev = rec;
-  rec.install_generation = next_generation_++;
+  rec.install_generation = NextGenerationLocked();
   rec.publication_granted = true;
   rec.result_artifact_id = std::string(artifact_id);
+  if (std::ranges::find(rec.granted_artifact_ids, artifact_id) == rec.granted_artifact_ids.end()) {
+    rec.granted_artifact_ids.emplace_back(artifact_id);
+  }
   rec.progress.phase = "publishing";
   rec.updated_at = UtcNowIso();
   if (auto saved = PersistLocked(rec); !saved) {
     rec = prev;
     return std::unexpected(saved.error());
   }
-  run->publish_leases = std::move(held);
+  for (auto& lease : held) {
+    run->publish_leases.push_back(std::move(lease));
+  }
+  for (auto& lid : newly_leased) {
+    run->leased_ids.insert(std::move(lid));
+  }
   return {};
 }
 
@@ -1316,9 +1473,12 @@ std::expected<JobRecord, std::string> JobManager::RetryJob(std::string_view job_
   rec.completed_at.clear();
   rec.cgroup_path.clear();
   rec.result_artifact_id.clear();
+  rec.granted_artifact_ids.clear();
   rec.publication_granted = false;
   rec.progress = JobProgress{.bytes_done = 0, .bytes_total = 0, .phase = "queued"};
-  rec.install_generation = next_generation_++;
+  const std::uint64_t gen = NextGenerationLocked();
+  rec.submit_generation = gen;
+  rec.install_generation = gen;
   ++rec.retries;
   rec.updated_at = UtcNowIso();
   if (auto saved = PersistLocked(rec); !saved) {
