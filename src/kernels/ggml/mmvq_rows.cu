@@ -2079,6 +2079,17 @@ void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
                                w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
         return;
       }
+      if (ne2 == 1 && n >= 16 * props.nsm && n < 128 * props.nsm) {
+        constexpr int kOutRows = 1;
+        constexpr int kWarps = 4;
+        constexpr int kRowsPerBlock = kOutRows * kWarps;
+        const dim3 grid(static_cast<unsigned int>((n + kRowsPerBlock - 1) / kRowsPerBlock),
+                        static_cast<unsigned int>(ne2));
+        LaunchFloat16Vec256Pdl(Float16Vec256WarpPdlKernel<WeightT, kRows, kOutRows, kWarps>, grid,
+                               kWarps * 32, device, stream, allow_pdl, weights, input, dst, k, n,
+                               w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
+        return;
+      }
       constexpr int kOutRows = 2;
       constexpr int kWarps = 2;
       constexpr int kRowsPerBlock = kOutRows * kWarps;

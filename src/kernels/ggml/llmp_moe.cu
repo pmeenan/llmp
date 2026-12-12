@@ -3150,9 +3150,7 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
     if (expert_major) {
       const int slots = static_cast<int>(ids->ne[0] * ids->ne[1]);
       const int x_rows = static_cast<int>(x->ne[1] == 1 ? ids->ne[1] : slots);
-      const bool pair_tokens =
-          ids->ne[1] <= 2 ||
-          (ids->ne[1] <= 4 && static_cast<std::int64_t>(slots) * 4 <= a.experts);
+      const bool pair_tokens = ids->ne[1] <= 2;
       const bool small_match = ids->ne[1] <= 4;
       const int group_cap = pair_tokens ? 2 : (small_match ? 4 : kMatched);
       ggml_cuda_pool_alloc<std::uint8_t> pool(context.pool());

@@ -796,8 +796,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       for (const std::uint64_t g : groups) (g != 0 ? any_expanded : any_absorbed) = true;
     }
 
-    // 1. Query projection: the latent query (absorbed segments) and the
-    // whole query (expanded segments).
+    // 1. Key/Value + Query projection: emit kv_a beside q_a (before q_a's
+    // consumers) so BF16/F16 sibling-product fusion merges them into one
+    // launch.
+    const ir::TensorId kva = b.MatMul(w(kKvA), in_stream);
     ir::TensorId q_lat{};
     ir::TensorId q_full{};
     if (f.stream_needed) {
@@ -848,8 +850,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       if (any_expanded) q_full = ScaleQueryRows(b, d, f.step, q_full);
     }
 
-    // 2. Key/Value projection
-    const ir::TensorId kva = b.MatMul(w(kKvA), in_stream);
+    // 2. Key/Value prep
     const std::uint64_t el = 4;
     const std::uint64_t kva_stride = d.kv_a_width * el;
     const std::uint64_t kd = d.kv_lora_rank + d.qk_rope_dim;

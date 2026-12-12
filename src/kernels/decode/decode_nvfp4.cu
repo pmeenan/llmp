@@ -2416,7 +2416,7 @@ std::optional<Status> TryLaunchNvfp4StagedAtomsSafe(const Args& a, Stream stream
     if (Regions == 2 && Cols <= 2 && outs == 1) return std::nullopt;
     if (outs == 2) {
       const std::uint32_t nsm = Nvfp4DeviceSmCount();
-      if (nsm > 0U && ((a.outputs / kStagedRows) * (32U / 4U)) < (4U * nsm) &&
+      if (nsm > 0U && ((a.outputs / kStagedRows) * (32U / 4U)) < (2U * nsm) &&
           StagedAtomsFit<Nvfp4Atoms>(a, 2, Regions, staged_scales)) {
         outs = 1;
       }
