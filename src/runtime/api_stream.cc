@@ -558,12 +558,16 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
             needed_out = overflow ? maximum : channel_.out.size() + est.output_bytes;
             const std::uint64_t out_more =
                 needed_out > channel_.unread.bytes() ? needed_out - channel_.unread.bytes() : 0;
-            const std::uint64_t scratch_need =
+            const std::uint64_t old_cap =
+                needed_out > channel_.out.capacity() ? channel_.out.capacity() : 0;
+            const std::uint64_t scratch_a =
                 est.scratch_bytes > maximum - est.retained_delta
                     ? maximum
                     : est.scratch_bytes + est.retained_delta;
+            const std::uint64_t scratch_need =
+                scratch_a > maximum - old_cap ? maximum : scratch_a + old_cap;
             overflow = overflow || (est.scratch_bytes > maximum - est.retained_delta) ||
-                       (out_more > maximum - scratch_need);
+                       (scratch_a > maximum - old_cap) || (out_more > maximum - scratch_need);
             want = overflow ? maximum : out_more + scratch_need;
             finish_scratch.Reset();
             funded = !overflow &&
@@ -607,6 +611,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
                                              : finish;
             channel_.PutFinish(stream_finish, usage_, pending_.request.include_usage,
                                stop_seq_view);
+            finish_scratch.Reset();
             channel_.encoder_charge.Reset();
             if (const std::uint64_t held = channel_.out.capacity();
                 held > channel_.unread.bytes()) {
@@ -717,10 +722,14 @@ bool Server::Stream::EmitLocked(const OutputText::Out& out, bool digested, bool 
       est.output_bytes > 0 ? sat_add(channel_.out.size(), est.output_bytes) : 0;
   const std::uint64_t close_out_more =
       needed_close_out > channel_.unread.bytes() ? needed_close_out - channel_.unread.bytes() : 0;
-  const bool sum_overflow = est.scratch_bytes > maximum - close_out_more ||
-                            (est.scratch_bytes + close_out_more) > maximum - retained_more;
+  const std::uint64_t old_cap =
+      needed_close_out > channel_.out.capacity() ? channel_.out.capacity() : 0;
+  const std::uint64_t scratch_plus_old = sat_add(est.scratch_bytes, old_cap);
+  const bool sum_overflow = (est.scratch_bytes > maximum - old_cap) ||
+                            (scratch_plus_old > maximum - close_out_more) ||
+                            ((scratch_plus_old + close_out_more) > maximum - retained_more);
   const std::uint64_t total_need =
-      sum_overflow ? maximum : est.scratch_bytes + close_out_more + retained_more;
+      sum_overflow ? maximum : scratch_plus_old + close_out_more + retained_more;
   MemoryCharge text_hold;
   const bool funded =
       !sum_overflow && (total_need == 0 || text_hold.Add(*server_.memory_, total_need, true));
@@ -740,6 +749,9 @@ bool Server::Stream::EmitLocked(const OutputText::Out& out, bool digested, bool 
     }
     Dirty();
     return false;
+  }
+  if (needed_close_out > channel_.out.capacity()) {
+    channel_.out.reserve(needed_close_out);
   }
   if (emit_reasoning) {
     channel_.PutText(StreamText::kReasoning, out.reasoning);

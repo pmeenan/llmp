@@ -6,6 +6,8 @@
 #define LLMP_RUNTIME_API_SERVER_INTERNAL_H_
 #include <sys/socket.h>
 
+#include <array>
+#include <charconv>
 #include <format>
 #include <utility>
 
@@ -385,9 +387,18 @@ struct Server::Channel {
       return;
     }
     if (chunked) {
-      out += http::Chunk(data);
+      std::array<char, 24> prefix{};
+      auto [ptr, ec] =
+          std::to_chars(prefix.data(), prefix.data() + prefix.size() - 2, data.size(), 16);
+      if (ec == std::errc{}) {
+        *ptr++ = '\r';
+        *ptr++ = '\n';
+        out.append(prefix.data(), static_cast<std::size_t>(ptr - prefix.data()));
+        out.append(data);
+        out.append("\r\n");
+      }
     } else {
-      out += data;
+      out.append(data);
     }
     last_out = Clock::now();
   }
@@ -444,7 +455,7 @@ struct Server::Channel {
   void PutKeepalive() { encoder.Keepalive(sink()); }
   void PutEnd() {
     if (chunked) {
-      out += http::Chunk({});
+      out.append("0\r\n\r\n");
     }
     ended = true;
   }

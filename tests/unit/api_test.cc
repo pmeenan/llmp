@@ -10188,3 +10188,161 @@ TEST_F(ServerTest, AdversarialFrontDoorHardening) {
           "Authorization: Bearer sk-secret-1\r\n")),
       StartsWith("HTTP/1.1 400 "));
 }
+
+TEST(ResponsesStreamEncoder, PeakLiveSerializationBytesStayWithinAdmittedGrant) {
+  constexpr std::uint64_t kGrant = 48U * 1024U;
+  const api::StreamIdentity identity{
+      .id = "resp_mem_1",
+      .model = "alpha",
+      .created = 1700000000,
+      .principal_scope = "user",
+      .session_id = "sess",
+  };
+  const std::string delta(256, 'a');
+
+  auto append_chunk = [](std::string& dst, std::string_view data) {
+    if (data.empty()) return;
+    std::array<char, 24> prefix{};
+    auto [ptr, ec] =
+        std::to_chars(prefix.data(), prefix.data() + prefix.size() - 2, data.size(), 16);
+    ASSERT_EQ(ec, std::errc{});
+    *ptr++ = '\r';
+    *ptr++ = '\n';
+    dst.append(prefix.data(), static_cast<std::size_t>(ptr - prefix.data()));
+    dst.append(data);
+    dst.append("\r\n");
+  };
+
+  // 1. ToolCall after 16 x 256B text deltas under a 48 KiB grant.
+  {
+    const std::size_t heap_base = ::mallinfo2().uordblks;
+    api::StreamEncoder encoder(api::StreamRoute::kResponses);
+    std::string out;
+    auto noop_sink = [](std::string_view) {};
+    ASSERT_TRUE(encoder.Start(identity, std::nullopt, noop_sink).has_value());
+    for (int i = 0; i < 16; ++i) {
+      ASSERT_TRUE(encoder.Text(identity, api::StreamText::kContent, delta, noop_sink).has_value());
+    }
+
+    const std::uint64_t retained_before = encoder.RetainedBytes();
+    const std::string call_id = std::format("call_{}_0", identity.id);
+    const std::string_view tool_name = "f";
+    const std::string_view tool_args = "{}";
+    const std::uint64_t payload = tool_name.size() + tool_args.size();
+    const std::uint64_t id_len = identity.id.size() + identity.model.size() + 32;
+    const std::uint64_t wire = 2048 + (payload * 24) + (id_len * 48);
+    const auto est = encoder.EstimateToolStartMemory(call_id, tool_name);
+    const std::uint64_t needed_out = out.size() + wire + est.output_bytes;
+    const std::uint64_t old_cap = needed_out > out.capacity() ? out.capacity() : 0;
+    const std::uint64_t tool_retained = (payload * 6) + id_len + 256;
+    const std::uint64_t admitted =
+        retained_before + needed_out + est.retained_delta + tool_retained + est.scratch_bytes +
+        wire + old_cap;
+    ASSERT_LE(admitted, kGrant);
+
+    std::uint64_t peak_tracked = retained_before;
+    std::uint64_t peak_heap = 0;
+    const auto sample = [&](std::uint64_t extra_live) {
+      peak_tracked = std::max<std::uint64_t>(
+          peak_tracked, encoder.RetainedBytes() + out.capacity() + extra_live);
+      const std::size_t now = ::mallinfo2().uordblks;
+      if (now > heap_base) {
+        peak_heap = std::max<std::uint64_t>(peak_heap, now - heap_base);
+      }
+    };
+
+    out.reserve(static_cast<std::size_t>(needed_out));
+    const std::size_t reserved_cap = out.capacity();
+    sample(0);
+    auto tracked_sink = [&](std::string_view event) {
+      sample(event.size());
+      append_chunk(out, event);
+      sample(event.size());
+    };
+    ASSERT_TRUE(encoder.ToolStart(identity, call_id, tool_name, tracked_sink).has_value());
+    sample(0);
+    ASSERT_TRUE(encoder.ToolInput(identity, tool_args, tracked_sink).has_value());
+    sample(0);
+    ASSERT_TRUE(encoder.ToolEnd(tracked_sink).has_value());
+    sample(0);
+
+    EXPECT_EQ(out.capacity(), reserved_cap) << "output buffer reallocated past needed_out";
+    EXPECT_LE(out.size(), needed_out);
+    EXPECT_LE(peak_tracked, admitted);
+    EXPECT_LE(peak_tracked, kGrant);
+    EXPECT_LE(peak_heap, admitted);
+    EXPECT_LE(peak_heap, kGrant);
+    EXPECT_THAT(out, HasSubstr("event: response.output_text.done\n"));
+    EXPECT_THAT(out, HasSubstr("event: response.function_call_arguments.done\n"));
+  }
+
+  // 2. Direct End() after 16 x 256B text deltas under a 48 KiB grant (with llmp metadata).
+  {
+    const std::size_t heap_base = ::mallinfo2().uordblks;
+    api::StreamEncoder encoder(api::StreamRoute::kResponses);
+    std::string out;
+    auto noop_sink = [](std::string_view) {};
+    ASSERT_TRUE(encoder.Start(identity, std::nullopt, noop_sink).has_value());
+    for (int i = 0; i < 16; ++i) {
+      ASSERT_TRUE(encoder.Text(identity, api::StreamText::kContent, delta, noop_sink).has_value());
+    }
+
+    api::Usage usage;
+    usage.prompt_tokens = 12;
+    usage.completion_tokens = 16;
+    usage.llmp = R"("media_fit":"ok")";
+
+    const std::uint64_t retained_before = encoder.RetainedBytes();
+    const auto est = encoder.EstimateEndMemory(identity, usage);
+    const std::uint64_t needed_out = out.size() + est.output_bytes;
+    const std::uint64_t old_cap = needed_out > out.capacity() ? out.capacity() : 0;
+    const std::uint64_t admitted =
+        retained_before + needed_out + est.retained_delta + est.scratch_bytes + old_cap;
+    ASSERT_LE(admitted, kGrant);
+
+    std::uint64_t peak_tracked = retained_before;
+    std::uint64_t peak_heap = 0;
+    std::string completed_event_json;
+    const auto sample = [&](std::uint64_t extra_live) {
+      peak_tracked = std::max<std::uint64_t>(
+          peak_tracked, encoder.RetainedBytes() + out.capacity() + extra_live);
+      const std::size_t now = ::mallinfo2().uordblks;
+      if (now > heap_base) {
+        peak_heap = std::max<std::uint64_t>(peak_heap, now - heap_base);
+      }
+    };
+
+    out.reserve(static_cast<std::size_t>(needed_out));
+    const std::size_t reserved_cap = out.capacity();
+    sample(0);
+    auto tracked_sink = [&](std::string_view event) {
+      sample(event.size());
+      append_chunk(out, event);
+      sample(event.size());
+      if (event.starts_with("event: response.completed\ndata: ")) {
+        const std::size_t prefix = std::string_view("event: response.completed\ndata: ").size();
+        completed_event_json = std::string(event.substr(prefix, event.size() - prefix - 2));
+      }
+    };
+    ASSERT_TRUE(
+        encoder.End(identity, api::StreamStop::kStop, usage, true, tracked_sink).has_value());
+    out.append("0\r\n\r\n");
+    sample(0);
+
+    EXPECT_EQ(out.capacity(), reserved_cap) << "output buffer reallocated past needed_out";
+    EXPECT_LE(out.size(), needed_out);
+    EXPECT_LE(peak_tracked, admitted);
+    EXPECT_LE(peak_tracked, kGrant);
+    EXPECT_LE(peak_heap, admitted);
+    EXPECT_LE(peak_heap, kGrant);
+
+    const auto parsed = json::Parse(completed_event_json);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().ToString();
+    const auto resp = parsed->root().find("response");
+    ASSERT_TRUE(resp.has_value());
+    ASSERT_TRUE(resp->find("llmp").has_value());
+    const auto output = resp->find("output");
+    ASSERT_TRUE(output.has_value());
+    EXPECT_EQ(output->size(), 1U);
+  }
+}
