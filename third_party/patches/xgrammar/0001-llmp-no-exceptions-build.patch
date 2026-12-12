@@ -1,0 +1,755 @@
+Llmpalooza's -fno-exceptions C++ core adaptation and build of XGrammar (slice M5-07a; D-017, D-057, D-066): adds llmp/CMakeLists.txt (with PICOJSON_DISABLE_EXCEPTION), replaces throw/try/catch and std::future in logging.h, json_parse.h, grammar_parser.cc, thread_pool.h, thread_safe_cache.h and utils.h, stubs unused FromLark, and adds exception-free Grammar::TryFromJSONSchema and Grammar::ValidateRegexPattern.
+
+diff --git a/cpp/grammar.cc b/cpp/grammar.cc
+index 59f4de0..c0ced8e 100644
+--- a/cpp/grammar.cc
++++ b/cpp/grammar.cc
+@@ -10,11 +10,12 @@
+ #include <optional>
+ #include <string>
++#include <unordered_set>
+ 
++#include "fsm_builder.h"
+ #include "grammar_functor.h"
+ #include "grammar_parser.h"
+ #include "grammar_printer.h"
+ #include "json_schema_converter.h"
+-#include "lark_converter.h"
+ #include "regex_converter.h"
+ #include "structural_tag.h"
+ #include "support/json_serializer.h"
+@@ -65,6 +66,42 @@ Grammar Grammar::FromJSONSchema(
+   return grammar;
+ }
+ 
++std::variant<Grammar, std::string> Grammar::TryFromJSONSchema(
++    const std::string& schema,
++    bool any_whitespace,
++    std::optional<int> indent,
++    std::optional<std::pair<std::string, std::string>> separators,
++    bool strict_mode,
++    std::optional<int> max_whitespace_cnt,
++    bool any_order
++) {
++  auto result = TryJSONSchemaToGrammar(
++      schema, any_whitespace, indent, separators, strict_mode, max_whitespace_cnt, any_order
++  );
++  if (std::holds_alternative<std::string>(result)) {
++    return std::get<std::string>(std::move(result));
++  }
++  return GrammarNormalizer::Apply(std::get<Grammar>(std::move(result)));
++}
++
++std::optional<std::string> Grammar::ValidateRegexPattern(const std::string& pattern) {
++  auto fsm_result = GrammarFSMBuilder::Regex(pattern, /*json_string=*/true);
++  if (fsm_result.IsErr()) {
++    return std::string(std::move(fsm_result).UnwrapErr().what());
++  }
++  auto fsm = std::move(fsm_result).Unwrap();
++  std::unordered_set<int> reachable_states;
++  fsm.GetReachableStates(&reachable_states);
++  bool language_is_empty =
++      std::none_of(reachable_states.begin(), reachable_states.end(), [&](int state) {
++        return fsm.IsEndState(state);
++      });
++  if (language_is_empty) {
++    return std::string("Regex pattern matches no valid JSON string");
++  }
++  return std::nullopt;
++}
++
+ Grammar Grammar::FromRegex(const std::string& regex, bool print_converted_ebnf) {
+   auto ebnf_string = RegexToEBNF(regex);
+   if (print_converted_ebnf) {
+@@ -74,11 +111,12 @@ Grammar Grammar::FromRegex(const std::string& regex, bool print_converted_ebnf)
+ }
+ 
+ Grammar Grammar::FromLark(
+-    const std::string& lark_string,
+-    const std::optional<TokenizerInfo>& tokenizer_info,
+-    const std::vector<NamedGrammar>& named_grammars
++    const std::string& /*lark_string*/,
++    const std::optional<TokenizerInfo>& /*tokenizer_info*/,
++    const std::vector<NamedGrammar>& /*named_grammars*/
+ ) {
+-  return LarkToGrammar(lark_string, tokenizer_info, named_grammars);
++  XGRAMMAR_LOG(FATAL) << "Lark grammars are not built in llmpalooza";
++  XGRAMMAR_UNREACHABLE();
+ }
+ 
+ std::variant<Grammar, StructuralTagError> Grammar::FromStructuralTag(
+diff --git a/cpp/grammar_parser.cc b/cpp/grammar_parser.cc
+index 1d00ec4..8c2be0d 100644
+--- a/cpp/grammar_parser.cc
++++ b/cpp/grammar_parser.cc
+@@ -8,8 +8,10 @@
+ #include <picojson.h>
+ 
+ #include <algorithm>
++#include <cerrno>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <string>
+@@ -252,13 +254,17 @@ EBNFLexer::Token EBNFLexer::Impl::ParseIdentifierOrBooleanToken() {
+       if (text.empty()) {
+         return false;
+       }
+-      try {
+-        *value = std::stod(text);
+-      } catch (const std::out_of_range&) {
+-        *value = std::numeric_limits<double>::infinity();
+-      } catch (const std::exception&) {
++      errno = 0;
++      char* end_ptr = nullptr;
++      double parsed = std::strtod(text.c_str(), &end_ptr);
++      if (end_ptr == text.c_str()) {
+         return false;
+       }
++      if (errno == ERANGE && (parsed == HUGE_VAL || parsed == -HUGE_VAL)) {
++        *value = std::numeric_limits<double>::infinity();
++      } else {
++        *value = parsed;
++      }
+       return true;
+     };
+     // Parse a comma-separated attribute list. Each attribute may appear at most once.
+diff --git a/cpp/json_schema_converter.cc b/cpp/json_schema_converter.cc
+index 918490b..2dd5fe4 100644
+--- a/cpp/json_schema_converter.cc
++++ b/cpp/json_schema_converter.cc
+@@ -959,20 +959,32 @@ Result<IntegerSpec, SchemaError> SchemaParser::ParseInteger(const picojson::obje
+     static const double PROBLEMATIC_MIN = -9223372036854776000.0;
+     static const double PROBLEMATIC_MAX = 9223372036854776000.0;
+     if (val == PROBLEMATIC_MIN) {
+-      XGRAMMAR_CHECK(false
+-      ) << "Integer exceeds minimum limit due to precision loss at 64-bit boundary";
++      return ResultErr<SchemaError>(
++          SchemaErrorType::kInvalidSchema,
++          "Integer exceeds minimum limit due to precision loss at 64-bit boundary"
++      );
+     }
+ 
+     if (val == PROBLEMATIC_MAX) {
+-      XGRAMMAR_CHECK(false
+-      ) << "Integer exceeds maximum limit due to precision loss at 64-bit boundary";
++      return ResultErr<SchemaError>(
++          SchemaErrorType::kInvalidSchema,
++          "Integer exceeds maximum limit due to precision loss at 64-bit boundary"
++      );
+     }
+     static const double MAX_INT64_AS_DOUBLE =
+         static_cast<double>(std::numeric_limits<int64_t>::max());
+     static const double MIN_INT64_AS_DOUBLE =
+         static_cast<double>(std::numeric_limits<int64_t>::min());
+-    XGRAMMAR_CHECK(val <= MAX_INT64_AS_DOUBLE) << "Integer exceeds maximum limit";
+-    XGRAMMAR_CHECK(val >= MIN_INT64_AS_DOUBLE) << "Integer exceeds minimum limit";
++    if (val > MAX_INT64_AS_DOUBLE) {
++      return ResultErr<SchemaError>(
++          SchemaErrorType::kInvalidSchema, "Integer exceeds maximum limit"
++      );
++    }
++    if (val < MIN_INT64_AS_DOUBLE) {
++      return ResultErr<SchemaError>(
++          SchemaErrorType::kInvalidSchema, "Integer exceeds minimum limit"
++      );
++    }
+     return ResultOk<int64_t>(static_cast<int64_t>(val));
+   };
+ 
+@@ -5061,6 +5073,64 @@ std::optional<JSONFormat> JSONFormatFromString(const std::string& format) {
+   return it->second;
+ }
+ 
++std::variant<Grammar, std::string> TryJSONSchemaToGrammar(
++    const std::string& schema,
++    bool any_whitespace,
++    std::optional<int> indent,
++    std::optional<std::pair<std::string, std::string>> separators,
++    bool strict_mode,
++    std::optional<int> max_whitespace_cnt,
++    bool any_order,
++    JSONFormat json_format,
++    std::vector<std::string> excludes
++) {
++  if (max_whitespace_cnt.has_value() && max_whitespace_cnt.value() <= 0) {
++    return std::string("max_whitespace_cnt must be positive.");
++  }
++  picojson::value schema_value;
++  std::string error = ParseJSON(schema_value, schema);
++  if (!error.empty()) {
++    return "Failed to parse JSON: " + error;
++  }
++  SchemaParser parser(schema_value, {strict_mode, json_format});
++  auto spec_result = parser.Parse(schema_value, "root");
++  if (spec_result.IsErr()) {
++    return std::string(std::move(spec_result).UnwrapErr().what());
++  }
++  auto spec = std::move(spec_result).Unwrap();
++  std::string ref_error;
++  auto ref_resolver = [&parser, &ref_error](
++                          const std::string& uri, const std::string& rule_name_hint
++                      ) -> SchemaSpecPtr {
++    auto result = parser.ResolveRef(uri, rule_name_hint);
++    if (result.IsErr()) {
++      if (ref_error.empty()) {
++        ref_error = std::move(result).UnwrapErr().what();
++      }
++      return SchemaSpec::Make(AnySpec{});
++    }
++    return std::move(result).Unwrap();
++  };
++
++  if (json_format != JSONFormat::kJSON) {
++    return "Unsupported JSONFormat in TryJSONSchemaToGrammar";
++  }
++  JSONSchemaConverter converter(
++      indent,
++      std::move(separators),
++      any_whitespace,
++      max_whitespace_cnt,
++      std::move(ref_resolver),
++      any_order,
++      std::move(excludes)
++  );
++  auto grammar = converter.Convert(spec);
++  if (!ref_error.empty()) {
++    return ref_error;
++  }
++  return grammar;
++}
++
+ Grammar JSONSchemaToGrammar(
+     const std::string& schema,
+     bool any_whitespace,
+diff --git a/cpp/json_schema_converter.h b/cpp/json_schema_converter.h
+index 3b91261..c3671c2 100644
+--- a/cpp/json_schema_converter.h
++++ b/cpp/json_schema_converter.h
+@@ -597,6 +597,18 @@ Grammar JSONSchemaToGrammar(
+     std::vector<std::string> excludes = {}
+ );
+ 
++std::variant<Grammar, std::string> TryJSONSchemaToGrammar(
++    const std::string& schema,
++    bool any_whitespace = true,
++    std::optional<int> indent = std::nullopt,
++    std::optional<std::pair<std::string, std::string>> separators = std::nullopt,
++    bool strict_mode = true,
++    std::optional<int> max_whitespace_cnt = std::nullopt,
++    bool any_order = false,
++    JSONFormat json_format = JSONFormat::kJSON,
++    std::vector<std::string> excludes = {}
++);
++
+ // ==================== Public API functions (backward compatible) ====================
+ 
+ /*!
+diff --git a/cpp/support/json_parse.h b/cpp/support/json_parse.h
+index 3deba69..53398bd 100644
+--- a/cpp/support/json_parse.h
++++ b/cpp/support/json_parse.h
+@@ -27,7 +27,8 @@ namespace detail {
+  */
+ class DepthGuardedParseContext {
+  public:
+-  DepthGuardedParseContext(picojson::value* out, int* depth) : out_(out), depth_(depth) {}
++  DepthGuardedParseContext(picojson::value* out, int* depth, std::string* depth_err = nullptr)
++      : out_(out), depth_(depth), depth_err_(depth_err) {}
+   DepthGuardedParseContext(const DepthGuardedParseContext&) = delete;
+   DepthGuardedParseContext& operator=(const DepthGuardedParseContext&) = delete;
+ 
+@@ -60,9 +61,18 @@ class DepthGuardedParseContext {
+   bool parse_array_item(picojson::input<Iter>& in, size_t) {
+     picojson::array& a = out_->get<picojson::array>();
+     a.push_back(picojson::value());
+-    RecursionGuard guard(depth_);
+-    DepthGuardedParseContext child(&a.back(), depth_);
+-    return picojson::_parse(child, in);
++    auto err = RecursionGuard::AddRecursionDepth(depth_);
++    if (err.has_value()) {
++      if (depth_err_ != nullptr && depth_err_->empty()) {
++        *depth_err_ = err->what();
++      }
++      RecursionGuard::SubtractRecursionDepth(depth_);
++      return false;
++    }
++    DepthGuardedParseContext child(&a.back(), depth_, depth_err_);
++    bool ok = picojson::_parse(child, in);
++    RecursionGuard::SubtractRecursionDepth(depth_);
++    return ok;
+   }
+   bool parse_array_stop(size_t) { return true; }
+   bool parse_object_start() {
+@@ -72,14 +82,24 @@ class DepthGuardedParseContext {
+   template <typename Iter>
+   bool parse_object_item(picojson::input<Iter>& in, const std::string& key) {
+     picojson::object& o = out_->get<picojson::object>();
+-    RecursionGuard guard(depth_);
+-    DepthGuardedParseContext child(&o[key], depth_);
+-    return picojson::_parse(child, in);
++    auto err = RecursionGuard::AddRecursionDepth(depth_);
++    if (err.has_value()) {
++      if (depth_err_ != nullptr && depth_err_->empty()) {
++        *depth_err_ = err->what();
++      }
++      RecursionGuard::SubtractRecursionDepth(depth_);
++      return false;
++    }
++    DepthGuardedParseContext child(&o[key], depth_, depth_err_);
++    bool ok = picojson::_parse(child, in);
++    RecursionGuard::SubtractRecursionDepth(depth_);
++    return ok;
+   }
+ 
+  private:
+   picojson::value* out_;
+   int* depth_;
++  std::string* depth_err_;
+ };
+ 
+ }  // namespace detail
+@@ -93,13 +113,16 @@ class DepthGuardedParseContext {
+ template <typename Iter>
+ inline Iter ParseJSON(picojson::value& out, Iter begin, Iter end, std::string* err) {
+   int depth = 0;
+-  detail::DepthGuardedParseContext ctx(&out, &depth);
+-  try {
+-    return picojson::_parse(ctx, begin, end, err);
+-  } catch (const LogFatalError& error) {
+-    *err = error.what();
++  std::string depth_err;
++  detail::DepthGuardedParseContext ctx(&out, &depth, &depth_err);
++  Iter result = picojson::_parse(ctx, begin, end, err);
++  if (!depth_err.empty()) {
++    if (err != nullptr) {
++      *err = depth_err;
++    }
+     return begin;
+   }
++  return result;
+ }
+ 
+ /*!
+diff --git a/cpp/support/logging.h b/cpp/support/logging.h
+index 27bd300..f820e07 100644
+--- a/cpp/support/logging.h
++++ b/cpp/support/logging.h
+@@ -6,6 +6,7 @@
+ #ifndef XGRAMMAR_SUPPORT_LOGGING_H_
+ #define XGRAMMAR_SUPPORT_LOGGING_H_
+ 
++#include <cstdlib>
+ #include <ctime>
+ #include <iomanip>
+ #include <iostream>
+@@ -94,7 +95,11 @@ class LogFatal {
+ #pragma disagnostic push
+ #pragma warning(disable : 4722)
+ #endif
++#if defined(__cpp_exceptions)
+   [[noreturn]] ~LogFatal() noexcept(false) { LogFatalImpl(file_, lineno_, stream_.str()); }
++#else
++  [[noreturn]] ~LogFatal() { LogFatalImpl(file_, lineno_, stream_.str()); }
++#endif
+ #ifdef _MSC_VER
+ #pragma disagnostic pop
+ #endif
+@@ -139,10 +144,14 @@ class LogFatal {
+ #pragma disagnostic push
+ #pragma warning(disable : 4722)
+ #endif
++#if defined(__cpp_exceptions)
+   [[noreturn]] ~LogFatal() noexcept(false) {
+     GetEntry().Finalize();
+     throw;
+   }
++#else
++  [[noreturn]] ~LogFatal() { GetEntry().Finalize(); }
++#endif
+ #ifdef _MSC_VER
+ #pragma disagnostic pop
+ #endif
+@@ -155,10 +164,18 @@ class LogFatal {
+       this->file_ = file;
+       this->lineno_ = lineno;
+     }
++#if defined(__cpp_exceptions)
+     [[noreturn]] LogFatalError Finalize() noexcept(false) {
+       LogFatalError error(file_, lineno_, stream_.str());
+       throw error;
+     }
++#else
++    [[noreturn]] void Finalize() {
++      LogFatalError error(file_, lineno_, stream_.str());
++      std::cerr << error.what();
++      std::abort();
++    }
++#endif
+     std::ostringstream stream_;
+     std::string file_;
+     int lineno_;
+diff --git a/cpp/support/thread_pool.h b/cpp/support/thread_pool.h
+index 6bbec3c..f895d22 100644
+--- a/cpp/support/thread_pool.h
++++ b/cpp/support/thread_pool.h
+@@ -9,7 +9,9 @@
+ #include <condition_variable>
+ #include <exception>
+ #include <functional>
++#if defined(__cpp_exceptions)
+ #include <future>
++#endif
+ #include <mutex>
+ #include <queue>
+ #include <thread>
+@@ -52,6 +54,7 @@ class ThreadPool {
+             task = std::move(task_queue_.front());
+             task_queue_.pop();
+           }
++#if defined(__cpp_exceptions)
+           try {
+             task();
+           } catch (...) {
+@@ -60,6 +63,9 @@ class ThreadPool {
+               first_exception_ = std::current_exception();
+             }
+           }
++#else
++          task();
++#endif
+           TaskComplete();
+         }
+       });
+@@ -75,6 +81,7 @@ class ThreadPool {
+    * \return std::shared_future containing the result of the function call
+    * \note Tasks are executed in FIFO order but may complete in any order.
+    */
++#if defined(__cpp_exceptions)
+   template <class F, class... Args>
+   auto Submit(F&& f, Args&&... args) -> std::shared_future<std::invoke_result_t<F, Args...>> {
+     using return_type = std::invoke_result_t<F, Args...>;
+@@ -97,6 +104,7 @@ class ThreadPool {
+     queue_condition_.notify_one();
+     return res;
+   }
++#endif
+ 
+   /*!
+    * \brief Add a new task to be executed by the thread pool without returning a future.
+@@ -172,6 +180,7 @@ class ThreadPool {
+   }
+ 
+   void RethrowTaskException() {
++#if defined(__cpp_exceptions)
+     std::exception_ptr exception;
+     {
+       std::unique_lock<std::mutex> lock(queue_mutex_);
+@@ -180,6 +189,7 @@ class ThreadPool {
+     if (exception) {
+       std::rethrow_exception(exception);
+     }
++#endif
+   }
+ 
+   void TaskComplete() {
+diff --git a/cpp/support/thread_safe_cache.h b/cpp/support/thread_safe_cache.h
+index 28859db..c30e19f 100644
+--- a/cpp/support/thread_safe_cache.h
++++ b/cpp/support/thread_safe_cache.h
+@@ -8,9 +8,10 @@
+ 
+ #include <atomic>
+ #include <chrono>  // IWYU pragma: keep
++#include <condition_variable>
+ #include <cstddef>
+ #include <functional>
+-#include <future>
++#include <memory>
+ #include <mutex>
+ #include <optional>
+ #include <shared_mutex>
+@@ -281,9 +282,37 @@ class ThreadSafeLRUCache {
+   std::size_t MaxMemorySize() const { return max_size_; }
+   std::size_t MemorySize() const { return current_size_; }
+ 
++  struct ReadySlot {
++    std::mutex mutex;
++    std::condition_variable cv;
++    bool ready = false;
++    std::optional<SizedValue> value;
++
++    const SizedValue& Wait() {
++      std::unique_lock<std::mutex> lock(mutex);
++      cv.wait(lock, [this] { return ready; });
++      return *value;
++    }
++
++    bool IsReady() {
++      std::lock_guard<std::mutex> lock(mutex);
++      return ready;
++    }
++
++    void Set(SizedValue v) {
++      {
++        std::lock_guard<std::mutex> lock(mutex);
++        value = std::move(v);
++        ready = true;
++      }
++      cv.notify_all();
++    }
++  };
++  using SlotPtr = std::shared_ptr<ReadySlot>;
++
+   Value Get(const Key& key) {
+-    auto future = GetFuture(key);
+-    return future.get().value;
++    auto slot = GetSlot(key);
++    return slot->Wait().value;
+   }
+ 
+   void Clear() {
+@@ -294,73 +323,51 @@ class ThreadSafeLRUCache {
+     else
+       cache_.LRUEvict(
+           [] { return true; },
+-          [&](const std::shared_future<SizedValue>& value) {
+-            // always evict and block until the value is ready
+-            try {
+-              current_size_ -= value.get().size;
+-            } catch (...) {
+-              // fine, just ignore the exception, size is not updated
+-            }
++          [&](const SlotPtr& slot) {
++            current_size_ -= slot->Wait().size;
+             return true;
+           }
+       );
+   }
+ 
+  private:
+-  std::shared_future<SizedValue> GetFuture(const Key& key) {
+-    if (this->max_size_ == kUnlimitedSize) return GetFutureUnlimited(key);
++  SlotPtr GetSlot(const Key& key) {
++    if (this->max_size_ == kUnlimitedSize) return GetSlotUnlimited(key);
+     auto& map = cache_.GetMap();
+ 
+     {
+       auto lock_map = std::shared_lock{map_mutex_};
+       auto it = map.find(key);
+       if (it != map.end()) {
+-        // We only need to hold LRU lock when shared lock is held here.
+-        // When unique lock of map_mutex_ is held, only 1 thread can access the
+-        // LRU list at the same time, so we do not need to hold the LRU lock then.
+         const auto lock_lru = std::lock_guard{lru_mutex_};
+         return cache_.LRUVisit(*it);
+       }
+     }
+ 
+-    auto task = std::packaged_task<SizedValue()>{[this, &key] {
+-      auto value = computer_(key);
+-      auto result = SizedValue{value, size_estimator_(value)};
+-      current_size_ += result.size;
+-      return result;
+-    }};
+-
+     auto lock_map = std::unique_lock{map_mutex_};
+     auto [it, success] = map.try_emplace(key);
+     if (!success) return cache_.LRUVisit(*it);
+ 
+-    // in this case, we insert the task, and we need to compute the value
+-    auto future = task.get_future().share();
+-
+-    // perform eviction if the cache is full
+-    cache_.LRUInit(*it, future);
++    auto slot = std::make_shared<ReadySlot>();
++    cache_.LRUInit(*it, slot);
+     cache_.LRUEvict(
+         [&] { return current_size_ > max_size_; },
+-        [&](const std::shared_future<SizedValue>& value) {
+-          using namespace std::chrono_literals;
+-          // if not ready, then do not wait and block here
+-          if (value.wait_for(0s) != std::future_status::ready) return false;
+-          try {
+-            current_size_ -= value.get().size;
+-          } catch (...) {
+-            // fine, just ignore the exception, size is not updated
+-          }
++        [&](const SlotPtr& victim) {
++          if (!victim->IsReady()) return false;
++          current_size_ -= victim->Wait().size;
+           return true;
+         }
+     );
+ 
+-    // perform the costly computation outside all locks
+     lock_map.unlock();
+-    task();
+-    return future;
++    auto value = computer_(key);
++    auto result = SizedValue{value, size_estimator_(value)};
++    current_size_ += result.size;
++    slot->Set(std::move(result));
++    return slot;
+   }
+ 
+-  std::shared_future<SizedValue> GetFutureUnlimited(const Key& key) {
++  SlotPtr GetSlotUnlimited(const Key& key) {
+     auto& map = cache_.GetMap();
+ 
+     {
+@@ -369,31 +376,26 @@ class ThreadSafeLRUCache {
+       if (it != map.end()) return it->second.value;
+     }
+ 
+-    auto task = std::packaged_task<SizedValue()>{[this, &key] {
+-      auto value = computer_(key);
+-      auto result = SizedValue{value, size_estimator_(value)};
+-      current_size_ += result.size;
+-      return result;
+-    }};
+-
+     auto lock_map = std::unique_lock{map_mutex_};
+     auto [it, success] = map.try_emplace(key);
+     if (!success) return it->second.value;
+ 
+-    auto future = task.get_future().share();
+-    it->second.value = future;
++    auto slot = std::make_shared<ReadySlot>();
++    it->second.value = slot;
+ 
+-    // perform the costly computation outside all locks
+     lock_map.unlock();
+-    task();
+-    return future;
++    auto value = computer_(key);
++    auto result = SizedValue{value, size_estimator_(value)};
++    current_size_ += result.size;
++    slot->Set(std::move(result));
++    return slot;
+   }
+ 
+  private:
+   const std::size_t max_size_;
+   const Computer computer_;
+   const SizeEstimator size_estimator_;
+-  details::LRUCacheImpl<Key, std::shared_future<SizedValue>> cache_;
++  details::LRUCacheImpl<Key, SlotPtr> cache_;
+   std::atomic_size_t current_size_{0};
+   std::shared_mutex map_mutex_;
+   std::mutex lru_mutex_;
+diff --git a/cpp/support/utils.h b/cpp/support/utils.h
+index d8c974a..fe7b437 100644
+--- a/cpp/support/utils.h
++++ b/cpp/support/utils.h
+@@ -420,7 +420,11 @@ constexpr bool EqualByMembers(const T& lhs, const T& rhs) noexcept {
+  */
+ template <typename... Args>
+ [[noreturn]] void ThrowVariantError(const std::variant<Args...>& error_variant) {
++#if defined(__cpp_exceptions)
+   std::visit([](const auto& e) { throw e; }, error_variant);
++#else
++  std::visit([](const auto& e) { XGRAMMAR_LOG(FATAL) << e.what(); }, error_variant);
++#endif
+   XGRAMMAR_UNREACHABLE();
+ }
+ 
+diff --git a/include/xgrammar/grammar.h b/include/xgrammar/grammar.h
+index 121f074..2061300 100644
+--- a/include/xgrammar/grammar.h
++++ b/include/xgrammar/grammar.h
+@@ -128,6 +128,26 @@ class Grammar {
+       bool any_order = false
+   );
+ 
++  /*!
++   * \brief Exception-free variant of FromJSONSchema returning either the normalized Grammar
++   * or an error message string.
++   */
++  static std::variant<Grammar, std::string> TryFromJSONSchema(
++      const std::string& schema,
++      bool any_whitespace = true,
++      std::optional<int> indent = std::nullopt,
++      std::optional<std::pair<std::string, std::string>> separators = std::nullopt,
++      bool strict_mode = true,
++      std::optional<int> max_whitespace_cnt = std::nullopt,
++      bool any_order = false
++  );
++
++  /*!
++   * \brief Validate a JSON Schema regex pattern against XGrammar's FSM regex engine without
++   * throwing or aborting. Returns std::nullopt on success or an error message on failure.
++   */
++  static std::optional<std::string> ValidateRegexPattern(const std::string& pattern);
++
+   /*!
+    * \brief Construct a grammar from a regular expression string.
+    * \param regex The regular expression string.
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..e3974d9
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,60 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's C++ core build of XGrammar (slice M5-07a; D-017, D-057, D-066):
++# static library `llmp_xgrammar` with no Python/nanobind/torch/CUDA/Lark/cpptrace
++# bindings, compiled under -fno-exceptions.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_xgrammar LANGUAGES CXX)
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH root)
++
++set(XGRAMMAR_CORE_SOURCES
++  "${root}/cpp/compiled_grammar.cc"
++  "${root}/cpp/config.cc"
++  "${root}/cpp/converter_ext/cohere.cc"
++  "${root}/cpp/converter_ext/deepseek.cc"
++  "${root}/cpp/converter_ext/gemma.cc"
++  "${root}/cpp/converter_ext/glm.cc"
++  "${root}/cpp/converter_ext/kimi_k3.cc"
++  "${root}/cpp/converter_ext/minimax.cc"
++  "${root}/cpp/converter_ext/minimax_m3.cc"
++  "${root}/cpp/converter_ext/qwen.cc"
++  "${root}/cpp/earley_parser.cc"
++  "${root}/cpp/fsm.cc"
++  "${root}/cpp/fsm_builder.cc"
++  "${root}/cpp/grammar.cc"
++  "${root}/cpp/grammar_builder.cc"
++  "${root}/cpp/grammar_compiler.cc"
++  "${root}/cpp/grammar_functor.cc"
++  "${root}/cpp/grammar_matcher.cc"
++  "${root}/cpp/grammar_parser.cc"
++  "${root}/cpp/grammar_printer.cc"
++  "${root}/cpp/json_schema_converter.cc"
++  "${root}/cpp/regex_converter.cc"
++  "${root}/cpp/structural_tag.cc"
++  "${root}/cpp/suffix_automata.cc"
++  "${root}/cpp/support/logging.cc"
++  "${root}/cpp/support/recursion_guard.cc"
++  "${root}/cpp/testing.cc"
++  "${root}/cpp/tokenizer_info.cc"
++)
++
++add_library(llmp_xgrammar STATIC ${XGRAMMAR_CORE_SOURCES})
++target_compile_features(llmp_xgrammar PUBLIC cxx_std_17)
++target_include_directories(llmp_xgrammar SYSTEM PUBLIC
++  "${root}/include"
++  "${root}/3rdparty/picojson"
++)
++target_include_directories(llmp_xgrammar PRIVATE "${root}/cpp")
++target_link_libraries(llmp_xgrammar PUBLIC llmp_dlpack)
++target_compile_definitions(llmp_xgrammar PUBLIC
++  PICOJSON_DISABLE_EXCEPTION
++  XGRAMMAR_ENABLE_CPPTRACE=0
++  XGRAMMAR_ENABLE_INTERNAL_CHECK=0
++)
++target_compile_options(llmp_xgrammar PRIVATE
++  -Wno-unused-parameter
++  -Wno-sign-compare
++  -Wno-missing-field-initializers
++)

@@ -1,0 +1,22 @@
+Llmpalooza's build of DLPack's header (slice M5-07a; D-017, D-057): adds llmp/CMakeLists.txt, which the source lock adds as the component's project. No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,14 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's use of DLPack's C header for XGrammar's bitmask tensor API
++# (slice M5-07a; D-017, D-057). third_party/patches/dlpack/ adds this file to
++# the pinned tree, and the source lock adds this directory. Header-only:
++#
++#   llmp_dlpack  interface library; its include directory holds dlpack/dlpack.h.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_dlpack LANGUAGES CXX)
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH root)
++add_library(llmp_dlpack INTERFACE)
++target_include_directories(llmp_dlpack INTERFACE "${root}/include")

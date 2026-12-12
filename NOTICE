@@ -110,5 +110,14 @@ under the FreeType License (FTL) and MIT (include/freetype/internal/fthash.h).
 Portions of this software are copyright © 2026 The FreeType Project
 (https://freetype.org).  All rights reserved.
 
+The constrained-output engine (src/grammar/) links the XGrammar C++ core
+(third_party/sources.lock.json, commit 614ab01d2af3fdfdde73ae3e4171a7f36db45c23),
+Copyright (c) 2024 by XGrammar Contributors, under the Apache License, Version 2.0,
+together with DLPack (commit bbd2f4d32427e548797929af08cfe2a9cbb3cf12, Apache-2.0)
+and vendored PicoJSON (3rdparty/picojson/picojson.h), Copyright 2009-2010 Cybozu
+Labs, Inc. and Copyright 2011-2014 Kazuho Oku, under the BSD 2-Clause License
+(LICENSES/BSD-2-Clause.txt). Reviewed -fno-exceptions adaptations are recorded in
+third_party/patches/xgrammar/0001-llmp-no-exceptions-build.patch.
+
 Binary packages also carry the notices of the third-party components their
 build incorporates, recorded in docs/licensing.md.

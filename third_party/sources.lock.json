@@ -1910,6 +1910,157 @@
         "obligations": "Binary redistribution must reproduce the copyright and permission notice (the package's third-party notices carry LICENSE-MIT). No source offer and no endorsement clause apply."
       },
       "verification": "Pinned to 8.3.3 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (fast_float-8.3.3.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: three license texts are offered; MIT is chosen."
+    },
+    "dlpack": {
+      "version": "1.0-bbd2f4d",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "core",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/dmlc/dlpack",
+        "commit": "bbd2f4d32427e548797929af08cfe2a9cbb3cf12"
+      },
+      "archive": {
+        "file": "dlpack-bbd2f4d32427e548797929af08cfe2a9cbb3cf12.tar.gz",
+        "urls": [
+          "https://codeload.github.com/dmlc/dlpack/tar.gz/bbd2f4d32427e548797929af08cfe2a9cbb3cf12"
+        ],
+        "sha256": "f5dcb30f8a3d1a41d48b5d5b3fe1631dfce11de76f9e7e5bd22c6dc75a758885",
+        "size": 190029,
+        "keep": [
+          "LICENSE",
+          "include/dlpack/dlpack.h"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/dlpack/0001-llmp-build.patch",
+          "sha256": "3e42af6829663c3b00174c49f25d2baf9532fd993a4beafa44c1f83f5952fc4c"
+        }
+      ],
+      "tree_sha256": "31289ac8aa36156e0714534cc4128b25481b73aee65480f32541c6a771086f78",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_dlpack"
+        ]
+      },
+      "license": {
+        "expression": "Apache-2.0",
+        "files": [
+          "LICENSE"
+        ],
+        "notices": [
+          "LICENSE"
+        ],
+        "scope": "Header-only C ABI struct definition include/dlpack/dlpack.h used by XGrammar's bitmask tensor API. Only patched llmp/CMakeLists.txt executes from the prepared component, defining interface target llmp_dlpack.",
+        "evidence": "Audited in docs/xgrammar-audit.md at XGrammar submodule commit bbd2f4d32427e548797929af08cfe2a9cbb3cf12. Root LICENSE is Apache-2.0; include/dlpack/dlpack.h carries Apache-2.0 header terms.",
+        "obligations": "Binary redistribution reproduces the Apache-2.0 license notice in third-party notices. No source offer is owed."
+      },
+      "verification": "Pinned to the exact DLPack submodule commit bbd2f4d32427e548797929af08cfe2a9cbb3cf12 audited in docs/xgrammar-audit.md. Archive verified by SHA-256 and size; tree_sha256 computed by tools/llmp_sources.py over the kept header, LICENSE, and patch 0001."
+    },
+    "xgrammar": {
+      "version": "0.1-614ab01",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "core",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/mlc-ai/xgrammar",
+        "commit": "614ab01d2af3fdfdde73ae3e4171a7f36db45c23"
+      },
+      "archive": {
+        "file": "xgrammar-614ab01d2af3fdfdde73ae3e4171a7f36db45c23.tar.gz",
+        "urls": [
+          "https://codeload.github.com/mlc-ai/xgrammar/tar.gz/614ab01d2af3fdfdde73ae3e4171a7f36db45c23"
+        ],
+        "sha256": "03283c5d3acd266b8a2d42b9cdaee5a010c385e5951404aa252cfaefd2bb43f2",
+        "size": 1323203,
+        "keep": [
+          "3rdparty/picojson/picojson.h",
+          "LICENSE",
+          "NOTICE",
+          "cpp/compiled_grammar.cc",
+          "cpp/compiled_grammar_impl.h",
+          "cpp/config.cc",
+          "cpp/converter_ext",
+          "cpp/earley_parser.cc",
+          "cpp/earley_parser.h",
+          "cpp/ebnf_script_creator.h",
+          "cpp/fsm.cc",
+          "cpp/fsm.h",
+          "cpp/fsm_builder.cc",
+          "cpp/fsm_builder.h",
+          "cpp/grammar.cc",
+          "cpp/grammar_builder.cc",
+          "cpp/grammar_builder.h",
+          "cpp/grammar_compiler.cc",
+          "cpp/grammar_functor.cc",
+          "cpp/grammar_functor.h",
+          "cpp/grammar_impl.h",
+          "cpp/grammar_matcher.cc",
+          "cpp/grammar_parser.cc",
+          "cpp/grammar_parser.h",
+          "cpp/grammar_printer.cc",
+          "cpp/grammar_printer.h",
+          "cpp/json_schema_converter.cc",
+          "cpp/json_schema_converter.h",
+          "cpp/json_schema_converter_ext.h",
+          "cpp/regex_converter.cc",
+          "cpp/regex_converter.h",
+          "cpp/structural_tag.cc",
+          "cpp/structural_tag.h",
+          "cpp/suffix_automata.cc",
+          "cpp/suffix_automata.h",
+          "cpp/support",
+          "cpp/testing.cc",
+          "cpp/testing.h",
+          "cpp/tokenizer_info.cc",
+          "cpp/tokenizer_info_impl.h",
+          "include"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/xgrammar/0001-llmp-no-exceptions-build.patch",
+          "sha256": "31768dd5ac651ab3ab6d07ea5557e9baf03248c088e95c685a82a1b575688319"
+        }
+      ],
+      "tree_sha256": "9417c253214bd6d4e9d85364f9de6cc739f7ee8c360bf2eacacb014ca94fd525",
+      "depends": [
+        "dlpack"
+      ],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_xgrammar"
+        ]
+      },
+      "license": {
+        "expression": "Apache-2.0 AND BSD-2-Clause",
+        "files": [
+          "LICENSE",
+          "NOTICE",
+          "3rdparty/picojson/picojson.h"
+        ],
+        "notices": [
+          "LICENSE",
+          "NOTICE",
+          "3rdparty/picojson/picojson.h:1-27"
+        ],
+        "scope": "C++ core static library llmp_xgrammar built by patched llmp/CMakeLists.txt under -fno-exceptions (D-066): cpp/*.cc (excluding cpp/tvm_ffi and cpp/lark_converter.cc), cpp/converter_ext/*.cc, cpp/support/*.cc, include/xgrammar/*.h, and vendored 3rdparty/picojson/picojson.h, linking llmp_dlpack. Python/nanobind/torch/CUDA bindings, GoogleTest, and cpptrace are excluded by archive.keep and never built.",
+        "evidence": "Audited in docs/xgrammar-audit.md at immutable commit 614ab01d2af3fdfdde73ae3e4171a7f36db45c23 (2026-10-18). Root LICENSE is Apache-2.0 and NOTICE attributes XGrammar to its contributors. Vendored 3rdparty/picojson/picojson.h lines 1-27 carry BSD-2-Clause terms (Copyright 2009-2010 Cybozu Labs, Inc., Copyright 2011-2014 Kazuho Oku).",
+        "obligations": "Binary packages reproduce XGrammar's Apache-2.0 LICENSE and NOTICE and PicoJSON's BSD-2-Clause notice (3rdparty/picojson/picojson.h:1-27) in third-party notices. NOTICE records the reviewed -fno-exceptions patch. No source offer is owed."
+      },
+      "verification": "Pinned to the audited immutable commit 614ab01d2af3fdfdde73ae3e4171a7f36db45c23 (docs/xgrammar-audit.md). Archive verified by SHA-256 and size; patch 0001 applies cleanly with exact hunk positions via tools/llmp_sources.py and compiles cleanly under -fno-exceptions."
     }
   }
 }
