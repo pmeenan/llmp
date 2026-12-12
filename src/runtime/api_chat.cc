@@ -1365,6 +1365,10 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
       request.messages.back().role != Role::kTool) {
     return Bad("the last message must be the user's or a tool result", "messages");
   }
+  if (request.structured_output.has_value() && request.stop != nullptr) {
+    return Bad("stop cannot be combined with structured output constraints", "stop",
+               "incompatible_stop_with_structured_output");
+  }
   auto tools = ParseTools(root, ignored, memory, charge);
   if (!tools) return std::unexpected(tools.error());
   request.tools = std::move(*tools);

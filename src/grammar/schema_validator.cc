@@ -312,6 +312,7 @@ class SchemaValidator {
 
     // Validate type.
     bool is_integer_type = false;
+    bool has_number_type = false;
     if (auto type_val = node.find("type"); type_val.has_value()) {
       if (type_val->is_string()) {
         const std::string_view t = type_val->string();
@@ -320,6 +321,7 @@ class SchemaValidator {
               ErrorCode::kInvalidSchema, path + ": invalid type '" + std::string(t) + "'"));
         }
         is_integer_type = (t == "integer");
+        has_number_type = (t == "number");
       } else if (type_val->is_array()) {
         if (type_val->size() == 0) {
           return std::unexpected(
@@ -338,6 +340,8 @@ class SchemaValidator {
           }
           if (elem.string() == "integer") {
             is_integer_type = true;
+          } else if (elem.string() == "number") {
+            has_number_type = true;
           }
         }
       } else {
@@ -541,11 +545,45 @@ class SchemaValidator {
             MakeError(ErrorCode::kInvalidSchema, path + ": integer minimum exceeds maximum"));
       }
       if (auto v = node.find("multipleOf"); v.has_value()) {
+        if (has_number_type) {
+          return std::unexpected(MakeError(
+              ErrorCode::kUnsupportedSchema,
+              path + ": 'multipleOf' is not supported when 'type' includes 'number'"));
+        }
         auto parsed = ParseSafeIntegerBound(*v, "multipleOf", path);
         if (!parsed) return std::unexpected(parsed.error());
         if (*parsed <= 0) {
           return std::unexpected(
               MakeError(ErrorCode::kInvalidSchema, path + ": 'multipleOf' must be positive"));
+        }
+        // XGrammar silently ignores integer multipleOf > 1024, or multipleOf
+        // combined with a one-sided bound or a range width > 10000.
+        constexpr std::int64_t kMaxIntegerMultipleOf = 1024;
+        constexpr std::int64_t kMaxIntegerMultipleOfRangeWidth = 10000;
+        if (*parsed > kMaxIntegerMultipleOf) {
+          return std::unexpected(MakeError(
+              ErrorCode::kUnsupportedSchema,
+              path + ": integer 'multipleOf' above 1024 is not supported"));
+        }
+        if (lo.has_value() || hi.has_value()) {
+          if (!lo.has_value() || !hi.has_value() ||
+              static_cast<__int128>(*hi) - static_cast<__int128>(*lo) >
+                  kMaxIntegerMultipleOfRangeWidth) {
+            return std::unexpected(MakeError(
+                ErrorCode::kUnsupportedSchema,
+                path + ": 'multipleOf' combined with unbounded or wide integer range is not "
+                       "supported"));
+          }
+          const __int128 m = *parsed;
+          const __int128 lo128 = *lo;
+          const __int128 hi128 = *hi;
+          const __int128 rem = ((lo128 % m) + m) % m;
+          const __int128 first = (rem == 0) ? lo128 : (lo128 + (m - rem));
+          if (first > hi128) {
+            return std::unexpected(MakeError(
+                ErrorCode::kInvalidSchema,
+                path + ": integer range contains no value satisfying 'multipleOf'"));
+          }
         }
       }
     } else {
@@ -596,6 +634,9 @@ class SchemaValidator {
           return std::unexpected(
               MakeError(ErrorCode::kInvalidSchema, path + ": 'multipleOf' must be positive"));
         }
+        return std::unexpected(MakeError(
+            ErrorCode::kUnsupportedSchema,
+            path + ": 'multipleOf' is not supported for non-integer numeric schemas"));
       }
     }
 
@@ -614,6 +655,11 @@ class SchemaValidator {
           return std::unexpected(MakeError(ErrorCode::kInvalidSchema,
                                            path + ": '" + std::string(comb) +
                                                "' must be a non-empty array"));
+        }
+        if (comb == "allOf" && arr->size() > 1) {
+          return std::unexpected(MakeError(
+              ErrorCode::kUnsupportedSchema,
+              path + ": 'allOf' with multiple branches is not supported"));
         }
         for (std::size_t i = 0; i < arr->size(); ++i) {
           const std::string child_path =

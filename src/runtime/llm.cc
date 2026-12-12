@@ -3253,4 +3253,27 @@ Status Llm::RestoreState(Branch& branch, SnapshotStore& store, const StateSnapsh
   return {};
 }
 
+std::expected<grammar::VocabularyAdapter, grammar::Error> Llm::GrammarVocabulary() const {
+  {
+    std::lock_guard<std::mutex> lock(grammar_vocab_mu_);
+    if (auto cached = grammar::VocabularyAdapter::FromSharedImpl(grammar_vocab_.lock())) {
+      return std::move(*cached);
+    }
+  }
+  std::vector<tokenizer::TokenId> stop_ids(stops_.begin(), stops_.end());
+  stop_ids.insert(stop_ids.end(), chat_stops_.begin(), chat_stops_.end());
+  auto vocab = grammar::VocabularyAdapter::FromTokenizer(tokenizer(), stop_ids);
+  if (!vocab) {
+    return std::unexpected(std::move(vocab.error()));
+  }
+  {
+    std::lock_guard<std::mutex> lock(grammar_vocab_mu_);
+    if (auto cached = grammar::VocabularyAdapter::FromSharedImpl(grammar_vocab_.lock())) {
+      return std::move(*cached);
+    }
+    grammar_vocab_ = vocab->impl();
+  }
+  return vocab;
+}
+
 }  // namespace llmp::runtime

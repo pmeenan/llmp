@@ -72,6 +72,19 @@ class GrammarConstraint {
   bool refused_ = false;
 };
 
+// Validates that any strict: true tool definitions in `request` are paired with
+// an enforceable tool_choice (named tool or single-tool required, and not
+// combined with structured_output). Returns a 400 invalid_request_error with
+// code "unsupported_strict_tool_choice" when strict enforcement cannot be
+// guaranteed.
+std::optional<api::Error> ValidateStrictToolChoice(const api::ChatRequest& request);
+
+// Validates a parsed tool call's JSON argument object against a compiled
+// kStrictToolArguments grammar. Returns true iff the entire JSON string is
+// accepted and completes the schema root rule.
+bool ValidateStrictToolArguments(const grammar::CompiledGrammarHandle& compiled,
+                                 std::string_view arguments_json);
+
 // Derives a GrammarSpec from a normalized ChatRequest (structured_output or
 // strict: true tool arguments). Returns nullopt when unconstrained.
 std::optional<grammar::GrammarSpec> BuildGrammarSpec(const api::ChatRequest& request);

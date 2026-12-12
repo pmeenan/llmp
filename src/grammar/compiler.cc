@@ -31,6 +31,32 @@
 namespace llmp::grammar {
 namespace {
 
+struct VocabKey {
+  std::string vocab_digest;
+  std::vector<std::int32_t> stop_token_ids;
+
+  bool operator==(const VocabKey&) const = default;
+
+  std::size_t KeyBytes() const {
+    return sizeof(VocabKey) + vocab_digest.capacity() +
+           stop_token_ids.capacity() * sizeof(std::int32_t);
+  }
+};
+
+struct VocabKeyHash {
+  std::size_t operator()(const VocabKey& k) const noexcept {
+    std::size_t h = std::hash<std::string>{}(k.vocab_digest);
+    auto mix = [&](std::size_t v) {
+      h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
+    };
+    mix(k.stop_token_ids.size());
+    for (std::int32_t id : k.stop_token_ids) {
+      mix(static_cast<std::size_t>(static_cast<std::uint32_t>(id)));
+    }
+    return h;
+  }
+};
+
 struct CacheKey {
   std::string vocab_digest;
   GrammarKind kind = GrammarKind::kJsonObject;
@@ -181,14 +207,22 @@ std::optional<std::expected<CompiledGrammarHandle, Error>> CompileHandle::TryTak
 // -------------------- GrammarCompiler --------------------
 
 struct GrammarCompiler::Impl {
+  struct SharedVocabEntry {
+    std::shared_ptr<const VocabularyAdapter::Impl> vocab;
+    std::size_t ref_count = 0;
+    std::size_t memory_bytes = 0;
+  };
+
   struct CacheEntry {
     CacheKey key;
+    VocabKey vocab_key;
     std::shared_ptr<const CompiledGrammarHandle::Impl> value;
     std::size_t entry_bytes = 0;
   };
 
   struct CompileJob {
     CacheKey key;
+    VocabKey vocab_key;
     std::shared_ptr<const VocabularyAdapter::Impl> vocab;
     std::shared_ptr<CompileHandle::State> state;
   };
@@ -240,28 +274,79 @@ struct GrammarCompiler::Impl {
     return it->second->value;
   }
 
-  void CachePutLocked(const CacheKey& key,
+  std::shared_ptr<const VocabularyAdapter::Impl> CanonicalizeVocabLocked(
+      const VocabKey& vocab_key, const std::shared_ptr<const VocabularyAdapter::Impl>& incoming) {
+    if (auto it = cached_vocabs.find(vocab_key); it != cached_vocabs.end() && it->second.vocab) {
+      return it->second.vocab;
+    }
+    if (auto it = active_vocabs.find(vocab_key); it != active_vocabs.end()) {
+      if (auto shared = it->second.lock()) {
+        return shared;
+      }
+      active_vocabs.erase(it);
+    }
+    active_vocabs.emplace(vocab_key, incoming);
+    return incoming;
+  }
+
+  void CachePutLocked(const CacheKey& key, const VocabKey& vocab_key,
                       const std::shared_ptr<const CompiledGrammarHandle::Impl>& value) {
     const std::size_t key_bytes = key.KeyBytes();
     if (config.max_cache_bytes == 0 || value->memory_bytes > config.max_cache_bytes ||
         key_bytes > config.max_cache_bytes - value->memory_bytes) {
       return;
     }
-    const std::size_t total_bytes = value->memory_bytes + key_bytes;
+    const std::size_t entry_bytes = value->memory_bytes + key_bytes;
+    const std::size_t vocab_mem = value->vocab ? value->vocab->memory_bytes : 0;
+    const std::size_t vocab_key_bytes = vocab_key.KeyBytes();
+    if (vocab_mem > config.max_cache_bytes ||
+        vocab_key_bytes > config.max_cache_bytes - vocab_mem) {
+      return;
+    }
+    const std::size_t vocab_bytes = vocab_mem + vocab_key_bytes;
+    if (entry_bytes > config.max_cache_bytes - vocab_bytes) {
+      // Even as the sole cached entry with its vocabulary, this exceeds the budget.
+      return;
+    }
+
     if (auto it = cache_index.find(key); it != cache_index.end()) {
       cache_bytes -= it->second->entry_bytes;
       it->second->value = value;
-      it->second->entry_bytes = total_bytes;
-      cache_bytes += total_bytes;
+      it->second->entry_bytes = entry_bytes;
+      cache_bytes += entry_bytes;
       lru.splice(lru.begin(), lru, it->second);
     } else {
-      lru.push_front(CacheEntry{.key = key, .value = value, .entry_bytes = total_bytes});
+      auto vit = cached_vocabs.find(vocab_key);
+      if (vit != cached_vocabs.end()) {
+        ++vit->second.ref_count;
+      } else {
+        cached_vocabs.emplace(vocab_key, SharedVocabEntry{
+                                             .vocab = value->vocab,
+                                             .ref_count = 1,
+                                             .memory_bytes = vocab_bytes,
+                                         });
+        cache_bytes += vocab_bytes;
+      }
+      lru.push_front(CacheEntry{
+          .key = key,
+          .vocab_key = vocab_key,
+          .value = value,
+          .entry_bytes = entry_bytes,
+      });
       cache_index.emplace(lru.front().key, lru.begin());
-      cache_bytes += total_bytes;
+      cache_bytes += entry_bytes;
     }
     while (cache_bytes > config.max_cache_bytes && !lru.empty()) {
       const CacheEntry& victim = lru.back();
       cache_bytes -= victim.entry_bytes;
+      if (auto vit = cached_vocabs.find(victim.vocab_key); vit != cached_vocabs.end()) {
+        if (vit->second.ref_count <= 1) {
+          cache_bytes -= vit->second.memory_bytes;
+          cached_vocabs.erase(vit);
+        } else {
+          --vit->second.ref_count;
+        }
+      }
       cache_index.erase(victim.key);
       lru.pop_back();
       ++stats_evictions;
@@ -332,7 +417,7 @@ struct GrammarCompiler::Impl {
 
       if (compiled.has_value()) {
         std::lock_guard<std::mutex> lock(mutex);
-        CachePutLocked(job.key, *compiled);
+        CachePutLocked(job.key, job.vocab_key, *compiled);
       }
 
       {
@@ -353,6 +438,9 @@ struct GrammarCompiler::Impl {
   std::deque<CompileJob> queue;
   std::list<CacheEntry> lru;
   std::unordered_map<CacheKey, std::list<CacheEntry>::iterator, CacheKeyHash> cache_index;
+  std::unordered_map<VocabKey, SharedVocabEntry, VocabKeyHash> cached_vocabs;
+  std::unordered_map<VocabKey, std::weak_ptr<const VocabularyAdapter::Impl>, VocabKeyHash>
+      active_vocabs;
   std::size_t cache_bytes = 0;
   std::uint64_t stats_hits = 0;
   std::uint64_t stats_misses = 0;
@@ -400,6 +488,10 @@ CompileHandle GrammarCompiler::CompileAsync(const VocabularyAdapter& vocab,
     key.canonical_schema = std::move(validated->canonical_json);
   }
 
+  VocabKey vocab_key;
+  vocab_key.vocab_digest = key.vocab_digest;
+  vocab_key.stop_token_ids.assign(vocab.stop_token_ids().begin(), vocab.stop_token_ids().end());
+
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (auto cached = impl_->CacheGetLocked(key); cached != nullptr) {
@@ -408,9 +500,11 @@ CompileHandle GrammarCompiler::CompileAsync(const VocabularyAdapter& vocab,
       return CompileHandle(std::move(state));
     }
     ++impl_->stats_misses;
+    auto shared_vocab = impl_->CanonicalizeVocabLocked(vocab_key, vocab.impl());
     impl_->queue.push_back(Impl::CompileJob{
         .key = std::move(key),
-        .vocab = vocab.impl(),
+        .vocab_key = std::move(vocab_key),
+        .vocab = std::move(shared_vocab),
         .state = state,
     });
   }
@@ -428,6 +522,14 @@ void GrammarCompiler::ClearCache() {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   impl_->lru.clear();
   impl_->cache_index.clear();
+  impl_->cached_vocabs.clear();
+  for (auto it = impl_->active_vocabs.begin(); it != impl_->active_vocabs.end();) {
+    if (it->second.expired()) {
+      it = impl_->active_vocabs.erase(it);
+    } else {
+      ++it;
+    }
+  }
   impl_->cache_bytes = 0;
 }
 
@@ -438,6 +540,7 @@ CacheStats GrammarCompiler::Stats() const {
       .entries = impl_->lru.size(),
       .bytes = impl_->cache_bytes,
       .max_bytes = impl_->config.max_cache_bytes,
+      .cached_vocabularies = impl_->cached_vocabs.size(),
       .hits = impl_->stats_hits,
       .misses = impl_->stats_misses,
       .evictions = impl_->stats_evictions,
@@ -445,5 +548,7 @@ CacheStats GrammarCompiler::Stats() const {
       .cancellations = impl_->stats_cancellations,
   };
 }
+
+std::size_t GrammarCompiler::CacheMemoryBytes() const { return Stats().bytes; }
 
 }  // namespace llmp::grammar

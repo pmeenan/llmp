@@ -57,6 +57,7 @@ struct CacheStats {
   std::size_t entries = 0;
   std::size_t bytes = 0;
   std::size_t max_bytes = 0;
+  std::size_t cached_vocabularies = 0;
   std::uint64_t hits = 0;
   std::uint64_t misses = 0;
   std::uint64_t evictions = 0;
@@ -134,6 +135,7 @@ class GrammarCompiler {
 
   void ClearCache();
   CacheStats Stats() const;
+  std::size_t CacheMemoryBytes() const;
 
  private:
   struct Impl;

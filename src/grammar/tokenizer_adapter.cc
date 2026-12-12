@@ -65,12 +65,46 @@ std::string ComputeVocabDigest(const std::vector<std::string>& tokens, VocabEnco
   return base::ToHex(hasher.Finish());
 }
 
+std::size_t EstimateTokenizerInfoBytes(const xgrammar::TokenizerInfo& info,
+                                       std::int32_t vocab_size, const std::string& digest,
+                                       const std::vector<std::int32_t>& stops) {
+  const auto& decoded = info.GetDecodedVocab();
+  const std::size_t n = std::max<std::size_t>(decoded.size(), static_cast<std::size_t>(vocab_size));
+  std::size_t bytes = sizeof(VocabularyAdapter::Impl) + digest.capacity() +
+                      stops.capacity() * sizeof(std::int32_t);
+  // xgrammar::TokenizerInfo::Impl retains decoded_vocab_ (vector<string>),
+  // sorted_decoded_vocab_ (vector<pair<int32_t, string>>), and three
+  // per-token int32 tables (trie_subtree_nodes_range_,
+  // token_id_to_sorted_vocab_index_, token_char_counts_).
+  bytes += decoded.capacity() * sizeof(std::string);
+  bytes += n * sizeof(std::pair<std::int32_t, std::string>);
+  std::size_t heap_string_bytes = 0;
+  for (const std::string& tok : decoded) {
+    if (tok.size() > 15U) {
+      heap_string_bytes += ((tok.size() + 1U + 15U) & ~std::size_t{15});
+    }
+  }
+  bytes += 2U * heap_string_bytes;
+  bytes += 3U * n * sizeof(std::int32_t);
+  bytes += info.GetStopTokenIds().size() * sizeof(std::int32_t);
+  bytes += info.GetSpecialTokenIds().size() * sizeof(std::int32_t);
+  return std::max<std::size_t>(1, bytes);
+}
+
 }  // namespace
 
 VocabularyAdapter::VocabularyAdapter(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
 VocabularyAdapter::VocabularyAdapter(VocabularyAdapter&&) noexcept = default;
 VocabularyAdapter& VocabularyAdapter::operator=(VocabularyAdapter&&) noexcept = default;
 VocabularyAdapter::~VocabularyAdapter() = default;
+
+VocabularyAdapter VocabularyAdapter::Clone() const { return VocabularyAdapter(impl_); }
+
+std::optional<VocabularyAdapter> VocabularyAdapter::FromSharedImpl(
+    std::shared_ptr<const Impl> impl) {
+  if (!impl) return std::nullopt;
+  return VocabularyAdapter(std::move(impl));
+}
 
 std::expected<VocabularyAdapter, Error> VocabularyAdapter::FromRaw(const RawVocabularySpec& spec) {
   if (spec.tokens.empty()) {
@@ -113,8 +147,9 @@ std::expected<VocabularyAdapter, Error> VocabularyAdapter::FromRaw(const RawVoca
   std::string digest = ComputeVocabDigest(spec.tokens, spec.encoding, vocab_size, effective_stops,
                                           spec.add_prefix_space);
 
+  const std::size_t mem_bytes = EstimateTokenizerInfoBytes(info, vocab_size, digest, effective_stops);
   auto impl = std::make_shared<const Impl>(std::move(info), vocab_size, std::move(digest),
-                                           effective_stops);
+                                           effective_stops, mem_bytes);
   return VocabularyAdapter(std::move(impl));
 }
 
@@ -160,6 +195,8 @@ std::expected<VocabularyAdapter, Error> VocabularyAdapter::FromTokenizer(
 }
 
 std::int32_t VocabularyAdapter::vocab_size() const { return impl_ ? impl_->vocab_size : 0; }
+
+std::size_t VocabularyAdapter::memory_bytes() const { return impl_ ? impl_->memory_bytes : 0; }
 
 std::string_view VocabularyAdapter::vocab_digest() const {
   return impl_ ? std::string_view(impl_->vocab_digest) : std::string_view{};

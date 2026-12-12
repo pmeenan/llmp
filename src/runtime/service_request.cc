@@ -290,6 +290,14 @@ bool RewritesLaterSystemCached(const Llm& model) {
 std::expected<ChatPrompt, api::Error> PrepareChat(
     Llm& model, const api::ChatRequest& request, api::Exchange& exchange, RequestMemory& memory,
     config::MidConversationSystemPolicy mid_conversation_system_policy) {
+  if (request.structured_output.has_value() && request.stop != nullptr) {
+    return std::unexpected(
+        Failure(400, "stop cannot be combined with structured output constraints",
+                "incompatible_stop_with_structured_output", "stop"));
+  }
+  if (auto strict_err = ValidateStrictToolChoice(request); strict_err) {
+    return std::unexpected(std::move(*strict_err));
+  }
   const std::uint32_t usable = model.usable_context();
   std::uint64_t text = 0;
   std::uint64_t storage = request.messages.size() * sizeof(chat::Message);
@@ -1368,33 +1376,35 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
     result.tools = std::move(owner);
   }
   if (auto spec = BuildGrammarSpec(request); spec.has_value()) {
-    // kStrictToolArguments compiles a bare JSON-object grammar; do not intersect
-    // it with an envelope-based ToolSampling mask (their intersection is empty).
+    auto vocab = model.GrammarVocabulary();
+    if (!vocab) {
+      return std::unexpected(Failure(500, vocab.error().message, "grammar_error", {}));
+    }
+    auto handle = SharedGrammarCompiler().CompileAsync(*vocab, *spec);
+    auto compiled = handle.Wait();
+    if (!compiled) {
+      const auto code = compiled.error().code;
+      if (code == grammar::ErrorCode::kCompileFailed ||
+          code == grammar::ErrorCode::kInvalidVocabulary ||
+          code == grammar::ErrorCode::kCancelled) {
+        return std::unexpected(Failure(500, compiled.error().message, "grammar_error", {}));
+      }
+      const std::string param = spec->kind == grammar::GrammarKind::kStrictToolArguments
+                                    ? "tools"
+                                    : "response_format";
+      return std::unexpected(
+          Failure(400, compiled.error().message, "unsupported_schema", param));
+    }
+    // kStrictToolArguments compiles a bare JSON-object grammar; when an
+    // envelope-based ToolSampling mask is active, attach the compiled schema
+    // to ChatTools so ChatOutput::Send validates every parsed tool call's
+    // arguments before forwarding them to the client (never silently skipping
+    // strict enforcement). Otherwise constrain token generation directly.
     const bool tool_envelope_active = result.tools != nullptr && result.tools->sampling != nullptr;
-    if (spec->kind != grammar::GrammarKind::kStrictToolArguments || !tool_envelope_active) {
-      const auto stops = model.StopTokens();
-      const auto extra = model.ChatStops();
-      std::vector<tokenizer::TokenId> stop_ids(stops.begin(), stops.end());
-      stop_ids.insert(stop_ids.end(), extra.begin(), extra.end());
-      auto vocab = grammar::VocabularyAdapter::FromTokenizer(model.tokenizer(), stop_ids);
-      if (!vocab) {
-        return std::unexpected(Failure(500, vocab.error().message, "grammar_error", {}));
-      }
-      auto handle = SharedGrammarCompiler().CompileAsync(*vocab, *spec);
-      auto compiled = handle.Wait();
-      if (!compiled) {
-        const auto code = compiled.error().code;
-        if (code == grammar::ErrorCode::kCompileFailed ||
-            code == grammar::ErrorCode::kInvalidVocabulary ||
-            code == grammar::ErrorCode::kCancelled) {
-          return std::unexpected(Failure(500, compiled.error().message, "grammar_error", {}));
-        }
-        const std::string param = spec->kind == grammar::GrammarKind::kStrictToolArguments
-                                      ? "tools"
-                                      : "response_format";
-        return std::unexpected(
-            Failure(400, compiled.error().message, "unsupported_schema", param));
-      }
+    if (spec->kind == grammar::GrammarKind::kStrictToolArguments && tool_envelope_active) {
+      result.tools->strict_arguments_grammar =
+          std::make_shared<const grammar::CompiledGrammarHandle>(compiled->Clone());
+    } else {
       const std::string_view marker = (result.reasoning || result.may_reason)
                                           ? model.reasoning_end_marker()
                                           : std::string_view{};
@@ -1420,6 +1430,13 @@ chat::ToolInterpreter::Flow ChatOutput::Send(chat::ToolEvent event) {
   if (const auto* text = std::get_if<chat::TextPart>(&event)) {
     go = Text(text->text);
   } else if (const auto* call = std::get_if<chat::ToolUsePart>(&event)) {
+    if (state_->tools && state_->tools->strict_arguments_grammar &&
+        !ValidateStrictToolArguments(*state_->tools->strict_arguments_grammar, call->input_json)) {
+      state_->error = Failure(500, "generated tool call arguments violated the strict schema",
+                              "tool_output_invalid");
+      state_->sink_cancelled = true;
+      return chat::ToolInterpreter::Flow::kCancel;
+    }
     go = exchange_.ToolCall(*call);
   } else if (std::holds_alternative<chat::ToolReasoningBegin>(event)) {
     state_->thinking = true;  // the model opened reasoning itself

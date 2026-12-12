@@ -441,17 +441,23 @@ TEST(GrammarEngineTest, ByteBoundedCompileCacheHitsEvictsAndCancels) {
   };
 
   std::size_t one_entry_bytes = 0;
+  std::size_t second_entry_delta = 0;
   {
     GrammarCompiler probe;
     auto c1 = probe.Compile(vocab, make_schema_spec(schema1));
     ASSERT_TRUE(c1.has_value()) << c1.error().message;
     one_entry_bytes = probe.Stats().bytes;
     ASSERT_GT(one_entry_bytes, 0U);
+    auto c2 = probe.Compile(vocab, make_schema_spec(schema2));
+    ASSERT_TRUE(c2.has_value()) << c2.error().message;
+    ASSERT_GT(probe.Stats().bytes, one_entry_bytes);
+    second_entry_delta = probe.Stats().bytes - one_entry_bytes;
   }
 
-  // Configure cache to hold ~1.5 entries so inserting a 2nd/3rd entry forces LRU eviction.
+  // Configure cache to hold 1 entry + shared vocab, but not 2 entries, so inserting a 2nd/3rd
+  // entry forces LRU eviction.
   CompilerConfig cfg;
-  cfg.max_cache_bytes = one_entry_bytes + (one_entry_bytes / 2U) + 128U;
+  cfg.max_cache_bytes = one_entry_bytes + (second_entry_delta / 2U);
   cfg.worker_threads = 1;
   GrammarCompiler compiler(cfg);
 
@@ -627,7 +633,7 @@ TEST(GrammarEngineTest, AdversarialMatcherAndCompilerEdgeCases) {
   // Evicting a cached grammar while a handle is held must keep the handle valid.
   {
     CompilerConfig cfg;
-    cfg.max_cache_bytes = compiled->memory_bytes() + 512U;
+    cfg.max_cache_bytes = vocab.memory_bytes() + compiled->memory_bytes() + 512U;
     GrammarCompiler tiny(cfg);
     auto h1 = tiny.Compile(vocab, spec);
     ASSERT_TRUE(h1.has_value());
@@ -636,6 +642,177 @@ TEST(GrammarEngineTest, AdversarialMatcherAndCompilerEdgeCases) {
     ASSERT_TRUE(m.has_value());
     EXPECT_TRUE(m->AcceptString(R"({"still_valid":true})"));
     EXPECT_TRUE(m->IsCompleted());
+  }
+}
+
+TEST(GrammarEngineTest, SharedVocabularyReuseAndMemoryBudgetAccounting) {
+  auto make_large_vocab = [](std::string_view tag) {
+    RawVocabularySpec spec;
+    constexpr std::size_t kVocabSize = 60'000;
+    spec.tokens.reserve(kVocabSize);
+    spec.tokens.emplace_back("<eos>");
+    spec.tokens.emplace_back("{");
+    spec.tokens.emplace_back("}");
+    spec.tokens.emplace_back("\"");
+    spec.tokens.emplace_back(":");
+    spec.tokens.emplace_back(",");
+    spec.tokens.emplace_back(" ");
+    spec.tokens.emplace_back("true");
+    spec.tokens.emplace_back("false");
+    for (int d = 0; d <= 9; ++d) {
+      spec.tokens.emplace_back(1, static_cast<char>('0' + d));
+    }
+    for (char c = 'a'; c <= 'z'; ++c) {
+      spec.tokens.emplace_back(1, c);
+    }
+    while (spec.tokens.size() < kVocabSize) {
+      spec.tokens.push_back(std::string(tag) + "_" + std::to_string(spec.tokens.size()));
+    }
+    spec.stop_token_ids = {0};
+    auto v = VocabularyAdapter::FromRaw(spec);
+    EXPECT_TRUE(v.has_value());
+    return std::move(*v);
+  };
+
+  const auto vocab_a0 = make_large_vocab("va");
+  const std::size_t vocab_bytes = vocab_a0.memory_bytes();
+  // 60K tokens must report multi-megabyte TokenizerInfo footprint.
+  ASSERT_GT(vocab_bytes, std::size_t{4} << 20U);
+
+  CompilerConfig cfg;
+  // Enough for 1 shared vocabulary + many small schemas, but NOT 2 full vocabularies.
+  cfg.max_cache_bytes = vocab_bytes + (vocab_bytes / 2U);
+  cfg.worker_threads = 1;
+  GrammarCompiler compiler(cfg);
+
+  // Compile 8 distinct schemas, each with a freshly constructed VocabularyAdapter for vocab A.
+  for (int i = 0; i < 8; ++i) {
+    auto fresh_vocab = make_large_vocab("va");
+    GrammarSpec spec;
+    spec.kind = GrammarKind::kJsonSchema;
+    spec.schema_json =
+        R"({"type":"object","properties":{"k)" + std::to_string(i) +
+        R"(":{"type":"integer"}},"required":["k)" + std::to_string(i) +
+        R"("],"additionalProperties":false})";
+    auto compiled = compiler.Compile(fresh_vocab, spec);
+    ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+  }
+
+  const CacheStats st_a = compiler.Stats();
+  EXPECT_EQ(st_a.entries, 8U);
+  EXPECT_EQ(st_a.cached_vocabularies, 1U);
+  EXPECT_EQ(compiler.CacheMemoryBytes(), st_a.bytes);
+  // Reported cache bytes honestly include the shared vocabulary footprint,
+  // and remain strictly bounded under 1.5x vocab_bytes (shared, not 8x copies).
+  EXPECT_GT(st_a.bytes, vocab_bytes);
+  EXPECT_LE(st_a.bytes, cfg.max_cache_bytes);
+
+  // Compiling a schema for a second large vocabulary under the 1.5x budget must
+  // evict all schemas referencing vocab A and drop vocab A from the cache.
+  auto vocab_b = make_large_vocab("vb");
+  GrammarSpec spec_b;
+  spec_b.kind = GrammarKind::kJsonSchema;
+  spec_b.schema_json =
+      R"({"type":"object","properties":{"b":{"type":"boolean"}},"required":["b"],"additionalProperties":false})";
+  auto compiled_b = compiler.Compile(vocab_b, spec_b);
+  ASSERT_TRUE(compiled_b.has_value()) << compiled_b.error().message;
+
+  const CacheStats st_b = compiler.Stats();
+  EXPECT_EQ(st_b.entries, 1U);
+  EXPECT_EQ(st_b.cached_vocabularies, 1U);
+  EXPECT_GE(st_b.evictions, 8U);
+  EXPECT_LE(st_b.bytes, cfg.max_cache_bytes);
+
+  compiler.ClearCache();
+  EXPECT_EQ(compiler.CacheMemoryBytes(), 0U);
+  EXPECT_EQ(compiler.Stats().cached_vocabularies, 0U);
+}
+
+TEST(GrammarEngineTest, RejectsUnsupportedAllOfAndMultipleOfConstraints) {
+  auto vocab = MakeTestVocabulary();
+  GrammarCompiler compiler;
+
+  const std::vector<std::string> unsupported_schemas = {
+      // Multi-branch allOf (xgrammar falls back to AnySpec and drops type + bounds).
+      R"({"type":"object","properties":{"n":{"allOf":[{"type":"integer","minimum":1},{"type":"integer","maximum":5}]}},"required":["n"],"additionalProperties":false})",
+      // multipleOf on type:number (xgrammar ignores it).
+      R"({"type":"object","properties":{"n":{"type":"number","multipleOf":10}},"required":["n"],"additionalProperties":false})",
+      // integer multipleOf > 1024 (xgrammar ignores it).
+      R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":2048}},"required":["n"],"additionalProperties":false})",
+      // integer multipleOf with one-sided range bound (xgrammar ignores it).
+      R"({"type":"object","properties":{"n":{"type":"integer","minimum":0,"multipleOf":5}},"required":["n"],"additionalProperties":false})",
+      // multipleOf on type array including number (xgrammar ignores it for the number branch).
+      R"({"type":"object","properties":{"n":{"type":["integer","number"],"multipleOf":5}},"required":["n"],"additionalProperties":false})",
+  };
+
+  for (const auto& schema : unsupported_schemas) {
+    auto validated = ValidateJsonSchema(schema);
+    ASSERT_FALSE(validated.has_value()) << "should reject: " << schema;
+    EXPECT_EQ(validated.error().code, ErrorCode::kUnsupportedSchema) << schema;
+
+    GrammarSpec spec;
+    spec.kind = GrammarKind::kJsonSchema;
+    spec.schema_json = schema;
+    auto compiled = compiler.Compile(vocab, spec);
+    ASSERT_FALSE(compiled.has_value()) << "compiler should reject: " << schema;
+    EXPECT_EQ(compiled.error().code, ErrorCode::kUnsupportedSchema) << schema;
+  }
+
+  const std::vector<std::string> invalid_schemas = {
+      // Empty allOf array.
+      R"({"type":"object","properties":{"n":{"allOf":[]}},"required":["n"],"additionalProperties":false})",
+      // Zero / negative / fractional integer multipleOf.
+      R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":0}},"required":["n"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":-5}},"required":["n"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":0.5}},"required":["n"],"additionalProperties":false})",
+      // Unsatisfiable bounded integer multipleOf range (must reject as 400 invalid, not 500).
+      R"({"type":"object","properties":{"n":{"type":"integer","minimum":1,"maximum":4,"multipleOf":5}},"required":["n"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"n":{"type":"integer","minimum":-7,"maximum":-6,"multipleOf":5}},"required":["n"],"additionalProperties":false})",
+  };
+  for (const auto& schema : invalid_schemas) {
+    auto validated = ValidateJsonSchema(schema);
+    ASSERT_FALSE(validated.has_value()) << "should reject as invalid: " << schema;
+    EXPECT_EQ(validated.error().code, ErrorCode::kInvalidSchema) << schema;
+  }
+
+  // Single-branch allOf (used by Pydantic $ref wrappers) remains supported and enforces constraints.
+  {
+    GrammarSpec spec;
+    spec.kind = GrammarKind::kJsonSchema;
+    spec.schema_json =
+        R"({"type":"object","properties":{"n":{"allOf":[{"type":"integer","minimum":1,"maximum":5}]}},"required":["n"],"additionalProperties":false})";
+    auto compiled = compiler.Compile(vocab, spec);
+    ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+
+    auto m_ok = GrammarMatcher::Create(*compiled);
+    ASSERT_TRUE(m_ok.has_value());
+    EXPECT_TRUE(m_ok->AcceptString(R"({"n":3})"));
+    EXPECT_TRUE(m_ok->AcceptToken(0));  // EOS
+    EXPECT_TRUE(m_ok->IsTerminated());
+
+    auto m_bad = GrammarMatcher::Create(*compiled);
+    ASSERT_TRUE(m_bad.has_value());
+    EXPECT_FALSE(m_bad->AcceptString(R"({"n":false})"));
+  }
+
+  // Bounded integer multipleOf within xgrammar's supported range remains enforced through EOS.
+  {
+    GrammarSpec spec;
+    spec.kind = GrammarKind::kJsonSchema;
+    spec.schema_json =
+        R"({"type":"object","properties":{"n":{"type":"integer","minimum":0,"maximum":50,"multipleOf":10}},"required":["n"],"additionalProperties":false})";
+    auto compiled = compiler.Compile(vocab, spec);
+    ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+
+    auto m_ok = GrammarMatcher::Create(*compiled);
+    ASSERT_TRUE(m_ok.has_value());
+    EXPECT_TRUE(m_ok->AcceptString(R"({"n":20})"));
+    EXPECT_TRUE(m_ok->AcceptToken(0));  // EOS
+    EXPECT_TRUE(m_ok->IsTerminated());
+
+    auto m_bad = GrammarMatcher::Create(*compiled);
+    ASSERT_TRUE(m_bad.has_value());
+    EXPECT_FALSE(m_bad->AcceptString(R"({"n":3})"));
   }
 }
 

@@ -105,6 +105,24 @@ were pinned from real `spark-b` measurements at `26918d1f`:
 - **Workstation (`cpu` preset):** `5,071 / 5,071` tests passed (`0` failed).
 - **`wsl` (`native`, RTX 4080 SUPER `sm_89`):** `14 / 14` targets built,
   `365 / 365` tests passed (`0` failed).
+- **Post-closeout external correctness review (all 14 findings fixed & verified):**
+  - `4f72a1a7` (M5-R1, #1–#3, #9–#12): `FindDependentArtifact` error isolation +
+    composition component leases, `JoinGuard` `std::terminate` fix, D-054
+    publication grant pipe protocol, `llmp install --quant` concrete GGUF path,
+    archive-only provenance merge, attempt-specific cgroups + cleanup, and
+    parent-side archive catalog event recording (`m5-r1-merge-check`, `rc=0`).
+  - `bf1b326c` (M5-R3, #8, #13, #14): Gemini image streaming chunked reuse +
+    post-admission `PutError`, Gemini `"thought": true` replay into assistant
+    `reasoning`, and `StreamEncoder` `RequestMemory` accounting + funded
+    `response.completed` (`m5-r3-merge-check`, `rc=0`).
+  - M5-R2 (#4–#7): Shared `TokenizerInfo` cache + honest vocabulary byte
+    accounting in `GrammarCompiler`, strict tool argument validation + `400`
+    refusal for un-enforceable strict `tool_choice`, rejecting unsupported
+    `allOf`/`multipleOf` & unsatisfiable bounded `multipleOf`, and rejecting
+    user `stop`/`stop_sequences` alongside structured outputs (`m5-r2-merge-check`
+    on `spark`: `grammar_test`, `api_responses_grammar_test`,
+    `api_gemini_fim_test`, `management_install_test`, `api_test`, and all
+    `754 / 754` `unit.fake.*` tests passed, `rc=0`).
 
 ---
 

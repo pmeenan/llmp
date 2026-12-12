@@ -61,6 +61,82 @@ void GrammarConstraint::Reset() {
   matcher_.Reset();
 }
 
+namespace {
+
+bool IsToolStrict(const base::json::Value& tool_val) {
+  const auto fn = tool_val.find("function");
+  if (!fn || !fn->is_object()) return false;
+  const auto strict = fn->find("strict");
+  return strict && strict->is_bool() && strict->boolean();
+}
+
+std::optional<std::string_view> ToolName(const base::json::Value& tool_val) {
+  const auto fn = tool_val.find("function");
+  if (!fn || !fn->is_object()) return std::nullopt;
+  const auto name = fn->find("name");
+  if (!name || !name->is_string()) return std::nullopt;
+  return name->string();
+}
+
+}  // namespace
+
+std::optional<api::Error> ValidateStrictToolChoice(const api::ChatRequest& request) {
+  if (!request.tools) return std::nullopt;
+  const auto& tool_req = request.tools->request;
+  const auto& choice = tool_req.choice();
+  if (choice.kind == chat::ToolChoiceKind::kNone) return std::nullopt;
+
+  const auto tools = tool_req.TemplateTools();
+  bool any_strict = false;
+  bool named_strict = false;
+  for (const auto& tool_val : tools) {
+    if (!IsToolStrict(tool_val)) continue;
+    any_strict = true;
+    if (choice.kind == chat::ToolChoiceKind::kNamed) {
+      if (auto name = ToolName(tool_val); name && *name == choice.name) {
+        named_strict = true;
+      }
+    }
+  }
+  if (!any_strict) return std::nullopt;
+
+  const bool single_strict_selected =
+      (choice.kind == chat::ToolChoiceKind::kNamed && named_strict) ||
+      (choice.kind == chat::ToolChoiceKind::kRequired && tools.size() == 1);
+  if (choice.kind == chat::ToolChoiceKind::kNamed && !named_strict) {
+    return std::nullopt;
+  }
+  if (!single_strict_selected) {
+    return api::Error{
+        .status = 400,
+        .type = "invalid_request_error",
+        .message = "strict: true tools require tool_choice to select a single tool "
+                   "(named tool or required with one tool)",
+        .param = "tool_choice",
+        .code = "unsupported_strict_tool_choice",
+    };
+  }
+  if (request.structured_output.has_value()) {
+    return api::Error{
+        .status = 400,
+        .type = "invalid_request_error",
+        .message = "strict: true tools cannot be combined with structured output constraints",
+        .param = "tool_choice",
+        .code = "unsupported_strict_tool_choice",
+    };
+  }
+  return std::nullopt;
+}
+
+bool ValidateStrictToolArguments(const grammar::CompiledGrammarHandle& compiled,
+                                 std::string_view arguments_json) {
+  grammar::MatcherOptions opts;
+  opts.terminate_without_stop_token = true;
+  auto matcher = grammar::GrammarMatcher::Create(compiled, std::move(opts));
+  if (!matcher) return false;
+  return matcher->AcceptString(arguments_json) && matcher->IsCompleted();
+}
+
 std::optional<grammar::GrammarSpec> BuildGrammarSpec(const api::ChatRequest& request) {
   if (request.structured_output) {
     const auto& so = *request.structured_output;

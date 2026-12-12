@@ -855,6 +855,11 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
     request.messages.push_back(std::move(m));
   }
 
+  if (request.structured_output.has_value() && request.stop != nullptr) {
+    return Bad("stop cannot be combined with structured output constraints", "stop",
+               "incompatible_stop_with_structured_output");
+  }
+
   auto tools = ParseResponsesTools(root, ignored, memory, charge);
   if (!tools) return std::unexpected(std::move(tools.error()));
   request.tools = std::move(*tools);

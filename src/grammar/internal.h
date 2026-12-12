@@ -25,13 +25,15 @@ struct VocabularyAdapter::Impl {
   std::int32_t vocab_size = 0;
   std::string vocab_digest;
   std::vector<std::int32_t> stop_token_ids;
+  std::size_t memory_bytes = 0;
 
   explicit Impl(xgrammar::TokenizerInfo info, std::int32_t size, std::string digest,
-                std::vector<std::int32_t> stops)
+                std::vector<std::int32_t> stops, std::size_t bytes)
       : tokenizer_info(std::move(info)),
         vocab_size(size),
         vocab_digest(std::move(digest)),
-        stop_token_ids(std::move(stops)) {}
+        stop_token_ids(std::move(stops)),
+        memory_bytes(bytes) {}
 };
 
 struct CompiledGrammarHandle::Impl {

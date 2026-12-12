@@ -1194,6 +1194,10 @@ class Llm : public Served {
   std::uint32_t choice_vocabulary() const { return choice_vocabulary_; }
   std::span<const std::int32_t> ChatStops() const { return chat_stops_; }
   std::span<const std::int32_t> StopTokens() const { return stops_; }
+  // Lazily builds and weakly caches this model's grammar::VocabularyAdapter
+  // (tokenizer + stop tokens) so repeated constrained requests reuse the same
+  // xgrammar::TokenizerInfo without retaining memory outside the grammar cache.
+  std::expected<grammar::VocabularyAdapter, grammar::Error> GrammarVocabulary() const;
   // The chat template (null before Setup or without turns).
   const chat::ChatTemplate* chat_template() const { return template_ ? &*template_ : nullptr; }
   const chat::ToolCallFormat* tool_format() const {
@@ -2358,6 +2362,8 @@ class Llm : public Served {
   std::vector<engine::DrafterSpec> drafter_specs_;
   LlmBuildParts::ChatSlice chat_;
   std::vector<std::int32_t> chat_stops_;
+  mutable std::mutex grammar_vocab_mu_;
+  mutable std::weak_ptr<const grammar::VocabularyAdapter::Impl> grammar_vocab_;
   std::uint32_t slots_ = 1;
   std::vector<Branch*> active_branches_;
   std::uint32_t verify_rows_ = 1;

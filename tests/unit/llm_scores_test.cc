@@ -3486,6 +3486,104 @@ TEST_F(LlmTools, UnsupportedReasoningEffortDegradesGracefullyInPrepareChat) {
   ASSERT_TRUE(prepared.has_value()) << prepared.error().message;
 }
 
+TEST_F(LlmTools, StrictToolBlocksSchemaInvalidArgumentsInServingPath) {
+  QwenChat();
+  rt::RequestMemory memory(std::uint64_t{32} << 20U);
+
+  // 1. tool_choice: auto with strict: true tool is explicitly refused by PrepareChat.
+  {
+    auto req = rt::api::ParseChatRequest(
+        R"({
+          "model": "m",
+          "tool_choice": "auto",
+          "tools": [{
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "strict": true,
+              "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+                "additionalProperties": false
+              }
+            }
+          }],
+          "messages": [{"role": "user", "content": "weather"}]
+        })",
+        &memory);
+    ASSERT_TRUE(req.has_value()) << req.error().message;
+    ToolExchange exchange;
+    auto prepared = rt::service_detail::PrepareChat(*llm_, *req, exchange, memory);
+    ASSERT_FALSE(prepared.has_value());
+    EXPECT_EQ(prepared.error().status, 400);
+    EXPECT_EQ(prepared.error().code, "unsupported_strict_tool_choice");
+  }
+
+  // 2. Named strict: true tool compiles strict_arguments_grammar even when ToolSampling
+  //    is active, and ChatOutput blocks {} (missing required "city") before it can reach
+  //    the client, while allowing {"city":"Paris"}.
+  auto req = rt::api::ParseChatRequest(
+      R"({
+        "model": "m",
+        "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+        "tools": [{
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "properties": {"city": {"type": "string"}},
+              "required": ["city"],
+              "additionalProperties": false
+            }
+          }
+        }],
+        "messages": [{"role": "user", "content": "weather"}]
+      })",
+      &memory);
+  ASSERT_TRUE(req.has_value()) << req.error().message;
+
+  ToolExchange prep_exchange;
+  auto prepared = rt::service_detail::PrepareChat(*llm_, *req, prep_exchange, memory);
+  ASSERT_TRUE(prepared.has_value()) << prepared.error().message;
+  ASSERT_NE(prepared->tools, nullptr);
+  ASSERT_NE(prepared->tools->sampling, nullptr);
+  ASSERT_NE(prepared->tools->strict_arguments_grammar, nullptr);
+
+  // Schema-invalid output ({}, missing required "city") is blocked before exchange.ToolCall.
+  {
+    ToolExchange exchange;
+    rt::service_detail::ChatOutput output(*llm_, exchange, false, prepared->tools,
+                                          prepared->output_charge);
+    const std::string bad_call = "<tool_call><function=get_weather></function></tool_call>";
+    const std::vector<std::int32_t> ids(bad_call.begin(), bad_call.end());
+    EXPECT_FALSE(output.Push(ids));
+    ASSERT_TRUE(output.error().has_value());
+    EXPECT_EQ(output.error()->code, "tool_output_invalid");
+    EXPECT_TRUE(exchange.calls.empty());
+  }
+
+  // Schema-valid output ({"city":"Paris"}) is accepted and delivered to the client.
+  {
+    ToolExchange exchange;
+    rt::service_detail::ChatOutput output(*llm_, exchange, false, prepared->tools,
+                                          prepared->output_charge);
+    const std::string good_call =
+        "<tool_call><function=get_weather><parameter=city>Paris</parameter></function></tool_call>";
+    const std::vector<std::int32_t> ids(good_call.begin(), good_call.end());
+    ASSERT_TRUE(output.Push(ids));
+    exchange.paused = false;
+    ASSERT_TRUE(output.Drain());
+    ASSERT_TRUE(output.Finish(true));
+    EXPECT_FALSE(output.error().has_value());
+    ASSERT_EQ(exchange.calls.size(), 1U);
+    EXPECT_EQ(exchange.calls[0].name, "get_weather");
+    EXPECT_EQ(exchange.calls[0].input_json, R"({"city":"Paris"})");
+  }
+}
+
 TEST_F(LlmTools, AcceptedCallPauseOwnsUnreadTokenBatchAcrossBothContinuationAdapters) {
   auto sampling = Constraint();
   const std::array<llmp::chat::ToolDefinition, 1> definitions{

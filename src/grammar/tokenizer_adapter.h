@@ -7,9 +7,11 @@
 #ifndef LLMP_GRAMMAR_TOKENIZER_ADAPTER_H_
 #define LLMP_GRAMMAR_TOKENIZER_ADAPTER_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -55,7 +57,9 @@ class VocabularyAdapter {
   VocabularyAdapter& operator=(const VocabularyAdapter&) = delete;
   ~VocabularyAdapter();
 
+  VocabularyAdapter Clone() const;
   std::int32_t vocab_size() const;
+  std::size_t memory_bytes() const;
   std::string_view vocab_digest() const;
   std::span<const std::int32_t> stop_token_ids() const;
   // Decoded byte sequence for a token ID (empty if out of range).
@@ -63,6 +67,7 @@ class VocabularyAdapter {
 
   struct Impl;
   const std::shared_ptr<const Impl>& impl() const { return impl_; }
+  static std::optional<VocabularyAdapter> FromSharedImpl(std::shared_ptr<const Impl> impl);
 
  private:
   explicit VocabularyAdapter(std::shared_ptr<const Impl> impl);

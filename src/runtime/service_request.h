@@ -60,6 +60,10 @@ struct ChatTools {
   chat::ToolCallFormat format;
   base::json::Limits limits;
   std::shared_ptr<chat::ToolSampling> sampling;
+  // Compiled argument schema when a strict: true tool is selected alongside
+  // an envelope-based ToolSampling mask; validated in ChatOutput::Send before
+  // any ToolUsePart can reach the client.
+  std::shared_ptr<const grammar::CompiledGrammarHandle> strict_arguments_grammar;
 };
 // Grows `tools.charge` to fund an open call (or held text) of `open` bytes:
 // within the current grant during a model unit. Preparation between completed

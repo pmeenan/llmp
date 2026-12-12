@@ -1276,5 +1276,269 @@ TEST(GrammarConstraintTest, PrepareNextBitmaskOverlapsAndInvalidates) {
   EXPECT_FALSE(constraint->bitmask_ready());
 }
 
+TEST(ConstrainedOutput, RejectsStopWithStructuredOutputAcrossApisAndModes) {
+  // Chat Completions: response_format json_schema + stop (streaming and non-streaming).
+  for (const bool stream : {false, true}) {
+    const std::string body = std::format(R"({{
+      "model": "alpha",
+      "stream": {},
+      "stop": "}}",
+      "response_format": {{
+        "type": "json_schema",
+        "json_schema": {{
+          "name": "num",
+          "strict": true,
+          "schema": {{
+            "type": "object",
+            "properties": {{"n": {{"type": "integer"}}}},
+            "required": ["n"],
+            "additionalProperties": false
+          }}
+        }}
+      }},
+      "messages": [{{"role": "user", "content": "hi"}}]
+    }})",
+                                         stream ? "true" : "false");
+    auto parsed = api::ParseChatRequest(body);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error().status, 400);
+    EXPECT_EQ(parsed.error().param, "stop");
+    EXPECT_EQ(parsed.error().code, "incompatible_stop_with_structured_output");
+  }
+
+  // Chat Completions: empty stop array is a no-op and allowed with structured output.
+  {
+    auto parsed = api::ParseChatRequest(R"({
+      "model": "alpha",
+      "stop": [],
+      "response_format": {"type": "json_object"},
+      "messages": [{"role": "user", "content": "hi"}]
+    })");
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    EXPECT_EQ(parsed->stop, nullptr);
+  }
+
+  // Messages: empty stop_sequences array is a no-op and allowed with structured output.
+  {
+    auto parsed = api::ParseMessagesRequest(R"({
+      "model": "alpha",
+      "max_tokens": 64,
+      "stop_sequences": [],
+      "output_config": {"format": {"type": "json_object"}},
+      "messages": [{"role": "user", "content": "hi"}]
+    })");
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    EXPECT_EQ(parsed->stop, nullptr);
+  }
+
+  // Chat Completions: response_format json_object + stop array.
+  {
+    auto parsed = api::ParseChatRequest(R"({
+      "model": "alpha",
+      "stop": ["}"],
+      "response_format": {"type": "json_object"},
+      "messages": [{"role": "user", "content": "hi"}]
+    })");
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error().status, 400);
+    EXPECT_EQ(parsed.error().param, "stop");
+    EXPECT_EQ(parsed.error().code, "incompatible_stop_with_structured_output");
+  }
+
+  // Chat Completions: structured_outputs.json + stop.
+  {
+    auto parsed = api::ParseChatRequest(R"({
+      "model": "alpha",
+      "stop": "}",
+      "structured_outputs": {"json": {"type": "object", "properties": {"n": {"type": "integer"}}}},
+      "messages": [{"role": "user", "content": "hi"}]
+    })");
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error().status, 400);
+    EXPECT_EQ(parsed.error().param, "stop");
+    EXPECT_EQ(parsed.error().code, "incompatible_stop_with_structured_output");
+  }
+
+  // Messages: output_config.format + stop_sequences (streaming and non-streaming).
+  for (const bool stream : {false, true}) {
+    const std::string body = std::format(R"({{
+      "model": "alpha",
+      "max_tokens": 64,
+      "stream": {},
+      "stop_sequences": ["}}"],
+      "output_config": {{
+        "format": {{
+          "type": "json_schema",
+          "schema": {{
+            "type": "object",
+            "properties": {{"n": {{"type": "integer"}}}},
+            "required": ["n"],
+            "additionalProperties": false
+          }}
+        }}
+      }},
+      "messages": [{{"role": "user", "content": "hi"}}]
+    }})",
+                                         stream ? "true" : "false");
+    auto parsed = api::ParseMessagesRequest(body);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error().status, 400);
+    EXPECT_EQ(parsed.error().param, "stop_sequences");
+    EXPECT_EQ(parsed.error().code, "incompatible_stop_with_structured_output");
+  }
+
+  // End-to-end HTTP loopback check on api::Server: both streaming and non-streaming
+  // return HTTP 400 with incompatible_stop_with_structured_output instead of 200 OK.
+  ResponsesFakeBackend backend;
+  api::ServerOptions opts;
+  opts.bind = {config::ClientEndpoint{.address = "127.0.0.1", .port = 0}};
+  api::Server server(backend, std::move(opts));
+  auto ports = server.Listen();
+  ASSERT_TRUE(ports.has_value()) << ports.error();
+  ASSERT_EQ(ports->size(), 1U);
+  const std::uint16_t port = (*ports)[0];
+
+  const int wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  ASSERT_GE(wake_fd, 0);
+  std::thread runner([&] {
+    (void)server.Run(wake_fd, [&] {
+      std::uint64_t v = 0;
+      return ::read(wake_fd, &v, sizeof(v)) > 0;
+    });
+  });
+
+  const auto post_to = [&](std::string_view path, std::string_view body) {
+    return HttpExchange(
+        port, std::format("POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                          "Content-Type: application/json\r\nContent-Length: {}\r\n"
+                          "Connection: close\r\n\r\n{}",
+                          path, port, body.size(), body));
+  };
+
+  for (const bool stream : {false, true}) {
+    const std::string chat_body = std::format(R"({{
+      "model": "alpha",
+      "stream": {},
+      "stop": "}}",
+      "response_format": {{"type": "json_object"}},
+      "messages": [{{"role": "user", "content": "hi"}}]
+    }})",
+                                              stream ? "true" : "false");
+    const std::string chat_resp = post_to("/v1/chat/completions", chat_body);
+    EXPECT_THAT(chat_resp, HasSubstr("HTTP/1.1 400 Bad Request"));
+    EXPECT_THAT(chat_resp, HasSubstr("incompatible_stop_with_structured_output"));
+
+    const std::string msg_body = std::format(R"({{
+      "model": "alpha",
+      "max_tokens": 32,
+      "stream": {},
+      "stop_sequences": ["}}"],
+      "output_config": {{"format": {{"type": "json_object"}}}},
+      "messages": [{{"role": "user", "content": "hi"}}]
+    }})",
+                                             stream ? "true" : "false");
+    const std::string msg_resp = post_to("/v1/messages", msg_body);
+    EXPECT_THAT(msg_resp, HasSubstr("HTTP/1.1 400 Bad Request"));
+    EXPECT_THAT(msg_resp, HasSubstr("invalid_request_error"));
+    EXPECT_THAT(msg_resp,
+                HasSubstr("stop_sequences cannot be combined with structured output constraints"));
+  }
+
+  const std::uint64_t one = 1;
+  EXPECT_EQ(::write(wake_fd, &one, sizeof(one)), static_cast<ssize_t>(sizeof(one)));
+  runner.join();
+  ::close(wake_fd);
+}
+
+TEST(ConstrainedOutput, StrictToolChoiceValidationAndArgumentCheck) {
+  // tool_choice: auto with strict: true tool is refused.
+  {
+    auto req = api::ParseChatRequest(R"({
+      "model": "alpha",
+      "tool_choice": "auto",
+      "tools": [{
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "strict": true,
+          "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": false
+          }
+        }
+      }],
+      "messages": [{"role": "user", "content": "weather?"}]
+    })");
+    ASSERT_TRUE(req.has_value()) << req.error().message;
+    auto err = ValidateStrictToolChoice(*req);
+    ASSERT_TRUE(err.has_value());
+    EXPECT_EQ(err->status, 400);
+    EXPECT_EQ(err->code, "unsupported_strict_tool_choice");
+    EXPECT_EQ(err->param, "tool_choice");
+  }
+
+  // tool_choice: required with multiple tools where one is strict: true is refused.
+  {
+    auto req = api::ParseChatRequest(R"({
+      "model": "alpha",
+      "tool_choice": "required",
+      "tools": [
+        {"type": "function", "function": {"name": "a", "strict": true, "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"], "additionalProperties": false}}},
+        {"type": "function", "function": {"name": "b", "parameters": {"type": "object", "properties": {}}}}
+      ],
+      "messages": [{"role": "user", "content": "hi"}]
+    })");
+    ASSERT_TRUE(req.has_value()) << req.error().message;
+    auto err = ValidateStrictToolChoice(*req);
+    ASSERT_TRUE(err.has_value());
+    EXPECT_EQ(err->status, 400);
+    EXPECT_EQ(err->code, "unsupported_strict_tool_choice");
+  }
+
+  // Named strict tool is accepted and ValidateStrictToolArguments blocks {}.
+  {
+    auto req = api::ParseChatRequest(R"({
+      "model": "alpha",
+      "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+      "tools": [{
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "strict": true,
+          "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": false
+          }
+        }
+      }],
+      "messages": [{"role": "user", "content": "weather?"}]
+    })");
+    ASSERT_TRUE(req.has_value()) << req.error().message;
+    EXPECT_FALSE(ValidateStrictToolChoice(*req).has_value());
+    auto spec = BuildGrammarSpec(*req);
+    ASSERT_TRUE(spec.has_value());
+    EXPECT_EQ(spec->kind, grammar::GrammarKind::kStrictToolArguments);
+
+    grammar::RawVocabularySpec vspec;
+    vspec.tokens = {"<eos>"};
+    for (int c = 32; c < 127; ++c) {
+      vspec.tokens.emplace_back(1, static_cast<char>(c));
+    }
+    vspec.stop_token_ids = {0};
+    auto vocab = grammar::VocabularyAdapter::FromRaw(vspec);
+    ASSERT_TRUE(vocab.has_value());
+    auto compiled = SharedGrammarCompiler().Compile(*vocab, *spec);
+    ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+
+    EXPECT_FALSE(ValidateStrictToolArguments(*compiled, "{}"));
+    EXPECT_FALSE(ValidateStrictToolArguments(*compiled, R"({"city":"Paris","extra":1})"));
+    EXPECT_TRUE(ValidateStrictToolArguments(*compiled, R"({"city":"Paris"})"));
+  }
+}
+
 }  // namespace
 }  // namespace llmp::runtime
