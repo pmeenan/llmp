@@ -1783,7 +1783,8 @@ class Llm : public Served {
   // prediction (PromptSession::SetGenerationOutput / StepPrompts).
   using DecodeOutputMode = PromptSession::ContinuationOutput;
   DecodeOutputMode ResolveDecodeOutput(bool sampling, bool need_logits, std::uint32_t device_top,
-                                       bool forced, const chat::ToolSampling* mask) const;
+                                       bool forced, const chat::ToolSampling* mask,
+                                       const GrammarConstraint* grammar = nullptr) const;
   DecodeOutputMode DecodeOutputFor(const GenerateOptions& options) const;
   // The head has rows past the tokenizer's vocabulary (RE-050) that a
   // device's argmax over the whole head may pick, which the host never
@@ -2263,6 +2264,7 @@ class Llm : public Served {
   // anchor (filled).
   bool FillsVerifyFor(const Branch& branch) const {
     return speculate_ && history_only_ && slots_ > 1 &&
+           branch.grammar_constraint_ == nullptr &&
            (!sampling(branch) || samples_on_device());
   }
   // Funds `branch`'s history index for `tokens` tokens: `granted` within the

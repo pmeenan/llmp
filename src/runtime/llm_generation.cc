@@ -264,7 +264,8 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
     }
   }
   const bool need_logits =
-      options_.keep_logits || static_cast<bool>(options_.on_logits) || !options_.teacher.empty();
+      options_.keep_logits || static_cast<bool>(options_.on_logits) || !options_.teacher.empty() ||
+      static_cast<bool>(options_.grammar_constraint);
   // Rows asked for only to be scored may be scored on the device instead
   // (T6a-3): plain steps and device-sampled verifies, with no kept rows or
   // teacher. A tool constraint may plan another token than the drawn one:
@@ -381,7 +382,11 @@ bool Llm::DeviceChooses(const Branch& branch) const {
 
 Llm::DecodeOutputMode Llm::ResolveDecodeOutput(bool sampling, bool need_logits,
                                                std::uint32_t device_top, bool forced,
-                                               const chat::ToolSampling* mask) const {
+                                               const chat::ToolSampling* mask,
+                                               const GrammarConstraint* grammar) const {
+  if (grammar != nullptr) {
+    return DecodeOutputMode{};
+  }
   DecodeOutputMode out;
   const bool plain_greedy = !need_logits && !forced && !sampling && DeviceChooses(mask);
   const bool plain_sampled =
@@ -420,7 +425,8 @@ Llm::DecodeOutputMode Llm::DecodeOutputFor(const GenerateOptions& options) const
                              options.score_top <= execution::kSampleTopMost;
   const std::uint32_t device_top = device_scores ? std::max(options.score_top, 1U) : 0U;
   const bool forced = options.tool_sampling && !options.tool_sampling->certain().empty();
-  return ResolveDecodeOutput(sampled, need_logits, device_top, forced, options.tool_sampling.get());
+  return ResolveDecodeOutput(sampled, need_logits, device_top, forced, options.tool_sampling.get(),
+                             options.grammar_constraint.get());
 }
 
 bool Llm::DeviceGreedy(const PreparedGeneration& unit) const {

@@ -270,7 +270,7 @@ void Llm::PromptSession::SetGenerationOutput(const GenerateOptions& options) {
   base::Check(!started(), "the prompt output contract changes only before work");
   device_first_ = !resume_ && !scoring_ && !hidden_ && model_.device_greedy_ &&
                   !model_.PaddedHead() && options.max_tokens != 0 && !options.keep_logits &&
-                  !options.on_logits && !options.tool_sampling &&
+                  !options.on_logits && !options.tool_sampling && !options.grammar_constraint &&
                   (!options.sampling || !(options.sampling->temperature > 0));
   continuation_output_ = model_.DecodeOutputFor(options);
 }

@@ -22,8 +22,16 @@ std::expected<GrammarConstraint, std::string> GrammarConstraint::Create(
   return GrammarConstraint(std::move(*matcher), vocab);
 }
 
+bool GrammarConstraint::PrepareNextBitmask() {
+  if (!bitmask_ready_) {
+    bitmask_active_ = matcher_.FillNextTokenBitmask(bitmask_);
+    bitmask_ready_ = true;
+  }
+  return bitmask_active_;
+}
+
 bool GrammarConstraint::MaskLogits(std::span<float> logits) {
-  if (!matcher_.FillNextTokenBitmask(bitmask_)) {
+  if (!PrepareNextBitmask()) {
     return false;
   }
   grammar::ApplyBitmaskToLogits(logits, bitmask_.view());
@@ -35,14 +43,20 @@ bool GrammarConstraint::FillBitmask(grammar::BitmaskBuffer& out) {
 }
 
 bool GrammarConstraint::AcceptToken(std::int32_t token_id) {
+  bitmask_ready_ = false;
+  bitmask_active_ = false;
   return matcher_.AcceptToken(token_id);
 }
 
 std::expected<void, grammar::Error> GrammarConstraint::Rollback(int num_tokens) {
+  bitmask_ready_ = false;
+  bitmask_active_ = false;
   return matcher_.Rollback(num_tokens);
 }
 
 void GrammarConstraint::Reset() {
+  bitmask_ready_ = false;
+  bitmask_active_ = false;
   refused_ = false;
   matcher_.Reset();
 }

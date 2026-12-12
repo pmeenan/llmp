@@ -12,11 +12,17 @@
 #define LLMP_RUNTIME_REASONING_SIG_H_
 
 #include <cstdint>
+#include <expected>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <string_view>
 
 namespace llmp::runtime::api {
+
+// Filename of the persisted 0600 32-byte signing key beneath
+// `<spill_dir>/conversations/` (D-105 restart continuity).
+inline constexpr std::string_view kReasoningSigKeyFilename = ".reasoning_sig_key";
 
 struct ReasoningSigContext {
   std::string_view principal_scope;
@@ -42,6 +48,13 @@ bool VerifyReasoningBlock(const ReasoningSigContext& ctx, std::string_view conte
 // Configures a process-wide signing key (empty reverts to the process-ephemeral
 // random secret). Thread-safe.
 void SetReasoningSigningKey(std::span<const std::uint8_t> key);
+
+// Loads or creates a persistent 0600 32-byte binary signing key at
+// `<spill_dir>/conversations/.reasoning_sig_key` and installs it via
+// SetReasoningSigningKey() so reasoning signatures remain verifiable across
+// service restarts (D-105).
+std::expected<void, std::string> InitPersistentReasoningSigningKey(
+    const std::filesystem::path& spill_dir);
 
 }  // namespace llmp::runtime::api
 

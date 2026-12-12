@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "runtime/serving.h"
+#include "runtime/reasoning_sig.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -1560,9 +1561,10 @@ Status Server::PrepareKept() {
                 .adopt = std::move(adopt),
                 .files = std::move(adopt_files)});
   }
-  // Models no longer configured keep nothing.
+  // Models no longer configured keep nothing (preserve the reasoning signing key).
   if (auto entries = platform::ListPrivateDirectory(root); entries) {
     for (const platform::DirectoryEntry& entry : *entries) {
+      if (entry.name == api::kReasoningSigKeyFilename) continue;
       if (!std::ranges::contains(kept_dirs, entry.name)) {
         std::ignore = platform::RemovePrivate(root, entry.name.c_str());
       }

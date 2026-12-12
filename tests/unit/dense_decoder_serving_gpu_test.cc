@@ -40,7 +40,10 @@
 #include "base/sha256.h"
 #include "engine/live_state.h"
 #include "engine/paged_node.h"
+#include "grammar/compiler.h"
+#include "grammar/tokenizer_adapter.h"
 #include "plain_token_serving_checks.h"
+#include "runtime/grammar_constraint.h"
 #include "runtime/serving.h"
 #include "support/golden.h"
 #include "v1_frozen.h"
@@ -866,4 +869,185 @@ INSTANTIATE_TEST_SUITE_P(Owners, DensePlansAcrossSlotsGpu, ::testing::Values(4U,
 INSTANTIATE_TEST_SUITE_P(Canaries, DenseDecoderServingGpu,
                          ::testing::Range(std::size_t{0}, kProfiles.size()),
                          [](const auto& info) { return kProfiles.at(info.param).name; });
+
+// P0-1: Real-GPU multi-token xgrammar json_schema constrained generation with
+// default device_greedy and keep_logits = false (verifying Token 2+ host logits
+// and overlapped CPU bitmask preparation).
+TEST(DenseGrammarServingGpu, JsonSchemaMultiTokenConstrainedGeneration) {
+  const fs::path store = llmp::test_support::V1Store();
+  std::string chosen_name;
+  std::string chosen_id;
+  std::error_code ec;
+  for (const char* candidate : {"qwen2-fp16", "gemma4-e2b-q8_0", "gemma4-12b-q8_0",
+                                "llama32-1b-q8_0"}) {
+    if (const auto id = llmp::test_support::V1IdNamed(candidate);
+        id && fs::is_directory(store / *id, ec)) {
+      chosen_name = candidate;
+      chosen_id = *id;
+      break;
+    }
+  }
+  if (chosen_id.empty()) {
+    GTEST_SKIP() << "no staged dense/gemma4 v1 artifact in " << store;
+  }
+
+  const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
+  const fs::path root_dir = base != nullptr ? base : ::testing::TempDir();
+  fs::create_directories(root_dir, ec);
+  ASSERT_FALSE(ec);
+  std::string scratch_tmpl = (root_dir / "dense-grammar-v1-XXXXXX").string();
+  ASSERT_NE(mkdtemp(scratch_tmpl.data()), nullptr);
+  const fs::path scratch = scratch_tmpl;
+  struct ScratchCleanup {
+    fs::path dir;
+    ~ScratchCleanup() {
+      std::error_code ignore;
+      if (!dir.empty()) fs::remove_all(dir, ignore);
+    }
+  } cleanup{scratch};
+
+  cfg::RuntimeRoles roles;
+  roles.installed = store;
+  roles.spill = scratch / "spill";
+  roles.state = scratch / "state";
+  for (const auto& path : {roles.spill, roles.state}) {
+    ASSERT_TRUE(fs::create_directory(path));
+    ASSERT_EQ(chmod(path.c_str(), 0700), 0);
+  }
+
+  cfg::NodeConfig config;
+  cfg::ModelEntry entry;
+  entry.name = "grammar-canary";
+  entry.artifact = chosen_id;
+  entry.overrides["context"] = std::int64_t{4096};
+  entry.overrides["max_slots"] = std::int64_t{1};
+  config.models.push_back(std::move(entry));
+
+  rt::ServingOptions options;
+  options.diagnostic_budget_cap_bytes = kExecutionCap;
+  options.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
+  std::unique_ptr<std::FILE, decltype([](std::FILE* f) {
+                    if (f != nullptr) (void)std::fclose(f);
+                  })>
+      log(std::tmpfile());
+  ASSERT_NE(log, nullptr);
+
+  rt::Server server(config, roles, options, log.get());
+  auto started = server.Start(true);
+  ASSERT_TRUE(started.has_value()) << started.error();
+  struct ServerGuard {
+    rt::Server* s = nullptr;
+    ~ServerGuard() {
+      if (s != nullptr) {
+        auto retired = s->TearDown();
+        EXPECT_TRUE(retired.has_value()) << (retired ? "" : retired.error());
+      }
+    }
+  } server_guard{&server};
+
+  auto* model = dynamic_cast<rt::Llm*>(server.Find("grammar-canary"));
+  ASSERT_NE(model, nullptr);
+  rt::SwapParts activation;
+  auto activated = server.Activate(*model, activation);
+  ASSERT_TRUE(activated.has_value()) << activated.error();
+
+  auto branch_res = model->branch(0);
+  ASSERT_TRUE(branch_res.has_value()) << branch_res.error();
+  rt::Llm::Branch& branch = **branch_res;
+  std::array<rt::Llm::Branch*, 1> selected{&branch};
+  auto sel = server.SelectRequestBranches(*model, selected);
+  ASSERT_TRUE(sel.has_value()) << sel.error();
+
+  const auto& tok = model->tokenizer();
+  const auto stops = model->StopTokens();
+  const auto extra = model->ChatStops();
+  std::vector<llmp::tokenizer::TokenId> stop_ids(stops.begin(), stops.end());
+  stop_ids.insert(stop_ids.end(), extra.begin(), extra.end());
+
+  auto vocab = llmp::grammar::VocabularyAdapter::FromTokenizer(tok, stop_ids);
+  ASSERT_TRUE(vocab.has_value()) << vocab.error().message;
+
+  const llmp::grammar::GrammarSpec spec{
+      .kind = llmp::grammar::GrammarKind::kJsonSchema,
+      .schema_json = R"({
+        "type": "object",
+        "properties": {
+          "answer": {"type": "string"},
+          "count": {"type": "integer"}
+        },
+        "required": ["answer", "count"],
+        "additionalProperties": false
+      })",
+      .strict_mode = true,
+      .any_whitespace = false,
+  };
+  auto compiled = rt::SharedGrammarCompiler().CompileAsync(*vocab, spec).Wait();
+  ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+  auto constraint = rt::GrammarConstraint::Create(*compiled);
+  ASSERT_TRUE(constraint.has_value()) << constraint.error();
+  auto shared_constraint = std::make_shared<rt::GrammarConstraint>(std::move(*constraint));
+
+  std::vector<std::int32_t> prompt_tokens;
+  const auto enc = tok.Encode(
+      "Output ONLY a JSON object with fields \"answer\" (string: sky color) and \"count\" "
+      "(integer: planets in solar system):\n",
+      llmp::tokenizer::EncodeOptions{}, prompt_tokens);
+  ASSERT_TRUE(enc.has_value()) << enc.error().reason;
+  ASSERT_FALSE(prompt_tokens.empty());
+
+  // Critical: keep_logits = false, on_logits = nullptr, greedy (default serving
+  // mode on GPU) AND SetGenerationOutput() before prefill (exact HTTP cohort
+  // path). Before P0-1, SetGenerationOutput enabled device_first_ for greedy
+  // grammar requests and Token 2+ ran device_greedy without host logits.
+  rt::GenerateOptions gen_opts;
+  gen_opts.max_tokens = 64;
+  gen_opts.stop = true;
+  gen_opts.keep_logits = false;
+  gen_opts.grammar_constraint = shared_constraint;
+
+  auto prompt_session = branch.BeginPrompt(prompt_tokens);
+  ASSERT_TRUE(prompt_session.has_value()) << prompt_session.error();
+  (*prompt_session)->SetGenerationOutput(gen_opts);
+  while (!(*prompt_session)->done()) {
+    auto adv = (*prompt_session)->Advance();
+    ASSERT_TRUE(adv.has_value()) << adv.error();
+  }
+
+  rt::Generation out;
+  auto gen_session = (*prompt_session)->BeginGeneration(gen_opts, out);
+  ASSERT_TRUE(gen_session.has_value()) << gen_session.error();
+  while (!(*gen_session)->done()) {
+    auto step_status = (*gen_session)->RunScalarStep();
+    ASSERT_TRUE(step_status.has_value()) << step_status.error();
+  }
+  auto gen_status = (*gen_session)->Finish();
+  ASSERT_TRUE(gen_status.has_value()) << gen_status.error();
+  EXPECT_FALSE(shared_constraint->refused());
+  EXPECT_GE(out.tokens.size(), 10U) << "expected multi-token JSON generation (10+ tokens)";
+
+  std::span<const std::int32_t> content_tokens = out.tokens;
+  if (out.stopped && !content_tokens.empty()) {
+    const std::int32_t last_tok = content_tokens.back();
+    if (std::ranges::find(stop_ids, last_tok) != stop_ids.end()) {
+      content_tokens = content_tokens.first(content_tokens.size() - 1);
+    }
+  }
+  std::string decoded;
+  const auto dec = tok.Decode(content_tokens, llmp::tokenizer::DecodeOptions{}, decoded);
+  ASSERT_TRUE(dec.has_value()) << dec.error().reason;
+  std::printf("DenseGrammarServingGpu (%s) decoded (%zu tokens): %s\n", chosen_name.c_str(),
+              out.tokens.size(), decoded.c_str());
+
+  auto parsed = llmp::base::json::Parse(decoded);
+  ASSERT_TRUE(parsed.has_value()) << "invalid JSON: " << decoded;
+  const auto root = parsed->root();
+  ASSERT_TRUE(root.is_object()) << "expected JSON object: " << decoded;
+  EXPECT_EQ(root.size(), 2U) << "unexpected extra keys: " << decoded;
+  const auto answer = root.find("answer");
+  ASSERT_TRUE(answer.has_value()) << decoded;
+  EXPECT_TRUE(answer->is_string()) << decoded;
+  const auto count = root.find("count");
+  ASSERT_TRUE(count.has_value()) << decoded;
+  EXPECT_TRUE(count->is_integer()) << decoded;
+}
 }  // namespace

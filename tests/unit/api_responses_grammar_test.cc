@@ -5,6 +5,7 @@
 #include <netinet/in.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <array>
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <format>
 #include <limits>
 #include <optional>
@@ -1040,6 +1042,120 @@ TEST(ResponsesApi, CodexPayloadNamespaceToolsWebSearchAndMetadata) {
   ASSERT_TRUE(ns_then_fn.has_value()) << ns_then_fn.error().message;
   ASSERT_NE(ns_then_fn->tools, nullptr);
   EXPECT_EQ(ns_then_fn->tools->request.size(), 3U);
+}
+
+// ---------------------------------------------------------------------------
+// P1-2: Persistent 0600 reasoning signing key across restarts (D-105)
+// ---------------------------------------------------------------------------
+
+TEST(ReasoningSig, PersistentKeyReloadAndMode0600) {
+  namespace fs = std::filesystem;
+  const fs::path temp_root =
+      fs::path(::testing::TempDir()) /
+      std::format("llmp-rsig-test-{}", static_cast<unsigned long>(::getpid()));
+  std::error_code ec;
+  fs::remove_all(temp_root, ec);
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() {
+      api::SetReasoningSigningKey({});
+      std::error_code ignore;
+      fs::remove_all(dir, ignore);
+    }
+  } cleanup{temp_root};
+
+  // First boot: creates `<spill>/conversations/.reasoning_sig_key` with mode 0600.
+  auto init1 = api::InitPersistentReasoningSigningKey(temp_root);
+  ASSERT_TRUE(init1.has_value()) << init1.error();
+
+  const fs::path key_path = temp_root / "conversations" / api::kReasoningSigKeyFilename;
+  ASSERT_TRUE(fs::is_regular_file(key_path));
+  EXPECT_EQ(fs::file_size(key_path), 32U);
+  struct stat st{};
+  ASSERT_EQ(::stat(key_path.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777U, 0600U);
+
+  const std::string conv_scope = api::MakeConversationScope("qwen2", "sess-42");
+  const api::ReasoningSigContext ctx{
+      .principal_scope = "local",
+      .conversation_scope = conv_scope,
+  };
+  const std::string sig = api::SignReasoningBlock(ctx, "chain-of-thought step 1");
+  ASSERT_TRUE(api::VerifyReasoningBlock(ctx, "chain-of-thought step 1", sig));
+
+  // Simulate process restart by reverting to the ephemeral secret: old signature fails.
+  api::SetReasoningSigningKey({});
+  EXPECT_FALSE(api::VerifyReasoningBlock(ctx, "chain-of-thought step 1", sig));
+
+  // Reload persisted key from disk: original signature verifies again.
+  auto init2 = api::InitPersistentReasoningSigningKey(temp_root);
+  ASSERT_TRUE(init2.has_value()) << init2.error();
+  EXPECT_TRUE(api::VerifyReasoningBlock(ctx, "chain-of-thought step 1", sig));
+  EXPECT_EQ(api::SignReasoningBlock(ctx, "chain-of-thought step 1"), sig);
+}
+
+// ---------------------------------------------------------------------------
+// P0-1: GrammarConstraint::PrepareNextBitmask() overlap & invalidation
+// ---------------------------------------------------------------------------
+
+TEST(GrammarConstraintTest, PrepareNextBitmaskOverlapsAndInvalidates) {
+  grammar::RawVocabularySpec vspec;
+  vspec.tokens = {
+      "<eos>", "{", "}", "\"", ":", ",", " ", "answer", "count", "ok", "1", "2", "hello",
+  };
+  vspec.stop_token_ids = {0};
+  auto vocab_info = grammar::VocabularyAdapter::FromRaw(vspec);
+  ASSERT_TRUE(vocab_info.has_value()) << vocab_info.error().message;
+
+  const grammar::GrammarSpec spec{
+      .kind = grammar::GrammarKind::kJsonSchema,
+      .schema_json = R"({
+        "type": "object",
+        "properties": {
+          "answer": {"type": "string"},
+          "count": {"type": "integer"}
+        },
+        "required": ["answer", "count"],
+        "additionalProperties": false
+      })",
+      .strict_mode = true,
+      .any_whitespace = true,
+  };
+  auto compiled = SharedGrammarCompiler().CompileAsync(*vocab_info, spec).Wait();
+  ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+
+  auto constraint = GrammarConstraint::Create(*compiled);
+  ASSERT_TRUE(constraint.has_value()) << constraint.error();
+  EXPECT_FALSE(constraint->bitmask_ready());
+
+  // Pre-fill bitmask (simulating overlap while GPU step runs).
+  EXPECT_TRUE(constraint->PrepareNextBitmask());
+  EXPECT_TRUE(constraint->bitmask_ready());
+  // Calling PrepareNextBitmask again is idempotent.
+  EXPECT_TRUE(constraint->PrepareNextBitmask());
+  EXPECT_TRUE(constraint->bitmask_ready());
+
+  // MaskLogits reuses the pre-filled bitmask and masks disallowed tokens (e.g. "hello").
+  std::vector<float> logits(vspec.tokens.size(), 1.0F);
+  EXPECT_TRUE(constraint->MaskLogits(logits));
+  EXPECT_TRUE(std::isfinite(logits[1]));     // "{" is allowed
+  EXPECT_FALSE(std::isfinite(logits[12]));   // "hello" is masked to -inf
+
+  // AcceptToken invalidates the cached bitmask.
+  ASSERT_TRUE(constraint->AcceptToken(1));  // "{"
+  EXPECT_FALSE(constraint->bitmask_ready());
+
+  // Prepare again, then Rollback invalidates.
+  EXPECT_TRUE(constraint->PrepareNextBitmask());
+  EXPECT_TRUE(constraint->bitmask_ready());
+  ASSERT_TRUE(constraint->Rollback(1).has_value());
+  EXPECT_FALSE(constraint->bitmask_ready());
+
+  // Prepare again, then Reset invalidates.
+  EXPECT_TRUE(constraint->PrepareNextBitmask());
+  EXPECT_TRUE(constraint->bitmask_ready());
+  constraint->Reset();
+  EXPECT_FALSE(constraint->bitmask_ready());
 }
 
 }  // namespace

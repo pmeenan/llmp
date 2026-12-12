@@ -36,7 +36,14 @@ class GrammarConstraint {
   GrammarConstraint& operator=(const GrammarConstraint&) = delete;
   ~GrammarConstraint() = default;
 
-  // Fills the next-token bitmask and applies it in-place to `logits`.
+  // Pre-fills the next-token bitmask into the internal buffer so it can be
+  // overlapped with GPU forward-pass execution. Idempotent until the matcher
+  // state changes (AcceptToken / Rollback / Reset). Returns true if the
+  // grammar is currently active (masking required), false if unconstrained.
+  bool PrepareNextBitmask();
+
+  // Applies the next-token bitmask in-place to `logits`, reusing a bitmask
+  // already prepared by PrepareNextBitmask() when available.
   // Returns true if masking was applied, or false if generation is currently
   // unconstrained (e.g. before a configured trigger sequence such as "</think>").
   bool MaskLogits(std::span<float> logits);
@@ -48,6 +55,7 @@ class GrammarConstraint {
   std::expected<void, grammar::Error> Rollback(int num_tokens = 1);
   void Reset();
 
+  bool bitmask_ready() const { return bitmask_ready_; }
   bool IsTriggered() const { return matcher_.IsTriggered(); }
   bool IsCompleted() const { return matcher_.IsCompleted(); }
   bool IsTerminated() const { return matcher_.IsTerminated(); }
@@ -59,6 +67,8 @@ class GrammarConstraint {
   GrammarConstraint(grammar::GrammarMatcher matcher, std::int32_t vocab_size);
   grammar::GrammarMatcher matcher_;
   grammar::BitmaskBuffer bitmask_;
+  bool bitmask_ready_ = false;
+  bool bitmask_active_ = false;
   bool refused_ = false;
 };
 

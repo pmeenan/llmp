@@ -3,19 +3,26 @@
 
 #include "runtime/reasoning_sig.h"
 
+#include <unistd.h>
+
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
+#include <filesystem>
 #include <format>
 #include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "base/check.h"
 #include "base/sha256.h"
 #include "base/surface_versions.h"
+#include "platform/kept_files.h"
 #include "platform/sockets.h"
 
 namespace llmp::runtime::api {
@@ -178,6 +185,65 @@ bool VerifyReasoningBlock(const ReasoningSigContext& ctx, std::string_view conte
 void SetReasoningSigningKey(std::span<const std::uint8_t> key) {
   const std::scoped_lock lock(ConfiguredKeyMutex());
   ConfiguredKeyStorage().assign(key.begin(), key.end());
+}
+
+std::expected<void, std::string> InitPersistentReasoningSigningKey(
+    const std::filesystem::path& spill_dir) {
+  if (spill_dir.empty()) {
+    return std::unexpected("spill directory is empty");
+  }
+  struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f) : fd(f) {}
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    ~ScopedFd() {
+      if (fd >= 0) (void)::close(fd);
+    }
+  };
+  constexpr std::size_t kKeyBytes = 32;
+  const std::string spill_str = spill_dir.string();
+  auto spill_fd = platform::OpenPrivateDirectory(-1, spill_str.c_str());
+  if (!spill_fd) {
+    return std::unexpected(std::format("open {}: {}", spill_str,
+                                       std::system_category().message(spill_fd.error())));
+  }
+  const ScopedFd spill_guard(*spill_fd);
+  auto conv_fd = platform::OpenPrivateDirectory(*spill_fd, "conversations");
+  if (!conv_fd) {
+    return std::unexpected(std::format("open {}/conversations: {}", spill_str,
+                                       std::system_category().message(conv_fd.error())));
+  }
+  const ScopedFd conv_guard(*conv_fd);
+  const std::string key_name(kReasoningSigKeyFilename);
+  auto existing = platform::ReadPrivateFile(*conv_fd, key_name.c_str(), kKeyBytes + 1);
+  if (existing) {
+    if (existing->size() != kKeyBytes) {
+      return std::unexpected(std::format("{}/conversations/{}: expected {} bytes, found {}",
+                                         spill_str, key_name, kKeyBytes, existing->size()));
+    }
+    std::array<std::uint8_t, kKeyBytes> key{};
+    for (std::size_t i = 0; i < kKeyBytes; ++i) {
+      key[i] = static_cast<std::uint8_t>((*existing)[i]);
+    }
+    SetReasoningSigningKey(key);
+    return {};
+  }
+  if (existing.error() != ENOENT) {
+    return std::unexpected(std::format("read {}/conversations/{}: {}", spill_str, key_name,
+                                       std::system_category().message(existing.error())));
+  }
+  std::array<std::uint8_t, kKeyBytes> key{};
+  if (!platform::FillRandom(std::as_writable_bytes(std::span(key)))) {
+    return std::unexpected("failed to generate random reasoning signing key");
+  }
+  const std::string_view key_view(reinterpret_cast<const char*>(key.data()), key.size());
+  if (auto written = platform::ReplacePrivateFile(*conv_fd, key_name.c_str(), key_view); !written) {
+    return std::unexpected(std::format("write {}/conversations/{}: {}", spill_str, key_name,
+                                       std::system_category().message(written.error())));
+  }
+  SetReasoningSigningKey(key);
+  return {};
 }
 
 }  // namespace llmp::runtime::api

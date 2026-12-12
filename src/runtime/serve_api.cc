@@ -43,6 +43,7 @@
 #include "runtime/api.h"
 #include "runtime/api_server.h"
 #include "runtime/binding.h"
+#include "runtime/reasoning_sig.h"
 #include "tls/context.h"
 #include "runtime/cohort_capacity.h"
 #include "runtime/commands.h"
@@ -324,6 +325,13 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
     std::optional<management::JobManager> mgmt_jobs;
     std::optional<management::ManagementServer> mgmt_server;
     if (started) {
+      if (!roles.spill.empty()) {
+        if (auto key_ok = api::InitPersistentReasoningSigningKey(roles.spill); !key_ok) {
+          Say(log, std::format("warning: persistent reasoning signing key unavailable ({}); "
+                               "using process-ephemeral key",
+                               key_ok.error()));
+        }
+      }
       // The limits that follow memory (D-102), or what [client] sets: the
       // request memory the start reserved beside the guard's margin, a
       // body's most within it and the largest configured context's bytes.

@@ -2005,7 +2005,8 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
     } else {
       modes.push_back(ResolveDecodeOutput(unit.branch->sampling_.has_value(), unit.step.need_logits,
                                           unit.step.device_top, unit.step.forced,
-                                          unit.branch->tool_sampling_));
+                                          unit.branch->tool_sampling_,
+                                          unit.branch->grammar_constraint_));
     }
   }
   const bool device = std::ranges::all_of(modes, &DecodeOutputMode::decode_greedy);
@@ -2047,7 +2048,8 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
                     (!has_in_place_state || units.size() == 1) &&
                     unit.step.left > 1 && std::uint64_t{unit.step.position} + 2 <= context_ &&
                     !unit.step.forced && !unit.step.need_logits && unit.step.device_top == 0 &&
-                    unit.branch->tool_sampling_ == nullptr && !PaddedHead() &&
+                    unit.branch->tool_sampling_ == nullptr &&
+                    unit.branch->grammar_constraint_ == nullptr && !PaddedHead() &&
                     unit.branch->rotary_.empty() && !speculative_ && vocab_bound != 0;
     if (can_pipe && unit.session->options_.stop) {
       unit_stops[i].reserve(stops_.size() + unit.session->options_.extra_stops.size());
@@ -2093,7 +2095,24 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
       track_plain_bucket ? steady_mark() : std::array<std::uint64_t, 4>{};
   const auto plain_started = track_plain_bucket ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
+  // Overlap CPU xgrammar next-token bitmask generation with the GPU forward pass
+  // (docs/plan.md M5 grammar overlap): invoked on the driver thread immediately
+  // after GPU work is queued and before awaiting the step's logits.
+  std::optional<en::PagedNode::ScopedStepOverlap> grammar_overlap;
+  const bool has_grammar = std::ranges::any_of(units, [](const PreparedGeneration& unit) {
+    return unit.branch != nullptr && unit.branch->grammar_constraint_ != nullptr;
+  });
+  if (has_grammar) {
+    grammar_overlap.emplace(node_ref_, [units]() {
+      for (const PreparedGeneration& unit : units) {
+        if (unit.branch != nullptr && unit.branch->grammar_constraint_ != nullptr) {
+          (void)unit.branch->grammar_constraint_->PrepareNextBitmask();
+        }
+      }
+    });
+  }
   const en::DecodeReport report = plain_->Step(work);
+  grammar_overlap.reset();
   if (track_plain_bucket && report.steps == 1U) {
     bool all_plain_ok = true;
     std::uint32_t max_past = 0U;
@@ -2279,7 +2298,8 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     } else {
       modes.push_back(ResolveDecodeOutput(sampling(*unit.branch), unit.step.need_logits,
                                           unit.step.device_top, /*forced=*/false,
-                                          unit.branch->tool_sampling_));
+                                          unit.branch->tool_sampling_,
+                                          unit.branch->grammar_constraint_));
     }
   }
   const bool device = std::ranges::all_of(modes, &DecodeOutputMode::verify_greedy);
@@ -2495,6 +2515,35 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
   // something (SpeculatesFrom). In a wave of both kinds the others verify
   // their anchor alone beside the proposing ones, as a drafter model's unit
   // with no room for a draft does: one wave, not a plain one and a verify.
+  // Grammar-constrained units always decode via plain 1-token host-logit steps
+  // (never speculative verify); when mixed with speculative peers in a cohort,
+  // split them off to RunPlain so neither path blocks or faults the other.
+  if (std::ranges::any_of(prepared, [](const auto& unit) { return unit.step.speculative; }) &&
+      std::ranges::any_of(prepared, [](const auto& unit) {
+        return unit.branch != nullptr && unit.branch->grammar_constraint_ != nullptr;
+      })) {
+    std::array<PreparedGeneration, kMaxBranches> grammar_units{};
+    std::array<PreparedGeneration, kMaxBranches> ordinary{};
+    std::array<std::size_t, kMaxBranches> gi{};
+    std::array<std::size_t, kMaxBranches> oi{};
+    std::size_t ng = 0;
+    std::size_t no = 0;
+    for (std::size_t i = 0; i < prepared.size(); ++i) {
+      if (prepared[i].branch != nullptr && prepared[i].branch->grammar_constraint_ != nullptr) {
+        gi[ng] = i;
+        grammar_units[ng++] = std::move(prepared[i]);
+      } else {
+        oi[no] = i;
+        ordinary[no++] = std::move(prepared[i]);
+      }
+    }
+    RunPlain(std::span(grammar_units).first(ng));
+    Status rest;
+    if (no != 0) rest = RunPreparedGenerationWave(std::span(ordinary).first(no));
+    for (std::size_t i = 0; i < ng; ++i) prepared[gi[i]] = std::move(grammar_units[i]);
+    for (std::size_t i = 0; i < no; ++i) prepared[oi[i]] = std::move(ordinary[i]);
+    return rest;
+  }
   if (history_only_ && std::ranges::any_of(prepared, [&prepared](const auto& unit) {
         return unit.step.speculative != prepared.front().step.speculative;
       })) {
@@ -3083,7 +3132,8 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       if (!unit.session->has_continuation()) return {};
       return ResolveDecodeOutput(unit.session->continuation_sampling().value_or(true),
                                  /*need_logits=*/false, /*device_top=*/0, /*forced=*/false,
-                                 unit.branch->tool_sampling_);
+                                 unit.branch->tool_sampling_,
+                                 unit.branch->grammar_constraint_);
     }();
     units.push_back(
         {.current = {.slot = Slot(*unit.branch),

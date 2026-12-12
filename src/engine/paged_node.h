@@ -1110,17 +1110,31 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // detokenization/JSON drain) with GPU step execution.
   class ScopedStepOverlap {
    public:
-    ScopedStepOverlap(PagedNode& node, std::function<void()> callback)
-        : node_(node), previous_(std::exchange(node.step_overlap_, std::move(callback))) {}
+    ScopedStepOverlap(PagedNode& node, std::function<void()> callback) : node_(node) {
+      if (!callback) return;
+      active_ = true;
+      previous_ = std::exchange(node_.step_overlap_, {});
+      if (previous_) {
+        node_.step_overlap_ = [this, cb = std::move(callback)]() {
+          if (auto prev = std::exchange(previous_, {})) prev();
+          cb();
+        };
+      } else {
+        node_.step_overlap_ = std::move(callback);
+      }
+    }
     ScopedStepOverlap(const ScopedStepOverlap&) = delete;
     ScopedStepOverlap& operator=(const ScopedStepOverlap&) = delete;
     ScopedStepOverlap(ScopedStepOverlap&&) = delete;
     ScopedStepOverlap& operator=(ScopedStepOverlap&&) = delete;
-    ~ScopedStepOverlap() { node_.step_overlap_ = std::move(previous_); }
+    ~ScopedStepOverlap() {
+      if (active_) node_.step_overlap_ = std::move(previous_);
+    }
 
    private:
     PagedNode& node_;
     std::function<void()> previous_;
+    bool active_ = false;
   };
   // The scheduler's wake flag and the device lane, for tests of the
   // runtime wake (whether they are told to poll ahead of a step's end).
