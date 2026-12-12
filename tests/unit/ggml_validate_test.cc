@@ -1771,4 +1771,76 @@ TEST_F(GgmlValidateTest, StridedRmsNormAndStridedSigmoidMulValidation) {
   TensorArena::Bind(mul, reinterpret_cast<std::uintptr_t>(old_mul));
 }
 
+TEST_F(GgmlValidateTest, CheckGluMulMatQAllowsElidedGluAndProductIntermediates) {
+  namespace kg = llmp::kernels::ggml;
+  // Gemma 3 270M FFN down-projection shape: ff = 2048, hidden = 640, Q4_0, prefill cols = 64.
+  constexpr std::int64_t kFf = 2048;
+  constexpr std::int64_t kHidden = 640;
+  constexpr std::int64_t kCols = 64;
+  ggml_tensor* w = Bound(ggml_new_tensor_2d(context(), GGML_TYPE_Q4_0, kFf, kHidden));
+  kg::MarkRowPaddingReadable(w);
+  ggml_tensor* gate = F32(kFf, kCols);
+  ggml_tensor* up = F32(kFf, kCols);
+  ggml_tensor* residual = F32(kHidden, kCols);
+
+  // Without residual add: lowering aliases elided `glu` onto `prod->data`.
+  {
+    ggml_tensor* glu = ggml_geglu_split(context(), gate, up);
+    ggml_tensor* prod = Bound(ggml_mul_mat(context(), w, glu));
+    glu->data = prod->data;
+    EXPECT_TRUE(kg::CheckGluMulMatQ(glu, prod).has_value());
+
+    // Output overlapping actual inputs (`gate`, `up`, `w`) must still be rejected.
+    const auto old_prod = prod->data;
+    TensorArena::Bind(prod, reinterpret_cast<std::uintptr_t>(gate->data));
+    glu->data = prod->data;
+    Rejected(kg::CheckGluMulMatQ(glu, prod));
+    TensorArena::Bind(prod, reinterpret_cast<std::uintptr_t>(up->data));
+    glu->data = prod->data;
+    Rejected(kg::CheckGluMulMatQ(glu, prod));
+    TensorArena::Bind(prod, reinterpret_cast<std::uintptr_t>(w->data));
+    glu->data = prod->data;
+    Rejected(kg::CheckGluMulMatQ(glu, prod));
+    TensorArena::Bind(prod, reinterpret_cast<std::uintptr_t>(old_prod));
+  }
+
+  // With residual add: lowering aliases elided `glu` and `prod` onto `add->data`.
+  {
+    ggml_tensor* glu = ggml_geglu_split(context(), gate, up);
+    ggml_tensor* prod = ggml_mul_mat(context(), w, glu);
+    ggml_tensor* add = Bound(ggml_add(context(), prod, residual));
+    glu->data = add->data;
+    prod->data = add->data;
+    EXPECT_TRUE(kg::CheckGluMulMatQ(glu, prod, add).has_value());
+
+    // Exact in-place residual add (`add->data == residual->data`) is allowed.
+    const auto old_add = add->data;
+    TensorArena::Bind(add, reinterpret_cast<std::uintptr_t>(residual->data));
+    glu->data = add->data;
+    prod->data = add->data;
+    EXPECT_TRUE(kg::CheckGluMulMatQ(glu, prod, add).has_value());
+
+    // Shifted overlap with residual must be rejected.
+    TensorArena::Bind(add, reinterpret_cast<std::uintptr_t>(residual->data) + sizeof(float));
+    glu->data = add->data;
+    prod->data = add->data;
+    Rejected(kg::CheckGluMulMatQ(glu, prod, add));
+
+    // Destination overlapping `gate`, `up`, or `w` must still be rejected.
+    TensorArena::Bind(add, reinterpret_cast<std::uintptr_t>(gate->data));
+    glu->data = add->data;
+    prod->data = add->data;
+    Rejected(kg::CheckGluMulMatQ(glu, prod, add));
+    TensorArena::Bind(add, reinterpret_cast<std::uintptr_t>(up->data));
+    glu->data = add->data;
+    prod->data = add->data;
+    Rejected(kg::CheckGluMulMatQ(glu, prod, add));
+    TensorArena::Bind(add, reinterpret_cast<std::uintptr_t>(w->data));
+    glu->data = add->data;
+    prod->data = add->data;
+    Rejected(kg::CheckGluMulMatQ(glu, prod, add));
+    TensorArena::Bind(add, reinterpret_cast<std::uintptr_t>(old_add));
+  }
+}
+
 }  // namespace

@@ -515,18 +515,8 @@ std::expected<std::uint64_t, KernelFailure> TileFixup(const LaunchContext& launc
          static_cast<std::uint64_t>(config.I) * sizeof(float);
 }
 
-}  // namespace
-
-bool DenseMmvqShapeSelected(const LaunchContext& launch, ggml_type type, std::int64_t columns) {
-  return columns > 0 && columns <= MMVQ_MAX_BATCH_SIZE &&
-         ggml_cuda_should_use_mmvq(type, Device(launch).cc, columns);
-}
-
-std::expected<QuantMulMatPath, KernelFailure> SelectMulMatQ(const LaunchContext& launch,
-                                                            const ggml_tensor* node) {
-  if (auto checked = CheckNode(node); !checked) {
-    return std::unexpected(checked.error());
-  }
+std::expected<QuantMulMatPath, KernelFailure> SelectMulMatQChecked(const LaunchContext& launch,
+                                                                   const ggml_tensor* node) {
   const ggml_tensor* weights = node->src[0];
   const int cc = Device(launch).cc;
   if (node->op == GGML_OP_MUL_MAT_ID) {
@@ -566,6 +556,21 @@ std::expected<QuantMulMatPath, KernelFailure> SelectMulMatQ(const LaunchContext&
   return Rejected("upstream takes cuBLAS over dequantized weights here, which is not implemented");
 }
 
+}  // namespace
+
+bool DenseMmvqShapeSelected(const LaunchContext& launch, ggml_type type, std::int64_t columns) {
+  return columns > 0 && columns <= MMVQ_MAX_BATCH_SIZE &&
+         ggml_cuda_should_use_mmvq(type, Device(launch).cc, columns);
+}
+
+std::expected<QuantMulMatPath, KernelFailure> SelectMulMatQ(const LaunchContext& launch,
+                                                            const ggml_tensor* node) {
+  if (auto checked = CheckNode(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  return SelectMulMatQChecked(launch, node);
+}
+
 std::expected<std::uint64_t, KernelFailure> PlanMulMatVecQ(const LaunchContext& launch,
                                                            const ggml_tensor* node) {
   auto path = SelectMulMatQ(launch, node);
@@ -603,8 +608,8 @@ namespace {
 // (a pair's list width), in place of the width upstream would choose.
 std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(
     const LaunchContext& launch, const ggml_tensor* node, int list_j = 0,
-    std::uint64_t* fixup_bytes = nullptr) {
-  auto path = SelectMulMatQ(launch, node);
+    std::uint64_t* fixup_bytes = nullptr, bool already_checked = false) {
+  auto path = already_checked ? SelectMulMatQChecked(launch, node) : SelectMulMatQ(launch, node);
   if (!path) {
     return std::unexpected(path.error());
   }
@@ -1473,7 +1478,10 @@ std::expected<std::uint64_t, KernelFailure> PlanGluMulMatQ(const LaunchContext& 
   if (auto checked = CheckGluMulMatQ(glu, product, add); !checked) {
     return std::unexpected(checked.error());
   }
-  return PlanMulMatQ(launch, product);
+  // `CheckGluMulMatQ` already validated `product` without requiring the elided
+  // `glu` intermediate to be disjoint from the output.
+  return PlanMulMatQPrepared(launch, product, /*list_j=*/0, /*fixup_bytes=*/nullptr,
+                             /*already_checked=*/true);
 }
 
 std::expected<void, KernelFailure> GluMulMatQ(LaunchContext& launch, ggml_tensor* glu,

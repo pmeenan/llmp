@@ -95,7 +95,8 @@ bool AllPacked(std::initializer_list<const ggml_tensor*> tensors) {
 // 32-bit (mmq.cuh:1396-1475; mmvq.cu:1404-1535).
 std::expected<void, KernelFailure> CheckQuantizedOperands(const ggml_tensor* weights,
                                                           const ggml_tensor* input,
-                                                          const ggml_tensor* out) {
+                                                          const ggml_tensor* out,
+                                                          bool check_input_disjoint = true) {
   if (!Bound(weights) || !Bound(input) || !Bound(out)) {
     return Rejected("a quantized product over unbound operands");
   }
@@ -161,7 +162,7 @@ std::expected<void, KernelFailure> CheckQuantizedOperands(const ggml_tensor* wei
     }
   }
   if (!AllCurrent({weights, input, out}) || !Disjoint(out, weights, /*in_place=*/false) ||
-      !Disjoint(out, input, /*in_place=*/false)) {
+      (check_input_disjoint && !Disjoint(out, input, /*in_place=*/false))) {
     return Rejected("a stale view, or an output overlapping an operand");
   }
   return {};
@@ -208,6 +209,62 @@ std::expected<void, KernelFailure> CheckElementwise(const ggml_tensor* node, ggm
 // blocks in an int too.
 constexpr std::uint64_t kIntElements = kInt32Max - 255;
 
+std::expected<void, KernelFailure> CheckMulMatQImpl(const ggml_tensor* node,
+                                                    bool check_input_disjoint) {
+  if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->src[0] == nullptr ||
+      node->src[1] == nullptr) {
+    return Rejected("not a mul_mat node");
+  }
+  if (Hint(node) != GGML_HINT_NONE) {
+    return Rejected("a mul_mat node with a routing hint");
+  }
+  const ggml_tensor* weights = node->src[0];
+  const ggml_tensor* input = node->src[1];
+  if (auto checked = CheckQuantizedOperands(weights, input, node, check_input_disjoint); !checked) {
+    return checked;
+  }
+  // ggml_can_mul_mat: activations' channels and samples are whole multiples
+  // of the weights'.
+  if (weights->ne[0] != input->ne[0] || input->ne[2] % weights->ne[2] != 0 ||
+      input->ne[3] % weights->ne[3] != 0 || node->ne[0] != weights->ne[1] ||
+      node->ne[1] != input->ne[1] || node->ne[2] != input->ne[2] || node->ne[3] != input->ne[3]) {
+    return Rejected("mul_mat whose shape does not follow from its operands");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckMulMatQAddImpl(const ggml_tensor* product,
+                                                       const ggml_tensor* add,
+                                                       bool check_input_disjoint) {
+  if (product == nullptr || add == nullptr || product->op != GGML_OP_MUL_MAT ||
+      add->op != GGML_OP_ADD || add->src[0] == nullptr || add->src[1] == nullptr ||
+      add->src[0] == add->src[1] || (add->src[0] != product && add->src[1] != product)) {
+    return Rejected("not a dense MMQ product followed by an elementwise add");
+  }
+  if (auto checked = CheckMulMatQImpl(product, check_input_disjoint); !checked) {
+    return checked;
+  }
+  const ggml_tensor* residual = add->src[0] == product ? add->src[1] : add->src[0];
+  if (!Bound(residual) || !Bound(add) || !AllSane({residual, add}) || !AllCurrent({residual, add}) ||
+      !IsF32(residual) || !IsF32(add) || !ggml_are_same_shape(product, residual) ||
+      !ggml_are_same_shape(product, add) || !Aligned(residual, sizeof(float)) ||
+      !Aligned(add, sizeof(float)) || !StridesFitInt(residual) || !StridesFitInt(add) ||
+      !ElementSpanFitsInt(residual) || !ElementSpanFitsInt(add) ||
+      residual->nb[0] != sizeof(float) || add->nb[0] != sizeof(float) ||
+      residual->nb[1] % sizeof(float) != 0 || residual->nb[2] % sizeof(float) != 0 ||
+      residual->nb[3] % sizeof(float) != 0 || add->nb[1] % sizeof(float) != 0 ||
+      add->nb[2] % sizeof(float) != 0 || add->nb[3] % sizeof(float) != 0) {
+    return Rejected("MMQ residual add requires same-shape F32 residual and destination");
+  }
+  if (Overlap(add, product->src[0]) ||
+      (check_input_disjoint && Overlap(add, product->src[1])) ||
+      (Overlap(add, residual) &&
+       (add->data != residual->data || !std::ranges::equal(add->nb, residual->nb)))) {
+    return Rejected("MMQ residual add destination overlaps weights, input, or shifted residual");
+  }
+  return {};
+}
+
 }  // namespace
 
 std::span<const ggml_type> QuantizedWeightTypes() { return kQuantizedWeightTypes; }
@@ -236,26 +293,7 @@ std::expected<void, KernelFailure> CheckMmvqRowFootprint(const ggml_tensor* node
 }
 
 std::expected<void, KernelFailure> CheckMulMatQ(const ggml_tensor* node) {
-  if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->src[0] == nullptr ||
-      node->src[1] == nullptr) {
-    return Rejected("not a mul_mat node");
-  }
-  if (Hint(node) != GGML_HINT_NONE) {
-    return Rejected("a mul_mat node with a routing hint");
-  }
-  const ggml_tensor* weights = node->src[0];
-  const ggml_tensor* input = node->src[1];
-  if (auto checked = CheckQuantizedOperands(weights, input, node); !checked) {
-    return checked;
-  }
-  // ggml_can_mul_mat: activations' channels and samples are whole multiples
-  // of the weights'.
-  if (weights->ne[0] != input->ne[0] || input->ne[2] % weights->ne[2] != 0 ||
-      input->ne[3] % weights->ne[3] != 0 || node->ne[0] != weights->ne[1] ||
-      node->ne[1] != input->ne[1] || node->ne[2] != input->ne[2] || node->ne[3] != input->ne[3]) {
-    return Rejected("mul_mat whose shape does not follow from its operands");
-  }
-  return {};
+  return CheckMulMatQImpl(node, /*check_input_disjoint=*/true);
 }
 
 std::expected<void, KernelFailure> CheckMulMatIdQ(const ggml_tensor* node) {
@@ -610,32 +648,7 @@ std::expected<void, KernelFailure> CheckMulMatQPairDense(const ggml_tensor* a,
 
 std::expected<void, KernelFailure> CheckMulMatQAdd(const ggml_tensor* product,
                                                    const ggml_tensor* add) {
-  if (product == nullptr || add == nullptr || product->op != GGML_OP_MUL_MAT ||
-      add->op != GGML_OP_ADD || add->src[0] == nullptr || add->src[1] == nullptr ||
-      add->src[0] == add->src[1] || (add->src[0] != product && add->src[1] != product)) {
-    return Rejected("not a dense MMQ product followed by an elementwise add");
-  }
-  if (auto checked = CheckMulMatQ(product); !checked) {
-    return checked;
-  }
-  const ggml_tensor* residual = add->src[0] == product ? add->src[1] : add->src[0];
-  if (!Bound(residual) || !Bound(add) || !AllSane({residual, add}) || !AllCurrent({residual, add}) ||
-      !IsF32(residual) || !IsF32(add) || !ggml_are_same_shape(product, residual) ||
-      !ggml_are_same_shape(product, add) || !Aligned(residual, sizeof(float)) ||
-      !Aligned(add, sizeof(float)) || !StridesFitInt(residual) || !StridesFitInt(add) ||
-      !ElementSpanFitsInt(residual) || !ElementSpanFitsInt(add) ||
-      residual->nb[0] != sizeof(float) || add->nb[0] != sizeof(float) ||
-      residual->nb[1] % sizeof(float) != 0 || residual->nb[2] % sizeof(float) != 0 ||
-      residual->nb[3] % sizeof(float) != 0 || add->nb[1] % sizeof(float) != 0 ||
-      add->nb[2] % sizeof(float) != 0 || add->nb[3] % sizeof(float) != 0) {
-    return Rejected("MMQ residual add requires same-shape F32 residual and destination");
-  }
-  if (Overlap(add, product->src[0]) || Overlap(add, product->src[1]) ||
-      (Overlap(add, residual) &&
-       (add->data != residual->data || !std::ranges::equal(add->nb, residual->nb)))) {
-    return Rejected("MMQ residual add destination overlaps weights, input, or shifted residual");
-  }
-  return {};
+  return CheckMulMatQAddImpl(product, add, /*check_input_disjoint=*/true);
 }
 
 std::expected<void, KernelFailure> CheckGluMulMatQ(const ggml_tensor* glu,
@@ -667,7 +680,11 @@ std::expected<void, KernelFailure> CheckGluMulMatQ(const ggml_tensor* glu,
   if (product->op_params[3] == GGML_PREC_Q4 || product->op_params[3] == GGML_PREC_F8) {
     return Rejected("fused GLU+Q8_1 quantization requires Q8_1 MMQ activation precision");
   }
-  if (auto checked = CheckMulMatQ(product); !checked) {
+  // The fused kernel never reads or writes `glu->data`; lowering aliases the
+  // elided `glu` (and `product` when `add != nullptr`) onto the final output.
+  // Disjointness is checked against the actual inputs (`gate`, `up`, weights,
+  // and any residual) below.
+  if (auto checked = CheckMulMatQImpl(product, /*check_input_disjoint=*/false); !checked) {
     return checked;
   }
   const ggml_tensor* gate = glu->src[0];
@@ -687,7 +704,7 @@ std::expected<void, KernelFailure> CheckGluMulMatQ(const ggml_tensor* glu,
     return Rejected("MMQ GLU product destination overlaps gate or up");
   }
   if (add != nullptr) {
-    return CheckMulMatQAdd(product, add);
+    return CheckMulMatQAddImpl(product, add, /*check_input_disjoint=*/false);
   }
   return {};
 }

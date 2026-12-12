@@ -6113,4 +6113,106 @@ TEST(GgmlLowerTest, MulMatCublasBiasSkipsUnalignedStride) {
   }
 }
 
+// Regression (gemma3:270m-Q4_0 / gemma3:1b-Q4_0 boot measurement failure):
+// When `fused.glu_mul_mat` is lowered via `ggml.glu_mul_mat.mmq` or
+// `ggml.glu_mul_mat_add.mmq`, `Lowering::MakeFused` aliases the elided `glu`
+// (and `product` in the `_add` case) onto `result->data`. `CheckGluMulMatQ`
+// must accept these elided intermediates instead of rejecting them as an
+// output overlapping an operand.
+TEST(GgmlLowerTest, GluMulMatMmqLowersAndValidatesWithElidedIntermediates) {
+  const ex::Registry registry = PlanningRegistry();
+  const pl::DeviceFacts device =
+      kg::CompiledFor(kGb10) ? Gb10() : pl::DeviceFacts{.device_class = "sm_86", .arch = 86};
+  const pl::PlanOptions base_opts{
+      .written = &kg::WrittenBytes,
+      .within = &kg::WithinRoot,
+      .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
+
+  constexpr std::uint64_t kHidden = 640;
+  constexpr std::uint64_t kFf = 2048;
+  constexpr std::uint64_t kRows = 64;
+
+  for (const bool with_add : {false, true}) {
+    SCOPED_TRACE(with_add ? "ggml.glu_mul_mat_add.mmq" : "ggml.glu_mul_mat.mmq");
+    ir::Builder b;
+    const ir::WeightRef w_ref{.component = 0, .role = 0};
+    const auto w_down = b.Weight(
+        llmp::format::TensorFormat{.encoding = llmp::format::Encoding::kQ4_0,
+                                   .layout = llmp::format::Layout::kGgmlBlocks,
+                                   .shape = ir::ShapeOf({kFf, kHidden})},
+        w_ref);
+    const auto gate = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kFf, kRows})));
+    const auto up = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kFf, kRows})));
+    const auto glu = b.Glu(gate, up, ir::GluParams{.kind = ir::GluKind::kGeGluTanh});
+    const auto prod = b.MatMul(w_down, glu);
+    ir::TensorId residual{};
+    ir::TensorId out = prod;
+    if (with_add) {
+      residual = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kHidden, kRows})));
+      out = b.Add(prod, residual);
+    }
+    b.Output(out);
+
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = {{.tensor = gate, .kind = co::InputKind::kFeatures},
+                   {.tensor = up, .kind = co::InputKind::kFeatures}},
+        .weights = {{.tensor = w_down,
+                     .ref = w_ref,
+                     .parts = {{"ffn_down", llmp::format::PartRole::kData}}}},
+        .state = {},
+    };
+    if (with_add) {
+      step.inputs.push_back({.tensor = residual, .kind = co::InputKind::kFeatures});
+    }
+    const pl::StepShape shape{
+        .phase = pl::Phase::kPrefill,
+        .segments = {{.rows = static_cast<std::uint32_t>(kRows), .outputs = 1}},
+    };
+    pl::PlanOptions opts = base_opts;
+    opts.staged = with_add ? std::vector<ir::TensorId>{gate, up, residual}
+                           : std::vector<ir::TensorId>{gate, up};
+    opts.shape = &shape;
+    const auto plan = pl::Plan(step.graph.Clone(), registry, device, {}, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    const std::string_view expected_impl =
+        with_add ? kg::kGluMulMatAddMmq : kg::kGluMulMatMmq;
+    const auto planned = std::ranges::find_if(plan->steps, [&](const pl::Selected& s) {
+      return registry.at(s.implementation).name == expected_impl;
+    });
+    ASSERT_NE(planned, plan->steps.end()) << "expected planner to select " << expected_impl;
+
+    // Test both measuring mode (boot step measurement) and concrete addresses.
+    for (const bool measuring : {true, false}) {
+      kn::Addresses addr{};
+      if (!measuring) {
+        addr.activations = 0x10000000ULL;
+        addr.activation_bytes = 1ULL << 26U;
+        addr.activation_alignment = 256;
+        addr.weight = [](const ir::WeightRef&, llmp::format::PartRole) -> std::uint64_t {
+          return 0x60000000ULL;
+        };
+      }
+      auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+      ASSERT_TRUE(lowered) << (measuring ? "[measuring] " : "[concrete] ")
+                           << lowered.error().detail;
+
+      const auto fused = std::ranges::find_if(lowered->plan.steps, [&](const auto& s) {
+        return s.implementation == expected_impl;
+      });
+      ASSERT_NE(fused, lowered->plan.steps.end());
+      ASSERT_EQ(fused->nodes.size(), with_add ? 3U : 2U);
+      // Confirm the elided intermediate aliasing that triggered the regression.
+      const ggml_tensor* dst = fused->nodes.back();
+      EXPECT_EQ(fused->nodes[0]->data, dst->data);
+      if (with_add) {
+        EXPECT_EQ(fused->nodes[1]->data, dst->data);
+      }
+    }
+  }
+}
+
 }  // namespace
