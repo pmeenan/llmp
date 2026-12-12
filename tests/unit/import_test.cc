@@ -4816,7 +4816,7 @@ TEST(ImportRealArchivesTest, M310RealCheckpointsValidateMappingAndNormalize) {
     std::size_t expected_layers;
     std::string_view target_path{};
   };
-  const std::array<Case, 5> kCases = {{
+  const std::array<Case, 7> kCases = {{
       {"/mnt/llm/checkpoints/hf/LiquidAI/"
        "LFM2.5-8B-A1B-GGUF@49c14831707011e64d70b2ebd8462ba08d608434/LFM2.5-8B-A1B-Q8_0.gguf",
        "lfm2moe", 24U},
@@ -4837,6 +4837,12 @@ TEST(ImportRealArchivesTest, M310RealCheckpointsValidateMappingAndNormalize) {
       {"/mnt/llm/checkpoints/hf/ibm-granite/"
        "granite-4.2-8b-GGUF@40810e10af3567962da08f06a982d795f4238bd5/granite-4.2-8b-Q8_0.gguf",
        "granite", 40U},
+      {"/mnt/llm/checkpoints/hf/unsloth/"
+       "Qwen3-0.6B-GGUF@50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_0.gguf",
+       "qwen3", 28U},
+      {"/mnt/llm/checkpoints/hf/bartowski/"
+       "Qwen_Qwen3-8B-GGUF@0b69f75b7472688e6808490aa2b85efdb81b5ce7/Qwen_Qwen3-8B-Q4_0.gguf",
+       "qwen3", 36U},
   }};
   for (const Case& item : kCases) {
     if (!std::filesystem::exists(item.path)) GTEST_SKIP() << "missing " << item.path;
@@ -4882,6 +4888,84 @@ TEST(ImportRealArchivesTest, M310RealCheckpointsValidateMappingAndNormalize) {
       EXPECT_EQ(blk->max_proposals, 4U);
       EXPECT_EQ(blk->fill_token, 248319);
     }
+  }
+}
+
+TEST_F(ImportSafetensorsFilesTest, Qwen3DenseImportsTiedAndUntiedWithExplicitHeadDim) {
+  constexpr NormalizationLimits kFunded{std::uint64_t{2} << 30U, std::uint64_t{1} << 45U};
+  // Explicit head_dim=8 with hidden_size=8, num_attention_heads=2 (2*8=16 != 8).
+  const auto make_entries = [](bool with_lm_head) {
+    std::vector<Entry> entries{
+        E("model.embed_tokens.weight", "BF16", {10, 8}),
+        E("model.norm.weight", "BF16", {8}),
+        E("model.layers.0.input_layernorm.weight", "BF16", {8}),
+        E("model.layers.0.post_attention_layernorm.weight", "BF16", {8}),
+        E("model.layers.0.self_attn.q_proj.weight", "BF16", {16, 8}),
+        E("model.layers.0.self_attn.k_proj.weight", "BF16", {8, 8}),
+        E("model.layers.0.self_attn.v_proj.weight", "BF16", {8, 8}),
+        E("model.layers.0.self_attn.o_proj.weight", "BF16", {8, 16}),
+        E("model.layers.0.self_attn.q_norm.weight", "BF16", {8}),
+        E("model.layers.0.self_attn.k_norm.weight", "BF16", {8}),
+        E("model.layers.0.mlp.gate_proj.weight", "BF16", {16, 8}),
+        E("model.layers.0.mlp.up_proj.weight", "BF16", {16, 8}),
+        E("model.layers.0.mlp.down_proj.weight", "BF16", {8, 16}),
+    };
+    if (with_lm_head) entries.push_back(E("lm_head.weight", "BF16", {10, 8}));
+    return entries;
+  };
+  const auto make_config = [](bool tied) {
+    return std::format(
+        R"({{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3",
+            "hidden_size":8,"intermediate_size":16,"num_hidden_layers":1,
+            "num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,
+            "max_position_embeddings":40960,"rms_norm_eps":0.000001,"rope_theta":1000000,
+            "hidden_act":"silu","attention_bias":false,"attention_dropout":0.0,
+            "use_sliding_window":false,"sliding_window":null,"max_window_layers":1,
+            "rope_scaling":null,"bos_token_id":1,"eos_token_id":2,"vocab_size":10,
+            "tie_word_embeddings":{},"use_cache":true,"torch_dtype":"bfloat16",
+            "transformers_version":"4.51.0"}})",
+        tied ? "true" : "false");
+  };
+  const auto run = [&](bool tied, bool with_lm_head) {
+    Write(dir_ / "config.json", make_config(tied));
+    Write(dir_ / "model.safetensors", Shard(make_entries(with_lm_head)));
+    auto cp = ReadSafetensors(dir_);
+    EXPECT_TRUE(cp) << Failed(cp, &Error::ToString).value_or("");
+    if (!cp) return std::expected<NormalizedPlan, Error>(std::unexpected(Error{}));
+    return Normalize(std::move(*cp), kFunded);
+  };
+
+  // Tied without lm_head.weight -> falls back to token_embd.weight.
+  {
+    auto plan = run(true, false);
+    ASSERT_TRUE(plan) << Failed(plan, &Error::ToString).value_or("");
+    EXPECT_EQ(plan->spec().stages[0].heads.output->weights[0].tensor, "token_embd.weight");
+    const auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors,
+                                                components::ValidationPurpose::kImport);
+    EXPECT_TRUE(valid.has_value()) << valid.error();
+  }
+  // Tied with duplicate lm_head.weight (Qwen3-0.6B / 1.7B HF checkpoints).
+  {
+    auto plan = run(true, true);
+    ASSERT_TRUE(plan) << Failed(plan, &Error::ToString).value_or("");
+    EXPECT_EQ(plan->spec().stages[0].heads.output->weights[0].tensor, "output.weight");
+    const auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors,
+                                                components::ValidationPurpose::kImport);
+    EXPECT_TRUE(valid.has_value()) << valid.error();
+  }
+  // Untied with lm_head.weight (Qwen3-8B HF checkpoint).
+  {
+    auto plan = run(false, true);
+    ASSERT_TRUE(plan) << Failed(plan, &Error::ToString).value_or("");
+    EXPECT_EQ(plan->spec().stages[0].heads.output->weights[0].tensor, "output.weight");
+    const auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors,
+                                                components::ValidationPurpose::kImport);
+    EXPECT_TRUE(valid.has_value()) << valid.error();
+  }
+  // Untied without lm_head.weight -> refused.
+  {
+    auto plan = run(false, false);
+    EXPECT_FALSE(plan.has_value());
   }
 }
 

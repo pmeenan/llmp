@@ -1848,6 +1848,88 @@ TEST(MappingTest, GenericDenseDecoderSynthesizesLlamaAndMistralWithRopeFreqsAndY
   EXPECT_EQ(mistral_spec->stages[0].heads.output->weights[0].tensor, "output.weight");
 }
 
+TEST(MappingTest, Qwen3DenseSynthesizesGgufAndHfWithQkNormAndExplicitHeadDim) {
+  Source gguf_source{.architecture = "qwen3", .container = "gguf"};
+  const auto add = [&](Source& s, std::string name) {
+    s.tensors.push_back({.name = std::move(name)});
+  };
+  add(gguf_source, "token_embd.weight");
+  add(gguf_source, "output_norm.weight");
+  add(gguf_source, "blk.0.attn_norm.weight");
+  add(gguf_source, "blk.0.attn_q.weight");
+  add(gguf_source, "blk.0.attn_k.weight");
+  add(gguf_source, "blk.0.attn_v.weight");
+  add(gguf_source, "blk.0.attn_q_norm.weight");
+  add(gguf_source, "blk.0.attn_k_norm.weight");
+  add(gguf_source, "blk.0.attn_output.weight");
+  add(gguf_source, "blk.0.ffn_norm.weight");
+  add(gguf_source, "blk.0.ffn_gate.weight");
+  add(gguf_source, "blk.0.ffn_up.weight");
+  add(gguf_source, "blk.0.ffn_down.weight");
+
+  // Qwen3-0.6B geometry: hidden_size=1024, heads=16, head_dim=128 (16*128=2048 != 1024), tied.
+  const std::vector<SourceValue> gguf_values{
+      {.key = "qwen3.context_length", .value = std::int64_t{40960}},
+      {.key = "qwen3.embedding_length", .value = std::int64_t{1024}},
+      {.key = "qwen3.block_count", .value = std::int64_t{1}},
+      {.key = "qwen3.feed_forward_length", .value = std::int64_t{3072}},
+      {.key = "qwen3.attention.head_count", .value = std::int64_t{16}},
+      {.key = "qwen3.attention.head_count_kv", .value = std::int64_t{8}},
+      {.key = "qwen3.attention.key_length", .value = std::int64_t{128}},
+      {.key = "qwen3.attention.value_length", .value = std::int64_t{128}},
+      {.key = "qwen3.attention.layer_norm_rms_epsilon", .value = 1e-6},
+      {.key = "qwen3.rope.freq_base", .value = 1000000.0},
+  };
+  const auto gguf_spec = Synthesize(mappings::Qwen3Mapping(), gguf_source, gguf_values);
+  ASSERT_TRUE(gguf_spec.has_value()) << gguf_spec.error();
+  const ComponentRef& gguf_attn = gguf_spec->stages[0].layers[0].components[0];
+  EXPECT_EQ(gguf_attn.kind, "attention.dense");
+  EXPECT_EQ(P(gguf_attn, "key_dim").value, ParamValue(std::int64_t{128}));
+  EXPECT_EQ(P(gguf_attn, "value_dim").value, ParamValue(std::int64_t{128}));
+  EXPECT_EQ(P(gguf_attn, "rope_dims").value, ParamValue(std::int64_t{128}));
+  EXPECT_DOUBLE_EQ(std::get<double>(P(gguf_attn, "scale").value), 1.0 / std::sqrt(128.0));
+  EXPECT_EQ(P(gguf_attn, "rotation").value, ParamValue(std::string("neox")));
+  EXPECT_EQ(P(gguf_attn, "qk_norm").value, ParamValue(true));
+  EXPECT_EQ(P(gguf_attn, "qkv_bias").value, ParamValue(false));
+  EXPECT_DOUBLE_EQ(std::get<double>(P(gguf_attn, "rope_base").value), 1000000.0);
+  EXPECT_DOUBLE_EQ(std::get<double>(P(gguf_attn, "eps").value), 1e-6);
+  EXPECT_EQ(Tensor(gguf_attn, "q_norm"), "blk.0.attn_q_norm.weight");
+  EXPECT_EQ(Tensor(gguf_attn, "k_norm"), "blk.0.attn_k_norm.weight");
+  EXPECT_EQ(gguf_spec->stages[0].heads.output->weights[0].tensor, "token_embd.weight");
+
+  // HF safetensors dialect: untied output head, explicit head_dim (no value_length key).
+  Source hf_source = gguf_source;
+  hf_source.container = "safetensors";
+  add(hf_source, "output.weight");
+  std::vector<SourceValue> hf_values{
+      {.key = "qwen3.context_length", .value = std::int64_t{40960}},
+      {.key = "qwen3.embedding_length", .value = std::int64_t{4096}},
+      {.key = "qwen3.block_count", .value = std::int64_t{1}},
+      {.key = "qwen3.feed_forward_length", .value = std::int64_t{12288}},
+      {.key = "qwen3.attention.head_count", .value = std::int64_t{32}},
+      {.key = "qwen3.attention.head_count_kv", .value = std::int64_t{8}},
+      {.key = "qwen3.attention.key_length", .value = std::int64_t{128}},
+      {.key = "qwen3.attention.layer_norm_rms_epsilon", .value = 1e-6},
+      {.key = "qwen3.rope.freq_base", .value = 1000000.0},
+      {.key = "hidden_act", .value = std::string("silu")},
+      {.key = "attention_bias", .value = false},
+      {.key = "use_sliding_window", .value = false},
+  };
+  const auto hf_spec = Synthesize(mappings::Qwen3Mapping(), hf_source, hf_values);
+  ASSERT_TRUE(hf_spec.has_value()) << hf_spec.error();
+  const ComponentRef& hf_attn = hf_spec->stages[0].layers[0].components[0];
+  EXPECT_EQ(P(hf_attn, "key_dim").value, ParamValue(std::int64_t{128}));
+  EXPECT_EQ(P(hf_attn, "value_dim").value, ParamValue(std::int64_t{128}));
+  EXPECT_EQ(P(hf_attn, "rotation").value, ParamValue(std::string("neox")));
+  EXPECT_EQ(P(hf_attn, "qk_norm").value, ParamValue(true));
+  EXPECT_EQ(P(hf_attn, "qkv_bias").value, ParamValue(false));
+  EXPECT_EQ(hf_spec->stages[0].heads.output->weights[0].tensor, "output.weight");
+
+  // use_sliding_window=true is refused honestly.
+  hf_values.back().value = true;
+  EXPECT_FALSE(Synthesize(mappings::Qwen3Mapping(), hf_source, hf_values).has_value());
+}
+
 // The dense decoders' rope.scaling.type, on the GGUF and HF (safetensors)
 // dialects: absent, none or default leave frequencies unscaled (a factor
 // other than 1 beside them is ambiguous and refused); yarn and llama3 select
@@ -2313,7 +2395,7 @@ TEST(MappingTest, GemmaRegistryHasOneArchitectureWithExplicitUnambiguousDialects
 
 TEST(MappingTest, DenseDecoderArchitecturesHaveOneCanonicalRegistryWithWireSpecificTensors) {
   std::vector<const Mapping*> seen;
-  for (const auto architecture : {"qwen2", "llama", "mistral"}) {
+  for (const auto architecture : {"qwen2", "qwen3", "llama", "mistral"}) {
     const auto count = std::ranges::count_if(
         Mappings(), [&](const Mapping* mapping) { return mapping->architecture == architecture; });
     EXPECT_EQ(count, 1) << architecture;

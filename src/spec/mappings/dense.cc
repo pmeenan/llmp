@@ -102,9 +102,9 @@ constexpr std::array kDecoderKeys{
 constexpr auto kQwen2HfKeys = Concat(
     kDecoderKeys,
     std::array{keys::kRopeParametersTheta, KeyAlias{"use_sliding_window", "use_sliding_window"}});
-constexpr auto kDenseHfKeys = Concat(
+constexpr auto kDenseHfKeysNoSliding = Concat(
     kDecoderKeys,
-    std::array{keys::kSlidingWindow, keys::kAttentionBias,
+    std::array{keys::kAttentionBias,
                KeyAlias{"rope_scaling.rope_type", "rope.scaling.type"},
                KeyAlias{"rope_scaling.type", "rope.scaling.type"},
                KeyAlias{"rope_scaling.factor", "rope.scaling.factor"},
@@ -122,6 +122,7 @@ constexpr auto kDenseHfKeys = Concat(
                         "rope.scaling.original_context_length"},
                KeyAlias{"rope_parameters.low_freq_factor", "rope.scaling.low_freq_factor"},
                KeyAlias{"rope_parameters.high_freq_factor", "rope.scaling.high_freq_factor"}});
+constexpr auto kDenseHfKeys = Concat(kDenseHfKeysNoSliding, std::array{keys::kSlidingWindow});
 
 // The GGUF metadata a family's checkpoint carries beside the keys it reads.
 constexpr std::array kLlamaAuxiliary{
@@ -308,6 +309,80 @@ constexpr Mapping kQwen2Mapping{
     .serving = &kDenseServing,
     .containers = kContainers,
     .dialects = kQwen2Dialects,
+};
+
+// Qwen3 dense decoder (GGUF `qwen3`, Hugging Face `qwen3` / `Qwen3ForCausalLM`,
+// EXL3): pre-norm dense GQA with per-head RMSNorm on Q and K before NEOX RoPE,
+// explicit `head_dim` (which may exceed `hidden_size / num_attention_heads`, e.g.
+// Qwen3-0.6B with width 1024, 16 heads, head_dim 128), optional QKV biases,
+// optional RoPE scaling (YaRN/linear/llama3), and tied or untied output head.
+constexpr std::array kQwen3QkNormTensors{
+    TensorRule{.pattern = names::kAttnQNorm.gguf, .slot = "attention", .role = "q_norm"},
+    TensorRule{.pattern = names::kAttnKNorm.gguf, .slot = "attention", .role = "k_norm"},
+};
+constexpr auto kQwen3GgufTensors = Concat(kDenseGgufTensors, kQwen3QkNormTensors);
+constexpr auto kQwen3HfTensors = Concat(kHfTensors, Aliases(names::kAttnQNorm, names::kAttnKNorm));
+constexpr std::array kQwen3TrellisQkNorm{
+    TensorRule{.pattern = names::kAttnQNorm.hf, .slot = "attention", .role = "q_norm"},
+    TensorRule{.pattern = names::kAttnKNorm.hf, .slot = "attention", .role = "k_norm"},
+};
+constexpr auto kQwen3TrellisTensors = Concat(kDenseTrellisTensors, kQwen3TrellisQkNorm);
+constexpr std::array kQwen3GgufAuxiliary{
+    kGgufAuxiliary[0], kGgufAuxiliary[1], kGgufAuxiliary[2],
+    AuxiliaryNamespace{"qwen3.vocab_size", "the vocabulary the token table states",
+                       names::kTokenEmbd.gguf, 1}};
+constexpr auto kQwen3HfKeys = Concat(
+    kDenseHfKeysNoSliding, std::array{KeyAlias{"use_sliding_window", "use_sliding_window"}});
+constexpr std::array kQwen3Params{
+    LLMP_DENSE_DECODER_CORE_PARAMS(Transform::kNone, "neox"),
+    Flag("attention", "qk_norm", true),
+    LLMP_DENSE_DECODER_ROPE_SCALING_PARAMS,
+    LLMP_DENSE_DECODER_OPTIONAL_QKV_BIAS,
+};
+constexpr std::array kQwen3HfExtras{
+    Require("hidden_act", "silu", true),
+    ParamRule{
+        .key = "use_sliding_window", .type = kBool, .value = {.flag = false}, .optional = true},
+};
+constexpr std::array kQwen3Dialects{
+    SourceDialect{.architecture = "qwen3", .container = "gguf", .auxiliary = kQwen3GgufAuxiliary},
+    SourceDialect{.architecture = "qwen3",
+                  .container = "safetensors",
+                  .params = kQwen3HfExtras,
+                  .parts = kHfMatrixParts,
+                  .tensor_aliases = kQwen3HfTensors,
+                  .key_aliases = kQwen3HfKeys,
+                  .auxiliary = kSafetensorsAuxiliary,
+                  .semantic = kHfSemantic,
+                  .ignored_tensors = kDenseHfIgnored,
+                  .null_semantics = kDenseHfNulls,
+                  .tensor_presence = kHfHeadPresence},
+    SourceDialect{.architecture = "qwen3",
+                  .container = "exl3",
+                  .overrides = kFloat32Eps,
+                  .params = kQwen3HfExtras,
+                  .tensors = kQwen3TrellisTensors,
+                  .tensor_aliases = kTrellisMarkers,
+                  .key_aliases = kQwen3HfKeys,
+                  .auxiliary = kSafetensorsAuxiliary,
+                  .semantic = kHfSemantic,
+                  .ignored_tensors = kHfIgnored,
+                  .null_semantics = kDenseHfNulls,
+                  .tensor_presence = kTrellisHeadPresence},
+};
+constexpr Mapping kQwen3Mapping{
+    .architecture = "qwen3",
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .layer_count_key = "block_count",
+    .layer_types = "g",
+    .slots = kSlots,
+    .tensors = kQwen3GgufTensors,
+    .params = kQwen3Params,
+    .policies = kDensePolicies,
+    .serving = &kDenseServing,
+    .containers = kContainers,
+    .dialects = kQwen3Dialects,
 };
 
 constexpr std::array kDenseCanonicalParams{
@@ -686,6 +761,7 @@ constexpr Mapping kGraniteMapping{
 }  // namespace
 
 const Mapping& Qwen2Mapping() { return kQwen2Mapping; }
+const Mapping& Qwen3Mapping() { return kQwen3Mapping; }
 const Mapping& LlamaMapping() { return kLlamaMapping; }
 const Mapping& MistralMapping() { return kMistralMapping; }
 const Mapping& Phi3Mapping() { return kPhi3Mapping; }
