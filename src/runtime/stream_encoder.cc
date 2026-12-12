@@ -7,6 +7,8 @@
 #include <limits>
 
 #include "base/json.h"
+#include "runtime/api_fim.h"
+#include "runtime/api_gemini.h"
 
 namespace llmp::runtime::api {
 namespace {
@@ -37,9 +39,9 @@ StreamEncoder::Status StreamEncoder::Start(const StreamIdentity& identity,
   }
   if (route_ == StreamRoute::kChatCompletions) {
     Event({}, ChunkJson(identity.id, identity.created, identity.model, Delta::kRole, {}), sink);
-  } else if (route_ == StreamRoute::kCompletions) {
-    // Legacy text_completion streams carry no role delta chunk; start marks
-    // the stream active after headers are sent.
+  } else if (route_ == StreamRoute::kCompletions || route_ == StreamRoute::kGemini ||
+             route_ == StreamRoute::kInfill) {
+    // Gemini, /v1/completions, and /infill emit no empty role chunk on start.
   } else {
     if (!usage) {
       Keepalive(sink);
@@ -92,9 +94,21 @@ StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, Stream
     }
     return {};
   }
-  if (route_ == StreamRoute::kCompletions) {
+  if (route_ == StreamRoute::kGemini) {
     if (!text.empty()) {
+      Event({}, GeminiStreamTextChunkJson(text, kind == StreamText::kReasoning), sink);
+    }
+    return {};
+  }
+  if (route_ == StreamRoute::kCompletions) {
+    if (!text.empty() && kind == StreamText::kContent) {
       Event({}, CompletionChunkJson(identity.id, identity.created, identity.model, text), sink);
+    }
+    return {};
+  }
+  if (route_ == StreamRoute::kInfill) {
+    if (!text.empty() && kind == StreamText::kContent) {
+      Event({}, InfillChunkJson(text, /*stop=*/false), sink);
     }
     return {};
   }
@@ -157,6 +171,9 @@ StreamEncoder::Status StreamEncoder::ToolStart(const StreamIdentity& identity, s
   if (!started_ || ended_ || block_ == Block::kTool) {
     return std::unexpected("tool start requires an active stream without a tool input");
   }
+  if (route_ == StreamRoute::kCompletions || route_ == StreamRoute::kInfill) {
+    return std::unexpected("tool calls are not supported on completion or infill streams");
+  }
   // Closing a text or thinking block consumes an index before the tool's own index.
   if (index_ >= std::numeric_limits<std::uint64_t>::max() -
                     ((block_ == Block::kText || block_ == Block::kThinking) ? 1U : 0U)) {
@@ -169,6 +186,12 @@ StreamEncoder::Status StreamEncoder::ToolStart(const StreamIdentity& identity, s
                       R"("content_block":{{"type":"tool_use","id":{},"name":{},"input":{{}}}}}})",
                       index_, Quote(id), Quote(name)),
           sink);
+  } else if (route_ == StreamRoute::kGemini) {
+    if (!gemini_tool_) {
+      gemini_tool_ = std::make_unique<GeminiToolBuffer>();
+    }
+    gemini_tool_->name = std::string(name);
+    gemini_tool_->args.clear();
   } else {
     Event({},
           ToolDelta(identity, std::format(R"("id":{},"type":"function",)"
@@ -184,6 +207,9 @@ StreamEncoder::Status StreamEncoder::ToolInput(const StreamIdentity& identity,
                                                std::string_view fragment, const Sink& sink) {
   if (!started_ || ended_ || block_ != Block::kTool) {
     return std::unexpected("tool input requires an open tool block");
+  }
+  if (route_ == StreamRoute::kCompletions || route_ == StreamRoute::kInfill) {
+    return std::unexpected("tool calls are not supported on completion or infill streams");
   }
   std::string joined(tail_.data(), tail_size_);
   joined += fragment;
@@ -221,6 +247,10 @@ StreamEncoder::Status StreamEncoder::ToolInput(const StreamIdentity& identity,
                       R"("delta":{{"type":"input_json_delta","partial_json":{}}}}})",
                       index_, Quote(text)),
           sink);
+  } else if (route_ == StreamRoute::kGemini) {
+    if (gemini_tool_) {
+      gemini_tool_->args += text;
+    }
   } else {
     Event({}, ToolDelta(identity, std::format(R"("function":{{"arguments":{}}})", Quote(text))),
           sink);
@@ -234,6 +264,12 @@ StreamEncoder::Status StreamEncoder::ToolEnd(const Sink& sink) {
   }
   if (tail_size_ != 0) {
     return std::unexpected("tool input ends inside a UTF-8 character");
+  }
+  if (route_ == StreamRoute::kGemini) {
+    if (gemini_tool_) {
+      Event({}, GeminiStreamFunctionCallChunkJson(gemini_tool_->name, gemini_tool_->args), sink);
+      gemini_tool_.reset();
+    }
   }
   CloseBlock(sink);
   return {};
@@ -249,6 +285,24 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
     return std::unexpected("cached prompt tokens exceed input tokens");
   }
   CloseBlock(sink);
+  if (route_ == StreamRoute::kGemini) {
+    const Finish f = stop == StreamStop::kLength ? Finish::kLength : Finish::kStop;
+    Event({}, GeminiStreamFinishChunkJson(identity.model, f, usage), sink);
+    ended_ = true;
+    return {};
+  }
+  if (route_ == StreamRoute::kInfill) {
+    const Finish f = [&] {
+      if (stop == StreamStop::kLength) return Finish::kLength;
+      if (stop == StreamStop::kStopSequence || stop_sequence.has_value()) {
+        return Finish::kStopSequence;
+      }
+      return Finish::kStop;
+    }();
+    Event({}, InfillChunkJson({}, /*stop=*/true, &usage, f, stop_sequence), sink);
+    ended_ = true;
+    return {};
+  }
   if (route_ == StreamRoute::kChatCompletions) {
     if (stop == StreamStop::kToolUse) {
       // The tool finish shares the chunk envelope, but no tool delta.
@@ -319,7 +373,11 @@ void StreamEncoder::Keepalive(const Sink& sink) const {
 }
 
 std::string StreamEncoder::ErrorBody(const Error& error) const {
-  if (route_ == StreamRoute::kChatCompletions || route_ == StreamRoute::kCompletions) {
+  if (route_ == StreamRoute::kGemini) {
+    return GeminiErrorJson(error);
+  }
+  if (route_ == StreamRoute::kChatCompletions || route_ == StreamRoute::kCompletions ||
+      route_ == StreamRoute::kInfill) {
     return ErrorJson(error);
   }
   const std::string_view type = [&]() -> std::string_view {

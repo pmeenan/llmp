@@ -46,6 +46,7 @@
 
 #include "chat/chat.h"
 #include "chat/document_intake.h"
+#include "chat/fim.h"
 #include "chat/tool_calls.h"
 #include "config/node_config.h"
 #include "runtime/intake_limits.h"
@@ -244,6 +245,12 @@ inline constexpr std::size_t kTopScoreBytes = 128;
 struct CompletionRequest {
   ChatRequest options;  // the shared model/sampling/stop controls; no messages
   std::optional<std::string> prompt;
+  // Fill-in-the-middle (D-101): suffix and optional extra context files
+  // (llama.cpp `/infill` `input_extra`). When `fim_required` or `suffix` is
+  // set, the tokenizer must carry FIM tokens (`chat::DetectFimTokens`).
+  std::optional<std::string> suffix;
+  std::vector<chat::FimExtraFile> extra_files;
+  bool fim_required = false;
   std::vector<std::int32_t> token_ids;
   bool echo = false;
   bool add_special_tokens = true;  // text only: tokenizer's add-BOS policy, never EOS
@@ -927,6 +934,7 @@ struct ModelInfo {
   bool vision = false;         // true: multimodal vision input supported
   bool tools = true;           // true: tool calling supported on chat route
   bool thinking = false;       // true: reasoning/thinking supported on chat route
+  bool fim = false;            // true: tokenizer carries FIM special tokens (D-101)
 };
 std::string ModelJson(const ModelInfo& model, std::int64_t created);
 std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t created);

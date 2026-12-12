@@ -269,9 +269,16 @@ std::expected<std::shared_ptr<const PromptTokens>, Error> PromptTokens::Hold(
 }
 
 std::uint64_t RequestBytes(const CompletionRequest& request) {
-  return RequestBytes(request.options) + (sizeof(CompletionRequest) - sizeof(ChatRequest)) +
-         (request.prompt ? request.prompt->capacity() : 0) +
-         (request.token_ids.capacity() * sizeof(std::int32_t));
+  std::uint64_t bytes = RequestBytes(request.options) +
+                        (sizeof(CompletionRequest) - sizeof(ChatRequest)) +
+                        (request.prompt ? request.prompt->capacity() : 0) +
+                        (request.suffix ? request.suffix->capacity() : 0) +
+                        (request.extra_files.capacity() * sizeof(chat::FimExtraFile)) +
+                        (request.token_ids.capacity() * sizeof(std::int32_t));
+  for (const auto& f : request.extra_files) {
+    bytes += f.filename.capacity() + f.text.capacity();
+  }
+  return bytes;
 }
 
 std::uint64_t RequestBytes(const SystemOneRequest& request) {

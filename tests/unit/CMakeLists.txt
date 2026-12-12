@@ -259,6 +259,10 @@ endif()
 string(REPLACE ";" "\\;" api_test_environment "${api_test_environment}")
 llmp_gtest(api_test TEST_PREFIX unit. PROPERTIES LABELS unit ENVIRONMENT "${api_test_environment}")
 
+add_executable(api_gemini_fim_test api_gemini_fim_test.cc)
+target_link_libraries(api_gemini_fim_test PRIVATE llmp_runtime llmp_chat llmp_tokenizer llmp_json)
+llmp_gtest(api_gemini_fim_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 # The concrete Llm loops and lifecycle use the real runner on the fake device.
 add_executable(llm_scores_test llm_scores_test.cc)
 target_link_libraries(llm_scores_test PRIVATE llmp_runtime_llm llmp_engine_core

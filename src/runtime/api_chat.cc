@@ -852,7 +852,11 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
       }
     } else if (literal != nullptr && key == "suffix") {
       if (!v.is_null()) {
-        return Bad("suffix insertion is not supported", name);
+        if (!v.is_string()) {
+          return Bad("suffix must be a string", name);
+        }
+        literal->suffix = std::string(v.string());
+        literal->fim_required = true;
       }
     } else if (literal != nullptr && (key == "truncate_prompt_tokens" || key == "prompt_embeds" ||
                                       key == "allowed_token_ids" || key == "logprob_token_ids")) {
@@ -1138,6 +1142,9 @@ std::expected<CompletionRequest, Error> ParseCompletionRequest(std::string_view 
   auto options = ParseRequest(body, &literal, memory);
   if (!options) {
     return std::unexpected(options.error());
+  }
+  if (literal.suffix && !literal.prompt) {
+    return Bad("suffix requires a string prompt", "suffix");
   }
   if (options->stream) {
     if (literal.prompt_logprobs) {

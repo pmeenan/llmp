@@ -442,6 +442,8 @@ void Server::Refuse(Connection& c, const Error& error, std::vector<std::string> 
     channel->connection = c.id;
     if (c.request.path == "/v1/messages" || c.request.path == "/v1/messages/count_tokens") {
       channel->encoder = StreamEncoder(StreamRoute::kMessages);
+    } else if (c.request.path.starts_with("/v1beta/")) {
+      channel->encoder = StreamEncoder(StreamRoute::kGemini);
     }
     if (CountHeader(c.request, "origin") == 1) {
       if (const std::string* origin = c.request.Find("origin")) {
@@ -913,6 +915,36 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     }
     return std::nullopt;
   }
+  if (const auto gem = MatchGeminiPath(request.path)) {
+    if (gem->endpoint == GeminiEndpoint::kListModels ||
+        gem->endpoint == GeminiEndpoint::kGetModel) {
+      if (request.method != "GET") {
+        return method_not_allowed("GET");
+      }
+      return std::nullopt;
+    }
+    if (request.method != "POST") {
+      return method_not_allowed("POST");
+    }
+    if (gem->endpoint == GeminiEndpoint::kStreamGenerateContent) {
+      if (auto bad_query = ValidateGeminiStreamQuery(request.target)) {
+        return refuse(std::move(*bad_query));
+      }
+    }
+    const std::string* type = request.Find("content-type");
+    std::string media;
+    if (type != nullptr) {
+      for (const char ch : std::string_view(*type).substr(0, type->find(';'))) {
+        if (ch != ' ' && ch != '\t') {
+          media += ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch;
+        }
+      }
+    }
+    if (media != kJson) {
+      return refuse(Refusal(415, "the body must be Content-Type: application/json"));
+    }
+    return std::nullopt;
+  }
   if (request.path == "/v1/messages" || request.path == "/v1/messages/count_tokens") {
     if (const std::string* version = request.Find("anthropic-version")) {
       const std::string_view v = TrimOws(*version);
@@ -931,6 +963,7 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     }
   }
   if (request.path != "/v1/chat/completions" && request.path != "/v1/completions" &&
+      request.path != "/v1/fim/completions" && request.path != "/infill" &&
       request.path != "/v1/messages" && request.path != "/v1/messages/count_tokens" &&
       request.path != "/v1/systemone" && request.path != "/v1/embeddings" &&
       request.path != "/v1/images/generations" && request.path != "/v1/images/edits" &&
@@ -983,6 +1016,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
   channel->keep_alive = request.KeepAlive() && !c.close_after;
   if (request.path == "/v1/messages" || request.path == "/v1/messages/count_tokens") {
     channel->encoder = StreamEncoder(StreamRoute::kMessages);
+  } else if (request.path.starts_with("/v1beta/")) {
+    channel->encoder = StreamEncoder(StreamRoute::kGemini);
   }
   if (CountHeader(request, "origin") == 1) {
     if (const std::string* origin = request.Find("origin")) {
@@ -1136,6 +1171,21 @@ void Server::OnRequest(Connection& c, http::Request request) {
       return;
     }
   }
+  if (const auto gem = MatchGeminiPath(request.path)) {
+    if (gem->endpoint == GeminiEndpoint::kListModels) {
+      answer(GeminiModelsJson(models_));
+      return;
+    }
+    if (gem->endpoint == GeminiEndpoint::kGetModel) {
+      const auto it = std::ranges::find(models_, gem->model, &ModelInfo::name);
+      if (it == models_.end()) {
+        Refuse(c, Refusal(404, "The model does not exist", "model_not_found"));
+        return;
+      }
+      answer(GeminiModelJson(*it));
+      return;
+    }
+  }
   if (request.path == "/v1/models") {
     std::optional<std::size_t> limit;
     if (auto lim_str = QueryParam(request.target, "limit")) {
@@ -1240,7 +1290,19 @@ void Server::OnRequest(Connection& c, http::Request request) {
   parse->connection = c.id;
   parse->channel = channel;
   parse->route = route;
-  parse->default_model = DefaultSdModel();
+  if (route == Route::kInfill) {
+    for (const auto& m : models_) {
+      if (m.chat && m.fim) {
+        parse->default_model = m.name;
+        break;
+      }
+    }
+  } else {
+    parse->default_model = DefaultSdModel();
+  }
+  if (const auto gem = MatchGeminiPath(request.path)) {
+    parse->gemini_model = std::string(gem->model);
+  }
   if (const std::string* ct = request.Find("content-type")) {
     parse->content_type = *ct;
   }
@@ -1261,6 +1323,14 @@ void Server::OnRequest(Connection& c, http::Request request) {
     }
     if (api_key.empty()) {
       if (const std::string* key = request.Find("x-api-key")) {
+        std::string_view sv = *key;
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+        api_key = sv;
+      }
+    }
+    if (api_key.empty()) {
+      if (const std::string* key = request.Find("x-goog-api-key")) {
         std::string_view sv = *key;
         while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
         while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
@@ -1323,8 +1393,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
   // the request memory cannot take now, which waits there for it.
   // Route::kCountTokens always runs on the parse thread so tokenization
   // never blocks the HTTP I/O event loop.
-  if (route != Route::kCountTokens && !may_hold_pdf && parse->body.size() < kParseOffThreadBytes &&
-      parse->Run(*memory_, true)) {
+  if (route != Route::kCountTokens && route != Route::kGeminiCountTokens && !may_hold_pdf &&
+      parse->body.size() < kParseOffThreadBytes && parse->Run(*memory_, true)) {
     OnParsed(c, *parse);
     return;
   }
@@ -1410,7 +1480,7 @@ void Server::ParseWorkerLoop(const std::stop_token& stop, std::mutex& in_mutex,
   std::deque<std::unique_ptr<Parse>> waiting;
   std::uint64_t seen = memory_->epoch();
   const auto run_count_tokens = [this, &parse_pulse](Parse& p) {
-    if (p.route != Route::kCountTokens || !p.parsed) {
+    if ((p.route != Route::kCountTokens && p.route != Route::kGeminiCountTokens) || !p.parsed) {
       return;
     }
     bool gone = false;
@@ -1663,8 +1733,14 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     Refuse(c, error);
     return;
   }
-  const Route route =
-      (parse.route == Route::kChat && model->image) ? Route::kChatImage : parse.route;
+  const Route route = [&] {
+    if (parse.route == Route::kChat && model->image) return Route::kChatImage;
+    if ((parse.route == Route::kGeminiGenerate || parse.route == Route::kGeminiStreamGenerate) &&
+        model->image) {
+      return Route::kGeminiGenerateImage;
+    }
+    return parse.route;
+  }();
   const auto& desc = server_detail::DescribeRoute(route);
 
   if (desc.requires_text_model && !model->chat) {
@@ -1682,7 +1758,7 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     Refuse(c, error);
     return;
   }
-  if (route == Route::kChatImage) {
+  if (route == Route::kChatImage || route == Route::kGeminiGenerateImage) {
     // An image-generation model reads only the last user text prompt; media
     // parts cannot be honored, so they are refused before anything runs.
     for (const Message& m : parsed->messages) {
@@ -1750,6 +1826,15 @@ void Server::OnParsed(Connection& c, Parse& parse) {
       }
     }
   }
+  if (literal && (literal->fim_required || literal->suffix.has_value()) && !model->fim) {
+    Error error =
+        Refusal(400,
+                "This model's tokenizer does not support fill-in-the-middle (no FIM tokens found)",
+                "unsupported_fim");
+    error.param = "model";
+    Refuse(c, error);
+    return;
+  }
   // A prompt that cannot fit the model's context is refused before it is
   // queued (D-102): text longer than any prompt that fits could render to
   // (the model checks the same before rendering), or more token IDs than
@@ -1761,6 +1846,14 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   }
   if (literal && literal->prompt) {
     text += literal->prompt->size();
+  }
+  if (literal && literal->suffix) {
+    text += literal->suffix->size();
+  }
+  if (literal) {
+    for (const auto& f : literal->extra_files) {
+      text += f.filename.size() + f.text.size();
+    }
   }
   if (systemone) {
     text += RenderSystemOnePrompt(*systemone).text.size();
@@ -1790,6 +1883,9 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     channel->artifact_id = model->artifact_id;
   }
   channel->stream = desc.allows_stream ? parsed->stream : false;
+  if (route == Route::kCompletion && channel->stream) {
+    channel->encoder = StreamEncoder(StreamRoute::kCompletions);
+  }
   channel->queued_at = Clock::now();
   bool stopping = false;
   bool unhealthy = false;
@@ -1810,7 +1906,9 @@ void Server::OnParsed(Connection& c, Parse& parse) {
         Refuse(c, tokens.error());
         return;
       }
-      std::string body = std::format(R"({{"input_tokens":{}}})", *tokens);
+      std::string body = route == Route::kGeminiCountTokens
+                             ? GeminiCountTokensJson(*tokens)
+                             : std::format(R"({{"input_tokens":{}}})", *tokens);
       MemoryCharge resp_charge;
       if (memory_ != nullptr) {
         resp_charge.Force(*memory_, body.capacity());

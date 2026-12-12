@@ -264,13 +264,30 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       if (!funded)
         body = std::unexpected(
             MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
-    } else if (!pending_.literal) {
+    } else if (pending_.route == Route::kGeminiGenerate) {
+      const auto bound = GeminiGenerateJsonBytes(pending_.request.model, content_, reasoning_view,
+                                                 tool_calls_);
+      std::uint64_t peak = 0;
+      funded = bound && !__builtin_add_overflow(std::uint64_t{*bound}, 512, &peak) &&
+               body_charge.Add(*server_.memory_, peak);
+      if (!funded)
+        body = std::unexpected(
+            MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
+    } else if (!pending_.literal || pending_.route == Route::kFimCompletions ||
+               pending_.route == Route::kInfill) {
       const auto bound =
           CompletionJsonBytes(channel_.id, pending_.request.model, content_, reasoning_view,
                               tool_calls_, {}, pending_.request.chat_logprobs ? &scores_ : nullptr);
+      std::uint64_t stop_extra = 0;
+      bool stop_ok = true;
+      if (pending_.route == Route::kInfill && stop_seq_view) {
+        stop_ok = !__builtin_mul_overflow(std::uint64_t{stop_seq_view->size()}, std::uint64_t{6},
+                                          &stop_extra);
+      }
       std::uint64_t peak = 0;
-      funded = bound &&
-               !__builtin_add_overflow(std::uint64_t{*bound}, 512 + usage_.llmp.size(), &peak) &&
+      funded = bound && stop_ok &&
+               !__builtin_add_overflow(std::uint64_t{*bound}, stop_extra, &peak) &&
+               !__builtin_add_overflow(peak, 512 + usage_.llmp.size(), &peak) &&
                body_charge.Add(*server_.memory_, peak);
       if (!funded)
         body = std::unexpected(
@@ -293,6 +310,18 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
         body = std::expected<std::string, Error>(
             MessageJson(channel_.id, pending_.request.model, content_, msg_finish, usage_,
                         tool_calls_, reasoning_view, stop_seq_view));
+      } else if (pending_.route == Route::kGeminiGenerate) {
+        body = std::expected<std::string, Error>(GeminiGenerateJson(
+            pending_.request.model, content_, finish, usage_, tool_calls_, reasoning_view));
+      } else if (pending_.route == Route::kInfill) {
+        const Finish infill_finish =
+            (finish == Finish::kStop && stop_seq_view.has_value()) ? Finish::kStopSequence : finish;
+        body = std::expected<std::string, Error>(
+            InfillJson(pending_.request.model, content_, infill_finish, usage_, stop_seq_view));
+      } else if (pending_.route == Route::kFimCompletions) {
+        body = std::expected<std::string, Error>(
+            CompletionJson(channel_.id, channel_.created, pending_.request.model, content_,
+                           std::nullopt, finish, usage_));
       } else if (pending_.literal) {
         body =
             LiteralCompletionJson(channel_.id, channel_.created, *pending_.literal, content_,

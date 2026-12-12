@@ -898,7 +898,7 @@ TEST(LiteralRequest, RefusesMalformedIdsAndUnimplementedSemanticFields) {
   }
   for (const std::string_view field :
        {R"("logprobs":true)", R"("logprobs":-1)", R"("prompt_logprobs":4194305)", R"("echo":1)",
-        R"("stream":true,"prompt_logprobs":1)", R"("best_of":2)", R"("suffix":"x")", R"("truncate_prompt_tokens":1)",
+        R"("stream":true,"prompt_logprobs":1)", R"("best_of":2)", R"("suffix":123)", R"("truncate_prompt_tokens":1)",
         R"("allowed_token_ids":[1])", R"("ignore_eos":1)", R"("use_beam_search":true)",
         R"("min_tokens":1)", R"("skip_special_tokens":false)", R"("messages":[])",
         R"("max_tokens":-1)", R"("max_tokens":0,"max_completion_tokens":1)"}) {

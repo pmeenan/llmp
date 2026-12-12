@@ -214,11 +214,14 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     return;
   }
   Recovered(recovered);
-  if (pending.route == Route::kCountTokens) {
+  if (pending.route == Route::kCountTokens || pending.route == Route::kGeminiCountTokens) {
     auto tokens = backend_.CountTokens(pending.request);
     const int status = tokens ? 200 : tokens.error().status;
-    std::string body = tokens ? std::format(R"({{"input_tokens":{}}})", *tokens)
-                              : channel.encoder.ErrorBody(tokens.error());
+    std::string body =
+        tokens ? (pending.route == Route::kGeminiCountTokens
+                      ? GeminiCountTokensJson(*tokens)
+                      : std::format(R"({{"input_tokens":{}}})", *tokens))
+               : channel.encoder.ErrorBody(tokens.error());
     Respond(pending, status, server_detail::kJson, std::move(body));
     Log(std::format("request {}: {} {} (count_tokens), {} tokens, {:.3f} s", channel.id,
                     pending.request.model, status, tokens ? *tokens : 0,
@@ -653,17 +656,17 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     Progress(Phase::kIdle, 0);
     return;
   }
-  if (pending.route == Route::kChatImage) {
-    // Batch concurrent chat/completions image generation requests to the same
-    // model (rule 11), matching pending.image_gen.
+  if (pending.route == Route::kChatImage || pending.route == Route::kGeminiGenerateImage) {
+    // Batch concurrent chat/completions or Gemini image generation requests to
+    // the same model (rule 11), matching pending.image_gen.
     std::deque<Pending> peers;
     const auto capacity = backend_.ImageBatchCapacity(pending.request.model);
     std::vector<std::optional<std::string>> peer_recovered;
     {
       const std::scoped_lock lock(mutex_);
       for (auto at = queue_.begin(); at != queue_.end() && 1 + peers.size() < capacity;) {
-        if (at->route == Route::kChatImage && at->request.model == pending.request.model &&
-            !at->channel->gone) {
+        if ((at->route == Route::kChatImage || at->route == Route::kGeminiGenerateImage) &&
+            at->request.model == pending.request.model && !at->channel->gone) {
           at->channel->queued = false;
           running_.push_back(at->channel);
           at->started = Clock::now();
@@ -706,7 +709,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
         }
       }
       if (media_err) {
-        Respond(*member, 400, server_detail::kJson, ErrorJson(*media_err));
+        Respond(*member, 400, server_detail::kJson, member->channel->encoder.ErrorBody(*media_err));
         continue;
       }
 
@@ -731,7 +734,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
                   .message = "the last user message must contain a text prompt",
                   .param = "messages",
                   .code = "missing_prompt"};
-        Respond(*member, 400, server_detail::kJson, ErrorJson(err));
+        Respond(*member, 400, server_detail::kJson, member->channel->encoder.ErrorBody(err));
         continue;
       }
 
@@ -758,17 +761,46 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
                                 std::unexpected(server_detail::Refusal(
                                     500, "the image batch returned no result", "server_error")));
         if (!result) {
-          Respond(member, result.error().status, server_detail::kJson, ErrorJson(result.error()));
+          Respond(member, result.error().status, server_detail::kJson,
+                  member_channel.encoder.ErrorBody(result.error()));
           Log(std::format("request {}: {} {} (chat_images, a batch of {}), 0 images, {:.3f} s",
                           member_channel.id, member.request.model, result.error().status,
                           valid_members.size(), Seconds(Clock::now() - starts[i])));
           continue;
         }
 
+        const std::size_t image_count = result->b64_images.size();
+        if (member.route == Route::kGeminiGenerateImage) {
+          std::string gem_body = GeminiGenerateImageJson(member.request.model, result->b64_images);
+          result->b64_images.clear();
+          result->b64_images.shrink_to_fit();
+          if (member.request.stream) {
+            {
+              const std::scoped_lock lock(mutex_);
+              blocked_ = false;
+              std::erase(running_, member.channel);
+              member_channel.PutHead(200, "text/event-stream", std::nullopt);
+              member_channel.PutBody(std::format("data: {}\n\n", gem_body));
+              member_channel.PutEnd();
+              member_channel.unread.Force(*memory_, member_channel.out.capacity());
+              if (!member_channel.dirty) {
+                member_channel.dirty = true;
+                dirty_.push_back(member_channel.connection);
+              }
+            }
+            WakeIo();
+          } else {
+            Respond(member, 200, server_detail::kJson, std::move(gem_body));
+          }
+          Log(std::format("request {}: {} 200 (gemini_images, a batch of {}), {} images, {:.3f} s",
+                          member_channel.id, member.request.model, valid_members.size(),
+                          image_count, Seconds(Clock::now() - starts[i])));
+          continue;
+        }
+
         for (auto& b64 : result->b64_images) {
           b64.insert(0, "data:image/png;base64,");
         }
-        const std::size_t image_count = result->b64_images.size();
 
         if (member.request.stream) {
           {

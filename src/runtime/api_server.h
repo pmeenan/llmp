@@ -677,6 +677,12 @@ enum class Route : std::uint8_t {
   kAudioTranscription,
   kVideoJob,
   kEmbeddings,
+  kGeminiGenerate,
+  kGeminiGenerateImage,
+  kGeminiStreamGenerate,
+  kGeminiCountTokens,
+  kFimCompletions,
+  kInfill,
 };
 
 class Server {

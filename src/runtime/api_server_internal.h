@@ -11,6 +11,8 @@
 
 #include "base/surface_versions.h"
 #include "platform/memory_pressure.h"
+#include "runtime/api_fim.h"
+#include "runtime/api_gemini.h"
 #include "runtime/api_server.h"
 #include "runtime/stream_encoder.h"
 namespace llmp::runtime::api {
@@ -72,7 +74,7 @@ struct RouteDescriptor {
   bool is_image_edit;
 };
 
-inline constexpr std::array<RouteDescriptor, 14> kRouteDescriptors = {{
+inline constexpr std::array<RouteDescriptor, 20> kRouteDescriptors = {{
     {.route = Route::kChat,
      .id_prefix = "chatcmpl-",
      .stream_route = StreamRoute::kChatCompletions,
@@ -200,6 +202,60 @@ inline constexpr std::array<RouteDescriptor, 14> kRouteDescriptors = {{
      .allows_stream = false,
      .is_sd_webui = false,
      .is_image_edit = false},
+    {.route = Route::kGeminiGenerate,
+     .id_prefix = "gem-",
+     .stream_route = StreamRoute::kGemini,
+     .cooperative = true,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = true,
+     .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kGeminiGenerateImage,
+     .id_prefix = "gem-",
+     .stream_route = StreamRoute::kGemini,
+     .cooperative = false,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = false,
+     .allows_stream = true,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kGeminiStreamGenerate,
+     .id_prefix = "gem-",
+     .stream_route = StreamRoute::kGemini,
+     .cooperative = true,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = true,
+     .allows_stream = true,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kGeminiCountTokens,
+     .id_prefix = "gem-",
+     .stream_route = StreamRoute::kGemini,
+     .cooperative = false,
+     .needs_dispatcher_slot = false,
+     .requires_text_model = true,
+     .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kFimCompletions,
+     .id_prefix = "cmpl-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = true,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = true,
+     .allows_stream = true,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kInfill,
+     .id_prefix = "infill-",
+     .stream_route = StreamRoute::kInfill,
+     .cooperative = true,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = true,
+     .allows_stream = true,
+     .is_sd_webui = false,
+     .is_image_edit = false},
 }};
 
 static_assert(
@@ -217,9 +273,11 @@ constexpr const RouteDescriptor& DescribeRoute(Route route) {
   return kRouteDescriptors[static_cast<std::size_t>(route)];
 }
 
-constexpr std::optional<Route> ClassifyPostRoute(std::string_view path) {
+inline std::optional<Route> ClassifyPostRoute(std::string_view path) {
   if (path == "/v1/chat/completions") return Route::kChat;
   if (path == "/v1/completions") return Route::kCompletion;
+  if (path == "/v1/fim/completions") return Route::kFimCompletions;
+  if (path == "/infill") return Route::kInfill;
   if (path == "/v1/messages") return Route::kMessages;
   if (path == "/v1/messages/count_tokens") return Route::kCountTokens;
   if (path == "/v1/systemone") return Route::kSystemOne;
@@ -231,6 +289,13 @@ constexpr std::optional<Route> ClassifyPostRoute(std::string_view path) {
   if (path == "/v1/audio/transcriptions") return Route::kAudioTranscription;
   if (path == "/v1/videos") return Route::kVideoJob;
   if (path == "/v1/embeddings") return Route::kEmbeddings;
+  if (const auto gem = MatchGeminiPath(path)) {
+    if (gem->endpoint == GeminiEndpoint::kGenerateContent) return Route::kGeminiGenerate;
+    if (gem->endpoint == GeminiEndpoint::kStreamGenerateContent) {
+      return Route::kGeminiStreamGenerate;
+    }
+    if (gem->endpoint == GeminiEndpoint::kCountTokens) return Route::kGeminiCountTokens;
+  }
   return std::nullopt;
 }
 }  // namespace server_detail
@@ -596,6 +661,7 @@ struct Server::Parse {
   std::shared_ptr<Channel> channel;
   Route route = Route::kChat;
   std::string default_model;
+  std::string gemini_model;
   std::string content_type;
   std::string principal_scope;
   bool background_priority = false;
@@ -747,6 +813,35 @@ struct Server::Parse {
       case Route::kChat:
       case Route::kChatImage: {
         parsed = ParseChatRequest(body, &memory);
+        break;
+      }
+      case Route::kGeminiGenerate:
+      case Route::kGeminiGenerateImage:
+      case Route::kGeminiStreamGenerate:
+      case Route::kGeminiCountTokens: {
+        const bool is_stream = route == Route::kGeminiStreamGenerate;
+        const bool is_count = route == Route::kGeminiCountTokens;
+        parsed = ParseGeminiRequest(gemini_model, body, &memory, is_stream, is_count);
+        break;
+      }
+      case Route::kFimCompletions: {
+        auto raw = ParseFimCompletionRequest(body, &memory);
+        if (raw) {
+          parsed = raw->options;
+          literal = std::move(*raw);
+        } else {
+          parsed = std::unexpected(raw.error());
+        }
+        break;
+      }
+      case Route::kInfill: {
+        auto raw = ParseInfillRequest(body, default_model, &memory);
+        if (raw) {
+          parsed = raw->options;
+          literal = std::move(*raw);
+        } else {
+          parsed = std::unexpected(raw.error());
+        }
         break;
       }
     }

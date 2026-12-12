@@ -17,7 +17,7 @@
 # state_keeper.h, D-105) and the vision models' fit memo (fit_memo.h), all
 # vendor-free.
 add_library(llmp_runtime STATIC runtime.cc commands.cc http.cc api.cc
-                api_chat.cc api_messages.cc api_systemone.cc api_embeddings.cc decision_record.cc api_media.cc api_video_jobs.cc api_output.cc
+                api_chat.cc api_fim.cc api_gemini.cc api_messages.cc api_systemone.cc api_embeddings.cc decision_record.cc api_media.cc api_video_jobs.cc api_output.cc
                 api_server.cc api_connection.cc api_stream.cc api_dispatch.cc stream_encoder.cc approvals.cc binding.cc fit_memo.cc media_worker.cc
                                   calibration.cc cohort_capacity.cc
                                   completion_tokens.cc component_admission.cc numerical_evidence.cc hang_ladder.cc intake_limits.cc

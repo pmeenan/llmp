@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "base/check.h"
+#include "chat/fim.h"
 #include "execution/sampling.h"
 #include "tokenizer/unicode.h"
 
@@ -68,16 +69,36 @@ std::expected<LiteralPrompt, Error> PrepareLiteralPrompt(const CompletionRequest
     }
   }
   LiteralPrompt prompt{.tokens = request.token_ids, .text = {}, .added_bos = false};
-  if (request.prompt) {
+  std::optional<std::string> effective_prompt = request.prompt;
+  std::vector<tokenizer::SpecialSpan> fim_spans;
+  bool use_marked_fim = false;
+  if (request.fim_required || request.suffix.has_value()) {
+    const auto fim = chat::DetectFimTokens(tokenizer);
+    if (!fim) {
+      return std::unexpected(
+          Error{.status = 400,
+                .type = "invalid_request_error",
+                .message = "this model's tokenizer does not support fill-in-the-middle "
+                           "(no FIM tokens found)",
+                .param = "model",
+                .code = "unsupported_fim"});
+    }
+    auto formatted = chat::FormatFimPromptMarked(*fim, request.prompt.value_or(""),
+                                                 request.suffix.value_or(""), request.extra_files);
+    effective_prompt = std::move(formatted.text);
+    fim_spans = std::move(formatted.special_spans);
+    use_marked_fim = true;
+  }
+  if (effective_prompt) {
     // The text's bytes are the body's; its tokens the context's (D-102),
     // and its tokenization's working set the request memory's.
     MemoryCharge charge;
     if (memory != nullptr) {
       const auto output =
-          std::min<std::uint64_t>(tokenizer.OutputTokensBound(request.prompt->size()), context);
+          std::min<std::uint64_t>(tokenizer.OutputTokensBound(effective_prompt->size()), context);
       const auto output_bytes = std::uint64_t{2 * sizeof(std::int32_t)} * (output + 1);
       std::uint64_t need = 0;
-      if (__builtin_add_overflow(tokenizer.WorkingBytes(*request.prompt), output_bytes, &need))
+      if (__builtin_add_overflow(tokenizer.WorkingBytes(*effective_prompt), output_bytes, &need))
         need = std::numeric_limits<std::uint64_t>::max();
       if (!charge.Add(*memory, need)) {
         return std::unexpected(MemoryRefusal(*memory, need, "tokenizing the prompt"));
@@ -85,12 +106,15 @@ std::expected<LiteralPrompt, Error> PrepareLiteralPrompt(const CompletionRequest
     }
     const tokenizer::EncodeOptions encoding{.special = tokenizer::SpecialTokens::kParse,
                                             .add_bos_eos = false,
-                                            .max_bytes = request.prompt->size(),
+                                            .max_bytes = effective_prompt->size(),
                                             .max_tokens = context};
-    if (auto reserved = tokenizer.ReserveOutput(*request.prompt, encoding, prompt.tokens, 1);
+    if (auto reserved = tokenizer.ReserveOutput(*effective_prompt, encoding, prompt.tokens, 1);
         !reserved)
       return std::unexpected(BadPrompt("the literal prompt cannot be tokenized"));
-    auto encoded = tokenizer.Encode(*request.prompt, encoding, prompt.tokens);
+    auto encoded = use_marked_fim
+                       ? tokenizer.EncodeMarked(*effective_prompt, fim_spans, encoding,
+                                                prompt.tokens)
+                       : tokenizer.Encode(*effective_prompt, encoding, prompt.tokens);
     if (!encoded && encoded.error().rule == tokenizer::Rule::kOutputTooLarge) {
       return std::unexpected(BadPrompt(
           std::format("the prompt is longer than the model's context of {} tokens", context),
@@ -159,13 +183,13 @@ std::expected<LiteralPrompt, Error> PrepareLiteralPrompt(const CompletionRequest
     return std::unexpected(
         BadPrompt("decoded prompt exceeds the bounded response size", "response_too_large"));
   }
-  if (score_prompt && request.prompt && decoded != *request.prompt) {
+  if (score_prompt && effective_prompt && decoded != *effective_prompt) {
     return std::unexpected(
         BadPrompt("scored text must round-trip through the model tokenizer; use exact token IDs "
                   "for normalized text",
                   "tokenization_changes_text"));
   }
-  prompt.text = request.prompt.value_or(decoded);
+  prompt.text = effective_prompt.value_or(decoded);
   return prompt;
 }
 

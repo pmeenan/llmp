@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -21,7 +22,13 @@
 
 namespace llmp::runtime::api {
 
-enum class StreamRoute : std::uint8_t { kChatCompletions, kCompletions, kMessages };
+enum class StreamRoute : std::uint8_t {
+  kChatCompletions,
+  kCompletions,
+  kMessages,
+  kGemini,
+  kInfill,
+};
 enum class StreamText : std::uint8_t { kContent, kReasoning };
 enum class StreamStop : std::uint8_t { kStop, kLength, kToolUse, kStopSequence };
 
@@ -68,13 +75,19 @@ class StreamEncoder {
   enum class Block : std::uint8_t { kNone, kThinking, kText, kTool };
   void CloseBlock(const Sink& sink);
   std::string ToolDelta(const StreamIdentity& identity, std::string_view delta) const;
+  struct GeminiToolBuffer {
+    std::string name;
+    std::string args;
+  };
   StreamRoute route_;
   bool started_ = false;
   bool ended_ = false;
   Block block_ = Block::kNone;
-  std::uint64_t index_ = 0;  // Messages content block, OpenAI tool call
   std::array<char, 3> tail_{};
   std::uint8_t tail_size_ = 0;
+  std::uint64_t index_ = 0;  // Messages content block, OpenAI tool call
+  // Buffered single tool call for Gemini SSE (allocated only while a tool block is open).
+  std::unique_ptr<GeminiToolBuffer> gemini_tool_;
 };
 
 }  // namespace llmp::runtime::api

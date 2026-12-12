@@ -18,6 +18,7 @@
 #include "base/json.h"
 #include "base/media.h"
 #include "base/work_pulse.h"
+#include "chat/fim.h"
 #include "chat/mp4_encode.h"
 #include "runtime/engine_embedding.h"
 #include "runtime/engine_image.h"
@@ -75,6 +76,7 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       info.vision = vision != nullptr && vision->image() != nullptr;
       info.audio = audio != nullptr;
       info.transcription = audio != nullptr && !audio->audio_input.transcribe.empty();
+      info.fim = chat::DetectFimTokens(l.tokenizer()).has_value();
       models.push_back(std::move(info));
       continue;
     }
