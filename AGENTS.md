@@ -162,7 +162,7 @@ review → commit loop, the heavy path, the ground rules in brief.
 | [workflow-reference.md](docs/workflow-reference.md) | When you run jobs: full ground rules, check cadence, cleanup, refbuilds, spark-job and long runs, model tests |
 | [plan.md](docs/plan.md) | What to work on: milestone scope, exit criteria, open items (M0–M3.6 are frozen summaries) |
 | [m35-schedule.md](docs/m35-schedule.md) | M3.5's lanes and conflict groups (historical) |
-| [m0](docs/m0-record.md), [m1](docs/m1-record.md), [m2](docs/m2-record.md), [m3](docs/m3-record.md), [m36](docs/m36-record.md), [m35](docs/m35-record.md), [m38](docs/m38-record.md), [m39](docs/m39-record.md), [m310](docs/m310-record.md) records | Frozen milestone history: outcomes, evidence, exceptions, retained scope |
+| [m0](docs/m0-record.md), [m1](docs/m1-record.md), [m2](docs/m2-record.md), [m3](docs/m3-record.md), [m36](docs/m36-record.md), [m35](docs/m35-record.md), [m38](docs/m38-record.md), [m39](docs/m39-record.md), [m310](docs/m310-record.md), [m5](docs/m5-record.md) records | Frozen milestone history: outcomes, evidence, exceptions, retained scope |
 | [vision.md](docs/vision.md) | Why, for whom, success criteria, non-goals |
 | [features.md](docs/features.md) | Feature matrix and open questions |
 | [architecture.md](docs/architecture.md) | Processes, layers, request path, residency, providers, pager invariants |
@@ -423,30 +423,32 @@ review → commit loop, the heavy path, the ground rules in brief.
 
 ## Current status
 
-**M0–M3, M3.6, and M3.5 are done; M3.7 (hardware-roofline optimizations) is
-next, followed by M3.8 (universal modalities & 3D generation) before M4.**
-M3.6 put every model on one engine of shared components, a compressed-weight
-format layer and a native importer, serving format-v1 only (D-107–D-118).
+**M0–M3, M3.6, M3.5, M3.7–M3.10, and M5 are done; M6 (single-node concurrency,
+partial retention & switching) is next, followed by M3.11 (single-node CLI beta
+release) ahead of M4 (D-144).**
 
-**M3.5 closed 2026-11-30** (`f24d44b5`; [record](docs/m35-record.md#ic6-closeout-record-2026-11-30)):
-all M3.5 model families, **87/101** approved entries D-142 `kQualified` across
-all four tables in `src/runtime/approvals.cc` (9 `kSlower`, 5 `kUnmeasured`
-carried to M3.7), all 10 `C8` multimodal/speech/image/video/decision pipelines,
-all 10 P1 + 28 P2 external-review fixes, and the IC6 closeout sweeps landed.
-Served (Chat, literal Completions, Messages, Embeddings, Images, Speech,
-Transcriptions, Videos, SystemOne): the families in
-[model-support.md](docs/model-support.md). The M3 swap table passes (worst LLM
-swap 9.853 s vs 20 s); shipment tiers are owed before a package.
+**M5 closed 2026-12-12** (`26918d1f`; [record](docs/m5-record.md)):
+productized `llmp-verify`, D-064 local management API (curl-free in
+`llmp-runtime`) & `llmp install`, D-065 OpenSSL 3.5.10 LTS SNI TLS & cert
+automation, D-050 suballocator/capacity-loss hardening, compact startup
+model-index registration, the full single-node front door (Chat Completions,
+stateless Responses, Messages + `count_tokens`, Gemini `v1beta`, FIM, read-only
+Ollama discovery, signed protocol reasoning, real-GPU exception-free `xgrammar`
+constrained output), unmodified Claude Code `2.1.341` and Codex CLI `0.177.1`
+acceptance, 4-host verification (`spark` `6,143/6,143`, workstation `cpu`
+`5,071/5,071`, `wsl` `sm_89` `365/365`, `spark-b` fixtures/live HTTP), and
+D-055 capacity pinning ([retention-policy.md](docs/retention-policy.md#bounds-and-defaults)).
 
 **Next ([plan.md](docs/plan.md)):**
-- **M3.7 (Hardware-roofline optimizations):** shared kernel, fusion, scheduling
-  and byte-reduction workstreams (W1–W6) pushing GB10 toward LPDDR5X and
-  Tensor-Core ceilings, plus W7 closing M3.5 review carry-overs (the 9
-  `kSlower` entries, 5 `kUnmeasured` encoders, Humming Cases 2a–3, fast-path
-  generalization, `q16_0`/ABBA audits, media batching, and `cross-asan`/`tsan`).
-- **M3.8 (Universal modalities & 3D generation):** 3D generation (SAM 3D
-  Objects/Body), dense vision, music/SFX, V2V/ControlNet/LTX-2.5 joint
-  audio+video, realtime duplex voice, multimodal embeddings/rerankers, extended
-  codecs, and specialized domains.
+- **M6 (Single-node concurrency, partial retention & switching):** multi-model
+  concurrent execution (lifting single-resident/shared-workspace limits),
+  A→B→A with partial eviction and bounded spill/restore, switching policies,
+  `x-claude-code-context-compacted` release, D-055 spill write budget pinning,
+  `/healthz`, `/readyz`, and vLLM-compatible + `llmp_` Prometheus `/metrics`.
+- **M3.11 (Single-node CLI beta release):** beta-quality single-node CLI
+  release (`0.x-beta`) on Debian/Ubuntu Linux (DGX Spark `arm64` primary,
+  `amd64` discrete NVIDIA secondary) with `llmp init`/`config`/`model`/`service`/
+  `chat`/`bench`/`top`, Tailscale bind/TLS ergonomics, and a signed `apt`
+  repository.
 - **M4 (Two-Spark fast swap):** sharded execution across both Sparks
-  ([references](docs/m4-references.md) re-pinned at entry).
+  ([references](docs/m4-references.md) re-pinned at entry), followed by M6a–M10.

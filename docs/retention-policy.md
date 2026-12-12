@@ -398,20 +398,35 @@ destination for admitted demand inherits that demand's priority (D-050).
 
 ## Bounds and defaults
 
-Only the idle caps are fixed now. The capacity values are pinned at M5 exit,
-before M6 implementation, from llmpalooza's measured state bytes for its
-supported models and the node's measured headroom, and recorded here with
-their provenance.
+The idle caps were fixed at M0; the five M5-exit capacity and maintenance
+parameters below were pinned at M5 exit (`26918d1f`, `m5-w4-d055-bench3` on
+`spark-b`), before M6 implementation, from llmpalooza's measured state bytes,
+compact index metadata, and on-demand detail build timings. Only the spill
+write budget remains to be pinned at M6 entry from drive endurance and the
+measured M6 workload.
 
-| Parameter | Meaning | Rule | Pinned |
+| Parameter | Meaning | Rule / Pinned Value | Pinned |
 | --- | --- | --- | --- |
-| `T_cont`, `T_prefix` | Maximum idle age per class | 7 days each (owner decision, 2026-10-20; 24 hours before); configurable: M3's runtime has `[memory] retention_hours`, 1 to 8,760, for its conversations and their turn checkpoints, default 168 | Now |
-| `M_state` | Resident retained-state cap | At most `B − F − J − max_m(R_m + E_m)`, so idle state never stops the node from holding its largest supported request | M5 exit |
-| `S_spill` | Spill capacity | Within the spill filesystem's free space less a fixed reserve; held back from installs (D-054). M3's runtime: `[memory] spill_budget_gib`, default 128 GiB, the least recently used deleted past it; the seven-day capacity calculation below retains this binding cap. | M5 exit |
+| `T_cont`, `T_prefix` | Maximum idle age per class | 7 days each (owner decision, 2026-10-20; 24 hours before); configurable: M3's runtime has `[memory] retention_hours`, 1 to 8,760, for its conversations and their turn checkpoints, default 168 | M0 / M3.5 |
+| `M_state` | Resident retained-state cap | Dynamic ceiling `max(0, B − F − J − max_m(R_m + E_m))` (hard invariant so idle state never stops the node from holding its largest supported request), default soft cap `min(ceiling, 16 GiB)` — holds up to ~170 full 8K `96 MiB` fixture states (or ~22–36 large-model 451–712 MiB states) on GB10 without starving weights (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
+| `S_spill` | Spill capacity | `min(spill_budget_gib, max(0, fs_free − 16 GiB))` — default `[memory] spill_budget_gib = 128 GiB` with a `16 GiB` fixed filesystem reserve, held back from installs (D-054); least recently used deleted past it. Holds up to `1,365` full 8K `96 MiB` fixture states or ~184–290 large-model states (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
 | Spill write budget | Bytes spilled per rolling 24 hours | From the drive's rated endurance, with its source recorded, and the measured M6 workload; past it, entries are dropped instead of spilled and the event is reported | M6 entry |
-| `N_prefix`, `N_cont` | Entry-count caps per class, with a per-scope share of `N_cont` (shared-prefix entries are node-wide, 2026-11-13) | Worst-case index metadata (token IDs, block digests and maps at maximum context) fits inside `F` | M5 exit |
-| `L_prefix` | Minimum shared-prefix length | Below it, recomputation costs less than an entry's metadata and lookup | M5 exit |
-| Maintenance interval | Maximum delay before expiry and release are processed | Bounded maintenance work, independent of inference queues | M5 exit |
+| `N_prefix`, `N_cont` | Entry-count caps per class, with a per-scope share of `N_cont` (shared-prefix entries are node-wide, 2026-11-13) | `N_prefix = 256` (node-wide), `N_cont = 1,024` total (`256` per caller scope). Worst-case index metadata (`<= 300 KiB/entry` at 64K context; `< 64 MiB` total at 8K context, plus `~841–1,053 B/artifact` model-index cache) stays well inside `F` (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
+| `L_prefix` | Minimum shared-prefix length | `256` tokens (aligned to KV block granularity). Below 256 tokens, recomputation costs less than lookup, hashing, and block-metadata maintenance relative to measured index-scan (`1.743–2.329 ms`) and on-demand detail-build (`3.865–6.204 ms`) overheads (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
+| Maintenance interval | Maximum delay before expiry and release are processed | `60 s` periodic background sweep, plus immediate trigger on admission pressure or explicit close/eviction. Independent of inference queues; warm index scans take `1.743–2.329 ms` (`< 0.01%` CPU duty cycle) (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
+
+**M5 exit measurement provenance (`m5-w4-d055-bench3`, `spark-b`, `26918d1f`).**
+- **8K-context KV state:** `100,663,296 B` (`96 MiB`, 2 MiB-aligned, 48 state
+  tensors) measured identically across all three M5 fixtures (`qwen2-fp16`,
+  `qwen2-exl3-4.0`, `qwen2-exl3-4.5`), matching the analytical calculation
+  below.
+- **Compact model index metadata & warm startup scan:** `~841 B/artifact` on a
+  synthetic 50-artifact store (`42,048 B` total, warm scan `1.743 ms`) and
+  `~1,053 B/artifact` on the real 23-entry Spark store (`22,109 B` total, warm
+  scan `2.329 ms`).
+- **On-demand detail build (cold-switch metadata cost, median of 5):**
+  `3.865 ms` (`qwen2-fp16`), `6.204 ms` (`qwen2-exl3-4.0`), and `6.142 ms`
+  (`qwen2-exl3-4.5`).
 
 **Seven-day capacity calculation (M3.5).** Keep the 128 GiB default.
 [The pressure run](experiments/memory-pressure/README.md#idle-conversations-under-pressure-http-one-model)

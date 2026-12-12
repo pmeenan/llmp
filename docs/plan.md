@@ -13,7 +13,7 @@ scope, ordering, and implementation changes do not (AGENTS.md rule 1).
 Check a box only when the item is done and verified; partially done items stay
 unchecked, optionally with a note. When a milestone exits, its section shrinks
 to a short summary and its task-by-task history moves to a record beside this
-file ([M0](m0-record.md), [M1](m1-record.md), [M2](m2-record.md), [M3](m3-record.md), [M3.5](m35-record.md), [M3.6](m36-record.md), [M3.8](m38-record.md), [M3.9](m39-record.md), [M3.10](m310-record.md)).
+file ([M0](m0-record.md), [M1](m1-record.md), [M2](m2-record.md), [M3](m3-record.md), [M3.5](m35-record.md), [M3.6](m36-record.md), [M3.8](m38-record.md), [M3.9](m39-record.md), [M3.10](m310-record.md), [M5](m5-record.md)).
 
 **Status legend:** `pending` · `in progress` · `done` · `parked`
 
@@ -68,7 +68,7 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.8 Qwen4-35B-A3B support & optimization | Full native support, quality verification, and GB10 roofline optimization for `Qwen4-35B-A3B` (`qwen4_moe` / `qwen4_moe_text`) across all checkpoint formats (GGUF, BF16, official FP8, RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3, MLX-4bit), 128-part `0 B`-VRAM SSD/page-cache n-gram PLE, ViT vision tower, native `1207` MTP and external DFlash2 drafters, and shared lossless optimizations across 5 waves + correctness hardening; `done` (2026-12-09, `353c8063`), see the [record](m38-record.md) | M3.7 |
 | M3.9 Hybrid drafter + history-copy adaptive speculation | Combine neural drafters (MTP / assistant / block) with adaptive history-copy speculation (`AdaptiveDraftController`) per slot: opportunistic history-first on strong exact n-gram hits and automatic fallback when drafter acceptance drops or $K$ shrinks, with bounded verify-row budgets, clean stateful-drafter catch-up, principal-isolated cross-conversation history pooling, canonical `H=15` buckets across all 7 qualified LLM/VLM formats & Whisper ASR, and verified throughput gains on code-editing and tool-calling workloads without regressing prose or exact verification; `done` (2026-12-10, `38ee23c5`), see the [record](m39-record.md) | M3.8 |
 | M3.10 Text LLM & drafter fleet | Bring-up, drafter pairing, D-142 qualification (`>= 1.000×`), and GB10/`sm_86`/`sm_89` hardware-roofline optimization across the 37-checkpoint project-validated text LLM/drafter fleet (`LFM2.5-8B-A1B`, `MiniCPM5-2B`/`15B-A2.5B`, `Granite-4.2-8B`, `Mistral-Small-4-119B` NVFP4+EAGLE, `Nemotron-3.5-Bolt` GGUF+`LiLiCorr`, `Nemotron-3.5-Lightning` DSpark [owner-accepted isolated `c4 0.940×` tap-overhead exception], `Inkling-2-Mini` GGUF+DSpark, `Ternary-Bonsai-27B` DSpark, `Clef`/`Clef-Flash`/`clef-2`, `Gemma-4` 13/13, `Qwen4-35B-A3B` standing-store pins + `IQ3_XXS`), plus 6-model `ml-drift` roofline sweep and 9 external-review correctness fixes — universal modalities, 3D generation, Ideogram 4.6 dev, and FITQ moved to M9.5 (D-144); `done` (2026-12-12, `eb138093`), see the [record](m310-record.md) | M3.9 |
-| M5 Single-node front door, importer & client acceptance | Productized importer/verifier, the three client protocols (`/v1/chat/completions`, `/v1/responses`, `/v1/messages` + `count_tokens`), `/v1/models` (OpenAI + Anthropic shapes), Gemini API (`v1beta`), FIM (`/infill`, `/v1/fim/completions`), read-only Ollama discovery (`/api/tags`, `/api/show`, `/api/version`), protocol reasoning & basic JSON-schema constrained output, TLS, service hardening, and unmodified Claude Code / Codex / OpenCode / Gemini CLI / FIM acceptance (moved ahead of M4, D-144) | M3.10 |
+| M5 Single-node front door, importer & client acceptance | Productized importer/verifier, the three client protocols (`/v1/chat/completions`, `/v1/responses`, `/v1/messages` + `count_tokens`), `/v1/models` (OpenAI + Anthropic shapes), Gemini API (`v1beta`), FIM (`/infill`, `/v1/fim/completions`), read-only Ollama discovery (`/api/tags`, `/api/show`, `/api/version`), protocol reasoning & basic JSON-schema constrained output (`xgrammar`), D-064 management API, D-065 TLS, D-055 capacity pinning, service hardening, and unmodified Claude Code / Codex / Gemini / FIM acceptance (moved ahead of M4, D-144); `done` (2026-12-12, `26918d1f`), see the [record](m5-record.md) | M3.10 |
 | M6 Single-node concurrency, partial retention & switching | Multi-model concurrent execution (lifting single-resident/shared-workspace limits), A→B→A with partial eviction and bounded spill/restore, switching policies, `x-claude-code-context-compacted` release, `/healthz`, `/readyz`, and vLLM-compatible + `llmp_` Prometheus `/metrics` (moved ahead of M4, D-144) | M5 |
 | M3.11 Single-node CLI beta release | Beta-quality single-node CLI release for Debian/Ubuntu Linux (DGX Spark `arm64` primary, `amd64` discrete NVIDIA secondary) built on M5 + M6: self-documenting CLI & shell completions, `llmp init`/`config`/`model`/`service`/`chat`/`bench`, `llmp top` live console monitor, Tailscale bind/TLS CLI ergonomics, signed Debian/Ubuntu `apt` repository, and clean-machine install verification (`0.x-beta`) | M6 |
 | M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | M3.11 |
@@ -805,169 +805,35 @@ requantization from optimizations at unchanged quality.
 - **Media inputs:** M3.5's media-input criterion holds for both models'
   modalities.
 
-## M5 — Single-node front door, importer & client acceptance  `pending`
+## M5 — Single-node front door, importer & client acceptance  `done`
 
-Goal: productize the native importer/verifier and serve resident models through
-the full single-node client front door (OpenAI Chat Completions & Responses,
-Anthropic Messages, Gemini `v1beta`, FIM, read-only Ollama discovery, protocol
-reasoning & basic JSON-schema constrained output, TLS, and hardening) with
-bounded, explainable memory and unmodified client acceptance ahead of M6 and
-the M3.11 beta (moved ahead of M4 on 2026-12-09, D-144).
-
-**Entry:** M3.10 exit (D-144). The native tokenizer, stop rules and sampling
-come from M3.
-
-**Scope:**
-
-- [ ] **Importer and verifier** (D-009, D-056, D-109): M3.6 builds the
-      native C++ importer; here it becomes a product, with the standalone
-      verifier, running on the workstation and on a Spark.
-      Confined import jobs take sources only from the configured stores
-      (the `checkpoints` role or the long-term store; D-054, D-063) or the
-      Hugging Face Hub (resumable and verified; the token comes from a
-      `.env` or config file and is never logged); `llmp install` fetches
-      into the [model archive](model-archive.md) with libcurl, writes its
-      manifest and catalog events, then imports (D-114). Hard-linked and symlinked
-      sources are rejected, and the user docs say to copy them in or
-      download with `--local-dir` (D-063). Removal waits for
-      quiescence. Jobs keep their records, locks and grants and report
-      progress, status, cancellation and retry (D-041). An install that
-      lacks space fails before transferring, reporting the space it needs
-      and the removal candidates.
-- [ ] **Registration and first use** ([model lifecycle](architecture.md#model-lifecycle)):
-      the compact installed-model index cache, shallow checks on every
-      startup, and detail and plans built on first use inside an `F`
-      reservation. Startup rejects an installed store that fails the
-      direct-I/O probe (D-054).
-- [ ] **Resident execution:** the FP16 and both EXL3 fixtures under llmpalooza
-      dispatch, finite context and chunk profiles within the 8K context,
-      and state block sizes and KV layouts for each adapter. Decode graphs
-      and their relocation proof come from M3.
-- [ ] **Tokenization and output:** D-067 renderers for both fixture
-      template hashes on M3's native tokenizer, stop rules and sampling
-      (moved to M3), and the tool-call parser (moved to M3.5 by the owner,
-      2026-10-20, with Messages; here it serves the Responses route too,
-      adds remaining model `ToolCallFormat` registrations such as
-      `inkling-2-mini`, `llama-4-scout` and `command-r7b`, and adds
-      reader-side stray-tool-call rescue on no-tools requests for Inkling 2
-      Mini); host versus device sampling is settled against D-052's decode
-      gates.
-- [ ] **Front door** ([M5 surface](client-api-baseline.md#m5-surface)),
-      growing from M3's minimal Chat Completions:
-      Chat Completions, stateless Responses, Messages with token counting
-      and the Claude Code profile (both moved to M3.5 by the owner,
-      2026-10-20; re-verified here), `/v1/models` in both shapes with
-      D-046's metadata, and the discovery
-      document (D-041); D-045's listener, authentication, CORS, `Host`,
-      status and keepalive rules; D-047's non-streaming and storage rules;
-      and explicit rejection of `transforms` and
-      `plugins`. Numeric intake bounds are fixed before any external input
-      is accepted, with the total input limit reconciled with named-client
-      tests ([cluster design](cluster-design.md)).
-      *Foundry Local, 2026-11-05:* GitHub Copilot CLI is a client-profile
-      candidate, to be confirmed against its recorded requests
-      ([assessment](foundry-local-assessment.md#5-tool-call-recovery-and-a-coding-agent-gate)).
-- [ ] **Gemini API and fill-in-the-middle** (D-101, the owner,
-      2026-10-02):
-      - Google's Gemini API (`v1beta/models`, `:generateContent`,
-        `:streamGenerateContent?alt=sse`, `:countTokens`, image
-        `inlineData` in and out) for Gemini CLI and the google-genai SDKs
-        by base URL.
-      - Code completion with a suffix: `suffix` on `/v1/completions` (and
-        the Ollama profile's `/api/generate` in M10), Mistral's
-        `/v1/fim/completions` and llama.cpp's `/infill`, on models whose
-        tokenizers carry FIM tokens, confirmed at entry.
-- [ ] **Read-only Ollama discovery** (pulled from M10, owner 2026-12-09,
-      D-144; D-041/D-045): `GET /api/tags`, `POST /api/show` (truthful
-      metadata/capabilities only, no invented Modelfile), `GET /api/version`,
-      and `GET`/`HEAD /` liveness so Ollama-aware clients (Zed, Continue,
-      Cline, Roo Code) auto-discover models without manual config. Full Ollama
-      `/api/chat`, `/api/generate` (`keep_alive`, `images`), and Ollama-native
-      inference acceptance stay in M10.
-- [ ] **Protocol reasoning & basic JSON-schema constrained output** (pulled
-      from M7, owner 2026-12-09, D-144; D-043, D-046, D-047):
-      - Protocol-specific reasoning fields and streaming (`thinking` on
-        Messages, `reasoning` / `reasoning_details` on Chat Completions &
-        Responses), model-supported thinking controls, signed thinking blocks,
-        and cached-token usage from real prefix reuse.
-      - Basic constrained output (`response_format` JSON object and JSON
-        schema, strict tool arguments, and vLLM's `structured_outputs.json`)
-        over a documented schema subset via `xgrammar`'s C++ core (Apache-2.0,
-        checked against D-066 `-fno-exceptions`, async compilation, byte-bounded
-        compile cache, trigger-sequence start so reasoning stays free, mask
-        filled while the step runs, explicit rejection of unsupported schema
-        constructs). Advanced grammar optimizations (budget-aware masking,
-        jump-forward forced spans, speculative draft-step rollback, and
-        demand-paged MoE validation) remain in M7.
-- [ ] **Local management API and CLI** (D-064): versioned routes for import,
-      listing, representation inspection, removal, jobs and node health.
-- [ ] **Service hardening** (D-074; M1's hand-offs, moved from M2 by the
-      owner on 2026-09-27): a system-call filter for `llmp.service`
-      that admits io_uring, and a single reaper for jobs started from
-      other threads.
-- [ ] **TLS** (D-065): per-name certificate files selected by SNI, reload on
-      change, key-match and expiry checks, the name-constrained local CA,
-      the certbot deploy hook, and the Tailscale certificate timer. The
-      root-run hook and timer touch only `/etc/llmp/tls/`, their units are
-      sandboxed to it, and they take the heavy path.
-- [ ] **Surface definitions:** front-door, alias and TLS configuration keys;
-      the individual `llmp-` header and body-field names (D-062); the
-      HTTP, TLS and JSON libraries, chosen under D-017, D-057 and D-066.
-- [ ] Move the fixtures' rows in the model support matrix (started in M3,
-      where they are listed as fixtures) to served, with their templates.
-- [ ] **M3.5 review carry-overs (front-door hardening, parsing, importer & provenance):**
-      - Dedicated PDF parse worker pool so large PDFs do not stall the single
-        parse thread (M3.5 review #6).
-      - Mid-conversation system-message rewrite policy (M3.5 review #8),
-        auth/credentials enforcement, non-sequential video job IDs, and
-        compiler/linker hardening flags (stack protector, `FORTIFY_SOURCE`,
-        full `RELRO`, CET/BTI) for untrusted media decoding (M3.5 review
-        Section 5).
-      - Move README sampling-default scraping and the Inkling DSpark Markov-head
-        fold cleanly into importer/decision-backed behavior (M3.5 review #17,
-        #18).
-      - Tokenizer `\p{Han}` and Unicode `\d` ranges (M3.5 review #21) and
-        Kokoro full IPA dictionary replacement (M3.5 review #13).
-      - Record origin/provenance of test media under
-        `docs/experiments/m35-p3a-vision/inputs` and
-        `docs/experiments/m35-p4-audio` (M3.5 review Section 4).
-
-**Exit criteria:**
-
-- Teacher-forced logits and declared intermediates for the three fixtures
-  match their pinned references within bounds declared before evaluation
-  ([first-slice.md](first-slice.md), [exl3-bringup.md](exl3-bringup.md)).
-  Rendered bytes and token IDs match the golden fixtures.
-- EXL3 resident prefill, time to first token and decode inter-token
-  p50/p95/p99 meet the predeclared upstream parity bounds against upstream
-  serving controls in matched and normal views, with memory inside the
-  declared bounds; a regression needs a fix or an explicit owner-approved
-  tradeoff (D-052).
-- Each engine, served resident, is at least as fast as its reference end
-  to end (GGML against llama.cpp, EXL3 against ExLlamaV3; D-085's coarse
-  comparison), with BP-F3's resident timings reported in it (moved from M2
-  by the owner, 2026-09-27; BP-F4's per-token host cost is measured in
-  M3).
-- The [M5 acceptance cases](client-api-baseline.md#acceptance-owed-in-m5)
-  pass as scoped there. Gemini CLI completes a chat unmodified through
-  the Gemini API, and Continue or llama.vscode completes code through
-  fill-in-the-middle, with the inserted text equal to the model's greedy
-  output for the same prompt. At least one named client completes a chat
-  unmodified with each representation, and Cursor stays an explicit gap
-  unless resolved. The context-compacted release moves to M6, which
-  delivers D-041's close, and the Ollama-native checks move to M10 with the
-  Ollama profile.
-- Finite default context and output bounds bound every admitted request,
-  and the M5 rows of D-050's matrix pass, with the parts moved to M5
-  (suballocation holes, stalled-client termination, every queue full at
-  once, capacity-loss injection). Memory use is bounded and
-  explained by the memory breakdown.
-- The importer, verifier and front-door parsers pass their adversarial
-  challenge; an interrupted import never appears valid.
-- Measured and recorded: startup time and metadata memory as the installed
-  library grows, the cold-switch cost of on-demand detail, and both
-  contexts' state bytes, from which D-055's
-  [capacity values](retention-policy.md#bounds-and-defaults) are pinned.
+Ran 2026-12-12 and exited `done` on `main` at `26918d1f` across 16 slices /
+17 commits (`8db1fc1a..26918d1f`) including frontier-agent review (`444aaeac`)
+P0/P1 fixes (`81f49c73`, `5de1da8e`, `26918d1f`), ahead of M4 per D-144. M5
+productized the standalone artifact verifier (`llmp-verify`), importer & D-074
+service hardening (`io_uring`-admitting syscall filter, single job reaper),
+D-064 local management API (wired curl-free into `llmp-runtime`), confined job
+runner & `libcurl`-backed `llmp install`, D-065 OpenSSL 3.5.10 LTS SNI TLS
+serving & cert automation (`llmp-tailscale-cert`, `certbot-deploy-hook`,
+`llmp-tls-reload`), D-050 suballocator hole accounting & capacity-loss
+injection, compact startup model-index cache & on-demand detail registration,
+and the full single-node front door (OpenAI Chat Completions & stateless
+Responses, Anthropic Messages + `count_tokens`, Google Gemini `v1beta`, FIM
+`/infill` & `/v1/fim/completions`, read-only Ollama discovery, HMAC-signed
+protocol reasoning with persistent signing key, and real-GPU exception-free
+`xgrammar` constrained output), plus M3.5 review carry-overs (PDF worker pool,
+build hardening flags, Unicode `\p{Han}`/`\d`, remaining `ToolCallFormat`
+registrations, full Kokoro IPA lexicon). Verified across 4 hosts (`spark`
+`6,143/6,143` + `sources.closure` + curl-free `llmp-runtime` + real-GPU
+`DenseGrammarServingGpu`, `spark-b` fixtures/templates/live HTTP + D-055
+`m5-w4-d055-bench3`, workstation `cpu` `5,071/5,071`, `wsl` `sm_89`
+`365/365`), unmodified Claude Code `2.1.341` (`POST /v1/messages?beta=true`)
+and Codex CLI `0.177.1` (`POST /v1/responses`), and pinned all 5 remaining
+M5-exit D-055 parameters in [retention-policy.md](retention-policy.md#bounds-and-defaults).
+The [M5 record](m5-record.md) keeps the full slice history, client acceptance,
+D-055 measurements, 4-host verification, and explicit hand-offs (Cursor stays
+an explicit gap; `x-claude-code-context-compacted` release moves to M6;
+advanced grammar moves to M7; full Ollama `/api/chat` moves to M10).
 
 ## M6 — First useful product: A→B→A with partial retention  `pending`
 
