@@ -16,7 +16,54 @@ OUT_DIR="/etc/llmp/tls"
 NAME="${1:-}"
 
 if [[ -z "${NAME}" ]]; then
-  NAME="$(tailscale status --json | python3 -c 'import json, sys; s = json.load(sys.stdin); d = (s.get("Self") or {}).get("DNSName", ""); print(d.rstrip("."))')"
+  # Extract top-level Self.DNSName from `tailscale status --json` using pure
+  # POSIX awk (no python3 dependency). Tracks JSON object depth so only the
+  # direct DNSName field of the top-level "Self" object matches, ignoring
+  # peers and nested objects.
+  NAME="$(tailscale status --json | awk '
+    BEGIN { depth = 0; in_self = 0; after_colon = 0; key = ""; done = 0 }
+    done { next }
+    {
+      s = $0
+      while (!done && match(s, /"([^"\\]|\\.)*"|[{},:\[]/)) {
+        tok = substr(s, RSTART, RLENGTH)
+        s = substr(s, RSTART + RLENGTH)
+        if (tok == "{") {
+          if (depth == 1 && after_colon && key == "Self") {
+            in_self = 1
+          }
+          depth++
+          after_colon = 0
+          key = ""
+        } else if (tok == "}") {
+          depth--
+          after_colon = 0
+          key = ""
+          if (in_self && depth < 2) {
+            done = 1
+          }
+        } else if (tok == ":") {
+          after_colon = 1
+        } else if (tok == ",") {
+          after_colon = 0
+        } else if (tok == "[") {
+          after_colon = 0
+        } else {
+          val = substr(tok, 2, length(tok) - 2)
+          if (after_colon) {
+            if (in_self && depth == 2 && key == "DNSName") {
+              sub(/\.$/, "", val)
+              print val
+              done = 1
+            }
+            after_colon = 0
+          } else {
+            key = val
+          }
+        }
+      }
+    }
+  ')"
 fi
 
 if [[ -z "${NAME}" || ! "${NAME}" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*\.ts\.net$ ]]; then

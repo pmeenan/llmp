@@ -17,9 +17,10 @@ ExecStart=/usr/libexec/llmp/tailscale-cert
 UMask=0077
 LimitCORE=0
 
-# Sandboxing: only /etc/llmp/tls is writable on the host filesystem (D-065).
+# Sandboxing: only /etc/llmp/tls (and tailscaled's socket under /run/tailscale,
+# if present) is writable on the host filesystem (D-065).
 ProtectSystem=strict
-ReadWritePaths=/etc/llmp/tls
+ReadWritePaths=/etc/llmp/tls -/run/tailscale
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes

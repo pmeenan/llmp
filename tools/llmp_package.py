@@ -51,7 +51,8 @@ PACKAGE = "llmp"
 HOMEPAGE = "https://github.com/pmeenan/llmp"
 # The executables the package installs: (build-tree path, installed path).
 EXECUTABLES = (("src/cli/llmp", "usr/bin/llmp"),
-               ("src/runtime/llmp-runtime", "usr/libexec/llmp/llmp-runtime"))
+               ("src/runtime/llmp-runtime", "usr/libexec/llmp/llmp-runtime"),
+               ("src/artifact/llmp-verify", "usr/libexec/llmp/llmp-verify"))
 # The pdf module's extractor (DocIn-2): a separate executable, static but for glibc, with no private
 # libraries and no run path; installed beside the runtime only in builds with the module.
 PDF_EXECUTABLE = ("src/pdf/llmp-pdf", "usr/libexec/llmp/llmp-pdf")
@@ -723,7 +724,14 @@ def generate(build: pathlib.Path, sdk: sdklib.Sdk, out: pathlib.Path) -> dict:
 EXPECTED_FILES = {
     "usr/bin/llmp": 0o755,
     "usr/libexec/llmp/llmp-runtime": 0o755,
+    "usr/libexec/llmp/llmp-verify": 0o755,
+    "usr/libexec/llmp/certbot-deploy-hook": 0o755,
+    "usr/libexec/llmp/tailscale-cert": 0o755,
     "usr/lib/systemd/system/llmp.service": 0o644,
+    "usr/lib/systemd/system/llmp-tailscale-cert.service": 0o644,
+    "usr/lib/systemd/system/llmp-tailscale-cert.timer": 0o644,
+    "usr/lib/systemd/system/llmp-tls-reload.path": 0o644,
+    "usr/lib/systemd/system/llmp-tls-reload.service": 0o644,
     "usr/lib/sysusers.d/llmp.conf": 0o644,
     "usr/lib/tmpfiles.d/llmp.conf": 0o644,
     "usr/share/doc/llmp/LICENSE": 0o644,
@@ -737,7 +745,13 @@ EXPECTED_FILES = {
 # Files installed unchanged from the repository.
 VERBATIM = {"usr/share/doc/llmp/LICENSE": "LICENSE", "usr/share/doc/llmp/NOTICE": "NOTICE",
             "usr/share/doc/llmp/CHANGELOG.md": "CHANGELOG.md",
+            "usr/libexec/llmp/certbot-deploy-hook": "packaging/certbot-deploy-hook",
+            "usr/libexec/llmp/tailscale-cert": "packaging/llmp-tailscale-cert",
             "usr/lib/systemd/system/llmp.service": "packaging/llmp.service",
+            "usr/lib/systemd/system/llmp-tailscale-cert.service": "packaging/llmp-tailscale-cert.service",
+            "usr/lib/systemd/system/llmp-tailscale-cert.timer": "packaging/llmp-tailscale-cert.timer",
+            "usr/lib/systemd/system/llmp-tls-reload.path": "packaging/llmp-tls-reload.path",
+            "usr/lib/systemd/system/llmp-tls-reload.service": "packaging/llmp-tls-reload.service",
             "usr/lib/sysusers.d/llmp.conf": "packaging/llmp.sysusers",
             "usr/lib/tmpfiles.d/llmp.conf": "packaging/llmp.tmpfiles",
             "usr/share/doc/llmp/examples/llmp.toml": "packaging/llmp.example.toml"}

@@ -25,6 +25,7 @@ StartLimitIntervalSec=0
 Type=notify
 NotifyAccess=main
 ExecStart=/usr/libexec/llmp/llmp-runtime
+ExecReload=/bin/kill -HUP $MAINPID
 User=llmp
 Group=llmp
 

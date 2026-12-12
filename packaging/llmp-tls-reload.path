@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Watches /etc/llmp/tls for certificate updates (e.g. from
+# llmp-tailscale-cert.service or an external renewal hook) and triggers
+# llmp-tls-reload.service so llmp-tailscale-cert.service stays unprivileged
+# with respect to D-Bus/systemd (D-065).
+
+[Unit]
+Description=Watch /etc/llmp/tls for llmpalooza TLS certificate changes
+Documentation=https://github.com/pmeenan/llmp
+
+[Path]
+PathChanged=/etc/llmp/tls
+Unit=llmp-tls-reload.service
+
+[Install]
+WantedBy=multi-user.target

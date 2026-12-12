@@ -118,3 +118,7 @@ fi
 chmod 0640 "${TMP}"
 mv -f -- "${TMP}" "${TARGET}"
 trap - EXIT
+
+if [[ "${OUT_DIR}" == "/etc/llmp/tls" && -z "${LLMP_TLS_DIR:-}" ]] && command -v systemctl >/dev/null 2>&1; then
+  systemctl reload llmp.service >/dev/null 2>&1 || true
+fi

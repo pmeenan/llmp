@@ -20,6 +20,7 @@ if(TARGET llmp-pdf)
   install(TARGETS llmp-pdf RUNTIME DESTINATION libexec/llmp)
 endif()
 install(FILES llmp.service llmp-tailscale-cert.service llmp-tailscale-cert.timer
+              llmp-tls-reload.path llmp-tls-reload.service
         DESTINATION lib/systemd/system)
 install(PROGRAMS certbot-deploy-hook DESTINATION libexec/llmp)
 install(PROGRAMS llmp-tailscale-cert DESTINATION libexec/llmp RENAME tailscale-cert)

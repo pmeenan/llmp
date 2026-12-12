@@ -116,7 +116,35 @@ component now uses). Packages carry its `LICENSE.md` (the BSD text) and
 README.ijg's LEGAL ISSUES, and [NOTICE](../NOTICE) states that the
 software is based in part on the work of the Independent JPEG Group (IJG
 clause 2); the per-file audit is the lock's `license.evidence`. No repository file declares these
-licenses, so LICENSES/ does not hold their texts. Humming (Apache-2.0, commit `3f2fa22`, v0.1.19 plus 6) headers are compiled into
+licenses, so LICENSES/ does not hold their texts. M5 adds four source-locked
+core (`use: product`) components to the shipped binaries:
+- **XGrammar** (`mlc-ai/xgrammar`, commit `614ab01d2af3fdfdde73ae3e4171a7f36db45c23`,
+  `Apache-2.0 AND BSD-2-Clause`) links into `llmp-runtime` as static library
+  `llmp_xgrammar` for constrained decoding (`src/grammar/`). Its C++ core is
+  Apache-2.0 with vendored `3rdparty/picojson/picojson.h` under BSD-2-Clause
+  (Cybozu Labs, Inc.; Kazuho Oku). Python/nanobind/torch/CUDA bindings,
+  GoogleTest and cpptrace are excluded by `archive.keep`; the reviewed
+  `-fno-exceptions` adaptation patch
+  `third_party/patches/xgrammar/0001-llmp-no-exceptions-build.patch` compiles
+  the C++ core under D-066. Packages carry XGrammar's `LICENSE`, `NOTICE` and
+  PicoJSON's BSD-2-Clause header notice, and [NOTICE](../NOTICE) records the
+  patch.
+- **DLPack** (`dmlc/dlpack`, commit `bbd2f4d32427e548797929af08cfe2a9cbb3cf12`,
+  `Apache-2.0`) provides the header-only `llmp_dlpack` target (`include/dlpack/dlpack.h`)
+  required by `llmp_xgrammar`; packages carry its `LICENSE`.
+- **OpenSSL** 3.5.10 LTS (tag `openssl-3.5.10`, commit `938b2b47eb2a7c2d12fd0f23aa14b560249883ca`,
+  `Apache-2.0`, D-065) links statically (`libssl.a`, `libcrypto.a`, target
+  `llmp_openssl`) via a build-only CMake wrapper patch
+  (`third_party/patches/openssl/0001-llmp-build.patch`, no apps/tests/engines/legacy)
+  for front-door TLS, the local name-constrained CA (`src/tls/`), and libcurl's
+  HTTPS transport. Packages carry its `LICENSE.txt`.
+- **curl** 8.24.0 (tag `curl-8_24_0`, commit `e84766b621302deca6061aa5687a24e73bfaabbe`,
+  `curl` permissive MIT/X-derivative license, core under D-114/D-091) links
+  statically (`libcurl.a`, target `llmp_curl`, `HTTP_ONLY=ON` against
+  `llmp_openssl` and `llmp_zlib`) via a build-only CMake wrapper patch
+  (`third_party/patches/curl/0001-llmp-build.patch`) into the `llmp` CLI only
+  (`src/install/`), never `llmp-runtime`. Packages carry its `COPYING` notice.
+Humming (Apache-2.0, commit `3f2fa22`, v0.1.19 plus 6) headers are compiled into
 the `llmp_humming_screen` benchmark only; neither `llmp` nor `llmp-runtime` links it.
 GGML (MIT, D-077) links into the runtime's engine
 as well as tests and benchmarks (D-096); the package carries its MIT text
@@ -1580,16 +1608,21 @@ source was copied, and package dependencies were identified but not license
 audited. See the [TileKernels source audit](tilekernels-audit.md) for the
 revision-pinned links, fetched-file hashes and upstream gate-semantics caveat.
 
-## XGrammar source-only audit
+## XGrammar source-only audit (M3.5) and M5 adoption
 
 The M3.5 audit pinned `mlc-ai/xgrammar` at
 `614ab01d2af3fdfdde73ae3e4171a7f36db45c23`, recorded the Apache-2.0 root
 license, the BSD-2-Clause terms in the vendored PicoJSON header and the
-Apache-2.0 DLPack submodule. The selected C++ core did not compile with
-`-fno-exceptions` because it contains `throw` and `try`/`catch` syntax. No
-code was adopted; optional Python, test and cpptrace dependency closures were
-not audited. See the [XGrammar source audit](xgrammar-audit.md) for the
-bounded Spark compile evidence and scope.
+Apache-2.0 DLPack submodule. At M3.5, the unpatched C++ core did not compile
+with `-fno-exceptions` because it contained `throw` and `try`/`catch` syntax,
+so adoption was deferred and optional Python, test and cpptrace dependency
+closures were not audited. In M5, the audited C++ core (`xgrammar`,
+`Apache-2.0 AND BSD-2-Clause`) and `dlpack` (`Apache-2.0`) were adopted as
+source-locked core components with the reviewed `-fno-exceptions` patch
+`third_party/patches/xgrammar/0001-llmp-no-exceptions-build.patch` (excluding
+all Python, nanobind, torch, CUDA, GoogleTest and cpptrace files via
+`archive.keep`); see [What builds llmpalooza](#what-builds-llmpalooza) and the
+[XGrammar source audit](xgrammar-audit.md).
 
 ## Adoption gate and verification handoff
 

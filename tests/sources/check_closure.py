@@ -63,7 +63,7 @@ HOST_PLATFORM_PACKAGES = ("libc6", "libc6-dev", "linux-libc-dev")
 PLATFORM_LIBRARIES = ("c", "m", "dl", "rt", "pthread", "cudart_static", "cudadevrt")
 # The executables the package ships, as tools/llmp_package.py's EXECUTABLES
 # names them (a tooling test keeps the two equal).
-SHIPPED_EXECUTABLES = ("src/cli/llmp", "src/runtime/llmp-runtime")
+SHIPPED_EXECUTABLES = ("src/cli/llmp", "src/runtime/llmp-runtime", "src/artifact/llmp-verify")
 # The SDK's cuBLAS, linked dynamically (D-076): the SDK-relative path of the
 # file its libcublas.so or libcublasLt.so resolves to, inside the unpacked libcublas package
 # (toolchains/manifest.toml, component cublas or cublas-sbsa-target).

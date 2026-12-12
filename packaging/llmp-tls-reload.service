@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Reloads llmp.service (via SIGHUP / ExecReload) when /etc/llmp/tls changes,
+# triggered by llmp-tls-reload.path (D-065). Does nothing if llmp.service is
+# not running.
+
+[Unit]
+Description=Reload llmpalooza TLS certificates
+Documentation=https://github.com/pmeenan/llmp
+After=llmp.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemctl try-reload-or-restart llmp.service
