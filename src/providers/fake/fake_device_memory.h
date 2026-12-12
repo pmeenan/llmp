@@ -23,6 +23,7 @@
 #ifndef LLMP_PROVIDERS_FAKE_FAKE_DEVICE_MEMORY_H_
 #define LLMP_PROVIDERS_FAKE_FAKE_DEVICE_MEMORY_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -88,7 +89,20 @@ class FakeDeviceMemory final : public VmmProvider {
     hooks_[operation] = std::move(hook);
   }
 
-  Bytes in_use() const { return in_use_; }
+  Bytes in_use() const { return Bytes(in_use_.load(std::memory_order_acquire)); }
+  Bytes capacity() const { return Bytes(capacity_.load(std::memory_order_acquire)); }
+  Bytes initial_capacity() const { return initial_capacity_; }
+
+  // Dynamic physical capacity-loss / recovery injection (D-050): changes the
+  // physical ceiling while allocations are live without touching or
+  // corrupting existing mappings. Subsequent Create calls whose total would
+  // exceed the ceiling fail cleanly with ProviderError::kOutOfMemory.
+  // Thread-safe: may be called from a test thread or a provider hook.
+  void SetCapacity(Bytes new_capacity) {
+    capacity_.store(new_capacity.value(), std::memory_order_release);
+  }
+  Bytes InjectCapacityLoss(Bytes lost_bytes);
+  void RestoreCapacity() { SetCapacity(initial_capacity_); }
 
  protected:
   std::expected<std::uint64_t, Failure> DoReserve(Bytes size) override;
@@ -111,10 +125,11 @@ class FakeDeviceMemory final : public VmmProvider {
   std::optional<Scripted> Take(Operation operation);
 
   std::vector<AllocationClass> classes_;
-  Bytes capacity_;
+  Bytes initial_capacity_;
+  std::atomic<std::uint64_t> capacity_;
   Contents contents_;
   Handle next_unbacked_ = 0;  // handles of address-only backing
-  Bytes in_use_;
+  std::atomic<std::uint64_t> in_use_{0};
   std::map<Operation, Scripted> failures_;
   std::mutex hooks_mutex_;
   std::map<Operation, std::function<void()>> hooks_;

@@ -265,6 +265,13 @@ add_executable(memory_test memory_test.cc)
 target_link_libraries(memory_test PRIVATE llmp_memory llmp_catalog)
 llmp_gtest(memory_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+# D-050 adversarial matrix rows moved to M5: suballocation holes / pinned
+# slabs / padded tails and dynamic capacity-loss injection.
+add_executable(d050_matrix_test d050_matrix_test.cc)
+target_link_libraries(d050_matrix_test PRIVATE llmp_memory llmp_catalog llmp_paged_programs
+                                               llmp_scheduler llmp_fake_providers)
+llmp_gtest(d050_matrix_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 add_executable(admission_test admission_test.cc)
 target_link_libraries(admission_test PRIVATE llmp_scheduler)
 llmp_gtest(admission_test TEST_PREFIX unit. PROPERTIES LABELS unit)

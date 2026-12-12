@@ -53,7 +53,8 @@ FakeDeviceMemory::FakeDeviceMemory(Bytes granularity, Bytes capacity, Contents c
       classes_{
           AllocationClass{.kind = BackingKind::kDevice, .location = 0, .granularity = granularity},
           AllocationClass{.kind = BackingKind::kHost, .location = 0, .granularity = granularity}},
-      capacity_(capacity),
+      initial_capacity_(capacity),
+      capacity_(capacity.value()),
       contents_(contents) {
   const long page = ::sysconf(_SC_PAGESIZE);
   base::Check(page > 0 && granularity.value() > 0 &&
@@ -70,6 +71,17 @@ FakeDeviceMemory::~FakeDeviceMemory() {
   if (contents_ == Contents::kPoisoned) {
     for (const auto& [handle, size] : files_) {
       (void)::close(static_cast<int>(handle));
+    }
+  }
+}
+
+Bytes FakeDeviceMemory::InjectCapacityLoss(Bytes lost_bytes) {
+  std::uint64_t current = capacity_.load(std::memory_order_acquire);
+  while (true) {
+    const std::uint64_t next = current > lost_bytes.value() ? current - lost_bytes.value() : 0;
+    if (capacity_.compare_exchange_weak(current, next, std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+      return Bytes(next);
     }
   }
 }
@@ -162,14 +174,16 @@ std::expected<FakeDeviceMemory::Handle, Failure> FakeDeviceMemory::DoCreate(
   if (script && !script->applied) {
     return std::unexpected(Failure{.error = script->error, .detail = "scripted by the test"});
   }
-  const std::optional<Bytes> after = in_use_.Plus(size);
-  if (!after || *after > capacity_) {
+  const Bytes current_in_use = in_use();
+  const Bytes cap = capacity();
+  const std::optional<Bytes> after = current_in_use.Plus(size);
+  if (!after || *after > cap) {
     return std::unexpected(
         Failure{.error = ProviderError::kOutOfMemory, .detail = "the fake's capacity is used up"});
   }
   if (contents_ == Contents::kNone) {
     const Handle handle = next_unbacked_++;
-    in_use_ = *after;
+    in_use_.store(after->value(), std::memory_order_release);
     files_.emplace(handle, size);
     if (script) {
       return std::unexpected(
@@ -188,7 +202,7 @@ std::expected<FakeDeviceMemory::Handle, Failure> FakeDeviceMemory::DoCreate(
     (void)::close(fd);
     return failure;
   }
-  in_use_ = *after;
+  in_use_.store(after->value(), std::memory_order_release);
   files_.emplace(static_cast<Handle>(fd), size);
   if (script) {
     return std::unexpected(
@@ -213,7 +227,7 @@ std::expected<void, Failure> FakeDeviceMemory::DoRelease(Handle handle, Bytes si
     (void)::close(fd);
   }
   files_.erase(handle);
-  in_use_ = in_use_.Minus(size).value_or(Bytes());
+  in_use_.store(in_use().Minus(size).value_or(Bytes()).value(), std::memory_order_release);
   if (script) {
     return std::unexpected(
         Failure{.error = script->error, .detail = "scripted by the test, and applied"});
