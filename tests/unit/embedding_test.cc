@@ -7,20 +7,25 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <expected>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "base/json.h"
+#include "base/sha256.h"
 #include "components/component.h"
 #include "components/step.h"
+#include "engine/paged_node.h"
 #include "engine/step_inputs.h"
 #include "ir/builder.h"
 #include "ir/graph.h"
 #include "ir/op.h"
+#include "kernels/common/recording_launch.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/reference/exec.h"
 #include "runtime/api.h"
@@ -28,6 +33,7 @@
 #include "spec/mapping.h"
 #include "spec/mappings/embedding_gemma2.h"
 #include "spec/spec.h"
+#include "fake_step_source.h"
 
 namespace llmp::runtime::api {
 namespace {
@@ -472,6 +478,142 @@ TEST(EmbeddingPackedWaveTest, RefusesPackedFallbackAndUnpackedStatelessAttnAndPa
   EXPECT_NE(emitted.error().find("packed stateless segments require fused stateless attention"),
             std::string::npos)
       << emitted.error();
+}
+
+TEST(EmbeddingPackedWaveTest, EmbedTokensSucceedsWithPagedTokenEmbeddingsSideRows) {
+  constexpr std::uint64_t kExtent = 2ULL << 20U;
+  constexpr std::uint32_t kContext = 32;
+  constexpr std::uint32_t kDim = 4;
+
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
+  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");
+  ASSERT_NE(scratch, nullptr);
+  const std::filesystem::path root = std::filesystem::path(scratch) / "embedding-side-rows";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+
+  engine::PagedNode node(engine::NodeSettings{
+      .compute_streams = 1, .slots = 2, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node.Open());
+  const auto fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+
+  config::ModelEntry entry;
+  entry.name = "emb-paged";
+  ModelSettings settings;
+  settings.name = "emb-paged";
+  settings.architecture = "embedding_gemma2";
+  settings.pipeline = spec::PipelineKind::kEmbedding;
+  settings.context.value = kContext;
+  settings.prefill_chunk.value = kContext;
+  settings.max_slots.value = 1;
+  settings.speculation.value = false;
+
+  const config::RuntimeRoles roles{
+      .installed = root / "installed", .spill = root, .state = root / "state", .warnings = {}};
+  const auto spec_hash = base::Sha256().Update(std::string_view("emb-paged-side-rows")).Finish();
+
+  std::size_t side_row_calls = 0;
+  std::vector<std::int32_t> observed_side_tokens;
+  LlmBuild build = [&](const ModelSettings&) -> std::expected<LlmBuildParts, std::string> {
+    LlmBuildParts parts;
+    const std::vector<std::pair<std::uint32_t, model::StateContract>> target = {};
+    auto layout = model::Layout(target, kContext, kContext);
+    if (!layout) return std::unexpected(layout.error());
+    std::vector<engine::StageState> stages = {
+        {.name = "target", .layout = std::move(*layout), .read_align = 0}};
+
+    test_support::FakeSourceOptions o;
+    o.layouts.push_back(stages[0].layout);
+    o.logits = kDim;
+    o.spec = spec_hash;
+    o.extra_inputs = [](const planner::StepShape& shape) {
+      std::uint64_t rows = 0;
+      for (const auto& seg : shape.segments) rows += seg.rows;
+      return std::vector<kernels::InputSlot>{{.bytes = rows * sizeof(std::int32_t),
+                                              .segment = ir::kJoinedSegment,
+                                              .kind = kernels::InputKind::kSideRows,
+                                              .component = 0}};
+    };
+    o.side_rows = [&](std::uint16_t stage_id, std::uint16_t component,
+                      std::span<const std::int32_t> history, std::uint32_t position,
+                      std::span<std::int32_t> out) -> engine::Status {
+      if (stage_id != 0 || component != 0 || out.size() != 1 || position >= history.size()) {
+        return std::unexpected("invalid side_rows lookup coordinates");
+      }
+      ++side_row_calls;
+      out[0] = history[position];
+      observed_side_tokens.push_back(history[position]);
+      return {};
+    };
+    parts.source = std::make_unique<test_support::FakeStepSource>(std::move(o));
+    parts.config.slots = {.model = "emb-paged",
+                          .slots = 1,
+                          .stages = std::move(stages),
+                          .spec = spec_hash,
+                          .read_align = 256,
+                          .spill_place = {},
+                          .spill_directory = {},
+                          .invalidate = {},
+                          .drop_plans = {}};
+    planner::StepShape setup_shape{
+        .stage = 0, .phase = planner::Phase::kPrefill, .segments = {}, .read_align = 256};
+    setup_shape.segments.push_back({.slot = 0,
+                                    .rows = kContext,
+                                    .past = 0,
+                                    .read_cells = kContext,
+                                    .outputs = kContext,
+                                    .want_head = true,
+                                    .greedy = false,
+                                    .packed = true});
+    parts.config.setup_shapes.push_back(std::move(setup_shape));
+    parts.config.launch =
+        [](std::uint64_t) -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
+      return std::make_unique<kernels::RecordingLaunch>();
+    };
+    parts.caps.max_segments = 1;
+    parts.caps.join_prefill = true;
+    parts.logit_width = kDim;
+    parts.prefill = {.chunk_rows = kContext, .state_only = false};
+    parts.architecture = "embedding_gemma2";
+    return parts;
+  };
+
+  auto emb = std::make_unique<EmbeddingModel>(node, entry, settings, roles, 0, std::move(build));
+  auto set = emb->Setup();
+  ASSERT_TRUE(set.has_value()) << set.error();
+  ASSERT_TRUE(node.MapWorkspace(emb->activations_needed(), std::max(kExtent, emb->pool_needed())));
+  ASSERT_TRUE(node.Start(base::Bytes(fixed + (64ULL * kExtent))));
+  auto reg = emb->Register();
+  ASSERT_TRUE(reg.has_value()) << reg.error();
+  node.Run();
+  auto bound = emb->Bind();
+  ASSERT_TRUE(bound.has_value()) << bound.error();
+
+  // 1. Single sequence (unpacked path) with paged token embeddings (kSideRows).
+  const std::vector<std::vector<std::int32_t>> single{{10, 20, 30}};
+  auto single_res = emb->EmbedTokens(single);
+  ASSERT_TRUE(single_res.has_value()) << single_res.error().message;
+  ASSERT_EQ(single_res->size(), 1U);
+  EXPECT_EQ((*single_res)[0].size(), kDim);
+  EXPECT_EQ(side_row_calls, 3U);
+  EXPECT_EQ(observed_side_tokens, (std::vector<std::int32_t>{10, 20, 30}));
+
+  // 2. Multi-sequence batch (packed path) with paged token embeddings (kSideRows).
+  side_row_calls = 0;
+  observed_side_tokens.clear();
+  const std::vector<std::vector<std::int32_t>> packed_seqs{{4, 5}, {6, 7, 8}};
+  auto packed_res = emb->EmbedTokens(packed_seqs);
+  ASSERT_TRUE(packed_res.has_value()) << packed_res.error().message;
+  ASSERT_EQ(packed_res->size(), 2U);
+  EXPECT_EQ((*packed_res)[0].size(), kDim);
+  EXPECT_EQ((*packed_res)[1].size(), kDim);
+  EXPECT_EQ(side_row_calls, 5U);
+  EXPECT_EQ(observed_side_tokens, (std::vector<std::int32_t>{4, 5, 6, 7, 8}));
+
+  std::array<engine::PagedModel*, 1> models = {&emb->paged()};
+  ASSERT_TRUE(node.TearDown(models).has_value());
+  emb.reset();
+  std::filesystem::remove_all(root);
 }
 
 }  // namespace

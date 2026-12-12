@@ -6409,4 +6409,57 @@ TEST_F(DecodingTest4, ObserveVerifyPlainStepRecordsPlainMsIntoVerifyWidthSelecto
   EXPECT_TRUE(o.VerifyWidthPrefersPlain(work));
 }
 
+TEST_F(DecodingTest4, ForcedSpeculativeNeverExecutesPlainStep) {
+  en::DrafterSpec block = Block(7);
+  block.anchor_row = true;
+  block.draft_before_limit = true;
+  block.adaptive_verify = true;
+  block.adaptive_verify_allow_plain = false;
+
+  auto policy = Policy();
+  policy.propose =
+      [this](std::uint32_t slot, std::size_t drafter, std::span<const std::byte> out,
+             std::uint32_t want,
+             std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
+    const auto rows = Rows(out);
+    auto& kept = draft_rows_[{slot, drafter}];
+    kept.insert(kept.end(), rows.begin(), rows.end());
+    std::vector<std::int32_t> proposed;
+    for (const auto& row : rows) proposed.push_back(Truth(row.position));
+    if (proposed.size() > want) proposed.resize(want);
+    return proposed;
+  };
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {block}},
+                std::move(policy));
+  const std::array<std::uint32_t, 4> prompts{40, 40, 40, 40};
+  Prefill(prompts, &o);
+
+  // Inject zero acceptance and costs overwhelmingly favoring plain decode
+  // (5 ms plain vs 120 ms draft+verify).
+  for (std::uint32_t s = 0; s < 4U; ++s) accept_[s] = 0U;
+  o.ObserveVerifyCost(4U, 40U, 0U, 5.0);
+  o.ObserveVerifyCost(4U, 40U, 1U, 100.0);
+  o.ObserveVerifyCost(4U, 40U, 3U, 120.0);
+
+  const std::size_t built_before = source_->built().size();
+  for (int step = 0; step < 8; ++step) {
+    std::array<en::DecodeWork, 4> work{};
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      work[s] = en::DecodeWork{.slot = s, .history = history_[s], .left = 200, .greedy = true};
+    }
+    EXPECT_FALSE(o.VerifyWidthPrefersPlain(work)) << "step=" << step;
+    const auto rep = Unit(o, {0, 1, 2, 3});
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
+      EXPECT_FALSE(rep.outcomes[s].proposed.empty()) << "step=" << step << " slot=" << s;
+      EXPECT_GE(rep.outcomes[s].verified_rows, 2U) << "step=" << step << " slot=" << s;
+    }
+  }
+  for (std::size_t i = built_before; i < source_->built().size(); ++i) {
+    if (source_->built()[i].measuring) continue;
+    EXPECT_NE(source_->built()[i].shape.phase, pl::Phase::kDecode)
+        << "forced speculative must never build/execute a plain Phase::kDecode step";
+  }
+}
+
 }  // namespace

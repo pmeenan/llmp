@@ -245,6 +245,7 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
                               .packed = packed});
     std::array<engine::SegmentWork, 1> work{};
     work[0].tokens = wave_tokens;
+    work[0].history = wave_tokens;
     if (packed) work[0].packed_lengths = packed_lengths;
 
     const engine::StepRequest req{.shape = shape, .work = work, .advance = false, .ahead = {}};

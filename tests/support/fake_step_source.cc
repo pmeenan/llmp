@@ -479,9 +479,12 @@ std::expected<std::unique_ptr<kn::StepProgram>, std::string> FakeStepSource::Bui
     }
     if (tap == nullptr && shape.stage != 0 && item.contract.target_writes) tap = &item;
   }
-  // A stage that reads frozen stores no rows of its own (it may have none).
+  // A stage that reads frozen or is stateless (e.g. an embedding model) stores
+  // no rows of its own (it may have none).
   const bool frozen = shape.stage != 0 && model::ReadsFrozen(layout);
-  if ((kv == nullptr && !frozen) || (kv != nullptr && kv->contract.cell_bytes < sizeof(FakeCell))) {
+  const bool stateless = layout.items.empty();
+  if ((kv == nullptr && !frozen && !stateless) ||
+      (kv != nullptr && kv->contract.cell_bytes < sizeof(FakeCell))) {
     return Refuse("the stage has no tensor 0 of a cell's bytes");
   }
   const bool verify = shape.phase == pl::Phase::kVerify;

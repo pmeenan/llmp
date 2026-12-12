@@ -1166,4 +1166,53 @@ TEST(VerifyWidthSelectorTest,
   }
 }
 
+TEST(VerifyWidthSelectorTest, ForcedSpeculativeNeverSelectsPlainOrProbesPlain) {
+  using llmp::execution::AcceptanceProfile;
+  using llmp::execution::ProposalSource;
+  using llmp::execution::VerifyWidthSelector;
+
+  VerifyWidthSelector sel(7U, /*autoregressive=*/false);
+  // Seed positive-width timings without plain_ms first (conditions that normally
+  // trigger a one-time w == 0 plain-decode calibration probe).
+  sel.ObserveCost(1U, 0U, 1U, 50.0);
+  sel.ObserveCost(1U, 0U, 3U, 70.0);
+  sel.ObserveCost(1U, 0U, 7U, 110.0);
+
+  AcceptanceProfile low;
+  for (int i = 0; i < 40; ++i) {
+    low.Observe(ProposalSource::kLearnedDrafter, 7U, 0U);
+  }
+  const std::array<const AcceptanceProfile*, 1> c1{&low};
+
+  for (int step = 0; step < 10; ++step) {
+    const auto forced = sel.Choose(c1, 256U, 7U, /*allow_plain=*/false);
+    EXPECT_GE(forced.width, 1U) << "step=" << step;
+    sel.ObserveStep(c1, 256U, forced, /*ceiling_clipped=*/false, /*allow_plain=*/false);
+  }
+
+  // Now inject an overwhelmingly fast plain_ms (5 ms vs 50+ ms draft+verify):
+  // allow_plain = true must choose w == 0, while allow_plain = false must still
+  // choose a positive bucket >= 1.
+  sel.ObserveCost(1U, 0U, 0U, 5.0);
+  EXPECT_EQ(sel.Choose(c1, 256U, 7U, /*allow_plain=*/true).width, 0U);
+  for (int step = 0; step < 10; ++step) {
+    const auto forced = sel.Choose(c1, 256U, 7U, /*allow_plain=*/false);
+    EXPECT_GE(forced.width, 1U) << "after plain_ms step=" << step;
+    sel.ObserveStep(c1, 256U, forced, /*ceiling_clipped=*/false, /*allow_plain=*/false);
+  }
+
+  // Also verify multi-slot cold-start early-plain-exit is suppressed when allow_plain = false.
+  VerifyWidthSelector sel_c4(7U, /*autoregressive=*/false);
+  sel_c4.ObserveCost(4U, 0U, 0U, 5.0);
+  sel_c4.ObserveCost(4U, 0U, 3U, 120.0);
+  std::array<AcceptanceProfile, 4> cold;
+  for (auto& p : cold) {
+    p.Observe(ProposalSource::kLearnedDrafter, 3U, 0U);
+    p.Observe(ProposalSource::kLearnedDrafter, 3U, 0U);
+  }
+  const std::array<const AcceptanceProfile*, 4> c4{&cold[0], &cold[1], &cold[2], &cold[3]};
+  EXPECT_EQ(sel_c4.Choose(c4, 256U, 4U, /*allow_plain=*/true).width, 0U);
+  EXPECT_GE(sel_c4.Choose(c4, 256U, 4U, /*allow_plain=*/false).width, 1U);
+}
+
 }  // namespace

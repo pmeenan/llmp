@@ -224,10 +224,12 @@ llmp_gtest(voice_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # EmbeddingGemma-2 mapping, pooling/normalization, and /v1/embeddings API (EMB).
 add_executable(embedding_test embedding_test.cc)
-target_link_libraries(embedding_test PRIVATE llmp_runtime llmp_runtime_llm llmp_fake_device_backend
+target_link_libraries(embedding_test PRIVATE llmp_runtime llmp_runtime_llm llmp_engine_core
+                                             llmp_fake_step_source llmp_fake_device_backend
                                              llmp_ggml_tensors llmp_reference_kernels llmp_spec
-                                             llmp_json)
-llmp_gtest(embedding_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+                                             llmp_json llmp_platform)
+llmp_gtest(embedding_test TEST_PREFIX unit. PROPERTIES LABELS unit
+             ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
 # The chat route (D-097): requests and their bounds, the bind resolution and
 # Host guard, and the server over real loopback sockets with a fake backend.

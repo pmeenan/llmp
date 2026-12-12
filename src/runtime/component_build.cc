@@ -1392,6 +1392,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                   .adaptive_ema = !block && depth > 7,
                   .adaptive_verify =
                       (block && depth >= 2 && depth <= 16) || (!block && depth >= 2 && depth <= 7),
+                  .adaptive_verify_allow_plain =
+                      settings.wave_form.value != config::WaveForm::kSpeculative,
                   .depth_cost = mtp ? settings.depth_cost_ratio.value : non_mtp_cost,
                   .device_tokens = serving_policy->device_tokens(),
                   .draft_before_limit = true,

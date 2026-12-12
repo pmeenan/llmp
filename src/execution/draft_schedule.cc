@@ -416,12 +416,14 @@ std::uint32_t VerifyWidthSelector::EffectiveCap(std::span<const AcceptanceProfil
 
 std::uint32_t VerifyWidthSelector::BestBucket(std::span<const AcceptanceProfile* const> profiles,
                                               std::uint32_t wave_width, std::size_t context_band,
-                                              std::uint32_t cap) const noexcept {
+                                              std::uint32_t cap,
+                                              bool allow_plain) const noexcept {
   const LinearCost cost = CostModel(wave_width, context_band);
   std::uint32_t best_w = 0;
   double best_rate = -1.0;
   for (const std::uint32_t w : buckets_) {
     if (w > cap) break;
+    if (!allow_plain && w == 0U) continue;
     const double c = cost.At(w);
     if (c <= 0.0) continue;
     const double rate = AvgExpectedTokens(profiles, w) / c;
@@ -431,12 +433,18 @@ std::uint32_t VerifyWidthSelector::BestBucket(std::span<const AcceptanceProfile*
       best_w = w;
     }
   }
+  if (!allow_plain && best_w == 0U && cap > 0U) {
+    for (const std::uint32_t w : buckets_) {
+      if (w > 0U && w <= cap) return w;
+    }
+    return 1U;
+  }
   return best_w;
 }
 
 VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
     std::span<const AcceptanceProfile* const> profiles, std::uint32_t max_past_positions,
-    std::uint32_t max_allowed_width) const {
+    std::uint32_t max_allowed_width, bool allow_plain) const {
   if (max_allowed_width == 0U || profiles.empty()) {
     return Selection{.width = 0U, .probing = false, .cold_start = false};
   }
@@ -467,8 +475,8 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
     const CostCell& cell = costs_[WaveIndex(wave_width)][band];
     const bool has_direct_plain = cell.timings[0].count > 0U || cell.seeded_plain;
     bool early_plain_exit = false;
-    if (wave_width >= 3U && min_profile_steps >= 2U && has_direct_plain &&
-        BestBucket(profiles, wave_width, band, cap) == 0U) {
+    if (allow_plain && wave_width >= 3U && min_profile_steps >= 2U && has_direct_plain &&
+        BestBucket(profiles, wave_width, band, cap, /*allow_plain=*/true) == 0U) {
       const LinearCost cost = CostModel(wave_width, band);
       const double plain_rate = cost.plain_ms > 0.0 ? (1.0 / cost.plain_ms) : 0.0;
       early_plain_exit = plain_rate > 0.0;
@@ -492,7 +500,7 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   }
 
   const std::uint32_t cap = EffectiveCap(profiles, wave_width, max_allowed_width);
-  const std::uint32_t best_w = BestBucket(profiles, wave_width, band, cap);
+  const std::uint32_t best_w = BestBucket(profiles, wave_width, band, cap, allow_plain);
   const ProbeState& state = probes_[WaveIndex(wave_width)];
 
   // One-time plain-decode calibration probe: once positive-width timings are
@@ -501,8 +509,9 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   // prior plain/draft ratio (or verify-only derived plain_ms) when deciding
   // whether drafting beats plain decode. Guarded on min_profile_steps >=
   // kColdStartSteps so it never fires before cold-start has observed the actual
-  // acceptance profile.
-  if (best_w > 0U && state.steps_since_probe >= 1U && min_profile_steps >= kColdStartSteps &&
+  // acceptance profile. Skipped when allow_plain is false (forced speculative).
+  if (allow_plain && best_w > 0U && state.steps_since_probe >= 1U &&
+      min_profile_steps >= kColdStartSteps &&
       (wave_width >= 2U || AvgExpectedTokens(profiles, best_w) < 3.0)) {
     const CostCell& cell = costs_[WaveIndex(wave_width)][band];
     const bool has_direct_plain = cell.timings[0].count > 0U || cell.seeded_plain;
@@ -543,7 +552,7 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
 
 void VerifyWidthSelector::ObserveStep(std::span<const AcceptanceProfile* const> profiles,
                                       std::uint32_t max_past_positions, Selection chosen,
-                                      bool ceiling_clipped) {
+                                      bool ceiling_clipped, bool allow_plain) {
   if (profiles.empty() || chosen.cold_start) return;
   const auto wave_width = static_cast<std::uint32_t>(profiles.size());
   const std::size_t band = ContextBand(max_past_positions);
@@ -553,7 +562,7 @@ void VerifyWidthSelector::ObserveStep(std::span<const AcceptanceProfile* const> 
     ++cell.plain_probe_attempts;
   }
   const std::uint32_t cap = EffectiveCap(profiles, wave_width, max_depth_);
-  const std::uint32_t new_best = BestBucket(profiles, wave_width, band, cap);
+  const std::uint32_t new_best = BestBucket(profiles, wave_width, band, cap, allow_plain);
   ProbeState& state = probes_[WaveIndex(wave_width)];
   constexpr std::uint32_t kCeilingProbeTrigger = 3U;
   if (chosen.probing) {

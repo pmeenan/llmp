@@ -254,6 +254,7 @@ constexpr std::array kLfm2Params = {
 
     // final_norm
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    Require("rope.scaling.type", "default", true),
 };
 
 constexpr std::array kLfm2KeyAliases = {
@@ -267,6 +268,11 @@ constexpr std::array kLfm2KeyAliases = {
     keys::kKvHeads,
     keys::kHeadDim,
     keys::kRopeTheta,
+    keys::kRopeParametersTheta,
+    keys::kRopeParametersType,
+    KeyAlias{"rope_parameters.type", "rope.scaling.type"},
+    KeyAlias{"rope_scaling.rope_type", "rope.scaling.type"},
+    KeyAlias{"rope_scaling.type", "rope.scaling.type"},
     keys::kExperts,
     keys::kExpertsUsed,
     KeyAlias{"moe_intermediate_size", "expert_feed_forward_length"},
@@ -298,7 +304,15 @@ constexpr auto kLfm2TensorAliases = Aliases(
     names::kFfnGate, names::kFfnUp, names::kFfnDown,
     TensorAlias{"model.layers.{layer}.feed_forward.gate.weight", names::kFfnGateInp.gguf},
     TensorAlias{"model.layers.{layer}.feed_forward.expert_bias", "blk.{layer}.exp_probs_b.bias"},
+    TensorAlias{"model.layers.{layer}.feed_forward.experts.{expert}.w1.weight",
+                names::kFfnGateExps.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.experts.{expert}.w3.weight",
+                names::kFfnUpExps.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.experts.{expert}.w2.weight",
+                names::kFfnDownExps.gguf},
     names::kFfnGateInp, names::kFfnGateExps, names::kFfnUpExps, names::kFfnDownExps);
+
+constexpr std::array<std::string_view, 2> kLfm2HfNulls{"rope_scaling", "rope_parameters"};
 
 constexpr std::array kLfm2Auxiliary = {
     AuxiliaryNamespace{"vocab_size", "tokenizer vocabulary size; table shape carries it"},
@@ -333,6 +347,7 @@ constexpr Mapping kLfm2Mapping{
     .auxiliary = kLfm2Auxiliary,
     .extended_components = true,
     .semantic = kHfSemantic,
+    .null_semantics = kLfm2HfNulls,
 };
 
 constexpr Mapping kLfm2MoeMapping = [] {

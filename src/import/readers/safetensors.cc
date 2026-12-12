@@ -51,8 +51,10 @@ using format::Encoding;
 constexpr std::string_view kConfigName = "config.json";
 constexpr std::string_view kParamsName = "params.json";
 constexpr std::string_view kHfQuantName = "hf_quant_config.json";
-// The weights' base names: a transformers model's, a diffusers component's,
-// and a Mistral consolidated checkpoint's.
+// The weights' base names: HF layouts (transformers/diffusers) and Mistral's
+// consolidated layout.
+constexpr std::array<std::string_view, 2> kHfWeightBases = {"model", "diffusion_pytorch_model"};
+constexpr std::array<std::string_view, 1> kConsolidatedWeightBases = {"consolidated"};
 constexpr std::array<std::string_view, 3> kWeightBases = {"model", "diffusion_pytorch_model",
                                                           "consolidated"};
 constexpr std::string_view kShardSuffix = ".safetensors";
@@ -751,25 +753,45 @@ std::expected<Weights, Error> OpenWeights(const std::filesystem::path& root, std
 
 // The weights a directory holds: under the default names of one base, or,
 // with none, under the one variant of one base it holds (as a library
-// loading it without a variant would, or could only, read). Weights under
-// both bases, or several variants and no default, are ambiguous.
-std::expected<Weights, Error> FindWeights(const std::filesystem::path& root) {
-  std::optional<Weights> found;
-  for (const std::string_view base : kWeightBases) {
-    auto w = OpenWeights(root, base, {});
-    if (!w) {
-      return std::unexpected(w.error());
+// loading it without a variant would, or could only, read). When config.json
+// was selected (`!used_params`), prefer HF weight bases over a sibling
+// Mistral `consolidated` layout; when params.json was selected (`used_params`),
+// prefer `consolidated` over HF bases. Weights under several bases within the
+// preferred layout, or several variants and no default, are ambiguous.
+std::expected<Weights, Error> FindWeights(const std::filesystem::path& root, bool used_params) {
+  const auto find_default = [&](std::span<const std::string_view> bases)
+      -> std::expected<std::optional<Weights>, Error> {
+    std::optional<Weights> found;
+    for (const std::string_view base : bases) {
+      auto w = OpenWeights(root, base, {});
+      if (!w) {
+        return std::unexpected(w.error());
+      }
+      if (!w->index && !w->single) {
+        continue;
+      }
+      if (found) {
+        return Fail(Rule::kShards, "weights under several base names");
+      }
+      found = std::move(*w);
     }
-    if (!w->index && !w->single) {
-      continue;
-    }
-    if (found) {
-      return Fail(Rule::kShards, "weights under several base names");
-    }
-    found = std::move(*w);
+    return found;
+  };
+  const std::span<const std::string_view> primary =
+      used_params ? std::span<const std::string_view>(kConsolidatedWeightBases)
+                  : std::span<const std::string_view>(kHfWeightBases);
+  const std::span<const std::string_view> fallback =
+      used_params ? std::span<const std::string_view>(kHfWeightBases)
+                  : std::span<const std::string_view>(kConsolidatedWeightBases);
+  if (auto found = find_default(primary); !found) {
+    return std::unexpected(found.error());
+  } else if (*found) {
+    return std::move(**found);
   }
-  if (found) {
-    return std::move(*found);
+  if (auto found = find_default(fallback); !found) {
+    return std::unexpected(found.error());
+  } else if (*found) {
+    return std::move(**found);
   }
   std::error_code error;
   std::filesystem::directory_iterator it(root, error);
@@ -792,6 +814,14 @@ std::expected<Weights, Error> FindWeights(const std::filesystem::path& root) {
     if (error) {
       return Fail(Rule::kIo, "cannot list a checkpoint's directory");
     }
+  }
+  const auto has_primary = std::ranges::any_of(variants, [&](const auto& item) {
+    return std::ranges::find(primary, item.first) != primary.end();
+  });
+  if (has_primary) {
+    std::erase_if(variants, [&](const auto& item) {
+      return std::ranges::find(primary, item.first) == primary.end();
+    });
   }
   if (variants.empty()) {
     return Fail(Rule::kFileType, "no model.safetensors and no shard index");
@@ -913,6 +943,7 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
     }
     return std::optional<std::string>(std::move(*text));
   };
+  bool used_params = false;
   auto config_text = document(kConfigName, kMaxConfigBytes);
   if (!config_text) {
     return std::unexpected(config_text.error());
@@ -922,6 +953,7 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
     if (!config_text) {
       return std::unexpected(config_text.error());
     }
+    used_params = config_text->has_value();
   }
   if (!config_text->has_value()) {
     return Fail(Rule::kConfig, "the checkpoint has no config.json");
@@ -1052,7 +1084,7 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
       }
     }
   }
-  auto weights = FindWeights(*root);
+  auto weights = FindWeights(*root, used_params);
   if (!weights) {
     return std::unexpected(weights.error());
   }

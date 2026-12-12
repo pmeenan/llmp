@@ -176,11 +176,12 @@ class VerifyWidthSelector {
                   std::size_t context_band) const noexcept;
 
   Selection Choose(std::span<const AcceptanceProfile* const> profiles,
-                   std::uint32_t max_past_positions, std::uint32_t max_allowed_width) const;
+                   std::uint32_t max_past_positions, std::uint32_t max_allowed_width,
+                   bool allow_plain = true) const;
 
   void ObserveStep(std::span<const AcceptanceProfile* const> profiles,
                    std::uint32_t max_past_positions, Selection chosen,
-                   bool ceiling_clipped = false);
+                   bool ceiling_clipped = false, bool allow_plain = true);
 
   void ObserveCost(std::uint32_t wave_width, std::size_t context_band, std::uint32_t width,
                    double duration_ms, bool steady = true) noexcept;
@@ -234,7 +235,7 @@ class VerifyWidthSelector {
                              std::uint32_t max_allowed_width) const noexcept;
   std::uint32_t BestBucket(std::span<const AcceptanceProfile* const> profiles,
                            std::uint32_t wave_width, std::size_t context_band,
-                           std::uint32_t cap) const noexcept;
+                           std::uint32_t cap, bool allow_plain = true) const noexcept;
 
   std::uint32_t max_depth_;
   bool autoregressive_ = false;

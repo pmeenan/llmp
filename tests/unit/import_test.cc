@@ -4352,18 +4352,93 @@ TEST_F(ImportSafetensorsFilesTest, RefusesDuplicateTensorNamesAcrossReadersAndNo
   }
 }
 
+TEST_F(ImportSafetensorsFilesTest, MistralDualHfAndConsolidatedLayoutPrefersHf) {
+  const auto model_dir = dir_ / "mistral_dual_layout";
+  Write(model_dir / "config.json", R"({
+    "model_type": "mistral",
+    "architectures": ["MistralForCausalLM"],
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "vocab_size": 16,
+    "max_position_embeddings": 128,
+    "rms_norm_eps": 1e-5
+  })");
+  Write(model_dir / "model-00001-of-00001.safetensors",
+        Shard({E("model.embed_tokens.weight", "F16", {16, 32})}));
+  Write(model_dir / "model.safetensors.index.json",
+        R"({"metadata":{}, "weight_map":{"model.embed_tokens.weight":"model-00001-of-00001.safetensors"}})");
+  // Sibling Mistral consolidated layout must not cause ambiguity when config.json + model* exist.
+  Write(model_dir / "params.json", R"({"dim": 32, "n_layers": 1, "n_heads": 4, "n_kv_heads": 2})");
+  Write(model_dir / "consolidated.safetensors",
+        Shard({E("tok_embeddings.weight", "F16", {16, 32})}));
+
+  auto cp = ReadSafetensors(model_dir);
+  ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+  EXPECT_EQ(cp->architecture, "mistral");
+  ASSERT_NE(cp->FindTensor("model.embed_tokens.weight"), nullptr);
+  EXPECT_EQ(cp->FindTensor("tok_embeddings.weight"), nullptr);
+  ASSERT_FALSE(cp->files.empty());
+  EXPECT_EQ(cp->files[0].name, "model-00001-of-00001.safetensors");
+}
+
 TEST_F(ImportSafetensorsFilesTest, Lfm2MoeModelTypeResolvesToLfm2MoeMapping) {
   const auto model_dir = dir_ / "lfm2_moe_hf";
   Write(model_dir / "config.json", R"({
     "model_type": "lfm2_moe",
     "architectures": ["Lfm2MoeForCausalLM"],
     "hidden_size": 64,
+    "intermediate_size": 128,
+    "moe_intermediate_size": 96,
     "num_hidden_layers": 2,
+    "num_dense_layers": 1,
     "num_attention_heads": 4,
     "num_key_value_heads": 2,
-    "vocab_size": 16
+    "num_experts": 2,
+    "num_experts_per_tok": 1,
+    "conv_L_cache": 3,
+    "norm_eps": 1e-5,
+    "max_position_embeddings": 128,
+    "vocab_size": 16,
+    "layer_types": ["conv", "full_attention"],
+    "rope_parameters": {
+      "rope_type": "default",
+      "rope_theta": 1000000.0
+    }
   })");
-  Write(model_dir / "model.safetensors", Shard({E("model.embed_tokens.weight", "F16", {16, 64})}));
+  std::vector<Entry> entries{
+      E("model.embed_tokens.weight", "F16", {16, 64}),
+      E("model.embedding_norm.weight", "F16", {64}),
+      // Layer 0: shortconv + leading dense FFN
+      E("model.layers.0.operator_norm.weight", "F16", {64}),
+      E("model.layers.0.conv.in_proj.weight", "F16", {192, 64}),
+      E("model.layers.0.conv.conv.weight", "F16", {64, 3}),
+      E("model.layers.0.conv.out_proj.weight", "F16", {64, 64}),
+      E("model.layers.0.ffn_norm.weight", "F16", {64}),
+      E("model.layers.0.feed_forward.w1.weight", "F16", {128, 64}),
+      E("model.layers.0.feed_forward.w3.weight", "F16", {128, 64}),
+      E("model.layers.0.feed_forward.w2.weight", "F16", {64, 128}),
+      // Layer 1: full attention + MoE FFN with w1/w2/w3 routed experts
+      E("model.layers.1.operator_norm.weight", "F16", {64}),
+      E("model.layers.1.self_attn.q_proj.weight", "F16", {64, 64}),
+      E("model.layers.1.self_attn.k_proj.weight", "F16", {32, 64}),
+      E("model.layers.1.self_attn.v_proj.weight", "F16", {32, 64}),
+      E("model.layers.1.self_attn.o_proj.weight", "F16", {64, 64}),
+      E("model.layers.1.self_attn.q_layernorm.weight", "F16", {16}),
+      E("model.layers.1.self_attn.k_layernorm.weight", "F16", {16}),
+      E("model.layers.1.ffn_norm.weight", "F16", {64}),
+      E("model.layers.1.feed_forward.gate.weight", "F16", {2, 64}),
+      E("model.layers.1.feed_forward.expert_bias", "F32", {2}),
+      E("model.layers.1.feed_forward.experts.0.w1.weight", "F16", {96, 64}),
+      E("model.layers.1.feed_forward.experts.0.w3.weight", "F16", {96, 64}),
+      E("model.layers.1.feed_forward.experts.0.w2.weight", "F16", {64, 96}),
+      E("model.layers.1.feed_forward.experts.1.w1.weight", "F16", {96, 64}),
+      E("model.layers.1.feed_forward.experts.1.w3.weight", "F16", {96, 64}),
+      E("model.layers.1.feed_forward.experts.1.w2.weight", "F16", {64, 96}),
+  };
+  Write(model_dir / "model.safetensors", Shard(entries));
   auto cp = ReadSafetensors(model_dir);
   ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
   EXPECT_EQ(cp->architecture, "lfm2_moe");
@@ -4371,6 +4446,14 @@ TEST_F(ImportSafetensorsFilesTest, Lfm2MoeModelTypeResolvesToLfm2MoeMapping) {
   const auto* mapping = spec::FindMapping(cp->architecture, cp->container);
   ASSERT_NE(mapping, nullptr);
   EXPECT_EQ(mapping->architecture, "lfm2moe");
+
+  const auto pre = Normalize(std::move(*cp), {4ULL << 30U, 1ULL << 48U});
+  ASSERT_TRUE(pre.has_value()) << pre.error().ToString();
+  EXPECT_EQ(pre->canonical().architecture, "lfm2moe");
+  ASSERT_EQ(pre->spec().stages.size(), 1U);
+  ASSERT_EQ(pre->spec().stages[0].layers.size(), 2U);
+  const auto valid = components::ValidateSpec(pre->spec(), pre->canonical().tensors);
+  EXPECT_TRUE(valid.has_value()) << valid.error();
 }
 
 TEST_F(ImportSafetensorsFilesTest, AnchoredRegexGroupSuffixArrayFlatteningAndKokoroVoiceNaming) {

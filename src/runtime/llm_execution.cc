@@ -294,6 +294,9 @@ Status Llm::Setup() {
   if (!plain) return Error(std::format("model {}: {}", name_, plain.error()));
   plain_.emplace(std::move(*plain));
   if (speculate) {
+    if (settings_.wave_form.value == config::WaveForm::kSpeculative) {
+      for (auto& d : parts->mode.drafters) d.adaptive_verify_allow_plain = false;
+    }
     auto speculative =
         en::DecodingOrchestrator::Make(*runner_, comp, std::move(parts->mode), Policy());
     if (!speculative) return Error(std::format("model {}: {}", name_, speculative.error()));

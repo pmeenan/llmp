@@ -138,6 +138,9 @@ struct DrafterSpec {
   // block/depth and trims the verified target prefix to the bucket maximizing
   // ExpectedTokens(w) / VerifyCost(w, C, context_band).
   bool adaptive_verify = false;
+  // When false (e.g. wave_form = "speculative"), VerifyWidthSelector never
+  // falls back to width == 0 or runs plain-decode calibration probes.
+  bool adaptive_verify_allow_plain = true;
   double depth_cost = 1.16;
   // Alternatives: its unit's cost relative to the others' (the choice
   // weighs the tokens it commits by it).

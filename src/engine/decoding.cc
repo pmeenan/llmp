@@ -633,7 +633,8 @@ bool DecodingOrchestrator::HistoryPrefersPlain(std::span<const DecodeWork> work)
 }
 
 bool DecodingOrchestrator::VerifyWidthPrefersPlain(std::span<const DecodeWork> work) const {
-  if (mode_.drafters.size() != 1U || !mode_.drafters[0].adaptive_verify || work.empty()) {
+  if (mode_.drafters.size() != 1U || !mode_.drafters[0].adaptive_verify ||
+      !mode_.drafters[0].adaptive_verify_allow_plain || work.empty()) {
     return false;
   }
   const DrafterSpec& spec = mode_.drafters[0];
@@ -687,7 +688,8 @@ bool DecodingOrchestrator::VerifyWidthPrefersPlain(std::span<const DecodeWork> w
                                   : 4U;
     max_allowed = std::min(max_allowed, cap);
   }
-  const auto sel = verify_width_.Choose(profiles, max_past, max_allowed);
+  const auto sel =
+      verify_width_.Choose(profiles, max_past, max_allowed, spec.adaptive_verify_allow_plain);
   return sel.width == 0U;
 }
 
@@ -1765,7 +1767,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         max_allowed = std::min(max_allowed, cap);
       }
       verify_width_sel =
-          verify_width_.Choose(verify_width_profiles, verify_width_max_past, max_allowed);
+          verify_width_.Choose(verify_width_profiles, verify_width_max_past, max_allowed,
+                               mode_.drafters[0].adaptive_verify_allow_plain);
       for (const std::size_t i : verify_width_units) {
         units[i].verify_width_managed = true;
       }
@@ -2814,8 +2817,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   // proposals (no history fallback fired), run Stage 0 in Phase::kDecode with
   // advance = true rather than Phase::kVerify + Phase::kCommit.
   const bool plain_decode_wave =
-      verify_width_sel.has_value() && verify_width_sel->width == 0U && !mode_.row_invariant &&
-      !verify_runner && !pending.empty() &&
+      verify_width_sel.has_value() && verify_width_sel->width == 0U &&
+      mode_.drafters[0].adaptive_verify_allow_plain && !mode_.row_invariant && !verify_runner &&
+      !pending.empty() &&
       std::ranges::all_of(pending, [](const PendingWork& p) { return p.rows == 1U; });
   if (plain_decode_wave) {
     for (PendingWork& p : pending) {
@@ -3012,7 +3016,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     if (verified_units > 0) {
       const bool ceiling_clipped = (clipped_units * 2U) >= verified_units;
       verify_width_.ObserveStep(verify_width_profiles, verify_width_max_past, *verify_width_sel,
-                                ceiling_clipped);
+                                ceiling_clipped, mode_.drafters[0].adaptive_verify_allow_plain);
     }
   }
 
