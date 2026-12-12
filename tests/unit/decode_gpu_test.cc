@@ -5002,7 +5002,13 @@ TEST_F(DecodeGpuTest, OneBitCapabilitiesExcludeUnimplementedMmaAndExpansion) {
     q.operands = operands;
     q.features = 0;
     candidates = execution::Candidates(registry, q);
-    EXPECT_EQ(candidates.size(), decode::DecoderHasMma(id) ? 0U : 1U);
+    const std::size_t want_grouped =
+        decode::DecoderHasMma(id) ? 0U : (decode::GroupedVectorRows(id, 2048) != 0U ? 2U : 1U);
+    EXPECT_EQ(candidates.size(), want_grouped);
+    for (const auto i : candidates) {
+      EXPECT_EQ(registry.at(i).capability->expansion, execution::Expansion::kNone);
+      EXPECT_EQ(decode::Bind(registry.at(i))->tmpl, decode::Template::kGrouped);
+    }
   }
 }
 

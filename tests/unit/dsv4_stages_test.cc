@@ -1480,12 +1480,15 @@ TEST_F(Dsv4StagesTest, ExtendedGluPairAndPrequantMatchSeparateProducts) {
     Poison(gate);
     Poison(glu);
     Launched(kg::MulMatIdQPairGlu(launch(), up, gate, glu), "fused pair glu");
-    // On GB10, the 8 INT8 MMA types (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0,
-    // IQ4_NL, IQ4_XS) run a single-launch fused gate+up+SwiGLU(+Q8_1_MMQ)
-    // kernel that deliberately skips writing the dead intermediate `gate`
-    // buffer and uses INT8 MMA K-reduction order. Other types run the
-    // two-launch GGML MMQ path (gate written first, then fused up+SwiGLU).
+    // On GB10, the 12 INT8 MMA types (Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K,
+    // Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS) run a single-launch fused
+    // gate+up+SwiGLU(+Q8_1_MMQ) kernel that deliberately skips writing the dead
+    // intermediate `gate` buffer and uses INT8 MMA K-reduction order. Other
+    // types run the two-launch GGML MMQ path (gate written first, then fused
+    // up+SwiGLU).
     const bool single_launch_int8_mma =
+        tc.up_type == GGML_TYPE_Q4_0 || tc.up_type == GGML_TYPE_Q4_1 ||
+        tc.up_type == GGML_TYPE_Q5_0 || tc.up_type == GGML_TYPE_Q5_1 ||
         tc.up_type == GGML_TYPE_Q2_K || tc.up_type == GGML_TYPE_Q3_K ||
         tc.up_type == GGML_TYPE_Q4_K || tc.up_type == GGML_TYPE_Q5_K ||
         tc.up_type == GGML_TYPE_Q6_K || tc.up_type == GGML_TYPE_Q8_0 ||
