@@ -842,10 +842,204 @@ TEST(ResponsesServer, ServesJsonSseAndStatelessErrorsOverHttp) {
   EXPECT_THAT(err_resp, HasSubstr("HTTP/1.1 400 Bad Request"));
   EXPECT_THAT(err_resp, HasSubstr(R"("param":"store")"));
 
+  // 4. Codex 0.177.1 payload with client_metadata, namespace tools, and web_search -> 200 OK
+  const std::string codex_resp = post(R"({
+    "model": "alpha",
+    "input": "hi",
+    "store": false,
+    "client_metadata": {"x-codex-turn-metadata": "t1"},
+    "include": ["reasoning.encrypted_content"],
+    "prompt_cache_key": "cache-1",
+    "parallel_tool_calls": true,
+    "tool_choice": "auto",
+    "tools": [
+      {"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}},
+      {
+        "type": "namespace",
+        "name": "mcp_fs",
+        "tools": [
+          {"type": "function", "name": "read_file", "description": "Read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"], "additionalProperties": false}, "strict": true}
+        ]
+      },
+      {"type": "web_search", "external_web_access": true}
+    ]
+  })");
+  EXPECT_THAT(codex_resp, HasSubstr("HTTP/1.1 200 OK"));
+
   const std::uint64_t one = 1;
   EXPECT_EQ(::write(wake_fd, &one, sizeof(one)), static_cast<ssize_t>(sizeof(one)));
   runner.join();
   ::close(wake_fd);
+}
+
+TEST(ResponsesApi, CodexPayloadNamespaceToolsWebSearchAndMetadata) {
+  const std::string body = R"({
+    "model": "alpha",
+    "client_metadata": {"x-codex-turn-metadata": "{\"turn_id\":\"1\"}"},
+    "include": ["reasoning.encrypted_content"],
+    "prompt_cache_key": "codex-session-42",
+    "parallel_tool_calls": true,
+    "reasoning": {"effort": "high", "summary": "auto"},
+    "store": false,
+    "stream": true,
+    "tool_choice": "auto",
+    "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+    "tools": [
+      {
+        "type": "function",
+        "name": "exec_command",
+        "description": "Run a shell command",
+        "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+      },
+      {
+        "type": "namespace",
+        "name": "workspace",
+        "description": "Workspace helpers",
+        "tools": [
+          {
+            "type": "function",
+            "name": "read_file",
+            "description": "Read a file",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "properties": {"path": {"type": "string"}},
+              "required": ["path"],
+              "additionalProperties": false
+            }
+          },
+          {
+            "type": "function",
+            "name": "list_dir",
+            "description": "List directory",
+            "parameters": {"type": "object", "properties": {}}
+          }
+        ]
+      },
+      {"type": "web_search", "external_web_access": true}
+    ]
+  })";
+
+  auto req = api::ParseResponsesRequest(body);
+  ASSERT_TRUE(req.has_value()) << req.error().message;
+  ASSERT_NE(req->tools, nullptr);
+  EXPECT_EQ(req->tools->request.size(), 3U);
+  const auto names = req->tools->request.ExposedNames();
+  ASSERT_EQ(names.size(), 3U);
+  EXPECT_EQ(names[0], "exec_command");
+  EXPECT_EQ(names[1], "read_file");
+  EXPECT_EQ(names[2], "list_dir");
+  EXPECT_TRUE(req->tools->request.TemplateTools()[1].find("function")->find("strict")->boolean());
+  // web_search is recorded in ignored; client_metadata, include, prompt_cache_key are known.
+  ASSERT_EQ(req->ignored.size(), 1U);
+  EXPECT_EQ(req->ignored[0], "tools.web_search");
+
+  // web_search alone degrades cleanly to no declared tools (choice becomes kNone).
+  auto web_only = api::ParseResponsesRequest(R"({
+    "model": "alpha",
+    "input": "hi",
+    "tools": [{"type": "web_search"}],
+    "tool_choice": "auto"
+  })");
+  ASSERT_TRUE(web_only.has_value()) << web_only.error().message;
+  ASSERT_NE(web_only->tools, nullptr);
+  EXPECT_EQ(web_only->tools->request.size(), 0U);
+  EXPECT_EQ(web_only->tools->request.choice().kind, chat::ToolChoiceKind::kNone);
+  ASSERT_EQ(web_only->ignored.size(), 1U);
+  EXPECT_EQ(web_only->ignored[0], "tools.web_search");
+
+  // Unknown tool type still fails with 400.
+  auto bad_type = api::ParseResponsesRequest(R"({
+    "model": "alpha",
+    "input": "hi",
+    "tools": [{"type": "code_interpreter"}]
+  })");
+  ASSERT_FALSE(bad_type.has_value());
+  EXPECT_EQ(bad_type.error().status, 400);
+  EXPECT_EQ(bad_type.error().code, "unsupported_tool_type");
+
+  // Unknown nested tool type inside namespace fails with 400.
+  auto bad_ns_sub = api::ParseResponsesRequest(R"({
+    "model": "alpha",
+    "input": "hi",
+    "tools": [{"type": "namespace", "name": "ns", "tools": [{"type": "web_search"}]}]
+  })");
+  ASSERT_FALSE(bad_ns_sub.has_value());
+  EXPECT_EQ(bad_ns_sub.error().status, 400);
+  EXPECT_EQ(bad_ns_sub.error().code, "unsupported_tool_type");
+
+  // Duplicate tool name across top-level and namespace fails with 400.
+  auto dup_ns = api::ParseResponsesRequest(R"({
+    "model": "alpha",
+    "input": "hi",
+    "tools": [
+      {"type": "function", "name": "dup", "parameters": {"type": "object"}},
+      {"type": "namespace", "name": "ns", "tools": [
+        {"type": "function", "name": "dup", "parameters": {"type": "object"}}
+      ]}
+    ]
+  })");
+  ASSERT_FALSE(dup_ns.has_value());
+  EXPECT_EQ(dup_ns.error().status, 400);
+
+  // Malformed client_metadata fails with 400.
+  auto bad_meta = api::ParseResponsesRequest(R"({
+    "model": "alpha",
+    "input": "hi",
+    "client_metadata": "not-an-object"
+  })");
+  ASSERT_FALSE(bad_meta.has_value());
+  EXPECT_EQ(bad_meta.error().status, 400);
+  EXPECT_EQ(bad_meta.error().param, "client_metadata");
+
+  // Empty namespace.tools degrades to no tools (kNone); missing tools 400s.
+  auto empty_ns = api::ParseResponsesRequest(R"({
+    "model": "alpha",
+    "input": "hi",
+    "tools": [{"type": "namespace", "name": "empty", "tools": []}],
+    "tool_choice": "auto"
+  })");
+  ASSERT_TRUE(empty_ns.has_value()) << empty_ns.error().message;
+  ASSERT_NE(empty_ns->tools, nullptr);
+  EXPECT_EQ(empty_ns->tools->request.size(), 0U);
+  EXPECT_EQ(empty_ns->tools->request.choice().kind, chat::ToolChoiceKind::kNone);
+
+  auto missing_ns_tools = api::ParseResponsesRequest(R"({
+    "model": "alpha",
+    "input": "hi",
+    "tools": [{"type": "namespace", "name": "broken"}]
+  })");
+  ASSERT_FALSE(missing_ns_tools.has_value());
+  EXPECT_EQ(missing_ns_tools.error().status, 400);
+
+  // web_search alone with tool_choice="required" still refuses with 400.
+  auto web_required = api::ParseResponsesRequest(R"({
+    "model": "alpha",
+    "input": "hi",
+    "tools": [{"type": "web_search"}],
+    "tool_choice": "required"
+  })");
+  ASSERT_FALSE(web_required.has_value());
+  EXPECT_EQ(web_required.error().status, 400);
+
+  // Namespace followed by a top-level function stays within RequestMemory budget.
+  RequestMemory tight_mem(std::uint64_t{1} << 20U);
+  auto ns_then_fn = api::ParseResponsesRequest(
+      R"({
+        "model": "alpha",
+        "input": "hi",
+        "tools": [
+          {"type": "namespace", "name": "ns", "tools": [
+            {"type": "function", "name": "a", "parameters": {"type": "object"}},
+            {"type": "function", "name": "b", "parameters": {"type": "object"}}
+          ]},
+          {"type": "function", "name": "c", "parameters": {"type": "object"}}
+        ]
+      })",
+      &tight_mem);
+  ASSERT_TRUE(ns_then_fn.has_value()) << ns_then_fn.error().message;
+  ASSERT_NE(ns_then_fn->tools, nullptr);
+  EXPECT_EQ(ns_then_fn->tools->request.size(), 3U);
 }
 
 }  // namespace

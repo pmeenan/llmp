@@ -3464,6 +3464,28 @@ TEST_F(LlmTools, MidConversationSystemPolicyRewriteAndRefuse) {
   ASSERT_TRUE(ok.has_value()) << ok.error().message;
 }
 
+TEST_F(LlmTools, UnsupportedReasoningEffortDegradesGracefullyInPrepareChat) {
+  QwenChat();
+  rt::RequestMemory memory(std::uint64_t{32} << 20U);
+  ToolExchange exchange;
+  exchange.serial = true;
+
+  // Claude Code 2.1.341 sends thinking.adaptive + output_config.effort="high" even
+  // when targeting a model whose chat template has no reasoning_effort variable.
+  auto msg_req = rt::api::ParseMessagesRequest(
+      R"({
+        "model": "m",
+        "max_tokens": 64,
+        "thinking": {"type": "adaptive", "display": "omitted"},
+        "output_config": {"effort": "high"},
+        "messages": [{"role": "user", "content": "hi"}]
+      })",
+      &memory);
+  ASSERT_TRUE(msg_req.has_value()) << msg_req.error().message;
+  auto prepared = rt::service_detail::PrepareChat(*llm_, *msg_req, exchange, memory);
+  ASSERT_TRUE(prepared.has_value()) << prepared.error().message;
+}
+
 TEST_F(LlmTools, AcceptedCallPauseOwnsUnreadTokenBatchAcrossBothContinuationAdapters) {
   auto sampling = Constraint();
   const std::array<llmp::chat::ToolDefinition, 1> definitions{

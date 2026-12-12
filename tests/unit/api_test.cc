@@ -1680,6 +1680,40 @@ TEST(MessagesRequest, HandlesClaudeCodeDefaultFields) {
     ]
   })";
   EXPECT_TRUE(api::ParseMessagesRequest(cc_ok).has_value());
+
+  // 8. Claude Code 2.1.341: thinking.display="omitted" is recognized (not ignored)
+  //    alongside output_config.effort="high", while invalid effort still 400s.
+  const std::string cc_21 = R"({
+    "model": "m",
+    "max_tokens": 64,
+    "thinking": {"type": "adaptive", "display": "omitted"},
+    "output_config": {"effort": "high"},
+    "messages": [{"role": "user", "content": "hi"}]
+  })";
+  auto req_cc21 = api::ParseMessagesRequest(cc_21);
+  ASSERT_TRUE(req_cc21.has_value()) << req_cc21.error().message;
+  EXPECT_EQ(req_cc21->enable_thinking, std::optional<bool>(true));
+  EXPECT_EQ(req_cc21->reasoning_effort, std::optional<std::string>("high"));
+  EXPECT_TRUE(req_cc21->ignored.empty());
+
+  auto bad_display = api::ParseMessagesRequest(R"({
+    "model": "m",
+    "max_tokens": 64,
+    "thinking": {"type": "adaptive", "display": 123},
+    "messages": [{"role": "user", "content": "hi"}]
+  })");
+  ASSERT_FALSE(bad_display.has_value());
+  EXPECT_EQ(bad_display.error().status, 400);
+
+  auto bad_effort = api::ParseMessagesRequest(R"({
+    "model": "m",
+    "max_tokens": 64,
+    "output_config": {"effort": "bogus"},
+    "messages": [{"role": "user", "content": "hi"}]
+  })");
+  ASSERT_FALSE(bad_effort.has_value());
+  EXPECT_EQ(bad_effort.error().status, 400);
+  EXPECT_THAT(bad_effort.error().message, HasSubstr("output_config.effort"));
 }
 
 TEST(MessagesRequest, EnforcesRoleSequenceAndLastMessage) {

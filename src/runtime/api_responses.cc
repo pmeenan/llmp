@@ -172,26 +172,8 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseResponsesTools(
     if (!tools->is_array()) {
       return Bad("tools must be an array", "tools");
     }
-    const std::uint64_t vec_bytes = tools->size() * sizeof(chat::ToolDefinition);
-    if (memory != nullptr && !charge.Add(*memory, vec_bytes)) {
-      return std::unexpected(MemoryRefusal(*memory, vec_bytes, "responses tool definitions"));
-    }
-    definitions.reserve(tools->size());
-    for (std::size_t i = 0; i < tools->size(); ++i) {
-      const json::Value item = tools->at(i);
-      const std::string where = std::format("tools[{}]", i);
-      if (!item.is_object()) {
-        return Bad(where + " must be an object", "tools");
-      }
-      auto type = item.find("type");
-      if (!type || !type->is_string()) {
-        return Bad(where + ".type must be a string", "tools");
-      }
-      if (type->string() != "function") {
-        return Bad(std::format("{}.type '{}' is not supported; only function tools are supported",
-                               where, type->string()),
-                   "tools", "unsupported_tool_type");
-      }
+    const auto parse_function_tool = [&](const json::Value& item,
+                                         const std::string& where) -> std::expected<void, Error> {
       // Responses API uses flat function fields; also accept nested `function` if provided.
       json::Value fn = item;
       if (auto nested = item.find("function"); nested && nested->is_object()) {
@@ -250,11 +232,100 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseResponsesTools(
         def.function_json += ",\"strict\":true";
       }
       def.function_json += '}';
-      if (memory != nullptr && !charge.Add(*memory, def.function_json.capacity())) {
-        return std::unexpected(
-            MemoryRefusal(*memory, def.function_json.capacity(), "responses tool definitions"));
+      const std::uint64_t def_bytes = def.name.capacity() + def.description.capacity() +
+                                      def.parameters_json.capacity() + def.function_json.capacity();
+      if (memory != nullptr && !charge.Add(*memory, def_bytes)) {
+        return std::unexpected(MemoryRefusal(*memory, def_bytes, "responses tool definitions"));
       }
       definitions.push_back(std::move(def));
+      return {};
+    };
+
+    std::size_t total_defs = 0;
+    for (std::size_t i = 0; i < tools->size(); ++i) {
+      const json::Value item = tools->at(i);
+      if (!item.is_object()) continue;
+      auto type = item.find("type");
+      if (!type || !type->is_string()) continue;
+      const std::string_view ttype = type->string();
+      if (ttype == "function") {
+        ++total_defs;
+      } else if (ttype == "namespace") {
+        if (auto ns_tools = item.find("tools"); ns_tools && ns_tools->is_array()) {
+          total_defs += ns_tools->size();
+        }
+      }
+    }
+    const std::uint64_t vec_bytes = total_defs * sizeof(chat::ToolDefinition);
+    if (memory != nullptr && !charge.Add(*memory, vec_bytes)) {
+      return std::unexpected(MemoryRefusal(*memory, vec_bytes, "responses tool definitions"));
+    }
+    definitions.reserve(total_defs);
+    for (std::size_t i = 0; i < tools->size(); ++i) {
+      const json::Value item = tools->at(i);
+      const std::string where = std::format("tools[{}]", i);
+      if (!item.is_object()) {
+        return Bad(where + " must be an object", "tools");
+      }
+      auto type = item.find("type");
+      if (!type || !type->is_string()) {
+        return Bad(where + ".type must be a string", "tools");
+      }
+      const std::string_view ttype = type->string();
+      if (ttype == "function") {
+        if (auto ok = parse_function_tool(item, where); !ok) {
+          return std::unexpected(std::move(ok.error()));
+        }
+      } else if (ttype == "namespace") {
+        auto ns_name = item.find("name");
+        if (!ns_name || !ns_name->is_string() || ns_name->string().empty()) {
+          return Bad(where + ".name must be a nonempty string", "tools");
+        }
+        if (auto ns_desc = item.find("description"); ns_desc && !ns_desc->is_null()) {
+          if (!ns_desc->is_string()) {
+            return Bad(where + ".description must be a string", "tools");
+          }
+        }
+        auto ns_tools = item.find("tools");
+        if (!ns_tools || !ns_tools->is_array()) {
+          return Bad(where + ".tools must be an array", "tools");
+        }
+        for (std::size_t k = 0; k < item.size(); ++k) {
+          const std::string_view nkey = item.key(k);
+          if (nkey != "type" && nkey != "name" && nkey != "description" && nkey != "tools") {
+            ignored.Add("tools[].", nkey);
+          }
+        }
+        for (std::size_t j = 0; j < ns_tools->size(); ++j) {
+          const json::Value sub = ns_tools->at(j);
+          const std::string sub_where = std::format("{}.tools[{}]", where, j);
+          if (!sub.is_object()) {
+            return Bad(sub_where + " must be an object", "tools");
+          }
+          auto sub_type = sub.find("type");
+          if (!sub_type || !sub_type->is_string()) {
+            return Bad(sub_where + ".type must be a string", "tools");
+          }
+          if (sub_type->string() != "function") {
+            return Bad(std::format("{}.type '{}' is not supported inside namespace; only function "
+                                   "tools are supported",
+                                   sub_where, sub_type->string()),
+                       "tools", "unsupported_tool_type");
+          }
+          if (auto ok = parse_function_tool(sub, sub_where); !ok) {
+            return std::unexpected(std::move(ok.error()));
+          }
+        }
+      } else if (ttype == "web_search") {
+        // Server-side built-in search tool (e.g. Codex includes it by default); degrade
+        // gracefully by recording it in ignored rather than failing the whole request.
+        ignored.Add("tools.", "web_search");
+      } else {
+        return Bad(std::format("{}.type '{}' is not supported; only function and namespace tools "
+                               "are supported",
+                               where, ttype),
+                   "tools", "unsupported_tool_type");
+      }
     }
   }
 
@@ -732,9 +803,9 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
         if (!v.is_bool()) return Bad("stream must be a boolean", "stream");
         request.stream = v.boolean();
       }
-    } else if (key == "metadata") {
+    } else if (key == "metadata" || key == "client_metadata") {
       if (!v.is_null() && !v.is_object()) {
-        return Bad("metadata must be an object", "metadata");
+        return Bad(std::format("{} must be an object", key), name);
       }
     } else if (key == "user" || key == "safety_identifier" || key == "prompt_cache_key" ||
                key == "service_tier") {

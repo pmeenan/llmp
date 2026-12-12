@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -141,11 +142,31 @@ struct TemplateProbeCache {
   std::mutex mu;
   std::unordered_map<std::string, bool> rewrite_later_system;
   std::unordered_map<std::string, bool> effort_supported;
+  std::unordered_set<std::string> warned_effort;
 };
 
 TemplateProbeCache& ProbeCache() {
   static TemplateProbeCache cache;
   return cache;
+}
+
+void WarnUnsupportedEffortOnce(const Llm& model, std::string_view effort) {
+  auto& cache = ProbeCache();
+  const std::string key =
+      std::format("{:p}:{}:{}", static_cast<const void*>(&model.tokenizer()), model.name(), effort);
+  {
+    const std::scoped_lock lock(cache.mu);
+    if (!cache.warned_effort.insert(key).second) {
+      return;
+    }
+    if (cache.warned_effort.size() > 256) {
+      cache.warned_effort.clear();
+      cache.warned_effort.insert(key);
+    }
+  }
+  Say(stderr, std::format("{}: reasoning effort '{}' is not supported by this model's template "
+                          "(ignored; logged once)",
+                          model.name(), effort));
 }
 
 bool SupportsReasoningEffortCached(const Llm& model, std::string_view effort) {
@@ -379,11 +400,14 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
   conversation.max_render_bytes = static_cast<std::size_t>(render.output);
   conversation.max_live_bytes = static_cast<std::size_t>(render.live);
   if (request.reasoning_effort) {
-    conversation.reasoning_effort = *request.reasoning_effort;
-    if (!SupportsReasoningEffortCached(model, *request.reasoning_effort)) {
-      return std::unexpected(
-          Failure(400, "output_config.effort is not supported by this model's template",
-                  "unsupported_parameter", "output_config"));
+    if (SupportsReasoningEffortCached(model, *request.reasoning_effort)) {
+      conversation.reasoning_effort = *request.reasoning_effort;
+    } else {
+      // Unmodified clients (e.g. Claude Code, Codex) routinely send an effort
+      // hint even when targeting models whose template has no reasoning_effort
+      // knob. Invalid effort values are still rejected with 400 at parse time;
+      // degrade gracefully here by ignoring the unsupported hint and warning once.
+      WarnUnsupportedEffortOnce(model, *request.reasoning_effort);
     }
   } else if (request.thinking_budget_tokens) {
     const std::string_view derived = [&]() -> std::string_view {

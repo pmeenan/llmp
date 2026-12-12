@@ -815,9 +815,14 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
       } else {
         return Bad(std::format("unsupported thinking.type '{}'", ttype), "thinking");
       }
+      if (auto display = v.find("display"); display && !display->is_null()) {
+        if (!display->is_string()) {
+          return Bad("thinking.display must be a string", "thinking");
+        }
+      }
       for (std::size_t j = 0; j < v.size(); ++j) {
         const std::string_view tkey = v.key(j);
-        if (tkey != "type" && tkey != "budget_tokens") {
+        if (tkey != "type" && tkey != "budget_tokens" && tkey != "display") {
           ignored.Add("thinking.", tkey);
         }
       }
