@@ -164,6 +164,10 @@ enum class Kind : std::uint8_t {
   kTlsLocalCa,          // [tls] local_ca
   kTlsExpiryWarningDays,  // [tls] expiry_warning_days
   kTlsCertificate,      // [[tls.certificate]]
+  kManagementBind,      // [management] bind
+  kManagementPort,      // [management] port
+  kManagementAllowedHosts,  // [management] allowed_hosts
+  kHubEndpoint,         // [hub] endpoint
 };
 
 // [memory]'s integer settings and their ranges. Times have no cap of
@@ -313,6 +317,14 @@ const std::vector<KeySpec>& Schema() {
        .kind = Kind::kTlsExpiryWarningDays,
        .member = false},
       {.path = {"tls", "certificate"}, .kind = Kind::kTlsCertificate, .member = false},
+      {.path = {"management", "bind"}, .kind = Kind::kManagementBind, .member = false},
+      {.path = {"management", "port"}, .kind = Kind::kManagementPort, .member = false},
+      {.path = {"management", "auth_token_file"}, .kind = Kind::kAbsolutePath, .member = false},
+      {.path = {"management", "allowed_hosts"},
+       .kind = Kind::kManagementAllowedHosts,
+       .member = false},
+      {.path = {"hub", "token_file"}, .kind = Kind::kAbsolutePath, .member = false},
+      {.path = {"hub", "endpoint"}, .kind = Kind::kHubEndpoint, .member = false},
   };
   return schema;
 }
@@ -597,6 +609,14 @@ class Validator {
         return "an integer of days";
       case Kind::kTlsCertificate:
         return "an array of certificate tables";
+      case Kind::kManagementBind:
+        return "a bind entry or an array of them";
+      case Kind::kManagementPort:
+        return "an integer port";
+      case Kind::kManagementAllowedHosts:
+        return "an array of host name strings";
+      case Kind::kHubEndpoint:
+        return "an http:// or https:// URL";
     }
     return "";
   }
@@ -943,6 +963,72 @@ class Validator {
       case Kind::kTlsCertificate:
         TlsCertificates(leaf);
         break;
+      case Kind::kManagementBind:
+        ManagementBind(leaf);
+        break;
+      case Kind::kManagementPort: {
+        const auto* value = node.as_integer();
+        if (value == nullptr) {
+          out_.At(leaf, std::format("{} must be an integer, not {}", key, TypeName(node)));
+        } else if (value->get() < 1 || value->get() > 65535) {
+          out_.At(leaf, std::format("{} must be from 1 to 65535, not {}", key, value->get()));
+        } else {
+          management_port_ = static_cast<std::uint16_t>(value->get());
+        }
+        break;
+      }
+      case Kind::kManagementAllowedHosts: {
+        const auto* array = node.as_array();
+        if (array == nullptr) {
+          out_.At(leaf, std::format("{} must be an array of strings, not {}", key, TypeName(node)));
+          break;
+        }
+        if (array->size() > kMaxCorsOrigins) {
+          out_.At(leaf, std::format("{} must hold at most {} hosts, not {}", key, kMaxCorsOrigins,
+                                    array->size()));
+          break;
+        }
+        std::vector<std::string> hosts;
+        hosts.reserve(array->size());
+        bool ok = true;
+        for (std::size_t i = 0; i < array->size(); ++i) {
+          const auto* text = (*array)[i].as_string();
+          if (text == nullptr) {
+            out_.At(leaf, std::format("{}[{}] must be a string, not {}", key, i,
+                                      TypeName((*array)[i])));
+            ok = false;
+            continue;
+          }
+          const std::string& s = text->get();
+          if (s.empty() || s.size() > kMaxCorsOriginBytes || base::Printable(s) != s ||
+              s.find(' ') != std::string::npos || s.find('/') != std::string::npos) {
+            out_.At(leaf, std::format("{}[{}] must be a valid host name", key, i));
+            ok = false;
+            continue;
+          }
+          hosts.push_back(s);
+        }
+        if (ok) {
+          management_allowed_hosts_ = std::move(hosts);
+        }
+        break;
+      }
+      case Kind::kHubEndpoint: {
+        const auto* text = node.as_string();
+        if (text == nullptr) {
+          out_.At(leaf, std::format("{} must be a string, not {}", key, TypeName(node)));
+          break;
+        }
+        const std::string& s = text->get();
+        const bool valid_scheme = s.starts_with("https://") || s.starts_with("http://");
+        if (!valid_scheme || s.size() > 512 || base::Printable(s) != s ||
+            s.find(' ') != std::string::npos) {
+          out_.At(leaf, std::format("{} must be a valid http:// or https:// URL", key));
+          break;
+        }
+        hub_endpoint_ = s;
+        break;
+      }
     }
   }
 
@@ -1089,6 +1175,48 @@ class Validator {
       entries.push_back(std::move(entry));
     }
     tls_certificates_ = std::move(entries);
+  }
+
+  // [management] bind: one entry, or an array of 1 to kMaxBindEntries.
+  void ManagementBind(const Entry& leaf) {
+    const std::string key = KeyText(leaf.path);
+    const toml::node& node = *leaf.node;
+    std::vector<BindEntry> entries;
+    bool ok = true;
+    const auto one = [&](const toml::node& item, const std::string& where) {
+      const auto* text = item.as_string();
+      if (text == nullptr) {
+        out_.At(leaf, std::format("{} must be a string, not {}", where, TypeName(item)));
+        ok = false;
+        return;
+      }
+      auto entry = ParseBindEntry(text->get());
+      if (!entry) {
+        out_.At(leaf, std::format("{} {}", where, entry.error()));
+        ok = false;
+        return;
+      }
+      entries.push_back(*entry);
+    };
+    if (const auto* array = node.as_array()) {
+      if (array->empty() || array->size() > kMaxBindEntries) {
+        out_.At(leaf, std::format("{} must hold 1 to {} entries, not {}", key, kMaxBindEntries,
+                                  array->size()));
+        return;
+      }
+      for (std::size_t i = 0; i < array->size(); ++i) {
+        one((*array)[i], std::format("{}[{}]", key, i));
+      }
+    } else if (node.is_string()) {
+      one(node, key);
+    } else {
+      out_.At(leaf, std::format("{} must be a string or an array of strings, not {}", key,
+                                TypeName(node)));
+      return;
+    }
+    if (ok) {
+      management_bind_ = std::move(entries);
+    }
   }
 
   // [client] bind: one entry, or an array of 1 to kMaxBindEntries.
@@ -1552,6 +1680,26 @@ class Validator {
     if (tls_certificates_) {
       config.tls.certificates = std::move(*tls_certificates_);
     }
+    if (management_bind_) {
+      config.management.bind = std::move(*management_bind_);
+    }
+    config.management.port = management_port_.value_or(kDefaultManagementPort);
+    config.management.auth_token_file = PathValue({"management", "auth_token_file"});
+    config.management.allowed_hosts = management_allowed_hosts_;
+    const bool mgmt_loopback_only =
+        std::ranges::all_of(config.management.bind, [](const BindEntry& b) {
+          return b.kind == BindEntry::Kind::kLoopback ||
+                 (b.kind == BindEntry::Kind::kAddress &&
+                  (b.endpoint.address == "127.0.0.1" || b.endpoint.address == "::1"));
+        });
+    if (!mgmt_loopback_only && !config.management.auth_token_file) {
+      KeyProblem({"management", "bind"},
+                 "non-loopback management.bind requires management.auth_token_file (D-014, D-064)");
+    }
+    config.hub.token_file = PathValue({"hub", "token_file"});
+    if (hub_endpoint_) {
+      config.hub.endpoint = *hub_endpoint_;
+    }
     if (const auto v = get_mem_int("pressure_max_backoff_ms")) {
       config.memory.pressure_max_backoff_ms = {*v, true};
     }
@@ -1757,6 +1905,10 @@ class Validator {
   std::optional<bool> tls_local_ca_;
   std::optional<std::uint32_t> tls_expiry_warning_days_;
   std::optional<std::vector<TlsCertificateConfig>> tls_certificates_;
+  std::optional<std::vector<BindEntry>> management_bind_;
+  std::optional<std::uint16_t> management_port_;
+  std::vector<std::string> management_allowed_hosts_;
+  std::optional<std::string> hub_endpoint_;
 };
 
 constexpr std::array<std::string_view, 3> kWaveForms = {"auto", "speculative", "plain"};

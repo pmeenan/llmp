@@ -1,0 +1,149 @@
+Llmpalooza's build of libcurl 8.24.0 (slice M5-09; D-017, D-057, D-091, D-114):
+adds llmp/CMakeLists.txt, which the source lock adds as the component's project.
+It builds static libcurl.a out of tree against llmp_openssl and llmp_zlib with
+HTTP/HTTPS only (no CLI tool, no tests, no docs, no LDAP/FTP/SSH/brotli/zstd/
+idn/psl/nghttp2/quic) and exposes it as interface target llmp_curl (linked into
+the llmp CLI / install job only, never llmp-runtime). No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,136 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's build of libcurl 8.24.0 for the native HF Hub install client
++# (slice M5-09; D-017, D-057, D-091, D-114). third_party/patches/curl/ adds
++# this file to the pinned release tree, and the source lock adds this directory.
++#
++# libcurl builds out of tree via ExternalProject (the prepared source tree is
++# never written) against llmp_openssl and llmp_zlib, producing static
++# position-independent libcurl.a (HTTP/HTTPS only) exposed via:
++#
++#   llmp_curl  interface target over libcurl.a, its headers, llmp_openssl and
++#              llmp_zlib. Linked into llmp / install job ONLY, never llmp-runtime.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_curl LANGUAGES C)
++include(ExternalProject)
++
++if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
++  message(FATAL_ERROR "llmp_curl builds for 64-bit Linux only")
++endif()
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH curl_src)
++set(curl_build "${CMAKE_CURRENT_BINARY_DIR}/build")
++set(curl_prefix "${CMAKE_CURRENT_BINARY_DIR}/install")
++
++get_target_property(ossl_inc llmp_openssl INTERFACE_INCLUDE_DIRECTORIES)
++cmake_path(GET ossl_inc PARENT_PATH ossl_prefix)
++get_target_property(zlib_inc llmp_zlib INTERFACE_INCLUDE_DIRECTORIES)
++
++string(REGEX REPLACE "'--gcc-install-dir=[^']*'" "" cflags "${CMAKE_C_FLAGS}")
++string(APPEND cflags " -fPIC")
++set(ldflags "${CMAKE_EXE_LINKER_FLAGS}")
++if(LLMP_GCC_INSTALL_DIR)
++  if(LLMP_GCC_INSTALL_DIR MATCHES " ")
++    message(FATAL_ERROR "llmp_curl cannot take a GCC install directory with spaces: ${LLMP_GCC_INSTALL_DIR}")
++  endif()
++  string(APPEND cflags " --gcc-install-dir=${LLMP_GCC_INSTALL_DIR}")
++  string(APPEND ldflags " --gcc-install-dir=${LLMP_GCC_INSTALL_DIR}")
++endif()
++if(CMAKE_C_COMPILER_TARGET)
++  string(APPEND cflags " --target=${CMAKE_C_COMPILER_TARGET}")
++  string(APPEND ldflags " --target=${CMAKE_C_COMPILER_TARGET}")
++endif()
++if(CMAKE_SYSROOT)
++  string(APPEND cflags " --sysroot=${CMAKE_SYSROOT}")
++  string(APPEND ldflags " --sysroot=${CMAKE_SYSROOT}")
++endif()
++
++set(curl_cmake_args
++  "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
++  "-DCMAKE_SYSTEM_NAME=Linux"
++  "-DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}"
++  "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
++  "-DCMAKE_AR=${CMAKE_AR}"
++  "-DCMAKE_RANLIB=${CMAKE_RANLIB}"
++  "-DCMAKE_C_FLAGS=${cflags}"
++  "-DCMAKE_EXE_LINKER_FLAGS=${ldflags}"
++  "-DCMAKE_BUILD_TYPE=Release"
++  "-DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>"
++  "-DCMAKE_INSTALL_LIBDIR=lib"
++  "-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER"
++  "-DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH"
++  "-DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH"
++  "-DBUILD_SHARED_LIBS=OFF"
++  "-DBUILD_STATIC_LIBS=ON"
++  "-DBUILD_CURL_EXE=OFF"
++  "-DBUILD_TESTING=OFF"
++  "-DBUILD_LIBCURL_DOCS=OFF"
++  "-DBUILD_MISC_DOCS=OFF"
++  "-DENABLE_CURL_MANUAL=OFF"
++  "-DCURL_DISABLE_FTP=ON"
++  "-DCURL_DISABLE_FILE=ON"
++  "-DCURL_DISABLE_TFTP=ON"
++  "-DCURL_DISABLE_DICT=ON"
++  "-DCURL_DISABLE_TELNET=ON"
++  "-DCURL_DISABLE_GOPHER=ON"
++  "-DCURL_DISABLE_IMAP=ON"
++  "-DCURL_DISABLE_POP3=ON"
++  "-DCURL_DISABLE_SMTP=ON"
++  "-DCURL_DISABLE_RTSP=ON"
++  "-DCURL_DISABLE_MQTT=ON"
++  "-DCURL_DISABLE_SMB=ON"
++  "-DCURL_DISABLE_WEBSOCKETS=ON"
++  "-DCURL_DISABLE_IPFS=ON"
++  "-DCURL_USE_OPENSSL=ON"
++  "-DOPENSSL_USE_STATIC_LIBS=ON"
++  "-DOPENSSL_ROOT_DIR=${ossl_prefix}"
++  "-DOPENSSL_INCLUDE_DIR=${ossl_prefix}/include"
++  "-DOPENSSL_SSL_LIBRARY=${ossl_prefix}/lib/libssl.a"
++  "-DOPENSSL_CRYPTO_LIBRARY=${ossl_prefix}/lib/libcrypto.a"
++  "-DCURL_ZLIB=ON"
++  "-DZLIB_INCLUDE_DIR=${zlib_inc}"
++  "-DZLIB_LIBRARY=$<TARGET_FILE:llmp_zlib>"
++  "-DCURL_BROTLI=OFF"
++  "-DCURL_ZSTD=OFF"
++  "-DCURL_USE_LIBPSL=OFF"
++  "-DCURL_USE_LIBSSH=OFF"
++  "-DCURL_USE_LIBSSH2=OFF"
++  "-DCURL_USE_GSSAPI=OFF"
++  "-DCURL_DISABLE_LDAP=ON"
++  "-DCURL_DISABLE_LDAPS=ON"
++  "-DUSE_NGHTTP2=OFF"
++  "-DUSE_NGHTTP3=OFF"
++  "-DUSE_QUICHE=OFF"
++  "-DENABLE_THREADED_RESOLVER=ON"
++  "-DENABLE_IPV6=ON"
++  "-DCURL_CA_FALLBACK=ON")
++if(CMAKE_SYSROOT)
++  list(APPEND curl_cmake_args "-DCMAKE_SYSROOT=${CMAKE_SYSROOT}")
++endif()
++if(CMAKE_C_COMPILER_TARGET)
++  list(APPEND curl_cmake_args "-DCMAKE_C_COMPILER_TARGET=${CMAKE_C_COMPILER_TARGET}")
++endif()
++
++ExternalProject_Add(llmp_curl_build
++  DEPENDS llmp_openssl_build llmp_zlib
++  SOURCE_DIR "${curl_src}"
++  BINARY_DIR "${curl_build}"
++  INSTALL_DIR "${curl_prefix}"
++  DOWNLOAD_COMMAND ""
++  UPDATE_COMMAND ""
++  CMAKE_GENERATOR "${CMAKE_GENERATOR}"
++  CMAKE_ARGS ${curl_cmake_args}
++  BUILD_BYPRODUCTS "${curl_prefix}/lib/libcurl.a"
++  USES_TERMINAL_BUILD ON)
++
++file(MAKE_DIRECTORY "${curl_prefix}/include")
++add_library(llmp_curl INTERFACE)
++add_dependencies(llmp_curl llmp_curl_build)
++target_compile_definitions(llmp_curl INTERFACE CURL_STATICLIB)
++target_include_directories(llmp_curl SYSTEM INTERFACE "${curl_prefix}/include")
++target_link_libraries(llmp_curl INTERFACE
++  "${curl_prefix}/lib/libcurl.a"
++  llmp_openssl
++  llmp_zlib
++  pthread dl)

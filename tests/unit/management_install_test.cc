@@ -1,0 +1,856 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <openssl/evp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <map>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include "base/json.h"
+#include "base/sha256.h"
+#include "cli/cli.h"
+#include "config/node_config.h"
+#include "install/archive_writer.h"
+#include "install/hf_client.h"
+#include "install/token.h"
+#include "management/jobs.h"
+#include "management/server.h"
+
+namespace {
+
+namespace fs = std::filesystem;
+
+struct TempDir {
+  fs::path path;
+  explicit TempDir(std::string_view tag) {
+    const fs::path base = fs::temp_directory_path() /
+                          std::format("llmp-m5-09-{}-{}", tag, static_cast<long>(::getpid()));
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+    path = base;
+  }
+  ~TempDir() {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+  }
+};
+
+std::string Sha256Hex(std::string_view data) {
+  llmp::base::Sha256 h;
+  h.Update(data);
+  return llmp::base::ToHex(h.Finish());
+}
+
+std::string GitBlobOidHex(std::string_view data) {
+  EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+  EXPECT_NE(ctx, nullptr);
+  EXPECT_EQ(EVP_DigestInit_ex(ctx, EVP_sha1(), nullptr), 1);
+  const std::string hdr = std::format("blob {}", data.size());
+  EXPECT_EQ(EVP_DigestUpdate(ctx, hdr.data(), hdr.size()), 1);
+  EXPECT_EQ(EVP_DigestUpdate(ctx, "\0", 1), 1);
+  EXPECT_EQ(EVP_DigestUpdate(ctx, data.data(), data.size()), 1);
+  unsigned char md[EVP_MAX_MD_SIZE];
+  unsigned int len = 0;
+  EXPECT_EQ(EVP_DigestFinal_ex(ctx, md, &len), 1);
+  EVP_MD_CTX_free(ctx);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  for (unsigned int i = 0; i < len; ++i) {
+    out.push_back(kHex[(md[i] >> 4U) & 0xFU]);
+    out.push_back(kHex[md[i] & 0xFU]);
+  }
+  return out;
+}
+
+void WriteFile(const fs::path& p, std::string_view data) {
+  std::error_code ec;
+  fs::create_directories(p.parent_path(), ec);
+  std::ofstream out(p, std::ios::binary | std::ios::trunc);
+  out.write(data.data(), static_cast<std::streamsize>(data.size()));
+}
+
+std::string ReadFile(const fs::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+std::string RawHttpExchange(std::uint16_t port, std::string_view request) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  EXPECT_GE(fd, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  EXPECT_EQ(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+  std::size_t off = 0;
+  while (off < request.size()) {
+    const ssize_t n = ::send(fd, request.data() + off, request.size() - off, 0);
+    if (n <= 0) break;
+    off += static_cast<std::size_t>(n);
+  }
+  std::string resp;
+  char buf[4096];
+  while (true) {
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n <= 0) break;
+    resp.append(buf, static_cast<std::size_t>(n));
+  }
+  ::close(fd);
+  return resp;
+}
+
+int ParseStatusCode(std::string_view resp) {
+  const std::size_t sp = resp.find(' ');
+  if (sp == std::string_view::npos || sp + 4 > resp.size()) return 0;
+  return (resp[sp + 1] - '0') * 100 + (resp[sp + 2] - '0') * 10 + (resp[sp + 3] - '0');
+}
+
+// Minimal loopback mock Hugging Face Hub HTTP server for libcurl integration tests.
+class MockHubServer {
+ public:
+  struct FileSpec {
+    std::string content;
+    bool lfs = false;
+    std::string advertised_sha256;  // override to test mismatch
+    bool send_corrupt_body = false;
+    int fail_503_once = 0;  // return HTTP 503 with HTML body on first N requests
+    bool ignore_range = false;  // return 200 OK full body even if Range sent
+  };
+
+  MockHubServer(std::string repo, std::string commit, std::map<std::string, FileSpec> files)
+      : repo_(std::move(repo)), commit_(std::move(commit)), files_(std::move(files)) {}
+
+  ~MockHubServer() { Stop(); }
+
+  std::uint16_t Start() {
+    fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_GE(fd_, 0);
+    int reuse = 1;
+    (void)::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(0);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    EXPECT_EQ(::bind(fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+    socklen_t len = sizeof(addr);
+    EXPECT_EQ(::getsockname(fd_, reinterpret_cast<sockaddr*>(&addr), &len), 0);
+    port_ = ntohs(addr.sin_port);
+    EXPECT_EQ(::listen(fd_, 16), 0);
+    stop_.store(false);
+    thread_ = std::thread([this]() { Serve(); });
+    return port_;
+  }
+
+  void Stop() {
+    stop_.store(true);
+    if (fd_ >= 0) {
+      ::shutdown(fd_, SHUT_RDWR);
+      ::close(fd_);
+      fd_ = -1;
+    }
+    if (thread_.joinable()) thread_.join();
+  }
+
+  std::vector<std::string> seen_auth_headers() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return auth_headers_;
+  }
+  std::vector<std::string> seen_range_headers() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return range_headers_;
+  }
+
+ private:
+  void Serve() {
+    while (!stop_.load()) {
+      struct pollfd pfd {.fd = fd_, .events = POLLIN, .revents = 0};
+      if (::poll(&pfd, 1, 50) <= 0) continue;
+      const int cfd = ::accept(fd_, nullptr, nullptr);
+      if (cfd < 0) continue;
+      HandleClient(cfd);
+      ::close(cfd);
+    }
+  }
+
+  void HandleClient(int cfd) {
+    std::string req;
+    char buf[4096];
+    while (req.find("\r\n\r\n") == std::string::npos) {
+      const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+      if (n <= 0) return;
+      req.append(buf, static_cast<std::size_t>(n));
+    }
+    const std::size_t eol = req.find("\r\n");
+    const std::string_view req_line(req.data(), eol);
+    const std::size_t sp1 = req_line.find(' ');
+    const std::size_t sp2 = req_line.find(' ', sp1 + 1);
+    const std::string target(req_line.substr(sp1 + 1, sp2 - (sp1 + 1)));
+
+    std::string range_hdr;
+    std::size_t pos = eol + 2;
+    while (pos < req.size()) {
+      const std::size_t next = req.find("\r\n", pos);
+      if (next == std::string::npos || next == pos) break;
+      const std::string_view line(req.data() + pos, next - pos);
+      if (line.starts_with("Authorization:") || line.starts_with("authorization:")) {
+        std::lock_guard<std::mutex> l(mu_);
+        auth_headers_.emplace_back(line);
+      } else if (line.starts_with("Range:") || line.starts_with("range:")) {
+        range_hdr = std::string(line);
+        std::lock_guard<std::mutex> l(mu_);
+        range_headers_.emplace_back(line);
+      }
+      pos = next + 2;
+    }
+
+    auto send_all = [&](std::string_view data) {
+      std::size_t off = 0;
+      while (off < data.size()) {
+        const ssize_t n = ::send(cfd, data.data() + off, data.size() - off, 0);
+        if (n <= 0) break;
+        off += static_cast<std::size_t>(n);
+      }
+    };
+
+    const std::string api_prefix = "/api/models/" + repo_ + "/revision/";
+    if (target.starts_with(api_prefix)) {
+      std::string json = std::format(
+          "{{\"id\":\"{}\",\"sha\":\"{}\",\"gated\":false,\"private\":false,"
+          "\"lastModified\":\"2026-12-12T00:00:00Z\",\"siblings\":[",
+          repo_, commit_);
+      bool first = true;
+      for (const auto& [name, spec] : files_) {
+        if (!first) json += ',';
+        first = false;
+        const std::string oid = GitBlobOidHex(spec.content);
+        if (spec.lfs) {
+          const std::string sha =
+              spec.advertised_sha256.empty() ? Sha256Hex(spec.content) : spec.advertised_sha256;
+          json += std::format(
+              "{{\"rfilename\":\"{}\",\"size\":{},\"blobId\":\"{}\","
+              "\"lfs\":{{\"sha256\":\"{}\",\"size\":{}}}}}",
+              name, spec.content.size(), oid, sha, spec.content.size());
+        } else {
+          json += std::format("{{\"rfilename\":\"{}\",\"size\":{},\"blobId\":\"{}\"}}", name,
+                              spec.content.size(), oid);
+        }
+      }
+      json += "]}";
+      const std::string resp = std::format(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n"
+          "Connection: close\r\n\r\n{}",
+          json.size(), json);
+      send_all(resp);
+      return;
+    }
+
+    const std::string resolve_prefix = "/" + repo_ + "/resolve/" + commit_ + "/";
+    if (target.starts_with(resolve_prefix)) {
+      const std::string rel = target.substr(resolve_prefix.size());
+      const auto it = files_.find(rel);
+      if (it == files_.end()) {
+        send_all("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      if (it->second.fail_503_once > 0) {
+        --it->second.fail_503_once;
+        const std::string body = "<html><body>503 Service Unavailable</body></html>";
+        const std::string resp = std::format(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.size(), body);
+        send_all(resp);
+        return;
+      }
+      std::string payload = it->second.content;
+      if (it->second.send_corrupt_body && !payload.empty()) {
+        payload[0] ^= 0x55;
+      }
+      if (!range_hdr.empty() && !it->second.ignore_range) {
+        const std::size_t eq = range_hdr.find("bytes=");
+        if (eq != std::string::npos) {
+          const std::size_t dash = range_hdr.find('-', eq + 6);
+          const std::size_t start = static_cast<std::size_t>(
+              std::stoull(range_hdr.substr(eq + 6, dash - (eq + 6))));
+          if (start < payload.size()) {
+            const std::string slice = payload.substr(start);
+            const std::string resp = std::format(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\n"
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                start, payload.size() - 1, payload.size(), slice.size(), slice);
+            send_all(resp);
+            return;
+          }
+        }
+      }
+      const std::string resp = std::format(
+          "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+          payload.size(), payload);
+      send_all(resp);
+      return;
+    }
+
+    send_all("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+  }
+
+  std::string repo_;
+  std::string commit_;
+  std::map<std::string, FileSpec> files_;
+  int fd_ = -1;
+  std::uint16_t port_ = 0;
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+  mutable std::mutex mu_;
+  std::vector<std::string> auth_headers_;
+  std::vector<std::string> range_headers_;
+};
+
+// -----------------------------------------------------------------------------
+// 1. NodeConfig [management] and [hub] validation tests
+// -----------------------------------------------------------------------------
+
+TEST(ManagementConfigTest, DefaultsAndNonLoopbackAuthRequirement) {
+  auto def = llmp::config::ParseNodeConfig({}, "/var/lib/llmp/enrollment");
+  ASSERT_TRUE(def.has_value());
+  ASSERT_EQ(def->management.bind.size(), 1U);
+  EXPECT_EQ(def->management.bind[0].endpoint.address, "127.0.0.1");
+  EXPECT_EQ(def->management.bind[0].endpoint.port, 8115);
+  EXPECT_EQ(def->hub.endpoint, "https://huggingface.co");
+
+  // Non-loopback management bind without auth_token_file MUST fail closed.
+  const llmp::config::SourceText bad_cfg{
+      .name = "bad.toml",
+      .text = "schema_version = 2\n[management]\nbind = [\"0.0.0.0:8115\"]\n",
+  };
+  auto bad = llmp::config::ParseNodeConfig(std::span(&bad_cfg, 1), "/var/lib/llmp/enrollment");
+  EXPECT_FALSE(bad.has_value());
+
+  // Non-loopback management bind WITH auth_token_file + [hub] config succeeds.
+  const llmp::config::SourceText good_cfg{
+      .name = "good.toml",
+      .text =
+          "schema_version = 2\n"
+          "[management]\n"
+          "bind = [\"0.0.0.0:8115\"]\n"
+          "auth_token_file = \"/etc/llmp/mgmt.token\"\n"
+          "allowed_hosts = [\"spark.local\"]\n"
+          "[hub]\n"
+          "token_file = \"/etc/llmp/hf.token\"\n"
+          "endpoint = \"http://127.0.0.1:9999\"\n",
+  };
+  auto good = llmp::config::ParseNodeConfig(std::span(&good_cfg, 1), "/var/lib/llmp/enrollment");
+  ASSERT_TRUE(good.has_value());
+  ASSERT_TRUE(good->management.auth_token_file.has_value());
+  EXPECT_EQ(*good->management.auth_token_file, "/etc/llmp/mgmt.token");
+  ASSERT_TRUE(good->hub.token_file.has_value());
+  EXPECT_EQ(*good->hub.token_file, "/etc/llmp/hf.token");
+  EXPECT_EQ(good->hub.endpoint, "http://127.0.0.1:9999");
+}
+
+// -----------------------------------------------------------------------------
+// 2. Durable Job Runner: conflict queuing, cancel, retry, crash recovery
+// -----------------------------------------------------------------------------
+
+TEST(JobManagerTest, ConflictQueuingCancelRetryAndCrashRecovery) {
+  TempDir tmp("jobs");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(ckpt_dir / "model-a");
+
+  // Pre-seed a crashed running job record on disk before startup.
+  const fs::path crashed_path = state_dir / "jobs" / "job-crashed0001.json";
+  llmp::management::JobRecord crashed;
+  crashed.id = "job-crashed0001";
+  crashed.kind = "import";
+  crashed.status = llmp::management::JobStatus::kRunning;
+  crashed.target = (ckpt_dir / "model-a").string();
+  crashed.conflict_key = "model-a";
+  crashed.install_generation = 41;
+  crashed.lock_file = (state_dir / "jobs" / "job-crashed0001.lock").string();
+  WriteFile(crashed_path, llmp::management::SerializeJobRecord(crashed));
+
+  std::atomic<bool> gate{false};
+  std::atomic<int> fail_once{1};
+  llmp::management::JobRunnerConfig cfg{
+      .state_dir = state_dir,
+      .installed_dir = installed_dir,
+      .checkpoints_dir = ckpt_dir,
+      .long_term_dir = std::nullopt,
+      .jobs_cgroup_root = std::nullopt,
+      .enforce_source_confinement = true,
+  };
+
+  llmp::management::JobManager mgr(
+      cfg,
+      [&](llmp::management::JobExecutionContext& ctx)
+          -> std::expected<llmp::management::JobExecutionResult, std::string> {
+        while (!gate.load() && !ctx.cancel_requested.load()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (ctx.cancel_requested.load()) {
+          return std::unexpected("cancelled");
+        }
+        if (ctx.record.conflict_key == "flaky" && fail_once.exchange(0) == 1) {
+          return std::unexpected("transient failure");
+        }
+        return llmp::management::JobExecutionResult{.result_artifact_id = std::string(64, 'a')};
+      });
+
+  // 1. Startup crash recovery settles the crashed job to failed.
+  auto settled = mgr.RecoverOnStartup();
+  ASSERT_TRUE(settled.has_value());
+  EXPECT_EQ(*settled, 1U);
+  auto rec_crashed = mgr.GetJob("job-crashed0001");
+  ASSERT_TRUE(rec_crashed.has_value());
+  EXPECT_EQ(rec_crashed->status, llmp::management::JobStatus::kFailed);
+
+  // 2. Source confinement refuses paths outside checkpoints/long_term.
+  auto unconfined = mgr.SubmitImportJob("/etc/passwd", "evil");
+  EXPECT_FALSE(unconfined.has_value());
+
+  // 3. Conflict queuing: job1 runs, job2 with same conflict_key queues.
+  auto j1 = mgr.SubmitImportJob(ckpt_dir / "model-a", "same-model");
+  ASSERT_TRUE(j1.has_value());
+  EXPECT_EQ(j1->status, llmp::management::JobStatus::kRunning);
+  EXPECT_GT(j1->install_generation, 41U);
+
+  auto j2 = mgr.SubmitImportJob(ckpt_dir / "model-a", "same-model");
+  ASSERT_TRUE(j2.has_value());
+  EXPECT_EQ(j2->status, llmp::management::JobStatus::kQueued);
+  EXPECT_GT(j2->install_generation, j1->install_generation);
+
+  // Cancel j1 -> j2 gets promoted once j1 exits.
+  auto cancelled = mgr.CancelJob(j1->id);
+  ASSERT_TRUE(cancelled.has_value());
+  EXPECT_EQ(cancelled->status, llmp::management::JobStatus::kCancelled);
+
+  gate.store(true);
+  mgr.WaitAll();
+
+  auto j2_done = mgr.GetJob(j2->id);
+  ASSERT_TRUE(j2_done.has_value());
+  EXPECT_EQ(j2_done->status, llmp::management::JobStatus::kSucceeded);
+
+  // 4. Retry a failed job.
+  auto flaky = mgr.SubmitImportJob(ckpt_dir / "model-a", "flaky");
+  ASSERT_TRUE(flaky.has_value());
+  mgr.WaitAll();
+  auto flaky_failed = mgr.GetJob(flaky->id);
+  ASSERT_TRUE(flaky_failed.has_value());
+  EXPECT_EQ(flaky_failed->status, llmp::management::JobStatus::kFailed);
+
+  auto retried = mgr.RetryJob(flaky->id);
+  ASSERT_TRUE(retried.has_value());
+  EXPECT_EQ(retried->retries, 1U);
+  mgr.WaitAll();
+  auto flaky_ok = mgr.GetJob(flaky->id);
+  ASSERT_TRUE(flaky_ok.has_value());
+  EXPECT_EQ(flaky_ok->status, llmp::management::JobStatus::kSucceeded);
+}
+
+// -----------------------------------------------------------------------------
+// 3. Quiescence-gated artifact removal & dependency check tests
+// -----------------------------------------------------------------------------
+
+TEST(QuiescenceRemovalTest, RefusesDependentWaitsForLeaseAndDeletesCleanly) {
+  TempDir tmp("quiesce");
+  const fs::path store = tmp.path / "installed";
+  const std::string target_id(64, '1');
+  const std::string dep_id(64, '2');
+
+  WriteFile(store / target_id / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", target_id));
+  WriteFile(store / dep_id / "composition.json",
+            std::format("{{\"id\":\"{}\",\"stages\":[{{\"artifact\":\"{}\"}}]}}", dep_id,
+                        target_id));
+
+  llmp::management::ArtifactLeaseTracker leases;
+
+  // 1. Refused while another artifact references target_id.
+  auto blocked_dep =
+      llmp::management::RemoveArtifactQuiesced(store, target_id, leases, std::chrono::milliseconds(50));
+  ASSERT_FALSE(blocked_dep.has_value());
+  EXPECT_NE(blocked_dep.error().find(dep_id), std::string::npos);
+  EXPECT_TRUE(fs::exists(store / target_id));
+
+  // Remove the dependent composition first.
+  auto rm_dep =
+      llmp::management::RemoveArtifactQuiesced(store, dep_id, leases, std::chrono::milliseconds(50));
+  ASSERT_TRUE(rm_dep.has_value()) << rm_dep.error();
+  EXPECT_FALSE(fs::exists(store / dep_id));
+
+  // Verify nested "id" field in composition.json is NOT skipped (only root "id").
+  const std::string nested_comp_id(64, '3');
+  WriteFile(store / nested_comp_id / "composition.json",
+            std::format("{{\"id\":\"{}\",\"components\":[{{\"id\":\"{}\",\"role\":\"lm\"}}]}}",
+                        nested_comp_id, target_id));
+  auto blocked_nested = llmp::management::FindDependentArtifact(store, target_id);
+  ASSERT_TRUE(blocked_nested.has_value());
+  EXPECT_EQ(*blocked_nested, nested_comp_id);
+  fs::remove_all(store / nested_comp_id);
+
+  // 2. Active lease held longer than timeout -> refuses without deleting.
+  auto lease = leases.Acquire(target_id);
+  ASSERT_TRUE(lease.has_value());
+  auto timed_out = llmp::management::RemoveArtifactQuiesced(
+      store, target_id, leases, std::chrono::milliseconds(40));
+  ASSERT_FALSE(timed_out.has_value());
+  EXPECT_TRUE(fs::exists(store / target_id));
+
+  // 3. Release lease asynchronously while removal waits for quiescence -> succeeds!
+  std::thread releaser([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    lease->Release();
+  });
+  auto ok = llmp::management::RemoveArtifactQuiesced(store, target_id, leases,
+                                                     std::chrono::seconds(2));
+  releaser.join();
+  ASSERT_TRUE(ok.has_value()) << ok.error();
+  EXPECT_FALSE(fs::exists(store / target_id));
+}
+
+// -----------------------------------------------------------------------------
+// 4. Local Management HTTP API (D-064 browser guards + full route lifecycle + CLI)
+// -----------------------------------------------------------------------------
+
+TEST(ManagementServerTest, BrowserGuardsRoutesAndCliWrappers) {
+  TempDir tmp("mgmt-http");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(ckpt_dir / "src-model");
+
+  const std::string art_id(64, 'b');
+  WriteFile(installed_dir / art_id / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", art_id));
+
+  llmp::management::JobManager jobs(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true},
+      [](llmp::management::JobExecutionContext&) {
+        return llmp::management::JobExecutionResult{.result_artifact_id = std::string(64, 'c')};
+      });
+  llmp::management::ArtifactLeaseTracker leases;
+  llmp::management::ManagementServer server(
+      {.bind_address = "127.0.0.1",
+       .port = 0,
+       .installed_dir = installed_dir,
+       .bearer_token = std::nullopt,
+       .allowed_hosts = {},
+       .quiescence_timeout = std::chrono::seconds(1)},
+      jobs, leases);
+  ASSERT_TRUE(server.Start().has_value());
+  const std::uint16_t port = server.port();
+  ASSERT_GT(port, 0);
+
+  // D-064 Browser guards:
+  // 1. DNS-rebinding Host rejected.
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                port, "GET /llmp/v1/health HTTP/1.1\r\nHost: evil.example:8115\r\n\r\n")),
+            403);
+  // 2. Origin header (including null) rejected, no CORS headers.
+  const std::string origin_resp = RawHttpExchange(
+      port,
+      std::format("GET /llmp/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: null\r\n\r\n",
+                  port));
+  EXPECT_EQ(ParseStatusCode(origin_resp), 403);
+  EXPECT_EQ(origin_resp.find("Access-Control-Allow-Origin"), std::string::npos);
+  // 3. Cross-site Sec-Fetch-Site rejected.
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                port,
+                std::format("GET /llmp/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                            "Sec-Fetch-Site: cross-site\r\n\r\n",
+                            port))),
+            403);
+  // 4. Mutating DELETE without Content-Type: application/json rejected (415).
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                port, std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                                  art_id, port))),
+            415);
+  // 5. Adversarial browser/HTTP smuggling guards:
+  //    - Bracketed IPv6 Host with trailing domain rejected
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                port, "GET /llmp/v1/health HTTP/1.1\r\nHost: [::1]evil.com\r\n\r\n")),
+            403);
+  //    - Duplicate Sec-Fetch-Site rejected
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                port, std::format("GET /llmp/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                  "Sec-Fetch-Site: none\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+                                  port))),
+            403);
+  //    - Duplicate Content-Length rejected
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                port, std::format("GET /llmp/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                  "Content-Length: 0\r\nContent-Length: 0\r\n\r\n",
+                                  port))),
+            400);
+  //    - Transfer-Encoding rejected
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                port, std::format("GET /llmp/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                  "Transfer-Encoding: chunked\r\n\r\n",
+                                  port))),
+            400);
+  //    - Path traversal on /llmp/v1/jobs/.. rejected with 400
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                port, std::format("GET /llmp/v1/jobs/.. HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                                  port))),
+            400);
+
+  // Valid routes:
+  const std::string health = RawHttpExchange(
+      port, std::format("GET /llmp/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port));
+  EXPECT_EQ(ParseStatusCode(health), 200);
+  EXPECT_NE(health.find("\"status\":\"ok\""), std::string::npos);
+
+  const std::string list = RawHttpExchange(
+      port, std::format("GET /llmp/v1/models HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port));
+  EXPECT_EQ(ParseStatusCode(list), 200);
+  EXPECT_NE(list.find(art_id), std::string::npos);
+
+  const std::string inspect = RawHttpExchange(
+      port,
+      std::format("GET /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", art_id, port));
+  EXPECT_EQ(ParseStatusCode(inspect), 200);
+  EXPECT_NE(inspect.find("\"format_version\":1"), std::string::npos);
+
+  // POST /llmp/v1/models/import
+  const std::string import_body =
+      std::format("{{\"source\":\"{}\"}}", (ckpt_dir / "src-model").string());
+  const std::string imp_resp = RawHttpExchange(
+      port, std::format("POST /llmp/v1/models/import HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        port, import_body.size(), import_body));
+  EXPECT_EQ(ParseStatusCode(imp_resp), 202);
+  jobs.WaitAll();
+
+  // CLI wrappers pass D-064 guards end-to-end.
+  const std::string mgmt_url = std::format("http://127.0.0.1:{}", port);
+  auto run_cli = [&](std::vector<std::string_view> argv) {
+    std::FILE* out = std::tmpfile();
+    std::FILE* err = std::tmpfile();
+    const int rc = llmp::cli::Run(argv, out, err);
+    std::fclose(out);
+    std::fclose(err);
+    return rc;
+  };
+  EXPECT_EQ(run_cli({"health", "--management-url", mgmt_url}), 0);
+  EXPECT_EQ(run_cli({"models", "--management-url", mgmt_url}), 0);
+  EXPECT_EQ(run_cli({"jobs", "--management-url", mgmt_url}), 0);
+  EXPECT_EQ(run_cli({"rm", art_id, "--management-url", mgmt_url}), 0);
+  EXPECT_FALSE(fs::exists(installed_dir / art_id));
+
+  server.Stop();
+}
+
+// -----------------------------------------------------------------------------
+// 5. Native libcurl HF Hub downloader: full, Range resume, SHA-256 mismatch,
+//    token handling/redaction, and space pre-check refusal
+// -----------------------------------------------------------------------------
+
+TEST(HfInstallTest, DownloadResumeMismatchTokenAndSpaceCheck) {
+  TempDir tmp("hf-install");
+  const fs::path archive_root = tmp.path / "archive";
+  const fs::path installed_dir = tmp.path / "installed";
+  fs::create_directories(archive_root);
+  fs::create_directories(installed_dir);
+
+  // Seed an installed artifact so space-check refusal lists it as a removal candidate.
+  const std::string existing_art(64, 'f');
+  WriteFile(installed_dir / existing_art / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", existing_art));
+  WriteFile(installed_dir / existing_art / "weights.bin", std::string(4096, 'X'));
+
+  // Test token loading, 0644 permission warning, and redaction.
+  const fs::path tok_file = tmp.path / "hf.token";
+  const std::string secret = "hf_super_secret_test_token_12345";
+  WriteFile(tok_file, secret + "\n");
+  ::chmod(tok_file.c_str(), 0644);
+  auto loaded_tok = llmp::install::LoadHfToken(tok_file);
+  ASSERT_TRUE(loaded_tok.has_value());
+  ASSERT_TRUE(loaded_tok->token.has_value());
+  EXPECT_EQ(*loaded_tok->token, secret);
+  EXPECT_FALSE(loaded_tok->warning.empty());
+  EXPECT_EQ(loaded_tok->warning.find(secret), std::string::npos);
+  EXPECT_EQ(llmp::install::RedactToken("error with " + secret + " inside", secret),
+            "error with <token> inside");
+
+  const std::string repo = "org/demo-model";
+  const std::string commit(40, 'a');
+  const std::string cfg_bytes = "{\"model_type\":\"demo\"}\n";
+  const std::string gguf_bytes(16384, 'Z');
+
+  // 1. Full download + Range resume from existing partial + token sent in Authorization header.
+  {
+    MockHubServer hub(
+        repo, commit,
+        {{"config.json",
+          {.content = cfg_bytes, .lfs = false, .advertised_sha256 = {}, .send_corrupt_body = false}},
+         {"demo-Q4_K_M.gguf",
+          {.content = gguf_bytes, .lfs = true, .advertised_sha256 = {}, .send_corrupt_body = false}}});
+    const std::uint16_t port = hub.Start();
+
+    // Pre-create an orphaned partial holding the first 4096 bytes of demo-Q4_K_M.gguf.
+    const fs::path rev_dir = archive_root / "hf" / (repo + "@" + commit);
+    WriteFile(rev_dir / "demo-Q4_K_M.gguf.llmp-partial.oldhost.99.deadbeef",
+              gguf_bytes.substr(0, 4096));
+
+    llmp::install::ArchiveInstallRequest req;
+    req.repo = repo;
+    req.revision = "main";
+    req.archive_root = archive_root;
+    req.installed_store = installed_dir;
+    req.init_root = true;
+    req.client_options.endpoint = std::format("http://127.0.0.1:{}", port);
+    req.client_options.token = secret;
+
+    auto res = llmp::install::InstallToArchive(req);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_EQ(res->files_downloaded, 2U);
+    EXPECT_EQ(ReadFile(rev_dir / "config.json"), cfg_bytes);
+    EXPECT_EQ(ReadFile(rev_dir / "demo-Q4_K_M.gguf"), gguf_bytes);
+    EXPECT_TRUE(fs::is_regular_file(rev_dir / "llmp-archive.json"));
+    // Archive writer lock released cleanly.
+    EXPECT_FALSE(fs::exists(archive_root / ".llmp-writer"));
+
+    // Verify Authorization header carried the token and Range header resumed from byte 4096.
+    const auto auths = hub.seen_auth_headers();
+    ASSERT_FALSE(auths.empty());
+    EXPECT_NE(auths[0].find("Bearer " + secret), std::string::npos);
+    const auto ranges = hub.seen_range_headers();
+    ASSERT_FALSE(ranges.empty());
+    EXPECT_NE(ranges[0].find("bytes=4096-"), std::string::npos);
+
+    // Verify revision catalog event was written.
+    std::size_t event_count = 0;
+    for (const auto& e : fs::directory_iterator(archive_root / "catalog" / "events")) {
+      if (e.path().extension() == ".json") ++event_count;
+    }
+    EXPECT_GE(event_count, 1U);
+    hub.Stop();
+  }
+
+  // 2. Space pre-check refusal names deficit and removable candidate artifact.
+  {
+    auto space = llmp::install::CheckArchiveSpace(archive_root, installed_dir,
+                                                  /*required_bytes=*/100000,
+                                                  /*reserve_bytes=*/1000,
+                                                  /*available_override=*/5000);
+    ASSERT_FALSE(space.has_value());
+    EXPECT_NE(space.error().find("insufficient disk space"), std::string::npos);
+    EXPECT_NE(space.error().find(existing_art), std::string::npos);
+  }
+
+  // 3. SHA-256 mismatch rejection deletes partial and never publishes final file.
+  {
+    const std::string bad_commit(40, 'b');
+    MockHubServer hub(
+        repo, bad_commit,
+        {{"corrupt.gguf",
+          {.content = gguf_bytes,
+           .lfs = true,
+           .advertised_sha256 = {},
+           .send_corrupt_body = true}}});
+    const std::uint16_t port = hub.Start();
+
+    llmp::install::ArchiveInstallRequest req;
+    req.repo = repo;
+    req.revision = "main";
+    req.archive_root = archive_root;
+    req.installed_store = installed_dir;
+    req.client_options.endpoint = std::format("http://127.0.0.1:{}", port);
+
+    auto res = llmp::install::InstallToArchive(req);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_NE(res.error().find("SHA-256 mismatch"), std::string::npos);
+    const fs::path bad_rev_dir = archive_root / "hf" / (repo + "@" + bad_commit);
+    EXPECT_FALSE(fs::exists(bad_rev_dir / "corrupt.gguf"));
+    EXPECT_FALSE(fs::exists(bad_rev_dir / "llmp-archive.json"));
+    hub.Stop();
+  }
+
+  // 4. Transient 503 HTML body during Range resume does NOT corrupt partial, and
+  //    200 OK fallback on Range request truncates and restarts cleanly.
+  {
+    const std::string retry_commit(40, 'c');
+    MockHubServer hub(
+        repo, retry_commit,
+        {{"resume-503.gguf",
+          {.content = gguf_bytes,
+           .lfs = true,
+           .advertised_sha256 = {},
+           .send_corrupt_body = false,
+           .fail_503_once = 1,
+           .ignore_range = false}},
+         {"ignore-range.gguf",
+          {.content = gguf_bytes,
+           .lfs = true,
+           .advertised_sha256 = {},
+           .send_corrupt_body = false,
+           .fail_503_once = 0,
+           .ignore_range = true}}});
+    const std::uint16_t port = hub.Start();
+
+    const fs::path retry_rev_dir = archive_root / "hf" / (repo + "@" + retry_commit);
+    WriteFile(retry_rev_dir / "resume-503.gguf.llmp-partial.old.1.11111111",
+              gguf_bytes.substr(0, 4096));
+    WriteFile(retry_rev_dir / "ignore-range.gguf.llmp-partial.old.1.22222222",
+              gguf_bytes.substr(0, 4096));
+
+    llmp::install::ArchiveInstallRequest req;
+    req.repo = repo;
+    req.revision = "main";
+    req.archive_root = archive_root;
+    req.installed_store = installed_dir;
+    req.client_options.endpoint = std::format("http://127.0.0.1:{}", port);
+
+    auto res = llmp::install::InstallToArchive(req);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_EQ(ReadFile(retry_rev_dir / "resume-503.gguf"), gguf_bytes);
+    EXPECT_EQ(ReadFile(retry_rev_dir / "ignore-range.gguf"), gguf_bytes);
+    hub.Stop();
+  }
+
+  // 5. LFS file missing sha256 is refused (cannot bypass hash check via git_oid).
+  {
+    llmp::install::HfClientOptions opts;
+    opts.endpoint = "http://127.0.0.1:1";
+    llmp::install::HfClient client(std::move(opts));
+    llmp::install::HfRevisionInfo rev;
+    rev.repo = repo;
+    rev.commit = std::string(40, 'd');
+    llmp::install::HfFileEntry lfs_no_sha;
+    lfs_no_sha.path = "weights.gguf";
+    lfs_no_sha.size = 16;
+    lfs_no_sha.git_oid = std::string(40, 'e');
+    lfs_no_sha.lfs = true;
+    lfs_no_sha.sha256 = std::nullopt;
+    auto res = client.DownloadFile(rev, lfs_no_sha, tmp.path / "p.part", tmp.path / "p.final");
+    ASSERT_FALSE(res.has_value());
+    EXPECT_NE(res.error().find("SHA-256"), std::string::npos);
+  }
+}
+
+}  // namespace

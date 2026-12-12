@@ -1170,8 +1170,7 @@
       "version": "1.4",
       "kind": "archive",
       "category": "implementation",
-      "tier": "optional",
-      "module": "pdf",
+      "tier": "core",
       "use": "product",
       "machine": "target",
       "upstream": {
@@ -2112,6 +2111,60 @@
         "obligations": "Binary packages reproduce OpenSSL's Apache-2.0 LICENSE.txt in third-party notices. NOTICE identifies OpenSSL 3.5.10 LTS and the build-only CMake wrapper patch. No source offer is owed."
       },
       "verification": "Pinned to official release tarball openssl-3.5.10.tar.gz (tag openssl-3.5.10, commit 938b2b47eb2a7c2d12fd0f23aa14b560249883ca, 2026-12-12). Archive verified against upstream .sha256; patch 0001 adds only llmp/CMakeLists.txt; tree_sha256 computed by tools/llmp_sources.py."
+    },
+    "curl": {
+      "version": "8.24.0",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "core",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/curl/curl",
+        "release": "https://github.com/curl/curl/releases/tag/curl-8_24_0",
+        "tag": "curl-8_24_0",
+        "commit": "e84766b621302deca6061aa5687a24e73bfaabbe"
+      },
+      "archive": {
+        "file": "curl-8.24.0.tar.gz",
+        "urls": [
+          "https://github.com/curl/curl/releases/download/curl-8_24_0/curl-8.24.0.tar.gz"
+        ],
+        "sha256": "879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4",
+        "size": 4534211
+      },
+      "patches": [
+        {
+          "path": "patches/curl/0001-llmp-build.patch",
+          "sha256": "caed3e10943ef1936496e2dc8f7cfa4016e30dd01f09e7f7b72e433f3b0edeef"
+        }
+      ],
+      "tree_sha256": "fdaa76661686c7f0acfaa9363725910f59d0bac3b7ffd35325ca12d36e104b8e",
+      "depends": [
+        "openssl",
+        "zlib"
+      ],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_curl"
+        ]
+      },
+      "license": {
+        "expression": "curl",
+        "files": [
+          "COPYING"
+        ],
+        "notices": [
+          "COPYING"
+        ],
+        "scope": "Static library libcurl.a (target llmp_curl) built out of tree via llmp/CMakeLists.txt (added by patches/curl/0001-llmp-build.patch) against llmp_openssl and llmp_zlib with HTTP_ONLY=ON (HTTP/HTTPS only; no CLI tool, no tests, no docs, no LDAP/FTP/SSH/brotli/zstd/idn/psl/nghttp2/quic). Linked into the llmp CLI and install job only, never llmp-runtime (D-114).",
+        "evidence": "Official curl 8.24.0 release tarball verified against SHA-256 879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4 (size 4,534,211 bytes); annotated tag curl-8_24_0 peels to commit e84766b621302deca6061aa5687a24e73bfaabbe (git ls-remote, 2026-12-12). Root COPYING (SHA-256 82f2f4427d6545ee5aaac4f0b80428da6cc8ba41c2cf5da3a03680ec327b9681) is the permissive curl license (MIT/X-derivate, accepted in core by D-114 under D-017/D-091). Zero special archive members.",
+        "obligations": "Binary packages reproduce curl's COPYING notice in third-party notices. NOTICE identifies curl 8.24.0 and the build-only CMake wrapper patch. No source offer is owed."
+      },
+      "verification": "Pinned to official release tarball curl-8.24.0.tar.gz (tag curl-8_24_0, commit e84766b621302deca6061aa5687a24e73bfaabbe, 2026-12-12). Patch 0001 adds only llmp/CMakeLists.txt; tree_sha256 computed by tools/llmp_sources.py."
     }
   }
 }

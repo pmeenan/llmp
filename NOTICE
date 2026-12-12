@@ -125,5 +125,11 @@ The OpenSSL Project Authors, under the Apache License, Version 2.0
 (LICENSES/Apache-2.0.txt). The build-only CMake wrapper is recorded in
 third_party/patches/openssl/0001-llmp-build.patch.
 
+The native Hugging Face Hub install client (src/install/, linked into llmp only,
+never llmp-runtime; D-114) links libcurl 8.24.0 (third_party/sources.lock.json,
+tag curl-8_24_0), Copyright (c) 1996-2026 Daniel Stenberg and contributors,
+under the curl License. The build-only CMake wrapper is recorded in
+third_party/patches/curl/0001-llmp-build.patch.
+
 Binary packages also carry the notices of the third-party components their
 build incorporates, recorded in docs/licensing.md.

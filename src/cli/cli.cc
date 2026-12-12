@@ -15,6 +15,8 @@
 #include "base/report.h"
 #include "cli/doctor.h"
 #include "cli/import.h"
+#include "cli/install.h"
+#include "cli/management.h"
 #include "cli/mcp_media.h"
 #include "cli/store.h"
 #include "cli/tls.h"
@@ -25,8 +27,13 @@ namespace {
 
 constexpr std::string_view kUsage =
     "Usage: llmp doctor [--config FILE]\n"
+    "       llmp health [--management-url URL]\n"
     "       llmp import SOURCE --store DIRECTORY [--metadata-mib N]\n"
+    "       llmp install <org>/<repo>[@<rev>] [--store DIRECTORY] [--archive DIRECTORY] [--quant PATTERN]\n"
+    "       llmp jobs [JOB_ID | cancel JOB_ID | retry JOB_ID] [--management-url URL]\n"
     "       llmp mcp-media [--endpoint URL] [--api-key KEY] [--timeout SECONDS]\n"
+    "       llmp models [ARTIFACT_ID] [--management-url URL]\n"
+    "       llmp rm <ARTIFACT_ID> [--management-url URL]\n"
     "       llmp store reseal --store DIRECTORY --map FILE [--dry-run] [--events DIRECTORY]\n"
     "       llmp tls export-ca [--config FILE] [--out FILE]\n"
     "       llmp verify [--confine] [--allow-hardlinks] ARTIFACT_OR_STORE\n"
@@ -35,8 +42,13 @@ constexpr std::string_view kUsage =
 
 constexpr std::string_view kHelp =
     "Usage: llmp doctor [--config FILE]\n"
+    "       llmp health [--management-url URL]\n"
     "       llmp import SOURCE --store DIRECTORY [--metadata-mib N]\n"
+    "       llmp install <org>/<repo>[@<rev>] [--store DIRECTORY] [--archive DIRECTORY] [--quant PATTERN]\n"
+    "       llmp jobs [JOB_ID | cancel JOB_ID | retry JOB_ID] [--management-url URL]\n"
     "       llmp mcp-media [--endpoint URL] [--api-key KEY] [--timeout SECONDS]\n"
+    "       llmp models [ARTIFACT_ID] [--management-url URL]\n"
+    "       llmp rm <ARTIFACT_ID> [--management-url URL]\n"
     "       llmp tls export-ca [--config FILE] [--out FILE]\n"
     "       llmp verify [--confine] [--allow-hardlinks] ARTIFACT_OR_STORE\n"
     "       llmp --version\n"
@@ -49,6 +61,7 @@ constexpr std::string_view kHelp =
     "             this host cannot run this build\n"
     "    --config FILE  the node's configuration (default\n"
     "             /etc/llmp/llmp.toml and /etc/llmp/llmp.d/)\n"
+    "  health     query the local management API health endpoint\n"
     "  import     verify a checkpoint and publish a native v1 artifact\n"
     "    --store DIRECTORY  destination artifact store (required)\n"
     "    --metadata-mib N   normalization and writer metadata budget (4096)\n"
@@ -56,6 +69,13 @@ constexpr std::string_view kHelp =
     "    --component NAME  select a registered component mapping (a drafter's: mtp,\n"
     "                       dflash2, eagle3; transformer, vae)\n"
     "    --draft-head IDS   selected draft head token IDs (requires mtp)\n"
+    "  install    download a Hugging Face checkpoint into the archive and import it\n"
+    "    --store DIRECTORY    destination artifact store\n"
+    "    --archive DIRECTORY  destination checkpoints archive\n"
+    "    --quant PATTERN      glob/substring filter for quantization files\n"
+    "  jobs       list, inspect, cancel or retry local management jobs\n"
+    "  models     list or inspect installed artifacts via the management API\n"
+    "  rm         remove an installed artifact after quiescence via the management API\n"
     "  mcp-media  run an MCP JSON-RPC 2.0 media server over stdio\n"
     "    --endpoint URL     llmp HTTP endpoint (default http://127.0.0.1:8114)\n"
     "    --api-key KEY      optional API key for authorization\n"
@@ -109,12 +129,18 @@ int Run(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
     return UsageError(err, "no command or option given");
   }
   const std::string_view command = args.front();
-  if (command != "import" && command != "doctor" && command != "mcp-media" && command != "store" &&
-      command != "tls" && command != "verify" && command != "--version" && command != "--help" &&
-      command != "-h") {
+  if (command != "import" && command != "install" && command != "health" && command != "models" &&
+      command != "jobs" && command != "rm" && command != "doctor" && command != "mcp-media" &&
+      command != "store" && command != "tls" && command != "verify" && command != "--version" &&
+      command != "--help" && command != "-h") {
     return UsageError(err, std::format("unknown command or option '{}'", command));
   }
   if (command == "import") return Import(args.subspan(1), out, err);
+  if (command == "install") return Install(args.subspan(1), out, err);
+  if (command == "health") return Health(args.subspan(1), out, err);
+  if (command == "models") return Models(args.subspan(1), out, err);
+  if (command == "jobs") return Jobs(args.subspan(1), out, err);
+  if (command == "rm") return Remove(args.subspan(1), out, err);
   if (command == "store") return Store(args.subspan(1), out, err);
   if (command == "tls") return Tls(args.subspan(1), out, err);
   if (command == "verify") return Verify(args.subspan(1), out, err);

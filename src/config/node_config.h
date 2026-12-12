@@ -434,10 +434,46 @@ struct TlsConfig {
   std::vector<TlsCertificateConfig> certificates;
 };
 
+// Local management API listener (D-064): `[management]`.
+//   bind             a string or an array of 1 to 16 bind entries; defaults to
+//                    ["127.0.0.1:8115"] (loopback only). Any non-loopback
+//                    binding requires auth_token_file (D-014, D-064).
+//   port             default port when a bind entry omits one: 1-65535,
+//                    default 8115.
+//   auth_token_file  optional absolute path to a bearer token file (secrets
+//                    never inline, D-063). Required for non-loopback binds.
+//   allowed_hosts    optional array of additional configured Host names
+//                    accepted by the DNS-rebinding guard (D-064).
+inline constexpr std::uint16_t kDefaultManagementPort = 8115;
+
+struct ManagementConfig {
+  std::vector<BindEntry> bind = {
+      {.kind = BindEntry::Kind::kAddress,
+       .endpoint = {.address = "127.0.0.1", .ipv6 = false, .port = kDefaultManagementPort}}};
+  std::uint16_t port = kDefaultManagementPort;
+  std::optional<std::filesystem::path> auth_token_file;
+  std::vector<std::string> allowed_hosts;
+};
+
+// Hugging Face Hub client settings (D-114): `[hub]`.
+//   token_file       optional absolute path to a credential file holding the
+//                    HF token (secrets never inline, D-063).
+//   endpoint         optional Hub base URL (default "https://huggingface.co").
+inline constexpr std::string_view kDefaultHubEndpoint = "https://huggingface.co";
+
+struct HubConfig {
+  std::optional<std::filesystem::path> token_file;
+  std::string endpoint{kDefaultHubEndpoint};
+};
+
 struct NodeConfig {
   std::optional<Membership> membership;
   // Where and how the service listens for the chat route.
   ClientConfig client;
+  // Local management API listener (D-064).
+  ManagementConfig management;
+  // Hugging Face Hub settings for `llmp install` (D-114).
+  HubConfig hub;
   MemoryConfig memory;
   TlsConfig tls;
   std::string limits_profile{kLimitsProfile};

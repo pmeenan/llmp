@@ -1,0 +1,778 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "management/server.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cerrno>
+#include <cstring>
+#include <format>
+#include <map>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "base/json.h"
+#include "platform/files.h"
+#include "platform/sockets.h"
+
+namespace llmp::management {
+namespace {
+
+constexpr std::size_t kMaxRequestHeadBytes = 16384;
+constexpr std::size_t kMaxRequestBodyBytes = 1 << 20U;  // 1 MiB
+
+std::string LowerAscii(std::string_view s) {
+  std::string out(s);
+  for (char& c : out) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return out;
+}
+
+std::string_view TrimOws(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+  return s;
+}
+
+std::string JsonEscape(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 2);
+  out.push_back('"');
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':
+        out.append("\\\"");
+        break;
+      case '\\':
+        out.append("\\\\");
+        break;
+      case '\n':
+        out.append("\\n");
+        break;
+      case '\r':
+        out.append("\\r");
+        break;
+      case '\t':
+        out.append("\\t");
+        break;
+      default:
+        if (c < 0x20) {
+          out.append(std::format("\\u{:04x}", static_cast<unsigned>(c)));
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+bool ConstantTimeEquals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  volatile unsigned char diff = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    diff = static_cast<unsigned char>(
+        diff | (static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i])));
+  }
+  return diff == 0;
+}
+
+bool IsValidJobId(std::string_view id) {
+  if (id.empty() || id.size() > 64) return false;
+  return std::ranges::all_of(id, [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '-' || c == '_';
+  });
+}
+
+bool IsValidPortString(std::string_view pstr) {
+  if (pstr.empty() || pstr.size() > 5) return false;
+  unsigned long p = 0;
+  for (char c : pstr) {
+    if (c < '0' || c > '9') return false;
+    p = p * 10 + static_cast<unsigned long>(c - '0');
+  }
+  return p >= 1 && p <= 65535;
+}
+
+bool HasControlOrNul(std::string_view s) {
+  for (unsigned char c : s) {
+    if (c < 0x20 || c == 0x7F) return true;
+  }
+  return false;
+}
+
+bool IsValidArtifactId(std::string_view id) {
+  if (id.size() != 64) return false;
+  return std::ranges::all_of(id, [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+  });
+}
+
+bool IsLoopbackAddress(std::string_view addr) {
+  return addr == "127.0.0.1" || addr == "::1";
+}
+
+std::string_view StatusReason(int status) {
+  switch (status) {
+    case 200:
+      return "OK";
+    case 202:
+      return "Accepted";
+    case 400:
+      return "Bad Request";
+    case 401:
+      return "Unauthorized";
+    case 403:
+      return "Forbidden";
+    case 404:
+      return "Not Found";
+    case 405:
+      return "Method Not Allowed";
+    case 409:
+      return "Conflict";
+    case 413:
+      return "Content Too Large";
+    case 415:
+      return "Unsupported Media Type";
+    default:
+      return "Internal Server Error";
+  }
+}
+
+void SendResponse(int fd, int status, std::string_view json_body) {
+  const std::string resp = std::format(
+      "HTTP/1.1 {} {}\r\n"
+      "Content-Type: application/json\r\n"
+      "Content-Length: {}\r\n"
+      "Cache-Control: no-store\r\n"
+      "X-Content-Type-Options: nosniff\r\n"
+      "Connection: close\r\n"
+      "\r\n{}",
+      status, StatusReason(status), json_body.size(), json_body);
+  std::size_t off = 0;
+  while (off < resp.size()) {
+    const ssize_t n = platform::SendNoSignal(fd, resp.data() + off, resp.size() - off, true);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      break;
+    }
+    off += static_cast<std::size_t>(n);
+  }
+}
+
+void SendError(int fd, int status, std::string_view message) {
+  const std::string body = std::format("{{\"error\":{}}}\n", JsonEscape(message));
+  SendResponse(fd, status, body);
+}
+
+std::uint64_t DirectoryBytes(const std::filesystem::path& dir) {
+  std::uint64_t total = 0;
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
+    if (ec) break;
+    if (entry.is_regular_file(ec) && !ec) {
+      const auto sz = entry.file_size(ec);
+      if (!ec) total += sz;
+    }
+  }
+  return total;
+}
+
+struct ParsedHttpRequest {
+  std::string method;
+  std::string path;
+  std::multimap<std::string, std::string, std::less<>> headers;
+  std::string body;
+};
+
+std::expected<ParsedHttpRequest, std::pair<int, std::string>> ReadHttpRequest(int fd) {
+  constexpr auto kTotalReadTimeout = std::chrono::seconds(10);
+  const auto deadline = std::chrono::steady_clock::now() + kTotalReadTimeout;
+  auto remaining_ms = [&]() -> int {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return 0;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    return static_cast<int>(std::min<long long>(ms, 5000));
+  };
+
+  std::string buf;
+  buf.reserve(4096);
+  std::array<char, 4096> chunk{};
+  std::size_t head_end = std::string::npos;
+
+  while (head_end == std::string::npos) {
+    const int timeout_ms = remaining_ms();
+    if (timeout_ms <= 0) {
+      return std::unexpected(std::pair{400, std::string("request read timed out")});
+    }
+    struct pollfd pfd {.fd = fd, .events = POLLIN, .revents = 0};
+    const int pr = ::poll(&pfd, 1, timeout_ms);
+    if (pr <= 0) {
+      return std::unexpected(std::pair{400, std::string("request read timed out")});
+    }
+    const ssize_t n = ::recv(fd, chunk.data(), chunk.size(), 0);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      return std::unexpected(std::pair{400, std::string("connection closed before request head")});
+    }
+    buf.append(chunk.data(), static_cast<std::size_t>(n));
+    head_end = buf.find("\r\n\r\n");
+    if (head_end == std::string::npos && buf.size() > kMaxRequestHeadBytes) {
+      return std::unexpected(std::pair{413, std::string("request headers too large")});
+    }
+  }
+  if (head_end > kMaxRequestHeadBytes) {
+    return std::unexpected(std::pair{413, std::string("request headers too large")});
+  }
+
+  const std::string_view head(buf.data(), head_end);
+  const std::size_t line_end = head.find("\r\n");
+  const std::string_view req_line =
+      line_end == std::string_view::npos ? head : head.substr(0, line_end);
+  if (HasControlOrNul(req_line)) {
+    return std::unexpected(std::pair{400, std::string("invalid control character in request line")});
+  }
+  const std::size_t sp1 = req_line.find(' ');
+  const std::size_t sp2 = sp1 == std::string_view::npos ? std::string_view::npos
+                                                        : req_line.find(' ', sp1 + 1);
+  if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) {
+    return std::unexpected(std::pair{400, std::string("malformed HTTP request line")});
+  }
+
+  ParsedHttpRequest req;
+  req.method = std::string(req_line.substr(0, sp1));
+  std::string_view target = req_line.substr(sp1 + 1, sp2 - (sp1 + 1));
+  const std::size_t q = target.find('?');
+  req.path = std::string(q == std::string_view::npos ? target : target.substr(0, q));
+
+  std::size_t pos = line_end == std::string_view::npos ? head.size() : line_end + 2;
+  std::size_t content_length = 0;
+  bool seen_content_length = false;
+  while (pos < head.size()) {
+    const std::size_t next = head.find("\r\n", pos);
+    const std::string_view line =
+        next == std::string_view::npos ? head.substr(pos) : head.substr(pos, next - pos);
+    if (HasControlOrNul(line)) {
+      return std::unexpected(std::pair{400, std::string("invalid control character in header")});
+    }
+    const std::size_t colon = line.find(':');
+    if (colon == std::string_view::npos) {
+      return std::unexpected(std::pair{400, std::string("malformed HTTP header")});
+    }
+    const std::string name = LowerAscii(TrimOws(line.substr(0, colon)));
+    const std::string val = std::string(TrimOws(line.substr(colon + 1)));
+    if (name.empty()) {
+      return std::unexpected(std::pair{400, std::string("empty HTTP header name")});
+    }
+    if (name == "transfer-encoding") {
+      return std::unexpected(
+          std::pair{400, std::string("Transfer-Encoding is not supported on management API")});
+    }
+    if (name == "content-length") {
+      if (seen_content_length) {
+        return std::unexpected(std::pair{400, std::string("duplicate Content-Length header")});
+      }
+      seen_content_length = true;
+      if (val.empty()) {
+        return std::unexpected(std::pair{400, std::string("invalid Content-Length")});
+      }
+      std::size_t parsed_len = 0;
+      for (char c : val) {
+        if (c < '0' || c > '9') {
+          return std::unexpected(std::pair{400, std::string("invalid Content-Length")});
+        }
+        parsed_len = parsed_len * 10 + static_cast<std::size_t>(c - '0');
+        if (parsed_len > kMaxRequestBodyBytes) {
+          return std::unexpected(std::pair{413, std::string("request body too large")});
+        }
+      }
+      content_length = parsed_len;
+    }
+    req.headers.emplace(name, val);
+    if (next == std::string_view::npos) break;
+    pos = next + 2;
+  }
+
+  req.body = buf.substr(head_end + 4);
+  while (req.body.size() < content_length) {
+    const int timeout_ms = remaining_ms();
+    if (timeout_ms <= 0) {
+      return std::unexpected(std::pair{400, std::string("request body timed out")});
+    }
+    struct pollfd pfd {.fd = fd, .events = POLLIN, .revents = 0};
+    const int pr = ::poll(&pfd, 1, timeout_ms);
+    if (pr <= 0) {
+      return std::unexpected(std::pair{400, std::string("request body timed out")});
+    }
+    const ssize_t n = ::recv(fd, chunk.data(), chunk.size(), 0);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      return std::unexpected(std::pair{400, std::string("unexpected EOF reading request body")});
+    }
+    req.body.append(chunk.data(), static_cast<std::size_t>(n));
+    if (req.body.size() > kMaxRequestBodyBytes) {
+      return std::unexpected(std::pair{413, std::string("request body too large")});
+    }
+  }
+  if (req.body.size() > content_length) {
+    req.body.resize(content_length);
+  }
+  return req;
+}
+
+}  // namespace
+
+ManagementServer::ManagementServer(ManagementServerConfig config, JobManager& jobs,
+                                   ArtifactLeaseTracker& leases)
+    : config_(std::move(config)), jobs_(jobs), leases_(leases) {}
+
+ManagementServer::~ManagementServer() { Stop(); }
+
+std::expected<void, std::string> ManagementServer::Start() {
+  if (!IsLoopbackAddress(config_.bind_address) &&
+      (!config_.bearer_token || config_.bearer_token->empty())) {
+    return std::unexpected(
+        "non-loopback management bind requires bearer token authentication (D-014, D-064)");
+  }
+
+  const bool is_v6 = config_.bind_address.find(':') != std::string::npos;
+  const int fd = ::socket(is_v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    return std::unexpected(std::format("socket() failed: {}", std::strerror(errno)));
+  }
+  int reuse = 1;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+  if (is_v6) {
+    int v6only = 1;
+    (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    sockaddr_in6 addr{};
+    addr.sin6_family = AF_INET6;
+    addr.sin6_port = htons(config_.port);
+    if (::inet_pton(AF_INET6, config_.bind_address.c_str(), &addr.sin6_addr) != 1) {
+      ::close(fd);
+      return std::unexpected(
+          std::format("invalid IPv6 bind address '{}'", config_.bind_address));
+    }
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+      const int err = errno;
+      ::close(fd);
+      return std::unexpected(std::format("bind([{}]:{}) failed: {}", config_.bind_address,
+                                         config_.port, std::strerror(err)));
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+      bound_port_ = ntohs(addr.sin6_port);
+    }
+  } else {
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(config_.port);
+    if (::inet_pton(AF_INET, config_.bind_address.c_str(), &addr.sin_addr) != 1) {
+      ::close(fd);
+      return std::unexpected(
+          std::format("invalid IPv4 bind address '{}'", config_.bind_address));
+    }
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+      const int err = errno;
+      ::close(fd);
+      return std::unexpected(std::format("bind({}:{}) failed: {}", config_.bind_address,
+                                         config_.port, std::strerror(err)));
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+      bound_port_ = ntohs(addr.sin_port);
+    }
+  }
+
+  if (::listen(fd, 64) != 0) {
+    const int err = errno;
+    ::close(fd);
+    return std::unexpected(std::format("listen() failed: {}", std::strerror(err)));
+  }
+
+  listen_fd_ = fd;
+  stop_.store(false);
+  accept_thread_ = std::thread([this]() { AcceptLoop(); });
+  return {};
+}
+
+void ManagementServer::Stop() {
+  stop_.store(true);
+  if (listen_fd_ >= 0) {
+    ::shutdown(listen_fd_, SHUT_RDWR);
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+  }
+  if (accept_thread_.joinable()) {
+    accept_thread_.join();
+  }
+}
+
+void ManagementServer::AcceptLoop() {
+  while (!stop_.load()) {
+    struct pollfd pfd {.fd = listen_fd_, .events = POLLIN, .revents = 0};
+    const int pr = ::poll(&pfd, 1, 100);
+    if (pr <= 0) continue;
+    const int cfd = ::accept(listen_fd_, nullptr, nullptr);
+    if (cfd < 0) continue;
+    timeval snd_tv{.tv_sec = 5, .tv_usec = 0};
+    (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+    HandleConnection(cfd);
+    ::close(cfd);
+  }
+}
+
+bool ManagementServer::CheckHostAllowed(std::string_view host_header) const {
+  if (host_header.empty()) return false;
+  std::string host = LowerAscii(host_header);
+  // Strip and validate optional port (preserving bracketed IPv6).
+  if (host.starts_with('[')) {
+    const std::size_t rb = host.find(']');
+    if (rb == std::string::npos) return false;
+    if (rb + 1 < host.size()) {
+      if (host[rb + 1] != ':' || !IsValidPortString(std::string_view(host).substr(rb + 2))) {
+        return false;
+      }
+    }
+    host = host.substr(0, rb + 1);
+  } else {
+    const std::size_t colon = host.find(':');
+    if (colon != std::string::npos) {
+      if (!IsValidPortString(std::string_view(host).substr(colon + 1))) {
+        return false;
+      }
+      host = host.substr(0, colon);
+    }
+  }
+  if (host == "127.0.0.1" || host == "localhost" || host == "[::1]") {
+    return true;
+  }
+  for (const std::string& allowed : config_.allowed_hosts) {
+    const std::string low = LowerAscii(allowed);
+    if (host == low || host == "[" + low + "]") return true;
+  }
+  return false;
+}
+
+bool ManagementServer::CheckBearerAuth(std::string_view auth_header) const {
+  if (!config_.bearer_token || config_.bearer_token->empty()) {
+    return true;
+  }
+  constexpr std::string_view kPrefix = "Bearer ";
+  if (!auth_header.starts_with(kPrefix)) return false;
+  return ConstantTimeEquals(auth_header.substr(kPrefix.size()), *config_.bearer_token);
+}
+
+void ManagementServer::HandleConnection(int client_fd) {
+  auto parsed = ReadHttpRequest(client_fd);
+  if (!parsed) {
+    SendError(client_fd, parsed.error().first, parsed.error().second);
+    return;
+  }
+  const ParsedHttpRequest& req = *parsed;
+
+  // --- D-064 Browser Guards (applied to every request before doing any work) ---
+  // 1. Host header DNS-rebinding guard.
+  if (req.headers.count("host") != 1) {
+    SendError(client_fd, 403, "missing or duplicate Host header");
+    return;
+  }
+  const std::string& host_val = req.headers.find("host")->second;
+  if (!CheckHostAllowed(host_val)) {
+    SendError(client_fd, 403, "Host header rejected by loopback DNS-rebinding guard (D-064)");
+    return;
+  }
+
+  // 2. Reject any Origin header (including `null`). No CORS, no preflight.
+  if (req.headers.contains("origin")) {
+    SendError(client_fd, 403, "browser Origin header rejected on management API (D-064)");
+    return;
+  }
+
+  // 3. Reject cross-site or duplicate Sec-Fetch-Site.
+  if (const std::size_t sfs_count = req.headers.count("sec-fetch-site"); sfs_count > 1) {
+    SendError(client_fd, 403, "duplicate Sec-Fetch-Site header rejected (D-064)");
+    return;
+  } else if (sfs_count == 1) {
+    const std::string v = LowerAscii(req.headers.find("sec-fetch-site")->second);
+    if (v != "none" && v != "same-origin") {
+      SendError(client_fd, 403, "Sec-Fetch-Site rejected on management API (D-064)");
+      return;
+    }
+  }
+
+  // 4. Optional bearer token authentication (reject missing or duplicate Authorization).
+  if (config_.bearer_token && !config_.bearer_token->empty()) {
+    if (req.headers.count("authorization") != 1 ||
+        !CheckBearerAuth(req.headers.find("authorization")->second)) {
+      SendError(client_fd, 401, "management API authentication required");
+      return;
+    }
+  }
+
+  // 5. Mutating methods must carry a single Content-Type: application/json (even without a body).
+  const bool is_mutating =
+      req.method == "POST" || req.method == "DELETE" || req.method == "PUT" ||
+      req.method == "PATCH";
+  if (is_mutating) {
+    if (req.headers.count("content-type") != 1) {
+      SendError(client_fd, 415,
+                "mutating management requests require a single Content-Type: application/json "
+                "(D-064)");
+      return;
+    }
+    const auto ct = req.headers.find("content-type");
+    std::string media = LowerAscii(ct->second);
+    if (const std::size_t semi = media.find(';'); semi != std::string::npos) {
+      media = std::string(TrimOws(std::string_view(media).substr(0, semi)));
+    }
+    if (media != "application/json") {
+      SendError(client_fd, 415,
+                "mutating management requests require Content-Type: application/json (D-064)");
+      return;
+    }
+  }
+
+  // --- Route Dispatch (/llmp/v1/...) ---
+
+  // GET /llmp/v1/health
+  if (req.path == "/llmp/v1/health") {
+    if (req.method != "GET") {
+      SendError(client_fd, 405, "method not allowed");
+      return;
+    }
+    std::size_t installed_count = 0;
+    std::error_code ec;
+    if (std::filesystem::is_directory(config_.installed_dir, ec) && !ec) {
+      for (const auto& e : std::filesystem::directory_iterator(config_.installed_dir, ec)) {
+        if (ec) break;
+        if (e.is_directory(ec) && !ec && IsValidArtifactId(e.path().filename().string())) {
+          ++installed_count;
+        }
+      }
+    }
+    std::size_t active_jobs = 0;
+    for (const auto& j : jobs_.ListJobs()) {
+      if (j.status == JobStatus::kQueued || j.status == JobStatus::kRunning) {
+        ++active_jobs;
+      }
+    }
+    const std::string body = std::format(
+        "{{\"api_version\":\"v1\",\"jobs_active\":{},\"models_installed\":{},\"status\":\"ok\"}}\n",
+        active_jobs, installed_count);
+    SendResponse(client_fd, 200, body);
+    return;
+  }
+
+  // GET /llmp/v1/models
+  if (req.path == "/llmp/v1/models") {
+    if (req.method != "GET") {
+      SendError(client_fd, 405, "method not allowed");
+      return;
+    }
+    std::vector<std::string> ids;
+    std::error_code ec;
+    if (std::filesystem::is_directory(config_.installed_dir, ec) && !ec) {
+      for (const auto& e : std::filesystem::directory_iterator(config_.installed_dir, ec)) {
+        if (ec) break;
+        if (e.is_directory(ec) && !ec && IsValidArtifactId(e.path().filename().string())) {
+          ids.push_back(e.path().filename().string());
+        }
+      }
+    }
+    std::ranges::sort(ids);
+    std::ostringstream out;
+    out << "{\"models\":[";
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      if (i > 0) out << ',';
+      const std::filesystem::path dir = config_.installed_dir / ids[i];
+      const std::uint64_t bytes = DirectoryBytes(dir);
+      const bool is_comp = std::filesystem::is_regular_file(dir / "composition.json", ec);
+      out << "{\"active_leases\":" << leases_.ActiveLeases(ids[i]) << ",\"bytes\":" << bytes
+          << ",\"id\":" << JsonEscape(ids[i])
+          << ",\"kind\":" << (is_comp ? "\"composition\"" : "\"artifact\"") << "}";
+    }
+    out << "]}\n";
+    SendResponse(client_fd, 200, out.str());
+    return;
+  }
+
+  // POST /llmp/v1/models/import
+  if (req.path == "/llmp/v1/models/import") {
+    if (req.method != "POST") {
+      SendError(client_fd, 405, "method not allowed");
+      return;
+    }
+    auto doc = base::json::Parse(req.body);
+    if (!doc || !doc->root().is_object()) {
+      SendError(client_fd, 400, "import request body must be a JSON object");
+      return;
+    }
+    const auto src = doc->root().find("source");
+    if (!src || !src->is_string() || src->string().empty()) {
+      SendError(client_fd, 400, "import request requires non-empty string 'source'");
+      return;
+    }
+    std::string conflict_key;
+    if (const auto ck = doc->root().find("conflict_key"); ck && ck->is_string()) {
+      conflict_key = std::string(ck->string());
+    }
+    auto submitted = jobs_.SubmitImportJob(std::filesystem::path(src->string()), conflict_key);
+    if (!submitted) {
+      const int code = submitted.error().find("outside") != std::string::npos ? 403 : 400;
+      SendError(client_fd, code, submitted.error());
+      return;
+    }
+    SendResponse(client_fd, 202, SerializeJobRecord(*submitted));
+    return;
+  }
+
+  // GET or DELETE /llmp/v1/models/{id}
+  constexpr std::string_view kModelsPrefix = "/llmp/v1/models/";
+  if (req.path.starts_with(kModelsPrefix)) {
+    const std::string_view id = std::string_view(req.path).substr(kModelsPrefix.size());
+    if (id.find('/') != std::string_view::npos || !IsValidArtifactId(id)) {
+      SendError(client_fd, 400, "invalid artifact ID");
+      return;
+    }
+    if (req.method == "GET") {
+      const std::filesystem::path dir = config_.installed_dir / id;
+      std::error_code ec;
+      if (!std::filesystem::is_directory(dir, ec) || ec) {
+        SendError(client_fd, 404, "artifact not found");
+        return;
+      }
+      const std::uint64_t bytes = DirectoryBytes(dir);
+      const bool is_comp = std::filesystem::is_regular_file(dir / "composition.json", ec);
+      const std::filesystem::path manifest_file =
+          dir / (is_comp ? "composition.json" : "manifest.json");
+      std::string manifest_raw = "null";
+      if (auto text = platform::ReadSmallFile(manifest_file, std::size_t{4} << 20U)) {
+        if (auto parsed_m = base::json::Parse(*text)) {
+          manifest_raw = *text;
+        }
+      }
+      const auto dep = FindDependentArtifact(config_.installed_dir, id);
+      const std::string body = std::format(
+          "{{\"active_leases\":{},\"bytes\":{},\"dependent\":{},\"id\":{},\"kind\":{},"
+          "\"manifest\":{}}}\n",
+          leases_.ActiveLeases(id), bytes, dep ? JsonEscape(*dep) : std::string("null"),
+          JsonEscape(id), is_comp ? "\"composition\"" : "\"artifact\"", manifest_raw);
+      SendResponse(client_fd, 200, body);
+      return;
+    }
+    if (req.method == "DELETE") {
+      const std::filesystem::path dir = config_.installed_dir / id;
+      std::error_code ec;
+      if (!std::filesystem::is_directory(dir, ec) || ec) {
+        SendError(client_fd, 404, "artifact not found");
+        return;
+      }
+      auto removed =
+          RemoveArtifactQuiesced(config_.installed_dir, id, leases_, config_.quiescence_timeout);
+      if (!removed) {
+        SendError(client_fd, 409, removed.error());
+        return;
+      }
+      SendResponse(client_fd, 200, std::format("{{\"removed\":{}}}\n", JsonEscape(id)));
+      return;
+    }
+    SendError(client_fd, 405, "method not allowed");
+    return;
+  }
+
+  // GET /llmp/v1/jobs
+  if (req.path == "/llmp/v1/jobs") {
+    if (req.method != "GET") {
+      SendError(client_fd, 405, "method not allowed");
+      return;
+    }
+    const auto all = jobs_.ListJobs();
+    std::ostringstream out;
+    out << "{\"jobs\":[";
+    for (std::size_t i = 0; i < all.size(); ++i) {
+      if (i > 0) out << ',';
+      std::string s = SerializeJobRecord(all[i]);
+      if (!s.empty() && s.back() == '\n') s.pop_back();
+      out << s;
+    }
+    out << "]}\n";
+    SendResponse(client_fd, 200, out.str());
+    return;
+  }
+
+  // /llmp/v1/jobs/{id}, /llmp/v1/jobs/{id}/cancel, /llmp/v1/jobs/{id}/retry
+  constexpr std::string_view kJobsPrefix = "/llmp/v1/jobs/";
+  if (req.path.starts_with(kJobsPrefix)) {
+    const std::string_view rest = std::string_view(req.path).substr(kJobsPrefix.size());
+    const std::size_t slash = rest.find('/');
+    const std::string_view job_id =
+        slash == std::string_view::npos ? rest : rest.substr(0, slash);
+    const bool has_slash = slash != std::string_view::npos;
+    const std::string_view action = has_slash ? rest.substr(slash + 1) : std::string_view{};
+
+    if (!IsValidJobId(job_id)) {
+      SendError(client_fd, 400, "invalid job ID");
+      return;
+    }
+    if (!has_slash) {
+      if (req.method != "GET") {
+        SendError(client_fd, 405, "method not allowed");
+        return;
+      }
+      auto job = jobs_.GetJob(job_id);
+      if (!job) {
+        SendError(client_fd, 404, "job not found");
+        return;
+      }
+      SendResponse(client_fd, 200, SerializeJobRecord(*job));
+      return;
+    }
+    if (action == "cancel") {
+      if (req.method != "POST") {
+        SendError(client_fd, 405, "method not allowed");
+        return;
+      }
+      auto cancelled = jobs_.CancelJob(job_id);
+      if (!cancelled) {
+        const int code = cancelled.error().find("not found") != std::string::npos ? 404 : 409;
+        SendError(client_fd, code, cancelled.error());
+        return;
+      }
+      SendResponse(client_fd, 200, SerializeJobRecord(*cancelled));
+      return;
+    }
+    if (action == "retry") {
+      if (req.method != "POST") {
+        SendError(client_fd, 405, "method not allowed");
+        return;
+      }
+      auto retried = jobs_.RetryJob(job_id);
+      if (!retried) {
+        const int code = retried.error().find("not found") != std::string::npos ? 404 : 409;
+        SendError(client_fd, code, retried.error());
+        return;
+      }
+      SendResponse(client_fd, 202, SerializeJobRecord(*retried));
+      return;
+    }
+  }
+
+  SendError(client_fd, 404, "management route not found");
+}
+
+}  // namespace llmp::management
