@@ -247,6 +247,13 @@ std::uint64_t RequestBytes(const ChatRequest& request) {
   if (request.reasoning_effort) {
     bytes += request.reasoning_effort->capacity();
   }
+  if (request.reasoning_summary) {
+    bytes += request.reasoning_summary->capacity();
+  }
+  if (request.structured_output) {
+    bytes += request.structured_output->schema_name.capacity() +
+             request.structured_output->canonical_schema_json.capacity();
+  }
   bytes += request.ignored.capacity() * sizeof(std::string);
   for (const std::string& name : request.ignored) {
     bytes += name.capacity();

@@ -4,8 +4,6 @@
 // Route-owned SSE serialization. The sink consumes one complete event during
 // the call; neither it nor input views are retained. HTTP chunking, request
 // memory, backpressure and cancellation remain the channel's responsibility.
-// Messages is an encoder seam, not an enabled HTTP route. Its request parser,
-// tool extraction, signed reasoning and non-streaming response are still owed.
 #ifndef LLMP_RUNTIME_STREAM_ENCODER_H_
 #define LLMP_RUNTIME_STREAM_ENCODER_H_
 
@@ -26,6 +24,7 @@ enum class StreamRoute : std::uint8_t {
   kChatCompletions,
   kCompletions,
   kMessages,
+  kResponses,
   kGemini,
   kInfill,
 };
@@ -36,6 +35,8 @@ struct StreamIdentity {
   std::string_view id;
   std::string_view model;
   std::int64_t created = 0;
+  std::string_view principal_scope = {};
+  std::string_view session_id = {};
 };
 
 class StreamEncoder {
@@ -43,11 +44,17 @@ class StreamEncoder {
   using Sink = std::function<void(std::string_view)>;
   using Status = std::expected<void, std::string_view>;
 
-  explicit StreamEncoder(StreamRoute route = StreamRoute::kChatCompletions) : route_(route) {}
+  explicit StreamEncoder(StreamRoute route = StreamRoute::kChatCompletions);
+  StreamEncoder(StreamEncoder&&) noexcept;
+  StreamEncoder& operator=(StreamEncoder&&) noexcept;
+  StreamEncoder(const StreamEncoder&) = delete;
+  StreamEncoder& operator=(const StreamEncoder&) = delete;
+  ~StreamEncoder();
 
   // Idempotent: the queue may open the stream before the driver admits it.
   // Messages sends pings until prompt usage is known, then message_start;
-  // OpenAI sends its role immediately. Usage here is the admitted prompt's.
+  // OpenAI Chat sends its role immediately; Responses sends response.created
+  // and response.in_progress immediately.
   Status Start(const StreamIdentity& identity, std::optional<Usage> usage, const Sink& sink);
   // Text comes from the tokenizer's complete UTF-8 output; tool inputs may
   // instead split a UTF-8 character between arbitrary JSON fragments.
@@ -72,22 +79,19 @@ class StreamEncoder {
   std::string ErrorBody(const Error& error) const;
 
  private:
+  struct Extra;
+  Extra& EnsureExtra();
   enum class Block : std::uint8_t { kNone, kThinking, kText, kTool };
-  void CloseBlock(const Sink& sink);
+  void CloseBlock(const StreamIdentity* identity, const Sink& sink);
   std::string ToolDelta(const StreamIdentity& identity, std::string_view delta) const;
-  struct GeminiToolBuffer {
-    std::string name;
-    std::string args;
-  };
   StreamRoute route_;
   bool started_ = false;
   bool ended_ = false;
   Block block_ = Block::kNone;
   std::array<char, 3> tail_{};
   std::uint8_t tail_size_ = 0;
-  std::uint64_t index_ = 0;  // Messages content block, OpenAI tool call
-  // Buffered single tool call for Gemini SSE (allocated only while a tool block is open).
-  std::unique_ptr<GeminiToolBuffer> gemini_tool_;
+  std::uint64_t index_ = 0;  // Messages content block, OpenAI tool call, Responses output_index
+  std::unique_ptr<Extra> extra_;
 };
 
 }  // namespace llmp::runtime::api

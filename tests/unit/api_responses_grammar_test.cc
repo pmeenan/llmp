@@ -1,0 +1,852 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <expected>
+#include <format>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
+#include "base/json.h"
+#include "base/surface_versions.h"
+#include "grammar/compiler.h"
+#include "grammar/matcher.h"
+#include "grammar/tokenizer_adapter.h"
+#include "runtime/api.h"
+#include "runtime/api_responses.h"
+#include "runtime/api_server.h"
+#include "runtime/grammar_constraint.h"
+#include "runtime/reasoning_sig.h"
+#include "runtime/stream_encoder.h"
+
+namespace llmp::runtime {
+namespace {
+
+using ::testing::HasSubstr;
+using ::testing::Not;
+namespace json = base::json;
+
+// Minimal valid 1x1 PNG encoded as base64 data URI.
+constexpr std::string_view kTinyPngDataUri =
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+// ---------------------------------------------------------------------------
+// 1. OpenAI Responses API Parsing & Stateless Validation (D-047)
+// ---------------------------------------------------------------------------
+
+TEST(ResponsesApi, StatelessValidationRejectsStoreAndContinuations) {
+  // store: true -> 400
+  auto r_store_true = api::ParseResponsesRequest(R"({
+    "model": "m", "input": "hello", "store": true
+  })");
+  ASSERT_FALSE(r_store_true.has_value());
+  EXPECT_EQ(r_store_true.error().status, 400);
+  EXPECT_EQ(r_store_true.error().param, "store");
+
+  // non-boolean store -> 400
+  auto r_store_str = api::ParseResponsesRequest(R"({
+    "model": "m", "input": "hello", "store": "false"
+  })");
+  ASSERT_FALSE(r_store_str.has_value());
+  EXPECT_EQ(r_store_str.error().status, 400);
+  EXPECT_EQ(r_store_str.error().param, "store");
+
+  // previous_response_id -> 400
+  auto r_prev = api::ParseResponsesRequest(R"({
+    "model": "m", "input": "hello", "previous_response_id": "resp_123"
+  })");
+  ASSERT_FALSE(r_prev.has_value());
+  EXPECT_EQ(r_prev.error().status, 400);
+  EXPECT_EQ(r_prev.error().param, "previous_response_id");
+
+  // conversation -> 400
+  auto r_conv = api::ParseResponsesRequest(R"({
+    "model": "m", "input": "hello", "conversation": "conv_456"
+  })");
+  ASSERT_FALSE(r_conv.has_value());
+  EXPECT_EQ(r_conv.error().status, 400);
+  EXPECT_EQ(r_conv.error().param, "conversation");
+
+  // store: false or omitted -> OK
+  auto r_ok_false = api::ParseResponsesRequest(R"({
+    "model": "m", "input": "hello", "store": false
+  })");
+  ASSERT_TRUE(r_ok_false.has_value()) << r_ok_false.error().message;
+  EXPECT_EQ(r_ok_false->model, "m");
+
+  auto r_ok_omitted = api::ParseResponsesRequest(R"({
+    "model": "m", "input": "hello"
+  })");
+  ASSERT_TRUE(r_ok_omitted.has_value()) << r_ok_omitted.error().message;
+}
+
+TEST(ResponsesApi, ParsesInstructionsToolsImagesAndFunctionHistory) {
+  const std::string body = std::format(R"({{
+    "model": "alpha",
+    "instructions": "Be concise.",
+    "input": [
+      {{
+        "type": "message",
+        "role": "user",
+        "content": [
+          {{"type": "input_text", "text": "What is in this image?"}},
+          {{"type": "input_image", "image_url": "{}", "detail": "low"}}
+        ]
+      }},
+      {{
+        "type": "function_call",
+        "call_id": "call_weather_1",
+        "name": "get_weather",
+        "arguments": "{{\"city\":\"Paris\"}}"
+      }},
+      {{
+        "type": "function_call_output",
+        "call_id": "call_weather_1",
+        "output": "Sunny, 22C"
+      }}
+    ],
+    "tools": [
+      {{
+        "type": "function",
+        "name": "get_weather",
+        "description": "Lookup weather",
+        "strict": true,
+        "parameters": {{
+          "type": "object",
+          "properties": {{"city": {{"type": "string"}}}},
+          "required": ["city"],
+          "additionalProperties": false
+        }}
+      }}
+    ],
+    "tool_choice": {{"type": "function", "name": "get_weather"}},
+    "parallel_tool_calls": false,
+    "max_output_tokens": 256,
+    "temperature": 0.25,
+    "top_p": 0.9,
+    "reasoning": {{"effort": "high", "summary": "concise"}},
+    "metadata": {{"trace": "ok"}},
+    "stream": true
+  }})",
+                                       kTinyPngDataUri);
+
+  auto req = api::ParseResponsesRequest(body);
+  ASSERT_TRUE(req.has_value()) << req.error().message;
+  EXPECT_EQ(req->model, "alpha");
+  EXPECT_EQ(req->max_tokens, std::optional<std::uint32_t>(256U));
+  EXPECT_DOUBLE_EQ(req->temperature, 0.25);
+  EXPECT_DOUBLE_EQ(req->top_p, 0.9);
+  EXPECT_TRUE(req->stream);
+  EXPECT_EQ(req->reasoning_effort, std::optional<std::string>("high"));
+  EXPECT_EQ(req->reasoning_summary, std::optional<std::string>("concise"));
+  ASSERT_EQ(req->messages.size(), 4U);  // system + user + assistant(call) + tool(output)
+  EXPECT_EQ(req->messages[0].role, api::Role::kSystem);
+  EXPECT_EQ(req->messages[1].role, api::Role::kUser);
+  EXPECT_EQ(req->messages[2].role, api::Role::kAssistant);
+  EXPECT_EQ(req->messages[3].role, api::Role::kTool);
+  ASSERT_NE(req->tools, nullptr);
+  EXPECT_EQ(req->tools->request.size(), 1U);
+  EXPECT_TRUE(req->tools->request.TemplateTools()[0].find("function")->find("strict")->boolean());
+  EXPECT_EQ(req->tools->request.choice().kind, chat::ToolChoiceKind::kNamed);
+  EXPECT_EQ(req->tools->request.choice().name, "get_weather");
+  EXPECT_FALSE(req->tools->request.parallel());
+}
+
+TEST(ResponsesApi, SerializesJsonWithDistinctItemAndCallIdsAndUsage) {
+  const std::string conv_scope = api::MakeConversationScope("alpha");
+  const std::string sig = api::SignReasoningBlock(
+      api::ReasoningSigContext{.principal_scope = {}, .conversation_scope = conv_scope},
+      "checking weather");
+  const std::vector<chat::ToolUsePart> calls = {
+      {.id = "call_1", .name = "get_weather", .input_json = R"({"city":"Paris"})"}};
+  const api::Usage usage{.prompt_tokens = 20,
+                         .completion_tokens = 12,
+                         .cached_tokens = 5,
+                         .cache_write_tokens = 15,
+                         .reasoning_tokens = 4};
+  const std::string json_str = api::ResponsesJson("resp_42", 1700000000, "alpha", "Checking...",
+                                                  "checking weather", api::Finish::kToolCalls,
+                                                  usage, calls, sig);
+  auto doc = json::Parse(json_str);
+  ASSERT_TRUE(doc.has_value()) << json_str;
+  const json::Value root = doc->root();
+  EXPECT_EQ(root.find("id")->string(), "resp_42");
+  EXPECT_EQ(root.find("object")->string(), "response");
+  EXPECT_EQ(root.find("status")->string(), "completed");
+  const json::Value output = *root.find("output");
+  ASSERT_EQ(output.size(), 3U);
+  EXPECT_EQ(output.at(0).find("type")->string(), "reasoning");
+  EXPECT_EQ(output.at(0).find("signature")->string(), sig);
+  EXPECT_EQ(output.at(1).find("type")->string(), "message");
+  EXPECT_EQ(output.at(2).find("type")->string(), "function_call");
+  EXPECT_EQ(output.at(2).find("call_id")->string(), "call_1");
+  // Item id must be distinct from call_id (docs/client-api-baseline.md).
+  EXPECT_NE(output.at(2).find("id")->string(), output.at(2).find("call_id")->string());
+  // Usage breakdown
+  const json::Value u = *root.find("usage");
+  EXPECT_EQ(u.find("input_tokens")->int64(), 20);
+  EXPECT_EQ(u.find("output_tokens")->int64(), 12);
+  EXPECT_EQ(u.find("input_tokens_details")->find("cached_tokens")->int64(), 5);
+  EXPECT_EQ(u.find("output_tokens_details")->find("reasoning_tokens")->int64(), 4);
+  // OpenRouter-compatible reasoning_details
+  const json::Value rd = *root.find("reasoning_details");
+  ASSERT_EQ(rd.size(), 1U);
+  EXPECT_EQ(rd.at(0).find("type")->string(), "reasoning.text");
+  EXPECT_EQ(rd.at(0).find("format")->string(), "unknown");
+  EXPECT_EQ(rd.at(0).find("signature")->string(), sig);
+}
+
+TEST(ResponsesApi, StreamsFullSseLifecycleAndFailEvent) {
+  api::StreamEncoder enc(api::StreamRoute::kResponses);
+  std::vector<std::string> events;
+  const api::StreamEncoder::Sink sink = [&](std::string_view ev) { events.emplace_back(ev); };
+  const api::StreamIdentity id{.id = "resp_stream_1", .model = "alpha", .created = 1700000001};
+  const api::Usage usage{.prompt_tokens = 10,
+                         .completion_tokens = 8,
+                         .cached_tokens = 2,
+                         .reasoning_tokens = 3};
+
+  ASSERT_TRUE(enc.Start(id, std::nullopt, sink));
+  ASSERT_TRUE(enc.Text(id, api::StreamText::kReasoning, "think ", sink));
+  ASSERT_TRUE(enc.Text(id, api::StreamText::kReasoning, "deeply", sink));
+  ASSERT_TRUE(enc.Text(id, api::StreamText::kContent, "Hello ", sink));
+  ASSERT_TRUE(enc.Text(id, api::StreamText::kContent, "world", sink));
+  ASSERT_TRUE(enc.ToolStart(id, "call_abc", "lookup", sink));
+  ASSERT_TRUE(enc.ToolInput(id, R"({"q":)", sink));
+  ASSERT_TRUE(enc.ToolInput(id, R"("hi"})", sink));
+  ASSERT_TRUE(enc.ToolEnd(sink));
+  ASSERT_TRUE(enc.End(id, api::StreamStop::kToolUse, usage, false, sink));
+
+  std::string joined;
+  for (const auto& ev : events) joined += ev;
+  EXPECT_THAT(joined, HasSubstr("event: response.created\n"));
+  EXPECT_THAT(joined, HasSubstr("event: response.in_progress\n"));
+  EXPECT_THAT(joined, HasSubstr("event: response.output_item.added\n"));
+  EXPECT_THAT(joined, HasSubstr("event: response.content_part.added\n"));
+  EXPECT_THAT(joined, HasSubstr("event: response.reasoning_summary_text.delta\n"));
+  EXPECT_THAT(joined, HasSubstr("event: response.reasoning_summary_text.done\n"));
+  EXPECT_THAT(joined, HasSubstr("event: response.output_text.delta\n"));
+  EXPECT_THAT(joined, HasSubstr("event: response.output_text.done\n"));
+  EXPECT_THAT(joined, HasSubstr("event: response.function_call_arguments.delta\n"));
+  EXPECT_THAT(joined, HasSubstr("event: response.function_call_arguments.done\n"));
+  EXPECT_THAT(joined, HasSubstr("event: response.content_part.done\n"));
+  EXPECT_THAT(joined, HasSubstr("event: response.output_item.done\n"));
+  EXPECT_THAT(joined, HasSubstr("event: response.completed\n"));
+  // Responses SSE must NOT terminate with Chat Completions' [DONE].
+  EXPECT_THAT(joined, Not(HasSubstr("data: [DONE]")));
+
+  // Incomplete status on kLength
+  api::StreamEncoder inc(api::StreamRoute::kResponses);
+  std::string inc_out;
+  const api::StreamEncoder::Sink inc_sink = [&](std::string_view ev) { inc_out += ev; };
+  ASSERT_TRUE(inc.Start(id, std::nullopt, inc_sink));
+  ASSERT_TRUE(inc.Text(id, api::StreamText::kContent, "cut", inc_sink));
+  ASSERT_TRUE(inc.End(id, api::StreamStop::kLength, usage, false, inc_sink));
+  EXPECT_THAT(inc_out, HasSubstr("event: response.incomplete\n"));
+  EXPECT_THAT(inc_out, HasSubstr(R"("reason":"max_output_tokens")"));
+
+  // Failed status on Fail()
+  api::StreamEncoder failed(api::StreamRoute::kResponses);
+  std::string fail_out;
+  const api::StreamEncoder::Sink fail_sink = [&](std::string_view ev) { fail_out += ev; };
+  ASSERT_TRUE(failed.Start(id, std::nullopt, fail_sink));
+  failed.Fail(api::Error{.status = 500,
+                         .type = "server_error",
+                         .message = "boom",
+                         .param = {},
+                         .code = "boom"},
+              fail_sink);
+  EXPECT_THAT(fail_out, HasSubstr("event: response.failed\n"));
+  EXPECT_THAT(fail_out, HasSubstr(R"("status":"failed")"));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Protocol Reasoning Completeness & Signed Thinking Blocks (D-043/D-046/D-047)
+// ---------------------------------------------------------------------------
+
+TEST(ReasoningSignature, SignsAndVerifiesWithScopeBinding) {
+  const std::string scope_a = api::MakeConversationScope("model-a", "sess-1");
+  const std::string scope_b = api::MakeConversationScope("model-b", "sess-1");
+  const api::ReasoningSigContext ctx_a{.principal_scope = "p1", .conversation_scope = scope_a};
+  const api::ReasoningSigContext ctx_b{.principal_scope = "p1", .conversation_scope = scope_b};
+  const api::ReasoningSigContext ctx_p2{.principal_scope = "p2", .conversation_scope = scope_a};
+
+  const std::string sig = api::SignReasoningBlock(ctx_a, "step by step");
+  EXPECT_THAT(sig, HasSubstr(std::format("llmp.rsig.v{}.", surface::kReasoningSignatureVersion)));
+  EXPECT_TRUE(api::VerifyReasoningBlock(ctx_a, "step by step", sig));
+  // Tampered content
+  EXPECT_FALSE(api::VerifyReasoningBlock(ctx_a, "step by step!", sig));
+  // Different model/conversation scope
+  EXPECT_FALSE(api::VerifyReasoningBlock(ctx_b, "step by step", sig));
+  // Different principal scope
+  EXPECT_FALSE(api::VerifyReasoningBlock(ctx_p2, "step by step", sig));
+  // Unknown version
+  EXPECT_FALSE(api::VerifyReasoningBlock(ctx_a, "step by step", "llmp.rsig.v99." + sig.substr(13)));
+  // Foreign/malformed signature
+  EXPECT_FALSE(api::VerifyReasoningBlock(ctx_a, "step by step", "EqoBCgIYAhAA"));
+
+  // Domain separation: ("a", "bc") vs ("ab", "c") must never collide.
+  const std::string s_a_bc = api::MakeConversationScope("a", "bc");
+  const std::string s_ab_c = api::MakeConversationScope("ab", "c");
+  EXPECT_NE(s_a_bc, s_ab_c);
+  const std::string sig_domain = api::SignReasoningBlock(
+      api::ReasoningSigContext{.principal_scope = "a", .conversation_scope = "bc"}, "x");
+  EXPECT_FALSE(api::VerifyReasoningBlock(
+      api::ReasoningSigContext{.principal_scope = "ab", .conversation_scope = "c"}, "x",
+      sig_domain));
+}
+
+TEST(ResponsesApi, LongIdSerializationRespectsByteBoundAndReasoningDoesNotLeak) {
+  // Long id with control characters exercises ResponsesJsonBytes quoting bound.
+  const std::string long_id(600, '\x01');
+  const api::Usage usage{.prompt_tokens = 1, .completion_tokens = 1};
+  const std::string json_str = api::ResponsesJson(long_id, 1700000000, "alpha", "ok",
+                                                  std::nullopt, api::Finish::kStop, usage);
+  auto doc = json::Parse(json_str);
+  ASSERT_TRUE(doc.has_value());
+  EXPECT_EQ(doc->root().find("id")->string(), long_id);
+
+  // Reasoning item followed by a user message must not leak onto a later assistant message.
+  auto req = api::ParseResponsesRequest(R"({
+    "model": "alpha",
+    "input": [
+      {"type": "reasoning", "summary": [{"type": "summary_text", "text": "stray"}]},
+      {"type": "message", "role": "user", "content": "q1"},
+      {"type": "message", "role": "assistant", "content": "a1"},
+      {"type": "message", "role": "user", "content": "q2"}
+    ]
+  })");
+  ASSERT_TRUE(req.has_value()) << req.error().message;
+  ASSERT_EQ(req->messages.size(), 3U);
+  EXPECT_FALSE(req->messages[1].reasoning.has_value());
+
+  // Messages strict: true tool with unsupported schema -> 400 unsupported_schema
+  auto bad_msg_tool = api::ParseMessagesRequest(R"({
+    "model": "m",
+    "max_tokens": 32,
+    "tools": [{
+      "name": "f",
+      "strict": true,
+      "input_schema": {"type": "object", "patternProperties": {"^a": {"type": "string"}}}
+    }],
+    "messages": [{"role": "user", "content": "hi"}]
+  })");
+  ASSERT_FALSE(bad_msg_tool.has_value());
+  EXPECT_EQ(bad_msg_tool.error().status, 400);
+  EXPECT_EQ(bad_msg_tool.error().code, "unsupported_schema");
+}
+
+TEST(ReasoningProtocol, MessagesSignedThinkingAndBudgetNotIgnored) {
+  const std::string conv_scope = api::MakeConversationScope("claude-local", "sess-42");
+  const std::string valid_sig = api::SignReasoningBlock(
+      api::ReasoningSigContext{.principal_scope = "p-scope", .conversation_scope = conv_scope},
+      "let me think");
+
+  // Valid signed thinking pass-back + budget_tokens NOT in ignored
+  const std::string good_body = std::format(R"({{
+    "model": "claude-local",
+    "max_tokens": 200,
+    "thinking": {{"type": "enabled", "budget_tokens": 512}},
+    "messages": [
+      {{"role": "user", "content": "hi"}},
+      {{
+        "role": "assistant",
+        "content": [
+          {{"type": "thinking", "thinking": "let me think", "signature": "{}"}},
+          {{"type": "text", "text": "answer"}}
+        ]
+      }},
+      {{"role": "user", "content": "next"}}
+    ]
+  }})",
+                                            valid_sig);
+  auto req = api::ParseMessagesRequest(good_body, nullptr, true, "p-scope", "sess-42");
+  ASSERT_TRUE(req.has_value()) << req.error().message;
+  EXPECT_EQ(req->thinking_budget_tokens, std::optional<std::uint32_t>(512U));
+  EXPECT_TRUE(req->ignored.empty()) << "thinking.budget_tokens must not be recorded in ignored";
+
+  // Cross-conversation rejection (different session_id)
+  auto cross_sess = api::ParseMessagesRequest(good_body, nullptr, true, "p-scope", "sess-OTHER");
+  ASSERT_FALSE(cross_sess.has_value());
+  EXPECT_EQ(cross_sess.error().status, 400);
+  EXPECT_THAT(cross_sess.error().message, HasSubstr("bound to a different conversation"));
+
+  // Cross-principal rejection
+  auto cross_principal =
+      api::ParseMessagesRequest(good_body, nullptr, true, "other-principal", "sess-42");
+  ASSERT_FALSE(cross_principal.has_value());
+  EXPECT_EQ(cross_principal.error().status, 400);
+  EXPECT_THAT(cross_principal.error().message, HasSubstr("bound to a different conversation"));
+
+  // MessageJson emits signature and cache_creation_input_tokens
+  const api::Usage u{.prompt_tokens = 30,
+                     .completion_tokens = 10,
+                     .cached_tokens = 10,
+                     .cache_write_tokens = 20};
+  const std::string msg_json = api::MessageJson("msg_1", "claude-local", "answer",
+                                                api::Finish::kStop, u, {}, "let me think",
+                                                std::nullopt, valid_sig);
+  auto doc = json::Parse(msg_json);
+  ASSERT_TRUE(doc.has_value()) << msg_json;
+  EXPECT_EQ(doc->root().find("content")->at(0).find("signature")->string(), valid_sig);
+  EXPECT_EQ(doc->root().find("usage")->find("cache_creation_input_tokens")->int64(), 20);
+  EXPECT_EQ(doc->root().find("usage")->find("cache_read_input_tokens")->int64(), 10);
+}
+
+TEST(ReasoningProtocol, ChatReasoningRequestObjectAndDetailsPassBack) {
+  const std::string conv_scope = api::MakeConversationScope("alpha");
+  const std::string sig = api::SignReasoningBlock(
+      api::ReasoningSigContext{.principal_scope = {}, .conversation_scope = conv_scope},
+      "first thought");
+
+  // OpenRouter reasoning request object + reasoning_details pass-back
+  const std::string body = std::format(R"({{
+    "model": "alpha",
+    "reasoning": {{"effort": "medium", "max_tokens": 256, "exclude": true, "enabled": true}},
+    "messages": [
+      {{"role": "user", "content": "q1"}},
+      {{
+        "role": "assistant",
+        "content": "a1",
+        "reasoning_details": [
+          {{"type": "reasoning.text", "text": "first thought", "format": "unknown", "signature": "{}"}}
+        ]
+      }},
+      {{"role": "user", "content": "q2"}}
+    ]
+  }})",
+                                       sig);
+  auto req = api::ParseChatRequest(body);
+  ASSERT_TRUE(req.has_value()) << req.error().message;
+  EXPECT_EQ(req->reasoning_effort, std::optional<std::string>("medium"));
+  EXPECT_EQ(req->thinking_budget_tokens, std::optional<std::uint32_t>(256U));
+  EXPECT_TRUE(req->exclude_reasoning);
+  EXPECT_EQ(req->enable_thinking, std::optional<bool>(true));
+  ASSERT_EQ(req->messages.size(), 3U);
+  EXPECT_EQ(req->messages[1].reasoning, std::optional<std::string>("first thought"));
+
+  // Top-level reasoning_effort and enable_thinking
+  auto top = api::ParseChatRequest(R"({
+    "model": "alpha",
+    "reasoning_effort": "low",
+    "enable_thinking": false,
+    "messages": [{"role": "user", "content": "hi"}]
+  })");
+  ASSERT_TRUE(top.has_value()) << top.error().message;
+  EXPECT_EQ(top->reasoning_effort, std::optional<std::string>("low"));
+  EXPECT_EQ(top->enable_thinking, std::optional<bool>(false));
+
+  // Tampered reasoning_details signature -> 400
+  const std::string tampered = R"({
+    "model": "alpha",
+    "messages": [
+      {"role": "user", "content": "q1"},
+      {
+        "role": "assistant",
+        "content": "a1",
+        "reasoning_details": [
+          {"type": "reasoning.text", "text": "tampered", "format": "unknown", "signature": "llmp.rsig.v1.0000000000000000000000000000000000000000000000000000000000000000"}
+        ]
+      },
+      {"role": "user", "content": "q2"}
+    ]
+  })";
+  auto bad = api::ParseChatRequest(tampered);
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_EQ(bad.error().status, 400);
+  EXPECT_THAT(bad.error().message, HasSubstr("bound to a different conversation"));
+
+  // CompletionJson emits reasoning_details + prompt_tokens_details.cache_write_tokens
+  const api::Usage u{.prompt_tokens = 15,
+                     .completion_tokens = 5,
+                     .cached_tokens = 5,
+                     .cache_write_tokens = 10};
+  const std::string comp = api::CompletionJson("chatcmpl-1", 1700000000, "alpha", "hello",
+                                               "first thought", api::Finish::kStop, u, {}, {},
+                                               nullptr, sig);
+  auto doc = json::Parse(comp);
+  ASSERT_TRUE(doc.has_value()) << comp;
+  const json::Value msg = *doc->root().find("choices")->at(0).find("message");
+  EXPECT_EQ(msg.find("reasoning")->string(), "first thought");
+  ASSERT_TRUE(msg.find("reasoning_details").has_value());
+  EXPECT_EQ(msg.find("reasoning_details")->at(0).find("signature")->string(), sig);
+  EXPECT_EQ(doc->root().find("usage")->find("prompt_tokens_details")->find("cache_write_tokens")->int64(),
+            10);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Constrained Output Front-Door Parsing, Validation & xgrammar Execution
+// ---------------------------------------------------------------------------
+
+TEST(ConstrainedOutput, ParsesAllProtocolSpellingsAndRefusesUnsupportedSchemas) {
+  // Chat Completions: response_format json_object
+  auto rf_obj = api::ParseChatRequest(R"({
+    "model": "m",
+    "response_format": {"type": "json_object"},
+    "messages": [{"role": "user", "content": "hi"}]
+  })");
+  ASSERT_TRUE(rf_obj.has_value()) << rf_obj.error().message;
+  ASSERT_TRUE(rf_obj->structured_output.has_value());
+  EXPECT_EQ(rf_obj->structured_output->kind, api::ResponseFormatKind::kJsonObject);
+
+  // Chat Completions: response_format json_schema
+  auto rf_schema = api::ParseChatRequest(R"({
+    "model": "m",
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "person",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+          "required": ["name", "age"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "messages": [{"role": "user", "content": "hi"}]
+  })");
+  ASSERT_TRUE(rf_schema.has_value()) << rf_schema.error().message;
+  ASSERT_TRUE(rf_schema->structured_output.has_value());
+  EXPECT_EQ(rf_schema->structured_output->kind, api::ResponseFormatKind::kJsonSchema);
+  EXPECT_EQ(rf_schema->structured_output->schema_name, "person");
+
+  // Chat Completions: vLLM structured_outputs.json
+  auto vllm_so = api::ParseChatRequest(R"({
+    "model": "m",
+    "structured_outputs": {
+      "json": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+    },
+    "messages": [{"role": "user", "content": "hi"}]
+  })");
+  ASSERT_TRUE(vllm_so.has_value()) << vllm_so.error().message;
+  ASSERT_TRUE(vllm_so->structured_output.has_value());
+  EXPECT_EQ(vllm_so->structured_output->kind, api::ResponseFormatKind::kJsonSchema);
+
+  // Anthropic Messages: output_config.format
+  auto msg_so = api::ParseMessagesRequest(R"({
+    "model": "m",
+    "max_tokens": 64,
+    "output_config": {
+      "format": {
+        "type": "json_schema",
+        "schema": {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
+      }
+    },
+    "messages": [{"role": "user", "content": "hi"}]
+  })");
+  ASSERT_TRUE(msg_so.has_value()) << msg_so.error().message;
+  ASSERT_TRUE(msg_so->structured_output.has_value());
+  EXPECT_EQ(msg_so->structured_output->kind, api::ResponseFormatKind::kJsonSchema);
+
+  // Responses: text.format json_schema
+  auto resp_so = api::ParseResponsesRequest(R"({
+    "model": "m",
+    "input": "hi",
+    "text": {
+      "format": {
+        "type": "json_schema",
+        "name": "out",
+        "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+      }
+    }
+  })");
+  ASSERT_TRUE(resp_so.has_value()) << resp_so.error().message;
+  ASSERT_TRUE(resp_so->structured_output.has_value());
+  EXPECT_EQ(resp_so->structured_output->kind, api::ResponseFormatKind::kJsonSchema);
+
+  // Refusal of unsupported schema construct (`not`) with 400 unsupported_schema on all routes
+  auto bad_chat = api::ParseChatRequest(R"({
+    "model": "m",
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {"name": "bad", "schema": {"not": {"type": "string"}}}
+    },
+    "messages": [{"role": "user", "content": "hi"}]
+  })");
+  ASSERT_FALSE(bad_chat.has_value());
+  EXPECT_EQ(bad_chat.error().status, 400);
+  EXPECT_EQ(bad_chat.error().code, "unsupported_schema");
+
+  auto bad_msg = api::ParseMessagesRequest(R"({
+    "model": "m",
+    "max_tokens": 32,
+    "output_config": {
+      "format": {"type": "json_schema", "schema": {"if": {"type": "string"}, "then": {"minLength": 1}}}
+    },
+    "messages": [{"role": "user", "content": "hi"}]
+  })");
+  ASSERT_FALSE(bad_msg.has_value());
+  EXPECT_EQ(bad_msg.error().status, 400);
+  EXPECT_EQ(bad_msg.error().code, "unsupported_schema");
+
+  auto bad_resp = api::ParseResponsesRequest(R"({
+    "model": "m",
+    "input": "hi",
+    "text": {
+      "format": {"type": "json_schema", "name": "bad", "schema": {"$ref": "https://example.com/a.json"}}
+    }
+  })");
+  ASSERT_FALSE(bad_resp.has_value());
+  EXPECT_EQ(bad_resp.error().status, 400);
+  EXPECT_EQ(bad_resp.error().code, "unsupported_schema");
+
+  // Strict tool with unsupported schema -> 400 unsupported_schema
+  auto bad_tool = api::ParseChatRequest(R"({
+    "model": "m",
+    "tools": [{
+      "type": "function",
+      "function": {
+        "name": "f",
+        "strict": true,
+        "parameters": {"type": "object", "patternProperties": {"^a": {"type": "string"}}}
+      }
+    }],
+    "messages": [{"role": "user", "content": "hi"}]
+  })");
+  ASSERT_FALSE(bad_tool.has_value());
+  EXPECT_EQ(bad_tool.error().status, 400);
+  EXPECT_EQ(bad_tool.error().code, "unsupported_schema");
+}
+
+TEST(ConstrainedOutput, TriggerSequenceLeavesReasoningFreeThenEnforcesJsonSchema) {
+  // Build a small raw vocabulary with ASCII chars + <think>, </think>, <eos>.
+  grammar::RawVocabularySpec vspec;
+  vspec.tokens = {"<eos>", "<think>", "</think>"};
+  for (int c = 32; c < 127; ++c) {
+    vspec.tokens.emplace_back(1, static_cast<char>(c));
+  }
+  vspec.stop_token_ids = {0};
+  auto vocab = grammar::VocabularyAdapter::FromRaw(vspec);
+  ASSERT_TRUE(vocab.has_value()) << vocab.error().message;
+
+  auto req = api::ParseChatRequest(R"({
+    "model": "m",
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "flag",
+        "schema": {
+          "type": "object",
+          "properties": {"ok": {"type": "boolean"}},
+          "required": ["ok"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "messages": [{"role": "user", "content": "hi"}]
+  })");
+  ASSERT_TRUE(req.has_value()) << req.error().message;
+
+  auto spec = BuildGrammarSpec(*req);
+  ASSERT_TRUE(spec.has_value());
+  EXPECT_EQ(spec->kind, grammar::GrammarKind::kJsonSchema);
+
+  auto handle = SharedGrammarCompiler().CompileAsync(*vocab, *spec);
+  auto compiled = handle.Wait();
+  ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+
+  // Trigger sequence "</think>" keeps reasoning completely unconstrained.
+  auto opts = BuildMatcherOptions(*req, "</think>");
+  ASSERT_EQ(opts.trigger_sequence, std::optional<std::string>("</think>"));
+
+  auto constraint = GrammarConstraint::Create(*compiled, std::move(opts));
+  ASSERT_TRUE(constraint.has_value()) << constraint.error();
+  EXPECT_FALSE(constraint->IsTriggered());
+
+  const auto token_id = [&](std::string_view s) -> std::int32_t {
+    for (std::size_t i = 0; i < vspec.tokens.size(); ++i) {
+      if (vspec.tokens[i] == s) return static_cast<std::int32_t>(i);
+    }
+    return -1;
+  };
+
+  // Before "</think>", MaskLogits returns false and leaves arbitrary text tokens unmasked.
+  std::vector<float> logits(vspec.tokens.size(), 1.0F);
+  EXPECT_FALSE(constraint->MaskLogits(logits));
+  for (float v : logits) EXPECT_FLOAT_EQ(v, 1.0F);
+
+  // Accept "<think>", "a", "b", "</think>"
+  EXPECT_TRUE(constraint->AcceptToken(token_id("<think>")));
+  EXPECT_TRUE(constraint->AcceptToken(token_id("a")));
+  EXPECT_TRUE(constraint->AcceptToken(token_id("b")));
+  EXPECT_FALSE(constraint->IsTriggered());
+  EXPECT_TRUE(constraint->AcceptToken(token_id("</think>")));
+  EXPECT_TRUE(constraint->IsTriggered());
+
+  // Now grammar masking is active: '{' is allowed, 'a' is masked to -infinity!
+  logits.assign(vspec.tokens.size(), 1.0F);
+  EXPECT_TRUE(constraint->MaskLogits(logits));
+  EXPECT_TRUE(std::isfinite(logits[static_cast<std::size_t>(token_id("{"))]));
+  EXPECT_EQ(logits[static_cast<std::size_t>(token_id("a"))],
+            -std::numeric_limits<float>::infinity());
+
+  // Walk through valid JSON: {"ok":true}
+  for (char ch : std::string_view(R"({"ok":true})")) {
+    const std::int32_t tid = token_id(std::string_view(&ch, 1));
+    logits.assign(vspec.tokens.size(), 1.0F);
+    EXPECT_TRUE(constraint->MaskLogits(logits));
+    EXPECT_TRUE(std::isfinite(logits[static_cast<std::size_t>(tid)]))
+        << "expected allowed char: " << ch;
+    EXPECT_TRUE(constraint->AcceptToken(tid));
+  }
+  EXPECT_TRUE(constraint->IsCompleted());
+}
+
+TEST(ConstrainedOutput, StrictToolArgumentsGrammarEnforcesToolSchema) {
+  auto req = api::ParseResponsesRequest(R"({
+    "model": "m",
+    "input": "get weather",
+    "tools": [{
+      "type": "function",
+      "name": "get_weather",
+      "strict": true,
+      "parameters": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+        "additionalProperties": false
+      }
+    }],
+    "tool_choice": {"type": "function", "name": "get_weather"}
+  })");
+  ASSERT_TRUE(req.has_value()) << req.error().message;
+  auto spec = BuildGrammarSpec(*req);
+  ASSERT_TRUE(spec.has_value());
+  EXPECT_EQ(spec->kind, grammar::GrammarKind::kStrictToolArguments);
+}
+
+// ---------------------------------------------------------------------------
+// 4. End-to-End HTTP Round-Trip for POST /v1/responses on api::Server
+// ---------------------------------------------------------------------------
+
+class ResponsesFakeBackend final : public api::Backend {
+ public:
+  std::vector<api::ModelInfo> Models() const override {
+    api::ModelInfo m;
+    m.name = "alpha";
+    m.chat = true;
+    m.context = 4096;
+    m.tools = true;
+    m.thinking = true;
+    return {m};
+  }
+  std::expected<api::Completion, api::Error> Complete(const api::ChatRequest& request,
+                                                      api::Exchange& exchange) override {
+    (void)request;
+    if (!exchange.Admit({.prompt_tokens = 12, .max_tokens = 32, .swap_bytes = 0, .floors = {}})) {
+      return api::Completion{};
+    }
+    if (!exchange.Reasoning("pondering")) return api::Completion{};
+    if (!exchange.Content("hello from responses")) return api::Completion{};
+    if (request.tools) {
+      (void)exchange.ToolCall(
+          chat::ToolUsePart{.id = "t1", .name = "ping", .input_json = R"({"x":1})"});
+    }
+    return api::Completion{
+        .completion_tokens = 6, .cached_tokens = 4, .cache_write_tokens = 8, .stopped = true};
+  }
+};
+
+std::string HttpExchange(std::uint16_t port, std::string_view raw_request) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  EXPECT_GE(fd, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  EXPECT_EQ(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+  std::size_t sent = 0;
+  while (sent < raw_request.size()) {
+    const ssize_t n = ::send(fd, raw_request.data() + sent, raw_request.size() - sent, 0);
+    if (n <= 0) break;
+    sent += static_cast<std::size_t>(n);
+  }
+  std::string resp;
+  std::array<char, 4096> buf{};
+  for (;;) {
+    const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
+    if (n <= 0) break;
+    resp.append(buf.data(), static_cast<std::size_t>(n));
+  }
+  ::close(fd);
+  return resp;
+}
+
+TEST(ResponsesServer, ServesJsonSseAndStatelessErrorsOverHttp) {
+  ResponsesFakeBackend backend;
+  api::ServerOptions opts;
+  opts.bind = {config::ClientEndpoint{.address = "127.0.0.1", .port = 0}};
+  api::Server server(backend, std::move(opts));
+  auto ports = server.Listen();
+  ASSERT_TRUE(ports.has_value()) << ports.error();
+  ASSERT_EQ(ports->size(), 1U);
+  const std::uint16_t port = (*ports)[0];
+
+  const int wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  ASSERT_GE(wake_fd, 0);
+  std::thread runner([&] {
+    (void)server.Run(wake_fd, [&] {
+      std::uint64_t v = 0;
+      return ::read(wake_fd, &v, sizeof(v)) > 0;
+    });
+  });
+
+  const auto post = [&](std::string_view body) {
+    return HttpExchange(
+        port, std::format("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                          "Content-Type: application/json\r\nContent-Length: {}\r\n"
+                          "Connection: close\r\n\r\n{}",
+                          port, body.size(), body));
+  };
+
+  // 1. Non-streaming JSON response
+  const std::string json_resp = post(R"({"model":"alpha","input":"hi","store":false})");
+  EXPECT_THAT(json_resp, HasSubstr("HTTP/1.1 200 OK"));
+  const auto sep = json_resp.find("\r\n\r\n");
+  ASSERT_NE(sep, std::string::npos);
+  auto doc = json::Parse(std::string_view(json_resp).substr(sep + 4));
+  ASSERT_TRUE(doc.has_value()) << json_resp;
+  EXPECT_EQ(doc->root().find("object")->string(), "response");
+  EXPECT_EQ(doc->root().find("status")->string(), "completed");
+  EXPECT_THAT(doc->root().find("id")->string(), HasSubstr("resp_"));
+
+  // 2. Streaming SSE response
+  const std::string sse_resp = post(R"({"model":"alpha","input":"hi","stream":true})");
+  EXPECT_THAT(sse_resp, HasSubstr("HTTP/1.1 200 OK"));
+  EXPECT_THAT(sse_resp, HasSubstr("text/event-stream"));
+  EXPECT_THAT(sse_resp, HasSubstr("event: response.created"));
+  EXPECT_THAT(sse_resp, HasSubstr("event: response.output_text.delta"));
+  EXPECT_THAT(sse_resp, HasSubstr("event: response.completed"));
+
+  // 3. Stateless refusal (store: true -> 400)
+  const std::string err_resp = post(R"({"model":"alpha","input":"hi","store":true})");
+  EXPECT_THAT(err_resp, HasSubstr("HTTP/1.1 400 Bad Request"));
+  EXPECT_THAT(err_resp, HasSubstr(R"("param":"store")"));
+
+  const std::uint64_t one = 1;
+  EXPECT_EQ(::write(wake_fd, &one, sizeof(one)), static_cast<ssize_t>(sizeof(one)));
+  runner.join();
+  ::close(wake_fd);
+}
+
+}  // namespace
+}  // namespace llmp::runtime

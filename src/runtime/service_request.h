@@ -84,6 +84,7 @@ struct ChatPrompt {
   bool reasoning = false;
   bool may_reason = false;  // ChatRenderOptions::may_reason
   std::shared_ptr<ChatTools> tools;
+  std::shared_ptr<GrammarConstraint> grammar;
   std::shared_ptr<ChatOutputMemory> output_charge;
   // NOLINTBEGIN(readability-redundant-member-init)
   // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in

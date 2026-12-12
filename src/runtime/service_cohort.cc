@@ -855,6 +855,7 @@ std::expected<void, std::string> NodeBackend::Advance(
     const bool defer = can_overlap && frame->literal == nullptr &&
                        frame->request.stop == nullptr && !frame->output.has_logprobs() &&
                        !(frame->rendered.tools && frame->rendered.tools->sampling) &&
+                       !frame->rendered.grammar &&
                        !frame->exchange.Paused() && !frame->exchange.Yielding();
     frame->output.SetDeferDrain(defer);
     frame->generation_session->SetDisablePipeline(frame->request.stop != nullptr ||
@@ -958,12 +959,17 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
       frame.generation_session->Cancel();
     }
     if (auto finished = frame.generation_session->Finish(); !finished && !frame.error) {
-      frame.error =
-          frame.options.tool_sampling && frame.options.tool_sampling->refused()
-              ? Failure(500,
-                        "the generation was refused by its tool constraint: " + finished.error(),
-                        "tool_output_invalid")
-              : Failure(500, "the generation failed: " + finished.error());
+      if (frame.options.tool_sampling && frame.options.tool_sampling->refused()) {
+        frame.error = Failure(
+            500, "the generation was refused by its tool constraint: " + finished.error(),
+            "tool_output_invalid");
+      } else if (frame.options.grammar_constraint && frame.options.grammar_constraint->refused()) {
+        frame.error = Failure(
+            500, "the generation was refused by its grammar constraint: " + finished.error(),
+            "grammar_output_invalid");
+      } else {
+        frame.error = Failure(500, "the generation failed: " + finished.error());
+      }
     }
   }
   const auto peers =
@@ -1051,9 +1057,14 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
   if (!frame.error && ladder_ != nullptr) {
     ladder_->Served(frame.model.name());  // a later hang may reset it again
   }
+  const std::uint32_t final_cached = frame.literal != nullptr ? 0 : frame.reused;
+  const auto prompt_len = static_cast<std::uint32_t>(frame.rendered.tokens().size());
+  const std::uint32_t cache_write =
+      (frame.literal == nullptr && prompt_len > final_cached) ? (prompt_len - final_cached) : 0;
   api::Completion result{
       .completion_tokens = static_cast<std::uint32_t>(frame.generation.tokens.size()),
-      .cached_tokens = frame.literal != nullptr ? 0 : frame.reused,
+      .cached_tokens = final_cached,
+      .cache_write_tokens = cache_write,
       .stopped = frame.rendered.max_tokens == 0 || frame.generation.stopped,
       .literal = std::move(literal_result),
       .yielded = std::move(yielded),
@@ -1270,7 +1281,8 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> NodeBackend::Wor
       (*begun)->SetContinuationRows(
           PromptTargetRows(frame.options.max_tokens, frame.generation.tokens.size(), frame.resume),
           (frame.options.sampling && frame.options.sampling->temperature > 0) ||
-              frame.options.tool_sampling != nullptr);
+              frame.options.tool_sampling != nullptr ||
+              frame.options.grammar_constraint != nullptr);
     }
     return begun;
   };

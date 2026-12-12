@@ -965,15 +965,15 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
   if (request.path != "/v1/chat/completions" && request.path != "/v1/completions" &&
       request.path != "/v1/fim/completions" && request.path != "/infill" &&
       request.path != "/v1/messages" && request.path != "/v1/messages/count_tokens" &&
-      request.path != "/v1/systemone" && request.path != "/v1/embeddings" &&
-      request.path != "/v1/images/generations" && request.path != "/v1/images/edits" &&
-      request.path != "/v1/audio/speech" && request.path != "/v1/audio/transcriptions" &&
-      request.path != "/sdapi/v1/txt2img" && request.path != "/sdapi/v1/img2img" &&
-      request.path != "/v1/videos") {
+      request.path != "/v1/responses" && request.path != "/v1/systemone" &&
+      request.path != "/v1/embeddings" && request.path != "/v1/images/generations" &&
+      request.path != "/v1/images/edits" && request.path != "/v1/audio/speech" &&
+      request.path != "/v1/audio/transcriptions" && request.path != "/sdapi/v1/txt2img" &&
+      request.path != "/sdapi/v1/img2img" && request.path != "/v1/videos") {
     return refuse(Refusal(404,
                           "no such route; this runtime serves /v1/chat/completions, "
-                          "/v1/completions, /v1/messages, /v1/systemone, /v1/embeddings, "
-                          "/v1/images/generations, "
+                          "/v1/completions, /v1/messages, /v1/responses, /v1/systemone, "
+                          "/v1/embeddings, /v1/images/generations, "
                           "/v1/images/edits, /v1/audio/speech, /v1/audio/transcriptions, "
                           "/sdapi/v1/txt2img, /sdapi/v1/img2img, /v1/videos and /v1/models"));
   }
@@ -1355,6 +1355,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
   if (const std::string* sid = request.Find("x-claude-code-session-id")) {
     parse->claude_session_id = std::string(TrimOws(*sid).substr(0, 128));
   }
+  channel->principal_scope = parse->principal_scope;
+  channel->session_id = parse->claude_session_id;
   if (const std::string* aid = request.Find("x-claude-code-agent-id")) {
     parse->claude_agent_id = std::string(TrimOws(*aid).substr(0, 128));
   }

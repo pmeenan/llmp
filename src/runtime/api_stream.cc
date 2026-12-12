@@ -16,7 +16,9 @@
 #include <utility>
 #include <vector>
 
+#include "runtime/api_responses.h"
 #include "runtime/api_server_internal.h"
+#include "runtime/reasoning_sig.h"
 
 namespace llmp::runtime::api {
 using server_detail::kJson;
@@ -241,10 +243,26 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
     EmitLocked(text_.Finish());  // non-streaming: only local strings
     usage_.completion_tokens = result->completion_tokens;
     usage_.cached_tokens = result->cached_tokens;
+    usage_.cache_write_tokens = result->cache_write_tokens;
     usage_.llmp = result->media_fit;
     const Finish finish = FinishReason(text_.stopped(), result->stopped, tool_count_);
     const std::optional<std::string_view> reasoning_view =
-        reasoning_.empty() ? std::nullopt : std::optional<std::string_view>(reasoning_);
+        (reasoning_.empty() || pending_.request.exclude_reasoning)
+            ? std::nullopt
+            : std::optional<std::string_view>(reasoning_);
+    std::string reasoning_sig_storage;
+    std::optional<std::string_view> reasoning_sig_view;
+    if (reasoning_view) {
+      const std::string conv_scope = MakeConversationScope(
+          pending_.request.model,
+          pending_.route == Route::kMessages ? std::string_view(pending_.request.claude_session_id)
+                                             : std::string_view{});
+      reasoning_sig_storage = SignReasoningBlock(
+          ReasoningSigContext{.principal_scope = pending_.request.principal_scope,
+                              .conversation_scope = conv_scope},
+          *reasoning_view);
+      reasoning_sig_view = reasoning_sig_storage;
+    }
     const std::optional<std::string_view> stop_seq_view =
         text_.stop_sequence() ? std::optional<std::string_view>(*text_.stop_sequence())
                               : std::nullopt;
@@ -255,8 +273,9 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       // A transcription's body (slice P4b): its formats', charged below
       // as it goes to the socket.
     } else if (pending_.route == Route::kMessages) {
-      const auto bound = MessageJsonBytes(channel_.id, pending_.request.model, content_,
-                                          tool_calls_, reasoning_view, stop_seq_view);
+      const auto bound =
+          MessageJsonBytes(channel_.id, pending_.request.model, content_, tool_calls_,
+                           reasoning_view, stop_seq_view, reasoning_sig_view);
       std::uint64_t peak = 0;
       funded = bound &&
                !__builtin_add_overflow(std::uint64_t{*bound}, 512 + usage_.llmp.size(), &peak) &&
@@ -273,11 +292,22 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       if (!funded)
         body = std::unexpected(
             MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
+    } else if (pending_.route == Route::kResponses) {
+      const auto bound =
+          ResponsesJsonBytes(channel_.id, pending_.request.model, content_, reasoning_view,
+                             tool_calls_, reasoning_sig_view);
+      std::uint64_t peak = 0;
+      funded = bound &&
+               !__builtin_add_overflow(std::uint64_t{*bound}, 512 + usage_.llmp.size(), &peak) &&
+               body_charge.Add(*server_.memory_, peak);
+      if (!funded)
+        body = std::unexpected(
+            MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
     } else if (!pending_.literal || pending_.route == Route::kFimCompletions ||
                pending_.route == Route::kInfill) {
-      const auto bound =
-          CompletionJsonBytes(channel_.id, pending_.request.model, content_, reasoning_view,
-                              tool_calls_, {}, pending_.request.chat_logprobs ? &scores_ : nullptr);
+      const auto bound = CompletionJsonBytes(
+          channel_.id, pending_.request.model, content_, reasoning_view, tool_calls_, {},
+          pending_.request.chat_logprobs ? &scores_ : nullptr, reasoning_sig_view);
       std::uint64_t stop_extra = 0;
       bool stop_ok = true;
       if (pending_.route == Route::kInfill && stop_seq_view) {
@@ -309,7 +339,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
             (finish == Finish::kStop && stop_seq_view.has_value()) ? Finish::kStopSequence : finish;
         body = std::expected<std::string, Error>(
             MessageJson(channel_.id, pending_.request.model, content_, msg_finish, usage_,
-                        tool_calls_, reasoning_view, stop_seq_view));
+                        tool_calls_, reasoning_view, stop_seq_view, reasoning_sig_view));
       } else if (pending_.route == Route::kGeminiGenerate) {
         body = std::expected<std::string, Error>(GeminiGenerateJson(
             pending_.request.model, content_, finish, usage_, tool_calls_, reasoning_view));
@@ -322,6 +352,10 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
         body = std::expected<std::string, Error>(
             CompletionJson(channel_.id, channel_.created, pending_.request.model, content_,
                            std::nullopt, finish, usage_));
+      } else if (pending_.route == Route::kResponses) {
+        body = std::expected<std::string, Error>(
+            ResponsesJson(channel_.id, channel_.created, pending_.request.model, content_,
+                          reasoning_view, finish, usage_, tool_calls_, reasoning_sig_view));
       } else if (pending_.literal) {
         body =
             LiteralCompletionJson(channel_.id, channel_.created, *pending_.literal, content_,
@@ -329,7 +363,8 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       } else {
         body = std::expected<std::string, Error>(CompletionJson(
             channel_.id, channel_.created, pending_.request.model, content_, reasoning_view, finish,
-            usage_, tool_calls_, {}, pending_.request.chat_logprobs ? &scores_ : nullptr));
+            usage_, tool_calls_, {}, pending_.request.chat_logprobs ? &scores_ : nullptr,
+            reasoning_sig_view));
       }
     }
     std::string().swap(content_);
@@ -390,6 +425,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       }
       usage_.completion_tokens = result->completion_tokens;
       usage_.cached_tokens = result->cached_tokens;
+      usage_.cache_write_tokens = result->cache_write_tokens;
       usage_.llmp = result->media_fit;
       if (timed_out_ || stopping_) {
         const Error error =
@@ -471,7 +507,7 @@ void Server::Stream::EmitLocked(const OutputText::Out& out, bool digested) {
     return;
   }
   channel_.PutStart();
-  if (!out.reasoning.empty()) {
+  if (!out.reasoning.empty() && !pending_.request.exclude_reasoning) {
     channel_.PutText(StreamText::kReasoning, out.reasoning);
   }
   if (!out.content.empty() || !out.scores.empty()) {

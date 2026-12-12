@@ -252,6 +252,7 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
   ChatOutput output(l, exchange, rendered.reasoning, rendered.tools, rendered.output_charge);
   options.prepare_output = [&](std::uint32_t tokens) { return output.PrepareUnit(tokens); };
   if (rendered.tools && rendered.tools->sampling) options.tool_sampling = rendered.tools->sampling;
+  if (rendered.grammar) options.grammar_constraint = rendered.grammar;
   if (resume != nullptr) {
     output.Restore(resume->output);
   }
@@ -387,13 +388,21 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
       return {};  // the state holds what ran; the exchange answers for why
     }
     auto generated = l.Generate(last, options, generation, resume != nullptr);
-    // Any refusal by the request's tool grammar (no allowed candidate, a token
-    // or forced span outside it) is this request's alone, as in a cohort.
+    // Any refusal by the request's tool or grammar constraint (no allowed
+    // candidate, a token or forced span outside it) is this request's alone,
+    // as in a cohort.
     if (!generated && options.tool_sampling && options.tool_sampling->refused() &&
         l.generation_cohort_usable()) {
       constraint_problem =
           Failure(500, "the generation was refused by its tool constraint: " + generated.error(),
                   "tool_output_invalid");
+      return {};  // EndRequest still authenticates retirement before this is returned.
+    }
+    if (!generated && options.grammar_constraint && options.grammar_constraint->refused() &&
+        l.generation_cohort_usable()) {
+      constraint_problem =
+          Failure(500, "the generation was refused by its grammar constraint: " + generated.error(),
+                  "grammar_output_invalid");
       return {};  // EndRequest still authenticates retirement before this is returned.
     }
     return capacity(generated, "the generation failed: ");
@@ -459,8 +468,11 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     ladder_->Served(m->name());  // a later hang may reset it again
   }
   server_.TouchActivity();
+  const std::uint32_t final_cached = resume != nullptr ? resume->reused : reused;
+  const std::uint32_t cache_write = prompt > final_cached ? prompt - final_cached : 0;
   return api::Completion{.completion_tokens = static_cast<std::uint32_t>(generation.tokens.size()),
-                         .cached_tokens = resume != nullptr ? resume->reused : reused,
+                         .cached_tokens = final_cached,
+                         .cache_write_tokens = cache_write,
                          .stopped = generation.stopped,
                          .literal = {},
                          .yielded = nullptr};

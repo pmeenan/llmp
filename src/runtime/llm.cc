@@ -1001,17 +1001,33 @@ void Llm::DropBranchSamplingScratch(Branch& branch) {
 std::expected<std::span<const float>, std::string> Llm::ConstrainedRow(
     Branch& branch, std::span<const float> row, chat::ToolSampling* constraint) {
   auto* mask = constraint ? constraint : branch.tool_sampling_;
-  if (!mask) return row;
+  auto* grammar = branch.grammar_constraint_;
+  if (!mask && !grammar) return row;
   // A mask must not erase invalid native output or reclassify it as a
   // request-local candidate refusal. Choose and Keep share this boundary.
   if (auto valid = execution::ValidateLogits(row); !valid)
     return Error(std::string(execution::SamplingErrorName(valid.error())));
-  const auto filtered = mask->Mask(row, branch.constrained_logits_);
-  const auto finite = [](float value) { return std::isfinite(value); };
-  if (branch.tool_sampling_ && std::ranges::none_of(filtered, finite)) {
-    // Verification uses a tentative lexical cursor; the request itself owns
-    // this refusal. Invalid native rows never acquire this classification.
-    branch.tool_sampling_->Refuse();
+  std::span<const float> filtered = row;
+  if (mask) {
+    filtered = mask->Mask(row, branch.constrained_logits_);
+    const auto finite = [](float value) { return std::isfinite(value); };
+    if (branch.tool_sampling_ && std::ranges::none_of(filtered, finite)) {
+      // Verification uses a tentative lexical cursor; the request itself owns
+      // this refusal. Invalid native rows never acquire this classification.
+      branch.tool_sampling_->Refuse();
+    }
+  }
+  if (grammar) {
+    if (filtered.data() != branch.constrained_logits_.data()) {
+      branch.constrained_logits_.assign(filtered.begin(), filtered.end());
+    }
+    if (grammar->MaskLogits(branch.constrained_logits_)) {
+      const auto finite = [](float value) { return std::isfinite(value); };
+      if (std::ranges::none_of(branch.constrained_logits_, finite)) {
+        grammar->Refuse();
+      }
+      filtered = branch.constrained_logits_;
+    }
   }
   return filtered;
 }
@@ -1109,7 +1125,8 @@ std::expected<std::int32_t, std::string> Llm::Choose(Branch& branch, std::span<c
   // Only the tokenizer's tokens: a wider head's padding rows are never
   // chosen and carry no probability (RE-050).
   row = execution::VocabularyRow(row, tokenizer_ ? tokenizer_->size() : 0);
-  if (auto* mask = constraint ? constraint : branch.tool_sampling_; mask && !mask->Identity()) {
+  if (auto* mask = constraint ? constraint : branch.tool_sampling_;
+      mask && !mask->Identity() && branch.grammar_constraint_ == nullptr) {
     auto lazy = LazyChoice(branch, row, *mask, position);
     if (!lazy) return std::unexpected(lazy.error());
     if (*lazy) return **lazy;
@@ -1141,7 +1158,8 @@ std::expected<bool, std::string> Llm::Keep(Branch& branch, std::span<const float
   // As Choose: the tokenizer's tokens alone (a draft past them has no
   // probability, so it is refused and replaced).
   row = execution::VocabularyRow(row, tokenizer_ ? tokenizer_->size() : 0);
-  if (auto* mask = constraint ? constraint : branch.tool_sampling_; mask && !mask->Identity()) {
+  if (auto* mask = constraint ? constraint : branch.tool_sampling_;
+      mask && !mask->Identity() && branch.grammar_constraint_ == nullptr) {
     if (auto valid = execution::ValidateLogits(row); !valid)
       return Error(std::string(execution::SamplingErrorName(valid.error())));
     if (!branch.sampling_) {

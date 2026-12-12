@@ -19,8 +19,10 @@
 #include "base/json.h"
 #include "chat/document_intake.h"
 #include "chat/media_intake.h"
+#include "grammar/schema_validator.h"
 #include "runtime/api.h"
 #include "runtime/pdf_extract.h"
+#include "runtime/reasoning_sig.h"
 
 namespace llmp::runtime::api {
 namespace {
@@ -359,10 +361,16 @@ std::expected<chat::ToolUsePart, Error> ParseCall(json::Value value, bool legacy
   return out;
 }
 
+struct PendingReasoningCheck {
+  std::string text;
+  std::string signature;
+};
+
 std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t index,
                                            Ignored& ignored, RequestMemory* memory,
                                            MemoryCharge& charge,
-                                           std::vector<chat::MessagePart>& deferred_tool_images) {
+                                           std::vector<chat::MessagePart>& deferred_tool_images,
+                                           std::vector<PendingReasoningCheck>& reasoning_checks) {
   const std::string at = std::format("messages[{}]", index);
   if (!m.is_object()) return Bad(at + " must be an object", at);
   Message out;
@@ -383,6 +391,7 @@ std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t ind
   const bool assistant = out.role == Role::kAssistant;
   bool has_content = false;
   bool null_content = false;
+  std::string details_reasoning;
   chat::ToolResultPart result;
   for (std::size_t k = 0; k < m.size(); ++k) {
     const std::string_view key = m.key(k);
@@ -413,6 +422,39 @@ std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t ind
       if (!v.is_string()) return Bad(where + " must be a string", where);
       if (out.reasoning) return Bad(at + " has both reasoning and reasoning_content", where);
       out.reasoning = std::string(v.string());
+    } else if (assistant && key == "reasoning_details") {
+      if (v.is_null()) continue;
+      if (!v.is_array()) return Bad(where + " must be an array", where);
+      for (std::size_t di = 0; di < v.size(); ++di) {
+        const json::Value item = v.at(di);
+        const std::string dat = std::format("{}[{}]", where, di);
+        if (!item.is_object()) return Bad(dat + " must be an object", dat);
+        auto dtype = item.find("type");
+        if (!dtype || !dtype->is_string()) return Bad(dat + ".type must be a string", dat);
+        const std::string_view dt = dtype->string();
+        std::string item_text;
+        if (dt == "reasoning.text") {
+          auto tx = item.find("text");
+          if (!tx || !tx->is_string()) return Bad(dat + ".text must be a string", dat);
+          item_text = std::string(tx->string());
+        } else if (dt == "reasoning.summary") {
+          auto sm = item.find("summary");
+          if (!sm || !sm->is_string()) return Bad(dat + ".summary must be a string", dat);
+          item_text = std::string(sm->string());
+        } else if (dt == "reasoning.encrypted") {
+          // Opaque encrypted block; verified if signature/data present.
+        } else {
+          return Bad(std::format("{}.type '{}' is not supported", dat, dt), dat);
+        }
+        if (auto sig = item.find("signature"); sig && !sig->is_null()) {
+          if (!sig->is_string()) return Bad(dat + ".signature must be a string", dat);
+          if (!sig->string().empty()) {
+            reasoning_checks.push_back(PendingReasoningCheck{
+                .text = item_text, .signature = std::string(sig->string())});
+          }
+        }
+        details_reasoning += item_text;
+      }
     } else if (assistant && ((key == "tool_calls" || key == "function_call") ||
                              (key == "annotations" && v.is_array()) ||
                              ((key == "refusal" || key == "audio") && v.is_null()))) {
@@ -425,6 +467,9 @@ std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t ind
     } else {
       ignored.Add("messages[].", key);
     }
+  }
+  if (assistant && !out.reasoning && !details_reasoning.empty()) {
+    out.reasoning = std::move(details_reasoning);
   }
   if (!assistant && !has_content) return Bad(at + ".content is required", at + ".content");
   if (out.role == Role::kTool) {
@@ -600,6 +645,14 @@ std::expected<std::vector<chat::ToolDefinition>, Error> ParseDefinitions(json::V
         ignored.Add(legacy ? "functions[]." : "tools[].function.", key);
       }
     }
+    if (parsed.strict && !parsed.parameters_json.empty()) {
+      auto validated = grammar::ValidateJsonSchema(parsed.parameters_json);
+      if (!validated) {
+        return Bad(std::format("{}.parameters: {}", where, validated.error().message), field,
+                   "unsupported_schema");
+      }
+      parsed.parameters_json = std::move(validated->canonical_json);
+    }
     out.push_back(std::move(parsed));
   }
   return out;
@@ -711,7 +764,7 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseTools(json::Value 
 }
 
 // The fields this route knows, whose null means their default.
-constexpr std::array<std::string_view, 32> kKnown = {"max_tokens",
+constexpr std::array<std::string_view, 36> kKnown = {"max_tokens",
                                                      "max_completion_tokens",
                                                      "temperature",
                                                      "top_p",
@@ -732,6 +785,10 @@ constexpr std::array<std::string_view, 32> kKnown = {"max_tokens",
                                                      "functions",
                                                      "function_call",
                                                      "response_format",
+                                                     "structured_outputs",
+                                                     "reasoning",
+                                                     "reasoning_effort",
+                                                     "enable_thinking",
                                                      "logit_bias",
                                                      "modalities",
                                                      "audio",
@@ -745,7 +802,8 @@ constexpr std::array<std::string_view, 32> kKnown = {"max_tokens",
                                                      "store"};
 
 std::expected<ChatRequest, Error> ParseRequest(std::string_view body, CompletionRequest* literal,
-                                               RequestMemory* memory) {
+                                               RequestMemory* memory,
+                                               std::string_view principal_scope = {}) {
   MemoryCharge charge;
   if (memory != nullptr) {
     const std::uint64_t working =
@@ -782,6 +840,9 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
   std::optional<std::uint32_t> max_completion_tokens;
   bool want_logprobs = false;
   std::optional<std::uint32_t> top_logprobs;
+  std::vector<PendingReasoningCheck> reasoning_checks;
+  bool has_response_format_constraint = false;
+  bool has_structured_outputs_constraint = false;
   for (std::size_t k = 0; k < root.size(); ++k) {
     const std::string_view key = root.key(k);
     const json::Value v = root.member(k);
@@ -912,7 +973,8 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
       };
       for (std::size_t i = 0; i < v.size(); ++i) {
         std::vector<chat::MessagePart> msg_tool_images;
-        auto m = ParseMessage(v.at(i), i, ignored, memory, charge, msg_tool_images);
+        auto m = ParseMessage(v.at(i), i, ignored, memory, charge, msg_tool_images,
+                              reasoning_checks);
         if (!m) {
           return std::unexpected(m.error());
         }
@@ -1041,13 +1103,184 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
                key == "function_call") {
       // Normalize the related modern and legacy fields together after parsing.
     } else if (key == "response_format") {
-      auto type = v.is_object() && v.size() == 1 ? v.find("type") : std::nullopt;
-      if (!type || !type->is_string() || type->string() != "text") {
-        return Bad(
-            "response_format must be {\"type\": \"text\"}: structured output is not "
-            "supported by this route yet",
-            name);
+      if (!v.is_object()) {
+        return Bad("response_format must be an object", name);
       }
+      auto type = v.find("type");
+      if (!type || !type->is_string()) {
+        return Bad("response_format.type must be a string", name);
+      }
+      const std::string_view rtype = type->string();
+      if (rtype == "text") {
+        // Unconstrained text output.
+      } else if (literal != nullptr) {
+        return Bad("structured response_format is not supported by the literal completions route",
+                   name);
+      } else if (rtype == "json_object") {
+        if (has_structured_outputs_constraint) {
+          return Bad("response_format and structured_outputs cannot both be set", name);
+        }
+        request.structured_output = StructuredOutputSpec{.kind = ResponseFormatKind::kJsonObject};
+        has_response_format_constraint = true;
+      } else if (rtype == "json_schema") {
+        if (has_structured_outputs_constraint) {
+          return Bad("response_format and structured_outputs cannot both be set", name);
+        }
+        auto js = v.find("json_schema");
+        if (!js || !js->is_object()) {
+          return Bad("response_format.json_schema must be an object", name);
+        }
+        auto schema = js->find("schema");
+        if (!schema || !schema->is_object()) {
+          return Bad("response_format.json_schema.schema must be a JSON Schema object", name);
+        }
+        std::string schema_name;
+        if (auto n = js->find("name"); n && !n->is_null()) {
+          if (!n->is_string() || n->string().empty()) {
+            return Bad("response_format.json_schema.name must be a nonempty string", name);
+          }
+          schema_name = std::string(n->string());
+        }
+        bool strict = true;
+        if (auto s = js->find("strict"); s && !s->is_null()) {
+          if (!s->is_bool()) {
+            return Bad("response_format.json_schema.strict must be a boolean", name);
+          }
+          strict = s->boolean();
+        }
+        std::string raw_schema;
+        json::AppendValue(*schema, raw_schema);
+        auto validated = grammar::ValidateJsonSchema(raw_schema);
+        if (!validated) {
+          return Bad(std::format("response_format.json_schema.schema: {}",
+                                 validated.error().message),
+                     name, "unsupported_schema");
+        }
+        request.structured_output =
+            StructuredOutputSpec{.kind = ResponseFormatKind::kJsonSchema,
+                                 .schema_name = std::move(schema_name),
+                                 .canonical_schema_json = std::move(validated->canonical_json),
+                                 .strict = strict};
+        has_response_format_constraint = true;
+      } else {
+        return Bad(std::format("response_format.type '{}' is not supported", rtype), name);
+      }
+    } else if (key == "structured_outputs") {
+      if (literal != nullptr) {
+        return Bad("structured_outputs is not supported by the literal completions route", name);
+      }
+      if (!v.is_object()) {
+        return Bad("structured_outputs must be an object", name);
+      }
+      for (std::size_t j = 0; j < v.size(); ++j) {
+        const std::string_view skey = v.key(j);
+        const json::Value sval = v.member(j);
+        if (sval.is_null()) continue;
+        if (skey == "json") {
+          if (has_response_format_constraint || has_structured_outputs_constraint) {
+            return Bad("structured_outputs conflicts with another structured output setting",
+                       "structured_outputs.json");
+          }
+          std::string raw_schema;
+          if (sval.is_object()) {
+            json::AppendValue(sval, raw_schema);
+          } else if (sval.is_string()) {
+            raw_schema = std::string(sval.string());
+          } else {
+            return Bad("structured_outputs.json must be a JSON Schema object or string",
+                       "structured_outputs.json");
+          }
+          auto validated = grammar::ValidateJsonSchema(raw_schema);
+          if (!validated) {
+            return Bad(std::format("structured_outputs.json: {}", validated.error().message),
+                       "structured_outputs.json", "unsupported_schema");
+          }
+          request.structured_output =
+              StructuredOutputSpec{.kind = ResponseFormatKind::kJsonSchema,
+                                   .canonical_schema_json = std::move(validated->canonical_json),
+                                   .strict = true};
+          has_structured_outputs_constraint = true;
+        } else if (skey == "json_object") {
+          if (!sval.is_bool()) {
+            return Bad("structured_outputs.json_object must be a boolean",
+                       "structured_outputs.json_object");
+          }
+          if (sval.boolean()) {
+            if (has_response_format_constraint || has_structured_outputs_constraint) {
+              return Bad("structured_outputs conflicts with another structured output setting",
+                         "structured_outputs.json_object");
+            }
+            request.structured_output =
+                StructuredOutputSpec{.kind = ResponseFormatKind::kJsonObject};
+            has_structured_outputs_constraint = true;
+          }
+        } else {
+          return Bad(std::format("structured_outputs.{} is not supported", skey),
+                     std::format("structured_outputs.{}", skey));
+        }
+      }
+    } else if (key == "reasoning") {
+      if (literal != nullptr) {
+        return Bad("reasoning is not supported by the literal completions route", name);
+      }
+      if (!v.is_object()) {
+        return Bad("reasoning must be an object", name);
+      }
+      for (std::size_t j = 0; j < v.size(); ++j) {
+        const std::string_view rkey = v.key(j);
+        const json::Value rval = v.member(j);
+        if (rval.is_null()) continue;
+        if (rkey == "effort") {
+          if (!rval.is_string() || !chat::IsValidReasoningEffort(rval.string())) {
+            return Bad("reasoning.effort must be one of none, minimal, low, medium, high, "
+                       "xhigh, max",
+                       "reasoning.effort");
+          }
+          request.reasoning_effort = std::string(rval.string());
+        } else if (rkey == "max_tokens") {
+          const auto bval = rval.int64();
+          if (!rval.is_integer() || !bval || *bval < 1 ||
+              std::cmp_greater(*bval, kMaxTokensCeiling)) {
+            return Bad("reasoning.max_tokens must be a positive integer", "reasoning.max_tokens");
+          }
+          request.thinking_budget_tokens = static_cast<std::uint32_t>(*bval);
+        } else if (rkey == "exclude") {
+          if (!rval.is_bool()) {
+            return Bad("reasoning.exclude must be a boolean", "reasoning.exclude");
+          }
+          request.exclude_reasoning = rval.boolean();
+        } else if (rkey == "enabled") {
+          if (!rval.is_bool()) {
+            return Bad("reasoning.enabled must be a boolean", "reasoning.enabled");
+          }
+          request.enable_thinking = rval.boolean();
+        } else if (rkey == "summary") {
+          if (!rval.is_string() || (rval.string() != "auto" && rval.string() != "concise" &&
+                                    rval.string() != "detailed")) {
+            return Bad("reasoning.summary must be auto, concise, or detailed", "reasoning.summary");
+          }
+          request.reasoning_summary = std::string(rval.string());
+        } else {
+          ignored.Add("reasoning.", rkey);
+        }
+      }
+    } else if (key == "reasoning_effort") {
+      if (literal != nullptr) {
+        return Bad("reasoning_effort is not supported by the literal completions route", name);
+      }
+      if (!v.is_string() || !chat::IsValidReasoningEffort(v.string())) {
+        return Bad("reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max",
+                   name);
+      }
+      request.reasoning_effort = std::string(v.string());
+    } else if (key == "enable_thinking") {
+      if (literal != nullptr) {
+        return Bad("enable_thinking is not supported by the literal completions route", name);
+      }
+      if (!v.is_bool()) {
+        return Bad("enable_thinking must be a boolean", name);
+      }
+      request.enable_thinking = v.boolean();
     } else if (key == "logit_bias") {
       if (!v.is_object() || v.size() != 0) {
         return Bad("logit_bias is not supported by this route yet", name);
@@ -1102,6 +1335,17 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
   if (!has_model) {
     return Bad("model is required", "model");
   }
+  if (!reasoning_checks.empty()) {
+    const std::string conv_scope = MakeConversationScope(request.model);
+    const ReasoningSigContext sig_ctx{.principal_scope = principal_scope,
+                                      .conversation_scope = conv_scope};
+    for (const auto& check : reasoning_checks) {
+      if (!VerifyReasoningBlock(sig_ctx, check.text, check.signature)) {
+        return Bad("reasoning_details signature is invalid or bound to a different conversation",
+                   "messages", "invalid_reasoning_signature");
+      }
+    }
+  }
   if (literal != nullptr && !has_prompt) {
     return Bad("prompt is required", "prompt");
   }
@@ -1132,8 +1376,9 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
 
 }  // namespace
 
-std::expected<ChatRequest, Error> ParseChatRequest(std::string_view body, RequestMemory* memory) {
-  return ParseRequest(body, nullptr, memory);
+std::expected<ChatRequest, Error> ParseChatRequest(std::string_view body, RequestMemory* memory,
+                                                   std::string_view principal_scope) {
+  return ParseRequest(body, nullptr, memory, principal_scope);
 }
 
 std::expected<CompletionRequest, Error> ParseCompletionRequest(std::string_view body,

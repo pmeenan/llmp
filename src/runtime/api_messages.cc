@@ -19,8 +19,10 @@
 #include "base/media.h"
 #include "chat/document_intake.h"
 #include "chat/media_intake.h"
+#include "grammar/schema_validator.h"
 #include "runtime/api.h"
 #include "runtime/pdf_extract.h"
+#include "runtime/reasoning_sig.h"
 
 namespace llmp::runtime::api {
 namespace {
@@ -251,6 +253,20 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseAnthropicTools(
       }
       def.parameters_json.clear();
       AppendJson(*schema, def.parameters_json);
+      if (auto strict = item.find("strict"); strict && !strict->is_null()) {
+        if (!strict->is_bool()) {
+          return Bad(where + ".strict must be a boolean", "tools");
+        }
+        def.strict = strict->boolean();
+      }
+      if (def.strict && !def.parameters_json.empty()) {
+        auto validated = grammar::ValidateJsonSchema(def.parameters_json);
+        if (!validated) {
+          return Bad(std::format("{}.input_schema: {}", where, validated.error().message), "tools",
+                     "unsupported_schema");
+        }
+        def.parameters_json = std::move(validated->canonical_json);
+      }
       if (memory != nullptr && !charge.Add(*memory, def.parameters_json.capacity())) {
         return std::unexpected(
             MemoryRefusal(*memory, def.parameters_json.capacity(), "tool definitions"));
@@ -264,6 +280,9 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseAnthropicTools(
       }
       def.function_json += ",\"parameters\":";
       def.function_json += def.parameters_json;
+      if (def.strict) {
+        def.function_json += ",\"strict\":true";
+      }
       def.function_json += "}";
       if (memory != nullptr && !charge.Add(*memory, def.function_json.capacity())) {
         return std::unexpected(
@@ -273,7 +292,7 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseAnthropicTools(
       for (std::size_t k = 0; k < item.size(); ++k) {
         const std::string_view kkey = item.key(k);
         if (kkey != "name" && kkey != "type" && kkey != "description" && kkey != "input_schema" &&
-            kkey != "cache_control") {
+            kkey != "cache_control" && kkey != "strict") {
           ignored.Add("tools[].", kkey);
         }
       }
@@ -346,10 +365,17 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseAnthropicTools(
   return std::make_shared<const ToolOptions>(ToolOptions{std::move(*req), std::move(owned)});
 }
 
+struct PendingThinkingCheck {
+  std::string text;
+  std::string signature;
+};
+
 }  // namespace
 
 std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, RequestMemory* memory,
-                                                       bool require_max_tokens) {
+                                                       bool require_max_tokens,
+                                                       std::string_view principal_scope,
+                                                       std::string_view session_id) {
   MemoryCharge charge;
   if (memory != nullptr) {
     const std::uint64_t working =
@@ -384,6 +410,7 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
   bool has_messages = false;
   std::vector<std::string> system_texts;
   std::vector<Message> conv_messages;
+  std::vector<PendingThinkingCheck> thinking_checks;
 
   constexpr std::array<std::string_view, 18> kMessagesKnown = {"model",
                                                                "max_tokens",
@@ -545,6 +572,15 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                 if (!thinking || !thinking->is_string()) {
                   return Bad(bat + ".thinking must be a string", "messages");
                 }
+                std::string sig;
+                if (auto s = block.find("signature"); s && !s->is_null()) {
+                  if (!s->is_string()) {
+                    return Bad(bat + ".signature must be a string", "messages");
+                  }
+                  sig = std::string(s->string());
+                }
+                thinking_checks.push_back(PendingThinkingCheck{
+                    .text = std::string(thinking->string()), .signature = std::move(sig)});
                 if (!msg_reasoning) {
                   msg_reasoning = std::string(thinking->string());
                 } else {
@@ -775,7 +811,6 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
             return Bad("thinking.budget_tokens must be a positive integer", "thinking");
           }
           request.thinking_budget_tokens = static_cast<std::uint32_t>(*bval);
-          ignored.Add("thinking.", "budget_tokens");
         }
       } else {
         return Bad(std::format("unsupported thinking.type '{}'", ttype), "thinking");
@@ -835,6 +870,42 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                        "output_config");
           }
           request.reasoning_effort = std::string(oval.string());
+        } else if (okey == "format") {
+          if (oval.is_null()) continue;
+          if (!oval.is_object()) {
+            return Bad("output_config.format must be an object", "output_config.format");
+          }
+          auto ftype = oval.find("type");
+          if (!ftype || !ftype->is_string()) {
+            return Bad("output_config.format.type must be a string", "output_config.format");
+          }
+          const std::string_view ft = ftype->string();
+          if (ft == "text") {
+            request.structured_output.reset();
+          } else if (ft == "json_object") {
+            request.structured_output =
+                StructuredOutputSpec{.kind = ResponseFormatKind::kJsonObject};
+          } else if (ft == "json_schema") {
+            auto schema = oval.find("schema");
+            if (!schema || !schema->is_object()) {
+              return Bad("output_config.format.schema must be a JSON Schema object",
+                         "output_config.format");
+            }
+            std::string raw_schema;
+            AppendJson(*schema, raw_schema);
+            auto validated = grammar::ValidateJsonSchema(raw_schema);
+            if (!validated) {
+              return Bad(std::format("output_config.format.schema: {}", validated.error().message),
+                         "output_config.format", "unsupported_schema");
+            }
+            request.structured_output =
+                StructuredOutputSpec{.kind = ResponseFormatKind::kJsonSchema,
+                                     .canonical_schema_json = std::move(validated->canonical_json),
+                                     .strict = true};
+          } else {
+            return Bad(std::format("output_config.format.type '{}' is not supported", ft),
+                       "output_config.format");
+          }
         } else {
           return Bad(std::format("output_config.{} is not supported", okey), "output_config");
         }
@@ -849,6 +920,17 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
 
   if (!has_model) {
     return Bad("model is required", "model");
+  }
+  if (!thinking_checks.empty()) {
+    const std::string conv_scope = MakeConversationScope(request.model, session_id);
+    const ReasoningSigContext sig_ctx{.principal_scope = principal_scope,
+                                      .conversation_scope = conv_scope};
+    for (const auto& check : thinking_checks) {
+      if (check.signature.empty() || !VerifyReasoningBlock(sig_ctx, check.text, check.signature)) {
+        return Bad("thinking block signature is invalid or bound to a different conversation",
+                   "messages", "invalid_thinking_signature");
+      }
+    }
   }
   if (require_max_tokens && !request.max_tokens) {
     return Bad("max_tokens is required", "max_tokens");

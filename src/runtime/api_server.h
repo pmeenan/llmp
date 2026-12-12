@@ -231,9 +231,10 @@ using RememberFits = std::function<void(const std::array<std::uint8_t, 32>& repl
 // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
 // includers.
 struct Completion {
-  std::uint32_t completion_tokens = 0;  // generated, a stop token included
-  std::uint32_t cached_tokens = 0;      // the prompt's tokens the state already held
-  bool stopped = false;                 // ended at the model's stop token
+  std::uint32_t completion_tokens = 0;   // generated, a stop token included
+  std::uint32_t cached_tokens = 0;       // the prompt's tokens the state already held
+  std::uint32_t cache_write_tokens = 0;  // prompt tokens newly written to prefix/continuation cache
+  bool stopped = false;                  // ended at the model's stop token
   LiteralResult literal{};              // empty for chat completions
   // Set when the request yielded its place (Exchange::Yielding): the
   // counts above are so far, and the response goes on when it continues.
@@ -668,6 +669,7 @@ enum class Route : std::uint8_t {
   kCompletion,
   kMessages,
   kCountTokens,
+  kResponses,
   kSystemOne,
   kImageGeneration,
   kImageEdit,

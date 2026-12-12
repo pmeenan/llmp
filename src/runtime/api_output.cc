@@ -33,10 +33,10 @@ std::string_view FinishName(Finish finish) {
 
 std::string UsageJson(const Usage& u) {
   return std::format(R"({{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{},)"
-                     R"("prompt_tokens_details":{{"cached_tokens":{}}}}})",
+                     R"("prompt_tokens_details":{{"cached_tokens":{},"cache_write_tokens":{}}}}})",
                      u.prompt_tokens, u.completion_tokens,
                      std::uint64_t{u.prompt_tokens} + std::uint64_t{u.completion_tokens},
-                     u.cached_tokens);
+                     u.cached_tokens, u.cache_write_tokens);
 }
 
 void AppendBytes(std::string_view raw, std::string& out) {
@@ -108,10 +108,11 @@ std::optional<std::size_t> CompletionJsonBytes(std::string_view id, std::string_
                                                std::optional<std::string_view> reasoning,
                                                std::span<const chat::ToolUsePart> calls,
                                                std::span<const std::string> images,
-                                               const std::vector<TokenLogprob>* logprobs) {
+                                               const std::vector<TokenLogprob>* logprobs,
+                                               std::optional<std::string_view> reasoning_signature) {
   // Fixed keys, punctuation, bounded-width integer formatting and its temporary
   // usage string. The variable payload is counted with its actual escaping.
-  std::size_t bytes = 1024;
+  std::size_t bytes = 1280;
   const auto quoted = [&](std::string_view value) {
     if (__builtin_add_overflow(bytes, std::size_t{2}, &bytes)) return false;
     for (const char ch : value) {
@@ -125,8 +126,13 @@ std::optional<std::size_t> CompletionJsonBytes(std::string_view id, std::string_
     }
     return true;
   };
-  if (!quoted(id) || !quoted(model) || !quoted(content) || (reasoning && !quoted(*reasoning)))
-    return std::nullopt;
+  if (!quoted(id) || !quoted(model) || !quoted(content)) return std::nullopt;
+  if (reasoning) {
+    // Emitted in both `reasoning` and `reasoning_details[].text`.
+    if (!quoted(*reasoning) || !quoted(*reasoning)) return std::nullopt;
+    if (__builtin_add_overflow(bytes, std::size_t{256}, &bytes)) return std::nullopt;
+  }
+  if (reasoning_signature && !quoted(*reasoning_signature)) return std::nullopt;
   for (const auto& call : calls) {
     if (__builtin_add_overflow(bytes, std::size_t{128}, &bytes) || !quoted(call.id) ||
         !quoted(call.name) || !quoted(call.input_json))
@@ -148,8 +154,10 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
                            Finish finish, const Usage& usage,
                            std::span<const chat::ToolUsePart> calls,
                            std::span<const std::string> images,
-                           const std::vector<TokenLogprob>* logprobs) {
-  const auto bound = CompletionJsonBytes(id, model, content, reasoning, calls, images, logprobs);
+                           const std::vector<TokenLogprob>* logprobs,
+                           std::optional<std::string_view> reasoning_signature) {
+  const auto bound = CompletionJsonBytes(id, model, content, reasoning, calls, images, logprobs,
+                                         reasoning_signature);
   if (!bound) {
     base::Check(false, "completion serialization exceeds addressable storage");
     return {};
@@ -170,6 +178,14 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
   if (reasoning) {
     out += ",\"reasoning\":";
     json::AppendQuoted(*reasoning, out);
+    out += R"(,"reasoning_details":[{"type":"reasoning.text","text":)";
+    json::AppendQuoted(*reasoning, out);
+    out += R"(,"format":"unknown","index":0)";
+    if (reasoning_signature && !reasoning_signature->empty()) {
+      out += ",\"signature\":";
+      json::AppendQuoted(*reasoning_signature, out);
+    }
+    out += "}]";
   }
   if (!calls.empty()) {
     out += ",\"tool_calls\":[";
@@ -219,8 +235,9 @@ std::optional<std::size_t> MessageJsonBytes(std::string_view id, std::string_vie
                                             std::string_view content,
                                             std::span<const chat::ToolUsePart> calls,
                                             std::optional<std::string_view> reasoning,
-                                            std::optional<std::string_view> stop_sequence) {
-  std::size_t bytes = 1024;
+                                            std::optional<std::string_view> stop_sequence,
+                                            std::optional<std::string_view> reasoning_signature) {
+  std::size_t bytes = 1280;
   const auto quoted = [&](std::string_view value) {
     if (__builtin_add_overflow(bytes, std::size_t{2}, &bytes)) return false;
     for (const char ch : value) {
@@ -235,7 +252,8 @@ std::optional<std::size_t> MessageJsonBytes(std::string_view id, std::string_vie
     return true;
   };
   if (!quoted(id) || !quoted(model) || !quoted(content) || (reasoning && !quoted(*reasoning)) ||
-      (stop_sequence && !quoted(*stop_sequence))) {
+      (stop_sequence && !quoted(*stop_sequence)) ||
+      (reasoning_signature && !quoted(*reasoning_signature))) {
     return std::nullopt;
   }
   for (const auto& call : calls) {
@@ -250,8 +268,10 @@ std::optional<std::size_t> MessageJsonBytes(std::string_view id, std::string_vie
 std::string MessageJson(std::string_view id, std::string_view model, std::string_view content,
                         Finish finish, const Usage& usage, std::span<const chat::ToolUsePart> calls,
                         std::optional<std::string_view> reasoning,
-                        std::optional<std::string_view> stop_sequence) {
-  const auto bound = MessageJsonBytes(id, model, content, calls, reasoning, stop_sequence);
+                        std::optional<std::string_view> stop_sequence,
+                        std::optional<std::string_view> reasoning_signature) {
+  const auto bound = MessageJsonBytes(id, model, content, calls, reasoning, stop_sequence,
+                                      reasoning_signature);
   if (!bound) {
     base::Check(false, "message serialization exceeds addressable storage");
     return {};
@@ -267,6 +287,10 @@ std::string MessageJson(std::string_view id, std::string_view model, std::string
   if (reasoning && !reasoning->empty()) {
     out += R"({"type":"thinking","thinking":)";
     json::AppendQuoted(*reasoning, out);
+    if (reasoning_signature && !reasoning_signature->empty()) {
+      out += ",\"signature\":";
+      json::AppendQuoted(*reasoning_signature, out);
+    }
     out += '}';
     first_block = false;
   }
@@ -312,8 +336,8 @@ std::string MessageJson(std::string_view id, std::string_view model, std::string
   const std::uint64_t input_tokens =
       prompt_tokens >= cached_tokens ? prompt_tokens - cached_tokens : 0;
   out += std::format(
-      R"({{"input_tokens":{},"cache_creation_input_tokens":0,"cache_read_input_tokens":{},"output_tokens":{}}})",
-      input_tokens, cached_tokens, usage.completion_tokens);
+      R"({{"input_tokens":{},"cache_creation_input_tokens":{},"cache_read_input_tokens":{},"output_tokens":{}}})",
+      input_tokens, usage.cache_write_tokens, cached_tokens, usage.completion_tokens);
   out += '}';
   AppendLlmp(out, usage.llmp);
   base::Check(out.size() <= *bound + usage.llmp.size() + 16,
@@ -827,7 +851,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
   }
   static constexpr std::array<std::string_view, 4> kProtocols = {
       "openai", "anthropic", "ollama_discovery", "llmp"};
-  static constexpr std::array<std::string_view, 18> kRoutes = {
+  static constexpr std::array<std::string_view, 19> kRoutes = {
       "GET /",
       "HEAD /",
       "GET /api/version",
@@ -840,6 +864,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       "POST /v1/completions",
       "POST /v1/messages",
       "POST /v1/messages/count_tokens",
+      "POST /v1/responses",
       "POST /v1/embeddings",
       "POST /v1/images/generations",
       "POST /v1/images/edits",

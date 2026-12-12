@@ -1,0 +1,79 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Runtime constrained-output grammar bridge (slice M5-05):
+// converts normalized ChatRequest structured-output / strict-tool specs into
+// grammar::GrammarSpec + trigger-sequence MatcherOptions, compiles asynchronously
+// through a shared byte-bounded LRU GrammarCompiler, and applies token bitmasks
+// to host logits during sampling.
+
+#ifndef LLMP_RUNTIME_GRAMMAR_CONSTRAINT_H_
+#define LLMP_RUNTIME_GRAMMAR_CONSTRAINT_H_
+
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+
+#include "grammar/compiler.h"
+#include "grammar/matcher.h"
+#include "runtime/api.h"
+
+namespace llmp::runtime {
+
+// Stateful per-generation grammar constraint bridging grammar::GrammarMatcher
+// into Llm::Choose / GenerationSession.
+class GrammarConstraint {
+ public:
+  static std::expected<GrammarConstraint, std::string> Create(
+      const grammar::CompiledGrammarHandle& compiled, grammar::MatcherOptions options = {});
+
+  GrammarConstraint(GrammarConstraint&&) noexcept = default;
+  GrammarConstraint& operator=(GrammarConstraint&&) noexcept = default;
+  GrammarConstraint(const GrammarConstraint&) = delete;
+  GrammarConstraint& operator=(const GrammarConstraint&) = delete;
+  ~GrammarConstraint() = default;
+
+  // Fills the next-token bitmask and applies it in-place to `logits`.
+  // Returns true if masking was applied, or false if generation is currently
+  // unconstrained (e.g. before a configured trigger sequence such as "</think>").
+  bool MaskLogits(std::span<float> logits);
+
+  // Fills `out` with the next-token bitmask without mutating logits.
+  bool FillBitmask(grammar::BitmaskBuffer& out);
+
+  bool AcceptToken(std::int32_t token_id);
+  std::expected<void, grammar::Error> Rollback(int num_tokens = 1);
+  void Reset();
+
+  bool IsTriggered() const { return matcher_.IsTriggered(); }
+  bool IsCompleted() const { return matcher_.IsCompleted(); }
+  bool IsTerminated() const { return matcher_.IsTerminated(); }
+  std::int32_t vocab_size() const { return matcher_.vocab_size(); }
+  bool refused() const { return refused_; }
+  void Refuse() { refused_ = true; }
+
+ private:
+  GrammarConstraint(grammar::GrammarMatcher matcher, std::int32_t vocab_size);
+  grammar::GrammarMatcher matcher_;
+  grammar::BitmaskBuffer bitmask_;
+  bool refused_ = false;
+};
+
+// Derives a GrammarSpec from a normalized ChatRequest (structured_output or
+// strict: true tool arguments). Returns nullopt when unconstrained.
+std::optional<grammar::GrammarSpec> BuildGrammarSpec(const api::ChatRequest& request);
+
+// Derives MatcherOptions (including optional trigger_sequence such as "</think>"
+// so reasoning remains unconstrained until the structured payload begins).
+grammar::MatcherOptions BuildMatcherOptions(const api::ChatRequest& request,
+                                            std::string_view reasoning_end_marker = {});
+
+// Process-shared async GrammarCompiler with a byte-bounded LRU compile cache.
+grammar::GrammarCompiler& SharedGrammarCompiler();
+
+}  // namespace llmp::runtime
+
+#endif  // LLMP_RUNTIME_GRAMMAR_CONSTRAINT_H_

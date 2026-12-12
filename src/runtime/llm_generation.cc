@@ -67,6 +67,7 @@ std::expected<std::unique_ptr<Llm::GenerationSession>, std::string> Llm::BeginGe
     return Error(std::format("{} has no prefill's logits to generate from", name_));
   }
   if (chosen && (resume || options.keep_logits || options.on_logits || options.tool_sampling ||
+                 options.grammar_constraint ||
                  (options.sampling && options.sampling->temperature > 0) ||
                  !execution::InVocabulary(*chosen, tokenizer_ ? tokenizer_->size() : 0) ||
                  std::cmp_greater_equal(*chosen, logit_width_)))
@@ -158,6 +159,7 @@ Status Llm::GenerationSession::Begin(const std::vector<float>& last, bool resume
   }
   branch_.sampling_.reset();
   branch_.tool_sampling_ = options_.tool_sampling.get();
+  branch_.grammar_constraint_ = options_.grammar_constraint.get();
   if (options_.sampling && options_.sampling->temperature > 0) {
     branch_.sampling_ = options_.sampling;
     branch_.seed_ = options_.seed;
@@ -204,11 +206,18 @@ Status Llm::GenerationSession::Begin(const std::vector<float>& last, bool resume
     if (auto accepted = options_.tool_sampling->Accept(*first); !accepted)
       return std::unexpected(accepted.error());
   }
+  if (options_.grammar_constraint) {
+    if (!options_.grammar_constraint->AcceptToken(*first) && !IsStop(*first)) {
+      options_.grammar_constraint->Refuse();
+      return Error("grammar matcher rejected sampled token");
+    }
+  }
   out_.tokens = {*first};
   if (options_.keep_logits) {
     out_.logits = {last};
   }
-  out_.stopped = IsStop(out_.tokens.back());
+  out_.stopped = IsStop(out_.tokens.back()) ||
+                 (options_.grammar_constraint && options_.grammar_constraint->IsTerminated());
   out_.cancelled = options_.on_logits && !options_.on_logits(*first, last);
   out_.cancelled = !Report() || out_.cancelled;
   // Every token so far, the anchor (the last generated, not yet in the
@@ -261,8 +270,9 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
   // teacher. A tool constraint may plan another token than the drawn one:
   // host rows.
   const bool device_scores = options_.on_logits && options_.on_scores && !options_.keep_logits &&
-                             !options_.tool_sampling && options_.teacher.empty() &&
-                             certain_rows_ == 0 && options_.score_top <= execution::kSampleTopMost;
+                             !options_.tool_sampling && !options_.grammar_constraint &&
+                             options_.teacher.empty() && certain_rows_ == 0 &&
+                             options_.score_top <= execution::kSampleTopMost;
   const bool speculative = options_.teacher.empty() &&
                            model_.SpeculatesFrom(all_, branch_, need_logits && !device_scores);
   // A greedy drafterless step that proposes nothing may still verify its
@@ -341,7 +351,7 @@ bool Llm::ToolsUnrestricted(const chat::ToolSampling* mask) {
 }
 
 bool Llm::ToolsUnrestricted(const Branch& branch) {
-  return ToolsUnrestricted(branch.tool_sampling_);
+  return branch.grammar_constraint_ == nullptr && ToolsUnrestricted(branch.tool_sampling_);
 }
 
 bool Llm::GreedyWithoutRows(const PreparedGeneration& unit) {
@@ -365,7 +375,9 @@ bool Llm::DeviceChooses(const chat::ToolSampling* mask) const {
   return mask == nullptr || (mask->certain().empty() && (head_rows_ || mask->Identity()));
 }
 
-bool Llm::DeviceChooses(const Branch& branch) const { return DeviceChooses(branch.tool_sampling_); }
+bool Llm::DeviceChooses(const Branch& branch) const {
+  return branch.grammar_constraint_ == nullptr && DeviceChooses(branch.tool_sampling_);
+}
 
 Llm::DecodeOutputMode Llm::ResolveDecodeOutput(bool sampling, bool need_logits,
                                                std::uint32_t device_top, bool forced,
@@ -397,6 +409,9 @@ Llm::DecodeOutputMode Llm::ResolveDecodeOutput(bool sampling, bool need_logits,
 }
 
 Llm::DecodeOutputMode Llm::DecodeOutputFor(const GenerateOptions& options) const {
+  if (options.grammar_constraint != nullptr) {
+    return DecodeOutputMode{};
+  }
   const bool sampled = options.sampling && options.sampling->temperature > 0;
   const bool need_logits =
       options.keep_logits || static_cast<bool>(options.on_logits) || !options.teacher.empty();
@@ -573,6 +588,14 @@ Status Llm::GenerationSession::ApplyTokens(std::vector<std::int32_t> kept,
         break;
       }
     }
+    if (options_.grammar_constraint) {
+      if (!options_.grammar_constraint->AcceptToken(token) && !IsStop(token)) {
+        options_.grammar_constraint->Refuse();
+        ran_ = Error("grammar matcher rejected sampled token");
+        out_.cancelled = true;
+        break;
+      }
+    }
     out_.tokens.push_back(token);
     if (options_.keep_logits) {
       out_.logits.push_back(logits[i]);
@@ -589,7 +612,8 @@ Status Llm::GenerationSession::ApplyTokens(std::vector<std::int32_t> kept,
         break;
       }
     }
-    if (IsStop(token)) {
+    if (IsStop(token) ||
+        (options_.grammar_constraint && options_.grammar_constraint->IsTerminated())) {
       out_.stopped = true;
     }
     // A scoring response associates each visible token with its row.
@@ -863,6 +887,7 @@ void Llm::GenerationSession::Close() {
   branch_.generation_session_ = nullptr;
   branch_.sampling_.reset();
   branch_.tool_sampling_ = nullptr;
+  branch_.grammar_constraint_ = nullptr;
   std::vector<float>().swap(branch_.constrained_logits_);
   model_.RetireSamplingScratchFor(branch_);
   model_.ReleaseTokens(all_, all_charge_);

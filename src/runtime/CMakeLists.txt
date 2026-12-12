@@ -17,15 +17,15 @@
 # state_keeper.h, D-105) and the vision models' fit memo (fit_memo.h), all
 # vendor-free.
 add_library(llmp_runtime STATIC runtime.cc commands.cc http.cc api.cc
-                api_chat.cc api_fim.cc api_gemini.cc api_messages.cc api_systemone.cc api_embeddings.cc decision_record.cc api_media.cc api_video_jobs.cc api_output.cc
-                api_server.cc api_connection.cc api_stream.cc api_dispatch.cc stream_encoder.cc approvals.cc binding.cc fit_memo.cc media_worker.cc
+                api_chat.cc api_fim.cc api_gemini.cc api_messages.cc api_responses.cc api_systemone.cc api_embeddings.cc decision_record.cc api_media.cc api_video_jobs.cc api_output.cc
+                api_server.cc api_connection.cc api_stream.cc api_dispatch.cc stream_encoder.cc reasoning_sig.cc grammar_constraint.cc approvals.cc binding.cc fit_memo.cc media_worker.cc
                                   calibration.cc cohort_capacity.cc
                                   completion_tokens.cc component_admission.cc numerical_evidence.cc hang_ladder.cc intake_limits.cc
                                   kept_record.cc memory_guard.cc model_index_cache.cc model_settings.cc stored_binding_bound.cc image_stage.cc
                                   memory_policy.cc prefix_key.cc prefill.cc pressure_trim.cc runtime_tuning_store.cc state_keeper.cc swap_room.cc
                                   vision_input.cc audio_input.cc voice.cc watchdog.cc pdf_extract.cc)
 target_include_directories(llmp_runtime PUBLIC "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_base llmp_chat llmp_config llmp_platform
+target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_base llmp_chat llmp_config llmp_grammar llmp_platform
                                             llmp_tls llmp_tokenizer
                       PRIVATE llmp_build_info llmp_report llmp_device_probe llmp_model
                               llmp_json llmp_sampling llmp_spec llmp_components llmp_planner llmp_scheduler llmp_warnings)

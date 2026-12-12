@@ -50,6 +50,7 @@
 #include "chat/tool_calls.h"
 #include "config/node_config.h"
 #include "runtime/intake_limits.h"
+#include "runtime/reasoning_sig.h"
 
 namespace llmp::base::json {
 class Value;
@@ -165,6 +166,21 @@ struct ToolOptions {
   MemoryCharge charge;
 };
 
+enum class ResponseFormatKind : std::uint8_t {
+  kText = 0,
+  kJsonObject,
+  kJsonSchema,
+};
+
+struct StructuredOutputSpec {
+  ResponseFormatKind kind = ResponseFormatKind::kText;
+  // NOLINTBEGIN(readability-redundant-member-init)
+  std::string schema_name = {};
+  std::string canonical_schema_json = {};
+  // NOLINTEND(readability-redundant-member-init)
+  bool strict = true;
+};
+
 struct ChatRequest {
   std::string model;
   std::vector<Message> messages;  // at least one, the last the user's
@@ -205,6 +221,13 @@ struct ChatRequest {
   // types); null: none. Charged to the request's memory when parsed.
   std::shared_ptr<const base::json::Document> template_kwargs;
   std::optional<std::uint32_t> thinking_budget_tokens;
+  // OpenRouter `reasoning.exclude`: suppress reasoning output while allowing internal reasoning.
+  bool exclude_reasoning = false;
+  // OpenAI Responses `reasoning.summary` ("auto", "concise", "detailed").
+  std::optional<std::string> reasoning_summary;
+  // Structured output constraint (response_format / structured_outputs / output_config.format /
+  // Responses text.format), validated upfront against grammar::ValidateJsonSchema.
+  std::optional<StructuredOutputSpec> structured_output;
   // The unknown fields' names, each once, at most kMaxIgnoredPerRequest:
   // "x" at the top, "messages[].x", "messages[].content[].x",
   // "stream_options.x"; a name cut to kMaxIgnoredNameBytes at a character.
@@ -262,7 +285,9 @@ struct CompletionRequest {
 struct Usage {
   std::uint32_t prompt_tokens = 0;
   std::uint32_t completion_tokens = 0;
-  std::uint32_t cached_tokens = 0;  // the prompt's tokens the conversation state already held
+  std::uint32_t cached_tokens = 0;       // the prompt's tokens the conversation state already held
+  std::uint32_t cache_write_tokens = 0;  // prompt tokens newly written to prefix/continuation cache
+  std::uint32_t reasoning_tokens = 0;    // output tokens spent in reasoning
   // The response's `llmp` object's members, JSON (D-062's one top-level
   // extension object; P3a-3c's "images": each image's fit). Empty: none.
   // NOLINTNEXTLINE(readability-redundant-member-init)
@@ -379,10 +404,13 @@ struct SystemOneRenderedPrompt {
 // while they last, and a request that cannot fit is refused (413 past the
 // whole pool, else 503) before the work.
 std::expected<ChatRequest, Error> ParseChatRequest(std::string_view body,
-                                                   RequestMemory* memory = nullptr);
+                                                   RequestMemory* memory = nullptr,
+                                                   std::string_view principal_scope = {});
 std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body,
                                                        RequestMemory* memory = nullptr,
-                                                       bool require_max_tokens = true);
+                                                       bool require_max_tokens = true,
+                                                       std::string_view principal_scope = {},
+                                                       std::string_view session_id = {});
 std::expected<CompletionRequest, Error> ParseCompletionRequest(std::string_view body,
                                                                RequestMemory* memory = nullptr);
 std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view body,
@@ -845,12 +873,11 @@ void AppendLlmp(std::string& json, std::string_view members);
 // numeric/envelope fields. No quoted payload or tool-list copies are built.
 // `logprobs` (T6a-4): the request asked for them, these the content tokens'
 // (an empty list is still `{"content":[]}`); null: `"logprobs":null`.
-std::optional<std::size_t> CompletionJsonBytes(std::string_view id, std::string_view model,
-                                               std::string_view content,
-                                               std::optional<std::string_view> reasoning,
-                                               std::span<const chat::ToolUsePart> calls = {},
-                                               std::span<const std::string> images = {},
-                                               const std::vector<TokenLogprob>* logprobs = nullptr);
+std::optional<std::size_t> CompletionJsonBytes(
+    std::string_view id, std::string_view model, std::string_view content,
+    std::optional<std::string_view> reasoning, std::span<const chat::ToolUsePart> calls = {},
+    std::span<const std::string> images = {}, const std::vector<TokenLogprob>* logprobs = nullptr,
+    std::optional<std::string_view> reasoning_signature = std::nullopt);
 // The scored tokens as `choices[].logprobs.content` entries (token, logprob,
 // bytes, top_logprobs; the top lists as the rows hold them), comma-joined
 // without the array's brackets, and the bytes that takes at most.
@@ -862,18 +889,21 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
                            Finish finish, const Usage& usage,
                            std::span<const chat::ToolUsePart> calls = {},
                            std::span<const std::string> images = {},
-                           const std::vector<TokenLogprob>* logprobs = nullptr);
+                           const std::vector<TokenLogprob>* logprobs = nullptr,
+                           std::optional<std::string_view> reasoning_signature = std::nullopt);
 // Anthropic Messages non-streaming envelope.
 std::optional<std::size_t> MessageJsonBytes(
     std::string_view id, std::string_view model, std::string_view content,
     std::span<const chat::ToolUsePart> calls = {},
     std::optional<std::string_view> reasoning = std::nullopt,
-    std::optional<std::string_view> stop_sequence = std::nullopt);
+    std::optional<std::string_view> stop_sequence = std::nullopt,
+    std::optional<std::string_view> reasoning_signature = std::nullopt);
 std::string MessageJson(std::string_view id, std::string_view model, std::string_view content,
                         Finish finish, const Usage& usage,
                         std::span<const chat::ToolUsePart> calls = {},
                         std::optional<std::string_view> reasoning = std::nullopt,
-                        std::optional<std::string_view> stop_sequence = std::nullopt);
+                        std::optional<std::string_view> stop_sequence = std::nullopt,
+                        std::optional<std::string_view> reasoning_signature = std::nullopt);
 // Legacy OpenAI arrays and the vLLM prompt_logprobs extension. The result's
 // scores come from the natural target distribution, before sampling filters.
 // The body is at most `max_bytes` (the request memory's capacity).

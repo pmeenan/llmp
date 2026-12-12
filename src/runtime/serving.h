@@ -98,6 +98,7 @@
 #include "runtime/api.h"
 #include "runtime/calibration.h"
 #include "runtime/commands.h"
+#include "runtime/grammar_constraint.h"
 #include "runtime/intake_limits.h"
 #include "runtime/kept_record.h"
 #include "runtime/llm_build.h"
@@ -465,6 +466,7 @@ struct GenerateOptions {
   std::optional<execution::SamplingParams> sampling;
   std::uint64_t seed = 0;
   std::shared_ptr<chat::ToolSampling> tool_sampling = nullptr;
+  std::shared_ptr<GrammarConstraint> grammar_constraint = nullptr;
   // Called with each step's new tokens (the first call with the token from
   // the prefill's logits), a stop token left out; returning false ends
   // the generation after that step, the state holding what it accepted.
@@ -815,7 +817,8 @@ class Llm : public Served {
     std::vector<engine::LiveState::Range> saved_ranges_;
     bool saved_valid_ = false;
     std::optional<execution::SamplingParams> sampling_;
-    chat::ToolSampling* tool_sampling_ = nullptr;  // active session's paid request owner
+    chat::ToolSampling* tool_sampling_ = nullptr;      // active session's paid request owner
+    GrammarConstraint* grammar_constraint_ = nullptr;  // active session's grammar matcher
     std::vector<float> constrained_logits_;
     std::vector<std::int32_t> lazy_ids_;  // the tokens a lazy top-k choice compacted
     std::uint64_t seed_ = 0;
@@ -1180,6 +1183,7 @@ class Llm : public Served {
   // reasoning_end: "<think>" and "</think>" where the vocabulary has them).
   std::optional<std::int32_t> think_start() const { return think_start_; }
   std::optional<std::int32_t> think_end() const { return think_end_; }
+  std::string_view reasoning_end_marker() const { return settings_.reasoning_end.value; }
   const tokenizer::Tokenizer& tokenizer() const { return *tokenizer_; }
   // A logit row's width: the model's output vocabulary, which may be wider
   // than its tokenizer (Qwen3.8's 248,320 rows over tokenizer.json's 248,077

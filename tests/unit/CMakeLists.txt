@@ -2619,6 +2619,10 @@ add_executable(grammar_test grammar_test.cc)
 target_link_libraries(grammar_test PRIVATE llmp_grammar llmp_tokenizer llmp_json llmp_base)
 llmp_gtest(grammar_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(api_responses_grammar_test api_responses_grammar_test.cc)
+target_link_libraries(api_responses_grammar_test PRIVATE llmp_runtime llmp_grammar llmp_json llmp_base)
+llmp_gtest(api_responses_grammar_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 if(LLMP_CUDA)
   add_executable(kernel_autotune_gpu_test kernel_autotune_gpu_test.cc)
   target_include_directories(kernel_autotune_gpu_test SYSTEM PRIVATE

@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <format>
 #include <limits>
+#include <vector>
 
 #include "base/json.h"
 #include "runtime/api_fim.h"
 #include "runtime/api_gemini.h"
+#include "runtime/reasoning_sig.h"
 
 namespace llmp::runtime::api {
 namespace {
@@ -29,6 +31,32 @@ void Event(std::string_view name, std::string_view json, const StreamEncoder::Si
 }
 }  // namespace
 
+struct StreamEncoder::Extra {
+  std::uint64_t seq = 0;
+  std::string response_id;
+  std::string response_model;
+  std::int64_t response_created = 0;
+  std::string principal_scope;
+  std::string session_id;
+  std::string active_item_id;
+  std::string active_call_id;
+  std::string active_tool_name;
+  std::string active_text;
+  std::vector<std::string> completed_outputs;
+};
+
+StreamEncoder::StreamEncoder(StreamRoute route) : route_(route) {}
+StreamEncoder::StreamEncoder(StreamEncoder&&) noexcept = default;
+StreamEncoder& StreamEncoder::operator=(StreamEncoder&&) noexcept = default;
+StreamEncoder::~StreamEncoder() = default;
+
+StreamEncoder::Extra& StreamEncoder::EnsureExtra() {
+  if (!extra_) {
+    extra_ = std::make_unique<Extra>();
+  }
+  return *extra_;
+}
+
 StreamEncoder::Status StreamEncoder::Start(const StreamIdentity& identity,
                                            std::optional<Usage> usage, const Sink& sink) {
   if (ended_) {
@@ -42,6 +70,25 @@ StreamEncoder::Status StreamEncoder::Start(const StreamIdentity& identity,
   } else if (route_ == StreamRoute::kCompletions || route_ == StreamRoute::kGemini ||
              route_ == StreamRoute::kInfill) {
     // Gemini, /v1/completions, and /infill emit no empty role chunk on start.
+  } else if (route_ == StreamRoute::kResponses) {
+    Extra& ex = EnsureExtra();
+    ex.response_id = std::string(identity.id);
+    ex.response_model = std::string(identity.model);
+    ex.response_created = identity.created;
+    ex.principal_scope = std::string(identity.principal_scope);
+    ex.session_id = std::string(identity.session_id);
+    const std::string base_resp = std::format(
+        R"({{"id":{},"object":"response","created_at":{},"status":"in_progress",)"
+        R"("error":null,"incomplete_details":null,"model":{},"output":[]}})",
+        Quote(identity.id), identity.created, Quote(identity.model));
+    Event("response.created",
+          std::format(R"({{"type":"response.created","sequence_number":{},"response":{}}})",
+                      ex.seq++, base_resp),
+          sink);
+    Event("response.in_progress",
+          std::format(R"({{"type":"response.in_progress","sequence_number":{},"response":{}}})",
+                      ex.seq++, base_resp),
+          sink);
   } else {
     if (!usage) {
       Keepalive(sink);
@@ -50,29 +97,145 @@ StreamEncoder::Status StreamEncoder::Start(const StreamIdentity& identity,
     if (usage->cached_tokens > usage->prompt_tokens) {
       return std::unexpected("cached prompt tokens exceed input tokens");
     }
+    if (!identity.principal_scope.empty() || !identity.session_id.empty()) {
+      Extra& ex = EnsureExtra();
+      ex.response_model = std::string(identity.model);
+      ex.principal_scope = std::string(identity.principal_scope);
+      ex.session_id = std::string(identity.session_id);
+    }
     Event("message_start",
           std::format(
               R"({{"type":"message_start","message":{{"id":{},"type":"message",)"
               R"("role":"assistant","model":{},"content":[],"stop_reason":null,)"
-              R"("stop_sequence":null,"usage":{{"input_tokens":{},"cache_read_input_tokens":{},)"
+              R"("stop_sequence":null,"usage":{{"input_tokens":{},)"
+              R"("cache_creation_input_tokens":{},"cache_read_input_tokens":{},)"
               R"("output_tokens":0}}}}}})",
               Quote(identity.id), Quote(identity.model),
-              usage->prompt_tokens - usage->cached_tokens, usage->cached_tokens),
+              usage->prompt_tokens - usage->cached_tokens, usage->cache_write_tokens,
+              usage->cached_tokens),
           sink);
   }
   started_ = true;
   return {};
 }
 
-void StreamEncoder::CloseBlock(const Sink& sink) {
-  if (block_ != Block::kNone) {
-    if (route_ == StreamRoute::kMessages) {
-      Event("content_block_stop",
-            std::format(R"({{"type":"content_block_stop","index":{}}})", index_), sink);
-    }
-    ++index_;  // guarded when a block starts
-    block_ = Block::kNone;
+void StreamEncoder::CloseBlock(const StreamIdentity* identity, const Sink& sink) {
+  if (block_ == Block::kNone) {
+    return;
   }
+  const std::string_view model_sv =
+      identity != nullptr ? identity->model
+                          : (extra_ ? std::string_view(extra_->response_model) : std::string_view{});
+  const std::string_view principal_sv =
+      identity != nullptr && !identity->principal_scope.empty()
+          ? identity->principal_scope
+          : (extra_ ? std::string_view(extra_->principal_scope) : std::string_view{});
+  const std::string_view session_sv =
+      identity != nullptr && !identity->session_id.empty()
+          ? identity->session_id
+          : (extra_ ? std::string_view(extra_->session_id) : std::string_view{});
+
+  if (route_ == StreamRoute::kMessages) {
+    if (block_ == Block::kThinking) {
+      const std::string_view thinking_text =
+          extra_ ? std::string_view(extra_->active_text) : std::string_view{};
+      const std::string conv_scope = MakeConversationScope(model_sv, session_sv);
+      const std::string sig = SignReasoningBlock(
+          ReasoningSigContext{.principal_scope = principal_sv, .conversation_scope = conv_scope},
+          thinking_text);
+      Event("content_block_delta",
+            std::format(R"({{"type":"content_block_delta","index":{},)"
+                        R"("delta":{{"type":"signature_delta","signature":{}}}}})",
+                        index_, Quote(sig)),
+            sink);
+    }
+    Event("content_block_stop",
+          std::format(R"({{"type":"content_block_stop","index":{}}})", index_), sink);
+  } else if (route_ == StreamRoute::kResponses && extra_) {
+    Extra& ex = *extra_;
+    if (block_ == Block::kThinking) {
+      const std::string conv_scope = MakeConversationScope(model_sv);
+      const std::string sig = SignReasoningBlock(
+          ReasoningSigContext{.principal_scope = principal_sv, .conversation_scope = conv_scope},
+          ex.active_text);
+      Event("response.reasoning_summary_text.done",
+            std::format(
+                R"({{"type":"response.reasoning_summary_text.done","sequence_number":{},)"
+                R"("item_id":{},"output_index":{},"summary_index":0,"text":{}}})",
+                ex.seq++, Quote(ex.active_item_id), index_, Quote(ex.active_text)),
+            sink);
+      Event("response.content_part.done",
+            std::format(
+                R"({{"type":"response.content_part.done","sequence_number":{},)"
+                R"("item_id":{},"output_index":{},"content_index":0,)"
+                R"("part":{{"type":"summary_text","text":{}}}}})",
+                ex.seq++, Quote(ex.active_item_id), index_, Quote(ex.active_text)),
+            sink);
+      const std::string item_json = std::format(
+          R"({{"id":{},"type":"reasoning","status":"completed",)"
+          R"("summary":[{{"type":"summary_text","text":{}}}],"signature":{}}})",
+          Quote(ex.active_item_id), Quote(ex.active_text), Quote(sig));
+      Event("response.output_item.done",
+            std::format(
+                R"({{"type":"response.output_item.done","sequence_number":{},)"
+                R"("output_index":{},"item":{}}})",
+                ex.seq++, index_, item_json),
+            sink);
+      ex.completed_outputs.push_back(item_json);
+    } else if (block_ == Block::kText) {
+      Event("response.output_text.done",
+            std::format(
+                R"({{"type":"response.output_text.done","sequence_number":{},)"
+                R"("item_id":{},"output_index":{},"content_index":0,"text":{}}})",
+                ex.seq++, Quote(ex.active_item_id), index_, Quote(ex.active_text)),
+            sink);
+      Event("response.content_part.done",
+            std::format(
+                R"({{"type":"response.content_part.done","sequence_number":{},)"
+                R"("item_id":{},"output_index":{},"content_index":0,)"
+                R"("part":{{"type":"output_text","text":{},"annotations":[]}}}})",
+                ex.seq++, Quote(ex.active_item_id), index_, Quote(ex.active_text)),
+            sink);
+      const std::string item_json = std::format(
+          R"({{"id":{},"type":"message","status":"completed","role":"assistant",)"
+          R"("content":[{{"type":"output_text","text":{},"annotations":[]}}]}})",
+          Quote(ex.active_item_id), Quote(ex.active_text));
+      Event("response.output_item.done",
+            std::format(
+                R"({{"type":"response.output_item.done","sequence_number":{},)"
+                R"("output_index":{},"item":{}}})",
+                ex.seq++, index_, item_json),
+            sink);
+      ex.completed_outputs.push_back(item_json);
+    } else if (block_ == Block::kTool) {
+      Event("response.function_call_arguments.done",
+            std::format(
+                R"({{"type":"response.function_call_arguments.done","sequence_number":{},)"
+                R"("item_id":{},"output_index":{},"arguments":{}}})",
+                ex.seq++, Quote(ex.active_item_id), index_, Quote(ex.active_text)),
+            sink);
+      const std::string item_json = std::format(
+          R"({{"id":{},"type":"function_call","status":"completed",)"
+          R"("call_id":{},"name":{},"arguments":{}}})",
+          Quote(ex.active_item_id), Quote(ex.active_call_id), Quote(ex.active_tool_name),
+          Quote(ex.active_text));
+      Event("response.output_item.done",
+            std::format(
+                R"({{"type":"response.output_item.done","sequence_number":{},)"
+                R"("output_index":{},"item":{}}})",
+                ex.seq++, index_, item_json),
+            sink);
+      ex.completed_outputs.push_back(item_json);
+    }
+  }
+  if (extra_) {
+    extra_->active_text.clear();
+    extra_->active_item_id.clear();
+    extra_->active_call_id.clear();
+    extra_->active_tool_name.clear();
+  }
+  ++index_;  // guarded when a block starts
+  block_ = Block::kNone;
 }
 
 StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, StreamText kind,
@@ -115,14 +278,89 @@ StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, Stream
   if (text.empty()) {
     return {};
   }
+  if (route_ == StreamRoute::kResponses) {
+    Extra& ex = EnsureExtra();
+    if (kind == StreamText::kReasoning) {
+      if (block_ == Block::kText) {
+        CloseBlock(&identity, sink);
+      }
+      if (block_ == Block::kNone) {
+        if (index_ == std::numeric_limits<std::uint64_t>::max()) {
+          return std::unexpected("output item index overflows");
+        }
+        ex.active_item_id = std::format("rs_{}_{}", identity.id, index_);
+        ex.active_text.clear();
+        Event("response.output_item.added",
+              std::format(
+                  R"({{"type":"response.output_item.added","sequence_number":{},)"
+                  R"("output_index":{},"item":{{"id":{},"type":"reasoning",)"
+                  R"("status":"in_progress","summary":[]}}}})",
+                  ex.seq++, index_, Quote(ex.active_item_id)),
+              sink);
+        Event("response.content_part.added",
+              std::format(
+                  R"({{"type":"response.content_part.added","sequence_number":{},)"
+                  R"("item_id":{},"output_index":{},"content_index":0,)"
+                  R"("part":{{"type":"summary_text","text":""}}}})",
+                  ex.seq++, Quote(ex.active_item_id), index_),
+              sink);
+        block_ = Block::kThinking;
+      }
+      ex.active_text += text;
+      Event("response.reasoning_summary_text.delta",
+            std::format(
+                R"({{"type":"response.reasoning_summary_text.delta","sequence_number":{},)"
+                R"("item_id":{},"output_index":{},"summary_index":0,"delta":{}}})",
+                ex.seq++, Quote(ex.active_item_id), index_, Quote(text)),
+            sink);
+      return {};
+    }
+    if (block_ == Block::kThinking) {
+      CloseBlock(&identity, sink);
+    }
+    if (block_ == Block::kNone) {
+      if (index_ == std::numeric_limits<std::uint64_t>::max()) {
+        return std::unexpected("output item index overflows");
+      }
+      ex.active_item_id = std::format("msg_{}_{}", identity.id, index_);
+      ex.active_text.clear();
+      Event("response.output_item.added",
+            std::format(
+                R"({{"type":"response.output_item.added","sequence_number":{},)"
+                R"("output_index":{},"item":{{"id":{},"type":"message",)"
+                R"("status":"in_progress","role":"assistant","content":[]}}}})",
+                ex.seq++, index_, Quote(ex.active_item_id)),
+            sink);
+      Event("response.content_part.added",
+            std::format(
+                R"({{"type":"response.content_part.added","sequence_number":{},)"
+                R"("item_id":{},"output_index":{},"content_index":0,)"
+                R"("part":{{"type":"output_text","text":"","annotations":[]}}}})",
+                ex.seq++, Quote(ex.active_item_id), index_),
+            sink);
+      block_ = Block::kText;
+    }
+    ex.active_text += text;
+    Event("response.output_text.delta",
+          std::format(
+              R"({{"type":"response.output_text.delta","sequence_number":{},)"
+              R"("item_id":{},"output_index":{},"content_index":0,"delta":{}}})",
+              ex.seq++, Quote(ex.active_item_id), index_, Quote(text)),
+          sink);
+    return {};
+  }
+
+  // StreamRoute::kMessages
   if (kind == StreamText::kReasoning) {
     if (block_ == Block::kText) {
-      CloseBlock(sink);
+      CloseBlock(&identity, sink);
     }
+    Extra& ex = EnsureExtra();
     if (block_ == Block::kNone) {
       if (index_ == std::numeric_limits<std::uint64_t>::max()) {
         return std::unexpected("content block index overflows");
       }
+      ex.active_text.clear();
       Event("content_block_start",
             std::format(R"({{"type":"content_block_start","index":{},)"
                         R"("content_block":{{"type":"thinking","thinking":""}}}})",
@@ -130,6 +368,7 @@ StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, Stream
             sink);
       block_ = Block::kThinking;
     }
+    ex.active_text += text;
     Event("content_block_delta",
           std::format(R"({{"type":"content_block_delta","index":{},)"
                       R"("delta":{{"type":"thinking_delta","thinking":{}}}}})",
@@ -138,7 +377,7 @@ StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, Stream
     return {};
   }
   if (block_ == Block::kThinking) {
-    CloseBlock(sink);
+    CloseBlock(&identity, sink);
   }
   if (block_ == Block::kNone) {
     if (index_ == std::numeric_limits<std::uint64_t>::max()) {
@@ -179,7 +418,7 @@ StreamEncoder::Status StreamEncoder::ToolStart(const StreamIdentity& identity, s
                     ((block_ == Block::kText || block_ == Block::kThinking) ? 1U : 0U)) {
     return std::unexpected("content block index overflows");
   }
-  CloseBlock(sink);
+  CloseBlock(&identity, sink);
   if (route_ == StreamRoute::kMessages) {
     Event("content_block_start",
           std::format(R"({{"type":"content_block_start","index":{},)"
@@ -187,11 +426,22 @@ StreamEncoder::Status StreamEncoder::ToolStart(const StreamIdentity& identity, s
                       index_, Quote(id), Quote(name)),
           sink);
   } else if (route_ == StreamRoute::kGemini) {
-    if (!gemini_tool_) {
-      gemini_tool_ = std::make_unique<GeminiToolBuffer>();
-    }
-    gemini_tool_->name = std::string(name);
-    gemini_tool_->args.clear();
+    Extra& ex = EnsureExtra();
+    ex.active_tool_name = std::string(name);
+    ex.active_text.clear();
+  } else if (route_ == StreamRoute::kResponses) {
+    Extra& ex = EnsureExtra();
+    ex.active_item_id = std::format("fc_{}_{}", identity.id, index_);
+    ex.active_call_id = std::string(id);
+    ex.active_tool_name = std::string(name);
+    ex.active_text.clear();
+    Event("response.output_item.added",
+          std::format(
+              R"({{"type":"response.output_item.added","sequence_number":{},)"
+              R"("output_index":{},"item":{{"id":{},"type":"function_call",)"
+              R"("status":"in_progress","call_id":{},"name":{},"arguments":""}}}})",
+              ex.seq++, index_, Quote(ex.active_item_id), Quote(id), Quote(name)),
+          sink);
   } else {
     Event({},
           ToolDelta(identity, std::format(R"("id":{},"type":"function",)"
@@ -248,9 +498,18 @@ StreamEncoder::Status StreamEncoder::ToolInput(const StreamIdentity& identity,
                       index_, Quote(text)),
           sink);
   } else if (route_ == StreamRoute::kGemini) {
-    if (gemini_tool_) {
-      gemini_tool_->args += text;
+    if (extra_) {
+      extra_->active_text += text;
     }
+  } else if (route_ == StreamRoute::kResponses) {
+    Extra& ex = EnsureExtra();
+    ex.active_text += text;
+    Event("response.function_call_arguments.delta",
+          std::format(
+              R"({{"type":"response.function_call_arguments.delta","sequence_number":{},)"
+              R"("item_id":{},"output_index":{},"delta":{}}})",
+              ex.seq++, Quote(ex.active_item_id), index_, Quote(text)),
+          sink);
   } else {
     Event({}, ToolDelta(identity, std::format(R"("function":{{"arguments":{}}})", Quote(text))),
           sink);
@@ -266,12 +525,14 @@ StreamEncoder::Status StreamEncoder::ToolEnd(const Sink& sink) {
     return std::unexpected("tool input ends inside a UTF-8 character");
   }
   if (route_ == StreamRoute::kGemini) {
-    if (gemini_tool_) {
-      Event({}, GeminiStreamFunctionCallChunkJson(gemini_tool_->name, gemini_tool_->args), sink);
-      gemini_tool_.reset();
+    if (extra_) {
+      Event({}, GeminiStreamFunctionCallChunkJson(extra_->active_tool_name, extra_->active_text),
+            sink);
+      extra_->active_tool_name.clear();
+      extra_->active_text.clear();
     }
   }
-  CloseBlock(sink);
+  CloseBlock(nullptr, sink);
   return {};
 }
 
@@ -284,7 +545,7 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
   if (route_ == StreamRoute::kMessages && usage.cached_tokens > usage.prompt_tokens) {
     return std::unexpected("cached prompt tokens exceed input tokens");
   }
-  CloseBlock(sink);
+  CloseBlock(&identity, sink);
   if (route_ == StreamRoute::kGemini) {
     const Finish f = stop == StreamStop::kLength ? Finish::kLength : Finish::kStop;
     Event({}, GeminiStreamFinishChunkJson(identity.model, f, usage), sink);
@@ -339,6 +600,34 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
             sink);
     }
     sink("data: [DONE]\n\n");
+  } else if (route_ == StreamRoute::kResponses) {
+    Extra& ex = EnsureExtra();
+    const bool incomplete = stop == StreamStop::kLength;
+    const std::string_view event_name = incomplete ? "response.incomplete" : "response.completed";
+    const std::string_view status = incomplete ? "incomplete" : "completed";
+    std::string outputs = "[";
+    for (std::size_t i = 0; i < ex.completed_outputs.size(); ++i) {
+      if (i != 0) outputs += ',';
+      outputs += ex.completed_outputs[i];
+    }
+    outputs += ']';
+    const std::uint64_t total_tokens =
+        std::uint64_t{usage.prompt_tokens} + std::uint64_t{usage.completion_tokens};
+    std::string resp = std::format(
+        R"({{"id":{},"object":"response","created_at":{},"status":{},"error":null,)"
+        R"("incomplete_details":{},"model":{},"output":{},)"
+        R"("usage":{{"input_tokens":{},"input_tokens_details":{{"cached_tokens":{}}},)"
+        R"("output_tokens":{},"output_tokens_details":{{"reasoning_tokens":{}}},)"
+        R"("total_tokens":{}}}}})",
+        Quote(identity.id), identity.created, Quote(status),
+        incomplete ? R"({"reason":"max_output_tokens"})" : "null", Quote(identity.model), outputs,
+        usage.prompt_tokens, usage.cached_tokens, usage.completion_tokens, usage.reasoning_tokens,
+        total_tokens);
+    AppendLlmp(resp, usage.llmp);
+    Event(event_name,
+          std::format(R"({{"type":{},"sequence_number":{},"response":{}}})", Quote(event_name),
+                      ex.seq++, resp),
+          sink);
   } else {
     const std::string_view reason = [&]() -> std::string_view {
       if (stop == StreamStop::kToolUse) return "tool_use";
@@ -349,10 +638,11 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
     const std::string stop_seq_json = stop_sequence.has_value() ? Quote(*stop_sequence) : "null";
     std::string delta = std::format(
         R"({{"type":"message_delta","delta":{{"stop_reason":{},)"
-        R"("stop_sequence":{}}},"usage":{{"input_tokens":{},"cache_read_input_tokens":{},)"
+        R"("stop_sequence":{}}},"usage":{{"input_tokens":{},)"
+        R"("cache_creation_input_tokens":{},"cache_read_input_tokens":{},)"
         R"("output_tokens":{}}}}})",
         Quote(reason), stop_seq_json, usage.prompt_tokens - usage.cached_tokens,
-        usage.cached_tokens, usage.completion_tokens);
+        usage.cache_write_tokens, usage.cached_tokens, usage.completion_tokens);
     AppendLlmp(delta, usage.llmp);
     Event("message_delta", delta, sink);
     Event("message_stop", R"({"type":"message_stop"})", sink);
@@ -377,7 +667,7 @@ std::string StreamEncoder::ErrorBody(const Error& error) const {
     return GeminiErrorJson(error);
   }
   if (route_ == StreamRoute::kChatCompletions || route_ == StreamRoute::kCompletions ||
-      route_ == StreamRoute::kInfill) {
+      route_ == StreamRoute::kResponses || route_ == StreamRoute::kInfill) {
     return ErrorJson(error);
   }
   const std::string_view type = [&]() -> std::string_view {
@@ -401,7 +691,21 @@ std::string StreamEncoder::ErrorBody(const Error& error) const {
 
 void StreamEncoder::Fail(const Error& error, const Sink& sink) {
   if (!ended_) {
-    Event(route_ == StreamRoute::kMessages ? "error" : "", ErrorBody(error), sink);
+    if (route_ == StreamRoute::kResponses) {
+      Extra& ex = EnsureExtra();
+      Event("response.failed",
+            std::format(
+                R"({{"type":"response.failed","sequence_number":{},)"
+                R"("response":{{"id":{},"object":"response","created_at":{},"status":"failed",)"
+                R"("model":{},"error":{{"code":{},"message":{}}},"output":[]}}}})",
+                ex.seq++, Quote(ex.response_id), ex.response_created, Quote(ex.response_model),
+                Quote(error.code.empty() ? std::string_view(error.type)
+                                         : std::string_view(error.code)),
+                Quote(error.message)),
+            sink);
+    } else {
+      Event(route_ == StreamRoute::kMessages ? "error" : "", ErrorBody(error), sink);
+    }
     ended_ = true;
     tail_size_ = 0;
   }

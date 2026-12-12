@@ -1230,6 +1230,7 @@ std::vector<std::int32_t> Llm::HistoryProposals(Branch& branch,
 // its verify is drawn on the device (SampSpec: a host verdict reads back
 // every row); SampledSpeculation::kPlain decodes every sampled owner plain.
 bool Llm::SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch, bool need_logits) {
+  if (branch.grammar_constraint_ != nullptr) return false;
   if (!speculate_) return false;
   if (sampling(branch) && sampled_spec_ == SampledSpeculation::kPlain) return false;
   if (!history_only_) {

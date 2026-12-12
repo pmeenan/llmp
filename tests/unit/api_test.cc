@@ -228,7 +228,7 @@ TEST(ChatRequest, RefusesWhatItDoesNotHonor) {
   EXPECT_THAT(ErrorOf(WithField(R"("repetition_penalty":1.1)")), HasSubstr("[repetition_penalty]"));
   EXPECT_THAT(ErrorOf(WithField(R"("tools":[{"type":"function"}])")), HasSubstr("[tools]"));
   EXPECT_THAT(ErrorOf(WithField(R"("tool_choice":"required")")), HasSubstr("[tool_choice]"));
-  EXPECT_THAT(ErrorOf(WithField(R"("response_format":{"type":"json_object"})")),
+  EXPECT_THAT(ErrorOf(WithField(R"("response_format":{"type":"xml"})")),
               HasSubstr("[response_format]"));
   EXPECT_THAT(ErrorOf(WithField(R"("logit_bias":{"1":2})")), HasSubstr("[logit_bias]"));
   EXPECT_THAT(ErrorOf(WithField(R"("modalities":["text","audio"])")), HasSubstr("[modalities]"));
@@ -288,9 +288,10 @@ TEST(ChatRequest, IgnoresUnknownFieldsByName) {
       "top_k":40,"min_p":0.05,"repetition_penalty":1,"user":"u","frobnicate2":1})");
   ASSERT_TRUE(r.has_value()) << r.error().message;
   EXPECT_THAT(r->ignored,
-              ::testing::UnorderedElementsAre("frobnicate", "zeta", "reasoning_effort",
+              ::testing::UnorderedElementsAre("frobnicate", "zeta",
                                               "messages[].x_note", "messages[].content[].x_part",
                                               "stream_options.x_opt", "frobnicate2"));
+  EXPECT_EQ(r->reasoning_effort, std::optional<std::string>("low"));
   EXPECT_EQ(r->top_k, 40U);
   EXPECT_FLOAT_EQ(static_cast<float>(r->min_p), 0.05F);
   EXPECT_TRUE(r->include_usage);
@@ -1545,7 +1546,7 @@ TEST(MessagesRequest, ParsesToolUseAndToolResultConversation) {
 }
 
 TEST(MessagesRequest, RejectsAssistantThinkingBlocksWithBoundError) {
-  const std::string body = R"({
+  const std::string bad_body = R"({
     "model": "m",
     "max_tokens": 100,
     "messages": [
@@ -1560,7 +1561,32 @@ TEST(MessagesRequest, RejectsAssistantThinkingBlocksWithBoundError) {
       {"role": "user", "content": "again"}
     ]
   })";
-  auto req = api::ParseMessagesRequest(body);
+  auto bad_req = api::ParseMessagesRequest(bad_body);
+  ASSERT_FALSE(bad_req.has_value());
+  EXPECT_EQ(bad_req.error().status, 400);
+  EXPECT_THAT(bad_req.error().message, HasSubstr("bound to a different conversation"));
+
+  const std::string conv_scope = api::MakeConversationScope("m");
+  const std::string valid_sig = api::SignReasoningBlock(
+      api::ReasoningSigContext{.principal_scope = {}, .conversation_scope = conv_scope},
+      "pondering...");
+  const std::string good_body = std::format(R"({{
+    "model": "m",
+    "max_tokens": 100,
+    "messages": [
+      {{"role": "user", "content": "hi"}},
+      {{
+        "role": "assistant",
+        "content": [
+          {{"type": "thinking", "thinking": "pondering...", "signature": "{}"}},
+          {{"type": "text", "text": "hello"}}
+        ]
+      }},
+      {{"role": "user", "content": "again"}}
+    ]
+  }})",
+                                            valid_sig);
+  auto req = api::ParseMessagesRequest(good_body);
   ASSERT_TRUE(req.has_value()) << req.error().message;
   ASSERT_EQ(req->messages.size(), 3U);
   ASSERT_TRUE(req->messages[1].reasoning.has_value());

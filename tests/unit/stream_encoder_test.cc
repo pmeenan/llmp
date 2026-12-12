@@ -144,13 +144,14 @@ TEST(StreamEncoder, MessagesThinkingBlocksAndStopSequenceAreStreamed) {
   ASSERT_TRUE(
       encoder.End(kIdentity, api::StreamStop::kStopSequence, kUsage, false, output.sink, "STOP"));
   output.ValidateJson();
-  ASSERT_EQ(output.events.size(), 9U);
+  ASSERT_EQ(output.events.size(), 10U);
   EXPECT_THAT(output.events[1], HasSubstr("\"type\":\"thinking\""));
   EXPECT_THAT(output.events[2], HasSubstr("\"type\":\"thinking_delta\""));
-  EXPECT_THAT(output.events[4], HasSubstr("\"type\":\"text\""));
-  EXPECT_THAT(output.events[5], HasSubstr("\"type\":\"text_delta\""));
-  EXPECT_THAT(output.events[7], HasSubstr("\"stop_reason\":\"stop_sequence\""));
-  EXPECT_THAT(output.events[7], HasSubstr("\"stop_sequence\":\"STOP\""));
+  EXPECT_THAT(output.events[3], HasSubstr("\"type\":\"signature_delta\""));
+  EXPECT_THAT(output.events[5], HasSubstr("\"type\":\"text\""));
+  EXPECT_THAT(output.events[6], HasSubstr("\"type\":\"text_delta\""));
+  EXPECT_THAT(output.events[8], HasSubstr("\"stop_reason\":\"stop_sequence\""));
+  EXPECT_THAT(output.events[8], HasSubstr("\"stop_sequence\":\"STOP\""));
 }
 
 // A vision model's image fit (P3a-3c; docs/client-api-baseline.md) rides

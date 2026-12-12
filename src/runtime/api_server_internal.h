@@ -13,6 +13,7 @@
 #include "platform/memory_pressure.h"
 #include "runtime/api_fim.h"
 #include "runtime/api_gemini.h"
+#include "runtime/api_responses.h"
 #include "runtime/api_server.h"
 #include "runtime/stream_encoder.h"
 namespace llmp::runtime::api {
@@ -74,7 +75,7 @@ struct RouteDescriptor {
   bool is_image_edit;
 };
 
-inline constexpr std::array<RouteDescriptor, 20> kRouteDescriptors = {{
+inline constexpr std::array<RouteDescriptor, 21> kRouteDescriptors = {{
     {.route = Route::kChat,
      .id_prefix = "chatcmpl-",
      .stream_route = StreamRoute::kChatCompletions,
@@ -118,6 +119,15 @@ inline constexpr std::array<RouteDescriptor, 20> kRouteDescriptors = {{
      .needs_dispatcher_slot = false,
      .requires_text_model = true,
      .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kResponses,
+     .id_prefix = "resp_",
+     .stream_route = StreamRoute::kResponses,
+     .cooperative = true,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = true,
+     .allows_stream = true,
      .is_sd_webui = false,
      .is_image_edit = false},
     {.route = Route::kSystemOne,
@@ -280,6 +290,7 @@ inline std::optional<Route> ClassifyPostRoute(std::string_view path) {
   if (path == "/infill") return Route::kInfill;
   if (path == "/v1/messages") return Route::kMessages;
   if (path == "/v1/messages/count_tokens") return Route::kCountTokens;
+  if (path == "/v1/responses") return Route::kResponses;
   if (path == "/v1/systemone") return Route::kSystemOne;
   if (path == "/v1/images/generations") return Route::kImageGeneration;
   if (path == "/v1/images/edits") return Route::kImageEdit;
@@ -310,6 +321,8 @@ struct Server::Channel {
   std::string model;
   std::string artifact_id;       // immutable artifact/composition ID (D-045/D-062)
   std::string cors_origin;       // Access-Control-Allow-Origin value to emit (empty: none)
+  std::string principal_scope;   // bound into reasoning signatures
+  std::string session_id;        // optional session scope (e.g. x-claude-code-session-id)
   std::int64_t created = 0;
   bool stream = false;    // SSE
   StreamEncoder encoder;  // selected by the route before admission
@@ -377,7 +390,13 @@ struct Server::Channel {
     }
     last_out = Clock::now();
   }
-  StreamIdentity identity() const { return {.id = id, .model = model, .created = created}; }
+  StreamIdentity identity() const {
+    return {.id = id,
+            .model = model,
+            .created = created,
+            .principal_scope = principal_scope,
+            .session_id = session_id};
+  }
   StreamEncoder::Sink sink() {
     return [this](std::string_view event) { PutBody(event); };
   }
@@ -804,15 +823,20 @@ struct Server::Parse {
       case Route::kMessages:
       case Route::kCountTokens: {
         const bool is_count_tokens = route == Route::kCountTokens;
-        parsed = ParseMessagesRequest(body, &memory, /*require_max_tokens=*/!is_count_tokens);
+        parsed = ParseMessagesRequest(body, &memory, /*require_max_tokens=*/!is_count_tokens,
+                                      principal_scope, claude_session_id);
         if (is_count_tokens && parsed) {
           parsed->stream = false;
         }
         break;
       }
+      case Route::kResponses: {
+        parsed = ParseResponsesRequest(body, &memory, principal_scope);
+        break;
+      }
       case Route::kChat:
       case Route::kChatImage: {
-        parsed = ParseChatRequest(body, &memory);
+        parsed = ParseChatRequest(body, &memory, principal_scope);
         break;
       }
       case Route::kGeminiGenerate:

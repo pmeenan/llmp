@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
+#include "grammar/tokenizer_adapter.h"
+#include "runtime/grammar_constraint.h"
 #include "runtime/service_request.h"
 
 #include <algorithm>
@@ -1336,6 +1338,45 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
     owner->format = format;
     owner->limits = limits;
     result.tools = std::move(owner);
+  }
+  if (auto spec = BuildGrammarSpec(request); spec.has_value()) {
+    // kStrictToolArguments compiles a bare JSON-object grammar; do not intersect
+    // it with an envelope-based ToolSampling mask (their intersection is empty).
+    const bool tool_envelope_active = result.tools != nullptr && result.tools->sampling != nullptr;
+    if (spec->kind != grammar::GrammarKind::kStrictToolArguments || !tool_envelope_active) {
+      const auto stops = model.StopTokens();
+      const auto extra = model.ChatStops();
+      std::vector<tokenizer::TokenId> stop_ids(stops.begin(), stops.end());
+      stop_ids.insert(stop_ids.end(), extra.begin(), extra.end());
+      auto vocab = grammar::VocabularyAdapter::FromTokenizer(model.tokenizer(), stop_ids);
+      if (!vocab) {
+        return std::unexpected(Failure(500, vocab.error().message, "grammar_error", {}));
+      }
+      auto handle = SharedGrammarCompiler().CompileAsync(*vocab, *spec);
+      auto compiled = handle.Wait();
+      if (!compiled) {
+        const auto code = compiled.error().code;
+        if (code == grammar::ErrorCode::kCompileFailed ||
+            code == grammar::ErrorCode::kInvalidVocabulary ||
+            code == grammar::ErrorCode::kCancelled) {
+          return std::unexpected(Failure(500, compiled.error().message, "grammar_error", {}));
+        }
+        const std::string param = spec->kind == grammar::GrammarKind::kStrictToolArguments
+                                      ? "tools"
+                                      : "response_format";
+        return std::unexpected(
+            Failure(400, compiled.error().message, "unsupported_schema", param));
+      }
+      const std::string_view marker = (result.reasoning || result.may_reason)
+                                          ? model.reasoning_end_marker()
+                                          : std::string_view{};
+      auto constraint =
+          GrammarConstraint::Create(*compiled, BuildMatcherOptions(request, marker));
+      if (!constraint) {
+        return std::unexpected(Failure(500, constraint.error(), "grammar_error", {}));
+      }
+      result.grammar = std::make_shared<GrammarConstraint>(std::move(*constraint));
+    }
   }
   return result;
 }
