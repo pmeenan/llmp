@@ -287,6 +287,12 @@ class FakeGeminiFimBackend final : public api::Backend {
       (void)exchange.ToolCall(call);
       return api::Completion{.completion_tokens = 6, .stopped = true};
     }
+    if (request.messages.size() == 1 && request.messages[0].content.parts() == nullptr &&
+        request.messages[0].content.text() == std::optional<std::string>("Think and answer")) {
+      (void)exchange.Reasoning("draft");
+      (void)exchange.Content("answer");
+      return api::Completion{.completion_tokens = 4, .cached_tokens = 0, .stopped = true};
+    }
     (void)exchange.Content("Hello ");
     (void)exchange.Content("world!");
     return api::Completion{.completion_tokens = 4, .cached_tokens = 2, .stopped = true};
@@ -317,10 +323,27 @@ class FakeGeminiFimBackend final : public api::Backend {
   }
 
   std::expected<api::ImageGenerationResult, api::Error> GenerateImages(
-      const api::ImageGenerationRequest& request, api::Exchange& /*exchange*/) override {
+      const api::ImageGenerationRequest& request, api::Exchange& exchange) override {
     {
       const std::scoped_lock lock(mu_);
       last_image_prompt_ = request.prompt;
+    }
+    if (!exchange.Admit({.prompt_tokens = 8,
+                         .max_tokens = 16,
+                         .swap_bytes = 0,
+                         .floors = {}})) {
+      return std::unexpected(api::Error{.status = 499,
+                                        .type = "cancelled",
+                                        .message = "cancelled at admission",
+                                        .param = {},
+                                        .code = "cancelled"});
+    }
+    if (request.prompt == "FAIL_AFTER_ADMIT") {
+      return std::unexpected(api::Error{.status = 500,
+                                        .type = "server_error",
+                                        .message = "synthetic post-admission image failure",
+                                        .param = {},
+                                        .code = "internal"});
     }
     api::ImageGenerationResult res;
     res.created = 1700000000;
@@ -352,8 +375,11 @@ class FakeGeminiFimBackend final : public api::Backend {
 
 struct HttpResponse {
   int status = 0;
+  std::string raw;
   std::string headers;
   std::string body;
+  bool chunked = false;
+  bool valid_chunked = true;
 };
 
 HttpResponse SendHttp(std::uint16_t port, std::string_view method, std::string_view target,
@@ -389,6 +415,7 @@ HttpResponse SendHttp(std::uint16_t port, std::string_view method, std::string_v
   ::close(fd);
 
   HttpResponse resp;
+  resp.raw = raw;
   const auto sep = raw.find("\r\n\r\n");
   if (sep == std::string::npos) return resp;
   resp.headers = raw.substr(0, sep);
@@ -398,14 +425,41 @@ HttpResponse SendHttp(std::uint16_t port, std::string_view method, std::string_v
   }
   std::string raw_body = raw.substr(sep + 4);
   if (resp.headers.contains("Transfer-Encoding: chunked")) {
-    // Decode HTTP/1.1 chunked encoding.
+    resp.chunked = true;
+    resp.valid_chunked = false;
+    // Strict HTTP/1.1 chunked decoder: rejects injected status lines or bad framing.
     std::size_t pos = 0;
     while (pos < raw_body.size()) {
       const auto crlf = raw_body.find("\r\n", pos);
-      if (crlf == std::string::npos) break;
-      const std::size_t len = std::stoull(raw_body.substr(pos, crlf - pos), nullptr, 16);
+      if (crlf == std::string::npos || crlf == pos) break;
+      const std::string_view size_str(raw_body.data() + pos, crlf - pos);
+      bool all_hex = true;
+      std::size_t len = 0;
+      for (const char ch : size_str) {
+        std::size_t digit = 0;
+        if (ch >= '0' && ch <= '9') {
+          digit = static_cast<std::size_t>(ch - '0');
+        } else if (ch >= 'a' && ch <= 'f') {
+          digit = static_cast<std::size_t>(ch - 'a' + 10);
+        } else if (ch >= 'A' && ch <= 'F') {
+          digit = static_cast<std::size_t>(ch - 'A' + 10);
+        } else {
+          all_hex = false;
+          break;
+        }
+        len = (len << 4U) | digit;
+      }
+      if (!all_hex) break;
       pos = crlf + 2;
-      if (len == 0) break;
+      if (len == 0) {
+        if (pos + 2 == raw_body.size() && raw_body.compare(pos, 2, "\r\n") == 0) {
+          resp.valid_chunked = true;
+        }
+        break;
+      }
+      if (pos + len + 2 > raw_body.size() || raw_body.compare(pos + len, 2, "\r\n") != 0) {
+        break;
+      }
       resp.body.append(raw_body, pos, len);
       pos += len + 2;
     }
@@ -682,12 +736,104 @@ TEST_F(GeminiFimServerFixture, ImageInlineDataInAndOut) {
   EXPECT_EQ(inline_out->find("data")->string(), kTinyPngB64);
   EXPECT_EQ(backend_.last_image_prompt(), "A red apple");
 
-  // Image inlineData OUT streaming.
+  // Image inlineData OUT streaming (backend calls Admit just like production).
   auto img_stream =
       SendHttp(port_, "POST", "/v1beta/models/flux-img:streamGenerateContent?alt=sse", img_body);
-  ASSERT_EQ(img_stream.status, 200) << img_stream.body;
+  ASSERT_EQ(img_stream.status, 200) << img_stream.raw;
+  EXPECT_TRUE(img_stream.chunked);
+  ASSERT_TRUE(img_stream.valid_chunked) << img_stream.raw;
+  EXPECT_EQ(img_stream.raw.find("HTTP/1.1 ", 1), std::string::npos)
+      << "duplicate HTTP status line in streamed image response:\n"
+      << img_stream.raw;
   EXPECT_THAT(img_stream.headers, HasSubstr("text/event-stream"));
-  EXPECT_THAT(img_stream.body, HasSubstr(R"("inlineData")"));
+  ASSERT_TRUE(img_stream.body.starts_with("data: ")) << img_stream.body;
+  const auto img_end = img_stream.body.find("\n\n");
+  ASSERT_NE(img_end, std::string::npos) << img_stream.body;
+  auto stream_img_doc = json::Parse(std::string_view(img_stream.body).substr(6, img_end - 6));
+  ASSERT_TRUE(stream_img_doc.has_value()) << img_stream.body;
+  const auto stream_inline = stream_img_doc->root()
+                                 .find("candidates")
+                                 ->at(0)
+                                 .find("content")
+                                 ->find("parts")
+                                 ->at(0)
+                                 .find("inlineData");
+  ASSERT_TRUE(stream_inline && stream_inline->is_object());
+  EXPECT_EQ(stream_inline->find("mimeType")->string(), "image/png");
+  EXPECT_EQ(stream_inline->find("data")->string(), kTinyPngB64);
+
+  // Post-admission error on streaming image generation must emit an SSE error event,
+  // not a second HTTP status line.
+  const std::string fail_img_body = R"({
+    "contents": [{"role": "user", "parts": [{"text": "FAIL_AFTER_ADMIT"}]}]
+  })";
+  auto fail_stream = SendHttp(port_, "POST",
+                              "/v1beta/models/flux-img:streamGenerateContent?alt=sse",
+                              fail_img_body);
+  ASSERT_EQ(fail_stream.status, 200) << fail_stream.raw;
+  EXPECT_TRUE(fail_stream.chunked);
+  ASSERT_TRUE(fail_stream.valid_chunked) << fail_stream.raw;
+  EXPECT_EQ(fail_stream.raw.find("HTTP/1.1 ", 1), std::string::npos)
+      << "duplicate HTTP status line on post-admission image error:\n"
+      << fail_stream.raw;
+  ASSERT_TRUE(fail_stream.body.starts_with("data: ")) << fail_stream.body;
+  const auto err_end = fail_stream.body.find("\n\n");
+  ASSERT_NE(err_end, std::string::npos) << fail_stream.body;
+  auto fail_doc = json::Parse(std::string_view(fail_stream.body).substr(6, err_end - 6));
+  ASSERT_TRUE(fail_doc.has_value()) << fail_stream.body;
+  const auto fail_err = fail_doc->root().find("error");
+  ASSERT_TRUE(fail_err && fail_err->is_object());
+  EXPECT_EQ(fail_err->find("code")->int64(), 500);
+  EXPECT_EQ(fail_err->find("status")->string(), "INTERNAL");
+}
+
+TEST_F(GeminiFimServerFixture, ThoughtPartsRoundTripSeparatelyFromContent) {
+  // Turn 1: backend emits reasoning "draft" + answer "answer".
+  const std::string turn1 = R"({
+    "contents": [{"role": "user", "parts": [{"text": "Think and answer"}]}]
+  })";
+  auto resp1 = SendHttp(port_, "POST", "/v1beta/models/gemini-vlm:generateContent", turn1);
+  ASSERT_EQ(resp1.status, 200) << resp1.body;
+  auto doc1 = json::Parse(resp1.body);
+  ASSERT_TRUE(doc1.has_value()) << resp1.body;
+  const auto content1 = doc1->root().find("candidates")->at(0).find("content");
+  ASSERT_TRUE(content1 && content1->is_object());
+  const auto parts1 = content1->find("parts");
+  ASSERT_TRUE(parts1 && parts1->is_array() && parts1->size() == 2U) << resp1.body;
+  EXPECT_TRUE(parts1->at(0).find("thought") && parts1->at(0).find("thought")->boolean());
+  EXPECT_EQ(parts1->at(0).find("text")->string(), "draft");
+  EXPECT_FALSE(parts1->at(1).find("thought").has_value());
+  EXPECT_EQ(parts1->at(1).find("text")->string(), "answer");
+
+  // Turn 2: feed the returned candidate's content directly back into the next request.
+  std::string model_content_json;
+  json::AppendValue(*content1, model_content_json);
+  const std::string turn2 = std::format(
+      R"({{"contents":[{{"role":"user","parts":[{{"text":"Think and answer"}}]}},{},{{"role":"user","parts":[{{"text":"Follow up"}}]}}]}})",
+      model_content_json);
+  auto resp2 = SendHttp(port_, "POST", "/v1beta/models/gemini-vlm:generateContent", turn2);
+  ASSERT_EQ(resp2.status, 200) << resp2.body;
+
+  auto captured = backend_.last_chat();
+  ASSERT_TRUE(captured.has_value());
+  ASSERT_EQ(captured->messages.size(), 3U);
+  EXPECT_EQ(captured->messages[1].role, api::Role::kAssistant);
+  ASSERT_TRUE(captured->messages[1].reasoning.has_value());
+  EXPECT_EQ(*captured->messages[1].reasoning, "draft");
+  EXPECT_EQ(captured->messages[1].content.parts(), nullptr);
+  ASSERT_TRUE(captured->messages[1].content.text().has_value());
+  EXPECT_EQ(*captured->messages[1].content.text(), "answer");
+
+  // User turn and systemInstruction with thought: true or non-boolean thought must be refused (400).
+  for (const std::string_view bad : {
+           R"({"contents":[{"role":"user","parts":[{"thought":true,"text":"nope"}]}]})",
+           R"({"systemInstruction":{"parts":[{"thought":true,"text":"nope"}]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]})",
+           R"({"systemInstruction":{"parts":[{"thought":"yes","text":"nope"}]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]})",
+           R"({"contents":[{"role":"model","parts":[{"thought":"yes","text":"nope"}]},{"role":"user","parts":[{"text":"hi"}]}]})",
+       }) {
+    auto r = SendHttp(port_, "POST", "/v1beta/models/gemini-vlm:generateContent", bad);
+    EXPECT_EQ(r.status, 400) << bad;
+  }
 }
 
 TEST_F(GeminiFimServerFixture, RefusesInvalidInputsWithGeminiErrorShape) {

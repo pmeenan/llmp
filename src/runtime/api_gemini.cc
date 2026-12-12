@@ -93,6 +93,16 @@ std::expected<std::string, Error> ExtractSystemText(const json::Value& v, std::s
       return Bad(std::format("{}.parts[{}] must contain a text string", param, i),
                  std::string(param));
     }
+    if (const auto thought = part.find("thought"); thought && !thought->is_null()) {
+      if (!thought->is_bool()) {
+        return Bad(std::format("{}.parts[{}].thought must be a boolean", param, i),
+                   std::string(param));
+      }
+      if (thought->boolean()) {
+        return Bad(std::format("{}.parts[{}].thought is only allowed on 'model' turns", param, i),
+                   std::string(param));
+      }
+    }
     if (!text.empty()) text += '\n';
     text += t->string();
   }
@@ -600,6 +610,7 @@ std::expected<ChatRequest, Error> ParseGeminiRequest(std::string_view model, std
 
     std::vector<chat::MessagePart> msg_parts;
     std::vector<Message> tool_result_msgs;
+    std::optional<std::string> msg_reasoning;
     for (std::size_t j = 0; j < parts->size(); ++j) {
       const json::Value part = parts->at(j);
       if (!part.is_object()) {
@@ -610,7 +621,25 @@ std::expected<ChatRequest, Error> ParseGeminiRequest(std::string_view model, std
         if (!text->is_string()) {
           return Bad(at + ".text must be a string", "contents");
         }
-        msg_parts.emplace_back(chat::TextPart{.text = std::string(text->string())});
+        bool is_thought = false;
+        if (const auto thought = part.find("thought"); thought && !thought->is_null()) {
+          if (!thought->is_bool()) {
+            return Bad(at + ".thought must be a boolean", "contents");
+          }
+          is_thought = thought->boolean();
+        }
+        if (is_thought) {
+          if (role != Role::kAssistant) {
+            return Bad(at + ".thought is only allowed on 'model' turns", "contents");
+          }
+          if (!msg_reasoning) {
+            msg_reasoning = std::string(text->string());
+          } else {
+            *msg_reasoning += text->string();
+          }
+        } else {
+          msg_parts.emplace_back(chat::TextPart{.text = std::string(text->string())});
+        }
       } else if (const auto inline_data = FindEither(part, "inlineData", "inline_data");
                  inline_data && !inline_data->is_null()) {
         if (!inline_data->is_object()) {
@@ -746,16 +775,20 @@ std::expected<ChatRequest, Error> ParseGeminiRequest(std::string_view model, std
     for (auto& tm : tool_result_msgs) {
       request.messages.push_back(std::move(tm));
     }
-    if (!msg_parts.empty()) {
-      if (msg_parts.size() == 1 && std::holds_alternative<chat::TextPart>(msg_parts[0])) {
+    if (!msg_parts.empty() || msg_reasoning.has_value()) {
+      if (msg_parts.empty()) {
+        request.messages.push_back(Message{.role = role,
+                                           .content = chat::Content(std::string{}),
+                                           .reasoning = std::move(msg_reasoning)});
+      } else if (msg_parts.size() == 1 && std::holds_alternative<chat::TextPart>(msg_parts[0])) {
         request.messages.push_back(
             Message{.role = role,
                     .content = chat::Content(std::move(std::get<chat::TextPart>(msg_parts[0]).text)),
-                    .reasoning = std::nullopt});
+                    .reasoning = std::move(msg_reasoning)});
       } else {
         request.messages.push_back(Message{.role = role,
                                            .content = chat::Content(std::move(msg_parts)),
-                                           .reasoning = std::nullopt});
+                                           .reasoning = std::move(msg_reasoning)});
       }
     }
   }

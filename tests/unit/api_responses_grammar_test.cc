@@ -874,6 +874,124 @@ TEST(ResponsesServer, ServesJsonSseAndStatelessErrorsOverHttp) {
   ::close(wake_fd);
 }
 
+class LongResponsesBackend final : public api::Backend {
+ public:
+  explicit LongResponsesBackend(std::shared_ptr<RequestMemory> memory)
+      : memory_(std::move(memory)) {}
+
+  void Configure(std::size_t chunks, std::size_t chunk_bytes) {
+    chunks_ = chunks;
+    chunk_bytes_ = chunk_bytes;
+    chunks_sent_ = 0;
+    peak_used_ = 0;
+  }
+
+  std::size_t chunks_sent() const { return chunks_sent_; }
+  std::uint64_t peak_used() const { return peak_used_; }
+
+  std::vector<api::ModelInfo> Models() const override {
+    api::ModelInfo m;
+    m.name = "alpha";
+    m.chat = true;
+    m.context = 65536;
+    return {m};
+  }
+
+  std::expected<api::Completion, api::Error> Complete(const api::ChatRequest& request,
+                                                      api::Exchange& exchange) override {
+    (void)request;
+    if (!exchange.Admit({.prompt_tokens = 8, .max_tokens = 4096, .swap_bytes = 0, .floors = {}})) {
+      return api::Completion{};
+    }
+    const std::string piece(chunk_bytes_, 'a');
+    for (std::size_t i = 0; i < chunks_; ++i) {
+      if (!exchange.Content(piece)) {
+        peak_used_ = std::max(peak_used_, memory_->used());
+        return api::Completion{.completion_tokens = static_cast<std::uint32_t>(i), .stopped = false};
+      }
+      ++chunks_sent_;
+      peak_used_ = std::max(peak_used_, memory_->used());
+    }
+    return api::Completion{.completion_tokens = static_cast<std::uint32_t>(chunks_),
+                           .stopped = true};
+  }
+
+ private:
+  std::shared_ptr<RequestMemory> memory_;
+  std::size_t chunks_ = 0;
+  std::size_t chunk_bytes_ = 0;
+  std::size_t chunks_sent_ = 0;
+  std::uint64_t peak_used_ = 0;
+};
+
+TEST(ResponsesServer, StreamingEnforcesRequestMemoryGrantWithFastReader) {
+  constexpr std::uint64_t kGrant = 48U * 1024U;
+  auto mem = std::make_shared<RequestMemory>(kGrant);
+  LongResponsesBackend backend(mem);
+  api::ServerOptions opts;
+  opts.bind = {config::ClientEndpoint{.address = "127.0.0.1", .port = 0}};
+  opts.intake.stream_buffer = 4096;
+  opts.memory = mem;
+  api::Server server(backend, std::move(opts));
+  auto ports = server.Listen();
+  ASSERT_TRUE(ports.has_value()) << ports.error();
+  const std::uint16_t port = (*ports)[0];
+
+  const int wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  ASSERT_GE(wake_fd, 0);
+  std::thread runner([&] {
+    (void)server.Run(wake_fd, [&] {
+      std::uint64_t v = 0;
+      return ::read(wake_fd, &v, sizeof(v)) > 0;
+    });
+  });
+
+  const auto post_stream = [&]() {
+    const std::string_view body = R"({"model":"alpha","input":"hi","stream":true})";
+    return HttpExchange(
+        port, std::format("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                          "Content-Type: application/json\r\nContent-Length: {}\r\n"
+                          "Connection: close\r\n\r\n{}",
+                          port, body.size(), body));
+  };
+
+  // 1. Completion peak enforcement: 16 KiB streams within the 48 KiB grant with a fast
+  //    reader, but CloseBlock + response.completed serialization exceeds 48 KiB and must
+  //    fail cleanly with response.failed without exceeding the grant.
+  backend.Configure(/*chunks=*/64, /*chunk_bytes=*/256);
+  const std::string peak_resp = post_stream();
+  EXPECT_THAT(peak_resp, HasSubstr("HTTP/1.1 200 OK"));
+  EXPECT_THAT(peak_resp, HasSubstr("event: response.output_text.delta"));
+  EXPECT_THAT(peak_resp, HasSubstr("event: response.failed"));
+  EXPECT_THAT(peak_resp, Not(HasSubstr("event: response.completed")));
+  EXPECT_EQ(backend.chunks_sent(), 64U);
+  EXPECT_LE(backend.peak_used(), kGrant);
+
+  // 2. Mid-stream retained growth enforcement: 128 KiB stream stops early once
+  //    StreamEncoder's retained active_text hits the 48 KiB grant.
+  backend.Configure(/*chunks=*/256, /*chunk_bytes=*/512);
+  const std::string long_resp = post_stream();
+  EXPECT_THAT(long_resp, HasSubstr("HTTP/1.1 200 OK"));
+  EXPECT_THAT(long_resp, HasSubstr("event: response.failed"));
+  EXPECT_THAT(long_resp, Not(HasSubstr("event: response.completed")));
+  EXPECT_LT(backend.chunks_sent(), 256U);
+  EXPECT_LE(backend.peak_used(), kGrant);
+
+  // 3. Small response fits comfortably within the 48 KiB grant and completes normally.
+  backend.Configure(/*chunks=*/4, /*chunk_bytes=*/256);
+  const std::string small_resp = post_stream();
+  EXPECT_THAT(small_resp, HasSubstr("HTTP/1.1 200 OK"));
+  EXPECT_THAT(small_resp, HasSubstr("event: response.completed"));
+  EXPECT_THAT(small_resp, Not(HasSubstr("event: response.failed")));
+  EXPECT_LE(backend.peak_used(), kGrant);
+
+  const std::uint64_t one = 1;
+  EXPECT_EQ(::write(wake_fd, &one, sizeof(one)), static_cast<ssize_t>(sizeof(one)));
+  runner.join();
+  ::close(wake_fd);
+  EXPECT_EQ(mem->used(), 0U);
+}
+
 TEST(ResponsesApi, CodexPayloadNamespaceToolsWebSearchAndMetadata) {
   const std::string body = R"({
     "model": "alpha",

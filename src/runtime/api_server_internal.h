@@ -338,6 +338,7 @@ struct Server::Channel {
   MemoryCharge response;  // `body`/`raw_body`'s allocation, which follows it to the socket
   std::shared_ptr<MemoryCharge> shared_response;
   MemoryCharge unread;          // `out`'s allocation, as a stream's output grows
+  MemoryCharge encoder_charge;  // `encoder`'s retained allocations (e.g. Responses active_text/completed_outputs)
   Clock::time_point paused_at;  // when `paused` was last set
   bool head_sent = false;       // the head is in `out` or gone out
   bool chunked = false;         // the body is framed in chunks
@@ -464,6 +465,7 @@ struct Server::Channel {
     } else if (stream) {
       encoder.Fail(error, sink());
     }
+    encoder_charge.Reset();
     PutEnd();
   }
 };
@@ -965,8 +967,9 @@ class Server::Stream final : public Exchange {
   // With the lock held.
   void Dirty();
 
-  // `digested`: its content is already in reply_.
-  void EmitLocked(const OutputText::Out& out, bool digested = false);
+  // `digested`: its content is already in reply_. Returns true if the caller
+  // should release Server::mutex_, call memory_->Settle(), and retry once.
+  bool EmitLocked(const OutputText::Out& out, bool digested = false, bool allow_settle = false);
 
   // With the lock held: paused, and not ended otherwise.
   bool PausedLocked() const;

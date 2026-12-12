@@ -44,6 +44,12 @@ class StreamEncoder {
   using Sink = std::function<void(std::string_view)>;
   using Status = std::expected<void, std::string_view>;
 
+  struct MemoryEstimate {
+    std::uint64_t retained_delta = 0;  // additional retained bytes in StreamEncoder
+    std::uint64_t output_bytes = 0;    // bytes emitted to sink (incl. chunk framing slack)
+    std::uint64_t scratch_bytes = 0;   // transient peak bytes during serialization
+  };
+
   explicit StreamEncoder(StreamRoute route = StreamRoute::kChatCompletions);
   StreamEncoder(StreamEncoder&&) noexcept;
   StreamEncoder& operator=(StreamEncoder&&) noexcept;
@@ -77,6 +83,15 @@ class StreamEncoder {
   // Start (e.g. Messages sent queue pings but admission subsequently failed).
   void Fail(const Error& error, const Sink& sink);
   std::string ErrorBody(const Error& error) const;
+  // Heap bytes currently retained by the encoder (e.g. Responses active_text
+  // and completed_outputs, Messages thinking buffer, Gemini tool buffer).
+  std::uint64_t RetainedBytes() const;
+  // Upper bound on additional memory required for the next Text() call,
+  // including any implicit CloseBlock() on a block-type switch.
+  MemoryEstimate EstimateTextMemory(StreamText kind, std::string_view text) const;
+  // Upper bound on memory required for End() (closing any open block plus
+  // serializing the final summary event such as Responses response.completed).
+  MemoryEstimate EstimateEndMemory(const StreamIdentity& identity, const Usage& usage) const;
 
  private:
   struct Extra;

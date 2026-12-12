@@ -75,6 +75,19 @@ bool Server::Stream::Admit(const Admission& admission) {
         // client-api-baseline.md).
         channel_.PutStart();
       }
+      if (const std::uint64_t retained = channel_.encoder.RetainedBytes();
+          retained > channel_.encoder_charge.bytes()) {
+        const std::uint64_t more = retained - channel_.encoder_charge.bytes();
+        if (!channel_.encoder_charge.Add(*server_.memory_, more, true)) {
+          channel_.encoder_charge.Force(*server_.memory_, more);
+        }
+      }
+      if (const std::uint64_t held = channel_.out.capacity(); held > channel_.unread.bytes()) {
+        const std::uint64_t more = held - channel_.unread.bytes();
+        if (!channel_.unread.Add(*server_.memory_, more, true)) {
+          channel_.unread.Force(*server_.memory_, more);
+        }
+      }
       Dirty();
     }
   }
@@ -178,6 +191,15 @@ bool Server::Stream::ToolCall(const chat::ToolUsePart& call) {
     channel_.Encoded(
         channel_.encoder.ToolInput(channel_.identity(), call.input_json, channel_.sink()));
     channel_.Encoded(channel_.encoder.ToolEnd(channel_.sink()));
+    if (channel_.encoding_error) {
+      channel_.encoder_charge.Reset();
+    } else if (const std::uint64_t retained = channel_.encoder.RetainedBytes();
+               retained > channel_.encoder_charge.bytes()) {
+      const std::uint64_t more = retained - channel_.encoder_charge.bytes();
+      if (!channel_.encoder_charge.Add(*server_.memory_, more, true)) {
+        channel_.encoder_charge.Force(*server_.memory_, more);
+      }
+    }
     // In the reply's digest only once encoded (a call that failed to encode
     // never reached the client).
     if (!channel_.encoding_error) reply_.ToolCall(call.name, call.input_json);
@@ -407,7 +429,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
     if (live) result->remember_fits(reply_.Finish(), server_.memory_);
   }
   {
-    const std::scoped_lock lock(server_.mutex_);
+    std::unique_lock<std::mutex> lock(server_.mutex_);
     if (channel_.stalled || channel_.gone) {
       // The watchdog answered it (a 504), or the client closed the
       // request or stopped reading (499, logged only).
@@ -418,16 +440,31 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       // A transcription's turn content is the route's uploaded file.
       if (pending_.audio_transcription && error.param == "messages") error.param = "file";
       channel_.PutError(error);
+      channel_.encoder_charge.Reset();
       status = error.status;
     } else {
       if (tail) {
-        EmitLocked(*tail, /*digested=*/true);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+          const bool need_settle =
+              EmitLocked(*tail, /*digested=*/true,
+                         /*allow_settle=*/attempt == 0 && !cooperative_ &&
+                             server_.memory_->grows());
+          if (!need_settle) break;
+          lock.unlock();
+          server_.memory_->Settle();
+          lock.lock();
+          if (channel_.stalled || channel_.gone) {
+            return channel_.stalled ? 504 : 499;
+          }
+        }
       }
       usage_.completion_tokens = result->completion_tokens;
       usage_.cached_tokens = result->cached_tokens;
       usage_.cache_write_tokens = result->cache_write_tokens;
       usage_.llmp = result->media_fit;
-      if (timed_out_ || stopping_) {
+      if (channel_.encoding_error) {
+        status = channel_.encoding_error->status;
+      } else if (timed_out_ || stopping_) {
         const Error error =
             timed_out_ ? Refusal(504, std::format("the request passed its {} s deadline",
                                                   std::chrono::duration_cast<std::chrono::seconds>(
@@ -438,26 +475,90 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
           channel_.keep_alive = false;
         }
         channel_.PutError(error);
+        channel_.encoder_charge.Reset();
         status = error.status;
       } else {
         const Finish finish = FinishReason(text_.stopped(), result->stopped, tool_count_);
         if (pending_.request.stream) {
           channel_.PutStart();
-          const std::optional<std::string_view> stop_seq_view =
-              text_.stop_sequence() ? std::optional<std::string_view>(*text_.stop_sequence())
-                                    : std::nullopt;
-          const Finish stream_finish = (pending_.route == Route::kMessages &&
-                                        finish == Finish::kStop && stop_seq_view.has_value())
-                                           ? Finish::kStopSequence
-                                           : finish;
-          channel_.PutFinish(stream_finish, usage_, pending_.request.include_usage, stop_seq_view);
-          if (channel_.encoding_error) {
+          const auto maximum = std::numeric_limits<std::uint64_t>::max();
+          MemoryCharge finish_scratch;
+          bool funded = false;
+          bool overflow = false;
+          std::uint64_t needed_out = 0;
+          std::uint64_t want = 0;
+          for (int attempt = 0; attempt < 2; ++attempt) {
+            const auto est = channel_.encoder.EstimateEndMemory(channel_.identity(), usage_);
+            overflow = channel_.out.size() > maximum - est.output_bytes;
+            needed_out = overflow ? maximum : channel_.out.size() + est.output_bytes;
+            const std::uint64_t out_more =
+                needed_out > channel_.unread.bytes() ? needed_out - channel_.unread.bytes() : 0;
+            const std::uint64_t scratch_need =
+                est.scratch_bytes > maximum - est.retained_delta
+                    ? maximum
+                    : est.scratch_bytes + est.retained_delta;
+            overflow = overflow || (est.scratch_bytes > maximum - est.retained_delta) ||
+                       (out_more > maximum - scratch_need);
+            want = overflow ? maximum : out_more + scratch_need;
+            finish_scratch.Reset();
+            funded = !overflow &&
+                     (scratch_need == 0 || finish_scratch.Add(*server_.memory_, scratch_need, true)) &&
+                     (out_more == 0 || channel_.unread.Add(*server_.memory_, out_more, true));
+            if (funded || overflow || attempt != 0 || cooperative_ || !server_.memory_->grows()) {
+              break;
+            }
+            finish_scratch.Reset();
+            lock.unlock();
+            server_.memory_->Settle();
+            lock.lock();
+            if (channel_.stalled || channel_.gone) {
+              return channel_.stalled ? 504 : 499;
+            }
+          }
+          if (!funded) {
+            finish_scratch.Reset();
+            channel_.encoding_error =
+                MemoryRefusal(*server_.memory_, want, "serializing the completed stream");
+            channel_.PutError(*channel_.encoding_error);
+            channel_.encoder_charge.Reset();
+            if (const std::uint64_t held = channel_.out.capacity();
+                held > channel_.unread.bytes()) {
+              const std::uint64_t more = held - channel_.unread.bytes();
+              if (!channel_.unread.Add(*server_.memory_, more, true)) {
+                channel_.unread.Force(*server_.memory_, more);
+              }
+            }
             status = channel_.encoding_error->status;
+          } else {
+            if (needed_out > channel_.out.capacity()) {
+              channel_.out.reserve(needed_out);
+            }
+            const std::optional<std::string_view> stop_seq_view =
+                text_.stop_sequence() ? std::optional<std::string_view>(*text_.stop_sequence())
+                                      : std::nullopt;
+            const Finish stream_finish = (pending_.route == Route::kMessages &&
+                                          finish == Finish::kStop && stop_seq_view.has_value())
+                                             ? Finish::kStopSequence
+                                             : finish;
+            channel_.PutFinish(stream_finish, usage_, pending_.request.include_usage,
+                               stop_seq_view);
+            channel_.encoder_charge.Reset();
+            if (const std::uint64_t held = channel_.out.capacity();
+                held > channel_.unread.bytes()) {
+              const std::uint64_t more = held - channel_.unread.bytes();
+              if (!channel_.unread.Add(*server_.memory_, more, true)) {
+                channel_.unread.Force(*server_.memory_, more);
+              }
+            }
+            if (channel_.encoding_error) {
+              status = channel_.encoding_error->status;
+            }
           }
         } else if (!body || !*body) {
           const Error error =
               body ? body->error() : Refusal(500, "the response was not made", "internal");
           channel_.PutError(error);
+          channel_.encoder_charge.Reset();
           status = error.status;
         } else {
           channel_.PutHead(200, content_type, (*body)->size());
@@ -484,7 +585,7 @@ void Server::Stream::Dirty() {
   }
 }
 
-void Server::Stream::EmitLocked(const OutputText::Out& out, bool digested) {
+bool Server::Stream::EmitLocked(const OutputText::Out& out, bool digested, bool allow_settle) {
   if (!digested) reply_.Text(out.content);  // what the client will replay of the reply
   if (!pending_.request.stream) {
     reasoning_ += out.reasoning;
@@ -500,20 +601,106 @@ void Server::Stream::EmitLocked(const OutputText::Out& out, bool digested) {
     if (held > text_charge_.bytes()) {
       text_charge_.Force(*server_.memory_, held - text_charge_.bytes());
     }
-    return;
+    return false;
   }
   if (channel_.gone || channel_.stalled || channel_.ended ||
       (out.reasoning.empty() && out.content.empty() && out.scores.empty())) {
-    return;
+    return false;
   }
   channel_.PutStart();
-  if (!out.reasoning.empty() && !pending_.request.exclude_reasoning) {
+  const auto maximum = std::numeric_limits<std::uint64_t>::max();
+  const auto sat_add = [&](std::uint64_t a, std::uint64_t b) {
+    std::uint64_t s = 0;
+    return __builtin_add_overflow(a, b, &s) ? maximum : s;
+  };
+  const bool emit_reasoning = !out.reasoning.empty() && !pending_.request.exclude_reasoning;
+  StreamEncoder::MemoryEstimate est;
+  if (emit_reasoning) {
+    const auto r_est = channel_.encoder.EstimateTextMemory(StreamText::kReasoning, out.reasoning);
+    est.retained_delta = sat_add(est.retained_delta, r_est.retained_delta);
+    est.output_bytes = sat_add(est.output_bytes, r_est.output_bytes);
+    est.scratch_bytes = sat_add(est.scratch_bytes, r_est.scratch_bytes);
+  }
+  if (!out.content.empty()) {
+    const auto c_est = channel_.encoder.EstimateTextMemory(StreamText::kContent, out.content);
+    est.retained_delta = sat_add(est.retained_delta, c_est.retained_delta);
+    est.output_bytes = sat_add(est.output_bytes, c_est.output_bytes);
+    est.scratch_bytes = sat_add(est.scratch_bytes, c_est.scratch_bytes);
+    // When both reasoning and content arrive in one chunk on /v1/responses,
+    // PutText(kReasoning) opens/extends the thinking block and PutText(kContent)
+    // immediately closes it; include worst-case JSON-quoted out.reasoning.
+    if (emit_reasoning && pending_.route == Route::kResponses) {
+      std::uint64_t q_r = 0;
+      const std::uint64_t q_r_bound =
+          __builtin_mul_overflow(static_cast<std::uint64_t>(out.reasoning.size()),
+                                 std::uint64_t{6}, &q_r)
+              ? maximum
+              : sat_add(q_r, 320);
+      const std::uint64_t three_r =
+          __builtin_mul_overflow(q_r_bound, std::uint64_t{3}, &q_r) ? maximum : q_r;
+      const std::uint64_t two_r =
+          __builtin_mul_overflow(q_r_bound, std::uint64_t{2}, &q_r) ? maximum : q_r;
+      est.retained_delta = sat_add(est.retained_delta, q_r_bound);
+      est.output_bytes = sat_add(est.output_bytes, three_r);
+      est.scratch_bytes = sat_add(est.scratch_bytes, two_r);
+    }
+  }
+  const std::uint64_t est_retained = sat_add(channel_.encoder.RetainedBytes(), est.retained_delta);
+  const std::uint64_t retained_more =
+      est_retained > channel_.encoder_charge.bytes() ? est_retained - channel_.encoder_charge.bytes() : 0;
+  const std::uint64_t needed_close_out =
+      est.output_bytes > 0 ? sat_add(channel_.out.size(), est.output_bytes) : 0;
+  const std::uint64_t close_out_more =
+      needed_close_out > channel_.unread.bytes() ? needed_close_out - channel_.unread.bytes() : 0;
+  const bool sum_overflow = est.scratch_bytes > maximum - close_out_more ||
+                            (est.scratch_bytes + close_out_more) > maximum - retained_more;
+  const std::uint64_t total_need =
+      sum_overflow ? maximum : est.scratch_bytes + close_out_more + retained_more;
+  MemoryCharge text_hold;
+  const bool funded =
+      !sum_overflow && (total_need == 0 || text_hold.Add(*server_.memory_, total_need, true));
+  if (!funded) {
+    if (allow_settle && !sum_overflow) {
+      return true;
+    }
+    const std::uint64_t want = total_need;
+    text_hold.Reset();
+    channel_.encoding_error = MemoryRefusal(*server_.memory_, want, "the streamed response");
+    channel_.PutError(*channel_.encoding_error);
+    if (const std::uint64_t held = channel_.out.capacity(); held > channel_.unread.bytes()) {
+      const std::uint64_t more = held - channel_.unread.bytes();
+      if (!channel_.unread.Add(*server_.memory_, more, true)) {
+        channel_.unread.Force(*server_.memory_, more);
+      }
+    }
+    Dirty();
+    return false;
+  }
+  if (emit_reasoning) {
     channel_.PutText(StreamText::kReasoning, out.reasoning);
   }
   if (!out.content.empty() || !out.scores.empty()) {
     std::string scores;
     AppendChatLogprobEntries(out.scores, scores);
     channel_.PutText(StreamText::kContent, out.content, scores);
+  }
+  text_hold.Reset();
+  if (channel_.encoding_error) {
+    channel_.encoder_charge.Reset();
+  } else {
+    const std::uint64_t actual_retained = channel_.encoder.RetainedBytes();
+    if (actual_retained > channel_.encoder_charge.bytes()) {
+      const std::uint64_t more = actual_retained - channel_.encoder_charge.bytes();
+      if (!channel_.encoder_charge.Add(*server_.memory_, more, true)) {
+        channel_.encoder_charge.Force(*server_.memory_, more);
+      }
+    } else if (actual_retained < channel_.encoder_charge.bytes()) {
+      channel_.encoder_charge.Reset();
+      if (actual_retained > 0 &&
+          !channel_.encoder_charge.Add(*server_.memory_, actual_retained, true)) {
+        channel_.encoder_charge.Force(*server_.memory_, actual_retained);
+      }
+    }
   }
   // The unread output, charged as it grows (within the grant: this is
   // the middle of a unit, where the driver does not reclaim). What the
@@ -540,6 +727,7 @@ void Server::Stream::EmitLocked(const OutputText::Out& out, bool digested) {
     }
   }
   Dirty();
+  return false;
 }
 
 bool Server::Stream::PausedLocked() const {
@@ -576,12 +764,21 @@ bool Server::Stream::Backpressure() {
 
 void Server::Stream::Emit(const OutputText::Out& out) {
   if (!pending_.request.stream) {
-    EmitLocked(out);  // local text only
+    (void)EmitLocked(out);  // local text only
     return;
   }
-  {
-    const std::scoped_lock lock(server_.mutex_);
-    EmitLocked(out);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    bool need_settle = false;
+    {
+      const std::scoped_lock lock(server_.mutex_);
+      need_settle = EmitLocked(
+          out, /*digested=*/attempt != 0,
+          /*allow_settle=*/attempt == 0 && !cooperative_ && server_.memory_->grows());
+    }
+    if (!need_settle) {
+      break;
+    }
+    server_.memory_->Settle();
   }
   server_.WakeIo();
 }

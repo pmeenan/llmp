@@ -689,6 +689,28 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     std::vector<Exchange*> exchanges;
     std::vector<Clock::time_point> starts;
 
+    const auto fail_member = [&](Pending& member, const Error& err) {
+      Channel& member_channel = *member.channel;
+      {
+        const std::scoped_lock lock(mutex_);
+        blocked_ = false;
+        std::erase(running_, member.channel);
+        if (!member_channel.gone && !member_channel.stalled && !member_channel.ended) {
+          member_channel.PutError(err);
+          if (memory_ != nullptr &&
+              member_channel.out.capacity() > member_channel.unread.bytes()) {
+            member_channel.unread.Force(
+                *memory_, member_channel.out.capacity() - member_channel.unread.bytes());
+          }
+          if (!member_channel.dirty) {
+            member_channel.dirty = true;
+            dirty_.push_back(member_channel.connection);
+          }
+        }
+      }
+      WakeIo();
+    };
+
     for (auto* member : members) {
       std::optional<Error> media_err;
       for (const auto& message : member->request.messages) {
@@ -709,7 +731,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
         }
       }
       if (media_err) {
-        Respond(*member, 400, server_detail::kJson, member->channel->encoder.ErrorBody(*media_err));
+        fail_member(*member, *media_err);
         continue;
       }
 
@@ -734,7 +756,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
                   .message = "the last user message must contain a text prompt",
                   .param = "messages",
                   .code = "missing_prompt"};
-        Respond(*member, 400, server_detail::kJson, member->channel->encoder.ErrorBody(err));
+        fail_member(*member, err);
         continue;
       }
 
@@ -761,8 +783,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
                                 std::unexpected(server_detail::Refusal(
                                     500, "the image batch returned no result", "server_error")));
         if (!result) {
-          Respond(member, result.error().status, server_detail::kJson,
-                  member_channel.encoder.ErrorBody(result.error()));
+          fail_member(member, result.error());
           Log(std::format("request {}: {} {} (chat_images, a batch of {}), 0 images, {:.3f} s",
                           member_channel.id, member.request.model, result.error().status,
                           valid_members.size(), Seconds(Clock::now() - starts[i])));
@@ -779,13 +800,21 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
               const std::scoped_lock lock(mutex_);
               blocked_ = false;
               std::erase(running_, member.channel);
-              member_channel.PutHead(200, "text/event-stream", std::nullopt);
-              member_channel.PutBody(std::format("data: {}\n\n", gem_body));
-              member_channel.PutEnd();
-              member_channel.unread.Force(*memory_, member_channel.out.capacity());
-              if (!member_channel.dirty) {
-                member_channel.dirty = true;
-                dirty_.push_back(member_channel.connection);
+              if (!member_channel.gone && !member_channel.stalled && !member_channel.ended) {
+                if (!member_channel.head_sent) {
+                  member_channel.PutHead(200, "text/event-stream", std::nullopt);
+                }
+                member_channel.PutBody(std::format("data: {}\n\n", gem_body));
+                member_channel.PutEnd();
+                if (memory_ != nullptr &&
+                    member_channel.out.capacity() > member_channel.unread.bytes()) {
+                  member_channel.unread.Force(
+                      *memory_, member_channel.out.capacity() - member_channel.unread.bytes());
+                }
+                if (!member_channel.dirty) {
+                  member_channel.dirty = true;
+                  dirty_.push_back(member_channel.connection);
+                }
               }
             }
             WakeIo();
@@ -807,25 +836,33 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
             const std::scoped_lock lock(mutex_);
             blocked_ = false;
             std::erase(running_, member.channel);
-            member_channel.PutHead(200, "text/event-stream", std::nullopt);
-            member_channel.PutBody(
-                std::format("data: {}\n\n", ChunkJson(member_channel.id, member_channel.created,
-                                                      member.request.model, Delta::kRole, "")));
-            member_channel.PutBody(std::format(
-                "data: {}\n\n", ImageChunkJson(member_channel.id, member_channel.created,
-                                               member.request.model, result->b64_images)));
-            result->b64_images.clear();
-            result->b64_images.shrink_to_fit();
-            member_channel.PutBody(
-                std::format("data: {}\n\n",
-                            ChunkJson(member_channel.id, member_channel.created,
-                                      member.request.model, Delta::kFinish, "", Finish::kStop)));
-            member_channel.PutBody("data: [DONE]\n\n");
-            member_channel.PutEnd();
-            member_channel.unread.Force(*memory_, member_channel.out.capacity());
-            if (!member_channel.dirty) {
-              member_channel.dirty = true;
-              dirty_.push_back(member_channel.connection);
+            if (!member_channel.gone && !member_channel.stalled && !member_channel.ended) {
+              if (!member_channel.head_sent) {
+                member_channel.PutHead(200, "text/event-stream", std::nullopt);
+                member_channel.PutBody(
+                    std::format("data: {}\n\n", ChunkJson(member_channel.id, member_channel.created,
+                                                          member.request.model, Delta::kRole, "")));
+              }
+              member_channel.PutBody(std::format(
+                  "data: {}\n\n", ImageChunkJson(member_channel.id, member_channel.created,
+                                                 member.request.model, result->b64_images)));
+              result->b64_images.clear();
+              result->b64_images.shrink_to_fit();
+              member_channel.PutBody(
+                  std::format("data: {}\n\n",
+                              ChunkJson(member_channel.id, member_channel.created,
+                                        member.request.model, Delta::kFinish, "", Finish::kStop)));
+              member_channel.PutBody("data: [DONE]\n\n");
+              member_channel.PutEnd();
+              if (memory_ != nullptr &&
+                  member_channel.out.capacity() > member_channel.unread.bytes()) {
+                member_channel.unread.Force(
+                    *memory_, member_channel.out.capacity() - member_channel.unread.bytes());
+              }
+              if (!member_channel.dirty) {
+                member_channel.dirty = true;
+                dirty_.push_back(member_channel.connection);
+              }
             }
           }
           WakeIo();
