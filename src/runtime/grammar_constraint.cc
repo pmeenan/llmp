@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "base/json.h"
+#include "grammar/schema_validator.h"
 
 namespace llmp::runtime {
 
@@ -130,11 +131,13 @@ std::optional<api::Error> ValidateStrictToolChoice(const api::ChatRequest& reque
 
 bool ValidateStrictToolArguments(const grammar::CompiledGrammarHandle& compiled,
                                  std::string_view arguments_json) {
-  grammar::MatcherOptions opts;
-  opts.terminate_without_stop_token = true;
-  auto matcher = grammar::GrammarMatcher::Create(compiled, std::move(opts));
-  if (!matcher) return false;
-  return matcher->AcceptString(arguments_json) && matcher->IsCompleted();
+  const std::string_view schema = compiled.canonical_schema();
+  if (schema.empty()) {
+    auto doc = base::json::Parse(arguments_json);
+    return doc.has_value() && doc->root().is_object();
+  }
+  return grammar::ValidateJsonValueAgainstSchema(arguments_json, schema, compiled.strict_mode())
+      .has_value();
 }
 
 std::optional<grammar::GrammarSpec> BuildGrammarSpec(const api::ChatRequest& request) {

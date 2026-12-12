@@ -40,10 +40,16 @@ struct CompiledGrammarHandle::Impl {
   xgrammar::CompiledGrammar compiled;
   std::shared_ptr<const VocabularyAdapter::Impl> vocab;
   std::size_t memory_bytes = 0;
+  std::string canonical_schema;
+  bool strict_mode = true;
 
   Impl(xgrammar::CompiledGrammar cg, std::shared_ptr<const VocabularyAdapter::Impl> v,
-       std::size_t bytes)
-      : compiled(std::move(cg)), vocab(std::move(v)), memory_bytes(bytes) {}
+       std::size_t bytes, std::string schema = {}, bool strict = true)
+      : compiled(std::move(cg)),
+        vocab(std::move(v)),
+        memory_bytes(bytes),
+        canonical_schema(std::move(schema)),
+        strict_mode(strict) {}
 };
 
 }  // namespace llmp::grammar

@@ -79,9 +79,10 @@ class GrammarConstraint {
 // guaranteed.
 std::optional<api::Error> ValidateStrictToolChoice(const api::ChatRequest& request);
 
-// Validates a parsed tool call's JSON argument object against a compiled
-// kStrictToolArguments grammar. Returns true iff the entire JSON string is
-// accepted and completes the schema root rule.
+// Semantically validates a parsed tool call's JSON argument object against a
+// compiled kStrictToolArguments schema (independent of object property key
+// order at top-level and nested objects). Returns true iff the JSON value
+// satisfies the schema.
 bool ValidateStrictToolArguments(const grammar::CompiledGrammarHandle& compiled,
                                  std::string_view arguments_json);
 

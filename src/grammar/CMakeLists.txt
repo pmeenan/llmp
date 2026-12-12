@@ -14,6 +14,6 @@ add_library(llmp_grammar STATIC
 )
 target_include_directories(llmp_grammar PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_grammar
-  PUBLIC llmp_base llmp_tokenizer
-  PRIVATE llmp_json llmp_xgrammar llmp_warnings
+  PUBLIC llmp_base llmp_json llmp_tokenizer
+  PRIVATE llmp_xgrammar llmp_warnings
 )

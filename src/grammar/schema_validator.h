@@ -41,6 +41,7 @@
 #include <string>
 #include <string_view>
 
+#include "base/json.h"
 #include "grammar/error.h"
 
 namespace llmp::grammar {
@@ -65,6 +66,23 @@ struct ValidatedSchema {
 // returns its canonical JSON representation on success.
 std::expected<ValidatedSchema, Error> ValidateJsonSchema(std::string_view schema_json,
                                                          const SchemaLimits& limits = {});
+
+// Semantically validates a parsed JSON value against a parsed JSON Schema
+// document (completely independent of object property key order at every
+// nesting level). When `strict_mode` is true, object schemas without an
+// explicit `additionalProperties` keyword disallow extra properties and array
+// schemas with `prefixItems` but no `items` disallow extra elements.
+std::expected<void, Error> ValidateJsonValueAgainstSchema(const base::json::Value& value,
+                                                          const base::json::Value& root_schema,
+                                                          bool strict_mode = false,
+                                                          const SchemaLimits& limits = {});
+
+// Convenience overload parsing `json_text` and `schema_json` before validating
+// semantically.
+std::expected<void, Error> ValidateJsonValueAgainstSchema(std::string_view json_text,
+                                                          std::string_view schema_json,
+                                                          bool strict_mode = false,
+                                                          const SchemaLimits& limits = {});
 
 }  // namespace llmp::grammar
 

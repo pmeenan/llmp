@@ -79,6 +79,8 @@ class CompiledGrammarHandle {
   CompiledGrammarHandle Clone() const;
   std::int32_t vocab_size() const;
   std::size_t memory_bytes() const;
+  std::string_view canonical_schema() const;
+  bool strict_mode() const;
 
   struct Impl;
   const std::shared_ptr<const Impl>& impl() const { return impl_; }

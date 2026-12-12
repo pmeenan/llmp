@@ -816,5 +816,183 @@ TEST(GrammarEngineTest, RejectsUnsupportedAllOfAndMultipleOfConstraints) {
   }
 }
 
+TEST(GrammarEngineTest, RejectsSiblingConstraintsAlongsideEnumConstCombinatorsAndRef) {
+  auto vocab = MakeTestVocabulary();
+  GrammarCompiler compiler;
+
+  const std::vector<std::string> unsupported_sibling_schemas = {
+      // enum + multipleOf (xgrammar's ParseEnum silently drops multipleOf).
+      R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":10,"enum":[3,10]}},"required":["n"],"additionalProperties":false})",
+      // Single-branch allOf beside multipleOf (xgrammar's ParseAllOf silently drops multipleOf).
+      R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":10,"allOf":[{"enum":[3,10]}]}},"required":["n"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"n":{"allOf":[{"type":"integer","minimum":1}],"multipleOf":10}},"required":["n"],"additionalProperties":false})",
+      // const + multipleOf.
+      R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":10,"const":3}},"required":["n"],"additionalProperties":false})",
+      // anyOf / oneOf + sibling constraint.
+      R"({"type":"object","properties":{"n":{"anyOf":[{"type":"integer"},{"type":"string"}],"minimum":1}},"required":["n"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"n":{"oneOf":[{"type":"integer"},{"type":"string"}],"maximum":5}},"required":["n"],"additionalProperties":false})",
+      // $ref + sibling constraint.
+      R"({"$defs":{"N":{"type":"integer"}},"type":"object","properties":{"n":{"$ref":"#/$defs/N","minimum":1}},"required":["n"],"additionalProperties":false})",
+      // enum / const value violating sibling type.
+      R"({"type":"object","properties":{"n":{"type":"integer","enum":[3,"ten"]}},"required":["n"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"n":{"type":"integer","const":"three"}},"required":["n"],"additionalProperties":false})",
+      // format + pattern (xgrammar's GenerateString drops pattern).
+      R"({"type":"object","properties":{"s":{"type":"string","format":"email","pattern":"^.*@example\\.com$"}},"required":["s"],"additionalProperties":false})",
+      // Typeless value-constraining keywords (xgrammar falls back to AnySpec or drops mismatched keywords).
+      R"({"type":"object","properties":{"s":{"minLength":2}},"required":["s"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"n":{"minimum":1}},"required":["n"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"x":{"properties":{"a":{"type":"string"}},"items":{"type":"integer"}}},"required":["x"],"additionalProperties":false})",
+  };
+
+  for (const auto& schema : unsupported_sibling_schemas) {
+    auto validated = ValidateJsonSchema(schema);
+    ASSERT_FALSE(validated.has_value()) << "should reject: " << schema;
+    EXPECT_EQ(validated.error().code, ErrorCode::kUnsupportedSchema) << schema;
+
+    GrammarSpec spec;
+    spec.kind = GrammarKind::kJsonSchema;
+    spec.schema_json = schema;
+    auto compiled = compiler.Compile(vocab, spec);
+    ASSERT_FALSE(compiled.has_value()) << "compiler should reject: " << schema;
+    EXPECT_EQ(compiled.error().code, ErrorCode::kUnsupportedSchema) << schema;
+
+    GrammarSpec tool_spec;
+    tool_spec.kind = GrammarKind::kStrictToolArguments;
+    tool_spec.schema_json = schema;
+    auto tool_compiled = compiler.Compile(vocab, tool_spec);
+    ASSERT_FALSE(tool_compiled.has_value()) << "strict tool compiler should reject: " << schema;
+    EXPECT_EQ(tool_compiled.error().code, ErrorCode::kUnsupportedSchema) << schema;
+  }
+
+  // Compatible type + enum / type + const remain accepted.
+  EXPECT_TRUE(ValidateJsonSchema(
+                  R"({"type":"object","properties":{"role":{"type":"string","enum":["a","b"]},"v":{"type":"integer","const":1}}})")
+                  .has_value());
+
+  // Semantic value validator enforces the true intersection even if called directly.
+  const std::string enum_mult =
+      R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":10,"enum":[3,10]}},"required":["n"],"additionalProperties":false})";
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema(R"({"n":3})", enum_mult).has_value());
+  EXPECT_TRUE(ValidateJsonValueAgainstSchema(R"({"n":10})", enum_mult).has_value());
+
+  const std::string allof_mult =
+      R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":10,"allOf":[{"enum":[3,10]}]}},"required":["n"],"additionalProperties":false})";
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema(R"({"n":3})", allof_mult).has_value());
+  EXPECT_TRUE(ValidateJsonValueAgainstSchema(R"({"n":10})", allof_mult).has_value());
+}
+
+TEST(GrammarSchemaValidatorTest, SemanticValueValidatorIsOrderIndependentAndEnforcesSubset) {
+  const std::string schema = R"({
+    "$defs": {
+      "Range": {
+        "type": "object",
+        "properties": {
+          "min": { "type": "integer", "minimum": 0 },
+          "max": { "type": "integer", "maximum": 100 }
+        },
+        "required": ["min", "max"],
+        "additionalProperties": false
+      }
+    },
+    "type": "object",
+    "properties": {
+      "query": { "type": "string", "minLength": 2, "maxLength": 16, "pattern": "^[A-Za-z ]+$" },
+      "limit": { "type": "integer", "minimum": 1, "maximum": 50, "multipleOf": 1 },
+      "filter": { "$ref": "#/$defs/Range" },
+      "tags": {
+        "type": "array",
+        "prefixItems": [{ "type": "string" }],
+        "items": { "type": "integer" },
+        "minItems": 1,
+        "maxItems": 3
+      },
+      "choice": {
+        "oneOf": [
+          { "type": "integer", "minimum": 10 },
+          { "type": "string", "const": "auto" }
+        ]
+      }
+    },
+    "required": ["query", "limit", "filter"],
+    "additionalProperties": false
+  })";
+
+  // Both canonical and reversed key orders at top-level and nested object must pass.
+  EXPECT_TRUE(ValidateJsonValueAgainstSchema(
+                  R"({"filter":{"max":10,"min":0},"limit":1,"query":"Paris"})", schema)
+                  .has_value());
+  EXPECT_TRUE(ValidateJsonValueAgainstSchema(
+                  R"({"query":"Paris","limit":1,"filter":{"min":0,"max":10},"tags":["a",2],"choice":"auto"})",
+                  schema)
+                  .has_value());
+
+  // Missing required property, wrong type, unexpected property, pattern mismatch, bounds.
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema(R"({"query":"Paris"})", schema).has_value());
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema(
+                   R"({"query":"Paris","limit":"one","filter":{"min":0,"max":10}})", schema)
+                   .has_value());
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema(
+                   R"({"query":"Paris","limit":1,"filter":{"min":0,"max":10},"extra":true})",
+                   schema)
+                   .has_value());
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema(
+                   R"({"query":"Paris123","limit":1,"filter":{"min":0,"max":10}})", schema)
+                   .has_value());
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema(
+                   R"({"query":"Paris","limit":1,"filter":{"min":-1,"max":10}})", schema)
+                   .has_value());
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema(
+                   R"({"query":"Paris","limit":1,"filter":{"min":0,"max":10},"tags":["a","bad"]})",
+                   schema)
+                   .has_value());
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema(
+                   R"({"query":"Paris","limit":1,"filter":{"min":0,"max":10},"choice":5})", schema)
+                   .has_value());
+
+  // strict_mode must not reject object properties on type:"object" + const/enum schemas.
+  const std::string obj_const_schema = R"({"type":"object","const":{"a":1,"b":2}})";
+  EXPECT_TRUE(ValidateJsonSchema(obj_const_schema).has_value());
+  EXPECT_TRUE(ValidateJsonValueAgainstSchema(R"({"b":2,"a":1})", obj_const_schema,
+                                             /*strict_mode=*/true)
+                  .has_value());
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema(R"({"a":1,"b":3})", obj_const_schema,
+                                              /*strict_mode=*/true)
+                   .has_value());
+
+  const std::string obj_enum_schema = R"({"type":"object","enum":[{"a":1},{"b":2}]})";
+  EXPECT_TRUE(ValidateJsonSchema(obj_enum_schema).has_value());
+  EXPECT_TRUE(ValidateJsonValueAgainstSchema(R"({"a":1})", obj_enum_schema, /*strict_mode=*/true)
+                  .has_value());
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema(R"({"c":3})", obj_enum_schema, /*strict_mode=*/true)
+                   .has_value());
+
+  // Exact JSON Schema numeric equality and int64-vs-double comparison above 2^53.
+  EXPECT_TRUE(ValidateJsonValueAgainstSchema("1.0", R"({"const":1})").has_value());
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema("true", R"({"const":1})").has_value());
+  EXPECT_FALSE(
+      ValidateJsonValueAgainstSchema("9007199254740993", R"({"const":9007199254740992.0})")
+          .has_value());
+  EXPECT_TRUE(
+      ValidateJsonValueAgainstSchema("9007199254740993", R"({"exclusiveMinimum":9007199254740992.0})")
+          .has_value());
+
+  // Recursive $ref deeper than max_ref_depth (16) remains valid while within max_depth.
+  const std::string rec_schema = R"({
+    "$defs": {
+      "Node": {
+        "type": "object",
+        "properties": { "next": { "$ref": "#/$defs/Node" } },
+        "additionalProperties": false
+      }
+    },
+    "$ref": "#/$defs/Node"
+  })";
+  std::string deep_val = "{}";
+  for (int i = 0; i < 20; ++i) {
+    deep_val = R"({"next":)" + deep_val + "}";
+  }
+  EXPECT_TRUE(ValidateJsonValueAgainstSchema(deep_val, rec_schema, /*strict_mode=*/true).has_value());
+}
+
 }  // namespace
 }  // namespace llmp::grammar

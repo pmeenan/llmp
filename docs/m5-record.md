@@ -115,7 +115,7 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     post-admission `PutError`, Gemini `"thought": true` replay into assistant
     `reasoning`, and `StreamEncoder` `RequestMemory` accounting + funded
     `response.completed` (`m5-r3-merge-check`, `rc=0`).
-  - M5-R2 (#4–#7): Shared `TokenizerInfo` cache + honest vocabulary byte
+  - `565b37e6` (M5-R2, #4–#7): Shared `TokenizerInfo` cache + honest vocabulary byte
     accounting in `GrammarCompiler`, strict tool argument validation + `400`
     refusal for un-enforceable strict `tool_choice`, rejecting unsupported
     `allOf`/`multipleOf` & unsatisfiable bounded `multipleOf`, and rejecting
@@ -123,6 +123,28 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     on `spark`: `grammar_test`, `api_responses_grammar_test`,
     `api_gemini_fim_test`, `management_install_test`, `api_test`, and all
     `754 / 754` `unit.fake.*` tests passed, `rc=0`).
+- **Post-closeout external correctness re-review (all 8 P1 findings fixed & verified):**
+  - `f9823929` (M5-R6, #1 & #8): Fixed x86-64 `-Werror,-Wsign-conversion` in
+    `StreamEncoder` (`QuotedBytes`, `ToolInput`) and added atomic pre-funding +
+    reconciliation for `Server::Stream::ToolCall` (`EstimateToolStartMemory`)
+    outside long Responses streams (`cpu` `api_responses_grammar_test` `18/18`;
+    `spark-b` `api_responses_grammar_test` `18/18` and `api_test` `262/262`).
+  - `10860536` (M5-R4, #2, #3, #6, #7): Multi-component publication grants &
+    reuse, per-artifact `removal_generation_` + on-disk dependency checks on
+    publication grant, Diffusers `model_index.json` single `"*"` variant
+    grouping preserving sibling provenance, and confined Whisper/Kokoro speech
+    imports without `std::tmpfile()` + `--no-archive-event`/`--strict-links`
+    forwarding (`cpu` `45/45`; `spark` `45/45`, `llmp-runtime` curl-free).
+  - M5-R5 (#4 & #5): Order-independent semantic JSON Schema validation for
+    strict tool calls (`ValidateJsonValueAgainstSchema` on `CompiledGrammarHandle`)
+    and strict rejection of sibling constraints silently dropped by `xgrammar`
+    (alongside `enum`/`const`/`allOf`/`anyOf`/`oneOf`/`$ref`, `format`+`pattern`,
+    and typeless/mismatched value-constraining keywords) (`cpu`: `grammar_test`,
+    `api_responses_grammar_test`, `32/32` `unit.fake.LlmTools.*` passed; `spark`
+    `m5-r5-merge-check2`: `grammar_test`, `api_responses_grammar_test`,
+    `api_gemini_fim_test`, `management_install_test`, `import_hardening_test`,
+    `cli_test`, `api_test`, `32/32` `unit.fake.LlmTools.*` passed, `llmp-runtime`
+    curl-free, `rc=0`).
 
 ---
 

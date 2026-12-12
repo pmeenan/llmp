@@ -3582,6 +3582,153 @@ TEST_F(LlmTools, StrictToolBlocksSchemaInvalidArgumentsInServingPath) {
     EXPECT_EQ(exchange.calls[0].name, "get_weather");
     EXPECT_EQ(exchange.calls[0].input_json, R"({"city":"Paris"})");
   }
+
+  // 3. Multi-property + nested-object strict: true tool accepts BOTH property
+  //    orders (top-level and nested) while blocking missing required fields,
+  //    wrong types, and unexpected extra fields with 500 tool_output_invalid.
+  {
+    auto multi_req = rt::api::ParseChatRequest(
+        R"({
+          "model": "m",
+          "tool_choice": {"type": "function", "function": {"name": "search"}},
+          "tools": [{
+            "type": "function",
+            "function": {
+              "name": "search",
+              "strict": true,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {"type": "string"},
+                  "limit": {"type": "integer"},
+                  "opts": {
+                    "type": "object",
+                    "properties": {
+                      "z_flag": {"type": "boolean"},
+                      "a_tag": {"type": "string"}
+                    },
+                    "required": ["z_flag", "a_tag"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["query", "limit"],
+                "additionalProperties": false
+              }
+            }
+          }],
+          "messages": [{"role": "user", "content": "search"}]
+        })",
+        &memory);
+    ASSERT_TRUE(multi_req.has_value()) << multi_req.error().message;
+    ToolExchange multi_prep_exchange;
+    auto multi_prepared =
+        rt::service_detail::PrepareChat(*llm_, *multi_req, multi_prep_exchange, memory);
+    ASSERT_TRUE(multi_prepared.has_value()) << multi_prepared.error().message;
+    ASSERT_NE(multi_prepared->tools->strict_arguments_grammar, nullptr);
+
+    // Top-level order 1: query before limit (non-alphabetical).
+    {
+      ToolExchange exchange;
+      rt::service_detail::ChatOutput output(*llm_, exchange, false, multi_prepared->tools,
+                                            multi_prepared->output_charge);
+      const std::string call =
+          "<tool_call><function=search><parameter=query>Paris</parameter>"
+          "<parameter=limit>1</parameter></function></tool_call>";
+      const std::vector<std::int32_t> ids(call.begin(), call.end());
+      ASSERT_TRUE(output.Push(ids));
+      exchange.paused = false;
+      ASSERT_TRUE(output.Drain());
+      ASSERT_TRUE(output.Finish(true));
+      EXPECT_FALSE(output.error().has_value());
+      ASSERT_EQ(exchange.calls.size(), 1U);
+    }
+
+    // Top-level order 2: limit before query (alphabetical) + nested object in non-alphabetical order.
+    {
+      ToolExchange exchange;
+      rt::service_detail::ChatOutput output(*llm_, exchange, false, multi_prepared->tools,
+                                            multi_prepared->output_charge);
+      const std::string call =
+          R"(<tool_call><function=search><parameter=limit>1</parameter>)"
+          R"(<parameter=query>Paris</parameter>)"
+          R"(<parameter=opts>{"z_flag":true,"a_tag":"ok"}</parameter></function></tool_call>)";
+      const std::vector<std::int32_t> ids(call.begin(), call.end());
+      ASSERT_TRUE(output.Push(ids));
+      exchange.paused = false;
+      ASSERT_TRUE(output.Drain());
+      ASSERT_TRUE(output.Finish(true));
+      EXPECT_FALSE(output.error().has_value());
+      ASSERT_EQ(exchange.calls.size(), 1U);
+    }
+
+    // Missing required field, wrong type, and unexpected extra field all fail with 500 tool_output_invalid.
+    for (const std::string& bad_call : {
+             std::string("<tool_call><function=search><parameter=query>Paris</parameter>"
+                         "</function></tool_call>"),
+             std::string("<tool_call><function=search><parameter=query>Paris</parameter>"
+                         "<parameter=limit>not_an_int</parameter></function></tool_call>"),
+             std::string("<tool_call><function=search><parameter=query>Paris</parameter>"
+                         "<parameter=limit>1</parameter><parameter=extra>1</parameter>"
+                         "</function></tool_call>"),
+         }) {
+      ToolExchange exchange;
+      rt::service_detail::ChatOutput output(*llm_, exchange, false, multi_prepared->tools,
+                                            multi_prepared->output_charge);
+      const std::vector<std::int32_t> ids(bad_call.begin(), bad_call.end());
+      EXPECT_FALSE(output.Push(ids)) << bad_call;
+      ASSERT_TRUE(output.error().has_value()) << bad_call;
+      EXPECT_EQ(output.error()->status, 500) << bad_call;
+      EXPECT_EQ(output.error()->code, "tool_output_invalid") << bad_call;
+      EXPECT_TRUE(exchange.calls.empty()) << bad_call;
+    }
+  }
+
+  // 4. Strict tool schemas with sibling constraints alongside enum or single-branch
+  //    allOf are rejected upfront at request parse time with 400.
+  for (const std::string& bad_req_json : {
+           std::string(R"({
+             "model": "m",
+             "tool_choice": {"type": "function", "function": {"name": "pick"}},
+             "tools": [{
+               "type": "function",
+               "function": {
+                 "name": "pick",
+                 "strict": true,
+                 "parameters": {
+                   "type": "object",
+                   "properties": {"n": {"type": "integer", "multipleOf": 10, "enum": [3, 10]}},
+                   "required": ["n"],
+                   "additionalProperties": false
+                 }
+               }
+             }],
+             "messages": [{"role": "user", "content": "pick"}]
+           })"),
+           std::string(R"({
+             "model": "m",
+             "tool_choice": {"type": "function", "function": {"name": "pick"}},
+             "tools": [{
+               "type": "function",
+               "function": {
+                 "name": "pick",
+                 "strict": true,
+                 "parameters": {
+                   "type": "object",
+                   "properties": {"n": {"type": "integer", "multipleOf": 10, "allOf": [{"enum": [3, 10]}]}},
+                   "required": ["n"],
+                   "additionalProperties": false
+                 }
+               }
+             }],
+             "messages": [{"role": "user", "content": "pick"}]
+           })"),
+       }) {
+    auto bad_req = rt::api::ParseChatRequest(bad_req_json, &memory);
+    ASSERT_FALSE(bad_req.has_value());
+    EXPECT_EQ(bad_req.error().status, 400);
+    EXPECT_NE(bad_req.error().message.find("not supported"), std::string::npos)
+        << bad_req.error().message;
+  }
 }
 
 TEST_F(LlmTools, AcceptedCallPauseOwnsUnreadTokenBatchAcrossBothContinuationAdapters) {

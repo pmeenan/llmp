@@ -105,6 +105,14 @@ std::size_t CompiledGrammarHandle::memory_bytes() const {
   return impl_ ? impl_->memory_bytes : 0;
 }
 
+std::string_view CompiledGrammarHandle::canonical_schema() const {
+  return impl_ ? std::string_view(impl_->canonical_schema) : std::string_view{};
+}
+
+bool CompiledGrammarHandle::strict_mode() const {
+  return impl_ ? impl_->strict_mode : true;
+}
+
 // -------------------- CompileHandle --------------------
 
 struct CompileHandle::State {
@@ -375,7 +383,8 @@ struct GrammarCompiler::Impl {
     }
     auto compiled = xg_compiler.CompileGrammar(std::get<xgrammar::Grammar>(std::move(maybe_grammar)));
     const std::size_t mem = std::max<std::size_t>(1, compiled.MemorySizeBytes());
-    return std::make_shared<const CompiledGrammarHandle::Impl>(std::move(compiled), job.vocab, mem);
+    return std::make_shared<const CompiledGrammarHandle::Impl>(
+        std::move(compiled), job.vocab, mem, job.key.canonical_schema, job.key.strict_mode);
   }
 
   void WorkerLoop() {

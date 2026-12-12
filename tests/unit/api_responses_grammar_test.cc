@@ -1596,6 +1596,101 @@ TEST(ConstrainedOutput, StrictToolChoiceValidationAndArgumentCheck) {
     EXPECT_FALSE(ValidateStrictToolArguments(*compiled, R"({"city":"Paris","extra":1})"));
     EXPECT_TRUE(ValidateStrictToolArguments(*compiled, R"({"city":"Paris"})"));
   }
+
+  // Order-independent strict tool validation at top-level and nested objects,
+  // plus rejection of unsupported sibling constraints alongside enum and allOf.
+  {
+    auto req = api::ParseChatRequest(R"({
+      "model": "alpha",
+      "tool_choice": {"type": "function", "function": {"name": "search"}},
+      "tools": [{
+        "type": "function",
+        "function": {
+          "name": "search",
+          "strict": true,
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "query": {"type": "string"},
+              "limit": {"type": "integer", "minimum": 1},
+              "range": {
+                "type": "object",
+                "properties": {
+                  "start": {"type": "integer"},
+                  "end": {"type": "integer"}
+                },
+                "required": ["start", "end"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["query", "limit"],
+            "additionalProperties": false
+          }
+        }
+      }],
+      "messages": [{"role": "user", "content": "search"}]
+    })");
+    ASSERT_TRUE(req.has_value()) << req.error().message;
+    auto spec = BuildGrammarSpec(*req);
+    ASSERT_TRUE(spec.has_value());
+
+    grammar::RawVocabularySpec vspec;
+    vspec.tokens = {"<eos>"};
+    for (int c = 32; c < 127; ++c) {
+      vspec.tokens.emplace_back(1, static_cast<char>(c));
+    }
+    vspec.stop_token_ids = {0};
+    auto vocab = grammar::VocabularyAdapter::FromRaw(vspec);
+    ASSERT_TRUE(vocab.has_value());
+    auto compiled = SharedGrammarCompiler().Compile(*vocab, *spec);
+    ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+
+    // Both top-level orders and both nested orders must pass.
+    EXPECT_TRUE(ValidateStrictToolArguments(*compiled, R"({"query":"Paris","limit":1})"));
+    EXPECT_TRUE(ValidateStrictToolArguments(*compiled, R"({"limit":1,"query":"Paris"})"));
+    EXPECT_TRUE(ValidateStrictToolArguments(
+        *compiled, R"({"query":"Paris","limit":1,"range":{"start":1,"end":5}})"));
+    EXPECT_TRUE(ValidateStrictToolArguments(
+        *compiled, R"({"range":{"end":5,"start":1},"limit":1,"query":"Paris"})"));
+
+    // Missing required, wrong type, and extra properties remain blocked.
+    EXPECT_FALSE(ValidateStrictToolArguments(*compiled, R"({"query":"Paris"})"));
+    EXPECT_FALSE(ValidateStrictToolArguments(*compiled, R"({"query":"Paris","limit":"one"})"));
+    EXPECT_FALSE(
+        ValidateStrictToolArguments(*compiled, R"({"query":"Paris","limit":1,"extra":true})"));
+    EXPECT_FALSE(ValidateStrictToolArguments(
+        *compiled, R"({"query":"Paris","limit":1,"range":{"start":1,"end":5,"x":0}})"));
+
+    // Strict tool schemas with sibling constraints alongside enum or single-branch allOf
+    // must be rejected at compile time (400 unsupported_schema).
+    for (const std::string_view bad_params : {
+             std::string_view(
+                 R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":10,"enum":[3,10]}},"required":["n"],"additionalProperties":false})"),
+             std::string_view(
+                 R"({"type":"object","properties":{"n":{"type":"integer","multipleOf":10,"allOf":[{"enum":[3,10]}]}},"required":["n"],"additionalProperties":false})"),
+         }) {
+      grammar::GrammarSpec bad_tool_spec{
+          .kind = grammar::GrammarKind::kStrictToolArguments,
+          .schema_json = std::string(bad_params),
+          .strict_mode = true,
+          .any_whitespace = true,
+      };
+      auto bad_compiled = SharedGrammarCompiler().Compile(*vocab, bad_tool_spec);
+      ASSERT_FALSE(bad_compiled.has_value()) << bad_params;
+      EXPECT_EQ(bad_compiled.error().code, grammar::ErrorCode::kUnsupportedSchema) << bad_params;
+
+      grammar::GrammarSpec bad_json_spec{
+          .kind = grammar::GrammarKind::kJsonSchema,
+          .schema_json = std::string(bad_params),
+          .strict_mode = true,
+          .any_whitespace = true,
+      };
+      auto bad_json_compiled = SharedGrammarCompiler().Compile(*vocab, bad_json_spec);
+      ASSERT_FALSE(bad_json_compiled.has_value()) << bad_params;
+      EXPECT_EQ(bad_json_compiled.error().code, grammar::ErrorCode::kUnsupportedSchema)
+          << bad_params;
+    }
+  }
 }
 
 }  // namespace
