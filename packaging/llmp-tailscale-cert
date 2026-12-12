@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Tailscale certificate refresher for llmpalooza (D-065).
+# Installed as /usr/libexec/llmp/tailscale-cert (run by llmp-tailscale-cert.service).
+#
+# Calls `tailscale cert` WITHOUT --min-validity (so tailscaled uses ARI /
+# two-thirds lifetime background renewal) and atomically writes
+# /etc/llmp/tls/tailscale-<name>.pem owned by root:llmp mode 0640.
+
+set -euo pipefail
+umask 0077
+
+OUT_DIR="/etc/llmp/tls"
+NAME="${1:-}"
+
+if [[ -z "${NAME}" ]]; then
+  NAME="$(tailscale status --json | python3 -c 'import json, sys; s = json.load(sys.stdin); d = (s.get("Self") or {}).get("DNSName", ""); print(d.rstrip("."))')"
+fi
+
+if [[ -z "${NAME}" || ! "${NAME}" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*\.ts\.net$ ]]; then
+  echo "tailscale-cert: invalid or missing Tailscale DNS name: ${NAME}" >&2
+  exit 1
+fi
+
+if [[ -L "${OUT_DIR}" || ! -d "${OUT_DIR}" ]]; then
+  echo "tailscale-cert: ${OUT_DIR} must exist as a non-symlink directory" >&2
+  exit 1
+fi
+
+WORK_DIR="$(mktemp -d)"
+TMP_OUT="$(mktemp "${OUT_DIR}/.tailscale-${NAME}.pem.XXXXXX")"
+trap 'rm -rf -- "${WORK_DIR}" "${TMP_OUT}"' EXIT
+
+TMP_CERT="${WORK_DIR}/cert.pem"
+TMP_KEY="${WORK_DIR}/key.pem"
+
+# Do NOT pass --min-validity (D-065): let tailscaled handle ARI/two-thirds
+# asynchronous renewal without forcing synchronous re-issuance.
+tailscale cert --cert-file "${TMP_CERT}" --key-file "${TMP_KEY}" "${NAME}"
+
+{
+  cat -- "${TMP_KEY}"
+  if [[ -s "${TMP_KEY}" && -n "$(tail -c 1 -- "${TMP_KEY}")" ]]; then
+    printf '\n'
+  fi
+  cat -- "${TMP_CERT}"
+} > "${TMP_OUT}"
+chown root:llmp "${TMP_OUT}"
+chmod 0640 "${TMP_OUT}"
+mv -f -- "${TMP_OUT}" "${OUT_DIR}/tailscale-${NAME}.pem"
+rm -rf -- "${WORK_DIR}"
+trap - EXIT

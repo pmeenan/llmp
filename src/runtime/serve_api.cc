@@ -41,6 +41,7 @@
 #include "runtime/api.h"
 #include "runtime/api_server.h"
 #include "runtime/binding.h"
+#include "tls/context.h"
 #include "runtime/cohort_capacity.h"
 #include "runtime/commands.h"
 #include "runtime/completion_tokens.h"
@@ -397,6 +398,40 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
                            client.stall_seconds, fails ? " (and fail requests)" : "",
                            std::chrono::duration_cast<std::chrono::seconds>(hang).count()));
       options.log = log;
+      for (const config::TlsCertificateConfig& cert_cfg : config.tls.certificates) {
+        for (const std::string& cert_name : cert_cfg.names) {
+          options.hosts.AddName(cert_name);
+        }
+      }
+      if (started) {
+        std::vector<std::string> non_loopback_ips;
+        bool has_non_loopback = false;
+        for (const config::ClientEndpoint& ep : options.bind) {
+          if (!api::IsLoopbackHost(ep.address)) {
+            has_non_loopback = true;
+            if (ep.address != "0.0.0.0" && ep.address != "::") {
+              non_loopback_ips.push_back(ep.address);
+            }
+          }
+        }
+        if (has_non_loopback) {
+          auto tls_log = [log](tls::LogSeverity sev, std::string_view msg) {
+            const char* tag = sev == tls::LogSeverity::kError
+                                  ? "TLS ERROR"
+                                  : (sev == tls::LogSeverity::kWarn ? "TLS WARN" : "TLS");
+            Say(log, std::format("{}: {}", tag, msg));
+          };
+          auto tls_ctx = tls::ServerContext::Create(config.tls, config.storage.state,
+                                                    options.hosts.names(), non_loopback_ips,
+                                                    std::move(tls_log));
+          if (!tls_ctx) {
+            started = std::unexpected(
+                std::format("front-door TLS initialization failed: {}", tls_ctx.error()));
+          } else {
+            options.tls = std::move(*tls_ctx);
+          }
+        }
+      }
       if (started) {
         http.emplace(*backend, std::move(options));
         if (auto ports = http->Listen(); !ports) {

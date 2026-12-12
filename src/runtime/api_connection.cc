@@ -254,13 +254,30 @@ void Server::Watch(Connection& c) {
   // loop on every pass until the body is read (a reset is still an error
   // event); what it sent is read, and its close seen, once the body fits.
   std::uint32_t want = (c.input_closed || c.memory_wait) ? 0U : platform::kPeerClosed;
-  if (c.state == Connection::State::kLinger ||
+  const bool want_read =
+      c.state == Connection::State::kLinger ||
       (!c.input_closed && !c.memory_wait &&
-       (c.state != Connection::State::kBusy || !c.close_after))) {
-    want |= platform::kReadable;  // not while its body waits for the request memory
-  }
-  if (c.pending_output()) {
-    want |= platform::kWritable;
+       (c.state != Connection::State::kBusy || !c.close_after));
+  const bool want_write = c.pending_output();
+  if (c.tls) {
+    if (!c.tls->HandshakeDone()) {
+      want = platform::kPeerClosed |
+             (c.tls_hs_want_write ? platform::kWritable : platform::kReadable);
+    } else {
+      if ((want_read && !c.tls_read_want_write) || (want_write && c.tls_write_want_read)) {
+        want |= platform::kReadable;
+      }
+      if ((want_write && !c.tls_write_want_read) || (want_read && c.tls_read_want_write)) {
+        want |= platform::kWritable;
+      }
+    }
+  } else {
+    if (want_read) {
+      want |= platform::kReadable;  // not while its body waits for the request memory
+    }
+    if (want_write) {
+      want |= platform::kWritable;
+    }
   }
   if (want != c.interest) {
     std::ignore = loop_.Change(c.fd.get(), c.id, want);
@@ -308,23 +325,26 @@ void Server::AcceptAll(std::size_t index) {
       return;
     }
     http::Fd accepted(fd);
+    const bool use_tls = index < listener_tls_.size() && listener_tls_[index] && options_.tls;
     std::size_t live = 0;
     for (const auto& [id, c] : connections_) {
       live += c->dead ? 0 : 1;
     }
     if (live >= options_.max_connections && !EvictIdle()) {
-      const std::string body = ErrorJson(Refusal(503, "too many connections; retry later"));
-      const std::string response =
-          http::Head({.status = 503,
-                      .content_type = kJson,
-                      .length = body.size(),
-                      .chunked = false,
-                      .keep_alive = false,
-                      .idle_timeout = {},
-                      .extra = {std::format("Retry-After: {}", kRetryAfterSeconds),
-                                "x-should-retry: true"}}) +
-          body;
-      (void)platform::SendNoSignal(fd, response.data(), response.size(), false);
+      if (!use_tls) {
+        const std::string body = ErrorJson(Refusal(503, "too many connections; retry later"));
+        const std::string response =
+            http::Head({.status = 503,
+                        .content_type = kJson,
+                        .length = body.size(),
+                        .chunked = false,
+                        .keep_alive = false,
+                        .idle_timeout = {},
+                        .extra = {std::format("Retry-After: {}", kRetryAfterSeconds),
+                                  "x-should-retry: true"}}) +
+            body;
+        (void)platform::SendNoSignal(fd, response.data(), response.size(), false);
+      }
       continue;
     }
     const int on = 1;
@@ -332,6 +352,14 @@ void Server::AcceptAll(std::size_t index) {
     auto c = std::make_unique<Connection>();
     c->id = ++next_id_;
     c->fd = std::move(accepted);
+    if (use_tls) {
+      auto session = options_.tls->CreateSession(fd);
+      if (!session) {
+        Log(std::format("failed to create TLS session: {}", session.error()));
+        continue;
+      }
+      c->tls = std::move(*session);
+    }
     c->peer_loopback = PeerIsLoopback(peer);
     c->idle_by = Clock::now() + options_.idle_timeout;
     c->last_active = ++activity_;
@@ -382,12 +410,16 @@ void Server::Drop(Connection& c) {
   c.body.Reset();
   c.memory_wait = false;
   loop_.Remove(c.fd.get());
+  c.tls.reset();
   c.fd = http::Fd();
   c.channel.reset();
   c.dead = true;
 }
 
 void Server::Linger(Connection& c) {
+  if (c.tls) {
+    c.tls->Shutdown();
+  }
   (void)::shutdown(c.fd.get(), SHUT_WR);
   c.state = Connection::State::kLinger;
   c.linger_by = Clock::now() + kLinger;
@@ -493,6 +525,10 @@ void Server::Flush(Connection& c) {
             c.head_end = 0;
             c.request = {};
             c.idle_by = Clock::now() + options_.idle_timeout;
+            if (c.tls && c.tls->HasPending()) {
+              OnReadable(c);
+              return;
+            }
           } else {
             Linger(c);
             return;
@@ -502,6 +538,28 @@ void Server::Flush(Connection& c) {
         return;
       }
       c.progress_at = Clock::now();
+    }
+    if (c.tls) {
+      c.tls_write_want_read = false;
+      const tls::IoResult res =
+          c.tls->Write(std::string_view(c.wbuf_data() + c.woff, c.wbuf_size() - c.woff));
+      if (res.status == tls::IoStatus::kOk) {
+        c.woff += res.bytes;
+        c.progress_at = Clock::now();
+        c.last_active = ++activity_;
+        continue;
+      }
+      if (res.status == tls::IoStatus::kWantRead) {
+        c.tls_write_want_read = true;
+        Watch(c);
+        return;
+      }
+      if (res.status == tls::IoStatus::kWantWrite) {
+        Watch(c);
+        return;
+      }
+      Drop(c);
+      return;
     }
     const ssize_t n =
         platform::SendNoSignal(c.fd.get(), c.wbuf_data() + c.woff, c.wbuf_size() - c.woff, false);
@@ -525,6 +583,51 @@ void Server::Flush(Connection& c) {
 
 void Server::OnReadable(Connection& c) {
   using State = Connection::State;
+  if (c.tls && !c.tls->HandshakeDone()) {
+    c.tls_hs_want_write = false;
+    const tls::IoResult hs = c.tls->Handshake();
+    if (hs.status == tls::IoStatus::kWantRead) {
+      Watch(c);
+      return;
+    }
+    if (hs.status == tls::IoStatus::kWantWrite) {
+      c.tls_hs_want_write = true;
+      Watch(c);
+      return;
+    }
+    if (hs.status != tls::IoStatus::kOk) {
+      Drop(c);
+      return;
+    }
+    Watch(c);
+  }
+  const auto read_conn = [&](char* dst, std::size_t len) -> ssize_t {
+    if (!c.tls) {
+      return ::recv(c.fd.get(), dst, len, 0);
+    }
+    c.tls_read_want_write = false;
+    const tls::IoResult res = c.tls->Read(std::span<char>(dst, len));
+    switch (res.status) {
+      case tls::IoStatus::kOk:
+        return static_cast<ssize_t>(res.bytes);
+      case tls::IoStatus::kWantRead:
+        Watch(c);
+        errno = EAGAIN;
+        return -1;
+      case tls::IoStatus::kWantWrite:
+        c.tls_read_want_write = true;
+        Watch(c);
+        errno = EAGAIN;
+        return -1;
+      case tls::IoStatus::kClosed:
+        return 0;
+      case tls::IoStatus::kError:
+        errno = EIO;
+        return -1;
+    }
+    errno = EIO;
+    return -1;
+  };
   const http::Limits limits{.max_header_bytes = kMaxHeaderBytes,
                             .max_headers = kMaxHeaders,
                             .max_target_bytes = kMaxTargetBytes,
@@ -532,7 +635,7 @@ void Server::OnReadable(Connection& c) {
   std::array<char, kReadChunk> chunk{};
   while (!c.dead) {
     if (c.state == State::kLinger) {
-      const ssize_t n = ::recv(c.fd.get(), chunk.data(), chunk.size(), 0);
+      const ssize_t n = read_conn(chunk.data(), chunk.size());
       if (n > 0) {
         c.lingered += static_cast<std::size_t>(n);
         if (c.lingered < kLingerBytes) {
@@ -549,7 +652,7 @@ void Server::OnReadable(Connection& c) {
     if (c.state == State::kBusy) {
       // Bytes before the response has ended: a pipelined request, which is
       // not served; the connection closes after this response. Or the end.
-      const ssize_t n = ::recv(c.fd.get(), chunk.data(), 1, 0);
+      const ssize_t n = read_conn(chunk.data(), 1);
       if (n == 0) {
         InputClosed(c);
         return;
@@ -588,7 +691,7 @@ void Server::OnReadable(Connection& c) {
       most = std::min(most,
                       limits.max_header_bytes + 4 - std::min(c.in.size(), limits.max_header_bytes));
     }
-    const ssize_t n = ::recv(c.fd.get(), chunk.data(), most, 0);
+    const ssize_t n = read_conn(chunk.data(), most);
     if (n < 0 && errno == EINTR) {
       continue;
     }
@@ -1861,11 +1964,35 @@ void Server::OnEvent(Connection& c, std::uint32_t events) {
     Drop(c);
     return;
   }
-  if ((events & platform::kReadable) != 0) {
-    OnReadable(c);
-  }
-  if (!c.dead && (events & platform::kWritable) != 0) {
-    Flush(c);
+  if (c.tls && !c.tls->HandshakeDone()) {
+    if ((events & (platform::kReadable | platform::kWritable)) != 0) {
+      OnReadable(c);
+    }
+    if (c.dead) {
+      return;
+    }
+    if (!c.tls->HandshakeDone()) {
+      if ((events & (platform::kPeerClosed | platform::kHangUp)) != 0) {
+        Drop(c);
+      }
+      return;
+    }
+    // Handshake completed and OnReadable already drained available input;
+    // fall through to peer-close handling if needed.
+  } else {
+    const bool do_read =
+        ((events & platform::kReadable) != 0 && !(c.tls && c.tls_read_want_write)) ||
+        (c.tls && c.tls_read_want_write && (events & platform::kWritable) != 0);
+    const bool do_write =
+        ((events & platform::kWritable) != 0 && !(c.tls && c.tls_write_want_read)) ||
+        (c.tls && c.tls_write_want_read && (events & platform::kReadable) != 0 &&
+         c.pending_output());
+    if (do_read) {
+      OnReadable(c);
+    }
+    if (!c.dead && do_write) {
+      Flush(c);
+    }
   }
   if (!c.dead && (events & (platform::kPeerClosed | platform::kHangUp)) != 0) {
     // The peer closed its sending side. Reading states find that out from
@@ -2079,6 +2206,10 @@ void Server::Loop() {
   Clock::time_point drain_by{};
   for (;;) {
     const auto now = Clock::now();
+    if (options_.tls && now >= tls_reload_at_) {
+      (void)options_.tls->ReloadIfChanged();
+      tls_reload_at_ = now + std::chrono::seconds(5);
+    }
     if (accept_paused_until_ != Clock::time_point{} && now >= accept_paused_until_ && !draining_) {
       accept_paused_until_ = {};
       for (std::size_t i = 0; i < listeners_.size(); ++i) {

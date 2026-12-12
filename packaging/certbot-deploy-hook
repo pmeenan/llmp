@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Certbot --deploy-hook for llmpalooza (D-065).
+# Installed as /usr/libexec/llmp/certbot-deploy-hook (runs as root).
+#
+# Validates that $RENEWED_LINEAGE is strictly a direct child directory of
+# /etc/letsencrypt/live/ with no path traversal, then atomically writes a
+# combined PEM (privkey.pem + fullchain.pem) to
+# /etc/llmp/tls/certbot-<lineage>.pem owned by root:llmp mode 0640.
+
+set -euo pipefail
+umask 0077
+
+LIVE_DIR="/etc/letsencrypt/live"
+OUT_DIR="/etc/llmp/tls"
+DO_CHOWN=1
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --live-dir)
+      [[ $# -ge 2 ]] || { echo "certbot-deploy-hook: --live-dir requires a value" >&2; exit 2; }
+      LIVE_DIR="$2"
+      shift 2
+      ;;
+    --out-dir)
+      [[ $# -ge 2 ]] || { echo "certbot-deploy-hook: --out-dir requires a value" >&2; exit 2; }
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    --no-chown)
+      DO_CHOWN=0
+      shift
+      ;;
+    *)
+      echo "certbot-deploy-hook: unexpected argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "${RENEWED_LINEAGE:-}" ]]; then
+  echo "certbot-deploy-hook: RENEWED_LINEAGE is not set" >&2
+  exit 1
+fi
+
+# Strip trailing slash from LIVE_DIR for prefix comparison.
+LIVE_DIR="${LIVE_DIR%/}"
+if [[ -z "${LIVE_DIR}" || "${LIVE_DIR:0:1}" != "/" ]]; then
+  echo "certbot-deploy-hook: live directory must be an absolute path" >&2
+  exit 1
+fi
+
+# Require RENEWED_LINEAGE to start with "${LIVE_DIR}/".
+if [[ "${RENEWED_LINEAGE}" != "${LIVE_DIR}/"* ]]; then
+  echo "certbot-deploy-hook: RENEWED_LINEAGE must be directly under ${LIVE_DIR}/" >&2
+  exit 1
+fi
+
+LINEAGE="${RENEWED_LINEAGE#"${LIVE_DIR}/"}"
+
+# Reject empty, nested paths, traversal, leading dots, or unsafe characters.
+if [[ -z "${LINEAGE}" || "${LINEAGE}" == *"/"* || "${LINEAGE}" == "." || "${LINEAGE}" == ".." || "${LINEAGE:0:1}" == "." ]]; then
+  echo "certbot-deploy-hook: invalid lineage name: ${LINEAGE}" >&2
+  exit 1
+fi
+if [[ ! "${LINEAGE}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  echo "certbot-deploy-hook: unsafe characters in lineage name: ${LINEAGE}" >&2
+  exit 1
+fi
+
+# Verify the lineage directory itself is not a symlink escaping LIVE_DIR.
+if [[ -L "${RENEWED_LINEAGE}" || ! -d "${RENEWED_LINEAGE}" ]]; then
+  echo "certbot-deploy-hook: ${RENEWED_LINEAGE} is not a real directory" >&2
+  exit 1
+fi
+
+REAL_LIVE="$(realpath -- "${LIVE_DIR}")"
+REAL_LINEAGE="$(realpath -- "${RENEWED_LINEAGE}")"
+if [[ "${REAL_LINEAGE}" != "${REAL_LIVE}/${LINEAGE}" ]]; then
+  echo "certbot-deploy-hook: resolved lineage escapes ${LIVE_DIR}" >&2
+  exit 1
+fi
+
+PRIVKEY="${RENEWED_LINEAGE}/privkey.pem"
+FULLCHAIN="${RENEWED_LINEAGE}/fullchain.pem"
+if [[ ! -f "${PRIVKEY}" || ! -r "${PRIVKEY}" || ! -f "${FULLCHAIN}" || ! -r "${FULLCHAIN}" ]]; then
+  echo "certbot-deploy-hook: missing readable regular privkey.pem or fullchain.pem in ${RENEWED_LINEAGE}" >&2
+  exit 1
+fi
+
+if [[ -L "${OUT_DIR}" ]]; then
+  echo "certbot-deploy-hook: output directory ${OUT_DIR} must not be a symlink" >&2
+  exit 1
+fi
+if [[ ! -d "${OUT_DIR}" ]]; then
+  mkdir -m 0750 -p "${OUT_DIR}"
+  if [[ "${DO_CHOWN}" -eq 1 ]]; then
+    chown root:llmp "${OUT_DIR}"
+  fi
+fi
+
+TARGET="${OUT_DIR}/certbot-${LINEAGE}.pem"
+TMP="$(mktemp "${OUT_DIR}/.certbot-${LINEAGE}.pem.XXXXXX")"
+trap 'rm -f -- "${TMP}"' EXIT
+
+{
+  cat -- "${PRIVKEY}"
+  if [[ -s "${PRIVKEY}" && -n "$(tail -c 1 -- "${PRIVKEY}")" ]]; then
+    printf '\n'
+  fi
+  cat -- "${FULLCHAIN}"
+} > "${TMP}"
+if [[ "${DO_CHOWN}" -eq 1 ]]; then
+  chown root:llmp "${TMP}"
+fi
+chmod 0640 "${TMP}"
+mv -f -- "${TMP}" "${TARGET}"
+trap - EXIT

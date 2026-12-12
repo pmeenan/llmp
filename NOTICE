@@ -119,5 +119,11 @@ Labs, Inc. and Copyright 2011-2014 Kazuho Oku, under the BSD 2-Clause License
 (LICENSES/BSD-2-Clause.txt). Reviewed -fno-exceptions adaptations are recorded in
 third_party/patches/xgrammar/0001-llmp-no-exceptions-build.patch.
 
+Front-door TLS and the local name-constrained CA (src/tls/) link OpenSSL 3.5.10
+LTS (third_party/sources.lock.json, tag openssl-3.5.10), Copyright (c) 1998-2026
+The OpenSSL Project Authors, under the Apache License, Version 2.0
+(LICENSES/Apache-2.0.txt). The build-only CMake wrapper is recorded in
+third_party/patches/openssl/0001-llmp-build.patch.
+
 Binary packages also carry the notices of the third-party components their
 build incorporates, recorded in docs/licensing.md.

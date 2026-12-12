@@ -415,11 +415,31 @@ struct MemoryConfig {
 // decimal; an IPv6 address is bracketed; IPv4-mapped IPv6 is refused.
 std::expected<BindEntry, std::string> ParseBindEntry(std::string_view text);
 
+// Front-door TLS (D-065): `[tls]` and `[[tls.certificate]]`.
+inline constexpr std::uint32_t kDefaultTlsExpiryWarningDays = 14;
+inline constexpr std::uint32_t kMaxTlsExpiryWarningDays = 365;
+
+struct TlsCertificateConfig {
+  // Lowercase DNS names or canonical IP literals served by this certificate.
+  std::vector<std::string> names;
+  // Either `pem` (combined private key + full chain) OR both `cert` and `key`.
+  std::optional<std::filesystem::path> pem;
+  std::optional<std::filesystem::path> cert;
+  std::optional<std::filesystem::path> key;
+};
+
+struct TlsConfig {
+  bool local_ca = true;
+  std::uint32_t expiry_warning_days = kDefaultTlsExpiryWarningDays;
+  std::vector<TlsCertificateConfig> certificates;
+};
+
 struct NodeConfig {
   std::optional<Membership> membership;
   // Where and how the service listens for the chat route.
   ClientConfig client;
   MemoryConfig memory;
+  TlsConfig tls;
   std::string limits_profile{kLimitsProfile};
   Storage storage;
   // Sorted by name.

@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Refreshes the node's Tailscale HTTPS certificate into /etc/llmp/tls/ (D-065).
+# Driven by llmp-tailscale-cert.timer (~twice/day). Sandboxed so it can only
+# write to /etc/llmp/tls/ (and its own private /tmp).
+
+[Unit]
+Description=Refresh llmpalooza Tailscale TLS certificate
+Documentation=https://github.com/pmeenan/llmp
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/llmp/tailscale-cert
+UMask=0077
+LimitCORE=0
+
+# Sandboxing: only /etc/llmp/tls is writable on the host filesystem (D-065).
+ProtectSystem=strict
+ReadWritePaths=/etc/llmp/tls
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

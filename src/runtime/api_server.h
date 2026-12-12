@@ -135,6 +135,7 @@
 #include "runtime/http.h"
 #include "runtime/intake_limits.h"
 #include "runtime/watchdog.h"
+#include "tls/context.h"
 
 namespace llmp::runtime::api {
 
@@ -612,6 +613,11 @@ struct ServerOptions {
   std::optional<std::chrono::milliseconds> hang;
   std::function<std::uint64_t()> activity;
   std::function<void(const std::string&)> on_hang;
+  // Optional front-door TLS context (D-065). Non-loopback listeners wrap
+  // accepted connections in TLS; loopback listeners remain plaintext unless
+  // `tls_on_loopback` is set (for loopback TLS tests).
+  std::shared_ptr<tls::ServerContext> tls;
+  bool tls_on_loopback = false;
   std::FILE* log = nullptr;  // one line a request; nullptr: none
   // Called as the backend turns unhealthy or recovers, on the thread that
   // noticed (the I/O thread, the driver), one call at a time, with the
@@ -895,6 +901,8 @@ class Server {
   std::vector<ModelInfo> models_;
   std::int64_t created_ = 0;
   std::vector<http::Fd> listeners_;
+  std::vector<bool> listener_tls_;
+  Clock::time_point tls_reload_at_;
   platform::EventLoop loop_;
   platform::Waker stop_;     // the I/O thread ends
   platform::Waker io_wake_;  // a channel has output

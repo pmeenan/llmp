@@ -215,7 +215,18 @@ std::expected<std::vector<std::uint16_t>, std::string> Server::Listen() {
     return std::unexpected("there is nothing to listen on");
   }
   bool loopback_only = true;
+  const auto is_loopback_endpoint = [](const config::ClientEndpoint& ep) -> bool {
+    if (!ep.ipv6) {
+      struct in_addr v4{};
+      return ::inet_pton(AF_INET, ep.address.c_str(), &v4) == 1 &&
+             (ntohl(v4.s_addr) >> 24U) == 127U;
+    }
+    struct in6_addr v6{};
+    return ::inet_pton(AF_INET6, ep.address.c_str(), &v6) == 1 &&
+           std::memcmp(&v6, &in6addr_loopback, sizeof v6) == 0;
+  };
   std::vector<std::uint16_t> ports;
+  listener_tls_.clear();
   for (const config::ClientEndpoint& endpoint : options_.bind) {
     if (endpoint.address != "127.0.0.1" && endpoint.address != "::1") {
       loopback_only = false;
@@ -223,9 +234,13 @@ std::expected<std::vector<std::uint16_t>, std::string> Server::Listen() {
     auto listener = http::Listen(endpoint);
     if (!listener) {
       listeners_.clear();
+      listener_tls_.clear();
       return std::unexpected(listener.error());
     }
+    const bool use_tls =
+        options_.tls != nullptr && (options_.tls_on_loopback || !is_loopback_endpoint(endpoint));
     listeners_.push_back(std::move(listener->fd));
+    listener_tls_.push_back(use_tls);
     ports.push_back(listener->port);
     options_.hosts.AddPort(listener->port);
   }

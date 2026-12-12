@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Runs llmp-tailscale-cert.service approximately twice a day (D-065).
+# Enable with: systemctl enable --now llmp-tailscale-cert.timer
+
+[Unit]
+Description=Refresh llmpalooza Tailscale TLS certificate twice daily
+Documentation=https://github.com/pmeenan/llmp
+
+[Timer]
+OnCalendar=*-*-* 03,15:00:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

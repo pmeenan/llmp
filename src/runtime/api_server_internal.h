@@ -536,6 +536,11 @@ struct Server::Connection {
   };
   std::uint64_t id = 0;
   http::Fd fd;
+  // Declared after `fd` so ~Session() runs before `fd` is closed.
+  std::unique_ptr<tls::Session> tls;
+  bool tls_hs_want_write = false;
+  bool tls_read_want_write = false;
+  bool tls_write_want_read = false;
   bool peer_loopback = false;
   State state = State::kIdle;
   std::string in;

@@ -161,6 +161,9 @@ enum class Kind : std::uint8_t {
   kMemoryMode,          // [memory] mode
   kMemoryInteger,       // [memory] integer settings
   kMemoryStallPercent,  // [memory] pressure_stall_percent
+  kTlsLocalCa,          // [tls] local_ca
+  kTlsExpiryWarningDays,  // [tls] expiry_warning_days
+  kTlsCertificate,      // [[tls.certificate]]
 };
 
 // [memory]'s integer settings and their ranges. Times have no cap of
@@ -305,6 +308,11 @@ const std::vector<KeySpec>& Schema() {
       {.path = {"storage", "checkpoints"}, .kind = Kind::kRolePath, .member = false},
       {.path = {"storage", "long_term"}, .kind = Kind::kAbsolutePath, .member = false},
       {.path = {"storage", "archive"}, .kind = Kind::kRolePath, .member = false},
+      {.path = {"tls", "local_ca"}, .kind = Kind::kTlsLocalCa, .member = false},
+      {.path = {"tls", "expiry_warning_days"},
+       .kind = Kind::kTlsExpiryWarningDays,
+       .member = false},
+      {.path = {"tls", "certificate"}, .kind = Kind::kTlsCertificate, .member = false},
   };
   return schema;
 }
@@ -583,6 +591,12 @@ class Validator {
         return "an integer";
       case Kind::kMemoryStallPercent:
         return "a number";
+      case Kind::kTlsLocalCa:
+        return "a boolean";
+      case Kind::kTlsExpiryWarningDays:
+        return "an integer of days";
+      case Kind::kTlsCertificate:
+        return "an array of certificate tables";
     }
     return "";
   }
@@ -905,7 +919,176 @@ class Validator {
         }
         break;
       }
+      case Kind::kTlsLocalCa: {
+        const auto* value = node.as_boolean();
+        if (value == nullptr) {
+          out_.At(leaf, std::format("{} must be a boolean, not {}", key, TypeName(node)));
+        } else {
+          tls_local_ca_ = value->get();
+        }
+        break;
+      }
+      case Kind::kTlsExpiryWarningDays: {
+        const auto* value = node.as_integer();
+        if (value == nullptr) {
+          out_.At(leaf, std::format("{} must be an integer, not {}", key, TypeName(node)));
+        } else if (value->get() < 1 || value->get() > kMaxTlsExpiryWarningDays) {
+          out_.At(leaf, std::format("{} must be from 1 to {}, not {}", key,
+                                    kMaxTlsExpiryWarningDays, value->get()));
+        } else {
+          tls_expiry_warning_days_ = static_cast<std::uint32_t>(value->get());
+        }
+        break;
+      }
+      case Kind::kTlsCertificate:
+        TlsCertificates(leaf);
+        break;
     }
+  }
+
+  // [[tls.certificate]]: array of tables, each with `names` and either `pem`
+  // or (`cert` + `key`). Duplicate names across entries are rejected (D-065).
+  void TlsCertificates(const Entry& leaf) {
+    const auto* array = leaf.node->as_array();
+    if (array == nullptr) {
+      out_.At(leaf, std::format("tls.certificate must be an array of tables, not {}",
+                                TypeName(*leaf.node)));
+      return;
+    }
+    std::set<std::string> seen_names;
+    std::vector<TlsCertificateConfig> entries;
+    for (std::size_t idx = 0; idx < array->size(); ++idx) {
+      const toml::node& elem = (*array)[idx];
+      const std::string prefix = std::format("tls.certificate[{}]", idx);
+      const auto* tbl = elem.as_table();
+      if (tbl == nullptr) {
+        out_.At(leaf.file, elem, std::format("{} must be a table, not {}", prefix, TypeName(elem)));
+        continue;
+      }
+      for (const auto& [k, v] : *tbl) {
+        const std::string_view key_name = k.str();
+        if (key_name != "names" && key_name != "pem" && key_name != "cert" && key_name != "key") {
+          out_.At(leaf.file, v, std::format("unknown key {}.{}", prefix, key_name));
+        }
+      }
+      TlsCertificateConfig entry;
+      const toml::node* names_node = tbl->get("names");
+      if (names_node == nullptr) {
+        out_.At(leaf.file, elem, std::format("{}.names is required", prefix));
+      } else if (const auto* names_arr = names_node->as_array(); names_arr == nullptr) {
+        out_.At(leaf.file, *names_node,
+                std::format("{}.names must be an array of strings, not {}", prefix,
+                            TypeName(*names_node)));
+      } else if (names_arr->empty()) {
+        out_.At(leaf.file, *names_node, std::format("{}.names must not be empty", prefix));
+      } else {
+        for (std::size_t n = 0; n < names_arr->size(); ++n) {
+          const toml::node& item = (*names_arr)[n];
+          const auto* text = item.as_string();
+          if (text == nullptr) {
+            out_.At(leaf.file, item,
+                    std::format("{}.names[{}] must be a string, not {}", prefix, n,
+                                TypeName(item)));
+            continue;
+          }
+          std::string raw = text->get();
+          if (raw.empty() || raw.size() > 253) {
+            out_.At(leaf.file, item,
+                    std::format("{}.names[{}] must be a non-empty DNS name or IP address", prefix,
+                                n));
+            continue;
+          }
+          bool bad_char = false;
+          for (const char c : raw) {
+            const auto b = static_cast<unsigned char>(c);
+            if (b <= 0x20 || b >= 0x7F) {
+              bad_char = true;
+              break;
+            }
+          }
+          if (bad_char) {
+            out_.At(leaf.file, item,
+                    std::format("{}.names[{}] contains whitespace or control characters", prefix,
+                                n));
+            continue;
+          }
+          std::string normalized;
+          struct in_addr v4{};
+          struct in6_addr v6{};
+          if (::inet_pton(AF_INET, raw.c_str(), &v4) == 1) {
+            char buf[INET_ADDRSTRLEN]{};
+            ::inet_ntop(AF_INET, &v4, buf, sizeof(buf));
+            normalized = buf;
+          } else if (::inet_pton(AF_INET6, raw.c_str(), &v6) == 1) {
+            char buf[INET6_ADDRSTRLEN]{};
+            ::inet_ntop(AF_INET6, &v6, buf, sizeof(buf));
+            normalized = buf;
+          } else {
+            normalized.reserve(raw.size());
+            for (const char c : raw) {
+              normalized.push_back(
+                  (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+            }
+            if (!normalized.empty() && normalized.back() == '.') {
+              normalized.pop_back();
+            }
+            if (normalized.empty()) {
+              out_.At(leaf.file, item,
+                      std::format("{}.names[{}] is not a valid DNS name", prefix, n));
+              continue;
+            }
+          }
+          if (!seen_names.insert(normalized).second) {
+            out_.At(leaf.file, item,
+                    std::format("duplicate TLS certificate assignment for \"{}\"; each name may "
+                                "belong to at most one [[tls.certificate]] entry (D-065)",
+                                normalized));
+            continue;
+          }
+          entry.names.push_back(std::move(normalized));
+        }
+      }
+
+      const auto parse_path = [&](std::string_view field) -> std::optional<fs::path> {
+        const toml::node* n = tbl->get(field);
+        if (n == nullptr) {
+          return std::nullopt;
+        }
+        const auto* text = n->as_string();
+        if (text == nullptr) {
+          out_.At(leaf.file, *n,
+                  std::format("{}.{} must be an absolute path string, not {}", prefix, field,
+                              TypeName(*n)));
+          return std::nullopt;
+        }
+        if (auto problem = PathProblem(text->get(), true)) {
+          out_.At(leaf.file, *n, std::format("{}.{}: {}", prefix, field, *problem));
+          return std::nullopt;
+        }
+        return fs::path(text->get());
+      };
+
+      const bool has_pem = tbl->get("pem") != nullptr;
+      const bool has_cert = tbl->get("cert") != nullptr;
+      const bool has_key = tbl->get("key") != nullptr;
+      entry.pem = parse_path("pem");
+      entry.cert = parse_path("cert");
+      entry.key = parse_path("key");
+
+      if (has_pem && (has_cert || has_key)) {
+        out_.At(leaf.file, elem,
+                std::format("{} cannot set both pem and cert/key; use either pem or cert+key",
+                            prefix));
+      } else if (!has_pem && !has_cert && !has_key) {
+        out_.At(leaf.file, elem,
+                std::format("{} must set either pem or both cert and key", prefix));
+      } else if (!has_pem && (has_cert != has_key)) {
+        out_.At(leaf.file, elem,
+                std::format("{} must set both cert and key when pem is not used", prefix));
+      }
+      entries.push_back(std::move(entry));
+    }
+    tls_certificates_ = std::move(entries);
   }
 
   // [client] bind: one entry, or an array of 1 to kMaxBindEntries.
@@ -1364,6 +1547,11 @@ class Validator {
     if (const auto v = get_mem_int("pressure_first_backoff_ms")) {
       config.memory.pressure_first_backoff_ms = {*v, true};
     }
+    config.tls.local_ca = tls_local_ca_.value_or(true);
+    config.tls.expiry_warning_days = tls_expiry_warning_days_.value_or(kDefaultTlsExpiryWarningDays);
+    if (tls_certificates_) {
+      config.tls.certificates = std::move(*tls_certificates_);
+    }
     if (const auto v = get_mem_int("pressure_max_backoff_ms")) {
       config.memory.pressure_max_backoff_ms = {*v, true};
     }
@@ -1566,6 +1754,9 @@ class Validator {
   std::optional<MemoryMode> memory_mode_;
   std::map<std::string, std::uint64_t> memory_integers_;
   std::optional<double> pressure_stall_percent_;
+  std::optional<bool> tls_local_ca_;
+  std::optional<std::uint32_t> tls_expiry_warning_days_;
+  std::optional<std::vector<TlsCertificateConfig>> tls_certificates_;
 };
 
 constexpr std::array<std::string_view, 3> kWaveForms = {"auto", "speculative", "plain"};

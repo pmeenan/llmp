@@ -2061,6 +2061,57 @@
         "obligations": "Binary packages reproduce XGrammar's Apache-2.0 LICENSE and NOTICE and PicoJSON's BSD-2-Clause notice (3rdparty/picojson/picojson.h:1-27) in third-party notices. NOTICE records the reviewed -fno-exceptions patch. No source offer is owed."
       },
       "verification": "Pinned to the audited immutable commit 614ab01d2af3fdfdde73ae3e4171a7f36db45c23 (docs/xgrammar-audit.md). Archive verified by SHA-256 and size; patch 0001 applies cleanly with exact hunk positions via tools/llmp_sources.py and compiles cleanly under -fno-exceptions."
+    },
+    "openssl": {
+      "version": "3.5.10",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "core",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/openssl/openssl",
+        "release": "https://github.com/openssl/openssl/releases/tag/openssl-3.5.10",
+        "tag": "openssl-3.5.10",
+        "commit": "938b2b47eb2a7c2d12fd0f23aa14b560249883ca"
+      },
+      "archive": {
+        "file": "openssl-3.5.10.tar.gz",
+        "urls": [
+          "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz"
+        ],
+        "sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+        "size": 53337293
+      },
+      "patches": [
+        {
+          "path": "patches/openssl/0001-llmp-build.patch",
+          "sha256": "abf8ec5b7e9833611739f8aaccd729b2e5eaee4a01db0e99b1b337b4ae95b1bc"
+        }
+      ],
+      "tree_sha256": "e214f4c7ed3beaefb7859541b04d64c1620038a91b379668d8d3f7048485d5f0",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_openssl"
+        ]
+      },
+      "license": {
+        "expression": "Apache-2.0",
+        "files": [
+          "LICENSE.txt"
+        ],
+        "notices": [
+          "LICENSE.txt"
+        ],
+        "scope": "Static libraries libssl.a and libcrypto.a (target llmp_openssl) built out of tree via llmp/CMakeLists.txt (added by patches/openssl/0001-llmp-build.patch) using upstream Configure and GNU make with no-apps, no-tests, no-docs, no-shared, no-module, no-engine, no-dso, no-comp, no-zlib, no-ssl3, no-tls1, no-tls1_1, no-dtls, no-quic, no-legacy, no-pinshared. The full release archive is unpacked because Configure inspects subdirectory build.info files; tests, docs, demos, fuzzers, engines and CLI apps are never built.",
+        "evidence": "Official OpenSSL 3.5.10 LTS release tarball (supported through 2030-04-08, D-065) verified against upstream SHA-256 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03 (size 53,337,293 bytes); annotated tag openssl-3.5.10 peels to commit 938b2b47eb2a7c2d12fd0f23aa14b560249883ca (git ls-remote, 2026-12-12). Root LICENSE.txt (SHA-256 7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a) is Apache-2.0. Zero special archive members.",
+        "obligations": "Binary packages reproduce OpenSSL's Apache-2.0 LICENSE.txt in third-party notices. NOTICE identifies OpenSSL 3.5.10 LTS and the build-only CMake wrapper patch. No source offer is owed."
+      },
+      "verification": "Pinned to official release tarball openssl-3.5.10.tar.gz (tag openssl-3.5.10, commit 938b2b47eb2a7c2d12fd0f23aa14b560249883ca, 2026-12-12). Archive verified against upstream .sha256; patch 0001 adds only llmp/CMakeLists.txt; tree_sha256 computed by tools/llmp_sources.py."
     }
   }
 }

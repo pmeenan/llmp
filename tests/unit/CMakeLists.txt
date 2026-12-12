@@ -120,6 +120,13 @@ target_link_libraries(config_test PRIVATE llmp_config llmp_platform)
 llmp_gtest(config_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
+add_executable(tls_test tls_test.cc)
+target_link_libraries(tls_test PRIVATE llmp_tls llmp_runtime llmp_cli llmp_config llmp_openssl)
+target_compile_definitions(tls_test PRIVATE
+  "LLMP_TEST_CERTBOT_HOOK=\"${PROJECT_SOURCE_DIR}/packaging/certbot-deploy-hook\"")
+llmp_gtest(tls_test TEST_PREFIX unit. PROPERTIES LABELS unit
+             ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+
 # The runtime's startup steps and the process services it relies on, and a
 # prefill's chunks.
 add_executable(runtime_test runtime_test.cc)

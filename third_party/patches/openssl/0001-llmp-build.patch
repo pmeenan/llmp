@@ -1,0 +1,100 @@
+Llmpalooza's build of OpenSSL 3.5 LTS (slice M5-08; D-017, D-057, D-065, D-091):
+adds llmp/CMakeLists.txt, which the source lock adds as the component's project.
+It runs upstream's Configure and GNU make out of tree with the SDK's compiler,
+building static libssl.a and libcrypto.a (no apps, no tests, no docs, no shared
+libraries, no dynamic engines/modules, no legacy TLS < 1.2) and exposes them as
+interface target llmp_openssl. No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,87 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's build of OpenSSL 3.5 LTS for front-door TLS and the local CA
++# (slice M5-08; D-017, D-057, D-065, D-091). third_party/patches/openssl/ adds
++# this file to the pinned release tree, and the source lock adds this directory.
++#
++# OpenSSL builds out of tree via ExternalProject (the prepared source tree is
++# never written) using the SDK's C compiler, target flags and sysroot, producing
++# static position-independent libssl.a and libcrypto.a exposed via:
++#
++#   llmp_openssl  interface target over libssl.a, libcrypto.a and their headers.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_openssl LANGUAGES C)
++include(ExternalProject)
++
++if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
++  message(FATAL_ERROR "llmp_openssl builds for 64-bit Linux only")
++endif()
++if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
++  set(ossl_target linux-aarch64)
++elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
++  set(ossl_target linux-x86_64)
++else()
++  message(FATAL_ERROR "llmp_openssl: no build for ${CMAKE_SYSTEM_PROCESSOR}")
++endif()
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH ossl_src)
++set(ossl_build "${CMAKE_CURRENT_BINARY_DIR}/build")
++set(ossl_prefix "${CMAKE_CURRENT_BINARY_DIR}/install")
++find_program(LLMP_OPENSSL_PERL NAMES perl REQUIRED)
++find_program(LLMP_OPENSSL_MAKE NAMES gmake make REQUIRED)
++
++string(REGEX REPLACE "'--gcc-install-dir=[^']*'" "" cflags "${CMAKE_C_FLAGS}")
++string(APPEND cflags " -fPIC")
++set(ldflags "")
++if(CMAKE_SYSROOT AND LLMP_GCC_INSTALL_DIR)
++  if(LLMP_GCC_INSTALL_DIR MATCHES " ")
++    message(FATAL_ERROR "OpenSSL's Configure cannot take a GCC install directory with spaces: ${LLMP_GCC_INSTALL_DIR}")
++  endif()
++  string(APPEND cflags " --gcc-install-dir=${LLMP_GCC_INSTALL_DIR}")
++  string(APPEND ldflags " --gcc-install-dir=${LLMP_GCC_INSTALL_DIR}")
++endif()
++if(CMAKE_C_COMPILER_TARGET)
++  string(APPEND cflags " --target=${CMAKE_C_COMPILER_TARGET}")
++  string(APPEND ldflags " --target=${CMAKE_C_COMPILER_TARGET}")
++endif()
++if(CMAKE_SYSROOT)
++  string(APPEND cflags " --sysroot=${CMAKE_SYSROOT}")
++  string(APPEND ldflags " --sysroot=${CMAKE_SYSROOT}")
++endif()
++
++cmake_host_system_information(RESULT jobs QUERY NUMBER_OF_LOGICAL_CORES)
++ExternalProject_Add(llmp_openssl_build
++  SOURCE_DIR "${ossl_src}"
++  BINARY_DIR "${ossl_build}"
++  INSTALL_DIR "${ossl_prefix}"
++  DOWNLOAD_COMMAND ""
++  UPDATE_COMMAND ""
++  CONFIGURE_COMMAND
++    ${CMAKE_COMMAND} -E env
++    "CC=${CMAKE_C_COMPILER}"
++    "AR=${CMAKE_AR}"
++    "RANLIB=${CMAKE_RANLIB}"
++    "CFLAGS=${cflags}"
++    "LDFLAGS=${ldflags}"
++    ${LLMP_OPENSSL_PERL} "${ossl_src}/Configure"
++    ${ossl_target}
++    no-apps no-tests no-docs no-shared no-module no-engine no-dso
++    no-comp no-zlib no-ssl3 no-tls1 no-tls1_1 no-dtls no-quic
++    no-legacy no-pinshared
++    --prefix=<INSTALL_DIR> --libdir=lib --openssldir=/etc/ssl
++  BUILD_COMMAND ${LLMP_OPENSSL_MAKE} -j${jobs} build_sw
++  INSTALL_COMMAND ${LLMP_OPENSSL_MAKE} install_dev
++  BUILD_BYPRODUCTS
++    "${ossl_prefix}/lib/libssl.a"
++    "${ossl_prefix}/lib/libcrypto.a"
++  USES_TERMINAL_BUILD ON)
++
++file(MAKE_DIRECTORY "${ossl_prefix}/include")
++add_library(llmp_openssl INTERFACE)
++add_dependencies(llmp_openssl llmp_openssl_build)
++target_include_directories(llmp_openssl SYSTEM INTERFACE "${ossl_prefix}/include")
++target_link_libraries(llmp_openssl INTERFACE
++  "${ossl_prefix}/lib/libssl.a"
++  "${ossl_prefix}/lib/libcrypto.a"
++  pthread dl)
