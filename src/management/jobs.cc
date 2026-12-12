@@ -114,16 +114,59 @@ bool IsValidArtifactId(std::string_view id) {
   });
 }
 
+std::atomic<bool> g_dir_sync_hook_active{false};
+std::mutex g_dir_sync_hook_mu;
+detail::DirSyncHook g_dir_sync_hook;
+
+std::expected<void, std::string> SyncDirectory(const std::filesystem::path& dir) {
+  if (g_dir_sync_hook_active.load(std::memory_order_acquire)) {
+    detail::DirSyncHook hook;
+    {
+      std::lock_guard<std::mutex> lock(g_dir_sync_hook_mu);
+      hook = g_dir_sync_hook;
+    }
+    if (hook) {
+      if (auto injected = hook(dir); injected) {
+        return std::unexpected(std::move(*injected));
+      }
+    }
+  }
+  int dfd = -1;
+  do {
+    dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  } while (dfd < 0 && errno == EINTR);
+  if (dfd < 0) {
+    const int err = errno;
+    return std::unexpected(
+        std::format("cannot open directory '{}' for fsync: {}", dir.string(), std::strerror(err)));
+  }
+  while (::fsync(dfd) != 0) {
+    if (errno == EINTR) continue;
+    const int err = errno;
+    (void)::close(dfd);
+    return std::unexpected(
+        std::format("fsync failed on directory '{}': {}", dir.string(), std::strerror(err)));
+  }
+  if (::close(dfd) != 0) {
+    const int err = errno;
+    return std::unexpected(
+        std::format("close failed on directory '{}': {}", dir.string(), std::strerror(err)));
+  }
+  return {};
+}
+
 std::expected<void, std::string> AtomicWriteFile(const std::filesystem::path& path,
                                                  std::string_view content) {
+  const std::filesystem::path parent_dir =
+      path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
   std::error_code ec;
-  std::filesystem::create_directories(path.parent_path(), ec);
+  std::filesystem::create_directories(parent_dir, ec);
   if (ec) {
-    return std::unexpected(std::format("cannot create directory '{}': {}",
-                                       path.parent_path().string(), ec.message()));
+    return std::unexpected(
+        std::format("cannot create directory '{}': {}", parent_dir.string(), ec.message()));
   }
   const std::filesystem::path tmp =
-      path.parent_path() / (path.filename().string() + ".tmp." + RandomHex12());
+      parent_dir / (path.filename().string() + ".tmp." + RandomHex12());
   const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0) {
     return std::unexpected(
@@ -135,42 +178,37 @@ std::expected<void, std::string> AtomicWriteFile(const std::filesystem::path& pa
     if (n < 0) {
       if (errno == EINTR) continue;
       const int err = errno;
-      ::close(fd);
+      (void)::close(fd);
       std::filesystem::remove(tmp, ec);
       return std::unexpected(
           std::format("write failed on '{}': {}", tmp.string(), std::strerror(err)));
     }
     off += static_cast<std::size_t>(n);
   }
-  if (::fsync(fd) != 0) {
+  while (::fsync(fd) != 0) {
+    if (errno == EINTR) continue;
     const int err = errno;
-    ::close(fd);
+    (void)::close(fd);
     std::filesystem::remove(tmp, ec);
     return std::unexpected(
         std::format("fsync failed on '{}': {}", tmp.string(), std::strerror(err)));
   }
-  ::close(fd);
+  if (::close(fd) != 0) {
+    const int err = errno;
+    std::filesystem::remove(tmp, ec);
+    return std::unexpected(
+        std::format("close failed on '{}': {}", tmp.string(), std::strerror(err)));
+  }
   if (::rename(tmp.c_str(), path.c_str()) != 0) {
     const int err = errno;
     std::filesystem::remove(tmp, ec);
     return std::unexpected(std::format("rename '{}' -> '{}' failed: {}", tmp.string(),
                                        path.string(), std::strerror(err)));
   }
-  // Best-effort directory fsync for crash durability.
-  const int dfd = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (dfd >= 0) {
-    (void)::fsync(dfd);
-    ::close(dfd);
+  if (auto synced = SyncDirectory(parent_dir); !synced) {
+    return std::unexpected(synced.error());
   }
   return {};
-}
-
-void SyncDirectory(const std::filesystem::path& dir) {
-  const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (dfd >= 0) {
-    (void)::fsync(dfd);
-    ::close(dfd);
-  }
 }
 
 constexpr std::string_view kRemovalGenerationsFilename = "removal_generations.json";
@@ -395,6 +433,16 @@ void RecordParentArchiveImportEvent(const std::filesystem::path& source_target,
 }
 
 }  // namespace
+
+namespace detail {
+
+void SetDirSyncHookForTesting(DirSyncHook hook) {
+  std::lock_guard<std::mutex> lock(g_dir_sync_hook_mu);
+  g_dir_sync_hook = std::move(hook);
+  g_dir_sync_hook_active.store(static_cast<bool>(g_dir_sync_hook), std::memory_order_release);
+}
+
+}  // namespace detail
 
 std::string_view ToString(JobStatus status) {
   switch (status) {
@@ -627,8 +675,8 @@ std::expected<void, std::string> ArtifactLeaseTracker::AttachRemovalGenerationFi
                                         next_generation_);
 }
 
-std::expected<std::uint64_t, std::string> ArtifactLeaseTracker::RecordRemovalDurable(
-    std::string_view artifact_id) {
+std::expected<ArtifactLeaseTracker::RemovalRollback, std::string>
+ArtifactLeaseTracker::RecordRemovalDurable(std::string_view artifact_id) {
   std::lock_guard<std::mutex> lock(mu_);
   const std::string key(artifact_id);
   const std::uint64_t prev_next_generation = next_generation_;
@@ -651,12 +699,46 @@ std::expected<std::uint64_t, std::string> ArtifactLeaseTracker::RecordRemovalDur
       return std::unexpected(saved.error());
     }
   }
-  return gen;
+  return RemovalRollback{
+      .artifact_id = key,
+      .recorded_generation = gen,
+      .prev_next_generation = prev_next_generation,
+      .had_prev = had_prev,
+      .prev_gen = prev_gen,
+  };
+}
+
+std::expected<void, std::string> ArtifactLeaseTracker::RollbackRemovalDurable(
+    const RemovalRollback& rollback) {
+  std::lock_guard<std::mutex> lock(mu_);
+  const auto it = removal_generation_.find(rollback.artifact_id);
+  if (it == removal_generation_.end() || it->second != rollback.recorded_generation) {
+    return {};
+  }
+  const std::uint64_t saved_next_generation = next_generation_;
+  if (rollback.had_prev) {
+    it->second = rollback.prev_gen;
+  } else {
+    removal_generation_.erase(it);
+  }
+  if (next_generation_ == rollback.recorded_generation + 1) {
+    next_generation_ = rollback.prev_next_generation;
+  }
+  if (!removal_generation_file_.empty()) {
+    if (auto saved = AtomicWriteFile(removal_generation_file_,
+                                     SerializeRemovalGenerations(removal_generation_));
+        !saved) {
+      removal_generation_[rollback.artifact_id] = rollback.recorded_generation;
+      next_generation_ = saved_next_generation;
+      return std::unexpected(saved.error());
+    }
+  }
+  return {};
 }
 
 std::uint64_t ArtifactLeaseTracker::RecordRemoval(std::string_view artifact_id) {
   if (auto recorded = RecordRemovalDurable(artifact_id); recorded) {
-    return *recorded;
+    return recorded->recorded_generation;
   }
   return RemovalGeneration(artifact_id);
 }
@@ -896,7 +978,11 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
       retired_any = true;
     }
     if (retired_any) {
-      SyncDirectory(staging);
+      if (auto synced = SyncDirectory(staging); !synced) {
+        return std::unexpected(
+            std::format("failed to sync staging dir after retiring backups for '{}': {}",
+                        artifact_id, synced.error()));
+      }
     }
   }
   // 5. Linearization point: record and durably persist the removal generation
@@ -905,24 +991,38 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
   //    imports cannot undo this DELETE (even across restarts).
   //    - If persisting fails, `target` is untouched (zero rollback needed and
   //      zero stranded files in `.staging`).
-  //    - If persisting succeeds and moving `target` fails or crashes before
-  //      rename, `target` stays intact at `store/<id>` and DELETE can be
-  //      retried cleanly.
-  //    - Once `target` is moved to `.staging/removed-*`, the removal is already
-  //      durably committed, so sweeping `removed-*` on crash recovery is always
-  //      safe.
-  if (auto recorded = leases.RecordRemovalDurable(artifact_id); !recorded) {
+  //    - If moving `target` into `.staging/removed-*` fails, `target` is still
+  //      installed at `store/<id>`, so roll back the removal generation (both
+  //      in memory and on disk) so earlier-queued replacements are not falsely
+  //      invalidated.
+  //    - Once `target` is moved to `.staging/removed-*`, the removal is
+  //      committed (never roll back the removal generation); both directories
+  //      must fsync cleanly before deleting `tomb` and returning success.
+  auto recorded = leases.RecordRemovalDurable(artifact_id);
+  if (!recorded) {
     return std::unexpected(std::format("failed to persist removal generation for artifact '{}': {}",
                                        artifact_id, recorded.error()));
   }
   const std::filesystem::path tomb =
       staging / ("removed-" + std::string(artifact_id) + "-" + RandomHex12());
   if (auto moved = platform::RenameNoReplace(target, tomb); !moved) {
-    return std::unexpected(std::format("cannot move artifact '{}' to staging: {}", artifact_id,
-                                       moved.error().message()));
+    std::string err = std::format("cannot move artifact '{}' to staging: {}", artifact_id,
+                                  moved.error().message());
+    if (auto rolled_back = leases.RollbackRemovalDurable(*recorded); !rolled_back) {
+      err += std::format(" (and failed to roll back removal generation: {})",
+                         rolled_back.error());
+    }
+    return std::unexpected(std::move(err));
   }
-  SyncDirectory(installed_store);
-  SyncDirectory(staging);
+  if (auto synced = SyncDirectory(installed_store); !synced) {
+    return std::unexpected(
+        std::format("artifact '{}' moved to staging, installed store sync failed: {}", artifact_id,
+                    synced.error()));
+  }
+  if (auto synced = SyncDirectory(staging); !synced) {
+    return std::unexpected(std::format("artifact '{}' moved to staging, staging sync failed: {}",
+                                       artifact_id, synced.error()));
+  }
   std::filesystem::remove_all(tomb, ec);
   if (ec) {
     return std::unexpected(

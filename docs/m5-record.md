@@ -221,7 +221,7 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     `ScheduleNextLocked` (`cpu`: `60/60`; `spark` `m5-r17-merge-check`: `60/60`,
     `llmp-runtime` curl-free, `rc=0`).
 - **Post-closeout external correctness review round 8 (all 3 findings fixed & verified):**
-  - M5-R18 (#1, #2 & #3): Reconciled interrupted `replace-backup-*` entries via
+  - `07e9d62f` (M5-R18, #1, #2 & #3): Reconciled interrupted `replace-backup-*` entries via
     `management::ReconcileStoreBeforeStartup(roles.installed)` in `RunService`
     before `server.Start(false)`, propagated restore/stat/symlink errors from
     `RecoverInterruptedReplacements` out of `StoreLock::Acquire` (refusing
@@ -229,6 +229,15 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     `RecordRemovalDurable` under `RemovalGuard` + `StoreLock` before moving
     `target` to `.staging/removed-*` (`cpu`: `64/64`; `spark` `m5-r18-merge-check`:
     `64/64`, `llmp-runtime` curl-free, `rc=0`).
+- **Post-closeout external correctness review round 9 (both findings fixed & verified):**
+  - M5-R19 (#1 & #2): Checked directory `open`/`fsync`/`close` errors in
+    `SyncDirectory`, `AtomicWriteFile`, and `RemoveArtifactQuiesced` (failing
+    closed on state-dir, installed-store, and `.staging` sync failures while
+    preserving `.staging/removed-*` tombstones), and added
+    `ArtifactLeaseTracker::RollbackRemovalDurable` to roll back `removal_generation_`
+    in memory and on disk if `RenameNoReplace(target, tomb)` fails so queued
+    replacements are not invalidated (`cpu`: `6/6` + `36/36` + `19/19`; `spark`
+    `m5-r19-merge-check`: `66/66`, `llmp-runtime` curl-free, `rc=0`).
 
 ---
 

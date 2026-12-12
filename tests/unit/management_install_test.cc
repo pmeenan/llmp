@@ -3633,4 +3633,250 @@ TEST(QuiescenceRemovalTest, BrokenSymlinkAtDestinationBlocksRecoveryAndPreserves
   EXPECT_FALSE(fs::exists(backup_dir));
 }
 
+TEST(QuiescenceRemovalTest, FailedDeleteMoveRollsBackRemovalGenerationForQueuedReplacement) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "chmod 0555 does not block rename when running as root";
+  }
+  TempDir tmp("failed-move-rollback-r19");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path jobs_dir = state_dir / "jobs";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path staging = installed_dir / ".staging";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(jobs_dir);
+  fs::create_directories(staging);
+  fs::create_directories(ckpt_dir / "src");
+
+  const std::string art_id(64, 'a');
+  const std::string manifest_body =
+      std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", art_id);
+  WriteFile(installed_dir / art_id / "manifest.json", manifest_body);
+
+  llmp::management::ArtifactLeaseTracker leases1;
+  const fs::path gen_file = jobs_dir / "removal_generations.json";
+  ASSERT_TRUE(leases1.AttachRemovalGenerationFile(gen_file).has_value());
+
+  // Queue a replacement job at generation N before the failed DELETE.
+  const std::uint64_t queued_gen = leases1.NextGeneration();
+  llmp::management::JobRecord queued_job;
+  queued_job.id = "job-r19queued01";
+  queued_job.kind = "import";
+  queued_job.status = llmp::management::JobStatus::kQueued;
+  queued_job.target = (ckpt_dir / "src").string();
+  queued_job.conflict_key = "replace-r19";
+  queued_job.submit_generation = queued_gen;
+  queued_job.install_generation = queued_gen;
+  queued_job.lock_file = (jobs_dir / "job-r19queued01.lock").string();
+  WriteFile(jobs_dir / (queued_job.id + ".json"), llmp::management::SerializeJobRecord(queued_job));
+
+  struct ChmodGuard {
+    fs::path path;
+    ~ChmodGuard() { ::chmod(path.c_str(), 0755); }
+  } guard{installed_dir};
+
+  // Temporarily make `installed_dir` read-only while keeping `jobs_dir` and
+  // `.staging` writable so `RecordRemovalDurable` succeeds but
+  // `RenameNoReplace(target, tomb)` fails with EACCES.
+  ASSERT_EQ(::chmod(installed_dir.c_str(), 0555), 0);
+
+  auto failed_rm = llmp::management::RemoveArtifactQuiesced(installed_dir, art_id, leases1,
+                                                            std::chrono::milliseconds(50));
+  ASSERT_FALSE(failed_rm.has_value());
+  EXPECT_NE(failed_rm.error().find("cannot move artifact"), std::string::npos) << failed_rm.error();
+  EXPECT_TRUE(fs::is_directory(installed_dir / art_id));
+  EXPECT_EQ(leases1.RemovalGeneration(art_id), 0U);
+
+  ASSERT_EQ(::chmod(installed_dir.c_str(), 0755), 0);
+
+  // Recover into a fresh ArtifactLeaseTracker + JobManager: the queued
+  // replacement at gen N must NOT be rejected as stale across restarts.
+  llmp::management::ArtifactLeaseTracker leases2;
+  llmp::management::JobManager mgr2(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true,
+       .leases = &leases2},
+      [&](llmp::management::JobExecutionContext& ctx)
+          -> std::expected<llmp::management::JobExecutionResult, std::string> {
+        if (auto g = ctx.request_publish_grant(art_id, {}); !g) {
+          return std::unexpected(g.error());
+        }
+        return llmp::management::JobExecutionResult{.result_artifact_id = art_id};
+      });
+  auto recovered2 = mgr2.RecoverOnStartup();
+  ASSERT_TRUE(recovered2.has_value()) << recovered2.error();
+  mgr2.WaitAll();
+
+  EXPECT_EQ(leases2.RemovalGeneration(art_id), 0U);
+  auto done_job = mgr2.GetJob(queued_job.id);
+  ASSERT_TRUE(done_job.has_value());
+  EXPECT_EQ(done_job->status, llmp::management::JobStatus::kSucceeded) << done_job->error;
+
+  // Verify that a subsequent SUCCESSFUL DELETE DOES block an earlier-queued job
+  // across restart.
+  const std::uint64_t stale_gen = leases2.NextGeneration();
+  llmp::management::JobRecord stale_job;
+  stale_job.id = "job-r19stale02";
+  stale_job.kind = "import";
+  stale_job.status = llmp::management::JobStatus::kQueued;
+  stale_job.target = (ckpt_dir / "src").string();
+  stale_job.conflict_key = "replace-r19-stale";
+  stale_job.submit_generation = stale_gen;
+  stale_job.install_generation = stale_gen;
+  stale_job.lock_file = (jobs_dir / "job-r19stale02.lock").string();
+  WriteFile(jobs_dir / (stale_job.id + ".json"), llmp::management::SerializeJobRecord(stale_job));
+
+  auto ok_rm = llmp::management::RemoveArtifactQuiesced(installed_dir, art_id, leases2,
+                                                        std::chrono::milliseconds(50));
+  ASSERT_TRUE(ok_rm.has_value()) << ok_rm.error();
+  EXPECT_FALSE(fs::exists(installed_dir / art_id));
+  EXPECT_GT(leases2.RemovalGeneration(art_id), stale_gen);
+
+  llmp::management::ArtifactLeaseTracker leases3;
+  llmp::management::JobManager mgr3(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true,
+       .leases = &leases3},
+      [&](llmp::management::JobExecutionContext& ctx)
+          -> std::expected<llmp::management::JobExecutionResult, std::string> {
+        if (auto g = ctx.request_publish_grant(art_id, {}); !g) {
+          return std::unexpected(g.error());
+        }
+        return llmp::management::JobExecutionResult{.result_artifact_id = art_id};
+      });
+  auto recovered3 = mgr3.RecoverOnStartup();
+  ASSERT_TRUE(recovered3.has_value()) << recovered3.error();
+  mgr3.WaitAll();
+
+  auto stale_done = mgr3.GetJob(stale_job.id);
+  ASSERT_TRUE(stale_done.has_value());
+  EXPECT_EQ(stale_done->status, llmp::management::JobStatus::kFailed);
+  EXPECT_NE(stale_done->error.find("was removed after job"), std::string::npos)
+      << stale_done->error;
+}
+
+TEST(QuiescenceRemovalTest, DirectorySyncFailuresFailClosedAndPreserveTombstone) {
+  TempDir tmp("dir-sync-failures-r19");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path jobs_dir = state_dir / "jobs";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path staging = installed_dir / ".staging";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(jobs_dir);
+  fs::create_directories(staging);
+  fs::create_directories(ckpt_dir);
+
+  auto count_tombstones = [&](std::string_view art_id) -> std::size_t {
+    std::size_t count = 0;
+    const std::string prefix = "removed-" + std::string(art_id) + "-";
+    if (!fs::is_directory(staging)) return 0;
+    for (const auto& entry : fs::directory_iterator(staging)) {
+      if (entry.path().filename().string().starts_with(prefix)) ++count;
+    }
+    return count;
+  };
+
+  llmp::management::ArtifactLeaseTracker leases;
+  const fs::path gen_file = jobs_dir / "removal_generations.json";
+  ASSERT_TRUE(leases.AttachRemovalGenerationFile(gen_file).has_value());
+
+  // 1. State-directory (`jobs_dir`) sync failure during RecordRemovalDurable:
+  //    returns error, rolls back in-memory generation, leaves target untouched,
+  //    and leaves zero tombstones.
+  const std::string art_state(64, '1');
+  WriteFile(installed_dir / art_state / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", art_state));
+  {
+    llmp::management::detail::ScopedDirSyncHookForTesting hook(
+        [&](const fs::path& dir) -> std::optional<std::string> {
+          if (dir == jobs_dir) return std::string("injected EIO on state dir");
+          return std::nullopt;
+        });
+    auto res = llmp::management::RemoveArtifactQuiesced(installed_dir, art_state, leases,
+                                                        std::chrono::milliseconds(50));
+    ASSERT_FALSE(res.has_value());
+    EXPECT_NE(res.error().find("injected EIO on state dir"), std::string::npos) << res.error();
+    EXPECT_TRUE(fs::is_directory(installed_dir / art_state));
+    EXPECT_EQ(leases.RemovalGeneration(art_state), 0U);
+    EXPECT_EQ(count_tombstones(art_state), 0U);
+  }
+
+  // 2. Installed-store sync failure after RenameNoReplace(target, tomb):
+  //    HTTP DELETE returns 409 (not 200), tombstone is preserved in `.staging`,
+  //    and removal generation is NOT rolled back.
+  llmp::management::JobManager jobs({.state_dir = state_dir,
+                                     .installed_dir = installed_dir,
+                                     .checkpoints_dir = ckpt_dir,
+                                     .long_term_dir = std::nullopt,
+                                     .jobs_cgroup_root = std::nullopt,
+                                     .enforce_source_confinement = true,
+                                     .leases = &leases});
+  llmp::management::ManagementServer server(
+      {.bind_address = "127.0.0.1",
+       .port = 0,
+       .endpoints = {},
+       .installed_dir = installed_dir,
+       .bearer_token = std::nullopt,
+       .allowed_hosts = {},
+       .quiescence_timeout = std::chrono::seconds(1),
+       .health_provider = {}},
+      jobs, leases);
+  ASSERT_TRUE(server.Start().has_value());
+  const std::uint16_t port = server.port();
+
+  const std::string art_store(64, '2');
+  WriteFile(installed_dir / art_store / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", art_store));
+  {
+    llmp::management::detail::ScopedDirSyncHookForTesting hook(
+        [&](const fs::path& dir) -> std::optional<std::string> {
+          if (dir == installed_dir) return std::string("injected EIO on installed store");
+          return std::nullopt;
+        });
+    const std::string resp = RawHttpExchange(
+        port,
+        std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                    "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                    art_store, port));
+    EXPECT_EQ(ParseStatusCode(resp), 409) << resp;
+    EXPECT_NE(resp.find("injected EIO on installed store"), std::string::npos) << resp;
+    EXPECT_FALSE(fs::exists(installed_dir / art_store));
+    EXPECT_EQ(count_tombstones(art_store), 1U);
+    EXPECT_GT(leases.RemovalGeneration(art_store), 0U);
+  }
+
+  // 3. `.staging` sync failure after RenameNoReplace(target, tomb):
+  //    HTTP DELETE returns 409 (not 200), tombstone is preserved in `.staging`,
+  //    and removal generation is NOT rolled back.
+  const std::string art_staging(64, '3');
+  WriteFile(installed_dir / art_staging / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", art_staging));
+  {
+    llmp::management::detail::ScopedDirSyncHookForTesting hook(
+        [&](const fs::path& dir) -> std::optional<std::string> {
+          if (dir == staging) return std::string("injected EIO on staging dir");
+          return std::nullopt;
+        });
+    const std::string resp = RawHttpExchange(
+        port,
+        std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                    "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                    art_staging, port));
+    EXPECT_EQ(ParseStatusCode(resp), 409) << resp;
+    EXPECT_NE(resp.find("injected EIO on staging dir"), std::string::npos) << resp;
+    EXPECT_FALSE(fs::exists(installed_dir / art_staging));
+    EXPECT_EQ(count_tombstones(art_staging), 1U);
+    EXPECT_GT(leases.RemovalGeneration(art_staging), 0U);
+  }
+
+  server.Stop();
+}
+
 }  // namespace

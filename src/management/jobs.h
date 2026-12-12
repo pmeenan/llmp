@@ -117,14 +117,28 @@ class ArtifactLeaseTracker {
   std::expected<void, std::string> AttachRemovalGenerationFile(
       const std::filesystem::path& path);
 
+  struct RemovalRollback {
+    std::string artifact_id;
+    std::uint64_t recorded_generation = 0;
+    std::uint64_t prev_next_generation = 0;
+    bool had_prev = false;
+    std::uint64_t prev_gen = 0;
+  };
+
   // Records that `artifact_id` was removed at a fresh generation. Call while
   // holding the removal gate before `FinishRemoval` so subsequent grants from
   // earlier-submitted imports observe the removal generation.
   std::uint64_t RecordRemoval(std::string_view artifact_id);
 
   // Like `RecordRemoval`, but surfaces any persistence error when a removal
-  // generation file is attached.
-  std::expected<std::uint64_t, std::string> RecordRemovalDurable(std::string_view artifact_id);
+  // generation file is attached and returns a rollback token in case the
+  // subsequent store move fails before modifying the installed store.
+  std::expected<RemovalRollback, std::string> RecordRemovalDurable(std::string_view artifact_id);
+
+  // Rolls back an uncommitted `RecordRemovalDurable` call when the artifact
+  // directory was never moved out of the installed store, restoring both
+  // in-memory state and the persisted removal generation file.
+  std::expected<void, std::string> RollbackRemovalDurable(const RemovalRollback& rollback);
 
   // Returns the latest removal generation for `artifact_id`, or 0 if never removed.
   std::uint64_t RemovalGeneration(std::string_view artifact_id) const;
@@ -299,6 +313,26 @@ std::expected<std::vector<ArtifactLeaseTracker::Lease>, std::string>
 AcquireConfiguredArtifactLeases(std::span<const config::ModelEntry> models,
                                 ArtifactLeaseTracker& leases,
                                 const std::filesystem::path& installed_store = {});
+
+namespace detail {
+
+// Optional test-only fault-injection hook invoked by directory fsyncs in
+// `jobs.cc`. When set and returning a non-nullopt error message, the directory
+// sync fails with that error.
+using DirSyncHook = std::function<std::optional<std::string>(const std::filesystem::path&)>;
+void SetDirSyncHookForTesting(DirSyncHook hook);
+
+class ScopedDirSyncHookForTesting {
+ public:
+  explicit ScopedDirSyncHookForTesting(DirSyncHook hook) {
+    SetDirSyncHookForTesting(std::move(hook));
+  }
+  ~ScopedDirSyncHookForTesting() { SetDirSyncHookForTesting({}); }
+  ScopedDirSyncHookForTesting(const ScopedDirSyncHookForTesting&) = delete;
+  ScopedDirSyncHookForTesting& operator=(const ScopedDirSyncHookForTesting&) = delete;
+};
+
+}  // namespace detail
 
 }  // namespace llmp::management
 
