@@ -32,6 +32,9 @@ struct Confinement {
   std::span<const std::filesystem::path> read;
   // Trees the stage may also write, create in and remove from.
   std::span<const std::filesystem::path> write;
+  // Allow reopening already-pinned O_PATH descriptors via procfs (needed by
+  // ReopenRegularFileForRead inside confined verifiers/importers).
+  bool allow_fd_reopen = false;
 };
 
 // Confines the calling thread and what it starts: filesystem access

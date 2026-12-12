@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "platform/files.h"
+#include "platform/reaper_internal.h"
 
 namespace llmp::platform {
 namespace {
@@ -162,36 +163,44 @@ std::expected<StartedJob, std::string> StartJob(const fs::path& jobs_root, std::
     (void)::rmdir(cgroup.c_str());
     return std::unexpected("cannot start the job: " + Errno(error));
   }
-  const pid_t pid = ::fork();
-  if (pid == 0) {
-    // In the child, async-signal-safe calls only: the default signal
-    // mask and SIGPIPE (the runtime blocks its stop signals and ignores
-    // SIGPIPE, which exec would pass on), into the job's cgroup, keep the
-    // lock across exec, exec.
-    sigset_t none;
-    (void)::sigemptyset(&none);
-    // The forked child has one thread.
-    (void)::sigprocmask(SIG_SETMASK, &none, nullptr);  // NOLINT(concurrency-mt-unsafe)
-    (void)::signal(SIGPIPE, SIG_DFL);
-    char stage = 'e';
-    if (::write(procs, "0\n", 2) != 2) {
-      stage = 'c';
-    } else if (::fcntl(lock, F_SETFD, 0) != 0) {
-      stage = 'l';
+  pid_t pid = -1;
+  int fork_error = 0;
+  {
+    reaper_detail::ScopedClaimLock claim_lock;
+    pid = ::fork();
+    if (pid == 0) {
+      // In the child, async-signal-safe calls only: the default signal
+      // mask and SIGPIPE (the runtime blocks its stop signals and ignores
+      // SIGPIPE, which exec would pass on), into the job's cgroup, keep the
+      // lock across exec, exec. The child never touches claim_lock.
+      sigset_t none;
+      (void)::sigemptyset(&none);
+      // The forked child has one thread.
+      (void)::sigprocmask(SIG_SETMASK, &none, nullptr);  // NOLINT(concurrency-mt-unsafe)
+      (void)::signal(SIGPIPE, SIG_DFL);
+      char stage = 'e';
+      if (::write(procs, "0\n", 2) != 2) {
+        stage = 'c';
+      } else if (::fcntl(lock, F_SETFD, 0) != 0) {
+        stage = 'l';
+      }
+      if (stage == 'e') {
+        ::execve(args_c.front(), args_c.data(), env_c.data());
+      }
+      const int child_error = errno;
+      const std::array<char, 1 + sizeof child_error> message = [&] {
+        std::array<char, 1 + sizeof child_error> m{stage};
+        std::memcpy(m.data() + 1, &child_error, sizeof child_error);
+        return m;
+      }();
+      (void)::write(report[1], message.data(), message.size());
+      ::_exit(127);
     }
-    if (stage == 'e') {
-      ::execve(args_c.front(), args_c.data(), env_c.data());
+    fork_error = errno;
+    if (pid > 0) {
+      claim_lock.Claim(pid);
     }
-    const int child_error = errno;
-    const std::array<char, 1 + sizeof child_error> message = [&] {
-      std::array<char, 1 + sizeof child_error> m{stage};
-      std::memcpy(m.data() + 1, &child_error, sizeof child_error);
-      return m;
-    }();
-    (void)::write(report[1], message.data(), message.size());
-    ::_exit(127);
   }
-  const int fork_error = errno;
   (void)::close(report[1]);
   (void)::close(procs);
   (void)::close(lock);  // the job holds it now
@@ -212,7 +221,9 @@ std::expected<StartedJob, std::string> StartJob(const fs::path& jobs_root, std::
     // that may not be in its cgroup.
     (void)::kill(pid, SIGKILL);
     int status = 0;
-    (void)::waitpid(pid, &status, 0);
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    reaper_detail::ReleaseClaim(pid);
+    (void)ReapExited();
     (void)::rmdir(cgroup.c_str());
     return std::unexpected("cannot learn whether the job started: " + Errno(read_error));
   }
@@ -220,7 +231,9 @@ std::expected<StartedJob, std::string> StartJob(const fs::path& jobs_root, std::
     int child_error = 0;
     std::memcpy(&child_error, message.data() + 1, sizeof child_error);
     int status = 0;
-    (void)::waitpid(pid, &status, 0);
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    reaper_detail::ReleaseClaim(pid);
+    (void)ReapExited();
     (void)::rmdir(cgroup.c_str());
     const char* what = "run";
     if (message[0] == 'c') {
@@ -231,6 +244,9 @@ std::expected<StartedJob, std::string> StartJob(const fs::path& jobs_root, std::
     return std::unexpected(
         std::format("the job could not {} {}: {}", what, args.front(), Errno(child_error)));
   }
+  // The child has exec'd inside its cgroup: transfer reaping to ReapExited().
+  reaper_detail::ReleaseClaim(pid);
+  (void)ReapExited();
   return StartedJob{.pid = pid, .cgroup = cgroup};
 }
 

@@ -8,6 +8,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -190,6 +191,22 @@ std::expected<void, std::error_code> RenameExchange(const std::filesystem::path&
     return std::unexpected(LastError());
   }
   return {};
+}
+
+std::expected<std::uint64_t, std::error_code> FilesystemFreeBytes(
+    const std::filesystem::path& path) {
+  struct statvfs st{};
+  if (::statvfs(path.c_str(), &st) != 0) {
+    return std::unexpected(LastError());
+  }
+  const std::uint64_t unit = st.f_frsize != 0 ? static_cast<std::uint64_t>(st.f_frsize)
+                                              : static_cast<std::uint64_t>(st.f_bsize);
+  const std::uint64_t avail = static_cast<std::uint64_t>(st.f_bavail);
+  std::uint64_t bytes = 0;
+  if (__builtin_mul_overflow(avail, unit, &bytes)) {
+    return std::numeric_limits<std::uint64_t>::max();
+  }
+  return bytes;
 }
 
 }  // namespace llmp::platform

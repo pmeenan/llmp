@@ -311,6 +311,8 @@ class Artifact {
 
  private:
   friend class Opener;
+  friend std::expected<struct VerifyReport, Error> VerifyArtifactDeep(
+      const std::filesystem::path& root, const struct VerifyOptions& options);
   Artifact() = default;
 
   FileDescriptor root_;

@@ -68,6 +68,29 @@ struct OpenFile {
 };
 // NOLINTEND(readability-redundant-member-init)
 
+// Policy for symbolic and hard links when opening checkpoint inputs (D-063):
+// - kFollowRegular: follows symlinks to regular files (e.g., Hugging Face
+//   cache snapshots linking into blobs/);
+// - kStrictNoLinks: rejects symlinks (O_NOFOLLOW / lstat) and hard-linked
+//   files (st_nlink > 1), used by confined import jobs and strict store
+//   imports.
+enum class LinkPolicy : std::uint8_t { kFollowRegular, kStrictNoLinks };
+
+// Returns the calling thread's active link policy (defaults to kFollowRegular).
+LinkPolicy CurrentLinkPolicy();
+
+// RAII scope that sets the calling thread's checkpoint link policy.
+class ScopedLinkPolicy {
+ public:
+  explicit ScopedLinkPolicy(LinkPolicy policy);
+  ScopedLinkPolicy(const ScopedLinkPolicy&) = delete;
+  ScopedLinkPolicy& operator=(const ScopedLinkPolicy&) = delete;
+  ~ScopedLinkPolicy();
+
+ private:
+  LinkPolicy previous_;
+};
+
 // The file at `path` (kFileType when it does not exist or is not a regular
 // file). `file` is its index in the checkpoint's order, for errors.
 std::expected<OpenFile, Error> OpenCheckpointFile(const std::filesystem::path& path,

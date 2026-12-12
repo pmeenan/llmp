@@ -79,9 +79,10 @@ std::expected<bool, std::string> JobEnded(const std::filesystem::path& cgroup,
                                           const std::filesystem::path& lock_file);
 
 // Reaps every child that has exited (waitpid, WNOHANG); returns how many,
-// except a child a RunCapturing call in progress owns (platform/process.h),
-// which its own caller reaps. One reaper only: before jobs start from a thread other than the one that
-// reaps, StartJob's own waits must go through it (or through pidfds).
+// except children currently claimed by an in-progress RunCapturing or StartJob
+// call, which release their claim once their own wait completes or exec
+// succeeds. Safe to call concurrently with StartJob and RunCapturing from any
+// thread (D-074).
 int ReapExited();
 
 }  // namespace llmp::platform

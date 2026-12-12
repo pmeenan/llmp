@@ -37,6 +37,10 @@ std::string_view RuleName(Rule rule) {
       return "file-size";
     case Rule::kHash:
       return "hash";
+    case Rule::kChunkHash:
+      return "chunk-hash";
+    case Rule::kPad:
+      return "pad";
     case Rule::kBounds:
       return "bounds";
     case Rule::kAlignment:

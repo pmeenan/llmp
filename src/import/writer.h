@@ -16,6 +16,7 @@
 #include "artifact/composition.h"
 #include "import/indexed_parts.h"
 #include "import/normalize.h"
+#include "import/space_check.h"
 #include "platform/lock_file.h"
 
 namespace llmp::import {
@@ -71,6 +72,9 @@ struct CompositionWriteOptions {
   std::optional<spec::ModelSpec> spec{};
   // As WriteOptions::variant.
   std::string variant{};
+  // Pre-write statvfs free-space check (D-054).
+  bool check_free_space = true;
+  std::uint64_t space_reserve_bytes = kDefaultSpaceReserveBytes;
 };
 struct WriteOptions {
   std::filesystem::path store{};
@@ -88,6 +92,9 @@ struct WriteOptions {
   // manifest's importer.variant and part of the identity, so a tagged
   // import coexists with the untagged one of the same model and quant.
   std::string variant{};
+  // Pre-write statvfs free-space check (D-054).
+  bool check_free_space = true;
+  std::uint64_t space_reserve_bytes = kDefaultSpaceReserveBytes;
 };
 struct WriteResult {
   // The stable ID (artifact/identity.h) and the content digest (hex).

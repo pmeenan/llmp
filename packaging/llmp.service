@@ -90,6 +90,9 @@ LockPersonality=yes
 RemoveIPC=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SystemCallArchitectures=native
+# Allow the standard service syscall set plus Landlock/seccomp (@sandbox) for
+# confined helper/verifier jobs and io_uring for direct shard I/O (D-074).
+SystemCallFilter=@system-service @sandbox io_uring_setup io_uring_enter io_uring_register
 # Only the GPU and RDMA device nodes, besides the standard pseudo-devices.
 DevicePolicy=closed
 # char-nvidia is major 195: /dev/nvidia0 and /dev/nvidiactl.

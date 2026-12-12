@@ -2560,6 +2560,27 @@ add_executable(runtime_tuning_store_test runtime_tuning_store_test.cc)
 target_link_libraries(runtime_tuning_store_test PRIVATE llmp_runtime)
 llmp_gtest(runtime_tuning_store_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+# M5-03: deep artifact verification, standalone llmp-verify, importer hardening,
+# and multi-threaded unified job reaper.
+add_executable(artifact_verify_test artifact_verify_test.cc)
+target_link_libraries(artifact_verify_test PRIVATE llmp_artifact llmp_cli llmp_platform
+                                                   llmp_test_artifact_writer)
+set(artifact_verify_env "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+    "LLMP_VERIFY_PROGRAM=$<TARGET_FILE:llmp-verify>")
+string(REPLACE ";" "\\;" artifact_verify_env "${artifact_verify_env}")
+llmp_gtest(artifact_verify_test TEST_PREFIX unit. PROPERTIES LABELS unit
+           ENVIRONMENT "${artifact_verify_env}")
+
+add_executable(import_hardening_test import_hardening_test.cc)
+target_link_libraries(import_hardening_test PRIVATE llmp_import llmp_artifact llmp_base llmp_format
+                                                    llmp_spec llmp_test_artifact_writer)
+llmp_gtest(import_hardening_test TEST_PREFIX unit. PROPERTIES LABELS unit
+           ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+
+add_executable(platform_reaper_test platform_reaper_test.cc)
+target_link_libraries(platform_reaper_test PRIVATE llmp_platform)
+llmp_gtest(platform_reaper_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 if(LLMP_CUDA)
   add_executable(kernel_autotune_gpu_test kernel_autotune_gpu_test.cc)
   target_include_directories(kernel_autotune_gpu_test SYSTEM PRIVATE

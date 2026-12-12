@@ -151,6 +151,11 @@ std::expected<void, std::string> ConfineSelf(const Confinement& confinement) {
       return added;
     }
   }
+  if (confinement.allow_fd_reopen) {
+    if (auto added = AddTree(ruleset.get(), "/proc/self/fd", kReadAccess); !added) {
+      return added;
+    }
+  }
   const std::uint64_t write_access =
       handled & ~(LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_BLOCK | kAccessIoctlDev);
   for (const std::filesystem::path& tree : confinement.write) {

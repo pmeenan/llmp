@@ -107,6 +107,12 @@ std::expected<Checkpoint, Error> ReadCheckpoint(const std::filesystem::path& pat
   return Read(path, true);
 }
 
+std::expected<Checkpoint, Error> ReadCheckpoint(const std::filesystem::path& path,
+                                                LinkPolicy link_policy) {
+  const ScopedLinkPolicy scope(link_policy);
+  return Read(path, true);
+}
+
 std::expected<Checkpoint, Error> ReadComponentCheckpoint(const std::filesystem::path& path) {
   return Read(path, false);
 }

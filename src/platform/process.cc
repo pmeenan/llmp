@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "platform/job.h"
+#include "platform/reaper_internal.h"
 
 extern char**
     environ;  // NOLINT(readability-redundant-declaration): glibc declares it only under _GNU_SOURCE
@@ -48,6 +49,20 @@ bool SetNonBlocking(int fd) {
 }
 
 }  // namespace
+
+namespace reaper_detail {
+
+ScopedClaimLock::ScopedClaimLock() : lock_(g_claims_mutex) {}
+ScopedClaimLock::~ScopedClaimLock() = default;
+
+void ScopedClaimLock::Claim(pid_t pid) { g_claims.insert(pid); }
+
+void ReleaseClaim(pid_t pid) {
+  const std::scoped_lock lock(g_claims_mutex);
+  g_claims.erase(pid);
+}
+
+}  // namespace reaper_detail
 
 int ReapExited() {
   int reaped = 0;

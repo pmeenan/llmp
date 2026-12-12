@@ -32,6 +32,8 @@ enum class Rule : std::uint8_t {
   kPath,                // a listed path does not fit its role
   kFileSize,            // a size differs from the manifest, or a cap
   kHash,                // a digest differs
+  kChunkHash,           // a chunk payload digest differs
+  kPad,                 // a non-zero padding byte in a shard
   kBounds,              // tiling, chunk numbering, ranges, caps
   kAlignment,           // a resource off its 256-byte alignment
   kOverlap,             // readable ranges overlap

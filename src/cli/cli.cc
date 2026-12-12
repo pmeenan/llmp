@@ -17,6 +17,7 @@
 #include "cli/import.h"
 #include "cli/mcp_media.h"
 #include "cli/store.h"
+#include "cli/verify.h"
 
 namespace llmp::cli {
 namespace {
@@ -26,6 +27,7 @@ constexpr std::string_view kUsage =
     "       llmp import SOURCE --store DIRECTORY [--metadata-mib N]\n"
     "       llmp mcp-media [--endpoint URL] [--api-key KEY] [--timeout SECONDS]\n"
     "       llmp store reseal --store DIRECTORY --map FILE [--dry-run] [--events DIRECTORY]\n"
+    "       llmp verify [--confine] [--allow-hardlinks] ARTIFACT_OR_STORE\n"
     "       llmp --version\n"
     "       llmp --help\n";
 
@@ -33,6 +35,7 @@ constexpr std::string_view kHelp =
     "Usage: llmp doctor [--config FILE]\n"
     "       llmp import SOURCE --store DIRECTORY [--metadata-mib N]\n"
     "       llmp mcp-media [--endpoint URL] [--api-key KEY] [--timeout SECONDS]\n"
+    "       llmp verify [--confine] [--allow-hardlinks] ARTIFACT_OR_STORE\n"
     "       llmp --version\n"
     "       llmp --help\n"
     "\n"
@@ -59,6 +62,9 @@ constexpr std::string_view kHelp =
     "    --map FILE         where the old -> new ID map is written (required)\n"
     "    --dry-run          plan and report only; the store is not written\n"
     "    --events DIRECTORY the archive catalog's events, for import times\n"
+    "  verify     deep-verify a prepared artifact or every artifact in a store\n"
+    "    --confine          confine the verifier read-only to the target tree\n"
+    "    --allow-hardlinks  permit hard-linked files inside the artifact\n"
     "  --version  print the version, commit, license profile, SDK and target\n"
     "  --help     print this help\n";
 
@@ -98,11 +104,12 @@ int Run(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
   }
   const std::string_view command = args.front();
   if (command != "import" && command != "doctor" && command != "mcp-media" && command != "store" &&
-      command != "--version" && command != "--help" && command != "-h") {
+      command != "verify" && command != "--version" && command != "--help" && command != "-h") {
     return UsageError(err, std::format("unknown command or option '{}'", command));
   }
   if (command == "import") return Import(args.subspan(1), out, err);
   if (command == "store") return Store(args.subspan(1), out, err);
+  if (command == "verify") return Verify(args.subspan(1), out, err);
   if (command == "mcp-media") return RunMcpMedia(args.subspan(1), stdin, out, err);
   DoctorOptions options;
   std::size_t used = 1;

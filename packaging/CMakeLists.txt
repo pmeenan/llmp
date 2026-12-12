@@ -14,6 +14,7 @@ set(CPACK_INSTALL_DEFAULT_DIRECTORY_PERMISSIONS ${directory_mode})
 
 install(TARGETS llmp RUNTIME DESTINATION bin)
 install(TARGETS llmp-runtime RUNTIME DESTINATION libexec/llmp)
+install(TARGETS llmp-verify RUNTIME DESTINATION libexec/llmp)
 if(TARGET llmp-pdf)
   # The pdf module's confined extractor (DocIn-2), beside the runtime that starts it.
   install(TARGETS llmp-pdf RUNTIME DESTINATION libexec/llmp)

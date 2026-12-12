@@ -27,6 +27,7 @@
 
 #include "import/checkpoint.h"
 #include "import/error.h"
+#include "import/files.h"
 
 namespace llmp::import {
 
@@ -45,6 +46,8 @@ std::span<const ContainerReader> Readers();
 // The checkpoint at `path`, read by the first reader that claims it
 // (kFileType when none does).
 std::expected<Checkpoint, Error> ReadCheckpoint(const std::filesystem::path& path);
+std::expected<Checkpoint, Error> ReadCheckpoint(const std::filesystem::path& path,
+                                                LinkPolicy link_policy);
 
 // The same, never as a pipeline: a pipeline's component.
 std::expected<Checkpoint, Error> ReadComponentCheckpoint(const std::filesystem::path& path);

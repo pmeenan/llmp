@@ -32,11 +32,21 @@ namespace {
 
 namespace fs = std::filesystem;
 
+thread_local LinkPolicy g_link_policy = LinkPolicy::kFollowRegular;
+
 std::unexpected<Error> Fail(Rule rule, std::string_view reason, std::uint64_t file) {
   return std::unexpected(Error{.rule = rule, .reason = reason, .file = file});
 }
 
 }  // namespace
+
+LinkPolicy CurrentLinkPolicy() { return g_link_policy; }
+
+ScopedLinkPolicy::ScopedLinkPolicy(LinkPolicy policy) : previous_(g_link_policy) {
+  g_link_policy = policy;
+}
+
+ScopedLinkPolicy::~ScopedLinkPolicy() { g_link_policy = previous_; }
 
 // Whether `path` lies strictly beneath `root`, both resolved.
 bool Beneath(const fs::path& path, const fs::path& root) {
@@ -115,9 +125,10 @@ std::expected<std::optional<OpenFile>, Error> OpenCheckpointFileIfPresent(const 
   if (error) {
     return Fail(Rule::kIo, "cannot make a checkpoint path absolute", file);
   }
+  const bool strict = CurrentLinkPolicy() == LinkPolicy::kStrictNoLinks;
   // Pin first: checking a pathname and then opening it could instead open a
   // device or FIFO swapped into its place. O_PATH lives in the platform seam.
-  auto pinned = platform::OpenPathReference(-1, absolute.c_str());
+  auto pinned = platform::OpenPathReference(-1, absolute.c_str(), !strict);
   if (!pinned) {
     const int open_error = pinned.error();
     if (open_error == ENOENT) {
@@ -134,6 +145,21 @@ std::expected<std::optional<OpenFile>, Error> OpenCheckpointFileIfPresent(const 
     return Fail(Rule::kFileType, "a checkpoint path that cannot be examined", file);
   }
   const artifact::FileDescriptor reference(*pinned);
+  if (strict) {
+    struct stat ref_status{};
+    if (::fstat(reference.get(), &ref_status) != 0) {
+      return Fail(Rule::kIo, "fstat failed on checkpoint reference", file);
+    }
+    if (S_ISLNK(ref_status.st_mode)) {
+      return Fail(Rule::kFileType, "a symbolic link in a strict checkpoint", file);
+    }
+    if (!S_ISREG(ref_status.st_mode)) {
+      return Fail(Rule::kFileType, "a checkpoint file is not a regular file", file);
+    }
+    if (ref_status.st_nlink > 1) {
+      return Fail(Rule::kFileType, "a hard-linked file in a strict checkpoint", file);
+    }
+  }
   auto opened = platform::ReopenRegularFileForRead(reference.get());
   if (!opened) {
     const int open_error = opened.error();
@@ -155,6 +181,9 @@ std::expected<std::optional<OpenFile>, Error> OpenCheckpointFileIfPresent(const 
   if (!S_ISREG(status.st_mode) || status.st_size < 0) {
     return Fail(Rule::kFileType, "a checkpoint file is not a regular file", file);
   }
+  if (strict && status.st_nlink > 1) {
+    return Fail(Rule::kFileType, "a hard-linked file in a strict checkpoint", file);
+  }
   f.bytes = static_cast<std::uint64_t>(status.st_size);
   f.device = static_cast<std::uint64_t>(status.st_dev);
   f.inode = static_cast<std::uint64_t>(status.st_ino);
@@ -162,6 +191,22 @@ std::expected<std::optional<OpenFile>, Error> OpenCheckpointFileIfPresent(const 
 }
 
 std::expected<fs::path, Error> CheckpointDirectory(const fs::path& path) {
+  if (CurrentLinkPolicy() == LinkPolicy::kStrictNoLinks) {
+    // Strip trailing slashes so lstat checks the directory entry itself rather
+    // than following a symlinked directory (POSIX lstat("link/") follows).
+    fs::path trimmed = path;
+    while (trimmed.has_relative_path() && !trimmed.has_filename()) {
+      trimmed = trimmed.parent_path();
+    }
+    struct stat st{};
+    if (::lstat(trimmed.c_str(), &st) != 0) {
+      return Fail(errno == ENOENT ? Rule::kFileType : Rule::kIo,
+                  "the checkpoint cannot be examined", kNoItem);
+    }
+    if (S_ISLNK(st.st_mode)) {
+      return Fail(Rule::kFileType, "a checkpoint directory must not be a symbolic link", kNoItem);
+    }
+  }
   std::error_code error;
   fs::path resolved = fs::canonical(path, error);
   if (error) {
@@ -179,6 +224,35 @@ bool ResolvesInside(const fs::path& root, const fs::path& path) {
   const fs::path tree = fs::canonical(root, error);
   if (error) {
     return false;
+  }
+  if (CurrentLinkPolicy() == LinkPolicy::kStrictNoLinks) {
+    // Reject any symlink component beneath `root` (including intermediate
+    // directories) and disallow the Hugging Face `blobs/` symlink escape.
+    const fs::path abs_root = fs::absolute(root, error).lexically_normal();
+    if (error) {
+      return false;
+    }
+    const fs::path abs_path = fs::absolute(path, error).lexically_normal();
+    if (error) {
+      return false;
+    }
+    fs::path rel;
+    if (Beneath(abs_path, tree)) {
+      rel = abs_path.lexically_relative(tree);
+    } else if (Beneath(abs_path, abs_root)) {
+      rel = abs_path.lexically_relative(abs_root);
+    } else {
+      return false;
+    }
+    fs::path cur = tree;
+    for (const fs::path& part : rel) {
+      cur /= part;
+      struct stat st{};
+      if (::lstat(cur.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) {
+        return false;
+      }
+    }
+    return true;
   }
   const fs::path at = fs::canonical(path, error);
   if (error) {

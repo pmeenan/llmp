@@ -298,9 +298,9 @@ std::expected<SamplingDefaultsCost, Error> SamplingDefaultsBound(const Checkpoin
   return cost;
 }
 
-std::expected<spec::SamplingDefaults, Error> ReadSamplingDefaults(Checkpoint& source,
-                                                                  SamplingDefaultsCost prepaid,
-                                                                  std::string_view nested_prefix) {
+std::expected<spec::SamplingDefaults, Error> ReadSamplingDefaults(
+    Checkpoint& source, SamplingDefaultsCost prepaid, std::string_view nested_prefix,
+    SamplingDefaultsOptions options) {
   const auto cost = SamplingDefaultsBound(source);
   if (!cost) return std::unexpected(cost.error());
   if (prepaid.metadata_bytes < cost->metadata_bytes || prepaid.work_units < cost->work_units)
@@ -370,7 +370,8 @@ std::expected<spec::SamplingDefaults, Error> ReadSamplingDefaults(Checkpoint& so
       sample = value->boolean();
     file.parsed = {file.bytes, base::Sha256().Update(*text).Finish()};
   }
-  if (!has_generation && !out.temperature && !out.top_p && !out.top_k && !out.min_p && !sample) {
+  if (options.allow_model_card_fallback && !has_generation && !out.temperature && !out.top_p &&
+      !out.top_k && !out.min_p && !sample) {
     for (std::size_t i = 0; i < source.files.size(); ++i) {
       auto& file = source.files[i];
       if (file.name != kModelCard) continue;

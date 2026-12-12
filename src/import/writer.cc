@@ -34,6 +34,7 @@
 #include "format/tensor_format.h"
 #include "import/indexed_parts.h"
 #include "import/route.h"
+#include "import/space_check.h"
 #include "import/stream.h"
 #include "platform/files.h"
 #include "platform/lock_file.h"
@@ -1309,6 +1310,16 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   std::error_code error;
   auto held = HeldLock(options.store, options.lock);
   if (!held) return std::unexpected(held.error());
+  if (options.check_free_space) {
+    std::uint64_t required_bytes = 0;
+    for (const auto& shard : layout->shards) {
+      required_bytes += shard.header.size() + shard.bytes;
+    }
+    if (auto space = CheckImportSpace(options.store, required_bytes, options.space_reserve_bytes);
+        !space) {
+      return std::unexpected(space.error());
+    }
+  }
   const fs::path staging = options.store / ".staging";
   std::array<std::byte, 32> random{};
   if (!platform::FillRandom(random)) return Bad("cannot generate a private staging name");
@@ -1859,6 +1870,14 @@ std::expected<WriteResult, Error> WriteComposition(const CompositionWriteOptions
   std::error_code error;
   auto held = HeldLock(options.store, options.lock);
   if (!held) return std::unexpected(held.error());
+  if (options.check_free_space) {
+    std::uint64_t required_bytes = 0;
+    for (const auto& file : options.files) required_bytes += file.bytes;
+    if (auto space = CheckImportSpace(options.store, required_bytes, options.space_reserve_bytes);
+        !space) {
+      return std::unexpected(space.error());
+    }
+  }
   const fs::path staging = options.store / ".staging";
   std::array<std::byte, 32> random{};
   if (!platform::FillRandom(random)) return Bad("cannot generate a private staging name");

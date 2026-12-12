@@ -109,6 +109,10 @@ std::expected<void, std::error_code> RenameNoReplace(const std::filesystem::path
 std::expected<void, std::error_code> RenameExchange(const std::filesystem::path& a,
                                                     const std::filesystem::path& b);
 
+// Unprivileged bytes available on the filesystem containing `path` (statvfs).
+std::expected<std::uint64_t, std::error_code> FilesystemFreeBytes(
+    const std::filesystem::path& path);
+
 }  // namespace llmp::platform
 
 #endif  // LLMP_PLATFORM_FILES_H_

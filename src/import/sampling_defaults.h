@@ -32,6 +32,14 @@ struct ModelCardSampling {
 // tables, or inline `key=value` / `key: value` pairs).
 ModelCardSampling ParseModelCardSamplingDefaults(std::string_view text);
 
+// Explicit importer policy for sampling-default extraction (M3.5 review #17):
+// `generation_config.json` and `config.json` are authoritative; `README.md`
+// model-card scraping is an explicit, deterministic fallback only when neither
+// structured config supplies sampling defaults.
+struct SamplingDefaultsOptions {
+  bool allow_model_card_fallback = true;
+};
+
 // Bounds the simultaneous document, JSON arena and parser temporaries before
 // allocation. Generation defaults are independent of model architecture.
 std::expected<SamplingDefaultsCost, Error> SamplingDefaultsBound(const Checkpoint& source);
@@ -39,6 +47,7 @@ std::expected<SamplingDefaultsCost, Error> SamplingDefaultsBound(const Checkpoin
 // every interpreted byte for publication authentication. Invalid individual
 // defaults are absent, as in runtime settings; malformed JSON is refused.
 std::expected<spec::SamplingDefaults, Error> ReadSamplingDefaults(
-    Checkpoint& source, SamplingDefaultsCost prepaid, std::string_view nested_prefix = {});
+    Checkpoint& source, SamplingDefaultsCost prepaid, std::string_view nested_prefix = {},
+    SamplingDefaultsOptions options = {});
 }  // namespace llmp::import
 #endif  // LLMP_IMPORT_SAMPLING_DEFAULTS_H_
