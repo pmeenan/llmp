@@ -60,6 +60,11 @@ constexpr std::string_view kQwen4Bf16MoeDownReport =
     "docs/experiments/m38-roofline/qwen4-bf16-moe-down-qgate.md";
 constexpr std::string_view kQwen4Bf16MoeDownDigest =
     "794c04dd4e642c772f721619627fde16c12f3bf9e6f152d95bfe073c8ef698e0";
+// M3.10: Q4_0 dense Q8_1 vector-reduction decode (product.block32_q8, rows 1..8)
+// (docs/experiments/m310-q40-vecq-qgate.md).
+constexpr std::string_view kQ40VecQReport = "docs/experiments/m310-q40-vecq-qgate.md";
+constexpr std::string_view kQ40VecQDigest =
+    "985a8546ef0bce72671197babac00ab582d96763786ce71970588461f72ea2cd";
 // F12-MLX-SPEED: 4-bit bias-mode BF16 MLX affine prefill BF16 intermediates
 // (GDN qkv/gate, FFN gate/up) and single-part BF16 vector decode on sm_121
 // (docs/experiments/m35-f12-mlx/README.md).
@@ -124,6 +129,7 @@ constexpr std::array kVectorRows{std::uint64_t{1}, std::uint64_t{2}, std::uint64
 // spec.json sha256 ddaaa1d38bd6a501b9ef891bc0f639a70f41b19ff85a85674be5d77470e7a8e8.
 // Dense and selected-expert role inventories are deliberately separate.
 constexpr std::array kFinalProduct{Encoding::kQ4_K, Encoding::kQ5_K, Encoding::kQ6_K};
+constexpr std::array kQ40Product{Encoding::kQ4_0};
 constexpr std::array kFinalExpert{Encoding::kIQ2_XS, Encoding::kIQ3_XXS, Encoding::kMxfp4};
 constexpr std::array kFinalExpertRows{
     std::uint64_t{1},  std::uint64_t{2},  std::uint64_t{3},  std::uint64_t{4},
@@ -796,6 +802,19 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kFinalProduct,
+                               .scope = kQ8ProductScope,
+                               .rows = kFinalRows,
+                               .incumbent_recipe = true,
+                               .generalize_scope = true},
+    ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
+                               .semantic = "product.block32_q8",
+                               .report = kQ40VecQReport,
+                               .digest = kQ40VecQDigest,
+                               .device_class = "sm_86",
+                               .device_model = "NVIDIA GeForce RTX 3080 Ti",
+                               .arch = 86,
+                               .multiprocessors = 80,
+                               .encodings = kQ40Product,
                                .scope = kQ8ProductScope,
                                .rows = kFinalRows,
                                .incumbent_recipe = true,
